@@ -258,6 +258,11 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 		return true, nil
 	}
 
+	if errors.Is(execErr, errWorkspaceLeaseBusy) && ctx.Err() == nil {
+		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), 25*time.Millisecond, now)
+		w.notePersistence(ctx, eff, err)
+		return true, nil
+	}
 	if isRetryableEffectError(eff, execErr) && eff.AttemptCount < maxEffectRetryAttempts && ctx.Err() == nil {
 		backoff := time.Duration(eff.AttemptCount) * 50 * time.Millisecond
 		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), backoff, now)

@@ -33,6 +33,15 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if interruptRequested(&proj, run.ID) {
 		return w.settleCancelledStart(ctx, eff, run.ID)
 	}
+	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	if err != nil {
+		return err
+	}
+	releaseLease, acquired := w.leases.TryAcquireShared(cwd)
+	if !acquired {
+		return errWorkspaceLeaseBusy
+	}
+	defer releaseLease()
 	if run.IsContinuation() {
 		return w.continueRun(ctx, proj, *run)
 	}
@@ -48,10 +57,6 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	}
 	fresh := run.FreshContext && !restarted
 
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
-	if err != nil {
-		return err
-	}
 	if baseline, err := w.checkpointsService.ensureBaselineCheckpoint(startCtx, proj, cwd, ensureDefaultScope(&proj, cwd, w.now())); err == nil {
 		proj = baseline
 	}

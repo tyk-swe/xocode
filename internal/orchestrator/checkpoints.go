@@ -26,6 +26,7 @@ type Checkpoints struct {
 	workspacesService  *Workspaces
 	checkpoints        *checkpoint.Store
 	disableCheckpoints bool
+	leases             *workspaceLeases
 	maxHandoffChars    int
 	registry           *provider.Registry
 	sessions           *SessionManager
@@ -67,7 +68,11 @@ func (e *Checkpoints) DiffCheckpoint(ctx context.Context, threadID domain.Thread
 	if err != nil {
 		return nil, err
 	}
-	return e.checkpoints.DiffRefs(ctx, cwd, string(base.Ref), string(target.Ref), opts...)
+	diffOpts := opts
+	if !full && target.AuthoredPathsFiltered {
+		diffOpts = append(slices.Clone(opts), checkpoint.WithDiffAllowedPaths(target.AuthoredPaths...))
+	}
+	return e.checkpoints.DiffRefs(ctx, cwd, string(base.Ref), string(target.Ref), diffOpts...)
 }
 
 func checkpointDiffBase(proj *domain.ThreadProjection, target *domain.Checkpoint, full bool) *domain.Checkpoint {
@@ -108,6 +113,33 @@ func (e *Checkpoints) DiffThread(ctx context.Context, threadID domain.ThreadID, 
 	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return nil, err
+	}
+	var ready []domain.Checkpoint
+	for _, cp := range proj.Checkpoints {
+		if cp.Status == domain.CheckpointStatusReady && cp.Ref != "" {
+			ready = append(ready, cp)
+		}
+	}
+	if len(ready) > 0 {
+		latest := slices.MaxFunc(ready, func(a, b domain.Checkpoint) int {
+			return cmp.Compare(a.OrdinalWithinScope, b.OrdinalWithinScope)
+		})
+		var earliest *domain.Checkpoint
+		for i := range ready {
+			cp := &ready[i]
+			if cp.ScopeID != latest.ScopeID {
+				continue
+			}
+			if earliest == nil || cp.OrdinalWithinScope < earliest.OrdinalWithinScope {
+				earliest = cp
+			}
+		}
+		if earliest != nil {
+			return e.checkpoints.DiffRefs(ctx, cwd, string(earliest.Ref), string(latest.Ref), opts...)
+		}
+	}
+	if len(proj.Checkpoints) > 0 {
+		return nil, fmt.Errorf("%w: no current checkpoints for thread %s", ErrCheckpointNotFound, threadID)
 	}
 	return e.checkpoints.DiffThread(ctx, cwd, string(threadID), opts...)
 }
@@ -197,6 +229,15 @@ func (e *Checkpoints) CheckRollbackIsolation(ctx context.Context, threadID domai
 	if err != nil {
 		return checkpoint.RestoreIsolationResult{}, err
 	}
+	if target.WorkspaceDir != "" {
+		linked, linkErr := checkpoint.IsLinkedWorktree(ctx, target.WorkspaceDir)
+		if linkErr != nil && !errors.Is(linkErr, checkpoint.ErrNotGitRepo) && !errors.Is(linkErr, os.ErrNotExist) {
+			return checkpoint.RestoreIsolationResult{}, linkErr
+		}
+		if linkErr == nil {
+			target.IsLinkedWorktree = &linked
+		}
+	}
 	sharedRepoRoot := func(cwd string) (string, error) {
 		canonical, err := checkpoint.CanonicalizePath(cwd)
 		if target.RepoRoot == "" || err == nil && !checkpoint.PathContains(target.RepoRoot, canonical) {
@@ -265,11 +306,11 @@ func (e *Checkpoints) RollbackToCheckpoint(ctx context.Context, cmd domain.Check
 				return iso.Err()
 			}
 		}
-		return e.policy.DecideCheckpointRollback(change, cmd, targetCP, cfg.force)
+		return e.policy.DecideCheckpointRollback(change, cmd, targetCP, cfg.force, cfg.requireWorktree)
 	})
 }
 
-func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.CheckpointRollbackCommand, targetCP domain.Checkpoint, force bool) error {
+func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.CheckpointRollbackCommand, targetCP domain.Checkpoint, force bool, requireWorktree ...bool) error {
 	scopeID := cmp.Or(cmd.ScopeID, targetCP.ScopeID)
 	if err := change.emit(domain.EventCheckpointRollbackRequested, CheckpointRollbackRequestedPayload{
 		RequestID:    change.cmdID,
@@ -284,8 +325,11 @@ func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.C
 		return err
 	}
 	detail := ""
-	if force {
+	switch {
+	case force:
 		detail = "force"
+	case len(requireWorktree) > 0 && requireWorktree[0]:
+		detail = "require_worktree"
 	}
 	cpID := targetCP.ID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{

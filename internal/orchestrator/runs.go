@@ -23,6 +23,7 @@ type Runs struct {
 	transfersService         *Transfers
 	workspacesService        *Workspaces
 	interruptTimeout         time.Duration
+	leases                   *workspaceLeases
 	recordPersistenceFailure func(error)
 	registry                 *provider.Registry
 	sessions                 *SessionManager

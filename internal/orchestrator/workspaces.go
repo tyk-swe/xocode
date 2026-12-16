@@ -137,7 +137,10 @@ func (p CommandPolicy) DecideWorktreeHandoff(change *threadChange, ws threadWork
 		return "", fmt.Errorf("%w: thread is already in a worktree", ErrCommandRejected)
 	}
 	if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
-		Branch: &ws.branch, WorktreePath: &ws.worktreePath, WorktreeOwned: ws.owned,
+		Branch:             &ws.branch,
+		WorktreePath:       &ws.worktreePath,
+		WorktreeOwned:      ws.owned,
+		StaleCheckpointIDs: checkpointIDs(change.proj.Checkpoints),
 	}, nil, nil); err != nil {
 		return "", err
 	}

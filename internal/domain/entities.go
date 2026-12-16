@@ -718,20 +718,22 @@ type CheckpointFileTotals struct {
 }
 
 type Checkpoint struct {
-	ID                 CheckpointID            `json:"id"`
-	ThreadID           ThreadID                `json:"threadId"`
-	ScopeID            CheckpointScopeID       `json:"scopeId"`
-	RunID              *RunID                  `json:"runId,omitempty"`
-	NodeID             NodeID                  `json:"nodeId"`
-	ParentCheckpointID *CheckpointID           `json:"parentCheckpointId,omitempty"`
-	OrdinalWithinScope int                     `json:"ordinalWithinScope"`
-	AppRunOrdinal      *int                    `json:"appRunOrdinal,omitempty"`
-	Ref                CheckpointRef           `json:"ref"`
-	CommitSHA          string                  `json:"commitSha,omitempty"`
-	Status             CheckpointStatus        `json:"status"`
-	Files              []CheckpointFileSummary `json:"files,omitempty"`
-	FilesTotal         *CheckpointFileTotals   `json:"filesTotal,omitempty"`
-	CapturedAt         time.Time               `json:"capturedAt"`
+	ID                    CheckpointID            `json:"id"`
+	ThreadID              ThreadID                `json:"threadId"`
+	ScopeID               CheckpointScopeID       `json:"scopeId"`
+	RunID                 *RunID                  `json:"runId,omitempty"`
+	NodeID                NodeID                  `json:"nodeId"`
+	ParentCheckpointID    *CheckpointID           `json:"parentCheckpointId,omitempty"`
+	OrdinalWithinScope    int                     `json:"ordinalWithinScope"`
+	AppRunOrdinal         *int                    `json:"appRunOrdinal,omitempty"`
+	Ref                   CheckpointRef           `json:"ref"`
+	CommitSHA             string                  `json:"commitSha,omitempty"`
+	Status                CheckpointStatus        `json:"status"`
+	Files                 []CheckpointFileSummary `json:"files,omitempty"`
+	FilesTotal            *CheckpointFileTotals   `json:"filesTotal,omitempty"`
+	AuthoredPaths         []string                `json:"authoredPaths,omitempty"`
+	AuthoredPathsFiltered bool                    `json:"authoredPathsFiltered,omitempty"`
+	CapturedAt            time.Time               `json:"capturedAt"`
 }
 
 type SubagentOrigin string

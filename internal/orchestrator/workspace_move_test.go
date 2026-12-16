@@ -246,4 +246,54 @@ func TestAThreadMovedToAnotherCheckoutCannotRollBackToItsOldCheckpoints(t *testi
 	}); !errors.Is(err, ErrRollbackNotAllowed) {
 		t.Fatalf("rollback to a checkpoint from the old checkout: err = %v, want ErrRollbackNotAllowed", err)
 	}
+
+	sendAndFinish(t, ctx, env, threadID, "after move in target repo")
+	after, err := env.engine.Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+		var readyBaseline, readyTurn bool
+		for _, cp := range p.Checkpoints {
+			if cp.Status == domain.CheckpointStatusReady && cp.OrdinalWithinScope == 0 {
+				readyBaseline = true
+			}
+			if cp.Status == domain.CheckpointStatusReady && cp.OrdinalWithinScope > 0 {
+				readyTurn = true
+			}
+		}
+		return readyBaseline && readyTurn
+	})
+	check.NoError(t, err, "expected destination repo to record a ready ordinal-0 baseline and turn checkpoint")
+	if len(after.CheckpointScopes) < 2 {
+		t.Fatalf("expected a new checkpoint scope after workspace move, got %+v", after.CheckpointScopes)
+	}
+
+	env.dispatch(ctx, domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdThreadDelete},
+	})
+	check.NoError(t, env.engine.WaitIdle(ctx), "wait idle after delete")
+
+	oldRefs, err := env.engine.Checkpoints.checkpoints.ListRefs(ctx, env.project.WorkspaceRoot, string(threadID))
+	check.NoError(t, err, "list old repo refs")
+	newRefs, err := env.engine.Checkpoints.checkpoints.ListRefs(ctx, targetRoot, string(threadID))
+	check.NoError(t, err, "list target repo refs")
+	if len(oldRefs) != 0 || len(newRefs) != 0 {
+		t.Fatalf("expected checkpoint refs cleaned in both repos after move+delete, old=%+v new=%+v", oldRefs, newRefs)
+	}
+}
+
+func TestWorkspaceLeaseBlocksConcurrentTurnStartDuringRollback(t *testing.T) {
+	t.Parallel()
+	leases := newWorkspaceLeases(nil)
+	dir := t.TempDir()
+	releaseRollback, ok := leases.TryAcquireExclusive("rb-1", dir)
+	if !ok {
+		t.Fatal("expected TryAcquireExclusive to succeed")
+	}
+	if _, ok := leases.TryAcquireShared(dir); ok {
+		t.Fatal("shared turn lease succeeded while exclusive rollback lease was held")
+	}
+	releaseRollback()
+	releaseShared, ok := leases.TryAcquireShared(dir)
+	if !ok {
+		t.Fatal("shared turn lease did not succeed after rollback lease release")
+	}
+	releaseShared()
 }

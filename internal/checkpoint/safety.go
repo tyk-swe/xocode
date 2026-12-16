@@ -24,6 +24,7 @@ type ThreadWorkspace struct {
 	ThreadID              string
 	WorkspaceDir          string
 	WorktreePath          string
+	IsLinkedWorktree      *bool
 	RepoRoot              string
 	Deleted               bool
 	Active                bool
@@ -82,6 +83,9 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 				Message:   fmt.Sprintf("Target checkpoint directory %q does not match thread worktree %q. %s", targetDir, targetWorktree, SharedWorkspaceRestoreMessage),
 			}, nil
 		}
+	}
+	if req.Target.IsLinkedWorktree != nil && !*req.Target.IsLinkedWorktree {
+		usesMainWorktree = true
 	}
 
 	byID := make(map[string]ThreadWorkspace, len(req.OtherThreads)+1)

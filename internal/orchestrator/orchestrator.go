@@ -91,6 +91,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	}
 	e.sessions = newSessionManager(e, cfg.Tools)
 	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval)
+	leases := newWorkspaceLeases(e.worker.Wake)
 	e.Projects = Projects{
 		commandExecutor: e.commandExecutor,
 	}
@@ -108,6 +109,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		transfersService:         &e.Transfers,
 		workspacesService:        &e.Workspaces,
 		interruptTimeout:         interruptTimeout,
+		leases:                   leases,
 		recordPersistenceFailure: e.recordPersistenceFailure,
 		registry:                 cfg.Registry,
 		sessions:                 e.sessions,
@@ -140,6 +142,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		workspacesService:  &e.Workspaces,
 		checkpoints:        cpStore,
 		disableCheckpoints: cfg.DisableCheckpoints,
+		leases:             leases,
 		maxHandoffChars:    maxHandoff,
 		registry:           cfg.Registry,
 		sessions:           e.sessions,

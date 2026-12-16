@@ -55,6 +55,8 @@ type diffConfig struct {
 	ignoreWhitespace bool
 	excludePaths     []string
 	filePaths        []string
+	allowedPaths     []string
+	hasAllowedPaths  bool
 	maxPatchBytes    int
 	skipPatch        bool
 }
@@ -69,6 +71,13 @@ func WithDiffExcludePaths(paths ...string) DiffOption {
 
 func WithDiffFilePaths(paths ...string) DiffOption {
 	return func(c *diffConfig) { c.filePaths = append(c.filePaths, paths...) }
+}
+
+func WithDiffAllowedPaths(paths ...string) DiffOption {
+	return func(c *diffConfig) {
+		c.hasAllowedPaths = true
+		c.allowedPaths = append(c.allowedPaths, paths...)
+	}
 }
 
 func WithMaxPatchBytes(maxBytes int) DiffOption {
@@ -87,6 +96,32 @@ func resolveDiffConfig(opts []DiffOption) diffConfig {
 		}
 	}
 	return cfg
+}
+
+func effectiveDiffFiles(cfg diffConfig) ([]string, bool) {
+	if !cfg.hasAllowedPaths {
+		return cfg.filePaths, false
+	}
+	if len(cfg.allowedPaths) == 0 {
+		return nil, true
+	}
+	if len(cfg.filePaths) == 0 {
+		return cfg.allowedPaths, false
+	}
+	allowed := make(map[string]struct{}, len(cfg.allowedPaths))
+	for _, p := range cfg.allowedPaths {
+		allowed[p] = struct{}{}
+	}
+	var out []string
+	for _, p := range cfg.filePaths {
+		if _, ok := allowed[p]; ok {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, false
 }
 
 func (s *Store) DiffRefs(ctx context.Context, repoDir, fromRef, toRef string, opts ...DiffOption) (*DiffResult, error) {
@@ -153,6 +188,123 @@ func (s *Store) DiffThread(ctx context.Context, repoDir, threadID string, opts .
 	return s.DiffRefs(ctx, repoDir, refs[0].Ref, refs[len(refs)-1].Ref, opts...)
 }
 
+func (s *Store) AuthoredPathsBetween(ctx context.Context, repoDir, fromRef, toRef string) ([]string, bool, error) {
+	if err := validateRefArg(fromRef); err != nil {
+		return nil, false, err
+	}
+	if err := validateRefArg(toRef); err != nil {
+		return nil, false, err
+	}
+	timeout := s.commandTimeout()
+	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
+	if err != nil {
+		return nil, false, err
+	}
+	fromHead, err := checkpointHeadOID(ctx, dirs.repoRoot, fromRef, timeout)
+	if err != nil || fromHead == "" {
+		return nil, false, err
+	}
+	toHead, err := checkpointHeadOID(ctx, dirs.repoRoot, toRef, timeout)
+	if err != nil || toHead == "" || fromHead == toHead {
+		return nil, false, err
+	}
+	allRes, err := runGitArgs(ctx, dirs.repoRoot, "authored.range", timeout, "rev-list", fromHead+".."+toHead)
+	if err != nil {
+		return nil, false, nil
+	}
+	allCommits := nonEmptyLines(string(allRes.stdout))
+	if len(allCommits) == 0 {
+		return nil, false, nil
+	}
+	localRes, err := runGitArgs(ctx, dirs.repoRoot, "authored.local", timeout, "rev-list", fromHead+".."+toHead, "--not", "--remotes")
+	if err != nil {
+		return nil, false, nil
+	}
+	localCommits := nonEmptyLines(string(localRes.stdout))
+	localSet := make(map[string]struct{}, len(localCommits))
+	for _, c := range localCommits {
+		localSet[c] = struct{}{}
+	}
+	if reflogRes, rErr := runGitArgs(ctx, dirs.repoRoot, "authored.reflog", timeout, "-c", "log.showSignature=false", "reflog", "--format=%H %gs"); rErr == nil {
+		for line := range strings.Lines(string(reflogRes.stdout)) {
+			oid, subject, ok := strings.Cut(strings.TrimSpace(line), " ")
+			if !ok {
+				continue
+			}
+			lower := strings.ToLower(subject)
+			if strings.HasPrefix(lower, "commit") ||
+				strings.HasPrefix(lower, "cherry-pick") ||
+				strings.HasPrefix(lower, "rebase (pick)") ||
+				strings.HasPrefix(lower, "rebase (squash)") ||
+				strings.HasPrefix(lower, "rebase (fixup)") ||
+				strings.HasPrefix(lower, "rebase (reword)") {
+				if slices.Contains(allCommits, oid) {
+					localSet[oid] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(localSet) == len(allCommits) {
+		return nil, false, nil
+	}
+	authored := make(map[string]struct{})
+	addDiffPaths := func(args ...string) error {
+		res, err := runGitArgs(ctx, dirs.repoRoot, "authored.paths", timeout, append([]string{"-c", "diff.relative=false", "-c", "log.showSignature=false"}, args...)...)
+		if err != nil {
+			return err
+		}
+		for _, p := range bytes.Split(res.stdout, []byte{0}) {
+			if len(p) > 0 {
+				authored[string(p)] = struct{}{}
+			}
+		}
+		return nil
+	}
+	for _, commit := range allCommits {
+		if _, ok := localSet[commit]; !ok {
+			continue
+		}
+		if err := addDiffPaths("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit); err != nil {
+			return nil, false, err
+		}
+	}
+	if err := addDiffPaths("diff", "--name-only", "-z", toHead+"^{tree}", toRef+"^{tree}"); err != nil {
+		return nil, false, err
+	}
+	if err := addDiffPaths("diff", "--name-only", "-z", fromHead+"^{tree}", fromRef+"^{tree}"); err != nil {
+		return nil, false, err
+	}
+	out := make([]string, 0, len(authored))
+	for p := range authored {
+		out = append(out, p)
+	}
+	slices.Sort(out)
+	return out, true, nil
+}
+
+func checkpointHeadOID(ctx context.Context, repoRoot, ref string, timeout time.Duration) (string, error) {
+	res, err := runGitArgs(ctx, repoRoot, "authored.head", timeout, "-c", "log.showSignature=false", "log", "--no-walk", "--format=%B", ref+"^{commit}")
+	if err != nil {
+		return "", err
+	}
+	for field := range strings.FieldsSeq(string(res.stdout)) {
+		if oid, ok := strings.CutPrefix(field, "head="); ok && oid != "" {
+			return oid, nil
+		}
+	}
+	return "", nil
+}
+
+func nonEmptyLines(s string) []string {
+	var out []string
+	for line := range strings.Lines(s) {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
 func diffTreeRefs(
 	ctx context.Context,
 	repoRoot, fromTree, toTree, fromRef, toRef, fromCommit, toCommit string,
@@ -187,7 +339,11 @@ func executeGitDiff(
 	result DiffResult,
 ) (DiffResult, error) {
 	timeout = positiveDuration(timeout, defaultCommandTimeout)
-	pathspecs := buildDiffPathspecs(cfg.filePaths, cfg.excludePaths)
+	effectiveFiles, emptyIntersection := effectiveDiffFiles(cfg)
+	if emptyIntersection {
+		return result, nil
+	}
+	pathspecs := buildDiffPathspecs(effectiveFiles, cfg.excludePaths)
 	diffArgs := func(mode ...string) []string {
 		return slices.Concat(baseArgs, mode, targetArgs, pathspecs)
 	}

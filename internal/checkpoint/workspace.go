@@ -71,11 +71,40 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 		if err != nil {
 			return WorkspaceGitStatus{}, err
 		}
+		seen := make(map[string]struct{}, len(diffRes.Files))
+		for _, f := range diffRes.Files {
+			seen[f.Path] = struct{}{}
+		}
+		staged, stagedErr := stagedDiffForRoot(ctx, repoRoot, porcelain.headOID, porcelain.headOID != "")
 		status.UncommittedFiles = len(diffRes.Files)
 		status.Additions = diffRes.TotalInsertions
 		status.Deletions = diffRes.TotalDeletions
+		if stagedErr == nil {
+			for _, f := range staged.Files {
+				if _, ok := seen[f.Path]; ok {
+					continue
+				}
+				seen[f.Path] = struct{}{}
+				status.UncommittedFiles++
+				status.Additions += f.Insertions
+				status.Deletions += f.Deletions
+			}
+		}
 	}
 	return status, nil
+}
+
+func stagedDiffForRoot(ctx context.Context, repoRoot, headOID string, headExists bool) (DiffResult, error) {
+	targetArgs := []string{"--cached"}
+	if headExists {
+		targetArgs = []string{"--cached", headOID}
+	}
+	baseArgs := slices.Concat([]string{"--no-optional-locks"}, buildBaseDiffArgs(false))
+	return executeGitDiff(
+		ctx, repoRoot, "staged-diff", baseArgs, targetArgs, nil,
+		resolveDiffConfig([]DiffOption{WithStatOnly(true)}), defaultCommandTimeout,
+		DiffResult{},
+	)
 }
 
 type porcelainStatus struct {

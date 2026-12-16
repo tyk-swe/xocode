@@ -2025,3 +2025,40 @@ func TestAgentWorkflowRunsWithTheModesCheckedAtStart(t *testing.T) {
 		t.Fatalf("expected the mode checked when the workflow started, got %s", got)
 	}
 }
+
+func TestAppRollbackCheckpointRequiresForceInMainCheckout(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+	adapter := mock.New()
+	owner := openTestApp(t, ctx,
+		app.WithHomeDir(t.TempDir()),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+		app.WithExtraAdapters(adapter),
+	)
+	project := ensureProject(t, ctx, owner, repoDir)
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	created, err := owner.TUIBackend().CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Main checkout thread",
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-model-1"},
+		InitialMessage: "first",
+	})
+	check.NoError(t, err, "CreateThread")
+	proj, err := owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		return len(p.Checkpoints) >= 2 && p.Checkpoints[1].Status == domain.CheckpointStatusReady
+	})
+	check.NoError(t, err, "wait for ready checkpoints")
+	cp0 := proj.Checkpoints[0]
+
+	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, false); !errors.Is(err, checkpoint.ErrSharedWorkspace) {
+		t.Fatalf("unforced main-checkout rollback = %v, want ErrSharedWorkspace", err)
+	}
+	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, true); err != nil {
+		t.Fatalf("forced main-checkout rollback failed: %v", err)
+	}
+	check.NoError(t, owner.Engine().WaitIdle(ctx), "WaitIdle after forced rollback")
+}
