@@ -227,25 +227,84 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	return res, nil
 }
 
+type ghThreadCommentNode struct {
+	ID, Body, CreatedAt, UpdatedAt string
+	Author                         struct{ Login string }
+}
+
 type ghReviewThread struct {
 	ID, Path               string
 	Line                   *int
 	IsResolved, IsOutdated bool
 	Comments               struct {
-		Nodes []struct {
-			ID, Body, CreatedAt string
-			Author              struct{ Login string }
+		Nodes    []ghThreadCommentNode
+		PageInfo struct {
+			HasNextPage bool
+			EndCursor   string
 		}
-		PageInfo struct{ HasNextPage bool }
 	}
 }
 
 func (t ghReviewThread) thread() PullRequestReviewThread {
 	comments := make([]PullRequestReadComment, len(t.Comments.Nodes))
 	for i, c := range t.Comments.Nodes {
-		comments[i] = PullRequestReadComment{ID: c.ID, Author: c.Author.Login, Body: c.Body, CreatedAt: c.CreatedAt, Kind: "review_comment", Path: t.Path}
+		comments[i] = PullRequestReadComment{ID: c.ID, Author: c.Author.Login, Body: c.Body, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, Kind: "review_comment", Path: t.Path}
 	}
 	return PullRequestReviewThread{ID: t.ID, Path: t.Path, Line: t.Line, IsResolved: t.IsResolved, IsOutdated: t.IsOutdated, Comments: comments, MoreComments: t.Comments.PageInfo.HasNextPage}
+}
+
+func (g *GitHubClient) remainingThreadComments(ctx context.Context, cwd, host, threadID, path, cursor string) ([]PullRequestReadComment, error) {
+	const query = `query($id:ID!, $cursor:String) {
+		node(id:$id) {
+			... on PullRequestReviewThread {
+				comments(first:100, after:$cursor) {
+					pageInfo { hasNextPage endCursor }
+					nodes { id body createdAt updatedAt author { login } }
+				}
+			}
+		}
+	}`
+	base := append(appendGHHostArg([]string{"api", "graphql"}, host), "-f", "query="+query, "-f", "id="+threadID)
+	var extra []PullRequestReadComment
+	for cursor != "" {
+		raw, err := g.runGH(ctx, cwd, append(slices.Clone(base), "-f", "cursor="+cursor)...)
+		if err != nil {
+			return nil, err
+		}
+		var resp struct {
+			Data struct {
+				Node *struct {
+					Comments *struct {
+						Nodes    []ghThreadCommentNode
+						PageInfo struct {
+							HasNextPage bool
+							EndCursor   string
+						}
+					}
+				}
+			}
+		}
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			return nil, fmt.Errorf("read review thread comments: %w", err)
+		}
+		if resp.Data.Node == nil || resp.Data.Node.Comments == nil {
+			return nil, errors.New("missing review thread comments in Git host response")
+		}
+		for _, c := range resp.Data.Node.Comments.Nodes {
+			extra = append(extra, PullRequestReadComment{
+				ID: c.ID, Author: c.Author.Login, Body: c.Body, CreatedAt: c.CreatedAt, UpdatedAt: c.UpdatedAt, Kind: "review_comment", Path: path,
+			})
+		}
+		if !resp.Data.Node.Comments.PageInfo.HasNextPage {
+			return extra, nil
+		}
+		next := resp.Data.Node.Comments.PageInfo.EndCursor
+		if next == "" || next == cursor {
+			return nil, errors.New("incomplete review thread comments, missing next page cursor")
+		}
+		cursor = next
+	}
+	return extra, nil
 }
 
 func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullRequestIdentity) ([]PullRequestReviewThread, error) {
@@ -259,7 +318,7 @@ func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullReq
 				reviewThreads(first:100, after:$cursor) {
 					pageInfo { hasNextPage endCursor }
 					nodes { id path line isResolved isOutdated
-						comments(first:20) { nodes { id body createdAt author { login } } pageInfo { hasNextPage } }
+						comments(first:20) { nodes { id body createdAt updatedAt author { login } } pageInfo { hasNextPage endCursor } }
 					}
 				}
 			}
@@ -271,7 +330,7 @@ func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullReq
 	for cursor := ""; ; {
 		pageArgs := base
 		if cursor != "" {
-			pageArgs = append(base, "-f", "cursor="+cursor)
+			pageArgs = append(slices.Clone(base), "-f", "cursor="+cursor)
 		}
 		raw, err := g.runGH(ctx, cwd, pageArgs...)
 		if err != nil {
@@ -300,7 +359,19 @@ func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullReq
 			return nil, errors.New("missing review threads in Git host response")
 		}
 		for _, node := range page.Nodes {
-			out = append(out, node.thread())
+			thread := node.thread()
+			if node.Comments.PageInfo.HasNextPage {
+				if node.Comments.PageInfo.EndCursor == "" {
+					return nil, errors.New("incomplete review thread comments, missing next page cursor")
+				}
+				more, err := g.remainingThreadComments(ctx, cwd, id.Host, node.ID, node.Path, node.Comments.PageInfo.EndCursor)
+				if err != nil {
+					return nil, err
+				}
+				thread.Comments = append(thread.Comments, more...)
+				thread.MoreComments = false
+			}
+			out = append(out, thread)
 		}
 		if !page.PageInfo.HasNextPage {
 			return out, nil
@@ -315,8 +386,9 @@ func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullReq
 const pullRequestFragment = `fragment pr on PullRequest {
 	number url title state isDraft headRefName baseRefName headRefOid mergeable reviewDecision closedAt mergedAt
 	author { login }
-	comments { totalCount }
-	reviews { totalCount }
+	comments(last: 50) { totalCount nodes { id updatedAt createdAt author { login } } }
+	reviews(last: 50) { totalCount nodes { id updatedAt submittedAt state author { login } } }
+	reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { id updatedAt createdAt author { login } } } } }
 	commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
 		... on CheckRun { name status conclusion detailsUrl }
 		... on StatusContext { context state targetUrl }
@@ -339,11 +411,32 @@ type ghPRFields struct {
 	Author         struct{ Login string } `json:"author"`
 }
 
+type ghRemarkNode struct {
+	ID          string                 `json:"id"`
+	UpdatedAt   string                 `json:"updatedAt"`
+	CreatedAt   string                 `json:"createdAt"`
+	SubmittedAt string                 `json:"submittedAt"`
+	Author      struct{ Login string } `json:"author"`
+}
+
 type ghPullRequest struct {
 	ghPRFields
-	Comments struct{ TotalCount int } `json:"comments"`
-	Reviews  struct{ TotalCount int } `json:"reviews"`
-	Commits  struct {
+	Comments struct {
+		TotalCount int            `json:"totalCount"`
+		Nodes      []ghRemarkNode `json:"nodes"`
+	} `json:"comments"`
+	Reviews struct {
+		TotalCount int            `json:"totalCount"`
+		Nodes      []ghRemarkNode `json:"nodes"`
+	} `json:"reviews"`
+	ReviewThreads struct {
+		Nodes []struct {
+			Comments struct {
+				Nodes []ghRemarkNode `json:"nodes"`
+			} `json:"comments"`
+		} `json:"nodes"`
+	} `json:"reviewThreads"`
+	Commits struct {
 		Nodes []struct {
 			Commit struct {
 				StatusCheckRollup struct {
@@ -357,12 +450,45 @@ type ghPullRequest struct {
 	} `json:"commits"`
 }
 
-func (p ghPullRequest) result(host, repository string) PullRequestReadResult {
+func (p ghPullRequest) remarks() []domain.PullRequestRemarkDigest {
+	hasNodes := p.Comments.Nodes != nil || p.Reviews.Nodes != nil || p.ReviewThreads.Nodes != nil
+	if !hasNodes {
+		return nil
+	}
+	out := make([]domain.PullRequestRemarkDigest, 0, len(p.Comments.Nodes)+len(p.Reviews.Nodes))
+	add := func(n ghRemarkNode) {
+		if n.ID == "" {
+			return
+		}
+		out = append(out, domain.PullRequestRemarkDigest{
+			ID:        n.ID,
+			Author:    n.Author.Login,
+			UpdatedAt: cmp.Or(n.UpdatedAt, n.SubmittedAt, n.CreatedAt),
+		})
+	}
+	for _, n := range p.Comments.Nodes {
+		add(n)
+	}
+	for _, n := range p.Reviews.Nodes {
+		add(n)
+	}
+	for _, t := range p.ReviewThreads.Nodes {
+		for _, n := range t.Comments.Nodes {
+			add(n)
+		}
+	}
+	return out
+}
+
+func (p ghPullRequest) result(host, repository, viewer string) PullRequestReadResult {
 	checks := []ghCheck{}
 	for _, node := range p.Commits.Nodes {
 		checks = append(checks, node.Commit.StatusCheckRollup.Contexts.Nodes...)
 	}
-	return p.ghPRFields.result(PullRequestIdentity{Host: host, Repository: repository}, checks, p.Comments.TotalCount, p.Reviews.TotalCount)
+	res := p.ghPRFields.result(PullRequestIdentity{Host: host, Repository: repository}, checks, p.Comments.TotalCount, p.Reviews.TotalCount)
+	res.Viewer = viewer
+	res.Remarks = p.remarks()
+	return res
 }
 
 func (p ghPRFields) result(fallback PullRequestIdentity, checks []ghCheck, comments, reviews int) PullRequestReadResult {
@@ -417,7 +543,7 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 		fields = append(fields, fmt.Sprintf("h%d: ref(qualifiedName: $h%d) { associatedPullRequests(states: [OPEN], first: 5) { nodes { ...pr } } }", i, i))
 		headArgs = append(headArgs, "-f", fmt.Sprintf("h%d=refs/heads/%s", i, branch))
 	}
-	query := fmt.Sprintf("query(%s) { repository(owner: $owner, name: $name) { %s } }\n%s",
+	query := fmt.Sprintf("query(%s) { viewer { login } repository(owner: $owner, name: $name) { %s } }\n%s",
 		strings.Join(variables, ", "), strings.Join(fields, " "), pullRequestFragment)
 	host := []string{}
 	if batch.Host != "" {
@@ -427,19 +553,26 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 	out, runErr := g.runGH(ctx, cwd, args...)
 	var raw struct {
 		Data struct {
+			Viewer     struct{ Login string }     `json:"viewer"`
 			Repository map[string]json.RawMessage `json:"repository"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(out, &raw); err != nil || raw.Data.Repository == nil {
 		return nil, cmp.Or(runErr, err, errors.New("gh api graphql: repository not found"))
 	}
+	viewer := raw.Data.Viewer.Login
 	read := func(pr ghPullRequest) (PullRequestReadResult, bool) {
-		result := pr.result(batch.Host, batch.Repository)
+		result := pr.result(batch.Host, batch.Repository, viewer)
 		if !pr.hasMoreChecks() {
 			return result, true
 		}
 		full, err := g.ReadPR(ctx, cwd, result.PullRequestIdentity, nil)
-		return full, err == nil
+		if err != nil {
+			return PullRequestReadResult{}, false
+		}
+		full.Viewer = viewer
+		full.Remarks = result.Remarks
+		return full, true
 	}
 	results := []PullRequestReadResult{}
 	for i := range batch.Numbers {
@@ -660,9 +793,9 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 			target.URL = cur.URL
 		}
 	}
-	if len(in.Comments) > 0 {
+	if len(in.Comments) > 0 || in.ExpectedHeadSHA != "" {
 		if target.Repository == "" || target.Number == 0 {
-			return PullRequestIdentity{}, fmt.Errorf("repository and pull request number are required for inline review comments")
+			return PullRequestIdentity{}, fmt.Errorf("repository and pull request number are required for this pull request review")
 		}
 		event := "COMMENT"
 		switch in.Verdict {
@@ -671,36 +804,40 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 		case "request_changes":
 			event = "REQUEST_CHANGES"
 		}
-		type apiComment struct {
-			Path      string `json:"path"`
-			Line      int    `json:"line"`
-			Side      string `json:"side"`
-			StartLine int    `json:"start_line,omitempty"`
-			StartSide string `json:"start_side,omitempty"`
-			Body      string `json:"body"`
-		}
-		comments := make([]apiComment, 0, len(in.Comments))
-		for _, c := range in.Comments {
-			side := strings.ToUpper(strings.TrimSpace(c.Side))
-			if side == "" {
-				side = "RIGHT"
-			}
-			ac := apiComment{
-				Path: c.Path,
-				Line: c.Line,
-				Side: side,
-				Body: c.Body,
-			}
-			if c.StartLine > 0 {
-				ac.StartLine = c.StartLine
-				ac.StartSide = side
-			}
-			comments = append(comments, ac)
-		}
 		payload := map[string]any{
-			"event":    event,
-			"body":     in.Body,
-			"comments": comments,
+			"event": event,
+		}
+		if in.Body != "" {
+			payload["body"] = in.Body
+		}
+		if len(in.Comments) > 0 {
+			type apiComment struct {
+				Path      string `json:"path"`
+				Line      int    `json:"line"`
+				Side      string `json:"side"`
+				StartLine int    `json:"start_line,omitempty"`
+				StartSide string `json:"start_side,omitempty"`
+				Body      string `json:"body"`
+			}
+			comments := make([]apiComment, 0, len(in.Comments))
+			for _, c := range in.Comments {
+				side := strings.ToUpper(strings.TrimSpace(c.Side))
+				if side == "" {
+					side = "RIGHT"
+				}
+				ac := apiComment{
+					Path: c.Path,
+					Line: c.Line,
+					Side: side,
+					Body: c.Body,
+				}
+				if c.StartLine > 0 {
+					ac.StartLine = c.StartLine
+					ac.StartSide = side
+				}
+				comments = append(comments, ac)
+			}
+			payload["comments"] = comments
 		}
 		if in.ExpectedHeadSHA != "" {
 			payload["commit_id"] = in.ExpectedHeadSHA

@@ -126,10 +126,10 @@ func TestAPushFromTheThreadWatchesTheNewChecksOfAnAnsweredWatch(t *testing.T) {
 	if err := h.Store.ThreadLinks().ClearWatchesForThread(ctx, stopped.Thread.ID); err != nil {
 		t.Fatal(err)
 	}
-	failed := []string{}
+	pending, failed := 1, []string{}
 	watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
 		ours := pullRequest(1, "feature", head, open)
-		ours.ChecksPending, ours.ChecksFailed = 1, failed
+		ours.ChecksPending, ours.ChecksFailed = pending, failed
 		theirs := pullRequest(2, "other", "pushed-elsewhere", open)
 		theirs.ChecksPending = 1
 		cleared := pullRequest(3, "feature", head, open)
@@ -151,7 +151,7 @@ func TestAPushFromTheThreadWatchesTheNewChecksOfAnAnsweredWatch(t *testing.T) {
 		t.Fatal("a push the thread does not have watched the pull request again")
 	}
 
-	failed = []string{"ci"}
+	pending, failed = 0, []string{"ci"}
 	watcher.pollOnce(ctx)
 	if linkedPullRequest(t, h, thread.Thread.ID, 1).Watching {
 		t.Fatal("the watch stayed on after the new checks finished")
@@ -177,4 +177,380 @@ func TestWatchReturnsTheResultIfChecksAlreadyFinished(t *testing.T) {
 			t.Error("a completed check cannot finish a watch for merge")
 		}
 	}
+}
+
+type fakePullRequestsWithErr struct {
+	Client
+	read func(PullRequestBatch) ([]PullRequestReadResult, error)
+}
+
+func (f fakePullRequestsWithErr) ReadPRs(_ context.Context, _ string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	return f.read(batch)
+}
+
+func watchNotices(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID) int {
+	t.Helper()
+	count := 0
+	for _, m := range projection(t, h, threadID).Messages {
+		if strings.Contains(m.Text, "Watched PR") {
+			count++
+		}
+	}
+	return count
+}
+
+func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t *testing.T) {
+	ctx := context.Background()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("watched pr").Thread
+	open := domain.PullRequestStateOpen
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("checks-only watch stays active until pending checks reach zero", func(t *testing.T) {
+		th := h.CreateThread("checks watch").Thread
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 10, State: &open, HeadSHA: "sha1",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 2, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := pullRequest(10, "feat", "sha1", open)
+		cur.ChecksPending = 1
+		cur.ChecksFailed = []string{"lint"}
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{cur}
+		}})
+		watcher.now = func() time.Time { return now }
+
+		watcher.pollOnce(ctx)
+		link1 := linkedPullRequest(t, h, th.ID, 10)
+		if !link1.Watching {
+			t.Fatal("checks-only watch stopped early while 1 check was still pending")
+		}
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("expected 1 wake after first failure, got %d", got)
+		}
+
+		cur.ChecksPending = 0
+		cur.ChecksFailed = []string{"lint", "test"}
+		watcher.pollOnce(ctx)
+		link2 := linkedPullRequest(t, h, th.ID, 10)
+		if link2.Watching {
+			t.Fatal("checks-only watch did not stop once all checks finished")
+		}
+		if got := watchNotices(t, h, th.ID); got != 2 {
+			t.Fatalf("expected 2 wakes after second failure finished remaining checks, got %d", got)
+		}
+	})
+
+	t.Run("remark digest detects edits and replacements while ignoring viewer self-comments and initial baseline", func(t *testing.T) {
+		th := h.CreateThread("remarks watch").Thread
+		seedPR := pullRequest(11, "feat", "sha1", open)
+		seedPR.ChecksPassed = 1
+		seedPR.CommentCount = 1
+		initialLink := seedPR.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilMerged, now)
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, initialLink); err != nil {
+			t.Fatal(err)
+		}
+		cur := pullRequest(11, "feat", "sha1", open)
+		cur.ChecksPassed = 1
+		cur.Viewer = "agent-bot"
+		cur.CommentCount = 1
+		cur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "c1", Author: "reviewer", UpdatedAt: "2026-05-01T10:00:00Z"},
+		}
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{cur}
+		}})
+		watcher.now = func() time.Time { return now }
+
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 0 {
+			t.Fatalf("first remark-capable poll with existing unchanged comments woke thread (%d wakes)", got)
+		}
+
+		cur.CommentCount = 2
+		cur.ReviewDecision = "APPROVED"
+		cur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "c1", Author: "reviewer", UpdatedAt: "2026-05-01T10:00:00Z"},
+			{ID: "c2", Author: "agent-bot", UpdatedAt: "2026-05-01T12:01:00Z"},
+		}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 0 {
+			t.Fatalf("viewer's own comment or review decision woke the watched thread (%d wakes)", got)
+		}
+
+		cur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "c1", Author: "reviewer", UpdatedAt: "2026-05-01T12:10:00Z"},
+			{ID: "c2", Author: "agent-bot", UpdatedAt: "2026-05-01T12:01:00Z"},
+		}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("in-place edited reviewer comment with unchanged ID and count failed to wake thread (%d wakes)", got)
+		}
+
+		cur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "c2", Author: "agent-bot", UpdatedAt: "2026-05-01T12:01:00Z"},
+			{ID: "c2b", Author: "agent-bot", UpdatedAt: "2026-05-01T12:12:00Z"},
+		}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("evicting an older external remark when viewer commented woke the watched thread (%d wakes)", got)
+		}
+
+		cur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "c3", Author: "reviewer", UpdatedAt: "2026-05-01T12:15:00Z"},
+			{ID: "c2", Author: "agent-bot", UpdatedAt: "2026-05-01T12:01:00Z"},
+		}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 2 {
+			t.Fatalf("delete+add remark pair with unchanged count failed to wake thread (%d wakes)", got)
+		}
+
+		thFirstPoll := h.CreateThread("first poll edit and viewer approval").Thread
+		firstSeed := pullRequest(15, "feat", "sha1", open)
+		firstSeed.ChecksPassed = 1
+		firstSeed.CommentCount = 1
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thFirstPoll.ID, firstSeed.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilMerged, now)); err != nil {
+			t.Fatal(err)
+		}
+		firstCur := pullRequest(15, "feat", "sha1", open)
+		firstCur.ChecksPassed = 1
+		firstCur.Viewer = "agent-bot"
+		firstCur.CommentCount = 1
+		firstCur.ReviewCount = 1
+		firstCur.ReviewDecision = "APPROVED"
+		firstCur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "e1", Author: "reviewer", UpdatedAt: "2026-05-01T10:00:00Z"},
+			{ID: "v1", Author: "agent-bot", UpdatedAt: "2026-05-01T12:01:00Z"},
+		}
+		firstWatcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{firstCur}
+		}})
+		firstWatcher.now = func() time.Time { return now.Add(2 * time.Minute) }
+		firstWatcher.pollOnce(ctx)
+		if got := watchNotices(t, h, thFirstPoll.ID); got != 0 {
+			t.Fatalf("viewer approval before first batch poll woke thread (%d wakes)", got)
+		}
+
+		thFirstEdit := h.CreateThread("first poll external edit").Thread
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thFirstEdit.ID, firstSeed.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilMerged, now)); err != nil {
+			t.Fatal(err)
+		}
+		editCur := pullRequest(15, "feat", "sha1", open)
+		editCur.ChecksPassed = 1
+		editCur.Viewer = "agent-bot"
+		editCur.CommentCount = 1
+		editCur.Remarks = []domain.PullRequestRemarkDigest{
+			{ID: "e1", Author: "reviewer", UpdatedAt: "2026-05-01T12:01:00Z"},
+		}
+		editWatcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{editCur}
+		}})
+		editWatcher.now = func() time.Time { return now.Add(2 * time.Minute) }
+		editWatcher.pollOnce(ctx)
+		if got := watchNotices(t, h, thFirstEdit.ID); got != 1 {
+			t.Fatalf("external edit before first batch poll failed to wake thread (%d wakes)", got)
+		}
+	})
+
+	t.Run("repeated CI transitions, restarted watches, and failed-to-passed reruns on same SHA each notify", func(t *testing.T) {
+		th := h.CreateThread("repeated ci").Thread
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 14, State: &open, HeadSHA: "sha1",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilMerged,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := pullRequest(14, "feat", "sha1", open)
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{cur}
+		}})
+		watcher.now = func() time.Time { return now }
+
+		cur.ChecksPending, cur.ChecksPassed, cur.ChecksFailed = 0, 0, []string{"ci"}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("first failure expected 1 wake, got %d", got)
+		}
+
+		cur.ChecksPending, cur.ChecksPassed, cur.ChecksFailed = 1, 0, nil
+		watcher.pollOnce(ctx)
+
+		cur.ChecksPending, cur.ChecksPassed, cur.ChecksFailed = 0, 0, []string{"ci"}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 2 {
+			t.Fatalf("second failure after pending on same SHA was suppressed: got %d wakes", got)
+		}
+
+		cur.ChecksPending, cur.ChecksPassed, cur.ChecksFailed = 0, 1, nil
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 3 {
+			t.Fatalf("failed-to-passed rerun between polls on same SHA did not wake: got %d wakes", got)
+		}
+
+		thRestart := h.CreateThread("restarted watch").Thread
+		pendingPR := pullRequest(16, "feat", "sha1", open)
+		pendingPR.ChecksPending = 1
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thRestart.ID, pendingPR.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilChecks, now)); err != nil {
+			t.Fatal(err)
+		}
+		failedPR := pullRequest(16, "feat", "sha1", open)
+		failedPR.ChecksFailed = []string{"ci"}
+		restartWatcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{failedPR}
+		}})
+		restartWatcher.now = func() time.Time { return now.Add(time.Minute) }
+		restartWatcher.pollOnce(ctx)
+		stoppedLink := linkedPullRequest(t, h, thRestart.ID, 16)
+		if stoppedLink.Watching || watchNotices(t, h, thRestart.ID) != 1 {
+			t.Fatalf("first checks-only watch should finish with 1 wake, got watching=%v wakes=%d", stoppedLink.Watching, watchNotices(t, h, thRestart.ID))
+		}
+		restartedLink := pendingPR.Watch(stoppedLink, domain.PullRequestWatchUntilChecks, now.Add(2*time.Minute))
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thRestart.ID, restartedLink); err != nil {
+			t.Fatal(err)
+		}
+		restartWatcher.pollOnce(ctx)
+		if got := watchNotices(t, h, thRestart.ID); got != 2 {
+			t.Fatalf("restarted checks-only watch on same SHA suppressed second failure: got %d wakes", got)
+		}
+
+		if _, err := h.Store.ThreadLinks().DeletePullRequest(ctx, thRestart.ID, "github.com", "owner/repo", 16); err != nil {
+			t.Fatal(err)
+		}
+		rewatchedAfterDelete := pendingPR.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilChecks, now.Add(3*time.Minute))
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thRestart.ID, rewatchedAfterDelete); err != nil {
+			t.Fatal(err)
+		}
+		restartWatcher.pollOnce(ctx)
+		if got := watchNotices(t, h, thRestart.ID); got != 3 {
+			t.Fatalf("rewatch after unlink on same SHA suppressed notification via stale receipt: got %d wakes", got)
+		}
+
+		thStale := h.CreateThread("stale in-flight poll").Thread
+		oldLink := pendingPR.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilChecks, now)
+		oldLink.Number = 17
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thStale.ID, oldLink); err != nil {
+			t.Fatal(err)
+		}
+		staleFailed := pullRequest(17, "feat", "sha1", open)
+		staleFailed.ChecksFailed = []string{"ci"}
+		staleWatcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(batch PullRequestBatch) []PullRequestReadResult {
+			if !slices.Contains(batch.Numbers, 17) {
+				return nil
+			}
+			restarted := pendingPR
+			restarted.Number = 17
+			fresh := restarted.Watch(oldLink, domain.PullRequestWatchUntilChecks, now.Add(time.Minute))
+			if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thStale.ID, fresh); err != nil {
+				t.Errorf("restart watch during poll: %v", err)
+			}
+			return []PullRequestReadResult{staleFailed}
+		}})
+		staleWatcher.now = func() time.Time { return now.Add(time.Minute) }
+		staleWatcher.pollOnce(ctx)
+		afterStale := linkedPullRequest(t, h, thStale.ID, 17)
+		if !afterStale.Watching || watchNotices(t, h, thStale.ID) != 0 {
+			t.Fatalf("stale in-flight poll stopped or woke restarted watch: watching=%v wakes=%d", afterStale.Watching, watchNotices(t, h, thStale.ID))
+		}
+	})
+
+	t.Run("failed SendMessage leaves snapshot intact for retry on next poll", func(t *testing.T) {
+		th := h.CreateThread("retry watch").Thread
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 12, State: &open, HeadSHA: "sha1",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{
+			BaseCommand: domain.NewBaseCommand(th.ID, domain.CmdThreadArchive),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := pullRequest(12, "feat", "sha1", open)
+		cur.ChecksFailed = []string{"ci"}
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{cur}
+		}})
+		watcher.now = func() time.Time { return now }
+
+		watcher.pollOnce(ctx)
+		afterFail := linkedPullRequest(t, h, th.ID, 12)
+		if !afterFail.Watching || afterFail.LastChecks != domain.PullRequestChecksPending {
+			t.Fatalf("failed SendMessage must not advance snapshot or stop watch: %+v", afterFail)
+		}
+
+		if _, err := h.Engine.Dispatch(ctx, domain.ThreadUnarchiveCommand{
+			BaseCommand: domain.NewBaseCommand(th.ID, domain.CmdThreadUnarchive),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		watcher.pollOnce(ctx)
+		afterRetry := linkedPullRequest(t, h, th.ID, 12)
+		if afterRetry.Watching || afterRetry.LastChecks != domain.PullRequestChecksFailed {
+			t.Fatalf("retry after restoring provider did not settle snapshot: %+v", afterRetry)
+		}
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("expected exactly 1 delivered notification on retry, got %d", got)
+		}
+	})
+
+	t.Run("rate-limited host respects cooldown and records LastRateLimitedAt", func(t *testing.T) {
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thread.ID, domain.ThreadLinkedPullRequest{
+			Host: "bitbucket.org", Repository: "team/web", Number: 13, State: &open, HeadSHA: "sha1",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		polls := 0
+		clockNow := now
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequestsWithErr{read: func(batch PullRequestBatch) ([]PullRequestReadResult, error) {
+			if batch.Host != "bitbucket.org" {
+				return nil, nil
+			}
+			polls++
+			return nil, &RateLimitError{Kind: KindBitbucket, Host: "bitbucket.org", RetryAfter: 10 * time.Minute, ResetAt: clockNow.Add(10 * time.Minute), Message: "429"}
+		}})
+		watcher.now = func() time.Time { return clockNow }
+
+		watcher.pollOnce(ctx)
+		watcher.pollOnce(ctx)
+		if polls != 1 {
+			t.Fatalf("expected 1 poll before cooldown paused polling, got %d", polls)
+		}
+		pr, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, thread.ID, "bitbucket.org", "team/web", 13)
+		if err != nil || !found || pr.LastRateLimitedAt == nil {
+			t.Fatalf("expected LastRateLimitedAt recorded on rate-limited link, got %+v found=%v err=%v", pr, found, err)
+		}
+		clockNow = clockNow.Add(11 * time.Minute)
+		watcher.pollOnce(ctx)
+		if polls != 2 {
+			t.Fatalf("expected polling to resume after cooldown expired, got %d polls", polls)
+		}
+
+		branchThread := h.CreateThread("partial branch link", func(in *orchestrator.CreateThreadInput) {
+			in.CreateWorktree, in.Branch = true, "partial-branch"
+		}).Thread
+		partialPR := pullRequest(18, "partial-branch", "sha18", open)
+		partialPR.Host = "gitlab.example"
+		partialWatcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequestsWithErr{read: func(batch PullRequestBatch) ([]PullRequestReadResult, error) {
+			if slices.Contains(batch.HeadBranches, "partial-branch") {
+				return []PullRequestReadResult{partialPR}, &RateLimitError{
+					Kind: KindGitLab, Host: "gitlab.example", RetryAfter: 5 * time.Minute, ResetAt: clockNow.Add(5 * time.Minute), Message: "429",
+				}
+			}
+			return nil, nil
+		}})
+		partialWatcher.now = func() time.Time { return clockNow }
+		partialWatcher.pollOnce(ctx)
+		linkedPartial, foundPartial, err := h.Store.ThreadLinks().GetPullRequest(ctx, branchThread.ID, "gitlab.example", "owner/repo", 18)
+		if err != nil || !foundPartial || linkedPartial.Number != 18 {
+			t.Fatalf("branch discovery discarded partial PR returned alongside rate-limit error: found=%v err=%v", foundPartial, err)
+		}
+	})
 }

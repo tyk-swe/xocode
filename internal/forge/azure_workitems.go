@@ -305,6 +305,29 @@ func azurePickState(states []azureState, want string) (string, bool) {
 	return "", false
 }
 
+func azureStateCategory(states []azureState, current string) string {
+	if i := slices.IndexFunc(states, func(s azureState) bool { return strings.EqualFold(s.Name, current) }); i >= 0 {
+		return states[i].Category
+	}
+	return ""
+}
+
+func azureStateSatisfies(states []azureState, current, want string) bool {
+	trimmed := strings.TrimSpace(want)
+	if strings.EqualFold(current, trimmed) {
+		return true
+	}
+	category := azureStateCategory(states, current)
+	switch strings.ToLower(trimmed) {
+	case "open", "reopen":
+		return category == "Proposed" || category == "InProgress"
+	case "closed", "close":
+		return category == "Completed" || category == "Resolved" || category == "Removed"
+	default:
+		return false
+	}
+}
+
 func (c *azureClient) SetIssueState(ctx context.Context, _ string, keyOrURL, state string) (IssueItem, error) {
 	ref, err := c.workItemRef(keyOrURL)
 	if err != nil {
@@ -313,6 +336,9 @@ func (c *azureClient) SetIssueState(ctx context.Context, _ string, keyOrURL, sta
 	item, states, err := c.readWorkItem(ctx, ref)
 	if err != nil {
 		return IssueItem{}, err
+	}
+	if azureStateSatisfies(states, item.Fields.State, state) {
+		return c.issueItem(ref.project, item, states), nil
 	}
 	target, ok := azurePickState(states, state)
 	if !ok {

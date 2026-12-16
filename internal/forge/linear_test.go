@@ -255,3 +255,101 @@ func TestLinearTrackerRefusesIssuesOutsideLinear(t *testing.T) {
 		t.Fatal("an unknown tracker kind was accepted")
 	}
 }
+
+func TestLinearPaginatesTeamDetailsAndSearchesExactIssueNumber(t *testing.T) {
+	t.Parallel()
+	var listFilters []map[string]any
+	var createdInput map[string]any
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case strings.Contains(body.Query, "query XoTeam("):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"teams": map[string]any{"nodes": []map[string]any{{
+					"id": "team-eng",
+					"labels": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "lbl-1"},
+						"nodes":    []map[string]any{{"id": "l-1", "name": "Bug"}},
+					},
+					"members": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "mem-1"},
+						"nodes":    []map[string]any{{"id": "u-1", "name": "Ana", "displayName": "ana", "email": "ana@example.com"}},
+					},
+				}}},
+				"issueLabels": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "ws-1"},
+					"nodes":    []map[string]any{{"id": "w-1", "name": "Security"}},
+				},
+			}})
+		case strings.Contains(body.Query, "query XoTeamLabels("):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"team": map[string]any{"labels": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"nodes":    []map[string]any{{"id": "l-251", "name": "Page2Team"}},
+				}},
+			}})
+		case strings.Contains(body.Query, "query XoTeamMembers("):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"team": map[string]any{"members": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"nodes":    []map[string]any{{"id": "u-251", "name": "Zoe", "displayName": "zoe", "email": "zoe@example.com"}},
+				}},
+			}})
+		case strings.Contains(body.Query, "query XoWorkspaceLabels("):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"issueLabels": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+					"nodes":    []map[string]any{{"id": "w-251", "name": "Page2Workspace"}},
+				},
+			}})
+		case strings.Contains(body.Query, "mutation XoIssueCreate("):
+			createdInput, _ = body.Variables["input"].(map[string]any)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"issueCreate": map[string]any{"success": true, "issue": map[string]any{
+					"id": "i-99", "identifier": "ENG-99", "title": "Paged", "url": "https://linear.app/team/issue/ENG-99/paged",
+					"state": map[string]any{"name": "Todo", "type": "unstarted"},
+					"team":  map[string]any{"key": "ENG", "states": map[string]any{"nodes": []map[string]any{}}},
+				}},
+			}})
+		case strings.Contains(body.Query, "query XoIssues("):
+			filter, _ := body.Variables["filter"].(map[string]any)
+			listFilters = append(listFilters, filter)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"issues": map[string]any{"nodes": []map[string]any{}}}})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newLinearClient(srv.Client(), srv.URL, "ENG", "lin_key")
+	created, err := client.CreateIssue(context.Background(), "", "Paged", "", []string{"Page2Team", "Page2Workspace"}, []string{"zoe@example.com"})
+	if err != nil || created.Key != "ENG-99" {
+		t.Fatalf("CreateIssue with paginated member and labels = %+v, %v", created, err)
+	}
+	if createdInput["assigneeId"] != "u-251" {
+		t.Fatalf("paginated assignee not resolved: %+v", createdInput)
+	}
+	rawLabels, _ := json.Marshal(createdInput["labelIds"])
+	if string(rawLabels) != `["l-251","w-251"]` {
+		t.Fatalf("paginated labels not resolved: %s", rawLabels)
+	}
+
+	for _, q := range []string{"ENG-123", "#123"} {
+		if _, err := client.ListIssues(context.Background(), "", "open", q, 10); err != nil {
+			t.Fatalf("ListIssues(%q): %v", q, err)
+		}
+	}
+	if len(listFilters) != 2 {
+		t.Fatalf("expected 2 ListIssues queries, got %d", len(listFilters))
+	}
+	for i, f := range listFilters {
+		raw, _ := json.Marshal(f)
+		if !strings.Contains(string(raw), `{"number":{"eq":123}}`) {
+			t.Fatalf("filter %d missing exact number clause: %s", i, raw)
+		}
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -315,5 +316,52 @@ func TestBitbucketPullRequestWritesFollowItsAPI(t *testing.T) {
 	}
 	if strings.Count(calls, "/merge?") != 2 || strings.Contains(calls, "/approve") {
 		t.Errorf("a merge or review went through after its head moved:\n%s", calls)
+	}
+}
+
+func TestBitbucketRateLimitHonorsRetryAfterCooldown(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	if got := parseRetryAfter("600", now); got != 600*time.Second {
+		t.Fatalf("parseRetryAfter(600) = %v, want 10m", got)
+	}
+	httpDate := now.Add(5 * time.Minute).UTC().Format(http.TimeFormat)
+	if got := parseRetryAfter(httpDate, now); got != 5*time.Minute {
+		t.Fatalf("parseRetryAfter(HTTP-date) = %v, want 5m", got)
+	}
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	limiter := newRateLimiter()
+	clockNow := now
+	limiter.now = func() time.Time { return clockNow }
+	client := newBitbucketClientWithLimiter(srv.Client(), Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Secret: "tok"}, limiter)
+	client.api.base = srv.URL
+
+	_, err := client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7, 8}})
+	var rl *RateLimitError
+	if !errors.As(err, &rl) || rl.RetryAfter != 10*time.Minute {
+		t.Fatalf("first ReadPRs err = %v, want *RateLimitError with 10m RetryAfter", err)
+	}
+	if hits != 1 {
+		t.Fatalf("expected ReadPRs to stop immediately on 429 without requesting PR #8, got %d HTTP hits", hits)
+	}
+
+	_, err2 := client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7}})
+	if !errors.As(err2, &rl) || hits != 1 {
+		t.Fatalf("subsequent GET during cooldown should fail locally without hitting server: err=%v hits=%d", err2, hits)
+	}
+
+	clockNow = clockNow.Add(11 * time.Minute)
+	_, _ = client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7}})
+	if hits != 2 {
+		t.Fatalf("expected GET after cooldown expiry to reach server, got %d hits", hits)
 	}
 }

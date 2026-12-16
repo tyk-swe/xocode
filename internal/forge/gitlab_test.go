@@ -307,3 +307,93 @@ func TestRemotesThatAreNotGitLabStayOnTheirOwnHost(t *testing.T) {
 		t.Fatalf("a Bitbucket Data Center pull request returned %v, want ErrUnsupported before its login is sent to Bitbucket Cloud", err)
 	}
 }
+
+func TestGitLabOpenFromBranchPaginatesAndInlineReviewPreservesRenameAndContextLines(t *testing.T) {
+	t.Parallel()
+	const projectPath = "/api/v4/projects/team%2Fweb"
+	var discussions []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == projectPath+"/merge_requests":
+			if r.URL.Query().Get("page") == "2" {
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"iid": 42, "project_id": 10, "source_project_id": 10, "source_branch": "feature"},
+				})
+				return
+			}
+			w.Header().Set("X-Next-Page", "2")
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"iid": 99, "project_id": 10, "source_project_id": 77, "source_branch": "feature"},
+			})
+		case r.Method == http.MethodGet && r.URL.EscapedPath() == projectPath+"/merge_requests/42":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid": 42, "project_id": 10, "source_project_id": 10, "sha": fakeHeadSHA, "web_url": "https://gitlab.example/team/web/-/merge_requests/42",
+				"diff_refs": map[string]any{"base_sha": "base1", "start_sha": "start1", "head_sha": fakeHeadSHA},
+			})
+		case r.Method == http.MethodPost && r.URL.EscapedPath() == projectPath+"/merge_requests/42/discussions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			discussions = append(discussions, body)
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "d1"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newGitLabClient(srv.Client(), Remote{Kind: KindGitLab, Host: "gitlab.example", Repository: "team/web", WebURL: srv.URL}, Credential{Secret: "tok"})
+	own, err := client.openFromBranch(context.Background(), "feature")
+	if err != nil || !slices.Equal(own, []int{42}) {
+		t.Fatalf("openFromBranch across pages = %v, %v; want [42]", own, err)
+	}
+
+	if _, err := client.ReviewPR(context.Background(), ReviewPRInput{
+		Target:          PullRequestIdentity{Number: 42},
+		Verdict:         "comment",
+		ExpectedHeadSHA: fakeHeadSHA,
+		Comments: []ReviewLineComment{{
+			Path:    "new.go",
+			OldPath: "old.go",
+			Line:    14,
+			OldLine: 10,
+			Side:    "RIGHT",
+			Body:    "Renamed context line",
+		}},
+	}); err != nil {
+		t.Fatalf("ReviewPR rename+context: %v", err)
+	}
+	if len(discussions) != 1 {
+		t.Fatalf("expected 1 discussion posted, got %d", len(discussions))
+	}
+	pos, _ := discussions[0]["position"].(map[string]any)
+	if pos["old_path"] != "old.go" || pos["new_path"] != "new.go" || pos["old_line"] != float64(10) || pos["new_line"] != float64(14) {
+		t.Fatalf("unexpected GitLab diff position: %+v", pos)
+	}
+
+	var rlHits int
+	rlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/version" {
+			w.Header().Set("X-Gitlab-Meta", `{"correlation_id":"1"}`)
+			_, _ = w.Write([]byte(`{"version":"17.0"}`))
+			return
+		}
+		rlHits++
+		w.Header().Set("Retry-After", "600")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"message":"rate limited"}`))
+	}))
+	t.Cleanup(rlSrv.Close)
+	router := NewRouter(nil, rlSrv.Client(), func(context.Context, string, Remote) (Credential, error) {
+		return Credential{Secret: "tok"}, nil
+	})
+	prURL := rlSrv.URL + "/team/web/-/merge_requests/42"
+	_, err = router.ReadPR(context.Background(), "", PullRequestIdentity{URL: prURL}, nil)
+	var rl *RateLimitError
+	if !errors.As(err, &rl) || rlHits != 1 {
+		t.Fatalf("first GitLab ReadPR err=%v hits=%d, want *RateLimitError with 1 hit", err, rlHits)
+	}
+	_, err2 := router.ReadPR(context.Background(), "", PullRequestIdentity{URL: prURL}, nil)
+	if !errors.As(err2, &rl) || rlHits != 1 {
+		t.Fatalf("second GitLab ReadPR during router cooldown should not hit server: err=%v hits=%d", err2, rlHits)
+	}
+}
