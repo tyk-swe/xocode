@@ -86,8 +86,14 @@ func (b *toolkitBuilder) handleAttachmentPrepareUpload(_ context.Context, input 
 		return nil, fail(ErrCodeInvalidRequest, "image exceeds the image size limit")
 	}
 	token := rand.Text()
-	expiresAt := time.Now().Add(10 * time.Minute)
-	baseURL, ok := b.uploads.prepare(token, pendingUpload{ID: token, Owner: b.scope.ThreadID, uploadInfo: metadata, ExpiresAt: expiresAt})
+	expiresAt := b.uploads.now().Add(10 * time.Minute)
+	baseURL, ok := b.uploads.prepare(token, pendingUpload{
+		ID:         token,
+		Owner:      b.scope.ThreadID,
+		SessionID:  b.scope.SessionID,
+		uploadInfo: metadata,
+		ExpiresAt:  expiresAt,
+	})
 	if !ok {
 		return nil, fail(ErrCodeCapabilityDenied, "attachment uploads are unavailable")
 	}
@@ -178,7 +184,7 @@ func withUploads[T any](ctx context.Context, b *toolkitBuilder, commandID domain
 	})
 	for _, up := range uploads {
 		if err != nil {
-			b.uploads.prepare(up.ID, up)
+			b.uploads.restore(up)
 		} else {
 			up.remove()
 		}

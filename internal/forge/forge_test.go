@@ -156,7 +156,9 @@ func TestCreatePRPublishesOnlyTheNamedLocalBranch(t *testing.T) {
 	git(repo, "branch", "private")
 	git(repo, "remote", "add", "origin", remote)
 	ghBin := filepath.Join(dir, "gh")
-	if err := os.WriteFile(ghBin, []byte("#!/bin/sh\necho https://github.com/example/app/pull/7\n"), 0o755); err != nil {
+	ghArgsFile := filepath.Join(dir, "gh-args.txt")
+	ghScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n  echo '{\"headRefName\":\"fork-resolved-branch\"}'\n  exit 0\nfi\necho \"$@\" > %q\necho https://github.com/example/app/pull/7\n", ghArgsFile)
+	if err := os.WriteFile(ghBin, []byte(ghScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	client := &GitHubClient{Binary: ghBin}
@@ -179,6 +181,18 @@ func TestCreatePRPublishesOnlyTheNamedLocalBranch(t *testing.T) {
 	}
 	if refs, upstream := published(), git(repo, "rev-parse", "--abbrev-ref", "feature@{upstream}"); refs != "refs/heads/feature" || upstream != "origin/feature" {
 		t.Fatalf("pushing feature published %q with upstream %q", refs, upstream)
+	}
+	git(repo, "checkout", "feature")
+	inferred, created, err := client.CreatePR(context.Background(), CreatePRInput{Cwd: repo, Title: "Inferred head", Body: "Body"})
+	if err != nil || !created || inferred.HeadBranch != "fork-resolved-branch" {
+		t.Fatalf("CreatePR with omitted head = (%+v, %v, %v), want HeadBranch=fork-resolved-branch", inferred, created, err)
+	}
+	rawArgs, err := os.ReadFile(ghArgsFile)
+	if err != nil {
+		t.Fatalf("ReadFile(gh-args): %v", err)
+	}
+	if strings.Contains(string(rawArgs), "--head") {
+		t.Fatalf("omitted Head must not pass --head to gh pr create, got args %q", string(rawArgs))
 	}
 }
 

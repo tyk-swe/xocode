@@ -1,6 +1,8 @@
 package mcpserver_test
 
 import (
+	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1342,9 +1345,9 @@ func (f *recordingForge) recorded() []string {
 
 func (f *recordingForge) Available(context.Context, string) bool { return true }
 
-func (f *recordingForge) CreatePR(context.Context, forge.CreatePRInput) (forge.PullRequestIdentity, bool, error) {
+func (f *recordingForge) CreatePR(_ context.Context, in forge.CreatePRInput) (forge.CreatePRResult, bool, error) {
 	f.record("CreatePR")
-	return examplePR, true, nil
+	return forge.CreatePRResult{PullRequestIdentity: examplePR, HeadBranch: cmp.Or(in.Head, "feature/inferred")}, true, nil
 }
 
 func (f *recordingForge) UpdatePR(context.Context, forge.UpdatePRInput) (forge.PullRequestIdentity, error) {
@@ -1504,8 +1507,8 @@ func (gitLabForge) ReadIssue(_ context.Context, _ string, key string) (forge.Iss
 	return forge.IssueItem{Host: gitLabMR.Host, Scope: gitLabMR.Repository, Key: iid, URL: "https://gitlab.example/team/web/-/issues/" + iid}, nil
 }
 
-func (gitLabForge) CreatePR(context.Context, forge.CreatePRInput) (forge.PullRequestIdentity, bool, error) {
-	return gitLabMR, true, errors.New("could not label it: team/web has no label named speed")
+func (gitLabForge) CreatePR(context.Context, forge.CreatePRInput) (forge.CreatePRResult, bool, error) {
+	return forge.CreatePRResult{PullRequestIdentity: gitLabMR, HeadBranch: "feature/gitlab"}, true, errors.New("could not label it: team/web has no label named speed")
 }
 
 func (gitLabForge) MergePR(context.Context, forge.MergePRInput) (forge.PullRequestIdentity, *domain.PullRequestState, error) {
@@ -3451,5 +3454,578 @@ func TestProjectUpdateConcurrentDisjointFieldsPreserveBoth(t *testing.T) {
 	}
 	if got.Title != "Renamed Project" || !got.DefaultUseWorktree {
 		t.Fatalf("concurrent project updates clobbered a field: title=%q defaultUseWorktree=%v", got.Title, got.DefaultUseWorktree)
+	}
+}
+
+func TestScheduledTaskUnboundUsesDedicatedWorktreeAndRejectsDeletedEdit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Scheduler = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	})
+	remote := filepath.Join(t.TempDir(), "remote.git")
+	runGit := func(dir string, args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	if err := os.MkdirAll(remote, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(remote, "init", "--bare")
+	curBranch := runGit(h.RepoDir, "symbolic-ref", "--short", "HEAD")
+	runGit(h.RepoDir, "remote", "add", "origin", remote)
+	runGit(h.RepoDir, "push", "-u", "origin", curBranch)
+	workspace := h.RepoDir
+
+	_, granted := runningThread(t, h, "Schedule caller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	created := reply[domain.ScheduledTask](t, session, "schedule_task", map[string]any{
+		"prompt":              "Check repo health",
+		"bindToCurrentThread": false,
+		"schedule":            map[string]any{"type": "interval", "everyMs": 60_000},
+	})
+	wantBase := "origin/" + curBranch
+	if !created.UseWorktree || !created.StartFromOrigin || created.BaseBranch != wantBase {
+		t.Fatalf("unbound scheduled task should configure worktree from %s, got %+v", wantBase, created)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"healthy"}})
+	ran := reply[struct {
+		ThreadID *domain.ThreadID `json:"threadId"`
+	}](t, session, "run_scheduled_task_now", map[string]any{"taskId": string(created.ID)})
+	if ran.ThreadID == nil {
+		t.Fatal("expected run_scheduled_task_now to create a thread")
+	}
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(ctx, *ran.ThreadID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	if !proj.Thread.IsIsolatedWorktree() || proj.Thread.WorktreePath == workspace {
+		t.Fatalf("expected unbound scheduled task thread in isolated worktree, got worktree=%q branch=%q", proj.Thread.WorktreePath, proj.Thread.Branch)
+	}
+
+	rebound := reply[domain.ScheduledTask](t, session, "schedule_task", map[string]any{
+		"scheduledTaskId":     string(created.ID),
+		"bindToCurrentThread": true,
+	})
+	if rebound.UseWorktree || rebound.StartFromOrigin || rebound.BaseBranch != "" || rebound.BoundThreadID == nil {
+		t.Fatalf("binding task should clear worktree strategy, got %+v", rebound)
+	}
+
+	deleted := reply[struct {
+		Deleted bool `json:"deleted"`
+	}](t, session, "delete_scheduled_task", map[string]any{"scheduledTaskId": string(created.ID)})
+	if !deleted.Deleted {
+		t.Fatal("expected delete_scheduled_task to delete task")
+	}
+	if text, isErr := call(t, session, "schedule_task", map[string]any{
+		"scheduledTaskId": string(created.ID),
+		"prompt":          "Do not resurrect",
+	}); !isErr || !strings.Contains(text, "not found") {
+		t.Fatalf("expected schedule_task edit of deleted task to fail with not found, got isErr=%v text=%q", isErr, text)
+	}
+
+	legacyMainThread := h.CreateThread("Legacy main checkout").Thread.ID
+	legacyID := domain.NewScheduledTaskID()
+	now := time.Now().UTC()
+	if err := h.Store.ScheduledTasks().Upsert(ctx, domain.ScheduledTask{
+		ID:              legacyID,
+		ProjectID:       h.Project.ID,
+		ThreadID:        &legacyMainThread,
+		FreshSession:    true,
+		Title:           "Legacy unbound",
+		Prompt:          "Run legacy check",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:  domain.ModelSelection{InstanceID: h.Mock.InstanceID()},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}); err != nil {
+		t.Fatalf("Upsert legacy task: %v", err)
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"legacy ok"}})
+	legacyRan := reply[struct {
+		ThreadID *domain.ThreadID `json:"threadId"`
+	}](t, session, "run_scheduled_task_now", map[string]any{"taskId": string(legacyID)})
+	if legacyRan.ThreadID == nil || *legacyRan.ThreadID == legacyMainThread {
+		t.Fatalf("expected legacy FreshSession run_scheduled_task_now to replace main-checkout thread %s, got %v", legacyMainThread, legacyRan.ThreadID)
+	}
+	legacyProj, ok, err := h.Engine.Threads.GetThreadProjection(ctx, *legacyRan.ThreadID)
+	if err != nil || !ok || !legacyProj.Thread.IsIsolatedWorktree() || legacyProj.Thread.WorktreePath == workspace {
+		t.Fatalf("legacy unbound schedule should run in an isolated worktree, got ok=%v err=%v wt=%q", ok, err, legacyProj.Thread.WorktreePath)
+	}
+}
+
+func TestTaskStatusReportsTerminalRunStatusWhileWaitingForBackgroundWork(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"initial pass complete"}})
+	started := reply[struct {
+		TaskID        domain.NodeID    `json:"taskId"`
+		ChildThreadID *domain.ThreadID `json:"childThreadId"`
+	}](t, session, "delegate_task", map[string]any{
+		"task": "Run background check",
+		"mode": "async",
+	})
+	if started.ChildThreadID == nil {
+		t.Fatal("missing childThreadId")
+	}
+	h.WaitFor(*started.ChildThreadID, "child run completed", func(p domain.ThreadProjection) bool {
+		run, ok := p.LatestStartedRun()
+		return ok && run.Status == domain.RunStatusCompleted
+	})
+
+	if err := h.Store.WithTx(ctx, func(tx *store.Tx) error {
+		childProj, ok, err := tx.Projections().Get(ctx, *started.ChildThreadID)
+		if err != nil || !ok {
+			return fmt.Errorf("child projection missing: ok=%v err=%v", ok, err)
+		}
+		childProj.Thread.BackgroundWaits = []domain.BackgroundWaitTask{{TaskID: "bg_1", Kind: "command", Description: "waiting", Awaited: true}}
+		if err := tx.Projections().Upsert(ctx, childProj, 999); err != nil {
+			return err
+		}
+		parentProj, ok, err := tx.Projections().Get(ctx, parent)
+		if err != nil || !ok {
+			return fmt.Errorf("parent projection missing: ok=%v err=%v", ok, err)
+		}
+		for i := range parentProj.Subagents {
+			if parentProj.Subagents[i].ID == started.TaskID {
+				parentProj.Subagents[i].Status = domain.SubagentStatusRunning
+				parentProj.Subagents[i].CompletedAt = nil
+			}
+		}
+		return tx.Projections().Upsert(ctx, parentProj, 999)
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := reply[struct {
+		Status               domain.SubagentStatus  `json:"status"`
+		WorkState            string                 `json:"workState"`
+		LatestTerminalStatus *domain.SubagentStatus `json:"latestTerminalStatus"`
+	}](t, session, "task_status", map[string]any{"taskId": string(started.TaskID)})
+	if st.Status != domain.SubagentStatusRunning {
+		t.Fatalf("expected task status running, got %q", st.Status)
+	}
+	if st.LatestTerminalStatus == nil || *st.LatestTerminalStatus != domain.SubagentStatusCompleted {
+		t.Fatalf("expected latestTerminalStatus=completed from terminal run, got %v", st.LatestTerminalStatus)
+	}
+}
+
+func TestPullRequestCreateReturnsResolvedHeadBranch(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = &recordingForge{}
+	})
+	_, granted := runningThread(t, h, "PR creator", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	created := reply[struct {
+		HeadBranch string `json:"headBranch"`
+		Created    bool   `json:"created"`
+	}](t, session, "pull_request_create", map[string]any{
+		"title": "Add fix",
+		"body":  "Details",
+	})
+	if !created.Created || created.HeadBranch != "feature/inferred" {
+		t.Fatalf("pull_request_create omitted head = %+v, want headBranch=feature/inferred", created)
+	}
+}
+
+func TestAbandonedCompletedUploadsExpireAndCleanOnRevoke(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	runDir := t.TempDir()
+	storeDir := t.TempDir()
+	attStore, err := attachment.New(storeDir)
+	if err != nil {
+		t.Fatalf("attachment.New: %v", err)
+	}
+	srv := mcpserver.New(mcpserver.Config{
+		RunDir:             runDir,
+		CompletedUploadTTL: 60 * time.Millisecond,
+		UploadSweepPeriod:  20 * time.Millisecond,
+	})
+	if err := srv.Serve(mcpserver.Backend{
+		Engine:      h.Engine,
+		Store:       h.Store,
+		Registry:    h.Registry,
+		Attachments: &attStore,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	thread := h.CreateThread("Uploads").Thread
+	grantFor := func(sessID domain.ProviderSessionID) (provider.ToolServer, *mcp.ClientSession) {
+		granted, ok := srv.Grant(orchestrator.ToolGrantRequest{
+			SessionID:          sessID,
+			ThreadID:           thread.ID,
+			ProjectID:          h.Project.ID,
+			ProviderInstanceID: h.Mock.InstanceID(),
+			Driver:             domain.DriverMock,
+		})
+		if !ok {
+			t.Fatal("Grant failed")
+		}
+		return granted, agent(t, overHTTP(granted))
+	}
+
+	uploadFile := func(session *mcp.ClientSession, name, body string) string {
+		prep := reply[struct {
+			AttachmentID string `json:"attachmentId"`
+			UploadURL    string `json:"uploadUrl"`
+		}](t, session, "xo_attachment_prepare_upload", map[string]any{
+			"upload": map[string]any{"name": name, "type": "file"},
+		})
+		resp, err := http.Post(prep.UploadURL, "application/octet-stream", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST upload: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST upload status = %d", resp.StatusCode)
+		}
+		return prep.AttachmentID
+	}
+
+	sessRevoke := domain.NewProviderSessionID()
+	granted1, client1 := grantFor(sessRevoke)
+	att1 := uploadFile(client1, "revoked.txt", "hello revoke")
+	matchesBefore, _ := filepath.Glob(filepath.Join(granted1.ConfigDir, "upload-*", "revoked.txt"))
+	if len(matchesBefore) != 1 {
+		t.Fatalf("expected uploaded temp file before revoke, got %v", matchesBefore)
+	}
+	srv.Revoke(sessRevoke)
+	if _, err := os.Stat(matchesBefore[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected revoked session upload file deleted, stat err=%v", err)
+	}
+
+	sessExpire := domain.NewProviderSessionID()
+	granted2, client2 := grantFor(sessExpire)
+	att2 := uploadFile(client2, "expired.txt", "hello expire")
+	matches2, _ := filepath.Glob(filepath.Join(granted2.ConfigDir, "upload-*", "expired.txt"))
+	if len(matches2) != 1 {
+		t.Fatalf("expected uploaded temp file before expiry, got %v", matches2)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(matches2[0]); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(matches2[0]); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected expired completed upload file swept from disk, stat err=%v", err)
+	}
+	if !refused(client2, "xo_thread_send_attachments", map[string]any{"attachmentIds": []string{att2}}) {
+		t.Fatalf("expected expired upload %s to be rejected on send", att2)
+	}
+	_ = att1
+	_ = ctx
+}
+
+func TestCreateThreadsInheritsCallerWorktree(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, _ := serveHarness(t, t.TempDir())
+	wtDir := t.TempDir()
+	_, granted := runningThread(t, h, "Worktree caller", func(in *orchestrator.CreateThreadInput) {
+		in.RuntimeMode = domain.RuntimeModeFullAccess
+		in.InteractionMode = domain.InteractionModeDefault
+		in.WorktreePath = wtDir
+		in.Branch = "feature/caller-wt"
+	})
+	session := agent(t, overHTTP(granted))
+
+	created := reply[struct {
+		Threads []struct {
+			ThreadID domain.ThreadID `json:"threadId"`
+		} `json:"threads"`
+	}](t, session, "create_threads", map[string]any{
+		"threads": []map[string]any{{"title": "Sibling A"}},
+	})
+	if len(created.Threads) != 1 {
+		t.Fatalf("expected 1 created thread, got %+v", created)
+	}
+	got, found, err := h.Engine.Threads.GetThreadProjection(ctx, created.Threads[0].ThreadID)
+	if err != nil || !found {
+		t.Fatalf("GetThreadProjection: found=%v err=%v", found, err)
+	}
+	if got.Thread.WorktreePath != wtDir || got.Thread.Branch != "feature/caller-wt" {
+		t.Fatalf("create_threads lost caller worktree: got path=%q branch=%q, want %q / %q", got.Thread.WorktreePath, got.Thread.Branch, wtDir, "feature/caller-wt")
+	}
+}
+
+func TestThreadReadAcknowledgesCompletedChildResult(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, _ := serveHarness(t, t.TempDir())
+	parent, tools := runningThread(t, h, "Parent reader")
+	session := agent(t, overHTTP(tools))
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"child final answer"}})
+	started := reply[struct {
+		TaskID        domain.NodeID    `json:"taskId"`
+		ChildThreadID *domain.ThreadID `json:"childThreadId"`
+	}](t, session, "delegate_task", map[string]any{
+		"task":           "Produce answer",
+		"mode":           "async",
+		"completionWake": "settled_only",
+	})
+	waitForStatus(t, h, parent, started.TaskID, domain.SubagentStatusCompleted)
+
+	childProj, ok, err := h.Engine.Threads.GetThreadProjection(ctx, *started.ChildThreadID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection(child): ok=%v err=%v", ok, err)
+	}
+	assistantIdx := slices.IndexFunc(childProj.VisibleTurnItems, func(row domain.ProjectedTurnItem) bool {
+		return row.Item.Type == domain.TurnItemAssistantMessage
+	})
+	if assistantIdx < 1 {
+		t.Fatalf("expected user item before assistant item, got %+v", childProj.VisibleTurnItems)
+	}
+	assistantRow := childProj.VisibleTurnItems[assistantIdx]
+	userOnly := reply[struct {
+		Items []struct {
+			ItemID string `json:"itemId"`
+		} `json:"items"`
+	}](t, session, "xo_thread_read", map[string]any{
+		"threadId":       string(*started.ChildThreadID),
+		"beforePosition": assistantRow.Position,
+		"limit":          1,
+	})
+	if len(userOnly.Items) != 1 {
+		t.Fatalf("expected 1 earlier item, got %+v", userOnly.Items)
+	}
+	parentBefore, ok, err := h.Engine.Threads.GetThreadProjection(ctx, parent)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	idxBefore := slices.IndexFunc(parentBefore.Subagents, func(s domain.Subagent) bool { return s.ID == started.TaskID })
+	if idxBefore < 0 || parentBefore.Subagents[idxBefore].DeliveryState != "" {
+		t.Fatalf("reading only earlier child message must not acknowledge task, got %+v", parentBefore.Subagents)
+	}
+
+	lastItemID := string(assistantRow.Item.ID)
+	_ = reply[struct {
+		Items []struct {
+			Text string `json:"text"`
+		} `json:"items"`
+	}](t, session, "xo_thread_read", map[string]any{
+		"threadId":   string(*started.ChildThreadID),
+		"itemId":     lastItemID,
+		"textOffset": 9999,
+	})
+	parentPastEnd, _, err := h.Engine.Threads.GetThreadProjection(ctx, parent)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	if parentPastEnd.Subagents[idxBefore].DeliveryState != "" {
+		t.Fatalf("reading past end of child result must not acknowledge task, got %+v", parentPastEnd.Subagents[idxBefore])
+	}
+
+	page := reply[struct {
+		Items []struct {
+			ItemID string `json:"itemId"`
+		} `json:"items"`
+	}](t, session, "xo_thread_read", map[string]any{
+		"threadId": string(*started.ChildThreadID),
+		"limit":    1,
+	})
+	if len(page.Items) == 0 {
+		t.Fatal("expected at least one item in child thread")
+	}
+
+	parentProj, ok, err := h.Engine.Threads.GetThreadProjection(ctx, parent)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	idx := slices.IndexFunc(parentProj.Subagents, func(s domain.Subagent) bool { return s.ID == started.TaskID })
+	if idx < 0 || parentProj.Subagents[idx].DeliveryState != domain.SubagentDeliveryAcknowledged {
+		t.Fatalf("expected xo_thread_read covering child terminal result to acknowledge task, got %+v", parentProj.Subagents)
+	}
+}
+
+func TestBridgeSurvivesMalformedStdioJSONLine(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	h, _ := serveHarness(t, t.TempDir())
+	_, granted := runningThread(t, h, "Bridge caller")
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer func() {
+		_ = inW.Close()
+		_ = outR.Close()
+	}()
+	bridgeErr := make(chan error, 1)
+	go func() {
+		defer func() {
+			_ = inR.Close()
+			_ = outW.Close()
+		}()
+		bridgeErr <- mcpserver.Bridge(ctx, granted, inR, outW)
+	}()
+
+	reader := bufio.NewReader(outR)
+	if _, err := io.WriteString(inW, "{not valid json\n"); err != nil {
+		t.Fatalf("write malformed line: %v", err)
+	}
+	errLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read parse error response: %v", err)
+	}
+	var rpcErr struct {
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(errLine), &rpcErr); err != nil || rpcErr.Error.Code != -32700 {
+		t.Fatalf("expected JSON-RPC -32700 parse error line, got %q (err=%v)", errLine, err)
+	}
+
+	initReq := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}` + "\n"
+	if _, err := io.WriteString(inW, initReq); err != nil {
+		t.Fatalf("write initialize after parse error: %v", err)
+	}
+	initRespLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read initialize response after parse error: %v", err)
+	}
+	var initResp struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(initRespLine), &initResp); err != nil || initResp.ID != 1 || len(initResp.Result) == 0 {
+		t.Fatalf("expected valid initialize response after malformed line, got %q (err=%v)", initRespLine, err)
+	}
+
+	dupBatch := `[{"jsonrpc":"2.0","id":2,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"ping"}]` + "\n"
+	if _, err := io.WriteString(inW, dupBatch); err != nil {
+		t.Fatalf("write disallowed batch: %v", err)
+	}
+	batchErrLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read batch invalid request error: %v", err)
+	}
+	rpcErr.Error.Code = 0
+	if err := json.Unmarshal([]byte(batchErrLine), &rpcErr); err != nil || rpcErr.Error.Code != -32600 {
+		t.Fatalf("expected JSON-RPC -32600 for disallowed/duplicate batch, got %q (err=%v)", batchErrLine, err)
+	}
+
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n"); err != nil {
+		t.Fatalf("write ping after bad batch: %v", err)
+	}
+	pingLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read ping response after bad batch: %v", err)
+	}
+	var pingResp struct {
+		ID int `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(pingLine), &pingResp); err != nil || pingResp.ID != 3 {
+		t.Fatalf("expected valid ping response after rejected batch, got %q (err=%v)", pingLine, err)
+	}
+	_ = inW.Close()
+	_ = outR.Close()
+	cancel()
+	<-bridgeErr
+}
+
+func TestWorkflowStoreSetRequiresValueField(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, granted := runningThread(t, h, "Workflow KV caller")
+	session := agent(t, overHTTP(granted))
+
+	if text, isErr := call(t, session, "xo_workflow", map[string]any{
+		"action": "store_set",
+		"key":    "status",
+		"value":  "keep",
+	}); isErr {
+		t.Fatalf("initial store_set failed: %s", text)
+	}
+	if !refused(session, "xo_workflow", map[string]any{
+		"action": "store_set",
+		"key":    "status",
+	}) {
+		t.Fatal("expected store_set omitting value to be rejected")
+	}
+	listed := reply[struct {
+		Entries []store.WorkflowKVEntry `json:"entries"`
+	}](t, session, "xo_workflow", map[string]any{
+		"action": "store",
+		"key":    "status",
+	})
+	if len(listed.Entries) != 1 || listed.Entries[0].Value != "keep" {
+		t.Fatalf("omitted store_set must preserve existing value, got %+v", listed.Entries)
+	}
+	if text, isErr := call(t, session, "xo_workflow", map[string]any{
+		"action": "store_set",
+		"key":    "status",
+		"value":  nil,
+	}); isErr {
+		t.Fatalf("explicit null store_set should succeed, got: %s", text)
+	}
+}
+
+func TestListThreadPullRequestsIncludesNilStateAsOpenAndPreservesStacks(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h, _ := serveHarness(t, t.TempDir())
+	tid, granted := runningThread(t, h, "PR stack lister")
+	session := agent(t, overHTTP(granted))
+
+	merged := domain.PullRequestStateMerged
+	open := domain.PullRequestStateOpen
+	for _, pr := range []domain.ThreadLinkedPullRequest{
+		{Host: "github.com", Repository: "org/repo", Number: 10, URL: "https://github.com/org/repo/pull/10", State: &merged, BaseBranch: "main", HeadBranch: "stack-1"},
+		{Host: "github.com", Repository: "org/repo", Number: 11, URL: "https://github.com/org/repo/pull/11", State: &open, BaseBranch: "stack-1", HeadBranch: "stack-2"},
+		{Host: "github.com", Repository: "org/repo", Number: 12, URL: "https://github.com/org/repo/pull/12", State: nil},
+	} {
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, tid, pr); err != nil {
+			t.Fatalf("UpsertPullRequest(%d): %v", pr.Number, err)
+		}
+	}
+
+	listed := reply[struct {
+		PullRequests []domain.ThreadLinkedPullRequest `json:"pullRequests"`
+		Chains       []struct {
+			Numbers []int `json:"numbers"`
+		} `json:"chains"`
+	}](t, session, "list_thread_pull_requests", map[string]any{
+		"states": []string{"open"},
+	})
+	var gotNumbers []int
+	for _, pr := range listed.PullRequests {
+		gotNumbers = append(gotNumbers, pr.Number)
+	}
+	slices.Sort(gotNumbers)
+	if !slices.Equal(gotNumbers, []int{11, 12}) {
+		t.Fatalf("open filter should include open #11 and nil-state #12, got %v", gotNumbers)
+	}
+	if len(listed.Chains) != 1 || !slices.Equal(listed.Chains[0].Numbers, []int{10, 11}) {
+		t.Fatalf("open filter should preserve full stack [10, 11] across merged base, got %+v", listed.Chains)
 	}
 }

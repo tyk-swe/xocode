@@ -16,6 +16,11 @@ type PullRequestIdentity struct {
 	URL        string `json:"url"`
 }
 
+type CreatePRResult struct {
+	PullRequestIdentity
+	HeadBranch string `json:"headBranch,omitempty"`
+}
+
 type PullRequestCheck struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
@@ -212,7 +217,7 @@ type Client interface {
 	ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error)
 	ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error)
 	ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error)
-	CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error)
+	CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error)
 	UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequestIdentity, error)
 	RespondPR(ctx context.Context, cwd string, target PullRequestIdentity, reviewThreadID, body string, resolved *bool) (bool, *bool, error)
 	ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequestIdentity, error)

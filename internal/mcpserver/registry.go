@@ -50,6 +50,7 @@ type pendingUpload struct {
 	ID        string
 	ExpiresAt time.Time
 	Owner     domain.ThreadID
+	SessionID domain.ProviderSessionID
 	Path      string
 }
 

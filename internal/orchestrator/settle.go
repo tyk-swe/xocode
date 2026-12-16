@@ -379,8 +379,12 @@ func mapRunToNodeStatus(s domain.RunStatus) domain.ExecutionNodeStatus {
 	return mapRunStatus(s, domain.NodeStatusCompleted, domain.NodeStatusInterrupted, domain.NodeStatusFailed, domain.NodeStatusCancelled)
 }
 
-func mapRunToSubagentStatus(s domain.RunStatus) domain.SubagentStatus {
+func MapRunToSubagentStatus(s domain.RunStatus) domain.SubagentStatus {
 	return mapRunStatus(s, domain.SubagentStatusCompleted, domain.SubagentStatusInterrupted, domain.SubagentStatusFailed, domain.SubagentStatusCancelled)
+}
+
+func mapRunToSubagentStatus(s domain.RunStatus) domain.SubagentStatus {
+	return MapRunToSubagentStatus(s)
 }
 
 func mapSubagentToNodeStatus(s domain.SubagentStatus) domain.ExecutionNodeStatus {

@@ -1593,3 +1593,44 @@ func TestAuthoredPathsBetweenExcludesFetchedUpstreamCommits(t *testing.T) {
 		t.Fatalf("authored = %v, want [agent.txt]", authored)
 	}
 }
+
+func TestResolveScheduledBaseBranchFailsClosedOnCorruptGitConfig(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	writeTestFile(t, filepath.Join(repo, ".git", "config"), "[broken\n")
+
+	if isGit, err := IsGitRepo(ctx, repo); err == nil || isGit {
+		t.Fatalf("IsGitRepo on corrupt .git/config = (%v, %v), want error", isGit, err)
+	}
+	if _, _, isGit, err := ResolveScheduledBaseBranch(ctx, repo); err == nil || isGit {
+		t.Fatalf("ResolveScheduledBaseBranch on corrupt .git/config = (isGit=%v, err=%v), want error", isGit, err)
+	}
+
+	emptyRepo := t.TempDir()
+	runTestGit(t, emptyRepo, "init", "-b", "main")
+	if _, _, isGit, err := ResolveScheduledBaseBranch(ctx, emptyRepo); err == nil || !isGit || !strings.Contains(err.Error(), "no commits") {
+		t.Fatalf("ResolveScheduledBaseBranch on unborn repo = (isGit=%v, err=%v), want no-commits error", isGit, err)
+	}
+
+	tagConflictRepo := initTestRepo(t)
+	runTestGit(t, tagConflictRepo, "branch", "-m", "develop")
+	oldCommit := strings.TrimSpace(runTestGit(t, tagConflictRepo, "rev-parse", "HEAD"))
+	runTestGit(t, tagConflictRepo, "tag", "develop", oldCommit)
+	writeTestFile(t, filepath.Join(tagConflictRepo, "new.txt"), "new\n")
+	runTestGit(t, tagConflictRepo, "add", "new.txt")
+	runTestGit(t, tagConflictRepo, "commit", "-m", "advance branch")
+	newCommit := strings.TrimSpace(runTestGit(t, tagConflictRepo, "rev-parse", "HEAD"))
+
+	baseRef, hasRemote, isGit, err := ResolveScheduledBaseBranch(ctx, tagConflictRepo)
+	if err != nil || !isGit || hasRemote || baseRef != "refs/heads/develop" {
+		t.Fatalf("ResolveScheduledBaseBranch with conflicting develop tag = (%q, %v, %v, %v), want refs/heads/develop", baseRef, hasRemote, isGit, err)
+	}
+	wt, err := CreateWorktree(ctx, tagConflictRepo, baseRef, "sched/test", filepath.Join(t.TempDir(), "wt"))
+	if err != nil {
+		t.Fatalf("CreateWorktree(%s): %v", baseRef, err)
+	}
+	if wtHead := strings.TrimSpace(runTestGit(t, wt.Path, "rev-parse", "HEAD")); wtHead != newCommit {
+		t.Fatalf("worktree started at %s (tag=%s), want branch tip %s", wtHead, oldCommit, newCommit)
+	}
+}

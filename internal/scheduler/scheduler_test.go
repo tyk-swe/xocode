@@ -654,3 +654,34 @@ func TestIdleCompactionWaitsForAQuietLargeSessionWithAWarmCache(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveTaskDoesNotResurrectDeletedTask(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+
+	saved, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		Title:           "Cleanup",
+		Prompt:          "Check logs",
+		Enabled:         true,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		ModelSelection:  domain.ModelSelection{InstanceID: h.Mock.InstanceID()},
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+	})
+	if err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	if deleted, err := sched.DeleteTask(ctx, saved.ID); err != nil || !deleted {
+		t.Fatalf("DeleteTask: deleted=%v err=%v", deleted, err)
+	}
+	saved.Prompt = "Updated after delete"
+	if _, err := sched.SaveTask(ctx, saved); !errors.Is(err, ErrTaskNotFound) {
+		t.Fatalf("editing a deleted task must return ErrTaskNotFound, got %v", err)
+	}
+	if _, found, err := h.Store.ScheduledTasks().Get(ctx, saved.ID); err != nil || found {
+		t.Fatalf("deleted task must stay deleted, got found=%v err=%v", found, err)
+	}
+}

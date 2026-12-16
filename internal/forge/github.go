@@ -514,11 +514,17 @@ func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, li
 	return res, nil
 }
 
-func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error) {
 	head := strings.TrimSpace(in.Head)
 	if head != "" {
 		if err := pushBranch(ctx, in.Cwd, head); err != nil {
-			return PullRequestIdentity{}, false, err
+			return CreatePRResult{}, false, err
+		}
+	}
+	var fallbackHead string
+	if head == "" {
+		if inferred, err := headBranch(ctx, in.Cwd, ""); err == nil {
+			fallbackHead = inferred
 		}
 	}
 	args := []string{"pr", "create", "--title", in.Title, "--body", in.Body}
@@ -534,14 +540,25 @@ func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequ
 	args = appendFlagValues(args, "--label", in.Labels)
 	out, err := g.runGH(ctx, in.Cwd, args...)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	prURL := strings.TrimSpace(string(out))
 	id, err := ParsePullRequestURL(prURL)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
-	return id, true, nil
+	if head == "" {
+		if viewOut, viewErr := g.runGH(ctx, in.Cwd, "pr", "view", id.URL, "--json", "headRefName"); viewErr == nil {
+			var viewed struct {
+				HeadRefName string `json:"headRefName"`
+			}
+			if json.Unmarshal(viewOut, &viewed) == nil && strings.TrimSpace(viewed.HeadRefName) != "" {
+				head = strings.TrimSpace(viewed.HeadRefName)
+			}
+		}
+		head = cmp.Or(head, fallbackHead)
+	}
+	return CreatePRResult{PullRequestIdentity: id, HeadBranch: head}, true, nil
 }
 
 func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequestIdentity, error) {

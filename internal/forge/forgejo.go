@@ -535,35 +535,36 @@ func (f *forgejoClient) defaultBranch(ctx context.Context, base string) (string,
 	return repo.DefaultBranch, err
 }
 
-func (f *forgejoClient) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+func (f *forgejoClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error) {
 	head, err := headBranch(ctx, in.Cwd, in.Head)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	if err := pushBranch(ctx, in.Cwd, head); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	base, err := f.defaultBranch(ctx, in.Base)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	var pr forgejoPR
 	if _, err := f.api.do(ctx, http.MethodPost, f.repoPath()+"/pulls", map[string]string{
 		"head": head, "base": base, "title": map[bool]string{false: in.Title, true: forgejoTitle(in.Title, true)}[in.Draft], "body": in.Body,
 	}, &pr); err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
+	res := CreatePRResult{PullRequestIdentity: f.identity(pr), HeadBranch: head}
 	if in.Draft {
 		if err := forgejoDraftMismatch(pr, true); err != nil {
-			return f.identity(pr), true, err
+			return res, true, err
 		}
 	}
 	if len(in.Labels) > 0 {
 		if err := f.addLabels(ctx, pr.Number, in.Labels); err != nil {
-			return f.identity(pr), true, fmt.Errorf("could not label it: %w", err)
+			return res, true, fmt.Errorf("could not label it: %w", err)
 		}
 	}
-	return f.identity(pr), true, nil
+	return res, true, nil
 }
 
 func forgejoEditedTitle(pr forgejoPR, in UpdatePRInput) *string {

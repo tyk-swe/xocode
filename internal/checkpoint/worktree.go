@@ -331,3 +331,59 @@ func ListBranches(ctx context.Context, repo string) ([]BranchRef, error) {
 	}
 	return refs, nil
 }
+
+func ResolveScheduledBaseBranch(ctx context.Context, repo string) (baseRef string, hasRemote bool, isGit bool, err error) {
+	ok, err := IsGitRepo(ctx, repo)
+	if err != nil {
+		return "", false, false, err
+	}
+	if !ok {
+		return "", false, false, nil
+	}
+	conventional := []string{"main", "master"}
+	if configured, err := runGitArgs(ctx, repo, "worktree.remotes", 0, "remote"); err == nil {
+		remotes := strings.Fields(string(configured.stdout))
+		var primary string
+		switch {
+		case slices.Contains(remotes, "origin"):
+			primary = "origin"
+		case len(remotes) > 0:
+			primary = remotes[0]
+		}
+		if primary != "" {
+			candidates := make([]string, 0, len(conventional)+1)
+			if sym, err := runGitArgs(ctx, repo, "worktree.remote-symref", 0, "symbolic-ref", "--quiet", "refs/remotes/"+primary+"/HEAD"); err == nil {
+				if name, ok := strings.CutPrefix(strings.TrimSpace(string(sym.stdout)), "refs/remotes/"+primary+"/"); ok && name != "" {
+					candidates = append(candidates, name)
+				}
+			}
+			for _, branch := range conventional {
+				if !slices.Contains(candidates, branch) {
+					candidates = append(candidates, branch)
+				}
+			}
+			for _, branch := range candidates {
+				if _, found, err := resolveCommitRef(ctx, repo, "refs/remotes/"+primary+"/"+branch, defaultCommandTimeout); err == nil && found {
+					return primary + "/" + branch, true, true, nil
+				}
+			}
+		}
+	}
+	for _, branch := range conventional {
+		ref := "refs/heads/" + branch
+		if _, found, err := resolveCommitRef(ctx, repo, ref, defaultCommandTimeout); err == nil && found {
+			return ref, false, true, nil
+		}
+	}
+	if sym, err := runGitArgs(ctx, repo, "worktree.current-branch", 0, "symbolic-ref", "--quiet", "HEAD"); err == nil {
+		if ref := strings.TrimSpace(string(sym.stdout)); ref != "" {
+			if _, found, err := resolveCommitRef(ctx, repo, ref, defaultCommandTimeout); err == nil && found {
+				return ref, false, true, nil
+			}
+		}
+	}
+	if _, found, err := resolveCommitRef(ctx, repo, "HEAD", defaultCommandTimeout); err == nil && found {
+		return "HEAD", false, true, nil
+	}
+	return "", false, true, fmt.Errorf("cannot isolate scheduled task in a worktree: repository %s has no commits yet", repo)
+}

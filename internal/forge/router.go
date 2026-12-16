@@ -256,10 +256,10 @@ func (r *Router) ListPRs(ctx context.Context, cwd, state, query string, limit in
 	return c.ListPRs(ctx, cwd, state, query, limit)
 }
 
-func (r *Router) CreatePR(ctx context.Context, in CreatePRInput) (PullRequestIdentity, bool, error) {
+func (r *Router) CreatePR(ctx context.Context, in CreatePRInput) (CreatePRResult, bool, error) {
 	c, err := r.forCwd(ctx, in.Cwd)
 	if err != nil {
-		return PullRequestIdentity{}, false, err
+		return CreatePRResult{}, false, err
 	}
 	return c.CreatePR(ctx, in)
 }

@@ -264,15 +264,42 @@ func (b *toolkitBuilder) handleListThreadPRs(ctx context.Context, input listThre
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
+	allChains := pullRequestChains(prs)
 	out := make([]domain.ThreadLinkedPullRequest, 0, len(prs))
 	for _, pr := range prs {
-		if len(input.States) > 0 && (pr.State == nil || !slices.Contains(input.States, *pr.State)) {
+		state := domain.PullRequestStateOpen
+		if pr.State != nil {
+			state = *pr.State
+		}
+		if len(input.States) > 0 && !slices.Contains(input.States, state) {
 			continue
 		}
 		out = append(out, pr)
 	}
 	start, end, next := pageBounds(len(out), input.Cursor, input.Limit)
-	return map[string]any{"pullRequests": out[start:end], "chains": pullRequestChains(out), "nextCursor": next}, nil
+	page := out[start:end]
+	type prKey struct {
+		host, repo string
+		number     int
+	}
+	pageKeys := make(map[prKey]struct{}, len(page))
+	for _, pr := range page {
+		pageKeys[prKey{host: pr.Host, repo: pr.Repository, number: pr.Number}] = struct{}{}
+	}
+	chains := make([]prChain, 0, len(allChains))
+	for _, chain := range allChains {
+		intersects := false
+		for _, num := range chain.Numbers {
+			if _, ok := pageKeys[prKey{host: chain.Host, repo: chain.Repository, number: num}]; ok {
+				intersects = true
+				break
+			}
+		}
+		if intersects {
+			chains = append(chains, chain)
+		}
+	}
+	return map[string]any{"pullRequests": page, "chains": chains, "nextCursor": next}, nil
 }
 
 type watchPRInput struct {
@@ -490,23 +517,23 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 	if err != nil {
 		return nil, err
 	}
-	id, created, err := b.backend.Forge.CreatePR(ctx, forge.CreatePRInput{
+	result, created, err := b.backend.Forge.CreatePR(ctx, forge.CreatePRInput{
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
 	if created && b.scope.ThreadID != "" {
-		if _, linkErr := b.linkPullRequest(ctx, b.scope.ThreadID, id); linkErr != nil {
-			return nil, failf(ErrCodeOrchestrationError, "created %s but linking failed: %v", id.URL, linkErr)
+		if _, linkErr := b.linkPullRequest(ctx, b.scope.ThreadID, result.PullRequestIdentity); linkErr != nil {
+			return nil, failf(ErrCodeOrchestrationError, "created %s but linking failed: %v", result.URL, linkErr)
 		}
 	}
 	if err != nil && created {
-		return nil, forgeFailure(fmt.Errorf("created %s, then %w", id.URL, err))
+		return nil, forgeFailure(fmt.Errorf("created %s, then %w", result.URL, err))
 	}
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
 	res := map[string]any{
-		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
-		"headBranch": input.Head, "created": created,
+		"host": result.Host, "repository": result.Repository, "number": result.Number, "url": result.URL,
+		"headBranch": cmp.Or(result.HeadBranch, strings.TrimSpace(input.Head)), "created": created,
 	}
 	if b.scope.IsSubagent {
 		res["next"] = childPRReportNext
