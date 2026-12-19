@@ -21,18 +21,32 @@ func pullRequestTerminalAt(pr domain.ThreadLinkedPullRequest) *time.Time {
 }
 
 func pullRequestsTerminalAt(prs []domain.ThreadLinkedPullRequest) (time.Time, bool) {
-	terminal := make([]time.Time, 0, len(prs))
-	for _, pr := range prs {
+	eligible := make([]bool, len(prs))
+	for i, pr := range prs {
 		at := pullRequestTerminalAt(pr)
 		if at == nil {
 			return time.Time{}, false
 		}
-		terminal = append(terminal, *at)
+		eligible[i] = pr.Source != domain.PRLinkAgent && (pr.LinkedAt == nil || !at.Before(*pr.LinkedAt))
 	}
-	if len(terminal) == 0 {
-		return time.Time{}, false
+	for _, stack := range domain.PullRequestStacks(prs) {
+		if slices.ContainsFunc(stack, func(i int) bool { return eligible[i] }) {
+			for _, i := range stack {
+				eligible[i] = true
+			}
+		}
 	}
-	return slices.MaxFunc(terminal, time.Time.Compare), true
+	var latest time.Time
+	for i, pr := range prs {
+		if !eligible[i] {
+			continue
+		}
+		at := pullRequestTerminalAt(pr)
+		if at.After(latest) && (pr.LinkedAt == nil || !at.Before(*pr.LinkedAt)) {
+			latest = *at
+		}
+	}
+	return latest, !latest.IsZero()
 }
 
 func autoSettlementBlocked(proj domain.ThreadProjection, prs []domain.ThreadLinkedPullRequest) bool {

@@ -45,7 +45,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		_, retriable := m.activeProj.PreparationToRetry()
 		return retriable
 	case keymap.InputAlternate:
-		return m.activeRunInProgress()
+		return m.activeRunInProgress() && m.editingQueuedRunID == ""
 	case keymap.ThreadWorktree:
 		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
@@ -78,7 +78,15 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	}
 	command, ok := keymap.ForSlash(sc.Name)
 	if !ok {
-		return m, m.setToast(toastError, fmt.Sprintf("Unknown command /%s (type /help)", sc.Name))
+		if sc.Name == "clear" && sc.Raw == "" && m.activeThreadID != "" {
+			m.freshContext = true
+			return m, m.setToast(toastInfo, "Next prompt starts a new session · esc cancels")
+		}
+		if sc.Name != "clear" && m.supportsCommand(sc.Name) {
+			return m.dispatchUserMessage(sc.draft, "")
+		}
+		m = m.withComposer(m.composer.Restore(sc.draft))
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown or unavailable command /%s (type /help)", sc.Name))
 	}
 	return m.run(command.ID, sc)
 }
@@ -434,6 +442,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		draft := m.composer.Draft()
 		if draft.Empty() || !m.activeRunInProgress() {
 			return m, nil
+		}
+		if _, ok := ParseSlashCommand(draft.Value()); ok {
+			return m.handleComposerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		mode := m.alternateFollowUpMode()
 		m = m.withComposer(m.composer.Record(draft).Reset())

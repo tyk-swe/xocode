@@ -124,6 +124,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 }
 
 type MessageInput struct {
+	FreshContext    bool
 	References      prompt.References
 	ThreadID        domain.ThreadID
 	Text            string
@@ -151,7 +152,7 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 			}
 		}
 		return a.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand: base, MessageID: domain.NewMessageID(), Text: text, Attachments: files, ModelSelection: in.ModelSelection,
+			BaseCommand: base, FreshContext: in.FreshContext, MessageID: domain.NewMessageID(), Text: text, Attachments: files, ModelSelection: in.ModelSelection,
 			DispatchMode: delivery.DispatchMode, DeliveryIntent: delivery.DeliveryIntent, ExplicitQueue: delivery.ExplicitQueue,
 			CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
@@ -234,6 +235,7 @@ func (a *App) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope 
 }
 
 type QueueEdit struct {
+	AttachmentEdit  *domain.QueueAttachmentEdit
 	ThreadID        domain.ThreadID
 	RunID           domain.RunID
 	Text            string
@@ -244,20 +246,13 @@ type QueueEdit struct {
 func (a *App) EditQueuedRun(ctx context.Context, input QueueEdit) (domain.ThreadProjection, error) {
 	base := domain.NewBaseCommand(input.ThreadID, domain.CmdQueuedRunEdit)
 	return Attaching(ctx, a, base.CommandID, input.AttachmentPaths, func(added []domain.ChatAttachment) (domain.ThreadProjection, error) {
-		var attachments []domain.ChatAttachment
-		if len(added) > 0 {
-			existing, err := a.queuedAttachments(ctx, input.ThreadID, input.RunID)
-			if err != nil {
-				return domain.ThreadProjection{}, err
-			}
-			attachments = append(existing, added...)
-		}
 		return a.Apply(ctx, domain.QueuedRunEditCommand{
 			BaseCommand:    base,
 			RunID:          input.RunID,
 			Text:           input.Text,
 			ModelSelection: input.ModelSelection,
-			Attachments:    attachments,
+			AttachmentEdit: input.AttachmentEdit,
+			Attachments:    added,
 		})
 	})
 }

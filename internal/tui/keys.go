@@ -126,6 +126,9 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 		m.editingQueuedRunID = ""
 		m = m.withComposer(m.composer.Reset())
 		return m, m.setToast(toastInfo, "Cancelled editing queued message")
+	case m.freshContext:
+		m.freshContext = false
+		return m, m.setToast(toastInfo, "Keeping current session")
 	case m.activeRunInProgress() && m.chord == chordInterrupt:
 		m.chord = chordNone
 		return m, m.interruptActiveRunCmd("Interrupted by user (Esc)")

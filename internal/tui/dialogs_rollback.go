@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
 
@@ -47,7 +49,12 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 	if len(discarded) == 0 {
 		return m, m.setToast(toastError, fmt.Sprintf("Nothing after checkpoint #%d to revert", checkpointOrdinal(target)))
 	}
-	threadID, prompt := m.activeThreadID, promptOfRun(m.activeProj, discarded[0].ID)
+	threadID := m.activeThreadID
+	message, ok := m.activeProj.RunPrompt(discarded[0])
+	if !ok {
+		message.Text = promptOfRun(m.activeProj, discarded[0].ID)
+	}
+	draft := composer.FromMessage(message.Text, message.Attachments)
 	apply := func(restoreFiles, force bool) intent {
 		return func(m Model) (Model, tea.Cmd) {
 			return m.rollbackTo(RollbackCheckpointInput{
@@ -56,7 +63,7 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 				CheckpointID: target.ID,
 				RestoreFiles: restoreFiles,
 				Force:        force,
-			}, prompt)
+			}, draft)
 		}
 	}
 	confirmShared := func() intent {
@@ -75,7 +82,7 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 		}
 	}
 	return m.openList(title, dialog.Medium, listSource{
-		note: func(Model) string { return rollbackNote(target, len(discarded), prompt) },
+		note: func(Model) string { return rollbackNote(target, len(discarded), draft.Value()) },
 		items: func(m Model) []dialog.Item[intent] {
 			isolated := false
 			if shell := m.activeShell(); shell != nil {
@@ -194,13 +201,24 @@ func (m Model) checkpointItems() []dialog.Item[intent] {
 	return items
 }
 
-func (m Model) rollbackTo(input RollbackCheckpointInput, prompt string) (Model, tea.Cmd) {
-	m = m.closeDiff()
-	if strings.TrimSpace(prompt) != "" {
-		m = m.stashAndSetComposer(prompt)
-	}
-	return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-		return b.RollbackCheckpoint(ctx, input)
+func (m Model) rollbackTo(input RollbackCheckpointInput, draft composer.Draft) (Model, tea.Cmd) {
+	return operation(m.closeDiff(), "Reverting turn", func(ctx context.Context, b Backend) (struct{}, error) {
+		for _, path := range draft.Files() {
+			f, err := os.Open(path)
+			if err != nil {
+				return struct{}{}, fmt.Errorf("Cannot restore attachment: %w", err)
+			}
+			_ = f.Close()
+		}
+		return struct{}{}, b.RollbackCheckpoint(ctx, input)
+	}, func(m Model, _ struct{}) (Model, tea.Cmd) {
+		if !draft.Empty() && m.activeThreadID == input.ThreadID {
+			m.editingQueuedRunID = ""
+			m = m.withComposer(m.composer.StashDraft().Restore(draft))
+		}
+		return m, m.loadSnapshotCmd()
+	}, func(m Model, _ struct{}, err error) (Model, tea.Cmd) {
+		return m.details("Revert failed", err.Error()), nil
 	})
 }
 
@@ -245,7 +263,7 @@ func keptRuns(p *domain.ThreadProjection) []domain.Run {
 	if p == nil {
 		return nil
 	}
-	runs := slices.DeleteFunc(slices.Clone(p.Runs), domain.Run.Hidden)
+	runs := slices.DeleteFunc(slices.Clone(p.Runs), func(run domain.Run) bool { return run.Hidden() || run.Status == domain.RunStatusQueued })
 	slices.SortFunc(runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
 	return runs
 }

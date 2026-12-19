@@ -154,7 +154,7 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 }
 
 func (b *toolkitBuilder) linkPullRequest(ctx context.Context, tid domain.ThreadID, id forge.PullRequestIdentity) (bool, error) {
-	return forge.LinkPR(ctx, b.backend.Store, tid, id, "agent")
+	return forge.LinkPR(ctx, b.backend.Store, tid, id, domain.PRLinkAgent)
 }
 
 type linkPRsInput struct {
@@ -486,7 +486,7 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 		Cwd: cwd, Head: input.Head, Base: input.Base, Title: input.Title, Body: input.Body, Draft: input.Draft, Labels: input.Labels,
 	})
 	if created && b.scope.ThreadID != "" {
-		if _, linkErr := b.linkPullRequest(ctx, b.scope.ThreadID, result.PullRequestIdentity); linkErr != nil {
+		if _, linkErr := forge.LinkPR(ctx, b.backend.Store, b.scope.ThreadID, result.PullRequestIdentity, domain.PRLinkCreated); linkErr != nil {
 			return nil, failf(ErrCodeOrchestrationError, "created %s but linking failed: %v", result.URL, linkErr)
 		}
 	}

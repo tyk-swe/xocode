@@ -41,7 +41,7 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		}
 		pr, created, err := client.CreatePR(ctx, forge.CreatePRInput{Cwd: w.dir, Head: in.Head, Base: in.Base, Title: value(in.Title), Body: value(in.Body), Draft: in.Draft, Labels: in.Labels})
 		if created && tid != "" {
-			if _, fail := forge.LinkPR(ctx, a.store, tid, pr.PullRequestIdentity, "user"); fail != nil {
+			if _, fail := forge.LinkPR(ctx, a.store, tid, pr.PullRequestIdentity, domain.PRLinkCreated); fail != nil {
 				err = errors.Join(err, fmt.Errorf("link failed: %w", fail))
 			}
 		}
@@ -155,7 +155,7 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 	case "rerun":
 		result.Reruns, err = client.CIRerun(ctx, w.dir, id, in.Check)
 	case "link":
-		already, fail := forge.LinkPR(ctx, a.store, tid, id, "user")
+		already, fail := forge.LinkPR(ctx, a.store, tid, id, domain.PRLinkUser)
 		if already {
 			result.Outcome = "already linked"
 		}

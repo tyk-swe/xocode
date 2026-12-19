@@ -505,6 +505,31 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 		}
 	})
 
+	t.Run("context links cannot settle unrelated work", func(t *testing.T) {
+		proj := baseProjection()
+		proj.Thread.UpdatedAt = now.Add(-2 * time.Hour)
+		merged := domain.PullRequestStateMerged
+		recent, old := now.Add(-time.Hour), now.Add(-3*time.Hour)
+		context := domain.ThreadLinkedPullRequest{Source: domain.PRLinkAgent, Number: 2, HeadBranch: "related", State: &merged, MergedAt: &recent}
+		owned := domain.ThreadLinkedPullRequest{Source: domain.PRLinkCreated, Number: 1, HeadBranch: "mine", State: &merged, MergedAt: &old}
+		settles := func(links ...domain.ThreadLinkedPullRequest) bool {
+			cmd := baseCommand()
+			cmd.PullRequests = links
+			return EvaluateAutoSettlement(proj, cmd, now)
+		}
+		if settles(context) || settles(owned, context) {
+			t.Fatal("unrelated PR settled the thread")
+		}
+		context.BaseBranch = owned.HeadBranch
+		if !settles(owned, context) {
+			t.Fatal("the last PR in the thread's stack should settle it")
+		}
+		context.LinkedAt = &now
+		if settles(owned, context) {
+			t.Fatal("linking an already merged PR settled the thread")
+		}
+	})
+
 	t.Run("merged pull request settles recent work", func(t *testing.T) {
 		proj := baseProjection()
 		userAt := now.Add(-3 * time.Hour)
@@ -794,6 +819,34 @@ func TestResolveMessageDispatchAutoDoesNotSteerDuringInterruptOrBehindSameSender
 		t.Fatalf("baseline mode = %s, want %s", baselineMode.Type, domain.DispatchSteerActive)
 	}
 
+	t.Run("commands wait even when steering would restart the provider", func(t *testing.T) {
+		for _, intent := range []string{"auto", "steer", "restart"} {
+			for _, text := range []string{"/context", "/compact focus on tests", "/tool:inspect-code now"} {
+				mode, err := (CommandPolicy{}).ResolveMessageDispatch(&baseProj, domain.MessageDispatchCommand{Text: text, DeliveryIntent: intent}, caps)
+				if err != nil || mode.Type != domain.DispatchQueueAfterActive {
+					t.Fatalf("%s %q: %v %v", intent, text, mode, err)
+				}
+			}
+		}
+		for _, cmd := range []domain.MessageDispatchCommand{{Text: "/home/me/x.go fails", DeliveryIntent: "auto"}, {Text: "/context", DeliveryIntent: "steer", Attachments: []domain.ChatAttachment{{Name: "info"}}}} {
+			mode, err := (CommandPolicy{}).ResolveMessageDispatch(&baseProj, cmd, caps)
+			if err != nil || mode.Type != domain.DispatchSteerActive {
+				t.Fatalf("%s: %v %v", cmd.Text, mode, err)
+			}
+		}
+	})
+
+	t.Run("promoting a command keeps the current turn and moves it first", func(t *testing.T) {
+		proj := CloneProjection(baseProj)
+		proj.Runs = append(proj.Runs, domain.Run{ID: "first", Ordinal: 2, Status: domain.RunStatusQueued}, domain.Run{ID: queuedID, Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: queuedMsgID})
+		proj.Messages = []domain.ConversationMessage{{ID: queuedMsgID, Text: "/context"}}
+		decision, err := (CommandPolicy{}).DecideQueuedRunPromoteToSteer(proj, domain.QueuedRunPromoteToSteerCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunPromoteToSteer), QueuedRunID: queuedID}, caps, now)
+		check.NoError(t, err, "promote command")
+		if q := decision.Projection.QueuedPrompts(); len(q) != 2 || q[0].ID != queuedID || len(decision.Effects) > 0 {
+			t.Fatalf("command should run next, queue %v effects %v", q, decision.Effects)
+		}
+	})
+
 	t.Run("active run with pending interrupt queues instead of steering", func(t *testing.T) {
 		proj := CloneProjection(baseProj)
 		proj.TurnItems = []domain.TurnItem{
@@ -831,4 +884,39 @@ func TestResolveMessageDispatchAutoDoesNotSteerDuringInterruptOrBehindSameSender
 			t.Fatalf("mode = %s, want %s when same sender already has an unheld queued message", mode.Type, domain.DispatchQueueAfterActive)
 		}
 	})
+}
+
+func TestSnoozeWakesOnNewRequestsFailuresAndExplicitPrompts(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	until := now.Add(time.Hour)
+	tid := domain.NewThreadID()
+	base := domain.ThreadProjection{Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock", SnoozedUntil: &until}}
+	request := func(kind domain.RequestKind) domain.DomainEvent {
+		event, err := domain.NewDomainEvent(domain.EventRuntimeRequestUpdated, tid, domain.RuntimeRequest{ID: domain.NewRuntimeRequestID(), Status: domain.RuntimeRequestPending, Kind: kind}, now)
+		check.NoError(t, err, "request")
+		return event
+	}
+	failure, err := domain.NewDomainEvent(domain.EventRunUpdated, tid, domain.Run{ID: domain.NewRunID(), Status: domain.RunStatusFailed}, now)
+	check.NoError(t, err, "failure")
+	for _, event := range []domain.DomainEvent{failure, request(domain.RequestKindCommand), request(domain.RequestKindUserInput)} {
+		p := CloneProjection(base)
+		check.NoError(t, ApplyEvent(&p, event), "apply")
+		if domain.BuildThreadShell(p).IsSnoozed(now) {
+			t.Fatalf("missed %s", event.Type)
+		}
+		p.Thread.SnoozedUntil = &until
+		check.NoError(t, ApplyEvent(&p, event), "refresh")
+		if !domain.BuildThreadShell(p).IsSnoozed(now) {
+			t.Fatal("a previously snoozed item woke the thread again")
+		}
+	}
+	for _, source := range []domain.CreationSource{domain.CreationSourceSystem, domain.CreationSourceCLI, domain.CreationSourceTUI} {
+		change := newThreadChange(base, domain.NewCommandID(), now)
+		_, err := (CommandPolicy{}).DecideMessageDispatch(change, domain.MessageDispatchCommand{Text: "message", CreationSource: source}, mock.DefaultCapabilities())
+		check.NoError(t, err, "send")
+		if domain.BuildThreadShell(*change.proj).IsSnoozed(now) != (source == domain.CreationSourceSystem) {
+			t.Fatalf("wrong snooze after %s", source)
+		}
+	}
 }

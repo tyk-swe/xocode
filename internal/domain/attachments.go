@@ -17,6 +17,7 @@ const (
 	MaxImageAttachmentBytes      = 10 << 20
 	MaxImageAttachmentTotalBytes = 80 << 20
 	MaxFileAttachmentBytes       = 50 << 20
+	MaxFileAttachmentTotalBytes  = 250 << 20
 )
 
 type ChatAttachment struct {
@@ -38,11 +39,16 @@ func CheckAttachmentLimits(attachments []ChatAttachment) error {
 	if len(attachments) > MaxAttachmentsPerMessage {
 		return fmt.Errorf("a message takes at most %d attachments", MaxAttachmentsPerMessage)
 	}
-	imageBytes := int64(0)
+	var imageBytes, fileBytes int64
 	for _, attachment := range attachments {
 		if attachment.Kind == AttachmentKindImage {
 			imageBytes += attachment.Size
+		} else {
+			fileBytes += attachment.Size
 		}
+	}
+	if fileBytes > MaxFileAttachmentTotalBytes {
+		return fmt.Errorf("file attachments exceed the %d MiB per-message total limit", MaxFileAttachmentTotalBytes>>20)
 	}
 	if imageBytes > MaxImageAttachmentTotalBytes {
 		return fmt.Errorf("images in one message are limited to %d MiB in total", MaxImageAttachmentTotalBytes>>20)

@@ -1278,7 +1278,8 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 	defer cancel()
 	repoDir := filepath.Join(t.TempDir(), "queued-attachments")
 	initTestGitRepo(t, repoDir)
-	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}))
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	mockAdapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
 	a := openTestApp(t, ctx, app.WithHomeDir(t.TempDir()), app.WithExtraAdapters(mockAdapter))
 	project := ensureProject(t, ctx, a, repoDir)
 	file := func(name string) string {
@@ -1333,6 +1334,58 @@ func TestEditingAQueuedPromptKeepsItsAttachmentsAndAddsNewOnes(t *testing.T) {
 		if _, names := queuedPrompt(); !slices.Equal(names, []string{"second.txt", "third.txt"}) {
 			t.Fatalf("after %q the queued prompt has %v", edit.text, names)
 		}
+	}
+
+	proj, err := backend.GetThread(ctx, tid)
+	check.NoError(t, err, "read queued attachments")
+	queued, ok := proj.RunPrompt(proj.QueuedPrompts()[0])
+	if !ok || len(queued.Attachments) != 2 {
+		t.Fatal("missing attachments")
+	}
+	edit := func(original, ids []string) error {
+		_, err := backend.EditQueuedRun(ctx, tui.EditQueuedRunInput{ThreadID: tid, RunID: runID, Text: "revised", AttachmentEdit: &domain.QueueAttachmentEdit{OriginalIDs: original, Order: ids}})
+		return err
+	}
+	both := domain.AttachmentIDsOf(queued.Attachments)
+	if err := edit(both[:1], both[:1]); err == nil {
+		t.Fatal("stale edit removed a concurrent upload")
+	}
+	if err := edit(both, []string{domain.NewAttachmentID()}); err == nil {
+		t.Fatal("accepted foreign attachment")
+	}
+	check.NoError(t, edit(both, both[1:]), "drop one")
+	if _, names := queuedPrompt(); !slices.Equal(names, []string{"third.txt"}) {
+		t.Fatalf("remaining files: %v", names)
+	}
+	prepended, err := backend.EditQueuedRun(ctx, tui.EditQueuedRunInput{
+		ThreadID: tid, RunID: runID, Text: "revised", AttachmentPaths: []string{file("third.txt")},
+		AttachmentEdit: &domain.QueueAttachmentEdit{OriginalIDs: both[1:], Order: []string{domain.NewAttachmentSlot, both[1]}},
+	})
+	check.NoError(t, err, "prepend a second file with the same name")
+	revised, ok := prepended.RunPrompt(prepended.QueuedPrompts()[0])
+	if !ok || len(revised.Attachments) != 2 || revised.Attachments[1].ID != both[1] || revised.Attachments[0].ID == both[1] {
+		t.Fatal("saved files do not match chip order")
+	}
+	check.NoError(t, edit(domain.AttachmentIDsOf(revised.Attachments), nil), "drop all")
+	_, err = a.Engine().Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return (orchestrator.CommandPolicy{}).HasRunningProviderTurn(&p, (orchestrator.CommandPolicy{}).ActiveRun(&p))
+	})
+	check.NoError(t, err, "wait for turn")
+	check.NoError(t, backend.SendMessage(ctx, tui.SendMessageInput{ThreadID: tid, Text: "finish", DispatchMode: domain.DispatchSteerActive}), "finish active turn")
+	check.NoError(t, a.WaitThread(ctx, tid), "deliver queued prompt")
+	calls := mockAdapter.StartCalls()
+	if len(calls) != 2 || calls[1].Message.Text != "revised" || len(calls[1].Message.Attachments) != 0 {
+		t.Fatalf("unexpected provider input: %+v", calls)
+	}
+	for _, file := range queued.Attachments {
+		if _, err := os.Stat(file.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("removed attachment still on disk: %v", err)
+		}
+	}
+	check.NoError(t, backend.SendMessage(ctx, tui.SendMessageInput{ThreadID: tid, Text: "new session", FreshContext: true}), "send fresh")
+	check.NoError(t, a.WaitThread(ctx, tid), "fresh turn")
+	if next := mockAdapter.StartCalls(); len(next) != 3 || next[2].ProviderThread.ID == calls[1].ProviderThread.ID || len(next[2].AppContext) != 0 {
+		t.Fatal("fresh prompt reused the previous conversation")
 	}
 }
 

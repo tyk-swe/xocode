@@ -87,6 +87,13 @@ func (m Model) Move(delta int) Model {
 	return m
 }
 
+func (m Model) DismissCommands() Model {
+	if m.popup.kind == popupCommands {
+		return m.Dismiss()
+	}
+	return m
+}
+
 func (m Model) Dismiss() Model {
 	m.dismissed, m.popup = m.input.Value(), popup{}
 	return m

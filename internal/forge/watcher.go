@@ -21,7 +21,7 @@ import (
 
 const (
 	watchPollInterval = 60 * time.Second
-	branchLinkSource  = "branch"
+	branchLinkSource  = domain.PRLinkBranch
 )
 
 type Watcher struct {
@@ -137,7 +137,7 @@ func (w *Watcher) linkBranchPullRequests(ctx context.Context, shells []domain.Th
 	}
 	linked := map[threadBranch]bool{}
 	for _, l := range links {
-		if l.PR.State == nil || *l.PR.State == domain.PullRequestStateOpen {
+		if l.PR.Source != domain.PRLinkAgent && (l.PR.State == nil || *l.PR.State == domain.PullRequestStateOpen) {
 			linked[threadBranch{l.ThreadID, l.PR.HeadBranch}] = true
 		}
 	}
@@ -203,9 +203,13 @@ func (w *Watcher) projectHost(ctx context.Context, root string, threads []domain
 
 func (w *Watcher) link(ctx context.Context, threadID domain.ThreadID, pr PullRequestReadResult) {
 	_ = w.store.WithTx(ctx, func(tx *store.Tx) error {
-		_, found, err := tx.ThreadLinks().GetPullRequest(ctx, threadID, pr.Host, pr.Repository, pr.Number)
-		if err != nil || found {
+		current, found, err := tx.ThreadLinks().GetPullRequest(ctx, threadID, pr.Host, pr.Repository, pr.Number)
+		if err != nil || found && current.Source != domain.PRLinkAgent {
 			return err
+		}
+		if found {
+			current.Source = branchLinkSource
+			return tx.ThreadLinks().UpsertPullRequest(ctx, threadID, current)
 		}
 		next, _ := syncedLink(domain.ThreadLinkedPullRequest{
 			Host: pr.Host, Repository: pr.Repository, Number: pr.Number, Source: branchLinkSource,
@@ -643,7 +647,7 @@ func (pr PullRequestReadResult) Watch(previous domain.ThreadLinkedPullRequest, u
 		return updated
 	}
 	link, _ := syncedLink(domain.ThreadLinkedPullRequest{
-		Host: pr.Host, Repository: pr.Repository, Number: pr.Number, Source: "agent",
+		Host: pr.Host, Repository: pr.Repository, Number: pr.Number, Source: cmp.Or(previous.Source, domain.PRLinkAgent), LinkedAt: previous.LinkedAt,
 		Watching: true, WatchStartedAt: &now, WatchUntil: goal,
 		WatchGeneration: previous.WatchGeneration,
 	}, pr, false, now)

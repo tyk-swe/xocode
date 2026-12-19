@@ -113,6 +113,7 @@ const (
 	EffectCheckpointCapture           OutboxEffectType = "checkpoint.capture"
 	EffectCheckpointRollbackFinish    OutboxEffectType = "checkpoint.rollback-finish"
 	EffectDelegatedTasksStop          OutboxEffectType = "delegated-tasks.stop"
+	EffectAttachmentCleanup           OutboxEffectType = "attachment.cleanup"
 	EffectThreadContentPurge          OutboxEffectType = "thread-content.purge"
 	EffectWorktreeCleanup             OutboxEffectType = "worktree.cleanup"
 	EffectProjectSettleScripts        OutboxEffectType = "project-settle-scripts.run"
@@ -142,6 +143,7 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectDelegatedTasksStop,
 	EffectDelegatedTasksTighten,
 	EffectSubagentDeliver,
+	EffectAttachmentCleanup,
 	EffectThreadContentPurge,
 	EffectWorktreeCleanup,
 	EffectProjectSettleScripts,
@@ -158,7 +160,8 @@ func IsReplaySafeEffect(effectType OutboxEffectType) bool {
 }
 
 type OutboxEffectRequest struct {
-	Type OutboxEffectType `json:"type"`
+	AttachmentIDs []string         `json:"attachmentIds,omitempty"`
+	Type          OutboxEffectType `json:"type"`
 
 	RunID                *RunID             `json:"runId,omitempty"`
 	SourceRunID          *RunID             `json:"sourceRunId,omitempty"`

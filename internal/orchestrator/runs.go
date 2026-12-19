@@ -198,6 +198,11 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		return SendMessageResult{}, err
 	}
 
+	if proj.Thread.SnoozedUntil != nil && cmd.CreatedBy != domain.ActorSystem && cmd.CreationSource != domain.CreationSourceSystem && cmd.CreationSource != domain.CreationSourceWorkflow {
+		if err := change.emit(domain.EventThreadSnoozedUpdated, ThreadSnoozedUpdatedPayload{}, nil, nil); err != nil {
+			return SendMessageResult{}, err
+		}
+	}
 	incoming := queuedMessage{
 		message: domain.ConversationMessage{
 			ID:             cmd.MessageID,

@@ -88,17 +88,19 @@ type Model struct {
 	scanFrame         int
 	drafts            int
 
-	draftMode          bool
-	draft              draftState
-	editingQueuedRunID domain.RunID
-	threadDrafts       map[domain.ThreadID]composer.Draft
-	undo               *threadUndo
-	unread             map[domain.ThreadID]bool
-	showArchived       bool
-	expandLegacyModels bool
-	favoriteModels     []domain.ModelRef
-	groupThreads       bool
-	now                func() time.Time
+	draftMode            bool
+	draft                draftState
+	freshContext         bool
+	editingQueuedRunID   domain.RunID
+	editingAttachmentIDs []string
+	threadDrafts         map[domain.ThreadID]composer.Draft
+	undo                 *threadUndo
+	unread               map[domain.ThreadID]bool
+	showArchived         bool
+	expandLegacyModels   bool
+	favoriteModels       []domain.ModelRef
+	groupThreads         bool
+	now                  func() time.Time
 
 	wordmarkRect paneRect
 	headerRect   paneRect
@@ -237,6 +239,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	updated, ok := next.(Model)
 	if !ok {
 		return next, cmd
+	}
+	if updated.editingQueuedRunID != "" {
+		updated.composer = updated.composer.DismissCommands()
 	}
 	updated, prompt := updated.syncPrompt()
 	updated, search := updated.syncSearch()
@@ -537,6 +542,7 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 }
 
 func (m *Model) resetThreadViewState() {
+	m.freshContext = false
 	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 	m.git, m.modified = gitState{}, modifiedFiles{}
 }
@@ -730,7 +736,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	key := msg.String()
-	if m.composer.Completing() {
+	if m.composer.Completing() && (m.editingQueuedRunID == "" || key != "enter" && key != "esc") {
 		switch key {
 		case "tab":
 			return m.withComposer(m.composer.Complete()), nil
@@ -741,6 +747,10 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		case "esc":
 			return m.withComposer(m.composer.Dismiss()), nil
 		case "enter":
+			if m.exactProviderCommand() {
+				draft := m.composer.Draft()
+				return m.withComposer(m.composer.Reset()).dispatchUserMessage(draft, "")
+			}
 			next, command := m.composer.Accept()
 			m = m.withComposer(next)
 			if sc, ok := ParseSlashCommand(command); ok {
@@ -766,19 +776,21 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			return m, nil
 		}
 		m = m.withComposer(m.composer.Reset())
-		if _, command := ParseSlashCommand(strings.TrimSpace(draft.Value())); command {
-			if sc, ok := ParseSlashCommand(text); ok {
+		if _, command := ParseSlashCommand(draft.Value()); command && m.editingQueuedRunID == "" {
+			if sc, ok := ParseSlashCommand(text); ok && (len(draft.Files()) == 0 || sc.Name == "queue" || sc.Name == "steer") {
 				sc.draft = draft
 				return m.executeSlashCommand(sc)
 			}
 		}
 		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
 			origin := m.origin()
+			order, paths := draft.QueueFiles()
 			input := EditQueuedRunInput{
+				AttachmentEdit:  &domain.QueueAttachmentEdit{OriginalIDs: m.editingAttachmentIDs, Order: order},
 				ThreadID:        m.activeThreadID,
 				RunID:           m.editingQueuedRunID,
 				Text:            text,
-				AttachmentPaths: draft.Files(),
+				AttachmentPaths: paths,
 			}
 			m.editingQueuedRunID = ""
 			revision := m.nextRevision()
@@ -789,7 +801,7 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 					revision:   revision,
 					notice:     "Updated queued message",
 					err:        err,
-					lost:       restore{draft: draft, origin: origin, hasOrigin: true, editingRun: input.RunID},
+					lost:       restore{draft: draft, origin: origin, hasOrigin: true, editingRun: input.RunID, editingAttachmentIDs: input.AttachmentEdit.OriginalIDs},
 				}
 			})
 		}
@@ -939,14 +951,17 @@ func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.Dis
 
 func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
 	origin := m.origin()
+	fresh := m.freshContext
+	m.freshContext = false
 	input := SendMessageInput{
+		FreshContext:    fresh,
 		ThreadID:        m.activeThreadID,
 		Text:            text,
 		AttachmentPaths: draft.Files(),
 		DispatchMode:    explicitMode,
 	}
 	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft, origin: origin, hasOrigin: true}}
+		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft, origin: origin, hasOrigin: true, freshContext: fresh}}
 	})
 }
 

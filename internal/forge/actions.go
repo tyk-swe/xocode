@@ -111,12 +111,18 @@ func LinkPR(ctx context.Context, st *store.Store, tid domain.ThreadID, id PullRe
 	var existing bool
 	err := st.WithTx(ctx, func(tx *store.Tx) error {
 		links := tx.ThreadLinks()
-		_, found, err := links.GetPullRequest(ctx, tid, id.Host, id.Repository, id.Number)
-		if err != nil || found {
-			existing = found
+		current, found, err := links.GetPullRequest(ctx, tid, id.Host, id.Repository, id.Number)
+		existing = found
+		if err != nil || found && (current.Source != domain.PRLinkAgent || source == domain.PRLinkAgent) {
 			return err
 		}
-		return links.UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: source})
+		now := time.Now().UTC()
+		if found {
+			current.Source = source
+			current.LinkedAt = &now
+			return links.UpsertPullRequest(ctx, tid, current)
+		}
+		return links.UpsertPullRequest(ctx, tid, domain.ThreadLinkedPullRequest{Host: id.Host, Repository: id.Repository, Number: id.Number, URL: id.URL, Source: source, LinkedAt: &now})
 	})
 	return existing, err
 }
@@ -188,39 +194,12 @@ type Chain struct {
 }
 
 func Chains(prs []domain.ThreadLinkedPullRequest) []Chain {
-	type branch struct{ host, repo, ref string }
-	heads := make(map[branch]int)
-	for i, pr := range prs {
-		if pr.HeadBranch == "" {
-			continue
-		}
-		key := branch{pr.Host, pr.Repository, pr.HeadBranch}
-		if _, exists := heads[key]; exists {
-			heads[key] = -1
-		} else {
-			heads[key] = i
-		}
-	}
-	children := make(map[int][]int)
-	linked := make(map[int]bool)
-	for i, pr := range prs {
-		parent, ok := heads[branch{pr.Host, pr.Repository, pr.BaseBranch}]
-		if ok && parent >= 0 && parent != i {
-			children[parent] = append(children[parent], i)
-			linked[i] = true
-		}
-	}
 	chains := []Chain{}
-	for i, pr := range prs {
-		if linked[i] || len(children[i]) == 0 {
-			continue
-		}
+	for _, stack := range domain.PullRequestStacks(prs) {
+		pr := prs[stack[0]]
 		chain := Chain{Kind: "derived", Host: pr.Host, Repository: pr.Repository}
-		order := []int{i}
-		for j := 0; j < len(order); j++ {
-			index := order[j]
+		for _, index := range stack {
 			chain.Numbers = append(chain.Numbers, prs[index].Number)
-			order = append(order, children[index]...)
 		}
 		chains = append(chains, chain)
 	}
