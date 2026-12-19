@@ -13,17 +13,18 @@ const (
 )
 
 type ToolCallState struct {
-	ToolCallID string
-	Name       string
-	Title      string
-	Kind       string
-	Status     string
-	Command    string
-	Output     string
-	Locations  []ToolCallLocation
-	Diffs      []ToolCallContent
-	RawInput   any
-	RawOutput  any
+	ToolCallID   string
+	Name         string
+	Title        string
+	Kind         string
+	Status       string
+	Command      string
+	Output       string
+	Locations    []ToolCallLocation
+	Diffs        []ToolCallContent
+	ChangedPaths changedPaths
+	RawInput     any
+	RawOutput    any
 }
 
 func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolCallState {
@@ -32,7 +33,9 @@ func MergeToolCallUpdate(prev *ToolCallState, upd *SessionUpdateEnvelope) *ToolC
 		*next = *prev
 		next.Locations = slices.Clone(prev.Locations)
 		next.Diffs = slices.Clone(prev.Diffs)
+		next.ChangedPaths = cloneChangedPaths(prev.ChangedPaths)
 	}
+	next.ChangedPaths = mergeChangedPaths(next.ChangedPaths, changedPathsOfUpdate(upd))
 
 	if s := derefString(upd.Name); s != "" {
 		next.Name = s

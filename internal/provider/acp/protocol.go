@@ -521,13 +521,20 @@ type ToolCallLocation struct {
 	Line *int   `json:"line,omitempty"`
 }
 
+type ToolCallDiffChange struct {
+	Operation string `json:"operation"`
+	Path      string `json:"path,omitempty"`
+	OldPath   string `json:"oldPath,omitempty"`
+}
+
 type ToolCallContent struct {
-	Type       string        `json:"type"`
-	Content    *ContentBlock `json:"content,omitempty"`
-	Path       string        `json:"path,omitempty"`
-	OldText    *string       `json:"oldText,omitempty"`
-	NewText    string        `json:"newText,omitempty"`
-	TerminalID string        `json:"terminalId,omitempty"`
+	Type       string               `json:"type"`
+	Content    *ContentBlock        `json:"content,omitempty"`
+	Path       string               `json:"path,omitempty"`
+	OldText    *string              `json:"oldText,omitempty"`
+	NewText    string               `json:"newText,omitempty"`
+	Changes    []ToolCallDiffChange `json:"changes,omitempty"`
+	TerminalID string               `json:"terminalId,omitempty"`
 }
 
 type ToolCallUpdate struct {
@@ -706,13 +713,18 @@ type PermissionOption struct {
 	Meta     map[string]any       `json:"_meta,omitempty"`
 }
 
+type RequestPermissionSubject struct {
+	Type string `json:"type"`
+}
+
 type RequestPermissionRequest struct {
-	SessionID   string             `json:"sessionId"`
-	Title       string             `json:"title,omitempty"`
-	Description *string            `json:"description,omitempty"`
-	ToolCall    ToolCallUpdate     `json:"toolCall"`
-	Options     []PermissionOption `json:"options"`
-	Meta        map[string]any     `json:"_meta,omitempty"`
+	SessionID   string                    `json:"sessionId"`
+	Title       string                    `json:"title,omitempty"`
+	Description *string                   `json:"description,omitempty"`
+	Subject     *RequestPermissionSubject `json:"subject,omitempty"`
+	ToolCall    ToolCallUpdate            `json:"toolCall"`
+	Options     []PermissionOption        `json:"options"`
+	Meta        map[string]any            `json:"_meta,omitempty"`
 }
 
 type RequestPermissionOutcome struct {

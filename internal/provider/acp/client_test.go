@@ -961,6 +961,31 @@ func runFakeACPAgent(scenario string) {
 					return
 				}
 
+				if rawSpec, ok := strings.CutPrefix(text, "ask_permission_json:"); ok {
+					var spec struct {
+						Updates  []map[string]any `json:"updates"`
+						Request  map[string]any   `json:"request"`
+						Requests []map[string]any `json:"requests"`
+					}
+					_ = json.Unmarshal([]byte(rawSpec), &spec)
+					for _, upd := range spec.Updates {
+						sendUpdate(req.SessionID, upd)
+					}
+					reqs := spec.Requests
+					if len(reqs) == 0 && spec.Request != nil {
+						reqs = []map[string]any{spec.Request}
+					}
+					for _, permReq := range reqs {
+						if _, hasSession := permReq["sessionId"]; !hasSession {
+							permReq["sessionId"] = req.SessionID
+						}
+						reply := callClient(MethodSessionRequestPermission, permReq)
+						sendText(string(reply.Result))
+					}
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
+					return
+				}
+
 				if len(modes) > 0 {
 					if strings.Contains(text, "switch to auto") {
 						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(modes, "auto")})

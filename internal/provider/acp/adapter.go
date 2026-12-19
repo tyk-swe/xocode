@@ -245,10 +245,11 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, a.cfg.Workdir)
+	runtimePolicy := mergeRuntimePolicy(provider.RuntimePolicy{Cwd: cwd}, input.RuntimePolicy)
 
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
 		Command: a.cfg.Command,
-		Args:    a.profile().launchArgs(a.cfg.Args, cmp.Or(input.RuntimePolicy.RuntimeMode, domain.RuntimeModeApprovalRequired)),
+		Args:    a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
 		Cwd:     cwd,
 		Env:     a.cfg.Env,
 	})
@@ -264,19 +265,19 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	sessID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	now := time.Now().UTC()
 	s := &Session{
-		adapter:      a,
-		driver:       a.cfg.Driver,
-		profile:      a.profile(),
-		runtimeMode:  cmp.Or(input.RuntimePolicy.RuntimeMode, domain.RuntimeModeApprovalRequired),
-		id:           sessID,
-		instanceID:   a.cfg.InstanceID,
-		cwd:          cwd,
-		threadID:     input.ThreadID,
-		emitter:      provider.NewEventEmitter(a.cfg.Driver, sessID, 256),
-		done:         make(chan struct{}),
-		turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-		session:      provider.NewProviderSession(sessID, a.cfg.Driver, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, input.ModelSelection.Model, a.Capabilities(), now),
-		pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+		adapter:       a,
+		driver:        a.cfg.Driver,
+		profile:       a.profile(),
+		runtimePolicy: runtimePolicy,
+		id:            sessID,
+		instanceID:    a.cfg.InstanceID,
+		cwd:           cwd,
+		threadID:      input.ThreadID,
+		emitter:       provider.NewEventEmitter(a.cfg.Driver, sessID, 256),
+		done:          make(chan struct{}),
+		turnsByID:     make(map[domain.ProviderTurnID]*turnState),
+		session:       provider.NewProviderSession(sessID, a.cfg.Driver, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, input.ModelSelection.Model, a.Capabilities(), now),
+		pendingPerms:  make(map[domain.RuntimeRequestID]*pendingPermission),
 	}
 	s.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, s.onCoalescedDelta)
 
@@ -333,15 +334,15 @@ func (a *Adapter) handshake(ctx context.Context, client *Client) (*InitializeRes
 }
 
 type Session struct {
-	adapter     *Adapter
-	driver      domain.ProviderDriverKind
-	profile     profile
-	runtimeMode domain.RuntimeMode
-	id          domain.ProviderSessionID
-	instanceID  domain.ProviderInstanceID
-	cwd         string
-	threadID    domain.ThreadID
-	client      *Client
+	adapter       *Adapter
+	driver        domain.ProviderDriverKind
+	profile       profile
+	runtimePolicy provider.RuntimePolicy
+	id            domain.ProviderSessionID
+	instanceID    domain.ProviderInstanceID
+	cwd           string
+	threadID      domain.ThreadID
+	client        *Client
 
 	mu               sync.Mutex
 	initResp         *InitializeResponse
@@ -374,10 +375,11 @@ type openRequestRecord struct {
 }
 
 type turnState struct {
-	scope      provider.TurnScope
-	model      string
-	cancelFunc context.CancelFunc
-	settleDone chan struct{}
+	scope         provider.TurnScope
+	runtimePolicy provider.RuntimePolicy
+	model         string
+	cancelFunc    context.CancelFunc
+	settleDone    chan struct{}
 
 	mu                   sync.Mutex
 	settled              bool
@@ -398,6 +400,7 @@ type turnState struct {
 	planItemID           *domain.TurnItemID
 	planOrdinal          int
 	tools                map[string]*trackedTool
+	permPaths            map[string]changedPaths
 	openRequests         map[domain.RuntimeRequestID]openRequestRecord
 }
 
@@ -551,7 +554,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		return &provider.AdapterError{
 			Driver:              s.driver,
 			Class:               domain.FailureClassProviderError,
-			Message:             fmt.Sprintf("the agent refused the %s runtime mode: %v", s.runtimeMode, err),
+			Message:             fmt.Sprintf("the agent refused the %s runtime mode: %v", s.runtimePolicy.RuntimeMode, err),
 			RefusedBeforePrompt: true,
 			Err:                 err,
 		}
@@ -584,6 +587,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	turnID := domain.NewProviderTurnID()
 	ts := &turnState{
 		scope:               provider.NewTurnScope(s.driver, input, turnID, now),
+		runtimePolicy:       mergeRuntimePolicy(s.runtimePolicy, input.RuntimePolicy),
 		model:               resolvedModel,
 		cancelFunc:          turnCancel,
 		settleDone:          make(chan struct{}),
@@ -593,6 +597,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		reasoningByNativeID: make(map[string]domain.TurnItemID),
 		reasoningOrdinals:   make(map[domain.TurnItemID]int),
 		tools:               make(map[string]*trackedTool),
+		permPaths:           make(map[string]changedPaths),
 		openRequests:        make(map[domain.RuntimeRequestID]openRequestRecord),
 	}
 
@@ -824,9 +829,9 @@ func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) 
 	if len(s.profile.modes) == 0 {
 		return nil
 	}
-	mode, ok := s.profile.agentModeFor(s.runtimeMode)
+	mode, ok := s.profile.agentModeFor(s.runtimePolicy.RuntimeMode)
 	if !ok {
-		return fmt.Errorf("%s has no %s mode", s.driver, s.runtimeMode)
+		return fmt.Errorf("%s has no %s mode", s.driver, s.runtimePolicy.RuntimeMode)
 	}
 	if s.profile.modeOption == "" {
 		return nil
@@ -1358,38 +1363,82 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 	}
 }
 
-func (ts *turnState) toolItemID(toolCallID string) *domain.TurnItemID {
+func (ts *turnState) trackedToolSnapshot(toolCallID string, reqPaths changedPaths) (*domain.TurnItemID, *ToolCallState) {
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+	mergedPerm := mergeChangedPaths(ts.permPaths[toolCallID], reqPaths)
+	if mergedPerm.unknown || len(mergedPerm.paths) > 0 {
+		ts.permPaths[toolCallID] = mergedPerm
+	}
 	tracked, ok := ts.tools[toolCallID]
 	if !ok {
-		return nil
+		if !mergedPerm.unknown && len(mergedPerm.paths) == 0 {
+			return nil, nil
+		}
+		return nil, &ToolCallState{ToolCallID: toolCallID, ChangedPaths: cloneChangedPaths(mergedPerm)}
 	}
 	id := tracked.itemID
-	return &id
+	if tracked.state == nil {
+		if !mergedPerm.unknown && len(mergedPerm.paths) == 0 {
+			return &id, nil
+		}
+		return &id, &ToolCallState{ToolCallID: toolCallID, ChangedPaths: cloneChangedPaths(mergedPerm)}
+	}
+	cp := *tracked.state
+	cp.Locations = slices.Clone(tracked.state.Locations)
+	cp.Diffs = slices.Clone(tracked.state.Diffs)
+	cp.ChangedPaths = mergeChangedPaths(tracked.state.ChangedPaths, mergedPerm)
+	return &id, &cp
 }
 
 func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermissionRequest) (RequestPermissionResponse, *RPCError) {
+	s.mu.Lock()
+	ts := s.activeTurn
+	activeNativeID := s.nativeSessionID
+	s.mu.Unlock()
+
+	useClientBoundary := len(s.profile.modes) == 0
+	if useClientBoundary && req.SessionID != "" && activeNativeID != "" && req.SessionID != activeNativeID {
+		return CancelledPermissionResponse(), nil
+	}
+	policy := s.runtimePolicy
+	var (
+		toolItemID   *domain.TurnItemID
+		trackedState *ToolCallState
+	)
+	if ts != nil {
+		policy = ts.runtimePolicy
+		if req.SessionID == "" || activeNativeID == "" || req.SessionID == activeNativeID {
+			toolItemID, trackedState = ts.trackedToolSnapshot(req.ToolCall.ToolCallID, changedPathsOfToolCall(req.ToolCall))
+		}
+	}
+
+	if useClientBoundary {
+		switch evaluatePermissionDisposition(policy, req, trackedState) {
+		case dispositionAllow:
+			return selectAutoApprovedPermissionOption(req), nil
+		case dispositionDeny:
+			return selectAutoDeniedPermissionOption(req), nil
+		}
+	}
+
 	now := time.Now().UTC()
 	reqID := domain.NewRuntimeRequestID()
 
 	s.mu.Lock()
-	ts := s.activeTurn
 	s.session.Status = domain.ProviderSessionWaiting
 	s.session.UpdatedAt = now
 	sessSnap := s.session
 	s.mu.Unlock()
 
 	var (
-		threadID   = s.threadID
-		runID      *domain.RunID
-		ptID       *domain.ProviderThreadID
-		turnID     *domain.ProviderTurnID
-		nodeID     domain.NodeID
-		toolItemID *domain.TurnItemID
+		threadID = s.threadID
+		runID    *domain.RunID
+		ptID     *domain.ProviderThreadID
+		turnID   *domain.ProviderTurnID
+		nodeID   domain.NodeID
 	)
 	if ts != nil {
-		toolItemID = ts.toolItemID(req.ToolCall.ToolCallID)
 		r, p, t := ts.scope.RunID, ts.scope.ProviderThreadID, ts.scope.ProviderTurnID
 		threadID, runID, ptID, turnID, nodeID = ts.scope.ThreadID, &r, &p, &t, ts.scope.RootNodeID
 		s.coalescer.FlushPending(t.String())
@@ -1399,6 +1448,11 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	reason := ""
 	if req.Description != nil {
 		reason = *req.Description
+	}
+	reqKind := req.ToolCall.Kind
+	if useClientBoundary {
+		eff := effectivePermissionKind(req, trackedState)
+		reqKind = &eff
 	}
 	domainReq := domain.RuntimeRequest{
 		ID:             reqID,
@@ -1412,7 +1466,7 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 			Strength: domain.NativeRefStrong,
 		},
 		ToolItemID: toolItemID,
-		Kind:       mapToolKindToRequestKind(req.ToolCall.Kind),
+		Kind:       mapToolKindToRequestKind(reqKind),
 		Status:     domain.RuntimeRequestPending,
 		Prompt:     FormatPermissionSummary(req),
 		Reason:     reason,
