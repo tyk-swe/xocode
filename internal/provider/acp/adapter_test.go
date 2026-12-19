@@ -158,9 +158,16 @@ func TestAdapterProbeAndConfigConstructor(t *testing.T) {
 	if probe.Capabilities.Turns.SupportsActiveSteering {
 		t.Fatalf("ACP must not claim active steering")
 	}
-	if !probe.Capabilities.SupportsRuntimeMode(domain.RuntimeModeApprovalRequired) ||
-		probe.Capabilities.SupportsRuntimeMode(domain.RuntimeModeFullAccess) {
-		t.Fatalf("ACP must only advertise approval-required mode honestly, got %+v", probe.Capabilities.RuntimePolicy.SupportedRuntimeModes)
+	wantModes := []domain.RuntimeMode{
+		domain.RuntimeModeApprovalRequired,
+		domain.RuntimeModeAutoAcceptEdits,
+		domain.RuntimeModeAuto,
+		domain.RuntimeModeFullAccess,
+	}
+	if probe.Capabilities.RuntimePolicy.Enforcement != domain.RuntimePolicyClientBoundary ||
+		!slices.Equal(probe.Capabilities.RuntimePolicy.SupportedRuntimeModes, wantModes) {
+		t.Fatalf("generic ACP must advertise client-boundary enforcement with all runtime modes, got enforcement=%q modes=%+v",
+			probe.Capabilities.RuntimePolicy.Enforcement, probe.Capabilities.RuntimePolicy.SupportedRuntimeModes)
 	}
 
 	missing := NewAdapter(Config{InstanceID: "missing-acp", Command: "nonexistent-acp-cli-binary-12345"})
@@ -2129,4 +2136,375 @@ func TestACPSendsEligibleWAVAttachmentsAsAudioBlocks(t *testing.T) {
 	if !strings.Contains(sent[0].Text, bogusWavPath) {
 		t.Fatalf("expected invalid WAV to remain a path note, got %q", sent[0].Text)
 	}
+}
+
+func TestACPClientBoundaryPermissionModes(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	srcDir := filepath.Join(workspace, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "existing.go"), []byte("package src\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideSub := filepath.Join(outside, "sub")
+	if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideSub, filepath.Join(workspace, "escape-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "missing-target"), filepath.Join(workspace, "dangling-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	stdOptions := []map[string]any{
+		{"optionId": "always_opt", "name": "Always allow", "kind": "allow_always"},
+		{"optionId": "once_opt", "name": "Allow once", "kind": "allow_once"},
+		{"optionId": "reject_always_opt", "name": "Always reject", "kind": "reject_always"},
+		{"optionId": "reject_once_opt", "name": "Reject once", "kind": "reject_once"},
+	}
+
+	runAuto := func(t *testing.T, adapter *Adapter, policy provider.RuntimePolicy, updates []map[string]any, req map[string]any) RequestPermissionResponse {
+		t.Helper()
+		threadID := domain.NewThreadID()
+		sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+		raw, err := json.Marshal(map[string]any{"updates": updates, "request": req})
+		if err != nil {
+			t.Fatal(err)
+		}
+		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(threadID, pt, "ask_permission_json:"+string(raw), policy, domain.ModelSelection{}))
+		events := turnEvents(t, sess)
+		for _, ev := range events {
+			if ev.Type == provider.EventRuntimeRequestUpdate {
+				t.Fatalf("expected immediate client-boundary response without pending RuntimeRequest, got %+v", ev.RuntimeRequest)
+			}
+			if ev.Type == provider.EventSessionUpdated && ev.ProviderSession != nil && ev.ProviderSession.Status == domain.ProviderSessionWaiting {
+				t.Fatalf("expected no waiting session transition on immediate permission response")
+			}
+		}
+		var resp RequestPermissionResponse
+		if err := json.Unmarshal([]byte(streamedReply(events)), &resp); err != nil {
+			t.Fatalf("unmarshal permission response: %v", err)
+		}
+		return resp
+	}
+
+	runExpectAsk := func(t *testing.T, adapter *Adapter, policy provider.RuntimePolicy, updates []map[string]any, req map[string]any, wantKind domain.RequestKind) {
+		t.Helper()
+		threadID := domain.NewThreadID()
+		sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+		raw, err := json.Marshal(map[string]any{"updates": updates, "request": req})
+		if err != nil {
+			t.Fatal(err)
+		}
+		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(threadID, pt, "ask_permission_json:"+string(raw), policy, domain.ModelSelection{}))
+		var pending *domain.RuntimeRequest
+		collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+				pending = ev.RuntimeRequest
+				return true
+			}
+			return false
+		})
+		if pending == nil {
+			t.Fatalf("expected pending approval request")
+		}
+		if wantKind != "" && pending.Kind != wantKind {
+			t.Fatalf("pending request kind = %q, want %q", pending.Kind, wantKind)
+		}
+		dec := domain.ApprovalDecline
+		if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: pending.ID, Decision: &dec}); err != nil {
+			t.Fatalf("RespondToRuntimeRequest: %v", err)
+		}
+		turnEvents(t, sess)
+	}
+
+	adapter := newTestACPAdapter(t, "standard")
+
+	t.Run("supervised auto-allows reads and asks for commands and edits", func(t *testing.T) {
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: workspace}
+		for _, kind := range []string{"read", "search", "think"} {
+			resp := runAuto(t, adapter, policy, nil, map[string]any{
+				"toolCall": map[string]any{"toolCallId": "tc-" + kind, "kind": kind},
+				"options":  stdOptions,
+			})
+			if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "once_opt" {
+				t.Fatalf("expected %s auto-approved with allow_once, got %+v", kind, resp)
+			}
+		}
+		runExpectAsk(t, adapter, policy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-edit", "kind": "edit", "locations": []map[string]any{{"path": "src/existing.go"}}},
+			"options":  stdOptions,
+		}, domain.RequestKindFileChange)
+	})
+
+	t.Run("auto-accept-edits approves in-workspace mutations and asks for escapes or commands", func(t *testing.T) {
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAutoAcceptEdits, Cwd: workspace}
+
+		resp := runAuto(t, adapter, policy, nil, map[string]any{
+			"toolCall": map[string]any{
+				"toolCallId": "tc-in-ws",
+				"kind":       "edit",
+				"locations":  []map[string]any{{"path": "src/new-dir/new-file.go"}},
+			},
+			"options": stdOptions,
+		})
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "once_opt" {
+			t.Fatalf("expected in-workspace edit auto-approved with allow_once, got %+v", resp)
+		}
+
+		// ID-only permission request inherits tracked kind and changed paths from tool_call.
+		resp = runAuto(t, adapter, policy,
+			[]map[string]any{{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "tc-tracked-ok",
+				"kind":          "edit",
+				"locations":     []map[string]any{{"path": "src/existing.go"}},
+			}},
+			map[string]any{
+				"toolCall": map[string]any{"toolCallId": "tc-tracked-ok"},
+				"options":  stdOptions,
+			},
+		)
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "once_opt" {
+			t.Fatalf("expected tracked in-workspace edit auto-approved, got %+v", resp)
+		}
+
+		// Earlier outside path cannot be erased by a later tool_call_update.
+		runExpectAsk(t, adapter, policy,
+			[]map[string]any{
+				{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "tc-poisoned",
+					"kind":          "edit",
+					"locations":     []map[string]any{{"path": filepath.Join(outside, "secret.txt")}},
+				},
+				{
+					"sessionUpdate": "tool_call_update",
+					"toolCallId":    "tc-poisoned",
+					"locations":     []map[string]any{{"path": "src/existing.go"}},
+				},
+			},
+			map[string]any{
+				"toolCall": map[string]any{"toolCallId": "tc-poisoned", "locations": []map[string]any{{"path": "src/existing.go"}}},
+				"options":  stdOptions,
+			},
+			domain.RequestKindFileChange,
+		)
+
+		// Command subject forces execute even when toolCall.kind says edit.
+		runExpectAsk(t, adapter, policy, nil, map[string]any{
+			"subject":  map[string]any{"type": "command"},
+			"toolCall": map[string]any{"toolCallId": "tc-cmd-subj", "kind": "edit", "locations": []map[string]any{{"path": "src/existing.go"}}},
+			"options":  stdOptions,
+		}, domain.RequestKindCommand)
+
+		// Symlink + traversal, dangling symlink, and missing paths must ask.
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"outside", filepath.Join(outside, "out.go")},
+			{"dotdot", "../out.go"},
+			{"symlink", "escape-link/out.go"},
+			{"symlink-dotdot", "escape-link/../secret.go"},
+			{"missing-dotdot-symlink", "missing/../escape-link/out.go"},
+			{"dangling-symlink", "dangling-link"},
+			{"tilde", "~/secret.go"},
+		} {
+			runExpectAsk(t, adapter, policy, nil, map[string]any{
+				"toolCall": map[string]any{"toolCallId": "tc-" + tc.name, "kind": "edit", "locations": []map[string]any{{"path": tc.path}}},
+				"options":  stdOptions,
+			}, domain.RequestKindFileChange)
+		}
+		runExpectAsk(t, adapter, policy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-no-path", "kind": "edit"},
+			"options":  stdOptions,
+		}, domain.RequestKindFileChange)
+
+		// A workspace path with trailing whitespace must not match its trimmed sibling.
+		spaceParent := t.TempDir()
+		spaceWS := filepath.Join(spaceParent, "project ")
+		trimmedSibling := filepath.Join(spaceParent, "project")
+		if err := os.MkdirAll(spaceWS, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(trimmedSibling, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		spacePolicy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAutoAcceptEdits, Cwd: spaceWS}
+		runExpectAsk(t, adapter, spacePolicy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-space-sibling", "kind": "edit", "locations": []map[string]any{{"path": filepath.Join(trimmedSibling, "file.go")}}},
+			"options":  stdOptions,
+		}, domain.RequestKindFileChange)
+
+		// Foreign sessionId requests are cancelled instead of auto-approved.
+		resp = runAuto(t, adapter, policy, nil, map[string]any{
+			"sessionId": "foreign-session-id",
+			"toolCall":  map[string]any{"toolCallId": "tc-foreign", "kind": "edit", "locations": []map[string]any{{"path": "src/existing.go"}}},
+			"options":   stdOptions,
+		})
+		if resp.Outcome.Outcome != "cancelled" {
+			t.Fatalf("expected foreign sessionId permission request to cancel, got %+v", resp)
+		}
+	})
+
+	t.Run("auto and full-access auto-approve without waiting", func(t *testing.T) {
+		for _, mode := range []domain.RuntimeMode{domain.RuntimeModeAuto, domain.RuntimeModeFullAccess} {
+			policy := provider.RuntimePolicy{RuntimeMode: mode, Cwd: workspace}
+			resp := runAuto(t, adapter, policy, nil, map[string]any{
+				"toolCall": map[string]any{"toolCallId": "tc-exec", "kind": "execute"},
+				"options":  stdOptions,
+			})
+			if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "once_opt" {
+				t.Fatalf("%s expected allow_once auto-approval, got %+v", mode, resp)
+			}
+		}
+
+		// Falls back to allow_always when allow_once is absent, and cancelled when no allow option exists.
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: workspace}
+		resp := runAuto(t, adapter, policy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-always-only", "kind": "execute"},
+			"options":  []map[string]any{{"optionId": "always_opt", "name": "Always", "kind": "allow_always"}},
+		})
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "always_opt" {
+			t.Fatalf("expected fallback to allow_always, got %+v", resp)
+		}
+		resp = runAuto(t, adapter, policy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-no-allow", "kind": "execute"},
+			"options":  []map[string]any{{"optionId": "reject_once_opt", "name": "Deny", "kind": "reject_once"}},
+		})
+		if resp.Outcome.Outcome != "cancelled" {
+			t.Fatalf("expected cancelled when no allow option exists, got %+v", resp)
+		}
+	})
+
+	t.Run("explicit sandbox and approval policies enforce deny and ask", func(t *testing.T) {
+		readOnly := provider.RuntimePolicy{
+			RuntimeMode:    domain.RuntimeModeFullAccess,
+			Cwd:            workspace,
+			ApprovalPolicy: domain.ApprovalPolicyNever,
+			SandboxPolicy:  domain.SandboxModeReadOnly,
+		}
+		resp := runAuto(t, adapter, readOnly, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-ro-edit", "kind": "edit", "locations": []map[string]any{{"path": "src/existing.go"}}},
+			"options":  stdOptions,
+		})
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "reject_once_opt" {
+			t.Fatalf("expected read-only sandbox to deny with reject_once, got %+v", resp)
+		}
+
+		// Without reject_once, deny cancels rather than selecting reject_always.
+		resp = runAuto(t, adapter, readOnly, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-ro-no-once", "kind": "execute"},
+			"options":  []map[string]any{{"optionId": "reject_always_opt", "name": "Never", "kind": "reject_always"}},
+		})
+		if resp.Outcome.Outcome != "cancelled" {
+			t.Fatalf("expected deny without reject_once to cancel instead of reject_always, got %+v", resp)
+		}
+
+		wsWrite := provider.RuntimePolicy{
+			RuntimeMode:    domain.RuntimeModeFullAccess,
+			Cwd:            workspace,
+			ApprovalPolicy: domain.ApprovalPolicyNever,
+			SandboxPolicy:  domain.SandboxModeWorkspaceWrite,
+		}
+		resp = runAuto(t, adapter, wsWrite, nil, map[string]any{
+			"toolCall": map[string]any{
+				"toolCallId": "tc-ws-diff",
+				"kind":       "move",
+				"content": []map[string]any{{
+					"type": "diff",
+					"changes": []map[string]any{
+						{"operation": "move", "oldPath": "src/existing.go", "path": "src/moved.go"},
+					},
+				}},
+			},
+			"options": stdOptions,
+		})
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "once_opt" {
+			t.Fatalf("expected workspace-write move inside cwd allowed, got %+v", resp)
+		}
+		resp = runAuto(t, adapter, wsWrite, nil, map[string]any{
+			"toolCall": map[string]any{
+				"toolCallId": "tc-ws-raw-out",
+				"kind":       "edit",
+				"rawInput":   map[string]any{"file_path": filepath.Join(outside, "escape.go")},
+			},
+			"options": stdOptions,
+		})
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "reject_once_opt" {
+			t.Fatalf("expected workspace-write outside rawInput denied, got %+v", resp)
+		}
+	})
+
+	t.Run("native mode and pi profiles keep prompting without client-boundary auto-approval", func(t *testing.T) {
+		fx := newFakeAgentAdapter("fx_modes", domain.DriverFx, "", "")
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAuto, Cwd: workspace}
+		runExpectAsk(t, fx, policy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-fx-auto", "kind": "execute"},
+			"options":  stdOptions,
+		}, domain.RequestKindCommand)
+
+		pi := newFakeAgentAdapter("standard", domain.DriverPi, "", "")
+		piPolicy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: workspace}
+		runExpectAsk(t, pi, piPolicy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-pi-exec", "kind": "execute"},
+			"options":  stdOptions,
+		}, domain.RequestKindCommand)
+	})
+
+	t.Run("repeated permission request for same toolCallId retains earlier outside path", func(t *testing.T) {
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAutoAcceptEdits, Cwd: workspace}
+		threadID := domain.NewThreadID()
+		sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+		raw, err := json.Marshal(map[string]any{
+			"requests": []map[string]any{
+				{
+					"toolCall": map[string]any{
+						"toolCallId": "tc-repeat",
+						"kind":       "edit",
+						"locations":  []map[string]any{{"path": filepath.Join(outside, "secret.go")}},
+					},
+					"options": stdOptions,
+				},
+				{
+					"toolCall": map[string]any{
+						"toolCallId": "tc-repeat",
+						"kind":       "edit",
+						"locations":  []map[string]any{{"path": "src/existing.go"}},
+					},
+					"options": stdOptions,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(threadID, pt, "ask_permission_json:"+string(raw), policy, domain.ModelSelection{}))
+		for i := range 2 {
+			var pending *domain.RuntimeRequest
+			collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+				if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+					pending = ev.RuntimeRequest
+					return true
+				}
+				return false
+			})
+			if pending == nil {
+				t.Fatalf("request %d: expected pending approval request", i+1)
+			}
+			dec := domain.ApprovalDecline
+			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: pending.ID, Decision: &dec}); err != nil {
+				t.Fatalf("request %d RespondToRuntimeRequest: %v", i+1, err)
+			}
+		}
+		turnEvents(t, sess)
+	})
 }

@@ -37,7 +37,12 @@ var profiles = map[domain.ProviderDriverKind]profile{
 
 func (p profile) runtimeModes() []domain.RuntimeMode {
 	if len(p.modes) == 0 {
-		return []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+		return []domain.RuntimeMode{
+			domain.RuntimeModeApprovalRequired,
+			domain.RuntimeModeAutoAcceptEdits,
+			domain.RuntimeModeAuto,
+			domain.RuntimeModeFullAccess,
+		}
 	}
 	modes := make([]domain.RuntimeMode, len(p.modes))
 	for i, m := range p.modes {
