@@ -319,7 +319,7 @@ func (p CommandPolicy) DecideChildFollowUp(parent, child *threadChange, cmd doma
 	if strings.TrimSpace(brief) == "" && len(cmd.Attachments) > 0 {
 		brief = cmd.Attachments[0].Name
 	}
-	task := domain.DelegatedTaskRequestCommand{Task: brief, Title: target.Title, CreatedBy: cmd.CreatedBy}
+	task := domain.DelegatedTaskRequestCommand{Task: brief, Title: target.Title, CreatedBy: cmd.CreatedBy, CompletionWake: domain.CompletionWakeAlways}
 	run, err := p.delegatingRun(parent.proj, task)
 	if err != nil {
 		return SendMessageResult{}, err
@@ -408,19 +408,47 @@ func recordDelegation(change *threadChange, d delegation, childRunID domain.RunI
 	}, nil
 }
 
-func (e *Delegation) stopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdSubagentStop, func(change *threadChange) error {
+func runningTaskChild(parent domain.ThreadProjection, id domain.NodeID) domain.ThreadID {
+	for _, sub := range parent.Subagents {
+		if sub.ID == id && sub.IsRunningTask() && sub.ChildThreadID != nil {
+			return *sub.ChildThreadID
+		}
+	}
+	return ""
+}
 
-		return e.policy.DecideSubagentStop(change, cmd)
+func (e *Delegation) stopSubagent(ctx context.Context, cmd domain.SubagentStopCommand) (domain.CommandReceipt, error) {
+	parent, err := e.requireThread(ctx, cmd.ThreadID)
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	scope := commandScope{
+		BaseCommand: normalizedBase(cmd.BaseCommand, domain.CmdSubagentStop),
+		source:      runningTaskChild(parent, cmd.SubagentID),
+	}
+	result, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (struct{}, error) {
+		if err := e.policy.DecideSubagentStop(state.target, cmd); err != nil {
+			return struct{}{}, err
+		}
+		if scope.source == "" || state.source.Thread.DeletedAt != nil || runningTaskChild(*state.target.proj, cmd.SubagentID) != scope.source {
+			return struct{}{}, nil
+		}
+		state.child = &threadChange{cmdID: scope.CommandID, proj: &state.source, now: state.target.now}
+		return struct{}{}, cancelQueuedRuns(state.child, scope.CommandID, func(run domain.Run) bool {
+			msg, ok := state.source.RunPrompt(run)
+			return ok && msg.SenderThreadID != nil && *msg.SenderThreadID == cmd.ThreadID
+		})
 	})
+	return result.receipt, err
 }
 
 func (p CommandPolicy) DecideSubagentStop(change *threadChange, cmd domain.SubagentStopCommand) error {
-	known := slices.ContainsFunc(change.proj.Subagents, func(sub domain.Subagent) bool {
-		return sub.ID == cmd.SubagentID && sub.Origin == domain.SubagentOriginAppOwned
-	})
-	if !known {
-		return fmt.Errorf("%w: thread %s has no delegated task %s", ErrCommandRejected, cmd.ThreadID, cmd.SubagentID)
+	sub, err := delegatedTask(change, cmd.SubagentID)
+	if err != nil {
+		return err
+	}
+	if !sub.IsRunningTask() {
+		return p.DecideDelegatedTaskDispose(change, domain.DelegatedTaskDisposeCommand{BaseCommand: cmd.BaseCommand, SubagentID: sub.ID})
 	}
 	return requestTaskStops(change, change.cmdID, cmd.SubagentID, cmp.Or(cmd.Reason, "Delegated task stopped by its parent"))
 }
@@ -607,7 +635,7 @@ func (p CommandPolicy) DecideDelegatedTaskComplete(change *threadChange, cmd dom
 		}
 	}
 	if sub.DeliveryState == domain.SubagentDeliveryDisposed {
-		return nil
+		return settleWhenIdle(change)
 	}
 	return p.wakeParent(change, change.cmdID, *sub, child, recoveredAt)
 }
@@ -618,15 +646,22 @@ func taskWakeMessageID(parentID domain.ThreadID, taskID domain.NodeID) domain.Me
 
 func (p CommandPolicy) wakeParent(change *threadChange, cmdID domain.CommandID, sub domain.Subagent, child domain.ThreadProjection, recoveredAt time.Time) error {
 	last, started := child.LatestStartedRun()
-
 	interrupted := started && last.CompletedAt != nil && !last.CompletedAt.After(recoveredAt)
+	held := interrupted || queueIsHeld(change.proj)
+	for _, run := range change.proj.Runs {
+		ids := queuedWakeTasks(run)
+		if len(ids) == 0 || run.QueueHeld != held {
+			continue
+		}
+		first, err := delegatedTask(change, ids[0])
+		if err == nil && first.RunID != nil && sub.RunID != nil && *first.RunID == *sub.RunID {
+			return updateQueuedWake(change, run, slices.Concat(ids, []domain.NodeID{sub.ID}))
+		}
+	}
 	return p.buildFollowUp(change, cmdID, queuedMessage{
 		message: domain.ConversationMessage{
-			ID: taskWakeMessageID(change.proj.Thread.ID, sub.ID),
-			Text: fmt.Sprintf(
-				"Delegated task %s reached a terminal state. Use task_status with taskId %s to read the result.",
-				sub.ID, sub.ID,
-			),
+			ID:             taskWakeMessageID(change.proj.Thread.ID, sub.ID),
+			Text:           taskWakeText([]domain.NodeID{sub.ID}),
 			CreatedBy:      domain.ActorAgent,
 			CreationSource: domain.CreationSourceSystem,
 			SenderThreadID: sub.ChildThreadID,
@@ -635,6 +670,53 @@ func (p CommandPolicy) wakeParent(change *threadChange, cmdID domain.CommandID, 
 		taskID: &sub.ID,
 		hold:   interrupted,
 	})
+}
+
+func queuedWakeTasks(run domain.Run) []domain.NodeID {
+	if !isQueued(run) || run.Notification || run.DelegatedTaskID == nil {
+		return nil
+	}
+	if len(run.CompletionTaskIDs) > 0 {
+		return run.CompletionTaskIDs
+	}
+	if run.UserMessageID == taskWakeMessageID(run.ThreadID, *run.DelegatedTaskID) {
+		return []domain.NodeID{*run.DelegatedTaskID}
+	}
+	return nil
+}
+
+func taskWakeText(ids []domain.NodeID) string {
+	if len(ids) == 1 {
+		return fmt.Sprintf("Delegated task %s reached a terminal state. Use task_status with taskId %s to read the result.", ids[0], ids[0])
+	}
+	return fmt.Sprintf("Delegated tasks %s reached a terminal state. Use task_status for each taskId to read the results.", ids)
+}
+
+func updateQueuedWake(change *threadChange, run domain.Run, ids []domain.NodeID) error {
+	first, err := delegatedTask(change, ids[0])
+	if err != nil {
+		return err
+	}
+	updated := run
+	updated.DelegatedTaskID = &first.ID
+	updated.CompletionTaskIDs = ids
+	if err := change.emit(domain.EventRunUpdated, updated, &run.ID, nil); err != nil {
+		return err
+	}
+	msg, ok := change.proj.RunPrompt(run)
+	if !ok {
+		return fmt.Errorf("missing queued task notification %s", run.UserMessageID)
+	}
+	msg.Text, msg.SenderThreadID, msg.UpdatedAt = taskWakeText(ids), first.ChildThreadID, change.now
+	if err := change.emitMessage(msg, false); err != nil {
+		return err
+	}
+	item := findRunUserTurnItem(change.proj, run.ID)
+	if item == nil {
+		return nil
+	}
+	item.Text, item.UpdatedAt = msg.Text, change.now
+	return change.emitItem(*item)
 }
 
 func (e *Delegation) setTaskCompletionWake(ctx context.Context, cmd domain.DelegatedTaskWakePolicyCommand) (domain.CommandReceipt, error) {
@@ -712,8 +794,21 @@ func recordTaskDelivery(change *threadChange, cmdID domain.CommandID, sub *domai
 	if !dropsWake(*sub) {
 		return nil
 	}
-	wake := taskWakeMessageID(change.proj.Thread.ID, sub.ID)
-	return cancelQueuedRuns(change, cmdID, func(run domain.Run) bool { return run.UserMessageID == wake })
+	for _, run := range change.proj.Runs {
+		ids := queuedWakeTasks(run)
+		i := slices.Index(ids, sub.ID)
+		if i < 0 {
+			continue
+		}
+		if len(ids) > 1 {
+			return updateQueuedWake(change, run, slices.Delete(slices.Clone(ids), i, i+1))
+		}
+		if err := cancelQueuedRuns(change, cmdID, func(r domain.Run) bool { return r.ID == run.ID }); err != nil {
+			return err
+		}
+		return settleWhenIdle(change)
+	}
+	return nil
 }
 
 func dropsWake(sub domain.Subagent) bool {

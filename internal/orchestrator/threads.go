@@ -409,6 +409,24 @@ type ThreadWaitResult struct {
 	OutputRequested bool
 }
 
+func waitTarget(proj domain.ThreadProjection, id domain.RunID) *domain.Run {
+	if id == "" {
+		for _, run := range slices.Backward(proj.Runs) {
+			if run.Started() || isQueued(run) && !run.QueueHeld {
+				return &run
+			}
+		}
+		return nil
+	}
+	run := findRun(&proj, id)
+	if run != nil && run.Status == domain.RunStatusCancelled && !run.Started() {
+		if owner, found := runOfMessage(proj, run.UserMessageID); found {
+			return &owner
+		}
+	}
+	return run
+}
+
 func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (ThreadWaitResult, error) {
 	timeout := opts.Timeout
 	if timeout <= 0 {
@@ -431,15 +449,9 @@ func (e *Threads) WaitForThread(ctx context.Context, opts ThreadWaitOptions) (Th
 		if !ok || proj.Thread.DeletedAt != nil {
 			return ThreadWaitResult{}, false, ErrThreadNotFound
 		}
-		var target *domain.Run
-		if opts.RunID != "" {
-			target = findRun(&proj, opts.RunID)
-			if target == nil {
-				return ThreadWaitResult{}, false, fmt.Errorf("%w: run %s not found", ErrCommandRejected, opts.RunID)
-			}
-		} else if len(proj.Runs) > 0 {
-			r := proj.Runs[len(proj.Runs)-1]
-			target = &r
+		target := waitTarget(proj, opts.RunID)
+		if target == nil && opts.RunID != "" {
+			return ThreadWaitResult{}, false, fmt.Errorf("%w: run %s not found", ErrCommandRejected, opts.RunID)
 		}
 		if target == nil {
 			return ThreadWaitResult{ThreadID: opts.ThreadID, Status: "idle"}, true, nil

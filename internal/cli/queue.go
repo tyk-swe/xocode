@@ -34,6 +34,7 @@ type queuedEntry struct {
 	RunID     domain.RunID     `json:"runId"`
 	MessageID domain.MessageID `json:"messageId"`
 	Held      bool             `json:"held"`
+	Automatic bool             `json:"automatic,omitempty"`
 	Text      string           `json:"text"`
 }
 
@@ -41,7 +42,7 @@ func queuedEntries(proj domain.ThreadProjection) []queuedEntry {
 	runs := proj.QueuedPrompts()
 	entries := make([]queuedEntry, len(runs))
 	for i, run := range runs {
-		entries[i] = queuedEntry{RunID: run.ID, MessageID: run.UserMessageID, Held: run.QueueHeld}
+		entries[i] = queuedEntry{RunID: run.ID, MessageID: run.UserMessageID, Held: run.QueueHeld, Automatic: run.IsAutomatic()}
 		if at := slices.IndexFunc(proj.Messages, func(message domain.ConversationMessage) bool {
 			return message.ID == run.UserMessageID
 		}); at >= 0 {
@@ -64,6 +65,9 @@ func newQueueListCmd(st *rootState) *cobra.Command {
 						if entry.Held {
 							state = "held"
 						}
+						if entry.Automatic {
+							state += " (notice)"
+						}
 						fmt.Fprintf(w, "%s\t%s\t%s\n", entry.RunID, state, truncateText(entry.Text, 70))
 					})
 			})
@@ -77,11 +81,10 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 		Short: "Release held messages and run them",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error) {
+			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, error) {
 				tid := before.Thread.ID
 				return fmt.Sprintf("Resumed the queue of thread %s", tid),
 					choices.ResumeQueue(tid),
-					func(domain.Run) bool { return true },
 					nil
 			})
 		},
@@ -91,18 +94,17 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 func newQueueStartCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "start <thread-id> <run-id>",
-		Short: "Run one queued message now and leave the others held",
+		Short: "Start this message now and resume the rest of the queue",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error) {
+			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, error) {
 				tid := before.Thread.ID
 				runID, err := resolveRunID(before, args[1])
 				if err != nil {
-					return "", nil, nil, err
+					return "", nil, err
 				}
 				return fmt.Sprintf("Started run %s on thread %s", runID, tid),
 					choices.StartQueuedRun(tid, runID),
-					func(run domain.Run) bool { return run.ID == runID },
 					nil
 			})
 		},
@@ -181,11 +183,11 @@ func (s *rootState) editQueue(
 func (s *rootState) runQueued(
 	cmd *cobra.Command,
 	rawThreadID string,
-	build func(domain.ThreadProjection) (string, domain.Command, func(domain.Run) bool, error),
+	build func(domain.ThreadProjection) (string, domain.Command, error),
 ) error {
 	return withResolved(cmd, s.withClient, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *client.Client, before domain.ThreadProjection) error {
 		threadID := before.Thread.ID
-		started, command, selected, err := build(before)
+		started, command, err := build(before)
 		if err != nil {
 			return err
 		}
@@ -202,14 +204,22 @@ func (s *rootState) runQueued(
 		if err != nil {
 			return errors.Join(drainErr, err)
 		}
-		wanted := slices.DeleteFunc(before.QueuedPrompts(), func(run domain.Run) bool { return !selected(run) })
-		ran := make([]domain.Run, 0, len(wanted))
-		for _, queued := range wanted {
-			if at := slices.IndexFunc(after.Runs, func(run domain.Run) bool { return run.ID == queued.ID }); at >= 0 {
-				ran = append(ran, after.Runs[at])
+		wanted := make(map[domain.RunID]bool)
+		for _, run := range before.QueuedPrompts() {
+			wanted[run.ID] = true
+		}
+		var ran, remaining []domain.Run
+		for _, run := range after.Runs {
+			if !wanted[run.ID] {
+				continue
+			}
+			if run.Started() {
+				ran = append(ran, run)
+			} else {
+				remaining = append(remaining, run)
 			}
 		}
-		reported := waitedRuns(after, ran)
+		reported := append(waitedRuns(after, ran), remaining...)
 		outcome := cmp.Or(drainErr, s.firstFailure(after, reported))
 		if s.asJSON {
 			payload := map[string]any{"threadId": threadID, "receipt": receipt, "runs": reported}

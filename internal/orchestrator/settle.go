@@ -264,10 +264,12 @@ func (p CommandPolicy) applyPendingSettle(change *threadChange, status domain.Ru
 			PendingSettle: false,
 		}, nil, nil)
 	}
-	for _, r := range change.proj.Runs {
-		if !domain.IsRunTerminal(r.Status) {
-			return nil
-		}
+	return settleWhenIdle(change)
+}
+
+func settleWhenIdle(change *threadChange) error {
+	if !change.proj.Thread.PendingSettle || busyReason(change.proj) != "" || slices.ContainsFunc(change.proj.Runs, isQueued) {
+		return nil
 	}
 	for _, w := range change.proj.Thread.BackgroundWaits {
 		if w.Awaited {
@@ -287,7 +289,7 @@ func (p CommandPolicy) applyPendingSettle(change *threadChange, status domain.Ru
 	}, nil, nil); err != nil {
 		return err
 	}
-	if !wasSettled && !slices.ContainsFunc(change.proj.Subagents, domain.Subagent.IsRunning) {
+	if !wasSettled {
 		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts, SettledAt: &now})
 	}
 	return nil

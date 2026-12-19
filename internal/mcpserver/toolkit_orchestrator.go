@@ -26,7 +26,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 		"Check available providers, allowed modes and inherited settings before delegating. Search the full catalog for omitted models. Refresh after changing provider settings.")
 	addTool(b, "delegate_task", b.handleDelegateTask, !b.scope.IsSubagent, openWorldAnnotations(false, true),
 		"Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status, task_cancel, and task_wake_policy. No secrets in task.")
-	addTool(b, "task_status", b.handleTaskStatus, true, readOnlyAnnotations(),
+	addTool(b, "task_status", b.handleTaskStatus, true, writeAnnotations(false),
 		"Read one delegated task you started. Do not call it on a running task before its completion wakes you. workState: working, waiting_for_children, result_available. Reading a terminal result acknowledges it, which cancels a settled_only task's wake that has not started.")
 	addTool(b, "task_cancel", b.handleTaskCancel, true, writeAnnotations(true),
 		"Stop one delegated task by taskId. Stops its running and queued turns, its delegates, and its PR watches. A finished task keeps its result, and its wake is cancelled if it has not started.")
@@ -70,7 +70,7 @@ type delegateTaskInput struct {
 	ClientRequestID string          `json:"clientRequestId,omitempty"`
 	RuntimeMode     string          `json:"runtimeMode,omitempty"`
 	InteractionMode string          `json:"interactionMode,omitempty"`
-	CompletionWake  string          `json:"completionWake,omitempty" jsonschema:"settled_only (default): its completion wakes this thread unless you read the result with task_status before that wake starts. always: it wakes this thread even then."`
+	CompletionWake  string          `json:"completionWake,omitempty" jsonschema:"Async defaults to always. Wait defaults to settled_only, where reading the result cancels a pending wake."`
 }
 
 type pendingApprovalSummary struct {
@@ -235,6 +235,10 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	if err := assertModeCeiling(parent.Thread, rm, im); err != nil {
 		return delegateTaskResult{}, err
 	}
+	wake := domain.CompletionWake(input.CompletionWake)
+	if wake == "" && input.Mode != "wait" {
+		wake = domain.CompletionWakeAlways
+	}
 	spawned, err := b.backend.Engine.Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: delegateCommandID(b.scope.ThreadID, input.ClientRequestID),
@@ -248,7 +252,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 		RuntimeMode:     rm,
 		InteractionMode: im,
 		Workspace:       ws,
-		CompletionWake:  domain.CompletionWake(input.CompletionWake),
+		CompletionWake:  wake,
 		CreatedBy:       domain.ActorAgent,
 		CreationSource:  domain.CreationSourceProvider,
 	})

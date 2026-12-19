@@ -284,14 +284,45 @@ func (p ThreadProjection) AwaitsWorktree() bool {
 }
 
 func (p ThreadProjection) QueuedPrompts() []Run {
-	queued := p.Runs[:0:0]
+	var completions, notices, messages []Run
 	for _, run := range p.Runs {
-		if run.Status == RunStatusQueued && !run.IsContinuation() {
-			queued = append(queued, run)
+		if run.Status != RunStatusQueued || run.IsContinuation() {
+			continue
+		}
+		switch {
+		case run.Notification:
+			notices = append(notices, run)
+		case run.DelegatedTaskID != nil:
+			completions = append(completions, run)
+		default:
+			messages = append(messages, run)
 		}
 	}
-	slices.SortFunc(queued, CompareQueueOrder)
-	return queued
+	slices.SortFunc(completions, CompareQueueOrder)
+	slices.SortFunc(notices, CompareQueueOrder)
+	slices.SortFunc(messages, CompareQueueOrder)
+	return mergeQueued(mergeQueued(completions, notices), messages)
+}
+
+func mergeQueued(left, right []Run) []Run {
+	if len(left) == 0 {
+		return right
+	}
+	if len(right) == 0 {
+		return left
+	}
+	ordered := make([]Run, 0, len(left)+len(right))
+	i, j := 0, 0
+	for i < len(left) && j < len(right) {
+		if right[j].RequestedAt.UnixMilli() < left[i].RequestedAt.UnixMilli() {
+			ordered = append(ordered, right[j])
+			j++
+		} else {
+			ordered = append(ordered, left[i])
+			i++
+		}
+	}
+	return append(append(ordered, left[i:]...), right[j:]...)
 }
 
 func (p ThreadProjection) FollowUpRuns(attempt Run) []Run {

@@ -62,18 +62,17 @@ func (CommandPolicy) NextQueuedRun(proj *domain.ThreadProjection) *domain.Run {
 	if proj == nil {
 		return nil
 	}
-	var best *domain.Run
-	for i := range proj.Runs {
-		r := &proj.Runs[i]
-		if !isQueued(*r) || r.QueueHeld {
-			continue
-		}
-		if best == nil || domain.CompareQueueOrder(*r, *best) < 0 {
-			cp := *r
-			best = &cp
+	for _, run := range proj.Runs {
+		if isQueuedContinuation(run) && !run.QueueHeld {
+			return &run
 		}
 	}
-	return best
+	for _, run := range proj.QueuedPrompts() {
+		if !run.QueueHeld {
+			return &run
+		}
+	}
+	return nil
 }
 
 func (p CommandPolicy) ResolveMessageDispatch(

@@ -100,17 +100,11 @@ func (p CommandPolicy) promoteQueue(change *threadChange) error {
 	if next == nil {
 		return nil
 	}
-	started, err := p.decidePromoteQueuedRunToStart(*proj, *next, change.cmdID, change.now)
-	if err != nil {
-		return err
-	}
-	*proj = started.Projection
-	change.events = append(change.events, started.Events...)
-	change.effects = append(change.effects, started.Effects...)
-	return nil
+	return p.startQueuedRun(change, *next)
 }
 
 type queuedMessage struct {
+	notification      bool
 	taskID            *domain.NodeID
 	message           domain.ConversationMessage
 	model             domain.ModelSelection
@@ -171,6 +165,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		FreshContext:       queued.freshContext,
 		OutputSchema:       queued.outputSchema,
 		DelegatedTaskID:    queued.taskID,
+		Notification:       queued.notification,
 		PermissionCeiling:  queued.ceiling,
 		RequestedAt:        now,
 	}
@@ -259,6 +254,14 @@ func queuedTarget(proj *domain.ThreadProjection, cmdID domain.CommandID, runID d
 	return *run, nil
 }
 
+func queuedUserTarget(proj *domain.ThreadProjection, cmdID domain.CommandID, id domain.RunID) (domain.Run, error) {
+	run, err := queuedTarget(proj, cmdID, id)
+	if err == nil && run.IsAutomatic() {
+		return domain.Run{}, policyErr(ErrCommandRejected, cmdID, proj.Thread.ID, "", "", "automatic notices can only be cancelled or resumed with the queue")
+	}
+	return run, err
+}
+
 func (p CommandPolicy) DecideQueueResume(
 	proj domain.ThreadProjection,
 	cmd domain.QueueResumeCommand,
@@ -270,31 +273,18 @@ func (p CommandPolicy) DecideQueueResume(
 	if !slices.ContainsFunc(proj.Runs, isQueued) {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "there are no queued runs to resume")
 	}
-
 	b := newThreadChange(proj, cmd.CommandID, now)
-	for _, run := range proj.Runs {
-		if !isHeld(run) {
-			continue
-		}
-		run.QueueHeld = false
-		if err := b.emitAt("run.released."+string(run.ID), domain.EventRunUpdated, run, &run.ID, nil); err != nil {
-			return CommandDecision{}, err
-		}
+	if err := releaseQueue(b); err != nil {
+		return CommandDecision{}, err
 	}
-
 	next := p.NextQueuedRun(b.proj)
 	if next == nil || p.ActiveRun(b.proj) != nil || p.HasPendingCheckpoint(b.proj) {
 		return b.result(), nil
 	}
-	started, err := p.decidePromoteQueuedRunToStart(*b.proj, *next, cmd.CommandID, now)
-	if err != nil {
+	if err := p.startQueuedRun(b, *next); err != nil {
 		return CommandDecision{}, err
 	}
-	return CommandDecision{
-		Events:     append(b.events, started.Events...),
-		Projection: started.Projection,
-		Effects:    started.Effects,
-	}, nil
+	return b.result(), nil
 }
 
 func (p CommandPolicy) DecideQueuedRunStart(
@@ -305,15 +295,21 @@ func (p CommandPolicy) DecideQueuedRunStart(
 	if err := queueableThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	next := CloneProjection(proj)
-	target, err := queuedTarget(&next, cmd.CommandID, cmd.RunID)
+	b := newThreadChange(proj, cmd.CommandID, now)
+	target, err := queuedUserTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
 	}
-	if active := p.ActiveRun(&next); active != nil {
+	if active := p.ActiveRun(b.proj); active != nil {
 		return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("cannot start a queued run while run %s is %s", active.ID, active.Status))
 	}
-	return p.decidePromoteQueuedRunToStart(next, target, cmd.CommandID, now)
+	if err := releaseQueue(b); err != nil {
+		return CommandDecision{}, err
+	}
+	if err := p.startQueuedRun(b, target); err != nil {
+		return CommandDecision{}, err
+	}
+	return b.result(), nil
 }
 
 func (CommandPolicy) DecideQueuedRunReorder(
@@ -325,13 +321,13 @@ func (CommandPolicy) DecideQueuedRunReorder(
 		return CommandDecision{}, err
 	}
 	b := newThreadChange(proj, cmd.CommandID, now)
-	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
+	target, err := queuedUserTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
 	}
 
 	others := slices.DeleteFunc(slices.Clone(b.proj.Runs), func(run domain.Run) bool {
-		return !isQueued(run) || run.ID == target.ID
+		return !isQueued(run) || run.IsAutomatic() || run.ID == target.ID
 	})
 	slices.SortFunc(others, domain.CompareQueueOrder)
 	insertAt := len(others)

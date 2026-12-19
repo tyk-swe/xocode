@@ -2342,8 +2342,8 @@ func TestQueueListsDeliveryOrderAndReadsPastThePreview(t *testing.T) {
 		t.Fatal("list should expose the next queued prompt and a complete Unicode prefix")
 	}
 	got := reply[entry](t, session, "xo_queue", map[string]any{"action": "read", "threadId": target, "queuedRunId": second})
-	if got.Text != prompt || got.Truncated {
-		t.Fatal("reading the queued prompt lost the end of the message")
+	if !got.Truncated || !strings.HasPrefix(prompt, got.Text) || len(got.Text) <= len(list.Items[0].Text) {
+		t.Fatal("reading the queued prompt should return a longer Unicode prefix and flag truncation")
 	}
 }
 
