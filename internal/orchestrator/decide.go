@@ -143,6 +143,36 @@ func (CommandPolicy) DecideQueuedRunCancel(
 	return b.result(), nil
 }
 
+func editAttachments(original []domain.ChatAttachment, cmd domain.QueuedRunEditCommand) ([]domain.ChatAttachment, []string, error) {
+	edit := cmd.AttachmentEdit
+	if edit == nil {
+		return slices.Concat(original, cmd.Attachments), nil, nil
+	}
+	ids := domain.AttachmentIDsOf(original)
+	if !slices.Equal(ids, edit.OriginalIDs) {
+		return nil, nil, fmt.Errorf("queued attachments changed, reopen the message")
+	}
+	files := make([]domain.ChatAttachment, 0, len(edit.Order))
+	added := cmd.Attachments
+	for _, id := range edit.Order {
+		if id == domain.NewAttachmentSlot && len(added) > 0 {
+			files = append(files, added[0])
+			added = added[1:]
+			continue
+		}
+		i := slices.Index(ids, id)
+		if id == domain.NewAttachmentSlot || i < 0 {
+			return nil, nil, fmt.Errorf("invalid queued attachment")
+		}
+		files = append(files, original[i])
+		ids[i] = ""
+	}
+	if len(added) > 0 {
+		return nil, nil, fmt.Errorf("missing queued attachment position")
+	}
+	return files, slices.DeleteFunc(ids, func(id string) bool { return id == "" }), nil
+}
+
 func (CommandPolicy) DecideQueuedRunEdit(
 	proj domain.ThreadProjection,
 	cmd domain.QueuedRunEditCommand,
@@ -151,13 +181,6 @@ func (CommandPolicy) DecideQueuedRunEdit(
 	if err := queueableThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	if strings.TrimSpace(cmd.Text) == "" && len(cmd.Attachments) == 0 {
-		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "queued run edit requires non-empty text or attachments")
-	}
-	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
-		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", err.Error())
-	}
-
 	b := newThreadChange(proj, cmd.CommandID, now)
 	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
@@ -171,6 +194,19 @@ func (CommandPolicy) DecideQueuedRunEdit(
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("queued run %s is missing user message %s", cmd.RunID, target.UserMessageID))
 	}
 
+	attachments, removed, err := editAttachments(msg.Attachments, cmd)
+	if err != nil {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", err.Error())
+	}
+	if strings.TrimSpace(cmd.Text) == "" && len(attachments) == 0 {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "queued run edit requires non-empty text or attachments")
+	}
+	if err := domain.CheckAttachmentLimits(attachments); err != nil {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", err.Error())
+	}
+	if len(removed) > 0 {
+		b.addEffect(cmd.CommandID, domain.OutboxEffectRequest{Type: domain.EffectAttachmentCleanup, AttachmentIDs: removed})
+	}
 	runID := target.ID
 	if cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
 		target.ModelSelection = *cmd.ModelSelection
@@ -181,9 +217,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 	}
 
 	msg.Text = cmd.Text
-	if cmd.Attachments != nil {
-		msg.Attachments = cmd.Attachments
-	}
+	msg.Attachments = attachments
 	msg.UpdatedAt = now
 	if err := b.emitAt("message.updated", domain.EventMessageUpdated, MessageUpdatedPayload{Message: *msg}, &runID, nil); err != nil {
 		return CommandDecision{}, err
@@ -191,9 +225,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 
 	if item := findRunUserTurnItem(b.proj, runID); item != nil {
 		item.Text = cmd.Text
-		if cmd.Attachments != nil {
-			item.Attachments = cmd.Attachments
-		}
+		item.Attachments = attachments
 		item.UpdatedAt = now
 		if err := b.emitAt("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
 			return CommandDecision{}, err
@@ -242,6 +274,15 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		return p.decidePromoteQueuedRunToStart(*b.proj, queued, cmd.CommandID, now)
 	}
 
+	if msg.IsSlashCommand() || proj.CompactsContext(*target) {
+		prompts := proj.QueuedPrompts()
+		if len(prompts) == 0 || prompts[0].ID == queued.ID {
+			return b.result(), nil
+		}
+		return p.DecideQueuedRunReorder(proj, domain.QueuedRunReorderCommand{
+			BaseCommand: cmd.BaseCommand, RunID: queued.ID, BeforeRunID: &prompts[0].ID,
+		}, now)
+	}
 	if queued.OutputSchema != nil || queued.FreshContext {
 		return CommandDecision{}, fmt.Errorf("%w: a message with outputSchema or freshContext needs a separate turn", ErrCommandRejected)
 	}
@@ -251,9 +292,6 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	}
 	if target.Status == domain.RunStatusPreparing {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is preparing its workspace and cannot be steered", target.ID))
-	}
-	if isSlashMaintenanceText(msg.Text) && len(msg.Attachments) == 0 {
-		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", "slash maintenance command cannot steer an active turn")
 	}
 	restart := !caps.Turns.SupportsActiveSteering
 	if restart && !caps.Turns.SteersByRestart() {

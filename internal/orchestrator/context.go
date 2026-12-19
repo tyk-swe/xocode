@@ -1,7 +1,6 @@
 package orchestrator
 
 import (
-	"regexp"
 	"slices"
 	"time"
 
@@ -9,8 +8,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
-
-var slashCommand = regexp.MustCompile(`^\s*/[A-Za-z][\w:-]*(\s|$)`)
 
 type contextDelivery struct {
 	transfer domain.ContextTransferID
@@ -54,7 +51,7 @@ func resolvedNatively(transfer domain.ContextTransfer) bool {
 }
 
 func acceptsContext(prompt string) bool {
-	return !slashCommand.MatchString(prompt)
+	return !domain.IsSlashCommand(prompt)
 }
 
 func transferHandoff(proj *domain.ThreadProjection, transfer domain.ContextTransfer) *domain.ContextHandoff {

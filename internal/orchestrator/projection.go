@@ -381,6 +381,11 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 
 	case domain.EventRunCreated, domain.EventRunUpdated:
 		err = applyPayload(ev, func(run domain.Run) {
+			if proj.Thread.SnoozedUntil != nil && run.Status == domain.RunStatusFailed {
+				if prev := findRun(proj, run.ID); prev == nil || prev.Status != domain.RunStatusFailed {
+					proj.Thread.SnoozedUntil = nil
+				}
+			}
 			upsertByID(&proj.Runs, run, func(r domain.Run) domain.RunID { return r.ID })
 			slices.SortStableFunc(proj.Runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
 			if ev.Type == domain.EventRunCreated || run.Status == domain.RunStatusFailed {
@@ -439,6 +444,11 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 
 	case domain.EventRuntimeRequestUpdated:
 		err = applyPayload(ev, func(req domain.RuntimeRequest) {
+			if proj.Thread.SnoozedUntil != nil && req.Status == domain.RuntimeRequestPending && !slices.ContainsFunc(proj.RuntimeRequests, func(prev domain.RuntimeRequest) bool {
+				return prev.ID == req.ID && prev.Status == domain.RuntimeRequestPending
+			}) {
+				proj.Thread.SnoozedUntil = nil
+			}
 			upsertByID(&proj.RuntimeRequests, req, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
 			if req.Status == domain.RuntimeRequestPending {
 				proj.Thread.SettledAt = nil

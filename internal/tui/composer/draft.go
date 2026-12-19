@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -12,6 +13,8 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
+
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 const (
@@ -20,10 +23,11 @@ const (
 )
 
 type paste struct {
-	at    int
-	label string
-	text  string
-	file  string
+	at       int
+	label    string
+	text     string
+	file     string
+	storedID string
 }
 
 func (p paste) moved(delta int) paste {
@@ -32,7 +36,7 @@ func (p paste) moved(delta int) paste {
 }
 
 func (p paste) expanded() string {
-	if p.file != "" {
+	if p.file != "" || p.storedID != "" {
 		return p.label
 	}
 	return p.text
@@ -45,6 +49,49 @@ type Draft struct {
 
 func Plain(value string) Draft {
 	return Draft{value: value}
+}
+
+func FromMessage(text string, attachments []domain.ChatAttachment) Draft {
+	draft := Plain(text)
+	for _, file := range attachments {
+		base := "[Attached " + file.Name
+		at, label := attachmentLabel(text, base, draft.pastes)
+		if at < 0 {
+			if draft.value != "" {
+				draft.value += " "
+			}
+			at = len(draft.value)
+			draft.value += label
+		}
+		draft.pastes = append(draft.pastes, paste{at: at, label: label, file: file.Path, storedID: file.ID})
+	}
+	slices.SortFunc(draft.pastes, func(a, b paste) int { return cmp.Compare(a.at, b.at) })
+	return draft
+}
+
+func attachmentLabel(text, base string, taken []paste) (int, string) {
+	if strings.Contains(text, base) {
+		pattern := regexp.MustCompile(regexp.QuoteMeta(base) + `( #[0-9]+)?\]`)
+		for _, match := range pattern.FindAllStringIndex(text, len(taken)+1) {
+			if !slices.ContainsFunc(taken, func(p paste) bool { return match[0] < p.at+len(p.label) && match[1] > p.at }) {
+				return match[0], text[match[0]:match[1]]
+			}
+		}
+	}
+	return -1, uniqueLabel(base, taken)
+}
+
+func (d Draft) QueueFiles() (order, paths []string) {
+	order = make([]string, 0, len(d.pastes))
+	for _, p := range d.pastes {
+		if p.storedID != "" {
+			order = append(order, p.storedID)
+		} else if p.file != "" {
+			order = append(order, domain.NewAttachmentSlot)
+			paths = append(paths, p.file)
+		}
+	}
+	return order, paths
 }
 
 func (d Draft) Value() string {

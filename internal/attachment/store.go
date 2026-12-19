@@ -22,7 +22,7 @@ var ErrRejected = errors.New("attachment rejected")
 
 const (
 	maxNameBytes                = 180
-	MaxFileAttachmentTotalBytes = 250 << 20
+	MaxFileAttachmentTotalBytes = domain.MaxFileAttachmentTotalBytes
 )
 
 type Store struct {
@@ -91,21 +91,12 @@ func (s Store) Import(paths []string) ([]domain.ChatAttachment, error) {
 		return nil, fmt.Errorf("%w: a message takes at most %d attachments", ErrRejected, domain.MaxAttachmentsPerMessage)
 	}
 	var imported []domain.ChatAttachment
-	var totalFileBytes int64
 	for _, path := range paths {
 		attachment, err := s.importFile(path)
 		if err == nil {
 			imported = append(imported, attachment)
-			if attachment.Kind == domain.AttachmentKindFile {
-				totalFileBytes += attachment.Size
-				if totalFileBytes > MaxFileAttachmentTotalBytes {
-					err = fmt.Errorf("%w: file attachments exceed the %d MiB per-message total limit", ErrRejected, MaxFileAttachmentTotalBytes>>20)
-				}
-			}
-			if err == nil {
-				if exceeded := domain.CheckAttachmentLimits(imported); exceeded != nil {
-					err = fmt.Errorf("%w: %w", ErrRejected, exceeded)
-				}
+			if exceeded := domain.CheckAttachmentLimits(imported); exceeded != nil {
+				err = fmt.Errorf("%w: %w", ErrRejected, exceeded)
 			}
 		}
 		if err != nil {

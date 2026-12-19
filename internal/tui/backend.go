@@ -76,6 +76,7 @@ type CreateThreadInput struct {
 }
 
 type SendMessageInput struct {
+	FreshContext    bool
 	ThreadID        domain.ThreadID
 	Text            string
 	AttachmentPaths []string
@@ -105,6 +106,7 @@ type AnswerWorkflowAskInput struct {
 }
 
 type EditQueuedRunInput struct {
+	AttachmentEdit  *domain.QueueAttachmentEdit
 	ThreadID        domain.ThreadID
 	RunID           domain.RunID
 	Text            string

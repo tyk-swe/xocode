@@ -353,12 +353,20 @@ type QueuedRunCancelCommand struct {
 	RunID RunID `json:"runId"`
 }
 
+const NewAttachmentSlot = ""
+
+type QueueAttachmentEdit struct {
+	OriginalIDs []string `json:"originalIds"`
+	Order       []string `json:"order"`
+}
+
 type QueuedRunEditCommand struct {
 	BaseCommand
-	RunID          RunID            `json:"runId"`
-	Text           string           `json:"text"`
-	ModelSelection *ModelSelection  `json:"modelSelection,omitempty"`
-	Attachments    []ChatAttachment `json:"attachments,omitempty"`
+	AttachmentEdit *QueueAttachmentEdit `json:"attachmentEdit,omitempty"`
+	RunID          RunID                `json:"runId"`
+	Text           string               `json:"text"`
+	ModelSelection *ModelSelection      `json:"modelSelection,omitempty"`
+	Attachments    []ChatAttachment     `json:"attachments,omitempty"`
 }
 
 type RuntimeRequestRespondCommand struct {

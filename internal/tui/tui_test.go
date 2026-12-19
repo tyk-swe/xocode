@@ -34,6 +34,7 @@ import (
 )
 
 type fakeBackend struct {
+	rollbackErr      error
 	published        int
 	scheduleRequests []scheduler.Request
 	prs              []forge.PRRequest
@@ -971,7 +972,7 @@ func (f *fakeBackend) RollbackCheckpoint(_ context.Context, input RollbackCheckp
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rollbackInputs = append(f.rollbackInputs, input)
-	return nil
+	return f.rollbackErr
 }
 
 type favoriteChange struct {
@@ -5422,5 +5423,102 @@ func TestFailedScheduleRestoresPromptAndOptions(t *testing.T) {
 	submit(m)
 	if len(fb.scheduleRequests) != 2 || !reflect.DeepEqual(fb.scheduleRequests[0], fb.scheduleRequests[1]) || fb.scheduleRequests[1].Prompt != "check branch\nreport back" {
 		t.Fatalf("schedule draft lost on retry %+v", fb.scheduleRequests)
+	}
+}
+
+func TestProviderCommandsAndFreshPrompt(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.providers[0].Capabilities.Context.CanCompactContext = true
+	fb.suggestions = []prompt.Choice{{Label: "@src", Text: "File /work/src"}}
+	p := fb.threads["thr_1"]
+	pt := &p.ProviderThreads[0]
+	p.Thread.ActiveProviderThreadID = &pt.ID
+	pt.ProviderInstanceID = p.Thread.ProviderInstanceID
+	pt.Metadata = map[string]any{"availableCommands": []map[string]string{{"name": "pr"}, {"name": "context"}}}
+	m := bootModel(t, fb, 140, 35)
+	defer m.Close()
+	send := func(s string) { m = sendKey(t, typeText(t, m, s), press(tea.KeyEnter)) }
+	send("/context details")
+	send("/compact")
+	send("/unknown private note")
+	assertScreen(t, m, []string{"Unknown or unavailable command /unknown"}, nil)
+	if len(fb.sentMessages) != 2 || fb.sentMessages[0].Text != "/context details" || fb.sentMessages[1].Text != "/compact" || m.composer.Value() != "/unknown private note" {
+		t.Fatalf("sent %v, draft %q", fb.sentMessages, m.composer.Value())
+	}
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	send("/clear")
+	m = sendKey(t, m, press(tea.KeyEscape))
+	send("keep")
+	send("/clear")
+	send("new")
+	send("continue")
+	send("/pr")
+	if len(fb.sentMessages) != 6 || fb.sentMessages[5].Text != "/pr" || fb.sentMessages[2].FreshContext || !fb.sentMessages[3].FreshContext || fb.sentMessages[4].FreshContext {
+		t.Fatalf("fresh session applied to wrong messages: %+v", fb.sentMessages)
+	}
+	send("/context @src")
+	if len(fb.sentMessages) != 6 || !strings.Contains(m.composer.Draft().Text(), "File /work/src") {
+		t.Fatalf("Enter should complete the reference first, got %q", m.composer.Value())
+	}
+}
+
+func TestEditQueuedCommandAndRemoveAttachment(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	p := fb.threads["thr_1"]
+	p.Runs = append(p.Runs, domain.Run{ID: "queued", ThreadID: p.Thread.ID, Ordinal: 2, Status: domain.RunStatusQueued, UserMessageID: "msg"})
+	p.Messages = append(p.Messages, domain.ConversationMessage{ID: "msg", Role: domain.MessageRoleUser, Text: "/compact", Attachments: []domain.ChatAttachment{{ID: "a", Name: "a.txt"}}})
+	m := bootModel(t, fb, 120, 32)
+	defer m.Close()
+	edit := func() { m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt)) }
+	edit()
+	if m.composer.Value() != "/compact [Attached a.txt]" {
+		t.Fatal(m.composer.Value())
+	}
+	m = sendKey(t, m, press(tea.KeyBackspace))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].Text != "/compact" || fb.editedQueuedRuns[0].AttachmentEdit == nil || len(fb.editedQueuedRuns[0].AttachmentEdit.Order) != 0 || !slices.Equal(fb.editedQueuedRuns[0].AttachmentEdit.OriginalIDs, []string{"a"}) {
+		t.Fatalf("expected an explicit removal: %+v", fb.editedQueuedRuns)
+	}
+	edit()
+	m = sendKey(t, m, press('u', tea.ModCtrl))
+	m = typeText(t, m, "/quit")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.editedQueuedRuns) != 2 || fb.editedQueuedRuns[1].Text != "/quit" || len(fb.sentMessages) != 0 {
+		t.Fatalf("command escaped edit: %+v", fb.editedQueuedRuns)
+	}
+}
+
+func TestRollbackRestoresStoredAttachmentsOnlyOnSuccess(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	p := fb.threads["thr_1"]
+	p.Runs[0].UserMessageID = "original"
+	path := filepath.Join(t.TempDir(), "saved.txt")
+	p.Messages = []domain.ConversationMessage{{ID: "original", Role: domain.MessageRoleUser, Text: p.TurnItems[0].Text, Attachments: []domain.ChatAttachment{{Name: "saved.txt", Path: path, ID: "a"}}}}
+	m := bootModel(t, fb, 140, 35)
+	defer m.Close()
+	m = typeText(t, m, "my draft")
+	rewind := func() { m = sendKey(t, leader(t, m, 'u'), press(tea.KeyEnter)) }
+	rewind()
+	if len(fb.rollbackInputs) != 0 || m.composer.Value() != "my draft" {
+		t.Fatal("missing attachment should prevent rewind and preserve the draft")
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fb.rollbackErr = errors.New("failed to restore")
+	rewind()
+	if len(fb.rollbackInputs) != 1 || m.composer.Value() != "my draft" {
+		t.Fatal("failed rewind replaced the draft")
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	fb.rollbackErr = nil
+	rewind()
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{path}) {
+		t.Fatalf("resent prompt lost attachment: %+v", fb.sentMessages)
 	}
 }

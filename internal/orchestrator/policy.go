@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -111,13 +110,16 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		}, nil
 	}
 
-	if cmd.ExplicitQueue || cmd.DispatchMode.Type == domain.DispatchQueueAfterActive || cmd.OutputSchema != nil || cmd.FreshContext {
+	command := len(cmd.Attachments) == 0 && domain.IsSlashCommand(cmd.Text)
+	compacting := active != nil && proj.CompactsContext(*active)
+	if command || compacting ||
+		cmd.ExplicitQueue || cmd.DispatchMode.Type == domain.DispatchQueueAfterActive || cmd.OutputSchema != nil || cmd.FreshContext {
 		return p.ensureQueuedMode(proj, cmd, caps)
 	}
 
 	wantsRestart := cmd.DispatchMode.Type == domain.DispatchRestartActive || cmd.DeliveryIntent == "restart"
 	if wantsRestart || cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer" {
-		if active == nil || active.Status == domain.RunStatusWaiting || active.Status == domain.RunStatusPreparing || (isSlashMaintenanceText(cmd.Text) && len(cmd.Attachments) == 0) {
+		if active == nil || active.Status == domain.RunStatusWaiting || active.Status == domain.RunStatusPreparing {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
 		if caps.Turns.SupportsActiveSteering && !wantsRestart {
@@ -147,8 +149,7 @@ func (p CommandPolicy) ResolveMessageDispatch(
 		!interruptRequested(proj, active.ID) &&
 		!hasImplicitQueuedFromSameSender(proj, cmd) &&
 		p.HasRunningProviderTurn(proj, active) &&
-		caps.Turns.SupportsActiveSteering &&
-		!isSlashMaintenanceText(cmd.Text) {
+		caps.Turns.SupportsActiveSteering {
 		targetID := active.ID
 		return domain.DispatchMode{Type: domain.DispatchSteerActive, TargetRunID: &targetID}, nil
 	}
@@ -293,9 +294,4 @@ func (p CommandPolicy) ValidateRollbackEligibility(
 		return fail(ErrRollbackNotAllowed, "", fmt.Sprintf("checkpoint %s has status %s and cannot restore files", cmd.CheckpointID, target.Status))
 	}
 	return *target, nil
-}
-
-func isSlashMaintenanceText(text string) bool {
-	trimmed := strings.ToLower(strings.TrimSpace(text))
-	return trimmed == "/compact" || trimmed == "/logout" || trimmed == "/clear"
 }

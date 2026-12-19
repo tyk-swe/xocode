@@ -94,12 +94,15 @@ func (b *TUIBackend) SwitchProvider(ctx context.Context, threadID domain.ThreadI
 }
 
 func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput) error {
-	_, err := b.app.SendPrompt(ctx, MessageInput{ThreadID: input.ThreadID, Text: input.Text, AttachmentPaths: input.AttachmentPaths, DispatchMode: input.DispatchMode, Source: domain.CreationSourceTUI})
+	_, err := b.app.SendPrompt(ctx, MessageInput{
+		ThreadID: input.ThreadID, Text: input.Text, AttachmentPaths: input.AttachmentPaths,
+		DispatchMode: input.DispatchMode, FreshContext: input.FreshContext, Source: domain.CreationSourceTUI,
+	})
 	return err
 }
 
 func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
-	return b.app.EditQueuedRun(ctx, QueueEdit{ThreadID: input.ThreadID, RunID: input.RunID, Text: input.Text, ModelSelection: input.ModelSelection, AttachmentPaths: input.AttachmentPaths})
+	return b.app.EditQueuedRun(ctx, QueueEdit(input))
 }
 
 func (b *TUIBackend) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error) {
@@ -111,8 +114,21 @@ func (b *TUIBackend) DiffThread(ctx context.Context, threadID domain.ThreadID) (
 }
 
 func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {
-	_, err := b.app.RollbackCheckpoint(ctx, input.ThreadID, input.ScopeID, input.CheckpointID, input.RestoreFiles, input.Force)
-	return err
+	receipt, err := b.app.RollbackCheckpoint(ctx, input.ThreadID, input.ScopeID, input.CheckpointID, input.RestoreFiles, input.Force)
+	if err != nil {
+		return err
+	}
+	if err := b.app.WaitEffects(ctx, receipt.CommandID); err != nil {
+		return err
+	}
+	proj, err := b.GetThread(ctx, input.ThreadID)
+	if err != nil {
+		return err
+	}
+	if failed := proj.Thread.RollbackFailure; failed != nil && failed.RequestID == receipt.CommandID {
+		return fmt.Errorf("revert failed: %s", failed.Message)
+	}
+	return nil
 }
 
 func (b *TUIBackend) ListProviders(ctx context.Context) ([]provider.ProbeResult, error) {

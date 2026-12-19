@@ -268,11 +268,13 @@ func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Mode
 }
 
 type restore struct {
-	draft      composer.Draft
-	plan       string
-	origin     viewOrigin
-	hasOrigin  bool
-	editingRun domain.RunID
+	freshContext         bool
+	draft                composer.Draft
+	plan                 string
+	origin               viewOrigin
+	hasOrigin            bool
+	editingRun           domain.RunID
+	editingAttachmentIDs []string
 }
 
 func (m Model) withThreadDraft(threadID domain.ThreadID, draft composer.Draft) Model {
@@ -332,10 +334,14 @@ func (m Model) recover(lost restore) Model {
 		}
 		return m
 	}
+	if lost.freshContext {
+		m.freshContext = true
+	}
 	if m.composer.Empty() {
 		m = m.withComposer(m.composer.Restore(lost.draft))
 		if lost.editingRun != "" {
 			m.editingQueuedRunID = lost.editingRun
+			m.editingAttachmentIDs = lost.editingAttachmentIDs
 		}
 	}
 	return m

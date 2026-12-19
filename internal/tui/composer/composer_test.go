@@ -12,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -289,6 +290,28 @@ func TestPastedFilePathsBecomeAttachments(t *testing.T) {
 	m = press(m, tea.KeyPressMsg{Code: tea.KeyBackspace})
 	if got := m.Draft(); got.Value() != "[Attached diagram.png]" || !slices.Equal(got.Files(), []string{image}) {
 		t.Fatalf("deleting a chip should drop its attachment, got %q %v", got.Value(), got.Files())
+	}
+}
+
+func TestQueuedAttachmentsWithTheSameNameStayIndividuallyRemovable(t *testing.T) {
+	t.Parallel()
+	files := []domain.ChatAttachment{{Name: "log.txt", ID: "first"}, {Name: "log.txt", ID: "second"}}
+	first := newModel().Restore(composer.FromMessage("", files[:1]))
+	path := filepath.Join(workspace(t, "log.txt"), "log.txt")
+	before := paste(press(first, tea.KeyPressMsg{Code: tea.KeyHome}), path)
+	order, paths := before.Draft().QueueFiles()
+	if !slices.Equal(order, []string{domain.NewAttachmentSlot, "first"}) || !slices.Equal(paths, []string{path}) {
+		t.Fatalf("prepended file moved: %v %v", order, paths)
+	}
+	m := newModel().Restore(composer.FromMessage("", files))
+	m = press(press(m, tea.KeyPressMsg{Code: tea.KeyHome}), tea.KeyPressMsg{Code: tea.KeyDelete})
+	if kept, _ := m.Draft().QueueFiles(); !slices.Equal(kept, []string{"second"}) {
+		t.Fatalf("kept %v", kept)
+	}
+	saved := strings.TrimSpace(m.Draft().Text())
+	reopened := newModel().Restore(composer.FromMessage(saved, files[1:]))
+	if reopened.Value() != saved || !press(reopened, tea.KeyPressMsg{Code: tea.KeyBackspace}).Empty() {
+		t.Fatal("reopening the edit duplicated the remaining file label")
 	}
 }
 

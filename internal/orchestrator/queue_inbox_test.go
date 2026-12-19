@@ -297,6 +297,11 @@ func TestQueuedRunEditKeepsTheAttachmentLimits(t *testing.T) {
 	images := domain.MaxImageAttachmentTotalBytes / domain.MaxImageAttachmentBytes
 
 	check.NoError(t, edit(images, image), "expected images up to the total limit to be accepted, got ")
+	proj.Messages[0].Attachments = []domain.ChatAttachment{{Kind: domain.AttachmentKindFile, Size: domain.MaxFileAttachmentTotalBytes}}
+	if err := edit(1, file); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("a queued edit exceeded the combined file limit: %v", err)
+	}
+	proj.Messages[0].Attachments = nil
 	if err := edit(images+1, image); !errors.Is(err, ErrCommandRejected) {
 		t.Fatalf("expected images over the total limit to be rejected, got %v", err)
 	}

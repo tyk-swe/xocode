@@ -2,6 +2,7 @@ package domain
 
 import (
 	"cmp"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -179,13 +180,23 @@ func (p ThreadProjection) StopRequest(runID RunID) (TurnItem, bool) {
 	return p.TurnItems[i], true
 }
 
+var slashCommand = regexp.MustCompile(`^/[\w:-]+(\s|$)`)
+
+func IsSlashCommand(text string) bool {
+	return slashCommand.MatchString(strings.TrimSpace(text))
+}
+
+func (m ConversationMessage) IsSlashCommand() bool {
+	return len(m.Attachments) == 0 && IsSlashCommand(m.Text)
+}
+
 const CompactCommand = "/compact"
 
 func (m ConversationMessage) IsCompactCommand() bool {
 	return m.Role == MessageRoleUser && len(m.Attachments) == 0 && strings.EqualFold(strings.TrimSpace(m.Text), CompactCommand)
 }
 
-func (p ThreadProjection) runPrompt(run Run) (ConversationMessage, bool) {
+func (p ThreadProjection) RunPrompt(run Run) (ConversationMessage, bool) {
 	i := slices.IndexFunc(p.Messages, func(m ConversationMessage) bool { return m.ID == run.UserMessageID })
 	if i < 0 {
 		return ConversationMessage{}, false
@@ -194,7 +205,7 @@ func (p ThreadProjection) runPrompt(run Run) (ConversationMessage, bool) {
 }
 
 func (p ThreadProjection) CompactsContext(run Run) bool {
-	prompt, ok := p.runPrompt(run)
+	prompt, ok := p.RunPrompt(run)
 	return ok && prompt.IsCompactCommand()
 }
 

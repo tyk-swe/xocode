@@ -75,6 +75,9 @@ func TestWatcherLinksTheBranchPullRequestOfAWorktreeThreadAndKeepsItCurrent(t *t
 		})
 	}})
 
+	if _, err := LinkPR(ctx, h.Store, thread.Thread.ID, hosted[0].PullRequestIdentity, domain.PRLinkAgent); err != nil {
+		t.Fatal(err)
+	}
 	before := projection(t, h, thread.Thread.ID)
 	watcher.pollOnce(ctx)
 	after := projection(t, h, thread.Thread.ID)
@@ -88,6 +91,13 @@ func TestWatcherLinksTheBranchPullRequestOfAWorktreeThreadAndKeepsItCurrent(t *t
 		t.Fatalf("branch pull request linked as %+v", linked)
 	}
 
+	watch, _, err := WatchPR(ctx, h.Store, thread.Thread.ID, hosted[0], domain.PullRequestWatchUntilMerged)
+	if err != nil || watch.Source != domain.PRLinkBranch {
+		t.Fatalf("watch lost branch association: %v %v", watch, err)
+	}
+	if _, err := UnwatchPR(ctx, h.Store, thread.Thread.ID, hosted[0].PullRequestIdentity); err != nil {
+		t.Fatal(err)
+	}
 	mergedAt := time.Now().UTC()
 	hosted[0].State, hosted[0].MergedAt = domain.PullRequestStateMerged, &mergedAt
 	hosted = append(hosted, pullRequest(8, "feature-x", "def", domain.PullRequestStateOpen))

@@ -11,7 +11,7 @@
   - **Honest Crash & Exit Recovery**: On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other `xocode` process is using the home.
   - **Queued Follow-ups**: Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message, which joins the end, or you resume it or start one of its messages yourself.
   - **Steering by Restart**: A provider that cannot steer a running turn, such as generic ACP, is steered by restarting it. `/steer`, the other follow-up action, promoting a queued prompt, and `thread send --steer` interrupt the turn and start it again within the same run with your message, ending the provider process if it does not stop within 10 seconds. Ordinary follow-ups are still queued, and so is a steer sent before the turn has started.
-  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it. A background sweep also settles inactive finished threads, or threads whose linked pull request has merged or closed. Pinned threads, threads opted out with `thread auto-settle <thread-id> never`, and threads with queued work, pending requests, or awaited background work stay open. A snoozed thread is not settled for inactivity until its snooze ends. The sweep runs every minute while the server is running and uses the last known state of linked pull requests. `[settlement]` in `config.toml` sets `after_days` (default 7), `settle_on_pull_request_terminal` (default true) and `keep_threads_with_pull_requests` (default false). Project scripts marked `settle` run in a thread's own worktree whenever it settles, automatically or not, and never in the shared project folder. Their output and exit status appear in the thread transcript, and a script interrupted by shutdown runs again on the next start. An agent can only settle a thread whose project has settle scripts from Full access outside Plan mode.
+  - **Archive and Settle**: Both need a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it. A background sweep also settles inactive finished threads, or threads whose pull request has merged or closed. A PR you link, a PR created in the thread, or a PR matched to its branch can trigger settlement, as can the rest of its stack. A PR the agent linked for context alone cannot. Open or unsynced links still block settlement on merge or close. Pinned threads, threads opted out with `thread auto-settle <thread-id> never`, and threads with queued work, pending requests, or awaited background work stay open. A snoozed thread is not settled for inactivity until its snooze ends. The sweep runs every minute while the server is running and uses the last known state of linked pull requests. `[settlement]` in `config.toml` sets `after_days` (default 7), `settle_on_pull_request_terminal` (default true) and `keep_threads_with_pull_requests` (default false). Project scripts marked `settle` run in a thread's own worktree whenever it settles, automatically or not, and never in the shared project folder. Their output and exit status appear in the thread transcript, and a script interrupted by shutdown runs again on the next start. An agent can only settle a thread whose project has settle scripts from Full access outside Plan mode.
 - **Capability-Driven Providers & Live Model Discovery**
   - **Claude Code** (`claude` CLI bidirectional NDJSON `stream-json` stdio)
   - **Codex** (`codex app-server` JSON-RPC 2.0 stdio)
@@ -36,7 +36,7 @@
   - `thread merge-back <fork-thread-id>`, or `/merge-back` inside a fork, hands the work done in the fork to its parent with the parent's next regular prompt. It covers the fork up to its latest completed run, or up to the run you pass with `--run`. Only the conversation moves, so no Git merge happens.
   - The parent must have no active run or queued message. Merging the same fork again replaces what is still waiting, and a different fork has to wait until the parent has received it. If you roll back the run that received it, it is sent again with your next prompt.
 - **Attachments**
-  - `thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. A queued prompt keeps its attachments when you edit it, and pasting more adds to them.
+  - `thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. When you edit a queued prompt, delete a file's label to remove it or paste a path to add another file. Editing the surrounding text keeps the files.
   - xocode keeps a private copy under `attachments` in its home directory, so the original can move or change afterwards. The copy is removed once no thread refers to it.
   - PNG, JPEG, GIF, and WebP images, recognized by their content, are sent to Claude Code, Codex, and ACP agents that accept images. Other files are passed to the agent by path. Claude Code can read exactly the files you attached without asking.
   - A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB in total, and other files up to 50 MiB each and 250 MiB in total.
@@ -209,7 +209,7 @@ Use `thread start --scratch` to give a thread its own private directory under `$
 
 Search matches titles, branches, linked PRs, projects and message text in that order. Use `--thread` for individual message IDs and excerpts, newest first. Pass the returned `next` offset to read another page. Search ignores case, deleted threads, rolled back messages, subagents and workflow steps. Include the double quotes in the query for an exact phrase, as in `xocode thread search '"release notes"'`.
 
-Snooze accepts an RFC3339 timestamp with a time zone or a duration such as `45m` or `2h30m`. A snooze expires automatically. Marking a thread unread persists until you open it or mark it read.
+Snooze accepts an RFC3339 timestamp with a time zone or a duration such as `45m` or `2h30m`. A new approval request, question, failure or direct message wakes the thread early. Routine background updates and successful completions leave the timer running. Marking a thread unread persists until you open it or mark it read.
 
 ### Prompt context and private feedback
 
@@ -397,6 +397,8 @@ xocode version
 
 | Slash Command | Description |
 | --- | --- |
+| `/clear` | Start a fresh provider session with your next prompt in this thread. `Esc` cancels before sending. Earlier messages and checkpoints stay visible |
+| `/compact` | Compact the conversation when the provider supports it |
 | `/scratch [title]` | Start a private scratch draft without a worktree |
 | `/search [query]` | Search thread metadata and conversation text |
 | `/snooze [time]`, `/unsnooze` | Set or clear a thread snooze |
@@ -434,6 +436,10 @@ xocode version
 | `/retry` | Retry the worktree creation or setup scripts that failed the first run |
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
+
+The TUI also accepts slash commands advertised by the active provider. Unknown commands stay in the composer for correction. During a turn, provider commands wait in the queue even when you choose steer. Promoting a queued command moves it to the front. When editing a queued prompt, `Enter` saves the text even if it starts with a slash.
+
+In the TUI, a successful revert restores the first removed prompt and its attached files to the composer. The old draft goes into the stash. If a saved attachment is missing, the revert stops before changing the conversation or workspace.
 
 ## New threads and follow-ups
 

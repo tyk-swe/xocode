@@ -110,7 +110,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		return settleErr
 	}
-	appContext, deliveries := collectTurnContext(&prepared, fresh, deliveries, userMsg.Text)
+	appContext, deliveries := collectTurnContext(&prepared, fresh, deliveries, *userMsg)
 	if run.OutputSchema != nil && run.Output == nil {
 		note, err := outputInstructions(*run)
 		if err != nil {
@@ -295,7 +295,7 @@ func collectTurnContext(
 	prepared *domain.ThreadProjection,
 	fresh bool,
 	deliveries []contextDelivery,
-	promptText string,
+	message domain.ConversationMessage,
 ) ([]provider.AppContextNote, []contextDelivery) {
 	var appContext []provider.AppContextNote
 	if pending := pendingContext(prepared); pending != nil && len(deliveries) == 0 {
@@ -303,12 +303,12 @@ func collectTurnContext(
 		switch {
 		case fresh:
 			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}}
-		case history != nil && acceptsContext(promptText):
+		case history != nil && !message.IsSlashCommand():
 			appContext = []provider.AppContextNote{handoff.FormatAppContextNote(history)}
 			deliveries = []contextDelivery{{transfer: pending.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed}}
 		}
 	}
-	if acceptsContext(promptText) {
+	if !fresh && !message.IsSlashCommand() {
 		for _, merged := range pendingMergeBacks(prepared) {
 			history := transferHandoff(prepared, merged)
 			if history == nil {

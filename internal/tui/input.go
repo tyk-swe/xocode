@@ -29,9 +29,10 @@ var placeholderExamples = []string{
 type scanTickMsg struct{}
 
 type queuedRun struct {
-	id   domain.RunID
-	text string
-	held bool
+	id          domain.RunID
+	text        string
+	attachments []domain.ChatAttachment
+	held        bool
 }
 
 func (m Model) placeholder() string {
@@ -58,6 +59,8 @@ func (m Model) composerMeta() composer.Meta {
 	}
 	if m.editingQueuedRunID != "" {
 		meta.Notice = "editing queued prompt"
+	} else if m.freshContext {
+		meta.Notice = "New session · esc cancels"
 	} else if p := m.activeProvider(); p != nil && !p.Available {
 		meta.Notice = "unavailable · xocode doctor"
 	}
@@ -276,13 +279,20 @@ func (m Model) queuedRuns() []queuedRun {
 	if len(runs) == 0 {
 		return nil
 	}
-	messages := make(map[domain.MessageID]string, len(m.activeProj.Messages))
-	for _, message := range m.activeProj.Messages {
-		messages[message.ID] = message.Text
+	messages := make(map[domain.MessageID]int, len(m.activeProj.Messages))
+	for i, message := range m.activeProj.Messages {
+		messages[message.ID] = i
 	}
 	queued := make([]queuedRun, len(runs))
 	for i, run := range runs {
-		queued[i] = queuedRun{id: run.ID, text: messages[run.UserMessageID], held: run.QueueHeld}
+		queued[i] = queuedRun{id: run.ID, held: run.QueueHeld}
+		if j, ok := messages[run.UserMessageID]; ok {
+			message := &m.activeProj.Messages[j]
+			queued[i].text, queued[i].attachments = message.Text, message.Attachments
+			if message.Text == "" && len(message.Attachments) > 0 {
+				queued[i].text = "[Attached " + message.Attachments[0].Name + "]"
+			}
+		}
 	}
 	return queued
 }
@@ -318,7 +328,7 @@ func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
 }
 
 func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
-	return m, m.dispatchCmd("Promoted queued message to steer", domain.QueuedRunPromoteToSteerCommand{
+	return m, m.dispatchCmd("Promoted queued message", domain.QueuedRunPromoteToSteerCommand{
 		BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdQueuedRunPromoteToSteer),
 		QueuedRunID: id,
 		TargetRunID: m.activeRunID(),
@@ -332,7 +342,9 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 		return m, m.setToast(toastError, "That prompt is no longer queued")
 	}
 	m.editingQueuedRunID = id
-	m = m.stashAndSetComposer(queued[i].text)
+	m.editingAttachmentIDs = domain.AttachmentIDsOf(queued[i].attachments)
+	draft := composer.FromMessage(queued[i].text, queued[i].attachments)
+	m = m.withComposer(m.composer.StashDraft().Restore(draft).Dismiss())
 	return m, m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels")
 }
 
