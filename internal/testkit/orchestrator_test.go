@@ -2266,24 +2266,12 @@ func TestScenario3_HeldQueueCanBeResumedStartedAndReordered(t *testing.T) {
 	if _, err := h.Engine.Dispatch(ctx, domain.QueuedRunStartCommand{BaseCommand: base, RunID: *third.RunID}); err != nil {
 		t.Fatalf("StartQueuedRun: %v", err)
 	}
-	h.WaitForRun(tid, *third.RunID)
-	waitForSettledEffects(t, h, tid)
-	proj, _, _ := h.Engine.Threads.GetThreadProjection(ctx, tid)
-	for _, id := range []domain.RunID{*second.RunID, *fourth.RunID} {
-		if run := runByID(proj, id); run.Status != domain.RunStatusQueued || !run.QueueHeld {
-			t.Fatalf("expected run %s to stay held after starting another, got %s held=%v", id, run.Status, run.QueueHeld)
-		}
-	}
-
-	if _, err := h.Engine.Dispatch(ctx, domain.QueueResumeCommand{BaseCommand: base}); err != nil {
-		t.Fatalf("ResumeQueue: %v", err)
-	}
 	h.WaitForRun(tid, *second.RunID)
 	if got, want := startedTexts(h.Mock), []string{"first", "third", "fourth", "second"}; !slices.Equal(got, want) {
 		t.Fatalf("turns started as %q, want %q", got, want)
 	}
 
-	proj = h.WaitFor(tid, "checkpoint of the fourth run", func(p domain.ThreadProjection) bool {
+	proj := h.WaitFor(tid, "checkpoint of the fourth run", func(p domain.ThreadProjection) bool {
 		return checkpointAfter(p, *fourth.RunID) != ""
 	})
 	if _, err := h.Engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
@@ -4847,7 +4835,7 @@ func TestScenario6_ForkFromBaselineCheckpointStartsWithEmptyHandoff(t *testing.T
 	}
 }
 
-func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
+func TestPendingSettleWaitsForNativeSubagents(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
 	ctx := context.Background()
@@ -4867,8 +4855,8 @@ func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
 	}
 	sub := n.start("explore")
 	n.finishTurn()
-	if n.projection().Thread.SettledAt == nil {
-		t.Fatal("expected the pending settle to settle the thread at the end of its turn")
+	if n.projection().Thread.SettledAt != nil {
+		t.Fatal("settled the thread while a native subagent was running")
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("settle scripts ran while a native subagent was still working in the worktree: %v", err)
@@ -4878,8 +4866,8 @@ func TestPendingSettleSkipsSettleScriptsWhileNativeSubagentsRun(t *testing.T) {
 	ended.Status = domain.SubagentStatusCompleted
 	n.report(ended)
 	waitForSettledEffects(t, h, threadID)
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Fatalf("settle scripts ran later for a settle that skipped them: %v", err)
+	if _, err := os.Stat(marker); err != nil || n.projection().Thread.SettledAt == nil {
+		t.Fatalf("expected settlement and cleanup after the last subagent finished: %v", err)
 	}
 }
 

@@ -34,7 +34,9 @@ func (m Model) enabled(id keymap.ID) bool {
 			*m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork
 	case keymap.Rollback, keymap.CheckpointsOpen:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
-	case keymap.QueuePromote, keymap.QueueEdit, keymap.QueueCancel:
+	case keymap.QueuePromote, keymap.QueueEdit:
+		return len(m.queuedMessages()) > 0
+	case keymap.QueueCancel:
 		return len(m.queuedRuns()) > 0
 	case keymap.QueueResume:
 		return slices.ContainsFunc(m.queuedRuns(), func(run queuedRun) bool { return run.held })

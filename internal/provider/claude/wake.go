@@ -14,11 +14,6 @@ const (
 	shellTask              = "local_bash"
 )
 
-type bufferedWake struct {
-	frames   []*Frame
-	requests []*ControlRequestMessage
-}
-
 func (s *Session) attendedLocked() bool {
 	return s.activeTurn != nil && !s.activeTurn.settled.Load()
 }
@@ -26,11 +21,11 @@ func (s *Session) attendedLocked() bool {
 func (s *Session) holdFrame(frame *Frame) bool {
 	s.mu.Lock()
 	switch {
-	case s.attendedLocked():
+	case s.attendedLocked(), frame.ControlRequest != nil && (frame.ControlRequest.Request.AgentID != "" || frame.ControlRequest.Request.Subtype != "can_use_tool"):
 		s.mu.Unlock()
 		return false
 	case s.wake != nil:
-		s.wake.frames = append(s.wake.frames, frame)
+		s.wake = append(s.wake, frame)
 		s.mu.Unlock()
 		return true
 	case frame.SystemInit != nil:
@@ -38,33 +33,13 @@ func (s *Session) holdFrame(frame *Frame) bool {
 		s.mu.Unlock()
 		return false
 	case !s.idleInit || frame.ParentToolUseID != nil ||
-		frame.Assistant == nil && frame.StreamEvent == nil && frame.Result == nil:
+		frame.Assistant == nil && frame.StreamEvent == nil && frame.Result == nil && frame.ControlRequest == nil:
 		s.mu.Unlock()
 		return false
 	}
-	s.wake, s.idleInit = &bufferedWake{frames: []*Frame{frame}}, false
+	s.wake, s.idleInit = []*Frame{frame}, false
 	s.mu.Unlock()
 	s.requestContinuation()
-	return true
-}
-
-func (s *Session) holdRequest(req *ControlRequestMessage) bool {
-	s.frameMu.Lock()
-	defer s.frameMu.Unlock()
-	s.mu.Lock()
-	if req.Request.AgentID != "" || s.attendedLocked() || s.wake == nil && !s.idleInit {
-		s.mu.Unlock()
-		return false
-	}
-	starts := s.wake == nil
-	if starts {
-		s.wake, s.idleInit = &bufferedWake{}, false
-	}
-	s.wake.requests = append(s.wake.requests, req)
-	s.mu.Unlock()
-	if starts {
-		s.requestContinuation()
-	}
 	return true
 }
 
@@ -80,21 +55,15 @@ func (s *Session) requestContinuation() {
 	})
 }
 
-func (s *Session) takeWakeLocked() *bufferedWake {
+func (s *Session) takeWakeLocked() []*Frame {
 	wake := s.wake
 	s.wake, s.idleInit = nil, false
 	return wake
 }
 
-func (s *Session) replay(wake *bufferedWake) {
-	if wake == nil {
-		return
-	}
-	for _, frame := range wake.frames {
+func (s *Session) replay(wake []*Frame) {
+	for _, frame := range wake {
 		s.route(frame)
-	}
-	for _, req := range wake.requests {
-		go s.handleControlRequest(req)
 	}
 }
 

@@ -33,6 +33,7 @@ type queuedRun struct {
 	text        string
 	attachments []domain.ChatAttachment
 	held        bool
+	automatic   bool
 }
 
 func (m Model) placeholder() string {
@@ -285,7 +286,7 @@ func (m Model) queuedRuns() []queuedRun {
 	}
 	queued := make([]queuedRun, len(runs))
 	for i, run := range runs {
-		queued[i] = queuedRun{id: run.ID, held: run.QueueHeld}
+		queued[i] = queuedRun{id: run.ID, held: run.QueueHeld, automatic: run.IsAutomatic()}
 		if j, ok := messages[run.UserMessageID]; ok {
 			message := &m.activeProj.Messages[j]
 			queued[i].text, queued[i].attachments = message.Text, message.Attachments
@@ -309,8 +310,12 @@ func (m Model) resumeQueue() (Model, tea.Cmd) {
 	return m, m.dispatchCmd("Resumed the queue", choices.ResumeQueue(m.activeThreadID))
 }
 
+func (m Model) queuedMessages() []queuedRun {
+	return slices.DeleteFunc(m.queuedRuns(), func(run queuedRun) bool { return run.automatic })
+}
+
 func (m Model) moveQueuedRun(id domain.RunID, step int) (Model, tea.Cmd) {
-	queued := m.queuedRuns()
+	queued := m.queuedMessages()
 	from := slices.IndexFunc(queued, func(run queuedRun) bool { return run.id == id })
 	to := from + step
 	if from < 0 || to < 0 || to >= len(queued) {
@@ -341,6 +346,9 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	if i < 0 {
 		return m, m.setToast(toastError, "That prompt is no longer queued")
 	}
+	if queued[i].automatic {
+		return m, m.setToast(toastInfo, "Automatic notices cannot be edited")
+	}
 	m.editingQueuedRunID = id
 	m.editingAttachmentIDs = domain.AttachmentIDsOf(queued[i].attachments)
 	draft := composer.FromMessage(queued[i].text, queued[i].attachments)
@@ -355,8 +363,7 @@ func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	return m, m.dispatchCmd("Cancelled queued message", choices.CancelQueuedRun(m.activeThreadID, id))
 }
 
-func (m Model) withQueuedRun(first bool, emptyMsg string, act func(Model, domain.RunID) (Model, tea.Cmd)) (Model, tea.Cmd) {
-	queued := m.queuedRuns()
+func (m Model) withQueuedRun(queued []queuedRun, first bool, emptyMsg string, act func(Model, domain.RunID) (Model, tea.Cmd)) (Model, tea.Cmd) {
 	if len(queued) == 0 {
 		return m, m.setToast(toastInfo, emptyMsg)
 	}
@@ -368,15 +375,15 @@ func (m Model) withQueuedRun(first bool, emptyMsg string, act func(Model, domain
 }
 
 func (m Model) promoteOldestQueuedRun() (Model, tea.Cmd) {
-	return m.withQueuedRun(true, "No queued runs to steer", Model.steerQueuedRun)
+	return m.withQueuedRun(m.queuedMessages(), true, "No queued runs to steer", Model.steerQueuedRun)
 }
 
 func (m Model) startEditLatestQueuedRun() (Model, tea.Cmd) {
-	return m.withQueuedRun(false, "No queued runs to edit", Model.editQueuedRun)
+	return m.withQueuedRun(m.queuedMessages(), false, "No queued runs to edit", Model.editQueuedRun)
 }
 
 func (m Model) cancelLatestQueuedRun() (Model, tea.Cmd) {
-	return m.withQueuedRun(false, "No queued runs to cancel", Model.cancelQueuedRun)
+	return m.withQueuedRun(m.queuedRuns(), false, "No queued runs to cancel", Model.cancelQueuedRun)
 }
 
 func (m Model) openQueued() (Model, tea.Cmd) {
@@ -400,8 +407,11 @@ func (m Model) queuedItems() []dialog.Item[intent] {
 	items := make([]dialog.Item[intent], len(queued))
 	for i, run := range queued {
 		hint := "edit"
+		if run.automatic {
+			hint = "automatic notice"
+		}
 		if run.held {
-			hint = "held · edit"
+			hint = "held · " + hint
 		}
 		items[i] = dialog.Item[intent]{
 			Key:    string(run.id),

@@ -761,6 +761,7 @@ func cloneRun(r domain.Run) domain.Run {
 	r.RestartContinuationOfRunID = clonePtr(r.RestartContinuationOfRunID)
 	r.ManualContinuationOfRunID = clonePtr(r.ManualContinuationOfRunID)
 	r.DelegatedTaskID = clonePtr(r.DelegatedTaskID)
+	r.CompletionTaskIDs = slices.Clone(r.CompletionTaskIDs)
 	r.ContinuesSessionID = clonePtr(r.ContinuesSessionID)
 	r.WorkspacePreparation = clonePtr(r.WorkspacePreparation)
 	r.PermissionCeiling = clonePtr(r.PermissionCeiling)

@@ -447,7 +447,7 @@ type Session struct {
 	reportsCommand bool
 	initialized    bool
 	idleInit       bool
-	wake           *bufferedWake
+	wake           []*Frame
 	reportTimer    *time.Timer
 	shells         []string
 	noticedShells  map[string]struct{}
@@ -601,9 +601,8 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 
 	clientCtx, cancel := context.WithCancel(context.Background())
 	client, err := StartClient(clientCtx, opts, ClientHooks{
-		OnFrame:          s.handleFrame,
-		OnControlRequest: s.handleControlRequest,
-		OnExit:           s.handleProcessExit,
+		OnFrame: s.handleFrame,
+		OnExit:  s.handleProcessExit,
 	})
 	if err != nil {
 		cancel()
@@ -989,6 +988,8 @@ func (s *Session) route(frame *Frame) {
 
 func (s *Session) deliver(frame *Frame) {
 	switch {
+	case frame.ControlRequest != nil:
+		s.handleControlRequest(frame.ControlRequest)
 	case frame.SystemInit != nil:
 		s.handleSystemInit(frame.SystemInit)
 	case frame.StreamEvent != nil:
@@ -1391,10 +1392,7 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 	if req.Request.Subtype != "can_use_tool" {
-		_ = client.RespondControlError(req.RequestID, fmt.Sprintf("unsupported control_request subtype: %s", req.Request.Subtype))
-		return
-	}
-	if s.holdRequest(req) {
+		go client.RespondControlError(req.RequestID, fmt.Sprintf("unsupported control_request subtype: %s", req.Request.Subtype))
 		return
 	}
 
@@ -1406,7 +1404,7 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		turn = asking.turn
 	}
 	if turn == nil || asking == nil && turn.settled.Load() {
-		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
+		go client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "No active turn for tool approval request.",
 			ToolUseID: req.Request.ToolUseID,
@@ -1422,7 +1420,7 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		if md := ExtractProposedPlanMarkdown(req.Request.Input); md != "" {
 			s.emitProposedPlan(turn, md)
 		}
-		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
+		go client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "The client captured your proposed plan. Stop here and wait for the user's feedback or implementation request in a later turn.",
 			ToolUseID: req.Request.ToolUseID,
@@ -1438,7 +1436,7 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 		return
 	}
 	if toolName == "Read" && s.readsAttachment(req.Request.Input) {
-		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
+		go client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: req.Request.Input,
 			ToolUseID:    req.Request.ToolUseID,
@@ -1459,14 +1457,14 @@ func (s *Session) newControlRequestPair(
 	return turn.scope.NewRuntimeRequestPair(s.sessionID, req.RequestID, toolItemID, kind, itemType, turn.nextOrdinal(), supportsFeedback)
 }
 
-func (s *Session) awaitControlRequest(
+func (s *Session) registerControlRequest(
 	turn *activeTurnState,
 	req *ControlRequestMessage,
 	toolUseID string,
 	asking *taskAsker,
 	rtReq domain.RuntimeRequest,
 	turnItem domain.TurnItem,
-) (resp provider.RespondToRequestInput, outReq domain.RuntimeRequest, outItem domain.TurnItem, ok bool, registered bool) {
+) *pendingRequest {
 	asking.tag(&rtReq, &turnItem)
 	pending := &pendingRequest{
 		request:    rtReq,
@@ -1482,23 +1480,25 @@ func (s *Session) awaitControlRequest(
 	s.mu.Lock()
 	if s.closed || turn.settled.Load() && !s.outlivesTurnLocked(pending) {
 		s.mu.Unlock()
-		return resp, rtReq, turnItem, false, false
+		return nil
 	}
 	s.pendingReqs[rtReq.ID] = pending
 	s.mu.Unlock()
+	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
+	return pending
+}
+
+func (s *Session) awaitControlRequest(pending *pendingRequest) (provider.RespondToRequestInput, bool) {
 	defer func() {
 		s.mu.Lock()
-		delete(s.pendingReqs, rtReq.ID)
+		delete(s.pendingReqs, pending.request.ID)
 		s.mu.Unlock()
 	}()
-
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
-
 	select {
-	case resp = <-pending.decisionCh:
-		return resp, rtReq, turnItem, true, true
+	case resp := <-pending.decisionCh:
+		return resp, true
 	case <-pending.cancelCh:
-		return resp, rtReq, turnItem, false, true
+		return provider.RespondToRequestInput{}, false
 	}
 }
 
@@ -1526,10 +1526,14 @@ func (s *Session) handleAskUserQuestion(client *Client, turn *activeTurnState, r
 	rtReq, turnItem := s.newControlRequestPair(turn, req, nil, domain.RequestKindUserInput, domain.TurnItemUserInputRequest, false)
 	rtReq.Questions, turnItem.Questions = questions, questions
 
-	resp, rtReq, turnItem, ok, registered := s.awaitControlRequest(turn, req, req.Request.ToolUseID, asking, rtReq, turnItem)
-	if !registered {
-		return
+	if pending := s.registerControlRequest(turn, req, req.Request.ToolUseID, asking, rtReq, turnItem); pending != nil {
+		go s.answerQuestion(client, turn, req, pending, parsed)
 	}
+}
+
+func (s *Session) answerQuestion(client *Client, turn *activeTurnState, req *ControlRequestMessage, pending *pendingRequest, parsed AskUserQuestionInput) {
+	rtReq, turnItem := pending.request, pending.turnItem
+	resp, ok := s.awaitControlRequest(pending)
 	if !ok {
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
@@ -1590,10 +1594,14 @@ func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req 
 	rtReq.Prompt, rtReq.Reason, rtReq.Options = prompt, reason, options
 	turnItem.Prompt, turnItem.Reason, turnItem.Options, turnItem.ToolName = prompt, reason, options, req.Request.ToolName
 
-	resp, rtReq, turnItem, ok, registered := s.awaitControlRequest(turn, req, toolUseID, asking, rtReq, turnItem)
-	if !registered {
-		return
+	if pending := s.registerControlRequest(turn, req, toolUseID, asking, rtReq, turnItem); pending != nil {
+		go s.answerApproval(client, turn, req, pending)
 	}
+}
+
+func (s *Session) answerApproval(client *Client, turn *activeTurnState, req *ControlRequestMessage, pending *pendingRequest) {
+	rtReq, turnItem := pending.request, pending.turnItem
+	resp, ok := s.awaitControlRequest(pending)
 	if !ok {
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",

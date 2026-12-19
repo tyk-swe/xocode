@@ -56,6 +56,7 @@ func (p CommandPolicy) DecideDelegatedQuestion(change *threadChange, child domai
 		return nil
 	}
 	return p.buildFollowUp(change, change.cmdID, queuedMessage{
+		notification: true,
 		message: domain.ConversationMessage{
 			ID: messageID, CreatedBy: domain.ActorAgent, CreationSource: domain.CreationSourceSystem, SenderThreadID: &child.Thread.ID,
 			Text: fmt.Sprintf("Delegated task %s needs an answer. Use xo_pending_request with action read, threadId %s and requestId %s. Respond only if the user's instructions settle it. Otherwise ask the user. Ignore a question that has already been answered.", parent.Subagents[index].ID, child.Thread.ID, id),

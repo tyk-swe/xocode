@@ -283,6 +283,7 @@ type MessageDispatchCommand struct {
 	CreationSource    CreationSource     `json:"creationSource"`
 	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
 	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
+	Notification      bool               `json:"notification,omitempty"`
 	ResumesUsageLimit bool               `json:"resumesUsageLimit,omitempty"`
 }
 

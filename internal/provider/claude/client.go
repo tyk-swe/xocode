@@ -19,9 +19,8 @@ const (
 )
 
 type ClientHooks struct {
-	OnFrame          func(*Frame)
-	OnControlRequest func(*ControlRequestMessage)
-	OnExit           func(error)
+	OnFrame func(*Frame)
+	OnExit  func(error)
 }
 
 type Client struct {
@@ -90,10 +89,6 @@ func (c *Client) handleLine(trimmed []byte) {
 			close(ch)
 			return
 		}
-	}
-	if frame.ControlRequest != nil && c.hooks.OnControlRequest != nil {
-		go c.hooks.OnControlRequest(frame.ControlRequest)
-		return
 	}
 	if c.hooks.OnFrame != nil {
 		c.hooks.OnFrame(frame)

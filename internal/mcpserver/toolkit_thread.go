@@ -15,7 +15,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 	addTool(b, "xo_thread_organize", b.handleThreadOrganize, true, writeAnnotations(true),
 		"Pin, snooze, settle, archive, or mark a thread unread. Omit threadId for this thread. snooze needs snoozedUntil. Settling this thread applies at turn end.")
 	addTool(b, "xo_queue", b.handleQueue, true, writeAnnotations(true),
-		"List queued messages in delivery order. Read a full prompt by queuedRunId. Edit keeps attachments. Reorder before another run, or omit beforeRunId to move to the end. Only ordinary turns can steer.")
+		"List queued messages in delivery order with 1,000-character previews. Read up to 16,000 characters by queuedRunId. Edit keeps attachments. Reorder before another message or omit beforeRunId to move to the end. Automatic notices can only be read or cancelled.")
 	addTool(b, "xo_pending_request", b.handlePendingRequest, true, writeAnnotations(true),
 		"Pending user questions in a thread. list: their ids (approvals are not listed). read: one by requestId. respond: answer one with answers; cannot approve permission requests.")
 	addTool(b, "xo_thread_configure", b.handleThreadConfigure, true, writeAnnotations(true),
@@ -112,6 +112,7 @@ type queueInput struct {
 }
 
 type queueEntry struct {
+	Automatic       bool         `json:"automatic,omitempty"`
 	QueuedRunID     domain.RunID `json:"queuedRunId"`
 	Text            string       `json:"text"`
 	Truncated       bool         `json:"truncated"`
@@ -121,13 +122,13 @@ type queueEntry struct {
 	AttachmentCount int          `json:"attachmentCount,omitempty"`
 }
 
-func queuedRunEntry(run domain.Run, message domain.ConversationMessage, preview bool) queueEntry {
-	entry := queueEntry{QueuedRunID: run.ID, Text: message.Text, Held: run.QueueHeld, FreshContext: run.FreshContext, RequiresOutput: run.OutputSchema != nil, AttachmentCount: len(message.Attachments)}
-	if preview {
-		text, next := textWindow(message.Text, 0, 16000)
-		entry.Text, entry.Truncated = text, next != nil
+func queuedRunEntry(run domain.Run, message domain.ConversationMessage, limit int) queueEntry {
+	text, next := textWindow(message.Text, 0, limit)
+	return queueEntry{
+		QueuedRunID: run.ID, Text: text, Truncated: next != nil, Held: run.QueueHeld,
+		Automatic: run.IsAutomatic(), FreshContext: run.FreshContext,
+		RequiresOutput: run.OutputSchema != nil, AttachmentCount: len(message.Attachments),
 	}
-	return entry
 }
 
 func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any, error) {
@@ -149,7 +150,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		}
 		items := make([]queueEntry, 0, end-start)
 		for _, r := range queued[start:end] {
-			items = append(items, queuedRunEntry(r, messages[r.UserMessageID], true))
+			items = append(items, queuedRunEntry(r, messages[r.UserMessageID], 1000))
 		}
 		return map[string]any{"items": items, "nextCursor": next}, nil
 	case "read":
@@ -161,7 +162,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 			if string(r.ID) == input.QueuedRunID {
 				for _, message := range proj.Messages {
 					if message.ID == r.UserMessageID {
-						return queuedRunEntry(r, message, false), nil
+						return queuedRunEntry(r, message, 16000), nil
 					}
 				}
 			}

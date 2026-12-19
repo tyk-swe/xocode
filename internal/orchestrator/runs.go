@@ -204,6 +204,7 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		}
 	}
 	incoming := queuedMessage{
+		notification: cmd.Notification,
 		message: domain.ConversationMessage{
 			ID:             cmd.MessageID,
 			Text:           cmd.Text,
@@ -351,6 +352,7 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		WorkspacePreparation: input.preparation,
 		OutputSchema:         input.outputSchema,
 		DelegatedTaskID:      input.taskID,
+		Notification:         input.notification,
 		PermissionCeiling:    input.ceiling,
 		RequestedAt:          now,
 		StartedAt:            &now,
@@ -601,7 +603,10 @@ func endBackgroundWaits(change *threadChange, sessionID domain.ProviderSessionID
 	current := slices.DeleteFunc(slices.Clone(change.proj.Thread.BackgroundWaits), func(t domain.BackgroundWaitTask) bool {
 		return t.SessionID == sessionID && (ids == nil || slices.Contains(ids, t.TaskID))
 	})
-	return storeBackgroundWaits(change, current)
+	if err := storeBackgroundWaits(change, current); err != nil {
+		return err
+	}
+	return settleWhenIdle(change)
 }
 
 func storeBackgroundWaits(change *threadChange, current []domain.BackgroundWaitTask) error {

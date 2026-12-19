@@ -419,6 +419,7 @@ func (w *Watcher) apply(ctx context.Context, l store.ThreadPullRequestLink, cur 
 				},
 				MessageID:      domain.NewMessageID(),
 				Text:           notice,
+				Notification:   true,
 				DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
 				CreatedBy:      domain.ActorSystem,
 				CreationSource: domain.CreationSourceSystem,

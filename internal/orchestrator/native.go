@@ -101,7 +101,10 @@ func emitNativeSubagent(change *threadChange, sub domain.Subagent) error {
 	if sub.IsRunning() {
 		return nil
 	}
-	return cancelSubagentRequests(change, nodeID)
+	if err := cancelSubagentRequests(change, nodeID); err != nil {
+		return err
+	}
+	return settleWhenIdle(change)
 }
 
 func cancelSubagentRequests(change *threadChange, subagentID domain.NodeID) error {

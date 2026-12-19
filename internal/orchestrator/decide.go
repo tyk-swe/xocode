@@ -182,7 +182,7 @@ func (CommandPolicy) DecideQueuedRunEdit(
 		return CommandDecision{}, err
 	}
 	b := newThreadChange(proj, cmd.CommandID, now)
-	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
+	target, err := queuedUserTarget(b.proj, cmd.CommandID, cmd.RunID)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -245,7 +245,7 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	}
 
 	b := newThreadChange(proj, cmd.CommandID, now)
-	queued, err := queuedTarget(b.proj, cmd.CommandID, cmd.QueuedRunID)
+	queued, err := queuedUserTarget(b.proj, cmd.CommandID, cmd.QueuedRunID)
 	if err != nil {
 		return CommandDecision{}, err
 	}
@@ -271,11 +271,11 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		return CommandDecision{}, err
 	}
 	if target == nil {
-		return p.decidePromoteQueuedRunToStart(*b.proj, queued, cmd.CommandID, now)
+		return p.DecideQueuedRunStart(proj, domain.QueuedRunStartCommand{BaseCommand: cmd.BaseCommand, RunID: queued.ID}, now)
 	}
 
 	if msg.IsSlashCommand() || proj.CompactsContext(*target) {
-		prompts := proj.QueuedPrompts()
+		prompts := slices.DeleteFunc(proj.QueuedPrompts(), domain.Run.IsAutomatic)
 		if len(prompts) == 0 || prompts[0].ID == queued.ID {
 			return b.result(), nil
 		}
@@ -368,25 +368,20 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	return b.result(), nil
 }
 
-func (p CommandPolicy) decidePromoteQueuedRunToStart(
-	next domain.ThreadProjection,
-	queued domain.Run,
-	cmdID domain.CommandID,
-	now time.Time,
-) (CommandDecision, error) {
-	if p.HasPendingCheckpoint(&next) {
-		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run while checkpoint capture or rollback is pending")
+func (p CommandPolicy) startQueuedRun(b *threadChange, queued domain.Run) error {
+	next, cmdID, now := b.proj, b.cmdID, b.now
+	if p.HasPendingCheckpoint(next) {
+		return policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run while checkpoint capture or rollback is pending")
 	}
 	if next.AwaitsWorktree() {
-		return CommandDecision{}, policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run before the thread's worktree exists, retry its workspace preparation first")
+		return policyErr(ErrCommandRejected, cmdID, next.Thread.ID, "", "", "cannot start queued run before the thread's worktree exists, retry its workspace preparation first")
 	}
 
-	b := &threadChange{cmdID: cmdID, now: now, proj: &next}
 	attemptID := domain.RunAttemptID(deterministicPrefixedID("att", cmdID, next.Thread.ID, "attempt"))
 	rootNodeID := domain.NodeID(deterministicPrefixedID("nod", cmdID, next.Thread.ID, "node"))
 
 	started := queued
-	started.Ordinal = startOrdinal(&next, queued)
+	started.Ordinal = startOrdinal(next, queued)
 	started.Status = domain.RunStatusStarting
 	started.QueuePosition = nil
 	started.QueueHeld = false
@@ -401,7 +396,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 	}
 	runID := started.ID
 	if err := b.emitAt("run.started", domain.EventRunUpdated, started, &runID, &rootNodeID); err != nil {
-		return CommandDecision{}, err
+		return err
 	}
 	if err := b.emitAt("attempt.created", domain.EventRunAttemptCreated, domain.RunAttempt{
 		ID:                 attemptID,
@@ -418,7 +413,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		},
 		StartedAt: &now,
 	}, &runID, &rootNodeID); err != nil {
-		return CommandDecision{}, err
+		return err
 	}
 	if err := b.emitAt("node.created", domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           rootNodeID,
@@ -430,13 +425,13 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		CountsForRun: true,
 		StartedAt:    &now,
 	}, &runID, &rootNodeID); err != nil {
-		return CommandDecision{}, err
+		return err
 	}
 	if item := findRunUserTurnItem(b.proj, runID); item != nil {
 		item.Status = domain.TurnItemStatusCompleted
 		item.UpdatedAt = now
 		if err := b.emitAt("item.started", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, &rootNodeID); err != nil {
-			return CommandDecision{}, err
+			return err
 		}
 	}
 
@@ -446,7 +441,7 @@ func (p CommandPolicy) decidePromoteQueuedRunToStart(
 		RunID:     &runID,
 		MessageID: &mid,
 	})
-	return b.result(), nil
+	return nil
 }
 
 func (CommandPolicy) DecideThreadPinSet(
