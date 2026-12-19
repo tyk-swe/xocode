@@ -14,13 +14,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/rpc"
 )
 
-func Ensure(ctx context.Context, home string) (*Client, error) {
+func Ensure(ctx context.Context, homeDir string) (*Client, error) {
+	home, err := filepath.Abs(homeDir)
+	if err != nil {
+		return nil, err
+	}
 	c, err := Dial(ctx, home)
 	if !errors.Is(err, ErrStopped) {
 		return c, err
 	}
-	logPath := rpc.RunPath(home, "server.log")
-	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
+	workdir := rpc.RunPath(home, "cwd")
+	if err := os.MkdirAll(workdir, 0700); err != nil {
 		return nil, err
 	}
 	start, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -38,12 +42,14 @@ func Ensure(ctx context.Context, home string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	logPath := rpc.RunPath(home, "server.log")
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
 	defer logFile.Close()
 	cmd := exec.Command(exe, "--home", home, "serve")
+	cmd.Dir = workdir
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	cmd.SysProcAttr = detached()
 	if err := cmd.Start(); err != nil {

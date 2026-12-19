@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/server"
@@ -23,6 +25,50 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
+
+type cwdProvider struct{ *mock.Adapter }
+
+func (p cwdProvider) Probe(ctx context.Context) provider.ProbeResult {
+	if _, err := os.Getwd(); err != nil {
+		return provider.ProbeResult{InstanceID: p.InstanceID(), Error: err.Error()}
+	}
+	return p.Adapter.Probe(ctx)
+}
+
+func TestMain(m *testing.M) {
+	if len(os.Args) != 4 || os.Args[1] != "--home" || os.Args[3] != "serve" {
+		os.Exit(m.Run())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	adapter := cwdProvider{mock.New(mock.WithInstanceID("cwd"))}
+	s, err := server.Start(ctx, os.Args[2], app.WithExtraAdapters(adapter))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := s.Wait(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func TestBackgroundProviderProbeSurvivesLaunchDirectoryRemoval(t *testing.T) {
+	home, launch := t.TempDir(), t.TempDir()
+	relativeHome, err := filepath.Rel(launch, home)
+	check.NoError(t, err, "relative home")
+	t.Chdir(launch)
+	c, err := client.Ensure(t.Context(), relativeHome)
+	check.NoError(t, err, "start background server")
+	defer c.Close()
+	defer func() { check.NoError(t, c.Stop(t.Context()), "stop background server") }()
+
+	check.NoError(t, os.Chdir(home), "leave launch directory")
+	check.NoError(t, os.Remove(launch), "remove launch directory")
+	probe, err := c.ProbeProvider(t.Context(), "cwd")
+	check.NoError(t, err, "probe provider")
+	if !probe.Available {
+		t.Fatalf("provider unavailable after launch directory removal: %s", probe.Error)
+	}
+}
 
 func TestClientsResyncAfterServerRestartWithoutReplayingTheTurn(t *testing.T) {
 	t.Parallel()
