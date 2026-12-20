@@ -44,6 +44,9 @@ func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadO
 	if err != nil {
 		return threadOrganizeOutput{}, err
 	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return threadOrganizeOutput{}, err
+	}
 	switch input.Action {
 	case "pin", "unpin":
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadPinSetCommand{

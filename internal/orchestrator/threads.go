@@ -283,6 +283,14 @@ func (p CommandPolicy) DecideThreadArchive(change *threadChange, cmd domain.Thre
 	if err := cancelQueuedRuns(change, change.cmdID, everyRun); err != nil {
 		return err
 	}
+	for _, req := range slices.Clone(change.proj.RuntimeRequests) {
+		if req.Status != domain.RuntimeRequestPending {
+			continue
+		}
+		if err := cancelRequest(change, req, "Thread archived"); err != nil {
+			return err
+		}
+	}
 	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: change.now}, nil, nil); err != nil {
 		return err
 	}

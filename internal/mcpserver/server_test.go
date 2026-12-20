@@ -4062,3 +4062,80 @@ func TestListThreadPullRequestsIncludesNilStateAsOpenAndPreservesStacks(t *testi
 		t.Fatalf("open filter should preserve full stack [10, 11] across merged base, got %+v", listed.Chains)
 	}
 }
+
+func TestCrossThreadInterruptAndUpdateEnforceCallerCeiling(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+
+	callerID, callerGranted := runningThread(t, h, "Supervised caller", func(in *orchestrator.CreateThreadInput) {
+		in.RuntimeMode = domain.RuntimeModeApprovalRequired
+		in.InteractionMode = domain.InteractionModeDefault
+	})
+	fullAccess := h.CreateThread("Full access target", func(in *orchestrator.CreateThreadInput) {
+		in.RuntimeMode = domain.RuntimeModeFullAccess
+		in.InteractionMode = domain.InteractionModeDefault
+	})
+	equalTarget := h.CreateThread("Supervised target", func(in *orchestrator.CreateThreadInput) {
+		in.RuntimeMode = domain.RuntimeModeApprovalRequired
+		in.InteractionMode = domain.InteractionModeDefault
+	})
+
+	session := agent(t, overHTTP(callerGranted))
+
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"xo_thread_update", map[string]any{"threadId": string(fullAccess.Thread.ID), "title": "Hijacked"}},
+		{"xo_thread_interrupt", map[string]any{"threadId": string(fullAccess.Thread.ID), "stop": true}},
+		{"xo_thread_organize", map[string]any{"threadId": string(fullAccess.Thread.ID), "action": "archive"}},
+	} {
+		text, isErr := call(t, session, tc.tool, tc.args)
+		if !isErr || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+			t.Fatalf("%s on higher-privilege thread = (isErr=%v, %s), want %s", tc.tool, isErr, text, mcpserver.ErrCodeRuntimeModeEscalation)
+		}
+	}
+
+	if text, isErr := call(t, session, "xo_thread_update", map[string]any{"threadId": string(equalTarget.Thread.ID), "title": "Allowed rename"}); isErr {
+		t.Fatalf("xo_thread_update on equal-privilege thread failed: %s", text)
+	}
+	if text, isErr := call(t, session, "xo_thread_interrupt", map[string]any{"threadId": string(equalTarget.Thread.ID)}); isErr {
+		t.Fatalf("xo_thread_interrupt on equal-privilege thread failed: %s", text)
+	}
+	if text, isErr := call(t, session, "xo_thread_update", map[string]any{"threadId": string(callerID), "title": "Self rename"}); isErr {
+		t.Fatalf("xo_thread_update on own thread failed: %s", text)
+	}
+}
+
+func TestToolCallRefusesRecursionAndStripsUndeclaredToolSummary(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Proxy thread")
+	session := agent(t, &mcp.StreamableClientTransport{
+		Endpoint: tools.URL,
+		HTTPClient: &http.Client{Transport: headerTransport{
+			auth:     tools.Authorization(),
+			exposure: "deferred-proxy",
+		}},
+		DisableStandaloneSSE: true,
+	})
+
+	for _, recursive := range []string{mcpserver.ToolSearchName, mcpserver.ToolCallName} {
+		text, isErr := call(t, session, mcpserver.ToolCallName, map[string]any{"name": recursive, "arguments": map[string]any{}})
+		if !isErr || !strings.Contains(text, string(mcpserver.ErrCodeInvalidRequest)) {
+			t.Fatalf("recursive tool_call(%q) = (isErr=%v, %s), want %s", recursive, isErr, text, mcpserver.ErrCodeInvalidRequest)
+		}
+	}
+
+	if text, isErr := call(t, session, "orchestrator_capabilities", map[string]any{
+		"toolSummary": "Checking provider capabilities",
+	}); isErr {
+		t.Fatalf("undeclared toolSummary should be stripped, got error: %s", text)
+	}
+	if text, isErr := call(t, session, mcpserver.ToolCallName, map[string]any{
+		"name":      "xo_thread_list",
+		"arguments": map[string]any{"toolSummary": "Listing threads"},
+	}); isErr {
+		t.Fatalf("undeclared toolSummary through tool_call should be stripped, got error: %s", text)
+	}
+}

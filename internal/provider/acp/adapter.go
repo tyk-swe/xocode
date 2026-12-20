@@ -247,11 +247,15 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, a.cfg.Workdir)
 	runtimePolicy := mergeRuntimePolicy(provider.RuntimePolicy{Cwd: cwd}, input.RuntimePolicy)
 
+	var openTools *provider.ToolServer
+	if !a.profile().noTools {
+		openTools = input.Tools
+	}
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
 		Command: a.cfg.Command,
 		Args:    a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
 		Cwd:     cwd,
-		Env:     a.cfg.Env,
+		Env:     mergeToolEnv(a.cfg.Env, openTools),
 	})
 	if err != nil {
 		return nil, &provider.AdapterError{

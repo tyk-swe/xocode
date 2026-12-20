@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 func TestHelperProcess(t *testing.T) {
@@ -957,6 +959,17 @@ func runFakeACPAgent(scenario string) {
 
 				if scenario == "echo_mcp" || scenario == "echo_http" {
 					sendText(string(offered))
+					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
+					return
+				}
+				if scenario == "echo_env" {
+					encoded, _ := json.Marshal(map[string]string{
+						provider.ToolServerURLEnv:   os.Getenv(provider.ToolServerURLEnv),
+						provider.ToolServerTokenEnv: os.Getenv(provider.ToolServerTokenEnv),
+						provider.ToolExposureEnv:    os.Getenv(provider.ToolExposureEnv),
+						provider.ACPMCPBinEnv:       os.Getenv(provider.ACPMCPBinEnv),
+					})
+					sendText(string(encoded))
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})
 					return
 				}

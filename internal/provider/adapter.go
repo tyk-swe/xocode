@@ -151,6 +151,8 @@ type AppContextNote struct {
 }
 
 type OpenSessionInput struct {
+	AppThread           *domain.AppThread        `json:"-"`
+	Tools               *ToolServer              `json:"-"`
 	ThreadID            domain.ThreadID          `json:"threadId"`
 	ProviderSessionID   domain.ProviderSessionID `json:"providerSessionId"`
 	ModelSelection      domain.ModelSelection    `json:"modelSelection"`

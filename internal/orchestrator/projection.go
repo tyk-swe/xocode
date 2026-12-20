@@ -270,6 +270,11 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	case domain.EventThreadPinnedUpdated:
 		err = applyPayload(ev, func(p ThreadPinnedUpdatedPayload) {
 			proj.Thread.PinnedAt = optionalEventTime(p.Pinned, p.PinnedAt, ev.OccurredAt)
+			if p.Pinned {
+				proj.Thread.SettledAt = nil
+				proj.Thread.SnoozedUntil = nil
+				proj.Thread.PendingSettle = false
+			}
 			proj.Thread.ManualOrder = 0
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
@@ -282,6 +287,10 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	case domain.EventThreadSettledUpdated:
 		err = applyPayload(ev, func(p ThreadSettledUpdatedPayload) {
 			proj.Thread.SettledAt = optionalEventTime(p.Settled, p.SettledAt, ev.OccurredAt)
+			if p.Settled {
+				proj.Thread.PinnedAt = nil
+				proj.Thread.SnoozedUntil = nil
+			}
 			proj.Thread.ManualOrder = 0
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})

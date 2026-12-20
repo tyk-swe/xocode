@@ -118,7 +118,7 @@ func (p CommandPolicy) ResolveMessageDispatch(
 
 	wantsRestart := cmd.DispatchMode.Type == domain.DispatchRestartActive || cmd.DeliveryIntent == "restart"
 	if wantsRestart || cmd.DispatchMode.Type == domain.DispatchSteerActive || cmd.DeliveryIntent == "steer" {
-		if active == nil || active.Status == domain.RunStatusWaiting || active.Status == domain.RunStatusPreparing {
+		if active == nil || active.Status == domain.RunStatusWaiting || active.Status == domain.RunStatusPreparing || interruptRequested(proj, active.ID) {
 			return p.ensureQueuedMode(proj, cmd, caps)
 		}
 		if caps.Turns.SupportsActiveSteering && !wantsRestart {

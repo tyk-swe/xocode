@@ -818,6 +818,37 @@ func TestOutboxClaimNextOfTypesRespectsLaneFIFO(t *testing.T) {
 	}
 }
 
+func TestOutboxInterruptOvertakesSteer(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+
+	steerEff := domain.NewEffectID()
+	interruptEff := domain.NewEffectID()
+	startEff := domain.NewEffectID()
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{
+		{ID: steerEff, CommandID: domain.NewCommandID(), ThreadID: tid, Request: domain.OutboxEffectRequest{Type: domain.EffectProviderTurnSteer}, AvailableAt: &now},
+		{ID: interruptEff, CommandID: domain.NewCommandID(), ThreadID: tid, Request: domain.OutboxEffectRequest{Type: domain.EffectProviderTurnInterrupt}, AvailableAt: &now},
+		{ID: startEff, CommandID: domain.NewCommandID(), ThreadID: tid, Request: domain.OutboxEffectRequest{Type: domain.EffectProviderTurnStart}, AvailableAt: &now},
+	}); err != nil {
+		t.Fatalf("Enqueue: %v", err)
+	}
+
+	claimedSteer, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now)
+	if err != nil || !ok || claimedSteer.ID != steerEff {
+		t.Fatalf("expected steer %s first, got id=%s ok=%v err=%v", steerEff, claimedSteer.ID, ok, err)
+	}
+	claimedInt, ok, err := s.Outbox().ClaimNextOfTypes(ctx, "worker-control", now, []domain.OutboxEffectType{domain.EffectProviderTurnInterrupt})
+	if err != nil || !ok || claimedInt.ID != interruptEff {
+		t.Fatalf("expected interrupt %s to overtake running steer, got id=%s ok=%v err=%v", interruptEff, claimedInt.ID, ok, err)
+	}
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-2", now); err != nil || ok {
+		t.Fatalf("expected start effect to stay blocked behind running steer/interrupt, ok=%v err=%v", ok, err)
+	}
+}
+
 func TestOutboxTitleGenerationRunsBesideTheThreadsOtherEffects(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

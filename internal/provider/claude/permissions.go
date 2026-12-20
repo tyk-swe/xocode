@@ -25,12 +25,12 @@ func (s *Session) ApplyRuntimePolicy(ctx context.Context, policy provider.Runtim
 	return nil
 }
 
-func grantedPermissions(suggestions json.RawMessage, decision domain.ApprovalDecision) json.RawMessage {
+func grantedPermissions(toolName string, suggestions json.RawMessage, decision domain.ApprovalDecision) json.RawMessage {
 	if decision != domain.ApprovalAcceptAlways && decision != domain.ApprovalAcceptForSession {
 		return nil
 	}
 	var updates []map[string]json.RawMessage
-	if json.Unmarshal(suggestions, &updates) != nil {
+	if len(suggestions) > 0 && json.Unmarshal(suggestions, &updates) != nil {
 		return nil
 	}
 	granted := make([]map[string]json.RawMessage, 0, len(updates))
@@ -46,6 +46,18 @@ func grantedPermissions(suggestions json.RawMessage, decision domain.ApprovalDec
 		sessionOnly["destination"] = json.RawMessage(`"session"`)
 		granted = append(granted, sessionOnly)
 	}
+	if len(granted) == 0 && decision == domain.ApprovalAcceptForSession && canSynthesizeSessionRule(toolName) {
+		rule, err := json.Marshal([]map[string]any{{
+			"type":        "addRules",
+			"rules":       []map[string]string{{"toolName": toolName}},
+			"behavior":    "allow",
+			"destination": "session",
+		}})
+		if err != nil {
+			return nil
+		}
+		return rule
+	}
 	if len(granted) == 0 {
 		return nil
 	}
@@ -54,6 +66,10 @@ func grantedPermissions(suggestions json.RawMessage, decision domain.ApprovalDec
 		return nil
 	}
 	return encoded
+}
+
+func canSynthesizeSessionRule(toolName string) bool {
+	return toolName != "" && toolName != "ExitPlanMode" && toolName != "EnterPlanMode"
 }
 
 func jsonString(raw json.RawMessage) string {

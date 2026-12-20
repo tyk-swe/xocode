@@ -692,6 +692,9 @@ func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpd
 	if err != nil {
 		return threadUpdateOutput{}, err
 	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return threadUpdateOutput{}, err
+	}
 	if regenerateTitle {
 		regenerate := domain.ThreadTitleRegenerateCommand{BaseCommand: b.commandForRequest(tid, domain.CmdThreadTitleRegenerate, input.ClientRequestID)}
 		if _, err := b.backend.Engine.Dispatch(ctx, regenerate); err != nil {
@@ -914,6 +917,9 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	tid := proj.Thread.ID
 	if proj.Thread.Lineage.IsDelegatedTask() {
 		return threadInterruptOutput{}, fail(ErrCodeThreadNotInterruptible, "for a delegated child thread, use task_cancel")
+	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return threadInterruptOutput{}, err
 	}
 	if input.Stop && (input.Force || input.RunID != "") {
 		return threadInterruptOutput{}, fail(ErrCodeInvalidRequest, "stop applies to the whole thread. Omit runId and force")

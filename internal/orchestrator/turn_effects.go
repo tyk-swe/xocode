@@ -236,7 +236,9 @@ func (w *Runs) prepareTurnSession(
 		if existing != nil && existing.NativeThreadRef != nil {
 			existingNative = existing.NativeThreadRef.NativeID
 		}
+		thread := proj.Thread
 		handle, isNewSession, err = w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+			AppThread:           &thread,
 			ThreadID:            proj.Thread.ID,
 			ModelSelection:      modelSel,
 			RuntimePolicy:       runtimePolicy,
@@ -350,7 +352,7 @@ func (w *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEff
 		return fmt.Errorf("provider-turn.steer missing message %s", *eff.Request.MessageID)
 	}
 	run := w.resolveTargetRun(&proj, eff.Request.RunID)
-	if run == nil || !domain.IsRunActive(run.Status) {
+	if run == nil || !domain.IsRunActive(run.Status) || interruptRequested(&proj, run.ID) {
 		return provider.ErrSteerDeclined
 	}
 	pt := resolveEffectProviderThread(&proj, run)

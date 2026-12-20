@@ -175,6 +175,12 @@ func decodeArguments[In any](name string, contract toolContract, raw json.RawMes
 		rows = nil
 	}
 	changed := false
+	if _, hasSummary := args["toolSummary"]; hasSummary {
+		if contract.input == nil || contract.input.Properties["toolSummary"] == nil {
+			delete(args, "toolSummary")
+			changed = true
+		}
+	}
 	for _, row := range rows {
 		if text, ok := row[key].(string); ok {
 			nested, err := domain.DecodeJSONWithNumbers[map[string]any]([]byte(text))
@@ -291,6 +297,11 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 			Description: "Run a deferred xocode tool by name with its JSON arguments.",
 			Annotations: openWorldAnnotations(false, true),
 		}, func(ctx context.Context, req *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
+			if in.Name == ToolSearchName || in.Name == ToolCallName {
+				res := errorToolResult(failf(ErrCodeInvalidRequest, "call %s directly instead of through %s", in.Name, ToolCallName))
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+				return res, nil, nil
+			}
 			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
 			if idx < 0 || !b.tools[idx].enabled {
 				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))

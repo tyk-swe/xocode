@@ -491,3 +491,17 @@ func TestBuildThreadShellReflectsBackgroundWaits(t *testing.T) {
 		t.Fatalf("StatusPill() after clearing waits = %q, want %q", shell.StatusPill(), StatusPillDone)
 	}
 }
+
+func TestIsSlashCommandAcceptsDottedNamesAndRejectsPaths(t *testing.T) {
+	t.Parallel()
+	for _, input := range []string{"/compact", "/git.commit", "/review.pr --all", "/foo:bar-baz", "  /v2.check  "} {
+		if !IsSlashCommand(input) {
+			t.Fatalf("IsSlashCommand(%q) = false, want true", input)
+		}
+	}
+	for _, input := range []string{"/usr/bin/env", "/path/to/file.go", "/", "hello /compact", ""} {
+		if IsSlashCommand(input) {
+			t.Fatalf("IsSlashCommand(%q) = true, want false", input)
+		}
+	}
+}

@@ -3193,3 +3193,38 @@ func TestFailedSteerWriteSettlesDeferredResult(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionApprovalSynthesizesRuleWithoutSuggestionsAndExcludesPlanMode(t *testing.T) {
+	t.Parallel()
+
+	raw := grantedPermissions("Bash", nil, domain.ApprovalAcceptForSession)
+	var updates []struct {
+		Type        string `json:"type"`
+		Behavior    string `json:"behavior"`
+		Destination string `json:"destination"`
+		Rules       []struct {
+			ToolName string `json:"toolName"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal(raw, &updates); err != nil {
+		t.Fatalf("unmarshal synthesized permissions %q: %v", string(raw), err)
+	}
+	if len(updates) != 1 || updates[0].Type != "addRules" || updates[0].Behavior != "allow" || updates[0].Destination != "session" || len(updates[0].Rules) != 1 || updates[0].Rules[0].ToolName != "Bash" {
+		t.Fatalf("unexpected synthesized session rule: %+v", updates)
+	}
+
+	onlySetMode := json.RawMessage(`[{"type":"setMode","mode":"bypassPermissions","destination":"userSettings"}]`)
+	fromSetMode := grantedPermissions("Edit", onlySetMode, domain.ApprovalAcceptForSession)
+	if !strings.Contains(string(fromSetMode), `"toolName":"Edit"`) || strings.Contains(string(fromSetMode), "setMode") {
+		t.Fatalf("expected setMode stripped and Edit session rule synthesized, got %s", string(fromSetMode))
+	}
+
+	for _, blocked := range []string{"ExitPlanMode", "EnterPlanMode"} {
+		if got := grantedPermissions(blocked, nil, domain.ApprovalAcceptForSession); got != nil {
+			t.Fatalf("expected nil session rule for %s, got %s", blocked, string(got))
+		}
+	}
+	if got := grantedPermissions("Bash", nil, domain.ApprovalAcceptAlways); got != nil {
+		t.Fatalf("expected nil persistent rule without suggestions, got %s", string(got))
+	}
+}
