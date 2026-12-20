@@ -152,6 +152,14 @@ xocode ships a local background server, Go CLI and Bubble Tea TUI in one binary.
 - `internal/testkit`: end-to-end orchestrator test harness on the mock provider
 - Keep third-party Go dependencies permissive or weak file-level copyleft only (`Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `MIT`, `MPL-2.0`, `Unicode-DFS-2016`, `Unicode-3.0`) and preserve the T3 Code MIT attribution in `NOTICE`
 
+## Documentation
+
+Keep `README.md` short as the landing page. Put end-user guides in `docs/user/`, architectural decisions, trust boundaries, invariants, and cross-cutting traps in `docs/internals/`, and maintainer runbooks in `docs/operations/`.
+
+Most code changes do not need an internal documentation update. Update `docs/user/` only when user-facing behavior changes, and update `docs/internals/` only when a documented decision, trust boundary, or invariant changes.
+
+Do not enumerate fields, constants, migration numbers, or file catalogs in `docs/internals/`. Link to source files instead. Keep `docs/user/` in the shipped product's voice without contributor tooling or internal package names. When documented behavior changes, rewrite or remove the affected text rather than appending another account.
+
 ## Agent skills
 
 Skills live in `.agents/skills/` as the canonical copy, with `.claude/skills/` and `.devin/skills/` symlinking to it, and Codex, OpenCode and Muse Code reading `.agents/skills/` directly. Update lockfile skills with `npx skills@latest update`. `sol-loop` and `babysit-pr` are local forks of `t3dotgg/tstack` without lockfile entries (adding `@codex review` PR fallback, `chatgpt-codex-connector` support, and defaulting `pr-wait` to `--until green` because this repo has no review bots), so refresh them by hand from upstream and keep the local changes. Do not also install the Claude Code or Codex plugin for these skills, or every skill will appear twice in that harness

@@ -1,0 +1,87 @@
+# Configuration
+
+Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME` or `--home`).
+
+## Home directory layout
+
+| Path | Purpose |
+| --- | --- |
+| `config.toml` | Defaults, settlement policy, provider settings, MCP servers, and disabled skills. |
+| `state.db` | Local SQLite WAL state database (configurable via `db_path`). |
+| `attachments/` | Private copies of files and images attached to prompts. |
+| `secrets/` | Saved secret values and 1Password references. |
+| `agents/` | Native agents installed from the ACP registry. |
+| `run/` | Active server token (`server.json`) and per-session MCP token files. |
+| `scratch/` | Working directories for `--scratch` threads. |
+| `workflows/` | Global YAML workflow definitions. |
+
+Snapshots and rollbacks leave `config.toml`, `secrets/`, `attachments/`, `agents/`, `run/`, and `state.db` alone, even when they sit inside the workspace or the workspace is the xocode home itself.
+
+## Example `config.toml`
+
+Built-in Claude Code and Codex providers automatically discover live model catalogs and option descriptors from installed CLIs (`xocode provider models`) while falling back to curated defaults and merging any custom `models` configured below. You can add custom strict ACP-compliant agents either via `xocode provider add-acp` or by editing `config.toml`.
+
+```toml
+# db_path = "/custom/path/state.db"  (optional, defaults to state.db in the home)
+
+[defaults]
+provider = "claude"
+model = "claude-opus-5-5"
+effort = "medium"
+fast_mode = false
+follow_up_behavior = "steer"
+runtime_mode = "approval-required"
+interaction_mode = "default"
+use_worktree = false
+auto_checkpoint = true
+usage_limit_retry = true
+
+[settlement]
+after_days = 7
+settle_on_pull_request_terminal = true
+keep_threads_with_pull_requests = false
+
+[providers.claude]
+driver = "claude"
+display_name = "Claude Code"
+command = "claude"
+default_model = "claude-opus-5-5"
+
+[providers.codex]
+driver = "codex"
+display_name = "Codex"
+command = "codex"
+default_model = "gpt-6.2-sol"
+
+[providers.my-acp-agent]
+driver = "acp"
+display_name = "My ACP Agent"
+command = "my-acp-cli"
+args = ["--stdio"]
+default_model = "default"
+models = ["custom-model-1"]
+workdir = "/path/to/agent/dir"
+enabled = true
+
+[providers.my-acp-agent.env]
+MY_AGENT_LOG = "warn"
+```
+
+A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in.
+
+## Inspecting and updating settings
+
+```bash
+xocode config show
+xocode config init [--force]
+xocode config set <key> <value>
+```
+
+`xocode config show` uses the running server's settings. When the server is stopped, it previews the settings and providers for your current shell. After changing provider configuration or environment variables, let active work finish and run `xocode server restart` from the desired shell.
+
+Supported `config set` keys (also listed by `xocode config set --help`):
+
+- `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`
+- `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
+- `db_path`
+- `providers.<id>.default_model`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
