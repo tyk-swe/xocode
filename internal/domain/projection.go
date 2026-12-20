@@ -180,7 +180,7 @@ func (p ThreadProjection) StopRequest(runID RunID) (TurnItem, bool) {
 	return p.TurnItems[i], true
 }
 
-var slashCommand = regexp.MustCompile(`^/[\w:-]+(\s|$)`)
+var slashCommand = regexp.MustCompile(`^/[^\s/]+(\s|$)`)
 
 func IsSlashCommand(text string) bool {
 	return slashCommand.MatchString(strings.TrimSpace(text))

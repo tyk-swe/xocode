@@ -290,6 +290,7 @@ func settleWhenIdle(change *threadChange) error {
 		return err
 	}
 	if !wasSettled {
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread settled"})
 		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts, SettledAt: &now})
 	}
 	return nil

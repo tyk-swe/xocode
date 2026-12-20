@@ -38,6 +38,33 @@ func variables(values map[string]string) []EnvVariable {
 	return result
 }
 
+func toolBridgeEnv(tools *provider.ToolServer) []EnvVariable {
+	if tools == nil || len(tools.Bridge) == 0 {
+		return nil
+	}
+	return []EnvVariable{
+		{Name: provider.ToolServerURLEnv, Value: tools.URL},
+		{Name: provider.ToolServerTokenEnv, Value: tools.Token},
+		{Name: provider.ToolExposureEnv, Value: cmp.Or(tools.ExposureMode, "deferred-proxy")},
+		{Name: provider.ACPMCPBinEnv, Value: tools.Bridge[0]},
+	}
+}
+
+func mergeToolEnv(base map[string]string, tools *provider.ToolServer) map[string]string {
+	vars := toolBridgeEnv(tools)
+	if len(vars) == 0 {
+		return base
+	}
+	env := maps.Clone(base)
+	if env == nil {
+		env = make(map[string]string, len(vars))
+	}
+	for _, v := range vars {
+		env[v.Name] = v.Value
+	}
+	return env
+}
+
 func (s *Session) mcpServers(tools *provider.ToolServer) []MCPServer {
 	if tools == nil || len(tools.Bridge) == 0 {
 		return nil
@@ -46,12 +73,7 @@ func (s *Session) mcpServers(tools *provider.ToolServer) []MCPServer {
 		Name:    provider.ToolServerName,
 		Command: tools.Bridge[0],
 		Args:    tools.Bridge[1:],
-		Env: []EnvVariable{
-			{Name: provider.ToolServerURLEnv, Value: tools.URL},
-			{Name: provider.ToolServerTokenEnv, Value: tools.Token},
-			{Name: provider.ToolExposureEnv, Value: cmp.Or(tools.ExposureMode, "deferred-proxy")},
-			{Name: provider.ACPMCPBinEnv, Value: tools.Bridge[0]},
-		},
+		Env:     toolBridgeEnv(tools),
 	}}
 	http := s.acceptsHTTP()
 	for _, srv := range tools.UserServers {

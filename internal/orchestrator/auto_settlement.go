@@ -104,6 +104,7 @@ func (CommandPolicy) DecideThreadAutoSettle(
 		return CommandDecision{}, err
 	}
 	settledAt := now
+	b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread settled"})
 	b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts, SettledAt: &settledAt})
 	return b.result(), nil
 }

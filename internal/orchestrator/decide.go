@@ -293,6 +293,9 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 	if target.Status == domain.RunStatusPreparing {
 		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is preparing its workspace and cannot be steered", target.ID))
 	}
+	if interruptRequested(b.proj, target.ID) {
+		return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, inst, "", fmt.Sprintf("target run %s is stopping and cannot be steered", target.ID))
+	}
 	restart := !caps.Turns.SupportsActiveSteering
 	if restart && !caps.Turns.SteersByRestart() {
 		return CommandDecision{}, policyErr(ErrCapabilityUnsupported, cmd.CommandID, proj.Thread.ID, inst, "active_steering", fmt.Sprintf("provider %s cannot steer an active run", inst))
@@ -480,8 +483,10 @@ func (CommandPolicy) DecideThreadSettleSet(
 	if err := liveThread(proj); err != nil {
 		return CommandDecision{}, err
 	}
-	if busy := busyReason(&proj); cmd.Settled && busy != "" {
-		return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", "cannot settle the thread while "+busy)
+	if cmd.Settled {
+		if blocker := settleBlocker(&proj); blocker != "" {
+			return CommandDecision{}, policyErr(ErrActiveRunInProgress, cmd.CommandID, proj.Thread.ID, "", "", "cannot settle the thread while "+blocker)
+		}
 	}
 	b := newThreadChange(proj, cmd.CommandID, now)
 	if !cmd.Settled && proj.Thread.PendingSettle {
@@ -496,9 +501,26 @@ func (CommandPolicy) DecideThreadSettleSet(
 	}
 	if cmd.Settled && !wasSettled {
 		settledAt := now
+		b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread settled"})
 		b.addEffect(b.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProjectSettleScripts, SettledAt: &settledAt})
 	}
 	return b.result(), nil
+}
+
+func settleBlocker(proj *domain.ThreadProjection) string {
+	if busy := busyReason(proj); busy != "" {
+		return busy
+	}
+	if slices.ContainsFunc(proj.Runs, isQueued) {
+		return "queued messages are waiting"
+	}
+	if slices.ContainsFunc(proj.RuntimeRequests, func(req domain.RuntimeRequest) bool { return req.Status == domain.RuntimeRequestPending }) {
+		return "a request is waiting for a response"
+	}
+	if slices.ContainsFunc(proj.Thread.BackgroundWaits, func(wait domain.BackgroundWaitTask) bool { return wait.Awaited }) {
+		return "background work is awaited"
+	}
+	return ""
 }
 
 func (CommandPolicy) DecideThreadReadMark(

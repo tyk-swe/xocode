@@ -148,29 +148,58 @@ func (m *SessionManager) EnsureSession(
 	m.mu.RUnlock()
 
 	input.ProviderSessionID = cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
+	var preGranted *provider.ToolServer
+	if input.Tools == nil && m.tools != nil && input.AppThread != nil && adapter.Driver().SpeaksACP() && adapter.Capabilities().Tools.SupportsMCPTools {
+		if granted, ok := m.tools.Grant(ToolGrantRequest{
+			SessionID:          input.ProviderSessionID,
+			ThreadID:           input.AppThread.ID,
+			ProjectID:          input.AppThread.ProjectID,
+			ProviderInstanceID: input.AppThread.ProviderInstanceID,
+			Driver:             adapter.Driver(),
+			IsSubagent:         input.AppThread.Lineage.IsDelegatedTask(),
+			BackgroundWait:     adapter.Capabilities().Tools.SupportsBackgroundWait,
+			ToolOverrides:      input.AppThread.ToolOverrides,
+		}); ok {
+			preGranted = &granted
+			input.Tools = preGranted
+		}
+	}
 	handle, err := adapter.OpenSession(ctx, input)
 	if err != nil {
+		if preGranted != nil {
+			m.tools.Revoke(input.ProviderSessionID)
+		}
 		return nil, false, fmt.Errorf("open provider session (%s): %w", adapter.InstanceID(), err)
 	}
 
+	grantedTools := map[domain.ThreadID]provider.ToolServer{}
+	if preGranted != nil {
+		grantedTools[threadID] = *preGranted
+	}
 	ms := &managedSession{
 		handle:     handle,
 		instanceID: adapter.InstanceID(),
 		model:      input.ModelSelection.Model,
 		policy:     input.RuntimePolicy,
 		refThreads: map[domain.ThreadID]struct{}{threadID: {}},
-		tools:      map[domain.ThreadID]provider.ToolServer{},
+		tools:      grantedTools,
 	}
 
 	var replaced provider.SessionHandle
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		if preGranted != nil {
+			m.tools.Revoke(input.ProviderSessionID)
+		}
 		_ = handle.Close(context.Background())
 		return nil, false, ErrEngineClosed
 	}
 	if m.detachedGen[threadID] != startGen {
 		m.mu.Unlock()
+		if preGranted != nil {
+			m.tools.Revoke(input.ProviderSessionID)
+		}
 		_ = handle.Close(context.Background())
 		return nil, false, provider.ErrSessionStopped
 	}

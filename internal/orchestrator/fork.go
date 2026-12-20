@@ -88,7 +88,9 @@ func (w *Transfers) forkSession(
 			return shared, false, nil
 		}
 	}
+	thread := target.thread
 	return w.sessions.EnsureSession(ctx, target.thread.ID, target.adapter, provider.OpenSessionInput{
+		AppThread:      &thread,
 		ThreadID:       target.thread.ID,
 		ModelSelection: target.model,
 		RuntimePolicy:  target.policy,

@@ -1634,3 +1634,28 @@ func TestResolveScheduledBaseBranchFailsClosedOnCorruptGitConfig(t *testing.T) {
 		t.Fatalf("worktree started at %s (tag=%s), want branch tip %s", wtHead, oldCommit, newCommit)
 	}
 }
+
+func TestCommitDiffRejectsShallowBoundaryAndDiffsGenuineRoot(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	origin := initTestRepo(t)
+	rootSHA := strings.TrimSpace(runTestGit(t, origin, "rev-parse", "HEAD"))
+	writeTestFile(t, filepath.Join(origin, "second.txt"), "second commit\n")
+	runTestGit(t, origin, "add", "second.txt")
+	runTestGit(t, origin, "commit", "-m", "second commit")
+
+	rootDiff, err := CommitDiff(ctx, origin, rootSHA)
+	if err != nil {
+		t.Fatalf("CommitDiff on genuine root commit: %v", err)
+	}
+	if len(rootDiff.Files) == 0 {
+		t.Fatal("expected root commit diff to include files")
+	}
+
+	shallow := filepath.Join(t.TempDir(), "shallow")
+	runTestGit(t, t.TempDir(), "clone", "--depth", "1", "file://"+origin, shallow)
+	if _, err := CommitDiff(ctx, shallow, "HEAD"); !errors.Is(err, ErrInvalidRef) {
+		t.Fatalf("CommitDiff on shallow boundary = %v, want ErrInvalidRef", err)
+	}
+}

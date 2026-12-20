@@ -2508,3 +2508,79 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 		turnEvents(t, sess)
 	})
 }
+
+func TestOpenSessionExportsToolFallbackEnvToAgentProcess(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tools := &provider.ToolServer{
+		URL:          "http://127.0.0.1:43210/mcp",
+		Token:        "tok-acp-fallback",
+		Bridge:       []string{"/usr/local/bin/xocode", "mcp-bridge"},
+		ExposureMode: "deferred-proxy",
+	}
+
+	readAgentEnv := func(t *testing.T, adapter *Adapter, mode domain.RuntimeMode) map[string]string {
+		t.Helper()
+		tid := domain.NewThreadID()
+		cwd := t.TempDir()
+		policy := provider.RuntimePolicy{RuntimeMode: mode, InteractionMode: domain.InteractionModeDefault, Cwd: cwd}
+		sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+			ThreadID:      tid,
+			Tools:         tools,
+			RuntimePolicy: policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+		defer sess.Close(context.Background())
+
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{
+			ThreadID:      tid,
+			Tools:         tools,
+			RuntimePolicy: policy,
+		})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(tid, pt, "check env", policy, domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "model-default"}))
+		raw := streamedReply(turnEvents(t, sess))
+		var got map[string]string
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("unmarshal agent env %q: %v", raw, err)
+		}
+		return got
+	}
+
+	t.Run("generic ACP agent receives fallback env", func(t *testing.T) {
+		got := readAgentEnv(t, newTestACPAdapter(t, "echo_env"), domain.RuntimeModeApprovalRequired)
+		if got[provider.ToolServerURLEnv] != tools.URL ||
+			got[provider.ToolServerTokenEnv] != tools.Token ||
+			got[provider.ToolExposureEnv] != tools.ExposureMode ||
+			got[provider.ACPMCPBinEnv] != tools.Bridge[0] {
+			t.Fatalf("unexpected ACP agent env: %+v", got)
+		}
+	})
+
+	t.Run("no-tools profile omits fallback env", func(t *testing.T) {
+		piAdapter := NewAdapter(Config{
+			InstanceID:  "pi",
+			DisplayName: "Pi",
+			Command:     os.Args[0],
+			Args:        []string{"-test.run=^TestHelperProcess$"},
+			Env: map[string]string{
+				"GO_WANT_ACP_HELPER":  "1",
+				"ACP_HELPER_SCENARIO": "echo_env",
+			},
+			Driver:       domain.DriverPi,
+			DefaultModel: "model-default",
+		})
+		got := readAgentEnv(t, piAdapter, domain.RuntimeModeFullAccess)
+		for _, key := range []string{provider.ToolServerURLEnv, provider.ToolServerTokenEnv, provider.ToolExposureEnv, provider.ACPMCPBinEnv} {
+			if got[key] != "" {
+				t.Fatalf("expected %s to be omitted for no-tools profile, got %q", key, got[key])
+			}
+		}
+	})
+}

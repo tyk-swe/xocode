@@ -1627,7 +1627,7 @@ func (s *Session) answerApproval(client *Client, turn *activeTurnState, req *Con
 			Behavior:           "allow",
 			UpdatedInput:       req.Request.Input,
 			ToolUseID:          req.Request.ToolUseID,
-			UpdatedPermissions: grantedPermissions(req.Request.PermissionSuggestions, decision),
+			UpdatedPermissions: grantedPermissions(req.Request.ToolName, req.Request.PermissionSuggestions, decision),
 		})
 		return
 	}

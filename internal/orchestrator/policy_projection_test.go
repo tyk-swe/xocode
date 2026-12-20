@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"errors"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -918,5 +919,143 @@ func TestSnoozeWakesOnNewRequestsFailuresAndExplicitPrompts(t *testing.T) {
 		if domain.BuildThreadShell(*change.proj).IsSnoozed(now) != (source == domain.CreationSourceSystem) {
 			t.Fatalf("wrong snooze after %s", source)
 		}
+	}
+}
+
+func TestExplicitSteerAndPromoteRespectStoppingRun(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+	queuedID := domain.NewRunID()
+	attID := domain.NewRunAttemptID()
+	msgID := domain.NewMessageID()
+	queuedMsgID := domain.NewMessageID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+		Messages: []domain.ConversationMessage{
+			{ID: msgID, ThreadID: tid, RunID: &runID, Role: domain.MessageRoleUser, Text: "initial", CreatedAt: now, UpdatedAt: now},
+			{ID: queuedMsgID, ThreadID: tid, RunID: &queuedID, Role: domain.MessageRoleUser, Text: "queued", CreatedAt: now, UpdatedAt: now},
+		},
+		Runs: []domain.Run{
+			{ID: runID, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, ActiveAttemptID: &attID, UserMessageID: msgID, RequestedAt: now},
+			{ID: queuedID, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusQueued, QueuePosition: new(1), UserMessageID: queuedMsgID, RequestedAt: now},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: domain.NewTurnItemID(), Type: domain.TurnItemRunInterruptRequest, ThreadID: tid, RunID: &runID, Status: domain.TurnItemStatusPending, UpdatedAt: now},
+		},
+		ProviderTurns: []domain.ProviderTurn{
+			{ID: domain.NewProviderTurnID(), RunAttemptID: &attID, Status: domain.ProviderTurnRunning},
+		},
+	}
+
+	caps := mock.DefaultCapabilities()
+	mode, err := (CommandPolicy{}).ResolveMessageDispatch(&proj, domain.MessageDispatchCommand{
+		BaseCommand:    domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+		Text:           "steer while stopping",
+		DeliveryIntent: "steer",
+	}, caps)
+	check.NoError(t, err, "ResolveMessageDispatch")
+	if mode.Type != domain.DispatchQueueAfterActive {
+		t.Fatalf("explicit steer while stopping resolved to %s, want %s", mode.Type, domain.DispatchQueueAfterActive)
+	}
+
+	_, err = (CommandPolicy{}).DecideQueuedRunPromoteToSteer(proj, domain.QueuedRunPromoteToSteerCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunPromoteToSteer),
+		QueuedRunID: queuedID,
+		TargetRunID: runID,
+	}, caps, now)
+	if !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("DecideQueuedRunPromoteToSteer while stopping = %v, want ErrCommandRejected", err)
+	}
+}
+
+func TestSettleBlockersDetachPinInteractionAndArchiveRequestCleanup(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	until := now.Add(time.Hour)
+
+	base := func() domain.ThreadProjection {
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 tid,
+				ProviderInstanceID: "mock",
+				PinnedAt:           &now,
+				SnoozedUntil:       &until,
+			},
+		}
+	}
+
+	for name, alter := range map[string]func(*domain.ThreadProjection){
+		"queued run": func(p *domain.ThreadProjection) {
+			p.Runs = []domain.Run{{ID: domain.NewRunID(), ThreadID: tid, Status: domain.RunStatusQueued, QueuePosition: new(1)}}
+		},
+		"pending request": func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{ID: domain.NewRuntimeRequestID(), ThreadID: tid, Status: domain.RuntimeRequestPending}}
+		},
+		"awaited background work": func(p *domain.ThreadProjection) {
+			p.Thread.BackgroundWaits = []domain.BackgroundWaitTask{{TaskID: "bg_1", Awaited: true}}
+		},
+	} {
+		proj := base()
+		alter(&proj)
+		if _, err := (CommandPolicy{}).DecideThreadSettleSet(proj, domain.ThreadSettleSetCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+			Settled:     true,
+		}, now); !errors.Is(err, ErrActiveRunInProgress) {
+			t.Fatalf("settle with %s = %v, want ErrActiveRunInProgress", name, err)
+		}
+	}
+
+	settled, err := (CommandPolicy{}).DecideThreadSettleSet(base(), domain.ThreadSettleSetCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadSettleSet),
+		Settled:     true,
+	}, now)
+	check.NoError(t, err, "DecideThreadSettleSet")
+	if settled.Projection.Thread.SettledAt == nil || settled.Projection.Thread.PinnedAt != nil || settled.Projection.Thread.SnoozedUntil != nil {
+		t.Fatalf("settling should set SettledAt and clear pin/snooze, got %+v", settled.Projection.Thread)
+	}
+	hasDetach := slices.ContainsFunc(settled.Effects, func(eff domain.PendingOutboxEffect) bool {
+		return eff.Request.Type == domain.EffectProviderSessionDetach
+	})
+	if !hasDetach {
+		t.Fatalf("expected EffectProviderSessionDetach on settle, got %+v", settled.Effects)
+	}
+
+	reopened, err := (CommandPolicy{}).DecideThreadPinSet(settled.Projection, domain.ThreadPinSetCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadPinSet),
+		Pinned:      true,
+	}, now.Add(time.Minute))
+	check.NoError(t, err, "DecideThreadPinSet")
+	if reopened.Projection.Thread.PinnedAt == nil || reopened.Projection.Thread.SettledAt != nil {
+		t.Fatalf("pinning a settled thread should reopen it, got pinned=%v settled=%v", reopened.Projection.Thread.PinnedAt, reopened.Projection.Thread.SettledAt)
+	}
+
+	pendingProj := base()
+	pendingProj.Thread.PinnedAt = nil
+	pendingProj.Thread.PendingSettle = true
+	pinnedPending, err := (CommandPolicy{}).DecideThreadPinSet(pendingProj, domain.ThreadPinSetCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadPinSet),
+		Pinned:      true,
+	}, now.Add(2*time.Minute))
+	check.NoError(t, err, "DecideThreadPinSet pending settle")
+	if pinnedPending.Projection.Thread.PendingSettle {
+		t.Fatal("pinning should clear PendingSettle")
+	}
+	settleChange := newThreadChange(pinnedPending.Projection, domain.NewCommandID(), now.Add(3*time.Minute))
+	check.NoError(t, settleWhenIdle(settleChange), "settleWhenIdle after pin")
+	if settleChange.proj.Thread.SettledAt != nil || settleChange.proj.Thread.PinnedAt == nil {
+		t.Fatalf("completing run after pinning should preserve pin, got pinned=%v settled=%v", settleChange.proj.Thread.PinnedAt, settleChange.proj.Thread.SettledAt)
+	}
+
+	withPending := base()
+	reqID := domain.NewRuntimeRequestID()
+	withPending.RuntimeRequests = []domain.RuntimeRequest{{ID: reqID, ThreadID: tid, Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending}}
+	change := newThreadChange(withPending, domain.NewCommandID(), now)
+	check.NoError(t, (CommandPolicy{}).DecideThreadArchive(change, domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive)}), "DecideThreadArchive")
+	if change.proj.RuntimeRequests[0].Status != domain.RuntimeRequestCancelled {
+		t.Fatalf("expected archiving to cancel pending runtime request, got %s", change.proj.RuntimeRequests[0].Status)
 	}
 }

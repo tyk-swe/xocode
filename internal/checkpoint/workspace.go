@@ -305,11 +305,18 @@ func CommitDiff(ctx context.Context, workdir, sha string, opts ...DiffOption) (D
 		return DiffResult{}, fmt.Errorf("%w: %s", ErrInvalidRef, sha)
 	}
 
-	parentOID, hasParent, err := resolveCommitRef(ctx, repoRoot, commitOID+"^", defaultCommandTimeout)
+	firstParent, err := readCommitFirstParent(ctx, repoRoot, commitOID, defaultCommandTimeout)
 	if err != nil {
 		return DiffResult{}, err
 	}
-	if hasParent {
+	if firstParent != "" {
+		parentOID, hasParent, err := resolveCommitRef(ctx, repoRoot, firstParent, defaultCommandTimeout)
+		if err != nil {
+			return DiffResult{}, err
+		}
+		if !hasParent {
+			return DiffResult{}, fmt.Errorf("%w: parent commit %s for %s is not available locally", ErrInvalidRef, firstParent, sha)
+		}
 		return diffTreeRefs(ctx, repoRoot, parentOID, commitOID, parentOID, sha, parentOID, commitOID, cfg, defaultCommandTimeout)
 	}
 
@@ -318,6 +325,23 @@ func CommitDiff(ctx context.Context, workdir, sha string, opts ...DiffOption) (D
 		return DiffResult{}, err
 	}
 	return diffTreeRefs(ctx, repoRoot, emptyTree, commitOID, "", sha, "", commitOID, cfg, defaultCommandTimeout)
+}
+
+func readCommitFirstParent(ctx context.Context, repoRoot, commitOID string, timeout time.Duration) (string, error) {
+	res, err := runGitArgs(ctx, repoRoot, "commit-parent", timeout, "--no-optional-locks", "cat-file", "commit", commitOID)
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(string(res.stdout)) {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			break
+		}
+		if parent, ok := strings.CutPrefix(trimmed, "parent "); ok {
+			return strings.TrimSpace(parent), nil
+		}
+	}
+	return "", nil
 }
 
 func ResolveOriginBaseBranch(ctx context.Context, repoRoot string) (string, error) {

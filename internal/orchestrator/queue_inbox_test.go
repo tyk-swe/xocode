@@ -1434,6 +1434,140 @@ func TestShareSessionClosesZeroRefReplacedSession(t *testing.T) {
 	}
 }
 
+type stubToolGateway struct {
+	grants  int
+	revoked []domain.ProviderSessionID
+}
+
+func (g *stubToolGateway) Grant(req ToolGrantRequest) (provider.ToolServer, bool) {
+	g.grants++
+	return provider.ToolServer{
+		URL:    "http://127.0.0.1:41234/mcp",
+		Token:  fmt.Sprintf("tok-%d", g.grants),
+		Bridge: []string{"/bin/xocode", "mcp-bridge"},
+	}, true
+}
+
+func (g *stubToolGateway) Revoke(id domain.ProviderSessionID) {
+	g.revoked = append(g.revoked, id)
+}
+
+type acpOpenCaptureAdapter struct {
+	*mock.Adapter
+	gotTools *provider.ToolServer
+	openErr  error
+}
+
+func (a *acpOpenCaptureAdapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	a.gotTools = input.Tools
+	if a.openErr != nil {
+		return nil, a.openErr
+	}
+	return a.Adapter.OpenSession(ctx, input)
+}
+
+func TestEnsureSessionPreGrantsACPToolsAndRevokesOnOpenError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	gateway := &stubToolGateway{}
+	env.engine.sessions.tools = gateway
+
+	acpAdapter := &acpOpenCaptureAdapter{
+		Adapter: mock.New(mock.WithInstanceID("acp-cap"), mock.WithDriver(domain.DriverACP)),
+	}
+	check.NoError(t, env.engine.Runtime.registry.Register(acpAdapter), "Register acp-cap")
+	created, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      env.project.ID,
+		Title:          "ACP Tools PreGrant",
+		ModelSelection: domain.ModelSelection{InstanceID: acpAdapter.InstanceID(), Model: "mock-v1"},
+	})
+	check.NoError(t, err, "CreateThread")
+	thread := created.Thread
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault, Cwd: env.repoDir}
+
+	handle, _, err := env.engine.sessions.EnsureSession(ctx, thread.ID, acpAdapter, provider.OpenSessionInput{
+		AppThread:      &thread,
+		ThreadID:       thread.ID,
+		ModelSelection: thread.ModelSelection,
+		RuntimePolicy:  policy,
+	})
+	check.NoError(t, err, "EnsureSession")
+	if acpAdapter.gotTools == nil || acpAdapter.gotTools.Token != "tok-1" {
+		t.Fatalf("expected pre-granted ACP tools on OpenSession, got %+v", acpAdapter.gotTools)
+	}
+	reused := env.engine.sessions.ToolsFor(handle, thread)
+	if reused == nil || reused.Token != "tok-1" || gateway.grants != 1 {
+		t.Fatalf("ToolsFor should reuse pre-granted token without extra grant, got reused=%+v grants=%d", reused, gateway.grants)
+	}
+
+	failing := &acpOpenCaptureAdapter{
+		Adapter: mock.New(mock.WithInstanceID("acp-fail"), mock.WithDriver(domain.DriverACP)),
+		openErr: errors.New("spawn failed"),
+	}
+	t2 := env.createThread("Failing ACP", false).Thread
+	t2.ProviderInstanceID = failing.InstanceID()
+	if _, _, err := env.engine.sessions.EnsureSession(ctx, t2.ID, failing, provider.OpenSessionInput{
+		AppThread:      &t2,
+		ThreadID:       t2.ID,
+		ModelSelection: domain.ModelSelection{InstanceID: failing.InstanceID(), Model: "mock-v1"},
+		RuntimePolicy:  policy,
+	}); err == nil {
+		t.Fatal("expected OpenSession failure")
+	}
+	if len(gateway.revoked) != 1 {
+		t.Fatalf("expected pre-granted session token revoked on OpenSession error, revoked=%v", gateway.revoked)
+	}
+}
+
+func TestHandleProviderTurnSteerDeclinesStoppingRun(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	thread := env.createThread("Stopping steer", false)
+	tid := thread.Thread.ID
+
+	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+		Text:        "long run",
+	})
+	check.NoError(t, err, "SendMessage")
+	_, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	})
+	check.NoError(t, err, "WaitForCondition turn running")
+
+	env.engine.worker.Stop()
+	env.dispatch(ctx, domain.RunInterruptCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRunInterrupt),
+		RunID:       *sent.RunID,
+	})
+	steerMsgID := domain.NewMessageID()
+	env.dispatch(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+		MessageID:   steerMsgID,
+		Text:        "late steer",
+	})
+	err = env.engine.Runs.handleProviderTurnSteer(ctx, domain.OutboxEffect{
+		ThreadID: tid,
+		Request: domain.OutboxEffectRequest{
+			Type:      domain.EffectProviderTurnSteer,
+			RunID:     sent.RunID,
+			MessageID: &steerMsgID,
+		},
+	})
+	if !errors.Is(err, provider.ErrSteerDeclined) {
+		t.Fatalf("handleProviderTurnSteer on stopping run = %v, want ErrSteerDeclined", err)
+	}
+}
+
 func TestUnconfirmedAnswerRecordsFailureAndDeclinedSteerPreservesModel(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
