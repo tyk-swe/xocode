@@ -1,0 +1,188 @@
+# CLI reference
+
+Global flags available on every command:
+
+- `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
+- `--json`: Emit machine-readable JSON output.
+
+Run `xocode --help` or `xocode <command> --help` for full flags.
+
+## Interactive TUI
+
+```text
+xocode [path]
+```
+
+See [Interactive TUI](./tui.md) for layout, keybindings, and slash commands.
+
+## Local server
+
+```text
+xocode server status
+xocode server start
+xocode server logs
+xocode server stop
+xocode server restart
+xocode serve
+```
+
+See [Local server and diagnostics](./server.md).
+
+## Projects
+
+```text
+xocode project add <path> [--title <name>]
+xocode project list
+xocode project remove <id-or-path>          (aliases: rm, delete)
+xocode project tracker linear <project> --team <key>
+xocode project tracker jira <project> --site <site> --project <key> --email <email>
+xocode project tracker clear <project>
+```
+
+See [Pull requests, checks and issues](./source-control.md#linear-and-jira-cloud-issue-trackers) for tracker token setup.
+
+## Threads
+
+```text
+xocode thread start [prompt|-] [--project <id|path> | --scratch] [--provider <id>] [--model <id>]
+                               [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
+                               [--mode <runtime-mode>] [--interaction <default|plan>]
+                               [--worktree] [--branch <name>] [--base <ref>]
+                               [--title <title>] [--attach <path>]... [-f <file>]
+                               [--wait=false | --output-only] [-q]
+xocode thread send <thread-id> [message|-] [--model <id>]
+                                           [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>]
+                                           [--fast] [--steer | --queue]
+                                           [--attach <path>]... [-f <file>]
+                                           [--wait=false | --output-only] [-q]
+xocode thread list [--project <id|path>] [--all]
+xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived] [--limit <n>] [--offset <n>]
+xocode thread snooze <thread-id> --until <time-or-duration>
+xocode thread unsnooze|read|unread <thread-id>
+xocode thread show <thread-id>
+xocode thread rename <thread-id> <title>
+xocode thread move <thread-id> --project <id|path> [--directory <path>]
+xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|plan>]
+xocode thread auto-settle <thread-id> <never|default>
+xocode thread archive <thread-id>
+xocode thread unarchive <thread-id>
+xocode thread settle <thread-id>
+xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
+                               [--provider <id>] [--model <id>] [--title <title>]
+xocode thread merge-back <fork-thread-id> [--run <run-id>]
+xocode thread switch-provider <thread-id> --provider <id> [--model <id>]
+xocode thread stop <thread-id> [--reason <text>]
+xocode thread retry <thread-id> [--output-only] [-q]
+xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel> | --option <index|label>]
+                                               [--feedback <text>]
+xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
+xocode thread delete <thread-id> [--force]  (alias: rm)
+xocode thread queue list <thread-id>
+xocode thread queue resume <thread-id>
+xocode thread queue start <thread-id> <run-id>
+xocode thread queue move <thread-id> <run-id> [--before <run-id>]
+xocode thread queue cancel <thread-id> <run-id>
+```
+
+A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates. Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
+
+## Checkpoints
+
+```text
+xocode checkpoint list <thread-id>
+xocode checkpoint diff <thread-id> [--checkpoint <id|ordinal>] [--full] [--stat]
+xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal> [--force] [--no-files]
+```
+
+See [Checkpoints and worktrees](./checkpoints.md).
+
+## Schedules
+
+```text
+xocode schedule list [--project <id-or-path> | --thread <id>]
+xocode schedule show <id>
+xocode schedule create --prompt <text> [--title <title>] [--project <id-or-path> | --thread <id>]
+                       (--schedule <duration-or-time-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
+                       [--fresh-session] [--enabled=false] [--bind=false]
+xocode schedule edit <id> [--prompt <text>] [--title <title>] [--schedule <value>] [--thread <id> | --bind=false] [--fresh-session=false]
+xocode schedule enable|disable|run|delete <id>
+```
+
+See [Schedules](./schedules.md).
+
+## Pull requests, checks and issues
+
+Use `--project <id-or-path>` or `--thread <id>` to select the workspace. The default is the registered project for the current directory.
+
+```text
+xocode pr search [query] [--state <state>] [--limit <n>] [--cursor <n>]
+xocode pr show <pr> [--include body,comments,threads,diff] [--cursor <n>]
+xocode pr diff <pr>
+xocode pr create --title <title> [--body <text>] [--head <branch>] [--base <branch>] [--draft] [--label <name>]
+xocode pr update <pr> [--title <title>] [--body <text>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
+xocode pr comment <pr> --body <text> [--review-thread <id>]
+xocode pr resolve|unresolve <pr> --review-thread <id>
+xocode pr review <pr> --verdict <approve|request_changes|comment> [--body <text>] [--head-sha <sha>] [--comment <json>]...
+xocode pr merge <pr> --head-sha <sha> [--method <method>] [--auto]
+xocode pr linked --thread <id>
+xocode pr link|unlink|unwatch <pr> --thread <id>
+xocode pr watch <pr> --thread <id> [--until checks|merged]
+xocode pr generate|guide <pr>
+xocode pr checks list <pr> [--cursor <n>]
+xocode pr checks logs <pr> [--check <name>] [--tail <lines>]
+xocode pr checks rerun <pr> [--check <name>]
+xocode issue search [query] [--state <state>] [--limit <n>] [--cursor <n>]
+xocode issue show <issue>
+xocode issue create --title <title> [--body <text>] [--label <name>] [--assignee <user>]
+xocode issue comment <issue> --body <text> [--internal]
+xocode issue transition <issue> --state <state>
+xocode issue linked --thread <id>
+xocode issue link|unlink <issue> --thread <id>
+```
+
+See [Pull requests, checks and issues](./source-control.md).
+
+## Workflows
+
+```text
+xocode workflow store list [--prefix <prefix>]
+xocode workflow store get|delete <key>
+xocode workflow store set <key> <json-value>
+xocode workflow hooks [list] [--project <id|path>] [--reveal]
+xocode workflow hooks reveal <workflow> <hook> [--project <id|path>]
+xocode workflow defs [--project <id|path>]
+xocode workflow run <name-or-yaml-path> [--project <id|path>] [--input k=v ...] [--key <dedupe-key>] [--tag <tag>] [--subject <text>]
+xocode workflow list [--project <id|path>] [--status <status>] [--tag <tag>] [--subject <text>]
+xocode workflow show <run-id>
+xocode workflow asks [--run <run-id>] [--kind <kind>]
+xocode workflow answer <run-id> <ask-id> [--choice <val>] [--reason <text>] [--text <text>] [--resume]
+xocode workflow signal (--run <run-id> --wait <step> | --workflow <name> --channel <channel>) --value <json> [--project <id|path>]
+xocode workflow withdraw <run-id> <ask-step> [--reason <text>]
+xocode workflow resume <run-id>
+xocode workflow cancel <run-id> [--reason <text>]
+```
+
+See [Workflows](./workflows.md).
+
+## Providers, configuration, and diagnostics
+
+```text
+xocode provider list
+xocode provider status
+xocode provider models [provider-id] [--live=false]
+xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
+                                             [--default-model <model>] [--model <id> ...]
+                                             [--env K=V ...] [--workdir <dir>]
+xocode provider registry
+xocode provider install <agent-id>
+xocode provider remove <id>                  (aliases: rm, delete)
+xocode provider enable <id>
+xocode provider disable <id>
+xocode config show
+xocode config init [--force]
+xocode config set <key> <value>
+xocode doctor [--fix]
+xocode version
+```
+
+See [Providers and ACP](./providers.md), [Configuration](./configuration.md), and [Local server and diagnostics](./server.md).
