@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"path"
 	"time"
 
@@ -23,39 +22,12 @@ type nativeAgent struct {
 	nativeTurnID string
 }
 
-type agentAsker struct {
-	threadID   string
-	subagentID domain.NodeID
-	title      string
-	turn       *activeTurnState
-}
-
-func (a *agentAsker) thread() string {
-	if a == nil {
-		return ""
+func (s *Session) askingAgentLocked(id string) (*activeTurnState, *provider.RequestAgent) {
+	agent, ok := s.agents[id]
+	if !ok || !agent.subagent.IsRunning() {
+		return nil, nil
 	}
-	return a.threadID
-}
-
-func (a *agentAsker) tag(request *domain.RuntimeRequest, item *domain.TurnItem) {
-	if a == nil {
-		return
-	}
-	request.SubagentID = &a.subagentID
-	request.ToolItemID = nil
-	item.SubagentID = &a.subagentID
-	if request.Prompt != "" {
-		request.Prompt = fmt.Sprintf("Subagent %q: %s", a.title, request.Prompt)
-		item.Prompt = request.Prompt
-	}
-}
-
-func (s *Session) askerLocked(threadID string) *agentAsker {
-	agent, known := s.agents[threadID]
-	if !known || !agent.subagent.IsRunning() {
-		return nil
-	}
-	return &agentAsker{threadID: threadID, subagentID: agent.subagent.ID, title: agent.subagent.Title, turn: agent.turn}
+	return agent.turn, &provider.RequestAgent{NativeID: id, ID: agent.subagent.ID, Title: agent.subagent.Title}
 }
 
 func (s *Session) handleAgentItem(n ItemNotification, completed bool) bool {
@@ -207,8 +179,9 @@ func (s *Session) finishAgent(threadID string, apply func(*nativeAgent) bool) bo
 		return true
 	})
 	if known {
-		s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
-			return pr.agentID == threadID && s.askerLocked(threadID) == nil
+		s.requests.Cancel(domain.RuntimeRequestCancelled, func(_ domain.ProviderTurnID, agentID string) bool {
+			_, asking := s.askingAgentLocked(threadID)
+			return agentID == threadID && asking == nil
 		})
 	}
 	return known

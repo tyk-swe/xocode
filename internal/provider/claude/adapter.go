@@ -177,11 +177,11 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		attached:      make(map[string]struct{}),
 		emitter:       provider.NewEventEmitter(domain.DriverClaude, sessionID, 256),
 		turnsByID:     make(map[domain.ProviderTurnID]*activeTurnState),
-		pendingReqs:   make(map[domain.RuntimeRequestID]*pendingRequest),
 		tasks:         make(map[string]*nativeTask),
 		noticedShells: make(map[string]struct{}),
 		providerSess:  provider.NewProviderSession(sessionID, domain.DriverClaude, a.cfg.InstanceID, domain.ProviderSessionReady, cwd, model, a.Capabilities(), now),
 	}
+	sess.requests = provider.NewRuntimeRequests(&sess.mu, sess.emitter)
 	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 	return sess, nil
 }
@@ -203,22 +203,6 @@ func PermissionModeForPolicy(policy provider.RuntimePolicy) string {
 }
 
 const pendingForkKey = "forkSession"
-
-type pendingRequest struct {
-	request    domain.RuntimeRequest
-	turnItem   domain.TurnItem
-	toolName   string
-	toolUseID  string
-	toolInput  json.RawMessage
-	taskID     string
-	decisionCh chan provider.RespondToRequestInput
-	cancelCh   chan struct{}
-	cancelOnce sync.Once
-}
-
-func (p *pendingRequest) cancel() {
-	p.cancelOnce.Do(func() { close(p.cancelCh) })
-}
 
 type activeToolState struct {
 	itemID    domain.TurnItemID
@@ -441,7 +425,7 @@ type Session struct {
 	clientCancel   context.CancelFunc
 	activeTurn     *activeTurnState
 	turnsByID      map[domain.ProviderTurnID]*activeTurnState
-	pendingReqs    map[domain.RuntimeRequestID]*pendingRequest
+	requests       *provider.RuntimeRequests
 	tasks          map[string]*nativeTask
 	lastInput      provider.StartTurnInput
 	reportsCommand bool
@@ -848,22 +832,7 @@ func (s *Session) interrupt(ctx context.Context, client *Client) error {
 }
 
 func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.RespondToRequestInput) error {
-	s.mu.Lock()
-	pending, ok := s.pendingReqs[input.RequestID]
-	s.mu.Unlock()
-	if !ok {
-		return &provider.AdapterError{
-			Driver:  domain.DriverClaude,
-			Class:   domain.FailureClassValidationError,
-			Message: fmt.Sprintf("no pending Claude runtime request %s", input.RequestID),
-		}
-	}
-	select {
-	case pending.decisionCh <- input:
-		return nil
-	case <-pending.cancelCh:
-		return provider.ErrSessionStopped
-	}
+	return s.requests.Respond(input, "Claude")
 }
 
 func (s *Session) RollbackThread(_ context.Context, _ provider.RollbackThreadInput) error {
@@ -911,7 +880,7 @@ func (s *Session) Close(_ context.Context) error {
 
 		s.emitter.Stop()
 		s.coalescer.Close()
-		s.cancelAllPendingRequests(domain.RuntimeRequestCancelled)
+		s.requests.Cancel(domain.RuntimeRequestCancelled, nil)
 
 		if cancel != nil {
 			cancel()
@@ -1373,8 +1342,9 @@ func (s *Session) handleResultMessage(res *ResultMessage) {
 
 	s.settleOpenTools(turn, toolStatus)
 	s.noticeShells(turn)
-	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
-		return !s.outlivesTurnLocked(pr)
+	s.requests.Cancel(domain.RuntimeRequestCancelled, func(turnID domain.ProviderTurnID, agentID string) bool {
+		_, asking := s.askingAgentLocked(agentID)
+		return asking == nil
 	})
 
 	finished := turn.providerTurn(turnStatus, "", &now)
@@ -1398,10 +1368,10 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 
 	s.mu.Lock()
 	turn := s.activeTurn
-	asking := s.askerLocked(req.Request.AgentID)
+	agentTurn, asking := s.askingAgentLocked(req.Request.AgentID)
 	s.mu.Unlock()
 	if asking != nil {
-		turn = asking.turn
+		turn = agentTurn
 	}
 	if turn == nil || asking == nil && turn.settled.Load() {
 		go client.RespondControlSuccess(req.RequestID, PermissionResult{
@@ -1446,63 +1416,20 @@ func (s *Session) handleControlRequest(req *ControlRequestMessage) {
 	s.handleToolApproval(client, turn, req, toolUseID, asking)
 }
 
-func (s *Session) newControlRequestPair(
-	turn *activeTurnState,
-	req *ControlRequestMessage,
-	toolItemID *domain.TurnItemID,
-	kind domain.RequestKind,
-	itemType domain.TurnItemType,
-	supportsFeedback bool,
-) (domain.RuntimeRequest, domain.TurnItem) {
-	return turn.scope.NewRuntimeRequestPair(s.sessionID, req.RequestID, toolItemID, kind, itemType, turn.nextOrdinal(), supportsFeedback)
+func (s *Session) openRequest(turn *activeTurnState, asking *provider.RequestAgent, spec provider.RequestSpec) *provider.PendingRequest {
+	return s.requests.Open(turn.scope, turn.nextOrdinal(), asking, spec, func(agentID string) bool {
+		if s.closed {
+			return false
+		}
+		if !turn.settled.Load() {
+			return true
+		}
+		_, agent := s.askingAgentLocked(agentID)
+		return agent != nil
+	})
 }
 
-func (s *Session) registerControlRequest(
-	turn *activeTurnState,
-	req *ControlRequestMessage,
-	toolUseID string,
-	asking *taskAsker,
-	rtReq domain.RuntimeRequest,
-	turnItem domain.TurnItem,
-) *pendingRequest {
-	asking.tag(&rtReq, &turnItem)
-	pending := &pendingRequest{
-		request:    rtReq,
-		turnItem:   turnItem,
-		toolName:   req.Request.ToolName,
-		toolUseID:  toolUseID,
-		toolInput:  req.Request.Input,
-		taskID:     asking.task(),
-		decisionCh: make(chan provider.RespondToRequestInput, 1),
-		cancelCh:   make(chan struct{}),
-	}
-
-	s.mu.Lock()
-	if s.closed || turn.settled.Load() && !s.outlivesTurnLocked(pending) {
-		s.mu.Unlock()
-		return nil
-	}
-	s.pendingReqs[rtReq.ID] = pending
-	s.mu.Unlock()
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
-	return pending
-}
-
-func (s *Session) awaitControlRequest(pending *pendingRequest) (provider.RespondToRequestInput, bool) {
-	defer func() {
-		s.mu.Lock()
-		delete(s.pendingReqs, pending.request.ID)
-		s.mu.Unlock()
-	}()
-	select {
-	case resp := <-pending.decisionCh:
-		return resp, true
-	case <-pending.cancelCh:
-		return provider.RespondToRequestInput{}, false
-	}
-}
-
-func (s *Session) handleAskUserQuestion(client *Client, turn *activeTurnState, req *ControlRequestMessage, asking *taskAsker) {
+func (s *Session) handleAskUserQuestion(client *Client, turn *activeTurnState, req *ControlRequestMessage, asking *provider.RequestAgent) {
 	var parsed AskUserQuestionInput
 	_ = json.Unmarshal(req.Request.Input, &parsed)
 
@@ -1523,18 +1450,15 @@ func (s *Session) handleAskUserQuestion(client *Client, turn *activeTurnState, r
 		})
 	}
 
-	rtReq, turnItem := s.newControlRequestPair(turn, req, nil, domain.RequestKindUserInput, domain.TurnItemUserInputRequest, false)
-	rtReq.Questions, turnItem.Questions = questions, questions
-
-	if pending := s.registerControlRequest(turn, req, req.Request.ToolUseID, asking, rtReq, turnItem); pending != nil {
-		go s.answerQuestion(client, turn, req, pending, parsed)
+	pending := s.openRequest(turn, asking, provider.RequestSpec{NativeID: req.RequestID, Kind: domain.RequestKindUserInput, Questions: questions})
+	if pending != nil {
+		go answerQuestion(client, req, pending, parsed)
 	}
 }
 
-func (s *Session) answerQuestion(client *Client, turn *activeTurnState, req *ControlRequestMessage, pending *pendingRequest, parsed AskUserQuestionInput) {
-	rtReq, turnItem := pending.request, pending.turnItem
-	resp, ok := s.awaitControlRequest(pending)
-	if !ok {
+func answerQuestion(client *Client, req *ControlRequestMessage, pending *provider.PendingRequest, parsed AskUserQuestionInput) {
+	resp, err := pending.Wait(context.Background())
+	if err != nil {
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "User cancelled tool execution.",
@@ -1543,14 +1467,7 @@ func (s *Session) answerQuestion(client *Client, turn *activeTurnState, req *Con
 		return
 	}
 
-	resolvedAt := time.Now().UTC()
-	rtReq.ResolvedAt = &resolvedAt
-	turnItem.CompletedAt = &resolvedAt
-	turnItem.UpdatedAt = resolvedAt
-	if resp.Decision != nil && (*resp.Decision == domain.ApprovalDecline || *resp.Decision == domain.ApprovalCancel) {
-		rtReq.Status, rtReq.Decision = domain.RuntimeRequestCancelled, resp.Decision
-		turnItem.Status = domain.TurnItemStatusCancelled
-		turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
+	if resp.Status == domain.RuntimeRequestCancelled {
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "User declined to answer the question.",
@@ -1565,10 +1482,6 @@ func (s *Session) answerQuestion(client *Client, turn *activeTurnState, req *Con
 	}
 	updatedRaw, _ := json.Marshal(map[string]any{"questions": parsed.Questions, "answers": answersMap})
 
-	rtReq.Status, rtReq.Answers = domain.RuntimeRequestResolved, resp.Answers
-	turnItem.Status, turnItem.Answers = domain.TurnItemStatusCompleted, resp.Answers
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
-
 	_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 		Behavior:     "allow",
 		UpdatedInput: updatedRaw,
@@ -1576,33 +1489,32 @@ func (s *Session) answerQuestion(client *Client, turn *activeTurnState, req *Con
 	})
 }
 
-func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *taskAsker) {
+func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *provider.RequestAgent) {
 	kind := requestKindForClaudeTool(req.Request.ToolName)
 	prompt := SummarizeToolRequest(req.Request.ToolName, req.Request.Input)
 	if req.Request.Title != "" && prompt == fmt.Sprintf("Run tool %s", req.Request.ToolName) {
 		prompt = req.Request.Title
 	}
 	reason := cmp.Or(strings.TrimSpace(req.Request.DecisionReason), strings.TrimSpace(req.Request.Description))
-	prompt = asking.attribute(prompt)
+
 	options := []domain.ApprovalOption{
 		{Decision: domain.ApprovalAccept, Label: "Allow once"},
 		{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
 		{Decision: domain.ApprovalDecline, Label: "Deny"},
 	}
 
-	rtReq, turnItem := s.newControlRequestPair(turn, req, s.toolItemID(turn, toolUseID), kind, domain.TurnItemApprovalRequest, true)
-	rtReq.Prompt, rtReq.Reason, rtReq.Options = prompt, reason, options
-	turnItem.Prompt, turnItem.Reason, turnItem.Options, turnItem.ToolName = prompt, reason, options, req.Request.ToolName
-
-	if pending := s.registerControlRequest(turn, req, toolUseID, asking, rtReq, turnItem); pending != nil {
-		go s.answerApproval(client, turn, req, pending)
+	pending := s.openRequest(turn, asking, provider.RequestSpec{
+		NativeID: req.RequestID, ToolItemID: s.toolItemID(turn, toolUseID), ToolName: req.Request.ToolName,
+		Kind: kind, Prompt: prompt, Reason: reason, Options: options, SupportsFeedback: true,
+	})
+	if pending != nil {
+		go answerApproval(client, req, pending)
 	}
 }
 
-func (s *Session) answerApproval(client *Client, turn *activeTurnState, req *ControlRequestMessage, pending *pendingRequest) {
-	rtReq, turnItem := pending.request, pending.turnItem
-	resp, ok := s.awaitControlRequest(pending)
-	if !ok {
+func answerApproval(client *Client, req *ControlRequestMessage, pending *provider.PendingRequest) {
+	resp, err := pending.Wait(context.Background())
+	if err != nil {
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:  "deny",
 			Message:   "Request cancelled.",
@@ -1611,18 +1523,8 @@ func (s *Session) answerApproval(client *Client, turn *activeTurnState, req *Con
 		return
 	}
 
-	resolvedAt := time.Now().UTC()
-	decision := domain.ApprovalDecline
-	if resp.Decision != nil {
-		decision = *resp.Decision
-	}
-	rtReq.Decision, rtReq.Feedback, rtReq.ResolvedAt = &decision, resp.Feedback, &resolvedAt
-	rtReq.Status = domain.RuntimeRequestResolved
-	turnItem.CompletedAt, turnItem.UpdatedAt = &resolvedAt, resolvedAt
-
+	decision := *resp.Decision
 	if provider.IsAcceptedDecision(decision) {
-		turnItem.Status = domain.TurnItemStatusCompleted
-		turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 			Behavior:           "allow",
 			UpdatedInput:       req.Request.Input,
@@ -1632,8 +1534,6 @@ func (s *Session) answerApproval(client *Client, turn *activeTurnState, req *Con
 		return
 	}
 
-	turnItem.Status = domain.TurnItemStatusCancelled
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
 	_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
 		Behavior:  "deny",
 		Message:   cmp.Or(strings.TrimSpace(resp.Feedback), "User declined tool execution."),
@@ -1794,29 +1694,6 @@ func toolItemEvent(turn *activeTurnState, state activeToolState, status domain.T
 	return ev
 }
 
-func (s *Session) cancelAllPendingRequests(status domain.RuntimeRequestStatus) {
-	s.cancelPendingRequests(status, func(*pendingRequest) bool { return true })
-}
-
-func (s *Session) cancelPendingRequests(status domain.RuntimeRequestStatus, covers func(*pendingRequest) bool) {
-	s.mu.Lock()
-	reqs := make([]*pendingRequest, 0, len(s.pendingReqs))
-	for id, pr := range s.pendingReqs {
-		if !covers(pr) {
-			continue
-		}
-		reqs = append(reqs, pr)
-		delete(s.pendingReqs, id)
-	}
-	s.mu.Unlock()
-
-	now := time.Now().UTC()
-	for _, pr := range reqs {
-		pr.cancel()
-		provider.EmitCancelledRequest(s.emitter, pr.request, pr.turnItem, status, now)
-	}
-}
-
 func contextWindowFromModelUsage(usage map[string]ModelUsageEntry, currentModel string) *int {
 	if len(usage) == 0 {
 		return nil
@@ -1915,7 +1792,7 @@ func (s *Session) settleOnExit(exitErr error, intentionalClose bool) {
 	s.providerSess.UpdatedAt = time.Now().UTC()
 	s.mu.Unlock()
 
-	s.cancelAllPendingRequests(domain.RuntimeRequestExpired)
+	s.requests.Cancel(domain.RuntimeRequestExpired, nil)
 	if turn == nil {
 		return
 	}

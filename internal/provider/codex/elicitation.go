@@ -517,14 +517,14 @@ func (s *Session) onElicitationRequest(ctx context.Context, id RPCID, params jso
 	return p.buildResponse(decision), nil
 }
 
-func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) (*activeTurnState, *agentAsker) {
+func (s *Session) findRequestTurn(nativeThreadID, nativeTurnID string) (*activeTurnState, *provider.RequestAgent) {
 	if turn := s.findActiveTurn(nativeThreadID, nativeTurnID); turn != nil {
 		return turn, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if asking := s.askerLocked(nativeThreadID); asking != nil {
-		return asking.turn, asking
+	if turn, asking := s.askingAgentLocked(nativeThreadID); asking != nil {
+		return turn, asking
 	}
 	if _, owned := s.ownThreads[nativeThreadID]; owned {
 		return nil, nil

@@ -293,9 +293,9 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		threadServiceTier: make(map[string]string),
 		threadEffort:      make(map[string]string),
 		agents:            make(map[string]*nativeAgent),
-		pendingReqs:       make(map[domain.RuntimeRequestID]*pendingRequest),
 		providerSess:      provider.NewProviderSession(sessionID, domain.DriverCodex, a.cfg.InstanceID, domain.ProviderSessionStarting, cwd, model, a.Capabilities(), now),
 	}
+	sess.requests = provider.NewRuntimeRequests(&sess.mu, sess.emitter)
 	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
 	clientCtx, cancel := context.WithCancel(context.Background())
@@ -403,19 +403,6 @@ func codexSandboxPolicyObject(sandbox string) map[string]any {
 	}
 }
 
-type pendingRequest struct {
-	request    domain.RuntimeRequest
-	turnItem   domain.TurnItem
-	agentID    string
-	decisionCh chan provider.RespondToRequestInput
-	cancelCh   chan struct{}
-	cancelOnce sync.Once
-}
-
-func (p *pendingRequest) cancel() {
-	p.cancelOnce.Do(func() { close(p.cancelCh) })
-}
-
 type activeItemState struct {
 	itemID    domain.TurnItemID
 	nodeID    domain.NodeID
@@ -482,7 +469,7 @@ type Session struct {
 	threadServiceTier map[string]string
 	threadEffort      map[string]string
 	agents            map[string]*nativeAgent
-	pendingReqs       map[domain.RuntimeRequestID]*pendingRequest
+	requests          *provider.RuntimeRequests
 	rateLimitSnap     *RateLimitSnapshot
 	closed            bool
 	closeReason       error
@@ -874,22 +861,7 @@ func (s *Session) requestInterrupt(ctx context.Context, nativeThreadID, nativeTu
 }
 
 func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.RespondToRequestInput) error {
-	s.mu.Lock()
-	pending, ok := s.pendingReqs[input.RequestID]
-	s.mu.Unlock()
-	if !ok {
-		return &provider.AdapterError{
-			Driver:  domain.DriverCodex,
-			Class:   domain.FailureClassValidationError,
-			Message: fmt.Sprintf("no pending Codex runtime request %s", input.RequestID),
-		}
-	}
-	select {
-	case pending.decisionCh <- input:
-		return nil
-	case <-pending.cancelCh:
-		return provider.ErrSessionStopped
-	}
+	return s.requests.Respond(input, "Codex")
 }
 
 func (s *Session) ApplyRuntimePolicy(_ context.Context, _ provider.RuntimePolicy) error {
@@ -1072,7 +1044,7 @@ func (s *Session) close(reason error) {
 
 		s.emitter.Stop()
 		s.coalescer.Close()
-		s.cancelPendingRequests(domain.RuntimeRequestCancelled, nil)
+		s.requests.Cancel(domain.RuntimeRequestCancelled, nil)
 
 		if s.clientCancel != nil {
 			s.clientCancel()
@@ -1274,8 +1246,9 @@ func (s *Session) finishTurn(turn *activeTurnState, completed TurnObject) {
 	}
 
 	s.settleOpenItems(turn, toolStatus)
-	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pr *pendingRequest) bool {
-		return pr.request.ProviderTurnID != nil && *pr.request.ProviderTurnID == turn.providerTurnID && s.askerLocked(pr.agentID) == nil
+	s.requests.Cancel(domain.RuntimeRequestCancelled, func(turnID domain.ProviderTurnID, agentID string) bool {
+		_, asking := s.askingAgentLocked(agentID)
+		return turnID == turn.providerTurnID && asking == nil
 	})
 
 	finished := turn.scope.ProviderTurn(turnStatus, "", &now, nativeTurnID)
@@ -1738,100 +1711,40 @@ func (s *Session) toolItemID(turn *activeTurnState, nativeItemID string) *domain
 	return &id
 }
 
-func (s *Session) awaitRequest(
-	ctx context.Context,
-	turn *activeTurnState,
-	asking *agentAsker,
-	rtReq domain.RuntimeRequest,
-	turnItem domain.TurnItem,
-) (provider.RespondToRequestInput, domain.RuntimeRequest, domain.TurnItem, error) {
-	asking.tag(&rtReq, &turnItem)
-	pending := &pendingRequest{
-		request:    rtReq,
-		turnItem:   turnItem,
-		agentID:    asking.thread(),
-		decisionCh: make(chan provider.RespondToRequestInput, 1),
-		cancelCh:   make(chan struct{}),
-	}
-
-	s.mu.Lock()
-	if s.closed || turn.settled.Load() && s.askerLocked(pending.agentID) == nil {
-		s.mu.Unlock()
-		return provider.RespondToRequestInput{}, rtReq, turnItem, provider.ErrSessionStopped
-	}
-	s.pendingReqs[rtReq.ID] = pending
-	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		delete(s.pendingReqs, rtReq.ID)
-		s.mu.Unlock()
-	}()
-
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
-
-	select {
-	case resp := <-pending.decisionCh:
-		return resp, rtReq, turnItem, nil
-	case <-pending.cancelCh:
-		return provider.RespondToRequestInput{}, rtReq, turnItem, provider.ErrSessionStopped
-	case <-ctx.Done():
-		s.mu.Lock()
-		pr, stillPending := s.pendingReqs[rtReq.ID]
-		if stillPending {
-			delete(s.pendingReqs, rtReq.ID)
+func (s *Session) openRequest(turn *activeTurnState, asking *provider.RequestAgent, spec provider.RequestSpec) *provider.PendingRequest {
+	return s.requests.Open(turn.scope, turn.nextOrdinal(), asking, spec, func(agentID string) bool {
+		if s.closed {
+			return false
 		}
-		s.mu.Unlock()
-		if stillPending {
-			s.emitCancelledRequests([]*pendingRequest{pr}, domain.RuntimeRequestCancelled)
+		if !turn.settled.Load() {
+			return true
 		}
-		return provider.RespondToRequestInput{}, rtReq, turnItem, ctx.Err()
-	}
-}
-
-func (s *Session) newRequestPair(
-	turn *activeTurnState,
-	nativeReqID string,
-	toolItemID *domain.TurnItemID,
-	kind domain.RequestKind,
-	itemType domain.TurnItemType,
-) (domain.RuntimeRequest, domain.TurnItem) {
-	return turn.scope.NewRuntimeRequestPair(s.sessionID, nativeReqID, toolItemID, kind, itemType, turn.nextOrdinal(), false)
+		_, agent := s.askingAgentLocked(agentID)
+		return agent != nil
+	})
 }
 
 func (s *Session) awaitApproval(
 	ctx context.Context,
 	turn *activeTurnState,
-	asking *agentAsker,
+	asking *provider.RequestAgent,
 	nativeReqID, nativeItemID string,
 	kind domain.RequestKind,
 	prompt, reason string,
 	options []domain.ApprovalOption,
 ) (domain.ApprovalDecision, error) {
-	rtReq, turnItem := s.newRequestPair(turn, nativeReqID, s.toolItemID(turn, nativeItemID), kind, domain.TurnItemApprovalRequest)
-	rtReq.Prompt, rtReq.Reason, rtReq.Options = prompt, reason, options
-	turnItem.Prompt, turnItem.Reason, turnItem.Options = prompt, reason, options
-
-	resp, rtReq, turnItem, err := s.awaitRequest(ctx, turn, asking, rtReq, turnItem)
+	pending := s.openRequest(turn, asking, provider.RequestSpec{
+		NativeID: nativeReqID, ToolItemID: s.toolItemID(turn, nativeItemID),
+		Kind: kind, Prompt: prompt, Reason: reason, Options: options,
+	})
+	if pending == nil {
+		return domain.ApprovalCancel, provider.ErrSessionStopped
+	}
+	resp, err := pending.Wait(ctx)
 	if err != nil {
 		return domain.ApprovalCancel, err
 	}
-
-	resolvedAt := time.Now().UTC()
-	decision := domain.ApprovalDecline
-	if resp.Decision != nil {
-		decision = *resp.Decision
-	}
-	rtReq.Decision = &decision
-	rtReq.Status = domain.RuntimeRequestResolved
-	rtReq.ResolvedAt = &resolvedAt
-	turnItem.Status = domain.TurnItemStatusCancelled
-	if provider.IsAcceptedDecision(decision) {
-		turnItem.Status = domain.TurnItemStatusCompleted
-	}
-	turnItem.CompletedAt = &resolvedAt
-	turnItem.UpdatedAt = resolvedAt
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
-	return decision, nil
+	return *resp.Decision, nil
 }
 
 var nativeApprovalOptions = []domain.ApprovalOption{
@@ -1861,7 +1774,7 @@ func decodeStrict[T any](raw json.RawMessage) (T, error) {
 	return v, nil
 }
 
-func (s *Session) requireRequestTurn(threadID, turnID string) (*activeTurnState, *agentAsker, error) {
+func (s *Session) requireRequestTurn(threadID, turnID string) (*activeTurnState, *provider.RequestAgent, error) {
 	turn, asking := s.findRequestTurn(threadID, turnID)
 	if turn != nil {
 		return turn, asking, nil
@@ -2019,29 +1932,17 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 		})
 	}
 
-	rtReq, turnItem := s.newRequestPair(turn, p.ItemID, nil, domain.RequestKindUserInput, domain.TurnItemUserInputRequest)
-	rtReq.Questions, turnItem.Questions = questions, questions
-
-	resp, rtReq, turnItem, err := s.awaitRequest(ctx, turn, asking, rtReq, turnItem)
+	pending := s.openRequest(turn, asking, provider.RequestSpec{NativeID: p.ItemID, Kind: domain.RequestKindUserInput, Questions: questions})
+	if pending == nil {
+		return nil, provider.ErrSessionStopped
+	}
+	resp, err := pending.Wait(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	resolvedAt := time.Now().UTC()
-	rtReq.ResolvedAt = &resolvedAt
-	turnItem.CompletedAt = &resolvedAt
-	turnItem.UpdatedAt = resolvedAt
-	if resp.Decision != nil && (*resp.Decision == domain.ApprovalDecline || *resp.Decision == domain.ApprovalCancel) {
-		rtReq.Status = domain.RuntimeRequestCancelled
-		rtReq.Decision = resp.Decision
-		turnItem.Status = domain.TurnItemStatusCancelled
-		turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
+	if resp.Status == domain.RuntimeRequestCancelled {
 		return nil, &RPCError{Code: -32000, Message: "User declined to answer the question."}
 	}
-
-	rtReq.Answers, rtReq.Status = resp.Answers, domain.RuntimeRequestResolved
-	turnItem.Answers, turnItem.Status = resp.Answers, domain.TurnItemStatusCompleted
-	turn.scope.EmitRequestPair(s.emitter, rtReq, turnItem)
 
 	answers := make(map[string]ToolUserInputAnswer, len(resp.Answers))
 	for k, v := range resp.Answers {
@@ -2070,27 +1971,6 @@ func (s *Session) settleOpenItems(turn *activeTurnState, status domain.TurnItemS
 			ti.Pattern = st.pattern
 			ti.Input = st.input
 		})
-	}
-}
-
-func (s *Session) cancelPendingRequests(status domain.RuntimeRequestStatus, match func(*pendingRequest) bool) {
-	s.mu.Lock()
-	var toCancel []*pendingRequest
-	for id, pr := range s.pendingReqs {
-		if match == nil || match(pr) {
-			toCancel = append(toCancel, pr)
-			delete(s.pendingReqs, id)
-		}
-	}
-	s.mu.Unlock()
-	s.emitCancelledRequests(toCancel, status)
-}
-
-func (s *Session) emitCancelledRequests(reqs []*pendingRequest, status domain.RuntimeRequestStatus) {
-	now := time.Now().UTC()
-	for _, pr := range reqs {
-		pr.cancel()
-		provider.EmitCancelledRequest(s.emitter, pr.request, pr.turnItem, status, now)
 	}
 }
 
@@ -2135,7 +2015,7 @@ func (s *Session) settleAllOnExit(exitErr error, intentionalClose bool) {
 	s.providerSess.UpdatedAt = time.Now().UTC()
 	s.mu.Unlock()
 
-	s.cancelPendingRequests(domain.RuntimeRequestExpired, nil)
+	s.requests.Cancel(domain.RuntimeRequestExpired, nil)
 
 	now := time.Now().UTC()
 	for _, turn := range unsettled {

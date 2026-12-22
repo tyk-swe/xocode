@@ -158,44 +158,6 @@ func (s TurnScope) SystemNoticeEvent(ordinal int, text, level string, now time.T
 	return ev
 }
 
-func (s TurnScope) EmitRequestPair(emitter *EventEmitter, req domain.RuntimeRequest, item domain.TurnItem) {
-	evReq := s.Event(EventRuntimeRequestUpdate)
-	evReq.RuntimeRequest = &req
-	emitter.Emit(evReq)
-
-	evItem := s.Event(EventTurnItemUpdated)
-	evItem.TurnItem = &item
-	emitter.Emit(evItem)
-}
-
-func EmitCancelledRequest(
-	emitter *EventEmitter,
-	req domain.RuntimeRequest,
-	item domain.TurnItem,
-	status domain.RuntimeRequestStatus,
-	now time.Time,
-) {
-	req.Status = status
-	req.ResolvedAt = &now
-	item.Status = domain.TurnItemStatusCancelled
-	item.CompletedAt = &now
-	item.UpdatedAt = now
-	emitter.Emit(ProviderEvent{
-		Type:           EventRuntimeRequestUpdate,
-		ThreadID:       req.ThreadID,
-		RunID:          req.RunID,
-		ProviderTurnID: req.ProviderTurnID,
-		RuntimeRequest: &req,
-	})
-	emitter.Emit(ProviderEvent{
-		Type:           EventTurnItemUpdated,
-		ThreadID:       item.ThreadID,
-		RunID:          item.RunID,
-		ProviderTurnID: item.ProviderTurnID,
-		TurnItem:       &item,
-	})
-}
-
 func SubagentEvent(sub domain.Subagent) ProviderEvent {
 	return ProviderEvent{
 		Type:             EventSubagentUpdated,
@@ -275,45 +237,6 @@ func NewProviderThread(
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
-}
-
-func (s TurnScope) NewRuntimeRequestPair(
-	sessionID domain.ProviderSessionID,
-	nativeReqID string,
-	toolItemID *domain.TurnItemID,
-	kind domain.RequestKind,
-	itemType domain.TurnItemType,
-	ordinal int,
-	supportsFeedback bool,
-) (domain.RuntimeRequest, domain.TurnItem) {
-	now := time.Now().UTC()
-	reqID := domain.NewRuntimeRequestID()
-	nodeID := domain.NewNodeID()
-	runID := s.RunID
-	turnID := s.ProviderTurnID
-
-	rtReq := domain.RuntimeRequest{
-		ID:               reqID,
-		ThreadID:         s.ThreadID,
-		RunID:            &runID,
-		NodeID:           nodeID,
-		ProviderTurnID:   &turnID,
-		NativeRequestRef: s.StrongRef(nativeReqID),
-		ToolItemID:       toolItemID,
-		Kind:             kind,
-		Status:           domain.RuntimeRequestPending,
-		ResponseCapability: domain.RuntimeRequestResponseCapability{
-			Type:              "live",
-			ProviderSessionID: &sessionID,
-			SupportsFeedback:  supportsFeedback,
-		},
-		CreatedAt: now,
-	}
-	turnItem := s.TurnItem(domain.TurnItemID("reqitem_"+string(reqID)), itemType, &nodeID, ordinal, domain.TurnItemStatusWaiting, now)
-	turnItem.RequestID = &reqID
-	turnItem.RequestKind = kind
-	turnItem.StartedAt = &now
-	return rtReq, turnItem
 }
 
 func ExitTurnOutcome(interrupted bool, exitErr error, defaultMsg string) (domain.RunStatus, domain.ProviderTurnStatus, domain.TurnItemStatus, *domain.ProviderFailure) {
