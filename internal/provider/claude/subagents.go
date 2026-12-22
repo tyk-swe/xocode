@@ -2,7 +2,6 @@ package claude
 
 import (
 	"cmp"
-	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -19,46 +18,12 @@ type nativeTask struct {
 	unreported bool
 }
 
-type taskAsker struct {
-	taskID     string
-	subagentID domain.NodeID
-	title      string
-	turn       *activeTurnState
-}
-
-func (a *taskAsker) task() string {
-	if a == nil {
-		return ""
+func (s *Session) askingAgentLocked(id string) (*activeTurnState, *provider.RequestAgent) {
+	agent, ok := s.tasks[id]
+	if !ok || !agent.subagent.IsRunning() {
+		return nil, nil
 	}
-	return a.taskID
-}
-
-func (a *taskAsker) attribute(prompt string) string {
-	if a == nil {
-		return prompt
-	}
-	return fmt.Sprintf("Subagent %q: %s", a.title, prompt)
-}
-
-func (a *taskAsker) tag(request *domain.RuntimeRequest, item *domain.TurnItem) {
-	if a == nil {
-		return
-	}
-	request.SubagentID = &a.subagentID
-	request.ToolItemID = nil
-	item.SubagentID = &a.subagentID
-}
-
-func (s *Session) askerLocked(taskID string) *taskAsker {
-	task, known := s.tasks[taskID]
-	if !known || !task.subagent.IsRunning() {
-		return nil
-	}
-	return &taskAsker{taskID: taskID, subagentID: task.subagent.ID, title: task.subagent.Title, turn: task.turn}
-}
-
-func (s *Session) outlivesTurnLocked(pending *pendingRequest) bool {
-	return s.askerLocked(pending.taskID) != nil
+	return agent.turn, &provider.RequestAgent{NativeID: id, ID: agent.subagent.ID, Title: agent.subagent.Title}
 }
 
 func (s *Session) hasRunningTaskLocked() bool {
@@ -179,8 +144,8 @@ func (s *Session) endTask(taskID, nativeStatus, result string) {
 
 func (s *Session) reportEndedTask(taskID string, sub domain.Subagent) {
 	s.emit(provider.SubagentEvent(sub))
-	s.cancelPendingRequests(domain.RuntimeRequestCancelled, func(pending *pendingRequest) bool {
-		return pending.taskID == taskID
+	s.requests.Cancel(domain.RuntimeRequestCancelled, func(_ domain.ProviderTurnID, agentID string) bool {
+		return agentID == taskID
 	})
 }
 
