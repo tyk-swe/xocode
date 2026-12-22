@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -24,12 +22,9 @@ type ClientHooks struct {
 }
 
 type Client struct {
-	proc      *provider.LineProcess
-	hooks     ClientHooks
-	nextReqID atomic.Int64
-
-	pendingMu sync.Mutex
-	pending   map[string]chan ControlResponseBody
+	proc    *provider.LineProcess
+	hooks   ClientHooks
+	pending provider.PendingCalls[ControlResponseBody]
 }
 
 func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*Client, error) {
@@ -39,8 +34,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	}
 
 	c := &Client{
-		hooks:   hooks,
-		pending: make(map[string]chan ControlResponseBody),
+		hooks: hooks,
 	}
 
 	proc, err := provider.SpawnLineProcess(provider.LineProcessConfig{
@@ -78,15 +72,7 @@ func (c *Client) handleLine(trimmed []byte) {
 	}
 	if frame.ControlResponse != nil {
 		resp := frame.ControlResponse.Response
-		c.pendingMu.Lock()
-		ch, ok := c.pending[resp.RequestID]
-		if ok {
-			delete(c.pending, resp.RequestID)
-		}
-		c.pendingMu.Unlock()
-		if ok {
-			ch <- resp
-			close(ch)
+		if c.pending.Resolve(resp.RequestID, resp) {
 			return
 		}
 	}
@@ -96,19 +82,13 @@ func (c *Client) handleLine(trimmed []byte) {
 }
 
 func (c *Client) failPending(exitErr error) {
-	c.pendingMu.Lock()
-	pending := c.pending
-	c.pending = make(map[string]chan ControlResponseBody)
-	c.pendingMu.Unlock()
-
 	errMsg := "claude process exited"
 	if exitErr != nil {
 		errMsg = exitErr.Error()
 	}
-	for reqID, ch := range pending {
-		ch <- ControlResponseBody{Subtype: "error", RequestID: reqID, Error: errMsg}
-		close(ch)
-	}
+	c.pending.FailAll(func(reqID string) ControlResponseBody {
+		return ControlResponseBody{Subtype: "error", RequestID: reqID, Error: errMsg}
+	})
 }
 
 func (c *Client) WriteFrame(ctx context.Context, v any) error {
@@ -125,27 +105,14 @@ func (c *Client) CancelQueuedMessage(ctx context.Context, commandID string) erro
 }
 
 func (c *Client) SendControlRequest(ctx context.Context, body ControlRequestBody) (ControlResponseBody, error) {
-	reqID := fmt.Sprintf("req_%d", c.nextReqID.Add(1))
-	ch := make(chan ControlResponseBody, 1)
-
-	c.pendingMu.Lock()
-	select {
-	case <-c.proc.Done():
-		c.pendingMu.Unlock()
+	reqID := fmt.Sprintf("req_%d", c.pending.NextID())
+	ch, ok := c.pending.Register(reqID)
+	if !ok {
 		return ControlResponseBody{}, errors.New("claude process already exited")
-	default:
-		c.pending[reqID] = ch
-	}
-	c.pendingMu.Unlock()
-
-	cleanup := func() {
-		c.pendingMu.Lock()
-		delete(c.pending, reqID)
-		c.pendingMu.Unlock()
 	}
 
 	if err := c.WriteFrame(ctx, NewControlRequestFrame(reqID, body)); err != nil {
-		cleanup()
+		c.pending.Remove(reqID)
 		return ControlResponseBody{}, err
 	}
 
@@ -156,10 +123,10 @@ func (c *Client) SendControlRequest(ctx context.Context, body ControlRequestBody
 		}
 		return resp, nil
 	case <-ctx.Done():
-		cleanup()
+		c.pending.Remove(reqID)
 		return ControlResponseBody{}, ctx.Err()
 	case <-c.proc.Done():
-		cleanup()
+		c.pending.Remove(reqID)
 		if exitErr := c.proc.CurrentExitError(); exitErr != nil {
 			return ControlResponseBody{}, exitErr
 		}

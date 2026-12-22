@@ -1,8 +1,8 @@
 package acp
 
 import (
-	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -20,6 +19,7 @@ import (
 const (
 	maxLineBytes       = 32 * 1024 * 1024
 	maxStderrTailBytes = 32 * 1024
+	closeGrace         = 250 * time.Millisecond
 )
 
 type ProcessExitedError struct {
@@ -72,38 +72,17 @@ type ProcessSpec struct {
 }
 
 type Transport struct {
-	in     io.ReadCloser
-	out    *provider.FrameWriter
-	nextID atomic.Int64
-
-	pendingMu sync.Mutex
-	pending   map[string]chan rpcResult
+	proc    *provider.LineProcess
+	pending provider.PendingCalls[rpcResult]
 
 	handlerMu      sync.RWMutex
 	onRequest      RequestHandler
 	onNotification NotificationHandler
 	onTermination  TerminationHandler
 
-	cmd        *exec.Cmd
-	waitFn     func() error
-	waitOnce   sync.Once
-	stderr     io.ReadCloser
-	stderrTail *provider.StderrRing
-	stderrDone chan struct{}
-	waitDone   chan struct{}
-	waitErr    error
-	readDone   chan struct{}
-	started    atomic.Bool
-	closed     atomic.Bool
-
 	ctx    context.Context
 	cancel context.CancelFunc
-
-	termOnce sync.Once
-	termMu   sync.RWMutex
-	termErr  error
-	done     chan struct{}
-	wg       sync.WaitGroup
+	wg     sync.WaitGroup
 }
 
 type rpcResult struct {
@@ -111,77 +90,58 @@ type rpcResult struct {
 	err    error
 }
 
-func NewTransport(in io.ReadCloser, out io.WriteCloser) *Transport {
+func newTransport() *Transport {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Transport{
-		in:       in,
-		out:      provider.NewFrameWriter(out, nil),
-		pending:  make(map[string]chan rpcResult),
-		readDone: make(chan struct{}),
-		ctx:      ctx,
-		cancel:   cancel,
-		done:     make(chan struct{}),
+	return &Transport{ctx: ctx, cancel: cancel}
+}
+
+func (t *Transport) processConfig(spec ProcessSpec) provider.LineProcessConfig {
+	env := make([]string, 0, len(spec.Env))
+	for k, v := range spec.Env {
+		env = append(env, k+"="+v)
 	}
+	return provider.LineProcessConfig{
+		Name:           "acp",
+		ExitLabel:      "acp process",
+		WriteLabel:     "json-rpc message",
+		Binary:         spec.Command,
+		Args:           spec.Args,
+		CWD:            spec.Cwd,
+		Env:            env,
+		MaxLineBytes:   maxLineBytes,
+		StderrLimit:    maxStderrTailBytes,
+		CloseGrace:     closeGrace,
+		EOFGrace:       closeGrace,
+		OnLine:         t.handleLine,
+		FormatExit:     classifyACPExit,
+		OnFinishBefore: t.onFinishBefore,
+		OnFinishAfter:  t.onFinishAfter,
+	}
+}
+
+func NewTransport(in io.ReadCloser, out io.WriteCloser) *Transport {
+	t := newTransport()
+	t.proc = provider.NewStreamLineProcess(in, out, t.processConfig(ProcessSpec{}))
+	return t
 }
 
 func SpawnTransport(ctx context.Context, spec ProcessSpec) (*Transport, error) {
 	if strings.TrimSpace(spec.Command) == "" {
 		return nil, errors.New("acp command must not be empty")
 	}
-	command, err := provider.ResolveExecutable(spec.Command)
+	t := newTransport()
+	proc, err := provider.SpawnLineProcess(t.processConfig(spec))
 	if err != nil {
-		return nil, fmt.Errorf("spawn acp process: %w", err)
+		t.cancel()
+		return nil, err
 	}
-	cmd := exec.Command(command, spec.Args...)
-	if spec.Cwd != "" {
-		cmd.Dir = spec.Cwd
-	}
-	cmd.Env = provider.MergeEnv(nil, spec.Env)
-	provider.IsolateProcessGroup(cmd)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("acp stdin pipe: %w", err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdin.Close()
-		return nil, fmt.Errorf("acp stdout pipe: %w", err)
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, fmt.Errorf("acp stderr pipe: %w", err)
-	}
-	stderrRing := provider.NewStderrRing(maxStderrTailBytes)
-
-	waitFn, err := provider.StartTerminatedWithParent(cmd)
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		_ = stderrPipe.Close()
-		return nil, fmt.Errorf("spawn acp process %q: %w", command, err)
-	}
-
-	t := NewTransport(stdout, stdin)
-	t.cmd = cmd
-	t.waitFn = waitFn
-	t.stderr = stderrPipe
-	t.stderrTail = stderrRing
-	t.stderrDone = make(chan struct{})
-	t.waitDone = make(chan struct{})
-	go func() {
-		defer close(t.stderrDone)
-		stderrRing.Drain(stderrPipe)
-	}()
-
+	t.proc = proc
 	if ctx != nil && ctx.Done() != nil {
 		go func() {
 			select {
 			case <-ctx.Done():
 				_ = t.Close()
-			case <-t.done:
+			case <-t.Done():
 			}
 		}()
 	}
@@ -194,32 +154,9 @@ func (t *Transport) SetHandlers(onReq RequestHandler, onNotif NotificationHandle
 	t.handlerMu.Unlock()
 }
 
-func (t *Transport) Start() {
-	t.started.Store(true)
-	t.wg.Add(1)
-	go t.readLoop()
-}
-
-func (t *Transport) Done() <-chan struct{} { return t.done }
-
-func (t *Transport) TerminationError() error {
-	t.termMu.RLock()
-	defer t.termMu.RUnlock()
-	return t.termErr
-}
-
-func (t *Transport) waitProcess() {
-	if t.waitFn == nil {
-		return
-	}
-	t.waitOnce.Do(func() {
-		if t.stderrDone != nil {
-			provider.WaitClosed(t.stderrDone, 250*time.Millisecond)
-		}
-		t.waitErr = t.waitFn()
-		close(t.waitDone)
-	})
-}
+func (t *Transport) Start()                  { t.proc.Start(context.Background()) }
+func (t *Transport) Done() <-chan struct{}   { return t.proc.Done() }
+func (t *Transport) TerminationError() error { return t.proc.CurrentExitError() }
 
 func marshalRPCParams(kind, method string, params any) (json.RawMessage, error) {
 	if params == nil {
@@ -236,7 +173,7 @@ type PendingCall struct {
 	transport *Transport
 	method    string
 	idKey     string
-	resCh     chan rpcResult
+	resCh     <-chan rpcResult
 }
 
 func (t *Transport) StartCall(ctx context.Context, method string, params any) (*PendingCall, error) {
@@ -248,18 +185,13 @@ func (t *Transport) StartCall(ctx context.Context, method string, params any) (*
 		return nil, err
 	}
 
-	id := t.nextID.Add(1)
-	idRaw, _ := json.Marshal(id)
+	idRaw, _ := json.Marshal(t.pending.NextID())
 	idKey := canonicalIDKey(idRaw)
 
-	resCh := make(chan rpcResult, 1)
-	t.pendingMu.Lock()
-	if err := t.TerminationError(); err != nil {
-		t.pendingMu.Unlock()
-		return nil, err
+	resCh, ok := t.pending.Register(idKey)
+	if !ok {
+		return nil, cmp.Or(t.TerminationError(), provider.ErrSessionStopped)
 	}
-	t.pending[idKey] = resCh
-	t.pendingMu.Unlock()
 
 	if err := t.writeMessage(ctx, RPCMessage{
 		JSONRPC: JSONRPCVersion,
@@ -267,7 +199,7 @@ func (t *Transport) StartCall(ctx context.Context, method string, params any) (*
 		Method:  method,
 		Params:  paramsRaw,
 	}); err != nil {
-		t.removePending(idKey)
+		t.pending.Remove(idKey)
 		return nil, err
 	}
 
@@ -281,7 +213,10 @@ func (t *Transport) StartCall(ctx context.Context, method string, params any) (*
 
 func (p *PendingCall) Wait(ctx context.Context, out any) error {
 	select {
-	case res := <-p.resCh:
+	case res, ok := <-p.resCh:
+		if !ok {
+			return cmp.Or(p.transport.TerminationError(), io.EOF)
+		}
 		if res.err != nil {
 			return res.err
 		}
@@ -292,14 +227,11 @@ func (p *PendingCall) Wait(ctx context.Context, out any) error {
 		}
 		return nil
 	case <-ctx.Done():
-		p.transport.removePending(p.idKey)
+		p.transport.pending.Remove(p.idKey)
 		return ctx.Err()
-	case <-p.transport.done:
-		p.transport.removePending(p.idKey)
-		if err := p.transport.TerminationError(); err != nil {
-			return err
-		}
-		return io.EOF
+	case <-p.transport.Done():
+		p.transport.pending.Remove(p.idKey)
+		return cmp.Or(p.transport.TerminationError(), io.EOF)
 	}
 }
 
@@ -326,22 +258,14 @@ func (t *Transport) Notify(ctx context.Context, method string, params any) error
 }
 
 func (t *Transport) writeMessage(ctx context.Context, msg RPCMessage) error {
-	payload, err := json.Marshal(msg)
-	if err != nil {
-		return fmt.Errorf("marshal json-rpc message: %w", err)
-	}
 	if err := t.TerminationError(); err != nil {
 		return err
 	}
-	writeErr := t.out.Write(ctx, append(payload, '\n'))
-	switch {
-	case writeErr == nil:
-		return nil
-	case errors.Is(writeErr, provider.ErrWriterClosed):
+	err := t.proc.WriteJSON(ctx, msg)
+	if errors.Is(err, provider.ErrWriterClosed) {
 		return provider.ErrSessionStopped
-	default:
-		return fmt.Errorf("write json-rpc message: %w", writeErr)
 	}
+	return err
 }
 
 func (t *Transport) writeResponse(id json.RawMessage, result any, rpcErr *RPCError) error {
@@ -362,81 +286,22 @@ func (t *Transport) writeResponse(id json.RawMessage, result any, rpcErr *RPCErr
 	return t.writeMessage(context.Background(), msg)
 }
 
-func (t *Transport) removePending(key string) {
-	t.pendingMu.Lock()
-	delete(t.pending, key)
-	t.pendingMu.Unlock()
-}
-
-func (t *Transport) readLoop() {
-	defer t.wg.Done()
-	defer close(t.readDone)
-	reader := bufio.NewReaderSize(t.in, 64*1024)
-
-	for {
-		line, err := provider.ReadBoundedLine(reader, maxLineBytes)
-		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
-			if handleErr := t.handleLine(trimmed); handleErr != nil {
-				t.terminate(handleErr)
-				return
-			}
-		}
-		if err != nil {
-			if t.closed.Load() {
-				go t.waitProcess()
-				t.terminate(provider.ErrSessionStopped)
-				return
-			}
-			if !errors.Is(err, io.EOF) {
-				t.terminate(err)
-				if t.cmd != nil {
-					t.out.Close()
-					go t.waitProcess()
-					if !provider.WaitClosed(t.waitDone, 200*time.Millisecond) {
-						provider.TerminateProcessGroup(t.cmd, t.waitDone)
-					}
-				}
-				return
-			}
-			if t.cmd != nil {
-				go t.waitProcess()
-				if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
-					t.out.Close()
-					if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
-						provider.TerminateProcessGroup(t.cmd, t.waitDone)
-					}
-				}
-			}
-			t.terminate(t.classifyProcessExit(nil))
-			return
-		}
-	}
-}
-
-func (t *Transport) handleLine(line []byte) error {
+func (t *Transport) handleLine(line []byte) {
 	var msg RPCMessage
 	if err := json.Unmarshal(line, &msg); err != nil {
-		return &ProtocolParseError{Line: truncateString(string(line), 256), Cause: err}
+		t.proc.Abort(&ProtocolParseError{Line: truncateString(string(line), 256), Cause: err})
+		return
 	}
 
 	hasID := len(msg.ID) > 0 && string(msg.ID) != "null"
 	switch {
 	case msg.Method == "" && hasID:
 		key := canonicalIDKey(msg.ID)
-		t.pendingMu.Lock()
-		ch, ok := t.pending[key]
-		if ok {
-			delete(t.pending, key)
+		if msg.Error != nil {
+			t.pending.Resolve(key, rpcResult{err: msg.Error})
+		} else {
+			t.pending.Resolve(key, rpcResult{result: msg.Result})
 		}
-		t.pendingMu.Unlock()
-		if ok {
-			if msg.Error != nil {
-				ch <- rpcResult{err: msg.Error}
-			} else {
-				ch <- rpcResult{result: msg.Result}
-			}
-		}
-		return nil
 
 	case msg.Method != "" && !hasID:
 		t.handlerMu.RLock()
@@ -445,7 +310,6 @@ func (t *Transport) handleLine(line []byte) error {
 		if fn != nil {
 			fn(msg.Method, msg.Params)
 		}
-		return nil
 
 	case msg.Method != "" && hasID:
 		idCopy := append(json.RawMessage(nil), msg.ID...)
@@ -465,127 +329,59 @@ func (t *Transport) handleLine(line []byte) error {
 			result, rpcErr := fn(t.ctx, method, paramsCopy)
 			_ = t.writeResponse(idCopy, result, rpcErr)
 		}()
-		return nil
 
 	default:
-		return &ProtocolParseError{
+		t.proc.Abort(&ProtocolParseError{
 			Line:  truncateString(string(line), 256),
 			Cause: errors.New("json-rpc message has neither method nor response id"),
-		}
+		})
 	}
 }
 
-func (t *Transport) classifyProcessExit(readErr error) error {
-	if t.cmd == nil {
-		if readErr != nil {
-			return readErr
-		}
+func (t *Transport) onFinishBefore(err error) {
+	termErr := cmp.Or(err, io.EOF)
+	t.cancel()
+	t.pending.FailAll(func(string) rpcResult { return rpcResult{err: termErr} })
+}
+
+func (t *Transport) onFinishAfter(err error) {
+	t.handlerMu.RLock()
+	onTerm := t.onTermination
+	t.handlerMu.RUnlock()
+	if onTerm != nil {
+		onTerm(cmp.Or(err, io.EOF))
+	}
+}
+
+func classifyACPExit(info provider.LineProcessExit) error {
+	if info.Closed {
+		return provider.ErrSessionStopped
+	}
+	if info.ReadErr != nil {
+		return info.ReadErr
+	}
+	if info.Stream {
 		return &ProcessExitedError{Cause: io.EOF}
 	}
-
-	provider.WaitClosed(t.waitDone, 250*time.Millisecond)
-	stderr := ""
-	if t.stderrTail != nil {
-		stderr = t.stderrTail.String()
+	if info.WaitErr == nil {
+		return &ProcessExitedError{ExitCode: 0, Stderr: info.Stderr}
 	}
-
-	select {
-	case <-t.waitDone:
-		if t.waitErr == nil {
-			return &ProcessExitedError{ExitCode: 0, Stderr: stderr, Cause: readErr}
+	var exitErr *exec.ExitError
+	if errors.As(info.WaitErr, &exitErr) {
+		return &ProcessExitedError{
+			ExitCode: exitErr.ExitCode(),
+			Signal:   provider.ExitSignal(exitErr),
+			Stderr:   info.Stderr,
+			Cause:    info.WaitErr,
 		}
-		var exitErr *exec.ExitError
-		if errors.As(t.waitErr, &exitErr) {
-			return &ProcessExitedError{
-				ExitCode: exitErr.ExitCode(),
-				Signal:   provider.ExitSignal(exitErr),
-				Stderr:   stderr,
-				Cause:    t.waitErr,
-			}
-		}
-		return &ProcessExitedError{Stderr: stderr, Cause: t.waitErr}
-	default:
-		return &ProcessExitedError{Stderr: stderr, Cause: readErr}
 	}
-}
-
-func (t *Transport) terminate(err error) {
-	if err == nil {
-		err = io.EOF
-	}
-	t.termOnce.Do(func() {
-		t.termMu.Lock()
-		t.termErr = err
-		t.termMu.Unlock()
-
-		t.cancel()
-
-		t.pendingMu.Lock()
-		pending := t.pending
-		t.pending = make(map[string]chan rpcResult)
-		t.pendingMu.Unlock()
-		for _, ch := range pending {
-			ch <- rpcResult{err: err}
-		}
-
-		close(t.done)
-
-		t.handlerMu.RLock()
-		onTerm := t.onTermination
-		t.handlerMu.RUnlock()
-		if onTerm != nil {
-			onTerm(err)
-		}
-	})
+	return &ProcessExitedError{Stderr: info.Stderr, Cause: info.WaitErr}
 }
 
 func (t *Transport) Close() error {
-	t.closed.Store(true)
 	t.cancel()
-	t.out.Close()
-
-	if t.cmd != nil && t.cmd.Process != nil {
-		if !t.started.Load() {
-			go t.waitProcess()
-		} else {
-			select {
-			case <-t.readDone:
-				go t.waitProcess()
-			default:
-			}
-		}
-		if !provider.WaitClosed(t.waitDone, 250*time.Millisecond) {
-			provider.TerminateProcessGroup(t.cmd, t.waitDone)
-			if !provider.WaitClosed(t.waitDone, 0) {
-				if t.in != nil {
-					_ = t.in.Close()
-				}
-				if t.stderr != nil {
-					_ = t.stderr.Close()
-				}
-				provider.WaitClosed(t.readDone, 500*time.Millisecond)
-				go t.waitProcess()
-				provider.WaitClosed(t.waitDone, 2*time.Second)
-			}
-		}
-	} else {
-		_ = t.in.Close()
-	}
-
-	t.terminate(provider.ErrSessionStopped)
-	if t.cmd != nil {
-		if t.in != nil {
-			_ = t.in.Close()
-		}
-		if t.stderr != nil {
-			_ = t.stderr.Close()
-		}
-	}
+	_ = t.proc.Close()
 	t.wg.Wait()
-	if t.waitFn != nil {
-		go t.waitProcess()
-		provider.WaitClosed(t.waitDone, 2*time.Second)
-	}
 	return nil
 }
 
