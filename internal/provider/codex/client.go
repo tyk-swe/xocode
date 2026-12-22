@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -28,22 +27,14 @@ type ServerRequestHandler func(ctx context.Context, id RPCID, params json.RawMes
 
 type ServerNotificationHandler func(params json.RawMessage)
 
-type pendingCall struct {
-	method string
-	ch     chan rpcCallResult
-}
-
 type rpcCallResult struct {
 	result json.RawMessage
 	err    error
 }
 
 type Client struct {
-	proc      *provider.LineProcess
-	nextReqID atomic.Int64
-
-	pendingMu sync.Mutex
-	pending   map[string]pendingCall
+	proc    *provider.LineProcess
+	pending provider.PendingCalls[rpcCallResult]
 
 	handlersMu          sync.RWMutex
 	requestHandlers     map[string]ServerRequestHandler
@@ -82,7 +73,6 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 	args := buildAppServerArgs(opts.Args, opts.ExtraArgs)
 
 	c := &Client{
-		pending:             make(map[string]pendingCall),
 		requestHandlers:     make(map[string]ServerRequestHandler),
 		notificationHandler: make(map[string][]ServerNotificationHandler),
 		activeReqCanc:       make(map[string]context.CancelFunc),
@@ -150,24 +140,11 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 }
 
 func (c *Client) Request(ctx context.Context, method string, params any, out any) error {
-	id := IntRPCID(c.nextReqID.Add(1))
+	id := IntRPCID(c.pending.NextID())
 	key := id.Key()
-	ch := make(chan rpcCallResult, 1)
-
-	c.pendingMu.Lock()
-	select {
-	case <-c.proc.Done():
-		c.pendingMu.Unlock()
+	ch, ok := c.pending.Register(key)
+	if !ok {
 		return errors.New("codex app-server process already exited")
-	default:
-		c.pending[key] = pendingCall{method: method, ch: ch}
-	}
-	c.pendingMu.Unlock()
-
-	cleanup := func() {
-		c.pendingMu.Lock()
-		delete(c.pending, key)
-		c.pendingMu.Unlock()
 	}
 
 	if err := c.proc.WriteJSON(ctx, OutgoingRequest{
@@ -176,7 +153,7 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 		Method:  method,
 		Params:  params,
 	}); err != nil {
-		cleanup()
+		c.pending.Remove(key)
 		return fmt.Errorf("%w: %w", errRequestNotSent, err)
 	}
 
@@ -192,10 +169,10 @@ func (c *Client) Request(ctx context.Context, method string, params any, out any
 		}
 		return nil
 	case <-ctx.Done():
-		cleanup()
+		c.pending.Remove(key)
 		return ctx.Err()
 	case <-c.proc.Done():
-		cleanup()
+		c.pending.Remove(key)
 		if exitErr := c.proc.CurrentExitError(); exitErr != nil {
 			return exitErr
 		}
@@ -240,22 +217,11 @@ func (c *Client) handleLine(trimmed []byte) {
 }
 
 func (c *Client) handleResponse(msg *RPCMessage) {
-	key := msg.ID.Key()
-	c.pendingMu.Lock()
-	call, ok := c.pending[key]
-	if ok {
-		delete(c.pending, key)
-	}
-	c.pendingMu.Unlock()
-	if !ok {
+	if msg.Error != nil {
+		c.pending.Resolve(msg.ID.Key(), rpcCallResult{err: msg.Error})
 		return
 	}
-	if msg.Error != nil {
-		call.ch <- rpcCallResult{err: msg.Error}
-	} else {
-		call.ch <- rpcCallResult{result: msg.Result}
-	}
-	close(call.ch)
+	c.pending.Resolve(msg.ID.Key(), rpcCallResult{result: msg.Result})
 }
 
 func (c *Client) handleRequest(msg *RPCMessage) {
@@ -340,19 +306,11 @@ func (c *Client) cancelActiveServerRequest(key string) {
 }
 
 func (c *Client) onFinish(exitErr error) {
-	c.pendingMu.Lock()
-	pending := c.pending
-	c.pending = make(map[string]pendingCall)
-	c.pendingMu.Unlock()
-
 	failErr := exitErr
 	if failErr == nil {
 		failErr = errors.New("codex app-server exited")
 	}
-	for _, call := range pending {
-		call.ch <- rpcCallResult{err: failErr}
-		close(call.ch)
-	}
+	c.pending.FailAll(func(string) rpcCallResult { return rpcCallResult{err: failErr} })
 
 	// Notify onExit before cancelling server-request contexts so pending requests expire cleanly.
 	if c.onExit != nil {
