@@ -5494,3 +5494,94 @@ func TestSingleWorkerRollbackDoesNotDeadlockWithConcurrentTurnStart(t *testing.T
 	h.WaitForRun(t2.Thread.ID, *r2.RunID)
 	check.NoError(t, h.Engine.WaitIdle(ctx), "single-worker rollback and overlapping turn must complete without deadlock")
 }
+
+func TestScenario6_ClearKeepsOldHistoryOutOfProviderSwitches(t *testing.T) {
+	t.Parallel()
+	other := mock.New(mock.WithInstanceID("other"), mock.WithDriver(domain.DriverACP))
+	h := NewScenarioHarness(t, WithAdapters(other), WithDisableCheckpoints(true))
+	parent := h.CreateThread("Parent").Thread.ID
+	h.WaitForRun(parent, *h.Send(parent, "inherited question").RunID)
+	id := forkLatest(h, parent)
+	h.WaitForRun(id, *h.Send(id, "before clear").RunID)
+	switchTo(h, id, other)
+	h.WaitForRun(id, *h.Send(id, "new scope", func(c *domain.MessageDispatchCommand) { c.FreshContext = true }).RunID)
+	switchTo(h, id, h.Mock)
+	h.WaitForRun(id, *h.Send(id, "scheduled report", func(c *domain.MessageDispatchCommand) {
+		c.FreshContext = true
+		c.ScheduledTaskID = domain.NewScheduledTaskID()
+	}).RunID)
+	h.WaitForRun(id, *h.Send(id, "continue").RunID)
+	starts := h.Mock.StartCalls()
+	last := starts[len(starts)-1]
+	if text := contextOf(last); strings.Contains(text, "inherited question") || strings.Contains(text, "before clear") || strings.Contains(text, "scheduled report") || !strings.Contains(text, "new scope") || nativeID(last) == nativeID(starts[1]) {
+		t.Fatalf("switch after clear got conversation %s and context %s", nativeID(last), text)
+	}
+}
+
+func TestScenario4_AsyncAnswersSteerOrStartOneFollowUp(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Questions").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	run := *h.Send(tid, "review").RunID
+	waitForRunningRun(h, tid, run)
+	ask := func(run domain.RunID, question string) domain.RuntimeRequestID {
+		t.Helper()
+		id := domain.NewRuntimeRequestID()
+		err := h.Engine.Runtime.IngestProviderEvent(t.Context(), provider.ProviderEvent{
+			Type: provider.EventRuntimeRequestUpdate, ThreadID: tid, RunID: &run,
+			RuntimeRequest: &domain.RuntimeRequest{
+				ID: id, ThreadID: tid, RunID: &run, NodeID: domain.NewNodeID(),
+				Kind: domain.RequestKindUserInput, Status: domain.RuntimeRequestPending,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "message"},
+				Questions:          []domain.UserInputQuestion{{ID: "0", Question: question}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	respond := func(id domain.RuntimeRequestID, value string) {
+		t.Helper()
+		cmd := domain.RuntimeRequestRespondCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond), RequestID: id, Answers: domain.UserInputAnswers{"0": []string{value}}}
+		if value == "" {
+			cmd.Decision = new(domain.ApprovalCancel)
+			cmd.Answers = nil
+		}
+		for range 2 {
+			if _, err := h.Engine.Dispatch(t.Context(), cmd); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	first, second, third := ask(run, "Format?"), ask(run, "Style?"), ask(run, "Notes?")
+	respond(first, "JSON")
+	h.WaitForRun(tid, run)
+	respond(third, "")
+	respond(second, "Compact")
+	h.WaitFor(tid, "follow-up", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	if calls := h.Mock.SteerCalls(); len(calls) != 1 || !strings.Contains(calls[0].Message.Text, "JSON") {
+		t.Fatalf("steers = %+v", calls)
+	}
+	if calls := h.Mock.StartCalls(); len(calls) != 2 || !strings.Contains(calls[1].Message.Text, "Compact") || !strings.Contains(calls[1].Message.Text, "Style?") {
+		t.Fatalf("turns = %+v", calls)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	isolated := *h.Send(tid, "report", func(c *domain.MessageDispatchCommand) {
+		c.ScheduledTaskID = domain.NewScheduledTaskID()
+		c.FreshContext = true
+	}).RunID
+	waitForRunningRun(h, tid, isolated)
+	pending := ask(isolated, "Report details?")
+	respond(ask(isolated, "Report format?"), "JSON")
+	h.WaitForRun(tid, isolated)
+	if _, err := h.Engine.Dispatch(t.Context(), domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond), RequestID: pending, Answers: domain.UserInputAnswers{"0": "late answer"},
+	}); !errors.Is(err, orchestrator.ErrCommandRejected) {
+		t.Fatalf("late answer to isolated report = %v", err)
+	}
+}

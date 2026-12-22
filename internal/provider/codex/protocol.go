@@ -358,7 +358,14 @@ type McpToolCallError struct {
 	Message string `json:"message"`
 }
 
+type MessageQuestion struct {
+	Title   string   `json:"title"`
+	Options []string `json:"options,omitempty"`
+}
+
 type ThreadItem struct {
+	Delivery          string                      `json:"delivery,omitempty"`
+	Questions         []MessageQuestion           `json:"questions,omitempty"`
 	ID                string                      `json:"id"`
 	Type              string                      `json:"type"`
 	Status            string                      `json:"status,omitempty"`

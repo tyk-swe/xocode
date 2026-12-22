@@ -22,6 +22,7 @@ const (
 )
 
 type LiveEvent struct {
+	SingleEvent     bool
 	ProjectsChanged bool
 	Sequence        int64
 	ThreadID        domain.ThreadID
@@ -287,9 +288,10 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 	for i, se := range stored {
 		id := se.Event.ThreadID
 		live := LiveEvent{
-			Sequence: se.Sequence,
-			ThreadID: id,
-			Event:    se,
+			SingleEvent: len(stored) == 1,
+			Sequence:    se.Sequence,
+			ThreadID:    id,
+			Event:       se,
 		}
 		sendLive(s.byThread[id], live, last[id] == i, projByThread)
 		sendLive(s.global, live, last[id] == i, projByThread)

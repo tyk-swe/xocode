@@ -22,7 +22,7 @@ The server must be running when a schedule fires. Webhook schedules are unavaila
 
 ## Bound and unbound tasks
 
-A new task with `--thread` continues that thread unless you set `--bind=false`. Unbound tasks use worktrees in Git projects. `--fresh-session` starts with fresh provider context.
+A new task with `--thread` continues that thread unless you set `--bind=false`. Unbound tasks use worktrees in Git projects. `--fresh-session` starts a separate conversation. Its report stays visible in the thread. Unanswered asynchronous questions from that session close when it finishes. Your next ordinary message returns to the conversation you were having before the report.
 
 ## Permission ceilings
 

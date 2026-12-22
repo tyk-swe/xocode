@@ -196,12 +196,16 @@ func buildHandoff(
 		}
 	}
 
-	visibleRuns := visibleRunsThrough(proj.Runs, throughRunID)
-	entries, fromPTIDs, carried := collectHistory(proj, visibleRuns, includeInherited)
+	visibleRuns, cleared := visibleRunsThrough(proj.Runs, throughRunID)
+	thread := proj.Thread
+	if cleared {
+		thread.Title = ""
+	}
+	entries, fromPTIDs, carried := collectHistory(proj, visibleRuns, includeInherited, cleared)
 	coveredFrom, coveredTo := ordinalBounds(entries)
 	inherited := collectInheritedTruncation(carried)
 
-	header := buildHandoffHeader(title, proj.Thread, coveredFrom, coveredTo)
+	header := buildHandoffHeader(title, thread, coveredFrom, coveredTo)
 	kept, newlyOmitted, marker := fitEntriesToBudget(entries, max(0, maxChars-len(header)-1), inherited.refs, inherited.truncated)
 
 	allOmittedIDs, allOmittedRefs, totalOmitted := mergeOmittedMetadata(inherited, newlyOmitted)
@@ -228,7 +232,7 @@ func buildHandoff(
 		Strategy:              strategy,
 		Status:                domain.ContextHandoffReady,
 		SummaryText:           renderHandoffSummary(header, marker, kept, maxChars),
-		Attachments:           carriedAttachments(proj, visibleRuns, carried, kept, len(newlyOmitted) > 0),
+		Attachments:           carriedAttachments(proj, visibleRuns, carried, kept, len(newlyOmitted) > 0, cleared),
 		History: &domain.ContextHandoffHistory{
 			Messages:        histMessages,
 			Coverage:        coverage,
@@ -241,7 +245,7 @@ func buildHandoff(
 	}
 }
 
-func visibleRunsThrough(runs []domain.Run, throughRunID *domain.RunID) map[domain.RunID]domain.Run {
+func visibleRunsThrough(runs []domain.Run, throughRunID *domain.RunID) (map[domain.RunID]domain.Run, bool) {
 	maxOrdinal := -1
 	if throughRunID != nil && *throughRunID != "" {
 		found := false
@@ -253,23 +257,29 @@ func visibleRunsThrough(runs []domain.Run, throughRunID *domain.RunID) map[domai
 			}
 		}
 		if !found {
-			return map[domain.RunID]domain.Run{}
+			return map[domain.RunID]domain.Run{}, false
+		}
+	}
+	boundary := 0
+	for _, r := range runs {
+		if r.Started() && r.FreshContext && !r.IsScheduledSession() && r.ProviderThreadID != nil && (maxOrdinal < 0 || r.Ordinal <= maxOrdinal) {
+			boundary = max(boundary, r.Ordinal)
 		}
 	}
 	visible := make(map[domain.RunID]domain.Run, len(runs))
 	for _, r := range runs {
-		if r.Hidden() || r.Status == domain.RunStatusQueued || maxOrdinal >= 0 && r.Ordinal > maxOrdinal {
+		if !r.Started() || r.IsScheduledSession() || r.Ordinal < boundary || maxOrdinal >= 0 && r.Ordinal > maxOrdinal {
 			continue
 		}
 		visible[r.ID] = r
 	}
-	return visible
+	return visible, boundary > 0
 }
 
 func collectHistory(
 	proj *domain.ThreadProjection,
 	visibleRuns map[domain.RunID]domain.Run,
-	includeInherited bool,
+	includeInherited, cleared bool,
 ) ([]historyEntry, []domain.ProviderThreadID, []domain.ContextHandoff) {
 	fromPTSeen := make(map[domain.ProviderThreadID]struct{})
 	var fromPTIDs []domain.ProviderThreadID
@@ -286,7 +296,7 @@ func collectHistory(
 
 	resolveRun := func(runID *domain.RunID) (domain.Run, bool, bool) {
 		if runID == nil || *runID == "" {
-			return domain.Run{}, false, true
+			return domain.Run{}, false, !cleared
 		}
 		r, ok := visibleRuns[*runID]
 		if !ok {
@@ -296,7 +306,7 @@ func collectHistory(
 		return r, true, true
 	}
 
-	carried, merged, pendingMerged := indexTransferHandoffs(proj, includeInherited)
+	carried, merged, pendingMerged := indexTransferHandoffs(proj, includeInherited && !cleared)
 	entries := historyEntries(carried)
 	seenMessageIDs := make(map[domain.MessageID]struct{})
 
@@ -804,7 +814,7 @@ func carriedAttachments(
 	visibleRuns map[domain.RunID]domain.Run,
 	inherited []domain.ContextHandoff,
 	kept []historyEntry,
-	hasOmitted bool,
+	hasOmitted, cleared bool,
 ) []domain.ChatAttachment {
 	keptHandoffs := make(map[domain.ContextHandoffID]struct{})
 	keptRuns := make(map[domain.RunID]struct{})
@@ -860,6 +870,8 @@ func carriedAttachments(
 					continue
 				}
 			}
+		} else if cleared {
+			continue
 		} else if hasOmitted {
 			if _, msgKept := keptMessages[message.ID]; !msgKept {
 				continue

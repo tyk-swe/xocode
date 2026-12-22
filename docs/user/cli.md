@@ -84,6 +84,8 @@ xocode thread queue move <thread-id> <run-id> [--before <run-id>]
 xocode thread queue cancel <thread-id> <run-id>
 ```
 
+When `thread start`, `thread send` or `thread retry` waits with `--json` and work blocks on an approval or question, the command exits with status 2 and prints `status` set to `needs_input`. Use `request.threadId` and `request.id` to respond, including when a child thread needs input. The server keeps the work alive. Without `--json`, the command prints instructions and keeps waiting.
+
 A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates. Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
 
 ## Checkpoints

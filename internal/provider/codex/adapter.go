@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1349,6 +1350,9 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 			st.settled = true
 			s.mu.Unlock()
 			s.coalescer.Complete(turn.providerTurnID.String(), item.ID, "text", item.Text, false)
+			if item.Delivery == "async" && len(item.Questions) > 0 {
+				s.emitQuestions(turn, item)
+			}
 		}
 
 	case "reasoning":
@@ -1901,6 +1905,32 @@ func (s *Session) onLegacyApplyPatchApprovalRequest(ctx context.Context, _ RPCID
 		return nil, err
 	}
 	return ApprovalDecisionResponse{Decision: legacyReviewDecision(decision)}, nil
+}
+
+func (s *Session) emitQuestions(turn *activeTurnState, item ThreadItem) {
+	questions := make([]domain.UserInputQuestion, len(item.Questions))
+	for i, q := range item.Questions {
+		options := make([]domain.UserInputQuestionOption, len(q.Options))
+		for j, label := range q.Options {
+			options[j] = domain.UserInputQuestionOption{Label: label}
+		}
+		questions[i] = domain.UserInputQuestion{ID: strconv.Itoa(i), Header: "Question", Question: q.Title, Options: options, AllowCustomAnswer: true, Required: true}
+	}
+	ev := turn.scope.Event(provider.EventRuntimeRequestUpdate)
+	ev.RuntimeRequest = &domain.RuntimeRequest{
+		ID:                 domain.NewRuntimeRequestID(),
+		ThreadID:           ev.ThreadID,
+		RunID:              ev.RunID,
+		NodeID:             domain.NewNodeID(),
+		ProviderTurnID:     ev.ProviderTurnID,
+		NativeRequestRef:   turn.scope.StrongRef(item.ID),
+		Kind:               domain.RequestKindUserInput,
+		Status:             domain.RuntimeRequestPending,
+		Questions:          questions,
+		ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "message"},
+		CreatedAt:          time.Now().UTC(),
+	}
+	s.emit(ev)
 }
 
 func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.RawMessage) (any, error) {

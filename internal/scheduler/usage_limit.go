@@ -53,14 +53,31 @@ func (s *Scheduler) resumeUsageLimitedRuns(ctx context.Context, now time.Time) {
 			MessageID:         domain.MessageID("msg_usage_limit_" + string(run.ID)),
 			Text:              usageLimitContinuationPrompt,
 			ModelSelection:    &run.ModelSelection,
-			PermissionCeiling: run.PermissionCeiling,
+			PermissionCeiling: retryCeiling(proj, run),
 			OutputSchema:      run.OutputSchema,
 			DispatchMode:      domain.DispatchMode{Type: domain.DispatchStartImmediately},
 			CreatedBy:         domain.ActorAgent,
 			CreationSource:    domain.CreationSourceSystem,
-			ResumesUsageLimit: true,
+			UsageLimitRetryOf: run.ID,
 		})
 	}
+}
+
+func retryCeiling(proj domain.ThreadProjection, run domain.Run) *domain.PermissionCeiling {
+	for _, attempt := range slices.Backward(proj.Attempts) {
+		if attempt.RunID != run.ID || attempt.StartedModes == nil {
+			continue
+		}
+		modes := *attempt.StartedModes
+		if limit := run.PermissionCeiling; limit != nil {
+			modes.RuntimeMode = domain.StricterRuntimeMode(modes.RuntimeMode, limit.RuntimeMode)
+			if limit.InteractionMode == domain.InteractionModePlan {
+				modes.InteractionMode = domain.InteractionModePlan
+			}
+		}
+		return new(domain.PermissionCeiling(modes))
+	}
+	return run.PermissionCeiling
 }
 
 func usageLimitRetryDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
@@ -69,25 +86,8 @@ func usageLimitRetryDue(proj domain.ThreadProjection, now time.Time) (domain.Run
 		hasPendingRuntimeRequest(proj) {
 		return domain.Run{}, false
 	}
-	run, ok := proj.LatestStartedRun()
-	if !ok || run.Status != domain.RunStatusFailed || run.CompletedAt == nil || proj.CompactsContext(run) {
-		return domain.Run{}, false
-	}
-	failure, ok := runFailure(proj, run.ID)
-	if !ok || failure.Class != domain.FailureClassUsageLimit || failure.ResetAt == nil {
-		return domain.Run{}, false
-	}
-	resetAt := *failure.ResetAt
-	return run, resetAt.After(*run.CompletedAt) && !resetAt.After(now) && now.Sub(resetAt) <= usageLimitMaxOverdue
-}
-
-func runFailure(proj domain.ThreadProjection, runID domain.RunID) (domain.ProviderFailure, bool) {
-	for _, item := range slices.Backward(proj.TurnItems) {
-		if item.Type == domain.TurnItemError && item.RunID != nil && *item.RunID == runID && item.Failure != nil {
-			return *item.Failure, true
-		}
-	}
-	return domain.ProviderFailure{}, false
+	run, resetAt, ok := proj.UsageLimitRetry()
+	return run, ok && !resetAt.After(now) && now.Sub(resetAt) <= usageLimitMaxOverdue
 }
 
 func hasPendingRuntimeRequest(proj domain.ThreadProjection) bool {

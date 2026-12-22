@@ -24,7 +24,12 @@ const (
 )
 
 func pendingRequest(projection *domain.ThreadProjection) (domain.RuntimeRequest, bool) {
-	i := slices.IndexFunc(projection.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.Status == domain.RuntimeRequestPending })
+	i := slices.IndexFunc(projection.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+		return r.Status == domain.RuntimeRequestPending && !r.AnswerByMessage()
+	})
+	if i < 0 {
+		i = slices.IndexFunc(projection.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.Status == domain.RuntimeRequestPending })
+	}
 	if i < 0 {
 		return domain.RuntimeRequest{}, false
 	}
@@ -84,6 +89,9 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 			if shown, ok := m.prompt.(dock.Question); ok && shown.Key() == key {
 				return shown.Refresh(request), nil
 			}
+			if saved, ok := m.questionDrafts[request.ID]; ok {
+				return saved.Refresh(request), nil
+			}
 			return dock.NewQuestion(m.palette, request)
 		}
 		if request.Kind == domain.RequestKindSecret {
@@ -118,6 +126,13 @@ func (m Model) syncPrompt() (Model, tea.Cmd) {
 	}
 	next, cmd := m.currentPrompt()
 	appeared := next != nil && (!hadPrompt || prevKey != next.Key())
+	if q, ok := m.prompt.(dock.Question); ok && (next == nil || appeared) {
+		m = m.saveQuestion(q)
+	}
+	if q, ok := next.(dock.Question); ok && appeared && len(m.questionDrafts) > 0 {
+		m.questionDrafts = maps.Clone(m.questionDrafts)
+		delete(m.questionDrafts, domain.RuntimeRequestID(q.Key()))
+	}
 	m.prompt = next
 	if appeared {
 		m.promptShownAt = m.now()
@@ -277,8 +292,37 @@ type restore struct {
 	editingAttachmentIDs []string
 }
 
-func (m Model) withThreadDraft(threadID domain.ThreadID, draft composer.Draft) Model {
-	next := make(map[domain.ThreadID]composer.Draft, len(m.threadDrafts)+1)
+func (m Model) saveQuestion(q dock.Question) Model {
+	id := domain.RuntimeRequestID(q.Key())
+	if m.activeProj == nil || !slices.ContainsFunc(m.activeProj.RuntimeRequests, func(req domain.RuntimeRequest) bool {
+		return req.ID == id && req.Status == domain.RuntimeRequestPending
+	}) {
+		return m
+	}
+	drafts := map[domain.RuntimeRequestID]dock.Question{id: q}
+	maps.Copy(drafts, m.questionDrafts)
+	m.questionDrafts = drafts
+	return m
+}
+
+func (m Model) leaveThread() Model {
+	if m.activeThreadID == "" {
+		return m.withComposer(m.composer.StashDraft())
+	}
+	saved := restore{draft: m.composer.Draft(), freshContext: m.freshContext, editingRun: m.editingQueuedRunID, editingAttachmentIDs: m.editingAttachmentIDs}
+	if q, ok := m.prompt.(dock.Question); ok {
+		m = m.saveQuestion(q)
+	}
+	if !saved.draft.Empty() || saved.freshContext || saved.editingRun != "" {
+		m = m.withThreadDraft(m.activeThreadID, saved)
+	}
+	m.prompt = nil
+	m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
+	return m.withComposer(m.composer.Reset())
+}
+
+func (m Model) withThreadDraft(threadID domain.ThreadID, draft restore) Model {
+	next := make(map[domain.ThreadID]restore, len(m.threadDrafts)+1)
 	for k, v := range m.threadDrafts {
 		next[k] = v
 	}
@@ -291,7 +335,7 @@ func (m Model) withoutThreadDraft(threadID domain.ThreadID) Model {
 	if _, ok := m.threadDrafts[threadID]; !ok {
 		return m
 	}
-	next := make(map[domain.ThreadID]composer.Draft, len(m.threadDrafts))
+	next := make(map[domain.ThreadID]restore, len(m.threadDrafts))
 	for k, v := range m.threadDrafts {
 		if k != threadID {
 			next[k] = v
@@ -329,7 +373,7 @@ func (m Model) recover(lost restore) Model {
 	if lost.hasOrigin && lost.origin != m.origin() {
 		if lost.origin.thread != "" && lost.editingRun == "" {
 			if _, exists := m.threadDrafts[lost.origin.thread]; !exists {
-				m = m.withThreadDraft(lost.origin.thread, lost.draft)
+				m = m.withThreadDraft(lost.origin.thread, lost)
 			}
 		}
 		return m

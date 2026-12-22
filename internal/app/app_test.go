@@ -2107,8 +2107,8 @@ func TestAppRollbackCheckpointRequiresForceInMainCheckout(t *testing.T) {
 	check.NoError(t, err, "wait for ready checkpoints")
 	cp0 := proj.Checkpoints[0]
 
-	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, false); !errors.Is(err, checkpoint.ErrSharedWorkspace) {
-		t.Fatalf("unforced main-checkout rollback = %v, want ErrSharedWorkspace", err)
+	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, false); !errors.Is(err, checkpoint.ErrSharedWorkspace) || !strings.Contains(err.Error(), "--no-files") || strings.Contains(err.Error(), "another thread") {
+		t.Fatalf("a lone main checkout should explain conversation-only rewind, got %v", err)
 	}
 	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, true); err != nil {
 		t.Fatalf("forced main-checkout rollback failed: %v", err)

@@ -36,7 +36,7 @@ func (s *rootState) watchRequests(
 	out io.Writer,
 	relevant func(domain.ThreadShell) bool,
 ) (stop func()) {
-	return s.watchActivity(ctx, a, out, relevant, "", nil, false)
+	return s.watchActivity(ctx, a, out, relevant, "", nil, false, nil)
 }
 
 func (s *rootState) watchActivity(
@@ -47,6 +47,7 @@ func (s *rootState) watchActivity(
 	progressThread domain.ThreadID,
 	initialSeen map[domain.TurnItemID]domain.TurnItemStatus,
 	showProgress bool,
+	onInput context.CancelCauseFunc,
 ) (stop func()) {
 	invocation := s.invocation()
 	watchCtx, cancel := context.WithCancel(ctx)
@@ -85,6 +86,10 @@ func (s *rootState) watchActivity(
 		}
 		pollOnce := func() {
 			for _, request := range pendingRequests(watchCtx, a, relevant) {
+				if onInput != nil && !request.AnswerByMessage() {
+					onInput(&InputRequiredError{Request: request})
+					return
+				}
 				if !announced[request.ID] {
 					announced[request.ID] = true
 					fmt.Fprint(out, describeRequest(invocation, request))
@@ -273,7 +278,11 @@ func describeRequest(invocation string, request domain.RuntimeRequest) string {
 	case len(request.Questions) > 0:
 		wanted = "an answer"
 	}
-	fmt.Fprintf(&b, "Waiting for %s on thread %s (request %s)\n", wanted, request.ThreadID, request.ID)
+	if request.AnswerByMessage() {
+		fmt.Fprintf(&b, "Question on thread %s (request %s)\n", request.ThreadID, request.ID)
+	} else {
+		fmt.Fprintf(&b, "Waiting for %s on thread %s (request %s)\n", wanted, request.ThreadID, request.ID)
+	}
 	if request.SecretRequest != nil {
 		spec := request.SecretRequest
 		for _, detail := range []string{spec.Label, spec.Reason, spec.URL} {

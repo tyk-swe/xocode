@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -31,6 +32,9 @@ func main() {
 		cli.WithTUIRunner(runTUI),
 		cli.WithInteractiveCheck(cli.IsInteractiveTTY),
 	); err != nil {
+		if _, ok := errors.AsType[*cli.InputRequiredError](err); ok {
+			os.Exit(2)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}

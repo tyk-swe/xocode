@@ -42,11 +42,15 @@ type runtimePolicyUpdate struct {
 func (e *Runtime) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
 	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 
-		return e.policy.DecideRuntimeRequestRespond(change, cmd)
+		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return err
+		}
+		return e.policy.DecideRuntimeRequestRespond(change, cmd, adapter.Capabilities())
 	})
 }
 
-func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd domain.RuntimeRequestRespondCommand) error {
+func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd domain.RuntimeRequestRespondCommand, caps domain.ProviderCapabilities) error {
 	target := findByID(change.proj.RuntimeRequests, cmd.RequestID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
 	if target == nil {
 		return fmt.Errorf("%w: %s", ErrRuntimeRequestNotFound, cmd.RequestID)
@@ -58,6 +62,9 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	isSecret := target.Kind == domain.RequestKindSecret
 	updated := *target
 	updated.Status = domain.RuntimeRequestResolved
+	if target.AnswerByMessage() && cmd.Decision != nil && (*cmd.Decision == domain.ApprovalCancel || *cmd.Decision == domain.ApprovalDecline) {
+		updated.Status = domain.RuntimeRequestCancelled
+	}
 	updated.Decision = cmd.Decision
 	updated.Feedback = cmd.Feedback
 	if !isSecret {
@@ -73,6 +80,9 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	}); i >= 0 {
 		updItem := change.proj.TurnItems[i]
 		updItem.Status = domain.TurnItemStatusCompleted
+		if updated.Status == domain.RuntimeRequestCancelled {
+			updItem.Status = domain.TurnItemStatusCancelled
+		}
 		if !isSecret {
 			updItem.Answers = cmd.Answers
 		}
@@ -88,6 +98,12 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		return nil
 	}
 
+	if updated.AnswerByMessage() {
+		if updated.Status == domain.RuntimeRequestCancelled {
+			return nil
+		}
+		return p.sendQuestionAnswers(change, cmd, updated, caps)
+	}
 	reqID := cmd.RequestID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 		Type:      domain.EffectRuntimeRequestRespond,
@@ -96,6 +112,39 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		Feedback:  cmd.Feedback,
 		Answers:   cmd.Answers,
 	})
+	return nil
+}
+
+func (p CommandPolicy) sendQuestionAnswers(change *threadChange, cmd domain.RuntimeRequestRespondCommand, request domain.RuntimeRequest, caps domain.ProviderCapabilities) error {
+	var text strings.Builder
+	for _, question := range request.Questions {
+		answers := provider.AnswerStrings(cmd.Answers[question.ID])
+		if len(answers) != 1 || strings.TrimSpace(answers[0]) == "" {
+			return fmt.Errorf("%w: provide an answer for question %s", ErrCommandRejected, question.ID)
+		}
+		fmt.Fprintf(&text, "Question: %q\nAnswer: %s\n", question.Question, answers[0])
+	}
+	message := domain.MessageDispatchCommand{
+		BaseCommand:       domain.BaseCommand{ThreadID: cmd.ThreadID, CommandID: change.cmdID, Type: domain.CmdMessageDispatch},
+		Text:              strings.TrimSpace(text.String()),
+		SenderThreadID:    cmd.SenderThreadID,
+		PermissionCeiling: cmd.PermissionCeiling,
+	}
+	if cmd.SenderThreadID != nil {
+		message.CreatedBy = domain.ActorAgent
+	}
+	if active := p.ActiveRun(change.proj); active != nil && request.RunID != nil && active.ID == *request.RunID && caps.Turns.SupportsActiveSteering {
+		message.DispatchMode.Type = domain.DispatchSteerActive
+	}
+	result, err := p.DecideMessageDispatch(change, message, caps)
+	if err != nil {
+		return err
+	}
+	if request.RunID != nil && result.DispatchMode.Type != domain.DispatchSteerActive {
+		if run := findRun(change.proj, *request.RunID); run != nil && run.IsScheduledSession() {
+			return fmt.Errorf("%w: the scheduled session can no longer receive this answer", ErrCommandRejected)
+		}
+	}
 	return nil
 }
 

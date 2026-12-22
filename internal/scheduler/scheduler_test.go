@@ -1461,3 +1461,58 @@ func TestIntervalScheduleAnchorsToPreviousSlotAndMetadataEditPreservesCadence(t 
 		t.Fatalf("explicitly enabling a rescheduled one-time task must succeed with NextRunAt=%v, got %+v", futureRunAt, step2)
 	}
 }
+
+func TestStopCancelsUsageLimitRetryAcrossRestart(t *testing.T) {
+	t.Parallel()
+	reset := time.Now().UTC().Add(time.Hour)
+	h, id := usageLimitedThread(t, mock.TurnScript{FailWith: usageLimitFailure(reset)})
+	if _, err := h.Engine.Dispatch(t.Context(), domain.ThreadStopCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadStop)}); err != nil {
+		t.Fatal(err)
+	}
+	h.Restart()
+	schedulerAt(h, reset.Add(time.Second), WithUsageLimitRetry(true)).tick(t.Context())
+	if runs := runCount(t, h, id); runs != 1 {
+		t.Fatalf("Stop left a retry armed, got %d runs", runs)
+	}
+}
+
+func TestUsageLimitRetryDoesNotInheritBroaderPermissions(t *testing.T) {
+	t.Parallel()
+	reset := time.Now().UTC().Add(time.Hour)
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	id := h.CreateThread("Review").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: usageLimitFailure(reset)})
+	h.WaitForRun(id, *h.Send(id, "review").RunID)
+	grantFullAccess(t, h, id)
+	schedulerAt(h, reset.Add(time.Second), WithUsageLimitRetry(true)).tick(t.Context())
+	if runs := runCount(t, h, id); runs != 1 {
+		t.Fatalf("retry with elevated permissions, got %d runs", runs)
+	}
+}
+
+func TestFreshSchedulePreservesManualConversation(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	thread := h.CreateThread("Review").Thread
+	h.WaitForRun(thread.ID, *h.Send(thread.ID, "manual").RunID)
+	s := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	task := dueBoundTask(t, h, s, thread)
+	task.FreshSession = true
+	if err := h.Store.ScheduledTasks().Upsert(t.Context(), task); err != nil {
+		t.Fatal(err)
+	}
+	s.tick(t.Context())
+	h.WaitFor(thread.ID, "finished report", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	h.WaitForRun(thread.ID, *h.Send(thread.ID, "resume").RunID)
+	calls := h.Mock.StartCalls()
+	if len(calls) != 3 || calls[0].ProviderThread.ID == calls[1].ProviderThread.ID || calls[0].ProviderThread.ID != calls[2].ProviderThread.ID || len(calls[1].AppContext) > 0 {
+		t.Fatalf("expected isolated report between manual turns, got %+v", calls)
+	}
+	h.Restart()
+	h.WaitForRun(thread.ID, *h.Send(thread.ID, "resume after restart").RunID)
+	if h.Mock.StartCalls()[0].ProviderThread.ID != calls[0].ProviderThread.ID {
+		t.Fatal("lost original conversation on restart")
+	}
+}

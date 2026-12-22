@@ -1911,3 +1911,20 @@ func BenchmarkSearchLongHistory(b *testing.B) {
 		}
 	}
 }
+
+func TestWorktreeLaunchRejectsAPlainProjectBeforeAcceptingWork(t *testing.T) {
+	t.Parallel()
+	env := newOrchestratorTestEnv(t, false)
+	_, err := env.engine.Threads.CreateThread(t.Context(), CreateThreadInput{
+		ProjectID: env.project.ID, ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID()},
+		CreateWorktree: true, InitialMessage: &domain.InitialMessageInput{Text: "review both projects"},
+	})
+	if !errors.Is(err, ErrCommandRejected) || !strings.Contains(err.Error(), "Git repository") {
+		t.Fatalf("worktree launch = %v", err)
+	}
+	threads, err := env.engine.Threads.ListThreadShells(t.Context(), store.ThreadListFilter{})
+	check.NoError(t, err, "list threads")
+	if len(threads) != 0 {
+		t.Fatalf("invalid launch left %d threads", len(threads))
+	}
+}

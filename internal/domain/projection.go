@@ -270,6 +270,24 @@ func (p ThreadProjection) LatestStartedRun() (Run, bool) {
 	return latest, found
 }
 
+func (p ThreadProjection) UsageLimitRetry() (Run, time.Time, bool) {
+	run, ok := p.LatestStartedRun()
+	if !ok || run.Status != RunStatusFailed || run.UsageLimitRetryCancelled || run.CompletedAt == nil || run.IsScheduledSession() || p.CompactsContext(run) {
+		return Run{}, time.Time{}, false
+	}
+	for _, item := range slices.Backward(p.TurnItems) {
+		if item.Type != TurnItemError || item.RunID == nil || *item.RunID != run.ID || item.Failure == nil {
+			continue
+		}
+		failure := item.Failure
+		if failure.Class != FailureClassUsageLimit || failure.ResetAt == nil || !failure.ResetAt.After(*run.CompletedAt) {
+			break
+		}
+		return run, *failure.ResetAt, true
+	}
+	return Run{}, time.Time{}, false
+}
+
 func (p ThreadProjection) PreparationToRetry() (Run, bool) {
 	run, started := p.LatestStartedRun()
 	retriable := started && run.WorkspacePreparation != nil &&

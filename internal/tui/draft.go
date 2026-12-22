@@ -95,12 +95,13 @@ func (m *Model) enterDraftMode() tea.Cmd {
 		*m = m.finishFeedback()
 	}
 	preservedProjectID := m.activeProjectID()
+	*m = m.leaveThread()
 	m.resetThreadViewState()
 	m.toastText, m.editingQueuedRunID = "", ""
 	m.draftMode, m.activeThreadID, m.activeProj = true, "", nil
 	m.diff, m.commits = nil, nil
 	m.timeline = m.timeline.Clear()
-	m.composer = m.composer.StashDraft().SeedHistory(nil)
+	m.composer = m.composer.SeedHistory(nil)
 	m.drafts++
 	m.resetDraftStateForProject(preservedProjectID)
 	scan := m.syncWorkspaceRoot()

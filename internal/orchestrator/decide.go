@@ -391,11 +391,12 @@ func (p CommandPolicy) startQueuedRun(b *threadChange, queued domain.Run) error 
 	started.RootNodeID = &rootNodeID
 	started.ActiveAttemptID = &attemptID
 	started.StartedAt = &now
-	started.ProviderThreadID = next.Thread.ActiveProviderThreadID
-
 	var ptID domain.ProviderThreadID
-	if next.Thread.ActiveProviderThreadID != nil {
-		ptID = *next.Thread.ActiveProviderThreadID
+	if !started.FreshContext && !started.IsContinuation() {
+		started.ProviderThreadID = next.Thread.ActiveProviderThreadID
+	}
+	if started.ProviderThreadID != nil {
+		ptID = *started.ProviderThreadID
 	}
 	runID := started.ID
 	if err := b.emitAt("run.started", domain.EventRunUpdated, started, &runID, &rootNodeID); err != nil {

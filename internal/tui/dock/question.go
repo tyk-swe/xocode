@@ -15,9 +15,8 @@ import (
 )
 
 const (
-	answerCharLimit = 1000
-	customLabel     = "Type your own answer"
-	submitTarget    = -1
+	customLabel  = "Type your own answer"
+	submitTarget = -1
 )
 
 type answer struct {
@@ -39,7 +38,7 @@ type Question struct {
 
 func NewQuestion(palette ui.Palette, request domain.RuntimeRequest) (Question, tea.Cmd) {
 	input := ui.NewInput(palette, customLabel)
-	input.CharLimit = answerCharLimit
+	input.CharLimit = 0
 	answers := make([]answer, len(request.Questions))
 	for i, q := range request.Questions {
 		match := slices.IndexFunc(q.Options, func(o domain.UserInputQuestionOption) bool {

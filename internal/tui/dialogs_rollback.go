@@ -82,7 +82,13 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 		}
 	}
 	return m.openList(title, dialog.Medium, listSource{
-		note: func(Model) string { return rollbackNote(target, len(discarded), draft.Value()) },
+		note: func(m Model) string {
+			note := rollbackNote(target, len(discarded), draft.Value())
+			if m.activeProj != nil && !m.activeProj.Thread.IsIsolatedWorktree() && !m.hasSharedWorkspaceConflict() {
+				return note + "\nRestoring files requires an isolated worktree."
+			}
+			return note
+		},
 		items: func(m Model) []dialog.Item[intent] {
 			isolated := false
 			if shell := m.activeShell(); shell != nil {
@@ -95,7 +101,7 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 			case m.hasSharedWorkspaceConflict():
 				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Hint: "shared checkout", Intent: confirmShared()}
 			default:
-				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Hint: "local checkout", Intent: apply(true, false)}
+				return []dialog.Item[intent]{{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)}}
 			}
 			return []dialog.Item[intent]{
 				{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)},

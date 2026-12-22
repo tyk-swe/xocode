@@ -93,7 +93,8 @@ type Model struct {
 	freshContext         bool
 	editingQueuedRunID   domain.RunID
 	editingAttachmentIDs []string
-	threadDrafts         map[domain.ThreadID]composer.Draft
+	threadDrafts         map[domain.ThreadID]restore
+	questionDrafts       map[domain.RuntimeRequestID]dock.Question
 	undo                 *threadUndo
 	unread               map[domain.ThreadID]bool
 	showArchived         bool
@@ -342,6 +343,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
 			return m, toastCmd
 		}
+		m = m.leaveThread()
 		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
@@ -581,6 +583,14 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint
 		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
 		m.composer = m.composer.SeedHistory(extractUserPrompts(&pCopy))
+		if saved, ok := m.threadDrafts[proj.Thread.ID]; ok {
+			m = m.withoutThreadDraft(proj.Thread.ID)
+			if m.composer.Empty() {
+				m = m.withComposer(m.composer.Restore(saved.draft))
+				m.freshContext = saved.freshContext
+				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
+			}
+		}
 	}
 	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert}
 	m.recalculateLayout()
@@ -606,6 +616,12 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint
 func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 	switch ev.Type {
 	case EventThreadUpdated:
+		if ev.Metadata != nil && m.activeProj != nil && ev.Metadata.ID == m.activeThreadID {
+			current := *m.activeProj
+			current.Thread = *ev.Metadata
+			current.UpdatedAt = ev.Metadata.UpdatedAt
+			return m.applyThreadProjection(current, m.nextRevision())
+		}
 		if ev.Projection != nil {
 			if ev.Projection.Thread.ID == m.activeThreadID {
 				return m.applyThreadProjection(*ev.Projection, m.nextRevision())
@@ -837,16 +853,12 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	}
 	m.jump = ""
 	if id != m.activeThreadID {
+		m = m.leaveThread()
 		m.activeProj, m.diff, m.commits = nil, nil, nil
 		m.timeline = m.timeline.Clear()
 		m.resetThreadViewState()
-		m.composer = m.composer.StashDraft()
 	}
 	m.draftMode, m.activeThreadID = false, id
-	if saved, ok := m.threadDrafts[id]; ok && m.composer.Empty() {
-		m = m.withoutThreadDraft(id)
-		m = m.withComposer(m.composer.Restore(saved))
-	}
 	m.recalculateLayout()
 	m.markSeen(id)
 	scan := m.syncWorkspaceRoot()

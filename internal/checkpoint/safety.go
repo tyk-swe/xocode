@@ -128,7 +128,7 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 		return RestoreIsolationResult{
 			Violation:        ViolationNoWorktree,
 			UsesMainWorktree: true,
-			Message:          SharedWorkspaceRestoreMessage,
+			Message:          "Restoring files requires an isolated worktree. Use --no-files to rewind only the conversation.",
 		}, nil
 	}
 

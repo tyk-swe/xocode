@@ -53,6 +53,12 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 		if req.Status != domain.RuntimeRequestPending || outlives || !s.covers(req.RunID) {
 			continue
 		}
+		if s.status == domain.RunStatusCompleted && req.AnswerByMessage() && req.RunID != nil {
+			if run := findRun(proj, *req.RunID); run != nil && !run.IsScheduledSession() {
+				untouched[req.NodeID] = true
+				continue
+			}
+		}
 		if err := cancelRequest(change, req, s.reason); err != nil {
 			return settled, err
 		}
@@ -123,6 +129,9 @@ func settleWork(change *threadChange, s workSettlement) (settledWork, error) {
 		queued := item.Type == domain.TurnItemUserMessage && item.InputIntent == domain.InputIntentQueuedTurn
 		delegated := item.SubagentID != nil && untouched[*item.SubagentID]
 		delivering := s.next != nil && item.MessageID != nil && *item.MessageID == s.next.message
+		if item.RequestID != nil && item.NodeID != nil && untouched[*item.NodeID] {
+			continue
+		}
 		if (!open && !item.Streaming) || queued || delegated || delivering || !s.covers(item.RunID) {
 			continue
 		}

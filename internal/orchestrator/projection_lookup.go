@@ -24,12 +24,12 @@ func findCheckpoint(proj *domain.ThreadProjection, cpID domain.CheckpointID) *do
 
 func activeProviderThread(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID) *domain.ProviderThread {
 	if proj.Thread.ActiveProviderThreadID != nil {
-		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && pt.ProviderInstanceID == instanceID && !isRetired(*pt) {
+		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && pt.ProviderInstanceID == instanceID && !pt.ScheduledSession && !isRetired(*pt) {
 			return pt
 		}
 	}
 	for _, pt := range slices.Backward(proj.ProviderThreads) {
-		if pt.ProviderInstanceID != instanceID {
+		if pt.ProviderInstanceID != instanceID || pt.ScheduledSession {
 			continue
 		}
 		if isRetired(pt) {

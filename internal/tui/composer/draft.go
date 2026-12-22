@@ -241,6 +241,9 @@ func cleanPaste(content string) string {
 }
 
 func pasteLabel(content string, taken []paste) string {
+	if len(content) >= 32<<10 {
+		return uniqueLabel(fmt.Sprintf("[Inline paste, %d bytes", len(content)), taken)
+	}
 	lines := strings.Count(content, "\n") + 1
 	noun := "lines"
 	if lines == 1 {

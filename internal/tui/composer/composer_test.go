@@ -407,3 +407,12 @@ func TestGitFilesRespectsGitignoreAndAttachFile(t *testing.T) {
 		t.Fatal("expected error for missing file")
 	}
 }
+
+func TestLargeSingleLinePasteShowsInlineSizeAndSendsAllText(t *testing.T) {
+	t.Parallel()
+	text := strings.Repeat("z", 32768)
+	draft := paste(newModel(), text).Draft()
+	if !strings.Contains(draft.Value(), "Inline") || !strings.Contains(draft.Value(), "32768") || draft.Text() != text || len(draft.Files()) != 0 {
+		t.Fatalf("paste label %q, sent %d bytes with %d files", draft.Value(), len(draft.Text()), len(draft.Files()))
+	}
+}

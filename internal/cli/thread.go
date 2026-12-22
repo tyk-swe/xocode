@@ -192,7 +192,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					return nil
 				}
 				if len(proj.Runs) == 0 {
-					stopWatching := st.watchActivity(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(proj.Thread.ID), proj.Thread.ID, snapshotSeenItems(proj), !st.asJSON && !quietFlag && !outputOnlyFlag)
+					stopWatching := st.watchActivity(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(proj.Thread.ID), proj.Thread.ID, snapshotSeenItems(proj), !st.asJSON && !quietFlag && !outputOnlyFlag, nil)
 					drainErr := a.WaitThread(ctx, proj.Thread.ID)
 					stopWatching()
 					if drainErr != nil {
@@ -734,6 +734,10 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				if len(proj.RuntimeRequests) > 0 {
 					fmt.Fprintf(out, "\nRuntime Requests (%d):\n", len(proj.RuntimeRequests))
 					for _, req := range proj.RuntimeRequests {
+						if req.Status == domain.RuntimeRequestPending && req.Kind == domain.RequestKindUserInput {
+							fmt.Fprint(out, describeRequest(st.invocation(), req))
+							continue
+						}
 						fmt.Fprintf(out, "  %s [%s] kind=%s prompt=%q\n", req.ID, req.Status, req.Kind, truncateText(req.Prompt, 80))
 					}
 				}
