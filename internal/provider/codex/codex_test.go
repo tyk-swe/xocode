@@ -395,6 +395,10 @@ func TestHelperProcess(t *testing.T) {
 				}
 				sendNotif("turn/completed", map[string]any{"threadId": p.ThreadID, "turn": turn})
 
+			case "async_question":
+				startTurn()
+				sendItem("item/completed", map[string]any{"id": "msg1", "type": "agentMessage", "delivery": "async", "text": "Reviewing", "questions": []any{map[string]any{"title": "Which format?", "options": []string{"JSON", "YAML"}}}})
+				finishTurn("completed")
 			case "stream_tools_plan":
 				startTurn()
 				sendItem("item/started", map[string]any{"id": "itm_r1", "type": "reasoning"})
@@ -1154,6 +1158,34 @@ loop:
 	}
 	if termEv == nil || termEv.TerminalStatus != domain.RunStatusCompleted {
 		t.Fatalf("expected completed terminal event, got %+v", termEv)
+	}
+}
+
+func TestAsyncQuestionDoesNotBlockTurnCompletion(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "async_question")
+	id := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, pt := providertest.OpenThread(t, t.Context(), adapter, id, policy)
+	providertest.StartTurn(t, t.Context(), sess, makeCodexTurnInput(id, pt, "review", policy, ""))
+	timeout := time.After(5 * time.Second)
+	var pending *domain.RuntimeRequest
+	for {
+		ev := providertest.NextEventBefore(t, sess, timeout)
+		if ev.RuntimeRequest != nil {
+			pending = ev.RuntimeRequest
+		}
+		if ev.Type != provider.EventTurnTerminal {
+			continue
+		}
+		if ev.TerminalStatus != domain.RunStatusCompleted || pending == nil || pending.Status != domain.RuntimeRequestPending || !pending.AnswerByMessage() || len(pending.Questions) != 1 {
+			t.Fatalf("turn ended %s with question %+v", ev.TerminalStatus, pending)
+		}
+		q := pending.Questions[0]
+		if q.Question != "Which format?" || len(q.Options) != 2 || q.Options[1].Label != "YAML" {
+			t.Fatalf("question = %+v", q)
+		}
+		return
 	}
 }
 

@@ -3423,3 +3423,29 @@ esac
 		t.Fatalf("incomplete review %s", raw)
 	}
 }
+
+func TestJSONWaitReturnsThePendingRequestWithoutStoppingWork(t *testing.T) {
+	home := t.TempDir()
+	repo := newCLIRepo(t, "input")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	adapter := mock.New(mock.WithScripts(mock.TurnScript{Question: &mock.QuestionScript{Questions: []domain.UserInputQuestion{{ID: "format", Question: "Which format?"}}}}))
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter))
+	check.NoError(t, err, "server")
+	defer srv.Close()
+	var stdout, stderr bytes.Buffer
+	err = executeCLI(ctx, home, nil, &stdout, &stderr, "thread", "start", "review", "--project", repo, "--provider", string(adapter.InstanceID()), "--wait", "--json")
+	if _, ok := errors.AsType[*cli.InputRequiredError](err); !ok {
+		t.Fatalf("wait = %v, stderr %s", err, stderr.String())
+	}
+	var out struct {
+		Status   string
+		ThreadID domain.ThreadID
+		Request  domain.RuntimeRequest
+	}
+	check.NoError(t, json.Unmarshal(stdout.Bytes(), &out), "pending JSON")
+	if out.Status != "needs_input" || out.ThreadID == "" || out.Request.ThreadID != out.ThreadID || len(out.Request.Questions) != 1 || out.Request.Questions[0].ID != "format" {
+		t.Fatalf("pending response = %s", stdout.String())
+	}
+	mustRunCLI(t, home, nil, "thread", "answer", string(out.Request.ThreadID), string(out.Request.ID), "--answer", "format=JSON")
+}

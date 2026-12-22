@@ -160,6 +160,13 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 	if strings.TrimSpace(cmd.Text) == "" && len(cmd.Attachments) == 0 {
 		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", "message requires non-empty text or attachments")
 	}
+	if cmd.UsageLimitRetryOf != "" {
+		latest, _, ok := proj.UsageLimitRetry()
+		snoozed := proj.Thread.SnoozedUntil != nil && proj.Thread.SnoozedUntil.After(now)
+		if !ok || latest.ID != cmd.UsageLimitRetryOf || proj.Thread.SettledAt != nil || snoozed {
+			return SendMessageResult{}, fmt.Errorf("%w: usage limit retry is no longer pending", ErrCommandRejected)
+		}
+	}
 	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
 		return SendMessageResult{}, policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
 	}
@@ -218,7 +225,8 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		freshContext:      cmd.FreshContext,
 		outputSchema:      cmd.OutputSchema,
 		ceiling:           cmd.PermissionCeiling,
-		resumesUsageLimit: cmd.ResumesUsageLimit,
+		resumesUsageLimit: cmd.UsageLimitRetryOf != "",
+		scheduledTaskID:   cmd.ScheduledTaskID,
 	}
 
 	var runID *domain.RunID
@@ -320,9 +328,13 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 	attemptID := domain.RunAttemptID(change.id("att"))
 	rootNodeID := domain.NodeID(change.id("nod"))
 
+	var conversation *domain.ProviderThreadID
+	if !input.freshContext {
+		conversation = proj.Thread.ActiveProviderThreadID
+	}
 	var ptID domain.ProviderThreadID
-	if proj.Thread.ActiveProviderThreadID != nil {
-		ptID = *proj.Thread.ActiveProviderThreadID
+	if conversation != nil {
+		ptID = *conversation
 	}
 
 	msg := input.message
@@ -343,12 +355,13 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		Ordinal:              nextRunOrdinal(proj),
 		ProviderInstanceID:   input.model.InstanceID,
 		ModelSelection:       input.model,
-		ProviderThreadID:     proj.Thread.ActiveProviderThreadID,
+		ProviderThreadID:     conversation,
 		UserMessageID:        mid,
 		RootNodeID:           &rootNodeID,
 		ActiveAttemptID:      &attemptID,
 		Status:               status,
 		FreshContext:         input.freshContext,
+		ScheduledTaskID:      input.scheduledTaskID,
 		WorkspacePreparation: input.preparation,
 		OutputSchema:         input.outputSchema,
 		DelegatedTaskID:      input.taskID,
@@ -476,6 +489,12 @@ func (e *Runs) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (do
 }
 
 func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadStopCommand) error {
+	if latest, _, ok := change.proj.UsageLimitRetry(); ok {
+		latest.UsageLimitRetryCancelled = true
+		if err := change.emit(domain.EventRunUpdated, latest, &latest.ID, latest.RootNodeID); err != nil {
+			return err
+		}
+	}
 	if err := dropBackgroundWaits(change); err != nil {
 		return err
 	}
@@ -534,6 +553,11 @@ func (e *Runs) requeueDeclinedSteer(ctx context.Context, outcome EffectOutcome) 
 			return nil
 		}
 
+		if msg.RunID != nil {
+			if run := findRun(proj, *msg.RunID); run != nil && run.IsScheduledSession() {
+				return failUndeliveredSteer(change, msg.ID, domain.ProviderFailure{Class: domain.FailureClassProviderError, Message: "The scheduled session ended before it received the message."})
+			}
+		}
 		modelSel := proj.Thread.ModelSelection
 		if outcome.ModelSelection != nil {
 			modelSel = *outcome.ModelSelection

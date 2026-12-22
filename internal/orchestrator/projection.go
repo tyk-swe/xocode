@@ -434,8 +434,16 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 
 	case domain.EventProviderThreadUpdated:
 		err = applyPayload(ev, func(pt domain.ProviderThread) {
-			if known := findProviderThread(proj, pt.ID); known != nil && known.Status == domain.ProviderThreadClosed {
-				pt.Status = domain.ProviderThreadClosed
+			if known := findProviderThread(proj, pt.ID); known != nil {
+				pt.ScheduledSession = known.ScheduledSession
+				if known.Status == domain.ProviderThreadClosed {
+					pt.Status = domain.ProviderThreadClosed
+				}
+			}
+			if ev.RunID != nil {
+				if run := findRun(proj, *ev.RunID); run != nil && run.IsScheduledSession() {
+					pt.ScheduledSession = true
+				}
 			}
 			upsertProviderThread(proj, pt)
 			if pt.Status == domain.ProviderThreadClosed && proj.Thread.ActiveProviderThreadID != nil && *proj.Thread.ActiveProviderThreadID == pt.ID {

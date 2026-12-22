@@ -42,6 +42,8 @@ xocode checks that the thread is still in the project and directory the caller s
 
 ## Switching providers and conversation recovery
 
+After `/clear` starts a new conversation, later handoffs and portable forks carry only history from that conversation onward. Earlier messages remain visible in the transcript.
+
 A provider switch (`xocode thread switch-provider <thread-id> --provider <id> [--model <id>]` or `/provider`) hands the thread history to the new provider with your next prompt, and queued messages move to that provider too. Switching models within one provider keeps its conversation. A slash command is sent on its own, so the history waits for the next regular prompt.
 
 If a provider no longer has a conversation, xocode starts a new one and hands it the thread history. Claude Code only reports this after receiving the prompt, so that run fails and your next message carries the history. Other resume errors fail the run and keep the conversation for another try.
@@ -50,7 +52,7 @@ If a provider no longer has a conversation, xocode starts a new one and hands it
 
 When a provider supports context compaction and reports prompt cache expiry (such as Claude Code), the server automatically compacts an idle, finished thread once its active context reaches 100,000 tokens and its prompt cache is within 2 minutes of expiring. Threads that are settled, archived, deleted, snoozed, waiting on pending requests or background work, or showing a proposed plan are skipped.
 
-When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model, permissions, and output schema as the failed run. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
+When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model and output schema. The retry cannot use broader permissions than the failed run. Use `/stop` or `xocode thread stop <thread-id>` before reset to cancel that retry, even across a server restart. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Fresh scheduled sessions, archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
 
 ## Searching, snoozing, and unread state
 

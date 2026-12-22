@@ -350,6 +350,8 @@ type Run struct {
 	Notification               bool               `json:"notification,omitempty"`
 	CompletionTaskIDs          []NodeID           `json:"completionTaskIds,omitempty"`
 	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
+	UsageLimitRetryCancelled   bool               `json:"usageLimitRetryCancelled,omitempty"`
+	ScheduledTaskID            ScheduledTaskID    `json:"scheduledTaskId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
 	WorkspacePreparation       *RunPreparation    `json:"workspacePreparation,omitempty"`
 	OutputSchema               map[string]any     `json:"outputSchema,omitzero"`
@@ -360,6 +362,10 @@ type Run struct {
 	RequestedAt                time.Time          `json:"requestedAt"`
 	StartedAt                  *time.Time         `json:"startedAt,omitempty"`
 	CompletedAt                *time.Time         `json:"completedAt,omitempty"`
+}
+
+func (r Run) IsScheduledSession() bool {
+	return r.FreshContext && r.ScheduledTaskID != ""
 }
 
 func (r Run) Hidden() bool {
@@ -530,6 +536,7 @@ type ProviderThreadForkOrigin struct {
 }
 
 type ProviderThread struct {
+	ScheduledSession          bool                      `json:"scheduledSession,omitempty"`
 	ID                        ProviderThreadID          `json:"id"`
 	Driver                    ProviderDriverKind        `json:"driver"`
 	ProviderInstanceID        ProviderInstanceID        `json:"providerInstanceId"`
@@ -614,6 +621,10 @@ type RuntimeRequest struct {
 	Answers            UserInputAnswers                 `json:"answers,omitempty"`
 	CreatedAt          time.Time                        `json:"createdAt"`
 	ResolvedAt         *time.Time                       `json:"resolvedAt,omitempty"`
+}
+
+func (r RuntimeRequest) AnswerByMessage() bool {
+	return r.Kind == RequestKindUserInput && r.ResponseCapability.Type == "message"
 }
 
 type MessageRole string

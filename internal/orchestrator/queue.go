@@ -110,6 +110,7 @@ type queuedMessage struct {
 	model             domain.ModelSelection
 	explicitQueue     bool
 	freshContext      bool
+	scheduledTaskID   domain.ScheduledTaskID
 	hold              bool
 	outputSchema      map[string]any
 	ceiling           *domain.PermissionCeiling
@@ -163,6 +164,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		QueueHeld:          held,
 		ExplicitQueue:      queued.explicitQueue,
 		FreshContext:       queued.freshContext,
+		ScheduledTaskID:    queued.scheduledTaskID,
 		OutputSchema:       queued.outputSchema,
 		DelegatedTaskID:    queued.taskID,
 		Notification:       queued.notification,

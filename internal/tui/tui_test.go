@@ -4713,11 +4713,10 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	defer m.Close()
 
 	m = leader(t, m, 'u')
-	assertScreen(t, m, []string{"Revert Turn 1?", "Revert files too", "local checkout"}, []string{"shared checkout"})
-	m = sendKey(t, m, press(tea.KeyDown))
+	assertScreen(t, m, []string{"Revert Turn 1?", "isolated worktree", "Revert and keep changes"}, []string{"shared checkout", "Revert files too"})
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 || !fb.rollbackInputs[0].RestoreFiles || fb.rollbackInputs[0].Force {
-		t.Fatalf("sole local-checkout thread must revert files without bypassing isolation check (Force=false), got %+v", fb.rollbackInputs)
+	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].RestoreFiles || fb.rollbackInputs[0].Force {
+		t.Fatalf("local rewind must leave files alone, got %+v", fb.rollbackInputs)
 	}
 
 	m = m.withComposer(m.composer.Reset())
@@ -5520,5 +5519,44 @@ func TestRollbackRestoresStoredAttachmentsOnlyOnSuccess(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{path}) {
 		t.Fatalf("resent prompt lost attachment: %+v", fb.sentMessages)
+	}
+}
+
+func TestSwitchingThreadsKeepsDraftsAndQuestionAnswersSeparate(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+	m, tick := fakeClock(m)
+	open := func(id domain.ThreadID) {
+		t.Helper()
+		next, cmd := m.selectThread(id)
+		m = runCmd(t, next, cmd)
+	}
+	m = typeText(t, m, "first draft")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.RuntimeRequests = []domain.RuntimeRequest{{ID: "question", ThreadID: p.Thread.ID, Kind: domain.RequestKindUserInput, Status: domain.RuntimeRequestPending, ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "message"}, Questions: []domain.UserInputQuestion{{ID: "q", Question: "Instructions?"}}}}
+	})
+	answer := strings.Repeat("a", 1000) + " keep this constraint"
+	m = drainMsg(t, m, tea.PasteMsg{Content: answer})
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.RuntimeRequests = append(p.RuntimeRequests, domain.RuntimeRequest{ID: "approve", ThreadID: p.Thread.ID, Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, Prompt: "Allow this command?"})
+	})
+	assertScreen(t, m, []string{"Allow this command?"}, nil)
+	open("thr_2")
+	m = typeText(t, m, "second draft")
+	open("thr_1")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) { p.RuntimeRequests[1].Status = domain.RuntimeRequestResolved })
+	tick()
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 1 || fb.requestResponses[0].Answers["q"] != answer {
+		t.Fatalf("lost answer on switch: %+v", fb.requestResponses)
+	}
+	if m.composer.Value() != "first draft" {
+		t.Fatalf("first draft = %q", m.composer.Value())
+	}
+	open("thr_2")
+	if m.composer.Value() != "second draft" {
+		t.Fatalf("second draft = %q", m.composer.Value())
 	}
 }

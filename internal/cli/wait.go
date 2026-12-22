@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -13,6 +14,14 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
+
+type InputRequiredError struct {
+	Request domain.RuntimeRequest
+}
+
+func (e *InputRequiredError) Error() string {
+	return fmt.Sprintf("thread %s needs input for request %s", e.Request.ThreadID, e.Request.ID)
+}
 
 type waitOutputOptions struct {
 	quiet       bool
@@ -35,9 +44,18 @@ func (s *rootState) awaitMessage(
 	opts waitOutputOptions,
 ) (domain.Run, domain.ThreadProjection, error) {
 	showProgress := !s.asJSON && !opts.quiet && !opts.outputOnly
-	stopWatching := s.watchActivity(ctx, a, out, threadAndSubagents(threadID), threadID, opts.initialSeen, showProgress)
+	waitCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var onInput context.CancelCauseFunc
+	if s.asJSON {
+		onInput = cancel
+	}
+	stopWatching := s.watchActivity(waitCtx, a, out, threadAndSubagents(threadID), threadID, opts.initialSeen, showProgress, onInput)
 	defer stopWatching()
-	run, proj, err := a.WaitForSentMessage(ctx, threadID, messageID)
+	run, proj, err := a.WaitForSentMessage(waitCtx, threadID, messageID)
+	if err != nil && ctx.Err() == nil && waitCtx.Err() != nil {
+		return run, proj, context.Cause(waitCtx)
+	}
 	if ctx.Err() != nil {
 		return run, proj, fmt.Errorf("stopped waiting for %s, work continues on the server (use xocode thread stop %s to interrupt): %w", threadID, threadID, ctx.Err())
 	}
@@ -53,6 +71,12 @@ func (s *rootState) finishAwaitedMessage(
 	jsonPayload func(domain.Run, domain.ThreadProjection) map[string]any,
 ) error {
 	run, proj, waitErr := s.awaitMessage(cmd.Context(), a, cmd.ErrOrStderr(), threadID, messageID, opts)
+	if pending, ok := errors.AsType[*InputRequiredError](waitErr); ok {
+		if err := s.writeJSON(cmd, map[string]any{"status": "needs_input", "threadId": threadID, "messageId": messageID, "request": pending.Request}); err != nil {
+			return err
+		}
+		return pending
+	}
 	if run.ID == "" {
 		return waitErr
 	}

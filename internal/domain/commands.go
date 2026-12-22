@@ -284,7 +284,8 @@ type MessageDispatchCommand struct {
 	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
 	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
 	Notification      bool               `json:"notification,omitempty"`
-	ResumesUsageLimit bool               `json:"resumesUsageLimit,omitempty"`
+	UsageLimitRetryOf RunID              `json:"usageLimitRetryOf,omitempty"`
+	ScheduledTaskID   ScheduledTaskID    `json:"scheduledTaskId,omitempty"`
 }
 
 type MessageDelivery struct {
@@ -372,10 +373,12 @@ type QueuedRunEditCommand struct {
 
 type RuntimeRequestRespondCommand struct {
 	BaseCommand
-	RequestID RuntimeRequestID  `json:"requestId"`
-	Decision  *ApprovalDecision `json:"decision,omitempty"`
-	Feedback  string            `json:"feedback,omitempty"`
-	Answers   UserInputAnswers  `json:"answers,omitempty"`
+	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
+	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
+	RequestID         RuntimeRequestID   `json:"requestId"`
+	Decision          *ApprovalDecision  `json:"decision,omitempty"`
+	Feedback          string             `json:"feedback,omitempty"`
+	Answers           UserInputAnswers   `json:"answers,omitempty"`
 }
 
 type CheckpointRollbackCommand struct {

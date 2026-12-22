@@ -35,6 +35,11 @@ func launchWorkspace(ctx context.Context, project domain.Project, threadID domai
 	if !input.CreateWorktree {
 		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil, nil
 	}
+	if _, err := checkpoint.RepoRoot(ctx, project.WorkspaceRoot); errors.Is(err, checkpoint.ErrNotGitRepo) {
+		return threadWorkspace{}, nil, fmt.Errorf("%w: worktrees require a Git repository. Open a repository inside %s or start without a worktree", ErrCommandRejected, project.WorkspaceRoot)
+	} else if err != nil {
+		return threadWorkspace{}, nil, err
+	}
 	base := input.BaseBranch
 	if input.StartFromOrigin {
 		commit, err := checkpoint.FetchWorktreeBase(ctx, project.WorkspaceRoot, base)

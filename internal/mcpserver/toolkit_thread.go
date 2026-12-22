@@ -254,16 +254,19 @@ func (b *toolkitBuilder) handlePendingRequest(ctx context.Context, input pending
 		if target == nil || target.Kind != domain.RequestKindUserInput || target.Status != domain.RuntimeRequestPending {
 			return nil, fail(ErrCodeCapabilityDenied, "only pending user questions can be answered via xo_pending_request")
 		}
-		if _, err := b.callerCeiling(ctx, tid); err != nil {
+		ceiling, err := b.callerCeiling(ctx, tid)
+		if err != nil {
 			return nil, err
 		}
 		if err := checkAnswers(target.Questions, input.Answers); err != nil {
 			return nil, err
 		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
-			BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
-			RequestID:   target.ID,
-			Answers:     input.Answers,
+			BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:         target.ID,
+			SenderThreadID:    &b.scope.ThreadID,
+			PermissionCeiling: ceiling,
+			Answers:           input.Answers,
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	default:

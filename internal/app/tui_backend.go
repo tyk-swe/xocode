@@ -335,8 +335,16 @@ func (b *TUIBackend) convertLiveEvent(live orchestrator.LiveEvent) tui.Event {
 	}
 	if live.Projection != nil {
 		shell := domain.BuildThreadShell(*live.Projection)
-		ev.Projection = live.Projection
 		ev.Shell = &shell
+		if live.SingleEvent && live.Event.Event.Type == domain.EventThreadMetadataUpdated {
+			var update orchestrator.ThreadMetadataUpdatedPayload
+			if json.Unmarshal(live.Event.Event.Payload, &update) == nil && update.Title != nil && len(update.StaleCheckpointIDs) == 0 {
+				shell.LatestVisibleMessage = nil
+				ev.Metadata = &live.Projection.Thread
+				return ev
+			}
+		}
+		ev.Projection = live.Projection
 	}
 	return ev
 }

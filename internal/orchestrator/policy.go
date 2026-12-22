@@ -97,8 +97,8 @@ func (p CommandPolicy) ResolveMessageDispatch(
 	pendingCheckpoint := p.HasPendingCheckpoint(proj)
 	hasUnheldQueued := slices.ContainsFunc(proj.Runs, func(run domain.Run) bool { return isQueued(run) && !isHeld(run) })
 	mustWait := hasUnheldQueued ||
-		(!cmd.ResumesUsageLimit && slices.ContainsFunc(proj.Runs, isQueued)) ||
-		cmd.CreatedBy != domain.ActorUser && !cmd.ResumesUsageLimit && queueIsHeld(proj)
+		(cmd.UsageLimitRetryOf == "" && slices.ContainsFunc(proj.Runs, isQueued)) ||
+		cmd.CreatedBy != domain.ActorUser && cmd.UsageLimitRetryOf == "" && queueIsHeld(proj)
 	if active == nil && !pendingCheckpoint && (!mustWait || !caps.Turns.SupportsQueuedMessages) {
 		if cmd.DispatchMode.Type == domain.DispatchDeferStart {
 			return domain.DispatchMode{Type: domain.DispatchDeferStart}, nil

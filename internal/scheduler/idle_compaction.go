@@ -71,7 +71,7 @@ func inCompactionWindow(expiresAt, now time.Time) bool {
 func idleCompactionDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
 	thread := proj.Thread
 	run, ok := proj.LatestStartedRun()
-	if !ok || run.Status != domain.RunStatusCompleted || proj.CompactsContext(run) ||
+	if !ok || run.IsScheduledSession() || run.Status != domain.RunStatusCompleted || proj.CompactsContext(run) ||
 		thread.SettledAt != nil || thread.ArchivedAt != nil || thread.DeletedAt != nil ||
 		(thread.SnoozedUntil != nil && thread.SnoozedUntil.After(now)) ||
 		run.ProviderInstanceID != thread.ProviderInstanceID ||

@@ -412,9 +412,11 @@ func TestEventStreamSinceCursorResumesWithoutUnnecessaryResync(t *testing.T) {
 	threadA, err := c.CreateThread(ctx, app.CreateThreadInput{
 		ProjectID:      proj.ID,
 		Title:          "Thread A",
+		InitialMessage: strings.Repeat("existing transcript", 2048),
 		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
 	})
 	check.NoError(t, err, "create thread A")
+	check.NoError(t, c.WaitThread(ctx, threadA.Thread.ID), "finish A")
 	threadB, err := c.CreateThread(ctx, app.CreateThreadInput{
 		ProjectID:      proj.ID,
 		Title:          "Thread B",
@@ -452,6 +454,11 @@ func TestEventStreamSinceCursorResumesWithoutUnnecessaryResync(t *testing.T) {
 	case ev := <-atTip:
 		if ev.Type != tui.EventThreadUpdated || ev.ThreadID != threadA.Thread.ID {
 			t.Fatalf("expected live EventThreadUpdated without resync, got %+v", ev)
+		}
+		raw, err := json.Marshal(ev)
+		check.NoError(t, err, "encode live rename")
+		if ev.Shell == nil || ev.Shell.Title != "A v1" || strings.Contains(string(raw), "existing transcript") {
+			t.Fatalf("rename lost the title or duplicated the transcript (%d bytes)", len(raw))
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())

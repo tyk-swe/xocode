@@ -15,7 +15,7 @@ var (
 	ErrTimeout            = errors.New("checkpoint: git command timed out")
 	ErrBranchExists       = errors.New("checkpoint: branch already exists")
 	ErrWorktreeExists     = errors.New("checkpoint: worktree path already exists")
-	ErrSharedWorkspace    = errors.New("checkpoint: workspace is shared with another thread")
+	ErrSharedWorkspace    = errors.New("checkpoint: workspace is not isolated")
 )
 
 type GitError struct {

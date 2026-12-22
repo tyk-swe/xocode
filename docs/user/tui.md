@@ -10,9 +10,13 @@ The transcript folds file reads and searches into one row, shows file edits as s
 
 A sidebar shows context usage, cost, todos, modified files, subagents, and workflows. It docks beside the transcript on terminals wider than 120 columns and opens over it on narrower ones.
 
-Approvals, agent questions, and ready plans take the place of the composer until you answer them. The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
+Approvals, agent questions, and ready plans take the place of the composer until you answer them. Switching threads keeps each thread’s unsent prompt and unfinished question answer in this terminal until you quit. Ctrl+S uses a separate stash shared across threads. Large inline pastes show their byte count and send the complete text.
+
+The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
 
 A full-screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits. Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
+
+Codex can ask a question while it keeps working. Answer to steer that turn or send a follow-up if the turn has finished. Dismissing the question sends nothing.
 
 In the TUI, a successful revert restores the first removed prompt and its attached files to the composer. The old draft goes into the stash. If a saved attachment is missing, the revert stops before changing the conversation or workspace.
 

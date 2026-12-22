@@ -49,6 +49,7 @@ type WorkflowDefinition struct {
 }
 
 type Event struct {
+	Metadata        *domain.AppThread `json:",omitempty"`
 	Type            EventType
 	DurableSequence int64
 	ThreadID        domain.ThreadID

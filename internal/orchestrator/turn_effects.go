@@ -110,7 +110,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		return settleErr
 	}
-	appContext, deliveries := collectTurnContext(&prepared, fresh, deliveries, *userMsg)
+	appContext, deliveries := collectTurnContext(&prepared, *run, deliveries, *userMsg)
 	if run.OutputSchema != nil && run.Output == nil {
 		note, err := outputInstructions(*run)
 		if err != nil {
@@ -203,14 +203,18 @@ func (w *Runs) prepareTurnSession(
 	)
 
 	existing := activeProviderThread(proj, modelSel.InstanceID)
-	if fresh {
+	current := resolveEffectProviderThread(proj, nil)
+	returning := current != nil && current.ScheduledSession && !run.IsScheduledSession()
+	if restarted && run.IsScheduledSession() {
+		existing = current
+	} else if fresh || ((current == nil || returning) && pendingContext(proj) != nil) {
 		existing = nil
 	}
-	if fresh || conversationRetired(proj, modelSel.InstanceID) {
+	if fresh || returning || conversationRetired(proj, modelSel.InstanceID) {
 		_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
 	}
 
-	if pending := pendingContext(proj); pending != nil && resolvedNatively(*pending) && !fresh {
+	if pending := pendingContext(proj); pending != nil && resolvedNatively(*pending) && !fresh && !run.IsScheduledSession() {
 		fork, err := w.transfersService.forkPendingContext(providerCtx, *pending, forkTarget{
 			thread:  proj.Thread,
 			adapter: adapter,
@@ -295,22 +299,29 @@ func (w *Runs) prepareTurnSession(
 
 func collectTurnContext(
 	prepared *domain.ThreadProjection,
-	fresh bool,
+	run domain.Run,
 	deliveries []contextDelivery,
 	message domain.ConversationMessage,
 ) ([]provider.AppContextNote, []contextDelivery) {
+	if run.IsScheduledSession() {
+		return nil, nil
+	}
 	var appContext []provider.AppContextNote
 	if pending := pendingContext(prepared); pending != nil && len(deliveries) == 0 {
 		history := transferHandoff(prepared, *pending)
 		switch {
-		case fresh:
+		case run.FreshContext:
 			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferSuperseded}}
 		case history != nil && !message.IsSlashCommand():
 			appContext = []provider.AppContextNote{handoff.FormatAppContextNote(history)}
 			deliveries = []contextDelivery{{transfer: pending.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed}}
 		}
 	}
-	if !fresh && !message.IsSlashCommand() {
+	if run.FreshContext {
+		for _, merged := range pendingMergeBacks(prepared) {
+			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, outcome: domain.ContextTransferSuperseded})
+		}
+	} else if !message.IsSlashCommand() {
 		for _, merged := range pendingMergeBacks(prepared) {
 			history := transferHandoff(prepared, merged)
 			if history == nil {
