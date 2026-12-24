@@ -71,7 +71,7 @@ func (m Model) threadStatus() statusSection {
 		{"Model", selection.Model},
 		{"Effort", extractEffortFromOptions(selection.Options)},
 		{"Speed", speed},
-		{"Permissions", permissionSpecForMode(runtime).label},
+		{"Permissions", domain.RuntimeModeInfoFor(runtime).Label},
 		{"Mode", interactionLabel(interaction)},
 	}
 	if m.activeProj == nil {
@@ -172,9 +172,9 @@ func (m Model) capabilityStatus() statusSection {
 		return statusSection{}
 	}
 	var modes []string
-	for _, spec := range permissionModeSpecs {
-		if caps.SupportsRuntimeMode(spec.mode) {
-			modes = append(modes, spec.label)
+	for _, spec := range domain.RuntimeModes() {
+		if caps.SupportsRuntimeMode(spec.Mode) {
+			modes = append(modes, spec.Label)
 		}
 	}
 	return statusSection{title: "Provider capabilities", rows: []statusRow{

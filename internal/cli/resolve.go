@@ -97,7 +97,7 @@ func resolveRuntimeRequestID(proj domain.ThreadProjection, raw string) (domain.R
 	for i, r := range proj.RuntimeRequests {
 		ids[i] = r.ID
 	}
-	return matchUniquePrefix("runtime request", raw, ids, nil)
+	return matchUniquePrefix("pending request", raw, ids, nil)
 }
 
 func resolveOptionalWorkflowRunID(ctx context.Context, a *client.Client, raw string) (domain.WorkflowRunID, error) {

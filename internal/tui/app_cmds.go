@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -356,21 +355,6 @@ func waitForEventCmd(ch <-chan Event) tea.Cmd {
 	return func() tea.Msg {
 		ev, ok := <-ch
 		return backendEventMsg{event: ev, ok: ok}
-	}
-}
-
-func normalizeRuntimeModeArg(arg string) domain.RuntimeMode {
-	switch strings.ToLower(strings.TrimSpace(arg)) {
-	case "supervised", "approval", "approval-required":
-		return domain.RuntimeModeApprovalRequired
-	case "auto-edit", "auto-edits", "auto-accept-edits":
-		return domain.RuntimeModeAutoAcceptEdits
-	case "auto":
-		return domain.RuntimeModeAuto
-	case "full", "full-access":
-		return domain.RuntimeModeFullAccess
-	default:
-		return domain.RuntimeMode(arg)
 	}
 }
 

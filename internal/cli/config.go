@@ -236,16 +236,16 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		cfg.Defaults.FollowUpBehavior = value
 		return nil
 	case "defaults.runtime_mode", "runtime_mode":
-		mode := domain.RuntimeMode(value)
-		if !domain.ValidRuntimeMode(mode) {
-			return fmt.Errorf("invalid runtime_mode %q", value)
+		mode, err := domain.ParseRuntimeMode(value)
+		if err != nil {
+			return err
 		}
 		cfg.Defaults.RuntimeMode = mode
 		return nil
 	case "defaults.interaction_mode", "interaction_mode":
-		mode := domain.InteractionMode(value)
-		if !domain.ValidInteractionMode(mode) {
-			return fmt.Errorf("invalid interaction_mode %q", value)
+		mode, err := domain.ParseInteractionMode(value)
+		if err != nil {
+			return err
 		}
 		cfg.Defaults.InteractionMode = mode
 		return nil

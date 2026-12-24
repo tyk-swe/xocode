@@ -2170,7 +2170,7 @@ steps:
 		}
 
 		docOut := mustRunCLI(t, homeDir, adapters, "doctor")
-		for _, want := range []string{"Git:               available", "Events / Receipts: ", "Providers:", "mock-fail-live [mock]: available"} {
+		for _, want := range []string{"Git:               available", "History Records:   ", "Background Queue:  ", "Providers:", "mock-fail-live [mock]: available"} {
 			if !strings.Contains(docOut, want) {
 				t.Fatalf("doctor output missing %q:\n%s", want, docOut)
 			}
@@ -4396,4 +4396,287 @@ func TestSynchronousCommandsEmitStderrPhaseStatusLines(t *testing.T) {
 			t.Fatalf("expected empty stderr for thread settle -q, got: %q", stderr)
 		}
 	})
+}
+
+func TestModeAliasesAndValidationAcrossCLI(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "modes")
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+	serveTest(t, home, app.WithExtraAdapters(adapter))
+
+	mustRunCLI(t, home, adapters, "config", "set", "runtime_mode", "Full")
+	mustRunCLI(t, home, adapters, "config", "set", "interaction_mode", "Build")
+	cfgOut := mustRunCLI(t, home, adapters, "config", "show", "--json")
+	var cfg config.Config
+	check.NoError(t, json.Unmarshal([]byte(cfgOut), &cfg), "decode config")
+	if cfg.Defaults.RuntimeMode != domain.RuntimeModeFullAccess || cfg.Defaults.InteractionMode != domain.InteractionModeDefault {
+		t.Fatalf("config aliases did not normalize: runtime=%q interaction=%q", cfg.Defaults.RuntimeMode, cfg.Defaults.InteractionMode)
+	}
+
+	if _, _, err := runCLI(t, home, adapters, "config", "set", "runtime_mode", "invalid-mode"); err == nil {
+		t.Fatal("expected invalid runtime_mode error")
+	} else {
+		for _, want := range []string{"approval-required", "supervised", "auto-accept-edits", "auto-edits", "auto", "full-access", "full"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("config runtime_mode error missing %q: %v", want, err)
+			}
+		}
+	}
+	if _, _, err := runCLI(t, home, adapters, "config", "set", "interaction_mode", "invalid-mode"); err == nil {
+		t.Fatal("expected invalid interaction_mode error")
+	} else {
+		for _, want := range []string{"default", "build", "plan"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("config interaction_mode error missing %q: %v", want, err)
+			}
+		}
+	}
+
+	startJSON := mustRunCLI(t, home, adapters, "thread", "start", "--project", repo, "--provider", "mock", "--mode", "Auto-Edits", "--interaction", "Build", "--wait=false", "--json")
+	var started struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(startJSON), &started), "decode started thread")
+	if started.Thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits || started.Thread.InteractionMode != domain.InteractionModeDefault {
+		t.Fatalf("thread start aliases did not normalize: runtime=%q interaction=%q", started.Thread.RuntimeMode, started.Thread.InteractionMode)
+	}
+
+	modeJSON := mustRunCLI(t, home, adapters, "thread", "mode", string(started.Thread.ID), "--mode", "SUPERVISED", "--interaction", "PLAN", "--json")
+	var updated struct {
+		RuntimeMode     domain.RuntimeMode     `json:"runtimeMode"`
+		InteractionMode domain.InteractionMode `json:"interactionMode"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(modeJSON), &updated), "decode mode update")
+	if updated.RuntimeMode != domain.RuntimeModeApprovalRequired || updated.InteractionMode != domain.InteractionModePlan {
+		t.Fatalf("thread mode aliases did not normalize: runtime=%q interaction=%q", updated.RuntimeMode, updated.InteractionMode)
+	}
+
+	if _, _, err := runCLI(t, home, adapters, "thread", "mode", string(started.Thread.ID), "--mode", "nope"); err == nil || !strings.Contains(err.Error(), "supervised") {
+		t.Fatalf("thread mode error missing valid choices: %v", err)
+	}
+	if _, _, err := runCLI(t, home, adapters, "thread", "start", "--project", repo, "--mode", "nope", "--wait=false"); err == nil || !strings.Contains(err.Error(), "supervised") {
+		t.Fatalf("thread start error missing valid choices: %v", err)
+	}
+}
+
+func TestScheduleHumanDefaultAndJSONOutput(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"ok"}}))
+	adapters := []provider.ProviderAdapter{adapter}
+	ctx := t.Context()
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	created, err := srv.App.CreateThread(ctx, app.CreateThreadInput{Scratch: true, ModelSelection: domain.ModelSelection{InstanceID: "mock"}, Title: "sched"})
+	check.NoError(t, err, "create thread")
+	tid := string(created.Thread.ID)
+
+	createOut := mustRunCLI(t, home, adapters, "schedule", "create", "--thread", tid, "--title", "Daily Check", "--prompt", "check status", "--schedule", "1h")
+	if strings.HasPrefix(strings.TrimSpace(createOut), "{") || !strings.Contains(createOut, "Created schedule") || !strings.Contains(createOut, "Daily Check") {
+		t.Fatalf("expected human output for schedule create, got:\n%s", createOut)
+	}
+
+	var tasks []domain.ScheduledTask
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, adapters, "schedule", "list", "--thread", tid, "--json")), &tasks), "list schedules")
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 schedule, got %d", len(tasks))
+	}
+	id := string(tasks[0].ID)
+
+	showOut := mustRunCLI(t, home, adapters, "schedule", "show", id)
+	if strings.HasPrefix(strings.TrimSpace(showOut), "{") || !strings.Contains(showOut, "Daily Check") || !strings.Contains(showOut, "Schedule:") {
+		t.Fatalf("expected human output for schedule show, got:\n%s", showOut)
+	}
+	var showJSON domain.ScheduledTask
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, adapters, "schedule", "show", id, "--json")), &showJSON), "schedule show --json")
+	if showJSON.ID != tasks[0].ID {
+		t.Fatalf("schedule show --json ID = %q, want %q", showJSON.ID, tasks[0].ID)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"schedule", "edit", id, "--title", "Hourly Check"}, "Updated schedule"},
+		{[]string{"schedule", "disable", id}, "Disabled schedule"},
+		{[]string{"schedule", "enable", id}, "Enabled schedule"},
+		{[]string{"schedule", "run", id}, "Triggered schedule"},
+	} {
+		out := mustRunCLI(t, home, adapters, tc.args...)
+		if strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, tc.want) {
+			t.Fatalf("%v expected human output containing %q, got:\n%s", tc.args, tc.want, out)
+		}
+	}
+	check.NoError(t, srv.App.WaitThread(ctx, created.Thread.ID), "wait scheduled run")
+}
+
+func TestPRAndIssueHumanDefaultAndJSONOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	home, repo, bin := t.TempDir(), newCLIRepo(t, "forge-human"), t.TempDir()
+	prURL := "https://github.com/example/repo/pull/7"
+	issueURL := "https://github.com/example/repo/issues/17"
+	execGit(t, repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(`#!/bin/sh
+case "$1 $2" in
+"pr view") echo '{"number":7,"title":"Fix CLI output","state":"OPEN","url":"https://github.com/example/repo/pull/7","headRefName":"feat/cli","baseRefName":"main","headRefOid":"abc123","statusCheckRollup":[{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://ci.example/1"}]}' ;;
+"pr list") echo '[]' ;;
+"pr create") echo 'https://github.com/example/repo/pull/7' ;;
+"pr edit") echo 'https://github.com/example/repo/pull/7' ;;
+"pr comment") echo 'https://github.com/example/repo/pull/7#issuecomment-1' ;;
+"api graphql") echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}' ;;
+"api "*) echo '{}' ;;
+"issue view") echo '{"number":17,"title":"Track output","state":"OPEN","url":"https://github.com/example/repo/issues/17","body":"Details here"}' ;;
+"issue create") echo 'https://github.com/example/repo/issues/17' ;;
+"issue comment") echo 'https://github.com/example/repo/issues/17#issuecomment-1' ;;
+"issue close") echo 'closed' ;;
+*) echo "unexpected command $*" >&2; exit 1 ;;
+esac
+`), 0700), "install fake gh")
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	mustRunCLI(t, home, nil, "project", "add", repo)
+	created, err := srv.App.CreateThread(t.Context(), app.CreateThreadInput{ProjectID: mustProjectID(t, home, repo), ModelSelection: domain.ModelSelection{InstanceID: "mock"}, Title: "pr-work"})
+	check.NoError(t, err, "create thread")
+	tid := string(created.Thread.ID)
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"pr", "show", prURL, "--project", repo}, "#7 Fix CLI output"},
+		{[]string{"pr", "checks", "list", prURL, "--project", repo}, "CHECK"},
+		{[]string{"pr", "create", "--project", repo, "--title", "Fix CLI output"}, "Created pull request"},
+		{[]string{"pr", "update", prURL, "--project", repo, "--title", "Updated title"}, "Updated pull request"},
+		{[]string{"pr", "comment", prURL, "--project", repo, "--body", "looks good"}, "Posted comment"},
+		{[]string{"pr", "link", prURL, "--thread", tid}, "Linked pull request"},
+		{[]string{"pr", "linked", "--thread", tid}, "#7"},
+		{[]string{"pr", "watch", prURL, "--thread", tid, "--until", "checks"}, "Watching pull request"},
+		{[]string{"pr", "unwatch", prURL, "--thread", tid}, "Stopped watching pull request"},
+		{[]string{"pr", "unlink", prURL, "--thread", tid}, "Unlinked pull request"},
+		{[]string{"pr", "guide", prURL, "--project", repo}, "No review guide available"},
+		{[]string{"issue", "show", "17", "--project", repo}, "17: Track output"},
+		{[]string{"issue", "create", "--project", repo, "--title", "Track output"}, "Created issue"},
+		{[]string{"issue", "comment", "17", "--project", repo, "--body", "noted"}, "Commented on issue"},
+		{[]string{"issue", "transition", "17", "--project", repo, "--state", "closed"}, "Updated issue"},
+		{[]string{"issue", "link", issueURL, "--thread", tid}, "Linked issue"},
+		{[]string{"issue", "linked", "--thread", tid}, "17"},
+		{[]string{"issue", "unlink", issueURL, "--thread", tid}, "Unlinked issue"},
+	} {
+		out := mustRunCLI(t, home, nil, tc.args...)
+		if strings.HasPrefix(strings.TrimSpace(out), "{") || !strings.Contains(out, tc.want) {
+			t.Fatalf("%v expected human output containing %q, got:\n%s", tc.args, tc.want, out)
+		}
+	}
+
+	var prRes forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "pr", "show", prURL, "--project", repo, "--json")), &prRes), "pr show --json")
+	if prRes.PR == nil || prRes.PR.Number != 7 {
+		t.Fatalf("unexpected pr show --json: %+v", prRes)
+	}
+	var issueRes forge.IssueResult
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "issue", "show", "17", "--project", repo, "--json")), &issueRes), "issue show --json")
+	if issueRes.Issue == nil || issueRes.Issue.Key != "17" {
+		t.Fatalf("unexpected issue show --json: %+v", issueRes)
+	}
+}
+
+func mustProjectID(t *testing.T, home, repo string) domain.ProjectID {
+	t.Helper()
+	var projects []domain.Project
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "project", "list", "--json")), &projects), "list projects")
+	for _, p := range projects {
+		if p.WorkspaceRoot == repo {
+			return p.ID
+		}
+	}
+	t.Fatalf("project for %s not found in %+v", repo, projects)
+	return ""
+}
+
+func TestThreadArchiveAliasesAndSearchStderrPagination(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "search-flags")
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+	serveTest(t, home, app.WithExtraAdapters(adapter))
+
+	t1Out := mustRunCLI(t, home, adapters, "thread", "start", "--project", repo, "--provider", "mock", "--title", "alpha-token-one", "--wait=false", "--json")
+	t2Out := mustRunCLI(t, home, adapters, "thread", "start", "--project", repo, "--provider", "mock", "--title", "alpha-token-two", "--wait=false", "--json")
+	var s1, s2 struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(t1Out), &s1), "decode thread 1")
+	check.NoError(t, json.Unmarshal([]byte(t2Out), &s2), "decode thread 2")
+
+	mustRunCLI(t, home, adapters, "thread", "archive", string(s2.Thread.ID))
+
+	listArchived := mustRunCLI(t, home, adapters, "thread", "list", "--project", repo, "--archived")
+	if !strings.Contains(listArchived, "alpha-token-two") {
+		t.Fatalf("thread list --archived omitted archived thread:\n%s", listArchived)
+	}
+
+	stdout, stderr, err := runCLI(t, home, adapters, "thread", "search", "alpha-token", "--project", repo, "--all", "--limit", "1")
+	check.NoError(t, err, "thread search --all")
+	if strings.Contains(stdout, "More results with --offset") {
+		t.Fatalf("pagination hint leaked to stdout:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "More results with --offset 1") {
+		t.Fatalf("expected pagination hint on stderr, got:\n%s", stderr)
+	}
+}
+
+func TestWorkflowHooksHeaderAndSubcommandShortDescriptions(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "hooks-header")
+	wfDir := filepath.Join(repo, ".xocode", "workflows")
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "deploy.yaml"), []byte(`name: deploy
+hooks: [release]
+steps:
+  - id: done
+    type: shell
+    cmd: echo ok
+`), 0o644), "write workflow")
+
+	serveTest(t, home)
+	mustRunCLI(t, home, nil, "project", "add", repo)
+	hooksOut := mustRunCLI(t, home, nil, "workflow", "hooks", "--project", repo)
+	firstLine, _, _ := strings.Cut(hooksOut, "\n")
+	for _, col := range []string{"WORKFLOW", "HOOK", "URL"} {
+		if !strings.Contains(firstLine, col) {
+			t.Fatalf("workflow hooks header missing %q: %q", col, firstLine)
+		}
+	}
+
+	root := cli.NewRootCommand()
+	stubPrefixes := []string{"Pull request ", "Issue ", "Schedule ", "Workflow store ", "Mark a thread "}
+	checkGroup := func(path ...string) {
+		cmd, _, err := root.Find(path)
+		check.NoError(t, err, fmt.Sprintf("find %v", path))
+		for _, sub := range cmd.Commands() {
+			if strings.TrimSpace(sub.Short) == "" {
+				t.Fatalf("command %q has empty Short description", sub.CommandPath())
+			}
+			for _, bad := range stubPrefixes {
+				if strings.HasPrefix(sub.Short, bad) && !(sub.Name() == "read" || sub.Name() == "unread") {
+					t.Fatalf("command %q still has stub Short %q", sub.CommandPath(), sub.Short)
+				}
+			}
+			if sub.Name() == "snooze" || sub.Name() == "unsnooze" {
+				if strings.HasPrefix(sub.Short, "Mark a thread ") {
+					t.Fatalf("command %q has ungrammatical Short %q", sub.CommandPath(), sub.Short)
+				}
+			}
+		}
+	}
+	checkGroup("pr")
+	checkGroup("pr", "checks")
+	checkGroup("issue")
+	checkGroup("schedule")
+	checkGroup("workflow", "store")
+	checkGroup("thread")
 }

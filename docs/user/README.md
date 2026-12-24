@@ -12,7 +12,8 @@ xocode is a single-binary Go CLI and Bubble Tea TUI implementation of **T3 Code'
 - **Providers**: xocode drives the coding agents already installed on your machine, including Claude Code, Codex, locally discovered coding agents, agents installed from the ACP registry, and custom ACP commands. You can switch providers or models mid-thread and delegate tasks across agents.
 - **Projects and scratch threads**: A project points to a local directory or Git repository. When you want a quick isolated space outside any project, start a scratch thread with `--scratch` or `/scratch` under `$XOCODE_HOME/scratch/`.
 - **Threads and worktrees**: Each conversation is a durable thread backed by SQLite WAL state. Run a thread in the project's checkout or pass `--worktree` to isolate it on its own Git branch and working directory so multiple agents can work in parallel.
-- **Permission modes**: Control per thread whether an agent asks before acting (`Supervised`), approves workspace file edits automatically (`Auto-accept edits`), uses automatic review (`Auto`), or runs without prompts (`Full access`), alongside separate Build and Plan interaction modes.
+- **Permission modes**: Control per thread whether an agent asks before acting (`Supervised`), approves workspace file edits automatically (`Auto-accept edits`), uses automatic review (`Auto`), or runs without prompts (`Full access`), alongside separate Build and Plan interaction modes. Both the TUI and CLI accept these friendly names alongside canonical values.
+- **Human-friendly CLI output**: CLI commands print concise human-readable summaries or tables by default and reserve structured JSON for `--json`.
 
 ## Prerequisites and expectations
 

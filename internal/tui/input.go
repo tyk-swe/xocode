@@ -45,15 +45,15 @@ func (m Model) placeholder() string {
 
 func (m Model) composerMeta() composer.Meta {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
-	spec := permissionSpecForMode(runtime)
+	spec := domain.RuntimeModeInfoFor(runtime)
 	meta := composer.Meta{
 		Mode:       interactionLabel(interaction),
 		Accent:     m.modeColor(interaction),
 		Model:      cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
 		Provider:   m.providerDisplayName(instance),
 		Fast:       isFastModeEnabled(selection.Options),
-		Permission: spec.label,
-		Dangerous:  spec.dangerous,
+		Permission: spec.Label,
+		Dangerous:  spec.Dangerous,
 	}
 	if effort := extractEffortFromOptions(selection.Options); effort != "default" {
 		meta.Effort = effort

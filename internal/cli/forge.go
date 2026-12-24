@@ -1,11 +1,13 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -14,6 +16,40 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 )
+
+var prSubcommandShort = map[string]string{
+	"search":    "Search pull requests",
+	"show":      "Show pull request details",
+	"create":    "Create a pull request",
+	"update":    "Update a pull request",
+	"review":    "Submit a pull request review",
+	"comment":   "Comment on a pull request",
+	"resolve":   "Resolve a pull request review thread",
+	"unresolve": "Reopen a pull request review thread",
+	"merge":     "Merge a pull request",
+	"linked":    "List pull requests linked to a thread",
+	"link":      "Link a pull request to a thread",
+	"unlink":    "Unlink a pull request from a thread",
+	"watch":     "Watch a pull request for updates",
+	"unwatch":   "Stop watching a pull request",
+	"guide":     "Show the review guide for a pull request",
+	"generate":  "Generate a review guide for a pull request",
+	"diff":      "Show the diff for a pull request",
+	"checks":    "List checks for a pull request",
+	"logs":      "Show check logs for a pull request",
+	"rerun":     "Rerun checks for a pull request",
+}
+
+var issueSubcommandShort = map[string]string{
+	"search":     "Search project issues",
+	"show":       "Show issue details",
+	"create":     "Create a project issue",
+	"comment":    "Comment on a project issue",
+	"transition": "Change the state of a project issue",
+	"linked":     "List issues linked to a thread",
+	"link":       "Link an issue to a thread",
+	"unlink":     "Unlink an issue from a thread",
+}
 
 type workspaceFlags struct{ project, thread string }
 
@@ -53,7 +89,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 		var title, body, until string
 		var ready bool
 		var comments []string
-		c := &cobra.Command{Use: name + " <number-or-url>", Short: "Pull request " + name, Args: cobra.ExactArgs(1)}
+		c := &cobra.Command{Use: name + " <number-or-url>", Short: prSubcommandShort[name], Args: cobra.ExactArgs(1)}
 		switch name {
 		case "create", "linked":
 			c.Use, c.Args = name, cobra.NoArgs
@@ -149,29 +185,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 				if st.asJSON {
 					return st.writeJSON(cmd, result)
 				}
-				if name == "search" {
-					paginationHint(cmd.ErrOrStderr(), result.Next, result.Truncated)
-					return writeList(st, cmd, result.Items, "No pull requests", "PR\tSTATE\tTITLE\tURL", func(out io.Writer, p forge.PullRequestSummary) {
-						fmt.Fprintf(out, "%d\t%s\t%s\t%s\n", p.Number, p.State, p.Title, p.URL)
-					})
-				}
-				if name == "diff" {
-					fmt.Fprint(cmd.OutOrStdout(), result.PR.DiffPatch)
-					return nil
-				}
-				if name == "logs" {
-					for _, log := range result.Logs {
-						fmt.Fprintln(cmd.OutOrStdout(), log.Name)
-						if log.Log != nil {
-							fmt.Fprintln(cmd.OutOrStdout(), *log.Log)
-						}
-						if log.Detail != nil {
-							fmt.Fprintln(cmd.OutOrStdout(), *log.Detail)
-						}
-					}
-					return nil
-				}
-				return st.writeJSON(cmd, result)
+				return writePRResult(st, cmd, name, result)
 			})
 		}
 		switch name {
@@ -188,6 +202,248 @@ func newPRCmd(st *rootState) *cobra.Command {
 	return root
 }
 
+func writePRResult(st *rootState, cmd *cobra.Command, action string, result forge.PRResult) error {
+	out := cmd.OutOrStdout()
+	switch action {
+	case "search":
+		paginationHint(cmd.ErrOrStderr(), result.Next, result.Truncated)
+		return writeList(st, cmd, result.Items, "No pull requests", "PR\tSTATE\tTITLE\tURL", func(w io.Writer, p forge.PullRequestSummary) {
+			fmt.Fprintf(w, "%d\t%s\t%s\t%s\n", p.Number, p.State, p.Title, p.URL)
+		})
+	case "diff":
+		if result.PR != nil {
+			fmt.Fprint(out, result.PR.DiffPatch)
+		}
+		return nil
+	case "logs":
+		if len(result.Logs) == 0 {
+			fmt.Fprintln(out, "No check logs")
+			return nil
+		}
+		for _, entry := range result.Logs {
+			fmt.Fprintln(out, entry.Name)
+			if entry.Log != nil {
+				fmt.Fprintln(out, *entry.Log)
+			}
+			if entry.Detail != nil {
+				fmt.Fprintln(out, *entry.Detail)
+			}
+		}
+		return nil
+	case "show":
+		paginationHint(cmd.ErrOrStderr(), result.Next, result.Truncated)
+		return writePRDetails(out, result.PR)
+	case "checks":
+		paginationHint(cmd.ErrOrStderr(), result.Next, result.Truncated)
+		var runs []forge.PullRequestCheck
+		if result.PR != nil {
+			runs = result.PR.CheckRuns
+		}
+		return writeList(st, cmd, runs, "No checks", "CHECK\tSTATUS\tCONCLUSION\tURL", func(w io.Writer, c forge.PullRequestCheck) {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", c.Name, c.Status, valueOrDash(c.Conclusion), valueOrDash(c.URL))
+		})
+	case "rerun":
+		return writeList(st, cmd, result.Reruns, "No checks rerun", "CHECK\tRERUN\tDETAIL", func(w io.Writer, r forge.RerunCheckEntry) {
+			detail := "-"
+			if r.Detail != nil && strings.TrimSpace(*r.Detail) != "" {
+				detail = *r.Detail
+			}
+			fmt.Fprintf(w, "%s\t%t\t%s\n", r.Name, r.Rerun, detail)
+		})
+	case "linked":
+		if err := writeList(st, cmd, result.Linked, "No linked pull requests", "PR\tSTATE\tWATCHING\tBRANCHES\tTITLE\tURL", func(w io.Writer, p domain.ThreadLinkedPullRequest) {
+			state := "-"
+			if p.State != nil {
+				state = string(*p.State)
+			}
+			watching := "no"
+			if p.Watching {
+				watching = cmp.Or(string(p.WatchUntil), "yes")
+			}
+			branches := "-"
+			if p.HeadBranch != "" || p.BaseBranch != "" {
+				branches = p.HeadBranch + "->" + p.BaseBranch
+			}
+			fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\t%s\n", p.Number, state, watching, branches, valueOrDash(p.Title), valueOrDash(p.URL))
+		}); err != nil {
+			return err
+		}
+		if len(result.Chains) > 0 {
+			fmt.Fprintln(out, "\nStacks:")
+			for _, chain := range result.Chains {
+				nums := make([]string, len(chain.Numbers))
+				for i, n := range chain.Numbers {
+					nums[i] = "#" + strconv.Itoa(n)
+				}
+				fmt.Fprintf(out, "  %s: %s\n", chain.Repository, strings.Join(nums, " -> "))
+			}
+		}
+		return nil
+	case "guide":
+		return writePRGuide(out, result)
+	case "create":
+		if result.Outcome == "existing" {
+			fmt.Fprintf(out, "Pull request already exists: %s\n", result.URL)
+			return nil
+		}
+		fmt.Fprintf(out, "Created pull request: %s\n", result.URL)
+		return nil
+	case "update":
+		fmt.Fprintf(out, "Updated pull request: %s\n", result.URL)
+		return nil
+	case "review":
+		fmt.Fprintf(out, "Submitted review on %s\n", result.URL)
+		return nil
+	case "comment":
+		fmt.Fprintf(out, "Posted comment on %s\n", result.URL)
+		return nil
+	case "resolve":
+		fmt.Fprintf(out, "Resolved review thread on %s\n", result.URL)
+		return nil
+	case "unresolve":
+		fmt.Fprintf(out, "Reopened review thread on %s\n", result.URL)
+		return nil
+	case "merge":
+		fmt.Fprintf(out, "Merge pull request %s (%s)\n", result.URL, cmp.Or(result.Outcome, "submitted"))
+		return nil
+	case "link":
+		if result.Outcome == "already linked" {
+			fmt.Fprintf(out, "Pull request already linked: %s\n", result.URL)
+			return nil
+		}
+		fmt.Fprintf(out, "Linked pull request: %s\n", result.URL)
+		return nil
+	case "unlink":
+		if result.Outcome == "not linked" {
+			fmt.Fprintf(out, "Pull request was not linked: %s\n", result.URL)
+			return nil
+		}
+		fmt.Fprintf(out, "Unlinked pull request: %s\n", result.URL)
+		return nil
+	case "watch":
+		if len(result.Linked) > 0 && result.Linked[0].WatchUntil != "" {
+			fmt.Fprintf(out, "Watching pull request %s (until %s)\n", result.URL, result.Linked[0].WatchUntil)
+			return nil
+		}
+		fmt.Fprintf(out, "Watching pull request: %s\n", result.URL)
+		return nil
+	case "unwatch":
+		fmt.Fprintf(out, "Stopped watching pull request: %s\n", result.URL)
+		return nil
+	case "generate":
+		fmt.Fprintf(out, "Review guide for %s: %s\n", result.URL, cmp.Or(result.Outcome, "started"))
+		return nil
+	default:
+		fmt.Fprintf(out, "%s %s\n", cmp.Or(result.Outcome, action), result.URL)
+		return nil
+	}
+}
+
+func writePRDetails(out io.Writer, pr *forge.PullRequestReadResult) error {
+	if pr == nil {
+		fmt.Fprintln(out, "No pull request details returned.")
+		return nil
+	}
+	state := string(pr.State)
+	if pr.IsDraft {
+		state += " (draft)"
+	}
+	fmt.Fprintf(out, "#%d %s [%s]\n", pr.Number, pr.Title, cmp.Or(state, "-"))
+	if pr.URL != "" {
+		fmt.Fprintf(out, "URL:           %s\n", pr.URL)
+	}
+	if pr.Author != "" {
+		fmt.Fprintf(out, "Author:        %s\n", pr.Author)
+	}
+	if pr.HeadBranch != "" || pr.BaseBranch != "" {
+		fmt.Fprintf(out, "Branches:      %s -> %s\n", valueOrDash(pr.HeadBranch), valueOrDash(pr.BaseBranch))
+	}
+	if pr.HeadSHA != "" {
+		fmt.Fprintf(out, "Head SHA:      %s\n", pr.HeadSHA)
+	}
+	if pr.Mergeability != "" {
+		fmt.Fprintf(out, "Mergeability:  %s\n", pr.Mergeability)
+	}
+	if pr.AutoMergeEnabled != nil {
+		fmt.Fprintf(out, "Auto-merge:    %t\n", *pr.AutoMergeEnabled)
+	}
+	if pr.ReviewDecision != "" {
+		fmt.Fprintf(out, "Review:        %s\n", pr.ReviewDecision)
+	}
+	checkLine := fmt.Sprintf("%d passed, %d pending, %d failed", pr.ChecksPassed, pr.ChecksPending, len(pr.ChecksFailed))
+	if len(pr.ChecksFailed) > 0 {
+		checkLine += " (" + strings.Join(pr.ChecksFailed, ", ") + ")"
+	}
+	fmt.Fprintf(out, "Checks:        %s\n", checkLine)
+	if pr.UnresolvedThreads > 0 {
+		fmt.Fprintf(out, "Unresolved:    %d review threads\n", pr.UnresolvedThreads)
+	}
+	if strings.TrimSpace(pr.Body) != "" {
+		fmt.Fprintf(out, "\n%s\n", strings.TrimSpace(pr.Body))
+	}
+	if len(pr.Comments) > 0 {
+		fmt.Fprintf(out, "\nComments (%d):\n", len(pr.Comments))
+		for _, c := range pr.Comments {
+			author := cmp.Or(c.Author, "unknown")
+			fmt.Fprintf(out, "  - %s (%s): %s\n", author, valueOrDash(c.CreatedAt), truncateText(strings.TrimSpace(c.Body), 160))
+		}
+	}
+	if len(pr.ReviewThreads) > 0 {
+		fmt.Fprintf(out, "\nReview Threads (%d):\n", len(pr.ReviewThreads))
+		for _, rt := range pr.ReviewThreads {
+			status := "open"
+			if rt.IsResolved {
+				status = "resolved"
+			}
+			loc := rt.Path
+			if rt.Line != nil {
+				loc = fmt.Sprintf("%s:%d", rt.Path, *rt.Line)
+			}
+			fmt.Fprintf(out, "  - [%s] %s (%s)\n", status, valueOrDash(loc), rt.ID)
+			for _, c := range rt.Comments {
+				fmt.Fprintf(out, "      %s: %s\n", cmp.Or(c.Author, "unknown"), truncateText(strings.TrimSpace(c.Body), 140))
+			}
+		}
+	}
+	if pr.DiffPatch != "" {
+		fmt.Fprintf(out, "\nDiff:\n%s", pr.DiffPatch)
+	}
+	return nil
+}
+
+func writePRGuide(out io.Writer, result forge.PRResult) error {
+	if result.Guide == nil || (result.Guide.Guide == nil && result.Guide.Run == nil) {
+		fmt.Fprintf(out, "No review guide available for %s\n", result.URL)
+		return nil
+	}
+	fmt.Fprintf(out, "Pull Request:  %s\n", cmp.Or(result.URL, fmt.Sprintf("#%d", result.Guide.Number)))
+	if result.Head != "" {
+		fmt.Fprintf(out, "Current Head:  %s\n", result.Head)
+	}
+	if result.Stale {
+		fmt.Fprintln(out, "Status:        stale")
+	}
+	if result.Guide.Run != nil {
+		line := result.Guide.Run.Status
+		if result.Guide.Run.Error != "" {
+			line += " (" + result.Guide.Run.Error + ")"
+		}
+		fmt.Fprintf(out, "Run:           %s\n", line)
+	}
+	if g := result.Guide.Guide; g != nil {
+		if strings.TrimSpace(g.Summary) != "" {
+			fmt.Fprintf(out, "\n%s\n", strings.TrimSpace(g.Summary))
+		}
+		for _, s := range g.Sections {
+			fmt.Fprintf(out, "\n## %s\n%s\n", s.Title, strings.TrimSpace(s.Summary))
+			if len(s.Files) > 0 {
+				fmt.Fprintf(out, "Files: %s\n", strings.Join(s.Files, ", "))
+			}
+		}
+	}
+	return nil
+}
+
 func paginationHint(out io.Writer, next *int, truncated bool) {
 	if next != nil {
 		fmt.Fprintf(out, "More results with --cursor %d\n", *next)
@@ -202,7 +458,7 @@ func newIssueCmd(st *rootState) *cobra.Command {
 	flags.bind(root)
 	for _, name := range []string{"search", "show", "create", "comment", "transition", "linked", "link", "unlink"} {
 		var in forge.IssueRequest
-		c := &cobra.Command{Use: name + " <key-or-url>", Short: "Issue " + name, Args: cobra.ExactArgs(1)}
+		c := &cobra.Command{Use: name + " <key-or-url>", Short: issueSubcommandShort[name], Args: cobra.ExactArgs(1)}
 		f := c.Flags()
 		switch name {
 		case "search":
@@ -244,16 +500,93 @@ func newIssueCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				if !st.asJSON && name == "search" {
-					paginationHint(cmd.ErrOrStderr(), result.Next, result.Truncated)
-					return writeList(st, cmd, result.Items, "No issues", "KEY\tSTATE\tTITLE\tURL", func(out io.Writer, p forge.IssueItem) {
-						fmt.Fprintf(out, "%s\t%s\t%s\t%s\n", p.Key, p.State, p.Title, p.URL)
-					})
+				if st.asJSON {
+					return st.writeJSON(cmd, result)
 				}
-				return st.writeJSON(cmd, result)
+				return writeIssueResult(st, cmd, name, result)
 			})
 		}
 		root.AddCommand(c)
 	}
 	return root
+}
+
+func writeIssueResult(st *rootState, cmd *cobra.Command, action string, result forge.IssueResult) error {
+	out := cmd.OutOrStdout()
+	switch action {
+	case "search":
+		paginationHint(cmd.ErrOrStderr(), result.Next, result.Truncated)
+		return writeList(st, cmd, result.Items, "No issues", "KEY\tSTATE\tTITLE\tURL", func(w io.Writer, p forge.IssueItem) {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Key, p.State, p.Title, p.URL)
+		})
+	case "show":
+		return writeIssueDetails(out, result.Issue)
+	case "create":
+		if result.Issue == nil {
+			fmt.Fprintln(out, "Created issue")
+			return nil
+		}
+		fmt.Fprintf(out, "Created issue %s: %s (%s)\n", result.Issue.Key, result.Issue.Title, valueOrDash(result.Issue.URL))
+		return nil
+	case "comment":
+		if result.Issue == nil {
+			fmt.Fprintln(out, "Commented on issue")
+			return nil
+		}
+		fmt.Fprintf(out, "Commented on issue %s (%s)\n", result.Issue.Key, valueOrDash(result.Issue.URL))
+		return nil
+	case "transition":
+		if result.Issue == nil {
+			fmt.Fprintln(out, "Updated issue state")
+			return nil
+		}
+		fmt.Fprintf(out, "Updated issue %s state to %s (%s)\n", result.Issue.Key, valueOrDash(result.Issue.State), valueOrDash(result.Issue.URL))
+		return nil
+	case "linked":
+		return writeList(st, cmd, result.Linked, "No linked issues", "KEY\tSTATE\tTITLE\tURL", func(w io.Writer, l domain.ThreadLinkedIssue) {
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", l.Key, valueOrDash(l.State), valueOrDash(l.Title), valueOrDash(l.URL))
+		})
+	case "link":
+		if result.Outcome == "already linked" {
+			fmt.Fprintln(out, "Issue already linked")
+			return nil
+		}
+		if len(result.Linked) > 0 {
+			l := result.Linked[0]
+			fmt.Fprintf(out, "Linked issue %s (%s)\n", cmp.Or(l.Key, l.URL), valueOrDash(l.URL))
+			return nil
+		}
+		fmt.Fprintln(out, "Linked issue")
+		return nil
+	case "unlink":
+		fmt.Fprintln(out, "Unlinked issue")
+		return nil
+	default:
+		fmt.Fprintf(out, "%s\n", cmp.Or(result.Outcome, action))
+		return nil
+	}
+}
+
+func writeIssueDetails(out io.Writer, item *forge.IssueItem) error {
+	if item == nil {
+		fmt.Fprintln(out, "No issue details returned.")
+		return nil
+	}
+	fmt.Fprintf(out, "%s: %s [%s]\n", item.Key, item.Title, valueOrDash(item.State))
+	if item.URL != "" {
+		fmt.Fprintf(out, "URL:        %s\n", item.URL)
+	}
+	if len(item.Labels) > 0 {
+		fmt.Fprintf(out, "Labels:     %s\n", strings.Join(item.Labels, ", "))
+	}
+	if len(item.Assignees) > 0 {
+		fmt.Fprintf(out, "Assignees:  %s\n", strings.Join(item.Assignees, ", "))
+	}
+	if item.UpdatedAt != "" {
+		fmt.Fprintf(out, "Updated:    %s\n", item.UpdatedAt)
+	}
+	if strings.TrimSpace(item.Body) != "" {
+		fmt.Fprintf(out, "\n%s\n", strings.TrimSpace(item.Body))
+	}
+	return nil
 }
