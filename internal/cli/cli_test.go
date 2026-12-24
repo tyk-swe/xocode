@@ -423,10 +423,11 @@ steps:
 	if err := json.Unmarshal([]byte(out), &signalResp); err != nil || signalResp.Run.ID != signalRunResp.Run.ID || signalResp.Run.Status != domain.WorkflowRunPaused {
 		t.Fatalf("expected the signal to resume the run into its ask, got %s (err=%v)", out, err)
 	}
-	if _, _, err := runCLI(t, homeDir, adapters,
-		"workflow", "signal", "--workflow", "cli-signal", "--channel", "cli-published", "--value", `"again"`,
-	); err == nil || !strings.Contains(err.Error(), "nothing is waiting") {
-		t.Fatalf("expected a signal with nothing waiting to fail, got %v", err)
+	out = mustRunCLI(t, homeDir, adapters,
+		"workflow", "signal", "--workflow", "cli-signal", "--channel", "cli-published", "--value", `"again"`, "--json",
+	)
+	if !strings.Contains(out, `"buffered": true`) {
+		t.Fatalf("expected a signal with nothing waiting to buffer, got %s", out)
 	}
 	out = mustRunCLI(t, homeDir, adapters,
 		"workflow", "withdraw", string(signalRunResp.Run.ID), "confirm", "--reason", "too late", "--json",

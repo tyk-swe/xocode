@@ -25,6 +25,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -2180,5 +2181,204 @@ func TestWorkflowAgentStepReturnsFinalAssistantMessageOnly(t *testing.T) {
 	check.NoError(t, err, "AdoptAgentStep")
 	if !ok || adopted.Output != "approved" {
 		t.Fatalf("workflow agent output = (%q, ok=%v), want final message only %q", adopted.Output, ok, "approved")
+	}
+}
+
+func TestWorkflowAgentStepOutputSchemaAndQuietNudge(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+
+	mockAdapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithDefaultScript(mock.TurnScript{WaitForSteer: true, TextDeltas: []string{"done"}}),
+	)
+	a := openMockApp(t, ctx, homeDir, mockAdapter, app.WithWorkerCount(2))
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	check.NoError(t, err, "EnsureProject")
+
+	wfDir := filepath.Join(repoDir, config.DefaultDirName, config.WorkflowsDirName)
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+	wfYAML := `name: typed-review
+steps:
+  - id: review
+    type: agent
+    provider: mock
+    quiet: "600ms"
+    prompt: "Check the patch."
+    output_schema:
+      type: object
+      required: [verdict]
+      properties:
+        verdict:
+          enum: [ready, revise]
+  - id: echo_verdict
+    type: shell
+    cmd: "printf '%s' {{shellQuote (index .Steps.review.Value \"verdict\")}}"
+`
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "typed-review.yaml"), []byte(wfYAML), 0o644), "write workflow")
+
+	runCh := make(chan domain.WorkflowRun, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		run, err := a.StartWorkflow(ctx, project.ID, "typed-review", nil, "")
+		runCh <- run
+		errCh <- err
+	}()
+
+	var threadID domain.ThreadID
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		calls := mockAdapter.StartCalls()
+		if len(calls) > 0 {
+			threadID = calls[0].ThreadID
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for agent turn to start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if _, err := a.Engine().Runs.SubmitValidatedRunOutput(ctx, threadID, `{"verdict":"invalid"}`); err == nil {
+		t.Fatal("expected schema validation to reject invalid verdict")
+	}
+	_, err = a.Engine().Runs.SubmitValidatedRunOutput(ctx, threadID, `{"verdict":"ready"}`)
+	check.NoError(t, err, "SubmitValidatedRunOutput")
+
+	check.NoError(t, <-errCh, "StartWorkflow")
+	run := <-runCh
+	if run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected typed-review workflow completed, got %s (%s)", run.Status, run.Detail)
+	}
+	steers := mockAdapter.SteerCalls()
+	if len(steers) != 1 || !strings.Contains(steers[0].Message.Text, "You have been quiet") {
+		t.Fatalf("expected 1 quiet nudge steer call, got %+v", steers)
+	}
+	detail, ok, err := a.WorkflowRun(ctx, run.ID)
+	check.NoError(t, err, "WorkflowRun")
+	if !ok || len(detail.Steps) != 2 || detail.Steps[1].Output != "ready" {
+		t.Fatalf("expected downstream step to receive validated verdict ready, got %+v", detail.Steps)
+	}
+}
+
+type fakeTriggerForgeClient struct {
+	forge.Client
+	issues []forge.IssueItem
+	prs    []forge.PullRequestSummary
+}
+
+func (f fakeTriggerForgeClient) Available(context.Context, string) bool { return true }
+
+func (f fakeTriggerForgeClient) ListIssues(context.Context, string, string, string, int) ([]forge.IssueItem, error) {
+	return slices.Clone(f.issues), nil
+}
+
+func (f fakeTriggerForgeClient) ListPRs(context.Context, string, string, string, int) ([]forge.PullRequestSummary, error) {
+	return slices.Clone(f.prs), nil
+}
+
+func TestWorkflowScheduleAndForgeTriggersDeduplicateAcrossRestarts(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+
+	wfDir := filepath.Join(repoDir, config.DefaultDirName, config.WorkflowsDirName)
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+	wfYAML := `name: auto-triage
+triggers:
+  - type: schedule
+    every: "1h"
+  - type: issue
+    state: open
+    labels: [triage]
+  - type: pull_request
+    state: open
+    draft: false
+steps:
+  - id: log
+    type: shell
+    cmd: "printf '%s' {{shellQuote (index .Inputs.trigger \"type\")}}"
+`
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "auto-triage.yaml"), []byte(wfYAML), 0o644), "write workflow")
+
+	fakeForge := fakeTriggerForgeClient{
+		issues: []forge.IssueItem{
+			{Key: "42", Title: "Crash on startup", State: "open", Labels: []string{"triage", "bug"}},
+			{Key: "43", Title: "Ignored label", State: "open", Labels: []string{"docs"}},
+		},
+		prs: []forge.PullRequestSummary{
+			{Number: 10, Title: "Ready PR", State: domain.PullRequestStateOpen, IsDraft: false},
+			{Number: 11, Title: "Draft PR", State: domain.PullRequestStateOpen, IsDraft: true},
+		},
+	}
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	a1 := openMockApp(t, ctx, homeDir, mockAdapter, app.WithForgeClient(fakeForge))
+	project, _, err := a1.EnsureProject(ctx, repoDir)
+	check.NoError(t, err, "EnsureProject")
+
+	slotTime := time.Now().UTC().Truncate(time.Hour).Add(time.Minute)
+	a1.PollWorkflowScheduleTriggers(ctx, slotTime)
+	a1.PollWorkflowForgeTriggers(ctx)
+	untrusted, err := a1.ListWorkflowRuns(ctx, project.ID, "")
+	check.NoError(t, err, "list before trigger approval")
+	if len(untrusted) != 0 {
+		t.Fatal("registering a project started unapproved workflows")
+	}
+	_, err = a1.ConfigureProject(ctx, project.ID, app.ProjectConfigPatch{WorkflowTriggers: new(true)})
+	check.NoError(t, err, "approve workflow triggers")
+	a1.PollWorkflowScheduleTriggers(ctx, slotTime)
+	a1.PollWorkflowForgeTriggers(ctx)
+	// Second poll in same slot and with same issues/PRs must not duplicate.
+	a1.PollWorkflowScheduleTriggers(ctx, slotTime.Add(2*time.Minute))
+	a1.PollWorkflowForgeTriggers(ctx)
+
+	waitRunCount := func(a *app.App, want int) []domain.WorkflowRun {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			runs, err := a.ListWorkflowRuns(ctx, project.ID, "")
+			check.NoError(t, err, "ListWorkflowRuns")
+			allDone := len(runs) == want
+			for _, r := range runs {
+				if r.Status != domain.WorkflowRunCompleted {
+					allDone = false
+				}
+			}
+			if allDone {
+				return runs
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("expected %d completed runs, got %d (%+v)", want, len(runs), runs)
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+	waitRunCount(a1, 3)
+	check.NoError(t, a1.Close(ctx), "Close a1")
+
+	// Reopen App on same homeDir and poll again; deterministic dedupe keys prevent duplicates.
+	a2 := openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")), app.WithForgeClient(fakeForge))
+	a2.PollWorkflowScheduleTriggers(ctx, slotTime.Add(4*time.Minute))
+	a2.PollWorkflowForgeTriggers(ctx)
+	runsAfterRestart := waitRunCount(a2, 3)
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "auto-triage.yaml"), []byte(strings.Replace(wfYAML, "printf", "echo", 1)), 0o644), "edit triggered workflow")
+	a2.PollWorkflowScheduleTriggers(ctx, slotTime.Add(time.Hour))
+	afterEdit, err := a2.ListWorkflowRuns(ctx, project.ID, "")
+	check.NoError(t, err, "list after edit")
+	if len(afterEdit) != len(runsAfterRestart) {
+		t.Fatal("an edited workflow ran automatically without renewed approval")
+	}
+	if len(runsAfterRestart) != 3 {
+		t.Fatalf("expected 3 runs after restart without duplicates, got %d", len(runsAfterRestart))
 	}
 }

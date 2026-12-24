@@ -26,12 +26,25 @@ const (
 	maxWatchRepoConcurrency = 4
 )
 
+type WatcherOption func(*Watcher)
+
+type PollHook func(ctx context.Context, projects []domain.Project)
+
+func WithPollHook(fn PollHook) WatcherOption {
+	return func(w *Watcher) {
+		if fn != nil {
+			w.pollHooks = append(w.pollHooks, fn)
+		}
+	}
+}
+
 type Watcher struct {
-	store   *store.Store
-	threads *orchestrator.Threads
-	runs    *orchestrator.Runs
-	client  Client
-	now     func() time.Time
+	store     *store.Store
+	threads   *orchestrator.Threads
+	runs      *orchestrator.Runs
+	client    Client
+	now       func() time.Time
+	pollHooks []PollHook
 
 	mu             sync.Mutex
 	cancel         context.CancelFunc
@@ -39,8 +52,8 @@ type Watcher struct {
 	hostCooldownTo map[string]time.Time
 }
 
-func NewWatcher(st *store.Store, threads *orchestrator.Threads, runs *orchestrator.Runs, client Client) *Watcher {
-	return &Watcher{
+func NewWatcher(st *store.Store, threads *orchestrator.Threads, runs *orchestrator.Runs, client Client, opts ...WatcherOption) *Watcher {
+	w := &Watcher{
 		store:          st,
 		threads:        threads,
 		runs:           runs,
@@ -48,6 +61,12 @@ func NewWatcher(st *store.Store, threads *orchestrator.Threads, runs *orchestrat
 		now:            func() time.Time { return time.Now().UTC() },
 		hostCooldownTo: map[string]time.Time{},
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(w)
+		}
+	}
+	return w
 }
 
 func (w *Watcher) Start(ctx context.Context) {
@@ -111,6 +130,12 @@ func (w *Watcher) pollOnce(ctx context.Context) {
 		return
 	}
 	w.linkBranchPullRequests(ctx, unsettled, refreshed, roots)
+	for _, hook := range w.pollHooks {
+		if ctx.Err() != nil {
+			return
+		}
+		hook(ctx, projects)
+	}
 }
 
 func (w *Watcher) syncBranches(ctx context.Context, shells []domain.ThreadShell) []domain.ThreadShell {

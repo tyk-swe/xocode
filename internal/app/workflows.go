@@ -83,6 +83,14 @@ func (a *App) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value 
 	return a.workflows.Signal(ctx, wait, decoded)
 }
 
+func (a *App) SendWorkflowSignal(ctx context.Context, projectID domain.ProjectID, address workflow.SignalAddress, value json.RawMessage) (workflow.SignalResult, error) {
+	decoded, err := domain.DecodeJSONWithNumbers[any](value)
+	if err != nil {
+		return workflow.SignalResult{}, fmt.Errorf("parse --value as JSON: %w", err)
+	}
+	return a.workflows.SendSignal(ctx, projectID, address, decoded, workflow.ResumeOptions{})
+}
+
 func (a *App) WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, reason string) (domain.WorkflowRun, error) {
 	return a.workflows.Withdraw(ctx, wait, reason)
 }

@@ -3276,21 +3276,35 @@ func TestSignalRetryResumesTheDeliveredWaitAfterCapacityReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	signal := map[string]any{"action": "signal", "signalId": "retry", "workflow": "gate", "channel": "build", "value": "observed"}
+	var signaledOnce sync.Once
 	block := workflow.NewRunner(h.Store, nil, workflow.WithOnEvent(func(ev workflow.Event) {
 		if ev.Type != workflow.EventRunStarted {
 			return
 		}
-		if text, failed := call(t, session, "xo_workflow", signal); !failed || !strings.Contains(text, "delivered") {
-			t.Fatalf("should have delivered the signal before hitting the concurrency limit: %s", text)
-		}
+		signaledOnce.Do(func() {
+			queued := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", signal)
+			if queued.Run.ID != first.ID || queued.Run.Status != domain.WorkflowRunPending {
+				t.Fatalf("should have queued the signaled run behind the concurrency limit: %+v", queued.Run)
+			}
+		})
 	}))
 	second, err := block.Start(t.Context(), def, h.Project.ID, h.RepoDir, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", signal)
-	if result.Run.ID != first.ID || result.Run.Status != domain.WorkflowRunCompleted {
-		t.Fatalf("retry left the first workflow %s", result.Run.Status)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		result := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", signal)
+		if result.Run.ID != first.ID {
+			t.Fatalf("retry reached wrong workflow %s", result.Run.ID)
+		}
+		if result.Run.Status == domain.WorkflowRunCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("retry left the first workflow %s", result.Run.Status)
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	other := reply[struct{ Run domain.WorkflowRun }](t, session, "xo_workflow", map[string]any{"action": "read", "runId": second.ID})
 	if other.Run.Status != domain.WorkflowRunWaiting {
@@ -4704,5 +4718,133 @@ exit 0
 	logText := string(rawLog)
 	if strings.Contains(logText, "--help") || strings.Contains(logText, "run view") || strings.Contains(logText, "issue view") || strings.Contains(logText, "api --method") {
 		t.Fatalf("gh received injected flags or traversed API path:\n%s", logText)
+	}
+}
+
+func TestWebhookTokensPersistAcrossRestartsDeduplicateAndRateLimit(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	home := t.TempDir()
+	h := testkit.NewScenarioHarness(t)
+
+	workflowsDir := filepath.Join(h.RepoDir, config.DefaultDirName, config.WorkflowsDirName)
+	if err := os.MkdirAll(workflowsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wfYAML := `name: gh-triage
+hooks: [github]
+steps:
+  - id: ack
+    type: shell
+    cmd: "echo ok"
+`
+	if err := os.WriteFile(filepath.Join(workflowsDir, "gh-triage.yaml"), []byte(wfYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC)
+	hookClock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	runner := workflow.NewRunner(h.Store, nil)
+	defer func() { _ = runner.Shutdown(ctx) }()
+
+	startServer := func() *mcpserver.Server {
+		srv := mcpserver.New(mcpserver.Config{
+			RunDir:    filepath.Join(t.TempDir(), "run"),
+			HookClock: hookClock,
+		})
+		err := srv.Serve(mcpserver.Backend{
+			Engine:    h.Engine,
+			Store:     h.Store,
+			Registry:  h.Registry,
+			Workflows: runner,
+			Config:    func() config.Config { return config.Config{HomeDir: home} },
+		})
+		if err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		return srv
+	}
+
+	srv1 := startServer()
+	url1, ok := srv1.PublishHook(h.Project.ID, "gh-triage", "github")
+	if !ok {
+		t.Fatal("PublishHook on srv1 failed")
+	}
+	_, token1, found := strings.Cut(url1, "/hooks/")
+	if !found || token1 == "" {
+		t.Fatalf("unexpected hook URL %q", url1)
+	}
+	_ = srv1.Shutdown(ctx)
+
+	// Restart server on the same SQLite store and verify token persists.
+	srv2 := startServer()
+	defer func() { _ = srv2.Shutdown(ctx) }()
+	url2, ok := srv2.PublishHook(h.Project.ID, "gh-triage", "github")
+	if !ok {
+		t.Fatal("PublishHook on srv2 failed")
+	}
+	_, token2, _ := strings.Cut(url2, "/hooks/")
+	if token1 != token2 {
+		t.Fatalf("webhook token changed across restart: before=%q after=%q", token1, token2)
+	}
+
+	postHook := func(deliveryID string) (int, domain.WorkflowRunID) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url2, strings.NewReader(`{"action":"opened"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if deliveryID != "" {
+			req.Header.Set("X-GitHub-Delivery", deliveryID)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var reply struct {
+			RunID domain.WorkflowRunID `json:"runId"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&reply)
+		return resp.StatusCode, reply.RunID
+	}
+
+	// Deduplication via X-GitHub-Delivery.
+	status1, runID1 := postHook("delivery-abc-123")
+	status2, runID2 := postHook("delivery-abc-123")
+	if status1 != http.StatusAccepted || status2 != http.StatusAccepted {
+		t.Fatalf("expected 202 for initial and retried delivery, got %d and %d", status1, status2)
+	}
+	if runID1 == "" || runID1 != runID2 {
+		t.Fatalf("expected deduplicated retry to return same runId, got %q and %q", runID1, runID2)
+	}
+	runs, err := h.Store.Workflows().ListRuns(ctx, store.WorkflowRunFilter{ProjectID: h.Project.ID})
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("expected 1 run after deduplicated delivery, got %d (err=%v)", len(runs), err)
+	}
+
+	// 2 requests already consumed in current minute window; 58 more succeed, 61st returns 429.
+	for i := range 58 {
+		stCode, _ := postHook(fmt.Sprintf("burst-%d", i))
+		if stCode != http.StatusAccepted {
+			t.Fatalf("request %d within 60/min limit returned %d, want 202", i+3, stCode)
+		}
+	}
+	if stCode, _ := postHook("burst-over-limit"); stCode != http.StatusTooManyRequests {
+		t.Fatalf("61st request in 1 minute returned %d, want 429", stCode)
+	}
+
+	// Advancing clock past 1 minute resets rate limit window.
+	clockMu.Lock()
+	now = now.Add(61 * time.Second)
+	clockMu.Unlock()
+	if stCode, _ := postHook("after-window"); stCode != http.StatusAccepted {
+		t.Fatalf("request after rate limit window returned %d, want 202", stCode)
 	}
 }

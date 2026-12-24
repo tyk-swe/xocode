@@ -18,6 +18,7 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/santhosh-tekuri/jsonschema/v6"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"gopkg.in/yaml.v3"
@@ -41,6 +42,59 @@ const (
 	InputTypeBool   InputType = "bool"
 )
 
+type TriggerType string
+
+const (
+	TriggerTypeSchedule    TriggerType = "schedule"
+	TriggerTypeIssue       TriggerType = "issue"
+	TriggerTypePullRequest TriggerType = "pull_request"
+)
+
+type PoolSpec struct {
+	Concurrency int `yaml:"concurrency" json:"concurrency"`
+}
+
+func (p *PoolSpec) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind == yaml.ScalarNode {
+		var limit int
+		if err := node.Decode(&limit); err != nil {
+			return fmt.Errorf("pool concurrency must be an integer: %w", err)
+		}
+		p.Concurrency = limit
+		return nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return errors.New("pool definition must be an integer or mapping")
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		key := node.Content[i].Value
+		if key != "concurrency" {
+			return fmt.Errorf("unknown field %q in pool definition", key)
+		}
+	}
+	type rawPool PoolSpec
+	var raw rawPool
+	if err := node.Decode(&raw); err != nil {
+		return err
+	}
+	*p = PoolSpec(raw)
+	return nil
+}
+
+type TriggerSpec struct {
+	Type      TriggerType    `yaml:"type" json:"type"`
+	Every     string         `yaml:"every,omitempty" json:"every,omitempty"`
+	TimeOfDay string         `yaml:"time_of_day,omitempty" json:"timeOfDay,omitempty"`
+	TimeZone  string         `yaml:"time_zone,omitempty" json:"timeZone,omitempty"`
+	Weekdays  []int          `yaml:"weekdays,omitempty" json:"weekdays,omitempty"`
+	State     string         `yaml:"state,omitempty" json:"state,omitempty"`
+	Query     string         `yaml:"query,omitempty" json:"query,omitempty"`
+	Labels    []string       `yaml:"labels,omitempty" json:"labels,omitempty"`
+	Draft     *bool          `yaml:"draft,omitempty" json:"draft,omitempty"`
+	Limit     int            `yaml:"limit,omitempty" json:"limit,omitempty"`
+	Inputs    map[string]any `yaml:"inputs,omitempty" json:"inputs,omitempty"`
+}
+
 type Definition struct {
 	Tags        []string             `yaml:"tags,omitempty" json:"tags,omitempty"`
 	Subject     string               `yaml:"subject,omitempty" json:"subject,omitempty"`
@@ -49,8 +103,10 @@ type Definition struct {
 	Description string               `yaml:"description,omitempty" json:"description,omitempty"`
 	Title       string               `yaml:"title,omitempty" json:"title,omitempty"`
 	Concurrency int                  `yaml:"concurrency,omitempty" json:"concurrency,omitempty"`
+	Pools       map[string]PoolSpec  `yaml:"pools,omitempty" json:"pools,omitempty"`
 	Inputs      map[string]InputSpec `yaml:"inputs,omitempty" json:"inputs,omitempty"`
 	Hooks       []string             `yaml:"hooks,omitempty" json:"hooks,omitempty"`
+	Triggers    []TriggerSpec        `yaml:"triggers,omitempty" json:"triggers,omitempty"`
 	Steps       []StepSpec           `yaml:"steps" json:"steps"`
 
 	SourcePath string `yaml:"-" json:"sourcePath,omitempty"`
@@ -86,6 +142,7 @@ type StepSpec struct {
 	Description string   `yaml:"description,omitempty" json:"description,omitempty"`
 	When        string   `yaml:"when,omitempty" json:"when,omitempty"`
 	Retries     int      `yaml:"retries,omitempty" json:"retries,omitempty"`
+	Pool        string   `yaml:"pool,omitempty" json:"pool,omitempty"`
 
 	Cmd     string            `yaml:"cmd,omitempty" json:"cmd,omitempty"`
 	Command string            `yaml:"command,omitempty" json:"command,omitempty"`
@@ -99,6 +156,8 @@ type StepSpec struct {
 	RuntimeMode     domain.RuntimeMode        `yaml:"runtime_mode,omitempty" json:"runtimeMode,omitempty"`
 	InteractionMode domain.InteractionMode    `yaml:"interaction_mode,omitempty" json:"interactionMode,omitempty"`
 	Worktree        bool                      `yaml:"worktree,omitempty" json:"worktree,omitempty"`
+	OutputSchema    map[string]any            `yaml:"output_schema,omitempty" json:"outputSchema,omitempty"`
+	Quiet           string                    `yaml:"quiet,omitempty" json:"quiet,omitempty"`
 
 	Title    string            `yaml:"title,omitempty" json:"title,omitempty"`
 	Choices  []AskChoiceSpec   `yaml:"choices,omitempty" json:"choices,omitempty"`
@@ -198,6 +257,11 @@ func normalizeDefinition(def *Definition) {
 			def.Inputs[name] = spec
 		}
 	}
+	for i := range def.Triggers {
+		if def.Triggers[i].Type == "pr" {
+			def.Triggers[i].Type = TriggerTypePullRequest
+		}
+	}
 	for i := range def.Steps {
 		if def.Steps[i].ID == "" && def.Steps[i].Name != "" {
 			def.Steps[i].ID = def.Steps[i].Name
@@ -253,13 +317,28 @@ func validateDefinitionBody(def Definition) error {
 		}
 	}
 
+	for poolName, pool := range def.Pools {
+		if strings.TrimSpace(poolName) == "" {
+			return errors.New("pool name must not be empty")
+		}
+		if pool.Concurrency < 1 {
+			return fmt.Errorf("pool %q concurrency must be >= 1, got %d", poolName, pool.Concurrency)
+		}
+	}
+
+	for i, trigger := range def.Triggers {
+		if err := validateTrigger(i, trigger); err != nil {
+			return err
+		}
+	}
+
 	if len(def.Steps) == 0 {
 		return errors.New("must define at least one step")
 	}
 
 	seenIDs := make(map[string]int, len(def.Steps))
 	for i, step := range def.Steps {
-		if err := validateStep(i, step, seenIDs); err != nil {
+		if err := validateStep(i, step, def.Pools, seenIDs); err != nil {
 			return err
 		}
 		seenIDs[step.ID] = i
@@ -267,7 +346,77 @@ func validateDefinitionBody(def Definition) error {
 	return validateAskRoutingTargets(def.Steps, seenIDs)
 }
 
-func validateStep(idx int, step StepSpec, seenIDs map[string]int) error {
+func validateTrigger(idx int, t TriggerSpec) error {
+	switch t.Type {
+	case TriggerTypeSchedule:
+		hasEvery := strings.TrimSpace(t.Every) != ""
+		hasTime := strings.TrimSpace(t.TimeOfDay) != ""
+		if hasEvery == hasTime {
+			return fmt.Errorf("trigger[%d] schedule must specify either every or time_of_day", idx)
+		}
+		if hasEvery {
+			dur, err := time.ParseDuration(strings.TrimSpace(t.Every))
+			if err != nil || dur < time.Second {
+				return fmt.Errorf("trigger[%d] schedule every must be a duration >= 1s, got %q", idx, t.Every)
+			}
+		}
+		if hasTime {
+			if _, err := time.Parse("15:04", strings.TrimSpace(t.TimeOfDay)); err != nil {
+				return fmt.Errorf("trigger[%d] schedule time_of_day must be HH:MM, got %q", idx, t.TimeOfDay)
+			}
+			if tz := strings.TrimSpace(t.TimeZone); tz != "" {
+				if _, err := time.LoadLocation(tz); err != nil {
+					return fmt.Errorf("trigger[%d] schedule invalid time_zone %q: %w", idx, t.TimeZone, err)
+				}
+			}
+			for _, day := range t.Weekdays {
+				if day < int(time.Sunday) || day > int(time.Saturday) {
+					return fmt.Errorf("trigger[%d] schedule invalid weekday %d (expected 0 to 6)", idx, day)
+				}
+			}
+		}
+	case TriggerTypeIssue, TriggerTypePullRequest:
+		if t.Limit < 0 {
+			return fmt.Errorf("trigger[%d] limit must be >= 0, got %d", idx, t.Limit)
+		}
+		if state := strings.ToLower(strings.TrimSpace(t.State)); state != "" {
+			switch state {
+			case "open", "closed", "all":
+			case "merged":
+				if t.Type != TriggerTypePullRequest {
+					return fmt.Errorf("trigger[%d] invalid issue state %q", idx, t.State)
+				}
+			default:
+				return fmt.Errorf("trigger[%d] invalid %s state %q", idx, t.Type, t.State)
+			}
+		}
+	default:
+		return fmt.Errorf("trigger[%d] has invalid type %q (expected schedule, issue, or pull_request)", idx, t.Type)
+	}
+	return nil
+}
+
+const maxStepOutputSchemaBytes = 32000
+
+func compileOutputSchema(schema map[string]any) (*jsonschema.Schema, error) {
+	raw, err := json.Marshal(schema)
+	if err != nil || len(raw) > maxStepOutputSchemaBytes {
+		return nil, fmt.Errorf("output_schema must be JSON of at most %d bytes", maxStepOutputSchemaBytes)
+	}
+	var normalized any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return nil, err
+	}
+	const resource = "urn:xocode:workflow:output"
+	compiler := jsonschema.NewCompiler()
+	compiler.UseLoader(jsonschema.SchemeURLLoader{})
+	if err := compiler.AddResource(resource, normalized); err != nil {
+		return nil, err
+	}
+	return compiler.Compile(resource)
+}
+
+func validateStep(idx int, step StepSpec, pools map[string]PoolSpec, seenIDs map[string]int) error {
 	if strings.TrimSpace(step.ID) == "" {
 		return fmt.Errorf("step[%d] missing required id", idx)
 	}
@@ -283,6 +432,30 @@ func validateStep(idx int, step StepSpec, seenIDs map[string]int) error {
 	if step.Timeout != "" {
 		if dur, err := time.ParseDuration(step.Timeout); err != nil || dur <= 0 {
 			return fmt.Errorf("step %q invalid timeout %q", step.ID, step.Timeout)
+		}
+	}
+	if step.Pool != "" {
+		if step.Type != StepTypeShell && step.Type != StepTypeAgent {
+			return fmt.Errorf("step %q pool is only supported on shell and agent steps", step.ID)
+		}
+		if _, ok := pools[step.Pool]; !ok {
+			return fmt.Errorf("step %q references undeclared pool %q", step.ID, step.Pool)
+		}
+	}
+	if step.OutputSchema != nil {
+		if step.Type != StepTypeAgent {
+			return fmt.Errorf("step %q output_schema is only supported on agent steps", step.ID)
+		}
+		if _, err := compileOutputSchema(step.OutputSchema); err != nil {
+			return fmt.Errorf("step %q invalid output_schema: %w", step.ID, err)
+		}
+	}
+	if step.Quiet != "" {
+		if step.Type != StepTypeAgent {
+			return fmt.Errorf("step %q quiet is only supported on agent steps", step.ID)
+		}
+		if dur, err := time.ParseDuration(step.Quiet); err != nil || dur <= 0 {
+			return fmt.Errorf("step %q invalid quiet duration %q", step.ID, step.Quiet)
 		}
 	}
 	if err := validateWhenSyntax(step.ID+".when", step.When); err != nil {

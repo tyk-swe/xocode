@@ -491,13 +491,31 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				wait, err := a.FindWorkflowWait(ctx, projectID, workflow.SignalAddress{
+				addr := workflow.SignalAddress{
 					RunID:    runID,
 					Wait:     waitFlag,
 					Workflow: workflowFlag,
 					Channel:  channelFlag,
-				})
+				}
+				wait, err := a.FindWorkflowWait(ctx, projectID, addr)
 				if err != nil {
+					if workflowFlag != "" && channelFlag != "" && strings.Contains(err.Error(), workflow.ErrNothingWaiting.Error()) {
+						res, sendErr := a.SendWorkflowSignal(ctx, projectID, addr, json.RawMessage(valueFlag))
+						if sendErr != nil {
+							return sendErr
+						}
+						if res.Buffered {
+							payload := map[string]any{
+								"buffered":  true,
+								"duplicate": res.Duplicate,
+								"workflow":  workflowFlag,
+								"channel":   channelFlag,
+							}
+							return st.writeResult(cmd, payload, "Buffered signal for workflow %s channel %q\n", workflowFlag, channelFlag)
+						}
+						header := fmt.Sprintf("Signalled %q on workflow run %s: %s", res.StepName, res.Run.ID, res.Run.Status)
+						return st.writeWorkflowRunResult(cmd, a, res.Run, res.Run.ID, nil, false, header)
+					}
 					return err
 				}
 				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, wait.Run.ID, func(waitCtx context.Context) (domain.WorkflowRun, error) {

@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1059,12 +1060,16 @@ steps:
 		}
 	})
 
-	t.Run("concurrency limit blocks excess simultaneous runs", func(t *testing.T) {
+	t.Run("concurrency limit queues excess simultaneous runs in FIFO order", func(t *testing.T) {
 		started := make(chan struct{})
 		release := make(chan struct{})
 		agent := &fakeAgentRunner{
 			handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
-				close(started)
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
 				<-release
 				return workflow.AgentStepResult{Output: "ok"}, nil
 			},
@@ -1087,12 +1092,26 @@ steps:
 		}()
 
 		<-started
-		_, err = runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
-		if !errors.Is(err, workflow.ErrConcurrencyLimit) {
-			t.Fatalf("expected ErrConcurrencyLimit, got %v", err)
+		queuedRun, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+		check.NoError(t, err, "queued Start failed")
+		if queuedRun.Status != domain.WorkflowRunPending {
+			t.Fatalf("expected excess run to be queued as pending, got %s", queuedRun.Status)
 		}
 		close(release)
 		check.NoError(t, <-errCh, "first run failed")
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			detail, ok, err := runner.GetRun(ctx, queuedRun.ID)
+			check.NoError(t, err, "GetRun queued")
+			if ok && detail.Run.Status == domain.WorkflowRunCompleted {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("queued run did not drain to completed, status=%s", detail.Run.Status)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	})
 
 	t.Run("on_choice stop terminates run cleanly", func(t *testing.T) {
@@ -1411,7 +1430,7 @@ steps:
 	check.NoError(t, err, "Parse")
 
 	caller, hangUp := context.WithCancel(context.Background())
-	run, err := runner.StartInBackground(caller, def, domain.NewProjectID(), t.TempDir(), map[string]any{"body": "push"})
+	run, err := runner.StartInBackground(caller, def, domain.NewProjectID(), t.TempDir(), map[string]any{"body": "push"}, "")
 	check.NoError(t, err, "StartInBackground")
 	stored, ok, err := st.Workflows().GetRun(context.Background(), run.ID)
 	if err != nil || !ok || stored.Status != domain.WorkflowRunRunning {
@@ -1550,9 +1569,13 @@ steps:
 	if _, err := runner2.Resume(ctx, run.ID); !errors.Is(err, workflow.ErrRunAlreadyActive) {
 		t.Fatalf("cross-runner Resume on running run = %v, want ErrRunAlreadyActive", err)
 	}
-	if _, err := runner2.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, ""); !errors.Is(err, workflow.ErrConcurrencyLimit) {
-		t.Fatalf("cross-runner Start over concurrency limit = %v, want ErrConcurrencyLimit", err)
+	queuedCross, err := runner2.Start(ctx, def, domain.NewProjectID(), t.TempDir(), nil, "")
+	check.NoError(t, err, "cross-runner Start over concurrency limit")
+	if queuedCross.Status != domain.WorkflowRunPending {
+		t.Fatalf("cross-runner Start over concurrency limit status = %s, want pending", queuedCross.Status)
 	}
+	_, err = runner2.Cancel(ctx, queuedCross.ID, "cleanup")
+	check.NoError(t, err, "cancel queued cross-runner run")
 
 	close(release)
 	check.NoError(t, <-done1, "runner1 Resume")
@@ -2367,5 +2390,513 @@ steps:
 	}
 	if sub.Dropped() == 0 {
 		t.Fatalf("expected unread buffer-1 subscription to count dropped workflow events, got 0")
+	}
+}
+
+func TestConcurrencyQueueFIFODrainOnCompleteCancelAndRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	var (
+		mu       sync.Mutex
+		order    []string
+		started1 = make(chan struct{})
+		release1 = make(chan struct{})
+	)
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			if req.Prompt == "job-1" {
+				close(started1)
+				select {
+				case <-release1:
+				case <-ctx.Done():
+					return workflow.AgentStepResult{}, ctx.Err()
+				}
+			}
+			mu.Lock()
+			order = append(order, req.Prompt)
+			mu.Unlock()
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	defer func() { _ = runner.Shutdown(ctx) }()
+
+	def, err := workflow.Parse([]byte(`
+name: fifo-queue
+concurrency: 1
+inputs:
+  job:
+    type: string
+    required: true
+steps:
+  - id: run
+    type: agent
+    prompt: "{{.Inputs.job}}"
+`), "fifo.yaml")
+	check.NoError(t, err, "Parse")
+
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"job": "job-1"}, "")
+		done1 <- err
+	}()
+	<-started1
+
+	run2, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"job": "job-2"}, "")
+	check.NoError(t, err, "Start job-2")
+	run3, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"job": "job-3"}, "")
+	check.NoError(t, err, "Start job-3")
+	if run2.Status != domain.WorkflowRunPending || run3.Status != domain.WorkflowRunPending {
+		t.Fatalf("expected queued runs to be pending, got run2=%s run3=%s", run2.Status, run3.Status)
+	}
+
+	close(release1)
+	check.NoError(t, <-done1, "job-1 completion")
+
+	waitCompleted := func(id domain.WorkflowRunID) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			detail, ok, err := runner.GetRun(ctx, id)
+			check.NoError(t, err, "GetRun")
+			if ok && detail.Run.Status == domain.WorkflowRunCompleted {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("run %s did not complete, status=%s", id, detail.Run.Status)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	waitCompleted(run2.ID)
+	waitCompleted(run3.ID)
+
+	mu.Lock()
+	gotOrder := slices.Clone(order)
+	mu.Unlock()
+	if !slices.Equal(gotOrder, []string{"job-1", "job-2", "job-3"}) {
+		t.Fatalf("expected FIFO execution order [job-1 job-2 job-3], got %v", gotOrder)
+	}
+
+	// Verify startup recovery drains pending runs after pausing interrupted runs.
+	st2, _ := openTestStore(t)
+	var recovered []string
+	var recMu sync.Mutex
+	recRunner := workflow.NewRunner(st2, &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			recMu.Lock()
+			recovered = append(recovered, req.Prompt)
+			recMu.Unlock()
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	})
+	defer func() { _ = recRunner.Shutdown(ctx) }()
+
+	// Seed a running run and two pending runs directly via a separate runner that won't finish.
+	blockStarted := make(chan struct{})
+	blockRelease := make(chan struct{})
+	crashedRunner := workflow.NewRunner(st2, &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			close(blockStarted)
+			<-blockRelease
+			return workflow.AgentStepResult{Output: "crashed"}, nil
+		},
+	})
+	go func() {
+		_, _ = crashedRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "crashed"}, "")
+	}()
+	<-blockStarted
+	p1, err := crashedRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "after-crash-1"}, "")
+	check.NoError(t, err, "queue p1")
+	p2, err := crashedRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "after-crash-2"}, "")
+	check.NoError(t, err, "queue p2")
+	if p1.Status != domain.WorkflowRunPending || p2.Status != domain.WorkflowRunPending {
+		t.Fatalf("expected pending runs before crash recovery, got %s %s", p1.Status, p2.Status)
+	}
+
+	check.NoError(t, recRunner.RecoverOnStartup(ctx), "RecoverOnStartup")
+	close(blockRelease)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		d1, ok1, _ := recRunner.GetRun(ctx, p1.ID)
+		d2, ok2, _ := recRunner.GetRun(ctx, p2.ID)
+		if ok1 && ok2 && d1.Run.Status == domain.WorkflowRunCompleted && d2.Run.Status == domain.WorkflowRunCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pending runs did not drain on recovery: p1=%s p2=%s", d1.Run.Status, d2.Run.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	recMu.Lock()
+	gotRec := slices.Clone(recovered)
+	recMu.Unlock()
+	if !slices.Equal(gotRec, []string{"after-crash-1", "after-crash-2"}) {
+		t.Fatalf("expected FIFO recovery order [after-crash-1 after-crash-2], got %v", gotRec)
+	}
+}
+
+func TestSignalQueuesWhenConcurrencyFullAndDrainsAutomatically(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			if req.Prompt == "blocker" {
+				close(started)
+				<-release
+			}
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	defer func() { _ = runner.Shutdown(ctx) }()
+
+	def, err := workflow.Parse([]byte(`
+name: signal-concurrency
+concurrency: 1
+inputs:
+  mode:
+    type: string
+    required: true
+steps:
+  - id: hold
+    type: wait
+    when: '{{eq .Inputs.mode "waiter"}}'
+    channel: "ready"
+  - id: work
+    type: agent
+    prompt: "{{.Inputs.mode}}"
+`), "signal-concurrency.yaml")
+	check.NoError(t, err, "Parse")
+
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	waiterRun, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "waiter"}, "")
+	check.NoError(t, err, "Start waiter")
+	if waiterRun.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected waiter run waiting, got %s", waiterRun.Status)
+	}
+
+	blockerDone := make(chan error, 1)
+	go func() {
+		_, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "blocker"}, "")
+		blockerDone <- err
+	}()
+	<-started
+
+	openWait, err := runner.FindOpenWait(ctx, projectID, workflow.SignalAddress{Workflow: "signal-concurrency", Channel: "ready"})
+	check.NoError(t, err, "FindOpenWait")
+
+	signaled, err := runner.Signal(ctx, openWait, "go")
+	check.NoError(t, err, "Signal while concurrency full must queue instead of failing")
+	if signaled.Status != domain.WorkflowRunPending {
+		t.Fatalf("expected signaled run to queue as pending, got %s", signaled.Status)
+	}
+
+	close(release)
+	check.NoError(t, <-blockerDone, "blocker completion")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		detail, ok, err := runner.GetRun(ctx, waiterRun.ID)
+		check.NoError(t, err, "GetRun waiter")
+		if ok && detail.Run.Status == domain.WorkflowRunCompleted {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("signaled run did not drain after blocker finished, status=%s", detail.Run.Status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestBufferedChannelSignalPreArrivalDeliveryAndSevenDayExpiry(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	runner := workflow.NewRunner(st, nil, workflow.WithClock(clock))
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	def, err := workflow.Parse([]byte(`
+name: buffered-release
+steps:
+  - id: wait_pkg
+    type: wait
+    channel: "pkg-ready"
+  - id: finish
+    type: shell
+    cmd: "printf '%s' {{shellQuote .Steps.wait_pkg.Value}}"
+`), "buffered.yaml")
+	check.NoError(t, err, "Parse")
+
+	res, err := runner.SendSignal(ctx, projectID, workflow.SignalAddress{Workflow: "buffered-release", Channel: "pkg-ready"}, "v1.2.3", workflow.ResumeOptions{SignalID: "sig-1"})
+	check.NoError(t, err, "SendSignal pre-arrival")
+	if !res.Buffered || res.Duplicate {
+		t.Fatalf("expected buffered=true duplicate=false, got %+v", res)
+	}
+
+	dupRes, err := runner.SendSignal(ctx, projectID, workflow.SignalAddress{Workflow: "buffered-release", Channel: "pkg-ready"}, "v1.2.3", workflow.ResumeOptions{SignalID: "sig-1"})
+	check.NoError(t, err, "SendSignal duplicate")
+	if !dupRes.Buffered || !dupRes.Duplicate {
+		t.Fatalf("expected duplicate buffered signal, got %+v", dupRes)
+	}
+
+	run, err := runner.Start(ctx, def, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start with buffered signal")
+	if run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected buffered signal to complete wait step immediately, got status=%s", run.Status)
+	}
+	detail, ok, err := runner.GetRun(ctx, run.ID)
+	check.NoError(t, err, "GetRun")
+	if !ok || len(detail.Steps) != 2 || detail.Steps[1].Output != "v1.2.3" {
+		t.Fatalf("expected downstream step to receive buffered payload v1.2.3, got %+v", detail.Steps)
+	}
+
+	// Buffer another signal and expire it after 7 days.
+	_, err = runner.SendSignal(ctx, projectID, workflow.SignalAddress{Workflow: "buffered-release", Channel: "pkg-ready"}, "stale-payload", workflow.ResumeOptions{})
+	check.NoError(t, err, "SendSignal for expiry test")
+
+	clockMu.Lock()
+	now = now.Add(workflow.DefaultSignalBufferTTL + time.Second)
+	clockMu.Unlock()
+
+	check.NoError(t, runner.SweepTimeouts(ctx), "SweepTimeouts purges expired buffered signals")
+
+	run2, err := runner.Start(ctx, def, projectID, workDir, nil, "")
+	check.NoError(t, err, "Start after expiry")
+	if run2.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("expected expired buffered signal to be purged so run waits, got %s", run2.Status)
+	}
+}
+
+func TestStepPoolLeasesContentionAndCleanup(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	var (
+		inFlight atomic.Int32
+		maxSeen  atomic.Int32
+		firstIn  = make(chan struct{})
+		release  = make(chan struct{})
+	)
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			cur := inFlight.Add(1)
+			for {
+				prev := maxSeen.Load()
+				if cur <= prev || maxSeen.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			if req.Prompt == "fail" {
+				return workflow.AgentStepResult{}, errors.New("boom")
+			}
+			if req.Prompt == "first" {
+				close(firstIn)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return workflow.AgentStepResult{}, ctx.Err()
+				}
+			}
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	defer func() { _ = runner.Shutdown(ctx) }()
+
+	def, err := workflow.Parse([]byte(`
+name: pooled-wf
+pools:
+  deploy: 1
+inputs:
+  mode:
+    type: string
+    default: "first"
+steps:
+  - id: work
+    type: agent
+    pool: deploy
+    prompt: "{{.Inputs.mode}}"
+`), "pooled.yaml")
+	check.NoError(t, err, "Parse pooled workflow")
+
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() {
+		_, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "first"}, "")
+		done1 <- err
+	}()
+	<-firstIn
+
+	go func() {
+		_, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "second"}, "")
+		done2 <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	if count, err := st.Workflows().CountPoolLeases(ctx, "deploy"); err != nil || count != 1 {
+		t.Fatalf("expected 1 active pool lease while blocked, got count=%d err=%v", count, err)
+	}
+	close(release)
+	check.NoError(t, <-done1, "first pooled run")
+	check.NoError(t, <-done2, "second pooled run")
+	if maxSeen.Load() != 1 {
+		t.Fatalf("pool concurrency violated: max simultaneous steps = %d, want 1", maxSeen.Load())
+	}
+	if count, err := st.Workflows().CountPoolLeases(ctx, "deploy"); err != nil || count != 0 {
+		t.Fatalf("expected 0 leases after completion, got count=%d err=%v", count, err)
+	}
+
+	// Failure releases lease.
+	if _, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "fail"}, ""); err == nil {
+		t.Fatal("expected failure run to error")
+	}
+	if count, err := st.Workflows().CountPoolLeases(ctx, "deploy"); err != nil || count != 0 {
+		t.Fatalf("expected 0 leases after failure, got count=%d err=%v", count, err)
+	}
+
+	// Crash recovery releases stale leases.
+	staleRun := domain.WorkflowRun{
+		ID:           domain.NewWorkflowRunID(),
+		ProjectID:    projectID,
+		WorkflowName: "pooled-wf",
+		Status:       domain.WorkflowRunRunning,
+		StartedAt:    time.Now().UTC(),
+		UpdatedAt:    time.Now().UTC(),
+	}
+	check.NoError(t, st.Workflows().UpsertRun(ctx, staleRun), "seed stale run")
+	acquired, err := st.Workflows().AcquirePoolLease(ctx, "stale-lease", "deploy", 1, staleRun.ID, domain.NewWorkflowStepID(), time.Now().UTC())
+	check.NoError(t, err, "seed stale lease")
+	if !acquired {
+		t.Fatal("expected stale lease to acquire")
+	}
+	check.NoError(t, runner.RecoverOnStartup(ctx), "RecoverOnStartup")
+	if count, err := st.Workflows().CountPoolLeases(ctx, "deploy"); err != nil || count != 0 {
+		t.Fatalf("expected RecoverOnStartup to clear stale pool leases, got count=%d err=%v", count, err)
+	}
+}
+
+func TestTypedAgentStepOutputSchemaAndQuietParsing(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	var seenReq workflow.AgentStepRequest
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			seenReq = req
+			if req.Prompt == "bad" {
+				return workflow.AgentStepResult{Output: `{"verdict":"invalid"}`}, nil
+			}
+			return workflow.AgentStepResult{
+				Output: `{"verdict":"ready"}`,
+				Result: map[string]any{"value": map[string]any{"verdict": "ready"}},
+			}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+
+	def, err := workflow.Parse([]byte(`
+name: typed-agent
+inputs:
+  mode:
+    type: string
+    default: "good"
+steps:
+  - id: review
+    type: agent
+    prompt: "{{.Inputs.mode}}"
+    quiet: "2m"
+    output_schema:
+      type: object
+      required: [verdict]
+      properties:
+        verdict:
+          enum: [ready, revise]
+  - id: report
+    type: shell
+    cmd: "printf '%s' {{shellQuote (index .Steps.review.Value \"verdict\")}}"
+`), "typed.yaml")
+	check.NoError(t, err, "Parse typed agent workflow")
+
+	run, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), map[string]any{"mode": "good"}, "")
+	check.NoError(t, err, "Start valid typed agent")
+	if run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected completed run, got %s", run.Status)
+	}
+	if seenReq.Quiet != 2*time.Minute || seenReq.OutputSchema == nil {
+		t.Fatalf("expected Quiet=2m and OutputSchema forwarded, got quiet=%v schema=%v", seenReq.Quiet, seenReq.OutputSchema)
+	}
+	detail, ok, err := runner.GetRun(ctx, run.ID)
+	check.NoError(t, err, "GetRun")
+	if !ok || len(detail.Steps) != 2 || detail.Steps[1].Output != "ready" {
+		t.Fatalf("expected downstream step to read structured verdict=ready, got %+v", detail.Steps)
+	}
+
+	if _, err := runner.Start(ctx, def, domain.NewProjectID(), t.TempDir(), map[string]any{"mode": "bad"}, ""); err == nil {
+		t.Fatal("expected schema mismatch to fail agent step")
+	}
+}
+
+func TestWorkflowTriggerParsingAndValidation(t *testing.T) {
+	t.Parallel()
+	def, err := workflow.Parse([]byte(`
+name: triggered
+triggers:
+  - type: schedule
+    every: "15m"
+  - type: issue
+    state: open
+    labels: [bug]
+  - type: pr
+    state: open
+    draft: false
+steps:
+  - id: ok
+    type: shell
+    cmd: "echo ok"
+`), "triggered.yaml")
+	check.NoError(t, err, "Parse triggers")
+	if len(def.Triggers) != 3 || def.Triggers[2].Type != workflow.TriggerTypePullRequest {
+		t.Fatalf("expected 3 normalized triggers, got %+v", def.Triggers)
+	}
+
+	if _, err := workflow.Parse([]byte(`
+name: bad-trigger
+triggers:
+  - type: schedule
+steps:
+  - id: ok
+    type: shell
+    cmd: "echo ok"
+`), "bad-trigger.yaml"); err == nil {
+		t.Fatal("expected schedule trigger without every or time_of_day to fail validation")
 	}
 }

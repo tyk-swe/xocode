@@ -184,6 +184,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.SignalWorkflow, func(ctx context.Context, in rpc.SignalWorkflowInput) (domain.WorkflowRun, error) {
 		return a.SignalWorkflow(lifetime, in.Wait, in.Value)
 	})
+	handle(mux, rpc.SendWorkflowSignal, func(ctx context.Context, in rpc.SendWorkflowSignalInput) (workflow.SignalResult, error) {
+		return a.SendWorkflowSignal(lifetime, in.ProjectID, in.Address, in.Value)
+	})
 	handle(mux, rpc.StartWorkflow, func(ctx context.Context, in rpc.StartWorkflowInput) (domain.WorkflowRun, error) {
 		return a.StartLabeledWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs, in.DedupeKey, in.Labels)
 	})

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
 )
@@ -41,6 +42,8 @@ type AgentStepRequest struct {
 	RuntimeMode     domain.RuntimeMode
 	InteractionMode domain.InteractionMode
 	UseWorktree     bool
+	OutputSchema    map[string]any
+	Quiet           time.Duration
 }
 
 type AgentStepResult struct {
@@ -62,6 +65,7 @@ type AskAnswer struct {
 type EventType string
 
 const (
+	EventRunQueued     EventType = "run.queued"
 	EventRunStarted    EventType = "run.started"
 	EventRunPaused     EventType = "run.paused"
 	EventRunResumed    EventType = "run.resumed"
@@ -159,6 +163,9 @@ type Runner struct {
 
 	startMu sync.Mutex
 
+	poolMu   sync.Mutex
+	poolWake chan struct{}
+
 	mu        sync.Mutex
 	closed    bool
 	active    map[domain.WorkflowRunID]*activeRun
@@ -193,6 +200,7 @@ func NewRunner(st *store.Store, agentRunner AgentRunner, opts ...RunnerOption) *
 		workflows:   st.Workflows(),
 		agentRunner: agentRunner,
 		now:         func() time.Time { return time.Now().UTC() },
+		poolWake:    make(chan struct{}),
 		active:      make(map[domain.WorkflowRunID]*activeRun),
 		subs:        make(map[int]*WorkflowSubscription),
 	}
@@ -291,8 +299,9 @@ func (r *Runner) StartInBackground(
 	projectID domain.ProjectID,
 	workDir string,
 	inputs map[string]any,
+	dedupeKey string,
 ) (domain.WorkflowRun, error) {
-	prep, run, err := r.begin(context.WithoutCancel(ctx), def, projectID, workDir, inputs, "")
+	prep, run, err := r.begin(context.WithoutCancel(ctx), def, projectID, workDir, inputs, dedupeKey)
 	if err != nil || prep == nil {
 		return run, err
 	}
@@ -317,9 +326,14 @@ func (r *Runner) begin(
 		return nil, domain.WorkflowRun{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
-	prep, existing, err := r.prepareStart(ctx, def, projectID, workDir, resolvedInputs, dedupeKey)
+	prep, existing, queued, err := r.prepareStart(ctx, def, projectID, workDir, resolvedInputs, dedupeKey)
 	if err != nil {
 		return nil, domain.WorkflowRun{}, err
+	}
+	if queued != nil {
+		r.emit(EventRunQueued, *queued, nil, nil)
+		r.drainPending(def.Name)
+		return nil, *queued, nil
 	}
 	if existing != nil {
 		return nil, *existing, nil
@@ -335,7 +349,7 @@ func (r *Runner) prepareStart(
 	workDir string,
 	resolvedInputs map[string]any,
 	dedupeKey string,
-) (*preparedRun, *domain.WorkflowRun, error) {
+) (*preparedRun, *domain.WorkflowRun, *domain.WorkflowRun, error) {
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 
@@ -351,7 +365,7 @@ func (r *Runner) prepareStart(
 			Steps:        map[string]StepTemplateData{},
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if strings.TrimSpace(rendered) != "" {
 			title = rendered
@@ -360,11 +374,12 @@ func (r *Runner) prepareStart(
 
 	metaRaw, err := encodePersistedMetadata(def, workDir, dedupeKey)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	var (
 		existing *domain.WorkflowRun
+		queued   *domain.WorkflowRun
 		runCtx   context.Context
 		act      *activeRun
 		run      domain.WorkflowRun
@@ -382,8 +397,33 @@ func (r *Runner) prepareStart(
 				return nil
 			}
 		}
-		if err := checkConcurrencyTx(ctx, ws, def, ""); err != nil {
+		full, err := r.isConcurrencyFullTx(ctx, ws, def, "")
+		if err != nil {
 			return err
+		}
+		if full {
+			run = domain.WorkflowRun{
+				ID:             runID,
+				ProjectID:      projectID,
+				WorkflowName:   def.Name,
+				Tags:           slices.Clone(def.Tags),
+				Subject:        def.Subject,
+				Version:        def.Version,
+				Title:          title,
+				Status:         domain.WorkflowRunPending,
+				Detail:         fmt.Sprintf("queued behind concurrency limit (%d)", def.Concurrency),
+				SourcePath:     def.SourcePath,
+				DefinitionRaw:  metaRaw,
+				IdempotencyKey: dedupeKey,
+				Inputs:         resolvedInputs,
+				StartedAt:      now,
+				UpdatedAt:      now,
+			}
+			if err := ws.UpsertRun(ctx, run); err != nil {
+				return err
+			}
+			queued = &run
+			return nil
 		}
 		var regErr error
 		runCtx, act, regErr = r.registerActive(ctx, runID, def)
@@ -413,12 +453,15 @@ func (r *Runner) prepareStart(
 			r.releaseActive(runID, act)
 			act.cancel()
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
+	}
+	if queued != nil {
+		return nil, nil, queued, nil
 	}
 	if existing != nil {
-		return nil, existing, nil
+		return nil, existing, nil, nil
 	}
-	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, nil, nil
+	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, nil, nil, nil
 }
 
 func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, error) {
@@ -431,15 +474,23 @@ type ResumeOptions struct {
 }
 
 func (r *Runner) ResumeWith(ctx context.Context, runID domain.WorkflowRunID, opts ResumeOptions) (domain.WorkflowRun, error) {
-	prep, partialRun, err := r.prepareResume(ctx, runID, opts)
-	if err != nil || prep == nil {
+	prep, partialRun, queued, err := r.prepareResume(ctx, runID, opts)
+	if err != nil {
 		return partialRun, err
+	}
+	if queued {
+		r.emit(EventRunQueued, partialRun, nil, nil)
+		r.drainPending(partialRun.WorkflowName)
+		return partialRun, nil
+	}
+	if prep == nil {
+		return partialRun, nil
 	}
 	r.emit(EventRunResumed, prep.run, nil, nil)
 	return r.executeRun(prep)
 }
 
-func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID, opts ResumeOptions) (*preparedRun, domain.WorkflowRun, error) {
+func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID, opts ResumeOptions) (*preparedRun, domain.WorkflowRun, bool, error) {
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
 
@@ -450,6 +501,7 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID, 
 		resolvedInputs map[string]any
 		runCtx         context.Context
 		act            *activeRun
+		queued         bool
 	)
 
 	err := r.store.WithTx(ctx, func(tx *store.Tx) error {
@@ -504,8 +556,16 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID, 
 		if err != nil {
 			return err
 		}
-		if err := checkConcurrencyTx(ctx, ws, def, runID); err != nil {
+		full, err := r.isConcurrencyFullTx(ctx, ws, def, runID)
+		if err != nil {
 			return err
+		}
+		if full {
+			run.Status = domain.WorkflowRunPending
+			run.Detail = fmt.Sprintf("queued behind concurrency limit (%d)", def.Concurrency)
+			run.UpdatedAt = r.now()
+			queued = true
+			return ws.UpsertRun(ctx, run)
 		}
 		runCtx, act, err = r.registerActive(ctx, runID, def)
 		if err != nil {
@@ -522,12 +582,15 @@ func (r *Runner) prepareResume(ctx context.Context, runID domain.WorkflowRunID, 
 			r.releaseActive(runID, act)
 			act.cancel()
 		}
-		return nil, run, err
+		return nil, run, false, err
+	}
+	if queued {
+		return nil, run, true, nil
 	}
 	if act == nil {
-		return nil, run, nil
+		return nil, run, false, nil
 	}
-	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, run, nil
+	return &preparedRun{ctx: runCtx, act: act, run: run, def: def, workDir: workDir, inputs: resolvedInputs}, run, false, nil
 }
 
 func (r *Runner) registerActive(ctx context.Context, runID domain.WorkflowRunID, def Definition) (context.Context, *activeRun, error) {
@@ -748,6 +811,9 @@ func (r *Runner) Cancel(ctx context.Context, runID domain.WorkflowRunID, reason 
 				}
 			}
 
+			if err := ws.ReleaseRunPoolLeases(ctx, runID); err != nil {
+				return err
+			}
 			if !alreadyCancelled || len(cancelledAsks) > 0 || changedStep {
 				finishRun(&run, domain.WorkflowRunCancelled, reason, now, false)
 				if err := ws.UpsertRun(ctx, run); err != nil {
@@ -764,12 +830,14 @@ func (r *Runner) Cancel(ctx context.Context, runID domain.WorkflowRunID, reason 
 		break
 	}
 
+	r.broadcastPoolWake()
 	for i := range cancelledAsks {
 		r.emit(EventAskCancelled, updatedRun, nil, &cancelledAsks[i])
 	}
 	if !alreadyCancelled {
 		r.emit(EventRunCancelled, updatedRun, nil, nil)
 	}
+	r.drainPending(updatedRun.WorkflowName)
 	return updatedRun, nil
 }
 
@@ -827,13 +895,25 @@ func (r *Runner) activeCountLocked(name string) int {
 	return count
 }
 
-func checkConcurrencyTx(ctx context.Context, ws *store.WorkflowStore, def Definition, excludeRunID domain.WorkflowRunID) error {
+func (r *Runner) isClosed() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closed
+}
+
+func (r *Runner) isConcurrencyFullTx(ctx context.Context, ws *store.WorkflowStore, def Definition, excludeRunID domain.WorkflowRunID) (bool, error) {
 	if def.Concurrency <= 0 {
-		return nil
+		return false, nil
+	}
+	r.mu.Lock()
+	inMem := r.activeCountLocked(def.Name)
+	r.mu.Unlock()
+	if inMem >= def.Concurrency {
+		return true, nil
 	}
 	running, err := ws.ListRuns(ctx, store.WorkflowRunFilter{Status: domain.WorkflowRunRunning})
 	if err != nil {
-		return err
+		return false, err
 	}
 	count := 0
 	for _, run := range running {
@@ -841,10 +921,152 @@ func checkConcurrencyTx(ctx context.Context, ws *store.WorkflowStore, def Defini
 			count++
 		}
 	}
-	if count >= def.Concurrency {
-		return fmt.Errorf("%w: %s (limit %d)", ErrConcurrencyLimit, def.Name, def.Concurrency)
+	return count >= def.Concurrency, nil
+}
+
+func (r *Runner) drainPending(workflowName string) {
+	for {
+		if r.isClosed() {
+			return
+		}
+		prep, resumed, ok := r.claimNextPending(workflowName)
+		if !ok {
+			return
+		}
+		if resumed {
+			r.emit(EventRunResumed, prep.run, nil, nil)
+		} else {
+			r.emit(EventRunStarted, prep.run, nil, nil)
+		}
+		go func(p *preparedRun) { _, _ = r.executeRun(p) }(prep)
 	}
-	return nil
+}
+
+func (r *Runner) claimNextPending(workflowName string) (*preparedRun, bool, bool) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+
+	if r.isClosed() {
+		return nil, false, false
+	}
+	ctx := context.Background()
+	var (
+		prep    *preparedRun
+		resumed bool
+		act     *activeRun
+		runID   domain.WorkflowRunID
+	)
+	err := r.store.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		pending, err := ws.ListPendingRuns(ctx, workflowName)
+		if err != nil {
+			return err
+		}
+		for _, run := range pending {
+			meta, err := decodePersistedMetadata(run)
+			if err != nil {
+				continue
+			}
+			def := meta.Definition
+			normalizeDefinition(&def)
+			if err := Validate(def); err != nil {
+				continue
+			}
+			resolvedInputs, err := ResolveInputs(def, run.Inputs)
+			if err != nil {
+				continue
+			}
+			full, err := r.isConcurrencyFullTx(ctx, ws, def, run.ID)
+			if err != nil {
+				return err
+			}
+			if full {
+				continue
+			}
+			runCtx, registered, regErr := r.registerActive(ctx, run.ID, def)
+			if regErr != nil {
+				continue
+			}
+			runID = run.ID
+			act = registered
+			resumed = run.CurrentStep > 0
+			run.Status = domain.WorkflowRunRunning
+			run.Detail = ""
+			run.UpdatedAt = r.now()
+			if err := ws.UpsertRun(ctx, run); err != nil {
+				return err
+			}
+			prep = &preparedRun{ctx: runCtx, act: registered, run: run, def: def, workDir: meta.WorkDir, inputs: resolvedInputs}
+			return nil
+		}
+		return nil
+	})
+	if err != nil || prep == nil {
+		if act != nil {
+			r.releaseActive(runID, act)
+			act.cancel()
+		}
+		return nil, false, false
+	}
+	return prep, resumed, true
+}
+
+func (r *Runner) poolNotify() <-chan struct{} {
+	r.poolMu.Lock()
+	defer r.poolMu.Unlock()
+	return r.poolWake
+}
+
+func (r *Runner) broadcastPoolWake() {
+	r.poolMu.Lock()
+	close(r.poolWake)
+	r.poolWake = make(chan struct{})
+	r.poolMu.Unlock()
+}
+
+func (r *Runner) acquirePoolLease(
+	ctx context.Context,
+	poolName string,
+	limit int,
+	runID domain.WorkflowRunID,
+	stepID domain.WorkflowStepID,
+) (string, error) {
+	leaseID := uuid.NewString()
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		notify := r.poolNotify()
+		var acquired bool
+		err := r.store.WithTx(ctx, func(tx *store.Tx) error {
+			var txErr error
+			acquired, txErr = tx.Workflows().AcquirePoolLease(ctx, leaseID, poolName, limit, runID, stepID, r.now())
+			return txErr
+		})
+		if err != nil {
+			return "", err
+		}
+		if acquired {
+			return leaseID, nil
+		}
+		timer := time.NewTimer(25 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-notify:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *Runner) releasePoolLease(ctx context.Context, leaseID string) {
+	if leaseID == "" {
+		return
+	}
+	_ = r.workflows.ReleasePoolLease(ctx, leaseID)
+	r.broadcastPoolWake()
 }
 
 func findByDedupeKeyTx(
@@ -903,6 +1125,9 @@ func (r *Runner) StartTimeoutSweeper(ctx context.Context, interval time.Duration
 
 func (r *Runner) SweepTimeouts(ctx context.Context) error {
 	now := r.now()
+	if _, err := r.workflows.PurgeExpiredBufferedSignals(ctx, now); err != nil {
+		return fmt.Errorf("workflow: purge expired buffered signals: %w", err)
+	}
 	for _, status := range []domain.WorkflowRunStatus{domain.WorkflowRunWaiting, domain.WorkflowRunPaused} {
 		runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{Status: status})
 		if err != nil {

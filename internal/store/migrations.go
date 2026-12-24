@@ -386,6 +386,52 @@ CREATE INDEX IF NOT EXISTS idx_external_mcp_tokens_hash ON external_mcp_tokens (
 CREATE INDEX IF NOT EXISTS idx_external_mcp_tokens_expires ON external_mcp_tokens (expires_at);
 `,
 	},
+	{
+		version: 14,
+		name:    "workflow_durable_queues_signals_pools_hooks",
+		sql: `
+CREATE TABLE IF NOT EXISTS workflow_buffered_signals (
+	buffer_id TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	workflow_name TEXT NOT NULL,
+	channel TEXT NOT NULL,
+	signal_id TEXT,
+	payload_json TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	claimed_run_id TEXT,
+	claimed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_buffered_signals_lookup
+	ON workflow_buffered_signals (project_id, workflow_name, channel, claimed_at, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_buffered_signals_signal_id
+	ON workflow_buffered_signals (project_id, signal_id)
+	WHERE signal_id IS NOT NULL AND signal_id != '';
+CREATE INDEX IF NOT EXISTS idx_workflow_buffered_signals_expires
+	ON workflow_buffered_signals (expires_at);
+
+CREATE TABLE IF NOT EXISTS workflow_pool_leases (
+	lease_id TEXT PRIMARY KEY,
+	pool_name TEXT NOT NULL,
+	workflow_run_id TEXT NOT NULL,
+	step_id TEXT NOT NULL,
+	acquired_at TEXT NOT NULL,
+	FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(run_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_pool_leases_pool ON workflow_pool_leases (pool_name, acquired_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_pool_leases_run ON workflow_pool_leases (workflow_run_id);
+
+CREATE TABLE IF NOT EXISTS workflow_hooks (
+	token TEXT PRIMARY KEY,
+	project_id TEXT NOT NULL,
+	workflow_name TEXT NOT NULL,
+	hook_name TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	UNIQUE (project_id, workflow_name, hook_name)
+);
+CREATE INDEX IF NOT EXISTS idx_workflow_hooks_target ON workflow_hooks (project_id, workflow_name, hook_name);
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {

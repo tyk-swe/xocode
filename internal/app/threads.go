@@ -19,9 +19,11 @@ import (
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 type ProjectConfigPatch struct {
+	WorkflowTriggers    *bool                         `json:"workflowTriggers,omitempty"`
 	Title               *string                       `json:"title,omitempty"`
 	TrackFolders        []string                      `json:"trackFolders,omitempty"`
 	UntrackFolders      []string                      `json:"untrackFolders,omitempty"`
@@ -56,7 +58,7 @@ func (a *App) RegisterProjectWithOptions(ctx context.Context, path string, patch
 		return domain.Project{}, false, err
 	}
 	updated, err := a.engine.Projects.MutateProject(ctx, project.ID, func(p *domain.Project) error {
-		return applyProjectConfigPatch(ctx, p, patch)
+		return applyProjectConfigPatch(ctx, p, patch, a.Config().HomeDir)
 	})
 	if err != nil {
 		return domain.Project{}, false, err
@@ -69,7 +71,7 @@ func (a *App) ConfigureProject(ctx context.Context, projectID domain.ProjectID, 
 		return domain.Project{}, err
 	}
 	return a.engine.Projects.MutateProject(ctx, projectID, func(p *domain.Project) error {
-		return applyProjectConfigPatch(ctx, p, patch)
+		return applyProjectConfigPatch(ctx, p, patch, a.Config().HomeDir)
 	})
 }
 
@@ -87,7 +89,24 @@ func validateProjectConfigPatch(patch ProjectConfigPatch) error {
 	return nil
 }
 
-func applyProjectConfigPatch(ctx context.Context, p *domain.Project, patch ProjectConfigPatch) error {
+func applyProjectConfigPatch(ctx context.Context, p *domain.Project, patch ProjectConfigPatch, homeDir string) error {
+	if patch.WorkflowTriggers != nil {
+		p.TrustedWorkflowTriggers = nil
+		if *patch.WorkflowTriggers {
+			defs, err := workflow.Discover(homeDir, p.WorkspaceRoot)
+			if err != nil {
+				return err
+			}
+			for _, def := range defs {
+				if len(def.Triggers) > 0 {
+					p.TrustedWorkflowTriggers = append(p.TrustedWorkflowTriggers, config.HashBytes([]byte(def.RawYAML)))
+				}
+			}
+			if len(p.TrustedWorkflowTriggers) == 0 {
+				return fmt.Errorf("no workflows with triggers found for project %q", p.Title)
+			}
+		}
+	}
 	if patch.Title != nil {
 		if trimmed := strings.TrimSpace(*patch.Title); trimmed != "" {
 			p.Title = trimmed

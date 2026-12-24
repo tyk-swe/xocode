@@ -153,6 +153,14 @@ type SignalWorkflowInput struct {
 
 const SignalWorkflow Method[SignalWorkflowInput, domain.WorkflowRun] = "SignalWorkflow"
 
+type SendWorkflowSignalInput struct {
+	ProjectID domain.ProjectID
+	Address   workflow.SignalAddress
+	Value     json.RawMessage
+}
+
+const SendWorkflowSignal Method[SendWorkflowSignalInput, workflow.SignalResult] = "SendWorkflowSignal"
+
 type StartWorkflowInput struct {
 	Labels    workflow.Labels
 	ProjectID domain.ProjectID

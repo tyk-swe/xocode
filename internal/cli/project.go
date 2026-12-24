@@ -37,6 +37,7 @@ func newProjectCmd(st *rootState) *cobra.Command {
 }
 
 type projectConfigFlags struct {
+	workflowTriggers    bool
 	title               string
 	trackFolders        []string
 	untrackFolders      []string
@@ -60,6 +61,7 @@ func bindProjectConfigFlags(cmd *cobra.Command, includeRemoval bool) *projectCon
 	cmd.Flags().StringArrayVar(&f.trackFolders, "track", nil, "Additional repository or folder path to track in this project (repeatable)")
 	cmd.Flags().StringArrayVar(&f.ignoreRepos, "ignore-repo", nil, "Repository name or path pattern to ignore in this project (repeatable)")
 	if includeRemoval {
+		cmd.Flags().BoolVar(&f.workflowTriggers, "workflow-triggers", false, "Allow the current workflow definitions to run automatically for this project")
 		cmd.Flags().StringArrayVar(&f.untrackFolders, "untrack", nil, "Tracked repository or folder path to remove from this project (repeatable)")
 		cmd.Flags().StringArrayVar(&f.unignoreRepos, "unignore-repo", nil, "Ignored repository pattern to remove from this project (repeatable)")
 	}
@@ -79,6 +81,9 @@ func bindProjectConfigFlags(cmd *cobra.Command, includeRemoval bool) *projectCon
 func (f *projectConfigFlags) toPatch(cmd *cobra.Command) (app.ProjectConfigPatch, error) {
 	var patch app.ProjectConfigPatch
 	flags := cmd.Flags()
+	if flags.Changed("workflow-triggers") {
+		patch.WorkflowTriggers = &f.workflowTriggers
+	}
 	if flags.Changed("title") {
 		v := f.title
 		patch.Title = &v
