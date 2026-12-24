@@ -28,6 +28,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/codex"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/secrets"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/textgen"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -96,6 +97,7 @@ type App struct {
 	attachments     attachment.Store
 	secrets         *secrets.Store
 	http            *http.Client
+	traceHTTP       *http.Client
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
 	prGuides        *forge.GuideRunner
@@ -108,6 +110,10 @@ type App struct {
 	workflows       *workflow.Runner
 	recovery        orchestrator.RecoverySummary
 	home            homeAccess
+	pruner          *dbPruner
+	notices         *noticeHub
+	keepAwake       *service.KeepAwake
+	monitor         *hostMonitor
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -171,6 +177,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		home:        access,
 		checkpoints: checkpoint.NewStore(cfg.PrivatePaths()...),
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
+		traceHTTP:   cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
 		http:        cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
 	}
 	ready := false
@@ -218,6 +225,10 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
+	a.pruner = newDBPruner(st, func() config.DiagnosticsConfig { return a.Config().Diagnostics })
+	a.notices = newNoticeHub()
+	a.keepAwake = service.NewKeepAwake(cfg.Diagnostics.KeepAwakeEnabled(), nil)
+	a.monitor = newHostMonitor(cfg.HomeDir, st, a.keepAwake, a.notices)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, a.serveTools)
 	if err != nil {
@@ -227,6 +238,10 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.settlement.Start(context.Background())
 	a.worktreeCleanup.sweepOnce(ctx)
 	a.worktreeCleanup.Start(context.Background())
+	if cfg.Diagnostics.PruneIntervalHours > 0 {
+		a.pruner.Start(context.Background())
+	}
+	a.monitor.Start(context.Background())
 	a.secrets.StartSweeper(context.Background(), 0)
 	a.workflows.StartTimeoutSweeper(context.Background(), 0)
 	a.scheduler.Start(context.Background())
@@ -251,6 +266,12 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.settlement != nil {
 			a.settlement.Close()
+		}
+		if a.pruner != nil {
+			a.pruner.Close()
+		}
+		if a.monitor != nil {
+			a.monitor.Close()
 		}
 		if a.prWatcher != nil {
 			a.prWatcher.Close()

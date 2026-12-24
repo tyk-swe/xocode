@@ -62,6 +62,29 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(out, "  - %s (%s)\n", ref.Ref, ref.RepoRoot)
 				}
 
+				fmt.Fprintf(out, "Host Resources:    %d cores", report.Host.CPUCores)
+				if report.Host.CPULoad1m > 0 {
+					fmt.Fprintf(out, ", load %.2f", report.Host.CPULoad1m)
+				}
+				if report.Host.MemoryTotalBytes > 0 {
+					fmt.Fprintf(out, ", memory %.1f%% used", report.Host.MemoryUsedPercent)
+				}
+				if report.Host.DiskTotalBytes > 0 {
+					fmt.Fprintf(out, ", disk %.1f%% used", report.Host.DiskUsedPercent)
+				}
+				fmt.Fprintln(out)
+				for _, w := range report.Host.Warnings {
+					fmt.Fprintf(out, "  WARNING [%s]: %s\n", w.Resource, w.Message)
+				}
+				if report.LastPrune != nil {
+					fmt.Fprintf(out, "Last Auto Prune:   %s (outbox=%d, toolItems=%d, saved=%d bytes)\n",
+						report.LastPrune.RanAt.Format("2006-01-02T15:04:05Z"),
+						report.LastPrune.PrunedOutboxRows,
+						report.LastPrune.PrunedToolItems,
+						report.LastPrune.BytesSaved,
+					)
+				}
+
 				if report.Fix.Applied {
 					fmt.Fprintf(out, "\nFixes Applied:\n")
 					fmt.Fprintf(out, "  VACUUM:                  %v\n", report.Fix.Vacuumed)

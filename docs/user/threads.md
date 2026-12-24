@@ -40,6 +40,12 @@ The parent must have no active run or queued message. Merging the same fork agai
 
 xocode checks that the thread is still in the project and directory the caller saw, detaches the live provider session, and starts the next turn in the destination. When the working directory changes it also clears the branch, and the thread can no longer roll back to checkpoints taken in the old checkout. Moving a thread to a project rooted at the folder it already works in, for example a worktree that later became a project of its own, keeps its branch because its working directory does not change.
 
+## Cross-machine handoff
+
+`xocode thread handoff <thread-id> <peer-env> [--project <target>] [--worktree] [--branch <name>]` moves an idle thread to a linked peer xocode server. It bundles unpushed Git commits, uncommitted tracked changes, untracked, non-ignored regular files, and the thread's portable conversation history, then restores them on the peer environment so the next turn continues with full context.
+
+Handoff refuses to export a thread with active runs, queued messages, pending requests, or running tasks, and refuses to apply Git state into a peer workspace that has uncommitted changes. It can fast-forward the current branch or create a new one. If the peer has its own commits, choose a new branch or pass `--worktree` to keep the original checkout intact.
+
 ## Switching providers and conversation recovery
 
 After `/clear` starts a new conversation, later handoffs and portable forks carry only history from that conversation onward. Earlier messages remain visible in the transcript.

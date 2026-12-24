@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/service"
 )
 
 type OrphanCheckpointRef struct {
@@ -71,6 +72,8 @@ type DoctorReport struct {
 	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
 	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
 	OrphanAttachments    []string                `json:"orphanAttachments,omitempty"`
+	Host                 service.HostHealth      `json:"host"`
+	LastPrune            *PruneResult            `json:"lastPrune,omitempty"`
 	Fix                  DoctorFixSummary        `json:"fix"`
 }
 
@@ -89,6 +92,10 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		Providers:            a.doctorProviderSummaries(ctx, cfg.Providers),
 		OutboxCounts:         map[string]int64{},
 		OrphanCheckpointRefs: []OrphanCheckpointRef{},
+		Host:                 a.HostHealth(),
+	}
+	if a.pruner != nil {
+		report.LastPrune = a.pruner.LastResult()
 	}
 
 	if fi, err := os.Stat(dbPath); err == nil {

@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,24 +26,45 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
 const maxEventReplayWindow = 200
 
-type Server struct {
-	App    *app.App
-	done   chan struct{}
-	cancel context.CancelFunc
-	err    error
+type ListenConfig struct {
+	Host              string
+	Port              int
+	TLSCertFile       string
+	TLSKeyFile        string
+	AllowedOrigins    []string
+	RequireTLS        bool
+	TailscaleResolver TailscaleResolver
 }
+
+type Server struct {
+	App      *app.App
+	endpoint rpc.Endpoint
+	done     chan struct{}
+	cancel   context.CancelFunc
+	err      error
+}
+
+func (s *Server) Endpoint() rpc.Endpoint { return s.endpoint }
 
 func (s *Server) Wait() error { <-s.done; return s.err }
 
 func (s *Server) Close() error { s.cancel(); return s.Wait() }
 
 func Start(parent context.Context, home string, opts ...app.Option) (*Server, error) {
+	return StartWithConfig(parent, home, ListenConfig{}, opts...)
+}
+
+func StartWithConfig(parent context.Context, home string, listenCfg ListenConfig, opts ...app.Option) (*Server, error) {
+	if _, err := service.ApplyEnv(home); err != nil {
+		return nil, fmt.Errorf("load service.env: %w", err)
+	}
 	path := rpc.RunPath(home, "server.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
@@ -62,34 +84,89 @@ func Start(parent context.Context, home string, opts ...app.Option) (*Server, er
 		return nil, errors.Join(err, lock.Unlock())
 	}
 	s := &Server{App: a, cancel: cancel, done: make(chan struct{})}
-	if err := s.listen(ctx, path, lock); err != nil {
+	if err := s.listen(ctx, home, path, lock, listenCfg); err != nil {
 		cancel()
 		return nil, errors.Join(err, a.Close(context.Background()), lock.Unlock())
 	}
 	return s, nil
 }
 
-func (s *Server) listen(ctx context.Context, path string, lock *flock.Flock) error {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Flock, listenCfg ListenConfig) error {
+	srvCfg := s.App.Config().Server
+	rawHost := cmp.Or(strings.TrimSpace(listenCfg.Host), srvCfg.EffectiveHost())
+	port := listenCfg.Port
+	if port == 0 {
+		port = srvCfg.Port
+	}
+	certFile := cmp.Or(strings.TrimSpace(listenCfg.TLSCertFile), strings.TrimSpace(srvCfg.TLSCertFile))
+	keyFile := cmp.Or(strings.TrimSpace(listenCfg.TLSKeyFile), strings.TrimSpace(srvCfg.TLSKeyFile))
+	allowedOrigins := listenCfg.AllowedOrigins
+	if len(allowedOrigins) == 0 {
+		allowedOrigins = srvCfg.AllowedOrigins
+	}
+
+	bindHost, advertiseHost, tailscaleDNS, err := resolveBindHost(ctx, rawHost, listenCfg.TailscaleResolver)
 	if err != nil {
 		return err
 	}
-	endpoint := rpc.Endpoint{Port: listener.Addr().(*net.TCPAddr).Port, Token: rand.Text(), PID: os.Getpid(), Version: rpc.Version}
+	remoteMode := !isLoopbackHost(bindHost) || tailscaleDNS != ""
+	useTLS := remoteMode || listenCfg.RequireTLS || certFile != "" || keyFile != ""
 
+	network := "tcp"
+	if ip := net.ParseIP(bindHost); ip != nil && ip.To4() != nil {
+		network = "tcp4"
+	}
+	rawListener, err := net.Listen(network, net.JoinHostPort(bindHost, strconv.Itoa(port)))
+	if err != nil {
+		return err
+	}
+
+	listener := rawListener
+	scheme := "http"
+	var tlsFingerprint string
+	if useTLS {
+		tlsCfg, fp, tlsErr := loadOrCreateTLSConfig(ctx, home, certFile, keyFile, bindHost, advertiseHost, tailscaleDNS)
+		if tlsErr != nil {
+			_ = rawListener.Close()
+			return tlsErr
+		}
+		listener = tls.NewListener(rawListener, tlsCfg)
+		scheme = "https"
+		tlsFingerprint = fp
+	}
+
+	endpoint := rpc.Endpoint{
+		Host:           advertiseHost,
+		Scheme:         scheme,
+		Port:           rawListener.Addr().(*net.TCPAddr).Port,
+		Token:          rand.Text(),
+		PID:            os.Getpid(),
+		Version:        rpc.Version,
+		TLSFingerprint: tlsFingerprint,
+	}
+	s.endpoint = endpoint
+
+	versionPrefix := fmt.Sprintf("/v%d", rpc.Version)
 	mux := http.NewServeMux()
 	routes(mux, s.App, ctx)
 	mux.HandleFunc("POST /status", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK); s.cancel() })
 	mux.HandleFunc("POST /events", events(s.App))
-	handler := http.StripPrefix(fmt.Sprintf("/v%d", rpc.Version), mux)
+	handler := http.StripPrefix(versionPrefix, mux)
 	var active sync.WaitGroup
 	h := &http.Server{
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       time.Minute,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+endpoint.Token)) != 1 {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			cfg := s.App.Config()
+			origins := allowedOrigins
+			if len(origins) == 0 {
+				origins = cfg.Server.AllowedOrigins
+			}
+			status, msg := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, versionPrefix)
+			if status != http.StatusOK {
+				http.Error(w, msg, status)
 				return
 			}
 			active.Add(1)

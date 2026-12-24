@@ -22,14 +22,53 @@ xocode serve
 ```
 
 - `server status` and `server logs` do not start a server.
-- `serve` runs the server in the foreground.
-- Automatic startup uses the launching shell's environment, including its `PATH`. After changing provider configuration or environment variables, let active work finish and run `xocode server restart` from the desired shell.
+- `serve` runs the server in the foreground and accepts `--host` (`127.0.0.1`, `lan`, `tailscale`, or an explicit IP/hostname), `--port`, `--tls-cert`, `--tls-key`, and `--allow-origin`.
+- Automatic startup loads `~/.xocode/service.env` if present, then uses the launching shell's environment. After changing provider configuration or `service.env`, let active work finish and run `xocode server restart` or `xocode service restart`.
 - Stop and restart affect every client of that home.
-- There is no login or boot service installation.
+
+## OS background service
+
+Install xocode as a user-level background service on Linux (systemd user unit), macOS (launchd LaunchAgent), or Windows (Task Scheduler):
+
+```bash
+xocode service install [--host 127.0.0.1|lan|tailscale] [--port 7420]
+xocode service status
+xocode service restart
+xocode service protect
+xocode service uninstall
+```
+
+`service install` writes a persistent `~/.xocode/service.env` file for API keys and `PATH` overrides, loaded automatically at server startup. `service protect` configures OOM protection (such as `OOMScoreAdjust=-500` on systemd) so the OS avoids killing the server under memory pressure.
+
+While runs or pull request watches are active, the server inhibits OS idle sleep (`systemd-inhibit` on Linux, `caffeinate -i` on macOS). Disable keep-awake with `xocode config set diagnostics.keep_awake false`.
+
+## Remote access, pairing, and linked environments
+
+By default, the server listens on `127.0.0.1` with authenticated HTTP. Non-loopback listeners (`--host lan`, `--host tailscale`, or an explicit non-loopback IP) require TLS and scoped bearer authentication, and reject requests without valid credentials. When an origin allowlist is set, remote requests must also include an allowed `Origin` header. When no certificate is provided, the server generates a self-signed TLS certificate (or fetches a Tailscale certificate) and advertises its SHA-256 fingerprint.
+
+Create a scoped pairing token on the host server and link it from another machine:
+
+```bash
+# On the host machine
+xocode pair --scope operate --label laptop
+xocode pair list
+xocode pair revoke <token-id>
+
+# On the client machine
+xocode environment link workstation --url https://host:7420 --token <token> --fingerprint <sha256>
+xocode environment list
+xocode --env workstation thread list
+xocode --env workstation
+xocode environment unlink workstation
+```
+
+Supported scopes are `read-only` (inspect state and subscribe to live events), `operate` (run threads, workflows, and handoffs), and `full-access` (manage credentials, configuration, maintenance, and server shutdown).
+
+Server and service management, local configuration, provider installation, and environment linking are local commands. They reject `--env` to prevent changes on the wrong machine.
 
 ## Security and authentication
 
-Clients use authenticated HTTP on loopback. Keep the home directory private. Its `run/server.json` contains the current server's access token, and anyone with that token can control the server. Agent MCP sessions use a separate listener and separate credentials.
+Keep the home directory private. Its `run/server.json` contains the local server's access token, and `config.toml` stores hashed pairing tokens and linked peer credentials. Agent MCP sessions use a separate listener and separate credentials.
 
 The first start upgrades the database and retires the old terminal relay. Close older xocode processes before upgrading and use matching client and server versions.
 
@@ -37,6 +76,15 @@ The first start upgrades the database and retires the old terminal relay. Close 
 
 On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other xocode process is using the home.
 
-## Diagnostics
+## Diagnostics, pruning, and tracing
 
-Run `xocode doctor` to inspect Git availability, configured providers, SQLite integrity, state counts, and orphan hidden Git checkpoint refs. Pass `--fix` to run SQLite `VACUUM` and prune stale outbox rows, orphan checkpoint refs, and stale worktrees.
+The server keeps stored tool output by default. To prune settled outbox rows and oversized tool output on a schedule, set `diagnostics.prune_interval_hours` to a positive number and restart the server. The server also monitors host CPU load, memory, and disk usage. High resource pressure emits live server notices and appears in `xocode doctor`.
+
+Run `xocode doctor` to inspect Git availability, configured providers, SQLite integrity, state counts, host resource health, background prune status, and orphan hidden Git checkpoint refs. Pass `--fix` to run SQLite `VACUUM` and prune stale outbox rows, orphan checkpoint refs, and stale worktrees.
+
+Inspect run and tool latency summaries or export OpenTelemetry spans over OTLP HTTP:
+
+```bash
+xocode trace summary
+xocode trace summary --export --otlp-endpoint http://127.0.0.1:4318
+```

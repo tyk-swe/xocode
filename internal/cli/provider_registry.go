@@ -63,7 +63,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			resolvedHome, err := st.effectiveHomeDir()
+			resolvedHome, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}

@@ -237,6 +237,11 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		wfSub = b.app.SubscribeWorkflowsTracked(64)
 	}
 	wfCh := wfSub.Events()
+	var noticeCh <-chan string
+	var unsubNotice func()
+	if b.app.notices != nil {
+		noticeCh, unsubNotice = b.app.notices.Subscribe()
+	}
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {
 		bufSize = tuiSubscribeBuffer
@@ -250,6 +255,9 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 			cancel()
 			orchSub.Close()
 			wfSub.Close()
+			if unsubNotice != nil {
+				unsubNotice()
+			}
 			<-done
 		})
 	}
@@ -311,6 +319,12 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 					overview = tui.WorkflowOverview{Run: detail.Run, Steps: detail.Steps, Asks: detail.Asks}
 				}
 				enqueue(tui.Event{Type: tui.EventWorkflowUpdated, Workflow: &overview})
+			case msg, ok := <-noticeCh:
+				if !ok {
+					noticeCh = nil
+					continue
+				}
+				enqueue(tui.Event{Type: tui.EventNotice, Message: msg})
 			}
 		}
 	}()

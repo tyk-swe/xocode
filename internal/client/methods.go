@@ -65,6 +65,9 @@ func (c *Client) DiscoverProviderModelsFor(ctx context.Context, id domain.Provid
 }
 
 func (c *Client) Doctor(ctx context.Context, fix bool) (app.DoctorReport, error) {
+	if c.remote && !fix {
+		return rpc.InspectHealth.Invoke(ctx, c, rpc.Empty{})
+	}
 	return rpc.Doctor.Invoke(ctx, c, fix)
 }
 
@@ -413,4 +416,36 @@ func (c *Client) ListExternalMCPTokens(ctx context.Context, includeRevoked bool)
 
 func (c *Client) RevokeExternalMCPToken(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
 	return rpc.RevokeExternalMCPToken.Invoke(ctx, c, id)
+}
+
+func (c *Client) PeerInfo(ctx context.Context) (app.PeerInfo, error) {
+	return rpc.PeerInfo.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) CreatePairingToken(ctx context.Context, in app.CreatePairingTokenInput) (app.CreatedPairingToken, error) {
+	return rpc.CreatePairingToken.Invoke(ctx, c, in)
+}
+
+func (c *Client) ListPairingTokens(ctx context.Context) ([]config.PairingToken, error) {
+	return rpc.ListPairingTokens.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) RevokePairingToken(ctx context.Context, id string) (bool, error) {
+	return rpc.RevokePairingToken.Invoke(ctx, c, id)
+}
+
+func (c *Client) ExportThreadHandoff(ctx context.Context, id domain.ThreadID) (app.ThreadHandoffBundle, error) {
+	return rpc.ExportThreadHandoff.Invoke(ctx, c, id)
+}
+
+func (c *Client) ImportThreadHandoff(ctx context.Context, in app.ImportThreadHandoffInput) (domain.ThreadProjection, error) {
+	return rpc.ImportThreadHandoff.Invoke(ctx, c, in)
+}
+
+func (c *Client) TraceSummary(ctx context.Context, in app.TraceSummaryInput) (app.TraceSummary, error) {
+	return rpc.TraceSummary.Invoke(ctx, c, in)
+}
+
+func (c *Client) ExportTraces(ctx context.Context, in rpc.ExportTracesInput) (app.TraceExportResult, error) {
+	return rpc.ExportTraces.Invoke(ctx, c, in)
 }
