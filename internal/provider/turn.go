@@ -274,14 +274,15 @@ func (s TurnScope) EmitCoalescedReasoning(
 		ev.Timestamp = now
 		emitter.Emit(ev)
 	}
+	if !upd.Completed {
+		return
+	}
 	ti := s.TurnItem(itemID, domain.TurnItemReasoning, nodeID, ordinal, status, now)
 	ti.NativeItemRef = s.StrongRef(nativeID)
 	ti.Text = upd.Text
-	ti.Streaming = !upd.Completed
+	ti.Streaming = false
 	ti.StartedAt = startedAt
-	if upd.Completed {
-		ti.CompletedAt = &now
-	}
+	ti.CompletedAt = &now
 	ev := s.Event(EventTurnItemUpdated)
 	ev.TurnItem = &ti
 	ev.Timestamp = now
@@ -309,32 +310,27 @@ func (s TurnScope) EmitCoalescedAssistant(
 		ev.Timestamp = now
 		emitter.Emit(ev)
 	}
-	if upd.Completed {
-		ev := s.Event(EventMessageUpdated)
-		ev.Message = s.AssistantMessage(msgID, nodeID, upd.Text, createdAt, now)
-		ev.Timestamp = now
-		emitter.Emit(ev)
+	if !upd.Completed {
+		return
 	}
+	ev := s.Event(EventMessageUpdated)
+	ev.Message = s.AssistantMessage(msgID, nodeID, upd.Text, createdAt, now)
+	ev.Timestamp = now
+	emitter.Emit(ev)
 	if !emitTurnItem {
 		return
 	}
-	status := domain.TurnItemStatusRunning
-	var completedAt *time.Time
-	if upd.Completed {
-		status = domain.TurnItemStatusCompleted
-		completedAt = &now
-	}
-	ti := s.TurnItem(itemID, domain.TurnItemAssistantMessage, nodeID, ordinal, status, now)
+	ti := s.TurnItem(itemID, domain.TurnItemAssistantMessage, nodeID, ordinal, domain.TurnItemStatusCompleted, now)
 	ti.NativeItemRef = s.StrongRef(nativeID)
 	ti.MessageID = &msgID
 	ti.Text = upd.Text
-	ti.Streaming = !upd.Completed
+	ti.Streaming = false
 	ti.CreatedBy = domain.ActorAgent
 	ti.CreationSource = domain.CreationSourceProvider
 	ti.StartedAt = startedAt
-	ti.CompletedAt = completedAt
-	ev := s.Event(EventTurnItemUpdated)
-	ev.TurnItem = &ti
-	ev.Timestamp = now
-	emitter.Emit(ev)
+	ti.CompletedAt = &now
+	itemEv := s.Event(EventTurnItemUpdated)
+	itemEv.TurnItem = &ti
+	itemEv.Timestamp = now
+	emitter.Emit(itemEv)
 }

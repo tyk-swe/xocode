@@ -910,8 +910,10 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	}
 	itemID := domain.TurnItemID(upd.ItemID)
 	reply := turn.reply(itemID)
-	if upd.Kind != "thinking" && upd.Text != "" {
-		turn.finalText = upd.Text
+	if upd.Kind != "thinking" {
+		if text := cmp.Or(upd.Text, upd.Delta); text != "" {
+			turn.finalText = text
+		}
 	}
 	s.mu.Unlock()
 

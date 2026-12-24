@@ -1696,7 +1696,7 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 	case "plan":
 		st.itemType = domain.TurnItemProposedPlan
 		s.emitTurnItem(turn, st, status, now, completedAt, func(ti *domain.TurnItem) {
-			ti.Markdown = upd.Text
+			ti.Markdown = cmp.Or(upd.Text, s.coalescer.Text(upd.TurnID, upd.ItemID, upd.Kind))
 			ti.Streaming = !upd.Completed
 		})
 	default:
