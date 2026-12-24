@@ -13,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/usage"
 )
 
 type paneRect struct {
@@ -116,6 +117,12 @@ type (
 		workdir string
 		status  checkpoint.WorkspaceGitStatus
 		err     error
+	}
+	usageLoadedMsg struct {
+		limits    []domain.RateLimitSnapshot
+		report24h *usage.Report
+		report7d  *usage.Report
+		err       error
 	}
 	actionResultMsg struct {
 		notice string
@@ -307,6 +314,24 @@ func (m Model) loadGitStatusCmd(workdir string) tea.Cmd {
 		status, err := git.InspectWorkspaceGit(ctx, workdir)
 		return gitStatusLoadedMsg{workdir: workdir, status: status, err: err}
 	}
+}
+
+func (m Model) loadUsageCmd() tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		limits, err := b.UsageLimits(ctx, "")
+		if err != nil {
+			return usageLoadedMsg{err: err}
+		}
+		r24, err := b.UsageReport(ctx, usage.Query{Window: usage.Window24h})
+		if err != nil {
+			return usageLoadedMsg{limits: limits, err: err}
+		}
+		r7, err := b.UsageReport(ctx, usage.Query{Window: usage.Window7d})
+		if err != nil {
+			return usageLoadedMsg{limits: limits, report24h: &r24, err: err}
+		}
+		return usageLoadedMsg{limits: limits, report24h: &r24, report7d: &r7}
+	})
 }
 
 func (m Model) loadWorkflowsCmd(projectID domain.ProjectID) tea.Cmd {

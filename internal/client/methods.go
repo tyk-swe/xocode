@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -379,4 +380,12 @@ func (c *Client) WorkflowStore(ctx context.Context, in workflow.StoreRequest) ([
 
 func (c *Client) WorkflowHooks(ctx context.Context, in workflow.HookRequest) ([]workflow.Hook, error) {
 	return rpc.WorkflowHooks.Invoke(ctx, c, in)
+}
+
+func (c *Client) UsageLimits(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error) {
+	return rpc.UsageLimits.Invoke(ctx, c, providerInstanceID)
+}
+
+func (c *Client) UsageReport(ctx context.Context, query usage.Query) (usage.Report, error) {
+	return rpc.UsageReport.Invoke(ctx, c, query)
 }

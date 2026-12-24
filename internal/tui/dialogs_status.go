@@ -25,19 +25,24 @@ type statusSection struct {
 
 func (m Model) openStatus() (Model, tea.Cmd) {
 	m = m.openText("Status", dialog.Large, statusBody)
+	cmds := []tea.Cmd{m.loadUsageCmd()}
 	if dir := m.activeWorkspaceDir(); dir != "" {
-		return m, m.loadGitStatusCmd(dir)
+		cmds = append(cmds, m.loadGitStatusCmd(dir))
 	}
-	return m, nil
+	return m, tea.Batch(cmds...)
 }
 
 func statusBody(m Model, width int) []string {
+	return renderStatusSections(m, width, []statusSection{
+		m.threadStatus(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
+	})
+}
+
+func renderStatusSections(m Model, width int, sections []statusSection) []string {
 	heading := ui.Fg(m.palette.Muted).Bold(true)
 	label, value := ui.Fg(m.palette.Muted), ui.Fg(m.palette.Text)
 	var lines []string
-	for _, section := range []statusSection{
-		m.threadStatus(), m.usageStatus(), m.gitStatusSection(), m.capabilityStatus(),
-	} {
+	for _, section := range sections {
 		var rows []string
 		for _, row := range section.rows {
 			if row.value == "" {
@@ -123,7 +128,14 @@ func (m Model) usageStatus() statusSection {
 			)
 		}
 	}
-	return statusSection{title: "Usage", rows: append(rows, statusRow{"Cost", cost})}
+	rows = append(rows, statusRow{"Cost", cost})
+	if m.usage.report24h != nil && m.usage.report24h.Totals.Turns > 0 {
+		rows = append(rows, statusRow{"Last 24h (all)", formatAggregateSummary(m.usage.report24h.Totals)})
+	}
+	if m.usage.report7d != nil && m.usage.report7d.Totals.Turns > 0 {
+		rows = append(rows, statusRow{"Last 7d (all)", formatAggregateSummary(m.usage.report7d.Totals)})
+	}
+	return statusSection{title: "Usage", rows: rows}
 }
 
 func tokenCount(tokens int) string {

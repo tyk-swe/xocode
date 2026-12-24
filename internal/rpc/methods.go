@@ -13,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -284,3 +285,7 @@ type RemoveProjectScriptInput struct {
 }
 
 const RemoveProjectScript Method[RemoveProjectScriptInput, app.ProjectScriptRemoveResult] = "RemoveProjectScript"
+
+const UsageLimits Method[domain.ProviderInstanceID, []domain.RateLimitSnapshot] = "UsageLimits"
+
+const UsageReport Method[usage.Query, usage.Report] = "UsageReport"

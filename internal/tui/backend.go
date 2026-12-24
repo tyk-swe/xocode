@@ -12,6 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -158,6 +159,8 @@ type WorkspaceOperations interface {
 	Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error)
 	Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error)
 	ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error)
+	UsageLimits(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error)
+	UsageReport(ctx context.Context, query usage.Query) (usage.Report, error)
 }
 
 type Backend interface {

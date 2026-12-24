@@ -3362,3 +3362,56 @@ func TestCodexMCPElicitationApprovalForms(t *testing.T) {
 		}
 	}
 }
+
+func TestCodexRateLimitsUpdatedEmitsTelemetryAndPreservesHardLimitReset(t *testing.T) {
+	t.Parallel()
+	adapter := NewAdapter(Config{InstanceID: "codex-test", FlushInterval: 5 * time.Millisecond})
+	sessID := domain.NewProviderSessionID()
+	sess := &Session{
+		adapter:   adapter,
+		sessionID: sessID,
+		threadID:  domain.NewThreadID(),
+		emitter:   provider.NewEventEmitter(domain.DriverCodex, sessID, 16),
+	}
+
+	resetEpoch := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC).Unix()
+	payload := fmt.Sprintf(`{"rateLimits":{"limitId":"codex","planType":"pro","primary":{"usedPercent":45.5,"resetsAt":%d,"windowDurationMins":300},"secondary":{"usedPercent":12,"resetsAt":%d,"windowDurationMins":10080}}}`, resetEpoch, resetEpoch+3600)
+	sess.onRateLimitsUpdated(json.RawMessage(payload))
+
+	select {
+	case ev := <-sess.Events():
+		if ev.Type != provider.EventRateLimitsUpdated || ev.RateLimitSnapshot == nil {
+			t.Fatalf("expected EventRateLimitsUpdated with snapshot, got %+v", ev)
+		}
+		snap := ev.RateLimitSnapshot
+		if snap.ProviderInstanceID != "codex-test" || snap.Driver != domain.DriverCodex || snap.PlanType != "pro" {
+			t.Fatalf("unexpected snapshot metadata: %+v", snap)
+		}
+		if len(snap.Windows) != 2 || snap.Windows[0].UsedPercent != 45.5 || snap.Windows[1].UsedPercent != 12 {
+			t.Fatalf("unexpected quota windows: %+v", snap.Windows)
+		}
+		if snap.Windows[0].ResetsAt == nil || snap.Windows[0].ResetsAt.Unix() != resetEpoch {
+			t.Fatalf("unexpected primary ResetsAt: %+v", snap.Windows[0].ResetsAt)
+		}
+	default:
+		t.Fatal("expected EventRateLimitsUpdated to be emitted for sub-100% quota snapshot")
+	}
+
+	// Below 100%, UsageLimitResetAt must still return nil so retry classification is unchanged.
+	sess.mu.Lock()
+	belowReset := UsageLimitResetAt(sess.rateLimitSnap)
+	sess.mu.Unlock()
+	if belowReset != nil {
+		t.Fatalf("expected UsageLimitResetAt nil below 100%%, got %v", belowReset)
+	}
+
+	// At 100%, UsageLimitResetAt must still return the reset timestamp.
+	fullPayload := fmt.Sprintf(`{"rateLimits":{"primary":{"usedPercent":100,"resetsAt":%d,"windowDurationMins":300}}}`, resetEpoch)
+	sess.onRateLimitsUpdated(json.RawMessage(fullPayload))
+	sess.mu.Lock()
+	fullReset := UsageLimitResetAt(sess.rateLimitSnap)
+	sess.mu.Unlock()
+	if fullReset == nil || fullReset.Unix() != resetEpoch {
+		t.Fatalf("expected UsageLimitResetAt %d at 100%%, got %v", resetEpoch, fullReset)
+	}
+}

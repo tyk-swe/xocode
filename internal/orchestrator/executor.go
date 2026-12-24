@@ -142,6 +142,8 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 func (input *CommitInput) include(change *threadChange) {
 	input.Events = append(input.Events, change.events...)
 	input.Effects = append(input.Effects, change.effects...)
+	input.UsageRecords = append(input.UsageRecords, change.usageRecords...)
+	input.ProviderQuotas = append(input.ProviderQuotas, change.providerQuotas...)
 	if len(change.events) > 0 {
 		input.Projections = append(input.Projections, *change.proj)
 	}

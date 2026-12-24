@@ -263,6 +263,7 @@ const (
 	EventNodeUpdated           ProviderEventType = "node.updated"
 	EventSteerUpdated          ProviderEventType = "steer.updated"
 	EventTokenUsageUpdated     ProviderEventType = "token_usage.updated"
+	EventRateLimitsUpdated     ProviderEventType = "rate_limits.updated"
 	EventBackgroundTasksEnded  ProviderEventType = "background_tasks.ended"
 	EventSessionExited         ProviderEventType = "session.exited"
 	EventContinuationRequested ProviderEventType = "continuation.requested"
@@ -286,17 +287,18 @@ type ProviderEvent struct {
 	Timestamp         time.Time                 `json:"timestamp"`
 
 	// Typed payloads populated according to Type:
-	ProviderSession *domain.ProviderSession     `json:"providerSession,omitempty"`
-	ProviderThread  *domain.ProviderThread      `json:"providerThread,omitempty"`
-	ProviderTurn    *domain.ProviderTurn        `json:"providerTurn,omitempty"`
-	Message         *domain.ConversationMessage `json:"message,omitempty"`
-	TurnItem        *domain.TurnItem            `json:"turnItem,omitempty"`
-	RuntimeRequest  *domain.RuntimeRequest      `json:"runtimeRequest,omitempty"`
-	Plan            *domain.PlanArtifact        `json:"plan,omitempty"`
-	Subagent        *domain.Subagent            `json:"subagent,omitempty"`
-	Node            *domain.ExecutionNode       `json:"node,omitempty"`
-	TokenUsage      *domain.TokenUsage          `json:"tokenUsage,omitempty"`
-	EndedTaskIDs    []string                    `json:"endedTaskIds,omitempty"`
+	ProviderSession   *domain.ProviderSession     `json:"providerSession,omitempty"`
+	ProviderThread    *domain.ProviderThread      `json:"providerThread,omitempty"`
+	ProviderTurn      *domain.ProviderTurn        `json:"providerTurn,omitempty"`
+	Message           *domain.ConversationMessage `json:"message,omitempty"`
+	TurnItem          *domain.TurnItem            `json:"turnItem,omitempty"`
+	RuntimeRequest    *domain.RuntimeRequest      `json:"runtimeRequest,omitempty"`
+	Plan              *domain.PlanArtifact        `json:"plan,omitempty"`
+	Subagent          *domain.Subagent            `json:"subagent,omitempty"`
+	Node              *domain.ExecutionNode       `json:"node,omitempty"`
+	TokenUsage        *domain.TokenUsage          `json:"tokenUsage,omitempty"`
+	RateLimitSnapshot *domain.RateLimitSnapshot   `json:"rateLimitSnapshot,omitempty"`
+	EndedTaskIDs      []string                    `json:"endedTaskIds,omitempty"`
 
 	// Streaming delta fields (EventTextDelta, EventReasoningDelta, EventCommandOutputDelta)
 	MessageID *domain.MessageID  `json:"messageId,omitempty"`

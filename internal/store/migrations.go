@@ -331,6 +331,43 @@ CREATE TABLE IF NOT EXISTS thread_worktrees (
 CREATE INDEX IF NOT EXISTS idx_thread_worktrees_path ON thread_worktrees (worktree_path);
 `,
 	},
+	{
+		version: 12,
+		name:    "usage_ledger_and_provider_quotas",
+		sql: `
+CREATE TABLE IF NOT EXISTS usage_ledger (
+	id TEXT PRIMARY KEY,
+	provider_instance_id TEXT NOT NULL,
+	driver TEXT NOT NULL,
+	model TEXT NOT NULL DEFAULT '',
+	project_id TEXT NOT NULL DEFAULT '',
+	thread_id TEXT NOT NULL DEFAULT '',
+	run_id TEXT,
+	provider_turn_id TEXT,
+	input_tokens INTEGER NOT NULL DEFAULT 0,
+	cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	reasoning_output_tokens INTEGER NOT NULL DEFAULT 0,
+	total_tokens INTEGER NOT NULL DEFAULT 0,
+	reported_cost_usd REAL,
+	recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_recorded_at ON usage_ledger (recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_project_recorded ON usage_ledger (project_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_provider_recorded ON usage_ledger (provider_instance_id, recorded_at DESC);
+
+CREATE TABLE IF NOT EXISTS provider_quotas (
+	provider_instance_id TEXT PRIMARY KEY,
+	driver TEXT NOT NULL,
+	limit_id TEXT NOT NULL DEFAULT '',
+	plan_type TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT '',
+	overage_status TEXT NOT NULL DEFAULT '',
+	windows_json TEXT NOT NULL DEFAULT '[]',
+	updated_at TEXT NOT NULL
+);
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {

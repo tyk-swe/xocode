@@ -71,11 +71,13 @@ func (s *Subscription) Close() {
 }
 
 type CommitInput struct {
-	CommandID   *domain.CommandID
-	Receipt     *domain.CommandReceipt
-	Events      []domain.DomainEvent
-	Projections []domain.ThreadProjection
-	Effects     []domain.PendingOutboxEffect
+	CommandID      *domain.CommandID
+	Receipt        *domain.CommandReceipt
+	Events         []domain.DomainEvent
+	Projections    []domain.ThreadProjection
+	Effects        []domain.PendingOutboxEffect
+	UsageRecords   []domain.UsageRecord
+	ProviderQuotas []domain.RateLimitSnapshot
 }
 
 type CommitResult struct {
@@ -235,6 +237,16 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		}
 		if len(effects) > 0 {
 			if err := tx.Outbox().Enqueue(ctx, effects); err != nil {
+				return err
+			}
+		}
+		for _, rec := range input.UsageRecords {
+			if err := tx.Usage().UpsertUsageRecord(ctx, rec); err != nil {
+				return err
+			}
+		}
+		for _, quota := range input.ProviderQuotas {
+			if err := tx.Usage().UpsertProviderQuota(ctx, quota); err != nil {
 				return err
 			}
 		}

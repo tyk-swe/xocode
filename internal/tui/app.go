@@ -127,6 +127,7 @@ type Model struct {
 	workflows       []WorkflowOverview
 	workflowDefs    workflowDefinitions
 	git             gitState
+	usage           usageState
 	modified        modifiedFiles
 	version         string
 	homeDir         string
@@ -460,6 +461,10 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.workdir == m.activeWorkspaceDir() || m.activeWorkspaceDir() == "" {
 			m.git = newGitState(msg.status, msg.err)
 		}
+		return m, nil
+
+	case usageLoadedMsg:
+		m.usage = newUsageState(msg.limits, msg.report24h, msg.report7d, msg.err)
 		return m, nil
 
 	case threadDeletedMsg:

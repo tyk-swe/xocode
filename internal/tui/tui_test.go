@@ -31,6 +31,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
+	"github.com/tyk-swe/xocode/internal/usage"
 )
 
 type fakeBackend struct {
@@ -56,6 +57,9 @@ type fakeBackend struct {
 	recentCommits       []checkpoint.GitCommitSummary
 	commitDiffs         map[string]checkpoint.DiffResult
 	gitStatus           checkpoint.WorkspaceGitStatus
+	usageLimits         []domain.RateLimitSnapshot
+	usageReports        map[usage.Window]usage.Report
+	usageErr            error
 
 	sentMessages        []SendMessageInput
 	interruptedRuns     []domain.RunID
@@ -1001,6 +1005,36 @@ func (f *fakeBackend) ListProviders(context.Context) ([]provider.ProbeResult, er
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]provider.ProbeResult(nil), f.providers...), nil
+}
+
+func (f *fakeBackend) UsageLimits(_ context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.usageErr != nil {
+		return nil, f.usageErr
+	}
+	if providerInstanceID == "" {
+		return slices.Clone(f.usageLimits), nil
+	}
+	var out []domain.RateLimitSnapshot
+	for _, snap := range f.usageLimits {
+		if snap.ProviderInstanceID == providerInstanceID {
+			out = append(out, snap)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) UsageReport(_ context.Context, query usage.Query) (usage.Report, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.usageErr != nil {
+		return usage.Report{}, f.usageErr
+	}
+	if r, ok := f.usageReports[query.Window]; ok {
+		return r, nil
+	}
+	return usage.Report{Window: query.Window}, nil
 }
 
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
