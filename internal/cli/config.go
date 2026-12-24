@@ -67,7 +67,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 		Short: "Show effective defaults and configured providers",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}
@@ -159,7 +159,7 @@ func newConfigInitCmd(st *rootState) *cobra.Command {
 		Short: "Write a default config.toml in the xocode home directory",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}
@@ -194,7 +194,7 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
   providers.<id>.enabled, providers.<id>.workdir, providers.<id>.auth_method`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}
@@ -376,6 +376,53 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		return nil
 	case "text_generation.models.pr_copy":
 		cfg.TextGeneration.Models.PRCopy = value
+		return nil
+	case "server.host":
+		cfg.Server.Host = value
+		return nil
+	case "server.port":
+		port, err := strconv.Atoi(value)
+		if err != nil || port < 0 || port > 65535 {
+			return fmt.Errorf("invalid port for %s: %q", key, value)
+		}
+		cfg.Server.Port = port
+		return nil
+	case "server.tls_cert_file":
+		cfg.Server.TLSCertFile = value
+		return nil
+	case "server.tls_key_file":
+		cfg.Server.TLSKeyFile = value
+		return nil
+	case "diagnostics.otlp_endpoint":
+		cfg.Diagnostics.OTLPEndpoint = value
+		return nil
+	case "diagnostics.keep_awake":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Diagnostics.KeepAwake = &v
+		return nil
+	case "diagnostics.prune_interval_hours":
+		hours, err := strconv.Atoi(value)
+		if err != nil || hours <= 0 {
+			return fmt.Errorf("invalid positive hours for %s: %q", key, value)
+		}
+		cfg.Diagnostics.PruneIntervalHours = hours
+		return nil
+	case "diagnostics.outbox_retention_hours":
+		hours, err := strconv.Atoi(value)
+		if err != nil || hours <= 0 {
+			return fmt.Errorf("invalid positive hours for %s: %q", key, value)
+		}
+		cfg.Diagnostics.OutboxRetentionHours = hours
+		return nil
+	case "diagnostics.tool_payload_retention_days":
+		days, err := strconv.Atoi(value)
+		if err != nil || days <= 0 {
+			return fmt.Errorf("invalid positive days for %s: %q", key, value)
+		}
+		cfg.Diagnostics.ToolPayloadRetentionDays = days
 		return nil
 	}
 

@@ -369,7 +369,7 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				}
 			}
 
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}
@@ -426,7 +426,7 @@ func newProviderRemoveCmd(st *rootState) *cobra.Command {
 			if id == "" {
 				return fmt.Errorf("provider id must not be empty")
 			}
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}
@@ -469,7 +469,7 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 			if id == "" {
 				return fmt.Errorf("provider id must not be empty")
 			}
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}

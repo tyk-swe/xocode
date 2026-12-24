@@ -169,7 +169,12 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.outbox.closeStatements()
-	return s.db.Close()
+	if s.db.Stats().InUse == 0 {
+		return s.db.Close()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), busyTimeout)
+	defer cancel()
+	return errors.Join(s.db.PingContext(ctx), s.db.Close())
 }
 
 func (s *Store) Path() string { return s.path }

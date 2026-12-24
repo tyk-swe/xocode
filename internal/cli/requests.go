@@ -405,6 +405,13 @@ func pendingRequests(
 }
 
 func (s *rootState) invocation() string {
+	if peer := strings.TrimSpace(s.envName); peer != "" {
+		return s.homeInvocation() + " --env " + shellQuote(peer)
+	}
+	return s.homeInvocation()
+}
+
+func (s *rootState) homeInvocation() string {
 	home, err := s.effectiveHomeDir()
 	if err != nil {
 		return "xocode"

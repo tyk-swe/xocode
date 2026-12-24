@@ -88,6 +88,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		first, second, err := a.DiscoverProviderModelsFor(ctx, in)
 		return rpc.Pair[provider.ProbeResult, string]{First: first, Second: second}, err
 	})
+	handle(mux, rpc.InspectHealth, func(ctx context.Context, _ rpc.Empty) (app.DoctorReport, error) { return a.Doctor(ctx, false) })
 	handle(mux, rpc.Doctor, func(ctx context.Context, in bool) (app.DoctorReport, error) { return a.Doctor(ctx, in) })
 	handle(mux, rpc.EnsureProject, func(ctx context.Context, in string) (rpc.Pair[domain.Project, bool], error) {
 		first, second, err := a.EnsureProject(ctx, in)
@@ -279,5 +280,19 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	})
 	handle(mux, rpc.RevokeExternalMCPToken, func(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
 		return a.RevokeExternalMCPToken(ctx, id)
+	})
+	handle(mux, rpc.PeerInfo, func(ctx context.Context, _ rpc.Empty) (app.PeerInfo, error) {
+		return a.PeerInfo(), nil
+	})
+	handle(mux, rpc.CreatePairingToken, a.CreatePairingToken)
+	handle(mux, rpc.ListPairingTokens, func(ctx context.Context, _ rpc.Empty) ([]config.PairingToken, error) {
+		return a.ListPairingTokens(ctx), nil
+	})
+	handle(mux, rpc.RevokePairingToken, a.RevokePairingToken)
+	handle(mux, rpc.ExportThreadHandoff, a.ExportThreadHandoff)
+	handle(mux, rpc.ImportThreadHandoff, a.ImportThreadHandoff)
+	handle(mux, rpc.TraceSummary, a.TraceSummary)
+	handle(mux, rpc.ExportTraces, func(ctx context.Context, in rpc.ExportTracesInput) (app.TraceExportResult, error) {
+		return a.ExportTracesOTLP(ctx, in.Query, in.Endpoint)
 	})
 }

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -21,16 +24,42 @@ const (
 )
 
 type Endpoint struct {
-	Port    int
-	Token   string
-	PID     int
-	Version int
+	Host           string `json:",omitempty"`
+	Scheme         string `json:",omitempty"`
+	Port           int
+	Token          string
+	PID            int
+	Version        int
+	TLSFingerprint string `json:",omitempty"`
 }
 
 func RunPath(home, name string) string { return filepath.Join(home, config.RunDirName, name) }
 
+func (e Endpoint) EffectiveScheme() string {
+	if s := strings.TrimSpace(e.Scheme); s != "" {
+		return s
+	}
+	return "http"
+}
+
+func (e Endpoint) DialHost() string {
+	h := strings.TrimSpace(e.Host)
+	switch h {
+	case "", "0.0.0.0":
+		return "127.0.0.1"
+	case "::":
+		return "::1"
+	default:
+		return h
+	}
+}
+
+func (e Endpoint) DialAddr() string {
+	return net.JoinHostPort(e.DialHost(), strconv.Itoa(e.Port))
+}
+
 func (e Endpoint) URL(path string) string {
-	return fmt.Sprintf("http://127.0.0.1:%d/v%d/%s", e.Port, Version, path)
+	return fmt.Sprintf("%s://%s/v%d/%s", e.EffectiveScheme(), e.DialAddr(), Version, path)
 }
 
 type Frame struct {

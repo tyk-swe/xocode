@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -1384,4 +1385,29 @@ func TestThreadSearchIncrementalSyncAndDelete(t *testing.T) {
 	if remaining != 0 {
 		t.Fatalf("expected 0 search docs after Delete, got %d", remaining)
 	}
+}
+func TestCloseWaitsForTheLastDatabaseConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		s := openTestStore(t)
+		conn, err := s.DB().Conn(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		done := make(chan error, 1)
+		go func() { done <- s.Close() }()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			t.Fatalf("Close returned while the database was still in use: %v", err)
+		default:
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

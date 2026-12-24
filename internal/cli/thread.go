@@ -42,6 +42,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadShowCmd(st),
 		newThreadRenameCmd(st),
 		newThreadMoveCmd(st),
+		newThreadHandoffCmd(st),
 		newThreadAutoSettleCmd(st),
 		newThreadArchiveCmd(st),
 		newThreadUnarchiveCmd(st),

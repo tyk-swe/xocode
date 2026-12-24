@@ -4,16 +4,20 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/server"
+	"github.com/tyk-swe/xocode/internal/service"
 )
 
 func (s *rootState) home() (string, error) {
@@ -24,21 +28,173 @@ func (s *rootState) home() (string, error) {
 	return filepath.Abs(dir)
 }
 
+func (s *rootState) localHomeDir() (string, error) {
+	if strings.TrimSpace(s.envName) != "" {
+		return "", fmt.Errorf("this command only runs locally, remove --env to continue")
+	}
+	return s.home()
+}
+
 func newServeCmd(s *rootState) *cobra.Command {
-	return &cobra.Command{Use: "serve", Short: "Run the local server in the foreground", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
-		home, err := s.home()
+	var (
+		hostFlag    string
+		portFlag    int
+		tlsCertFlag string
+		tlsKeyFlag  string
+		originsFlag []string
+	)
+	cmd := &cobra.Command{Use: "serve", Short: "Run the server in the foreground", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		home, err := s.localHomeDir()
 		if err != nil {
 			return err
 		}
-		srv, err := server.Start(cmd.Context(), home)
+		srv, err := server.StartWithConfig(cmd.Context(), home, server.ListenConfig{
+			Host:           hostFlag,
+			Port:           portFlag,
+			TLSCertFile:    tlsCertFlag,
+			TLSKeyFile:     tlsKeyFlag,
+			AllowedOrigins: originsFlag,
+		})
 		if err != nil {
 			return err
 		}
-		log.Printf("xocode server ready (pid %d)", os.Getpid())
+		ep := srv.Endpoint()
+		log.Printf("xocode server ready (pid %d, %s://%s:%d)", os.Getpid(), ep.EffectiveScheme(), ep.DialHost(), ep.Port)
 		err = srv.Wait()
 		log.Print("xocode server stopped")
 		return err
 	}}
+	cmd.Flags().StringVar(&hostFlag, "host", "", "Bind host (127.0.0.1, lan, tailscale, or explicit IP/hostname)")
+	cmd.Flags().IntVar(&portFlag, "port", 0, "Fixed listen port (0 for ephemeral)")
+	cmd.Flags().StringVar(&tlsCertFlag, "tls-cert", "", "Path to TLS certificate PEM file")
+	cmd.Flags().StringVar(&tlsKeyFlag, "tls-key", "", "Path to TLS private key PEM file")
+	cmd.Flags().StringSliceVar(&originsFlag, "allow-origin", nil, "Allowed HTTP Origin header values")
+	return cmd
+}
+
+func newServiceCmd(s *rootState) *cobra.Command {
+	var (
+		platformFlag   string
+		serviceDirFlag string
+		hostFlag       string
+		portFlag       int
+		noActivateFlag bool
+	)
+	group := &cobra.Command{
+		Use:   "service",
+		Short: "Install and manage xocode as an OS background service",
+	}
+	group.PersistentFlags().StringVar(&platformFlag, "platform", "", "Target OS service manager (linux, darwin, windows)")
+	group.PersistentFlags().StringVar(&serviceDirFlag, "service-dir", "", "Override directory where the service definition is written")
+	group.PersistentFlags().BoolVar(&noActivateFlag, "no-activate", false, "Write service definition without invoking systemctl/launchctl/schtasks")
+
+	buildOpts := func() (service.Options, error) {
+		home, err := s.localHomeDir()
+		if err != nil {
+			return service.Options{}, err
+		}
+		return service.Options{
+			Platform:      platformFlag,
+			HomeDir:       home,
+			ServiceDir:    serviceDirFlag,
+			Host:          hostFlag,
+			Port:          portFlag,
+			SkipSystemCtl: noActivateFlag,
+		}, nil
+	}
+
+	installCmd := &cobra.Command{
+		Use:   "install",
+		Short: "Install xocode as a native OS background service",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts, err := buildOpts()
+			if err != nil {
+				return err
+			}
+			info, err := service.Install(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			return s.writeResult(cmd, info, "Installed %s service at %s (env: %s)\n", info.Platform, info.UnitPath, info.EnvFile)
+		},
+	}
+	installCmd.Flags().StringVar(&hostFlag, "host", "", "Bind host for the background service (127.0.0.1, lan, tailscale)")
+	installCmd.Flags().IntVar(&portFlag, "port", 0, "Fixed listen port for the background service")
+
+	statusCmd := &cobra.Command{
+		Use:   "status",
+		Short: "Show background service installation and status",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts, err := buildOpts()
+			if err != nil {
+				return err
+			}
+			info, err := service.Status(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			return s.writeResult(cmd, info, "Service (%s): installed=%t running=%t protected=%t unit=%s env=%s (%s)\n",
+				info.Platform, info.Installed, info.Running, info.Protected, info.UnitPath, info.EnvFile, info.Detail)
+		},
+	}
+
+	restartCmd := &cobra.Command{
+		Use:   "restart",
+		Short: "Restart the installed OS background service",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts, err := buildOpts()
+			if err != nil {
+				return err
+			}
+			info, err := service.Restart(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			return s.writeResult(cmd, info, "Restarted %s service (%s)\n", info.Platform, info.Detail)
+		},
+	}
+
+	uninstallCmd := &cobra.Command{
+		Use:   "uninstall",
+		Short: "Remove the installed OS background service",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts, err := buildOpts()
+			if err != nil {
+				return err
+			}
+			info, err := service.Uninstall(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			return s.writeResult(cmd, info, "Uninstalled %s service (%s)\n", info.Platform, info.UnitPath)
+		},
+	}
+
+	protectCmd := &cobra.Command{
+		Use:   "protect",
+		Short: "Enable OS OOM protection for the background service",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts, err := buildOpts()
+			if err != nil {
+				return err
+			}
+			info, err := service.Protect(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			return s.writeResult(cmd, info, "Enabled OOM protection on %s service (%s)\n", info.Platform, info.UnitPath)
+		},
+	}
+	protectCmd.Flags().StringVar(&hostFlag, "host", "", "Bind host for the background service")
+	protectCmd.Flags().IntVar(&portFlag, "port", 0, "Fixed listen port for the background service")
+
+	group.AddCommand(installCmd, statusCmd, restartCmd, uninstallCmd, protectCmd)
+	return group
 }
 
 func newServerCmd(s *rootState) *cobra.Command {
@@ -58,7 +214,7 @@ func newServerCmd(s *rootState) *cobra.Command {
 }
 
 func (s *rootState) manageServer(cmd *cobra.Command, action string) error {
-	home, err := s.home()
+	home, err := s.localHomeDir()
 	if err != nil {
 		return err
 	}
@@ -121,12 +277,36 @@ func (s *rootState) withClient(cmd *cobra.Command, run func(context.Context, *cl
 		return err
 	}
 	ctx := cmd.Context()
+	if envName := strings.TrimSpace(s.envName); envName != "" {
+		peer, err := resolvePeerEnvironment(home, envName)
+		if err != nil {
+			return err
+		}
+		c, err := client.DialRemote(ctx, peer)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		return run(ctx, c)
+	}
 	c, disconnect, err := s.cfg.connect(ctx, home)
 	if err != nil {
 		return err
 	}
 	defer disconnect()
 	return run(ctx, c)
+}
+
+func resolvePeerEnvironment(home, name string) (config.PeerEnvironment, error) {
+	cfg, err := config.LoadFromDir(home)
+	if err != nil {
+		return config.PeerEnvironment{}, err
+	}
+	peer, ok := cfg.Peers[name]
+	if !ok {
+		return config.PeerEnvironment{}, fmt.Errorf("linked peer environment %q not found (run `xocode environment list`)", name)
+	}
+	return peer, nil
 }
 
 func connectServer(ctx context.Context, home string) (*client.Client, func(), error) {

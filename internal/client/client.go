@@ -3,6 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,18 +31,91 @@ var ErrStopped = errors.New("xocode server is not running")
 
 type Client struct {
 	home     string
+	remote   bool
 	http     *http.Client
 	mu       sync.RWMutex
 	endpoint rpc.Endpoint
 }
 
+func newHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
+	transport := &http.Transport{IdleConnTimeout: 30 * time.Second}
+	fp := strings.ToLower(strings.TrimSpace(tlsFingerprint))
+	if fp != "" {
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return fmt.Errorf("remote server presented no TLS certificate")
+				}
+				sum := sha256.Sum256(rawCerts[0])
+				got := hex.EncodeToString(sum[:])
+				if got != fp {
+					return fmt.Errorf("remote TLS fingerprint mismatch: got %s, want %s", got, fp)
+				}
+				return nil
+			},
+		}
+	} else if insecureSkipVerify {
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+		}
+	}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func Dial(ctx context.Context, home string) (*Client, error) {
 	c := &Client{
 		home: home,
-		http: &http.Client{
-			Transport:     &http.Transport{IdleConnTimeout: 30 * time.Second},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		http: newHTTPClient("", false),
+	}
+	if err := c.connect(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func DialRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, error) {
+	parsed, err := url.Parse(strings.TrimSpace(peer.URL))
+	if err != nil {
+		return nil, fmt.Errorf("parse peer url %q: %w", peer.URL, err)
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme == "" {
+		scheme = "https"
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return nil, fmt.Errorf("peer url %q missing host", peer.URL)
+	}
+	port := 443
+	if scheme == "http" {
+		port = 80
+	}
+	if rawPort := parsed.Port(); rawPort != "" {
+		p, err := strconv.Atoi(rawPort)
+		if err != nil || p <= 0 || p > 65535 {
+			return nil, fmt.Errorf("peer url %q has invalid port %q", peer.URL, rawPort)
+		}
+		port = p
+	}
+	ep := rpc.Endpoint{
+		Host:           host,
+		Scheme:         scheme,
+		Port:           port,
+		Token:          strings.TrimSpace(peer.Token),
+		Version:        rpc.Version,
+		TLSFingerprint: strings.TrimSpace(peer.TLSFingerprint),
+	}
+	c := &Client{
+		remote:   true,
+		http:     newHTTPClient(peer.TLSFingerprint, peer.InsecureSkipVerify),
+		endpoint: ep,
 	}
 	if err := c.connect(ctx); err != nil {
 		c.Close()
@@ -48,25 +125,37 @@ func Dial(ctx context.Context, home string) (*Client, error) {
 }
 
 func (c *Client) connect(ctx context.Context) error {
-	data, err := os.ReadFile(rpc.RunPath(c.home, "server.json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return ErrStopped
-	}
-	if err != nil {
-		return err
-	}
 	var e rpc.Endpoint
-	if err := json.Unmarshal(data, &e); err != nil {
-		return err
-	}
-	if e.Port <= 0 {
-		return ErrStopped
+	if c.remote {
+		c.mu.RLock()
+		e = c.endpoint
+		c.mu.RUnlock()
+	} else {
+		data, err := os.ReadFile(rpc.RunPath(c.home, "server.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			return ErrStopped
+		}
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(data, &e); err != nil {
+			return err
+		}
+		if e.Port <= 0 {
+			return ErrStopped
+		}
+		if e.EffectiveScheme() == "https" && e.TLSFingerprint != "" {
+			c.mu.Lock()
+			c.http.CloseIdleConnections()
+			c.http = newHTTPClient(e.TLSFingerprint, false)
+			c.mu.Unlock()
+		}
 	}
 	ping, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	if e.Version != rpc.Version {
 		dialer := net.Dialer{Timeout: 2 * time.Second}
-		conn, dialErr := dialer.DialContext(ping, "tcp4", fmt.Sprintf("127.0.0.1:%d", e.Port))
+		conn, dialErr := dialer.DialContext(ping, "tcp", e.DialAddr())
 		if dialErr != nil {
 			var op *net.OpError
 			if errors.As(dialErr, &op) && op.Op == "dial" {
@@ -92,9 +181,18 @@ func (c *Client) connect(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) Close() { c.http.CloseIdleConnections() }
+func (c *Client) Close() {
+	c.mu.RLock()
+	hc := c.http
+	c.mu.RUnlock()
+	if hc != nil {
+		hc.CloseIdleConnections()
+	}
+}
 
 func (c *Client) PID() int { c.mu.RLock(); defer c.mu.RUnlock(); return c.endpoint.PID }
+
+func (c *Client) Endpoint() rpc.Endpoint { c.mu.RLock(); defer c.mu.RUnlock(); return c.endpoint }
 
 func (c *Client) serverToken() string {
 	c.mu.RLock()
@@ -124,7 +222,10 @@ func (c *Client) requestResponse(ctx context.Context, e rpc.Endpoint, path strin
 	}
 	req.Header.Set("Authorization", "Bearer "+e.Token)
 	req.Header.Set("Content-Type", "application/json")
-	res, err := c.http.Do(req)
+	c.mu.RLock()
+	hc := c.http
+	c.mu.RUnlock()
+	res, err := hc.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

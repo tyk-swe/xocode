@@ -49,7 +49,7 @@ func newWorkflowDefsCmd(st *rootState) *cobra.Command {
 		Short: "List discovered YAML workflow definitions (~/.xocode/workflows and <project>/.xocode/workflows)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			homeDir, err := st.effectiveHomeDir()
+			homeDir, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}

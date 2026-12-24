@@ -97,6 +97,7 @@ func isTerminalFile(v any) bool {
 type rootState struct {
 	cfg     cliConfig
 	homeDir string
+	envName string
 	asJSON  bool
 }
 
@@ -282,7 +283,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				targetPath := ""
 				if len(args) == 1 {
 					targetPath = args[0]
-				} else if cwd, err := os.Getwd(); err == nil {
+				} else if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(st.envName) == "" {
 					targetPath = cwd
 				}
 				if targetPath != "" {
@@ -302,6 +303,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.SetErr(cfg.stderr)
 
 	root.PersistentFlags().StringVar(&st.homeDir, "home", "", "Override xocode home directory (default $XOCODE_HOME or ~/.xocode)")
+	root.PersistentFlags().StringVar(&st.envName, "env", "", "Connect to a linked remote peer environment instead of the local server")
 	root.PersistentFlags().BoolVar(&st.asJSON, "json", false, "Emit machine-readable JSON output")
 
 	root.AddCommand(
@@ -311,6 +313,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newScheduleCmd(st),
 		newServeCmd(st),
 		newServerCmd(st),
+		newServiceCmd(st),
+		newPairCmd(st),
+		newEnvironmentCmd(st),
+		newTraceCmd(st),
 		newProjectCmd(st),
 		newThreadCmd(st),
 		newCheckpointCmd(st),

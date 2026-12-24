@@ -61,6 +61,7 @@ const DiffThread Method[DiffThreadInput, *checkpoint.DiffResult] = "DiffThread"
 const DiscoverAllProviderModels Method[Empty, []app.DiscoveredProviderModels] = "DiscoverAllProviderModels"
 const DiscoverProviderModelsFor Method[domain.ProviderInstanceID, Pair[provider.ProbeResult, string]] = "DiscoverProviderModelsFor"
 const Doctor Method[bool, app.DoctorReport] = "Doctor"
+const InspectHealth Method[Empty, app.DoctorReport] = "InspectHealth"
 const EnsureProject Method[string, Pair[domain.Project, bool]] = "EnsureProject"
 
 type FindWorkflowWaitInput struct {
@@ -304,3 +305,24 @@ type CreateExternalMCPTokenInput struct {
 const CreateExternalMCPToken Method[CreateExternalMCPTokenInput, domain.ExternalMCPTokenCreateResult] = "CreateExternalMCPToken"
 const ListExternalMCPTokens Method[bool, []domain.ExternalMCPToken] = "ListExternalMCPTokens"
 const RevokeExternalMCPToken Method[domain.ExternalMCPTokenID, bool] = "RevokeExternalMCPToken"
+
+const PeerInfo Method[Empty, app.PeerInfo] = "PeerInfo"
+
+const CreatePairingToken Method[app.CreatePairingTokenInput, app.CreatedPairingToken] = "CreatePairingToken"
+
+const ListPairingTokens Method[Empty, []config.PairingToken] = "ListPairingTokens"
+
+const RevokePairingToken Method[string, bool] = "RevokePairingToken"
+
+const ExportThreadHandoff Method[domain.ThreadID, app.ThreadHandoffBundle] = "ExportThreadHandoff"
+
+const ImportThreadHandoff Method[app.ImportThreadHandoffInput, domain.ThreadProjection] = "ImportThreadHandoff"
+
+const TraceSummary Method[app.TraceSummaryInput, app.TraceSummary] = "TraceSummary"
+
+type ExportTracesInput struct {
+	Query    app.TraceSummaryInput
+	Endpoint string `json:",omitempty"`
+}
+
+const ExportTraces Method[ExportTracesInput, app.TraceExportResult] = "ExportTraces"

@@ -26,11 +26,12 @@ import (
 var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
 
 const (
-	EnvHomeDir        = "XOCODE_HOME"
-	DefaultDirName    = ".xocode"
-	ConfigFileName    = "config.toml"
-	DefaultDBFileName = "state.db"
-	WorkflowsDirName  = "workflows"
+	EnvHomeDir         = "XOCODE_HOME"
+	DefaultDirName     = ".xocode"
+	ConfigFileName     = "config.toml"
+	ServiceEnvFileName = "service.env"
+	DefaultDBFileName  = "state.db"
+	WorkflowsDirName   = "workflows"
 
 	SecretsDirName     = "secrets"
 	RunDirName         = "run"
@@ -41,7 +42,110 @@ const (
 
 	FollowUpBehaviorSteer = "steer"
 	FollowUpBehaviorQueue = "queue"
+
+	PairingScopeReadOnly   = "read-only"
+	PairingScopeOperate    = "operate"
+	PairingScopeFullAccess = "full-access"
 )
+
+func ValidPairingScope(scope string) bool {
+	switch scope {
+	case PairingScopeReadOnly, PairingScopeOperate, PairingScopeFullAccess:
+		return true
+	default:
+		return false
+	}
+}
+
+func PairingScopeAllows(granted, required string) bool {
+	rank := func(s string) int {
+		switch s {
+		case PairingScopeReadOnly:
+			return 1
+		case PairingScopeOperate:
+			return 2
+		case PairingScopeFullAccess:
+			return 3
+		default:
+			return 0
+		}
+	}
+	return rank(granted) >= rank(required) && rank(required) > 0
+}
+
+func HashPairingToken(raw string) string {
+	return HashBytes([]byte(raw))
+}
+
+type ServerConfig struct {
+	Host           string   `toml:"host,omitempty" json:"host,omitempty"`
+	Port           int      `toml:"port,omitempty" json:"port,omitempty"`
+	TLSCertFile    string   `toml:"tls_cert_file,omitempty" json:"tlsCertFile,omitempty"`
+	TLSKeyFile     string   `toml:"tls_key_file,omitempty" json:"tlsKeyFile,omitempty"`
+	AllowedOrigins []string `toml:"allowed_origins,omitempty" json:"allowedOrigins,omitempty"`
+}
+
+func (s ServerConfig) EffectiveHost() string {
+	return cmp.Or(strings.TrimSpace(s.Host), "127.0.0.1")
+}
+
+type PairingToken struct {
+	ID        string     `toml:"id" json:"id"`
+	Label     string     `toml:"label,omitempty" json:"label,omitempty"`
+	Scope     string     `toml:"scope" json:"scope"`
+	TokenHash string     `toml:"token_hash" json:"-"`
+	CreatedAt time.Time  `toml:"created_at" json:"createdAt"`
+	ExpiresAt *time.Time `toml:"expires_at,omitempty" json:"expiresAt,omitempty"`
+}
+
+func (p PairingToken) IsExpired(now time.Time) bool {
+	return p.ExpiresAt != nil && !p.ExpiresAt.IsZero() && now.After(*p.ExpiresAt)
+}
+
+type PeerEnvironment struct {
+	Name               string               `toml:"name" json:"name"`
+	EnvironmentID      domain.EnvironmentID `toml:"environment_id,omitempty" json:"environmentId,omitempty"`
+	URL                string               `toml:"url" json:"url"`
+	Token              string               `toml:"token" json:"-"`
+	Scope              string               `toml:"scope,omitempty" json:"scope,omitempty"`
+	TLSFingerprint     string               `toml:"tls_fingerprint,omitempty" json:"tlsFingerprint,omitempty"`
+	InsecureSkipVerify bool                 `toml:"insecure_skip_verify,omitempty" json:"insecureSkipVerify,omitempty"`
+	LinkedAt           time.Time            `toml:"linked_at,omitempty" json:"linkedAt,omitempty"`
+}
+
+type DiagnosticsConfig struct {
+	PruneIntervalHours       int               `toml:"prune_interval_hours,omitempty" json:"pruneIntervalHours,omitempty"`
+	OutboxRetentionHours     int               `toml:"outbox_retention_hours,omitempty" json:"outboxRetentionHours,omitempty"`
+	ToolPayloadRetentionDays int               `toml:"tool_payload_retention_days,omitempty" json:"toolPayloadRetentionDays,omitempty"`
+	OTLPEndpoint             string            `toml:"otlp_endpoint,omitempty" json:"otlpEndpoint,omitempty"`
+	OTLPHeaders              map[string]string `toml:"otlp_headers,omitempty" json:"-"`
+	KeepAwake                *bool             `toml:"keep_awake,omitempty" json:"keepAwake,omitempty"`
+}
+
+func (d DiagnosticsConfig) EffectivePruneInterval() time.Duration {
+	if d.PruneIntervalHours <= 0 {
+		return 6 * time.Hour
+	}
+	return time.Duration(d.PruneIntervalHours) * time.Hour
+}
+
+func (d DiagnosticsConfig) EffectiveOutboxRetention() time.Duration {
+	if d.OutboxRetentionHours <= 0 {
+		return 24 * time.Hour
+	}
+	return time.Duration(d.OutboxRetentionHours) * time.Hour
+}
+
+func (d DiagnosticsConfig) EffectiveToolPayloadRetention() time.Duration {
+	if d.ToolPayloadRetentionDays <= 0 {
+		return 7 * 24 * time.Hour
+	}
+	return time.Duration(d.ToolPayloadRetentionDays) * 24 * time.Hour
+}
+
+func (d DiagnosticsConfig) KeepAwakeEnabled() bool {
+	return d.KeepAwake == nil || *d.KeepAwake
+}
 
 func ValidFollowUpBehavior(v string) bool {
 	return v == FollowUpBehaviorSteer || v == FollowUpBehaviorQueue
@@ -249,6 +353,10 @@ type Config struct {
 	NewWorktreesStartFromOrigin bool                                                 `toml:"new_worktrees_start_from_origin,omitempty" json:"newWorktreesStartFromOrigin,omitempty"`
 	Settlement                  SettlementConfig                                     `toml:"settlement" json:"settlement"`
 	WorktreeCleanup             WorktreeCleanupConfig                                `toml:"worktree_cleanup" json:"worktreeCleanup"`
+	Server                      ServerConfig                                         `toml:"server,omitempty" json:"server,omitempty"`
+	Diagnostics                 DiagnosticsConfig                                    `toml:"diagnostics,omitempty" json:"diagnostics,omitempty"`
+	PairingTokens               []PairingToken                                       `toml:"pairing_tokens,omitempty" json:"pairingTokens,omitempty"`
+	Peers                       map[string]PeerEnvironment                           `toml:"peers,omitempty" json:"peers,omitempty"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
@@ -411,6 +519,34 @@ func LoadFromDir(homeDir string) (Config, error) {
 		AllowLocalWebhooks: parsed.MCP.AllowLocalWebhooks,
 	}
 	if err := validateExternalMCP(cfg.MCP); err != nil {
+		return Config{}, err
+	}
+	cfg.Server = ServerConfig{
+		Host:           strings.TrimSpace(parsed.Server.Host),
+		Port:           parsed.Server.Port,
+		TLSCertFile:    strings.TrimSpace(parsed.Server.TLSCertFile),
+		TLSKeyFile:     strings.TrimSpace(parsed.Server.TLSKeyFile),
+		AllowedOrigins: slices.Clone(parsed.Server.AllowedOrigins),
+	}
+	cfg.Diagnostics = DiagnosticsConfig{
+		PruneIntervalHours:       parsed.Diagnostics.PruneIntervalHours,
+		OutboxRetentionHours:     parsed.Diagnostics.OutboxRetentionHours,
+		ToolPayloadRetentionDays: parsed.Diagnostics.ToolPayloadRetentionDays,
+		OTLPEndpoint:             strings.TrimSpace(parsed.Diagnostics.OTLPEndpoint),
+		OTLPHeaders:              maps.Clone(parsed.Diagnostics.OTLPHeaders),
+		KeepAwake:                clonePtr(parsed.Diagnostics.KeepAwake),
+	}
+	if len(parsed.PairingTokens) > 0 {
+		cfg.PairingTokens = slices.Clone(parsed.PairingTokens)
+	}
+	if len(parsed.Peers) > 0 {
+		cfg.Peers = make(map[string]PeerEnvironment, len(parsed.Peers))
+		for name, peer := range parsed.Peers {
+			peer.Name = cmp.Or(strings.TrimSpace(peer.Name), strings.TrimSpace(name))
+			cfg.Peers[name] = peer
+		}
+	}
+	if err := validateRemoteAndDiagnostics(cfg.Server, cfg.Diagnostics, cfg.PairingTokens, cfg.Peers); err != nil {
 		return Config{}, err
 	}
 	if len(parsed.MCPServers) > 0 {
@@ -618,6 +754,44 @@ func validateTextGeneration(t TextGenerationConfig) error {
 	return nil
 }
 
+func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, tokens []PairingToken, peers map[string]PeerEnvironment) error {
+	if srv.Port < 0 || srv.Port > 65535 {
+		return fmt.Errorf("invalid server.port %d: expected 0..65535", srv.Port)
+	}
+	if (srv.TLSCertFile == "") != (srv.TLSKeyFile == "") {
+		return fmt.Errorf("server.tls_cert_file and server.tls_key_file must both be set")
+	}
+	if diag.PruneIntervalHours < 0 {
+		return fmt.Errorf("invalid diagnostics.prune_interval_hours %d", diag.PruneIntervalHours)
+	}
+	if diag.OutboxRetentionHours < 0 {
+		return fmt.Errorf("invalid diagnostics.outbox_retention_hours %d", diag.OutboxRetentionHours)
+	}
+	if diag.ToolPayloadRetentionDays < 0 {
+		return fmt.Errorf("invalid diagnostics.tool_payload_retention_days %d", diag.ToolPayloadRetentionDays)
+	}
+	for _, tok := range tokens {
+		if strings.TrimSpace(tok.ID) == "" || strings.TrimSpace(tok.TokenHash) == "" {
+			return fmt.Errorf("pairing token requires non-empty id and token_hash")
+		}
+		if !ValidPairingScope(tok.Scope) {
+			return fmt.Errorf("pairing token %q has invalid scope %q", tok.ID, tok.Scope)
+		}
+	}
+	for name, peer := range peers {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("peer environment name must not be empty")
+		}
+		if strings.TrimSpace(peer.URL) == "" {
+			return fmt.Errorf("peer %q requires a url", name)
+		}
+		if peer.Scope != "" && !ValidPairingScope(peer.Scope) {
+			return fmt.Errorf("peer %q has invalid scope %q", name, peer.Scope)
+		}
+	}
+	return nil
+}
+
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
 		return err
@@ -629,6 +803,9 @@ func Validate(cfg Config) error {
 		return err
 	}
 	if err := validateExternalMCP(cfg.MCP); err != nil {
+		return err
+	}
+	if err := validateRemoteAndDiagnostics(cfg.Server, cfg.Diagnostics, cfg.PairingTokens, cfg.Peers); err != nil {
 		return err
 	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
@@ -831,6 +1008,7 @@ func (c Config) PrivatePaths() []string {
 	return []string{
 		c.HomeDir,
 		ConfigPath(c.HomeDir),
+		filepath.Join(c.HomeDir, ServiceEnvFileName),
 		filepath.Join(c.HomeDir, SecretsDirName),
 		filepath.Join(c.HomeDir, RunDirName),
 		filepath.Join(c.HomeDir, AttachmentsDirName),
@@ -881,6 +1059,19 @@ func (c Config) Clone() Config {
 	out.WorktreeCleanup.CleanSettled = clonePtr(c.WorktreeCleanup.CleanSettled)
 	out.WorktreeCleanup.CleanMergedPR = clonePtr(c.WorktreeCleanup.CleanMergedPR)
 	out.WorktreeCleanup.ProtectDirty = clonePtr(c.WorktreeCleanup.ProtectDirty)
+	out.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
+	out.Diagnostics.OTLPHeaders = maps.Clone(c.Diagnostics.OTLPHeaders)
+	out.Diagnostics.KeepAwake = clonePtr(c.Diagnostics.KeepAwake)
+	if len(c.PairingTokens) > 0 {
+		out.PairingTokens = make([]PairingToken, len(c.PairingTokens))
+		for i, tok := range c.PairingTokens {
+			tok.ExpiresAt = clonePtr(tok.ExpiresAt)
+			out.PairingTokens[i] = tok
+		}
+	}
+	if c.Peers != nil {
+		out.Peers = maps.Clone(c.Peers)
+	}
 	if c.Providers != nil {
 		out.Providers = make(map[domain.ProviderInstanceID]ProviderInstanceConfig, len(c.Providers))
 		for id, p := range c.Providers {

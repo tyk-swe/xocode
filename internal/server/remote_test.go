@@ -1,0 +1,264 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/server"
+	"github.com/tyk-swe/xocode/internal/service"
+)
+
+func TestStartLoadsServiceEnv(t *testing.T) {
+	home := t.TempDir()
+	envPath := service.EnvPath(home)
+	if err := os.WriteFile(envPath, []byte("XOCODE_SERVICE_ENV_SMOKE=loaded-at-start\n"), 0o600); err != nil {
+		t.Fatalf("write service.env: %v", err)
+	}
+	os.Unsetenv("XOCODE_SERVICE_ENV_SMOKE")
+	t.Cleanup(func() { os.Unsetenv("XOCODE_SERVICE_ENV_SMOKE") })
+
+	srv, err := server.Start(context.Background(), home, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer srv.Close()
+
+	if got := os.Getenv("XOCODE_SERVICE_ENV_SMOKE"); got != "loaded-at-start" {
+		t.Fatalf("XOCODE_SERVICE_ENV_SMOKE = %q, want loaded-at-start", got)
+	}
+	ep := srv.Endpoint()
+	if ep.Host != "127.0.0.1" || ep.EffectiveScheme() != "http" {
+		t.Fatalf("default endpoint = %+v, want 127.0.0.1 http", ep)
+	}
+}
+
+func TestRemoteTLSBindingScopedPairingAndOriginRejection(t *testing.T) {
+	home := t.TempDir()
+	// Pick a free port to test fixed-port configuration.
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	fixedPort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	srv, err := server.StartWithConfig(context.Background(), home, server.ListenConfig{
+		Host:       "0.0.0.0",
+		Port:       fixedPort,
+		RequireTLS: true,
+	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.StartWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ep := srv.Endpoint()
+	if ep.Port != fixedPort {
+		t.Fatalf("port = %d, want %d", ep.Port, fixedPort)
+	}
+	if ep.EffectiveScheme() != "https" || ep.TLSFingerprint == "" {
+		t.Fatalf("expected https endpoint with fingerprint, got %+v", ep)
+	}
+
+	ctx := context.Background()
+	roToken, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{
+		Scope: config.PairingScopeReadOnly,
+		Label: "ro-client",
+	})
+	if err != nil {
+		t.Fatalf("CreatePairingToken(read-only): %v", err)
+	}
+	opToken, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{
+		Scope: config.PairingScopeOperate,
+		Label: "op-client",
+	})
+	if err != nil {
+		t.Fatalf("CreatePairingToken(operate): %v", err)
+	}
+	fullToken, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{
+		Scope: config.PairingScopeFullAccess,
+		Label: "full-client",
+	})
+	if err != nil {
+		t.Fatalf("CreatePairingToken(full-access): %v", err)
+	}
+
+	baseURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	rawHTTP := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+
+	// 1. Unauthenticated request is rejected with 401.
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/rpc/peer.info", bytes.NewReader([]byte("{}")))
+	resp, err := rawHTTP.Do(req)
+	if err != nil {
+		t.Fatalf("unauthenticated request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated status = %d, want 401", resp.StatusCode)
+	}
+
+	// 2. Mismatched Origin header is rejected with 403 even with a valid token.
+	badOriginReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/rpc/peer.info", bytes.NewReader([]byte("{}")))
+	badOriginReq.Header.Set("Authorization", "Bearer "+fullToken.Token)
+	badOriginReq.Header.Set("Origin", "https://evil.example")
+	resp, err = rawHTTP.Do(badOriginReq)
+	if err != nil {
+		t.Fatalf("bad origin request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad origin status = %d, want 403", resp.StatusCode)
+	}
+
+	// 3. Wrong TLS fingerprint is rejected by DialRemote.
+	if _, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "bad-pin",
+		URL:            baseURL,
+		Token:          roToken.Token,
+		TLSFingerprint: "0000000000000000000000000000000000000000000000000000000000000000",
+	}); err == nil {
+		t.Fatalf("expected DialRemote to reject mismatched TLS fingerprint")
+	}
+
+	// 4. Read-only client can read and subscribe to events, but cannot mutate or manage tokens.
+	roClient, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "ro",
+		URL:            baseURL,
+		Token:          roToken.Token,
+		TLSFingerprint: ep.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("DialRemote(read-only): %v", err)
+	}
+	defer roClient.Close()
+
+	info, err := roClient.PeerInfo(ctx)
+	if err != nil {
+		t.Fatalf("roClient.PeerInfo: %v", err)
+	}
+	if info.EnvironmentID == "" {
+		t.Fatalf("expected non-empty EnvironmentID in PeerInfo")
+	}
+	if _, _, err := roClient.EnsureProject(ctx, t.TempDir()); err == nil {
+		t.Fatalf("expected read-only token to be denied EnsureProject")
+	}
+	if _, err := roClient.CreatePairingToken(ctx, app.CreatePairingTokenInput{Scope: config.PairingScopeReadOnly}); err == nil {
+		t.Fatalf("expected read-only token to be denied CreatePairingToken")
+	}
+
+	// Verify SSE subscription works over remote HTTPS client.
+	evCh, unsub, err := roClient.Subscribe(ctx)
+	if err != nil {
+		t.Fatalf("roClient.Subscribe: %v", err)
+	}
+	defer unsub()
+	srv.App.EmitNotice("remote-notice-check")
+	noticeDeadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-evCh:
+			if ev.Message == "remote-notice-check" {
+				goto noticeReceived
+			}
+		case <-noticeDeadline:
+			t.Fatalf("timed out waiting for remote SSE notice")
+		}
+	}
+noticeReceived:
+
+	// 5. Operate client can create projects, but cannot mint pairing tokens.
+	opClient, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "op",
+		URL:            baseURL,
+		Token:          opToken.Token,
+		TLSFingerprint: ep.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("DialRemote(operate): %v", err)
+	}
+	defer opClient.Close()
+	if _, err := opClient.CreateExternalMCPToken(ctx, "test", domain.ExternalMCPScopeFullAccess, time.Hour); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("operate token must not issue MCP credentials, got %v", err)
+	}
+	if _, err := roClient.Doctor(ctx, true); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not run maintenance, got %v", err)
+	}
+
+	projDir := t.TempDir()
+	proj, _, err := opClient.EnsureProject(ctx, projDir)
+	if err != nil {
+		t.Fatalf("opClient.EnsureProject: %v", err)
+	}
+	if proj.WorkspaceRoot != projDir {
+		t.Fatalf("project workspace = %q, want %q", proj.WorkspaceRoot, projDir)
+	}
+	if _, err := opClient.CreatePairingToken(ctx, app.CreatePairingTokenInput{Scope: config.PairingScopeReadOnly}); err == nil {
+		t.Fatalf("expected operate token to be denied CreatePairingToken")
+	}
+
+	// 6. Full-access client can list and revoke tokens; revoked token is immediately rejected.
+	fullClient, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "full",
+		URL:            baseURL,
+		Token:          fullToken.Token,
+		TLSFingerprint: ep.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("DialRemote(full-access): %v", err)
+	}
+	defer fullClient.Close()
+	if _, err := fullClient.CreateExternalMCPToken(ctx, "test", domain.ExternalMCPScopeReadOnly, time.Hour); err != nil {
+		t.Fatalf("create MCP token with full access: %v", err)
+	}
+
+	tokens, err := fullClient.ListPairingTokens(ctx)
+	if err != nil || len(tokens) < 3 {
+		t.Fatalf("ListPairingTokens: len=%d err=%v", len(tokens), err)
+	}
+	revoked, err := fullClient.RevokePairingToken(ctx, roToken.Record.ID)
+	if err != nil || !revoked {
+		t.Fatalf("RevokePairingToken: revoked=%t err=%v", revoked, err)
+	}
+	if _, err := roClient.PeerInfo(ctx); err == nil {
+		t.Fatalf("expected revoked token to be rejected")
+	}
+}
+
+func TestTailscaleListenerResolution(t *testing.T) {
+	home := t.TempDir()
+	srv, err := server.StartWithConfig(context.Background(), home, server.ListenConfig{
+		Host: "tailscale",
+		TailscaleResolver: func(_ context.Context) (server.TailscaleInfo, error) {
+			return server.TailscaleInfo{IP: "127.0.0.1", DNSName: "devbox.tailnet.ts.net"}, nil
+		},
+	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.StartWithConfig(tailscale): %v", err)
+	}
+	defer srv.Close()
+
+	ep := srv.Endpoint()
+	if ep.EffectiveScheme() != "https" || ep.TLSFingerprint == "" {
+		t.Fatalf("expected https tailscale endpoint, got %+v", ep)
+	}
+	if _, err := os.Stat(filepath.Join(home, "run", "tls", "server.crt")); err != nil {
+		t.Fatalf("expected run/tls/server.crt to exist: %v", err)
+	}
+}
