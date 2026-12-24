@@ -103,7 +103,7 @@ func (e *Workspaces) prepareWorktree(ctx context.Context, eff domain.OutboxEffec
 		return "", "", err
 	}
 	doneID := domain.CommandID("cmd_prepare_worktree_done_" + string(eff.ID))
-	planned := threadWorkspace{branch: thread.Branch, worktreePath: thread.WorktreePath, repoDir: project.WorkspaceRoot}
+	planned := plannedWorkspaceFromThread(project, thread)
 	ws, createErr := planned.create(ctx, prep.BaseRef)
 	if ctx.Err() != nil {
 		return "", "", errors.Join(ctx.Err(), ws.discard(ctx))
@@ -117,7 +117,13 @@ func (e *Workspaces) prepareWorktree(ctx context.Context, eff domain.OutboxEffec
 	created.Status, created.Output = domain.TurnItemStatusCompleted, fmt.Sprintf("Created %s on branch %s", ws.worktreePath, ws.branch)
 	_, err := e.amendLiveThread(ctx, thread.ID, doneID, domain.CmdWorkspacePrepare, func(change *threadChange) error {
 		branch, path := ws.branch, ws.worktreePath
-		if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{Branch: &branch, WorktreePath: &path, WorktreeOwned: true}, nil, nil); err != nil {
+		repoWTs := slices.Clone(ws.repoWorktrees)
+		if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
+			Branch:        &branch,
+			WorktreePath:  &path,
+			WorktreeOwned: true,
+			RepoWorktrees: &repoWTs,
+		}, nil, nil); err != nil {
 			return err
 		}
 		if err := change.emitItem(stampedItem(created, change.now)); err != nil {

@@ -78,6 +78,37 @@ func (s SettlementConfig) EffectiveSettleOnPullRequestTerminal() bool {
 	return s.SettleOnPullRequestTerminal == nil || *s.SettleOnPullRequestTerminal
 }
 
+type WorktreeCleanupConfig struct {
+	Enabled           *bool    `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	InactiveAfterDays *float64 `toml:"inactive_after_days,omitempty" json:"inactiveAfterDays,omitempty"`
+	CleanSettled      *bool    `toml:"clean_settled,omitempty" json:"cleanSettled,omitempty"`
+	CleanMergedPR     *bool    `toml:"clean_merged_pr,omitempty" json:"cleanMergedPr,omitempty"`
+	ProtectDirty      *bool    `toml:"protect_dirty,omitempty" json:"protectDirty,omitempty"`
+}
+
+func (w WorktreeCleanupConfig) EffectiveEnabled() bool {
+	return w.Enabled != nil && *w.Enabled
+}
+
+func (w WorktreeCleanupConfig) EffectiveInactiveAfterDays() float64 {
+	if w.InactiveAfterDays == nil {
+		return 7
+	}
+	return *w.InactiveAfterDays
+}
+
+func (w WorktreeCleanupConfig) EffectiveCleanSettled() bool {
+	return w.CleanSettled == nil || *w.CleanSettled
+}
+
+func (w WorktreeCleanupConfig) EffectiveCleanMergedPR() bool {
+	return w.CleanMergedPR == nil || *w.CleanMergedPR
+}
+
+func (w WorktreeCleanupConfig) EffectiveProtectDirty() bool {
+	return w.ProtectDirty == nil || *w.ProtectDirty
+}
+
 type DefaultsConfig struct {
 	Provider         domain.ProviderInstanceID `toml:"provider" json:"provider"`
 	Model            string                    `toml:"model" json:"model"`
@@ -116,6 +147,7 @@ type Config struct {
 	CustomInstructions          string                                               `toml:"custom_instructions,omitempty" json:"customInstructions,omitempty"`
 	NewWorktreesStartFromOrigin bool                                                 `toml:"new_worktrees_start_from_origin,omitempty" json:"newWorktreesStartFromOrigin,omitempty"`
 	Settlement                  SettlementConfig                                     `toml:"settlement" json:"settlement"`
+	WorktreeCleanup             WorktreeCleanupConfig                                `toml:"worktree_cleanup" json:"worktreeCleanup"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
@@ -176,6 +208,13 @@ func DefaultConfig(homeDir string) Config {
 		Settlement: SettlementConfig{
 			AfterDays:                   new(7.0),
 			SettleOnPullRequestTerminal: new(true),
+		},
+		WorktreeCleanup: WorktreeCleanupConfig{
+			Enabled:           new(false),
+			InactiveAfterDays: new(7.0),
+			CleanSettled:      new(true),
+			CleanMergedPR:     new(true),
+			ProtectDirty:      new(true),
 		},
 		Defaults: DefaultsConfig{
 			Provider:         domain.DefaultInstanceIDForDriver(domain.DriverClaude),
@@ -249,6 +288,14 @@ func LoadFromDir(homeDir string) (Config, error) {
 	cfg.Settlement.SettleOnPullRequestTerminal = cmp.Or(parsed.Settlement.SettleOnPullRequestTerminal, cfg.Settlement.SettleOnPullRequestTerminal)
 	cfg.Settlement.KeepThreadsWithPullRequests = parsed.Settlement.KeepThreadsWithPullRequests
 	if err := validateSettlement(cfg.Settlement); err != nil {
+		return Config{}, err
+	}
+	cfg.WorktreeCleanup.Enabled = cmp.Or(parsed.WorktreeCleanup.Enabled, cfg.WorktreeCleanup.Enabled)
+	cfg.WorktreeCleanup.InactiveAfterDays = cmp.Or(parsed.WorktreeCleanup.InactiveAfterDays, cfg.WorktreeCleanup.InactiveAfterDays)
+	cfg.WorktreeCleanup.CleanSettled = cmp.Or(parsed.WorktreeCleanup.CleanSettled, cfg.WorktreeCleanup.CleanSettled)
+	cfg.WorktreeCleanup.CleanMergedPR = cmp.Or(parsed.WorktreeCleanup.CleanMergedPR, cfg.WorktreeCleanup.CleanMergedPR)
+	cfg.WorktreeCleanup.ProtectDirty = cmp.Or(parsed.WorktreeCleanup.ProtectDirty, cfg.WorktreeCleanup.ProtectDirty)
+	if err := validateWorktreeCleanup(cfg.WorktreeCleanup); err != nil {
 		return Config{}, err
 	}
 	if len(parsed.MCPServers) > 0 {
@@ -412,8 +459,19 @@ func validateSettlement(s SettlementConfig) error {
 	return nil
 }
 
+func validateWorktreeCleanup(w WorktreeCleanupConfig) error {
+	maxDays := float64(math.MaxInt64) / float64(24*time.Hour)
+	if w.InactiveAfterDays != nil && (*w.InactiveAfterDays <= 0 || *w.InactiveAfterDays > maxDays || math.IsNaN(*w.InactiveAfterDays) || math.IsInf(*w.InactiveAfterDays, 0)) {
+		return fmt.Errorf("invalid worktree_cleanup.inactive_after_days %v: expected a positive number of days", *w.InactiveAfterDays)
+	}
+	return nil
+}
+
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
+		return err
+	}
+	if err := validateWorktreeCleanup(cfg.WorktreeCleanup); err != nil {
 		return err
 	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
@@ -661,6 +719,11 @@ func (c Config) Clone() Config {
 	out.Defaults.UsageLimitRetry = clonePtr(c.Defaults.UsageLimitRetry)
 	out.Settlement.AfterDays = clonePtr(c.Settlement.AfterDays)
 	out.Settlement.SettleOnPullRequestTerminal = clonePtr(c.Settlement.SettleOnPullRequestTerminal)
+	out.WorktreeCleanup.Enabled = clonePtr(c.WorktreeCleanup.Enabled)
+	out.WorktreeCleanup.InactiveAfterDays = clonePtr(c.WorktreeCleanup.InactiveAfterDays)
+	out.WorktreeCleanup.CleanSettled = clonePtr(c.WorktreeCleanup.CleanSettled)
+	out.WorktreeCleanup.CleanMergedPR = clonePtr(c.WorktreeCleanup.CleanMergedPR)
+	out.WorktreeCleanup.ProtectDirty = clonePtr(c.WorktreeCleanup.ProtectDirty)
 	if c.Providers != nil {
 		out.Providers = make(map[domain.ProviderInstanceID]ProviderInstanceConfig, len(c.Providers))
 		for id, p := range c.Providers {

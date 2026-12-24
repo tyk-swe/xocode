@@ -306,6 +306,31 @@ CREATE INDEX idx_thread_search_thread ON thread_search_docs (thread_id);
 		name:    "thread_search_fts5_trigram",
 		run:     migrateThreadSearchFTS5Trigram,
 	},
+	{
+		version: 11,
+		name:    "multi_repo_workspaces_and_worktrees",
+		sql: `
+CREATE TABLE IF NOT EXISTS project_repositories (
+	project_id TEXT NOT NULL,
+	name TEXT NOT NULL,
+	repo_path TEXT NOT NULL,
+	tracked INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (project_id, repo_path)
+);
+CREATE INDEX IF NOT EXISTS idx_project_repositories_project ON project_repositories (project_id);
+
+CREATE TABLE IF NOT EXISTS thread_worktrees (
+	thread_id TEXT NOT NULL,
+	repo_name TEXT NOT NULL,
+	repo_path TEXT NOT NULL,
+	worktree_path TEXT NOT NULL,
+	branch TEXT NOT NULL DEFAULT '',
+	owned INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (thread_id, repo_path)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_worktrees_path ON thread_worktrees (worktree_path);
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {

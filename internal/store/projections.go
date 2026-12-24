@@ -99,7 +99,7 @@ func (s *ProjectionStore) Upsert(
 		if err := syncThreadSearchDocs(ctx, exec, proj); err != nil {
 			return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
 		}
-		return nil
+		return syncThreadWorktrees(ctx, exec, proj.Thread)
 	})
 }
 
@@ -232,6 +232,35 @@ func withExecTx(ctx context.Context, exec dbExecutor, fn func(dbExecutor) error)
 		return fmt.Errorf("store: commit tx: %w", err)
 	}
 	committed = true
+	return nil
+}
+
+func syncThreadWorktrees(ctx context.Context, exec dbExecutor, thread domain.AppThread) error {
+	if _, err := exec.ExecContext(ctx, "DELETE FROM thread_worktrees WHERE thread_id = ?", string(thread.ID)); err != nil {
+		return fmt.Errorf("projection store clear thread worktrees (%s): %w", thread.ID, err)
+	}
+	for _, wt := range thread.RepoWorktrees {
+		if wt.RepoPath == "" || wt.WorktreePath == "" {
+			continue
+		}
+		owned := 0
+		if wt.Owned {
+			owned = 1
+		}
+		if _, err := exec.ExecContext(
+			ctx,
+			`INSERT INTO thread_worktrees (thread_id, repo_name, repo_path, worktree_path, branch, owned)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(thread_id, repo_path) DO UPDATE SET
+				repo_name = excluded.repo_name,
+				worktree_path = excluded.worktree_path,
+				branch = excluded.branch,
+				owned = excluded.owned`,
+			string(thread.ID), wt.Name, wt.RepoPath, wt.WorktreePath, wt.Branch, owned,
+		); err != nil {
+			return fmt.Errorf("projection store upsert thread worktree (%s, %s): %w", thread.ID, wt.RepoPath, err)
+		}
+	}
 	return nil
 }
 

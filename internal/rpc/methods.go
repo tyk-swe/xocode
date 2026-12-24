@@ -100,11 +100,19 @@ const ProbeProviders Method[Empty, []provider.ProbeResult] = "ProbeProviders"
 const RegenerateThreadTitle Method[domain.ThreadID, domain.ThreadProjection] = "RegenerateThreadTitle"
 
 type RegisterProjectInput struct {
-	Path  string
-	Title string
+	Path    string
+	Title   string
+	Options *app.ProjectConfigPatch `json:"options,omitempty"`
 }
 
 const RegisterProject Method[RegisterProjectInput, Pair[domain.Project, bool]] = "RegisterProject"
+
+type ConfigureProjectInput struct {
+	ProjectID domain.ProjectID
+	Patch     app.ProjectConfigPatch
+}
+
+const ConfigureProject Method[ConfigureProjectInput, domain.Project] = "ConfigureProject"
 const RemoveProject Method[domain.Project, Empty] = "RemoveProject"
 const ResolveProject Method[string, domain.Project] = "ResolveProject"
 const ResumeWorkflow Method[domain.WorkflowRunID, domain.WorkflowRun] = "ResumeWorkflow"

@@ -72,6 +72,9 @@ func (e *Checkpoints) DiffCheckpoint(ctx context.Context, threadID domain.Thread
 	if !full && target.AuthoredPathsFiltered {
 		diffOpts = append(slices.Clone(opts), checkpoint.WithDiffAllowedPaths(target.AuthoredPaths...))
 	}
+	if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+		return e.checkpoints.DiffRefsMulti(ctx, repos, string(base.Ref), string(target.Ref), diffOpts...)
+	}
 	return e.checkpoints.DiffRefs(ctx, cwd, string(base.Ref), string(target.Ref), diffOpts...)
 }
 
@@ -135,11 +138,21 @@ func (e *Checkpoints) DiffThread(ctx context.Context, threadID domain.ThreadID, 
 			}
 		}
 		if earliest != nil {
+			if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+				return e.checkpoints.DiffRefsMulti(ctx, repos, string(earliest.Ref), string(latest.Ref), opts...)
+			}
 			return e.checkpoints.DiffRefs(ctx, cwd, string(earliest.Ref), string(latest.Ref), opts...)
 		}
 	}
 	if len(proj.Checkpoints) > 0 {
 		return nil, fmt.Errorf("%w: no current checkpoints for thread %s", ErrCheckpointNotFound, threadID)
+	}
+	if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+		diff, diffErr := checkpoint.UncommittedDiffMulti(ctx, repos, opts...)
+		if diffErr != nil {
+			return nil, diffErr
+		}
+		return &diff, nil
 	}
 	return e.checkpoints.DiffThread(ctx, cwd, string(threadID), opts...)
 }

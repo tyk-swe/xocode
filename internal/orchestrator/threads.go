@@ -200,6 +200,7 @@ func (p CommandPolicy) DecideThreadCreate(change *threadChange, input CreateThre
 		Branch:             workspace.branch,
 		WorktreePath:       workspace.worktreePath,
 		WorktreeOwned:      workspace.owned,
+		RepoWorktrees:      slices.Clone(workspace.repoWorktrees),
 		Lineage:            lineage,
 		ForkedFrom:         input.ForkedFrom,
 		WorkflowOrigin:     input.WorkflowOrigin,
@@ -355,10 +356,11 @@ func (p CommandPolicy) DecideThreadDelete(change *threadChange, cmd domain.Threa
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: "Parent thread deleted"})
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread deleted"})
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge})
-	if change.proj.Thread.WorktreeOwned && strings.TrimSpace(change.proj.Thread.WorktreePath) != "" {
+	if change.proj.Thread.WorktreeOwned && (strings.TrimSpace(change.proj.Thread.WorktreePath) != "" || len(change.proj.Thread.RepoWorktrees) > 0) {
 		change.addEffect(change.cmdID, domain.OutboxEffectRequest{
-			Type:         domain.EffectWorktreeCleanup,
-			WorktreePath: change.proj.Thread.WorktreePath,
+			Type:          domain.EffectWorktreeCleanup,
+			WorktreePath:  change.proj.Thread.WorktreePath,
+			RepoWorktrees: slices.Clone(change.proj.Thread.RepoWorktrees),
 		})
 	}
 	all := domain.RunID("")

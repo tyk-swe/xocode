@@ -17,11 +17,22 @@ xocode checkpoint diff <thread-id> --full --stat
 
 In the TUI, press `Ctrl+X` `D` (or run `/diff`) to open the full-screen diff viewer across one turn, all turns, uncommitted changes, branch changes against the base, and recent commits.
 
-## Isolated Git worktrees
+## Isolated Git worktrees and multi-repo workspaces
 
-Choose a Git repository as the project. If a folder contains several repositories, open each repository as its own project.
+Register either a single Git repository or a parent folder containing multiple repositories with `xocode project add <path>`. Use `--track <path>` (repeatable) to include sibling or external repositories in the same project, and `--ignore-repo <pattern>` to exclude nested repositories you do not want managed.
 
-Start a thread with `--worktree` (optionally with `--branch <name>` and `--base <ref>`) or `/worktree [branch] [base]` in the TUI to give it its own Git worktree.
+Configure per-project worktree creation and cleanup policies with `xocode project add` or `xocode project config <id-or-path>`:
+
+- `--worktree-base <dir>` sets a custom base directory for thread worktrees.
+- `--worktree-branch-template <template>` generates semantic branch names using `{title}`, `{thread}`, `{repo}`, and `{short}` placeholders.
+- `--worktree-submodules <none|init|recursive>` controls submodule initialization in new worktrees.
+- `--worktree-sparse-patterns <path>` applies `git sparse-checkout` patterns from the given file.
+- `--worktree-layout-hook <command>` runs a shell command inside each newly created worktree.
+- `--worktree-cleanup-enabled`, `--worktree-cleanup-inactive-days`, `--worktree-cleanup-settled`, `--worktree-cleanup-merged-pr`, and `--worktree-cleanup-protect-dirty` control automatic worktree cleanup (also configurable globally under `[worktree_cleanup]` in `config.toml`).
+
+Start a thread with `--worktree` (optionally with `--branch <name>` and `--base <ref>`) or `/worktree [branch] [base]` in the TUI to give it its own Git worktree (or coordinated per-repository worktrees in a multi-repo project). Checkpoints, diffs, and rollbacks span every repository in the project and verify rollback preconditions across all repositories before modifying any files.
+
+Automatic worktree cleanup is off by default. When enabled, it runs periodically and removes isolated worktrees for inactive, settled, or merged-PR threads while skipping active threads, shared worktrees, and worktrees with uncommitted files or unpushed commits when dirty-file protection is enabled. Stale Git worktree metadata is pruned automatically after cleanup sweeps and remains compatible with `xocode doctor --fix`.
 
 A thread started with a prompt in a new worktree creates the worktree and then runs the project's `setup` scripts before its first turn. The transcript shows each step with its output, and the status line shows which one is running. If either step fails, the run fails with the reason, and until another turn starts in the thread, `thread retry <thread-id>` or `/retry` runs the failed step again and then the first turn. A retry reruns every setup script, including ones that passed before, so setup scripts should be safe to run more than once.
 

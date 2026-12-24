@@ -142,34 +142,29 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	}
 	seenRepos := make(map[string]struct{})
 	for _, p := range projects {
-		if strings.TrimSpace(p.WorkspaceRoot) == "" {
-			continue
-		}
-		root, err := checkpoint.RepoRoot(ctx, p.WorkspaceRoot)
-		if err != nil {
-			continue
-		}
-		if _, dup := seenRepos[root]; dup {
-			continue
-		}
-		seenRepos[root] = struct{}{}
-
-		refs, err := a.checkpoints.ListAllCheckpointRefs(ctx, root)
-		if err != nil {
-			continue
-		}
-		for _, ref := range refs {
-			tid := extractThreadIDFromCheckpointRef(ref)
-			if tid == "" {
+		for _, root := range projectRepoRoots(ctx, p) {
+			if _, dup := seenRepos[root]; dup {
 				continue
 			}
-			if _, ok := deletedThreads[tid]; ok {
-				report.OrphanCheckpointRefs = append(report.OrphanCheckpointRefs, OrphanCheckpointRef{
-					ProjectID: p.ID,
-					RepoRoot:  root,
-					ThreadID:  tid,
-					Ref:       ref,
-				})
+			seenRepos[root] = struct{}{}
+
+			refs, err := a.checkpoints.ListAllCheckpointRefs(ctx, root)
+			if err != nil {
+				continue
+			}
+			for _, ref := range refs {
+				tid := extractThreadIDFromCheckpointRef(ref)
+				if tid == "" {
+					continue
+				}
+				if _, ok := deletedThreads[tid]; ok {
+					report.OrphanCheckpointRefs = append(report.OrphanCheckpointRefs, OrphanCheckpointRef{
+						ProjectID: p.ID,
+						RepoRoot:  root,
+						ThreadID:  tid,
+						Ref:       ref,
+					})
+				}
 			}
 		}
 	}
