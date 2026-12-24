@@ -5560,3 +5560,222 @@ func TestSwitchingThreadsKeepsDraftsAndQuestionAnswersSeparate(t *testing.T) {
 		t.Fatalf("second draft = %q", m.composer.Value())
 	}
 }
+
+func TestResolveEditorCommand(t *testing.T) {
+	t.Parallel()
+	fakeLookPath := func(name string) (string, error) {
+		switch name {
+		case "code", "nvim", "/opt/my editor/bin/ed":
+			return "/usr/bin/" + filepath.Base(name), nil
+		default:
+			return "", errors.New("executable file not found")
+		}
+	}
+
+	env := func(values map[string]string) func(string) string {
+		return func(key string) string { return values[key] }
+	}
+
+	bin, args, err := resolveEditorCommand(env(map[string]string{"VISUAL": `code --wait`, "EDITOR": "nvim"}), fakeLookPath)
+	if err != nil || bin != "/usr/bin/code" || !slices.Equal(args, []string{"--wait"}) {
+		t.Fatalf("VISUAL precedence failed: bin=%q args=%v err=%v", bin, args, err)
+	}
+
+	bin, args, err = resolveEditorCommand(env(map[string]string{"VISUAL": "   ", "EDITOR": `nvim -c "set ft=markdown"`}), fakeLookPath)
+	if err != nil || bin != "/usr/bin/nvim" || !slices.Equal(args, []string{"-c", "set ft=markdown"}) {
+		t.Fatalf("EDITOR fallback with quoted args failed: bin=%q args=%v err=%v", bin, args, err)
+	}
+
+	bin, args, err = resolveEditorCommand(env(map[string]string{"EDITOR": `'/opt/my editor/bin/ed' --flag`}), fakeLookPath)
+	if err != nil || bin != "/usr/bin/ed" || !slices.Equal(args, []string{"--flag"}) {
+		t.Fatalf("single-quoted binary failed: bin=%q args=%v err=%v", bin, args, err)
+	}
+
+	if _, _, err := resolveEditorCommand(env(nil), fakeLookPath); err == nil {
+		t.Fatal("expected error when neither VISUAL nor EDITOR is set")
+	}
+	if _, _, err := resolveEditorCommand(env(map[string]string{"EDITOR": "missing-editor --wait"}), fakeLookPath); err == nil {
+		t.Fatal("expected error when editor binary is missing")
+	}
+	if _, _, err := resolveEditorCommand(env(map[string]string{"EDITOR": `nvim "unterminated`}), fakeLookPath); err == nil {
+		t.Fatal("expected error for unterminated quote")
+	}
+}
+
+func TestExternalEditorHandoffAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script editor fixture requires POSIX sh")
+	}
+
+	tmpDir := t.TempDir()
+	t.Setenv("TMPDIR", tmpDir)
+
+	workspaceDir := t.TempDir()
+	outsideDir := t.TempDir()
+	imgPath := filepath.Join(workspaceDir, "diagram.png")
+	logPath := filepath.Join(outsideDir, "error.log")
+	for _, p := range []string{imgPath, logPath} {
+		if err := os.WriteFile(p, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	okScript := filepath.Join(t.TempDir(), "fake-editor.sh")
+	if err := os.WriteFile(okScript, []byte("#!/bin/sh\nfile=\"$2\"\nprintf '%s\\n' \"$1\" >> \"$file\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	failScript := filepath.Join(t.TempDir(), "fail-editor.sh")
+	if err := os.WriteFile(failScript, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	fb := newFakeBackend()
+	fb.projects[0].WorkspaceRoot = workspaceDir
+	fb.threads["thr_1"].Thread.WorktreePath = workspaceDir
+	m := bootModel(t, fb, 120, 32)
+	defer m.Close()
+
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", "")
+	m = typeText(t, m, "keep my draft")
+	next, cmd := m.Update(press('e', tea.ModAlt))
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatal("expected toast command when editor is unset")
+	}
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, "EDITOR") {
+		t.Fatalf("expected error toast for missing editor, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	if m.composer.Value() != "keep my draft" {
+		t.Fatalf("draft should remain intact on missing editor, got %q", m.composer.Value())
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/editor seed prompt")
+	next, _ = m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	if m.toastLevel != toastError || m.composer.Value() != "seed prompt" {
+		t.Fatalf("expected error toast and preserved seed, got toast=%q value=%q", m.toastText, m.composer.Value())
+	}
+
+	t.Setenv("VISUAL", okScript+" appended-line")
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "intro ")
+	m = drainMsg(t, m, tea.PasteMsg{Content: "a\nb\nc"})
+	m = typeText(t, m, " ")
+	m = drainMsg(t, m, tea.PasteMsg{Content: imgPath})
+	m = typeText(t, m, " ")
+	m = drainMsg(t, m, tea.PasteMsg{Content: logPath})
+
+	execCmd, finished, err := m.prepareExternalEditor(SlashCommand{})
+	if err != nil {
+		t.Fatalf("prepareExternalEditor: %v", err)
+	}
+	if execCmd.Dir != workspaceDir {
+		t.Fatalf("expected cmd.Dir=%q, got %q", workspaceDir, execCmd.Dir)
+	}
+	if !strings.HasSuffix(finished.path, ".md") {
+		t.Fatalf("expected .md temp file, got %q", finished.path)
+	}
+	seedBytes, err := os.ReadFile(finished.path)
+	if err != nil {
+		t.Fatalf("read seed file: %v", err)
+	}
+	if !strings.Contains(string(seedBytes), "a\nb\nc") || !strings.Contains(string(seedBytes), "[Attached diagram.png]") || !strings.Contains(string(seedBytes), "[Attached error.log]") {
+		t.Fatalf("unexpected seed content: %q", string(seedBytes))
+	}
+	if err := execCmd.Run(); err != nil {
+		t.Fatalf("fake editor failed: %v", err)
+	}
+	editedBytes, err := os.ReadFile(finished.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withoutLog := strings.ReplaceAll(string(editedBytes), " [Attached error.log]", "")
+	if err := os.WriteFile(finished.path, []byte(withoutLog), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	next, _ = m.Update(finished)
+	m = next.(Model)
+	if _, statErr := os.Stat(finished.path); !os.IsNotExist(statErr) {
+		t.Fatalf("temp file %q should be deleted after finish", finished.path)
+	}
+	if !strings.Contains(m.composer.Value(), "a\nb\nc") || !strings.Contains(m.composer.Value(), "appended-line") {
+		t.Fatalf("composer did not receive edited text: %q", m.composer.Value())
+	}
+	if !slices.Equal(m.composer.Draft().Files(), []string{imgPath}) {
+		t.Fatalf("expected only diagram.png kept, got %v", m.composer.Draft().Files())
+	}
+
+	t.Setenv("VISUAL", failScript)
+	beforeFail := m.composer.Value()
+	failCmd, failFinished, err := m.prepareExternalEditor(SlashCommand{})
+	if err != nil {
+		t.Fatalf("prepareExternalEditor fail script: %v", err)
+	}
+	failFinished.err = failCmd.Run()
+	if failFinished.err == nil {
+		t.Fatal("expected non-zero exit from fail script")
+	}
+	next, _ = m.Update(failFinished)
+	m = next.(Model)
+	if m.toastLevel != toastError || m.composer.Value() != beforeFail {
+		t.Fatalf("non-zero exit should show error toast and preserve draft, got toast=%q value=%q", m.toastText, m.composer.Value())
+	}
+	if _, statErr := os.Stat(failFinished.path); !os.IsNotExist(statErr) {
+		t.Fatalf("temp file %q should be deleted on editor error", failFinished.path)
+	}
+
+	t.Setenv("VISUAL", okScript+" stale-edit")
+	staleCmd, staleFinished, err := m.prepareExternalEditor(SlashCommand{})
+	if err != nil {
+		t.Fatalf("prepareExternalEditor stale: %v", err)
+	}
+	if err := staleCmd.Run(); err != nil {
+		t.Fatalf("stale editor run: %v", err)
+	}
+	switched, switchCmd := m.selectThread("thr_2")
+	m = runCmd(t, switched, switchCmd)
+	m = typeText(t, m, "thread two draft")
+	next, _ = m.Update(staleFinished)
+	m = next.(Model)
+	if m.composer.Value() != "thread two draft" {
+		t.Fatalf("stale editor finish overwrote another thread's draft: %q", m.composer.Value())
+	}
+	if _, statErr := os.Stat(staleFinished.path); !os.IsNotExist(statErr) {
+		t.Fatalf("temp file %q should be deleted on origin mismatch", staleFinished.path)
+	}
+
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", okScript+" from-slash")
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/editor hello slash")
+	next, slashCmd := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	if slashCmd == nil {
+		t.Fatal("expected tea.ExecProcess cmd from /editor")
+	}
+	matches, err := filepath.Glob(filepath.Join(tmpDir, "xocode-prompt-*.md"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected one temp prompt file for /editor, got %v (err=%v)", matches, err)
+	}
+	slashSeed, err := os.ReadFile(matches[0])
+	if err != nil || string(slashSeed) != "hello slash" {
+		t.Fatalf("expected /editor seed %q, got %q (err=%v)", "hello slash", string(slashSeed), err)
+	}
+
+	m.diff = &diffScreen{}
+	if m.enabled("input.editor") {
+		t.Fatal("input.editor must be disabled while diff screen is open")
+	}
+	m.diff = nil
+	back, backCmd := m.selectThread("thr_1")
+	m = runCmd(t, back, backCmd)
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.RuntimeRequests = []domain.RuntimeRequest{{ID: "req_1", ThreadID: p.Thread.ID, Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestPending, Prompt: "Allow?"}}
+	})
+	if m.enabled("input.editor") {
+		t.Fatal("input.editor must be disabled while a prompt is active")
+	}
+}

@@ -69,16 +69,56 @@ func FromMessage(text string, attachments []domain.ChatAttachment) Draft {
 	return draft
 }
 
+func overlapsPaste(start, end int, taken []paste) bool {
+	return slices.ContainsFunc(taken, func(p paste) bool { return start < p.at+len(p.label) && end > p.at })
+}
+
 func attachmentLabel(text, base string, taken []paste) (int, string) {
 	if strings.Contains(text, base) {
 		pattern := regexp.MustCompile(regexp.QuoteMeta(base) + `( #[0-9]+)?\]`)
 		for _, match := range pattern.FindAllStringIndex(text, len(taken)+1) {
-			if !slices.ContainsFunc(taken, func(p paste) bool { return match[0] < p.at+len(p.label) && match[1] > p.at }) {
+			if !overlapsPaste(match[0], match[1], taken) {
 				return match[0], text[match[0]:match[1]]
 			}
 		}
 	}
 	return -1, uniqueLabel(base, taken)
+}
+
+func findLabel(text, label string, taken []paste) int {
+	if label == "" {
+		return -1
+	}
+	for offset := 0; offset <= len(text)-len(label); {
+		rel := strings.Index(text[offset:], label)
+		if rel < 0 {
+			return -1
+		}
+		at := offset + rel
+		if !overlapsPaste(at, at+len(label), taken) {
+			return at
+		}
+		offset = at + 1
+	}
+	return -1
+}
+
+func (d Draft) WithEditedText(edited string) Draft {
+	normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(edited)
+	value := strings.TrimSuffix(normalized, "\n")
+	var pastes []paste
+	for _, p := range d.pastes {
+		if p.file == "" && p.storedID == "" {
+			continue
+		}
+		at := findLabel(value, p.label, pastes)
+		if at < 0 {
+			continue
+		}
+		pastes = append(pastes, paste{at: at, label: p.label, file: p.file, storedID: p.storedID})
+	}
+	slices.SortFunc(pastes, func(a, b paste) int { return cmp.Compare(a.at, b.at) })
+	return Draft{value: value, pastes: pastes}
 }
 
 func (d Draft) QueueFiles() (order, paths []string) {

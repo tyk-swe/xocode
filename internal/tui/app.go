@@ -267,6 +267,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applySearch(msg)
 	case composer.FilesMsg:
 		return m.updateComposer(msg)
+	case externalEditorFinishedMsg:
+		return m.finishExternalEditor(msg)
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
 			m.chord = chordNone

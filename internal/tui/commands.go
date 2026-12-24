@@ -48,6 +48,8 @@ func (m Model) enabled(id keymap.ID) bool {
 		return retriable
 	case keymap.InputAlternate:
 		return m.activeRunInProgress() && m.editingQueuedRunID == ""
+	case keymap.InputEditor:
+		return m.prompt == nil && m.diff == nil
 	case keymap.ThreadWorktree:
 		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
@@ -438,6 +440,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastError, err.Error())
 		}
 		return m.withComposer(next), m.setToast(toastSuccess, "Attached file")
+	case keymap.InputEditor:
+		return m.openExternalEditor(sc)
 	case keymap.InputNewline:
 		return m.withComposer(m.composer.Newline()), nil
 	case keymap.InputAlternate:
