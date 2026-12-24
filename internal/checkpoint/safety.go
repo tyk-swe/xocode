@@ -9,7 +9,10 @@ import (
 	"strings"
 )
 
-const SharedWorkspaceRestoreMessage = "File restore requires an isolated workspace. This directory is shared with another active thread or side chat. Rewind the conversation without restoring files, or isolate threads with --worktree."
+const (
+	SharedWorkspaceRestoreMessage = "File restore requires an isolated workspace. This directory is shared with another active thread or side chat. Rewind only the conversation or use an isolated worktree."
+	NoWorktreeRestoreMessage      = "Restoring files requires an isolated worktree. Rewind only the conversation or use an isolated worktree."
+)
 
 type IsolationViolationKind string
 
@@ -128,7 +131,7 @@ func CheckRestoreIsolation(req RestoreIsolationRequest) (RestoreIsolationResult,
 		return RestoreIsolationResult{
 			Violation:        ViolationNoWorktree,
 			UsesMainWorktree: true,
-			Message:          "Restoring files requires an isolated worktree. Use --no-files to rewind only the conversation.",
+			Message:          NoWorktreeRestoreMessage,
 		}, nil
 	}
 

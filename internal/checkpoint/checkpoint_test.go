@@ -628,6 +628,9 @@ func TestCheckRestoreIsolation(t *testing.T) {
 		if !errors.Is(res.Err(), ErrSharedWorkspace) {
 			t.Fatalf("expected ErrSharedWorkspace, got %v", res.Err())
 		}
+		if strings.Contains(res.Message, "--worktree") || strings.Contains(res.Message, "--no-files") {
+			t.Fatalf("shared workspace violation message must be surface-neutral, got %q", res.Message)
+		}
 		if len(res.ConflictingThreadIDs) != 1 || res.ConflictingThreadIDs[0] != "t2" {
 			t.Fatalf("unexpected conflicting threads: %v", res.ConflictingThreadIDs)
 		}
@@ -742,6 +745,9 @@ func TestCheckRestoreIsolation(t *testing.T) {
 		}
 		if res.Isolated || res.Violation != ViolationNoWorktree || !res.UsesMainWorktree {
 			t.Fatalf("expected ViolationNoWorktree, got %+v", res)
+		}
+		if strings.Contains(res.Message, "--worktree") || strings.Contains(res.Message, "--no-files") {
+			t.Fatalf("no-worktree violation message must be surface-neutral, got %q", res.Message)
 		}
 	})
 

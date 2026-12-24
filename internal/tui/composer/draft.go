@@ -120,6 +120,61 @@ func (d Draft) Files() []string {
 	return files
 }
 
+func (d Draft) WithoutUnreadableFiles() (Draft, []string) {
+	if len(d.pastes) == 0 {
+		return d, nil
+	}
+	out := make([]byte, 0, len(d.value))
+	kept := make([]paste, 0, len(d.pastes))
+	var skipped []string
+	pos := 0
+	for _, p := range d.pastes {
+		end := p.at + len(p.label)
+		if p.at < pos || end > len(d.value) {
+			continue
+		}
+		out = append(out, d.value[pos:p.at]...)
+		if p.file != "" && !isReadableRegularFile(p.file) {
+			skipped = append(skipped, p.file)
+			next := end
+			switch {
+			case len(out) > 0 && out[len(out)-1] == ' ' && next < len(d.value) && d.value[next] == ' ':
+				next++
+			case (len(out) == 0 || out[len(out)-1] == '\n') && next < len(d.value) && d.value[next] == ' ':
+				next++
+			case (next == len(d.value) || d.value[next] == '\n') && len(out) > 0 && out[len(out)-1] == ' ':
+				out = out[:len(out)-1]
+			}
+			pos = next
+			continue
+		}
+		kept = append(kept, paste{
+			at:       len(out),
+			label:    p.label,
+			text:     p.text,
+			file:     p.file,
+			storedID: p.storedID,
+		})
+		out = append(out, d.value[p.at:end]...)
+		pos = end
+	}
+	if len(skipped) == 0 {
+		return d, nil
+	}
+	out = append(out, d.value[pos:]...)
+	return Draft{value: string(out), pastes: kept}, skipped
+}
+
+func isReadableRegularFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	return err == nil && info.Mode().IsRegular()
+}
+
 func (d Draft) trimmed() Draft {
 	lead := len(d.value) - len(strings.TrimLeftFunc(d.value, unicode.IsSpace))
 	pastes := make([]paste, len(d.pastes))

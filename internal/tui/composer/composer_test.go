@@ -416,3 +416,40 @@ func TestLargeSingleLinePasteShowsInlineSizeAndSendsAllText(t *testing.T) {
 		t.Fatalf("paste label %q, sent %d bytes with %d files", draft.Value(), len(draft.Text()), len(draft.Files()))
 	}
 }
+
+func TestDraftWithoutUnreadableFilesPreservesTextAndReadableAttachments(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	keepPath := filepath.Join(dir, "keep.txt")
+	missingPath := filepath.Join(dir, "missing.txt")
+	if err := os.WriteFile(keepPath, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	draft := composer.FromMessage("check [Attached missing.txt] and [Attached keep.txt]", []domain.ChatAttachment{
+		{ID: "att_missing", Name: "missing.txt", Path: missingPath},
+		{ID: "att_keep", Name: "keep.txt", Path: keepPath},
+	})
+	filtered, skipped := draft.WithoutUnreadableFiles()
+	if !slices.Equal(skipped, []string{missingPath}) {
+		t.Fatalf("expected missing.txt skipped, got %v", skipped)
+	}
+	if !slices.Equal(filtered.Files(), []string{keepPath}) {
+		t.Fatalf("expected keep.txt preserved, got %v", filtered.Files())
+	}
+	if filtered.Value() != "check and [Attached keep.txt]" {
+		t.Fatalf("unexpected filtered value %q", filtered.Value())
+	}
+	order, paths := filtered.QueueFiles()
+	if !slices.Equal(order, []string{"att_keep"}) || len(paths) != 0 {
+		t.Fatalf("expected stored attachment id preserved, got order=%v paths=%v", order, paths)
+	}
+
+	onlyMissing := composer.FromMessage("plain prompt", []domain.ChatAttachment{
+		{ID: "att_missing", Name: "missing.txt", Path: missingPath},
+	})
+	filteredOnly, skippedOnly := onlyMissing.WithoutUnreadableFiles()
+	if !slices.Equal(skippedOnly, []string{missingPath}) || len(filteredOnly.Files()) != 0 || filteredOnly.Value() != "plain prompt" {
+		t.Fatalf("unexpected result when only attachment is missing: value=%q files=%v skipped=%v", filteredOnly.Value(), filteredOnly.Files(), skippedOnly)
+	}
+}

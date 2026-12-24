@@ -24,6 +24,7 @@ type toastKind int
 const (
 	toastInfo toastKind = iota
 	toastSuccess
+	toastWarn
 	toastError
 )
 
@@ -41,6 +42,8 @@ func (m Model) toastPanel() (paneRect, string) {
 	switch m.toastLevel {
 	case toastSuccess:
 		accent = m.palette.Success
+	case toastWarn:
+		accent = m.palette.Warning
 	case toastError:
 		accent = m.palette.Error
 	}
