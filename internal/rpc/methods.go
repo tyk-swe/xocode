@@ -212,12 +212,18 @@ const UIEditQueuedRun Method[tui.EditQueuedRunInput, domain.ThreadProjection] = 
 const UIDispatch Method[Command, domain.ThreadProjection] = "UIDispatch"
 
 type UIDiffCheckpointInput struct {
-	ThreadID     domain.ThreadID
-	CheckpointID domain.CheckpointID
+	ThreadID         domain.ThreadID
+	CheckpointID     domain.CheckpointID
+	IgnoreWhitespace bool
+}
+
+type UIDiffThreadInput struct {
+	ThreadID         domain.ThreadID
+	IgnoreWhitespace bool
 }
 
 const UIDiffCheckpoint Method[UIDiffCheckpointInput, *checkpoint.DiffResult] = "UIDiffCheckpoint"
-const UIDiffThread Method[domain.ThreadID, *checkpoint.DiffResult] = "UIDiffThread"
+const UIDiffThread Method[UIDiffThreadInput, *checkpoint.DiffResult] = "UIDiffThread"
 const UIRollbackCheckpoint Method[tui.RollbackCheckpointInput, Empty] = "UIRollbackCheckpoint"
 const UIListProviders Method[Empty, []provider.ProbeResult] = "UIListProviders"
 const UIDiscoverProviderModels Method[Empty, map[domain.ProviderInstanceID]provider.ProbeResult] = "UIDiscoverProviderModels"

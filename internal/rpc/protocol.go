@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	Version            = 5
+	Version            = 6
 	StateVersionHeader = "X-Xocode-State-Version"
 )
 

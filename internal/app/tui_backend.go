@@ -106,12 +106,12 @@ func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunI
 	return b.app.EditQueuedRun(ctx, QueueEdit(input))
 }
 
-func (b *TUIBackend) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error) {
-	return b.app.DiffCheckpoint(ctx, threadID, checkpointID, false)
+func (b *TUIBackend) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
+	return b.app.DiffCheckpoint(ctx, threadID, checkpointID, false, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
 }
 
-func (b *TUIBackend) DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error) {
-	return b.app.DiffThread(ctx, threadID)
+func (b *TUIBackend) DiffThread(ctx context.Context, threadID domain.ThreadID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
+	return b.app.DiffThread(ctx, threadID, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
 }
 
 func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {

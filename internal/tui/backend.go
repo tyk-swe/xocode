@@ -119,10 +119,10 @@ type EditQueuedRunInput struct {
 
 type WorkspaceGit interface {
 	InspectWorkspaceGit(ctx context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error)
-	UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error)
-	BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error)
+	UncommittedDiff(ctx context.Context, workdir string, ignoreWhitespace bool) (checkpoint.DiffResult, error)
+	BranchDiff(ctx context.Context, workdir, baseRef string, ignoreWhitespace bool) (checkpoint.DiffResult, error)
 	RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error)
-	CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error)
+	CommitDiff(ctx context.Context, workdir, sha string, ignoreWhitespace bool) (checkpoint.DiffResult, error)
 }
 
 type checkpointGit struct{}
@@ -131,20 +131,20 @@ func (checkpointGit) InspectWorkspaceGit(ctx context.Context, workdir string) (c
 	return checkpoint.InspectWorkspaceGit(ctx, workdir)
 }
 
-func (checkpointGit) UncommittedDiff(ctx context.Context, workdir string) (checkpoint.DiffResult, error) {
-	return checkpoint.UncommittedDiff(ctx, workdir)
+func (checkpointGit) UncommittedDiff(ctx context.Context, workdir string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
+	return checkpoint.UncommittedDiff(ctx, workdir, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
 }
 
-func (checkpointGit) BranchDiff(ctx context.Context, workdir, baseRef string) (checkpoint.DiffResult, error) {
-	return checkpoint.BranchDiff(ctx, workdir, baseRef)
+func (checkpointGit) BranchDiff(ctx context.Context, workdir, baseRef string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
+	return checkpoint.BranchDiff(ctx, workdir, baseRef, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
 }
 
 func (checkpointGit) RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error) {
 	return checkpoint.RecentCommits(ctx, workdir, limit)
 }
 
-func (checkpointGit) CommitDiff(ctx context.Context, workdir, sha string) (checkpoint.DiffResult, error) {
-	return checkpoint.CommitDiff(ctx, workdir, sha)
+func (checkpointGit) CommitDiff(ctx context.Context, workdir, sha string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
+	return checkpoint.CommitDiff(ctx, workdir, sha, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
 }
 
 type WorkspaceOperations interface {
@@ -178,8 +178,8 @@ type Backend interface {
 	Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error)
 	RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 
-	DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error)
-	DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error)
+	DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID, ignoreWhitespace bool) (*checkpoint.DiffResult, error)
+	DiffThread(ctx context.Context, threadID domain.ThreadID, ignoreWhitespace bool) (*checkpoint.DiffResult, error)
 	RollbackCheckpoint(ctx context.Context, input RollbackCheckpointInput) error
 
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)

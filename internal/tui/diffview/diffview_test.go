@@ -222,3 +222,132 @@ func TestSelectionCapturesBothSidesOfRenamesAndRetainsCodeAcrossRefresh(t *testi
 		t.Fatal("accepted a binary diff")
 	}
 }
+
+func TestSplitLayoutPairsChangesAndFallsBackWhenNarrow(t *testing.T) {
+	t.Parallel()
+	diff := checkpoint.DiffResult{
+		Patch: patch("m.go", "@@ -7,4 +9,3 @@\n keep\n-beta\n-extra\n+BETA\n tail\n"),
+	}
+
+	wide := view(t, diff, 90, 10)
+	split, ok := wide.Key("S")
+	if !ok || !split.Split() {
+		t.Fatalf("expected S to toggle split mode")
+	}
+	gotRows := rows(split)
+	if !strings.Contains(gotRows[2], "│") || !strings.Contains(gotRows[2], "7") || !strings.Contains(gotRows[2], "9") {
+		t.Fatalf("expected context row with both gutters and divider, got %q", gotRows[2])
+	}
+	if !strings.Contains(gotRows[3], "- beta") || !strings.Contains(gotRows[3], "+ BETA") || !strings.Contains(gotRows[3], "│") {
+		t.Fatalf("expected paired removed/added row, got %q", gotRows[3])
+	}
+	leftHalf, rightHalf, hasDiv := strings.Cut(gotRows[4], "│")
+	if !hasDiv || !strings.Contains(leftHalf, "- extra") || strings.TrimSpace(rightHalf) != "" {
+		t.Fatalf("expected unmatched removed line on left with blank right column, got %q", gotRows[4])
+	}
+
+	selected, _ := split.Key("j")
+	selected, _ = selected.Key("v")
+	sel, err := selected.Selection()
+	if err != nil || sel.Side != "new" || sel.Code != "BETA" {
+		t.Fatalf("expected paired row selection on new side, got %+v err=%v", sel, err)
+	}
+	oldOnly, _ := split.Key("j")
+	oldOnly, _ = oldOnly.Key("j")
+	oldOnly, _ = oldOnly.Key("v")
+	selOld, err := oldOnly.Selection()
+	if err != nil || selOld.Side != "old" || selOld.Code != "extra" {
+		t.Fatalf("expected left-only row selection on old side, got %+v err=%v", selOld, err)
+	}
+
+	narrow := view(t, diff, 79, 10)
+	narrowSplit, _ := narrow.Key("S")
+	narrowText := strings.Join(rows(narrowSplit), "\n")
+	if strings.Contains(narrowText, "│") {
+		t.Fatalf("expected width < 80 to fall back to unified layout:\n%s", narrowText)
+	}
+	if !strings.Contains(narrowText, "- beta") || !strings.Contains(narrowText, "+ BETA") {
+		t.Fatalf("expected unified lines preserved on narrow fallback:\n%s", narrowText)
+	}
+
+	withList := view(t, diff, 110, 10)
+	withList, _ = withList.Key("S")
+	if strings.Contains(strings.Join(rows(withList), "\n"), "│") {
+		t.Fatalf("expected bodyWidth < 80 (with file list visible) to fall back to unified")
+	}
+	listHidden, _ := withList.Key("b")
+	if !strings.Contains(strings.Join(rows(listHidden), "\n"), "│") {
+		t.Fatalf("expected hiding file list to activate split layout when bodyWidth >= 80")
+	}
+}
+
+func TestCrossFileSearchHighlightsAndRevealsMatchesInSingleMode(t *testing.T) {
+	t.Parallel()
+	diff := checkpoint.DiffResult{
+		Patch: patch("alpha.go", "@@ -1,3 +1,3 @@\n keep\n-oldNeedle\n+newValue\n tail\n") +
+			patch("needle_second.go", "@@ -1,3 +1,3 @@\n intro\n-other\n+NEEDLE_MATCH\n end\n"),
+	}
+
+	v := view(t, diff, 90, 8)
+	v, _ = v.Key("s")
+	v = v.Search("needle")
+	q, cur, total := v.SearchStatus()
+	if q != "needle" || cur != 1 || total != 3 {
+		t.Fatalf("SearchStatus() = (%q, %d, %d), want (%q, 1, 3)", q, cur, total, "needle")
+	}
+	rawRender := v.Render()
+	plainRender := ansi.Strip(rawRender)
+	if !strings.Contains(plainRender, "alpha.go") || !strings.Contains(plainRender, "oldNeedle") {
+		t.Fatalf("expected first match in alpha.go, got:\n%s", plainRender)
+	}
+	if rawRender == plainRender {
+		t.Fatalf("expected ANSI styling in highlighted render")
+	}
+
+	v = v.NextMatch()
+	_, cur, total = v.SearchStatus()
+	if cur != 2 || total != 3 {
+		t.Fatalf("after NextMatch: (%d, %d), want (2, 3)", cur, total)
+	}
+	if got := strings.Join(rows(v), "\n"); !strings.Contains(got, "needle_second.go") || strings.Contains(got, "alpha.go") {
+		t.Fatalf("expected single-file mode to reveal second file on path match, got:\n%s", got)
+	}
+
+	v = v.NextMatch()
+	_, cur, _ = v.SearchStatus()
+	if cur != 3 {
+		t.Fatalf("expected match 3/3, got %d", cur)
+	}
+	if got := strings.Join(rows(v), "\n"); !strings.Contains(got, "NEEDLE_MATCH") {
+		t.Fatalf("expected case-insensitive hunk match visible, got:\n%s", got)
+	}
+
+	v = v.NextMatch()
+	_, cur, _ = v.SearchStatus()
+	if cur != 1 {
+		t.Fatalf("expected NextMatch to wrap to 1, got %d", cur)
+	}
+
+	v = v.PrevMatch()
+	_, cur, _ = v.SearchStatus()
+	if cur != 3 {
+		t.Fatalf("expected PrevMatch to wrap to 3, got %d", cur)
+	}
+
+	v = v.ClearSearch()
+	q, cur, total = v.SearchStatus()
+	if q != "" || cur != 0 || total != 0 {
+		t.Fatalf("ClearSearch() status = (%q, %d, %d), want (\"\", 0, 0)", q, cur, total)
+	}
+
+	split := view(t, diff, 90, 12)
+	split, _ = split.Key("S")
+	split = split.Search("needle")
+	_, cur, total = split.SearchStatus()
+	if cur != 1 || total != 3 {
+		t.Fatalf("split search status = (%d, %d), want (1, 3)", cur, total)
+	}
+	if got := strings.Join(rows(split), "\n"); !strings.Contains(got, "│") || !strings.Contains(got, "oldNeedle") {
+		t.Fatalf("expected split search to preserve split layout and show match:\n%s", got)
+	}
+}

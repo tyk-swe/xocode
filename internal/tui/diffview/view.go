@@ -30,20 +30,37 @@ type View struct {
 	listOffset     int
 	offset         int
 	single         bool
+	split          bool
 	listHidden     bool
+	searchQuery    string
+	matches        []searchMatch
+	matchIndex     int
+	lineRows       map[lineKey]int
 	body           []string
 	fileStarts     []int
 	hunkStarts     []int
 }
 
 func New(palette ui.Palette) View {
-	return View{palette: palette}
+	return View{palette: palette, matchIndex: -1}
+}
+
+func (v View) Split() bool {
+	return v.split
 }
 
 func (v View) WithFiles(files []File) View {
 	path := v.selectedPath()
 	v.files = files
 	v.selected = max(slices.IndexFunc(files, func(file File) bool { return file.Path == path }), 0)
+	if v.searchQuery != "" {
+		v.matches = v.findMatches(v.searchQuery)
+		if len(v.matches) == 0 {
+			v.matchIndex = -1
+		} else if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
+			v.matchIndex = 0
+		}
+	}
 	return v.layout()
 }
 
@@ -96,6 +113,9 @@ func (v View) Key(key string) (View, bool) {
 		return v.previousHunk(), true
 	case "s":
 		v.single = !v.single
+		return v.layout(), true
+	case "S":
+		v.split = !v.split
 		return v.layout(), true
 	case "b":
 		v.listHidden = !v.listHidden
@@ -208,9 +228,11 @@ func (v View) layout() View {
 	v.cursor = -1
 	v.selecting = false
 	v.locations = make(map[int]location)
+	v.lineRows = make(map[lineKey]int)
 	var body []string
 	var fileStarts, hunkStarts []int
 	width := v.bodyWidth()
+	activeKey, hasActive := v.activeMatchKey()
 	for i, file := range v.files {
 		if v.single && i != v.selected {
 			fileStarts = append(fileStarts, 0)
@@ -221,8 +243,25 @@ func (v View) layout() View {
 		}
 		start := len(body)
 		fileStarts = append(fileStarts, start)
-		body = append(body, v.fileHeader(file, width))
-		lines, hunks := renderHunks(v.palette, file, width, func(row int, line Line) { v.locations[start+1+row] = location{i, line} })
+		v.lineRows[lineKey{file: i, hunk: -1, line: -1}] = start
+		activeHeader := hasActive && activeKey.file == i && activeKey.hunk == -1
+		body = append(body, v.fileHeader(file, width, activeHeader))
+		opts := renderOptions{
+			split:      v.split,
+			query:      v.searchQuery,
+			activeHunk: activeKey.hunk,
+			activeLine: activeKey.line,
+			hasActive:  hasActive && activeKey.file == i && activeKey.hunk >= 0,
+		}
+		rec := rowRecorder{
+			markLocation: func(row int, line Line) {
+				v.locations[start+1+row] = location{i, line}
+			},
+			markLine: func(hunkIdx, lineIdx, row int) {
+				v.lineRows[lineKey{file: i, hunk: hunkIdx, line: lineIdx}] = start + 1 + row
+			},
+		}
+		lines, hunks := renderHunks(v.palette, file, width, opts, rec)
 		for _, hunk := range hunks {
 			hunkStarts = append(hunkStarts, start+1+hunk)
 		}
@@ -233,13 +272,15 @@ func (v View) layout() View {
 	return v
 }
 
-func (v View) fileHeader(file File, width int) string {
+func (v View) fileHeader(file File, width int, activeMatch bool) string {
 	title := file.Path
 	if file.PreviousPath != "" {
 		title = file.PreviousPath + " -> " + file.Path
 	}
+	titleStyle := lipgloss.NewStyle().Foreground(v.palette.Text).Bold(true)
+	renderedTitle := highlightText(ui.Sanitize(title), titleStyle, v.palette, v.searchQuery, activeMatch)
 	header := " " + v.statusMark(file.Status, lipgloss.NewStyle()) + " " +
-		lipgloss.NewStyle().Foreground(v.palette.Text).Bold(true).Render(ui.Sanitize(title)) +
+		renderedTitle +
 		"  " + v.counts(file, lipgloss.NewStyle())
 	return ansi.Truncate(header, width, "…")
 }

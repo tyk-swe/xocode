@@ -30,6 +30,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/diffview"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/usage"
 )
@@ -95,11 +96,16 @@ type fakeBackend struct {
 	promotedQueuedRuns  []domain.RunID
 	queueActions        []string
 	diffCheckpointHits  []domain.CheckpointID
+	diffCheckpointWS    []bool
 	diffThreadHits      []domain.ThreadID
+	diffThreadWS        []bool
 	uncommittedDiffHits int
+	uncommittedDiffWS   []bool
 	branchDiffHits      int
+	branchDiffWS        []bool
 	recentCommitsHits   int
 	commitDiffHits      []string
+	commitDiffWS        []bool
 	gitStatusHits       int
 	enforceSwitchMode   bool
 	failInteractionMode error
@@ -950,10 +956,11 @@ func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) err
 	return nil
 }
 
-func (f *fakeBackend) DiffCheckpoint(_ context.Context, _ domain.ThreadID, cpID domain.CheckpointID) (*checkpoint.DiffResult, error) {
+func (f *fakeBackend) DiffCheckpoint(_ context.Context, _ domain.ThreadID, cpID domain.CheckpointID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diffCheckpointHits = append(f.diffCheckpointHits, cpID)
+	f.diffCheckpointWS = append(f.diffCheckpointWS, ignoreWhitespace)
 	d, ok := f.diffs[cpID]
 	if !ok {
 		return &checkpoint.DiffResult{}, nil
@@ -961,10 +968,11 @@ func (f *fakeBackend) DiffCheckpoint(_ context.Context, _ domain.ThreadID, cpID 
 	return d, nil
 }
 
-func (f *fakeBackend) DiffThread(_ context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error) {
+func (f *fakeBackend) DiffThread(_ context.Context, threadID domain.ThreadID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diffThreadHits = append(f.diffThreadHits, threadID)
+	f.diffThreadWS = append(f.diffThreadWS, ignoreWhitespace)
 	d, ok := f.thrDiffs[threadID]
 	if !ok {
 		return &checkpoint.DiffResult{}, nil
@@ -1096,17 +1104,19 @@ func (f *fakeBackend) InspectWorkspaceGit(_ context.Context, workdir string) (ch
 	return checkpoint.WorkspaceGitStatus{RepoRoot: workdir, Branch: "main", BaseBranch: "main"}, nil
 }
 
-func (f *fakeBackend) UncommittedDiff(_ context.Context, _ string) (checkpoint.DiffResult, error) {
+func (f *fakeBackend) UncommittedDiff(_ context.Context, _ string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.uncommittedDiffHits++
+	f.uncommittedDiffWS = append(f.uncommittedDiffWS, ignoreWhitespace)
 	return f.uncommittedDiff, nil
 }
 
-func (f *fakeBackend) BranchDiff(_ context.Context, _, baseRef string) (checkpoint.DiffResult, error) {
+func (f *fakeBackend) BranchDiff(_ context.Context, _, baseRef string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.branchDiffHits++
+	f.branchDiffWS = append(f.branchDiffWS, ignoreWhitespace)
 	if f.branchDiff.Patch != "" || len(f.branchDiff.Files) > 0 {
 		return f.branchDiff, nil
 	}
@@ -1120,10 +1130,11 @@ func (f *fakeBackend) RecentCommits(_ context.Context, _ string, _ int) ([]check
 	return append([]checkpoint.GitCommitSummary(nil), f.recentCommits...), nil
 }
 
-func (f *fakeBackend) CommitDiff(_ context.Context, _, sha string) (checkpoint.DiffResult, error) {
+func (f *fakeBackend) CommitDiff(_ context.Context, _, sha string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.commitDiffHits = append(f.commitDiffHits, sha)
+	f.commitDiffWS = append(f.commitDiffWS, ignoreWhitespace)
 	if d, ok := f.commitDiffs[sha]; ok {
 		return d, nil
 	}
@@ -6067,4 +6078,73 @@ func TestClipboardImagePasteShortcutsSlashCommandFallbackAndCleanup(t *testing.T
 			t.Fatalf("expected no attached files for oversized image, got %v", m.composer.Draft().Files())
 		}
 	})
+}
+
+func TestDiffViewerSearchSplitAndWhitespaceToggle(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
+		Patch: onePatch("first.go", "@@ -1,2 +1,2 @@\n-oldAlpha\n+newAlpha\n keep\n") +
+			onePatch("second.go", "@@ -1,2 +1,2 @@\n-before\n+afterAlpha\n tail\n"),
+	}
+	fb.uncommittedDiff = checkpoint.DiffResult{
+		Patch: onePatch("dirty.go", "@@ -1 +1 @@\n-  spaced\n+spaced\n"),
+	}
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/diff")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.diffThreadWS) == 0 || fb.diffThreadWS[len(fb.diffThreadWS)-1] {
+		t.Fatalf("expected initial DiffThread ignoreWhitespace=false, got %v", fb.diffThreadWS)
+	}
+
+	m = sendKey(t, m, typed('w'))
+	if !fb.diffThreadWS[len(fb.diffThreadWS)-1] {
+		t.Fatalf("expected w to reload DiffThread with ignoreWhitespace=true, got %v", fb.diffThreadWS)
+	}
+	assertScreen(t, m, []string{"no ws"}, nil)
+
+	m = sendKey(t, m, typed('w'))
+	if fb.diffThreadWS[len(fb.diffThreadWS)-1] {
+		t.Fatalf("expected second w to reload DiffThread with ignoreWhitespace=false, got %v", fb.diffThreadWS)
+	}
+
+	m = sendKey(t, m, typed('S'))
+	assertScreen(t, m, []string{"split", "│"}, nil)
+	m = sendKey(t, m, typed('S'))
+
+	m = sendKey(t, m, typed('s'))
+	m = sendKey(t, m, typed('/'))
+	m = typeText(t, m, "alpha")
+	assertScreen(t, m, []string{"1/3", "first.go"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"2/3"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"3/3", "second.go"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModShift))
+	assertScreen(t, m, []string{"2/3", "first.go"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"/ search"}, []string{"2/3"})
+
+	m = sendKey(t, m, press('f', tea.ModCtrl))
+	m = typeText(t, m, "nomatchxyz")
+	assertScreen(t, m, []string{"no matches"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	var cmd tea.Cmd
+	m, cmd = m.showDiff(diffSource{kind: diffUncommitted})
+	m = runCmd(t, m, cmd)
+	if len(fb.uncommittedDiffWS) != 1 || fb.uncommittedDiffWS[0] {
+		t.Fatalf("expected initial UncommittedDiff ignoreWhitespace=false, got %v", fb.uncommittedDiffWS)
+	}
+	m = sendKey(t, m, typed('w'))
+	if len(fb.uncommittedDiffWS) != 2 || !fb.uncommittedDiffWS[1] {
+		t.Fatalf("expected w to forward ignoreWhitespace=true to UncommittedDiff, got %v", fb.uncommittedDiffWS)
+	}
+
+	m.diff = &diffScreen{source: diffSource{kind: diffPR, pr: "https://example/pr/1", sha: "abc123"}, view: diffview.New(m.palette), loaded: true}
+	m.recalculateLayout()
+	m = sendKey(t, m, typed('w'))
+	assertScreen(t, m, []string{"Whitespace toggle is unavailable for PR diffs"}, nil)
 }
