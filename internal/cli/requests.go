@@ -32,31 +32,33 @@ func threadAndSubagents(threadID domain.ThreadID) func(domain.ThreadShell) bool 
 	}
 }
 
-func (s *rootState) watchRequests(
-	ctx context.Context,
-	a *client.Client,
-	out io.Writer,
-	relevant func(domain.ThreadShell) bool,
-) (stop func()) {
-	return s.watchActivity(ctx, a, out, relevant, "", nil, false, nil)
+type watchOptions struct {
+	relevant       func(domain.ThreadShell) bool
+	progressThread domain.ThreadID
+	workflowRunID  domain.WorkflowRunID
+	watchWorkflow  bool
+	initialSeen    map[domain.TurnItemID]domain.TurnItemStatus
+	initialSteps   map[domain.WorkflowStepID]domain.WorkflowStepStatus
+	showProgress   bool
+	onInput        context.CancelCauseFunc
 }
 
 func (s *rootState) watchActivity(
 	ctx context.Context,
 	a *client.Client,
 	out io.Writer,
-	relevant func(domain.ThreadShell) bool,
-	progressThread domain.ThreadID,
-	initialSeen map[domain.TurnItemID]domain.TurnItemStatus,
-	showProgress bool,
-	onInput context.CancelCauseFunc,
+	opts watchOptions,
 ) (stop func()) {
 	invocation := s.invocation()
 	watchCtx, cancel := context.WithCancel(ctx)
 	liveCh, unsubscribe, subErr := a.Subscribe(watchCtx)
-	seenProgress := make(map[domain.TurnItemID]domain.TurnItemStatus, len(initialSeen))
-	for id, status := range initialSeen {
+	seenProgress := make(map[domain.TurnItemID]domain.TurnItemStatus, len(opts.initialSeen))
+	for id, status := range opts.initialSeen {
 		seenProgress[id] = status
+	}
+	seenSteps := make(map[domain.WorkflowStepID]domain.WorkflowStepStatus, len(opts.initialSteps))
+	for id, status := range opts.initialSteps {
+		seenSteps[id] = status
 	}
 	var watching sync.WaitGroup
 	watching.Go(func() {
@@ -78,20 +80,13 @@ func (s *rootState) watchActivity(
 			}
 		}()
 		announced := map[domain.RuntimeRequestID]bool{}
-		isProgressThread := func(threadID domain.ThreadID, lineage domain.ThreadLineage) bool {
-			if threadID == progressThread {
-				return true
-			}
-			parent, rel := lineage.ParentThreadID, lineage.RelationshipToParent
-			return parent != nil && *parent == progressThread && rel != nil && *rel == domain.ThreadRelationshipSubagent
-		}
 		emitItemProgress := func(item domain.TurnItem) {
 			if line, ok := formatProgressLine(item, seenProgress); ok {
 				fmt.Fprintln(out, printable(line))
 			}
 		}
 		emitProjectionProgress := func(proj domain.ThreadProjection) {
-			if !showProgress || progressThread == "" || !isProgressThread(proj.Thread.ID, proj.Thread.Lineage) {
+			if !opts.showProgress || !opts.relevant(domain.ThreadShell{ID: proj.Thread.ID, Lineage: proj.Thread.Lineage}) {
 				return
 			}
 			for _, item := range proj.TurnItems {
@@ -99,7 +94,7 @@ func (s *rootState) watchActivity(
 			}
 		}
 		emitDomainEventProgress := func(ev client.Event) {
-			if !showProgress || progressThread == "" || len(ev.DomainEvents) == 0 {
+			if !opts.showProgress || len(ev.DomainEvents) == 0 {
 				return
 			}
 			var lineage domain.ThreadLineage
@@ -110,7 +105,7 @@ func (s *rootState) watchActivity(
 				}
 				lineage = ev.Shell.Lineage
 			}
-			if !isProgressThread(threadID, lineage) {
+			if !opts.relevant(domain.ThreadShell{ID: threadID, Lineage: lineage}) {
 				return
 			}
 			for _, de := range ev.DomainEvents {
@@ -132,13 +127,26 @@ func (s *rootState) watchActivity(
 				}
 			}
 		}
+		emitWorkflowProgress := func(runID domain.WorkflowRunID, steps []domain.WorkflowStep) {
+			if !opts.showProgress || !opts.watchWorkflow {
+				return
+			}
+			if opts.workflowRunID != "" && runID != opts.workflowRunID {
+				return
+			}
+			for _, step := range steps {
+				if line, ok := formatWorkflowStepLine(step, seenSteps); ok {
+					fmt.Fprintln(out, printable(line))
+				}
+			}
+		}
 		announcePending := func(requests []domain.RuntimeRequest) bool {
 			for _, request := range requests {
 				if request.Status != domain.RuntimeRequestPending {
 					continue
 				}
-				if onInput != nil && !request.AnswerByMessage() {
-					onInput(&InputRequiredError{Request: request})
+				if opts.onInput != nil && !request.AnswerByMessage() {
+					opts.onInput(&InputRequiredError{Request: request})
 					return true
 				}
 				if !announced[request.ID] {
@@ -149,12 +157,17 @@ func (s *rootState) watchActivity(
 			return false
 		}
 		reconcileOnce := func() bool {
-			if announcePending(pendingRequests(watchCtx, a, relevant)) {
+			if announcePending(pendingRequests(watchCtx, a, opts.relevant)) {
 				return true
 			}
-			if showProgress && progressThread != "" {
-				if proj, ok, err := a.GetThread(watchCtx, progressThread); err == nil && ok {
+			if opts.showProgress && opts.progressThread != "" {
+				if proj, ok, err := a.GetThread(watchCtx, opts.progressThread); err == nil && ok {
 					emitProjectionProgress(proj)
+				}
+			}
+			if opts.showProgress && opts.watchWorkflow && opts.workflowRunID != "" {
+				if detail, ok, err := a.WorkflowRun(watchCtx, opts.workflowRunID); err == nil && ok {
+					emitWorkflowProgress(detail.Run.ID, detail.Steps)
 				}
 			}
 			return false
@@ -167,14 +180,14 @@ func (s *rootState) watchActivity(
 				} else {
 					shell = domain.BuildThreadShell(*ev.Projection)
 				}
-				if relevant(shell) && announcePending(ev.Projection.RuntimeRequests) {
+				if opts.relevant(shell) && announcePending(ev.Projection.RuntimeRequests) {
 					return true
 				}
 				emitProjectionProgress(*ev.Projection)
 				return false
 			}
 			emitDomainEventProgress(ev)
-			if ev.Shell == nil || ev.Shell.PendingRuntimeRequest == nil || !relevant(*ev.Shell) {
+			if ev.Shell == nil || ev.Shell.PendingRuntimeRequest == nil || !opts.relevant(*ev.Shell) {
 				return false
 			}
 			var updates domain.ThreadProjection
@@ -221,6 +234,9 @@ func (s *rootState) watchActivity(
 					}
 					continue
 				}
+				if ev.Workflow != nil {
+					emitWorkflowProgress(ev.Workflow.Run.ID, ev.Workflow.Steps)
+				}
 				switch ev.Type {
 				case client.EventResync:
 					if reconcileOnce() {
@@ -242,6 +258,20 @@ func (s *rootState) watchActivity(
 		cancel()
 		watching.Wait()
 	}
+}
+
+func formatWorkflowStepLine(step domain.WorkflowStep, seen map[domain.WorkflowStepID]domain.WorkflowStepStatus) (string, bool) {
+	if step.Status == domain.WorkflowStepPending {
+		return "", false
+	}
+	if prev, had := seen[step.ID]; had && prev == step.Status {
+		return "", false
+	}
+	seen[step.ID] = step.Status
+	if step.Status == domain.WorkflowStepFailed && strings.TrimSpace(step.Detail) != "" {
+		return fmt.Sprintf("> Step %s (%s): %s: %s", step.Name, step.Kind, step.Status, truncateText(step.Detail, 120)), true
+	}
+	return fmt.Sprintf("> Step %s (%s): %s", step.Name, step.Kind, step.Status), true
 }
 
 func snapshotSeenItems(proj domain.ThreadProjection) map[domain.TurnItemID]domain.TurnItemStatus {

@@ -3913,3 +3913,487 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 		<-done
 	})
 }
+
+func TestWorkflowWaitJSONNeedsInputAndStderrProgress(t *testing.T) {
+	t.Parallel()
+
+	t.Run("workflow run, resume, signal, withdraw, and answer --resume return needs_input in JSON mode while keeping work alive", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		repo := newCLIRepo(t, "wf-json-input")
+		wfDir := filepath.Join(repo, ".xocode", "workflows")
+		check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+
+		writeWF := func(name, body string) {
+			t.Helper()
+			check.NoError(t, os.WriteFile(filepath.Join(wfDir, name+".yaml"), []byte(body), 0o644), "write workflow "+name)
+		}
+		writeWF("direct-agent", `name: direct-agent
+version: 1
+steps:
+  - id: work
+    type: agent
+    provider: mock
+    prompt: "Run command"
+`)
+		writeWF("ask-then-agent", `name: ask-then-agent
+version: 1
+steps:
+  - id: gate
+    type: ask
+    prompt: "Continue?"
+    choices:
+      - value: go
+        label: Go
+    on_choice:
+      go: continue
+  - id: work
+    type: agent
+    provider: mock
+    prompt: "Run after gate"
+`)
+		writeWF("wait-then-agent", `name: wait-then-agent
+version: 1
+steps:
+  - id: hold
+    type: wait
+    channel: ready
+  - id: work
+    type: agent
+    provider: mock
+    prompt: "Run after signal"
+`)
+
+		approvalScript := func() mock.TurnScript {
+			return mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					Kind:   domain.RequestKindCommand,
+					Prompt: "Approve workflow command?",
+				},
+				TextDeltas: []string{"workflow step done"},
+			}
+		}
+
+		adapter := mock.New(mock.WithInstanceID("mock"))
+		srv := serveTest(t, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+
+		waitWorkflowTerminal := func(runID domain.WorkflowRunID) domain.WorkflowRun {
+			t.Helper()
+			deadline := time.Now().Add(10 * time.Second)
+			for time.Now().Before(deadline) {
+				detail, ok, err := srv.App.WorkflowRun(ctx, runID)
+				if err == nil && ok && domain.IsWorkflowRunTerminal(detail.Run.Status) {
+					return detail.Run
+				}
+				time.Sleep(25 * time.Millisecond)
+			}
+			t.Fatalf("workflow %s did not reach terminal status", runID)
+			return domain.WorkflowRun{}
+		}
+
+		expectNeedsInput := func(args ...string) (domain.WorkflowRunID, domain.RuntimeRequest) {
+			t.Helper()
+			var stdout, stderr bytes.Buffer
+			err := executeCLI(ctx, home, nil, &stdout, &stderr, args...)
+			if _, ok := errors.AsType[*cli.InputRequiredError](err); !ok {
+				t.Fatalf("%v = %v, stdout=%s stderr=%s", args, err, stdout.String(), stderr.String())
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("%v wrote unexpected stderr in --json mode: %q", args, stderr.String())
+			}
+			var resp struct {
+				Status  string                `json:"status"`
+				RunID   domain.WorkflowRunID  `json:"runId"`
+				Request domain.RuntimeRequest `json:"request"`
+			}
+			check.NoError(t, json.Unmarshal(stdout.Bytes(), &resp), "decode needs_input JSON")
+			if resp.Status != "needs_input" || resp.Request.ID == "" || resp.Request.ThreadID == "" {
+				t.Fatalf("unexpected needs_input payload for %v: %s", args, stdout.String())
+			}
+			return resp.RunID, resp.Request
+		}
+
+		adapter.EnqueueScript(approvalScript())
+		_, req := expectNeedsInput("workflow", "run", "direct-agent", "--project", repo, "--json")
+		mustRunCLI(t, home, nil, "thread", "approve", string(req.ThreadID), string(req.ID), "--decision", "accept")
+		runs, err := srv.App.ListWorkflowRuns(ctx, "", "")
+		check.NoError(t, err, "ListWorkflowRuns")
+		if len(runs) != 1 {
+			t.Fatalf("expected 1 workflow run, got %d", len(runs))
+		}
+		if final := waitWorkflowTerminal(runs[0].ID); final.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("direct-agent status = %s, want completed", final.Status)
+		}
+
+		var paused struct {
+			Run  domain.WorkflowRun   `json:"run"`
+			Asks []domain.WorkflowAsk `json:"asks"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "workflow", "run", "ask-then-agent", "--project", repo, "--json")), &paused), "decode paused run")
+		mustRunCLI(t, home, nil, "workflow", "answer", string(paused.Run.ID), string(paused.Asks[0].ID), "--choice", "go", "--json")
+		adapter.EnqueueScript(approvalScript())
+		runID, req := expectNeedsInput("workflow", "resume", string(paused.Run.ID), "--json")
+		if runID != paused.Run.ID {
+			t.Fatalf("resume runId = %s, want %s", runID, paused.Run.ID)
+		}
+		mustRunCLI(t, home, nil, "thread", "approve", string(req.ThreadID), string(req.ID), "--decision", "accept")
+		if final := waitWorkflowTerminal(paused.Run.ID); final.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("resumed run status = %s, want completed", final.Status)
+		}
+
+		check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "workflow", "run", "ask-then-agent", "--project", repo, "--json")), &paused), "decode paused run for answer --resume")
+		adapter.EnqueueScript(approvalScript())
+		runID, req = expectNeedsInput("workflow", "answer", string(paused.Run.ID), string(paused.Asks[0].ID), "--choice", "go", "--resume", "--json")
+		if runID != paused.Run.ID {
+			t.Fatalf("answer --resume runId = %s, want %s", runID, paused.Run.ID)
+		}
+		mustRunCLI(t, home, nil, "thread", "approve", string(req.ThreadID), string(req.ID), "--decision", "accept")
+		if final := waitWorkflowTerminal(paused.Run.ID); final.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("answer --resume run status = %s, want completed", final.Status)
+		}
+
+		check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "workflow", "run", "ask-then-agent", "--project", repo, "--json")), &paused), "decode paused run for withdraw")
+		adapter.EnqueueScript(approvalScript())
+		runID, req = expectNeedsInput("workflow", "withdraw", string(paused.Run.ID), "gate", "--reason", "skip", "--json")
+		if runID != paused.Run.ID {
+			t.Fatalf("withdraw runId = %s, want %s", runID, paused.Run.ID)
+		}
+		mustRunCLI(t, home, nil, "thread", "approve", string(req.ThreadID), string(req.ID), "--decision", "accept")
+		if final := waitWorkflowTerminal(paused.Run.ID); final.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("withdraw run status = %s, want completed", final.Status)
+		}
+
+		var waiting struct {
+			Run domain.WorkflowRun `json:"run"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, nil, "workflow", "run", "wait-then-agent", "--project", repo, "--json")), &waiting), "decode waiting run")
+		adapter.EnqueueScript(approvalScript())
+		runID, req = expectNeedsInput("workflow", "signal", "--run", string(waiting.Run.ID), "--wait", "hold", "--value", `"ok"`, "--json")
+		if runID != waiting.Run.ID {
+			t.Fatalf("signal runId = %s, want %s", runID, waiting.Run.ID)
+		}
+		mustRunCLI(t, home, nil, "thread", "approve", string(req.ThreadID), string(req.ID), "--decision", "accept")
+		if final := waitWorkflowTerminal(waiting.Run.ID); final.Status != domain.WorkflowRunCompleted {
+			t.Fatalf("signal run status = %s, want completed", final.Status)
+		}
+	})
+
+	t.Run("workflow run streams step transitions and thread tool progress to stderr and honors --quiet", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		repo := newCLIRepo(t, "wf-progress")
+		wfDir := filepath.Join(repo, ".xocode", "workflows")
+		check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+		wfYAML := `name: progress-wf
+version: 1
+steps:
+  - id: prep
+    type: shell
+    cmd: "echo ready"
+  - id: agent_step
+    type: agent
+    provider: mock
+    prompt: "Run tests"
+`
+		check.NoError(t, os.WriteFile(filepath.Join(wfDir, "progress-wf.yaml"), []byte(wfYAML), 0o644), "write workflow")
+
+		adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
+			DelayPerStep: 30 * time.Millisecond,
+			ToolCalls: []mock.ToolCallScript{
+				{Command: "go test ./...", OutputChunks: []string{"PASS\n"}},
+			},
+			TextDeltas: []string{"all green"},
+		}))
+		serveTest(t, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+
+		stdout, stderr, err := runCLI(t, home, nil, "workflow", "run", "progress-wf", "--project", repo)
+		check.NoError(t, err, "workflow run")
+		if !strings.Contains(stdout, "completed") {
+			t.Fatalf("stdout missing completed status: %q", stdout)
+		}
+		if !strings.Contains(stderr, "> Step ") || !strings.Contains(stderr, "> Running: go test ./...") {
+			t.Fatalf("expected step transitions and tool progress on stderr, got: %q", stderr)
+		}
+		if strings.Contains(stdout, "> Step ") || strings.Contains(stdout, "> Running:") {
+			t.Fatalf("progress leaked to stdout: %q", stdout)
+		}
+
+		quietOut, quietErr, err := runCLI(t, home, nil, "workflow", "run", "progress-wf", "--project", repo, "-q")
+		check.NoError(t, err, "workflow run -q")
+		if !strings.Contains(quietOut, "completed") {
+			t.Fatalf("quiet stdout missing completed status: %q", quietOut)
+		}
+		if strings.TrimSpace(quietErr) != "" {
+			t.Fatalf("expected empty stderr with -q, got: %q", quietErr)
+		}
+	})
+}
+
+func TestQueueWaitFlagsJSONNeedsInputAndProgress(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	repo := newCLIRepo(t, "queue-wait")
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	adapters := []provider.ProviderAdapter{adapter}
+	serveTest(t, home, app.WithExtraAdapters(adapters...), app.WithDisableCheckpoints(true))
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+
+	threadID := strings.Fields(mustRunCLI(t, home, adapters, "thread", "start", "seed", "--project", repo, "--provider", "mock", "--model", "mock-1"))[1]
+
+	for _, bad := range [][]string{
+		{"thread", "queue", "resume", threadID, "--output-only", "--json"},
+		{"thread", "queue", "resume", threadID, "--output-only", "--wait=false"},
+		{"thread", "queue", "start", threadID, "run-1", "--output-only", "--json"},
+		{"thread", "queue", "start", threadID, "run-1", "--output-only", "--wait=false"},
+	} {
+		if _, _, err := runCLI(t, home, adapters, bad...); err == nil {
+			t.Fatalf("expected flag validation error for %v", bad)
+		}
+	}
+
+	holdQueued := func(prompt string) domain.RunID {
+		t.Helper()
+		adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+		var loopOut, loopErr lockedBuffer
+		loopDone := make(chan error, 1)
+		go func() {
+			loopDone <- executeCLI(ctx, home, adapters, &loopOut, &loopErr, "thread", "send", threadID, "hold-"+prompt)
+		}()
+		waitForThread(t, home, adapters, threadID, "active turn", func(p domain.ThreadProjection) bool {
+			return slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusRunning })
+		})
+		var qOut, qErr lockedBuffer
+		qDone := make(chan error, 1)
+		go func() {
+			qDone <- executeCLI(ctx, home, adapters, &qOut, &qErr, "thread", "send", threadID, prompt, "--queue")
+		}()
+		waitForThread(t, home, adapters, threadID, "queued prompt "+prompt, func(p domain.ThreadProjection) bool {
+			return len(p.QueuedPrompts()) > 0
+		})
+		mustRunCLI(t, home, adapters, "thread", "stop", threadID)
+		<-loopDone
+		<-qDone
+		var entries []struct {
+			RunID domain.RunID `json:"runId"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, adapters, "thread", "queue", "list", threadID, "--json")), &entries), "list queue")
+		if len(entries) == 0 {
+			t.Fatalf("expected held queued run for %s", prompt)
+		}
+		return entries[len(entries)-1].RunID
+	}
+
+	holdQueued("approve-resume")
+	adapter.EnqueueScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "Approve queued resume?"},
+		TextDeltas: []string{"resumed ok"},
+	})
+	var outBuf, errBuf bytes.Buffer
+	err := executeCLI(ctx, home, adapters, &outBuf, &errBuf, "thread", "queue", "resume", threadID, "--json")
+	if _, ok := errors.AsType[*cli.InputRequiredError](err); !ok {
+		t.Fatalf("queue resume --json err = %v, stdout=%s stderr=%s", err, outBuf.String(), errBuf.String())
+	}
+	if errBuf.Len() != 0 {
+		t.Fatalf("queue resume --json wrote stderr: %q", errBuf.String())
+	}
+	var needsInput struct {
+		Status   string                `json:"status"`
+		ThreadID domain.ThreadID       `json:"threadId"`
+		Request  domain.RuntimeRequest `json:"request"`
+	}
+	check.NoError(t, json.Unmarshal(outBuf.Bytes(), &needsInput), "decode queue resume needs_input")
+	if needsInput.Status != "needs_input" || needsInput.ThreadID != domain.ThreadID(threadID) || needsInput.Request.ID == "" {
+		t.Fatalf("unexpected queue resume needs_input JSON: %s", outBuf.String())
+	}
+	mustRunCLI(t, home, adapters, "thread", "approve", string(needsInput.Request.ThreadID), string(needsInput.Request.ID), "--decision", "accept")
+	waitForThread(t, home, adapters, threadID, "resume completed", func(p domain.ThreadProjection) bool {
+		return !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusRunning }) && len(p.QueuedPrompts()) == 0
+	})
+
+	startRunID := holdQueued("approve-start")
+	adapter.EnqueueScript(mock.TurnScript{
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "Approve queued start?"},
+		TextDeltas: []string{"started ok"},
+	})
+	outBuf.Reset()
+	errBuf.Reset()
+	err = executeCLI(ctx, home, adapters, &outBuf, &errBuf, "thread", "queue", "start", threadID, string(startRunID), "--json")
+	if _, ok := errors.AsType[*cli.InputRequiredError](err); !ok {
+		t.Fatalf("queue start --json err = %v, stdout=%s stderr=%s", err, outBuf.String(), errBuf.String())
+	}
+	check.NoError(t, json.Unmarshal(outBuf.Bytes(), &needsInput), "decode queue start needs_input")
+	if needsInput.Status != "needs_input" || needsInput.Request.ID == "" {
+		t.Fatalf("unexpected queue start needs_input JSON: %s", outBuf.String())
+	}
+	mustRunCLI(t, home, adapters, "thread", "approve", string(needsInput.Request.ThreadID), string(needsInput.Request.ID), "--decision", "accept")
+	waitForThread(t, home, adapters, threadID, "start completed", func(p domain.ThreadProjection) bool {
+		return !slices.ContainsFunc(p.Runs, func(r domain.Run) bool { return r.Status == domain.RunStatusRunning }) && len(p.QueuedPrompts()) == 0
+	})
+
+	holdQueued("progress-check")
+	adapter.EnqueueScript(mock.TurnScript{
+		DelayPerStep: 30 * time.Millisecond,
+		ToolCalls:    []mock.ToolCallScript{{Command: "echo queued-progress", OutputChunks: []string{"ok\n"}}},
+		TextDeltas:   []string{"progress reply"},
+	})
+	stdout, stderr, err := runCLI(t, home, adapters, "thread", "queue", "resume", threadID)
+	check.NoError(t, err, "queue resume text mode")
+	if !strings.Contains(stderr, "> Running: echo queued-progress") {
+		t.Fatalf("expected tool progress on stderr, got: %q", stderr)
+	}
+	if !strings.Contains(stdout, "progress reply") || strings.Contains(stdout, "> Running:") {
+		t.Fatalf("unexpected stdout: %q", stdout)
+	}
+
+	holdQueued("output-only-check")
+	adapter.EnqueueScript(mock.TurnScript{
+		ToolCalls:  []mock.ToolCallScript{{Command: "echo hidden", OutputChunks: []string{"ok\n"}}},
+		TextDeltas: []string{"ONLY_REPLY"},
+	})
+	stdout, stderr, err = runCLI(t, home, adapters, "thread", "queue", "resume", threadID, "--output-only")
+	check.NoError(t, err, "queue resume --output-only")
+	if strings.TrimSpace(stdout) != "ONLY_REPLY" || strings.TrimSpace(stderr) != "" {
+		t.Fatalf("expected clean ONLY_REPLY stdout and empty stderr, got stdout=%q stderr=%q", stdout, stderr)
+	}
+
+	noWaitRunID := holdQueued("no-wait-check")
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	stdout, stderr, err = runCLI(t, home, adapters, "thread", "queue", "start", threadID, string(noWaitRunID), "--wait=false", "-q")
+	check.NoError(t, err, "queue start --wait=false -q")
+	if strings.TrimSpace(stdout) != "" || strings.TrimSpace(stderr) != "" {
+		t.Fatalf("expected silent output for --wait=false -q, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	mustRunCLI(t, home, adapters, "thread", "stop", threadID)
+}
+
+func TestSynchronousCommandsEmitStderrPhaseStatusLines(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provider install emits index and install status lines to stderr", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		var archive bytes.Buffer
+		gz := gzip.NewWriter(&archive)
+		tw := tar.NewWriter(gz)
+		body := "#!/bin/sh\nexit 0\n"
+		check.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin/demo", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}))
+		_, err := tw.Write([]byte(body))
+		check.NoError(t, err)
+		check.NoError(t, tw.Close())
+		check.NoError(t, gz.Close())
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/index.json" {
+				raw, _ := json.Marshal(acpregistry.Index{Version: "1.0.0", Agents: []acpregistry.Agent{{
+					ID: "demo", Name: "Demo Agent", Version: "1.0.0",
+					Distribution: acpregistry.Distribution{Binary: map[acpregistry.Platform]acpregistry.BinaryTarget{
+						acpregistry.HostPlatform(): {Archive: "https://" + r.Host + "/demo.tar.gz", Cmd: "./bin/demo"},
+					}},
+				}}})
+				_, _ = w.Write(raw)
+				return
+			}
+			_, _ = w.Write(archive.Bytes())
+		}))
+		defer srv.Close()
+
+		runInstall := func(extra ...string) (string, string, error) {
+			var stdout, stderr bytes.Buffer
+			root := cli.NewRootCommand(
+				cli.WithStreams(&stdout, &stderr),
+				cli.WithACPRegistry(acpregistry.Client{HTTP: srv.Client(), IndexURL: srv.URL + "/index.json"}),
+			)
+			root.SetArgs(append([]string{"--home", home, "provider", "install", "demo"}, extra...))
+			err := root.ExecuteContext(t.Context())
+			return stdout.String(), stderr.String(), err
+		}
+
+		stdout, stderr, err := runInstall()
+		check.NoError(t, err, "provider install")
+		if !strings.Contains(stderr, "Fetching ACP registry index") || !strings.Contains(stderr, "Installing") {
+			t.Fatalf("expected phase status lines on stderr, got: %q", stderr)
+		}
+		if strings.Contains(stdout, "Fetching ACP registry index") {
+			t.Fatalf("status line leaked to stdout: %q", stdout)
+		}
+
+		_, jsonStderr, err := runInstall("--json")
+		check.NoError(t, err, "provider install --json")
+		if jsonStderr != "" {
+			t.Fatalf("expected empty stderr in --json mode, got: %q", jsonStderr)
+		}
+
+		_, quietStderr, err := runInstall("-q")
+		check.NoError(t, err, "provider install -q")
+		if quietStderr != "" {
+			t.Fatalf("expected empty stderr in -q mode, got: %q", quietStderr)
+		}
+	})
+
+	t.Run("provider models, checkpoint rollback, and thread settle emit phase status lines to stderr", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		repo := newCLIRepo(t, "sync-status")
+		adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"ok"}}))
+		adapters := []provider.ProviderAdapter{adapter}
+		serveTest(t, home, app.WithExtraAdapters(adapters...))
+
+		stdout, stderr, err := runCLI(t, home, adapters, "provider", "models")
+		check.NoError(t, err, "provider models")
+		if !strings.Contains(stderr, "Probing") || strings.Contains(stdout, "Probing") {
+			t.Fatalf("expected probing status on stderr only, stdout=%q stderr=%q", stdout, stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "provider", "models", "--live=false")
+		check.NoError(t, err, "provider models --live=false")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr with --live=false, got: %q", stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "provider", "models", "--json")
+		check.NoError(t, err, "provider models --json")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr with --json, got: %q", stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "provider", "models", "-q")
+		check.NoError(t, err, "provider models -q")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr with -q, got: %q", stderr)
+		}
+
+		threadID := strings.Fields(mustRunCLI(t, home, adapters, "thread", "start", "hello", "--project", repo, "--provider", "mock", "--model", "mock-1"))[1]
+
+		stdout, stderr, err = runCLI(t, home, adapters, "checkpoint", "rollback", threadID, "1", "--force")
+		check.NoError(t, err, "checkpoint rollback")
+		if !strings.Contains(stderr, "Waiting for rollback") || strings.Contains(stdout, "Waiting for rollback") {
+			t.Fatalf("expected rollback status on stderr only, stdout=%q stderr=%q", stdout, stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "checkpoint", "rollback", threadID, "1", "--force", "--json")
+		check.NoError(t, err, "checkpoint rollback --json")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr for checkpoint rollback --json, got: %q", stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "checkpoint", "rollback", threadID, "1", "--force", "-q")
+		check.NoError(t, err, "checkpoint rollback -q")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr for checkpoint rollback -q, got: %q", stderr)
+		}
+
+		stdout, stderr, err = runCLI(t, home, adapters, "thread", "settle", threadID)
+		check.NoError(t, err, "thread settle")
+		if !strings.Contains(stderr, "Running settle scripts") || strings.Contains(stdout, "Running settle scripts") {
+			t.Fatalf("expected settle status on stderr only, stdout=%q stderr=%q", stdout, stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "thread", "settle", threadID, "--json")
+		check.NoError(t, err, "thread settle --json")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr for thread settle --json, got: %q", stderr)
+		}
+		_, stderr, err = runCLI(t, home, adapters, "thread", "settle", threadID, "-q")
+		check.NoError(t, err, "thread settle -q")
+		if stderr != "" {
+			t.Fatalf("expected empty stderr for thread settle -q, got: %q", stderr)
+		}
+	})
+}

@@ -134,6 +134,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 	var (
 		forceFlag   bool
 		noFilesFlag bool
+		quietFlag   bool
 	)
 
 	cmd := &cobra.Command{
@@ -153,6 +154,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
+				st.writeStatus(cmd, quietFlag, "Waiting for rollback of thread %s to checkpoint #%d...", tid, targetCP.OrdinalWithinScope)
 				drainErr := a.WaitThread(ctx, tid)
 				finalProj, err := loadProjection(context.WithoutCancel(ctx), a, tid)
 				if err != nil {
@@ -179,6 +181,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 
 	cmd.Flags().BoolVar(&forceFlag, "force", false, "Bypass shared-workspace isolation check (still enforces provider rollback capability)")
 	cmd.Flags().BoolVar(&noFilesFlag, "no-files", false, "Rewind conversation only without modifying workspace files")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
 }
 
