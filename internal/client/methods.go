@@ -143,6 +143,26 @@ func (c *Client) ResolveProject(ctx context.Context, idOrPath string) (domain.Pr
 	return rpc.ResolveProject.Invoke(ctx, c, projectQuery(idOrPath))
 }
 
+func (c *Client) ShowProject(ctx context.Context, projectID domain.ProjectID) (app.ProjectShowResult, error) {
+	return rpc.ShowProject.Invoke(ctx, c, projectID)
+}
+
+func (c *Client) UpdateProjectSettings(ctx context.Context, in app.ProjectSettingsUpdate) (app.ProjectShowResult, error) {
+	return rpc.UpdateProjectSettings.Invoke(ctx, c, in)
+}
+
+func (c *Client) TrustProjectRepoScripts(ctx context.Context, projectID domain.ProjectID, revoke bool) (app.ProjectTrustResult, error) {
+	return rpc.TrustProjectRepoScripts.Invoke(ctx, c, rpc.TrustProjectRepoScriptsInput{ProjectID: projectID, Revoke: revoke})
+}
+
+func (c *Client) AddProjectScript(ctx context.Context, projectID domain.ProjectID, script domain.ProjectScript, replace bool) (app.ProjectScriptAddResult, error) {
+	return rpc.AddProjectScript.Invoke(ctx, c, rpc.AddProjectScriptInput{ProjectID: projectID, Script: script, Replace: replace})
+}
+
+func (c *Client) RemoveProjectScript(ctx context.Context, projectID domain.ProjectID, name string) (app.ProjectScriptRemoveResult, error) {
+	return rpc.RemoveProjectScript.Invoke(ctx, c, rpc.RemoveProjectScriptInput{ProjectID: projectID, Name: name})
+}
+
 func (c *Client) ResumeWorkflow(ctx context.Context, id domain.WorkflowRunID) (domain.WorkflowRun, error) {
 	return rpc.ResumeWorkflow.Invoke(ctx, c, id)
 }

@@ -6,22 +6,29 @@ import (
 	"time"
 )
 
+type RepoScriptTrust struct {
+	ScriptsHash string    `json:"scriptsHash"`
+	TrustedAt   time.Time `json:"trustedAt"`
+}
+
 type Project struct {
-	Scratch                bool                                `json:"scratch,omitempty"`
-	ID                     ProjectID                           `json:"id"`
-	Title                  string                              `json:"title"`
-	WorkspaceRoot          string                              `json:"workspaceRoot"`
-	DefaultModelSelection  *ModelSelection                     `json:"defaultModelSelection,omitempty"`
-	DefaultUseWorktree     bool                                `json:"defaultUseWorktree,omitempty"`
-	DefaultStartFromOrigin *bool                               `json:"defaultStartFromOrigin,omitempty"`
-	Scripts                []ProjectScript                     `json:"scripts,omitempty"`
-	MCPServerOverrides     map[string]MCPServerProjectOverride `json:"mcpServerOverrides,omitempty"`
-	DisabledSkillsOverride map[string]bool                     `json:"disabledSkillsOverride,omitempty"`
-	IssueTracker           *IssueTracker                       `json:"issueTracker,omitempty"`
-	CreatedAt              time.Time                           `json:"createdAt"`
-	UpdatedAt              time.Time                           `json:"updatedAt"`
-	ArchivedAt             *time.Time                          `json:"archivedAt,omitempty"`
-	DeletedAt              *time.Time                          `json:"deletedAt,omitempty"`
+	Scratch                    bool                                `json:"scratch,omitempty"`
+	ID                         ProjectID                           `json:"id"`
+	Title                      string                              `json:"title"`
+	WorkspaceRoot              string                              `json:"workspaceRoot"`
+	DefaultModelSelection      *ModelSelection                     `json:"defaultModelSelection,omitempty"`
+	DefaultUseWorktree         bool                                `json:"defaultUseWorktree,omitempty"`
+	DefaultUseWorktreeOverride *bool                               `json:"defaultUseWorktreeOverride,omitempty"`
+	DefaultStartFromOrigin     *bool                               `json:"defaultStartFromOrigin,omitempty"`
+	Scripts                    []ProjectScript                     `json:"scripts,omitempty"`
+	TrustedRepoScripts         *RepoScriptTrust                    `json:"trustedRepoScripts,omitempty"`
+	MCPServerOverrides         map[string]MCPServerProjectOverride `json:"mcpServerOverrides,omitempty"`
+	DisabledSkillsOverride     map[string]bool                     `json:"disabledSkillsOverride,omitempty"`
+	IssueTracker               *IssueTracker                       `json:"issueTracker,omitempty"`
+	CreatedAt                  time.Time                           `json:"createdAt"`
+	UpdatedAt                  time.Time                           `json:"updatedAt"`
+	ArchivedAt                 *time.Time                          `json:"archivedAt,omitempty"`
+	DeletedAt                  *time.Time                          `json:"deletedAt,omitempty"`
 }
 
 type IssueTrackerKind string

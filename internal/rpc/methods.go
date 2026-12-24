@@ -251,3 +251,28 @@ const Schedule Method[scheduler.Request, scheduler.Result] = "Schedule"
 const WorkflowStore Method[workflow.StoreRequest, []workflow.Entry] = "WorkflowStore"
 
 const WorkflowHooks Method[workflow.HookRequest, []workflow.Hook] = "WorkflowHooks"
+
+const ShowProject Method[domain.ProjectID, app.ProjectShowResult] = "ShowProject"
+const UpdateProjectSettings Method[app.ProjectSettingsUpdate, app.ProjectShowResult] = "UpdateProjectSettings"
+
+type TrustProjectRepoScriptsInput struct {
+	ProjectID domain.ProjectID
+	Revoke    bool
+}
+
+const TrustProjectRepoScripts Method[TrustProjectRepoScriptsInput, app.ProjectTrustResult] = "TrustProjectRepoScripts"
+
+type AddProjectScriptInput struct {
+	ProjectID domain.ProjectID
+	Script    domain.ProjectScript
+	Replace   bool
+}
+
+const AddProjectScript Method[AddProjectScriptInput, app.ProjectScriptAddResult] = "AddProjectScript"
+
+type RemoveProjectScriptInput struct {
+	ProjectID domain.ProjectID
+	Name      string
+}
+
+const RemoveProjectScript Method[RemoveProjectScriptInput, app.ProjectScriptRemoveResult] = "RemoveProjectScript"

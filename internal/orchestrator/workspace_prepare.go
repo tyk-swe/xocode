@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 func isSetupScript(script domain.ProjectScript) bool {
@@ -22,8 +24,14 @@ func (w *Workspaces) handleWorkspacePrepare(ctx context.Context, eff domain.Outb
 		if err != nil || !found {
 			return err
 		}
-		_, err = w.runSetupScripts(ctx, eff.ThreadID, nil, proj.Thread.WorktreePath, project.Scripts, string(eff.ID))
-		return err
+		failure, err := w.runSetupScripts(ctx, eff.ThreadID, nil, proj.Thread.WorktreePath, project, string(eff.ID))
+		if err != nil {
+			return err
+		}
+		if failure != "" {
+			return errors.New(failure)
+		}
+		return nil
 	}
 	runID := *eff.Request.RunID
 	prepCtx, cancel := context.WithCancel(ctx)
@@ -75,7 +83,7 @@ func (e *Workspaces) prepareWorkspace(ctx context.Context, eff domain.OutboxEffe
 	if failure != "" || err != nil || !run.WorkspacePreparation.RunSetup {
 		return failure, err
 	}
-	return e.runSetupScripts(ctx, thread.ID, &run.ID, cwd, project.Scripts, string(eff.ID))
+	return e.runSetupScripts(ctx, thread.ID, &run.ID, cwd, project, string(eff.ID))
 }
 
 func (e *Workspaces) prepareWorktree(ctx context.Context, eff domain.OutboxEffect, thread domain.AppThread, run domain.Run, project domain.Project) (string, string, error) {
@@ -129,12 +137,17 @@ func (e *Workspaces) prepareWorktree(ctx context.Context, eff domain.OutboxEffec
 	return ws.worktreePath, "", nil
 }
 
-func (e *Workspaces) runSetupScripts(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, cwd string, scripts []domain.ProjectScript, key string) (string, error) {
+func (e *Workspaces) runSetupScripts(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, cwd string, project domain.Project, key string) (string, error) {
+	resolved, err := resolveEffectiveScripts(project, isSetupScript)
+	if err != nil {
+		return err.Error(), nil
+	}
 	proj, _, err := e.threadsService.GetThreadProjection(ctx, threadID)
 	if err != nil {
 		return "", err
 	}
-	for index, script := range scripts {
+	for index, entry := range resolved {
+		script := entry.ProjectScript
 		if !isSetupScript(script) {
 			continue
 		}
@@ -159,6 +172,16 @@ func (e *Workspaces) runSetupScripts(ctx context.Context, threadID domain.Thread
 		if err := e.recordPreparationItem(ctx, domain.CommandID("cmd_setup_script_start_"+step), started); err != nil {
 			return "", err
 		}
+		if script.Async {
+			finished := e.startAsyncSetupScript(threadID, cwd, script, started)
+			if err := e.recordPreparationItem(ctx, domain.CommandID("cmd_setup_script_done_"+step), finished); err != nil {
+				return "", err
+			}
+			if finished.Status == domain.TurnItemStatusFailed {
+				return setupFailure(script, finished), nil
+			}
+			continue
+		}
 		finished := runProjectScript(ctx, cwd, started)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -171,6 +194,30 @@ func (e *Workspaces) runSetupScripts(ctx context.Context, threadID domain.Thread
 		}
 	}
 	return "", nil
+}
+
+func (e *Workspaces) startAsyncSetupScript(threadID domain.ThreadID, cwd string, script domain.ProjectScript, started domain.TurnItem) domain.TurnItem {
+	cmd := exec.Command("sh", "-c", script.Command)
+	cmd.Dir = cwd
+	output := &proc.CappedBuffer{Limit: projectScriptOutputLimit}
+	cmd.Stdout, cmd.Stderr = output, output
+	mp, err := proc.StartGroup(cmd)
+	finished := started
+	if err != nil {
+		finished.Status = domain.TurnItemStatusFailed
+		finished.Output = err.Error()
+		return finished
+	}
+	e.trackBackgroundProcess(threadID, &trackedScriptProcess{
+		name:         strings.TrimSpace(script.Name),
+		command:      script.Command,
+		stopOnSettle: script.StopOnSettle,
+		proc:         mp,
+	})
+	finished.Status = domain.TurnItemStatusCompleted
+	finished.ExitCode = new(0)
+	finished.Output = fmt.Sprintf("Started async setup script (pid %d)", mp.PID())
+	return finished
 }
 
 func setupFailure(script domain.ProjectScript, finished domain.TurnItem) string {

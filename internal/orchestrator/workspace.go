@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
 )
@@ -72,7 +73,16 @@ func plannedWorktree(project domain.Project, threadID domain.ThreadID, input Cre
 }
 
 func (w threadWorkspace) create(ctx context.Context, baseRef string) (threadWorkspace, error) {
-	info, err := checkpoint.CreateWorktree(ctx, w.repoDir, baseRef, w.branch, w.worktreePath)
+	var opts checkpoint.WorktreeOptions
+	if repoCfg, _, found, err := config.LoadRepoConfig(w.repoDir); err != nil {
+		return threadWorkspace{}, fmt.Errorf("create thread worktree: %w", err)
+	} else if found {
+		if repoCfg.WorktreeSubmodules != nil {
+			opts.Submodules = *repoCfg.WorktreeSubmodules
+		}
+		opts.SparsePatternsPath = repoCfg.WorktreeSparsePatterns
+	}
+	info, err := checkpoint.CreateWorktreeWithOptions(ctx, w.repoDir, baseRef, w.branch, w.worktreePath, opts)
 	if err != nil {
 		return threadWorkspace{}, fmt.Errorf("create thread worktree: %w", err)
 	}
@@ -252,6 +262,7 @@ func (e *Workspaces) enqueueLeftoverPurges(ctx context.Context) error {
 }
 
 func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {
+	w.stopBackgroundProcesses(eff.ThreadID, false)
 	path := strings.TrimSpace(eff.Request.WorktreePath)
 	if path == "" {
 		return nil

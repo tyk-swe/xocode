@@ -102,12 +102,27 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
+	resolved, err := a.ResolveProjectSettings(project)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	selection, err := a.resolveSelection(ctx, &project, in.ModelSelection)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
 	defaults := a.Config().Defaults
-	worktree := !project.Scratch && choices.Worktree(defaults.UseWorktree, project.DefaultUseWorktree || in.Branch != "" || in.BaseRef != "", in.Worktree)
+	var worktree bool
+	if !project.Scratch {
+		switch {
+		case in.Worktree != nil:
+			worktree = *in.Worktree
+		case in.Branch != "" || in.BaseRef != "":
+			worktree = true
+		default:
+			worktree = resolved.DefaultUseWorktree.Value
+		}
+	}
+	startFromOrigin := worktree && resolved.DefaultStartFromOrigin.Value
 	title := strings.TrimSpace(in.Title)
 	id := domain.NewCommandID()
 	return Attaching(ctx, a, id, in.AttachmentPaths, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
@@ -118,7 +133,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		return a.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID: id, ProjectID: project.ID, Title: cmp.Or(title, choices.Title(in.InitialMessage, in.AttachmentPaths)), GenerateTitle: title == "" || in.GenerateTitle,
 			ModelSelection: selection, RuntimeMode: cmp.Or(in.RuntimeMode, defaults.RuntimeMode), InteractionMode: cmp.Or(in.InteractionMode, defaults.InteractionMode),
-			Branch: in.Branch, BaseBranch: in.BaseRef, CreateWorktree: worktree, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
+			Branch: in.Branch, BaseBranch: in.BaseRef, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
 	})
 }

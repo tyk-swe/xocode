@@ -1,0 +1,281 @@
+package config_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+func TestLoadRepoConfigValidAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing file returns not found", func(t *testing.T) {
+		t.Parallel()
+		_, hash, found, err := config.LoadRepoConfig(t.TempDir())
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if found || hash != "" {
+			t.Fatalf("expected found=false hash=\"\", got found=%v hash=%q", found, hash)
+		}
+	})
+
+	t.Run("valid xocode.toml parses all fields and hashes scripts deterministically", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		content := `
+default_provider = "codex"
+default_model = "gpt-6.2-sol"
+default_use_worktree = true
+default_start_from_origin = true
+worktree_submodules = true
+worktree_sparse_patterns_path = ".xocode-sparse"
+
+[[scripts]]
+name = "install"
+command = "npm ci"
+setup = true
+
+[[scripts]]
+name = "dev"
+command = "npm run dev"
+setup = true
+async = true
+stop_on_settle = true
+
+[[scripts]]
+name = "cleanup"
+command = "rm -rf .cache"
+settle = true
+`
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, hash1, found, err := config.LoadRepoConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig failed: %v", err)
+		}
+		if !found {
+			t.Fatal("expected found=true")
+		}
+		if cfg.DefaultProvider != "codex" || cfg.DefaultModel != "gpt-6.2-sol" {
+			t.Fatalf("unexpected provider/model: %+v", cfg)
+		}
+		if cfg.DefaultUseWorktree == nil || !*cfg.DefaultUseWorktree {
+			t.Fatalf("expected default_use_worktree=true, got %v", cfg.DefaultUseWorktree)
+		}
+		if cfg.DefaultStartFromOrigin == nil || !*cfg.DefaultStartFromOrigin {
+			t.Fatalf("expected default_start_from_origin=true, got %v", cfg.DefaultStartFromOrigin)
+		}
+		if cfg.WorktreeSubmodules == nil || !*cfg.WorktreeSubmodules {
+			t.Fatalf("expected worktree_submodules=true, got %v", cfg.WorktreeSubmodules)
+		}
+		if cfg.WorktreeSparsePatterns != ".xocode-sparse" {
+			t.Fatalf("unexpected sparse path: %q", cfg.WorktreeSparsePatterns)
+		}
+		if len(cfg.Scripts) != 3 {
+			t.Fatalf("expected 3 scripts, got %d", len(cfg.Scripts))
+		}
+		scripts := cfg.ToProjectScripts()
+		if !scripts[1].Async || !scripts[1].StopOnSettle || !scripts[1].Setup {
+			t.Fatalf("expected async+stopOnSettle+setup on dev script, got %+v", scripts[1])
+		}
+		if hash1 == "" {
+			t.Fatal("expected non-empty script hash")
+		}
+
+		// Modifying a non-script field keeps the script hash stable.
+		content2 := strings.Replace(content, "default_use_worktree = true", "default_use_worktree = false", 1)
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(content2), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, hash2, _, err := config.LoadRepoConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig second read failed: %v", err)
+		}
+		if hash1 != hash2 {
+			t.Fatalf("expected identical script hash when scripts unchanged: %s != %s", hash1, hash2)
+		}
+
+		// Modifying a script command changes the script hash.
+		content3 := strings.Replace(content, "npm ci", "npm install", 1)
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(content3), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, hash3, _, err := config.LoadRepoConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig third read failed: %v", err)
+		}
+		if hash1 == hash3 {
+			t.Fatal("expected different script hash when script command changed")
+		}
+	})
+
+	t.Run("rejects unknown keys", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("bogus_key = 1\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := config.LoadRepoConfig(dir); err == nil || !strings.Contains(err.Error(), "unknown keys") {
+			t.Fatalf("expected unknown keys error, got %v", err)
+		}
+	})
+
+	t.Run("enforces 50 script cap", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		var b strings.Builder
+		for i := range config.MaxRepoScripts + 1 {
+			fmt.Fprintf(&b, "[[scripts]]\nname = \"s%d\"\ncommand = \"true\"\n\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := config.LoadRepoConfig(dir); err == nil || !strings.Contains(err.Error(), "exceeding the maximum of 50") {
+			t.Fatalf("expected 50 script cap error, got %v", err)
+		}
+	})
+
+	t.Run("rejects sparse patterns path escaping repository", func(t *testing.T) {
+		t.Parallel()
+		for _, bad := range []string{"../outside", "/etc/passwd"} {
+			dir := t.TempDir()
+			body := fmt.Sprintf("worktree_sparse_patterns_path = %q\n", bad)
+			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := config.LoadRepoConfig(dir); err == nil {
+				t.Fatalf("expected error for sparse path %q", bad)
+			}
+		}
+	})
+}
+
+func TestResolveProjectSettingsFourTierInheritance(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	globalDefault, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir missing: %v", err)
+	}
+
+	repoCfg := config.RepoConfig{
+		DefaultProvider:        "codex",
+		DefaultModel:           "repo-model",
+		DefaultUseWorktree:     new(true),
+		DefaultStartFromOrigin: new(true),
+		WorktreeSubmodules:     new(true),
+		WorktreeSparsePatterns: ".sparse",
+		Scripts: []config.RepoScriptConfig{
+			{Name: "setup", Command: "echo repo-setup", Setup: true},
+			{Name: "watch", Command: "echo repo-watch", Setup: true, Async: true, StopOnSettle: true},
+		},
+	}
+	repoHash, err := config.RepoScriptsHash(repoCfg.ToProjectScripts())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Tier 4 (default) when no repo, no global overrides, no project overrides.
+	projEmpty := domain.Project{ID: "prj_1", WorkspaceRoot: "/tmp/repo"}
+	rDefault := config.ResolveProjectSettings(globalDefault, projEmpty, config.RepoConfig{}, "", false)
+	if rDefault.DefaultUseWorktree.Value || rDefault.DefaultUseWorktree.Source != config.TierDefault {
+		t.Fatalf("expected default false, got %+v", rDefault.DefaultUseWorktree)
+	}
+	if rDefault.DefaultStartFromOrigin.Value || rDefault.DefaultStartFromOrigin.Source != config.TierDefault {
+		t.Fatalf("expected default false, got %+v", rDefault.DefaultStartFromOrigin)
+	}
+	if rDefault.DefaultModelSelection.Source != config.TierDefault {
+		t.Fatalf("expected default model source, got %+v", rDefault.DefaultModelSelection)
+	}
+
+	// Tier 3 (repo) beats Tier 4 (default) when global config has no explicit overrides.
+	rRepo := config.ResolveProjectSettings(globalDefault, projEmpty, repoCfg, repoHash, true)
+	if !rRepo.DefaultUseWorktree.Value || rRepo.DefaultUseWorktree.Source != config.TierRepo {
+		t.Fatalf("expected repo true, got %+v", rRepo.DefaultUseWorktree)
+	}
+	if !rRepo.DefaultStartFromOrigin.Value || rRepo.DefaultStartFromOrigin.Source != config.TierRepo {
+		t.Fatalf("expected repo true, got %+v", rRepo.DefaultStartFromOrigin)
+	}
+	if rRepo.DefaultModelSelection.Value.Model != "repo-model" || rRepo.DefaultModelSelection.Source != config.TierRepo {
+		t.Fatalf("expected repo model, got %+v", rRepo.DefaultModelSelection)
+	}
+	if rRepo.RepoScriptsTrusted {
+		t.Fatal("expected repo scripts untrusted before approval")
+	}
+
+	// Tier 2 (global) beats Tier 3 (repo) when explicitly set in ~/.xocode/config.toml.
+	globalTOML := `
+new_worktrees_start_from_origin = false
+
+[defaults]
+provider = "claude"
+model = "global-model"
+use_worktree = false
+`
+	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	globalExplicit, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir explicit: %v", err)
+	}
+	rGlobal := config.ResolveProjectSettings(globalExplicit, projEmpty, repoCfg, repoHash, true)
+	if rGlobal.DefaultUseWorktree.Value || rGlobal.DefaultUseWorktree.Source != config.TierGlobal {
+		t.Fatalf("expected global false overriding repo true, got %+v", rGlobal.DefaultUseWorktree)
+	}
+	if rGlobal.DefaultStartFromOrigin.Value || rGlobal.DefaultStartFromOrigin.Source != config.TierGlobal {
+		t.Fatalf("expected global false overriding repo true, got %+v", rGlobal.DefaultStartFromOrigin)
+	}
+	if rGlobal.DefaultModelSelection.Value.Model != "global-model" || rGlobal.DefaultModelSelection.Source != config.TierGlobal {
+		t.Fatalf("expected global model overriding repo model, got %+v", rGlobal.DefaultModelSelection)
+	}
+
+	// Tier 1 (project) beats Tier 2 (global) and Tier 3 (repo), and merges scripts with local override.
+	projOverride := domain.Project{
+		ID:                         "prj_1",
+		WorkspaceRoot:              "/tmp/repo",
+		DefaultModelSelection:      &domain.ModelSelection{InstanceID: "codex", Model: "project-model"},
+		DefaultUseWorktree:         true,
+		DefaultUseWorktreeOverride: new(true),
+		DefaultStartFromOrigin:     new(true),
+		TrustedRepoScripts:         &domain.RepoScriptTrust{ScriptsHash: repoHash, TrustedAt: time.Now().UTC()},
+		Scripts: []domain.ProjectScript{
+			{Name: "setup", Command: "echo local-setup", Setup: true},
+			{Name: "personal", Command: "echo local-settle", Settle: true},
+		},
+	}
+	rProj := config.ResolveProjectSettings(globalExplicit, projOverride, repoCfg, repoHash, true)
+	if !rProj.DefaultUseWorktree.Value || rProj.DefaultUseWorktree.Source != config.TierProject {
+		t.Fatalf("expected project true, got %+v", rProj.DefaultUseWorktree)
+	}
+	if !rProj.DefaultStartFromOrigin.Value || rProj.DefaultStartFromOrigin.Source != config.TierProject {
+		t.Fatalf("expected project true, got %+v", rProj.DefaultStartFromOrigin)
+	}
+	if rProj.DefaultModelSelection.Value.Model != "project-model" || rProj.DefaultModelSelection.Source != config.TierProject {
+		t.Fatalf("expected project model, got %+v", rProj.DefaultModelSelection)
+	}
+	if !rProj.RepoScriptsTrusted {
+		t.Fatal("expected repo scripts trusted when hash matches")
+	}
+	if len(rProj.Scripts) != 3 {
+		t.Fatalf("expected 3 merged scripts, got %d: %+v", len(rProj.Scripts), rProj.Scripts)
+	}
+	if rProj.Scripts[0].Name != "setup" || rProj.Scripts[0].Command != "echo local-setup" || rProj.Scripts[0].Source != config.TierProject {
+		t.Fatalf("expected local override for setup script, got %+v", rProj.Scripts[0])
+	}
+	if rProj.Scripts[1].Name != "watch" || rProj.Scripts[1].Source != config.TierRepo {
+		t.Fatalf("expected repo watch script, got %+v", rProj.Scripts[1])
+	}
+	if rProj.Scripts[2].Name != "personal" || rProj.Scripts[2].Source != config.TierProject {
+		t.Fatalf("expected local personal script, got %+v", rProj.Scripts[2])
+	}
+}

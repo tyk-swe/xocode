@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
@@ -25,10 +26,18 @@ func (b *toolkitBuilder) startFromOrigin(project domain.Project, override *bool)
 	if override != nil {
 		return *override
 	}
+	var cfg config.Config
+	if b.backend.Config != nil {
+		cfg = b.backend.Config()
+	}
+	repoCfg, repoHash, repoFound, err := config.LoadRepoConfig(project.WorkspaceRoot)
+	if err == nil {
+		return config.ResolveProjectSettings(cfg, project, repoCfg, repoHash, repoFound).DefaultStartFromOrigin.Value
+	}
 	if project.DefaultStartFromOrigin != nil {
 		return *project.DefaultStartFromOrigin
 	}
-	return b.backend.Config != nil && b.backend.Config().NewWorktreesStartFromOrigin
+	return cfg.NewWorktreesStartFromOrigin
 }
 
 func (b *toolkitBuilder) handleWorktreeStatus(ctx context.Context, _ emptyInput) (any, error) {
