@@ -13,6 +13,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
 	uv "github.com/charmbracelet/ultraviolet"
 
@@ -70,6 +71,7 @@ type Model struct {
 	palette         ui.Palette
 	sub             *subState
 	revisions       *atomic.Uint64
+	canvas          *lipgloss.Canvas
 	defaultConfig   config.Config
 	initialProject  domain.ProjectID
 
@@ -158,6 +160,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		palette:           palette,
 		sub:               &subState{},
 		revisions:         new(atomic.Uint64),
+		canvas:            lipgloss.NewCanvas(120, 36),
 		defaultConfig:     defCfg,
 		initialProject:    cfg.initialProject,
 		activeThreadID:    cfg.initialThread,
