@@ -168,7 +168,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		home:        access,
 		checkpoints: checkpoint.NewStore(cfg.PrivatePaths()...),
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
-		http:        cmp.Or(oc.httpClient, http.DefaultClient),
+		http:        cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
 	}
 	ready := false
 	defer func() {

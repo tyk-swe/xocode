@@ -183,8 +183,9 @@ func TestSelfHostedGitLabMergeRequestsWorkThroughItsAPI(t *testing.T) {
 		t.Fatalf("ReadPRs of #7 and the branch it and a fork's !8 come from = %+v, %v", prs, err)
 	}
 	linked := PullRequestIdentity{Host: pr.Host, Repository: pr.Repository, URL: pr.URL}
-	if prs, err := router.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: linked, Numbers: []int{7}}); err != nil || len(prs) != 1 {
-		t.Fatalf("ReadPRs of a linked merge request on a plain http host, away from any checkout = %+v, %v", prs, err)
+	configuredRouter := NewRouter(&GitHubClient{Binary: "gh-is-not-used"}, gitlab.Client(), gitLabToken, WithTrustedOrigins(gitlab.URL))
+	if prs, err := configuredRouter.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: linked, Numbers: []int{7}}); err != nil || len(prs) != 1 {
+		t.Fatalf("ReadPRs of a linked merge request on a configured plain http host, away from any checkout = %+v, %v", prs, err)
 	}
 
 	logs, err := router.CILogs(ctx, repo, PullRequestIdentity{URL: pr.URL}, "", 1)
@@ -302,7 +303,8 @@ func TestRemotesThatAreNotGitLabStayOnTheirOwnHost(t *testing.T) {
 		t.Fatalf("a GitLab remote without a stored login returned %v", err)
 	}
 	workItem := unknown.URL + "/DefaultCollection/project/_workitems/edit/12"
-	if _, err := router.ReadIssue(ctx, "", workItem); err == nil || !strings.Contains(err.Error(), "no Azure DevOps credentials") {
+	azureRepo := repoWithOrigin(t, unknown.URL+"/DefaultCollection/project/_git/app")
+	if _, err := router.ReadIssue(ctx, azureRepo, workItem); err == nil || !strings.Contains(err.Error(), "no Azure DevOps credentials") {
 		t.Fatalf("a work item on a self-hosted Azure DevOps Server was not sent to Azure DevOps: %v", err)
 	}
 	dataCenter := "https://bitbucket.corp.example/projects/TEAM/repos/app/pull-requests/3"
@@ -403,13 +405,14 @@ func TestGitLabOpenFromBranchPaginatesAndInlineReviewPreservesRenameAndContextLi
 	router := NewRouter(nil, rlSrv.Client(), func(context.Context, string, Remote) (Credential, error) {
 		return Credential{Secret: "tok"}, nil
 	})
+	rlRepo := repoWithOrigin(t, rlSrv.URL+"/team/web.git")
 	prURL := rlSrv.URL + "/team/web/-/merge_requests/42"
-	_, err = router.ReadPR(context.Background(), "", PullRequestIdentity{URL: prURL}, nil)
+	_, err = router.ReadPR(context.Background(), rlRepo, PullRequestIdentity{URL: prURL}, nil)
 	var rl *RateLimitError
 	if !errors.As(err, &rl) || rlHits != 1 {
 		t.Fatalf("first GitLab ReadPR err=%v hits=%d, want *RateLimitError with 1 hit", err, rlHits)
 	}
-	_, err2 := router.ReadPR(context.Background(), "", PullRequestIdentity{URL: prURL}, nil)
+	_, err2 := router.ReadPR(context.Background(), rlRepo, PullRequestIdentity{URL: prURL}, nil)
 	if !errors.As(err2, &rl) || rlHits != 1 {
 		t.Fatalf("second GitLab ReadPR during router cooldown should not hit server: err=%v hits=%d", err2, rlHits)
 	}

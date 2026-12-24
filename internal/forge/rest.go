@@ -122,11 +122,12 @@ func unsupported(kind Kind, what string) error {
 }
 
 type restAPI struct {
-	http      *http.Client
-	base      string
-	authorize func(*http.Request)
-	kind      Kind
-	limiter   *rateLimiter
+	http          *http.Client
+	base          string
+	authorize     func(*http.Request)
+	kind          Kind
+	limiter       *rateLimiter
+	trustedOrigin string
 }
 
 type restResponse struct {
@@ -155,6 +156,9 @@ func (a restAPI) send(ctx context.Context, method, path, contentType string, in,
 	}
 	runCtx, cancel := context.WithTimeout(ctx, restTimeout)
 	defer cancel()
+	if a.trustedOrigin != "" {
+		runCtx = withTrustedOrigin(runCtx, a.trustedOrigin)
+	}
 	req, err := http.NewRequestWithContext(runCtx, method, a.base+path, body)
 	if err != nil {
 		return restResponse{}, err

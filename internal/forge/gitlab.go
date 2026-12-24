@@ -605,7 +605,7 @@ func (g *gitLabClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 				Message string `json:"message"`
 			} `json:"errors"`
 		}
-		gql := restAPI{http: g.api.http, base: g.repo.WebURL + "/api", kind: KindGitLab, authorize: g.api.authorize}
+		gql := restAPI{http: g.api.http, base: g.repo.WebURL + "/api", kind: KindGitLab, authorize: g.api.authorize, trustedOrigin: g.api.trustedOrigin}
 		if _, err := gql.do(ctx, http.MethodPost, "/graphql", map[string]any{
 			"query":     `mutation($path: ID!, $iid: String!) { mergeRequestRequestChanges(input: {projectPath: $path, iid: $iid}) { errors } }`,
 			"variables": map[string]string{"path": g.repo.Repository, "iid": strconv.Itoa(mr.IID)},
