@@ -525,6 +525,12 @@ func TestConfigCloneIsolatesMutations(t *testing.T) {
 	*cloned.Defaults.UsageLimitRetry = false
 	*cloned.Settlement.AfterDays = 99
 	*cloned.Settlement.SettleOnPullRequestTerminal = false
+	*cloned.Notifications.Enabled = false
+	*cloned.Notifications.OnlyWhenUnfocused = false
+	*cloned.Notifications.TmuxPassthrough = false
+	*cloned.Notifications.OnComplete = false
+	*cloned.Notifications.OnFailure = false
+	*cloned.Notifications.OnPrompt = false
 	cloned.DisabledSkills[0] = "changed"
 	cloned.MCPServers["demo"].Transport.Args[0] = "--mutated"
 	cloned.MCPServers["demo"].Transport.Env[0].Value = "MUTATED"
@@ -542,6 +548,14 @@ func TestConfigCloneIsolatesMutations(t *testing.T) {
 	}
 	if orig.Settlement.EffectiveAfterDays() != 7 || !orig.Settlement.EffectiveSettleOnPullRequestTerminal() {
 		t.Fatalf("Settlement pointers mutated: %+v", orig.Settlement)
+	}
+	if !orig.Notifications.IsEnabled() ||
+		!orig.Notifications.EffectiveOnlyWhenUnfocused() ||
+		!orig.Notifications.EffectiveTmuxPassthrough() ||
+		!orig.Notifications.EffectiveOnComplete() ||
+		!orig.Notifications.EffectiveOnFailure() ||
+		!orig.Notifications.EffectiveOnPrompt() {
+		t.Fatalf("Notifications pointers mutated: %+v", orig.Notifications)
 	}
 	if orig.DisabledSkills[0] != "skill-a" {
 		t.Fatalf("DisabledSkills mutated: %v", orig.DisabledSkills)
@@ -685,4 +699,68 @@ func TestExternalMCPConfigRoundTripAndValidation(t *testing.T) {
 	if err := Validate(badBind); err == nil {
 		t.Fatal("expected bind_address with port error")
 	}
+}
+
+func TestNotificationsConfig(t *testing.T) {
+	t.Parallel()
+
+	t.Run("defaults preserved when omitted", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[defaults]\nprovider = \"claude\"\n"), 0o600))
+		loaded, err := LoadFromDir(dir)
+		check.NoError(t, err)
+		n := loaded.Notifications
+		if !n.IsEnabled() || n.EffectiveMethod() != NotificationMethodAuto ||
+			!n.EffectiveOnlyWhenUnfocused() || !n.EffectiveTmuxPassthrough() ||
+			!n.EffectiveOnComplete() || !n.EffectiveOnFailure() || !n.EffectiveOnPrompt() {
+			t.Fatalf("unexpected default notifications config: %+v", n)
+		}
+	})
+
+	t.Run("explicit settings round-trip", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		raw := `[notifications]
+enabled = true
+method = "osc777"
+only_when_unfocused = false
+tmux_passthrough = false
+on_complete = true
+on_failure = false
+on_prompt = true
+`
+		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+		loaded, err := LoadFromDir(dir)
+		check.NoError(t, err)
+		n := loaded.Notifications
+		if !n.IsEnabled() || n.EffectiveMethod() != NotificationMethodOSC777 ||
+			n.EffectiveOnlyWhenUnfocused() || n.EffectiveTmuxPassthrough() ||
+			!n.EffectiveOnComplete() || n.EffectiveOnFailure() || !n.EffectiveOnPrompt() {
+			t.Fatalf("unexpected loaded notifications config: %+v", n)
+		}
+		check.NoError(t, Save(loaded))
+		reloaded, err := LoadFromDir(dir)
+		check.NoError(t, err)
+		rn := reloaded.Notifications
+		if !rn.IsEnabled() || rn.EffectiveMethod() != NotificationMethodOSC777 ||
+			rn.EffectiveOnlyWhenUnfocused() || rn.EffectiveTmuxPassthrough() ||
+			!rn.EffectiveOnComplete() || rn.EffectiveOnFailure() || !rn.EffectiveOnPrompt() {
+			t.Fatalf("notifications config did not round-trip: %+v", rn)
+		}
+	})
+
+	t.Run("invalid method rejected on load and validate", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[notifications]\nmethod = \"desktop-sound\"\n"), 0o600))
+		if _, err := LoadFromDir(dir); err == nil {
+			t.Fatal("expected invalid notifications.method to be rejected by LoadFromDir")
+		}
+		cfg := DefaultConfig(dir)
+		cfg.Notifications.Method = "invalid"
+		if err := Validate(cfg); err == nil {
+			t.Fatal("expected invalid notifications.method to be rejected by Validate")
+		}
+	})
 }

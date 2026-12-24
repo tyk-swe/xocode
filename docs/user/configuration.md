@@ -41,6 +41,15 @@ after_days = 7
 settle_on_pull_request_terminal = true
 keep_threads_with_pull_requests = false
 
+[notifications]
+enabled = true
+method = "auto" # auto, osc9, osc777, bel, or off
+only_when_unfocused = true
+tmux_passthrough = true
+on_complete = true
+on_failure = true
+on_prompt = true
+
 [providers.claude]
 driver = "claude"
 display_name = "Claude Code"
@@ -83,5 +92,6 @@ Supported `config set` keys (also listed by `xocode config set --help`):
 
 - `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
+- `notifications.enabled`, `notifications.method`, `notifications.only_when_unfocused`, `notifications.tmux_passthrough`, `notifications.on_complete`, `notifications.on_failure`, `notifications.on_prompt`
 - `db_path`
 - `providers.<id>.default_model`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`

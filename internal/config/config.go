@@ -343,6 +343,66 @@ func validateExternalMCP(m ExternalMCPConfig) error {
 	return nil
 }
 
+type NotificationMethod string
+
+const (
+	NotificationMethodAuto   NotificationMethod = "auto"
+	NotificationMethodOSC9   NotificationMethod = "osc9"
+	NotificationMethodOSC777 NotificationMethod = "osc777"
+	NotificationMethodBEL    NotificationMethod = "bel"
+	NotificationMethodOff    NotificationMethod = "off"
+)
+
+func ValidNotificationMethod(m NotificationMethod) bool {
+	switch m {
+	case NotificationMethodAuto, NotificationMethodOSC9, NotificationMethodOSC777, NotificationMethodBEL, NotificationMethodOff:
+		return true
+	default:
+		return false
+	}
+}
+
+type NotificationsConfig struct {
+	Enabled           *bool              `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Method            NotificationMethod `toml:"method,omitempty" json:"method,omitempty"`
+	OnlyWhenUnfocused *bool              `toml:"only_when_unfocused,omitempty" json:"onlyWhenUnfocused,omitempty"`
+	TmuxPassthrough   *bool              `toml:"tmux_passthrough,omitempty" json:"tmuxPassthrough,omitempty"`
+	OnComplete        *bool              `toml:"on_complete,omitempty" json:"onComplete,omitempty"`
+	OnFailure         *bool              `toml:"on_failure,omitempty" json:"onFailure,omitempty"`
+	OnPrompt          *bool              `toml:"on_prompt,omitempty" json:"onPrompt,omitempty"`
+}
+
+func (n NotificationsConfig) IsEnabled() bool {
+	return n.Enabled == nil || *n.Enabled
+}
+
+func (n NotificationsConfig) EffectiveMethod() NotificationMethod {
+	if n.Method == "" {
+		return NotificationMethodAuto
+	}
+	return n.Method
+}
+
+func (n NotificationsConfig) EffectiveOnlyWhenUnfocused() bool {
+	return n.OnlyWhenUnfocused == nil || *n.OnlyWhenUnfocused
+}
+
+func (n NotificationsConfig) EffectiveTmuxPassthrough() bool {
+	return n.TmuxPassthrough == nil || *n.TmuxPassthrough
+}
+
+func (n NotificationsConfig) EffectiveOnComplete() bool {
+	return n.OnComplete == nil || *n.OnComplete
+}
+
+func (n NotificationsConfig) EffectiveOnFailure() bool {
+	return n.OnFailure == nil || *n.OnFailure
+}
+
+func (n NotificationsConfig) EffectiveOnPrompt() bool {
+	return n.OnPrompt == nil || *n.OnPrompt
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -357,6 +417,7 @@ type Config struct {
 	Diagnostics                 DiagnosticsConfig                                    `toml:"diagnostics,omitempty" json:"diagnostics,omitempty"`
 	PairingTokens               []PairingToken                                       `toml:"pairing_tokens,omitempty" json:"pairingTokens,omitempty"`
 	Peers                       map[string]PeerEnvironment                           `toml:"peers,omitempty" json:"peers,omitempty"`
+	Notifications               NotificationsConfig                                  `toml:"notifications" json:"notifications"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
@@ -426,6 +487,15 @@ func DefaultConfig(homeDir string) Config {
 			CleanSettled:      new(true),
 			CleanMergedPR:     new(true),
 			ProtectDirty:      new(true),
+		},
+		Notifications: NotificationsConfig{
+			Enabled:           new(true),
+			Method:            NotificationMethodAuto,
+			OnlyWhenUnfocused: new(true),
+			TmuxPassthrough:   new(true),
+			OnComplete:        new(true),
+			OnFailure:         new(true),
+			OnPrompt:          new(true),
 		},
 		Defaults: DefaultsConfig{
 			Provider:         domain.DefaultInstanceIDForDriver(domain.DriverClaude),
@@ -547,6 +617,18 @@ func LoadFromDir(homeDir string) (Config, error) {
 		}
 	}
 	if err := validateRemoteAndDiagnostics(cfg.Server, cfg.Diagnostics, cfg.PairingTokens, cfg.Peers); err != nil {
+		return Config{}, err
+	}
+	cfg.Notifications.Enabled = cmp.Or(parsed.Notifications.Enabled, cfg.Notifications.Enabled)
+	if method := NotificationMethod(strings.ToLower(strings.TrimSpace(string(parsed.Notifications.Method)))); method != "" {
+		cfg.Notifications.Method = method
+	}
+	cfg.Notifications.OnlyWhenUnfocused = cmp.Or(parsed.Notifications.OnlyWhenUnfocused, cfg.Notifications.OnlyWhenUnfocused)
+	cfg.Notifications.TmuxPassthrough = cmp.Or(parsed.Notifications.TmuxPassthrough, cfg.Notifications.TmuxPassthrough)
+	cfg.Notifications.OnComplete = cmp.Or(parsed.Notifications.OnComplete, cfg.Notifications.OnComplete)
+	cfg.Notifications.OnFailure = cmp.Or(parsed.Notifications.OnFailure, cfg.Notifications.OnFailure)
+	cfg.Notifications.OnPrompt = cmp.Or(parsed.Notifications.OnPrompt, cfg.Notifications.OnPrompt)
+	if err := validateNotifications(cfg.Notifications); err != nil {
 		return Config{}, err
 	}
 	if len(parsed.MCPServers) > 0 {
@@ -792,6 +874,13 @@ func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, toke
 	return nil
 }
 
+func validateNotifications(n NotificationsConfig) error {
+	if n.Method != "" && !ValidNotificationMethod(n.Method) {
+		return fmt.Errorf("invalid notifications.method %q: expected auto, osc9, osc777, bel, or off", n.Method)
+	}
+	return nil
+}
+
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
 		return err
@@ -806,6 +895,9 @@ func Validate(cfg Config) error {
 		return err
 	}
 	if err := validateRemoteAndDiagnostics(cfg.Server, cfg.Diagnostics, cfg.PairingTokens, cfg.Peers); err != nil {
+		return err
+	}
+	if err := validateNotifications(cfg.Notifications); err != nil {
 		return err
 	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
@@ -1072,6 +1164,12 @@ func (c Config) Clone() Config {
 	if c.Peers != nil {
 		out.Peers = maps.Clone(c.Peers)
 	}
+	out.Notifications.Enabled = clonePtr(c.Notifications.Enabled)
+	out.Notifications.OnlyWhenUnfocused = clonePtr(c.Notifications.OnlyWhenUnfocused)
+	out.Notifications.TmuxPassthrough = clonePtr(c.Notifications.TmuxPassthrough)
+	out.Notifications.OnComplete = clonePtr(c.Notifications.OnComplete)
+	out.Notifications.OnFailure = clonePtr(c.Notifications.OnFailure)
+	out.Notifications.OnPrompt = clonePtr(c.Notifications.OnPrompt)
 	if c.Providers != nil {
 		out.Providers = make(map[domain.ProviderInstanceID]ProviderInstanceConfig, len(c.Providers))
 		for id, p := range c.Providers {

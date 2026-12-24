@@ -80,6 +80,9 @@ type Model struct {
 	canvas          *lipgloss.Canvas
 	defaultConfig   config.Config
 	initialProject  domain.ProjectID
+	focused         bool
+	getenv          func(string) string
+	notifications   notificationState
 
 	width             int
 	height            int
@@ -147,13 +150,12 @@ type Model struct {
 	after    func(time.Duration, tea.Msg) tea.Cmd
 
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
-	getenv      func(string) string
 	filePicker  filePickerState
 	execRun     execState
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
-	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}, clipboardWriter: clipboard.Write}
+	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}, clipboardWriter: clipboard.Write, getenv: os.Getenv}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -179,6 +181,8 @@ func NewModel(backend Backend, opts ...Option) Model {
 		canvas:            lipgloss.NewCanvas(120, 36),
 		defaultConfig:     defCfg,
 		initialProject:    cfg.initialProject,
+		focused:           true,
+		getenv:            cfg.getenv,
 		activeThreadID:    cfg.initialThread,
 		width:             120,
 		height:            36,
@@ -188,7 +192,6 @@ func NewModel(backend Backend, opts ...Option) Model {
 		after:             afterDelay,
 		now:               time.Now,
 		execProcess:       tea.ExecProcess,
-		getenv:            os.Getenv,
 	}
 	m.resetDraftState()
 	m.recalculateLayout()
@@ -305,6 +308,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.handleResize(msg.Width, msg.Height)
+		return m, nil
+	case tea.FocusMsg:
+		m.focused = true
+		return m, nil
+	case tea.BlurMsg:
+		m.focused = false
 		return m, nil
 	case toastDismissMsg:
 		if msg.id == m.toastID {
@@ -572,13 +581,25 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
 		return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
 	}
-	m.unread = m.unreadAfterSnapshot(slices.Concat(msg.snapshot.Threads, msg.snapshot.ArchivedThreads))
+	allThreads := slices.Concat(msg.snapshot.Threads, msg.snapshot.ArchivedThreads)
+	m.unread = m.unreadAfterSnapshot(allThreads)
 	m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
 	if msg.snapshot.SnapshotSequence > m.lastEventSeq {
 		m.lastEventSeq = msg.snapshot.SnapshotSequence
 	}
 	m.search.invalidated = m.search.input.Query != ""
 	var cmds []tea.Cmd
+	if !m.notifications.hydrated {
+		m.notifications = m.notifications.seedShells(allThreads)
+	} else {
+		for i := range msg.snapshot.Threads {
+			var notifyCmd tea.Cmd
+			m.notifications, notifyCmd = m.notifications.observeShell(msg.snapshot.Threads[i], m.defaultConfig.Notifications, m.focused, m.getenv)
+			if notifyCmd != nil {
+				cmds = append(cmds, notifyCmd)
+			}
+		}
+	}
 	if m.activeThreadID != "" {
 		cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
 	} else if !m.draftMode {
@@ -630,11 +651,15 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	}
 	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
 
+	var currentShell domain.ThreadShell
 	if shell != nil && (shell.LatestVisibleMessage != nil || len(proj.Messages) == 0) {
-		m.upsertThread(*shell, false)
+		currentShell = *shell
 	} else {
-		m.upsertThread(domain.BuildThreadShell(proj), false)
+		currentShell = domain.BuildThreadShell(proj)
 	}
+	m.upsertThread(currentShell, false)
+	var notifyCmd tea.Cmd
+	m.notifications, notifyCmd = m.notifications.observeShell(currentShell, m.defaultConfig.Notifications, m.focused, m.getenv)
 	if !proj.Thread.ExplicitUnread {
 		m.markSeen(proj.Thread.ID)
 	}
@@ -654,7 +679,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd}
 	m.recalculateLayout()
 
 	if m.jump != "" {
@@ -675,9 +700,15 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	return m, tea.Batch(cmds...)
 }
 
-func (m Model) reloadForDeltas() (Model, tea.Cmd) {
+func (m Model) reloadForDeltas(ev Event, unread bool) (Model, tea.Cmd) {
+	m.lastEventSeq = max(m.lastEventSeq, ev.DurableSequence)
+	var notify tea.Cmd
+	if ev.Shell != nil {
+		m.upsertThread(*ev.Shell, unread)
+		m.notifications, notify = m.notifications.observeShell(*ev.Shell, m.defaultConfig.Notifications, m.focused, m.getenv)
+	}
 	m.deltaReloadRev = m.nextRevision()
-	return m, m.loadThreadRevisionCmd(m.activeThreadID, m.deltaReloadRev)
+	return m, tea.Batch(notify, m.loadThreadRevisionCmd(m.activeThreadID, m.deltaReloadRev))
 }
 
 func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
@@ -697,14 +728,19 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
 			}
-			if ev.Shell != nil {
-				m.upsertThread(*ev.Shell, true)
+			var shell domain.ThreadShell
+			switch {
+			case ev.Shell != nil:
+				shell = *ev.Shell
+			case ev.Projection != nil:
+				shell = domain.BuildThreadShell(*ev.Projection)
+			default:
 				return m, nil
 			}
-			if ev.Projection != nil {
-				m.upsertThread(domain.BuildThreadShell(*ev.Projection), true)
-			}
-			return m, nil
+			m.upsertThread(shell, true)
+			var notifyCmd tea.Cmd
+			m.notifications, notifyCmd = m.notifications.observeShell(shell, m.defaultConfig.Notifications, m.focused, m.getenv)
+			return m, notifyCmd
 		}
 		if ev.Projection != nil {
 			if ev.DurableSequence > m.lastEventSeq {
@@ -723,13 +759,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		}
 		if len(ev.DomainEvents) > 0 {
 			if m.activeProj == nil || m.activeProj.Thread.ID != threadID || m.activeRevision < m.deltaReloadRev {
-				if ev.DurableSequence > m.lastEventSeq {
-					m.lastEventSeq = ev.DurableSequence
-				}
-				if ev.Shell != nil {
-					m.upsertThread(*ev.Shell, true)
-				}
-				return m.reloadForDeltas()
+				return m.reloadForDeltas(ev, true)
 			}
 			if ev.DurableSequence > 0 {
 				if m.lastEventSeq > 0 && ev.DurableSequence <= m.lastEventSeq {
@@ -740,23 +770,13 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 				}
 				firstSeq := ev.DurableSequence - int64(len(ev.DomainEvents)) + 1
 				if m.lastEventSeq > 0 && firstSeq != m.lastEventSeq+1 {
-					m.lastEventSeq = ev.DurableSequence
-					if ev.Shell != nil {
-						m.upsertThread(*ev.Shell, false)
-					}
-					return m.reloadForDeltas()
+					return m.reloadForDeltas(ev, false)
 				}
 			}
 			current := *m.activeProj
 			for _, de := range ev.DomainEvents {
 				if err := orchestrator.ApplyEvent(&current, de); err != nil {
-					if ev.DurableSequence > m.lastEventSeq {
-						m.lastEventSeq = ev.DurableSequence
-					}
-					if ev.Shell != nil {
-						m.upsertThread(*ev.Shell, false)
-					}
-					return m.reloadForDeltas()
+					return m.reloadForDeltas(ev, false)
 				}
 			}
 			if ev.DurableSequence > m.lastEventSeq {
@@ -764,15 +784,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			}
 			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), false)
 		}
-		if ev.DurableSequence > m.lastEventSeq {
-			m.lastEventSeq = ev.DurableSequence
-		}
-		if ev.Shell != nil {
-			m.upsertThread(*ev.Shell, true)
-		}
-		if threadID != "" {
-			return m.reloadForDeltas()
-		}
+		return m.reloadForDeltas(ev, true)
 	case EventThreadDeleted:
 		if ev.DurableSequence > m.lastEventSeq {
 			m.lastEventSeq = ev.DurableSequence
@@ -787,7 +799,9 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		}
 		if ev.Shell != nil {
 			m.upsertThread(*ev.Shell, true)
-			return m, nil
+			var notifyCmd tea.Cmd
+			m.notifications, notifyCmd = m.notifications.observeShell(*ev.Shell, m.defaultConfig.Notifications, m.focused, m.getenv)
+			return m, notifyCmd
 		}
 		return m, m.loadSnapshotCmd()
 	case EventWorkflowUpdated:
