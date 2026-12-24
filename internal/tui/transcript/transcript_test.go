@@ -370,3 +370,192 @@ func TestJumpToMatchingMessageByID(t *testing.T) {
 	assertShows(t, plain(end), []string{"answer 19"}, []string{"answer 04"})
 	assertShows(t, plain(end.Jump("4")), []string{"answer 04"}, []string{"answer 19"})
 }
+
+func sourceOf(p domain.ThreadProjection) transcript.Source {
+	return transcript.Source{
+		Projection:   p,
+		Root:         "/repo",
+		ProviderName: func(id domain.ProviderInstanceID) string { return string(id) },
+		ModelName:    func(_ domain.ProviderInstanceID, slug string) string { return "Model " + slug },
+	}
+}
+
+func TestIncrementalSyncMatchesFullBuildAcrossTransitions(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	end := start.Add(3 * time.Second)
+	r1 := domain.RunID("run_1")
+	r2 := domain.RunID("run_2")
+	att1 := domain.RunAttemptID("att_1")
+	att2 := domain.RunAttemptID("att_2")
+	msg1 := domain.MessageID("msg_1")
+	files := domain.CheckpointFileTotals{Count: 1, Additions: 4, Deletions: 2}
+
+	const width, height = 80, 40
+	inc := transcript.New(ui.Dark()).SetSize(width, height)
+
+	assertStep := func(name string, p domain.ThreadProjection) {
+		t.Helper()
+		src := sourceOf(p)
+		inc = inc.Sync(src)
+		fresh := transcript.New(ui.Dark()).SetSize(width, height).Show(p.Thread.ID, transcript.Build(src))
+		if got, want := inc.View(0), fresh.View(0); got != want {
+			t.Fatalf("%s: incremental View(0) differs from full Build+Show\ngot:\n%s\nwant:\n%s", name, ansi.Strip(got), ansi.Strip(want))
+		}
+	}
+
+	p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thr_eq", Title: "Initial"}}
+	assertStep("empty", p)
+
+	p.Thread.Title = "Renamed"
+	assertStep("metadata-only on empty", p)
+
+	p.Runs = []domain.Run{{ID: r1, Ordinal: 1, Status: domain.RunStatusRunning, StartedAt: &start, ActiveAttemptID: &att1, ProviderInstanceID: "prov_a", ModelSelection: domain.ModelSelection{Model: "m1"}}}
+	p.Attempts = []domain.RunAttempt{{ID: att1, RunID: r1, StartedModes: &domain.StartedModes{InteractionMode: domain.InteractionModeDefault}}}
+	p.TurnItems = []domain.TurnItem{
+		{ID: "u1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Investigate", Status: domain.TurnItemStatusCompleted},
+		{ID: "a1", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: "", Status: domain.TurnItemStatusRunning, Streaming: true},
+	}
+	assertStep("streaming empty reply", p)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[1].Text = "Checking"
+	assertStep("streaming first token", p)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[1].Text = "Checking **details** now"
+	assertStep("streaming growing reply", p)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[1].Text = "   "
+	assertStep("streaming whitespace clears tail", p)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[1].Text = "Checking **details** again"
+	assertStep("streaming text reappears", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "th1", RunID: &r1, Type: domain.TurnItemReasoning, Text: "Thinking briefly", Status: domain.TurnItemStatusRunning},
+	)
+	assertStep("append compact thought", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "w1", RunID: &r1, Type: domain.TurnItemWebSearch, Pattern: "xocode", Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("append compact tool after compact thought", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "fr1", RunID: &r1, Type: domain.TurnItemFileRead, FileName: "/repo/a.go", Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("single file read", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "fs1", RunID: &r1, Type: domain.TurnItemFileSearch, ToolName: "Grep", Pattern: "Sync", Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("explored group merge", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "td1", RunID: &r1, Type: domain.TurnItemTodoList, Steps: []domain.PlanStep{{ID: "1", Text: "Step one", Status: "running"}}, Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("first todo list", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "td2", RunID: &r1, Type: domain.TurnItemTodoList, Steps: []domain.PlanStep{{ID: "1", Text: "Step one", Status: "completed"}, {ID: "2", Text: "Step two", Status: "running"}}, Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("todo list supersedes earlier todo list", p)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "prov_a", RunID: &r1, Type: domain.TurnItemAssistantMessage, MessageID: &msg1, Text: "Part A", Status: domain.TurnItemStatusCompleted},
+		domain.TurnItem{ID: domain.AssistantMessageItemID(msg1), RunID: &r1, Type: domain.TurnItemAssistantMessage, MessageID: &msg1, Text: "Part A", Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("mirrored assistant dedup", p)
+
+	p.Runs = slices.Clone(p.Runs)
+	p.Runs[0].Status = domain.RunStatusCompleted
+	p.Runs[0].CompletedAt = &end
+	p.Checkpoints = []domain.Checkpoint{{ID: "chk_1", RunID: &r1, Status: domain.CheckpointStatusReady, FilesTotal: &files}}
+	assertStep("run completed with checkpoint", p)
+
+	_, action := inc.Click(rowOf(t, inc, "1 file +4 -2"))
+	if diff, ok := action.(transcript.OpenDiff); !ok || diff.Checkpoint != "chk_1" {
+		t.Fatalf("expected OpenDiff for chk_1 after sync, got %#v", action)
+	}
+
+	p.Runs = append(slices.Clone(p.Runs), domain.Run{ID: r2, Ordinal: 2, Status: domain.RunStatusRunning, StartedAt: &start, ActiveAttemptID: &att2, ProviderInstanceID: "prov_b", ModelSelection: domain.ModelSelection{Model: "m2"}})
+	p.Attempts = append(slices.Clone(p.Attempts), domain.RunAttempt{ID: att2, RunID: r2})
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "u2", RunID: &r2, Type: domain.TurnItemUserMessage, Text: "Continue", Status: domain.TurnItemStatusCompleted},
+		domain.TurnItem{ID: "a2", RunID: &r2, Type: domain.TurnItemAssistantMessage, Text: "Second reply", Status: domain.TurnItemStatusRunning, Streaming: true},
+	)
+	assertStep("new run with switch notice", p)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[len(p.TurnItems)-1].Text = "Second reply updated"
+	assertStep("streaming delta on second run", p)
+
+	mutated := p
+	mutated.TurnItems = slices.Clone(p.TurnItems)
+	inc = inc.Sync(sourceOf(mutated))
+	mutated.TurnItems[0].Text = "Mutated caller slice"
+	assertStep("caller slice mutation detected", mutated)
+
+	inc = inc.ToggleAll()
+	mutated.TurnItems = slices.Clone(mutated.TurnItems)
+	mutated.TurnItems[len(mutated.TurnItems)-1].Text = "Second reply after toggle"
+	inc = inc.Sync(sourceOf(mutated))
+	freshToggled := transcript.New(ui.Dark()).SetSize(width, height).Show(mutated.Thread.ID, transcript.Build(sourceOf(mutated))).ToggleAll()
+	if got, want := inc.View(0), freshToggled.View(0); got != want {
+		t.Fatalf("toggled view mismatch after tail sync\ngot:\n%s\nwant:\n%s", ansi.Strip(got), ansi.Strip(want))
+	}
+}
+
+func TestIncrementalSyncAllocationsAreIndependentOfHistorySize(t *testing.T) {
+	makeProjection := func(runCount int) domain.ThreadProjection {
+		p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thr_perf"}}
+		output := strings.Repeat("ok internal/pkg\n", 20)
+		for i := range runCount {
+			id := domain.RunID(fmt.Sprintf("run-%d", i))
+			att := domain.RunAttemptID(fmt.Sprintf("att-%d", i))
+			p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 1, ActiveAttemptID: &att, Status: domain.RunStatusCompleted})
+			p.Attempts = append(p.Attempts, domain.RunAttempt{ID: att, RunID: id})
+			p.TurnItems = append(p.TurnItems,
+				domain.TurnItem{ID: domain.TurnItemID("u-" + id), RunID: &id, Type: domain.TurnItemUserMessage, Text: "check"},
+				domain.TurnItem{ID: domain.TurnItemID("c-" + id), RunID: &id, Type: domain.TurnItemCommandExecution, Command: "go test", Output: output},
+				domain.TurnItem{ID: domain.TurnItemID("a-" + id), RunID: &id, Type: domain.TurnItemAssistantMessage, Text: "done"},
+			)
+		}
+		return p
+	}
+
+	measureDeltaAllocs := func(runCount int) float64 {
+		base := makeProjection(runCount)
+		withReply := func(text string) transcript.Source {
+			next := base
+			next.TurnItems = append(slices.Clip(base.TurnItems), domain.TurnItem{
+				ID:        "live",
+				Type:      domain.TurnItemAssistantMessage,
+				Text:      text,
+				Streaming: true,
+			})
+			return sourceOf(next)
+		}
+		s0, s1 := withReply("Streaming token one"), withReply("Streaming token two")
+		m := transcript.New(ui.Dark()).SetSize(100, 30).Sync(sourceOf(base)).Sync(s0)
+		i := 0
+		return testing.AllocsPerRun(20, func() {
+			if i%2 == 0 {
+				m = m.Sync(s1)
+			} else {
+				m = m.Sync(s0)
+			}
+			i++
+		})
+	}
+
+	small := measureDeltaAllocs(20)
+	large := measureDeltaAllocs(200)
+	if large > small+20 {
+		t.Fatalf("expected O(1) allocations for tail sync regardless of history size: 20 runs = %.1f allocs, 200 runs = %.1f allocs", small, large)
+	}
+}

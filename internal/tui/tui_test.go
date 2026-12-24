@@ -5829,3 +5829,62 @@ func hasThreadLoadedCmd(cmd tea.Cmd) bool {
 	}
 	return false
 }
+
+func TestLargeThreadStreamingAndMetadataUpdatesHoldScrollPosition(t *testing.T) {
+	t.Parallel()
+	p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thr_large", Title: "Long session"}}
+	output := strings.Repeat("ok   internal/example\n", 10)
+	for i := range 120 {
+		id := domain.RunID(fmt.Sprintf("run-%d", i))
+		att := domain.RunAttemptID(fmt.Sprintf("att-%d", i))
+		p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 1, ActiveAttemptID: &att, Status: domain.RunStatusCompleted})
+		p.Attempts = append(p.Attempts, domain.RunAttempt{ID: att, RunID: id})
+		p.TurnItems = append(p.TurnItems,
+			domain.TurnItem{ID: domain.TurnItemID("prompt-" + id), RunID: &id, Type: domain.TurnItemUserMessage, Text: fmt.Sprintf("Prompt %03d", i)},
+			domain.TurnItem{ID: domain.TurnItemID("cmd-" + id), RunID: &id, Type: domain.TurnItemCommandExecution, Command: "go test ./...", Output: output},
+			domain.TurnItem{ID: domain.TurnItemID("reply-" + id), RunID: &id, Type: domain.TurnItemAssistantMessage, Text: fmt.Sprintf("Reply %03d", i)},
+		)
+	}
+	m := NewModel(nil, WithInitialThread(p.Thread.ID))
+	defer m.Close()
+	m.handleResize(100, 30)
+	m, _ = m.applyThreadProjection(p, 1)
+
+	withStreaming := func(text string) *domain.ThreadProjection {
+		next := p
+		next.TurnItems = append(slices.Clip(p.TurnItems), domain.TurnItem{
+			ID:        "live",
+			Type:      domain.TurnItemAssistantMessage,
+			Text:      text,
+			Streaming: true,
+		})
+		return &next
+	}
+
+	next, _ := m.Update(backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, Projection: withStreaming("Token alpha")}})
+	m = next.(Model)
+	assertScreen(t, m, []string{"Token alpha"}, []string{"Jump to latest"})
+
+	m = sendKey(t, m, press(tea.KeyPgUp))
+	scrolled := m.timeline.View(0)
+	if !strings.Contains(scrolled, "Jump to latest") {
+		t.Fatalf("expected Jump to latest after scrolling up:\n%s", scrolled)
+	}
+
+	meta := p.Thread
+	meta.Title = "Long session renamed"
+	next, _ = m.Update(backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, Metadata: &meta}})
+	m = next.(Model)
+	if got := m.timeline.View(0); got != scrolled {
+		t.Fatalf("metadata-only update shifted scrolled transcript view")
+	}
+
+	next, _ = m.Update(backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, Projection: withStreaming("Token beta")}})
+	m = next.(Model)
+	if got := m.timeline.View(0); got != scrolled {
+		t.Fatalf("streaming update shifted scrolled-up transcript view")
+	}
+
+	m.timeline = m.timeline.Bottom()
+	assertScreen(t, m, []string{"Token beta"}, []string{"Jump to latest"})
+}

@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"slices"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -110,3 +111,49 @@ func (Subagent) block() {}
 func (TurnEnd) block()  {}
 func (Failure) block()  {}
 func (Notice) block()   {}
+
+func blocksEqual(a, b Block) bool {
+	switch x := a.(type) {
+	case User:
+		y, ok := b.(User)
+		return ok && x.Text == y.Text && x.Tag == y.Tag && x.Mode == y.Mode && x.Turn == y.Turn && slices.Equal(x.Attachments, y.Attachments)
+	case Reply:
+		y, ok := b.(Reply)
+		return ok && x == y
+	case Thought:
+		y, ok := b.(Thought)
+		return ok && x == y
+	case Tool:
+		y, ok := b.(Tool)
+		return ok && x == y
+	case Explored:
+		y, ok := b.(Explored)
+		return ok && slices.Equal(x.Calls, y.Calls)
+	case Edit:
+		y, ok := b.(Edit)
+		return ok && x.Verb == y.Verb && x.Patch == y.Patch && x.Problem == y.Problem && x.State == y.State && slices.Equal(x.Paths, y.Paths) && slices.Equal(x.Edits, y.Edits)
+	case Shell:
+		y, ok := b.(Shell)
+		return ok && x == y
+	case Todos:
+		y, ok := b.(Todos)
+		return ok && slices.Equal(x.Steps, y.Steps)
+	case Plan:
+		y, ok := b.(Plan)
+		return ok && x == y
+	case Subagent:
+		y, ok := b.(Subagent)
+		return ok && x == y
+	case TurnEnd:
+		y, ok := b.(TurnEnd)
+		return ok && x == y
+	case Failure:
+		y, ok := b.(Failure)
+		return ok && x == y
+	case Notice:
+		y, ok := b.(Notice)
+		return ok && x == y
+	default:
+		return a == nil && b == nil
+	}
+}

@@ -2,7 +2,6 @@ package transcript
 
 import (
 	"maps"
-	"reflect"
 	"sort"
 	"strings"
 
@@ -49,6 +48,7 @@ type Model struct {
 	rows     int
 	offset   int
 	width    int
+	sync     syncState
 }
 
 func New(palette ui.Palette) Model {
@@ -84,7 +84,103 @@ func (m Model) Show(thread domain.ThreadID, entries []Entry) Model {
 		m.cache, m.toggled = nil, nil
 	}
 	m.thread, m.entries = thread, entries
+	m.sync = syncState{}
 	return m.layout(stick)
+}
+
+func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry) (Model, bool) {
+	if thread == "" || thread != m.thread || m.cache == nil || len(m.spans) != len(m.entries) {
+		return m, false
+	}
+	if len(m.entries) == 1 && m.entries[0].Key == "empty" {
+		return m, false
+	}
+	if replaceLast && len(m.entries) == 0 {
+		return m, false
+	}
+	if replaceLast && entry == nil {
+		if len(m.entries) <= 1 {
+			return m, false
+		}
+		stick := m.atBottom()
+		last := len(m.entries) - 1
+		oldKey := m.entries[last].Key
+		if idx, ok := m.cache[oldKey]; ok && idx == last {
+			delete(m.cache, oldKey)
+		}
+		m.entries = m.entries[:last]
+		m.spans = m.spans[:last]
+		m.rows = m.spans[last-1].end
+		if stick {
+			return m.Bottom(), true
+		}
+		return m.scrollTo(m.offset), true
+	}
+	if !replaceLast && entry == nil {
+		return m, true
+	}
+	if !replaceLast {
+		if _, exists := m.cache[entry.Key]; exists {
+			return m, false
+		}
+		stick := m.atBottom()
+		open := m.open(entry.Key)
+		drawn := m.renderer.draw(entry.Block, m.width, open)
+		idx := len(m.entries)
+		start := 0
+		if idx > 0 {
+			before := m.spans[idx-1]
+			start = before.end
+			if !(compact(before.entry.Block, before.drawing.lines) && compact(entry.Block, drawn.lines)) {
+				start++
+			}
+		}
+		m.entries = append(m.entries, *entry)
+		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, drawing: drawn})
+		m.cache[entry.Key] = idx
+		m.rows = m.spans[idx].end
+		if stick {
+			return m.Bottom(), true
+		}
+		return m.scrollTo(m.offset), true
+	}
+
+	last := len(m.entries) - 1
+	prev := m.spans[last]
+	if entry.Key != prev.entry.Key {
+		if _, exists := m.cache[entry.Key]; exists {
+			return m, false
+		}
+	}
+	open := m.open(entry.Key)
+	if prev.entry.Key == entry.Key && prev.open == open && blocksEqual(prev.entry.Block, entry.Block) {
+		m.entries[last].MessageID = entry.MessageID
+		m.spans[last].entry.MessageID = entry.MessageID
+		return m, true
+	}
+	stick := m.atBottom()
+	drawn := m.renderer.draw(entry.Block, m.width, open)
+	start := 0
+	if last > 0 {
+		before := m.spans[last-1]
+		start = before.end
+		if !(compact(before.entry.Block, before.drawing.lines) && compact(entry.Block, drawn.lines)) {
+			start++
+		}
+	}
+	if prev.entry.Key != entry.Key {
+		if idx, ok := m.cache[prev.entry.Key]; ok && idx == last {
+			delete(m.cache, prev.entry.Key)
+		}
+		m.cache[entry.Key] = last
+	}
+	m.entries[last] = *entry
+	m.spans[last] = span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, drawing: drawn}
+	m.rows = m.spans[last].end
+	if stick {
+		return m.Bottom(), true
+	}
+	return m.scrollTo(m.offset), true
 }
 
 func (m Model) Clear() Model { return m.Show("", nil) }
@@ -118,7 +214,7 @@ func (m Model) layout(stick bool) Model {
 	for i, entry := range m.entries {
 		open := m.open(entry.Key)
 		var drawn drawing
-		if prev, ok := m.cache[entry.Key]; ok && m.spans[prev].open == open && reflect.DeepEqual(m.spans[prev].entry.Block, entry.Block) {
+		if prev, ok := m.cache[entry.Key]; ok && m.spans[prev].open == open && blocksEqual(m.spans[prev].entry.Block, entry.Block) {
 			drawn = m.spans[prev].drawing
 		} else {
 			drawn = m.renderer.draw(entry.Block, m.width, open)
