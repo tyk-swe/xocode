@@ -34,6 +34,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.Suggest, a.Suggest)
 	handle(mux, rpc.Search, a.Search)
 	handle(mux, rpc.ChangeInbox, a.ChangeInbox)
+	handle(mux, rpc.UsageLimits, a.UsageLimits)
+	handle(mux, rpc.UsageReport, a.UsageReport)
 	handle(mux, rpc.ConfigForEdit, func(ctx context.Context, _ rpc.Empty) (rpc.ConfigEditSnapshot, error) {
 		cfg, hash, err := a.StoredConfigForEdit()
 		if err != nil {

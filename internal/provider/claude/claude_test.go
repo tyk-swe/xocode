@@ -3228,3 +3228,85 @@ func TestSessionApprovalSynthesizesRuleWithoutSuggestionsAndExcludesPlanMode(t *
 		t.Fatalf("expected nil persistent rule without suggestions, got %s", string(got))
 	}
 }
+
+func TestClaudeRateLimitEventEmitsProactiveTelemetryWithoutFalseFailures(t *testing.T) {
+	t.Parallel()
+	adapter := NewAdapter(Config{InstanceID: "claude-test", FlushInterval: 5 * time.Millisecond})
+	sessHandle, err := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+		ThreadID: domain.NewThreadID(),
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	sess := sessHandle.(*Session)
+	defer sess.Close(context.Background())
+
+	turn := &activeTurnState{
+		providerTurnID: domain.NewProviderTurnID(),
+		turnStartedCh:  make(chan struct{}),
+		streamBlocks:   make(map[int]*activeStreamBlock),
+		openTools:      make(map[string]*activeToolState),
+	}
+	sess.mu.Lock()
+	sess.activeTurn = turn
+	sess.mu.Unlock()
+
+	resetEpoch := float64(time.Date(2026, 12, 24, 16, 0, 0, 0, time.UTC).Unix())
+	util5h := 0.42
+	sess.handleRateLimitEvent(&RateLimitEventMessage{
+		Type: "rate_limit_event",
+		RateLimitInfo: RateLimitInfo{
+			Status:        "allowed",
+			RateLimitType: "five_hour",
+			Utilization:   &util5h,
+			ResetsAt:      &resetEpoch,
+		},
+	})
+
+	sess.mu.Lock()
+	if turn.usageLimited {
+		sess.mu.Unlock()
+		t.Fatal("non-rejected rate_limit_event must not mark active turn as usageLimited")
+	}
+	sess.mu.Unlock()
+
+	select {
+	case ev := <-sess.Events():
+		if ev.Type != provider.EventRateLimitsUpdated || ev.RateLimitSnapshot == nil {
+			t.Fatalf("expected EventRateLimitsUpdated, got %+v", ev)
+		}
+		if len(ev.RateLimitSnapshot.Windows) != 1 || ev.RateLimitSnapshot.Windows[0].Name != "five_hour" || ev.RateLimitSnapshot.Windows[0].UsedPercent != 42 {
+			t.Fatalf("unexpected proactive quota window: %+v", ev.RateLimitSnapshot.Windows)
+		}
+	default:
+		t.Fatal("expected EventRateLimitsUpdated to be emitted for allowed status")
+	}
+
+	util7d := 1.0
+	sess.handleRateLimitEvent(&RateLimitEventMessage{
+		Type: "rate_limit_event",
+		RateLimitInfo: RateLimitInfo{
+			Status:        "rejected",
+			RateLimitType: "seven_day",
+			Utilization:   &util7d,
+			ResetsAt:      &resetEpoch,
+		},
+	})
+
+	sess.mu.Lock()
+	limited := turn.usageLimited
+	resetAt := turn.rateLimitResetAt
+	sess.mu.Unlock()
+	if !limited || resetAt == nil || resetAt.Unix() != int64(resetEpoch) {
+		t.Fatalf("rejected rate_limit_event must preserve usageLimited=true and rateLimitResetAt, got limited=%v resetAt=%v", limited, resetAt)
+	}
+
+	select {
+	case ev := <-sess.Events():
+		if ev.Type != provider.EventRateLimitsUpdated || ev.RateLimitSnapshot == nil || len(ev.RateLimitSnapshot.Windows) != 2 {
+			t.Fatalf("expected merged 2-window snapshot on second rate_limit_event, got %+v", ev)
+		}
+	default:
+		t.Fatal("expected EventRateLimitsUpdated for rejected status")
+	}
+}

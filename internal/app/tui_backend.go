@@ -17,6 +17,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -411,4 +412,12 @@ func (b *TUIBackend) SignalWorkflow(ctx context.Context, wait workflow.OpenWait,
 
 func (b *TUIBackend) WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, reason string) (domain.WorkflowRun, error) {
 	return b.app.WithdrawWorkflowAsk(ctx, wait, reason)
+}
+
+func (b *TUIBackend) UsageLimits(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error) {
+	return b.app.UsageLimits(ctx, providerInstanceID)
+}
+
+func (b *TUIBackend) UsageReport(ctx context.Context, query usage.Query) (usage.Report, error) {
+	return b.app.UsageReport(ctx, query)
 }

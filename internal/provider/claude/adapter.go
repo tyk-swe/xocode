@@ -418,27 +418,28 @@ type Session struct {
 	runtimePolicy   provider.RuntimePolicy
 	nativeSessID    string
 
-	mu             sync.Mutex
-	providerSess   domain.ProviderSession
-	providerThread *domain.ProviderThread
-	client         *Client
-	clientCancel   context.CancelFunc
-	activeTurn     *activeTurnState
-	turnsByID      map[domain.ProviderTurnID]*activeTurnState
-	requests       *provider.RuntimeRequests
-	tasks          map[string]*nativeTask
-	lastInput      provider.StartTurnInput
-	reportsCommand bool
-	initialized    bool
-	idleInit       bool
-	wake           []*Frame
-	reportTimer    *time.Timer
-	shells         []string
-	noticedShells  map[string]struct{}
-	attached       map[string]struct{}
-	tools          *provider.ToolServer
-	toolConfig     string
-	closed         bool
+	mu               sync.Mutex
+	providerSess     domain.ProviderSession
+	providerThread   *domain.ProviderThread
+	client           *Client
+	clientCancel     context.CancelFunc
+	activeTurn       *activeTurnState
+	turnsByID        map[domain.ProviderTurnID]*activeTurnState
+	requests         *provider.RuntimeRequests
+	tasks            map[string]*nativeTask
+	lastInput        provider.StartTurnInput
+	reportsCommand   bool
+	initialized      bool
+	idleInit         bool
+	wake             []*Frame
+	reportTimer      *time.Timer
+	shells           []string
+	noticedShells    map[string]struct{}
+	attached         map[string]struct{}
+	rateLimitWindows map[string]domain.QuotaWindow
+	tools            *provider.ToolServer
+	toolConfig       string
+	closed           bool
 
 	coalescer    *provider.TextDeltaCoalescer
 	emitter      *provider.EventEmitter
@@ -1256,17 +1257,90 @@ func (s *Session) handleUserMessage(msg *UserMessage) {
 }
 
 func (s *Session) handleRateLimitEvent(ev *RateLimitEventMessage) {
-	if ev.RateLimitInfo.Status != "rejected" {
+	if ev == nil {
 		return
 	}
+	info := ev.RateLimitInfo
+	resetAt := ResetTimeFromEpochSeconds(info.ResetsAt)
+	now := time.Now().UTC()
+
 	s.mu.Lock()
-	if s.activeTurn != nil {
+	if info.Status == "rejected" && s.activeTurn != nil {
 		s.activeTurn.usageLimited = true
-		if rt := ResetTimeFromEpochSeconds(ev.RateLimitInfo.ResetsAt); rt != nil {
-			s.activeTurn.rateLimitResetAt = rt
+		if resetAt != nil {
+			s.activeTurn.rateLimitResetAt = resetAt
 		}
 	}
+	if w, ok := claudeQuotaWindow(info, resetAt); ok {
+		if s.rateLimitWindows == nil {
+			s.rateLimitWindows = make(map[string]domain.QuotaWindow)
+		}
+		s.rateLimitWindows[w.Name] = w
+	}
+	windows := make([]domain.QuotaWindow, 0, len(s.rateLimitWindows))
+	for _, w := range s.rateLimitWindows {
+		windows = append(windows, w)
+	}
+	slices.SortFunc(windows, func(a, b domain.QuotaWindow) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	threadID := s.threadID
 	s.mu.Unlock()
+
+	snap := domain.RateLimitSnapshot{
+		ProviderInstanceID: s.InstanceID(),
+		Driver:             domain.DriverClaude,
+		LimitID:            info.RateLimitType,
+		Status:             info.Status,
+		OverageStatus:      info.OverageStatus,
+		Windows:            windows,
+		UpdatedAt:          now,
+	}
+	s.emit(provider.ProviderEvent{
+		Type:              provider.EventRateLimitsUpdated,
+		Driver:            domain.DriverClaude,
+		ProviderSessionID: s.sessionID,
+		ThreadID:          threadID,
+		Timestamp:         now,
+		RateLimitSnapshot: &snap,
+	})
+}
+
+func claudeQuotaWindow(info RateLimitInfo, resetAt *time.Time) (domain.QuotaWindow, bool) {
+	if info.Utilization == nil && resetAt == nil && strings.TrimSpace(info.RateLimitType) == "" {
+		return domain.QuotaWindow{}, false
+	}
+	name := cmp.Or(strings.TrimSpace(info.RateLimitType), "primary")
+	var usedPct float64
+	if info.Utilization != nil {
+		u := *info.Utilization
+		if u <= 1.0 {
+			usedPct = max(0.0, u*100.0)
+		} else {
+			usedPct = max(0.0, u)
+		}
+	} else if info.Status == "rejected" {
+		usedPct = 100.0
+	}
+	return domain.QuotaWindow{
+		Name:               name,
+		UsedPercent:        usedPct,
+		WindowDurationMins: claudeWindowDurationMins(name),
+		ResetsAt:           resetAt,
+	}, true
+}
+
+func claudeWindowDurationMins(rateLimitType string) *int {
+	switch strings.ToLower(strings.TrimSpace(rateLimitType)) {
+	case "five_hour", "5h":
+		v := 5 * 60
+		return &v
+	case "seven_day", "seven_day_opus", "seven_day_sonnet", "7d":
+		v := 7 * 24 * 60
+		return &v
+	default:
+		return nil
+	}
 }
 
 func (s *Session) handleResultMessage(res *ResultMessage) {

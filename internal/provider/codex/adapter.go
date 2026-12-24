@@ -1650,7 +1650,57 @@ func (s *Session) onRateLimitsUpdated(params json.RawMessage) {
 	}
 	s.mu.Lock()
 	s.rateLimitSnap = MergeRateLimits(s.rateLimitSnap, n.RateLimits)
+	merged := *s.rateLimitSnap
+	threadID := s.threadID
 	s.mu.Unlock()
+
+	now := time.Now().UTC()
+	snap := domainRateLimitSnapshotFromCodex(s.InstanceID(), merged, now)
+	s.emit(provider.ProviderEvent{
+		Type:              provider.EventRateLimitsUpdated,
+		Driver:            domain.DriverCodex,
+		ProviderSessionID: s.sessionID,
+		ThreadID:          threadID,
+		Timestamp:         now,
+		RateLimitSnapshot: &snap,
+	})
+}
+
+func domainRateLimitSnapshotFromCodex(instanceID domain.ProviderInstanceID, snap RateLimitSnapshot, now time.Time) domain.RateLimitSnapshot {
+	out := domain.RateLimitSnapshot{
+		ProviderInstanceID: instanceID,
+		Driver:             domain.DriverCodex,
+		LimitID:            snap.LimitID,
+		PlanType:           snap.PlanType,
+		Status:             snap.RateLimitReachedType,
+		UpdatedAt:          now,
+	}
+	if w := codexQuotaWindow("primary", snap.Primary); w != nil {
+		out.Windows = append(out.Windows, *w)
+	}
+	if w := codexQuotaWindow("secondary", snap.Secondary); w != nil {
+		out.Windows = append(out.Windows, *w)
+	}
+	return out
+}
+
+func codexQuotaWindow(name string, w *RateLimitWindow) *domain.QuotaWindow {
+	if w == nil {
+		return nil
+	}
+	qw := domain.QuotaWindow{
+		Name:        name,
+		UsedPercent: max(0.0, w.UsedPercent),
+	}
+	if w.WindowDurationMins != nil && *w.WindowDurationMins > 0 {
+		mins := int(*w.WindowDurationMins)
+		qw.WindowDurationMins = &mins
+	}
+	if w.ResetsAt != nil && *w.ResetsAt > 0 {
+		t := time.Unix(*w.ResetsAt, 0).UTC()
+		qw.ResetsAt = &t
+	}
+	return &qw
 }
 
 func (s *Session) onErrorNotification(params json.RawMessage) {

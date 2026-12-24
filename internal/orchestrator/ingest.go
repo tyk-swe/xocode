@@ -16,9 +16,27 @@ func (e *Runtime) IngestProviderEvent(ctx context.Context, ev provider.ProviderE
 }
 
 func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.ProviderEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
 	threadID := events[0].ThreadID
 	if threadID == "" {
-		return nil
+		var quotas []domain.RateLimitSnapshot
+		for _, ev := range events {
+			if ev.Type == provider.EventRateLimitsUpdated && ev.RateLimitSnapshot != nil && ev.RateLimitSnapshot.ProviderInstanceID != "" {
+				snap := *ev.RateLimitSnapshot
+				snap.Driver = cmp.Or(snap.Driver, ev.Driver)
+				if snap.UpdatedAt.IsZero() {
+					snap.UpdatedAt = cmp.Or(ev.Timestamp, e.now())
+				}
+				quotas = append(quotas, snap)
+			}
+		}
+		if len(quotas) == 0 {
+			return nil
+		}
+		_, err := e.sink.Commit(ctx, CommitInput{ProviderQuotas: quotas})
+		return err
 	}
 	defer e.lockThread(threadID)()
 
@@ -37,7 +55,7 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 			return err
 		}
 	}
-	if len(change.events) == 0 && len(change.effects) == 0 {
+	if len(change.events) == 0 && len(change.effects) == 0 && len(change.usageRecords) == 0 && len(change.providerQuotas) == 0 {
 		return nil
 	}
 	var input CommitInput
@@ -151,6 +169,9 @@ func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderE
 
 	case provider.EventTokenUsageUpdated:
 		return ingestTokenUsageUpdated(change, ev)
+
+	case provider.EventRateLimitsUpdated:
+		return ingestRateLimitsUpdated(change, ev)
 
 	case provider.EventTurnTerminal:
 		return e.ingestTurnTerminal(change, ev)
@@ -390,9 +411,11 @@ func ingestTokenUsageUpdated(change *threadChange, ev provider.ProviderEvent) er
 		return nil
 	}
 	u := *ev.TokenUsage
+	model := change.proj.Thread.ModelSelection.Model
 	if ev.ProviderTurnID != nil {
 		if turn := findByID(change.proj.ProviderTurns, *ev.ProviderTurnID, func(t domain.ProviderTurn) domain.ProviderTurnID { return t.ID }); turn != nil {
 			turn.TokenUsage = &u
+			model = cmp.Or(turn.Model, model)
 			if err := change.emit(domain.EventProviderTurnUpdated, *turn, ev.RunID, &turn.NodeID); err != nil {
 				return err
 			}
@@ -407,6 +430,49 @@ func ingestTokenUsageUpdated(change *threadChange, ev provider.ProviderEvent) er
 			}
 		}
 	}
+	recordID := change.id("usg")
+	if ev.ProviderTurnID != nil && *ev.ProviderTurnID != "" {
+		recordID = "turn_" + string(*ev.ProviderTurnID)
+	}
+	totalTokens := u.UsedTokens
+	if totalTokens <= 0 {
+		totalTokens = u.InputTokens + u.OutputTokens
+	}
+	recordedAt := cmp.Or(u.UpdatedAt, change.now).UTC()
+	change.usageRecords = append(change.usageRecords, domain.UsageRecord{
+		ID:                    recordID,
+		ProviderInstanceID:    change.proj.Thread.ProviderInstanceID,
+		Driver:                cmp.Or(ev.Driver, change.driver),
+		Model:                 model,
+		ProjectID:             change.proj.Thread.ProjectID,
+		ThreadID:              change.proj.Thread.ID,
+		RunID:                 ev.RunID,
+		ProviderTurnID:        ev.ProviderTurnID,
+		InputTokens:           u.InputTokens,
+		CachedInputTokens:     u.CachedInputTokens,
+		OutputTokens:          u.OutputTokens,
+		ReasoningOutputTokens: u.ReasoningOutputTokens,
+		TotalTokens:           totalTokens,
+		ReportedCostUSD:       u.TotalCostUSD,
+		RecordedAt:            recordedAt,
+	})
+	return nil
+}
+
+func ingestRateLimitsUpdated(change *threadChange, ev provider.ProviderEvent) error {
+	if ev.RateLimitSnapshot == nil {
+		return nil
+	}
+	snap := *ev.RateLimitSnapshot
+	snap.ProviderInstanceID = cmp.Or(snap.ProviderInstanceID, change.proj.Thread.ProviderInstanceID)
+	snap.Driver = cmp.Or(snap.Driver, ev.Driver, change.driver)
+	if snap.ProviderInstanceID == "" {
+		return nil
+	}
+	if snap.UpdatedAt.IsZero() {
+		snap.UpdatedAt = change.now
+	}
+	change.providerQuotas = append(change.providerQuotas, snap)
 	return nil
 }
 

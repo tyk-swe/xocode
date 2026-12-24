@@ -42,14 +42,16 @@ type CommandDecision struct {
 }
 
 type threadChange struct {
-	cmdID       domain.CommandID
-	driver      domain.ProviderDriverKind
-	cancelStart *domain.RunID
-	secret      *domain.RuntimeRequestRespondCommand
-	now         time.Time
-	proj        *domain.ThreadProjection
-	events      []domain.DomainEvent
-	effects     []domain.PendingOutboxEffect
+	cmdID          domain.CommandID
+	driver         domain.ProviderDriverKind
+	cancelStart    *domain.RunID
+	secret         *domain.RuntimeRequestRespondCommand
+	now            time.Time
+	proj           *domain.ThreadProjection
+	events         []domain.DomainEvent
+	effects        []domain.PendingOutboxEffect
+	usageRecords   []domain.UsageRecord
+	providerQuotas []domain.RateLimitSnapshot
 }
 
 func newThreadChange(proj domain.ThreadProjection, cmdID domain.CommandID, now time.Time) *threadChange {
