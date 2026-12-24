@@ -53,22 +53,30 @@ func (s *rootState) watchActivity(
 ) (stop func()) {
 	invocation := s.invocation()
 	watchCtx, cancel := context.WithCancel(ctx)
-	var liveCh <-chan client.Event
-	var unsubscribe func()
-	if showProgress {
-		liveCh, unsubscribe, _ = a.Subscribe(watchCtx)
-	}
+	liveCh, unsubscribe, subErr := a.Subscribe(watchCtx)
 	seenProgress := make(map[domain.TurnItemID]domain.TurnItemStatus, len(initialSeen))
 	for id, status := range initialSeen {
 		seenProgress[id] = status
 	}
 	var watching sync.WaitGroup
 	watching.Go(func() {
-		ticker := time.NewTicker(requestPollInterval)
-		defer ticker.Stop()
 		if unsubscribe != nil {
 			defer unsubscribe()
 		}
+		var fallbackTicker *time.Ticker
+		var fallbackCh <-chan time.Time
+		startFallback := func() {
+			if fallbackTicker != nil {
+				return
+			}
+			fallbackTicker = time.NewTicker(requestPollInterval)
+			fallbackCh = fallbackTicker.C
+		}
+		defer func() {
+			if fallbackTicker != nil {
+				fallbackTicker.Stop()
+			}
+		}()
 		announced := map[domain.RuntimeRequestID]bool{}
 		isProgressThread := func(threadID domain.ThreadID, lineage domain.ThreadLineage) bool {
 			if threadID == progressThread {
@@ -124,24 +132,79 @@ func (s *rootState) watchActivity(
 				}
 			}
 		}
-		pollOnce := func() {
-			for _, request := range pendingRequests(watchCtx, a, relevant) {
+		announcePending := func(requests []domain.RuntimeRequest) bool {
+			for _, request := range requests {
+				if request.Status != domain.RuntimeRequestPending {
+					continue
+				}
 				if onInput != nil && !request.AnswerByMessage() {
 					onInput(&InputRequiredError{Request: request})
-					return
+					return true
 				}
 				if !announced[request.ID] {
 					announced[request.ID] = true
 					fmt.Fprint(out, describeRequest(invocation, request))
 				}
 			}
+			return false
+		}
+		reconcileOnce := func() bool {
+			if announcePending(pendingRequests(watchCtx, a, relevant)) {
+				return true
+			}
 			if showProgress && progressThread != "" {
 				if proj, ok, err := a.GetThread(watchCtx, progressThread); err == nil && ok {
 					emitProjectionProgress(proj)
 				}
 			}
+			return false
 		}
-		pollOnce()
+		handleThreadUpdated := func(ev client.Event) bool {
+			if ev.Projection != nil {
+				var shell domain.ThreadShell
+				if ev.Shell != nil {
+					shell = *ev.Shell
+				} else {
+					shell = domain.BuildThreadShell(*ev.Projection)
+				}
+				if relevant(shell) && announcePending(ev.Projection.RuntimeRequests) {
+					return true
+				}
+				emitProjectionProgress(*ev.Projection)
+				return false
+			}
+			emitDomainEventProgress(ev)
+			if ev.Shell == nil || ev.Shell.PendingRuntimeRequest == nil || !relevant(*ev.Shell) {
+				return false
+			}
+			var updates domain.ThreadProjection
+			for _, event := range ev.DomainEvents {
+				if event.Type == domain.EventRuntimeRequestUpdated {
+					if err := orchestrator.ApplyEvent(&updates, event); err != nil {
+						return reconcileOnce()
+					}
+				}
+			}
+			if announcePending(updates.RuntimeRequests) {
+				return true
+			}
+			if announced[ev.Shell.PendingRuntimeRequest.ID] {
+				return false
+			}
+			if proj, ok, err := a.GetThread(watchCtx, ev.Shell.ID); err == nil && ok {
+				return announcePending(proj.RuntimeRequests)
+			}
+			return false
+		}
+		if subErr != nil {
+			if watchCtx.Err() != nil {
+				return
+			}
+			startFallback()
+			if reconcileOnce() {
+				return
+			}
+		}
 		for {
 			select {
 			case <-watchCtx.Done():
@@ -149,15 +212,29 @@ func (s *rootState) watchActivity(
 			case ev, ok := <-liveCh:
 				if !ok {
 					liveCh = nil
+					if watchCtx.Err() != nil {
+						return
+					}
+					startFallback()
+					if reconcileOnce() {
+						return
+					}
 					continue
 				}
-				if ev.Projection != nil {
-					emitProjectionProgress(*ev.Projection)
-				} else if len(ev.DomainEvents) > 0 {
-					emitDomainEventProgress(ev)
+				switch ev.Type {
+				case client.EventResync:
+					if reconcileOnce() {
+						return
+					}
+				case client.EventThreadUpdated:
+					if handleThreadUpdated(ev) {
+						return
+					}
 				}
-			case <-ticker.C:
-				pollOnce()
+			case <-fallbackCh:
+				if reconcileOnce() {
+					return
+				}
 			}
 		}
 	})
