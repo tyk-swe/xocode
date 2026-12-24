@@ -24,7 +24,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 		"Fork from a stable point, merge a fork’s findings back into its original parent, or read transfer status. For merge_back, targetThreadId checks the intended parent.")
 	addTool(b, "xo_thread_search", b.handleThreadSearch, !b.scope.IsSubagent, readOnlyAnnotations(),
 		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
-	addTool(b, "xo_submit_output", b.handleSubmitOutput, b.scope.ThreadID != "", readOnlyAnnotations(),
+	addThreadTool(b, "xo_submit_output", b.handleSubmitOutput, true, readOnlyAnnotations(),
 		"Return JSON text matching this turn's outputSchema. Correct a rejected value and retry. Once accepted, the result cannot be replaced.")
 }
 

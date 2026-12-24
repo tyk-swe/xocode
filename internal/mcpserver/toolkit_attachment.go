@@ -13,11 +13,11 @@ import (
 )
 
 func (b *toolkitBuilder) registerAttachmentTools() {
-	addTool(b, "xo_attachment_prepare_upload", b.handleAttachmentPrepareUpload, true, writeAnnotations(false),
+	addThreadTool(b, "xo_attachment_prepare_upload", b.handleAttachmentPrepareUpload, true, writeAnnotations(false),
 		"POST exact bytes to uploadUrl before expiresAt (Unix milliseconds). Pass attachmentId in attachmentIds on xo_thread_send_attachments or xo_thread_launch.")
-	addTool(b, "xo_attachment_discard", b.handleAttachmentDiscard, true, writeAnnotations(true),
+	addThreadTool(b, "xo_attachment_discard", b.handleAttachmentDiscard, true, writeAnnotations(true),
 		"Discard a pending upload (not a sent attachment).")
-	addTool(b, "xo_thread_send_attachments", b.handleThreadSendAttachments, true, openWorldAnnotations(false, true),
+	addThreadTool(b, "xo_thread_send_attachments", b.handleThreadSendAttachments, true, openWorldAnnotations(false, true),
 		"Send uploaded files using attachmentIds or typed attachments. The returned run may still be queued. Check xo_thread_wait before treating it as finished.")
 }
 

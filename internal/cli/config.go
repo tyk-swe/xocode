@@ -27,6 +27,7 @@ type configShowOutput struct {
 	Defaults           config.DefaultsConfig                                       `json:"defaults"`
 	Settlement         config.SettlementConfig                                     `json:"settlement"`
 	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
+	MCP                config.ExternalMCPConfig                                    `json:"mcp"`
 	EffectiveSelection domain.ModelSelection                                       `json:"effectiveSelection"`
 	Providers          map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
 }
@@ -82,6 +83,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				Defaults:           cfg.Defaults,
 				Settlement:         cfg.Settlement,
 				TextGeneration:     cfg.TextGeneration,
+				MCP:                cfg.MCP,
 				EffectiveSelection: cfg.DefaultModelSelection(),
 				Providers:          cfg.Providers,
 			}
@@ -123,6 +125,11 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "  Branch:       %s\n", valueOrDash(cfg.TextGeneration.Models.Branch))
 				fmt.Fprintf(out, "  PR Copy:      %s\n", valueOrDash(cfg.TextGeneration.Models.PRCopy))
 			}
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "External MCP:")
+			fmt.Fprintf(out, "  Bind Address:         %s\n", valueOrDash(cfg.MCP.BindAddress))
+			fmt.Fprintf(out, "  Port:                 %d\n", cfg.MCP.Port)
+			fmt.Fprintf(out, "  Allow Local Webhooks: %t\n", cfg.MCP.AllowLocalWebhooks)
 
 			ids := slices.Sorted(maps.Keys(cfg.Providers))
 			fmt.Fprintf(out, "\nProviders (%d):\n", len(ids))
@@ -181,7 +188,8 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
   defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
   defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days,
-  settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path,
+  settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests,
+  mcp.bind_address, mcp.port, mcp.allow_local_webhooks, db_path,
   providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
   providers.<id>.enabled, providers.<id>.workdir, providers.<id>.auth_method`,
 		Args: cobra.ExactArgs(2),
@@ -305,6 +313,23 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			return fmt.Errorf("invalid boolean for %s: %q", key, value)
 		}
 		cfg.Settlement.KeepThreadsWithPullRequests = v
+		return nil
+	case "mcp.bind_address":
+		cfg.MCP.BindAddress = strings.TrimSpace(value)
+		return nil
+	case "mcp.port":
+		port, err := strconv.Atoi(value)
+		if err != nil || port < 0 || port > 65535 {
+			return fmt.Errorf("invalid port for %s: %q (expected 0..65535)", key, value)
+		}
+		cfg.MCP.Port = port
+		return nil
+	case "mcp.allow_local_webhooks":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.MCP.AllowLocalWebhooks = v
 		return nil
 	case "db_path":
 		if value == "" {

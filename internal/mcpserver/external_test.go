@@ -1,0 +1,547 @@
+package mcpserver_test
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/mcpserver"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/testkit"
+	"github.com/tyk-swe/xocode/internal/workflow"
+)
+
+func reserveLoopbackAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve loopback port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func serveExternalHarness(
+	t *testing.T,
+	cfg mcpserver.Config,
+	configure ...func(*testkit.ScenarioHarness, *mcpserver.Backend),
+) (*testkit.ScenarioHarness, *mcpserver.Server) {
+	t.Helper()
+	if cfg.RunDir == "" {
+		cfg.RunDir = filepath.Join(t.TempDir(), "run")
+	}
+	if cfg.ExternalAddr == "" {
+		cfg.ExternalAddr = "127.0.0.1:0"
+	}
+	cfg.Bridge = []string{"xocode", "mcp-bridge"}
+	server := mcpserver.New(cfg)
+	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
+	backend := mcpserver.Backend{
+		Engine: h.Engine, Store: h.Store, Registry: h.Registry,
+		Providers: func(ctx context.Context) []provider.ProbeResult {
+			return []provider.ProbeResult{h.Mock.Probe(ctx)}
+		},
+		Workflows: workflow.NewRunner(h.Store, nil),
+	}
+	for _, fn := range configure {
+		fn(h, &backend)
+	}
+	if err := server.Serve(backend); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { _ = server.Close() })
+	return h, server
+}
+
+func issueExternalToken(t *testing.T, h *testkit.ScenarioHarness, scope domain.ExternalMCPScope, label string) (domain.ExternalMCPToken, string) {
+	t.Helper()
+	now := time.Now().UTC()
+	tok := domain.ExternalMCPToken{
+		ID:        domain.NewExternalMCPTokenID(),
+		Label:     label,
+		Scope:     scope,
+		CreatedAt: now,
+		ExpiresAt: now.Add(domain.DefaultExternalMCPTokenTTL),
+	}
+	secret := fmt.Sprintf("xo_mcp_test_%s", tok.ID)
+	if err := h.Store.MCPTokens().Create(context.Background(), tok, secret); err != nil {
+		t.Fatalf("create external token: %v", err)
+	}
+	return tok, secret
+}
+
+func externalSession(t *testing.T, endpoint, secret string) *mcp.ClientSession {
+	t.Helper()
+	return agent(t, &mcp.StreamableClientTransport{
+		Endpoint:             endpoint,
+		HTTPClient:           &http.Client{Transport: bearer("Bearer " + secret)},
+		DisableStandaloneSSE: true,
+	})
+}
+
+func TestExternalMCPStableURLAndScopesAcrossRestart(t *testing.T) {
+	t.Parallel()
+	addr := reserveLoopbackAddr(t)
+	h, srv1 := serveExternalHarness(t, mcpserver.Config{ExternalAddr: addr})
+	expectedURL := "http://" + addr + "/mcp"
+	if got := srv1.ExternalURL(); got != expectedURL {
+		t.Fatalf("ExternalURL = %q, want %q", got, expectedURL)
+	}
+
+	thread := h.CreateThread("External Target", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault)).Thread.ID
+	_, readSecret := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "reader")
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "writer")
+	_, fullSecret := issueExternalToken(t, h, domain.ExternalMCPScopeFullAccess, "admin")
+
+	unauthReq, _ := http.NewRequest(http.MethodPost, expectedURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil {
+		t.Fatalf("unauth request: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	readSess := externalSession(t, expectedURL, readSecret)
+	if initRes := readSess.InitializeResult(); initRes == nil || initRes.Capabilities == nil || initRes.Capabilities.Extensions["io.modelcontextprotocol/events"] == nil {
+		t.Fatalf("expected io.modelcontextprotocol/events extension in initialize capabilities, got %+v", initRes)
+	}
+
+	listed, err := readSess.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools read-only: %v", err)
+	}
+	names := make([]string, 0, len(listed.Tools))
+	for _, tool := range listed.Tools {
+		names = append(names, tool.Name)
+	}
+	for _, want := range []string{"xo_project_list", "xo_thread_list", "xo_thread_read", "orchestrator_capabilities"} {
+		if !slices.Contains(names, want) {
+			t.Fatalf("read-only tools/list missing %q: %v", want, names)
+		}
+	}
+	for _, hidden := range []string{"xo_thread_send", "xo_project_create", "xo_project_clone", "send_to_user", "xo_submit_output", "delegate_task"} {
+		if slices.Contains(names, hidden) {
+			t.Fatalf("read-only tools/list should hide %q", hidden)
+		}
+	}
+
+	projects := reply[struct {
+		Projects []domain.Project `json:"projects"`
+	}](t, readSess, "xo_project_list", map[string]any{})
+	if len(projects.Projects) == 0 {
+		t.Fatal("expected at least one project")
+	}
+
+	threads := reply[struct {
+		Threads []struct {
+			ThreadID domain.ThreadID `json:"threadId"`
+		} `json:"threads"`
+	}](t, readSess, "xo_thread_list", map[string]any{"allProjects": true})
+	if !slices.ContainsFunc(threads.Threads, func(item struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+	}) bool {
+		return item.ThreadID == thread
+	}) {
+		t.Fatalf("expected thread %s in xo_thread_list", thread)
+	}
+
+	writeErrText, writeFailed := call(t, readSess, "xo_thread_send", map[string]any{"threadId": string(thread), "message": "hi"})
+	if !writeFailed || !strings.Contains(writeErrText, string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("read-only write call: failed=%v text=%s", writeFailed, writeErrText)
+	}
+
+	threadOnlyText, threadOnlyFailed := call(t, readSess, "send_to_user", map[string]any{"message": "hi"})
+	if !threadOnlyFailed || !strings.Contains(threadOnlyText, string(mcpserver.ErrCodeThreadCredentialRequired)) {
+		t.Fatalf("read-only thread-only call: failed=%v text=%s", threadOnlyFailed, threadOnlyText)
+	}
+
+	writeSess := externalSession(t, expectedURL, writeSecret)
+	update := map[string]any{"projectId": h.Project.ID, "title": "Updated project"}
+	if msg, failed := call(t, readSess, "xo_project_update", update); !failed || !strings.Contains(msg, string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("read-only project update: %s", msg)
+	}
+	updated := reply[domain.Project](t, writeSess, "xo_project_update", update)
+	if updated.Title != "Updated project" {
+		t.Fatalf("workspace-write project title = %q", updated.Title)
+	}
+	hostErrText, hostFailed := call(t, writeSess, "xo_project_clone", map[string]any{"url": "https://example.com/a.git", "destinationPath": filepath.Join(t.TempDir(), "clone")})
+	if !hostFailed || !strings.Contains(hostErrText, string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("workspace-write host call: failed=%v text=%s", hostFailed, hostErrText)
+	}
+
+	escalateText, escalateFailed := call(t, writeSess, "xo_thread_launch", map[string]any{
+		"projectId":   string(h.Project.ID),
+		"title":       "Escalated",
+		"runtimeMode": string(domain.RuntimeModeFullAccess),
+	})
+	if !escalateFailed || !strings.Contains(escalateText, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("workspace-write escalation: failed=%v text=%s", escalateFailed, escalateText)
+	}
+
+	launched := reply[struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+	}](t, writeSess, "xo_thread_launch", map[string]any{
+		"projectId":   string(h.Project.ID),
+		"title":       "External Launched",
+		"runtimeMode": string(domain.RuntimeModeAuto),
+	})
+	if launched.ThreadID == "" {
+		t.Fatal("expected launched threadId")
+	}
+
+	fullSess := externalSession(t, expectedURL, fullSecret)
+	fullThreadOnlyText, fullThreadOnlyFailed := call(t, fullSess, "xo_submit_output", map[string]any{"json": `{}`})
+	if !fullThreadOnlyFailed || !strings.Contains(fullThreadOnlyText, string(mcpserver.ErrCodeThreadCredentialRequired)) {
+		t.Fatalf("full-access thread-only call: failed=%v text=%s", fullThreadOnlyFailed, fullThreadOnlyText)
+	}
+
+	// Simulate server restart using the same SQLite store and stable ExternalAddr.
+	_ = readSess.Close()
+	_ = writeSess.Close()
+	_ = fullSess.Close()
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("close srv1: %v", err)
+	}
+
+	srv2 := mcpserver.New(mcpserver.Config{
+		RunDir:       filepath.Join(t.TempDir(), "run2"),
+		Bridge:       []string{"xocode", "mcp-bridge"},
+		ExternalAddr: addr,
+	})
+	if err := srv2.Serve(mcpserver.Backend{
+		Engine: h.Engine, Store: h.Store, Registry: h.Registry,
+		Providers: func(ctx context.Context) []provider.ProbeResult {
+			return []provider.ProbeResult{h.Mock.Probe(ctx)}
+		},
+		Workflows: workflow.NewRunner(h.Store, nil),
+	}); err != nil {
+		t.Fatalf("Serve srv2: %v", err)
+	}
+	t.Cleanup(func() { _ = srv2.Close() })
+
+	if got := srv2.ExternalURL(); got != expectedURL {
+		t.Fatalf("restarted ExternalURL = %q, want %q", got, expectedURL)
+	}
+	restartedSess := externalSession(t, expectedURL, readSecret)
+	afterRestart := reply[struct {
+		Projects []domain.Project `json:"projects"`
+	}](t, restartedSess, "xo_project_list", map[string]any{})
+	if len(afterRestart.Projects) == 0 {
+		t.Fatal("expected token to remain valid after server restart")
+	}
+}
+
+func TestExternalMCPEventsPollingSSEWebhookLeaseAndRevocation(t *testing.T) {
+	t.Parallel()
+
+	type webhookDelivery struct {
+		Event     mcpserver.MilestoneEvent
+		Signature string
+		Timestamp string
+		RawBody   []byte
+	}
+	var (
+		whMu         sync.Mutex
+		whDeliveries []webhookDelivery
+		whNotify     = make(chan struct{}, 16)
+	)
+	webhookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var ev mcpserver.MilestoneEvent
+		_ = json.Unmarshal(body, &ev)
+		whMu.Lock()
+		whDeliveries = append(whDeliveries, webhookDelivery{
+			Event:     ev,
+			Signature: r.Header.Get("X-Xocode-Signature-256"),
+			Timestamp: r.Header.Get("X-Xocode-Timestamp"),
+			RawBody:   body,
+		})
+		whMu.Unlock()
+		select {
+		case whNotify <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(webhookSrv.Close)
+
+	// First verify webhook URL validation rejects plain HTTP and loopback by default.
+	if _, err := mcpserver.ValidateWebhookURL(context.Background(), "http://example.com/hook", false); err == nil {
+		t.Fatal("expected plain HTTP webhook URL to be rejected")
+	}
+	if _, err := mcpserver.ValidateWebhookURL(context.Background(), "https://127.0.0.1:8443/hook", false); err == nil {
+		t.Fatal("expected loopback IP webhook URL to be rejected")
+	}
+	if _, err := mcpserver.ValidateWebhookURL(context.Background(), "https://10.0.0.5/hook", false); err == nil {
+		t.Fatal("expected private IP webhook URL to be rejected")
+	}
+
+	h, srv := serveExternalHarness(t, mcpserver.Config{
+		ExternalAddr:       "127.0.0.1:0",
+		AllowLocalWebhooks: true,
+		WebhookHTTPClient:  webhookSrv.Client(),
+	})
+	baseURL := strings.TrimSuffix(srv.ExternalURL(), "/mcp")
+	tok, secret := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "bot")
+
+	doJSON := func(method, path string, body any) *http.Response {
+		t.Helper()
+		var reader io.Reader
+		if body != nil {
+			raw, err := json.Marshal(body)
+			if err != nil {
+				t.Fatalf("marshal body: %v", err)
+			}
+			reader = bytes.NewReader(raw)
+		}
+		req, err := http.NewRequest(method, baseURL+path, reader)
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+secret)
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// Create polling subscription + webhook subscription.
+	pollSubResp := doJSON(http.MethodPost, "/mcp/events/subscriptions", map[string]any{"afterSequence": 0})
+	if pollSubResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create poll sub status = %d", pollSubResp.StatusCode)
+	}
+	var pollSub struct {
+		SubscriptionID string    `json:"subscriptionId"`
+		ExpiresAt      time.Time `json:"expiresAt"`
+		BufferSize     int       `json:"bufferSize"`
+	}
+	_ = json.NewDecoder(pollSubResp.Body).Decode(&pollSub)
+	_ = pollSubResp.Body.Close()
+	if pollSub.BufferSize != 1000 {
+		t.Fatalf("bufferSize = %d, want 1000", pollSub.BufferSize)
+	}
+
+	whSubResp := doJSON(http.MethodPost, "/mcp/events/subscriptions", map[string]any{
+		"afterSequence": 0,
+		"webhook":       map[string]any{"url": webhookSrv.URL + "/hook"},
+	})
+	if whSubResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create webhook sub status = %d", whSubResp.StatusCode)
+	}
+	var whSub struct {
+		SubscriptionID string `json:"subscriptionId"`
+		Webhook        struct {
+			SigningSecret string `json:"signingSecret"`
+		} `json:"webhook"`
+	}
+	_ = json.NewDecoder(whSubResp.Body).Decode(&whSub)
+	_ = whSubResp.Body.Close()
+	if whSub.Webhook.SigningSecret == "" {
+		t.Fatal("expected webhook signingSecret")
+	}
+
+	// Open SSE stream in background.
+	sseCtx, sseCancel := context.WithCancel(context.Background())
+	t.Cleanup(sseCancel)
+	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/mcp/events/subscriptions/"+pollSub.SubscriptionID+"/stream?cursor=0", nil)
+	sseReq.Header.Set("Authorization", "Bearer "+secret)
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("open SSE stream: %v", err)
+	}
+	if sseResp.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d", sseResp.StatusCode)
+	}
+	sseLines := make(chan string, 64)
+	sseDone := make(chan struct{})
+	go func() {
+		defer close(sseDone)
+		defer sseResp.Body.Close()
+		scanner := bufio.NewScanner(sseResp.Body)
+		for scanner.Scan() {
+			sseLines <- scanner.Text()
+		}
+	}()
+
+	// Trigger thread creation, run completion, and settle milestones.
+	thread := h.CreateThread("Events Thread").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	h.Send(thread, "hello events")
+	h.WaitFor(thread, "run completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) > 0 && p.Runs[len(p.Runs)-1].Status == domain.RunStatusCompleted
+	})
+	if _, err := h.Engine.Dispatch(context.Background(), domain.ThreadSettleSetCommand{
+		BaseCommand: domain.NewBaseCommand(thread, domain.CmdThreadSettleSet),
+		Settled:     true,
+	}); err != nil {
+		t.Fatalf("settle thread: %v", err)
+	}
+
+	// Verify polling receives ordered milestones.
+	var gotTypes []string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pResp := doJSON(http.MethodGet, "/mcp/events/subscriptions/"+pollSub.SubscriptionID+"/poll?cursor=0&limit=100", nil)
+		var polled struct {
+			Events     []mcpserver.MilestoneEvent `json:"events"`
+			NextCursor int64                      `json:"nextCursor"`
+		}
+		_ = json.NewDecoder(pResp.Body).Decode(&polled)
+		_ = pResp.Body.Close()
+		gotTypes = gotTypes[:0]
+		for _, ev := range polled.Events {
+			gotTypes = append(gotTypes, ev.Type)
+		}
+		if slices.Contains(gotTypes, "thread.created") && slices.Contains(gotTypes, "run.completed") && slices.Contains(gotTypes, "thread.settled") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	for _, want := range []string{"thread.created", "run.completed", "thread.settled"} {
+		if !slices.Contains(gotTypes, want) {
+			t.Fatalf("polled milestones missing %q: %v", want, gotTypes)
+		}
+	}
+
+	// Verify SSE stream received event lines.
+	sawSSEData := false
+	sseWait := time.After(3 * time.Second)
+	for !sawSSEData {
+		select {
+		case line := <-sseLines:
+			if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"thread.settled"`) {
+				sawSSEData = true
+			}
+		case <-sseWait:
+			t.Fatal("timed out waiting for thread.settled on SSE stream")
+		}
+	}
+
+	// Verify signed webhook deliveries.
+	whDeadline := time.Now().Add(5 * time.Second)
+	var settledDelivery *webhookDelivery
+	for time.Now().Before(whDeadline) && settledDelivery == nil {
+		whMu.Lock()
+		for i := range whDeliveries {
+			if whDeliveries[i].Event.Type == "thread.settled" {
+				d := whDeliveries[i]
+				settledDelivery = &d
+				break
+			}
+		}
+		whMu.Unlock()
+		if settledDelivery == nil {
+			select {
+			case <-whNotify:
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	if settledDelivery == nil {
+		t.Fatal("timed out waiting for signed webhook delivery of thread.settled")
+	}
+	ts, err := strconv.ParseInt(settledDelivery.Timestamp, 10, 64)
+	if err != nil {
+		t.Fatalf("parse webhook timestamp %q: %v", settledDelivery.Timestamp, err)
+	}
+	wantSig := mcpserver.SignWebhookPayload(whSub.Webhook.SigningSecret, ts, settledDelivery.RawBody)
+	if settledDelivery.Signature != wantSig {
+		t.Fatalf("webhook signature = %q, want %q", settledDelivery.Signature, wantSig)
+	}
+
+	// Verify lease renewal extends ExpiresAt.
+	renewResp := doJSON(http.MethodPost, "/mcp/events/subscriptions/"+pollSub.SubscriptionID+"/renew", nil)
+	if renewResp.StatusCode != http.StatusOK {
+		t.Fatalf("renew status = %d", renewResp.StatusCode)
+	}
+	var renewed struct {
+		ExpiresAt time.Time `json:"expiresAt"`
+	}
+	_ = json.NewDecoder(renewResp.Body).Decode(&renewed)
+	_ = renewResp.Body.Close()
+	if !renewed.ExpiresAt.After(pollSub.ExpiresAt) {
+		t.Fatalf("renewed expiresAt %v did not advance past %v", renewed.ExpiresAt, pollSub.ExpiresAt)
+	}
+
+	// Verify revoking token immediately invalidates HTTP requests and terminates the SSE stream.
+	revoked, err := srv.RevokeExternalToken(context.Background(), tok.ID)
+	if err != nil || !revoked {
+		t.Fatalf("RevokeExternalToken: revoked=%v err=%v", revoked, err)
+	}
+	select {
+	case <-sseDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("SSE stream was not terminated after token revocation")
+	}
+
+	afterRevoke := doJSON(http.MethodGet, "/mcp/events/subscriptions/"+pollSub.SubscriptionID+"/poll", nil)
+	_ = afterRevoke.Body.Close()
+	if afterRevoke.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("poll after revoke status = %d, want 401", afterRevoke.StatusCode)
+	}
+}
+
+func TestExternalMCPEventLeaseExpiry(t *testing.T) {
+	t.Parallel()
+	h, srv := serveExternalHarness(t, mcpserver.Config{
+		ExternalAddr:       "127.0.0.1:0",
+		EventLeaseDuration: 120 * time.Millisecond,
+	})
+	baseURL := strings.TrimSuffix(srv.ExternalURL(), "/mcp")
+	_, secret := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "expiry-bot")
+
+	req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp/events/subscriptions", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer "+secret)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("create sub: %v", err)
+	}
+	var sub struct {
+		SubscriptionID string `json:"subscriptionId"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&sub)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create sub status = %d", resp.StatusCode)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+
+	pollReq, _ := http.NewRequest(http.MethodGet, baseURL+"/mcp/events/subscriptions/"+sub.SubscriptionID+"/poll", nil)
+	pollReq.Header.Set("Authorization", "Bearer "+secret)
+	pollResp, err := http.DefaultClient.Do(pollReq)
+	if err != nil {
+		t.Fatalf("poll expired sub: %v", err)
+	}
+	_ = pollResp.Body.Close()
+	if pollResp.StatusCode != http.StatusGone && pollResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expired poll status = %d, want 410 or 404", pollResp.StatusCode)
+	}
+}

@@ -43,6 +43,10 @@ type Config struct {
 	Bridge             []string
 	CompletedUploadTTL time.Duration
 	UploadSweepPeriod  time.Duration
+	ExternalAddr       string
+	AllowLocalWebhooks bool
+	EventLeaseDuration time.Duration
+	WebhookHTTPClient  *http.Client
 }
 
 type callerKey struct{}
@@ -270,13 +274,16 @@ type Server struct {
 	uploads  *uploadStore
 	hooks    *hookStore
 
-	mu        sync.Mutex
-	url       string
-	configDir string
-	http      *http.Server
-	backend   Backend
-	callers   map[[sha256.Size]byte]InvocationScope
-	stopSweep chan struct{}
+	mu          sync.Mutex
+	url         string
+	externalURL string
+	configDir   string
+	http        *http.Server
+	external    *http.Server
+	events      *eventHub
+	backend     Backend
+	callers     map[[sha256.Size]byte]InvocationScope
+	stopSweep   chan struct{}
 }
 
 func New(cfg Config) *Server {
@@ -329,10 +336,38 @@ func (s *Server) Serve(backend Backend) error {
 	mux.Handle("POST "+hookPathPrefix+"{token}", sameOrigin.Handler(hookEndpoint{backend: backend, hooks: s.hooks}))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
 
+	var externalServer *http.Server
+	var externalListener net.Listener
+	var externalURL string
+	var hub *eventHub
+	if addr := strings.TrimSpace(s.cfg.ExternalAddr); addr != "" {
+		externalListener, err = net.Listen("tcp", addr)
+		if err != nil {
+			_ = listener.Close()
+			_ = os.RemoveAll(configDir)
+			return fmt.Errorf("external MCP server: listen %s: %w", addr, err)
+		}
+		externalURL = formatExternalEndpointURL(externalListener.Addr())
+		hub = newEventHub(backend, s.cfg.EventLeaseDuration, s.cfg.AllowLocalWebhooks, s.cfg.WebhookHTTPClient)
+		hub.start()
+
+		extMux := http.NewServeMux()
+		extMux.Handle(endpointPath, sameOrigin.Handler(s.authenticatedExternal(tools)))
+		extMux.Handle("POST "+eventsSubscriptionsPath, sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleCreateSubscription))))
+		extMux.Handle("POST "+eventsSubscriptionsPath+"/{id}/renew", sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleRenewSubscription))))
+		extMux.Handle("DELETE "+eventsSubscriptionsPath+"/{id}", sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleDeleteSubscription))))
+		extMux.Handle("GET "+eventsSubscriptionsPath+"/{id}/poll", sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handlePollSubscription))))
+		extMux.Handle("GET "+eventsSubscriptionsPath+"/{id}/stream", sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleStreamSubscription))))
+		externalServer = &http.Server{Handler: extMux, ReadHeaderTimeout: readHeaderTimeout}
+	}
+
 	stopSweep := make(chan struct{})
 	s.mu.Lock()
 	s.http = server
+	s.external = externalServer
+	s.events = hub
 	s.url = baseURL + endpointPath
+	s.externalURL = externalURL
 	s.configDir = configDir
 	s.backend = backend
 	s.stopSweep = stopSweep
@@ -355,7 +390,48 @@ func (s *Server) Serve(backend Backend) error {
 		}
 	}()
 	go func() { _ = server.Serve(listener) }()
+	if externalServer != nil && externalListener != nil {
+		go func() { _ = externalServer.Serve(externalListener) }()
+	}
 	return nil
+}
+
+func formatExternalEndpointURL(addr net.Addr) string {
+	host, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return "http://" + addr.String() + endpointPath
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	return "http://" + net.JoinHostPort(host, port) + endpointPath
+}
+
+func (s *Server) ExternalURL() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.externalURL
+}
+
+func (s *Server) RevokeExternalToken(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
+	s.mu.Lock()
+	backend := s.backend
+	hub := s.events
+	s.mu.Unlock()
+	if backend.Store == nil {
+		return false, fmt.Errorf("external MCP token store is unavailable")
+	}
+	revoked, err := backend.Store.MCPTokens().Revoke(ctx, id, time.Now().UTC())
+	if err != nil {
+		return false, err
+	}
+	if hub != nil {
+		hub.revokeToken(id)
+	}
+	return revoked, nil
 }
 
 type rpcTarget struct {
@@ -569,52 +645,101 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 	})
 }
 
+func (s *Server) authenticatedExternal(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secret, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !bearer || strings.TrimSpace(secret) == "" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		s.mu.Lock()
+		backend := s.backend
+		s.mu.Unlock()
+		if backend.Store == nil {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		tok, ok, err := backend.Store.MCPTokens().LookupBySecret(r.Context(), secret, time.Now().UTC())
+		if err != nil || !ok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		forgeAvailable := backend.Forge != nil && backend.Forge.Available(r.Context(), "")
+		scope := InvocationScope{
+			scratch:         &s.scratch,
+			ExternalScope:   tok.Scope,
+			ExternalTokenID: tok.ID,
+			ForgeAvailable:  forgeAvailable,
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, scope)))
+	})
+}
+
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	server := s.http
+	external := s.external
+	hub := s.events
 	configDir := s.configDir
 	stopSweep := s.stopSweep
-	s.http, s.url, s.configDir, s.stopSweep = nil, "", "", nil
+	s.http, s.external, s.events, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, "", "", "", nil
 	clear(s.callers)
 	s.mu.Unlock()
 	if stopSweep != nil {
 		close(stopSweep)
+	}
+	if hub != nil {
+		hub.close()
 	}
 	s.uploads.clear()
 	s.hooks.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}
-	if server == nil {
-		return nil
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := server.Shutdown(ctx); err != nil {
-		return errors.Join(err, server.Close())
+	var errs []error
+	if server != nil {
+		if err := server.Shutdown(ctx); err != nil {
+			errs = append(errs, err, server.Close())
+		}
 	}
-	return nil
+	if external != nil {
+		if err := external.Shutdown(ctx); err != nil {
+			errs = append(errs, err, external.Close())
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (s *Server) Close() error {
 	s.mu.Lock()
 	server := s.http
+	external := s.external
+	hub := s.events
 	configDir := s.configDir
 	stopSweep := s.stopSweep
-	s.http, s.url, s.configDir, s.stopSweep = nil, "", "", nil
+	s.http, s.external, s.events, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, "", "", "", nil
 	clear(s.callers)
 	s.mu.Unlock()
 	if stopSweep != nil {
 		close(stopSweep)
+	}
+	if hub != nil {
+		hub.close()
 	}
 	s.uploads.clear()
 	s.hooks.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}
-	if server == nil {
-		return nil
+	var errs []error
+	if server != nil {
+		errs = append(errs, server.Close())
 	}
-	return server.Close()
+	if external != nil {
+		errs = append(errs, external.Close())
+	}
+	return errors.Join(errs...)
 }

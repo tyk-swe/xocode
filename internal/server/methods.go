@@ -268,4 +268,16 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.UIResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.ResumeWorkflow(lifetime, in)
 	})
+	handle(mux, rpc.ExternalMCPURL, func(ctx context.Context, _ rpc.Empty) (string, error) {
+		return a.ExternalMCPURL(), nil
+	})
+	handle(mux, rpc.CreateExternalMCPToken, func(ctx context.Context, in rpc.CreateExternalMCPTokenInput) (domain.ExternalMCPTokenCreateResult, error) {
+		return a.CreateExternalMCPToken(ctx, in.Label, in.Scope, in.TTL)
+	})
+	handle(mux, rpc.ListExternalMCPTokens, func(ctx context.Context, includeRevoked bool) ([]domain.ExternalMCPToken, error) {
+		return a.ListExternalMCPTokens(ctx, includeRevoked)
+	})
+	handle(mux, rpc.RevokeExternalMCPToken, func(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
+		return a.RevokeExternalMCPToken(ctx, id)
+	})
 }

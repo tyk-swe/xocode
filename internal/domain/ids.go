@@ -30,6 +30,7 @@ type WorkflowAskID string
 type ScheduledTaskID string
 type SecretRef string
 type EnvironmentID string
+type ExternalMCPTokenID string
 
 const (
 	DriverClaude      ProviderDriverKind = "claude"
@@ -49,31 +50,32 @@ func newPrefixedID(prefix string) string {
 	return prefix + "_" + uuid.NewString()
 }
 
-func NewProjectID() ProjectID                 { return ProjectID(newPrefixedID("prj")) }
-func NewThreadID() ThreadID                   { return ThreadID(newPrefixedID("thr")) }
-func NewRunID() RunID                         { return RunID(newPrefixedID("run")) }
-func NewRunAttemptID() RunAttemptID           { return RunAttemptID(newPrefixedID("att")) }
-func NewNodeID() NodeID                       { return NodeID(newPrefixedID("nod")) }
-func NewMessageID() MessageID                 { return MessageID(newPrefixedID("msg")) }
-func NewTurnItemID() TurnItemID               { return TurnItemID(newPrefixedID("itm")) }
-func NewProviderSessionID() ProviderSessionID { return ProviderSessionID(newPrefixedID("pses")) }
-func NewProviderThreadID() ProviderThreadID   { return ProviderThreadID(newPrefixedID("pthr")) }
-func NewProviderTurnID() ProviderTurnID       { return ProviderTurnID(newPrefixedID("ptrn")) }
-func NewRuntimeRequestID() RuntimeRequestID   { return RuntimeRequestID(newPrefixedID("req")) }
-func NewCheckpointID() CheckpointID           { return CheckpointID(newPrefixedID("chk")) }
-func NewCheckpointScopeID() CheckpointScopeID { return CheckpointScopeID(newPrefixedID("scp")) }
-func NewContextHandoffID() ContextHandoffID   { return ContextHandoffID(newPrefixedID("hnd")) }
-func NewContextTransferID() ContextTransferID { return ContextTransferID(newPrefixedID("xfr")) }
-func NewPlanID() PlanID                       { return PlanID(newPrefixedID("pln")) }
-func NewCommandID() CommandID                 { return CommandID(newPrefixedID("cmd")) }
-func NewEventID() EventID                     { return EventID(newPrefixedID("evt")) }
-func NewEffectID() EffectID                   { return EffectID(newPrefixedID("eff")) }
-func NewWorkflowRunID() WorkflowRunID         { return WorkflowRunID(newPrefixedID("wfr")) }
-func NewWorkflowStepID() WorkflowStepID       { return WorkflowStepID(newPrefixedID("wfs")) }
-func NewWorkflowAskID() WorkflowAskID         { return WorkflowAskID(newPrefixedID("wfa")) }
-func NewScheduledTaskID() ScheduledTaskID     { return ScheduledTaskID(newPrefixedID("stsk")) }
-func NewSecretRef() SecretRef                 { return SecretRef(newPrefixedID("sec")) }
-func NewEnvironmentID() EnvironmentID         { return EnvironmentID(newPrefixedID("env")) }
+func NewProjectID() ProjectID                   { return ProjectID(newPrefixedID("prj")) }
+func NewThreadID() ThreadID                     { return ThreadID(newPrefixedID("thr")) }
+func NewRunID() RunID                           { return RunID(newPrefixedID("run")) }
+func NewRunAttemptID() RunAttemptID             { return RunAttemptID(newPrefixedID("att")) }
+func NewNodeID() NodeID                         { return NodeID(newPrefixedID("nod")) }
+func NewMessageID() MessageID                   { return MessageID(newPrefixedID("msg")) }
+func NewTurnItemID() TurnItemID                 { return TurnItemID(newPrefixedID("itm")) }
+func NewProviderSessionID() ProviderSessionID   { return ProviderSessionID(newPrefixedID("pses")) }
+func NewProviderThreadID() ProviderThreadID     { return ProviderThreadID(newPrefixedID("pthr")) }
+func NewProviderTurnID() ProviderTurnID         { return ProviderTurnID(newPrefixedID("ptrn")) }
+func NewRuntimeRequestID() RuntimeRequestID     { return RuntimeRequestID(newPrefixedID("req")) }
+func NewCheckpointID() CheckpointID             { return CheckpointID(newPrefixedID("chk")) }
+func NewCheckpointScopeID() CheckpointScopeID   { return CheckpointScopeID(newPrefixedID("scp")) }
+func NewContextHandoffID() ContextHandoffID     { return ContextHandoffID(newPrefixedID("hnd")) }
+func NewContextTransferID() ContextTransferID   { return ContextTransferID(newPrefixedID("xfr")) }
+func NewPlanID() PlanID                         { return PlanID(newPrefixedID("pln")) }
+func NewCommandID() CommandID                   { return CommandID(newPrefixedID("cmd")) }
+func NewEventID() EventID                       { return EventID(newPrefixedID("evt")) }
+func NewEffectID() EffectID                     { return EffectID(newPrefixedID("eff")) }
+func NewWorkflowRunID() WorkflowRunID           { return WorkflowRunID(newPrefixedID("wfr")) }
+func NewWorkflowStepID() WorkflowStepID         { return WorkflowStepID(newPrefixedID("wfs")) }
+func NewWorkflowAskID() WorkflowAskID           { return WorkflowAskID(newPrefixedID("wfa")) }
+func NewScheduledTaskID() ScheduledTaskID       { return ScheduledTaskID(newPrefixedID("stsk")) }
+func NewSecretRef() SecretRef                   { return SecretRef(newPrefixedID("sec")) }
+func NewEnvironmentID() EnvironmentID           { return EnvironmentID(newPrefixedID("env")) }
+func NewExternalMCPTokenID() ExternalMCPTokenID { return ExternalMCPTokenID(newPrefixedID("tok")) }
 
 func AssistantMessageItemID(id MessageID) TurnItemID {
 	return TurnItemID("asst_" + string(id))
@@ -107,6 +109,7 @@ func (id WorkflowAskID) String() string      { return string(id) }
 func (id ScheduledTaskID) String() string    { return string(id) }
 func (id SecretRef) String() string          { return string(id) }
 func (id EnvironmentID) String() string      { return string(id) }
+func (id ExternalMCPTokenID) String() string { return string(id) }
 
 func DefaultInstanceIDForDriver(driver ProviderDriverKind) ProviderInstanceID {
 	return ProviderInstanceID(driver)

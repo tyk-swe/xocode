@@ -368,6 +368,24 @@ CREATE TABLE IF NOT EXISTS provider_quotas (
 );
 `,
 	},
+	{
+		version: 13,
+		name:    "external_mcp_tokens",
+		sql: `
+CREATE TABLE IF NOT EXISTS external_mcp_tokens (
+	token_id TEXT PRIMARY KEY,
+	label TEXT NOT NULL DEFAULT '',
+	scope TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	revoked_at TEXT,
+	last_used_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_external_mcp_tokens_hash ON external_mcp_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS idx_external_mcp_tokens_expires ON external_mcp_tokens (expires_at);
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
