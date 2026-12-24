@@ -283,8 +283,15 @@ func (w *Watcher) refreshPullRequests(ctx context.Context, shells []domain.Threa
 				numbers = append(numbers, l.PR.Number)
 			}
 			slices.Sort(numbers)
+			groupCwd := ""
+			for _, l := range f.group {
+				if dir := cwds[l.ThreadID]; dir != "" {
+					groupCwd = dir
+					break
+				}
+			}
 			known := PullRequestIdentity{Host: f.repo.host, Repository: f.repo.name, URL: f.group[0].PR.URL}
-			prs, err := w.client.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: known, Numbers: slices.Compact(numbers)})
+			prs, err := w.client.ReadPRs(ctx, groupCwd, PullRequestBatch{PullRequestIdentity: known, Numbers: slices.Compact(numbers)})
 			f.prs = prs
 			if err != nil {
 				var rl *RateLimitError

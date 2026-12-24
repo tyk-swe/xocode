@@ -2,7 +2,6 @@ package forge
 
 import (
 	"fmt"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,9 +26,9 @@ func ParsePullRequestURL(rawURL string) (PullRequestIdentity, error) {
 }
 
 func parsePullRequestURL(rawURL string) (PullRequestIdentity, Kind, error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return PullRequestIdentity{}, "", fmt.Errorf("invalid pull request URL %q", rawURL)
+	u, err := parseWebURL(rawURL)
+	if err != nil {
+		return PullRequestIdentity{}, "", fmt.Errorf("invalid pull request URL %q: %w", rawURL, err)
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for _, shape := range pullRequestShapes {
@@ -103,9 +102,9 @@ func issueKind(host, rawURL string) Kind {
 }
 
 func ParseIssueURL(rawURL string) (host, scope, key string, err error) {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || u.Host == "" {
-		return "", "", "", fmt.Errorf("invalid issue URL %q", rawURL)
+	u, err := parseWebURL(rawURL)
+	if err != nil {
+		return "", "", "", fmt.Errorf("invalid issue URL %q: %w", rawURL, err)
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for _, marker := range [][]string{{"-", "issues"}, {"-", "work_items"}, {"_workitems", "edit"}, {"issues"}} {

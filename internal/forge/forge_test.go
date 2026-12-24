@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -858,4 +859,313 @@ func BenchmarkForgejoReadPRs(b *testing.B) {
 	}
 	b.StopTimer()
 	b.ReportMetric(float64(httpReqs.Load())/float64(b.N), "http-reqs/op")
+}
+
+func TestForgeURLParsersRejectBadSchemesUserinfoAndMalformedHosts(t *testing.T) {
+	t.Parallel()
+	badPRURLs := []string{
+		"ftp://github.com/owner/repo/pull/1",
+		"file:///owner/repo/pull/1",
+		"gopher://127.0.0.1:8080/owner/repo/pull/1",
+		"javascript:alert(1)",
+		"https://user:pass@github.com/owner/repo/pull/1",
+		"https://user@github.com/owner/repo/pull/1",
+		"https://:8080/owner/repo/pull/1",
+		"https://github.com:/owner/repo/pull/1",
+		"https://github.com:99999/owner/repo/pull/1",
+		"https://github.com:abc/owner/repo/pull/1",
+		"https://bad..host/owner/repo/pull/1",
+		"https://-bad.example/owner/repo/pull/1",
+		"https://[fe80::1%25eth0]/owner/repo/pull/1",
+		"http:github.com/owner/repo/pull/1",
+	}
+	for _, raw := range badPRURLs {
+		if _, err := ParsePullRequestURL(raw); err == nil {
+			t.Errorf("ParsePullRequestURL(%q) succeeded, want error", raw)
+		}
+		if _, _, err := webOrigin(raw); err == nil {
+			t.Errorf("webOrigin(%q) succeeded, want error", raw)
+		}
+	}
+
+	badIssueURLs := []string{
+		"ftp://github.com/owner/repo/issues/1",
+		"file:///etc/passwd/issues/1",
+		"gopher://127.0.0.1/owner/repo/issues/1",
+		"https://user:pass@github.com/owner/repo/issues/1",
+		"https://:8080/owner/repo/issues/1",
+		"https://github.com:/owner/repo/issues/1",
+		"https://github.com:70000/owner/repo/issues/1",
+		"https://bad..host/owner/repo/issues/1",
+		"https://[fe80::1%25lo0]/owner/repo/issues/1",
+	}
+	for _, raw := range badIssueURLs {
+		if _, _, _, err := ParseIssueURL(raw); err == nil {
+			t.Errorf("ParseIssueURL(%q) succeeded, want error", raw)
+		}
+	}
+}
+
+func TestRouterRejectsUntrustedOriginsBeforeOpeningConnections(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("X-Gitlab-Meta", `{"version":"1"}`)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	var ghCalls atomic.Int32
+	gh := &countingGitHub{calls: &ghCalls}
+	repo := repoWithOrigin(t, "git@github.com:owner/repo.git")
+	router := NewRouter(gh, srv.Client(), func(context.Context, string, Remote) (Credential, error) {
+		return Credential{Secret: "tok"}, nil
+	}, withLookupIP(func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		switch host {
+		case "internal.example":
+			return []netip.Addr{netip.MustParseAddr("10.0.0.12")}, nil
+		case "loopback.example":
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		case "metadata.example":
+			return []netip.Addr{netip.MustParseAddr("169.254.169.254")}, nil
+		case "mapped.example":
+			return []netip.Addr{netip.MustParseAddr("::ffff:127.0.0.1")}, nil
+		default:
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		}
+	}))
+	ctx := context.Background()
+
+	untrustedPRURLs := []string{
+		srv.URL + "/team/web/-/merge_requests/1",
+		"http://gitlab.com/team/web/-/merge_requests/1",
+		"https://127.0.0.1/team/web/-/merge_requests/1",
+		"https://[::1]/team/web/-/merge_requests/1",
+		"https://localhost/team/web/-/merge_requests/1",
+		"https://sub.localhost/team/web/-/merge_requests/1",
+		"https://169.254.169.254/team/web/-/merge_requests/1",
+		"https://[fe80::1]/team/web/-/merge_requests/1",
+		"https://10.0.0.1/team/web/-/merge_requests/1",
+		"https://172.16.0.1/team/web/-/merge_requests/1",
+		"https://192.168.1.1/team/web/-/merge_requests/1",
+		"https://100.64.0.1/team/web/-/merge_requests/1",
+		"https://0.0.0.0/team/web/-/merge_requests/1",
+		"https://[::ffff:127.0.0.1]/team/web/-/merge_requests/1",
+		"https://internal.example/team/web/-/merge_requests/1",
+		"https://loopback.example/team/web/-/merge_requests/1",
+		"https://metadata.example/team/web/-/merge_requests/1",
+		"https://mapped.example/team/web/-/merge_requests/1",
+		"ftp://github.com/owner/repo/pull/1",
+	}
+	for _, raw := range untrustedPRURLs {
+		if _, err := router.ReadPR(ctx, repo, PullRequestIdentity{URL: raw}, nil); !errors.Is(err, ErrInvalidOrigin) {
+			t.Errorf("ReadPR(%q) err = %v, want ErrInvalidOrigin", raw, err)
+		}
+	}
+
+	untrustedIssueURLs := []string{
+		srv.URL + "/team/web/-/issues/1",
+		"http://gitlab.com/team/web/-/issues/1",
+		"https://127.0.0.1/team/web/issues/1",
+		"https://[::1]/team/web/issues/1",
+		"https://localhost/team/web/issues/1",
+		"https://169.254.169.254/team/web/issues/1",
+		"https://10.0.0.1/team/web/issues/1",
+		"https://192.168.1.5/team/web/issues/1",
+		"https://internal.example/team/web/issues/1",
+		"https://metadata.example/team/web/issues/1",
+		"ftp://github.com/owner/repo/issues/1",
+		"file:///etc/passwd/issues/1",
+		"https://user:pass@github.com/owner/repo/issues/1",
+	}
+	for _, raw := range untrustedIssueURLs {
+		if _, err := router.ReadIssue(ctx, repo, raw); !errors.Is(err, ErrInvalidOrigin) {
+			t.Errorf("ReadIssue(%q) err = %v, want ErrInvalidOrigin", raw, err)
+		}
+	}
+
+	untrustedHosts := []string{
+		"127.0.0.1",
+		"127.0.0.1:8080",
+		"[::1]",
+		"localhost",
+		"169.254.169.254",
+		"10.0.0.1",
+		"192.168.1.1",
+		"internal.example",
+		"loopback.example",
+		"metadata.example",
+		"mapped.example",
+		"user@gitlab.com",
+		"gitlab.com/evil",
+	}
+	for _, host := range untrustedHosts {
+		if _, err := router.ReadPR(ctx, repo, PullRequestIdentity{Host: host, Repository: "team/web", Number: 1}, nil); !errors.Is(err, ErrInvalidOrigin) {
+			t.Errorf("ReadPR(host=%q) err = %v, want ErrInvalidOrigin", host, err)
+		}
+	}
+
+	if hits.Load() != 0 {
+		t.Fatalf("untrusted origins opened %d HTTP connections, want 0", hits.Load())
+	}
+	if ghCalls.Load() != 0 {
+		t.Fatalf("untrusted origins fell back to GitHub client %d times, want 0", ghCalls.Load())
+	}
+}
+
+func TestRouterAllowsConfiguredOriginAndRejectsOtherPorts(t *testing.T) {
+	t.Parallel()
+	var otherHits atomic.Int32
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		otherHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(otherSrv.Close)
+
+	gitlab := newFakeGitLab(t)
+	env := map[string]string{"GITLAB_HOST": gitlab.URL}
+	router := NewRouter(nil, NewHTTPClient(ConfiguredForgeOrigins(func(k string) string { return env[k] })...), gitLabToken, WithGetenv(func(k string) string { return env[k] }))
+
+	pr, err := router.ReadPR(context.Background(), "", PullRequestIdentity{URL: gitlab.URL + "/team/apps/web/-/merge_requests/7"}, nil)
+	if err != nil || pr.Number != 7 {
+		t.Fatalf("ReadPR on configured GITLAB_HOST failed: %+v, %v", pr, err)
+	}
+
+	if _, err := router.ReadPR(context.Background(), "", PullRequestIdentity{URL: otherSrv.URL + "/team/apps/web/-/merge_requests/7"}, nil); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("ReadPR on different loopback port err = %v, want ErrInvalidOrigin", err)
+	}
+	if otherHits.Load() != 0 {
+		t.Fatalf("other loopback port received %d hits, want 0", otherHits.Load())
+	}
+}
+
+func TestHardenedHTTPClientBlocksNonPublicDialAndUnsafeRedirects(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		addr   string
+		public bool
+	}{
+		{"127.0.0.1:443", false},
+		{"[::1]:443", false},
+		{"169.254.169.254:80", false},
+		{"[fe80::1]:443", false},
+		{"10.0.0.1:443", false},
+		{"172.16.0.1:443", false},
+		{"192.168.1.1:443", false},
+		{"100.64.0.1:443", false},
+		{"0.0.0.0:443", false},
+		{"[::]:443", false},
+		{"224.0.0.1:443", false},
+		{"[::ffff:127.0.0.1]:443", false},
+		{"[::ffff:169.254.169.254]:80", false},
+		{"93.184.216.34:443", true},
+		{"[2606:2800:220:1:248:1893:25c8:1946]:443", true},
+	} {
+		err := validatePublicControl("tcp4", tc.addr, nil)
+		if tc.public && err != nil {
+			t.Errorf("validatePublicControl(%q) = %v, want nil", tc.addr, err)
+		}
+		if !tc.public && !errors.Is(err, ErrInvalidOrigin) {
+			t.Errorf("validatePublicControl(%q) = %v, want ErrInvalidOrigin", tc.addr, err)
+		}
+	}
+
+	var targetHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(targetSrv.Close)
+
+	untrustedClient := NewHTTPClient()
+	if _, err := untrustedClient.Get(targetSrv.URL + "/secret"); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("untrusted NewHTTPClient.Get(loopback) err = %v, want ErrInvalidOrigin", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("loopback server received %d hits from untrusted client, want 0", targetHits.Load())
+	}
+
+	var redirectAuth atomic.Value
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v4/version", "/cross-host":
+			http.Redirect(w, r, targetSrv.URL+"/stolen", http.StatusFound)
+		case "/same-host":
+			http.Redirect(w, r, "/final", http.StatusFound)
+		case "/final":
+			redirectAuth.Store(r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(redirectSrv.Close)
+
+	trustedClient := NewHTTPClient(redirectSrv.URL)
+
+	if _, err := trustedClient.Get(redirectSrv.URL + "/cross-host"); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("cross-host redirect err = %v, want ErrInvalidOrigin", err)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("cross-host redirect target received %d hits, want 0", targetHits.Load())
+	}
+
+	api := restAPI{
+		http:          trustedClient,
+		base:          redirectSrv.URL,
+		authorize:     func(r *http.Request) { r.Header.Set("Authorization", "Bearer top-secret") },
+		kind:          KindGitLab,
+		trustedOrigin: redirectSrv.URL,
+	}
+	if _, err := api.do(context.Background(), http.MethodGet, "/cross-host", nil, nil); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("restAPI.send cross-host redirect err = %v, want ErrInvalidOrigin", err)
+	}
+	if _, err := api.do(context.Background(), http.MethodGet, "/same-host", nil, nil); err != nil {
+		t.Fatalf("restAPI.send same-host redirect err = %v", err)
+	}
+	if got, _ := redirectAuth.Load().(string); got != "" {
+		t.Fatalf("Authorization header leaked across redirect: %q", got)
+	}
+
+	router := NewRouter(nil, trustedClient, nil, WithTrustedOrigins(redirectSrv.URL))
+	if _, definite := router.probe(withTrustedOrigin(context.Background(), redirectSrv.URL), redirectSrv.URL); definite {
+		t.Fatalf("Router.probe followed cross-host redirect and returned definite=true")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("Router.probe cross-host redirect reached target %d times, want 0", targetHits.Load())
+	}
+
+	httpsPrev, _ := http.NewRequest(http.MethodGet, "https://gitlab.example/api/v4/version", nil)
+	httpNext, _ := http.NewRequest(http.MethodGet, "http://gitlab.example/api/v4/version", nil)
+	if err := trustedClient.CheckRedirect(httpNext, []*http.Request{httpsPrev}); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("HTTPS-to-HTTP downgrade redirect err = %v, want ErrInvalidOrigin", err)
+	}
+
+	httpsPublicPrev, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/a", nil)
+	httpsLoopbackNext, _ := http.NewRequest(http.MethodGet, "https://127.0.0.1/b", nil)
+	if err := untrustedClient.CheckRedirect(httpsLoopbackNext, []*http.Request{httpsPublicPrev}); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("redirect to untrusted non-public IP err = %v, want ErrInvalidOrigin", err)
+	}
+
+	crossHostNext, _ := http.NewRequest(http.MethodGet, "https://evil.example/api/v4/version", nil)
+	if err := untrustedClient.CheckRedirect(crossHostNext, []*http.Request{httpsPrev}); !errors.Is(err, ErrInvalidOrigin) {
+		t.Fatalf("HTTPS cross-host redirect err = %v, want ErrInvalidOrigin", err)
+	}
+}
+
+type countingGitHub struct {
+	Client
+	calls *atomic.Int32
+}
+
+func (c *countingGitHub) ReadPR(context.Context, string, PullRequestIdentity, []string) (PullRequestReadResult, error) {
+	c.calls.Add(1)
+	return PullRequestReadResult{}, nil
+}
+
+func (c *countingGitHub) ReadIssue(context.Context, string, string) (IssueItem, error) {
+	c.calls.Add(1)
+	return IssueItem{}, nil
 }

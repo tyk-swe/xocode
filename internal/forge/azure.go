@@ -686,7 +686,7 @@ func (c *azureClient) identityBase() string {
 func (c *azureClient) reviewerIDs(ctx context.Context, pr azurePR, names []string) ([]string, error) {
 	ids := make([]string, 0, len(names))
 	for _, name := range names {
-		identities := restAPI{http: c.api.http, base: c.identityBase(), authorize: c.api.authorize, kind: KindAzureDevOps}
+		identities := restAPI{http: c.api.http, base: c.identityBase(), authorize: c.api.authorize, kind: KindAzureDevOps, trustedOrigin: c.api.trustedOrigin}
 		found, err := azureList[azureIdentity](ctx, identities, azureURL("/_apis/identities", azureAPIVersion, url.Values{
 			"searchFilter": {"General"}, "filterValue": {strings.TrimPrefix(name, "@")}, "queryMembership": {"None"},
 		}))
