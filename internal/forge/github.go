@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/proc"
@@ -68,40 +71,220 @@ func (g *GitHubClient) Available(ctx context.Context, cwd string) bool {
 	return err == nil
 }
 
-func prArgs(action string, target PullRequestIdentity) []string {
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isPositiveASCIIDigits(s string) bool {
+	if !isASCIIDigits(s) {
+		return false
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n > 0
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func hasWhitespace(s string) bool {
+	return strings.IndexFunc(s, unicode.IsSpace) >= 0
+}
+
+func isDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if !isASCIIAlphaNum(label[0]) || !isASCIIAlphaNum(label[len(label)-1]) {
+		return false
+	}
+	for i := range len(label) {
+		if !isASCIIAlphaNum(label[i]) && label[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateGitHubHost(raw string) (string, error) {
+	if raw == "" || hasWhitespace(raw) || strings.HasPrefix(raw, "-") || strings.ContainsAny(raw, "/\\?#@") {
+		return "", fmt.Errorf("invalid GitHub host %q", raw)
+	}
+	host := raw
+	if strings.Contains(raw, ":") {
+		h, port, err := net.SplitHostPort(raw)
+		if err != nil || !isASCIIDigits(port) {
+			return "", fmt.Errorf("invalid GitHub host %q", raw)
+		}
+		portNum, err := strconv.Atoi(port)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", fmt.Errorf("invalid GitHub host %q", raw)
+		}
+		host = h
+	}
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, "-") || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return "", fmt.Errorf("invalid GitHub host %q", raw)
+	}
+	if net.ParseIP(host) != nil {
+		return raw, nil
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if !isDNSLabel(label) {
+			return "", fmt.Errorf("invalid GitHub host %q", raw)
+		}
+	}
+	return raw, nil
+}
+
+func isValidGitHubOwner(owner string) bool {
+	if owner == "" || owner == "." || owner == ".." {
+		return false
+	}
+	if !isASCIIAlphaNum(owner[0]) || !isASCIIAlphaNum(owner[len(owner)-1]) {
+		return false
+	}
+	for i := range len(owner) {
+		if !isASCIIAlphaNum(owner[i]) && owner[i] != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidGitHubRepoName(repo string) bool {
+	if repo == "" || repo == "." || repo == ".." || strings.HasPrefix(repo, "-") {
+		return false
+	}
+	for i := range len(repo) {
+		b := repo[i]
+		if !isASCIIAlphaNum(b) && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateGitHubRepo(raw string) (string, string, error) {
+	if raw == "" || hasWhitespace(raw) || strings.ContainsAny(raw, "?#\\") {
+		return "", "", fmt.Errorf("invalid GitHub repository %q", raw)
+	}
+	owner, repo, ok := strings.Cut(raw, "/")
+	if !ok || strings.Contains(repo, "/") {
+		return "", "", fmt.Errorf("invalid GitHub repository %q", raw)
+	}
+	if !isValidGitHubOwner(owner) || !isValidGitHubRepoName(repo) {
+		return "", "", fmt.Errorf("invalid GitHub repository %q", raw)
+	}
+	return owner, repo, nil
+}
+
+func validateGitHubIssueRef(raw string) (string, error) {
+	if raw == "" || hasWhitespace(raw) || strings.HasPrefix(raw, "-") {
+		return "", fmt.Errorf("invalid GitHub issue reference %q", raw)
+	}
+	if isPositiveASCIIDigits(strings.TrimPrefix(raw, "#")) {
+		return raw, nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return "", fmt.Errorf("invalid GitHub issue reference %q", raw)
+	}
+	if _, err := validateGitHubHost(u.Host); err != nil {
+		return "", fmt.Errorf("invalid GitHub issue reference %q", raw)
+	}
+	host, scope, key, err := ParseIssueURL(raw)
+	if err != nil || host == "" || !isPositiveASCIIDigits(key) {
+		return "", fmt.Errorf("invalid GitHub issue reference %q", raw)
+	}
+	if _, _, err := validateGitHubRepo(scope); err != nil {
+		return "", fmt.Errorf("invalid GitHub issue reference %q", raw)
+	}
+	return raw, nil
+}
+
+func validateGitHubPRURL(raw string) (string, error) {
+	if raw == "" || hasWhitespace(raw) || strings.HasPrefix(raw, "-") {
+		return "", fmt.Errorf("invalid GitHub pull request URL %q", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return "", fmt.Errorf("invalid GitHub pull request URL %q", raw)
+	}
+	if _, err := validateGitHubHost(u.Host); err != nil {
+		return "", fmt.Errorf("invalid GitHub pull request URL %q", raw)
+	}
+	id, err := ParsePullRequestURL(raw)
+	if err != nil || id.Number <= 0 {
+		return "", fmt.Errorf("invalid GitHub pull request URL %q", raw)
+	}
+	if _, _, err := validateGitHubRepo(id.Repository); err != nil {
+		return "", fmt.Errorf("invalid GitHub pull request URL %q", raw)
+	}
+	return raw, nil
+}
+
+func prArgs(action string, target PullRequestIdentity) ([]string, error) {
 	args := []string{"pr", action}
-	if ref := prRefArg(target); ref != "" {
+	ref, err := prRefArg(target)
+	if err != nil {
+		return nil, err
+	}
+	if ref != "" {
 		args = append(args, ref)
 	}
 	return appendGHRepoArg(args, target)
 }
 
-func appendGHRepoArg(args []string, target PullRequestIdentity) []string {
-	if target.Repository == "" {
-		return args
+func appendGHRepoArg(args []string, target PullRequestIdentity) ([]string, error) {
+	if target.Host != "" {
+		if _, err := validateGitHubHost(target.Host); err != nil {
+			return nil, err
+		}
 	}
-	repo := target.Repository
+	if target.Repository == "" {
+		return args, nil
+	}
+	owner, name, err := validateGitHubRepo(target.Repository)
+	if err != nil {
+		return nil, err
+	}
+	repo := owner + "/" + name
 	if target.Host != "" && !strings.EqualFold(target.Host, "github.com") {
 		repo = target.Host + "/" + repo
 	}
-	return append(args, "--repo", repo)
+	return append(args, "--repo", repo), nil
 }
 
-func prRefArg(target PullRequestIdentity) string {
+func prRefArg(target PullRequestIdentity) (string, error) {
 	if target.URL != "" {
-		return target.URL
+		return validateGitHubPRURL(target.URL)
 	}
 	if target.Number > 0 {
-		return strconv.Itoa(target.Number)
+		return strconv.Itoa(target.Number), nil
 	}
-	return ""
+	return "", nil
 }
 
-func appendGHHostArg(args []string, host string) []string {
-	if h := strings.TrimSpace(host); h != "" && !strings.EqualFold(h, "github.com") {
-		return append(args, "--hostname", h)
+func appendGHHostArg(args []string, host string) ([]string, error) {
+	if host == "" {
+		return args, nil
 	}
-	return args
+	validated, err := validateGitHubHost(host)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(validated, "github.com") {
+		return append(args, "--hostname", validated), nil
+	}
+	return args, nil
 }
 
 func parseGitHubTime(raw string) *time.Time {
@@ -113,12 +296,19 @@ func parseGitHubTime(raw string) *time.Time {
 }
 
 func parseActionsRunJob(rawLink string) (runID, jobID string) {
-	parts := strings.Split(rawLink, "/")
+	u, err := url.Parse(strings.TrimSpace(rawLink))
+	if err != nil || u.Host == "" {
+		return "", ""
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "", ""
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 	for i := 0; i < len(parts)-1; i++ {
-		if parts[i] == "runs" {
+		if parts[i] == "runs" && isASCIIDigits(parts[i+1]) {
 			runID = parts[i+1]
 		}
-		if parts[i] == "job" || parts[i] == "jobs" {
+		if (parts[i] == "job" || parts[i] == "jobs") && isASCIIDigits(parts[i+1]) {
 			jobID = parts[i+1]
 		}
 	}
@@ -166,7 +356,10 @@ func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, ru
 }
 
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
-	args := prArgs("view", target)
+	args, err := prArgs("view", target)
+	if err != nil {
+		return PullRequestReadResult{}, err
+	}
 	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision,closedAt,mergedAt")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
@@ -217,7 +410,11 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 				}
 			}
 		case "diff":
-			diffOut, err := g.runGH(ctx, cwd, prArgs("diff", res.PullRequestIdentity)...)
+			diffArgs, err := prArgs("diff", res.PullRequestIdentity)
+			if err != nil {
+				return PullRequestReadResult{}, err
+			}
+			diffOut, err := g.runGH(ctx, cwd, diffArgs...)
 			if err != nil {
 				return PullRequestReadResult{}, err
 			}
@@ -264,7 +461,11 @@ func (g *GitHubClient) remainingThreadComments(ctx context.Context, cwd, host, t
 			}
 		}
 	}`
-	base := append(appendGHHostArg([]string{"api", "graphql"}, host), "-f", "query="+query, "-f", "id="+threadID)
+	hostArgs, err := appendGHHostArg([]string{"api", "graphql"}, host)
+	if err != nil {
+		return nil, err
+	}
+	base := append(hostArgs, "-f", "query="+query, "-f", "id="+threadID)
 	var extra []PullRequestReadComment
 	for cursor != "" {
 		raw, err := g.runGH(ctx, cwd, append(slices.Clone(base), "-f", "cursor="+cursor)...)
@@ -308,9 +509,12 @@ func (g *GitHubClient) remainingThreadComments(ctx context.Context, cwd, host, t
 }
 
 func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullRequestIdentity) ([]PullRequestReviewThread, error) {
-	owner, repo, ok := strings.Cut(id.Repository, "/")
-	if !ok || id.Number <= 0 {
+	if id.Number <= 0 {
 		return nil, fmt.Errorf("review threads need a repository and pull request number")
+	}
+	owner, repo, err := validateGitHubRepo(id.Repository)
+	if err != nil {
+		return nil, err
 	}
 	const query = `query($owner:String!, $repo:String!, $number:Int!, $cursor:String) {
 		repository(owner:$owner, name:$repo) {
@@ -324,7 +528,10 @@ func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullReq
 			}
 		}
 	}`
-	args := appendGHHostArg([]string{"api", "graphql"}, id.Host)
+	args, err := appendGHHostArg([]string{"api", "graphql"}, id.Host)
+	if err != nil {
+		return nil, err
+	}
 	base := append(args, "-f", "query="+query, "-f", "owner="+owner, "-f", "repo="+repo, "-F", fmt.Sprintf("number=%d", id.Number))
 	var out []PullRequestReviewThread
 	for cursor := ""; ; {
@@ -531,7 +738,18 @@ func (p ghPullRequest) hasMoreChecks() bool {
 }
 
 func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
-	owner, name, _ := strings.Cut(batch.Repository, "/")
+	owner, name, err := validateGitHubRepo(batch.Repository)
+	if err != nil {
+		return nil, err
+	}
+	host := []string{}
+	if batch.Host != "" {
+		validatedHost, err := validateGitHubHost(batch.Host)
+		if err != nil {
+			return nil, err
+		}
+		host = []string{"--hostname", validatedHost}
+	}
 	variables := []string{"$owner: String!", "$name: String!"}
 	fields := make([]string, 0, len(batch.Numbers)+len(batch.HeadBranches))
 	headArgs := make([]string, 0, 2*len(batch.HeadBranches))
@@ -545,10 +763,6 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 	}
 	query := fmt.Sprintf("query(%s) { viewer { login } repository(owner: $owner, name: $name) { %s } }\n%s",
 		strings.Join(variables, ", "), strings.Join(fields, " "), pullRequestFragment)
-	host := []string{}
-	if batch.Host != "" {
-		host = []string{"--hostname", batch.Host}
-	}
 	args := slices.Concat([]string{"api", "graphql"}, host, []string{"-f", "owner=" + owner, "-f", "name=" + name}, headArgs, []string{"-f", "query=" + query})
 	out, runErr := g.runGH(ctx, cwd, args...)
 	var raw struct {
@@ -695,7 +909,10 @@ func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePR
 }
 
 func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequestIdentity, error) {
-	ref := prRefArg(in.Target)
+	ref, err := prRefArg(in.Target)
+	if err != nil {
+		return PullRequestIdentity{}, err
+	}
 	if in.Ready != nil {
 		readyArgs := []string{"pr", "ready"}
 		if ref != "" {
@@ -744,14 +961,20 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 	if body != "" {
 		if reviewThreadID != "" {
 			const replyMut = "mutation($id:ID!,$body:String!){addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id,body:$body}){comment{id}}}"
-			replyArgs := appendGHHostArg([]string{"api", "graphql"}, target.Host)
+			replyArgs, err := appendGHHostArg([]string{"api", "graphql"}, target.Host)
+			if err != nil {
+				return false, nil, err
+			}
 			replyArgs = append(replyArgs, "-f", "query="+replyMut, "-f", "id="+reviewThreadID, "-f", "body="+body)
 			if _, err := g.runGH(ctx, cwd, replyArgs...); err != nil {
 				return false, nil, err
 			}
 			replied = true
 		} else {
-			args := prArgs("comment", target)
+			args, err := prArgs("comment", target)
+			if err != nil {
+				return false, nil, err
+			}
 			args = append(args, "--body", body)
 			if _, err := g.runGH(ctx, cwd, args...); err != nil {
 				return false, nil, err
@@ -764,7 +987,10 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 		if !*resolved {
 			mutation = "mutation($id:ID!){unresolveReviewThread(input:{threadId:$id}){thread{isResolved}}}"
 		}
-		resolveArgs := appendGHHostArg([]string{"api", "graphql"}, target.Host)
+		resolveArgs, err := appendGHHostArg([]string{"api", "graphql"}, target.Host)
+		if err != nil {
+			return replied, nil, err
+		}
 		resolveArgs = append(resolveArgs, "-f", "query="+mutation, "-f", "id="+reviewThreadID)
 		if _, err := g.runGH(ctx, cwd, resolveArgs...); err != nil {
 			return replied, nil, err
@@ -794,8 +1020,12 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 		}
 	}
 	if len(in.Comments) > 0 || in.ExpectedHeadSHA != "" {
-		if target.Repository == "" || target.Number == 0 {
+		if target.Repository == "" || target.Number <= 0 {
 			return PullRequestIdentity{}, fmt.Errorf("repository and pull request number are required for this pull request review")
+		}
+		owner, repo, err := validateGitHubRepo(target.Repository)
+		if err != nil {
+			return PullRequestIdentity{}, err
 		}
 		event := "COMMENT"
 		switch in.Verdict {
@@ -846,15 +1076,21 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 		if err != nil {
 			return PullRequestIdentity{}, err
 		}
-		endpoint := fmt.Sprintf("repos/%s/pulls/%d/reviews", target.Repository, target.Number)
-		apiArgs := appendGHHostArg([]string{"api", "--method", "POST"}, target.Host)
+		endpoint := fmt.Sprintf("repos/%s/%s/pulls/%d/reviews", url.PathEscape(owner), url.PathEscape(repo), target.Number)
+		apiArgs, err := appendGHHostArg([]string{"api", "--method", "POST"}, target.Host)
+		if err != nil {
+			return PullRequestIdentity{}, err
+		}
 		apiArgs = append(apiArgs, endpoint, "--input", "-")
 		if _, err := g.runGHWithInput(ctx, in.Cwd, rawBody, apiArgs...); err != nil {
 			return PullRequestIdentity{}, err
 		}
 		return target, nil
 	}
-	args := prArgs("review", target)
+	args, err := prArgs("review", target)
+	if err != nil {
+		return PullRequestIdentity{}, err
+	}
 	switch in.Verdict {
 	case "approve":
 		args = append(args, "--approve")
@@ -883,7 +1119,11 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 		}
 	}
 	args := []string{"pr", "merge"}
-	if ref := prRefArg(in.Target); ref != "" {
+	ref, err := prRefArg(in.Target)
+	if err != nil {
+		return PullRequestIdentity{}, nil, err
+	}
+	if ref != "" {
 		args = append(args, ref)
 	}
 	if in.ExpectedHeadSHA != "" {
@@ -919,7 +1159,11 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 	if tailLines > 2000 {
 		tailLines = 2000
 	}
-	args := append(prArgs("checks", target), "--json", "name,state,link")
+	args, err := prArgs("checks", target)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, "--json", "name,state,link")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return nil, err
@@ -945,7 +1189,11 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 			if jobID != "" {
 				logArgs = []string{"run", "view", "--job", jobID, "--log"}
 			}
-			if rawLog, err := g.runGH(ctx, cwd, appendGHRepoArg(logArgs, target)...); err == nil {
+			logArgs, err := appendGHRepoArg(logArgs, target)
+			if err != nil {
+				return nil, err
+			}
+			if rawLog, err := g.runGH(ctx, cwd, logArgs...); err == nil {
 				log, cut := tailLog(string(rawLog), tailLines)
 				logPtr, truncated = &log, cut
 			} else {
@@ -964,7 +1212,10 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error) {
-	args := prArgs("checks", target)
+	args, err := prArgs("checks", target)
+	if err != nil {
+		return nil, err
+	}
 	args = append(args, "--json", "name,state,link")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
@@ -998,8 +1249,11 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 				continue
 			}
 			seen["job:"+jobID] = true
-			rerunArgs := []string{"run", "rerun", "--job", jobID}
-			if _, err := g.runGH(ctx, cwd, appendGHRepoArg(rerunArgs, target)...); err != nil {
+			rerunArgs, err := appendGHRepoArg([]string{"run", "rerun", "--job", jobID}, target)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
 				msg := err.Error()
 				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
 			} else {
@@ -1012,8 +1266,11 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 				continue
 			}
 			seen["run:"+runID] = true
-			rerunArgs := []string{"run", "rerun", runID, "--failed"}
-			if _, err := g.runGH(ctx, cwd, appendGHRepoArg(rerunArgs, target)...); err != nil {
+			rerunArgs, err := appendGHRepoArg([]string{"run", "rerun", runID, "--failed"}, target)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
 				msg := err.Error()
 				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
 			} else {
@@ -1048,7 +1305,11 @@ func (g *GitHubClient) ListIssues(ctx context.Context, cwd, state, query string,
 }
 
 func (g *GitHubClient) ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error) {
-	out, err := g.runGH(ctx, cwd, "issue", "view", keyOrURL, "--json", "number,title,body,url,state,labels,assignees,updatedAt")
+	ref, err := validateGitHubIssueRef(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	out, err := g.runGH(ctx, cwd, "issue", "view", "--json", "number,title,body,url,state,labels,assignees,updatedAt", "--", ref)
 	if err != nil {
 		return IssueItem{}, err
 	}
@@ -1115,24 +1376,32 @@ func (g *GitHubClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body str
 	if internal {
 		return IssueItem{}, unsupported(KindGitHub, "internal-only issue comments")
 	}
-	if _, err := g.runGH(ctx, cwd, "issue", "comment", keyOrURL, "--body", body); err != nil {
+	ref, err := validateGitHubIssueRef(keyOrURL)
+	if err != nil {
 		return IssueItem{}, err
 	}
-	return g.ReadIssue(ctx, cwd, keyOrURL)
+	if _, err := g.runGH(ctx, cwd, "issue", "comment", "--body", body, "--", ref); err != nil {
+		return IssueItem{}, err
+	}
+	return g.ReadIssue(ctx, cwd, ref)
 }
 
 func (g *GitHubClient) SetIssueState(ctx context.Context, cwd, keyOrURL, state string) (IssueItem, error) {
+	ref, err := validateGitHubIssueRef(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "closed", "close":
-		if _, err := g.runGH(ctx, cwd, "issue", "close", keyOrURL); err != nil {
+		if _, err := g.runGH(ctx, cwd, "issue", "close", "--", ref); err != nil {
 			return IssueItem{}, err
 		}
 	case "open", "reopen":
-		if _, err := g.runGH(ctx, cwd, "issue", "reopen", keyOrURL); err != nil {
+		if _, err := g.runGH(ctx, cwd, "issue", "reopen", "--", ref); err != nil {
 			return IssueItem{}, err
 		}
 	default:
 		return IssueItem{}, fmt.Errorf("unsupported GitHub issue state %q (expected open or closed)", state)
 	}
-	return g.ReadIssue(ctx, cwd, keyOrURL)
+	return g.ReadIssue(ctx, cwd, ref)
 }

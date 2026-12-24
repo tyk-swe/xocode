@@ -476,3 +476,168 @@ esac
 		t.Fatalf("review thread comments did not paginate past page 1: %+v", res.ReviewThreads)
 	}
 }
+
+func TestGitHubClientRejectsFlagInjectionAndPathTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "gh.log")
+	bin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+echo "ARGS:$*" >> "` + logFile + `"
+case "$1 $2" in
+  "issue view")
+    echo '{"number":42,"title":"Bug","body":"details","url":"https://github.com/owner/my.repo/issues/42","state":"OPEN"}'
+    ;;
+  "issue comment"|"issue close"|"issue reopen")
+    exit 0
+    ;;
+  "pr checks")
+    echo '[{"name":"bad-run","state":"FAILURE","link":"https://evil.example/actions/runs/--help"},{"name":"bad-job","state":"FAILURE","link":"https://github.com/owner/my.repo/actions/runs/12345/job/--help"},{"name":"good","state":"FAILURE","link":"https://ghe.corp.example:8443/owner/my.repo/actions/runs/555/job/777?check_suite_focus=true#step:1:1"}]'
+    ;;
+  "run view")
+    echo "job log output"
+    ;;
+  "run rerun")
+    exit 0
+    ;;
+  "api --method")
+    cat >/dev/null
+    echo '{"id":1}'
+    ;;
+  "api graphql")
+    echo '{"data":{"repository":{"n0":null}}}'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+	ctx := t.Context()
+
+	for _, badIssue := range []string{"", "--help", "-R", "0", "#0", "abc", "42 --web", "ftp://github.com/owner/repo/issues/42", "https://github.com/owner/../../evil/issues/42"} {
+		if _, err := client.ReadIssue(ctx, dir, badIssue); err == nil {
+			t.Errorf("ReadIssue accepted %q", badIssue)
+		}
+		if _, err := client.CommentIssue(ctx, dir, badIssue, "note", false); err == nil {
+			t.Errorf("CommentIssue accepted %q", badIssue)
+		}
+		if _, err := client.SetIssueState(ctx, dir, badIssue, "closed"); err == nil {
+			t.Errorf("SetIssueState accepted %q", badIssue)
+		}
+	}
+
+	for _, badRepo := range []string{"owner/repo/../../user?ignored=", "owner/..", "owner/.", "../repo", "-owner/repo", "owner/-repo", "owner/repo#frag", "owner/repo name", "onlyone"} {
+		target := PullRequestIdentity{Host: "github.com", Repository: badRepo, Number: 1}
+		if _, err := client.ReviewPR(ctx, ReviewPRInput{
+			Cwd:      dir,
+			Target:   target,
+			Verdict:  "comment",
+			Comments: []ReviewLineComment{{Path: "a.go", Line: 1, Body: "note"}},
+		}); err == nil {
+			t.Errorf("ReviewPR accepted repository %q", badRepo)
+		}
+		if _, err := client.ReadPR(ctx, dir, target, nil); err == nil {
+			t.Errorf("ReadPR accepted repository %q", badRepo)
+		}
+		if _, err := client.ReadPRs(ctx, dir, PullRequestBatch{PullRequestIdentity: target, Numbers: []int{1}}); err == nil {
+			t.Errorf("ReadPRs accepted repository %q", badRepo)
+		}
+	}
+
+	for _, badHost := range []string{"--hostname", "-evil.example", "github.com/evil", "github.com evil", "ghe.example:notaport", "ghe.example:99999"} {
+		target := PullRequestIdentity{Host: badHost, Repository: "owner/repo", Number: 1}
+		if _, err := client.ReviewPR(ctx, ReviewPRInput{
+			Cwd:      dir,
+			Target:   target,
+			Verdict:  "comment",
+			Comments: []ReviewLineComment{{Path: "a.go", Line: 1, Body: "note"}},
+		}); err == nil {
+			t.Errorf("ReviewPR accepted host %q", badHost)
+		}
+		if _, err := client.ReadPRs(ctx, dir, PullRequestBatch{PullRequestIdentity: target, Numbers: []int{1}}); err == nil {
+			t.Errorf("ReadPRs accepted host %q", badHost)
+		}
+		if _, _, err := client.RespondPR(ctx, dir, target, "PRRT_1", "reply", nil); err == nil {
+			t.Errorf("RespondPR accepted host %q", badHost)
+		}
+	}
+
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		raw, _ := os.ReadFile(logFile)
+		t.Fatalf("invalid inputs must be rejected before invoking gh, got log:\n%s", raw)
+	}
+
+	for _, validIssue := range []string{"42", "#42", "https://github.com/owner/my.repo/issues/42", "https://ghe.corp.example:8443/owner/my.repo/issues/42"} {
+		if _, err := client.ReadIssue(ctx, dir, validIssue); err != nil {
+			t.Errorf("ReadIssue(%q) failed: %v", validIssue, err)
+		}
+	}
+	if _, err := client.CommentIssue(ctx, dir, "#42", "hello", false); err != nil {
+		t.Fatalf("CommentIssue valid ref: %v", err)
+	}
+	if _, err := client.SetIssueState(ctx, dir, "42", "closed"); err != nil {
+		t.Fatalf("SetIssueState valid ref: %v", err)
+	}
+
+	gheTarget := PullRequestIdentity{Host: "ghe.corp.example:8443", Repository: "owner/my.repo", Number: 7}
+	if _, err := client.ReviewPR(ctx, ReviewPRInput{
+		Cwd:      dir,
+		Target:   gheTarget,
+		Verdict:  "comment",
+		Comments: []ReviewLineComment{{Path: "a.go", Line: 1, Body: "nit"}},
+	}); err != nil {
+		t.Fatalf("ReviewPR valid GHE target: %v", err)
+	}
+	if _, err := client.ReadPRs(ctx, dir, PullRequestBatch{
+		PullRequestIdentity: PullRequestIdentity{Host: "ghe.corp.example:8443", Repository: "owner/.github"},
+		Numbers:             []int{7},
+	}); err != nil {
+		t.Fatalf("ReadPRs valid dot-repo: %v", err)
+	}
+
+	logs, err := client.CILogs(ctx, dir, gheTarget, "", 20)
+	if err != nil {
+		t.Fatalf("CILogs: %v", err)
+	}
+	if len(logs) != 3 {
+		t.Fatalf("expected 3 check entries, got %+v", logs)
+	}
+	if logs[0].Log != nil {
+		t.Fatalf("non-numeric run ID should not fetch logs: %+v", logs[0])
+	}
+	if logs[2].Log == nil || !strings.Contains(*logs[2].Log, "job log output") {
+		t.Fatalf("valid Actions URL with query/fragment should fetch logs: %+v", logs[2])
+	}
+
+	reruns, err := client.CIRerun(ctx, dir, gheTarget, "bad-run")
+	if err != nil || len(reruns) != 1 || reruns[0].Rerun {
+		t.Fatalf("CIRerun for non-numeric run ID should not rerun: %+v, %v", reruns, err)
+	}
+
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	if strings.Contains(logText, "--help") {
+		t.Fatalf("gh must never receive injected --help flag, got:\n%s", logText)
+	}
+	for _, want := range []string{
+		"ARGS:issue view --json number,title,body,url,state,labels,assignees,updatedAt -- 42",
+		"ARGS:issue comment --body hello -- #42",
+		"ARGS:issue close -- 42",
+		"ARGS:api --method POST --hostname ghe.corp.example:8443 repos/owner/my.repo/pulls/7/reviews --input -",
+		"ARGS:run view --job 777 --log --repo ghe.corp.example:8443/owner/my.repo",
+	} {
+		if !strings.Contains(logText, want) {
+			t.Errorf("expected %q in gh log, got:\n%s", want, logText)
+		}
+	}
+}
