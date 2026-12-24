@@ -62,9 +62,11 @@ const instructions = "xocode orchestrates threads, sub-agents, worktrees, workfl
 
 type registeredTool struct {
 	*mcp.Tool
-	enabled  bool
-	contract func() (toolContract, error)
-	call     mcp.ToolHandler
+	enabled    bool
+	threadOnly bool
+	hostOnly   bool
+	contract   func() (toolContract, error)
+	call       mcp.ToolHandler
 }
 
 type toolkitBuilder struct {
@@ -267,9 +269,20 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 }
 
 func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
-	server := mcp.NewServer(implementation, &mcp.ServerOptions{
+	serverOpts := &mcp.ServerOptions{
 		Instructions: instructions,
-	})
+	}
+	if scope.isExternal() {
+		caps := &mcp.ServerCapabilities{}
+		caps.AddExtension(eventsExtensionName, map[string]any{
+			"endpoint":     eventsBasePath,
+			"transports":   []string{"poll", "sse", "webhook"},
+			"leaseSeconds": int(defaultEventLeaseDuration.Seconds()),
+			"bufferSize":   maxEventBufferSize,
+		})
+		serverOpts.Capabilities = caps
+	}
+	server := mcp.NewServer(implementation, serverOpts)
 	b := &toolkitBuilder{
 		backend:   backend,
 		scope:     scope,
@@ -325,6 +338,25 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 	}
 
 	for _, t := range b.tools {
+		if scope.isExternal() {
+			denyErr := scope.allowsTool(t)
+			if request.listing() {
+				if !t.enabled || denyErr != nil {
+					continue
+				}
+			} else if called := request.calledTool(); called != "" {
+				if called != t.Name {
+					continue
+				}
+				if denyErr != nil {
+					errToReturn := denyErr
+					server.AddTool(t.Tool, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						return errorToolResult(errToReturn), nil
+					})
+					continue
+				}
+			}
+		}
 		if !t.enabled {
 			continue
 		}

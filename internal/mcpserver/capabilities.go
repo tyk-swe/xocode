@@ -80,9 +80,37 @@ type capabilitiesOutput struct {
 }
 
 func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilitiesInput) (capabilitiesOutput, error) {
-	proj, err := b.projection(ctx, b.scope.ThreadID)
-	if err != nil {
-		return capabilitiesOutput{}, err
+	var proj domain.ThreadProjection
+	var parentID *domain.ThreadID
+	var inheritedProvider *domain.ProviderInstanceID
+	var inheritedModel *string
+	if b.scope.ThreadID != "" {
+		var err error
+		proj, err = b.projection(ctx, b.scope.ThreadID)
+		if err != nil {
+			return capabilitiesOutput{}, err
+		}
+		tid := proj.Thread.ID
+		pid := proj.Thread.ProviderInstanceID
+		model := proj.Thread.ModelSelection.Model
+		parentID = &tid
+		inheritedProvider = &pid
+		inheritedModel = &model
+	} else {
+		proj = domain.ThreadProjection{Thread: b.scope.externalCallerThread()}
+		if b.backend.Config != nil {
+			sel := b.backend.Config().DefaultModelSelection()
+			proj.Thread.ProviderInstanceID = sel.InstanceID
+			proj.Thread.ModelSelection = sel
+			if sel.InstanceID != "" {
+				pid := sel.InstanceID
+				inheritedProvider = &pid
+			}
+			if sel.Model != "" {
+				model := sel.Model
+				inheritedModel = &model
+			}
+		}
 	}
 	favorites, err := b.backend.Store.Favorites().List(ctx)
 	if err != nil {
@@ -105,22 +133,20 @@ func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilit
 	slices.SortFunc(providers, func(a, b providerCapability) int {
 		return cmp.Compare(a.ProviderInstanceID, b.ProviderInstanceID)
 	})
-	tid := proj.Thread.ID
-	pid := proj.Thread.ProviderInstanceID
-	model := proj.Thread.ModelSelection.Model
+	isThread := b.scope.ThreadID != ""
 	return capabilitiesOutput{
-		ParentThreadID:              &tid,
-		InheritedProviderInstanceID: &pid,
-		InheritedModel:              &model,
+		ParentThreadID:              parentID,
+		InheritedProviderInstanceID: inheritedProvider,
+		InheritedModel:              inheritedModel,
 		InheritedOptions:            proj.Thread.ModelSelection.Options,
 		RuntimeMode:                 proj.Thread.RuntimeMode,
 		InteractionMode:             proj.Thread.InteractionMode,
 		Providers:                   providers,
 		Features: capabilitiesFeatures{
-			AppOwnedSubagents:     !b.scope.IsSubagent,
+			AppOwnedSubagents:     isThread && !b.scope.IsSubagent,
 			AsyncPolling:          true,
 			Cancellation:          true,
-			BatchThreadCreation:   !b.scope.IsSubagent,
+			BatchThreadCreation:   isThread && !b.scope.IsSubagent,
 			ThreadManagement:      true,
 			IncrementalThreadRead: true,
 			ScheduledTasks:        b.backend.Scheduler != nil && !b.scope.IsSubagent,
@@ -131,7 +157,7 @@ func (b *toolkitBuilder) handleCapabilities(ctx context.Context, input capabilit
 			PullRequests:          b.scope.ForgeAvailable,
 			Issues:                b.scope.ForgeAvailable || b.scope.IssueTracker,
 			BackgroundWait:        b.scope.BackgroundWait,
-			Attachments:           b.backend.Attachments != nil,
+			Attachments:           isThread && b.backend.Attachments != nil,
 		},
 	}, nil
 }

@@ -28,6 +28,62 @@ type InvocationScope struct {
 	ExposureMode       string
 	GrantedServers     []string
 	ServerErrors       map[string]string
+	ExternalScope      domain.ExternalMCPScope
+	ExternalTokenID    domain.ExternalMCPTokenID
+}
+
+func (s InvocationScope) isExternal() bool {
+	return s.ExternalScope != ""
+}
+
+func (s InvocationScope) externalRuntimeCeiling() domain.RuntimeMode {
+	switch s.ExternalScope {
+	case domain.ExternalMCPScopeFullAccess:
+		return domain.RuntimeModeFullAccess
+	case domain.ExternalMCPScopeWorkspaceWrite:
+		return domain.RuntimeModeAuto
+	default:
+		return domain.RuntimeModeApprovalRequired
+	}
+}
+
+func (s InvocationScope) externalInteractionCeiling() domain.InteractionMode {
+	if s.ExternalScope == domain.ExternalMCPScopeReadOnly {
+		return domain.InteractionModePlan
+	}
+	return domain.InteractionModeDefault
+}
+
+func (s InvocationScope) externalHasHostAccess() bool {
+	return s.ExternalScope == domain.ExternalMCPScopeFullAccess
+}
+
+func (s InvocationScope) externalCallerThread() domain.AppThread {
+	return domain.AppThread{
+		RuntimeMode:     s.externalRuntimeCeiling(),
+		InteractionMode: s.externalInteractionCeiling(),
+	}
+}
+
+func (s InvocationScope) allowsTool(t registeredTool) error {
+	if !s.isExternal() {
+		return nil
+	}
+	if t.threadOnly {
+		return requireThreadScope(s, t.Name)
+	}
+	isReadOnly := t.Annotations != nil && t.Annotations.ReadOnlyHint
+	switch s.ExternalScope {
+	case domain.ExternalMCPScopeReadOnly:
+		if !isReadOnly {
+			return failf(ErrCodeCapabilityDenied, "%s requires at least workspace-write scope (current scope: read-only)", t.Name)
+		}
+	case domain.ExternalMCPScopeWorkspaceWrite:
+		if t.hostOnly {
+			return failf(ErrCodeCapabilityDenied, "%s requires full-access scope (current scope: workspace-write)", t.Name)
+		}
+	}
+	return nil
 }
 
 func clampPositiveInt(value, defaultVal, maxVal int) int {
@@ -74,6 +130,20 @@ func assertModeCeiling(caller domain.AppThread, requestedRuntime domain.RuntimeM
 }
 
 func (b *toolkitBuilder) callerCeiling(ctx context.Context, target domain.ThreadID) (*domain.PermissionCeiling, error) {
+	if b.scope.isExternal() {
+		if b.scope.ExternalScope == domain.ExternalMCPScopeReadOnly {
+			return nil, fail(ErrCodeCapabilityDenied, "write operations require at least workspace-write scope (current scope: read-only)")
+		}
+		targetProj, err := b.projection(ctx, target)
+		if err != nil {
+			return nil, err
+		}
+		caller := b.scope.externalCallerThread()
+		if err := assertModeCeiling(caller, targetProj.Thread.RuntimeMode, targetProj.Thread.InteractionMode); err != nil {
+			return nil, err
+		}
+		return &domain.PermissionCeiling{RuntimeMode: caller.RuntimeMode, InteractionMode: caller.InteractionMode}, nil
+	}
 	if b.scope.ThreadID == "" || b.scope.ThreadID == target {
 		return nil, nil
 	}
@@ -92,6 +162,12 @@ func (b *toolkitBuilder) callerCeiling(ctx context.Context, target domain.Thread
 }
 
 func requireFullOrDefaultCaller(ctx context.Context, backend Backend, scope InvocationScope, op string) (domain.ThreadProjection, error) {
+	if scope.isExternal() {
+		if scope.ExternalScope == domain.ExternalMCPScopeReadOnly {
+			return domain.ThreadProjection{}, failf(ErrCodeCapabilityDenied, "%s requires at least workspace-write scope (current scope: read-only)", op)
+		}
+		return domain.ThreadProjection{Thread: scope.externalCallerThread()}, nil
+	}
 	if err := requireThreadScope(scope, op); err != nil {
 		return domain.ThreadProjection{}, err
 	}
@@ -173,6 +249,12 @@ func (b *toolkitBuilder) checkNewThread(caller domain.AppThread, model domain.Mo
 }
 
 func requireHostAccessCaller(ctx context.Context, backend Backend, scope InvocationScope, op string) error {
+	if scope.isExternal() {
+		if scope.externalHasHostAccess() {
+			return nil
+		}
+		return failf(ErrCodeCapabilityDenied, "%s requires full-access scope (current scope: %s)", op, scope.ExternalScope)
+	}
 	caller, err := requireFullOrDefaultCaller(ctx, backend, scope, op)
 	if err != nil {
 		return err
@@ -188,4 +270,16 @@ func addHostTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Co
 		}
 		return fn(ctx, input)
 	}, enabled, annotations, description+" Full-access caller outside plan mode only.")
+	b.tools[len(b.tools)-1].hostOnly = true
+}
+
+func addThreadTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Context, In) (Out, error), enabled bool, annotations *mcp.ToolAnnotations, description string) {
+	addTool(b, name, func(ctx context.Context, input In) (Out, error) {
+		if err := requireThreadScope(b.scope, name); err != nil {
+			var zero Out
+			return zero, err
+		}
+		return fn(ctx, input)
+	}, enabled && b.scope.ThreadID != "", annotations, description)
+	b.tools[len(b.tools)-1].threadOnly = true
 }

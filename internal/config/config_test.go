@@ -651,3 +651,38 @@ pr_copy = "anthropic/claude-sonnet-4"
 		})
 	}
 }
+
+func TestExternalMCPConfigRoundTripAndValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	cfg := DefaultConfig(dir)
+	if cfg.MCP.Enabled() {
+		t.Fatal("external MCP should be disabled by default")
+	}
+	cfg.MCP = ExternalMCPConfig{
+		BindAddress:        "127.0.0.1",
+		Port:               4319,
+		AllowLocalWebhooks: true,
+	}
+	if !cfg.MCP.Enabled() || cfg.MCP.ListenAddr() != "127.0.0.1:4319" {
+		t.Fatalf("unexpected ExternalMCPConfig: %+v addr=%q", cfg.MCP, cfg.MCP.ListenAddr())
+	}
+	check.NoError(t, Save(cfg), "Save")
+	loaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+	if loaded.MCP != cfg.MCP {
+		t.Fatalf("loaded.MCP = %+v, want %+v", loaded.MCP, cfg.MCP)
+	}
+
+	badPort := cfg
+	badPort.MCP.Port = 70000
+	if err := Validate(badPort); err == nil {
+		t.Fatal("expected invalid port error")
+	}
+
+	badBind := cfg
+	badBind.MCP.BindAddress = "127.0.0.1:4319"
+	if err := Validate(badBind); err == nil {
+		t.Fatal("expected bind_address with port error")
+	}
+}

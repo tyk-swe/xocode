@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -203,6 +205,40 @@ func (t TextGenerationConfig) ModelFor(feature string) string {
 	)
 }
 
+type ExternalMCPConfig struct {
+	BindAddress        string `toml:"bind_address,omitempty" json:"bindAddress,omitempty"`
+	Port               int    `toml:"port,omitempty" json:"port,omitempty"`
+	AllowLocalWebhooks bool   `toml:"allow_local_webhooks,omitempty" json:"allowLocalWebhooks,omitempty"`
+}
+
+func (m ExternalMCPConfig) Enabled() bool {
+	return strings.TrimSpace(m.BindAddress) != "" || m.Port > 0
+}
+
+func (m ExternalMCPConfig) ListenAddr() string {
+	if !m.Enabled() {
+		return ""
+	}
+	host := cmp.Or(strings.TrimSpace(m.BindAddress), "127.0.0.1")
+	return net.JoinHostPort(host, strconv.Itoa(m.Port))
+}
+
+func validateExternalMCP(m ExternalMCPConfig) error {
+	if m.Port < 0 || m.Port > 65535 {
+		return fmt.Errorf("invalid mcp.port %d: expected 0..65535", m.Port)
+	}
+	host := strings.TrimSpace(m.BindAddress)
+	if host != "" {
+		if strings.ContainsAny(host, " \t\r\n/") {
+			return fmt.Errorf("invalid mcp.bind_address %q", m.BindAddress)
+		}
+		if _, _, err := net.SplitHostPort(host); err == nil {
+			return fmt.Errorf("invalid mcp.bind_address %q: specify port in mcp.port instead", m.BindAddress)
+		}
+	}
+	return nil
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -215,6 +251,7 @@ type Config struct {
 	WorktreeCleanup             WorktreeCleanupConfig                                `toml:"worktree_cleanup" json:"worktreeCleanup"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
+	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
@@ -366,6 +403,14 @@ func LoadFromDir(homeDir string) (Config, error) {
 	}
 	cfg.TextGeneration = normalizeTextGeneration(parsed.TextGeneration)
 	if err := validateTextGeneration(cfg.TextGeneration); err != nil {
+		return Config{}, err
+	}
+	cfg.MCP = ExternalMCPConfig{
+		BindAddress:        strings.TrimSpace(parsed.MCP.BindAddress),
+		Port:               parsed.MCP.Port,
+		AllowLocalWebhooks: parsed.MCP.AllowLocalWebhooks,
+	}
+	if err := validateExternalMCP(cfg.MCP); err != nil {
 		return Config{}, err
 	}
 	if len(parsed.MCPServers) > 0 {
@@ -581,6 +626,9 @@ func Validate(cfg Config) error {
 		return err
 	}
 	if err := validateTextGeneration(cfg.TextGeneration); err != nil {
+		return err
+	}
+	if err := validateExternalMCP(cfg.MCP); err != nil {
 		return err
 	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {

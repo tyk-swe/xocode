@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -19,15 +22,57 @@ const (
 	ACPMCPCallCommand = "acp-mcp-call"
 )
 
-func newToolServer(homeDir string) (*mcpserver.Server, error) {
+func newToolServer(homeDir string, mcpCfg config.ExternalMCPConfig) (*mcpserver.Server, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("locate the xocode executable: %w", err)
 	}
 	return mcpserver.New(mcpserver.Config{
-		RunDir: filepath.Join(homeDir, config.RunDirName),
-		Bridge: []string{executable, MCPBridgeCommand},
+		RunDir:             filepath.Join(homeDir, config.RunDirName),
+		Bridge:             []string{executable, MCPBridgeCommand},
+		ExternalAddr:       mcpCfg.ListenAddr(),
+		AllowLocalWebhooks: mcpCfg.AllowLocalWebhooks,
 	}), nil
+}
+
+func (a *App) ExternalMCPURL() string {
+	if a.tools == nil {
+		return ""
+	}
+	return a.tools.ExternalURL()
+}
+
+func (a *App) CreateExternalMCPToken(ctx context.Context, label string, scope domain.ExternalMCPScope, ttl time.Duration) (domain.ExternalMCPTokenCreateResult, error) {
+	if !domain.ValidExternalMCPScope(scope) {
+		return domain.ExternalMCPTokenCreateResult{}, fmt.Errorf("invalid MCP scope %q", scope)
+	}
+	if ttl <= 0 {
+		ttl = domain.DefaultExternalMCPTokenTTL
+	}
+	now := time.Now().UTC()
+	tok := domain.ExternalMCPToken{
+		ID:        domain.NewExternalMCPTokenID(),
+		Label:     strings.TrimSpace(label),
+		Scope:     scope,
+		CreatedAt: now,
+		ExpiresAt: now.Add(ttl),
+	}
+	secret := "xo_mcp_" + rand.Text()
+	if err := a.store.MCPTokens().Create(ctx, tok, secret); err != nil {
+		return domain.ExternalMCPTokenCreateResult{}, err
+	}
+	return domain.ExternalMCPTokenCreateResult{Token: tok, Secret: secret}, nil
+}
+
+func (a *App) ListExternalMCPTokens(ctx context.Context, includeRevoked bool) ([]domain.ExternalMCPToken, error) {
+	return a.store.MCPTokens().List(ctx, includeRevoked)
+}
+
+func (a *App) RevokeExternalMCPToken(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
+	if a.tools != nil {
+		return a.tools.RevokeExternalToken(ctx, id)
+	}
+	return a.store.MCPTokens().Revoke(ctx, id, time.Now().UTC())
 }
 
 func (a *App) serveTools() error {

@@ -192,7 +192,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
-	if a.tools, err = newToolServer(cfg.HomeDir); err != nil {
+	if a.tools, err = newToolServer(cfg.HomeDir, cfg.MCP); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a.engine, err = orchestrator.NewEngine(orchestrator.EngineConfig{

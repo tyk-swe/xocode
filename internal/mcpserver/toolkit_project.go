@@ -135,14 +135,20 @@ func (b *toolkitBuilder) validateProjectSettings(ctx context.Context, model *dom
 	if model == nil {
 		return nil
 	}
-	caller, err := b.projection(ctx, b.scope.ThreadID)
-	if err != nil {
-		return err
+	var callerThread domain.AppThread
+	if b.scope.ThreadID != "" {
+		caller, err := b.projection(ctx, b.scope.ThreadID)
+		if err != nil {
+			return err
+		}
+		callerThread = caller.Thread
+	} else {
+		callerThread = b.scope.externalCallerThread()
 	}
 	if _, ok := b.backend.Registry.Get(model.InstanceID); !ok {
 		return failf(ErrCodeProviderUnavailable, "provider %q is not registered", model.InstanceID)
 	}
-	return b.checkModelOptions(ctx, caller.Thread, *model, model.Options)
+	return b.checkModelOptions(ctx, callerThread, *model, model.Options)
 }
 
 func (b *toolkitBuilder) handleProjectCreate(ctx context.Context, input projectCreateInput) (domain.Project, error) {
@@ -345,13 +351,28 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 }
 
 func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInput) (any, error) {
-	caller, err := b.projection(ctx, b.scope.ThreadID)
-	if err != nil {
-		return nil, err
+	var callerThread domain.AppThread
+	callerKey := string(b.scope.ThreadID)
+	if b.scope.ThreadID != "" {
+		caller, err := b.projection(ctx, b.scope.ThreadID)
+		if err != nil {
+			return nil, err
+		}
+		callerThread = caller.Thread
+	} else {
+		callerThread = b.scope.externalCallerThread()
+		callerKey = string(b.scope.ExternalTokenID)
+		if b.backend.Config != nil {
+			callerThread.ModelSelection = b.backend.Config().DefaultModelSelection()
+			callerThread.ProviderInstanceID = callerThread.ModelSelection.InstanceID
+		} else if adapters := b.backend.Registry.List(); len(adapters) > 0 {
+			callerThread.ProviderInstanceID = adapters[0].InstanceID()
+			callerThread.ModelSelection = domain.ModelSelection{InstanceID: adapters[0].InstanceID()}
+		}
 	}
 	cmdID := domain.NewCommandID()
 	if reqID := strings.TrimSpace(input.ClientRequestID); reqID != "" {
-		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", b.scope.ThreadID, reqID))
+		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", callerKey, reqID))
 		receipt, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, cmdID)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
@@ -364,16 +385,16 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 			return launchResult(proj, input), nil
 		}
 	}
-	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), caller.Thread.RuntimeMode)
-	im := cmp.Or(domain.InteractionMode(input.InteractionMode), caller.Thread.InteractionMode)
-	model := caller.Thread.ModelSelection
+	rm := cmp.Or(domain.RuntimeMode(input.RuntimeMode), callerThread.RuntimeMode)
+	im := cmp.Or(domain.InteractionMode(input.InteractionMode), callerThread.InteractionMode)
+	model := callerThread.ModelSelection
 	if input.ModelSelection != nil {
-		model = orchestrator.InheritModelSelection(*input.ModelSelection, caller.Thread.ModelSelection)
-		if err := b.checkModelOptions(ctx, caller.Thread, model, input.ModelSelection.Options); err != nil {
+		model = orchestrator.InheritModelSelection(*input.ModelSelection, callerThread.ModelSelection)
+		if err := b.checkModelOptions(ctx, callerThread, model, input.ModelSelection.Options); err != nil {
 			return nil, err
 		}
 	}
-	caps, err := b.checkNewThread(caller.Thread, model, rm, im)
+	caps, err := b.checkNewThread(callerThread, model, rm, im)
 	if err != nil {
 		return nil, err
 	}
@@ -384,7 +405,7 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 		if strings.TrimSpace(input.WorkspaceStrategy.WorktreePath) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "existing_worktree requires worktreePath")
 		}
-		if err := assertHostAccess(caller.Thread, "xo_thread_launch into an existing_worktree"); err != nil {
+		if err := assertHostAccess(callerThread, "xo_thread_launch into an existing_worktree"); err != nil {
 			return nil, err
 		}
 	}
@@ -396,7 +417,10 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 			return nil, mapOrchestratorError(err)
 		}
 	}
-	pid := cmp.Or(domain.ProjectID(input.ProjectID), caller.Thread.ProjectID)
+	pid := cmp.Or(domain.ProjectID(input.ProjectID), callerThread.ProjectID)
+	if !input.Scratch && pid == "" {
+		return nil, fail(ErrCodeInvalidRequest, "projectId is required outside a thread unless scratch is true")
+	}
 	createIn := orchestrator.CreateThreadInput{
 		CommandID:       cmdID,
 		ProjectID:       pid,
@@ -426,7 +450,7 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 			createIn.CreateWorktree = true
 			createIn.Branch = input.WorkspaceStrategy.Branch
 			createIn.BaseBranch = input.WorkspaceStrategy.BaseRef
-			createIn.RunSetupScripts = hasHostAccess(caller.Thread)
+			createIn.RunSetupScripts = hasHostAccess(callerThread)
 		case "existing_worktree":
 			info, err := os.Stat(ws.WorktreePath)
 			if err != nil || !info.IsDir() {

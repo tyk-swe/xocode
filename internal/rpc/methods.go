@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -291,3 +292,15 @@ const RemoveProjectScript Method[RemoveProjectScriptInput, app.ProjectScriptRemo
 const UsageLimits Method[domain.ProviderInstanceID, []domain.RateLimitSnapshot] = "UsageLimits"
 
 const UsageReport Method[usage.Query, usage.Report] = "UsageReport"
+
+const ExternalMCPURL Method[Empty, string] = "ExternalMCPURL"
+
+type CreateExternalMCPTokenInput struct {
+	Label string
+	Scope domain.ExternalMCPScope
+	TTL   time.Duration
+}
+
+const CreateExternalMCPToken Method[CreateExternalMCPTokenInput, domain.ExternalMCPTokenCreateResult] = "CreateExternalMCPToken"
+const ListExternalMCPTokens Method[bool, []domain.ExternalMCPToken] = "ListExternalMCPTokens"
+const RevokeExternalMCPToken Method[domain.ExternalMCPTokenID, bool] = "RevokeExternalMCPToken"

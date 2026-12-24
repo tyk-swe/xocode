@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -392,4 +393,24 @@ func (c *Client) UsageLimits(ctx context.Context, providerInstanceID domain.Prov
 
 func (c *Client) UsageReport(ctx context.Context, query usage.Query) (usage.Report, error) {
 	return rpc.UsageReport.Invoke(ctx, c, query)
+}
+
+func (c *Client) ExternalMCPURL(ctx context.Context) (string, error) {
+	return rpc.ExternalMCPURL.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) CreateExternalMCPToken(ctx context.Context, label string, scope domain.ExternalMCPScope, ttl time.Duration) (domain.ExternalMCPTokenCreateResult, error) {
+	return rpc.CreateExternalMCPToken.Invoke(ctx, c, rpc.CreateExternalMCPTokenInput{
+		Label: label,
+		Scope: scope,
+		TTL:   ttl,
+	})
+}
+
+func (c *Client) ListExternalMCPTokens(ctx context.Context, includeRevoked bool) ([]domain.ExternalMCPToken, error) {
+	return rpc.ListExternalMCPTokens.Invoke(ctx, c, includeRevoked)
+}
+
+func (c *Client) RevokeExternalMCPToken(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
+	return rpc.RevokeExternalMCPToken.Invoke(ctx, c, id)
 }
