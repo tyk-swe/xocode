@@ -18,6 +18,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/textgen"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -34,6 +35,7 @@ type Backend struct {
 	Forge            forge.Client
 	Trackers         func(context.Context, domain.IssueTracker) (forge.IssueTracker, error)
 	PRGuides         *forge.GuideRunner
+	TextGen          *textgen.Service
 	Config           func() config.Config
 	UpdateConfig     func(func(*config.Config) error) (config.Config, error)
 }

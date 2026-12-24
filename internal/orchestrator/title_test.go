@@ -191,3 +191,51 @@ func TestRegeneratingATitleReportsTheOutcome(t *testing.T) {
 		t.Fatalf("a provider that cannot generate text was asked for a title: %v", err)
 	}
 }
+
+type stubTitleTextGen struct {
+	canGenerate bool
+	calls       atomic.Int32
+	lastModel   string
+	reply       string
+}
+
+func (s *stubTitleTextGen) CanGenerate(domain.ProviderInstanceID) bool {
+	return s.canGenerate
+}
+
+func (s *stubTitleTextGen) GenerateThreadTitle(_ context.Context, _ domain.ProviderInstanceID, fallbackModel, _ string) (string, error) {
+	s.calls.Add(1)
+	s.lastModel = fallbackModel
+	return s.reply, nil
+}
+
+func TestInjectedTextGenHandlesProvidersWithoutNativeTextGenerator(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	stub := &stubTitleTextGen{canGenerate: true, reply: "HTTP Generated Title"}
+	env.engine.Threads.textGen = stub
+
+	plain := mock.New(mock.WithInstanceID("plain-acp"))
+	check.NoError(t, env.engine.Runtime.registry.Register(struct{ provider.ProviderAdapter }{plain}), "register")
+	thread, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      env.project.ID,
+		Title:          "Untitled",
+		ModelSelection: domain.ModelSelection{InstanceID: "plain-acp", Model: "flagship-model"},
+	})
+	check.NoError(t, err, "CreateThread")
+
+	cmd := domain.ThreadTitleRegenerateCommand{BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadTitleRegenerate)}
+	_, err = env.engine.Dispatch(ctx, cmd)
+	check.NoError(t, err, "Dispatch regenerate")
+	check.NoError(t, env.engine.WaitForCommandEffects(ctx, cmd.CommandID), "WaitForCommandEffects")
+
+	if got := env.projection(ctx, thread.Thread.ID).Thread.Title; got != "HTTP Generated Title" {
+		t.Fatalf("title = %q, want HTTP Generated Title", got)
+	}
+	if stub.calls.Load() != 1 {
+		t.Fatalf("expected 1 injected textgen call, got %d", stub.calls.Load())
+	}
+}

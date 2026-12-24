@@ -366,6 +366,10 @@ func (c *Client) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRR
 	return rpc.PullRequest.Invoke(ctx, c, in)
 }
 
+func (c *Client) GenerateCopy(ctx context.Context, in app.CopyRequest) (app.CopyResult, error) {
+	return rpc.GenerateCopy.Invoke(ctx, c, in)
+}
+
 func (c *Client) Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error) {
 	return rpc.Issue.Invoke(ctx, c, in)
 }

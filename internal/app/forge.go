@@ -9,7 +9,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
-	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/textgen"
 )
 
 func value(s *string) string {
@@ -36,10 +36,24 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		})
 		return forge.PRResult{Items: prs, Next: next, Truncated: more}, err
 	case "create":
-		if strings.TrimSpace(value(in.Title)) == "" {
+		title := value(in.Title)
+		body := value(in.Body)
+		if in.Generate && (strings.TrimSpace(title) == "" || strings.TrimSpace(body) == "") {
+			generated, genErr := a.generatePRCopyForWorkspace(ctx, w, in.Base, in.Head)
+			if genErr != nil {
+				return forge.PRResult{}, genErr
+			}
+			if strings.TrimSpace(title) == "" {
+				title = generated.Title
+			}
+			if strings.TrimSpace(body) == "" {
+				body = generated.Body
+			}
+		}
+		if strings.TrimSpace(title) == "" {
 			return forge.PRResult{}, fmt.Errorf("provide a PR title")
 		}
-		pr, created, err := client.CreatePR(ctx, forge.CreatePRInput{Cwd: w.dir, Head: in.Head, Base: in.Base, Title: value(in.Title), Body: value(in.Body), Draft: in.Draft, Labels: in.Labels})
+		pr, created, err := client.CreatePR(ctx, forge.CreatePRInput{Cwd: w.dir, Head: in.Head, Base: in.Base, Title: title, Body: body, Draft: in.Draft, Labels: in.Labels})
 		if created && tid != "" {
 			if _, fail := forge.LinkPR(ctx, a.store, tid, pr.PullRequestIdentity, domain.PRLinkCreated); fail != nil {
 				err = errors.Join(err, fmt.Errorf("link failed: %w", fail))
@@ -193,13 +207,14 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 				return result, err
 			}
 		}
-		adapter, fail := a.registry.MustGet(selection.InstanceID)
-		if fail != nil {
-			return result, fail
-		}
-		if gen, ok := adapter.(provider.TextGenerator); ok {
+		if a.textGen.CanGenerate(selection.InstanceID) {
 			generate = func(ctx context.Context, text string) (string, error) {
-				return gen.GenerateText(ctx, provider.TextRequest{Model: selection.Model, Prompt: text})
+				return a.textGen.Generate(ctx, textgen.Request{
+					Feature:            textgen.FeaturePRGuide,
+					Prompt:             text,
+					FallbackInstanceID: selection.InstanceID,
+					FallbackModel:      selection.Model,
+				})
 			}
 		}
 		status, detail := a.prGuides.StartGuide(ctx, w.dir, id, generate)

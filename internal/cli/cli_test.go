@@ -3464,6 +3464,7 @@ type rpcCountingProxy struct {
 	listThreads       atomic.Int64
 	listThreadsInWait atomic.Int64
 	getThread         atomic.Int64
+	getThreadInWait   atomic.Int64
 	events            atomic.Int64
 }
 
@@ -3503,6 +3504,9 @@ func startRPCCountingProxy(
 			}
 		case getPath:
 			p.getThread.Add(1)
+			if p.events.Load() > 0 {
+				p.getThreadInWait.Add(1)
+			}
 		case eventsPath:
 			p.events.Add(1)
 			if eventsHandler != nil {
@@ -3608,6 +3612,9 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 		}
 		if delta := proxy.getThread.Load() - initialGet; delta != 0 {
 			t.Fatalf("expected 0 steady-state GetThread polls during 1.5s wait, got %d", delta)
+		}
+		if got := proxy.getThreadInWait.Load(); got != 1 {
+			t.Fatalf("expected one thread read for approval and progress, got %d", got)
 		}
 
 		watchCancel()
@@ -4679,4 +4686,123 @@ steps:
 	checkGroup("schedule")
 	checkGroup("workflow", "store")
 	checkGroup("thread")
+}
+
+func TestCLIGitCopyAndPRCreateGenerate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+
+	home, repo, bin := t.TempDir(), newCLIRepo(t, "copy-repo"), t.TempDir()
+	execGit(t, repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+	check.NoError(t, os.WriteFile(filepath.Join(repo, "app.txt"), []byte("version 1\nadded http textgen\n"), 0o644), "update app.txt")
+	execGit(t, repo, "add", "app.txt")
+
+	var mu sync.Mutex
+	var seenModels []string
+	textSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer super-secret-key" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		seenModels = append(seenModels, req.Model)
+		mu.Unlock()
+		prompt := req.Messages[0].Content
+		var reply string
+		switch {
+		case strings.Contains(prompt, "Git commit message"):
+			reply = "feat: add http text generation"
+		case strings.Contains(prompt, "Git branch name"):
+			reply = "feat/http-text-generation"
+		default:
+			reply = `{"title":"feat: add http textgen","body":"Adds lightweight HTTP text generation."}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{
+				{"message": map[string]string{"content": reply}},
+			},
+		})
+	}))
+	t.Cleanup(textSrv.Close)
+
+	t.Setenv("XOCODE_TEST_TEXTGEN_KEY", "super-secret-key")
+	rawCfg := fmt.Sprintf(`[text_generation]
+provider = "openai-compatible"
+base_url = %q
+api_key_env = "XOCODE_TEST_TEXTGEN_KEY"
+model = "default-mini"
+
+[text_generation.models]
+commit = "commit-mini"
+branch = "branch-mini"
+pr_copy = "pr-copy-mini"
+`, textSrv.URL+"/v1")
+	check.NoError(t, os.WriteFile(config.ConfigPath(home), []byte(rawCfg), 0o600), "write config.toml")
+
+	prArgsFile := filepath.Join(bin, "pr-args")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("PR_ARGS_FILE", prArgsFile)
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(`#!/bin/sh
+case "$1 $2" in
+"pr create")
+  printf '%s\n' "$@" > "$PR_ARGS_FILE"
+  echo 'https://github.com/example/repo/pull/42'
+  ;;
+*)
+  echo "unexpected command $*" >&2
+  exit 1
+  ;;
+esac
+`), 0o700), "install fake gh")
+
+	serveTest(t, home)
+	mustRunCLI(t, home, nil, "project", "add", repo)
+
+	commitOut := strings.TrimSpace(mustRunCLI(t, home, nil, "git", "commit-message", "--project", repo))
+	if commitOut != "feat: add http text generation" {
+		t.Fatalf("commit-message = %q", commitOut)
+	}
+
+	branchOut := strings.TrimSpace(mustRunCLI(t, home, nil, "git", "branch-name", "--project", repo))
+	if branchOut != "feat/http-text-generation" {
+		t.Fatalf("branch-name = %q", branchOut)
+	}
+
+	prOut := mustRunCLI(t, home, nil, "pr", "create", "--project", repo, "--generate", "--json")
+	var prRes forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(prOut), &prRes), "decode pr create")
+	if prRes.Outcome != "created" || prRes.URL != "https://github.com/example/repo/pull/42" {
+		t.Fatalf("unexpected pr create result: %+v", prRes)
+	}
+	prArgsRaw, err := os.ReadFile(prArgsFile)
+	check.NoError(t, err, "read gh args")
+	if !strings.Contains(string(prArgsRaw), "feat: add http textgen") || !strings.Contains(string(prArgsRaw), "Adds lightweight HTTP text generation.") {
+		t.Fatalf("generated PR copy not forwarded to gh: %s", string(prArgsRaw))
+	}
+
+	mu.Lock()
+	gotModels := slices.Clone(seenModels)
+	mu.Unlock()
+	if !slices.Equal(gotModels, []string{"commit-mini", "branch-mini", "pr-copy-mini"}) {
+		t.Fatalf("models = %v, want [commit-mini branch-mini pr-copy-mini]", gotModels)
+	}
+
+	cfgShow := mustRunCLI(t, home, nil, "config", "show")
+	if !strings.Contains(cfgShow, "Text Generation:") || !strings.Contains(cfgShow, "XOCODE_TEST_TEXTGEN_KEY") {
+		t.Fatalf("config show missing text_generation details:\n%s", cfgShow)
+	}
+	if strings.Contains(cfgShow, "super-secret-key") {
+		t.Fatalf("config show leaked API key secret:\n%s", cfgShow)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/textgen"
 )
 
 const childPRReportNext = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>."
@@ -386,14 +387,27 @@ func (b *toolkitBuilder) handleWritePRGuides(ctx context.Context, input writePRG
 	if err != nil {
 		return nil, err
 	}
-	adapter, err := b.backend.Registry.MustGet(caller.Thread.ProviderInstanceID)
-	if err != nil {
-		return nil, fail(ErrCodeProviderUnavailable, err.Error())
-	}
 	var generate forge.GuideGenerator
-	if generator, ok := adapter.(provider.TextGenerator); ok {
-		generate = func(ctx context.Context, prompt string) (string, error) {
-			return generator.GenerateText(ctx, provider.TextRequest{Model: caller.Thread.ModelSelection.Model, Prompt: prompt})
+	if b.backend.TextGen != nil {
+		if b.backend.TextGen.CanGenerate(caller.Thread.ProviderInstanceID) {
+			generate = func(ctx context.Context, prompt string) (string, error) {
+				return b.backend.TextGen.Generate(ctx, textgen.Request{
+					Feature:            textgen.FeaturePRGuide,
+					Prompt:             prompt,
+					FallbackInstanceID: caller.Thread.ProviderInstanceID,
+					FallbackModel:      caller.Thread.ModelSelection.Model,
+				})
+			}
+		}
+	} else {
+		adapter, err := b.backend.Registry.MustGet(caller.Thread.ProviderInstanceID)
+		if err != nil {
+			return nil, fail(ErrCodeProviderUnavailable, err.Error())
+		}
+		if generator, ok := adapter.(provider.TextGenerator); ok {
+			generate = func(ctx context.Context, prompt string) (string, error) {
+				return generator.GenerateText(ctx, provider.TextRequest{Model: caller.Thread.ModelSelection.Model, Prompt: prompt})
+			}
 		}
 	}
 	outcomes := make([]map[string]any, 0, len(input.PullRequests))

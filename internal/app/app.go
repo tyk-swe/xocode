@@ -29,6 +29,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/textgen"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -98,6 +99,7 @@ type App struct {
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
 	prGuides        *forge.GuideRunner
+	textGen         *textgen.Service
 	settlement      *settlementSweeper
 	worktreeCleanup *worktreeCleanupSweeper
 	scheduler       *scheduler.Scheduler
@@ -189,6 +191,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 	a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
+	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
 	if a.tools, err = newToolServer(cfg.HomeDir); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
@@ -201,6 +204,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		DisableCheckpoints: oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled(),
 		Attachments:        a.attachments,
 		Tools:              a.tools,
+		TextGen:            a.textGen,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)

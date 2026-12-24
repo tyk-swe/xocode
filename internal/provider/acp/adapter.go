@@ -20,6 +20,7 @@ import (
 
 var (
 	_ provider.ProviderAdapter = (*Adapter)(nil)
+	_ provider.TextGenerator   = (*Adapter)(nil)
 	_ provider.SessionHandle   = (*Session)(nil)
 )
 

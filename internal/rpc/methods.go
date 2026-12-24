@@ -253,6 +253,8 @@ const Suggest Method[prompt.Suggestions, []prompt.Choice] = "Suggest"
 
 const PullRequest Method[forge.PRRequest, forge.PRResult] = "PullRequest"
 
+const GenerateCopy Method[app.CopyRequest, app.CopyResult] = "GenerateCopy"
+
 const Issue Method[forge.IssueRequest, forge.IssueResult] = "Issue"
 
 const Schedule Method[scheduler.Request, scheduler.Result] = "Schedule"

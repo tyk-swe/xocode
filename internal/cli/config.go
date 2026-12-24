@@ -26,6 +26,7 @@ type configShowOutput struct {
 	DBPath             string                                                      `json:"dbPath"`
 	Defaults           config.DefaultsConfig                                       `json:"defaults"`
 	Settlement         config.SettlementConfig                                     `json:"settlement"`
+	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
 	EffectiveSelection domain.ModelSelection                                       `json:"effectiveSelection"`
 	Providers          map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
 }
@@ -80,6 +81,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				DBPath:             cfg.EffectiveDBPath(),
 				Defaults:           cfg.Defaults,
 				Settlement:         cfg.Settlement,
+				TextGeneration:     cfg.TextGeneration,
 				EffectiveSelection: cfg.DefaultModelSelection(),
 				Providers:          cfg.Providers,
 			}
@@ -108,6 +110,19 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  After Days:                    %s\n", strconv.FormatFloat(cfg.Settlement.EffectiveAfterDays(), 'g', -1, 64))
 			fmt.Fprintf(out, "  Settle On PR Merge Or Close:   %t\n", cfg.Settlement.EffectiveSettleOnPullRequestTerminal())
 			fmt.Fprintf(out, "  Keep Threads With Pull Requests: %t\n", cfg.Settlement.KeepThreadsWithPullRequests)
+			if cfg.TextGeneration.IsConfigured() || cfg.TextGeneration.Model != "" || cfg.TextGeneration.Models != (config.TextGenerationModelsConfig{}) {
+				fmt.Fprintln(out)
+				fmt.Fprintln(out, "Text Generation:")
+				fmt.Fprintf(out, "  Provider:     %s\n", valueOrDash(cfg.TextGeneration.Provider))
+				fmt.Fprintf(out, "  Base URL:     %s\n", valueOrDash(cfg.TextGeneration.BaseURL))
+				fmt.Fprintf(out, "  API Key Env:  %s\n", valueOrDash(cfg.TextGeneration.APIKeyEnv))
+				fmt.Fprintf(out, "  Model:        %s\n", valueOrDash(cmp.Or(cfg.TextGeneration.Models.Default, cfg.TextGeneration.Model)))
+				fmt.Fprintf(out, "  Thread Title: %s\n", valueOrDash(cfg.TextGeneration.Models.ThreadTitle))
+				fmt.Fprintf(out, "  PR Guide:     %s\n", valueOrDash(cfg.TextGeneration.Models.PRGuide))
+				fmt.Fprintf(out, "  Commit:       %s\n", valueOrDash(cfg.TextGeneration.Models.Commit))
+				fmt.Fprintf(out, "  Branch:       %s\n", valueOrDash(cfg.TextGeneration.Models.Branch))
+				fmt.Fprintf(out, "  PR Copy:      %s\n", valueOrDash(cfg.TextGeneration.Models.PRCopy))
+			}
 
 			ids := slices.Sorted(maps.Keys(cfg.Providers))
 			fmt.Fprintf(out, "\nProviders (%d):\n", len(ids))
@@ -300,6 +315,42 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			return err
 		}
 		cfg.DBPath = path
+		return nil
+	case "text_generation.provider":
+		if !config.ValidTextGenerationProvider(value) {
+			return fmt.Errorf("invalid text_generation.provider %q", value)
+		}
+		cfg.TextGeneration.Provider = strings.ToLower(strings.TrimSpace(value))
+		return nil
+	case "text_generation.base_url":
+		cfg.TextGeneration.BaseURL = value
+		return nil
+	case "text_generation.api_key_env":
+		cfg.TextGeneration.APIKeyEnv = value
+		return nil
+	case "text_generation.api_key_ref":
+		cfg.TextGeneration.APIKeyRef = domain.SecretRef(value)
+		return nil
+	case "text_generation.model":
+		cfg.TextGeneration.Model = value
+		return nil
+	case "text_generation.models.default":
+		cfg.TextGeneration.Models.Default = value
+		return nil
+	case "text_generation.models.thread_title":
+		cfg.TextGeneration.Models.ThreadTitle = value
+		return nil
+	case "text_generation.models.pr_guide":
+		cfg.TextGeneration.Models.PRGuide = value
+		return nil
+	case "text_generation.models.commit":
+		cfg.TextGeneration.Models.Commit = value
+		return nil
+	case "text_generation.models.branch":
+		cfg.TextGeneration.Models.Branch = value
+		return nil
+	case "text_generation.models.pr_copy":
+		cfg.TextGeneration.Models.PRCopy = value
 		return nil
 	}
 
