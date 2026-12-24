@@ -28,6 +28,7 @@ type configShowOutput struct {
 	Settlement         config.SettlementConfig                                     `json:"settlement"`
 	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
 	MCP                config.ExternalMCPConfig                                    `json:"mcp"`
+	Notifications      config.NotificationsConfig                                  `json:"notifications"`
 	EffectiveSelection domain.ModelSelection                                       `json:"effectiveSelection"`
 	Providers          map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
 }
@@ -84,6 +85,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				Settlement:         cfg.Settlement,
 				TextGeneration:     cfg.TextGeneration,
 				MCP:                cfg.MCP,
+				Notifications:      cfg.Notifications,
 				EffectiveSelection: cfg.DefaultModelSelection(),
 				Providers:          cfg.Providers,
 			}
@@ -130,6 +132,15 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Bind Address:         %s\n", valueOrDash(cfg.MCP.BindAddress))
 			fmt.Fprintf(out, "  Port:                 %d\n", cfg.MCP.Port)
 			fmt.Fprintf(out, "  Allow Local Webhooks: %t\n", cfg.MCP.AllowLocalWebhooks)
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Notifications:")
+			fmt.Fprintf(out, "  Enabled:             %t\n", cfg.Notifications.IsEnabled())
+			fmt.Fprintf(out, "  Method:              %s\n", cfg.Notifications.EffectiveMethod())
+			fmt.Fprintf(out, "  Only When Unfocused: %t\n", cfg.Notifications.EffectiveOnlyWhenUnfocused())
+			fmt.Fprintf(out, "  Tmux Passthrough:    %t\n", cfg.Notifications.EffectiveTmuxPassthrough())
+			fmt.Fprintf(out, "  On Complete:         %t\n", cfg.Notifications.EffectiveOnComplete())
+			fmt.Fprintf(out, "  On Failure:          %t\n", cfg.Notifications.EffectiveOnFailure())
+			fmt.Fprintf(out, "  On Prompt:           %t\n", cfg.Notifications.EffectiveOnPrompt())
 
 			ids := slices.Sorted(maps.Keys(cfg.Providers))
 			fmt.Fprintf(out, "\nProviders (%d):\n", len(ids))
@@ -189,6 +200,14 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
   defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days,
   settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests,
+  notifications.enabled, notifications.method, notifications.only_when_unfocused,
+  notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure,
+  notifications.on_prompt,
+  server.host, server.port, server.tls_cert_file, server.tls_key_file,
+  diagnostics.otlp_endpoint, diagnostics.keep_awake, diagnostics.prune_interval_hours,
+  diagnostics.outbox_retention_hours, diagnostics.tool_payload_retention_days,
+  text_generation.provider, text_generation.base_url, text_generation.api_key_env,
+  text_generation.api_key_ref, text_generation.model, text_generation.models.<feature>,
   mcp.bind_address, mcp.port, mcp.allow_local_webhooks, db_path,
   providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
   providers.<id>.enabled, providers.<id>.workdir, providers.<id>.auth_method`,
@@ -331,6 +350,55 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 		cfg.MCP.AllowLocalWebhooks = v
 		return nil
+	case "notifications.enabled":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Notifications.Enabled = &v
+		return nil
+	case "notifications.method":
+		method := config.NotificationMethod(strings.ToLower(strings.TrimSpace(value)))
+		if !config.ValidNotificationMethod(method) {
+			return fmt.Errorf("invalid notifications.method %q (expected auto, osc9, osc777, bel, or off)", value)
+		}
+		cfg.Notifications.Method = method
+		return nil
+	case "notifications.only_when_unfocused":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Notifications.OnlyWhenUnfocused = &v
+		return nil
+	case "notifications.tmux_passthrough":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Notifications.TmuxPassthrough = &v
+		return nil
+	case "notifications.on_complete":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Notifications.OnComplete = &v
+		return nil
+	case "notifications.on_failure":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Notifications.OnFailure = &v
+		return nil
+	case "notifications.on_prompt":
+		v, err := strconv.ParseBool(value)
+		if err != nil {
+			return fmt.Errorf("invalid boolean for %s: %q", key, value)
+		}
+		cfg.Notifications.OnPrompt = &v
+		return nil
 	case "db_path":
 		if value == "" {
 			return fmt.Errorf("db_path must not be empty")
@@ -470,7 +538,7 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, db_path, providers.<id>.<field>)", key)
+	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, notifications.enabled, notifications.method, notifications.only_when_unfocused, notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure, notifications.on_prompt, db_path, providers.<id>.<field>)", key)
 }
 
 func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, error) {

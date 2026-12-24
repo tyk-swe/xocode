@@ -208,6 +208,7 @@ type modelConfig struct {
 	version         string
 	workspaceGit    WorkspaceGit
 	clipboardReader ClipboardImageReader
+	getenv          func(string) string
 	clipboardWriter func(context.Context, string) error
 }
 
@@ -257,6 +258,14 @@ func WithWorkspaceGit(git WorkspaceGit) Option {
 	return func(c *modelConfig) {
 		if git != nil {
 			c.workspaceGit = git
+		}
+	}
+}
+
+func WithEnv(getenv func(string) string) Option {
+	return func(c *modelConfig) {
+		if getenv != nil {
+			c.getenv = getenv
 		}
 	}
 }

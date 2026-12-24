@@ -134,8 +134,10 @@ func (m Model) syncPrompt() (Model, tea.Cmd) {
 		delete(m.questionDrafts, domain.RuntimeRequestID(q.Key()))
 	}
 	m.prompt = next
+	var notifyCmd tea.Cmd
 	if appeared {
 		m.promptShownAt = m.now()
+		m.notifications, notifyCmd = m.notifications.observePrompt(m.activeProj, next, m.defaultConfig.Notifications, m.focused, m.getenv)
 	}
 	needsLayout := appeared || hadPrompt != (next != nil) || (next != nil && next.Fullscreen() != prevFull)
 	if !needsLayout && next != nil {
@@ -145,7 +147,7 @@ func (m Model) syncPrompt() (Model, tea.Cmd) {
 	if needsLayout {
 		m.recalculateLayout()
 	}
-	return m, cmd
+	return m, tea.Batch(cmd, notifyCmd)
 }
 
 func (m Model) promptArmed() bool {
