@@ -106,10 +106,10 @@ func (s *ThreadLinkStore) ClearWatchesForThread(ctx context.Context, threadID do
 		return err
 	}
 	for _, pr := range prs {
-		if !pr.Watching && pr.WatchUntil == "" {
+		if !pr.Watching && pr.WatchUntil == "" && pr.WatchPermissionCeiling == nil {
 			continue
 		}
-		pr.Watching, pr.WatchUntil = false, ""
+		pr.Watching, pr.WatchUntil, pr.WatchPermissionCeiling = false, "", nil
 		if err := s.UpsertPullRequest(ctx, threadID, pr); err != nil {
 			return err
 		}

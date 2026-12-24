@@ -127,7 +127,7 @@ func LinkPR(ctx context.Context, st *store.Store, tid domain.ThreadID, id PullRe
 	return existing, err
 }
 
-func WatchPR(ctx context.Context, st *store.Store, tid domain.ThreadID, pr PullRequestReadResult, until domain.PullRequestWatchUntil) (domain.ThreadLinkedPullRequest, bool, error) {
+func WatchPR(ctx context.Context, st *store.Store, tid domain.ThreadID, pr PullRequestReadResult, until domain.PullRequestWatchUntil, ceiling *domain.PermissionCeiling) (domain.ThreadLinkedPullRequest, bool, error) {
 	var watch domain.ThreadLinkedPullRequest
 	var wasWatching bool
 	err := st.WithTx(ctx, func(tx *store.Tx) error {
@@ -138,6 +138,12 @@ func WatchPR(ctx context.Context, st *store.Store, tid domain.ThreadID, pr PullR
 		}
 		wasWatching = existing.Watching
 		watch = pr.Watch(existing, until, time.Now().UTC())
+		if ceiling != nil {
+			copied := *ceiling
+			watch.WatchPermissionCeiling = &copied
+		} else {
+			watch.WatchPermissionCeiling = nil
+		}
 		return links.UpsertPullRequest(ctx, tid, watch)
 	})
 	return watch, wasWatching, err
@@ -152,7 +158,7 @@ func UnwatchPR(ctx context.Context, st *store.Store, tid domain.ThreadID, id Pul
 			return err
 		}
 		wasWatching = pr.Watching
-		pr.Watching, pr.WatchUntil, pr.WatchStartedAt = false, "", nil
+		pr.Watching, pr.WatchUntil, pr.WatchStartedAt, pr.WatchPermissionCeiling = false, "", nil, nil
 		return links.UpsertPullRequest(ctx, tid, pr)
 	})
 	return wasWatching, err

@@ -135,6 +135,9 @@ func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) 
 	if err != nil {
 		return nil, err
 	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return nil, err
+	}
 	id, err := b.linkedPRIdentity(ctx, tid, input)
 	if err != nil {
 		return nil, err
@@ -167,6 +170,9 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 	if err != nil {
 		return nil, err
 	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return nil, err
+	}
 	invalid := []string{}
 	linked, already := 0, 0
 	for _, raw := range input.URLs {
@@ -197,6 +203,9 @@ func (b *toolkitBuilder) handleUnlinkPR(ctx context.Context, input prTargetInput
 	if err != nil {
 		return nil, err
 	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return nil, err
+	}
 	id, err := b.storedPRIdentity(ctx, tid, input)
 	if err != nil {
 		return nil, err
@@ -213,6 +222,9 @@ type unlinkPRsInput struct {
 func (b *toolkitBuilder) handleUnlinkPRs(ctx context.Context, input unlinkPRsInput) (any, error) {
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	prs, err := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
@@ -301,6 +313,10 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if err != nil {
 		return nil, err
 	}
+	ceiling, err := b.callerCeiling(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
 	if b.backend.Forge == nil {
 		return nil, fail(ErrCodeCapabilityDenied, "a watch requires a connected Git host")
 	}
@@ -319,7 +335,7 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if pr.State != domain.PullRequestStateOpen {
 		return nil, fail(ErrCodeInvalidRequest, "only an open pull request can be watched")
 	}
-	watch, wasWatching, err := forge.WatchPR(ctx, b.backend.Store, tid, pr, input.Until)
+	watch, wasWatching, err := forge.WatchPR(ctx, b.backend.Store, tid, pr, input.Until, ceiling)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
@@ -335,6 +351,9 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	}
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	id, err := b.storedPRIdentity(ctx, tid, input)

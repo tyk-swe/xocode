@@ -91,7 +91,7 @@ func TestWatcherLinksTheBranchPullRequestOfAWorktreeThreadAndKeepsItCurrent(t *t
 		t.Fatalf("branch pull request linked as %+v", linked)
 	}
 
-	watch, _, err := WatchPR(ctx, h.Store, thread.Thread.ID, hosted[0], domain.PullRequestWatchUntilMerged)
+	watch, _, err := WatchPR(ctx, h.Store, thread.Thread.ID, hosted[0], domain.PullRequestWatchUntilMerged, nil)
 	if err != nil || watch.Source != domain.PRLinkBranch {
 		t.Fatalf("watch lost branch association: %v %v", watch, err)
 	}
@@ -561,6 +561,63 @@ func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t
 		linkedPartial, foundPartial, err := h.Store.ThreadLinks().GetPullRequest(ctx, branchThread.ID, "gitlab.example", "owner/repo", 18)
 		if err != nil || !foundPartial || linkedPartial.Number != 18 {
 			t.Fatalf("branch discovery discarded partial PR returned alongside rate-limit error: found=%v err=%v", foundPartial, err)
+		}
+	})
+
+	t.Run("cross-thread watch enforces stored permission ceiling when target thread is elevated", func(t *testing.T) {
+		th := h.CreateThread("elevated target", func(in *orchestrator.CreateThreadInput) {
+			in.RuntimeMode = domain.RuntimeModeApprovalRequired
+			in.InteractionMode = domain.InteractionModeDefault
+		}).Thread
+		seed := pullRequest(21, "feat-ceiling", "sha21", open)
+		seed.ChecksPending = 1
+		ceiling := &domain.PermissionCeiling{
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+		}
+		watch, _, err := WatchPR(ctx, h.Store, th.ID, seed, domain.PullRequestWatchUntilChecks, ceiling)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if watch.WatchPermissionCeiling == nil || *watch.WatchPermissionCeiling != *ceiling {
+			t.Fatalf("stored watch ceiling = %+v, want %+v", watch.WatchPermissionCeiling, ceiling)
+		}
+
+		if _, err := h.Engine.Dispatch(ctx, domain.ThreadRuntimeModeSetCommand{
+			BaseCommand: domain.NewBaseCommand(th.ID, domain.CmdThreadRuntimeModeSet),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		cur := seed
+		cur.ChecksPending = 0
+		cur.ChecksFailed = []string{"ci"}
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(batch PullRequestBatch) []PullRequestReadResult {
+			if slices.Contains(batch.Numbers, 21) {
+				return []PullRequestReadResult{cur}
+			}
+			return nil
+		}})
+		watcher.now = func() time.Time { return now.Add(time.Minute) }
+
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 0 {
+			t.Fatalf("elevated thread received %d watch notifications above stored ceiling, want 0", got)
+		}
+		afterBlocked := linkedPullRequest(t, h, th.ID, 21)
+		if !afterBlocked.Watching || afterBlocked.WatchPermissionCeiling == nil || *afterBlocked.WatchPermissionCeiling != *ceiling {
+			t.Fatalf("blocked watch lost state or ceiling: %+v", afterBlocked)
+		}
+
+		rewatched, wasWatching, err := WatchPR(ctx, h.Store, th.ID, seed, domain.PullRequestWatchUntilChecks, nil)
+		if err != nil || !wasWatching || rewatched.WatchPermissionCeiling != nil {
+			t.Fatalf("same-thread rewatch should clear stored ceiling: watch=%+v wasWatching=%v err=%v", rewatched, wasWatching, err)
+		}
+
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("expected 1 watch notification after same-thread rewatch cleared ceiling, got %d", got)
 		}
 	})
 }
