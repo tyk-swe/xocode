@@ -453,3 +453,49 @@ func TestDraftWithoutUnreadableFilesPreservesTextAndReadableAttachments(t *testi
 		t.Fatalf("unexpected result when only attachment is missing: value=%q files=%v skipped=%v", filteredOnly.Value(), filteredOnly.Files(), skippedOnly)
 	}
 }
+
+func TestWithEditedTextNormalizesNewlinesAndReanchorsAttachments(t *testing.T) {
+	t.Parallel()
+	root := workspace(t, "diagram.png")
+	outside := workspace(t, "notes.txt")
+	diagram := filepath.Join(root, "diagram.png")
+	notes := filepath.Join(outside, "notes.txt")
+
+	m := rooted(newModel(), root)
+	m = typeText(m, "compare ")
+	m = paste(m, "line1\nline2\nline3")
+	m = typeText(m, " with ")
+	m = paste(m, diagram)
+	m = typeText(m, " and ")
+	m = paste(m, notes)
+
+	edited := m.Draft().WithEditedText("line1\r\nline2 updated\r\nline3\r\n[Attached notes.txt] before [Attached diagram.png]\r\n")
+	wantValue := "line1\nline2 updated\nline3\n[Attached notes.txt] before [Attached diagram.png]"
+	if edited.Value() != wantValue || edited.Text() != wantValue {
+		t.Fatalf("got value=%q text=%q, want %q", edited.Value(), edited.Text(), wantValue)
+	}
+	if !slices.Equal(edited.Files(), []string{notes, diagram}) {
+		t.Fatalf("expected reordered attachments [%s %s], got %v", notes, diagram, edited.Files())
+	}
+
+	restored := newModel().Restore(edited)
+	restored = press(restored, tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if got := restored.Draft(); got.Value() != "line1\nline2 updated\nline3\n[Attached notes.txt] before " || !slices.Equal(got.Files(), []string{notes}) {
+		t.Fatalf("re-anchored chip should erase atomically, got %q files=%v", got.Value(), got.Files())
+	}
+
+	twoTrailing := composer.Plain("seed").WithEditedText("keep blank line\r\n\r\n")
+	if twoTrailing.Value() != "keep blank line\n" {
+		t.Fatalf("expected exactly one trailing newline stripped, got %q", twoTrailing.Value())
+	}
+
+	queued := composer.FromMessage("check", []domain.ChatAttachment{
+		{Name: "log.txt", ID: "first"},
+		{Name: "log.txt", ID: "second"},
+	})
+	keptSecond := queued.WithEditedText("only [Attached log.txt #2]\n")
+	order, paths := keptSecond.QueueFiles()
+	if !slices.Equal(order, []string{"second"}) || len(paths) != 0 {
+		t.Fatalf("deleting first duplicate label must keep only second stored attachment, got order=%v paths=%v", order, paths)
+	}
+}

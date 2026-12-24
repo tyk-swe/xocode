@@ -232,6 +232,10 @@ func matchFiles(files []string, query string) []string {
 	return found
 }
 
+func ScanFiles(root string) []string {
+	return scanFiles(root, fileLimit)
+}
+
 func scanFiles(root string, limit int) []string {
 	if gitFiles, ok := scanGitFiles(root, limit); ok {
 		return gitFiles

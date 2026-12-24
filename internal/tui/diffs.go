@@ -185,12 +185,12 @@ func diffRevision(projection *domain.ThreadProjection, source diffSource) string
 	return fmt.Sprintf("%s/%d", latest, changes)
 }
 
-func (m Model) refreshDiff() (Model, tea.Cmd) {
+func (m Model) refreshDiff(force bool) (Model, tea.Cmd) {
 	if m.diff == nil {
 		return m, nil
 	}
 	revision := diffRevision(m.activeProj, m.diff.source)
-	if revision == m.diff.revision {
+	if !force && revision == m.diff.revision {
 		return m, nil
 	}
 	next := *m.diff
@@ -246,6 +246,8 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, "Close the PR review to change source")
 		}
 		return m.openDiffSources()
+	case "o":
+		return m.openDiffFile()
 	case "r":
 		if cp, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
 			return m.revertTurn(checkpointOrdinal(cp))
@@ -476,7 +478,7 @@ func (m Model) diffSearchBar(width int) string {
 }
 
 func (m Model) diffHints(width int) string {
-	hints := [][2]string{{"esc", "back"}, {"/", "search"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
+	hints := [][2]string{{"esc", "back"}, {"/", "search"}, {"o", "open"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
 	if m.diff.source.public {
 		hints = append([][2]string{{"P", "publish review"}}, hints...)
 	}

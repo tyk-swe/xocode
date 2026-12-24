@@ -82,7 +82,8 @@ func (m Model) openList(title string, width int, source listSource, actions ...d
 
 type textDialog struct {
 	dialog.Text[intent]
-	body func(Model, int) []string
+	body    func(Model, int) []string
+	onClose func(Model) Model
 }
 
 func (t textDialog) sync(m Model) textDialog {
@@ -101,8 +102,12 @@ func (t textDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[inten
 }
 
 func (m Model) openText(title string, width int, body func(Model, int) []string) Model {
+	return m.openTextWithClose(title, width, body, nil)
+}
+
+func (m Model) openTextWithClose(title string, width int, body func(Model, int) []string, onClose func(Model) Model) Model {
 	text := dialog.NewText[intent](m.palette, title, width, nil)
-	return m.pushDialog(textDialog{Text: text, body: body}.sync(m))
+	return m.pushDialog(textDialog{Text: text, body: body, onClose: onClose}.sync(m))
 }
 
 func (m Model) refreshDialogs() Model {
@@ -125,6 +130,8 @@ func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	m.dialogs = slices.Clip(m.dialogs[:top])
 	if !result.Close {
 		m = m.pushDialog(next)
+	} else if td, ok := next.(textDialog); ok && td.onClose != nil {
+		m = td.onClose(m)
 	}
 	if !result.Chosen {
 		return m, cmd
