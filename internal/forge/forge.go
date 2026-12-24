@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"golang.org/x/sync/errgroup"
 )
 
 type PullRequestIdentity struct {
@@ -119,30 +120,90 @@ func resolvePRNumber(ctx context.Context, cwd, noun string, number int, open ope
 	return own[0], nil
 }
 
+const maxPRBatchConcurrency = 6
+
+type branchBatchReader interface {
+	openFromBranches(context.Context, []string) ([]int, error)
+}
+
 func readPRBatch(ctx context.Context, cwd string, batch PullRequestBatch, client interface {
 	openFromBranch(context.Context, string) ([]int, error)
 	ReadPR(context.Context, string, PullRequestIdentity, []string) (PullRequestReadResult, error)
 }) ([]PullRequestReadResult, error) {
 	numbers := slices.Clone(batch.Numbers)
-	for _, branch := range batch.HeadBranches {
-		own, err := client.openFromBranch(ctx, branch)
-		if err != nil {
-			return nil, err
+	if len(batch.HeadBranches) > 0 {
+		branches := slices.Clone(batch.HeadBranches)
+		slices.Sort(branches)
+		branches = slices.Compact(branches)
+		if batcher, ok := client.(branchBatchReader); ok {
+			own, err := batcher.openFromBranches(ctx, branches)
+			if err != nil {
+				return nil, err
+			}
+			numbers = append(numbers, own...)
+		} else {
+			byBranch := make([][]int, len(branches))
+			g, gctx := errgroup.WithContext(ctx)
+			g.SetLimit(maxPRBatchConcurrency)
+			for i, branch := range branches {
+				g.Go(func() error {
+					if gctx.Err() != nil {
+						return gctx.Err()
+					}
+					own, err := client.openFromBranch(gctx, branch)
+					if err != nil {
+						return err
+					}
+					byBranch[i] = own
+					return nil
+				})
+			}
+			if err := g.Wait(); err != nil {
+				return nil, err
+			}
+			for _, own := range byBranch {
+				numbers = append(numbers, own...)
+			}
 		}
-		numbers = append(numbers, own...)
 	}
 	slices.Sort(numbers)
-	results := []PullRequestReadResult{}
-	for _, number := range slices.Compact(numbers) {
-		pr, err := client.ReadPR(ctx, cwd, PullRequestIdentity{Number: number}, nil)
-		if err != nil {
-			var rl *RateLimitError
-			if errors.As(err, &rl) {
-				return results, err
+	unique := slices.Compact(numbers)
+	if len(unique) == 0 {
+		return []PullRequestReadResult{}, nil
+	}
+	type prSlot struct {
+		pr PullRequestReadResult
+		ok bool
+	}
+	slots := make([]prSlot, len(unique))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(maxPRBatchConcurrency)
+	for i, number := range unique {
+		g.Go(func() error {
+			if gctx.Err() != nil {
+				return nil
 			}
-			continue
+			pr, err := client.ReadPR(gctx, cwd, PullRequestIdentity{Number: number}, nil)
+			if err != nil {
+				var rl *RateLimitError
+				if errors.As(err, &rl) {
+					return err
+				}
+				return nil
+			}
+			slots[i] = prSlot{pr: pr, ok: true}
+			return nil
+		})
+	}
+	err := g.Wait()
+	results := make([]PullRequestReadResult, 0, len(unique))
+	for _, slot := range slots {
+		if slot.ok {
+			results = append(results, slot.pr)
 		}
-		results = append(results, pr)
+	}
+	if err != nil {
+		return results, err
 	}
 	return results, nil
 }

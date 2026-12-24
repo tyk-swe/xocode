@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -421,25 +422,39 @@ func (c *azureClient) policyCheck(e azurePolicyEvaluation, draft bool, posted ma
 }
 
 func (c *azureClient) checks(ctx context.Context, pr azurePR) ([]azureCheck, error) {
-	statuses, err := azureList[azureStatus](ctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "statuses")))
-	if err != nil {
-		return nil, err
-	}
-	iterations, err := azureList[struct {
-		ID int `json:"id"`
-	}](ctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "iterations")))
-	if err != nil {
+	var (
+		statuses   []azureStatus
+		iterations []struct {
+			ID int `json:"id"`
+		}
+		evaluations []azurePolicyEvaluation
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		statuses, err = azureList[azureStatus](gctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "statuses")))
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		iterations, err = azureList[struct {
+			ID int `json:"id"`
+		}](gctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "iterations")))
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		evaluations, err = azurePaged[azurePolicyEvaluation](gctx, c.api, c.project()+"/_apis/policy/evaluations", azurePreviewVersion, url.Values{
+			"artifactId": {fmt.Sprintf("vstfs:///CodeReview/CodeReviewId/%s/%d", pr.Repository.Project.ID, pr.PullRequestID)},
+		})
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return nil, err
 	}
 	current := 0
 	for _, it := range iterations {
 		current = max(current, it.ID)
-	}
-	evaluations, err := azurePaged[azurePolicyEvaluation](ctx, c.api, c.project()+"/_apis/policy/evaluations", azurePreviewVersion, url.Values{
-		"artifactId": {fmt.Sprintf("vstfs:///CodeReview/CodeReviewId/%s/%d", pr.Repository.Project.ID, pr.PullRequestID)},
-	})
-	if err != nil {
-		return nil, err
 	}
 	latest := map[string]azureStatus{}
 	for _, s := range statuses {
@@ -474,8 +489,22 @@ func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequest
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
-	checks, err := c.checks(ctx, pr)
-	if err != nil {
+	var (
+		checks  []azureCheck
+		threads []azureThread
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		checks, err = c.checks(gctx, pr)
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		threads, err = azureList[azureThread](gctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "threads")))
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return PullRequestReadResult{}, err
 	}
 	state := azurePRState(pr.Status)
@@ -505,9 +534,7 @@ func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequest
 		res.CheckRuns = append(res.CheckRuns, check.PullRequestCheck)
 	}
 	res.ChecksPassed, res.ChecksPending, res.ChecksFailed = checkTotals(res.CheckRuns)
-	if err := c.addThreads(ctx, &res, slices.Contains(include, "comments"), slices.Contains(include, "threads")); err != nil {
-		return PullRequestReadResult{}, err
-	}
+	applyAzureThreads(&res, threads, slices.Contains(include, "comments"), slices.Contains(include, "threads"))
 	if slices.Contains(include, "body") {
 		res.Body = pr.Description
 	}
@@ -534,11 +561,7 @@ func (t azureThread) location() (string, *int) {
 	return path, &end.Line
 }
 
-func (c *azureClient) addThreads(ctx context.Context, res *PullRequestReadResult, withComments, withThreads bool) error {
-	threads, err := azureList[azureThread](ctx, c.api, azureVersioned(c.prResource(res.Number, "threads")))
-	if err != nil {
-		return err
-	}
+func applyAzureThreads(res *PullRequestReadResult, threads []azureThread, withComments, withThreads bool) {
 	for _, t := range threads {
 		comments := slices.DeleteFunc(slices.Clone(t.Comments), func(cm azureComment) bool { return cm.IsDeleted || cm.CommentType == "system" })
 		if t.IsDeleted || len(comments) == 0 {
@@ -569,7 +592,6 @@ func (c *azureClient) addThreads(ctx context.Context, res *PullRequestReadResult
 			ID: strconv.Itoa(t.ID), Path: path, Line: line, IsResolved: resolved, Comments: threadComments,
 		})
 	}
-	return nil
 }
 
 func (c *azureClient) ListPRs(ctx context.Context, _ string, state, query string, limit int) ([]PullRequestSummary, error) {
