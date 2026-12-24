@@ -182,12 +182,18 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "cancel":
+		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
+		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunCancelCommand{
 			BaseCommand: domain.NewBaseCommand(tid, domain.CmdQueuedRunCancel),
 			RunID:       domain.RunID(input.QueuedRunID),
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "reorder":
+		if _, err := b.callerCeiling(ctx, tid); err != nil {
+			return nil, err
+		}
 		var before *domain.RunID
 		if input.BeforeRunID != nil && *input.BeforeRunID != "" {
 			id := domain.RunID(*input.BeforeRunID)

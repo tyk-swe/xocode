@@ -4139,3 +4139,128 @@ func TestToolCallRefusesRecursionAndStripsUndeclaredToolSummary(t *testing.T) {
 		t.Fatalf("undeclared toolSummary through tool_call should be stripped, got error: %s", text)
 	}
 }
+
+func TestQueueCancelAndReorderEnforceCallerCeiling(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+
+	target, targetTools := runningThread(t, h, "Full access target", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	targetSession := agent(t, overHTTP(targetTools))
+
+	first := *h.Send(target, "first").RunID
+	second := *h.Send(target, "second").RunID
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	wakeTask := reply[taskReply](t, targetSession, "delegate_task", map[string]any{"task": "report back", "completionWake": "always"})
+	waitForStatus(t, h, target, wakeTask.TaskID, domain.SubagentStatusCompleted)
+
+	var autoRunID domain.RunID
+	h.WaitFor(target, "automatic completion wake is queued", func(p domain.ThreadProjection) bool {
+		for _, r := range p.QueuedPrompts() {
+			if r.IsAutomatic() {
+				autoRunID = r.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	queuedPromptIDs := func(tid domain.ThreadID) []domain.RunID {
+		t.Helper()
+		proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), tid)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection(%s): ok=%v err=%v", tid, ok, err)
+		}
+		var ids []domain.RunID
+		for _, r := range proj.QueuedPrompts() {
+			ids = append(ids, r.ID)
+		}
+		return ids
+	}
+
+	_, supervisedTools := runningThread(t, h, "Supervised caller", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	supervised := agent(t, overHTTP(supervisedTools))
+
+	_, plannerTools := runningThread(t, h, "Plan caller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan))
+	planner := agent(t, overHTTP(plannerTools))
+
+	_, peerTools := runningThread(t, h, "Full access peer", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	peer := agent(t, overHTTP(peerTools))
+
+	for _, tc := range []struct {
+		name     string
+		caller   *mcp.ClientSession
+		args     map[string]any
+		wantCode mcpserver.FailureCode
+	}{
+		{
+			name:     "runtime mode reorder",
+			caller:   supervised,
+			args:     map[string]any{"action": "reorder", "threadId": string(target), "queuedRunId": string(second), "beforeRunId": string(first)},
+			wantCode: mcpserver.ErrCodeRuntimeModeEscalation,
+		},
+		{
+			name:     "runtime mode cancel",
+			caller:   supervised,
+			args:     map[string]any{"action": "cancel", "threadId": string(target), "queuedRunId": string(second)},
+			wantCode: mcpserver.ErrCodeRuntimeModeEscalation,
+		},
+		{
+			name:     "runtime mode cancel automatic notice",
+			caller:   supervised,
+			args:     map[string]any{"action": "cancel", "threadId": string(target), "queuedRunId": string(autoRunID)},
+			wantCode: mcpserver.ErrCodeRuntimeModeEscalation,
+		},
+		{
+			name:     "interaction mode reorder",
+			caller:   planner,
+			args:     map[string]any{"action": "reorder", "threadId": string(target), "queuedRunId": string(second), "beforeRunId": string(first)},
+			wantCode: mcpserver.ErrCodeInteractionModeEscalation,
+		},
+		{
+			name:     "interaction mode cancel",
+			caller:   planner,
+			args:     map[string]any{"action": "cancel", "threadId": string(target), "queuedRunId": string(second)},
+			wantCode: mcpserver.ErrCodeInteractionModeEscalation,
+		},
+		{
+			name:     "interaction mode cancel automatic notice",
+			caller:   planner,
+			args:     map[string]any{"action": "cancel", "threadId": string(target), "queuedRunId": string(autoRunID)},
+			wantCode: mcpserver.ErrCodeInteractionModeEscalation,
+		},
+	} {
+		text, failed := call(t, tc.caller, "xo_queue", tc.args)
+		if !failed || !strings.Contains(text, string(tc.wantCode)) {
+			t.Fatalf("%s = (failed=%v, %s), want %s", tc.name, failed, text, tc.wantCode)
+		}
+	}
+
+	wantOrder := []domain.RunID{first, second, autoRunID}
+	if got := queuedPromptIDs(target); !slices.Equal(got, wantOrder) {
+		t.Fatalf("target queue mutated after denied calls: got %v, want %v", got, wantOrder)
+	}
+
+	if text, failed := call(t, supervised, "xo_queue", map[string]any{"action": "list", "threadId": string(target)}); failed {
+		t.Fatalf("read-only xo_queue list failed for lower-privileged caller: %s", text)
+	}
+	if text, failed := call(t, supervised, "xo_queue", map[string]any{"action": "read", "threadId": string(target), "queuedRunId": string(first)}); failed {
+		t.Fatalf("read-only xo_queue read failed for lower-privileged caller: %s", text)
+	}
+
+	if text, failed := call(t, targetSession, "xo_queue", map[string]any{"action": "reorder", "threadId": string(target), "queuedRunId": string(second), "beforeRunId": string(first)}); failed {
+		t.Fatalf("same-thread xo_queue reorder failed: %s", text)
+	}
+	if text, failed := call(t, peer, "xo_queue", map[string]any{"action": "reorder", "threadId": string(target), "queuedRunId": string(first), "beforeRunId": string(second)}); failed {
+		t.Fatalf("equal-privilege cross-thread xo_queue reorder failed: %s", text)
+	}
+	if text, failed := call(t, peer, "xo_queue", map[string]any{"action": "cancel", "threadId": string(target), "queuedRunId": string(second)}); failed {
+		t.Fatalf("equal-privilege cross-thread xo_queue cancel failed: %s", text)
+	}
+	if text, failed := call(t, targetSession, "xo_queue", map[string]any{"action": "cancel", "threadId": string(target), "queuedRunId": string(first)}); failed {
+		t.Fatalf("same-thread xo_queue cancel failed: %s", text)
+	}
+	if got := queuedPromptIDs(target); !slices.Equal(got, []domain.RunID{autoRunID}) {
+		t.Fatalf("target queue after allowed mutations = %v, want [%s]", got, autoRunID)
+	}
+}
