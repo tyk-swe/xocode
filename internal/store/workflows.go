@@ -265,3 +265,255 @@ func (s *WorkflowStore) DeleteKV(ctx context.Context, key string) (bool, error) 
 	return execAffectedOne(ctx, s.exec, fmt.Sprintf("workflow store delete kv (%s)", key),
 		"DELETE FROM workflow_kv WHERE key = ?", key)
 }
+
+func (s *WorkflowStore) ListPendingRuns(ctx context.Context, workflowName string) ([]domain.WorkflowRun, error) {
+	where := []string{"status = ?"}
+	args := []any{string(domain.WorkflowRunPending)}
+	if workflowName != "" {
+		where = append(where, "workflow_name = ?")
+		args = append(args, workflowName)
+	}
+	query, args := buildSelect("SELECT payload_json FROM workflow_runs", where, "updated_at ASC, rowid ASC", 0, args)
+	return queryRows(ctx, s.exec, "workflow store list pending runs", scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]), query, args...)
+}
+
+type BufferedSignal struct {
+	BufferID     string
+	ProjectID    domain.ProjectID
+	WorkflowName string
+	Channel      string
+	SignalID     string
+	Value        any
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+}
+
+func (s *WorkflowStore) HasBufferedSignal(ctx context.Context, projectID domain.ProjectID, signalID string) (bool, error) {
+	if signalID == "" {
+		return false, nil
+	}
+	var count int
+	if err := s.exec.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM workflow_buffered_signals WHERE project_id = ? AND signal_id = ?",
+		string(projectID), signalID,
+	).Scan(&count); err != nil {
+		return false, fmt.Errorf("workflow store check buffered signal: %w", err)
+	}
+	return count > 0, nil
+}
+
+func (s *WorkflowStore) BufferSignal(ctx context.Context, sig BufferedSignal) (bool, error) {
+	raw, err := json.Marshal(sig.Value)
+	if err != nil {
+		return false, fmt.Errorf("workflow store marshal buffered signal: %w", err)
+	}
+	res, err := s.exec.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO workflow_buffered_signals (
+			buffer_id, project_id, workflow_name, channel, signal_id, payload_json, created_at, expires_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		sig.BufferID, string(sig.ProjectID), sig.WorkflowName, sig.Channel,
+		nullString(sig.SignalID), string(raw), formatTime(sig.CreatedAt), formatTime(sig.ExpiresAt),
+	)
+	if err != nil {
+		return false, fmt.Errorf("workflow store buffer signal: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("workflow store buffer signal rows affected: %w", err)
+	}
+	return affected > 0, nil
+}
+
+func (s *WorkflowStore) ClaimBufferedSignal(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	workflowName, channel string,
+	runID domain.WorkflowRunID,
+	now time.Time,
+) (BufferedSignal, bool, error) {
+	nowStr := formatTime(now)
+	row, ok, err := queryOne(
+		ctx, s.exec, "workflow store find buffered signal",
+		func(r rowScanner) (BufferedSignal, error) {
+			var (
+				sig       BufferedSignal
+				proj      string
+				signalID  *string
+				raw       string
+				createdAt string
+				expiresAt string
+			)
+			if err := r.Scan(&sig.BufferID, &proj, &sig.WorkflowName, &sig.Channel, &signalID, &raw, &createdAt, &expiresAt); err != nil {
+				return BufferedSignal{}, err
+			}
+			sig.ProjectID = domain.ProjectID(proj)
+			if signalID != nil {
+				sig.SignalID = *signalID
+			}
+			val, err := domain.DecodeJSONWithNumbers[any]([]byte(raw))
+			if err != nil {
+				return BufferedSignal{}, err
+			}
+			sig.Value = val
+			sig.CreatedAt, _ = parseTime(createdAt)
+			sig.ExpiresAt, _ = parseTime(expiresAt)
+			return sig, nil
+		},
+		`SELECT buffer_id, project_id, workflow_name, channel, signal_id, payload_json, created_at, expires_at
+		FROM workflow_buffered_signals
+		WHERE (project_id = ? OR project_id = '') AND workflow_name = ? AND channel = ?
+			AND claimed_at IS NULL AND expires_at > ?
+		ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, created_at ASC, rowid ASC
+		LIMIT 1`,
+		string(projectID), workflowName, channel, nowStr, string(projectID),
+	)
+	if err != nil || !ok {
+		return BufferedSignal{}, false, err
+	}
+	claimed, err := execAffectedOne(
+		ctx, s.exec, "workflow store claim buffered signal",
+		`UPDATE workflow_buffered_signals
+		SET claimed_run_id = ?, claimed_at = ?
+		WHERE buffer_id = ? AND claimed_at IS NULL`,
+		string(runID), nowStr, row.BufferID,
+	)
+	if err != nil || !claimed {
+		return BufferedSignal{}, false, err
+	}
+	return row, true, nil
+}
+
+func (s *WorkflowStore) PurgeExpiredBufferedSignals(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.exec.ExecContext(
+		ctx,
+		"DELETE FROM workflow_buffered_signals WHERE expires_at <= ?",
+		formatTime(now),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("workflow store purge expired buffered signals: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("workflow store purge expired buffered signals rows affected: %w", err)
+	}
+	return n, nil
+}
+
+func (s *WorkflowStore) CountPoolLeases(ctx context.Context, poolName string) (int, error) {
+	var count int
+	if err := s.exec.QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM workflow_pool_leases WHERE pool_name = ?",
+		poolName,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("workflow store count pool leases (%s): %w", poolName, err)
+	}
+	return count, nil
+}
+
+func (s *WorkflowStore) AcquirePoolLease(
+	ctx context.Context,
+	leaseID, poolName string,
+	limit int,
+	runID domain.WorkflowRunID,
+	stepID domain.WorkflowStepID,
+	now time.Time,
+) (bool, error) {
+	count, err := s.CountPoolLeases(ctx, poolName)
+	if err != nil {
+		return false, err
+	}
+	if count >= limit {
+		return false, nil
+	}
+	_, err = s.exec.ExecContext(
+		ctx,
+		`INSERT INTO workflow_pool_leases (lease_id, pool_name, workflow_run_id, step_id, acquired_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		leaseID, poolName, string(runID), string(stepID), formatTime(now),
+	)
+	if err != nil {
+		return false, fmt.Errorf("workflow store acquire pool lease (%s): %w", poolName, err)
+	}
+	return true, nil
+}
+
+func (s *WorkflowStore) ReleasePoolLease(ctx context.Context, leaseID string) error {
+	_, err := s.exec.ExecContext(ctx, "DELETE FROM workflow_pool_leases WHERE lease_id = ?", leaseID)
+	if err != nil {
+		return fmt.Errorf("workflow store release pool lease (%s): %w", leaseID, err)
+	}
+	return nil
+}
+
+func (s *WorkflowStore) ReleaseRunPoolLeases(ctx context.Context, runID domain.WorkflowRunID) error {
+	_, err := s.exec.ExecContext(ctx, "DELETE FROM workflow_pool_leases WHERE workflow_run_id = ?", string(runID))
+	if err != nil {
+		return fmt.Errorf("workflow store release run pool leases (%s): %w", runID, err)
+	}
+	return nil
+}
+
+func (s *WorkflowStore) ReleaseAllPoolLeases(ctx context.Context) error {
+	_, err := s.exec.ExecContext(ctx, "DELETE FROM workflow_pool_leases")
+	if err != nil {
+		return fmt.Errorf("workflow store release all pool leases: %w", err)
+	}
+	return nil
+}
+
+type WorkflowHookRecord struct {
+	Token        string
+	ProjectID    domain.ProjectID
+	WorkflowName string
+	HookName     string
+	CreatedAt    time.Time
+}
+
+func (s *WorkflowStore) GetOrCreateHookToken(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	workflowName, hookName, candidateToken string,
+	now time.Time,
+) (string, error) {
+	if _, err := s.exec.ExecContext(
+		ctx,
+		`INSERT OR IGNORE INTO workflow_hooks (token, project_id, workflow_name, hook_name, created_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		candidateToken, string(projectID), workflowName, hookName, formatTime(now),
+	); err != nil {
+		return "", fmt.Errorf("workflow store create hook token: %w", err)
+	}
+	var token string
+	if err := s.exec.QueryRowContext(
+		ctx,
+		"SELECT token FROM workflow_hooks WHERE project_id = ? AND workflow_name = ? AND hook_name = ?",
+		string(projectID), workflowName, hookName,
+	).Scan(&token); err != nil {
+		return "", fmt.Errorf("workflow store read hook token: %w", err)
+	}
+	return token, nil
+}
+
+func (s *WorkflowStore) LookupHookByToken(ctx context.Context, token string) (WorkflowHookRecord, bool, error) {
+	return queryOne(
+		ctx, s.exec, "workflow store lookup hook token",
+		func(r rowScanner) (WorkflowHookRecord, error) {
+			var (
+				rec       WorkflowHookRecord
+				proj      string
+				createdAt string
+			)
+			if err := r.Scan(&rec.Token, &proj, &rec.WorkflowName, &rec.HookName, &createdAt); err != nil {
+				return WorkflowHookRecord{}, err
+			}
+			rec.ProjectID = domain.ProjectID(proj)
+			rec.CreatedAt, _ = parseTime(createdAt)
+			return rec, nil
+		},
+		"SELECT token, project_id, workflow_name, hook_name, created_at FROM workflow_hooks WHERE token = ?",
+		token,
+	)
+}

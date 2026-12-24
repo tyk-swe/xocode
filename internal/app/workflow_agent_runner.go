@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -94,8 +95,9 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		CreatedBy:      domain.ActorSystem,
 		CreationSource: domain.CreationSourceWorkflow,
 		InitialMessage: &domain.InitialMessageInput{
-			MessageID: domain.NewMessageID(),
-			Text:      req.Prompt,
+			MessageID:    domain.NewMessageID(),
+			Text:         req.Prompt,
+			OutputSchema: req.OutputSchema,
 		},
 	})
 	if err != nil {
@@ -105,7 +107,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 	if len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{ThreadID: proj.Thread.ID}, fmt.Errorf("workflow agent step %q: initial run was not created", req.StepID)
 	}
-	return r.finishStep(ctx, req.StepID, proj.Thread.ID, proj.Runs[len(proj.Runs)-1].ID)
+	return r.finishStep(ctx, req, proj.Thread.ID, proj.Runs[len(proj.Runs)-1].ID)
 }
 
 func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, bool, error) {
@@ -116,7 +118,7 @@ func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workfl
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || len(proj.Runs) == 0 {
 		return workflow.AgentStepResult{}, false, err
 	}
-	if err := r.awaitThread(ctx, req.ThreadID); err != nil {
+	if err := r.awaitThread(ctx, req, req.ThreadID); err != nil {
 		return workflow.AgentStepResult{}, false, err
 	}
 	proj, ok, err = r.engine.Threads.GetThreadProjection(ctx, req.ThreadID)
@@ -126,6 +128,9 @@ func (r *OrchestratorAgentRunner) AdoptAgentStep(ctx context.Context, req workfl
 	initial := slices.MinFunc(proj.Runs, func(a, b domain.Run) int { return cmp.Compare(a.Ordinal, b.Ordinal) })
 	outcome := stepOutcomeRun(proj, initial)
 	if outcome.Status != domain.RunStatusCompleted {
+		return workflow.AgentStepResult{}, false, nil
+	}
+	if req.OutputSchema != nil && outcome.Output == nil {
 		return workflow.AgentStepResult{}, false, nil
 	}
 	return agentStepResult(&proj, outcome), true, nil
@@ -141,8 +146,25 @@ func stepOutcomeRun(proj domain.ThreadProjection, attempt domain.Run) domain.Run
 	return settled[len(settled)-1]
 }
 
-func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID domain.ThreadID) error {
+func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, req workflow.AgentStepRequest, threadID domain.ThreadID) error {
+	var stopNudge func()
+	if req.Quiet > 0 {
+		nudgeCtx, cancelNudge := context.WithCancel(ctx)
+		doneNudge := make(chan struct{})
+		go func() {
+			defer close(doneNudge)
+			r.watchQuietThread(nudgeCtx, req, threadID)
+		}()
+		stopNudge = func() {
+			cancelNudge()
+			<-doneNudge
+		}
+	}
+
 	waitErr := r.engine.WaitThreadSettled(ctx, threadID)
+	if stopNudge != nil {
+		stopNudge()
+	}
 	if waitErr == nil {
 		return nil
 	}
@@ -156,14 +178,101 @@ func (r *OrchestratorAgentRunner) awaitThread(ctx context.Context, threadID doma
 	return errors.Join(waitErr, stopErr)
 }
 
+func (r *OrchestratorAgentRunner) watchQuietThread(ctx context.Context, req workflow.AgentStepRequest, threadID domain.ThreadID) {
+	sub := r.engine.Subscribe(threadID)
+	defer sub.Close()
+
+	timer := time.NewTimer(req.Quiet)
+	defer timer.Stop()
+
+	nudged := false
+	nudgeCmds := map[domain.CommandID]bool{}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case live, ok := <-sub.Events():
+			if !ok {
+				return
+			}
+			if live.Event.CommandID != nil && nudgeCmds[*live.Event.CommandID] {
+				continue
+			}
+			if isAgentActivityEvent(live.Event.Event.Type) {
+				nudged = false
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(req.Quiet)
+			}
+		case <-timer.C:
+			if nudged {
+				continue
+			}
+			if cmdID := r.sendQuietNudge(ctx, req, threadID); cmdID != "" {
+				nudged = true
+				nudgeCmds[cmdID] = true
+			} else {
+				timer.Reset(req.Quiet)
+			}
+		}
+	}
+}
+
+func isAgentActivityEvent(typ domain.EventType) bool {
+	switch typ {
+	case domain.EventTurnItemUpdated,
+		domain.EventMessageUpdated,
+		domain.EventProviderTurnUpdated,
+		domain.EventRunOutputSubmitted,
+		domain.EventPlanUpdated,
+		domain.EventSubagentUpdated,
+		domain.EventRuntimeRequestUpdated:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *OrchestratorAgentRunner) sendQuietNudge(ctx context.Context, req workflow.AgentStepRequest, threadID domain.ThreadID) domain.CommandID {
+	prompt := fmt.Sprintf("You have been quiet for %s on workflow step %q. Please continue working and finish the step.", req.Quiet, req.StepID)
+	if req.OutputSchema != nil {
+		prompt += " Remember to submit the final JSON result with xo_submit_output."
+	}
+	send := func(mode domain.DispatchModeType) (domain.CommandID, error) {
+		cmd := domain.MessageDispatchCommand{
+			BaseCommand:    domain.NewBaseCommand(threadID, domain.CmdMessageDispatch),
+			MessageID:      domain.NewMessageID(),
+			Text:           prompt,
+			DispatchMode:   domain.DispatchMode{Type: mode},
+			CreatedBy:      domain.ActorSystem,
+			CreationSource: domain.CreationSourceWorkflow,
+		}
+		_, err := r.engine.Runs.SendMessage(ctx, cmd)
+		return cmd.CommandID, err
+	}
+	cmdID, err := send(domain.DispatchSteerActive)
+	if errors.Is(err, orchestrator.ErrCapabilityUnsupported) {
+		cmdID, err = send(domain.DispatchQueueAfterActive)
+	}
+	if err != nil {
+		return ""
+	}
+	return cmdID
+}
+
 func (r *OrchestratorAgentRunner) finishStep(
 	ctx context.Context,
-	stepID string,
+	req workflow.AgentStepRequest,
 	threadID domain.ThreadID,
 	runID domain.RunID,
 ) (workflow.AgentStepResult, error) {
+	stepID := req.StepID
 	created := workflow.AgentStepResult{ThreadID: threadID}
-	if err := r.awaitThread(ctx, threadID); err != nil {
+	if err := r.awaitThread(ctx, req, threadID); err != nil {
 		return created, err
 	}
 	proj, ok, err := r.engine.Threads.GetThreadProjection(context.WithoutCancel(ctx), threadID)
@@ -180,6 +289,9 @@ func (r *OrchestratorAgentRunner) finishStep(
 	run := stepOutcomeRun(proj, proj.Runs[index])
 	res := agentStepResult(&proj, run)
 	if run.Status == domain.RunStatusCompleted {
+		if req.OutputSchema != nil && run.Output == nil {
+			return res, fmt.Errorf("agent step %q completed without submitting required structured output via xo_submit_output", stepID)
+		}
 		return res, nil
 	}
 	if detail := RunFailureDetail(proj, run); detail != "" {
@@ -189,14 +301,22 @@ func (r *OrchestratorAgentRunner) finishStep(
 }
 
 func agentStepResult(proj *domain.ThreadProjection, run domain.Run) workflow.AgentStepResult {
+	result := map[string]any{
+		"threadId": string(proj.Thread.ID),
+		"runId":    string(run.ID),
+		"status":   string(run.Status),
+	}
+	output := extractRunAssistantOutput(proj, run.ID, run)
+	if run.Output != nil && run.Output.Value != nil {
+		result["value"] = run.Output.Value
+		if raw, err := json.Marshal(run.Output.Value); err == nil {
+			output = string(raw)
+		}
+	}
 	return workflow.AgentStepResult{
 		ThreadID: proj.Thread.ID,
-		Output:   extractRunAssistantOutput(proj, run.ID, run),
-		Result: map[string]any{
-			"threadId": string(proj.Thread.ID),
-			"runId":    string(run.ID),
-			"status":   string(run.Status),
-		},
+		Output:   output,
+		Result:   result,
 	}
 }
 

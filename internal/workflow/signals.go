@@ -12,11 +12,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
+const DefaultSignalBufferTTL = 7 * 24 * time.Hour
+
 var ErrNothingWaiting = errors.New("nothing is waiting")
+
+type SignalResult struct {
+	Run       domain.WorkflowRun `json:"run,omitempty"`
+	StepName  string             `json:"stepName,omitempty"`
+	Buffered  bool               `json:"buffered,omitempty"`
+	Duplicate bool               `json:"duplicate,omitempty"`
+}
 
 type SignalAddress struct {
 	RunID    domain.WorkflowRunID
@@ -80,20 +90,19 @@ func waitStepOpenedAt(step domain.WorkflowStep) time.Time {
 	return step.UpdatedAt
 }
 
-func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
-	runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID, Status: domain.WorkflowRunWaiting})
+func (r *Runner) findChannelWaitTx(ctx context.Context, ws *store.WorkflowStore, projectID domain.ProjectID, addr SignalAddress, now time.Time) (OpenWait, bool, error) {
+	runs, err := ws.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID, Status: domain.WorkflowRunWaiting})
 	if err != nil {
-		return OpenWait{}, err
+		return OpenWait{}, false, err
 	}
-	now := r.now()
 	var candidates []OpenWait
 	for _, run := range runs {
 		if run.WorkflowName != addr.Workflow {
 			continue
 		}
-		steps, err := r.workflows.ListSteps(ctx, run.ID)
+		steps, err := ws.ListSteps(ctx, run.ID)
 		if err != nil {
-			return OpenWait{}, err
+			return OpenWait{}, false, err
 		}
 		for _, st := range steps {
 			if st.Kind == domain.WorkflowStepWait && st.Status == domain.WorkflowStepWaiting && !waitStepExpired(st, now) && waitChannel(st) == addr.Channel {
@@ -102,7 +111,7 @@ func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID
 		}
 	}
 	if len(candidates) == 0 {
-		return OpenWait{}, fmt.Errorf("%w on workflow %s channel %q", ErrNothingWaiting, addr.Workflow, addr.Channel)
+		return OpenWait{}, false, nil
 	}
 	slices.SortFunc(candidates, func(a, b OpenWait) int {
 		if c := waitStepOpenedAt(a.Step).Compare(waitStepOpenedAt(b.Step)); c != 0 {
@@ -116,7 +125,115 @@ func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID
 		}
 		return cmp.Compare(a.Step.Ordinal, b.Step.Ordinal)
 	})
-	return candidates[0], nil
+	return candidates[0], true, nil
+}
+
+func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
+	wait, ok, err := r.findChannelWaitTx(ctx, r.workflows, projectID, addr, r.now())
+	if err != nil {
+		return OpenWait{}, err
+	}
+	if !ok {
+		return OpenWait{}, fmt.Errorf("%w on workflow %s channel %q", ErrNothingWaiting, addr.Workflow, addr.Channel)
+	}
+	return wait, nil
+}
+
+func (r *Runner) SendSignal(ctx context.Context, projectID domain.ProjectID, addr SignalAddress, value any, opts ResumeOptions) (SignalResult, error) {
+	byRun := addr.RunID != "" || addr.Wait != ""
+	byChannel := addr.Workflow != "" || addr.Channel != ""
+	if byRun == byChannel || (byRun && (addr.RunID == "" || addr.Wait == "")) || (byChannel && (addr.Workflow == "" || addr.Channel == "")) {
+		return SignalResult{}, errors.New("address a signal by run and wait, or by workflow and channel")
+	}
+	if byRun {
+		wait, err := r.findRunWait(ctx, projectID, addr)
+		if err != nil {
+			return SignalResult{}, err
+		}
+		wait.ResumeOptions = opts
+		run, err := r.Signal(ctx, wait, value)
+		return SignalResult{Run: run, StepName: wait.Step.Name}, err
+	}
+
+	output, err := signalOutput(value)
+	if err != nil {
+		return SignalResult{}, err
+	}
+
+	var (
+		matched   *OpenWait
+		buffered  bool
+		duplicate bool
+		dupRun    *domain.WorkflowRun
+	)
+	err = r.store.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		if opts.SignalID != "" {
+			if run, found, err := ws.SignaledRun(ctx, projectID, opts.SignalID); err != nil {
+				return err
+			} else if found {
+				dupRun = &run
+				duplicate = true
+				return nil
+			}
+			if found, err := ws.HasBufferedSignal(ctx, projectID, opts.SignalID); err != nil {
+				return err
+			} else if found {
+				buffered = true
+				duplicate = true
+				return nil
+			}
+		}
+
+		now := r.now()
+		wait, ok, err := r.findChannelWaitTx(ctx, ws, projectID, addr, now)
+		if err != nil {
+			return err
+		}
+		if ok {
+			done := wait.Step
+			done.Output = output
+			done.SignalID = opts.SignalID
+			done.Result = map[string]any{"channel": waitChannel(done), "value": value}
+			finishStep(&done, domain.WorkflowStepCompleted, "", now)
+			if err := ws.UpsertStep(ctx, done); err != nil {
+				return err
+			}
+			wait.Step = done
+			wait.ResumeOptions = opts
+			matched = &wait
+			return nil
+		}
+
+		inserted, err := ws.BufferSignal(ctx, store.BufferedSignal{
+			BufferID:     uuid.NewString(),
+			ProjectID:    projectID,
+			WorkflowName: addr.Workflow,
+			Channel:      addr.Channel,
+			SignalID:     opts.SignalID,
+			Value:        value,
+			CreatedAt:    now,
+			ExpiresAt:    now.Add(DefaultSignalBufferTTL),
+		})
+		if err != nil {
+			return err
+		}
+		buffered = true
+		duplicate = !inserted
+		return nil
+	})
+	if err != nil {
+		return SignalResult{}, err
+	}
+	if dupRun != nil {
+		resumed, err := r.ResumeWith(ctx, dupRun.ID, opts)
+		return SignalResult{Run: resumed, Duplicate: true}, err
+	}
+	if buffered {
+		return SignalResult{Buffered: true, Duplicate: duplicate}, nil
+	}
+	run, err := r.resumeDelivered(ctx, *matched)
+	return SignalResult{Run: run, StepName: matched.Step.Name}, err
 }
 
 func (r *Runner) Signal(ctx context.Context, wait OpenWait, value any) (domain.WorkflowRun, error) {
@@ -133,7 +250,7 @@ func (r *Runner) Signal(ctx context.Context, wait OpenWait, value any) (domain.W
 
 func (r *Runner) resumeDelivered(ctx context.Context, wait OpenWait) (domain.WorkflowRun, error) {
 	run, err := r.ResumeWith(ctx, wait.Run.ID, wait.ResumeOptions)
-	if errors.Is(err, ErrConcurrencyLimit) || errors.Is(err, ErrRunAlreadyActive) {
+	if errors.Is(err, ErrRunAlreadyActive) {
 		return wait.Run, fmt.Errorf("%q was delivered, but run %s could not continue, so resume it later: %w", wait.Step.Name, wait.Run.ID, err)
 	}
 	return run, err

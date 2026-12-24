@@ -221,6 +221,10 @@ func (c *Client) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, val
 	return rpc.SignalWorkflow.Invoke(ctx, c, rpc.SignalWorkflowInput{Wait: wait, Value: value})
 }
 
+func (c *Client) SendWorkflowSignal(ctx context.Context, projectID domain.ProjectID, address workflow.SignalAddress, value json.RawMessage) (workflow.SignalResult, error) {
+	return rpc.SendWorkflowSignal.Invoke(ctx, c, rpc.SendWorkflowSignalInput{ProjectID: projectID, Address: address, Value: value})
+}
+
 func (c *Client) StartWorkflow(ctx context.Context, projectID domain.ProjectID, name string, inputs map[string]any, dedupeKey string) (domain.WorkflowRun, error) {
 	return c.StartLabeledWorkflow(ctx, projectID, name, inputs, dedupeKey, workflow.Labels{})
 }

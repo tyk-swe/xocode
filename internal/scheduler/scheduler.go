@@ -31,6 +31,16 @@ var (
 
 type Option func(*Scheduler)
 
+type TickHook func(ctx context.Context, now time.Time)
+
+func WithTickHook(fn TickHook) Option {
+	return func(s *Scheduler) {
+		if fn != nil {
+			s.tickHooks = append(s.tickHooks, fn)
+		}
+	}
+}
+
 type ThreadCreator interface {
 	CreateThread(context.Context, orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
 }
@@ -41,6 +51,7 @@ type Scheduler struct {
 	clock           func() time.Time
 	usageLimitRetry bool
 	capabilities    CapabilityLookup
+	tickHooks       []TickHook
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -226,6 +237,12 @@ func (s *Scheduler) tick(ctx context.Context) {
 			return
 		}
 		_, _ = s.execute(ctx, task.ID, isDue, true)
+	}
+	for _, hook := range s.tickHooks {
+		if ctx.Err() != nil {
+			return
+		}
+		hook(ctx, now)
 	}
 }
 

@@ -59,6 +59,7 @@ type ThreadRepoWorktree struct {
 }
 
 type Project struct {
+	TrustedWorkflowTriggers    []string                            `json:"trustedWorkflowTriggers,omitempty"`
 	Scratch                    bool                                `json:"scratch,omitempty"`
 	ID                         ProjectID                           `json:"id"`
 	Title                      string                              `json:"title"`

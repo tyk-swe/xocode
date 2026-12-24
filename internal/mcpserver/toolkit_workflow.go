@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 
@@ -131,6 +132,16 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		address := workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait, Workflow: input.Workflow, Channel: input.Channel}
 		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, address)
 		if err != nil {
+			if errors.Is(err, workflow.ErrNothingWaiting) && address.Workflow != "" && address.Channel != "" {
+				res, sendErr := runner.SendSignal(ctx, b.scope.ProjectID, address, input.Value, workflow.ResumeOptions{AgentDefaults: defaults, SignalID: signalID})
+				if sendErr != nil {
+					return nil, sendErr
+				}
+				if res.Buffered {
+					return map[string]any{"buffered": true, "duplicate": res.Duplicate, "workflow": address.Workflow, "channel": address.Channel}, nil
+				}
+				return map[string]any{"run": res.Run, "duplicate": res.Duplicate}, nil
+			}
 			return nil, err
 		}
 		if wait.Step.Kind == domain.WorkflowStepAsk {

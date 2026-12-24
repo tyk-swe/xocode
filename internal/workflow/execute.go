@@ -40,6 +40,7 @@ func (r *Runner) executeRun(prep *preparedRun) (domain.WorkflowRun, error) {
 	defer func() {
 		prep.act.cancel()
 		r.releaseActive(prep.run.ID, prep.act)
+		r.drainPending(prep.def.Name)
 	}()
 
 	// Use an uncancellable persistence context so cancellations/timeouts still record cleanly to SQLite.
@@ -157,7 +158,11 @@ func (s *runState) runAllSteps() (domain.WorkflowRun, error) {
 			return s.pauseForAsk(step, spec, i)
 		}
 		if spec.Type == StepTypeWait {
-			return s.pauseForWait(step, spec, i)
+			paused, err := s.handleWaitStep(step, spec, i)
+			if err != nil || paused {
+				return s.run, err
+			}
+			continue
 		}
 		if err := s.executeStepWithRetries(spec, i, step); err != nil {
 			return s.run, err
@@ -397,6 +402,14 @@ func (s *runState) runStepOnce(spec StepSpec, step *domain.WorkflowStep) error {
 			defer cancel()
 		}
 	}
+	if spec.Pool != "" {
+		poolSpec := s.def.Pools[spec.Pool]
+		leaseID, err := s.runner.acquirePoolLease(stepCtx, spec.Pool, poolSpec.Concurrency, s.run.ID, step.ID)
+		if err != nil {
+			return err
+		}
+		defer s.runner.releasePoolLease(s.persistCtx, leaseID)
+	}
 	switch spec.Type {
 	case StepTypeShell:
 		return s.runner.runShellStep(stepCtx, step, spec, s.workDir, s.tmplCtx)
@@ -532,41 +545,86 @@ func (s *runState) pauseForAsk(step domain.WorkflowStep, spec StepSpec, stepIdx 
 	return s.run, nil
 }
 
-func (s *runState) pauseForWait(step domain.WorkflowStep, spec StepSpec, stepIdx int) (domain.WorkflowRun, error) {
+func (s *runState) handleWaitStep(step domain.WorkflowStep, spec StepSpec, stepIdx int) (bool, error) {
 	channel, err := RenderTemplate(spec.ID+".channel", spec.Channel, s.tmplCtx)
 	if err != nil {
-		return s.pauseOnStepFailure(step, stepIdx, err)
+		_, failErr := s.pauseOnStepFailure(step, stepIdx, err)
+		return true, failErr
 	}
 
 	now := s.runner.now()
-	step.Attempts++
-	step.Status = domain.WorkflowStepWaiting
-	step.Detail = "waiting for a signal"
-	step.StartedAt = &now
-	step.EndedAt = nil
-	step.WaitOpenedAt = &now
-	step.WaitDeadline = stepWaitDeadline(spec, now)
-	step.UpdatedAt = now
-	step.Result = map[string]any{"channel": channel}
-
-	s.run.Status = domain.WorkflowRunWaiting
-	s.run.CurrentStep = stepIdx
-	s.run.Detail = fmt.Sprintf("waiting for a signal on %q", spec.ID)
-	s.run.UpdatedAt = now
+	var (
+		claimed    bool
+		claimedSig store.BufferedSignal
+	)
 
 	err = s.runner.store.WithTx(s.persistCtx, func(tx *store.Tx) error {
 		ws := tx.Workflows()
+		if channel != "" {
+			sig, ok, claimErr := ws.ClaimBufferedSignal(s.persistCtx, s.run.ProjectID, s.def.Name, channel, s.run.ID, now)
+			if claimErr != nil {
+				return claimErr
+			}
+			if ok {
+				output, outErr := signalOutput(sig.Value)
+				if outErr != nil {
+					return outErr
+				}
+				step.Attempts++
+				step.StartedAt = &now
+				step.Output = output
+				step.SignalID = sig.SignalID
+				step.Result = map[string]any{"channel": channel, "value": sig.Value}
+				finishStep(&step, domain.WorkflowStepCompleted, "", now)
+				if err := ws.UpsertStep(s.persistCtx, step); err != nil {
+					return err
+				}
+				s.run.CurrentStep = stepIdx + 1
+				s.run.UpdatedAt = now
+				if err := ws.UpsertRun(s.persistCtx, s.run); err != nil {
+					return err
+				}
+				claimed = true
+				claimedSig = sig
+				return nil
+			}
+		}
+
+		step.Attempts++
+		step.Status = domain.WorkflowStepWaiting
+		step.Detail = "waiting for a signal"
+		step.StartedAt = &now
+		step.EndedAt = nil
+		step.WaitOpenedAt = &now
+		step.WaitDeadline = stepWaitDeadline(spec, now)
+		step.UpdatedAt = now
+		step.Result = map[string]any{"channel": channel}
+
+		s.run.Status = domain.WorkflowRunWaiting
+		s.run.CurrentStep = stepIdx
+		s.run.Detail = fmt.Sprintf("waiting for a signal on %q", spec.ID)
+		s.run.UpdatedAt = now
+
 		if err := ws.UpsertStep(s.persistCtx, step); err != nil {
 			return err
 		}
 		return ws.UpsertRun(s.persistCtx, s.run)
 	})
 	if err != nil {
-		return s.run, err
+		return true, err
+	}
+
+	if claimed {
+		_ = claimedSig
+		s.stepsByName[spec.ID] = step
+		s.tmplCtx.Steps[spec.ID] = stepToTemplateData(step)
+		s.lastOutput = step.Output
+		s.runner.emit(EventStepCompleted, s.run, &step, nil)
+		return false, nil
 	}
 
 	s.runner.emit(EventRunPaused, s.run, &step, nil)
-	return s.run, nil
+	return true, nil
 }
 
 func stepWaitDeadline(spec StepSpec, now time.Time) *time.Time {
@@ -851,6 +909,13 @@ func (r *Runner) runAgentStep(
 		return err
 	}
 
+	var quietDur time.Duration
+	if strings.TrimSpace(spec.Quiet) != "" {
+		if dur, parseErr := time.ParseDuration(strings.TrimSpace(spec.Quiet)); parseErr == nil && dur > 0 {
+			quietDur = dur
+		}
+	}
+
 	req := AgentStepRequest{
 		RunID:           run.ID,
 		WorkflowName:    run.WorkflowName,
@@ -864,6 +929,8 @@ func (r *Runner) runAgentStep(
 		RuntimeMode:     spec.RuntimeMode,
 		InteractionMode: spec.InteractionMode,
 		UseWorktree:     spec.Worktree,
+		OutputSchema:    spec.OutputSchema,
+		Quiet:           quietDur,
 	}
 
 	previous := step.ThreadID
@@ -875,6 +942,9 @@ func (r *Runner) runAgentStep(
 		}
 		if adopted {
 			recordAgentResult(step, res)
+			if spec.OutputSchema != nil {
+				return validateAgentStepOutput(spec.ID, spec.OutputSchema, step)
+			}
 			return nil
 		}
 	}
@@ -890,7 +960,60 @@ func (r *Runner) runAgentStep(
 		step.ThreadID = previous
 	}
 	recordAgentResult(step, res)
-	return err
+	if err != nil {
+		return err
+	}
+	if spec.OutputSchema != nil {
+		return validateAgentStepOutput(spec.ID, spec.OutputSchema, step)
+	}
+	return nil
+}
+
+func validateAgentStepOutput(stepID string, schema map[string]any, step *domain.WorkflowStep) error {
+	compiled, err := compileOutputSchema(schema)
+	if err != nil {
+		return fmt.Errorf("agent step %q invalid output_schema: %w", stepID, err)
+	}
+	var value any
+	hasValue := false
+	if m, ok := step.Result.(map[string]any); ok {
+		if v, exists := m["value"]; exists && v != nil {
+			value = v
+			hasValue = true
+		}
+	}
+	if !hasValue {
+		trimmed := strings.TrimSpace(step.Output)
+		if trimmed == "" {
+			return fmt.Errorf("agent step %q did not submit required structured output", stepID)
+		}
+		parsed, parseErr := domain.DecodeJSONWithNumbers[any]([]byte(trimmed))
+		if parseErr != nil {
+			return fmt.Errorf("agent step %q output is not valid JSON: %w", stepID, parseErr)
+		}
+		value = parsed
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return fmt.Errorf("agent step %q marshal structured output: %w", stepID, err)
+	}
+	var normalized any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return fmt.Errorf("agent step %q decode structured output: %w", stepID, err)
+	}
+	if err := compiled.Validate(normalized); err != nil {
+		return fmt.Errorf("agent step %q output does not match output_schema: %w", stepID, err)
+	}
+	resMap, ok := step.Result.(map[string]any)
+	if !ok || resMap == nil {
+		resMap = map[string]any{}
+	} else {
+		resMap = maps.Clone(resMap)
+	}
+	resMap["value"] = value
+	step.Result = resMap
+	step.Output = string(raw)
+	return nil
 }
 
 func recordAgentResult(step *domain.WorkflowStep, res AgentStepResult) {

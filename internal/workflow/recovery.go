@@ -11,6 +11,9 @@ import (
 const interruptedDetail = "interrupted because the xocode process ended"
 
 func (r *Runner) RecoverOnStartup(ctx context.Context) error {
+	if err := r.workflows.ReleaseAllPoolLeases(ctx); err != nil {
+		return fmt.Errorf("workflow: release stale pool leases: %w", err)
+	}
 	runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{Status: domain.WorkflowRunRunning})
 	if err != nil {
 		return fmt.Errorf("workflow: list interrupted runs: %w", err)
@@ -20,7 +23,11 @@ func (r *Runner) RecoverOnStartup(ctx context.Context) error {
 			return fmt.Errorf("workflow: pause interrupted run %s: %w", run.ID, err)
 		}
 	}
-	return r.SweepTimeouts(ctx)
+	if err := r.SweepTimeouts(ctx); err != nil {
+		return err
+	}
+	r.drainPending("")
+	return nil
 }
 
 func (r *Runner) pauseInterruptedRun(ctx context.Context, run domain.WorkflowRun) error {

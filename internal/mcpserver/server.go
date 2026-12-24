@@ -26,6 +26,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/secrets"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const (
@@ -47,6 +48,7 @@ type Config struct {
 	AllowLocalWebhooks bool
 	EventLeaseDuration time.Duration
 	WebhookHTTPClient  *http.Client
+	HookClock          func() time.Time
 }
 
 type callerKey struct{}
@@ -295,7 +297,7 @@ func New(cfg Config) *Server {
 		cfg:      cfg,
 		exposure: newExposureTracker(),
 		uploads:  uploads,
-		hooks:    newHookStore(),
+		hooks:    newHookStore(cfg.HookClock),
 		callers:  map[[sha256.Size]byte]InvocationScope{},
 	}
 }
@@ -316,7 +318,11 @@ func (s *Server) Serve(backend Backend) error {
 	}
 	baseURL := "http://" + listener.Addr().String()
 	s.uploads.configure(baseURL, configDir)
-	s.hooks.configure(baseURL)
+	var wfStore *store.WorkflowStore
+	if backend.Store != nil {
+		wfStore = backend.Store.Workflows()
+	}
+	s.hooks.configure(baseURL, wfStore)
 
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		scope, ok := r.Context().Value(callerKey{}).(InvocationScope)

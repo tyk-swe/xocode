@@ -45,6 +45,7 @@ type openConfig struct {
 	workerCount        int
 	workerPollInterval time.Duration
 	httpClient         *http.Client
+	forgeClient        forge.Client
 }
 
 func WithHomeDir(dir string) Option {
@@ -82,6 +83,10 @@ func WithWorkerPollInterval(d time.Duration) Option {
 
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *openConfig) { c.httpClient = client }
+}
+
+func WithForgeClient(client forge.Client) Option {
+	return func(c *openConfig) { c.forgeClient = client }
 }
 
 const providerModelDiscoveryTimeout = 8 * time.Second
@@ -196,7 +201,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
+	if oc.forgeClient != nil {
+		a.forgeClient = oc.forgeClient
+	} else {
+		a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
+	}
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
 	if a.tools, err = newToolServer(cfg.HomeDir, cfg.MCP); err != nil {
@@ -221,8 +230,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.scheduler = scheduler.New(st, &a.engine.Threads, &a.engine.Runs,
 		scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
+		scheduler.WithTickHook(a.PollWorkflowScheduleTriggers),
 	)
-	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient)
+	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,
+		forge.WithPollHook(a.pollWorkflowForgeTriggers),
+	)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
 	a.pruner = newDBPruner(st, func() config.DiagnosticsConfig { return a.Config().Diagnostics })
