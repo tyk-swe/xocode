@@ -217,7 +217,10 @@ func (m Model) discoverModelsCmd() tea.Cmd {
 }
 
 func (m Model) loadThreadCmd(threadID domain.ThreadID) tea.Cmd {
-	revision := m.nextRevision()
+	return m.loadThreadRevisionCmd(threadID, m.nextRevision())
+}
+
+func (m Model) loadThreadRevisionCmd(threadID domain.ThreadID, revision uint64) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.GetThread(ctx, threadID)
 		return threadLoadedMsg{threadID: threadID, projection: proj, revision: revision, err: err}

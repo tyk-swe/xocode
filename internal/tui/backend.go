@@ -53,11 +53,12 @@ type Event struct {
 	Type            EventType
 	DurableSequence int64
 	ThreadID        domain.ThreadID
-	Projection      *domain.ThreadProjection
-	Shell           *domain.ThreadShell
-	Workflow        *WorkflowOverview
-	Message         string
-	Err             error
+	Projection      *domain.ThreadProjection `json:",omitempty"`
+	Shell           *domain.ThreadShell      `json:",omitempty"`
+	Workflow        *WorkflowOverview        `json:",omitempty"`
+	DomainEvents    []domain.DomainEvent     `json:",omitempty"`
+	Message         string                   `json:",omitempty"`
+	Err             error                    `json:",omitempty"`
 }
 
 type CreateThreadInput struct {

@@ -18,6 +18,7 @@ type subscriptionMode uint8
 const (
 	everyEvent subscriptionMode = iota
 	committedProjections
+	committedDeltas
 	wakeOnly
 	wakeLifecycle
 )
@@ -45,7 +46,9 @@ type LiveEvent struct {
 	Sequence        int64
 	ThreadID        domain.ThreadID
 	Event           domain.StoredEvent
+	Events          []domain.StoredEvent
 	Projection      *domain.ThreadProjection
+	Shell           *domain.ThreadShell
 }
 
 type Subscription struct {
@@ -327,6 +330,32 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 		b.lifecycle = b.lifecycle || isLifecycleEvent(se.Event.Type)
 		batches[id] = b
 	}
+
+	hasDelta := hasDeltaSubscribers(s.global)
+	if !hasDelta {
+		for id := range batches {
+			if hasDeltaSubscribers(s.byThread[id]) {
+				hasDelta = true
+				break
+			}
+		}
+	}
+
+	var eventsByThread map[domain.ThreadID][]domain.StoredEvent
+	var shells map[domain.ThreadID]*domain.ThreadShell
+	if hasDelta {
+		eventsByThread = make(map[domain.ThreadID][]domain.StoredEvent, len(batches))
+		for _, se := range stored {
+			id := se.Event.ThreadID
+			eventsByThread[id] = append(eventsByThread[id], se)
+		}
+		shells = make(map[domain.ThreadID]*domain.ThreadShell, len(projByThread))
+		for id, proj := range projByThread {
+			sh := domain.BuildThreadShell(proj)
+			shells[id] = &sh
+		}
+	}
+
 	for i, se := range stored {
 		id := se.Event.ThreadID
 		b := batches[id]
@@ -336,13 +365,29 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 			ThreadID:    id,
 			Event:       se,
 		}
-		last := b.last == i
-		sendLive(s.byThread[id], live, last, b.lifecycle, projByThread)
-		sendLive(s.global, live, last, b.lifecycle, projByThread)
+		isLast := b.last == i
+		sendLive(s.byThread[id], live, isLast, b.lifecycle, projByThread, eventsByThread, shells)
+		sendLive(s.global, live, isLast, b.lifecycle, projByThread, eventsByThread, shells)
 	}
 }
 
-func sendLive(subs map[uint64]*Subscription, base LiveEvent, last, lifecycle bool, projections map[domain.ThreadID]domain.ThreadProjection) {
+func hasDeltaSubscribers(subs map[uint64]*Subscription) bool {
+	for _, sub := range subs {
+		if sub.commandID == "" && sub.mode == committedDeltas {
+			return true
+		}
+	}
+	return false
+}
+
+func sendLive(
+	subs map[uint64]*Subscription,
+	base LiveEvent,
+	last, lifecycle bool,
+	projections map[domain.ThreadID]domain.ThreadProjection,
+	eventsByThread map[domain.ThreadID][]domain.StoredEvent,
+	shells map[domain.ThreadID]*domain.ThreadShell,
+) {
 	for _, sub := range subs {
 		if sub.commandID != "" || !last && sub.mode != everyEvent {
 			continue
@@ -358,7 +403,10 @@ func sendLive(subs map[uint64]*Subscription, base LiveEvent, last, lifecycle boo
 			continue
 		}
 		live := base
-		if proj, ok := projections[base.ThreadID]; ok {
+		if sub.mode == committedDeltas {
+			live.Events = eventsByThread[base.ThreadID]
+			live.Shell = shells[base.ThreadID]
+		} else if proj, ok := projections[base.ThreadID]; ok {
 			cloned := CloneProjection(proj)
 			live.Projection = &cloned
 		}
@@ -397,5 +445,5 @@ func (s *EventSink) projectsChanged() {
 	s.projectSeq.Add(1)
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
-	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, false, nil)
+	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, false, nil, nil, nil)
 }

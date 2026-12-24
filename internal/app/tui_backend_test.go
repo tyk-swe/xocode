@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
@@ -48,15 +49,27 @@ func TestTUIBackendStreamsEachCommittedReplyOnce(t *testing.T) {
 			Type: provider.EventTextDelta, ThreadID: thread.Thread.ID, MessageID: &id, Delta: delta,
 		}), "stream reply")
 	}
+	proj := thread
 	for _, want := range []string{"first", "first second"} {
 		select {
 		case event := <-updates:
-			p := event.Projection
-			if p == nil || len(p.Messages) != 1 || len(p.TurnItems) != 1 {
-				t.Fatalf("expected a reply and a transcript item in %s", event.Type)
+			if event.Projection != nil {
+				t.Fatalf("expected live streaming event %s to omit Projection", event.Type)
 			}
-			if p.Messages[0].Text != want || p.TurnItems[0].Text != want {
-				t.Fatalf("want %q, got message %q and transcript %q", want, p.Messages[0].Text, p.TurnItems[0].Text)
+			if event.Shell == nil || len(event.DomainEvents) == 0 {
+				t.Fatalf("expected shell and domain events in %s, got %+v", event.Type, event)
+			}
+			for _, de := range event.DomainEvents {
+				check.NoError(t, orchestrator.ApplyEvent(&proj, de), "ApplyEvent")
+			}
+			if len(proj.Messages) != 1 || len(proj.TurnItems) != 1 {
+				t.Fatalf("expected a reply and a transcript item after %s", event.Type)
+			}
+			if proj.Messages[0].Text != want || proj.TurnItems[0].Text != want {
+				t.Fatalf("want %q, got message %q and transcript %q", want, proj.Messages[0].Text, proj.TurnItems[0].Text)
+			}
+			if event.Shell.LatestVisibleMessage == nil || event.Shell.LatestVisibleMessage.Text != want {
+				t.Fatalf("want shell latest message %q, got %+v", want, event.Shell.LatestVisibleMessage)
 			}
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
