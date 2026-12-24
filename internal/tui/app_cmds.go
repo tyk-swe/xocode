@@ -135,10 +135,14 @@ type (
 		lost   restore
 	}
 	subscribedMsg struct {
-		ch       <-chan Event
-		unsub    func()
-		err      error
-		snapshot snapshotLoadedMsg
+		ch           <-chan Event
+		unsub        func()
+		err          error
+		withSnapshot bool
+		snapshot     snapshotLoadedMsg
+	}
+	reconnectTickMsg struct {
+		id int
 	}
 	backendEventMsg struct {
 		event Event
@@ -259,6 +263,18 @@ func (m Model) loadThreadRevisionCmd(threadID domain.ThreadID, revision uint64) 
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.GetThread(ctx, threadID)
 		return threadLoadedMsg{threadID: threadID, projection: proj, revision: revision, err: err}
+	})
+}
+
+func (m Model) subscribeCmd(withSnapshot bool) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		ch, unsub, err := b.Subscribe(ctx)
+		msg := subscribedMsg{ch: ch, unsub: unsub, err: err, withSnapshot: withSnapshot}
+		if withSnapshot {
+			snap, snapErr := b.LoadSnapshot(ctx)
+			msg.snapshot = snapshotLoadedMsg{snapshot: snap, err: snapErr}
+		}
+		return msg
 	})
 }
 

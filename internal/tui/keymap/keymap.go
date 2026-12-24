@@ -68,6 +68,7 @@ const (
 	EditorOpen       ID = "editor.open"
 	ComposerEditor   ID = "composer.editor"
 	ExecCommand      ID = "exec.run"
+	Reconnect        ID = "connection.reconnect"
 	InputStash       ID = "input.stash"
 	InputAttach      ID = "input.attach"
 	InputPasteImage  ID = "input.paste_image"
@@ -216,6 +217,7 @@ var commands = []Command{
 	{ID: CommandsOpen, Category: CategoryApp, Title: "Show commands", Keys: []string{"ctrl+p"}, Hidden: true},
 	{ID: HelpOpen, Category: CategoryApp, Title: "Help", Keys: []string{"?"}, Slash: "help"},
 	{ID: StateRefresh, Category: CategoryApp, Title: "Reload threads and workflows"},
+	{ID: Reconnect, Category: CategoryApp, Title: "Reconnect to server", Slash: "reconnect"},
 	{ID: AppInterrupt, Category: CategoryApp, Title: "Clear the draft, interrupt, or quit", Keys: []string{"ctrl+c"}, Hidden: true},
 	{ID: AppQuit, Category: CategoryApp, Title: "Quit", Leader: "q", Hint: "quit", Slash: "quit", Aliases: []string{"exit"}},
 }

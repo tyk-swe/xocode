@@ -118,6 +118,12 @@ type fakeBackend struct {
 	failCreate          error
 	failEditQueued      error
 	failSwitch          error
+	failSubscribe       error
+	failGetThread       error
+	failDiffCheckpoint  error
+	failDiffThread      error
+	subscribeCalls      int
+	getThreadCalls      int
 	mutationOrder       []string
 	afterSnapshot       func()
 
@@ -571,6 +577,10 @@ func (f *fakeBackend) AddProject(_ context.Context, path string) (domain.Project
 func (f *fakeBackend) GetThread(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.getThreadCalls++
+	if f.failGetThread != nil {
+		return domain.ThreadProjection{}, f.failGetThread
+	}
 	p, ok := f.threads[threadID]
 	if !ok {
 		return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", threadID)
@@ -701,6 +711,9 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 		}
 		return *p, nil
 	case domain.ThreadReadMarkCommand:
+		if f.failGetThread != nil {
+			return domain.ThreadProjection{}, f.failGetThread
+		}
 		p, ok := f.threads[c.ThreadID]
 		if !ok {
 			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
@@ -966,6 +979,9 @@ func (f *fakeBackend) DiffCheckpoint(_ context.Context, _ domain.ThreadID, cpID 
 	defer f.mu.Unlock()
 	f.diffCheckpointHits = append(f.diffCheckpointHits, cpID)
 	f.diffCheckpointWS = append(f.diffCheckpointWS, ignoreWhitespace)
+	if f.failDiffCheckpoint != nil {
+		return nil, f.failDiffCheckpoint
+	}
 	d, ok := f.diffs[cpID]
 	if !ok {
 		return &checkpoint.DiffResult{}, nil
@@ -978,6 +994,9 @@ func (f *fakeBackend) DiffThread(_ context.Context, threadID domain.ThreadID, ig
 	defer f.mu.Unlock()
 	f.diffThreadHits = append(f.diffThreadHits, threadID)
 	f.diffThreadWS = append(f.diffThreadWS, ignoreWhitespace)
+	if f.failDiffThread != nil {
+		return nil, f.failDiffThread
+	}
 	d, ok := f.thrDiffs[threadID]
 	if !ok {
 		return &checkpoint.DiffResult{}, nil
@@ -1242,6 +1261,10 @@ func (f *fakeBackend) ResumeWorkflow(_ context.Context, runID domain.WorkflowRun
 func (f *fakeBackend) Subscribe(context.Context) (<-chan Event, func(), error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.subscribeCalls++
+	if f.failSubscribe != nil {
+		return nil, nil, f.failSubscribe
+	}
 	ch := make(chan Event, 32)
 	f.subs = append(f.subs, ch)
 	var once sync.Once
@@ -6279,5 +6302,196 @@ func TestThemeSlashCommandAndPickerDialog(t *testing.T) {
 	}
 	if !reflect.DeepEqual(m.palette, ui.Dark()) {
 		t.Fatal("expected ui.Dark() palette after selecting dark")
+	}
+}
+
+func TestConnectionLifecycleRetryAndPersistentIndicators(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.failSubscribe = errors.New("Cannot reach the xocode server; it may have stopped")
+
+	m := NewModel(fb, WithInitialThread("thr_1"), WithWorkspaceGit(fb))
+	defer m.Close()
+	m.handleResize(140, 36)
+
+	var scheduled []tea.Msg
+	m.after = func(_ time.Duration, msg tea.Msg) tea.Cmd {
+		scheduled = append(scheduled, msg)
+		return nil
+	}
+
+	m = runCmd(t, m, m.Init())
+	if m.connState != ConnectionReconnecting {
+		t.Fatalf("expected ConnectionReconnecting after startup subscribe failure, got %q", m.connState)
+	}
+	if !m.animating() {
+		t.Fatal("expected animating() to be true while reconnecting")
+	}
+
+	// Dismiss toast and verify persistent connection status remains in both status bar and sidebar.
+	m = drainMsg(t, m, toastDismissMsg{id: m.toastID})
+	if m.toastText != "" {
+		t.Fatalf("expected toast dismissed, got %q", m.toastText)
+	}
+	assertScreen(t, m, []string{"Reconnecting…", "/reconnect", "reconnecting"}, nil)
+
+	var retryTick reconnectTickMsg
+	for _, msg := range scheduled {
+		if tick, ok := msg.(reconnectTickMsg); ok {
+			retryTick = tick
+		}
+	}
+	if retryTick.id == 0 {
+		t.Fatal("expected reconnectTickMsg scheduled after startup subscribe failure")
+	}
+
+	// Recover on retry tick.
+	fb.failSubscribe = nil
+	m = drainMsg(t, m, retryTick)
+	if m.connState != ConnectionConnected {
+		t.Fatalf("expected ConnectionConnected after retry, got %q", m.connState)
+	}
+	if fb.subscribeCalls < 2 {
+		t.Fatalf("expected at least 2 Subscribe calls, got %d", fb.subscribeCalls)
+	}
+
+	// Closed event channel (!msg.ok) should transition to reconnecting and schedule retry.
+	scheduled = nil
+	m = drainMsg(t, m, backendEventMsg{ok: false})
+	if m.connState != ConnectionReconnecting {
+		t.Fatalf("expected ConnectionReconnecting on closed channel, got %q", m.connState)
+	}
+	if !slices.ContainsFunc(scheduled, func(msg tea.Msg) bool { _, ok := msg.(reconnectTickMsg); return ok }) {
+		t.Fatal("expected reconnectTickMsg scheduled when event channel closes")
+	}
+
+	// Manual /reconnect command recovers immediately.
+	m = typeText(t, m, "/reconnect")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.connState != ConnectionConnected {
+		t.Fatalf("expected ConnectionConnected after /reconnect, got %q", m.connState)
+	}
+
+	// Protocol mismatch stops retries and stays persistently visible after toast expires.
+	scheduled = nil
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{
+		Type:            EventConnectionStatus,
+		ConnectionState: ConnectionIncompatible,
+		Message:         "incompatible xocode server protocol 99 (client 1)",
+	}})
+	m = drainMsg(t, m, backendEventMsg{ok: false})
+	if m.connState != ConnectionIncompatible {
+		t.Fatalf("expected ConnectionIncompatible to remain terminal, got %q", m.connState)
+	}
+	if slices.ContainsFunc(scheduled, func(msg tea.Msg) bool { _, ok := msg.(reconnectTickMsg); return ok }) {
+		t.Fatal("protocol mismatch must not schedule automatic reconnect retries")
+	}
+	m = drainMsg(t, m, toastDismissMsg{id: m.toastID})
+	assertScreen(t, m, []string{"Incompatible server protocol", "incompatible"}, nil)
+}
+
+func TestThreadLoadFailureInlineErrorRetryAndAutoRecovery(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	fb.failGetThread = errors.New("Cannot reach the xocode server; it may have stopped")
+	next, cmd := m.selectThread("thr_2")
+	m = next
+	if !m.threadLoading || !m.animating() {
+		t.Fatalf("expected threadLoading and animating while thread load is in flight")
+	}
+	assertScreen(t, m, []string{"Loading thread…"}, nil)
+
+	m = runCmd(t, m, cmd)
+	if m.threadLoading {
+		t.Fatal("expected threadLoading false after failure")
+	}
+	if m.threadLoadErr == "" {
+		t.Fatal("expected threadLoadErr recorded on failure")
+	}
+	m = drainMsg(t, m, toastDismissMsg{id: m.toastID})
+	assertScreen(t, m, []string{"Failed to load thread", "Cannot reach the xocode server", "r retry"}, []string{"Loading thread…"})
+
+	// Pressing r with empty composer retries and clears the error on success.
+	fb.failGetThread = nil
+	m = sendKey(t, m, press('r'))
+	if m.activeProj == nil || m.activeProj.Thread.ID != "thr_2" || m.threadLoadErr != "" {
+		t.Fatalf("expected r retry to load thr_2 and clear error, proj=%+v err=%q", m.activeProj, m.threadLoadErr)
+	}
+
+	// Failing again and receiving ConnectionConnected auto-retries the active thread.
+	fb.failGetThread = errors.New("Lost connection to the xocode server")
+	next, cmd = m.selectThread("thr_1")
+	m = runCmd(t, next, cmd)
+	if m.threadLoadErr == "" {
+		t.Fatal("expected threadLoadErr on thr_1 failure")
+	}
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventConnectionStatus, ConnectionState: ConnectionReconnecting}})
+	fb.failGetThread = nil
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventConnectionStatus, ConnectionState: ConnectionConnected}})
+	if m.activeProj == nil || m.activeProj.Thread.ID != "thr_1" || m.threadLoadErr != "" {
+		t.Fatalf("expected reconnect to auto-retry failed thread load, proj=%+v err=%q", m.activeProj, m.threadLoadErr)
+	}
+}
+
+func TestDiffLoadFailureRetryKeybindingPreservesCheckpointRollback(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.failDiffCheckpoint = errors.New("Unable to reach the xocode server")
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	next, cmd := m.showDiff(diffSource{kind: diffTurn, checkpoint: "chk_2"})
+	m = next
+	if !m.animating() {
+		t.Fatal("expected animating() true while diff is loading")
+	}
+	assertScreen(t, m, []string{"Loading diff…"}, nil)
+
+	m = runCmd(t, m, cmd)
+	assertScreen(t, m, []string{"Unable to reach the xocode server", "R retry", "r roll back"}, nil)
+
+	// Pressing r on a checkpoint diff still opens rollback instead of retrying.
+	m = sendKey(t, m, press('r'))
+	if len(m.dialogs) == 0 {
+		t.Fatal("expected r on checkpoint diff to open rollback dialog")
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	// Pressing R retries the failed diff load and renders the diff on success.
+	m = sendKey(t, m, press('w'))
+	fb.failDiffCheckpoint = nil
+	m = sendKey(t, m, press('R'))
+	if !fb.diffCheckpointWS[len(fb.diffCheckpointWS)-1] {
+		t.Fatal("retry lost the whitespace filter")
+	}
+	if m.diff == nil || m.diff.failure != "" || !m.diff.loaded {
+		t.Fatalf("expected R to retry and load diff cleanly, got %+v", m.diff)
+	}
+}
+
+func TestLoadingDialogAnimatesSpinner(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 32)
+	defer m.Close()
+
+	m, _ = operation(m, "Working test", func(context.Context, Backend) (string, error) {
+		return "ok", nil
+	}, func(m Model, _ string) (Model, tea.Cmd) { return m, nil }, nil)
+
+	if !m.animating() {
+		t.Fatal("expected animating() true when loadingDialog is open")
+	}
+	frame0 := ansi.Strip(m.render())
+	if !strings.Contains(frame0, "Working…") {
+		t.Fatalf("expected Working… in loading dialog, got:\n%s", frame0)
+	}
+	m.scanFrame += 2
+	frame1 := ansi.Strip(m.render())
+	if frame0 == frame1 {
+		t.Fatal("expected loadingDialog spinner frame to advance across scanFrame ticks")
 	}
 }

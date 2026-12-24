@@ -141,7 +141,7 @@ func (m Model) homeRecentThreads(width int) string {
 }
 
 func (m Model) threadHeader(width int) string {
-	title := "Loading thread…"
+	title := ui.SpinnerFrame(m.scanFrame/2) + " Loading thread…"
 	var branch string
 	var archived, worktree bool
 	if m.activeProj != nil {
@@ -154,11 +154,16 @@ func (m Model) threadHeader(width int) string {
 		branch = shell.Branch
 		archived = shell.ArchivedAt != nil
 		worktree = shell.IsIsolatedWorktree()
+	} else if m.threadLoadErr != "" {
+		title = "Failed to load thread"
 	}
 	if m.git.status != nil && m.git.status.Branch != "" {
 		branch = m.git.status.Branch
 	}
 	left := ui.Fg(m.palette.Text).Bold(true).Render(oneLine(title))
+	if m.activeProj == nil && m.threadLoadErr != "" {
+		left += " " + ui.Fg(m.palette.Error).Render("[load failed · r retry]")
+	}
 	if archived {
 		left += " " + ui.Fg(m.palette.Warning).Render("[archived]")
 	}

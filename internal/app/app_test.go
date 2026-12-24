@@ -394,22 +394,19 @@ doneWaiting:
 		t.Fatalf("expected non-nil Init tea.Cmd")
 	}
 
-	runBatch := func(cmd tea.Cmd) {
+	var runBatch func(cmd tea.Cmd)
+	runBatch = func(cmd tea.Cmd) {
 		if cmd == nil {
 			return
 		}
 		msg := cmd()
 		if batch, ok := msg.(tea.BatchMsg); ok {
 			for _, subCmd := range batch {
-				if subCmd == nil {
-					continue
-				}
-				subMsg := subCmd()
-				var next tea.Model
-				next, _ = m.Update(subMsg)
-				m = next.(tui.Model)
+				runBatch(subCmd)
 			}
-		} else if msg != nil {
+			return
+		}
+		if msg != nil {
 			var next tea.Model
 			next, _ = m.Update(msg)
 			m = next.(tui.Model)
