@@ -25,7 +25,6 @@ type ThreadProjection struct {
 	Checkpoints      []Checkpoint          `json:"checkpoints,omitempty"`
 	ContextHandoffs  []ContextHandoff      `json:"contextHandoffs,omitempty"`
 	ContextTransfers []ContextTransfer     `json:"contextTransfers,omitempty"`
-	VisibleTurnItems []ProjectedTurnItem   `json:"visibleTurnItems,omitempty"`
 	UpdatedAt        time.Time             `json:"updatedAt"`
 }
 
@@ -168,6 +167,24 @@ func (p ThreadProjection) RunningSubagents() []Subagent {
 
 func (p ThreadProjection) RunningTasks() []Subagent {
 	return slices.DeleteFunc(slices.Clone(p.Subagents), func(sub Subagent) bool { return !sub.IsRunningTask() })
+}
+
+func (p ThreadProjection) VisibleTurnItems() []ProjectedTurnItem {
+	hidden := HiddenRuns(p.Runs)
+	visible := make([]ProjectedTurnItem, 0, len(p.TurnItems))
+	for _, item := range p.TurnItems {
+		if hidden(item.RunID) {
+			continue
+		}
+		visible = append(visible, ProjectedTurnItem{
+			Position:       len(visible),
+			Visibility:     "local",
+			SourceThreadID: p.Thread.ID,
+			SourceItemID:   item.ID,
+			Item:           item,
+		})
+	}
+	return visible
 }
 
 func (p ThreadProjection) StopRequest(runID RunID) (TurnItem, bool) {

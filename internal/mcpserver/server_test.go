@@ -3839,13 +3839,14 @@ func TestThreadReadAcknowledgesCompletedChildResult(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("GetThreadProjection(child): ok=%v err=%v", ok, err)
 	}
-	assistantIdx := slices.IndexFunc(childProj.VisibleTurnItems, func(row domain.ProjectedTurnItem) bool {
+	visible := childProj.VisibleTurnItems()
+	assistantIdx := slices.IndexFunc(visible, func(row domain.ProjectedTurnItem) bool {
 		return row.Item.Type == domain.TurnItemAssistantMessage
 	})
 	if assistantIdx < 1 {
-		t.Fatalf("expected user item before assistant item, got %+v", childProj.VisibleTurnItems)
+		t.Fatalf("expected user item before assistant item, got %+v", visible)
 	}
-	assistantRow := childProj.VisibleTurnItems[assistantIdx]
+	assistantRow := visible[assistantIdx]
 	userOnly := reply[struct {
 		Items []struct {
 			ItemID string `json:"itemId"`

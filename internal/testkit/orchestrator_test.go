@@ -2219,7 +2219,7 @@ func TestScenario3_OnlyACompletedRunStartsTheNextQueuedMessage(t *testing.T) {
 			proj, _, _ = h.Engine.Threads.GetThreadProjection(context.Background(), tid)
 			order := []domain.RunID{*first.RunID, *second.RunID, *third.RunID, *agent.RunID, *fourth.RunID}
 			latest := 0
-			for _, item := range proj.VisibleTurnItems {
+			for _, item := range proj.VisibleTurnItems() {
 				if item.Item.RunID == nil {
 					continue
 				}

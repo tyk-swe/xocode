@@ -208,7 +208,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 	if shell := domain.BuildThreadShell(proj); shell.QueuedRunCount != 1 {
 		t.Fatalf("expected 1 queued run after cancel, got %d", shell.QueuedRunCount)
 	}
-	for _, vis := range proj.VisibleTurnItems {
+	for _, vis := range proj.VisibleTurnItems() {
 		if vis.Item.RunID != nil && *vis.Item.RunID == *q2.RunID {
 			t.Fatalf("cancelled queued run %s should be hidden from VisibleTurnItems", *q2.RunID)
 		}
@@ -236,7 +236,7 @@ func TestQueuedRunCancelEditAndPromoteToSteer(t *testing.T) {
 		t.Fatalf("expected 0 queued runs after promote-to-steer, got %d", shell.QueuedRunCount)
 	}
 	var foundSteerItem bool
-	for _, vis := range proj.VisibleTurnItems {
+	for _, vis := range proj.VisibleTurnItems() {
 		if vis.Item.MessageID != nil && *vis.Item.MessageID == q1.MessageID && vis.Item.InputIntent == domain.InputIntentSteer {
 			foundSteerItem = true
 		}
@@ -706,7 +706,7 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 		t.Fatalf("expected workspace file untouched on RestoreFiles=false, got %q", string(content))
 	}
 
-	for _, vis := range proj.VisibleTurnItems {
+	for _, vis := range proj.VisibleTurnItems() {
 		if vis.Item.RunID != nil && *vis.Item.RunID == *res2.RunID {
 			t.Fatalf("rolled-back run %s should be excluded from VisibleTurnItems", *res2.RunID)
 		}

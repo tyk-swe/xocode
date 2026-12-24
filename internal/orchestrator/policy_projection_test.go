@@ -2,8 +2,10 @@ package orchestrator
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -245,14 +247,12 @@ func TestCloneProjectionDeepIsolationAndTypes(t *testing.T) {
 			},
 		},
 	}
-	RebuildVisibleTurnItems(&orig)
 
 	cloned := CloneProjection(orig)
 	cloned.TurnItems[0].Text = "mutated"
 	cloned.ProviderThreads[0].Metadata["count"] = 99
 	cloned.ProviderThreads[0].Metadata["nested"].(map[string]any)["flag"] = false
 	*cloned.ProviderThreads[0].ContextUsage.MaxTokens = 1
-	cloned.VisibleTurnItems[0].Item.Text = "changed"
 
 	if orig.TurnItems[0].Text != "initial" {
 		t.Fatalf("orig TurnItems mutated: %q", orig.TurnItems[0].Text)
@@ -266,8 +266,8 @@ func TestCloneProjectionDeepIsolationAndTypes(t *testing.T) {
 	if *orig.ProviderThreads[0].ContextUsage.MaxTokens != 128000 {
 		t.Fatalf("orig ContextUsage.MaxTokens mutated: %d", *orig.ProviderThreads[0].ContextUsage.MaxTokens)
 	}
-	if orig.VisibleTurnItems[0].Item.Text != "initial" {
-		t.Fatalf("orig VisibleTurnItems mutated: %q", orig.VisibleTurnItems[0].Item.Text)
+	if vis := orig.VisibleTurnItems(); len(vis) != 1 || vis[0].Item.Text != "initial" {
+		t.Fatalf("orig VisibleTurnItems mutated: %+v", vis)
 	}
 }
 
@@ -304,15 +304,21 @@ func TestApplyEventInPlaceTurnItemUpdatesMatchRebuild(t *testing.T) {
 		AppendTextDelta: true,
 	}, now.Add(4*time.Second))
 
+	stored := make([]domain.StoredEvent, len(events))
 	for i, ev := range events {
+		stored[i] = domain.StoredEvent{Sequence: int64(i + 1), Event: ev}
 		if err := ApplyEvent(&proj, ev); err != nil {
 			t.Fatalf("ApplyEvent[%d]: %v", i, err)
 		}
-		rebuilt := CloneProjection(proj)
-		RebuildVisibleTurnItems(&rebuilt)
-		if !reflect.DeepEqual(proj.VisibleTurnItems, rebuilt.VisibleTurnItems) {
-			t.Fatalf("after event %d, VisibleTurnItems diverged from RebuildVisibleTurnItems:\ngot:  %+v\nwant: %+v", i, proj.VisibleTurnItems, rebuilt.VisibleTurnItems)
+		rebuilt, err := RebuildProjectionFromEvents(stored[:i+1])
+		check.NoError(t, err, "RebuildProjectionFromEvents")
+		if !reflect.DeepEqual(proj.VisibleTurnItems(), rebuilt.VisibleTurnItems()) {
+			t.Fatalf("after event %d, VisibleTurnItems diverged from RebuildProjectionFromEvents:\ngot:  %+v\nwant: %+v", i, proj.VisibleTurnItems(), rebuilt.VisibleTurnItems())
 		}
+	}
+	vis := proj.VisibleTurnItems()
+	if len(vis) != 2 || vis[0].Item.Output != "line 1\nline 2\n" || vis[1].Item.Text != "step 1 step 2" {
+		t.Fatalf("unexpected final VisibleTurnItems: %+v", vis)
 	}
 }
 
@@ -1057,5 +1063,89 @@ func TestSettleBlockersDetachPinInteractionAndArchiveRequestCleanup(t *testing.T
 	check.NoError(t, (CommandPolicy{}).DecideThreadArchive(change, domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive)}), "DecideThreadArchive")
 	if change.proj.RuntimeRequests[0].Status != domain.RuntimeRequestCancelled {
 		t.Fatalf("expected archiving to cancel pending runtime request, got %s", change.proj.RuntimeRequests[0].Status)
+	}
+}
+
+func BenchmarkCloneProjection(b *testing.B) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tid := domain.NewThreadID()
+	runs := make([]domain.Run, 10)
+	for i := range runs {
+		status := domain.RunStatusCompleted
+		if i == 0 {
+			status = domain.RunStatusRolledBack
+		}
+		started := now.Add(time.Duration(i) * time.Minute)
+		completed := started.Add(30 * time.Second)
+		runs[i] = domain.Run{
+			ID:          domain.NewRunID(),
+			ThreadID:    tid,
+			Ordinal:     i + 1,
+			Status:      status,
+			RequestedAt: started,
+			StartedAt:   &started,
+			CompletedAt: &completed,
+		}
+	}
+	cmdOutput := strings.Repeat("PASS ok github.com/tyk-swe/xocode/internal/orchestrator 0.42s\n", 24)
+	diffText := strings.Repeat("@@ -12,7 +12,9 @@ func Handle(ctx context.Context) error {\n- old line\n+ new line\n", 18)
+	assistantText := strings.Repeat("Updated the handler and verified all tests pass across packages. ", 12)
+	exitZero := 0
+
+	items := make([]domain.TurnItem, 220)
+	for i := range items {
+		runID := runs[i%len(runs)].ID
+		ts := now.Add(time.Duration(i) * time.Second)
+		item := domain.TurnItem{
+			ID:        domain.NewTurnItemID(),
+			ThreadID:  tid,
+			RunID:     &runID,
+			Ordinal:   i,
+			Status:    domain.TurnItemStatusCompleted,
+			StartedAt: &ts,
+			UpdatedAt: ts,
+		}
+		switch i % 4 {
+		case 0:
+			item.Type = domain.TurnItemUserMessage
+			item.Text = fmt.Sprintf("Implement step %d and verify tests", i)
+		case 1:
+			item.Type = domain.TurnItemCommandExecution
+			item.Command = "go test -race ./internal/..."
+			item.Output = cmdOutput
+			item.ExitCode = &exitZero
+		case 2:
+			item.Type = domain.TurnItemFileChange
+			item.FileName = fmt.Sprintf("internal/pkg/file_%d.go", i)
+			item.DiffStr = diffText
+			item.FileChanges = []domain.FileChangeDetail{{Path: item.FileName, Operation: "edit"}}
+		default:
+			item.Type = domain.TurnItemAssistantMessage
+			item.Text = assistantText
+		}
+		items[i] = item
+	}
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProjectID:          domain.NewProjectID(),
+			Title:              "Benchmark large thread",
+			ProviderInstanceID: "mock",
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		},
+		Runs:      runs,
+		TurnItems: items,
+		UpdatedAt: now,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		cloned := CloneProjection(proj)
+		if len(cloned.TurnItems) != 220 {
+			b.Fatalf("unexpected TurnItems len: %d", len(cloned.TurnItems))
+		}
 	}
 }

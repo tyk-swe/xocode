@@ -203,13 +203,11 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	}
 
 	var err error
-	needsVisibleRebuild := false
 	switch ev.Type {
 	case domain.EventThreadCreated:
 		err = applyPayload(ev, func(thread domain.AppThread) {
 			thread.Lineage.RootThreadID = cmp.Or(thread.Lineage.RootThreadID, thread.ID)
 			proj.Thread = thread
-			needsVisibleRebuild = true
 		})
 
 	case domain.EventThreadArchived:
@@ -400,7 +398,6 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			if ev.Type == domain.EventRunCreated || run.Status == domain.RunStatusFailed {
 				proj.Thread.SettledAt = nil
 			}
-			needsVisibleRebuild = true
 		})
 
 	case domain.EventRunOutputSubmitted:
@@ -492,10 +489,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 					p.Item = direct
 				}
 			}
-			updated, inPlace := upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta, ev.OccurredAt)
-			if !inPlace || !syncVisibleTurnItemInPlace(proj, updated) {
-				needsVisibleRebuild = true
-			}
+			upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta, ev.OccurredAt)
 			if p.Item.Type == domain.TurnItemError {
 				proj.Thread.SettledAt = nil
 			}
@@ -566,7 +560,6 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 					proj.Checkpoints[i].Status = domain.CheckpointStatusStale
 				}
 			}
-			needsVisibleRebuild = true
 		})
 
 	case domain.EventCheckpointRollbackFailed:
@@ -595,30 +588,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	if !slices.Contains(eventsWithoutActivity, ev.Type) && !ev.OccurredAt.IsZero() && ev.OccurredAt.After(proj.UpdatedAt) {
 		proj.UpdatedAt = ev.OccurredAt
 	}
-	if needsVisibleRebuild {
-		RebuildVisibleTurnItems(proj)
-	}
 	return nil
-}
-
-func syncVisibleTurnItemInPlace(proj *domain.ThreadProjection, updated domain.TurnItem) bool {
-	for i := len(proj.VisibleTurnItems) - 1; i >= 0; i-- {
-		if proj.VisibleTurnItems[i].SourceItemID == updated.ID {
-			if !sameRunIDPtr(proj.VisibleTurnItems[i].Item.RunID, updated.RunID) {
-				return false
-			}
-			proj.VisibleTurnItems[i].Item = updated
-			return true
-		}
-	}
-	return false
-}
-
-func sameRunIDPtr(a, b *domain.RunID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 func RebuildProjectionFromEvents(events []domain.StoredEvent) (domain.ThreadProjection, error) {
@@ -629,28 +599,6 @@ func RebuildProjectionFromEvents(events []domain.StoredEvent) (domain.ThreadProj
 		}
 	}
 	return proj, nil
-}
-
-func RebuildVisibleTurnItems(proj *domain.ThreadProjection) {
-	if proj == nil {
-		return
-	}
-	hidden := domain.HiddenRuns(proj.Runs)
-
-	visible := make([]domain.ProjectedTurnItem, 0, len(proj.TurnItems))
-	for _, item := range proj.TurnItems {
-		if hidden(item.RunID) {
-			continue
-		}
-		visible = append(visible, domain.ProjectedTurnItem{
-			Position:       len(visible),
-			Visibility:     "local",
-			SourceThreadID: proj.Thread.ID,
-			SourceItemID:   item.ID,
-			Item:           item,
-		})
-	}
-	proj.VisibleTurnItems = visible
 }
 
 func CloneProjection(p domain.ThreadProjection) domain.ThreadProjection {
@@ -671,10 +619,6 @@ func CloneProjection(p domain.ThreadProjection) domain.ThreadProjection {
 	out.Checkpoints = cloneSlice(p.Checkpoints, cloneCheckpoint)
 	out.ContextHandoffs = cloneSlice(p.ContextHandoffs, cloneContextHandoff)
 	out.ContextTransfers = cloneSlice(p.ContextTransfers, cloneContextTransfer)
-	out.VisibleTurnItems = cloneSlice(p.VisibleTurnItems, func(v domain.ProjectedTurnItem) domain.ProjectedTurnItem {
-		v.Item = cloneTurnItem(v.Item)
-		return v
-	})
 	return out
 }
 
@@ -1046,7 +990,10 @@ func carryTokenUsage(prev, next *domain.TokenUsage) *domain.TokenUsage {
 }
 
 func upsertMessage(proj *domain.ThreadProjection, msg domain.ConversationMessage, appendDelta bool) {
-	i := slices.IndexFunc(proj.Messages, func(existing domain.ConversationMessage) bool { return existing.ID == msg.ID })
+	i := len(proj.Messages) - 1
+	for i >= 0 && proj.Messages[i].ID != msg.ID {
+		i--
+	}
 	if i < 0 {
 		proj.Messages = append(proj.Messages, msg)
 		return
@@ -1063,14 +1010,17 @@ func upsertMessage(proj *domain.ThreadProjection, msg domain.ConversationMessage
 	}
 }
 
-func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendText, appendOutput bool, occurredAt time.Time) (domain.TurnItem, bool) {
-	i := slices.IndexFunc(proj.TurnItems, func(existing domain.TurnItem) bool { return existing.ID == item.ID })
+func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendText, appendOutput bool, occurredAt time.Time) {
+	i := len(proj.TurnItems) - 1
+	for i >= 0 && proj.TurnItems[i].ID != item.ID {
+		i--
+	}
 	if i < 0 {
 		added := item
 		added.Ordinal = cmp.Or(item.Ordinal, nextItemOrdinal(proj))
 		added.StartedAt = cmp.Or(item.StartedAt, &occurredAt)
 		proj.TurnItems = append(proj.TurnItems, added)
-		return added, false
+		return
 	}
 	existing := &proj.TurnItems[i]
 	if appendText {
@@ -1078,13 +1028,13 @@ func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendT
 		existing.Streaming = item.Streaming
 		existing.Status = item.Status
 		existing.UpdatedAt = item.UpdatedAt
-		return *existing, true
+		return
 	}
 	if appendOutput {
 		existing.Output += item.Output
 		existing.UpdatedAt = item.UpdatedAt
 		existing.Status = cmp.Or(item.Status, existing.Status)
-		return *existing, true
+		return
 	}
 	replaced := item
 	replaced.Ordinal = cmp.Or(item.Ordinal, existing.Ordinal)
@@ -1092,10 +1042,9 @@ func upsertTurnItem(proj *domain.ThreadProjection, item domain.TurnItem, appendT
 	if waitsInQueue(*existing) && !waitsInQueue(replaced) {
 		replaced.Ordinal = nextItemOrdinal(proj)
 		proj.TurnItems = append(slices.Delete(proj.TurnItems, i, i+1), replaced)
-		return replaced, false
+		return
 	}
 	proj.TurnItems[i] = replaced
-	return replaced, true
 }
 
 func waitsInQueue(item domain.TurnItem) bool {

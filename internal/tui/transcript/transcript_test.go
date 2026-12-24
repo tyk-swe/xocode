@@ -339,11 +339,6 @@ func TestRolledBackTurnsStayHiddenWithTheirMessagesPlansAndSubagents(t *testing.
 				{ID: domain.TurnItemID("a-" + name), Type: domain.TurnItemAssistantMessage, RunID: &run.ID, Text: "reply " + name, Status: domain.TurnItemStatusCompleted},
 			}
 			p.TurnItems = append(p.TurnItems, items...)
-			for _, it := range items {
-				if !rolledBack {
-					p.VisibleTurnItems = append(p.VisibleTurnItems, domain.ProjectedTurnItem{Position: len(p.VisibleTurnItems), SourceItemID: it.ID, Item: it})
-				}
-			}
 			p.Messages = append(p.Messages,
 				domain.ConversationMessage{ID: domain.MessageID("mu-" + name), RunID: &run.ID, Role: domain.MessageRoleUser, Text: "prompt " + name},
 				domain.ConversationMessage{ID: domain.MessageID("ma-" + name), RunID: &run.ID, Role: domain.MessageRoleAssistant, Text: "reply " + name},
