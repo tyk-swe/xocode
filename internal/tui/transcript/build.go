@@ -63,6 +63,11 @@ type builder struct {
 }
 
 func Build(source Source) []Entry {
+	entries, _ := buildEntries(source)
+	return entries
+}
+
+func buildEntries(source Source) ([]Entry, bool) {
 	p := source.Projection
 	b := builder{
 		source:      &source,
@@ -132,15 +137,16 @@ func Build(source Source) []Entry {
 		}
 		start = end
 	}
-	entries = append(entries, b.unlisted(lastTodos >= 0, items)...)
+	unlisted := b.unlisted(lastTodos >= 0, items)
+	entries = append(entries, unlisted...)
 	if len(entries) == 0 {
 		hint := "Send a message to start the conversation."
 		if p.Thread.ForkedFrom != nil {
 			hint = "Send a message to continue the forked conversation."
 		}
-		return []Entry{{Key: "empty", Block: Notice{Text: hint}}}
+		return []Entry{{Key: "empty", Block: Notice{Text: hint}}}, false
 	}
-	return entries
+	return entries, len(unlisted) > 0
 }
 
 func messageItems(messages []domain.ConversationMessage, hidden func(*domain.RunID) bool) []*domain.TurnItem {

@@ -298,7 +298,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
 		m.recalculateLayout()
-		return m.syncTranscript(), nil
+		return m.rebuildTranscript(), nil
 
 	case favoritesLoadedMsg:
 		if msg.err != nil {
@@ -314,7 +314,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncDraftProviderDefaults()
 			m.recalculateLayout()
 		}
-		return m.syncTranscript(), nil
+		return m.rebuildTranscript(), nil
 
 	case threadLoadedMsg:
 		if msg.threadID != m.activeThreadID || m.activeThreadID == "" {
@@ -570,10 +570,10 @@ func (m Model) stashAndSetComposer(text string) Model {
 func (m Model) nextRevision() uint64 { return m.revisions.Add(1) }
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint64) (Model, tea.Cmd) {
-	return m.applyThreadProjectionWithShell(proj, nil, revision)
+	return m.applyThreadProjectionWithShell(proj, nil, revision, false)
 }
 
-func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shell *domain.ThreadShell, revision uint64) (Model, tea.Cmd) {
+func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shell *domain.ThreadShell, revision uint64, metadataOnly bool) (Model, tea.Cmd) {
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	if !threadChanged && revision < m.activeRevision {
 		return m, nil
@@ -600,7 +600,9 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	if !proj.Thread.ExplicitUnread {
 		m.markSeen(proj.Thread.ID)
 	}
-	m = m.syncTranscript()
+	if !metadataOnly || threadChanged || !m.timeline.CanSkipMetadata(proj.Thread.ID, m.activeWorkspaceDir(), proj.Thread.ForkedFrom != nil) {
+		m = m.syncTranscript()
+	}
 	if threadChanged {
 		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
@@ -670,7 +672,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
 			}
-			return m.applyThreadProjectionWithShell(*ev.Projection, ev.Shell, m.nextRevision())
+			return m.applyThreadProjectionWithShell(*ev.Projection, ev.Shell, m.nextRevision(), false)
 		}
 		if ev.Metadata != nil && m.activeProj != nil && ev.Metadata.ID == m.activeThreadID && len(ev.DomainEvents) == 0 {
 			if ev.DurableSequence > m.lastEventSeq {
@@ -679,7 +681,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			current := *m.activeProj
 			current.Thread = *ev.Metadata
 			current.UpdatedAt = ev.Metadata.UpdatedAt
-			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision())
+			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), true)
 		}
 		if len(ev.DomainEvents) > 0 {
 			if m.activeProj == nil || m.activeProj.Thread.ID != threadID || m.activeRevision < m.deltaReloadRev {
@@ -722,7 +724,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
 			}
-			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision())
+			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), false)
 		}
 		if ev.DurableSequence > m.lastEventSeq {
 			m.lastEventSeq = ev.DurableSequence

@@ -10,17 +10,52 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
+func (m Model) transcriptSource() transcript.Source {
+	providers := m.providers
+	_, selection, _, _ := m.currentSelectionSnapshot()
+	return transcript.Source{
+		Projection: *m.activeProj,
+		Root:       m.activeWorkspaceDir(),
+		ProviderName: func(id domain.ProviderInstanceID) string {
+			for i := range providers {
+				if providers[i].InstanceID == id {
+					return providerName(providers[i])
+				}
+			}
+			return string(id)
+		},
+		ModelName: func(id domain.ProviderInstanceID, slug string) string {
+			if slug == "" {
+				return "default"
+			}
+			for i := range providers {
+				if providers[i].InstanceID == id {
+					if model, known := resolveCatalogModelMatch(catalogModels(providers[i], selection), slug); known && model.DisplayName != "" {
+						return model.DisplayName
+					}
+					break
+				}
+			}
+			return slug
+		},
+	}
+}
+
 func (m Model) syncTranscript() Model {
 	if m.activeProj == nil {
 		m.timeline = m.timeline.Clear()
 		return m
 	}
-	m.timeline = m.timeline.Show(m.activeProj.Thread.ID, transcript.Build(transcript.Source{
-		Projection:   *m.activeProj,
-		Root:         m.activeWorkspaceDir(),
-		ProviderName: m.providerDisplayName,
-		ModelName:    m.modelDisplayName,
-	}))
+	m.timeline = m.timeline.Sync(m.transcriptSource())
+	return m
+}
+
+func (m Model) rebuildTranscript() Model {
+	if m.activeProj == nil {
+		m.timeline = m.timeline.Clear()
+		return m
+	}
+	m.timeline = m.timeline.Rebuild(m.transcriptSource())
 	return m
 }
 
