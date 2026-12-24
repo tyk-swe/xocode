@@ -623,7 +623,16 @@ func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID
 }
 
 func (a *App) resolveSelection(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
-	return resolveModelSelection(ctx, a.Config(), a.registry, project, explicit)
+	effectiveProject := project
+	if project != nil && project.DefaultModelSelection == nil {
+		if resolved, err := a.ResolveProjectSettings(*project); err == nil && resolved.DefaultModelSelection.Source == config.TierRepo {
+			cp := *project
+			sel := resolved.DefaultModelSelection.Value
+			cp.DefaultModelSelection = &sel
+			effectiveProject = &cp
+		}
+	}
+	return resolveModelSelection(ctx, a.Config(), a.registry, effectiveProject, explicit)
 }
 
 func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {

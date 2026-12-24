@@ -99,8 +99,17 @@ func (d DefaultsConfig) UsageLimitRetryEnabled() bool {
 	return d.UsageLimitRetry == nil || *d.UsageLimitRetry
 }
 
+type GlobalExplicit struct {
+	Tracked         bool
+	Provider        bool
+	Model           bool
+	UseWorktree     bool
+	StartFromOrigin bool
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
+	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
 	DBPath                      string                                               `toml:"db_path,omitempty" json:"dbPath,omitempty"`
 	EnvironmentID               domain.EnvironmentID                                 `toml:"environment_id,omitempty" json:"environmentId,omitempty"`
 	EnvironmentLabel            string                                               `toml:"environment_label,omitempty" json:"environmentLabel,omitempty"`
@@ -204,6 +213,7 @@ func LoadFromDir(homeDir string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			cfg.Explicit = GlobalExplicit{Tracked: true}
 			return cfg, nil
 		}
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
@@ -220,6 +230,14 @@ func LoadFromDir(homeDir string) (Config, error) {
 			keys[i] = k.String()
 		}
 		return Config{}, fmt.Errorf("parse config %s: unknown config keys: %s", path, strings.Join(keys, ", "))
+	}
+
+	cfg.Explicit = GlobalExplicit{
+		Tracked:         true,
+		Provider:        md.IsDefined("defaults", "provider"),
+		Model:           md.IsDefined("defaults", "model"),
+		UseWorktree:     md.IsDefined("defaults", "use_worktree"),
+		StartFromOrigin: md.IsDefined("new_worktrees_start_from_origin"),
 	}
 
 	cfg.DBPath = cmp.Or(parsed.DBPath, cfg.DBPath)

@@ -233,7 +233,9 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 			p.Title = strings.TrimSpace(*input.Title)
 		}
 		if input.DefaultUseWorktree != nil {
-			p.DefaultUseWorktree = *input.DefaultUseWorktree
+			v := *input.DefaultUseWorktree
+			p.DefaultUseWorktree = v
+			p.DefaultUseWorktreeOverride = &v
 		}
 		if input.DefaultStartFromOrigin != nil {
 			p.DefaultStartFromOrigin = input.DefaultStartFromOrigin

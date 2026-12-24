@@ -44,7 +44,16 @@ func resolveWorktreeTarget(ctx context.Context, repoDir, worktreePath string) (s
 	return canonicalRepo, targetPath, nil
 }
 
+type WorktreeOptions struct {
+	Submodules         bool
+	SparsePatternsPath string
+}
+
 func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktreePath string) (*WorktreeInfo, error) {
+	return CreateWorktreeWithOptions(ctx, repoDir, baseBranch, branchName, worktreePath, WorktreeOptions{})
+}
+
+func CreateWorktreeWithOptions(ctx context.Context, repoDir, baseBranch, branchName, worktreePath string, opts WorktreeOptions) (*WorktreeInfo, error) {
 	if baseBranch != "" {
 		if err := validateRefArg(baseBranch); err != nil {
 			return nil, fmt.Errorf("checkpoint worktree: invalid baseBranch: %w", err)
@@ -60,6 +69,23 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 	if err != nil {
 		return nil, err
 	}
+	var sparsePatterns []byte
+	if sparseRel := strings.TrimSpace(opts.SparsePatternsPath); sparseRel != "" {
+		if filepath.IsAbs(sparseRel) {
+			return nil, fmt.Errorf("checkpoint worktree: sparse patterns path %q must be relative", sparseRel)
+		}
+		cleaned := filepath.Clean(sparseRel)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return nil, fmt.Errorf("checkpoint worktree: sparse patterns path %q escapes repository", sparseRel)
+		}
+		patternsFile := filepath.Join(canonicalRepo, cleaned)
+		data, readErr := os.ReadFile(patternsFile)
+		if readErr != nil {
+			return nil, fmt.Errorf("checkpoint worktree: read sparse patterns %q: %w", sparseRel, readErr)
+		}
+		sparsePatterns = data
+	}
+
 	if _, statErr := os.Stat(targetPath); statErr == nil {
 		return nil, fmt.Errorf("%w: %s", ErrWorktreeExists, targetPath)
 	}
@@ -83,14 +109,17 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 	if baseRef == "" {
 		baseRef = "HEAD"
 	}
-	var args []string
+	args := []string{"worktree", "add"}
+	if len(sparsePatterns) > 0 {
+		args = append(args, "--no-checkout")
+	}
 	switch {
 	case createsBranch:
-		args = []string{"worktree", "add", "-b", branchName, "--", targetPath, baseRef}
+		args = append(args, "-b", branchName, "--", targetPath, baseRef)
 	case branchName != "":
-		args = []string{"worktree", "add", "--", targetPath, branchName}
+		args = append(args, "--", targetPath, branchName)
 	default:
-		args = []string{"worktree", "add", "--detach", "--", targetPath, baseRef}
+		args = append(args, "--detach", "--", targetPath, baseRef)
 	}
 
 	res, err := runGitArgs(ctx, canonicalRepo, "worktree.create", defaultCommandTimeout, args...)
@@ -108,6 +137,27 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 	createdPath, err := CanonicalizePath(targetPath)
 	if err != nil {
 		createdPath = targetPath
+	}
+
+	if len(sparsePatterns) > 0 {
+		if _, err := runGit(ctx, gitExecOptions{
+			dir:     createdPath,
+			op:      "worktree.sparse-checkout.set",
+			timeout: defaultCommandTimeout,
+			stdin:   sparsePatterns,
+			args:    []string{"sparse-checkout", "set", "--no-cone", "--stdin"},
+		}); err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: apply sparse-checkout: %w", err)
+		}
+		if _, err := runGitArgs(ctx, createdPath, "worktree.sparse-checkout.checkout", defaultCommandTimeout, "checkout"); err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: checkout sparse worktree: %w", err)
+		}
+	}
+
+	if opts.Submodules {
+		if _, err := runGitArgs(ctx, createdPath, "worktree.submodules", 0, "submodule", "update", "--init", "--recursive"); err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: update submodules: %w", err)
+		}
 	}
 
 	if list, err := ListWorktrees(ctx, canonicalRepo); err == nil {

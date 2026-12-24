@@ -1,0 +1,167 @@
+package cli_test
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/mock"
+)
+
+func TestProjectShowSetTrustAndScriptsCLI(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "team-app")
+	marker := filepath.Join(t.TempDir(), "setup-ran")
+
+	repoTOML := `default_model = "repo-default-model"
+default_use_worktree = true
+default_start_from_origin = false
+worktree_submodules = true
+
+[[scripts]]
+name = "bootstrap"
+command = "printf ok > '` + marker + `'"
+setup = true
+
+[[scripts]]
+name = "watcher"
+command = "sleep 30"
+setup = true
+async = true
+stop_on_settle = true
+`
+	repoConfigPath := filepath.Join(repoDir, config.RepoConfigFileName)
+	if err := os.WriteFile(repoConfigPath, []byte(repoTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+
+	mustRunCLI(t, homeDir, adapters, "project", "add", repoDir)
+
+	// 1. project show --json reports repo tier values and untrusted status.
+	showJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "show", repoDir)
+	var shown app.ProjectShowResult
+	if err := json.Unmarshal([]byte(showJSON), &shown); err != nil {
+		t.Fatalf("unmarshal project show: %v\n%s", err, showJSON)
+	}
+	if !shown.Settings.RepoConfigFound {
+		t.Fatal("expected RepoConfigFound=true")
+	}
+	if shown.Settings.RepoScriptsTrusted {
+		t.Fatal("expected RepoScriptsTrusted=false initially")
+	}
+	if !shown.Settings.DefaultUseWorktree.Value || shown.Settings.DefaultUseWorktree.Source != config.TierRepo {
+		t.Fatalf("expected default_use_worktree=true from repo, got %+v", shown.Settings.DefaultUseWorktree)
+	}
+	if shown.Settings.DefaultModelSelection.Value.Model != "repo-default-model" || shown.Settings.DefaultModelSelection.Source != config.TierRepo {
+		t.Fatalf("expected repo-default-model from repo, got %+v", shown.Settings.DefaultModelSelection)
+	}
+	if !shown.Settings.WorktreeSubmodules.Value || shown.Settings.WorktreeSubmodules.Source != config.TierRepo {
+		t.Fatalf("expected worktree_submodules=true from repo, got %+v", shown.Settings.WorktreeSubmodules)
+	}
+	if len(shown.Settings.Scripts) != 2 {
+		t.Fatalf("expected 2 repo scripts, got %d", len(shown.Settings.Scripts))
+	}
+
+	// Text output of project show includes source tiers and script names.
+	showText := mustRunCLI(t, homeDir, adapters, "project", "show", repoDir)
+	for _, want := range []string{"default_use_worktree", "repo", "untrusted", "bootstrap", "watcher"} {
+		if !strings.Contains(showText, want) {
+			t.Fatalf("expected %q in project show output:\n%s", want, showText)
+		}
+	}
+
+	// 2. project set stores local overrides in SQLite without modifying xocode.toml on disk.
+	setJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "set", repoDir,
+		"--use-worktree=false", "--start-from-origin=true", "--provider", string(adapter.InstanceID()), "--model", "local-model")
+	var afterSet app.ProjectShowResult
+	if err := json.Unmarshal([]byte(setJSON), &afterSet); err != nil {
+		t.Fatalf("unmarshal project set: %v\n%s", err, setJSON)
+	}
+	if afterSet.Settings.DefaultUseWorktree.Value || afterSet.Settings.DefaultUseWorktree.Source != config.TierProject {
+		t.Fatalf("expected project override false, got %+v", afterSet.Settings.DefaultUseWorktree)
+	}
+	if !afterSet.Settings.DefaultStartFromOrigin.Value || afterSet.Settings.DefaultStartFromOrigin.Source != config.TierProject {
+		t.Fatalf("expected project override start_from_origin=true, got %+v", afterSet.Settings.DefaultStartFromOrigin)
+	}
+	if afterSet.Settings.DefaultModelSelection.Value.Model != "local-model" || afterSet.Settings.DefaultModelSelection.Source != config.TierProject {
+		t.Fatalf("expected project override model, got %+v", afterSet.Settings.DefaultModelSelection)
+	}
+	diskAfterSet, err := os.ReadFile(repoConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(diskAfterSet) != repoTOML {
+		t.Fatal("project set modified xocode.toml on disk")
+	}
+
+	// 3. project script add, list, remove manage local scripts via CLI.
+	addJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "script", "add", repoDir,
+		"--name", "personal-settle", "--command", "echo bye", "--settle")
+	var addRes app.ProjectScriptAddResult
+	if err := json.Unmarshal([]byte(addJSON), &addRes); err != nil {
+		t.Fatalf("unmarshal script add: %v\n%s", err, addJSON)
+	}
+	if addRes.Script.Name != "personal-settle" || !addRes.Script.Settle {
+		t.Fatalf("unexpected added script: %+v", addRes.Script)
+	}
+
+	listJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "script", "list", repoDir)
+	var listed []config.ResolvedProjectScript
+	if err := json.Unmarshal([]byte(listJSON), &listed); err != nil {
+		t.Fatalf("unmarshal script list: %v\n%s", err, listJSON)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 merged scripts, got %d: %+v", len(listed), listed)
+	}
+
+	// Attempting to remove a repo-only script fails clearly.
+	if _, _, err := runCLI(t, homeDir, adapters, "project", "script", "remove", repoDir, "bootstrap"); err == nil || !strings.Contains(err.Error(), config.RepoConfigFileName) {
+		t.Fatalf("expected error explaining bootstrap is in xocode.toml, got %v", err)
+	}
+
+	rmJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "script", "remove", repoDir, "personal-settle")
+	var rmRes app.ProjectScriptRemoveResult
+	if err := json.Unmarshal([]byte(rmJSON), &rmRes); err != nil {
+		t.Fatalf("unmarshal script remove: %v\n%s", err, rmJSON)
+	}
+	if rmRes.Removed != "personal-settle" {
+		t.Fatalf("expected removed personal-settle, got %+v", rmRes)
+	}
+
+	// 4. project trust & --revoke toggle SQLite trust status.
+	trustJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "trust", repoDir)
+	var trustRes app.ProjectTrustResult
+	if err := json.Unmarshal([]byte(trustJSON), &trustRes); err != nil {
+		t.Fatalf("unmarshal project trust: %v\n%s", err, trustJSON)
+	}
+	if !trustRes.Trusted || trustRes.ScriptCount != 2 || trustRes.ScriptsHash == "" {
+		t.Fatalf("unexpected trust result: %+v", trustRes)
+	}
+
+	showTrusted := mustRunCLI(t, homeDir, adapters, "--json", "project", "show", repoDir)
+	if err := json.Unmarshal([]byte(showTrusted), &shown); err != nil {
+		t.Fatal(err)
+	}
+	if !shown.Settings.RepoScriptsTrusted {
+		t.Fatal("expected RepoScriptsTrusted=true after project trust")
+	}
+
+	revokeJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "trust", repoDir, "--revoke")
+	var revokeRes app.ProjectTrustResult
+	if err := json.Unmarshal([]byte(revokeJSON), &revokeRes); err != nil {
+		t.Fatalf("unmarshal project trust --revoke: %v\n%s", err, revokeJSON)
+	}
+	if revokeRes.Trusted {
+		t.Fatal("expected Trusted=false after --revoke")
+	}
+}

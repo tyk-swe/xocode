@@ -83,10 +83,12 @@ type ResolvedMCPServer struct {
 }
 
 type ProjectScript struct {
-	Name    string `json:"name"`
-	Command string `json:"command"`
-	Setup   bool   `json:"setup,omitempty"`
-	Settle  bool   `json:"settle,omitempty"`
+	Name         string `json:"name"`
+	Command      string `json:"command"`
+	Setup        bool   `json:"setup,omitempty"`
+	Settle       bool   `json:"settle,omitempty"`
+	Async        bool   `json:"async,omitempty"`
+	StopOnSettle bool   `json:"stopOnSettle,omitempty"`
 }
 
 type SecretRequestField struct {

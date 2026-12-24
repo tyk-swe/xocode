@@ -1,0 +1,304 @@
+package config
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+const (
+	RepoConfigFileName = "xocode.toml"
+	MaxRepoScripts     = 50
+)
+
+type RepoScriptConfig struct {
+	Name         string `toml:"name" json:"name"`
+	Command      string `toml:"command" json:"command"`
+	Setup        bool   `toml:"setup,omitempty" json:"setup,omitempty"`
+	Settle       bool   `toml:"settle,omitempty" json:"settle,omitempty"`
+	Async        bool   `toml:"async,omitempty" json:"async,omitempty"`
+	StopOnSettle bool   `toml:"stop_on_settle,omitempty" json:"stopOnSettle,omitempty"`
+}
+
+type RepoConfig struct {
+	DefaultProvider        domain.ProviderInstanceID `toml:"default_provider,omitempty" json:"defaultProvider,omitempty"`
+	DefaultModel           string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
+	DefaultUseWorktree     *bool                     `toml:"default_use_worktree,omitempty" json:"defaultUseWorktree,omitempty"`
+	DefaultStartFromOrigin *bool                     `toml:"default_start_from_origin,omitempty" json:"defaultStartFromOrigin,omitempty"`
+	WorktreeSubmodules     *bool                     `toml:"worktree_submodules,omitempty" json:"worktreeSubmodules,omitempty"`
+	WorktreeSparsePatterns string                    `toml:"worktree_sparse_patterns_path,omitempty" json:"worktreeSparsePatternsPath,omitempty"`
+	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
+}
+
+func RepoConfigPath(workspaceRoot string) string {
+	return filepath.Join(workspaceRoot, RepoConfigFileName)
+}
+
+func (r RepoConfig) ToProjectScripts() []domain.ProjectScript {
+	if len(r.Scripts) == 0 {
+		return nil
+	}
+	out := make([]domain.ProjectScript, len(r.Scripts))
+	for i, s := range r.Scripts {
+		out[i] = domain.ProjectScript{
+			Name:         strings.TrimSpace(s.Name),
+			Command:      strings.TrimSpace(s.Command),
+			Setup:        s.Setup,
+			Settle:       s.Settle,
+			Async:        s.Async,
+			StopOnSettle: s.StopOnSettle,
+		}
+	}
+	return out
+}
+
+func RepoScriptsHash(scripts []domain.ProjectScript) (string, error) {
+	if len(scripts) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(scripts)
+	if err != nil {
+		return "", err
+	}
+	return HashBytes(raw), nil
+}
+
+func ValidateRepoConfig(cfg RepoConfig) error {
+	if len(cfg.Scripts) > MaxRepoScripts {
+		return fmt.Errorf("xocode.toml defines %d scripts, exceeding the maximum of %d", len(cfg.Scripts), MaxRepoScripts)
+	}
+	seen := make(map[string]struct{}, len(cfg.Scripts))
+	for i, s := range cfg.Scripts {
+		name := strings.TrimSpace(s.Name)
+		command := strings.TrimSpace(s.Command)
+		if name == "" || command == "" {
+			return fmt.Errorf("xocode.toml script[%d] requires non-empty name and command", i)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("xocode.toml defines duplicate script name %q", name)
+		}
+		seen[name] = struct{}{}
+	}
+	if sparse := strings.TrimSpace(cfg.WorktreeSparsePatterns); sparse != "" {
+		if filepath.IsAbs(sparse) {
+			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must be a relative path", sparse)
+		}
+		cleaned := filepath.Clean(sparse)
+		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must stay within the repository", sparse)
+		}
+	}
+	return nil
+}
+
+func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
+	root := strings.TrimSpace(workspaceRoot)
+	if root == "" {
+		return RepoConfig{}, "", false, nil
+	}
+	path := RepoConfigPath(root)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return RepoConfig{}, "", false, nil
+		}
+		return RepoConfig{}, "", false, fmt.Errorf("read %s: %w", path, err)
+	}
+	var parsed RepoConfig
+	md, err := toml.Decode(string(data), &parsed)
+	if err != nil {
+		return RepoConfig{}, "", true, fmt.Errorf("parse %s: %w", path, err)
+	}
+	if undecoded := md.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		return RepoConfig{}, "", true, fmt.Errorf("parse %s: unknown keys: %s", path, strings.Join(keys, ", "))
+	}
+	parsed.DefaultProvider = domain.ProviderInstanceID(strings.TrimSpace(string(parsed.DefaultProvider)))
+	parsed.DefaultModel = strings.TrimSpace(parsed.DefaultModel)
+	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
+	if err := ValidateRepoConfig(parsed); err != nil {
+		return RepoConfig{}, "", true, err
+	}
+	hash, err := RepoScriptsHash(parsed.ToProjectScripts())
+	if err != nil {
+		return RepoConfig{}, "", true, fmt.Errorf("hash scripts in %s: %w", path, err)
+	}
+	return parsed, hash, true, nil
+}
+
+type SettingTier string
+
+const (
+	TierProject SettingTier = "project"
+	TierGlobal  SettingTier = "global"
+	TierRepo    SettingTier = "repo"
+	TierDefault SettingTier = "default"
+)
+
+type ResolvedSetting[T any] struct {
+	Value  T           `json:"value"`
+	Source SettingTier `json:"source"`
+}
+
+type ResolvedProjectScript struct {
+	domain.ProjectScript
+	Source SettingTier `json:"source"`
+}
+
+type ResolvedProjectSettings struct {
+	RepoConfigPath         string                                 `json:"repoConfigPath,omitempty"`
+	RepoConfigFound        bool                                   `json:"repoConfigFound"`
+	RepoScriptsHash        string                                 `json:"repoScriptsHash,omitempty"`
+	RepoScriptsTrusted     bool                                   `json:"repoScriptsTrusted"`
+	DefaultModelSelection  ResolvedSetting[domain.ModelSelection] `json:"defaultModelSelection"`
+	DefaultUseWorktree     ResolvedSetting[bool]                  `json:"defaultUseWorktree"`
+	DefaultStartFromOrigin ResolvedSetting[bool]                  `json:"defaultStartFromOrigin"`
+	WorktreeSubmodules     ResolvedSetting[bool]                  `json:"worktreeSubmodules"`
+	WorktreeSparsePatterns ResolvedSetting[string]                `json:"worktreeSparsePatternsPath"`
+	Scripts                []ResolvedProjectScript                `json:"scripts"`
+}
+
+func globalHasExplicitUseWorktree(cfg Config) bool {
+	if cfg.Explicit.Tracked {
+		return cfg.Explicit.UseWorktree
+	}
+	return cfg.Defaults.UseWorktree
+}
+
+func globalHasExplicitStartFromOrigin(cfg Config) bool {
+	if cfg.Explicit.Tracked {
+		return cfg.Explicit.StartFromOrigin
+	}
+	return cfg.NewWorktreesStartFromOrigin
+}
+
+func globalHasExplicitModel(cfg Config) bool {
+	if cfg.Explicit.Tracked {
+		return cfg.Explicit.Provider || cfg.Explicit.Model
+	}
+	builtin := DefaultConfig(cfg.HomeDir)
+	return cfg.Defaults.Provider != "" && cfg.Defaults.Provider != builtin.Defaults.Provider ||
+		cfg.Defaults.Model != "" && cfg.Defaults.Model != builtin.Defaults.Model
+}
+
+func MergeProjectScripts(repoScripts, localScripts []domain.ProjectScript) []ResolvedProjectScript {
+	localByName := make(map[string]domain.ProjectScript, len(localScripts))
+	for _, s := range localScripts {
+		localByName[strings.TrimSpace(s.Name)] = s
+	}
+	out := make([]ResolvedProjectScript, 0, len(repoScripts)+len(localScripts))
+	emittedLocal := make(map[string]bool, len(localScripts))
+	for _, rs := range repoScripts {
+		name := strings.TrimSpace(rs.Name)
+		if ls, overridden := localByName[name]; overridden {
+			out = append(out, ResolvedProjectScript{ProjectScript: ls, Source: TierProject})
+			emittedLocal[name] = true
+			continue
+		}
+		out = append(out, ResolvedProjectScript{ProjectScript: rs, Source: TierRepo})
+	}
+	for _, ls := range localScripts {
+		name := strings.TrimSpace(ls.Name)
+		if emittedLocal[name] {
+			continue
+		}
+		out = append(out, ResolvedProjectScript{ProjectScript: ls, Source: TierProject})
+	}
+	return out
+}
+
+func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg RepoConfig, repoHash string, repoFound bool) ResolvedProjectSettings {
+	res := ResolvedProjectSettings{
+		RepoConfigFound: repoFound,
+		RepoScriptsHash: repoHash,
+	}
+	if repoFound && project.WorkspaceRoot != "" {
+		res.RepoConfigPath = RepoConfigPath(project.WorkspaceRoot)
+	}
+	repoScripts := repoCfg.ToProjectScripts()
+	if !repoFound || len(repoScripts) == 0 {
+		res.RepoScriptsTrusted = true
+	} else {
+		res.RepoScriptsTrusted = project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash
+	}
+
+	switch {
+	case project.DefaultUseWorktreeOverride != nil:
+		res.DefaultUseWorktree = ResolvedSetting[bool]{Value: *project.DefaultUseWorktreeOverride, Source: TierProject}
+	case project.DefaultUseWorktree:
+		res.DefaultUseWorktree = ResolvedSetting[bool]{Value: true, Source: TierProject}
+	case globalHasExplicitUseWorktree(globalCfg):
+		res.DefaultUseWorktree = ResolvedSetting[bool]{Value: globalCfg.Defaults.UseWorktree, Source: TierGlobal}
+	case repoFound && repoCfg.DefaultUseWorktree != nil:
+		res.DefaultUseWorktree = ResolvedSetting[bool]{Value: *repoCfg.DefaultUseWorktree, Source: TierRepo}
+	default:
+		res.DefaultUseWorktree = ResolvedSetting[bool]{Value: false, Source: TierDefault}
+	}
+
+	switch {
+	case project.DefaultStartFromOrigin != nil:
+		res.DefaultStartFromOrigin = ResolvedSetting[bool]{Value: *project.DefaultStartFromOrigin, Source: TierProject}
+	case globalHasExplicitStartFromOrigin(globalCfg):
+		res.DefaultStartFromOrigin = ResolvedSetting[bool]{Value: globalCfg.NewWorktreesStartFromOrigin, Source: TierGlobal}
+	case repoFound && repoCfg.DefaultStartFromOrigin != nil:
+		res.DefaultStartFromOrigin = ResolvedSetting[bool]{Value: *repoCfg.DefaultStartFromOrigin, Source: TierRepo}
+	default:
+		res.DefaultStartFromOrigin = ResolvedSetting[bool]{Value: false, Source: TierDefault}
+	}
+
+	baseSelection := globalCfg.DefaultModelSelection()
+	switch {
+	case project.DefaultModelSelection != nil && (project.DefaultModelSelection.InstanceID != "" || strings.TrimSpace(project.DefaultModelSelection.Model) != ""):
+		sel := *project.DefaultModelSelection
+		sel.InstanceID = cmp.Or(sel.InstanceID, baseSelection.InstanceID)
+		if strings.TrimSpace(sel.Model) == "" {
+			if prov, ok := globalCfg.Providers[sel.InstanceID]; ok {
+				sel.Model = strings.TrimSpace(prov.DefaultModel)
+			}
+			sel.Model = cmp.Or(sel.Model, baseSelection.Model)
+		}
+		res.DefaultModelSelection = ResolvedSetting[domain.ModelSelection]{Value: sel, Source: TierProject}
+	case globalHasExplicitModel(globalCfg):
+		res.DefaultModelSelection = ResolvedSetting[domain.ModelSelection]{Value: baseSelection, Source: TierGlobal}
+	case repoFound && (repoCfg.DefaultProvider != "" || repoCfg.DefaultModel != ""):
+		inst := cmp.Or(repoCfg.DefaultProvider, baseSelection.InstanceID)
+		model := repoCfg.DefaultModel
+		if model == "" {
+			if prov, ok := globalCfg.Providers[inst]; ok {
+				model = strings.TrimSpace(prov.DefaultModel)
+			}
+			model = cmp.Or(model, baseSelection.Model)
+		}
+		res.DefaultModelSelection = ResolvedSetting[domain.ModelSelection]{
+			Value:  domain.ModelSelection{InstanceID: inst, Model: model, Options: baseSelection.Options},
+			Source: TierRepo,
+		}
+	default:
+		res.DefaultModelSelection = ResolvedSetting[domain.ModelSelection]{Value: baseSelection, Source: TierDefault}
+	}
+
+	if repoFound && repoCfg.WorktreeSubmodules != nil {
+		res.WorktreeSubmodules = ResolvedSetting[bool]{Value: *repoCfg.WorktreeSubmodules, Source: TierRepo}
+	} else {
+		res.WorktreeSubmodules = ResolvedSetting[bool]{Value: false, Source: TierDefault}
+	}
+
+	if repoFound && repoCfg.WorktreeSparsePatterns != "" {
+		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: repoCfg.WorktreeSparsePatterns, Source: TierRepo}
+	} else {
+		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: "", Source: TierDefault}
+	}
+
+	res.Scripts = MergeProjectScripts(repoScripts, project.Scripts)
+	return res
+}

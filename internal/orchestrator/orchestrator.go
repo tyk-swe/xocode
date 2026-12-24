@@ -131,6 +131,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		attachments:     cfg.Attachments,
 		checkpoints:     cpStore,
 		handoffActive:   make(map[domain.ThreadID]bool),
+		bgProcesses:     make(map[domain.ThreadID][]*trackedScriptProcess),
 		worker:          e.worker,
 	}
 	e.Checkpoints = Checkpoints{
@@ -229,6 +230,7 @@ func (e *Engine) Close(ctx context.Context) error {
 	e.lifecycleMu.Unlock()
 
 	e.worker.Stop()
+	e.Workspaces.stopAllBackgroundProcesses()
 	e.sessions.CloseAll(ctx)
 	if cancel != nil {
 		cancel()

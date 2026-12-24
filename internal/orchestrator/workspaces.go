@@ -7,10 +7,20 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 )
+
+type trackedScriptProcess struct {
+	name         string
+	command      string
+	stopOnSettle bool
+	proc         *proc.ManagedProcess
+}
 
 type Workspaces struct {
 	*commandExecutor
@@ -20,6 +30,8 @@ type Workspaces struct {
 	checkpoints    *checkpoint.Store
 	handoffActive  map[domain.ThreadID]bool
 	handoffMu      sync.Mutex
+	bgMu           sync.Mutex
+	bgProcesses    map[domain.ThreadID][]*trackedScriptProcess
 	worker         *EffectWorker
 }
 
@@ -179,14 +191,97 @@ func (p CommandPolicy) DecideWorktreeHandoff(change *threadChange, ws threadWork
 	return domain.DispatchQueueAfterActive, p.promoteQueue(change)
 }
 
+func (e *Workspaces) trackBackgroundProcess(threadID domain.ThreadID, tp *trackedScriptProcess) {
+	e.bgMu.Lock()
+	if e.bgProcesses == nil {
+		e.bgProcesses = make(map[domain.ThreadID][]*trackedScriptProcess)
+	}
+	e.bgProcesses[threadID] = append(e.bgProcesses[threadID], tp)
+	e.bgMu.Unlock()
+
+	go func() {
+		<-tp.proc.Done()
+		e.bgMu.Lock()
+		defer e.bgMu.Unlock()
+		list := e.bgProcesses[threadID]
+		filtered := slices.DeleteFunc(list, func(cand *trackedScriptProcess) bool { return cand == tp })
+		if len(filtered) == 0 {
+			delete(e.bgProcesses, threadID)
+		} else {
+			e.bgProcesses[threadID] = filtered
+		}
+	}()
+}
+
+func (e *Workspaces) stopBackgroundProcesses(threadID domain.ThreadID, onlyStopOnSettle bool) {
+	e.bgMu.Lock()
+	list := e.bgProcesses[threadID]
+	var toStop []*trackedScriptProcess
+	var kept []*trackedScriptProcess
+	for _, tp := range list {
+		if !onlyStopOnSettle || tp.stopOnSettle {
+			toStop = append(toStop, tp)
+		} else {
+			kept = append(kept, tp)
+		}
+	}
+	if len(kept) == 0 {
+		delete(e.bgProcesses, threadID)
+	} else {
+		e.bgProcesses[threadID] = kept
+	}
+	e.bgMu.Unlock()
+
+	for _, tp := range toStop {
+		_ = tp.proc.Stop(2 * time.Second)
+	}
+}
+
+func (e *Workspaces) stopAllBackgroundProcesses() {
+	e.bgMu.Lock()
+	var toStop []*trackedScriptProcess
+	for _, list := range e.bgProcesses {
+		toStop = append(toStop, list...)
+	}
+	e.bgProcesses = make(map[domain.ThreadID][]*trackedScriptProcess)
+	e.bgMu.Unlock()
+
+	for _, tp := range toStop {
+		_ = tp.proc.Stop(2 * time.Second)
+	}
+}
+
+func resolveEffectiveScripts(project domain.Project, match func(domain.ProjectScript) bool) ([]config.ResolvedProjectScript, error) {
+	repoCfg, repoHash, repoFound, err := config.LoadRepoConfig(project.WorkspaceRoot)
+	if err != nil {
+		return nil, err
+	}
+	merged := config.MergeProjectScripts(repoCfg.ToProjectScripts(), project.Scripts)
+	trusted := !repoFound || repoHash == "" || (project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash)
+	for _, s := range merged {
+		if s.Source == config.TierRepo && match(s.ProjectScript) && !trusted {
+			return nil, fmt.Errorf("repository scripts in %s are not trusted for project %q; review %s and run `xocode project trust %s` to approve",
+				config.RepoConfigFileName, project.Title, config.RepoConfigPath(project.WorkspaceRoot), project.ID)
+		}
+	}
+	return merged, nil
+}
+
 func (e *Workspaces) runHandoffSetup(ctx context.Context, in WorktreeHandoffInput, cwd string, project domain.Project) (SetupScriptStatus, string) {
-	switch {
-	case !in.RunSetupScript:
+	if !in.RunSetupScript {
 		return SetupScriptsSkipped, ""
-	case !slices.ContainsFunc(project.Scripts, isSetupScript):
+	}
+	scripts, err := resolveEffectiveScripts(project, isSetupScript)
+	if err != nil {
+		return SetupScriptsFailed, err.Error()
+	}
+	hasSetup := slices.ContainsFunc(scripts, func(s config.ResolvedProjectScript) bool {
+		return isSetupScript(s.ProjectScript)
+	})
+	if !hasSetup {
 		return SetupScriptsNone, ""
 	}
-	failure, err := e.runSetupScripts(ctx, in.ThreadID, nil, cwd, project.Scripts, string(domain.NewCommandID()))
+	failure, err := e.runSetupScripts(ctx, in.ThreadID, nil, cwd, project, string(domain.NewCommandID()))
 	switch {
 	case err != nil:
 		return SetupScriptsFailed, err.Error()

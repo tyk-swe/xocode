@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -66,6 +67,7 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 	if err != nil || !ok || !settledMatches(proj) {
 		return err
 	}
+	w.stopBackgroundProcesses(eff.ThreadID, true)
 	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
 		return err
@@ -82,8 +84,34 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 		return err
 	}
 
-	for index, script := range project.Scripts {
-		if !script.Settle || strings.TrimSpace(script.Command) == "" {
+	isSettleScript := func(s domain.ProjectScript) bool {
+		return s.Settle && strings.TrimSpace(s.Command) != ""
+	}
+	scripts, err := resolveEffectiveScripts(project, isSettleScript)
+	if err != nil {
+		trustFailID := domain.CommandID(fmt.Sprintf("cmd_settle_script_untrusted_%s", eff.ID))
+		_, amendErr := w.amendThread(ctx, eff.ThreadID, trustFailID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
+			if change.proj.Thread.DeletedAt != nil {
+				return nil
+			}
+			item := domain.TurnItem{
+				ID:          domain.TurnItemID(fmt.Sprintf("settle_script_untrusted_%s", eff.ID)),
+				Type:        domain.TurnItemCommandExecution,
+				ThreadID:    eff.ThreadID,
+				Status:      domain.TurnItemStatusFailed,
+				Title:       config.RepoConfigFileName,
+				Output:      err.Error(),
+				CompletedAt: &change.now,
+				UpdatedAt:   change.now,
+			}
+			return change.emitItem(item)
+		})
+		return amendErr
+	}
+
+	for index, entry := range scripts {
+		script := entry.ProjectScript
+		if !isSettleScript(script) {
 			continue
 		}
 		if index > 0 {

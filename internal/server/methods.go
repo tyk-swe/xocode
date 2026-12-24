@@ -135,6 +135,21 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return rpc.Empty{}, a.RemoveProject(ctx, in)
 	})
 	handle(mux, rpc.ResolveProject, func(ctx context.Context, in string) (domain.Project, error) { return a.ResolveProject(ctx, in) })
+	handle(mux, rpc.ShowProject, func(ctx context.Context, in domain.ProjectID) (app.ProjectShowResult, error) {
+		return a.ShowProject(ctx, in)
+	})
+	handle(mux, rpc.UpdateProjectSettings, func(ctx context.Context, in app.ProjectSettingsUpdate) (app.ProjectShowResult, error) {
+		return a.UpdateProjectSettings(ctx, in)
+	})
+	handle(mux, rpc.TrustProjectRepoScripts, func(ctx context.Context, in rpc.TrustProjectRepoScriptsInput) (app.ProjectTrustResult, error) {
+		return a.TrustProjectRepoScripts(ctx, in.ProjectID, in.Revoke)
+	})
+	handle(mux, rpc.AddProjectScript, func(ctx context.Context, in rpc.AddProjectScriptInput) (app.ProjectScriptAddResult, error) {
+		return a.AddProjectScript(ctx, in.ProjectID, in.Script, in.Replace)
+	})
+	handle(mux, rpc.RemoveProjectScript, func(ctx context.Context, in rpc.RemoveProjectScriptInput) (app.ProjectScriptRemoveResult, error) {
+		return a.RemoveProjectScript(ctx, in.ProjectID, in.Name)
+	})
 	handle(mux, rpc.ResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (domain.WorkflowRun, error) {
 		return a.ResumeWorkflow(lifetime, in)
 	})
