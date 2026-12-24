@@ -58,6 +58,7 @@ const (
 	Rollback         ID = "rollback.open"
 	TranscriptExpand ID = "transcript.expand"
 	SidebarToggle    ID = "sidebar.toggle"
+	ThemeSet         ID = "theme.set"
 	StatusOpen       ID = "status.open"
 	UsageOpen        ID = "usage.open"
 	SubagentsOpen    ID = "subagents.open"
@@ -191,6 +192,7 @@ var commands = []Command{
 	{ID: ModelsRefresh, Category: CategoryModel, Title: "Refresh provider models"},
 
 	{ID: SidebarToggle, Category: CategoryView, Title: "Toggle sidebar", Leader: "b", Hint: "sidebar"},
+	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]"},
 	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},

@@ -13,6 +13,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -116,7 +117,9 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 }
 
 func (m Model) openHelp() (Model, tea.Cmd) {
-	return m.pushDialog(dialog.NewText[intent](m.palette, "Help", dialog.Large, helpBody(m.palette))), nil
+	return m.openText("Help", dialog.Large, func(m Model, width int) []string {
+		return helpBody(m.palette)(width)
+	}), nil
 }
 
 func helpBody(palette ui.Palette) func(width int) []string {
@@ -394,6 +397,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.loadGitStatusCmd(dir)
 		}
 		return m, nil
+	case keymap.ThemeSet:
+		return m.setTheme(sc.Args)
 	case keymap.SubagentsOpen:
 		return m.openSubagents()
 	case keymap.StatusOpen:
@@ -656,4 +661,57 @@ func (m Model) setProvider(args []string) (Model, tea.Cmd) {
 		modelID = args[1]
 	}
 	return m.selectProviderModel(instance, modelID)
+}
+
+func (m Model) setTheme(args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		return m.openTheme()
+	}
+	if len(args) > 1 {
+		return m, m.setToast(toastError, "Usage: /theme [auto|dark|light]")
+	}
+	mode := strings.ToLower(strings.TrimSpace(args[0]))
+	if !config.ValidTheme(mode) {
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown theme %q (use auto, dark, or light)", args[0]))
+	}
+	return m.applyThemeMode(mode)
+}
+
+func (m Model) applyThemeMode(mode string) (Model, tea.Cmd) {
+	m.themeMode = mode
+	m.defaultConfig.Defaults.Theme = mode
+	m = m.setPalette(paletteForTheme(mode, m.terminalDark))
+	cmds := []tea.Cmd{m.setToast(toastSuccess, "Theme: "+mode)}
+	if mode == config.ThemeAuto {
+		cmds = append(cmds, tea.RequestBackgroundColor)
+	}
+	if m.backend != nil {
+		cmds = append(cmds, m.saveThemeCmd(mode))
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) openTheme() (Model, tea.Cmd) {
+	return m.openList("Theme", dialog.Medium, listSource{items: Model.themeItems})
+}
+
+func (m Model) themeItems() []dialog.Item[intent] {
+	themes := []struct {
+		mode, title, description string
+	}{
+		{config.ThemeAuto, "auto", "Match terminal background"},
+		{config.ThemeDark, "dark", "Dark canvas"},
+		{config.ThemeLight, "light", "Light canvas"},
+	}
+	items := make([]dialog.Item[intent], len(themes))
+	for i, entry := range themes {
+		items[i] = dialog.Item[intent]{
+			Key:         entry.mode,
+			Title:       entry.title,
+			Description: entry.description,
+			Current:     m.themeMode == entry.mode,
+			Intent:      func(m Model) (Model, tea.Cmd) { return m.applyThemeMode(entry.mode) },
+		}
+	}
+	return items
 }

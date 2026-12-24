@@ -559,3 +559,21 @@ func TestIncrementalSyncAllocationsAreIndependentOfHistorySize(t *testing.T) {
 		t.Fatalf("expected O(1) allocations for tail sync regardless of history size: 20 runs = %.1f allocs, 200 runs = %.1f allocs", small, large)
 	}
 }
+
+func TestSetPaletteRerendersCachedEntries(t *testing.T) {
+	t.Parallel()
+	p := domain.ThreadProjection{
+		Messages: []domain.ConversationMessage{
+			{ID: "m1", Role: domain.MessageRoleAssistant, Text: "# Heading\n\nHere is `code` and **bold** text."},
+		},
+	}
+	m := show(p, 80, 20)
+	darkView := m.View(0)
+	lightView := m.SetPalette(ui.Light()).View(0)
+	if darkView == lightView {
+		t.Fatal("expected SetPalette to invalidate cache and re-render transcript with light palette styles")
+	}
+	if ansi.Strip(darkView) != ansi.Strip(lightView) {
+		t.Fatalf("SetPalette should preserve text content:\ndark:\n%s\nlight:\n%s", ansi.Strip(darkView), ansi.Strip(lightView))
+	}
+}

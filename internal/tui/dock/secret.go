@@ -54,6 +54,16 @@ func (s Secret) Key() string      { return string(s.request.ID) }
 func (s Secret) Editing() bool    { return true }
 func (s Secret) Fullscreen() bool { return false }
 
+func (s Secret) SetPalette(palette ui.Palette) Prompt {
+	s.palette = palette
+	inputs := slices.Clone(s.inputs)
+	for i := range inputs {
+		inputs[i] = ui.StyleInput(inputs[i], palette)
+	}
+	s.inputs = inputs
+	return s
+}
+
 func (s Secret) focusOn(index int) (Secret, tea.Cmd) {
 	inputs := slices.Clone(s.inputs)
 	for i := range inputs {

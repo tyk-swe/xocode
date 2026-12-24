@@ -2696,6 +2696,7 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 		{"defaults.interaction_mode", "plan"},
 		{"defaults.use_worktree", "true"},
 		{"defaults.auto_checkpoint", "false"},
+		{"defaults.theme", "light"},
 		{"settlement.after_days", "2.5"},
 		{"settlement.settle_on_pull_request_terminal", "false"},
 		{"settlement.keep_threads_with_pull_requests", "true"},
@@ -2709,15 +2710,25 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "defaults.runtime_mode", "bogus"); err == nil {
 		t.Fatalf("expected error for invalid runtime_mode")
 	}
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "defaults.theme", "invalid"); err == nil {
+		t.Fatalf("expected error for invalid theme")
+	}
 	cfg, err := config.LoadFromDir(homeDir)
 	check.NoError(t, err, "config.LoadFromDir")
 	if cfg.Defaults.Provider != "codex" || cfg.Defaults.Effort != "high" || !cfg.Defaults.FastMode ||
 		cfg.Defaults.FollowUpBehavior != "queue" || cfg.Defaults.RuntimeMode != domain.RuntimeModeAuto ||
 		cfg.Defaults.InteractionMode != domain.InteractionModePlan || !cfg.Defaults.UseWorktree ||
-		cfg.Defaults.AutoCheckpointEnabled() || cfg.Providers["codex"].DisplayName != "Codex CLI" ||
+		cfg.Defaults.AutoCheckpointEnabled() || cfg.Defaults.Theme != config.ThemeLight ||
+		cfg.Providers["codex"].DisplayName != "Codex CLI" ||
 		cfg.Settlement.EffectiveAfterDays() != 2.5 || cfg.Settlement.EffectiveSettleOnPullRequestTerminal() ||
 		!cfg.Settlement.KeepThreadsWithPullRequests {
 		t.Fatalf("unexpected saved config: %+v", cfg)
+	}
+	mustRunCLI(t, homeDir, adapters, "config", "set", "theme", "dark")
+	cfg, err = config.LoadFromDir(homeDir)
+	check.NoError(t, err, "config.LoadFromDir after theme alias")
+	if cfg.Defaults.Theme != config.ThemeDark {
+		t.Fatalf("theme alias did not persist dark, got %q", cfg.Defaults.Theme)
 	}
 
 	mustRunCLI(t, homeDir, adapters, "provider", "add-acp", "temp-acp", "--command", "echo")

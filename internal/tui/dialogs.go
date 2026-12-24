@@ -7,6 +7,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 func (m Model) screenSize() dialog.Size {
@@ -67,6 +68,11 @@ func (l listDialog) sync(m Model) listDialog {
 	return l
 }
 
+func (l listDialog) SetPalette(palette ui.Palette) dialog.Dialog[intent] {
+	l.Select = l.WithPalette(palette)
+	return l
+}
+
 func (l listDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
 	next, cmd, result := l.Select.Update(msg, screen)
 	if updated, ok := next.(dialog.Select[intent]); ok {
@@ -90,6 +96,11 @@ func (t textDialog) sync(m Model) textDialog {
 	m.dialogs = nil
 	body := t.body
 	t.Text = t.WithBody(func(width int) []string { return body(m, width) })
+	return t
+}
+
+func (t textDialog) SetPalette(palette ui.Palette) dialog.Dialog[intent] {
+	t.Text = t.WithPalette(palette)
 	return t
 }
 

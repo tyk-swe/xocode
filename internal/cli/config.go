@@ -109,6 +109,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Use Worktree:       %t\n", cfg.Defaults.UseWorktree)
 			fmt.Fprintf(out, "  Auto Checkpoint:    %t\n", cfg.Defaults.AutoCheckpointEnabled())
 			fmt.Fprintf(out, "  Usage Limit Retry:  %t\n", cfg.Defaults.UsageLimitRetryEnabled())
+			fmt.Fprintf(out, "  Theme:              %s\n", cfg.Defaults.EffectiveTheme())
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Settlement:")
 			fmt.Fprintf(out, "  After Days:                    %s\n", strconv.FormatFloat(cfg.Settlement.EffectiveAfterDays(), 'g', -1, 64))
@@ -198,7 +199,7 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 		Long: `Set a configuration key in config.toml. Supported keys:
   defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
-  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days,
+  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, settlement.after_days,
   settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests,
   notifications.enabled, notifications.method, notifications.only_when_unfocused,
   notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure,
@@ -311,6 +312,13 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			return fmt.Errorf("invalid boolean for %s: %q", key, value)
 		}
 		cfg.Defaults.UsageLimitRetry = &v
+		return nil
+	case "defaults.theme", "theme":
+		theme := strings.ToLower(strings.TrimSpace(value))
+		if !config.ValidTheme(theme) {
+			return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", value)
+		}
+		cfg.Defaults.Theme = theme
 		return nil
 	case "settlement.after_days":
 		days, err := strconv.ParseFloat(value, 64)
@@ -538,7 +546,7 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, notifications.enabled, notifications.method, notifications.only_when_unfocused, notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure, notifications.on_prompt, db_path, providers.<id>.<field>)", key)
+	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, notifications.enabled, notifications.method, notifications.only_when_unfocused, notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure, notifications.on_prompt, db_path, providers.<id>.<field>)", key)
 }
 
 func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, error) {

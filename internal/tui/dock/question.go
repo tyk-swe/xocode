@@ -64,6 +64,16 @@ func (q Question) Key() string      { return string(q.request.ID) }
 func (q Question) Editing() bool    { return q.editing }
 func (q Question) Fullscreen() bool { return false }
 
+func (q Question) WithPalette(palette ui.Palette) Question {
+	q.palette = palette
+	q.input = ui.StyleInput(q.input, palette)
+	return q
+}
+
+func (q Question) SetPalette(palette ui.Palette) Prompt {
+	return q.WithPalette(palette)
+}
+
 func (q Question) steps() int {
 	count := len(q.request.Questions)
 	if count > 1 || slices.ContainsFunc(q.request.Questions, func(question domain.UserInputQuestion) bool { return question.MultiSelect }) {

@@ -46,6 +46,10 @@ const (
 	PairingScopeReadOnly   = "read-only"
 	PairingScopeOperate    = "operate"
 	PairingScopeFullAccess = "full-access"
+
+	ThemeAuto  = "auto"
+	ThemeDark  = "dark"
+	ThemeLight = "light"
 )
 
 func ValidPairingScope(scope string) bool {
@@ -151,6 +155,10 @@ func ValidFollowUpBehavior(v string) bool {
 	return v == FollowUpBehaviorSteer || v == FollowUpBehaviorQueue
 }
 
+func ValidTheme(v string) bool {
+	return v == ThemeAuto || v == ThemeDark || v == ThemeLight
+}
+
 type ProviderInstanceConfig struct {
 	Driver       domain.ProviderDriverKind `toml:"driver" json:"driver"`
 	DisplayName  string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
@@ -227,6 +235,14 @@ type DefaultsConfig struct {
 	UseWorktree      bool                      `toml:"use_worktree" json:"useWorktree"`
 	AutoCheckpoint   *bool                     `toml:"auto_checkpoint,omitempty" json:"autoCheckpoint,omitempty"`
 	UsageLimitRetry  *bool                     `toml:"usage_limit_retry,omitempty" json:"usageLimitRetry,omitempty"`
+	Theme            string                    `toml:"theme,omitempty" json:"theme,omitempty"`
+}
+
+func (d DefaultsConfig) EffectiveTheme() string {
+	if theme := strings.ToLower(strings.TrimSpace(d.Theme)); ValidTheme(theme) {
+		return theme
+	}
+	return ThemeAuto
 }
 
 func (d DefaultsConfig) AutoCheckpointEnabled() bool {
@@ -506,6 +522,7 @@ func DefaultConfig(homeDir string) Config {
 			UseWorktree:      false,
 			AutoCheckpoint:   new(true),
 			UsageLimitRetry:  new(true),
+			Theme:            ThemeAuto,
 		},
 		Providers: map[domain.ProviderInstanceID]ProviderInstanceConfig{
 			domain.DefaultInstanceIDForDriver(domain.DriverClaude): {
@@ -675,6 +692,13 @@ func LoadFromDir(homeDir string) (Config, error) {
 	cfg.Defaults.UseWorktree = parsed.Defaults.UseWorktree
 	cfg.Defaults.AutoCheckpoint = cmp.Or(parsed.Defaults.AutoCheckpoint, cfg.Defaults.AutoCheckpoint)
 	cfg.Defaults.UsageLimitRetry = cmp.Or(parsed.Defaults.UsageLimitRetry, cfg.Defaults.UsageLimitRetry)
+	if rawTheme := strings.TrimSpace(parsed.Defaults.Theme); rawTheme != "" {
+		theme := strings.ToLower(rawTheme)
+		if !ValidTheme(theme) {
+			return Config{}, fmt.Errorf("invalid defaults.theme %q (expected auto, dark, or light)", rawTheme)
+		}
+		cfg.Defaults.Theme = theme
+	}
 
 	for id, preset := range localProviderPresets() {
 		override, configured := parsed.Providers[id]
@@ -911,6 +935,9 @@ func Validate(cfg Config) error {
 	}
 	if cfg.Defaults.InteractionMode != "" && !domain.ValidInteractionMode(cfg.Defaults.InteractionMode) {
 		return fmt.Errorf("invalid defaults.interaction_mode %q", cfg.Defaults.InteractionMode)
+	}
+	if rawTheme := strings.TrimSpace(cfg.Defaults.Theme); rawTheme != "" && !ValidTheme(strings.ToLower(rawTheme)) {
+		return fmt.Errorf("invalid defaults.theme %q (expected auto, dark, or light)", rawTheme)
 	}
 	for id, inst := range cfg.Providers {
 		if inst.Driver == "" {

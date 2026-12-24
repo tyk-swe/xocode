@@ -764,3 +764,48 @@ on_prompt = true
 		}
 	})
 }
+
+func TestDefaultsThemeParsingAndValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir missing")
+	if cfg.Defaults.Theme != ThemeAuto || cfg.Defaults.EffectiveTheme() != ThemeAuto {
+		t.Fatalf("default theme = %q, want %q", cfg.Defaults.Theme, ThemeAuto)
+	}
+
+	omittedTOML := `[defaults]
+provider = "claude"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(omittedTOML), 0o600))
+	cfg, err = LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir omitted theme")
+	if cfg.Defaults.Theme != ThemeAuto {
+		t.Fatalf("omitted theme = %q, want %q", cfg.Defaults.Theme, ThemeAuto)
+	}
+
+	for _, mode := range []string{ThemeAuto, ThemeDark, ThemeLight} {
+		cfg.Defaults.Theme = mode
+		check.NoError(t, Save(cfg), "Save "+mode)
+		loaded, err := LoadFromDir(dir)
+		check.NoError(t, err, "LoadFromDir "+mode)
+		if loaded.Defaults.Theme != mode {
+			t.Fatalf("round-trip theme = %q, want %q", loaded.Defaults.Theme, mode)
+		}
+	}
+
+	invalidTOML := `[defaults]
+theme = "solarized"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(invalidTOML), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "defaults.theme") {
+		t.Fatalf("expected defaults.theme error, got %v", err)
+	}
+
+	invalidCfg := DefaultConfig(dir)
+	invalidCfg.Defaults.Theme = "invalid"
+	if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "defaults.theme") {
+		t.Fatalf("expected Validate error for invalid theme, got %v", err)
+	}
+}

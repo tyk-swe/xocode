@@ -29,6 +29,11 @@ func (p Plan) Key() string      { return p.key }
 func (p Plan) Editing() bool    { return false }
 func (p Plan) Fullscreen() bool { return false }
 
+func (p Plan) SetPalette(palette ui.Palette) Prompt {
+	p.palette = palette
+	return p
+}
+
 func (p Plan) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 	if _, pasted := msg.(tea.PasteMsg); pasted {
 		return p, Result{Outcome: PlanClosed{Plan: p.key}}

@@ -198,12 +198,12 @@ func (m Model) render() string {
 	paintBackground(buf, buf.Bounds(), m.palette.Screen)
 	if m.sidebarVisible() {
 		if m.sidebarOverlaid() {
-			ui.Dim(buf, buf.Bounds(), m.palette.Text)
+			ui.Dim(buf, buf.Bounds(), m.palette)
 		}
 		m.sidebarRect.draw(buf, m.sidebarView(), m.palette.Panel)
 	}
 	if len(m.dialogs) > 0 {
-		ui.Dim(buf, buf.Bounds(), m.palette.Text)
+		ui.Dim(buf, buf.Bounds(), m.palette)
 	}
 	if m.chord == chordLeader {
 		lines := m.leaderLegend(w)

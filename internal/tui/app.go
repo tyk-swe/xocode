@@ -74,6 +74,8 @@ type Model struct {
 	clipboardWriter func(context.Context, string) error
 	ctx             context.Context
 	palette         ui.Palette
+	themeMode       string
+	terminalDark    *bool
 	sub             *subState
 	clipboard       *clipboardStore
 	revisions       *atomic.Uint64
@@ -161,11 +163,12 @@ func NewModel(backend Backend, opts ...Option) Model {
 			opt(&cfg)
 		}
 	}
-	palette := ui.Dark()
 	defCfg := config.DefaultConfig("")
 	if backend != nil {
 		defCfg = backend.DefaultConfig()
 	}
+	themeMode := defCfg.Defaults.EffectiveTheme()
+	palette := paletteForTheme(themeMode, nil)
 	homeDir, _ := os.UserHomeDir()
 	m := Model{
 		version:           cfg.version,
@@ -175,6 +178,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		clipboardWriter:   cfg.clipboardWriter,
 		ctx:               cfg.ctx,
 		palette:           palette,
+		themeMode:         themeMode,
 		sub:               &subState{},
 		clipboard:         newClipboardStore(cfg.clipboardReader),
 		revisions:         new(atomic.Uint64),
@@ -240,10 +244,14 @@ func (m Model) ActiveProjection() *domain.ThreadProjection { return m.activeProj
 func (m Model) IsDraftMode() bool                          { return m.draftMode }
 
 func (m Model) Init() tea.Cmd {
-	if m.backend == nil {
-		return nil
+	var cmds []tea.Cmd
+	if m.themeMode == config.ThemeAuto {
+		cmds = append(cmds, tea.RequestBackgroundColor)
 	}
-	return tea.Batch(
+	if m.backend == nil {
+		return tea.Batch(cmds...)
+	}
+	cmds = append(cmds,
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),
 		m.loadFavoritesCmd(),
@@ -253,6 +261,48 @@ func (m Model) Init() tea.Cmd {
 			return subscribedMsg{ch: ch, unsub: unsub, err: err, snapshot: snapshotLoadedMsg{snapshot: snap, err: snapErr}}
 		}),
 	)
+	return tea.Batch(cmds...)
+}
+
+func paletteForTheme(mode string, terminalDark *bool) ui.Palette {
+	switch mode {
+	case config.ThemeLight:
+		return ui.Light()
+	case config.ThemeDark:
+		return ui.Dark()
+	default:
+		if terminalDark != nil && !*terminalDark {
+			return ui.Light()
+		}
+		return ui.Dark()
+	}
+}
+
+func (m Model) setPalette(palette ui.Palette) Model {
+	m.palette = palette
+	m.timeline = m.timeline.SetPalette(palette)
+	m.composer = m.composer.SetPalette(palette)
+	if m.diff != nil {
+		m = m.withDiffView(m.diff.view.SetPalette(palette))
+	}
+	if m.prompt != nil {
+		m.prompt = m.prompt.SetPalette(palette)
+	}
+	if len(m.questionDrafts) > 0 {
+		updated := make(map[domain.RuntimeRequestID]dock.Question, len(m.questionDrafts))
+		for id, draft := range m.questionDrafts {
+			updated[id] = draft.WithPalette(palette)
+		}
+		m.questionDrafts = updated
+	}
+	if len(m.dialogs) > 0 {
+		dialogs := slices.Clone(m.dialogs)
+		for i, d := range dialogs {
+			dialogs[i] = d.SetPalette(palette)
+		}
+		m.dialogs = dialogs
+	}
+	return m
 }
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -314,6 +364,18 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.BlurMsg:
 		m.focused = false
+		return m, nil
+	case tea.BackgroundColorMsg:
+		isDark := msg.IsDark()
+		m.terminalDark = &isDark
+		if m.themeMode == config.ThemeAuto {
+			m = m.setPalette(paletteForTheme(m.themeMode, m.terminalDark))
+		}
+		return m, nil
+	case themeSavedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, "Failed to save theme: "+msg.err.Error())
+		}
 		return m, nil
 	case toastDismissMsg:
 		if msg.id == m.toastID {

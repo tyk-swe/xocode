@@ -117,3 +117,60 @@ func Dark() Palette {
 		},
 	}
 }
+
+func Light() Palette {
+	return Palette{
+		Screen:    lipgloss.Color("#ffffff"),
+		Panel:     lipgloss.Color("#f3f4f6"),
+		Element:   lipgloss.Color("#e6e9ef"),
+		Border:    lipgloss.Color("#bcc3ce"),
+		Text:      lipgloss.Color("#1a1b26"),
+		Muted:     lipgloss.Color("#5c6370"),
+		Build:     lipgloss.Color("#1d5bbf"),
+		Plan:      lipgloss.Color("#6d3fc0"),
+		Selected:  lipgloss.Color("#dbe7fa"),
+		Secondary: lipgloss.Color("#3d4759"),
+		Error:     lipgloss.Color("#c92a2a"),
+		Warning:   lipgloss.Color("#a65b00"),
+		Success:   lipgloss.Color("#1e7e34"),
+		Diff: DiffPalette{
+			Added:         lipgloss.Color("#116329"),
+			AddedBg:       lipgloss.Color("#dafbe1"),
+			AddedGutter:   lipgloss.Color("#c2f0cc"),
+			Removed:       lipgloss.Color("#a40e26"),
+			RemovedBg:     lipgloss.Color("#ffebe9"),
+			RemovedGutter: lipgloss.Color("#ffd8d5"),
+			LineNumber:    lipgloss.Color("#6e7781"),
+			Hunk:          lipgloss.Color("#4c5d8a"),
+		},
+		Markdown: MarkdownPalette{
+			Text:     lipgloss.Color("#1f2328"),
+			Heading:  lipgloss.Color("#6d3fc0"),
+			Link:     lipgloss.Color("#b54708"),
+			LinkText: lipgloss.Color("#0969da"),
+			Code:     lipgloss.Color("#116329"),
+			Emphasis: lipgloss.Color("#7c4d00"),
+			Strong:   lipgloss.Color("#9a3412"),
+		},
+		Syntax: SyntaxPalette{
+			Comment:     lipgloss.Color("#6e7781"),
+			Keyword:     lipgloss.Color("#7c3aed"),
+			Function:    lipgloss.Color("#b45309"),
+			Variable:    lipgloss.Color("#be123c"),
+			String:      lipgloss.Color("#15803d"),
+			Number:      lipgloss.Color("#c2410c"),
+			Type:        lipgloss.Color("#854d0e"),
+			Operator:    lipgloss.Color("#0369a1"),
+			Punctuation: lipgloss.Color("#24292f"),
+		},
+	}
+}
+
+func (p Palette) IsLight() bool {
+	if p.Screen == nil {
+		return false
+	}
+	r, g, b, _ := p.Screen.RGBA()
+	luminance := 0.299*float64(r>>8) + 0.587*float64(g>>8) + 0.114*float64(b>>8)
+	return luminance >= 128
+}

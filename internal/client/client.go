@@ -21,7 +21,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
+
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -267,7 +270,8 @@ var _ tui.Backend = (*UI)(nil)
 
 type UI struct {
 	*Client
-	cfg config.Config
+	cfgMu sync.RWMutex
+	cfg   config.Config
 }
 
 func (c *Client) TUIBackend(ctx context.Context) (*UI, error) {
@@ -275,7 +279,51 @@ func (c *Client) TUIBackend(ctx context.Context) (*UI, error) {
 	return &UI{Client: c, cfg: cfg}, err
 }
 
-func (u *UI) DefaultConfig() config.Config { return u.cfg.Clone() }
+func (u *UI) DefaultConfig() config.Config {
+	u.cfgMu.RLock()
+	defer u.cfgMu.RUnlock()
+	return u.cfg.Clone()
+}
+
+func (u *UI) SetTheme(ctx context.Context, theme string) error {
+	normalized := strings.ToLower(strings.TrimSpace(theme))
+	if !config.ValidTheme(normalized) {
+		return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", theme)
+	}
+	for range 16 {
+		snap, err := rpc.ConfigForEdit.Invoke(ctx, u.Client, rpc.Empty{})
+		if err != nil {
+			return err
+		}
+		var cfg config.Config
+		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
+			return err
+		}
+		if cfg.Providers == nil {
+			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+		}
+		cfg.Defaults.Theme = normalized
+		var data strings.Builder
+		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+			return err
+		}
+		_, err = rpc.SaveConfig.Invoke(ctx, u.Client, rpc.SaveConfigInput{
+			Data:         data.String(),
+			ExpectedHash: snap.Hash,
+		})
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		u.cfgMu.Lock()
+		u.cfg.Defaults.Theme = normalized
+		u.cfgMu.Unlock()
+		return nil
+	}
+	return config.ErrConfigConflict
+}
 
 func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error) {
 	return c.SubscribeSince(ctx, 0)
