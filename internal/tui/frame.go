@@ -152,9 +152,17 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 		if m.headerRect.h > 0 {
 			m.headerRect.draw(buf, m.threadHeader(m.headerRect.w), nil)
 		}
-		body := lipgloss.NewStyle().Foreground(m.palette.Muted).Render("Loading thread…")
-		if m.activeProj != nil {
+		var body string
+		switch {
+		case m.activeProj != nil:
 			body = m.timeline.View(m.scanFrame / 2)
+		case m.threadLoadErr != "":
+			errTitle := ui.Fg(m.palette.Error).Bold(true).Render("Failed to load thread")
+			errMsg := ui.Fg(m.palette.Muted).Width(max(m.timelineRect.w, 1)).Render(ui.SanitizeText(m.threadLoadErr))
+			hint := keyHint(m.palette, "r", "retry") + "  " + keyHint(m.palette, "/retry", "reload")
+			body = errTitle + "\n" + errMsg + "\n\n" + hint
+		default:
+			body = ui.Fg(m.palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)) + " " + ui.Fg(m.palette.Muted).Render("Loading thread…")
 		}
 		m.timelineRect.draw(buf, body, nil)
 		if queued := m.queuedRuns(); len(queued) > 0 {

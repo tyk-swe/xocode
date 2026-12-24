@@ -30,7 +30,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
-var ErrStopped = errors.New("xocode server is not running")
+var (
+	ErrStopped              = errors.New("xocode server is not running")
+	ErrIncompatibleProtocol = tui.ErrIncompatibleProtocol
+)
+
+const (
+	reconnectInitialBackoff = 250 * time.Millisecond
+	reconnectMaxBackoff     = 5 * time.Second
+	relaunchMaxAttempts     = 3
+	relaunchCooldown        = 15 * time.Second
+)
 
 type Client struct {
 	home     string
@@ -38,6 +48,12 @@ type Client struct {
 	http     *http.Client
 	mu       sync.RWMutex
 	endpoint rpc.Endpoint
+
+	ensureFn       func(context.Context, string) (*Client, error)
+	nowFn          func() time.Time
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	relaunchDelay  time.Duration
 }
 
 func newHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
@@ -167,7 +183,7 @@ func (c *Client) connect(ctx context.Context) error {
 			return dialErr
 		}
 		_ = conn.Close()
-		return fmt.Errorf("incompatible xocode server protocol %d (client %d), stop the server with the matching version", e.Version, rpc.Version)
+		return fmt.Errorf("%w %d (client %d), stop the server with the matching version", ErrIncompatibleProtocol, e.Version, rpc.Version)
 	}
 	body, err := c.request(ping, e, "status", nil)
 	if err != nil {
@@ -233,13 +249,36 @@ func (c *Client) requestResponse(ctx context.Context, e rpc.Endpoint, path strin
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("lost connection to xocode server during %s, check server status before retrying: %w", path, err)
+		return nil, formatTransportError(err)
 	}
 	if res.StatusCode != http.StatusOK {
 		res.Body.Close()
 		return nil, fmt.Errorf("xocode server %s: %s", path, res.Status)
 	}
 	return res, nil
+}
+
+type transportError struct {
+	msg string
+	err error
+}
+
+func (e *transportError) Error() string { return e.msg }
+func (e *transportError) Unwrap() error { return e.err }
+
+func formatTransportError(err error) error {
+	var op *net.OpError
+	if errors.As(err, &op) && op.Op == "dial" {
+		return &transportError{msg: "Cannot reach the xocode server; it may have stopped", err: err}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return &transportError{msg: "Request to the xocode server timed out", err: err}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return &transportError{msg: "Lost connection to the xocode server", err: err}
+	}
+	return &transportError{msg: "Unable to reach the xocode server", err: err}
 }
 
 func (c *Client) openEventStream(ctx context.Context, path string) (io.ReadCloser, int64, error) {
@@ -361,6 +400,34 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 	}
 	out := make(chan tui.Event, 16)
 	done := make(chan struct{})
+	emit := func(ev tui.Event) bool {
+		select {
+		case out <- ev:
+			return true
+		case <-watch.Done():
+			return false
+		}
+	}
+	initialDelay := c.initialBackoff
+	if initialDelay <= 0 {
+		initialDelay = reconnectInitialBackoff
+	}
+	maxDelay := c.maxBackoff
+	if maxDelay <= 0 {
+		maxDelay = reconnectMaxBackoff
+	}
+	cooldown := c.relaunchDelay
+	if cooldown <= 0 {
+		cooldown = relaunchCooldown
+	}
+	ensure := c.ensureFn
+	if ensure == nil {
+		ensure = Ensure
+	}
+	now := c.nowFn
+	if now == nil {
+		now = time.Now
+	}
 	go func() {
 		defer close(done)
 		defer close(out)
@@ -369,18 +436,93 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 			if watch.Err() != nil {
 				return
 			}
-			select {
-			case out <- tui.Event{Type: tui.EventNotice, Message: "Server disconnected, reconnecting"}:
-			case <-watch.Done():
+			if !emit(tui.Event{
+				Type:            tui.EventConnectionStatus,
+				ConnectionState: tui.ConnectionReconnecting,
+				Message:         "Server disconnected, reconnecting",
+			}) {
 				return
 			}
+			delay := initialDelay
+			stoppedChecks := 0
+			relaunchAttempts := 0
+			var lastRelaunchAt time.Time
+			disconnectedNotified := false
 			for {
+				timer := time.NewTimer(delay)
 				select {
 				case <-watch.Done():
+					timer.Stop()
 					return
-				case <-time.After(500 * time.Millisecond):
+				case <-timer.C:
 				}
-				if c.connect(watch) != nil {
+				delay = nextReconnectBackoff(delay, maxDelay)
+
+				err := c.connect(watch)
+				if errors.Is(err, ErrIncompatibleProtocol) {
+					emit(tui.Event{
+						Type:            tui.EventConnectionStatus,
+						ConnectionState: tui.ConnectionIncompatible,
+						Message:         err.Error(),
+						Err:             err,
+					})
+					return
+				}
+				if !c.remote && errors.Is(err, ErrStopped) {
+					stoppedChecks++
+					canRelaunch := stoppedChecks >= 2 &&
+						relaunchAttempts < relaunchMaxAttempts &&
+						(lastRelaunchAt.IsZero() || now().Sub(lastRelaunchAt) >= cooldown)
+					if canRelaunch {
+						relaunchAttempts++
+						lastRelaunchAt = now()
+						launched, launchErr := ensure(watch, c.home)
+						if launched != nil {
+							launched.Close()
+						}
+						if errors.Is(launchErr, ErrIncompatibleProtocol) {
+							emit(tui.Event{
+								Type:            tui.EventConnectionStatus,
+								ConnectionState: tui.ConnectionIncompatible,
+								Message:         launchErr.Error(),
+								Err:             launchErr,
+							})
+							return
+						}
+						if launchErr == nil {
+							err = c.connect(watch)
+						} else if relaunchAttempts >= relaunchMaxAttempts && !disconnectedNotified {
+							disconnectedNotified = true
+							if !emit(tui.Event{
+								Type:            tui.EventConnectionStatus,
+								ConnectionState: tui.ConnectionDisconnected,
+								Message:         "Unable to restart the xocode server automatically",
+								Err:             launchErr,
+							}) {
+								return
+							}
+						}
+					} else if relaunchAttempts >= relaunchMaxAttempts && !disconnectedNotified {
+						disconnectedNotified = true
+						if !emit(tui.Event{
+							Type:            tui.EventConnectionStatus,
+							ConnectionState: tui.ConnectionDisconnected,
+							Message:         "Unable to restart the xocode server automatically",
+						}) {
+							return
+						}
+					}
+				}
+				if err != nil {
+					if errors.Is(err, ErrIncompatibleProtocol) {
+						emit(tui.Event{
+							Type:            tui.EventConnectionStatus,
+							ConnectionState: tui.ConnectionIncompatible,
+							Message:         err.Error(),
+							Err:             err,
+						})
+						return
+					}
 					continue
 				}
 				nextToken := c.serverToken()
@@ -402,12 +544,34 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 						stateVer = nextStateVer
 					}
 					body = next
+					if !emit(tui.Event{
+						Type:            tui.EventConnectionStatus,
+						ConnectionState: tui.ConnectionConnected,
+					}) {
+						body.Close()
+						return
+					}
+					if !emit(tui.Event{Type: tui.EventResync}) {
+						body.Close()
+						return
+					}
 					break
 				}
 			}
 		}
 	}()
 	return out, func() { cancel(); <-done }, nil
+}
+
+func nextReconnectBackoff(current, limit time.Duration) time.Duration {
+	if current <= 0 {
+		return reconnectInitialBackoff
+	}
+	next := current * 2
+	if next > limit {
+		return limit
+	}
+	return next
 }
 
 func readEvents(ctx context.Context, body io.ReadCloser, out chan<- tui.Event, onFrame func(tui.Event, int64, int64)) {

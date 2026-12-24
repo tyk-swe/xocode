@@ -133,7 +133,14 @@ type Model struct {
 	activeProj      *domain.ThreadProjection
 	activeRevision  uint64
 	lastEventSeq    int64
-	deltaReloadRev  uint64
+	threadLoading   bool
+	threadLoadErr   string
+	threadLoadRev   uint64
+	connState       ConnectionState
+	connMessage     string
+	connAttempt     int
+	connRetryID     int
+	connRetrying    bool
 	workflows       []WorkflowOverview
 	workflowDefs    workflowDefinitions
 	git             gitState
@@ -188,6 +195,8 @@ func NewModel(backend Backend, opts ...Option) Model {
 		focused:           true,
 		getenv:            cfg.getenv,
 		activeThreadID:    cfg.initialThread,
+		threadLoading:     cfg.initialThread != "",
+		connState:         ConnectionConnected,
 		width:             120,
 		height:            36,
 		discoveringModels: backend != nil,
@@ -255,11 +264,7 @@ func (m Model) Init() tea.Cmd {
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),
 		m.loadFavoritesCmd(),
-		m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-			ch, unsub, err := b.Subscribe(ctx)
-			snap, snapErr := b.LoadSnapshot(ctx)
-			return subscribedMsg{ch: ch, unsub: unsub, err: err, snapshot: snapshotLoadedMsg{snapshot: snap, err: snapErr}}
-		}),
+		m.subscribeCmd(true),
 	)
 	return tea.Batch(cmds...)
 }
@@ -415,9 +420,15 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.threadID != m.activeThreadID || m.activeThreadID == "" {
 			return m, nil
 		}
+		if m.threadLoadRev > 0 && msg.revision < m.threadLoadRev {
+			return m, nil
+		}
+		m.threadLoading = false
 		if msg.err != nil {
+			m.threadLoadErr = msg.err.Error()
 			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
 		}
+		m.threadLoadErr = ""
 		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadCreatedMsg:
@@ -603,18 +614,75 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case subscribedMsg:
+		wasDegraded := m.connectionDegraded()
+		var cmds []tea.Cmd
 		if msg.err == nil {
 			m.sub.set(msg.ch, msg.unsub)
+			m.connState = ConnectionConnected
+			m.connMessage = ""
+			m.connAttempt = 0
+			m.connRetrying = false
+			if msg.withSnapshot {
+				var snapCmd tea.Cmd
+				m, snapCmd = m.applySnapshot(msg.snapshot)
+				cmds = append(cmds, snapCmd)
+			}
+			if wasDegraded {
+				var recoverCmd tea.Cmd
+				m, recoverCmd = m.recoverAfterReconnect()
+				cmds = append(cmds, recoverCmd, m.setToast(toastSuccess, "Reconnected to xocode server"))
+			}
+			cmds = append(cmds, waitForEventCmd(msg.ch))
+			return m, tea.Batch(cmds...)
 		}
-		next, snapCmd := m.applySnapshot(msg.snapshot)
-		if msg.err != nil {
-			return next, tea.Batch(snapCmd, next.setToast(toastError, "Event stream unavailable: "+msg.err.Error()))
+		if msg.withSnapshot && msg.snapshot.err == nil {
+			var snapCmd tea.Cmd
+			m, snapCmd = m.applySnapshot(msg.snapshot)
+			cmds = append(cmds, snapCmd)
 		}
-		return next, tea.Batch(snapCmd, waitForEventCmd(msg.ch))
+		if errors.Is(msg.err, ErrIncompatibleProtocol) {
+			m.connState = ConnectionIncompatible
+			m.connMessage = msg.err.Error()
+			m.connRetrying = false
+			cmds = append(cmds, m.setToast(toastError, msg.err.Error()))
+			return m, tea.Batch(cmds...)
+		}
+		m.connState = ConnectionReconnecting
+		m.connMessage = msg.err.Error()
+		var retryCmd tea.Cmd
+		m, retryCmd = m.scheduleReconnect()
+		cmds = append(cmds, retryCmd)
+		if !wasDegraded {
+			cmds = append(cmds, m.setToast(toastError, "Event stream unavailable: "+msg.err.Error()))
+		}
+		return m, tea.Batch(cmds...)
+
+	case reconnectTickMsg:
+		if msg.id != m.connRetryID || !m.connRetrying || m.connState == ConnectionIncompatible {
+			return m, nil
+		}
+		m.connRetrying = false
+		if m.backend == nil {
+			return m, nil
+		}
+		return m, m.subscribeCmd(true)
 
 	case backendEventMsg:
 		if !msg.ok {
-			return m, nil
+			m.sub.close()
+			if m.connState == ConnectionIncompatible {
+				return m, nil
+			}
+			wasDegraded := m.connectionDegraded()
+			m.connState = ConnectionReconnecting
+			if m.connMessage == "" {
+				m.connMessage = "Server disconnected, reconnecting"
+			}
+			m, retryCmd := m.scheduleReconnect()
+			if !wasDegraded {
+				return m, tea.Batch(retryCmd, m.setToast(toastInfo, m.connMessage))
+			}
+			return m, retryCmd
 		}
 		m, evCmd := m.handleBackendEvent(msg.event)
 		return m, tea.Batch(waitForEventCmd(m.sub.channel()), evCmd)
@@ -663,7 +731,9 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 		}
 	}
 	if m.activeThreadID != "" {
-		cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+		var loadCmd tea.Cmd
+		m, loadCmd = m.startThreadLoad(m.activeThreadID)
+		cmds = append(cmds, loadCmd)
 	} else if !m.draftMode {
 		m.draftMode = true
 		m.resetDraftState()
@@ -680,6 +750,9 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 
 func (m *Model) resetThreadViewState() {
 	m.freshContext = false
+	m.threadLoading = false
+	m.threadLoadErr = ""
+	m.threadLoadRev = 0
 	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 	m.git, m.modified = gitState{}, modifiedFiles{}
 }
@@ -712,6 +785,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		m.diff, m.commits = nil, nil
 	}
 	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
+	m.threadLoading, m.threadLoadErr = false, ""
 
 	var currentShell domain.ThreadShell
 	if shell != nil && (shell.LatestVisibleMessage != nil || len(proj.Messages) == 0) {
@@ -769,8 +843,8 @@ func (m Model) reloadForDeltas(ev Event, unread bool) (Model, tea.Cmd) {
 		m.upsertThread(*ev.Shell, unread)
 		m.notifications, notify = m.notifications.observeShell(*ev.Shell, m.defaultConfig.Notifications, m.focused, m.getenv)
 	}
-	m.deltaReloadRev = m.nextRevision()
-	return m, tea.Batch(notify, m.loadThreadRevisionCmd(m.activeThreadID, m.deltaReloadRev))
+	next, reload := m.startThreadLoad(m.activeThreadID)
+	return next, tea.Batch(notify, reload)
 }
 
 func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
@@ -820,7 +894,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), true)
 		}
 		if len(ev.DomainEvents) > 0 {
-			if m.activeProj == nil || m.activeProj.Thread.ID != threadID || m.activeRevision < m.deltaReloadRev {
+			if m.activeProj == nil || m.activeProj.Thread.ID != threadID || m.activeRevision < m.threadLoadRev {
 				return m.reloadForDeltas(ev, true)
 			}
 			if ev.DurableSequence > 0 {
@@ -881,12 +955,51 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.Message != "" {
 			return m, m.setToast(toastInfo, ev.Message)
 		}
+	case EventConnectionStatus:
+		wasDegraded := m.connectionDegraded()
+		prevState := m.connState
+		m.connState = ev.ConnectionState
+		if ev.ConnectionState == "" {
+			m.connState = ConnectionConnected
+		}
+		m.connMessage = ev.Message
+		switch m.connState {
+		case ConnectionConnected:
+			m.connAttempt = 0
+			m.connRetrying = false
+			m.connMessage = ""
+			if wasDegraded {
+				var recoverCmd tea.Cmd
+				m, recoverCmd = m.recoverAfterReconnect()
+				return m, tea.Batch(recoverCmd, m.setToast(toastSuccess, "Reconnected to xocode server"))
+			}
+			return m, nil
+		case ConnectionReconnecting:
+			if prevState != ConnectionReconnecting {
+				return m, m.setToast(toastInfo, cmp.Or(ev.Message, "Server disconnected, reconnecting"))
+			}
+			return m, nil
+		case ConnectionDisconnected:
+			if prevState != ConnectionDisconnected {
+				return m, m.setToast(toastError, cmp.Or(ev.Message, "Disconnected from xocode server"))
+			}
+			return m, nil
+		case ConnectionIncompatible:
+			m.connRetrying = false
+			return m, m.setToast(toastError, cmp.Or(ev.Message, "Incompatible xocode server protocol"))
+		}
 	case EventResync:
 		m.lastEventSeq = ev.DurableSequence
 		cmds := []tea.Cmd{m.loadSnapshotCmd()}
 		if m.activeThreadID != "" {
-			m.deltaReloadRev = m.nextRevision()
-			cmds = append(cmds, m.loadThreadRevisionCmd(m.activeThreadID, m.deltaReloadRev))
+			var loadCmd tea.Cmd
+			m, loadCmd = m.startThreadLoad(m.activeThreadID)
+			cmds = append(cmds, loadCmd)
+		}
+		if m.diff != nil && m.diff.failure != "" {
+			var diffCmd tea.Cmd
+			m, diffCmd = m.retryDiff()
+			cmds = append(cmds, diffCmd)
 		}
 		if pid := m.activeProjectID(); pid != "" {
 			cmds = append(cmds, m.loadWorkflowsCmd(pid))
@@ -1099,9 +1212,87 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.recalculateLayout()
 	m.markSeen(id)
 	scan := m.syncWorkspaceRoot()
-	return m, tea.Batch(scan, m.loadThreadCmd(id), m.dispatchCmd("", domain.ThreadReadMarkCommand{
+	var loadCmd tea.Cmd
+	m, loadCmd = m.startThreadLoad(id)
+	return m, tea.Batch(scan, loadCmd, m.dispatchCmd("", domain.ThreadReadMarkCommand{
 		BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadReadMark),
 	}))
+}
+
+const (
+	tuiReconnectInitialBackoff = 250 * time.Millisecond
+	tuiReconnectMaxBackoff     = 5 * time.Second
+)
+
+func (m Model) connectionDegraded() bool {
+	return m.connState != "" && m.connState != ConnectionConnected
+}
+
+func (m Model) reconnectDelay() time.Duration {
+	delay := tuiReconnectInitialBackoff
+	for range m.connAttempt {
+		delay *= 2
+		if delay >= tuiReconnectMaxBackoff {
+			return tuiReconnectMaxBackoff
+		}
+	}
+	return delay
+}
+
+func (m Model) scheduleReconnect() (Model, tea.Cmd) {
+	if m.connState == ConnectionIncompatible {
+		return m, nil
+	}
+	delay := m.reconnectDelay()
+	m.connAttempt++
+	m.connRetryID++
+	m.connRetrying = true
+	return m, m.after(delay, reconnectTickMsg{id: m.connRetryID})
+}
+
+func (m Model) reconnectNow() (Model, tea.Cmd) {
+	if m.backend == nil {
+		return m, nil
+	}
+	m.sub.close()
+	m.connAttempt = 0
+	m.connRetryID++
+	m.connRetrying = false
+	m.connState = ConnectionReconnecting
+	m.connMessage = "Reconnecting to xocode server"
+	return m, tea.Batch(m.subscribeCmd(true), m.setToast(toastInfo, "Reconnecting to xocode server…"))
+}
+
+func (m Model) recoverAfterReconnect() (Model, tea.Cmd) {
+	var cmds []tea.Cmd
+	if m.activeThreadID != "" && m.threadLoadErr != "" {
+		var loadCmd tea.Cmd
+		m, loadCmd = m.startThreadLoad(m.activeThreadID)
+		cmds = append(cmds, loadCmd)
+	}
+	if m.diff != nil && m.diff.failure != "" {
+		var diffCmd tea.Cmd
+		m, diffCmd = m.retryDiff()
+		cmds = append(cmds, diffCmd)
+	}
+	return m, tea.Batch(cmds...)
+}
+
+func (m Model) startThreadLoad(id domain.ThreadID) (Model, tea.Cmd) {
+	revision := m.nextRevision()
+	if m.activeProj == nil || m.activeProj.Thread.ID != id {
+		m.threadLoading = true
+		m.threadLoadErr = ""
+	}
+	m.threadLoadRev = revision
+	return m, m.loadThreadRevisionCmd(id, revision)
+}
+
+func (m Model) retryActiveThread() (Model, tea.Cmd) {
+	if m.activeThreadID == "" {
+		return m, nil
+	}
+	return m.startThreadLoad(m.activeThreadID)
 }
 
 func (m *Model) syncWorkspaceRoot() tea.Cmd {

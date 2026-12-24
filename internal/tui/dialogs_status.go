@@ -34,7 +34,7 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 
 func statusBody(m Model, width int) []string {
 	return renderStatusSections(m, width, []statusSection{
-		m.threadStatus(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
+		m.connectionStatusSection(), m.threadStatus(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
 	})
 }
 
@@ -63,6 +63,17 @@ func renderStatusSections(m Model, width int, sections []statusSection) []string
 		lines = append(append(lines, heading.Render(section.title)), rows...)
 	}
 	return lines
+}
+
+func (m Model) connectionStatusSection() statusSection {
+	if !m.connectionDegraded() {
+		return statusSection{}
+	}
+	state := string(m.connState)
+	return statusSection{title: "Connection", rows: []statusRow{
+		{"Status", state},
+		{"Detail", m.connMessage},
+	}}
 }
 
 func (m Model) threadStatus() statusSection {

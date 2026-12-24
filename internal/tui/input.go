@@ -139,6 +139,9 @@ func (m Model) statusParts(width int) (string, string) {
 func (m Model) statusLeft(room int) string {
 	palette := m.palette
 	muted := ui.Fg(palette.Muted)
+	if badge := m.connectionBadge(); badge != "" {
+		return ui.Truncate(badge, room)
+	}
 	switch {
 	case m.prompt == nil && m.activeRunInProgress():
 		hint := m.stopHint()
@@ -152,6 +155,20 @@ func (m Model) statusLeft(room int) string {
 		return muted.Render(m.draftLocation(room))
 	default:
 		return muted.Render(truncateStart(m.location(), room))
+	}
+}
+
+func (m Model) connectionBadge() string {
+	palette := m.palette
+	switch m.connState {
+	case ConnectionReconnecting:
+		return ui.Fg(palette.Warning).Render(ui.SpinnerFrame(m.scanFrame/2)+" Reconnecting…") + "  " + keyHint(palette, "/reconnect", "retry")
+	case ConnectionDisconnected:
+		return ui.Fg(palette.Error).Render("• Disconnected") + "  " + keyHint(palette, "/reconnect", "retry")
+	case ConnectionIncompatible:
+		return ui.Fg(palette.Error).Render("× Incompatible server protocol") + "  " + ui.Fg(palette.Muted).Render("restart matching server")
+	default:
+		return ""
 	}
 }
 
@@ -261,7 +278,16 @@ func (m Model) animating() bool {
 		_, ok := d.(listDialog)
 		return ok
 	})
-	return m.activeRunInProgress() || listing && slices.ContainsFunc(m.threads, isWorkingThread)
+	loadingModal := slices.ContainsFunc(m.dialogs, func(d dialog.Dialog[intent]) bool {
+		_, ok := d.(*loadingDialog)
+		return ok
+	})
+	loadingThread := m.threadLoading || (m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr == "")
+	loadingDiff := m.diff != nil && !m.diff.loaded
+	reconnecting := m.connState == ConnectionReconnecting
+	return m.activeRunInProgress() ||
+		(listing && slices.ContainsFunc(m.threads, isWorkingThread)) ||
+		loadingModal || loadingThread || loadingDiff || reconnecting
 }
 
 func (m Model) syncScanner() (Model, tea.Cmd) {

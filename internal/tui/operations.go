@@ -31,7 +31,7 @@ type operationResult struct {
 }
 
 func operation[T any](m Model, title string, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
-	panel := loadingDialog{submitting: failure != nil, Text: dialog.NewText[intent](m.palette, title, dialog.Large, func(int) []string { return []string{"Working…"} })}
+	panel := loadingDialog{submitting: failure != nil, Text: dialog.NewText[intent](m.palette, title, dialog.Large, func(int) []string { return []string{ui.SpinnerSlot + " Working…"} })}
 	return m.pushDialog(&panel), m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		result, err := run(ctx, b)
 		return operationResult{&panel, func(m Model) (Model, tea.Cmd) {

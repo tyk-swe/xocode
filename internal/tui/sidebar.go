@@ -109,14 +109,25 @@ func (m Model) sidebarView() string {
 
 func (m Model) sidebarBody(width int) []string {
 	heading := ui.Fg(m.palette.Text).Bold(true)
-	title := "Loading thread…"
+	title := ui.SpinnerFrame(m.scanFrame/2) + " Loading thread…"
+	hasShellTitle := false
 	if m.activeProj != nil {
 		title = m.activeProj.Thread.Title
 	} else if shell, ok := m.findThread(m.activeThreadID); ok {
 		title = shell.Title
+		hasShellTitle = true
+	} else if m.threadLoadErr != "" {
+		title = "Failed to load thread"
 	}
 	lines := styledLines(heading, wrapPlain(title, width))
 	if m.activeProj == nil {
+		if m.threadLoadErr != "" {
+			lines = append(lines, "")
+			lines = append(lines, styledLines(ui.Fg(m.palette.Error), wrapPlain(m.threadLoadErr, width))...)
+			lines = append(lines, "", keyHint(m.palette, "r", "retry"))
+		} else if hasShellTitle {
+			lines = append(lines, "", ui.Fg(m.palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2))+" "+ui.Fg(m.palette.Muted).Render("Loading thread…"))
+		}
 		return lines
 	}
 	for _, section := range []sidebarSection{
@@ -232,10 +243,29 @@ func (m Model) sidebarFooter(width int) []string {
 	if hasBranch {
 		rendered += muted.Render(":") + text.Render(branchPart)
 	}
-	version := ui.Fg(m.palette.Success).Render("• ") + text.Bold(true).Render("xocode")
+	indicator, statusSuffix := m.connectionIndicator()
+	version := indicator + text.Bold(true).Render("xocode")
+	if statusSuffix != "" {
+		version += " " + statusSuffix
+	} else if suffix := strings.TrimRight(" "+m.version, " "); suffix != "" {
+		version += muted.Render(suffix)
+	}
 	return []string{
 		rendered,
-		version + muted.Render(strings.TrimRight(" "+m.version, " ")),
+		ui.Truncate(version, width),
+	}
+}
+
+func (m Model) connectionIndicator() (string, string) {
+	switch m.connState {
+	case ConnectionReconnecting:
+		return ui.Fg(m.palette.Warning).Render(ui.SpinnerFrame(m.scanFrame/2) + " "), ui.Fg(m.palette.Warning).Render("reconnecting")
+	case ConnectionDisconnected:
+		return ui.Fg(m.palette.Error).Render("• "), ui.Fg(m.palette.Error).Render("disconnected")
+	case ConnectionIncompatible:
+		return ui.Fg(m.palette.Error).Render("× "), ui.Fg(m.palette.Error).Render("incompatible")
+	default:
+		return ui.Fg(m.palette.Success).Render("• "), ""
 	}
 }
 

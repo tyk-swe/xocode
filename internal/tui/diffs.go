@@ -207,6 +207,18 @@ func (m Model) withDiffView(view diffview.View) Model {
 	return m
 }
 
+func (m Model) retryDiff() (Model, tea.Cmd) {
+	if m.diff == nil || m.activeThreadID == "" {
+		return m, nil
+	}
+	next := *m.diff
+	next.loaded = false
+	next.failure = ""
+	next.requestID = m.nextRevision()
+	m.diff = &next
+	return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
+}
+
 func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.diff.searching {
 		return m.handleDiffSearchKey(msg)
@@ -248,6 +260,8 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openDiffSources()
 	case "o":
 		return m.openDiffFile()
+	case "R":
+		return m.retryDiff()
 	case "r":
 		if cp, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
 			return m.revertTurn(checkpointOrdinal(cp))
@@ -433,9 +447,10 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	var note string
 	switch {
 	case !screen.loaded:
-		note = muted.Render("Loading diff…")
+		note = ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)) + " " + muted.Render("Loading diff…")
 	case screen.failure != "":
-		note = ui.Fg(palette.Error).Width(inner).Render(ui.Sanitize(screen.failure))
+		note = ui.Fg(palette.Error).Width(inner).Render(ui.SanitizeText(screen.failure)) +
+			"\n\n" + keyHint(palette, "R", "retry")
 	case files == 0:
 		note = muted.Render("No changes")
 	}
@@ -479,6 +494,9 @@ func (m Model) diffSearchBar(width int) string {
 
 func (m Model) diffHints(width int) string {
 	hints := [][2]string{{"esc", "back"}, {"/", "search"}, {"o", "open"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
+	if m.diff.failure != "" {
+		hints = append([][2]string{{"R", "retry"}}, hints...)
+	}
 	if m.diff.source.public {
 		hints = append([][2]string{{"P", "publish review"}}, hints...)
 	}

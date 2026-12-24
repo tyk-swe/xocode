@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -19,13 +20,25 @@ import (
 type EventType string
 
 const (
-	EventThreadUpdated   EventType = "thread.updated"
-	EventThreadDeleted   EventType = "thread.deleted"
-	EventShellUpdated    EventType = "shell.updated"
-	EventWorkflowUpdated EventType = "workflow.updated"
-	EventNotice          EventType = "notice"
-	EventResync          EventType = "resync"
+	EventThreadUpdated    EventType = "thread.updated"
+	EventThreadDeleted    EventType = "thread.deleted"
+	EventShellUpdated     EventType = "shell.updated"
+	EventWorkflowUpdated  EventType = "workflow.updated"
+	EventNotice           EventType = "notice"
+	EventResync           EventType = "resync"
+	EventConnectionStatus EventType = "connection.status"
 )
+
+type ConnectionState string
+
+const (
+	ConnectionConnected    ConnectionState = "connected"
+	ConnectionReconnecting ConnectionState = "reconnecting"
+	ConnectionDisconnected ConnectionState = "disconnected"
+	ConnectionIncompatible ConnectionState = "incompatible"
+)
+
+var ErrIncompatibleProtocol = errors.New("incompatible xocode server protocol")
 
 type WorkflowOverview struct {
 	Run   domain.WorkflowRun
@@ -52,6 +65,7 @@ type WorkflowDefinition struct {
 type Event struct {
 	Metadata        *domain.AppThread `json:",omitempty"`
 	Type            EventType
+	ConnectionState ConnectionState `json:",omitempty"`
 	DurableSequence int64
 	ThreadID        domain.ThreadID
 	Projection      *domain.ThreadProjection `json:",omitempty"`

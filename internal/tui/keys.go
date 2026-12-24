@@ -66,6 +66,9 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if id, ok := m.binding(keymap.Global, key); ok {
 		return m.run(id, SlashCommand{})
 	}
+	if key == "r" && m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr != "" && m.composer.Empty() {
+		return m.retryActiveThread()
+	}
 	return m.handleEditorKey(msg)
 }
 

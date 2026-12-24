@@ -919,3 +919,61 @@ func BenchmarkStreamToolOutputSubscribers(b *testing.B) {
 	b.ReportMetric(float64(totalBytes.Load())/float64(b.N), "ndjson-B/op")
 	b.ReportMetric(float64(totalFrames.Load())/float64(b.N), "frames/op")
 }
+
+func TestSubscribeAutoRelaunchesStoppedLocalServer(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	home := t.TempDir()
+
+	c, err := client.Ensure(ctx, home)
+	check.NoError(t, err, "initial ensure")
+	defer c.Close()
+	defer func() {
+		if live, err := client.Dial(context.Background(), home); err == nil {
+			_ = live.Stop(context.Background())
+			live.Close()
+		}
+	}()
+
+	initialPID := c.PID()
+	events, unsub, err := c.Subscribe(ctx)
+	check.NoError(t, err, "subscribe")
+	defer unsub()
+
+	select {
+	case ev := <-events:
+		if ev.Type != tui.EventResync {
+			t.Fatalf("expected initial resync, got %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	check.NoError(t, c.Stop(ctx), "stop server")
+
+	var sawReconnecting, sawConnected, sawResync bool
+	for !(sawReconnecting && sawConnected && sawResync) {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				t.Fatal("event stream closed unexpectedly")
+			}
+			switch ev.Type {
+			case tui.EventConnectionStatus:
+				if ev.ConnectionState == tui.ConnectionReconnecting {
+					sawReconnecting = true
+				}
+				if ev.ConnectionState == tui.ConnectionConnected {
+					sawConnected = true
+				}
+			case tui.EventResync:
+				sawResync = true
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for auto-relaunch recovery (reconnecting=%v connected=%v resync=%v)", sawReconnecting, sawConnected, sawResync)
+		}
+	}
+	if c.PID() == 0 || c.PID() == initialPID {
+		t.Fatalf("expected new server PID after auto-relaunch, initial=%d current=%d", initialPID, c.PID())
+	}
+}

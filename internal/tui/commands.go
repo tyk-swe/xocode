@@ -44,6 +44,9 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.QueueResume:
 		return slices.ContainsFunc(m.queuedRuns(), func(run queuedRun) bool { return run.held })
 	case keymap.RunRetry:
+		if m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr != "" {
+			return true
+		}
 		if m.activeProj == nil {
 			return false
 		}
@@ -307,7 +310,15 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))
 	case keymap.StateRefresh:
 		m.discoveringModels = true
-		return m, tea.Batch(m.loadSnapshotCmd(), m.loadProvidersCmd(), m.loadFavoritesCmd(), m.discoverModelsCmd())
+		cmds := []tea.Cmd{m.loadSnapshotCmd(), m.loadProvidersCmd(), m.loadFavoritesCmd(), m.discoverModelsCmd()}
+		if m.connectionDegraded() && m.connState != ConnectionIncompatible {
+			var reconnectCmd tea.Cmd
+			m, reconnectCmd = m.reconnectNow()
+			cmds = append(cmds, reconnectCmd)
+		}
+		return m, tea.Batch(cmds...)
+	case keymap.Reconnect:
+		return m.reconnectNow()
 	case keymap.ThreadRename:
 		if m.activeThreadID == "" || m.activeProj == nil {
 			return m, m.setToast(toastError, "No active thread to rename")
@@ -454,6 +465,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.RunRetry:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread")
+		}
+		if m.activeProj == nil && m.threadLoadErr != "" {
+			return m.retryActiveThread()
 		}
 		return m, m.dispatchCmd("Retrying the workspace preparation", domain.PreparedRunRetryCommand{
 			BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdPreparedRunRetry),
