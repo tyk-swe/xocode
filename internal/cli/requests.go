@@ -3,6 +3,7 @@ package cli
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 const requestPollInterval = 250 * time.Millisecond
@@ -68,19 +70,57 @@ func (s *rootState) watchActivity(
 			defer unsubscribe()
 		}
 		announced := map[domain.RuntimeRequestID]bool{}
+		isProgressThread := func(threadID domain.ThreadID, lineage domain.ThreadLineage) bool {
+			if threadID == progressThread {
+				return true
+			}
+			parent, rel := lineage.ParentThreadID, lineage.RelationshipToParent
+			return parent != nil && *parent == progressThread && rel != nil && *rel == domain.ThreadRelationshipSubagent
+		}
+		emitItemProgress := func(item domain.TurnItem) {
+			if line, ok := formatProgressLine(item, seenProgress); ok {
+				fmt.Fprintln(out, printable(line))
+			}
+		}
 		emitProjectionProgress := func(proj domain.ThreadProjection) {
-			if !showProgress || progressThread == "" {
+			if !showProgress || progressThread == "" || !isProgressThread(proj.Thread.ID, proj.Thread.Lineage) {
 				return
 			}
-			if proj.Thread.ID != progressThread {
-				parent, rel := proj.Thread.Lineage.ParentThreadID, proj.Thread.Lineage.RelationshipToParent
-				if parent == nil || *parent != progressThread || rel == nil || *rel != domain.ThreadRelationshipSubagent {
-					return
-				}
-			}
 			for _, item := range proj.TurnItems {
-				if line, ok := formatProgressLine(item, seenProgress); ok {
-					fmt.Fprintln(out, printable(line))
+				emitItemProgress(item)
+			}
+		}
+		emitDomainEventProgress := func(ev client.Event) {
+			if !showProgress || progressThread == "" || len(ev.DomainEvents) == 0 {
+				return
+			}
+			var lineage domain.ThreadLineage
+			threadID := ev.ThreadID
+			if ev.Shell != nil {
+				if threadID == "" {
+					threadID = ev.Shell.ID
+				}
+				lineage = ev.Shell.Lineage
+			}
+			if !isProgressThread(threadID, lineage) {
+				return
+			}
+			for _, de := range ev.DomainEvents {
+				if de.Type != domain.EventTurnItemUpdated {
+					continue
+				}
+				var payload orchestrator.TurnItemUpdatedPayload
+				if err := json.Unmarshal(de.Payload, &payload); err != nil {
+					continue
+				}
+				if payload.Item.ID == "" {
+					var direct domain.TurnItem
+					if err := json.Unmarshal(de.Payload, &direct); err == nil && direct.ID != "" {
+						payload.Item = direct
+					}
+				}
+				if payload.Item.ID != "" {
+					emitItemProgress(payload.Item)
 				}
 			}
 		}
@@ -113,6 +153,8 @@ func (s *rootState) watchActivity(
 				}
 				if ev.Projection != nil {
 					emitProjectionProgress(*ev.Projection)
+				} else if len(ev.DomainEvents) > 0 {
+					emitDomainEventProgress(ev)
 				}
 			case <-ticker.C:
 				pollOnce()

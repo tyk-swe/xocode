@@ -5636,3 +5636,162 @@ func TestReusedCanvasMatchesFreshCanvasAcrossTransitions(t *testing.T) {
 	degenerate.width, degenerate.height = -5, -3
 	assertMatchesFresh("degenerate-negative", degenerate)
 }
+
+func TestHandleBackendEventIncrementalDeltasAndFallbacks(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	now := time.Now().UTC()
+	msgID := domain.NewMessageID()
+	itemID := domain.NewTurnItemID()
+	msgEv, err := domain.NewDomainEvent(domain.EventMessageUpdated, "thr_1", orchestrator.MessageUpdatedPayload{
+		Message: domain.ConversationMessage{
+			ID:        msgID,
+			ThreadID:  "thr_1",
+			Role:      domain.MessageRoleAssistant,
+			Text:      "hello",
+			UpdatedAt: now,
+		},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemEv, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, "thr_1", orchestrator.TurnItemUpdatedPayload{
+		Item: domain.TurnItem{
+			ID:        itemID,
+			Type:      domain.TurnItemAssistantMessage,
+			ThreadID:  "thr_1",
+			Text:      "hello",
+			Status:    domain.TurnItemStatusRunning,
+			UpdatedAt: now,
+		},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseSeq := m.lastEventSeq
+	shell1 := domain.BuildThreadShell(*m.activeProj)
+	shell1.UpdatedAt = now
+	shell1.LatestVisibleMessage = &domain.LatestVisibleMessageSummary{ID: msgID, Role: domain.MessageRoleAssistant, Text: "hello", UpdatedAt: now}
+
+	next, cmd := m.handleBackendEvent(Event{
+		Type:            EventThreadUpdated,
+		DurableSequence: baseSeq + 2,
+		ThreadID:        "thr_1",
+		Shell:           &shell1,
+		DomainEvents:    []domain.DomainEvent{msgEv, itemEv},
+	})
+	m = next
+	if hasThreadLoadedCmd(cmd) {
+		t.Fatal("expected continuous delta batch to apply in-place without loadThreadCmd")
+	}
+	if m.activeProj == nil || m.activeProj.Messages[len(m.activeProj.Messages)-1].Text != "hello" {
+		t.Fatalf("expected activeProj message updated incrementally, got %+v", m.activeProj.Messages)
+	}
+
+	deltaEv, err := domain.NewDomainEvent(domain.EventMessageUpdated, "thr_1", orchestrator.MessageUpdatedPayload{
+		Message: domain.ConversationMessage{
+			ID:        msgID,
+			ThreadID:  "thr_1",
+			Role:      domain.MessageRoleAssistant,
+			Text:      " world",
+			UpdatedAt: now.Add(time.Second),
+		},
+		AppendDelta: true,
+	}, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, cmd = m.handleBackendEvent(Event{
+		Type:            EventThreadUpdated,
+		DurableSequence: baseSeq + 3,
+		ThreadID:        "thr_1",
+		Shell:           &shell1,
+		DomainEvents:    []domain.DomainEvent{deltaEv},
+	})
+	m = next
+	if hasThreadLoadedCmd(cmd) {
+		t.Fatal("expected contiguous append delta to apply without loadThreadCmd")
+	}
+	if got := m.activeProj.Messages[len(m.activeProj.Messages)-1].Text; got != "hello world" {
+		t.Fatalf("want %q after append delta, got %q", "hello world", got)
+	}
+
+	bgShell := domain.BuildThreadShell(*fb.threads["thr_2"])
+	bgShell.Title = "Updated background title"
+	bgShell.UpdatedAt = now.Add(2 * time.Second)
+	next, cmd = m.handleBackendEvent(Event{
+		Type:            EventThreadUpdated,
+		DurableSequence: baseSeq + 4,
+		ThreadID:        "thr_2",
+		Shell:           &bgShell,
+		DomainEvents:    []domain.DomainEvent{deltaEv},
+	})
+	m = next
+	if cmd != nil {
+		t.Fatal("expected background shell update to return nil cmd")
+	}
+	foundBg, ok := m.findThread("thr_2")
+	if !ok || foundBg.Title != "Updated background title" || !m.unread["thr_2"] {
+		t.Fatalf("expected background shell updated and marked unread, got %+v unread=%v", foundBg, m.unread["thr_2"])
+	}
+
+	next, cmd = m.handleBackendEvent(Event{
+		Type:            EventThreadUpdated,
+		DurableSequence: baseSeq + 7,
+		ThreadID:        "thr_1",
+		Shell:           &shell1,
+		DomainEvents:    []domain.DomainEvent{deltaEv},
+	})
+	m = next
+	if !hasThreadLoadedCmd(cmd) {
+		t.Fatal("expected sequence gap to trigger loadThreadCmd fallback")
+	}
+
+	fb.threads["thr_1"].Messages = []domain.ConversationMessage{{
+		ID: msgID, ThreadID: "thr_1", Role: domain.MessageRoleAssistant, Text: "hello recovered world",
+	}}
+	afterGap, follow := m.handleBackendEvent(Event{
+		Type: EventThreadUpdated, DurableSequence: baseSeq + 8, ThreadID: "thr_1", Shell: &shell1,
+		DomainEvents: []domain.DomainEvent{deltaEv},
+	})
+	afterGap = runCmd(t, afterGap, cmd)
+	afterGap = runCmd(t, afterGap, follow)
+	messages := afterGap.ActiveProjection().Messages
+	if got := messages[len(messages)-1].Text; got != "hello recovered world" {
+		t.Fatalf("delta arriving during reload lost the missing text: %q", got)
+	}
+
+	badEv := domain.DomainEvent{ID: domain.NewEventID(), Type: domain.EventType("unknown.event"), ThreadID: "thr_1", Payload: []byte(`{}`), OccurredAt: now}
+	_, cmd = afterGap.handleBackendEvent(Event{
+		Type:            EventThreadUpdated,
+		DurableSequence: baseSeq + 9,
+		ThreadID:        "thr_1",
+		Shell:           &shell1,
+		DomainEvents:    []domain.DomainEvent{badEv},
+	})
+	if !hasThreadLoadedCmd(cmd) {
+		t.Fatal("expected ApplyEvent error to trigger loadThreadCmd fallback")
+	}
+}
+
+func hasThreadLoadedCmd(cmd tea.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	msg := cmd()
+	switch v := msg.(type) {
+	case threadLoadedMsg:
+		return true
+	case tea.BatchMsg:
+		for _, sub := range v {
+			if hasThreadLoadedCmd(sub) {
+				return true
+			}
+		}
+	}
+	return false
+}

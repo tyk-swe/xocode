@@ -242,6 +242,9 @@ func (e *Engine) SubscribeAll() *Subscription                      { return e.si
 func (e *Engine) SubscribeProjections() *Subscription {
 	return e.sink.subscribe("", committedProjections)
 }
+func (e *Engine) SubscribeDeltas() *Subscription {
+	return e.sink.subscribe("", committedDeltas)
+}
 
 func (e *Engine) ProjectVersion() int64 { return e.sink.ProjectVersion() }
 

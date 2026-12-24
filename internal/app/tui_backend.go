@@ -230,7 +230,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 		ctx = context.Background()
 	}
 	subCtx, cancel := context.WithCancel(ctx)
-	orchSub := b.app.engine.SubscribeProjections()
+	orchSub := b.app.engine.SubscribeDeltas()
 	wfSub := b.workflowSub
 	if wfSub == nil {
 		wfSub = b.app.SubscribeWorkflowsTracked(64)
@@ -332,6 +332,26 @@ func (b *TUIBackend) convertLiveEvent(live orchestrator.LiveEvent) tui.Event {
 		DurableSequence: live.Event.Sequence,
 		Type:            tui.EventThreadUpdated,
 		ThreadID:        live.ThreadID,
+	}
+	if len(live.Events) > 0 {
+		domainEvents := make([]domain.DomainEvent, len(live.Events))
+		for i, se := range live.Events {
+			domainEvents[i] = se.Event
+		}
+		ev.DomainEvents = domainEvents
+	}
+	if live.Shell != nil {
+		if live.SingleEvent && live.Event.Event.Type == domain.EventThreadMetadataUpdated {
+			var update orchestrator.ThreadMetadataUpdatedPayload
+			if json.Unmarshal(live.Event.Event.Payload, &update) == nil && update.Title != nil && len(update.StaleCheckpointIDs) == 0 {
+				shell := *live.Shell
+				shell.LatestVisibleMessage = nil
+				ev.Shell = &shell
+				return ev
+			}
+		}
+		ev.Shell = live.Shell
+		return ev
 	}
 	if live.Projection != nil {
 		shell := domain.BuildThreadShell(*live.Projection)

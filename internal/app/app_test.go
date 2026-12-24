@@ -373,12 +373,10 @@ func TestTUIBackendSmokeAndLiveEvents(t *testing.T) {
 			if !ok {
 				t.Fatalf("event channel closed unexpectedly")
 			}
-			if ev.Type == tui.EventThreadUpdated && ev.ThreadID == createdProj.Thread.ID && ev.Projection != nil {
+			if ev.Type == tui.EventThreadUpdated && ev.ThreadID == createdProj.Thread.ID && ev.Shell != nil {
 				gotUpdate = true
-				for _, r := range ev.Projection.Runs {
-					if r.ID == createdProj.Runs[0].ID && r.Status == domain.RunStatusCompleted {
-						goto doneWaiting
-					}
+				if ev.Shell.Status == domain.ShellStatusCompleted {
+					goto doneWaiting
 				}
 			}
 		case <-deadline:

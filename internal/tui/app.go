@@ -21,6 +21,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
@@ -121,6 +122,8 @@ type Model struct {
 	activeThreadID  domain.ThreadID
 	activeProj      *domain.ThreadProjection
 	activeRevision  uint64
+	lastEventSeq    int64
+	deltaReloadRev  uint64
 	workflows       []WorkflowOverview
 	workflowDefs    workflowDefinitions
 	git             gitState
@@ -528,6 +531,9 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	}
 	m.unread = m.unreadAfterSnapshot(slices.Concat(msg.snapshot.Threads, msg.snapshot.ArchivedThreads))
 	m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
+	if msg.snapshot.SnapshotSequence > m.lastEventSeq {
+		m.lastEventSeq = msg.snapshot.SnapshotSequence
+	}
 	m.search.invalidated = m.search.input.Query != ""
 	var cmds []tea.Cmd
 	if m.activeThreadID != "" {
@@ -559,6 +565,10 @@ func (m Model) stashAndSetComposer(text string) Model {
 func (m Model) nextRevision() uint64 { return m.revisions.Add(1) }
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint64) (Model, tea.Cmd) {
+	return m.applyThreadProjectionWithShell(proj, nil, revision)
+}
+
+func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shell *domain.ThreadShell, revision uint64) (Model, tea.Cmd) {
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	if !threadChanged && revision < m.activeRevision {
 		return m, nil
@@ -577,7 +587,11 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint
 	}
 	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
 
-	m.upsertThread(domain.BuildThreadShell(proj), false)
+	if shell != nil && (shell.LatestVisibleMessage != nil || len(proj.Messages) == 0) {
+		m.upsertThread(*shell, false)
+	} else {
+		m.upsertThread(domain.BuildThreadShell(proj), false)
+	}
 	if !proj.Thread.ExplicitUnread {
 		m.markSeen(proj.Thread.ID)
 	}
@@ -616,34 +630,116 @@ func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint
 	return m, tea.Batch(cmds...)
 }
 
+func (m Model) reloadForDeltas() (Model, tea.Cmd) {
+	m.deltaReloadRev = m.nextRevision()
+	return m, m.loadThreadRevisionCmd(m.activeThreadID, m.deltaReloadRev)
+}
+
 func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 	switch ev.Type {
 	case EventThreadUpdated:
-		if ev.Metadata != nil && m.activeProj != nil && ev.Metadata.ID == m.activeThreadID {
+		threadID := ev.ThreadID
+		if threadID == "" && ev.Projection != nil {
+			threadID = ev.Projection.Thread.ID
+		}
+		if threadID == "" && ev.Shell != nil {
+			threadID = ev.Shell.ID
+		}
+		if threadID == "" && ev.Metadata != nil {
+			threadID = ev.Metadata.ID
+		}
+		if threadID != m.activeThreadID || m.activeThreadID == "" {
+			if ev.DurableSequence > m.lastEventSeq {
+				m.lastEventSeq = ev.DurableSequence
+			}
+			if ev.Shell != nil {
+				m.upsertThread(*ev.Shell, true)
+				return m, nil
+			}
+			if ev.Projection != nil {
+				m.upsertThread(domain.BuildThreadShell(*ev.Projection), true)
+			}
+			return m, nil
+		}
+		if ev.Projection != nil {
+			if ev.DurableSequence > m.lastEventSeq {
+				m.lastEventSeq = ev.DurableSequence
+			}
+			return m.applyThreadProjectionWithShell(*ev.Projection, ev.Shell, m.nextRevision())
+		}
+		if ev.Metadata != nil && m.activeProj != nil && ev.Metadata.ID == m.activeThreadID && len(ev.DomainEvents) == 0 {
+			if ev.DurableSequence > m.lastEventSeq {
+				m.lastEventSeq = ev.DurableSequence
+			}
 			current := *m.activeProj
 			current.Thread = *ev.Metadata
 			current.UpdatedAt = ev.Metadata.UpdatedAt
-			return m.applyThreadProjection(current, m.nextRevision())
+			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision())
 		}
-		if ev.Projection != nil {
-			if ev.Projection.Thread.ID == m.activeThreadID {
-				return m.applyThreadProjection(*ev.Projection, m.nextRevision())
+		if len(ev.DomainEvents) > 0 {
+			if m.activeProj == nil || m.activeProj.Thread.ID != threadID || m.activeRevision < m.deltaReloadRev {
+				if ev.DurableSequence > m.lastEventSeq {
+					m.lastEventSeq = ev.DurableSequence
+				}
+				if ev.Shell != nil {
+					m.upsertThread(*ev.Shell, true)
+				}
+				return m.reloadForDeltas()
 			}
-			m.upsertThread(domain.BuildThreadShell(*ev.Projection), true)
-			return m, nil
+			if ev.DurableSequence > 0 {
+				if m.lastEventSeq > 0 && ev.DurableSequence <= m.lastEventSeq {
+					if ev.Shell != nil {
+						m.upsertThread(*ev.Shell, false)
+					}
+					return m, nil
+				}
+				firstSeq := ev.DurableSequence - int64(len(ev.DomainEvents)) + 1
+				if m.lastEventSeq > 0 && firstSeq != m.lastEventSeq+1 {
+					m.lastEventSeq = ev.DurableSequence
+					if ev.Shell != nil {
+						m.upsertThread(*ev.Shell, false)
+					}
+					return m.reloadForDeltas()
+				}
+			}
+			current := *m.activeProj
+			for _, de := range ev.DomainEvents {
+				if err := orchestrator.ApplyEvent(&current, de); err != nil {
+					if ev.DurableSequence > m.lastEventSeq {
+						m.lastEventSeq = ev.DurableSequence
+					}
+					if ev.Shell != nil {
+						m.upsertThread(*ev.Shell, false)
+					}
+					return m.reloadForDeltas()
+				}
+			}
+			if ev.DurableSequence > m.lastEventSeq {
+				m.lastEventSeq = ev.DurableSequence
+			}
+			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision())
+		}
+		if ev.DurableSequence > m.lastEventSeq {
+			m.lastEventSeq = ev.DurableSequence
 		}
 		if ev.Shell != nil {
 			m.upsertThread(*ev.Shell, true)
 		}
-		if ev.ThreadID != "" && ev.ThreadID == m.activeThreadID {
-			return m, m.loadThreadCmd(ev.ThreadID)
+		if threadID != "" {
+			return m.reloadForDeltas()
 		}
 	case EventThreadDeleted:
+		if ev.DurableSequence > m.lastEventSeq {
+			m.lastEventSeq = ev.DurableSequence
+		}
 		m.removeThread(ev.ThreadID)
 		if m.activeThreadID == ev.ThreadID {
 			return m, m.enterDraftMode()
 		}
 	case EventShellUpdated:
+		if ev.DurableSequence > m.lastEventSeq {
+			m.lastEventSeq = ev.DurableSequence
+		}
 		if ev.Shell != nil {
 			m.upsertThread(*ev.Shell, true)
 			return m, nil
@@ -665,9 +761,11 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			return m, m.setToast(toastInfo, ev.Message)
 		}
 	case EventResync:
+		m.lastEventSeq = ev.DurableSequence
 		cmds := []tea.Cmd{m.loadSnapshotCmd()}
 		if m.activeThreadID != "" {
-			cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+			m.deltaReloadRev = m.nextRevision()
+			cmds = append(cmds, m.loadThreadRevisionCmd(m.activeThreadID, m.deltaReloadRev))
 		}
 		if pid := m.activeProjectID(); pid != "" {
 			cmds = append(cmds, m.loadWorkflowsCmd(pid))

@@ -1,22 +1,29 @@
 package server_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/rpc"
@@ -128,8 +135,15 @@ func TestClientsResyncAfterServerRestartWithoutReplayingTheTurn(t *testing.T) {
 	})
 	check.NoError(t, err, "create thread")
 	writer.Close()
+	proj := created
 	waitEvent(func(event tui.Event) bool {
-		return event.ThreadID == created.Thread.ID && event.Projection != nil && len(event.Projection.ProviderTurns) > 0 && event.Projection.ProviderTurns[0].Status == domain.ProviderTurnRunning
+		if event.ThreadID != created.Thread.ID {
+			return false
+		}
+		for _, de := range event.DomainEvents {
+			check.NoError(t, orchestrator.ApplyEvent(&proj, de), "apply live event")
+		}
+		return len(proj.ProviderTurns) > 0 && proj.ProviderTurns[0].Status == domain.ProviderTurnRunning
 	})
 	check.NoError(t, observer.Stop(ctx), "stop")
 	if _, err := client.Dial(ctx, home); !errors.Is(err, client.ErrStopped) {
@@ -224,10 +238,10 @@ steps:
 				}
 				return
 			}
-			if run != "" || event.Projection == nil || len(event.Projection.RuntimeRequests) == 0 {
+			if run != "" || event.Shell == nil || event.Shell.PendingRuntimeRequest == nil || event.Shell.WorkflowOrigin == nil {
 				continue
 			}
-			run = event.Projection.Thread.WorkflowOrigin.RunID
+			run = event.Shell.WorkflowOrigin.RunID
 			detach()
 			if err := <-result; !errors.Is(err, context.Canceled) {
 				t.Fatalf("expected detach, got %v", err)
@@ -235,7 +249,7 @@ steps:
 			accept := domain.ApprovalAccept
 			_, err := observer.Submit(ctx, domain.RuntimeRequestRespondCommand{
 				BaseCommand: domain.NewBaseCommand(event.ThreadID, domain.CmdRuntimeRequestRespond),
-				RequestID:   event.Projection.RuntimeRequests[0].ID, Decision: &accept,
+				RequestID:   event.Shell.PendingRuntimeRequest.ID, Decision: &accept,
 			})
 			check.NoError(t, err, "approve in other client")
 		}
@@ -605,4 +619,303 @@ func TestScratchInboxAndHookLifetimesAcrossClients(t *testing.T) {
 			t.Fatalf("scratch workspace lost: %v", err)
 		}
 	}
+}
+
+func TestLiveStreamingOmitsHistoryAndMatchesServerState(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	const sentinel = "PRIOR_TRANSCRIPT_SENTINEL_"
+	adapter := mock.New()
+	adapter.EnqueueScript(mock.TurnScript{
+		TextDeltas: []string{strings.Repeat(sentinel, 64)},
+	})
+	adapter.EnqueueScript(mock.TurnScript{
+		ToolCalls: []mock.ToolCallScript{
+			{
+				Type:         domain.TurnItemFileRead,
+				FileName:     "main.go",
+				OutputChunks: []string{"package main\n", "func main() {}\n"},
+			},
+			{
+				Command:      "go test ./...",
+				OutputChunks: []string{"ok 1\n", "ok 2\n", "ok 3\n"},
+			},
+		},
+		TextDeltas: []string{"Second ", "turn ", "complete."},
+	})
+
+	home := t.TempDir()
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start")
+	defer srv.Close()
+
+	writer, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial writer")
+	defer writer.Close()
+
+	project, _, err := writer.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "ensure project")
+
+	created, err := writer.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Long history thread",
+		InitialMessage: strings.Repeat(sentinel, 64),
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+	})
+	check.NoError(t, err, "create thread")
+	check.NoError(t, writer.WaitThread(ctx, created.Thread.ID), "wait turn 1")
+
+	initialProj, found, err := writer.GetThread(ctx, created.Thread.ID)
+	check.NoError(t, err, "get initial thread")
+	if !found {
+		t.Fatal("initial thread not found")
+	}
+	snap, err := writer.LoadSnapshot(ctx)
+	check.NoError(t, err, "load snapshot")
+
+	openRaw := func() (io.ReadCloser, *bufio.Scanner) {
+		c, err := client.Dial(ctx, home)
+		check.NoError(t, err, "dial subscriber")
+		t.Cleanup(c.Close)
+		body, err := c.Request(ctx, fmt.Sprintf("events?since=%d", snap.SnapshotSequence), nil)
+		check.NoError(t, err, "open events")
+		t.Cleanup(func() { _ = body.Close() })
+		scanner := bufio.NewScanner(body)
+		scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+		return body, scanner
+	}
+
+	_, activeScan := openRaw()
+	_, bgScan := openRaw()
+
+	type subResult struct {
+		proj   domain.ThreadProjection
+		shell  domain.ThreadShell
+		frames int
+		err    error
+	}
+
+	readSub := func(scanner *bufio.Scanner, applyDelta bool) <-chan subResult {
+		resCh := make(chan subResult, 1)
+		go func() {
+			proj := orchestrator.CloneProjection(initialProj)
+			var shell domain.ThreadShell
+			var frames int
+			var sawTurn2Start bool
+			for scanner.Scan() {
+				line := scanner.Bytes()
+				var frame rpc.Frame
+				if err := json.Unmarshal(line, &frame); err != nil {
+					resCh <- subResult{err: fmt.Errorf("unmarshal frame: %w", err)}
+					return
+				}
+				ev := frame.Event
+				if ev.Type != tui.EventThreadUpdated || ev.ThreadID != created.Thread.ID {
+					continue
+				}
+				frames++
+				if ev.Projection != nil {
+					resCh <- subResult{err: fmt.Errorf("live frame %d unexpectedly included Projection", frames)}
+					return
+				}
+				if ev.Shell == nil || len(ev.DomainEvents) == 0 {
+					resCh <- subResult{err: fmt.Errorf("live frame %d missing Shell or DomainEvents: %+v", frames, ev)}
+					return
+				}
+				if strings.Contains(string(line), `"Projection":`) {
+					resCh <- subResult{err: fmt.Errorf("live frame %d serialized Projection field", frames)}
+					return
+				}
+				if strings.Contains(string(line), sentinel) {
+					resCh <- subResult{err: fmt.Errorf("live frame %d re-serialized prior transcript sentinel (%d bytes)", frames, len(line))}
+					return
+				}
+				shell = *ev.Shell
+				if applyDelta {
+					for _, de := range ev.DomainEvents {
+						if err := orchestrator.ApplyEvent(&proj, de); err != nil {
+							resCh <- subResult{err: fmt.Errorf("apply event %s: %w", de.Type, err)}
+							return
+						}
+					}
+				}
+				if shell.Status == domain.ShellStatusRunning || shell.Status == domain.ShellStatusStarting || shell.Status == domain.ShellStatusPreparing {
+					sawTurn2Start = true
+				}
+				if sawTurn2Start && shell.Status == domain.ShellStatusCompleted {
+					resCh <- subResult{proj: proj, shell: shell, frames: frames}
+					return
+				}
+			}
+			if err := scanner.Err(); err != nil {
+				resCh <- subResult{err: err}
+				return
+			}
+			resCh <- subResult{err: fmt.Errorf("stream ended before completion")}
+		}()
+		return resCh
+	}
+
+	activeCh := readSub(activeScan, true)
+	bgCh := readSub(bgScan, false)
+
+	_, err = writer.SendPrompt(ctx, app.MessageInput{
+		ThreadID: created.Thread.ID,
+		Text:     "Run second turn",
+	})
+	check.NoError(t, err, "send second message")
+	check.NoError(t, writer.WaitThread(ctx, created.Thread.ID), "wait turn 2")
+
+	activeRes := <-activeCh
+	check.NoError(t, activeRes.err, "active subscriber")
+	bgRes := <-bgCh
+	check.NoError(t, bgRes.err, "background subscriber")
+
+	if activeRes.frames < 2 || bgRes.frames < 2 {
+		t.Fatalf("expected multiple live frames, got active=%d bg=%d", activeRes.frames, bgRes.frames)
+	}
+
+	serverProj, found, err := writer.GetThread(ctx, created.Thread.ID)
+	check.NoError(t, err, "get final server thread")
+	if !found {
+		t.Fatal("final thread not found")
+	}
+
+	activeRaw, err := json.Marshal(activeRes.proj)
+	check.NoError(t, err, "marshal active proj")
+	serverRaw, err := json.Marshal(serverProj)
+	check.NoError(t, err, "marshal server proj")
+	if string(activeRaw) != string(serverRaw) {
+		t.Fatalf("active incremental projection diverged from server GetThread state")
+	}
+
+	wantShell := domain.BuildThreadShell(serverProj)
+	if !reflect.DeepEqual(bgRes.shell, wantShell) {
+		t.Fatalf("background shell diverged from server shell:\ngot:  %+v\nwant: %+v", bgRes.shell, wantShell)
+	}
+	if !reflect.DeepEqual(activeRes.shell, bgRes.shell) {
+		t.Fatalf("active and background shells diverged")
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n *atomic.Int64
+}
+
+func (c countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
+	return n, err
+}
+
+func BenchmarkStreamToolOutputSubscribers(b *testing.B) {
+	chunks := slices.Repeat([]string{"building\n", "passed\n"}, 125)
+	tools := slices.Repeat([]mock.ToolCallScript{{
+		Type: domain.TurnItemFileRead, FileName: "app.go", OutputChunks: []string{strings.Repeat("package main\n", 64)},
+	}}, 32)
+	adapter := mock.New(mock.WithDefaultScript(mock.TurnScript{
+		ToolCalls:  append(tools, mock.ToolCallScript{Command: "make check", OutputChunks: chunks}),
+		TextDeltas: []string{"All checks passed."},
+	}))
+
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
+	home := b.TempDir()
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(b, err, "start")
+	defer func() { _ = srv.Close() }()
+
+	writer, err := client.Dial(ctx, home)
+	check.NoError(b, err, "dial writer")
+	defer writer.Close()
+	project, _, err := writer.EnsureProject(ctx, b.TempDir())
+	check.NoError(b, err, "ensure project")
+
+	const subscriberCount = 2
+	var totalBytes atomic.Int64
+	var totalFrames atomic.Int64
+	type subStream struct {
+		doneCh  chan domain.ThreadID
+		errCh   chan error
+		closeFn func()
+	}
+	streams := make([]subStream, subscriberCount)
+	for i := range streams {
+		c, err := client.Dial(ctx, home)
+		check.NoError(b, err, "dial subscriber")
+		defer c.Close()
+		body, err := c.Request(ctx, "events", nil)
+		check.NoError(b, err, "open events stream")
+		dec := json.NewDecoder(countingReader{r: body, n: &totalBytes})
+		var initial rpc.Frame
+		check.NoError(b, dec.Decode(&initial), "decode initial resync")
+
+		doneCh := make(chan domain.ThreadID, 16)
+		errCh := make(chan error, 1)
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var completed domain.ThreadID
+			for {
+				var frame rpc.Frame
+				if err := dec.Decode(&frame); err != nil {
+					if ctx.Err() == nil {
+						errCh <- err
+					}
+					return
+				}
+				totalFrames.Add(1)
+				if frame.Event.Shell != nil && frame.Event.Shell.Status == domain.ShellStatusCompleted && frame.Event.ThreadID != completed {
+					completed = frame.Event.ThreadID
+					doneCh <- completed
+				}
+			}
+		}()
+		streams[i] = subStream{
+			doneCh: doneCh,
+			errCh:  errCh,
+			closeFn: func() {
+				_ = body.Close()
+				wg.Wait()
+			},
+		}
+		defer streams[i].closeFn()
+	}
+
+	totalBytes.Store(0)
+	totalFrames.Store(0)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		thread, err := writer.CreateThread(ctx, app.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Build",
+			InitialMessage: "Run checks",
+			ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		})
+		check.NoError(b, err, "create thread")
+
+		for _, sub := range streams {
+			for {
+				select {
+				case id := <-sub.doneCh:
+					if id == thread.Thread.ID {
+						goto nextSub
+					}
+				case err := <-sub.errCh:
+					check.NoError(b, err, "decode stream frame")
+				}
+			}
+		nextSub:
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(totalBytes.Load())/float64(b.N), "ndjson-B/op")
+	b.ReportMetric(float64(totalFrames.Load())/float64(b.N), "frames/op")
 }
