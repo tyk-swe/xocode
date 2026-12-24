@@ -4646,3 +4646,62 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 		t.Fatalf("cross-thread unwatch left watching or ceiling set: found=%v pr=%+v err=%v", found, unwatchedPR, err)
 	}
 }
+
+func TestMCPGitHubToolsRejectInjectedFlagsAndTraversedPaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "gh.log")
+	ghBin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+echo "ARGS:$*" >> "` + logFile + `"
+if [ "$1" = "pr" ] && [ "$2" = "checks" ]; then
+  echo '[{"name":"ci","state":"FAILURE","link":"https://evil.example/actions/runs/--help"}]'
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(ghBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = forge.NewRouter(&forge.GitHubClient{Binary: ghBin}, http.DefaultClient, nil)
+	})
+
+	_, planTools := runningThread(t, h, "Plan", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
+	planClient := agent(t, overHTTP(planTools))
+	_, fullTools := runningThread(t, h, "Full", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	fullClient := agent(t, overHTTP(fullTools))
+
+	if text, isErr := call(t, planClient, "read_issue", map[string]any{"key": "--help"}); !isErr {
+		t.Fatalf("read_issue accepted leading-dash key: %s", text)
+	}
+
+	logs := reply[struct{ Checks []forge.CheckLogEntry }](t, planClient, "ci_logs", map[string]any{
+		"repository": "example/demo",
+		"number":     1,
+	})
+	if len(logs.Checks) != 1 || logs.Checks[0].Log != nil {
+		t.Fatalf("ci_logs with non-numeric run ID should not fetch logs: %+v", logs.Checks)
+	}
+
+	if text, isErr := call(t, fullClient, "pull_request_review", map[string]any{
+		"repository": "owner/repo/../../user?ignored=",
+		"number":     1,
+		"verdict":    "comment",
+		"comments":   []map[string]any{{"path": "a.go", "line": 1, "body": "note"}},
+	}); !isErr {
+		t.Fatalf("pull_request_review accepted traversed repository: %s", text)
+	}
+
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logText := string(rawLog)
+	if strings.Contains(logText, "--help") || strings.Contains(logText, "run view") || strings.Contains(logText, "issue view") || strings.Contains(logText, "api --method") {
+		t.Fatalf("gh received injected flags or traversed API path:\n%s", logText)
+	}
+}
