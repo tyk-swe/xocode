@@ -309,12 +309,12 @@ func (c *UI) Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadPro
 	return rpc.UIDispatch.Invoke(ctx, c, rpc.Command{Command: cmd})
 }
 
-func (c *UI) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID) (*checkpoint.DiffResult, error) {
-	return rpc.UIDiffCheckpoint.Invoke(ctx, c, rpc.UIDiffCheckpointInput{ThreadID: threadID, CheckpointID: checkpointID})
+func (c *UI) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
+	return rpc.UIDiffCheckpoint.Invoke(ctx, c, rpc.UIDiffCheckpointInput{ThreadID: threadID, CheckpointID: checkpointID, IgnoreWhitespace: ignoreWhitespace})
 }
 
-func (c *UI) DiffThread(ctx context.Context, threadID domain.ThreadID) (*checkpoint.DiffResult, error) {
-	return rpc.UIDiffThread.Invoke(ctx, c, threadID)
+func (c *UI) DiffThread(ctx context.Context, threadID domain.ThreadID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
+	return rpc.UIDiffThread.Invoke(ctx, c, rpc.UIDiffThreadInput{ThreadID: threadID, IgnoreWhitespace: ignoreWhitespace})
 }
 
 func (c *UI) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {

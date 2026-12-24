@@ -960,7 +960,7 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
 	case m.diff != nil:
-		return m, nil
+		return m.handleDiffPaste(msg)
 	case m.prompt == nil:
 		return m.updateComposer(msg)
 	}

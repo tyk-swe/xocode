@@ -272,7 +272,7 @@ func (m Model) refreshModifiedFiles() (Model, tea.Cmd) {
 	}
 	threadID, rev := m.activeThreadID, m.modified.revision
 	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		diff, err := b.DiffThread(ctx, threadID)
+		diff, err := b.DiffThread(ctx, threadID, false)
 		msg := modifiedFilesMsg{threadID: threadID, revision: rev, err: err}
 		if diff != nil {
 			msg.files = diff.Files

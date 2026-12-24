@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
@@ -39,13 +40,16 @@ type diffSource struct {
 }
 
 type diffScreen struct {
-	source    diffSource
-	view      diffview.View
-	loaded    bool
-	truncated bool
-	failure   string
-	revision  string
-	requestID uint64
+	source           diffSource
+	view             diffview.View
+	loaded           bool
+	truncated        bool
+	failure          string
+	revision         string
+	requestID        uint64
+	ignoreWhitespace bool
+	searching        bool
+	searchInput      textinput.Model
 }
 
 const (
@@ -83,10 +87,24 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
 		return m, nil
 	}
+	ignoreWhitespace := false
+	view := diffview.New(m.palette)
+	if m.diff != nil {
+		ignoreWhitespace = m.diff.ignoreWhitespace
+		if m.diff.view.Split() {
+			view, _ = view.Key("S")
+		}
+	}
 	requestID := m.nextRevision()
-	m.diff = &diffScreen{source: source, view: diffview.New(m.palette), revision: diffRevision(m.activeProj, source), requestID: requestID}
+	m.diff = &diffScreen{
+		source:           source,
+		view:             view,
+		revision:         diffRevision(m.activeProj, source),
+		requestID:        requestID,
+		ignoreWhitespace: ignoreWhitespace,
+	}
 	m.recalculateLayout()
-	return m, m.loadDiffCmd(source, requestID)
+	return m, m.loadDiffCmd(source, requestID, ignoreWhitespace)
 }
 
 func (m Model) closeDiff() Model {
@@ -95,20 +113,20 @@ func (m Model) closeDiff() Model {
 	return m
 }
 
-func (m Model) loadDiffCmd(source diffSource, requestID uint64) tea.Cmd {
+func (m Model) loadDiffCmd(source diffSource, requestID uint64, ignoreWhitespace bool) tea.Cmd {
 	threadID, workdir, base, git := m.activeThreadID, m.activeWorkspaceDir(), m.baseBranch(), m.workspaceGit
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		result, err := fetchDiff(ctx, b, git, threadID, source, workdir, base)
+		result, err := fetchDiff(ctx, b, git, threadID, source, workdir, base, ignoreWhitespace)
 		return diffLoadedMsg{threadID: threadID, source: source, requestID: requestID, diff: result, err: err}
 	})
 }
 
-func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID domain.ThreadID, source diffSource, workdir, base string) (*checkpoint.DiffResult, error) {
+func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID domain.ThreadID, source diffSource, workdir, base string, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
 	switch source.kind {
 	case diffTurn:
-		return backend.DiffCheckpoint(ctx, threadID, source.checkpoint)
+		return backend.DiffCheckpoint(ctx, threadID, source.checkpoint, ignoreWhitespace)
 	case diffAllTurns:
-		return backend.DiffThread(ctx, threadID)
+		return backend.DiffThread(ctx, threadID, ignoreWhitespace)
 	}
 	if workdir == "" {
 		return nil, errors.New("this thread has no workspace directory")
@@ -117,11 +135,11 @@ func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID 
 	var err error
 	switch source.kind {
 	case diffBranch:
-		result, err = git.BranchDiff(ctx, workdir, base)
+		result, err = git.BranchDiff(ctx, workdir, base, ignoreWhitespace)
 	case diffCommit:
-		result, err = git.CommitDiff(ctx, workdir, source.commit)
+		result, err = git.CommitDiff(ctx, workdir, source.commit, ignoreWhitespace)
 	default:
-		result, err = git.UncommittedDiff(ctx, workdir)
+		result, err = git.UncommittedDiff(ctx, workdir, ignoreWhitespace)
 	}
 	return &result, err
 }
@@ -179,7 +197,7 @@ func (m Model) refreshDiff() (Model, tea.Cmd) {
 	next.revision = revision
 	next.requestID = m.nextRevision()
 	m.diff = &next
-	return m, m.loadDiffCmd(next.source, next.requestID)
+	return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
 }
 
 func (m Model) withDiffView(view diffview.View) Model {
@@ -190,8 +208,27 @@ func (m Model) withDiffView(view diffview.View) Model {
 }
 
 func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	if m.diff.searching {
+		return m.handleDiffSearchKey(msg)
+	}
 	key := msg.String()
 	switch key {
+	case "/", "ctrl+f":
+		next := *m.diff
+		next.searching = true
+		next.searchInput = ui.NewInput(m.palette, "Search diff…")
+		next.searchInput.Focus()
+		m.diff = &next
+		return m, nil
+	case "w":
+		if m.diff.source.kind == diffPR {
+			return m, m.setToast(toastInfo, "Whitespace toggle is unavailable for PR diffs")
+		}
+		next := *m.diff
+		next.ignoreWhitespace = !next.ignoreWhitespace
+		next.requestID = m.nextRevision()
+		m.diff = &next
+		return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
 	case "c":
 		return m.commentSelection()
 	case "e":
@@ -222,6 +259,48 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.run(id, SlashCommand{})
 	}
 	return m, nil
+}
+
+func (m Model) handleDiffSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		next := *m.diff
+		next.searching = false
+		next.searchInput.Blur()
+		next.view = next.view.ClearSearch()
+		m.diff = &next
+		return m, nil
+	case "enter":
+		return m.withDiffView(m.diff.view.NextMatch()), nil
+	case "shift+enter":
+		return m.withDiffView(m.diff.view.PrevMatch()), nil
+	case "ctrl+f":
+		return m, nil
+	}
+	next := *m.diff
+	prev := next.searchInput.Value()
+	var cmd tea.Cmd
+	next.searchInput, cmd = next.searchInput.Update(msg)
+	if value := next.searchInput.Value(); value != prev {
+		next.view = next.view.Search(value)
+	}
+	m.diff = &next
+	return m, cmd
+}
+
+func (m Model) handleDiffPaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if !m.diff.searching {
+		return m, nil
+	}
+	next := *m.diff
+	prev := next.searchInput.Value()
+	var cmd tea.Cmd
+	next.searchInput, cmd = next.searchInput.Update(msg)
+	if value := next.searchInput.Value(); value != prev {
+		next.view = next.view.Search(value)
+	}
+	m.diff = &next
+	return m, cmd
 }
 
 func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
@@ -335,6 +414,12 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	totals := muted.Render(pluralize(files, "file")) + "  " +
 		ui.Fg(palette.Diff.Added).Render(fmt.Sprintf("+%d", added)) + " " +
 		ui.Fg(palette.Diff.Removed).Render(fmt.Sprintf("-%d", removed))
+	if screen.ignoreWhitespace {
+		totals = ui.Fg(palette.Secondary).Render("no ws") + "  " + totals
+	}
+	if screen.view.Split() {
+		totals = ui.Fg(palette.Secondary).Render("split") + "  " + totals
+	}
 	if screen.truncated {
 		totals = ui.Fg(palette.Warning).Render("truncated") + "  " + totals
 	}
@@ -357,16 +442,58 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	} else {
 		body.draw(canvas, screen.view.Render(), nil)
 	}
-	paneRect{x: 1, y: m.height - 1, w: inner, h: 1}.draw(canvas, m.diffHints(inner), nil)
+	footer := m.diffHints(inner)
+	if screen.searching {
+		footer = m.diffSearchBar(inner)
+	}
+	paneRect{x: 1, y: m.height - 1, w: inner, h: 1}.draw(canvas, footer, nil)
+}
+
+func (m Model) diffSearchBar(width int) string {
+	query, current, total := m.diff.view.SearchStatus()
+	status := ""
+	switch {
+	case query == "":
+	case total == 0:
+		status = ui.Fg(m.palette.Error).Render("no matches")
+	default:
+		status = ui.Fg(m.palette.Secondary).Render(fmt.Sprintf("%d/%d", current, total))
+	}
+	hints := strings.Join([]string{
+		keyHint(m.palette, "enter", "next"),
+		keyHint(m.palette, "shift+enter", "prev"),
+		keyHint(m.palette, "esc", "close"),
+	}, "  ")
+	right := hints
+	if status != "" {
+		right = status + "   " + hints
+	}
+	prefix := ui.Fg(m.palette.Build).Bold(true).Render("/") + " "
+	input := m.diff.searchInput
+	input.SetWidth(max(width-lipgloss.Width(prefix)-lipgloss.Width(right)-2, 8))
+	left := prefix + input.View()
+	return alignLeftRight(left, right, width)
 }
 
 func (m Model) diffHints(width int) string {
-	hints := [][2]string{{"esc", "back"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
+	hints := [][2]string{{"esc", "back"}, {"/", "search"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
 	if m.diff.source.public {
 		hints = append([][2]string{{"P", "publish review"}}, hints...)
 	}
 	if _, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
 		hints = append(hints, [2]string{"r", "roll back"})
+	}
+	splitLabel := "split"
+	if m.diff.view.Split() {
+		splitLabel = "unified"
+	}
+	hints = append(hints, [2]string{"S", splitLabel})
+	if m.diff.source.kind != diffPR {
+		wsLabel := "hide ws"
+		if m.diff.ignoreWhitespace {
+			wsLabel = "show ws"
+		}
+		hints = append(hints, [2]string{"w", wsLabel})
 	}
 	hints = append(hints, [2]string{"j/k", "scroll"}, [2]string{"n/p", "file"}, [2]string{"]/[", "hunk"},
 		[2]string{"s", "single file"}, [2]string{"b", "file list"})

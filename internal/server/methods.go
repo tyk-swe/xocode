@@ -240,10 +240,10 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return backend.Dispatch(ctx, in.Command)
 	})
 	handle(mux, rpc.UIDiffCheckpoint, func(ctx context.Context, in rpc.UIDiffCheckpointInput) (*checkpoint.DiffResult, error) {
-		return backend.DiffCheckpoint(ctx, in.ThreadID, in.CheckpointID)
+		return backend.DiffCheckpoint(ctx, in.ThreadID, in.CheckpointID, in.IgnoreWhitespace)
 	})
-	handle(mux, rpc.UIDiffThread, func(ctx context.Context, in domain.ThreadID) (*checkpoint.DiffResult, error) {
-		return backend.DiffThread(ctx, in)
+	handle(mux, rpc.UIDiffThread, func(ctx context.Context, in rpc.UIDiffThreadInput) (*checkpoint.DiffResult, error) {
+		return backend.DiffThread(ctx, in.ThreadID, in.IgnoreWhitespace)
 	})
 	handle(mux, rpc.UIRollbackCheckpoint, func(ctx context.Context, in tui.RollbackCheckpointInput) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.RollbackCheckpoint(ctx, in)
