@@ -36,6 +36,7 @@ type Subscription struct {
 	mode      subscriptionMode
 	commandID domain.CommandID
 	ch        chan LiveEvent
+	closed    bool
 	dropped   atomic.Uint64
 	sink      *EventSink
 	closeOnce sync.Once
@@ -64,6 +65,16 @@ type CommitResult struct {
 	LastSequence     int64
 }
 
+type publishBatch struct {
+	stored      []domain.StoredEvent
+	projections []domain.ThreadProjection
+}
+
+type liveDelivery struct {
+	sub  *Subscription
+	live LiveEvent
+}
+
 type EventSink struct {
 	store *store.Store
 
@@ -75,16 +86,28 @@ type EventSink struct {
 	byThread   map[domain.ThreadID]map[uint64]*Subscription
 	global     map[uint64]*Subscription
 
+	publishMu     sync.Mutex
+	publishCond   *sync.Cond
+	publishQueue  []publishBatch
+	publishHead   int
+	publishClosed bool
+	publishDone   chan struct{}
+	closeOnce     sync.Once
+
 	wakeMu sync.RWMutex
 	onWake func()
 }
 
 func NewEventSink(st *store.Store) *EventSink {
-	return &EventSink{
-		store:    st,
-		byThread: make(map[domain.ThreadID]map[uint64]*Subscription),
-		global:   make(map[uint64]*Subscription),
+	s := &EventSink{
+		store:       st,
+		byThread:    make(map[domain.ThreadID]map[uint64]*Subscription),
+		global:      make(map[uint64]*Subscription),
+		publishDone: make(chan struct{}),
 	}
+	s.publishCond = sync.NewCond(&s.publishMu)
+	go s.publishLoop()
+	return s
 }
 
 func (s *EventSink) SetWakeCallback(fn func()) {
@@ -114,6 +137,7 @@ func (s *EventSink) register(threadID domain.ThreadID, mode subscriptionMode, co
 
 	s.subMu.Lock()
 	if s.closed {
+		sub.closed = true
 		close(ch)
 	} else if threadID == "" {
 		s.global[id] = sub
@@ -140,6 +164,7 @@ func (s *EventSink) unsubscribe(id uint64, threadID domain.ThreadID) {
 	}
 	if sub, ok := subs[id]; ok {
 		delete(subs, id)
+		sub.closed = true
 		close(sub.ch)
 	}
 	if threadID != "" && len(subs) == 0 {
@@ -148,22 +173,30 @@ func (s *EventSink) unsubscribe(id uint64, threadID domain.ThreadID) {
 }
 
 func (s *EventSink) Close() {
-	s.subMu.Lock()
-	defer s.subMu.Unlock()
-	if s.closed {
-		return
-	}
-	s.closed = true
-	for _, sub := range s.global {
-		close(sub.ch)
-	}
-	clear(s.global)
-	for _, m := range s.byThread {
-		for _, sub := range m {
+	s.closeOnce.Do(func() {
+		s.publishMu.Lock()
+		s.publishClosed = true
+		s.publishCond.Broadcast()
+		s.publishMu.Unlock()
+
+		<-s.publishDone
+
+		s.subMu.Lock()
+		s.closed = true
+		for _, sub := range s.global {
+			sub.closed = true
 			close(sub.ch)
 		}
-	}
-	clear(s.byThread)
+		clear(s.global)
+		for _, m := range s.byThread {
+			for _, sub := range m {
+				sub.closed = true
+				close(sub.ch)
+			}
+		}
+		clear(s.byThread)
+		s.subMu.Unlock()
+	})
 }
 
 func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult, error) {
@@ -241,11 +274,7 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 	}
 
 	if len(res.StoredEvents) > 0 && s.hasSubscribersFor(res.StoredEvents) {
-		projByThread := make(map[domain.ThreadID]domain.ThreadProjection, len(input.Projections))
-		for _, p := range input.Projections {
-			projByThread[p.Thread.ID] = p
-		}
-		s.publish(res.StoredEvents, projByThread)
+		s.enqueuePublish(res.StoredEvents, input.Projections)
 	}
 	s.commitMu.Unlock()
 
@@ -269,15 +298,74 @@ func (s *EventSink) hasSubscribersFor(stored []domain.StoredEvent) bool {
 	if len(s.global) > 0 {
 		return true
 	}
+	if len(s.byThread) == 0 {
+		return false
+	}
 	return slices.ContainsFunc(stored, func(se domain.StoredEvent) bool {
 		return len(s.byThread[se.Event.ThreadID]) > 0
 	})
 }
 
+func (s *EventSink) enqueuePublish(stored []domain.StoredEvent, projections []domain.ThreadProjection) {
+	s.publishMu.Lock()
+	if s.publishClosed {
+		s.publishMu.Unlock()
+		return
+	}
+	s.publishQueue = append(s.publishQueue, publishBatch{
+		stored:      stored,
+		projections: projections,
+	})
+	s.publishCond.Signal()
+	s.publishMu.Unlock()
+}
+
+func (s *EventSink) publishLoop() {
+	defer close(s.publishDone)
+	for {
+		batch, ok := s.nextPublishBatch()
+		if !ok {
+			return
+		}
+		var projByThread map[domain.ThreadID]domain.ThreadProjection
+		if len(batch.projections) > 0 {
+			projByThread = make(map[domain.ThreadID]domain.ThreadProjection, len(batch.projections))
+			for _, p := range batch.projections {
+				projByThread[p.Thread.ID] = p
+			}
+		}
+		s.publish(batch.stored, projByThread)
+	}
+}
+
+func (s *EventSink) nextPublishBatch() (publishBatch, bool) {
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+
+	for s.publishHead == len(s.publishQueue) && !s.publishClosed {
+		s.publishCond.Wait()
+	}
+	if s.publishHead == len(s.publishQueue) {
+		return publishBatch{}, false
+	}
+
+	batch := s.publishQueue[s.publishHead]
+	s.publishQueue[s.publishHead] = publishBatch{}
+	s.publishHead++
+	if s.publishHead == len(s.publishQueue) {
+		s.publishQueue = s.publishQueue[:0]
+		s.publishHead = 0
+	} else if s.publishHead >= 64 && s.publishHead*2 >= len(s.publishQueue) {
+		n := copy(s.publishQueue, s.publishQueue[s.publishHead:])
+		clear(s.publishQueue[n:])
+		s.publishQueue = s.publishQueue[:n]
+		s.publishHead = 0
+	}
+	return batch, true
+}
+
 func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain.ThreadID]domain.ThreadProjection) {
-	s.subMu.RLock()
-	defer s.subMu.RUnlock()
-	if s.closed {
+	if len(stored) == 0 {
 		return
 	}
 
@@ -285,39 +373,116 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 	for i, se := range stored {
 		last[se.Event.ThreadID] = i
 	}
+
+	globalSubs, threadSubs := s.snapshotSubscribers(last)
+	if len(globalSubs) == 0 && len(threadSubs) == 0 {
+		return
+	}
+
+	var deliveries []liveDelivery
 	for i, se := range stored {
 		id := se.Event.ThreadID
-		live := LiveEvent{
+		isLast := last[id] == i
+		base := LiveEvent{
 			SingleEvent: len(stored) == 1,
 			Sequence:    se.Sequence,
 			ThreadID:    id,
 			Event:       se,
 		}
-		sendLive(s.byThread[id], live, last[id] == i, projByThread)
-		sendLive(s.global, live, last[id] == i, projByThread)
+		proj, hasProj := projByThread[id]
+		deliveries = deliveries[:0]
+		deliveries = appendDeliveries(deliveries, threadSubs[id], base, isLast, proj, hasProj)
+		deliveries = appendDeliveries(deliveries, globalSubs, base, isLast, proj, hasProj)
+		if len(deliveries) == 0 {
+			continue
+		}
+		if !s.deliverLive(deliveries) {
+			return
+		}
 	}
 }
 
-func sendLive(subs map[uint64]*Subscription, base LiveEvent, last bool, projections map[domain.ThreadID]domain.ThreadProjection) {
+func (s *EventSink) snapshotSubscribers(threads map[domain.ThreadID]int) ([]*Subscription, map[domain.ThreadID][]*Subscription) {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	if s.closed {
+		return nil, nil
+	}
+
+	var globalSubs []*Subscription
+	if len(s.global) > 0 {
+		globalSubs = make([]*Subscription, 0, len(s.global))
+		for _, sub := range s.global {
+			if sub.commandID == "" {
+				globalSubs = append(globalSubs, sub)
+			}
+		}
+	}
+
+	var threadSubs map[domain.ThreadID][]*Subscription
+	if len(s.byThread) > 0 {
+		for id := range threads {
+			subs := s.byThread[id]
+			if len(subs) == 0 {
+				continue
+			}
+			snap := make([]*Subscription, 0, len(subs))
+			for _, sub := range subs {
+				if sub.commandID == "" {
+					snap = append(snap, sub)
+				}
+			}
+			if len(snap) > 0 {
+				if threadSubs == nil {
+					threadSubs = make(map[domain.ThreadID][]*Subscription, len(threads))
+				}
+				threadSubs[id] = snap
+			}
+		}
+	}
+	return globalSubs, threadSubs
+}
+
+func appendDeliveries(dst []liveDelivery, subs []*Subscription, base LiveEvent, last bool, proj domain.ThreadProjection, hasProj bool) []liveDelivery {
 	for _, sub := range subs {
-		if sub.commandID != "" || !last && sub.mode != everyEvent {
+		if !last && sub.mode != everyEvent {
 			continue
 		}
 		if sub.mode == wakeOnly {
-			sub.wake()
+			dst = append(dst, liveDelivery{sub: sub})
 			continue
 		}
 		live := base
-		if proj, ok := projections[base.ThreadID]; ok {
+		if hasProj {
 			cloned := CloneProjection(proj)
 			live.Projection = &cloned
 		}
+		dst = append(dst, liveDelivery{sub: sub, live: live})
+	}
+	return dst
+}
+
+func (s *EventSink) deliverLive(deliveries []liveDelivery) bool {
+	s.subMu.RLock()
+	defer s.subMu.RUnlock()
+	if s.closed {
+		return false
+	}
+	for _, d := range deliveries {
+		if d.sub.closed {
+			continue
+		}
+		if d.sub.mode == wakeOnly {
+			d.sub.wake()
+			continue
+		}
 		select {
-		case sub.ch <- live:
+		case d.sub.ch <- d.live:
 		default:
-			sub.dropped.Add(1)
+			d.sub.dropped.Add(1)
 		}
 	}
+	return true
 }
 
 func (sub *Subscription) wake() {
@@ -330,9 +495,12 @@ func (sub *Subscription) wake() {
 func (s *EventSink) effectSettled(threadID domain.ThreadID, commandID domain.CommandID) {
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
+	if s.closed {
+		return
+	}
 	for _, subs := range []map[uint64]*Subscription{s.byThread[threadID], s.global} {
 		for _, sub := range subs {
-			if sub.mode == wakeOnly && (sub.commandID == "" || sub.commandID == commandID) {
+			if !sub.closed && sub.mode == wakeOnly && (sub.commandID == "" || sub.commandID == commandID) {
 				sub.wake()
 			}
 		}
@@ -347,5 +515,21 @@ func (s *EventSink) projectsChanged() {
 	s.projectSeq.Add(1)
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
-	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, nil)
+	if s.closed {
+		return
+	}
+	for _, sub := range s.global {
+		if sub.commandID != "" || sub.closed {
+			continue
+		}
+		if sub.mode == wakeOnly {
+			sub.wake()
+			continue
+		}
+		select {
+		case sub.ch <- LiveEvent{ProjectsChanged: true}:
+		default:
+			sub.dropped.Add(1)
+		}
+	}
 }

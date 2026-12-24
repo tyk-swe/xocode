@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1324,6 +1326,179 @@ func TestEventSinkSubscriberIsolationAndDropCounter(t *testing.T) {
 	}
 }
 
+func TestEventSinkAsyncPublishOrderingIsolationAndShutdown(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	check.NoError(t, err, "store.Open")
+	t.Cleanup(func() { _ = st.Close() })
+
+	sink := NewEventSink(st)
+	t.Cleanup(sink.Close)
+
+	var wakeCount atomic.Int64
+	sink.SetWakeCallback(func() {
+		wakeCount.Add(1)
+	})
+
+	const (
+		threadCount    = 4
+		batchesPerThd  = 10
+		eventsPerBatch = 4
+		totalEvents    = threadCount * batchesPerThd * eventsPerBatch
+		totalBatches   = threadCount * batchesPerThd
+	)
+
+	threadIDs := make([]domain.ThreadID, threadCount)
+	threadSubs := make([]*Subscription, threadCount)
+	for i := range threadCount {
+		threadIDs[i] = domain.NewThreadID()
+		threadSubs[i] = sink.Subscribe(threadIDs[i])
+	}
+	globalAll1 := sink.SubscribeAll()
+	globalAll2 := sink.SubscribeAll()
+	globalProj1 := sink.subscribe("", committedProjections)
+	globalProj2 := sink.subscribe("", committedProjections)
+
+	type subResult struct {
+		count     int
+		badOrder  bool
+		leakedMut bool
+	}
+
+	consume := func(sub *Subscription, mutate bool) <-chan subResult {
+		out := make(chan subResult, 1)
+		go func() {
+			var res subResult
+			var prevSeq int64
+			for ev := range sub.Events() {
+				res.count++
+				if ev.Sequence <= prevSeq {
+					res.badOrder = true
+				}
+				prevSeq = ev.Sequence
+				if ev.Projection != nil && len(ev.Projection.Runs) > 0 && len(ev.Projection.Messages) > 0 {
+					if mutate {
+						ev.Projection.Runs[0].Status = domain.RunStatusFailed
+						ev.Projection.Messages[0].Text = "mutated"
+					} else if ev.Projection.Runs[0].Status != domain.RunStatusRunning || ev.Projection.Messages[0].Text != "original" {
+						res.leakedMut = true
+					}
+				}
+			}
+			out <- res
+		}()
+		return out
+	}
+
+	globalAll1Res := consume(globalAll1, true)
+	globalAll2Res := consume(globalAll2, false)
+	globalProj1Res := consume(globalProj1, true)
+	globalProj2Res := consume(globalProj2, false)
+	threadRes := make([]<-chan subResult, threadCount)
+	for i := range threadCount {
+		threadRes[i] = consume(threadSubs[i], false)
+	}
+
+	stopChurn := make(chan struct{})
+	var churnWG sync.WaitGroup
+	churnWG.Add(1)
+	go func() {
+		defer churnWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stopChurn:
+				return
+			default:
+				sub := sink.Subscribe(threadIDs[i%threadCount])
+				sub.Close()
+				all := sink.SubscribeAll()
+				all.Close()
+			}
+		}
+	}()
+
+	now := time.Now().UTC()
+	var commitWG sync.WaitGroup
+	commitErrs := make(chan error, threadCount)
+	for i := range threadCount {
+		commitWG.Add(1)
+		go func(tid domain.ThreadID, idx int) {
+			defer commitWG.Done()
+			for b := range batchesPerThd {
+				events := make([]domain.DomainEvent, 0, eventsPerBatch)
+				for e := range eventsPerBatch {
+					ev, err := domain.NewDomainEvent(domain.EventMessageUpdated, tid, map[string]any{"batch": b, "event": e}, now)
+					if err != nil {
+						commitErrs <- err
+						return
+					}
+					events = append(events, ev)
+				}
+				proj := domain.ThreadProjection{
+					Thread:   domain.AppThread{ID: tid, Title: fmt.Sprintf("thread-%d", idx)},
+					Runs:     []domain.Run{{ID: domain.NewRunID(), ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning}},
+					Messages: []domain.ConversationMessage{{ID: domain.MessageID(fmt.Sprintf("m-%d-%d", idx, b)), ThreadID: tid, Text: "original"}},
+				}
+				input := CommitInput{
+					Events:      events,
+					Projections: []domain.ThreadProjection{proj},
+				}
+				if b == 0 {
+					input.Effects = []domain.PendingOutboxEffect{{
+						ID:        domain.NewEffectID(),
+						CommandID: domain.NewCommandID(),
+						ThreadID:  tid,
+						Request:   domain.OutboxEffectRequest{Type: domain.EffectThreadTitleGenerate},
+					}}
+				}
+				if _, err := sink.Commit(ctx, input); err != nil {
+					commitErrs <- err
+					return
+				}
+			}
+		}(threadIDs[i], i)
+	}
+
+	commitWG.Wait()
+	close(stopChurn)
+	churnWG.Wait()
+	close(commitErrs)
+	for err := range commitErrs {
+		t.Fatalf("concurrent Commit failed: %v", err)
+	}
+
+	sink.Close()
+	sink.Close()
+
+	assertSub := func(name string, sub *Subscription, got subResult, wantCount int) {
+		t.Helper()
+		if got.count != wantCount {
+			t.Fatalf("%s received %d events, want %d (dropped=%d)", name, got.count, wantCount, sub.Dropped())
+		}
+		if got.badOrder {
+			t.Fatalf("%s observed non-monotonic Sequence ordering", name)
+		}
+		if got.leakedMut {
+			t.Fatalf("%s observed leaked projection mutation from another subscriber", name)
+		}
+		if sub.Dropped() != 0 {
+			t.Fatalf("%s dropped %d events, want 0", name, sub.Dropped())
+		}
+	}
+
+	assertSub("globalAll1", globalAll1, <-globalAll1Res, totalEvents)
+	assertSub("globalAll2", globalAll2, <-globalAll2Res, totalEvents)
+	assertSub("globalProj1", globalProj1, <-globalProj1Res, totalBatches)
+	assertSub("globalProj2", globalProj2, <-globalProj2Res, totalBatches)
+	for i := range threadCount {
+		assertSub(fmt.Sprintf("threadSub[%d]", i), threadSubs[i], <-threadRes[i], batchesPerThd*eventsPerBatch)
+	}
+	if wakeCount.Load() < threadCount {
+		t.Fatalf("wake callback called %d times, want at least %d", wakeCount.Load(), threadCount)
+	}
+}
+
 func TestInterruptCancelsInFlightStartAndControlWorkerAvoidsStarvation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1927,4 +2102,103 @@ func TestWorktreeLaunchRejectsAPlainProjectBeforeAcceptingWork(t *testing.T) {
 	if len(threads) != 0 {
 		t.Fatalf("invalid launch left %d threads", len(threads))
 	}
+}
+
+func BenchmarkEventSinkCommit(b *testing.B) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(b.TempDir(), "state.db"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+
+	sink := NewEventSink(st)
+
+	const (
+		threadCount   = 4
+		deltasPerCall = 64
+		messagesCount = 500
+	)
+	now := time.Now().UTC()
+	threadIDs := make([]domain.ThreadID, threadCount)
+	projections := make([]domain.ThreadProjection, threadCount)
+	batches := make([][]domain.DomainEvent, threadCount)
+
+	var drainWG sync.WaitGroup
+	drain := func(sub *Subscription) {
+		drainWG.Add(1)
+		go func() {
+			defer drainWG.Done()
+			for range sub.Events() {
+			}
+		}()
+	}
+
+	subs := make([]*Subscription, 0, threadCount+3)
+	subs = append(subs,
+		sink.subscribe("", committedProjections),
+		sink.subscribe("", committedProjections),
+		sink.SubscribeAll(),
+	)
+
+	for i := range threadCount {
+		tid := domain.NewThreadID()
+		threadIDs[i] = tid
+		proj := domain.ThreadProjection{
+			Thread: domain.AppThread{ID: tid, Title: fmt.Sprintf("thread-%d", i), ProjectID: "proj-1"},
+			Runs:   []domain.Run{{ID: domain.NewRunID(), ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning}},
+		}
+		proj.Messages = make([]domain.ConversationMessage, messagesCount)
+		for m := range messagesCount {
+			proj.Messages[m] = domain.ConversationMessage{
+				ID:       domain.MessageID(fmt.Sprintf("msg-%d-%d", i, m)),
+				ThreadID: tid,
+				Text:     strings.Repeat("streaming output token ", 8),
+			}
+		}
+		projections[i] = proj
+
+		events := make([]domain.DomainEvent, 0, deltasPerCall*2)
+		for d := range deltasPerCall {
+			msgEv, err := domain.NewDomainEvent(domain.EventMessageUpdated, tid, map[string]any{"delta": d}, now)
+			if err != nil {
+				b.Fatal(err)
+			}
+			itemEv, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, tid, map[string]any{"delta": d}, now)
+			if err != nil {
+				b.Fatal(err)
+			}
+			events = append(events, msgEv, itemEv)
+		}
+		batches[i] = events
+		subs = append(subs, sink.Subscribe(tid))
+	}
+	for _, sub := range subs {
+		drain(sub)
+	}
+
+	var workerIdx atomic.Int64
+	b.ReportAllocs()
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		workerID := workerIdx.Add(1) - 1
+		idx := int(workerID) % threadCount
+		events := make([]domain.DomainEvent, len(batches[idx]))
+		copy(events, batches[idx])
+		proj := []domain.ThreadProjection{projections[idx]}
+		var iter int64
+		for pb.Next() {
+			iter++
+			for j := range events {
+				events[j].ID = domain.EventID(fmt.Sprintf("ev-%d-%d-%d", workerID, iter, j))
+			}
+			if _, err := sink.Commit(ctx, CommitInput{Events: events, Projections: proj}); err != nil {
+				b.Error(err)
+				return
+			}
+		}
+	})
+	b.StopTimer()
+	sink.Close()
+	drainWG.Wait()
 }
