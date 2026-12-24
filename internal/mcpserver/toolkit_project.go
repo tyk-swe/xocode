@@ -26,9 +26,9 @@ func (b *toolkitBuilder) registerProjectTools() {
 	addTool(b, "xo_project_create", b.handleProjectCreate, true, writeAnnotations(true),
 		"Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. Setting workspaceRoot or scripts needs a full-access caller outside plan mode.")
 	addTool(b, "xo_project_update", b.handleProjectUpdate, true, writeAnnotations(true),
-		"Update one project's settings. Pass defaultModelSelection=null to clear. Omitted fields are unchanged. Changing scripts needs a full-access caller outside plan mode.")
-	addTool(b, "xo_project_delete", b.handleProjectDelete, true, writeAnnotations(true),
-		"Remove a project registration and leave the folder on disk. Nonempty projects require force. Finish pending work and remove schedules first.")
+		"Update one project's settings. Pass defaultModelSelection=null to clear. Omitted fields are unchanged. Top-level caller outside plan mode only. Changing scripts needs a full-access caller outside plan mode.")
+	addHostTool(b, "xo_project_delete", b.handleProjectDelete, !b.scope.IsSubagent, writeAnnotations(true),
+		"Remove a project registration and leave the folder on disk. Nonempty projects require force. Finish pending work and remove schedules first. Top-level threads only.")
 	addHostTool(b, "xo_project_clone", b.handleProjectClone, true, openWorldAnnotations(false, true),
 		"Clone a git repository into a new or empty destinationPath.")
 	addTool(b, "xo_thread_launch", b.handleThreadLaunch, !b.scope.IsSubagent, openWorldAnnotations(false, true),
@@ -197,6 +197,12 @@ func (in *projectUpdateInput) UnmarshalJSON(raw []byte) error {
 }
 
 func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectUpdateInput) (domain.Project, error) {
+	if err := forbidSubagent(b.scope, "xo_project_update"); err != nil {
+		return domain.Project{}, err
+	}
+	if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "xo_project_update"); err != nil {
+		return domain.Project{}, err
+	}
 	initial, err := b.project(ctx, input.ProjectID)
 	if err != nil {
 		return domain.Project{}, err
@@ -244,6 +250,12 @@ func (b *toolkitBuilder) handleProjectUpdate(ctx context.Context, input projectU
 }
 
 func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectDeleteInput) (map[string]any, error) {
+	if err := forbidSubagent(b.scope, "xo_project_delete"); err != nil {
+		return nil, err
+	}
+	if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_project_delete"); err != nil {
+		return nil, err
+	}
 	p, err := b.project(ctx, input.ProjectID)
 	if err != nil {
 		return nil, err

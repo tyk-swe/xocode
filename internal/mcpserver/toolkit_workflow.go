@@ -14,7 +14,7 @@ import (
 
 func (b *toolkitBuilder) registerWorkflowTools() {
 	addTool(b, "xo_workflow", b.handleWorkflow, true, writeAnnotations(true),
-		"Project workflows. List newest runs by workflow, status, tag and subject. Pass before=nextBefore for older runs. Filter questions by kind. Only the user handles questions. Signal external waits with runId and wait, or workflow and channel. Reuse signalId for retries. Hooks need full access outside plan mode. The key-value store is shared across projects.")
+		"Project workflows. List newest runs by workflow, status, tag and subject. Pass before=nextBefore for older runs. Filter questions by kind. Only the user handles questions. Signal external waits with runId and wait, or workflow and channel. Reuse signalId for retries. Hooks need full access outside plan mode. The key-value store is shared across projects. Writing or deleting entries (store_set, store_delete) requires a top-level full-access caller outside plan mode.")
 }
 
 type workflowInput struct {
@@ -74,6 +74,12 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		entries, err := wfStore.ListKV(ctx, input.Key)
 		return map[string]any{"entries": entries}, err
 	case "store_set":
+		if err := forbidSubagent(b.scope, "xo_workflow store_set"); err != nil {
+			return nil, err
+		}
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_workflow store_set"); err != nil {
+			return nil, err
+		}
 		if strings.TrimSpace(input.Key) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "key is required")
 		}
@@ -85,6 +91,12 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		}
 		return map[string]any{"entries": []store.WorkflowKVEntry{{Key: input.Key, Value: input.Value}}}, nil
 	case "store_delete":
+		if err := forbidSubagent(b.scope, "xo_workflow store_delete"); err != nil {
+			return nil, err
+		}
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_workflow store_delete"); err != nil {
+			return nil, err
+		}
 		if strings.TrimSpace(input.Key) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "key is required")
 		}
