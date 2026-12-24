@@ -417,12 +417,13 @@ func (w *Watcher) apply(ctx context.Context, l store.ThreadPullRequestLink, cur 
 					ThreadID:  l.ThreadID,
 					Type:      domain.CmdMessageDispatch,
 				},
-				MessageID:      domain.NewMessageID(),
-				Text:           notice,
-				Notification:   true,
-				DispatchMode:   domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
-				CreatedBy:      domain.ActorSystem,
-				CreationSource: domain.CreationSourceSystem,
+				MessageID:         domain.NewMessageID(),
+				Text:              notice,
+				Notification:      true,
+				DispatchMode:      domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
+				CreatedBy:         domain.ActorSystem,
+				CreationSource:    domain.CreationSourceSystem,
+				PermissionCeiling: prev.WatchPermissionCeiling,
 			}); err != nil {
 				return
 			}

@@ -4543,3 +4543,106 @@ func TestProjectAndWorkflowMutationGuards(t *testing.T) {
 		t.Fatalf("target project should be deleted after full-access xo_project_delete: ok=%v err=%v", ok, err)
 	}
 }
+
+func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) { b.Forge = stackHost{} })
+	ctx := context.Background()
+
+	fullAccessTarget := h.CreateThread("FullAccessTarget", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	equalTarget, equalTools := runningThread(t, h, "SupervisedTarget", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	_, planner := runningThread(t, h, "PlannerCaller", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
+	_, fullPlan := runningThread(t, h, "FullAccessPlanCaller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan))
+	supervisedID, supervised := runningThread(t, h, "SupervisedCaller", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+
+	url7 := "https://github.com/example/app/pull/7"
+	url8 := "https://github.com/example/app/pull/8"
+
+	existingPR := forge.PullRequestReadResult{
+		PullRequestIdentity: forge.PullRequestIdentity{Host: "github.com", Repository: "example/app", Number: 8, URL: url8},
+		State:               domain.PullRequestStateOpen,
+		HeadBranch:          "client",
+		BaseBranch:          "api",
+		HeadSHA:             "test-head",
+		ChecksPending:       1,
+	}
+	if _, _, err := forge.WatchPR(ctx, h.Store, fullAccessTarget, existingPR, domain.PullRequestWatchUntilMerged, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	plannerClient := agent(t, overHTTP(planner))
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"watch_pull_request", map[string]any{"threadId": string(fullAccessTarget), "url": url7, "until": "merged"}},
+		{"unwatch_pull_request", map[string]any{"threadId": string(fullAccessTarget), "number": 8}},
+		{"link_pull_request", map[string]any{"threadId": string(fullAccessTarget), "url": url7}},
+		{"link_pull_requests", map[string]any{"threadId": string(fullAccessTarget), "urls": []string{url7}}},
+		{"unlink_pull_request", map[string]any{"threadId": string(fullAccessTarget), "number": 8}},
+		{"unlink_pull_requests", map[string]any{"threadId": string(fullAccessTarget), "states": []string{"open"}}},
+	} {
+		text, isErr := call(t, plannerClient, tc.tool, tc.args)
+		if !isErr || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+			t.Fatalf("%s on higher-privilege thread = (isErr=%v, %s), want %s", tc.tool, isErr, text, mcpserver.ErrCodeRuntimeModeEscalation)
+		}
+	}
+
+	fullPlanClient := agent(t, overHTTP(fullPlan))
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"watch_pull_request", map[string]any{"threadId": string(fullAccessTarget), "url": url7, "until": "merged"}},
+		{"unwatch_pull_request", map[string]any{"threadId": string(fullAccessTarget), "number": 8}},
+		{"link_pull_request", map[string]any{"threadId": string(fullAccessTarget), "url": url7}},
+	} {
+		text, isErr := call(t, fullPlanClient, tc.tool, tc.args)
+		if !isErr || !strings.Contains(text, string(mcpserver.ErrCodeInteractionModeEscalation)) {
+			t.Fatalf("%s from plan caller on default thread = (isErr=%v, %s), want %s", tc.tool, isErr, text, mcpserver.ErrCodeInteractionModeEscalation)
+		}
+	}
+
+	targetLinks, err := h.Store.ThreadLinks().ListPullRequests(ctx, fullAccessTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targetLinks) != 1 || targetLinks[0].Number != 8 || !targetLinks[0].Watching {
+		t.Fatalf("blocked cross-thread calls mutated target PR state: %+v", targetLinks)
+	}
+
+	supervisedClient := agent(t, overHTTP(supervised))
+	if text, isErr := call(t, supervisedClient, "watch_pull_request", map[string]any{"url": url7, "until": "merged"}); isErr {
+		t.Fatalf("same-thread watch failed: %s", text)
+	}
+	selfPR, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, supervisedID, "github.com", "example/app", 7)
+	if err != nil || !found || !selfPR.Watching || selfPR.WatchPermissionCeiling != nil {
+		t.Fatalf("same-thread watch stored unexpected state: found=%v pr=%+v err=%v", found, selfPR, err)
+	}
+
+	if text, isErr := call(t, supervisedClient, "watch_pull_request", map[string]any{"threadId": string(equalTarget), "url": url7, "until": "merged"}); isErr {
+		t.Fatalf("equal-privilege cross-thread watch failed: %s", text)
+	}
+	peerPR, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, equalTarget, "github.com", "example/app", 7)
+	wantCeiling := domain.PermissionCeiling{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault}
+	if err != nil || !found || !peerPR.Watching || peerPR.WatchPermissionCeiling == nil || *peerPR.WatchPermissionCeiling != wantCeiling {
+		t.Fatalf("cross-thread watch ceiling = %+v (found=%v err=%v), want %+v", peerPR.WatchPermissionCeiling, found, err, wantCeiling)
+	}
+
+	equalClient := agent(t, overHTTP(equalTools))
+	if text, isErr := call(t, equalClient, "watch_pull_request", map[string]any{"url": url7, "until": "merged"}); isErr {
+		t.Fatalf("same-thread rewatch failed: %s", text)
+	}
+	rewatchedPR, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, equalTarget, "github.com", "example/app", 7)
+	if err != nil || !found || !rewatchedPR.Watching || rewatchedPR.WatchPermissionCeiling != nil {
+		t.Fatalf("same-thread rewatch did not clear ceiling: found=%v pr=%+v err=%v", found, rewatchedPR, err)
+	}
+
+	if text, isErr := call(t, supervisedClient, "unwatch_pull_request", map[string]any{"threadId": string(equalTarget), "number": 7}); isErr {
+		t.Fatalf("equal-privilege cross-thread unwatch failed: %s", text)
+	}
+	unwatchedPR, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, equalTarget, "github.com", "example/app", 7)
+	if err != nil || !found || unwatchedPR.Watching || unwatchedPR.WatchPermissionCeiling != nil {
+		t.Fatalf("cross-thread unwatch left watching or ceiling set: found=%v pr=%+v err=%v", found, unwatchedPR, err)
+	}
+}

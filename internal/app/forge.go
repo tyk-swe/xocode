@@ -177,7 +177,7 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		if pr.State != domain.PullRequestStateOpen {
 			return result, fmt.Errorf("only open PRs can be watched")
 		}
-		watch, _, fail := forge.WatchPR(ctx, a.store, tid, pr, in.Until)
+		watch, _, fail := forge.WatchPR(ctx, a.store, tid, pr, in.Until, nil)
 		result.Linked, err = []domain.ThreadLinkedPullRequest{watch}, fail
 	case "unwatch":
 		_, err = forge.UnwatchPR(ctx, a.store, tid, id)
