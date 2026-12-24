@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -138,6 +139,70 @@ type GlobalExplicit struct {
 	StartFromOrigin bool
 }
 
+const (
+	TextGenProviderOpenAI           = "openai"
+	TextGenProviderAnthropic        = "anthropic"
+	TextGenProviderOpenRouter       = "openrouter"
+	TextGenProviderOllama           = "ollama"
+	TextGenProviderOpenAICompatible = "openai-compatible"
+)
+
+func ValidTextGenerationProvider(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "", TextGenProviderOpenAI, TextGenProviderAnthropic, TextGenProviderOpenRouter, TextGenProviderOllama, TextGenProviderOpenAICompatible:
+		return true
+	default:
+		return false
+	}
+}
+
+type TextGenerationModelsConfig struct {
+	Default     string `toml:"default,omitempty" json:"default,omitempty"`
+	ThreadTitle string `toml:"thread_title,omitempty" json:"threadTitle,omitempty"`
+	PRGuide     string `toml:"pr_guide,omitempty" json:"prGuide,omitempty"`
+	Commit      string `toml:"commit,omitempty" json:"commit,omitempty"`
+	Branch      string `toml:"branch,omitempty" json:"branch,omitempty"`
+	PRCopy      string `toml:"pr_copy,omitempty" json:"prCopy,omitempty"`
+}
+
+type TextGenerationConfig struct {
+	Provider  string                     `toml:"provider,omitempty" json:"provider,omitempty"`
+	BaseURL   string                     `toml:"base_url,omitempty" json:"baseUrl,omitempty"`
+	APIKeyEnv string                     `toml:"api_key_env,omitempty" json:"apiKeyEnv,omitempty"`
+	APIKeyRef domain.SecretRef           `toml:"api_key_ref,omitempty" json:"apiKeyRef,omitempty"`
+	Model     string                     `toml:"model,omitempty" json:"model,omitempty"`
+	Models    TextGenerationModelsConfig `toml:"models,omitempty" json:"models,omitempty"`
+}
+
+func (t TextGenerationConfig) NormalizedProvider() string {
+	return strings.ToLower(strings.TrimSpace(t.Provider))
+}
+
+func (t TextGenerationConfig) IsConfigured() bool {
+	return t.NormalizedProvider() != ""
+}
+
+func (t TextGenerationConfig) ModelFor(feature string) string {
+	var specific string
+	switch strings.ToLower(strings.TrimSpace(feature)) {
+	case "thread_title":
+		specific = t.Models.ThreadTitle
+	case "pr_guide":
+		specific = t.Models.PRGuide
+	case "commit":
+		specific = t.Models.Commit
+	case "branch":
+		specific = t.Models.Branch
+	case "pr_copy":
+		specific = t.Models.PRCopy
+	}
+	return cmp.Or(
+		strings.TrimSpace(specific),
+		strings.TrimSpace(t.Models.Default),
+		strings.TrimSpace(t.Model),
+	)
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -149,6 +214,7 @@ type Config struct {
 	Settlement                  SettlementConfig                                     `toml:"settlement" json:"settlement"`
 	WorktreeCleanup             WorktreeCleanupConfig                                `toml:"worktree_cleanup" json:"worktreeCleanup"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
+	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
@@ -296,6 +362,10 @@ func LoadFromDir(homeDir string) (Config, error) {
 	cfg.WorktreeCleanup.CleanMergedPR = cmp.Or(parsed.WorktreeCleanup.CleanMergedPR, cfg.WorktreeCleanup.CleanMergedPR)
 	cfg.WorktreeCleanup.ProtectDirty = cmp.Or(parsed.WorktreeCleanup.ProtectDirty, cfg.WorktreeCleanup.ProtectDirty)
 	if err := validateWorktreeCleanup(cfg.WorktreeCleanup); err != nil {
+		return Config{}, err
+	}
+	cfg.TextGeneration = normalizeTextGeneration(parsed.TextGeneration)
+	if err := validateTextGeneration(cfg.TextGeneration); err != nil {
 		return Config{}, err
 	}
 	if len(parsed.MCPServers) > 0 {
@@ -467,11 +537,50 @@ func validateWorktreeCleanup(w WorktreeCleanupConfig) error {
 	return nil
 }
 
+func normalizeTextGeneration(t TextGenerationConfig) TextGenerationConfig {
+	return TextGenerationConfig{
+		Provider:  t.NormalizedProvider(),
+		BaseURL:   strings.TrimSpace(t.BaseURL),
+		APIKeyEnv: strings.TrimSpace(t.APIKeyEnv),
+		APIKeyRef: domain.SecretRef(strings.TrimSpace(string(t.APIKeyRef))),
+		Model:     strings.TrimSpace(t.Model),
+		Models: TextGenerationModelsConfig{
+			Default:     strings.TrimSpace(t.Models.Default),
+			ThreadTitle: strings.TrimSpace(t.Models.ThreadTitle),
+			PRGuide:     strings.TrimSpace(t.Models.PRGuide),
+			Commit:      strings.TrimSpace(t.Models.Commit),
+			Branch:      strings.TrimSpace(t.Models.Branch),
+			PRCopy:      strings.TrimSpace(t.Models.PRCopy),
+		},
+	}
+}
+
+func validateTextGeneration(t TextGenerationConfig) error {
+	p := t.NormalizedProvider()
+	if !ValidTextGenerationProvider(p) {
+		return fmt.Errorf("invalid text_generation.provider %q", t.Provider)
+	}
+	baseURL := strings.TrimSpace(t.BaseURL)
+	if p == TextGenProviderOpenAICompatible && baseURL == "" {
+		return fmt.Errorf("text_generation.base_url is required for %s provider", TextGenProviderOpenAICompatible)
+	}
+	if baseURL != "" {
+		u, err := url.Parse(baseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("invalid text_generation.base_url %q: expected http or https URL", t.BaseURL)
+		}
+	}
+	return nil
+}
+
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
 		return err
 	}
 	if err := validateWorktreeCleanup(cfg.WorktreeCleanup); err != nil {
+		return err
+	}
+	if err := validateTextGeneration(cfg.TextGeneration); err != nil {
 		return err
 	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {

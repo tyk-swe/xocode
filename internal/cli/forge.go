@@ -117,6 +117,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 			f.StringVar(&in.Head, "head", "", "Source branch")
 			f.StringVar(&in.Base, "base", "", "Target branch")
 			f.BoolVar(&in.Draft, "draft", false, "Create a draft")
+			f.BoolVar(&in.Generate, "generate", false, "Generate PR title and body from local diff")
 		case "update":
 			f.BoolVar(&ready, "ready", false, "Mark ready for review, or draft with --ready=false")
 			f.StringVar(&in.State, "state", "", "Target state")

@@ -157,13 +157,15 @@ func (s *rootState) watchActivity(
 			return false
 		}
 		reconcileOnce := func() bool {
-			if announcePending(pendingRequests(watchCtx, a, opts.relevant)) {
-				return true
-			}
+			var progress *domain.ThreadProjection
 			if opts.showProgress && opts.progressThread != "" {
 				if proj, ok, err := a.GetThread(watchCtx, opts.progressThread); err == nil && ok {
 					emitProjectionProgress(proj)
+					progress = &proj
 				}
+			}
+			if announcePending(pendingRequests(watchCtx, a, opts.relevant, progress)) {
+				return true
 			}
 			if opts.showProgress && opts.watchWorkflow && opts.workflowRunID != "" {
 				if detail, ok, err := a.WorkflowRun(watchCtx, opts.workflowRunID); err == nil && ok {
@@ -380,6 +382,7 @@ func pendingRequests(
 	ctx context.Context,
 	a *client.Client,
 	relevant func(domain.ThreadShell) bool,
+	progress *domain.ThreadProjection,
 ) []domain.RuntimeRequest {
 	shells, err := a.ListThreads(ctx, app.ThreadFilter{IncludeSubagents: true})
 	if err != nil {
@@ -390,14 +393,12 @@ func pendingRequests(
 		if shell.PendingRuntimeRequest == nil || !relevant(shell) {
 			continue
 		}
-		proj, ok, err := a.GetThread(ctx, shell.ID)
-		if err != nil || !ok {
+		if progress != nil && shell.ID == progress.Thread.ID {
+			pending = append(pending, progress.RuntimeRequests...)
 			continue
 		}
-		for _, request := range proj.RuntimeRequests {
-			if request.Status == domain.RuntimeRequestPending {
-				pending = append(pending, request)
-			}
+		if proj, ok, err := a.GetThread(ctx, shell.ID); err == nil && ok {
+			pending = append(pending, proj.RuntimeRequests...)
 		}
 	}
 	return pending

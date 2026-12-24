@@ -28,6 +28,7 @@ type EngineConfig struct {
 	InterruptTimeout     time.Duration
 	Attachments          AttachmentRemover
 	Tools                ToolGateway
+	TextGen              TitleTextGenerator
 }
 
 type Engine struct {
@@ -99,6 +100,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		commandExecutor: e.commandExecutor,
 		health:          e.health,
 		registry:        cfg.Registry,
+		textGen:         cfg.TextGen,
 	}
 	e.Runs = Runs{
 		commandExecutor:          e.commandExecutor,

@@ -594,3 +594,60 @@ func TestUpdateSerializesConcurrentOfflineConfigEdits(t *testing.T) {
 		}
 	}
 }
+
+func TestTextGenerationConfigLoadValidateAndModelPrecedence(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	raw := `[text_generation]
+provider = "OpenRouter"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "openai/gpt-4o-mini"
+
+[text_generation.models]
+default = "anthropic/claude-haiku-4-5"
+thread_title = "google/gemini-2.5-flash"
+pr_guide = "openai/gpt-4.1-mini"
+commit = "openai/gpt-4o-mini"
+branch = "openai/gpt-4o-mini"
+pr_copy = "anthropic/claude-sonnet-4"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+	if cfg.TextGeneration.Provider != TextGenProviderOpenRouter {
+		t.Fatalf("provider = %q, want %q", cfg.TextGeneration.Provider, TextGenProviderOpenRouter)
+	}
+	if got := cfg.TextGeneration.ModelFor("thread_title"); got != "google/gemini-2.5-flash" {
+		t.Fatalf("thread_title model = %q", got)
+	}
+	if got := cfg.TextGeneration.ModelFor("pr_guide"); got != "openai/gpt-4.1-mini" {
+		t.Fatalf("pr_guide model = %q", got)
+	}
+	if got := cfg.TextGeneration.ModelFor("pr_copy"); got != "anthropic/claude-sonnet-4" {
+		t.Fatalf("pr_copy model = %q", got)
+	}
+	if got := cfg.TextGeneration.ModelFor("unknown"); got != "anthropic/claude-haiku-4-5" {
+		t.Fatalf("fallback default model = %q", got)
+	}
+
+	invalidCases := []struct {
+		name string
+		cfg  TextGenerationConfig
+	}{
+		{name: "unknown provider", cfg: TextGenerationConfig{Provider: "bogus"}},
+		{name: "openai-compatible missing base_url", cfg: TextGenerationConfig{Provider: TextGenProviderOpenAICompatible}},
+		{name: "invalid base_url", cfg: TextGenerationConfig{Provider: TextGenProviderOllama, BaseURL: "not-a-url"}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := DefaultConfig(t.TempDir())
+			c.TextGeneration = tc.cfg
+			if err := Validate(c); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
+	}
+}

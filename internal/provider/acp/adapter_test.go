@@ -2584,3 +2584,22 @@ func TestOpenSessionExportsToolFallbackEnvToAgentProcess(t *testing.T) {
 		}
 	})
 }
+
+func TestACPAdapterGenerateTextFallback(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := newTestACPAdapter(t, "standard")
+	reply, err := adapter.GenerateText(ctx, provider.TextRequest{
+		Prompt: "split_message_ids",
+		Model:  "model-fast",
+	})
+	if err != nil {
+		t.Fatalf("GenerateText: %v", err)
+	}
+	if reply != "First part.Second part." {
+		t.Fatalf("reply = %q, want %q", reply, "First part.Second part.")
+	}
+}

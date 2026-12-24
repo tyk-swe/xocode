@@ -44,6 +44,7 @@ func (a *App) serveTools() error {
 			return a.openTracker(ctx, tracker)
 		},
 		PRGuides:     a.prGuides,
+		TextGen:      a.textGen,
 		Config:       a.Config,
 		UpdateConfig: a.UpdateConfig,
 	})

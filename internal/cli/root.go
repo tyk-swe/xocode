@@ -306,6 +306,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 
 	root.AddCommand(
 		newPRCmd(st),
+		newGitCmd(st),
 		newIssueCmd(st),
 		newScheduleCmd(st),
 		newServeCmd(st),

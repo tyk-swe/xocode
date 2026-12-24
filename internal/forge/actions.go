@@ -24,6 +24,7 @@ type PRRequest struct {
 	Title, Body                                           *string
 	Ready                                                 *bool
 	Draft                                                 bool
+	Generate                                              bool
 	Labels, RemoveLabels, Reviewers                       []string
 	ReviewThread, Verdict, ExpectedHeadSHA, Method, Check string
 	Comments                                              []ReviewLineComment

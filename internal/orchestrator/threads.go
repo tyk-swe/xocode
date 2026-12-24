@@ -17,6 +17,7 @@ type Threads struct {
 	*commandExecutor
 	health   context.Context
 	registry *provider.Registry
+	textGen  TitleTextGenerator
 }
 
 type CreateThreadInput struct {
