@@ -386,18 +386,19 @@ func (m Model) openPermissions() (Model, tea.Cmd) {
 func (m Model) permissionItems() []dialog.Item[intent] {
 	_, _, current, _ := m.currentSelectionSnapshot()
 	capabilities := m.activeCapabilities()
-	items := make([]dialog.Item[intent], len(permissionModeSpecs))
-	for i, spec := range permissionModeSpecs {
+	specs := domain.RuntimeModes()
+	items := make([]dialog.Item[intent], len(specs))
+	for i, spec := range specs {
 		item := dialog.Item[intent]{
-			Key:         string(spec.mode),
-			Title:       spec.label,
-			Description: spec.description,
-			Current:     spec.mode == current,
-			Intent:      func(m Model) (Model, tea.Cmd) { return m.setPermissions(spec.mode) },
+			Key:         string(spec.Mode),
+			Title:       spec.Label,
+			Description: spec.Description,
+			Current:     spec.Mode == current,
+			Intent:      func(m Model) (Model, tea.Cmd) { return m.setPermissions(spec.Mode) },
 		}
-		supported := spec.mode == domain.RuntimeModeApprovalRequired
+		supported := spec.Mode == domain.RuntimeModeApprovalRequired
 		if capabilities != nil {
-			supported = capabilities.SupportsRuntimeMode(spec.mode)
+			supported = capabilities.SupportsRuntimeMode(spec.Mode)
 		}
 		if !supported {
 			item.Disabled, item.Hint = true, "unsupported"
@@ -414,23 +415,17 @@ func (m Model) openMode() (Model, tea.Cmd) {
 func (m Model) modeItems() []dialog.Item[intent] {
 	_, _, _, current := m.currentSelectionSnapshot()
 	capabilities := m.activeCapabilities()
-	modes := []struct {
-		mode               domain.InteractionMode
-		title, description string
-	}{
-		{domain.InteractionModeDefault, "Build", "Make changes and run commands"},
-		{domain.InteractionModePlan, "Plan", "Propose a plan before changing anything"},
-	}
+	modes := domain.InteractionModes()
 	items := make([]dialog.Item[intent], len(modes))
 	for i, entry := range modes {
 		item := dialog.Item[intent]{
-			Key:         string(entry.mode),
-			Title:       entry.title,
-			Description: entry.description,
-			Current:     entry.mode == current,
-			Intent:      func(m Model) (Model, tea.Cmd) { return m.setInteraction(entry.mode) },
+			Key:         string(entry.Mode),
+			Title:       entry.Label,
+			Description: entry.Description,
+			Current:     entry.Mode == current,
+			Intent:      func(m Model) (Model, tea.Cmd) { return m.setInteraction(entry.Mode) },
 		}
-		if capabilities != nil && !capabilities.SupportsInteractionMode(entry.mode) {
+		if capabilities != nil && !capabilities.SupportsInteractionMode(entry.Mode) {
 			item.Disabled, item.Hint = true, "unsupported"
 		}
 		items[i] = item

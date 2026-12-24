@@ -42,18 +42,9 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Projects:          %d\n", report.ProjectCount)
 				fmt.Fprintf(out, "Threads:           %d active, %d archived, %d deleted\n",
 					report.ThreadCount, report.ArchivedThreadCount, report.DeletedThreadCount)
-				fmt.Fprintf(out, "Events / Receipts: %d events, %d receipts\n", report.EventCount, report.ReceiptCount)
+				fmt.Fprintf(out, "History Records:   %d events, %d command records\n", report.EventCount, report.ReceiptCount)
 				fmt.Fprintf(out, "Workflows:         %d runs, %d pending asks\n", report.WorkflowRunCount, report.PendingWorkflowAsks)
-
-				if len(report.OutboxCounts) == 0 {
-					fmt.Fprintln(out, "Outbox Effects:    0")
-				} else {
-					parts := make([]string, 0, len(report.OutboxCounts))
-					for _, k := range slices.Sorted(maps.Keys(report.OutboxCounts)) {
-						parts = append(parts, fmt.Sprintf("%s=%d", k, report.OutboxCounts[k]))
-					}
-					fmt.Fprintf(out, "Outbox Effects:    %s\n", strings.Join(parts, ", "))
-				}
+				fmt.Fprintf(out, "Background Queue:  %s\n", formatDoctorQueueHealth(report.OutboxCounts))
 
 				fmt.Fprintf(out, "Providers:         %d\n", len(report.Providers))
 				for _, p := range report.Providers {
@@ -74,7 +65,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				if report.Fix.Applied {
 					fmt.Fprintf(out, "\nFixes Applied:\n")
 					fmt.Fprintf(out, "  VACUUM:                  %v\n", report.Fix.Vacuumed)
-					fmt.Fprintf(out, "  Pruned Outbox Rows:      %d\n", report.Fix.PrunedOutboxRows)
+					fmt.Fprintf(out, "  Pruned Queue Rows:       %d\n", report.Fix.PrunedOutboxRows)
 					fmt.Fprintf(out, "  Pruned Checkpoint Refs:  %d\n", report.Fix.PrunedCheckpointRefs)
 					fmt.Fprintf(out, "  Pruned Worktree Repos:   %d\n", report.Fix.PrunedWorktreeRepos)
 				}
@@ -83,6 +74,24 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Run SQLite VACUUM and prune stale outbox rows, orphan checkpoint refs, and stale worktrees")
+	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Run SQLite VACUUM and prune stale background queue rows, orphan checkpoint refs, and stale worktrees")
 	return cmd
+}
+
+func formatDoctorQueueHealth(counts map[string]int64) string {
+	if len(counts) == 0 {
+		return "healthy (idle)"
+	}
+	parts := make([]string, 0, len(counts))
+	for _, k := range slices.Sorted(maps.Keys(counts)) {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
+	}
+	summary := strings.Join(parts, ", ")
+	if counts["failed"] > 0 {
+		return fmt.Sprintf("attention needed (%s; run `xocode doctor --fix` to prune stale entries)", summary)
+	}
+	if counts["pending"] > 0 || counts["running"] > 0 {
+		return fmt.Sprintf("active (%s)", summary)
+	}
+	return fmt.Sprintf("healthy (%s)", summary)
 }

@@ -631,9 +631,15 @@ func printPendingWorkflowAsks(out io.Writer, invocation string, runID domain.Wor
 
 func newWorkflowStoreCmd(st *rootState) *cobra.Command {
 	group := &cobra.Command{Use: "store", Short: "Read and write the shared workflow store"}
+	storeShort := map[string]string{
+		"list":   "List workflow store entries",
+		"get":    "Get a workflow store entry",
+		"set":    "Set a workflow store entry",
+		"delete": "Delete a workflow store entry",
+	}
 	for _, name := range []string{"list", "get", "set", "delete"} {
 		var prefix string
-		c := &cobra.Command{Use: name + " <key>", Short: "Workflow store " + name, Args: cobra.ExactArgs(1)}
+		c := &cobra.Command{Use: name + " <key>", Short: storeShort[name], Args: cobra.ExactArgs(1)}
 		switch name {
 		case "list":
 			c.Use, c.Args = "list [prefix]", cobra.MaximumNArgs(1)
@@ -693,7 +699,7 @@ func newHooksCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeList(st, cmd, hooks, "No hooks", "WORKFLOW\tHOOK", func(w io.Writer, h workflow.Hook) { fmt.Fprintf(w, "%s\t%s\t%s\n", h.Workflow, h.Name, h.URL) })
+			return writeList(st, cmd, hooks, "No hooks", "WORKFLOW\tHOOK\tURL", func(w io.Writer, h workflow.Hook) { fmt.Fprintf(w, "%s\t%s\t%s\n", h.Workflow, h.Name, h.URL) })
 		})
 	}
 	group.RunE = run

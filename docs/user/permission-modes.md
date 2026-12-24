@@ -1,15 +1,15 @@
 # Permission modes
 
-Permission modes control when an agent must ask for your approval before running commands or editing files. Set them per thread in the TUI with `Ctrl+X` `P` (or `/permissions`, `/mode`), or from the CLI with `xocode thread mode <thread-id> --mode <runtime-mode> --interaction <default|plan>`.
+Permission modes control when an agent must ask for your approval before running commands or editing files. Set them per thread in the TUI with `Ctrl+X` `P` (or `/permissions`, `/mode`), or from the CLI with `xocode thread mode <thread-id> --mode <runtime-mode> --interaction <default|plan>` (or `xocode config set runtime_mode <mode>`). CLI flags, `config set`, and TUI `/mode` accept both canonical values and friendly aliases case-insensitively.
 
-| Label | CLI value | Behavior |
-| --- | --- | --- |
-| **Supervised** | `approval-required` | Requests approval for commands and file changes. |
-| **Auto-accept edits** | `auto-accept-edits` | Approves workspace file edits automatically and asks for other actions. |
-| **Auto** | `auto` | Uses automatic review where the provider supports it. |
-| **Full access** | `full-access` | Runs commands and edits without approval prompts. |
+| Label | Canonical value | Accepted aliases | Behavior |
+| --- | --- | --- | --- |
+| **Supervised** | `approval-required` | `supervised`, `approval` | Requests approval for commands and file changes. |
+| **Auto-accept edits** | `auto-accept-edits` | `auto-edits`, `auto-edit` | Approves workspace file edits automatically and asks for other actions. |
+| **Auto** | `auto` | `auto` | Uses automatic review where the provider supports it. |
+| **Full access** | `full-access` | `full` | Runs commands and edits without approval prompts. |
 
-Build (`default`) and Plan (`plan`) interaction modes are separate from permission modes. Toggle them with `Shift+Tab` or `/plan`.
+Build (`default`, alias `build`) and Plan (`plan`) interaction modes are separate from permission modes. Toggle them with `Shift+Tab` or `/plan`, or pass `--interaction build` or `--interaction plan` on the CLI.
 
 ## When changes take effect
 

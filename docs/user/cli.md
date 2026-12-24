@@ -3,7 +3,7 @@
 Global flags available on every command:
 
 - `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
-- `--json`: Emit machine-readable JSON output.
+- `--json`: Emit machine-readable JSON output. Without `--json`, commands print concise human-readable summaries or tables, and pagination hints are written to stderr so stdout stays clean for piping.
 
 Run `xocode --help` or `xocode <command> --help` for full flags.
 
@@ -55,8 +55,8 @@ xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--fast] [--steer | --queue]
                                            [--attach <path>]... [-f <file>]
                                            [--wait=false | --output-only] [-q]
-xocode thread list [--project <id|path>] [--all]
-xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived] [--limit <n>] [--offset <n>]
+xocode thread list [--project <id|path>] [--all | --archived]
+xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived | --all] [--limit <n>] [--offset <n>]
 xocode thread snooze <thread-id> --until <time-or-duration>
 xocode thread unsnooze|read|unread <thread-id>
 xocode thread show <thread-id>
@@ -86,7 +86,7 @@ xocode thread queue cancel <thread-id> <run-id>
 
 When `thread start`, `thread send`, `thread retry`, `thread queue resume`, `thread queue start`, `workflow run`, `workflow resume`, `workflow signal`, `workflow withdraw`, or `workflow answer --resume` waits with `--json` and work blocks on an approval or question, the command exits with status 2 and prints JSON with `status` set to `needs_input` and the pending `request`. Use `request.threadId` and `request.id` to respond, including when a child thread or workflow step needs input. The server keeps the work alive. Without `--json`, the command streams progress to stderr, prints approval or answer instructions, and keeps waiting.
 
-A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates and status lines on stderr. Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
+A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates and status lines on stderr. Mode flags (`--mode`, `--interaction`, and `config set runtime_mode` or `interaction_mode`) accept both canonical values and friendly labels case-insensitively (`supervised` or `approval`, `auto-edits` or `auto-edit`, `auto`, `full`, `build`, `plan`). Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
 
 ## Checkpoints
 

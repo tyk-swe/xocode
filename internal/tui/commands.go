@@ -550,16 +550,13 @@ func (m Model) setMode(args []string) (Model, tea.Cmd) {
 	if len(args) == 0 {
 		return m.openMode()
 	}
-	arg := strings.ToLower(strings.TrimSpace(args[0]))
-	if arg == "build" {
-		return m.setInteraction(domain.InteractionModeDefault)
-	}
-	if interaction := domain.InteractionMode(arg); interaction == domain.InteractionModeDefault || interaction == domain.InteractionModePlan {
+	arg := strings.TrimSpace(args[0])
+	if interaction, err := domain.ParseInteractionMode(arg); err == nil {
 		return m.setInteraction(interaction)
 	}
-	mode := normalizeRuntimeModeArg(arg)
-	if !domain.ValidRuntimeMode(mode) {
-		return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use supervised, auto-edits, auto, full, build, plan)", arg))
+	mode, err := domain.ParseRuntimeMode(arg)
+	if err != nil {
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown mode %q (use %s, %s)", arg, domain.ValidRuntimeModesDescription(), domain.ValidInteractionModesDescription()))
 	}
 	return m.setPermissions(mode)
 }

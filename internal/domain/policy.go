@@ -42,6 +42,83 @@ var runtimeModeRank = map[RuntimeMode]int{
 	RuntimeModeFullAccess:       3,
 }
 
+type RuntimeModeInfo struct {
+	Mode        RuntimeMode
+	Label       string
+	Description string
+	Aliases     []string
+	Dangerous   bool
+}
+
+var runtimeModeCatalog = []RuntimeModeInfo{
+	{
+		Mode:        RuntimeModeApprovalRequired,
+		Label:       "Supervised",
+		Description: "Ask before commands and file changes",
+		Aliases:     []string{"supervised", "approval"},
+	},
+	{
+		Mode:        RuntimeModeAutoAcceptEdits,
+		Label:       "Auto-accept edits",
+		Description: "Approve edits, ask for the rest",
+		Aliases:     []string{"auto-edits", "auto-edit"},
+	},
+	{
+		Mode:        RuntimeModeAuto,
+		Label:       "Auto",
+		Description: "Approve routine actions",
+	},
+	{
+		Mode:        RuntimeModeFullAccess,
+		Label:       "Full access",
+		Description: "Never ask",
+		Aliases:     []string{"full"},
+		Dangerous:   true,
+	},
+}
+
+func RuntimeModes() []RuntimeModeInfo {
+	out := make([]RuntimeModeInfo, len(runtimeModeCatalog))
+	for i, info := range runtimeModeCatalog {
+		info.Aliases = slices.Clone(info.Aliases)
+		out[i] = info
+	}
+	return out
+}
+
+func RuntimeModeInfoFor(m RuntimeMode) RuntimeModeInfo {
+	if i := slices.IndexFunc(runtimeModeCatalog, func(info RuntimeModeInfo) bool { return info.Mode == m }); i >= 0 {
+		info := runtimeModeCatalog[i]
+		info.Aliases = slices.Clone(info.Aliases)
+		return info
+	}
+	info := runtimeModeCatalog[0]
+	info.Aliases = slices.Clone(info.Aliases)
+	return info
+}
+
+func ParseRuntimeMode(raw string) (RuntimeMode, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	for _, info := range runtimeModeCatalog {
+		if v == string(info.Mode) || slices.Contains(info.Aliases, v) {
+			return info.Mode, nil
+		}
+	}
+	return "", fmt.Errorf("invalid runtime mode %q (expected %s)", raw, ValidRuntimeModesDescription())
+}
+
+func ValidRuntimeModesDescription() string {
+	parts := make([]string, len(runtimeModeCatalog))
+	for i, info := range runtimeModeCatalog {
+		if len(info.Aliases) > 0 {
+			parts[i] = fmt.Sprintf("%s (%s)", info.Mode, info.Aliases[0])
+		} else {
+			parts[i] = string(info.Mode)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
 func ValidRuntimeMode(m RuntimeMode) bool {
 	_, ok := runtimeModeRank[m]
 	return ok
@@ -78,6 +155,69 @@ const (
 
 	DefaultInteractionMode InteractionMode = InteractionModeDefault
 )
+
+type InteractionModeInfo struct {
+	Mode        InteractionMode
+	Label       string
+	Description string
+	Aliases     []string
+}
+
+var interactionModeCatalog = []InteractionModeInfo{
+	{
+		Mode:        InteractionModeDefault,
+		Label:       "Build",
+		Description: "Make changes and run commands",
+		Aliases:     []string{"build"},
+	},
+	{
+		Mode:        InteractionModePlan,
+		Label:       "Plan",
+		Description: "Propose a plan before changing anything",
+	},
+}
+
+func InteractionModes() []InteractionModeInfo {
+	out := make([]InteractionModeInfo, len(interactionModeCatalog))
+	for i, info := range interactionModeCatalog {
+		info.Aliases = slices.Clone(info.Aliases)
+		out[i] = info
+	}
+	return out
+}
+
+func InteractionModeInfoFor(m InteractionMode) InteractionModeInfo {
+	if i := slices.IndexFunc(interactionModeCatalog, func(info InteractionModeInfo) bool { return info.Mode == m }); i >= 0 {
+		info := interactionModeCatalog[i]
+		info.Aliases = slices.Clone(info.Aliases)
+		return info
+	}
+	info := interactionModeCatalog[0]
+	info.Aliases = slices.Clone(info.Aliases)
+	return info
+}
+
+func ParseInteractionMode(raw string) (InteractionMode, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	for _, info := range interactionModeCatalog {
+		if v == string(info.Mode) || slices.Contains(info.Aliases, v) {
+			return info.Mode, nil
+		}
+	}
+	return "", fmt.Errorf("invalid interaction mode %q (expected %s)", raw, ValidInteractionModesDescription())
+}
+
+func ValidInteractionModesDescription() string {
+	parts := make([]string, len(interactionModeCatalog))
+	for i, info := range interactionModeCatalog {
+		if len(info.Aliases) > 0 {
+			parts[i] = fmt.Sprintf("%s (%s)", info.Mode, info.Aliases[0])
+		} else {
+			parts[i] = string(info.Mode)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
 
 func ValidInteractionMode(m InteractionMode) bool {
 	return m == InteractionModeDefault || m == InteractionModePlan

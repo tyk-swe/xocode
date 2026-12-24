@@ -11,27 +11,6 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-type permissionModeSpec struct {
-	mode        domain.RuntimeMode
-	label       string
-	description string
-	dangerous   bool
-}
-
-var permissionModeSpecs = []permissionModeSpec{
-	{mode: domain.RuntimeModeApprovalRequired, label: "Supervised", description: "Ask before commands and file changes"},
-	{mode: domain.RuntimeModeAutoAcceptEdits, label: "Auto-accept edits", description: "Approve edits, ask for the rest"},
-	{mode: domain.RuntimeModeAuto, label: "Auto", description: "Approve routine actions"},
-	{mode: domain.RuntimeModeFullAccess, label: "Full access", description: "Never ask", dangerous: true},
-}
-
-func permissionSpecForMode(mode domain.RuntimeMode) permissionModeSpec {
-	if i := slices.IndexFunc(permissionModeSpecs, func(s permissionModeSpec) bool { return s.mode == mode }); i >= 0 {
-		return permissionModeSpecs[i]
-	}
-	return permissionModeSpecs[0]
-}
-
 func providerName(instance provider.ProbeResult) string {
 	return cmp.Or(strings.TrimSpace(instance.DisplayName), string(instance.InstanceID))
 }

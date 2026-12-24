@@ -164,14 +164,22 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 				if worktreeChanged {
 					worktree = &useWorktree
 				}
-				runtimeMode := domain.RuntimeMode(strings.TrimSpace(modeFlag))
-				if runtimeMode != "" && !domain.ValidRuntimeMode(runtimeMode) {
-					return fmt.Errorf("invalid runtime mode %q", runtimeMode)
+				var runtimeMode domain.RuntimeMode
+				if strings.TrimSpace(modeFlag) != "" {
+					parsed, err := domain.ParseRuntimeMode(modeFlag)
+					if err != nil {
+						return err
+					}
+					runtimeMode = parsed
 				}
 
-				interactionMode := domain.InteractionMode(strings.TrimSpace(interactionFlag))
-				if interactionMode != "" && !domain.ValidInteractionMode(interactionMode) {
-					return fmt.Errorf("invalid interaction mode %q", interactionMode)
+				var interactionMode domain.InteractionMode
+				if strings.TrimSpace(interactionFlag) != "" {
+					parsed, err := domain.ParseInteractionMode(interactionFlag)
+					if err != nil {
+						return err
+					}
+					interactionMode = parsed
 				}
 				proj, err := a.CreateThread(ctx, app.CreateThreadInput{References: refs,
 					Scratch:   scratch,
@@ -234,8 +242,8 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
-	cmd.Flags().StringVar(&modeFlag, "mode", "", "Runtime permission mode (approval-required, auto-accept-edits, auto, full-access)")
-	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode (default, plan)")
+	cmd.Flags().StringVar(&modeFlag, "mode", "", "Runtime permission mode ("+domain.ValidRuntimeModesDescription()+")")
+	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode ("+domain.ValidInteractionModesDescription()+")")
 	cmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate thread in a dedicated Git worktree")
 	cmd.Flags().StringVar(&branchFlag, "branch", "", "Branch name when creating a worktree")
 	cmd.Flags().StringVar(&baseBranchFlag, "base", "", "Base Git ref when creating a worktree")
@@ -480,8 +488,9 @@ func formatThreadListStatus(s domain.ThreadShell) string {
 
 func newThreadListCmd(st *rootState) *cobra.Command {
 	var (
-		projectFlag string
-		includeAll  bool
+		projectFlag     string
+		includeAll      bool
+		includeArchived bool
 	)
 
 	cmd := &cobra.Command{
@@ -492,7 +501,7 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 			return withResolved(cmd, st.withClient, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, projectID domain.ProjectID) error {
 				shells, err := a.ListThreads(ctx, app.ThreadFilter{
 					ProjectID:       projectID,
-					IncludeArchived: includeAll,
+					IncludeArchived: includeAll || includeArchived,
 				})
 				if err != nil {
 					return err
@@ -527,6 +536,7 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Filter by project ID, path, or title")
 	cmd.Flags().BoolVar(&includeAll, "all", false, "Include archived threads")
+	cmd.Flags().BoolVar(&includeArchived, "archived", false, "Include archived threads (alias for --all)")
 	return cmd
 }
 
@@ -971,16 +981,26 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 		Short: "Update a thread's runtime permission mode and/or interaction mode",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			runtimeMode := domain.RuntimeMode(strings.TrimSpace(runtimeFlag))
-			interactionMode := domain.InteractionMode(strings.TrimSpace(interactionFlag))
-			if runtimeMode == "" && interactionMode == "" {
+			rawRuntime := strings.TrimSpace(runtimeFlag)
+			rawInteraction := strings.TrimSpace(interactionFlag)
+			if rawRuntime == "" && rawInteraction == "" {
 				return fmt.Errorf("provide --mode and/or --interaction")
 			}
-			if runtimeMode != "" && !domain.ValidRuntimeMode(runtimeMode) {
-				return fmt.Errorf("invalid runtime mode %q", runtimeMode)
+			var runtimeMode domain.RuntimeMode
+			if rawRuntime != "" {
+				parsed, err := domain.ParseRuntimeMode(rawRuntime)
+				if err != nil {
+					return err
+				}
+				runtimeMode = parsed
 			}
-			if interactionMode != "" && !domain.ValidInteractionMode(interactionMode) {
-				return fmt.Errorf("invalid interaction mode %q", interactionMode)
+			var interactionMode domain.InteractionMode
+			if rawInteraction != "" {
+				parsed, err := domain.ParseInteractionMode(rawInteraction)
+				if err != nil {
+					return err
+				}
+				interactionMode = parsed
 			}
 			return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
 				if _, err := a.Submit(ctx, choices.Modes(tid, runtimeMode, interactionMode)); err != nil {
@@ -1001,8 +1021,8 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&runtimeFlag, "mode", "", "Runtime permission mode (approval-required, auto-accept-edits, auto, full-access)")
-	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode (default, plan)")
+	cmd.Flags().StringVar(&runtimeFlag, "mode", "", "Runtime permission mode ("+domain.ValidRuntimeModesDescription()+")")
+	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode ("+domain.ValidInteractionModesDescription()+")")
 	return cmd
 }
 
@@ -1401,9 +1421,16 @@ func latestAssistantMessage(proj domain.ThreadProjection, runID *domain.RunID) s
 	return ""
 }
 
+var inboxSubcommandShort = map[string]string{
+	"snooze":   "Snooze a thread until a later time",
+	"unsnooze": "Unsnooze a thread",
+	"read":     "Mark a thread as read",
+	"unread":   "Mark a thread as unread",
+}
+
 func newInboxCmd(st *rootState, name string, action domain.CommandType) *cobra.Command {
 	var until string
-	cmd := &cobra.Command{Use: name + " <id>", Short: "Mark a thread " + name, Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: name + " <id>", Short: inboxSubcommandShort[name], Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		if name == "snooze" && until == "" {
 			return fmt.Errorf("provide --until with a time or duration")
 		}
@@ -1423,10 +1450,12 @@ func newInboxCmd(st *rootState, name string, action domain.CommandType) *cobra.C
 
 func newSearchCmd(st *rootState) *cobra.Command {
 	var project, thread string
+	var includeAll bool
 	var opts orchestrator.SearchInput
 	c := &cobra.Command{Use: "search <query>", Short: "Search metadata and messages, or page through matching messages in one thread", Args: cobra.MinimumNArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		return withResolved(cmd, st.withClient, project, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, pid domain.ProjectID) error {
 			in := opts
+			in.IncludeArchived = opts.IncludeArchived || includeAll
 			in.ProjectID, in.Query = pid, strings.Join(args, " ")
 			if thread != "" {
 				id, err := resolveThreadID(ctx, a, thread)
@@ -1449,7 +1478,7 @@ func newSearchCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "%s  %s  %s %s  %s\n", hit.ThreadID, hit.Title, hit.Source, hit.MessageID, truncateText(hit.Snippet, 240))
 			}
 			if page.Next != 0 {
-				fmt.Fprintf(cmd.OutOrStdout(), "More results with --offset %d\n", page.Next)
+				fmt.Fprintf(cmd.ErrOrStderr(), "More results with --offset %d\n", page.Next)
 			}
 			return nil
 		})
@@ -1458,6 +1487,7 @@ func newSearchCmd(st *rootState) *cobra.Command {
 	f.StringVar(&project, "project", "", "Filter by project")
 	f.StringVar(&thread, "thread", "", "Return individual messages from this thread")
 	f.BoolVar(&opts.IncludeArchived, "archived", false, "Include archived threads")
+	f.BoolVar(&includeAll, "all", false, "Include archived threads (alias for --archived)")
 	f.IntVar(&opts.Offset, "offset", 0, "Skip matching results")
 	f.IntVar(&opts.Limit, "limit", 20, "Results per page (1 to 100)")
 	return c

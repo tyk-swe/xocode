@@ -26,6 +26,63 @@ func TestRuntimeModeValidationAndCeiling(t *testing.T) {
 	}
 }
 
+func TestParseRuntimeAndInteractionModes(t *testing.T) {
+	runtimeCases := map[string]RuntimeMode{
+		"approval-required": RuntimeModeApprovalRequired,
+		"SUPERVISED":        RuntimeModeApprovalRequired,
+		" approval ":        RuntimeModeApprovalRequired,
+		"auto-accept-edits": RuntimeModeAutoAcceptEdits,
+		"Auto-Edits":        RuntimeModeAutoAcceptEdits,
+		"auto-edit":         RuntimeModeAutoAcceptEdits,
+		"AUTO":              RuntimeModeAuto,
+		"full-access":       RuntimeModeFullAccess,
+		"Full":              RuntimeModeFullAccess,
+	}
+	for raw, want := range runtimeCases {
+		got, err := ParseRuntimeMode(raw)
+		if err != nil || got != want {
+			t.Fatalf("ParseRuntimeMode(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	if _, err := ParseRuntimeMode("bogus"); err == nil {
+		t.Fatal("expected invalid runtime mode error")
+	} else {
+		for _, want := range []string{"approval-required", "supervised", "auto-accept-edits", "auto-edits", "auto", "full-access", "full"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("ParseRuntimeMode error missing %q: %v", want, err)
+			}
+		}
+	}
+
+	interactionCases := map[string]InteractionMode{
+		"default": InteractionModeDefault,
+		"BUILD":   InteractionModeDefault,
+		" plan ":  InteractionModePlan,
+	}
+	for raw, want := range interactionCases {
+		got, err := ParseInteractionMode(raw)
+		if err != nil || got != want {
+			t.Fatalf("ParseInteractionMode(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	if _, err := ParseInteractionMode("bogus"); err == nil {
+		t.Fatal("expected invalid interaction mode error")
+	} else {
+		for _, want := range []string{"default", "build", "plan"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("ParseInteractionMode error missing %q: %v", want, err)
+			}
+		}
+	}
+
+	if got := RuntimeModeInfoFor(RuntimeModeFullAccess); got.Label != "Full access" || !got.Dangerous {
+		t.Fatalf("unexpected full-access info: %+v", got)
+	}
+	if got := InteractionModeInfoFor(InteractionModeDefault); got.Label != "Build" {
+		t.Fatalf("unexpected default interaction info: %+v", got)
+	}
+}
+
 func TestCapabilitiesHelpers(t *testing.T) {
 	var empty ProviderCapabilities
 	if !empty.SupportsRuntimeMode(RuntimeModeApprovalRequired) {
