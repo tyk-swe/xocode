@@ -61,6 +61,7 @@ const (
 	ThemeSet         ID = "theme.set"
 	StatusOpen       ID = "status.open"
 	UsageOpen        ID = "usage.open"
+	ErrorsOpen       ID = "errors.open"
 	SubagentsOpen    ID = "subagents.open"
 	WorkflowsOpen    ID = "workflows.open"
 	StateRefresh     ID = "state.refresh"
@@ -196,6 +197,7 @@ var commands = []Command{
 	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]"},
 	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
+	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
 	{ID: CheckpointsOpen, Category: CategoryView, Title: "Show checkpoints", Slash: "checkpoints", Aliases: []string{"checkpoint", "timeline"}},
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},

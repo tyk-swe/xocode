@@ -215,6 +215,13 @@ func (m Model) statusRight() []string {
 	case m.activeThreadID == "":
 		hints = append(hints, keyHint(palette, "shift+tab", "mode"))
 	}
+	if len(m.backgroundOps) > 0 {
+		label := m.backgroundOps[len(m.backgroundOps)-1].title
+		if len(m.backgroundOps) > 1 {
+			label = fmt.Sprintf("%d operations running", len(m.backgroundOps))
+		}
+		hints = append(hints, ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)+" "+oneLine(label)))
+	}
 	if waiting := m.threadsAwaitingInput(); waiting > 0 {
 		hints = append(hints, ui.Fg(palette.Warning).Render(fmt.Sprintf("%d waiting %s l", waiting, keymap.LeaderKey)))
 	}
@@ -285,7 +292,7 @@ func (m Model) animating() bool {
 	loadingThread := m.threadLoading || (m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr == "")
 	loadingDiff := m.diff != nil && !m.diff.loaded
 	reconnecting := m.connState == ConnectionReconnecting
-	return m.activeRunInProgress() ||
+	return m.activeRunInProgress() || len(m.backgroundOps) > 0 ||
 		(listing && slices.ContainsFunc(m.threads, isWorkingThread)) ||
 		loadingModal || loadingThread || loadingDiff || reconnecting
 }

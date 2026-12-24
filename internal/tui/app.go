@@ -96,6 +96,8 @@ type Model struct {
 	toastText         string
 	toastLevel        toastKind
 	toastID           int
+	errorLog          []errorLogEntry
+	backgroundOps     []backgroundOp
 	discoveringModels bool
 	scanning          bool
 	scanFrame         int
@@ -233,6 +235,11 @@ func programOptions(ctx context.Context, environ uv.Environ) []tea.ProgramOption
 }
 
 func (m Model) Close() {
+	for _, d := range m.dialogs {
+		if l, ok := d.(*loadingDialog); ok && !l.submitting && l.cancel != nil {
+			l.cancel()
+		}
+	}
 	if m.suggestCancel != nil {
 		m.suggestCancel()
 	}
@@ -349,7 +356,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.err != nil {
-			return m, m.setToast(toastError, msg.err.Error())
+			return m, m.setToast(toastError, formatError(msg.err))
 		}
 		return m.withComposer(m.composer.WithChoices(msg.choices)), nil
 	case searchResult:
@@ -393,7 +400,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case providersLoadedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Provider probe failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Provider probe failed", msg.err))
 		}
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
@@ -402,7 +409,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case favoritesLoadedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Favorite models: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Favorite models", msg.err))
 		}
 		m.favoriteModels = msg.favorites
 		return m, nil
@@ -426,7 +433,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.threadLoading = false
 		if msg.err != nil {
 			m.threadLoadErr = msg.err.Error()
-			return m, m.setToast(toastError, "Failed to load thread: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to load thread", msg.err))
 		}
 		m.threadLoadErr = ""
 		return m.applyThreadProjection(msg.projection, msg.revision)
@@ -438,7 +445,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lost.origin, lost.hasOrigin = msg.origin, true
 			}
 			m = m.recover(lost)
-			return m, m.setToast(toastError, "Create thread failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Create thread failed", msg.err))
 		}
 		if msg.origin != m.origin() {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
@@ -449,7 +456,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadForkedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Fork failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Fork failed", msg.err))
 		}
 		toastCmd := m.setToast(toastSuccess, "Forked thread: "+msg.projection.Thread.Title)
 		if msg.origin != m.origin() {
@@ -466,7 +473,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMergedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Merge back failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Merge back failed", msg.err))
 		}
 		if msg.origin != m.origin() {
 			return m, m.setToast(toastSuccess, "Merged back into "+msg.parent.Thread.Title)
@@ -483,7 +490,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lost.editingRun = ""
 			}
 			m = m.recover(lost)
-			return m, m.setToast(toastError, msg.err.Error())
+			return m, m.setToast(toastError, formatError(msg.err))
 		}
 		var cmds []tea.Cmd
 		if msg.notice != "" {
@@ -501,7 +508,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case projectAddedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Add project failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Add project failed", msg.err))
 		}
 		m.upsertProject(msg.project)
 		m.initialProject = msg.project.ID
@@ -510,7 +517,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case workflowsLoadedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Failed to load workflows: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to load workflows", msg.err))
 		}
 		if msg.projectID == m.activeProjectID() {
 			m.workflows = msg.workflows
@@ -519,7 +526,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case workflowDefsLoadedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Failed to load workflow definitions: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to load workflow definitions", msg.err))
 		}
 		if msg.projectID == m.activeProjectID() {
 			m.workflowDefs = workflowDefinitions{project: msg.projectID, defs: msg.defs}
@@ -532,7 +539,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.upsertWorkflow(msg.workflow)
 		}
 		if msg.err != nil {
-			cmds = append(cmds, m.setToast(toastError, "Workflow failed: "+msg.err.Error()))
+			cmds = append(cmds, m.setToast(toastError, formatErrorWithContext("Workflow failed", msg.err)))
 		} else if msg.workflow.Run.ID != "" {
 			cmds = append(cmds, m.setToast(toastSuccess, "Workflow "+cmp.Or(msg.workflow.Run.WorkflowName, string(msg.workflow.Run.ID))+": "+string(msg.workflow.Run.Status)))
 		}
@@ -547,7 +554,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.modified.files = msg.files
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Modified files failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Modified files failed", msg.err))
 		}
 		return m, nil
 
@@ -559,7 +566,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.commits = msg.commits
 		}
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Commits failed: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Commits failed", msg.err))
 		}
 		return m, nil
 
@@ -587,7 +594,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadDeletedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, msg.err.Error())
+			return m, m.setToast(toastError, formatError(msg.err))
 		}
 		m.removeThread(msg.threadID)
 		var draft tea.Cmd
@@ -601,7 +608,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		switch {
 		case msg.err != nil:
 			m = m.recover(msg.lost)
-			cmds = append(cmds, m.setToast(toastError, msg.err.Error()))
+			cmds = append(cmds, m.setToast(toastError, formatError(msg.err)))
 		case msg.notice != "":
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
@@ -653,7 +660,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m, retryCmd = m.scheduleReconnect()
 		cmds = append(cmds, retryCmd)
 		if !wasDegraded {
-			cmds = append(cmds, m.setToast(toastError, "Event stream unavailable: "+msg.err.Error()))
+			cmds = append(cmds, m.setToast(toastError, formatErrorWithContext("Event stream unavailable", msg.err)))
 		}
 		return m, tea.Batch(cmds...)
 
@@ -709,7 +716,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
-		return m, m.setToast(toastError, "Failed to load state: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("Failed to load state", msg.err))
 	}
 	allThreads := slices.Concat(msg.snapshot.Threads, msg.snapshot.ArchivedThreads)
 	m.unread = m.unreadAfterSnapshot(allThreads)
@@ -950,7 +957,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		}
 	case EventNotice:
 		if ev.Err != nil {
-			return m, m.setToast(toastError, ev.Err.Error())
+			return m, m.setToast(toastError, formatError(ev.Err))
 		}
 		if ev.Message != "" {
 			return m, m.setToast(toastInfo, ev.Message)

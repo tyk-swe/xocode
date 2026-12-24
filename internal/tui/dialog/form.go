@@ -37,7 +37,11 @@ func NewForm[I any](palette ui.Palette, title, action string, fields []Field, su
 	inputs := make([]textinput.Model, len(fields))
 	for i, field := range fields {
 		inputs[i] = ui.NewInput(palette, field.Placeholder)
-		inputs[i].SetValue(field.Value)
+		value := field.Value
+		if len(field.Choices) > 0 && field.Required && !slices.Contains(field.Choices, value) {
+			value = field.Choices[0]
+		}
+		inputs[i].SetValue(value)
 		inputs[i].CursorEnd()
 	}
 	form := Form[I]{palette: palette, title: title, action: action, width: Medium, fields: fields, inputs: inputs, submit: submit}
@@ -66,11 +70,66 @@ func (f Form[I]) WithWidth(width int) Form[I] {
 	return f
 }
 
+func (f Form[I]) isChoiceField(index int) bool {
+	return index >= 0 && index < len(f.fields) && len(f.fields[index].Choices) > 0
+}
+
+func (f Form[I]) choiceOptions(index int) []string {
+	field := f.fields[index]
+	if field.Required {
+		return field.Choices
+	}
+	return append([]string{""}, field.Choices...)
+}
+
+func (f Form[I]) cycleChoice(index, step int) Form[I] {
+	if !f.isChoiceField(index) {
+		return f
+	}
+	options := f.choiceOptions(index)
+	current := strings.TrimSpace(f.inputs[index].Value())
+	at := slices.Index(options, current)
+	if at < 0 {
+		at = 0
+	} else {
+		at = (at + step + len(options)) % len(options)
+	}
+	f.inputs = slices.Clone(f.inputs)
+	f.inputs[index].SetValue(options[at])
+	f.inputs[index].CursorEnd()
+	f.validationError = ""
+	return f
+}
+
+func (f Form[I]) pickChoiceByPrefix(index int, typed string) (Form[I], bool) {
+	if !f.isChoiceField(index) || len(typed) != 1 {
+		return f, false
+	}
+	prefix := strings.ToLower(typed)
+	options := f.choiceOptions(index)
+	current := strings.TrimSpace(f.inputs[index].Value())
+	start := slices.Index(options, current)
+	for offset := 1; offset <= len(options); offset++ {
+		candidate := options[(start+offset+len(options))%len(options)]
+		if candidate != "" && strings.HasPrefix(strings.ToLower(candidate), prefix) {
+			f.inputs = slices.Clone(f.inputs)
+			f.inputs[index].SetValue(candidate)
+			f.inputs[index].CursorEnd()
+			f.validationError = ""
+			return f, true
+		}
+	}
+	return f, false
+}
+
 func (f Form[I]) focused(index int) (Form[I], tea.Cmd) {
 	f.inputs = slices.Clone(f.inputs)
 	f.focus = (index + len(f.inputs)) % len(f.inputs)
 	for i := range f.inputs {
 		f.inputs[i].Blur()
+	}
+	if f.isChoiceField(f.focus) {
+		return f, nil
 	}
 	cmd := f.inputs[f.focus].Focus()
 	return f, cmd
@@ -126,6 +185,26 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 			next, cmd := f.focused(f.focus - 1)
 			return next, cmd, Result[I]{}
 		}
+		if f.isChoiceField(f.focus) {
+			switch msg.String() {
+			case "left", "h":
+				return f.cycleChoice(f.focus, -1), nil, Result[I]{}
+			case "right", "l", "space", " ":
+				return f.cycleChoice(f.focus, 1), nil, Result[I]{}
+			case "backspace", "delete":
+				if !f.fields[f.focus].Required {
+					f.inputs = slices.Clone(f.inputs)
+					f.inputs[f.focus].SetValue("")
+					f.validationError = ""
+				}
+				return f, nil, Result[I]{}
+			default:
+				if next, ok := f.pickChoiceByPrefix(f.focus, msg.String()); ok {
+					return next, nil, Result[I]{}
+				}
+				return f, nil, Result[I]{}
+			}
+		}
 	case tea.MouseClickMsg:
 		area := f.Panel(screen).Area
 		if clickedOutsideOrClose(msg, area) {
@@ -133,9 +212,16 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		}
 		first, rows := f.inputRows(screen, len(f.noteLines(screen)))
 		if index := slices.Index(rows, msg.Y-area.Min.Y); msg.Button == tea.MouseLeft && index >= 0 {
-			next, cmd := f.focused(first + index)
+			target := first + index
+			next, cmd := f.focused(target)
+			if next.isChoiceField(target) {
+				next = next.cycleChoice(target, 1)
+			}
 			return next, cmd, Result[I]{}
 		}
+		return f, nil, Result[I]{}
+	}
+	if f.isChoiceField(f.focus) {
 		return f, nil, Result[I]{}
 	}
 	f.inputs = slices.Clone(f.inputs)
@@ -183,13 +269,56 @@ func (f Form[I]) Panel(screen Size) Panel {
 			}
 			lines = append(lines, indent+style.Render(ui.Truncate(label, area.Dx()-2*inset)))
 		}
+		if f.isChoiceField(i) {
+			lines = append(lines, indent+f.renderChoiceRow(i, i == f.focus, max(area.Dx()-2*inset, 1)), "")
+			continue
+		}
 		input.SetWidth(max(area.Dx()-2*inset-1, 1))
 		lines = append(lines, indent+input.View(), "")
 	}
 	hint := lipgloss.NewStyle().Foreground(f.palette.Text).Bold(true).Render(f.action) + " " + muted.Render("enter")
+	if f.isChoiceField(f.focus) {
+		hint = muted.Render("←/→ or space select   ") + hint
+	}
 	if f.validationError != "" {
 		hint = ui.Fg(f.palette.Error).Render(ui.Truncate(f.validationError, area.Dx()-2*inset))
 	}
 	lines = append(lines, indent+hint, "")
 	return Panel{Content: strings.Join(lines, "\n"), Area: area}
+}
+
+func (f Form[I]) renderChoiceRow(index int, focused bool, width int) string {
+	options := f.choiceOptions(index)
+	current := strings.TrimSpace(f.inputs[index].Value())
+	parts := make([]string, 0, len(options))
+	for _, opt := range options {
+		label := opt
+		if label == "" {
+			label = "unchanged"
+		}
+		if opt == current {
+			style := ui.Fg(f.palette.Text).Bold(true)
+			if focused {
+				style = lipgloss.NewStyle().Foreground(f.palette.Build).Background(f.palette.Selected).Bold(true).Padding(0, 1)
+			} else {
+				style = style.Padding(0, 1)
+			}
+			parts = append(parts, style.Render(label))
+			continue
+		}
+		parts = append(parts, ui.Fg(f.palette.Muted).Padding(0, 1).Render(label))
+	}
+	row := strings.Join(parts, " ")
+	if lipgloss.Width(row) <= width {
+		return row
+	}
+	display := current
+	if display == "" {
+		display = "unchanged"
+	}
+	style := ui.Fg(f.palette.Text).Bold(true)
+	if focused {
+		style = lipgloss.NewStyle().Foreground(f.palette.Build).Background(f.palette.Selected).Bold(true)
+	}
+	return ui.Truncate(ui.Fg(f.palette.Muted).Render("◂ ")+style.Render(" "+display+" ")+ui.Fg(f.palette.Muted).Render(" ▸"), width)
 }

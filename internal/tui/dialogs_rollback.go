@@ -69,62 +69,44 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 	}
 	confirmLocal := func() intent {
 		return func(m Model) (Model, tea.Cmd) {
-			return m.openList("Local checkout warning", dialog.Medium, listSource{
-				note: func(Model) string {
-					return "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout."
-				},
-				items: func(Model) []dialog.Item[intent] {
-					return []dialog.Item[intent]{
-						{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)},
-						{Key: "force", Title: "Revert local files", Hint: "local checkout", Intent: apply(true, true)},
-					}
-				},
+			confirm := dialog.NewConfirm(m.palette, "Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout.", dialog.Medium, []dialog.ConfirmOption[intent]{
+				{Label: "Revert and keep changes", Intent: apply(false, false)},
+				{Label: "Revert local files", Hint: "local checkout", Destructive: true, Intent: apply(true, true)},
 			})
+			return m.pushDialog(confirm), nil
 		}
 	}
 	confirmShared := func() intent {
 		return func(m Model) (Model, tea.Cmd) {
-			return m.openList("Shared workspace warning", dialog.Medium, listSource{
-				note: func(Model) string {
-					return "Another active thread shares this local checkout. Reverting files may overwrite its uncommitted work."
-				},
-				items: func(Model) []dialog.Item[intent] {
-					return []dialog.Item[intent]{
-						{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)},
-						{Key: "force", Title: "Force revert files", Hint: "shared checkout", Intent: apply(true, true)},
-					}
-				},
+			confirm := dialog.NewConfirm(m.palette, "Shared workspace warning", "Another active thread shares this local checkout. Reverting files may overwrite its uncommitted work.", dialog.Medium, []dialog.ConfirmOption[intent]{
+				{Label: "Revert and keep changes", Intent: apply(false, false)},
+				{Label: "Force revert files", Hint: "shared checkout", Destructive: true, Intent: apply(true, true)},
 			})
+			return m.pushDialog(confirm), nil
 		}
 	}
-	return m.openList(title, dialog.Medium, listSource{
-		note: func(m Model) string {
-			note := rollbackNote(target, len(discarded), draft.Value())
-			if len(missing) > 0 {
-				return note + "\n" + missingAttachmentsNote(missing)
-			}
-			return note
-		},
-		items: func(m Model) []dialog.Item[intent] {
-			isolated := false
-			if shell := m.activeShell(); shell != nil {
-				isolated = shell.IsIsolatedWorktree()
-			}
-			var files dialog.Item[intent]
-			switch {
-			case isolated:
-				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Intent: apply(true, false)}
-			case m.hasSharedWorkspaceConflict():
-				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Hint: "shared checkout", Intent: confirmShared()}
-			default:
-				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Hint: "local checkout", Intent: confirmLocal()}
-			}
-			return []dialog.Item[intent]{
-				{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)},
-				files,
-			}
-		},
-	})
+	note := rollbackNote(target, len(discarded), draft.Value())
+	if len(missing) > 0 {
+		note += "\n" + missingAttachmentsNote(missing)
+	}
+	isolated := false
+	if shell := m.activeShell(); shell != nil {
+		isolated = shell.IsIsolatedWorktree()
+	}
+	var files dialog.ConfirmOption[intent]
+	switch {
+	case isolated:
+		files = dialog.ConfirmOption[intent]{Label: "Revert files too", Intent: apply(true, false)}
+	case m.hasSharedWorkspaceConflict():
+		files = dialog.ConfirmOption[intent]{Label: "Revert files too", Hint: "shared checkout", Intent: confirmShared()}
+	default:
+		files = dialog.ConfirmOption[intent]{Label: "Revert files too", Hint: "local checkout", Intent: confirmLocal()}
+	}
+	options := []dialog.ConfirmOption[intent]{
+		{Label: "Revert and keep changes", Intent: apply(false, false)},
+		files,
+	}
+	return m.pushDialog(dialog.NewConfirm(m.palette, title, note, dialog.Medium, options)), nil
 }
 
 func (m Model) hasSharedWorkspaceConflict() bool {
@@ -244,7 +226,9 @@ func (m Model) rollbackTo(input RollbackCheckpointInput, draft composer.Draft) (
 		}
 		return m, tea.Batch(cmds...)
 	}, func(m Model, _ rollbackOutcome, err error) (Model, tea.Cmd) {
-		return m.details("Revert failed", err.Error()), nil
+		formatted := formatError(err)
+		m.recordError(formatted)
+		return m.details("Revert failed", formatted), nil
 	})
 }
 

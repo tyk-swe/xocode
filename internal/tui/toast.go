@@ -12,11 +12,12 @@ import (
 )
 
 const (
-	toastLifetime = 5 * time.Second
-	toastWidth    = 60
-	toastRows     = 6
-	toastMargin   = 2
-	toastChrome   = 6
+	toastLifetime      = 5 * time.Second
+	toastWidth         = 60
+	toastRows          = 6
+	toastMargin        = 2
+	toastChrome        = 6
+	maxErrorLogEntries = 50
 )
 
 type toastKind int
@@ -28,13 +29,57 @@ const (
 	toastError
 )
 
+type errorLogEntry struct {
+	at      time.Time
+	message string
+}
+
 type toastDismissMsg struct{ id int }
 
+func (m *Model) recordError(text string) {
+	trimmed := strings.TrimSpace(ui.SanitizeText(text))
+	if trimmed == "" {
+		return
+	}
+	at := time.Now()
+	if m.now != nil {
+		at = m.now()
+	}
+	m.errorLog = append(m.errorLog, errorLogEntry{at: at, message: trimmed})
+	if len(m.errorLog) > maxErrorLogEntries {
+		m.errorLog = append([]errorLogEntry(nil), m.errorLog[len(m.errorLog)-maxErrorLogEntries:]...)
+	}
+}
+
 func (m *Model) setToast(level toastKind, text string) tea.Cmd {
+	if level == toastError {
+		m.recordError(text)
+	}
 	m.toastLevel = level
 	m.toastText = text
 	m.toastID++
 	return m.after(toastLifetime, toastDismissMsg{id: m.toastID})
+}
+
+func (m Model) openErrorLog() Model {
+	return m.openText("Recent errors", 88, func(m Model, width int) []string {
+		if len(m.errorLog) == 0 {
+			return []string{"No recent errors."}
+		}
+		var lines []string
+		for i := len(m.errorLog) - 1; i >= 0; i-- {
+			entry := m.errorLog[i]
+			if len(lines) > 0 {
+				lines = append(lines, "")
+			}
+			stamp := ui.Fg(m.palette.Muted).Render(entry.at.Local().Format("15:04:05"))
+			lines = append(lines, stamp)
+			for line := range strings.SplitSeq(ansi.Wrap(entry.message, max(width, 1), ""), "\n") {
+				lines = append(lines, ui.Fg(m.palette.Text).Render(line))
+			}
+		}
+		return lines
+	})
 }
 
 func (m Model) toastPanel() (paneRect, string) {

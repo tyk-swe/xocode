@@ -59,7 +59,7 @@ func (m Model) workflowWaits() (Model, tea.Cmd) {
 
 func (m Model) resumeWait(addr workflow.SignalAddress, value string, withdraw bool) (Model, tea.Cmd) {
 	pid := m.activeProjectID()
-	return operation(m, "Resume "+addr.Wait, func(ctx context.Context, b Backend) (domain.WorkflowRun, error) {
+	return mutateOperation(m, "Resume "+addr.Wait, func(ctx context.Context, b Backend) (domain.WorkflowRun, error) {
 		wait, err := b.FindWorkflowWait(ctx, pid, addr)
 		if err != nil {
 			return domain.WorkflowRun{}, err
@@ -120,18 +120,22 @@ func (m Model) storeEntries(prefix string) (Model, tea.Cmd) {
 }
 
 func (m Model) editEntry(e workflow.Entry) (Model, tea.Cmd) {
-	return m.editText("JSON value for "+e.Key, string(e.Value), func(value string) intent {
+	editor, cmd := dialog.NewEditor(m.palette, "JSON value for "+e.Key, "save", string(e.Value), func(value string) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			if !json.Valid([]byte(value)) {
-				return m.editEntry(workflow.Entry{Key: e.Key, Value: json.RawMessage(value)})
-			}
 			return m.writeEntry(workflow.StoreRequest{Action: "set", Key: e.Key, Value: json.RawMessage(value)})
 		}
 	})
+	editor = editor.WithValidator(func(value string) string {
+		if !json.Valid([]byte(value)) {
+			return "Enter valid JSON"
+		}
+		return ""
+	})
+	return m.pushDialog(editor), cmd
 }
 
 func (m Model) writeEntry(req workflow.StoreRequest) (Model, tea.Cmd) {
-	return operation(m, "Workflow store", func(ctx context.Context, b Backend) ([]workflow.Entry, error) { return b.WorkflowStore(ctx, req) }, func(m Model, _ []workflow.Entry) (Model, tea.Cmd) { return m.storeEntries("") }, nil)
+	return mutateOperation(m, "Workflow store", func(ctx context.Context, b Backend) ([]workflow.Entry, error) { return b.WorkflowStore(ctx, req) }, func(m Model, _ []workflow.Entry) (Model, tea.Cmd) { return m.storeEntries("") }, nil)
 }
 
 func (m Model) matchesWorkflow(w WorkflowOverview) bool {

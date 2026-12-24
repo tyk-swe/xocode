@@ -35,6 +35,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 	"github.com/tyk-swe/xocode/internal/usage"
+	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
 type fakeBackend struct {
@@ -6494,4 +6495,208 @@ func TestLoadingDialogAnimatesSpinner(t *testing.T) {
 	if frame0 == frame1 {
 		t.Fatal("expected loadingDialog spinner frame to advance across scanFrame ticks")
 	}
+}
+
+func TestStructuredPRIssueAndScheduleDialogsAvoidRawJSONAndJargon(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	line := 42
+	pr := forge.PullRequestReadResult{
+		PullRequestIdentity: forge.PullRequestIdentity{Number: 17, URL: "https://example.org/o/r/pull/17"},
+		Title:               "Fix dialog layout",
+		State:               domain.PullRequestStateOpen,
+		HeadBranch:          "feat/dialogs",
+		BaseBranch:          "main",
+		HeadSHA:             "deadbeefcafebabe",
+		Body:                "Improves modal readability.",
+		ReviewThreads: []forge.PullRequestReviewThread{
+			{ID: "PRRT_internal_thread_99", Path: "internal/tui/app.go", Line: &line, Comments: []forge.PullRequestReadComment{{Author: "alice", Body: "Looks clean"}}},
+		},
+	}
+	m, _ = m.prActions(forge.PRRequest{Target: m.target()}, pr, nil)
+	assertScreen(t, m, []string{"#17 Fix dialog layout", "open · feat/dialogs -> main"}, []string{"deadbeefcafebabe", "PRRT_internal_thread_99"})
+	m = typeText(t, m, "app.go")
+	assertScreen(t, m, []string{"internal/tui/app.go:42"}, []string{"PRRT_internal_thread_99"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m, _ = m.prActions(forge.PRRequest{Target: m.target()}, pr, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Status: open", "Branches: feat/dialogs -> main", "Improves modal readability."}, []string{`"headSha"`, `"pullRequest"`})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	issue := forge.IssueItem{
+		Key:    "ENG-42",
+		Title:  "Upgrade modals",
+		URL:    "https://linear.app/team/issue/ENG-42",
+		State:  "Todo",
+		States: []string{"Todo", "In Progress", "Done"},
+		Body:   "Make dialogs clearer.",
+	}
+	m, _ = m.editIssue(forge.IssueRequest{Action: "transition", Issue: issue.URL}, issue.States)
+	assertScreen(t, m, []string{"Transition issue", "Todo", "In Progress", "Done"}, nil)
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Target state: In Progress", "Confirm transition issue"}, []string{"Search"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = m.details(issue.Title, formatIssueDetails(issue))
+	assertScreen(t, m, []string{"ENG-42 Upgrade modals", "Status: Todo", "Make dialogs clearer."}, []string{`"updatedAt"`, `"states"`})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	task := domain.ScheduledTask{
+		ID:           "sch_internal_1",
+		Title:        "Nightly audit",
+		Prompt:       "Check open PRs",
+		Enabled:      true,
+		FreshSession: true,
+		Schedule:     domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: int64(time.Hour / time.Millisecond)},
+	}
+	m = m.details(task.Title, formatScheduleTask(task))
+	assertScreen(t, m, []string{"Nightly audit", "Status: Enabled", "Schedule: Every 1h0m0s", "Check open PRs"}, []string{`"scheduledTaskId"`, `"everyMs"`})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m, _ = m.scheduleForm(task)
+	assertScreen(t, m, []string{"Schedule", "1h0m0s", "yes", "no"}, []string{"RFC3339", "fixed_time JSON"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m, _ = m.openDeleteThread("thr_1")
+	assertScreen(t, m, []string{"Delete thread?", "saved checkpoints and worktree"}, []string{"Search", "hidden checkpoint refs"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m, _ = m.openSnooze()
+	assertScreen(t, m, []string{"Snooze thread"}, []string{"RFC3339"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m, _ = m.editEntry(workflow.Entry{Key: "cfg"})
+	m = typeText(t, m, "{bad json")
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	assertScreen(t, m, []string{"Enter valid JSON"}, nil)
+	if len(m.dialogs) == 0 {
+		t.Fatal("expected invalid JSON to keep workflow store editor open")
+	}
+}
+
+func TestLoadingDialogCancelsReadsBackgroundsMutationsAndAllowsCtrlC(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	readStarted := make(chan context.Context, 1)
+	readRelease := make(chan struct{})
+	m, readCmd := operation(m, "Loading items", func(ctx context.Context, _ Backend) (string, error) {
+		readStarted <- ctx
+		<-readRelease
+		return "done", ctx.Err()
+	}, func(m Model, s string) (Model, tea.Cmd) {
+		return m.details("Loaded", s), nil
+	}, nil)
+
+	readResultCh := make(chan tea.Msg, 1)
+	go func() { readResultCh <- readCmd() }()
+	readCtx := <-readStarted
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	select {
+	case <-readCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected esc on read loadingDialog to cancel request context")
+	}
+	close(readRelease)
+	m = drainMsg(t, m, <-readResultCh)
+	assertScreen(t, m, nil, []string{"Loaded", "Operation failed"})
+
+	mutStarted := make(chan context.Context, 1)
+	mutRelease := make(chan struct{})
+	m, mutCmd := mutateOperation(m, "Saving PR", func(ctx context.Context, _ Backend) (string, error) {
+		mutStarted <- ctx
+		<-mutRelease
+		return "ok", nil
+	}, func(m Model, s string) (Model, tea.Cmd) {
+		return m.details("Saved", s), nil
+	}, func(m Model, _ string, err error) (Model, tea.Cmd) {
+		return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m, nil })
+	})
+
+	mutResultCh := make(chan tea.Msg, 1)
+	go func() { mutResultCh <- mutCmd() }()
+	mutCtx := <-mutStarted
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if mutCtx.Err() != nil {
+		t.Fatalf("expected esc on mutation to keep server request running, got %v", mutCtx.Err())
+	}
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected mutation dialog to close into background, got %d dialogs", len(m.dialogs))
+	}
+	assertScreen(t, m, []string{"Saving PR"}, nil)
+
+	close(mutRelease)
+	m = drainMsg(t, m, <-mutResultCh)
+	if len(m.backgroundOps) != 0 {
+		t.Fatalf("expected background op to clear after completion, got %d", len(m.backgroundOps))
+	}
+	assertScreen(t, m, []string{"Saving PR completed"}, nil)
+
+	m, _ = mutateOperation(m, "Deleting schedule", func(ctx context.Context, _ Backend) (string, error) {
+		return "", nil
+	}, func(m Model, _ string) (Model, tea.Cmd) { return m, nil }, nil)
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	if len(m.dialogs) != 0 {
+		t.Fatal("ctrl+c must never be blocked by a submitting loadingDialog")
+	}
+	_, quitCmd := m.Update(press('c', tea.ModCtrl))
+	if quitCmd == nil {
+		t.Fatal("expected second ctrl+c to quit")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatal("expected tea.QuitMsg after unblocked ctrl+c")
+	}
+}
+
+func TestErrorFormattingAndRecentErrorLog(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		err    error
+		want   string
+		forbid string
+	}{
+		{err: orchestrator.ErrActiveRunInProgress, want: "/stop", forbid: "orchestrator:"},
+		{err: orchestrator.ErrThreadArchived, want: "/archive", forbid: "orchestrator:"},
+		{err: errors.New("lost connection to xocode server during thread/send, check server status before retrying: EOF"), want: "Lost connection to the xocode server", forbid: "thread/send"},
+		{err: errors.New("xocode server pr/action: 503 Service Unavailable"), want: "temporarily unavailable", forbid: "pr/action"},
+	}
+	for _, tc := range cases {
+		got := formatError(tc.err)
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("formatError(%v) = %q, want substring %q", tc.err, got, tc.want)
+		}
+		if tc.forbid != "" && strings.Contains(got, tc.forbid) {
+			t.Fatalf("formatError(%v) = %q, must not contain %q", tc.err, got, tc.forbid)
+		}
+	}
+
+	m := bootModel(t, newFakeBackend(), 100, 30)
+	defer m.Close()
+	var dismiss toastDismissMsg
+	m.after = func(_ time.Duration, msg tea.Msg) tea.Cmd {
+		if d, ok := msg.(toastDismissMsg); ok {
+			dismiss = d
+		}
+		return nil
+	}
+
+	longErr := strings.Repeat("detailed failure context ", 20) + "UNIQUE_END_MARKER"
+	next, _ := m.Update(actionResultMsg{err: errors.New(longErr)})
+	m = next.(Model)
+	next, _ = m.Update(dismiss)
+	m = next.(Model)
+	assertScreen(t, m, nil, []string{"UNIQUE_END_MARKER"})
+
+	m = typeText(t, m, "/errors")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recent errors", "UNIQUE_END_MARKER"}, nil)
 }
