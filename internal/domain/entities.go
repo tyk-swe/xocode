@@ -11,6 +11,53 @@ type RepoScriptTrust struct {
 	TrustedAt   time.Time `json:"trustedAt"`
 }
 
+type WorktreeSubmoduleMode string
+
+const (
+	WorktreeSubmodulesNone      WorktreeSubmoduleMode = "none"
+	WorktreeSubmodulesInit      WorktreeSubmoduleMode = "init"
+	WorktreeSubmodulesRecursive WorktreeSubmoduleMode = "recursive"
+)
+
+func ValidWorktreeSubmoduleMode(mode WorktreeSubmoduleMode) bool {
+	switch mode {
+	case "", WorktreeSubmodulesNone, WorktreeSubmodulesInit, WorktreeSubmodulesRecursive:
+		return true
+	default:
+		return false
+	}
+}
+
+type WorktreePolicy struct {
+	BaseDir            string                `json:"baseDir,omitempty"`
+	BranchTemplate     string                `json:"branchTemplate,omitempty"`
+	Submodules         WorktreeSubmoduleMode `json:"submodules,omitempty"`
+	SparsePatternsPath string                `json:"sparsePatternsPath,omitempty"`
+	LayoutHook         string                `json:"layoutHook,omitempty"`
+}
+
+type WorktreeCleanupPolicy struct {
+	Enabled           *bool    `json:"enabled,omitempty"`
+	InactiveAfterDays *float64 `json:"inactiveAfterDays,omitempty"`
+	CleanSettled      *bool    `json:"cleanSettled,omitempty"`
+	CleanMergedPR     *bool    `json:"cleanMergedPr,omitempty"`
+	ProtectDirty      *bool    `json:"protectDirty,omitempty"`
+}
+
+type ProjectRepository struct {
+	Name    string `json:"name"`
+	Path    string `json:"path"`
+	Tracked bool   `json:"tracked,omitempty"`
+}
+
+type ThreadRepoWorktree struct {
+	Name         string `json:"name"`
+	RepoPath     string `json:"repoPath"`
+	WorktreePath string `json:"worktreePath"`
+	Branch       string `json:"branch,omitempty"`
+	Owned        bool   `json:"owned,omitempty"`
+}
+
 type Project struct {
 	Scratch                    bool                                `json:"scratch,omitempty"`
 	ID                         ProjectID                           `json:"id"`
@@ -29,6 +76,11 @@ type Project struct {
 	UpdatedAt                  time.Time                           `json:"updatedAt"`
 	ArchivedAt                 *time.Time                          `json:"archivedAt,omitempty"`
 	DeletedAt                  *time.Time                          `json:"deletedAt,omitempty"`
+	Repositories               []ProjectRepository                 `json:"repositories,omitempty"`
+	TrackedFolders             []string                            `json:"trackedFolders,omitempty"`
+	IgnoredRepos               []string                            `json:"ignoredRepos,omitempty"`
+	WorktreePolicy             *WorktreePolicy                     `json:"worktreePolicy,omitempty"`
+	WorktreeCleanup            *WorktreeCleanupPolicy              `json:"worktreeCleanup,omitempty"`
 }
 
 type IssueTrackerKind string
@@ -126,6 +178,8 @@ type AppThread struct {
 	Branch                 string                    `json:"branch,omitempty"`
 	WorktreePath           string                    `json:"worktreePath,omitempty"`
 	WorktreeOwned          bool                      `json:"worktreeOwned,omitempty"`
+	RepoWorktrees          []ThreadRepoWorktree      `json:"repoWorktrees,omitempty"`
+	WorktreeCleanedAt      *time.Time                `json:"worktreeCleanedAt,omitempty"`
 	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
 	Lineage                ThreadLineage             `json:"lineage"`
 	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`
@@ -154,7 +208,7 @@ type AppThread struct {
 }
 
 func (t AppThread) IsIsolatedWorktree() bool {
-	return strings.TrimSpace(t.WorktreePath) != ""
+	return strings.TrimSpace(t.WorktreePath) != "" || len(t.RepoWorktrees) > 0
 }
 
 type RollbackFailure struct {
@@ -751,6 +805,7 @@ type Checkpoint struct {
 	AppRunOrdinal         *int                    `json:"appRunOrdinal,omitempty"`
 	Ref                   CheckpointRef           `json:"ref"`
 	CommitSHA             string                  `json:"commitSha,omitempty"`
+	RepoCommits           map[string]string       `json:"repoCommits,omitempty"`
 	Status                CheckpointStatus        `json:"status"`
 	Files                 []CheckpointFileSummary `json:"files,omitempty"`
 	FilesTotal            *CheckpointFileTotals   `json:"filesTotal,omitempty"`

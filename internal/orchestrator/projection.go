@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -26,11 +27,14 @@ type ThreadDeletedPayload struct {
 }
 
 type ThreadMetadataUpdatedPayload struct {
-	ProjectID     *domain.ProjectID `json:"projectId,omitempty"`
-	Title         *string           `json:"title,omitempty"`
-	Branch        *string           `json:"branch,omitempty"`
-	WorktreePath  *string           `json:"worktreePath,omitempty"`
-	WorktreeOwned bool              `json:"worktreeOwned,omitempty"`
+	ProjectID         *domain.ProjectID            `json:"projectId,omitempty"`
+	Title             *string                      `json:"title,omitempty"`
+	Branch            *string                      `json:"branch,omitempty"`
+	WorktreePath      *string                      `json:"worktreePath,omitempty"`
+	WorktreeOwned     bool                         `json:"worktreeOwned,omitempty"`
+	RepoWorktrees     *[]domain.ThreadRepoWorktree `json:"repoWorktrees,omitempty"`
+	WorktreeCleanedAt *time.Time                   `json:"worktreeCleanedAt,omitempty"`
+	ClearWorktree     bool                         `json:"clearWorktree,omitempty"`
 
 	StaleCheckpointIDs []domain.CheckpointID `json:"staleCheckpointIds,omitempty"`
 }
@@ -247,9 +251,22 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			if p.Branch != nil {
 				proj.Thread.Branch = *p.Branch
 			}
-			if p.WorktreePath != nil {
-				proj.Thread.WorktreePath = *p.WorktreePath
-				proj.Thread.WorktreeOwned = p.WorktreeOwned
+			if p.ClearWorktree {
+				proj.Thread.WorktreePath = ""
+				proj.Thread.WorktreeOwned = false
+				proj.Thread.RepoWorktrees = nil
+			} else {
+				if p.WorktreePath != nil {
+					proj.Thread.WorktreePath = *p.WorktreePath
+					proj.Thread.WorktreeOwned = p.WorktreeOwned
+				}
+				if p.RepoWorktrees != nil {
+					proj.Thread.RepoWorktrees = slices.Clone(*p.RepoWorktrees)
+				}
+			}
+			if p.WorktreeCleanedAt != nil {
+				ts := *p.WorktreeCleanedAt
+				proj.Thread.WorktreeCleanedAt = &ts
 			}
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
@@ -695,6 +712,8 @@ func cloneTokenUsage(u *domain.TokenUsage) *domain.TokenUsage {
 
 func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.ModelSelection = cloneModelSelection(t.ModelSelection)
+	t.RepoWorktrees = slices.Clone(t.RepoWorktrees)
+	t.WorktreeCleanedAt = clonePtr(t.WorktreeCleanedAt)
 	t.ActiveProviderThreadID = clonePtr(t.ActiveProviderThreadID)
 	t.Lineage.ParentThreadID = clonePtr(t.Lineage.ParentThreadID)
 	t.Lineage.RelationshipToParent = clonePtr(t.Lineage.RelationshipToParent)
@@ -897,6 +916,7 @@ func cloneCheckpoint(cp domain.Checkpoint) domain.Checkpoint {
 	cp.RunID = clonePtr(cp.RunID)
 	cp.ParentCheckpointID = clonePtr(cp.ParentCheckpointID)
 	cp.AppRunOrdinal = clonePtr(cp.AppRunOrdinal)
+	cp.RepoCommits = maps.Clone(cp.RepoCommits)
 	cp.Files = slices.Clone(cp.Files)
 	cp.FilesTotal = clonePtr(cp.FilesTotal)
 	return cp

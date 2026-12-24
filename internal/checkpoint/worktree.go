@@ -6,10 +6,46 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/tyk-swe/xocode/internal/proc"
 )
+
+type WorktreeOption func(*worktreeConfig)
+
+type worktreeConfig struct {
+	submodules         string
+	sparsePatternsPath string
+	layoutHook         string
+}
+
+func WithWorktreeSubmodules(mode string) WorktreeOption {
+	return func(c *worktreeConfig) { c.submodules = strings.TrimSpace(mode) }
+}
+
+func WithWorktreeSparsePatternsPath(path string) WorktreeOption {
+	return func(c *worktreeConfig) { c.sparsePatternsPath = strings.TrimSpace(path) }
+}
+
+func WithWorktreeLayoutHook(hook string) WorktreeOption {
+	return func(c *worktreeConfig) { c.layoutHook = strings.TrimSpace(hook) }
+}
+
+type WorktreeDirtyStatus struct {
+	HasUncommitted bool   `json:"hasUncommitted"`
+	HasUnpushed    bool   `json:"hasUnpushed"`
+	Ahead          int    `json:"ahead,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+}
+
+func (s WorktreeDirtyStatus) Dirty() bool {
+	return s.HasUncommitted || s.HasUnpushed
+}
 
 type WorktreeInfo struct {
 	Path          string `json:"path"`
@@ -44,16 +80,16 @@ func resolveWorktreeTarget(ctx context.Context, repoDir, worktreePath string) (s
 	return canonicalRepo, targetPath, nil
 }
 
-type WorktreeOptions struct {
-	Submodules         bool
-	SparsePatternsPath string
-}
-
-func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktreePath string) (*WorktreeInfo, error) {
-	return CreateWorktreeWithOptions(ctx, repoDir, baseBranch, branchName, worktreePath, WorktreeOptions{})
-}
-
-func CreateWorktreeWithOptions(ctx context.Context, repoDir, baseBranch, branchName, worktreePath string, opts WorktreeOptions) (*WorktreeInfo, error) {
+func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktreePath string, opts ...WorktreeOption) (*WorktreeInfo, error) {
+	var cfg worktreeConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if cfg.submodules != "" && cfg.submodules != "none" && cfg.submodules != "init" && cfg.submodules != "recursive" {
+		return nil, fmt.Errorf("checkpoint worktree: invalid submodules mode %q", cfg.submodules)
+	}
 	if baseBranch != "" {
 		if err := validateRefArg(baseBranch); err != nil {
 			return nil, fmt.Errorf("checkpoint worktree: invalid baseBranch: %w", err)
@@ -70,22 +106,16 @@ func CreateWorktreeWithOptions(ctx context.Context, repoDir, baseBranch, branchN
 		return nil, err
 	}
 	var sparsePatterns []byte
-	if sparseRel := strings.TrimSpace(opts.SparsePatternsPath); sparseRel != "" {
-		if filepath.IsAbs(sparseRel) {
-			return nil, fmt.Errorf("checkpoint worktree: sparse patterns path %q must be relative", sparseRel)
+	if cfg.sparsePatternsPath != "" {
+		patternsFile := cfg.sparsePatternsPath
+		if !filepath.IsAbs(patternsFile) {
+			patternsFile = filepath.Join(canonicalRepo, patternsFile)
 		}
-		cleaned := filepath.Clean(sparseRel)
-		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("checkpoint worktree: sparse patterns path %q escapes repository", sparseRel)
+		sparsePatterns, err = os.ReadFile(patternsFile)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: read sparse patterns %q: %w", cfg.sparsePatternsPath, err)
 		}
-		patternsFile := filepath.Join(canonicalRepo, cleaned)
-		data, readErr := os.ReadFile(patternsFile)
-		if readErr != nil {
-			return nil, fmt.Errorf("checkpoint worktree: read sparse patterns %q: %w", sparseRel, readErr)
-		}
-		sparsePatterns = data
 	}
-
 	if _, statErr := os.Stat(targetPath); statErr == nil {
 		return nil, fmt.Errorf("%w: %s", ErrWorktreeExists, targetPath)
 	}
@@ -110,7 +140,7 @@ func CreateWorktreeWithOptions(ctx context.Context, repoDir, baseBranch, branchN
 		baseRef = "HEAD"
 	}
 	args := []string{"worktree", "add"}
-	if len(sparsePatterns) > 0 {
+	if cfg.sparsePatternsPath != "" {
 		args = append(args, "--no-checkout")
 	}
 	switch {
@@ -139,24 +169,28 @@ func CreateWorktreeWithOptions(ctx context.Context, repoDir, baseBranch, branchN
 		createdPath = targetPath
 	}
 
-	if len(sparsePatterns) > 0 {
-		if _, err := runGit(ctx, gitExecOptions{
-			dir:     createdPath,
-			op:      "worktree.sparse-checkout.set",
-			timeout: defaultCommandTimeout,
-			stdin:   sparsePatterns,
-			args:    []string{"sparse-checkout", "set", "--no-cone", "--stdin"},
-		}); err != nil {
-			return nil, fmt.Errorf("checkpoint worktree: apply sparse-checkout: %w", err)
-		}
-		if _, err := runGitArgs(ctx, createdPath, "worktree.sparse-checkout.checkout", defaultCommandTimeout, "checkout"); err != nil {
-			return nil, fmt.Errorf("checkpoint worktree: checkout sparse worktree: %w", err)
-		}
+	cleanupOnErr := func(postErr error) (*WorktreeInfo, error) {
+		_ = DiscardWorktree(context.WithoutCancel(ctx), canonicalRepo, WorktreeInfo{
+			Path:          createdPath,
+			Branch:        branchName,
+			CreatedBranch: createsBranch,
+		})
+		return nil, postErr
 	}
 
-	if opts.Submodules {
-		if _, err := runGitArgs(ctx, createdPath, "worktree.submodules", 0, "submodule", "update", "--init", "--recursive"); err != nil {
-			return nil, fmt.Errorf("checkpoint worktree: update submodules: %w", err)
+	if cfg.sparsePatternsPath != "" {
+		if err := applyWorktreeSparseCheckout(ctx, createdPath, sparsePatterns); err != nil {
+			return cleanupOnErr(err)
+		}
+	}
+	if cfg.submodules == "init" || cfg.submodules == "recursive" {
+		if err := applyWorktreeSubmodules(ctx, createdPath, cfg.submodules == "recursive"); err != nil {
+			return cleanupOnErr(err)
+		}
+	}
+	if cfg.layoutHook != "" {
+		if err := runWorktreeLayoutHook(ctx, cfg.layoutHook, canonicalRepo, createdPath, branchName, baseRef); err != nil {
+			return cleanupOnErr(err)
 		}
 	}
 
@@ -183,6 +217,114 @@ func CreateWorktreeWithOptions(ctx context.Context, repoDir, baseBranch, branchN
 		info.BranchRef = "refs/heads/" + curBranch
 	}
 	return info, nil
+}
+
+func applyWorktreeSparseCheckout(ctx context.Context, worktreePath string, patterns []byte) error {
+	if _, err := runGitArgs(ctx, worktreePath, "worktree.sparse-init", defaultCommandTimeout, "sparse-checkout", "init", "--no-cone"); err != nil {
+		return fmt.Errorf("checkpoint worktree: init sparse-checkout: %w", err)
+	}
+	if _, err := runGit(ctx, gitExecOptions{
+		op:      "worktree.sparse-set",
+		dir:     worktreePath,
+		args:    []string{"sparse-checkout", "set", "--no-cone", "--stdin"},
+		stdin:   patterns,
+		timeout: defaultCommandTimeout,
+	}); err != nil {
+		return fmt.Errorf("checkpoint worktree: set sparse-checkout patterns: %w", err)
+	}
+	if _, err := runGitArgs(ctx, worktreePath, "worktree.sparse-checkout", defaultCommandTimeout, "checkout", "HEAD"); err != nil {
+		return fmt.Errorf("checkpoint worktree: sparse checkout HEAD: %w", err)
+	}
+	return nil
+}
+
+func applyWorktreeSubmodules(ctx context.Context, worktreePath string, recursive bool) error {
+	args := []string{"submodule", "update", "--init"}
+	if recursive {
+		args = append(args, "--recursive")
+	}
+	if _, err := runGitArgs(ctx, worktreePath, "worktree.submodules", defaultCommandTimeout, args...); err != nil {
+		return fmt.Errorf("checkpoint worktree: submodule update: %w", err)
+	}
+	return nil
+}
+
+func runWorktreeLayoutHook(ctx context.Context, hook, repoRoot, worktreePath, branch, baseRef string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, defaultCommandTimeout)
+	defer cancel()
+
+	var cmd *exec.Cmd
+	if runtime.GOOS == "windows" {
+		cmd = exec.CommandContext(runCtx, "cmd", "/C", hook)
+	} else {
+		cmd = exec.CommandContext(runCtx, "sh", "-c", hook)
+	}
+	cmd.Dir = worktreePath
+	cmd.Env = append(os.Environ(),
+		"XOCODE_REPO_ROOT="+repoRoot,
+		"XOCODE_WORKTREE_PATH="+worktreePath,
+		"XOCODE_BRANCH="+branch,
+		"XOCODE_BASE_REF="+baseRef,
+	)
+	proc.KillGroupOnCancel(cmd)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("checkpoint worktree: layout hook failed: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func IsWorktreeDirty(ctx context.Context, worktreePath string) (WorktreeDirtyStatus, error) {
+	dirs, err := resolveRepoDirs(ctx, worktreePath, defaultCommandTimeout)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return WorktreeDirtyStatus{}, nil
+		}
+		return WorktreeDirtyStatus{}, err
+	}
+	porcelain, err := inspectPorcelainV2(ctx, dirs.repoRoot, defaultCommandTimeout)
+	if err != nil {
+		return WorktreeDirtyStatus{}, err
+	}
+	status := WorktreeDirtyStatus{
+		HasUncommitted: porcelain.dirty,
+	}
+	if porcelain.upstream != "" && porcelain.ahead > 0 {
+		status.HasUnpushed = true
+		status.Ahead = porcelain.ahead
+	} else if porcelain.headOID != "" {
+		remotesRes, remErr := runGitArgs(ctx, dirs.repoRoot, "worktree.remotes", defaultCommandTimeout, "remote")
+		hasRemotes := remErr == nil && len(strings.Fields(string(remotesRes.stdout))) > 0
+		if hasRemotes {
+			if revRes, revErr := runGitArgs(ctx, dirs.repoRoot, "worktree.unpushed", defaultCommandTimeout, "rev-list", "--count", "HEAD", "--not", "--remotes"); revErr == nil {
+				if n, convErr := strconv.Atoi(strings.TrimSpace(string(revRes.stdout))); convErr == nil && n > 0 {
+					status.HasUnpushed = true
+					status.Ahead = n
+				}
+			}
+		} else {
+			if base, baseErr := detectBaseBranch(ctx, dirs.repoRoot, defaultCommandTimeout); baseErr == nil && base != "" && base != porcelain.branch {
+				if revRes, revErr := runGitArgs(ctx, dirs.repoRoot, "worktree.ahead-base", defaultCommandTimeout, "rev-list", "--count", base+"..HEAD"); revErr == nil {
+					if n, convErr := strconv.Atoi(strings.TrimSpace(string(revRes.stdout))); convErr == nil && n > 0 {
+						status.HasUnpushed = true
+						status.Ahead = n
+					}
+				}
+			}
+		}
+	}
+	switch {
+	case status.HasUncommitted && status.HasUnpushed:
+		status.Reason = fmt.Sprintf("uncommitted changes and %d unpushed commit(s)", status.Ahead)
+	case status.HasUncommitted:
+		status.Reason = "uncommitted changes"
+	case status.HasUnpushed:
+		status.Reason = fmt.Sprintf("%d unpushed commit(s)", status.Ahead)
+	}
+	return status, nil
 }
 
 func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {

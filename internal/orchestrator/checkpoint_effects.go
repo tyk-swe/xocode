@@ -12,6 +12,45 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
+func (w *Checkpoints) resolveThreadRepos(ctx context.Context, proj domain.ThreadProjection) ([]checkpoint.RepoTarget, bool, error) {
+	if len(proj.Thread.RepoWorktrees) > 0 {
+		targets := make([]checkpoint.RepoTarget, 0, len(proj.Thread.RepoWorktrees))
+		for _, rw := range proj.Thread.RepoWorktrees {
+			if rw.WorktreePath != "" {
+				targets = append(targets, checkpoint.RepoTarget{Name: rw.Name, Dir: rw.WorktreePath})
+			}
+		}
+		if len(targets) > 0 {
+			return targets, true, nil
+		}
+	}
+	if proj.Thread.WorktreePath != "" {
+		return nil, false, nil
+	}
+	if proj.Thread.ProjectID == "" {
+		return nil, false, nil
+	}
+	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	if err != nil || !found {
+		return nil, false, err
+	}
+	repos, err := checkpoint.DiscoverRepositories(ctx, project.WorkspaceRoot, project.TrackedFolders, project.IgnoredRepos)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(repos) == 0 {
+		return nil, false, nil
+	}
+	if len(repos) == 1 && !repos[0].Tracked && canonicalDirPath(repos[0].Path) == canonicalDirPath(project.WorkspaceRoot) {
+		return nil, false, nil
+	}
+	targets := make([]checkpoint.RepoTarget, 0, len(repos))
+	for _, r := range repos {
+		targets = append(targets, checkpoint.RepoTarget{Name: r.Name, Dir: r.Path})
+	}
+	return targets, true, nil
+}
+
 func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.ThreadProjection, cwd string, scope domain.CheckpointScope) (domain.ThreadProjection, error) {
 	if w.disableCheckpoints || w.checkpoints == nil || hasBaselineCheckpoint(&proj, scope.ID) {
 		return proj, nil
@@ -19,14 +58,84 @@ func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.
 	hadStaleBaseline := slices.ContainsFunc(proj.Checkpoints, func(cp domain.Checkpoint) bool {
 		return cp.OrdinalWithinScope == 0 && cp.Status == domain.CheckpointStatusStale
 	})
+	zero := 0
+	cmdID := domain.CommandID(fmt.Sprintf("cmd_cp_baseline_%s_%s", proj.Thread.ID, scope.ID))
+
+	if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+		captured, err := w.checkpoints.CaptureMulti(ctx, repos, string(proj.Thread.ID), 0, "", !hadStaleBaseline)
+		if err != nil || len(captured) == 0 {
+			if errors.Is(err, checkpoint.ErrNotGitRepo) {
+				return proj, nil
+			}
+			_, _ = w.dispatch(context.WithoutCancel(ctx), domain.CheckpointCaptureCompleteCommand{
+				BaseCommand: domain.BaseCommand{
+					CommandID: cmdID,
+					ThreadID:  proj.Thread.ID,
+					Type:      domain.CmdCheckpointCaptureComplete,
+				},
+				Checkpoint: domain.Checkpoint{
+					ID:                 domain.NewCheckpointID(),
+					ThreadID:           proj.Thread.ID,
+					ScopeID:            scope.ID,
+					NodeID:             scope.NodeID,
+					OrdinalWithinScope: 0,
+					AppRunOrdinal:      &zero,
+					Status:             domain.CheckpointStatusError,
+					CapturedAt:         w.now(),
+				},
+				Scope: &scope,
+			})
+			if updated, reqErr := w.requireThread(ctx, proj.Thread.ID); reqErr == nil {
+				return updated, nil
+			}
+			return proj, nil
+		}
+		ref, _ := checkpoint.RefName(string(proj.Thread.ID), 0)
+		repoCommits := make(map[string]string, len(captured))
+		var firstOID string
+		capturedAt := w.now()
+		for _, r := range repos {
+			if cp := captured[r.Name]; cp != nil {
+				repoCommits[r.Name] = cp.CommitOID
+				if firstOID == "" {
+					firstOID = cp.CommitOID
+					capturedAt = cp.CapturedAt
+				}
+			}
+		}
+		_, err = w.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: cmdID,
+				ThreadID:  proj.Thread.ID,
+				Type:      domain.CmdCheckpointCaptureComplete,
+			},
+			Checkpoint: domain.Checkpoint{
+				ID:                 domain.NewCheckpointID(),
+				ThreadID:           proj.Thread.ID,
+				ScopeID:            scope.ID,
+				NodeID:             scope.NodeID,
+				OrdinalWithinScope: 0,
+				AppRunOrdinal:      &zero,
+				Ref:                domain.CheckpointRef(ref),
+				CommitSHA:          firstOID,
+				RepoCommits:        repoCommits,
+				Status:             domain.CheckpointStatusReady,
+				CapturedAt:         capturedAt,
+			},
+			Scope: &scope,
+		})
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		return w.requireThread(ctx, proj.Thread.ID)
+	}
+
 	baseCP, err := w.checkpoints.Capture(ctx, checkpoint.CaptureOptions{
 		RepoDir:      cwd,
 		ThreadID:     string(proj.Thread.ID),
 		Ordinal:      0,
 		SkipIfExists: !hadStaleBaseline,
 	})
-	zero := 0
-	cmdID := domain.CommandID(fmt.Sprintf("cmd_cp_baseline_%s_%s", proj.Thread.ID, scope.ID))
 	if err != nil || baseCP == nil {
 		if errors.Is(err, checkpoint.ErrNotGitRepo) {
 			return proj, nil
@@ -116,6 +225,62 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, domain.CheckpointStatusMissing, w.now()))
 	}
 
+	nodeID := scope.NodeID
+	if run != nil && run.RootNodeID != nil {
+		nodeID = *run.RootNodeID
+	}
+
+	if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+		parentRef := ""
+		if ordinal > 0 {
+			if prev := latestReadyCheckpoint(&proj); prev != nil && prev.Ref != "" {
+				parentRef = string(prev.Ref)
+			} else if ref, refErr := checkpoint.RefName(string(proj.Thread.ID), ordinal-1); refErr == nil {
+				parentRef = ref
+			}
+		}
+		captured, capErr := w.checkpoints.CaptureMulti(ctx, repos, string(proj.Thread.ID), ordinal, parentRef, true)
+		if capErr != nil {
+			status := domain.CheckpointStatusError
+			if errors.Is(capErr, checkpoint.ErrNotGitRepo) {
+				status = domain.CheckpointStatusMissing
+			}
+			return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, w.now()))
+		}
+		ref, _ := checkpoint.RefName(string(proj.Thread.ID), ordinal)
+		repoCommits := make(map[string]string, len(captured))
+		var firstOID string
+		capturedAt := w.now()
+		for _, r := range repos {
+			if cp := captured[r.Name]; cp != nil {
+				repoCommits[r.Name] = cp.CommitOID
+				if firstOID == "" {
+					firstOID = cp.CommitOID
+					capturedAt = cp.CapturedAt
+				}
+			}
+		}
+		files, totals := w.captureMultiDiffSummary(ctx, &proj, repos, ordinal, ref)
+		ord := ordinal
+		return complete(domain.Checkpoint{
+			ID:                 domain.NewCheckpointID(),
+			ThreadID:           proj.Thread.ID,
+			ScopeID:            scope.ID,
+			RunID:              eff.Request.RunID,
+			NodeID:             nodeID,
+			ParentCheckpointID: parentCPID,
+			OrdinalWithinScope: ordinal,
+			AppRunOrdinal:      &ord,
+			Ref:                domain.CheckpointRef(ref),
+			CommitSHA:          firstOID,
+			RepoCommits:        repoCommits,
+			Status:             domain.CheckpointStatusReady,
+			Files:              files,
+			FilesTotal:         totals,
+			CapturedAt:         capturedAt,
+		})
+	}
+
 	var captured *checkpoint.Checkpoint
 	if ordinal == 0 {
 		captured, err = w.checkpoints.CaptureBaseline(ctx, cwd, string(proj.Thread.ID))
@@ -142,10 +307,6 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, w.now()))
 	}
 
-	nodeID := scope.NodeID
-	if run != nil && run.RootNodeID != nil {
-		nodeID = *run.RootNodeID
-	}
 	files, totals, authoredPaths, authoredFiltered := w.captureDiffSummary(ctx, &proj, cwd, ordinal, captured.Ref)
 	ord := ordinal
 	return complete(domain.Checkpoint{
@@ -216,6 +377,45 @@ func (w *Checkpoints) captureDiffSummary(
 		Additions: diffRes.TotalInsertions,
 		Deletions: diffRes.TotalDeletions,
 	}, authoredPaths, authoredFiltered
+}
+
+func (w *Checkpoints) captureMultiDiffSummary(
+	ctx context.Context,
+	proj *domain.ThreadProjection,
+	repos []checkpoint.RepoTarget,
+	ordinal int,
+	toRef string,
+) ([]domain.CheckpointFileSummary, *domain.CheckpointFileTotals) {
+	if ordinal < 1 {
+		return nil, nil
+	}
+	var fromRef string
+	if prev := latestReadyCheckpoint(proj); prev != nil && prev.Ref != "" {
+		fromRef = string(prev.Ref)
+	} else if ref, err := checkpoint.RefName(string(proj.Thread.ID), ordinal-1); err == nil {
+		fromRef = ref
+	}
+	if fromRef == "" {
+		return nil, nil
+	}
+	diffRes, err := w.checkpoints.DiffRefsMulti(ctx, repos, fromRef, toRef, checkpoint.WithStatOnly(true))
+	if err != nil || diffRes == nil {
+		return nil, nil
+	}
+	files := make([]domain.CheckpointFileSummary, len(diffRes.Files))
+	for i, f := range diffRes.Files {
+		files[i] = domain.CheckpointFileSummary{
+			Path:      f.Path,
+			Kind:      string(f.Status),
+			Additions: f.Insertions,
+			Deletions: f.Deletions,
+		}
+	}
+	return files, &domain.CheckpointFileTotals{
+		Count:     len(files),
+		Additions: diffRes.TotalInsertions,
+		Deletions: diffRes.TotalDeletions,
+	}
 }
 
 func latestReadyCheckpointID(proj *domain.ThreadProjection) *domain.CheckpointID {
@@ -450,7 +650,11 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 			return nil
 		}
 		if snapshot && eff.Request.RestoreFiles {
-			if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
+			if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref)); err != nil {
+					return fmt.Errorf("workspace restore failed after provider rollback: %w", err)
+				}
+			} else if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
 				return fmt.Errorf("workspace restore failed after provider rollback: %w", err)
 			}
 		}
@@ -478,7 +682,11 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 		}
 	}
 	if w.checkpoints != nil {
-		_, _ = w.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+		if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+			_, _ = w.checkpoints.DeleteRefsAfterMulti(ctx, repos, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+		} else {
+			_, _ = w.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+		}
 	}
 	return nil
 }

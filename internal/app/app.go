@@ -85,26 +85,27 @@ func WithHTTPClient(client *http.Client) Option {
 const providerModelDiscoveryTimeout = 8 * time.Second
 
 type App struct {
-	cfgMu       sync.RWMutex
-	moveMu      sync.Mutex
-	discovered  config.LocalProviders
-	cfg         config.Config
-	store       *store.Store
-	checkpoints *checkpoint.Store
-	registry    *provider.Registry
-	attachments attachment.Store
-	secrets     *secrets.Store
-	http        *http.Client
-	forgeClient forge.Client
-	prWatcher   *forge.Watcher
-	prGuides    *forge.GuideRunner
-	settlement  *settlementSweeper
-	scheduler   *scheduler.Scheduler
-	tools       *mcpserver.Server
-	engine      *orchestrator.Engine
-	workflows   *workflow.Runner
-	recovery    orchestrator.RecoverySummary
-	home        homeAccess
+	cfgMu           sync.RWMutex
+	moveMu          sync.Mutex
+	discovered      config.LocalProviders
+	cfg             config.Config
+	store           *store.Store
+	checkpoints     *checkpoint.Store
+	registry        *provider.Registry
+	attachments     attachment.Store
+	secrets         *secrets.Store
+	http            *http.Client
+	forgeClient     forge.Client
+	prWatcher       *forge.Watcher
+	prGuides        *forge.GuideRunner
+	settlement      *settlementSweeper
+	worktreeCleanup *worktreeCleanupSweeper
+	scheduler       *scheduler.Scheduler
+	tools           *mcpserver.Server
+	engine          *orchestrator.Engine
+	workflows       *workflow.Runner
+	recovery        orchestrator.RecoverySummary
+	home            homeAccess
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -212,6 +213,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	)
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
+	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, a.serveTools)
 	if err != nil {
@@ -219,6 +221,8 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	}
 	a.settlement.sweepOnce(ctx)
 	a.settlement.Start(context.Background())
+	a.worktreeCleanup.sweepOnce(ctx)
+	a.worktreeCleanup.Start(context.Background())
 	a.secrets.StartSweeper(context.Background(), 0)
 	a.workflows.StartTimeoutSweeper(context.Background(), 0)
 	a.scheduler.Start(context.Background())
@@ -238,6 +242,9 @@ func (a *App) Close(ctx context.Context) error {
 			defer cancel()
 		}
 		var errs []error
+		if a.worktreeCleanup != nil {
+			a.worktreeCleanup.Close()
+		}
 		if a.settlement != nil {
 			a.settlement.Close()
 		}

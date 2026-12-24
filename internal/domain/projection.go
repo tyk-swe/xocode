@@ -81,6 +81,9 @@ type ThreadShell struct {
 	InteractionMode           InteractionMode               `json:"interactionMode"`
 	Branch                    string                        `json:"branch,omitempty"`
 	WorktreePath              string                        `json:"worktreePath,omitempty"`
+	WorktreeOwned             bool                          `json:"worktreeOwned,omitempty"`
+	RepoWorktrees             []ThreadRepoWorktree          `json:"repoWorktrees,omitempty"`
+	WorktreeCleanedAt         *time.Time                    `json:"worktreeCleanedAt,omitempty"`
 	UsesIsolatedWorktree      bool                          `json:"usesIsolatedWorktree,omitempty"`
 	Lineage                   ThreadLineage                 `json:"lineage"`
 	ForkedFrom                *ThreadForkOrigin             `json:"forkedFrom,omitempty"`
@@ -123,7 +126,7 @@ type ThreadShell struct {
 }
 
 func (s ThreadShell) IsIsolatedWorktree() bool {
-	return s.UsesIsolatedWorktree || strings.TrimSpace(s.WorktreePath) != ""
+	return s.UsesIsolatedWorktree || strings.TrimSpace(s.WorktreePath) != "" || len(s.RepoWorktrees) > 0
 }
 
 func (s ThreadShell) StatusPill() ThreadStatusPill {
@@ -463,6 +466,9 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		InteractionMode:           p.Thread.InteractionMode,
 		Branch:                    p.Thread.Branch,
 		WorktreePath:              p.Thread.WorktreePath,
+		WorktreeOwned:             p.Thread.WorktreeOwned,
+		RepoWorktrees:             slices.Clone(p.Thread.RepoWorktrees),
+		WorktreeCleanedAt:         p.Thread.WorktreeCleanedAt,
 		UsesIsolatedWorktree:      p.Thread.IsIsolatedWorktree(),
 		Lineage:                   p.Thread.Lineage,
 		ForkedFrom:                p.Thread.ForkedFrom,

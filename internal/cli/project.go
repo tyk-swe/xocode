@@ -24,6 +24,7 @@ func newProjectCmd(st *rootState) *cobra.Command {
 
 	cmd.AddCommand(
 		newProjectAddCmd(st),
+		newProjectConfigCmd(st),
 		newProjectListCmd(st),
 		newProjectShowCmd(st),
 		newProjectSetCmd(st),
@@ -35,16 +36,117 @@ func newProjectCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+type projectConfigFlags struct {
+	title               string
+	trackFolders        []string
+	untrackFolders      []string
+	ignoreRepos         []string
+	unignoreRepos       []string
+	worktreeBaseDir     string
+	branchTemplate      string
+	worktreeSubmodules  string
+	sparsePatternsPath  string
+	worktreeLayoutHook  string
+	cleanupEnabled      bool
+	cleanupInactiveDays float64
+	cleanupSettled      bool
+	cleanupMergedPR     bool
+	cleanupProtectDirty bool
+}
+
+func bindProjectConfigFlags(cmd *cobra.Command, includeRemoval bool) *projectConfigFlags {
+	f := &projectConfigFlags{}
+	cmd.Flags().StringVar(&f.title, "title", "", "Optional display title for the project")
+	cmd.Flags().StringArrayVar(&f.trackFolders, "track", nil, "Additional repository or folder path to track in this project (repeatable)")
+	cmd.Flags().StringArrayVar(&f.ignoreRepos, "ignore-repo", nil, "Repository name or path pattern to ignore in this project (repeatable)")
+	if includeRemoval {
+		cmd.Flags().StringArrayVar(&f.untrackFolders, "untrack", nil, "Tracked repository or folder path to remove from this project (repeatable)")
+		cmd.Flags().StringArrayVar(&f.unignoreRepos, "unignore-repo", nil, "Ignored repository pattern to remove from this project (repeatable)")
+	}
+	cmd.Flags().StringVar(&f.worktreeBaseDir, "worktree-base", "", "Base directory for thread worktrees")
+	cmd.Flags().StringVar(&f.branchTemplate, "worktree-branch-template", "", "Template for semantic worktree branch names (supports {title}, {thread}, {repo}, {short})")
+	cmd.Flags().StringVar(&f.worktreeSubmodules, "worktree-submodules", "", "Submodule policy for new worktrees: none, init, or recursive")
+	cmd.Flags().StringVar(&f.sparsePatternsPath, "worktree-sparse-patterns", "", "Path to a sparse-checkout patterns file for new worktrees")
+	cmd.Flags().StringVar(&f.worktreeLayoutHook, "worktree-layout-hook", "", "Shell command to run after creating a worktree")
+	cmd.Flags().BoolVar(&f.cleanupEnabled, "worktree-cleanup-enabled", false, "Enable or disable automatic worktree cleanup for this project")
+	cmd.Flags().Float64Var(&f.cleanupInactiveDays, "worktree-cleanup-inactive-days", 0, "Days of thread inactivity before automatic worktree cleanup")
+	cmd.Flags().BoolVar(&f.cleanupSettled, "worktree-cleanup-settled", true, "Clean worktrees when a thread settles")
+	cmd.Flags().BoolVar(&f.cleanupMergedPR, "worktree-cleanup-merged-pr", true, "Clean worktrees when a linked pull request is merged")
+	cmd.Flags().BoolVar(&f.cleanupProtectDirty, "worktree-cleanup-protect-dirty", true, "Skip automatic cleanup when uncommitted files or unpushed commits exist")
+	return f
+}
+
+func (f *projectConfigFlags) toPatch(cmd *cobra.Command) (app.ProjectConfigPatch, error) {
+	var patch app.ProjectConfigPatch
+	flags := cmd.Flags()
+	if flags.Changed("title") {
+		v := f.title
+		patch.Title = &v
+	}
+	patch.TrackFolders = append([]string(nil), f.trackFolders...)
+	patch.UntrackFolders = append([]string(nil), f.untrackFolders...)
+	patch.IgnoreRepos = append([]string(nil), f.ignoreRepos...)
+	patch.UnignoreRepos = append([]string(nil), f.unignoreRepos...)
+	if flags.Changed("worktree-base") {
+		v := f.worktreeBaseDir
+		patch.WorktreeBaseDir = &v
+	}
+	if flags.Changed("worktree-branch-template") {
+		v := f.branchTemplate
+		patch.BranchTemplate = &v
+	}
+	if flags.Changed("worktree-submodules") {
+		mode := domain.WorktreeSubmoduleMode(strings.TrimSpace(f.worktreeSubmodules))
+		if !domain.ValidWorktreeSubmoduleMode(mode) {
+			return app.ProjectConfigPatch{}, fmt.Errorf("invalid --worktree-submodules %q: expected none, init, or recursive", f.worktreeSubmodules)
+		}
+		patch.WorktreeSubmodules = &mode
+	}
+	if flags.Changed("worktree-sparse-patterns") {
+		v := f.sparsePatternsPath
+		patch.SparsePatternsPath = &v
+	}
+	if flags.Changed("worktree-layout-hook") {
+		v := f.worktreeLayoutHook
+		patch.WorktreeLayoutHook = &v
+	}
+	if flags.Changed("worktree-cleanup-enabled") {
+		v := f.cleanupEnabled
+		patch.CleanupEnabled = &v
+	}
+	if flags.Changed("worktree-cleanup-inactive-days") {
+		v := f.cleanupInactiveDays
+		patch.CleanupInactiveDays = &v
+	}
+	if flags.Changed("worktree-cleanup-settled") {
+		v := f.cleanupSettled
+		patch.CleanupSettled = &v
+	}
+	if flags.Changed("worktree-cleanup-merged-pr") {
+		v := f.cleanupMergedPR
+		patch.CleanupMergedPR = &v
+	}
+	if flags.Changed("worktree-cleanup-protect-dirty") {
+		v := f.cleanupProtectDirty
+		patch.CleanupProtectDirty = &v
+	}
+	return patch, nil
+}
+
 func newProjectAddCmd(st *rootState) *cobra.Command {
-	var title string
+	var flags *projectConfigFlags
 
 	cmd := &cobra.Command{
 		Use:   "add <path>",
-		Short: "Register a local repository or folder as a xocode project",
+		Short: "Register a local repository or multi-repo folder as a xocode project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			patch, err := flags.toPatch(cmd)
+			if err != nil {
+				return err
+			}
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				proj, created, err := a.RegisterProject(ctx, args[0], title)
+				proj, created, err := a.RegisterProjectWithOptions(ctx, args[0], patch)
 				if err != nil {
 					return err
 				}
@@ -58,7 +160,38 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&title, "title", "", "Optional display title for the project")
+	flags = bindProjectConfigFlags(cmd, false)
+	return cmd
+}
+
+func newProjectConfigCmd(st *rootState) *cobra.Command {
+	var flags *projectConfigFlags
+
+	cmd := &cobra.Command{
+		Use:   "config <id-or-path>",
+		Short: "Update tracked repositories, ignored patterns, and worktree policies for a project",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			patch, err := flags.toPatch(cmd)
+			if err != nil {
+				return err
+			}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				proj, err := a.ResolveProject(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				updated, err := a.ConfigureProject(ctx, proj.ID, patch)
+				if err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{"project": updated},
+					"Updated project %s (%s) with %d repositories\n", updated.Title, updated.ID, len(updated.Repositories))
+			})
+		},
+	}
+
+	flags = bindProjectConfigFlags(cmd, true)
 	return cmd
 }
 

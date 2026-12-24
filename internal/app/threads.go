@@ -4,6 +4,9 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -18,20 +21,187 @@ import (
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
+type ProjectConfigPatch struct {
+	Title               *string                       `json:"title,omitempty"`
+	TrackFolders        []string                      `json:"trackFolders,omitempty"`
+	UntrackFolders      []string                      `json:"untrackFolders,omitempty"`
+	IgnoreRepos         []string                      `json:"ignoreRepos,omitempty"`
+	UnignoreRepos       []string                      `json:"unignoreRepos,omitempty"`
+	WorktreeBaseDir     *string                       `json:"worktreeBaseDir,omitempty"`
+	BranchTemplate      *string                       `json:"branchTemplate,omitempty"`
+	WorktreeSubmodules  *domain.WorktreeSubmoduleMode `json:"worktreeSubmodules,omitempty"`
+	SparsePatternsPath  *string                       `json:"sparsePatternsPath,omitempty"`
+	WorktreeLayoutHook  *string                       `json:"worktreeLayoutHook,omitempty"`
+	CleanupEnabled      *bool                         `json:"cleanupEnabled,omitempty"`
+	CleanupInactiveDays *float64                      `json:"cleanupInactiveDays,omitempty"`
+	CleanupSettled      *bool                         `json:"cleanupSettled,omitempty"`
+	CleanupMergedPR     *bool                         `json:"cleanupMergedPr,omitempty"`
+	CleanupProtectDirty *bool                         `json:"cleanupProtectDirty,omitempty"`
+}
+
 func (a *App) RegisterProject(ctx context.Context, path, title string) (domain.Project, bool, error) {
+	var patch ProjectConfigPatch
+	if trimmed := strings.TrimSpace(title); trimmed != "" {
+		patch.Title = &trimmed
+	}
+	return a.RegisterProjectWithOptions(ctx, path, patch)
+}
+
+func (a *App) RegisterProjectWithOptions(ctx context.Context, path string, patch ProjectConfigPatch) (domain.Project, bool, error) {
+	if err := validateProjectConfigPatch(patch); err != nil {
+		return domain.Project{}, false, err
+	}
 	project, created, err := a.EnsureProject(ctx, path)
-	trimmed := strings.TrimSpace(title)
-	if err != nil || trimmed == "" || trimmed == project.Title {
-		return project, created, err
+	if err != nil {
+		return domain.Project{}, false, err
 	}
 	updated, err := a.engine.Projects.MutateProject(ctx, project.ID, func(p *domain.Project) error {
-		p.Title = trimmed
-		return nil
+		return applyProjectConfigPatch(ctx, p, patch)
 	})
 	if err != nil {
 		return domain.Project{}, false, err
 	}
 	return updated, created, nil
+}
+
+func (a *App) ConfigureProject(ctx context.Context, projectID domain.ProjectID, patch ProjectConfigPatch) (domain.Project, error) {
+	if err := validateProjectConfigPatch(patch); err != nil {
+		return domain.Project{}, err
+	}
+	return a.engine.Projects.MutateProject(ctx, projectID, func(p *domain.Project) error {
+		return applyProjectConfigPatch(ctx, p, patch)
+	})
+}
+
+func validateProjectConfigPatch(patch ProjectConfigPatch) error {
+	if patch.WorktreeSubmodules != nil && !domain.ValidWorktreeSubmoduleMode(*patch.WorktreeSubmodules) {
+		return fmt.Errorf("invalid worktree submodules mode %q: expected none, init, or recursive", *patch.WorktreeSubmodules)
+	}
+	if patch.CleanupInactiveDays != nil {
+		d := *patch.CleanupInactiveDays
+		maxDays := float64(math.MaxInt64) / float64(24*time.Hour)
+		if d <= 0 || d > maxDays || math.IsNaN(d) || math.IsInf(d, 0) {
+			return fmt.Errorf("invalid worktree cleanup inactive days %v: expected a positive number", d)
+		}
+	}
+	return nil
+}
+
+func applyProjectConfigPatch(ctx context.Context, p *domain.Project, patch ProjectConfigPatch) error {
+	if patch.Title != nil {
+		if trimmed := strings.TrimSpace(*patch.Title); trimmed != "" {
+			p.Title = trimmed
+		}
+	}
+	for _, raw := range patch.TrackFolders {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		canon, err := canonicalizeWorkspacePath(ctx, raw)
+		if err != nil {
+			return fmt.Errorf("track folder %q: %w", raw, err)
+		}
+		info, err := os.Stat(canon)
+		if err != nil {
+			return fmt.Errorf("track folder %q: %w", raw, err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("track folder %q is not a directory", raw)
+		}
+		if !slices.Contains(p.TrackedFolders, canon) {
+			p.TrackedFolders = append(p.TrackedFolders, canon)
+		}
+	}
+	for _, raw := range patch.UntrackFolders {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		canon, err := canonicalizeWorkspacePath(ctx, raw)
+		if err != nil {
+			canon = filepath.Clean(raw)
+		}
+		p.TrackedFolders = slices.DeleteFunc(p.TrackedFolders, func(existing string) bool {
+			return existing == canon || existing == raw
+		})
+	}
+	for _, pat := range patch.IgnoreRepos {
+		pat = strings.TrimSpace(pat)
+		if pat != "" && !slices.Contains(p.IgnoredRepos, pat) {
+			p.IgnoredRepos = append(p.IgnoredRepos, pat)
+		}
+	}
+	for _, pat := range patch.UnignoreRepos {
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		p.IgnoredRepos = slices.DeleteFunc(p.IgnoredRepos, func(existing string) bool {
+			return existing == pat
+		})
+	}
+	if patch.WorktreeBaseDir != nil || patch.BranchTemplate != nil || patch.WorktreeSubmodules != nil || patch.SparsePatternsPath != nil || patch.WorktreeLayoutHook != nil {
+		if p.WorktreePolicy == nil {
+			p.WorktreePolicy = &domain.WorktreePolicy{}
+		}
+		if patch.WorktreeBaseDir != nil {
+			p.WorktreePolicy.BaseDir = strings.TrimSpace(*patch.WorktreeBaseDir)
+		}
+		if patch.BranchTemplate != nil {
+			p.WorktreePolicy.BranchTemplate = strings.TrimSpace(*patch.BranchTemplate)
+		}
+		if patch.WorktreeSubmodules != nil {
+			p.WorktreePolicy.Submodules = *patch.WorktreeSubmodules
+		}
+		if patch.SparsePatternsPath != nil {
+			p.WorktreePolicy.SparsePatternsPath = strings.TrimSpace(*patch.SparsePatternsPath)
+		}
+		if patch.WorktreeLayoutHook != nil {
+			p.WorktreePolicy.LayoutHook = strings.TrimSpace(*patch.WorktreeLayoutHook)
+		}
+	}
+	if patch.CleanupEnabled != nil || patch.CleanupInactiveDays != nil || patch.CleanupSettled != nil || patch.CleanupMergedPR != nil || patch.CleanupProtectDirty != nil {
+		if p.WorktreeCleanup == nil {
+			p.WorktreeCleanup = &domain.WorktreeCleanupPolicy{}
+		}
+		if patch.CleanupEnabled != nil {
+			v := *patch.CleanupEnabled
+			p.WorktreeCleanup.Enabled = &v
+		}
+		if patch.CleanupInactiveDays != nil {
+			v := *patch.CleanupInactiveDays
+			p.WorktreeCleanup.InactiveAfterDays = &v
+		}
+		if patch.CleanupSettled != nil {
+			v := *patch.CleanupSettled
+			p.WorktreeCleanup.CleanSettled = &v
+		}
+		if patch.CleanupMergedPR != nil {
+			v := *patch.CleanupMergedPR
+			p.WorktreeCleanup.CleanMergedPR = &v
+		}
+		if patch.CleanupProtectDirty != nil {
+			v := *patch.CleanupProtectDirty
+			p.WorktreeCleanup.ProtectDirty = &v
+		}
+	}
+	if strings.TrimSpace(p.WorkspaceRoot) != "" {
+		discovered, err := checkpoint.DiscoverRepositories(ctx, p.WorkspaceRoot, p.TrackedFolders, p.IgnoredRepos)
+		if err != nil {
+			return err
+		}
+		repos := make([]domain.ProjectRepository, 0, len(discovered))
+		for _, r := range discovered {
+			repos = append(repos, domain.ProjectRepository{
+				Name:    r.Name,
+				Path:    r.Path,
+				Tracked: r.Tracked,
+			})
+		}
+		p.Repositories = repos
+	}
+	return nil
 }
 
 func (a *App) ListProjects(ctx context.Context) ([]domain.Project, error) {

@@ -48,7 +48,7 @@ func (s *ProjectStore) Upsert(ctx context.Context, p domain.Project) error {
 	if err != nil {
 		return fmt.Errorf("project store upsert (%s): %w", p.ID, err)
 	}
-	return nil
+	return s.syncRepositories(ctx, p.ID, p.Repositories)
 }
 
 func (s *ProjectStore) UpdateActive(ctx context.Context, p domain.Project) (bool, error) {
@@ -63,7 +63,7 @@ func (s *ProjectStore) UpdateActive(ctx context.Context, p domain.Project) (bool
 	if err != nil {
 		return false, fmt.Errorf("project store marshal: %w", err)
 	}
-	return execAffectedOne(
+	updated, err := execAffectedOne(
 		ctx, s.exec, fmt.Sprintf("project store update active (%s)", p.ID),
 		`UPDATE projects
 		SET title = ?, workspace_root = ?, payload_json = ?, updated_at = ?, archived_at = ?
@@ -71,6 +71,35 @@ func (s *ProjectStore) UpdateActive(ctx context.Context, p domain.Project) (bool
 		p.Title, p.WorkspaceRoot, string(raw),
 		formatTime(p.UpdatedAt), formatNullTime(p.ArchivedAt), string(p.ID),
 	)
+	if err != nil || !updated {
+		return updated, err
+	}
+	return true, s.syncRepositories(ctx, p.ID, p.Repositories)
+}
+
+func (s *ProjectStore) syncRepositories(ctx context.Context, projectID domain.ProjectID, repos []domain.ProjectRepository) error {
+	if _, err := s.exec.ExecContext(ctx, "DELETE FROM project_repositories WHERE project_id = ?", string(projectID)); err != nil {
+		return fmt.Errorf("project store clear repositories (%s): %w", projectID, err)
+	}
+	for _, repo := range repos {
+		if repo.Path == "" {
+			continue
+		}
+		tracked := 0
+		if repo.Tracked {
+			tracked = 1
+		}
+		if _, err := s.exec.ExecContext(
+			ctx,
+			`INSERT INTO project_repositories (project_id, name, repo_path, tracked)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(project_id, repo_path) DO UPDATE SET name = excluded.name, tracked = excluded.tracked`,
+			string(projectID), repo.Name, repo.Path, tracked,
+		); err != nil {
+			return fmt.Errorf("project store upsert repository (%s, %s): %w", projectID, repo.Path, err)
+		}
+	}
+	return nil
 }
 
 func (s *ProjectStore) Get(

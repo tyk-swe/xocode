@@ -128,8 +128,20 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.RegenerateThreadTitle(ctx, in)
 	})
 	handle(mux, rpc.RegisterProject, func(ctx context.Context, in rpc.RegisterProjectInput) (rpc.Pair[domain.Project, bool], error) {
+		if in.Options != nil {
+			patch := *in.Options
+			if patch.Title == nil && in.Title != "" {
+				t := in.Title
+				patch.Title = &t
+			}
+			first, second, err := a.RegisterProjectWithOptions(ctx, in.Path, patch)
+			return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+		}
 		first, second, err := a.RegisterProject(ctx, in.Path, in.Title)
 		return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+	})
+	handle(mux, rpc.ConfigureProject, func(ctx context.Context, in rpc.ConfigureProjectInput) (domain.Project, error) {
+		return a.ConfigureProject(ctx, in.ProjectID, in.Patch)
 	})
 	handle(mux, rpc.RemoveProject, func(ctx context.Context, in domain.Project) (rpc.Empty, error) {
 		return rpc.Empty{}, a.RemoveProject(ctx, in)

@@ -134,6 +134,32 @@ func (c *Client) RegisterProject(ctx context.Context, path string, title string)
 	return r.First, r.Second, err
 }
 
+func (c *Client) RegisterProjectWithOptions(ctx context.Context, path string, patch app.ProjectConfigPatch) (domain.Project, bool, error) {
+	normalized := patch
+	normalized.TrackFolders = absolutePaths(patch.TrackFolders)
+	normalized.UntrackFolders = absolutePaths(patch.UntrackFolders)
+	title := ""
+	if normalized.Title != nil {
+		title = *normalized.Title
+	}
+	r, err := rpc.RegisterProject.Invoke(ctx, c, rpc.RegisterProjectInput{
+		Path:    absolute(path),
+		Title:   title,
+		Options: &normalized,
+	})
+	return r.First, r.Second, err
+}
+
+func (c *Client) ConfigureProject(ctx context.Context, projectID domain.ProjectID, patch app.ProjectConfigPatch) (domain.Project, error) {
+	normalized := patch
+	normalized.TrackFolders = absolutePaths(patch.TrackFolders)
+	normalized.UntrackFolders = absolutePaths(patch.UntrackFolders)
+	return rpc.ConfigureProject.Invoke(ctx, c, rpc.ConfigureProjectInput{
+		ProjectID: projectID,
+		Patch:     normalized,
+	})
+}
+
 func (c *Client) RemoveProject(ctx context.Context, project domain.Project) error {
 	_, err := rpc.RemoveProject.Invoke(ctx, c, project)
 	return err
