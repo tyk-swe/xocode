@@ -448,6 +448,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastError, err.Error())
 		}
 		return m.withComposer(next), m.setToast(toastSuccess, "Attached file")
+	case keymap.InputPasteImage:
+		return m, m.pasteClipboardImageCmd(nil)
 	case keymap.InputNewline:
 		return m.withComposer(m.composer.Newline()), nil
 	case keymap.InputAlternate:

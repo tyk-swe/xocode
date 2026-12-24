@@ -22,7 +22,7 @@ In the TUI, a successful revert restores the first removed prompt and its attach
 
 ## Attachments
 
-`thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it. When you edit a queued prompt, delete a file's label to remove it or paste a path to add another file. Editing the surrounding text keeps the files.
+`thread start` and `thread send` take `--attach <path>`, which can be repeated and works without a prompt. In the TUI, pasting the absolute, `~/`, or `file://` path of an image, or of any other file outside the workspace, attaches it, and `/attach <path>` attaches any file by path. To attach a screenshot or image directly from the system clipboard without saving it first, press `Ctrl+V` or `Alt+V`, or run `/paste-image`. On `Ctrl+V`, when the clipboard holds text instead of an image, xocode falls back to normal text paste. When you edit a queued prompt, delete a file's label to remove it or paste a path or clipboard image to add another file. Editing the surrounding text keeps the files.
 
 xocode keeps a private copy under `attachments` in its home directory, so the original can move or change afterwards. The copy is removed once no thread refers to it.
 
@@ -84,6 +84,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+C` | Clear the prompt, then interrupt the run, then quit once idle |
 | `Up` / `Down` | Recall earlier prompts |
 | `Ctrl+S` | Stash or restore the prompt |
+| `Ctrl+V` / `Alt+V` | Paste an image from the clipboard (`Ctrl+V` falls back to text paste) |
 | `Alt+S` / `Alt+Up` / `Alt+X` | Steer with, edit, or cancel a queued prompt |
 | `PgUp` / `PgDn` | Scroll the transcript a page (`Ctrl+U` / `Ctrl+D` half a page, `Ctrl+Up` / `Ctrl+Down` a line) |
 | `Ctrl+G` / `Ctrl+Alt+G` | Jump to the first or latest message (`Home` and `End` also work with an empty prompt) |
@@ -146,6 +147,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `/steer <instruction>` | Steer the running turn |
 | `/queue <message>` | Queue a follow-up after the running turn |
 | `/attach <path>` | Attach a file or image to the prompt |
+| `/paste-image` | Paste an image from the clipboard into the prompt |
 | `/resume` | Resume a held queue |
 | `/retry` | Retry the worktree creation or setup scripts that failed the first run |
 | `/help` | Show shortcuts and commands |

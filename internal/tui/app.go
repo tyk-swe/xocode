@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -73,6 +74,7 @@ type Model struct {
 	ctx             context.Context
 	palette         ui.Palette
 	sub             *subState
+	clipboard       *clipboardStore
 	revisions       *atomic.Uint64
 	canvas          *lipgloss.Canvas
 	defaultConfig   config.Config
@@ -166,6 +168,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		ctx:               cfg.ctx,
 		palette:           palette,
 		sub:               &subState{},
+		clipboard:         newClipboardStore(cfg.clipboardReader),
 		revisions:         new(atomic.Uint64),
 		canvas:            lipgloss.NewCanvas(120, 36),
 		defaultConfig:     defCfg,
@@ -214,6 +217,9 @@ func (m Model) Close() {
 	}
 	if m.sub != nil {
 		m.sub.close()
+	}
+	if m.clipboard != nil {
+		m.clipboard.close()
 	}
 }
 
@@ -527,6 +533,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKeyMsg(msg)
 	case tea.PasteMsg:
 		return m.handlePaste(msg)
+	case clipboardImageMsg:
+		return m.applyClipboardImage(msg)
 	}
 
 	if m.prompt == nil {
@@ -962,6 +970,21 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	}
 	m, paste := m.updateComposer(msg)
 	return m, tea.Batch(cmd, paste)
+}
+
+func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		if msg.fallback != nil && (errors.Is(msg.err, ErrNoClipboardImage) || errors.Is(msg.err, ErrNoClipboardTool)) {
+			return m.updateComposer(*msg.fallback)
+		}
+		return m, m.setToast(toastError, msg.err.Error())
+	}
+	next, err := m.composer.AttachFile(msg.path)
+	if err != nil {
+		return m, m.setToast(toastError, err.Error())
+	}
+	m = m.withComposer(next)
+	return m, m.setToast(toastSuccess, "Attached clipboard image")
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {

@@ -140,6 +140,11 @@ type (
 		event Event
 		ok    bool
 	}
+	clipboardImageMsg struct {
+		path     string
+		err      error
+		fallback *tea.KeyPressMsg
+	}
 )
 
 type viewOrigin struct {
@@ -186,6 +191,20 @@ func (m Model) loadSnapshotCmd() tea.Cmd {
 		snap, err := b.LoadSnapshot(ctx)
 		return snapshotLoadedMsg{snapshot: snap, err: err}
 	})
+}
+
+func (m Model) pasteClipboardImageCmd(fallback *tea.KeyPressMsg) tea.Cmd {
+	store, ctx := m.clipboard, m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		if store == nil {
+			return clipboardImageMsg{err: ErrNoClipboardTool, fallback: fallback}
+		}
+		path, err := store.stageImage(ctx)
+		return clipboardImageMsg{path: path, err: err, fallback: fallback}
+	}
 }
 
 func (m Model) addProjectCmd(path string) tea.Cmd {
