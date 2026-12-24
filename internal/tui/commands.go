@@ -16,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -39,7 +40,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit:
 		return len(m.queuedMessages()) > 0
-	case keymap.QueueCancel:
+	case keymap.QueueCancel, keymap.QueueOpen:
 		return len(m.queuedRuns()) > 0
 	case keymap.QueueResume:
 		return slices.ContainsFunc(m.queuedRuns(), func(run queuedRun) bool { return run.held })
@@ -93,7 +94,11 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastInfo, "Next prompt starts a new session · esc cancels")
 		}
 		if sc.Name != "clear" && m.supportsCommand(sc.Name) {
-			return m.dispatchUserMessage(sc.draft, "")
+			draft := sc.draft
+			if draft.Empty() {
+				draft = composer.Plain("/" + sc.Name)
+			}
+			return m.dispatchUserMessage(draft, "")
 		}
 		m = m.withComposer(m.composer.Restore(sc.draft))
 		return m, m.setToast(toastError, fmt.Sprintf("Unknown or unavailable command /%s (type /help)", sc.Name))
@@ -101,74 +106,124 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	return m.run(command.ID, sc)
 }
 
-func (m Model) openCommands() (Model, tea.Cmd) {
-	var items []dialog.Item[intent]
+func (m Model) availableCommands() []keymap.Command {
+	var resolved []keymap.Command
+	hasSlash := func(name string) bool {
+		return slices.ContainsFunc(resolved, func(c keymap.Command) bool {
+			return strings.EqualFold(c.Slash, name) || slices.ContainsFunc(c.Aliases, func(a string) bool {
+				return strings.EqualFold(a, name)
+			})
+		})
+	}
 	for _, command := range keymap.Commands() {
 		if command.Hidden || !m.enabled(command.ID) {
 			continue
 		}
-		suggested := command.Suggested
 		if command.ID == keymap.ConnectOpen && !m.hasAvailableProvider() {
-			suggested = true
+			command.Suggested = true
 		}
-		items = append(items, dialog.Item[intent]{
-			Category:  command.Category,
-			Title:     command.Title,
-			Hint:      cmp.Or(command.Shortcut(), command.Usage()),
-			Suggested: suggested,
-			Intent:    func(m Model) (Model, tea.Cmd) { return m.run(command.ID, SlashCommand{}) },
+		resolved = append(resolved, command)
+	}
+	if m.activeThreadID != "" && !hasSlash("clear") {
+		resolved = append(resolved, keymap.Command{
+			Category: keymap.CategoryThread,
+			Title:    "Start a fresh session on the next prompt",
+			Slash:    "clear",
 		})
 	}
-	commands, cmd := dialog.NewSelect(m.palette, "Commands", dialog.Medium, items)
-	return m.pushDialog(commands), cmd
+	if caps := m.activeCapabilities(); caps != nil && caps.Context.CanCompactContext && !hasSlash("compact") {
+		resolved = append(resolved, keymap.Command{
+			Category: keymap.CategoryPrompt,
+			Title:    "Compact conversation context",
+			Slash:    "compact",
+		})
+	}
+	for _, command := range m.activeProviderCommands() {
+		if !hasSlash(command.Slash) {
+			resolved = append(resolved, command)
+		}
+	}
+	return resolved
+}
+
+func (m Model) syncCommands() Model {
+	prevPopup := m.composer.PopupHeight(m.height)
+	m.composer = m.composer.WithCommands(m.availableCommands())
+	if m.composer.PopupHeight(m.height) != prevPopup {
+		m.recalculateLayout()
+	}
+	return m
+}
+
+func (m Model) openCommands() (Model, tea.Cmd) {
+	commands := m.availableCommands()
+	items := make([]dialog.Item[intent], 0, len(commands))
+	for _, command := range commands {
+		cmd := command
+		items = append(items, dialog.Item[intent]{
+			Category:  cmd.Category,
+			Title:     cmd.Title,
+			Hint:      cmp.Or(cmd.Shortcut(), cmd.Usage()),
+			Suggested: cmd.Suggested,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				if cmd.ID != "" {
+					return m.run(cmd.ID, SlashCommand{})
+				}
+				return m.executeSlashCommand(SlashCommand{Name: cmd.Slash, draft: composer.Plain("/" + cmd.Slash)})
+			},
+		})
+	}
+	list, cmd := dialog.NewSelect(m.palette, "Commands", dialog.Medium, items)
+	return m.pushDialog(list), cmd
 }
 
 func (m Model) openHelp() (Model, tea.Cmd) {
-	return m.openText("Help", dialog.Large, func(m Model, width int) []string {
-		return helpBody(m.palette)(width)
-	}), nil
+	return m.openText("Help", dialog.Large, Model.helpBody), nil
 }
 
-func helpBody(palette ui.Palette) func(width int) []string {
-	heading := ui.Fg(palette.Muted).Bold(true)
-	keys, description := ui.Fg(palette.Text), ui.Fg(palette.Muted)
-	return func(width int) []string {
-		row := func(left, right string) string {
-			left = fmt.Sprintf("%-*s ", helpKeyColumn, left)
-			return keys.Render(ui.Truncate(left, width)) + description.Render(ui.Truncate(right, width-lipgloss.Width(left)))
-		}
-		lines := []string{description.Render(ui.Truncate("Press ctrl+p to search every command", width))}
-		commands := keymap.Commands()
-		for _, category := range []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp} {
-			lines = append(lines, "", heading.Render(category))
-			for _, command := range commands {
-				if command.Category != category {
-					continue
-				}
-				bindings := command.Keys[:min(len(command.Keys), 2)]
-				if command.Leader != "" {
-					bindings = []string{keymap.LeaderKey + " " + command.Leader}
-				}
-				left, right := strings.Join(bindings, ", "), command.Title
-				switch {
-				case left == "":
-					left = command.Usage()
-				case command.Slash != "":
-					right += "  " + command.Usage()
-				}
-				if left != "" {
-					lines = append(lines, row(left, right))
-				}
-			}
-		}
-		for _, section := range paneHelp {
-			lines = append(lines, "", heading.Render(section.title))
-			for _, binding := range section.rows {
-				lines = append(lines, row(binding[0], binding[1]))
-			}
-		}
-		return lines
+func (m Model) helpBody(width int) []string {
+	heading := ui.Fg(m.palette.Muted).Bold(true)
+	keys, description := ui.Fg(m.palette.Text), ui.Fg(m.palette.Muted)
+	row := func(left, right string) string {
+		left = fmt.Sprintf("%-*s ", helpKeyColumn, left)
+		return keys.Render(ui.Truncate(left, width)) + description.Render(ui.Truncate(right, width-lipgloss.Width(left)))
 	}
+	lines := []string{description.Render(ui.Truncate("Press ctrl+p to search every command", width))}
+	commands := m.availableCommands()
+	categories := []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp, categoryProvider}
+	for _, category := range categories {
+		var rows []string
+		for _, command := range commands {
+			if command.Category != category {
+				continue
+			}
+			bindings := command.Keys[:min(len(command.Keys), 2)]
+			if command.Leader != "" {
+				bindings = []string{keymap.LeaderKey + " " + command.Leader}
+			}
+			left, right := strings.Join(bindings, ", "), command.Title
+			switch {
+			case left == "":
+				left = command.Usage()
+			case command.Slash != "":
+				right += "  " + command.Usage()
+			}
+			if left != "" {
+				rows = append(rows, row(left, right))
+			}
+		}
+		if len(rows) > 0 {
+			lines = append(lines, "", heading.Render(category))
+			lines = append(lines, rows...)
+		}
+	}
+	for _, section := range paneHelp {
+		lines = append(lines, "", heading.Render(section.title))
+		for _, binding := range section.rows {
+			lines = append(lines, row(binding[0], binding[1]))
+		}
+	}
+	return lines
 }
 
 var paneHelp = []struct {
@@ -178,10 +233,10 @@ var paneHelp = []struct {
 	{title: "Composer and files", rows: [][2]string{
 		{"@", "Reference a file, thread, project or model"},
 		{"#, $, :", "PR, skill reference or editable skill instructions"},
-		{"ctrl+s", "Save a multiline comment, quote or prompt"},
+		{"ctrl+s in editor", "Save a multiline comment, quote or prompt"},
 		{"ctrl+f in threads", "Browse matching messages"},
-		{"alt+u/r in threads", "Mark unread or read"},
-		{"ctrl+t in workflows", "Store, hooks, signals and filters"},
+		{"alt+m in threads", "Open thread actions (rename, pin, settle, archive, delete)"},
+		{"alt+t in workflows", "Store, hooks, signals and filters"},
 		{"/attach <path>, paste", "Attach an image or file path to the prompt"},
 		{"/project add [path]", "Register a local directory as a project"},
 		{"ctrl+x t, /shell", "Suspend TUI and open $SHELL in the active workspace"},
@@ -472,6 +527,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.cancelLatestQueuedRun()
 	case keymap.QueueResume:
 		return m.resumeQueue()
+	case keymap.QueueOpen:
+		if len(m.queuedRuns()) == 0 {
+			return m, m.setToast(toastInfo, "No queued prompts")
+		}
+		return m.openQueued()
 	case keymap.RunRetry:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread")

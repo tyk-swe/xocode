@@ -163,6 +163,7 @@ func (m Model) clickPopup(y int) (Model, tea.Cmd) {
 	next, command := m.composer.ClickPopup(y-m.popupRect.y, m.popupRect.h)
 	m = m.withComposer(next)
 	if sc, ok := ParseSlashCommand(command); ok {
+		sc.draft = composer.Plain(command)
 		return m.executeSlashCommand(sc)
 	}
 	return m, nil
@@ -471,11 +472,11 @@ func (m Model) openQueued() (Model, tea.Cmd) {
 		return keyAction(key, label, confirm, func(m Model, k string) (Model, tea.Cmd) { return act(m, domain.RunID(k)) })
 	}
 	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
-		onRun("ctrl+s", "steer now", false, Model.steerQueuedRun),
+		onRun("alt+s", "steer now", false, Model.steerQueuedRun),
 		onRun("ctrl+g", "start now", false, func(m Model, id domain.RunID) (Model, tea.Cmd) {
 			return m, m.dispatchCmd("Started queued message", choices.StartQueuedRun(m.activeThreadID, id))
 		}),
-		modelAction("ctrl+r", "resume", Model.resumeQueue),
+		modelAction("alt+g", "resume", Model.resumeQueue),
 		onRun("shift+up", "move up", false, func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, -1) }),
 		onRun("shift+down", "move down", false, func(m Model, id domain.RunID) (Model, tea.Cmd) { return m.moveQueuedRun(id, 1) }),
 		onRun("ctrl+d", "cancel", true, Model.cancelQueuedRun),

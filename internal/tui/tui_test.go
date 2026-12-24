@@ -2637,7 +2637,7 @@ func TestWorkflowsDialogAnswersQuestionsAndResumesRuns(t *testing.T) {
 	m = typeText(t, m, "/workflows")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Release Verification", "needs answer"}, nil)
-	m = sendKey(t, m, press('r', tea.ModCtrl))
+	m = sendKey(t, m, press('g', tea.ModAlt))
 	if len(fb.resumedWorkflows) != 1 || fb.resumedWorkflows[0] != "wfr_1" {
 		t.Fatalf("expected the selected run resumed, got %+v", fb.resumedWorkflows)
 	}
@@ -3144,7 +3144,11 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 	defer m.Close()
 	m.now = func() time.Time { return clock }
 	ctrl := func(code rune) { m = sendKey(t, m, press(code, tea.ModCtrl)) }
-	alt := func(code rune) { m = sendKey(t, m, press(code, tea.ModAlt)) }
+	rowAction := func(query string) {
+		m = sendKey(t, m, press('m', tea.ModAlt))
+		m = typeText(t, m, query)
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
 	line := func(label string) int {
 		return slices.IndexFunc(strings.Split(screen(m), "\n"), func(row string) bool { return strings.Contains(row, label) })
 	}
@@ -3156,7 +3160,7 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 		t.Fatalf("expected the settled thread under Settled and a working thread:\n%s", screen(m))
 	}
 
-	alt('p')
+	rowAction("Pin thread")
 	if !pinned() || line("Pinned") < 0 {
 		t.Fatalf("expected the current thread pinned:\n%s", screen(m))
 	}
@@ -3165,49 +3169,43 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 		t.Fatal("expected undo to unpin")
 	}
 
-	ctrl('s')
+	rowAction("Settle thread")
 	if !settled() {
 		t.Fatal("expected the selected thread settled")
 	}
-	ctrl('s')
+	rowAction("Reactivate thread")
 	if settled() {
 		t.Fatalf("the selection must follow a thread that moves between groups:\n%s", screen(m))
 	}
 
-	alt('p')
+	rowAction("Pin thread")
 	clock = clock.Add(time.Minute)
 	ctrl('z')
 	if !pinned() {
 		t.Fatal("expected undo to expire")
 	}
 
-	ctrl('d')
-	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press(tea.KeyUp))
-	ctrl('d')
-	if len(fb.deletedThreads) != 0 {
-		t.Fatalf("delete needs two presses in a row, deleted %v", fb.deletedThreads)
-	}
-
-	ctrl('r')
+	rowAction("Rename thread")
 	m = typeText(t, m, " renamed")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if fb.renamedThreads["thr_1"] != "Implement TUI renamed" || line("Implement TUI renamed") < 0 {
 		t.Fatalf("expected a rename that returns to the list, got %+v:\n%s", fb.renamedThreads, screen(m))
 	}
 
-	ctrl('d')
+	rowAction("Delete thread")
+	assertScreen(t, m, []string{"Delete thread?", "Delete permanently"}, nil)
 	if len(fb.deletedThreads) != 0 {
-		t.Fatalf("the first press must only ask, deleted %v", fb.deletedThreads)
+		t.Fatalf("delete must ask for confirmation first, deleted %v", fb.deletedThreads)
 	}
-	ctrl('d')
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Thread deleted"}, nil)
 	if !slices.Equal(fb.deletedThreads, []domain.ThreadID{"thr_1"}) || !m.IsDraftMode() || line("Implement TUI renamed") >= 0 {
 		t.Fatalf("expected the active thread deleted and a draft behind the list, got %v:\n%s", fb.deletedThreads, screen(m))
 	}
 
 	m = typeText(t, m, "Finished")
-	alt('a')
+	rowAction("Archive thread")
 	if !slices.Contains(fb.archivedThreads, domain.ThreadID("thr_3")) || line("Finished Cleanup") >= 0 {
 		t.Fatalf("expected the archived thread hidden:\n%s", screen(m))
 	}
@@ -3539,7 +3537,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	defer m.Close()
 
 	m = clickOn(t, m, "Claude Sonnet 4")
-	if !strings.Contains(screen(m), "favorite ctrl+f") {
+	if !strings.Contains(screen(m), "favorite alt+b") {
 		t.Fatalf("expected clicking the model name to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -3941,7 +3939,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndFreshDraft(t *testing.T) {
 
 	m = typeText(t, m, "/provider")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if !strings.Contains(screen(m), "favorite ctrl+f") {
+	if !strings.Contains(screen(m), "favorite alt+b") {
 		t.Fatalf("expected one Enter on the /provider popup to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -4130,7 +4128,7 @@ func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testi
 	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
 	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
 	m = sendKey(t, m, press('g', tea.ModCtrl))
-	m = sendKey(t, m, press('r', tea.ModCtrl))
+	m = sendKey(t, m, press('g', tea.ModAlt))
 	want := []string{
 		"move run_q_2 before run_q_3",
 		"move run_q_1 before run_q_2",
@@ -4206,7 +4204,7 @@ func TestComposerDetailsStayClickableOnNarrowWidth(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = clickOn(t, m, "claude-very")
-	if !strings.Contains(screen(m), "favorite ctrl+f") || m.draft.InteractionMode != domain.InteractionModePlan {
+	if !strings.Contains(screen(m), "favorite alt+b") || m.draft.InteractionMode != domain.InteractionModePlan {
 		t.Fatalf("clicking the model must only open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -4332,7 +4330,7 @@ func TestLeaderChordExpiresAndIgnoresStaleTimers(t *testing.T) {
 	}
 	m = expire(m, *expiry)
 	m = typeText(t, m, "l")
-	if m.composer.Value() != "l" || strings.Contains(screen(m), "delete ctrl+d") {
+	if m.composer.Value() != "l" || strings.Contains(screen(m), "actions alt+m") {
 		t.Fatalf("a key after the leader timed out must be typed, got %q", m.composer.Value())
 	}
 
@@ -4342,7 +4340,7 @@ func TestLeaderChordExpiresAndIgnoresStaleTimers(t *testing.T) {
 	m = sendKey(t, m, press('x', tea.ModCtrl))
 	m = expire(m, stale)
 	m = sendKey(t, m, typed('l'))
-	if !strings.Contains(screen(m), "delete ctrl+d") || m.composer.Value() != "l" {
+	if !strings.Contains(screen(m), "actions alt+m") || m.composer.Value() != "l" {
 		t.Fatalf("an older timer must not cancel a newer leader, got draft=%q:\n%s", m.composer.Value(), screen(m))
 	}
 }
@@ -6846,4 +6844,188 @@ func TestMidRunPermissionLooseningShowsComposerNoticeUntilSettled(t *testing.T) 
 		}
 	})
 	assertScreen(t, m, nil, []string{"looser mode next turn"})
+}
+
+func TestUnifiedSwitcherTabsDynamicFooterAndRowActions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = append(fb.projects, domain.Project{ID: "prj_2", Title: "sidecar", WorkspaceRoot: t.TempDir()})
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	checkFooterOneLine := func(label string, want ...string) {
+		t.Helper()
+		view := screen(m)
+		for line := range strings.SplitSeq(view, "\n") {
+			if strings.Contains(line, "actions alt+m") {
+				for _, token := range want {
+					if !strings.Contains(line, token) {
+						t.Fatalf("%s: expected %q on single footer line %q", label, token, line)
+					}
+				}
+				return
+			}
+		}
+		t.Fatalf("%s: footer line not found:\n%s", label, view)
+	}
+
+	m = sendKey(t, m, press('o', tea.ModCtrl))
+	assertScreen(t, m, []string{"Threads", "Projects", "actions alt+m", "project:OFF", "archived:OFF", "group:OFF"}, []string{"matches ctrl+f"})
+	checkFooterOneLine("default", "actions alt+m", "move ⇧↑", "⇧↓", "project:OFF alt+o", "archived:OFF ctrl+l", "group:OFF ctrl+g")
+
+	m = sendKey(t, m, press('f', tea.ModCtrl))
+	assertScreen(t, m, nil, []string{"Enter a search query first"})
+
+	m = sendKey(t, m, press('g', tea.ModCtrl))
+	assertScreen(t, m, []string{"group:ON"}, []string{"move ⇧↑", "⇧↓"})
+	checkFooterOneLine("grouped", "actions alt+m", "project:OFF alt+o", "archived:OFF ctrl+l", "group:ON ctrl+g")
+	m = sendKey(t, m, press('g', tea.ModCtrl))
+
+	m = typeText(t, m, "SQLite")
+	assertScreen(t, m, []string{"matches ctrl+f"}, []string{"move ⇧↑", "⇧↓"})
+	checkFooterOneLine("filtered", "actions alt+m", "matches ctrl+f", "project:OFF alt+o", "archived:OFF ctrl+l", "group:OFF ctrl+g")
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"Threads", "Projects"}, nil)
+	m = sendKey(t, m, press(tea.KeyTab))
+	assertScreen(t, m, []string{"sidecar", "Add project directory"}, []string{"actions alt+m", "project:OFF"})
+}
+
+func TestPRMenuCategorizesInspectActionsAndReviewThreads(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	pr := forge.PullRequestReadResult{
+		PullRequestIdentity: forge.PullRequestIdentity{
+			Number: 42,
+			URL:    "https://github.com/example/repo/pull/42",
+		},
+		Title:   "Unify TUI pickers",
+		HeadSHA: "abc1234",
+		ReviewThreads: []forge.PullRequestReviewThread{
+			{
+				ID:   "rt_1",
+				Path: "internal/tui/dialogs.go",
+				Comments: []forge.PullRequestReadComment{
+					{Body: "Check footer wrapping on narrow panes"},
+				},
+			},
+		},
+	}
+	next, _ := m.prActions(forge.PRRequest{}, pr, nil)
+	assertScreen(t, next, []string{
+		"Inspect",
+		"Read full PR metadata, comments and reviews",
+		"Open pull request diff in the diff viewer",
+		"Actions",
+		"Post a top-level comment on the PR",
+	}, nil)
+	next = typeText(t, next, "dialogs.go")
+	assertScreen(t, next, []string{"comment · internal/tui/dialogs.go", "Check footer wrapping on narrow panes"}, []string{"rt_1"})
+}
+
+func TestRuntimeCommandCatalogAlignsComposerPaletteAndHelp(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.providers[0].Capabilities.Context.CanCompactContext = true
+	p := fb.threads["thr_1"]
+	pt := &p.ProviderThreads[0]
+	p.Thread.ActiveProviderThreadID = &pt.ID
+	pt.ProviderInstanceID = p.Thread.ProviderInstanceID
+	pt.Metadata = map[string]any{"availableCommands": []map[string]string{
+		{"name": "pr", "description": "Inspect active pull request"},
+		{"name": "context"},
+	}}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = typeText(t, m, "/stee")
+	if m.composer.Completing() {
+		t.Fatalf("hidden command /steer must not appear in autocomplete")
+	}
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/prov")
+	if m.composer.Completing() {
+		t.Fatalf("hidden command /provider must not appear in autocomplete")
+	}
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/queu")
+	if m.composer.Completing() {
+		t.Fatalf("disabled /queued and hidden /queue must not appear when no runs are queued")
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/clea")
+	assertScreen(t, m, []string{"/clear", "Start a fresh session"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Next prompt starts a new session"}, nil)
+
+	m = typeText(t, m, "/comp")
+	assertScreen(t, m, []string{"/compact", "Compact conversation context"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "/compact" {
+		t.Fatalf("expected /compact sent from autocomplete, got %+v", fb.sentMessages)
+	}
+
+	m = typeText(t, m, "/pr")
+	assertScreen(t, m, []string{"/pr", "Inspect active pull request"}, nil)
+	m = m.withComposer(m.composer.Reset())
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "Inspect active pull request")
+	assertScreen(t, m, []string{"/pr", "Inspect active pull request"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = typeText(t, m, "/help")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyPgDown))
+	m = sendKey(t, m, press(tea.KeyPgDown))
+	assertScreen(t, m, []string{"ctrl+s in editor", "/pr"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = leader(t, m, 'n')
+	m = typeText(t, m, "/del")
+	if m.composer.Completing() {
+		t.Fatalf("thread-only /delete must not appear in draft mode autocomplete")
+	}
+}
+
+func TestQueuedPromptsOpensFromKeyboardWithoutMouse(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs,
+		domain.Run{ID: "run_active_q", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
+		domain.Run{ID: "run_q_1", ThreadID: "thr_1", Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: "msg_q_1"},
+	)
+	fb.threads["thr_1"].Messages = append(fb.threads["thr_1"].Messages,
+		domain.ConversationMessage{ID: "msg_q_1", Role: domain.MessageRoleUser, Text: "follow up task"},
+	)
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/queu")
+	assertScreen(t, m, []string{"/queued", "Manage queued prompts"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Queued prompts", "follow up task", "steer now alt+s", "resume alt+g"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "Manage queued")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Queued prompts", "follow up task"}, nil)
+}
+
+func TestHomeHidesHelpHintWhileTyping(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = leader(t, m, 'n')
+	assertScreen(t, m, []string{"? help"}, nil)
+	m = typeText(t, m, "drafting a prompt")
+	assertScreen(t, m, []string{"ctrl+x l threads"}, []string{"? help"})
 }

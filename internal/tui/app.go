@@ -213,7 +213,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 	}
 	m.resetDraftState()
 	m.recalculateLayout()
-	return m
+	return m.syncCommands()
 }
 
 func Run(ctx context.Context, backend Backend, opts ...Option) error {
@@ -340,6 +340,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	updated, prompt := updated.syncPrompt()
 	updated, search := updated.syncSearch()
 	updated, refs := updated.syncReferences()
+	updated = updated.syncCommands()
 	updated, scan := updated.refreshDialogs().syncScanner()
 	return updated, tea.Batch(cmd, prompt, scan, search, refs)
 }
@@ -1125,6 +1126,7 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			next, command := m.composer.Accept()
 			m = m.withComposer(next)
 			if sc, ok := ParseSlashCommand(command); ok {
+				sc.draft = composer.Plain(command)
 				return m.executeSlashCommand(sc)
 			}
 			return m, nil

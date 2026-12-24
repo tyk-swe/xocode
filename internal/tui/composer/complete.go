@@ -152,7 +152,7 @@ func (m Model) sync() Model {
 		return m
 	}
 	m.dismissed = ""
-	if commands := matchCommands(value); len(commands) > 0 {
+	if commands := matchCommands(value, m.commandCatalog()); len(commands) > 0 {
 		m.popup = popup{kind: popupCommands, commands: commands}
 	} else if token, ok := mentionToken(value[:cursor]); ok {
 		var names []string
@@ -197,14 +197,36 @@ func mentionToken(before string) (string, bool) {
 	return token, len(token) > 0 && strings.ContainsAny(token[:1], "@#$:")
 }
 
-func matchCommands(input string) []keymap.Command {
+func (m Model) commandCatalog() []keymap.Command {
+	if m.commandsSet {
+		return m.commands
+	}
+	return keymap.Commands()
+}
+
+func commandsEqual(a, b []keymap.Command) bool {
+	return slices.EqualFunc(a, b, func(x, y keymap.Command) bool {
+		return x.ID == y.ID && x.Slash == y.Slash && x.Title == y.Title && x.Args == y.Args &&
+			x.NeedsArgs == y.NeedsArgs && x.Category == y.Category && slices.Equal(x.Aliases, y.Aliases)
+	})
+}
+
+func (m Model) WithCommands(commands []keymap.Command) Model {
+	if m.commandsSet && commandsEqual(m.commands, commands) {
+		return m
+	}
+	m.commands, m.commandsSet = slices.Clone(commands), true
+	return m.sync()
+}
+
+func matchCommands(input string, catalog []keymap.Command) []keymap.Command {
 	trimmed := strings.TrimSpace(input)
 	if !strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, " \t\n") {
 		return nil
 	}
 	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
 	var exact, rest []keymap.Command
-	for _, command := range keymap.Commands() {
+	for _, command := range catalog {
 		if command.Slash == "" {
 			continue
 		}

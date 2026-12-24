@@ -358,9 +358,9 @@ func TestModelsDialogFavoritesPersistAndLead(t *testing.T) {
 	quick := domain.ModelRef{InstanceID: "synth-claude", Model: "sc-quick"}
 	m = leader(t, m, 'm')
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press('f', tea.ModCtrl))
+	m = sendKey(t, m, press('b', tea.ModAlt))
 	if !reflect.DeepEqual(fb.favoriteChanges, []favoriteChange{{ref: quick, favorite: true}}) {
-		t.Fatalf("ctrl+f should star the highlighted model, got %+v", fb.favoriteChanges)
+		t.Fatalf("alt+b should star the highlighted model, got %+v", fb.favoriteChanges)
 	}
 	if line := screenLine(m, "Synth Quick"); !strings.Contains(line, "★") {
 		t.Fatalf("a starred model should show a star, got %q", line)
@@ -379,16 +379,16 @@ func TestModelsDialogFavoritesPersistAndLead(t *testing.T) {
 
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "org/custom-slug-9")
-	m = sendKey(t, m, press('f', tea.ModCtrl))
+	m = sendKey(t, m, press('b', tea.ModAlt))
 	if len(fb.favoriteChanges) != 1 {
 		t.Fatalf("a typed model that no provider lists cannot be starred, got %+v", fb.favoriteChanges)
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = leader(t, m, 'm')
-	m = sendKey(t, m, press('f', tea.ModCtrl))
+	m = sendKey(t, m, press('b', tea.ModAlt))
 	if len(fb.favoriteChanges) != 2 || fb.favoriteChanges[1] != (favoriteChange{ref: quick}) || !strings.Contains(screen(m), "No favorites yet") {
-		t.Fatalf("ctrl+f again should unstar it, got %+v\n%s", fb.favoriteChanges, screen(m))
+		t.Fatalf("alt+b again should unstar it, got %+v\n%s", fb.favoriteChanges, screen(m))
 	}
 }
 
@@ -396,7 +396,7 @@ func TestModelsDialogRefusesToStarACustomModel(t *testing.T) {
 	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-codex", Model: "custom/private-model"})
 	m = leader(t, m, 'm')
-	m = sendKey(t, m, press('f', tea.ModCtrl))
+	m = sendKey(t, m, press('b', tea.ModAlt))
 	if len(fb.favoriteChanges) != 0 || !strings.Contains(screen(m), "Only listed models can be favorites") {
 		t.Fatalf("the current custom model is not in any catalog and cannot be starred, got %+v\n%s", fb.favoriteChanges, screen(m))
 	}
@@ -430,7 +430,7 @@ func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
 	m = leader(t, m, 'm')
 	m = sendKey(t, m, press(tea.KeyDown))
 
-	refreshing, _ := m.Update(press('r', tea.ModCtrl))
+	refreshing, _ := m.Update(press('l', tea.ModAlt))
 	if !strings.Contains(screen(refreshing.(Model)), "Discovering models") {
 		t.Fatalf("expected a discovery indicator:\n%s", screen(refreshing.(Model)))
 	}
@@ -438,7 +438,7 @@ func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
 	updated := syntheticPickerProviders()[0]
 	updated.Models = append([]provider.ModelInfo{{ID: "sc-live-new", DisplayName: "Synth Live New"}}, updated.Models...)
 	fb.discoveredProviders = map[domain.ProviderInstanceID]provider.ProbeResult{updated.InstanceID: updated}
-	m = sendKey(t, m, press('r', tea.ModCtrl))
+	m = sendKey(t, m, press('l', tea.ModAlt))
 	if !strings.Contains(screen(m), "Synth Live New") || strings.Contains(screen(m), "Discovering models") {
 		t.Fatalf("expected the discovered model in the open dialog:\n%s", screen(m))
 	}

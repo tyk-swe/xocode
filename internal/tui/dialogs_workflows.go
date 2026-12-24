@@ -50,7 +50,7 @@ func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
 }
 
 func (m Model) openWorkflows() (Model, tea.Cmd) {
-	resume := keyAction("ctrl+r", "resume", false, func(m Model, selected string) (Model, tea.Cmd) {
+	resume := keyAction("alt+g", "resume", false, func(m Model, selected string) (Model, tea.Cmd) {
 		workflow, ok := m.findWorkflow(domain.WorkflowRunID(selected))
 		if !ok || !domain.CanResumeWorkflowRun(workflow.Run.Status) {
 			return m, m.setToast(toastError, "That workflow run cannot be resumed")
@@ -64,7 +64,7 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 		}
 		return m, m.cancelWorkflowCmd(workflow.Run.ID, "Cancelled from TUI")
 	})
-	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems, note: func(Model) string { return "ctrl+t · store, hooks, filters and signals" }}, resume, cancel, modelAction("ctrl+t", "tools", Model.workflowTools))
+	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems, note: func(Model) string { return "alt+t · store, hooks, filters and signals" }}, resume, cancel, modelAction("alt+t", "tools", Model.workflowTools))
 	if project := m.activeProjectID(); project != "" {
 		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project), m.loadWorkflowDefsCmd(project))
 	}

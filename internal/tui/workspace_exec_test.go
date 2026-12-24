@@ -398,9 +398,10 @@ func TestExecCommandCapsOutputAndReportsTruncation(t *testing.T) {
 }
 
 func TestHelpDialogDocumentsNewCommands(t *testing.T) {
-	m := NewModel(nil)
+	m := bootTestModel(t, newFakeBackend())
+	defer m.Close()
 	m, _ = m.openHelp()
-	body := strings.Join(helpBody(m.palette)(100), "\n")
+	body := strings.Join(m.helpBody(100), "\n")
 	for _, want := range []string{"/shell", "ctrl+x t", "/edit", "ctrl+x v", "/exec", "o in diff"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected help text to document %q", want)

@@ -31,9 +31,9 @@ type selectionChange struct {
 func (m Model) openModels() (Model, tea.Cmd) {
 	m.expandLegacyModels = m.currentModelIsLegacy()
 	actions := []dialog.Action[intent]{
-		keyAction("ctrl+f", "favorite", false, Model.toggleFavoriteForKey),
+		keyAction("alt+b", "favorite", false, Model.toggleFavoriteForKey),
 		keyAction("ctrl+t", "effort", false, Model.openEffortForKey),
-		modelAction("ctrl+r", "refresh", func(m Model) (Model, tea.Cmd) {
+		modelAction("alt+l", "refresh", func(m Model) (Model, tea.Cmd) {
 			m.discoveringModels = true
 			return m, m.discoverModelsCmd()
 		}),
@@ -108,7 +108,7 @@ func (m Model) modelItems() []dialog.Item[intent] {
 	}
 	if len(favorites) == 0 {
 		favorites = []dialog.Item[intent]{{
-			Tabs: []string{favoritesTab}, Title: "No favorites yet", Description: "ctrl+f stars a model",
+			Tabs: []string{favoritesTab}, Title: "No favorites yet", Description: "alt+b stars a model",
 			Disabled: true, BrowseOnly: true,
 		}}
 	}
