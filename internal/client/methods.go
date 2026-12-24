@@ -89,6 +89,14 @@ func (c *Client) GetThread(ctx context.Context, id domain.ThreadID) (domain.Thre
 	return r.First, r.Second, err
 }
 
+func (c *Client) InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error) {
+	return rpc.InstallACPRegistryAgent.Invoke(ctx, c, agentID)
+}
+
+func (c *Client) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent, error) {
+	return rpc.ListACPRegistryAgents.Invoke(ctx, c, rpc.Empty{})
+}
+
 func (c *Client) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
 	return rpc.ListFavoriteModels.Invoke(ctx, c, rpc.Empty{})
 }
@@ -329,6 +337,14 @@ func (c *UI) ListProviders(ctx context.Context) ([]provider.ProbeResult, error) 
 func (c *UI) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	models, _ := rpc.UIDiscoverProviderModels.Invoke(ctx, c, rpc.Empty{})
 	return models
+}
+
+func (c *UI) Doctor(ctx context.Context, fix bool) (tui.DoctorReport, error) {
+	report, err := c.Client.Doctor(ctx, fix)
+	if err != nil {
+		return tui.DoctorReport{}, err
+	}
+	return app.DoctorReportForTUI(report), nil
 }
 
 func (c *UI) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {

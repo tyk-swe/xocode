@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/attachment"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -46,6 +47,7 @@ type openConfig struct {
 	workerPollInterval time.Duration
 	httpClient         *http.Client
 	forgeClient        forge.Client
+	acpRegistry        *acpregistry.Client
 }
 
 func WithHomeDir(dir string) Option {
@@ -89,6 +91,13 @@ func WithForgeClient(client forge.Client) Option {
 	return func(c *openConfig) { c.forgeClient = client }
 }
 
+func WithACPRegistryClient(client acpregistry.Client) Option {
+	return func(c *openConfig) {
+		cp := client
+		c.acpRegistry = &cp
+	}
+}
+
 const providerModelDiscoveryTimeout = 8 * time.Second
 
 type App struct {
@@ -119,6 +128,7 @@ type App struct {
 	notices         *noticeHub
 	keepAwake       *service.KeepAwake
 	monitor         *hostMonitor
+	acpRegistry     acpregistry.Client
 
 	probeCacheMu sync.RWMutex
 	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
@@ -175,6 +185,13 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	acpHTTP := cmp.Or(oc.httpClient, http.DefaultClient)
+	acpReg := acpregistry.Client{HTTP: acpHTTP, IndexURL: acpregistry.DefaultIndexURL}
+	if oc.acpRegistry != nil {
+		acpReg = *oc.acpRegistry
+		acpReg.HTTP = cmp.Or(acpReg.HTTP, acpHTTP)
+		acpReg.IndexURL = cmp.Or(acpReg.IndexURL, acpregistry.DefaultIndexURL)
+	}
 	a := &App{
 		discovered:  locals,
 		cfg:         saved,
@@ -184,6 +201,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
 		traceHTTP:   cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
 		http:        cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
+		acpRegistry: acpReg,
 	}
 	ready := false
 	defer func() {

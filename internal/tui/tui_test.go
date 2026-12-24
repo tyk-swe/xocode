@@ -125,6 +125,16 @@ type fakeBackend struct {
 	failDiffThread      error
 	subscribeCalls      int
 	getThreadCalls      int
+	doctorReport        DoctorReport
+	doctorErr           error
+	doctorCalls         []bool
+	registryAgents      []ACPRegistryAgent
+	registryErr         error
+	listRegistryCalls   int
+	installAgentFn      func(agentID string) (provider.ProbeResult, error)
+	installedAgents     []string
+	listProvidersCalls  int
+	discoverModelCalls  int
 	mutationOrder       []string
 	afterSnapshot       func()
 
@@ -1037,6 +1047,7 @@ func (f *fakeBackend) SetFavoriteModel(_ context.Context, ref domain.ModelRef, f
 func (f *fakeBackend) ListProviders(context.Context) ([]provider.ProbeResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listProvidersCalls++
 	return append([]provider.ProbeResult(nil), f.providers...), nil
 }
 
@@ -1073,6 +1084,7 @@ func (f *fakeBackend) UsageReport(_ context.Context, query usage.Query) (usage.R
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.discoverModelCalls++
 	if len(f.discoveredProviders) > 0 {
 		out := make(map[domain.ProviderInstanceID]provider.ProbeResult, len(f.discoveredProviders))
 		for k, v := range f.discoveredProviders {
@@ -1257,6 +1269,52 @@ func (f *fakeBackend) ResumeWorkflow(_ context.Context, runID domain.WorkflowRun
 	defer f.mu.Unlock()
 	f.resumedWorkflows = append(f.resumedWorkflows, runID)
 	return nil
+}
+
+func (f *fakeBackend) Doctor(_ context.Context, fix bool) (DoctorReport, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.doctorCalls = append(f.doctorCalls, fix)
+	if f.doctorErr != nil {
+		return DoctorReport{}, f.doctorErr
+	}
+	report := f.doctorReport
+	if fix {
+		report.Fix.Applied = true
+		report.Fix.Vacuumed = true
+	}
+	return report, nil
+}
+
+func (f *fakeBackend) ListACPRegistryAgents(_ context.Context) ([]ACPRegistryAgent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listRegistryCalls++
+	if f.registryErr != nil {
+		return nil, f.registryErr
+	}
+	return slices.Clone(f.registryAgents), nil
+}
+
+func (f *fakeBackend) InstallACPRegistryAgent(_ context.Context, agentID string) (provider.ProbeResult, error) {
+	f.mu.Lock()
+	fn := f.installAgentFn
+	f.installedAgents = append(f.installedAgents, agentID)
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(agentID)
+	}
+	probe := provider.ProbeResult{
+		InstanceID:  domain.ProviderInstanceID(agentID),
+		Driver:      domain.DriverACP,
+		DisplayName: agentID,
+		Installed:   true,
+		Available:   true,
+	}
+	f.mu.Lock()
+	f.providers = append(f.providers, probe)
+	f.mu.Unlock()
+	return probe, nil
 }
 
 func (f *fakeBackend) Subscribe(context.Context) (<-chan Event, func(), error) {
@@ -4785,7 +4843,7 @@ func TestUnavailableProviderWarningAndDisabledModels(t *testing.T) {
 	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
 	m = runCmd(t, next.(Model), m.Init())
 
-	assertScreen(t, m, []string{"unavailable", "xocode doctor"}, nil)
+	assertScreen(t, m, []string{"unavailable", "/connect", "/doctor"}, nil)
 
 	m = leader(t, m, 'm')
 	assertScreen(t, m, []string{"unavailable"}, nil)

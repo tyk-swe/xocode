@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -177,6 +178,73 @@ type WorkspaceOperations interface {
 	UsageReport(ctx context.Context, query usage.Query) (usage.Report, error)
 }
 
+type ACPRegistryAgent struct {
+	ID          string           `json:"id"`
+	Name        string           `json:"name"`
+	Version     string           `json:"version"`
+	Description string           `json:"description,omitempty"`
+	InstallsAs  acpregistry.Kind `json:"installsAs,omitempty"`
+	Configured  bool             `json:"configured"`
+}
+
+type OrphanCheckpointRef struct {
+	ProjectID domain.ProjectID `json:"projectId"`
+	RepoRoot  string           `json:"repoRoot"`
+	ThreadID  string           `json:"threadId"`
+	Ref       string           `json:"ref"`
+}
+
+type DoctorGitStatus struct {
+	Available bool   `json:"available"`
+	Version   string `json:"version,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type DoctorProviderSummary struct {
+	InstanceID     domain.ProviderInstanceID `json:"instanceId"`
+	Driver         domain.ProviderDriverKind `json:"driver"`
+	DisplayName    string                    `json:"displayName"`
+	Enabled        bool                      `json:"enabled"`
+	Installed      bool                      `json:"installed"`
+	Available      bool                      `json:"available"`
+	Version        string                    `json:"version,omitempty"`
+	ExecutablePath string                    `json:"executablePath,omitempty"`
+	Error          string                    `json:"error,omitempty"`
+}
+
+type DoctorFixSummary struct {
+	Applied              bool  `json:"applied"`
+	Vacuumed             bool  `json:"vacuumed"`
+	PrunedOutboxRows     int64 `json:"prunedOutboxRows"`
+	PrunedCheckpointRefs int   `json:"prunedCheckpointRefs"`
+	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
+	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
+}
+
+type DoctorReport struct {
+	HomeDir              string                  `json:"homeDir"`
+	ConfigPath           string                  `json:"configPath"`
+	DBPath               string                  `json:"dbPath"`
+	DBSizeBytes          int64                   `json:"dbSizeBytes"`
+	IntegrityCheck       string                  `json:"integrityCheck"`
+	Healthy              bool                    `json:"healthy"`
+	Git                  DoctorGitStatus         `json:"git"`
+	Providers            []DoctorProviderSummary `json:"providers"`
+	ProjectCount         int                     `json:"projectCount"`
+	ThreadCount          int                     `json:"threadCount"`
+	ArchivedThreadCount  int                     `json:"archivedThreadCount"`
+	DeletedThreadCount   int                     `json:"deletedThreadCount"`
+	EventCount           int64                   `json:"eventCount"`
+	ReceiptCount         int64                   `json:"receiptCount"`
+	OutboxCounts         map[string]int64        `json:"outboxCounts"`
+	WorkflowRunCount     int64                   `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                `json:"orphanAttachments,omitempty"`
+	Fix                  DoctorFixSummary        `json:"fix"`
+}
+
 type Backend interface {
 	WorkspaceOperations
 	LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error)
@@ -202,6 +270,9 @@ type Backend interface {
 	SetTheme(ctx context.Context, theme string) error
 	ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error)
 	SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error)
+	Doctor(ctx context.Context, fix bool) (DoctorReport, error)
+	ListACPRegistryAgents(ctx context.Context) ([]ACPRegistryAgent, error)
+	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)
 
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)
 	ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]WorkflowDefinition, error)

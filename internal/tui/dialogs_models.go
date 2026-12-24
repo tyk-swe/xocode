@@ -30,14 +30,25 @@ type selectionChange struct {
 
 func (m Model) openModels() (Model, tea.Cmd) {
 	m.expandLegacyModels = m.currentModelIsLegacy()
-	return m.openList("Models", dialog.Medium, listSource{items: Model.modelItems, typed: Model.customModelItems, tabs: Model.modelTabs},
+	actions := []dialog.Action[intent]{
 		keyAction("ctrl+f", "favorite", false, Model.toggleFavoriteForKey),
 		keyAction("ctrl+t", "effort", false, Model.openEffortForKey),
 		modelAction("ctrl+r", "refresh", func(m Model) (Model, tea.Cmd) {
 			m.discoveringModels = true
 			return m, m.discoverModelsCmd()
 		}),
-	)
+	}
+	if !m.hasAvailableProvider() {
+		actions = append(actions,
+			modelAction("ctrl+g", "connect", func(m Model) (Model, tea.Cmd) {
+				return m.popDialog().openConnect()
+			}),
+			modelAction("ctrl+d", "doctor", func(m Model) (Model, tea.Cmd) {
+				return m.popDialog().openDoctor()
+			}),
+		)
+	}
+	return m.openList("Models", dialog.Medium, listSource{items: Model.modelItems, typed: Model.customModelItems, tabs: Model.modelTabs}, actions...)
 }
 
 func (m Model) currentModelIsLegacy() bool {
@@ -83,7 +94,11 @@ func (m Model) modelItems() []dialog.Item[intent] {
 		status = []dialog.Item[intent]{{Title: "Discovering models…", Disabled: true}}
 	}
 	if len(m.providers) == 0 {
-		return append(status, dialog.Item[intent]{Title: "No provider available", Disabled: true})
+		return append(status, dialog.Item[intent]{
+			Title:       "No provider available",
+			Description: "ctrl+g to connect · ctrl+d for doctor",
+			Disabled:    true,
+		})
 	}
 	var browse, favorites []dialog.Item[intent]
 	for _, instance := range m.providers {
@@ -109,7 +124,33 @@ func (m Model) providerModelItems(instance provider.ProbeResult) (listed, starre
 	tab := []string{string(instance.InstanceID)}
 	var failures, favorite, regular, older, search []dialog.Item[intent]
 	if instance.Error != "" {
-		failures = []dialog.Item[intent]{{Tabs: tab, Title: instance.Error, Disabled: true}}
+		failures = append(failures, dialog.Item[intent]{
+			Tabs:     tab,
+			Title:    instance.Error,
+			Disabled: true,
+		})
+	}
+	if !instance.Available {
+		failures = append(failures,
+			dialog.Item[intent]{
+				Key:         "connect:" + string(instance.InstanceID),
+				Tabs:        tab,
+				Title:       "Connect a provider",
+				Description: "Install an ACP agent",
+				Hint:        "/connect",
+				BrowseOnly:  true,
+				Intent:      func(m Model) (Model, tea.Cmd) { return m.openConnect() },
+			},
+			dialog.Item[intent]{
+				Key:         "doctor:" + string(instance.InstanceID),
+				Tabs:        tab,
+				Title:       "Run doctor",
+				Description: "Inspect provider diagnostics",
+				Hint:        "/doctor",
+				BrowseOnly:  true,
+				Intent:      func(m Model) (Model, tea.Cmd) { return m.openDoctor() },
+			},
+		)
 	}
 	models := catalogModels(instance, selection)
 	if instance.Available && instance.Driver.SpeaksACP() && len(instance.Models) == 0 && instance.DefaultModel == "" {

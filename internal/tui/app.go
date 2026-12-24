@@ -131,6 +131,9 @@ type Model struct {
 	threads         []domain.ThreadShell
 	archivedThreads []domain.ThreadShell
 	providers       []provider.ProbeResult
+	providersLoaded bool
+	connect         connectState
+	doctor          doctorState
 	activeThreadID  domain.ThreadID
 	activeProj      *domain.ThreadProjection
 	activeRevision  uint64
@@ -402,10 +405,20 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatErrorWithContext("Provider probe failed", msg.err))
 		}
+		m.providersLoaded = true
 		m.providers = msg.providers
 		m.syncDraftProviderDefaults()
 		m.recalculateLayout()
 		return m.rebuildTranscript(), nil
+
+	case acpRegistryLoadedMsg:
+		return m.applyACPRegistryLoaded(msg)
+
+	case acpAgentInstalledMsg:
+		return m.applyACPAgentInstalled(msg)
+
+	case doctorLoadedMsg:
+		return m.applyDoctorLoaded(msg)
 
 	case favoritesLoadedMsg:
 		if msg.err != nil {

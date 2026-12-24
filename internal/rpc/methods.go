@@ -72,6 +72,8 @@ type FindWorkflowWaitInput struct {
 const FindWorkflowWait Method[FindWorkflowWaitInput, workflow.OpenWait] = "FindWorkflowWait"
 const ForkThread Method[app.ForkInput, orchestrator.ForkThreadResult] = "ForkThread"
 const GetThread Method[domain.ThreadID, Pair[domain.ThreadProjection, bool]] = "GetThread"
+const InstallACPRegistryAgent Method[string, provider.ProbeResult] = "InstallACPRegistryAgent"
+const ListACPRegistryAgents Method[Empty, []tui.ACPRegistryAgent] = "ListACPRegistryAgents"
 const ListFavoriteModels Method[Empty, []domain.ModelRef] = "ListFavoriteModels"
 const ListProjects Method[Empty, []domain.Project] = "ListProjects"
 const ListThreads Method[app.ThreadFilter, []domain.ThreadShell] = "ListThreads"

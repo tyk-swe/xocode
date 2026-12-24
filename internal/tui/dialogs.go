@@ -41,6 +41,7 @@ func modelAction(key, label string, act func(Model) (Model, tea.Cmd)) dialog.Act
 
 type listSource struct {
 	search  bool
+	connect bool
 	matches domain.ThreadID
 	items   func(Model) []dialog.Item[intent]
 	typed   func(Model, string) []dialog.Item[intent]
@@ -112,12 +113,12 @@ func (t textDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[inten
 	return t, cmd, result
 }
 
-func (m Model) openText(title string, width int, body func(Model, int) []string) Model {
-	return m.openTextWithClose(title, width, body, nil)
+func (m Model) openText(title string, width int, body func(Model, int) []string, actions ...dialog.Action[intent]) Model {
+	return m.openTextWithClose(title, width, body, nil, actions...)
 }
 
-func (m Model) openTextWithClose(title string, width int, body func(Model, int) []string, onClose func(Model) Model) Model {
-	text := dialog.NewText[intent](m.palette, title, width, nil)
+func (m Model) openTextWithClose(title string, width int, body func(Model, int) []string, onClose func(Model) Model, actions ...dialog.Action[intent]) Model {
+	text := dialog.NewText[intent](m.palette, title, width, nil, actions...)
 	return m.pushDialog(textDialog{Text: text, body: body, onClose: onClose}.sync(m))
 }
 

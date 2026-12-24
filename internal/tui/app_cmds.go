@@ -44,6 +44,20 @@ type (
 	modelsDiscoveredMsg struct {
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
 	}
+	acpRegistryLoadedMsg struct {
+		agents []ACPRegistryAgent
+		err    error
+	}
+	acpAgentInstalledMsg struct {
+		agentID string
+		probe   provider.ProbeResult
+		err     error
+	}
+	doctorLoadedMsg struct {
+		report DoctorReport
+		fix    bool
+		err    error
+	}
 	threadLoadedMsg struct {
 		threadID   domain.ThreadID
 		projection domain.ThreadProjection
@@ -252,6 +266,27 @@ func (m Model) saveThemeCmd(theme string) tea.Cmd {
 func (m Model) discoverModelsCmd() tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		return modelsDiscoveredMsg{discovered: b.DiscoverProviderModels(ctx)}
+	})
+}
+
+func (m Model) loadACPRegistryCmd() tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		agents, err := b.ListACPRegistryAgents(ctx)
+		return acpRegistryLoadedMsg{agents: agents, err: err}
+	})
+}
+
+func (m Model) installACPRegistryAgentCmd(agentID string) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		probe, err := b.InstallACPRegistryAgent(ctx, agentID)
+		return acpAgentInstalledMsg{agentID: agentID, probe: probe, err: err}
+	})
+}
+
+func (m Model) loadDoctorCmd(fix bool) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		report, err := b.Doctor(ctx, fix)
+		return doctorLoadedMsg{report: report, fix: fix, err: err}
 	})
 }
 
