@@ -1222,7 +1222,7 @@ func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 func TestDeferredExposureSendToUserAndCallOnce(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, t.TempDir())
-	parent, tools := runningThread(t, h, "Deferred")
+	parent, tools := runningThread(t, h, "Deferred", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 
 	proxySession := agent(t, &mcp.StreamableClientTransport{
 		Endpoint: tools.URL,
@@ -3998,7 +3998,7 @@ func TestBridgeSurvivesMalformedStdioJSONLine(t *testing.T) {
 func TestWorkflowStoreSetRequiresValueField(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, t.TempDir())
-	_, granted := runningThread(t, h, "Workflow KV caller")
+	_, granted := runningThread(t, h, "Workflow KV caller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
 	session := agent(t, overHTTP(granted))
 
 	if text, isErr := call(t, session, "xo_workflow", map[string]any{
@@ -4360,5 +4360,186 @@ func TestWorkflowStartConfinesPathsToAllowedDirectories(t *testing.T) {
 	})
 	if homeRun.Run.WorkflowName != "global" {
 		t.Fatalf("expected home workflow to start, got %+v", homeRun.Run)
+	}
+}
+
+func TestProjectAndWorkflowMutationGuards(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	vault, err := secrets.New(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenRef, err := vault.Put(ctx, "lin_secret_token")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Secrets = vault
+	})
+
+	target, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:         "Target Project",
+		WorkspaceRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.IssueTracker = &domain.IssueTracker{
+		Kind:     domain.IssueTrackerLinear,
+		Scope:    "TGT",
+		TokenRef: tokenRef,
+	}
+	if err := h.Store.Projects().Upsert(ctx, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Store.Workflows().SetKV(ctx, "existing-workflow-key", "original-value"); err != nil {
+		t.Fatal(err)
+	}
+
+	_, planTools := runningThread(t, h, "Plan caller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan))
+	planSession := agent(t, overHTTP(planTools))
+
+	_, supervisedTools := runningThread(t, h, "Supervised caller", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	supervisedSession := agent(t, overHTTP(supervisedTools))
+
+	_, autoTools := runningThread(t, h, "Auto caller", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault))
+	autoSession := agent(t, overHTTP(autoTools))
+
+	fullParent, fullTools := runningThread(t, h, "Full caller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	fullSession := agent(t, overHTTP(fullTools))
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	delegated := reply[taskReply](t, fullSession, "delegate_task", map[string]any{
+		"task":        "inspect repository",
+		"runtimeMode": "inherit",
+	})
+	waitForStatus(t, h, fullParent, delegated.TaskID, domain.SubagentStatusRunning)
+	h.WaitFor(delegated.ChildThreadID, "child turn is running", func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool {
+			return turn.Status == domain.ProviderTurnRunning
+		})
+	})
+	subTools, offered := h.Mock.ToolServer(delegated.ChildThreadID)
+	if !offered || !subTools.IsSubagent {
+		t.Fatalf("delegated child must receive subagent tools, offered=%v isSubagent=%v", offered, subTools.IsSubagent)
+	}
+	subSession := agent(t, overHTTP(subTools))
+
+	subListed, err := subSession.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("subagent ListTools: %v", err)
+	}
+	if slices.ContainsFunc(subListed.Tools, func(tool *mcp.Tool) bool { return tool.Name == "xo_project_delete" }) {
+		t.Fatal("xo_project_delete must not be exposed to subagents")
+	}
+
+	for _, attempt := range []struct {
+		name    string
+		session *mcp.ClientSession
+		tool    string
+		args    map[string]any
+	}{
+		{"plan xo_project_update", planSession, "xo_project_update", map[string]any{"projectId": string(target.ID), "title": "PlanRenamedMarker", "archived": true}},
+		{"plan xo_workflow store_set", planSession, "xo_workflow", map[string]any{"action": "store_set", "key": "security-test-marker-plan", "value": "marker-from-plan"}},
+		{"plan xo_workflow store_delete", planSession, "xo_workflow", map[string]any{"action": "store_delete", "key": "existing-workflow-key"}},
+		{"plan xo_project_delete", planSession, "xo_project_delete", map[string]any{"projectId": string(target.ID), "force": true}},
+
+		{"supervised xo_project_delete", supervisedSession, "xo_project_delete", map[string]any{"projectId": string(target.ID), "force": true}},
+		{"supervised xo_workflow store_set", supervisedSession, "xo_workflow", map[string]any{"action": "store_set", "key": "security-test-marker-supervised", "value": "marker"}},
+		{"supervised xo_workflow store_delete", supervisedSession, "xo_workflow", map[string]any{"action": "store_delete", "key": "existing-workflow-key"}},
+
+		{"auto xo_project_delete", autoSession, "xo_project_delete", map[string]any{"projectId": string(target.ID), "force": true}},
+		{"auto xo_workflow store_set", autoSession, "xo_workflow", map[string]any{"action": "store_set", "key": "security-test-marker-auto", "value": "marker"}},
+		{"auto xo_workflow store_delete", autoSession, "xo_workflow", map[string]any{"action": "store_delete", "key": "existing-workflow-key"}},
+
+		{"subagent xo_project_update", subSession, "xo_project_update", map[string]any{"projectId": string(target.ID), "title": "SubagentRenamedMarker"}},
+		{"subagent xo_workflow store_set", subSession, "xo_workflow", map[string]any{"action": "store_set", "key": "security-test-marker-subagent", "value": "marker-from-subagent"}},
+		{"subagent xo_workflow store_delete", subSession, "xo_workflow", map[string]any{"action": "store_delete", "key": "existing-workflow-key"}},
+		{"subagent xo_project_delete", subSession, "xo_project_delete", map[string]any{"projectId": string(target.ID), "force": true}},
+	} {
+		if !refused(attempt.session, attempt.tool, attempt.args) {
+			t.Errorf("%s succeeded unexpectedly", attempt.name)
+		}
+	}
+
+	for _, reader := range []struct {
+		name    string
+		session *mcp.ClientSession
+	}{
+		{"plan", planSession},
+		{"subagent", subSession},
+	} {
+		for tool, args := range map[string]map[string]any{
+			"xo_project_list": {},
+			"xo_project_read": {"projectId": string(target.ID)},
+			"xo_workflow":     {"action": "store", "key": "existing-workflow-key"},
+		} {
+			if text, isErr := call(t, reader.session, tool, args); isErr {
+				t.Errorf("%s read-only %s failed: %s", reader.name, tool, text)
+			}
+		}
+	}
+
+	gotTarget, ok, err := h.Store.Projects().Get(ctx, target.ID, false)
+	if err != nil || !ok {
+		t.Fatalf("target project must still exist: ok=%v err=%v", ok, err)
+	}
+	if gotTarget.Title != "Target Project" || gotTarget.ArchivedAt != nil {
+		t.Fatalf("target project was mutated by restricted callers: %+v", gotTarget)
+	}
+	if _, found, err := vault.Get(ctx, tokenRef); err != nil || !found {
+		t.Fatalf("target issue tracker secret was removed: found=%v err=%v", found, err)
+	}
+	kvEntries, err := h.Store.Workflows().ListKV(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(kvEntries) != 1 || kvEntries[0].Key != "existing-workflow-key" || kvEntries[0].Value != "original-value" {
+		t.Fatalf("workflow_kv was mutated by restricted callers: %+v", kvEntries)
+	}
+
+	if text, isErr := call(t, supervisedSession, "xo_project_update", map[string]any{
+		"projectId": string(target.ID),
+		"title":     "Supervised Updated",
+	}); isErr {
+		t.Fatalf("supervised default-mode xo_project_update failed: %s", text)
+	}
+	if text, isErr := call(t, autoSession, "xo_project_update", map[string]any{
+		"projectId":          string(target.ID),
+		"defaultUseWorktree": true,
+	}); isErr {
+		t.Fatalf("auto default-mode xo_project_update failed: %s", text)
+	}
+
+	if text, isErr := call(t, fullSession, "xo_project_update", map[string]any{
+		"projectId": string(target.ID),
+		"title":     "Full Updated",
+	}); isErr {
+		t.Fatalf("full-access xo_project_update failed: %s", text)
+	}
+	if text, isErr := call(t, fullSession, "xo_workflow", map[string]any{
+		"action": "store_set",
+		"key":    "authorized-key",
+		"value":  "authorized-value",
+	}); isErr {
+		t.Fatalf("full-access xo_workflow store_set failed: %s", text)
+	}
+	if text, isErr := call(t, fullSession, "xo_workflow", map[string]any{
+		"action": "store_delete",
+		"key":    "authorized-key",
+	}); isErr {
+		t.Fatalf("full-access xo_workflow store_delete failed: %s", text)
+	}
+	if text, isErr := call(t, fullSession, "xo_project_delete", map[string]any{
+		"projectId": string(target.ID),
+		"force":     true,
+	}); isErr {
+		t.Fatalf("full-access xo_project_delete failed: %s", text)
+	}
+	if _, ok, err := h.Store.Projects().Get(ctx, target.ID, false); err != nil || ok {
+		t.Fatalf("target project should be deleted after full-access xo_project_delete: ok=%v err=%v", ok, err)
 	}
 }
