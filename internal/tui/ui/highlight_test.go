@@ -2,6 +2,7 @@ package ui
 
 import (
 	"image/color"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -91,4 +92,139 @@ func TestWrapKeepsTextColorAndIndentWithinWidth(t *testing.T) {
 	if got := colorOf(rows[1:], "wrap"); got != p.Syntax.String {
 		t.Fatalf("continuation row lost its color: %v", got)
 	}
+}
+
+func TestWrapEdgeCases(t *testing.T) {
+	t.Parallel()
+	p := Dark()
+	strColor := p.Syntax.String
+	kwColor := p.Syntax.Keyword
+
+	tests := []struct {
+		name  string
+		line  []Span
+		width int
+		want  [][]Span
+	}{
+		{
+			name:  "nil line",
+			line:  nil,
+			width: 10,
+			want:  [][]Span{nil},
+		},
+		{
+			name:  "empty slice",
+			line:  []Span{},
+			width: 10,
+			want:  [][]Span{nil},
+		},
+		{
+			name:  "empty spans",
+			line:  []Span{{Text: "", Color: strColor}, {Text: ""}},
+			width: 10,
+			want:  [][]Span{nil},
+		},
+		{
+			name:  "adjacent same-color spans merge",
+			line:  []Span{{Text: "foo", Color: strColor}, {Text: "bar", Color: strColor}, {Text: "baz", Color: kwColor}},
+			width: 20,
+			want: [][]Span{
+				{{Text: "foobar", Color: strColor}, {Text: "baz", Color: kwColor}},
+			},
+		},
+		{
+			name:  "uncolored continuation merges with indent",
+			line:  []Span{{Text: "  abcdef"}},
+			width: 6,
+			want: [][]Span{
+				{{Text: "  abcd"}},
+				{{Text: "  ef"}},
+			},
+		},
+		{
+			name:  "colored continuation flushes indent first",
+			line:  []Span{{Text: "  "}, {Text: "abcdef", Color: strColor}},
+			width: 6,
+			want: [][]Span{
+				{{Text: "  "}, {Text: "abcd", Color: strColor}},
+				{{Text: "  "}, {Text: "ef", Color: strColor}},
+			},
+		},
+		{
+			name:  "wide graphemes wrap by display width",
+			line:  []Span{{Text: "a你好b", Color: strColor}},
+			width: 4,
+			want: [][]Span{
+				{{Text: "a你", Color: strColor}},
+				{{Text: "好b", Color: strColor}},
+			},
+		},
+		{
+			name:  "oversized grapheme replaced with ellipsis",
+			line:  []Span{{Text: "你", Color: strColor}},
+			width: 1,
+			want: [][]Span{
+				{{Text: "…", Color: strColor}},
+			},
+		},
+		{
+			name:  "zero width clamps to 1",
+			line:  []Span{{Text: "ab你", Color: strColor}},
+			width: 0,
+			want: [][]Span{
+				{{Text: "a", Color: strColor}},
+				{{Text: "b", Color: strColor}},
+				{{Text: "…", Color: strColor}},
+			},
+		},
+		{
+			name:  "negative width clamps to 1",
+			line:  []Span{{Text: "xy", Color: kwColor}},
+			width: -5,
+			want: [][]Span{
+				{{Text: "x", Color: kwColor}},
+				{{Text: "y", Color: kwColor}},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := Wrap(tc.line, tc.width)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("Wrap(%#v, %d) = %#v, want %#v", tc.line, tc.width, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWrapLongSingleSpanAllocs(t *testing.T) {
+	line := []Span{{Text: strings.Repeat("a", 240), Color: Dark().Syntax.String}}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = Wrap(line, 80)
+	})
+	if allocs > 40 {
+		t.Fatalf("Wrap allocated %.1f times per run for a 240-byte single-span line, want <= 40", allocs)
+	}
+}
+
+func BenchmarkWrap(b *testing.B) {
+	p := Dark()
+	single := []Span{{Text: strings.Repeat("abcdefghij", 24), Color: p.Syntax.String}}
+	highlighted := p.Highlight(`    result := fmt.Sprintf("value=%s count=%d status=%s extra=%s", name, count, status, details)`, "go")[0]
+
+	b.Run("long_single_span", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = Wrap(single, 80)
+		}
+	})
+
+	b.Run("highlighted_code", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = Wrap(highlighted, 40)
+		}
+	})
 }

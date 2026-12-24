@@ -2,7 +2,6 @@ package ui
 
 import (
 	"image/color"
-	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -84,8 +83,21 @@ func Wrap(line []Span, width int) [][]Span {
 	if indent >= limit/2 {
 		indent = 0
 	}
+	var indentText string
+	if indent > 0 {
+		indentText = strings.Repeat(" ", indent)
+	}
 	var rows [][]Span
 	var row []Span
+	var buf strings.Builder
+	var bufColor color.Color
+	flush := func() {
+		if buf.Len() == 0 {
+			return
+		}
+		row = append(row, Span{Text: buf.String(), Color: bufColor})
+		buf.Reset()
+	}
 	used := 0
 	for _, span := range line {
 		for rest := span.Text; rest != ""; {
@@ -95,16 +107,25 @@ func Wrap(line []Span, width int) [][]Span {
 				cluster, w = "…", 1
 			}
 			if used+w > limit {
+				flush()
 				rows = append(rows, row)
 				row, used = nil, indent
 				if indent > 0 {
-					row = []Span{{Text: strings.Repeat(" ", indent)}}
+					buf.WriteString(indentText)
+					bufColor = nil
 				}
 			}
-			row = appendSpan(row, Span{Text: cluster, Color: span.Color})
+			if buf.Len() == 0 {
+				bufColor = span.Color
+			} else if bufColor != span.Color {
+				flush()
+				bufColor = span.Color
+			}
+			buf.WriteString(cluster)
 			used += w
 		}
 	}
+	flush()
 	return append(rows, row)
 }
 
@@ -118,13 +139,6 @@ func leadingSpaces(line []Span) int {
 		}
 	}
 	return count
-}
-
-func appendSpan(row []Span, next Span) []Span {
-	if last := len(row) - 1; last >= 0 && row[last].Color == next.Color {
-		return append(slices.Clip(row[:last]), Span{Text: row[last].Text + next.Text, Color: next.Color})
-	}
-	return append(row, next)
 }
 
 func Render(line []Span, base lipgloss.Style) string {
