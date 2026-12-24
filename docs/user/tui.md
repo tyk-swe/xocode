@@ -71,6 +71,8 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+X` `D` | View the diff |
 | `Ctrl+X` `S` | View provider and workspace status |
 | `Ctrl+X` `E` | Expand or collapse tool output |
+| `Ctrl+X` `T` | Suspend the TUI and open `$SHELL` in the active workspace |
+| `Ctrl+X` `V` or `Alt+E` | Edit the composer prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+X` `U` | Undo the last turn |
 | `Ctrl+X` `Q` | Quit |
 | `Shift+Tab` | Toggle between Build and Plan mode |
@@ -104,7 +106,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. Press `c` to comment, `e` to edit or remove comments. Close the diff to return private feedback to the composer |
 | PR reviews | Open a public review draft from PR details, add comments and press `P` to publish. Confirm the target and SHA. Leaving the viewer keeps public comments separate from the agent draft |
 | Workflows | `Ctrl+T` store, hooks, filters, signals and withdrawals, `Ctrl+R` resume, `Alt+X` twice to cancel |
-| Diff viewer | `/` / `Ctrl+F` search (`Enter` / `Shift+Enter` next or previous match), `S` split view, `w` hide whitespace, `j` / `k` scroll, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `d` source, `r` roll back a turn, `q` or `Esc` close |
+| Diff viewer | `/` / `Ctrl+F` search (`Enter` / `Shift+Enter` next or previous match), `S` split view, `w` hide whitespace, `j` / `k` scroll, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `o` open file in `$VISUAL` or `$EDITOR`, `d` source, `r` roll back a turn, `q` or `Esc` close |
 
 ## Composer slash commands
 
@@ -142,6 +144,10 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `/checkpoints`, `/checkpoint`, `/timeline` | Show checkpoints |
 | `/undo [checkpoint-id\|ordinal]`, `/rollback` | Undo the last turn, or roll back to a checkpoint |
 | `/status` | View provider and workspace status |
+| `/shell` | Suspend the TUI and open `$SHELL` in the active thread worktree or project directory |
+| `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |
+| `/edit [path]` | Open a fuzzy workspace file picker, or edit a specific file in `$VISUAL` or `$EDITOR` |
+| `/exec <command>` | Run a command in the active workspace and view bounded stdout, stderr, and exit code inline |
 | `/workflows [resume\|list\|tools]`, `/workflow` | Open workflows or resume one |
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |

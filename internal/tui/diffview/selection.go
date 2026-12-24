@@ -67,6 +67,22 @@ type location struct {
 func (v View) ClearSelection() View { v.selecting = false; return v }
 func (v View) Selecting() bool      { return v.selecting }
 
+func (v View) Target() (string, int, bool) {
+	if len(v.files) == 0 {
+		return "", 0, false
+	}
+	if row := v.currentLine(); row >= 0 {
+		if at, ok := v.locations[row]; ok && at.file >= 0 && at.file < len(v.files) {
+			return v.files[at.file].Path, at.line.Number, v.files[at.file].Path != ""
+		}
+	}
+	if v.selected < 0 || v.selected >= len(v.files) {
+		return "", 0, false
+	}
+	path := v.files[v.selected].Path
+	return path, 0, path != ""
+}
+
 func (v View) selectRow(row int) View {
 	if _, ok := v.locations[row]; !ok {
 		return v

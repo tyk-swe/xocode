@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -144,6 +145,11 @@ type Model struct {
 	chord    chord
 	chordID  int
 	after    func(time.Duration, tea.Msg) tea.Cmd
+
+	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
+	getenv      func(string) string
+	filePicker  filePickerState
+	execRun     execState
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -181,6 +187,8 @@ func NewModel(backend Backend, opts ...Option) Model {
 		composer:          composer.New(palette),
 		after:             afterDelay,
 		now:               time.Now,
+		execProcess:       tea.ExecProcess,
+		getenv:            os.Getenv,
 	}
 	m.resetDraftState()
 	m.recalculateLayout()
@@ -221,6 +229,7 @@ func (m Model) Close() {
 	if m.clipboard != nil {
 		m.clipboard.close()
 	}
+	m.cancelExec()
 }
 
 func (m Model) ActiveThreadID() domain.ThreadID            { return m.activeThreadID }
@@ -482,6 +491,18 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.usage = newUsageState(msg.limits, msg.report24h, msg.report7d, msg.err)
 		return m, nil
 
+	case externalProcessFinishedMsg:
+		return m.finishExternalProcess(msg)
+
+	case composerEditorFinishedMsg:
+		return m.finishComposerEditor(msg)
+
+	case workspaceFilesLoadedMsg:
+		return m.applyWorkspaceFiles(msg), nil
+
+	case execFinishedMsg:
+		return m.finishExecCommand(msg)
+
 	case threadDeletedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, msg.err.Error())
@@ -640,7 +661,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		m.timeline = m.timeline.Jump(m.jump)
 		m.jump = ""
 	}
-	m, diffCmd := m.refreshDiff()
+	m, diffCmd := m.refreshDiff(false)
 	m, modifiedCmd := m.refreshModifiedFiles()
 	cmds = append(cmds, diffCmd, modifiedCmd)
 	if threadChanged {
@@ -918,7 +939,7 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 		m = m.withComposer(m.composer.Reset())
 		if _, command := ParseSlashCommand(draft.Value()); command && m.editingQueuedRunID == "" {
-			if sc, ok := ParseSlashCommand(text); ok && (len(draft.Files()) == 0 || sc.Name == "queue" || sc.Name == "steer") {
+			if sc, ok := ParseSlashCommand(text); ok && (len(draft.Files()) == 0 || sc.Name == "queue" || sc.Name == "steer" || sc.Name == "editor") {
 				sc.draft = draft
 				return m.executeSlashCommand(sc)
 			}

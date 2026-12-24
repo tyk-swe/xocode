@@ -62,6 +62,8 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
 		return m.canUndo() && m.composer.Empty()
+	case keymap.ComposerEditor:
+		return m.diff == nil && m.prompt == nil
 	default:
 		return true
 	}
@@ -172,6 +174,10 @@ var paneHelp = []struct {
 		{"ctrl+t in workflows", "Store, hooks, signals and filters"},
 		{"/attach <path>, paste", "Attach an image or file path to the prompt"},
 		{"/project add [path]", "Register a local directory as a project"},
+		{"ctrl+x t, /shell", "Suspend TUI and open $SHELL in the active workspace"},
+		{"/edit [path]", "Open a file picker or file in $VISUAL / $EDITOR"},
+		{"ctrl+x v, alt+e, /editor", "Edit the composer prompt in $VISUAL / $EDITOR"},
+		{"/exec <command>", "Run a workspace command and show bounded output"},
 	}},
 	{title: "Transcript and context", rows: [][2]string{
 		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
@@ -180,6 +186,7 @@ var paneHelp = []struct {
 		{"n, p and ], [ in diff", "Move between files and hunks"},
 		{"v, j/k, c in diff", "Select lines and add feedback"},
 		{"e, P in diff", "Edit comments or publish a public PR review"},
+		{"o in diff", "Open the selected diff file at the cursor line in $EDITOR"},
 		{"d, r in diff", "Choose the source, roll back a turn"},
 	}},
 }
@@ -395,6 +402,17 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openUsage()
 	case keymap.WorkflowsOpen:
 		return m.showWorkflows(sc.Args)
+	case keymap.ShellOpen:
+		return m.openShell()
+	case keymap.EditorOpen:
+		return m.openEditor(sc.Raw)
+	case keymap.ComposerEditor:
+		if sc.Name != "" {
+			m = m.withComposer(m.composer.Restore(sc.draft.WithEditedText(sc.Raw)))
+		}
+		return m.openComposerEditor()
+	case keymap.ExecCommand:
+		return m.runExecCommand(sc.Raw)
 	case keymap.RunStop:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread")
