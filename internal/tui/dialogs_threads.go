@@ -119,22 +119,16 @@ func (m Model) openDeleteThread(id domain.ThreadID) (Model, tea.Cmd) {
 	if thread, ok := m.findThread(id); ok && thread.Title != "" {
 		title = thread.Title
 	}
-	return m.openList("Delete thread?", dialog.Medium, listSource{
-		note: func(Model) string {
-			return "Permanently delete \"" + oneLine(title) + "\" and clean up its hidden checkpoint refs and worktree?"
-		},
-		items: func(Model) []dialog.Item[intent] {
-			return []dialog.Item[intent]{
-				{Key: "cancel", Title: "Keep thread", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
-				{Key: "delete", Title: "Delete permanently", Hint: "cannot undo", Intent: func(m Model) (Model, tea.Cmd) {
-					return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-						_, err := b.Dispatch(ctx, choices.DeleteThread(id))
-						return threadDeletedMsg{threadID: id, err: err}
-					})
-				}},
-			}
-		},
+	confirm := dialog.NewConfirm(m.palette, "Delete thread?", "Permanently delete \""+oneLine(title)+"\" and remove its saved checkpoints and worktree?", dialog.Medium, []dialog.ConfirmOption[intent]{
+		{Label: "Keep thread", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
+		{Label: "Delete permanently", Hint: "cannot undo", Destructive: true, Intent: func(m Model) (Model, tea.Cmd) {
+			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+				_, err := b.Dispatch(ctx, choices.DeleteThread(id))
+				return threadDeletedMsg{threadID: id, err: err}
+			})
+		}},
 	})
+	return m.pushDialog(confirm), nil
 }
 
 func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
@@ -373,7 +367,7 @@ func (m Model) changeInbox(id domain.ThreadID, action domain.CommandType, until 
 
 func (m Model) openSnooze() (Model, tea.Cmd) {
 	id := m.activeThreadID
-	f, cmd := dialog.NewForm(m.palette, "Snooze thread", "snooze", []dialog.Field{{Label: "Until", Placeholder: "30m or RFC3339 timestamp", Required: true}}, func(v []string) intent {
+	f, cmd := dialog.NewForm(m.palette, "Snooze thread", "snooze", []dialog.Field{{Label: "Until", Placeholder: "e.g. 30m, 2h, or 2026-01-15T09:00:00Z", Required: true}}, func(v []string) intent {
 		return func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, domain.CmdThreadSnoozeSet, v[0]) }
 	})
 	return m.pushDialog(f), cmd

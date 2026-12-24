@@ -416,6 +416,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openStatus()
 	case keymap.UsageOpen:
 		return m.openUsage()
+	case keymap.ErrorsOpen:
+		return m.openErrorLog(), nil
 	case keymap.WorkflowsOpen:
 		return m.showWorkflows(sc.Args)
 	case keymap.ShellOpen:

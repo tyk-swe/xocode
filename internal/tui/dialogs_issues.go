@@ -28,7 +28,7 @@ func (m Model) openIssues() (Model, tea.Cmd) {
 			})
 		}),
 		option("Create issue", func(m Model) (Model, tea.Cmd) {
-			return m.editIssue(forge.IssueRequest{Target: target, Action: "create"})
+			return m.editIssue(forge.IssueRequest{Target: target, Action: "create"}, nil)
 		}),
 	}
 	if target.ThreadID != "" {
@@ -43,7 +43,8 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 	return operation(m, "Issues", func(ctx context.Context, b Backend) (forge.IssueResult, error) { return b.Issue(ctx, req) }, func(m Model, result forge.IssueResult) (Model, tea.Cmd) {
 		var items []dialog.Item[intent]
 		if issue := result.Issue; issue != nil {
-			items = append(items, option("Details", func(m Model) (Model, tea.Cmd) { return m.details(issue.Title, pretty(issue)), nil }))
+			states := issue.States
+			items = append(items, option("Details", func(m Model) (Model, tea.Cmd) { return m.details(issue.Title, formatIssueDetails(*issue)), nil }))
 			for _, action := range []string{"comment", "internal note", "transition", "link", "unlink"} {
 				next := req
 				if issue.URL != "" {
@@ -53,9 +54,19 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 				if action == "internal note" {
 					next.Action, next.Internal = "comment", true
 				}
-				items = append(items, option(action, func(m Model) (Model, tea.Cmd) { return m.editIssue(next) }))
+				items = append(items, option(action, func(m Model) (Model, tea.Cmd) { return m.editIssue(next, states) }))
 			}
-			return m.menu(issue.Key+" "+issue.Title, issue.URL+" "+issue.State+" "+strings.Join(issue.States, ", "), items)
+			var noteLines []string
+			if issue.URL != "" {
+				noteLines = append(noteLines, issue.URL)
+			}
+			if issue.State != "" {
+				noteLines = append(noteLines, "Status: "+issue.State)
+			}
+			if len(issue.States) > 0 {
+				noteLines = append(noteLines, "Available states: "+strings.Join(issue.States, ", "))
+			}
+			return m.menu(issue.Key+" "+issue.Title, strings.Join(noteLines, "\n"), items)
 		}
 		add := func(key, url, title string) {
 			item := option(key+" "+title, func(m Model) (Model, tea.Cmd) {
@@ -79,13 +90,13 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 	}, nil)
 }
 
-func (m Model) editIssue(req forge.IssueRequest) (Model, tea.Cmd) {
+func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cmd) {
 	body := func(next forge.IssueRequest) (Model, tea.Cmd) {
 		return m.editBody("Issue "+next.Action, next.Body, func(text string) intent {
 			return func(m Model) (Model, tea.Cmd) {
 				in := next
 				in.Body = text
-				return m.confirmIssue(in)
+				return m.confirmIssue(in, states)
 			}
 		})
 	}
@@ -101,27 +112,39 @@ func (m Model) editIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 			}
 		})
 	case "transition":
-		return m.form("Transition issue", []dialog.Field{{Label: "Target state", Required: true, Value: req.State}}, func(v []string) intent {
+		return m.form("Transition issue", []dialog.Field{{Label: "Target state", Required: true, Value: req.State, Choices: states}}, func(v []string) intent {
 			return func(m Model) (Model, tea.Cmd) {
 				next := req
 				next.State = v[0]
-				return m.confirmIssue(next)
+				return m.confirmIssue(next, states)
 			}
 		})
 	}
-	return m.confirmIssue(req)
+	return m.confirmIssue(req, states)
 }
 
-func (m Model) confirmIssue(req forge.IssueRequest) (Model, tea.Cmd) {
+func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea.Cmd) {
 	title := req.Action + " issue"
 	if req.Internal {
 		title = "post internal note"
 	}
-	return m.confirm(title, m.activeWorkspaceDir()+" "+req.Issue+" "+req.Title+" "+req.State, func(m Model) (Model, tea.Cmd) {
+	var targetLines []string
+	if req.Issue != "" {
+		targetLines = append(targetLines, "Issue: "+req.Issue)
+	} else if dir := m.activeWorkspaceDir(); dir != "" {
+		targetLines = append(targetLines, "Workspace: "+dir)
+	}
+	if req.Title != "" {
+		targetLines = append(targetLines, "Title: "+req.Title)
+	}
+	if req.State != "" {
+		targetLines = append(targetLines, "Target state: "+req.State)
+	}
+	return m.confirm(title, strings.Join(targetLines, "\n"), func(m Model) (Model, tea.Cmd) {
 		return operation(m, title, func(ctx context.Context, b Backend) (forge.IssueResult, error) { return b.Issue(ctx, req) }, func(m Model, r forge.IssueResult) (Model, tea.Cmd) {
-			return m.details(title, pretty(r)), nil
+			return m.details(title, formatIssueResult(req, r)), nil
 		}, func(m Model, _ forge.IssueResult, err error) (Model, tea.Cmd) {
-			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssue(req) })
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssue(req, states) })
 		})
 	})
 }

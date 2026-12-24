@@ -114,7 +114,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			}
 			return m.details("Check logs", cmp.Or(text.String(), "No logs found")), nil
 		}
-		return m.details(req.Action+" "+req.PR, pretty(r)), nil
+		return m.details(req.Action+" "+req.PR, formatPRResult(req, r)), nil
 	}, nil)
 }
 
@@ -122,7 +122,7 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 	req := func(action string) forge.PRRequest {
 		return forge.PRRequest{Action: action, Target: base.Target, PR: pr.URL, ExpectedHeadSHA: pr.HeadSHA}
 	}
-	items = append(items, option("Details, comments and reviews", func(m Model) (Model, tea.Cmd) { return m.details(pr.Title, pr.Body+"\n\n"+pretty(pr)), nil }))
+	items = append(items, option("Details, comments and reviews", func(m Model) (Model, tea.Cmd) { return m.details(pr.Title, formatPRDetails(pr)), nil }))
 	for _, action := range []string{"diff", "public review draft", "checks", "logs", "guide"} {
 		items = append(items, option(action, func(m Model) (Model, tea.Cmd) {
 			in := req(action)
@@ -146,17 +146,36 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 		if thread.IsResolved {
 			label = "unresolve"
 		}
+		location := prThreadLocation(thread)
 		for _, action := range []string{"comment", label} {
 			in := req(action)
 			in.ReviewThread = thread.ID
-			item := option(action+" · "+thread.Path+" "+thread.ID, func(m Model) (Model, tea.Cmd) { return m.editPR(in) })
+			item := option(action+" · "+location, func(m Model) (Model, tea.Cmd) { return m.editPR(in) })
 			if len(thread.Comments) > 0 {
 				item.Description = oneLine(thread.Comments[0].Body)
 			}
 			items = append(items, item)
 		}
 	}
-	return m.menu(fmt.Sprintf("#%d %s", pr.Number, pr.Title), pr.URL+"\n"+pr.HeadSHA, items)
+	note := pr.URL
+	var meta []string
+	if pr.State != "" {
+		state := string(pr.State)
+		if pr.IsDraft {
+			state += " (draft)"
+		}
+		meta = append(meta, state)
+	}
+	if pr.HeadBranch != "" && pr.BaseBranch != "" {
+		meta = append(meta, pr.HeadBranch+" -> "+pr.BaseBranch)
+	}
+	if len(meta) > 0 {
+		if note != "" {
+			note += "\n"
+		}
+		note += strings.Join(meta, " · ")
+	}
+	return m.menu(fmt.Sprintf("#%d %s", pr.Number, pr.Title), note, items)
 }
 
 func textValue(v *string) string {
@@ -182,7 +201,7 @@ func (m Model) editPR(req forge.PRRequest) (Model, tea.Cmd) {
 	case "create", "update":
 		fields := []dialog.Field{{Label: "Title", Value: textValue(req.Title), Required: true}}
 		if req.Action == "create" {
-			fields = append(fields, dialog.Field{Label: "Head", Value: req.Head}, dialog.Field{Label: "Base", Value: req.Base}, dialog.Field{Label: "Draft (yes/no)", Value: yesNo(req.Draft), Choices: []string{"yes", "no"}})
+			fields = append(fields, dialog.Field{Label: "Head branch", Value: req.Head}, dialog.Field{Label: "Base branch", Value: req.Base}, dialog.Field{Label: "Draft", Value: yesNo(req.Draft), Choices: []string{"no", "yes"}, Required: true})
 		} else {
 			fields = append(fields, dialog.Field{Label: "State", Value: req.State, Choices: []string{"open", "closed"}}, dialog.Field{Label: "Ready or draft", Value: readyLabel(req.Ready), Choices: []string{"ready", "draft"}}, dialog.Field{Label: "Request reviewers", Value: strings.Join(req.Reviewers, ",")}, dialog.Field{Label: "Remove labels", Value: strings.Join(req.RemoveLabels, ",")})
 		}
@@ -221,10 +240,10 @@ func (m Model) editPR(req forge.PRRequest) (Model, tea.Cmd) {
 	case "merge", "watch", "rerun":
 		fields := []dialog.Field{{Label: "Check name (blank for all)", Value: req.Check}}
 		if req.Action == "merge" {
-			fields = []dialog.Field{{Label: "Method", Value: req.Method}, {Label: "Auto merge (yes/no)", Value: yesNo(req.Auto), Choices: []string{"yes", "no"}}}
+			fields = []dialog.Field{{Label: "Method", Value: req.Method}, {Label: "Auto merge", Value: yesNo(req.Auto), Choices: []string{"no", "yes"}, Required: true}}
 		}
 		if req.Action == "watch" {
-			fields = []dialog.Field{{Label: "Until (checks or merged)", Value: cmp.Or(string(req.Until), "checks"), Choices: []string{"checks", "merged"}}}
+			fields = []dialog.Field{{Label: "Wait until", Value: cmp.Or(string(req.Until), "checks"), Choices: []string{"checks", "merged"}, Required: true}}
 		}
 		return m.form(req.Action+" "+req.PR, fields, func(v []string) intent {
 			return func(m Model) (Model, tea.Cmd) {
@@ -254,25 +273,32 @@ func csv(s string) []string {
 
 func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 	title := strings.TrimSpace(req.Action + " " + req.Verdict)
-	target := strings.TrimSpace(cmp.Or(req.PR, m.activeWorkspaceDir()) + " " + req.ExpectedHeadSHA + " " + req.ReviewThread)
+	var lines []string
+	if where := strings.TrimSpace(cmp.Or(req.PR, m.activeWorkspaceDir())); where != "" {
+		lines = append(lines, where)
+	}
 	if req.Action == "create" {
-		target += fmt.Sprintf("\n%s from %s into %s", textValue(req.Title), cmp.Or(req.Head, "current branch"), cmp.Or(req.Base, "default branch"))
+		lines = append(lines, fmt.Sprintf("%s from %s into %s", textValue(req.Title), cmp.Or(req.Head, "current branch"), cmp.Or(req.Base, "default branch")))
 	}
-	if req.Action == "merge" || req.Action == "rerun" {
-		target += " " + cmp.Or(req.Method, req.Check)
+	if req.Action == "merge" && req.Method != "" {
+		lines = append(lines, "Method: "+req.Method)
 	}
-	if req.Target.ThreadID != "" {
-		target += "\n" + string(req.Target.ThreadID)
+	if req.Action == "rerun" && req.Check != "" {
+		lines = append(lines, "Check: "+req.Check)
+	}
+	if req.ReviewThread != "" {
+		lines = append(lines, "Target: review thread")
 	}
 	if len(req.Comments) > 0 {
 		title = "publish " + pluralize(len(req.Comments), "comment")
 	}
+	target := strings.Join(lines, "\n")
 	return m.confirm(title, target, func(m Model) (Model, tea.Cmd) {
 		return operation(m, title, func(ctx context.Context, b Backend) (forge.PRResult, error) { return b.PullRequest(ctx, req) }, func(m Model, r forge.PRResult) (Model, tea.Cmd) {
 			if len(req.Comments) > 0 {
 				m = m.withFeedback(nil).closeDiff()
 			}
-			return m.details(title, pretty(r)), nil
+			return m.details(title, formatPRResult(req, r)), nil
 		}, func(m Model, r forge.PRResult, err error) (Model, tea.Cmd) {
 			if len(req.Comments) > 0 {
 				m = m.withFeedback(m.feedback()[r.PublishedComments:])

@@ -1,0 +1,121 @@
+package dialog
+
+import (
+	"slices"
+	"strings"
+	"testing"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+func TestConfirmDialogNoSearchKeyboardAndMouse(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+	confirm := NewConfirm(ui.Dark(), "Delete item?", "This removes the item permanently.", Medium, []ConfirmOption[string]{
+		{Label: "Cancel", Intent: "cancel"},
+		{Label: "Delete", Hint: "cannot undo", Destructive: true, Intent: "delete"},
+	})
+
+	panel := confirm.Panel(screen)
+	plain := ansi.Strip(panel.Content)
+	if strings.Contains(plain, "Search") {
+		t.Fatalf("confirm dialog must not render a Search input:\n%s", plain)
+	}
+	if !strings.Contains(plain, "Delete item?") || !strings.Contains(plain, "Cancel") || !strings.Contains(plain, "Delete") {
+		t.Fatalf("missing confirm dialog content:\n%s", plain)
+	}
+
+	next, _, res := confirm.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	if res.Close || res.Chosen {
+		t.Fatalf("navigation must not close or choose: %+v", res)
+	}
+	_, _, res = next.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || !res.Chosen || res.Intent != "delete" {
+		t.Fatalf("expected delete intent on enter, got %+v", res)
+	}
+
+	_, _, res = confirm.Update(tea.KeyPressMsg{Code: tea.KeyEscape}, screen)
+	if !res.Close || res.Chosen {
+		t.Fatalf("expected esc to dismiss without choosing, got %+v", res)
+	}
+
+	_, _, res = confirm.Update(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft}, screen)
+	if !res.Close || res.Chosen {
+		t.Fatalf("expected outside click to dismiss without choosing, got %+v", res)
+	}
+
+	optionY := panel.Area.Min.Y + headerLines + len(confirm.messageLines(screen)) + 1
+	_, _, res = confirm.Update(tea.MouseClickMsg{X: panel.Area.Min.X + inset, Y: optionY, Button: tea.MouseLeft}, screen)
+	if !res.Close || !res.Chosen || res.Intent != "delete" {
+		t.Fatalf("expected clicking second option to choose delete, got %+v", res)
+	}
+}
+
+func TestFormChoicesCycleWithoutFreeTyping(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+	form, _ := NewForm(ui.Dark(), "Update", "save", []Field{
+		{Label: "State", Choices: []string{"Todo", "In Progress", "Done"}, Required: true},
+		{Label: "Draft", Value: "no", Choices: []string{"no", "yes"}, Required: true},
+		{Label: "Ready", Choices: []string{"ready", "draft"}},
+	}, func(values []string) []string { return values })
+
+	plain := ansi.Strip(form.Panel(screen).Content)
+	if !strings.Contains(plain, "Todo") || !strings.Contains(plain, "In Progress") || !strings.Contains(plain, "unchanged") {
+		t.Fatalf("expected choice options to be rendered:\n%s", plain)
+	}
+
+	var cur Dialog[[]string] = form
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyRight}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 'x', Text: "x"}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyTab}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeySpace}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyTab}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyRight}, screen)
+
+	_, _, res := cur.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || !res.Chosen {
+		t.Fatalf("expected form submit to succeed, got %+v", res)
+	}
+	want := []string{"In Progress", "yes", "ready"}
+	if !slices.Equal(res.Intent, want) {
+		t.Fatalf("submitted choices = %v, want %v", res.Intent, want)
+	}
+}
+
+func TestEditorMouseOutsideDismissAndInlineValidation(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+	editor, _ := NewEditor(ui.Dark(), "JSON value", "save", "", func(v string) string { return v })
+	editor = editor.WithValidator(func(v string) string {
+		if !strings.HasPrefix(v, "{") {
+			return "Enter valid JSON"
+		}
+		return ""
+	})
+
+	next, _, res := editor.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl}, screen)
+	if res.Close || res.Chosen {
+		t.Fatalf("empty required submit must not close: %+v", res)
+	}
+	if plain := ansi.Strip(next.Panel(screen).Content); !strings.Contains(plain, "Value is required") {
+		t.Fatalf("expected inline required error:\n%s", plain)
+	}
+
+	next, _, _ = next.Update(tea.KeyPressMsg{Code: 'b', Text: "bad"}, screen)
+	next, _, res = next.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl}, screen)
+	if res.Close || res.Chosen {
+		t.Fatalf("invalid submit must not close: %+v", res)
+	}
+	if plain := ansi.Strip(next.Panel(screen).Content); !strings.Contains(plain, "Enter valid JSON") {
+		t.Fatalf("expected inline validation error:\n%s", plain)
+	}
+
+	_, _, res = next.Update(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft}, screen)
+	if !res.Close || res.Chosen {
+		t.Fatalf("expected outside mouse click to close editor, got %+v", res)
+	}
+}
