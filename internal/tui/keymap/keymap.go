@@ -14,6 +14,9 @@ const (
 	Unsnooze         ID = "unsnooze.open"
 	Search           ID = "search.open"
 	Quote            ID = "message.quote"
+	MessageCopy      ID = "message.copy"
+	TranscriptCopy   ID = "transcript.copy"
+	ThreadExport     ID = "thread.export"
 	PRsOpen          ID = "prs.open"
 	IssuesOpen       ID = "issues.open"
 	SchedulesOpen    ID = "schedules.open"
@@ -134,6 +137,9 @@ var commands = []Command{
 	{ID: Unsnooze, Category: CategoryThread, Title: "Unsnooze thread", Slash: "unsnooze", Args: ""},
 	{ID: Search, Category: CategoryThread, Title: "Search conversations", Slash: "search", Args: "[query]"},
 	{ID: Quote, Category: CategoryThread, Title: "Quote reply or plan", Slash: "quote"},
+	{ID: MessageCopy, Category: CategoryThread, Title: "Copy reply", Slash: "copy", Args: "[all|pick]"},
+	{ID: TranscriptCopy, Category: CategoryThread, Title: "Copy transcript"},
+	{ID: ThreadExport, Category: CategoryThread, Title: "Export thread", Slash: "export", Args: "[path]"},
 	{ID: PRsOpen, Category: CategoryView, Title: "Pull requests", Slash: "prs"},
 	{ID: IssuesOpen, Category: CategoryView, Title: "Issues", Slash: "issues"},
 	{ID: SchedulesOpen, Category: CategoryView, Title: "Schedules", Slash: "schedules"},

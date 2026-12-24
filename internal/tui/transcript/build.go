@@ -21,22 +21,7 @@ type Source struct {
 }
 
 func Items(p domain.ThreadProjection) []*domain.TurnItem {
-	items := make([]*domain.TurnItem, len(p.TurnItems))
-	for i := range p.TurnItems {
-		items[i] = &p.TurnItems[i]
-	}
-	mirrored := make(map[domain.MessageID]bool)
-	for _, item := range items {
-		if item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil && *item.MessageID != "" && item.ID != domain.AssistantMessageItemID(*item.MessageID) {
-			mirrored[*item.MessageID] = true
-		}
-	}
-	hidden := domain.HiddenRuns(p.Runs)
-	return slices.DeleteFunc(items, func(item *domain.TurnItem) bool {
-		duplicate := item.Type == domain.TurnItemAssistantMessage && item.MessageID != nil &&
-			mirrored[*item.MessageID] && item.ID == domain.AssistantMessageItemID(*item.MessageID)
-		return duplicate || hidden(item.RunID)
-	})
+	return p.TranscriptItems()
 }
 
 func PlanMarkdown(markdown string, steps []domain.PlanStep, explanation string) string {

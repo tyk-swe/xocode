@@ -29,6 +29,8 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
 		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
+	case keymap.MessageCopy, keymap.TranscriptCopy, keymap.ThreadExport:
+		return m.activeThreadID != "" && m.activeProj != nil
 	case keymap.ThreadMergeBack:
 		return m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil &&
 			*m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork
@@ -204,6 +206,12 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.changeInbox(m.activeThreadID, domain.CmdThreadSnoozeSet, "")
 	case keymap.Quote:
 		return m.openQuotes()
+	case keymap.MessageCopy:
+		return m.copyCommand(sc)
+	case keymap.TranscriptCopy:
+		return m.copyTranscript()
+	case keymap.ThreadExport:
+		return m.exportCommand(sc)
 	case keymap.PRsOpen:
 		return m.openPRs()
 	case keymap.IssuesOpen:

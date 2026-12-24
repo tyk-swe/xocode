@@ -19,6 +19,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/clipboard"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -68,6 +69,7 @@ type Model struct {
 	jump            domain.MessageID
 	backend         Backend
 	workspaceGit    WorkspaceGit
+	clipboardWriter func(context.Context, string) error
 	ctx             context.Context
 	palette         ui.Palette
 	sub             *subState
@@ -143,7 +145,7 @@ type Model struct {
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
-	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}}
+	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}, clipboardWriter: clipboard.Write}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -160,6 +162,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		homeDir:           homeDir,
 		backend:           backend,
 		workspaceGit:      cfg.workspaceGit,
+		clipboardWriter:   cfg.clipboardWriter,
 		ctx:               cfg.ctx,
 		palette:           palette,
 		sub:               &subState{},
@@ -262,6 +265,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case operationResult:
 		return m.finishOperation(msg)
+	case clipboardCopiedMsg:
+		return m.finishCopy(msg)
+	case threadExportedMsg:
+		return m.finishExport(msg)
+	case threadExportOverwriteMsg:
+		return m.openExportOverwriteConfirm(msg.path, msg.content)
 	case suggestionsMsg:
 		if msg.revision != m.suggestRev {
 			return m, nil

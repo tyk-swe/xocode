@@ -4826,3 +4826,63 @@ esac
 		t.Fatalf("config show leaked API key secret:\n%s", cfgShow)
 	}
 }
+
+func TestThreadExportMarkdownJSONAndOutputFile(t *testing.T) {
+	home := t.TempDir()
+	repo := newCLIRepo(t, "export-repo")
+
+	adapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithScripts(mock.TurnScript{
+			ReasoningDeltas: []string{"Checking repository files."},
+			ToolCalls: []mock.ToolCallScript{{
+				Type:         domain.TurnItemCommandExecution,
+				Command:      "echo hello-tool",
+				OutputChunks: []string{"hello-tool\n"},
+			}},
+			TextDeltas: []string{"Here is the **exported** reply."},
+		}),
+	)
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	defer srv.Close()
+
+	startOut := mustRunCLI(t, home, nil, "thread", "start", "Write a summary", "--project", repo, "--provider", "mock", "--title", "Export Demo", "--json")
+	var started struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(startOut), &started), "parse thread start json")
+	threadID := string(started.Thread.ID)
+	if threadID == "" {
+		t.Fatalf("missing thread ID in %s", startOut)
+	}
+
+	mdOut := mustRunCLI(t, home, nil, "thread", "export", threadID)
+	if !strings.Contains(mdOut, "# Export Demo") || !strings.Contains(mdOut, "## User\n\nWrite a summary") || !strings.Contains(mdOut, "Here is the **exported** reply.") {
+		t.Fatalf("unexpected markdown export:\n%s", mdOut)
+	}
+	if strings.Contains(mdOut, "Checking repository files.") || strings.Contains(mdOut, "echo hello-tool") {
+		t.Fatalf("expected thoughts and tools omitted by default:\n%s", mdOut)
+	}
+
+	fullPath := filepath.Join(t.TempDir(), "thread.md")
+	fileOut := mustRunCLI(t, home, nil, "thread", "export", threadID, "--format", "md", "--include-tools", "--include-thoughts", "--output", fullPath)
+	if fileOut != "" {
+		t.Fatalf("expected empty stdout when --output is set, got %q", fileOut)
+	}
+	written, err := os.ReadFile(fullPath)
+	check.NoError(t, err, "read exported file")
+	if !strings.Contains(string(written), "Checking repository files.") || !strings.Contains(string(written), "echo hello-tool") {
+		t.Fatalf("expected thoughts and tools in full export:\n%s", string(written))
+	}
+
+	jsonOut := mustRunCLI(t, home, nil, "thread", "export", threadID, "--format", "json")
+	var exported domain.ThreadProjection
+	check.NoError(t, json.Unmarshal([]byte(jsonOut), &exported), "decode exported json")
+	if exported.Thread.ID != started.Thread.ID {
+		t.Fatalf("exported thread id = %q, want %q", exported.Thread.ID, started.Thread.ID)
+	}
+
+	if _, _, err := runCLI(t, home, nil, "thread", "export", threadID, "--format", "yaml"); err == nil || !strings.Contains(err.Error(), "unsupported format") {
+		t.Fatalf("expected unsupported format error, got %v", err)
+	}
+}
