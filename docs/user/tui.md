@@ -115,6 +115,8 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `/search [query]` | Search thread metadata and conversation text |
 | `/snooze [time]`, `/unsnooze` | Set or clear a thread snooze |
 | `/quote` | Choose an assistant reply or plan and edit the quoted excerpt |
+| `/copy [all\|pick]` | Copy the latest assistant reply, pick a reply or plan, or copy the full Markdown transcript |
+| `/export [path]` | Export the active thread to Markdown, or open the export options dialog |
 | `/schedules` | Inspect, create, edit, run or delete scheduled tasks |
 | `/prs`, `/issues` | Search or manage pull requests, checks and issues in the active workspace |
 | `/new [title]` | Start a new thread, optionally with a title |

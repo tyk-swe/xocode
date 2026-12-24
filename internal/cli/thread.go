@@ -20,6 +20,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/export"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/prompt"
 )
@@ -40,6 +41,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadSendCmd(st),
 		newThreadListCmd(st),
 		newThreadShowCmd(st),
+		newThreadExportCmd(st),
 		newThreadRenameCmd(st),
 		newThreadMoveCmd(st),
 		newThreadHandoffCmd(st),
@@ -778,6 +780,69 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+}
+
+func newThreadExportCmd(st *rootState) *cobra.Command {
+	var (
+		formatFlag      string
+		outputFlag      string
+		includeTools    bool
+		includeThoughts bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "export <thread-id>",
+		Short: "Export a thread transcript as Markdown or JSON",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			format := strings.ToLower(strings.TrimSpace(formatFlag))
+			if st.asJSON && !cmd.Flags().Changed("format") {
+				format = "json"
+			}
+			var asJSON bool
+			switch format {
+			case "markdown", "md":
+				asJSON = false
+			case "json":
+				asJSON = true
+			default:
+				return fmt.Errorf("unsupported format %q (use markdown, md, or json)", formatFlag)
+			}
+
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(_ context.Context, _ *client.Client, proj domain.ThreadProjection) error {
+				var payload []byte
+				if asJSON {
+					data, err := json.MarshalIndent(proj, "", "  ")
+					if err != nil {
+						return err
+					}
+					payload = append(data, '\n')
+				} else {
+					payload = []byte(export.Markdown(proj, export.Options{
+						IncludeTools:    includeTools,
+						IncludeThoughts: includeThoughts,
+						Root:            proj.Thread.WorktreePath,
+					}))
+				}
+
+				dest := strings.TrimSpace(outputFlag)
+				if dest != "" && dest != "-" {
+					if err := os.WriteFile(dest, payload, 0o644); err != nil {
+						return fmt.Errorf("write export %q: %w", dest, err)
+					}
+					return nil
+				}
+				_, err := cmd.OutOrStdout().Write(payload)
+				return err
+			})
+		},
+	}
+
+	cmd.Flags().StringVarP(&formatFlag, "format", "f", "markdown", "Export format (markdown, md, or json)")
+	cmd.Flags().StringVarP(&outputFlag, "output", "o", "", "Write output to a file path instead of stdout")
+	cmd.Flags().BoolVar(&includeTools, "include-tools", false, "Include tool calls and outputs in Markdown output")
+	cmd.Flags().BoolVar(&includeThoughts, "include-thoughts", false, "Include reasoning sections in Markdown output")
+	return cmd
 }
 
 func newThreadRenameCmd(st *rootState) *cobra.Command {

@@ -60,6 +60,7 @@ xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived |
 xocode thread snooze <thread-id> --until <time-or-duration>
 xocode thread unsnooze|read|unread <thread-id>
 xocode thread show <thread-id>
+xocode thread export <thread-id> [--format <markdown|md|json>] [--output <path>] [--include-tools] [--include-thoughts]
 xocode thread rename <thread-id> <title>
 xocode thread move <thread-id> --project <id|path> [--directory <path>]
 xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|plan>]

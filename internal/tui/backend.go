@@ -202,11 +202,20 @@ type Backend interface {
 type Option func(*modelConfig)
 
 type modelConfig struct {
-	ctx            context.Context
-	initialProject domain.ProjectID
-	initialThread  domain.ThreadID
-	version        string
-	workspaceGit   WorkspaceGit
+	ctx             context.Context
+	initialProject  domain.ProjectID
+	initialThread   domain.ThreadID
+	version         string
+	workspaceGit    WorkspaceGit
+	clipboardWriter func(context.Context, string) error
+}
+
+func WithClipboardWriter(fn func(context.Context, string) error) Option {
+	return func(c *modelConfig) {
+		if fn != nil {
+			c.clipboardWriter = fn
+		}
+	}
 }
 
 func WithVersion(version string) Option {

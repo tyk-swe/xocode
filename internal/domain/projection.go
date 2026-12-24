@@ -614,3 +614,22 @@ type ShellSnapshot struct {
 func (s ThreadShell) IsSnoozed(now time.Time) bool {
 	return s.SnoozedUntil != nil && s.SnoozedUntil.After(now)
 }
+
+func (p ThreadProjection) TranscriptItems() []*TurnItem {
+	items := make([]*TurnItem, len(p.TurnItems))
+	for i := range p.TurnItems {
+		items[i] = &p.TurnItems[i]
+	}
+	mirrored := make(map[MessageID]bool)
+	for _, item := range items {
+		if item.Type == TurnItemAssistantMessage && item.MessageID != nil && *item.MessageID != "" && item.ID != AssistantMessageItemID(*item.MessageID) {
+			mirrored[*item.MessageID] = true
+		}
+	}
+	hidden := HiddenRuns(p.Runs)
+	return slices.DeleteFunc(items, func(item *TurnItem) bool {
+		duplicate := item.Type == TurnItemAssistantMessage && item.MessageID != nil &&
+			mirrored[*item.MessageID] && item.ID == AssistantMessageItemID(*item.MessageID)
+		return duplicate || hidden(item.RunID)
+	})
+}
