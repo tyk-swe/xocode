@@ -49,6 +49,16 @@ func (f Form[I]) WithNote(note string) Form[I] {
 	return f
 }
 
+func (f Form[I]) SetPalette(palette ui.Palette) Dialog[I] {
+	f.palette = palette
+	inputs := slices.Clone(f.inputs)
+	for i := range inputs {
+		inputs[i] = ui.StyleInput(inputs[i], palette)
+	}
+	f.inputs = inputs
+	return f
+}
+
 func (f Form[I]) WithWidth(width int) Form[I] {
 	if width > 0 {
 		f.width = width

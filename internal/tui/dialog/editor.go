@@ -60,3 +60,8 @@ func (e Editor[I]) Panel(screen Size) Panel {
 }
 
 func (e Editor[I]) AllowEmpty() Editor[I] { e.allowEmpty = true; return e }
+
+func (e Editor[I]) SetPalette(palette ui.Palette) Dialog[I] {
+	e.palette = palette
+	return e
+}

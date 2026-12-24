@@ -68,6 +68,7 @@ type Prompt interface {
 	Key() string
 	Editing() bool
 	Fullscreen() bool
+	SetPalette(ui.Palette) Prompt
 	Update(msg tea.Msg, size Size, armed bool) (Prompt, Result)
 	Click(x, y int, size Size, armed bool) (Prompt, Result)
 	Scroll(delta int, size Size) Prompt

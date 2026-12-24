@@ -185,6 +185,7 @@ type Backend interface {
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)
 	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult
 	DefaultConfig() config.Config
+	SetTheme(ctx context.Context, theme string) error
 	ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error)
 	SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error)
 

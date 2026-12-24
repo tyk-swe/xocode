@@ -89,6 +89,16 @@ func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[
 	return s, cmd
 }
 
+func (s Select[I]) WithPalette(palette ui.Palette) Select[I] {
+	s.palette = palette
+	s.input = ui.StyleInput(s.input, palette)
+	return s
+}
+
+func (s Select[I]) SetPalette(palette ui.Palette) Dialog[I] {
+	return s.WithPalette(palette)
+}
+
 func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	selected, previous := s.selectedKey(), s.cursor
 	s.base = items

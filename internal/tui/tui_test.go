@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -32,6 +33,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 	"github.com/tyk-swe/xocode/internal/usage"
 )
 
@@ -73,6 +75,9 @@ type fakeBackend struct {
 	providerSwitches    []domain.ModelSelection
 	favorites           []domain.ModelRef
 	favoriteChanges     []favoriteChange
+	defaultTheme        string
+	savedThemes         []string
+	failSaveTheme       error
 	forkInputs          []ForkThreadInput
 	createdInputs       []CreateThreadInput
 	requestResponses    []domain.RuntimeRequestRespondCommand
@@ -1063,7 +1068,24 @@ func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.Provide
 }
 
 func (f *fakeBackend) DefaultConfig() config.Config {
-	return config.DefaultConfig("")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cfg := config.DefaultConfig("")
+	if f.defaultTheme != "" {
+		cfg.Defaults.Theme = f.defaultTheme
+	}
+	return cfg
+}
+
+func (f *fakeBackend) SetTheme(_ context.Context, theme string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failSaveTheme != nil {
+		return f.failSaveTheme
+	}
+	f.savedThemes = append(f.savedThemes, theme)
+	f.defaultTheme = theme
+	return nil
 }
 
 func (f *fakeBackend) MoveThread(_ context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error {
@@ -6147,4 +6169,115 @@ func TestDiffViewerSearchSplitAndWhitespaceToggle(t *testing.T) {
 	m.recalculateLayout()
 	m = sendKey(t, m, typed('w'))
 	assertScreen(t, m, []string{"Whitespace toggle is unavailable for PR diffs"}, nil)
+}
+
+func TestThemeBackgroundColorDetectionAndPropagation(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	if m.palette.IsLight() {
+		t.Fatal("auto mode must fall back to dark palette before BackgroundColorMsg arrives")
+	}
+	autoOnly := NewModel(nil)
+	if autoOnly.Init() == nil {
+		t.Fatal("Init() must return tea.RequestBackgroundColor when theme is auto")
+	}
+
+	m = typeText(t, m, "draft text")
+	darkTranscript := m.timeline.View(0)
+	darkFrame := m.render()
+
+	m = drainMsg(t, m, tea.BackgroundColorMsg{Color: color.White})
+	if !m.palette.IsLight() {
+		t.Fatal("light BackgroundColorMsg must switch auto mode to light palette")
+	}
+	if m.timeline.View(0) == darkTranscript {
+		t.Fatal("light BackgroundColorMsg must re-render cached transcript entries")
+	}
+	if m.render() == darkFrame {
+		t.Fatal("light BackgroundColorMsg must update rendered TUI frame")
+	}
+	if m.composer.Value() != "draft text" {
+		t.Fatalf("theme switch lost composer draft: %q", m.composer.Value())
+	}
+
+	m = drainMsg(t, m, tea.BackgroundColorMsg{Color: color.Black})
+	if m.palette.IsLight() {
+		t.Fatal("dark BackgroundColorMsg must switch auto mode back to dark palette")
+	}
+
+	fbLight := newFakeBackend()
+	fbLight.defaultTheme = config.ThemeLight
+	mLight := bootModel(t, fbLight, 120, 36)
+	defer mLight.Close()
+	if !mLight.palette.IsLight() {
+		t.Fatal("explicit light config must start with light palette")
+	}
+	mLight = drainMsg(t, mLight, tea.BackgroundColorMsg{Color: color.Black})
+	if !mLight.palette.IsLight() {
+		t.Fatal("explicit light config must not be overridden by dark BackgroundColorMsg")
+	}
+}
+
+func TestThemeSlashCommandAndPickerDialog(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	runSlash := func(cmd string) {
+		t.Helper()
+		m = typeText(t, m, cmd)
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
+
+	runSlash("/theme light")
+	if !m.palette.IsLight() || m.themeMode != config.ThemeLight {
+		t.Fatalf("after /theme light: mode=%q isLight=%v", m.themeMode, m.palette.IsLight())
+	}
+	if !strings.Contains(m.toastText, "light") {
+		t.Fatalf("expected confirmation toast for /theme light, got %q", m.toastText)
+	}
+
+	runSlash("/theme dark")
+	if m.palette.IsLight() || m.themeMode != config.ThemeDark {
+		t.Fatalf("after /theme dark: mode=%q isLight=%v", m.themeMode, m.palette.IsLight())
+	}
+	if !strings.Contains(m.toastText, "dark") {
+		t.Fatalf("expected confirmation toast for /theme dark, got %q", m.toastText)
+	}
+
+	runSlash("/theme invalid")
+	if m.themeMode != config.ThemeDark || m.toastLevel != toastError {
+		t.Fatalf("expected error toast for invalid theme, got mode=%q toast=%q level=%v", m.themeMode, m.toastText, m.toastLevel)
+	}
+
+	m = drainMsg(t, m, tea.BackgroundColorMsg{Color: color.White})
+	runSlash("/theme auto")
+	if m.themeMode != config.ThemeAuto || !m.palette.IsLight() {
+		t.Fatalf("after /theme auto with light terminal: mode=%q isLight=%v", m.themeMode, m.palette.IsLight())
+	}
+
+	if !slices.Equal(fb.savedThemes, []string{config.ThemeLight, config.ThemeDark, config.ThemeAuto}) {
+		t.Fatalf("saved themes = %v, want [light dark auto]", fb.savedThemes)
+	}
+
+	runSlash("/theme")
+	view := screen(m)
+	for _, want := range []string{"Theme", "▪ auto", "dark", "light"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in theme picker dialog:\n%s", want, view)
+		}
+	}
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.themeMode != config.ThemeDark || m.palette.IsLight() {
+		t.Fatalf("selecting dark from picker failed: mode=%q isLight=%v", m.themeMode, m.palette.IsLight())
+	}
+	if !reflect.DeepEqual(m.palette, ui.Dark()) {
+		t.Fatal("expected ui.Dark() palette after selecting dark")
+	}
 }

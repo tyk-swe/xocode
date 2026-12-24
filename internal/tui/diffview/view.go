@@ -49,6 +49,11 @@ func (v View) Split() bool {
 	return v.split
 }
 
+func (v View) SetPalette(palette ui.Palette) View {
+	v.palette = palette
+	return v.layout()
+}
+
 func (v View) WithFiles(files []File) View {
 	path := v.selectedPath()
 	v.files = files

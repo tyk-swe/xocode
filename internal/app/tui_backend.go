@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -142,6 +144,26 @@ func (b *TUIBackend) DiscoverProviderModels(ctx context.Context) map[domain.Prov
 
 func (b *TUIBackend) DefaultConfig() config.Config {
 	return b.app.Config()
+}
+
+func (b *TUIBackend) SetTheme(_ context.Context, theme string) error {
+	normalized := strings.ToLower(strings.TrimSpace(theme))
+	if !config.ValidTheme(normalized) {
+		return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", theme)
+	}
+	for range 16 {
+		cfg, hash, err := b.app.StoredConfigForEdit()
+		if err != nil {
+			return err
+		}
+		cfg.Defaults.Theme = normalized
+		_, err = b.app.SaveConfigChecked(cfg, hash, false)
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		return err
+	}
+	return config.ErrConfigConflict
 }
 
 func (b *TUIBackend) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {

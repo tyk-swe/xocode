@@ -499,3 +499,17 @@ func TestWithEditedTextNormalizesNewlinesAndReanchorsAttachments(t *testing.T) {
 		t.Fatalf("deleting first duplicate label must keep only second stored attachment, got order=%v paths=%v", order, paths)
 	}
 }
+
+func TestSetPaletteUpdatesStylesAndPreservesDraft(t *testing.T) {
+	t.Parallel()
+	m := typeText(newModel(), "keep my draft")
+	darkFrame := strings.Join(m.Box(60, false, composer.Meta{Mode: "Build", Accent: ui.Dark().Build}).Lines, "\n")
+	lightModel := m.SetPalette(ui.Light())
+	if lightModel.Value() != "keep my draft" {
+		t.Fatalf("SetPalette lost draft: %q", lightModel.Value())
+	}
+	lightFrame := strings.Join(lightModel.Box(60, false, composer.Meta{Mode: "Build", Accent: ui.Light().Build}).Lines, "\n")
+	if darkFrame == lightFrame {
+		t.Fatal("expected SetPalette to update rendered composer styles")
+	}
+}

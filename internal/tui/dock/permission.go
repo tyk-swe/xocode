@@ -79,6 +79,13 @@ func (p Permission) Refresh(request domain.RuntimeRequest, item *domain.TurnItem
 	return p.prepare()
 }
 
+func (p Permission) SetPalette(palette ui.Palette) Prompt {
+	p.palette = palette
+	p.feedback = ui.StyleInput(p.feedback, palette)
+	p.bodyCache = &permBodyCache{}
+	return p
+}
+
 func (p Permission) prepare() Permission {
 	p.files = nil
 	if p.item != nil && p.item.Command == "" {

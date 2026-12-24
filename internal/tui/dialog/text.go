@@ -20,6 +20,15 @@ func NewText[I any](palette ui.Palette, title string, width int, body func(width
 	return Text[I]{palette: palette, title: title, width: width, body: body}
 }
 
+func (t Text[I]) WithPalette(palette ui.Palette) Text[I] {
+	t.palette = palette
+	return t
+}
+
+func (t Text[I]) SetPalette(palette ui.Palette) Dialog[I] {
+	return t.WithPalette(palette)
+}
+
 func (t Text[I]) WithBody(body func(width int) []string) Text[I] {
 	t.body = body
 	return t

@@ -57,6 +57,15 @@ func New(palette ui.Palette) Model {
 	return Model{renderer: renderer{palette: palette, md: markdown.New(palette)}, viewport: view}
 }
 
+func (m Model) SetPalette(palette ui.Palette) Model {
+	m.renderer = renderer{palette: palette, md: markdown.New(palette)}
+	m.cache = nil
+	if len(m.entries) == 0 {
+		return m
+	}
+	return m.layout(m.atBottom())
+}
+
 func (m Model) SetSize(width, height int) Model {
 	width, height = max(width, 1), max(height, 0)
 	if width == m.width && height == m.viewport.Height() {

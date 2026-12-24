@@ -54,17 +54,22 @@ func New(palette ui.Palette) Model {
 	input.KeyMap.PageUp = key.NewBinding()
 	input.KeyMap.PageDown = key.NewBinding()
 
+	input.Focus()
+
+	return Model{palette: palette, input: input, recall: -1}.SetPalette(palette)
+}
+
+func (m Model) SetPalette(palette ui.Palette) Model {
+	m.palette = palette
 	text := lipgloss.NewStyle().Foreground(palette.Text)
 	muted := lipgloss.NewStyle().Foreground(palette.Muted)
-	styles := input.Styles()
+	styles := m.input.Styles()
 	for _, state := range []*textarea.StyleState{&styles.Focused, &styles.Blurred} {
 		*state = textarea.StyleState{Text: text, Placeholder: muted, Prompt: text, EndOfBuffer: text}
 	}
 	styles.Cursor.Color = palette.Text
-	input.SetStyles(styles)
-	input.Focus()
-
-	return Model{palette: palette, input: input, recall: -1}
+	m.input.SetStyles(styles)
+	return m
 }
 
 func (m Model) Resize(width, maxRows int) Model {

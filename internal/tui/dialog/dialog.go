@@ -35,6 +35,7 @@ type Result[I any] struct {
 type Dialog[I any] interface {
 	Update(tea.Msg, Size) (Dialog[I], tea.Cmd, Result[I])
 	Panel(Size) Panel
+	SetPalette(ui.Palette) Dialog[I]
 }
 
 func place(screen Size, width, height int) uv.Rectangle {
