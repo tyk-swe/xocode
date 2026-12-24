@@ -19,7 +19,25 @@ const (
 	everyEvent subscriptionMode = iota
 	committedProjections
 	wakeOnly
+	wakeLifecycle
 )
+
+func (m subscriptionMode) isWake() bool {
+	return m == wakeOnly || m == wakeLifecycle
+}
+
+func isLifecycleEvent(typ domain.EventType) bool {
+	switch typ {
+	case domain.EventRunCreated,
+		domain.EventRunUpdated,
+		domain.EventSubagentUpdated,
+		domain.EventThreadBackgroundWaitsUpdated,
+		domain.EventThreadDeleted:
+		return true
+	default:
+		return false
+	}
+}
 
 type LiveEvent struct {
 	SingleEvent     bool
@@ -106,7 +124,7 @@ func (s *EventSink) subscribe(threadID domain.ThreadID, mode subscriptionMode) *
 func (s *EventSink) register(threadID domain.ThreadID, mode subscriptionMode, commandID domain.CommandID) *Subscription {
 	id := s.nextSubID.Add(1)
 	size := defaultSubscriberBuffer
-	if mode == wakeOnly {
+	if mode.isWake() {
 		size = 1
 	}
 	ch := make(chan LiveEvent, size)
@@ -266,12 +284,32 @@ func (s *EventSink) hasSubscribersFor(stored []domain.StoredEvent) bool {
 	if s.closed {
 		return false
 	}
-	if len(s.global) > 0 {
+	anyLifecycle := slices.ContainsFunc(stored, func(se domain.StoredEvent) bool {
+		return isLifecycleEvent(se.Event.Type)
+	})
+	if hasInterestedSubscriber(s.global, anyLifecycle) {
 		return true
 	}
 	return slices.ContainsFunc(stored, func(se domain.StoredEvent) bool {
-		return len(s.byThread[se.Event.ThreadID]) > 0
+		return hasInterestedSubscriber(s.byThread[se.Event.ThreadID], anyLifecycle)
 	})
+}
+
+func hasInterestedSubscriber(subs map[uint64]*Subscription, lifecycle bool) bool {
+	for _, sub := range subs {
+		if sub.commandID != "" {
+			continue
+		}
+		if sub.mode != wakeLifecycle || lifecycle {
+			return true
+		}
+	}
+	return false
+}
+
+type threadBatch struct {
+	last      int
+	lifecycle bool
 }
 
 func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain.ThreadID]domain.ThreadProjection) {
@@ -281,30 +319,42 @@ func (s *EventSink) publish(stored []domain.StoredEvent, projByThread map[domain
 		return
 	}
 
-	last := make(map[domain.ThreadID]int, len(projByThread))
+	batches := make(map[domain.ThreadID]threadBatch, len(projByThread))
 	for i, se := range stored {
-		last[se.Event.ThreadID] = i
+		id := se.Event.ThreadID
+		b := batches[id]
+		b.last = i
+		b.lifecycle = b.lifecycle || isLifecycleEvent(se.Event.Type)
+		batches[id] = b
 	}
 	for i, se := range stored {
 		id := se.Event.ThreadID
+		b := batches[id]
 		live := LiveEvent{
 			SingleEvent: len(stored) == 1,
 			Sequence:    se.Sequence,
 			ThreadID:    id,
 			Event:       se,
 		}
-		sendLive(s.byThread[id], live, last[id] == i, projByThread)
-		sendLive(s.global, live, last[id] == i, projByThread)
+		last := b.last == i
+		sendLive(s.byThread[id], live, last, b.lifecycle, projByThread)
+		sendLive(s.global, live, last, b.lifecycle, projByThread)
 	}
 }
 
-func sendLive(subs map[uint64]*Subscription, base LiveEvent, last bool, projections map[domain.ThreadID]domain.ThreadProjection) {
+func sendLive(subs map[uint64]*Subscription, base LiveEvent, last, lifecycle bool, projections map[domain.ThreadID]domain.ThreadProjection) {
 	for _, sub := range subs {
 		if sub.commandID != "" || !last && sub.mode != everyEvent {
 			continue
 		}
-		if sub.mode == wakeOnly {
+		switch sub.mode {
+		case wakeOnly:
 			sub.wake()
+			continue
+		case wakeLifecycle:
+			if lifecycle {
+				sub.wake()
+			}
 			continue
 		}
 		live := base
@@ -332,7 +382,7 @@ func (s *EventSink) effectSettled(threadID domain.ThreadID, commandID domain.Com
 	defer s.subMu.RUnlock()
 	for _, subs := range []map[uint64]*Subscription{s.byThread[threadID], s.global} {
 		for _, sub := range subs {
-			if sub.mode == wakeOnly && (sub.commandID == "" || sub.commandID == commandID) {
+			if sub.mode.isWake() && (sub.commandID == "" || sub.commandID == commandID) {
 				sub.wake()
 			}
 		}
@@ -347,5 +397,5 @@ func (s *EventSink) projectsChanged() {
 	s.projectSeq.Add(1)
 	s.subMu.RLock()
 	defer s.subMu.RUnlock()
-	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, nil)
+	sendLive(s.global, LiveEvent{ProjectsChanged: true}, true, false, nil)
 }

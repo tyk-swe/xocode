@@ -34,7 +34,7 @@ func (e *Engine) WaitThreadSettled(ctx context.Context, threadID domain.ThreadID
 }
 
 func (e *Engine) WaitForSentMessage(ctx context.Context, threadID domain.ThreadID, messageID domain.MessageID) (domain.Run, domain.ThreadProjection, error) {
-	sub := e.sink.subscribe(threadID, wakeOnly)
+	sub := e.sink.subscribe(threadID, wakeLifecycle)
 	defer sub.Close()
 	ticker := time.NewTicker(idlePollInterval)
 	defer ticker.Stop()
@@ -46,7 +46,7 @@ func (e *Engine) WaitForSentMessage(ctx context.Context, threadID domain.ThreadI
 			proj    domain.ThreadProjection
 			effects []domain.OutboxEffect
 		)
-		err := e.store.WithTx(ctx, func(tx *store.Tx) error {
+		err := e.store.ReadTx(ctx, func(tx *store.Tx) error {
 			loaded, found, err := tx.Projections().Get(ctx, threadID)
 			if err != nil {
 				return err
