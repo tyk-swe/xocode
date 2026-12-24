@@ -122,7 +122,7 @@ func (m Model) homeRecentThreads(width int) string {
 			continue
 		}
 		if typing {
-			return ui.Truncate(keyHint(m.palette, keymap.LeaderKey+" l", "threads")+"  "+keyHint(m.palette, "?", "help"), width)
+			return ui.Truncate(keyHint(m.palette, keymap.LeaderKey+" l", "threads"), width)
 		}
 		switch {
 		case first == nil || thread.UpdatedAt.After(first.UpdatedAt):
@@ -132,6 +132,9 @@ func (m Model) homeRecentThreads(width int) string {
 		}
 	}
 	if first == nil {
+		if typing {
+			return ui.Truncate(keyHint(m.palette, "ctrl+o", "open"), width)
+		}
 		return ui.Truncate(keyHint(m.palette, "ctrl+o", "open")+"  "+keyHint(m.palette, "?", "help"), width)
 	}
 	name := func(th *domain.ThreadShell) string {

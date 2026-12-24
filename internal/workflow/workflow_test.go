@@ -2497,30 +2497,29 @@ steps:
 	})
 	defer func() { _ = recRunner.Shutdown(ctx) }()
 
-	// Seed a running run and two pending runs directly via a separate runner that won't finish.
-	blockStarted := make(chan struct{})
-	blockRelease := make(chan struct{})
-	crashedRunner := workflow.NewRunner(st2, &fakeAgentRunner{
-		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
-			close(blockStarted)
-			<-blockRelease
-			return workflow.AgentStepResult{Output: "crashed"}, nil
-		},
-	})
-	go func() {
-		_, _ = crashedRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "crashed"}, "")
-	}()
-	<-blockStarted
-	p1, err := crashedRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "after-crash-1"}, "")
+	interrupted := domain.WorkflowRun{
+		ID:            domain.NewWorkflowRunID(),
+		ProjectID:     projectID,
+		WorkflowName:  def.Name,
+		Status:        domain.WorkflowRunRunning,
+		DefinitionRaw: run2.DefinitionRaw,
+		Inputs:        map[string]any{"job": "crashed"},
+	}
+	check.NoError(t, st2.Workflows().UpsertRun(ctx, interrupted), "persist interrupted run")
+	p1, err := recRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "after-crash-1"}, "")
 	check.NoError(t, err, "queue p1")
-	p2, err := crashedRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "after-crash-2"}, "")
+	p2, err := recRunner.Start(ctx, def, projectID, workDir, map[string]any{"job": "after-crash-2"}, "")
 	check.NoError(t, err, "queue p2")
 	if p1.Status != domain.WorkflowRunPending || p2.Status != domain.WorkflowRunPending {
 		t.Fatalf("expected pending runs before crash recovery, got %s %s", p1.Status, p2.Status)
 	}
 
 	check.NoError(t, recRunner.RecoverOnStartup(ctx), "RecoverOnStartup")
-	close(blockRelease)
+	paused, found, err := recRunner.GetRun(ctx, interrupted.ID)
+	check.NoError(t, err, "read interrupted run")
+	if !found || paused.Run.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected interrupted run to be paused, found=%v status=%s", found, paused.Run.Status)
+	}
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {

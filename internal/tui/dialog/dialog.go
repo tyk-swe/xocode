@@ -79,12 +79,15 @@ func scrollStep(msg tea.MouseWheelMsg) int {
 
 type footerSlot struct{ line, from, to, action int }
 
-func actionFooterSlots[I any](actions []Action[I], width int) []footerSlot {
+func actionFooterSlots[I any](actions []Action[I], width int, available func(Action[I]) bool) []footerSlot {
 	room := max(width-2*inset, 1)
 	slots := make([]footerSlot, 0, len(actions))
 	line, from := 0, 0
 	for i, action := range actions {
-		size := lipgloss.Width(action.Label + " " + action.Key)
+		if available != nil && !available(action) {
+			continue
+		}
+		size := actionWidth(action)
 		if from > 0 && from+size > room {
 			line, from = line+1, 0
 		}
@@ -94,25 +97,36 @@ func actionFooterSlots[I any](actions []Action[I], width int) []footerSlot {
 	return slots
 }
 
-func actionFooterHeight[I any](actions []Action[I], width int) int {
-	slots := actionFooterSlots(actions, width)
+func actionFooterHeight[I any](actions []Action[I], width int, available func(Action[I]) bool) int {
+	slots := actionFooterSlots(actions, width, available)
 	if len(slots) == 0 {
 		return 0
 	}
 	return slots[len(slots)-1].line + 2
 }
 
-func actionFooterLines[I any](palette ui.Palette, actions []Action[I], width int) []string {
+func actionFooterLines[I any](palette ui.Palette, actions []Action[I], width int, available func(Action[I]) bool) []string {
 	label, key := ui.Fg(palette.Text).Bold(true), ui.Fg(palette.Muted)
+	active := ui.Fg(palette.Build).Bold(true)
 	var lines []string
-	for _, slot := range actionFooterSlots(actions, width) {
+	for _, slot := range actionFooterSlots(actions, width, available) {
 		action := actions[slot.action]
 		if slot.line == len(lines) {
 			lines = append(lines, strings.Repeat(" ", inset))
 		} else {
 			lines[slot.line] += strings.Repeat(" ", actionGap)
 		}
-		lines[slot.line] += label.Render(action.Label) + " " + key.Render(action.Key)
+		renderedKey := key.Render(displayActionKey(action.Key))
+		switch {
+		case action.Toggle && action.Active:
+			lines[slot.line] += label.Render(action.Label+":") + active.Render("ON") + " " + renderedKey
+		case action.Toggle:
+			lines[slot.line] += label.Render(action.Label+":") + key.Render("OFF") + " " + renderedKey
+		case action.Label == "":
+			lines[slot.line] += renderedKey
+		default:
+			lines[slot.line] += label.Render(action.Label) + " " + renderedKey
+		}
 	}
 	return lines
 }

@@ -18,7 +18,7 @@ const (
 	suggestedCategory = "Suggested"
 	searchLines       = 2
 	pageStep          = 10
-	actionGap         = 3
+	actionGap         = 2
 )
 
 type Item[I any] struct {
@@ -42,11 +42,16 @@ type Item[I any] struct {
 }
 
 type Action[I any] struct {
-	Key        string
-	Label      string
-	Confirm    bool
-	Unfiltered bool
-	Intent     func(selected string) I
+	Key          string
+	Label        string
+	Confirm      bool
+	Unfiltered   bool
+	RequireQuery bool
+	Hidden       bool
+	Toggle       bool
+	Active       bool
+	Tabs         []string
+	Intent       func(selected string) I
 }
 
 type Select[I any] struct {
@@ -135,6 +140,16 @@ func (s Select[I]) WithQueryItems(typed func(query string) []Item[I]) Select[I] 
 
 func (s Select[I]) WithNote(note string) Select[I] {
 	s.note = note
+	return s
+}
+
+func (s Select[I]) WithActions(actions []Action[I]) Select[I] {
+	s.actions = actions
+	if s.armed.action != "" && !slices.ContainsFunc(actions, func(a Action[I]) bool {
+		return a.Key == s.armed.action && s.actionAvailable(a)
+	}) {
+		s.armed = confirmation{}
+	}
 	return s
 }
 
@@ -315,20 +330,62 @@ func (s Select[I]) listHeight(screen Size) int {
 	return max(min(len(s.rows), preferred, available), 1)
 }
 
+func (s Select[I]) actionAvailable(action Action[I]) bool {
+	if action.Hidden {
+		return false
+	}
+	if action.Unfiltered && s.input.Value() != "" {
+		return false
+	}
+	if action.RequireQuery && s.Query() == "" {
+		return false
+	}
+	if len(action.Tabs) > 0 && s.browsingTabs() && !slices.Contains(action.Tabs, s.tab) {
+		return false
+	}
+	return true
+}
+
+func displayActionKey(key string) string {
+	switch key {
+	case "shift+up":
+		return "⇧↑"
+	case "shift+down":
+		return "⇧↓"
+	default:
+		return key
+	}
+}
+
+func actionWidth[I any](action Action[I]) int {
+	key := displayActionKey(action.Key)
+	if action.Toggle {
+		state := "OFF"
+		if action.Active {
+			state = "ON"
+		}
+		return lipgloss.Width(action.Label + ":" + state + " " + key)
+	}
+	if action.Label == "" {
+		return lipgloss.Width(key)
+	}
+	return lipgloss.Width(action.Label + " " + key)
+}
+
 func (s Select[I]) footerSlots(width int) []footerSlot {
-	return actionFooterSlots(s.actions, width)
+	return actionFooterSlots(s.actions, width, s.actionAvailable)
 }
 
 func (s Select[I]) footerHeight(screen Size) int {
-	return actionFooterHeight(s.actions, place(screen, s.width, 1).Dx())
+	return actionFooterHeight(s.actions, place(screen, s.width, 1).Dx(), s.actionAvailable)
 }
 
 func (s Select[I]) footerLines(width int) []string {
-	return actionFooterLines(s.palette, s.actions, width)
+	return actionFooterLines(s.palette, s.actions, width, s.actionAvailable)
 }
 
 func (s Select[I]) perform(action Action[I]) (Select[I], Result[I]) {
-	if action.Unfiltered && s.input.Value() != "" {
+	if !s.actionAvailable(action) {
 		return s, Result[I]{}
 	}
 	selected := s.selectedKey()
@@ -361,7 +418,7 @@ func (s Select[I]) visibleFrom(height int) int {
 func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		if i := slices.IndexFunc(s.actions, func(a Action[I]) bool { return a.Key == msg.String() }); i >= 0 {
+		if i := slices.IndexFunc(s.actions, func(a Action[I]) bool { return a.Key == msg.String() && s.actionAvailable(a) }); i >= 0 {
 			next, result := s.perform(s.actions[i])
 			return next, nil, result
 		}

@@ -11,6 +11,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/prompt"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -22,6 +23,8 @@ const (
 
 type Model struct {
 	choices      []prompt.Choice
+	commands     []keymap.Command
+	commandsSet  bool
 	palette      ui.Palette
 	input        textarea.Model
 	root         string

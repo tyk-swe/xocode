@@ -1,13 +1,17 @@
 package tui
 
 import (
+	"cmp"
 	"encoding/json"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
+
+const categoryProvider = "Provider"
 
 type SlashCommand struct {
 	draft composer.Draft
@@ -49,24 +53,41 @@ func (m Model) supportsCommand(name string) bool {
 	if caps := m.activeCapabilities(); name == "compact" && caps != nil && caps.Context.CanCompactContext {
 		return true
 	}
+	return slices.ContainsFunc(m.activeProviderCommands(), func(cmd keymap.Command) bool {
+		return strings.EqualFold(cmd.Slash, name)
+	})
+}
+
+func (m Model) activeProviderCommands() []keymap.Command {
 	p := m.activeProj
 	if p == nil || p.Thread.ActiveProviderThreadID == nil {
-		return false
+		return nil
 	}
 	for _, pt := range p.ProviderThreads {
 		if pt.ID != *p.Thread.ActiveProviderThreadID || pt.ProviderInstanceID != p.Thread.ProviderInstanceID {
 			continue
 		}
 		raw, err := json.Marshal(pt.Metadata["availableCommands"])
-		var commands []struct{ Name string }
-		if err != nil || json.Unmarshal(raw, &commands) != nil {
-			return false
+		var advertised []struct {
+			Name        string
+			Description string
 		}
-		for _, cmd := range commands {
-			if strings.EqualFold(strings.TrimPrefix(cmd.Name, "/"), name) {
-				return true
+		if err != nil || json.Unmarshal(raw, &advertised) != nil {
+			return nil
+		}
+		var commands []keymap.Command
+		for _, entry := range advertised {
+			name := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(entry.Name), "/"))
+			if name == "" || slices.ContainsFunc(commands, func(c keymap.Command) bool { return c.Slash == name }) {
+				continue
 			}
+			commands = append(commands, keymap.Command{
+				Category: categoryProvider,
+				Title:    cmp.Or(strings.TrimSpace(entry.Description), "Run provider command /"+name),
+				Slash:    name,
+			})
 		}
+		return commands
 	}
-	return false
+	return nil
 }

@@ -30,12 +30,7 @@ type searchResult struct {
 }
 
 func (m Model) openSearch(query string) (Model, tea.Cmd) {
-	next, cmd := m.openList("Threads", dialog.Large, listSource{search: true, items: Model.searchThreads, typed: Model.searchHits, note: Model.searchNotice}, m.threadActions()...)
-	top := len(next.dialogs) - 1
-	l := next.dialogs[top].(listDialog)
-	l.Select = l.WithQuery(query)
-	next.dialogs[top] = l
-	return next, cmd
+	return m.openSwitcher(threadsTab, query)
 }
 
 func (m Model) syncSearch() (Model, tea.Cmd) {

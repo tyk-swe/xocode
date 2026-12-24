@@ -37,7 +37,7 @@ func (t Text[I]) WithBody(body func(width int) []string) Text[I] {
 }
 
 func (t Text[I]) footerHeight(screen Size) int {
-	return actionFooterHeight(t.actions, place(screen, t.width, 1).Dx())
+	return actionFooterHeight(t.actions, place(screen, t.width, 1).Dx(), nil)
 }
 
 func (t Text[I]) layout(screen Size) (lines []string, height int) {
@@ -86,7 +86,7 @@ func (t Text[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 			_, height := t.layout(screen)
 			line := msg.Y - area.Min.Y - headerLines - height - 1
 			column := msg.X - area.Min.X - inset
-			for _, slot := range actionFooterSlots(t.actions, area.Dx()) {
+			for _, slot := range actionFooterSlots(t.actions, area.Dx(), nil) {
 				if slot.line == line && column >= slot.from && column < slot.to {
 					return t, nil, Result[I]{Chosen: true, Intent: t.actions[slot.action].Intent("")}
 				}
@@ -104,7 +104,7 @@ func (t Text[I]) Panel(screen Size) Panel {
 	for _, line := range lines[from:min(from+height, len(lines))] {
 		out = append(out, strings.Repeat(" ", inset)+line)
 	}
-	if footer := actionFooterLines(t.palette, t.actions, area.Dx()); len(footer) > 0 {
+	if footer := actionFooterLines(t.palette, t.actions, area.Dx(), nil); len(footer) > 0 {
 		out = append(append(out, ""), footer...)
 	}
 	return Panel{Content: strings.Join(out, "\n"), Area: area}

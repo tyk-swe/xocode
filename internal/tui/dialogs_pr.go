@@ -122,37 +122,76 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 	req := func(action string) forge.PRRequest {
 		return forge.PRRequest{Action: action, Target: base.Target, PR: pr.URL, ExpectedHeadSHA: pr.HeadSHA}
 	}
-	items = append(items, option("Details, comments and reviews", func(m Model) (Model, tea.Cmd) { return m.details(pr.Title, formatPRDetails(pr)), nil }))
-	for _, action := range []string{"diff", "public review draft", "checks", "logs", "guide"} {
-		items = append(items, option(action, func(m Model) (Model, tea.Cmd) {
+	details := option("Details, comments and reviews", func(m Model) (Model, tea.Cmd) { return m.details(pr.Title, formatPRDetails(pr)), nil })
+	details.Category = "Inspect"
+	details.Description = "Read full PR metadata, comments and reviews"
+	items = append(items, details)
+
+	inspectActions := []struct{ name, description string }{
+		{"diff", "Open pull request diff in the diff viewer"},
+		{"public review draft", "Inspect diff and draft a public PR review"},
+		{"checks", "List CI checks and inspect job logs"},
+		{"logs", "Read logs from check runs"},
+		{"guide", "Generate a review guide for this PR"},
+	}
+	for _, spec := range inspectActions {
+		action := spec.name
+		item := option(action, func(m Model) (Model, tea.Cmd) {
 			in := req(action)
 			if action == "public review draft" {
 				in.Action, in.Verdict = "diff", "comment"
 			}
 			return m.readPR(in)
-		}))
+		})
+		item.Category = "Inspect"
+		item.Description = spec.description
+		items = append(items, item)
 	}
-	for _, action := range []string{"comment", "update", "review", "merge", "rerun", "generate", "link", "unlink", "watch", "unwatch"} {
-		items = append(items, option(action, func(m Model) (Model, tea.Cmd) {
+
+	writeActions := []struct{ name, description string }{
+		{"comment", "Post a top-level comment on the PR"},
+		{"update", "Edit title, state, reviewers or labels"},
+		{"review", "Submit a comment, approval or change request"},
+		{"merge", "Merge or enable auto-merge for this PR"},
+		{"rerun", "Rerun failed or selected CI checks"},
+		{"generate", "Generate PR title and description"},
+		{"link", "Link this PR to the current thread"},
+		{"unlink", "Unlink this PR from the current thread"},
+		{"watch", "Watch PR until checks finish or it merges"},
+		{"unwatch", "Stop watching this PR"},
+	}
+	for _, spec := range writeActions {
+		action := spec.name
+		item := option(action, func(m Model) (Model, tea.Cmd) {
 			in := req(action)
 			if action == "update" {
 				in.Title, in.Body = &pr.Title, &pr.Body
 			}
 			return m.editPR(in)
-		}))
+		})
+		item.Category = "Actions"
+		item.Description = spec.description
+		items = append(items, item)
 	}
+
 	for _, thread := range pr.ReviewThreads {
-		label := "resolve"
+		label, fallback := "resolve", "Resolve this review thread"
 		if thread.IsResolved {
-			label = "unresolve"
+			label, fallback = "unresolve", "Reopen this review thread"
 		}
 		location := prThreadLocation(thread)
-		for _, action := range []string{"comment", label} {
-			in := req(action)
+		for _, spec := range []struct{ action, fallback string }{
+			{"comment", "Reply to this review thread"},
+			{label, fallback},
+		} {
+			in := req(spec.action)
 			in.ReviewThread = thread.ID
-			item := option(action+" · "+location, func(m Model) (Model, tea.Cmd) { return m.editPR(in) })
+			item := option(spec.action+" · "+location, func(m Model) (Model, tea.Cmd) { return m.editPR(in) })
+			item.Category = "Review threads"
 			if len(thread.Comments) > 0 {
 				item.Description = oneLine(thread.Comments[0].Body)
+			} else {
+				item.Description = spec.fallback
 			}
 			items = append(items, item)
 		}

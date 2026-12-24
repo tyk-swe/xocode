@@ -39,6 +39,12 @@ func modelAction(key, label string, act func(Model) (Model, tea.Cmd)) dialog.Act
 	return keyAction(key, label, false, func(m Model, _ string) (Model, tea.Cmd) { return act(m) })
 }
 
+func toggleAction(key, label string, active bool, act func(Model) (Model, tea.Cmd)) dialog.Action[intent] {
+	action := modelAction(key, label, act)
+	action.Toggle, action.Active = true, active
+	return action
+}
+
 type listSource struct {
 	search  bool
 	connect bool
@@ -47,6 +53,7 @@ type listSource struct {
 	typed   func(Model, string) []dialog.Item[intent]
 	note    func(Model) string
 	tabs    func(Model) ([]dialog.Tab, string)
+	actions func(Model) []dialog.Action[intent]
 }
 
 type listDialog struct {
@@ -66,6 +73,9 @@ func (l listDialog) sync(m Model) listDialog {
 		l.Select = l.WithTabs(tabs(m))
 	}
 	l.Select = l.WithItems(l.source.items(m))
+	if actions := l.source.actions; actions != nil {
+		l.Select = l.WithActions(actions(m))
+	}
 	return l
 }
 

@@ -26,6 +26,10 @@ const (
 	categoryArchived = "Archived"
 	categoryThreads  = "Threads"
 	categoryProjects = "Projects"
+
+	threadsTab    = "threads"
+	projectsTab   = "projects"
+	switcherWidth = 96
 )
 
 var statusPillLabels = map[domain.ThreadStatusPill]string{
@@ -38,64 +42,141 @@ var statusPillLabels = map[domain.ThreadStatusPill]string{
 }
 
 func (m Model) openThreads() (Model, tea.Cmd) {
-	return m.openSearch("")
+	return m.openSwitcher(threadsTab, "")
 }
 
 func (m Model) openOpen() (Model, tea.Cmd) {
-	return m.openList("Open", dialog.Large, listSource{items: Model.openItems})
+	preferred := threadsTab
+	if len(m.listedThreads(m.showArchived)) == 0 {
+		preferred = projectsTab
+	}
+	return m.openSwitcher(preferred, "")
+}
+
+func (m Model) openSwitcher(preferredTab, query string) (Model, tea.Cmd) {
+	tabs := func(Model) ([]dialog.Tab, string) {
+		return []dialog.Tab{
+			{Key: threadsTab, Label: "Threads"},
+			{Key: projectsTab, Label: "Projects"},
+		}, preferredTab
+	}
+	next, cmd := m.openList("Switch", switcherWidth, listSource{
+		search:  true,
+		items:   Model.switcherItems,
+		typed:   Model.searchHits,
+		note:    Model.searchNotice,
+		tabs:    tabs,
+		actions: Model.threadActions,
+	})
+	top := len(next.dialogs) - 1
+	l := next.dialogs[top].(listDialog)
+	l.Select = l.WithQuery(query)
+	next.dialogs[top] = l
+	return next, cmd
 }
 
 func (m Model) threadActions() []dialog.Action[intent] {
-	onThread := func(key, label string, confirm bool, act func(Model, domain.ThreadID) (Model, tea.Cmd)) dialog.Action[intent] {
-		return keyAction(key, label, confirm, func(m Model, selected string) (Model, tea.Cmd) {
+	tab := []string{threadsTab}
+	onThread := func(key, label string, act func(Model, domain.ThreadID) (Model, tea.Cmd)) dialog.Action[intent] {
+		action := keyAction(key, label, false, func(m Model, selected string) (Model, tea.Cmd) {
+			id := domain.ThreadID(selected)
 			if selected == "" {
 				return m, nil
 			}
-			return act(m, domain.ThreadID(selected))
+			if _, ok := m.findThread(id); !ok {
+				return m, nil
+			}
+			return act(m, id)
 		})
-	}
-	toggle := func(key, label string, flag threadFlag) dialog.Action[intent] {
-		return onThread(key, label, false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			return m.toggleThreadFlag(flag, id)
-		})
+		action.Tabs = tab
+		return action
 	}
 	move := func(key, label string, direction domain.ThreadMoveDirection) dialog.Action[intent] {
-		action := onThread(key, label, false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			if m.groupThreads {
-				return m, m.setToast(toastError, "Ungroup threads to reorder them")
-			}
+		action := onThread(key, label, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
 			return m, m.actionCmd("", true, func(ctx context.Context, b Backend) error {
 				return b.MoveThread(ctx, id, direction)
 			})
 		})
 		action.Unfiltered = true
+		action.Hidden = m.groupThreads
 		return action
 	}
+	matches := onThread("ctrl+f", "matches", Model.openMatches)
+	matches.RequireQuery = true
+
+	project := toggleAction("alt+o", "project", m.searchProject, func(m Model) (Model, tea.Cmd) {
+		m.searchProject = !m.searchProject
+		return m, nil
+	})
+	project.Tabs = tab
+
+	archived := toggleAction("ctrl+l", "archived", m.showArchived, func(m Model) (Model, tea.Cmd) {
+		m.showArchived = !m.showArchived
+		return m, nil
+	})
+	archived.Tabs = tab
+
+	group := toggleAction("ctrl+g", "group", m.groupThreads, func(m Model) (Model, tea.Cmd) {
+		m.groupThreads = !m.groupThreads
+		return m, nil
+	})
+	group.Tabs = tab
+
+	undo := modelAction("ctrl+z", "undo", Model.undoThreadChange)
+	undo.Hidden = !m.canUndo()
+	undo.Tabs = tab
+
 	return []dialog.Action[intent]{
-		onThread("alt+u", "unread", false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			return m.changeInbox(id, domain.CmdThreadMarkUnread, "")
-		}),
-		onThread("alt+r", "read", false, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			return m.changeInbox(id, domain.CmdThreadReadMark, "")
-		}),
-		onThread("ctrl+f", "matches", false, Model.openMatches),
-		toggle("alt+p", "pin", flagPinned),
-		move("shift+up", "move up", domain.ThreadMoveUp),
-		move("shift+down", "move down", domain.ThreadMoveDown),
-		onThread("ctrl+r", "rename", false, Model.openRename),
-		onThread("ctrl+d", "delete", true, func(m Model, id domain.ThreadID) (Model, tea.Cmd) {
-			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-				_, err := b.Dispatch(ctx, choices.DeleteThread(id))
-				return threadDeletedMsg{threadID: id, err: err}
-			})
-		}),
-		toggle("ctrl+s", "settle", flagSettled),
-		toggle("alt+a", "archive", flagArchived),
-		modelAction("alt+o", "project", func(m Model) (Model, tea.Cmd) { m.searchProject = !m.searchProject; return m, nil }),
-		modelAction("ctrl+l", "archived", func(m Model) (Model, tea.Cmd) { m.showArchived = !m.showArchived; return m, nil }),
-		modelAction("ctrl+g", "group", func(m Model) (Model, tea.Cmd) { m.groupThreads = !m.groupThreads; return m, nil }),
-		modelAction("ctrl+z", "undo", Model.undoThreadChange),
+		onThread("alt+m", "actions", Model.openThreadActions),
+		matches,
+		move("shift+up", "move", domain.ThreadMoveUp),
+		move("shift+down", "", domain.ThreadMoveDown),
+		project,
+		archived,
+		group,
+		undo,
 	}
+}
+
+func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
+	thread, ok := m.findThread(id)
+	if !ok {
+		return m, nil
+	}
+	title := oneLine(cmp.Or(thread.Title, string(id)))
+	return m.openList("Thread actions", dialog.Medium, listSource{
+		note: func(Model) string { return title },
+		items: func(m Model) []dialog.Item[intent] {
+			current, ok := m.findThread(id)
+			if !ok {
+				return nil
+			}
+			pinTitle := "Pin thread"
+			if current.Pinned {
+				pinTitle = "Unpin thread"
+			}
+			settleTitle := "Settle thread"
+			if current.Settled {
+				settleTitle = "Reactivate thread"
+			}
+			archiveTitle := "Archive thread"
+			if current.ArchivedAt != nil {
+				archiveTitle = "Unarchive thread"
+			}
+			readTitle, readCmd := "Mark unread", domain.CmdThreadMarkUnread
+			if m.unread[id] {
+				readTitle, readCmd = "Mark read", domain.CmdThreadReadMark
+			}
+			return []dialog.Item[intent]{
+				{Key: "rename", Title: "Rename thread", Description: "Edit the thread title", Intent: func(m Model) (Model, tea.Cmd) { return m.openRename(id) }},
+				{Key: "pin", Title: pinTitle, Description: "Keep this thread at the top", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagPinned, id) }},
+				{Key: "settle", Title: settleTitle, Description: "Move between active and settled", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagSettled, id) }},
+				{Key: "archive", Title: archiveTitle, Description: "Hide or restore from the main list", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagArchived, id) }},
+				{Key: "read", Title: readTitle, Description: "Update inbox unread indicator", Intent: func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, readCmd, "") }},
+				{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }},
+			}
+		},
+	})
 }
 
 func (m Model) openAddProject() (Model, tea.Cmd) {
@@ -310,11 +391,17 @@ func (m Model) projectTitle(id domain.ProjectID) string {
 	return string(id)
 }
 
-func (m Model) openItems() []dialog.Item[intent] {
-	var items []dialog.Item[intent]
-	for _, thread := range m.listedThreads(false) {
-		items = append(items, m.threadItem(thread, categoryThreads, m.projectTitle(thread.ProjectID)))
+func (m Model) switcherItems() []dialog.Item[intent] {
+	threads := m.searchThreads()
+	for i := range threads {
+		threads[i].Tabs = []string{threadsTab}
 	}
+	return append(threads, m.projectItems()...)
+}
+
+func (m Model) projectItems() []dialog.Item[intent] {
+	tab := []string{projectsTab}
+	var items []dialog.Item[intent]
 	for _, project := range m.projects {
 		if project.Scratch {
 			continue
@@ -324,9 +411,10 @@ func (m Model) openItems() []dialog.Item[intent] {
 		}
 		items = append(items, dialog.Item[intent]{
 			Key:         string(project.ID),
-			Category:    categoryProjects,
+			Tabs:        tab,
 			Title:       cmp.Or(project.Title, string(project.ID)),
 			Description: project.WorkspaceRoot,
+			Keywords:    "project " + project.WorkspaceRoot,
 			Hint:        "new thread",
 			Current:     m.draftMode && project.ID == m.activeProjectID(),
 			Intent:      func(m Model) (Model, tea.Cmd) { return m.startDraft(project.ID) },
@@ -340,9 +428,10 @@ func (m Model) openItems() []dialog.Item[intent] {
 		if !registered {
 			items = append(items, dialog.Item[intent]{
 				Key:         "action:register-cwd",
-				Category:    categoryProjects,
+				Tabs:        tab,
 				Title:       "Register current directory",
 				Description: cleanCwd,
+				Keywords:    "project register add",
 				Hint:        "add project",
 				Intent:      func(m Model) (Model, tea.Cmd) { return m, m.addProjectCmd(cleanCwd) },
 			})
@@ -350,8 +439,9 @@ func (m Model) openItems() []dialog.Item[intent] {
 	}
 	items = append(items, dialog.Item[intent]{
 		Key:      "action:add-project",
-		Category: categoryProjects,
+		Tabs:     tab,
 		Title:    "Add project directory…",
+		Keywords: "project add",
 		Hint:     "/project add",
 		Intent:   func(m Model) (Model, tea.Cmd) { return m.openAddProject() },
 	})

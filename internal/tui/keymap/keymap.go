@@ -43,6 +43,7 @@ const (
 	QueueEdit        ID = "queue.edit"
 	QueueCancel      ID = "queue.cancel"
 	QueueResume      ID = "queue.resume"
+	QueueOpen        ID = "queue.open"
 	ModelsOpen       ID = "models.open"
 	ModelsRefresh    ID = "models.refresh"
 	ProvidersOpen    ID = "providers.open"
@@ -177,6 +178,7 @@ var commands = []Command{
 	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}},
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
 	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume"},
+	{ID: QueueOpen, Category: CategoryPrompt, Title: "Manage queued prompts", Slash: "queued"},
 	{ID: RunRetry, Category: CategoryPrompt, Title: "Retry the failed worktree or setup step", Slash: "retry"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
 	{ID: ComposerEditor, Scope: Composer, Category: CategoryPrompt, Title: "Edit prompt in external editor", Leader: "v", Hint: "editor", Keys: []string{"alt+e"}, Slash: "editor", Args: "[text]"},
