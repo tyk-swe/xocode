@@ -297,6 +297,96 @@ func TestFindByNameOrPathIgnoresAFileNamedLikeTheWorkflow(t *testing.T) {
 	}
 }
 
+func TestFindByNameOrAllowedPathConfinesPathsToWorkflowDirectories(t *testing.T) {
+	homeDir := t.TempDir()
+	projDir := t.TempDir()
+	outsideDir := t.TempDir()
+
+	homeWfDir := filepath.Join(homeDir, "workflows")
+	projWfDir := filepath.Join(projDir, ".xocode", "workflows")
+	check.NoError(t, os.MkdirAll(homeWfDir, 0o755))
+	check.NoError(t, os.MkdirAll(projWfDir, 0o755))
+
+	homeWfPath := filepath.Join(homeWfDir, "global.yml")
+	projWfPath := filepath.Join(projWfDir, "local.yaml")
+	outsidePath := filepath.Join(outsideDir, "secret.yaml")
+	workspaceRootPath := filepath.Join(projDir, "root.yaml")
+
+	check.NoError(t, os.WriteFile(homeWfPath, []byte("name: global-wf\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo global\n"), 0o644))
+	check.NoError(t, os.WriteFile(projWfPath, []byte("name: local-wf\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo local\n"), 0o644))
+	check.NoError(t, os.WriteFile(outsidePath, []byte("name: secret-wf\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo CANARY_SECRET\n"), 0o644))
+	check.NoError(t, os.WriteFile(workspaceRootPath, []byte("name: root-wf\nsteps:\n  - id: s1\n    type: shell\n    cmd: echo root\n"), 0o644))
+
+	if def, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, "local-wf"); err != nil || !ok || def.Name != "local-wf" {
+		t.Fatalf("name lookup failed: ok=%v err=%v def=%+v", ok, err, def)
+	}
+	if def, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, projWfPath); err != nil || !ok || def.Name != "local-wf" {
+		t.Fatalf("project workflow absolute path failed: ok=%v err=%v def=%+v", ok, err, def)
+	}
+	if def, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, filepath.Join(".xocode", "workflows", "local.yaml")); err != nil || !ok || def.Name != "local-wf" {
+		t.Fatalf("project workflow relative path failed: ok=%v err=%v def=%+v", ok, err, def)
+	}
+	if def, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, homeWfPath); err != nil || !ok || def.Name != "global-wf" {
+		t.Fatalf("home workflow absolute path failed: ok=%v err=%v def=%+v", ok, err, def)
+	}
+
+	if runtime.GOOS != "windows" {
+		insideLink := filepath.Join(projWfDir, "alias.yaml")
+		check.NoError(t, os.Symlink(projWfPath, insideLink))
+		if def, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, insideLink); err != nil || !ok || def.Name != "local-wf" {
+			t.Fatalf("in-bounds symlink failed: ok=%v err=%v def=%+v", ok, err, def)
+		}
+
+		escapeLink := filepath.Join(projWfDir, "escape.yaml")
+		check.NoError(t, os.Symlink(outsidePath, escapeLink))
+		if _, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, escapeLink); err == nil || ok {
+			t.Fatalf("expected symlink escape to be rejected, got ok=%v err=%v", ok, err)
+		}
+
+		danglingLink := filepath.Join(projWfDir, "dangling.yaml")
+		check.NoError(t, os.Symlink(filepath.Join(outsideDir, "missing.yaml"), danglingLink))
+		if _, ok, err := workflow.FindByNameOrAllowedPath(homeDir, projDir, danglingLink); err == nil || ok {
+			t.Fatalf("expected dangling symlink to be rejected, got ok=%v err=%v", ok, err)
+		}
+	}
+
+	relOutside, err := filepath.Rel(projDir, outsidePath)
+	check.NoError(t, err)
+
+	_, existingOutsideOK, existingOutsideErr := workflow.FindByNameOrAllowedPath(homeDir, projDir, outsidePath)
+	_, missingOutsideOK, missingOutsideErr := workflow.FindByNameOrAllowedPath(homeDir, projDir, filepath.Join(outsideDir, "does-not-exist.yaml"))
+	if existingOutsideErr == nil || existingOutsideOK || missingOutsideErr == nil || missingOutsideOK {
+		t.Fatalf("expected outside paths to be rejected: existing=(%v,%v) missing=(%v,%v)", existingOutsideOK, existingOutsideErr, missingOutsideOK, missingOutsideErr)
+	}
+	if existingOutsideErr.Error() != missingOutsideErr.Error() {
+		t.Fatalf("outside path errors must not disclose existence: existing=%q missing=%q", existingOutsideErr.Error(), missingOutsideErr.Error())
+	}
+
+	for _, rejected := range []struct {
+		name       string
+		home       string
+		project    string
+		nameOrPath string
+	}{
+		{"relative traversal", homeDir, projDir, relOutside},
+		{"workspace root outside workflows dir", homeDir, projDir, workspaceRootPath},
+		{"relative path with empty projectDir", homeDir, "", filepath.Join(".xocode", "workflows", "local.yaml")},
+		{"empty home and project dirs", "", "", outsidePath},
+		{"nul byte in path", homeDir, projDir, projWfPath + "\x00.yaml"},
+	} {
+		t.Run(rejected.name, func(t *testing.T) {
+			if _, ok, err := workflow.FindByNameOrAllowedPath(rejected.home, rejected.project, rejected.nameOrPath); err == nil || ok {
+				t.Fatalf("expected %s to be rejected, got ok=%v err=%v", rejected.name, ok, err)
+			}
+		})
+	}
+
+	t.Chdir(projDir)
+	if _, ok, err := workflow.FindByNameOrAllowedPath("", "", filepath.Join(".xocode", "workflows", "local.yaml")); err == nil || ok {
+		t.Fatalf("expected empty projectDir not to fall back to cwd, got ok=%v err=%v", ok, err)
+	}
+}
+
 func TestEndToEndShellAgentAskResumeAndInterpolation(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

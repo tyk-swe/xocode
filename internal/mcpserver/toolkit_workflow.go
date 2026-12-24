@@ -135,7 +135,7 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 		if err != nil || !ok {
 			return nil, fail(ErrCodeOrchestrationError, "project not found for workflow start")
 		}
-		def, found, err := workflow.FindByNameOrPath(b.backend.homeDir(), proj.WorkspaceRoot, input.Workflow)
+		def, found, err := workflow.FindByNameOrAllowedPath(b.backend.homeDir(), proj.WorkspaceRoot, input.Workflow)
 		if err != nil {
 			return nil, fail(ErrCodeInvalidRequest, err.Error())
 		}

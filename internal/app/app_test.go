@@ -2056,7 +2056,9 @@ func TestAgentWorkflowRunsWithTheModesCheckedAtStart(t *testing.T) {
 		check.NoError(t, err, "change defaults")
 	}
 	mode(domain.RuntimeModeApprovalRequired)
-	path := filepath.Join(project.WorkspaceRoot, "check.yaml")
+	wfDir := filepath.Join(project.WorkspaceRoot, config.DefaultDirName, config.WorkflowsDirName)
+	check.NoError(t, os.MkdirAll(wfDir, 0o700), "create workflows dir")
+	path := filepath.Join(wfDir, "check.yaml")
 	check.NoError(t, os.WriteFile(path, []byte("name: check\nsteps:\n  - id: gate\n    type: wait\n    channel: ready\n  - id: verify\n    type: agent\n    provider: mock\n    prompt: check\n"), 0o600), "save workflow")
 	call := func(args string) {
 		raw, err := mcpserver.CallOnce(ctx, tools, "xo_workflow", args)

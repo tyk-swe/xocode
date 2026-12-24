@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -780,7 +781,11 @@ func TestStartingAWorkflowKeepsWhatTheUserDidMeanwhile(t *testing.T) {
 	})
 	_, tools := runningThread(t, h, "Agent")
 	session := agent(t, overHTTP(tools))
-	path := filepath.Join(t.TempDir(), "release.yaml")
+	wfDir := filepath.Join(h.RepoDir, config.DefaultDirName, config.WorkflowsDirName)
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(wfDir, "release.yaml")
 	if err := os.WriteFile(path, []byte(releaseGate), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -3100,7 +3105,11 @@ func TestWorkflowPagesAndSignalRetriesFollowTheIntendedRun(t *testing.T) {
 	h, _ := serveHarness(t, t.TempDir())
 	_, tools := runningThread(t, h, "Coordinator")
 	session := agent(t, overHTTP(tools))
-	path := filepath.Join(t.TempDir(), "gate.yaml")
+	wfDir := filepath.Join(h.RepoDir, config.DefaultDirName, config.WorkflowsDirName)
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(wfDir, "gate.yaml")
 	if err := os.WriteFile(path, []byte("name: gate\nsteps:\n  - id: report\n    type: wait\n    channel: build\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -4262,5 +4271,94 @@ func TestQueueCancelAndReorderEnforceCallerCeiling(t *testing.T) {
 	}
 	if got := queuedPromptIDs(target); !slices.Equal(got, []domain.RunID{autoRunID}) {
 		t.Fatalf("target queue after allowed mutations = %v, want [%s]", got, autoRunID)
+	}
+}
+
+func TestWorkflowStartConfinesPathsToAllowedDirectories(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	h, _ := serveHarness(t, t.TempDir(), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Config = func() config.Config { return config.Config{HomeDir: home} }
+	})
+
+	projWfDir := filepath.Join(h.RepoDir, config.DefaultDirName, config.WorkflowsDirName)
+	homeWfDir := filepath.Join(home, config.WorkflowsDirName)
+	outsideDir := t.TempDir()
+	for _, dir := range []string{projWfDir, homeWfDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const canary = "CANARY_OUTSIDE_WORKFLOW_MARKER"
+	outsideCanaryPath := filepath.Join(outsideDir, "canary.yaml")
+	if err := os.WriteFile(outsideCanaryPath, []byte(fmt.Sprintf("name: canary\nsteps:\n  - id: wait\n    type: wait\n    channel: %s\n", canary)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	relOutsideCanaryPath, err := filepath.Rel(h.RepoDir, outsideCanaryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	projWfPath := filepath.Join(projWfDir, "local.yaml")
+	if err := os.WriteFile(projWfPath, []byte("name: local\nsteps:\n  - id: wait\n    type: wait\n    channel: local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	homeWfPath := filepath.Join(homeWfDir, "global.yaml")
+	if err := os.WriteFile(homeWfPath, []byte("name: global\nsteps:\n  - id: wait\n    type: wait\n    channel: global\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, tools := runningThread(t, h, "Restricted Plan Agent",
+		withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan),
+	)
+	session := agent(t, overHTTP(tools))
+
+	absText, absErr := call(t, session, "xo_workflow", map[string]any{
+		"action":   "start",
+		"workflow": outsideCanaryPath,
+	})
+	if !absErr || !strings.Contains(absText, string(mcpserver.ErrCodeInvalidRequest)) || strings.Contains(absText, canary) {
+		t.Fatalf("absolute outside workflow path was not safely rejected: isErr=%v text=%s", absErr, absText)
+	}
+
+	relText, relErr := call(t, session, "xo_workflow", map[string]any{
+		"action":   "start",
+		"workflow": relOutsideCanaryPath,
+	})
+	if !relErr || !strings.Contains(relText, string(mcpserver.ErrCodeInvalidRequest)) || strings.Contains(relText, canary) {
+		t.Fatalf("relative outside workflow path was not safely rejected: isErr=%v text=%s", relErr, relText)
+	}
+
+	if runtime.GOOS != "windows" {
+		escapeLink := filepath.Join(projWfDir, "escape.yaml")
+		if err := os.Symlink(outsideCanaryPath, escapeLink); err != nil {
+			t.Fatal(err)
+		}
+		linkText, linkErr := call(t, session, "xo_workflow", map[string]any{
+			"action":   "start",
+			"workflow": escapeLink,
+		})
+		if !linkErr || !strings.Contains(linkText, string(mcpserver.ErrCodeInvalidRequest)) || strings.Contains(linkText, canary) {
+			t.Fatalf("symlink escape workflow path was not safely rejected: isErr=%v text=%s", linkErr, linkText)
+		}
+	}
+
+	type started struct {
+		Run domain.WorkflowRun `json:"run"`
+	}
+	localRun := reply[started](t, session, "xo_workflow", map[string]any{
+		"action":   "start",
+		"workflow": filepath.Join(config.DefaultDirName, config.WorkflowsDirName, "local.yaml"),
+	})
+	if localRun.Run.WorkflowName != "local" {
+		t.Fatalf("expected project workflow to start, got %+v", localRun.Run)
+	}
+	homeRun := reply[started](t, session, "xo_workflow", map[string]any{
+		"action":   "start",
+		"workflow": homeWfPath,
+	})
+	if homeRun.Run.WorkflowName != "global" {
+		t.Fatalf("expected home workflow to start, got %+v", homeRun.Run)
 	}
 }
