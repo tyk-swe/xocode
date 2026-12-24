@@ -13,14 +13,18 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode"
@@ -37,6 +41,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit"
@@ -2225,17 +2230,21 @@ steps:
 
 		printedCommand(t, ctx, &queuedErr, queuedDone, string(req1)+" --decision accept")
 
-		updated := orchestrator.CloneProjection(waiting)
-		updated.RuntimeRequests = append(updated.RuntimeRequests, domain.RuntimeRequest{
-			ID:        req2,
+		check.NoError(t, owner.Engine().Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:      provider.EventRuntimeRequestUpdate,
 			ThreadID:  threadID,
 			RunID:     waiting.RuntimeRequests[0].RunID,
-			Kind:      domain.RequestKindCommand,
-			Status:    domain.RuntimeRequestPending,
-			Prompt:    "Run second command?",
-			CreatedAt: time.Now().UTC(),
-		})
-		check.NoError(t, owner.Store().Projections().Upsert(ctx, updated, 999), "Projections.Upsert with second pending request")
+			Timestamp: time.Now().UTC(),
+			RuntimeRequest: &domain.RuntimeRequest{
+				ID:        req2,
+				ThreadID:  threadID,
+				RunID:     waiting.RuntimeRequests[0].RunID,
+				Kind:      domain.RequestKindCommand,
+				Status:    domain.RuntimeRequestPending,
+				Prompt:    "Run second command?",
+				CreatedAt: time.Now().UTC(),
+			},
+		}), "IngestProviderEvent with second pending request")
 
 		printedCommand(t, ctx, &queuedErr, queuedDone, string(req2)+" --decision accept")
 		watchCancel()
@@ -3448,4 +3457,459 @@ func TestJSONWaitReturnsThePendingRequestWithoutStoppingWork(t *testing.T) {
 		t.Fatalf("pending response = %s", stdout.String())
 	}
 	mustRunCLI(t, home, nil, "thread", "answer", string(out.Request.ThreadID), string(out.Request.ID), "--answer", "format=JSON")
+}
+
+type rpcCountingProxy struct {
+	home              string
+	listThreads       atomic.Int64
+	listThreadsInWait atomic.Int64
+	getThread         atomic.Int64
+	events            atomic.Int64
+}
+
+func startRPCCountingProxy(
+	t *testing.T,
+	serverHome string,
+	eventsHandler func(http.ResponseWriter, *http.Request),
+) *rpcCountingProxy {
+	t.Helper()
+	raw, err := os.ReadFile(rpc.RunPath(serverHome, "server.json"))
+	check.NoError(t, err, "read server.json")
+	var ep rpc.Endpoint
+	check.NoError(t, json.Unmarshal(raw, &ep), "unmarshal server.json")
+
+	target, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", ep.Port))
+	check.NoError(t, err, "parse upstream url")
+	reverse := httputil.NewSingleHostReverseProxy(target)
+	reverse.FlushInterval = -1
+	reverse.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if r.Context().Err() != nil {
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	}
+
+	listPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ListThreads)
+	getPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.GetThread)
+	eventsPath := fmt.Sprintf("/v%d/events", rpc.Version)
+
+	p := &rpcCountingProxy{home: t.TempDir()}
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case listPath:
+			p.listThreads.Add(1)
+			if p.events.Load() > 0 {
+				p.listThreadsInWait.Add(1)
+			}
+		case getPath:
+			p.getThread.Add(1)
+		case eventsPath:
+			p.events.Add(1)
+			if eventsHandler != nil {
+				eventsHandler(w, r)
+				return
+			}
+		}
+		reverse.ServeHTTP(w, r)
+	}))
+	t.Cleanup(httpSrv.Close)
+
+	proxyURL, err := url.Parse(httpSrv.URL)
+	check.NoError(t, err, "parse proxy url")
+	proxyPort, err := strconv.Atoi(proxyURL.Port())
+	check.NoError(t, err, "parse proxy port")
+
+	proxyEp := ep
+	proxyEp.Port = proxyPort
+	proxyPath := rpc.RunPath(p.home, "server.json")
+	check.NoError(t, os.MkdirAll(filepath.Dir(proxyPath), 0o700), "mkdir proxy run dir")
+	encoded, err := json.Marshal(proxyEp)
+	check.NoError(t, err, "marshal proxy server.json")
+	check.NoError(t, os.WriteFile(proxyPath, encoded, 0o600), "write proxy server.json")
+	return p
+}
+
+func TestCLIEventDrivenWatcher(t *testing.T) {
+	t.Run("zero steady-state polling RPCs during active wait with progress", func(t *testing.T) {
+		t.Parallel()
+		serverHome := t.TempDir()
+		repoDir := newCLIRepo(t, "steady-progress")
+
+		req1 := domain.NewRuntimeRequestID()
+		mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+			mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					RequestID: req1,
+					Kind:      domain.RequestKindCommand,
+					Prompt:    "Approve long wait?",
+				},
+				TextDeltas: []string{"done"},
+			},
+			mock.TurnScript{TextDeltas: []string{"queued done"}},
+		))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		srv := serveTest(t, serverHome, app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+		owner := srv.App
+		project, _, err := owner.EnsureProject(ctx, repoDir)
+		check.NoError(t, err, "EnsureProject")
+
+		for i := range 2 {
+			_, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+				ProjectID:      project.ID,
+				Title:          fmt.Sprintf("Background thread %d", i),
+				ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			})
+			check.NoError(t, err, "CreateThread background")
+		}
+
+		created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Watched thread",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			RuntimeMode:    domain.RuntimeModeApprovalRequired,
+			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start"},
+		})
+		check.NoError(t, err, "CreateThread watched")
+		threadID := created.Thread.ID
+		_, err = owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+		})
+		check.NoError(t, err, "wait for approval")
+
+		proxy := startRPCCountingProxy(t, serverHome, nil)
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		var out, errOut lockedBuffer
+		done := make(chan error, 1)
+		go func() {
+			done <- executeCLI(watchCtx, proxy.home, nil, &out, &errOut,
+				"thread", "send", string(threadID), "queued follow-up", "--queue", "--wait")
+		}()
+
+		printedCommand(t, ctx, &errOut, done, string(req1)+" --decision accept")
+
+		if got := proxy.events.Load(); got != 1 {
+			t.Fatalf("expected 1 event stream open, got %d", got)
+		}
+		if got := proxy.listThreadsInWait.Load(); got > 1 {
+			t.Fatalf("expected at most 1 initial ListThreads sync during wait, got %d", got)
+		}
+		initialList := proxy.listThreads.Load()
+		initialGet := proxy.getThread.Load()
+
+		time.Sleep(1500 * time.Millisecond)
+
+		if delta := proxy.listThreads.Load() - initialList; delta != 0 {
+			t.Fatalf("expected 0 steady-state ListThreads polls during 1.5s wait, got %d", delta)
+		}
+		if delta := proxy.getThread.Load() - initialGet; delta != 0 {
+			t.Fatalf("expected 0 steady-state GetThread polls during 1.5s wait, got %d", delta)
+		}
+
+		watchCancel()
+		<-done
+	})
+
+	t.Run("zero steady-state polling RPCs during quiet wait and live event delivery", func(t *testing.T) {
+		t.Parallel()
+		serverHome := t.TempDir()
+		repoDir := newCLIRepo(t, "steady-quiet")
+
+		req1 := domain.NewRuntimeRequestID()
+		req2 := domain.NewRuntimeRequestID()
+		mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+			mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					RequestID: req1,
+					Kind:      domain.RequestKindCommand,
+					Prompt:    "First approval?",
+				},
+				TextDeltas: []string{"done"},
+			},
+			mock.TurnScript{TextDeltas: []string{"queued done"}},
+		))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		srv := serveTest(t, serverHome, app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+		owner := srv.App
+		project, _, err := owner.EnsureProject(ctx, repoDir)
+		check.NoError(t, err, "EnsureProject")
+
+		created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Quiet watched thread",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			RuntimeMode:    domain.RuntimeModeApprovalRequired,
+			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start"},
+		})
+		check.NoError(t, err, "CreateThread")
+		threadID := created.Thread.ID
+		waiting, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+		})
+		check.NoError(t, err, "wait for first approval")
+
+		proxy := startRPCCountingProxy(t, serverHome, nil)
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		var out, errOut lockedBuffer
+		done := make(chan error, 1)
+		go func() {
+			done <- executeCLI(watchCtx, proxy.home, nil, &out, &errOut,
+				"thread", "send", string(threadID), "queued follow-up", "--queue", "--wait", "--quiet")
+		}()
+
+		printedCommand(t, ctx, &errOut, done, string(req1)+" --decision accept")
+
+		initialList := proxy.listThreads.Load()
+		initialGet := proxy.getThread.Load()
+		time.Sleep(1500 * time.Millisecond)
+
+		if delta := proxy.listThreads.Load() - initialList; delta != 0 {
+			t.Fatalf("expected 0 steady-state ListThreads polls during quiet wait, got %d", delta)
+		}
+		if delta := proxy.getThread.Load() - initialGet; delta != 0 {
+			t.Fatalf("expected 0 steady-state GetThread polls during quiet wait, got %d", delta)
+		}
+
+		check.NoError(t, owner.Engine().Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:      provider.EventRuntimeRequestUpdate,
+			ThreadID:  threadID,
+			RunID:     waiting.RuntimeRequests[0].RunID,
+			Timestamp: time.Now().UTC(),
+			RuntimeRequest: &domain.RuntimeRequest{
+				ID:        req2,
+				ThreadID:  threadID,
+				RunID:     waiting.RuntimeRequests[0].RunID,
+				Kind:      domain.RequestKindCommand,
+				Status:    domain.RuntimeRequestPending,
+				Prompt:    "Second approval?",
+				CreatedAt: time.Now().UTC(),
+			},
+		}), "IngestProviderEvent")
+
+		printedCommand(t, ctx, &errOut, done, string(req2)+" --decision accept")
+		if delta := proxy.listThreads.Load() - initialList; delta != 0 {
+			t.Fatalf("expected live EventThreadUpdated to announce without ListThreads, got %d", delta)
+		}
+		if delta := proxy.getThread.Load() - initialGet; delta != 0 {
+			t.Fatalf("expected live EventThreadUpdated to announce without GetThread, got %d", delta)
+		}
+
+		watchCancel()
+		<-done
+	})
+
+	t.Run("resync reconciles once without re-announcing and metadata-only update fetches only when unannounced", func(t *testing.T) {
+		t.Parallel()
+		serverHome := t.TempDir()
+		repoDir := newCLIRepo(t, "resync-meta")
+
+		req1 := domain.NewRuntimeRequestID()
+		req2 := domain.NewRuntimeRequestID()
+		req3 := domain.NewRuntimeRequestID()
+		mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+			mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					RequestID: req1,
+					Kind:      domain.RequestKindCommand,
+					Prompt:    "Initial approval?",
+				},
+				TextDeltas: []string{"done"},
+			},
+			mock.TurnScript{TextDeltas: []string{"queued done"}},
+		))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		srv := serveTest(t, serverHome, app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+		owner := srv.App
+		project, _, err := owner.EnsureProject(ctx, repoDir)
+		check.NoError(t, err, "EnsureProject")
+
+		created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Resync thread",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			RuntimeMode:    domain.RuntimeModeApprovalRequired,
+			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start"},
+		})
+		check.NoError(t, err, "CreateThread")
+		threadID := created.Thread.ID
+		waiting, err := owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+		})
+		check.NoError(t, err, "wait for initial approval")
+
+		streamCh := make(chan tui.Event, 8)
+		proxy := startRPCCountingProxy(t, serverHome, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			w.WriteHeader(http.StatusOK)
+			enc := json.NewEncoder(w)
+			flusher, _ := w.(http.Flusher)
+			var seq uint64
+			send := func(ev tui.Event) bool {
+				seq++
+				if enc.Encode(rpc.Frame{Sequence: seq, Event: ev}) != nil {
+					return false
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+				return true
+			}
+			if !send(tui.Event{Type: tui.EventResync}) {
+				return
+			}
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case ev := <-streamCh:
+					if !send(ev) {
+						return
+					}
+				}
+			}
+		})
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		var out, errOut lockedBuffer
+		done := make(chan error, 1)
+		go func() {
+			done <- executeCLI(watchCtx, proxy.home, nil, &out, &errOut,
+				"thread", "send", string(threadID), "queued follow-up", "--queue", "--wait", "--quiet")
+		}()
+
+		printedCommand(t, ctx, &errOut, done, string(req1)+" --decision accept")
+
+		withReq2 := orchestrator.CloneProjection(waiting)
+		withReq2.RuntimeRequests = append(withReq2.RuntimeRequests, domain.RuntimeRequest{
+			ID:        req2,
+			ThreadID:  threadID,
+			RunID:     waiting.RuntimeRequests[0].RunID,
+			Kind:      domain.RequestKindCommand,
+			Status:    domain.RuntimeRequestPending,
+			Prompt:    "Missed approval?",
+			CreatedAt: time.Now().UTC(),
+		})
+		check.NoError(t, owner.Store().Projections().Upsert(ctx, withReq2, 999), "Upsert req2")
+
+		streamCh <- tui.Event{Type: tui.EventResync}
+		printedCommand(t, ctx, &errOut, done, string(req2)+" --decision accept")
+
+		if count := strings.Count(errOut.String(), string(req1)+" --decision accept"); count != 1 {
+			t.Fatalf("expected req1 announced exactly once after EventResync, got %d:\n%s", count, errOut.String())
+		}
+
+		withReq3 := orchestrator.CloneProjection(withReq2)
+		withReq3.RuntimeRequests = append(withReq3.RuntimeRequests, domain.RuntimeRequest{
+			ID:        req3,
+			ThreadID:  threadID,
+			RunID:     waiting.RuntimeRequests[0].RunID,
+			Kind:      domain.RequestKindCommand,
+			Status:    domain.RuntimeRequestPending,
+			Prompt:    "Metadata-only approval?",
+			CreatedAt: time.Now().UTC(),
+		})
+		check.NoError(t, owner.Store().Projections().Upsert(ctx, withReq3, 1000), "Upsert req3")
+
+		shellWithReq3 := domain.BuildThreadShell(withReq3)
+		shellWithReq3.PendingRuntimeRequest = &domain.PendingRuntimeRequestSummary{
+			ID:        req3,
+			Kind:      domain.RequestKindCommand,
+			Prompt:    "Metadata-only approval?",
+			CreatedAt: time.Now().UTC(),
+		}
+		getBeforeMeta := proxy.getThread.Load()
+		streamCh <- tui.Event{Type: tui.EventThreadUpdated, ThreadID: threadID, Shell: &shellWithReq3}
+		printedCommand(t, ctx, &errOut, done, string(req3)+" --decision accept")
+		getAfterFirstMeta := proxy.getThread.Load()
+		if getAfterFirstMeta-getBeforeMeta != 1 {
+			t.Fatalf("expected metadata-only frame for unannounced request to call GetThread once, got %d", getAfterFirstMeta-getBeforeMeta)
+		}
+
+		streamCh <- tui.Event{Type: tui.EventThreadUpdated, ThreadID: threadID, Shell: &shellWithReq3}
+		time.Sleep(150 * time.Millisecond)
+		if delta := proxy.getThread.Load() - getAfterFirstMeta; delta != 0 {
+			t.Fatalf("expected metadata-only frame for already-announced request to skip GetThread, got %d", delta)
+		}
+		if count := strings.Count(errOut.String(), string(req3)+" --decision accept"); count != 1 {
+			t.Fatalf("expected req3 announced once, got %d", count)
+		}
+
+		watchCancel()
+		<-done
+	})
+
+	t.Run("falls back to polling when event stream fails to open", func(t *testing.T) {
+		t.Parallel()
+		serverHome := t.TempDir()
+		repoDir := newCLIRepo(t, "fallback-poll")
+
+		req1 := domain.NewRuntimeRequestID()
+		mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithScripts(
+			mock.TurnScript{
+				Approval: &mock.ApprovalScript{
+					RequestID: req1,
+					Kind:      domain.RequestKindCommand,
+					Prompt:    "Fallback approval?",
+				},
+				TextDeltas: []string{"done"},
+			},
+			mock.TurnScript{TextDeltas: []string{"queued done"}},
+		))
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		srv := serveTest(t, serverHome, app.WithExtraAdapters(mockAdapter), app.WithDisableCheckpoints(true))
+		owner := srv.App
+		project, _, err := owner.EnsureProject(ctx, repoDir)
+		check.NoError(t, err, "EnsureProject")
+
+		created, err := owner.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "Fallback thread",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			RuntimeMode:    domain.RuntimeModeApprovalRequired,
+			InitialMessage: &domain.InitialMessageInput{MessageID: domain.NewMessageID(), Text: "start"},
+		})
+		check.NoError(t, err, "CreateThread")
+		threadID := created.Thread.ID
+		_, err = owner.Engine().Threads.WaitForCondition(ctx, threadID, func(p domain.ThreadProjection) bool {
+			return len(p.RuntimeRequests) == 1 && p.RuntimeRequests[0].Status == domain.RuntimeRequestPending
+		})
+		check.NoError(t, err, "wait for approval")
+
+		proxy := startRPCCountingProxy(t, serverHome, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "events unavailable", http.StatusServiceUnavailable)
+		})
+
+		watchCtx, watchCancel := context.WithCancel(ctx)
+		defer watchCancel()
+		var out, errOut lockedBuffer
+		done := make(chan error, 1)
+		go func() {
+			done <- executeCLI(watchCtx, proxy.home, nil, &out, &errOut,
+				"thread", "send", string(threadID), "queued follow-up", "--queue", "--wait", "--quiet")
+		}()
+
+		printedCommand(t, ctx, &errOut, done, string(req1)+" --decision accept")
+		if proxy.listThreads.Load() == 0 {
+			t.Fatal("expected fallback polling to call ListThreads when /v4/events fails")
+		}
+
+		watchCancel()
+		<-done
+	})
 }

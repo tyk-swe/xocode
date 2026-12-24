@@ -157,6 +157,11 @@ func (c *Client) openEventStream(ctx context.Context, path string) (io.ReadClose
 
 type Event = tui.Event
 
+const (
+	EventThreadUpdated = tui.EventThreadUpdated
+	EventResync        = tui.EventResync
+)
+
 var _ tui.Backend = (*UI)(nil)
 
 type UI struct {
