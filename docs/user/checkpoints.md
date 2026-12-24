@@ -40,12 +40,12 @@ Messages sent before the worktree exists wait for it. A thread started without a
 
 ## Coordinated rollbacks
 
-Roll back a thread to an earlier checkpoint from the CLI with `xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal>`, or from the TUI with `Ctrl+X` `U` or `/undo`. Use `--no-files` to rewind only the conversation in a local checkout. Restoring files normally requires an isolated worktree.
+Roll back a thread to an earlier checkpoint from the CLI with `xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal>`, or from the TUI with `Ctrl+X` `U` or `/undo`. Use `--no-files` to rewind only the conversation in a local checkout. To restore files in a local checkout, choose `Revert files too` and confirm the warning, or pass `--force` in the CLI. This can overwrite uncommitted changes.
 
 - **Provider check first**: xocode verifies that the active provider can roll back its conversation before touching workspace files. ACP agents cannot roll back conversations, so rollback is refused for them (checkpoints and diffs are still captured).
-- **Workspace isolation**: Restoring files covers the whole Git worktree, so it is refused while another thread uses any directory in it, including a sibling project. Threads in their own Git worktree or in a nested repository do not count, and neither do threads whose folders are outside that worktree.
+- **Workspace isolation**: Restoring files covers the whole Git worktree, so by default it is refused while another thread uses any directory in it, including a sibling project. Threads in their own Git worktree or in a nested repository do not count, and neither do threads whose folders are outside that worktree.
 - **Cross-provider rollback**: A rollback to a point that the current provider conversation does not cover, such as one before a provider switch, starts a new conversation from the remaining history. Conversations on other providers that still hold the undone turns are not resumed.
 - **Interrupted rollback recovery**: A rollback that xocode stops while it restores files finishes on the next start. A rollback that cannot finish keeps every checkpoint and starts a new provider conversation from the full history, since the provider may already have rewound the old one.
 - **Delegated tasks and native subagents**: Rollback waits until delegated tasks and native subagents have finished.
 
-In the TUI, a successful revert restores the first removed prompt and its attached files to the composer and moves the old draft into the stash. If a saved attachment is missing, the revert stops before changing the conversation or workspace.
+In the TUI, a successful revert restores the first removed prompt and its attached files to the composer and moves the old draft into the stash. The confirmation lists any missing attachments. The revert skips those files.

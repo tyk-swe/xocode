@@ -151,7 +151,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 
 				receipt, err := a.RollbackCheckpoint(ctx, tid, targetCP.ScopeID, targetCP.ID, !noFilesFlag, forceFlag)
 				if err != nil {
-					return err
+					return formatRollbackError(err)
 				}
 
 				st.writeStatus(cmd, quietFlag, "Waiting for rollback of thread %s to checkpoint #%d...", tid, targetCP.OrdinalWithinScope)
@@ -161,7 +161,11 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 					return errors.Join(drainErr, err)
 				}
 				if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == receipt.CommandID {
-					return errors.Join(drainErr, fmt.Errorf("rollback failed: %s", finalProj.Thread.RollbackFailure.Message))
+					msg := finalProj.Thread.RollbackFailure.Message
+					if strings.Contains(msg, checkpoint.ErrSharedWorkspace.Error()) {
+						return errors.Join(drainErr, fmt.Errorf("rollback failed: %s (hint: pass --no-files to rewind only the conversation, or start threads with --worktree)", msg))
+					}
+					return errors.Join(drainErr, fmt.Errorf("rollback failed: %s", msg))
 				}
 				if drainErr != nil {
 					return drainErr
@@ -183,6 +187,13 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&noFilesFlag, "no-files", false, "Rewind conversation only without modifying workspace files")
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
+}
+
+func formatRollbackError(err error) error {
+	if err == nil || !errors.Is(err, checkpoint.ErrSharedWorkspace) {
+		return err
+	}
+	return fmt.Errorf("%w (hint: pass --no-files to rewind only the conversation, or start threads with --worktree)", err)
 }
 
 func resolveCheckpoint(checkpoints []domain.Checkpoint, idOrOrdinal string) (domain.Checkpoint, error) {

@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -55,6 +55,7 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 		message.Text = promptOfRun(m.activeProj, discarded[0].ID)
 	}
 	draft := composer.FromMessage(message.Text, message.Attachments)
+	_, missing := draft.WithoutUnreadableFiles()
 	apply := func(restoreFiles, force bool) intent {
 		return func(m Model) (Model, tea.Cmd) {
 			return m.rollbackTo(RollbackCheckpointInput{
@@ -64,6 +65,21 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 				RestoreFiles: restoreFiles,
 				Force:        force,
 			}, draft)
+		}
+	}
+	confirmLocal := func() intent {
+		return func(m Model) (Model, tea.Cmd) {
+			return m.openList("Local checkout warning", dialog.Medium, listSource{
+				note: func(Model) string {
+					return "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout."
+				},
+				items: func(Model) []dialog.Item[intent] {
+					return []dialog.Item[intent]{
+						{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)},
+						{Key: "force", Title: "Revert local files", Hint: "local checkout", Intent: apply(true, true)},
+					}
+				},
+			})
 		}
 	}
 	confirmShared := func() intent {
@@ -84,8 +100,8 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 	return m.openList(title, dialog.Medium, listSource{
 		note: func(m Model) string {
 			note := rollbackNote(target, len(discarded), draft.Value())
-			if m.activeProj != nil && !m.activeProj.Thread.IsIsolatedWorktree() && !m.hasSharedWorkspaceConflict() {
-				return note + "\nRestoring files requires an isolated worktree."
+			if len(missing) > 0 {
+				return note + "\n" + missingAttachmentsNote(missing)
 			}
 			return note
 		},
@@ -101,7 +117,7 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 			case m.hasSharedWorkspaceConflict():
 				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Hint: "shared checkout", Intent: confirmShared()}
 			default:
-				return []dialog.Item[intent]{{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)}}
+				files = dialog.Item[intent]{Key: "files", Title: "Revert files too", Hint: "local checkout", Intent: confirmLocal()}
 			}
 			return []dialog.Item[intent]{
 				{Key: "keep", Title: "Revert and keep changes", Intent: apply(false, false)},
@@ -116,16 +132,14 @@ func (m Model) hasSharedWorkspaceConflict() bool {
 		return false
 	}
 	projectID := m.activeProj.Thread.ProjectID
-	for _, list := range [][]domain.ThreadShell{m.threads, m.archivedThreads} {
-		for _, thread := range list {
-			if thread.ID == m.activeThreadID || thread.ProjectID != projectID || thread.DeletedAt != nil || thread.IsIsolatedWorktree() {
-				continue
-			}
-			if thread.Lineage.IsDelegatedTask() && thread.ActiveRunID == nil && !isWorkingThread(thread) && thread.PendingRuntimeRequest == nil {
-				continue
-			}
-			return true
+	for _, thread := range m.threads {
+		if thread.ID == m.activeThreadID || thread.ProjectID != projectID || thread.DeletedAt != nil || thread.ArchivedAt != nil || thread.IsIsolatedWorktree() {
+			continue
 		}
+		if thread.Lineage.IsDelegatedTask() && thread.ActiveRunID == nil && !isWorkingThread(thread) && thread.PendingRuntimeRequest == nil {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -207,25 +221,55 @@ func (m Model) checkpointItems() []dialog.Item[intent] {
 	return items
 }
 
+type rollbackOutcome struct {
+	draft   composer.Draft
+	skipped []string
+}
+
 func (m Model) rollbackTo(input RollbackCheckpointInput, draft composer.Draft) (Model, tea.Cmd) {
-	return operation(m.closeDiff(), "Reverting turn", func(ctx context.Context, b Backend) (struct{}, error) {
-		for _, path := range draft.Files() {
-			f, err := os.Open(path)
-			if err != nil {
-				return struct{}{}, fmt.Errorf("Cannot restore attachment: %w", err)
-			}
-			_ = f.Close()
+	return operation(m.closeDiff(), "Reverting turn", func(ctx context.Context, b Backend) (rollbackOutcome, error) {
+		if err := b.RollbackCheckpoint(ctx, input); err != nil {
+			return rollbackOutcome{}, err
 		}
-		return struct{}{}, b.RollbackCheckpoint(ctx, input)
-	}, func(m Model, _ struct{}) (Model, tea.Cmd) {
-		if !draft.Empty() && m.activeThreadID == input.ThreadID {
+		filtered, skipped := draft.WithoutUnreadableFiles()
+		return rollbackOutcome{draft: filtered, skipped: skipped}, nil
+	}, func(m Model, outcome rollbackOutcome) (Model, tea.Cmd) {
+		if !outcome.draft.Empty() && m.activeThreadID == input.ThreadID {
 			m.editingQueuedRunID = ""
-			m = m.withComposer(m.composer.StashDraft().Restore(draft))
+			m = m.withComposer(m.composer.StashDraft().Restore(outcome.draft))
 		}
-		return m, m.loadSnapshotCmd()
-	}, func(m Model, _ struct{}, err error) (Model, tea.Cmd) {
+		cmds := []tea.Cmd{m.loadSnapshotCmd()}
+		if len(outcome.skipped) > 0 && m.activeThreadID == input.ThreadID {
+			cmds = append(cmds, m.setToast(toastWarn, skippedAttachmentsToast(outcome.skipped)))
+		}
+		return m, tea.Batch(cmds...)
+	}, func(m Model, _ rollbackOutcome, err error) (Model, tea.Cmd) {
 		return m.details("Revert failed", err.Error()), nil
 	})
+}
+
+func attachmentBasenames(paths []string) string {
+	names := make([]string, len(paths))
+	for i, path := range paths {
+		names[i] = filepath.Base(path)
+	}
+	return strings.Join(names, ", ")
+}
+
+func missingAttachmentsNote(paths []string) string {
+	noun := "Missing attachment"
+	if len(paths) != 1 {
+		noun = "Missing attachments"
+	}
+	return fmt.Sprintf("%s will be omitted from the restored draft: %s", noun, attachmentBasenames(paths))
+}
+
+func skippedAttachmentsToast(paths []string) string {
+	noun := "Skipped missing attachment"
+	if len(paths) != 1 {
+		noun = "Skipped missing attachments"
+	}
+	return fmt.Sprintf("%s: %s", noun, attachmentBasenames(paths))
 }
 
 func rollbackNote(target domain.Checkpoint, turns int, prompt string) string {

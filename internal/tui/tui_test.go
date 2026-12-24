@@ -4747,10 +4747,17 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	defer m.Close()
 
 	m = leader(t, m, 'u')
-	assertScreen(t, m, []string{"Revert Turn 1?", "isolated worktree", "Revert and keep changes"}, []string{"shared checkout", "Revert files too"})
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert and keep changes", "Revert files too", "local checkout"}, []string{"shared checkout", "isolated worktree"})
+	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].RestoreFiles || fb.rollbackInputs[0].Force {
-		t.Fatalf("local rewind must leave files alone, got %+v", fb.rollbackInputs)
+	assertScreen(t, m, []string{"Local checkout warning", "main working tree", "Revert local files"}, []string{"Shared workspace warning", "--no-files", "--worktree"})
+	if len(fb.rollbackInputs) != 0 {
+		t.Fatalf("local checkout file revert must require confirmation, got %+v", fb.rollbackInputs)
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.rollbackInputs) != 1 || !fb.rollbackInputs[0].RestoreFiles || !fb.rollbackInputs[0].Force {
+		t.Fatalf("confirmed local checkout file revert must pass RestoreFiles=true Force=true, got %+v", fb.rollbackInputs)
 	}
 
 	m = m.withComposer(m.composer.Reset())
@@ -4789,7 +4796,10 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	defer mArch.Close()
 
 	mArch = leader(t, mArch, 'u')
-	assertScreen(t, mArch, []string{"Revert Turn 1?", "Revert files too", "shared checkout"}, []string{"local checkout"})
+	assertScreen(t, mArch, []string{"Revert Turn 1?", "Revert files too", "local checkout"}, []string{"shared checkout"})
+	mArch = sendKey(t, mArch, press(tea.KeyDown))
+	mArch = sendKey(t, mArch, press(tea.KeyEnter))
+	assertScreen(t, mArch, []string{"Local checkout warning", "Revert local files"}, []string{"Shared workspace warning"})
 }
 
 func TestKeyboardHalfPageAndLineScrollRespectsComposerInput(t *testing.T) {
@@ -5528,31 +5538,49 @@ func TestRollbackRestoresStoredAttachmentsOnlyOnSuccess(t *testing.T) {
 	fb := newFakeBackend()
 	p := fb.threads["thr_1"]
 	p.Runs[0].UserMessageID = "original"
-	path := filepath.Join(t.TempDir(), "saved.txt")
-	p.Messages = []domain.ConversationMessage{{ID: "original", Role: domain.MessageRoleUser, Text: p.TurnItems[0].Text, Attachments: []domain.ChatAttachment{{Name: "saved.txt", Path: path, ID: "a"}}}}
+	dir := t.TempDir()
+	savedPath := filepath.Join(dir, "saved.txt")
+	missingPath := filepath.Join(dir, "missing.txt")
+	if err := os.WriteFile(savedPath, []byte("saved"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.Messages = []domain.ConversationMessage{{
+		ID:   "original",
+		Role: domain.MessageRoleUser,
+		Text: p.TurnItems[0].Text,
+		Attachments: []domain.ChatAttachment{
+			{Name: "missing.txt", Path: missingPath, ID: "m"},
+			{Name: "saved.txt", Path: savedPath, ID: "a"},
+		},
+	}}
 	m := bootModel(t, fb, 140, 35)
 	defer m.Close()
 	m = typeText(t, m, "my draft")
-	rewind := func() { m = sendKey(t, leader(t, m, 'u'), press(tea.KeyEnter)) }
-	rewind()
-	if len(fb.rollbackInputs) != 0 || m.composer.Value() != "my draft" {
-		t.Fatal("missing attachment should prevent rewind and preserve the draft")
-	}
-	m = sendKey(t, m, press(tea.KeyEscape))
-	if err := os.WriteFile(path, []byte("saved"), 0600); err != nil {
-		t.Fatal(err)
-	}
+
 	fb.rollbackErr = errors.New("failed to restore")
-	rewind()
+	m = leader(t, m, 'u')
+	assertScreen(t, m, []string{"Missing attachment will be omitted", "missing.txt"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.rollbackInputs) != 1 || m.composer.Value() != "my draft" {
-		t.Fatal("failed rewind replaced the draft")
+		t.Fatal("failed rewind must not replace the draft")
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
+
 	fb.rollbackErr = nil
-	rewind()
+	m = leader(t, m, 'u')
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{path}) {
-		t.Fatalf("resent prompt lost attachment: %+v", fb.sentMessages)
+	if len(fb.rollbackInputs) != 2 {
+		t.Fatalf("expected rollback to proceed despite missing attachment, got %+v", fb.rollbackInputs)
+	}
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "missing.txt") {
+		t.Fatalf("expected warning toast naming missing.txt, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	if !strings.Contains(m.composer.Value(), p.TurnItems[0].Text) || strings.Contains(m.composer.Value(), "missing.txt") {
+		t.Fatalf("expected prompt text preserved and missing attachment dropped, got %q", m.composer.Value())
+	}
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{savedPath}) {
+		t.Fatalf("resent prompt should include only readable attachment: %+v", fb.sentMessages)
 	}
 }
 

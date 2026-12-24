@@ -1551,6 +1551,25 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 	}
 }
 
+func TestCheckpointRollbackPrintsCLIFlagHintsOnMainCheckout(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "main-rollback")
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))}
+
+	started := mustRunCLI(t, homeDir, adapters, "thread", "start", "first", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree=false")
+	threadID := strings.Fields(started)[1]
+	mustRunCLI(t, homeDir, adapters, "thread", "send", threadID, "second")
+
+	_, _, err := runCLI(t, homeDir, adapters, "checkpoint", "rollback", threadID, "0")
+	if err == nil {
+		t.Fatal("expected rollback on main checkout without --force or --no-files to fail")
+	}
+	if !strings.Contains(err.Error(), "--no-files") || !strings.Contains(err.Error(), "--worktree") {
+		t.Fatalf("expected CLI rollback error to include --no-files and --worktree hints, got %v", err)
+	}
+}
+
 func TestThreadRetryRecoversAFailedWorktreeSetup(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()

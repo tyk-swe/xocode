@@ -228,6 +228,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 			switch {
 			case errors.Is(err, checkpoint.ErrCheckpointNotFound):
 				result.Code = "checkpoint_missing"
+			case errors.Is(err, checkpoint.ErrSharedWorkspace):
+				result.Code = "shared_workspace"
 			case errors.Is(err, config.ErrConfigConflict):
 				result.Code = "config_conflict"
 			case errors.Is(err, os.ErrExist):

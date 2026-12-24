@@ -18,7 +18,7 @@ A full-screen diff viewer covers one turn, all turns, uncommitted changes, branc
 
 Codex can ask a question while it keeps working. Answer to steer that turn or send a follow-up if the turn has finished. Dismissing the question sends nothing.
 
-In the TUI, a successful revert restores the first removed prompt and its attached files to the composer. The old draft goes into the stash. If a saved attachment is missing, the revert stops before changing the conversation or workspace.
+In the TUI, a successful revert restores the first removed prompt and its attached files to the composer. The old draft goes into the stash. The confirmation lists any missing attachments. The revert skips those files.
 
 ## Attachments
 

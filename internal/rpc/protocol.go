@@ -107,6 +107,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 		switch out.Code {
 		case "checkpoint_missing":
 			return out.Value, fmt.Errorf("%w (%s)", checkpoint.ErrCheckpointNotFound, out.Error)
+		case "shared_workspace":
+			msg := strings.TrimPrefix(out.Error, checkpoint.ErrSharedWorkspace.Error()+": ")
+			if msg == checkpoint.ErrSharedWorkspace.Error() {
+				return out.Value, checkpoint.ErrSharedWorkspace
+			}
+			return out.Value, fmt.Errorf("%w: %s", checkpoint.ErrSharedWorkspace, msg)
 		case "config_conflict":
 			return out.Value, fmt.Errorf("%w (%s)", config.ErrConfigConflict, out.Error)
 		case "already_exists":
