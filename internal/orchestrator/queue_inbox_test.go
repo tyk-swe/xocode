@@ -1882,6 +1882,103 @@ func TestConversationSearchPagesVisibleMessagesAndHonorsArchive(t *testing.T) {
 	}
 }
 
+func TestThreadSearchShortQueriesUnicodeSpecialCharsHiddenRunsAndDelete(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+
+	t1 := env.createThread("Alpha", false).Thread
+	t2 := env.createThread("Beta", false).Thread
+	tDel := env.createThread("Gamma", false).Thread
+
+	now := time.Now().UTC()
+	rbRun := domain.NewRunID()
+	unstartedCancelRun := domain.NewRunID()
+	startedAt := now.Add(-time.Second)
+	startedCancelRun := domain.NewRunID()
+
+	p1, found, err := env.engine.store.Projections().Get(ctx, t1.ID)
+	check.NoError(t, err, "get t1")
+	if !found {
+		t.Fatal("t1 not found")
+	}
+	p1.UpdatedAt = now.Add(2 * time.Second)
+	p1.Runs = []domain.Run{
+		{ID: rbRun, ThreadID: t1.ID, Status: domain.RunStatusRolledBack, RequestedAt: now},
+		{ID: unstartedCancelRun, ThreadID: t1.ID, Status: domain.RunStatusCancelled, RequestedAt: now},
+		{ID: startedCancelRun, ThreadID: t1.ID, Status: domain.RunStatusCancelled, RequestedAt: now, StartedAt: &startedAt},
+	}
+	p1.Messages = []domain.ConversationMessage{
+		{ID: "m1_old", ThreadID: t1.ID, Role: domain.MessageRoleUser, Text: `First CAFÉ with "quoted" and a*b-c NOT z`, CreatedAt: now},
+		{ID: "m1_rb", ThreadID: t1.ID, RunID: &rbRun, Role: domain.MessageRoleAssistant, Text: "Hidden rollback token xyz", CreatedAt: now.Add(time.Millisecond)},
+		{ID: "m1_ucan", ThreadID: t1.ID, RunID: &unstartedCancelRun, Role: domain.MessageRoleUser, Text: "Hidden unstarted cancel token xyz", CreatedAt: now.Add(2 * time.Millisecond)},
+		{ID: "m1_new", ThreadID: t1.ID, RunID: &startedCancelRun, Role: domain.MessageRoleAssistant, Text: "Newest CAFÉ match 界", CreatedAt: now.Add(3 * time.Millisecond)},
+	}
+	check.NoError(t, env.engine.store.Projections().Upsert(ctx, p1, 10), "upsert t1")
+
+	p2, found, err := env.engine.store.Projections().Get(ctx, t2.ID)
+	check.NoError(t, err, "get t2")
+	if !found {
+		t.Fatal("t2 not found")
+	}
+	p2.UpdatedAt = now.Add(time.Second)
+	p2.Messages = []domain.ConversationMessage{
+		{ID: "m2_1", ThreadID: t2.ID, Role: domain.MessageRoleUser, Text: "Second café match", CreatedAt: now},
+	}
+	check.NoError(t, env.engine.store.Projections().Upsert(ctx, p2, 11), "upsert t2")
+
+	pDel, found, err := env.engine.store.Projections().Get(ctx, tDel.ID)
+	check.NoError(t, err, "get tDel")
+	if !found {
+		t.Fatal("tDel not found")
+	}
+	pDel.UpdatedAt = now.Add(3 * time.Second)
+	pDel.Messages = []domain.ConversationMessage{
+		{ID: "m_del", ThreadID: tDel.ID, Role: domain.MessageRoleUser, Text: "Deleted café match", CreatedAt: now},
+	}
+	check.NoError(t, env.engine.store.Projections().Upsert(ctx, pDel, 12), "upsert tDel")
+	env.dispatch(ctx, domain.ThreadDeleteCommand{BaseCommand: domain.NewBaseCommand(tDel.ID, domain.CmdThreadDelete)})
+
+	page1, err := env.engine.Threads.Search(ctx, SearchInput{Query: "café", ProjectID: env.project.ID, Limit: 1})
+	check.NoError(t, err, "search café page1")
+	if len(page1.Matches) != 1 || page1.Matches[0].ThreadID != t1.ID || page1.Matches[0].MessageID != "m1_new" || page1.Next != 1 {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	if !strings.Contains(page1.Matches[0].Snippet, "CAFÉ") {
+		t.Fatalf("expected original casing in snippet, got %q", page1.Matches[0].Snippet)
+	}
+	page2, err := env.engine.Threads.Search(ctx, SearchInput{Query: "café", ProjectID: env.project.ID, Limit: 1, Offset: page1.Next})
+	check.NoError(t, err, "search café page2")
+	if len(page2.Matches) != 1 || page2.Matches[0].ThreadID != t2.ID || page2.Matches[0].MessageID != "m2_1" || page2.Next != 0 {
+		t.Fatalf("page2 = %+v", page2)
+	}
+
+	short1, err := env.engine.Threads.Search(ctx, SearchInput{Query: "界", ProjectID: env.project.ID, Limit: 10})
+	check.NoError(t, err, "search 1-char")
+	if len(short1.Matches) != 1 || short1.Matches[0].MessageID != "m1_new" {
+		t.Fatalf("1-char search = %+v", short1)
+	}
+	short2, err := env.engine.Threads.Search(ctx, SearchInput{Query: "FÉ", ThreadID: t1.ID, Limit: 10})
+	check.NoError(t, err, "search 2-char")
+	if len(short2.Matches) != 2 || short2.Matches[0].MessageID != "m1_new" || short2.Matches[1].MessageID != "m1_old" {
+		t.Fatalf("2-char search = %+v", short2)
+	}
+
+	for _, q := range []string{`with "quoted"`, `a*b-c NOT z`} {
+		got, err := env.engine.Threads.Search(ctx, SearchInput{Query: q, ThreadID: t1.ID, Limit: 10})
+		check.NoError(t, err, "search special "+q)
+		if len(got.Matches) != 1 || got.Matches[0].MessageID != "m1_old" {
+			t.Fatalf("special query %q = %+v", q, got)
+		}
+	}
+
+	hiddenRes, err := env.engine.Threads.Search(ctx, SearchInput{Query: "token xyz", ProjectID: env.project.ID, Limit: 10})
+	check.NoError(t, err, "search hidden")
+	if len(hiddenRes.Matches) != 0 {
+		t.Fatalf("hidden run messages appeared: %+v", hiddenRes)
+	}
+}
+
 func BenchmarkSearchLongHistory(b *testing.B) {
 	ctx := b.Context()
 	st, err := store.Open(ctx, filepath.Join(b.TempDir(), "search.db"))

@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 var ErrSchemaOutdated = errors.New("database schema is outdated")
@@ -13,6 +17,7 @@ type migration struct {
 	version int
 	name    string
 	sql     string
+	run     func(context.Context, *sql.Tx) error
 }
 
 var migrations = []migration{
@@ -296,6 +301,98 @@ CREATE INDEX idx_thread_search_thread ON thread_search_docs (thread_id);
 		sql: `DROP TABLE relay_requests;
  DROP TABLE home_owner;`,
 	},
+	{
+		version: 10,
+		name:    "thread_search_fts5_trigram",
+		run:     migrateThreadSearchFTS5Trigram,
+	},
+}
+
+func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect thread_search_docs columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(thread_search_docs)",
+	)
+	if err != nil {
+		return err
+	}
+	hasCol := make(map[string]bool, len(cols))
+	for _, col := range cols {
+		hasCol[col] = true
+	}
+	if !hasCol["msg_ordinal"] {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_search_docs ADD COLUMN msg_ordinal INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add msg_ordinal column: %w", err)
+		}
+	}
+	if !hasCol["text_lower"] {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_search_docs ADD COLUMN text_lower TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add text_lower column: %w", err)
+		}
+	}
+
+	const ddl = `
+CREATE INDEX IF NOT EXISTS idx_thread_search_thread_ordinal ON thread_search_docs (thread_id, msg_ordinal DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS thread_search_fts USING fts5(
+	text_lower,
+	content='thread_search_docs',
+	content_rowid='rowid',
+	tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS thread_search_docs_ai AFTER INSERT ON thread_search_docs BEGIN
+	INSERT INTO thread_search_fts(rowid, text_lower) VALUES (new.rowid, new.text_lower);
+END;
+
+CREATE TRIGGER IF NOT EXISTS thread_search_docs_ad AFTER DELETE ON thread_search_docs BEGIN
+	INSERT INTO thread_search_fts(thread_search_fts, rowid, text_lower) VALUES ('delete', old.rowid, old.text_lower);
+END;
+
+CREATE TRIGGER IF NOT EXISTS thread_search_docs_au AFTER UPDATE OF text_lower ON thread_search_docs BEGIN
+	INSERT INTO thread_search_fts(thread_search_fts, rowid, text_lower) VALUES ('delete', old.rowid, old.text_lower);
+	INSERT INTO thread_search_fts(rowid, text_lower) VALUES (new.rowid, new.text_lower);
+END;
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create thread_search_fts objects: %w", err)
+	}
+	return backfillThreadSearchDocs(ctx, tx)
+}
+
+func backfillThreadSearchDocs(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_search_docs"); err != nil {
+		return fmt.Errorf("clear thread_search_docs: %w", err)
+	}
+	raws, err := queryRows(
+		ctx, tx, "list projections for search backfill",
+		func(r rowScanner) (string, error) {
+			var raw string
+			return raw, r.Scan(&raw)
+		},
+		"SELECT projection_json FROM thread_projections WHERE deleted_at IS NULL",
+	)
+	if err != nil {
+		return err
+	}
+	for _, raw := range raws {
+		var proj domain.ThreadProjection
+		if err := json.Unmarshal([]byte(raw), &proj); err != nil {
+			return fmt.Errorf("decode projection for search backfill: %w", err)
+		}
+		if err := syncThreadSearchDocs(ctx, tx, proj); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) migrate(ctx context.Context) error {
@@ -318,8 +415,15 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			return err
 		}
 		for _, m := range pending {
-			if _, err := tx.tx.ExecContext(ctx, m.sql); err != nil {
-				return fmt.Errorf("store: apply migration %d (%s): %w", m.version, m.name, err)
+			if m.sql != "" {
+				if _, err := tx.tx.ExecContext(ctx, m.sql); err != nil {
+					return fmt.Errorf("store: apply migration %d (%s): %w", m.version, m.name, err)
+				}
+			}
+			if m.run != nil {
+				if err := m.run(ctx, tx.tx); err != nil {
+					return fmt.Errorf("store: run migration %d (%s): %w", m.version, m.name, err)
+				}
 			}
 			if _, err := tx.tx.ExecContext(
 				ctx,
