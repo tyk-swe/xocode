@@ -179,8 +179,16 @@ func (m Model) drawThread(buf *lipgloss.Canvas) {
 }
 
 func (m Model) render() string {
-	w, h := m.width, m.height
-	buf := lipgloss.NewCanvas(w, h)
+	w, h := max(m.width, 0), max(m.height, 0)
+	buf := m.canvas
+	if buf == nil {
+		buf = lipgloss.NewCanvas(w, h)
+	} else {
+		if buf.Width() != w || buf.Height() != h {
+			buf.Resize(w, h)
+		}
+		buf.Clear()
+	}
 	if m.diff != nil {
 		m.drawDiff(buf)
 	} else {

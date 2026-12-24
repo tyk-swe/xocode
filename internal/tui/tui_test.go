@@ -5560,3 +5560,79 @@ func TestSwitchingThreadsKeepsDraftsAndQuestionAnswersSeparate(t *testing.T) {
 		t.Fatalf("second draft = %q", m.composer.Value())
 	}
 }
+
+func TestReusedCanvasMatchesFreshCanvasAcrossTransitions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	assertMatchesFresh := func(step string, cur Model) {
+		t.Helper()
+		got := cur.View().Content
+		fresh := cur
+		fresh.canvas = nil
+		want := fresh.View().Content
+		if got != want {
+			t.Fatalf("%s: reused canvas output differed from fresh canvas\n--- got ---\n%q\n--- want ---\n%q", step, got, want)
+		}
+	}
+
+	assertMatchesFresh("initial-thread", m)
+
+	m = leader(t, m, 'u')
+	if len(m.dialogs) == 0 {
+		t.Fatal("expected rollback dialog to open")
+	}
+	assertMatchesFresh("dialog-open", m)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(m.dialogs) != 0 {
+		t.Fatal("expected dialog to close")
+	}
+	assertMatchesFresh("dialog-closed", m)
+
+	m.setToast(toastInfo, "Transient toast notice")
+	assertMatchesFresh("toast-shown", m)
+	next, _ := m.Update(toastDismissMsg{id: m.toastID})
+	m = next.(Model)
+	if m.toastText != "" {
+		t.Fatalf("expected toast cleared, got %q", m.toastText)
+	}
+	assertMatchesFresh("toast-cleared", m)
+
+	m = typeText(t, m, "/diff")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.diff == nil {
+		t.Fatal("expected diff view to open")
+	}
+	assertMatchesFresh("diff-open", m)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.diff != nil {
+		t.Fatal("expected diff view to close")
+	}
+	assertMatchesFresh("diff-closed", m)
+
+	for _, sz := range [][2]int{{160, 48}, {80, 24}, {120, 36}} {
+		resized, _ := m.Update(tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		m = resized.(Model)
+		assertMatchesFresh(fmt.Sprintf("resize-%dx%d", sz[0], sz[1]), m)
+	}
+
+	nilCanvas := Model{
+		palette:  m.palette,
+		composer: m.composer,
+		width:    80,
+		height:   24,
+	}
+	nilCanvas.recalculateLayout()
+	if nilCanvas.View().Content == "" {
+		t.Fatal("expected nil-canvas model to render")
+	}
+
+	degenerate := m
+	degenerate.width, degenerate.height = 0, 0
+	assertMatchesFresh("degenerate-zero", degenerate)
+
+	degenerate.width, degenerate.height = -5, -3
+	assertMatchesFresh("degenerate-negative", degenerate)
+}
