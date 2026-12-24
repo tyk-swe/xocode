@@ -157,3 +157,23 @@ func permissionNotice(change *threadChange, run domain.Run, outcome permissionOu
 		UpdatedAt:   change.now,
 	}
 }
+
+func looseningNotice(change *threadChange, run domain.Run) domain.TurnItem {
+	target := "The running turn keeps stricter permissions"
+	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
+		target = "The background subagents keep stricter permissions"
+	}
+	return domain.TurnItem{
+		ID:          domain.TurnItemID(change.id("itm")),
+		Type:        domain.TurnItemSystemNotice,
+		ThreadID:    change.proj.Thread.ID,
+		RunID:       &run.ID,
+		NodeID:      run.RootNodeID,
+		Status:      domain.TurnItemStatusCompleted,
+		Text:        "Looser permissions apply from the next turn. " + target,
+		NoticeLevel: "info",
+		CreatedBy:   domain.ActorSystem,
+		CompletedAt: &change.now,
+		UpdatedAt:   change.now,
+	}
+}

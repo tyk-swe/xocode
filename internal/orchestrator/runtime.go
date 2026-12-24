@@ -231,6 +231,15 @@ func (p CommandPolicy) DecideRuntimePolicyUpdate(change *threadChange, input run
 		})
 	}
 
+	if run := p.workingRun(change.proj); run != nil && domain.LoosensPermissions(
+		before.RuntimeMode, change.proj.Thread.RuntimeMode,
+		before.InteractionMode, change.proj.Thread.InteractionMode,
+	) {
+		if err := change.emitItem(looseningNotice(change, *run)); err != nil {
+			return err
+		}
+	}
+
 	change.effects = append(change.effects, p.tighteningEffects(cmdID, before, change.proj)...)
 	change.effects = append(change.effects, taskTighteningEffects(cmdID, before, change.proj)...)
 	return nil

@@ -142,6 +142,10 @@ func TightensPermissions(fromRuntime, toRuntime RuntimeMode, fromInteraction, to
 		(fromInteraction != InteractionModePlan && toInteraction == InteractionModePlan)
 }
 
+func LoosensPermissions(fromRuntime, toRuntime RuntimeMode, fromInteraction, toInteraction InteractionMode) bool {
+	return TightensPermissions(toRuntime, fromRuntime, toInteraction, fromInteraction)
+}
+
 type PermissionCeiling struct {
 	RuntimeMode     RuntimeMode     `json:"runtimeMode"`
 	InteractionMode InteractionMode `json:"interactionMode"`

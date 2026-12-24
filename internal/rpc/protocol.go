@@ -135,6 +135,8 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 	switch base.Type {
 	case domain.CmdPreparedRunRetry:
 		return decode[domain.PreparedRunRetryCommand](c, data)
+	case domain.CmdProviderSwitch:
+		return decode[domain.ProviderSwitchCommand](c, data)
 	case domain.CmdQueueResume:
 		return decode[domain.QueueResumeCommand](c, data)
 	case domain.CmdQueuedRunCancel:

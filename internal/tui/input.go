@@ -66,8 +66,53 @@ func (m Model) composerMeta() composer.Meta {
 		meta.Notice = "unavailable · /connect or /doctor"
 	} else if m.providersLoaded && len(m.providers) == 0 {
 		meta.Notice = "no provider · /connect or /doctor"
+	} else if m.looserModePendingNextTurn() {
+		meta.Notice = "looser mode next turn"
 	}
 	return meta
+}
+
+func (m Model) looserModePendingNextTurn() bool {
+	if m.draftMode || m.activeProj == nil {
+		return false
+	}
+	activeID := m.activeRunID()
+	if activeID == "" {
+		return false
+	}
+	runIdx := slices.IndexFunc(m.activeProj.Runs, func(run domain.Run) bool {
+		return run.ID == activeID
+	})
+	if runIdx < 0 {
+		return false
+	}
+	run := m.activeProj.Runs[runIdx]
+	if run.Status == domain.RunStatusWaiting {
+		return false
+	}
+	var started *domain.StartedModes
+	if run.ActiveAttemptID != nil {
+		if attIdx := slices.IndexFunc(m.activeProj.Attempts, func(a domain.RunAttempt) bool {
+			return a.ID == *run.ActiveAttemptID
+		}); attIdx >= 0 {
+			started = m.activeProj.Attempts[attIdx].StartedModes
+		}
+	}
+	if started == nil {
+		for _, a := range slices.Backward(m.activeProj.Attempts) {
+			if a.RunID == run.ID && a.StartedModes != nil {
+				started = a.StartedModes
+				break
+			}
+		}
+	}
+	if started == nil {
+		return false
+	}
+	return domain.LoosensPermissions(
+		started.RuntimeMode, m.activeProj.Thread.RuntimeMode,
+		started.InteractionMode, m.activeProj.Thread.InteractionMode,
+	)
 }
 
 func (m Model) composerBox(width int) composer.Box {
