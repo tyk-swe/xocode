@@ -66,7 +66,7 @@ xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|p
 xocode thread auto-settle <thread-id> <never|default>
 xocode thread archive <thread-id>
 xocode thread unarchive <thread-id>
-xocode thread settle <thread-id>
+xocode thread settle <thread-id> [-q]
 xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
 xocode thread merge-back <fork-thread-id> [--run <run-id>]
@@ -78,22 +78,22 @@ xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSess
 xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
 xocode thread delete <thread-id> [--force]  (alias: rm)
 xocode thread queue list <thread-id>
-xocode thread queue resume <thread-id>
-xocode thread queue start <thread-id> <run-id>
+xocode thread queue resume <thread-id> [--wait=false | --output-only] [-q]
+xocode thread queue start <thread-id> <run-id> [--wait=false | --output-only] [-q]
 xocode thread queue move <thread-id> <run-id> [--before <run-id>]
 xocode thread queue cancel <thread-id> <run-id>
 ```
 
-When `thread start`, `thread send` or `thread retry` waits with `--json` and work blocks on an approval or question, the command exits with status 2 and prints `status` set to `needs_input`. Use `request.threadId` and `request.id` to respond, including when a child thread needs input. The server keeps the work alive. Without `--json`, the command prints instructions and keeps waiting.
+When `thread start`, `thread send`, `thread retry`, `thread queue resume`, `thread queue start`, `workflow run`, `workflow resume`, `workflow signal`, `workflow withdraw`, or `workflow answer --resume` waits with `--json` and work blocks on an approval or question, the command exits with status 2 and prints JSON with `status` set to `needs_input` and the pending `request`. Use `request.threadId` and `request.id` to respond, including when a child thread or workflow step needs input. The server keeps the work alive. Without `--json`, the command streams progress to stderr, prints approval or answer instructions, and keeps waiting.
 
-A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates. Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
+A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates and status lines on stderr. Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
 
 ## Checkpoints
 
 ```text
 xocode checkpoint list <thread-id>
 xocode checkpoint diff <thread-id> [--checkpoint <id|ordinal>] [--full] [--stat]
-xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal> [--force] [--no-files]
+xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal> [--force] [--no-files] [-q]
 ```
 
 See [Checkpoints and worktrees](./checkpoints.md).
@@ -153,16 +153,18 @@ xocode workflow store set <key> <json-value>
 xocode workflow hooks [list] [--project <id|path>] [--reveal]
 xocode workflow hooks reveal <workflow> <hook> [--project <id|path>]
 xocode workflow defs [--project <id|path>]
-xocode workflow run <name-or-yaml-path> [--project <id|path>] [--input k=v ...] [--key <dedupe-key>] [--tag <tag>] [--subject <text>]
+xocode workflow run <name-or-yaml-path> [--project <id|path>] [--input k=v ...] [--key <dedupe-key>] [--tag <tag>] [--subject <text>] [-q]
 xocode workflow list [--project <id|path>] [--status <status>] [--tag <tag>] [--subject <text>]
 xocode workflow show <run-id>
 xocode workflow asks [--run <run-id>] [--kind <kind>]
-xocode workflow answer <run-id> <ask-id> [--choice <val>] [--reason <text>] [--text <text>] [--resume]
-xocode workflow signal (--run <run-id> --wait <step> | --workflow <name> --channel <channel>) --value <json> [--project <id|path>]
-xocode workflow withdraw <run-id> <ask-step> [--reason <text>]
-xocode workflow resume <run-id>
+xocode workflow answer <run-id> <ask-id> [--choice <val>] [--reason <text>] [--text <text>] [--resume] [-q]
+xocode workflow signal (--run <run-id> --wait <step> | --workflow <name> --channel <channel>) --value <json> [--project <id|path>] [-q]
+xocode workflow withdraw <run-id> <ask-step> [--reason <text>] [-q]
+xocode workflow resume <run-id> [-q]
 xocode workflow cancel <run-id> [--reason <text>]
 ```
+
+Workflow execution commands stream step transitions and active thread tool progress to stderr unless `-q` or `--json` is passed. With `--json`, they follow the same exit status 2 `needs_input` contract as thread and queue commands when an agent step waits for approval or input.
 
 See [Workflows](./workflows.md).
 
@@ -171,12 +173,12 @@ See [Workflows](./workflows.md).
 ```text
 xocode provider list
 xocode provider status
-xocode provider models [provider-id] [--live=false]
+xocode provider models [provider-id] [--live=false] [-q]
 xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
                                              [--default-model <model>] [--model <id> ...]
                                              [--env K=V ...] [--workdir <dir>]
 xocode provider registry
-xocode provider install <agent-id>
+xocode provider install <agent-id> [-q]
 xocode provider remove <id>                  (aliases: rm, delete)
 xocode provider enable <id>
 xocode provider disable <id>

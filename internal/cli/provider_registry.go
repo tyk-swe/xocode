@@ -55,7 +55,9 @@ func newProviderRegistryCmd(st *rootState) *cobra.Command {
 }
 
 func newProviderInstallCmd(st *rootState) *cobra.Command {
-	return &cobra.Command{
+	var quietFlag bool
+
+	cmd := &cobra.Command{
 		Use:   "install <agent-id>",
 		Short: "Install an agent from the ACP registry and add it as an ACP provider in config.toml",
 		Args:  cobra.ExactArgs(1),
@@ -69,6 +71,7 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			st.writeStatus(cmd, quietFlag, "Fetching ACP registry index...")
 			idx, err := st.cfg.acpRegistry.Index(ctx)
 			if err != nil {
 				return err
@@ -77,7 +80,13 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			if !ok {
 				return fmt.Errorf("the ACP registry has no agent %q (run `xocode provider registry` to list them)", args[0])
 			}
-			launch, err := st.cfg.acpRegistry.Install(ctx, agent, acpregistry.HostPlatform(), filepath.Join(homeDir, config.AgentsDirName))
+			platform := acpregistry.HostPlatform()
+			if kind, _ := agent.Kind(platform); kind == acpregistry.KindBinary {
+				st.writeStatus(cmd, quietFlag, "Installing and unpacking %s %s...", agent.Name, agent.Version)
+			} else {
+				st.writeStatus(cmd, quietFlag, "Installing %s %s...", agent.Name, agent.Version)
+			}
+			launch, err := st.cfg.acpRegistry.Install(ctx, agent, platform, filepath.Join(homeDir, config.AgentsDirName))
 			if err != nil {
 				return err
 			}
@@ -115,6 +124,9 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			}, "%s\nSaved provider %q with the %s driver to %s\n", installed, id, entry.Driver, path)
 		},
 	}
+
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
+	return cmd
 }
 
 func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {

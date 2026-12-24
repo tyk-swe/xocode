@@ -192,7 +192,12 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					return nil
 				}
 				if len(proj.Runs) == 0 {
-					stopWatching := st.watchActivity(ctx, a, cmd.ErrOrStderr(), threadAndSubagents(proj.Thread.ID), proj.Thread.ID, snapshotSeenItems(proj), !st.asJSON && !quietFlag && !outputOnlyFlag, nil)
+					stopWatching := st.watchActivity(ctx, a, cmd.ErrOrStderr(), watchOptions{
+						relevant:       threadAndSubagents(proj.Thread.ID),
+						progressThread: proj.Thread.ID,
+						initialSeen:    snapshotSeenItems(proj),
+						showProgress:   !st.asJSON && !quietFlag && !outputOnlyFlag,
+					})
 					drainErr := a.WaitThread(ctx, proj.Thread.ID)
 					stopWatching()
 					if drainErr != nil {
@@ -893,12 +898,16 @@ func newThreadAutoSettleCmd(st *rootState) *cobra.Command {
 
 func (st *rootState) changeThreadState(
 	field string, value bool, verb string,
+	waitStatus string, quiet *bool,
 	command func(domain.ThreadID) domain.Command,
 ) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
 			receipt, err := a.Submit(ctx, command(tid))
 			if err == nil {
+				if waitStatus != "" {
+					st.writeStatus(cmd, quiet != nil && *quiet, waitStatus, tid)
+				}
 				err = a.WaitEffects(ctx, receipt.CommandID)
 			}
 			if err != nil {
@@ -918,21 +927,26 @@ func newThreadArchiveCmd(st *rootState) *cobra.Command {
 		Use:   "archive <thread-id>",
 		Short: "Archive a thread",
 		Args:  cobra.ExactArgs(1),
-		RunE: st.changeThreadState("archived", true, "Archived", func(tid domain.ThreadID) domain.Command {
+		RunE: st.changeThreadState("archived", true, "Archived", "", nil, func(tid domain.ThreadID) domain.Command {
 			return choices.SetArchived(tid, true)
 		}),
 	}
 }
 
 func newThreadSettleCmd(st *rootState) *cobra.Command {
-	return &cobra.Command{
+	var quietFlag bool
+
+	cmd := &cobra.Command{
 		Use:   "settle <thread-id>",
 		Short: "Settle a thread and run its project's settle scripts",
 		Args:  cobra.ExactArgs(1),
-		RunE: st.changeThreadState("settled", true, "Settled", func(tid domain.ThreadID) domain.Command {
+		RunE: st.changeThreadState("settled", true, "Settled", "Running settle scripts for thread %s...", &quietFlag, func(tid domain.ThreadID) domain.Command {
 			return choices.SetSettled(tid, true)
 		}),
 	}
+
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
+	return cmd
 }
 
 func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
@@ -940,7 +954,7 @@ func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
 		Use:   "unarchive <thread-id>",
 		Short: "Unarchive a thread",
 		Args:  cobra.ExactArgs(1),
-		RunE: st.changeThreadState("archived", false, "Unarchived", func(tid domain.ThreadID) domain.Command {
+		RunE: st.changeThreadState("archived", false, "Unarchived", "", nil, func(tid domain.ThreadID) domain.Command {
 			return choices.SetArchived(tid, false)
 		}),
 	}

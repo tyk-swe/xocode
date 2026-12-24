@@ -164,7 +164,10 @@ func collectProviderModels(ctx context.Context, a *client.Client, args []string,
 }
 
 func newProviderModelsCmd(st *rootState) *cobra.Command {
-	var liveFlag bool
+	var (
+		liveFlag  bool
+		quietFlag bool
+	)
 
 	cmd := &cobra.Command{
 		Use:   "models [provider-id]",
@@ -172,6 +175,13 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				if liveFlag {
+					if len(args) == 1 {
+						st.writeStatus(cmd, quietFlag, "Probing provider %s for live models...", strings.TrimSpace(args[0]))
+					} else {
+						st.writeStatus(cmd, quietFlag, "Probing enabled providers for live models...")
+					}
+				}
 				entries, err := collectProviderModels(ctx, a, args, liveFlag)
 				if err != nil {
 					return err
@@ -221,6 +231,7 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&liveFlag, "live", true, "Run live model discovery against enabled provider CLIs")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
 }
 

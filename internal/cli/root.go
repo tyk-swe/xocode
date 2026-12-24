@@ -121,6 +121,13 @@ func (s *rootState) writeResult(cmd *cobra.Command, payload any, format string, 
 	return nil
 }
 
+func (s *rootState) writeStatus(cmd *cobra.Command, quiet bool, format string, args ...any) {
+	if s.asJSON || quiet {
+		return
+	}
+	fmt.Fprintf(cmd.ErrOrStderr(), format+"\n", args...)
+}
+
 func providerProbeStatus(enabled, installed, available bool) string {
 	switch {
 	case !enabled:

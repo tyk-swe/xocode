@@ -75,13 +75,26 @@ func newQueueListCmd(st *rootState) *cobra.Command {
 	}
 }
 
+type queueWaitFlags struct {
+	wait       bool
+	outputOnly bool
+	quiet      bool
+}
+
+func addQueueWaitFlags(cmd *cobra.Command, flags *queueWaitFlags) {
+	cmd.Flags().BoolVar(&flags.wait, "wait", true, "Wait for queued runs to finish (pass --wait=false to return immediately)")
+	cmd.Flags().BoolVar(&flags.outputOnly, "output-only", false, "Print only the final assistant reply to stdout")
+	cmd.Flags().BoolVarP(&flags.quiet, "quiet", "q", false, "Suppress progress updates and status banners")
+}
+
 func newQueueResumeCmd(st *rootState) *cobra.Command {
-	return &cobra.Command{
+	var flags queueWaitFlags
+	cmd := &cobra.Command{
 		Use:   "resume <thread-id>",
 		Short: "Release held messages and run them",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, error) {
+			return st.runQueued(cmd, args[0], flags, func(before domain.ThreadProjection) (string, domain.Command, error) {
 				tid := before.Thread.ID
 				return fmt.Sprintf("Resumed the queue of thread %s", tid),
 					choices.ResumeQueue(tid),
@@ -89,15 +102,18 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+	addQueueWaitFlags(cmd, &flags)
+	return cmd
 }
 
 func newQueueStartCmd(st *rootState) *cobra.Command {
-	return &cobra.Command{
+	var flags queueWaitFlags
+	cmd := &cobra.Command{
 		Use:   "start <thread-id> <run-id>",
 		Short: "Start this message now and resume the rest of the queue",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return st.runQueued(cmd, args[0], func(before domain.ThreadProjection) (string, domain.Command, error) {
+			return st.runQueued(cmd, args[0], flags, func(before domain.ThreadProjection) (string, domain.Command, error) {
 				tid := before.Thread.ID
 				runID, err := resolveRunID(before, args[1])
 				if err != nil {
@@ -109,6 +125,8 @@ func newQueueStartCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+	addQueueWaitFlags(cmd, &flags)
+	return cmd
 }
 
 func newQueueMoveCmd(st *rootState) *cobra.Command {
@@ -183,10 +201,15 @@ func (s *rootState) editQueue(
 func (s *rootState) runQueued(
 	cmd *cobra.Command,
 	rawThreadID string,
+	flags queueWaitFlags,
 	build func(domain.ThreadProjection) (string, domain.Command, error),
 ) error {
+	if err := validateWaitOutputFlags(s.asJSON, flags.wait, flags.outputOnly); err != nil {
+		return err
+	}
 	return withResolved(cmd, s.withClient, rawThreadID, resolveThreadProjection, func(ctx context.Context, a *client.Client, before domain.ThreadProjection) error {
 		threadID := before.Thread.ID
+		initialSeen := snapshotSeenItems(before)
 		started, command, err := build(before)
 		if err != nil {
 			return err
@@ -196,10 +219,31 @@ func (s *rootState) runQueued(
 			return err
 		}
 		out := cmd.OutOrStdout()
-		if !s.asJSON {
+		if !s.asJSON && !flags.quiet && !flags.outputOnly {
 			fmt.Fprintln(out, started)
 		}
-		drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr(), threadID)
+		if !flags.wait {
+			if s.asJSON {
+				return s.writeJSON(cmd, map[string]any{"threadId": threadID, "receipt": receipt})
+			}
+			return nil
+		}
+		drainErr := s.drainWatching(ctx, a, cmd.ErrOrStderr(), threadID, waitOutputOptions{
+			quiet:       flags.quiet,
+			outputOnly:  flags.outputOnly,
+			initialSeen: initialSeen,
+		})
+		if pending, ok := errors.AsType[*InputRequiredError](drainErr); ok {
+			if err := s.writeJSON(cmd, map[string]any{
+				"status":   "needs_input",
+				"threadId": threadID,
+				"receipt":  receipt,
+				"request":  pending.Request,
+			}); err != nil {
+				return err
+			}
+			return pending
+		}
 		after, err := loadProjection(context.WithoutCancel(ctx), a, threadID)
 		if err != nil {
 			return errors.Join(drainErr, err)
@@ -227,6 +271,10 @@ func (s *rootState) runQueued(
 				payload["error"] = outcome.Error()
 			}
 			return errors.Join(s.writeJSON(cmd, payload), outcome)
+		}
+		if flags.outputOnly || flags.quiet {
+			printAssistantRepliesOnly(out, after, reported)
+			return outcome
 		}
 		printRunResults(out, after, reported)
 		return outcome

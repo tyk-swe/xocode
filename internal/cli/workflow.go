@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -85,10 +87,53 @@ func newWorkflowDefsCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-func (s *rootState) watchWorkflowExec(ctx context.Context, a *client.Client, errOut io.Writer, fn func() (domain.WorkflowRun, error)) (domain.WorkflowRun, error) {
-	stopWatching := s.watchRequests(ctx, a, errOut, everyThread)
+func (s *rootState) watchWorkflowExec(
+	ctx context.Context,
+	a *client.Client,
+	errOut io.Writer,
+	quiet bool,
+	runID domain.WorkflowRunID,
+	fn func(context.Context) (domain.WorkflowRun, error),
+) (domain.WorkflowRun, error) {
+	showProgress := !s.asJSON && !quiet
+	var initialSteps map[domain.WorkflowStepID]domain.WorkflowStepStatus
+	var initialSeen map[domain.TurnItemID]domain.TurnItemStatus
+	if showProgress && runID != "" {
+		if detail, ok, err := a.WorkflowRun(ctx, runID); err == nil && ok {
+			initialSteps = make(map[domain.WorkflowStepID]domain.WorkflowStepStatus, len(detail.Steps))
+			for _, step := range detail.Steps {
+				initialSteps[step.ID] = step.Status
+				if step.ThreadID != nil {
+					if proj, found, err := a.GetThread(ctx, *step.ThreadID); err == nil && found {
+						if initialSeen == nil {
+							initialSeen = make(map[domain.TurnItemID]domain.TurnItemStatus)
+						}
+						maps.Copy(initialSeen, snapshotSeenItems(proj))
+					}
+				}
+			}
+		}
+	}
+	waitCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var onInput context.CancelCauseFunc
+	if s.asJSON {
+		onInput = cancel
+	}
+	stopWatching := s.watchActivity(waitCtx, a, errOut, watchOptions{
+		relevant:      everyThread,
+		workflowRunID: runID,
+		watchWorkflow: true,
+		initialSeen:   initialSeen,
+		initialSteps:  initialSteps,
+		showProgress:  showProgress,
+		onInput:       onInput,
+	})
 	defer stopWatching()
-	run, err := fn()
+	run, err := fn(waitCtx)
+	if err != nil && ctx.Err() == nil && waitCtx.Err() != nil {
+		return run, context.Cause(waitCtx)
+	}
 	if ctx.Err() != nil {
 		return run, fmt.Errorf("stopped waiting, accepted work continues on the server (see xocode workflow list): %w", ctx.Err())
 	}
@@ -104,6 +149,18 @@ func (s *rootState) writeWorkflowRunResult(
 	requireRunID bool,
 	header string,
 ) error {
+	if pending, ok := errors.AsType[*InputRequiredError](runErr); ok {
+		payload := map[string]any{"status": "needs_input", "request": pending.Request}
+		if id := detailRunID; id != "" {
+			payload["runId"] = id
+		} else if run.ID != "" {
+			payload["runId"] = run.ID
+		}
+		if err := s.writeJSON(cmd, payload); err != nil {
+			return err
+		}
+		return pending
+	}
 	detail, _, _ := a.WorkflowRun(context.Background(), detailRunID)
 	if requireRunID && run.ID == "" {
 		return runErr
@@ -135,6 +192,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 		projectFlag string
 		inputPairs  []string
 		dedupeKey   string
+		quietFlag   bool
 	)
 
 	cmd := &cobra.Command{
@@ -159,8 +217,8 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 					}
 				}
 
-				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.StartLabeledWorkflow(ctx, project.ID, args[0], inputs, dedupeKey, labels)
+				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, "", func(waitCtx context.Context) (domain.WorkflowRun, error) {
+					return a.StartLabeledWorkflow(waitCtx, project.ID, args[0], inputs, dedupeKey, labels)
 				})
 				header := fmt.Sprintf("Workflow run %s (%s): %s", run.ID, run.WorkflowName, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, run.ID, runErr, true, header)
@@ -173,6 +231,7 @@ func newWorkflowRunCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&labels.Subject, "subject", "", "Workflow subject")
 	cmd.Flags().StringArrayVar(&inputPairs, "input", nil, "Workflow input in key=value format (repeatable)")
 	cmd.Flags().StringVar(&dedupeKey, "key", "", "Optional idempotency/deduplication key")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
 }
 
@@ -313,6 +372,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 		reasonFlag string
 		textFlag   string
 		resumeFlag bool
+		quietFlag  bool
 	)
 
 	cmd := &cobra.Command{
@@ -356,13 +416,25 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				var resumedRun *domain.WorkflowRun
 				var resumeErr error
 				if resumeFlag {
-					r, rerr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-						return a.ResumeWorkflow(ctx, runID)
+					r, rerr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, runID, func(waitCtx context.Context) (domain.WorkflowRun, error) {
+						return a.ResumeWorkflow(waitCtx, runID)
 					})
 					if r.ID != "" {
 						resumedRun = &r
 					}
 					resumeErr = rerr
+				}
+
+				if pending, ok := errors.AsType[*InputRequiredError](resumeErr); ok {
+					if err := st.writeJSON(cmd, map[string]any{
+						"status":  "needs_input",
+						"runId":   runID,
+						"ask":     ask,
+						"request": pending.Request,
+					}); err != nil {
+						return err
+					}
+					return pending
 				}
 
 				if st.asJSON {
@@ -394,6 +466,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&reasonFlag, "reason", "", "Optional rationale or comment")
 	cmd.Flags().StringVar(&textFlag, "text", "", "Free-text answer (used as choice if --choice omitted, else reason)")
 	cmd.Flags().BoolVar(&resumeFlag, "resume", false, "Immediately resume the workflow run after answering")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
 }
 
@@ -405,6 +478,7 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 		workflowFlag string
 		channelFlag  string
 		valueFlag    string
+		quietFlag    bool
 	)
 
 	cmd := &cobra.Command{
@@ -426,8 +500,8 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.SignalWorkflow(ctx, wait, json.RawMessage(valueFlag))
+				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, wait.Run.ID, func(waitCtx context.Context) (domain.WorkflowRun, error) {
+					return a.SignalWorkflow(waitCtx, wait, json.RawMessage(valueFlag))
 				})
 				header := fmt.Sprintf("Signalled %q on workflow run %s: %s", wait.Step.Name, run.ID, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, wait.Run.ID, runErr, false, header)
@@ -441,12 +515,16 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&workflowFlag, "workflow", "", "Workflow name, used with --channel")
 	cmd.Flags().StringVar(&channelFlag, "channel", "", "Channel the wait step listens on")
 	cmd.Flags().StringVar(&valueFlag, "value", "", `JSON value for the step, or {"choice":"...","reason":"..."} for a question`)
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	_ = cmd.MarkFlagRequired("value")
 	return cmd
 }
 
 func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
-	var reason string
+	var (
+		reason    string
+		quietFlag bool
+	)
 
 	cmd := &cobra.Command{
 		Use:   "withdraw <run-id> <ask-step>",
@@ -458,8 +536,8 @@ func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.WithdrawWorkflowAsk(ctx, wait, reason)
+				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, runID, func(waitCtx context.Context) (domain.WorkflowRun, error) {
+					return a.WithdrawWorkflowAsk(waitCtx, wait, reason)
 				})
 				header := fmt.Sprintf("Withdrew %q on workflow run %s: %s", args[1], run.ID, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
@@ -468,24 +546,30 @@ func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&reason, "reason", "", "Optional reason recorded on the question")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
 }
 
 func newWorkflowResumeCmd(st *rootState) *cobra.Command {
-	return &cobra.Command{
+	var quietFlag bool
+
+	cmd := &cobra.Command{
 		Use:   "resume <run-id>",
 		Short: "Resume a paused, interrupted, or failed workflow run from its last checkpointed step",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
-				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), func() (domain.WorkflowRun, error) {
-					return a.ResumeWorkflow(ctx, runID)
+				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, runID, func(waitCtx context.Context) (domain.WorkflowRun, error) {
+					return a.ResumeWorkflow(waitCtx, runID)
 				})
 				header := fmt.Sprintf("Workflow run %s: %s", run.ID, run.Status)
 				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
 			})
 		},
 	}
+
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
+	return cmd
 }
 
 func newWorkflowCancelCmd(st *rootState) *cobra.Command {
