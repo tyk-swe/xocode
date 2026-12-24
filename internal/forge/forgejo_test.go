@@ -13,7 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -261,4 +264,128 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 			t.Errorf("Forgejo never received %s, got:\n%s", want, calls)
 		}
 	}
+}
+
+func TestForgejoReadPRsParallelSingleScanRateLimitAndErrorIsolation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			delay    = 40 * time.Millisecond
+			repoPath = "/api/v1/repos/team/web"
+		)
+		var (
+			inFlight      atomic.Int32
+			maxInFlight   atomic.Int32
+			openListHits  atomic.Int32
+			pr9StatusCode atomic.Int32
+			pr8Done       = make(chan struct{})
+			pr9RateLimit  atomic.Bool
+		)
+		pr9StatusCode.Store(http.StatusOK)
+
+		makePR := func(num int, branch string) map[string]any {
+			return map[string]any{
+				"number": num, "html_url": "http://forgejo.local/team/web/pulls/" + strconv.Itoa(num),
+				"title": "PR " + strconv.Itoa(num), "state": "open", "draft": false, "merged": false, "mergeable": true,
+				"user": map[string]any{"login": "ana"},
+				"head": map[string]any{"ref": branch, "label": branch, "sha": fakeHeadSHA, "repo": map[string]any{"full_name": "team/web"}},
+				"base": map[string]any{"ref": "main", "label": "main", "sha": fakeHeadSHA, "repo": map[string]any{"full_name": "team/web"}},
+			}
+		}
+
+		httpClient := &http.Client{Transport: forgeTestTransport(func(w http.ResponseWriter, r *http.Request) {
+			defer trackMaxInFlight(&inFlight, &maxInFlight)()
+			path := r.URL.EscapedPath()
+			if pr9RateLimit.Load() && path == repoPath+"/pulls/9" {
+				<-pr8Done
+				w.Header().Set("Retry-After", "600")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"message":"rate limited"}`))
+				return
+			}
+			time.Sleep(delay)
+			switch {
+			case path == repoPath+"/pulls" && r.URL.Query().Get("state") == "open":
+				openListHits.Add(1)
+				page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+				w.Header().Set("X-Total-Count", "3")
+				if page == 1 {
+					_ = json.NewEncoder(w).Encode([]map[string]any{makePR(7, "b1"), makePR(8, "b2")})
+				} else if page == 2 {
+					_ = json.NewEncoder(w).Encode([]map[string]any{makePR(9, "b3")})
+				} else {
+					_ = json.NewEncoder(w).Encode([]any{})
+				}
+			case path == repoPath+"/pulls/7":
+				_ = json.NewEncoder(w).Encode(makePR(7, "b1"))
+			case path == repoPath+"/pulls/8":
+				_ = json.NewEncoder(w).Encode(makePR(8, "b2"))
+			case path == repoPath+"/pulls/9":
+				if code := int(pr9StatusCode.Load()); code != http.StatusOK {
+					w.WriteHeader(code)
+					_, _ = w.Write([]byte(`{"message":"server error"}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(makePR(9, "b3"))
+			case path == repoPath+"/commits/"+fakeHeadSHA+"/status":
+				w.Header().Set("X-Total-Count", "1")
+				_ = json.NewEncoder(w).Encode(map[string]any{"statuses": []map[string]any{{"context": "ci", "status": "success"}}})
+			case strings.HasSuffix(path, "/reviews"):
+				w.Header().Set("X-Total-Count", "0")
+				_ = json.NewEncoder(w).Encode([]any{})
+			case strings.HasSuffix(path, "/comments"):
+				w.Header().Set("X-Total-Count", "0")
+				_ = json.NewEncoder(w).Encode([]any{})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+
+		remote := Remote{Kind: KindForgejo, Host: "forge.example", Repository: "team/web", WebURL: "https://forge.example"}
+		client := newForgejoClient(httpClient, remote, Credential{Secret: "fj-token"})
+
+		start := time.Now()
+		pr, err := client.ReadPR(t.Context(), "", PullRequestIdentity{Number: 7}, nil)
+		elapsed := time.Since(start)
+		if err != nil || pr.Number != 7 || pr.ChecksPassed != 1 {
+			t.Fatalf("ReadPR = %+v, %v", pr, err)
+		}
+		if maxInFlight.Load() < 2 || elapsed >= 4*delay {
+			t.Fatalf("Forgejo ReadPR did not parallelize sub-requests: maxInFlight=%d elapsed=%v", maxInFlight.Load(), elapsed)
+		}
+
+		pr9StatusCode.Store(http.StatusInternalServerError)
+		openListHits.Store(0)
+		maxInFlight.Store(0)
+		got, err := client.ReadPRs(t.Context(), "", PullRequestBatch{HeadBranches: []string{"b1", "b2", "b3"}})
+		if err != nil {
+			t.Fatalf("ReadPRs with isolated 500 error: %v", err)
+		}
+		if openListHits.Load() != 2 {
+			t.Fatalf("expected single 2-page scan of /pulls?state=open for 3 branches, got %d hits", openListHits.Load())
+		}
+		if len(got) != 2 || got[0].Number != 7 || got[1].Number != 8 {
+			t.Fatalf("expected PRs [7 8] with #9 isolated, got %+v", got)
+		}
+
+		pr9StatusCode.Store(http.StatusOK)
+		pr9RateLimit.Store(true)
+		client2 := newForgejoClient(httpClient, remote, Credential{Secret: "fj-token"})
+		client2.api.limiter = newRateLimiter()
+		var pr8Finished atomic.Bool
+		go func() {
+			time.Sleep(3 * delay)
+			if pr8Finished.CompareAndSwap(false, true) {
+				close(pr8Done)
+			}
+		}()
+		partial, err := client2.ReadPRs(t.Context(), "", PullRequestBatch{Numbers: []int{8, 9}})
+		var rl *RateLimitError
+		if !errors.As(err, &rl) {
+			t.Fatalf("expected *RateLimitError on 429, got %v", err)
+		}
+		if len(partial) != 1 || partial[0].Number != 8 {
+			t.Fatalf("expected partial result with PR #8 preserved on 429, got %+v", partial)
+		}
+	})
 }

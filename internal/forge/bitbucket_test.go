@@ -15,7 +15,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -330,9 +332,9 @@ func TestBitbucketRateLimitHonorsRetryAfterCooldown(t *testing.T) {
 		t.Fatalf("parseRetryAfter(HTTP-date) = %v, want 5m", got)
 	}
 
-	var hits int
+	var hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits++
+		hits.Add(1)
 		w.Header().Set("Retry-After", "600")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
@@ -345,23 +347,93 @@ func TestBitbucketRateLimitHonorsRetryAfterCooldown(t *testing.T) {
 	client := newBitbucketClientWithLimiter(srv.Client(), Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Secret: "tok"}, limiter)
 	client.api.base = srv.URL
 
-	_, err := client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7, 8}})
+	_, err := client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7}})
 	var rl *RateLimitError
 	if !errors.As(err, &rl) || rl.RetryAfter != 10*time.Minute {
 		t.Fatalf("first ReadPRs err = %v, want *RateLimitError with 10m RetryAfter", err)
 	}
-	if hits != 1 {
-		t.Fatalf("expected ReadPRs to stop immediately on 429 without requesting PR #8, got %d HTTP hits", hits)
+	firstHits := hits.Load()
+	if firstHits != 1 {
+		t.Fatalf("expected one request to establish the cooldown, got %d", firstHits)
 	}
 
-	_, err2 := client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7}})
-	if !errors.As(err2, &rl) || hits != 1 {
-		t.Fatalf("subsequent GET during cooldown should fail locally without hitting server: err=%v hits=%d", err2, hits)
+	_, err2 := client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7, 8}})
+	if !errors.As(err2, &rl) || hits.Load() != firstHits {
+		t.Fatalf("subsequent GET during cooldown should fail locally without hitting server: err=%v hits=%d", err2, hits.Load())
 	}
 
 	clockNow = clockNow.Add(11 * time.Minute)
 	_, _ = client.ReadPRs(context.Background(), "", PullRequestBatch{Numbers: []int{7}})
-	if hits != 2 {
-		t.Fatalf("expected GET after cooldown expiry to reach server, got %d hits", hits)
+	if hits.Load() != firstHits+1 {
+		t.Fatalf("expected GET after cooldown expiry to reach server, got %d hits (want %d)", hits.Load(), firstHits+1)
 	}
+}
+
+func TestBitbucketReadPRConcurrentAndMergeabilityFallback(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			delay = 40 * time.Millisecond
+			repo  = "/repositories/team/web"
+		)
+		var (
+			inFlight        atomic.Int32
+			maxInFlight     atomic.Int32
+			failMergeChecks atomic.Bool
+		)
+		httpClient := &http.Client{Transport: forgeTestTransport(func(w http.ResponseWriter, r *http.Request) {
+			defer trackMaxInFlight(&inFlight, &maxInFlight)()
+			time.Sleep(delay)
+			switch r.URL.EscapedPath() {
+			case repo + "/pullrequests/7":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"id": 7, "title": "Parallel BB", "state": "OPEN", "draft": false,
+					"author":      map[string]any{"nickname": "ana"},
+					"source":      map[string]any{"branch": map[string]any{"name": "feat"}, "commit": map[string]any{"hash": bitbucketShortHead}},
+					"destination": map[string]any{"branch": map[string]any{"name": "main"}},
+					"links":       map[string]any{"html": map[string]any{"href": "https://bitbucket.org/team/web/pull-requests/7"}},
+				})
+			case repo + "/pullrequests/7/statuses":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"values": []map[string]any{{"key": "unit", "name": "unit", "state": "SUCCESSFUL"}},
+				})
+			case repo + "/pullrequests/7/mergeability/checks":
+				if failMergeChecks.Load() {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":{"message":"boom"}}`))
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"values": []map[string]any{{"type": "git_mergeability_check", "status": "PASSED", "blocking": false}},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+
+		client := newBitbucketClient(httpClient, Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Secret: "tok"})
+		client.api.base = "https://forge.example"
+
+		start := time.Now()
+		pr, err := client.ReadPR(t.Context(), "", PullRequestIdentity{Number: 7}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ReadPR: %v", err)
+		}
+		if maxInFlight.Load() < 2 || elapsed >= 3*delay {
+			t.Fatalf("Bitbucket ReadPR did not run statuses and mergeability concurrently: maxInFlight=%d elapsed=%v", maxInFlight.Load(), elapsed)
+		}
+		if pr.Mergeability != "mergeable" || pr.ChecksPassed != 1 {
+			t.Fatalf("unexpected Bitbucket PR result: %+v", pr)
+		}
+
+		failMergeChecks.Store(true)
+		prFallback, err := client.ReadPR(t.Context(), "", PullRequestIdentity{Number: 7}, nil)
+		if err != nil {
+			t.Fatalf("ReadPR with failing mergeability should not fail: %v", err)
+		}
+		if prFallback.Mergeability != "unknown" || prFallback.ChecksPassed != 1 {
+			t.Fatalf("expected unknown mergeability fallback with intact checks, got %+v", prFallback)
+		}
+	})
 }

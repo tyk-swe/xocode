@@ -13,7 +13,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -449,4 +452,55 @@ func TestAzureSetIssueStateOpenPreservesInProgressAndShortRemoteUsesProjectScope
 	if calls := strings.Join(azure.recorded(), "\n"); strings.Contains(calls, "PATCH ") {
 		t.Fatalf("SetIssueState open regressed an InProgress work item with a PATCH:\n%s", calls)
 	}
+}
+
+func TestAzureReadPRConcurrentSubRequests(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			delay = 40 * time.Millisecond
+			repo  = "/org/My%20Project/_apis/git/repositories/web"
+		)
+		var inFlight, maxInFlight atomic.Int32
+		httpClient := &http.Client{Transport: forgeTestTransport(func(w http.ResponseWriter, r *http.Request) {
+			defer trackMaxInFlight(&inFlight, &maxInFlight)()
+			time.Sleep(delay)
+			switch r.URL.EscapedPath() {
+			case repo + "/pullrequests/7":
+				_ = json.NewEncoder(w).Encode(azurePullRequest(7, "active", false))
+			case repo + "/pullRequests/7/statuses":
+				_ = json.NewEncoder(w).Encode(map[string]any{"count": 1, "value": []map[string]any{
+					{"id": 1, "iterationId": 2, "state": "succeeded", "context": map[string]any{"genre": "ci", "name": "unit"}},
+				}})
+			case repo + "/pullRequests/7/iterations":
+				_ = json.NewEncoder(w).Encode(map[string]any{"count": 2, "value": []map[string]any{{"id": 1}, {"id": 2}}})
+			case "/org/My%20Project/_apis/policy/evaluations":
+				_ = json.NewEncoder(w).Encode(map[string]any{"count": 1, "value": []map[string]any{
+					azurePolicy("ev-1", azureBuildPolicy, "approved", map[string]any{"displayName": "build"}, map[string]any{"buildId": 41}, true),
+				}})
+			case repo + "/pullRequests/7/threads":
+				_ = json.NewEncoder(w).Encode(map[string]any{"count": 1, "value": []map[string]any{
+					{"id": 3, "status": "active", "comments": []map[string]any{{"id": 1, "content": "Needs test", "commentType": "text"}}},
+				}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+
+		host := "forge.example"
+		client := newAzureClient(httpClient, Remote{Kind: KindAzureDevOps, Host: host, Repository: "org/My Project/web", WebURL: "https://forge.example"}, Credential{Secret: "azure-pat"})
+
+		start := time.Now()
+		pr, err := client.ReadPR(t.Context(), "", PullRequestIdentity{Number: 7}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ReadPR: %v", err)
+		}
+		if maxInFlight.Load() < 3 || elapsed >= 4*delay {
+			t.Fatalf("Azure ReadPR did not run sub-requests concurrently: maxInFlight=%d elapsed=%v", maxInFlight.Load(), elapsed)
+		}
+		if pr.ChecksPassed != 2 || pr.CommentCount != 1 || pr.UnresolvedThreads != 1 {
+			t.Fatalf("unexpected Azure PR result: %+v", pr)
+		}
+	})
 }

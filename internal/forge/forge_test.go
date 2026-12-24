@@ -2,15 +2,22 @@ package forge
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestParsePullRequestAndIssueURLs(t *testing.T) {
@@ -640,4 +647,215 @@ esac
 			t.Errorf("expected %q in gh log, got:\n%s", want, logText)
 		}
 	}
+}
+
+type fakeBatchClient struct {
+	open func(context.Context, string) ([]int, error)
+	read func(context.Context, int) (PullRequestReadResult, error)
+}
+
+func (f fakeBatchClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
+	return f.open(ctx, branch)
+}
+
+func (f fakeBatchClient) ReadPR(ctx context.Context, _ string, target PullRequestIdentity, _ []string) (PullRequestReadResult, error) {
+	return f.read(ctx, target.Number)
+}
+
+type forgeTestTransport http.HandlerFunc
+
+func (f forgeTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	w := httptest.NewRecorder()
+	f(w, req)
+	return w.Result(), nil
+}
+
+func trackMaxInFlight(inFlight, maxInFlight *atomic.Int32) func() {
+	cur := inFlight.Add(1)
+	for {
+		prev := maxInFlight.Load()
+		if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	return func() { inFlight.Add(-1) }
+}
+
+func TestReadPRBatchConcurrentPartialRateLimitAndErrorIsolation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("runs branches and PR reads concurrently, sorts results, and isolates single-PR errors", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			const delay = 40 * time.Millisecond
+			var branchInFlight, branchMax, prInFlight, prMax atomic.Int32
+			client := fakeBatchClient{
+				open: func(_ context.Context, branch string) ([]int, error) {
+					defer trackMaxInFlight(&branchInFlight, &branchMax)()
+					time.Sleep(delay)
+					switch branch {
+					case "b1":
+						return []int{30}, nil
+					case "b2":
+						return []int{10}, nil
+					case "b3":
+						return []int{20}, nil
+					default:
+						return nil, nil
+					}
+				},
+				read: func(_ context.Context, number int) (PullRequestReadResult, error) {
+					defer trackMaxInFlight(&prInFlight, &prMax)()
+					time.Sleep(delay)
+					if number == 30 {
+						return PullRequestReadResult{}, errors.New("temporary 500")
+					}
+					return PullRequestReadResult{PullRequestIdentity: PullRequestIdentity{Number: number}}, nil
+				},
+			}
+
+			start := time.Now()
+			got, err := readPRBatch(t.Context(), "", PullRequestBatch{
+				Numbers:      []int{40, 20},
+				HeadBranches: []string{"b1", "b2", "b3"},
+			}, client)
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("readPRBatch: %v", err)
+			}
+			numbers := make([]int, 0, len(got))
+			for _, pr := range got {
+				numbers = append(numbers, pr.Number)
+			}
+			if !slices.Equal(numbers, []int{10, 20, 40}) {
+				t.Fatalf("readPRBatch numbers = %v, want [10 20 40]", numbers)
+			}
+			if branchMax.Load() < 2 || prMax.Load() < 2 {
+				t.Fatalf("expected concurrent branch/PR reads, got max in-flight branches=%d prs=%d", branchMax.Load(), prMax.Load())
+			}
+			if elapsed >= 5*delay {
+				t.Fatalf("readPRBatch took %v, expected concurrent completion well below serial %v", elapsed, 7*delay)
+			}
+		})
+	})
+
+	t.Run("cancels siblings and preserves partial results on rate limit", func(t *testing.T) {
+		t.Parallel()
+		doneFirst := make(chan struct{})
+		siblingStarted := make(chan struct{})
+		var canceled atomic.Int32
+		client := fakeBatchClient{
+			open: func(context.Context, string) ([]int, error) { return nil, nil },
+			read: func(ctx context.Context, number int) (PullRequestReadResult, error) {
+				switch number {
+				case 1:
+					close(doneFirst)
+					return PullRequestReadResult{PullRequestIdentity: PullRequestIdentity{Number: 1}}, nil
+				case 2:
+					<-doneFirst
+					<-siblingStarted
+					return PullRequestReadResult{}, &RateLimitError{Kind: KindGitLab, Host: "gitlab.example", RetryAfter: time.Minute, Message: "429"}
+				case 3:
+					close(siblingStarted)
+					<-ctx.Done()
+					canceled.Add(1)
+					return PullRequestReadResult{}, ctx.Err()
+				default:
+					<-ctx.Done()
+					canceled.Add(1)
+					return PullRequestReadResult{}, ctx.Err()
+				}
+			},
+		}
+
+		got, err := readPRBatch(t.Context(), "", PullRequestBatch{Numbers: []int{1, 2, 3, 4}}, client)
+		var rl *RateLimitError
+		if !errors.As(err, &rl) {
+			t.Fatalf("expected *RateLimitError, got %v", err)
+		}
+		if len(got) != 1 || got[0].Number != 1 {
+			t.Fatalf("expected partial result with PR #1, got %+v", got)
+		}
+		if canceled.Load() < 1 {
+			t.Fatalf("expected sibling fetches to be canceled on rate limit, got %d cancellations", canceled.Load())
+		}
+	})
+}
+
+func BenchmarkForgejoReadPRs(b *testing.B) {
+	const (
+		prCount  = 6
+		reqDelay = 5 * time.Millisecond
+		repoPath = "/api/v1/repos/team/web"
+		headSHA  = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	)
+	var httpReqs atomic.Int64
+	page1 := make([]map[string]any, 0, prCount/2)
+	page2 := make([]map[string]any, 0, prCount-prCount/2)
+	prsByNum := make(map[int]map[string]any, prCount)
+	branches := make([]string, 0, prCount)
+	for i := 1; i <= prCount; i++ {
+		branch := fmt.Sprintf("feat-%d", i)
+		branches = append(branches, branch)
+		item := map[string]any{
+			"number": i, "html_url": fmt.Sprintf("http://bench.local/team/web/pulls/%d", i),
+			"title": fmt.Sprintf("PR %d", i), "state": "open", "draft": false, "merged": false, "mergeable": true,
+			"user": map[string]any{"login": "ana"},
+			"head": map[string]any{"ref": branch, "label": branch, "sha": headSHA, "repo": map[string]any{"full_name": "team/web"}},
+			"base": map[string]any{"ref": "main", "label": "main", "sha": headSHA, "repo": map[string]any{"full_name": "team/web"}},
+		}
+		prsByNum[i] = item
+		if i <= prCount/2 {
+			page1 = append(page1, item)
+		} else {
+			page2 = append(page2, item)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpReqs.Add(1)
+		time.Sleep(reqDelay)
+		path := r.URL.EscapedPath()
+		switch {
+		case path == repoPath+"/pulls":
+			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+			w.Header().Set("X-Total-Count", strconv.Itoa(prCount))
+			if page == 1 {
+				_ = json.NewEncoder(w).Encode(page1)
+			} else if page == 2 {
+				_ = json.NewEncoder(w).Encode(page2)
+			} else {
+				_ = json.NewEncoder(w).Encode([]any{})
+			}
+		case strings.HasPrefix(path, repoPath+"/commits/"):
+			w.Header().Set("X-Total-Count", "1")
+			_ = json.NewEncoder(w).Encode(map[string]any{"statuses": []map[string]any{{"context": "ci", "status": "success"}}})
+		case strings.HasSuffix(path, "/reviews"):
+			w.Header().Set("X-Total-Count", "0")
+			_ = json.NewEncoder(w).Encode([]any{})
+		case strings.HasSuffix(path, "/comments"):
+			w.Header().Set("X-Total-Count", "0")
+			_ = json.NewEncoder(w).Encode([]any{})
+		case strings.HasPrefix(path, repoPath+"/pulls/"):
+			num, _ := strconv.Atoi(strings.TrimPrefix(path, repoPath+"/pulls/"))
+			_ = json.NewEncoder(w).Encode(prsByNum[num])
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	b.Cleanup(srv.Close)
+
+	remote := Remote{Kind: KindForgejo, Host: strings.TrimPrefix(srv.URL, "http://"), Repository: "team/web", WebURL: srv.URL}
+	client := newForgejoClient(srv.Client(), remote, Credential{Secret: "fj-token"})
+	batch := PullRequestBatch{HeadBranches: branches}
+
+	b.ResetTimer()
+	for range b.N {
+		got, err := client.ReadPRs(context.Background(), "", batch)
+		if err != nil || len(got) != prCount {
+			b.Fatalf("ReadPRs = %d, %v", len(got), err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(httpReqs.Load())/float64(b.N), "http-reqs/op")
 }

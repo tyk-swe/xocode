@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"golang.org/x/sync/errgroup"
 )
 
 type forgejoClient struct {
@@ -218,12 +219,23 @@ func forgejoMergeability(pr forgejoPR) string {
 }
 
 func (f *forgejoClient) openFromBranch(ctx context.Context, branch string) ([]int, error) {
+	return f.openFromBranches(ctx, []string{branch})
+}
+
+func (f *forgejoClient) openFromBranches(ctx context.Context, branches []string) ([]int, error) {
+	if len(branches) == 0 {
+		return nil, nil
+	}
+	want := make(map[string]struct{}, len(branches))
+	for _, branch := range branches {
+		want[branch] = struct{}{}
+	}
 	own := []int{}
 	for pr, err := range forgejoList[forgejoPR](ctx, f.api, f.repoPath()+"/pulls?state=open") {
 		if err != nil {
 			return nil, err
 		}
-		if forgejoHeadBranch(pr) == branch && pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, f.repo.Repository) {
+		if _, match := want[forgejoHeadBranch(pr)]; match && pr.Head.Repo != nil && strings.EqualFold(pr.Head.Repo.FullName, f.repo.Repository) {
 			own = append(own, pr.Number)
 		}
 	}
@@ -311,17 +323,29 @@ func (f *forgejoClient) ReadPR(ctx context.Context, cwd string, target PullReque
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
-	statuses, err := collectAll(forgejoPages(ctx, f.api, f.repoPath()+"/commits/"+url.PathEscape(pr.Head.SHA)+"/status",
-		func(c forgejoCombinedStatus) []forgejoStatus { return c.Statuses }))
-	if err != nil {
-		return PullRequestReadResult{}, err
-	}
-	reviews, err := collectAll(forgejoList[forgejoReview](ctx, f.api, f.pullPath(pr.Number)+"/reviews"))
-	if err != nil {
-		return PullRequestReadResult{}, err
-	}
-	conversation, err := collectAll(forgejoList[forgejoComment](ctx, f.api, f.issuePath(pr.Number)+"/comments"))
-	if err != nil {
+	var (
+		statuses     []forgejoStatus
+		reviews      []forgejoReview
+		conversation []forgejoComment
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		statuses, err = collectAll(forgejoPages(gctx, f.api, f.repoPath()+"/commits/"+url.PathEscape(pr.Head.SHA)+"/status",
+			func(c forgejoCombinedStatus) []forgejoStatus { return c.Statuses }))
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		reviews, err = collectAll(forgejoList[forgejoReview](gctx, f.api, f.pullPath(pr.Number)+"/reviews"))
+		return err
+	})
+	g.Go(func() error {
+		var err error
+		conversation, err = collectAll(forgejoList[forgejoComment](gctx, f.api, f.issuePath(pr.Number)+"/comments"))
+		return err
+	})
+	if err := g.Wait(); err != nil {
 		return PullRequestReadResult{}, err
 	}
 	checks := make([]PullRequestCheck, 0, len(statuses))

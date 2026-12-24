@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -620,4 +621,115 @@ func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t
 			t.Fatalf("expected 1 watch notification after same-thread rewatch cleared ceiling, got %d", got)
 		}
 	})
+}
+
+func TestWatcherPollsRepositoriesConcurrently(t *testing.T) {
+	ctx := context.Background()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	open := domain.PullRequestStateOpen
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	refreshRepos := []string{"team/repo-a", "team/repo-b", "team/repo-c"}
+	refreshThreads := make([]domain.ThreadID, 0, len(refreshRepos))
+	for i, repo := range refreshRepos {
+		th := h.CreateThread("refresh-" + repo).Thread
+		refreshThreads = append(refreshThreads, th.ID)
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "gitlab.example", Repository: repo, Number: i + 1, State: &open, HeadSHA: "sha1",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilMerged,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	linkBranches := []string{"branch-a", "branch-b", "branch-c"}
+	linkThreads := make([]domain.ThreadID, 0, len(linkBranches))
+	for i, branch := range linkBranches {
+		proj, err := h.Engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+			WorkspaceRoot: repoWithOrigin(t, fmt.Sprintf("https://gitlab.example/team/link-%d.git", i+1)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		th := h.CreateThread("link-"+branch, func(in *orchestrator.CreateThreadInput) {
+			in.ProjectID = proj.ID
+			in.Branch = branch
+		})
+		linkThreads = append(linkThreads, th.Thread.ID)
+	}
+
+	var (
+		refreshInFlight, refreshMax atomic.Int32
+		linkInFlight, linkMax       atomic.Int32
+		refreshArrived, linkArrived atomic.Int32
+		refreshReady                = make(chan struct{})
+		linkReady                   = make(chan struct{})
+	)
+	waitForPeers := func(arrived *atomic.Int32, target int32, ready chan struct{}) {
+		if arrived.Add(1) == target {
+			close(ready)
+		}
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Errorf("timed out waiting for %d concurrent repository polls", target)
+		}
+	}
+	watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(batch PullRequestBatch) []PullRequestReadResult {
+		if len(batch.Numbers) > 0 {
+			defer trackMaxInFlight(&refreshInFlight, &refreshMax)()
+			waitForPeers(&refreshArrived, int32(len(refreshRepos)), refreshReady)
+			n := batch.Numbers[0]
+			return []PullRequestReadResult{{
+				PullRequestIdentity: PullRequestIdentity{
+					Host:       batch.Host,
+					Repository: batch.Repository,
+					Number:     n,
+					URL:        fmt.Sprintf("https://%s/%s/-/merge_requests/%d", batch.Host, batch.Repository, n),
+				},
+				State:        open,
+				HeadBranch:   "feat",
+				HeadSHA:      "sha1",
+				ChecksPassed: 1,
+				ChecksFailed: []string{},
+			}}
+		}
+		defer trackMaxInFlight(&linkInFlight, &linkMax)()
+		waitForPeers(&linkArrived, int32(len(linkBranches)), linkReady)
+		b := batch.HeadBranches[0]
+		idx := slices.Index(linkBranches, b) + 1
+		return []PullRequestReadResult{{
+			PullRequestIdentity: PullRequestIdentity{
+				Host:       "gitlab.example",
+				Repository: fmt.Sprintf("team/link-%d", idx),
+				Number:     100 + idx,
+				URL:        fmt.Sprintf("https://gitlab.example/team/link-%d/-/merge_requests/%d", idx, 100+idx),
+			},
+			State:        open,
+			HeadBranch:   b,
+			HeadSHA:      "sha-link",
+			ChecksFailed: []string{},
+		}}
+	}})
+	watcher.now = func() time.Time { return now.Add(time.Minute) }
+
+	watcher.pollOnce(ctx)
+
+	if refreshMax.Load() < 3 || linkMax.Load() < 3 {
+		t.Fatalf("expected 3 concurrent repo polls per phase, got max in-flight refresh=%d link=%d", refreshMax.Load(), linkMax.Load())
+	}
+	for i, repo := range refreshRepos {
+		got, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, refreshThreads[i], "gitlab.example", repo, i+1)
+		if err != nil || !found || got.LastChecks != domain.PullRequestChecksPassed {
+			t.Fatalf("refreshed PR %s#%d = %+v found=%v err=%v", repo, i+1, got, found, err)
+		}
+	}
+	for i := range linkBranches {
+		repo := fmt.Sprintf("team/link-%d", i+1)
+		got, found, err := h.Store.ThreadLinks().GetPullRequest(ctx, linkThreads[i], "gitlab.example", repo, 101+i)
+		if err != nil || !found || got.Source != branchLinkSource {
+			t.Fatalf("linked branch PR %s#%d = %+v found=%v err=%v", repo, 101+i, got, found, err)
+		}
+	}
 }

@@ -12,7 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -410,4 +413,66 @@ func TestGitLabOpenFromBranchPaginatesAndInlineReviewPreservesRenameAndContextLi
 	if !errors.As(err2, &rl) || rlHits != 1 {
 		t.Fatalf("second GitLab ReadPR during router cooldown should not hit server: err=%v hits=%d", err2, rlHits)
 	}
+}
+
+func TestGitLabReadPRConcurrentSubRequestsPreserveCheckOrder(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			delay   = 40 * time.Millisecond
+			project = "/api/v4/projects/team%2Fweb"
+		)
+		var inFlight, maxInFlight atomic.Int32
+		httpClient := &http.Client{Transport: forgeTestTransport(func(w http.ResponseWriter, r *http.Request) {
+			defer trackMaxInFlight(&inFlight, &maxInFlight)()
+			time.Sleep(delay)
+			switch r.URL.EscapedPath() {
+			case project + "/merge_requests/7":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"iid": 7, "web_url": "http://gitlab.local/team/web/-/merge_requests/7",
+					"title": "Parallel MR", "state": "opened", "source_branch": "feat", "target_branch": "main",
+					"sha": fakeHeadSHA, "detailed_merge_status": "mergeable",
+					"head_pipeline": map[string]any{"id": 90, "project_id": 13},
+				})
+			case "/api/v4/projects/13/pipelines/90/jobs":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 1, "name": "unit", "status": "success"},
+					{"id": 2, "name": "lint", "status": "failed"},
+				})
+			case "/api/v4/projects/13/pipelines/90/bridges":
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 3, "name": "downstream", "status": "failed"},
+				})
+			case project + "/merge_requests/7/approvals":
+				_ = json.NewEncoder(w).Encode(map[string]any{"approved": true, "approved_by": []map[string]any{{"user": map[string]any{"username": "bo"}}}})
+			case project + "/merge_requests/7/reviewers":
+				_ = json.NewEncoder(w).Encode([]map[string]any{})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})}
+
+		remote := Remote{Kind: KindGitLab, Host: "forge.example", Repository: "team/web", WebURL: "https://forge.example"}
+		client := newGitLabClient(httpClient, remote, Credential{Secret: "glpat-test"})
+
+		start := time.Now()
+		pr, err := client.ReadPR(t.Context(), "", PullRequestIdentity{Number: 7}, nil)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("ReadPR: %v", err)
+		}
+		if maxInFlight.Load() < 3 || elapsed >= 4*delay {
+			t.Fatalf("GitLab ReadPR did not run sub-requests concurrently: maxInFlight=%d elapsed=%v", maxInFlight.Load(), elapsed)
+		}
+		names := make([]string, 0, len(pr.CheckRuns))
+		for _, c := range pr.CheckRuns {
+			names = append(names, c.Name)
+		}
+		if !slices.Equal(names, []string{"unit", "lint", "downstream"}) {
+			t.Fatalf("check order = %v, want [unit lint downstream]", names)
+		}
+		if pr.ReviewDecision != "APPROVED" || pr.ReviewCount != 1 {
+			t.Fatalf("unexpected review summary: decision=%q count=%d", pr.ReviewDecision, pr.ReviewCount)
+		}
+	})
 }

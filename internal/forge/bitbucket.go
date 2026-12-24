@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -286,8 +287,23 @@ func (b *bitbucketClient) ReadPR(ctx context.Context, cwd string, target PullReq
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
-	statuses, err := bitbucketPages[bitbucketStatus](ctx, b.api, b.prPath(pr.ID)+"/statuses?pagelen="+bitbucketPageSize, 0)
-	if err != nil {
+	var (
+		statuses     []bitbucketStatus
+		mergeability = "unknown"
+	)
+	g, gctx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		statuses, err = bitbucketPages[bitbucketStatus](gctx, b.api, b.prPath(pr.ID)+"/statuses?pagelen="+bitbucketPageSize, 0)
+		return err
+	})
+	if pr.State == "OPEN" {
+		g.Go(func() error {
+			mergeability = b.mergeability(gctx, pr)
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
 		return PullRequestReadResult{}, err
 	}
 	state := bitbucketPRState(pr.State)
@@ -305,7 +321,7 @@ func (b *bitbucketClient) ReadPR(ctx context.Context, cwd string, target PullReq
 		HeadBranch:          pr.Source.Branch.Name,
 		BaseBranch:          pr.Destination.Branch.Name,
 		HeadSHA:             pr.Source.Commit.Hash,
-		Mergeability:        b.mergeability(ctx, pr),
+		Mergeability:        mergeability,
 		CheckRuns:           checks,
 		ChecksPassed:        passed,
 		ChecksPending:       pending,

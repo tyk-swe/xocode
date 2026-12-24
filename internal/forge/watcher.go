@@ -17,11 +17,13 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
-	watchPollInterval = 60 * time.Second
-	branchLinkSource  = domain.PRLinkBranch
+	watchPollInterval       = 60 * time.Second
+	branchLinkSource        = domain.PRLinkBranch
+	maxWatchRepoConcurrency = 4
 )
 
 type Watcher struct {
@@ -147,30 +149,52 @@ func (w *Watcher) linkBranchPullRequests(ctx context.Context, shells []domain.Th
 			byProject[s.ProjectID] = append(byProject[s.ProjectID], s)
 		}
 	}
+	type projectFetch struct {
+		root    string
+		threads []domain.ThreadShell
+		prs     []PullRequestReadResult
+	}
+	fetches := make([]projectFetch, 0, len(byProject))
 	for projectID, threads := range byProject {
-		if ctx.Err() != nil {
-			return
-		}
-		if host := w.projectHost(ctx, roots[projectID], threads, links); w.isHostRateLimited(host) {
-			continue
-		}
-		branches := make([]string, 0, len(threads))
-		for _, t := range threads {
-			branches = append(branches, t.Branch)
-		}
-		slices.Sort(branches)
-		prs, err := w.client.ReadPRs(ctx, roots[projectID], PullRequestBatch{HeadBranches: slices.Compact(branches)})
-		if err != nil {
-			var rl *RateLimitError
-			if errors.As(err, &rl) && rl.Host != "" {
-				w.recordHostRateLimit(rl.Host, rl.ResetAt, nil)
+		fetches = append(fetches, projectFetch{
+			root:    roots[projectID],
+			threads: threads,
+		})
+	}
+	var g errgroup.Group
+	g.SetLimit(maxWatchRepoConcurrency)
+	for i := range fetches {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
 			}
-			if len(prs) == 0 {
-				continue
+			f := &fetches[i]
+			if host := w.projectHost(ctx, f.root, f.threads, links); w.isHostRateLimited(host) {
+				return nil
 			}
-		}
-		for _, pr := range prs {
-			for _, t := range threads {
+			branches := make([]string, 0, len(f.threads))
+			for _, t := range f.threads {
+				branches = append(branches, t.Branch)
+			}
+			slices.Sort(branches)
+			prs, err := w.client.ReadPRs(ctx, f.root, PullRequestBatch{HeadBranches: slices.Compact(branches)})
+			if err != nil {
+				var rl *RateLimitError
+				if errors.As(err, &rl) && rl.Host != "" {
+					w.recordHostRateLimit(rl.Host, rl.ResetAt, nil)
+				}
+				if len(prs) == 0 {
+					return nil
+				}
+			}
+			f.prs = prs
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, f := range fetches {
+		for _, pr := range f.prs {
+			for _, t := range f.threads {
 				if t.Branch == pr.HeadBranch {
 					w.link(ctx, t.ID, pr)
 				}
@@ -233,35 +257,53 @@ func (w *Watcher) refreshPullRequests(ctx context.Context, shells []domain.Threa
 			due[key] = append(due[key], l)
 		}
 	}
+	type repoFetch struct {
+		repo      repository
+		group     []store.ThreadPullRequestLink
+		prs       []PullRequestReadResult
+		rateLimit *RateLimitError
+	}
+	fetches := make([]repoFetch, 0, len(due))
 	for repo, group := range due {
-		if ctx.Err() != nil {
-			return
-		}
-		if w.isHostRateLimited(repo.host) {
-			continue
-		}
-		numbers := make([]int, 0, len(group))
-		for _, l := range group {
-			numbers = append(numbers, l.PR.Number)
-		}
-		slices.Sort(numbers)
-		known := PullRequestIdentity{Host: repo.host, Repository: repo.name, URL: group[0].PR.URL}
-		prs, err := w.client.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: known, Numbers: slices.Compact(numbers)})
-		if err != nil {
-			var rl *RateLimitError
-			if errors.As(err, &rl) {
-				w.recordHostRateLimit(cmp.Or(repo.host, rl.Host), rl.ResetAt, group)
+		fetches = append(fetches, repoFetch{repo: repo, group: group})
+	}
+	var g errgroup.Group
+	g.SetLimit(maxWatchRepoConcurrency)
+	for i := range fetches {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
 			}
-			for _, l := range group {
-				if i := slices.IndexFunc(prs, func(pr PullRequestReadResult) bool { return pr.Number == l.PR.Number }); i >= 0 {
-					w.apply(ctx, l, prs[i], cwds[l.ThreadID])
+			f := &fetches[i]
+			if w.isHostRateLimited(f.repo.host) {
+				return nil
+			}
+			numbers := make([]int, 0, len(f.group))
+			for _, l := range f.group {
+				numbers = append(numbers, l.PR.Number)
+			}
+			slices.Sort(numbers)
+			known := PullRequestIdentity{Host: f.repo.host, Repository: f.repo.name, URL: f.group[0].PR.URL}
+			prs, err := w.client.ReadPRs(ctx, "", PullRequestBatch{PullRequestIdentity: known, Numbers: slices.Compact(numbers)})
+			f.prs = prs
+			if err != nil {
+				var rl *RateLimitError
+				if errors.As(err, &rl) {
+					w.recordHostRateLimit(cmp.Or(f.repo.host, rl.Host), rl.ResetAt, nil)
+					f.rateLimit = rl
 				}
 			}
-			continue
+			return nil
+		})
+	}
+	_ = g.Wait()
+	for _, f := range fetches {
+		if f.rateLimit != nil {
+			w.recordHostRateLimit(cmp.Or(f.repo.host, f.rateLimit.Host), f.rateLimit.ResetAt, f.group)
 		}
-		for _, l := range group {
-			if i := slices.IndexFunc(prs, func(pr PullRequestReadResult) bool { return pr.Number == l.PR.Number }); i >= 0 {
-				w.apply(ctx, l, prs[i], cwds[l.ThreadID])
+		for _, l := range f.group {
+			if i := slices.IndexFunc(f.prs, func(pr PullRequestReadResult) bool { return pr.Number == l.PR.Number }); i >= 0 {
+				w.apply(ctx, l, f.prs[i], cwds[l.ThreadID])
 			}
 		}
 	}

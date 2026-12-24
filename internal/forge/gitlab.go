@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"golang.org/x/sync/errgroup"
 )
 
 type gitLabClient struct {
@@ -211,12 +212,25 @@ func (g *gitLabClient) jobs(ctx context.Context, mr gitLabMR) ([]gitLabJob, erro
 		return nil, nil
 	}
 	pipeline := fmt.Sprintf("/projects/%d/pipelines/%d", mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
-	jobs, err := gitLabPages[gitLabJob](ctx, g.api, pipeline+"/jobs")
-	if err != nil {
+	var (
+		jobs     []gitLabJob
+		triggers []gitLabJob
+	)
+	eg, gctx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		var err error
+		jobs, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/jobs")
+		return err
+	})
+	eg.Go(func() error {
+		var err error
+		triggers, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/bridges")
+		return err
+	})
+	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
-	triggers, err := gitLabPages[gitLabJob](ctx, g.api, pipeline+"/bridges")
-	return append(jobs, triggers...), err
+	return append(jobs, triggers...), nil
 }
 
 func jobPath(job gitLabJob, action string) string {
@@ -250,21 +264,41 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
-	jobs, err := g.jobs(ctx, mr)
-	if err != nil {
+	var (
+		pipelineJobs []gitLabJob
+		triggers     []gitLabJob
+		approvals    struct {
+			Approved   bool                        `json:"approved"`
+			ApprovedBy []struct{ User gitLabUser } `json:"approved_by"`
+		}
+		reviewers []gitLabReviewer
+	)
+	eg, gctx := errgroup.WithContext(ctx)
+	if mr.HeadPipeline != nil {
+		pipeline := fmt.Sprintf("/projects/%d/pipelines/%d", mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
+		eg.Go(func() error {
+			var err error
+			pipelineJobs, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/jobs")
+			return err
+		})
+		eg.Go(func() error {
+			var err error
+			triggers, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/bridges")
+			return err
+		})
+	}
+	eg.Go(func() error {
+		_, err := g.api.do(gctx, http.MethodGet, g.mrPath(mr.IID)+"/approvals", nil, &approvals)
+		return err
+	})
+	eg.Go(func() error {
+		_, err := g.api.do(gctx, http.MethodGet, g.mrPath(mr.IID)+"/reviewers", nil, &reviewers)
+		return err
+	})
+	if err := eg.Wait(); err != nil {
 		return PullRequestReadResult{}, err
 	}
-	var approvals struct {
-		Approved   bool                        `json:"approved"`
-		ApprovedBy []struct{ User gitLabUser } `json:"approved_by"`
-	}
-	if _, err := g.api.do(ctx, http.MethodGet, g.mrPath(mr.IID)+"/approvals", nil, &approvals); err != nil {
-		return PullRequestReadResult{}, err
-	}
-	var reviewers []gitLabReviewer
-	if _, err := g.api.do(ctx, http.MethodGet, g.mrPath(mr.IID)+"/reviewers", nil, &reviewers); err != nil {
-		return PullRequestReadResult{}, err
-	}
+	jobs := append(pipelineJobs, triggers...)
 	res := PullRequestReadResult{
 		PullRequestIdentity: g.identity(mr),
 		Title:               mr.Title,
