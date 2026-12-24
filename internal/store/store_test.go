@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -995,4 +996,135 @@ func TestReconcileAfterProcessLossReportsRetiredRuntimeResponseRequests(t *testi
 	if !reflect.DeepEqual(res.RetiredRequests[tid], []domain.RuntimeRequestID{reqID}) {
 		t.Fatalf("RetiredRequests[%s] = %+v, want [%s]", tid, res.RetiredRequests[tid], reqID)
 	}
+}
+
+func syntheticLargeProjection(itemCount int) domain.ThreadProjection {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	tid := domain.NewThreadID()
+	pid := domain.NewProjectID()
+	runs := make([]domain.Run, 10)
+	for i := range runs {
+		status := domain.RunStatusCompleted
+		if i == 0 {
+			status = domain.RunStatusRolledBack
+		}
+		started := now.Add(time.Duration(i) * time.Minute)
+		completed := started.Add(30 * time.Second)
+		runs[i] = domain.Run{
+			ID:          domain.NewRunID(),
+			ThreadID:    tid,
+			Ordinal:     i + 1,
+			Status:      status,
+			RequestedAt: started,
+			StartedAt:   &started,
+			CompletedAt: &completed,
+		}
+	}
+	cmdOutput := strings.Repeat("PASS ok github.com/tyk-swe/xocode/internal/orchestrator 0.42s\n", 24)
+	diffText := strings.Repeat("@@ -12,7 +12,9 @@ func Handle(ctx context.Context) error {\n- old line\n+ new line\n", 18)
+	assistantText := strings.Repeat("Updated the handler and verified all tests pass across packages. ", 12)
+	exitZero := 0
+
+	items := make([]domain.TurnItem, itemCount)
+	for i := range items {
+		runID := runs[i%len(runs)].ID
+		ts := now.Add(time.Duration(i) * time.Second)
+		item := domain.TurnItem{
+			ID:        domain.NewTurnItemID(),
+			ThreadID:  tid,
+			RunID:     &runID,
+			Ordinal:   i,
+			Status:    domain.TurnItemStatusCompleted,
+			StartedAt: &ts,
+			UpdatedAt: ts,
+		}
+		switch i % 4 {
+		case 0:
+			item.Type = domain.TurnItemUserMessage
+			item.Text = fmt.Sprintf("Implement step %d and verify tests", i)
+		case 1:
+			item.Type = domain.TurnItemCommandExecution
+			item.Command = "go test -race ./internal/..."
+			item.Output = cmdOutput
+			item.ExitCode = &exitZero
+		case 2:
+			item.Type = domain.TurnItemFileChange
+			item.FileName = fmt.Sprintf("internal/pkg/file_%d.go", i)
+			item.DiffStr = diffText
+			item.FileChanges = []domain.FileChangeDetail{{Path: item.FileName, Operation: "edit"}}
+		default:
+			item.Type = domain.TurnItemAssistantMessage
+			item.Text = assistantText
+		}
+		items[i] = item
+	}
+
+	return domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProjectID:          pid,
+			Title:              "Benchmark large thread",
+			ProviderInstanceID: "mock",
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		},
+		Runs:      runs,
+		TurnItems: items,
+		UpdatedAt: now,
+	}
+}
+
+func BenchmarkProjectionStoreUpsert(b *testing.B) {
+	ctx := context.Background()
+	dbPath := filepath.Join(b.TempDir(), "bench.db")
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+
+	proj := syntheticLargeProjection(220)
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		b.Fatalf("seed Upsert: %v", err)
+	}
+	var jsonLen int
+	if err := s.DB().QueryRowContext(ctx, "SELECT length(projection_json) FROM thread_projections WHERE thread_id = ?", string(proj.Thread.ID)).Scan(&jsonLen); err != nil {
+		b.Fatalf("measure projection_json: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		if err := s.Projections().Upsert(ctx, proj, int64(i+2)); err != nil {
+			b.Fatalf("Upsert: %v", err)
+		}
+	}
+	b.ReportMetric(float64(jsonLen), "json-bytes")
+}
+
+func BenchmarkProjectionStoreGet(b *testing.B) {
+	ctx := context.Background()
+	dbPath := filepath.Join(b.TempDir(), "bench.db")
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+
+	proj := syntheticLargeProjection(220)
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		b.Fatalf("seed Upsert: %v", err)
+	}
+	var jsonLen int
+	if err := s.DB().QueryRowContext(ctx, "SELECT length(projection_json) FROM thread_projections WHERE thread_id = ?", string(proj.Thread.ID)).Scan(&jsonLen); err != nil {
+		b.Fatalf("measure projection_json: %v", err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		got, ok, err := s.Projections().Get(ctx, proj.Thread.ID)
+		if err != nil || !ok || len(got.TurnItems) != 220 {
+			b.Fatalf("Get: ok=%v items=%d err=%v", ok, len(got.TurnItems), err)
+		}
+	}
+	b.ReportMetric(float64(jsonLen), "json-bytes")
 }

@@ -21,17 +21,9 @@ type Source struct {
 }
 
 func Items(p domain.ThreadProjection) []*domain.TurnItem {
-	var items []*domain.TurnItem
-	if len(p.VisibleTurnItems) > 0 {
-		items = make([]*domain.TurnItem, len(p.VisibleTurnItems))
-		for i := range p.VisibleTurnItems {
-			items[i] = &p.VisibleTurnItems[i].Item
-		}
-	} else {
-		items = make([]*domain.TurnItem, len(p.TurnItems))
-		for i := range p.TurnItems {
-			items[i] = &p.TurnItems[i]
-		}
+	items := make([]*domain.TurnItem, len(p.TurnItems))
+	for i := range p.TurnItems {
+		items[i] = &p.TurnItems[i]
 	}
 	mirrored := make(map[domain.MessageID]bool)
 	for _, item := range items {

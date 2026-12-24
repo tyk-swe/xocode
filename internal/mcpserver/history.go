@@ -88,12 +88,13 @@ func (b *toolkitBuilder) handleThreadRead(ctx context.Context, in threadReadInpu
 	maxChars := clampPositiveInt(in.MaxCharsPerItem, 4000, 20000)
 	remaining := 32000
 	forward := in.AfterPosition != nil
-	for i := range len(proj.VisibleTurnItems) {
+	visibleItems := proj.VisibleTurnItems()
+	for i := range len(visibleItems) {
 		idx := i
 		if !forward {
-			idx = len(proj.VisibleTurnItems) - 1 - i
+			idx = len(visibleItems) - 1 - i
 		}
-		row := proj.VisibleTurnItems[idx]
+		row := visibleItems[idx]
 		if !in.matches(row) {
 			continue
 		}
@@ -175,8 +176,9 @@ func pageCoversTerminalTaskResult(task domain.Subagent, child domain.ThreadProje
 	}
 	var targetItem *domain.TurnItem
 	var targetMsgID *domain.MessageID
-	for i := len(child.VisibleTurnItems) - 1; i >= 0; i-- {
-		it := child.VisibleTurnItems[i].Item
+	visibleItems := child.VisibleTurnItems()
+	for i := len(visibleItems) - 1; i >= 0; i-- {
+		it := visibleItems[i].Item
 		if it.RunID == nil || *it.RunID != run.ID {
 			continue
 		}
@@ -197,8 +199,8 @@ func pageCoversTerminalTaskResult(task domain.Subagent, child domain.ThreadProje
 		}
 	}
 	if targetItem == nil && targetMsgID == nil {
-		for i := len(child.VisibleTurnItems) - 1; i >= 0; i-- {
-			it := child.VisibleTurnItems[i].Item
+		for i := len(visibleItems) - 1; i >= 0; i-- {
+			it := visibleItems[i].Item
 			if it.RunID == nil || *it.RunID != run.ID {
 				continue
 			}

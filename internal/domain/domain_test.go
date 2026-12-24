@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -503,5 +504,86 @@ func TestIsSlashCommandAcceptsDottedNamesAndRejectsPaths(t *testing.T) {
 		if IsSlashCommand(input) {
 			t.Fatalf("IsSlashCommand(%q) = true, want false", input)
 		}
+	}
+}
+
+func TestThreadProjectionVisibleTurnItems(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tid := NewThreadID()
+	completedRun := NewRunID()
+	rolledBackRun := NewRunID()
+	cancelledQueuedRun := NewRunID()
+	cancelledStartedRun := NewRunID()
+
+	proj := ThreadProjection{
+		Thread: AppThread{ID: tid, CreatedAt: now, UpdatedAt: now},
+		Runs: []Run{
+			{ID: completedRun, ThreadID: tid, Ordinal: 1, Status: RunStatusCompleted, RequestedAt: now, StartedAt: &now},
+			{ID: rolledBackRun, ThreadID: tid, Ordinal: 2, Status: RunStatusRolledBack, RequestedAt: now, StartedAt: &now},
+			{ID: cancelledQueuedRun, ThreadID: tid, Ordinal: 3, Status: RunStatusCancelled, RequestedAt: now},
+			{ID: cancelledStartedRun, ThreadID: tid, Ordinal: 4, Status: RunStatusCancelled, RequestedAt: now, StartedAt: &now},
+		},
+		TurnItems: []TurnItem{
+			{ID: "item-1", ThreadID: tid, RunID: &completedRun, Type: TurnItemUserMessage, Text: "visible"},
+			{ID: "item-2", ThreadID: tid, RunID: &rolledBackRun, Type: TurnItemAssistantMessage, Text: "rolled back"},
+			{ID: "item-3", ThreadID: tid, RunID: &cancelledQueuedRun, Type: TurnItemUserMessage, Text: "cancelled queued"},
+			{ID: "item-4", ThreadID: tid, RunID: &cancelledStartedRun, Type: TurnItemAssistantMessage, Text: "cancelled started"},
+			{ID: "item-5", ThreadID: tid, Type: TurnItemSystemNotice, Text: "thread notice"},
+		},
+		UpdatedAt: now,
+	}
+
+	got := proj.VisibleTurnItems()
+	if len(got) != 3 {
+		t.Fatalf("VisibleTurnItems() len = %d, want 3: %+v", len(got), got)
+	}
+	wantIDs := []TurnItemID{"item-1", "item-4", "item-5"}
+	for i, wantID := range wantIDs {
+		row := got[i]
+		if row.Position != i || row.Visibility != "local" || row.SourceThreadID != tid || row.SourceItemID != wantID || row.Item.ID != wantID {
+			t.Fatalf("VisibleTurnItems()[%d] = %+v, want pos=%d visibility=local thread=%s item=%s", i, row, i, tid, wantID)
+		}
+	}
+}
+
+func TestThreadProjectionLegacyVisibleTurnItemsJSONAndNoDuplication(t *testing.T) {
+	t.Parallel()
+	const payloadMarker = "unique-turn-item-payload-marker-93d308b"
+	legacyJSON := `{
+		"thread": {"id": "thr_legacy", "projectId": "prj_1", "title": "Legacy"},
+		"runs": [
+			{"id": "run_keep", "threadId": "thr_legacy", "ordinal": 1, "status": "completed"},
+			{"id": "run_hide", "threadId": "thr_legacy", "ordinal": 2, "status": "rolled_back"}
+		],
+		"turnItems": [
+			{"id": "itm_1", "threadId": "thr_legacy", "runId": "run_keep", "type": "assistant_message", "text": "` + payloadMarker + `"},
+			{"id": "itm_2", "threadId": "thr_legacy", "runId": "run_hide", "type": "assistant_message", "text": "hidden"}
+		],
+		"visibleTurnItems": [
+			{"position": 0, "visibility": "local", "sourceThreadId": "thr_legacy", "sourceItemId": "itm_stale", "item": {"id": "itm_stale", "text": "stale"}}
+		],
+		"updatedAt": "2026-06-01T12:00:00Z"
+	}`
+
+	var decoded ThreadProjection
+	if err := json.Unmarshal([]byte(legacyJSON), &decoded); err != nil {
+		t.Fatalf("Unmarshal legacy projection_json: %v", err)
+	}
+	vis := decoded.VisibleTurnItems()
+	if len(vis) != 1 || vis[0].SourceItemID != "itm_1" || vis[0].Item.Text != payloadMarker || vis[0].Position != 0 {
+		t.Fatalf("VisibleTurnItems() after legacy decode = %+v", vis)
+	}
+
+	marshaled, err := json.Marshal(decoded)
+	if err != nil {
+		t.Fatalf("Marshal projection: %v", err)
+	}
+	raw := string(marshaled)
+	if strings.Contains(raw, `"visibleTurnItems"`) {
+		t.Fatalf("marshaled ThreadProjection must not emit visibleTurnItems: %s", raw)
+	}
+	if count := strings.Count(raw, payloadMarker); count != 1 {
+		t.Fatalf("expected turn item payload to appear once in marshaled JSON, got %d occurrences", count)
 	}
 }
