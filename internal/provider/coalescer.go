@@ -95,11 +95,15 @@ func (c *TextDeltaCoalescer) flush(clearScheduled, complete bool, match func(tex
 		if !match(key, buf) {
 			continue
 		}
+		var text string
+		if complete {
+			text = buf.text.String()
+		}
 		updates = append(updates, TextDeltaUpdate{
 			TurnID:    buf.turnID,
 			ItemID:    buf.itemID,
 			Kind:      buf.kind,
-			Text:      buf.text.String(),
+			Text:      text,
 			Delta:     buf.unflushed.String(),
 			Completed: complete,
 		})
@@ -115,6 +119,16 @@ func (c *TextDeltaCoalescer) flush(clearScheduled, complete bool, match func(tex
 	for _, u := range updates {
 		c.emit(u)
 	}
+}
+
+func (c *TextDeltaCoalescer) Text(turnID, itemID, kind string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	buf := c.buffers[textBufferKey{turnID: turnID, itemID: itemID, kind: kind}]
+	if buf == nil {
+		return ""
+	}
+	return buf.text.String()
 }
 
 func (c *TextDeltaCoalescer) flushDirty() {

@@ -2,6 +2,7 @@ package provider_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -189,6 +191,139 @@ func TestTextDeltaCoalescerCompletionIsPublishedAfterAnInFlightFlush(t *testing.
 	}
 }
 
+func TestTextDeltaCoalescerIntermediateFlushesEmitDeltaOnly(t *testing.T) {
+	t.Parallel()
+	var updates []provider.TextDeltaUpdate
+	var midStreamText string
+	var c *provider.TextDeltaCoalescer
+	c = provider.NewTextDeltaCoalescer(time.Hour, func(u provider.TextDeltaUpdate) {
+		if !u.Completed {
+			midStreamText = c.Text(u.TurnID, u.ItemID, u.Kind)
+		}
+		updates = append(updates, u)
+	})
+	defer c.Close()
+
+	c.Append("t1", "i1", "text", "Hello ")
+	c.FlushPending("t1")
+	c.Append("t1", "i1", "text", "world")
+	c.FlushPending("t1")
+	c.FlushTurn("t1")
+
+	if len(updates) != 3 {
+		t.Fatalf("expected 3 updates (2 intermediate + 1 final), got %d: %+v", len(updates), updates)
+	}
+	if updates[0].Completed || updates[0].Delta != "Hello " || updates[0].Text != "" {
+		t.Fatalf("first intermediate flush = %+v, want empty Text and Delta %q", updates[0], "Hello ")
+	}
+	if updates[1].Completed || updates[1].Delta != "world" || updates[1].Text != "" {
+		t.Fatalf("second intermediate flush = %+v, want empty Text and Delta %q", updates[1], "world")
+	}
+	if midStreamText != "Hello world" {
+		t.Fatalf("coalescer.Text mid-stream = %q, want %q", midStreamText, "Hello world")
+	}
+	if !updates[2].Completed || updates[2].Text != "Hello world" || updates[2].Delta != "" {
+		t.Fatalf("final flush = %+v, want Completed with full Text %q and empty Delta", updates[2], "Hello world")
+	}
+	if got := c.Text("t1", "i1", "text"); got != "" {
+		t.Fatalf("coalescer.Text after FlushTurn = %q, want empty", got)
+	}
+}
+
+func TestTurnScopeEmitCoalescedSkipsIntermediateTurnItemSnapshots(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	startedAt := now.Add(-time.Second)
+	nodeID := domain.NewNodeID()
+	scope := provider.TurnScope{
+		Driver:           domain.DriverClaude,
+		ThreadID:         domain.NewThreadID(),
+		RunID:            domain.NewRunID(),
+		ProviderThreadID: domain.NewProviderThreadID(),
+		ProviderTurnID:   domain.NewProviderTurnID(),
+		StartedAt:        startedAt,
+	}
+
+	emitter := provider.NewEventEmitter(domain.DriverClaude, domain.NewProviderSessionID(), 16)
+	reasonID := domain.NewTurnItemID()
+	msgID := domain.NewMessageID()
+	assistantItemID := domain.AssistantMessageItemID(msgID)
+
+	scope.EmitCoalescedReasoning(emitter, provider.TextDeltaUpdate{
+		TurnID:    scope.ProviderTurnID.String(),
+		ItemID:    reasonID.String(),
+		Kind:      "thinking",
+		Delta:     "step 1",
+		Completed: false,
+	}, reasonID, &nodeID, "native-r1", 1, domain.TurnItemStatusRunning, &startedAt, now)
+
+	scope.EmitCoalescedAssistant(emitter, provider.TextDeltaUpdate{
+		TurnID:    scope.ProviderTurnID.String(),
+		ItemID:    assistantItemID.String(),
+		Kind:      "text",
+		Delta:     "hello ",
+		Completed: false,
+	}, msgID, assistantItemID, &nodeID, "native-a1", 2, startedAt, &startedAt, true, now)
+
+	scope.EmitCoalescedReasoning(emitter, provider.TextDeltaUpdate{
+		TurnID:    scope.ProviderTurnID.String(),
+		ItemID:    reasonID.String(),
+		Kind:      "thinking",
+		Text:      "step 1 done",
+		Delta:     " done",
+		Completed: true,
+	}, reasonID, &nodeID, "native-r1", 1, domain.TurnItemStatusCompleted, &startedAt, now)
+
+	scope.EmitCoalescedAssistant(emitter, provider.TextDeltaUpdate{
+		TurnID:    scope.ProviderTurnID.String(),
+		ItemID:    assistantItemID.String(),
+		Kind:      "text",
+		Text:      "hello world",
+		Delta:     "world",
+		Completed: true,
+	}, msgID, assistantItemID, &nodeID, "native-a1", 2, startedAt, &startedAt, true, now)
+
+	emitter.Close()
+	var events []provider.ProviderEvent
+	for ev := range emitter.Channel() {
+		events = append(events, ev)
+	}
+
+	if len(events) != 7 {
+		t.Fatalf("expected 7 events (2 intermediate deltas + 2 reasoning completion + 3 assistant completion), got %d: %+v", len(events), events)
+	}
+	if events[0].Type != provider.EventReasoningDelta || events[0].Delta != "step 1" {
+		t.Fatalf("events[0] = %+v, want intermediate reasoning delta", events[0])
+	}
+	if events[1].Type != provider.EventTextDelta || events[1].Delta != "hello " {
+		t.Fatalf("events[1] = %+v, want intermediate text delta", events[1])
+	}
+	if events[2].Type != provider.EventReasoningDelta || events[2].Delta != " done" {
+		t.Fatalf("events[2] = %+v, want final reasoning delta", events[2])
+	}
+	if events[3].Type != provider.EventTurnItemUpdated || events[3].TurnItem == nil ||
+		events[3].TurnItem.Text != "step 1 done" || events[3].TurnItem.Streaming ||
+		events[3].TurnItem.Ordinal != 1 || events[3].TurnItem.NodeID == nil || *events[3].TurnItem.NodeID != nodeID ||
+		events[3].TurnItem.NativeItemRef == nil || events[3].TurnItem.NativeItemRef.NativeID != "native-r1" ||
+		events[3].TurnItem.StartedAt == nil || events[3].TurnItem.CompletedAt == nil {
+		t.Fatalf("events[3] = %+v, want completed reasoning TurnItemUpdated with full metadata", events[3])
+	}
+	if events[4].Type != provider.EventTextDelta || events[4].Delta != "world" {
+		t.Fatalf("events[4] = %+v, want final text delta", events[4])
+	}
+	if events[5].Type != provider.EventMessageUpdated || events[5].Message == nil || events[5].Message.Text != "hello world" {
+		t.Fatalf("events[5] = %+v, want final MessageUpdated with full text", events[5])
+	}
+	if events[6].Type != provider.EventTurnItemUpdated || events[6].TurnItem == nil ||
+		events[6].TurnItem.Text != "hello world" || events[6].TurnItem.Streaming ||
+		events[6].TurnItem.Status != domain.TurnItemStatusCompleted ||
+		events[6].TurnItem.Ordinal != 2 || events[6].TurnItem.NodeID == nil || *events[6].TurnItem.NodeID != nodeID ||
+		events[6].TurnItem.NativeItemRef == nil || events[6].TurnItem.NativeItemRef.NativeID != "native-a1" ||
+		events[6].TurnItem.StartedAt == nil || events[6].TurnItem.CompletedAt == nil {
+		t.Fatalf("events[6] = %+v, want completed assistant TurnItemUpdated with full metadata", events[6])
+	}
+}
+
 func TestEnsureBaseEnvPreservesHostEnvAndAppliesOverrides(t *testing.T) {
 	t.Setenv("XOCODE_HOST_TEST_VAR", "host-val")
 	merged := provider.EnsureBaseEnv([]string{"XOCODE_CUSTOM_OVERRIDE=custom-val"})
@@ -329,4 +464,45 @@ func TestProbeVersionFallsBackWithoutSubcommandExtraArgs(t *testing.T) {
 	if ver != "fake-cli 1.2.3" {
 		t.Fatalf("ProbeVersion = %q, want fake-cli 1.2.3", ver)
 	}
+}
+
+func BenchmarkTextDeltaCoalescerStreaming(b *testing.B) {
+	chunk := strings.Repeat("a", 150)
+	const flushes = 400
+	now := time.Now().UTC()
+	msgID := domain.NewMessageID()
+	itemID := domain.AssistantMessageItemID(msgID)
+	nodeID := domain.NewNodeID()
+	scope := provider.TurnScope{
+		Driver:           domain.DriverClaude,
+		ThreadID:         domain.NewThreadID(),
+		RunID:            domain.NewRunID(),
+		ProviderThreadID: domain.NewProviderThreadID(),
+		ProviderTurnID:   domain.NewProviderTurnID(),
+		StartedAt:        now,
+	}
+
+	b.ReportAllocs()
+	var totalBytes int64
+	for b.Loop() {
+		emitter := provider.NewEventEmitter(domain.DriverClaude, domain.NewProviderSessionID(), flushes*2+8)
+		c := provider.NewTextDeltaCoalescer(time.Hour, func(u provider.TextDeltaUpdate) {
+			scope.EmitCoalescedAssistant(emitter, u, msgID, itemID, &nodeID, "native-1", 1, now, &now, true, now)
+		})
+		for range flushes {
+			c.Append("turn-1", "item-1", "text", chunk)
+			c.FlushPending("turn-1")
+		}
+		c.FlushTurn("turn-1")
+		c.Close()
+		emitter.Close()
+		for ev := range emitter.Channel() {
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				b.Fatal(err)
+			}
+			totalBytes += int64(len(raw))
+		}
+	}
+	b.ReportMetric(float64(totalBytes)/float64(b.N), "emitted-B/op")
 }
