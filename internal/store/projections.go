@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -52,47 +54,184 @@ func (s *ProjectionStore) Upsert(
 	if proj.Thread.Lineage.WorkflowStep {
 		wfStep = 1
 	}
-	_, err = s.exec.ExecContext(
-		ctx,
-		`INSERT INTO thread_projections (
-			thread_id, project_id, root_thread_id, parent_thread_id,
-			relationship_to_parent, workflow_step, status, worktree_path,
-			last_sequence, shell_json, projection_json,
-			created_at, updated_at, archived_at, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(thread_id) DO UPDATE SET
-			project_id = excluded.project_id,
-			root_thread_id = excluded.root_thread_id,
-			parent_thread_id = excluded.parent_thread_id,
-			relationship_to_parent = excluded.relationship_to_parent,
-			workflow_step = excluded.workflow_step,
-			status = excluded.status,
-			worktree_path = excluded.worktree_path,
-			last_sequence = MAX(thread_projections.last_sequence, excluded.last_sequence),
-			shell_json = excluded.shell_json,
-			projection_json = excluded.projection_json,
-			updated_at = excluded.updated_at,
-			archived_at = excluded.archived_at,
-			deleted_at = excluded.deleted_at`,
-		string(proj.Thread.ID),
-		string(proj.Thread.ProjectID),
-		string(proj.Thread.Lineage.RootThreadID),
-		nullStringPtr(proj.Thread.Lineage.ParentThreadID),
-		nullStringPtr(proj.Thread.Lineage.RelationshipToParent),
-		wfStep,
-		string(shell.Status),
-		nullString(proj.Thread.WorktreePath),
-		lastSequence,
-		string(shellBytes),
-		string(projBytes),
-		formatTime(proj.Thread.CreatedAt),
-		formatTime(proj.UpdatedAt),
-		formatNullTime(proj.Thread.ArchivedAt),
-		formatNullTime(proj.Thread.DeletedAt),
+	return withExecTx(ctx, s.exec, func(exec dbExecutor) error {
+		_, err = exec.ExecContext(
+			ctx,
+			`INSERT INTO thread_projections (
+				thread_id, project_id, root_thread_id, parent_thread_id,
+				relationship_to_parent, workflow_step, status, worktree_path,
+				last_sequence, shell_json, projection_json,
+				created_at, updated_at, archived_at, deleted_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(thread_id) DO UPDATE SET
+				project_id = excluded.project_id,
+				root_thread_id = excluded.root_thread_id,
+				parent_thread_id = excluded.parent_thread_id,
+				relationship_to_parent = excluded.relationship_to_parent,
+				workflow_step = excluded.workflow_step,
+				status = excluded.status,
+				worktree_path = excluded.worktree_path,
+				last_sequence = MAX(thread_projections.last_sequence, excluded.last_sequence),
+				shell_json = excluded.shell_json,
+				projection_json = excluded.projection_json,
+				updated_at = excluded.updated_at,
+				archived_at = excluded.archived_at,
+				deleted_at = excluded.deleted_at`,
+			string(proj.Thread.ID),
+			string(proj.Thread.ProjectID),
+			string(proj.Thread.Lineage.RootThreadID),
+			nullStringPtr(proj.Thread.Lineage.ParentThreadID),
+			nullStringPtr(proj.Thread.Lineage.RelationshipToParent),
+			wfStep,
+			string(shell.Status),
+			nullString(proj.Thread.WorktreePath),
+			lastSequence,
+			string(shellBytes),
+			string(projBytes),
+			formatTime(proj.Thread.CreatedAt),
+			formatTime(proj.UpdatedAt),
+			formatNullTime(proj.Thread.ArchivedAt),
+			formatNullTime(proj.Thread.DeletedAt),
+		)
+		if err != nil {
+			return fmt.Errorf("projection store upsert (%s): %w", proj.Thread.ID, err)
+		}
+		if err := syncThreadSearchDocs(ctx, exec, proj); err != nil {
+			return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
+		}
+		return nil
+	})
+}
+
+type searchDocRow struct {
+	itemID     string
+	projectID  string
+	source     string
+	msgOrdinal int
+	text       string
+	textLower  string
+	createdAt  string
+}
+
+func visibleSearchDocs(proj domain.ThreadProjection) map[string]searchDocRow {
+	if proj.Thread.DeletedAt != nil || len(proj.Messages) == 0 {
+		return nil
+	}
+	hidden := domain.HiddenRuns(proj.Runs)
+	desired := make(map[string]searchDocRow, len(proj.Messages))
+	projectID := string(proj.Thread.ProjectID)
+	for i, msg := range proj.Messages {
+		if hidden(msg.RunID) || msg.Text == "" {
+			continue
+		}
+		itemID := string(msg.ID)
+		desired[itemID] = searchDocRow{
+			itemID:     itemID,
+			projectID:  projectID,
+			source:     string(msg.Role),
+			msgOrdinal: i,
+			text:       msg.Text,
+			textLower:  strings.ToLower(msg.Text),
+			createdAt:  formatTime(msg.CreatedAt),
+		}
+	}
+	return desired
+}
+
+func syncThreadSearchDocs(ctx context.Context, exec dbExecutor, proj domain.ThreadProjection) error {
+	threadID := string(proj.Thread.ID)
+	desired := visibleSearchDocs(proj)
+
+	existingRows, err := queryRows(
+		ctx, exec, "list thread search docs",
+		func(r rowScanner) (searchDocRow, error) {
+			var row searchDocRow
+			err := r.Scan(&row.itemID, &row.projectID, &row.source, &row.msgOrdinal, &row.text, &row.textLower, &row.createdAt)
+			return row, err
+		},
+		`SELECT item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+		FROM thread_search_docs
+		WHERE thread_id = ?`,
+		threadID,
 	)
 	if err != nil {
-		return fmt.Errorf("projection store upsert (%s): %w", proj.Thread.ID, err)
+		return err
 	}
+
+	if len(desired) == 0 {
+		if len(existingRows) == 0 {
+			return nil
+		}
+		_, err := exec.ExecContext(ctx, "DELETE FROM thread_search_docs WHERE thread_id = ?", threadID)
+		return err
+	}
+
+	existing := make(map[string]searchDocRow, len(existingRows))
+	for _, row := range existingRows {
+		existing[row.itemID] = row
+		if _, keep := desired[row.itemID]; !keep {
+			if _, err := exec.ExecContext(
+				ctx,
+				"DELETE FROM thread_search_docs WHERE thread_id = ? AND item_id = ?",
+				threadID, row.itemID,
+			); err != nil {
+				return err
+			}
+		}
+	}
+
+	for _, doc := range desired {
+		prev, ok := existing[doc.itemID]
+		if !ok {
+			if _, err := exec.ExecContext(
+				ctx,
+				`INSERT INTO thread_search_docs (
+					thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		if prev == doc {
+			continue
+		}
+		if _, err := exec.ExecContext(
+			ctx,
+			`UPDATE thread_search_docs
+			SET project_id = ?, source = ?, msg_ordinal = ?, text = ?, text_lower = ?, created_at = ?
+			WHERE thread_id = ? AND item_id = ?`,
+			doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt, threadID, doc.itemID,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func withExecTx(ctx context.Context, exec dbExecutor, fn func(dbExecutor) error) error {
+	db, ok := exec.(*sql.DB)
+	if !ok {
+		return fn(exec)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: begin tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("store: commit tx: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -153,41 +292,46 @@ func (s *ProjectionStore) ListShells(
 	return queryRows(ctx, s.exec, "projection store list shells", scanJSON[domain.ThreadShell](nil), query, args...)
 }
 
-func (filter ThreadListFilter) selectThreads(columns string) (string, []any) {
+func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 	var where []string
 	var args []any
 
 	if !filter.IncludeDeleted {
-		where = append(where, "deleted_at IS NULL")
+		where = append(where, prefix+"deleted_at IS NULL")
 	}
 	if !filter.IncludeArchived {
-		where = append(where, "archived_at IS NULL")
+		where = append(where, prefix+"archived_at IS NULL")
 	}
 	if !filter.IncludeSubagents {
-		where = append(where, "(relationship_to_parent IS NULL OR relationship_to_parent != 'subagent')", "workflow_step = 0")
+		where = append(where, "("+prefix+"relationship_to_parent IS NULL OR "+prefix+"relationship_to_parent != 'subagent')", prefix+"workflow_step = 0")
 	}
 	if filter.ProjectID != "" {
-		where, args = append(where, "project_id = ?"), append(args, string(filter.ProjectID))
+		where, args = append(where, prefix+"project_id = ?"), append(args, string(filter.ProjectID))
 	}
 	if filter.ParentThreadID != "" {
-		where, args = append(where, "parent_thread_id = ?"), append(args, string(filter.ParentThreadID))
+		where, args = append(where, prefix+"parent_thread_id = ?"), append(args, string(filter.ParentThreadID))
 	}
 	if filter.RootThreadID != "" {
-		where, args = append(where, "root_thread_id = ?"), append(args, string(filter.RootThreadID))
+		where, args = append(where, prefix+"root_thread_id = ?"), append(args, string(filter.RootThreadID))
 	}
 	if filter.ThreadID != "" {
-		where, args = append(where, "thread_id = ?"), append(args, string(filter.ThreadID))
+		where, args = append(where, prefix+"thread_id = ?"), append(args, string(filter.ThreadID))
 	}
 	if filter.Busy {
-		where = append(where, "(json_extract(shell_json, '$.activeRunId') IS NOT NULL OR "+
-			"json_extract(shell_json, '$.queuedRunCount') > COALESCE(json_extract(shell_json, '$.heldQueuedRunCount'), 0) OR "+
-			"COALESCE(json_extract(shell_json, '$.runningTaskCount'), 0) > 0 OR "+
-			"COALESCE(json_extract(shell_json, '$.runningNativeCount'), 0) > 0)")
+		where = append(where, "(json_extract("+prefix+"shell_json, '$.activeRunId') IS NOT NULL OR "+
+			"json_extract("+prefix+"shell_json, '$.queuedRunCount') > COALESCE(json_extract("+prefix+"shell_json, '$.heldQueuedRunCount'), 0) OR "+
+			"COALESCE(json_extract("+prefix+"shell_json, '$.runningTaskCount'), 0) > 0 OR "+
+			"COALESCE(json_extract("+prefix+"shell_json, '$.runningNativeCount'), 0) > 0)")
 	}
 	if filter.WorktreePath != "" {
-		where, args = append(where, "worktree_path = ?"), append(args, filter.WorktreePath)
+		where, args = append(where, prefix+"worktree_path = ?"), append(args, filter.WorktreePath)
 	}
 
+	return where, args
+}
+
+func (filter ThreadListFilter) selectThreads(columns string) (string, []any) {
+	where, args := filter.whereClauses("")
 	return buildSelect("SELECT "+columns+" FROM thread_projections", where, "updated_at DESC, thread_id ASC", filter.Limit, args)
 }
 
@@ -200,8 +344,13 @@ func (s *ProjectionStore) ListAllProjections(ctx context.Context) ([]domain.Thre
 }
 
 func (s *ProjectionStore) Delete(ctx context.Context, threadID domain.ThreadID) error {
-	if _, err := s.exec.ExecContext(ctx, "DELETE FROM thread_projections WHERE thread_id = ?", string(threadID)); err != nil {
-		return fmt.Errorf("projection store delete (%s): %w", threadID, err)
-	}
-	return nil
+	return withExecTx(ctx, s.exec, func(exec dbExecutor) error {
+		if _, err := exec.ExecContext(ctx, "DELETE FROM thread_search_docs WHERE thread_id = ?", string(threadID)); err != nil {
+			return fmt.Errorf("projection store delete search docs (%s): %w", threadID, err)
+		}
+		if _, err := exec.ExecContext(ctx, "DELETE FROM thread_projections WHERE thread_id = ?", string(threadID)); err != nil {
+			return fmt.Errorf("projection store delete (%s): %w", threadID, err)
+		}
+		return nil
+	})
 }

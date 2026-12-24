@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1127,4 +1128,260 @@ func BenchmarkProjectionStoreGet(b *testing.B) {
 		}
 	}
 	b.ReportMetric(float64(jsonLen), "json-bytes")
+}
+
+func TestThreadSearchMigrationBackfillsExistingProjections(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "pre_m10.db")
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := time.Now().UTC()
+	for _, m := range migrations {
+		if m.version >= 10 {
+			break
+		}
+		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("apply migration %d: %v", m.version, err)
+		}
+		if _, err := rawDB.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d: %v", m.version, err)
+		}
+	}
+
+	pid := domain.NewProjectID()
+	liveID := domain.NewThreadID()
+	archID := domain.NewThreadID()
+	delID := domain.NewThreadID()
+	rolledBackRun := domain.NewRunID()
+	cancelledRun := domain.NewRunID()
+	startedAt := now.Add(-time.Minute)
+	startedCancelledRun := domain.NewRunID()
+
+	insertPreMigrationProjection := func(proj domain.ThreadProjection) {
+		t.Helper()
+		shellBytes, err := json.Marshal(domain.BuildThreadShell(proj))
+		if err != nil {
+			t.Fatalf("marshal shell: %v", err)
+		}
+		projBytes, err := json.Marshal(proj)
+		if err != nil {
+			t.Fatalf("marshal proj: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at
+) VALUES (?, ?, ?, NULL, NULL, 0, 'idle', NULL, 1, ?, ?, ?, ?, ?, ?)`,
+			string(proj.Thread.ID),
+			string(proj.Thread.ProjectID),
+			string(proj.Thread.ID),
+			string(shellBytes),
+			string(projBytes),
+			formatTime(proj.Thread.CreatedAt),
+			formatTime(proj.UpdatedAt),
+			formatNullTime(proj.Thread.ArchivedAt),
+			formatNullTime(proj.Thread.DeletedAt),
+		); err != nil {
+			t.Fatalf("insert pre-migration projection: %v", err)
+		}
+	}
+
+	insertPreMigrationProjection(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: liveID, ProjectID: pid, Title: "Live", CreatedAt: now, UpdatedAt: now},
+		Runs: []domain.Run{
+			{ID: rolledBackRun, ThreadID: liveID, Status: domain.RunStatusRolledBack, RequestedAt: now},
+			{ID: cancelledRun, ThreadID: liveID, Status: domain.RunStatusCancelled, RequestedAt: now},
+			{ID: startedCancelledRun, ThreadID: liveID, Status: domain.RunStatusCancelled, RequestedAt: now, StartedAt: &startedAt},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: "m_vis", ThreadID: liveID, Role: domain.MessageRoleUser, Text: "CAFÉ au lait release", CreatedAt: now},
+			{ID: "m_rb", ThreadID: liveID, RunID: &rolledBackRun, Role: domain.MessageRoleAssistant, Text: "CAFÉ rolled back secret", CreatedAt: now},
+			{ID: "m_can", ThreadID: liveID, RunID: &cancelledRun, Role: domain.MessageRoleUser, Text: "CAFÉ unstarted cancelled", CreatedAt: now},
+			{ID: "m_scan", ThreadID: liveID, RunID: &startedCancelledRun, Role: domain.MessageRoleAssistant, Text: "CAFÉ started cancelled", CreatedAt: now},
+		},
+		UpdatedAt: now,
+	})
+	insertPreMigrationProjection(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: archID, ProjectID: pid, Title: "Archived", CreatedAt: now, UpdatedAt: now, ArchivedAt: &now},
+		Messages: []domain.ConversationMessage{
+			{ID: "m_arch", ThreadID: archID, Role: domain.MessageRoleUser, Text: "Archived CAFÉ note", CreatedAt: now},
+		},
+		UpdatedAt: now,
+	})
+	insertPreMigrationProjection(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: delID, ProjectID: pid, Title: "Deleted", CreatedAt: now, UpdatedAt: now, DeletedAt: &now},
+		Messages: []domain.ConversationMessage{
+			{ID: "m_del", ThreadID: delID, Role: domain.MessageRoleUser, Text: "Deleted CAFÉ note", CreatedAt: now},
+		},
+		UpdatedAt: now,
+	})
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrating db: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	liveMsgs, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid, ThreadID: liveID},
+		Needle:           "café",
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages live: %v", err)
+	}
+	if len(liveMsgs) != 2 || liveMsgs[0].MessageID != "m_scan" || liveMsgs[1].MessageID != "m_vis" {
+		t.Fatalf("expected only visible messages in newest-first order, got %+v", liveMsgs)
+	}
+
+	shortMsgs, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid, ThreadID: liveID},
+		Needle:           "é",
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages short: %v", err)
+	}
+	if len(shortMsgs) != 2 {
+		t.Fatalf("expected 2 short-query matches, got %+v", shortMsgs)
+	}
+
+	crossLive, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid},
+		Needle:           "café",
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages cross live: %v", err)
+	}
+	if len(crossLive) != 1 || crossLive[0].ThreadID != liveID {
+		t.Fatalf("expected only live thread without IncludeArchived, got %+v", crossLive)
+	}
+
+	crossAll, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid, IncludeArchived: true},
+		Needle:           "café",
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages cross archived: %v", err)
+	}
+	if len(crossAll) != 2 {
+		t.Fatalf("expected live and archived threads (excluding deleted), got %+v", crossAll)
+	}
+}
+
+func TestThreadSearchIncrementalSyncAndDelete(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProjectID: pid, Title: "Sync", CreatedAt: now, UpdatedAt: now},
+		Runs:   []domain.Run{{ID: runID, ThreadID: tid, Status: domain.RunStatusCompleted, RequestedAt: now}},
+		Messages: []domain.ConversationMessage{
+			{ID: "m1", ThreadID: tid, Role: domain.MessageRoleUser, Text: "Unchanged Alpha", CreatedAt: now},
+			{ID: "m2", ThreadID: tid, Role: domain.MessageRoleAssistant, Text: "Original Beta", CreatedAt: now},
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Upsert 1: %v", err)
+	}
+
+	var m1RowIDBefore int64
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT rowid FROM thread_search_docs WHERE thread_id = ? AND item_id = 'm1'", string(tid),
+	).Scan(&m1RowIDBefore); err != nil {
+		t.Fatalf("query m1 rowid before: %v", err)
+	}
+
+	proj.Messages[1].Text = "Updated Gamma"
+	proj.Messages = append(proj.Messages, domain.ConversationMessage{
+		ID: "m3", ThreadID: tid, RunID: &runID, Role: domain.MessageRoleAssistant, Text: "Added Delta", CreatedAt: now,
+	})
+	if err := s.Projections().Upsert(ctx, proj, 2); err != nil {
+		t.Fatalf("Upsert 2: %v", err)
+	}
+
+	var m1RowIDAfter int64
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT rowid FROM thread_search_docs WHERE thread_id = ? AND item_id = 'm1'", string(tid),
+	).Scan(&m1RowIDAfter); err != nil {
+		t.Fatalf("query m1 rowid after: %v", err)
+	}
+	if m1RowIDAfter != m1RowIDBefore {
+		t.Fatalf("unchanged message m1 rowid changed from %d to %d", m1RowIDBefore, m1RowIDAfter)
+	}
+
+	if got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ThreadID: tid},
+		Needle:           "original beta",
+		Limit:            5,
+	}); err != nil || len(got) != 0 {
+		t.Fatalf("stale text still matched: %+v, err=%v", got, err)
+	}
+	if got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ThreadID: tid},
+		Needle:           "updated gamma",
+		Limit:            5,
+	}); err != nil || len(got) != 1 || got[0].MessageID != "m2" {
+		t.Fatalf("updated text not matched: %+v, err=%v", got, err)
+	}
+
+	proj.Runs[0].Status = domain.RunStatusRolledBack
+	if err := s.Projections().Upsert(ctx, proj, 3); err != nil {
+		t.Fatalf("Upsert 3 rollback: %v", err)
+	}
+	if got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ThreadID: tid},
+		Needle:           "added delta",
+		Limit:            5,
+	}); err != nil || len(got) != 0 {
+		t.Fatalf("rolled-back message still matched: %+v, err=%v", got, err)
+	}
+
+	if err := s.Projections().Delete(ctx, tid); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	var remaining int
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM thread_search_docs WHERE thread_id = ?", string(tid),
+	).Scan(&remaining); err != nil {
+		t.Fatalf("count search docs after delete: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expected 0 search docs after Delete, got %d", remaining)
+	}
 }
