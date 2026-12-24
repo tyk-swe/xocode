@@ -2893,7 +2893,7 @@ func TestScenario4_TighteningPermissionsDuringARunIsAppliedOrReported(t *testing
 			func(tid domain.ThreadID) domain.Command {
 				return domain.ThreadRuntimeModeSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, RuntimeMode: full}
 			},
-			"", 0},
+			"Looser permissions apply from the next turn", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

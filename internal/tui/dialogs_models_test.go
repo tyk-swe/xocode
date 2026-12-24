@@ -594,3 +594,49 @@ func TestModelDialogsSurviveMissingProvidersAndSmallScreens(t *testing.T) {
 	m = sendKey(t, m, press('t', tea.ModCtrl))
 	assertStrictFrameBounds(t, "effort", m.render(), 40, 12)
 }
+
+func TestModelsDialogModeAdjustedProviderSwitch(t *testing.T) {
+	t.Parallel()
+	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"}, func(fb *fakeBackend) {
+		fb.enforceSwitchMode = true
+		fb.threads["thr_1"].Thread.RuntimeMode = domain.RuntimeModeAuto
+	})
+
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "cx-nova")
+	view := screen(m)
+	if !strings.Contains(view, "uses Auto-accept edits") || strings.Contains(view, "auto-accept-edits") {
+		t.Fatalf("expected plain-language mode hint without raw enum, got:\n%s", view)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	confirmView := screen(m)
+	if !strings.Contains(confirmView, "Confirm switch provider") || !strings.Contains(confirmView, "Auto permissions") || !strings.Contains(confirmView, "accept edits") || strings.Contains(confirmView, "auto-accept-edits") {
+		t.Fatalf("expected confirmation dialog with human-readable labels, got:\n%s", confirmView)
+	}
+	if len(fb.providerSwitchCmds) != 0 || fb.threads["thr_1"].Thread.ProviderInstanceID != "synth-claude" {
+		t.Fatalf("provider must not switch before confirmation")
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.providerSwitchCmds) != 0 || fb.threads["thr_1"].Thread.ProviderInstanceID != "synth-claude" {
+		t.Fatalf("cancelling confirmation must leave provider and modes unchanged")
+	}
+
+	m = leader(t, m, 'm')
+	m = typeText(t, m, "cx-nova")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if len(fb.providerSwitchCmds) != 1 {
+		t.Fatalf("expected 1 atomic ProviderSwitchCommand, got %+v", fb.providerSwitchCmds)
+	}
+	cmd := fb.providerSwitchCmds[0]
+	if cmd.ModelSelection.InstanceID != "synth-codex" || cmd.RuntimeMode == nil || *cmd.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
+		t.Fatalf("unexpected atomic switch command: %+v", cmd)
+	}
+	if thread := m.ActiveProjection().Thread; thread.ProviderInstanceID != "synth-codex" || thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
+		t.Fatalf("thread after confirmed switch = %+v", thread)
+	}
+}

@@ -74,6 +74,7 @@ type fakeBackend struct {
 	interactionSets     []domain.InteractionMode
 	modelSelections     []domain.ModelSelection
 	providerSwitches    []domain.ModelSelection
+	providerSwitchCmds  []domain.ProviderSwitchCommand
 	favorites           []domain.ModelRef
 	favoriteChanges     []favoriteChange
 	defaultTheme        string
@@ -651,6 +652,46 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	switch c := cmd.(type) {
+	case domain.ProviderSwitchCommand:
+		f.mutationOrder = append(f.mutationOrder, "switch:"+string(c.ModelSelection.InstanceID))
+		f.providerSwitchCmds = append(f.providerSwitchCmds, c)
+		if f.failSwitch != nil {
+			return domain.ThreadProjection{}, f.failSwitch
+		}
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		targetRuntime := p.Thread.RuntimeMode
+		if c.RuntimeMode != nil {
+			targetRuntime = *c.RuntimeMode
+		}
+		targetInteraction := p.Thread.InteractionMode
+		if c.InteractionMode != nil {
+			targetInteraction = *c.InteractionMode
+		}
+		if f.enforceSwitchMode {
+			for _, prov := range f.providers {
+				if prov.InstanceID == c.ModelSelection.InstanceID {
+					if !prov.Capabilities.SupportsRuntimeMode(targetRuntime) {
+						return domain.ThreadProjection{}, fmt.Errorf("provider %s does not support runtime mode %q", c.ModelSelection.InstanceID, domain.RuntimeModeInfoFor(targetRuntime).Label)
+					}
+					if !prov.Capabilities.SupportsInteractionMode(targetInteraction) {
+						return domain.ThreadProjection{}, fmt.Errorf("provider %s does not support interaction mode %q", c.ModelSelection.InstanceID, domain.InteractionModeInfoFor(targetInteraction).Label)
+					}
+				}
+			}
+		}
+		f.providerSwitches = append(f.providerSwitches, c.ModelSelection)
+		p.Thread.ProviderInstanceID = c.ModelSelection.InstanceID
+		p.Thread.ModelSelection = c.ModelSelection
+		if c.RuntimeMode != nil {
+			p.Thread.RuntimeMode = *c.RuntimeMode
+		}
+		if c.InteractionMode != nil {
+			p.Thread.InteractionMode = *c.InteractionMode
+		}
+		return *p, nil
 	case domain.ThreadArchiveCommand:
 		f.archivedThreads = append(f.archivedThreads, c.ThreadID)
 		if p, ok := f.threads[c.ThreadID]; ok {
@@ -3547,9 +3588,10 @@ func TestFollowUpQueuesWithoutNativeSteeringAndSwitchRequiresCompatiblePermissio
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "acp-default")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.ActiveProjection().Thread.ProviderInstanceID != "claude" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeFullAccess || len(fb.mutationOrder) != 0 || !strings.Contains(m.toastText, "permission mode") {
-		t.Fatalf("incompatible selection changed the thread or gave no guidance, mutations %v, notice %q", fb.mutationOrder, m.toastText)
+	if m.ActiveProjection().Thread.ProviderInstanceID != "claude" || m.ActiveProjection().Thread.RuntimeMode != domain.RuntimeModeFullAccess || len(fb.mutationOrder) != 0 || !strings.Contains(screen(m), "Confirm switch provider") {
+		t.Fatalf("incompatible selection must require confirmation before mutating, mutations %v, screen:\n%s", fb.mutationOrder, screen(m))
 	}
+	m = sendKey(t, m, press(tea.KeyEscape))
 	m, cmd := m.setPermissions(domain.RuntimeModeApprovalRequired)
 	m = runCmd(t, m, cmd)
 	m = leader(t, m, 'm')
@@ -6757,4 +6799,51 @@ func TestErrorFormattingAndRecentErrorLog(t *testing.T) {
 	m = typeText(t, m, "/errors")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Recent errors", "UNIQUE_END_MARKER"}, nil)
+}
+
+func TestMidRunPermissionLooseningShowsComposerNoticeUntilSettled(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	runID := domain.RunID("run_active_loosen")
+	attemptID := domain.RunAttemptID("att_active_loosen")
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		p.Thread.RuntimeMode = domain.RuntimeModeFullAccess
+		p.Runs = append(p.Runs, domain.Run{
+			ID:              runID,
+			ThreadID:        p.Thread.ID,
+			Ordinal:         2,
+			ActiveAttemptID: &attemptID,
+			Status:          domain.RunStatusRunning,
+		})
+		p.Attempts = append(p.Attempts, domain.RunAttempt{
+			ID:    attemptID,
+			RunID: runID,
+			StartedModes: &domain.StartedModes{
+				RuntimeMode:     domain.RuntimeModeApprovalRequired,
+				InteractionMode: domain.InteractionModeDefault,
+			},
+		})
+		p.TurnItems = append(p.TurnItems, domain.TurnItem{
+			ID:       "itm_loosen_notice",
+			Type:     domain.TurnItemSystemNotice,
+			ThreadID: p.Thread.ID,
+			RunID:    &runID,
+			Status:   domain.TurnItemStatusCompleted,
+			Text:     "Looser permissions apply from the next turn. The running turn keeps stricter permissions",
+		})
+	})
+
+	assertScreen(t, m, []string{"looser mode next turn", "Looser permissions apply from the next turn"}, nil)
+
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		for i := range p.Runs {
+			if p.Runs[i].ID == runID {
+				p.Runs[i].Status = domain.RunStatusCompleted
+			}
+		}
+	})
+	assertScreen(t, m, nil, []string{"looser mode next turn"})
 }

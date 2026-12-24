@@ -347,8 +347,32 @@ func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.Pro
 		return SwitchProviderResult{}, fmt.Errorf("%w: cannot switch provider while run %s is %s", ErrActiveRunInProgress, active.ID, active.Status)
 	}
 
-	if err := p.ValidateModes(proj.Thread.RuntimeMode, proj.Thread.InteractionMode, tgtInst, caps); err != nil {
+	targetRuntime := proj.Thread.RuntimeMode
+	if cmd.RuntimeMode != nil {
+		targetRuntime = *cmd.RuntimeMode
+	}
+	targetInteraction := proj.Thread.InteractionMode
+	if cmd.InteractionMode != nil {
+		targetInteraction = *cmd.InteractionMode
+	}
+
+	if err := p.ValidateModes(targetRuntime, targetInteraction, tgtInst, caps); err != nil {
 		return SwitchProviderResult{}, err
+	}
+
+	if cmd.RuntimeMode != nil && *cmd.RuntimeMode != proj.Thread.RuntimeMode {
+		if err := change.emit(domain.EventThreadRuntimeModeUpdated, ThreadRuntimeModeUpdatedPayload{
+			RuntimeMode: *cmd.RuntimeMode,
+		}, nil, nil); err != nil {
+			return SwitchProviderResult{}, err
+		}
+	}
+	if cmd.InteractionMode != nil && *cmd.InteractionMode != proj.Thread.InteractionMode {
+		if err := change.emit(domain.EventThreadInteractionModeUpdated, ThreadInteractionModeUpdatedPayload{
+			InteractionMode: *cmd.InteractionMode,
+		}, nil, nil); err != nil {
+			return SwitchProviderResult{}, err
+		}
 	}
 
 	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{

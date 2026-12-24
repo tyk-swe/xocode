@@ -384,6 +384,22 @@ func (m Model) applySelectionCmd(threadID domain.ThreadID, sel domain.ModelSelec
 	})
 }
 
+func (m Model) switchProviderWithModesCmd(
+	threadID domain.ThreadID,
+	sel domain.ModelSelection,
+	runtimeMode *domain.RuntimeMode,
+	interactionMode *domain.InteractionMode,
+	notice string,
+) tea.Cmd {
+	cmd := domain.ProviderSwitchCommand{
+		BaseCommand:     domain.NewBaseCommand(threadID, domain.CmdProviderSwitch),
+		ModelSelection:  sel,
+		RuntimeMode:     runtimeMode,
+		InteractionMode: interactionMode,
+	}
+	return m.dispatchActionCmd(notice, true, cmd)
+}
+
 func (m Model) respondRuntimeRequestCmd(cmd domain.RuntimeRequestRespondCommand) tea.Cmd {
 	return m.dispatchActionCmd("", true, cmd)
 }

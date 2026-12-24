@@ -1149,3 +1149,133 @@ func BenchmarkCloneProjection(b *testing.B) {
 		}
 	}
 }
+
+func TestLooseningPermissionsMidRunEmitsSystemNotice(t *testing.T) {
+	t.Parallel()
+	p := CommandPolicy{}
+	now := time.Now().UTC()
+	caps := mock.DefaultCapabilities()
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+	nodeID := domain.NewNodeID()
+
+	activeProj := func(rt domain.RuntimeMode, im domain.InteractionMode) domain.ThreadProjection {
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 tid,
+				ProviderInstanceID: "mock",
+				RuntimeMode:        rt,
+				InteractionMode:    im,
+			},
+			Runs: []domain.Run{{
+				ID:         runID,
+				ThreadID:   tid,
+				Ordinal:    1,
+				RootNodeID: &nodeID,
+				Status:     domain.RunStatusRunning,
+			}},
+		}
+	}
+
+	full := domain.RuntimeModeFullAccess
+	rtChange := newThreadChange(activeProj(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault), domain.NewCommandID(), now)
+	check.NoError(t, p.DecideRuntimePolicyUpdate(rtChange, runtimePolicyUpdate{ThreadID: tid, RuntimeMode: &full}, caps), "loosen runtime mode")
+	if len(rtChange.effects) != 0 {
+		t.Fatalf("loosening permissions should not enqueue tightening effects, got %+v", rtChange.effects)
+	}
+	if len(rtChange.proj.TurnItems) != 1 || rtChange.proj.TurnItems[0].Type != domain.TurnItemSystemNotice || !strings.Contains(rtChange.proj.TurnItems[0].Text, "next turn") {
+		t.Fatalf("expected durable loosening system notice, got %+v", rtChange.proj.TurnItems)
+	}
+	if rtChange.proj.TurnItems[0].RunID == nil || *rtChange.proj.TurnItems[0].RunID != runID {
+		t.Fatalf("expected notice attached to active run %s, got %+v", runID, rtChange.proj.TurnItems[0].RunID)
+	}
+
+	build := domain.InteractionModeDefault
+	imChange := newThreadChange(activeProj(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan), domain.NewCommandID(), now)
+	check.NoError(t, p.DecideRuntimePolicyUpdate(imChange, runtimePolicyUpdate{ThreadID: tid, InteractionMode: &build}, caps), "loosen interaction mode")
+	if len(imChange.proj.TurnItems) != 1 || imChange.proj.TurnItems[0].Type != domain.TurnItemSystemNotice || !strings.Contains(imChange.proj.TurnItems[0].Text, "next turn") {
+		t.Fatalf("expected durable loosening system notice for interaction mode, got %+v", imChange.proj.TurnItems)
+	}
+
+	idleProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProviderInstanceID: "mock",
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.InteractionModeDefault,
+		},
+	}
+	idleChange := newThreadChange(idleProj, domain.NewCommandID(), now)
+	check.NoError(t, p.DecideRuntimePolicyUpdate(idleChange, runtimePolicyUpdate{ThreadID: tid, RuntimeMode: &full}, caps), "loosen while idle")
+	if len(idleChange.proj.TurnItems) != 0 {
+		t.Fatalf("expected no loosening notice when idle, got %+v", idleChange.proj.TurnItems)
+	}
+}
+
+func TestAtomicProviderSwitchAdjustsModesAndRejectsInvalidWithoutMutation(t *testing.T) {
+	t.Parallel()
+	p := CommandPolicy{}
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	targetCaps := mock.DefaultCapabilities()
+	targetCaps.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{
+		domain.RuntimeModeApprovalRequired,
+		domain.RuntimeModeAutoAcceptEdits,
+		domain.RuntimeModeFullAccess,
+	}
+	targetCaps.RuntimePolicy.SupportedInteractionModes = []domain.InteractionMode{
+		domain.InteractionModeDefault,
+	}
+
+	base := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProviderInstanceID: "source",
+			RuntimeMode:        domain.RuntimeModeAuto,
+			InteractionMode:    domain.InteractionModePlan,
+		},
+	}
+
+	adjRuntime := domain.RuntimeModeAutoAcceptEdits
+	adjInteraction := domain.InteractionModeDefault
+	okChange := newThreadChange(base, domain.NewCommandID(), now)
+	_, err := p.DecideProviderSwitch(okChange, domain.ProviderSwitchCommand{
+		BaseCommand:     domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
+		ModelSelection:  domain.ModelSelection{InstanceID: "target", Model: "target-model"},
+		RuntimeMode:     &adjRuntime,
+		InteractionMode: &adjInteraction,
+	}, "source", targetCaps, 512)
+	check.NoError(t, err, "atomic mode-adjusted switch")
+	if okChange.proj.Thread.ProviderInstanceID != "target" ||
+		okChange.proj.Thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits ||
+		okChange.proj.Thread.InteractionMode != domain.InteractionModeDefault {
+		t.Fatalf("expected atomic provider and mode update, got %+v", okChange.proj.Thread)
+	}
+
+	badRuntime := domain.RuntimeModeAuto
+	failChange := newThreadChange(base, domain.NewCommandID(), now)
+	_, err = p.DecideProviderSwitch(failChange, domain.ProviderSwitchCommand{
+		BaseCommand:     domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
+		ModelSelection:  domain.ModelSelection{InstanceID: "target", Model: "target-model"},
+		RuntimeMode:     &badRuntime,
+		InteractionMode: &adjInteraction,
+	}, "source", targetCaps, 512)
+	if err == nil || !strings.Contains(err.Error(), "Auto") {
+		t.Fatalf("expected human-readable validation error for Auto mode, got %v", err)
+	}
+	if len(failChange.events) != 0 ||
+		failChange.proj.Thread.ProviderInstanceID != "source" ||
+		failChange.proj.Thread.RuntimeMode != domain.RuntimeModeAuto ||
+		failChange.proj.Thread.InteractionMode != domain.InteractionModePlan {
+		t.Fatalf("failed atomic switch must leave provider and modes unchanged, events=%d thread=%+v", len(failChange.events), failChange.proj.Thread)
+	}
+
+	if err := p.ValidateRuntimeMode(domain.RuntimeModeApprovalRequired, "restricted", domain.ProviderCapabilities{
+		RuntimePolicy: domain.RuntimePolicyCapabilities{SupportedRuntimeModes: []domain.RuntimeMode{domain.RuntimeModeFullAccess}},
+	}); err == nil || !strings.Contains(err.Error(), "Supervised") || strings.Contains(err.Error(), "approval-required") {
+		t.Fatalf("expected human-readable label Supervised without raw enum, got %v", err)
+	}
+	if err := p.ValidateInteractionMode(domain.InteractionModePlan, "restricted", targetCaps); err == nil || !strings.Contains(err.Error(), "Plan") || strings.Contains(err.Error(), `"plan"`) {
+		t.Fatalf("expected human-readable label Plan without raw enum, got %v", err)
+	}
+}

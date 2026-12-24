@@ -195,6 +195,7 @@ func (m Model) catalogItem(instance provider.ProbeResult, model provider.ModelIn
 	}
 	switch {
 	case item.Disabled:
+	case item.Hint != "":
 	case model.IsCustom:
 		item.Hint = "custom"
 	case model.IsLegacy:
@@ -276,6 +277,15 @@ func (m Model) modelItem(instance domain.ProviderInstanceID, model provider.Mode
 		item.Disabled, item.Hint = true, blockedProviderHint
 	case m.providerUnavailable(instance):
 		item.Disabled, item.Hint = true, "unavailable"
+	default:
+		current, _, runtimeMode, interactionMode := m.currentSelectionSnapshot()
+		if instance != current {
+			if target := m.findProvider(instance); target != nil {
+				if adjRuntime, adjInteraction, ok := requiredModeAdjustment(target.Capabilities, runtimeMode, interactionMode); ok && (adjRuntime != nil || adjInteraction != nil) {
+					item.Hint = modeAdjustmentHint(adjRuntime, adjInteraction)
+				}
+			}
+		}
 	}
 	return item
 }
@@ -324,11 +334,15 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	_, _, mode, interaction := m.currentSelectionSnapshot()
 	if target := m.findProvider(change.instance); target != nil {
 		caps := target.Capabilities
-		if !caps.SupportsRuntimeMode(mode) {
-			return m, m.setToast(toastError, fmt.Sprintf("Provider %s does not support %s. Choose a supported permission mode first", change.instance, mode))
+		adjRuntime, adjInteraction, ok := requiredModeAdjustment(caps, mode, interaction)
+		if !ok {
+			if !caps.SupportsRuntimeMode(mode) {
+				return m, m.setToast(toastError, fmt.Sprintf("Provider %s does not support %s permissions. Choose a supported permission mode first", providerName(*target), domain.RuntimeModeInfoFor(mode).Label))
+			}
+			return m, m.setToast(toastError, fmt.Sprintf("Provider %s does not support %s mode. Change interaction mode first", providerName(*target), interactionLabel(interaction)))
 		}
-		if !caps.SupportsInteractionMode(interaction) {
-			return m, m.setToast(toastError, fmt.Sprintf("Provider %s does not support %s. Change interaction mode first", change.instance, interaction))
+		if adjRuntime != nil || adjInteraction != nil {
+			return m.confirmModeAdjustedSwitch(*target, change, mode, interaction, adjRuntime, adjInteraction)
 		}
 	}
 	selection := domain.ModelSelection{InstanceID: change.instance, Model: change.model, Options: cloneOptionMap(change.options)}
@@ -345,6 +359,126 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 
 	thread := m.activeProj.Thread
 	return m, m.applySelectionCmd(m.activeThreadID, selection, change.instance != thread.ProviderInstanceID, change.notice)
+}
+
+func (m Model) confirmModeAdjustedSwitch(
+	target provider.ProbeResult,
+	change selectionChange,
+	currentRuntime domain.RuntimeMode,
+	currentInteraction domain.InteractionMode,
+	adjRuntime *domain.RuntimeMode,
+	adjInteraction *domain.InteractionMode,
+) (Model, tea.Cmd) {
+	name := providerName(target)
+	note := fmt.Sprintf("%s does not support %s. Switch to %s with %s?",
+		name,
+		unsupportedModesDescription(currentRuntime, currentInteraction, adjRuntime != nil, adjInteraction != nil),
+		name,
+		adjustedModesDescription(adjRuntime, adjInteraction),
+	)
+	selection := domain.ModelSelection{InstanceID: change.instance, Model: change.model, Options: cloneOptionMap(change.options)}
+	notice := cmp.Or(change.notice, fmt.Sprintf("Switched to %s (%s)", name, adjustedModesDescription(adjRuntime, adjInteraction)))
+	return m.confirm("switch provider", note, func(m Model) (Model, tea.Cmd) {
+		if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
+			m.draft.ProviderID, m.draft.Model = selection.InstanceID, selection.Model
+			m.draft.Options = cloneOptionMap(selection.Options)
+			if adjRuntime != nil {
+				m.draft.RuntimeMode = *adjRuntime
+			}
+			if adjInteraction != nil {
+				m.draft.InteractionMode = *adjInteraction
+			}
+			m.recalculateLayout()
+			return m, m.setToast(toastSuccess, notice)
+		}
+		return m, m.switchProviderWithModesCmd(m.activeThreadID, selection, adjRuntime, adjInteraction, notice)
+	})
+}
+
+func requiredModeAdjustment(
+	caps domain.ProviderCapabilities,
+	currentRuntime domain.RuntimeMode,
+	currentInteraction domain.InteractionMode,
+) (*domain.RuntimeMode, *domain.InteractionMode, bool) {
+	var adjRuntime *domain.RuntimeMode
+	if !caps.SupportsRuntimeMode(currentRuntime) {
+		chosen, ok := fallbackRuntimeMode(caps, currentRuntime)
+		if !ok {
+			return nil, nil, false
+		}
+		adjRuntime = &chosen
+	}
+	var adjInteraction *domain.InteractionMode
+	if !caps.SupportsInteractionMode(currentInteraction) {
+		chosen, ok := fallbackInteractionMode(caps, currentInteraction)
+		if !ok {
+			return nil, nil, false
+		}
+		adjInteraction = &chosen
+	}
+	return adjRuntime, adjInteraction, true
+}
+
+func fallbackRuntimeMode(caps domain.ProviderCapabilities, current domain.RuntimeMode) (domain.RuntimeMode, bool) {
+	var strictest domain.RuntimeMode
+	var strictestFound bool
+	var closestStricter domain.RuntimeMode
+	var closestFound bool
+	for _, spec := range domain.RuntimeModes() {
+		if !caps.SupportsRuntimeMode(spec.Mode) {
+			continue
+		}
+		if !strictestFound {
+			strictest, strictestFound = spec.Mode, true
+		}
+		if domain.IsRuntimeModeAbove(current, spec.Mode) {
+			closestStricter, closestFound = spec.Mode, true
+		}
+	}
+	if closestFound {
+		return closestStricter, true
+	}
+	return strictest, strictestFound
+}
+
+func fallbackInteractionMode(caps domain.ProviderCapabilities, current domain.InteractionMode) (domain.InteractionMode, bool) {
+	for _, candidate := range []domain.InteractionMode{domain.InteractionModeDefault, domain.InteractionModePlan} {
+		if candidate != current && caps.SupportsInteractionMode(candidate) {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func modeAdjustmentHint(adjRuntime *domain.RuntimeMode, adjInteraction *domain.InteractionMode) string {
+	return "uses " + adjustedModesDescription(adjRuntime, adjInteraction)
+}
+
+func adjustedModesDescription(adjRuntime *domain.RuntimeMode, adjInteraction *domain.InteractionMode) string {
+	var parts []string
+	if adjRuntime != nil {
+		parts = append(parts, domain.RuntimeModeInfoFor(*adjRuntime).Label)
+	}
+	if adjInteraction != nil {
+		parts = append(parts, interactionLabel(*adjInteraction)+" mode")
+	}
+	return strings.Join(parts, ", ")
+}
+
+func unsupportedModesDescription(
+	currentRuntime domain.RuntimeMode,
+	currentInteraction domain.InteractionMode,
+	runtimeUnsupported bool,
+	interactionUnsupported bool,
+) string {
+	var parts []string
+	if runtimeUnsupported {
+		parts = append(parts, domain.RuntimeModeInfoFor(currentRuntime).Label+" permissions")
+	}
+	if interactionUnsupported {
+		parts = append(parts, interactionLabel(currentInteraction)+" mode")
+	}
+	return strings.Join(parts, " or ")
 }
 
 func (m Model) openEffort() (Model, tea.Cmd) {

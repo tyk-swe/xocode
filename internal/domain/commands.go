@@ -265,7 +265,9 @@ type ThreadMergeBackCommand struct {
 
 type ProviderSwitchCommand struct {
 	BaseCommand
-	ModelSelection ModelSelection `json:"modelSelection"`
+	ModelSelection  ModelSelection   `json:"modelSelection"`
+	RuntimeMode     *RuntimeMode     `json:"runtimeMode,omitempty"`
+	InteractionMode *InteractionMode `json:"interactionMode,omitempty"`
 }
 
 type MessageDispatchCommand struct {
