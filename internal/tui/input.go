@@ -63,7 +63,9 @@ func (m Model) composerMeta() composer.Meta {
 	} else if m.freshContext {
 		meta.Notice = "New session · esc cancels"
 	} else if p := m.activeProvider(); p != nil && !p.Available {
-		meta.Notice = "unavailable · xocode doctor"
+		meta.Notice = "unavailable · /connect or /doctor"
+	} else if m.providersLoaded && len(m.providers) == 0 {
+		meta.Notice = "no provider · /connect or /doctor"
 	}
 	return meta
 }

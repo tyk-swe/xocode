@@ -107,11 +107,15 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 		if command.Hidden || !m.enabled(command.ID) {
 			continue
 		}
+		suggested := command.Suggested
+		if command.ID == keymap.ConnectOpen && !m.hasAvailableProvider() {
+			suggested = true
+		}
 		items = append(items, dialog.Item[intent]{
 			Category:  command.Category,
 			Title:     command.Title,
 			Hint:      cmp.Or(command.Shortcut(), command.Usage()),
-			Suggested: command.Suggested,
+			Suggested: suggested,
 			Intent:    func(m Model) (Model, tea.Cmd) { return m.run(command.ID, SlashCommand{}) },
 		})
 	}
@@ -305,6 +309,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.selectProviderModel("", sc.Args[0])
 	case keymap.ProvidersOpen:
 		return m.setProvider(sc.Args)
+	case keymap.ConnectOpen:
+		return m.openConnect()
+	case keymap.DoctorOpen:
+		return m.openDoctor()
 	case keymap.ModelsRefresh:
 		m.discoveringModels = true
 		return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))

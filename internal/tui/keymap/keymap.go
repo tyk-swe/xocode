@@ -46,6 +46,8 @@ const (
 	ModelsOpen       ID = "models.open"
 	ModelsRefresh    ID = "models.refresh"
 	ProvidersOpen    ID = "providers.open"
+	ConnectOpen      ID = "connect.open"
+	DoctorOpen       ID = "doctor.open"
 	EffortOpen       ID = "effort.open"
 	EffortCycle      ID = "effort.cycle"
 	SpeedSet         ID = "speed.set"
@@ -184,6 +186,7 @@ var commands = []Command{
 
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
 	{ID: ProvidersOpen, Category: CategoryModel, Title: "Switch provider", Slash: "provider", Args: "[instance] [model]", Hidden: true},
+	{ID: ConnectOpen, Category: CategoryModel, Title: "Connect provider", Slash: "connect", Aliases: []string{"login", "auth"}},
 	{ID: EffortCycle, Category: CategoryModel, Title: "Cycle reasoning effort", Keys: []string{"ctrl+t"}},
 	{ID: EffortOpen, Category: CategoryModel, Title: "Change reasoning effort", Slash: "effort", Args: "[level]"},
 	{ID: SpeedSet, Category: CategoryModel, Title: "Change speed", Slash: "speed", Aliases: []string{"fast"}, Args: "[on|off]"},
@@ -217,6 +220,7 @@ var commands = []Command{
 	{ID: ScrollBottom, Scope: Composer, Category: CategoryView, Title: "Jump to the latest message", Keys: []string{"ctrl+alt+g", "end"}, Hidden: true},
 
 	{ID: CommandsOpen, Category: CategoryApp, Title: "Show commands", Keys: []string{"ctrl+p"}, Hidden: true},
+	{ID: DoctorOpen, Category: CategoryApp, Title: "Run doctor", Slash: "doctor"},
 	{ID: HelpOpen, Category: CategoryApp, Title: "Help", Keys: []string{"?"}, Slash: "help"},
 	{ID: StateRefresh, Category: CategoryApp, Title: "Reload threads and workflows"},
 	{ID: Reconnect, Category: CategoryApp, Title: "Reconnect to server", Slash: "reconnect"},

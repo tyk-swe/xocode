@@ -1,17 +1,25 @@
 package server_test
 
 import (
+	"archive/tar"
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -975,5 +984,108 @@ func TestSubscribeAutoRelaunchesStoppedLocalServer(t *testing.T) {
 	}
 	if c.PID() == 0 || c.PID() == initialPID {
 		t.Fatalf("expected new server PID after auto-relaunch, initial=%d current=%d", initialPID, c.PID())
+	}
+}
+
+func TestServerACPRegistryAndDoctorRPCs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test binary requires unix")
+	}
+	t.Parallel()
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	body := "#!/bin/sh\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"rpc-demo\",\"version\":\"1.0.0\"}}}'\nIFS= read -r _\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"ses_1\"}}'\n"
+	check.NoError(t, tw.WriteHeader(&tar.Header{Name: "bin/rpc-demo", Mode: 0o755, Size: int64(len(body)), Typeflag: tar.TypeReg}), "tar header")
+	_, err := tw.Write([]byte(body))
+	check.NoError(t, err, "tar body")
+	check.NoError(t, tw.Close(), "close tar")
+	check.NoError(t, gz.Close(), "close gz")
+	archive := buf.Bytes()
+	sum := sha256.Sum256(archive)
+	platform := acpregistry.HostPlatform()
+
+	var regSrv *httptest.Server
+	regSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			_ = json.NewEncoder(w).Encode(acpregistry.Index{
+				Version: "1",
+				Agents: []acpregistry.Agent{{
+					ID:          "rpc-demo",
+					Name:        "RPC Demo",
+					Version:     "1.0.0",
+					Description: "Installed over RPC",
+					Distribution: acpregistry.Distribution{
+						Binary: map[acpregistry.Platform]acpregistry.BinaryTarget{
+							platform: {
+								Archive: regSrv.URL + "/rpc-demo.tar.gz",
+								SHA256:  hex.EncodeToString(sum[:]),
+								Cmd:     "./bin/rpc-demo",
+							},
+						},
+					},
+				}},
+			})
+		case "/rpc-demo.tar.gz":
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer regSrv.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	home := t.TempDir()
+	srv, err := server.Start(ctx, home,
+		app.WithDisableCheckpoints(true),
+		app.WithACPRegistryClient(acpregistry.Client{HTTP: regSrv.Client(), IndexURL: regSrv.URL + "/registry.json"}),
+	)
+	check.NoError(t, err, "start server")
+	defer func() { check.NoError(t, srv.Close(), "close server") }()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial server")
+	defer c.Close()
+
+	ui, err := c.TUIBackend(ctx)
+	check.NoError(t, err, "tui backend")
+
+	agents, err := ui.ListACPRegistryAgents(ctx)
+	check.NoError(t, err, "list acp registry agents")
+	if len(agents) != 1 || agents[0].ID != "rpc-demo" || agents[0].InstallsAs != acpregistry.KindBinary || agents[0].Configured {
+		t.Fatalf("unexpected registry agents: %+v", agents)
+	}
+
+	probe, err := ui.InstallACPRegistryAgent(ctx, "rpc-demo")
+	check.NoError(t, err, "install acp registry agent")
+	if probe.InstanceID != "rpc-demo" || !probe.Available {
+		t.Fatalf("expected available probe after RPC install, got %+v", probe)
+	}
+
+	providers, err := ui.ListProviders(ctx)
+	check.NoError(t, err, "list providers after install")
+	found := false
+	for _, p := range providers {
+		if p.InstanceID == "rpc-demo" && p.Available {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected rpc-demo immediately available in ListProviders without restart, got %+v", providers)
+	}
+
+	report, err := ui.Doctor(ctx, false)
+	check.NoError(t, err, "doctor")
+	if !strings.EqualFold(report.IntegrityCheck, "ok") || report.Fix.Applied {
+		t.Fatalf("unexpected doctor report: %+v", report)
+	}
+	fixed, err := ui.Doctor(ctx, true)
+	check.NoError(t, err, "doctor --fix")
+	if !fixed.Fix.Applied || !fixed.Fix.Vacuumed {
+		t.Fatalf("expected doctor fix applied and vacuumed, got %+v", fixed.Fix)
 	}
 }

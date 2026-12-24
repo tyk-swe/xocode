@@ -174,6 +174,22 @@ func (b *TUIBackend) SetFavoriteModel(ctx context.Context, ref domain.ModelRef, 
 	return b.app.SetFavoriteModel(ctx, ref, favorite)
 }
 
+func (b *TUIBackend) Doctor(ctx context.Context, fix bool) (tui.DoctorReport, error) {
+	report, err := b.app.Doctor(ctx, fix)
+	if err != nil {
+		return tui.DoctorReport{}, err
+	}
+	return DoctorReportForTUI(report), nil
+}
+
+func (b *TUIBackend) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent, error) {
+	return b.app.ListACPRegistryAgents(ctx)
+}
+
+func (b *TUIBackend) InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error) {
+	return b.app.InstallACPRegistryAgent(ctx, agentID)
+}
+
 func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {
 	details, err := b.app.WorkflowDetails(ctx, projectID)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/tui"
 )
 
 type OrphanCheckpointRef struct {
@@ -293,4 +294,68 @@ func extractThreadIDFromCheckpointRef(ref string) string {
 		return ""
 	}
 	return tid
+}
+
+func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
+	providers := make([]tui.DoctorProviderSummary, len(report.Providers))
+	for i, p := range report.Providers {
+		providers[i] = tui.DoctorProviderSummary{
+			InstanceID:     p.InstanceID,
+			Driver:         p.Driver,
+			DisplayName:    p.DisplayName,
+			Enabled:        p.Enabled,
+			Installed:      p.Installed,
+			Available:      p.Available,
+			Version:        p.Version,
+			ExecutablePath: p.ExecutablePath,
+			Error:          p.Error,
+		}
+	}
+	orphans := make([]tui.OrphanCheckpointRef, len(report.OrphanCheckpointRefs))
+	for i, ref := range report.OrphanCheckpointRefs {
+		orphans[i] = tui.OrphanCheckpointRef{
+			ProjectID: ref.ProjectID,
+			RepoRoot:  ref.RepoRoot,
+			ThreadID:  ref.ThreadID,
+			Ref:       ref.Ref,
+		}
+	}
+	outbox := make(map[string]int64, len(report.OutboxCounts))
+	for k, v := range report.OutboxCounts {
+		outbox[k] = v
+	}
+	return tui.DoctorReport{
+		HomeDir:        report.HomeDir,
+		ConfigPath:     report.ConfigPath,
+		DBPath:         report.DBPath,
+		DBSizeBytes:    report.DBSizeBytes,
+		IntegrityCheck: report.IntegrityCheck,
+		Healthy:        report.Healthy,
+		Git: tui.DoctorGitStatus{
+			Available: report.Git.Available,
+			Version:   report.Git.Version,
+			Path:      report.Git.Path,
+			Error:     report.Git.Error,
+		},
+		Providers:            providers,
+		ProjectCount:         report.ProjectCount,
+		ThreadCount:          report.ThreadCount,
+		ArchivedThreadCount:  report.ArchivedThreadCount,
+		DeletedThreadCount:   report.DeletedThreadCount,
+		EventCount:           report.EventCount,
+		ReceiptCount:         report.ReceiptCount,
+		OutboxCounts:         outbox,
+		WorkflowRunCount:     report.WorkflowRunCount,
+		PendingWorkflowAsks:  report.PendingWorkflowAsks,
+		OrphanCheckpointRefs: orphans,
+		OrphanAttachments:    slices.Clone(report.OrphanAttachments),
+		Fix: tui.DoctorFixSummary{
+			Applied:              report.Fix.Applied,
+			Vacuumed:             report.Fix.Vacuumed,
+			PrunedOutboxRows:     report.Fix.PrunedOutboxRows,
+			PrunedCheckpointRefs: report.Fix.PrunedCheckpointRefs,
+			PrunedWorktreeRepos:  report.Fix.PrunedWorktreeRepos,
+			PrunedAttachments:    report.Fix.PrunedAttachments,
+		},
+	}
 }

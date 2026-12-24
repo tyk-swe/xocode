@@ -76,3 +76,43 @@ func scrollStep(msg tea.MouseWheelMsg) int {
 		return 0
 	}
 }
+
+type footerSlot struct{ line, from, to, action int }
+
+func actionFooterSlots[I any](actions []Action[I], width int) []footerSlot {
+	room := max(width-2*inset, 1)
+	slots := make([]footerSlot, 0, len(actions))
+	line, from := 0, 0
+	for i, action := range actions {
+		size := lipgloss.Width(action.Label + " " + action.Key)
+		if from > 0 && from+size > room {
+			line, from = line+1, 0
+		}
+		slots = append(slots, footerSlot{line: line, from: from, to: from + size, action: i})
+		from += size + actionGap
+	}
+	return slots
+}
+
+func actionFooterHeight[I any](actions []Action[I], width int) int {
+	slots := actionFooterSlots(actions, width)
+	if len(slots) == 0 {
+		return 0
+	}
+	return slots[len(slots)-1].line + 2
+}
+
+func actionFooterLines[I any](palette ui.Palette, actions []Action[I], width int) []string {
+	label, key := ui.Fg(palette.Text).Bold(true), ui.Fg(palette.Muted)
+	var lines []string
+	for _, slot := range actionFooterSlots(actions, width) {
+		action := actions[slot.action]
+		if slot.line == len(lines) {
+			lines = append(lines, strings.Repeat(" ", inset))
+		} else {
+			lines[slot.line] += strings.Repeat(" ", actionGap)
+		}
+		lines[slot.line] += label.Render(action.Label) + " " + key.Render(action.Key)
+	}
+	return lines
+}

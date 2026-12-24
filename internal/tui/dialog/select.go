@@ -109,7 +109,7 @@ func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 			return s
 		}
 	}
-	if s.cursor = s.nextSelectable(previous-1, 1); s.cursor < 0 {
+	if s.cursor = s.nextSelectable(max(previous, 0)-1, 1); s.cursor < 0 {
 		s.cursor = s.nextSelectable(len(s.rows), -1)
 	}
 	return s
@@ -315,44 +315,16 @@ func (s Select[I]) listHeight(screen Size) int {
 	return max(min(len(s.rows), preferred, available), 1)
 }
 
-type footerSlot struct{ line, from, to, action int }
-
 func (s Select[I]) footerSlots(width int) []footerSlot {
-	room := max(width-2*inset, 1)
-	slots := make([]footerSlot, 0, len(s.actions))
-	line, from := 0, 0
-	for i, action := range s.actions {
-		size := lipgloss.Width(action.Label + " " + action.Key)
-		if from > 0 && from+size > room {
-			line, from = line+1, 0
-		}
-		slots = append(slots, footerSlot{line: line, from: from, to: from + size, action: i})
-		from += size + actionGap
-	}
-	return slots
+	return actionFooterSlots(s.actions, width)
 }
 
 func (s Select[I]) footerHeight(screen Size) int {
-	slots := s.footerSlots(place(screen, s.width, 1).Dx())
-	if len(slots) == 0 {
-		return 0
-	}
-	return slots[len(slots)-1].line + 2
+	return actionFooterHeight(s.actions, place(screen, s.width, 1).Dx())
 }
 
 func (s Select[I]) footerLines(width int) []string {
-	label, key := ui.Fg(s.palette.Text).Bold(true), ui.Fg(s.palette.Muted)
-	var lines []string
-	for _, slot := range s.footerSlots(width) {
-		action := s.actions[slot.action]
-		if slot.line == len(lines) {
-			lines = append(lines, strings.Repeat(" ", inset))
-		} else {
-			lines[slot.line] += strings.Repeat(" ", actionGap)
-		}
-		lines[slot.line] += label.Render(action.Label) + " " + key.Render(action.Key)
-	}
-	return lines
+	return actionFooterLines(s.palette, s.actions, width)
 }
 
 func (s Select[I]) perform(action Action[I]) (Select[I], Result[I]) {

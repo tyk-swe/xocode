@@ -89,7 +89,13 @@ func (m Model) homeBanner(width int) string {
 		return ui.Truncate(warning.Render("△ No project registered · /project add or ctrl+o"), width)
 	}
 	active := m.activeProvider()
-	if active == nil || active.Available {
+	if active == nil {
+		if m.providersLoaded && len(m.providers) == 0 {
+			return ui.Truncate(warning.Render("△ No provider available · run /connect or /doctor"), width)
+		}
+		return ""
+	}
+	if active.Available {
 		return ""
 	}
 	msg := "△ " + providerName(*active) + " unavailable · "
@@ -99,7 +105,7 @@ func (m Model) homeBanner(width int) string {
 			return ui.Truncate(warning.Render(msg+models.Shortcut()+" to choose another provider"), width)
 		}
 	}
-	return ui.Truncate(warning.Render(msg+"run xocode doctor or xocode provider add-acp"), width)
+	return ui.Truncate(warning.Render(msg+"run /connect or /doctor"), width)
 }
 
 func (m Model) homeRecentThreads(width int) string {
