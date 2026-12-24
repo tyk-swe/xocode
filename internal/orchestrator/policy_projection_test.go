@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -275,9 +276,19 @@ func TestApplyEventInPlaceTurnItemUpdatesMatchRebuild(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC().Truncate(time.Millisecond)
 	tid := domain.NewThreadID()
-	rid := domain.NewRunID()
+	runVisible := domain.NewRunID()
+	runCancelUnstarted := domain.NewRunID()
+	runCancelStarted := domain.NewRunID()
+	runRollback := domain.NewRunID()
+	runQueued := domain.NewRunID()
 	itemA := domain.NewTurnItemID()
 	itemB := domain.NewTurnItemID()
+	itemCancelUnstarted := domain.NewTurnItemID()
+	itemCancelStarted := domain.NewTurnItemID()
+	itemRollback := domain.NewTurnItemID()
+	itemQueued := domain.NewTurnItemID()
+	itemReassigned := domain.NewTurnItemID()
+	startedAt := now.Add(5 * time.Second)
 
 	var proj domain.ThreadProjection
 	events := []domain.DomainEvent{}
@@ -287,32 +298,170 @@ func TestApplyEventInPlaceTurnItemUpdatesMatchRebuild(t *testing.T) {
 		events = append(events, ev)
 	}
 	appendEv(domain.EventRunCreated, domain.Run{
-		ID: rid, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now,
+		ID: runVisible, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now, StartedAt: &now,
 	}, now)
 	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
-		Item: domain.TurnItem{ID: itemA, ThreadID: tid, RunID: &rid, Type: domain.TurnItemCommandExecution, Output: "line 1\n", Status: domain.TurnItemStatusRunning},
+		Item: domain.TurnItem{ID: itemA, ThreadID: tid, RunID: &runVisible, Type: domain.TurnItemCommandExecution, Output: "line 1\n", Status: domain.TurnItemStatusRunning},
 	}, now.Add(time.Second))
 	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
-		Item: domain.TurnItem{ID: itemB, ThreadID: tid, RunID: &rid, Type: domain.TurnItemReasoning, Text: "step 1 ", Status: domain.TurnItemStatusRunning},
+		Item: domain.TurnItem{ID: itemB, ThreadID: tid, RunID: &runVisible, Type: domain.TurnItemReasoning, Text: "step 1 ", Status: domain.TurnItemStatusRunning},
 	}, now.Add(2*time.Second))
 	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
-		Item:              domain.TurnItem{ID: itemA, ThreadID: tid, RunID: &rid, Type: domain.TurnItemCommandExecution, Output: "line 2\n", Status: domain.TurnItemStatusRunning},
+		Item:              domain.TurnItem{ID: itemA, ThreadID: tid, RunID: &runVisible, Type: domain.TurnItemCommandExecution, Output: "line 2\n", Status: domain.TurnItemStatusRunning},
 		AppendOutputDelta: true,
 	}, now.Add(3*time.Second))
 	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
-		Item:            domain.TurnItem{ID: itemB, ThreadID: tid, RunID: &rid, Type: domain.TurnItemReasoning, Text: "step 2", Status: domain.TurnItemStatusCompleted},
+		Item:            domain.TurnItem{ID: itemB, ThreadID: tid, RunID: &runVisible, Type: domain.TurnItemReasoning, Text: "step 2", Status: domain.TurnItemStatusCompleted},
 		AppendTextDelta: true,
 	}, now.Add(4*time.Second))
+	appendEv(domain.EventRunUpdated, domain.Run{
+		ID: runVisible, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: now, StartedAt: &now, CompletedAt: &startedAt,
+	}, now.Add(5*time.Second))
+	appendEv(domain.EventRunCreated, domain.Run{
+		ID: runCancelStarted, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusRunning, RequestedAt: startedAt, StartedAt: &startedAt,
+	}, now.Add(6*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemCancelStarted, ThreadID: tid, RunID: &runCancelStarted, Type: domain.TurnItemReasoning, Text: "started then cancelled", Status: domain.TurnItemStatusRunning},
+	}, now.Add(7*time.Second))
+	appendEv(domain.EventRunUpdated, domain.Run{
+		ID: runCancelStarted, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusCancelled, RequestedAt: startedAt, StartedAt: &startedAt,
+	}, now.Add(8*time.Second))
+	appendEv(domain.EventRunCreated, domain.Run{
+		ID: runCancelUnstarted, ThreadID: tid, Ordinal: 3, Status: domain.RunStatusQueued, RequestedAt: now.Add(9 * time.Second),
+	}, now.Add(9*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemCancelUnstarted, ThreadID: tid, RunID: &runCancelUnstarted, Type: domain.TurnItemUserMessage, Text: "queued prompt", Status: domain.TurnItemStatusPending},
+	}, now.Add(10*time.Second))
+	appendEv(domain.EventRunUpdated, domain.Run{
+		ID: runCancelUnstarted, ThreadID: tid, Ordinal: 3, Status: domain.RunStatusCancelled, RequestedAt: now.Add(9 * time.Second),
+	}, now.Add(11*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemCancelUnstarted, ThreadID: tid, RunID: &runCancelUnstarted, Type: domain.TurnItemUserMessage, Text: "updated while hidden", Status: domain.TurnItemStatusCancelled},
+	}, now.Add(12*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemReassigned, ThreadID: tid, RunID: &runCancelUnstarted, Type: domain.TurnItemReasoning, Text: "appended hidden", Status: domain.TurnItemStatusRunning},
+	}, now.Add(13*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemReassigned, ThreadID: tid, RunID: &runVisible, Type: domain.TurnItemReasoning, Text: "moved to visible run", Status: domain.TurnItemStatusCompleted},
+	}, now.Add(14*time.Second))
+	appendEv(domain.EventRunCreated, domain.Run{
+		ID: runQueued, ThreadID: tid, Ordinal: 4, Status: domain.RunStatusQueued, RequestedAt: now.Add(15 * time.Second),
+	}, now.Add(15*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemQueued, ThreadID: tid, RunID: &runQueued, Type: domain.TurnItemUserMessage, InputIntent: domain.InputIntentQueuedTurn, Text: "queued item", Status: domain.TurnItemStatusPending},
+	}, now.Add(16*time.Second))
+	appendEv(domain.EventRunCreated, domain.Run{
+		ID: runRollback, ThreadID: tid, Ordinal: 5, Status: domain.RunStatusCompleted, RequestedAt: now.Add(17 * time.Second), StartedAt: &startedAt,
+	}, now.Add(17*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemRollback, ThreadID: tid, RunID: &runRollback, Type: domain.TurnItemReasoning, Text: "to roll back", Status: domain.TurnItemStatusCompleted},
+	}, now.Add(18*time.Second))
+	appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{ID: itemQueued, ThreadID: tid, RunID: &runQueued, Type: domain.TurnItemUserMessage, InputIntent: domain.InputIntentQueuedTurn, Text: "promoted item", Status: domain.TurnItemStatusRunning},
+	}, now.Add(19*time.Second))
+	appendEv(domain.EventCheckpointRollbackCompleted, CheckpointRollbackCompletedPayload{
+		RequestID:        domain.NewCommandID(),
+		CheckpointID:     domain.NewCheckpointID(),
+		RolledBackRunIDs: []domain.RunID{runRollback},
+	}, now.Add(20*time.Second))
 
+	stored := make([]domain.StoredEvent, len(events))
 	for i, ev := range events {
+		stored[i] = domain.StoredEvent{Sequence: int64(i + 1), Event: ev}
 		if err := ApplyEvent(&proj, ev); err != nil {
 			t.Fatalf("ApplyEvent[%d]: %v", i, err)
 		}
 		rebuilt := CloneProjection(proj)
 		RebuildVisibleTurnItems(&rebuilt)
 		if !reflect.DeepEqual(proj.VisibleTurnItems, rebuilt.VisibleTurnItems) {
-			t.Fatalf("after event %d, VisibleTurnItems diverged from RebuildVisibleTurnItems:\ngot:  %+v\nwant: %+v", i, proj.VisibleTurnItems, rebuilt.VisibleTurnItems)
+			t.Fatalf("after event %d (%s), VisibleTurnItems diverged from RebuildVisibleTurnItems:\ngot:  %+v\nwant: %+v", i, ev.Type, proj.VisibleTurnItems, rebuilt.VisibleTurnItems)
 		}
+	}
+
+	replayed, err := RebuildProjectionFromEvents(stored)
+	check.NoError(t, err, "RebuildProjectionFromEvents")
+	if !reflect.DeepEqual(proj.VisibleTurnItems, replayed.VisibleTurnItems) {
+		t.Fatalf("RebuildProjectionFromEvents VisibleTurnItems diverged from ApplyEvent:\ngot:  %+v\nwant: %+v", replayed.VisibleTurnItems, proj.VisibleTurnItems)
+	}
+}
+
+func TestApplyEventIncrementalVisibleTurnItemsAvoidsPerEventReallocation(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+	hiddenRunID := domain.NewRunID()
+
+	var proj domain.ThreadProjection
+	apply := func(typ domain.EventType, payload any, offset time.Duration) {
+		ev, err := domain.NewDomainEvent(typ, tid, payload, now.Add(offset))
+		check.NoError(t, err, "NewDomainEvent")
+		check.NoError(t, ApplyEvent(&proj, ev), "ApplyEvent")
+	}
+
+	apply(domain.EventThreadCreated, domain.AppThread{
+		ID: tid, ProjectID: domain.NewProjectID(), Title: "Incremental", ProviderInstanceID: "mock", CreatedAt: now, UpdatedAt: now,
+	}, 0)
+	apply(domain.EventRunCreated, domain.Run{
+		ID: runID, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now, StartedAt: &now,
+	}, time.Second)
+	apply(domain.EventRunCreated, domain.Run{
+		ID: hiddenRunID, ThreadID: tid, Ordinal: 2, Status: domain.RunStatusCancelled, RequestedAt: now,
+	}, 2*time.Second)
+
+	const totalItems = 64
+	var prevBase *domain.ProjectedTurnItem
+	reallocs := 0
+	for i := range totalItems {
+		itemID := domain.NewTurnItemID()
+		hadSpareCap := len(proj.VisibleTurnItems) > 0 && len(proj.VisibleTurnItems) < cap(proj.VisibleTurnItems)
+		apply(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID: itemID, ThreadID: tid, RunID: &runID, Type: domain.TurnItemReasoning, Text: "step", Status: domain.TurnItemStatusRunning,
+			},
+		}, time.Duration(i+3)*time.Second)
+		base := &proj.VisibleTurnItems[0]
+		if hadSpareCap && base != prevBase {
+			t.Fatalf("append %d reallocated VisibleTurnItems despite spare capacity", i)
+		}
+		if prevBase != nil && base != prevBase {
+			reallocs++
+		}
+		prevBase = base
+	}
+	if reallocs >= totalItems/2 {
+		t.Fatalf("expected amortized slice growth for %d appends, got %d backing array reallocations", totalItems, reallocs)
+	}
+
+	baseBeforeNonHiddenRunUpdate := &proj.VisibleTurnItems[0]
+	completedAt := now.Add(2 * time.Minute)
+	apply(domain.EventRunUpdated, domain.Run{
+		ID: runID, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusCompleted, RequestedAt: now, StartedAt: &now, CompletedAt: &completedAt,
+	}, 2*time.Minute)
+	if &proj.VisibleTurnItems[0] != baseBeforeNonHiddenRunUpdate {
+		t.Fatal("non-hidden run update reallocated VisibleTurnItems backing array")
+	}
+
+	hiddenItemID := domain.NewTurnItemID()
+	apply(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{
+			ID: hiddenItemID, ThreadID: tid, RunID: &hiddenRunID, Type: domain.TurnItemReasoning, Text: "hidden", Status: domain.TurnItemStatusRunning,
+		},
+	}, 3*time.Minute)
+	apply(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{
+			ID: hiddenItemID, ThreadID: tid, RunID: &hiddenRunID, Type: domain.TurnItemReasoning, Text: " updated", Status: domain.TurnItemStatusCompleted,
+		},
+		AppendTextDelta: true,
+	}, 4*time.Minute)
+	if &proj.VisibleTurnItems[0] != baseBeforeNonHiddenRunUpdate {
+		t.Fatal("hidden item append or update reallocated VisibleTurnItems backing array")
+	}
+
+	rebuilt := CloneProjection(proj)
+	RebuildVisibleTurnItems(&rebuilt)
+	if !reflect.DeepEqual(proj.VisibleTurnItems, rebuilt.VisibleTurnItems) {
+		t.Fatalf("VisibleTurnItems diverged from RebuildVisibleTurnItems")
 	}
 }
 
@@ -1057,5 +1206,161 @@ func TestSettleBlockersDetachPinInteractionAndArchiveRequestCleanup(t *testing.T
 	check.NoError(t, (CommandPolicy{}).DecideThreadArchive(change, domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadArchive)}), "DecideThreadArchive")
 	if change.proj.RuntimeRequests[0].Status != domain.RuntimeRequestCancelled {
 		t.Fatalf("expected archiving to cancel pending runtime request, got %s", change.proj.RuntimeRequests[0].Status)
+	}
+}
+
+func buildProjectionBenchmarkEvents(b *testing.B, itemCount int) []domain.StoredEvent {
+	b.Helper()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tid := domain.NewThreadID()
+	events := make([]domain.StoredEvent, 0, itemCount*3+itemCount/10*4+2)
+	var seq int64
+	appendEv := func(typ domain.EventType, payload any) {
+		seq++
+		ev, err := domain.NewDomainEvent(typ, tid, payload, now.Add(time.Duration(seq)*time.Millisecond))
+		if err != nil {
+			b.Fatalf("NewDomainEvent(%s): %v", typ, err)
+		}
+		events = append(events, domain.StoredEvent{Sequence: seq, Event: ev})
+	}
+
+	appendEv(domain.EventThreadCreated, domain.AppThread{
+		ID:                 tid,
+		ProjectID:          domain.NewProjectID(),
+		Title:              "Benchmark Thread",
+		ProviderInstanceID: "mock",
+		RuntimeMode:        domain.RuntimeModeApprovalRequired,
+		InteractionMode:    domain.InteractionModeDefault,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	})
+
+	var activeRun domain.Run
+	var activeMsgID domain.MessageID
+	runOrdinal := 0
+	startRun := func() {
+		if activeRun.ID != "" {
+			done := activeRun
+			done.Status = domain.RunStatusCompleted
+			ts := now.Add(time.Duration(seq+1) * time.Millisecond)
+			done.CompletedAt = &ts
+			appendEv(domain.EventRunUpdated, done)
+		}
+		runOrdinal++
+		rid := domain.NewRunID()
+		started := now.Add(time.Duration(seq+1) * time.Millisecond)
+		activeRun = domain.Run{
+			ID:          rid,
+			ThreadID:    tid,
+			Ordinal:     runOrdinal,
+			Status:      domain.RunStatusRunning,
+			RequestedAt: started,
+			StartedAt:   &started,
+		}
+		appendEv(domain.EventRunCreated, activeRun)
+		activeMsgID = domain.NewMessageID()
+		appendEv(domain.EventMessageUpdated, MessageUpdatedPayload{
+			Message: domain.ConversationMessage{
+				ID:        activeMsgID,
+				ThreadID:  tid,
+				RunID:     &rid,
+				Role:      domain.MessageRoleAssistant,
+				Text:      "start ",
+				Streaming: true,
+				UpdatedAt: started,
+			},
+			AppendDelta: true,
+		})
+	}
+
+	for i := range itemCount {
+		if i%20 == 0 {
+			startRun()
+		}
+		rid := activeRun.ID
+		itemID := domain.NewTurnItemID()
+		ts := now.Add(time.Duration(seq+1) * time.Millisecond)
+		appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:        itemID,
+				ThreadID:  tid,
+				RunID:     &rid,
+				Type:      domain.TurnItemReasoning,
+				Text:      "chunk 0 ",
+				Streaming: true,
+				Status:    domain.TurnItemStatusRunning,
+				UpdatedAt: ts,
+			},
+		})
+		appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:        itemID,
+				ThreadID:  tid,
+				RunID:     &rid,
+				Type:      domain.TurnItemReasoning,
+				Text:      "chunk 1 ",
+				Streaming: true,
+				Status:    domain.TurnItemStatusRunning,
+				UpdatedAt: ts,
+			},
+			AppendTextDelta: true,
+		})
+		appendEv(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:        itemID,
+				ThreadID:  tid,
+				RunID:     &rid,
+				Type:      domain.TurnItemReasoning,
+				Text:      "chunk 2",
+				Streaming: false,
+				Status:    domain.TurnItemStatusCompleted,
+				UpdatedAt: ts,
+			},
+			AppendTextDelta: true,
+		})
+		appendEv(domain.EventMessageUpdated, MessageUpdatedPayload{
+			Message: domain.ConversationMessage{
+				ID:        activeMsgID,
+				ThreadID:  tid,
+				RunID:     &rid,
+				Role:      domain.MessageRoleAssistant,
+				Text:      "delta ",
+				Streaming: true,
+				UpdatedAt: ts,
+			},
+			AppendDelta: true,
+		})
+	}
+	return events
+}
+
+func BenchmarkApplyEvent(b *testing.B) {
+	for _, n := range []int{100, 500, 2000} {
+		events := buildProjectionBenchmarkEvents(b, n)
+		b.Run(fmt.Sprintf("items=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var proj domain.ThreadProjection
+				for _, se := range events {
+					if err := ApplyEvent(&proj, se.Event); err != nil {
+						b.Fatalf("ApplyEvent: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRebuildProjectionFromEvents(b *testing.B) {
+	for _, n := range []int{100, 500, 2000} {
+		events := buildProjectionBenchmarkEvents(b, n)
+		b.Run(fmt.Sprintf("items=%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := RebuildProjectionFromEvents(events); err != nil {
+					b.Fatalf("RebuildProjectionFromEvents: %v", err)
+				}
+			}
+		})
 	}
 }
