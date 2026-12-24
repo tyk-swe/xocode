@@ -207,7 +207,16 @@ type modelConfig struct {
 	initialThread   domain.ThreadID
 	version         string
 	workspaceGit    WorkspaceGit
+	clipboardReader ClipboardImageReader
 	clipboardWriter func(context.Context, string) error
+}
+
+func WithClipboardImageReader(reader ClipboardImageReader) Option {
+	return func(c *modelConfig) {
+		if reader != nil {
+			c.clipboardReader = reader
+		}
+	}
 }
 
 func WithClipboardWriter(fn func(context.Context, string) error) Option {

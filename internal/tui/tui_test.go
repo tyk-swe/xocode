@@ -5916,3 +5916,155 @@ func TestLargeThreadStreamingAndMetadataUpdatesHoldScrollPosition(t *testing.T) 
 	m.timeline = m.timeline.Bottom()
 	assertScreen(t, m, []string{"Token beta"}, []string{"Jump to latest"})
 }
+
+func TestClipboardImagePasteShortcutsSlashCommandFallbackAndCleanup(t *testing.T) {
+	t.Parallel()
+	samplePNG := testPNGBytes(t)
+
+	t.Run("ctrl+v attaches staged png and Close cleans up temp dir", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{data: samplePNG}))
+
+		m = sendKey(t, m, press('v', tea.ModCtrl))
+		files := m.composer.Draft().Files()
+		if len(files) != 1 {
+			t.Fatalf("expected 1 attached clipboard image, got %v (toast=%q)", files, m.toastText)
+		}
+		stagedPath := files[0]
+		if filepath.Ext(stagedPath) != ".png" {
+			t.Fatalf("expected staged .png path, got %s", stagedPath)
+		}
+		if _, err := os.Stat(stagedPath); err != nil {
+			t.Fatalf("expected staged file to exist: %v", err)
+		}
+		if m.toastLevel != toastSuccess || !strings.Contains(m.toastText, "Attached clipboard image") {
+			t.Fatalf("expected success toast, got level=%v text=%q", m.toastLevel, m.toastText)
+		}
+		if !strings.Contains(m.composer.Value(), "[Attached clipboard-1.png]") {
+			t.Fatalf("expected composer attachment chip, got %q", m.composer.Value())
+		}
+
+		m = typeText(t, m, "check this screenshot")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.sentMessages) != 1 || !slices.Equal(fb.sentMessages[0].AttachmentPaths, []string{stagedPath}) {
+			t.Fatalf("expected sent message to carry staged png path, got %+v", fb.sentMessages)
+		}
+
+		stagedDir := filepath.Dir(stagedPath)
+		m.Close()
+		if _, err := os.Stat(stagedDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected Model.Close to remove staged temp dir %s, stat err=%v", stagedDir, err)
+		}
+	})
+
+	t.Run("ctrl+v falls back to composer paste when clipboard has no image or no tool", func(t *testing.T) {
+		t.Parallel()
+		for _, readerErr := range []error{ErrNoClipboardImage, ErrNoClipboardTool} {
+			fb := newFakeBackend()
+			m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{err: readerErr}))
+			defer m.Close()
+
+			nextAny, cmd := m.Update(press('v', tea.ModCtrl))
+			m = nextAny.(Model)
+			if cmd == nil {
+				t.Fatalf("expected async clipboard cmd on ctrl+v")
+			}
+			msg := cmd()
+			if _, ok := msg.(clipboardImageMsg); !ok {
+				if batch, isBatch := msg.(tea.BatchMsg); isBatch {
+					var found tea.Msg
+					for _, sub := range batch {
+						if sub == nil {
+							continue
+						}
+						if subMsg := sub(); subMsg != nil {
+							if _, ok := subMsg.(clipboardImageMsg); ok {
+								found = subMsg
+								break
+							}
+						}
+					}
+					msg = found
+				}
+			}
+			clipMsg, ok := msg.(clipboardImageMsg)
+			if !ok {
+				t.Fatalf("expected clipboardImageMsg, got %T", msg)
+			}
+			nextAny, fallbackCmd := m.Update(clipMsg)
+			m = nextAny.(Model)
+			if m.toastText != "" {
+				t.Fatalf("expected no error toast on ctrl+v fallback for %v, got %q", readerErr, m.toastText)
+			}
+			if fallbackCmd == nil {
+				t.Fatalf("expected fallback composer cmd for %v", readerErr)
+			}
+			if len(m.composer.Draft().Files()) != 0 {
+				t.Fatalf("expected no attached files on fallback, got %v", m.composer.Draft().Files())
+			}
+		}
+	})
+
+	t.Run("alt+v and /paste-image attach image or show error toast when missing", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{data: samplePNG}))
+		defer m.Close()
+
+		m = sendKey(t, m, press('v', tea.ModAlt))
+		if len(m.composer.Draft().Files()) != 1 {
+			t.Fatalf("expected alt+v to attach image, got %v", m.composer.Draft().Files())
+		}
+
+		m = m.withComposer(m.composer.Reset())
+		m = typeText(t, m, "/paste-image")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(m.composer.Draft().Files()) != 1 {
+			t.Fatalf("expected /paste-image to attach image, got %v (toast=%q)", m.composer.Draft().Files(), m.toastText)
+		}
+
+		for _, tc := range []struct {
+			name string
+			err  error
+			run  func(Model) Model
+		}{
+			{
+				name: "alt+v missing tool",
+				err:  fmt.Errorf("%w (install wl-paste or xclip)", ErrNoClipboardTool),
+				run:  func(m Model) Model { return sendKey(t, m, press('v', tea.ModAlt)) },
+			},
+			{
+				name: "/paste-image no image",
+				err:  ErrNoClipboardImage,
+				run: func(m Model) Model {
+					m = typeText(t, m, "/paste-image")
+					return sendKey(t, m, press(tea.KeyEnter))
+				},
+			},
+		} {
+			mErr := bootWithOptions(t, newFakeBackend(), 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{err: tc.err}))
+			defer mErr.Close()
+			mErr = tc.run(mErr)
+			if mErr.toastLevel != toastError || !strings.Contains(mErr.toastText, tc.err.Error()) {
+				t.Fatalf("%s: expected error toast containing %q, got level=%v text=%q", tc.name, tc.err.Error(), mErr.toastLevel, mErr.toastText)
+			}
+		}
+	})
+
+	t.Run("ctrl+v shows error toast for oversized clipboard image", func(t *testing.T) {
+		t.Parallel()
+		oversized := make([]byte, domain.MaxImageAttachmentBytes+1)
+		copy(oversized, samplePNG)
+		m := bootWithOptions(t, newFakeBackend(), 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{data: oversized}))
+		defer m.Close()
+
+		m = sendKey(t, m, press('v', tea.ModCtrl))
+		if m.toastLevel != toastError || !strings.Contains(m.toastText, "10 MiB") {
+			t.Fatalf("expected 10 MiB error toast, got level=%v text=%q", m.toastLevel, m.toastText)
+		}
+		if len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected no attached files for oversized image, got %v", m.composer.Draft().Files())
+		}
+	})
+}
