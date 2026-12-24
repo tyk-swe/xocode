@@ -603,6 +603,8 @@ func FindByName(homeDir, projectDir, name string) (Definition, bool, error) {
 	return Definition{}, false, nil
 }
 
+var errWorkflowPathNotAllowed = errors.New("workflow path must be inside allowed workflow directories")
+
 func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
 	if !IsYAMLFile(nameOrPath) {
 		return FindByName(homeDir, projectDir, nameOrPath)
@@ -612,6 +614,117 @@ func FindByNameOrPath(homeDir, projectDir, nameOrPath string) (Definition, bool,
 		return Definition{}, false, err
 	}
 	return def, true, nil
+}
+
+func FindByNameOrAllowedPath(homeDir, projectDir, nameOrPath string) (Definition, bool, error) {
+	if !IsYAMLFile(nameOrPath) {
+		return FindByName(homeDir, projectDir, nameOrPath)
+	}
+	resolved, found, err := resolveAllowedWorkflowPath(homeDir, projectDir, nameOrPath)
+	if err != nil || !found {
+		return Definition{}, false, err
+	}
+	def, err := LoadFile(resolved)
+	if err != nil {
+		return Definition{}, false, err
+	}
+	return def, true, nil
+}
+
+func resolveAllowedWorkflowPath(homeDir, projectDir, rawPath string) (string, bool, error) {
+	if strings.TrimSpace(rawPath) == "" || strings.ContainsRune(rawPath, '\x00') {
+		return "", false, errWorkflowPathNotAllowed
+	}
+
+	allowedRoots := allowedWorkflowRoots(homeDir, projectDir)
+	if len(allowedRoots) == 0 {
+		return "", false, errWorkflowPathNotAllowed
+	}
+
+	candidate := rawPath
+	if !filepath.IsAbs(candidate) {
+		if strings.TrimSpace(projectDir) == "" {
+			return "", false, errWorkflowPathNotAllowed
+		}
+		candidate = filepath.Join(projectDir, candidate)
+	}
+
+	resolved, err := filepath.EvalSymlinks(candidate)
+	if err == nil {
+		if !isStrictlyWithinAny(resolved, allowedRoots) {
+			return "", false, errWorkflowPathNotAllowed
+		}
+		return resolved, true, nil
+	}
+
+	if info, lstatErr := os.Lstat(candidate); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", false, errWorkflowPathNotAllowed
+	}
+
+	canon, canonErr := canonicalPathWithMissingSuffix(candidate)
+	if canonErr != nil || !isStrictlyWithinAny(canon, allowedRoots) {
+		return "", false, errWorkflowPathNotAllowed
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return "", false, nil
+	}
+	return "", false, errWorkflowPathNotAllowed
+}
+
+func allowedWorkflowRoots(homeDir, projectDir string) []string {
+	var rawDirs []string
+	if strings.TrimSpace(projectDir) != "" {
+		rawDirs = append(rawDirs, filepath.Join(projectDir, config.DefaultDirName, config.WorkflowsDirName))
+	}
+	if strings.TrimSpace(homeDir) != "" {
+		rawDirs = append(rawDirs, filepath.Join(homeDir, config.WorkflowsDirName))
+	}
+
+	roots := make([]string, 0, len(rawDirs))
+	for _, dir := range rawDirs {
+		if canon, err := canonicalPathWithMissingSuffix(dir); err == nil {
+			roots = append(roots, canon)
+		}
+	}
+	return roots
+}
+
+func isStrictlyWithinAny(target string, roots []string) bool {
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			continue
+		}
+		if rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalPathWithMissingSuffix(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cur := abs
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Join(parts...), nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+	}
 }
 
 func IsYAMLFile(name string) bool {
