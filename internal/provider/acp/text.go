@@ -14,12 +14,16 @@ import (
 )
 
 func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (string, error) {
+	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return "", fmt.Errorf("acp text generation: %w", err)
+	}
 	cwd := cmp.Or(strings.TrimSpace(a.cfg.Workdir), os.TempDir())
 	tr, err := SpawnTransport(ctx, ProcessSpec{
 		Command: a.cfg.Command,
 		Args:    a.cfg.Args,
 		Cwd:     cwd,
-		Env:     a.cfg.Env,
+		Env:     resolvedEnv,
 	})
 	if err != nil {
 		return "", fmt.Errorf("acp text generation: launch %q: %w", a.cfg.Command, err)

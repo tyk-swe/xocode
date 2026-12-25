@@ -332,6 +332,15 @@ func (c *UI) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (d
 	return rpc.UIEditQueuedRun.Invoke(ctx, c, request)
 }
 
+func (c *UI) WriteTempSecret(ctx context.Context, value string) (string, error) {
+	return rpc.UIWriteTempSecret.Invoke(ctx, c, value)
+}
+
+func (c *UI) DeleteTempSecret(ctx context.Context, path string) error {
+	_, err := rpc.UIDeleteTempSecret.Invoke(ctx, c, path)
+	return err
+}
+
 func (c *UI) Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error) {
 	return rpc.UIDispatch.Invoke(ctx, c, rpc.Command{Command: cmd})
 }

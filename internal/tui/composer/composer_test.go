@@ -579,3 +579,55 @@ func TestMultilineDraftAllowsCursorMovementBeforePrefixRecall(t *testing.T) {
 		t.Fatalf("expected multiline draft restored on Down from last line, got ok=%v value=%q", ok, m.Value())
 	}
 }
+
+func TestRedactedSecretPillsNeverExpandAndUndoRestoresRawPaste(t *testing.T) {
+	t.Parallel()
+	const pill = "[Secret OPENAI_API_KEY: /tmp/secret-1]"
+	const rawSecret = "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+
+	m := typeText(newModel(), "use ")
+	before := m.Draft()
+	cursor := m.CursorOffset()
+
+	m = m.InsertRedacted([]composer.RedactedSegment{
+		{Text: pill, Redacted: true},
+		{Text: " now"},
+	})
+
+	draft := m.Draft()
+	if draft.Value() != "use "+pill+" now" {
+		t.Fatalf("draft.Value() = %q", draft.Value())
+	}
+	if draft.Text() != "use "+pill+" now" {
+		t.Fatalf("draft.Text() = %q, must not expand redacted pill", draft.Text())
+	}
+	if len(draft.Files()) != 0 {
+		t.Fatalf("redacted secret pill must not become a chat file attachment, got %v", draft.Files())
+	}
+
+	stashed, _ := m.Stash()
+	restored, _ := stashed.Stash()
+	if restored.Draft().Text() != "use "+pill+" now" {
+		t.Fatalf("stashed/restored text = %q", restored.Draft().Text())
+	}
+
+	recorded := restored.Record(restored.Draft()).Reset()
+	recalled, ok := recorded.Recall(-1)
+	if !ok || recalled.Draft().Text() != "use "+pill+" now" {
+		t.Fatalf("recalled text = %q (ok=%v)", recalled.Draft().Text(), ok)
+	}
+
+	erased := m
+	for range len(" now") {
+		erased = press(erased, tea.KeyPressMsg{Code: tea.KeyLeft})
+	}
+	erased = press(erased, tea.KeyPressMsg{Code: tea.KeyBackspace})
+	if erased.Draft().Value() != "use  now" {
+		t.Fatalf("expected backspace at pill edge to erase whole pill, got %q", erased.Draft().Value())
+	}
+
+	undone, _ := m.UndoRedactedPaste(before, cursor, rawSecret)
+	if undone.Draft().Text() != "use "+rawSecret {
+		t.Fatalf("UndoRedactedPaste text = %q, want %q", undone.Draft().Text(), "use "+rawSecret)
+	}
+}

@@ -24,6 +24,7 @@ type Config struct {
 	Binary           string
 	ExtraArgs        []string
 	Env              []string
+	RevealSecret     provider.SecretRevealer
 	DefaultModel     string
 	Models           []string
 	FlushInterval    time.Duration
@@ -551,7 +552,16 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	launchSettings := maps.Clone(settings)
 	delete(launchSettings, effortSetting)
 
-	sessionEnv := provider.MergeSessionEnv(s.adapter.cfg.Env, s.sessionEnv)
+	resolvedEnv, err := provider.ResolveEnvSlice(context.Background(), s.adapter.cfg.Env, s.adapter.cfg.RevealSecret)
+	if err != nil {
+		return nil, &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassProviderError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+	sessionEnv := provider.MergeSessionEnv(resolvedEnv, s.sessionEnv)
 	opts := LaunchOptions{
 		Binary:          s.adapter.cfg.Binary,
 		ExtraArgs:       s.adapter.cfg.ExtraArgs,

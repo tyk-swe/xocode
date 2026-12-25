@@ -207,6 +207,59 @@ func MergeSessionEnvMap(providerEnv, sessionEnv map[string]string) map[string]st
 	return out
 }
 
+type SecretRevealer func(ctx context.Context, value string) (string, error)
+
+func ResolveEnvSlice(ctx context.Context, env []string, reveal SecretRevealer) ([]string, error) {
+	if len(env) == 0 || reveal == nil {
+		return env, nil
+	}
+	var resolved []string
+	for i, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasPrefix(val, "op://") {
+			continue
+		}
+		if resolved == nil {
+			resolved = slices.Clone(env)
+		}
+		plain, err := reveal(ctx, val)
+		if err != nil {
+			return nil, fmt.Errorf("resolve provider env %s: %w", key, err)
+		}
+		resolved[i] = key + "=" + plain
+	}
+	if resolved == nil {
+		return env, nil
+	}
+	return resolved, nil
+}
+
+func ResolveEnvMap(ctx context.Context, env map[string]string, reveal SecretRevealer) (map[string]string, error) {
+	if len(env) == 0 || reveal == nil {
+		return env, nil
+	}
+	var resolved map[string]string
+	for k, val := range env {
+		if !strings.HasPrefix(val, "op://") {
+			continue
+		}
+		if resolved == nil {
+			resolved = make(map[string]string, len(env))
+			for origK, origV := range env {
+				resolved[origK] = origV
+			}
+		}
+		plain, err := reveal(ctx, val)
+		if err != nil {
+			return nil, fmt.Errorf("resolve provider env %s: %w", k, err)
+		}
+		resolved[k] = plain
+	}
+	if resolved == nil {
+		return env, nil
+	}
+	return resolved, nil
+}
 func WithLocalNoProxy(env []string) []string {
 	return WithLocalNoProxyExact(EnsureBaseEnv(env))
 }

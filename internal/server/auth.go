@@ -136,6 +136,8 @@ func requiredScopeForMethod(method string) string {
 		string(rpc.UISwitchProvider),
 		string(rpc.UISendMessage),
 		string(rpc.UIEditQueuedRun),
+		string(rpc.UIWriteTempSecret),
+		string(rpc.UIDeleteTempSecret),
 		string(rpc.UIStartWorkflow),
 		string(rpc.UICancelWorkflow),
 		string(rpc.UIAnswerWorkflowAsk),

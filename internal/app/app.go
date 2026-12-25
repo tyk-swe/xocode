@@ -49,6 +49,7 @@ type openConfig struct {
 	httpClient         *http.Client
 	forgeClient        forge.Client
 	acpRegistry        *acpregistry.Client
+	onePassword        secrets.OnePassword
 }
 
 func WithHomeDir(dir string) Option {
@@ -97,6 +98,10 @@ func WithACPRegistryClient(client acpregistry.Client) Option {
 		cp := client
 		c.acpRegistry = &cp
 	}
+}
+
+func WithOnePassword(op secrets.OnePassword) Option {
+	return func(c *openConfig) { c.onePassword = op }
 }
 
 const providerModelDiscoveryTimeout = 8 * time.Second
@@ -236,13 +241,17 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		}
 	}()
 
-	if a.registry, err = buildRegistry(cfg, oc.extraAdapters); err != nil {
+	onePassword := oc.onePassword
+	if onePassword == nil {
+		onePassword = secrets.NewOnePassword(os.Getenv)
+	}
+	if a.secrets, err = secrets.New(cfg.HomeDir, onePassword); err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	if a.registry, err = buildRegistry(cfg, oc.extraAdapters, a.secrets.Reveal); err != nil {
 		return nil, err
 	}
 	if a.attachments, err = attachment.New(cfg.HomeDir); err != nil {
-		return nil, fmt.Errorf("app: %w", err)
-	}
-	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a.githubAccounts = forge.NewGitHubAccountResolver("gh", func() config.GitHubAccountsConfig {
@@ -527,7 +536,11 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 func (a *App) prepareProviderReloadLocked(next config.Config) (preparedProviderReload, error) {
 	locals := next.DiscoverLocalProviders()
 	effective := next.WithLocalProviders(locals)
-	adapters, err := buildAdapters(effective, a.extraAdapters)
+	var reveal provider.SecretRevealer
+	if a.secrets != nil {
+		reveal = a.secrets.Reveal
+	}
+	adapters, err := buildAdapters(effective, a.extraAdapters, reveal)
 	if err != nil {
 		return preparedProviderReload{}, err
 	}
@@ -1015,8 +1028,22 @@ func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 	return res
 }
 
-func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provider.Registry, error) {
-	adapters, err := buildAdapters(cfg, extra)
+func (a *App) WriteTempSecret(ctx context.Context, value string) (string, error) {
+	if a.secrets == nil {
+		return "", errors.New("secret store is unavailable")
+	}
+	return a.secrets.WriteTempFile(ctx, value)
+}
+
+func (a *App) DeleteTempSecret(_ context.Context, path string) error {
+	if a.secrets == nil {
+		return errors.New("secret store is unavailable")
+	}
+	return a.secrets.DeleteTempFile(path)
+}
+
+func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter, reveal provider.SecretRevealer) (*provider.Registry, error) {
+	adapters, err := buildAdapters(cfg, extra, reveal)
 	if err != nil {
 		return nil, err
 	}
@@ -1060,7 +1087,7 @@ func (a *App) resolveSessionEnv(ctx context.Context, instanceID domain.ProviderI
 	return a.githubAccounts.ResolveEnv(ctx, cwd, forge.Remote{})
 }
 
-func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
+func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter, reveal provider.SecretRevealer) ([]provider.ProviderAdapter, error) {
 	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[id]
@@ -1083,6 +1110,7 @@ func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provi
 				Binary:       p.Command,
 				ExtraArgs:    slices.Clone(p.Args),
 				Env:          env,
+				RevealSecret: reveal,
 				DefaultModel: p.DefaultModel,
 				Models:       slices.Clone(p.Models),
 			})
@@ -1093,6 +1121,7 @@ func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provi
 				Binary:       p.Command,
 				ExtraArgs:    slices.Clone(p.Args),
 				Env:          env,
+				RevealSecret: reveal,
 				DefaultModel: p.DefaultModel,
 				Models:       slices.Clone(p.Models),
 			})
@@ -1100,7 +1129,7 @@ func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provi
 			if !p.Driver.SpeaksACP() {
 				return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
 			}
-			adapter = acp.NewAdapterFromConfig(id, p)
+			adapter = acp.NewAdapterFromConfig(id, p).WithRevealSecret(reveal)
 		}
 		adapters = append(adapters, adapter)
 	}

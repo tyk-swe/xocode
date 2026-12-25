@@ -28,6 +28,12 @@ type paste struct {
 	text     string
 	file     string
 	storedID string
+	redacted bool
+}
+
+type RedactedSegment struct {
+	Text     string
+	Redacted bool
 }
 
 func (p paste) moved(delta int) paste {
@@ -36,7 +42,7 @@ func (p paste) moved(delta int) paste {
 }
 
 func (p paste) expanded() string {
-	if p.file != "" || p.storedID != "" {
+	if p.file != "" || p.storedID != "" || p.redacted {
 		return p.label
 	}
 	return p.text
@@ -108,14 +114,14 @@ func (d Draft) WithEditedText(edited string) Draft {
 	value := strings.TrimSuffix(normalized, "\n")
 	var pastes []paste
 	for _, p := range d.pastes {
-		if p.file == "" && p.storedID == "" {
+		if p.file == "" && p.storedID == "" && !p.redacted {
 			continue
 		}
 		at := findLabel(value, p.label, pastes)
 		if at < 0 {
 			continue
 		}
-		pastes = append(pastes, paste{at: at, label: p.label, file: p.file, storedID: p.storedID})
+		pastes = append(pastes, paste{at: at, label: p.label, file: p.file, storedID: p.storedID, redacted: p.redacted})
 	}
 	slices.SortFunc(pastes, func(a, b paste) int { return cmp.Compare(a.at, b.at) })
 	return Draft{value: value, pastes: pastes}
@@ -194,6 +200,7 @@ func (d Draft) WithoutUnreadableFiles() (Draft, []string) {
 			text:     p.text,
 			file:     p.file,
 			storedID: p.storedID,
+			redacted: p.redacted,
 		})
 		out = append(out, d.value[p.at:end]...)
 		pos = end
@@ -279,6 +286,46 @@ func (m Model) paste(content string) (Model, tea.Cmd) {
 	return m.insertPaste(paste{label: pasteLabel(content, m.pastes), text: content}), nil
 }
 
+func CleanPaste(content string) string {
+	return cleanPaste(content)
+}
+
+func (m Model) IsAttachablePaste(content string) bool {
+	_, ok := attachableFile(cleanPaste(content), m.root)
+	return ok
+}
+
+func (m Model) CursorOffset() int {
+	return m.cursorOffset()
+}
+
+func (m Model) InsertRedacted(segments []RedactedSegment) Model {
+	for _, seg := range segments {
+		if seg.Text == "" {
+			continue
+		}
+		if seg.Redacted {
+			m = m.insertPaste(paste{label: seg.Text, redacted: true})
+			continue
+		}
+		m.input.InsertString(seg.Text)
+		m.recall = -1
+		m = m.sync()
+	}
+	return m
+}
+
+func (m Model) UndoRedactedPaste(before Draft, at int, raw string) (Model, tea.Cmd) {
+	m = m.Restore(before)
+	if at >= 0 && at < len(before.value) {
+		for range utf8.RuneCountInString(before.value[at:]) {
+			m.input, _ = m.input.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
+		}
+		m = m.sync()
+	}
+	return m.paste(raw)
+}
+
 func (m Model) insertPaste(added paste) Model {
 	at := m.cursorOffset()
 	m.input.InsertString(added.label)
@@ -288,7 +335,7 @@ func (m Model) insertPaste(added paste) Model {
 	if inserted == "" {
 		return m
 	}
-	m.pastes = append(slices.Clip(m.pastes), paste{at: at, label: inserted, text: added.text, file: added.file})
+	m.pastes = append(slices.Clip(m.pastes), paste{at: at, label: inserted, text: added.text, file: added.file, redacted: added.redacted})
 	return m
 }
 

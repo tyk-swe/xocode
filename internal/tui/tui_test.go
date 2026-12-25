@@ -116,6 +116,9 @@ type fakeBackend struct {
 	editedQueuedRuns    []EditQueuedRunInput
 	promotedQueuedRuns  []domain.RunID
 	queueActions        []string
+	tempSecrets         map[string]string
+	deletedTempSecrets  []string
+	failWriteTempSecret error
 	diffCheckpointHits  []domain.CheckpointID
 	diffCheckpointWS    []bool
 	diffThreadHits      []domain.ThreadID
@@ -1315,6 +1318,28 @@ func (f *fakeBackend) EditQueuedRun(_ context.Context, input EditQueuedRunInput)
 	}
 	f.editedQueuedRuns = append(f.editedQueuedRuns, input)
 	return *p, nil
+}
+
+func (f *fakeBackend) WriteTempSecret(_ context.Context, value string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failWriteTempSecret != nil {
+		return "", f.failWriteTempSecret
+	}
+	if f.tempSecrets == nil {
+		f.tempSecrets = make(map[string]string)
+	}
+	path := fmt.Sprintf("/tmp/xocode-test-secrets/secret-%d", len(f.tempSecrets)+1)
+	f.tempSecrets[path] = value
+	return path, nil
+}
+
+func (f *fakeBackend) DeleteTempSecret(_ context.Context, path string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deletedTempSecrets = append(f.deletedTempSecrets, path)
+	delete(f.tempSecrets, path)
+	return nil
 }
 
 func (f *fakeBackend) InspectWorkspaceGit(_ context.Context, workdir string) (checkpoint.WorkspaceGitStatus, error) {
@@ -3105,6 +3130,81 @@ func TestPastedAttachmentsAreSubmittedWithPromptsAndNewThreads(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.createdInputs) != 1 || !slices.Equal(fb.createdInputs[0].AttachmentPaths, []string{image}) {
 		t.Fatalf("expected the new thread to receive the attachment, got %+v", fb.createdInputs)
+	}
+}
+
+func TestPastingSecretsRedactsIntoTempFilesAndSupportsUndo(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	paste := func(content string) {
+		next, cmd := m.Update(tea.PasteMsg{Content: content})
+		m = runCmd(t, next.(Model), cmd)
+	}
+
+	const rawKey = "sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+	paste("OPENAI_API_KEY=" + rawKey)
+
+	if len(fb.tempSecrets) != 1 {
+		t.Fatalf("expected 1 temp secret written, got %+v", fb.tempSecrets)
+	}
+	var tempPath string
+	for p, v := range fb.tempSecrets {
+		tempPath = p
+		if v != rawKey {
+			t.Fatalf("temp secret value = %q, want %q", v, rawKey)
+		}
+	}
+	wantPill := "[Secret OPENAI_API_KEY: " + tempPath + "]"
+	if got := m.composer.Draft().Text(); got != wantPill {
+		t.Fatalf("composer text = %q, want %q", got, wantPill)
+	}
+	if strings.Contains(screen(m), rawKey) {
+		t.Fatalf("raw secret must not appear on screen:\n%s", screen(m))
+	}
+
+	m = sendKey(t, m, press('u', tea.ModAlt))
+	if !slices.Equal(fb.deletedTempSecrets, []string{tempPath}) {
+		t.Fatalf("expected alt+u to delete temp file %q, deleted=%v", tempPath, fb.deletedTempSecrets)
+	}
+	if got := m.composer.Draft().Text(); got != "OPENAI_API_KEY="+rawKey {
+		t.Fatalf("expected alt+u to restore raw paste, got %q", got)
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	paste("use " + rawKey + " here")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 {
+		t.Fatalf("expected 1 sent message, got %d", len(fb.sentMessages))
+	}
+	if strings.Contains(fb.sentMessages[0].Text, rawKey) {
+		t.Fatalf("outbound prompt leaked raw secret: %q", fb.sentMessages[0].Text)
+	}
+	if !strings.Contains(fb.sentMessages[0].Text, "[Secret: /tmp/xocode-test-secrets/secret-") {
+		t.Fatalf("outbound prompt missing redacted pill: %q", fb.sentMessages[0].Text)
+	}
+	if len(fb.sentMessages[0].AttachmentPaths) != 0 {
+		t.Fatalf("redacted secret must not be sent as attachment: %v", fb.sentMessages[0].AttachmentPaths)
+	}
+}
+
+func TestPastingPublicEnvVarsPassesThroughWithoutTempFiles(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	publicSnippet := "VITE_API_URL=https://api.example.com\nNEXT_PUBLIC_KEY=pk_test_1234567890abcdef1234"
+	next, cmd := m.Update(tea.PasteMsg{Content: publicSnippet})
+	m = runCmd(t, next.(Model), cmd)
+
+	if len(fb.tempSecrets) != 0 {
+		t.Fatalf("public env vars must not create temp secret files, got %+v", fb.tempSecrets)
+	}
+	if got := m.composer.Draft().Text(); got != publicSnippet {
+		t.Fatalf("public env vars should paste verbatim, got %q", got)
 	}
 }
 

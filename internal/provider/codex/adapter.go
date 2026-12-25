@@ -25,6 +25,7 @@ type Config struct {
 	Args             []string
 	ExtraArgs        []string
 	Env              []string
+	RevealSecret     provider.SecretRevealer
 	DefaultModel     string
 	Models           []string
 	FlushInterval    time.Duration
@@ -299,13 +300,25 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	sess.requests = provider.NewRuntimeRequests(&sess.mu, sess.emitter)
 	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
+	resolvedEnv, err := provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		sess.coalescer.Close()
+		sess.emitter.Close()
+		return nil, &provider.AdapterError{
+			Driver:  domain.DriverCodex,
+			Class:   domain.FailureClassProviderError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+
 	clientCtx, cancel := context.WithCancel(context.Background())
 	client, err := StartClient(clientCtx, LaunchOptions{
 		Binary:    a.cfg.Binary,
 		Args:      a.cfg.Args,
 		ExtraArgs: a.cfg.ExtraArgs,
 		CWD:       cwd,
-		Env:       provider.WithLocalNoProxyExact(provider.MergeSessionEnv(a.cfg.Env, input.Env)),
+		Env:       provider.WithLocalNoProxyExact(provider.MergeSessionEnv(resolvedEnv, input.Env)),
 		ExactEnv:  true,
 	}, sess.handleProcessExit)
 	if err != nil {

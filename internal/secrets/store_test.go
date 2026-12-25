@@ -180,3 +180,32 @@ func TestResolveAgentToolsFailsClosedOnMissingOrBrokenSecret(t *testing.T) {
 		t.Fatalf("nil secret store must fail closed for all secret-backed servers, got servers=%+v errors=%+v", noStore.Servers, noStore.Errors)
 	}
 }
+
+func TestDeleteTempFileOnlyRemovesFilesInsideTempDir(t *testing.T) {
+	home := t.TempDir()
+	st, err := New(home, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tmpPath, err := st.WriteTempFile(context.Background(), "ephemeral-secret")
+	if err != nil {
+		t.Fatalf("WriteTempFile: %v", err)
+	}
+	if err := st.DeleteTempFile(tmpPath); err != nil {
+		t.Fatalf("DeleteTempFile: %v", err)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file to be deleted, stat err = %v", err)
+	}
+
+	outside := filepath.Join(home, "outside.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := st.DeleteTempFile(outside); err == nil {
+		t.Fatalf("expected error refusing to delete file outside tempDir")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("expected outside file to remain intact: %v", err)
+	}
+}

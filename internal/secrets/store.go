@@ -200,6 +200,18 @@ func (s *Store) WriteTempFiles(ctx context.Context, values map[string]string) (m
 	return out, nil
 }
 
+func (s *Store) DeleteTempFile(path string) error {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	rel, err := filepath.Rel(s.tempDir, clean)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
+		return fmt.Errorf("secrets store: path %q is outside temp directory", path)
+	}
+	if err := os.Remove(clean); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("secrets store: delete temp file: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) StartSweeper(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 15 * time.Minute

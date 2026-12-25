@@ -16,12 +16,16 @@ type textTurn struct {
 }
 
 func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (string, error) {
+	resolvedEnv, err := provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return "", err
+	}
 	client, err := StartClient(ctx, LaunchOptions{
 		Binary:    a.cfg.Binary,
 		Args:      a.cfg.Args,
 		ExtraArgs: a.cfg.ExtraArgs,
 		CWD:       os.TempDir(),
-		Env:       provider.WithLocalNoProxy(a.cfg.Env),
+		Env:       provider.WithLocalNoProxy(resolvedEnv),
 	}, nil)
 	if err != nil {
 		return "", err
