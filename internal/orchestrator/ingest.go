@@ -40,13 +40,24 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 	}
 	defer e.lockThread(threadID)()
 
-	proj, ok, err := e.store.Projections().Get(ctx, threadID)
-	if err != nil || !ok || proj.Thread.DeletedAt != nil {
-		return err
+	proj, ok := e.takeCachedProjection(threadID)
+	if !ok {
+		var err error
+		proj, ok, err = e.getProjection(ctx, threadID)
+		if err != nil || !ok {
+			return err
+		}
+	}
+	if proj.Thread.DeletedAt != nil {
+		return nil
 	}
 
 	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj}
+	terminalOrExit := false
 	for _, ev := range events {
+		if ev.Type == provider.EventTurnTerminal || ev.Type == provider.EventSessionExited {
+			terminalOrExit = true
+		}
 		change.now, change.driver = ev.Timestamp, ev.Driver
 		if change.now.IsZero() {
 			change.now = e.now()
@@ -56,12 +67,24 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 		}
 	}
 	if len(change.events) == 0 && len(change.effects) == 0 && len(change.usageRecords) == 0 && len(change.providerQuotas) == 0 {
+		if !terminalOrExit && e.shouldCacheStreamingProjection(change.proj) {
+			e.putCachedProjection(threadID, *change.proj)
+		}
 		return nil
 	}
 	var input CommitInput
 	input.include(change)
-	_, err = e.sink.Commit(ctx, input)
-	return err
+	if _, err := e.sink.Commit(ctx, input); err != nil {
+		return err
+	}
+	if !terminalOrExit && e.shouldCacheStreamingProjection(change.proj) {
+		e.putCachedProjection(threadID, *change.proj)
+	}
+	return nil
+}
+
+func (e *Runtime) shouldCacheStreamingProjection(proj *domain.ThreadProjection) bool {
+	return proj.Thread.DeletedAt == nil && e.policy.ActiveRun(proj) != nil
 }
 
 func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderEvent) error {

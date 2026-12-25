@@ -67,6 +67,7 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 
 func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.ThreadID, retiredRequests []domain.RuntimeRequestID) (RecoverySummary, error) {
 	var summary RecoverySummary
+	e.evictCachedProjections(threadID)
 	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return summary, err
