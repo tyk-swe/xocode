@@ -72,6 +72,11 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if err != nil {
 		return err
 	}
+	if mode, downgraded, err := w.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, &run.ID); err != nil {
+		return err
+	} else if downgraded {
+		proj.Thread.RuntimeMode = mode
+	}
 	if !restarted {
 		if err := withinPermissionCeiling(proj.Thread, run.PermissionCeiling); err != nil {
 			return err

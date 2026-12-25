@@ -296,6 +296,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openIssues()
 	case keymap.SchedulesOpen:
 		return m.openSchedules()
+	case keymap.ToolApprovalsOpen:
+		return m.openToolApprovals()
 	case keymap.ThreadNew:
 		return m.newThread(sc.Raw)
 	case keymap.ThreadWorktree:

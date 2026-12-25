@@ -1888,7 +1888,7 @@ func TestAnAgentDelegatesThroughTheBridgeAndTheCommandPrintsTheReport(t *testing
 	done := make(chan error, 1)
 	go func() {
 		done <- executeCLI(ctx, homeDir, adapters, &stdout, &stderr,
-			"thread", "start", "research this", "--project", repoDir, "--provider", "mock", "--model", "mock-1")
+			"thread", "start", "research this", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--mode", "full-access")
 	}()
 	var threadID string
 	var tools provider.ToolServer
