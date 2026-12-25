@@ -1614,3 +1614,160 @@ VALUES (?, ?, ?, ?, 'wait', ?, ?, ?)`,
 		t.Fatalf("expected query plan to avoid table scans, got:\n%s", planText)
 	}
 }
+
+func TestWorkflowGetRunByIdempotencyKeyUsesPartialIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	ws := s.Workflows()
+	now := time.Now().UTC()
+
+	projA := domain.NewProjectID()
+	projB := domain.NewProjectID()
+
+	runA := domain.WorkflowRun{
+		ID:             domain.NewWorkflowRunID(),
+		ProjectID:      projA,
+		WorkflowName:   "deploy",
+		IdempotencyKey: "pr-42",
+		Status:         domain.WorkflowRunCompleted,
+		StartedAt:      now,
+		UpdatedAt:      now,
+	}
+	runEmptyKey := domain.WorkflowRun{
+		ID:           domain.NewWorkflowRunID(),
+		ProjectID:    projA,
+		WorkflowName: "deploy",
+		Status:       domain.WorkflowRunCompleted,
+		StartedAt:    now,
+		UpdatedAt:    now,
+	}
+	runOtherWorkflow := domain.WorkflowRun{
+		ID:             domain.NewWorkflowRunID(),
+		ProjectID:      projA,
+		WorkflowName:   "triage",
+		IdempotencyKey: "pr-42",
+		Status:         domain.WorkflowRunCompleted,
+		StartedAt:      now,
+		UpdatedAt:      now,
+	}
+	runOtherProject := domain.WorkflowRun{
+		ID:             domain.NewWorkflowRunID(),
+		ProjectID:      projB,
+		WorkflowName:   "deploy",
+		IdempotencyKey: "pr-42",
+		Status:         domain.WorkflowRunCompleted,
+		StartedAt:      now,
+		UpdatedAt:      now,
+	}
+	for _, r := range []domain.WorkflowRun{runA, runEmptyKey, runOtherWorkflow, runOtherProject} {
+		if err := ws.UpsertRun(ctx, r); err != nil {
+			t.Fatalf("UpsertRun(%s): %v", r.ID, err)
+		}
+	}
+
+	got, ok, err := ws.GetRunByIdempotencyKey(ctx, projA, "deploy", "pr-42")
+	if err != nil || !ok || got.ID != runA.ID || got.IdempotencyKey != "pr-42" {
+		t.Fatalf("GetRunByIdempotencyKey(projA, deploy, pr-42) = (%+v, %v, %v), want ID=%s", got, ok, err, runA.ID)
+	}
+
+	got, ok, err = ws.GetRunByIdempotencyKey(ctx, projA, "triage", "pr-42")
+	if err != nil || !ok || got.ID != runOtherWorkflow.ID {
+		t.Fatalf("GetRunByIdempotencyKey(projA, triage, pr-42) = (%+v, %v, %v), want ID=%s", got, ok, err, runOtherWorkflow.ID)
+	}
+
+	got, ok, err = ws.GetRunByIdempotencyKey(ctx, projB, "deploy", "pr-42")
+	if err != nil || !ok || got.ID != runOtherProject.ID {
+		t.Fatalf("GetRunByIdempotencyKey(projB, deploy, pr-42) = (%+v, %v, %v), want ID=%s", got, ok, err, runOtherProject.ID)
+	}
+
+	if got, ok, err := ws.GetRunByIdempotencyKey(ctx, projA, "deploy", "missing"); err != nil || ok || got.ID != "" {
+		t.Fatalf("GetRunByIdempotencyKey(missing) = (%+v, %v, %v), want zero/false/nil", got, ok, err)
+	}
+	if got, ok, err := ws.GetRunByIdempotencyKey(ctx, projA, "deploy", ""); err != nil || ok || got.ID != "" {
+		t.Fatalf("GetRunByIdempotencyKey(empty) = (%+v, %v, %v), want zero/false/nil", got, ok, err)
+	}
+
+	rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+workflowRunByIdempotencyKeyQuery, string(projA), "deploy", "pr-42")
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+
+	var plans []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan query plan: %v", err)
+		}
+		plans = append(plans, detail)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("query plan rows: %v", err)
+	}
+
+	joined := strings.Join(plans, "\n")
+	wantPlan := "SEARCH workflow_runs USING INDEX idx_workflow_runs_idempotency (project_id=? AND workflow_name=? AND idempotency_key=?)"
+	if !strings.Contains(joined, wantPlan) {
+		t.Fatalf("query plan = %q, want substring %q", joined, wantPlan)
+	}
+	if strings.Contains(joined, "SCAN") || strings.Contains(joined, "TEMP B-TREE") {
+		t.Fatalf("query plan unexpectedly uses scan or temp B-tree: %q", joined)
+	}
+}
+
+func BenchmarkWorkflowStoreGetRunByIdempotencyKey(b *testing.B) {
+	for _, historySize := range []int{100, 5000} {
+		b.Run(fmt.Sprintf("runs=%d", historySize), func(b *testing.B) {
+			ctx := context.Background()
+			dbPath := filepath.Join(b.TempDir(), "bench.db")
+			s, err := Open(ctx, dbPath)
+			if err != nil {
+				b.Fatalf("Open: %v", err)
+			}
+			b.Cleanup(func() { _ = s.Close() })
+
+			projID := domain.NewProjectID()
+			now := time.Now().UTC()
+			targetIdx := historySize / 2
+			var targetID domain.WorkflowRunID
+
+			err = s.WithTx(ctx, func(tx *Tx) error {
+				ws := tx.Workflows()
+				for i := range historySize {
+					id := domain.NewWorkflowRunID()
+					if i == targetIdx {
+						targetID = id
+					}
+					if err := ws.UpsertRun(ctx, domain.WorkflowRun{
+						ID:             id,
+						ProjectID:      projID,
+						WorkflowName:   "pr-review",
+						IdempotencyKey: fmt.Sprintf("pr-%d", i),
+						Status:         domain.WorkflowRunCompleted,
+						StartedAt:      now.Add(time.Duration(i) * time.Second),
+						UpdatedAt:      now.Add(time.Duration(i) * time.Second),
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				b.Fatalf("seed runs: %v", err)
+			}
+
+			ws := s.Workflows()
+			targetKey := fmt.Sprintf("pr-%d", targetIdx)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				got, ok, err := ws.GetRunByIdempotencyKey(ctx, projID, "pr-review", targetKey)
+				if err != nil || !ok || got.ID != targetID {
+					b.Fatalf("GetRunByIdempotencyKey: ok=%v id=%s want=%s err=%v", ok, got.ID, targetID, err)
+				}
+			}
+		})
+	}
+}

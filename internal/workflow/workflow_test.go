@@ -3126,3 +3126,72 @@ steps:
 		t.Fatalf("post-expiry idle SweepTimeouts read payload_json %d times, want 0", got)
 	}
 }
+
+func BenchmarkWorkflowRunnerDedupePoll5000Runs(b *testing.B) {
+	ctx := context.Background()
+	dbPath := filepath.Join(b.TempDir(), "bench.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+
+	runner := workflow.NewRunner(st, &fakeAgentRunner{})
+	def, err := workflow.Parse([]byte(`
+name: pr-review
+steps:
+  - id: ok
+    type: shell
+    cmd: "echo ok"
+`), "pr-review.yaml")
+	if err != nil {
+		b.Fatalf("Parse: %v", err)
+	}
+
+	projID := domain.NewProjectID()
+	workDir := b.TempDir()
+	now := time.Now().UTC()
+	const historySize = 5000
+	const pollBatch = 20
+	expectedIDs := make([]domain.WorkflowRunID, pollBatch)
+
+	err = st.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		for i := range historySize {
+			id := domain.NewWorkflowRunID()
+			if i >= historySize-pollBatch {
+				expectedIDs[i-(historySize-pollBatch)] = id
+			}
+			if err := ws.UpsertRun(ctx, domain.WorkflowRun{
+				ID:             id,
+				ProjectID:      projID,
+				WorkflowName:   def.Name,
+				IdempotencyKey: fmt.Sprintf("pr-%d", i),
+				Status:         domain.WorkflowRunCompleted,
+				StartedAt:      now.Add(time.Duration(i) * time.Second),
+				UpdatedAt:      now.Add(time.Duration(i) * time.Second),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatalf("seed runs: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		for j := range pollBatch {
+			key := fmt.Sprintf("pr-%d", historySize-pollBatch+j)
+			run, err := runner.Start(ctx, def, projID, workDir, nil, key)
+			if err != nil {
+				b.Fatalf("Start(%s): %v", key, err)
+			}
+			if run.ID != expectedIDs[j] {
+				b.Fatalf("Start(%s) returned %s, want %s", key, run.ID, expectedIDs[j])
+			}
+		}
+	}
+}
