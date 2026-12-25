@@ -61,6 +61,10 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.draftMode && !m.draft.Scratch
 	case keymap.SidebarToggle:
 		return m.activeThreadID != "" && m.diff == nil
+	case keymap.SidebarScrollUp, keymap.SidebarScrollDown:
+		return m.sidebarVisible()
+	case keymap.TranscriptToggleBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock:
+		return m.activeThreadID != "" && m.activeProj != nil && m.diff == nil
 	case keymap.SubagentsOpen:
 		return len(m.visibleSubagents()) > 0
 	case keymap.WorkflowsOpen:
@@ -246,7 +250,9 @@ var paneHelp = []struct {
 	}},
 	{title: "Transcript and context", rows: [][2]string{
 		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
+		{"alt+[/], alt+o", "Target a visible block and toggle it"},
 		{"ctrl+u/d, ctrl+↑↓", "Scroll transcript half a page or line by line"},
+		{"alt+j/k, alt+pgup/dn", "Scroll the docked sidebar"},
 		{"←→, 1-4, enter", "Choose an answer or approval option and confirm it"},
 		{"n, p and ], [ in diff", "Move between files and hunks"},
 		{"v, j/k, c in diff", "Select lines and add feedback"},
@@ -467,12 +473,25 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.TranscriptExpand:
 		m.timeline = m.timeline.ToggleAll()
 		return m, nil
+	case keymap.TranscriptToggleBlock:
+		m.timeline = m.timeline.ToggleFocused()
+		return m, nil
+	case keymap.TranscriptPrevBlock:
+		m.timeline = m.timeline.FocusExpandable(-1)
+		return m, nil
+	case keymap.TranscriptNextBlock:
+		m.timeline = m.timeline.FocusExpandable(1)
+		return m, nil
 	case keymap.SidebarToggle:
 		m = m.toggleSidebar()
 		if dir := m.activeWorkspaceDir(); m.sidebarVisible() && dir != "" {
 			return m, m.loadGitStatusCmd(dir)
 		}
 		return m, nil
+	case keymap.SidebarScrollUp:
+		return m.scrollSidebar(-sidebarWheelLines), nil
+	case keymap.SidebarScrollDown:
+		return m.scrollSidebar(sidebarWheelLines), nil
 	case keymap.ThemeSet:
 		return m.setTheme(sc.Args)
 	case keymap.SubagentsOpen:

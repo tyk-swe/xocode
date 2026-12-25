@@ -36,18 +36,19 @@ type drawing struct {
 	expandable bool
 }
 
-func (r renderer) draw(block Block, width int, open bool) drawing {
+func (r renderer) draw(block Block, width int, open, focused bool) drawing {
 	switch block := block.(type) {
 	case User:
 		return drawing{lines: r.user(block, width)}
 	case Reply:
 		return drawing{lines: prefixed(strings.Split(r.md.Render(block.Text, max(width-len(indent), 1)), "\n"), indent)}
 	case Thought:
-		return r.thought(block, width, open)
+		return r.thought(block, width, open, focused)
 	case Tool:
-		return r.expandable([]string{r.row(block.Call.State, block.Call.Icon, block.Call.Label, width)}, ui.SanitizeText(block.Call.Output), width, open)
+		output := ui.SanitizeText(block.Call.Output)
+		return r.expandable([]string{r.expandableRow(block.Call.State, block.Call.Icon, block.Call.Label, width, output != "", open, focused)}, output, width, open)
 	case Explored:
-		return r.explored(block, width, open)
+		return r.explored(block, width, open, focused)
 	case Edit:
 		return r.edit(block, width, open)
 	case Shell:
@@ -61,12 +62,15 @@ func (r renderer) draw(block Block, width int, open bool) drawing {
 		if block.State == Done {
 			icon = "✓"
 		}
-		return r.expandable([]string{r.row(block.State, icon, block.Title+" · "+block.Status, width)}, block.Body, width, open)
+		return r.expandable([]string{r.expandableRow(block.State, icon, block.Title+" · "+block.Status, width, block.Body != "", open, focused)}, block.Body, width, open)
 	case TurnEnd:
 		return drawing{lines: []string{r.turnEnd(block, width)}}
 	case Failure:
 		return drawing{lines: r.wrapped("Error: "+block.Message, width, r.fg(r.palette.Error))}
 	case Notice:
+		if block.Body != "" {
+			return r.expandable(r.wrappedWithPrefix(r.disclosure(open, focused)+" ", block.Text, width, r.fg(r.palette.Muted)), block.Body, width, open)
+		}
 		return r.expandable(r.wrapped(block.Text, width, r.fg(r.palette.Muted)), block.Body, width, open)
 	default:
 		return drawing{}
@@ -102,11 +106,35 @@ func (r renderer) wrapped(text string, width int, style lipgloss.Style) []string
 	return lines
 }
 
+func (r renderer) wrappedWithPrefix(prefix, text string, width int, style lipgloss.Style) []string {
+	prefixW := ansi.StringWidth(prefix)
+	lines := wrap(text, width-len(indent)-prefixW)
+	cont := strings.Repeat(" ", prefixW)
+	for i, line := range lines {
+		lead := cont
+		if i == 0 {
+			lead = prefix
+		}
+		lines[i] = indent + lead + style.Render(line)
+	}
+	return lines
+}
+
 func (r renderer) panel(bar color.Color, content []string, width int) []string {
+	return r.panelWithFooter(bar, content, "", width)
+}
+
+func (r renderer) panelWithFooter(bar color.Color, content []string, footer string, width int) []string {
 	background := lipgloss.NewStyle().Background(r.palette.Panel)
 	lead := r.fg(bar).Render("┃") + background.Render("  ")
 	inner := max(width-3, 1)
-	rows := append(append([]string{""}, content...), "")
+	bottom := ""
+	if footer != "" {
+		trimmed := ansi.Truncate(footer, inner, "")
+		pad := max(inner-ansi.StringWidth(trimmed), 0)
+		bottom = background.Render(strings.Repeat(" ", pad)) + trimmed
+	}
+	rows := append(append([]string{""}, content...), bottom)
 	for i, row := range rows {
 		row = ansi.Truncate(row, inner, "…")
 		rows[i] = lead + row + background.Render(strings.Repeat(" ", max(inner-ansi.StringWidth(row), 0)))
@@ -134,7 +162,11 @@ func (r renderer) user(user User, width int) []string {
 	if user.Tag != "" {
 		content = append(content, r.filled(user.Tag, muted))
 	}
-	return r.panel(r.modeColor(user.Mode), content, width)
+	footer := ""
+	if user.Turn > 0 {
+		footer = r.filled("actions", muted)
+	}
+	return r.panelWithFooter(r.modeColor(user.Mode), content, footer, width)
 }
 
 func (r renderer) card(content []string, width int) []string {
@@ -157,10 +189,31 @@ func (r renderer) icon(state State, icon string) (string, lipgloss.Style) {
 	}
 }
 
+func (r renderer) disclosure(open, focused bool) string {
+	cue := "+"
+	if open {
+		cue = "-"
+	}
+	style := r.fg(r.palette.Muted)
+	if focused {
+		style = r.fg(r.palette.Build).Bold(true)
+	}
+	return style.Render(cue)
+}
+
 func (r renderer) row(state State, icon, label string, width int) string {
 	mark, style := r.icon(state, icon)
 	label = strings.ReplaceAll(label, "\n", " ")
 	return indent + mark + " " + style.Render(ansi.Truncate(label, max(width-len(indent)-2, 1), "…"))
+}
+
+func (r renderer) expandableRow(state State, icon, label string, width int, expandable, open, focused bool) string {
+	if !expandable {
+		return r.row(state, icon, label, width)
+	}
+	mark, style := r.icon(state, icon)
+	label = strings.ReplaceAll(label, "\n", " ")
+	return indent + r.disclosure(open, focused) + " " + mark + " " + style.Render(ansi.Truncate(label, max(width-len(indent)-4, 1), "…"))
 }
 
 func (r renderer) expandable(lines []string, body string, width int, open bool) drawing {
@@ -184,7 +237,7 @@ func (r renderer) details(text string, width int) []string {
 	return out
 }
 
-func (r renderer) thought(thought Thought, width int, open bool) drawing {
+func (r renderer) thought(thought Thought, width int, open, focused bool) drawing {
 	warning, muted := r.fg(r.palette.Warning), r.fg(r.palette.Muted)
 	mark, label := "+", "Thought: "
 	if open {
@@ -199,7 +252,11 @@ func (r renderer) thought(thought Thought, width int, open bool) drawing {
 	}
 	head := mark + " " + label
 	title := ansi.Truncate(thought.Title, max(width-len(indent)-ansi.StringWidth(head+suffix), 1), "…")
-	lines := []string{indent + warning.Render(head) + muted.Render(title+suffix)}
+	styledHead := warning.Render(head)
+	if focused && thought.State != Pending {
+		styledHead = r.fg(r.palette.Build).Bold(true).Render(mark) + warning.Render(" "+label)
+	}
+	lines := []string{indent + styledHead + muted.Render(title+suffix)}
 	if open && thought.Text != "" {
 		lines = append(lines, "")
 		for _, line := range strings.Split(r.md.Render(thought.Text, max(width-len(nested), 1)), "\n") {
@@ -209,7 +266,7 @@ func (r renderer) thought(thought Thought, width int, open bool) drawing {
 	return drawing{lines: lines, expandable: thought.Text != ""}
 }
 
-func (r renderer) explored(group Explored, width int, open bool) drawing {
+func (r renderer) explored(group Explored, width int, open, focused bool) drawing {
 	var reads, searches int
 	state := Done
 	for _, call := range group.Calls {
@@ -233,7 +290,7 @@ func (r renderer) explored(group Explored, width int, open bool) drawing {
 	if state == Pending {
 		verb = "Exploring: "
 	}
-	lines := []string{r.row(state, "→", verb+strings.Join(counts, ", "), width)}
+	lines := []string{r.expandableRow(state, "→", verb+strings.Join(counts, ", "), width, true, open, focused)}
 	if open {
 		for _, call := range group.Calls {
 			lines = append(lines, "  "+r.row(call.State, call.Icon, call.Label, width-2))
@@ -385,7 +442,8 @@ func (r renderer) turnEnd(turn TurnEnd, width int) string {
 	if turn.Checkpoint != "" {
 		line += muted.Render(" · "+plural(turn.Totals.Count, "file", "files")+" ") +
 			r.fg(r.palette.Diff.Added).Render(fmt.Sprintf("+%d", turn.Totals.Additions)) + " " +
-			r.fg(r.palette.Diff.Removed).Render(fmt.Sprintf("-%d", turn.Totals.Deletions))
+			r.fg(r.palette.Diff.Removed).Render(fmt.Sprintf("-%d", turn.Totals.Deletions)) +
+			muted.Render(" · diff")
 	}
 	return ansi.Truncate(line, width, "…")
 }

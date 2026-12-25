@@ -15,8 +15,10 @@ const (
 	toastLifetime      = 5 * time.Second
 	toastWidth         = 60
 	toastRows          = 6
+	toastCompactRows   = 3
 	toastMargin        = 2
 	toastChrome        = 6
+	toastDismissCue    = "esc"
 	maxErrorLogEntries = 50
 )
 
@@ -49,6 +51,11 @@ func (m *Model) recordError(text string) {
 	if len(m.errorLog) > maxErrorLogEntries {
 		m.errorLog = append([]errorLogEntry(nil), m.errorLog[len(m.errorLog)-maxErrorLogEntries:]...)
 	}
+}
+
+func (m *Model) clearToast() {
+	m.toastText = ""
+	m.toastID++
 }
 
 func (m *Model) setToast(level toastKind, text string) tea.Cmd {
@@ -93,20 +100,29 @@ func (m Model) toastPanel() (paneRect, string) {
 		accent = m.palette.Error
 	}
 	limit := max(min(toastWidth-toastChrome, m.width-toastChrome-2*toastMargin), 1)
-	lines := strings.Split(ansi.Wrap(strings.TrimSpace(ui.SanitizeText(m.toastText)), limit, ""), "\n")
-	if len(lines) > toastRows {
-		lines = append(lines[:toastRows-1], ansi.Truncate(lines[toastRows-1], limit-1, "")+"…")
+	maxTotal := min(toastRows+2, max(m.height/2, 3))
+	maxBody := max(maxTotal-2, 1)
+	if m.height < compactHeight {
+		maxBody = min(maxBody, toastCompactRows)
 	}
-	inner := 0
+	lines := strings.Split(ansi.Wrap(strings.TrimSpace(ui.SanitizeText(m.toastText)), limit, ""), "\n")
+	if len(lines) > maxBody {
+		lines = append(lines[:maxBody-1], ansi.Truncate(lines[maxBody-1], max(limit-1, 1), "")+"…")
+	}
+	cue := ansi.Truncate(toastDismissCue, limit, "")
+	inner := ansi.StringWidth(cue)
 	for _, line := range lines {
 		inner = max(inner, ansi.StringWidth(line))
 	}
 	bar := lipgloss.NewStyle().Foreground(accent).Render("┃")
 	body := lipgloss.NewStyle().Foreground(m.palette.Text).Background(m.palette.Panel).Width(inner+toastChrome-2).Padding(0, 2)
+	footer := lipgloss.NewStyle().Foreground(m.palette.Muted).Background(m.palette.Panel).Width(inner+toastChrome-2).Padding(0, 2).Align(lipgloss.Right)
 	rows := make([]string, 0, len(lines)+2)
-	for _, line := range append(append([]string{""}, lines...), "") {
+	rows = append(rows, bar+body.Render("")+bar)
+	for _, line := range lines {
 		rows = append(rows, bar+body.Render(line)+bar)
 	}
+	rows = append(rows, bar+footer.Render(cue)+bar)
 	width := inner + toastChrome
 	return paneRect{x: max(m.width-width-toastMargin, 0), y: 1, w: width, h: len(rows)}, strings.Join(rows, "\n")
 }

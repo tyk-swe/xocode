@@ -53,12 +53,24 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "esc":
 			return m.closeSidebarOverlay(), nil
+		case "up", "k":
+			return m.scrollSidebar(-1), nil
+		case "down", "j":
+			return m.scrollSidebar(1), nil
 		case "pgup":
-			return m.scrollSidebar(-m.sidebarRect.h / 2), nil
+			return m.scrollSidebar(-max(m.sidebarRect.h/2, 1)), nil
 		case "pgdown":
-			return m.scrollSidebar(m.sidebarRect.h / 2), nil
+			return m.scrollSidebar(max(m.sidebarRect.h/2, 1)), nil
+		case "home":
+			return m.scrollSidebarTo(0), nil
+		case "end":
+			return m.scrollSidebarTo(m.sidebarMaxScroll()), nil
 		}
 		m = m.closeSidebarOverlay()
+	}
+	if key == "esc" && m.toastText != "" && !m.freshContext && m.editingQueuedRunID == "" {
+		m.clearToast()
+		return m, nil
 	}
 	if m.prompt != nil {
 		return m.handlePromptKey(msg)

@@ -157,7 +157,7 @@ func (m Model) promptArmed() bool {
 func (m Model) promptSize(width int) dock.Size {
 	height := m.height - statusRows
 	if m.prompt == nil || !m.prompt.Fullscreen() {
-		height -= minTranscriptRows
+		height -= minTranscriptRows + min(len(m.queuedRuns()), 1)
 	}
 	return dock.Size{Width: width, Height: max(height, 1)}
 }

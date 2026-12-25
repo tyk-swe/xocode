@@ -13,11 +13,10 @@ import (
 )
 
 const (
-	wordmarkMinHeight = 12
-	footerMinHeight   = 14
-	footerMinWidth    = 44
-	shadowStrength    = 0.25
-	minLocationWidth  = 12
+	footerMinHeight  = 14
+	footerMinWidth   = 44
+	shadowStrength   = 0.25
+	minLocationWidth = 12
 )
 
 var (
@@ -26,11 +25,11 @@ var (
 	wordmarkWidth = lipgloss.Width(wordmarkMuted[1]) + 1 + lipgloss.Width(wordmarkBold[1])
 )
 
-func wordmarkRows(width, height int) int {
+func wordmarkRows(width, available int) int {
 	switch {
-	case height < wordmarkMinHeight:
+	case available <= 0:
 		return 0
-	case width < wordmarkWidth+2:
+	case available < len(wordmarkBold) || width < wordmarkWidth+2:
 		return 1
 	default:
 		return len(wordmarkBold)
