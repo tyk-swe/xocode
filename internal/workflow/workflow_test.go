@@ -22,6 +22,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/workflow"
+	"modernc.org/sqlite"
 )
 
 type fakeAgentRunner struct {
@@ -2897,5 +2898,231 @@ steps:
     cmd: "echo ok"
 `), "bad-trigger.yaml"); err == nil {
 		t.Fatal("expected schedule trigger without every or time_of_day to fail validation")
+	}
+}
+
+func registerQueryCounter(tb testing.TB, st *store.Store, onAction func(sqlite.AuthorizerActionCode, string, string)) {
+	tb.Helper()
+	ctx := context.Background()
+	conn, err := st.DB().Conn(ctx)
+	if err != nil {
+		tb.Fatalf("borrow sqlite conn: %v", err)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("driver does not implement AuthorizerRegisterer")
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, arg2, _, _ string) sqlite.AuthorizerReturnCode {
+			onAction(action, arg1, arg2)
+			return sqlite.AuthorizerOK
+		})
+	}); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("register sqlite authorizer: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		tb.Fatalf("return sqlite conn: %v", err)
+	}
+	tb.Cleanup(func() {
+		c, err := st.DB().Conn(context.Background())
+		if err != nil {
+			return
+		}
+		_ = c.Raw(func(driverConn any) error {
+			if reg, ok := driverConn.(sqlite.AuthorizerRegisterer); ok {
+				return reg.RegisterAuthorizer(nil)
+			}
+			return nil
+		})
+		_ = c.Close()
+	})
+}
+
+func BenchmarkSweepTimeoutsIdle200Runs(b *testing.B) {
+	ctx := b.Context()
+	st, err := store.Open(ctx, filepath.Join(b.TempDir(), "state.sqlite"))
+	if err != nil {
+		b.Fatalf("open store: %v", err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	future := now.Add(time.Hour)
+	projectID := domain.NewProjectID()
+	payload := strings.Repeat("x", 64*1024)
+
+	if err := st.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		for i := range 200 {
+			runID := domain.NewWorkflowRunID()
+			status := domain.WorkflowRunPaused
+			if i%2 == 0 {
+				status = domain.WorkflowRunWaiting
+			}
+			if err := ws.UpsertRun(ctx, domain.WorkflowRun{
+				ID:           runID,
+				ProjectID:    projectID,
+				WorkflowName: "bench-workflow",
+				Title:        fmt.Sprintf("run-%d", i),
+				Status:       status,
+				StartedAt:    now,
+				UpdatedAt:    now,
+			}); err != nil {
+				return err
+			}
+			for j := range 15 {
+				step := domain.WorkflowStep{
+					ID:            domain.NewWorkflowStepID(),
+					WorkflowRunID: runID,
+					Ordinal:       j,
+					Name:          fmt.Sprintf("step-%d", j),
+					Kind:          domain.WorkflowStepShell,
+					Status:        domain.WorkflowStepCompleted,
+					Output:        payload,
+					Result:        map[string]any{"stdout": payload},
+					UpdatedAt:     now,
+				}
+				if status == domain.WorkflowRunWaiting && j == 14 {
+					step.Kind = domain.WorkflowStepWait
+					step.Status = domain.WorkflowStepWaiting
+					step.WaitOpenedAt = &now
+					step.WaitDeadline = &future
+					step.Output = ""
+					step.Result = nil
+				}
+				if err := ws.UpsertStep(ctx, step); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		b.Fatalf("seed benchmark runs: %v", err)
+	}
+
+	runner := workflow.NewRunner(st, nil, workflow.WithClock(func() time.Time { return now }))
+
+	var queries atomic.Int64
+	registerQueryCounter(b, st, func(action sqlite.AuthorizerActionCode, _, _ string) {
+		switch action {
+		case sqlite.AuthSelect, sqlite.AuthDelete, sqlite.AuthInsert, sqlite.AuthUpdate:
+			queries.Add(1)
+		}
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	queries.Store(0)
+	for b.Loop() {
+		if err := runner.SweepTimeouts(ctx); err != nil {
+			b.Fatalf("SweepTimeouts: %v", err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
+}
+
+func TestSweepTimeoutsUsesIndexedQueryWithoutIdleListSteps(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+	now := time.Now().UTC()
+	var elapsed atomic.Int64
+	runner := workflow.NewRunner(st, nil, workflow.WithClock(func() time.Time { return now.Add(time.Duration(elapsed.Load())) }))
+	projectID := domain.NewProjectID()
+
+	waitDef, err := workflow.Parse([]byte(`name: indexed-wait
+concurrency: 4
+steps:
+  - id: gate
+    type: wait
+    channel: ready
+    timeout: 40ms
+`), "indexed-wait.yaml")
+	check.NoError(t, err, "Parse waitDef")
+	expiringRun, err := runner.Start(ctx, waitDef, projectID, t.TempDir(), nil, "")
+	check.NoError(t, err, "Start expiringRun")
+
+	future := now.Add(time.Hour)
+	err = st.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		for i := range 25 {
+			runID := domain.NewWorkflowRunID()
+			status := domain.WorkflowRunPaused
+			if i%2 == 0 {
+				status = domain.WorkflowRunWaiting
+			}
+			if err := ws.UpsertRun(ctx, domain.WorkflowRun{
+				ID:           runID,
+				ProjectID:    projectID,
+				WorkflowName: "idle-wf",
+				Title:        fmt.Sprintf("idle-%d", i),
+				Status:       status,
+				StartedAt:    now,
+				UpdatedAt:    now,
+			}); err != nil {
+				return err
+			}
+			step := domain.WorkflowStep{
+				ID:            domain.NewWorkflowStepID(),
+				WorkflowRunID: runID,
+				Ordinal:       0,
+				Name:          "step-0",
+				Kind:          domain.WorkflowStepWait,
+				Status:        domain.WorkflowStepCompleted,
+				UpdatedAt:     now,
+			}
+			if status == domain.WorkflowRunWaiting {
+				step.Status = domain.WorkflowStepWaiting
+				step.WaitOpenedAt = &now
+				step.WaitDeadline = &future
+			}
+			if err := ws.UpsertStep(ctx, step); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	check.NoError(t, err, "seed idle runs")
+
+	var stmtCount atomic.Int64
+	var payloadReads atomic.Int64
+	registerQueryCounter(t, st, func(action sqlite.AuthorizerActionCode, arg1, arg2 string) {
+		switch action {
+		case sqlite.AuthSelect, sqlite.AuthDelete, sqlite.AuthInsert, sqlite.AuthUpdate:
+			stmtCount.Add(1)
+		case sqlite.AuthRead:
+			if (arg1 == "workflow_steps" || arg1 == "workflow_runs") && arg2 == "payload_json" {
+				payloadReads.Add(1)
+			}
+		}
+	})
+
+	check.NoError(t, runner.SweepTimeouts(ctx), "idle SweepTimeouts")
+	if got := stmtCount.Load(); got != 2 {
+		t.Fatalf("idle SweepTimeouts executed %d SQL statements, want 2", got)
+	}
+	if got := payloadReads.Load(); got != 0 {
+		t.Fatalf("idle SweepTimeouts read payload_json %d times, want 0", got)
+	}
+
+	elapsed.Add(int64(60 * time.Millisecond))
+	check.NoError(t, runner.SweepTimeouts(ctx), "expiring SweepTimeouts")
+
+	detail, ok, err := runner.GetRun(ctx, expiringRun.ID)
+	check.NoError(t, err, "GetRun expiringRun")
+	if !ok || detail.Run.Status != domain.WorkflowRunPaused || detail.Steps[0].Status != domain.WorkflowStepFailed {
+		t.Fatalf("expired run should pause with failed step, got run=%s step=%s", detail.Run.Status, detail.Steps[0].Status)
+	}
+
+	stmtCount.Store(0)
+	payloadReads.Store(0)
+	check.NoError(t, runner.SweepTimeouts(ctx), "post-expiry idle SweepTimeouts")
+	if got := stmtCount.Load(); got != 2 {
+		t.Fatalf("post-expiry idle SweepTimeouts executed %d SQL statements, want 2", got)
+	}
+	if got := payloadReads.Load(); got != 0 {
+		t.Fatalf("post-expiry idle SweepTimeouts read payload_json %d times, want 0", got)
 	}
 }

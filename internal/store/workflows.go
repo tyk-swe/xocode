@@ -84,6 +84,15 @@ func (s *WorkflowStore) ListRuns(ctx context.Context, filter WorkflowRunFilter) 
 	return queryRows(ctx, s.exec, "workflow store list runs", scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]), query, args...)
 }
 
+const expiredWaitRunIDsQuery = `SELECT DISTINCT s.workflow_run_id
+FROM workflow_steps s
+CROSS JOIN workflow_runs r ON r.run_id = s.workflow_run_id
+WHERE s.status = 'waiting'
+	AND s.wait_deadline IS NOT NULL
+	AND s.wait_deadline <= ?
+	AND r.status IN ('waiting', 'paused')
+ORDER BY s.workflow_run_id ASC`
+
 func (s *WorkflowStore) UpsertStep(ctx context.Context, step domain.WorkflowStep) error {
 	if step.ID == "" {
 		return fmt.Errorf("workflow store upsert step: empty step id")
@@ -96,22 +105,32 @@ func (s *WorkflowStore) UpsertStep(ctx context.Context, step domain.WorkflowStep
 	_, err = s.exec.ExecContext(
 		ctx,
 		`INSERT INTO workflow_steps (
-			step_id, workflow_run_id, ordinal, name, kind, status, payload_json, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			step_id, workflow_run_id, ordinal, name, kind, status, wait_deadline, payload_json, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(step_id) DO UPDATE SET
 			ordinal = excluded.ordinal,
 			name = excluded.name,
 			kind = excluded.kind,
 			status = excluded.status,
+			wait_deadline = excluded.wait_deadline,
 			payload_json = excluded.payload_json,
 			updated_at = excluded.updated_at`,
 		string(step.ID), string(step.WorkflowRunID), step.Ordinal, step.Name,
-		string(step.Kind), string(step.Status), string(raw), formatTime(step.UpdatedAt),
+		string(step.Kind), string(step.Status), formatNullTime(step.WaitDeadline), string(raw), formatTime(step.UpdatedAt),
 	)
 	if err != nil {
 		return fmt.Errorf("workflow store upsert step (%s): %w", step.ID, err)
 	}
 	return nil
+}
+
+func (s *WorkflowStore) ListExpiredWaitRunIDs(ctx context.Context, now time.Time) ([]domain.WorkflowRunID, error) {
+	return queryRows(
+		ctx, s.exec, "workflow store list expired wait run ids",
+		scanStringID[domain.WorkflowRunID],
+		expiredWaitRunIDsQuery,
+		formatTime(now),
+	)
 }
 
 func (s *WorkflowStore) ListSteps(ctx context.Context, runID domain.WorkflowRunID) ([]domain.WorkflowStep, error) {
