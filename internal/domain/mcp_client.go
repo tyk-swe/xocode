@@ -66,6 +66,7 @@ type MCPServerView struct {
 	Enabled          bool                           `json:"enabled"`
 	DefinedIn        MCPScope                       `json:"definedIn"`
 	OverriddenIn     []MCPScope                     `json:"overriddenIn,omitempty"`
+	ScopeEnabled     map[MCPScope]bool              `json:"scopeEnabled,omitempty"`
 	Transport        MCPServerTransport             `json:"transport"`
 	OAuth            MCPOAuthStatus                 `json:"oauth"`
 	ResolutionErrors []MCPServerResolutionErrorView `json:"resolutionErrors,omitempty"`

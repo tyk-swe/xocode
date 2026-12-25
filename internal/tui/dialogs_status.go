@@ -25,7 +25,10 @@ type statusSection struct {
 
 func (m Model) openStatus() (Model, tea.Cmd) {
 	m = m.openText("Status", dialog.Large, statusBody)
-	cmds := []tea.Cmd{m.loadUsageCmd(), m.loadMCPServersCmd()}
+	var cmds []tea.Cmd
+	if m.backend != nil {
+		cmds = append(cmds, m.loadUsageCmd(), m.loadMCPServersCmd())
+	}
 	if dir := m.activeWorkspaceDir(); dir != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(dir))
 	}

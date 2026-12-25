@@ -129,6 +129,7 @@ type App struct {
 	secrets         *secrets.Store
 	mcpOAuth        *mcpOAuthManager
 	http            *http.Client
+	mcpHTTP         *http.Client
 	traceHTTP       *http.Client
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
@@ -224,6 +225,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		workflowCache: newWorkflowDirCache(),
 		traceHTTP:     cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
 		http:          cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
+		mcpHTTP:       cmp.Or(oc.httpClient, newMCPHTTPClient()),
 		acpRegistry:   acpReg,
 	}
 	ready := false
@@ -247,8 +249,8 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	} else {
 		a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
 	}
-	if a.secrets != nil && a.http != nil {
-		a.secrets.SetHTTPClient(a.http)
+	if a.secrets != nil && a.mcpHTTP != nil {
+		a.secrets.SetHTTPClient(a.mcpHTTP)
 	}
 	a.mcpOAuth = newMCPOAuthManager()
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)

@@ -26,13 +26,15 @@ const tempFileTTL = 24 * time.Hour
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 type Store struct {
-	secretsDir  string
-	tempDir     string
-	onePassword OnePassword
-	httpClient  *http.Client
-	mu          sync.Mutex
-	stopCh      chan struct{}
-	doneCh      chan struct{}
+	secretsDir   string
+	tempDir      string
+	onePassword  OnePassword
+	httpClient   *http.Client
+	mu           sync.Mutex
+	oauthFileMu  sync.Mutex
+	oauthRefresh map[domain.SecretRef]*sync.Mutex
+	stopCh       chan struct{}
+	doneCh       chan struct{}
 }
 
 func New(homeDir string, onePassword OnePassword) (*Store, error) {

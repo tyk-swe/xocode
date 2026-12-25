@@ -102,7 +102,6 @@ func TestClientMCPCLICommands(t *testing.T) {
 	homeDir := t.TempDir()
 	adapters := []provider.ProviderAdapter{mock.New()}
 
-	// Add a global stdio MCP server with a secret env var.
 	addOut := mustRunCLI(t, homeDir, adapters,
 		"mcp", "add", "my-stdio",
 		"--command", "echo",
@@ -122,7 +121,6 @@ func TestClientMCPCLICommands(t *testing.T) {
 		t.Fatalf("unexpected added server: %+v", added)
 	}
 
-	// List and get servers.
 	listOut := mustRunCLI(t, homeDir, adapters, "mcp", "list", "--json")
 	var listed domain.MCPServerListResult
 	if err := json.Unmarshal([]byte(listOut), &listed); err != nil {
@@ -140,7 +138,6 @@ func TestClientMCPCLICommands(t *testing.T) {
 		t.Fatalf("expected visible PUBLIC_VAR and redacted secret ref in mcp get output:\n%s", getOut)
 	}
 
-	// Disable and re-enable globally.
 	disableOut := mustRunCLI(t, homeDir, adapters, "mcp", "disable", "my-stdio", "--json")
 	var disabled domain.MCPServerView
 	if err := json.Unmarshal([]byte(disableOut), &disabled); err != nil {
@@ -159,7 +156,6 @@ func TestClientMCPCLICommands(t *testing.T) {
 		t.Fatalf("expected my-stdio enabled, got %+v", enabled)
 	}
 
-	// Add an HTTP server with OAuth and check auth status.
 	mustRunCLI(t, homeDir, adapters,
 		"mcp", "add", "remote-docs",
 		"--url", "https://docs.example.test/mcp",
@@ -176,9 +172,36 @@ func TestClientMCPCLICommands(t *testing.T) {
 		t.Fatalf("unexpected oauth status: %+v", oauthStatus)
 	}
 
-	// Remove servers.
 	rmOut := mustRunCLI(t, homeDir, adapters, "mcp", "remove", "my-stdio", "--json")
 	if !strings.Contains(rmOut, `"removed": true`) {
 		t.Fatalf("unexpected mcp remove output: %s", rmOut)
+	}
+}
+
+func TestOpenBrowserURLValidation(t *testing.T) {
+	t.Parallel()
+
+	for _, valid := range []string{
+		"https://auth.example.com/authorize?state=123",
+		"http://127.0.0.1:43210/callback",
+		"http://localhost:8080/login",
+	} {
+		if _, err := cli.ValidateBrowserURLForTest(valid); err != nil {
+			t.Fatalf("ValidateBrowserURLForTest(%q) unexpected error: %v", valid, err)
+		}
+	}
+
+	for _, invalid := range []string{
+		"",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"data:text/html,<script>alert(1)</script>",
+		"ftp://example.com/file",
+		"https://user:pass@example.com/auth",
+		"https://example.com/auth\nmalicious",
+	} {
+		if err := cli.OpenBrowserURLForTest(invalid); err == nil {
+			t.Fatalf("OpenBrowserURLForTest(%q) succeeded, want error", invalid)
+		}
 	}
 }

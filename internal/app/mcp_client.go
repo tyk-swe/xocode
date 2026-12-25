@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"maps"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/secrets"
 )
 
@@ -50,6 +52,7 @@ type pendingMCPOAuthFlow struct {
 	state        string
 	codeVerifier string
 	expiresAt    time.Time
+	timer        *time.Timer
 	srv          *http.Server
 	ln           net.Listener
 	callbackCh   chan mcpOAuthCallbackResult
@@ -72,23 +75,63 @@ func (f *pendingMCPOAuthFlow) closeServer() {
 type mcpOAuthManager struct {
 	mu    sync.Mutex
 	flows map[string]*pendingMCPOAuthFlow
+	ttl   time.Duration
 }
 
 func newMCPOAuthManager() *mcpOAuthManager {
-	return &mcpOAuthManager{flows: make(map[string]*pendingMCPOAuthFlow)}
+	return &mcpOAuthManager{
+		flows: make(map[string]*pendingMCPOAuthFlow),
+		ttl:   defaultMCPOAuthTTL,
+	}
+}
+
+func (m *mcpOAuthManager) flowTTL() time.Duration {
+	m.mu.Lock()
+	ttl := m.ttl
+	m.mu.Unlock()
+	if ttl <= 0 {
+		return defaultMCPOAuthTTL
+	}
+	return ttl
 }
 
 func (m *mcpOAuthManager) put(flow *pendingMCPOAuthFlow) {
+	var expired []*pendingMCPOAuthFlow
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	now := time.Now().UTC()
 	for id, existing := range m.flows {
 		if now.After(existing.expiresAt) {
-			existing.closeServer()
+			if existing.timer != nil {
+				existing.timer.Stop()
+				existing.timer = nil
+			}
 			delete(m.flows, id)
+			expired = append(expired, existing)
 		}
 	}
+	wait := time.Until(flow.expiresAt)
+	if wait < 0 {
+		wait = 0
+	}
+	flow.timer = time.AfterFunc(wait, func() {
+		m.expire(flow.id, flow)
+	})
 	m.flows[flow.id] = flow
+	m.mu.Unlock()
+
+	for _, existing := range expired {
+		existing.closeServer()
+	}
+}
+
+func (m *mcpOAuthManager) expire(id string, target *pendingMCPOAuthFlow) {
+	m.mu.Lock()
+	if cur, ok := m.flows[id]; ok && cur == target {
+		delete(m.flows, id)
+		target.timer = nil
+	}
+	m.mu.Unlock()
+	target.closeServer()
 }
 
 func (m *mcpOAuthManager) take(id string) (*pendingMCPOAuthFlow, bool) {
@@ -96,6 +139,10 @@ func (m *mcpOAuthManager) take(id string) (*pendingMCPOAuthFlow, bool) {
 	defer m.mu.Unlock()
 	flow, ok := m.flows[id]
 	if ok {
+		if flow.timer != nil {
+			flow.timer.Stop()
+			flow.timer = nil
+		}
 		delete(m.flows, id)
 	}
 	return flow, ok
@@ -103,10 +150,19 @@ func (m *mcpOAuthManager) take(id string) (*pendingMCPOAuthFlow, bool) {
 
 func (m *mcpOAuthManager) Close() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	flows := make([]*pendingMCPOAuthFlow, 0, len(m.flows))
 	for id, flow := range m.flows {
-		flow.closeServer()
+		if flow.timer != nil {
+			flow.timer.Stop()
+			flow.timer = nil
+		}
+		flows = append(flows, flow)
 		delete(m.flows, id)
+	}
+	m.mu.Unlock()
+
+	for _, flow := range flows {
+		flow.closeServer()
 	}
 }
 
@@ -115,6 +171,7 @@ type effectiveMCPServer struct {
 	cfg          domain.MCPServerConfig
 	definedIn    domain.MCPScope
 	overriddenIn []domain.MCPScope
+	scopeEnabled map[domain.MCPScope]bool
 }
 
 func (a *App) loadMCPTarget(ctx context.Context, target domain.MCPServerTarget) (config.Config, *domain.Project, *domain.ThreadProjection, error) {
@@ -151,37 +208,58 @@ func computeEffectiveMCPServers(cfg config.Config, proj *domain.Project, thread 
 			name:      name,
 			cfg:       srv,
 			definedIn: domain.MCPScopeGlobal,
+			scopeEnabled: map[domain.MCPScope]bool{
+				domain.MCPScopeGlobal: srv.Enabled,
+			},
 		}
 	}
 	if proj != nil {
+		for name, entry := range out {
+			entry.scopeEnabled[domain.MCPScopeProject] = entry.cfg.Enabled
+			out[name] = entry
+		}
 		for name, ov := range proj.MCPServerOverrides {
 			entry, exists := out[name]
 			if ov.Transport != nil {
 				defined := domain.MCPScopeProject
 				var overrides []domain.MCPScope
+				scopeEnabled := map[domain.MCPScope]bool{
+					domain.MCPScopeProject: ov.Enabled,
+				}
 				if exists {
 					defined = entry.definedIn
 					overrides = append(overrides, domain.MCPScopeProject)
+					scopeEnabled = maps.Clone(entry.scopeEnabled)
+					scopeEnabled[domain.MCPScopeProject] = ov.Enabled
 				}
 				out[name] = effectiveMCPServer{
 					name:         name,
 					cfg:          domain.MCPServerConfig{Enabled: ov.Enabled, Transport: *ov.Transport},
 					definedIn:    defined,
 					overriddenIn: overrides,
+					scopeEnabled: scopeEnabled,
 				}
 			} else if exists {
 				entry.cfg.Enabled = ov.Enabled
 				entry.overriddenIn = append(entry.overriddenIn, domain.MCPScopeProject)
+				entry.scopeEnabled[domain.MCPScopeProject] = ov.Enabled
 				out[name] = entry
 			}
 		}
 	}
-	if thread != nil && thread.Thread.ToolOverrides != nil {
-		for name, enabled := range thread.Thread.ToolOverrides.MCPServers {
-			if entry, ok := out[name]; ok {
-				entry.cfg.Enabled = enabled
-				entry.overriddenIn = append(entry.overriddenIn, domain.MCPScopeThread)
-				out[name] = entry
+	if thread != nil {
+		for name, entry := range out {
+			entry.scopeEnabled[domain.MCPScopeThread] = entry.cfg.Enabled
+			out[name] = entry
+		}
+		if thread.Thread.ToolOverrides != nil {
+			for name, enabled := range thread.Thread.ToolOverrides.MCPServers {
+				if entry, ok := out[name]; ok {
+					entry.cfg.Enabled = enabled
+					entry.overriddenIn = append(entry.overriddenIn, domain.MCPScopeThread)
+					entry.scopeEnabled[domain.MCPScopeThread] = enabled
+					out[name] = entry
+				}
 			}
 		}
 	}
@@ -194,6 +272,7 @@ func (a *App) buildMCPServerView(entry effectiveMCPServer, errs []domain.MCPServ
 		Enabled:          entry.cfg.Enabled,
 		DefinedIn:        entry.definedIn,
 		OverriddenIn:     slices.Clone(entry.overriddenIn),
+		ScopeEnabled:     maps.Clone(entry.scopeEnabled),
 		Transport:        domain.RedactMCPServerTransport(entry.cfg.Transport),
 		OAuth:            a.secrets.MCPOAuthStatus(entry.name, entry.cfg.Transport),
 		ResolutionErrors: errs,
@@ -533,11 +612,16 @@ func (a *App) RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInpu
 
 	case domain.MCPScopeProject:
 		removed := false
+		removedURL := ""
 		if _, err := a.engine.Projects.MutateProject(ctx, in.Target.ProjectID, func(p *domain.Project) error {
-			if _, ok := p.MCPServerOverrides[name]; !ok {
+			ov, ok := p.MCPServerOverrides[name]
+			if !ok {
 				return nil
 			}
 			removed = true
+			if ov.Transport != nil && ov.Transport.Type == "http" {
+				removedURL = ov.Transport.URL
+			}
 			overrides := make(map[string]domain.MCPServerProjectOverride, len(p.MCPServerOverrides))
 			maps.Copy(overrides, p.MCPServerOverrides)
 			delete(overrides, name)
@@ -546,15 +630,28 @@ func (a *App) RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInpu
 		}); err != nil {
 			return false, err
 		}
+		if removed && removedURL != "" && a.secrets != nil {
+			globalSrv, existsGlobal := a.Config().MCPServers[name]
+			if !existsGlobal || globalSrv.Transport.Type != "http" || globalSrv.Transport.URL != removedURL {
+				if err := a.secrets.DeleteMCPOAuthToken(name, removedURL); err != nil {
+					return true, err
+				}
+			}
+		}
 		return removed, nil
 
 	default:
 		removed := false
+		removedURL := ""
 		if _, err := a.UpdateConfig(func(cfg *config.Config) error {
-			if _, ok := cfg.MCPServers[name]; !ok {
+			prev, ok := cfg.MCPServers[name]
+			if !ok {
 				return nil
 			}
 			removed = true
+			if prev.Transport.Type == "http" {
+				removedURL = prev.Transport.URL
+			}
 			next := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers))
 			maps.Copy(next, cfg.MCPServers)
 			delete(next, name)
@@ -562,6 +659,11 @@ func (a *App) RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInpu
 			return nil
 		}); err != nil {
 			return false, err
+		}
+		if removed && removedURL != "" && a.secrets != nil {
+			if err := a.secrets.DeleteMCPOAuthToken(name, removedURL); err != nil {
+				return true, err
+			}
 		}
 		return removed, nil
 	}
@@ -627,6 +729,7 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 	switch srv.Type {
 	case "stdio":
 		cmd := exec.CommandContext(probeCtx, srv.Command, srv.Args...)
+		proc.KillGroupOnCancel(cmd)
 		if len(srv.Env) > 0 {
 			env := slices.Clone(os.Environ())
 			for _, k := range slices.Sorted(maps.Keys(srv.Env)) {
@@ -634,18 +737,19 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 			}
 			cmd.Env = env
 		}
-		transport = &mcp.CommandTransport{Command: cmd}
-	case "http":
-		baseTransport := http.DefaultTransport
-		if a.http != nil && a.http.Transport != nil {
-			baseTransport = a.http.Transport
+		transport = &mcp.CommandTransport{
+			Command:           cmd,
+			TerminateDuration: 500 * time.Millisecond,
 		}
-		probeClient := &http.Client{
-			Timeout: timeout,
-			Transport: mcpHeaderRoundTripper{
-				base:    baseTransport,
-				headers: srv.Headers,
-			},
+	case "http":
+		probeClient, err := a.mcpProbeHTTPClient(timeout, srv.URL, srv.Headers)
+		if err != nil {
+			return domain.MCPHealthStatus{
+				OK:        false,
+				CheckedAt: time.Now().UTC(),
+				LatencyMs: time.Since(started).Milliseconds(),
+				Error:     err.Error(),
+			}, nil
 		}
 		transport = &mcp.StreamableClientTransport{
 			Endpoint:   srv.URL,
@@ -688,12 +792,119 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 	return status, nil
 }
 
+func newMCPHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	return &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			prev := via[len(via)-1]
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("refusing redirect to unsupported scheme %q", req.URL.Scheme)
+			}
+			if strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+				return fmt.Errorf("refusing redirect downgrade from https to %s", req.URL.Scheme)
+			}
+			if !sameHTTPOrigin(prev.URL, req.URL) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+				if req.Method != http.MethodGet && req.Method != http.MethodHead {
+					return fmt.Errorf("refusing cross-origin redirect from %s to %s", prev.URL.Host, req.URL.Host)
+				}
+			}
+			return nil
+		},
+	}
+}
+
+func (a *App) mcpProbeHTTPClient(timeout time.Duration, endpoint string, headers map[string]string) (*http.Client, error) {
+	originURL, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid MCP server URL %q: %w", endpoint, err)
+	}
+	baseTransport := http.DefaultTransport
+	if a.mcpHTTP != nil && a.mcpHTTP.Transport != nil {
+		baseTransport = a.mcpHTTP.Transport
+	}
+	headerNames := make([]string, 0, len(headers))
+	for k := range headers {
+		headerNames = append(headerNames, k)
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: mcpHeaderRoundTripper{
+			base:    baseTransport,
+			origin:  originURL,
+			headers: maps.Clone(headers),
+		},
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			prev := via[len(via)-1]
+			scheme := strings.ToLower(req.URL.Scheme)
+			if scheme != "http" && scheme != "https" {
+				return fmt.Errorf("refusing redirect to unsupported scheme %q", req.URL.Scheme)
+			}
+			if strings.EqualFold(prev.URL.Scheme, "https") && scheme != "https" {
+				return fmt.Errorf("refusing redirect downgrade from https to %s", req.URL.Scheme)
+			}
+			if !sameHTTPOrigin(originURL, req.URL) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
+				for _, name := range headerNames {
+					req.Header.Del(name)
+				}
+				return fmt.Errorf("refusing cross-origin redirect from %s to %s", originURL.Host, req.URL.Host)
+			}
+			return nil
+		},
+	}, nil
+}
+
+func sameHTTPOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectiveHTTPPort(a) == effectiveHTTPPort(b)
+}
+
+func effectiveHTTPPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
 type mcpHeaderRoundTripper struct {
 	base    http.RoundTripper
+	origin  *url.URL
 	headers map[string]string
 }
 
 func (rt mcpHeaderRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if len(rt.headers) == 0 || !sameHTTPOrigin(rt.origin, req.URL) {
+		return rt.base.RoundTrip(req)
+	}
 	cloned := req.Clone(req.Context())
 	for k, v := range rt.headers {
 		cloned.Header.Set(k, v)
@@ -743,7 +954,7 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 	if err != nil {
 		return domain.MCPOAuthStartResult{}, err
 	}
-	meta, err := secrets.DiscoverMCPOAuthMetadata(ctx, a.http, entry.cfg.Transport.URL)
+	meta, err := secrets.DiscoverMCPOAuthMetadata(ctx, a.mcpHTTP, entry.cfg.Transport.URL)
 	if err != nil {
 		return domain.MCPOAuthStartResult{}, err
 	}
@@ -776,11 +987,16 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 				state: strings.TrimSpace(q.Get("state")),
 				err:   cmp.Or(strings.TrimSpace(q.Get("error_description")), strings.TrimSpace(q.Get("error"))),
 			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			if subtle.ConstantTimeCompare([]byte(res.state), []byte(state)) != 1 {
+				w.WriteHeader(http.StatusBadRequest)
+				fmt.Fprintf(w, "<html><body><h2>Authorization failed</h2><p>Invalid OAuth state. You can close this window and return to xocode.</p></body></html>")
+				return
+			}
 			select {
 			case callbackCh <- res:
 			default:
 			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			if res.err != "" {
 				w.WriteHeader(http.StatusBadRequest)
 				fmt.Fprintf(w, "<html><body><h2>Authorization failed</h2><p>You can close this window and return to xocode.</p></body></html>")
@@ -794,22 +1010,37 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 		}()
 	}
 
+	flow := &pendingMCPOAuthFlow{
+		id:           flowID,
+		serverName:   name,
+		serverURL:    entry.cfg.Transport.URL,
+		target:       in.Target,
+		oauthCfg:     entry.cfg.Transport.OAuth,
+		meta:         meta,
+		redirectURI:  redirectURI,
+		state:        state,
+		codeVerifier: verifier,
+		srv:          srv,
+		ln:           ln,
+		callbackCh:   callbackCh,
+	}
+	registered := false
+	defer func() {
+		if !registered {
+			flow.closeServer()
+		}
+	}()
+
 	clientID := strings.TrimSpace(entry.cfg.Transport.OAuth.ClientID)
 	if clientID == "" {
-		clientID, err = secrets.RegisterMCPOAuthClient(ctx, a.http, meta.RegistrationEndpoint, redirectURI)
+		clientID, err = secrets.RegisterMCPOAuthClient(ctx, a.mcpHTTP, meta.RegistrationEndpoint, redirectURI)
 		if err != nil {
-			if ln != nil {
-				_ = ln.Close()
-			}
 			return domain.MCPOAuthStartResult{}, err
 		}
 	}
 
 	authURL, err := url.Parse(meta.AuthorizationEndpoint)
 	if err != nil {
-		if ln != nil {
-			_ = ln.Close()
-		}
 		return domain.MCPOAuthStartResult{}, fmt.Errorf("invalid authorization endpoint %q: %w", meta.AuthorizationEndpoint, err)
 	}
 	q := authURL.Query()
@@ -824,24 +1055,11 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 	}
 	authURL.RawQuery = q.Encode()
 
-	expiresAt := time.Now().UTC().Add(defaultMCPOAuthTTL)
-	flow := &pendingMCPOAuthFlow{
-		id:           flowID,
-		serverName:   name,
-		serverURL:    entry.cfg.Transport.URL,
-		target:       in.Target,
-		clientID:     clientID,
-		oauthCfg:     entry.cfg.Transport.OAuth,
-		meta:         meta,
-		redirectURI:  redirectURI,
-		state:        state,
-		codeVerifier: verifier,
-		expiresAt:    expiresAt,
-		srv:          srv,
-		ln:           ln,
-		callbackCh:   callbackCh,
-	}
+	expiresAt := time.Now().UTC().Add(a.mcpOAuth.flowTTL())
+	flow.clientID = clientID
+	flow.expiresAt = expiresAt
 	a.mcpOAuth.put(flow)
+	registered = true
 
 	instructions := fmt.Sprintf(
 		"Open the authorization URL in a browser. Local callback: %s. For headless or remote sessions, copy the authorization code or redirected callback URL and paste it to complete login.",
@@ -912,7 +1130,7 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 	if code == "" {
 		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization code is required")
 	}
-	if state != "" && state != flow.state {
+	if subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1 {
 		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth state mismatch")
 	}
 
@@ -920,7 +1138,7 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 	if err != nil {
 		return domain.MCPOAuthStatus{}, fmt.Errorf("resolve OAuth client secret: %w", err)
 	}
-	rec, err := secrets.ExchangeMCPOAuthCode(ctx, a.http, flow.meta, flow.clientID, clientSecret, code, flow.redirectURI, flow.codeVerifier)
+	rec, err := secrets.ExchangeMCPOAuthCode(ctx, a.mcpHTTP, flow.meta, flow.clientID, clientSecret, code, flow.redirectURI, flow.codeVerifier)
 	if err != nil {
 		return domain.MCPOAuthStatus{}, err
 	}
@@ -940,7 +1158,7 @@ func (a *App) LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput)
 	}
 	if rec, ok, err := a.secrets.LoadMCPOAuthToken(name, entry.cfg.Transport.URL); err == nil && ok {
 		clientSecret, _ := a.secrets.ResolveMCPOAuthClientSecret(ctx, entry.cfg.Transport.OAuth)
-		_ = secrets.RevokeMCPOAuthToken(ctx, a.http, rec, entry.cfg.Transport.OAuth.ClientID, clientSecret)
+		_ = secrets.RevokeMCPOAuthToken(ctx, a.mcpHTTP, rec, entry.cfg.Transport.OAuth.ClientID, clientSecret)
 	}
 	if err := a.secrets.DeleteMCPOAuthToken(name, entry.cfg.Transport.URL); err != nil {
 		return domain.MCPOAuthStatus{}, err

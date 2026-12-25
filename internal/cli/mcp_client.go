@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -737,19 +738,39 @@ func formatBoolOnOff(b bool) string {
 	return "no"
 }
 
+func validateBrowserURL(rawURL string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
+		return "", fmt.Errorf("browser URL must not be empty")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil {
+		return "", fmt.Errorf("invalid browser URL %q", rawURL)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("refusing to open non-http(s) URL scheme %q", parsed.Scheme)
+	}
+	return parsed.String(), nil
+}
+
 func openBrowserURL(rawURL string) error {
+	validated, err := validateBrowserURL(rawURL)
+	if err != nil {
+		return err
+	}
 	var name string
 	var args []string
 	switch runtime.GOOS {
 	case "darwin":
 		name = "open"
-		args = []string{rawURL}
+		args = []string{validated}
 	case "windows":
 		name = "rundll32"
-		args = []string{"url.dll,FileProtocolHandler", rawURL}
+		args = []string{"url.dll,FileProtocolHandler", validated}
 	default:
 		name = "xdg-open"
-		args = []string{rawURL}
+		args = []string{validated}
 	}
 	if _, err := exec.LookPath(name); err != nil {
 		return err
