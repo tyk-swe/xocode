@@ -59,6 +59,7 @@ type Scheduler struct {
 	tickHooks        []TickHook
 
 	mu            sync.Mutex
+	runCtx        context.Context
 	cancel        context.CancelFunc
 	running       map[domain.ScheduledTaskID]bool
 	runningHooks  map[int]bool
@@ -196,6 +197,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		return
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	s.runCtx = runCtx
 	s.cancel = cancel
 	s.wg.Add(1)
 	go s.loop(runCtx)
@@ -205,6 +207,7 @@ func (s *Scheduler) Close() {
 	s.mu.Lock()
 	cancel := s.cancel
 	s.cancel = nil
+	s.runCtx = nil
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()

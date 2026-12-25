@@ -31,7 +31,7 @@ func (s *Scheduler) effectiveCompactionConfig() config.CompactionConfig {
 	return config.CompactionConfig{
 		AutoCompactTokens: idleCompactionMinTokens,
 		IdleMode:          config.IdleCompactionBeforeCacheExpiry,
-		IdleLeadSeconds:   config.DefaultIdleLeadSeconds,
+		IdleLeadSeconds:   new(config.DefaultIdleLeadSeconds),
 	}
 }
 
@@ -63,6 +63,24 @@ func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.Threa
 	}
 }
 
+func (s *Scheduler) TriggerReturnCompaction(threadID domain.ThreadID) {
+	if s.capabilities == nil || s.effectiveCompactionConfig().EffectiveIdleMode() != config.IdleCompactionOnReturn {
+		return
+	}
+	s.mu.Lock()
+	ctx := s.runCtx
+	if ctx == nil || ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.wg.Add(1)
+	s.mu.Unlock()
+	go func() {
+		defer s.wg.Done()
+		s.CompactOnReturn(ctx, threadID)
+	}()
+}
+
 func (s *Scheduler) CompactOnReturn(ctx context.Context, threadID domain.ThreadID) bool {
 	if s.capabilities == nil {
 		return false
@@ -75,7 +93,7 @@ func (s *Scheduler) CompactOnReturn(ctx context.Context, threadID domain.ThreadI
 	if err != nil || !found || !s.canCompact(proj.Thread.ProviderInstanceID) {
 		return false
 	}
-	run, ok := returnCompactionDue(proj, s.clock(), cfg.EffectiveAutoCompactTokens())
+	run, ok := returnCompactionDue(proj, s.clock(), cfg.EffectiveAutoCompactTokens(), cfg.EffectiveIdleLead())
 	if !ok {
 		return false
 	}
@@ -121,8 +139,30 @@ func idleCompactionDueWith(proj domain.ThreadProjection, now time.Time, minToken
 	return run, usage.PromptCacheExpiresAt != nil && inCompactionWindow(*usage.PromptCacheExpiresAt, now, lead)
 }
 
-func returnCompactionDue(proj domain.ThreadProjection, now time.Time, minTokens int) (domain.Run, bool) {
-	return quietCompactionCandidate(proj, now, minTokens)
+func returnCompactionDue(proj domain.ThreadProjection, now time.Time, minTokens int, lead time.Duration) (domain.Run, bool) {
+	run, ok := quietCompactionCandidate(proj, now, minTokens)
+	if !ok {
+		return domain.Run{}, false
+	}
+	usage := proj.ActiveContextUsage()
+	if usage.PromptCacheExpiresAt != nil {
+		return run, !now.Before(usage.PromptCacheExpiresAt.Add(-lead))
+	}
+	lastActivity := lastTurnActivity(run, usage)
+	return run, !lastActivity.IsZero() && !now.Before(lastActivity.Add(lead))
+}
+
+func lastTurnActivity(run domain.Run, usage domain.TokenUsage) time.Time {
+	if run.CompletedAt != nil && !run.CompletedAt.IsZero() {
+		return *run.CompletedAt
+	}
+	if !usage.UpdatedAt.IsZero() {
+		return usage.UpdatedAt
+	}
+	if run.StartedAt != nil && !run.StartedAt.IsZero() {
+		return *run.StartedAt
+	}
+	return run.RequestedAt
 }
 
 func quietCompactionCandidate(proj domain.ThreadProjection, now time.Time, minTokens int) (domain.Run, bool) {

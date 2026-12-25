@@ -847,14 +847,16 @@ func TestInitAndDefaultSaveKeepProviderImplicit(t *testing.T) {
 	}
 }
 
-func TestCompactionConfigDefaultsValidationAndEnvOverride(t *testing.T) {
+func TestCompactionConfigDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 
 	cfg, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir missing config")
 	if cfg.Compaction.EffectiveAutoCompactTokens() != DefaultAutoCompactTokens ||
 		cfg.Compaction.EffectiveIdleMode() != IdleCompactionBeforeCacheExpiry ||
-		cfg.Compaction.EffectiveIdleLead() != 2*time.Minute {
+		cfg.Compaction.EffectiveIdleLead() != 2*time.Minute ||
+		cfg.Compaction.EffectiveHandoffTokenCap() != DefaultHandoffTokenCap {
 		t.Fatalf("unexpected default compaction config: %+v", cfg.Compaction)
 	}
 
@@ -874,9 +876,16 @@ handoff_token_cap = 8192
 		t.Fatalf("unexpected parsed compaction config: %+v", cfg.Compaction)
 	}
 
-	t.Setenv("XOCODE_CONTEXT_HANDOFF_TOKEN_CAP", "16384")
-	if got := cfg.Compaction.EffectiveHandoffTokenCap(); got != 16384 {
-		t.Fatalf("env override handoff token cap = %d, want 16384", got)
+	cloned := cfg.Clone()
+	*cloned.Compaction.IdleLeadSeconds = 999
+	if cfg.Compaction.EffectiveIdleLead() != 5*time.Minute {
+		t.Fatalf("Clone did not isolate Compaction.IdleLeadSeconds: %v", cfg.Compaction.EffectiveIdleLead())
+	}
+
+	zeroLeadCfg := DefaultConfig(dir)
+	zeroLeadCfg.Compaction.IdleLeadSeconds = new(0)
+	if err := Validate(zeroLeadCfg); err == nil || !strings.Contains(err.Error(), "compaction.idle_lead_seconds") {
+		t.Fatalf("expected Validate to reject idle_lead_seconds=0, got %v", err)
 	}
 
 	for _, tc := range []struct {
@@ -887,11 +896,13 @@ handoff_token_cap = 8192
 		{"tokens too low", "[compaction]\nauto_compact_tokens = 50000\n", "compaction.auto_compact_tokens"},
 		{"tokens too high", "[compaction]\nauto_compact_tokens = 2000000\n", "compaction.auto_compact_tokens"},
 		{"invalid mode", "[compaction]\nidle_mode = \"always\"\n", "compaction.idle_mode"},
+		{"zero lead", "[compaction]\nidle_lead_seconds = 0\n", "compaction.idle_lead_seconds"},
 		{"negative lead", "[compaction]\nidle_lead_seconds = -5\n", "compaction.idle_lead_seconds"},
 		{"handoff cap too low", "[compaction]\nhandoff_token_cap = 512\n", "compaction.handoff_token_cap"},
 		{"handoff cap too high", "[compaction]\nhandoff_token_cap = 100000\n", "compaction.handoff_token_cap"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			sub := t.TempDir()
 			check.NoError(t, os.WriteFile(ConfigPath(sub), []byte(tc.toml), 0o600))
 			if _, err := LoadFromDir(sub); err == nil || !strings.Contains(err.Error(), tc.want) {

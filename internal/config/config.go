@@ -21,7 +21,6 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/gofrs/flock"
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/handoff"
 )
 
 var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
@@ -432,6 +431,9 @@ const (
 	MaxAutoCompactTokens     = 1_000_000
 	DefaultAutoCompactTokens = 100_000
 	DefaultIdleLeadSeconds   = 120
+	MinHandoffTokenCap       = 1024
+	MaxHandoffTokenCap       = 64000
+	DefaultHandoffTokenCap   = 4000
 )
 
 func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
@@ -446,7 +448,7 @@ func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
 type CompactionConfig struct {
 	AutoCompactTokens int                `toml:"auto_compact_tokens,omitempty" json:"autoCompactTokens,omitempty"`
 	IdleMode          IdleCompactionMode `toml:"idle_mode,omitempty" json:"idleMode,omitempty"`
-	IdleLeadSeconds   int                `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
+	IdleLeadSeconds   *int               `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
 	HandoffTokenCap   int                `toml:"handoff_token_cap,omitempty" json:"handoffTokenCap,omitempty"`
 }
 
@@ -465,17 +467,17 @@ func (c CompactionConfig) EffectiveIdleMode() IdleCompactionMode {
 }
 
 func (c CompactionConfig) EffectiveIdleLead() time.Duration {
-	if c.IdleLeadSeconds <= 0 {
+	if c.IdleLeadSeconds == nil || *c.IdleLeadSeconds <= 0 {
 		return DefaultIdleLeadSeconds * time.Second
 	}
-	return time.Duration(c.IdleLeadSeconds) * time.Second
+	return time.Duration(*c.IdleLeadSeconds) * time.Second
 }
 
 func (c CompactionConfig) EffectiveHandoffTokenCap() int {
-	if resolved := handoff.ResolveTokenCap(c.HandoffTokenCap, os.Getenv); resolved > 0 {
-		return resolved
+	if c.HandoffTokenCap <= 0 {
+		return DefaultHandoffTokenCap
 	}
-	return handoff.DefaultHandoffTokenCap
+	return c.HandoffTokenCap
 }
 
 type Config struct {
@@ -572,7 +574,7 @@ func DefaultConfig(homeDir string) Config {
 		Compaction: CompactionConfig{
 			AutoCompactTokens: DefaultAutoCompactTokens,
 			IdleMode:          IdleCompactionBeforeCacheExpiry,
-			IdleLeadSeconds:   DefaultIdleLeadSeconds,
+			IdleLeadSeconds:   new(DefaultIdleLeadSeconds),
 		},
 		Notifications: NotificationsConfig{
 			Enabled:           new(true),
@@ -682,9 +684,7 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 	if mode := IdleCompactionMode(strings.ToLower(strings.TrimSpace(string(parsed.Compaction.IdleMode)))); mode != "" {
 		cfg.Compaction.IdleMode = mode
 	}
-	if parsed.Compaction.IdleLeadSeconds != 0 {
-		cfg.Compaction.IdleLeadSeconds = parsed.Compaction.IdleLeadSeconds
-	}
+	cfg.Compaction.IdleLeadSeconds = cmp.Or(parsed.Compaction.IdleLeadSeconds, cfg.Compaction.IdleLeadSeconds)
 	if parsed.Compaction.HandoffTokenCap != 0 {
 		cfg.Compaction.HandoffTokenCap = parsed.Compaction.HandoffTokenCap
 	}
@@ -1013,11 +1013,11 @@ func validateCompaction(c CompactionConfig) error {
 	if c.IdleMode != "" && !ValidIdleCompactionMode(c.IdleMode) {
 		return fmt.Errorf("invalid compaction.idle_mode %q: expected before_cache_expiry, on_return, or never", c.IdleMode)
 	}
-	if c.IdleLeadSeconds < 0 {
-		return fmt.Errorf("invalid compaction.idle_lead_seconds %d: expected non-negative", c.IdleLeadSeconds)
+	if c.IdleLeadSeconds != nil && *c.IdleLeadSeconds <= 0 {
+		return fmt.Errorf("invalid compaction.idle_lead_seconds %d: expected positive integer", *c.IdleLeadSeconds)
 	}
-	if c.HandoffTokenCap != 0 && (c.HandoffTokenCap < handoff.MinHandoffTokenCap || c.HandoffTokenCap > handoff.MaxHandoffTokenCap) {
-		return fmt.Errorf("invalid compaction.handoff_token_cap %d: expected %d..%d", c.HandoffTokenCap, handoff.MinHandoffTokenCap, handoff.MaxHandoffTokenCap)
+	if c.HandoffTokenCap != 0 && (c.HandoffTokenCap < MinHandoffTokenCap || c.HandoffTokenCap > MaxHandoffTokenCap) {
+		return fmt.Errorf("invalid compaction.handoff_token_cap %d: expected %d..%d", c.HandoffTokenCap, MinHandoffTokenCap, MaxHandoffTokenCap)
 	}
 	return nil
 }
@@ -1345,6 +1345,7 @@ func (c Config) Clone() Config {
 	out.WorktreeCleanup.CleanSettled = clonePtr(c.WorktreeCleanup.CleanSettled)
 	out.WorktreeCleanup.CleanMergedPR = clonePtr(c.WorktreeCleanup.CleanMergedPR)
 	out.WorktreeCleanup.ProtectDirty = clonePtr(c.WorktreeCleanup.ProtectDirty)
+	out.Compaction.IdleLeadSeconds = clonePtr(c.Compaction.IdleLeadSeconds)
 	out.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
 	out.Diagnostics.OTLPHeaders = maps.Clone(c.Diagnostics.OTLPHeaders)
 	out.Diagnostics.KeepAwake = clonePtr(c.Diagnostics.KeepAwake)

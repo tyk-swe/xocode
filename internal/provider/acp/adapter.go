@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -50,7 +49,6 @@ type Adapter struct {
 	discoveredCaps    *AgentCapabilities
 	modelSwitchKnown  bool
 	canSwitchModels   bool
-	compactKnown      bool
 	canCompact        bool
 }
 
@@ -89,16 +87,12 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
 	caps := a.discoveredCaps
 	known, canSwitch := a.modelSwitchKnown, a.canSwitchModels
-	compactKnown, canCompact := a.compactKnown, a.canCompact
+	canCompact := a.canCompact
 	a.catalogMu.RUnlock()
-	effectiveCompact := defaultCompactSupport(a.cfg)
-	if compactKnown {
-		effectiveCompact = canCompact
-	}
 	if caps != nil {
-		return buildCapabilities(*caps, a.profile(), known, canSwitch, effectiveCompact)
+		return buildCapabilities(*caps, a.profile(), known, canSwitch, canCompact)
 	}
-	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch, effectiveCompact)
+	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch, canCompact)
 }
 
 func (a *Adapter) profile() profile {
@@ -121,7 +115,6 @@ func (a *Adapter) cacheModelSwitchSupport(known, supported bool) {
 
 func (a *Adapter) cacheCompactSupport(supported bool) {
 	a.catalogMu.Lock()
-	a.compactKnown = true
 	a.canCompact = supported
 	a.catalogMu.Unlock()
 }
@@ -130,15 +123,6 @@ func hasCompactCommand(cmds []AvailableCommand) bool {
 	return slices.ContainsFunc(cmds, func(cmd AvailableCommand) bool {
 		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(cmd.Name), "/"), "compact")
 	})
-}
-
-func defaultCompactSupport(cfg Config) bool {
-	id := strings.ToLower(strings.TrimSpace(string(cfg.InstanceID)))
-	if id == "opencode" || id == "kiro" {
-		return true
-	}
-	base := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(cfg.Command)), ".exe"))
-	return base == "opencode" || base == "kiro-cli"
 }
 
 func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels, canCompact bool) domain.ProviderCapabilities {
@@ -841,9 +825,15 @@ func (s *Session) syncDiscoveredCatalog() {
 	if s.adapter != nil {
 		s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
 		s.adapter.cacheModelSwitchSupport(known, supported)
+		if cmds := s.client.AvailableCommands(); len(cmds) > 0 {
+			s.adapter.cacheCompactSupport(hasCompactCommand(cmds))
+		}
 	}
 	s.mu.Lock()
 	s.session.Capabilities.Sessions.SupportsModelSwitchInSession = known && supported
+	if s.adapter != nil {
+		s.session.Capabilities.Context.CanCompactContext = s.adapter.Capabilities().Context.CanCompactContext
+	}
 	s.mu.Unlock()
 }
 

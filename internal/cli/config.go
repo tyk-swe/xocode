@@ -152,7 +152,11 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Auto-Compact Tokens: %d\n", cfg.Compaction.EffectiveAutoCompactTokens())
 			fmt.Fprintf(out, "  Idle Mode:           %s\n", cfg.Compaction.EffectiveIdleMode())
 			fmt.Fprintf(out, "  Idle Lead Seconds:   %d\n", int(cfg.Compaction.EffectiveIdleLead().Seconds()))
-			fmt.Fprintf(out, "  Handoff Token Cap:   %d\n", cfg.Compaction.EffectiveHandoffTokenCap())
+			handoffTokenCap := cfg.Compaction.EffectiveHandoffTokenCap()
+			if resolved := handoff.ResolveTokenCap(cfg.Compaction.HandoffTokenCap, os.Getenv); resolved > 0 {
+				handoffTokenCap = resolved
+			}
+			fmt.Fprintf(out, "  Handoff Token Cap:   %d\n", handoffTokenCap)
 			if cfg.TextGeneration.IsConfigured() || cfg.TextGeneration.Model != "" || cfg.TextGeneration.Models != (config.TextGenerationModelsConfig{}) {
 				fmt.Fprintln(out)
 				fmt.Fprintln(out, "Text Generation:")
@@ -399,15 +403,15 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		return nil
 	case "compaction.idle_lead_seconds":
 		secs, err := strconv.Atoi(value)
-		if err != nil || secs < 0 {
-			return fmt.Errorf("invalid non-negative integer for %s: %q", key, value)
+		if err != nil || secs <= 0 {
+			return fmt.Errorf("invalid positive integer for %s: %q", key, value)
 		}
-		cfg.Compaction.IdleLeadSeconds = secs
+		cfg.Compaction.IdleLeadSeconds = &secs
 		return nil
 	case "compaction.handoff_token_cap":
 		tokens, err := strconv.Atoi(value)
-		if err != nil || tokens < handoff.MinHandoffTokenCap || tokens > handoff.MaxHandoffTokenCap {
-			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, handoff.MinHandoffTokenCap, handoff.MaxHandoffTokenCap)
+		if err != nil || tokens < config.MinHandoffTokenCap || tokens > config.MaxHandoffTokenCap {
+			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinHandoffTokenCap, config.MaxHandoffTokenCap)
 		}
 		cfg.Compaction.HandoffTokenCap = tokens
 		return nil

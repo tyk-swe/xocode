@@ -173,8 +173,14 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		rootNodeID = nextNodeID
 		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		refreshed, ok, getErr := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
-		if getErr != nil || !ok {
+		if getErr != nil {
 			return getErr
+		}
+		if !ok {
+			return fmt.Errorf("%w: thread %s projection not found during overflow retry", ErrThreadNotFound, eff.ThreadID)
+		}
+		if refreshed.Thread.DeletedAt != nil {
+			return ErrThreadDeleted
 		}
 		proj = refreshed
 		if updatedRun := findRun(&proj, run.ID); updatedRun != nil {
@@ -183,11 +189,29 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		var prepErr error
 		handle, pt, deliveries, _, prepErr = w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, false, adapter, modelSel, runtimePolicy, *userMsg)
 		if prepErr != nil {
+			if startCtx.Err() != nil && ctx.Err() == nil {
+				settleErr := w.settleCancelledStart(ctx, eff, run.ID)
+				_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+				return settleErr
+			}
 			return prepErr
 		}
 		prepared, ok, getErr = w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
-		if getErr != nil || !ok {
+		if getErr != nil {
 			return getErr
+		}
+		if !ok {
+			return fmt.Errorf("%w: thread %s projection not found during overflow retry", ErrThreadNotFound, eff.ThreadID)
+		}
+		retryRun := findRun(&prepared, run.ID)
+		if prepared.Thread.DeletedAt != nil ||
+			retryRun == nil ||
+			domain.IsRunTerminal(retryRun.Status) ||
+			interruptRequested(&prepared, run.ID) ||
+			(startCtx.Err() != nil && ctx.Err() == nil) {
+			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
+			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+			return settleErr
 		}
 		appContext, deliveries = collectTurnContext(&prepared, *run, deliveries, *userMsg)
 		if run.OutputSchema != nil && run.Output == nil {

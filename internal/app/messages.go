@@ -13,7 +13,7 @@ func (a *App) Submit(ctx context.Context, command domain.Command) (domain.Comman
 		return receipt, err
 	}
 	if _, returned := command.(domain.ThreadReadMarkCommand); returned && a.scheduler != nil {
-		a.scheduler.CompactOnReturn(ctx, command.GetThreadID())
+		a.scheduler.TriggerReturnCompaction(command.GetThreadID())
 	}
 	return receipt, nil
 }
