@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -48,13 +49,14 @@ type ThreadCreator interface {
 	CreateThread(context.Context, orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
 }
 type Scheduler struct {
-	store           *store.Store
-	threads         ThreadCreator
-	runs            *orchestrator.Runs
-	clock           func() time.Time
-	usageLimitRetry bool
-	capabilities    CapabilityLookup
-	tickHooks       []TickHook
+	store            *store.Store
+	threads          ThreadCreator
+	runs             *orchestrator.Runs
+	clock            func() time.Time
+	usageLimitRetry  bool
+	capabilities     CapabilityLookup
+	compactionConfig func() config.CompactionConfig
+	tickHooks        []TickHook
 
 	mu            sync.Mutex
 	cancel        context.CancelFunc
@@ -263,16 +265,19 @@ func (s *Scheduler) tickAsync(ctx context.Context) {
 }
 
 func (s *Scheduler) pollThreadMaintenance(ctx context.Context, now time.Time) {
-	if !s.usageLimitRetry && s.capabilities == nil {
+	cfg := s.effectiveCompactionConfig()
+	idleCompaction := s.capabilities != nil && cfg.EffectiveIdleMode() == config.IdleCompactionBeforeCacheExpiry
+	if !s.usageLimitRetry && !idleCompaction {
 		return
 	}
 	filter := store.ThreadListFilter{
 		UsageLimitRetryCandidates: s.usageLimitRetry,
-		PromptCacheCandidates:     s.capabilities != nil,
+		PromptCacheCandidates:     idleCompaction,
 	}
-	if s.capabilities != nil {
+	if idleCompaction {
+		lead := cfg.EffectiveIdleLead()
 		after := now.Add(-time.Second).UTC()
-		before := now.Add(idleCompactionLead + time.Second).UTC()
+		before := now.Add(lead + time.Second).UTC()
 		filter.PromptCacheAfter = &after
 		filter.PromptCacheBefore = &before
 	}
@@ -283,8 +288,8 @@ func (s *Scheduler) pollThreadMaintenance(ctx context.Context, now time.Time) {
 	if s.usageLimitRetry {
 		s.resumeUsageLimitedShells(ctx, shells, now)
 	}
-	if s.capabilities != nil {
-		s.compactIdleShells(ctx, shells, now)
+	if idleCompaction {
+		s.compactIdleShells(ctx, shells, now, cfg)
 	}
 }
 

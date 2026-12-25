@@ -2665,3 +2665,72 @@ func TestConfigSaveAndUpdateDoNotWriteDiskWhenProviderReloadFails(t *testing.T) 
 		t.Fatal("failed UpdateConfig mutated in-memory config")
 	}
 }
+
+func TestAppOnReturnCompactionDispatchedOnThreadReadMark(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Compaction.IdleMode = config.IdleCompactionOnReturn
+	cfg.Compaction.AutoCompactTokens = 100_000
+	cfg.Compaction.IdleLeadSeconds = 120
+	check.NoError(t, config.Save(cfg), "save config")
+
+	caps := mock.New(mock.WithInstanceID("mock")).Capabilities()
+	caps.Context.CanCompactContext = true
+	mockAdapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithCapabilities(caps),
+	)
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas: []string{"loaded full repository context"},
+		TokenUsage: &domain.TokenUsage{
+			UsedTokens: 140_000,
+			MaxTokens:  new(200_000),
+		},
+	})
+	mockAdapter.EnqueueScript(mock.TurnScript{
+		TextDeltas: []string{"compacted"},
+	})
+
+	a := openMockApp(t, ctx, homeDir, mockAdapter)
+	project := addTempProject(t, ctx, a)
+	thread := createMockThread(t, ctx, a, project.ID, "OnReturnCompaction")
+
+	sendRes, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdMessageDispatch),
+		MessageID:   domain.NewMessageID(),
+		Text:        "read the whole repo",
+		CreatedBy:   domain.ActorUser,
+	})
+	check.NoError(t, err, "SendMessage")
+	run, _, err := a.WaitForSentMessage(ctx, thread.Thread.ID, sendRes.MessageID)
+	check.NoError(t, err, "WaitForSentMessage")
+	if run.Status != domain.RunStatusCompleted {
+		t.Fatalf("initial run status = %s, want completed", run.Status)
+	}
+
+	_, err = a.Submit(ctx, domain.ThreadReadMarkCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadReadMark),
+	})
+	check.NoError(t, err, "Submit ThreadReadMarkCommand")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		proj, ok, err := a.Engine().Threads.GetThreadProjection(ctx, thread.Thread.ID)
+		check.NoError(t, err, "GetThreadProjection")
+		if ok && len(proj.Runs) >= 2 && proj.Runs[len(proj.Runs)-1].Status == domain.RunStatusCompleted {
+			calls := mockAdapter.StartCalls()
+			if len(calls) < 2 || calls[len(calls)-1].Message.Text != "/compact" {
+				t.Fatalf("expected /compact call on return, got %+v", calls)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for on_return /compact run, runs=%d", len(proj.Runs))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

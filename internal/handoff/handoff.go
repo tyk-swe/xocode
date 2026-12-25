@@ -2,7 +2,9 @@ package handoff
 
 import (
 	"fmt"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -11,7 +13,16 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-const DefaultMaxHandoffChars = 16000
+const (
+	DefaultMaxHandoffChars         = 16000
+	CharsPerToken                  = 4
+	MinHandoffTokenCap             = 1024
+	MaxHandoffTokenCap             = 64000
+	DefaultHandoffTokenCap         = DefaultMaxHandoffChars / CharsPerToken
+	EnvContextHandoffTokenCap      = "XOCODE_CONTEXT_HANDOFF_TOKEN_CAP"
+	ImageAttachmentTokenEstimate   = 1600
+	MinFileAttachmentTokenEstimate = 256
+)
 
 type ResolutionStrategy string
 
@@ -137,15 +148,80 @@ func hasStrongNativeThreadRef(pt *domain.ProviderThread) bool {
 		strings.TrimSpace(pt.NativeThreadRef.NativeID) != ""
 }
 
-func EffectiveBudget(requested int, caps domain.ProviderCapabilities) int {
+func ClampTokenCap(tokens int) int {
+	if tokens < MinHandoffTokenCap {
+		return MinHandoffTokenCap
+	}
+	if tokens > MaxHandoffTokenCap {
+		return MaxHandoffTokenCap
+	}
+	return tokens
+}
+
+func ResolveTokenCap(configured int, lookupEnv func(string) string) int {
+	if lookupEnv != nil {
+		if raw := strings.TrimSpace(lookupEnv(EnvContextHandoffTokenCap)); raw != "" {
+			if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+				return ClampTokenCap(parsed)
+			}
+		}
+	}
+	if configured > 0 {
+		return ClampTokenCap(configured)
+	}
+	return 0
+}
+
+func TokenCapToChars(tokens int) int {
+	return ClampTokenCap(tokens) * CharsPerToken
+}
+
+func EffectiveBudget(requested int, caps domain.ProviderCapabilities, tokenCap ...int) int {
+	configured := 0
+	if len(tokenCap) > 0 {
+		configured = tokenCap[0]
+	}
 	budget := requested
-	if budget <= 0 {
+	if resolved := ResolveTokenCap(configured, os.Getenv); resolved > 0 {
+		budget = TokenCapToChars(resolved)
+	} else if budget <= 0 {
 		budget = DefaultMaxHandoffChars
 	}
 	if rec := caps.Context.MaxRecommendedHandoffChars; rec != nil && *rec > 0 {
 		budget = min(budget, *rec)
 	}
 	return budget
+}
+
+func EstimateTextTokens(text string) int {
+	if len(text) == 0 {
+		return 0
+	}
+	return (len(text) + CharsPerToken - 1) / CharsPerToken
+}
+
+func EstimateAttachmentTokens(attachments []domain.ChatAttachment) int {
+	total := 0
+	for _, att := range attachments {
+		if att.Kind == domain.AttachmentKindImage {
+			total += ImageAttachmentTokenEstimate
+			continue
+		}
+		if att.Size > 0 {
+			total += int((att.Size + CharsPerToken - 1) / CharsPerToken)
+			continue
+		}
+		total += MinFileAttachmentTokenEstimate
+	}
+	return total
+}
+
+func EstimateTurnTokens(text string, attachments []domain.ChatAttachment, appContext []provider.AppContextNote) int {
+	total := EstimateTextTokens(text) + EstimateAttachmentTokens(attachments)
+	for _, note := range appContext {
+		total += EstimateTextTokens(note.Text)
+	}
+	return total
 }
 
 func BuildHandoff(proj *domain.ThreadProjection, maxChars int) *domain.ContextHandoff {

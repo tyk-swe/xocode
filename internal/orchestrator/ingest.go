@@ -602,6 +602,21 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		return nil
 	}
 
+	if termStatus == domain.RunStatusFailed &&
+		provider.IsContextOverflowFailure(ev.Failure) &&
+		!targetRun.IsScheduledSession() &&
+		!change.proj.CompactsContext(*targetRun) &&
+		countAttemptsForRun(change.proj, rid) <= 1 &&
+		!runConsumedRollover(change.proj, rid) {
+		if err := restoreMergeBacks(change, []domain.RunID{rid}); err != nil {
+			return err
+		}
+		if err := e.transfersService.rebuildConversation(change, targetRun.ProviderInstanceID, historyWithout(*change.proj, rid)); err != nil {
+			return err
+		}
+		return scheduleOverflowRetry(change, *targetRun)
+	}
+
 	if err := e.policy.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
 		return err
 	}
@@ -612,6 +627,81 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		return e.transfersService.rebuildConversation(change, change.proj.Thread.ProviderInstanceID, historyWithout(*change.proj, rid))
 	}
 	return nil
+}
+
+func runConsumedRollover(proj *domain.ThreadProjection, runID domain.RunID) bool {
+	return slices.ContainsFunc(proj.ContextTransfers, func(transfer domain.ContextTransfer) bool {
+		return transfer.Type == domain.ContextTransferProviderHandoff &&
+			transfer.TargetRunID != nil && *transfer.TargetRunID == runID &&
+			transfer.CreatedBy == domain.ActorSystem
+	})
+}
+
+func scheduleOverflowRetry(change *threadChange, run domain.Run) error {
+	if _, _, err := supersedeAttemptForRecovery(change, run); err != nil {
+		return err
+	}
+	rid := run.ID
+	change.addEffect(domain.CommandID(fmt.Sprintf("cmd_overflow_retry_%s", rid)), domain.OutboxEffectRequest{
+		Type:  domain.EffectProviderTurnStart,
+		RunID: &rid,
+	})
+	return nil
+}
+
+func supersedeAttemptForRecovery(change *threadChange, run domain.Run) (domain.RunAttemptID, domain.NodeID, error) {
+	rid := run.ID
+	var prevOrdinal int
+	if run.ActiveAttemptID != nil {
+		if prev := findByID(change.proj.Attempts, *run.ActiveAttemptID, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID }); prev != nil {
+			prevOrdinal = prev.AttemptOrdinal
+			superseded := *prev
+			superseded.Status = domain.RunAttemptStatusSuperseded
+			superseded.CompletedAt = &change.now
+			if err := change.emit(domain.EventRunAttemptUpdated, superseded, &rid, nil); err != nil {
+				return "", "", err
+			}
+		}
+	}
+	nextAttemptID := domain.RunAttemptID(change.id("att"))
+	nextNodeID := domain.NodeID(change.id("node"))
+	if err := change.emit(domain.EventRunAttemptCreated, domain.RunAttempt{
+		ID:                 nextAttemptID,
+		RunID:              rid,
+		AttemptOrdinal:     prevOrdinal + 1,
+		RootNodeID:         nextNodeID,
+		ProviderInstanceID: run.ProviderInstanceID,
+		Reason:             domain.RunAttemptProviderRecovery,
+		Status:             domain.RunAttemptStatusPending,
+		StartedModes: &domain.StartedModes{
+			RuntimeMode:     change.proj.Thread.RuntimeMode,
+			InteractionMode: change.proj.Thread.InteractionMode,
+		},
+		StartedAt: &change.now,
+	}, &rid, nil); err != nil {
+		return "", "", err
+	}
+	if err := change.emit(domain.EventNodeUpdated, domain.ExecutionNode{
+		ID:           nextNodeID,
+		ThreadID:     change.proj.Thread.ID,
+		RunID:        &rid,
+		RootNodeID:   nextNodeID,
+		Kind:         domain.NodeKindRootTurn,
+		Status:       domain.NodeStatusPending,
+		CountsForRun: true,
+		StartedAt:    &change.now,
+	}, &rid, nil); err != nil {
+		return "", "", err
+	}
+	updRun := *findRun(change.proj, rid)
+	updRun.Status = domain.RunStatusStarting
+	updRun.ActiveAttemptID = &nextAttemptID
+	updRun.RootNodeID = &nextNodeID
+	updRun.ProviderThreadID = nil
+	if err := change.emit(domain.EventRunUpdated, updRun, &rid, &nextNodeID); err != nil {
+		return "", "", err
+	}
+	return nextAttemptID, nextNodeID, nil
 }
 
 func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {

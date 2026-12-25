@@ -8,7 +8,14 @@ import (
 )
 
 func (a *App) Submit(ctx context.Context, command domain.Command) (domain.CommandReceipt, error) {
-	return a.engine.Dispatch(ctx, command)
+	receipt, err := a.engine.Dispatch(ctx, command)
+	if err != nil {
+		return receipt, err
+	}
+	if _, returned := command.(domain.ThreadReadMarkCommand); returned && a.scheduler != nil {
+		a.scheduler.CompactOnReturn(ctx, command.GetThreadID())
+	}
+	return receipt, nil
 }
 
 func (a *App) SendMessage(ctx context.Context, command domain.MessageDispatchCommand) (orchestrator.SendMessageResult, error) {

@@ -125,6 +125,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			CanConsumeHandoffSummaries:  true,
 			SupportsDeltaHandoff:        true,
 			SupportsFullThreadHandoff:   true,
+			CanCompactContext:           true,
 		},
 		Checkpointing: domain.CheckpointCapabilities{
 			AppCanCheckpointFilesystem:      true,

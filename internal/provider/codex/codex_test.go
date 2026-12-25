@@ -3415,3 +3415,11 @@ func TestCodexRateLimitsUpdatedEmitsTelemetryAndPreservesHardLimitReset(t *testi
 		t.Fatalf("expected UsageLimitResetAt %d at 100%%, got %v", resetEpoch, fullReset)
 	}
 }
+
+func TestCodexAdvertisesCanCompactContext(t *testing.T) {
+	t.Parallel()
+	adapter := NewAdapter(Config{})
+	if !adapter.Capabilities().Context.CanCompactContext {
+		t.Fatal("expected Codex adapter to advertise CanCompactContext=true")
+	}
+}

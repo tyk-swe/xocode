@@ -5,12 +5,13 @@ import (
 	"slices"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 const (
-	idleCompactionMinTokens = 100_000
-	idleCompactionLead      = 2 * time.Minute
+	idleCompactionMinTokens = config.DefaultAutoCompactTokens
+	idleCompactionLead      = config.DefaultIdleLeadSeconds * time.Second
 )
 
 type CapabilityLookup func(domain.ProviderInstanceID) (domain.ProviderCapabilities, error)
@@ -19,7 +20,27 @@ func WithIdleCompaction(capabilities CapabilityLookup) Option {
 	return func(s *Scheduler) { s.capabilities = capabilities }
 }
 
-func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.ThreadShell, now time.Time) {
+func WithIdleCompactionConfig(fn func() config.CompactionConfig) Option {
+	return func(s *Scheduler) { s.compactionConfig = fn }
+}
+
+func (s *Scheduler) effectiveCompactionConfig() config.CompactionConfig {
+	if s.compactionConfig != nil {
+		return s.compactionConfig()
+	}
+	return config.CompactionConfig{
+		AutoCompactTokens: idleCompactionMinTokens,
+		IdleMode:          config.IdleCompactionBeforeCacheExpiry,
+		IdleLeadSeconds:   config.DefaultIdleLeadSeconds,
+	}
+}
+
+func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.ThreadShell, now time.Time, cfg config.CompactionConfig) {
+	if cfg.EffectiveIdleMode() != config.IdleCompactionBeforeCacheExpiry {
+		return
+	}
+	minTokens := cfg.EffectiveAutoCompactTokens()
+	lead := cfg.EffectiveIdleLead()
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return
@@ -27,31 +48,55 @@ func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.Threa
 		if shell.IsSnoozed(now) {
 			continue
 		}
-		if shell.PromptCacheExpiresAt == nil || !inCompactionWindow(*shell.PromptCacheExpiresAt, now) || !s.canCompact(shell.ProviderInstanceID) {
+		if shell.PromptCacheExpiresAt == nil || !inCompactionWindow(*shell.PromptCacheExpiresAt, now, lead) || !s.canCompact(shell.ProviderInstanceID) {
 			continue
 		}
 		proj, found, err := s.store.Projections().Get(ctx, shell.ID)
 		if err != nil || !found {
 			continue
 		}
-		run, ok := idleCompactionDue(proj, now)
+		run, ok := idleCompactionDueWith(proj, now, minTokens, lead)
 		if !ok {
 			continue
 		}
-		_, _ = s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID("cmd_idle_compact_" + string(run.ID)),
-				ThreadID:  proj.Thread.ID,
-				Type:      domain.CmdMessageDispatch,
-			},
-			MessageID:      domain.MessageID("msg_idle_compact_" + string(run.ID)),
-			Text:           domain.CompactCommand,
-			ModelSelection: &run.ModelSelection,
-			DispatchMode:   domain.DispatchMode{Type: domain.DispatchStartImmediately},
-			CreatedBy:      domain.ActorSystem,
-			CreationSource: domain.CreationSourceSystem,
-		})
+		s.dispatchCompaction(ctx, proj.Thread.ID, run)
 	}
+}
+
+func (s *Scheduler) CompactOnReturn(ctx context.Context, threadID domain.ThreadID) bool {
+	if s.capabilities == nil {
+		return false
+	}
+	cfg := s.effectiveCompactionConfig()
+	if cfg.EffectiveIdleMode() != config.IdleCompactionOnReturn {
+		return false
+	}
+	proj, found, err := s.store.Projections().Get(ctx, threadID)
+	if err != nil || !found || !s.canCompact(proj.Thread.ProviderInstanceID) {
+		return false
+	}
+	run, ok := returnCompactionDue(proj, s.clock(), cfg.EffectiveAutoCompactTokens())
+	if !ok {
+		return false
+	}
+	return s.dispatchCompaction(ctx, proj.Thread.ID, run)
+}
+
+func (s *Scheduler) dispatchCompaction(ctx context.Context, threadID domain.ThreadID, run domain.Run) bool {
+	_, err := s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: domain.CommandID("cmd_idle_compact_" + string(run.ID)),
+			ThreadID:  threadID,
+			Type:      domain.CmdMessageDispatch,
+		},
+		MessageID:      domain.MessageID("msg_idle_compact_" + string(run.ID)),
+		Text:           domain.CompactCommand,
+		ModelSelection: &run.ModelSelection,
+		DispatchMode:   domain.DispatchMode{Type: domain.DispatchStartImmediately},
+		CreatedBy:      domain.ActorSystem,
+		CreationSource: domain.CreationSourceSystem,
+	})
+	return err == nil
 }
 
 func (s *Scheduler) canCompact(instanceID domain.ProviderInstanceID) bool {
@@ -59,11 +104,28 @@ func (s *Scheduler) canCompact(instanceID domain.ProviderInstanceID) bool {
 	return err == nil && caps.Context.CanCompactContext
 }
 
-func inCompactionWindow(expiresAt, now time.Time) bool {
-	return !now.Before(expiresAt.Add(-idleCompactionLead)) && now.Before(expiresAt)
+func inCompactionWindow(expiresAt, now time.Time, lead time.Duration) bool {
+	return !now.Before(expiresAt.Add(-lead)) && now.Before(expiresAt)
 }
 
 func idleCompactionDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
+	return idleCompactionDueWith(proj, now, idleCompactionMinTokens, idleCompactionLead)
+}
+
+func idleCompactionDueWith(proj domain.ThreadProjection, now time.Time, minTokens int, lead time.Duration) (domain.Run, bool) {
+	run, ok := quietCompactionCandidate(proj, now, minTokens)
+	if !ok {
+		return domain.Run{}, false
+	}
+	usage := proj.ActiveContextUsage()
+	return run, usage.PromptCacheExpiresAt != nil && inCompactionWindow(*usage.PromptCacheExpiresAt, now, lead)
+}
+
+func returnCompactionDue(proj domain.ThreadProjection, now time.Time, minTokens int) (domain.Run, bool) {
+	return quietCompactionCandidate(proj, now, minTokens)
+}
+
+func quietCompactionCandidate(proj domain.ThreadProjection, now time.Time, minTokens int) (domain.Run, bool) {
 	thread := proj.Thread
 	run, ok := proj.LatestStartedRun()
 	if !ok || run.IsScheduledSession() || run.Status != domain.RunStatusCompleted || proj.CompactsContext(run) ||
@@ -81,6 +143,5 @@ func idleCompactionDue(proj domain.ThreadProjection, now time.Time) (domain.Run,
 		}) ||
 		len(proj.RunningSubagents()) > 0
 	usage := proj.ActiveContextUsage()
-	return run, !busy && usage.UsedTokens >= idleCompactionMinTokens &&
-		usage.PromptCacheExpiresAt != nil && inCompactionWindow(*usage.PromptCacheExpiresAt, now)
+	return run, !busy && usage.UsedTokens >= minTokens
 }

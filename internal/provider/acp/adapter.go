@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,6 +50,8 @@ type Adapter struct {
 	discoveredCaps    *AgentCapabilities
 	modelSwitchKnown  bool
 	canSwitchModels   bool
+	compactKnown      bool
+	canCompact        bool
 }
 
 func NewAdapter(cfg Config) *Adapter {
@@ -86,11 +89,16 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
 	caps := a.discoveredCaps
 	known, canSwitch := a.modelSwitchKnown, a.canSwitchModels
+	compactKnown, canCompact := a.compactKnown, a.canCompact
 	a.catalogMu.RUnlock()
-	if caps != nil {
-		return buildCapabilities(*caps, a.profile(), known, canSwitch)
+	effectiveCompact := defaultCompactSupport(a.cfg)
+	if compactKnown {
+		effectiveCompact = canCompact
 	}
-	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch)
+	if caps != nil {
+		return buildCapabilities(*caps, a.profile(), known, canSwitch, effectiveCompact)
+	}
+	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch, effectiveCompact)
 }
 
 func (a *Adapter) profile() profile {
@@ -111,7 +119,29 @@ func (a *Adapter) cacheModelSwitchSupport(known, supported bool) {
 	a.catalogMu.Unlock()
 }
 
-func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels bool) domain.ProviderCapabilities {
+func (a *Adapter) cacheCompactSupport(supported bool) {
+	a.catalogMu.Lock()
+	a.compactKnown = true
+	a.canCompact = supported
+	a.catalogMu.Unlock()
+}
+
+func hasCompactCommand(cmds []AvailableCommand) bool {
+	return slices.ContainsFunc(cmds, func(cmd AvailableCommand) bool {
+		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(cmd.Name), "/"), "compact")
+	})
+}
+
+func defaultCompactSupport(cfg Config) bool {
+	id := strings.ToLower(strings.TrimSpace(string(cfg.InstanceID)))
+	if id == "opencode" || id == "kiro" {
+		return true
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.TrimSpace(cfg.Command)), ".exe"))
+	return base == "opencode" || base == "kiro-cli"
+}
+
+func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels, canCompact bool) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
 	asks := slices.Contains(p.runtimeModes(), domain.RuntimeModeApprovalRequired)
@@ -166,6 +196,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 			CanConsumeHandoffSummaries:  true,
 			SupportsDeltaHandoff:        true,
 			SupportsFullThreadHandoff:   true,
+			CanCompactContext:           canCompact,
 		},
 		Checkpointing: domain.CheckpointCapabilities{
 			AppCanCheckpointFilesystem: true,
@@ -310,7 +341,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	agentCaps := client.AgentCapabilities()
 	a.cacheDiscoveredCapabilities(agentCaps)
-	negotiatedCaps := buildCapabilities(agentCaps, a.profile(), false, false)
+	negotiatedCaps := a.Capabilities()
 	now = time.Now().UTC()
 	s.mu.Lock()
 	s.initResp = initResp
@@ -1046,6 +1077,12 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 	case "available_commands_update", "current_mode_update", "config_option_update":
 		if upd.SessionUpdate == "config_option_update" {
 			s.syncDiscoveredCatalog()
+		}
+		if upd.SessionUpdate == "available_commands_update" && s.adapter != nil {
+			s.adapter.cacheCompactSupport(hasCompactCommand(upd.AvailableCommands))
+			s.mu.Lock()
+			s.session.Capabilities = s.adapter.Capabilities()
+			s.mu.Unlock()
 		}
 		s.mu.Lock()
 		pt, nativeID := s.providerThread, s.nativeSessionID

@@ -2603,3 +2603,34 @@ func TestACPAdapterGenerateTextFallback(t *testing.T) {
 		t.Fatalf("reply = %q, want %q", reply, "First part.Second part.")
 	}
 }
+
+func TestACPCanCompactContextGating(t *testing.T) {
+	t.Parallel()
+
+	generic := NewAdapter(Config{InstanceID: "custom-acp", Command: "custom-agent"})
+	if generic.Capabilities().Context.CanCompactContext {
+		t.Fatal("generic ACP adapter must not advertise CanCompactContext before command discovery")
+	}
+	generic.cacheCompactSupport(true)
+	if !generic.Capabilities().Context.CanCompactContext {
+		t.Fatal("ACP adapter must advertise CanCompactContext after discovering compact command")
+	}
+	generic.cacheCompactSupport(false)
+	if generic.Capabilities().Context.CanCompactContext {
+		t.Fatal("ACP adapter must clear CanCompactContext when runtime omits compact command")
+	}
+
+	for _, tc := range []Config{
+		{InstanceID: "opencode", Command: "opencode"},
+		{InstanceID: "kiro", Command: "kiro-cli"},
+	} {
+		adapter := NewAdapter(tc)
+		if !adapter.Capabilities().Context.CanCompactContext {
+			t.Fatalf("%s adapter should advertise CanCompactContext=true by default", tc.InstanceID)
+		}
+		adapter.cacheCompactSupport(false)
+		if adapter.Capabilities().Context.CanCompactContext {
+			t.Fatalf("%s adapter must respect runtime discovery when compact is absent", tc.InstanceID)
+		}
+	}
+}

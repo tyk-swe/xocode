@@ -5585,3 +5585,123 @@ func TestScenario4_AsyncAnswersSteerOrStartOneFollowUp(t *testing.T) {
 		t.Fatalf("late answer to isolated report = %v", err)
 	}
 }
+
+func TestProactiveOverflowRolloverWithAttachments(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Proactive rollover").Thread.ID
+
+	maxTokens := 10_000
+	h.Mock.EnqueueScript(mock.TurnScript{
+		TextDeltas: []string{"First reply"},
+		TokenUsage: &domain.TokenUsage{UsedTokens: 9_000, MaxTokens: &maxTokens},
+	})
+	firstRun := *h.Send(tid, "initial context").RunID
+	if got := h.WaitForRun(tid, firstRun).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("first run status = %s, want completed", got)
+	}
+
+	secondRun := *h.Send(tid, "analyze screenshot", func(c *domain.MessageDispatchCommand) {
+		c.Attachments = []domain.ChatAttachment{{
+			ID:   domain.NewAttachmentID(),
+			Kind: domain.AttachmentKindImage,
+			Name: "screen.png",
+			Size: 50_000,
+		}}
+	}).RunID
+	if got := h.WaitForRun(tid, secondRun).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("second run status = %s, want completed", got)
+	}
+
+	starts := h.Mock.StartCalls()
+	if len(starts) != 2 {
+		t.Fatalf("expected 2 StartTurn calls, got %d", len(starts))
+	}
+	if starts[0].ProviderThread.ID == starts[1].ProviderThread.ID {
+		t.Fatalf("expected proactive rollover to fresh provider thread, both used %s", starts[0].ProviderThread.ID)
+	}
+	if len(starts[1].AppContext) == 0 || !strings.Contains(starts[1].AppContext[0].Text, "initial context") {
+		t.Fatalf("expected portable handoff with prior context, got %+v", starts[1].AppContext)
+	}
+}
+
+func TestReactiveSyncOverflowRolloverCappedToOneRetry(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Sync overflow").Thread.ID
+
+	firstRun := *h.Send(tid, "seed history").RunID
+	if got := h.WaitForRun(tid, firstRun).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("first run status = %s, want completed", got)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{StartTurnErr: provider.ErrContextLengthExceeded})
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"recovered"}})
+	secondRun := *h.Send(tid, "overflow turn").RunID
+	if got := h.WaitForRun(tid, secondRun).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("second run status = %s, want completed", got)
+	}
+	starts := h.Mock.StartCalls()
+	if len(starts) != 3 {
+		t.Fatalf("expected 3 StartTurn calls (1 initial + 1 overflow + 1 retry), got %d", len(starts))
+	}
+	if starts[1].ProviderThread.ID == starts[2].ProviderThread.ID {
+		t.Fatalf("expected sync rollover to new provider thread, got same %s", starts[1].ProviderThread.ID)
+	}
+	if len(starts[2].AppContext) == 0 || !strings.Contains(starts[2].AppContext[0].Text, "seed history") {
+		t.Fatalf("expected handoff context on retry, got %+v", starts[2].AppContext)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{StartTurnErr: provider.ErrContextLengthExceeded})
+	h.Mock.EnqueueScript(mock.TurnScript{StartTurnErr: provider.ErrContextLengthExceeded})
+	thirdRun := *h.Send(tid, "still too big").RunID
+	if got := h.WaitForRun(tid, thirdRun).Status; got != domain.RunStatusFailed {
+		t.Fatalf("third run status = %s, want failed after single rollover cap", got)
+	}
+	if got := len(h.Mock.StartCalls()); got != 5 {
+		t.Fatalf("expected at most 2 StartTurn attempts for third run (5 total), got %d", got)
+	}
+}
+
+func TestReactiveAsyncOverflowRolloverCappedToOneRetry(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	tid := h.CreateThread("Async overflow").Thread.ID
+
+	firstRun := *h.Send(tid, "prior async history").RunID
+	if got := h.WaitForRun(tid, firstRun).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("first run status = %s, want completed", got)
+	}
+
+	overflowFailure := &domain.ProviderFailure{
+		Class:   domain.FailureClassProviderError,
+		Code:    provider.FailureContextLengthExceeded,
+		Message: "prompt is too long: maximum context length exceeded",
+	}
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: overflowFailure})
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"async recovered"}})
+	secondRun := *h.Send(tid, "async overflow turn").RunID
+	if got := h.WaitForRun(tid, secondRun).Status; got != domain.RunStatusCompleted {
+		t.Fatalf("second run status = %s, want completed", got)
+	}
+	starts := h.Mock.StartCalls()
+	if len(starts) != 3 {
+		t.Fatalf("expected 3 StartTurn calls, got %d", len(starts))
+	}
+	if starts[1].ProviderThread.ID == starts[2].ProviderThread.ID {
+		t.Fatalf("expected async rollover to fresh provider thread, got same %s", starts[1].ProviderThread.ID)
+	}
+	if len(starts[2].AppContext) == 0 || !strings.Contains(starts[2].AppContext[0].Text, "prior async history") {
+		t.Fatalf("expected handoff context on async retry, got %+v", starts[2].AppContext)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: overflowFailure})
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: overflowFailure})
+	thirdRun := *h.Send(tid, "async always too big").RunID
+	if got := h.WaitForRun(tid, thirdRun).Status; got != domain.RunStatusFailed {
+		t.Fatalf("third run status = %s, want failed after single rollover cap", got)
+	}
+	if got := len(h.Mock.StartCalls()); got != 5 {
+		t.Fatalf("expected at most 2 StartTurn attempts for third run (5 total), got %d", got)
+	}
+}

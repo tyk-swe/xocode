@@ -86,7 +86,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	providerCtx, cancelProvider := context.WithTimeout(startCtx, w.setupTimeout)
 	defer cancelProvider()
 
-	handle, pt, deliveries, err := w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, fresh, adapter, modelSel, runtimePolicy)
+	handle, pt, deliveries, rolledOver, err := w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, fresh, adapter, modelSel, runtimePolicy, *userMsg)
 	if err != nil {
 		if startCtx.Err() != nil && ctx.Err() == nil {
 			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
@@ -131,33 +131,83 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		return err
 	}
 
-	if err := handle.StartTurn(providerCtx, provider.StartTurnInput{
-		AppThread:           proj.Thread,
-		ThreadID:            proj.Thread.ID,
-		RunID:               run.ID,
-		RunOrdinal:          run.Ordinal,
-		ProviderTurnOrdinal: countProviderTurnsForThread(&proj, pt.ID) + 1,
-		AttemptID:           attemptID,
-		RootNodeID:          rootNodeID,
-		ProviderThread:      pt,
-		Message: provider.TurnMessage{
-			MessageID:      userMsg.ID,
-			Text:           userMsg.Text,
-			Attachments:    userMsg.Attachments,
-			CreatedBy:      userMsg.CreatedBy,
-			CreationSource: userMsg.CreationSource,
-			SenderThreadID: userMsg.SenderThreadID,
-		},
-		ModelSelection: modelSel,
-		RuntimePolicy:  runtimePolicy,
-		AppContext:     appContext,
-	}); err != nil {
+	startInput := func(targetPT domain.ProviderThread, notes []provider.AppContextNote) provider.StartTurnInput {
+		return provider.StartTurnInput{
+			AppThread:           proj.Thread,
+			ThreadID:            proj.Thread.ID,
+			RunID:               run.ID,
+			RunOrdinal:          run.Ordinal,
+			ProviderTurnOrdinal: countProviderTurnsForThread(&proj, targetPT.ID) + 1,
+			AttemptID:           attemptID,
+			RootNodeID:          rootNodeID,
+			ProviderThread:      targetPT,
+			Message: provider.TurnMessage{
+				MessageID:      userMsg.ID,
+				Text:           userMsg.Text,
+				Attachments:    userMsg.Attachments,
+				CreatedBy:      userMsg.CreatedBy,
+				CreationSource: userMsg.CreationSource,
+				SenderThreadID: userMsg.SenderThreadID,
+			},
+			ModelSelection: modelSel,
+			RuntimePolicy:  runtimePolicy,
+			AppContext:     notes,
+		}
+	}
+
+	if err := handle.StartTurn(providerCtx, startInput(pt, appContext)); err != nil {
 		if startCtx.Err() != nil && ctx.Err() == nil {
 			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
 			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			return settleErr
 		}
-		return err
+		if rolledOver || run.IsScheduledSession() || userMsg.IsSlashCommand() || !provider.IsContextOverflowError(err) {
+			return err
+		}
+		rolledOver = true
+		nextAttemptID, nextNodeID, rbErr := w.rolloverConversationForRetry(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID)
+		if rbErr != nil {
+			return rbErr
+		}
+		attemptID = nextAttemptID
+		rootNodeID = nextNodeID
+		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		refreshed, ok, getErr := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+		if getErr != nil || !ok {
+			return getErr
+		}
+		proj = refreshed
+		if updatedRun := findRun(&proj, run.ID); updatedRun != nil {
+			run = updatedRun
+		}
+		var prepErr error
+		handle, pt, deliveries, _, prepErr = w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, false, adapter, modelSel, runtimePolicy, *userMsg)
+		if prepErr != nil {
+			return prepErr
+		}
+		prepared, ok, getErr = w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+		if getErr != nil || !ok {
+			return getErr
+		}
+		appContext, deliveries = collectTurnContext(&prepared, *run, deliveries, *userMsg)
+		if run.OutputSchema != nil && run.Output == nil {
+			note, noteErr := outputInstructions(*run)
+			if noteErr != nil {
+				return noteErr
+			}
+			appContext = append(appContext, note)
+		}
+		if bindErr := w.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); bindErr != nil {
+			return bindErr
+		}
+		if retryErr := handle.StartTurn(providerCtx, startInput(pt, appContext)); retryErr != nil {
+			if startCtx.Err() != nil && ctx.Err() == nil {
+				settleErr := w.settleCancelledStart(ctx, eff, run.ID)
+				_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+				return settleErr
+			}
+			return retryErr
+		}
 	}
 	if len(deliveries) == 0 && !restarted {
 		return nil
@@ -192,7 +242,8 @@ func (w *Runs) prepareTurnSession(
 	adapter provider.ProviderAdapter,
 	modelSel domain.ModelSelection,
 	runtimePolicy provider.RuntimePolicy,
-) (provider.SessionHandle, domain.ProviderThread, []contextDelivery, error) {
+	userMsg domain.ConversationMessage,
+) (provider.SessionHandle, domain.ProviderThread, []contextDelivery, bool, error) {
 	var (
 		pt           domain.ProviderThread
 		ptResolved   bool
@@ -210,6 +261,16 @@ func (w *Runs) prepareTurnSession(
 	} else if fresh || ((current == nil || returning) && pendingContext(proj) != nil) {
 		existing = nil
 	}
+	rolledOver := countAttemptsForRun(proj, run.ID) > 1
+	if existing != nil && !rolledOver && !run.IsScheduledSession() && !userMsg.IsSlashCommand() &&
+		exceedsRemainingContext(existing.ContextUsage, userMsg) {
+		if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
+			return nil, pt, nil, false, err
+		}
+		_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+		existing = nil
+		rolledOver = true
+	}
 	if fresh || returning || conversationRetired(proj, modelSel.InstanceID) {
 		_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
 	}
@@ -222,7 +283,7 @@ func (w *Runs) prepareTurnSession(
 			policy:  runtimePolicy,
 		})
 		if err != nil {
-			return nil, pt, nil, err
+			return nil, pt, nil, rolledOver, err
 		}
 		handle, isNewSession = fork.handle, fork.newSession
 		if fork.providerThread != nil {
@@ -231,7 +292,7 @@ func (w *Runs) prepareTurnSession(
 		} else if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 			return fallBackToPortable(change, pending.ID, fork.fallback)
 		}); err != nil {
-			return nil, pt, nil, err
+			return nil, pt, nil, rolledOver, err
 		}
 	}
 
@@ -249,12 +310,12 @@ func (w *Runs) prepareTurnSession(
 			InitialNativeThread: existingNative,
 		})
 		if err != nil {
-			return nil, pt, nil, err
+			return nil, pt, nil, rolledOver, err
 		}
 	}
 	if isNewSession {
 		if err := w.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
-			return nil, pt, nil, err
+			return nil, pt, nil, rolledOver, err
 		}
 	}
 
@@ -277,24 +338,85 @@ func (w *Runs) prepareTurnSession(
 				RuntimePolicy:  &runtimePolicy,
 				Tools:          tools,
 			})
-			if errors.Is(err, provider.ErrNativeThreadUnavailable) {
-				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
-					history := historyWithout(*change.proj, run.ID)
-					if restarted {
-						history = historyWithoutMessage(*change.proj, promptID)
-					}
-					return w.transfersService.rebuildConversation(change, modelSel.InstanceID, history)
-				}); err != nil {
-					return nil, pt, nil, err
+			if errors.Is(err, provider.ErrNativeThreadUnavailable) || (!rolledOver && provider.IsContextOverflowError(err)) {
+				if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
+					return nil, pt, nil, rolledOver, err
 				}
+				rolledOver = true
 				pt, err = handle.EnsureThread(providerCtx, ensure)
 			}
 		}
 		if err != nil {
-			return nil, pt, nil, err
+			return nil, pt, nil, rolledOver, err
 		}
 	}
-	return handle, pt, deliveries, nil
+	return handle, pt, deliveries, rolledOver, nil
+}
+
+func (w *Runs) rolloverConversation(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	runID domain.RunID,
+	promptID domain.MessageID,
+	restarted bool,
+	instanceID domain.ProviderInstanceID,
+) error {
+	return w.updateThread(ctx, threadID, func(change *threadChange) error {
+		history := historyWithout(*change.proj, runID)
+		if restarted {
+			history = historyWithoutMessage(*change.proj, promptID)
+		}
+		return w.transfersService.rebuildConversation(change, instanceID, history)
+	})
+}
+
+func (w *Runs) rolloverConversationForRetry(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	runID domain.RunID,
+	promptID domain.MessageID,
+	restarted bool,
+	instanceID domain.ProviderInstanceID,
+) (domain.RunAttemptID, domain.NodeID, error) {
+	var (
+		nextAttemptID domain.RunAttemptID
+		nextNodeID    domain.NodeID
+	)
+	err := w.updateThread(ctx, threadID, func(change *threadChange) error {
+		history := historyWithout(*change.proj, runID)
+		if restarted {
+			history = historyWithoutMessage(*change.proj, promptID)
+		}
+		if err := w.transfersService.rebuildConversation(change, instanceID, history); err != nil {
+			return err
+		}
+		currentRun := findRun(change.proj, runID)
+		if currentRun == nil {
+			return fmt.Errorf("run %s not found for overflow rollover", runID)
+		}
+		var err error
+		nextAttemptID, nextNodeID, err = supersedeAttemptForRecovery(change, *currentRun)
+		return err
+	})
+	return nextAttemptID, nextNodeID, err
+}
+
+func exceedsRemainingContext(usage *domain.TokenUsage, msg domain.ConversationMessage) bool {
+	if usage == nil || usage.UsedTokens <= 0 || usage.MaxTokens == nil || *usage.MaxTokens <= 0 {
+		return false
+	}
+	estimated := handoff.EstimateTurnTokens(msg.Text, msg.Attachments, nil)
+	return usage.UsedTokens+estimated > *usage.MaxTokens
+}
+
+func countAttemptsForRun(proj *domain.ThreadProjection, runID domain.RunID) int {
+	count := 0
+	for _, attempt := range proj.Attempts {
+		if attempt.RunID == runID {
+			count++
+		}
+	}
+	return count
 }
 
 func collectTurnContext(

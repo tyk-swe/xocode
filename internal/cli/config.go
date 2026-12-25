@@ -18,6 +18,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/rpc"
 )
 
@@ -29,6 +30,7 @@ type configShowOutput struct {
 	Instructions       config.ResolvedInstructions                                 `json:"instructions,omitempty"`
 	Defaults           config.DefaultsConfig                                       `json:"defaults"`
 	Settlement         config.SettlementConfig                                     `json:"settlement"`
+	Compaction         config.CompactionConfig                                     `json:"compaction"`
 	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
 	MCP                config.ExternalMCPConfig                                    `json:"mcp"`
 	Notifications      config.NotificationsConfig                                  `json:"notifications"`
@@ -94,6 +96,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				Instructions:       resolvedInstructions,
 				Defaults:           cfg.Defaults,
 				Settlement:         cfg.Settlement,
+				Compaction:         cfg.Compaction,
 				TextGeneration:     cfg.TextGeneration,
 				MCP:                cfg.MCP,
 				Notifications:      cfg.Notifications,
@@ -144,6 +147,12 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  After Days:                    %s\n", strconv.FormatFloat(cfg.Settlement.EffectiveAfterDays(), 'g', -1, 64))
 			fmt.Fprintf(out, "  Settle On PR Merge Or Close:   %t\n", cfg.Settlement.EffectiveSettleOnPullRequestTerminal())
 			fmt.Fprintf(out, "  Keep Threads With Pull Requests: %t\n", cfg.Settlement.KeepThreadsWithPullRequests)
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Compaction:")
+			fmt.Fprintf(out, "  Auto-Compact Tokens: %d\n", cfg.Compaction.EffectiveAutoCompactTokens())
+			fmt.Fprintf(out, "  Idle Mode:           %s\n", cfg.Compaction.EffectiveIdleMode())
+			fmt.Fprintf(out, "  Idle Lead Seconds:   %d\n", int(cfg.Compaction.EffectiveIdleLead().Seconds()))
+			fmt.Fprintf(out, "  Handoff Token Cap:   %d\n", cfg.Compaction.EffectiveHandoffTokenCap())
 			if cfg.TextGeneration.IsConfigured() || cfg.TextGeneration.Model != "" || cfg.TextGeneration.Models != (config.TextGenerationModelsConfig{}) {
 				fmt.Fprintln(out)
 				fmt.Fprintln(out, "Text Generation:")
@@ -230,6 +239,8 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
   defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, settlement.after_days,
   settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests,
+  compaction.auto_compact_tokens, compaction.idle_mode, compaction.idle_lead_seconds,
+  compaction.handoff_token_cap,
   notifications.enabled, notifications.method, notifications.only_when_unfocused,
   notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure,
   notifications.on_prompt,
@@ -371,6 +382,34 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			return fmt.Errorf("invalid boolean for %s: %q", key, value)
 		}
 		cfg.Settlement.KeepThreadsWithPullRequests = v
+		return nil
+	case "compaction.auto_compact_tokens":
+		tokens, err := strconv.Atoi(value)
+		if err != nil || tokens < config.MinAutoCompactTokens || tokens > config.MaxAutoCompactTokens {
+			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinAutoCompactTokens, config.MaxAutoCompactTokens)
+		}
+		cfg.Compaction.AutoCompactTokens = tokens
+		return nil
+	case "compaction.idle_mode":
+		mode := config.IdleCompactionMode(strings.ToLower(strings.TrimSpace(value)))
+		if !config.ValidIdleCompactionMode(mode) {
+			return fmt.Errorf("invalid value for %s: %q (expected before_cache_expiry, on_return, or never)", key, value)
+		}
+		cfg.Compaction.IdleMode = mode
+		return nil
+	case "compaction.idle_lead_seconds":
+		secs, err := strconv.Atoi(value)
+		if err != nil || secs < 0 {
+			return fmt.Errorf("invalid non-negative integer for %s: %q", key, value)
+		}
+		cfg.Compaction.IdleLeadSeconds = secs
+		return nil
+	case "compaction.handoff_token_cap":
+		tokens, err := strconv.Atoi(value)
+		if err != nil || tokens < handoff.MinHandoffTokenCap || tokens > handoff.MaxHandoffTokenCap {
+			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, handoff.MinHandoffTokenCap, handoff.MaxHandoffTokenCap)
+		}
+		cfg.Compaction.HandoffTokenCap = tokens
 		return nil
 	case "mcp.bind_address":
 		cfg.MCP.BindAddress = strings.TrimSpace(value)

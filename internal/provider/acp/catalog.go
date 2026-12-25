@@ -212,6 +212,9 @@ func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, er
 
 	a.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels())
 	a.cacheModelSwitchSupport(client.SupportsModelSwitching())
+	if cmds := client.AvailableCommands(); len(cmds) > 0 {
+		a.cacheCompactSupport(hasCompactCommand(cmds))
+	}
 
 	if caps.SessionCapabilities != nil && resp.SessionID != "" {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
