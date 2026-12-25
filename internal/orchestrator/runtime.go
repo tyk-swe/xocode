@@ -47,6 +47,7 @@ type runtimePolicyUpdate struct {
 
 func (e *Runtime) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
 	var persistRule *domain.PermissionRule
+	var persistReq *domain.RuntimeRequest
 	var projectID domain.ProjectID
 	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
@@ -60,14 +61,30 @@ func (e *Runtime) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeR
 			rule := *change.persistRule
 			persistRule = &rule
 			projectID = change.proj.Thread.ProjectID
+			if target := findByID(change.proj.RuntimeRequests, cmd.RequestID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID }); target != nil {
+				reqCopy := *target
+				persistReq = &reqCopy
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return receipt, err
 	}
-	if persistRule != nil && e.permissionRules != nil {
-		_, _ = e.permissionRules.SavePermissionRule(ctx, projectID, *persistRule)
+	if persistRule != nil && persistReq != nil {
+		level, text := "warning", fmt.Sprintf("Could not save Always allow rule %q; approved for this session instead", persistRule.DisplayName())
+		if e.permissionRules != nil {
+			if tier, saveErr := e.permissionRules.SavePermissionRule(ctx, projectID, *persistRule); saveErr == nil {
+				level = "info"
+				text = fmt.Sprintf("Saved Always allow rule %q (%s)", persistRule.DisplayName(), tier)
+			} else {
+				text = fmt.Sprintf("Could not save Always allow rule %q (%v); approved for this session instead", persistRule.DisplayName(), saveErr)
+			}
+		}
+		noticeCmdID := domain.CommandID("cmd_perm_rule_notice_" + string(receipt.CommandID))
+		_, _ = e.amendThread(ctx, cmd.ThreadID, noticeCmdID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
+			return change.emitItem(permissionRuleNotice(change, *persistReq, level, text))
+		})
 	}
 	return receipt, nil
 }
@@ -137,9 +154,6 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		toolItem := findRequestToolItem(change.proj, *target)
 		if rule, ok := domain.DeriveAllowRuleForRequest(*target, toolItem); ok {
 			change.persistRule = &rule
-			if err := change.emitItem(permissionRuleNotice(change, *target, "info", fmt.Sprintf("Saved Always allow rule %q", rule.DisplayName()))); err != nil {
-				return err
-			}
 		} else {
 			if err := change.emitItem(permissionRuleNotice(change, *target, "warning", "Could not save Always allow rule for this request; approved for this session instead")); err != nil {
 				return err

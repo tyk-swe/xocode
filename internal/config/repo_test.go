@@ -858,3 +858,119 @@ bogus_key = true
 		t.Fatal("expected unknown key in xocode.toml permission_rules to fail")
 	}
 }
+
+func TestRepoTrustHashUnifiedSurface(t *testing.T) {
+	t.Parallel()
+
+	scripts := []domain.ProjectScript{{Name: "setup", Command: "echo setup", Setup: true}}
+	hooks := []config.HookConfig{{Name: "guard", Event: domain.HookEventPermissionRequest, Command: "echo ok"}}
+	denyAndAsk := []domain.PermissionRule{
+		{Name: "deny-force", Action: domain.PermissionRuleDeny, Kind: domain.RequestKindCommand, CommandPrefix: "git push --force"},
+		{Name: "ask-deploy", Action: domain.PermissionRuleAsk, Kind: domain.RequestKindCommand, CommandPrefix: "make deploy"},
+	}
+	allowRule := domain.PermissionRule{Name: "allow-lint", Action: domain.PermissionRuleAllow, Kind: domain.RequestKindCommand, CommandPrefix: "make lint"}
+
+	scriptsOnlyHash, err := config.RepoScriptsHash(scripts)
+	if err != nil {
+		t.Fatalf("RepoScriptsHash: %v", err)
+	}
+	unifiedScriptsOnly, err := config.RepoTrustHash(scripts, nil, "", nil)
+	if err != nil {
+		t.Fatalf("RepoTrustHash scripts only: %v", err)
+	}
+	if unifiedScriptsOnly != scriptsOnlyHash {
+		t.Fatalf("scripts-only RepoTrustHash drifted from RepoScriptsHash: %s != %s", unifiedScriptsOnly, scriptsOnlyHash)
+	}
+	scriptsWithDenyAsk, err := config.RepoTrustHash(scripts, nil, "", denyAndAsk)
+	if err != nil {
+		t.Fatalf("RepoTrustHash scripts + deny/ask: %v", err)
+	}
+	if scriptsWithDenyAsk != scriptsOnlyHash {
+		t.Fatalf("deny/ask rules must not alter scripts-only RepoTrustHash: %s != %s", scriptsWithDenyAsk, scriptsOnlyHash)
+	}
+
+	withoutAllow, err := config.RepoTrustHash(scripts, hooks, "work-dev", nil)
+	if err != nil {
+		t.Fatalf("RepoTrustHash without allow rules: %v", err)
+	}
+	withDenyAskOnly, err := config.RepoTrustHash(scripts, hooks, "work-dev", denyAndAsk)
+	if err != nil {
+		t.Fatalf("RepoTrustHash with deny/ask only: %v", err)
+	}
+	if withDenyAskOnly != withoutAllow {
+		t.Fatalf("deny/ask rules must not alter hooks+github_account RepoTrustHash: %s != %s", withDenyAskOnly, withoutAllow)
+	}
+
+	withAllFour, err := config.RepoTrustHash(scripts, hooks, "work-dev", append(append([]domain.PermissionRule(nil), denyAndAsk...), allowRule))
+	if err != nil {
+		t.Fatalf("RepoTrustHash with all four surfaces: %v", err)
+	}
+	if withAllFour == "" || withAllFour == withoutAllow {
+		t.Fatalf("adding allow rule must change RepoTrustHash: before=%q after=%q", withoutAllow, withAllFour)
+	}
+
+	repoDir := t.TempDir()
+	repoTOML := `
+github_account = "work-dev"
+
+[[scripts]]
+name = "setup"
+command = "echo setup"
+setup = true
+
+[[hooks]]
+name = "guard"
+event = "PermissionRequest"
+command = "echo ok"
+
+[[permission_rules]]
+name = "deny-force"
+action = "deny"
+kind = "command"
+command_prefix = "git push --force"
+
+[[permission_rules]]
+name = "ask-deploy"
+action = "ask"
+kind = "command"
+command_prefix = "make deploy"
+
+[[permission_rules]]
+name = "allow-lint"
+action = "allow"
+kind = "command"
+command_prefix = "make lint"
+`
+	if err := os.WriteFile(config.RepoConfigPath(repoDir), []byte(repoTOML), 0o600); err != nil {
+		t.Fatalf("write xocode.toml: %v", err)
+	}
+	repoCfg, loadedHash, found, err := config.LoadRepoConfig(repoDir)
+	if err != nil || !found {
+		t.Fatalf("LoadRepoConfig: found=%v err=%v", found, err)
+	}
+	if loadedHash != withAllFour {
+		t.Fatalf("LoadRepoConfig hash %q != expected unified hash %q", loadedHash, withAllFour)
+	}
+
+	globalCfg := config.DefaultConfig(t.TempDir())
+	proj := domain.Project{
+		ID:                 "prj_unified_trust",
+		WorkspaceRoot:      repoDir,
+		TrustedRepoScripts: &domain.RepoScriptTrust{ScriptsHash: withoutAllow, TrustedAt: time.Now().UTC()},
+	}
+	stale := config.ResolveProjectSettings(globalCfg, proj, repoCfg, loadedHash, true)
+	if stale.RepoScriptsTrusted {
+		t.Fatal("expected stale trust hash without allow rule to be rejected")
+	}
+
+	proj.TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: loadedHash, TrustedAt: time.Now().UTC()}
+	trusted := config.ResolveProjectSettings(globalCfg, proj, repoCfg, loadedHash, true)
+	if !trusted.RepoScriptsTrusted {
+		t.Fatal("expected unified trust hash to trust scripts, hooks, github_account, and allow rules together")
+	}
+	for _, rr := range trusted.PermissionRules {
+		if !rr.Active || rr.Untrusted {
+			t.Fatalf("expected all permission rules active once unified trust hash matches, got %+v", rr)
+		}
+	}
+}

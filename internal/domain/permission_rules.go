@@ -168,12 +168,21 @@ func (r PermissionRule) SameTargetAndAction(other PermissionRule) bool {
 
 type ParsedShellCommand struct {
 	Segments       [][]string
+	NestedCommands []string
 	HasCompound    bool
 	HasSubshell    bool
 	HasRedirection bool
 }
 
 func ParseShellCommand(raw string) (ParsedShellCommand, error) {
+	parsed, err := parseShellCommand(raw)
+	if err != nil {
+		return ParsedShellCommand{}, err
+	}
+	return parsed, nil
+}
+
+func parseShellCommand(raw string) (ParsedShellCommand, error) {
 	var res ParsedShellCommand
 	var curSegment []string
 	var curToken strings.Builder
@@ -181,6 +190,8 @@ func ParseShellCommand(raw string) (ParsedShellCommand, error) {
 	inSingle := false
 	inDouble := false
 	escaped := false
+	unclosedSubshell := false
+	unclosedBacktick := false
 
 	flushToken := func() {
 		if hasToken {
@@ -235,14 +246,33 @@ func ParseShellCommand(raw string) (ParsedShellCommand, error) {
 				escaped = true
 			case '`':
 				res.HasSubshell = true
-				curToken.WriteByte(ch)
+				inner, closeIdx, closed := extractBacktickSubshell(raw, i)
+				if strings.TrimSpace(inner) != "" {
+					res.NestedCommands = append(res.NestedCommands, inner)
+				}
+				curToken.WriteString(raw[i : closeIdx+1])
 				hasToken = true
+				i = closeIdx
+				if !closed {
+					unclosedBacktick = true
+				}
 			case '$':
 				if i+1 < n && raw[i+1] == '(' {
 					res.HasSubshell = true
+					inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
+					if strings.TrimSpace(inner) != "" {
+						res.NestedCommands = append(res.NestedCommands, inner)
+					}
+					curToken.WriteString(raw[i : closeIdx+1])
+					hasToken = true
+					i = closeIdx
+					if !closed {
+						unclosedSubshell = true
+					}
+				} else {
+					curToken.WriteByte(ch)
+					hasToken = true
 				}
-				curToken.WriteByte(ch)
-				hasToken = true
 			default:
 				curToken.WriteByte(ch)
 				hasToken = true
@@ -298,19 +328,45 @@ func ParseShellCommand(raw string) (ParsedShellCommand, error) {
 			flushToken()
 		case '`':
 			res.HasSubshell = true
-			curToken.WriteByte(ch)
+			inner, closeIdx, closed := extractBacktickSubshell(raw, i)
+			if strings.TrimSpace(inner) != "" {
+				res.NestedCommands = append(res.NestedCommands, inner)
+			}
+			curToken.WriteString(raw[i : closeIdx+1])
 			hasToken = true
+			i = closeIdx
+			if !closed {
+				unclosedBacktick = true
+			}
 		case '$':
 			if i+1 < n && raw[i+1] == '(' {
 				res.HasSubshell = true
+				inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
+				if strings.TrimSpace(inner) != "" {
+					res.NestedCommands = append(res.NestedCommands, inner)
+				}
+				curToken.WriteString(raw[i : closeIdx+1])
+				hasToken = true
+				i = closeIdx
+				if !closed {
+					unclosedSubshell = true
+				}
+			} else {
+				curToken.WriteByte(ch)
+				hasToken = true
 			}
-			curToken.WriteByte(ch)
-			hasToken = true
 		case '>', '<':
 			if i+1 < n && raw[i+1] == '(' {
 				res.HasSubshell = true
 				flushToken()
-				i++
+				inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
+				if strings.TrimSpace(inner) != "" {
+					res.NestedCommands = append(res.NestedCommands, inner)
+				}
+				i = closeIdx
+				if !closed {
+					unclosedSubshell = true
+				}
 				continue
 			}
 			res.HasRedirection = true
@@ -333,17 +389,96 @@ func ParseShellCommand(raw string) (ParsedShellCommand, error) {
 		}
 	}
 
+	flushSegment()
 	if escaped {
-		return ParsedShellCommand{}, fmt.Errorf("trailing backslash escape")
+		return res, fmt.Errorf("trailing backslash escape")
 	}
 	if inSingle {
-		return ParsedShellCommand{}, fmt.Errorf("unclosed single quote")
+		return res, fmt.Errorf("unclosed single quote")
 	}
 	if inDouble {
-		return ParsedShellCommand{}, fmt.Errorf("unclosed double quote")
+		return res, fmt.Errorf("unclosed double quote")
 	}
-	flushSegment()
+	if unclosedSubshell {
+		return res, fmt.Errorf("unclosed command substitution")
+	}
+	if unclosedBacktick {
+		return res, fmt.Errorf("unclosed backtick substitution")
+	}
 	return res, nil
+}
+
+func extractBalancedSubshell(raw string, openParenIdx int) (string, int, bool) {
+	depth := 1
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for j := openParenIdx + 1; j < len(raw); j++ {
+		ch := raw[j]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch ch {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			case '$':
+				if j+1 < len(raw) && raw[j+1] == '(' {
+					_, closeIdx, closed := extractBalancedSubshell(raw, j+1)
+					j = closeIdx
+					if !closed {
+						return raw[openParenIdx+1:], len(raw) - 1, false
+					}
+				}
+			}
+			continue
+		}
+		switch ch {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return raw[openParenIdx+1 : j], j, true
+			}
+		}
+	}
+	return raw[openParenIdx+1:], len(raw) - 1, false
+}
+
+func extractBacktickSubshell(raw string, openTickIdx int) (string, int, bool) {
+	var inner strings.Builder
+	for j := openTickIdx + 1; j < len(raw); j++ {
+		ch := raw[j]
+		if ch == '\\' && j+1 < len(raw) {
+			next := raw[j+1]
+			if next == '`' || next == '$' || next == '\\' {
+				inner.WriteByte(next)
+				j++
+				continue
+			}
+		}
+		if ch == '`' {
+			return inner.String(), j, true
+		}
+		inner.WriteByte(ch)
+	}
+	return inner.String(), len(raw) - 1, false
 }
 
 func skipRedirectTarget(raw string, opEnd int) int {
@@ -407,9 +542,17 @@ func validateGlobPattern(pattern string) error {
 	return nil
 }
 
+func cleanGlobValue(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	return path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
+}
+
 func MatchGlob(pattern, value string) bool {
 	pat := filepath.ToSlash(strings.TrimSpace(pattern))
-	val := filepath.ToSlash(strings.TrimSpace(value))
+	val := cleanGlobValue(value)
 	if pat == "" || val == "" {
 		return false
 	}
@@ -423,31 +566,31 @@ func MatchGlob(pattern, value string) bool {
 }
 
 func matchGlobParts(patParts, valParts []string) bool {
-	if len(patParts) == 0 {
-		return len(valParts) == 0
-	}
-	if patParts[0] == "**" {
-		for len(patParts) > 1 && patParts[1] == "**" {
-			patParts = patParts[1:]
-		}
-		if len(patParts) == 1 {
-			return true
-		}
-		for i := 0; i <= len(valParts); i++ {
-			if matchGlobParts(patParts[1:], valParts[i:]) {
-				return true
+	pLen := len(patParts)
+	vLen := len(valParts)
+	next := make([]bool, vLen+1)
+	curr := make([]bool, vLen+1)
+	next[vLen] = true
+
+	for pi := pLen - 1; pi >= 0; pi-- {
+		clear(curr)
+		if patParts[pi] == "**" {
+			curr[vLen] = next[vLen]
+			for vi := vLen - 1; vi >= 0; vi-- {
+				curr[vi] = next[vi] || curr[vi+1]
+			}
+		} else {
+			for vi := vLen - 1; vi >= 0; vi-- {
+				if !next[vi+1] {
+					continue
+				}
+				ok, err := path.Match(patParts[pi], valParts[vi])
+				curr[vi] = err == nil && ok
 			}
 		}
-		return false
+		next, curr = curr, next
 	}
-	if len(valParts) == 0 {
-		return false
-	}
-	ok, err := path.Match(patParts[0], valParts[0])
-	if err != nil || !ok {
-		return false
-	}
-	return matchGlobParts(patParts[1:], valParts[1:])
+	return next[0]
 }
 
 type PermissionEvalInput struct {
@@ -468,8 +611,10 @@ func EvaluatePermissionRules(input PermissionEvalInput, rules []ResolvedPermissi
 	var parsedCmd ParsedShellCommand
 	var parseErr error
 	hasCommand := input.Kind == RequestKindCommand && strings.TrimSpace(input.Command) != ""
+	var inspectCandidates [][]string
 	if hasCommand {
-		parsedCmd, parseErr = ParseShellCommand(input.Command)
+		parsedCmd, parseErr = parseShellCommand(input.Command)
+		inspectCandidates = collectCommandCandidates(parsedCmd, 4)
 	}
 
 	var activeRules []ResolvedPermissionRule
@@ -487,7 +632,7 @@ func EvaluatePermissionRules(input PermissionEvalInput, rules []ResolvedPermissi
 			if rr.Rule.Normalized().Action != action {
 				continue
 			}
-			if ruleMatchesAnySegment(rr.Rule, input, parsedCmd, parseErr, hasCommand) {
+			if ruleMatchesAnySegment(rr.Rule, input, inspectCandidates, hasCommand) {
 				return PermissionEvalResult{Matched: true, Action: action, Rule: rr}
 			}
 		}
@@ -503,15 +648,20 @@ func EvaluatePermissionRules(input PermissionEvalInput, rules []ResolvedPermissi
 		return PermissionEvalResult{}
 	}
 
-	if hasCommand {
-		if parseErr != nil || parsedCmd.HasSubshell || parsedCmd.HasRedirection || len(parsedCmd.Segments) == 0 {
+	if input.Kind == RequestKindCommand {
+		if !hasCommand || parseErr != nil || parsedCmd.HasSubshell || parsedCmd.HasRedirection || len(parsedCmd.Segments) == 0 {
 			return PermissionEvalResult{}
+		}
+		for _, seg := range parsedCmd.Segments {
+			if segmentHasShellExec(seg) {
+				return PermissionEvalResult{}
+			}
 		}
 		var firstMatched *ResolvedPermissionRule
 		for _, seg := range parsedCmd.Segments {
 			var segMatch *ResolvedPermissionRule
 			for i := range allowRules {
-				if ruleMatchesSegment(allowRules[i].Rule, input, seg) {
+				if ruleMatchesSegment(allowRules[i].Rule, input, seg, parsedCmd.HasCompound) {
 					segMatch = &allowRules[i]
 					break
 				}
@@ -537,7 +687,7 @@ func EvaluatePermissionRules(input PermissionEvalInput, rules []ResolvedPermissi
 	return PermissionEvalResult{}
 }
 
-func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, parsed ParsedShellCommand, parseErr error, hasCommand bool) bool {
+func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, candidates [][]string, hasCommand bool) bool {
 	norm := rule.Normalized()
 	if norm.Kind != "" && norm.Kind != input.Kind {
 		return false
@@ -551,7 +701,7 @@ func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, parse
 	if norm.CommandPrefix == "" {
 		return true
 	}
-	if !hasCommand || parseErr != nil {
+	if !hasCommand {
 		return false
 	}
 	prefixParsed, err := ParseShellCommand(norm.CommandPrefix)
@@ -559,7 +709,7 @@ func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, parse
 		return false
 	}
 	prefix := prefixParsed.Segments[0]
-	for _, seg := range parsed.Segments {
+	for _, seg := range candidates {
 		if hasTokenPrefix(seg, prefix) {
 			return true
 		}
@@ -567,7 +717,7 @@ func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, parse
 	return false
 }
 
-func ruleMatchesSegment(rule PermissionRule, input PermissionEvalInput, segment []string) bool {
+func ruleMatchesSegment(rule PermissionRule, input PermissionEvalInput, segment []string, isCompound bool) bool {
 	norm := rule.Normalized()
 	if norm.Kind != "" && norm.Kind != input.Kind {
 		return false
@@ -575,11 +725,11 @@ func ruleMatchesSegment(rule PermissionRule, input PermissionEvalInput, segment 
 	if norm.Tool != "" && !MatchGlob(norm.Tool, input.ToolName) {
 		return false
 	}
-	if norm.Path != "" && !matchesAnyPath(norm.Path, input.FilePaths, input.WorkspaceRoot) {
+	if norm.Path != "" && !matchesAllPaths(norm.Path, input.FilePaths, input.WorkspaceRoot) {
 		return false
 	}
 	if norm.CommandPrefix == "" {
-		return true
+		return !isCompound
 	}
 	prefixParsed, err := ParseShellCommand(norm.CommandPrefix)
 	if err != nil || len(prefixParsed.Segments) != 1 || len(prefixParsed.Segments[0]) == 0 {
@@ -599,10 +749,305 @@ func ruleMatchesNonCommand(rule PermissionRule, input PermissionEvalInput) bool 
 	if norm.Tool != "" && !MatchGlob(norm.Tool, input.ToolName) {
 		return false
 	}
-	if norm.Path != "" && !matchesAnyPath(norm.Path, input.FilePaths, input.WorkspaceRoot) {
+	if norm.Path != "" && !matchesAllPaths(norm.Path, input.FilePaths, input.WorkspaceRoot) {
 		return false
 	}
 	return true
+}
+
+func collectCommandCandidates(parsed ParsedShellCommand, maxDepth int) [][]string {
+	var out [][]string
+	var visit func(cur ParsedShellCommand, depth int)
+	visit = func(cur ParsedShellCommand, depth int) {
+		for _, seg := range cur.Segments {
+			expanded := expandCommandCandidates(seg)
+			out = append(out, expanded...)
+			if depth >= maxDepth {
+				continue
+			}
+			for _, cand := range expanded {
+				if payload, ok := extractShellExecPayload(cand); ok {
+					nested, _ := parseShellCommand(payload)
+					visit(nested, depth+1)
+				}
+			}
+		}
+		if depth >= maxDepth {
+			return
+		}
+		for _, nestedRaw := range cur.NestedCommands {
+			nested, _ := parseShellCommand(nestedRaw)
+			visit(nested, depth+1)
+		}
+	}
+	visit(parsed, 0)
+	return out
+}
+
+func expandCommandCandidates(segment []string) [][]string {
+	if len(segment) == 0 {
+		return nil
+	}
+	var out [][]string
+	addWithBase := func(seg []string) {
+		if len(seg) == 0 {
+			return
+		}
+		out = append(out, seg)
+		if base := commandBaseName(seg[0]); base != seg[0] {
+			cloned := slices.Clone(seg)
+			cloned[0] = base
+			out = append(out, cloned)
+		}
+	}
+	cur := segment
+	for range 16 {
+		addWithBase(cur)
+		next, ok := unwrapSingleWrapper(cur)
+		if !ok || len(next) == 0 {
+			break
+		}
+		cur = next
+	}
+	return out
+}
+
+func segmentHasShellExec(segment []string) bool {
+	for _, cand := range expandCommandCandidates(segment) {
+		if _, ok := extractShellExecPayload(cand); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func commandBaseName(tok string) string {
+	slashed := strings.ReplaceAll(tok, "\\", "/")
+	if !strings.Contains(slashed, "/") {
+		return tok
+	}
+	base := path.Base(slashed)
+	if base == "" || base == "." || base == "/" {
+		return tok
+	}
+	return base
+}
+
+func isEnvAssignment(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := range eq {
+		ch := tok[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+		isDigit := ch >= '0' && ch <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if i > 0 && !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func sudoOptionTakesArg(tok string) bool {
+	switch tok {
+	case "-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U",
+		"--user", "--group", "--chdir", "--chroot", "--command-timeout",
+		"--host", "--prompt", "--role", "--type", "--other-user":
+		return true
+	default:
+		return false
+	}
+}
+
+func unwrapSingleWrapper(tokens []string) ([]string, bool) {
+	if len(tokens) == 0 {
+		return nil, false
+	}
+	if isEnvAssignment(tokens[0]) {
+		i := 1
+		for i < len(tokens) && isEnvAssignment(tokens[i]) {
+			i++
+		}
+		if i < len(tokens) {
+			return tokens[i:], true
+		}
+		return nil, false
+	}
+
+	switch commandBaseName(tokens[0]) {
+	case "env":
+		i := 1
+		for i < len(tokens) {
+			tok := tokens[i]
+			if tok == "--" {
+				i++
+				break
+			}
+			if tok == "-" {
+				i++
+				continue
+			}
+			if tok == "-u" || tok == "--unset" || tok == "-C" || tok == "--chdir" || tok == "-P" || tok == "-a" || tok == "--argv0" || tok == "-S" || tok == "--split-string" {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "-") || isEnvAssignment(tok) {
+				i++
+				continue
+			}
+			break
+		}
+		if i < len(tokens) {
+			return tokens[i:], true
+		}
+	case "command":
+		i := 1
+		for i < len(tokens) {
+			tok := tokens[i]
+			if tok == "--" {
+				i++
+				break
+			}
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") {
+				i++
+				continue
+			}
+			break
+		}
+		if i < len(tokens) {
+			return tokens[i:], true
+		}
+	case "exec":
+		i := 1
+		for i < len(tokens) {
+			tok := tokens[i]
+			if tok == "--" {
+				i++
+				break
+			}
+			if tok == "-a" {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") {
+				i++
+				continue
+			}
+			break
+		}
+		if i < len(tokens) {
+			return tokens[i:], true
+		}
+	case "sudo":
+		i := 1
+		for i < len(tokens) {
+			tok := tokens[i]
+			if tok == "--" {
+				i++
+				break
+			}
+			if sudoOptionTakesArg(tok) {
+				i += 2
+				continue
+			}
+			if strings.HasPrefix(tok, "-") || isEnvAssignment(tok) {
+				i++
+				continue
+			}
+			break
+		}
+		if i < len(tokens) {
+			return tokens[i:], true
+		}
+	case "busybox":
+		if len(tokens) > 1 && !strings.HasPrefix(tokens[1], "-") {
+			return tokens[1:], true
+		}
+	}
+	return nil, false
+}
+
+func isShellExecutable(name string) bool {
+	switch name {
+	case "sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "csh", "tcsh":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractShellExecPayload(tokens []string) (string, bool) {
+	if len(tokens) == 0 {
+		return "", false
+	}
+	base := commandBaseName(tokens[0])
+	if base == "eval" {
+		if len(tokens) > 1 {
+			return strings.Join(tokens[1:], " "), true
+		}
+		return "", false
+	}
+	if base == "env" {
+		for i := 1; i < len(tokens); i++ {
+			tok := tokens[i]
+			if tok == "--" {
+				break
+			}
+			if tok == "-S" || tok == "--split-string" {
+				if i+1 < len(tokens) {
+					return tokens[i+1], true
+				}
+				return "", false
+			}
+			if rest, ok := strings.CutPrefix(tok, "--split-string="); ok {
+				return rest, true
+			}
+		}
+		return "", false
+	}
+	if !isShellExecutable(base) {
+		return "", false
+	}
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "--" {
+			break
+		}
+		if tok == "-o" || tok == "+o" {
+			i++
+			continue
+		}
+		if tok == "--command" {
+			if i+1 < len(tokens) {
+				return tokens[i+1], true
+			}
+			return "", false
+		}
+		if rest, ok := strings.CutPrefix(tok, "--command="); ok {
+			return rest, true
+		}
+		if strings.HasPrefix(tok, "--") {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			if strings.ContainsRune(tok[1:], 'c') {
+				if i+1 < len(tokens) {
+					return tokens[i+1], true
+				}
+				return "", false
+			}
+			continue
+		}
+		if strings.HasPrefix(tok, "+") && len(tok) > 1 {
+			continue
+		}
+		break
+	}
+	return "", false
 }
 
 func hasTokenPrefix(tokens, prefix []string) bool {
@@ -612,28 +1057,53 @@ func hasTokenPrefix(tokens, prefix []string) bool {
 	return slices.Equal(tokens[:len(prefix)], prefix)
 }
 
-func matchesAnyPath(pattern string, paths []string, workspaceRoot string) bool {
-	if len(paths) == 0 {
+func matchPathWithRoot(pattern, rawPath, workspaceRoot string) bool {
+	cleaned := cleanGlobValue(rawPath)
+	if cleaned == "" {
 		return false
 	}
-	root := filepath.Clean(strings.TrimSpace(workspaceRoot))
+	if MatchGlob(pattern, cleaned) {
+		return true
+	}
+	root := cleanGlobValue(workspaceRoot)
+	if root == "" || root == "." {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.FromSlash(root), filepath.FromSlash(cleaned))
+	if err != nil {
+		return false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return false
+	}
+	return MatchGlob(pattern, relSlash)
+}
+
+func matchesAnyPath(pattern string, paths []string, workspaceRoot string) bool {
 	for _, p := range paths {
-		cleaned := strings.TrimSpace(p)
-		if cleaned == "" {
+		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		if MatchGlob(pattern, cleaned) {
+		if matchPathWithRoot(pattern, p, workspaceRoot) {
 			return true
-		}
-		if root != "" && root != "." {
-			if rel, err := filepath.Rel(root, cleaned); err == nil && !strings.HasPrefix(rel, "..") {
-				if MatchGlob(pattern, rel) {
-					return true
-				}
-			}
 		}
 	}
 	return false
+}
+
+func matchesAllPaths(pattern string, paths []string, workspaceRoot string) bool {
+	seen := false
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		seen = true
+		if !matchPathWithRoot(pattern, p, workspaceRoot) {
+			return false
+		}
+	}
+	return seen
 }
 
 func ExtractCommandFromPrompt(prompt string) string {
@@ -666,9 +1136,12 @@ func DeriveAllowRuleForRequest(req RuntimeRequest, item *TurnItem) (PermissionRu
 			return PermissionRule{}, false
 		}
 		tokens := parsed.Segments[0]
-		prefix := tokens[0]
-		if len(tokens) >= 2 && isSubcommandToken(tokens[1]) {
-			prefix = tokens[0] + " " + tokens[1]
+		if isEnvAssignment(tokens[0]) || segmentHasShellExec(tokens) {
+			return PermissionRule{}, false
+		}
+		prefix, ok := deriveCommandPrefix(tokens)
+		if !ok {
+			return PermissionRule{}, false
 		}
 		rule := PermissionRule{
 			Action:        PermissionRuleAllow,
@@ -681,9 +1154,36 @@ func DeriveAllowRuleForRequest(req RuntimeRequest, item *TurnItem) (PermissionRu
 		return rule, true
 	}
 
-	toolName := ""
-	if item != nil {
-		toolName = strings.TrimSpace(item.ToolName)
+	if item == nil {
+		return PermissionRule{}, false
+	}
+	toolName := strings.TrimSpace(item.ToolName)
+	if req.Kind == RequestKindFileChange || req.Kind == RequestKindFileRead {
+		paths := extractItemFilePaths(item)
+		if len(paths) > 1 {
+			return PermissionRule{}, false
+		}
+		pathTarget := ""
+		if len(paths) == 1 {
+			pathTarget = paths[0]
+		}
+		if toolName == "" && pathTarget == "" {
+			return PermissionRule{}, false
+		}
+		rule := PermissionRule{
+			Action: PermissionRuleAllow,
+			Kind:   req.Kind,
+			Tool:   toolName,
+			Path:   pathTarget,
+		}
+		if rule.Validate() != nil {
+			return PermissionRule{}, false
+		}
+		return rule, true
+	}
+
+	if toolName == "" {
+		return PermissionRule{}, false
 	}
 	rule := PermissionRule{
 		Action: PermissionRuleAllow,
@@ -694,6 +1194,83 @@ func DeriveAllowRuleForRequest(req RuntimeRequest, item *TurnItem) (PermissionRu
 		return PermissionRule{}, false
 	}
 	return rule, true
+}
+
+func isScopedCommandExecutable(name string) bool {
+	switch name {
+	case "rm", "rmdir", "mv", "cp", "chmod", "chown", "dd", "mkfs", "fdisk",
+		"kill", "killall", "pkill",
+		"sh", "bash", "zsh", "dash", "ksh", "ash", "mksh", "fish", "csh", "tcsh",
+		"sudo", "su", "doas", "env", "exec", "command", "eval", "xargs", "busybox",
+		"curl", "wget", "nc", "ncat", "ssh", "scp", "rsync",
+		"python", "python3", "node", "ruby", "perl", "php", "awk", "sed", "find":
+		return true
+	default:
+		return false
+	}
+}
+
+func deriveCommandPrefix(tokens []string) (string, bool) {
+	if len(tokens) == 0 {
+		return "", false
+	}
+	base := commandBaseName(tokens[0])
+	if isScopedCommandExecutable(base) {
+		if len(tokens) < 2 {
+			return "", false
+		}
+		return formatCommandPrefixTokens(tokens)
+	}
+	if len(tokens) >= 2 && isSubcommandToken(tokens[1]) {
+		return formatCommandPrefixTokens(tokens[:2])
+	}
+	return formatCommandPrefixTokens(tokens[:1])
+}
+
+func formatCommandPrefixTokens(tokens []string) (string, bool) {
+	formatted := make([]string, len(tokens))
+	for i, tok := range tokens {
+		if tok == "" {
+			return "", false
+		}
+		if strings.ContainsAny(tok, " \t\r\n;|&<>()$`\"'\\") {
+			if strings.ContainsRune(tok, '\'') {
+				return "", false
+			}
+			formatted[i] = "'" + tok + "'"
+		} else {
+			formatted[i] = tok
+		}
+	}
+	joined := strings.Join(formatted, " ")
+	parsed, err := ParseShellCommand(joined)
+	if err != nil || parsed.HasCompound || parsed.HasSubshell || parsed.HasRedirection || len(parsed.Segments) != 1 || !slices.Equal(parsed.Segments[0], tokens) {
+		return "", false
+	}
+	return joined, true
+}
+
+func extractItemFilePaths(item *TurnItem) []string {
+	if item == nil {
+		return nil
+	}
+	var out []string
+	add := func(raw string) {
+		cleaned := cleanGlobValue(raw)
+		if cleaned == "" || slices.Contains(out, cleaned) {
+			return
+		}
+		out = append(out, cleaned)
+	}
+	add(item.FileName)
+	for _, fc := range item.FileChanges {
+		add(fc.Path)
+		add(fc.OldPath)
+	}
+	for _, ed := range item.Edits {
+		add(ed.Path)
+	}
+	return out
 }
 
 func isSubcommandToken(tok string) bool {

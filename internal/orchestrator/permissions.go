@@ -285,6 +285,9 @@ func allowRulePermittedByThreadPolicy(proj *domain.ThreadProjection, req domain.
 		if run.PermissionCeiling.InteractionMode == domain.InteractionModePlan && req.Kind != domain.RequestKindFileRead {
 			return false
 		}
+		if run.PermissionCeiling.RuntimeMode == domain.RuntimeModeApprovalRequired {
+			return false
+		}
 		if withinPermissionCeiling(proj.Thread, run.PermissionCeiling) != nil {
 			return false
 		}

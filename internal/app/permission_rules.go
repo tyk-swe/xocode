@@ -10,6 +10,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
+func deactivateAllowRules(rules []domain.ResolvedPermissionRule) []domain.ResolvedPermissionRule {
+	out := make([]domain.ResolvedPermissionRule, len(rules))
+	for i, rr := range rules {
+		if rr.Rule.Normalized().Action == domain.PermissionRuleAllow {
+			rr.Active = false
+		}
+		out[i] = rr
+	}
+	return out
+}
+
 func (a *App) ResolvePermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, string, error) {
 	globalCfg := a.Config()
 	if projectID == "" {
@@ -20,11 +31,12 @@ func (a *App) ResolvePermissionRules(ctx context.Context, projectID domain.Proje
 		return nil, "", err
 	}
 	if !ok {
-		return config.MergePermissionRules(globalCfg.PermissionRules, nil, nil, true), "", nil
+		return deactivateAllowRules(config.MergePermissionRules(globalCfg.PermissionRules, nil, nil, false)), "", nil
 	}
 	repoCfg, repoHash, repoFound, err := config.LoadRepoConfig(project.WorkspaceRoot)
 	if err != nil {
-		return config.MergePermissionRules(globalCfg.PermissionRules, project.PermissionRules, nil, false), project.WorkspaceRoot, nil
+		merged := config.MergePermissionRules(globalCfg.PermissionRules, project.PermissionRules, nil, false)
+		return deactivateAllowRules(merged), project.WorkspaceRoot, nil
 	}
 	settings := config.ResolveProjectSettings(globalCfg, project, repoCfg, repoHash, repoFound)
 	return settings.PermissionRules, project.WorkspaceRoot, nil
@@ -36,9 +48,10 @@ func (a *App) SavePermissionRule(ctx context.Context, projectID domain.ProjectID
 		return "", err
 	}
 	if projectID != "" {
-		if _, err := a.AddPermissionRule(ctx, projectID, domain.PermissionRuleTierProject, norm); err == nil {
-			return domain.PermissionRuleTierProject, nil
+		if _, err := a.AddPermissionRule(ctx, projectID, domain.PermissionRuleTierProject, norm); err != nil {
+			return "", err
 		}
+		return domain.PermissionRuleTierProject, nil
 	}
 	if _, err := a.AddPermissionRule(ctx, projectID, domain.PermissionRuleTierGlobal, norm); err != nil {
 		return "", err

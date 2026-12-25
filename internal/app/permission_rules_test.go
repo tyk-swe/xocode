@@ -218,3 +218,144 @@ command_prefix = "git push --force"
 	}
 	_ = filepath.Join(homeDir, config.ConfigFileName)
 }
+
+func TestAppPermissionRulesFailClosedOnInvalidRepoConfigAndNoSilentGlobalEscalation(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	globalTOML := `
+[[permission_rules]]
+name = "global-allow-go-test"
+action = "allow"
+kind = "command"
+command_prefix = "go test"
+
+[[permission_rules]]
+name = "global-deny-rm-rf"
+action = "deny"
+kind = "command"
+command_prefix = "rm -rf"
+`
+	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+
+	claudeMock := mock.New(mock.WithInstanceID("claude"), mock.WithDriver(domain.DriverClaude))
+	a, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithDisableCheckpoints(true),
+		app.WithExtraAdapters(claudeMock),
+	)
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	defer a.Close(ctx)
+
+	proj, _, err := a.EnsureProject(ctx, repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	if _, err := a.AddPermissionRule(ctx, proj.ID, domain.PermissionRuleTierProject, domain.PermissionRule{
+		Name:          "project-allow-git-status",
+		Action:        domain.PermissionRuleAllow,
+		Kind:          domain.RequestKindCommand,
+		CommandPrefix: "git status",
+	}); err != nil {
+		t.Fatalf("AddPermissionRule(project): %v", err)
+	}
+
+	thread, err := a.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:       proj.ID,
+		Title:           "Invalid repo config",
+		ModelSelection:  domain.ModelSelection{InstanceID: "claude", Model: "mock-model"},
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	if err := os.WriteFile(config.RepoConfigPath(repoDir), []byte("[[permission_rules]\nbroken toml = [\n"), 0o600); err != nil {
+		t.Fatalf("write broken xocode.toml: %v", err)
+	}
+
+	ingest := func(command string) domain.RuntimeRequest {
+		now := time.Now().UTC()
+		itemID := domain.NewTurnItemID()
+		reqID := domain.NewRuntimeRequestID()
+		nodeID := domain.NewNodeID()
+		if err := a.Engine().Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:      provider.EventTurnItemUpdated,
+			ThreadID:  thread.Thread.ID,
+			Timestamp: now,
+			TurnItem: &domain.TurnItem{
+				ID:       itemID,
+				Type:     domain.TurnItemCommandExecution,
+				ThreadID: thread.Thread.ID,
+				NodeID:   &nodeID,
+				Status:   domain.TurnItemStatusRunning,
+				Command:  command,
+			},
+		}); err != nil {
+			t.Fatalf("ingest turn item: %v", err)
+		}
+		if err := a.Engine().Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:      provider.EventRuntimeRequestUpdate,
+			ThreadID:  thread.Thread.ID,
+			Timestamp: now,
+			RuntimeRequest: &domain.RuntimeRequest{
+				ID:         reqID,
+				ThreadID:   thread.Thread.ID,
+				NodeID:     nodeID,
+				ToolItemID: &itemID,
+				Kind:       domain.RequestKindCommand,
+				Status:     domain.RuntimeRequestPending,
+				Prompt:     "Run command: " + command,
+				CreatedAt:  now,
+			},
+		}); err != nil {
+			t.Fatalf("ingest runtime request: %v", err)
+		}
+		p, ok, err := a.GetThread(ctx, thread.Thread.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetThread: ok=%v err=%v", ok, err)
+		}
+		idx := slices.IndexFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.ID == reqID })
+		if idx < 0 {
+			t.Fatalf("request %s not found", reqID)
+		}
+		return p.RuntimeRequests[idx]
+	}
+
+	if req := ingest("go test ./..."); req.Status != domain.RuntimeRequestPending {
+		t.Fatalf("global allow rule must fail closed when xocode.toml is invalid, got %+v", req)
+	}
+	if req := ingest("git status"); req.Status != domain.RuntimeRequestPending {
+		t.Fatalf("project allow rule must fail closed when xocode.toml is invalid, got %+v", req)
+	}
+	if req := ingest("rm -rf /tmp/foo"); req.Status != domain.RuntimeRequestResolved || req.Decision == nil || *req.Decision != domain.ApprovalDecline {
+		t.Fatalf("global deny rule must remain active when xocode.toml is invalid, got %+v", req)
+	}
+
+	missingProjectID := domain.ProjectID("prj_does_not_exist")
+	escalatedRule := domain.PermissionRule{
+		Name:          "should-not-become-global",
+		Action:        domain.PermissionRuleAllow,
+		Kind:          domain.RequestKindCommand,
+		CommandPrefix: "make build",
+	}
+	if _, err := a.SavePermissionRule(ctx, missingProjectID, escalatedRule); err == nil {
+		t.Fatal("SavePermissionRule must return an error when project save fails instead of falling back to global")
+	}
+	reloadedCfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if slices.ContainsFunc(reloadedCfg.PermissionRules, func(r domain.PermissionRule) bool {
+		return r.CommandPrefix == "make build"
+	}) {
+		t.Fatalf("failed project save must never silently persist to global config, got %+v", reloadedCfg.PermissionRules)
+	}
+}
