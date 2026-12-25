@@ -38,6 +38,7 @@ type syncState struct {
 	itemCount              int
 	prefixItemsHash        uint64
 	allItemsHash           uint64
+	lastSyncHashedItems    int
 	lastItemID             domain.TurnItemID
 	lastItemType           domain.TurnItemType
 	lastItemHasMsgID       bool
@@ -54,6 +55,10 @@ type syncState struct {
 
 func (m Model) CanSkipMetadata(thread domain.ThreadID, root string, forked bool) bool {
 	return m.sync.valid && m.thread == thread && m.sync.threadID == thread && m.sync.root == root && m.sync.forked == forked
+}
+
+func (m Model) LastSyncHashedItems() int {
+	return m.sync.lastSyncHashedItems
 }
 
 func (m Model) Rebuild(source Source) Model {
@@ -81,9 +86,11 @@ func (m Model) Sync(source Source) Model {
 				prefixHash := m.sync.prefixItemsHash
 				allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 				if allHash == m.sync.allItemsHash {
+					m.sync.lastSyncHashedItems = 1
 					return m
 				}
 				if updated, ok := m.trySyncTailMutate(source, lastItem, prefixHash, allHash); ok {
+					updated.sync.lastSyncHashedItems = 1
 					return updated
 				}
 				return m.rebuildFull(source)
@@ -94,6 +101,7 @@ func (m Model) Sync(source Source) Model {
 				prefixHash := m.sync.allItemsHash
 				allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 				if updated, ok := m.trySyncTailAppend(source, lastItem, prefixHash, allHash); ok {
+					updated.sync.lastSyncHashedItems = 1
 					return updated
 				}
 				return m.rebuildFull(source)
@@ -108,8 +116,10 @@ func (m Model) Sync(source Source) Model {
 		hashRequests(p.RuntimeRequests) != m.sync.requestsHash {
 		return m.rebuildFull(source)
 	}
+	metadataHashed := metadataHashCount(p)
 	if usedMessages {
 		if hashMessages(p.Messages) == m.sync.messagesHash {
+			m.sync.lastSyncHashedItems = metadataHashed + len(p.Messages)
 			return m
 		}
 		return m.rebuildFull(source)
@@ -117,6 +127,7 @@ func (m Model) Sync(source Source) Model {
 
 	if rawCount == 0 {
 		if m.sync.itemCount == 0 {
+			m.sync.lastSyncHashedItems = metadataHashed
 			return m
 		}
 		return m.rebuildFull(source)
@@ -130,9 +141,11 @@ func (m Model) Sync(source Source) Model {
 		lastItem := &p.TurnItems[rawCount-1]
 		allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 		if allHash == m.sync.allItemsHash {
+			m.sync.lastSyncHashedItems = metadataHashed + rawCount
 			return m
 		}
 		if updated, ok := m.trySyncTailMutate(source, lastItem, prefixHash, allHash); ok {
+			updated.sync.lastSyncHashedItems = metadataHashed + rawCount
 			return updated
 		}
 		return m.rebuildFull(source)
@@ -146,6 +159,7 @@ func (m Model) Sync(source Source) Model {
 		lastItem := &p.TurnItems[rawCount-1]
 		allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 		if updated, ok := m.trySyncTailAppend(source, lastItem, prefixHash, allHash); ok {
+			updated.sync.lastSyncHashedItems = metadataHashed + rawCount
 			return updated
 		}
 		return m.rebuildFull(source)
@@ -268,22 +282,24 @@ func buildWithMeta(source Source) ([]Entry, syncState) {
 
 	usedMessages := len(p.TurnItems) == 0
 	state := syncState{
-		valid:           true,
-		threadID:        p.Thread.ID,
-		root:            source.Root,
-		forked:          p.Thread.ForkedFrom != nil,
-		usedMessages:    usedMessages,
-		hasUnlisted:     hasUnlisted,
-		hasEmptyNotice:  len(entries) == 1 && entries[0].Key == "empty",
-		runsHash:        hashRuns(p.Runs),
-		attemptsHash:    hashAttempts(p.Attempts),
-		checkpointsHash: hashCheckpoints(p.Checkpoints),
-		plansHash:       hashPlans(p.Plans),
-		subagentsHash:   hashSubagents(p.Subagents),
-		requestsHash:    hashRequests(p.RuntimeRequests),
+		valid:               true,
+		threadID:            p.Thread.ID,
+		root:                source.Root,
+		forked:              p.Thread.ForkedFrom != nil,
+		usedMessages:        usedMessages,
+		hasUnlisted:         hasUnlisted,
+		hasEmptyNotice:      len(entries) == 1 && entries[0].Key == "empty",
+		runsHash:            hashRuns(p.Runs),
+		attemptsHash:        hashAttempts(p.Attempts),
+		checkpointsHash:     hashCheckpoints(p.Checkpoints),
+		plansHash:           hashPlans(p.Plans),
+		subagentsHash:       hashSubagents(p.Subagents),
+		requestsHash:        hashRequests(p.RuntimeRequests),
+		lastSyncHashedItems: metadataHashCount(p),
 	}
 	if usedMessages {
 		state.messagesHash = hashMessages(p.Messages)
+		state.lastSyncHashedItems += len(p.Messages)
 		return entries, state
 	}
 
@@ -297,6 +313,7 @@ func buildWithMeta(source Source) ([]Entry, syncState) {
 	state.prefixItemsHash = prefixHash
 	lastItem := &p.TurnItems[rawCount-1]
 	state.allItemsHash = combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
+	state.lastSyncHashedItems += rawCount
 
 	state.lastItemID = lastItem.ID
 	state.lastItemType = lastItem.Type
@@ -445,6 +462,10 @@ func hashRawItemsRange(acc uint64, p domain.ThreadProjection, start, end int) ui
 		acc = combineItemHash(acc, hashSingleTurnItem(&p.TurnItems[i]))
 	}
 	return acc
+}
+
+func metadataHashCount(p domain.ThreadProjection) int {
+	return len(p.Runs) + len(p.Attempts) + len(p.Checkpoints) + len(p.Plans) + len(p.Subagents) + len(p.RuntimeRequests)
 }
 
 func writeUint64(h *maphash.Hash, v uint64) {

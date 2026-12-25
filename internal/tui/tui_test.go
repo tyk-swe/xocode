@@ -4502,18 +4502,29 @@ func BenchmarkLiveDomainEventTranscriptFrame(b *testing.B) {
 }
 
 func TestLiveDomainEventTailSyncScalesConstantlyWithHistorySize(t *testing.T) {
-	measureSyncDuration := func(runCount int) time.Duration {
+	measureTailSync := func(runCount int) float64 {
 		p := makeLiveHistoryProjection(runCount, 120)
-		p.TurnItems = append(p.TurnItems, domain.TurnItem{
-			ID:        "latest",
-			Type:      domain.TurnItemAssistantMessage,
-			Text:      "Starting",
-			Streaming: true,
-		})
 		m := NewModel(nil, WithInitialThread(p.Thread.ID))
 		defer m.Close()
 		m, _ = m.applyThreadProjection(p, 1)
+		if got := m.timeline.LastSyncHashedItems(); got <= runCount*3 {
+			t.Fatalf("%d runs initial sync hashed %d items, want > %d", runCount, got, runCount*3)
+		}
+
 		shell := domain.BuildThreadShell(p)
+		appendEv := mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Starting", Streaming: true},
+		})
+		next, _ := m.Update(backendEventMsg{ok: true, event: Event{
+			Type:         EventThreadUpdated,
+			ThreadID:     p.Thread.ID,
+			Shell:        &shell,
+			DomainEvents: []domain.DomainEvent{appendEv},
+		}})
+		m = next.(Model)
+		if got := m.timeline.LastSyncHashedItems(); got != 1 {
+			t.Fatalf("%d runs tail append hashed %d items, want 1", runCount, got)
+		}
 
 		evA := mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
 			Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Building", Streaming: true},
@@ -4522,7 +4533,7 @@ func TestLiveDomainEventTailSyncScalesConstantlyWithHistorySize(t *testing.T) {
 			Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Checking", Streaming: true},
 		})
 		events := []domain.DomainEvent{evA, evB}
-		for i := range 5 {
+		for i := range 4 {
 			next, _ := m.Update(backendEventMsg{ok: true, event: Event{
 				Type:         EventThreadUpdated,
 				ThreadID:     p.Thread.ID,
@@ -4530,11 +4541,13 @@ func TestLiveDomainEventTailSyncScalesConstantlyWithHistorySize(t *testing.T) {
 				DomainEvents: []domain.DomainEvent{events[i%2]},
 			}})
 			m = next.(Model)
+			if got := m.timeline.LastSyncHashedItems(); got != 1 {
+				t.Fatalf("%d runs warm-up tail mutate hashed %d items, want 1", runCount, got)
+			}
 		}
 
-		const iters = 40
-		start := time.Now()
-		for i := range iters {
+		i := 0
+		allocs := testing.AllocsPerRun(20, func() {
 			next, _ := m.Update(backendEventMsg{ok: true, event: Event{
 				Type:         EventThreadUpdated,
 				ThreadID:     p.Thread.ID,
@@ -4542,14 +4555,33 @@ func TestLiveDomainEventTailSyncScalesConstantlyWithHistorySize(t *testing.T) {
 				DomainEvents: []domain.DomainEvent{events[i%2]},
 			}})
 			m = next.(Model)
+			if got := m.timeline.LastSyncHashedItems(); got != 1 {
+				t.Fatalf("%d runs tail mutate hashed %d items, want 1", runCount, got)
+			}
+			i++
+		})
+
+		nonTailEv := mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "prompt-run-0", Type: domain.TurnItemUserMessage, Text: "Check the build (edited)"},
+		})
+		next, _ = m.Update(backendEventMsg{ok: true, event: Event{
+			Type:         EventThreadUpdated,
+			ThreadID:     p.Thread.ID,
+			Shell:        &shell,
+			DomainEvents: []domain.DomainEvent{nonTailEv},
+		}})
+		m = next.(Model)
+		if got := m.timeline.LastSyncHashedItems(); got <= runCount*3 {
+			t.Fatalf("%d runs non-tail fallback hashed %d items, want > %d", runCount, got, runCount*3)
 		}
-		return time.Since(start)
+
+		return allocs
 	}
 
-	small := measureSyncDuration(20)
-	large := measureSyncDuration(200)
-	if large > small*3+50*time.Millisecond {
-		t.Fatalf("expected O(1) tail-delta sync scaling with history size: 20 runs = %v, 200 runs = %v", small, large)
+	small := measureTailSync(20)
+	large := measureTailSync(200)
+	if large > small+20 {
+		t.Fatalf("expected O(1) allocations for live tail-delta sync regardless of history size: 20 runs = %.1f allocs, 200 runs = %.1f allocs", small, large)
 	}
 }
 
