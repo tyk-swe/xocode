@@ -437,6 +437,11 @@ CREATE INDEX IF NOT EXISTS idx_workflow_hooks_target ON workflow_hooks (project_
 		name:    "workflow_step_wait_deadline",
 		run:     migrateWorkflowStepWaitDeadline,
 	},
+	{
+		version: 16,
+		name:    "tool_payload_pruning_indexes_and_watermarks",
+		run:     migrateToolPayloadPruning,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
@@ -598,6 +603,57 @@ func backfillWorkflowStepWaitDeadlines(ctx context.Context, tx *sql.Tx) error {
 		); err != nil {
 			return fmt.Errorf("update workflow step %s wait_deadline: %w", row.stepID, err)
 		}
+	}
+	return nil
+}
+
+func migrateToolPayloadPruning(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect thread_projections columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(thread_projections)",
+	)
+	if err != nil {
+		return err
+	}
+	hasPrunedAt := false
+	for _, col := range cols {
+		if col == "tool_payloads_pruned_at" {
+			hasPrunedAt = true
+			break
+		}
+	}
+	if !hasPrunedAt {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_projections ADD COLUMN tool_payloads_pruned_at TEXT"); err != nil {
+			return fmt.Errorf("add tool_payloads_pruned_at column: %w", err)
+		}
+	}
+
+	const ddl = `
+CREATE INDEX IF NOT EXISTS idx_projections_prune
+	ON thread_projections (updated_at, thread_id)
+	WHERE deleted_at IS NULL AND tool_payloads_pruned_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_events_type_occurred_seq
+	ON events (event_type, occurred_at, sequence);
+
+CREATE TABLE IF NOT EXISTS tool_payload_prune_state (
+	id INTEGER PRIMARY KEY CHECK (id = 1),
+	event_occurred_at TEXT NOT NULL DEFAULT '',
+	event_sequence INTEGER NOT NULL DEFAULT 0,
+	max_bytes INTEGER NOT NULL DEFAULT 0,
+	updated_at TEXT NOT NULL DEFAULT ''
+);
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create tool payload pruning objects: %w", err)
 	}
 	return nil
 }

@@ -61,8 +61,9 @@ func (s *ProjectionStore) Upsert(
 				thread_id, project_id, root_thread_id, parent_thread_id,
 				relationship_to_parent, workflow_step, status, worktree_path,
 				last_sequence, shell_json, projection_json,
-				created_at, updated_at, archived_at, deleted_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				created_at, updated_at, archived_at, deleted_at,
+				tool_payloads_pruned_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
 			ON CONFLICT(thread_id) DO UPDATE SET
 				project_id = excluded.project_id,
 				root_thread_id = excluded.root_thread_id,
@@ -76,7 +77,8 @@ func (s *ProjectionStore) Upsert(
 				projection_json = excluded.projection_json,
 				updated_at = excluded.updated_at,
 				archived_at = excluded.archived_at,
-				deleted_at = excluded.deleted_at`,
+				deleted_at = excluded.deleted_at,
+				tool_payloads_pruned_at = NULL`,
 			string(proj.Thread.ID),
 			string(proj.Thread.ProjectID),
 			string(proj.Thread.Lineage.RootThreadID),
