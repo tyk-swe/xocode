@@ -5091,6 +5091,40 @@ func TestRootContinueResumeAndThreadOpen(t *testing.T) {
 		}
 	})
 
+	t.Run("continue prefers most recently updated thread over older pinned thread", func(t *testing.T) {
+		ctx := context.Background()
+		backend := remoteBackend(t, ctx, home)
+		pinned, err := backend.Dispatch(ctx, domain.ThreadPinSetCommand{
+			BaseCommand: domain.NewBaseCommand(first.ID, domain.CmdThreadPinSet),
+			Pinned:      true,
+		})
+		check.NoError(t, err, "pin older thread")
+		if pinned.Thread.PinnedAt == nil {
+			t.Fatalf("expected %s to be pinned", first.ID)
+		}
+
+		time.Sleep(15 * time.Millisecond)
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"third reply"}})
+		mustRunCLI(t, home, nil, "thread", "send", string(second.ID), "follow up")
+
+		for _, flag := range []string{"-c", "--continue"} {
+			req, called, err := runTUI(true, flag, repoWithThreads)
+			check.NoError(t, err, "xocode "+flag+" with pinned older thread")
+			if !called {
+				t.Fatalf("expected TUI runner to be called for %s", flag)
+			}
+			if req.InitialThread != second.ID {
+				t.Fatalf("%s InitialThread = %q, want newer unpinned %q (not older pinned %q)", flag, req.InitialThread, second.ID, first.ID)
+			}
+			if req.InitialProject != second.ProjectID {
+				t.Fatalf("%s InitialProject = %q, want %q", flag, req.InitialProject, second.ProjectID)
+			}
+			if req.OpenThreadPicker {
+				t.Fatalf("%s expected OpenThreadPicker=false", flag)
+			}
+		}
+	})
+
 	t.Run("continue with no threads falls back to home draft mode", func(t *testing.T) {
 		req, called, err := runTUI(true, "-c", emptyRepo)
 		check.NoError(t, err, "xocode -c emptyRepo")
@@ -5171,6 +5205,8 @@ func TestRootContinueResumeAndThreadOpen(t *testing.T) {
 		for _, args := range [][]string{
 			{"-r", "thr_missing_123"},
 			{"-r=thr_missing_123"},
+			{"-r=picker"},
+			{"--resume=picker"},
 			{"thread", "open", "thr_missing_123"},
 		} {
 			_, called, err := runTUI(true, args...)
@@ -5180,6 +5216,20 @@ func TestRootContinueResumeAndThreadOpen(t *testing.T) {
 			if called {
 				t.Fatalf("expected TUI runner not to be called for %v", args)
 			}
+		}
+	})
+
+	t.Run("root help renders resume flag cleanly", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(cli.WithStreams(&stdout, &stderr))
+		root.SetArgs([]string{"--help"})
+		check.NoError(t, root.ExecuteContext(context.Background()), "xocode --help")
+		help := stdout.String()
+		if !strings.Contains(help, "--resume") {
+			t.Fatalf("expected --resume in help output:\n%s", help)
+		}
+		if strings.ContainsRune(help, '\x00') {
+			t.Fatalf("unexpected NUL byte in help output:\n%q", help)
 		}
 	})
 

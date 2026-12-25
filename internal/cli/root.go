@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -253,7 +255,25 @@ func isExistingOrPathLike(arg string) bool {
 	return err == nil
 }
 
-const resumePickerSentinel = "picker"
+const resumePickerSentinel = " "
+
+func mostRecentlyUpdatedThread(shells []domain.ThreadShell) (domain.ThreadShell, bool) {
+	active := make([]domain.ThreadShell, 0, len(shells))
+	for _, s := range shells {
+		if s.DeletedAt == nil && s.ArchivedAt == nil {
+			active = append(active, s)
+		}
+	}
+	if len(active) == 0 {
+		return domain.ThreadShell{}, false
+	}
+	return slices.MinFunc(active, func(a, b domain.ThreadShell) int {
+		return cmp.Or(
+			b.UpdatedAt.Compare(a.UpdatedAt),
+			cmp.Compare(a.ID, b.ID),
+		)
+	}), true
+}
 
 func resolveResumeTarget(resumeChanged bool, resumeValue string, args []string) (threadID string, openPicker bool, pathArg string) {
 	if len(args) == 1 {
@@ -270,7 +290,11 @@ func resolveResumeTarget(resumeChanged bool, resumeValue string, args []string) 
 		return trimmed, false, pathArg
 	}
 	if len(args) == 1 && !isExistingOrPathLike(args[0]) {
-		return strings.TrimSpace(args[0]), false, ""
+		trimmed := strings.TrimSpace(args[0])
+		if trimmed == "" {
+			return "", true, ""
+		}
+		return trimmed, false, ""
 	}
 	return "", true, pathArg
 }
@@ -360,10 +384,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 					if err != nil {
 						return err
 					}
-					if sorted := domain.SortThreadShells(shells); len(sorted) > 0 {
-						req.InitialThread = sorted[0].ID
+					if latest, ok := mostRecentlyUpdatedThread(shells); ok {
+						req.InitialThread = latest.ID
 						if req.InitialProject == "" {
-							req.InitialProject = sorted[0].ProjectID
+							req.InitialProject = latest.ProjectID
 						}
 					}
 				}
