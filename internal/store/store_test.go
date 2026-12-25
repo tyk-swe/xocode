@@ -2174,6 +2174,430 @@ func TestPruneOldToolPayloadsCancellationPreservesCommittedBatches(t *testing.T)
 	}
 }
 
+func TestPruneOldToolPayloadsLenientAfterStrictWatermarkMaxBytes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	oldTime := cutoff.Add(-48 * time.Hour)
+	pid := domain.NewProjectID()
+
+	t1 := domain.NewThreadID()
+	if err := s.Projections().Upsert(ctx, makePrunableProjection(pid, t1, oldTime, 1024, false), 1); err != nil {
+		t.Fatalf("upsert t1: %v", err)
+	}
+	ev1, err := domain.NewDomainEvent(
+		domain.EventTurnItemUpdated,
+		t1,
+		wrappedTurnItemPayload{Item: domain.TurnItem{
+			ID:       domain.NewTurnItemID(),
+			ThreadID: t1,
+			Type:     domain.TurnItemCommandExecution,
+			Output:   strings.Repeat("a", 1024),
+		}},
+		oldTime,
+	)
+	if err != nil {
+		t.Fatalf("new ev1: %v", err)
+	}
+	if _, err := s.Events().Append(ctx, nil, []domain.DomainEvent{ev1}); err != nil {
+		t.Fatalf("append ev1: %v", err)
+	}
+
+	resStrict1, err := s.PruneOldToolPayloads(ctx, cutoff, 512)
+	if err != nil {
+		t.Fatalf("pass 1 (512): %v", err)
+	}
+	if resStrict1.PrunedThreads != 1 || resStrict1.PrunedEvents != 1 {
+		t.Fatalf("pass 1 (512) = %+v, want 1 thread and 1 event", resStrict1)
+	}
+
+	t2 := domain.NewThreadID()
+	laterOld := oldTime.Add(10 * time.Second)
+	if err := s.Projections().Upsert(ctx, makePrunableProjection(pid, t2, laterOld, 1500, false), 1); err != nil {
+		t.Fatalf("upsert t2: %v", err)
+	}
+	ev2, err := domain.NewDomainEvent(
+		domain.EventTurnItemUpdated,
+		t2,
+		wrappedTurnItemPayload{Item: domain.TurnItem{
+			ID:       domain.NewTurnItemID(),
+			ThreadID: t2,
+			Type:     domain.TurnItemCommandExecution,
+			Output:   strings.Repeat("b", 1500),
+		}},
+		laterOld,
+	)
+	if err != nil {
+		t.Fatalf("new ev2: %v", err)
+	}
+	appended, err := s.Events().Append(ctx, nil, []domain.DomainEvent{ev2})
+	if err != nil {
+		t.Fatalf("append ev2: %v", err)
+	}
+	ev2Seq := appended[0].Sequence
+
+	resLenient, err := s.PruneOldToolPayloads(ctx, cutoff, 4096)
+	if err != nil {
+		t.Fatalf("pass 2 (4096): %v", err)
+	}
+	if resLenient != (ToolPayloadPruneResult{}) {
+		t.Fatalf("pass 2 (4096) = %+v, want zero pruned", resLenient)
+	}
+
+	resStrict2, err := s.PruneOldToolPayloads(ctx, cutoff, 512)
+	if err != nil {
+		t.Fatalf("pass 3 (512): %v", err)
+	}
+	if resStrict2.PrunedThreads != 1 || resStrict2.PrunedItems != 1 || resStrict2.PrunedEvents != 1 {
+		t.Fatalf("pass 3 (512) = %+v, want 1 thread / 1 item / 1 event", resStrict2)
+	}
+
+	gotT2, ok, err := s.Projections().Get(ctx, t2)
+	if err != nil || !ok || gotT2.TurnItems[0].Output != "[pruned tool output: 1500 bytes]" {
+		t.Fatalf("t2 projection output not pruned: ok=%v err=%v output=%q", ok, err, gotT2.TurnItems[0].Output)
+	}
+	var ev2Payload string
+	if err := s.DB().QueryRowContext(ctx, "SELECT payload_json FROM events WHERE sequence = ?", ev2Seq).Scan(&ev2Payload); err != nil {
+		t.Fatalf("query ev2 payload: %v", err)
+	}
+	if !strings.Contains(ev2Payload, "[pruned tool output: 1500 bytes]") {
+		t.Fatalf("ev2 payload not pruned: %s", ev2Payload)
+	}
+}
+
+func TestPruneOldToolPayloadsCancelledInitialPassThenStricterMaxBytes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	oldTime := cutoff.Add(-48 * time.Hour)
+	pid := domain.NewProjectID()
+
+	const totalThreads = pruneProjectionBatchSize + 2
+	for i := range totalThreads {
+		tid := domain.NewThreadID()
+		if err := s.Projections().Upsert(ctx, makePrunableProjection(pid, tid, oldTime.Add(time.Duration(i)*time.Second), 1500, false), 1); err != nil {
+			t.Fatalf("upsert thread %d: %v", i, err)
+		}
+	}
+
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reads := 0
+	_, err := s.pruneOldToolPayloads(cancelCtx, cutoff, 4096, func() {
+		reads++
+		if reads == 2 {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	var markedBeforeStrict int
+	if err := s.DB().QueryRowContext(
+		ctx,
+		"SELECT COUNT(*) FROM thread_projections WHERE tool_payloads_pruned_at IS NOT NULL",
+	).Scan(&markedBeforeStrict); err != nil {
+		t.Fatalf("count marked rows: %v", err)
+	}
+	if markedBeforeStrict != pruneProjectionBatchSize {
+		t.Fatalf("expected %d rows marked in batch 1, got %d", pruneProjectionBatchSize, markedBeforeStrict)
+	}
+
+	resStrict, err := s.PruneOldToolPayloads(ctx, cutoff, 512)
+	if err != nil {
+		t.Fatalf("stricter PruneOldToolPayloads: %v", err)
+	}
+	if resStrict.PrunedThreads != totalThreads || resStrict.PrunedItems != totalThreads {
+		t.Fatalf("stricter pass = %+v, want all %d threads and items pruned", resStrict, totalThreads)
+	}
+}
+
+func TestPruneOldToolPayloadsMixedExpiredAndDeferredItems(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	oldTime := cutoff.Add(-48 * time.Hour)
+	deferredTime := cutoff.Add(time.Hour)
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 tid,
+			ProjectID:          pid,
+			Title:              "mixed-items",
+			ProviderInstanceID: "mock",
+			CreatedAt:          oldTime,
+			UpdatedAt:          oldTime,
+		},
+		Runs: []domain.Run{{
+			ID:          domain.NewRunID(),
+			ThreadID:    tid,
+			Status:      domain.RunStatusCompleted,
+			RequestedAt: oldTime,
+		}},
+		TurnItems: []domain.TurnItem{
+			{
+				ID:        domain.NewTurnItemID(),
+				ThreadID:  tid,
+				Type:      domain.TurnItemCommandExecution,
+				Command:   "cat old.log",
+				Output:    strings.Repeat("a", 4096),
+				Status:    domain.TurnItemStatusCompleted,
+				UpdatedAt: oldTime,
+			},
+			{
+				ID:        domain.NewTurnItemID(),
+				ThreadID:  tid,
+				Type:      domain.TurnItemCommandExecution,
+				Command:   "cat recent.log",
+				Output:    strings.Repeat("b", 4096),
+				Status:    domain.TurnItemStatusCompleted,
+				UpdatedAt: deferredTime,
+			},
+		},
+		UpdatedAt: oldTime,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("upsert mixed thread: %v", err)
+	}
+
+	res1, err := s.PruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes)
+	if err != nil {
+		t.Fatalf("pass 1: %v", err)
+	}
+	if res1.PrunedThreads != 1 || res1.PrunedItems != 1 {
+		t.Fatalf("pass 1 = %+v, want 1 thread / 1 item", res1)
+	}
+
+	got1, ok, err := s.Projections().Get(ctx, tid)
+	if err != nil || !ok {
+		t.Fatalf("get after pass 1: ok=%v err=%v", ok, err)
+	}
+	if !strings.HasPrefix(got1.TurnItems[0].Output, "[pruned tool output:") {
+		t.Fatalf("expired item not pruned: %q", got1.TurnItems[0].Output)
+	}
+	if len(got1.TurnItems[1].Output) != 4096 {
+		t.Fatalf("deferred item should remain intact, got len=%d", len(got1.TurnItems[1].Output))
+	}
+	var prunedAt sql.NullString
+	if err := s.DB().QueryRowContext(ctx, "SELECT tool_payloads_pruned_at FROM thread_projections WHERE thread_id = ?", string(tid)).Scan(&prunedAt); err != nil {
+		t.Fatalf("query pruned marker after pass 1: %v", err)
+	}
+	if prunedAt.Valid {
+		t.Fatalf("expected tool_payloads_pruned_at to stay NULL while deferred item exists, got %q", prunedAt.String)
+	}
+
+	res2, err := s.PruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes)
+	if err != nil {
+		t.Fatalf("pass 2: %v", err)
+	}
+	if res2 != (ToolPayloadPruneResult{}) {
+		t.Fatalf("pass 2 before deferred item expires = %+v, want zero", res2)
+	}
+
+	laterCutoff := deferredTime.Add(time.Hour)
+	res3, err := s.PruneOldToolPayloads(ctx, laterCutoff, DefaultPruneToolPayloadMaxBytes)
+	if err != nil {
+		t.Fatalf("pass 3 after deferred item expires: %v", err)
+	}
+	if res3.PrunedThreads != 1 || res3.PrunedItems != 1 {
+		t.Fatalf("pass 3 = %+v, want 1 thread / 1 item", res3)
+	}
+
+	got3, ok, err := s.Projections().Get(ctx, tid)
+	if err != nil || !ok {
+		t.Fatalf("get after pass 3: ok=%v err=%v", ok, err)
+	}
+	if !strings.HasPrefix(got3.TurnItems[1].Output, "[pruned tool output:") {
+		t.Fatalf("formerly deferred item not pruned: %q", got3.TurnItems[1].Output)
+	}
+	if err := s.DB().QueryRowContext(ctx, "SELECT tool_payloads_pruned_at FROM thread_projections WHERE thread_id = ?", string(tid)).Scan(&prunedAt); err != nil {
+		t.Fatalf("query pruned marker after pass 3: %v", err)
+	}
+	if !prunedAt.Valid || prunedAt.String == "" {
+		t.Fatalf("expected tool_payloads_pruned_at to be stamped once no deferred items remain")
+	}
+
+	res4, err := s.PruneOldToolPayloads(ctx, laterCutoff, DefaultPruneToolPayloadMaxBytes)
+	if err != nil {
+		t.Fatalf("pass 4: %v", err)
+	}
+	if res4 != (ToolPayloadPruneResult{}) {
+		t.Fatalf("pass 4 expected zero work, got %+v", res4)
+	}
+}
+
+func TestToolPayloadPruningMigrationUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "pre_prune_migration.db")
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	cutoff := now.Add(-7 * 24 * time.Hour)
+	oldTime := cutoff.Add(-48 * time.Hour)
+	foundTarget := false
+	for _, m := range migrations {
+		if m.name == "tool_payload_pruning_indexes_and_watermarks" {
+			foundTarget = true
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin tx for migration %d (%s): %v", m.version, m.name, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
+		}
+	}
+	if !foundTarget {
+		_ = rawDB.Close()
+		t.Fatalf("migration tool_payload_pruning_indexes_and_watermarks not found")
+	}
+
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	proj := makePrunableProjection(pid, tid, oldTime, 4096, false)
+	shellBytes, err := json.Marshal(domain.BuildThreadShell(proj))
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("marshal shell: %v", err)
+	}
+	projBytes, err := json.Marshal(proj)
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("marshal proj: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at
+) VALUES (?, ?, ?, NULL, NULL, 0, 'idle', NULL, 1, ?, ?, ?, ?, NULL, NULL)`,
+		string(tid), string(pid), string(tid), string(shellBytes), string(projBytes), formatTime(oldTime), formatTime(oldTime),
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert pre-migration projection: %v", err)
+	}
+
+	evPayload, err := json.Marshal(wrappedTurnItemPayload{
+		Item: domain.TurnItem{
+			ID:       domain.NewTurnItemID(),
+			ThreadID: tid,
+			Type:     domain.TurnItemCommandExecution,
+			Output:   strings.Repeat("z", 4096),
+		},
+	})
+	if err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("marshal event payload: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO events (event_id, thread_id, event_type, occurred_at, payload_json)
+VALUES (?, ?, ?, ?, ?)`,
+		string(domain.NewEventID()), string(tid), string(domain.EventTurnItemUpdated), formatTime(oldTime), string(evPayload),
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert pre-migration event: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open upgraded db: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	var prunedAt sql.NullString
+	if err := s.DB().QueryRowContext(ctx, "SELECT tool_payloads_pruned_at FROM thread_projections WHERE thread_id = ?", string(tid)).Scan(&prunedAt); err != nil {
+		t.Fatalf("query migrated column: %v", err)
+	}
+	if prunedAt.Valid {
+		t.Fatalf("expected upgraded row to start with NULL tool_payloads_pruned_at, got %q", prunedAt.String)
+	}
+
+	res1, err := s.PruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes)
+	if err != nil {
+		t.Fatalf("PruneOldToolPayloads after upgrade: %v", err)
+	}
+	if res1.PrunedThreads != 1 || res1.PrunedItems != 1 || res1.PrunedEvents != 1 {
+		t.Fatalf("upgrade prune result = %+v, want 1 thread / 1 item / 1 event", res1)
+	}
+
+	res2, err := s.PruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes)
+	if err != nil {
+		t.Fatalf("PruneOldToolPayloads second pass: %v", err)
+	}
+	if res2 != (ToolPayloadPruneResult{}) {
+		t.Fatalf("second pass after upgrade = %+v, want zero", res2)
+	}
+
+	if err := s.Projections().Upsert(ctx, makePrunableProjection(pid, tid, now, 64, false), 2); err != nil {
+		t.Fatalf("Upsert after upgrade: %v", err)
+	}
+	if err := s.DB().QueryRowContext(ctx, "SELECT tool_payloads_pruned_at FROM thread_projections WHERE thread_id = ?", string(tid)).Scan(&prunedAt); err != nil {
+		t.Fatalf("query pruned marker after Upsert: %v", err)
+	}
+	if prunedAt.Valid {
+		t.Fatalf("expected Upsert to clear tool_payloads_pruned_at, got %q", prunedAt.String)
+	}
+}
+
 func TestPruneOldToolPayloadsConcurrentReadsAndWritesInterleave(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -2185,9 +2609,9 @@ func TestPruneOldToolPayloadsConcurrentReadsAndWritesInterleave(t *testing.T) {
 	pid := domain.NewProjectID()
 
 	const (
-		threadCount = 500
-		eventCount  = 4000
-		payloadSize = 8192
+		threadCount = pruneProjectionBatchSize*3 + 2
+		eventCount  = pruneEventBatchSize*3 + 2
+		payloadSize = 3072
 	)
 
 	var firstThreadID domain.ThreadID
@@ -2224,91 +2648,93 @@ func TestPruneOldToolPayloadsConcurrentReadsAndWritesInterleave(t *testing.T) {
 		_, err := tx.Events().Append(ctx, nil, batch)
 		return err
 	}); err != nil {
-		t.Fatalf("seed benchmark data: %v", err)
+		t.Fatalf("seed data: %v", err)
 	}
 
 	fgThread := domain.NewThreadID()
 	if err := s.Projections().Upsert(ctx, makePrunableProjection(pid, fgThread, now, 64, false), 1); err != nil {
 		t.Fatalf("seed fg thread: %v", err)
 	}
-	if err := s.TruncateWAL(ctx); err != nil {
-		t.Fatalf("truncate seeded wal: %v", err)
-	}
 
-	done := make(chan struct{})
-	type fgStats struct {
-		ops     int
-		maxWait time.Duration
-		err     error
+	type fgReply struct {
+		prunedSoFar int
+		err         error
 	}
-	fgCh := make(chan fgStats, 1)
+	fgReq := make(chan int)
+	fgResp := make(chan fgReply)
 	go func() {
-		var stats fgStats
-		for {
-			select {
-			case <-done:
-				fgCh <- stats
-				return
-			default:
+		for batchNum := range fgReq {
+			fgCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if _, ok, err := s.Projections().Get(fgCtx, fgThread); err != nil || !ok {
+				cancel()
+				fgResp <- fgReply{err: fmt.Errorf("batch %d fg get: ok=%v err=%v", batchNum, ok, err)}
+				continue
 			}
-			start := time.Now()
-			if _, ok, err := s.Projections().Get(ctx, fgThread); err != nil || !ok {
-				stats.err = fmt.Errorf("fg get: ok=%v err=%v", ok, err)
-				fgCh <- stats
-				return
+			var prunedSoFar int
+			if err := s.DB().QueryRowContext(
+				fgCtx,
+				"SELECT COUNT(*) FROM thread_projections WHERE tool_payloads_pruned_at IS NOT NULL",
+			).Scan(&prunedSoFar); err != nil {
+				cancel()
+				fgResp <- fgReply{err: fmt.Errorf("batch %d count pruned: %w", batchNum, err)}
+				continue
 			}
-			if wait := time.Since(start); wait > stats.maxWait {
-				stats.maxWait = wait
-			}
-			ev, err := domain.NewDomainEvent(domain.EventMessageUpdated, fgThread, map[string]int{"i": stats.ops}, time.Now().UTC())
+			ev, err := domain.NewDomainEvent(domain.EventMessageUpdated, fgThread, map[string]int{"batch": batchNum}, now.Add(time.Duration(batchNum)*time.Millisecond))
 			if err != nil {
-				stats.err = err
-				fgCh <- stats
-				return
+				cancel()
+				fgResp <- fgReply{err: err}
+				continue
 			}
-			start = time.Now()
-			if _, err := s.Events().Append(ctx, nil, []domain.DomainEvent{ev}); err != nil {
-				stats.err = fmt.Errorf("fg append: %w", err)
-				fgCh <- stats
-				return
+			if _, err := s.Events().Append(fgCtx, nil, []domain.DomainEvent{ev}); err != nil {
+				cancel()
+				fgResp <- fgReply{err: fmt.Errorf("batch %d fg append: %w", batchNum, err)}
+				continue
 			}
-			if wait := time.Since(start); wait > stats.maxWait {
-				stats.maxWait = wait
-			}
-			stats.ops++
-			time.Sleep(time.Millisecond)
+			cancel()
+			fgResp <- fgReply{prunedSoFar: prunedSoFar}
 		}
 	}()
 
-	pass1Start := time.Now()
-	res1, err := s.PruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes)
-	pass1Dur := time.Since(pass1Start)
-	close(done)
-	stats := <-fgCh
+	var observedCounts []int
+	var fgErr error
+	batchReads := 0
+	res1, err := s.pruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes, func() {
+		batchReads++
+		fgReq <- batchReads
+		reply := <-fgResp
+		if reply.err != nil && fgErr == nil {
+			fgErr = reply.err
+		}
+		observedCounts = append(observedCounts, reply.prunedSoFar)
+	})
+	close(fgReq)
 	if err != nil {
-		t.Fatalf("PruneOldToolPayloads pass 1: %v", err)
+		t.Fatalf("pruneOldToolPayloads pass 1: %v", err)
 	}
-	if stats.err != nil {
-		t.Fatalf("foreground op error: %v", stats.err)
+	if fgErr != nil {
+		t.Fatalf("foreground interleaved op error: %v", fgErr)
 	}
 	if res1.PrunedThreads != threadCount || res1.PrunedItems != threadCount || res1.PrunedEvents != eventCount {
 		t.Fatalf("pass 1 totals = %+v, want threads=%d items=%d events=%d", res1, threadCount, threadCount, eventCount)
 	}
-	if stats.ops < 5 {
-		t.Fatalf("expected foreground ops to interleave during pass 1, got %d ops in %v", stats.ops, pass1Dur)
-	}
-	if stats.maxWait >= 500*time.Millisecond {
-		t.Fatalf("foreground max stall = %v (ops=%d, pass1=%v), want well below 2.019s baseline", stats.maxWait, stats.ops, pass1Dur)
+	wantObserved := []int{0, pruneProjectionBatchSize, pruneProjectionBatchSize * 2, pruneProjectionBatchSize * 3}
+	if !reflect.DeepEqual(observedCounts, wantObserved) {
+		t.Fatalf("interleaved committed batch counts = %v, want %v", observedCounts, wantObserved)
 	}
 
-	pass2Start := time.Now()
+	fgEvents, err := s.Events().Read(ctx, EventQuery{ThreadID: fgThread})
+	if err != nil {
+		t.Fatalf("list fg events: %v", err)
+	}
+	if len(fgEvents) != len(wantObserved) {
+		t.Fatalf("expected %d interleaved foreground events, got %d", len(wantObserved), len(fgEvents))
+	}
+
 	res2, err := s.PruneOldToolPayloads(ctx, cutoff, DefaultPruneToolPayloadMaxBytes)
-	pass2Dur := time.Since(pass2Start)
 	if err != nil {
 		t.Fatalf("PruneOldToolPayloads pass 2: %v", err)
 	}
 	if res2 != (ToolPayloadPruneResult{}) {
 		t.Fatalf("pass 2 expected zero work, got %+v", res2)
 	}
-	t.Logf("pass1=%v fg_ops=%d fg_max_stall=%v pass2=%v", pass1Dur, stats.ops, stats.maxWait, pass2Dur)
 }

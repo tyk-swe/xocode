@@ -44,6 +44,7 @@ type pruneProjectionUpdate struct {
 	updatedAt    string
 	body         string
 	hasBody      bool
+	markPruned   bool
 	prunedItems  int
 	bytesSaved   int64
 }
@@ -107,7 +108,12 @@ func (s *Store) preparePruneState(ctx context.Context, maxBytes int) (pruneState
 		WHERE id = 1`,
 	).Scan(&state.eventOccurredAt, &state.eventSequence, &state.maxBytes)
 	if errors.Is(err, sql.ErrNoRows) {
-		return pruneState{}, nil
+		if err := s.WithTx(ctx, func(tx *Tx) error {
+			return upsertPruneState(ctx, tx.tx, "", 0, maxBytes)
+		}); err != nil {
+			return pruneState{}, err
+		}
+		return pruneState{maxBytes: maxBytes}, nil
 	}
 	if err != nil {
 		return pruneState{}, fmt.Errorf("prune tool payloads load state: %w", err)
@@ -127,6 +133,18 @@ func (s *Store) preparePruneState(ctx context.Context, maxBytes int) (pruneState
 			return pruneState{}, err
 		}
 		return pruneState{maxBytes: maxBytes}, nil
+	}
+	if maxBytes > state.maxBytes {
+		if err := s.WithTx(ctx, func(tx *Tx) error {
+			return upsertPruneState(ctx, tx.tx, state.eventOccurredAt, state.eventSequence, maxBytes)
+		}); err != nil {
+			return pruneState{}, err
+		}
+		return pruneState{
+			eventOccurredAt: state.eventOccurredAt,
+			eventSequence:   state.eventSequence,
+			maxBytes:        maxBytes,
+		}, nil
 	}
 	return state, nil
 }
@@ -245,6 +263,7 @@ func buildProjectionPruneUpdates(
 			continue
 		}
 		trimmedItems, saved := trimProjectionToolPayloads(&proj, cutoff, maxBytes)
+		deferred := hasDeferredToolItem(proj, cutoff, maxBytes)
 		if trimmedItems > 0 {
 			updatedBytes, err := json.Marshal(proj)
 			if err != nil {
@@ -256,18 +275,20 @@ func buildProjectionPruneUpdates(
 				updatedAt:    c.updatedAt,
 				body:         string(updatedBytes),
 				hasBody:      true,
+				markPruned:   !deferred,
 				prunedItems:  trimmedItems,
 				bytesSaved:   saved,
 			})
 			continue
 		}
-		if hasDeferredToolItem(proj, cutoff, maxBytes) {
+		if deferred {
 			continue
 		}
 		updates = append(updates, pruneProjectionUpdate{
 			threadID:     c.threadID,
 			lastSequence: c.lastSequence,
 			updatedAt:    c.updatedAt,
+			markPruned:   true,
 		})
 	}
 	return updates, nil
@@ -302,13 +323,14 @@ func (s *Store) applyProjectionPruneUpdates(
 		prunedThreads, prunedItems, bytesSaved = 0, 0, 0
 		for _, u := range updates {
 			if u.hasBody {
+				prunedAt := sql.NullString{String: cutoffStr, Valid: u.markPruned}
 				updated, err := execAffectedOne(
 					ctx, tx.tx,
 					fmt.Sprintf("prune tool payloads update projection %s", u.threadID),
 					`UPDATE thread_projections
 					SET projection_json = ?, tool_payloads_pruned_at = ?
 					WHERE thread_id = ? AND last_sequence = ? AND updated_at = ?`,
-					u.body, cutoffStr, u.threadID, u.lastSequence, u.updatedAt,
+					u.body, prunedAt, u.threadID, u.lastSequence, u.updatedAt,
 				)
 				if err != nil {
 					return err
@@ -352,10 +374,7 @@ func (s *Store) pruneEventBatches(
 	cursorSequence := state.eventSequence
 	persistedOccurredAt := state.eventOccurredAt
 	persistedSequence := state.eventSequence
-	recordedMaxBytes := state.maxBytes
-	if recordedMaxBytes <= 0 || maxBytes < recordedMaxBytes {
-		recordedMaxBytes = maxBytes
-	}
+	recordedMaxBytes := max(state.maxBytes, maxBytes)
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -391,7 +410,7 @@ func (s *Store) pruneEventBatches(
 		}
 	}
 
-	if cursorOccurredAt != persistedOccurredAt || cursorSequence != persistedSequence || state.maxBytes == 0 {
+	if cursorOccurredAt != persistedOccurredAt || cursorSequence != persistedSequence || recordedMaxBytes != state.maxBytes || state.maxBytes == 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
