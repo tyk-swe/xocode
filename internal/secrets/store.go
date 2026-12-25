@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,12 +26,15 @@ const tempFileTTL = 24 * time.Hour
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 type Store struct {
-	secretsDir  string
-	tempDir     string
-	onePassword OnePassword
-	mu          sync.Mutex
-	stopCh      chan struct{}
-	doneCh      chan struct{}
+	secretsDir   string
+	tempDir      string
+	onePassword  OnePassword
+	httpClient   *http.Client
+	mu           sync.Mutex
+	oauthFileMu  sync.Mutex
+	oauthRefresh map[domain.SecretRef]*sync.Mutex
+	stopCh       chan struct{}
+	doneCh       chan struct{}
 }
 
 func New(homeDir string, onePassword OnePassword) (*Store, error) {
@@ -338,6 +342,17 @@ func ResolveAgentTools(
 		if headerErr != nil {
 			resolutionErrors = append(resolutionErrors, *headerErr)
 			continue
+		}
+		if srv.Transport.Type == "http" && srv.Transport.OAuth != nil && !hasAuthorizationHeader(headers) {
+			authHeader, oauthErr := resolveMCPOAuthHeader(ctx, name, srv.Transport, store)
+			if oauthErr != nil {
+				resolutionErrors = append(resolutionErrors, *oauthErr)
+				continue
+			}
+			if headers == nil {
+				headers = make(map[string]string, 1)
+			}
+			headers["Authorization"] = authHeader
 		}
 		resolved = append(resolved, domain.ResolvedMCPServer{
 			Name:    name,

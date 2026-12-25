@@ -65,6 +65,18 @@ type fakeBackend struct {
 	usageLimits         []domain.RateLimitSnapshot
 	usageReports        map[usage.Window]usage.Report
 	usageErr            error
+	mcpListResult       domain.MCPServerListResult
+	mcpListErr          error
+	mcpToggleFn         func(domain.MCPServerToggleInput) (domain.MCPServerView, error)
+	mcpTestFn           func(domain.MCPServerTestInput) (domain.MCPHealthStatus, error)
+	mcpOAuthStartFn     func(domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error)
+	mcpOAuthCompleteFn  func(domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error)
+	mcpOAuthLogoutFn    func(domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error)
+	mcpToggles          []domain.MCPServerToggleInput
+	mcpTests            []domain.MCPServerTestInput
+	mcpOAuthStarts      []domain.MCPOAuthStartInput
+	mcpOAuthCompletes   []domain.MCPOAuthCompleteInput
+	mcpOAuthLogouts     []domain.MCPOAuthLogoutInput
 
 	sentMessages        []SendMessageInput
 	interruptedRuns     []domain.RunID
@@ -1122,6 +1134,108 @@ func (f *fakeBackend) UsageReport(_ context.Context, query usage.Query) (usage.R
 		return r, nil
 	}
 	return usage.Report{Window: query.Window}, nil
+}
+
+func (f *fakeBackend) ListMCPServers(_ context.Context, _ domain.MCPServerTarget) (domain.MCPServerListResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpListErr != nil {
+		return domain.MCPServerListResult{}, f.mcpListErr
+	}
+	return f.mcpListResult, nil
+}
+
+func (f *fakeBackend) GetMCPServer(_ context.Context, in domain.MCPServerGetInput) (domain.MCPServerView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, srv := range f.mcpListResult.Servers {
+		if srv.Name == in.Name {
+			return srv, nil
+		}
+	}
+	return domain.MCPServerView{}, fmt.Errorf("MCP server %q not found", in.Name)
+}
+
+func (f *fakeBackend) ToggleMCPServer(_ context.Context, in domain.MCPServerToggleInput) (domain.MCPServerView, error) {
+	f.mu.Lock()
+	f.mcpToggles = append(f.mcpToggles, in)
+	fn := f.mcpToggleFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.mcpListResult.Servers {
+		if f.mcpListResult.Servers[i].Name == in.Name {
+			f.mcpListResult.Servers[i].Enabled = in.Enabled
+			return f.mcpListResult.Servers[i], nil
+		}
+	}
+	return domain.MCPServerView{Name: in.Name, Enabled: in.Enabled}, nil
+}
+
+func (f *fakeBackend) TestMCPServer(_ context.Context, in domain.MCPServerTestInput) (domain.MCPHealthStatus, error) {
+	f.mu.Lock()
+	f.mcpTests = append(f.mcpTests, in)
+	fn := f.mcpTestFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return domain.MCPHealthStatus{OK: true, CheckedAt: time.Now().UTC(), LatencyMs: 12, ToolCount: 2}, nil
+}
+
+func (f *fakeBackend) StartMCPOAuth(_ context.Context, in domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error) {
+	f.mu.Lock()
+	f.mcpOAuthStarts = append(f.mcpOAuthStarts, in)
+	fn := f.mcpOAuthStartFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return domain.MCPOAuthStartResult{
+		FlowID:           "flow-1",
+		ServerName:       in.Name,
+		AuthorizationURL: "https://auth.example.test/authorize?state=abc",
+		CallbackURL:      "http://127.0.0.1:43210/callback",
+		State:            "abc",
+		Instructions:     "Open URL or paste code.",
+		ExpiresAt:        time.Now().UTC().Add(10 * time.Minute),
+	}, nil
+}
+
+func (f *fakeBackend) CompleteMCPOAuth(_ context.Context, in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error) {
+	f.mu.Lock()
+	f.mcpOAuthCompletes = append(f.mcpOAuthCompletes, in)
+	fn := f.mcpOAuthCompleteFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return domain.MCPOAuthStatus{Configured: true, Authenticated: true}, nil
+}
+
+func (f *fakeBackend) LogoutMCPOAuth(_ context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {
+	f.mu.Lock()
+	f.mcpOAuthLogouts = append(f.mcpOAuthLogouts, in)
+	fn := f.mcpOAuthLogoutFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return domain.MCPOAuthStatus{Configured: true, Authenticated: false}, nil
+}
+
+func (f *fakeBackend) GetMCPOAuthStatus(_ context.Context, in domain.MCPOAuthStatusInput) (domain.MCPOAuthStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, srv := range f.mcpListResult.Servers {
+		if srv.Name == in.Name {
+			return srv.OAuth, nil
+		}
+	}
+	return domain.MCPOAuthStatus{}, nil
 }
 
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {

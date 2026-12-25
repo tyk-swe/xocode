@@ -326,6 +326,17 @@ const CreateExternalMCPToken Method[CreateExternalMCPTokenInput, domain.External
 const ListExternalMCPTokens Method[bool, []domain.ExternalMCPToken] = "ListExternalMCPTokens"
 const RevokeExternalMCPToken Method[domain.ExternalMCPTokenID, bool] = "RevokeExternalMCPToken"
 
+const ListMCPServers Method[domain.MCPServerTarget, domain.MCPServerListResult] = "ListMCPServers"
+const GetMCPServer Method[domain.MCPServerGetInput, domain.MCPServerView] = "GetMCPServer"
+const UpsertMCPServer Method[domain.MCPServerUpsertInput, domain.MCPServerView] = "UpsertMCPServer"
+const ToggleMCPServer Method[domain.MCPServerToggleInput, domain.MCPServerView] = "ToggleMCPServer"
+const RemoveMCPServer Method[domain.MCPServerRemoveInput, bool] = "RemoveMCPServer"
+const TestMCPServer Method[domain.MCPServerTestInput, domain.MCPHealthStatus] = "TestMCPServer"
+const StartMCPOAuth Method[domain.MCPOAuthStartInput, domain.MCPOAuthStartResult] = "StartMCPOAuth"
+const CompleteMCPOAuth Method[domain.MCPOAuthCompleteInput, domain.MCPOAuthStatus] = "CompleteMCPOAuth"
+const LogoutMCPOAuth Method[domain.MCPOAuthLogoutInput, domain.MCPOAuthStatus] = "LogoutMCPOAuth"
+const GetMCPOAuthStatus Method[domain.MCPOAuthStatusInput, domain.MCPOAuthStatus] = "GetMCPOAuthStatus"
+
 const PeerInfo Method[Empty, app.PeerInfo] = "PeerInfo"
 
 const CreatePairingToken Method[app.CreatePairingTokenInput, app.CreatedPairingToken] = "CreatePairingToken"

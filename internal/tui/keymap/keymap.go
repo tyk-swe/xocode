@@ -82,6 +82,7 @@ const (
 	ThemeSet              ID = "theme.set"
 	StatusOpen            ID = "status.open"
 	RulesOpen             ID = "rules.open"
+	MCPOpen               ID = "mcp.open"
 	UsageOpen             ID = "usage.open"
 	ErrorsOpen            ID = "errors.open"
 	SubagentsOpen         ID = "subagents.open"
@@ -234,6 +235,7 @@ var commands = []Command{
 	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]"},
 	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
 	{ID: RulesOpen, Category: CategoryView, Title: "Inspect active instruction rules", Slash: "rules", Aliases: []string{"memory"}},
+	{ID: MCPOpen, Category: CategoryView, Title: "Manage MCP servers", Slash: "mcp"},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
 	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},

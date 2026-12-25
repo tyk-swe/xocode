@@ -25,7 +25,10 @@ type statusSection struct {
 
 func (m Model) openStatus() (Model, tea.Cmd) {
 	m = m.openText("Status", dialog.Large, statusBody)
-	cmds := []tea.Cmd{m.loadUsageCmd()}
+	var cmds []tea.Cmd
+	if m.backend != nil {
+		cmds = append(cmds, m.loadUsageCmd(), m.loadMCPServersCmd())
+	}
 	if dir := m.activeWorkspaceDir(); dir != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(dir))
 	}
@@ -34,7 +37,7 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 
 func statusBody(m Model, width int) []string {
 	return renderStatusSections(m, width, []statusSection{
-		m.connectionStatusSection(), m.threadStatus(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
+		m.connectionStatusSection(), m.threadStatus(), m.mcpStatusSection(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
 	})
 }
 
