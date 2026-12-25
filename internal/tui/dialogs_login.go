@@ -1,0 +1,344 @@
+package tui
+
+import (
+	"cmp"
+	"fmt"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
+)
+
+type loginState struct {
+	loading        bool
+	authenticating bool
+	instanceID     domain.ProviderInstanceID
+	plan           provider.LoginPlan
+	err            string
+}
+
+func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
+	if target := strings.TrimSpace(rawArg); target != "" {
+		return m.startProviderLogin(domain.ProviderInstanceID(target))
+	}
+	m.login.err = ""
+	return m.openList("Sign in to provider", dialog.Medium, listSource{
+		login: true,
+		items: Model.loginProviderItems,
+		note:  Model.loginNote,
+	},
+		keyAction("ctrl+l", "logout", false, func(m Model, key string) (Model, tea.Cmd) {
+			if key == "" {
+				return m, nil
+			}
+			return m, tea.Batch(
+				m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
+				m.logoutProviderCmd(domain.ProviderInstanceID(key)),
+			)
+		}),
+		modelAction("ctrl+g", "connect", func(m Model) (Model, tea.Cmd) {
+			return m.popDialog().openConnect()
+		}),
+	)
+}
+
+func (m Model) loginNote() string {
+	switch {
+	case m.login.loading:
+		return fmt.Sprintf("Preparing sign-in for %s…", m.login.instanceID)
+	case m.login.authenticating:
+		return fmt.Sprintf("Authenticating %s…", m.login.instanceID)
+	case m.login.err != "":
+		return m.login.err
+	default:
+		return "Select a provider account to sign in"
+	}
+}
+
+func (m Model) loginProviderItems() []dialog.Item[intent] {
+	if len(m.providers) == 0 {
+		return []dialog.Item[intent]{{
+			Title:       "No configured providers",
+			Description: "Use /connect to install an ACP agent or configure a provider in config.toml",
+			Disabled:    true,
+		}}
+	}
+	busy := m.login.loading || m.login.authenticating
+	items := make([]dialog.Item[intent], 0, len(m.providers))
+	for _, p := range m.providers {
+		inst := p
+		title := providerName(inst)
+		if string(inst.InstanceID) != "" && !strings.EqualFold(title, string(inst.InstanceID)) {
+			title = fmt.Sprintf("%s (%s)", title, inst.InstanceID)
+		}
+		var desc string
+		var hint string
+		marker := ""
+		markerColor := m.palette.Muted
+		switch {
+		case inst.Available:
+			hint = string(inst.Driver) + " · signed in"
+			marker = "✓"
+			markerColor = m.palette.Success
+		case inst.AuthRequired || len(inst.AuthMethods) > 0:
+			hint = string(inst.Driver) + " · sign in required"
+			desc = inst.Error
+			marker = "!"
+			markerColor = m.palette.Warning
+		case inst.Installed:
+			hint = string(inst.Driver) + " · sign in"
+			desc = inst.Error
+		default:
+			hint = string(inst.Driver) + " · unavailable"
+			desc = inst.Error
+		}
+		items = append(items, dialog.Item[intent]{
+			Key:         string(inst.InstanceID),
+			Title:       title,
+			Description: desc,
+			Keywords:    strings.Join([]string{string(inst.InstanceID), inst.DisplayName, string(inst.Driver)}, " "),
+			Hint:        hint,
+			Marker:      marker,
+			MarkerColor: markerColor,
+			Disabled:    busy,
+			KeepOpen:    true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.startProviderLogin(inst.InstanceID)
+			},
+		})
+	}
+	return items
+}
+
+func (m Model) startProviderLogin(instanceID domain.ProviderInstanceID) (Model, tea.Cmd) {
+	if instanceID == "" {
+		return m, m.setToast(toastError, "Provider ID is required")
+	}
+	m.login.loading = true
+	m.login.authenticating = false
+	m.login.instanceID = instanceID
+	m.login.err = ""
+	return m, tea.Batch(
+		m.setToast(toastInfo, fmt.Sprintf("Preparing sign-in for %s…", instanceID)),
+		m.prepareProviderLoginCmd(instanceID),
+	)
+}
+
+func (m Model) applyProviderLoginPlan(msg providerLoginPlanMsg) (Model, tea.Cmd) {
+	m.login.loading = false
+	if msg.err != nil {
+		m.login.err = msg.err.Error()
+		return m, m.setToast(toastError, fmt.Sprintf("Sign in failed (%s): %s", msg.instanceID, msg.err.Error()))
+	}
+	m.login.instanceID = msg.instanceID
+	m.login.plan = msg.plan
+	m.login.err = ""
+
+	switch msg.plan.Mode {
+	case "cli":
+		return m.runProviderLoginExec(msg.instanceID, msg.plan.Command, msg.plan.Args, msg.plan.Env, msg.plan.Dir)
+	case "acp":
+		if len(msg.plan.AuthMethods) > 1 {
+			return m.openAuthMethodPicker(msg.instanceID, msg.plan)
+		}
+		if len(msg.plan.AuthMethods) == 1 {
+			return m.selectAuthMethod(msg.instanceID, msg.plan.AuthMethods[0])
+		}
+		m.login.authenticating = true
+		return m, tea.Batch(
+			m.setToast(toastInfo, fmt.Sprintf("Authenticating %s…", msg.instanceID)),
+			m.authenticateProviderCmd(msg.instanceID, "", false),
+		)
+	default:
+		return m, m.setToast(toastError, fmt.Sprintf("Unsupported sign-in mode %q for %s", msg.plan.Mode, msg.instanceID))
+	}
+}
+
+func (m Model) openAuthMethodPicker(instanceID domain.ProviderInstanceID, plan provider.LoginPlan) (Model, tea.Cmd) {
+	m.login.instanceID = instanceID
+	m.login.plan = plan
+	if m.topDialogIsLogin() {
+		m = m.popDialog()
+	}
+	title := fmt.Sprintf("Sign in to %s", instanceID)
+	return m.openList(title, dialog.Medium, listSource{
+		login: true,
+		items: func(m Model) []dialog.Item[intent] {
+			items := make([]dialog.Item[intent], 0, len(m.login.plan.AuthMethods))
+			for _, method := range m.login.plan.AuthMethods {
+				chosen := method
+				label := cmp.Or(strings.TrimSpace(chosen.Name), chosen.ID)
+				hint := chosen.Type
+				if hint == "" {
+					hint = chosen.ID
+				}
+				items = append(items, dialog.Item[intent]{
+					Key:         chosen.ID,
+					Title:       label,
+					Description: chosen.Description,
+					Hint:        hint,
+					Disabled:    m.login.authenticating,
+					KeepOpen:    true,
+					Intent: func(m Model) (Model, tea.Cmd) {
+						return m.selectAuthMethod(m.login.instanceID, chosen)
+					},
+				})
+			}
+			return items
+		},
+		note: func(m Model) string {
+			if m.login.authenticating {
+				return fmt.Sprintf("Authenticating %s…", m.login.instanceID)
+			}
+			return "Choose an authentication method"
+		},
+	})
+}
+
+func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method provider.AuthMethodInfo) (Model, tea.Cmd) {
+	if strings.TrimSpace(method.Command) != "" {
+		return m.runProviderLoginExec(instanceID, method.Command, method.Args, m.login.plan.Env, m.login.plan.Dir)
+	}
+	m.login.authenticating = true
+	m.login.err = ""
+	return m, tea.Batch(
+		m.setToast(toastInfo, fmt.Sprintf("Authenticating %s via %s…", instanceID, cmp.Or(method.Name, method.ID))),
+		m.authenticateProviderCmd(instanceID, method.ID, true),
+	)
+}
+
+func (m Model) runProviderLoginExec(instanceID domain.ProviderInstanceID, command string, args []string, extraEnv []string, dir string) (Model, tea.Cmd) {
+	if m.topDialogIsLogin() {
+		m = m.popDialog()
+	}
+	cmd := exec.Command(command, args...)
+	if strings.TrimSpace(dir) != "" {
+		cmd.Dir = dir
+	}
+	if len(extraEnv) > 0 {
+		cmd.Env = mergeProcessEnv(os.Environ(), extraEnv)
+	}
+	return m, m.execRunner()(cmd, func(err error) tea.Msg {
+		return providerLoginExecFinishedMsg{instanceID: instanceID, err: err}
+	})
+}
+
+func mergeProcessEnv(base []string, extra []string) []string {
+	merged := slices.Clone(base)
+	for _, entry := range extra {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "" {
+			continue
+		}
+		prefix := k + "="
+		replaced := false
+		for i, existing := range merged {
+			if strings.HasPrefix(existing, prefix) {
+				merged[i] = entry
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			merged = append(merged, entry)
+		}
+	}
+	return merged
+}
+
+func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) (Model, tea.Cmd) {
+	m.login.loading = false
+	m.login.authenticating = false
+	if msg.err != nil {
+		m.login.err = msg.err.Error()
+		return m, tea.Batch(
+			m.loadProvidersCmd(),
+			m.setToast(toastError, fmt.Sprintf("Sign in exited with error (%s): %s", msg.instanceID, msg.err.Error())),
+		)
+	}
+	m.discoveringModels = true
+	return m, tea.Batch(
+		m.loadProvidersCmd(),
+		m.discoverModelsCmd(),
+		m.setToast(toastSuccess, fmt.Sprintf("Finished sign-in for %s", msg.instanceID)),
+	)
+}
+
+func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, tea.Cmd) {
+	m.login.loading = false
+	m.login.authenticating = false
+	if msg.err != nil {
+		m.login.err = msg.err.Error()
+		return m, m.setToast(toastError, fmt.Sprintf("Authentication failed (%s): %s", msg.instanceID, msg.err.Error()))
+	}
+	if m.topDialogIsLogin() {
+		m = m.popDialog()
+	}
+	if msg.probe.InstanceID != "" {
+		m.upsertProvider(msg.probe)
+		if (m.draftMode || m.activeThreadID == "") && msg.probe.Available {
+			if active := m.activeProvider(); active == nil || !active.Available {
+				m.draft.ProviderID = msg.probe.InstanceID
+				m.draft.Model = msg.probe.DefaultModel
+				m.draft.Options = nil
+			}
+		}
+	}
+	m.discoveringModels = true
+	m.recalculateLayout()
+
+	level := toastSuccess
+	notice := fmt.Sprintf("Signed in to %s", cmp.Or(providerName(msg.probe), string(msg.instanceID)))
+	if msg.result.URL != "" {
+		level = toastInfo
+		if msg.result.UserCode != "" {
+			notice = fmt.Sprintf("Open %s and enter code %s", msg.result.URL, msg.result.UserCode)
+		} else {
+			notice = fmt.Sprintf("Open %s to finish sign-in", msg.result.URL)
+		}
+	} else if msg.result.Message != "" {
+		notice = msg.result.Message
+	} else if msg.probe.InstanceID != "" && !msg.probe.Available {
+		level = toastInfo
+		notice = fmt.Sprintf("Updated %s · %s", cmp.Or(providerName(msg.probe), string(msg.instanceID)), cmp.Or(msg.probe.Error, "check /doctor"))
+	}
+	toastCmd := m.setToast(level, notice)
+	return m.syncTranscript(), tea.Batch(
+		m.loadProvidersCmd(),
+		m.discoverModelsCmd(),
+		toastCmd,
+	)
+}
+
+func (m Model) applyProviderLogoutFinished(msg providerLogoutFinishedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, fmt.Sprintf("Sign out failed (%s): %s", msg.instanceID, msg.err.Error()))
+	}
+	if msg.probe.InstanceID != "" {
+		m.upsertProvider(msg.probe)
+	}
+	return m, tea.Batch(
+		m.loadProvidersCmd(),
+		m.setToast(toastSuccess, fmt.Sprintf("Signed out of %s", msg.instanceID)),
+	)
+}
+
+func (m Model) topDialogIsLogin() bool {
+	if len(m.dialogs) == 0 {
+		return false
+	}
+	top, ok := m.dialogs[len(m.dialogs)-1].(listDialog)
+	return ok && top.source.login
+}
+
+func (m Model) hasProviderNeedingAuth() bool {
+	return slices.ContainsFunc(m.providers, func(p provider.ProbeResult) bool {
+		return !p.Available && (p.AuthRequired || len(p.AuthMethods) > 0)
+	})
+}

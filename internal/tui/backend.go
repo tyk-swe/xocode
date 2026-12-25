@@ -288,6 +288,9 @@ type Backend interface {
 	Doctor(ctx context.Context, fix bool) (DoctorReport, error)
 	ListACPRegistryAgents(ctx context.Context) ([]ACPRegistryAgent, error)
 	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)
+	PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error)
+	AuthenticateProvider(ctx context.Context, id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
+	LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error)
 
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)
 	ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]WorkflowDefinition, error)

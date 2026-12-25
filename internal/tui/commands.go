@@ -147,6 +147,9 @@ func (m Model) availableCommands() []keymap.Command {
 		if command.ID == keymap.ConnectOpen && !m.hasAvailableProvider() {
 			command.Suggested = true
 		}
+		if command.ID == keymap.LoginOpen && m.hasProviderNeedingAuth() {
+			command.Suggested = true
+		}
 		resolved = append(resolved, command)
 	}
 	if m.activeThreadID != "" && !hasSlash("clear") {
@@ -430,6 +433,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openConnect()
 	case keymap.MCPOpen:
 		return m.openMCP()
+	case keymap.LoginOpen:
+		return m.openLogin(sc.Raw)
 	case keymap.DoctorOpen:
 		return m.openDoctor()
 	case keymap.ModelsRefresh:

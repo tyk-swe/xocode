@@ -26,6 +26,7 @@ type Config struct {
 	ExtraArgs         []string
 	Env               []string
 	RevealSecret      provider.SecretRevealer
+	SessionStoreKey   string
 	DefaultModel      string
 	Models            []string
 	RequirementsPaths []string
@@ -56,6 +57,7 @@ var _ provider.ProviderAdapter = (*Adapter)(nil)
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
+func (a *Adapter) NativeSessionStoreKey() string         { return a.cfg.SessionStoreKey }
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{
@@ -604,6 +606,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	s.rememberThreadState(nativeID, res, params.ServiceTier)
 
 	pt := input.ProviderThread
+	pt.ProviderInstanceID = s.adapter.cfg.InstanceID
 	pt.ProviderSessionID = &s.sessionID
 	pt.Status = domain.ProviderThreadIdle
 	pt.UpdatedAt = time.Now().UTC()

@@ -248,7 +248,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, onePassword); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if a.registry, err = buildRegistry(cfg, oc.extraAdapters, a.secrets.Reveal); err != nil {
+	if a.registry, err = buildRegistry(ctx, cfg, a.secrets, oc.extraAdapters); err != nil {
 		return nil, err
 	}
 	if a.attachments, err = attachment.New(cfg.HomeDir); err != nil {
@@ -537,11 +537,7 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 func (a *App) prepareProviderReloadLocked(next config.Config) (preparedProviderReload, error) {
 	locals := next.DiscoverLocalProviders()
 	effective := next.WithLocalProviders(locals)
-	var reveal provider.SecretRevealer
-	if a.secrets != nil {
-		reveal = a.secrets.Reveal
-	}
-	adapters, err := buildAdapters(effective, a.extraAdapters, reveal)
+	adapters, err := buildAdapters(context.Background(), effective, a.secrets, a.extraAdapters)
 	if err != nil {
 		return preparedProviderReload{}, err
 	}
@@ -1026,6 +1022,7 @@ func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {
 
 func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 	res.Models = cloneModelInfos(res.Models)
+	res.AuthMethods = slices.Clone(res.AuthMethods)
 	return res
 }
 
@@ -1043,8 +1040,8 @@ func (a *App) DeleteTempSecret(_ context.Context, path string) error {
 	return a.secrets.DeleteTempFile(path)
 }
 
-func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter, reveal provider.SecretRevealer) (*provider.Registry, error) {
-	adapters, err := buildAdapters(cfg, extra, reveal)
+func buildRegistry(ctx context.Context, cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) (*provider.Registry, error) {
+	adapters, err := buildAdapters(ctx, cfg, secretStore, extra)
 	if err != nil {
 		return nil, err
 	}
@@ -1088,49 +1085,63 @@ func (a *App) resolveSessionEnv(ctx context.Context, instanceID domain.ProviderI
 	return a.githubAccounts.ResolveEnv(ctx, cwd, forge.Remote{})
 }
 
-func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter, reveal provider.SecretRevealer) ([]provider.ProviderAdapter, error) {
+func sortedEnvSlice(envMap map[string]string) []string {
+	if len(envMap) == 0 {
+		return nil
+	}
+	env := make([]string, 0, len(envMap))
+	for _, k := range slices.Sorted(maps.Keys(envMap)) {
+		env = append(env, k+"="+envMap[k])
+	}
+	return env
+}
+
+func buildAdapters(ctx context.Context, cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
+	var reveal provider.SecretRevealer
+	if secretStore != nil {
+		reveal = secretStore.Reveal
+	}
 	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[id]
 		if !p.IsEnabled() {
 			continue
 		}
-		var env []string
-		if len(p.Env) > 0 {
-			env = make([]string, 0, len(p.Env))
-			for _, k := range slices.Sorted(maps.Keys(p.Env)) {
-				env = append(env, k+"="+p.Env[k])
-			}
-		}
+		envMap, sessionStoreKey := resolveProviderEnvBestEffort(ctx, p, secretStore)
+		env := sortedEnvSlice(envMap)
 		var adapter provider.ProviderAdapter
 		switch p.Driver {
 		case domain.DriverClaude:
 			adapter = claude.NewAdapter(claude.Config{
-				InstanceID:   id,
-				DisplayName:  p.DisplayName,
-				Binary:       p.Command,
-				ExtraArgs:    slices.Clone(p.Args),
-				Env:          env,
-				RevealSecret: reveal,
-				DefaultModel: p.DefaultModel,
-				Models:       slices.Clone(p.Models),
+				InstanceID:      id,
+				DisplayName:     p.DisplayName,
+				Binary:          p.Command,
+				ExtraArgs:       slices.Clone(p.Args),
+				Env:             env,
+				RevealSecret:    reveal,
+				SessionStoreKey: sessionStoreKey,
+				DefaultModel:    p.DefaultModel,
+				Models:          slices.Clone(p.Models),
 			})
 		case domain.DriverCodex:
 			adapter = codex.NewAdapter(codex.Config{
-				InstanceID:   id,
-				DisplayName:  p.DisplayName,
-				Binary:       p.Command,
-				ExtraArgs:    slices.Clone(p.Args),
-				Env:          env,
-				RevealSecret: reveal,
-				DefaultModel: p.DefaultModel,
-				Models:       slices.Clone(p.Models),
+				InstanceID:      id,
+				DisplayName:     p.DisplayName,
+				Binary:          p.Command,
+				ExtraArgs:       slices.Clone(p.Args),
+				Env:             env,
+				RevealSecret:    reveal,
+				SessionStoreKey: sessionStoreKey,
+				DefaultModel:    p.DefaultModel,
+				Models:          slices.Clone(p.Models),
 			})
 		default:
 			if !p.Driver.SpeaksACP() {
 				return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
 			}
-			adapter = acp.NewAdapterFromConfig(id, p).WithRevealSecret(reveal)
+			resolved := p
+			resolved.Env = envMap
+			adapter = acp.NewAdapterFromConfig(id, resolved).WithRevealSecret(reveal)
 		}
 		adapters = append(adapters, adapter)
 	}

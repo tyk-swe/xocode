@@ -204,6 +204,91 @@ func TestResolveProviderSwitchStrategy(t *testing.T) {
 	}
 }
 
+func TestResolveProviderSwitchStrategyNativeReattach(t *testing.T) {
+	t.Parallel()
+	proj := sampleProjection()
+	caps := mock.DefaultCapabilities()
+	caps.Turns.SupportsNativeResume = true
+	srcThread := &domain.ProviderThread{
+		ID:                 domain.NewProviderThreadID(),
+		ProviderInstanceID: "codex-a",
+		Driver:             domain.DriverCodex,
+		NativeThreadRef: &domain.ProviderRef{
+			Driver:   domain.DriverCodex,
+			NativeID: "native-thread-123",
+			Strength: domain.NativeRefStrong,
+		},
+	}
+
+	// Same driver + matching non-empty session store + active native thread -> StrategyNativeReattach.
+	reattach := ResolveProviderSwitchStrategy(ProviderSwitchStrategyInput{
+		SourceProjection:      proj,
+		SourceInstanceID:      "codex-a",
+		TargetInstanceID:      "codex-b",
+		SourceDriver:          domain.DriverCodex,
+		TargetDriver:          domain.DriverCodex,
+		SourceSessionStoreKey: "codex:/home/user/.codex/sessions",
+		TargetSessionStoreKey: "codex:/home/user/.codex/sessions",
+		SourceProviderThread:  srcThread,
+		TargetCapabilities:    caps,
+		MaxChars:              16000,
+	})
+	if reattach.Strategy != StrategyNativeReattach {
+		t.Fatalf("expected StrategyNativeReattach, got %s", reattach.Strategy)
+	}
+	if reattach.Handoff != nil {
+		t.Fatalf("expected nil portable handoff for StrategyNativeReattach, got %+v", reattach.Handoff)
+	}
+
+	// Same driver + different session stores -> StrategyPortableContext.
+	diffStore := ResolveProviderSwitchStrategy(ProviderSwitchStrategyInput{
+		SourceProjection:      proj,
+		SourceInstanceID:      "claude-a",
+		TargetInstanceID:      "claude-b",
+		SourceDriver:          domain.DriverClaude,
+		TargetDriver:          domain.DriverClaude,
+		SourceSessionStoreKey: "claude:/home/user/.claude-a",
+		TargetSessionStoreKey: "claude:/home/user/.claude-b",
+		SourceProviderThread:  srcThread,
+		TargetCapabilities:    caps,
+		MaxChars:              16000,
+	})
+	if diffStore.Strategy != StrategyPortableContext || diffStore.Handoff == nil {
+		t.Fatalf("expected StrategyPortableContext when session stores differ, got %+v", diffStore)
+	}
+
+	// Cross-driver even with same store string -> StrategyPortableContext.
+	crossDriver := ResolveProviderSwitchStrategy(ProviderSwitchStrategyInput{
+		SourceProjection:      proj,
+		SourceInstanceID:      "codex-a",
+		TargetInstanceID:      "claude-a",
+		SourceDriver:          domain.DriverCodex,
+		TargetDriver:          domain.DriverClaude,
+		SourceSessionStoreKey: "shared",
+		TargetSessionStoreKey: "shared",
+		SourceProviderThread:  srcThread,
+		TargetCapabilities:    caps,
+		MaxChars:              16000,
+	})
+	if crossDriver.Strategy != StrategyPortableContext || crossDriver.Handoff == nil {
+		t.Fatalf("expected StrategyPortableContext across drivers, got %+v", crossDriver)
+	}
+
+	// Same instance -> StrategyNativeFork.
+	sameInst := ResolveProviderSwitchStrategy(ProviderSwitchStrategyInput{
+		SourceProjection:   proj,
+		SourceInstanceID:   "codex-a",
+		TargetInstanceID:   "codex-a",
+		SourceDriver:       domain.DriverCodex,
+		TargetDriver:       domain.DriverCodex,
+		TargetCapabilities: caps,
+		MaxChars:           16000,
+	})
+	if sameInst.Strategy != StrategyNativeFork {
+		t.Fatalf("expected StrategyNativeFork for same instance, got %s", sameInst.Strategy)
+	}
+}
+
 func TestBuildHandoffKeepsTheRequestFileItemsAndDistinctReplies(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()

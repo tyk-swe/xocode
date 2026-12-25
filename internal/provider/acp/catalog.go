@@ -232,7 +232,7 @@ func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, er
 
 	initResp, err := a.handshake(ctx, client)
 	if err != nil {
-		return liveProbeOutcome{}, err
+		return liveProbeOutcome{initResp: initResp}, err
 	}
 	caps := client.AgentCapabilities()
 	a.cacheDiscoveredCapabilities(caps)

@@ -49,6 +49,7 @@ func toggleAction(key, label string, active bool, act func(Model) (Model, tea.Cm
 type listSource struct {
 	search  bool
 	connect bool
+	login   bool
 	matches domain.ThreadID
 	items   func(Model) []dialog.Item[intent]
 	typed   func(Model, string) []dialog.Item[intent]

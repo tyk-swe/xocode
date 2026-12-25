@@ -115,6 +115,15 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.InstallACPRegistryAgent, func(ctx context.Context, in string) (provider.ProbeResult, error) {
 		return a.InstallACPRegistryAgent(ctx, in)
 	})
+	handle(mux, rpc.PrepareProviderLogin, func(ctx context.Context, in domain.ProviderInstanceID) (provider.LoginPlan, error) {
+		return a.PrepareProviderLogin(ctx, in)
+	})
+	handle(mux, rpc.AuthenticateProvider, func(ctx context.Context, in app.AuthenticateProviderInput) (app.AuthenticateProviderResult, error) {
+		return a.AuthenticateProvider(ctx, in)
+	})
+	handle(mux, rpc.LogoutProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.ProbeResult, error) {
+		return a.LogoutProvider(ctx, in)
+	})
 	handle(mux, rpc.ListACPRegistryAgents, func(ctx context.Context, _ rpc.Empty) ([]tui.ACPRegistryAgent, error) {
 		return a.ListACPRegistryAgents(ctx)
 	})

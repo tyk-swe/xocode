@@ -23,9 +23,18 @@ func findCheckpoint(proj *domain.ThreadProjection, cpID domain.CheckpointID) *do
 }
 
 func activeProviderThread(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID) *domain.ProviderThread {
+	return activeProviderThreadForDriver(proj, instanceID, "")
+}
+
+func activeProviderThreadForDriver(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID, driver domain.ProviderDriverKind) *domain.ProviderThread {
 	if proj.Thread.ActiveProviderThreadID != nil {
-		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && pt.ProviderInstanceID == instanceID && !pt.ScheduledSession && !isRetired(*pt) {
-			return pt
+		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && !pt.ScheduledSession && !isRetired(*pt) {
+			if pt.ProviderInstanceID == instanceID {
+				return pt
+			}
+			if driver != "" && pt.Driver == driver && pt.NativeThreadRef != nil && pt.NativeThreadRef.Strength == domain.NativeRefStrong && pt.NativeThreadRef.NativeID != "" {
+				return pt
+			}
 		}
 	}
 	for _, pt := range slices.Backward(proj.ProviderThreads) {

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const (
@@ -152,8 +153,51 @@ func (m AuthMethod) EffectiveID() string {
 	return cmp.Or(m.ID, m.MethodID)
 }
 
+func (m AuthMethod) ToProviderInfo() provider.AuthMethodInfo {
+	info := provider.AuthMethodInfo{
+		ID:   m.EffectiveID(),
+		Name: cmp.Or(strings.TrimSpace(m.Name), m.EffectiveID()),
+		Type: strings.TrimSpace(m.Type),
+	}
+	if m.Description != nil {
+		info.Description = strings.TrimSpace(*m.Description)
+	}
+	if len(m.Meta) > 0 {
+		if envVar, ok := m.Meta["envVar"].(string); ok {
+			info.EnvVar = strings.TrimSpace(envVar)
+		}
+		if termMeta, ok := m.Meta["terminal-auth"].(map[string]any); ok {
+			if cmd, ok := termMeta["command"].(string); ok {
+				info.Command = strings.TrimSpace(cmd)
+			}
+			if rawArgs, ok := termMeta["args"].([]any); ok {
+				for _, a := range rawArgs {
+					if s, ok := a.(string); ok {
+						info.Args = append(info.Args, s)
+					}
+				}
+			}
+			if info.Type == "" && info.Command != "" {
+				info.Type = "terminal"
+			}
+		}
+		if cmd, ok := m.Meta["command"].(string); ok && info.Command == "" {
+			info.Command = strings.TrimSpace(cmd)
+		}
+	}
+	return info
+}
+
 type AuthenticateRequest struct {
-	MethodID string `json:"methodId"`
+	MethodID string `json:"methodId,omitempty"`
+}
+
+type AuthLoginResponse struct {
+	URL             string `json:"url,omitempty"`
+	DeviceCode      string `json:"deviceCode,omitempty"`
+	UserCode        string `json:"userCode,omitempty"`
+	VerificationURI string `json:"verificationUri,omitempty"`
+	Message         string `json:"message,omitempty"`
 }
 
 type InitializeResponse struct {

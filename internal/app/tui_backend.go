@@ -210,6 +210,23 @@ func (b *TUIBackend) InstallACPRegistryAgent(ctx context.Context, agentID string
 	return b.app.InstallACPRegistryAgent(ctx, agentID)
 }
 
+func (b *TUIBackend) PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+	return b.app.PrepareProviderLogin(ctx, id)
+}
+
+func (b *TUIBackend) AuthenticateProvider(ctx context.Context, id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error) {
+	res, err := b.app.AuthenticateProvider(ctx, AuthenticateProviderInput{
+		InstanceID: id,
+		MethodID:   methodID,
+		SaveMethod: saveMethod,
+	})
+	return res.Auth, res.Probe, err
+}
+
+func (b *TUIBackend) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	return b.app.LogoutProvider(ctx, id)
+}
+
 func (b *TUIBackend) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {
 	details, err := b.app.WorkflowDetails(ctx, projectID)
 	if err != nil {

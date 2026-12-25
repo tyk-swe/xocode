@@ -288,7 +288,7 @@ func (w *Runs) prepareTurnSession(
 		err          error
 	)
 
-	existing := activeProviderThread(proj, modelSel.InstanceID)
+	existing := activeProviderThreadForDriver(proj, modelSel.InstanceID, adapter.Driver())
 	current := resolveEffectProviderThread(proj, nil)
 	returning := current != nil && current.ScheduledSession && !run.IsScheduledSession()
 	if restarted && run.IsScheduledSession() {
@@ -366,6 +366,7 @@ func (w *Runs) prepareTurnSession(
 		if existing == nil {
 			pt, err = handle.EnsureThread(providerCtx, ensure)
 		} else {
+			crossInstanceReattach := existing.ProviderInstanceID != modelSel.InstanceID
 			pt, err = handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
 				ProviderThread: *existing,
 				ThreadID:       proj.Thread.ID,
@@ -373,8 +374,29 @@ func (w *Runs) prepareTurnSession(
 				RuntimePolicy:  &runtimePolicy,
 				Tools:          tools,
 			})
-			if errors.Is(err, provider.ErrNativeThreadUnavailable) || (!rolledOver && provider.IsContextOverflowError(err)) {
-				if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
+			if err != nil && (errors.Is(err, provider.ErrNativeThreadUnavailable) || (!rolledOver && provider.IsContextOverflowError(err)) || crossInstanceReattach) {
+				resumeErr := err
+				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+					history := historyWithout(*change.proj, run.ID)
+					if restarted {
+						history = historyWithoutMessage(*change.proj, promptID)
+					}
+					if err := w.transfersService.rebuildConversation(change, modelSel.InstanceID, history); err != nil {
+						return err
+					}
+					if crossInstanceReattach {
+						return change.emit(domain.EventTurnItemUpdated, domain.TurnItem{
+							ID:        domain.NewTurnItemID(),
+							Type:      domain.TurnItemSystemNotice,
+							ThreadID:  proj.Thread.ID,
+							RunID:     &run.ID,
+							Status:    domain.TurnItemStatusCompleted,
+							Text:      fmt.Sprintf("Native resume on %s failed (%v); fell back to portable context handoff.", modelSel.InstanceID, resumeErr),
+							UpdatedAt: change.now,
+						}, &run.ID, nil)
+					}
+					return nil
+				}); err != nil {
 					return nil, pt, nil, rolledOver, err
 				}
 				rolledOver = true

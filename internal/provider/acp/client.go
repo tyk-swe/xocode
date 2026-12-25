@@ -132,13 +132,17 @@ func shouldFallbackToV1(err error) bool {
 	return strings.Contains(lower, "protocol") || strings.Contains(lower, "version") || strings.Contains(lower, "unsupported")
 }
 
-func (c *Client) Authenticate(ctx context.Context, methodID string) error {
+func (c *Client) AuthMethods() []AuthMethod {
 	c.mu.RLock()
-	var methods []AuthMethod
-	if c.initResp != nil {
-		methods = c.initResp.AuthMethods
+	defer c.mu.RUnlock()
+	if c.initResp == nil || len(c.initResp.AuthMethods) == 0 {
+		return nil
 	}
-	c.mu.RUnlock()
+	return slices.Clone(c.initResp.AuthMethods)
+}
+
+func (c *Client) Authenticate(ctx context.Context, methodID string) error {
+	methods := c.AuthMethods()
 	if !slices.ContainsFunc(methods, func(m AuthMethod) bool { return m.EffectiveID() == methodID }) {
 		ids := make([]string, len(methods))
 		for i, m := range methods {
@@ -149,6 +153,82 @@ func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 	var raw json.RawMessage
 	if err := c.transport.Call(ctx, MethodAuthenticate, AuthenticateRequest{MethodID: methodID}, &raw); err != nil {
 		return fmt.Errorf("acp authenticate %s: %w", methodID, err)
+	}
+	return nil
+}
+
+func isMethodNotFound(err error) bool {
+	var rpcErr *RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound
+}
+
+func decodeAuthLoginResponse(raw json.RawMessage) AuthLoginResponse {
+	if len(raw) == 0 || string(raw) == "null" {
+		return AuthLoginResponse{}
+	}
+	var resp AuthLoginResponse
+	_ = json.Unmarshal(raw, &resp)
+	return resp
+}
+
+func (c *Client) AuthLogin(ctx context.Context, methodID string) (AuthLoginResponse, error) {
+	c.mu.RLock()
+	gen := 0
+	var methods []AuthMethod
+	if c.initResp != nil {
+		gen = c.initResp.ProtocolGeneration
+		methods = c.initResp.AuthMethods
+	}
+	c.mu.RUnlock()
+
+	if methodID != "" && len(methods) > 0 && !slices.ContainsFunc(methods, func(m AuthMethod) bool { return m.EffectiveID() == methodID }) {
+		ids := make([]string, len(methods))
+		for i, m := range methods {
+			ids[i] = m.EffectiveID()
+		}
+		return AuthLoginResponse{}, fmt.Errorf("acp authenticate: the agent offers no sign-in method %q (it offers %s)", methodID, strings.Join(ids, ", "))
+	}
+
+	req := AuthenticateRequest{MethodID: methodID}
+	var raw json.RawMessage
+	if gen == 2 || methodID == "" {
+		err := c.transport.Call(ctx, MethodAuthLogin, req, &raw)
+		if err == nil {
+			return decodeAuthLoginResponse(raw), nil
+		}
+		if !isMethodNotFound(err) || methodID == "" {
+			return AuthLoginResponse{}, fmt.Errorf("acp %s: %w", MethodAuthLogin, err)
+		}
+		if err := c.transport.Call(ctx, MethodAuthenticate, req, &raw); err != nil {
+			return AuthLoginResponse{}, fmt.Errorf("acp %s %s: %w", MethodAuthenticate, methodID, err)
+		}
+		return decodeAuthLoginResponse(raw), nil
+	}
+
+	err := c.transport.Call(ctx, MethodAuthenticate, req, &raw)
+	if err == nil {
+		return decodeAuthLoginResponse(raw), nil
+	}
+	if !isMethodNotFound(err) {
+		return AuthLoginResponse{}, fmt.Errorf("acp %s %s: %w", MethodAuthenticate, methodID, err)
+	}
+	if err := c.transport.Call(ctx, MethodAuthLogin, req, &raw); err != nil {
+		return AuthLoginResponse{}, fmt.Errorf("acp %s %s: %w", MethodAuthLogin, methodID, err)
+	}
+	return decodeAuthLoginResponse(raw), nil
+}
+
+func (c *Client) AuthLogout(ctx context.Context) error {
+	var raw json.RawMessage
+	err := c.transport.Call(ctx, MethodAuthLogout, map[string]any{}, &raw)
+	if err == nil {
+		return nil
+	}
+	if !isMethodNotFound(err) {
+		return fmt.Errorf("acp %s: %w", MethodAuthLogout, err)
+	}
+	if err := c.transport.Call(ctx, MethodLogoutV1, map[string]any{}, &raw); err != nil {
+		return fmt.Errorf("acp %s: %w", MethodLogoutV1, err)
 	}
 	return nil
 }
@@ -302,11 +382,6 @@ func (c *Client) ForkSession(ctx context.Context, sessionID, cwd string, mcpServ
 	}
 	c.recordSessionState(resp.SessionID, resp.Modes, resp.Models, resp.ConfigOptions, false)
 	return &resp, nil
-}
-
-func isMethodNotFound(err error) bool {
-	var rpcErr *RPCError
-	return errors.As(err, &rpcErr) && rpcErr.Code == ErrCodeMethodNotFound
 }
 
 func (c *Client) trySetCategoryConfigOption(ctx context.Context, sessionID string, opt *SessionConfigOption, value string) (handled, applied bool, err error) {

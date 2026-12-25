@@ -93,6 +93,23 @@ func (c *Client) InstallACPRegistryAgent(ctx context.Context, agentID string) (p
 	return rpc.InstallACPRegistryAgent.Invoke(ctx, c, agentID)
 }
 
+func (c *Client) PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+	return rpc.PrepareProviderLogin.Invoke(ctx, c, id)
+}
+
+func (c *Client) AuthenticateProvider(ctx context.Context, id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error) {
+	res, err := rpc.AuthenticateProvider.Invoke(ctx, c, app.AuthenticateProviderInput{
+		InstanceID: id,
+		MethodID:   methodID,
+		SaveMethod: saveMethod,
+	})
+	return res.Auth, res.Probe, err
+}
+
+func (c *Client) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	return rpc.LogoutProvider.Invoke(ctx, c, id)
+}
+
 func (c *Client) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent, error) {
 	return rpc.ListACPRegistryAgents.Invoke(ctx, c, rpc.Empty{})
 }

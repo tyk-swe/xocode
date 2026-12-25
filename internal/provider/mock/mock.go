@@ -67,11 +67,12 @@ type RecordedResponse struct {
 }
 
 type Adapter struct {
-	mu           sync.Mutex
-	instanceID   domain.ProviderInstanceID
-	driver       domain.ProviderDriverKind
-	displayName  string
-	capabilities domain.ProviderCapabilities
+	mu              sync.Mutex
+	instanceID      domain.ProviderInstanceID
+	driver          domain.ProviderDriverKind
+	displayName     string
+	capabilities    domain.ProviderCapabilities
+	sessionStoreKey string
 
 	scripts       []TurnScript
 	defaultScript TurnScript
@@ -95,6 +96,18 @@ type Adapter struct {
 	appliedPolicies []provider.RuntimePolicy
 	toolServers     map[domain.ThreadID]provider.ToolServer
 	generateText    func(context.Context, provider.TextRequest) (string, error)
+}
+
+func (a *Adapter) SetSessionStoreKey(key string) {
+	a.mu.Lock()
+	a.sessionStoreKey = key
+	a.mu.Unlock()
+}
+
+func (a *Adapter) NativeSessionStoreKey() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.sessionStoreKey
 }
 
 func (a *Adapter) ToolServer(threadID domain.ThreadID) (provider.ToolServer, bool) {
@@ -499,6 +512,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		s.adapter.offerTools(*pt.AppThreadID, input.Tools)
 	}
 	sessID := s.providerSession.ID
+	pt.ProviderInstanceID = s.adapter.instanceID
 	pt.ProviderSessionID = &sessID
 	pt.Status = domain.ProviderThreadIdle
 	pt.UpdatedAt = time.Now().UTC()
