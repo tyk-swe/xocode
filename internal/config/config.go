@@ -29,6 +29,7 @@ const (
 	EnvHomeDir         = "XOCODE_HOME"
 	DefaultDirName     = ".xocode"
 	ConfigFileName     = "config.toml"
+	HistoryFileName    = "history.jsonl"
 	ServiceEnvFileName = "service.env"
 	DefaultDBFileName  = "state.db"
 	WorkflowsDirName   = "workflows"
@@ -483,6 +484,10 @@ func ResolveHomeDir() (string, error) {
 
 func ConfigPath(homeDir string) string {
 	return filepath.Join(homeDir, ConfigFileName)
+}
+
+func HistoryPath(homeDir string) string {
+	return filepath.Join(homeDir, HistoryFileName)
 }
 
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)

@@ -297,6 +297,7 @@ type modelConfig struct {
 	clipboardReader  ClipboardImageReader
 	getenv           func(string) string
 	clipboardWriter  func(context.Context, string) error
+	historyPath      string
 }
 
 func WithClipboardImageReader(reader ClipboardImageReader) Option {
@@ -360,5 +361,11 @@ func WithEnv(getenv func(string) string) Option {
 		if getenv != nil {
 			c.getenv = getenv
 		}
+	}
+}
+
+func WithHistoryPath(path string) Option {
+	return func(c *modelConfig) {
+		c.historyPath = path
 	}
 }

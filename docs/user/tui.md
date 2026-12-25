@@ -64,6 +64,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+O` | Open a thread or project |
 | `Ctrl+X` `N` | Start a new thread |
 | `Ctrl+X` `L` | Switch thread |
+| `Ctrl+X` `R` | Rename the thread |
 | `Ctrl+X` `M` | Switch model |
 | `Ctrl+X` `A` | Switch mode |
 | `Ctrl+X` `P` | Change permissions |
@@ -77,14 +78,14 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+X` `Q` | Quit |
 | `Shift+Tab` | Toggle between Build and Plan mode |
 | `Ctrl+T` | Cycle reasoning effort |
-| `Ctrl+R` | Rename the thread |
+| `Ctrl+R` | Search prompt history |
 | `Ctrl+Z` | With an empty prompt, undo the last pin, settle, or archive change |
 | `Enter` | Send the prompt |
 | `Ctrl+X` `Enter` | While a run is active, use the other follow-up action (steer or queue) |
 | `Ctrl+J`, `Alt+Enter`, `Shift+Enter`, `Ctrl+Enter` | Insert a newline (the last two need a terminal with extended keys) |
 | `Esc` `Esc` | Interrupt the active run |
 | `Ctrl+C` | Clear the prompt, then interrupt the run, then quit once idle |
-| `Up` / `Down` | Recall earlier prompts |
+| `Up` / `Down` | Recall earlier prompts (filtered by typed prefix when non-empty) |
 | `Ctrl+S` | Stash or restore the prompt |
 | `Ctrl+V` / `Alt+V` | Paste an image from the clipboard (`Ctrl+V` falls back to text paste) |
 | `Alt+S` / `Alt+Up` / `Alt+X` | Steer with, edit, or cancel a queued prompt |
@@ -128,6 +129,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `/open` | Open a thread or project |
 | `/project add [path]` | Add a project directory |
 | `/rename [title]` | Rename the thread |
+| `/history [query]` | Search saved prompt history |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
 | `/auto-settle` | Toggle whether the thread can settle automatically |
 | `/delete` | Delete the thread |

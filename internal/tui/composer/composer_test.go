@@ -513,3 +513,69 @@ func TestSetPaletteUpdatesStylesAndPreservesDraft(t *testing.T) {
 		t.Fatal("expected SetPalette to update rendered composer styles")
 	}
 }
+
+func TestPrefixFilteredRecallCyclesMatchesAndRestoresDraft(t *testing.T) {
+	t.Parallel()
+	m := newModel().
+		Record(composer.Plain("fix auth bug")).
+		Record(composer.Plain("refactor parser")).
+		Record(composer.Plain("Fix auth tests"))
+
+	m = typeText(m, "fix")
+	m, ok := m.Recall(-1)
+	if !ok || m.Value() != "Fix auth tests" {
+		t.Fatalf("expected newest prefix match, got ok=%v value=%q", ok, m.Value())
+	}
+	m, ok = m.Recall(-1)
+	if !ok || m.Value() != "fix auth bug" {
+		t.Fatalf("expected older prefix match skipping non-matching entry, got ok=%v value=%q", ok, m.Value())
+	}
+	m, ok = m.Recall(-1)
+	if !ok || m.Value() != "fix auth bug" {
+		t.Fatalf("expected recall to stay on oldest match, got ok=%v value=%q", ok, m.Value())
+	}
+	m, ok = m.Recall(1)
+	if !ok || m.Value() != "Fix auth tests" {
+		t.Fatalf("expected newer prefix match on Down, got ok=%v value=%q", ok, m.Value())
+	}
+	m, ok = m.Recall(1)
+	if !ok || m.Value() != "fix" {
+		t.Fatalf("expected original draft restored past newest match, got ok=%v value=%q", ok, m.Value())
+	}
+	if _, ok := m.Recall(1); ok {
+		t.Fatal("expected Down after exiting recall to be unhandled")
+	}
+
+	m, ok = m.Recall(-1)
+	if !ok || m.Value() != "Fix auth tests" {
+		t.Fatalf("expected recall to work again after exit, got ok=%v value=%q", ok, m.Value())
+	}
+	m = typeText(m, " extra")
+	if _, ok := m.Recall(-1); ok {
+		t.Fatal("expected editing recalled entry to reset recall state and fail unmatched prefix")
+	}
+}
+
+func TestMultilineDraftAllowsCursorMovementBeforePrefixRecall(t *testing.T) {
+	t.Parallel()
+	m := newModel().
+		Record(composer.Plain("fix auth\nsecond line full")).
+		Record(composer.Plain("unrelated prompt"))
+
+	m = typeText(m, "fix auth")
+	m = m.Newline()
+	m = typeText(m, "sec")
+
+	if _, ok := m.Recall(-1); ok {
+		t.Fatal("Recall(-1) must yield to cursor movement when draft cursor is not on the first line")
+	}
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyUp})
+	m, ok := m.Recall(-1)
+	if !ok || m.Value() != "fix auth\nsecond line full" {
+		t.Fatalf("expected multiline prefix match from first line, got ok=%v value=%q", ok, m.Value())
+	}
+	m, ok = m.Recall(1)
+	if !ok || m.Value() != "fix auth\nsec" {
+		t.Fatalf("expected multiline draft restored on Down from last line, got ok=%v value=%q", ok, m.Value())
+	}
+}

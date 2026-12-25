@@ -234,7 +234,8 @@ func (m Model) Draft() Draft {
 }
 
 func (m Model) Restore(draft Draft) Model {
-	m.recall, m.dismissed = -1, ""
+	m = m.clearRecall()
+	m.dismissed = ""
 	return m.replace(draft)
 }
 
@@ -281,7 +282,7 @@ func (m Model) paste(content string) (Model, tea.Cmd) {
 func (m Model) insertPaste(added paste) Model {
 	at := m.cursorOffset()
 	m.input.InsertString(added.label)
-	m.recall = -1
+	m = m.clearRecall()
 	m = m.sync()
 	inserted := m.input.Value()[at:m.cursorOffset()]
 	if inserted == "" {
@@ -382,6 +383,6 @@ func (m Model) erase(code rune, count int) Model {
 	for range count {
 		m.input, _ = m.input.Update(tea.KeyPressMsg{Code: code})
 	}
-	m.recall = -1
+	m = m.clearRecall()
 	return m.sync()
 }

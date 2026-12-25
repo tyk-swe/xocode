@@ -157,14 +157,16 @@ type Model struct {
 	version          string
 	homeDir          string
 
-	timeline transcript.Model
-	composer composer.Model
-	diff     *diffScreen
-	commits  []checkpoint.GitCommitSummary
-	dialogs  []dialog.Dialog[intent]
-	chord    chord
-	chordID  int
-	after    func(time.Duration, tea.Msg) tea.Cmd
+	timeline      transcript.Model
+	composer      composer.Model
+	historyStore  *historyStore
+	promptHistory []historyEntry
+	diff          *diffScreen
+	commits       []checkpoint.GitCommitSummary
+	dialogs       []dialog.Dialog[intent]
+	chord         chord
+	chordID       int
+	after         func(time.Duration, tea.Msg) tea.Cmd
 
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
@@ -185,6 +187,10 @@ func NewModel(backend Backend, opts ...Option) Model {
 	themeMode := defCfg.Defaults.EffectiveTheme()
 	palette := paletteForTheme(themeMode, nil)
 	homeDir, _ := os.UserHomeDir()
+	historyPath := cfg.historyPath
+	if historyPath == "" && defCfg.HomeDir != "" {
+		historyPath = config.HistoryPath(defCfg.HomeDir)
+	}
 	m := Model{
 		version:           cfg.version,
 		homeDir:           homeDir,
@@ -211,6 +217,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		discoveringModels: backend != nil,
 		timeline:          transcript.New(palette),
 		composer:          composer.New(palette),
+		historyStore:      newHistoryStore(historyPath, promptHistoryLimit),
 		after:             afterDelay,
 		now:               time.Now,
 		execProcess:       tea.ExecProcess,
@@ -224,7 +231,13 @@ func Run(ctx context.Context, backend Backend, opts ...Option) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	m := NewModel(backend, append([]Option{WithContext(ctx)}, opts...)...)
+	baseOpts := []Option{WithContext(ctx)}
+	if backend == nil || backend.DefaultConfig().HomeDir == "" {
+		if path := defaultHistoryPath(); path != "" {
+			baseOpts = append(baseOpts, WithHistoryPath(path))
+		}
+	}
+	m := NewModel(backend, append(baseOpts, opts...)...)
 	defer m.Close()
 	_, err := tea.NewProgram(m, programOptions(ctx, os.Environ())...).Run()
 	return err
@@ -270,6 +283,9 @@ func (m Model) Init() tea.Cmd {
 	var cmds []tea.Cmd
 	if m.themeMode == config.ThemeAuto {
 		cmds = append(cmds, tea.RequestBackgroundColor)
+	}
+	if cmd := m.loadPromptHistoryCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
 	}
 	if m.backend == nil {
 		return tea.Batch(cmds...)
@@ -371,6 +387,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applySearch(msg)
 	case composer.FilesMsg:
 		return m.updateComposer(msg)
+	case promptHistoryLoadedMsg:
+		if msg.err != nil {
+			return m, nil
+		}
+		return m.applyPromptHistoryLoaded(msg.entries), nil
+	case promptHistorySavedMsg:
+		return m, nil
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
 			m.chord = chordNone
@@ -841,7 +864,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	if threadChanged {
 		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
-		m.composer = m.composer.SeedHistory(extractUserPrompts(&pCopy))
+		m = m.syncComposerHistory(extractUserPrompts(&pCopy))
 		if saved, ok := m.threadDrafts[proj.Thread.ID]; ok {
 			m = m.withoutThreadDraft(proj.Thread.ID)
 			if m.composer.Empty() {
@@ -1294,8 +1317,9 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 				}
 			})
 		}
-		m.composer = m.composer.Record(draft)
-		return m.dispatchUserMessage(draft, "")
+		m, persistCmd := m.recordPromptHistory(draft)
+		m, sendCmd := m.dispatchUserMessage(draft, "")
+		return m, tea.Batch(persistCmd, sendCmd)
 	case "esc":
 		return m.handleComposerEscape()
 	}
