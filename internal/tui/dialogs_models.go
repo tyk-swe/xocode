@@ -132,6 +132,18 @@ func (m Model) providerModelItems(instance provider.ProbeResult) (listed, starre
 		})
 	}
 	if !instance.Available {
+		if instance.Installed || instance.AuthRequired || len(instance.AuthMethods) > 0 {
+			targetID := instance.InstanceID
+			failures = append(failures, dialog.Item[intent]{
+				Key:         "login:" + string(instance.InstanceID),
+				Tabs:        tab,
+				Title:       "Sign in to " + providerName(instance),
+				Description: "Authenticate this provider",
+				Hint:        "/login",
+				BrowseOnly:  true,
+				Intent:      func(m Model) (Model, tea.Cmd) { return m.startProviderLogin(targetID) },
+			})
+		}
 		failures = append(failures,
 			dialog.Item[intent]{
 				Key:         "connect:" + string(instance.InstanceID),

@@ -117,6 +117,11 @@ func supersedeTransfer(change *threadChange, transfer domain.ContextTransfer) er
 
 func retireConversation(change *threadChange, instanceID domain.ProviderInstanceID) error {
 	conversation := activeProviderThread(change.proj, instanceID)
+	if conversation == nil && change.proj.Thread.ActiveProviderThreadID != nil {
+		if active := findProviderThread(change.proj, *change.proj.Thread.ActiveProviderThreadID); active != nil && !active.ScheduledSession && !isRetired(*active) {
+			conversation = active
+		}
+	}
 	if conversation == nil {
 		return nil
 	}

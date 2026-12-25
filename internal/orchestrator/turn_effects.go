@@ -288,7 +288,7 @@ func (w *Runs) prepareTurnSession(
 		err          error
 	)
 
-	existing := activeProviderThread(proj, modelSel.InstanceID)
+	existing := activeProviderThreadForAdapter(proj, adapter, w.registry)
 	current := resolveEffectProviderThread(proj, nil)
 	returning := current != nil && current.ScheduledSession && !run.IsScheduledSession()
 	if restarted && run.IsScheduledSession() {
@@ -366,6 +366,7 @@ func (w *Runs) prepareTurnSession(
 		if existing == nil {
 			pt, err = handle.EnsureThread(providerCtx, ensure)
 		} else {
+			crossInstanceReattach := existing.ProviderInstanceID != modelSel.InstanceID
 			pt, err = handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
 				ProviderThread: *existing,
 				ThreadID:       proj.Thread.ID,
@@ -373,8 +374,29 @@ func (w *Runs) prepareTurnSession(
 				RuntimePolicy:  &runtimePolicy,
 				Tools:          tools,
 			})
-			if errors.Is(err, provider.ErrNativeThreadUnavailable) || (!rolledOver && provider.IsContextOverflowError(err)) {
-				if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
+			if shouldFallbackToPortableOnResumeError(err, crossInstanceReattach) || (!rolledOver && provider.IsContextOverflowError(err)) {
+				resumeErr := err
+				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+					history := historyWithout(*change.proj, run.ID)
+					if restarted {
+						history = historyWithoutMessage(*change.proj, promptID)
+					}
+					if err := w.transfersService.rebuildConversation(change, modelSel.InstanceID, history); err != nil {
+						return err
+					}
+					if crossInstanceReattach {
+						return change.emit(domain.EventTurnItemUpdated, domain.TurnItem{
+							ID:        domain.NewTurnItemID(),
+							Type:      domain.TurnItemSystemNotice,
+							ThreadID:  proj.Thread.ID,
+							RunID:     &run.ID,
+							Status:    domain.TurnItemStatusCompleted,
+							Text:      fmt.Sprintf("Native resume on %s failed (%v); fell back to portable context handoff.", modelSel.InstanceID, resumeErr),
+							UpdatedAt: change.now,
+						}, &run.ID, nil)
+					}
+					return nil
+				}); err != nil {
 					return nil, pt, nil, rolledOver, err
 				}
 				rolledOver = true
@@ -452,6 +474,61 @@ func countAttemptsForRun(proj *domain.ThreadProjection, runID domain.RunID) int 
 		}
 	}
 	return count
+}
+
+func shouldFallbackToPortableOnResumeError(err error, crossInstanceReattach bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, provider.ErrNativeThreadUnavailable) {
+		return true
+	}
+	if !crossInstanceReattach {
+		return false
+	}
+	if errors.Is(err, provider.ErrSessionStopped) ||
+		errors.Is(err, provider.ErrThreadInUse) ||
+		errors.Is(err, provider.ErrRequiresSignIn) ||
+		errors.Is(err, provider.ErrInterruptTimeout) {
+		return false
+	}
+	var ae *provider.AdapterError
+	if errors.As(err, &ae) {
+		if ae.Retryable {
+			return false
+		}
+		switch ae.Class {
+		case domain.FailureClassTransportError,
+			domain.FailureClassUsageLimit,
+			domain.FailureClassPermissionError:
+			return false
+		}
+	}
+	if errors.Is(err, provider.ErrUnsupported) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"not found",
+		"no rollout found",
+		"no such session",
+		"no such thread",
+		"unknown session",
+		"unknown thread",
+		"session unavailable",
+		"thread unavailable",
+		"incompatible account",
+		"different account",
+		"cannot resume",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectTurnContext(

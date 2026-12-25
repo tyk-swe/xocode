@@ -125,12 +125,44 @@ type NativeSessionLister interface {
 	ListNativeSessions(ctx context.Context, cwd string) ([]NativeSessionInfo, error)
 }
 
+type AuthMethodInfo struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Type        string   `json:"type,omitempty"`
+	EnvVar      string   `json:"envVar,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Args        []string `json:"args,omitempty"`
+}
+
+type AuthResult struct {
+	MethodID        string `json:"methodId,omitempty"`
+	URL             string `json:"url,omitempty"`
+	DeviceCode      string `json:"deviceCode,omitempty"`
+	UserCode        string `json:"userCode,omitempty"`
+	VerificationURI string `json:"verificationUri,omitempty"`
+	Message         string `json:"message,omitempty"`
+}
+
+type LoginPlan struct {
+	InstanceID  domain.ProviderInstanceID `json:"instanceId"`
+	Driver      domain.ProviderDriverKind `json:"driver"`
+	DisplayName string                    `json:"displayName"`
+	Mode        string                    `json:"mode"`
+	Command     string                    `json:"command,omitempty"`
+	Args        []string                  `json:"args,omitempty"`
+	Env         []string                  `json:"env,omitempty"`
+	Dir         string                    `json:"dir,omitempty"`
+	AuthMethods []AuthMethodInfo          `json:"authMethods,omitempty"`
+}
 type ProbeResult struct {
 	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`
 	Driver         domain.ProviderDriverKind   `json:"driver"`
 	DisplayName    string                      `json:"displayName"`
 	Installed      bool                        `json:"installed"`
 	Available      bool                        `json:"available"`
+	AuthRequired   bool                        `json:"authRequired,omitempty"`
+	AuthMethods    []AuthMethodInfo            `json:"authMethods,omitempty"`
 	ExecutablePath string                      `json:"executablePath,omitempty"`
 	Version        string                      `json:"version,omitempty"`
 	DefaultModel   string                      `json:"defaultModel,omitempty"`

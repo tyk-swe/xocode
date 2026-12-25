@@ -25,6 +25,8 @@ type Config struct {
 	ExtraArgs        []string
 	Env              []string
 	RevealSecret     provider.SecretRevealer
+	EnvResolver      func(context.Context) ([]string, error)
+	SessionStoreKey  string
 	DefaultModel     string
 	Models           []string
 	FlushInterval    time.Duration
@@ -58,6 +60,14 @@ var _ provider.ProviderAdapter = (*Adapter)(nil)
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverClaude }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
+func (a *Adapter) NativeSessionStoreKey() string         { return a.cfg.SessionStoreKey }
+
+func (a *Adapter) resolvedEnv(ctx context.Context) ([]string, error) {
+	if a.cfg.EnvResolver != nil {
+		return a.cfg.EnvResolver(ctx)
+	}
+	return provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+}
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{
@@ -504,6 +514,7 @@ func (s *Session) ResumeThread(_ context.Context, input provider.ResumeThreadInp
 	}
 	s.tools = input.Tools
 	pt := input.ProviderThread
+	pt.ProviderInstanceID = s.adapter.cfg.InstanceID
 	pt.ProviderSessionID = &s.sessionID
 	pt.Status = domain.ProviderThreadIdle
 	pt.UpdatedAt = time.Now().UTC()
@@ -550,11 +561,9 @@ func (s *Session) ensureClient(ctx context.Context, input provider.StartTurnInpu
 			return client, nil
 		}
 	}
-	env := s.adapter.cfg.Env
-	reveal := s.adapter.cfg.RevealSecret
 	s.mu.Unlock()
 
-	resolvedEnv, err := provider.ResolveEnvSlice(ctx, env, reveal)
+	resolvedEnv, err := s.adapter.resolvedEnv(ctx)
 	if err != nil {
 		return nil, claudeErr(domain.FailureClassProviderError, true, err)
 	}

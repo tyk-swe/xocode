@@ -334,7 +334,23 @@ func (e *Transfers) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitc
 			return SwitchProviderResult{}, err
 		}
 		caps := targetAdapter.Capabilities()
-		return e.policy.DecideProviderSwitch(state.target, cmd, sourceAdapter.InstanceID(), caps, e.effectiveHandoffBudget(caps))
+		var activeStoreKey string
+		if state.target.proj.Thread.ActiveProviderThreadID != nil {
+			if pt := findProviderThread(state.target.proj, *state.target.proj.Thread.ActiveProviderThreadID); pt != nil && !pt.ScheduledSession && !isRetired(*pt) {
+				if activeAdapter, ok := e.registry.Get(pt.ProviderInstanceID); ok {
+					activeStoreKey = provider.SessionStoreKey(activeAdapter)
+				}
+			}
+		}
+		return e.policy.DecideProviderSwitchWithEndpoints(state.target, cmd, ProviderSwitchEndpoints{
+			SourceDriver:                sourceAdapter.Driver(),
+			SourceInstanceID:            sourceAdapter.InstanceID(),
+			SourceSessionStoreKey:       provider.SessionStoreKey(sourceAdapter),
+			ActiveThreadSessionStoreKey: activeStoreKey,
+			TargetDriver:                targetAdapter.Driver(),
+			TargetSessionStoreKey:       provider.SessionStoreKey(targetAdapter),
+			TargetCapabilities:          caps,
+		}, e.effectiveHandoffBudget(caps))
 	})
 	if err != nil {
 		return SwitchProviderResult{}, err
@@ -347,8 +363,27 @@ func (e *Transfers) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitc
 	return result, nil
 }
 
+type ProviderSwitchEndpoints struct {
+	SourceDriver                domain.ProviderDriverKind
+	SourceInstanceID            domain.ProviderInstanceID
+	SourceSessionStoreKey       string
+	ActiveThreadSessionStoreKey string
+	TargetDriver                domain.ProviderDriverKind
+	TargetSessionStoreKey       string
+	TargetCapabilities          domain.ProviderCapabilities
+}
+
 func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.ProviderSwitchCommand, srcInst domain.ProviderInstanceID, caps domain.ProviderCapabilities, maxChars int) (SwitchProviderResult, error) {
+	return p.DecideProviderSwitchWithEndpoints(change, cmd, ProviderSwitchEndpoints{
+		SourceInstanceID:   srcInst,
+		TargetCapabilities: caps,
+	}, maxChars)
+}
+
+func (p CommandPolicy) DecideProviderSwitchWithEndpoints(change *threadChange, cmd domain.ProviderSwitchCommand, endpoints ProviderSwitchEndpoints, maxChars int) (SwitchProviderResult, error) {
 	proj, now := change.proj, change.now
+	srcInst := endpoints.SourceInstanceID
+	caps := endpoints.TargetCapabilities
 	tgtInst := cmd.ModelSelection.InstanceID
 	if proj.Thread.DeletedAt != nil {
 		return SwitchProviderResult{}, ErrThreadDeleted
@@ -385,13 +420,19 @@ func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.Pro
 		}
 	}
 
+	srcPT := activeProviderThreadForSwitch(proj, srcInst, endpoints.SourceDriver, endpoints.SourceSessionStoreKey, endpoints.ActiveThreadSessionStoreKey)
 	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{
-		SourceProjection:   proj,
-		SourceInstanceID:   srcInst,
-		TargetInstanceID:   tgtInst,
-		TargetCapabilities: caps,
-		MaxChars:           maxChars,
-		Now:                now,
+		SourceProjection:      proj,
+		SourceDriver:          endpoints.SourceDriver,
+		SourceInstanceID:      srcInst,
+		SourceSessionStoreKey: endpoints.SourceSessionStoreKey,
+		SourceProviderThread:  srcPT,
+		TargetDriver:          endpoints.TargetDriver,
+		TargetInstanceID:      tgtInst,
+		TargetSessionStoreKey: endpoints.TargetSessionStoreKey,
+		TargetCapabilities:    caps,
+		MaxChars:              maxChars,
+		Now:                   now,
 	})
 
 	if err := change.emit(domain.EventThreadProviderSwitched, ThreadProviderSwitchedPayload{
@@ -420,6 +461,15 @@ func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.Pro
 		transfer.ConsumedAt = &now
 		if err := change.emit(domain.EventContextTransferCreated, transfer, nil, nil); err != nil {
 			return SwitchProviderResult{}, err
+		}
+		if resolution.Strategy == handoff.StrategyNativeReattach {
+			if err := retargetQueued(change, cmd.ModelSelection); err != nil {
+				return SwitchProviderResult{}, err
+			}
+			change.addEffect(cmd.CommandID, domain.OutboxEffectRequest{
+				Type:   domain.EffectProviderSessionDetach,
+				Reason: fmt.Sprintf("Switched provider from %s to %s", srcInst, tgtInst),
+			})
 		}
 	} else {
 		transfer.Status = domain.ContextTransferResolvedPortable
@@ -475,7 +525,7 @@ func (e *Transfers) recordedTransfer(ctx context.Context, receipt domain.Command
 	if res.Transfer.ID == "" {
 		return SwitchProviderResult{}, fmt.Errorf("no transfer recorded for command %s", receipt.CommandID)
 	}
-	if res.Strategy == handoff.StrategyNativeFork {
+	if res.Strategy == handoff.StrategyNativeFork || res.Strategy == handoff.StrategyNativeReattach {
 		res.Handoff = nil
 	}
 	return res, nil

@@ -138,6 +138,7 @@ type Model struct {
 	providers        []provider.ProbeResult
 	providersLoaded  bool
 	connect          connectState
+	login            loginState
 	doctor           doctorState
 	mcp              mcpState
 	activeThreadID   domain.ThreadID
@@ -498,6 +499,18 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case acpAgentInstalledMsg:
 		return m.applyACPAgentInstalled(msg)
+
+	case providerLoginPlanMsg:
+		return m.applyProviderLoginPlan(msg)
+
+	case providerLoginExecFinishedMsg:
+		return m.applyProviderLoginExecFinished(msg)
+
+	case providerAuthFinishedMsg:
+		return m.applyProviderAuthFinished(msg)
+
+	case providerLogoutFinishedMsg:
+		return m.applyProviderLogoutFinished(msg)
 
 	case doctorLoadedMsg:
 		return m.applyDoctorLoaded(msg)

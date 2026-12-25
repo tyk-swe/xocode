@@ -58,6 +58,26 @@ type (
 		probe   provider.ProbeResult
 		err     error
 	}
+	providerLoginPlanMsg struct {
+		instanceID domain.ProviderInstanceID
+		plan       provider.LoginPlan
+		err        error
+	}
+	providerLoginExecFinishedMsg struct {
+		instanceID domain.ProviderInstanceID
+		err        error
+	}
+	providerAuthFinishedMsg struct {
+		instanceID domain.ProviderInstanceID
+		result     provider.AuthResult
+		probe      provider.ProbeResult
+		err        error
+	}
+	providerLogoutFinishedMsg struct {
+		instanceID domain.ProviderInstanceID
+		probe      provider.ProbeResult
+		err        error
+	}
 	doctorLoadedMsg struct {
 		report DoctorReport
 		fix    bool
@@ -315,6 +335,27 @@ func (m Model) installACPRegistryAgentCmd(agentID string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		probe, err := b.InstallACPRegistryAgent(ctx, agentID)
 		return acpAgentInstalledMsg{agentID: agentID, probe: probe, err: err}
+	})
+}
+
+func (m Model) prepareProviderLoginCmd(instanceID domain.ProviderInstanceID) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		plan, err := b.PrepareProviderLogin(ctx, instanceID)
+		return providerLoginPlanMsg{instanceID: instanceID, plan: plan, err: err}
+	})
+}
+
+func (m Model) authenticateProviderCmd(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, probe, err := b.AuthenticateProvider(ctx, instanceID, methodID, saveMethod)
+		return providerAuthFinishedMsg{instanceID: instanceID, result: res, probe: probe, err: err}
+	})
+}
+
+func (m Model) logoutProviderCmd(instanceID domain.ProviderInstanceID) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		probe, err := b.LogoutProvider(ctx, instanceID)
+		return providerLogoutFinishedMsg{instanceID: instanceID, probe: probe, err: err}
 	})
 }
 

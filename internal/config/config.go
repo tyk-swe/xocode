@@ -269,17 +269,20 @@ func (t TUIConfig) EffectiveSendShortcut() string {
 }
 
 type ProviderInstanceConfig struct {
-	Driver          domain.ProviderDriverKind `toml:"driver" json:"driver"`
-	DisplayName     string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
-	Enabled         *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
-	Command         string                    `toml:"command,omitempty" json:"command,omitempty"`
-	Args            []string                  `toml:"args,omitempty" json:"args,omitempty"`
-	Env             map[string]string         `toml:"env,omitempty" json:"-"`
-	DefaultModel    string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
-	Models          []string                  `toml:"models,omitempty" json:"models,omitempty"`
-	Workdir         string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
-	AuthMethod      string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
-	RegistryVersion string                    `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
+	Driver          domain.ProviderDriverKind   `toml:"driver" json:"driver"`
+	DisplayName     string                      `toml:"display_name,omitempty" json:"displayName,omitempty"`
+	Enabled         *bool                       `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Command         string                      `toml:"command,omitempty" json:"command,omitempty"`
+	Args            []string                    `toml:"args,omitempty" json:"args,omitempty"`
+	Env             map[string]string           `toml:"env,omitempty" json:"-"`
+	SecretEnv       map[string]domain.SecretRef `toml:"secret_env,omitempty" json:"secretEnv,omitempty"`
+	ConfigDir       string                      `toml:"config_dir,omitempty" json:"configDir,omitempty"`
+	ShadowHome      string                      `toml:"shadow_home,omitempty" json:"shadowHome,omitempty"`
+	DefaultModel    string                      `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
+	Models          []string                    `toml:"models,omitempty" json:"models,omitempty"`
+	Workdir         string                      `toml:"workdir,omitempty" json:"workdir,omitempty"`
+	AuthMethod      string                      `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
+	RegistryVersion string                      `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
@@ -959,23 +962,14 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 	for id, inst := range parsed.Providers {
 		if existing, ok := cfg.Providers[id]; ok {
 			merged := mergeProviderConfig(existing, inst)
-			if !ValidDriver(merged.Driver) {
-				return Config{}, fmt.Errorf("provider %q has unsupported driver %q", id, merged.Driver)
-			}
-			if merged.Driver.SpeaksACP() && strings.TrimSpace(merged.Command) == "" {
-				return Config{}, fmt.Errorf("%s provider %q requires a non-empty command", merged.Driver, id)
+			if err := validateProviderInstance(id, merged); err != nil {
+				return Config{}, err
 			}
 			cfg.Providers[id] = merged
 			continue
 		}
-		if inst.Driver == "" {
-			return Config{}, fmt.Errorf("provider %q missing required driver field", id)
-		}
-		if !ValidDriver(inst.Driver) {
-			return Config{}, fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
-		}
-		if inst.Driver.SpeaksACP() && strings.TrimSpace(inst.Command) == "" {
-			return Config{}, fmt.Errorf("%s provider %q requires a non-empty command", inst.Driver, id)
+		if err := validateProviderInstance(id, inst); err != nil {
+			return Config{}, err
 		}
 		inst.DisplayName = cmp.Or(inst.DisplayName, string(id))
 		cfg.Providers[id] = inst
@@ -1034,6 +1028,9 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 		Command:         cmp.Or(override.Command, base.Command),
 		Args:            base.Args,
 		Env:             base.Env,
+		SecretEnv:       base.SecretEnv,
+		ConfigDir:       cmp.Or(strings.TrimSpace(override.ConfigDir), strings.TrimSpace(base.ConfigDir)),
+		ShadowHome:      cmp.Or(strings.TrimSpace(override.ShadowHome), strings.TrimSpace(base.ShadowHome)),
 		DefaultModel:    cmp.Or(override.DefaultModel, base.DefaultModel),
 		Models:          base.Models,
 		Workdir:         cmp.Or(override.Workdir, base.Workdir),
@@ -1053,7 +1050,42 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 		}
 		maps.Copy(merged.Env, override.Env)
 	}
+	if len(override.SecretEnv) > 0 {
+		merged.SecretEnv = maps.Clone(base.SecretEnv)
+		if merged.SecretEnv == nil {
+			merged.SecretEnv = make(map[string]domain.SecretRef, len(override.SecretEnv))
+		}
+		maps.Copy(merged.SecretEnv, override.SecretEnv)
+	}
 	return merged
+}
+
+func validateProviderInstance(id domain.ProviderInstanceID, inst ProviderInstanceConfig) error {
+	if inst.Driver == "" {
+		return fmt.Errorf("provider %q missing required driver field", id)
+	}
+	if !ValidDriver(inst.Driver) {
+		return fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
+	}
+	if inst.Driver.SpeaksACP() && strings.TrimSpace(inst.Command) == "" {
+		return fmt.Errorf("%s provider %q requires a non-empty command", inst.Driver, id)
+	}
+	if strings.TrimSpace(inst.ShadowHome) != "" && inst.Driver != domain.DriverCodex {
+		return fmt.Errorf("provider %q: shadow_home is only supported for codex providers", id)
+	}
+	for k, ref := range inst.SecretEnv {
+		if strings.TrimSpace(k) == "" {
+			return fmt.Errorf("provider %q: secret_env key must not be empty", id)
+		}
+		rawRef := strings.TrimSpace(string(ref))
+		if rawRef == "" {
+			return fmt.Errorf("provider %q: secret_env.%s reference must not be empty", id, k)
+		}
+		if !strings.HasPrefix(rawRef, "sec_") && !strings.HasPrefix(rawRef, "op://") {
+			return fmt.Errorf("provider %q: secret_env.%s must be a secret store reference (sec_...) or 1Password reference (op://...)", id, k)
+		}
+	}
+	return nil
 }
 
 func validateSettlement(s SettlementConfig) error {
@@ -1332,14 +1364,8 @@ func Validate(cfg Config) error {
 		return fmt.Errorf("invalid defaults.theme %q (expected auto, dark, or light)", rawTheme)
 	}
 	for id, inst := range cfg.Providers {
-		if inst.Driver == "" {
-			return fmt.Errorf("provider %q missing required driver field", id)
-		}
-		if !ValidDriver(inst.Driver) {
-			return fmt.Errorf("provider %q has unsupported driver %q", id, inst.Driver)
-		}
-		if inst.Driver.SpeaksACP() && strings.TrimSpace(inst.Command) == "" {
-			return fmt.Errorf("%s provider %q requires a non-empty command", inst.Driver, id)
+		if err := validateProviderInstance(id, inst); err != nil {
+			return err
 		}
 	}
 	if cfg.Defaults.Provider != "" && len(cfg.Providers) > 0 {
@@ -1649,6 +1675,7 @@ func (c Config) Clone() Config {
 			p.Args = slices.Clone(p.Args)
 			p.Models = slices.Clone(p.Models)
 			p.Env = maps.Clone(p.Env)
+			p.SecretEnv = maps.Clone(p.SecretEnv)
 			out.Providers[id] = p
 		}
 	}

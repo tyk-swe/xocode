@@ -33,6 +33,7 @@ type Config struct {
 	Args           []string
 	Env            map[string]string
 	RevealSecret   provider.SecretRevealer
+	EnvResolver    func(context.Context) (map[string]string, error)
 	DefaultModel   string
 	Models         []string
 	Workdir        string
@@ -99,6 +100,13 @@ func (a *Adapter) WithRevealSecret(reveal provider.SecretRevealer) *Adapter {
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return a.cfg.Driver }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
+
+func (a *Adapter) resolvedEnv(ctx context.Context) (map[string]string, error) {
+	if a.cfg.EnvResolver != nil {
+		return a.cfg.EnvResolver(ctx)
+	}
+	return provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+}
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
@@ -302,14 +310,23 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	probeCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
 	defer cancel()
 	outcome, err := a.runLiveSessionProbe(probeCtx)
-	if outcome.initResp != nil && outcome.initResp.AgentInfo != nil {
-		out.Version = strings.TrimSpace(outcome.initResp.AgentInfo.Version)
+	if outcome.initResp != nil {
+		if outcome.initResp.AgentInfo != nil {
+			out.Version = strings.TrimSpace(outcome.initResp.AgentInfo.Version)
+		}
+		if len(outcome.initResp.AuthMethods) > 0 {
+			out.AuthMethods = make([]provider.AuthMethodInfo, len(outcome.initResp.AuthMethods))
+			for i, m := range outcome.initResp.AuthMethods {
+				out.AuthMethods[i] = m.ToProviderInfo()
+			}
+		}
 	}
 	out.Models, out.DefaultModel = a.cachedModelsAndDefault()
 	out.Capabilities = a.Capabilities()
 	if err != nil {
 		out.Error = err.Error()
 		if isACPAuthError(err) {
+			out.AuthRequired = true
 			out.Detail = "ACP agent requires authentication"
 		} else {
 			out.Detail = "ACP agent failed readiness probe"
@@ -333,7 +350,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if !a.profile().noTools {
 		openTools = input.Tools
 	}
-	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
 		return nil, &provider.AdapterError{
 			Driver:  a.cfg.Driver,
@@ -434,7 +451,7 @@ func (a *Adapter) handshake(ctx context.Context, client *Client) (*InitializeRes
 		return initResp, nil
 	}
 	if err := client.Authenticate(ctx, a.cfg.AuthMethod); err != nil {
-		return nil, err
+		return initResp, err
 	}
 	return initResp, nil
 }
@@ -443,7 +460,7 @@ func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provide
 	listCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
 	defer cancel()
 
-	resolvedEnv, err := provider.ResolveEnvMap(listCtx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(listCtx)
 	if err != nil {
 		return nil, &provider.AdapterError{
 			Driver:  a.cfg.Driver,
@@ -510,6 +527,98 @@ func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provide
 		cursor = resp.NextCursor
 	}
 	return out, nil
+}
+
+func (a *Adapter) openAuthClient(ctx context.Context) (*Client, *InitializeResponse, error) {
+	cwd := strings.TrimSpace(a.cfg.Workdir)
+	if cwd == "" {
+		if wd, err := os.Getwd(); err == nil {
+			cwd = wd
+		}
+	}
+	resolvedEnv, err := a.resolvedEnv(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	tr, err := SpawnTransport(ctx, ProcessSpec{
+		Command: a.cfg.Command,
+		Args:    a.cfg.Args,
+		Cwd:     cwd,
+		Env:     resolvedEnv,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	client := NewClient(tr, ClientOptions{
+		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
+	})
+	client.Start()
+	initResp, err := client.Initialize(ctx)
+	if err != nil {
+		_ = client.Close()
+		return nil, nil, err
+	}
+	return client, initResp, nil
+}
+
+func (a *Adapter) DiscoverAuthMethods(ctx context.Context) ([]provider.AuthMethodInfo, error) {
+	authCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
+
+	client, initResp, err := a.openAuthClient(authCtx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = client.Close() }()
+
+	if initResp == nil || len(initResp.AuthMethods) == 0 {
+		return nil, nil
+	}
+	methods := make([]provider.AuthMethodInfo, len(initResp.AuthMethods))
+	for i, m := range initResp.AuthMethods {
+		methods[i] = m.ToProviderInfo()
+	}
+	return methods, nil
+}
+
+func (a *Adapter) Authenticate(ctx context.Context, methodID string) (provider.AuthResult, error) {
+	authCtx, cancel := provider.WithDefaultTimeout(ctx, 2*time.Minute)
+	defer cancel()
+
+	client, initResp, err := a.openAuthClient(authCtx)
+	if err != nil {
+		return provider.AuthResult{}, err
+	}
+	defer func() { _ = client.Close() }()
+
+	chosen := strings.TrimSpace(methodID)
+	if chosen == "" && initResp != nil && len(initResp.AuthMethods) == 1 {
+		chosen = initResp.AuthMethods[0].EffectiveID()
+	}
+	resp, err := client.AuthLogin(authCtx, chosen)
+	if err != nil {
+		return provider.AuthResult{}, err
+	}
+	return provider.AuthResult{
+		MethodID:        chosen,
+		URL:             resp.URL,
+		DeviceCode:      resp.DeviceCode,
+		UserCode:        resp.UserCode,
+		VerificationURI: resp.VerificationURI,
+		Message:         resp.Message,
+	}, nil
+}
+
+func (a *Adapter) Logout(ctx context.Context) error {
+	authCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
+
+	client, _, err := a.openAuthClient(authCtx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+	return client.AuthLogout(authCtx)
 }
 
 type Session struct {
@@ -744,6 +853,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 
 	pt := input.ProviderThread
+	pt.ProviderInstanceID = s.instanceID
 	pt.ProviderSessionID = &s.id
 	pt.Status = domain.ProviderThreadIdle
 	pt.Metadata = s.buildThreadMetadata()

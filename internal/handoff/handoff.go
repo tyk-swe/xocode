@@ -28,6 +28,7 @@ type ResolutionStrategy string
 
 const (
 	StrategyNativeFork      ResolutionStrategy = "native_fork"
+	StrategyNativeReattach  ResolutionStrategy = "native_reattach"
 	StrategyPortableContext ResolutionStrategy = "portable_context"
 )
 
@@ -54,12 +55,17 @@ type ForkStrategyInput struct {
 }
 
 type ProviderSwitchStrategyInput struct {
-	SourceProjection   *domain.ThreadProjection
-	SourceInstanceID   domain.ProviderInstanceID
-	TargetInstanceID   domain.ProviderInstanceID
-	TargetCapabilities domain.ProviderCapabilities
-	MaxChars           int
-	Now                time.Time
+	SourceProjection      *domain.ThreadProjection
+	SourceDriver          domain.ProviderDriverKind
+	SourceInstanceID      domain.ProviderInstanceID
+	SourceSessionStoreKey string
+	SourceProviderThread  *domain.ProviderThread
+	TargetDriver          domain.ProviderDriverKind
+	TargetInstanceID      domain.ProviderInstanceID
+	TargetSessionStoreKey string
+	TargetCapabilities    domain.ProviderCapabilities
+	MaxChars              int
+	Now                   time.Time
 }
 
 var roleTurnItemKind = map[domain.MessageRole]domain.TurnItemType{
@@ -109,11 +115,26 @@ func ResolveProviderSwitchStrategy(input ProviderSwitchStrategyInput) StrategyRe
 			Reason:   "same provider instance continues its conversation",
 		}
 	}
+	if canNativeReattach(input) {
+		return StrategyResolution{
+			Strategy: StrategyNativeReattach,
+			Reason:   "same driver with compatible native session store; re-attaching native thread",
+		}
+	}
 	return StrategyResolution{
 		Strategy: StrategyPortableContext,
 		Reason:   "cross-provider switch requires portable context handoff",
 		Handoff:  BuildHandoffAt(input.SourceProjection, nil, EffectiveBudget(input.MaxChars, input.TargetCapabilities), input.Now),
 	}
+}
+
+func canNativeReattach(input ProviderSwitchStrategyInput) bool {
+	return input.SourceDriver != "" &&
+		input.SourceDriver == input.TargetDriver &&
+		strings.TrimSpace(input.SourceSessionStoreKey) != "" &&
+		strings.TrimSpace(input.SourceSessionStoreKey) == strings.TrimSpace(input.TargetSessionStoreKey) &&
+		input.TargetCapabilities.Turns.SupportsNativeResume &&
+		hasStrongNativeThreadRef(input.SourceProviderThread)
 }
 
 func nativeForkBlocker(input ForkStrategyInput) string {

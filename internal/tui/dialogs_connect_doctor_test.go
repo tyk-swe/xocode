@@ -2,6 +2,7 @@ package tui
 
 import (
 	"errors"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -102,21 +103,206 @@ func TestConnectDialogStatesAndInstallFlow(t *testing.T) {
 func TestConnectSlashAliasesOpenConnectDialog(t *testing.T) {
 	t.Parallel()
 
-	for _, cmd := range []string{"/connect", "/login", "/auth"} {
+	t.Run("/connect", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.registryAgents = []ACPRegistryAgent{
+			{ID: "demo-acp", Name: "Demo Agent", Version: "1.0.0", InstallsAs: acpregistry.KindUVX},
+		}
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/connect")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Connect provider", "Demo Agent", "uvx"}, nil)
+	})
+
+	for _, cmd := range []string{"/login", "/auth"} {
 		t.Run(cmd, func(t *testing.T) {
 			t.Parallel()
 			fb := newFakeBackend()
-			fb.registryAgents = []ACPRegistryAgent{
-				{ID: "demo-acp", Name: "Demo Agent", Version: "1.0.0", InstallsAs: acpregistry.KindUVX},
-			}
 			m := bootModel(t, fb, 120, 36)
 			defer m.Close()
 
 			m = typeText(t, m, cmd)
 			m = sendKey(t, m, press(tea.KeyEnter))
-			assertScreen(t, m, []string{"Connect provider", "Demo Agent", "uvx"}, nil)
+			assertScreen(t, m, []string{"Sign in to provider", "Claude Code", "Codex"}, nil)
 		})
 	}
+}
+
+func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cli login runs via execProcess with isolated env", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "cli",
+				Command:    "claude",
+				Args:       []string{"auth", "login"},
+				Env:        []string{"CLAUDE_CONFIG_DIR=/tmp/claude-work"},
+			}, nil
+		}
+		var capturedCmd string
+		var capturedEnv []string
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		m.execProcess = func(c *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			capturedCmd = strings.Join(c.Args, " ")
+			capturedEnv = c.Env
+			return func() tea.Msg { return cb(nil) }
+		}
+
+		m = typeText(t, m, "/login claude")
+		m = sendKey(t, m, press(tea.KeyEnter))
+
+		if capturedCmd != "claude auth login" {
+			t.Fatalf("expected exec command 'claude auth login', got %q", capturedCmd)
+		}
+		foundEnv := false
+		for _, entry := range capturedEnv {
+			if entry == "CLAUDE_CONFIG_DIR=/tmp/claude-work" {
+				foundEnv = true
+				break
+			}
+		}
+		if !foundEnv {
+			t.Fatalf("expected isolated CLAUDE_CONFIG_DIR in exec env")
+		}
+		assertScreen(t, m, []string{"Finished sign-in for claude"}, nil)
+	})
+
+	t.Run("acp multi-method picker authenticates chosen method", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{ID: "oauth-browser", Name: "Browser OAuth", Type: "oauth", Description: "Sign in with browser"},
+					{ID: "api-key", Name: "API Key", Type: "env_var", Description: "Use API token"},
+				},
+			}, nil
+		}
+		var authedMethod string
+		var savedMethod bool
+		fb.authenticateFn = func(id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error) {
+			authedMethod = methodID
+			savedMethod = saveMethod
+			return provider.AuthResult{MethodID: methodID}, provider.ProbeResult{
+				InstanceID:  id,
+				Driver:      domain.DriverACP,
+				DisplayName: "ACP Local",
+				Installed:   true,
+				Available:   true,
+			}, nil
+		}
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/login acp-local")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Sign in to acp-local", "Browser OAuth", "API Key"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if authedMethod != "oauth-browser" || !savedMethod {
+			t.Fatalf("expected oauth-browser with saveMethod=true, got method=%q save=%v", authedMethod, savedMethod)
+		}
+		assertScreen(t, m, []string{"Signed in to ACP Local"}, nil)
+	})
+
+	t.Run("post-install ACP auth triggers sign-in automatically", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.registryAgents = []ACPRegistryAgent{
+			{ID: "copilot-acp", Name: "Copilot ACP", Version: "1.0.0", InstallsAs: acpregistry.KindBinary},
+		}
+		fb.installAgentFn = func(agentID string) (provider.ProbeResult, error) {
+			return provider.ProbeResult{
+				InstanceID:   domain.ProviderInstanceID(agentID),
+				Driver:       domain.DriverACP,
+				DisplayName:  "Copilot ACP",
+				Installed:    true,
+				Available:    false,
+				AuthRequired: true,
+				AuthMethods: []provider.AuthMethodInfo{
+					{ID: "github-oauth", Name: "GitHub OAuth", Type: "oauth"},
+					{ID: "github-token", Name: "GitHub Token", Type: "env_var"},
+				},
+			}, nil
+		}
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{ID: "github-oauth", Name: "GitHub OAuth", Type: "oauth"},
+					{ID: "github-token", Name: "GitHub Token", Type: "env_var"},
+				},
+			}, nil
+		}
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m, openCmd := m.openConnect()
+		m = runCmd(t, m, openCmd)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Sign in to copilot-acp", "GitHub OAuth", "GitHub Token"}, nil)
+	})
+
+	t.Run("acp terminal-auth requires explicit confirmation before executing command", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{
+						ID:      "term-login",
+						Name:    "Terminal Sign In",
+						Type:    "terminal",
+						Command: "gh",
+						Args:    []string{"auth", "login", "--web"},
+					},
+				},
+			}, nil
+		}
+		var executedCmd string
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		m.execProcess = func(c *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			executedCmd = strings.Join(c.Args, " ")
+			return func() tea.Msg { return cb(nil) }
+		}
+
+		m = typeText(t, m, "/login acp-local")
+		m = sendKey(t, m, press(tea.KeyEnter))
+
+		if executedCmd != "" {
+			t.Fatalf("terminal-auth command must not execute before confirmation, ran %q", executedCmd)
+		}
+		assertScreen(t, m, []string{"Run acp-local sign-in command?", "gh auth login --web", "Run command", "Cancel"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if executedCmd != "" {
+			t.Fatalf("cancelling confirmation must not execute command, ran %q", executedCmd)
+		}
+
+		m = typeText(t, m, "/login acp-local")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Run acp-local sign-in command?", "gh auth login --web"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if executedCmd != "gh auth login --web" {
+			t.Fatalf("expected confirmed terminal-auth command 'gh auth login --web', got %q", executedCmd)
+		}
+		assertScreen(t, m, []string{"Finished sign-in for acp-local"}, nil)
+	})
 }
 
 func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {

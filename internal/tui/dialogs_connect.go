@@ -160,11 +160,20 @@ func (m Model) applyACPAgentInstalled(msg acpAgentInstalledMsg) (Model, tea.Cmd)
 	}
 	m.discoveringModels = true
 	m.recalculateLayout()
+	if msg.probe.InstanceID != "" && !msg.probe.Available && (msg.probe.AuthRequired || len(msg.probe.AuthMethods) > 0) {
+		var loginCmd tea.Cmd
+		m, loginCmd = m.startProviderLogin(msg.probe.InstanceID)
+		return m.syncTranscript(), tea.Batch(
+			m.loadProvidersCmd(),
+			m.discoverModelsCmd(),
+			loginCmd,
+		)
+	}
 	notice := fmt.Sprintf("Connected %s", cmp.Or(providerName(msg.probe), msg.agentID))
 	level := toastSuccess
 	if msg.probe.InstanceID != "" && !msg.probe.Available {
 		level = toastInfo
-		notice = fmt.Sprintf("Installed %s · check /doctor for setup details", cmp.Or(providerName(msg.probe), msg.agentID))
+		notice = fmt.Sprintf("Installed %s · check /login or /doctor for setup details", cmp.Or(providerName(msg.probe), msg.agentID))
 	}
 	toastCmd := m.setToast(level, notice)
 	return m.syncTranscript(), tea.Batch(

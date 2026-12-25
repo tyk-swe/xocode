@@ -248,7 +248,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, onePassword); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if a.registry, err = buildRegistry(cfg, oc.extraAdapters, a.secrets.Reveal); err != nil {
+	if a.registry, err = buildRegistry(cfg, a.secrets, oc.extraAdapters); err != nil {
 		return nil, err
 	}
 	if a.attachments, err = attachment.New(cfg.HomeDir); err != nil {
@@ -537,11 +537,7 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 func (a *App) prepareProviderReloadLocked(next config.Config) (preparedProviderReload, error) {
 	locals := next.DiscoverLocalProviders()
 	effective := next.WithLocalProviders(locals)
-	var reveal provider.SecretRevealer
-	if a.secrets != nil {
-		reveal = a.secrets.Reveal
-	}
-	adapters, err := buildAdapters(effective, a.extraAdapters, reveal)
+	adapters, err := buildAdapters(effective, a.secrets, a.extraAdapters)
 	if err != nil {
 		return preparedProviderReload{}, err
 	}
@@ -1026,6 +1022,7 @@ func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {
 
 func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 	res.Models = cloneModelInfos(res.Models)
+	res.AuthMethods = slices.Clone(res.AuthMethods)
 	return res
 }
 
@@ -1043,8 +1040,8 @@ func (a *App) DeleteTempSecret(_ context.Context, path string) error {
 	return a.secrets.DeleteTempFile(path)
 }
 
-func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter, reveal provider.SecretRevealer) (*provider.Registry, error) {
-	adapters, err := buildAdapters(cfg, extra, reveal)
+func buildRegistry(cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) (*provider.Registry, error) {
+	adapters, err := buildAdapters(cfg, secretStore, extra)
 	if err != nil {
 		return nil, err
 	}
@@ -1078,59 +1075,107 @@ func (a *App) isRepoConfigTrusted(ctx context.Context, repoRoot, trustHash strin
 	return false
 }
 
+func hasExplicitGitHubTokenSecretEnv(secretEnv map[string]domain.SecretRef) bool {
+	for k, ref := range secretEnv {
+		if strings.TrimSpace(string(ref)) == "" {
+			continue
+		}
+		switch k {
+		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) resolveSessionEnv(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error) {
 	if a == nil || a.githubAccounts == nil || strings.TrimSpace(cwd) == "" {
 		return nil, nil
 	}
-	if prov, ok := a.Config().Providers[instanceID]; ok && provider.HasExplicitGitHubTokenMap(prov.Env) {
+	if prov, ok := a.Config().Providers[instanceID]; ok && (provider.HasExplicitGitHubTokenMap(prov.Env) || hasExplicitGitHubTokenSecretEnv(prov.SecretEnv)) {
 		return nil, nil
 	}
 	return a.githubAccounts.ResolveEnv(ctx, cwd, forge.Remote{})
 }
 
-func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter, reveal provider.SecretRevealer) ([]provider.ProviderAdapter, error) {
+func buildAdapters(cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
+	var reveal provider.SecretRevealer
+	if secretStore != nil {
+		reveal = secretStore.Reveal
+	}
 	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[id]
 		if !p.IsEnabled() {
 			continue
 		}
-		var env []string
-		if len(p.Env) > 0 {
-			env = make([]string, 0, len(p.Env))
-			for _, k := range slices.Sorted(maps.Keys(p.Env)) {
-				env = append(env, k+"="+p.Env[k])
+		envMap, sessionStoreKey := resolveProviderStaticEnv(p)
+		env := FormatEnvOverrides(envMap)
+		var cliEnvResolver func(context.Context) ([]string, error)
+		var acpEnvResolver func(context.Context) (map[string]string, error)
+		if len(p.SecretEnv) > 0 {
+			pCopy := p
+			cliEnvResolver = func(ctx context.Context) ([]string, error) {
+				resolved, _, err := ResolveProviderEnv(ctx, pCopy, secretStore)
+				if err != nil {
+					return nil, err
+				}
+				return FormatEnvOverrides(resolved), nil
+			}
+			acpEnvResolver = func(ctx context.Context) (map[string]string, error) {
+				resolved, _, err := ResolveProviderEnv(ctx, pCopy, secretStore)
+				if err != nil {
+					return nil, err
+				}
+				return resolved, nil
 			}
 		}
 		var adapter provider.ProviderAdapter
 		switch p.Driver {
 		case domain.DriverClaude:
 			adapter = claude.NewAdapter(claude.Config{
-				InstanceID:   id,
-				DisplayName:  p.DisplayName,
-				Binary:       p.Command,
-				ExtraArgs:    slices.Clone(p.Args),
-				Env:          env,
-				RevealSecret: reveal,
-				DefaultModel: p.DefaultModel,
-				Models:       slices.Clone(p.Models),
+				InstanceID:      id,
+				DisplayName:     p.DisplayName,
+				Binary:          p.Command,
+				ExtraArgs:       slices.Clone(p.Args),
+				Env:             env,
+				RevealSecret:    reveal,
+				EnvResolver:     cliEnvResolver,
+				SessionStoreKey: sessionStoreKey,
+				DefaultModel:    p.DefaultModel,
+				Models:          slices.Clone(p.Models),
 			})
 		case domain.DriverCodex:
 			adapter = codex.NewAdapter(codex.Config{
-				InstanceID:   id,
-				DisplayName:  p.DisplayName,
-				Binary:       p.Command,
-				ExtraArgs:    slices.Clone(p.Args),
-				Env:          env,
-				RevealSecret: reveal,
-				DefaultModel: p.DefaultModel,
-				Models:       slices.Clone(p.Models),
+				InstanceID:      id,
+				DisplayName:     p.DisplayName,
+				Binary:          p.Command,
+				ExtraArgs:       slices.Clone(p.Args),
+				Env:             env,
+				RevealSecret:    reveal,
+				EnvResolver:     cliEnvResolver,
+				SessionStoreKey: sessionStoreKey,
+				DefaultModel:    p.DefaultModel,
+				Models:          slices.Clone(p.Models),
 			})
 		default:
 			if !p.Driver.SpeaksACP() {
 				return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
 			}
-			adapter = acp.NewAdapterFromConfig(id, p).WithRevealSecret(reveal)
+			adapter = acp.NewAdapter(acp.Config{
+				InstanceID:   id,
+				DisplayName:  p.DisplayName,
+				Command:      p.Command,
+				Args:         slices.Clone(p.Args),
+				Env:          maps.Clone(envMap),
+				RevealSecret: reveal,
+				EnvResolver:  acpEnvResolver,
+				DefaultModel: p.DefaultModel,
+				Models:       slices.Clone(p.Models),
+				Workdir:      p.Workdir,
+				Driver:       p.Driver,
+				AuthMethod:   p.AuthMethod,
+			})
 		}
 		adapters = append(adapters, adapter)
 	}

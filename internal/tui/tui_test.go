@@ -153,6 +153,9 @@ type fakeBackend struct {
 	listRegistryCalls   int
 	installAgentFn      func(agentID string) (provider.ProbeResult, error)
 	installedAgents     []string
+	prepareLoginFn      func(instanceID domain.ProviderInstanceID) (provider.LoginPlan, error)
+	authenticateFn      func(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
+	logoutFn            func(instanceID domain.ProviderInstanceID) (provider.ProbeResult, error)
 	listProvidersCalls  int
 	discoverModelCalls  int
 	mutationOrder       []string
@@ -1590,6 +1593,52 @@ func (f *fakeBackend) InstallACPRegistryAgent(_ context.Context, agentID string)
 	f.providers = append(f.providers, probe)
 	f.mu.Unlock()
 	return probe, nil
+}
+
+func (f *fakeBackend) PrepareProviderLogin(_ context.Context, instanceID domain.ProviderInstanceID) (provider.LoginPlan, error) {
+	f.mu.Lock()
+	fn := f.prepareLoginFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(instanceID)
+	}
+	return provider.LoginPlan{
+		InstanceID: instanceID,
+		Mode:       "cli",
+		Command:    "true",
+	}, nil
+}
+
+func (f *fakeBackend) AuthenticateProvider(_ context.Context, instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error) {
+	f.mu.Lock()
+	fn := f.authenticateFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(instanceID, methodID, saveMethod)
+	}
+	probe := provider.ProbeResult{
+		InstanceID: instanceID,
+		Available:  true,
+		Installed:  true,
+	}
+	return provider.AuthResult{
+		MethodID: methodID,
+	}, probe, nil
+}
+
+func (f *fakeBackend) LogoutProvider(_ context.Context, instanceID domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	f.mu.Lock()
+	fn := f.logoutFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(instanceID)
+	}
+	return provider.ProbeResult{
+		InstanceID:   instanceID,
+		Installed:    true,
+		Available:    false,
+		AuthRequired: true,
+	}, nil
 }
 
 func (f *fakeBackend) Subscribe(context.Context) (<-chan Event, func(), error) {

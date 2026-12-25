@@ -1,0 +1,350 @@
+package app
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/secrets"
+)
+
+func TestResolveProviderEnvInjectsIsolationAndResolvedSecrets(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	secretStore, err := secrets.New(tmp, nil)
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	ref, err := secretStore.Put(ctx, "sk-ant-test-secret-value")
+	if err != nil {
+		t.Fatalf("secretStore.Put: %v", err)
+	}
+
+	claudeDir := filepath.Join(tmp, "claude-work")
+	env, storeKey, err := ResolveProviderEnv(ctx, config.ProviderInstanceConfig{
+		Driver:    domain.DriverClaude,
+		ConfigDir: claudeDir,
+		SecretEnv: map[string]domain.SecretRef{
+			"ANTHROPIC_API_KEY": ref,
+		},
+	}, secretStore)
+	if err != nil {
+		t.Fatalf("ResolveProviderEnv claude: %v", err)
+	}
+	if env["CLAUDE_CONFIG_DIR"] != claudeDir {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR=%q, got %q", claudeDir, env["CLAUDE_CONFIG_DIR"])
+	}
+	if env["ANTHROPIC_API_KEY"] != "sk-ant-test-secret-value" {
+		t.Fatalf("expected resolved secret in env, got %q", env["ANTHROPIC_API_KEY"])
+	}
+	if storeKey == "" {
+		t.Fatalf("expected non-empty claude session store key")
+	}
+
+	baseCodex := filepath.Join(tmp, "codex-base")
+	shadowCodex := filepath.Join(tmp, "codex-shadow")
+	if err := os.MkdirAll(filepath.Join(baseCodex, "sessions"), 0o700); err != nil {
+		t.Fatalf("mkdir base codex: %v", err)
+	}
+	_, baseKey, err := ResolveProviderEnv(ctx, config.ProviderInstanceConfig{
+		Driver:    domain.DriverCodex,
+		ConfigDir: baseCodex,
+	}, secretStore)
+	if err != nil {
+		t.Fatalf("ResolveProviderEnv codex base: %v", err)
+	}
+	shadowEnv, shadowKey, err := ResolveProviderEnv(ctx, config.ProviderInstanceConfig{
+		Driver:     domain.DriverCodex,
+		ConfigDir:  baseCodex,
+		ShadowHome: shadowCodex,
+	}, secretStore)
+	if err != nil {
+		t.Fatalf("ResolveProviderEnv codex shadow: %v", err)
+	}
+	if shadowEnv["CODEX_HOME"] != shadowCodex {
+		t.Fatalf("expected CODEX_HOME=%q, got %q", shadowCodex, shadowEnv["CODEX_HOME"])
+	}
+	if baseKey != shadowKey {
+		t.Fatalf("expected matching session store keys for base (%q) and shadow (%q)", baseKey, shadowKey)
+	}
+}
+
+func TestBuildAdaptersSetsNativeSessionStoreKeys(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	baseCodex := filepath.Join(tmp, "codex-base")
+	shadowCodex := filepath.Join(tmp, "codex-shadow")
+	secretStore, err := secrets.New(tmp, nil)
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+
+	enabled := true
+	cfg := config.DefaultConfig(tmp)
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"codex-a": {
+			Driver:    domain.DriverCodex,
+			Enabled:   &enabled,
+			ConfigDir: baseCodex,
+		},
+		"codex-b": {
+			Driver:     domain.DriverCodex,
+			Enabled:    &enabled,
+			ConfigDir:  baseCodex,
+			ShadowHome: shadowCodex,
+		},
+	}
+
+	adapters, _ := buildAdapters(cfg, secretStore, nil)
+	var keyA, keyB string
+	for _, a := range adapters {
+		ssp, ok := a.(provider.NativeSessionStoreProvider)
+		if !ok {
+			t.Fatalf("expected adapter %s to implement NativeSessionStoreProvider", a.InstanceID())
+		}
+		switch a.InstanceID() {
+		case "codex-a":
+			keyA = ssp.NativeSessionStoreKey()
+		case "codex-b":
+			keyB = ssp.NativeSessionStoreKey()
+		}
+	}
+	if keyA == "" || keyA != keyB {
+		t.Fatalf("expected matching session store keys for codex-a (%q) and codex-b (%q)", keyA, keyB)
+	}
+}
+
+func TestPrepareProviderLoginNeverLeaksProcessEnvOrSecretEnv(t *testing.T) {
+	t.Setenv("XOCODE_DAEMON_SENTINEL", "daemon-only-secret-value")
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	secretStore, err := secrets.New(tmp, nil)
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	secretVal := "sk-ant-resolved-secret-must-not-leak"
+	ref, err := secretStore.Put(ctx, secretVal)
+	if err != nil {
+		t.Fatalf("secretStore.Put: %v", err)
+	}
+
+	claudeDir := filepath.Join(tmp, "claude-work")
+	enabled := true
+	cfg := config.DefaultConfig(tmp)
+	cfg.Defaults.Provider = "claude-work"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude-work": {
+			Driver:    domain.DriverClaude,
+			Enabled:   &enabled,
+			ConfigDir: claudeDir,
+			Env: map[string]string{
+				"ANTHROPIC_BASE_URL": "https://proxy.example.test",
+				"LEAKY_API_TOKEN":    "raw-token-must-not-leak",
+				"REF_IN_ENV":         "op://vault/item/field",
+			},
+			SecretEnv: map[string]domain.SecretRef{
+				"ANTHROPIC_API_KEY": ref,
+			},
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	a, err := Open(ctx, WithHomeDir(tmp), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	plan, err := a.PrepareProviderLogin(ctx, "claude-work")
+	if err != nil {
+		t.Fatalf("PrepareProviderLogin: %v", err)
+	}
+	if plan.Mode != "cli" {
+		t.Fatalf("expected mode=cli, got %q", plan.Mode)
+	}
+	if !slices.Contains(plan.Env, "CLAUDE_CONFIG_DIR="+claudeDir) {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR in LoginPlan.Env, got %v", plan.Env)
+	}
+	if !slices.Contains(plan.Env, "ANTHROPIC_BASE_URL=https://proxy.example.test") {
+		t.Fatalf("expected non-secret ANTHROPIC_BASE_URL in LoginPlan.Env, got %v", plan.Env)
+	}
+	joined := strings.Join(plan.Env, "\n")
+	for _, forbidden := range []string{
+		"XOCODE_DAEMON_SENTINEL",
+		"daemon-only-secret-value",
+		"ANTHROPIC_API_KEY",
+		secretVal,
+		"LEAKY_API_TOKEN",
+		"raw-token-must-not-leak",
+		"REF_IN_ENV",
+		"op://vault/item/field",
+		"PATH=",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("LoginPlan.Env must not leak %q, got %v", forbidden, plan.Env)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		fakeACP := filepath.Join(tmp, "fake-acp")
+		script := "#!/bin/sh\nwhile IFS= read -r line; do\n" +
+			"case \"$line\" in\n" +
+			"*'\"method\":\"initialize\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"authMethods\":[{\"id\":\"oauth\",\"name\":\"OAuth\",\"type\":\"oauth\"}]}}' ;;\n" +
+			"esac\n" +
+			"done\n"
+		if err := os.WriteFile(fakeACP, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake-acp: %v", err)
+		}
+		if _, err := a.UpdateConfig(func(c *config.Config) error {
+			c.Providers["acp-work"] = config.ProviderInstanceConfig{
+				Driver:  domain.DriverACP,
+				Enabled: &enabled,
+				Command: fakeACP,
+				Env: map[string]string{
+					"ACP_SAFE_VAR": "1",
+				},
+				SecretEnv: map[string]domain.SecretRef{
+					"ACP_TOKEN": ref,
+				},
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("UpdateConfig acp-work: %v", err)
+		}
+		acpPlan, err := a.PrepareProviderLogin(ctx, "acp-work")
+		if err != nil {
+			t.Fatalf("PrepareProviderLogin acp-work: %v", err)
+		}
+		if acpPlan.Mode != "acp" {
+			t.Fatalf("expected mode=acp, got %q", acpPlan.Mode)
+		}
+		if len(acpPlan.Env) != 0 {
+			t.Fatalf("expected empty LoginPlan.Env for acp mode, got %v", acpPlan.Env)
+		}
+		if len(acpPlan.AuthMethods) != 1 || acpPlan.AuthMethods[0].ID != "oauth" {
+			t.Fatalf("expected discovered oauth method, got %+v", acpPlan.AuthMethods)
+		}
+	}
+}
+
+func TestUpdateConfigDoesNotBlockOnOpSecretResolution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test runs on unix")
+	}
+
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir bin: %v", err)
+	}
+	opMarker := filepath.Join(tmp, "op-called")
+	fakeOp := filepath.Join(binDir, "op")
+	if err := os.WriteFile(fakeOp, []byte("#!/bin/sh\ntouch "+opMarker+"\nsleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write fake op: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("OP_CONNECT_HOST", "")
+	t.Setenv("OP_CONNECT_TOKEN", "")
+
+	ctx := context.Background()
+	a, err := Open(ctx, WithHomeDir(tmp), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	enabled := true
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.UpdateConfig(func(c *config.Config) error {
+			if c.Providers == nil {
+				c.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+			}
+			c.Providers["claude-op"] = config.ProviderInstanceConfig{
+				Driver:  domain.DriverClaude,
+				Enabled: &enabled,
+				SecretEnv: map[string]domain.SecretRef{
+					"ANTHROPIC_API_KEY": "op://vault/item/field",
+				},
+			}
+			return nil
+		})
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("UpdateConfig hung waiting on op:// secret resolution while holding cfgMu")
+	}
+
+	if _, err := os.Stat(opMarker); !os.IsNotExist(err) {
+		t.Fatalf("expected UpdateConfig not to invoke op CLI eagerly")
+	}
+}
+
+func TestLogoutProviderRunsCLIForClaudeWithIsolatedConfigDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test runs on unix")
+	}
+	t.Parallel()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	claudeDir := filepath.Join(tmp, "claude-iso")
+	marker := filepath.Join(tmp, "logout.log")
+	fakeClaude := filepath.Join(tmp, "fake-claude")
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0 (Claude Code)'; exit 0; fi\necho \"$1|$CLAUDE_CONFIG_DIR\" >> " + marker + "\nexit 0\n"
+	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-claude: %v", err)
+	}
+
+	enabled := true
+	cfg := config.DefaultConfig(tmp)
+	cfg.Defaults.Provider = "claude-iso"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude-iso": {
+			Driver:    domain.DriverClaude,
+			Enabled:   &enabled,
+			Command:   fakeClaude,
+			ConfigDir: claudeDir,
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	a, err := Open(ctx, WithHomeDir(tmp), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	if _, err := a.LogoutProvider(ctx, "claude-iso"); err != nil {
+		t.Fatalf("LogoutProvider: %v", err)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		t.Fatalf("read logout marker: %v", err)
+	}
+	if !strings.Contains(string(data), "logout|"+claudeDir) {
+		t.Fatalf("expected claude logout invoked with CLAUDE_CONFIG_DIR=%s, got %q", claudeDir, string(data))
+	}
+}
