@@ -83,12 +83,18 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	setupTimeout := cmp.Or(cfg.ProviderSetupTimeout, defaultProviderSetupTimeout)
 	interruptTimeout := cmp.Or(cfg.InterruptTimeout, defaultInterruptTimeout)
 	e := &Engine{
-		commandExecutor: &commandExecutor{store: cfg.Store, sink: NewEventSink(cfg.Store), clock: clock, threadLocks: make(map[domain.ThreadID]*sync.Mutex)},
-		health:          health,
-		fail:            fail,
-		stallTimeout:    cmp.Or(cfg.StallTimeout, defaultStallTimeout),
-		ctx:             ctx,
-		cancel:          cancel,
+		commandExecutor: &commandExecutor{
+			store:       cfg.Store,
+			sink:        NewEventSink(cfg.Store),
+			clock:       clock,
+			threadLocks: make(map[domain.ThreadID]*sync.Mutex),
+			streamCache: make(map[domain.ThreadID]domain.ThreadProjection),
+		},
+		health:       health,
+		fail:         fail,
+		stallTimeout: cmp.Or(cfg.StallTimeout, defaultStallTimeout),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	e.sessions = newSessionManager(e, cfg.Tools)
 	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval)
@@ -238,6 +244,7 @@ func (e *Engine) Close(ctx context.Context) error {
 		cancel()
 	}
 	e.sink.Close()
+	e.clearCachedProjections()
 	return nil
 }
 

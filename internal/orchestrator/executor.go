@@ -13,14 +13,17 @@ import (
 )
 
 type commandExecutor struct {
-	cancelStart   func(domain.ThreadID, domain.RunID)
-	respondSecret func(domain.RuntimeRequestID, SecretResponse) bool
-	store         *store.Store
-	sink          *EventSink
-	clock         func() time.Time
-	policy        CommandPolicy
-	locksMu       sync.Mutex
-	threadLocks   map[domain.ThreadID]*sync.Mutex
+	cancelStart    func(domain.ThreadID, domain.RunID)
+	respondSecret  func(domain.RuntimeRequestID, SecretResponse) bool
+	loadProjection func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
+	store          *store.Store
+	sink           *EventSink
+	clock          func() time.Time
+	policy         CommandPolicy
+	locksMu        sync.Mutex
+	threadLocks    map[domain.ThreadID]*sync.Mutex
+	cacheMu        sync.Mutex
+	streamCache    map[domain.ThreadID]domain.ThreadProjection
 }
 
 type commandScope struct {
@@ -119,6 +122,7 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 		input.include(state.child)
 	}
 	input.include(state.target)
+	e.evictCachedProjections(base.ThreadID, scope.source, scope.create)
 	res, err := e.sink.Commit(ctx, input)
 	if err != nil || res.DuplicateReceipt {
 		cleanup := state.workspace.discard(ctx)
@@ -156,6 +160,48 @@ func (e *commandExecutor) amendThread(ctx context.Context, threadID domain.Threa
 }
 
 func (e *commandExecutor) now() time.Time { return e.clock().UTC() }
+
+func (e *commandExecutor) takeCachedProjection(threadID domain.ThreadID) (domain.ThreadProjection, bool) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	proj, ok := e.streamCache[threadID]
+	if ok {
+		delete(e.streamCache, threadID)
+	}
+	return proj, ok
+}
+
+func (e *commandExecutor) putCachedProjection(threadID domain.ThreadID, proj domain.ThreadProjection) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	if e.streamCache == nil {
+		e.streamCache = make(map[domain.ThreadID]domain.ThreadProjection)
+	}
+	e.streamCache[threadID] = proj
+}
+
+func (e *commandExecutor) evictCachedProjections(ids ...domain.ThreadID) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	for _, id := range ids {
+		if id != "" {
+			delete(e.streamCache, id)
+		}
+	}
+}
+
+func (e *commandExecutor) clearCachedProjections() {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	clear(e.streamCache)
+}
+
+func (e *commandExecutor) getProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error) {
+	if e.loadProjection != nil {
+		return e.loadProjection(ctx, threadID)
+	}
+	return e.store.Projections().Get(ctx, threadID)
+}
 
 func (e *commandExecutor) lockThread(threadID domain.ThreadID) func() {
 	e.locksMu.Lock()
@@ -310,6 +356,7 @@ func (e *commandExecutor) updateThread(ctx context.Context, threadID domain.Thre
 	}
 	var input CommitInput
 	input.include(change)
+	e.evictCachedProjections(threadID)
 	_, err = e.sink.Commit(ctx, input)
 	return err
 }

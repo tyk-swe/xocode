@@ -414,6 +414,7 @@ func (w *Workspaces) deleteThreadCheckpointRefs(ctx context.Context, threadID do
 func (e *Workspaces) purgeDeletedThread(ctx context.Context, threadID domain.ThreadID) error {
 	unlock := e.lockThread(threadID)
 	defer unlock()
+	e.evictCachedProjections(threadID)
 	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt == nil {
 		return err
