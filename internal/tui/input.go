@@ -271,7 +271,7 @@ func (m Model) statusRight() []string {
 		hints = append(hints, ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)+" "+oneLine(label)))
 	}
 	if waiting := m.threadsAwaitingInput(); waiting > 0 {
-		hints = append(hints, ui.Fg(palette.Warning).Render(fmt.Sprintf("%d waiting %s l", waiting, keymap.LeaderKey)))
+		hints = append(hints, ui.Fg(palette.Warning).Render(fmt.Sprintf("%d waiting alt+w", waiting)))
 	}
 	return append(hints, keyHint(palette, "ctrl+p", "commands"))
 }

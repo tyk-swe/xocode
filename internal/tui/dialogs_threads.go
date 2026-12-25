@@ -21,15 +21,17 @@ import (
 const (
 	categoryPinned   = "Pinned"
 	categoryActive   = "Active"
+	categoryWorking  = "Working"
 	categoryToday    = "Today"
 	categorySettled  = "Settled"
 	categoryArchived = "Archived"
 	categoryThreads  = "Threads"
 	categoryProjects = "Projects"
 
-	threadsTab    = "threads"
-	projectsTab   = "projects"
-	switcherWidth = 96
+	threadsTab        = "threads"
+	projectsTab       = "projects"
+	switcherWidth     = 96
+	workingThreadsKey = "working-threads:"
 )
 
 var statusPillLabels = map[domain.ThreadStatusPill]string{
@@ -243,36 +245,91 @@ func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {
 func threadStateRank(t domain.ThreadShell) (int, string) {
 	switch {
 	case t.ArchivedAt != nil:
-		return 3, categoryArchived
+		return 4, categoryArchived
 	case t.Settled:
-		return 2, categorySettled
+		return 3, categorySettled
 	case t.Pinned:
 		return 0, categoryPinned
+	case isWorkingThread(t):
+		return 2, categoryWorking
 	default:
 		return 1, ""
 	}
 }
 
+func (m Model) workingThreadsToggleItem(count int) dialog.Item[intent] {
+	hint := "▸"
+	if m.expandWorkingThreads {
+		hint = "▾"
+	}
+	return dialog.Item[intent]{
+		Key:        workingThreadsKey,
+		Category:   categoryWorking,
+		Title:      fmt.Sprintf("Working (%d)", count),
+		Hint:       hint,
+		BrowseOnly: true,
+		KeepOpen:   true,
+		Intent: func(m Model) (Model, tea.Cmd) {
+			m.expandWorkingThreads = !m.expandWorkingThreads
+			return m, nil
+		},
+	}
+}
+
 func (m Model) threadItems() []dialog.Item[intent] {
-	threads := m.listedThreads(m.showArchived)
+	threads := m.triageOrderedThreads(m.showArchived)
+	if m.searchProject {
+		activeProject := m.activeProjectID()
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			return t.ProjectID != activeProject
+		})
+	}
 	if m.groupThreads {
 		return m.groupedThreadItems(threads)
 	}
 	arranged := slices.ContainsFunc(threads, func(t domain.ThreadShell) bool {
 		return !t.Pinned && t.ManualOrder != 0
 	})
+	hasWorking := slices.ContainsFunc(threads, func(t domain.ThreadShell) bool {
+		rank, _ := threadStateRank(t)
+		return rank == 2
+	})
+	hasAttention := slices.ContainsFunc(threads, func(t domain.ThreadShell) bool {
+		rank, _ := threadStateRank(t)
+		return rank == 1 && (t.PendingRuntimeRequest != nil || m.unread[t.ID])
+	})
 	category := func(t domain.ThreadShell) string {
 		if _, state := threadStateRank(t); state != "" {
 			return state
 		}
-		if arranged {
+		if arranged || hasWorking || hasAttention {
 			return categoryActive
 		}
 		return m.dayLabel(t.UpdatedAt)
 	}
-	items := make([]dialog.Item[intent], len(threads))
-	for i, thread := range domain.SortThreadShells(threads) {
-		items[i] = m.threadItem(thread, category(thread), m.projectTitle(thread.ProjectID))
+	var workingCount int
+	for _, thread := range threads {
+		if rank, _ := threadStateRank(thread); rank == 2 {
+			workingCount++
+		}
+	}
+	items := make([]dialog.Item[intent], 0, len(threads)+1)
+	workingToggleInserted := false
+	for _, thread := range threads {
+		rank, _ := threadStateRank(thread)
+		if rank == 2 {
+			if !workingToggleInserted {
+				items = append(items, m.workingThreadsToggleItem(workingCount))
+				workingToggleInserted = true
+			}
+			item := m.threadItem(thread, categoryWorking, m.projectTitle(thread.ProjectID))
+			if !m.expandWorkingThreads {
+				item.SearchOnly = true
+			}
+			items = append(items, item)
+			continue
+		}
+		items = append(items, m.threadItem(thread, category(thread), m.projectTitle(thread.ProjectID)))
 	}
 	return items
 }

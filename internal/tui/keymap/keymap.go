@@ -32,6 +32,12 @@ const (
 	ThreadFork            ID = "thread.fork"
 	ThreadMergeBack       ID = "thread.merge-back"
 	ThreadsOpen           ID = "threads.open"
+	ThreadNext            ID = "thread.next"
+	ThreadPrev            ID = "thread.previous"
+	ThreadRecent          ID = "thread.recent"
+	NavBack               ID = "navigation.back"
+	NavForward            ID = "navigation.forward"
+	ThreadWaiting         ID = "thread.waiting"
 	OpenProject           ID = "open.open"
 	ProjectAdd            ID = "project.add"
 	ProjectInit           ID = "project.init"
@@ -86,6 +92,7 @@ const (
 	InputPasteImage       ID = "input.paste_image"
 	InputNewline          ID = "input.newline"
 	InputAlternate        ID = "input.alternate"
+	InputBackground       ID = "input.background"
 	ScrollPageUp          ID = "transcript.page_up"
 	ScrollPageDown        ID = "transcript.page_down"
 	ScrollHalfUp          ID = "transcript.half_up"
@@ -165,6 +172,12 @@ var commands = []Command{
 	{ID: ThreadNew, Category: CategoryThread, Title: "New thread", Leader: "n", Hint: "new", Slash: "new", Args: "[title]", Suggested: true},
 	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch] [base]"},
 	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
+	{ID: ThreadNext, Category: CategoryThread, Title: "Next thread", Keys: []string{"ctrl+tab", "alt+."}},
+	{ID: ThreadPrev, Category: CategoryThread, Title: "Previous thread", Keys: []string{"ctrl+shift+tab", "alt+,"}},
+	{ID: ThreadRecent, Category: CategoryThread, Title: "Switch to recent thread", Keys: []string{"alt+r"}},
+	{ID: NavBack, Category: CategoryThread, Title: "Navigate back", Keys: []string{"alt+-", "ctrl+alt+left"}},
+	{ID: NavForward, Category: CategoryThread, Title: "Navigate forward", Keys: []string{"alt+=", "ctrl+alt+right"}},
+	{ID: ThreadWaiting, Category: CategoryThread, Title: "Next waiting thread", Leader: "w", Hint: "waiting", Keys: []string{"alt+w"}},
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
 	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project rules", Slash: "init", Args: "[--force]"},
@@ -183,6 +196,7 @@ var commands = []Command{
 	{ID: RunSteer, Category: CategoryPrompt, Title: "Steer the running turn", Slash: "steer", Args: "<instruction>", NeedsArgs: true, Hidden: true},
 	{ID: RunQueue, Category: CategoryPrompt, Title: "Queue a follow-up", Slash: "queue", Args: "<message>", NeedsArgs: true, Hidden: true},
 	{ID: InputAlternate, Scope: Composer, Category: CategoryPrompt, Title: "Send as the other follow-up, steer or queue", Leader: "enter", Hint: "other follow-up"},
+	{ID: InputBackground, Scope: Composer, Category: CategoryPrompt, Title: "Send in background or advance to next thread", Keys: []string{"ctrl+enter", "alt+n"}},
 	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the next queued prompt", Keys: []string{"alt+s"}},
 	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}},
 	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
@@ -194,7 +208,7 @@ var commands = []Command{
 	{ID: ComposerEditor, Scope: Composer, Category: CategoryPrompt, Title: "Edit prompt in external editor", Leader: "v", Hint: "editor", Keys: []string{"alt+e"}, Slash: "editor", Args: "[text]"},
 	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true},
 	{ID: InputPasteImage, Scope: Composer, Category: CategoryPrompt, Title: "Paste an image from the clipboard", Keys: []string{"ctrl+v", "alt+v"}, Slash: "paste-image"},
-	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},
+	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "alt+enter"}, Hidden: true},
 
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
 	{ID: ProvidersOpen, Category: CategoryModel, Title: "Switch provider", Slash: "provider", Args: "[instance] [model]", Hidden: true},

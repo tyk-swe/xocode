@@ -68,6 +68,7 @@ type (
 		projection domain.ThreadProjection
 		revision   uint64
 		origin     viewOrigin
+		background bool
 		err        error
 		lost       restore
 	}
@@ -313,14 +314,14 @@ func (m Model) subscribeCmd(withSnapshot bool) tea.Cmd {
 	})
 }
 
-func (m Model) createThreadCmd(input CreateThreadInput, lost restore) tea.Cmd {
+func (m Model) createThreadCmd(input CreateThreadInput, lost restore, background bool) tea.Cmd {
 	revision, origin := m.nextRevision(), m.origin()
 	if !lost.hasOrigin {
 		lost.origin, lost.hasOrigin = origin, true
 	}
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.CreateThread(ctx, input)
-		return threadCreatedMsg{projection: proj, revision: revision, origin: origin, err: err, lost: lost}
+		return threadCreatedMsg{projection: proj, revision: revision, origin: origin, background: background, err: err, lost: lost}
 	})
 }
 
