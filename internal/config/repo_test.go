@@ -1,12 +1,16 @@
 package config_test
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/BurntSushi/toml"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -325,12 +329,14 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects escaping instruction paths and symlinks", func(t *testing.T) {
+	t.Run("rejects escaping or invalid instruction patterns statically and defers symlink checks to resolution", func(t *testing.T) {
 		t.Parallel()
 		for _, raw := range []string{
 			`instructions = ["../outside.md"]`,
 			`instructions = ["/etc/passwd"]`,
 			`instructions = ["~/secret.md"]`,
+			`instructions = ["C:\\secret.md"]`,
+			`instructions = ["[unclosed"]`,
 			`instructions = "../outside.md"`,
 		} {
 			dir := t.TempDir()
@@ -354,8 +360,104 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte("instructions = [\"*.md\"]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, err := config.LoadRepoConfig(repoDir); err == nil || !strings.Contains(err.Error(), "escaping") {
-			t.Fatalf("expected symlink escape error, got %v", err)
+		if _, _, found, err := config.LoadRepoConfig(repoDir); err != nil || !found {
+			t.Fatalf("LoadRepoConfig should validate glob syntax statically without walking repo, got found=%v err=%v", found, err)
+		}
+		if _, err := config.ResolveInstructions(config.ResolveInstructionsInput{WorkspaceRoot: repoDir}); err == nil || !strings.Contains(err.Error(), "escaping") {
+			t.Fatalf("expected symlink escape error during ResolveInstructions, got %v", err)
+		}
+	})
+
+	t.Run("distinguishes inline text from instruction paths", func(t *testing.T) {
+		t.Parallel()
+		for _, inline := range []string{
+			"https://example.com/style.md",
+			"Why?",
+			"[strict]",
+			"*important*",
+			"~10ms",
+		} {
+			dir := t.TempDir()
+			body := fmt.Sprintf("instructions = %q\n", inline)
+			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, found, err := config.LoadRepoConfig(dir)
+			if err != nil || !found {
+				t.Fatalf("LoadRepoConfig(%q) failed: found=%v err=%v", inline, found, err)
+			}
+			if cfg.Instructions.Inline != inline || len(cfg.Instructions.Globs) != 0 {
+				t.Fatalf("expected %q to parse as inline text, got %+v", inline, cfg.Instructions)
+			}
+		}
+
+		for _, glob := range []string{
+			"STYLE.md",
+			"docs/*.md",
+			"docs/rules",
+			"*.txt",
+		} {
+			dir := t.TempDir()
+			body := fmt.Sprintf("instructions = %q\n", glob)
+			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, _, found, err := config.LoadRepoConfig(dir)
+			if err != nil || !found {
+				t.Fatalf("LoadRepoConfig(%q) failed: found=%v err=%v", glob, found, err)
+			}
+			if cfg.Instructions.Inline != "" || !slices.Equal(cfg.Instructions.Globs, []string{glob}) {
+				t.Fatalf("expected %q to parse as glob, got %+v", glob, cfg.Instructions)
+			}
+		}
+	})
+
+	t.Run("round-trips RepoInstructions through TOML encoding", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			in   config.RepoConfig
+		}{
+			{
+				name: "empty instructions omitted",
+				in:   config.RepoConfig{DefaultModel: "test-model"},
+			},
+			{
+				name: "inline instructions",
+				in: config.RepoConfig{
+					DefaultModel: "test-model",
+					Instructions: config.RepoInstructions{Inline: "Keep diffs small.\nRun go test."},
+				},
+			},
+			{
+				name: "single glob instructions",
+				in: config.RepoConfig{
+					Instructions: config.RepoInstructions{Globs: []string{"docs/*.md"}},
+				},
+			},
+			{
+				name: "multiple glob instructions",
+				in: config.RepoConfig{
+					Instructions: config.RepoInstructions{Globs: []string{"docs/*.md", "STYLE.md"}},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			var buf bytes.Buffer
+			if err := toml.NewEncoder(&buf).Encode(tc.in); err != nil {
+				t.Fatalf("%s: encode failed: %v", tc.name, err)
+			}
+			if tc.in.Instructions.IsEmpty() && strings.Contains(buf.String(), "instructions") {
+				t.Fatalf("%s: expected empty instructions omitted, got:\n%s", tc.name, buf.String())
+			}
+			var decoded config.RepoConfig
+			if _, err := toml.Decode(buf.String(), &decoded); err != nil {
+				t.Fatalf("%s: decode failed: %v\n%s", tc.name, err, buf.String())
+			}
+			if decoded.Instructions.Inline != tc.in.Instructions.Inline || !slices.Equal(decoded.Instructions.Globs, tc.in.Instructions.Globs) {
+				t.Fatalf("%s: round-trip mismatch: got %+v, want %+v\nTOML:\n%s", tc.name, decoded.Instructions, tc.in.Instructions, buf.String())
+			}
 		}
 	})
 }

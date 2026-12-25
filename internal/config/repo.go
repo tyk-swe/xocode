@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -67,21 +68,61 @@ func (r *RepoInstructions) UnmarshalTOML(v any) error {
 	}
 }
 
+func (r RepoInstructions) MarshalTOML() ([]byte, error) {
+	inline := strings.TrimSpace(r.Inline)
+	if inline != "" && len(r.Globs) > 0 {
+		return nil, fmt.Errorf("xocode.toml instructions cannot specify both inline text and file patterns")
+	}
+	if len(r.Globs) > 0 {
+		return encodeTOMLValue(r.Globs)
+	}
+	return encodeTOMLValue(inline)
+}
+
+func encodeTOMLValue(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(struct{ V any }{V: v}); err != nil {
+		return nil, err
+	}
+	raw := strings.TrimSpace(buf.String())
+	val, ok := strings.CutPrefix(raw, "V = ")
+	if !ok {
+		return nil, fmt.Errorf("encode TOML value: unexpected encoder output %q", raw)
+	}
+	return []byte(val), nil
+}
+
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
 func looksLikeInstructionPath(s string) bool {
-	if strings.ContainsAny(s, "\r\n") {
+	if strings.ContainsAny(s, " \t\r\n") {
 		return false
 	}
-	if strings.ContainsAny(s, " \t") {
+	if strings.Contains(s, "://") {
 		return false
 	}
-	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "~") || s == ".." {
+	if s == ".." || s == "~" ||
+		strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") ||
+		strings.HasPrefix(s, "./") || strings.HasPrefix(s, ".\\") ||
+		strings.HasPrefix(s, "../") || strings.HasPrefix(s, "..\\") ||
+		strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "~\\") ||
+		filepath.VolumeName(s) != "" || hasWindowsDrivePrefix(s) {
 		return true
 	}
-	if strings.ContainsAny(s, "/*?\\[]") {
+	if strings.ContainsAny(s, "/\\") || strings.Contains(s, "**") || strings.HasPrefix(s, "*.") {
 		return true
 	}
 	lower := strings.ToLower(s)
-	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".mdc")
+	return strings.HasSuffix(lower, ".md") ||
+		strings.HasSuffix(lower, ".markdown") ||
+		strings.HasSuffix(lower, ".txt") ||
+		strings.HasSuffix(lower, ".mdc")
 }
 
 func validateInstructionGlob(pattern string) error {
@@ -89,7 +130,7 @@ func validateInstructionGlob(pattern string) error {
 	if trimmed == "" {
 		return fmt.Errorf("xocode.toml instructions pattern must not be empty")
 	}
-	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || strings.HasPrefix(trimmed, "~") || filepath.VolumeName(trimmed) != "" {
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || strings.HasPrefix(trimmed, "~") || filepath.VolumeName(trimmed) != "" || hasWindowsDrivePrefix(trimmed) {
 		return fmt.Errorf("xocode.toml instructions pattern %q must be a repository-relative path", pattern)
 	}
 	slashed := strings.ReplaceAll(trimmed, "\\", "/")
@@ -180,6 +221,9 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must stay within the repository", sparse)
 		}
 	}
+	if strings.TrimSpace(cfg.Instructions.Inline) != "" && len(cfg.Instructions.Globs) > 0 {
+		return fmt.Errorf("xocode.toml instructions cannot specify both inline text and file patterns")
+	}
 	for _, pattern := range cfg.Instructions.Globs {
 		if err := validateInstructionGlob(pattern); err != nil {
 			return err
@@ -217,9 +261,6 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	parsed.DefaultModel = strings.TrimSpace(parsed.DefaultModel)
 	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
 	if err := ValidateRepoConfig(parsed); err != nil {
-		return RepoConfig{}, "", true, err
-	}
-	if err := validateRepoInstructionPaths(root, parsed.Instructions); err != nil {
 		return RepoConfig{}, "", true, err
 	}
 	hash, err := RepoScriptsHash(parsed.ToProjectScripts())

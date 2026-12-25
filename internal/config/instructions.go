@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -11,14 +12,30 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const (
 	DefaultMaxInstructionBytes = 32 * 1024
+	MaxInstructionFileBytes    = 64 * 1024
+	MaxInstructionGlobFiles    = 64
 	AgentsFileName             = "AGENTS.md"
 	AgentsOverrideFileName     = "AGENTS.override.md"
 	ClaudeFileName             = "CLAUDE.md"
 )
+
+var defaultSkippedInstructionDirs = map[string]struct{}{
+	"node_modules": {},
+	"vendor":       {},
+	"target":       {},
+	".next":        {},
+	"dist":         {},
+	"build":        {},
+	".venv":        {},
+	"__pycache__":  {},
+}
 
 var ErrInstructionsExist = errors.New("AGENTS.md already exists")
 
@@ -34,12 +51,13 @@ const (
 )
 
 type InstructionSource struct {
-	Tier    SettingTier     `json:"tier"`
-	Kind    InstructionKind `json:"kind"`
-	Label   string          `json:"label"`
-	Path    string          `json:"path,omitempty"`
-	Content string          `json:"-"`
-	Bytes   int             `json:"bytes"`
+	Tier      SettingTier     `json:"tier"`
+	Kind      InstructionKind `json:"kind"`
+	Label     string          `json:"label"`
+	Path      string          `json:"path,omitempty"`
+	Content   string          `json:"-"`
+	Bytes     int             `json:"bytes"`
+	Truncated bool            `json:"truncated,omitempty"`
 }
 
 type ResolvedInstructions struct {
@@ -50,6 +68,28 @@ type ResolvedInstructions struct {
 	IncludedBytes int                 `json:"includedBytes"`
 	MaxBytes      int                 `json:"maxBytes"`
 	Truncated     bool                `json:"truncated"`
+	GlobCapped    bool                `json:"globCapped,omitempty"`
+}
+
+func (r ResolvedInstructions) ToProviderBundle() provider.InstructionBundle {
+	if len(r.Sources) == 0 {
+		return provider.InstructionBundle{MaxBytes: r.MaxBytes}
+	}
+	sources := make([]provider.InstructionSource, len(r.Sources))
+	for i, src := range r.Sources {
+		sources[i] = provider.InstructionSource{
+			Tier:      string(src.Tier),
+			Kind:      provider.InstructionKind(src.Kind),
+			Label:     src.Label,
+			Path:      src.Path,
+			Content:   src.Content,
+			Truncated: src.Truncated,
+		}
+	}
+	return provider.InstructionBundle{
+		Sources:  sources,
+		MaxBytes: r.MaxBytes,
+	}
 }
 
 type ResolveInstructionsInput struct {
@@ -57,6 +97,7 @@ type ResolveInstructionsInput struct {
 	Cwd                string
 	GlobalInstructions string
 	MaxBytes           int
+	Driver             domain.ProviderDriverKind
 }
 
 func ResolveInstructions(input ResolveInstructionsInput) (ResolvedInstructions, error) {
@@ -102,26 +143,28 @@ func ResolveInstructions(input ResolveInstructionsInput) (ResolvedInstructions, 
 				})
 			}
 			if len(repoCfg.Instructions.Globs) > 0 {
-				matched, err := expandRepoInstructionGlobs(root, canonicalRoot, repoCfg.Instructions.Globs)
+				matched, capped, err := expandRepoInstructionGlobs(root, canonicalRoot, repoCfg.Instructions.Globs)
 				if err != nil {
 					return result, err
 				}
+				result.GlobCapped = capped
 				for _, match := range matched {
 					if _, dup := seenPaths[match.realPath]; dup {
 						continue
 					}
-					content, err := readTrimmedFile(match.realPath)
+					content, fileTruncated, err := readTrimmedFile(match.realPath, MaxInstructionFileBytes)
 					if err != nil || content == "" {
 						continue
 					}
 					seenPaths[match.realPath] = struct{}{}
 					result.Sources = append(result.Sources, InstructionSource{
-						Tier:    TierRepo,
-						Kind:    InstructionKindRepoGlob,
-						Label:   match.relPath,
-						Path:    match.absPath,
-						Content: content,
-						Bytes:   len(content),
+						Tier:      TierRepo,
+						Kind:      InstructionKindRepoGlob,
+						Label:     match.relPath,
+						Path:      match.absPath,
+						Content:   content,
+						Bytes:     len(content),
+						Truncated: fileTruncated,
 					})
 				}
 			}
@@ -132,15 +175,11 @@ func ResolveInstructions(input ResolveInstructionsInput) (ResolvedInstructions, 
 		addHierarchicalFile(&result, seenPaths, root, canonicalRoot, dir)
 	}
 
-	for _, src := range result.Sources {
-		result.TotalBytes += src.Bytes
-	}
-	if result.TotalBytes > maxBytes {
-		result.IncludedBytes = maxBytes
-		result.Truncated = true
-	} else {
-		result.IncludedBytes = result.TotalBytes
-	}
+	rendered := result.ToProviderBundle().RenderDetailsForDriver(input.Driver)
+	result.TotalBytes = rendered.TotalBytes
+	result.IncludedBytes = rendered.IncludedBytes
+	result.MaxBytes = rendered.MaxBytes
+	result.Truncated = rendered.Truncated || result.GlobCapped
 	return result, nil
 }
 
@@ -176,7 +215,7 @@ func addHierarchicalFile(result *ResolvedInstructions, seenPaths map[string]stru
 
 func loadWorkspaceInstructionFile(root, canonicalRoot, absPath string, kind InstructionKind) (InstructionSource, string, bool) {
 	info, err := os.Stat(absPath)
-	if err != nil || info.IsDir() {
+	if err != nil || !info.Mode().IsRegular() {
 		return InstructionSource{}, "", false
 	}
 	realPath, err := filepath.EvalSymlinks(absPath)
@@ -186,7 +225,7 @@ func loadWorkspaceInstructionFile(root, canonicalRoot, absPath string, kind Inst
 	if canonicalRoot != "" && !pathWithinRoot(canonicalRoot, realPath) {
 		return InstructionSource{}, "", false
 	}
-	content, err := readTrimmedFile(realPath)
+	content, fileTruncated, err := readTrimmedFile(realPath, MaxInstructionFileBytes)
 	if err != nil || content == "" {
 		return InstructionSource{}, "", false
 	}
@@ -197,12 +236,13 @@ func loadWorkspaceInstructionFile(root, canonicalRoot, absPath string, kind Inst
 		}
 	}
 	return InstructionSource{
-		Tier:    TierRepo,
-		Kind:    kind,
-		Label:   label,
-		Path:    absPath,
-		Content: content,
-		Bytes:   len(content),
+		Tier:      TierRepo,
+		Kind:      kind,
+		Label:     label,
+		Path:      absPath,
+		Content:   content,
+		Bytes:     len(content),
+		Truncated: fileTruncated,
 	}, realPath, true
 }
 
@@ -212,27 +252,68 @@ type globMatch struct {
 	relPath  string
 }
 
-func validateRepoInstructionPaths(workspaceRoot string, instructions RepoInstructions) error {
-	if len(instructions.Globs) == 0 || strings.TrimSpace(workspaceRoot) == "" {
-		return nil
-	}
-	_, err := expandRepoInstructionGlobs(workspaceRoot, canonicalDir(workspaceRoot), instructions.Globs)
-	return err
+type compiledGlobPattern struct {
+	raw            string
+	segs           []string
+	concretePrefix []string
 }
 
-func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) ([]globMatch, error) {
-	if len(patterns) == 0 {
-		return nil, nil
+func compileGlobPatterns(patterns []string) []compiledGlobPattern {
+	compiled := make([]compiledGlobPattern, 0, len(patterns))
+	for _, raw := range patterns {
+		normalized := path.Clean(strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/"))
+		segs := strings.Split(normalized, "/")
+		compiled = append(compiled, compiledGlobPattern{
+			raw:            raw,
+			segs:           segs,
+			concretePrefix: concretePathPrefix(segs),
+		})
 	}
+	return compiled
+}
+
+func concretePathPrefix(patSegs []string) []string {
+	for i, seg := range patSegs {
+		if strings.ContainsAny(seg, "*?[") {
+			return patSegs[:i]
+		}
+	}
+	return patSegs
+}
+
+func dirExplicitlyTargeted(dirSegs []string, patterns []compiledGlobPattern) bool {
+	for _, pat := range patterns {
+		if len(pat.concretePrefix) >= len(dirSegs) && slices.Equal(pat.concretePrefix[:len(dirSegs)], dirSegs) {
+			return true
+		}
+	}
+	return false
+}
+
+func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) ([]globMatch, bool, error) {
+	if len(patterns) == 0 {
+		return nil, false, nil
+	}
+	compiled := compileGlobPatterns(patterns)
 	var matches []globMatch
 	seen := make(map[string]struct{})
+	capped := false
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if d.IsDir() {
+			if p == root {
+				return nil
+			}
 			if d.Name() == ".git" {
 				return filepath.SkipDir
+			}
+			if _, skip := defaultSkippedInstructionDirs[d.Name()]; skip {
+				rel, relErr := filepath.Rel(root, p)
+				if relErr != nil || !dirExplicitlyTargeted(strings.Split(filepath.ToSlash(rel), "/"), compiled) {
+					return filepath.SkipDir
+				}
 			}
 			return nil
 		}
@@ -241,15 +322,20 @@ func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) (
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
+		nameSegs := strings.Split(path.Clean(relSlash), "/")
 		matchedPattern := ""
-		for _, pattern := range patterns {
-			if matchGlob(strings.ReplaceAll(strings.TrimSpace(pattern), "\\", "/"), relSlash) {
-				matchedPattern = pattern
+		for _, pat := range compiled {
+			if matchGlobSegments(pat.segs, nameSegs) {
+				matchedPattern = pat.raw
 				break
 			}
 		}
 		if matchedPattern == "" {
 			return nil
+		}
+		if len(matches) >= MaxInstructionGlobFiles {
+			capped = true
+			return filepath.SkipAll
 		}
 		realPath, err := filepath.EvalSymlinks(p)
 		if err != nil {
@@ -259,7 +345,7 @@ func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) (
 			return fmt.Errorf("xocode.toml instructions pattern %q matched symlink %q escaping the repository root", matchedPattern, relSlash)
 		}
 		info, err := os.Stat(realPath)
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			return nil
 		}
 		if _, dup := seen[realPath]; dup {
@@ -274,12 +360,12 @@ func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) (
 		return nil
 	})
 	if walkErr != nil {
-		return nil, walkErr
+		return nil, false, walkErr
 	}
 	slices.SortFunc(matches, func(a, b globMatch) int {
 		return cmp.Compare(a.relPath, b.relPath)
 	})
-	return matches, nil
+	return matches, capped, nil
 }
 
 func matchGlob(pattern, name string) bool {
@@ -289,29 +375,34 @@ func matchGlob(pattern, name string) bool {
 }
 
 func matchGlobSegments(pat, name []string) bool {
-	for len(pat) > 0 {
-		if pat[0] == "**" {
-			if len(pat) == 1 {
-				return true
+	n := len(name)
+	dp := make([]bool, n+1)
+	dp[0] = true
+
+	for _, seg := range pat {
+		next := make([]bool, n+1)
+		if seg == "**" {
+			matched := false
+			for si := 0; si <= n; si++ {
+				if dp[si] {
+					matched = true
+				}
+				next[si] = matched
 			}
-			for i := 0; i <= len(name); i++ {
-				if matchGlobSegments(pat[1:], name[i:]) {
-					return true
+		} else {
+			for si := 1; si <= n; si++ {
+				if !dp[si-1] {
+					continue
+				}
+				ok, err := path.Match(seg, name[si-1])
+				if err == nil && ok {
+					next[si] = true
 				}
 			}
-			return false
 		}
-		if len(name) == 0 {
-			return false
-		}
-		ok, err := path.Match(pat[0], name[0])
-		if err != nil || !ok {
-			return false
-		}
-		pat = pat[1:]
-		name = name[1:]
+		dp = next
 	}
-	return len(name) == 0
+	return dp[n]
 }
 
 func resolveRootAndCwd(workspaceRoot, cwd string) (string, string) {
@@ -404,12 +495,25 @@ func pathWithinRoot(root, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func readTrimmedFile(p string) (string, error) {
-	data, err := os.ReadFile(p)
+func readTrimmedFile(p string, maxBytes int) (string, bool, error) {
+	f, err := os.Open(p)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return strings.TrimSpace(string(data)), nil
+	defer f.Close()
+
+	limit := maxBytes
+	if limit <= 0 {
+		limit = MaxInstructionFileBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return "", false, err
+	}
+	if len(data) > limit {
+		return strings.TrimSpace(TruncateUTF8(string(data), limit)), true, nil
+	}
+	return strings.TrimSpace(string(data)), false, nil
 }
 
 func TruncateUTF8(s string, maxBytes int) string {
@@ -448,7 +552,13 @@ func ScaffoldProjectInstructions(dir string, force bool) (ScaffoldResult, error)
 
 	targetPath := filepath.Join(targetDir, AgentsFileName)
 	existed := false
-	if _, err := os.Stat(targetPath); err == nil {
+	if fi, err := os.Lstat(targetPath); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return ScaffoldResult{Path: targetPath}, fmt.Errorf("refusing to write %s: target is a symlink", targetPath)
+		}
+		if fi.IsDir() {
+			return ScaffoldResult{Path: targetPath}, fmt.Errorf("refusing to write %s: target is a directory", targetPath)
+		}
 		existed = true
 		if !force {
 			return ScaffoldResult{Path: targetPath}, fmt.Errorf("%w at %s (pass --force to overwrite)", ErrInstructionsExist, targetPath)

@@ -603,7 +603,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 			customInstructions = diag
 		}
 	}
-	projectBundle := toProviderInstructionBundle(resolvedInstructions)
+	projectBundle := resolvedInstructions.ToProviderBundle()
 
 	granted := make([]string, len(resolved.Servers))
 	for i, server := range resolved.Servers {
@@ -645,26 +645,6 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		CustomInstructions:  customInstructions,
 		Outputs:             outputs,
 	}, true
-}
-
-func toProviderInstructionBundle(resolved config.ResolvedInstructions) provider.InstructionBundle {
-	if len(resolved.Sources) == 0 {
-		return provider.InstructionBundle{MaxBytes: resolved.MaxBytes}
-	}
-	sources := make([]provider.InstructionSource, len(resolved.Sources))
-	for i, src := range resolved.Sources {
-		sources[i] = provider.InstructionSource{
-			Tier:    string(src.Tier),
-			Kind:    provider.InstructionKind(src.Kind),
-			Label:   src.Label,
-			Path:    src.Path,
-			Content: src.Content,
-		}
-	}
-	return provider.InstructionBundle{
-		Sources:  sources,
-		MaxBytes: resolved.MaxBytes,
-	}
 }
 
 func (s *Server) Revoke(session domain.ProviderSessionID) {

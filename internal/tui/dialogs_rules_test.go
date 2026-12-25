@@ -31,7 +31,6 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 	defer m.Close()
 	m.defaultConfig.CustomInstructions = "Global TUI rule."
 
-	// 1. /init scaffolds AGENTS.md when absent.
 	m = typeText(t, m, "/init")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	agentsPath := filepath.Join(repoDir, config.AgentsFileName)
@@ -39,7 +38,6 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 		t.Fatalf("expected /init to create AGENTS.md: %v", err)
 	}
 
-	// 2. Running /init again opens an overwrite confirmation dialog instead of silently overwriting.
 	if err := os.WriteFile(agentsPath, []byte("User customized rules."), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +53,6 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	// 3. /rules lists ordered instruction sources with tier and byte sizes.
 	m = typeText(t, m, "/rules")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	rulesView := ansi.Strip(m.View().Content)
@@ -69,9 +66,17 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 			t.Fatalf("/rules missing %q in view:\n%s", want, rulesView)
 		}
 	}
+
+	if err := os.Remove(agentsPath); err != nil {
+		t.Fatal(err)
+	}
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
+	resizedView := ansi.Strip(m.View().Content)
+	if !strings.Contains(resizedView, "AGENTS.md") {
+		t.Fatalf("expected open /rules dialog to reuse cached snapshot on resize instead of re-reading disk:\n%s", resizedView)
+	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	// 4. /rules reports truncation when total bytes exceed the budget.
 	if err := os.WriteFile(agentsPath, []byte(strings.Repeat("rule line\n", 4000)), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -80,5 +85,17 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 	truncView := ansi.Strip(m.View().Content)
 	if !strings.Contains(truncView, "Truncated") {
 		t.Fatalf("expected /rules to report truncation when exceeding byte budget, got:\n%s", truncView)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m.activeProj.Thread.ProviderInstanceID = "codex"
+	m = typeText(t, m, "/rules")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	codexView := ansi.Strip(m.View().Content)
+	if strings.Contains(codexView, "Truncated") {
+		t.Fatalf("expected /rules not to report truncation when large AGENTS.md is native to Codex, got:\n%s", codexView)
+	}
+	if !strings.Contains(codexView, "native") {
+		t.Fatalf("expected /rules to label AGENTS.md as native for Codex, got:\n%s", codexView)
 	}
 }

@@ -115,4 +115,28 @@ func TestInstructionBundleDeduplicatesByDriverAndTruncates(t *testing.T) {
 	if !strings.Contains(rendered, "Instructions truncated at 120 bytes") {
 		t.Fatalf("expected explicit truncation notice, got:\n%s", rendered)
 	}
+
+	tiny := InstructionBundle{
+		Sources: []InstructionSource{
+			{Tier: "repo", Kind: InstructionKindAgentsMD, Label: "AGENTS.md", Content: "Always run tests."},
+		},
+		MaxBytes: 24,
+	}
+	tinyDetails := tiny.RenderDetailsForDriver(domain.DriverACP)
+	if !tinyDetails.Truncated || len(tinyDetails.Text) > 24 || tinyDetails.IncludedBytes != len(tinyDetails.Text) {
+		t.Fatalf("expected tiny budget <= 24 bytes, got %+v", tinyDetails)
+	}
+
+	preTruncated := InstructionBundle{
+		Sources: []InstructionSource{
+			{Tier: "repo", Kind: InstructionKindAgentsMD, Label: "AGENTS.md", Content: "partial", Truncated: true},
+		},
+		MaxBytes: 1024,
+	}
+	if !preTruncated.RenderDetailsForDriver(domain.DriverClaude).Truncated {
+		t.Fatal("expected pre-truncated injected source to keep Truncated=true")
+	}
+	if preTruncated.RenderDetailsForDriver(domain.DriverCodex).Truncated {
+		t.Fatal("expected pre-truncated native source skipped by Codex not to mark Truncated=true")
+	}
 }

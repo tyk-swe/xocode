@@ -78,10 +78,6 @@ func (m Model) initWorkspaceDir() string {
 }
 
 func (m Model) openRules() (Model, tea.Cmd) {
-	return m.openText("Rules", dialog.Large, rulesBody), nil
-}
-
-func rulesBody(m Model, width int) []string {
 	workspaceRoot := ""
 	if p := m.findProject(m.activeProjectID()); p != nil {
 		workspaceRoot = p.WorkspaceRoot
@@ -91,12 +87,24 @@ func rulesBody(m Model, width int) []string {
 		cwd, _ = os.Getwd()
 	}
 
+	driver := domain.ProviderDriverKind("")
+	if p := m.activeProvider(); p != nil {
+		driver = p.Driver
+	}
+
 	resolved, err := config.ResolveInstructions(config.ResolveInstructionsInput{
 		WorkspaceRoot:      workspaceRoot,
 		Cwd:                cwd,
 		GlobalInstructions: m.defaultConfig.CustomInstructions,
+		Driver:             driver,
 	})
 
+	return m.openText("Rules", dialog.Large, func(m Model, width int) []string {
+		return renderRulesBody(m, width, resolved, err)
+	}), nil
+}
+
+func renderRulesBody(m Model, width int, resolved config.ResolvedInstructions, resolveErr error) []string {
 	driver := domain.ProviderDriverKind("")
 	providerLabel := "default"
 	if p := m.activeProvider(); p != nil {
@@ -104,20 +112,24 @@ func rulesBody(m Model, width int) []string {
 		providerLabel = cmp.Or(p.DisplayName, string(p.InstanceID))
 	}
 
+	rendered := resolved.ToProviderBundle().RenderDetailsForDriver(driver)
+	truncated := rendered.Truncated || resolved.GlobCapped
+
 	summaryRows := []statusRow{
 		{"Workspace", cmp.Or(resolved.WorkspaceRoot, "-")},
 		{"Directory", cmp.Or(resolved.Cwd, "-")},
 		{"Provider", providerLabel},
-		{"Budget", fmt.Sprintf("%d / %d bytes", resolved.IncludedBytes, resolved.MaxBytes)},
+		{"Budget", fmt.Sprintf("%d / %d bytes", rendered.IncludedBytes, rendered.MaxBytes)},
 	}
-	if resolved.Truncated {
-		summaryRows = append(summaryRows, statusRow{
-			"Truncation",
-			fmt.Sprintf("Truncated (%d bytes total exceeds %d-byte limit)", resolved.TotalBytes, resolved.MaxBytes),
-		})
+	if truncated {
+		detail := fmt.Sprintf("Truncated (%d bytes total exceeds %d-byte limit)", rendered.TotalBytes, rendered.MaxBytes)
+		if rendered.TotalBytes <= rendered.MaxBytes {
+			detail = "Truncated (source file or glob match limit exceeded)"
+		}
+		summaryRows = append(summaryRows, statusRow{"Truncation", detail})
 	}
-	if err != nil {
-		summaryRows = append(summaryRows, statusRow{"Error", err.Error()})
+	if resolveErr != nil {
+		summaryRows = append(summaryRows, statusRow{"Error", resolveErr.Error()})
 	}
 
 	lines := renderStatusSections(m, width, []statusSection{{title: "Active Rules", rows: summaryRows}})

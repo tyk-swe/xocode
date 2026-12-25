@@ -25,11 +25,12 @@ const (
 )
 
 type InstructionSource struct {
-	Tier    string
-	Kind    InstructionKind
-	Label   string
-	Path    string
-	Content string
+	Tier      string
+	Kind      InstructionKind
+	Label     string
+	Path      string
+	Content   string
+	Truncated bool
 }
 
 func (s InstructionSource) IsNativeForDriver(driver domain.ProviderDriverKind) bool {
@@ -48,16 +49,25 @@ type InstructionBundle struct {
 	MaxBytes int
 }
 
-func (b InstructionBundle) RenderForDriver(driver domain.ProviderDriverKind) string {
-	if len(b.Sources) == 0 {
-		return ""
-	}
+type RenderedInstructions struct {
+	Text          string
+	TotalBytes    int
+	IncludedBytes int
+	MaxBytes      int
+	Truncated     bool
+}
+
+func (b InstructionBundle) RenderDetailsForDriver(driver domain.ProviderDriverKind) RenderedInstructions {
 	maxBytes := b.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxInstructionBytes
 	}
+	if len(b.Sources) == 0 {
+		return RenderedInstructions{MaxBytes: maxBytes}
+	}
 
 	var sections []string
+	anySourceTruncated := false
 	for _, src := range b.Sources {
 		if src.IsNativeForDriver(driver) {
 			continue
@@ -66,6 +76,9 @@ func (b InstructionBundle) RenderForDriver(driver domain.ProviderDriverKind) str
 		if body == "" {
 			continue
 		}
+		if src.Truncated {
+			anySourceTruncated = true
+		}
 		if label := strings.TrimSpace(src.Label); label != "" {
 			sections = append(sections, fmt.Sprintf("## Instructions (%s)\n\n%s", label, body))
 		} else {
@@ -73,24 +86,58 @@ func (b InstructionBundle) RenderForDriver(driver domain.ProviderDriverKind) str
 		}
 	}
 	if len(sections) == 0 {
-		return ""
+		return RenderedInstructions{MaxBytes: maxBytes}
 	}
 
 	combined := strings.Join(sections, "\n\n")
 	if len(combined) <= maxBytes {
-		return combined
+		return RenderedInstructions{
+			Text:          combined,
+			TotalBytes:    len(combined),
+			IncludedBytes: len(combined),
+			MaxBytes:      maxBytes,
+			Truncated:     anySourceTruncated,
+		}
 	}
 
 	notice := fmt.Sprintf("\n\n[Instructions truncated at %d bytes (%d bytes total across %d sources).]", maxBytes, len(combined), len(sections))
 	budget := maxBytes - len(notice)
 	if budget <= 0 {
-		return strings.TrimLeft(notice, "\n")
+		trimmed := truncateUTF8Bytes(strings.TrimLeft(notice, "\n"), maxBytes)
+		return RenderedInstructions{
+			Text:          trimmed,
+			TotalBytes:    len(combined),
+			IncludedBytes: len(trimmed),
+			MaxBytes:      maxBytes,
+			Truncated:     true,
+		}
 	}
-	end := budget
-	for end > 0 && !utf8.RuneStart(combined[end]) {
+	rendered := strings.TrimRight(truncateUTF8Bytes(combined, budget), " \t\r\n") + notice
+	return RenderedInstructions{
+		Text:          rendered,
+		TotalBytes:    len(combined),
+		IncludedBytes: len(rendered),
+		MaxBytes:      maxBytes,
+		Truncated:     true,
+	}
+}
+
+func (b InstructionBundle) RenderForDriver(driver domain.ProviderDriverKind) string {
+	return b.RenderDetailsForDriver(driver).Text
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
 		end--
 	}
-	return strings.TrimRight(combined[:end], " \t\r\n") + notice
+	return s[:end]
 }
 
 const PullRequestLinkingInstructions = `<pull_request_linking>
