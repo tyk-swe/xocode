@@ -32,6 +32,23 @@ func (s Select[I]) WithTabs(tabs []Tab, preferred string) Select[I] {
 	return s.rebuild().reseat(selected)
 }
 
+func (s Select[I]) WithTabsAndItems(tabs []Tab, preferred string, items []Item[I]) Select[I] {
+	selected, previous := s.selectedKey(), s.cursor
+	s.tabs = tabs
+	s.base = items
+	s.tab = s.resolveTab(preferred)
+	s = s.rebuild()
+	if selected != "" {
+		if s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Key == selected }); s.cursor >= 0 {
+			return s
+		}
+	}
+	if s.cursor = s.nextSelectable(max(previous, 0)-1, 1); s.cursor < 0 {
+		s.cursor = s.nextSelectable(len(s.rows), -1)
+	}
+	return s
+}
+
 func (s Select[I]) resolveTab(preferred string) string {
 	for _, key := range []string{s.tab, preferred} {
 		if slices.ContainsFunc(s.tabs, func(t Tab) bool { return t.Key == key }) {

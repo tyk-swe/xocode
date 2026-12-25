@@ -37,7 +37,7 @@ func newUsageState(limits []domain.RateLimitSnapshot, r24, r7 *usage.Report, err
 }
 
 func (m Model) openUsage() (Model, tea.Cmd) {
-	m = m.openText("Usage & Limits", dialog.Large, usageBody)
+	m = m.openTextWithDomains("Usage & Limits", dialog.Large, domainUsage|domainThreadProj|domainProviders|domainTheme, usageBody)
 	return m, m.loadUsageCmd()
 }
 

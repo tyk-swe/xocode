@@ -180,6 +180,10 @@ type Model struct {
 	execRun     execState
 	composerRev uint64
 	secretUndo  *secretPasteUndo
+
+	lastCommandFingerprint commandFingerprint
+	providerCommands       providerCommandCache
+	dialogVer              dialogVersions
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -370,6 +374,7 @@ func paletteForTheme(mode string, terminalDark *bool) ui.Palette {
 
 func (m Model) setPalette(palette ui.Palette) Model {
 	m.palette = palette
+	m.bumpDomain(domainTheme)
 	m.timeline = m.timeline.SetPalette(palette)
 	m.composer = m.composer.SetPalette(palette)
 	if m.diff != nil {
@@ -490,6 +495,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.providersLoaded = true
 		m.providers = msg.providers
+		m.bumpDomain(domainProviders)
 		m.syncDraftProviderDefaults()
 		m.recalculateLayout()
 		return m.rebuildTranscript(), nil
@@ -520,6 +526,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, formatErrorWithContext("Favorite models", msg.err))
 		}
 		m.favoriteModels = msg.favorites
+		m.bumpDomain(domainProviders)
 		return m, nil
 
 	case permissionRulesLoadedMsg:
@@ -540,6 +547,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncDraftProviderDefaults()
 			m.recalculateLayout()
 		}
+		m.bumpDomain(domainProviders)
 		return m.rebuildTranscript(), nil
 
 	case threadLoadedMsg:
@@ -552,6 +560,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.threadLoading = false
 		if msg.err != nil {
 			m.threadLoadErr = msg.err.Error()
+			m.bumpDomain(domainThreadProj)
 			return m, m.setToast(toastError, formatErrorWithContext("Failed to load thread", msg.err))
 		}
 		m.threadLoadErr = ""
@@ -644,6 +653,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.projectID == m.activeProjectID() {
 			m.workflows = msg.workflows
+			m.bumpDomain(domainWorkflows)
 		}
 		return m, nil
 
@@ -653,6 +663,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.projectID == m.activeProjectID() {
 			m.workflowDefs = workflowDefinitions{project: msg.projectID, defs: msg.defs}
+			m.bumpDomain(domainWorkflows)
 		}
 		return m, nil
 
@@ -687,6 +698,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case commitsLoadedMsg:
 		if msg.threadID == m.activeThreadID {
 			m.commits = msg.commits
+			m.bumpDomain(domainDiff)
 		}
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatErrorWithContext("Commits failed", msg.err))
@@ -696,11 +708,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gitStatusLoadedMsg:
 		if msg.workdir == m.activeWorkspaceDir() || m.activeWorkspaceDir() == "" {
 			m.git = newGitState(msg.status, msg.err)
+			m.bumpDomain(domainStatus)
 		}
 		return m, nil
 
 	case usageLoadedMsg:
 		m.usage = newUsageState(msg.limits, msg.report24h, msg.report7d, msg.err)
+		m.bumpDomain(domainUsage)
 		return m, nil
 
 	case mcpServersLoadedMsg:
@@ -770,6 +784,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.connMessage = ""
 			m.connAttempt = 0
 			m.connRetrying = false
+			m.bumpDomain(domainStatus)
 			if msg.withSnapshot {
 				var snapCmd tea.Cmd
 				m, snapCmd = m.applySnapshot(msg.snapshot)
@@ -792,11 +807,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.connState = ConnectionIncompatible
 			m.connMessage = msg.err.Error()
 			m.connRetrying = false
+			m.bumpDomain(domainStatus)
 			cmds = append(cmds, m.setToast(toastError, msg.err.Error()))
 			return m, tea.Batch(cmds...)
 		}
 		m.connState = ConnectionReconnecting
 		m.connMessage = msg.err.Error()
+		m.bumpDomain(domainStatus)
 		var retryCmd tea.Cmd
 		m, retryCmd = m.scheduleReconnect()
 		cmds = append(cmds, retryCmd)
@@ -826,6 +843,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.connMessage == "" {
 				m.connMessage = "Server disconnected, reconnecting"
 			}
+			m.bumpDomain(domainStatus)
 			m, retryCmd := m.scheduleReconnect()
 			if !wasDegraded {
 				return m, tea.Batch(retryCmd, m.setToast(toastInfo, m.connMessage))
@@ -864,10 +882,14 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	allThreads := slices.Concat(msg.snapshot.Threads, msg.snapshot.ArchivedThreads)
 	m.unread = m.unreadAfterSnapshot(allThreads)
 	m.projects, m.threads, m.archivedThreads = msg.snapshot.Projects, msg.snapshot.Threads, msg.snapshot.ArchivedThreads
+	m.bumpDomain(domainThreads)
 	if msg.snapshot.SnapshotSequence > m.lastEventSeq {
 		m.lastEventSeq = msg.snapshot.SnapshotSequence
 	}
 	m.search.invalidated = m.search.input.Query != ""
+	if m.search.invalidated {
+		m.bumpDomain(domainSearch)
+	}
 	var cmds []tea.Cmd
 	if !m.notifications.hydrated {
 		m.notifications = m.notifications.seedShells(allThreads)
@@ -915,6 +937,7 @@ func (m *Model) resetThreadViewState() {
 	m.threadLoadRev = 0
 	m.sidebar, m.sidebarScroll = min(m.sidebar, sidebarHidden), 0
 	m.git, m.modified = gitState{}, modifiedFiles{}
+	m.bumpDomain(domainStatus)
 }
 
 func (m Model) stashAndSetComposer(text string) Model {
@@ -943,12 +966,14 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	}
 	if m.activeThreadID != proj.Thread.ID {
 		m.diff, m.commits = nil, nil
+		m.bumpDomain(domainDiff)
 	}
 	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
 	m.threadLoading, m.threadLoadErr = false, ""
 	if threadChanged && m.history.current() != proj.Thread.ID {
 		m.history = m.history.record(proj.Thread.ID)
 	}
+	m.bumpDomain(domainThreadProj)
 
 	var currentShell domain.ThreadShell
 	if shell != nil && (shell.LatestVisibleMessage != nil || len(proj.Messages) == 0) {
@@ -1221,6 +1246,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			m.connState = ConnectionConnected
 		}
 		m.connMessage = ev.Message
+		m.bumpDomain(domainStatus)
 		switch m.connState {
 		case ConnectionConnected:
 			m.connAttempt = 0
@@ -1508,11 +1534,13 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 		m.activeProj, m.activeProjShell, m.diff, m.commits = nil, nil, nil, nil
 		m.timeline = m.timeline.Clear()
 		m.resetThreadViewState()
+		m.bumpDomain(domainDiff)
 	}
 	m.draftMode, m.activeThreadID = false, id
 	if recordHistory {
 		m.history = m.history.record(id)
 	}
+	m.bumpDomain(domainThreadProj | domainThreads)
 	m.recalculateLayout()
 	m.markSeen(id)
 	scan := m.syncWorkspaceRoot()
@@ -1564,6 +1592,7 @@ func (m Model) reconnectNow() (Model, tea.Cmd) {
 	m.connRetrying = false
 	m.connState = ConnectionReconnecting
 	m.connMessage = "Reconnecting to xocode server"
+	m.bumpDomain(domainStatus)
 	return m, tea.Batch(m.subscribeCmd(true), m.setToast(toastInfo, "Reconnecting to xocode server…"))
 }
 
@@ -1618,6 +1647,14 @@ func (m Model) currentSelectionSnapshot() (domain.ProviderInstanceID, domain.Mod
 }
 
 func (m Model) activeRunID() domain.RunID {
+	if m.activeProj != nil {
+		for i := len(m.activeProj.Runs) - 1; i >= 0; i-- {
+			if domain.IsRunActive(m.activeProj.Runs[i].Status) {
+				return m.activeProj.Runs[i].ID
+			}
+		}
+		return ""
+	}
 	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
 		return *shell.ActiveRunID
 	}
@@ -1662,6 +1699,7 @@ func (m Model) togglePlanMode() (Model, tea.Cmd) {
 			}
 			m.draft.InteractionMode = domain.InteractionModePlan
 		}
+		m.bumpDomain(domainThreadProj)
 		m.recalculateLayout()
 		return m, nil
 	}
@@ -1843,13 +1881,27 @@ func (m Model) activeProvider() *provider.ProbeResult {
 	return nil
 }
 
-func (m Model) activeCapabilities() *domain.ProviderCapabilities {
-	if p := m.activeProvider(); p != nil {
-		caps := p.Capabilities
-		return &caps
+func (m Model) activeCapabilitiesValue() (domain.ProviderCapabilities, bool) {
+	var id domain.ProviderInstanceID
+	switch {
+	case m.activeProj != nil:
+		id = m.activeProj.Thread.ProviderInstanceID
+	case m.draftMode:
+		id = m.draft.ProviderID
+	}
+	if id != "" {
+		if i := slices.IndexFunc(m.providers, func(p provider.ProbeResult) bool { return p.InstanceID == id }); i >= 0 {
+			return m.providers[i].Capabilities, true
+		}
 	}
 	if m.activeProj != nil && len(m.activeProj.ProviderSessions) > 0 {
-		caps := m.activeProj.ProviderSessions[len(m.activeProj.ProviderSessions)-1].Capabilities
+		return m.activeProj.ProviderSessions[len(m.activeProj.ProviderSessions)-1].Capabilities, true
+	}
+	return domain.ProviderCapabilities{}, false
+}
+
+func (m Model) activeCapabilities() *domain.ProviderCapabilities {
+	if caps, ok := m.activeCapabilitiesValue(); ok {
 		return &caps
 	}
 	return nil
@@ -1915,6 +1967,7 @@ func extractUserPrompts(p *domain.ThreadProjection) []string {
 }
 
 func (m *Model) upsertProject(project domain.Project) {
+	m.bumpDomain(domainThreads)
 	if i := slices.IndexFunc(m.projects, func(p domain.Project) bool { return p.ID == project.ID }); i >= 0 {
 		updated := slices.Clone(m.projects)
 		updated[i] = project
@@ -1928,6 +1981,7 @@ func (m *Model) upsertWorkflow(workflow WorkflowOverview) {
 	if workflow.Run.ProjectID != m.activeProjectID() {
 		return
 	}
+	m.bumpDomain(domainWorkflows)
 	if i := slices.IndexFunc(m.workflows, func(w WorkflowOverview) bool { return w.Run.ID == workflow.Run.ID }); i >= 0 {
 		updated := slices.Clone(m.workflows)
 		updated[i] = workflow

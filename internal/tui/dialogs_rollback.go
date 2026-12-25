@@ -41,7 +41,7 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 		return m, m.setToast(toastError, "No active thread")
 	}
 	if caps := m.activeCapabilities(); caps != nil && !caps.CanRollbackWithConversation() {
-		return m.openText("Revert unavailable", dialog.Medium, func(_ Model, width int) []string {
+		return m.openTextWithDomains("Revert unavailable", dialog.Medium, domainTheme, func(_ Model, width int) []string {
 			return strings.Split(ansi.Wrap(rollbackBlockedMsg, width, ""), "\n")
 		}), nil
 	}
@@ -142,7 +142,7 @@ func (m Model) openCheckpoints() (Model, tea.Cmd) {
 			return act(m, m.activeProj.Checkpoints[i])
 		})
 	}
-	return m.openList("Checkpoints", dialog.Large, listSource{items: Model.checkpointItems},
+	return m.openList("Checkpoints", dialog.Large, listSource{domains: domainThreadProj, items: Model.checkpointItems},
 		onCheckpoint("alt+r", "revert", func(m Model, cp domain.Checkpoint) (Model, tea.Cmd) {
 			return m.openRollback(cp)
 		}),

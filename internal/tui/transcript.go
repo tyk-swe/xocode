@@ -83,7 +83,8 @@ func (m Model) openMessage(message transcript.OpenMessage) (Model, tea.Cmd) {
 	}
 	threadID := m.activeThreadID
 	return m.openList("Message", dialog.Medium, listSource{
-		note: func(Model) string { return firstLinePreview(message.Text, dialog.Medium) },
+		domains: domainThreadProj,
+		note:    func(Model) string { return firstLinePreview(message.Text, dialog.Medium) },
 		items: func(m Model) []dialog.Item[intent] {
 			if m.activeProj == nil {
 				return nil

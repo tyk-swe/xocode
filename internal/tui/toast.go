@@ -51,6 +51,7 @@ func (m *Model) recordError(text string) {
 	if len(m.errorLog) > maxErrorLogEntries {
 		m.errorLog = append([]errorLogEntry(nil), m.errorLog[len(m.errorLog)-maxErrorLogEntries:]...)
 	}
+	m.bumpDomain(domainErrors)
 }
 
 func (m *Model) clearToast() {
@@ -69,7 +70,7 @@ func (m *Model) setToast(level toastKind, text string) tea.Cmd {
 }
 
 func (m Model) openErrorLog() Model {
-	return m.openText("Recent errors", 88, func(m Model, width int) []string {
+	return m.openTextWithDomains("Recent errors", 88, domainErrors|domainTheme, func(m Model, width int) []string {
 		if len(m.errorLog) == 0 {
 			return []string{"No recent errors."}
 		}

@@ -83,12 +83,46 @@ type row struct {
 
 func (r row) selectable() bool { return r.item >= 0 && !r.disabled }
 
+type SelectConfig[I any] struct {
+	Palette ui.Palette
+	Title   string
+	Width   int
+	Items   []Item[I]
+	Tabs    []Tab
+	Tab     string
+	Note    string
+	Query   func(string) []Item[I]
+	Actions []Action[I]
+}
+
 func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[I], actions ...Action[I]) (Select[I], tea.Cmd) {
-	input := ui.NewInput(palette, "Search")
+	return NewSelectWithConfig(SelectConfig[I]{
+		Palette: palette,
+		Title:   title,
+		Width:   width,
+		Items:   items,
+		Actions: actions,
+	})
+}
+
+func NewSelectWithConfig[I any](cfg SelectConfig[I]) (Select[I], tea.Cmd) {
+	input := ui.NewInput(cfg.Palette, "Search")
 	cmd := input.Focus()
-	s := Select[I]{palette: palette, title: title, width: width, base: items, actions: actions, input: input}.rebuild()
+	s := Select[I]{
+		palette: cfg.Palette,
+		title:   cfg.Title,
+		width:   cfg.Width,
+		base:    cfg.Items,
+		tabs:    cfg.Tabs,
+		note:    cfg.Note,
+		typed:   cfg.Query,
+		actions: cfg.Actions,
+		input:   input,
+	}
+	s.tab = s.resolveTab(cfg.Tab)
+	s = s.rebuild()
 	s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Current })
-	if s.cursor < 0 || slices.ContainsFunc(items, func(item Item[I]) bool { return item.Suggested }) {
+	if s.cursor < 0 || s.rowWhere(func(item Item[I]) bool { return item.Suggested }) >= 0 {
 		s.cursor = s.nextSelectable(-1, 1)
 	}
 	return s, cmd

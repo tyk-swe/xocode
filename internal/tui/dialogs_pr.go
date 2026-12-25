@@ -51,6 +51,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			}
 			src := diffSource{kind: diffPR, pr: r.PR.URL, sha: r.PR.HeadSHA, public: req.Verdict == "comment"}
 			m.diff = &diffScreen{source: src, view: diffview.New(m.palette)}
+			m.bumpDomain(domainDiff)
 			m.recalculateLayout()
 			return m.applyDiff(diffLoadedMsg{threadID: m.activeThreadID, source: src, diff: &checkpoint.DiffResult{Patch: r.PR.DiffPatch}}), nil
 		}

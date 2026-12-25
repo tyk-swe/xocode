@@ -26,6 +26,7 @@ func (m Model) workflowFilters() (Model, tea.Cmd) {
 		return func(m Model) (Model, tea.Cmd) {
 			m.workflowLabels = workflow.Labels{Tag: v[0], Subject: v[1]}
 			m.askKind = v[2]
+			m.bumpDomain(domainWorkflows)
 			return m, nil
 		}
 	})

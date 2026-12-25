@@ -24,7 +24,8 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 	m.doctor.loading = true
 	m.doctor.fixing = false
 	m.doctor.err = ""
-	m = m.openText("Doctor", dialog.Large, doctorBody,
+	m.bumpDomain(domainDoctor)
+	m = m.openTextWithDomains("Doctor", dialog.Large, domainDoctor|domainTheme, doctorBody,
 		modelAction("r", "refresh", func(m Model) (Model, tea.Cmd) {
 			if m.doctor.loading {
 				return m, nil
@@ -32,6 +33,7 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 			m.doctor.loading = true
 			m.doctor.fixing = false
 			m.doctor.err = ""
+			m.bumpDomain(domainDoctor)
 			return m, m.loadDoctorCmd(false)
 		}),
 		modelAction("f", "fix", func(m Model) (Model, tea.Cmd) {
@@ -41,6 +43,7 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 			m.doctor.loading = true
 			m.doctor.fixing = true
 			m.doctor.err = ""
+			m.bumpDomain(domainDoctor)
 			return m, m.loadDoctorCmd(true)
 		}),
 		modelAction("c", "connect", func(m Model) (Model, tea.Cmd) {
@@ -53,6 +56,7 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 func (m Model) applyDoctorLoaded(msg doctorLoadedMsg) (Model, tea.Cmd) {
 	m.doctor.loading = false
 	m.doctor.fixing = false
+	m.bumpDomain(domainDoctor)
 	if msg.err != nil {
 		m.doctor.err = msg.err.Error()
 		return m, m.setToast(toastError, "Doctor failed: "+msg.err.Error())

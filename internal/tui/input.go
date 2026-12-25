@@ -513,7 +513,7 @@ func (m Model) openQueued() (Model, tea.Cmd) {
 	onRun := func(key, label string, confirm bool, act func(Model, domain.RunID) (Model, tea.Cmd)) dialog.Action[intent] {
 		return keyAction(key, label, confirm, func(m Model, k string) (Model, tea.Cmd) { return act(m, domain.RunID(k)) })
 	}
-	return m.openList("Queued prompts", dialog.Large, listSource{items: Model.queuedItems},
+	return m.openList("Queued prompts", dialog.Large, listSource{domains: domainThreadProj, items: Model.queuedItems},
 		onRun("alt+s", "steer now", false, Model.steerQueuedRun),
 		onRun("ctrl+g", "start now", false, func(m Model, id domain.RunID) (Model, tea.Cmd) {
 			return m, m.dispatchCmd("Started queued message", choices.StartQueuedRun(m.activeThreadID, id))

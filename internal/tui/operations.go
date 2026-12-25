@@ -157,7 +157,7 @@ func (m Model) confirm(title, target string, submit intent) (Model, tea.Cmd) {
 }
 
 func (m Model) details(title, body string) Model {
-	return m.openText(ui.Sanitize(title), dialog.Large, func(_ Model, width int) []string {
+	return m.openTextWithDomains(ui.Sanitize(title), dialog.Large, domainTheme, func(_ Model, width int) []string {
 		return strings.Split(ansi.Wrap(ui.SanitizeText(body), width, ""), "\n")
 	})
 }

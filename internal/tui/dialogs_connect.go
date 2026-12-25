@@ -22,8 +22,10 @@ type connectState struct {
 func (m Model) openConnect() (Model, tea.Cmd) {
 	m.connect.loading = true
 	m.connect.err = ""
+	m.bumpDomain(domainConnect)
 	m, cmd := m.openList("Connect provider", dialog.Large, listSource{
 		connect: true,
+		domains: domainConnect | domainProviders,
 		items:   Model.connectItems,
 		note:    Model.connectNote,
 	},
@@ -33,6 +35,7 @@ func (m Model) openConnect() (Model, tea.Cmd) {
 			}
 			m.connect.loading = true
 			m.connect.err = ""
+			m.bumpDomain(domainConnect)
 			return m, m.loadACPRegistryCmd()
 		}),
 		modelAction("ctrl+d", "doctor", func(m Model) (Model, tea.Cmd) {
@@ -118,6 +121,7 @@ func (m Model) startInstallACPRegistryAgent(agent ACPRegistryAgent) (Model, tea.
 		return m, nil
 	}
 	m.connect.installing = agent.ID
+	m.bumpDomain(domainConnect)
 	return m, tea.Batch(
 		m.setToast(toastInfo, fmt.Sprintf("Installing %s…", cmp.Or(strings.TrimSpace(agent.Name), agent.ID))),
 		m.installACPRegistryAgentCmd(agent.ID),
@@ -126,6 +130,7 @@ func (m Model) startInstallACPRegistryAgent(agent ACPRegistryAgent) (Model, tea.
 
 func (m Model) applyACPRegistryLoaded(msg acpRegistryLoadedMsg) (Model, tea.Cmd) {
 	m.connect.loading = false
+	m.bumpDomain(domainConnect)
 	if msg.err != nil {
 		m.connect.err = msg.err.Error()
 		return m, m.setToast(toastError, "ACP registry: "+msg.err.Error())
@@ -137,6 +142,7 @@ func (m Model) applyACPRegistryLoaded(msg acpRegistryLoadedMsg) (Model, tea.Cmd)
 
 func (m Model) applyACPAgentInstalled(msg acpAgentInstalledMsg) (Model, tea.Cmd) {
 	m.connect.installing = ""
+	m.bumpDomain(domainConnect)
 	if msg.err != nil {
 		return m, m.setToast(toastError, "Install failed: "+msg.err.Error())
 	}
@@ -152,6 +158,7 @@ func (m Model) applyACPAgentInstalled(msg acpAgentInstalledMsg) (Model, tea.Cmd)
 				m.draft.ProviderID = msg.probe.InstanceID
 				m.draft.Model = msg.probe.DefaultModel
 				m.draft.Options = nil
+				m.bumpDomain(domainThreadProj)
 			}
 		}
 	}
@@ -159,6 +166,7 @@ func (m Model) applyACPAgentInstalled(msg acpAgentInstalledMsg) (Model, tea.Cmd)
 		m = m.popDialog()
 	}
 	m.discoveringModels = true
+	m.bumpDomain(domainProviders)
 	m.recalculateLayout()
 	if msg.probe.InstanceID != "" && !msg.probe.Available && (msg.probe.AuthRequired || len(msg.probe.AuthMethods) > 0) {
 		var loginCmd tea.Cmd
@@ -184,6 +192,7 @@ func (m Model) applyACPAgentInstalled(msg acpAgentInstalledMsg) (Model, tea.Cmd)
 }
 
 func (m *Model) upsertProvider(probe provider.ProbeResult) {
+	m.bumpDomain(domainProviders)
 	if i := slices.IndexFunc(m.providers, func(p provider.ProbeResult) bool { return p.InstanceID == probe.InstanceID }); i >= 0 {
 		m.providers[i] = probe
 		return
