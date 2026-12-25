@@ -131,6 +131,9 @@ func (v View) Key(key string) (View, bool) {
 }
 
 func (v View) Scroll(delta int) View {
+	if !v.selecting {
+		v.cursor = -1
+	}
 	v.offset = v.clampOffset(v.offset + delta)
 	if !v.single {
 		for i, start := range v.fileStarts {

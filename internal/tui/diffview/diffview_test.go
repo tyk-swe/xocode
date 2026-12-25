@@ -463,6 +463,17 @@ func TestScrollPreservesActiveSelectionAndCursorExtendsAfterScroll(t *testing.T)
 		t.Fatalf("selection after pgdown = %+v (err=%v), want %+v", pagedSel, err, before)
 	}
 
+	for _, key := range []string{"ctrl+d", "G", "]"} {
+		moved, _ := v.Key(key)
+		if !moved.Selecting() {
+			t.Fatalf("%s must preserve active selection", key)
+		}
+		movedSel, err := moved.Selection()
+		if err != nil || movedSel != before {
+			t.Fatalf("selection after %s = %+v (err=%v), want %+v", key, movedSel, err, before)
+		}
+	}
+
 	extended, _ := scrolled.Key("j")
 	if !extended.Selecting() {
 		t.Fatal("j after scrolling away must keep selection active")
@@ -490,5 +501,71 @@ func TestScrollPreservesActiveSelectionAndCursorExtendsAfterScroll(t *testing.T)
 	reloaded, _ := Files(diff)
 	if fresh := extended.WithFiles(reloaded); fresh.Selecting() {
 		t.Fatal("WithFiles must clear active selection")
+	}
+}
+
+func TestScrollClearsCursorWhenNotSelecting(t *testing.T) {
+	t.Parallel()
+	var first, second strings.Builder
+	first.WriteString("@@ -0,0 +1,20 @@\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&first, "+line_%02d\n", i)
+	}
+	first.WriteString("@@ -40,0 +40,5 @@\n")
+	for i := 40; i < 45; i++ {
+		fmt.Fprintf(&first, "+hunk2_%d\n", i)
+	}
+	second.WriteString("@@ -0,0 +1,8 @@\n")
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&second, "+other_%02d\n", i)
+	}
+	diff := checkpoint.DiffResult{
+		Patch: patch("first.go", first.String()) + patch("second.go", second.String()),
+	}
+
+	v := view(t, diff, 80, 6)
+	v, _ = v.Key("j")
+	if path, line, ok := v.Target(); !ok || path != "first.go" || line != 2 {
+		t.Fatalf("initial cursor target = (%q, %d, %v), want (first.go, 2, true)", path, line, ok)
+	}
+
+	paged, _ := v.Key("pgdown")
+	path, line, ok := paged.Target()
+	if !ok || path != "first.go" || line != 5 {
+		t.Fatalf("target after pgdown = (%q, %d, %v), want (first.go, 5, true)", path, line, ok)
+	}
+
+	selected, _ := paged.Key("v")
+	sel, err := selected.Selection()
+	if err != nil || sel.File != "first.go" || sel.Start != 5 || sel.End != 5 {
+		t.Fatalf("v after pgdown = %+v (err=%v), want first.go line 5", sel, err)
+	}
+
+	moved, _ := paged.Key("j")
+	if path, line, ok := moved.Target(); !ok || path != "first.go" || line != 6 {
+		t.Fatalf("j after pgdown target = (%q, %d, %v), want (first.go, 6, true)", path, line, ok)
+	}
+	if got := strings.Join(rows(moved), "\n"); !strings.Contains(got, "line_06") || strings.Contains(got, "line_02") {
+		t.Fatalf("j after pgdown must stay in scrolled viewport:\n%s", got)
+	}
+
+	bottom, _ := v.Key("G")
+	if path, line, ok := bottom.Target(); !ok || path != "second.go" || line != 3 {
+		t.Fatalf("target after G = (%q, %d, %v), want (second.go, 3, true)", path, line, ok)
+	}
+	bottomSelView, _ := bottom.Key("v")
+	bottomSel, err := bottomSelView.Selection()
+	if err != nil || bottomSel.File != "second.go" || bottomSel.Start != 3 {
+		t.Fatalf("v after G = %+v (err=%v), want second.go line 3", bottomSel, err)
+	}
+
+	hunk, _ := v.Key("]")
+	hunk, _ = hunk.Key("]")
+	if path, line, ok := hunk.Target(); !ok || path != "first.go" || line != 40 {
+		t.Fatalf("target after hunk jump = (%q, %d, %v), want (first.go, 40, true)", path, line, ok)
+	}
+	hunkNext, _ := hunk.Key("j")
+	if path, line, ok := hunkNext.Target(); !ok || path != "first.go" || line != 41 {
+		t.Fatalf("j after hunk jump target = (%q, %d, %v), want (first.go, 41, true)", path, line, ok)
 	}
 }
