@@ -1581,6 +1581,7 @@ func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req 
 	options := []domain.ApprovalOption{
 		{Decision: domain.ApprovalAccept, Label: "Allow once"},
 		{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
+		{Decision: domain.ApprovalAcceptAlways, Label: "Always allow"},
 		{Decision: domain.ApprovalDecline, Label: "Deny"},
 	}
 

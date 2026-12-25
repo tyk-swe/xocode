@@ -627,6 +627,7 @@ type Config struct {
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
 	Hooks                       []HookConfig                                         `toml:"hooks,omitempty" json:"hooks,omitempty"`
+	PermissionRules             []domain.PermissionRule                              `toml:"permission_rules,omitempty" json:"permissionRules,omitempty"`
 }
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
@@ -891,6 +892,16 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 		cfg.Hooks = NormalizeHooks(parsed.Hooks)
 		if err := ValidateHooks(ConfigFileName, cfg.Hooks); err != nil {
 			return Config{}, err
+		}
+	}
+	if len(parsed.PermissionRules) > 0 {
+		cfg.PermissionRules = make([]domain.PermissionRule, len(parsed.PermissionRules))
+		for i, rule := range parsed.PermissionRules {
+			norm := rule.Normalized()
+			if err := norm.Validate(); err != nil {
+				return Config{}, fmt.Errorf("invalid permission_rules[%d]: %w", i, err)
+			}
+			cfg.PermissionRules[i] = norm
 		}
 	}
 	cfg.Defaults.Provider = cmp.Or(parsed.Defaults.Provider, cfg.Defaults.Provider)
@@ -1347,6 +1358,11 @@ func Validate(cfg Config) error {
 	}
 	if err := ValidateHooks(ConfigFileName, cfg.Hooks); err != nil {
 		return err
+	}
+	for i, rule := range cfg.PermissionRules {
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("invalid permission_rules[%d]: %w", i, err)
+		}
 	}
 	return nil
 }

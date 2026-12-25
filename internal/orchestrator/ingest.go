@@ -361,6 +361,48 @@ func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *thread
 	req := *ev.RuntimeRequest
 	req.ThreadID = cmp.Or(req.ThreadID, ev.ThreadID)
 	prev := findByID(change.proj.RuntimeRequests, req.ID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
+
+	var notice *domain.TurnItem
+	alreadyResolved := prev != nil && prev.Status != domain.RuntimeRequestPending
+	if req.Status == domain.RuntimeRequestPending && !alreadyResolved && e.permissionRules != nil {
+		if rules, workspaceRoot, err := e.permissionRules.ResolvePermissionRules(ctx, change.proj.Thread.ProjectID); err == nil && len(rules) > 0 {
+			if evalRes, matched := evaluateRuntimeRequestRules(change, req, rules, workspaceRoot); matched {
+				switch evalRes.Action {
+				case domain.PermissionRuleAllow:
+					if !isPermissionRequestKind(req.Kind) || !e.hasHooksForEvent(ctx, change.proj, domain.HookEventPermissionRequest) {
+						decision := domain.ApprovalAccept
+						req.Status = domain.RuntimeRequestResolved
+						req.Decision = &decision
+						req.ResolvedAt = &change.now
+						rid := req.ID
+						change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+							Type:      domain.EffectRuntimeRequestRespond,
+							RequestID: &rid,
+							Decision:  &decision,
+						})
+						n := permissionRuleNotice(change, req, "info", fmt.Sprintf("Auto-allowed by permission rule %q (%s)", evalRes.Rule.Rule.DisplayName(), evalRes.Rule.Tier))
+						notice = &n
+					}
+				case domain.PermissionRuleDeny:
+					decision := domain.ApprovalDecline
+					reason := fmt.Sprintf("Blocked by permission rule %q (%s)", evalRes.Rule.Rule.DisplayName(), evalRes.Rule.Tier)
+					req.Status = domain.RuntimeRequestResolved
+					req.Decision = &decision
+					req.Feedback = reason
+					req.ResolvedAt = &change.now
+					rid := req.ID
+					change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+						Type:      domain.EffectRuntimeRequestRespond,
+						RequestID: &rid,
+						Decision:  &decision,
+						Feedback:  reason,
+					})
+					n := permissionRuleNotice(change, req, "warning", reason)
+					notice = &n
+				}
+			}
+		}
+	}
 	if err := change.emit(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID); err != nil {
 		return err
 	}
@@ -396,6 +438,11 @@ func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *thread
 		UpdatedAt:        change.now,
 	}); err != nil {
 		return err
+	}
+	if notice != nil {
+		if err := change.emitItem(*notice); err != nil {
+			return err
+		}
 	}
 	if req.Status == domain.RuntimeRequestPending && isPermissionRequestKind(req.Kind) &&
 		(prev == nil || prev.Status != domain.RuntimeRequestPending) &&

@@ -89,6 +89,7 @@ type fakeBackend struct {
 	providerSwitches    []domain.ModelSelection
 	providerSwitchCmds  []domain.ProviderSwitchCommand
 	favorites           []domain.ModelRef
+	permissionRules     []domain.ResolvedPermissionRule
 	favoriteChanges     []favoriteChange
 	defaultTheme        string
 	tuiConfig           config.TUIConfig
@@ -1108,6 +1109,40 @@ func (f *fakeBackend) SetFavoriteModel(_ context.Context, ref domain.ModelRef, f
 		f.favorites = append(f.favorites, ref)
 	}
 	return slices.Clone(f.favorites), nil
+}
+
+func (f *fakeBackend) ListPermissionRules(context.Context, domain.ProjectID) ([]domain.ResolvedPermissionRule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.permissionRules), nil
+}
+
+func (f *fakeBackend) AddPermissionRule(_ context.Context, _ domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	norm := rule.Normalized()
+	if err := norm.Validate(); err != nil {
+		return nil, err
+	}
+	f.permissionRules = append(f.permissionRules, domain.ResolvedPermissionRule{
+		Rule:   norm,
+		Tier:   tier,
+		Active: true,
+	})
+	return slices.Clone(f.permissionRules), nil
+}
+
+func (f *fakeBackend) RemovePermissionRule(_ context.Context, _ domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if tier == domain.PermissionRuleTierRepo {
+		return nil, fmt.Errorf("repository permission rules must be edited in xocode.toml")
+	}
+	target := rule.Normalized()
+	f.permissionRules = slices.DeleteFunc(f.permissionRules, func(r domain.ResolvedPermissionRule) bool {
+		return r.Tier == tier && (r.Rule.Equal(target) || r.Rule.SameTargetAndAction(target))
+	})
+	return slices.Clone(f.permissionRules), nil
 }
 
 func (f *fakeBackend) ListProviders(context.Context) ([]provider.ProbeResult, error) {

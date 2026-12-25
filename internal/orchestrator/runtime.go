@@ -34,6 +34,7 @@ type Runtime struct {
 	secretWaiters      map[domain.RuntimeRequestID]chan SecretResponse
 	sessions           *SessionManager
 	setupTimeout       time.Duration
+	permissionRules    PermissionRuleManager
 }
 
 type runtimePolicyUpdate struct {
@@ -45,14 +46,30 @@ type runtimePolicyUpdate struct {
 }
 
 func (e *Runtime) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
-
+	var persistRule *domain.PermissionRule
+	var projectID domain.ProjectID
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return err
 		}
-		return e.policy.DecideRuntimeRequestRespond(change, cmd, adapter.Capabilities())
+		if err := e.policy.DecideRuntimeRequestRespond(change, cmd, adapter.Capabilities()); err != nil {
+			return err
+		}
+		if change.persistRule != nil {
+			rule := *change.persistRule
+			persistRule = &rule
+			projectID = change.proj.Thread.ProjectID
+		}
+		return nil
 	})
+	if err != nil {
+		return receipt, err
+	}
+	if persistRule != nil && e.permissionRules != nil {
+		_, _ = e.permissionRules.SavePermissionRule(ctx, projectID, *persistRule)
+	}
+	return receipt, nil
 }
 
 func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd domain.RuntimeRequestRespondCommand, caps domain.ProviderCapabilities) error {
@@ -112,11 +129,29 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		}
 		return p.maybeStartGoalContinuation(change)
 	}
+
+	effectDecision := cmd.Decision
+	if cmd.Decision != nil && *cmd.Decision == domain.ApprovalAcceptAlways {
+		sessionDecision := domain.ApprovalAcceptForSession
+		effectDecision = &sessionDecision
+		toolItem := findRequestToolItem(change.proj, *target)
+		if rule, ok := domain.DeriveAllowRuleForRequest(*target, toolItem); ok {
+			change.persistRule = &rule
+			if err := change.emitItem(permissionRuleNotice(change, *target, "info", fmt.Sprintf("Saved Always allow rule %q", rule.DisplayName()))); err != nil {
+				return err
+			}
+		} else {
+			if err := change.emitItem(permissionRuleNotice(change, *target, "warning", "Could not save Always allow rule for this request; approved for this session instead")); err != nil {
+				return err
+			}
+		}
+	}
+
 	reqID := cmd.RequestID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 		Type:      domain.EffectRuntimeRequestRespond,
 		RequestID: &reqID,
-		Decision:  cmd.Decision,
+		Decision:  effectDecision,
 		Feedback:  cmd.Feedback,
 		Answers:   cmd.Answers,
 	})

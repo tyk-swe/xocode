@@ -724,7 +724,7 @@ func TestRepoConfigGitHubAccount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	trustScriptsOnlyHash, err := config.RepoTrustHash(scripts, nil, "")
+	trustScriptsOnlyHash, err := config.RepoTrustHash(scripts, nil, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,5 +738,123 @@ func TestRepoConfigGitHubAccount(t *testing.T) {
 	}
 	if _, _, _, err := config.LoadRepoConfig(badDir); err == nil || !strings.Contains(err.Error(), "github_account") {
 		t.Fatalf("expected invalid github_account error, got %v", err)
+	}
+}
+
+func TestPermissionRulesLoadValidateAndRepoTrust(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	globalTOML := `
+[[permission_rules]]
+name = "allow-go-test"
+action = "allow"
+kind = "command"
+command_prefix = "go test"
+
+[[permission_rules]]
+name = "deny-rm-rf"
+action = "deny"
+kind = "command"
+command_prefix = "rm -rf"
+`
+	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	globalCfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir: %v", err)
+	}
+	if len(globalCfg.PermissionRules) != 2 {
+		t.Fatalf("expected 2 global permission rules, got %d", len(globalCfg.PermissionRules))
+	}
+
+	repoDir := t.TempDir()
+	repoTOML := `
+[[permission_rules]]
+name = "repo-allow-lint"
+action = "allow"
+kind = "command"
+command_prefix = "make lint"
+
+[[permission_rules]]
+name = "repo-deny-push-force"
+action = "deny"
+kind = "command"
+command_prefix = "git push --force"
+
+[[permission_rules]]
+name = "repo-ask-deploy"
+action = "ask"
+kind = "command"
+command_prefix = "make deploy"
+`
+	if err := os.WriteFile(config.RepoConfigPath(repoDir), []byte(repoTOML), 0o600); err != nil {
+		t.Fatalf("write xocode.toml: %v", err)
+	}
+	repoCfg, repoHash, found, err := config.LoadRepoConfig(repoDir)
+	if err != nil || !found {
+		t.Fatalf("LoadRepoConfig: found=%v err=%v", found, err)
+	}
+	if repoHash == "" {
+		t.Fatal("expected non-empty trust hash when xocode.toml defines allow rules")
+	}
+
+	proj := domain.Project{ID: "prj_rules", WorkspaceRoot: repoDir}
+	untrusted := config.ResolveProjectSettings(globalCfg, proj, repoCfg, repoHash, true)
+	if untrusted.RepoScriptsTrusted {
+		t.Fatal("expected untrusted repo config when allow rules are present and not trusted")
+	}
+
+	byName := make(map[string]domain.ResolvedPermissionRule, len(untrusted.PermissionRules))
+	for _, rr := range untrusted.PermissionRules {
+		byName[rr.Rule.Name] = rr
+	}
+	if r := byName["repo-allow-lint"]; r.Active || !r.Untrusted || r.Tier != domain.PermissionRuleTierRepo {
+		t.Fatalf("expected untrusted repo allow rule to be inactive, got %+v", r)
+	}
+	if r := byName["repo-deny-push-force"]; !r.Active || r.Untrusted {
+		t.Fatalf("expected repo deny rule to apply immediately without trust, got %+v", r)
+	}
+	if r := byName["repo-ask-deploy"]; !r.Active || r.Untrusted {
+		t.Fatalf("expected repo ask rule to apply immediately without trust, got %+v", r)
+	}
+
+	proj.TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: repoHash, TrustedAt: time.Now().UTC()}
+	trusted := config.ResolveProjectSettings(globalCfg, proj, repoCfg, repoHash, true)
+	if !trusted.RepoScriptsTrusted {
+		t.Fatal("expected trusted repo config once hash matches")
+	}
+	for _, rr := range trusted.PermissionRules {
+		if !rr.Active || rr.Untrusted {
+			t.Fatalf("expected all rules active after trusting repo config hash, got %+v", rr)
+		}
+	}
+
+	badRepoDir := t.TempDir()
+	badTOML := `
+[[permission_rules]]
+action = "allow"
+command_prefix = "go test && rm -rf /tmp"
+`
+	if err := os.WriteFile(config.RepoConfigPath(badRepoDir), []byte(badTOML), 0o600); err != nil {
+		t.Fatalf("write bad xocode.toml: %v", err)
+	}
+	if _, _, _, err := config.LoadRepoConfig(badRepoDir); err == nil {
+		t.Fatal("expected invalid command_prefix syntax in xocode.toml to fail validation")
+	}
+
+	unknownKeyDir := t.TempDir()
+	unknownKeyTOML := `
+[[permission_rules]]
+action = "allow"
+command_prefix = "go test"
+bogus_key = true
+`
+	if err := os.WriteFile(config.RepoConfigPath(unknownKeyDir), []byte(unknownKeyTOML), 0o600); err != nil {
+		t.Fatalf("write unknown-key xocode.toml: %v", err)
+	}
+	if _, _, _, err := config.LoadRepoConfig(unknownKeyDir); err == nil {
+		t.Fatal("expected unknown key in xocode.toml permission_rules to fail")
 	}
 }

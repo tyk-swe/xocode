@@ -118,6 +118,7 @@ type Model struct {
 	expandLegacyModels   bool
 	expandWorkingThreads bool
 	favoriteModels       []domain.ModelRef
+	permissionRules      []domain.ResolvedPermissionRule
 	groupThreads         bool
 	history              threadHistory
 	now                  func() time.Time
@@ -504,6 +505,17 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, formatErrorWithContext("Favorite models", msg.err))
 		}
 		m.favoriteModels = msg.favorites
+		return m, nil
+
+	case permissionRulesLoadedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Permission rules", msg.err))
+		}
+		m.permissionRules = msg.rules
+		m = m.refreshDialogs()
+		if msg.notice != "" {
+			return m, m.setToast(toastInfo, msg.notice)
+		}
 		return m, nil
 
 	case modelsDiscoveredMsg:

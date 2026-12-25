@@ -174,6 +174,18 @@ func (b *TUIBackend) SetFavoriteModel(ctx context.Context, ref domain.ModelRef, 
 	return b.app.SetFavoriteModel(ctx, ref, favorite)
 }
 
+func (b *TUIBackend) ListPermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, error) {
+	return b.app.ListPermissionRules(ctx, projectID)
+}
+
+func (b *TUIBackend) AddPermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error) {
+	return b.app.AddPermissionRule(ctx, projectID, tier, rule)
+}
+
+func (b *TUIBackend) RemovePermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error) {
+	return b.app.RemovePermissionRule(ctx, projectID, tier, rule)
+}
+
 func (b *TUIBackend) Doctor(ctx context.Context, fix bool) (tui.DoctorReport, error) {
 	report, err := b.app.Doctor(ctx, fix)
 	if err != nil {

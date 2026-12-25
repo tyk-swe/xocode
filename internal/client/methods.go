@@ -240,6 +240,18 @@ func (c *Client) SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favo
 	return rpc.SetFavoriteModel.Invoke(ctx, c, rpc.SetFavoriteModelInput{Ref: ref, Favorite: favorite})
 }
 
+func (c *Client) ListPermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, error) {
+	return rpc.ListPermissionRules.Invoke(ctx, c, projectID)
+}
+
+func (c *Client) AddPermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error) {
+	return rpc.AddPermissionRule.Invoke(ctx, c, rpc.MutatePermissionRuleInput{ProjectID: projectID, Tier: tier, Rule: rule})
+}
+
+func (c *Client) RemovePermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error) {
+	return rpc.RemovePermissionRule.Invoke(ctx, c, rpc.MutatePermissionRuleInput{ProjectID: projectID, Tier: tier, Rule: rule})
+}
+
 func (c *Client) SetIssueTracker(ctx context.Context, project domain.Project, tracker domain.IssueTracker, token string) (domain.Project, error) {
 	return rpc.SetIssueTracker.Invoke(ctx, c, rpc.SetIssueTrackerInput{Project: project, Tracker: tracker, Token: token})
 }

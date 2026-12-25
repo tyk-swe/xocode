@@ -69,6 +69,7 @@ type Project struct {
 	DefaultUseWorktreeOverride *bool                               `json:"defaultUseWorktreeOverride,omitempty"`
 	DefaultStartFromOrigin     *bool                               `json:"defaultStartFromOrigin,omitempty"`
 	Scripts                    []ProjectScript                     `json:"scripts,omitempty"`
+	PermissionRules            []PermissionRule                    `json:"permissionRules,omitempty"`
 	TrustedRepoScripts         *RepoScriptTrust                    `json:"trustedRepoScripts,omitempty"`
 	MCPServerOverrides         map[string]MCPServerProjectOverride `json:"mcpServerOverrides,omitempty"`
 	DisabledSkillsOverride     map[string]bool                     `json:"disabledSkillsOverride,omitempty"`
