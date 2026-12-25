@@ -1412,6 +1412,97 @@ func TestCloseWaitsForTheLastDatabaseConnection(t *testing.T) {
 	})
 }
 
+func TestCloseWaitsForInFlightTxEventAppend(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		dbPath := filepath.Join(t.TempDir(), "state.db")
+		s, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+
+		tid := domain.NewThreadID()
+		cmdID := domain.NewCommandID()
+		ev, err := domain.NewDomainEvent(domain.EventThreadCreated, tid, map[string]string{"k": "v"}, time.Now().UTC())
+		if err != nil {
+			t.Fatalf("NewDomainEvent: %v", err)
+		}
+
+		eventStore := s.Events()
+		txStarted := make(chan struct{})
+		releaseTx := make(chan struct{})
+		txDone := make(chan struct{})
+		closeDone := make(chan struct{})
+		var txErr, closeErr error
+		release := func() {
+			select {
+			case <-releaseTx:
+			default:
+				close(releaseTx)
+			}
+		}
+
+		go func() {
+			defer close(txDone)
+			txErr = s.WithTx(ctx, func(tx *Tx) error {
+				close(txStarted)
+				<-releaseTx
+				_, err := tx.Events().Append(ctx, &cmdID, []domain.DomainEvent{ev})
+				return err
+			})
+		}()
+		defer func() { <-txDone }()
+
+		<-txStarted
+
+		go func() {
+			defer close(closeDone)
+			closeErr = s.Close()
+		}()
+		defer func() { <-closeDone }()
+		defer release()
+		synctest.Wait()
+
+		select {
+		case <-closeDone:
+			t.Fatalf("Close returned while WithTx was still in flight: %v", closeErr)
+		default:
+		}
+
+		probeCtx, cancelProbe := context.WithTimeout(ctx, time.Millisecond)
+		defer cancelProbe()
+		if _, err := eventStore.Append(probeCtx, &cmdID, []domain.DomainEvent{ev}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Append while Close waits for WithTx returned %v, want %v", err, context.DeadlineExceeded)
+		}
+
+		release()
+
+		<-txDone
+		if txErr != nil {
+			t.Fatalf("WithTx Append during Close: %v", txErr)
+		}
+		<-closeDone
+		if closeErr != nil {
+			t.Fatalf("Close: %v", closeErr)
+		}
+
+		reopened, err := Open(ctx, dbPath)
+		if err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		defer func() { _ = reopened.Close() }()
+
+		events, err := reopened.Events().Read(ctx, EventQuery{ThreadID: tid})
+		if err != nil {
+			t.Fatalf("Read: %v", err)
+		}
+		if len(events) != 1 || events[0].Event.ID != ev.ID {
+			t.Fatalf("reopened events = %+v, want 1 event with ID %s", events, ev.ID)
+		}
+	})
+}
+
 func TestWorkflowStepWaitDeadlineMigrationBackfillAndQueryPlan(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

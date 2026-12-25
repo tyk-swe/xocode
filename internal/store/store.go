@@ -176,14 +176,17 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	s.outbox.closeStatements()
-	s.closeEventInsertStmt()
 	if s.db.Stats().InUse == 0 {
+		s.outbox.closeStatements()
+		s.closeEventInsertStmt()
 		return s.db.Close()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), busyTimeout)
 	defer cancel()
-	return errors.Join(s.db.PingContext(ctx), s.db.Close())
+	pingErr := s.db.PingContext(ctx)
+	s.outbox.closeStatements()
+	s.closeEventInsertStmt()
+	return errors.Join(pingErr, s.db.Close())
 }
 
 func (s *Store) prepareEventInsertStmt(ctx context.Context) error {
