@@ -34,7 +34,8 @@ type Config struct {
 }
 
 type Adapter struct {
-	cfg Config
+	cfg      Config
+	reqCache requirementsCache
 }
 
 func NewAdapter(cfg Config) *Adapter {

@@ -61,12 +61,11 @@ func TestToolApprovalStoreLifecycle(t *testing.T) {
 		}
 	}
 
-	has, err = approvals.Has(ctx, projA.ID, "codex", "delegate_task")
+	has, err = approvals.Has(ctx, domain.ProjectID(" "+string(projA.ID)+" "), " codex ", " delegate_task ")
 	if err != nil || !has {
-		t.Fatalf("expected granted approval, got has=%v err=%v", has, err)
+		t.Fatalf("expected granted approval with trimmed keys, got has=%v err=%v", has, err)
 	}
 
-	// Upsert updates thread_id and created_at without duplicating rows.
 	grantA1.ThreadID = "thr_1_updated"
 	grantA1.CreatedAt = now.Add(3 * time.Second)
 	if err := approvals.Grant(ctx, grantA1); err != nil {
@@ -85,12 +84,12 @@ func TestToolApprovalStoreLifecycle(t *testing.T) {
 	if err != nil || len(byCodex) != 2 {
 		t.Fatalf("List codex = %+v, err=%v", byCodex, err)
 	}
-	byBoth, err := approvals.List(ctx, projA.ID, "codex")
+	byBoth, err := approvals.List(ctx, domain.ProjectID(" "+string(projA.ID)+" "), " codex ")
 	if err != nil || len(byBoth) != 1 || byBoth[0].ThreadID != "thr_1_updated" {
 		t.Fatalf("List projA+codex = %+v, err=%v", byBoth, err)
 	}
 
-	revoked, err := approvals.Revoke(ctx, projA.ID, "codex", "delegate_task")
+	revoked, err := approvals.Revoke(ctx, domain.ProjectID(" "+string(projA.ID)+" "), " codex ", " delegate_task ")
 	if err != nil || !revoked {
 		t.Fatalf("Revoke existing = %v, %v", revoked, err)
 	}
@@ -119,5 +118,18 @@ func TestToolApprovalStoreLifecycle(t *testing.T) {
 	remaining, err = approvals.List(ctx, "", "")
 	if err != nil || len(remaining) != 0 {
 		t.Fatalf("remaining after full reset = %+v, err=%v", remaining, err)
+	}
+
+	for _, g := range []domain.ProjectToolApproval{grantA1, grantB1} {
+		if err := approvals.Grant(ctx, g); err != nil {
+			t.Fatalf("re-grant %+v: %v", g, err)
+		}
+	}
+	if err := st.Projects().SoftDelete(ctx, projA.ID, now.Add(4*time.Second)); err != nil {
+		t.Fatalf("SoftDelete projA: %v", err)
+	}
+	afterDelete, err := approvals.List(ctx, "", "")
+	if err != nil || len(afterDelete) != 1 || afterDelete[0].ProjectID != projB.ID {
+		t.Fatalf("expected SoftDelete to clean up projA approvals only, got %+v (err=%v)", afterDelete, err)
 	}
 }

@@ -330,10 +330,15 @@ func (e *Runtime) EnforceAllowedRuntimeMode(
 		return proj.Thread.RuntimeMode, false, nil
 	}
 	fallback := domain.RuntimeModeApprovalRequired
+	if !caps.SupportsRuntimeMode(fallback) && len(caps.RuntimePolicy.SupportedRuntimeModes) > 0 {
+		fallback = caps.RuntimePolicy.SupportedRuntimeModes[0]
+	}
+	resolved := proj.Thread.RuntimeMode
 	downgraded := false
 	err = e.updateThread(ctx, threadID, func(change *threadChange) error {
 		current := change.proj.Thread.RuntimeMode
 		if caps.SupportsRuntimeMode(current) {
+			resolved = current
 			return nil
 		}
 		if err := change.emit(domain.EventThreadRuntimeModeUpdated, ThreadRuntimeModeUpdatedPayload{RuntimeMode: fallback}, runID, nil); err != nil {
@@ -348,13 +353,14 @@ func (e *Runtime) EnforceAllowedRuntimeMode(
 		if err := change.emitItem(runtimeModeDowngradedNotice(change, current, fallback, adapter.DisplayName(), runID, nodeID)); err != nil {
 			return err
 		}
+		resolved = fallback
 		downgraded = true
 		return nil
 	})
 	if err != nil {
 		return proj.Thread.RuntimeMode, false, err
 	}
-	return fallback, downgraded, nil
+	return resolved, downgraded, nil
 }
 
 func runtimeModeDowngradedNotice(

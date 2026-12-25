@@ -34,7 +34,6 @@ func TestToolApprovalsDialogListRevokeAndReset(t *testing.T) {
 		}
 	}
 
-	// Move down to first approval (delegate_task), press enter to open confirm, then press enter to revoke.
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	confirmView := ansi.Strip(m.View().Content)
@@ -48,7 +47,6 @@ func TestToolApprovalsDialogListRevokeAndReset(t *testing.T) {
 		t.Fatalf("expected delegate_task to be revoked, remaining = %+v", b.toolApprovals)
 	}
 
-	// Reopened dialog has "Reset all approvals" selected by default; press enter, move to Confirm, press enter.
 	m = sendKey(t, m, press(tea.KeyEnter))
 	resetView := ansi.Strip(m.View().Content)
 	if !strings.Contains(resetView, "Reset all tool approvals") {

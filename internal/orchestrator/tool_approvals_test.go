@@ -36,8 +36,9 @@ func TestRequestToolApprovalDecisions(t *testing.T) {
 		errCh := make(chan error, 1)
 		go func() {
 			_, resp, err := h.Engine.Runtime.RequestToolApproval(t.Context(), thread.Thread.ID, orchestrator.ToolApprovalSpec{
-				Prompt: "Allow delegate_task",
-				Reason: "mutating tool",
+				Prompt:           "Allow delegate_task",
+				Reason:           "mutating tool",
+				SupportsFeedback: true,
 			}, 5*time.Second)
 			if err != nil {
 				errCh <- err
@@ -61,11 +62,19 @@ func TestRequestToolApprovalDecisions(t *testing.T) {
 		if req.ID == "" {
 			t.Fatal("missing pending local approval request")
 		}
+		if !req.ResponseCapability.SupportsFeedback {
+			t.Fatal("expected SupportsFeedback=true on emitted runtime request")
+		}
 		d := want
+		wantFeedback := ""
+		if want == domain.ApprovalDecline {
+			wantFeedback = "not right now"
+		}
 		_, err := h.Engine.Dispatch(t.Context(), domain.RuntimeRequestRespondCommand{
 			BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdRuntimeRequestRespond),
 			RequestID:   req.ID,
 			Decision:    &d,
+			Feedback:    wantFeedback,
 		})
 		if err != nil {
 			t.Fatalf("respond %s: %v", want, err)
@@ -74,8 +83,8 @@ func TestRequestToolApprovalDecisions(t *testing.T) {
 		case err := <-errCh:
 			t.Fatalf("RequestToolApproval(%s): %v", want, err)
 		case got := <-resCh:
-			if got.Decision != want {
-				t.Fatalf("decision = %s, want %s", got.Decision, want)
+			if got.Decision != want || got.Feedback != wantFeedback {
+				t.Fatalf("response = %+v, want decision=%s feedback=%q", got, want, wantFeedback)
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatalf("timed out waiting for decision %s", want)
@@ -142,5 +151,38 @@ func TestEnforceAllowedRuntimeModeDowngradesAndEmitsNotice(t *testing.T) {
 	})
 	if !hasNotice {
 		t.Fatalf("expected downgrade system notice, got %+v", proj.TurnItems)
+	}
+}
+
+func TestEnforceAllowedRuntimeModeFallsBackToFirstSupportedMode(t *testing.T) {
+	t.Parallel()
+	base := mock.New()
+	fullCaps := base.Capabilities()
+	autoOnlyCaps := fullCaps
+	autoOnlyCaps.RuntimePolicy.SupportedRuntimeModes = []domain.RuntimeMode{
+		domain.RuntimeModeAuto,
+	}
+	capped := false
+	adapter := &dynamicCapsAdapter{
+		Adapter: base,
+		caps: func() domain.ProviderCapabilities {
+			if capped {
+				return autoOnlyCaps
+			}
+			return fullCaps
+		},
+	}
+	h := testkit.NewScenarioHarness(t, testkit.WithAdapters(adapter))
+	thread := h.CreateThread("auto-only-fallback", func(in *orchestrator.CreateThreadInput) {
+		in.RuntimeMode = domain.RuntimeModeFullAccess
+	})
+	capped = true
+
+	resolved, downgraded, err := h.Engine.Runtime.EnforceAllowedRuntimeMode(t.Context(), thread.Thread.ID, adapter, nil)
+	if err != nil {
+		t.Fatalf("EnforceAllowedRuntimeMode: %v", err)
+	}
+	if !downgraded || resolved != domain.RuntimeModeAuto {
+		t.Fatalf("got (%s, %v), want (%s, true)", resolved, downgraded, domain.RuntimeModeAuto)
 	}
 }

@@ -55,6 +55,13 @@ func (b bearer) RoundTrip(request *http.Request) (*http.Response, error) {
 
 func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.ScenarioHarness, *mcpserver.Backend)) (*testkit.ScenarioHarness, *mcpserver.Server) {
 	t.Helper()
+	h, server := serveHarnessManualApprovals(t, runDir, configure...)
+	autoApproveLocalToolRequests(t, h)
+	return h, server
+}
+
+func serveHarnessManualApprovals(t *testing.T, runDir string, configure ...func(*testkit.ScenarioHarness, *mcpserver.Backend)) (*testkit.ScenarioHarness, *mcpserver.Server) {
+	t.Helper()
 	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	backend := mcpserver.Backend{
@@ -72,6 +79,47 @@ func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.Scenar
 	}
 	t.Cleanup(func() { _ = server.Close() })
 	return h, server
+}
+
+func autoApproveLocalToolRequests(t *testing.T, h *testkit.ScenarioHarness) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	sub := h.Engine.SubscribeAll()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-sub.Events():
+				if !ok {
+					return
+				}
+				if ev.Event.Event.Type != domain.EventRuntimeRequestUpdated {
+					continue
+				}
+				var req domain.RuntimeRequest
+				if err := json.Unmarshal(ev.Event.Event.Payload, &req); err != nil {
+					continue
+				}
+				if req.Status != domain.RuntimeRequestPending || !req.IsLocalApproval() {
+					continue
+				}
+				decision := domain.ApprovalAccept
+				_, _ = h.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
+					BaseCommand: domain.NewBaseCommand(req.ThreadID, domain.CmdRuntimeRequestRespond),
+					RequestID:   req.ID,
+					Decision:    &decision,
+				})
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		sub.Close()
+		<-done
+	})
 }
 
 func withModes(runtime domain.RuntimeMode, interaction domain.InteractionMode) func(*orchestrator.CreateThreadInput) {
@@ -96,8 +144,7 @@ func approveToolsForTest(t *testing.T, h *testkit.ScenarioHarness, tools ...stri
 
 func runningThread(t *testing.T, h *testkit.ScenarioHarness, title string, opts ...func(*orchestrator.CreateThreadInput)) (domain.ThreadID, provider.ToolServer) {
 	t.Helper()
-	allOpts := append([]func(*orchestrator.CreateThreadInput){withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)}, opts...)
-	thread := h.CreateThread(title, allOpts...).Thread.ID
+	thread := h.CreateThread(title, opts...).Thread.ID
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	h.Send(thread, "plan the work")
 	h.WaitFor(thread, "provider turn is running", func(p domain.ThreadProjection) bool {
@@ -191,8 +238,7 @@ func waitForStatus(t *testing.T, h *testkit.ScenarioHarness, parent domain.Threa
 func TestAgentsDelegateWorkThroughTheirToolServer(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
-	parent, tools := runningThread(t, h, "Parent", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
-	approveToolsForTest(t, h, "delegate_task", "task_status", "task_cancel", "task_send")
+	parent, tools := runningThread(t, h, "Parent")
 	session := agent(t, overHTTP(tools))
 
 	capabilities := reply[struct {
@@ -616,7 +662,6 @@ func TestAgentsCannotAnswerTheQuestionsOfAThreadWithMorePermissions(t *testing.T
 	}
 
 	_, planner := runningThread(t, h, "Planner", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
-	approveToolsForTest(t, h, "xo_pending_request")
 	if text, failed := call(t, agent(t, overHTTP(planner)), "xo_pending_request", answer); !failed {
 		t.Fatalf("a planning agent answered a full-access thread's question: %s", text)
 	}
@@ -638,8 +683,7 @@ func TestAMessageAnAgentQueuedDoesNotStartWithPermissionsGrantedMeanwhile(t *tes
 	t.Parallel()
 	ctx := context.Background()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
-	_, tools := runningThread(t, h, "Sender", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
-	approveToolsForTest(t, h, "xo_thread_send")
+	_, tools := runningThread(t, h, "Sender")
 	target := h.CreateThread("Target").Thread
 	h.Mock.EnqueueScript(mock.TurnScript{Approval: &mock.ApprovalScript{Prompt: "Allow command?"}})
 	busy := *h.Send(target.ID, "fix the build").RunID
@@ -1490,7 +1534,6 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 		"auto":       withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault),
 		"planning":   withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan),
 	} {
-		approveToolsForTest(t, h, "xo_project_create", "xo_project_update", "xo_thread_launch", "xo_environment_preferences_update")
 		_, granted := runningThread(t, h, name, modes)
 		session := agent(t, overHTTP(granted))
 		for tool, arguments := range tools {
@@ -1819,7 +1862,6 @@ func TestHandoffRunsProjectSetupScriptsOnlyForFullAccessAgents(t *testing.T) {
 		return text, failed, markerErr
 	}
 	supervised := withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault)
-	approveToolsForTest(t, h, "xo_worktree_handoff")
 
 	if text, failed, markerErr := handoff("Planning", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan), map[string]any{"branch": "planning-handoff"}); !failed || !os.IsNotExist(markerErr) {
 		t.Fatalf("a planning agent handed its thread off: failed=%v setup marker=%v: %s", failed, markerErr, text)
@@ -1844,7 +1886,6 @@ func TestThreadLaunchIntoANewWorktreeRunsSetupScriptsOnlyForFullAccessAgents(t *
 	if err := h.Engine.Projects.UpdateProject(context.Background(), project); err != nil {
 		t.Fatalf("UpdateProject: %v", err)
 	}
-	approveToolsForTest(t, h, "xo_thread_launch")
 	launch := func(title string, modes func(*orchestrator.CreateThreadInput)) (string, string) {
 		t.Helper()
 		_, granted := runningThread(t, h, title, modes)
@@ -1895,7 +1936,6 @@ func TestSettlingAThreadWithSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
 		return proj.Thread.SettledAt != nil || proj.Thread.PendingSettle
 	}
 	supervisedThread, supervised := runningThread(t, h, "Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
-	approveToolsForTest(t, h, "xo_thread_organize")
 	idle := h.CreateThread("Idle").Thread.ID
 
 	for _, target := range []domain.ThreadID{idle, supervisedThread} {
@@ -1995,7 +2035,6 @@ func TestScheduledTaskToolsStayWithinTheCallersPermissions(t *testing.T) {
 	deleteArguments := map[string]any{"scheduledTaskId": string(task.ID)}
 
 	supervised := session("Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
-	approveToolsForTest(t, h, "run_scheduled_task_now", "delete_scheduled_task")
 	before := threads()
 	if text, failed := call(t, supervised, "run_scheduled_task_now", runArguments); !failed || threads() != before {
 		t.Fatalf("a supervised agent ran a full-access task: failed=%v new threads=%d: %s", failed, threads()-before, text)
@@ -2061,8 +2100,7 @@ func TestOnlyFullAccessAgentsPickTheProvidersOwnPermissionMode(t *testing.T) {
 	selection := map[string]any{"instanceId": instance, "model": "mock-model-1", "options": bypass}
 	createBypassing := map[string]any{"threads": []any{map[string]any{"title": "Bypassing", "target": target}}}
 
-	_, supervised := runningThread(t, h, "Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
-	approveToolsForTest(t, h, "create_threads", "delegate_task", "xo_thread_configure", "xo_thread_launch")
+	_, supervised := runningThread(t, h, "Supervised")
 	session := agent(t, overHTTP(supervised))
 	for tool, arguments := range map[string]map[string]any{
 		"create_threads":      createBypassing,
@@ -2451,10 +2489,7 @@ func TestLiveBackgroundWaitEndsWithItsOwnCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	id := h.CreateThread("Commands", func(in *orchestrator.CreateThreadInput) {
-		in.ModelSelection.InstanceID = adapter.InstanceID()
-		in.RuntimeMode = domain.RuntimeModeFullAccess
-	}).Thread.ID
+	id := h.CreateThread("Commands", func(in *orchestrator.CreateThreadInput) { in.ModelSelection.InstanceID = adapter.InstanceID() }).Thread.ID
 	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	h.Send(id, "build")
 	proj := h.WaitFor(id, "provider started", func(p domain.ThreadProjection) bool { return len(p.ProviderTurns) > 0 })
@@ -2877,7 +2912,7 @@ func TestCapabilitiesTellTheAgentWhichSettingsItCanUse(t *testing.T) {
 	if err := h.Store.Favorites().Set(t.Context(), favorite, true); err != nil {
 		t.Fatal(err)
 	}
-	_, tools := runningThread(t, h, "Restricted", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault), func(in *orchestrator.CreateThreadInput) {
+	_, tools := runningThread(t, h, "Restricted", func(in *orchestrator.CreateThreadInput) {
 		in.ModelSelection.Options = map[string]any{"effort": "high"}
 	})
 	session := agent(t, overHTTP(tools))
@@ -3120,8 +3155,7 @@ func TestProjectDefaultsPersistAndCreationValidatesBeforeWriting(t *testing.T) {
 	if !refused(session, "xo_project_create", map[string]any{"title": "Missing", "workspaceRoot": root}) {
 		t.Fatal("registered a project without a working directory")
 	}
-	_, supervised := runningThread(t, h, "Restricted", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
-	approveToolsForTest(t, h, "xo_project_create")
+	_, supervised := runningThread(t, h, "Restricted")
 	scripts := []domain.ProjectScript{{Name: "Build", Command: "make", Setup: true}}
 	if !refused(agent(t, overHTTP(supervised)), "xo_project_create", map[string]any{"title": "Test", "scripts": scripts}) {
 		t.Fatal("supervised project creation allowed host setup scripts")
@@ -3360,7 +3394,6 @@ func TestThreadForkCannotInheritMoreAccessThanItsCaller(t *testing.T) {
 	source := h.CreateThread("Private", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
 	h.WaitForRun(source, *h.Send(source, "work").RunID)
 	_, tools := runningThread(t, h, "Planner", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
-	approveToolsForTest(t, h, "xo_thread_transfer")
 	if !refused(agent(t, overHTTP(tools)), "xo_thread_transfer", map[string]any{"action": "fork", "threadId": source}) {
 		t.Fatal("created a fork above the caller's permissions")
 	}
@@ -3772,8 +3805,9 @@ func TestAbandonedCompletedUploadsExpireAndCleanOnRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	autoApproveLocalToolRequests(t, h)
 
-	thread := h.CreateThread("Uploads", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread
+	thread := h.CreateThread("Uploads").Thread
 	grantFor := func(sessID domain.ProviderSessionID) (provider.ToolServer, *mcp.ClientSession) {
 		granted, ok := srv.Grant(orchestrator.ToolGrantRequest{
 			SessionID:          sessID,
@@ -4148,7 +4182,6 @@ func TestCrossThreadInterruptAndUpdateEnforceCallerCeiling(t *testing.T) {
 	})
 
 	session := agent(t, overHTTP(callerGranted))
-	approveToolsForTest(t, h, "xo_thread_update", "xo_thread_interrupt", "xo_thread_organize")
 
 	for _, tc := range []struct {
 		tool string
@@ -4298,7 +4331,6 @@ func TestQueueCancelAndReorderEnforceCallerCeiling(t *testing.T) {
 			wantCode: mcpserver.ErrCodeInteractionModeEscalation,
 		},
 	} {
-		approveToolsForTest(t, h, "xo_queue")
 		text, failed := call(t, tc.caller, "xo_queue", tc.args)
 		if !failed || !strings.Contains(text, string(tc.wantCode)) {
 			t.Fatalf("%s = (failed=%v, %s), want %s", tc.name, failed, text, tc.wantCode)
@@ -4372,7 +4404,6 @@ func TestWorkflowStartConfinesPathsToAllowedDirectories(t *testing.T) {
 	_, tools := runningThread(t, h, "Restricted Plan Agent",
 		withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan),
 	)
-	approveToolsForTest(t, h, "xo_workflow")
 	session := agent(t, overHTTP(tools))
 
 	absText, absErr := call(t, session, "xo_workflow", map[string]any{
@@ -4521,7 +4552,6 @@ func TestProjectAndWorkflowMutationGuards(t *testing.T) {
 		{"subagent xo_workflow store_delete", subSession, "xo_workflow", map[string]any{"action": "store_delete", "key": "existing-workflow-key"}},
 		{"subagent xo_project_delete", subSession, "xo_project_delete", map[string]any{"projectId": string(target.ID), "force": true}},
 	} {
-		approveToolsForTest(t, h, "xo_project_update", "xo_workflow")
 		if !refused(attempt.session, attempt.tool, attempt.args) {
 			t.Errorf("%s succeeded unexpectedly", attempt.name)
 		}
@@ -4633,7 +4663,6 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 	}
 
 	plannerClient := agent(t, overHTTP(planner))
-	approveToolsForTest(t, h, "watch_pull_request", "unwatch_pull_request", "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests")
 	for _, tc := range []struct {
 		tool string
 		args map[string]any

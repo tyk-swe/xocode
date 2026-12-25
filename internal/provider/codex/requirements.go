@@ -1,13 +1,12 @@
 package codex
 
 import (
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/BurntSushi/toml"
 
@@ -27,29 +26,70 @@ type requirementsFile struct {
 	AllowedSandboxModes     *[]string `toml:"allowed_sandbox_modes"`
 }
 
+type requirementsFileStamp struct {
+	path   string
+	exists bool
+	modNS  int64
+	size   int64
+}
+
+type requirementsCache struct {
+	mu     sync.Mutex
+	stamps []requirementsFileStamp
+	modes  []domain.RuntimeMode
+	valid  bool
+}
+
 func (a *Adapter) supportedRuntimeModes() []domain.RuntimeMode {
 	paths := a.requirementsPaths()
-	allowed := slices.Clone(defaultSupportedRuntimeModes)
-	for _, path := range paths {
-		if strings.TrimSpace(path) == "" {
+	stamps := make([]requirementsFileStamp, 0, len(paths))
+	for _, rawPath := range paths {
+		path := strings.TrimSpace(rawPath)
+		if path == "" {
 			continue
 		}
-		data, err := os.ReadFile(path)
+		stamp := requirementsFileStamp{path: path}
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			stamp.exists = true
+			stamp.modNS = info.ModTime().UnixNano()
+			stamp.size = info.Size()
+		}
+		stamps = append(stamps, stamp)
+	}
+
+	a.reqCache.mu.Lock()
+	if a.reqCache.valid && slices.Equal(a.reqCache.stamps, stamps) {
+		cached := slices.Clone(a.reqCache.modes)
+		a.reqCache.mu.Unlock()
+		return cached
+	}
+	a.reqCache.mu.Unlock()
+
+	allowed := slices.Clone(defaultSupportedRuntimeModes)
+	for _, stamp := range stamps {
+		if !stamp.exists {
+			continue
+		}
+		data, err := os.ReadFile(stamp.path)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-				continue
-			}
 			continue
 		}
 		var req requirementsFile
 		if _, err := toml.Decode(string(data), &req); err != nil {
-			return []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+			allowed = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+			break
 		}
 		allowed = filterRuntimeModesByRequirements(allowed, req)
 	}
 	if len(allowed) == 0 {
-		return []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+		allowed = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
 	}
+
+	a.reqCache.mu.Lock()
+	a.reqCache.stamps = stamps
+	a.reqCache.modes = slices.Clone(allowed)
+	a.reqCache.valid = true
+	a.reqCache.mu.Unlock()
 	return allowed
 }
 
@@ -84,17 +124,36 @@ func userRequirementsPath(env []string) string {
 	if codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); codexHome != "" {
 		return filepath.Join(codexHome, "requirements.toml")
 	}
+	if home := lookupHomeDir(env); home != "" {
+		return filepath.Join(home, ".codex", "requirements.toml")
+	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		return filepath.Join(home, ".codex", "requirements.toml")
 	}
 	return ""
 }
 
+func lookupHomeDir(env []string) string {
+	if runtime.GOOS == "windows" {
+		if home := lookupEnv(env, "USERPROFILE"); home != "" {
+			return home
+		}
+		return lookupEnv(env, "HOME")
+	}
+	if home := lookupEnv(env, "HOME"); home != "" {
+		return home
+	}
+	return lookupEnv(env, "USERPROFILE")
+}
+
 func lookupEnv(env []string, key string) string {
-	prefix := key + "="
 	for i := len(env) - 1; i >= 0; i-- {
-		if strings.HasPrefix(env[i], prefix) {
-			return strings.TrimSpace(strings.TrimPrefix(env[i], prefix))
+		k, v, ok := strings.Cut(env[i], "=")
+		if !ok {
+			continue
+		}
+		if k == key || (runtime.GOOS == "windows" && strings.EqualFold(k, key)) {
+			return strings.TrimSpace(v)
 		}
 	}
 	return ""

@@ -154,5 +154,8 @@ func (s *ProjectStore) SoftDelete(ctx context.Context, id domain.ProjectID, dele
 	if err != nil {
 		return fmt.Errorf("project store soft delete (%s): %w", id, err)
 	}
+	if _, err := s.exec.ExecContext(ctx, `DELETE FROM project_tool_approvals WHERE project_id = ?`, string(id)); err != nil {
+		return fmt.Errorf("project store clear tool approvals (%s): %w", id, err)
+	}
 	return nil
 }

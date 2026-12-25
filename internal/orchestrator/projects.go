@@ -84,7 +84,9 @@ func (e *Projects) RemoveProject(ctx context.Context, projectID domain.ProjectID
 	if !found {
 		return fmt.Errorf("%w: %s", ErrProjectNotFound, projectID)
 	}
-	if err := e.store.Projects().SoftDelete(ctx, projectID, e.now()); err != nil {
+	if err := e.store.WithTx(ctx, func(tx *store.Tx) error {
+		return tx.Projects().SoftDelete(ctx, projectID, e.now())
+	}); err != nil {
 		return err
 	}
 	e.sink.projectsChanged()

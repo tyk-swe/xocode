@@ -65,12 +65,15 @@ func TestInspectPushHooks(t *testing.T) {
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	dir := initGitRepoForHookTest(t)
 
+	if _, err := forge.InspectPushHooks(t.Context(), t.TempDir()); err == nil {
+		t.Fatal("expected InspectPushHooks to fail closed outside a git repository")
+	}
+
 	hooks, err := forge.InspectPushHooks(t.Context(), dir)
 	if err != nil || len(hooks) != 0 {
 		t.Fatalf("expected no hooks in clean repo, got %+v, err=%v", hooks, err)
 	}
 
-	// Non-executable pre-push hook should be ignored on Unix.
 	hooksDir := filepath.Join(dir, ".git", "hooks")
 	if err := os.MkdirAll(hooksDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -86,7 +89,6 @@ func TestInspectPushHooks(t *testing.T) {
 		}
 	}
 
-	// Make pre-push and reference-transaction executable.
 	if err := os.Chmod(prePushPath, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +113,6 @@ func TestInspectPushHooks(t *testing.T) {
 		t.Fatalf("unexpected hooks: %+v", hooks)
 	}
 
-	// Linked worktree should still find the repo's hooks via git rev-parse --git-path hooks.
 	wtDir := filepath.Join(t.TempDir(), "wt")
 	runGit(t, dir, "worktree", "add", "-b", "wt-branch", wtDir)
 	wtHooks, err := forge.InspectPushHooks(t.Context(), wtDir)
@@ -119,7 +120,6 @@ func TestInspectPushHooks(t *testing.T) {
 		t.Fatalf("expected worktree to inherit hooks, got %+v, err=%v", wtHooks, err)
 	}
 
-	// Custom core.hooksPath overrides .git/hooks.
 	customDir := filepath.Join(dir, ".githooks")
 	if err := os.MkdirAll(customDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -134,15 +134,41 @@ func TestInspectPushHooks(t *testing.T) {
 		t.Fatalf("expected single core.hooksPath pre-push hook, got %+v, err=%v", hooks, err)
 	}
 
-	// Configured hook.<name>.command is also detected.
+	runGit(t, dir, "config", "hook.precommitonly.command", "gofmt -l .")
+	runGit(t, dir, "config", "hook.precommitonly.event", "pre-commit")
+
 	runGit(t, dir, "config", "hook.lint.command", "golangci-lint run")
+
+	runGit(t, dir, "config", "hook.pushcheck.command", "go test ./...")
+	runGit(t, dir, "config", "--add", "hook.pushcheck.event", "pre-commit")
+	runGit(t, dir, "config", "--add", "hook.pushcheck.event", "pre-push")
+
+	runGit(t, dir, "config", "hook.reftx.command", "audit-refs")
+	runGit(t, dir, "config", "hook.reftx.event", "reference-transaction")
+
 	hooks, err = forge.InspectPushHooks(t.Context(), dir)
-	if err != nil || len(hooks) != 2 {
-		t.Fatalf("expected pre-push + hook.lint.command, got %+v, err=%v", hooks, err)
+	if err != nil {
+		t.Fatalf("InspectPushHooks with config hooks: %v", err)
 	}
-	if !slices.ContainsFunc(hooks, func(h forge.LocalGitHook) bool {
-		return h.Name == "lint" && h.Command == "golangci-lint run" && h.Source == "hook.lint.command"
+	if len(hooks) != 4 {
+		t.Fatalf("expected 4 hooks (pre-push, lint, pushcheck, reftx), got %+v", hooks)
+	}
+	if slices.ContainsFunc(hooks, func(h forge.LocalGitHook) bool {
+		return h.Name == "precommitonly"
 	}) {
-		t.Fatalf("missing hook.lint.command in %+v", hooks)
+		t.Fatalf("pre-commit-only hook should not trigger push-hook gate: %+v", hooks)
+	}
+	for _, want := range []struct {
+		name, source, command string
+	}{
+		{name: "lint", source: "hook.lint.command", command: "golangci-lint run"},
+		{name: "pushcheck", source: "hook.pushcheck.command", command: "go test ./..."},
+		{name: "reftx", source: "hook.reftx.command", command: "audit-refs"},
+	} {
+		if !slices.ContainsFunc(hooks, func(h forge.LocalGitHook) bool {
+			return h.Name == want.name && h.Source == want.source && h.Command == want.command
+		}) {
+			t.Fatalf("missing %+v in %+v", want, hooks)
+		}
 	}
 }
