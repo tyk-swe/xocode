@@ -23,6 +23,7 @@ type fakeStackClient struct {
 	updateInputs []UpdatePRInput
 	failMerge    map[int]error
 	onRead       func(number int, count int, pr *PullRequestReadResult)
+	onUpdate     func(UpdatePRInput)
 	readCounts   map[int]int
 	autoRetarget bool
 }
@@ -69,12 +70,13 @@ func (f *fakeStackClient) ListPRs(_ context.Context, _, state, _ string, _ int) 
 			continue
 		}
 		out = append(out, PullRequestSummary{
-			Number:     pr.Number,
-			Title:      pr.Title,
-			URL:        pr.URL,
-			HeadBranch: pr.HeadBranch,
-			BaseBranch: pr.BaseBranch,
-			State:      pr.State,
+			Number:            pr.Number,
+			Title:             pr.Title,
+			URL:               pr.URL,
+			HeadBranch:        pr.HeadBranch,
+			BaseBranch:        pr.BaseBranch,
+			State:             pr.State,
+			IsCrossRepository: pr.IsCrossRepository,
 		})
 	}
 	return out, nil
@@ -86,17 +88,23 @@ func (f *fakeStackClient) CreatePR(context.Context, CreatePRInput) (CreatePRResu
 
 func (f *fakeStackClient) UpdatePR(_ context.Context, in UpdatePRInput) (PullRequestIdentity, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.updateInputs = append(f.updateInputs, in)
 	pr, ok := f.prs[in.Target.Number]
 	if !ok {
+		f.mu.Unlock()
 		return PullRequestIdentity{}, fmt.Errorf("PR #%d not found", in.Target.Number)
 	}
 	if in.Base != nil {
 		pr.BaseBranch = *in.Base
 		f.prs[in.Target.Number] = pr
 	}
-	return pr.PullRequestIdentity, nil
+	hook := f.onUpdate
+	id := pr.PullRequestIdentity
+	f.mu.Unlock()
+	if hook != nil {
+		hook(in)
+	}
+	return id, nil
 }
 
 func (f *fakeStackClient) RespondPR(context.Context, string, PullRequestIdentity, string, string, *bool) (bool, *bool, error) {
@@ -227,35 +235,50 @@ func TestMergeStackLinearWithRetargeting(t *testing.T) {
 
 func TestMergeStackAlreadyMergedBaseLayer(t *testing.T) {
 	mergedState := domain.PullRequestStateMerged
-	client := newFakeStackClient(
-		testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateMerged),
-		testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
-		testPR(3, "feat-3", "feat-2", "sha3", domain.PullRequestStateOpen),
-	)
-	linked := []domain.ThreadLinkedPullRequest{
-		{Host: "github.com", Repository: "acme/repo", Number: 1, URL: "https://github.com/acme/repo/pull/1", HeadBranch: "feat-1", BaseBranch: "main", State: &mergedState},
-	}
+	for _, tc := range []struct {
+		name   string
+		linked []domain.ThreadLinkedPullRequest
+	}{
+		{
+			name: "from thread links",
+			linked: []domain.ThreadLinkedPullRequest{
+				{Host: "github.com", Repository: "acme/repo", Number: 1, URL: "https://github.com/acme/repo/pull/1", HeadBranch: "feat-1", BaseBranch: "main", State: &mergedState},
+			},
+		},
+		{
+			name:   "discovered from forge without thread links",
+			linked: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newFakeStackClient(
+				testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateMerged),
+				testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
+				testPR(3, "feat-3", "feat-2", "sha3", domain.PullRequestStateOpen),
+			)
 
-	res, err := MergeStack(t.Context(), client, MergeStackInput{
-		Cwd:             t.TempDir(),
-		Target:          PullRequestIdentity{Number: 3},
-		Linked:          linked,
-		ExpectedHeadSHA: "sha3",
-	})
-	if err != nil {
-		t.Fatalf("MergeStack failed: %v", err)
-	}
-	if !slices.Equal(client.mergeOrder, []int{2, 3}) {
-		t.Fatalf("mergeOrder = %v, want [2 3]", client.mergeOrder)
-	}
-	if len(res.Steps) != 3 {
-		t.Fatalf("len(steps) = %d, want 3", len(res.Steps))
-	}
-	if res.Steps[0].Number != 1 || res.Steps[0].Status != StackStepSkipped || res.Steps[0].Detail != "already merged" {
-		t.Fatalf("step 0 = %+v, want #1 skipped already merged", res.Steps[0])
-	}
-	if res.Steps[1].Number != 2 || res.Steps[1].Retargeted != "main" {
-		t.Fatalf("step 1 = %+v, want #2 retargeted to main", res.Steps[1])
+			res, err := MergeStack(t.Context(), client, MergeStackInput{
+				Cwd:             t.TempDir(),
+				Target:          PullRequestIdentity{Number: 3},
+				Linked:          tc.linked,
+				ExpectedHeadSHA: "sha3",
+			})
+			if err != nil {
+				t.Fatalf("MergeStack failed: %v", err)
+			}
+			if !slices.Equal(client.mergeOrder, []int{2, 3}) {
+				t.Fatalf("mergeOrder = %v, want [2 3]", client.mergeOrder)
+			}
+			if len(res.Steps) != 3 {
+				t.Fatalf("len(steps) = %d, want 3", len(res.Steps))
+			}
+			if res.Steps[0].Number != 1 || res.Steps[0].Status != StackStepSkipped || res.Steps[0].Detail != "already merged" {
+				t.Fatalf("step 0 = %+v, want #1 skipped already merged", res.Steps[0])
+			}
+			if res.Steps[1].Number != 2 || res.Steps[1].Retargeted != "main" {
+				t.Fatalf("step 1 = %+v, want #2 retargeted to main", res.Steps[1])
+			}
+		})
 	}
 }
 
@@ -386,6 +409,23 @@ func TestResolveStackRejectsCyclesAndAmbiguousBranches(t *testing.T) {
 			t.Fatalf("expected duplicate head error, got %v", err)
 		}
 	})
+
+	t.Run("external fork PR with same head branch does not cause ambiguity", func(t *testing.T) {
+		forkPR := testPR(99, "feat-1", "main", "sha-fork", domain.PullRequestStateOpen)
+		forkPR.IsCrossRepository = true
+		client := newFakeStackClient(
+			testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateOpen),
+			testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
+			forkPR,
+		)
+		resolved, err := ResolveStack(t.Context(), client, t.TempDir(), PullRequestIdentity{Number: 2}, nil)
+		if err != nil {
+			t.Fatalf("ResolveStack failed with external fork PR present: %v", err)
+		}
+		if len(resolved.OpenLayers) != 2 || resolved.OpenLayers[0].Number != 1 || resolved.OpenLayers[1].Number != 2 {
+			t.Fatalf("unexpected open layers: %+v", resolved.OpenLayers)
+		}
+	})
 }
 
 func runTestGit(t *testing.T, dir string, args ...string) string {
@@ -496,6 +536,16 @@ func TestRebaseStackDetachedWorktreeAndCleanup(t *testing.T) {
 	beforeHead := runTestGit(t, localRepo, "rev-parse", "HEAD")
 	beforeStatus := runTestGit(t, localRepo, "status", "--porcelain")
 
+	seed := filepath.Join(filepath.Dir(localRepo), "seed")
+	runTestGit(t, seed, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(seed, "upstream2.txt"), []byte("upstream2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "upstream2.txt")
+	runTestGit(t, seed, "commit", "-m", "advance main after local clone")
+	runTestGit(t, seed, "push", "origin", "main")
+	beforeOriginMain := runTestGit(t, localRepo, "rev-parse", "refs/remotes/origin/main")
+
 	client := newFakeStackClient(
 		testPR(1, "feat-1", "main", shas["feat-1"], domain.PullRequestStateOpen),
 		testPR(2, "feat-2", "feat-1", shas["feat-2"], domain.PullRequestStateOpen),
@@ -522,7 +572,6 @@ func TestRebaseStackDetachedWorktreeAndCleanup(t *testing.T) {
 		}
 	}
 
-	// Verify active checkout was never modified.
 	if got := runTestGit(t, localRepo, "symbolic-ref", "--short", "HEAD"); got != beforeBranch {
 		t.Fatalf("active branch changed from %q to %q", beforeBranch, got)
 	}
@@ -532,14 +581,18 @@ func TestRebaseStackDetachedWorktreeAndCleanup(t *testing.T) {
 	if got := runTestGit(t, localRepo, "status", "--porcelain"); got != beforeStatus {
 		t.Fatalf("active git status changed:\nbefore:\n%s\nafter:\n%s", beforeStatus, got)
 	}
+	if got := runTestGit(t, localRepo, "rev-parse", "refs/remotes/origin/main"); got != beforeOriginMain {
+		t.Fatalf("origin/main tracking ref was overwritten: before=%s after=%s", beforeOriginMain, got)
+	}
+	if tmpRefs := runTestGit(t, localRepo, "for-each-ref", "refs/xocode/stack-tmp"); tmpRefs != "" {
+		t.Fatalf("temporary stack refs leaked:\n%s", tmpRefs)
+	}
 
-	// Verify temporary worktree was cleaned up.
 	wtList := runTestGit(t, localRepo, "worktree", "list", "--porcelain")
 	if strings.Count(wtList, "worktree ") != 1 {
 		t.Fatalf("expected only primary worktree to remain, got:\n%s", wtList)
 	}
 
-	// Verify remote ancestry: main -> feat-1 -> feat-2 -> feat-3.
 	remoteMain := runTestGit(t, bareRemote, "rev-parse", "refs/heads/main")
 	remoteF1 := runTestGit(t, bareRemote, "rev-parse", "refs/heads/feat-1")
 	remoteF2 := runTestGit(t, bareRemote, "rev-parse", "refs/heads/feat-2")
@@ -547,6 +600,211 @@ func TestRebaseStackDetachedWorktreeAndCleanup(t *testing.T) {
 	runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteMain, remoteF1)
 	runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteF1, remoteF2)
 	runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteF2, remoteF3)
+}
+
+func TestRebaseStackSquashMergedDeletedBaseBranch(t *testing.T) {
+	root := t.TempDir()
+	bareRemote := filepath.Join(root, "origin.git")
+	runTestGit(t, root, "init", "--bare", bareRemote)
+
+	seed := filepath.Join(root, "seed")
+	runTestGit(t, root, "clone", bareRemote, seed)
+	runTestGit(t, seed, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(seed, "base.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "base.txt")
+	runTestGit(t, seed, "commit", "-m", "initial")
+	runTestGit(t, seed, "push", "-u", "origin", "main")
+
+	runTestGit(t, seed, "checkout", "-b", "feat-1", "main")
+	if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("step-1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "f1.txt")
+	runTestGit(t, seed, "commit", "-m", "feat-1 part 1")
+	if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("step-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "f1.txt")
+	runTestGit(t, seed, "commit", "-m", "feat-1 part 2")
+	runTestGit(t, seed, "push", "-u", "origin", "feat-1")
+	feat1SHA := runTestGit(t, seed, "rev-parse", "HEAD")
+
+	runTestGit(t, seed, "checkout", "-b", "feat-2", "feat-1")
+	if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("step-3-on-feat-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(seed, "f2.txt"), []byte("layer2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "f1.txt", "f2.txt")
+	runTestGit(t, seed, "commit", "-m", "feat-2")
+	runTestGit(t, seed, "push", "-u", "origin", "feat-2")
+	feat2SHA := runTestGit(t, seed, "rev-parse", "HEAD")
+
+	runTestGit(t, seed, "checkout", "-b", "feat-3", "feat-2")
+	if err := os.WriteFile(filepath.Join(seed, "f3.txt"), []byte("layer3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "f3.txt")
+	runTestGit(t, seed, "commit", "-m", "feat-3")
+	runTestGit(t, seed, "push", "-u", "origin", "feat-3")
+	feat3SHA := runTestGit(t, seed, "rev-parse", "HEAD")
+
+	runTestGit(t, seed, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("step-2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "f1.txt")
+	runTestGit(t, seed, "commit", "-m", "feat-1 (#1) squash")
+	if err := os.WriteFile(filepath.Join(seed, "upstream.txt"), []byte("upstream\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "upstream.txt")
+	runTestGit(t, seed, "commit", "-m", "later main commit")
+	runTestGit(t, seed, "push", "origin", "main")
+	runTestGit(t, seed, "push", "origin", ":feat-1")
+
+	localRepo := filepath.Join(root, "local")
+	runTestGit(t, root, "clone", bareRemote, localRepo)
+	beforeOriginMain := runTestGit(t, localRepo, "rev-parse", "refs/remotes/origin/main")
+
+	runTestGit(t, seed, "checkout", "main")
+	if err := os.WriteFile(filepath.Join(seed, "upstream2.txt"), []byte("upstream2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, seed, "add", "upstream2.txt")
+	runTestGit(t, seed, "commit", "-m", "main after local clone")
+	runTestGit(t, seed, "push", "origin", "main")
+
+	client := newFakeStackClient(
+		testPR(1, "feat-1", "main", feat1SHA, domain.PullRequestStateMerged),
+		testPR(2, "feat-2", "feat-1", feat2SHA, domain.PullRequestStateOpen),
+		testPR(3, "feat-3", "feat-2", feat3SHA, domain.PullRequestStateOpen),
+	)
+
+	res, err := RebaseStack(t.Context(), client, RebaseStackInput{
+		Cwd:             localRepo,
+		Target:          PullRequestIdentity{Number: 3},
+		ExpectedHeadSHA: feat3SHA,
+	})
+	if err != nil {
+		t.Fatalf("RebaseStack failed on squash-merged deleted base branch: %v", err)
+	}
+	if res.Outcome != "rebased" {
+		t.Fatalf("outcome = %q, want rebased", res.Outcome)
+	}
+	if len(res.Steps) != 3 {
+		t.Fatalf("len(steps) = %d, want 3 (%+v)", len(res.Steps), res.Steps)
+	}
+	if res.Steps[0].Number != 1 || res.Steps[0].Status != StackStepSkipped {
+		t.Fatalf("step 0 = %+v, want #1 skipped", res.Steps[0])
+	}
+	if res.Steps[1].Number != 2 || res.Steps[1].Status != StackStepCompleted || res.Steps[1].Retargeted != "main" {
+		t.Fatalf("step 1 = %+v, want #2 completed and retargeted to main", res.Steps[1])
+	}
+	if res.Steps[2].Number != 3 || res.Steps[2].Status != StackStepCompleted {
+		t.Fatalf("step 2 = %+v, want #3 completed", res.Steps[2])
+	}
+
+	remoteMain := runTestGit(t, bareRemote, "rev-parse", "refs/heads/main")
+	remoteF2 := runTestGit(t, bareRemote, "rev-parse", "refs/heads/feat-2")
+	remoteF3 := runTestGit(t, bareRemote, "rev-parse", "refs/heads/feat-3")
+	runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteMain, remoteF2)
+	runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteF2, remoteF3)
+	if count := runTestGit(t, bareRemote, "rev-list", "--count", remoteMain+".."+remoteF2); count != "1" {
+		t.Fatalf("expected only PR #2's single commit on top of main, got %s", count)
+	}
+	if got := runTestGit(t, bareRemote, "show", remoteF2+":f1.txt"); got != "step-3-on-feat-2" {
+		t.Fatalf("rebased feat-2 f1.txt = %q, want step-3-on-feat-2", got)
+	}
+	if got := runTestGit(t, localRepo, "rev-parse", "refs/remotes/origin/main"); got != beforeOriginMain {
+		t.Fatalf("origin/main tracking ref was overwritten: before=%s after=%s", beforeOriginMain, got)
+	}
+	if tmpRefs := runTestGit(t, localRepo, "for-each-ref", "refs/xocode/stack-tmp"); tmpRefs != "" {
+		t.Fatalf("temporary stack refs leaked:\n%s", tmpRefs)
+	}
+}
+
+func TestRebaseStackIgnoresGPGSignHooksAndMissingIdentity(t *testing.T) {
+	localRepo, bareRemote, shas := setupStackedGitFixture(t, false)
+	runTestGit(t, localRepo, "config", "commit.gpgsign", "true")
+	runTestGit(t, localRepo, "config", "gpg.program", "/nonexistent/gpg")
+	hooksDir := filepath.Join(localRepo, ".git", "hooks")
+	for _, hook := range []string{"pre-rebase", "post-checkout", "pre-push"} {
+		if err := os.WriteFile(filepath.Join(hooksDir, hook), []byte("#!/bin/sh\necho blocked >&2\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, key := range []string{"GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"} {
+		t.Setenv(key, "")
+		if err := os.Unsetenv(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	client := newFakeStackClient(
+		testPR(1, "feat-1", "main", shas["feat-1"], domain.PullRequestStateOpen),
+		testPR(2, "feat-2", "feat-1", shas["feat-2"], domain.PullRequestStateOpen),
+	)
+
+	res, err := RebaseStack(t.Context(), client, RebaseStackInput{
+		Cwd:             localRepo,
+		Target:          PullRequestIdentity{Number: 2},
+		ExpectedHeadSHA: shas["feat-2"],
+	})
+	if err != nil {
+		t.Fatalf("RebaseStack failed with gpgsign/hooks/no-identity: %v", err)
+	}
+	if res.Outcome != "rebased" {
+		t.Fatalf("outcome = %q, want rebased", res.Outcome)
+	}
+	remoteMain := runTestGit(t, bareRemote, "rev-parse", "refs/heads/main")
+	remoteF2 := runTestGit(t, bareRemote, "rev-parse", "refs/heads/feat-2")
+	runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteMain, remoteF2)
+}
+
+func TestRebaseStackRejectsCrossRepositoryPR(t *testing.T) {
+	localRepo, _, shas := setupStackedGitFixture(t, false)
+	forkPR := testPR(2, "feat-2", "feat-1", shas["feat-2"], domain.PullRequestStateOpen)
+	forkPR.IsCrossRepository = true
+	client := newFakeStackClient(
+		testPR(1, "feat-1", "main", shas["feat-1"], domain.PullRequestStateOpen),
+		forkPR,
+	)
+
+	_, err := RebaseStack(t.Context(), client, RebaseStackInput{
+		Cwd:             localRepo,
+		Target:          PullRequestIdentity{Number: 2},
+		ExpectedHeadSHA: shas["feat-2"],
+	})
+	if err == nil || !strings.Contains(err.Error(), "cross-repository") {
+		t.Fatalf("expected cross-repository rejection, got %v", err)
+	}
+}
+
+func TestValidateGitBranchName(t *testing.T) {
+	valid := []string{"main", "feat-1", "user/feat_1.2", "release/v1.0.0", "foo@bar"}
+	for _, name := range valid {
+		if err := validateGitBranchName(name); err != nil {
+			t.Fatalf("validateGitBranchName(%q) unexpected error: %v", name, err)
+		}
+	}
+	invalid := []string{
+		"", "   ", "-leading", "@", "/leading", "trailing/", "double//slash",
+		"trailing.", ".dotstart", "a/.dotpart", "branch.lock", "dir.lock/branch",
+		"two..dots", "ref@{0}", "with space", "with\tcontrol", "with\x00nul",
+		"with\x1fctrl", "with\x7fdel", "tilde~1", "caret^1", "colon:1",
+		"q?mark", "star*", "bracket[", `back\slash`,
+	}
+	for _, name := range invalid {
+		if err := validateGitBranchName(name); err == nil {
+			t.Fatalf("validateGitBranchName(%q) expected error, got nil", name)
+		}
+	}
 }
 
 func TestRebaseStackConflictPreservesEarlierAndCleansWorktree(t *testing.T) {
@@ -608,24 +866,50 @@ func TestRebaseStackRejectsConcurrentRemotePushAndCleansOnCancel(t *testing.T) {
 		}
 	})
 
-	t.Run("cancelled context cleans up temporary worktree", func(t *testing.T) {
+	t.Run("mid-operation cancellation cleans up temporary worktree and refs", func(t *testing.T) {
 		localRepo, _, shas := setupStackedGitFixture(t, false)
-		client := newFakeStackClient(
-			testPR(1, "feat-1", "main", shas["feat-1"], domain.PullRequestStateOpen),
-		)
 		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		_, err := RebaseStack(ctx, client, RebaseStackInput{
+		defer cancel()
+
+		client := newFakeStackClient(
+			testPR(1, "feat-1", "main", shas["feat-1"], domain.PullRequestStateMerged),
+			testPR(2, "feat-2", "feat-1", shas["feat-2"], domain.PullRequestStateOpen),
+			testPR(3, "feat-3", "feat-2", shas["feat-3"], domain.PullRequestStateOpen),
+		)
+		sawActiveWorktree := false
+		sawTempRefs := false
+		client.onUpdate = func(in UpdatePRInput) {
+			if in.Target.Number == 2 {
+				wtList := runTestGit(t, localRepo, "worktree", "list", "--porcelain")
+				sawActiveWorktree = strings.Count(wtList, "worktree ") == 2
+				sawTempRefs = runTestGit(t, localRepo, "for-each-ref", "refs/xocode/stack-tmp") != ""
+				cancel()
+			}
+		}
+
+		res, err := RebaseStack(ctx, client, RebaseStackInput{
 			Cwd:             localRepo,
-			Target:          PullRequestIdentity{Number: 1},
-			ExpectedHeadSHA: shas["feat-1"],
+			Target:          PullRequestIdentity{Number: 3},
+			ExpectedHeadSHA: shas["feat-3"],
 		})
-		if err == nil {
-			t.Fatalf("expected error on cancelled context")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if !sawActiveWorktree || !sawTempRefs {
+			t.Fatalf("expected cancellation to happen mid-operation while worktree (%v) and temp refs (%v) were active", sawActiveWorktree, sawTempRefs)
+		}
+		if res.Outcome != "partial" || len(res.Steps) != 3 ||
+			res.Steps[0].Status != StackStepSkipped ||
+			res.Steps[1].Status != StackStepCompleted ||
+			res.Steps[2].Status != StackStepSkipped || res.Steps[2].Detail != "cancelled" {
+			t.Fatalf("unexpected mid-cancel result: %+v", res)
 		}
 		wtList := runTestGit(t, localRepo, "worktree", "list", "--porcelain")
 		if strings.Count(wtList, "worktree ") != 1 {
 			t.Fatalf("temporary worktree leaked after cancellation:\n%s", wtList)
+		}
+		if tmpRefs := runTestGit(t, localRepo, "for-each-ref", "refs/xocode/stack-tmp"); tmpRefs != "" {
+			t.Fatalf("temporary stack refs leaked after cancellation:\n%s", tmpRefs)
 		}
 	})
 }

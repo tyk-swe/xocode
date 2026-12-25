@@ -60,6 +60,7 @@ type PullRequestReadResult struct {
 	HeadBranch        string                           `json:"headBranch"`
 	BaseBranch        string                           `json:"baseBranch"`
 	HeadSHA           string                           `json:"headSha,omitempty"`
+	IsCrossRepository bool                             `json:"isCrossRepository,omitempty"`
 	Mergeability      string                           `json:"mergeability"`
 	AutoMergeEnabled  *bool                            `json:"autoMergeEnabled,omitempty"`
 	ChecksPassed      int                              `json:"checksPassed"`
@@ -81,17 +82,18 @@ type PullRequestReadResult struct {
 }
 
 type PullRequestSummary struct {
-	Number         int                            `json:"number"`
-	Title          string                         `json:"title"`
-	URL            string                         `json:"url"`
-	Author         string                         `json:"author,omitempty"`
-	HeadBranch     string                         `json:"headBranch"`
-	BaseBranch     string                         `json:"baseBranch"`
-	State          domain.PullRequestState        `json:"state"`
-	IsDraft        bool                           `json:"isDraft"`
-	ReviewDecision string                         `json:"reviewDecision,omitempty"`
-	ChecksState    *domain.PullRequestChecksState `json:"checksState,omitempty"`
-	UpdatedAt      string                         `json:"updatedAt"`
+	Number            int                            `json:"number"`
+	Title             string                         `json:"title"`
+	URL               string                         `json:"url"`
+	Author            string                         `json:"author,omitempty"`
+	HeadBranch        string                         `json:"headBranch"`
+	BaseBranch        string                         `json:"baseBranch"`
+	State             domain.PullRequestState        `json:"state"`
+	IsDraft           bool                           `json:"isDraft"`
+	IsCrossRepository bool                           `json:"isCrossRepository,omitempty"`
+	ReviewDecision    string                         `json:"reviewDecision,omitempty"`
+	ChecksState       *domain.PullRequestChecksState `json:"checksState,omitempty"`
+	UpdatedAt         string                         `json:"updatedAt"`
 }
 
 type PullRequestBatch struct {

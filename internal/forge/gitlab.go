@@ -308,6 +308,7 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		HeadBranch:          mr.SourceBranch,
 		BaseBranch:          mr.TargetBranch,
 		HeadSHA:             mr.SHA,
+		IsCrossRepository:   mr.SourceProjectID != 0 && mr.ProjectID != 0 && mr.SourceProjectID != mr.ProjectID,
 		Mergeability:        gitLabMergeability(mr),
 		CommentCount:        mr.UserNotesCount,
 		ClosedAt:            mr.ClosedAt,
@@ -419,7 +420,7 @@ func (g *gitLabClient) ListPRs(ctx context.Context, _ string, state, query strin
 		out = append(out, PullRequestSummary{
 			Number: mr.IID, Title: mr.Title, URL: mr.WebURL, Author: mr.Author.Username,
 			HeadBranch: mr.SourceBranch, BaseBranch: mr.TargetBranch, State: gitLabPRState(mr.State),
-			IsDraft: mr.Draft, UpdatedAt: mr.UpdatedAt,
+			IsDraft: mr.Draft, IsCrossRepository: mr.SourceProjectID != 0 && mr.ProjectID != 0 && mr.SourceProjectID != mr.ProjectID, UpdatedAt: mr.UpdatedAt,
 		})
 	}
 	return out, nil

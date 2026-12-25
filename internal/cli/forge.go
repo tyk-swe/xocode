@@ -107,6 +107,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 		}
 		if name == "create" || name == "update" {
 			f.StringVar(&title, "title", "", "PR title")
+			f.StringVar(&in.Base, "base", "", "Target branch")
 			f.StringSliceVar(&in.Labels, "label", nil, "Labels to add")
 		}
 		if name == "create" || name == "update" || name == "review" || name == "comment" || name == "resolve" {
@@ -117,7 +118,6 @@ func newPRCmd(st *rootState) *cobra.Command {
 			f.StringSliceVar(&in.Include, "include", nil, "Include body, comments, threads or diff")
 		case "create":
 			f.StringVar(&in.Head, "head", "", "Source branch")
-			f.StringVar(&in.Base, "base", "", "Target branch")
 			f.BoolVar(&in.Draft, "draft", false, "Create a draft")
 			f.BoolVar(&in.Generate, "generate", false, "Generate PR title and body from local diff")
 		case "update":

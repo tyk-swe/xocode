@@ -8651,9 +8651,12 @@ func TestPullRequestStackActionsAndFormatting(t *testing.T) {
 			{Number: 12, HeadBranch: "feat-2", BaseBranch: "main", Status: forge.StackStepFailed, Retargeted: "main", Detail: "checks failed"},
 		},
 	})
-	for _, want := range []string{"Stack steps", "#11 (feat-1 -> main): completed", "#12 (feat-2 -> main): failed", "[retargeted to main]", "checks failed"} {
+	for _, want := range []string{"Stack steps", "#11 (feat-1 -> main): completed - merged", "#12 (feat-2 -> main): failed [retargeted to main] - checks failed"} {
 		if !strings.Contains(formatted, want) {
 			t.Fatalf("formatPRResult missing %q:\n%s", want, formatted)
 		}
+	}
+	if strings.Contains(formatted, "—") {
+		t.Fatalf("formatPRResult should not contain em-dash:\n%s", formatted)
 	}
 }

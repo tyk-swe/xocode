@@ -159,7 +159,7 @@ func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
 				line += " [retargeted to " + step.Retargeted + "]"
 			}
 			if strings.TrimSpace(step.Detail) != "" {
-				line += " — " + strings.TrimSpace(step.Detail)
+				line += " - " + strings.TrimSpace(step.Detail)
 			}
 			fmt.Fprintln(&b, line)
 		}

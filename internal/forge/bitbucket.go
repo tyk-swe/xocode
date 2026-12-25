@@ -321,6 +321,7 @@ func (b *bitbucketClient) ReadPR(ctx context.Context, cwd string, target PullReq
 		HeadBranch:          pr.Source.Branch.Name,
 		BaseBranch:          pr.Destination.Branch.Name,
 		HeadSHA:             pr.Source.Commit.Hash,
+		IsCrossRepository:   pr.Source.Repository.FullName != "" && !strings.EqualFold(pr.Source.Repository.FullName, b.repo.Repository),
 		Mergeability:        mergeability,
 		CheckRuns:           checks,
 		ChecksPassed:        passed,
@@ -443,7 +444,7 @@ func (b *bitbucketClient) ListPRs(ctx context.Context, _ string, state, query st
 		out = append(out, PullRequestSummary{
 			Number: pr.ID, Title: pr.Title, URL: pr.Links.HTML.Href, Author: pr.Author.login(),
 			HeadBranch: pr.Source.Branch.Name, BaseBranch: pr.Destination.Branch.Name, State: bitbucketPRState(pr.State),
-			IsDraft: pr.Draft, UpdatedAt: pr.UpdatedOn,
+			IsDraft: pr.Draft, IsCrossRepository: pr.Source.Repository.FullName != "" && !strings.EqualFold(pr.Source.Repository.FullName, b.repo.Repository), UpdatedAt: pr.UpdatedOn,
 		})
 	}
 	return out, nil

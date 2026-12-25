@@ -519,6 +519,7 @@ func (c *azureClient) ReadPR(ctx context.Context, cwd string, target PullRequest
 		HeadBranch:          azureBranch(pr.SourceRefName),
 		BaseBranch:          azureBranch(pr.TargetRefName),
 		HeadSHA:             pr.LastMergeSourceCommit.CommitID,
+		IsCrossRepository:   pr.ForkSource != nil,
 		Mergeability:        azureMergeability(pr.MergeStatus),
 		AutoMergeEnabled:    new(pr.AutoCompleteSetBy != nil),
 		ReviewCount:         reviews,
@@ -614,7 +615,7 @@ func (c *azureClient) ListPRs(ctx context.Context, _ string, state, query string
 		out = append(out, PullRequestSummary{
 			Number: pr.PullRequestID, Title: pr.Title, URL: c.identity(pr.PullRequestID).URL, Author: pr.CreatedBy.login(),
 			HeadBranch: azureBranch(pr.SourceRefName), BaseBranch: azureBranch(pr.TargetRefName), State: azurePRState(pr.Status),
-			IsDraft: pr.IsDraft, ReviewDecision: decision, UpdatedAt: cmp.Or(pr.ClosedDate, pr.CreationDate),
+			IsDraft: pr.IsDraft, IsCrossRepository: pr.ForkSource != nil, ReviewDecision: decision, UpdatedAt: cmp.Or(pr.ClosedDate, pr.CreationDate),
 		})
 	}
 	return out, nil

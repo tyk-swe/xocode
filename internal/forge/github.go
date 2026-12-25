@@ -399,7 +399,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
-	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision,closedAt,mergedAt")
+	args = append(args, "--json", "number,url,title,state,isDraft,isCrossRepository,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision,closedAt,mergedAt")
 	out, err := g.runGH(ghCtx, cwd, args...)
 	if err != nil {
 		return PullRequestReadResult{}, err
@@ -630,7 +630,7 @@ func (g *GitHubClient) reviewThreads(ctx context.Context, cwd string, id PullReq
 }
 
 const pullRequestFragment = `fragment pr on PullRequest {
-	number url title state isDraft headRefName baseRefName headRefOid mergeable reviewDecision closedAt mergedAt
+	number url title state isDraft isCrossRepository headRefName baseRefName headRefOid mergeable reviewDecision closedAt mergedAt
 	author { login }
 	comments(last: 50) { totalCount nodes { id updatedAt createdAt author { login } } }
 	reviews(last: 50) { totalCount nodes { id updatedAt submittedAt state author { login } } }
@@ -642,19 +642,20 @@ const pullRequestFragment = `fragment pr on PullRequest {
 }`
 
 type ghPRFields struct {
-	Number         int                    `json:"number"`
-	URL            string                 `json:"url"`
-	Title          string                 `json:"title"`
-	State          string                 `json:"state"`
-	IsDraft        bool                   `json:"isDraft"`
-	HeadRefName    string                 `json:"headRefName"`
-	BaseRefName    string                 `json:"baseRefName"`
-	HeadRefOid     string                 `json:"headRefOid"`
-	Mergeable      string                 `json:"mergeable"`
-	ReviewDecision string                 `json:"reviewDecision"`
-	ClosedAt       string                 `json:"closedAt"`
-	MergedAt       string                 `json:"mergedAt"`
-	Author         struct{ Login string } `json:"author"`
+	Number            int                    `json:"number"`
+	URL               string                 `json:"url"`
+	Title             string                 `json:"title"`
+	State             string                 `json:"state"`
+	IsDraft           bool                   `json:"isDraft"`
+	IsCrossRepository bool                   `json:"isCrossRepository"`
+	HeadRefName       string                 `json:"headRefName"`
+	BaseRefName       string                 `json:"baseRefName"`
+	HeadRefOid        string                 `json:"headRefOid"`
+	Mergeable         string                 `json:"mergeable"`
+	ReviewDecision    string                 `json:"reviewDecision"`
+	ClosedAt          string                 `json:"closedAt"`
+	MergedAt          string                 `json:"mergedAt"`
+	Author            struct{ Login string } `json:"author"`
 }
 
 type ghRemarkNode struct {
@@ -754,6 +755,7 @@ func (p ghPRFields) result(fallback PullRequestIdentity, checks []ghCheck, comme
 		HeadBranch:          p.HeadRefName,
 		BaseBranch:          p.BaseRefName,
 		HeadSHA:             p.HeadRefOid,
+		IsCrossRepository:   p.IsCrossRepository,
 		Mergeability:        strings.ToLower(p.Mergeable),
 		ChecksPassed:        passed,
 		ChecksPending:       pending,
@@ -871,7 +873,7 @@ func ghListArgs(kind, state, query string, limit int, fields string) []string {
 }
 
 func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, limit int) ([]PullRequestSummary, error) {
-	args := ghListArgs("pr", state, query, limit, "number,title,url,author,headRefName,baseRefName,state,isDraft,reviewDecision,updatedAt")
+	args := ghListArgs("pr", state, query, limit, "number,title,url,author,headRefName,baseRefName,state,isDraft,isCrossRepository,reviewDecision,updatedAt")
 	out, err := g.runGH(ctx, cwd, args...)
 	if err != nil {
 		return nil, err
@@ -886,16 +888,17 @@ func (g *GitHubClient) ListPRs(ctx context.Context, cwd, state, query string, li
 	res := make([]PullRequestSummary, 0, len(raw))
 	for _, item := range raw {
 		res = append(res, PullRequestSummary{
-			Number:         item.Number,
-			Title:          item.Title,
-			URL:            item.URL,
-			Author:         item.Author.Login,
-			HeadBranch:     item.HeadRefName,
-			BaseBranch:     item.BaseRefName,
-			State:          domain.PullRequestState(strings.ToLower(item.State)),
-			IsDraft:        item.IsDraft,
-			ReviewDecision: item.ReviewDecision,
-			UpdatedAt:      item.UpdatedAt,
+			Number:            item.Number,
+			Title:             item.Title,
+			URL:               item.URL,
+			Author:            item.Author.Login,
+			HeadBranch:        item.HeadRefName,
+			BaseBranch:        item.BaseRefName,
+			State:             domain.PullRequestState(strings.ToLower(item.State)),
+			IsDraft:           item.IsDraft,
+			IsCrossRepository: item.IsCrossRepository,
+			ReviewDecision:    item.ReviewDecision,
+			UpdatedAt:         item.UpdatedAt,
 		})
 	}
 	return res, nil

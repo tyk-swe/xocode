@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -83,6 +85,9 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 	}
 
 	for _, s := range summaries {
+		if s.IsCrossRepository {
+			continue
+		}
 		if _, exists := nodesByNumber[s.Number]; exists {
 			continue
 		}
@@ -192,13 +197,47 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 			continue
 		}
 
-		mergedParents := mergedByHead[cur.baseBranch]
-		if len(mergedParents) == 0 {
-			break
-		}
+		defaultBranch := remoteDefaultBranch(ctx, cwd)
+		mergedLoaded := false
 		nextBase := cur.baseBranch
-		for {
+		for nextBase != "" && (defaultBranch == "" || nextBase != defaultBranch) {
 			candidates := mergedByHead[nextBase]
+			if len(candidates) == 0 && !mergedLoaded {
+				mergedLoaded = true
+				mergedSummaries, err := client.ListPRs(ctx, cwd, "merged", "", 100)
+				if err != nil {
+					return ResolvedStack{}, err
+				}
+				for _, s := range mergedSummaries {
+					if s.IsCrossRepository || s.HeadBranch == "" {
+						continue
+					}
+					if s.State != "" && s.State != domain.PullRequestStateMerged {
+						continue
+					}
+					if _, exists := nodesByNumber[s.Number]; exists {
+						continue
+					}
+					node := stackNode{
+						id: PullRequestIdentity{
+							Host:       targetPR.Host,
+							Repository: targetPR.Repository,
+							Number:     s.Number,
+							URL:        s.URL,
+						},
+						title:      s.Title,
+						headBranch: s.HeadBranch,
+						baseBranch: s.BaseBranch,
+						state:      domain.PullRequestStateMerged,
+					}
+					nodesByNumber[s.Number] = node
+					mergedByHead[node.headBranch] = append(mergedByHead[node.headBranch], node)
+				}
+				for k := range mergedByHead {
+					slices.SortFunc(mergedByHead[k], func(a, b stackNode) int { return cmp.Compare(a.id.Number, b.id.Number) })
+				}
+				candidates = mergedByHead[nextBase]
+			}
 			if len(candidates) == 0 {
 				break
 			}
@@ -211,7 +250,7 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 			if err != nil {
 				return ResolvedStack{}, err
 			}
-			if live.State != domain.PullRequestStateMerged {
+			if live.State != domain.PullRequestStateMerged || live.IsCrossRepository {
 				break
 			}
 			visitedNums[live.Number] = true
@@ -240,8 +279,9 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 			live = read
 		}
 		if live.State == domain.PullRequestStateMerged && live.Number != targetPR.Number {
+			wasEmpty := len(mergedRev) == 0
 			mergedRev = append(mergedRev, live)
-			if len(openLayers) == 0 && live.BaseBranch != "" {
+			if wasEmpty && len(openLayers) == 0 && live.BaseBranch != "" {
 				stackBase = live.BaseBranch
 			}
 			continue
@@ -418,8 +458,24 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 		return res, fmt.Errorf("invalid stack base branch %q: %w", resolved.StackBase, err)
 	}
 	for _, layer := range resolved.OpenLayers {
+		if layer.IsCrossRepository {
+			return res, fmt.Errorf("PR #%d (%s) is from a fork or cross-repository branch and cannot be rebased onto origin", layer.Number, layer.HeadBranch)
+		}
 		if err := validateGitBranchName(layer.HeadBranch); err != nil {
 			return res, fmt.Errorf("invalid head branch %q on PR #%d: %w", layer.HeadBranch, layer.Number, err)
+		}
+		if strings.TrimSpace(layer.HeadSHA) == "" {
+			return res, fmt.Errorf("PR #%d (%s) has no head commit SHA", layer.Number, layer.HeadBranch)
+		}
+	}
+	if originURL, err := originRemote(ctx, in.Cwd); err == nil {
+		if remote, err := ParseRemote(originURL); err == nil {
+			if resolved.Target.Repository != "" && !strings.EqualFold(remote.Repository, resolved.Target.Repository) {
+				return res, fmt.Errorf("origin remote %q does not match pull request repository %q", remote.Repository, resolved.Target.Repository)
+			}
+			if resolved.Target.Host != "" && remote.Host != "" && !strings.EqualFold(remote.Host, resolved.Target.Host) {
+				return res, fmt.Errorf("origin remote host %q does not match pull request host %q", remote.Host, resolved.Target.Host)
+			}
 		}
 	}
 
@@ -436,26 +492,42 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 		})
 	}
 
-	fetchArgs := []string{"fetch", "--no-tags", "origin", fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", resolved.StackBase, resolved.StackBase)}
-	for _, layer := range resolved.OpenLayers {
-		fetchArgs = append(fetchArgs, fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", layer.HeadBranch, layer.HeadBranch))
+	tmpRefPrefix := "refs/xocode/stack-tmp/" + uuid.NewString()
+	baseRef := tmpRefPrefix + "/base"
+	layerRefs := make([]string, len(resolved.OpenLayers))
+	tmpRefs := make([]string, 0, len(resolved.OpenLayers)+2)
+	tmpRefs = append(tmpRefs, baseRef)
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ghTimeout)
+		defer cancel()
+		for _, ref := range tmpRefs {
+			_ = runGit(cleanupCtx, in.Cwd, "update-ref", "-d", ref)
+		}
+	}()
+
+	fetchArgs := []string{"fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", fmt.Sprintf("+refs/heads/%s:%s", resolved.StackBase, baseRef)}
+	for i, layer := range resolved.OpenLayers {
+		ref := fmt.Sprintf("%s/layer-%d", tmpRefPrefix, i)
+		layerRefs[i] = ref
+		tmpRefs = append(tmpRefs, ref)
+		fetchArgs = append(fetchArgs, fmt.Sprintf("+refs/heads/%s:%s", layer.HeadBranch, ref))
 	}
 	if err := runGit(ctx, in.Cwd, fetchArgs...); err != nil {
 		return res, fmt.Errorf("fetch remote stack branches: %w", err)
 	}
 
-	stackBaseSHA, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", "refs/remotes/origin/"+resolved.StackBase+"^{commit}")
+	stackBaseSHA, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", baseRef+"^{commit}")
 	if err != nil {
 		return res, fmt.Errorf("resolve remote base branch %q: %w", resolved.StackBase, err)
 	}
 
 	oldSHAs := make([]string, len(resolved.OpenLayers))
 	for i, layer := range resolved.OpenLayers {
-		remoteSHA, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", "refs/remotes/origin/"+layer.HeadBranch+"^{commit}")
+		remoteSHA, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", layerRefs[i]+"^{commit}")
 		if err != nil {
 			return res, fmt.Errorf("resolve remote branch %q for PR #%d: %w", layer.HeadBranch, layer.Number, err)
 		}
-		if layer.HeadSHA != "" && remoteSHA != layer.HeadSHA {
+		if remoteSHA != layer.HeadSHA {
 			return res, fmt.Errorf("PR #%d (%s) remote branch is at %s, expected %s", layer.Number, layer.HeadBranch, remoteSHA, layer.HeadSHA)
 		}
 		oldSHAs[i] = remoteSHA
@@ -465,9 +537,19 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 	if len(resolved.MergedLayers) > 0 {
 		lastMerged := resolved.MergedLayers[len(resolved.MergedLayers)-1]
 		if validateGitBranchName(lastMerged.HeadBranch) == nil {
-			_ = runGit(ctx, in.Cwd, "fetch", "--no-tags", "origin", fmt.Sprintf("+refs/heads/%s:refs/remotes/origin/%s", lastMerged.HeadBranch, lastMerged.HeadBranch))
-			if sha, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", "refs/remotes/origin/"+lastMerged.HeadBranch+"^{commit}"); err == nil {
-				mergedParentOldSHA = sha
+			mergedRef := tmpRefPrefix + "/merged-parent"
+			tmpRefs = append(tmpRefs, mergedRef)
+			if err := runGit(ctx, in.Cwd, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", fmt.Sprintf("+refs/heads/%s:%s", lastMerged.HeadBranch, mergedRef)); err == nil {
+				if sha, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", mergedRef+"^{commit}"); err == nil {
+					if verified, ok := verifiedAncestorCommit(ctx, in.Cwd, sha, oldSHAs[0]); ok {
+						mergedParentOldSHA = verified
+					}
+				}
+			}
+		}
+		if mergedParentOldSHA == "" && lastMerged.HeadSHA != "" {
+			if verified, ok := verifiedAncestorCommit(ctx, in.Cwd, lastMerged.HeadSHA, oldSHAs[0]); ok {
+				mergedParentOldSHA = verified
 			}
 		}
 	}
@@ -485,10 +567,11 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 		_ = os.RemoveAll(tempParent)
 	}()
 
-	if err := runGit(ctx, in.Cwd, "worktree", "add", "--detach", "--", wtPath, stackBaseSHA); err != nil {
+	if err := runGit(ctx, in.Cwd, "-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--", wtPath, stackBaseSHA); err != nil {
 		return res, fmt.Errorf("create temporary detached worktree: %w", err)
 	}
 
+	rebaseConfig := rebaseGitConfigArgs(ctx, wtPath)
 	completedOpen := 0
 	prevOldSHA := mergedParentOldSHA
 	prevNewSHA := stackBaseSHA
@@ -510,7 +593,7 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 			OldHeadSHA: oldSHA,
 		}
 
-		if err := runGit(ctx, wtPath, "checkout", "--detach", oldSHA); err != nil {
+		if err := runGit(ctx, wtPath, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", oldSHA); err != nil {
 			step.Status = StackStepFailed
 			step.Detail = err.Error()
 			res.Steps = append(res.Steps, step)
@@ -519,15 +602,15 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 			return res, fmt.Errorf("checkout PR #%d (%s): %w", layer.Number, layer.HeadBranch, err)
 		}
 
-		var rebaseErr error
+		var rebaseArgs []string
 		if prevOldSHA != "" && prevOldSHA != prevNewSHA {
-			rebaseErr = runGit(ctx, wtPath, "rebase", "--onto", prevNewSHA, prevOldSHA, oldSHA)
+			rebaseArgs = append(slices.Clone(rebaseConfig), "rebase", "--onto", prevNewSHA, prevOldSHA, oldSHA)
 		} else {
-			rebaseErr = runGit(ctx, wtPath, "rebase", prevNewSHA)
+			rebaseArgs = append(slices.Clone(rebaseConfig), "rebase", prevNewSHA)
 		}
-		if rebaseErr != nil {
+		if rebaseErr := runGit(ctx, wtPath, rebaseArgs...); rebaseErr != nil {
 			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ghTimeout)
-			_ = runGit(abortCtx, wtPath, "rebase", "--abort")
+			_ = runGit(abortCtx, wtPath, "-c", "core.hooksPath=/dev/null", "rebase", "--abort")
 			cancel()
 			step.Status = StackStepFailed
 			step.Detail = rebaseErr.Error()
@@ -575,7 +658,7 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 
 		lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", layer.HeadBranch, oldSHA)
 		refspec := fmt.Sprintf("%s:refs/heads/%s", newSHA, layer.HeadBranch)
-		if err := runGit(ctx, wtPath, "push", lease, "--", "origin", refspec); err != nil {
+		if err := runGit(ctx, wtPath, "-c", "core.hooksPath=/dev/null", "push", lease, "--", "origin", refspec); err != nil {
 			step.Status = StackStepFailed
 			step.Detail = err.Error()
 			res.Steps = append(res.Steps, step)
@@ -657,16 +740,75 @@ func stackOutcome(completed int, failed bool) string {
 	return "completed"
 }
 
+func remoteDefaultBranch(ctx context.Context, cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	ref, err := gitOutput(ctx, cwd, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimPrefix(ref, "refs/remotes/origin/")
+}
+
+func verifiedAncestorCommit(ctx context.Context, cwd, candidate, descendant string) (string, bool) {
+	c := strings.TrimSpace(candidate)
+	if c == "" || strings.HasPrefix(c, "-") {
+		return "", false
+	}
+	sha, err := gitOutput(ctx, cwd, "rev-parse", "--verify", c+"^{commit}")
+	if err != nil {
+		return "", false
+	}
+	if err := runGit(ctx, cwd, "merge-base", "--is-ancestor", sha, descendant); err != nil {
+		return "", false
+	}
+	return sha, true
+}
+
+func rebaseGitConfigArgs(ctx context.Context, wtPath string) []string {
+	args := []string{"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}
+	if name, err := gitOutput(ctx, wtPath, "config", "--get", "user.name"); err != nil || strings.TrimSpace(name) == "" {
+		if strings.TrimSpace(os.Getenv("GIT_COMMITTER_NAME")) == "" {
+			args = append(args, "-c", "user.name=xocode")
+		}
+	}
+	if email, err := gitOutput(ctx, wtPath, "config", "--get", "user.email"); err != nil || strings.TrimSpace(email) == "" {
+		if strings.TrimSpace(os.Getenv("GIT_COMMITTER_EMAIL")) == "" {
+			args = append(args, "-c", "user.email=xocode@local")
+		}
+	}
+	return args
+}
+
 func validateGitBranchName(name string) error {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
+	if name == "" || strings.TrimSpace(name) == "" {
 		return errors.New("branch name is empty")
 	}
-	if strings.HasPrefix(trimmed, "-") {
+	if strings.HasPrefix(name, "-") {
 		return errors.New("branch name cannot start with '-'")
 	}
-	if strings.ContainsAny(trimmed, " \t\r\n~^:?*[\\") || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "@{") {
+	if name == "@" {
+		return errors.New("branch name cannot be '@'")
+	}
+	if strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") || strings.Contains(name, "//") {
+		return errors.New("branch name has invalid slash placement")
+	}
+	if strings.HasSuffix(name, ".") {
+		return errors.New("branch name cannot end with '.'")
+	}
+	if strings.ContainsAny(name, " \t\r\n~^:?*[\\") || strings.Contains(name, "..") || strings.Contains(name, "@{") {
 		return errors.New("branch name contains invalid git ref characters")
+	}
+	for i := range len(name) {
+		if name[i] < 0x20 || name[i] == 0x7f {
+			return errors.New("branch name contains ASCII control characters")
+		}
+	}
+	for _, part := range strings.Split(name, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return errors.New("branch name component cannot start with '.' or end with '.lock'")
+		}
 	}
 	return nil
 }

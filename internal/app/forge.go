@@ -71,7 +71,7 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		prs, err := a.store.ThreadLinks().ListPullRequests(ctx, tid)
 		return forge.PRResult{Linked: prs, Chains: forge.Chains(prs)}, err
 	}
-	if in.Action == "review" && in.Verdict == "approve" || in.Action == "merge" || len(in.Comments) > 0 {
+	if in.Action == "review" && in.Verdict == "approve" || in.Action == "merge" || in.Action == "merge-stack" || in.Action == "rebase-stack" || len(in.Comments) > 0 {
 		if strings.TrimSpace(in.ExpectedHeadSHA) == "" {
 			return forge.PRResult{}, fmt.Errorf("supply --head-sha from the reviewed pull request")
 		}
