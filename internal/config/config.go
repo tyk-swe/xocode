@@ -269,16 +269,17 @@ func (t TUIConfig) EffectiveSendShortcut() string {
 }
 
 type ProviderInstanceConfig struct {
-	Driver       domain.ProviderDriverKind `toml:"driver" json:"driver"`
-	DisplayName  string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
-	Enabled      *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
-	Command      string                    `toml:"command,omitempty" json:"command,omitempty"`
-	Args         []string                  `toml:"args,omitempty" json:"args,omitempty"`
-	Env          map[string]string         `toml:"env,omitempty" json:"-"`
-	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
-	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
-	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
-	AuthMethod   string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
+	Driver          domain.ProviderDriverKind `toml:"driver" json:"driver"`
+	DisplayName     string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
+	Enabled         *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Command         string                    `toml:"command,omitempty" json:"command,omitempty"`
+	Args            []string                  `toml:"args,omitempty" json:"args,omitempty"`
+	Env             map[string]string         `toml:"env,omitempty" json:"-"`
+	DefaultModel    string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
+	Models          []string                  `toml:"models,omitempty" json:"models,omitempty"`
+	Workdir         string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
+	AuthMethod      string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
+	RegistryVersion string                    `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
@@ -629,8 +630,11 @@ type Config struct {
 }
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
+	if d.SpeaksACP() {
+		return true
+	}
 	switch d {
-	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverFx, domain.DriverAntigravity, domain.DriverPi, domain.DriverMock:
+	case domain.DriverClaude, domain.DriverCodex, domain.DriverMock:
 		return true
 	default:
 		return false
@@ -1013,16 +1017,17 @@ func FallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderIns
 
 func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstanceConfig {
 	merged := ProviderInstanceConfig{
-		Driver:       cmp.Or(override.Driver, base.Driver),
-		DisplayName:  cmp.Or(override.DisplayName, base.DisplayName),
-		Enabled:      cmp.Or(override.Enabled, base.Enabled),
-		Command:      cmp.Or(override.Command, base.Command),
-		Args:         base.Args,
-		Env:          base.Env,
-		DefaultModel: cmp.Or(override.DefaultModel, base.DefaultModel),
-		Models:       base.Models,
-		Workdir:      cmp.Or(override.Workdir, base.Workdir),
-		AuthMethod:   cmp.Or(override.AuthMethod, base.AuthMethod),
+		Driver:          cmp.Or(override.Driver, base.Driver),
+		DisplayName:     cmp.Or(override.DisplayName, base.DisplayName),
+		Enabled:         cmp.Or(override.Enabled, base.Enabled),
+		Command:         cmp.Or(override.Command, base.Command),
+		Args:            base.Args,
+		Env:             base.Env,
+		DefaultModel:    cmp.Or(override.DefaultModel, base.DefaultModel),
+		Models:          base.Models,
+		Workdir:         cmp.Or(override.Workdir, base.Workdir),
+		AuthMethod:      cmp.Or(override.AuthMethod, base.AuthMethod),
+		RegistryVersion: cmp.Or(override.RegistryVersion, base.RegistryVersion),
 	}
 	if len(override.Args) > 0 {
 		merged.Args = override.Args

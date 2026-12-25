@@ -52,6 +52,7 @@ const (
 const (
 	JSONRPCVersion    = "2.0"
 	ProtocolVersionV1 = 1
+	ProtocolVersionV2 = 2
 )
 
 type RPCError struct {
@@ -108,6 +109,7 @@ type PromptCapabilities struct {
 	Image           bool           `json:"image,omitempty"`
 	Audio           bool           `json:"audio,omitempty"`
 	EmbeddedContext bool           `json:"embeddedContext,omitempty"`
+	Steer           bool           `json:"steer,omitempty"`
 	Meta            map[string]any `json:"_meta,omitempty"`
 }
 
@@ -126,6 +128,7 @@ type SessionCapabilities struct {
 	Close                 map[string]any `json:"close,omitempty"`
 	Delete                map[string]any `json:"delete,omitempty"`
 	AdditionalDirectories map[string]any `json:"additionalDirectories,omitempty"`
+	Steer                 map[string]any `json:"steer,omitempty"`
 }
 
 type AgentCapabilities struct {
@@ -171,6 +174,7 @@ type v2InitializeResponse struct {
 				Image           json.RawMessage `json:"image,omitempty"`
 				Audio           json.RawMessage `json:"audio,omitempty"`
 				EmbeddedContext json.RawMessage `json:"embeddedContext,omitempty"`
+				Steer           json.RawMessage `json:"steer,omitempty"`
 			} `json:"prompt,omitempty"`
 			MCP *struct {
 				Stdio json.RawMessage `json:"stdio,omitempty"`
@@ -180,6 +184,7 @@ type v2InitializeResponse struct {
 			Fork                  json.RawMessage `json:"fork,omitempty"`
 			Delete                json.RawMessage `json:"delete,omitempty"`
 			AdditionalDirectories json.RawMessage `json:"additionalDirectories,omitempty"`
+			Steer                 json.RawMessage `json:"steer,omitempty"`
 		} `json:"session,omitempty"`
 	} `json:"capabilities,omitempty"`
 	AuthMethods []AuthMethod   `json:"authMethods,omitempty"`
@@ -201,7 +206,7 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 			return nil, fmt.Errorf("decode v2 initialize response: %w", err)
 		}
 		resp := &InitializeResponse{
-			ProtocolVersion:    v2.ProtocolVersion,
+			ProtocolVersion:    cmp.Or(v2.ProtocolVersion, ProtocolVersionV2),
 			AgentInfo:          v2.Info,
 			AuthMethods:        v2.AuthMethods,
 			Meta:               v2.Meta,
@@ -221,12 +226,16 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 			if jsonPresent(sess.AdditionalDirectories) {
 				sc.AdditionalDirectories = map[string]any{}
 			}
+			if jsonPresent(sess.Steer) {
+				sc.Steer = map[string]any{}
+			}
 			resp.AgentCapabilities.SessionCapabilities = sc
 			if sess.Prompt != nil {
 				resp.AgentCapabilities.PromptCapabilities = &PromptCapabilities{
 					Image:           jsonPresent(sess.Prompt.Image),
 					Audio:           jsonPresent(sess.Prompt.Audio),
 					EmbeddedContext: jsonPresent(sess.Prompt.EmbeddedContext),
+					Steer:           jsonPresent(sess.Prompt.Steer),
 				}
 			}
 			if sess.MCP != nil {
@@ -244,7 +253,11 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 	if err := json.Unmarshal(raw, &v1); err != nil {
 		return nil, fmt.Errorf("decode v1 initialize response: %w", err)
 	}
-	v1.ProtocolGeneration = 1
+	if v1.ProtocolVersion >= ProtocolVersionV2 {
+		v1.ProtocolGeneration = 2
+	} else {
+		v1.ProtocolGeneration = 1
+	}
 	if v1.AgentCapabilities == nil {
 		v1.AgentCapabilities = &AgentCapabilities{}
 	}
@@ -395,6 +408,26 @@ type ForkSessionRequest struct {
 }
 
 type ForkSessionResponse = NewSessionResponse
+
+type ListSessionsRequest struct {
+	Cwd    string         `json:"cwd,omitempty"`
+	Cursor string         `json:"cursor,omitempty"`
+	Meta   map[string]any `json:"_meta,omitempty"`
+}
+
+type SessionInfo struct {
+	SessionID string         `json:"sessionId"`
+	Cwd       string         `json:"cwd,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	UpdatedAt string         `json:"updatedAt,omitempty"`
+	Meta      map[string]any `json:"_meta,omitempty"`
+}
+
+type ListSessionsResponse struct {
+	Sessions   []SessionInfo  `json:"sessions"`
+	NextCursor string         `json:"nextCursor,omitempty"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
 
 type SetSessionModeRequest struct {
 	SessionID string         `json:"sessionId"`
@@ -763,3 +796,68 @@ type WriteTextFileRequest struct {
 }
 
 type WriteTextFileResponse struct{}
+
+type TerminalCreateRequest struct {
+	SessionID       string         `json:"sessionId,omitempty"`
+	Command         string         `json:"command"`
+	Args            []string       `json:"args,omitempty"`
+	Env             []EnvVariable  `json:"env,omitempty"`
+	Cwd             string         `json:"cwd,omitempty"`
+	OutputByteLimit *int           `json:"outputByteLimit,omitempty"`
+	Meta            map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalCreateResponse struct {
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalOutputRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalExitStatus struct {
+	ExitCode *int    `json:"exitCode,omitempty"`
+	Signal   *string `json:"signal,omitempty"`
+}
+
+type TerminalOutputResponse struct {
+	Output     string              `json:"output"`
+	Truncated  bool                `json:"truncated"`
+	ExitStatus *TerminalExitStatus `json:"exitStatus,omitempty"`
+	Meta       map[string]any      `json:"_meta,omitempty"`
+}
+
+type TerminalWaitForExitRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalWaitForExitResponse struct {
+	ExitCode *int           `json:"exitCode,omitempty"`
+	Signal   *string        `json:"signal,omitempty"`
+	Meta     map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalKillRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalKillResponse struct {
+	Meta map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalReleaseRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalReleaseResponse struct {
+	Meta map[string]any `json:"_meta,omitempty"`
+}

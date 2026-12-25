@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,9 +20,10 @@ import (
 )
 
 var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.TextGenerator   = (*Adapter)(nil)
-	_ provider.SessionHandle   = (*Session)(nil)
+	_ provider.ProviderAdapter     = (*Adapter)(nil)
+	_ provider.TextGenerator       = (*Adapter)(nil)
+	_ provider.NativeSessionLister = (*Adapter)(nil)
+	_ provider.SessionHandle       = (*Session)(nil)
 )
 
 type Config struct {
@@ -33,6 +35,7 @@ type Config struct {
 	DefaultModel   string
 	Models         []string
 	Workdir        string
+	HomeDir        string
 	EnableClientFS bool
 	FlushInterval  time.Duration
 	Driver         domain.ProviderDriverKind
@@ -42,14 +45,15 @@ type Config struct {
 type Adapter struct {
 	cfg Config
 
-	catalogMu         sync.RWMutex
-	discoveredModels  []provider.ModelInfo
-	discoveredDefault string
-	hasDiscovered     bool
-	discoveredCaps    *AgentCapabilities
-	modelSwitchKnown  bool
-	canSwitchModels   bool
-	canCompact        bool
+	catalogMu            sync.RWMutex
+	discoveredModels     []provider.ModelInfo
+	discoveredDefault    string
+	hasDiscovered        bool
+	discoveredCaps       *AgentCapabilities
+	modelSwitchKnown     bool
+	canSwitchModels      bool
+	discoveredNativePlan bool
+	discoveredCanCompact bool
 }
 
 func NewAdapter(cfg Config) *Adapter {
@@ -58,6 +62,11 @@ func NewAdapter(cfg Config) *Adapter {
 	if strings.TrimSpace(cfg.DisplayName) == "" {
 		cfg.DisplayName = string(cfg.InstanceID)
 	}
+	if strings.TrimSpace(cfg.HomeDir) == "" {
+		if homeDir, err := os.UserHomeDir(); err == nil {
+			cfg.HomeDir = homeDir
+		}
+	}
 	if cfg.FlushInterval <= 0 {
 		cfg.FlushInterval = 50 * time.Millisecond
 	}
@@ -65,6 +74,7 @@ func NewAdapter(cfg Config) *Adapter {
 }
 
 func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.ProviderInstanceConfig) *Adapter {
+	homeDir, _ := os.UserHomeDir()
 	return NewAdapter(Config{
 		InstanceID:   instanceID,
 		DisplayName:  cfg.DisplayName,
@@ -74,6 +84,7 @@ func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.Provi
 		DefaultModel: cfg.DefaultModel,
 		Models:       slices.Clone(cfg.Models),
 		Workdir:      cfg.Workdir,
+		HomeDir:      homeDir,
 		Driver:       cfg.Driver,
 		AuthMethod:   cfg.AuthMethod,
 	})
@@ -87,12 +98,12 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
 	caps := a.discoveredCaps
 	known, canSwitch := a.modelSwitchKnown, a.canSwitchModels
-	canCompact := a.canCompact
+	nativePlan, canCompact := a.discoveredNativePlan, a.discoveredCanCompact
 	a.catalogMu.RUnlock()
 	if caps != nil {
-		return buildCapabilities(*caps, a.profile(), known, canSwitch, canCompact)
+		return buildCapabilities(*caps, a.profile(), known, canSwitch, nativePlan, canCompact)
 	}
-	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch, canCompact)
+	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch, nativePlan, canCompact)
 }
 
 func (a *Adapter) profile() profile {
@@ -113,9 +124,16 @@ func (a *Adapter) cacheModelSwitchSupport(known, supported bool) {
 	a.catalogMu.Unlock()
 }
 
+func (a *Adapter) cacheDiscoveredSessionFeatures(nativePlan, canCompact bool) {
+	a.catalogMu.Lock()
+	a.discoveredNativePlan = nativePlan
+	a.discoveredCanCompact = canCompact
+	a.catalogMu.Unlock()
+}
+
 func (a *Adapter) cacheCompactSupport(supported bool) {
 	a.catalogMu.Lock()
-	a.canCompact = supported
+	a.discoveredCanCompact = supported
 	a.catalogMu.Unlock()
 }
 
@@ -125,11 +143,52 @@ func hasCompactCommand(cmds []AvailableCommand) bool {
 	})
 }
 
-func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels, canCompact bool) domain.ProviderCapabilities {
+func hasNativePlanMode(modes *SessionModeState, opts []SessionConfigOption, runtimeModeOption string) bool {
+	if modes != nil && slices.ContainsFunc(modes.AvailableModes, func(m SessionMode) bool {
+		return strings.EqualFold(strings.TrimSpace(m.ID), "plan")
+	}) {
+		return true
+	}
+	for _, opt := range opts {
+		cat := strings.ToLower(strings.TrimSpace(opt.Category))
+		id := strings.ToLower(strings.TrimSpace(opt.EffectiveID()))
+		if cat != "mode" && id != "mode" {
+			continue
+		}
+		if runtimeModeOption != "" && strings.EqualFold(opt.EffectiveID(), runtimeModeOption) {
+			continue
+		}
+		if slices.ContainsFunc(opt.SelectChoices(), func(ch SessionConfigSelectOption) bool {
+			return strings.EqualFold(strings.TrimSpace(ch.Value), "plan")
+		}) {
+			return true
+		}
+	}
+	return false
+}
+
+func allowsClientTerminals(policy provider.RuntimePolicy) bool {
+	if policy.InteractionMode == domain.InteractionModePlan {
+		return false
+	}
+	if policy.SandboxPolicy == domain.SandboxModeReadOnly || policy.SandboxPolicy == domain.SandboxModeWorkspaceWrite {
+		return false
+	}
+	if policy.ApprovalPolicy != "" && policy.ApprovalPolicy != domain.ApprovalPolicyNever {
+		return false
+	}
+	return policy.RuntimeMode == domain.RuntimeModeFullAccess
+}
+
+func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels, hasNativePlan, canCompact bool) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
 	asks := slices.Contains(p.runtimeModes(), domain.RuntimeModeApprovalRequired)
 	supportsModelSwitch := !modelSwitchKnown || canSwitchModels
+	interactionModes := []domain.InteractionMode{domain.InteractionModeDefault}
+	if hasNativePlan {
+		interactionModes = append(interactionModes, domain.InteractionModePlan)
+	}
 
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
@@ -146,6 +205,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 			EmitsTurnCompleted:                 true,
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               canLoad,
+			SupportsActiveSteering:             canSteerPrompt(agentCaps),
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
 			TerminalStatusQuality:              domain.TerminalStatusStrong,
@@ -194,7 +254,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 		RuntimePolicy: domain.RuntimePolicyCapabilities{
 			Enforcement:               p.enforcement(),
 			SupportedRuntimeModes:     p.runtimeModes(),
-			SupportedInteractionModes: []domain.InteractionMode{domain.InteractionModeDefault},
+			SupportedInteractionModes: interactionModes,
 		},
 	}
 }
@@ -312,8 +372,17 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if a.cfg.EnableClientFS && cwd != "" {
 		opts.ClientFS = &ClientFS{RootDir: cwd}
 	}
+	if cwd != "" && allowsClientTerminals(runtimePolicy) {
+		terminals := NewClientTerminals(cwd)
+		terminals.BaseEnv = maps.Clone(a.cfg.Env)
+		terminals.CheckAllowed = s.checkClientTerminalAllowed
+		opts.ClientTerminals = terminals
+	}
 
 	client := NewClient(tr, opts)
+	if agents := a.discoverSessionCustomAgents(cwd); len(agents) > 0 {
+		client.SetCustomAgents(agents)
+	}
 	s.client = client
 	client.Start()
 
@@ -353,6 +422,69 @@ func (a *Adapter) handshake(ctx context.Context, client *Client) (*InitializeRes
 		return nil, err
 	}
 	return initResp, nil
+}
+
+func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provider.NativeSessionInfo, error) {
+	listCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
+
+	effectiveCwd := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(a.cfg.Workdir))
+	tr, err := SpawnTransport(listCtx, ProcessSpec{
+		Command: a.cfg.Command,
+		Args:    a.cfg.Args,
+		Cwd:     effectiveCwd,
+		Env:     a.cfg.Env,
+	})
+	if err != nil {
+		return nil, &provider.AdapterError{
+			Driver:  a.cfg.Driver,
+			Class:   domain.FailureClassTransportError,
+			Message: fmt.Sprintf("failed to launch ACP command %q", a.cfg.Command),
+			Err:     err,
+		}
+	}
+
+	client := NewClient(tr, ClientOptions{
+		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
+	})
+	client.Start()
+	defer func() { _ = client.Close() }()
+
+	if _, err := a.handshake(listCtx, client); err != nil {
+		return nil, classifyACPError(a.cfg.Driver, err, true)
+	}
+	a.cacheDiscoveredCapabilities(client.AgentCapabilities())
+	if !client.CanListSessions() {
+		return nil, &provider.AdapterError{
+			Driver:  a.cfg.Driver,
+			Class:   domain.FailureClassValidationError,
+			Message: "ACP agent does not advertise session/list capability",
+			Err:     provider.ErrUnsupported,
+		}
+	}
+
+	const maxSessionPages = 20
+	var out []provider.NativeSessionInfo
+	cursor := ""
+	for range maxSessionPages {
+		resp, err := client.ListSessions(listCtx, effectiveCwd, cursor)
+		if err != nil {
+			return nil, classifyACPError(a.cfg.Driver, err, true)
+		}
+		for _, s := range resp.Sessions {
+			out = append(out, provider.NativeSessionInfo{
+				SessionID: s.SessionID,
+				Cwd:       s.Cwd,
+				Title:     s.Title,
+				UpdatedAt: s.UpdatedAt,
+			})
+		}
+		if strings.TrimSpace(resp.NextCursor) == "" || resp.NextCursor == cursor {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+	return out, nil
 }
 
 type Session struct {
@@ -477,18 +609,61 @@ func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeSessionID
 	return pt
 }
 
+func (s *Session) sessionCwd() string {
+	s.mu.Lock()
+	cwd := s.cwd
+	s.mu.Unlock()
+	if cwd != "" {
+		return cwd
+	}
+	if s.adapter != nil {
+		return s.adapter.cfg.Workdir
+	}
+	return ""
+}
+
+func (s *Session) checkClientTerminalAllowed(_ TerminalCreateRequest) *RPCError {
+	s.mu.Lock()
+	policy := s.runtimePolicy
+	if s.activeTurn != nil {
+		policy = s.activeTurn.runtimePolicy
+	}
+	s.mu.Unlock()
+	if !allowsClientTerminals(policy) {
+		return NewRPCError(ErrCodeInvalidRequest, "client terminal execution is disabled by the active runtime policy")
+	}
+	return nil
+}
+
+func (s *Session) syncCustomAgents(cwd string) {
+	if s.adapter == nil || s.client == nil {
+		return
+	}
+	if agents := s.adapter.discoverSessionCustomAgents(cwd); len(agents) > 0 {
+		s.client.SetCustomAgents(agents)
+	}
+}
+
 func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadInput) (domain.ProviderThread, error) {
 	if err := s.ensureOpen(); err != nil {
 		return domain.ProviderThread{}, err
 	}
-	cwd := cmp.Or(input.RuntimePolicy.Cwd, s.cwd)
+	cwd := cmp.Or(input.RuntimePolicy.Cwd, s.sessionCwd())
+	if cwd != "" {
+		s.mu.Lock()
+		if s.cwd == "" {
+			s.cwd = cwd
+		}
+		s.mu.Unlock()
+	}
+	s.syncCustomAgents(cwd)
 	tools := s.offeredTools(input.Tools)
 	resp, err := s.client.NewSession(ctx, cwd, s.mcpServers(tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
 	s.rememberTools(tools)
-	s.syncDiscoveredCatalog()
+	s.syncDiscoveredCatalog(cwd)
 	_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
 	return s.newProviderThread(input.ThreadID, resp.SessionID, nil), nil
 }
@@ -511,6 +686,17 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	alreadyAttached := s.nativeSessionID == nativeID
 	s.mu.Unlock()
 
+	cwd := s.sessionCwd()
+	if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
+		cwd = input.RuntimePolicy.Cwd
+		s.mu.Lock()
+		if s.cwd == "" {
+			s.cwd = cwd
+		}
+		s.mu.Unlock()
+	}
+	s.syncCustomAgents(cwd)
+
 	if !alreadyAttached {
 		if !s.client.CanLoadSession() {
 			return domain.ProviderThread{}, &provider.AdapterError{
@@ -520,16 +706,12 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, provider.ErrUnsupported),
 			}
 		}
-		cwd := s.cwd
-		if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
-			cwd = input.RuntimePolicy.Cwd
-		}
 		tools := s.offeredTools(input.Tools)
 		if _, err := s.client.LoadSession(ctx, nativeID, cwd, s.mcpServers(tools)); err != nil {
 			return domain.ProviderThread{}, classifyResumeError(s.driver, err)
 		}
 		s.rememberTools(tools)
-		s.syncDiscoveredCatalog()
+		s.syncDiscoveredCatalog(cwd)
 	}
 
 	if input.ModelSelection != nil {
@@ -666,13 +848,48 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	return nil
 }
 
-func (s *Session) SteerTurn(_ context.Context, _ provider.SteerTurnInput) error {
-	return &provider.AdapterError{
-		Driver:  s.driver,
-		Class:   domain.FailureClassValidationError,
-		Message: "strict ACP does not support active-run steering",
-		Err:     provider.ErrSteerUnsupported,
+func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) error {
+	if s.client == nil || !s.client.CanSteerSession() {
+		return &provider.AdapterError{
+			Driver:  s.driver,
+			Class:   domain.FailureClassValidationError,
+			Message: "ACP agent does not advertise active-run steering capability",
+			Err:     provider.ErrSteerUnsupported,
+		}
 	}
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	ts, nativeID := s.activeTurn, s.nativeSessionID
+	s.mu.Unlock()
+	if ts == nil || nativeID == "" {
+		return provider.ErrSteerDeclined
+	}
+	if input.ProviderThread.NativeThreadRef != nil && input.ProviderThread.NativeThreadRef.NativeID != "" {
+		nativeID = input.ProviderThread.NativeThreadRef.NativeID
+	}
+	blocks, err := s.buildMessageBlocks(input.Message, input.AppContext, false, provider.StartTurnInput{})
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:  s.driver,
+			Class:   domain.FailureClassValidationError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+	if err := s.client.SteerPrompt(ctx, nativeID, blocks); err != nil {
+		if errors.Is(err, provider.ErrSteerUnsupported) || errors.Is(err, provider.ErrSteerDeclined) {
+			return err
+		}
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) {
+			return fmt.Errorf("%w: %v", provider.ErrSteerDeclined, rpcErr)
+		}
+		return classifyACPError(s.driver, err, false)
+	}
+	s.emit(ts.scope.SteerCompleted(input.Message.MessageID))
+	return nil
 }
 
 func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTurnInput) error {
@@ -756,10 +973,11 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		}
 	}
 
-	cwd := s.cwd
+	cwd := s.sessionCwd()
 	if input.RuntimePolicy != nil && input.RuntimePolicy.Cwd != "" {
 		cwd = input.RuntimePolicy.Cwd
 	}
+	s.syncCustomAgents(cwd)
 
 	tools := s.offeredTools(input.Tools)
 	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, s.mcpServers(tools))
@@ -767,7 +985,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
 	s.rememberTools(tools)
-	s.syncDiscoveredCatalog()
+	s.syncDiscoveredCatalog(cwd)
 	if input.ModelSelection != nil {
 		_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
 	}
@@ -819,24 +1037,44 @@ func (s *Session) ensureOpen() error {
 	return nil
 }
 
-func (s *Session) syncDiscoveredCatalog() {
+func (s *Session) syncDiscoveredCatalog(cwd string) {
 	if s.client == nil {
 		return
 	}
+	effectiveCwd := cmp.Or(strings.TrimSpace(cwd), s.sessionCwd())
 	known, supported := s.client.SupportsModelSwitching()
+	opts := s.client.CurrentConfigOptions()
+	modes := s.client.CurrentModes()
+	cmds := s.client.AvailableCommands()
+	nativePlan := hasNativePlanMode(modes, opts, s.profile.modeOption)
+	canCompact := hasCompactCommand(cmds)
 	if s.adapter != nil {
-		s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
+		s.adapter.cacheDiscoveredCatalog(opts, s.client.CurrentModels(), effectiveCwd)
 		s.adapter.cacheModelSwitchSupport(known, supported)
-		if cmds := s.client.AvailableCommands(); len(cmds) > 0 {
-			s.adapter.cacheCompactSupport(hasCompactCommand(cmds))
-		}
+		s.adapter.cacheDiscoveredSessionFeatures(nativePlan, canCompact)
 	}
+	interactionModes := []domain.InteractionMode{domain.InteractionModeDefault}
+	if nativePlan {
+		interactionModes = append(interactionModes, domain.InteractionModePlan)
+	}
+	now := time.Now().UTC()
 	s.mu.Lock()
+	prevPlan := slices.Contains(s.session.Capabilities.RuntimePolicy.SupportedInteractionModes, domain.InteractionModePlan)
+	prevCompact := s.session.Capabilities.Context.CanCompactContext
+	prevSwitch := s.session.Capabilities.Sessions.SupportsModelSwitchInSession
 	s.session.Capabilities.Sessions.SupportsModelSwitchInSession = known && supported
-	if s.adapter != nil {
-		s.session.Capabilities.Context.CanCompactContext = s.adapter.Capabilities().Context.CanCompactContext
+	s.session.Capabilities.Context.CanCompactContext = canCompact
+	s.session.Capabilities.RuntimePolicy.SupportedInteractionModes = interactionModes
+	changed := prevPlan != nativePlan || prevCompact != canCompact || prevSwitch != (known && supported)
+	var sessSnap domain.ProviderSession
+	if changed {
+		s.session.UpdatedAt = now
+		sessSnap = s.session
 	}
 	s.mu.Unlock()
+	if changed {
+		s.emitSessionUpdated(s.threadID, nil, sessSnap, now)
+	}
 }
 
 func optionStringOrBool(opts map[string]any, keys ...string) string {
@@ -891,7 +1129,7 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 		if err != nil {
 			return "", err
 		}
-		s.syncDiscoveredCatalog()
+		s.syncDiscoveredCatalog(s.sessionCwd())
 		actualModel := s.client.CurrentModelID()
 		known, _ := s.client.SupportsModelSwitching()
 		if !applied {
@@ -964,7 +1202,11 @@ func (s *Session) buildThreadMetadata() map[string]any {
 		meta["currentModelId"] = models.CurrentModelID
 		meta["availableModels"] = models.AvailableModels
 	}
-	if opts := s.client.CurrentConfigOptions(); len(opts) > 0 {
+	opts := s.client.CurrentConfigOptions()
+	if s.adapter != nil {
+		opts = s.adapter.withCustomAgentOptions(opts, s.sessionCwd())
+	}
+	if len(opts) > 0 {
 		meta["configOptions"] = opts
 	}
 	if cmds := s.client.AvailableCommands(); len(cmds) > 0 {
@@ -977,6 +1219,10 @@ func (s *Session) buildThreadMetadata() map[string]any {
 }
 
 func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
+	return s.buildMessageBlocks(input.Message, input.AppContext, true, input)
+}
+
+func (s *Session) buildMessageBlocks(msg provider.TurnMessage, appContext []provider.AppContextNote, includeInstructions bool, startInput provider.StartTurnInput) ([]ContentBlock, error) {
 	caps := s.client.AgentCapabilities()
 	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
 	supportsAudio := caps.PromptCapabilities != nil && caps.PromptCapabilities.Audio
@@ -984,9 +1230,9 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 	var mediaBlocks []ContentBlock
 	var notes []string
 	remainingAudio := int64(provider.MaxACPAudioBudgetBytes)
-	multipleAttachments := len(input.Message.Attachments) > 1
+	multipleAttachments := len(msg.Attachments) > 1
 
-	for _, attachment := range input.Message.Attachments {
+	for _, attachment := range msg.Attachments {
 		if supportsImages && provider.IsImageAttachment(attachment) {
 			data, err := provider.ReadAttachment(attachment)
 			if err != nil {
@@ -1014,9 +1260,13 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 		notes = append(notes, provider.AttachmentNote(attachment))
 	}
 
-	textParts := append(provider.AppContextTexts(input.AppContext), notes...)
-	if prompt := s.promptWithInstructions(input); prompt != "" {
-		textParts = append(textParts, prompt)
+	textParts := append(provider.AppContextTexts(appContext), notes...)
+	promptText := msg.Text
+	if includeInstructions {
+		promptText = s.promptWithInstructions(startInput)
+	}
+	if promptText != "" {
+		textParts = append(textParts, promptText)
 	}
 	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(mediaBlocks) == 0 {
 		return slices.Insert(mediaBlocks, 0, ContentBlock{Type: "text", Text: combined}), nil
@@ -1067,10 +1317,9 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 		}
 		return
 	case "available_commands_update", "current_mode_update", "config_option_update":
-		if upd.SessionUpdate == "config_option_update" {
-			s.syncDiscoveredCatalog()
-		}
-		if upd.SessionUpdate == "available_commands_update" && s.adapter != nil {
+		if s.client != nil {
+			s.syncDiscoveredCatalog(s.sessionCwd())
+		} else if upd.SessionUpdate == "available_commands_update" && s.adapter != nil {
 			s.adapter.cacheCompactSupport(hasCompactCommand(upd.AvailableCommands))
 			s.mu.Lock()
 			s.session.Capabilities = s.adapter.Capabilities()

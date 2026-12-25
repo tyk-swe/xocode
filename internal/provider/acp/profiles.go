@@ -11,12 +11,21 @@ type agentMode struct {
 	id      string
 }
 
+type customAgentsSource string
+
+const (
+	customAgentsNone    customAgentsSource = ""
+	customAgentsKiro    customAgentsSource = "kiro"
+	customAgentsCopilot customAgentsSource = "copilot"
+)
+
 type profile struct {
 	modeOption     string
 	modeFlag       string
 	fullAccessFlag string
 	modes          []agentMode
 	noTools        bool
+	customAgents   customAgentsSource
 }
 
 var profiles = map[domain.ProviderDriverKind]profile{
@@ -33,6 +42,13 @@ var profiles = map[domain.ProviderDriverKind]profile{
 	domain.DriverPi: {noTools: true, modes: []agentMode{
 		{domain.RuntimeModeFullAccess, ""},
 	}},
+	domain.DriverOpenCode: {},
+	domain.DriverKiro: {
+		customAgents: customAgentsKiro,
+	},
+	domain.DriverCopilot: {
+		customAgents: customAgentsCopilot,
+	},
 }
 
 func (p profile) runtimeModes() []domain.RuntimeMode {

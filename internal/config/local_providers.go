@@ -18,11 +18,11 @@ func localProviderPresets() LocalProviders {
 		"cursor":             {Driver: domain.DriverACP, DisplayName: "Cursor", Command: "cursor-agent", Args: []string{"acp"}},
 		"fx":                 {Driver: domain.DriverFx, DisplayName: "fx", Command: "fx", Args: []string{"acp"}},
 		"gemini":             {Driver: domain.DriverACP, DisplayName: "Gemini CLI", Command: "gemini", Args: []string{"--acp"}},
-		"github-copilot-cli": {Driver: domain.DriverACP, DisplayName: "GitHub Copilot", Command: "copilot", Args: []string{"--acp"}},
+		"github-copilot-cli": {Driver: domain.DriverCopilot, DisplayName: "GitHub Copilot", Command: "copilot", Args: []string{"--acp"}},
 		"grok-build":         {Driver: domain.DriverACP, DisplayName: "Grok Build", Command: "grok", Args: []string{"agent", "stdio"}},
-		"kiro":               {Driver: domain.DriverACP, DisplayName: "Kiro CLI", Command: "kiro-cli", Args: []string{"acp"}},
+		"kiro":               {Driver: domain.DriverKiro, DisplayName: "Kiro CLI", Command: "kiro-cli", Args: []string{"acp"}},
 		"muse-code":          {Driver: domain.DriverACP, DisplayName: "Muse Code", Command: "muse", Args: []string{"acp"}, Env: map[string]string{"MUSE_EXPERIMENTAL_ACP": "on"}},
-		"opencode":           {Driver: domain.DriverACP, DisplayName: "OpenCode", Command: "opencode", Args: []string{"acp"}},
+		"opencode":           {Driver: domain.DriverOpenCode, DisplayName: "OpenCode", Command: "opencode", Args: []string{"acp"}},
 		"pi-acp":             {Driver: domain.DriverPi, DisplayName: "Pi", Command: "pi-acp"},
 	}
 }

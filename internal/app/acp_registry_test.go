@@ -197,3 +197,119 @@ func TestAppACPRegistryListInstallAndDriverGuard(t *testing.T) {
 		t.Fatalf("expected claude driver preserved, got %s", reloaded.Providers["claude"].Driver)
 	}
 }
+
+func TestImportNativeSessionValidationAndCwdPreservation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake ACP agent requires unix sh")
+	}
+	t.Parallel()
+
+	home := t.TempDir()
+	projectDir := t.TempDir()
+	subDir := filepath.Join(projectDir, "subdir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subdir: %v", err)
+	}
+
+	makeAgent := func(name string, supportsResume bool) string {
+		scriptPath := filepath.Join(t.TempDir(), name+".sh")
+		capsJSON := `{}`
+		if supportsResume {
+			capsJSON = `{"sessionCapabilities":{"resume":{},"list":{}}}`
+		}
+		script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2,"agentInfo":{"name":"` + name + `","version":"1.0.0"},"agentCapabilities":` + capsJSON + `}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"probe-sess"}}\n' "$id"
+      ;;
+  esac
+done
+`
+		if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write script %s: %v", name, err)
+		}
+		return scriptPath
+	}
+
+	cfg := config.DefaultConfig(home)
+	cfg.Providers["acp-no-resume"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverACP,
+		DisplayName: "No Resume ACP",
+		Command:     makeAgent("no-resume", false),
+	}
+	cfg.Providers["acp-resume"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverACP,
+		DisplayName: "Resume ACP",
+		Command:     makeAgent("resume", true),
+	}
+
+	a, err := Open(t.Context(), WithHomeDir(home), WithConfig(cfg), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close(t.Context()) })
+
+	proj, _, err := a.EnsureProject(t.Context(), projectDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+
+	if _, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "claude",
+		NativeSessionID:    "native-1",
+		Project:            string(proj.ID),
+	}); err == nil || !strings.Contains(err.Error(), "not an ACP provider") {
+		t.Fatalf("expected non-ACP provider rejection, got %v", err)
+	}
+
+	if _, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "acp-no-resume",
+		NativeSessionID:    "native-1",
+		Project:            string(proj.ID),
+	}); err == nil || !strings.Contains(err.Error(), "does not support native session resume") {
+		t.Fatalf("expected non-resumable ACP provider rejection, got %v", err)
+	}
+
+	if _, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "acp-resume",
+		NativeSessionID:    "native-1",
+		Project:            string(proj.ID),
+		Cwd:                filepath.Join(projectDir, "does-not-exist"),
+	}); err == nil {
+		t.Fatalf("expected invalid session cwd rejection")
+	}
+
+	cmdID := domain.CommandID("cmd_app_import_1")
+	imported, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		CommandID:          cmdID,
+		ProviderInstanceID: "acp-resume",
+		NativeSessionID:    "native-1",
+		Project:            string(proj.ID),
+		Cwd:                subDir,
+	})
+	if err != nil {
+		t.Fatalf("ImportNativeSession: %v", err)
+	}
+	if imported.Thread.WorktreePath == "" || imported.Thread.WorktreeOwned {
+		t.Fatalf("expected preserved non-owned WorktreePath for subdir cwd, got path=%q owned=%v", imported.Thread.WorktreePath, imported.Thread.WorktreeOwned)
+	}
+
+	replayed, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		CommandID:          cmdID,
+		ProviderInstanceID: "acp-resume",
+		NativeSessionID:    "native-1",
+		Project:            string(proj.ID),
+		Cwd:                subDir,
+	})
+	if err != nil {
+		t.Fatalf("replayed ImportNativeSession: %v", err)
+	}
+	if replayed.Thread.ID != imported.Thread.ID {
+		t.Fatalf("expected idempotent replay to return thread %s, got %s", imported.Thread.ID, replayed.Thread.ID)
+	}
+}

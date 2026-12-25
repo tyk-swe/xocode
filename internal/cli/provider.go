@@ -58,6 +58,8 @@ func newProviderCmd(st *rootState) *cobra.Command {
 		newProviderAddACPCmd(st),
 		newProviderRegistryCmd(st),
 		newProviderInstallCmd(st),
+		newProviderUpdatesCmd(st),
+		newProviderUpgradeCmd(st),
 		newProviderRemoveCmd(st),
 		newProviderSetEnabledCmd(st, true),
 		newProviderSetEnabledCmd(st, false),

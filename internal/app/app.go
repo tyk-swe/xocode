@@ -1096,10 +1096,11 @@ func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provi
 				DefaultModel: p.DefaultModel,
 				Models:       slices.Clone(p.Models),
 			})
-		case domain.DriverACP, domain.DriverFx, domain.DriverAntigravity, domain.DriverPi:
-			adapter = acp.NewAdapterFromConfig(id, p)
 		default:
-			return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
+			if !p.Driver.SpeaksACP() {
+				return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
+			}
+			adapter = acp.NewAdapterFromConfig(id, p)
 		}
 		adapters = append(adapters, adapter)
 	}

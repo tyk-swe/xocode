@@ -781,7 +781,7 @@ func TestLocalProviderRegistrationFollowsPathAndExplicitSettings(t *testing.T) {
 		}
 		return provider.ProbeResult{}
 	}
-	if p := probe(); p.Driver != domain.DriverACP || !p.Installed || p.ExecutablePath != exe {
+	if p := probe(); p.Driver != domain.DriverOpenCode || !p.Installed || p.ExecutablePath != exe {
 		t.Fatalf("the server did not register the installed agent, got %+v", p)
 	}
 	if _, err := os.Stat(config.ConfigPath(home)); !errors.Is(err, os.ErrNotExist) {

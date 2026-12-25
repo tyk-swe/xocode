@@ -187,12 +187,14 @@ type WorkspaceOperations interface {
 }
 
 type ACPRegistryAgent struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	Version     string           `json:"version"`
-	Description string           `json:"description,omitempty"`
-	InstallsAs  acpregistry.Kind `json:"installsAs,omitempty"`
-	Configured  bool             `json:"configured"`
+	ID               string           `json:"id"`
+	Name             string           `json:"name"`
+	Version          string           `json:"version"`
+	InstalledVersion string           `json:"installedVersion,omitempty"`
+	UpdateAvailable  bool             `json:"updateAvailable,omitempty"`
+	Description      string           `json:"description,omitempty"`
+	InstallsAs       acpregistry.Kind `json:"installsAs,omitempty"`
+	Configured       bool             `json:"configured"`
 }
 
 type OrphanCheckpointRef struct {

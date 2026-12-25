@@ -45,14 +45,18 @@ func (f *ClientFS) WriteTextFile(req WriteTextFileRequest) (*WriteTextFileRespon
 }
 
 func (f *ClientFS) resolveContainedPath(rawPath string) (string, *RPCError) {
+	return resolveContainedPathInRoot(f.RootDir, rawPath)
+}
+
+func resolveContainedPathInRoot(rootDir, rawPath string) (string, *RPCError) {
 	if strings.TrimSpace(rawPath) == "" || strings.ContainsRune(rawPath, '\x00') {
 		return "", NewRPCError(ErrCodeInvalidParams, "invalid file path")
 	}
-	if strings.TrimSpace(f.RootDir) == "" {
+	if strings.TrimSpace(rootDir) == "" {
 		return "", NewRPCError(ErrCodeInvalidParams, "workspace root not configured")
 	}
 
-	rootCanon, err := canonicalPathWithMissingSuffix(f.RootDir)
+	rootCanon, err := canonicalPathWithMissingSuffix(rootDir)
 	if err != nil {
 		return "", NewRPCError(ErrCodeInternalError, fmt.Sprintf("resolve workspace root: %v", err))
 	}

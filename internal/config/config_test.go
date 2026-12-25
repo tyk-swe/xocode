@@ -846,6 +846,30 @@ func TestInitAndDefaultSaveKeepProviderImplicit(t *testing.T) {
 		t.Fatalf("expected explicit claude default preserved, got provider=%q explicit=%+v", loadedClaude.Defaults.Provider, loadedClaude.Explicit)
 	}
 }
+
+func TestMergeProviderConfigPreservesRegistryVersion(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	raw := `[providers.opencode]
+driver = "opencode"
+registry_version = "1.4.2"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	loaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+	got, ok := loaded.Providers["opencode"]
+	if !ok {
+		t.Fatalf("expected opencode provider in loaded config")
+	}
+	if got.RegistryVersion != "1.4.2" {
+		t.Fatalf("RegistryVersion = %q, want %q", got.RegistryVersion, "1.4.2")
+	}
+	if got.Command != "opencode" {
+		t.Fatalf("expected preset command preserved, got %q", got.Command)
+	}
+}
+
 func TestCompactionConfigDefaultsAndValidation(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
