@@ -689,6 +689,10 @@ func (r RuntimeRequest) AnswerByMessage() bool {
 	return r.Kind == RequestKindUserInput && r.ResponseCapability.Type == "message"
 }
 
+func (r RuntimeRequest) IsLocalApproval() bool {
+	return r.ResponseCapability.Type == RequestResponseTypeLocalApproval
+}
+
 type MessageRole string
 
 const (

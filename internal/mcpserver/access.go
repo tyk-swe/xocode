@@ -263,13 +263,13 @@ func requireHostAccessCaller(ctx context.Context, backend Backend, scope Invocat
 }
 
 func addHostTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Context, In) (Out, error), enabled bool, annotations *mcp.ToolAnnotations, description string) {
-	addTool(b, name, func(ctx context.Context, input In) (Out, error) {
+	addTypedToolWithApproval(b, &mcp.Tool{Name: name, Description: description + " Full-access caller outside plan mode only.", Annotations: annotations}, enabled, true, func(ctx context.Context, input In) (Out, error) {
 		if err := requireHostAccessCaller(ctx, b.backend, b.scope, name); err != nil {
 			var zero Out
 			return zero, err
 		}
 		return fn(ctx, input)
-	}, enabled, annotations, description+" Full-access caller outside plan mode only.")
+	})
 	b.tools[len(b.tools)-1].hostOnly = true
 }
 

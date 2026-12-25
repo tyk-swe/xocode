@@ -60,11 +60,12 @@ func newACPMCPCallCmd() *cobra.Command {
 func newMCPCmd(st *rootState) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Manage the external MCP endpoint and scoped bearer tokens",
+		Short: "Manage the external MCP endpoint, scoped bearer tokens, and built-in tool approvals",
 	}
 	cmd.AddCommand(
 		newMCPURLCmd(st),
 		newMCPTokenCmd(st),
+		newMCPApprovalCmd(st),
 	)
 	return cmd
 }
@@ -212,4 +213,135 @@ func newMCPTokenRevokeCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+}
+
+func newMCPApprovalCmd(st *rootState) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "approval",
+		Aliases: []string{"approvals"},
+		Short:   "Inspect, revoke, and reset persisted built-in tool approvals",
+	}
+	cmd.AddCommand(
+		newMCPApprovalListCmd(st),
+		newMCPApprovalRevokeCmd(st),
+		newMCPApprovalResetCmd(st),
+	)
+	return cmd
+}
+
+func newMCPApprovalListCmd(st *rootState) *cobra.Command {
+	var (
+		projectFlag  string
+		providerFlag string
+	)
+	cmd := &cobra.Command{
+		Use:   "list",
+		Short: "List persisted per-project built-in tool approvals",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				projectID, err := resolveOptionalProjectID(ctx, a, projectFlag)
+				if err != nil {
+					return err
+				}
+				approvals, err := a.ListProjectToolApprovals(ctx, projectID, domain.ProviderInstanceID(strings.TrimSpace(providerFlag)))
+				if err != nil {
+					return err
+				}
+				return writeList(st, cmd, approvals, "No persisted tool approvals found.", "PROJECT\tPROVIDER\tTOOL\tTHREAD\tGRANTED AT", func(w io.Writer, approval domain.ProjectToolApproval) {
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
+						approval.ProjectID,
+						approval.ProviderInstanceID,
+						approval.ToolName,
+						valueOrDash(string(approval.ThreadID)),
+						approval.CreatedAt.UTC().Format(time.RFC3339),
+					)
+				})
+			})
+		},
+	}
+	cmd.Flags().StringVar(&projectFlag, "project", "", "Filter by project ID or path")
+	cmd.Flags().StringVar(&providerFlag, "provider", "", "Filter by provider instance ID")
+	return cmd
+}
+
+func newMCPApprovalRevokeCmd(st *rootState) *cobra.Command {
+	var (
+		projectFlag  string
+		providerFlag string
+	)
+	cmd := &cobra.Command{
+		Use:   "revoke <tool-name>",
+		Short: "Revoke one persisted built-in tool approval",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			toolName := strings.TrimSpace(args[0])
+			if toolName == "" {
+				return fmt.Errorf("tool name is required")
+			}
+			providerID := domain.ProviderInstanceID(strings.TrimSpace(providerFlag))
+			if providerID == "" {
+				return fmt.Errorf("--provider is required")
+			}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				target := strings.TrimSpace(projectFlag)
+				if target == "" {
+					target = "."
+				}
+				proj, err := a.ResolveProject(ctx, target)
+				if err != nil {
+					return err
+				}
+				revoked, err := a.RevokeProjectToolApproval(ctx, proj.ID, providerID, toolName)
+				if err != nil {
+					return err
+				}
+				if !revoked {
+					return fmt.Errorf("persisted approval for %s (%s) in project %s was not found", toolName, providerID, proj.ID)
+				}
+				return st.writeResult(cmd, map[string]any{
+					"projectId":          proj.ID,
+					"providerInstanceId": providerID,
+					"toolName":           toolName,
+					"revoked":            true,
+				}, "Revoked approval for %s (%s) in project %s\n", toolName, providerID, proj.ID)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID or path (defaults to current directory)")
+	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (required)")
+	return cmd
+}
+
+func newMCPApprovalResetCmd(st *rootState) *cobra.Command {
+	var (
+		projectFlag  string
+		providerFlag string
+	)
+	cmd := &cobra.Command{
+		Use:   "reset",
+		Short: "Reset persisted built-in tool approvals",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				projectID, err := resolveOptionalProjectID(ctx, a, projectFlag)
+				if err != nil {
+					return err
+				}
+				providerID := domain.ProviderInstanceID(strings.TrimSpace(providerFlag))
+				count, err := a.ResetProjectToolApprovals(ctx, projectID, providerID)
+				if err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"projectId":          projectID,
+					"providerInstanceId": providerID,
+					"revoked":            count,
+				}, "Reset %d persisted tool approval(s)\n", count)
+			})
+		},
+	}
+	cmd.Flags().StringVar(&projectFlag, "project", "", "Limit reset to one project ID or path")
+	cmd.Flags().StringVar(&providerFlag, "provider", "", "Limit reset to one provider instance ID")
+	return cmd
 }

@@ -562,6 +562,11 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 	if pt.NativeThreadRef != nil {
 		existingNative = pt.NativeThreadRef.NativeID
 	}
+	if mode, downgraded, err := w.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, nil); err != nil {
+		return failRollback(fmt.Sprintf("failed to validate runtime mode for rollback: %v", err))
+	} else if downgraded {
+		proj.Thread.RuntimeMode = mode
+	}
 	handle, isNewSession, err := w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 		ThreadID:            proj.Thread.ID,
 		ModelSelection:      proj.Thread.ModelSelection,

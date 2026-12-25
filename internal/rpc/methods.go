@@ -326,6 +326,21 @@ const CreateExternalMCPToken Method[CreateExternalMCPTokenInput, domain.External
 const ListExternalMCPTokens Method[bool, []domain.ExternalMCPToken] = "ListExternalMCPTokens"
 const RevokeExternalMCPToken Method[domain.ExternalMCPTokenID, bool] = "RevokeExternalMCPToken"
 
+type ProjectToolApprovalFilterInput struct {
+	ProjectID          domain.ProjectID
+	ProviderInstanceID domain.ProviderInstanceID
+}
+
+type RevokeProjectToolApprovalInput struct {
+	ProjectID          domain.ProjectID
+	ProviderInstanceID domain.ProviderInstanceID
+	ToolName           string
+}
+
+const ListProjectToolApprovals Method[ProjectToolApprovalFilterInput, []domain.ProjectToolApproval] = "ListProjectToolApprovals"
+const RevokeProjectToolApproval Method[RevokeProjectToolApprovalInput, bool] = "RevokeProjectToolApproval"
+const ResetProjectToolApprovals Method[ProjectToolApprovalFilterInput, int64] = "ResetProjectToolApprovals"
+
 const PeerInfo Method[Empty, app.PeerInfo] = "PeerInfo"
 
 const CreatePairingToken Method[app.CreatePairingTokenInput, app.CreatedPairingToken] = "CreatePairingToken"

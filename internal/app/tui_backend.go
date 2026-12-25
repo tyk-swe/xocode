@@ -473,3 +473,15 @@ func (b *TUIBackend) UsageLimits(ctx context.Context, providerInstanceID domain.
 func (b *TUIBackend) UsageReport(ctx context.Context, query usage.Query) (usage.Report, error) {
 	return b.app.UsageReport(ctx, query)
 }
+
+func (b *TUIBackend) ListProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.ProjectToolApproval, error) {
+	return b.app.ListProjectToolApprovals(ctx, projectID, providerID)
+}
+
+func (b *TUIBackend) RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
+	return b.app.RevokeProjectToolApproval(ctx, projectID, providerID, toolName)
+}
+
+func (b *TUIBackend) ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error) {
+	return b.app.ResetProjectToolApprovals(ctx, projectID, providerID)
+}

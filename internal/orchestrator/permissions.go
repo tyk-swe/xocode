@@ -177,3 +177,74 @@ func looseningNotice(change *threadChange, run domain.Run) domain.TurnItem {
 		UpdatedAt:   change.now,
 	}
 }
+
+func (e *Runtime) EnforceAllowedRuntimeMode(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	adapter provider.ProviderAdapter,
+	runID *domain.RunID,
+) (domain.RuntimeMode, bool, error) {
+	caps := adapter.Capabilities()
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, threadID)
+	if err != nil || !ok {
+		return "", false, err
+	}
+	if caps.SupportsRuntimeMode(proj.Thread.RuntimeMode) {
+		return proj.Thread.RuntimeMode, false, nil
+	}
+	fallback := domain.RuntimeModeApprovalRequired
+	downgraded := false
+	err = e.updateThread(ctx, threadID, func(change *threadChange) error {
+		current := change.proj.Thread.RuntimeMode
+		if caps.SupportsRuntimeMode(current) {
+			return nil
+		}
+		if err := change.emit(domain.EventThreadRuntimeModeUpdated, ThreadRuntimeModeUpdatedPayload{RuntimeMode: fallback}, runID, nil); err != nil {
+			return err
+		}
+		var nodeID *domain.NodeID
+		if runID != nil {
+			if run := findRun(change.proj, *runID); run != nil {
+				nodeID = run.RootNodeID
+			}
+		}
+		if err := change.emitItem(runtimeModeDowngradedNotice(change, current, fallback, adapter.DisplayName(), runID, nodeID)); err != nil {
+			return err
+		}
+		downgraded = true
+		return nil
+	})
+	if err != nil {
+		return proj.Thread.RuntimeMode, false, err
+	}
+	return fallback, downgraded, nil
+}
+
+func runtimeModeDowngradedNotice(
+	change *threadChange,
+	from, to domain.RuntimeMode,
+	providerName string,
+	runID *domain.RunID,
+	nodeID *domain.NodeID,
+) domain.TurnItem {
+	text := fmt.Sprintf(
+		"Runtime mode downgraded from %s to %s because %s policy disallows %s",
+		domain.RuntimeModeInfoFor(from).Label,
+		domain.RuntimeModeInfoFor(to).Label,
+		providerName,
+		domain.RuntimeModeInfoFor(from).Label,
+	)
+	return domain.TurnItem{
+		ID:          domain.TurnItemID(change.id("itm")),
+		Type:        domain.TurnItemSystemNotice,
+		ThreadID:    change.proj.Thread.ID,
+		RunID:       runID,
+		NodeID:      nodeID,
+		Status:      domain.TurnItemStatusCompleted,
+		Text:        text,
+		NoticeLevel: "warning",
+		CreatedBy:   domain.ActorSystem,
+		CompletedAt: &change.now,
+		UpdatedAt:   change.now,
+	}
+}

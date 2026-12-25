@@ -186,11 +186,13 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		interruptTimeout:   interruptTimeout,
 		registry:           cfg.Registry,
 		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),
+		approvalWaiters:    make(map[domain.RuntimeRequestID]chan ToolApprovalResponse),
 		sessions:           e.sessions,
 		setupTimeout:       setupTimeout,
 	}
 	e.commandExecutor.cancelStart = e.worker.CancelInFlightStart
 	e.commandExecutor.respondSecret = e.Runtime.RespondSecretRequest
+	e.commandExecutor.respondApproval = e.Runtime.RespondToolApproval
 	e.sink.SetWakeCallback(e.worker.Wake)
 	return e, nil
 }

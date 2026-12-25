@@ -281,6 +281,10 @@ type Backend interface {
 	AnswerWorkflowAsk(ctx context.Context, input AnswerWorkflowAskInput) error
 	ResumeWorkflow(ctx context.Context, runID domain.WorkflowRunID) error
 
+	ListProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.ProjectToolApproval, error)
+	RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error)
+	ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error)
+
 	// The returned unsubscribe function must be safe to call multiple times.
 	Subscribe(ctx context.Context) (<-chan Event, func(), error)
 }

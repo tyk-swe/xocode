@@ -438,6 +438,28 @@ func (c *Client) RevokeExternalMCPToken(ctx context.Context, id domain.ExternalM
 	return rpc.RevokeExternalMCPToken.Invoke(ctx, c, id)
 }
 
+func (c *Client) ListProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.ProjectToolApproval, error) {
+	return rpc.ListProjectToolApprovals.Invoke(ctx, c, rpc.ProjectToolApprovalFilterInput{
+		ProjectID:          projectID,
+		ProviderInstanceID: providerID,
+	})
+}
+
+func (c *Client) RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
+	return rpc.RevokeProjectToolApproval.Invoke(ctx, c, rpc.RevokeProjectToolApprovalInput{
+		ProjectID:          projectID,
+		ProviderInstanceID: providerID,
+		ToolName:           toolName,
+	})
+}
+
+func (c *Client) ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error) {
+	return rpc.ResetProjectToolApprovals.Invoke(ctx, c, rpc.ProjectToolApprovalFilterInput{
+		ProjectID:          projectID,
+		ProviderInstanceID: providerID,
+	})
+}
+
 func (c *Client) PeerInfo(ctx context.Context) (app.PeerInfo, error) {
 	return rpc.PeerInfo.Invoke(ctx, c, rpc.Empty{})
 }

@@ -32,6 +32,8 @@ type Runtime struct {
 	registry           *provider.Registry
 	secretMu           sync.Mutex
 	secretWaiters      map[domain.RuntimeRequestID]chan SecretResponse
+	approvalMu         sync.Mutex
+	approvalWaiters    map[domain.RuntimeRequestID]chan ToolApprovalResponse
 	sessions           *SessionManager
 	setupTimeout       time.Duration
 }
@@ -65,9 +67,13 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	}
 
 	isSecret := target.Kind == domain.RequestKindSecret
+	isLocalApproval := target.IsLocalApproval()
 	updated := *target
 	updated.Status = domain.RuntimeRequestResolved
 	if target.AnswerByMessage() && cmd.Decision != nil && (*cmd.Decision == domain.ApprovalCancel || *cmd.Decision == domain.ApprovalDecline) {
+		updated.Status = domain.RuntimeRequestCancelled
+	}
+	if isLocalApproval && cmd.Decision != nil && *cmd.Decision == domain.ApprovalCancel {
 		updated.Status = domain.RuntimeRequestCancelled
 	}
 	updated.Decision = cmd.Decision
@@ -100,6 +106,10 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 
 	if isSecret {
 		change.secret = &cmd
+		return nil
+	}
+	if isLocalApproval {
+		change.approval = &cmd
 		return nil
 	}
 
@@ -412,6 +422,151 @@ func (e *Runtime) RespondSecretRequest(reqID domain.RuntimeRequestID, resp Secre
 	e.secretMu.Lock()
 	ch, ok := e.secretWaiters[reqID]
 	e.secretMu.Unlock()
+	if !ok {
+		return false
+	}
+	select {
+	case ch <- resp:
+		return true
+	default:
+		return false
+	}
+}
+
+type ToolApprovalSpec struct {
+	Prompt  string
+	Reason  string
+	Options []domain.ApprovalOption
+	Kind    domain.RequestKind
+}
+
+type ToolApprovalResponse struct {
+	Decision domain.ApprovalDecision
+	Feedback string
+	TimedOut bool
+}
+
+func toolApprovalResponseFromCommand(cmd domain.RuntimeRequestRespondCommand) ToolApprovalResponse {
+	if cmd.Decision == nil {
+		return ToolApprovalResponse{Decision: domain.ApprovalCancel, Feedback: cmd.Feedback}
+	}
+	switch *cmd.Decision {
+	case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways, domain.ApprovalDecline, domain.ApprovalCancel:
+		return ToolApprovalResponse{Decision: *cmd.Decision, Feedback: cmd.Feedback}
+	default:
+		return ToolApprovalResponse{Decision: domain.ApprovalDecline, Feedback: cmd.Feedback}
+	}
+}
+
+func (e *Runtime) RequestToolApproval(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	spec ToolApprovalSpec,
+	timeout time.Duration,
+) (domain.RuntimeRequestID, ToolApprovalResponse, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Minute
+	}
+	if timeout > time.Hour {
+		timeout = time.Hour
+	}
+	kind := cmp.Or(spec.Kind, domain.RequestKindPermission)
+	options := slices.Clone(spec.Options)
+	if len(options) == 0 {
+		options = []domain.ApprovalOption{
+			{Decision: domain.ApprovalAccept, Label: "Allow once"},
+			{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
+			{Decision: domain.ApprovalAcceptAlways, Label: "Always allow in this project"},
+			{Decision: domain.ApprovalDecline, Label: "Decline"},
+		}
+	}
+
+	reqID := domain.NewRuntimeRequestID()
+	waitCh := make(chan ToolApprovalResponse, 1)
+
+	e.approvalMu.Lock()
+	if e.approvalWaiters == nil {
+		e.approvalWaiters = make(map[domain.RuntimeRequestID]chan ToolApprovalResponse)
+	}
+	e.approvalWaiters[reqID] = waitCh
+	e.approvalMu.Unlock()
+	defer func() {
+		e.approvalMu.Lock()
+		delete(e.approvalWaiters, reqID)
+		e.approvalMu.Unlock()
+	}()
+
+	_, err := e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
+		var runID *domain.RunID
+		nodeID := domain.NodeID(change.id("nod"))
+		if active := e.policy.ActiveRun(change.proj); active != nil {
+			id := active.ID
+			runID = &id
+			if active.RootNodeID != nil {
+				nodeID = *active.RootNodeID
+			}
+		}
+		req := domain.RuntimeRequest{
+			ID:       reqID,
+			ThreadID: threadID,
+			RunID:    runID,
+			NodeID:   nodeID,
+			Kind:     kind,
+			Status:   domain.RuntimeRequestPending,
+			Prompt:   spec.Prompt,
+			Reason:   spec.Reason,
+			Options:  options,
+			ResponseCapability: domain.RuntimeRequestResponseCapability{
+				Type: domain.RequestResponseTypeLocalApproval,
+			},
+			CreatedAt: change.now,
+		}
+		return change.emit(domain.EventRuntimeRequestUpdated, req, runID, &nodeID)
+	})
+	if err != nil {
+		return "", ToolApprovalResponse{}, err
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	var resp ToolApprovalResponse
+	select {
+	case <-ctx.Done():
+		resp = ToolApprovalResponse{Decision: domain.ApprovalCancel}
+	case <-timer.C:
+		resp = ToolApprovalResponse{Decision: domain.ApprovalCancel, TimedOut: true}
+	case resp = <-waitCh:
+	}
+
+	resolveCtx := context.WithoutCancel(ctx)
+	_, resolveErr := e.amendThread(resolveCtx, threadID, domain.NewCommandID(), domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
+		req := findByID(change.proj.RuntimeRequests, reqID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
+		if req == nil || req.Status != domain.RuntimeRequestPending {
+			return nil
+		}
+		now := change.now
+		switch {
+		case resp.TimedOut:
+			req.Status = domain.RuntimeRequestExpired
+		case resp.Decision == domain.ApprovalCancel:
+			req.Status = domain.RuntimeRequestCancelled
+		default:
+			req.Status = domain.RuntimeRequestResolved
+		}
+		decision := resp.Decision
+		req.Decision = &decision
+		req.Feedback = resp.Feedback
+		req.ResolvedAt = &now
+		return change.emit(domain.EventRuntimeRequestUpdated, *req, req.RunID, &req.NodeID)
+	})
+	return reqID, resp, resolveErr
+}
+
+func (e *Runtime) RespondToolApproval(reqID domain.RuntimeRequestID, resp ToolApprovalResponse) bool {
+	e.approvalMu.Lock()
+	ch, ok := e.approvalWaiters[reqID]
+	e.approvalMu.Unlock()
 	if !ok {
 		return false
 	}
