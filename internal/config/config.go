@@ -807,16 +807,17 @@ func FallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderIns
 
 func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstanceConfig {
 	merged := ProviderInstanceConfig{
-		Driver:       cmp.Or(override.Driver, base.Driver),
-		DisplayName:  cmp.Or(override.DisplayName, base.DisplayName),
-		Enabled:      cmp.Or(override.Enabled, base.Enabled),
-		Command:      cmp.Or(override.Command, base.Command),
-		Args:         base.Args,
-		Env:          base.Env,
-		DefaultModel: cmp.Or(override.DefaultModel, base.DefaultModel),
-		Models:       base.Models,
-		Workdir:      cmp.Or(override.Workdir, base.Workdir),
-		AuthMethod:   cmp.Or(override.AuthMethod, base.AuthMethod),
+		Driver:          cmp.Or(override.Driver, base.Driver),
+		DisplayName:     cmp.Or(override.DisplayName, base.DisplayName),
+		Enabled:         cmp.Or(override.Enabled, base.Enabled),
+		Command:         cmp.Or(override.Command, base.Command),
+		Args:            base.Args,
+		Env:             base.Env,
+		DefaultModel:    cmp.Or(override.DefaultModel, base.DefaultModel),
+		Models:          base.Models,
+		Workdir:         cmp.Or(override.Workdir, base.Workdir),
+		AuthMethod:      cmp.Or(override.AuthMethod, base.AuthMethod),
+		RegistryVersion: cmp.Or(override.RegistryVersion, base.RegistryVersion),
 	}
 	if len(override.Args) > 0 {
 		merged.Args = override.Args

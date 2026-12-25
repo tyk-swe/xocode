@@ -59,6 +59,7 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 	var (
 		providerFlag    string
 		projectFlag     string
+		cwdFlag         string
 		titleFlag       string
 		modelFlag       string
 		modeFlag        string
@@ -101,6 +102,7 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 					ProviderInstanceID: providerID,
 					NativeSessionID:    nativeID,
 					Project:            strings.TrimSpace(projectFlag),
+					Cwd:                strings.TrimSpace(cwdFlag),
 					Title:              strings.TrimSpace(titleFlag),
 					Model:              strings.TrimSpace(modelFlag),
 					RuntimeMode:        runtimeMode,
@@ -127,6 +129,7 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "ACP provider instance ID owning the native session")
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Target project ID or path (defaults to current directory)")
+	cmd.Flags().StringVar(&cwdFlag, "cwd", "", "Working directory of the native session to preserve on resume")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Optional model override")
 	cmd.Flags().StringVar(&modeFlag, "mode", "", "Runtime permission mode")

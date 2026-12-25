@@ -34,7 +34,7 @@ func (a *App) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent
 		existing, exists := configured[domain.ProviderInstanceID(agent.ID)]
 		installedVersion := ""
 		updateAvailable := false
-		if exists {
+		if exists && acpregistry.IsManagedInstall(agent.ID, existing.RegistryVersion, existing.Command, agentsDir) {
 			installedVersion = acpregistry.InferInstalledVersion(agent.ID, existing.RegistryVersion, existing.Command, existing.Args, agentsDir)
 			updateAvailable = acpregistry.IsNewerVersion(agent.Version, installedVersion)
 		}

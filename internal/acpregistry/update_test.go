@@ -44,6 +44,13 @@ func TestInferInstalledVersionAndComparison(t *testing.T) {
 		{"1.2.0", "1.2.1", false},
 		{"1.2.0", "1.2.0-rc.1", true},
 		{"1.2.0-rc.1", "1.2.0", false},
+		{"1.0.0-alpha.10", "1.0.0-alpha.2", true},
+		{"1.0.0-alpha.2", "1.0.0-alpha.10", false},
+		{"1.0.0-alpha.1", "1.0.0-alpha", true},
+		{"1.0.0-alpha.beta", "1.0.0-alpha.1", true},
+		{"1.0.0-beta.11", "1.0.0-beta.2", true},
+		{"1.0.0-alpha", "1.0.0-1", true},
+		{"1.0.0-1", "1.0.0-alpha", false},
 		{"1.0.0", "", true},
 		{"", "1.0.0", false},
 	}
@@ -52,13 +59,33 @@ func TestInferInstalledVersionAndComparison(t *testing.T) {
 			t.Errorf("IsNewerVersion(%q, %q) = %v, want %v", tc.latest, tc.installed, got, tc.want)
 		}
 	}
+
+	if !acpregistry.IsManagedInstall("demo", "1.0.0", "/opt/homebrew/bin/demo", agentsDir) {
+		t.Fatalf("expected explicit RegistryVersion to count as managed install")
+	}
+	if !acpregistry.IsManagedInstall("demo", "", filepath.Join(agentsDir, "demo", "1.0.0", "demo"), agentsDir) {
+		t.Fatalf("expected binary under agentsDir to count as managed install")
+	}
+	if acpregistry.IsManagedInstall("demo", "", "/opt/homebrew/bin/demo", agentsDir) {
+		t.Fatalf("expected local homebrew binary without RegistryVersion not to count as managed install")
+	}
+	if acpregistry.IsManagedInstall("demo", "", "npx", agentsDir) {
+		t.Fatalf("expected manual npx command without RegistryVersion not to count as managed install")
+	}
 }
 
 func TestCheckUpdatesAndUpgradeBinaryNpxUvx(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script binary test")
 	}
-	t.Parallel()
+
+	bin := t.TempDir()
+	for _, runner := range []string{"npx", "uvx"} {
+		if err := os.WriteFile(filepath.Join(bin, runner), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	v2Archive := tarGz(t, archiveFile{"bin/demo", "#!/bin/sh\necho v2\n", 0o755})
 	v2SHA := sha(v2Archive)

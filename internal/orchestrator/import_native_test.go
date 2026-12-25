@@ -56,4 +56,35 @@ func TestImportNativeThreadResumesNativeSessionOnNextTurn(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected empty NativeSessionID to fail")
 	}
+
+	cmdID := domain.CommandID("cmd_import_native_idempotent")
+	first, err := env.engine.Transfers.ImportNativeThread(ctx, ImportNativeThreadInput{
+		CommandID:       cmdID,
+		ProjectID:       env.project.ID,
+		Title:           "Idempotent Import",
+		Driver:          env.mockAdapter.Driver(),
+		ModelSelection:  domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-v1"},
+		NativeSessionID: "acp-native-sess-idem",
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.DefaultInteractionMode,
+	})
+	if err != nil {
+		t.Fatalf("first idempotent ImportNativeThread: %v", err)
+	}
+	second, err := env.engine.Transfers.ImportNativeThread(ctx, ImportNativeThreadInput{
+		CommandID:       cmdID,
+		ProjectID:       env.project.ID,
+		Title:           "Idempotent Import",
+		Driver:          env.mockAdapter.Driver(),
+		ModelSelection:  domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-v1"},
+		NativeSessionID: "acp-native-sess-idem",
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.DefaultInteractionMode,
+	})
+	if err != nil {
+		t.Fatalf("second idempotent ImportNativeThread: %v", err)
+	}
+	if first.Thread.ID != second.Thread.ID {
+		t.Fatalf("idempotent retry returned different thread ID: first=%s second=%s", first.Thread.ID, second.Thread.ID)
+	}
 }

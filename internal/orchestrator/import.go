@@ -123,7 +123,7 @@ func (e *Transfers) ImportNativeThread(ctx context.Context, in ImportNativeThrea
 		return domain.ThreadProjection{}, errors.New("native session id is required")
 	}
 	cmdID := cmp.Or(in.CommandID, domain.NewCommandID())
-	targetID := domain.NewThreadID()
+	targetID := domain.ThreadID(deterministicPrefixedID("thr", cmdID, "", "import_native"))
 	scope := commandScope{
 		BaseCommand: domain.BaseCommand{
 			CommandID: cmdID,
@@ -131,7 +131,7 @@ func (e *Transfers) ImportNativeThread(ctx context.Context, in ImportNativeThrea
 			ThreadID:  targetID,
 		},
 		create:    targetID,
-		generated: true,
+		generated: in.CommandID == "",
 	}
 
 	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.ThreadProjection, error) {
@@ -158,7 +158,7 @@ func (e *Transfers) ImportNativeThread(ctx context.Context, in ImportNativeThrea
 			return domain.ThreadProjection{}, err
 		}
 
-		ptID := domain.NewProviderThreadID()
+		ptID := domain.ProviderThreadID(deterministicPrefixedID("pthr", cmdID, targetID, "import_native"))
 		appThreadID := targetID
 		driver := cmp.Or(in.Driver, domain.DriverACP)
 		pt := domain.ProviderThread{
@@ -183,6 +183,9 @@ func (e *Transfers) ImportNativeThread(ctx context.Context, in ImportNativeThrea
 	})
 	if err != nil {
 		return domain.ThreadProjection{}, err
+	}
+	if res.duplicate {
+		return e.requireThread(ctx, domain.ThreadID(res.receipt.AggregateID))
 	}
 	return res.value, nil
 }

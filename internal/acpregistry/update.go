@@ -25,18 +25,33 @@ type UpdateStatus struct {
 	Kind             Kind   `json:"kind,omitempty"`
 }
 
+func inferBinaryInstallVersion(agentID, command, agentsDir string) string {
+	if strings.TrimSpace(agentsDir) == "" || strings.TrimSpace(agentID) == "" || strings.TrimSpace(command) == "" {
+		return ""
+	}
+	agentBase := filepath.Clean(filepath.Join(agentsDir, agentID))
+	cleanCmd := filepath.Clean(command)
+	if rel, err := filepath.Rel(agentBase, cleanCmd); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if seg, _, _ := strings.Cut(rel, string(filepath.Separator)); seg != "" && seg != "." {
+			return seg
+		}
+	}
+	return ""
+}
+
+func IsManagedInstall(agentID, configuredVersion, command, agentsDir string) bool {
+	if strings.TrimSpace(configuredVersion) != "" {
+		return true
+	}
+	return inferBinaryInstallVersion(agentID, command, agentsDir) != ""
+}
+
 func InferInstalledVersion(agentID, configuredVersion, command string, args []string, agentsDir string) string {
 	if v := strings.TrimSpace(configuredVersion); v != "" {
 		return v
 	}
-	if strings.TrimSpace(agentsDir) != "" && strings.TrimSpace(agentID) != "" && strings.TrimSpace(command) != "" {
-		agentBase := filepath.Clean(filepath.Join(agentsDir, agentID))
-		cleanCmd := filepath.Clean(command)
-		if rel, err := filepath.Rel(agentBase, cleanCmd); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			if seg, _, _ := strings.Cut(rel, string(filepath.Separator)); seg != "" && seg != "." {
-				return seg
-			}
-		}
+	if v := inferBinaryInstallVersion(agentID, command, agentsDir); v != "" {
+		return v
 	}
 	baseCmd := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
 	if baseCmd == "npx" || baseCmd == "uvx" {
@@ -151,8 +166,57 @@ func compareSemver(a, b string) (int, bool) {
 	case pa.pre != "" && pb.pre == "":
 		return -1, true
 	default:
-		return cmp.Compare(pa.pre, pb.pre), true
+		return comparePrerelease(pa.pre, pb.pre), true
 	}
+}
+
+func isNumericIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNumericIdent(a, b string) int {
+	trimA := strings.TrimLeft(a, "0")
+	trimB := strings.TrimLeft(b, "0")
+	if c := cmp.Compare(len(trimA), len(trimB)); c != 0 {
+		return c
+	}
+	return cmp.Compare(trimA, trimB)
+}
+
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	partsA := strings.Split(a, ".")
+	partsB := strings.Split(b, ".")
+	for i := range min(len(partsA), len(partsB)) {
+		ia, ib := partsA[i], partsB[i]
+		if ia == ib {
+			continue
+		}
+		numA, numB := isNumericIdent(ia), isNumericIdent(ib)
+		switch {
+		case numA && numB:
+			if c := compareNumericIdent(ia, ib); c != 0 {
+				return c
+			}
+		case numA && !numB:
+			return -1
+		case !numA && numB:
+			return 1
+		default:
+			return cmp.Compare(ia, ib)
+		}
+	}
+	return cmp.Compare(len(partsA), len(partsB))
 }
 
 func CheckUpdates(idx Index, installed []InstalledAgent, platform Platform, agentsDir string) []UpdateStatus {

@@ -140,17 +140,24 @@ func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionMode
 	return merged, defaultSlug
 }
 
-func (a *Adapter) withCustomAgentOptions(configOptions []SessionConfigOption, workdir string) []SessionConfigOption {
+func (a *Adapter) discoverSessionCustomAgents(workdir string) []customAgentDefinition {
 	p := a.profile()
 	if p.customAgents == customAgentsNone {
+		return nil
+	}
+	return discoverCustomAgents(p.customAgents, a.cfg.HomeDir, cmp.Or(strings.TrimSpace(workdir), strings.TrimSpace(a.cfg.Workdir)))
+}
+
+func (a *Adapter) withCustomAgentOptions(configOptions []SessionConfigOption, workdir string) []SessionConfigOption {
+	agents := a.discoverSessionCustomAgents(workdir)
+	if len(agents) == 0 {
 		return configOptions
 	}
-	agents := discoverCustomAgents(p.customAgents, a.cfg.HomeDir, cmp.Or(strings.TrimSpace(workdir), strings.TrimSpace(a.cfg.Workdir)))
 	return mergeCustomAgentConfigOption(configOptions, agents)
 }
 
-func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, models *SessionModelState) {
-	mergedOpts := a.withCustomAgentOptions(a.profile().visibleOptions(configOptions), a.cfg.Workdir)
+func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, models *SessionModelState, workdir string) {
+	mergedOpts := a.withCustomAgentOptions(a.profile().visibleOptions(configOptions), workdir)
 	built, defSlug := buildModelsFromACP(mergedOpts, models, nil)
 	if len(built) == 0 {
 		return
@@ -230,8 +237,12 @@ func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, er
 		return liveProbeOutcome{initResp: initResp, caps: caps}, err
 	}
 
-	a.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels())
+	a.cacheDiscoveredCatalog(client.CurrentConfigOptions(), client.CurrentModels(), a.cfg.Workdir)
 	a.cacheModelSwitchSupport(client.SupportsModelSwitching())
+	a.cacheDiscoveredSessionFeatures(
+		hasNativePlanMode(client.CurrentModes(), client.CurrentConfigOptions(), a.profile().modeOption),
+		hasCompactCommand(client.AvailableCommands()),
+	)
 
 	if caps.SessionCapabilities != nil && resp.SessionID != "" {
 		closeCtx, closeCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)

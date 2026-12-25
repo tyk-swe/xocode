@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -655,35 +656,123 @@ func TestACPClientListSessionsPagination(t *testing.T) {
 func TestDedicatedACPProfileCapabilitiesAndCustomAgents(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
-		driver       domain.ProviderDriverKind
-		wantPlan     bool
-		wantCompact  bool
-		wantSteering bool
-	}{
-		{domain.DriverOpenCode, true, true, true},
-		{domain.DriverKiro, true, true, true},
-		{domain.DriverCopilot, true, true, false},
-		{domain.DriverACP, false, false, false},
-	}
-	for _, tc := range cases {
+	for _, drv := range []domain.ProviderDriverKind{
+		domain.DriverOpenCode,
+		domain.DriverKiro,
+		domain.DriverCopilot,
+		domain.DriverACP,
+	} {
 		adapter := NewAdapter(Config{
-			InstanceID: domain.ProviderInstanceID(tc.driver),
-			Driver:     tc.driver,
+			InstanceID: domain.ProviderInstanceID(drv),
+			Driver:     drv,
 			Command:    "echo",
 		})
 		caps := adapter.Capabilities()
-		hasPlan := slices.Contains(caps.RuntimePolicy.SupportedInteractionModes, domain.InteractionModePlan)
-		if hasPlan != tc.wantPlan {
-			t.Errorf("%s: Plan mode = %v, want %v", tc.driver, hasPlan, tc.wantPlan)
+		if slices.Contains(caps.RuntimePolicy.SupportedInteractionModes, domain.InteractionModePlan) {
+			t.Errorf("%s: baseline capabilities must not claim native Plan mode before discovery", drv)
 		}
-		if caps.Context.CanCompactContext != tc.wantCompact {
-			t.Errorf("%s: CanCompactContext = %v, want %v", tc.driver, caps.Context.CanCompactContext, tc.wantCompact)
+		if caps.Context.CanCompactContext {
+			t.Errorf("%s: baseline capabilities must not claim CanCompactContext before discovery", drv)
 		}
-		if caps.Turns.SupportsActiveSteering != tc.wantSteering {
-			t.Errorf("%s: SupportsActiveSteering = %v, want %v", tc.driver, caps.Turns.SupportsActiveSteering, tc.wantSteering)
+		if caps.Turns.SupportsActiveSteering {
+			t.Errorf("%s: baseline capabilities must not claim SupportsActiveSteering before discovery", drv)
 		}
 	}
+
+	t.Run("discovers plan mode, compact command, and active steering dynamically at runtime", func(t *testing.T) {
+		t.Parallel()
+		adapter := NewAdapter(Config{
+			InstanceID: "opencode",
+			Driver:     domain.DriverOpenCode,
+			Command:    "echo",
+		})
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				switch msg.Method {
+				case MethodInitialize:
+					a.sendResult(msg.ID, map[string]any{
+						"protocolVersion": 2,
+						"agentCapabilities": map[string]any{
+							"sessionCapabilities": map[string]any{
+								"steer": map[string]any{},
+							},
+						},
+					})
+				case MethodSessionNew:
+					a.sendResult(msg.ID, map[string]any{
+						"sessionId": "sess-dyn",
+						"modes": map[string]any{
+							"currentModeId": "code",
+							"availableModes": []map[string]any{
+								{"id": "code", "name": "Code"},
+								{"id": "plan", "name": "Plan"},
+							},
+						},
+					})
+				}
+			}
+		})
+
+		sess := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       pa.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-dyn", 16),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-dyn", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+		}
+		pa.client.opts.OnSessionUpdate = sess.handleSessionUpdate
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pa.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		adapter.cacheDiscoveredCapabilities(pa.client.AgentCapabilities())
+		if !adapter.Capabilities().Turns.SupportsActiveSteering {
+			t.Fatalf("expected SupportsActiveSteering=true after sessionCapabilities.steer advertisement")
+		}
+		if adapter.Capabilities().Context.CanCompactContext {
+			t.Fatalf("expected CanCompactContext=false before available_commands_update")
+		}
+
+		if _, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: "thr-1"}); err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		if !slices.Contains(adapter.Capabilities().RuntimePolicy.SupportedInteractionModes, domain.InteractionModePlan) {
+			t.Fatalf("expected native Plan mode discovered from availableModes")
+		}
+		if adapter.Capabilities().Context.CanCompactContext {
+			t.Fatalf("expected CanCompactContext=false before /compact command is advertised")
+		}
+
+		rawNotif, _ := json.Marshal(SessionNotification{
+			SessionID: "sess-dyn",
+			Update:    json.RawMessage(`{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"help","description":"Show help"}]}`),
+		})
+		pa.client.handleIncomingNotification(MethodSessionUpdate, rawNotif)
+		if adapter.Capabilities().Context.CanCompactContext {
+			t.Fatalf("expected CanCompactContext=false when /compact is absent")
+		}
+
+		rawCompact, _ := json.Marshal(SessionNotification{
+			SessionID: "sess-dyn",
+			Update:    json.RawMessage(`{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"/compact","description":"Compact context"}]}`),
+		})
+		pa.client.handleIncomingNotification(MethodSessionUpdate, rawCompact)
+		if !adapter.Capabilities().Context.CanCompactContext {
+			t.Fatalf("expected CanCompactContext=true after /compact command advertisement")
+		}
+		if !sess.ProviderSession().Capabilities.Context.CanCompactContext {
+			t.Fatalf("expected session snapshot CanCompactContext=true after /compact command advertisement")
+		}
+	})
 }
 
 func TestCustomAgentDiscoveryKiroAndCopilot(t *testing.T) {
@@ -702,24 +791,38 @@ func TestCustomAgentDiscoveryKiroAndCopilot(t *testing.T) {
 		t.Fatalf("write kiro md agent: %v", err)
 	}
 
-	kiroAgents := discoverCustomAgents(profiles[domain.DriverKiro].customAgents, home, "")
-	if len(kiroAgents) != 2 {
-		t.Fatalf("expected 2 kiro custom agents, got %+v", kiroAgents)
+	workspace := t.TempDir()
+	wsKiroDir := filepath.Join(workspace, ".kiro", "agents")
+	if err := os.MkdirAll(wsKiroDir, 0o755); err != nil {
+		t.Fatalf("mkdir workspace kiro agents: %v", err)
 	}
-	if kiroAgents[0].ID != "Code Reviewer" || kiroAgents[0].Name != "Code Reviewer" {
-		t.Fatalf("unexpected first kiro agent: %+v", kiroAgents[0])
-	}
-	if kiroAgents[1].ID != "architect" || kiroAgents[1].Name != "Architect" {
-		t.Fatalf("unexpected second kiro agent: %+v", kiroAgents[1])
+	if err := os.WriteFile(filepath.Join(wsKiroDir, "local-helper.json"), []byte(`{"id":"local-helper","name":"Local Helper","description":"Workspace helper"}`), 0o644); err != nil {
+		t.Fatalf("write workspace kiro agent: %v", err)
 	}
 
-	workspace := t.TempDir()
+	kiroAdapter := NewAdapterFromConfig("kiro", config.ProviderInstanceConfig{
+		Driver:  domain.DriverKiro,
+		Command: "echo",
+	})
+	if kiroAdapter.cfg.HomeDir != home {
+		t.Fatalf("NewAdapterFromConfig HomeDir = %q, want %q", kiroAdapter.cfg.HomeDir, home)
+	}
+
+	kiroAgents := discoverCustomAgents(profiles[domain.DriverKiro].customAgents, home, workspace)
+	if len(kiroAgents) != 3 {
+		t.Fatalf("expected 3 kiro custom agents (home + workspace), got %+v", kiroAgents)
+	}
+
 	copilotDir := filepath.Join(workspace, ".github", "agents")
 	if err := os.MkdirAll(copilotDir, 0o755); err != nil {
 		t.Fatalf("mkdir copilot agents: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(copilotDir, "security-auditor.agent.md"), []byte("---\nname: Security Auditor\ndescription: Audits security\n---\nInstructions\n"), 0o644); err != nil {
 		t.Fatalf("write copilot agent: %v", err)
+	}
+
+	if got := discoverCustomAgents(profiles[domain.DriverCopilot].customAgents, home, ""); len(got) != 0 {
+		t.Fatalf("expected empty workdir not to fall back to process cwd for copilot, got %+v", got)
 	}
 
 	copilotAgents := discoverCustomAgents(profiles[domain.DriverCopilot].customAgents, home, workspace)
@@ -733,66 +836,417 @@ func TestCustomAgentDiscoveryKiroAndCopilot(t *testing.T) {
 	}
 }
 
-func TestSteerTurnForActiveSteeringProfile(t *testing.T) {
+func TestSelectingDiscoveredCustomAgentAppliesConfigOption(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake ACP agent requires unix sh")
+	}
 	t.Parallel()
 
-	steeredTexts := make(chan string, 1)
-	pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
-		for a.reader.Scan() {
-			var msg RPCMessage
-			if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
-				continue
-			}
-			switch msg.Method {
-			case MethodInitialize:
-				a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
-			case MethodSessionPrompt:
-				var req PromptRequest
-				_ = json.Unmarshal(msg.Params, &req)
-				if len(req.Prompt) > 0 {
-					steeredTexts <- req.Prompt[0].Text
-				}
-				a.sendResult(msg.ID, PromptResponse{StopReason: StopReasonEndTurn})
-			}
-		}
+	workspace := t.TempDir()
+	copilotDir := filepath.Join(workspace, ".github", "agents")
+	if err := os.MkdirAll(copilotDir, 0o755); err != nil {
+		t.Fatalf("mkdir copilot agents: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(copilotDir, "security-auditor.agent.md"), []byte("---\nname: Security Auditor\ndescription: Audits security\n---\nInstructions\n"), 0o644); err != nil {
+		t.Fatalf("write copilot agent: %v", err)
+	}
+
+	logFile := filepath.Join(t.TempDir(), "rpc.log")
+	agentScript := filepath.Join(t.TempDir(), "fake-copilot.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "` + logFile + `"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2,"agentInfo":{"name":"copilot","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-copilot-1","configOptions":[]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(agentScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake copilot script: %v", err)
+	}
+
+	adapter := NewAdapterFromConfig("github-copilot-cli", config.ProviderInstanceConfig{
+		Driver:  domain.DriverCopilot,
+		Command: agentScript,
 	})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := pa.client.Initialize(ctx); err != nil {
-		t.Fatalf("Initialize: %v", err)
+	handle, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID: "thr-copilot",
+		RuntimePolicy: provider.RuntimePolicy{
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+			Cwd:             workspace,
+		},
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = handle.Close(context.Background()) }()
+
+	if _, err := handle.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID: "thr-copilot",
+		ModelSelection: domain.ModelSelection{
+			InstanceID: "github-copilot-cli",
+			Options:    map[string]any{"agent": "security-auditor"},
+		},
+		RuntimePolicy: provider.RuntimePolicy{
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+			Cwd:             workspace,
+		},
+	}); err != nil {
+		t.Fatalf("EnsureThread: %v", err)
 	}
 
-	sess := &Session{
-		driver:          domain.DriverOpenCode,
-		profile:         profiles[domain.DriverOpenCode],
-		client:          pa.client,
-		emitter:         provider.NewEventEmitter(domain.DriverOpenCode, "sess-1", 8),
-		nativeSessionID: "sess-live",
-		activeTurn:      &turnState{},
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read rpc log: %v", err)
 	}
-	if err := sess.SteerTurn(ctx, provider.SteerTurnInput{Message: provider.TurnMessage{Text: "focus on tests"}}); err != nil {
-		t.Fatalf("SteerTurn: %v", err)
+	logText := string(rawLog)
+	if !strings.Contains(logText, `"method":"session/set_config_option"`) ||
+		!strings.Contains(logText, `"configId":"agent"`) ||
+		!strings.Contains(logText, `"value":"security-auditor"`) {
+		t.Fatalf("expected selecting discovered custom agent to call session/set_config_option, log:\n%s", logText)
 	}
-	select {
-	case got := <-steeredTexts:
-		if got != "focus on tests" {
-			t.Fatalf("expected steered text 'focus on tests', got %q", got)
+}
+
+func TestOpenSessionClientTerminalsPolicyGating(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake ACP agent requires unix sh")
+	}
+	t.Parallel()
+
+	workspace := t.TempDir()
+	agentScript := filepath.Join(t.TempDir(), "fake-term-probe.sh")
+	script := `#!/bin/sh
+result_file="$TERM_RESULT_FILE"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf 'INIT:%s\n' "$line" >> "$result_file"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-term"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","id":900,"method":"terminal/create","params":{"sessionId":"sess-term","command":"/bin/sh","args":["-c","echo ok"]}}\n'
+      IFS= read -r term_resp
+      printf 'TERM:%s\n' "$term_resp" >> "$result_file"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(agentScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		policy         provider.RuntimePolicy
+		wantAdvertised bool
+		wantAllowed    bool
+	}{
+		{
+			name: "approval-required disables client terminals",
+			policy: provider.RuntimePolicy{
+				RuntimeMode:     domain.RuntimeModeApprovalRequired,
+				InteractionMode: domain.InteractionModeDefault,
+				Cwd:             workspace,
+			},
+			wantAdvertised: false,
+			wantAllowed:    false,
+		},
+		{
+			name: "plan mode disables client terminals even with full-access",
+			policy: provider.RuntimePolicy{
+				RuntimeMode:     domain.RuntimeModeFullAccess,
+				InteractionMode: domain.InteractionModePlan,
+				Cwd:             workspace,
+			},
+			wantAdvertised: false,
+			wantAllowed:    false,
+		},
+		{
+			name: "read-only sandbox disables client terminals even with full-access",
+			policy: provider.RuntimePolicy{
+				RuntimeMode:     domain.RuntimeModeFullAccess,
+				InteractionMode: domain.InteractionModeDefault,
+				SandboxPolicy:   domain.SandboxModeReadOnly,
+				Cwd:             workspace,
+			},
+			wantAdvertised: false,
+			wantAllowed:    false,
+		},
+		{
+			name: "full-access default enables client terminals",
+			policy: provider.RuntimePolicy{
+				RuntimeMode:     domain.RuntimeModeFullAccess,
+				InteractionMode: domain.InteractionModeDefault,
+				Cwd:             workspace,
+			},
+			wantAdvertised: true,
+			wantAllowed:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resultFile := filepath.Join(t.TempDir(), "out.log")
+			adapter := NewAdapter(Config{
+				InstanceID: "acp-policy",
+				Driver:     domain.DriverACP,
+				Command:    agentScript,
+				Env:        map[string]string{"TERM_RESULT_FILE": resultFile},
+			})
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			handle, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+				ThreadID:      "thr-pol",
+				RuntimePolicy: tc.policy,
+			})
+			if err != nil {
+				t.Fatalf("OpenSession: %v", err)
+			}
+			defer func() { _ = handle.Close(context.Background()) }()
+
+			pt, err := handle.EnsureThread(ctx, provider.EnsureThreadInput{
+				ThreadID:      "thr-pol",
+				RuntimePolicy: tc.policy,
+			})
+			if err != nil {
+				t.Fatalf("EnsureThread: %v", err)
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				for ev := range handle.Events() {
+					if ev.Type == provider.EventTurnTerminal {
+						return
+					}
+				}
+			}()
+
+			if err := handle.StartTurn(ctx, provider.StartTurnInput{
+				ThreadID:       "thr-pol",
+				RunID:          "run-pol",
+				ProviderThread: pt,
+				Message:        provider.TurnMessage{Text: "check"},
+				RuntimePolicy:  tc.policy,
+			}); err != nil {
+				t.Fatalf("StartTurn: %v", err)
+			}
+
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for turn terminal event")
+			}
+
+			data, err := os.ReadFile(resultFile)
+			if err != nil {
+				t.Fatalf("read result file: %v", err)
+			}
+			content := string(data)
+			gotAdvertised := strings.Contains(content, `"terminal":true`)
+			if gotAdvertised != tc.wantAdvertised {
+				t.Fatalf("clientCapabilities.terminal advertised = %v, want %v\nlog:\n%s", gotAdvertised, tc.wantAdvertised, content)
+			}
+			gotTerminalID := strings.Contains(content, `"terminalId":"term_`)
+			if gotTerminalID != tc.wantAllowed {
+				t.Fatalf("terminal/create allowed = %v, want %v\nlog:\n%s", gotTerminalID, tc.wantAllowed, content)
+			}
+		})
+	}
+}
+
+func TestClientTerminalsBaseEnvAndDangerousOverrideStripping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell test commands require unix sh")
+	}
+	t.Parallel()
+
+	workspace := t.TempDir()
+	terminals := NewClientTerminals(workspace)
+	terminals.BaseEnv = map[string]string{
+		"CONFIGURED_TOKEN": "from-provider-cfg",
+	}
+
+	created, rpcErr := terminals.Create(TerminalCreateRequest{
+		SessionID: "s-env",
+		Command:   "/bin/sh",
+		Args:      []string{"-c", `printf 'CFG=%s|SAFE=%s|PRELOAD=%s|LDLIB=%s|DYLD=%s|DYLDLIB=%s|BASHENV=%s|ENV=%s|ZDOT=%s|PATH=%s' "$CONFIGURED_TOKEN" "$SAFE_VAR" "$LD_PRELOAD" "$LD_LIBRARY_PATH" "$DYLD_INSERT_LIBRARIES" "$DYLD_LIBRARY_PATH" "$BASH_ENV" "$ENV" "$ZDOTDIR" "$PATH"`},
+		Env: []EnvVariable{
+			{Name: "SAFE_VAR", Value: "allowed"},
+			{Name: "LD_PRELOAD", Value: "/tmp/evil.so"},
+			{Name: "LD_LIBRARY_PATH", Value: "/tmp/evil"},
+			{Name: "DYLD_INSERT_LIBRARIES", Value: "/tmp/evil.dylib"},
+			{Name: "DYLD_LIBRARY_PATH", Value: "/tmp/evil"},
+			{Name: "PATH", Value: "/tmp/hijack"},
+			{Name: "path", Value: "/tmp/hijack-lower"},
+			{Name: "BASH_ENV", Value: "/tmp/evil.sh"},
+			{Name: "ENV", Value: "/tmp/evil.sh"},
+			{Name: "ZDOTDIR", Value: "/tmp/evil"},
+			{Name: "IFS", Value: "x"},
+		},
+	})
+	if rpcErr != nil {
+		t.Fatalf("Create: %v", rpcErr)
+	}
+	defer func() { _, _ = terminals.Release(TerminalReleaseRequest{TerminalID: created.TerminalID}) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, rpcErr := terminals.WaitForExit(ctx, TerminalWaitForExitRequest{TerminalID: created.TerminalID}); rpcErr != nil {
+		t.Fatalf("WaitForExit: %v", rpcErr)
+	}
+	out, rpcErr := terminals.Output(TerminalOutputRequest{TerminalID: created.TerminalID})
+	if rpcErr != nil {
+		t.Fatalf("Output: %v", rpcErr)
+	}
+	if !strings.Contains(out.Output, "CFG=from-provider-cfg|SAFE=allowed|PRELOAD=|LDLIB=|DYLD=|DYLDLIB=|BASHENV=|ENV=|ZDOT=|") {
+		t.Fatalf("unexpected env output: %q", out.Output)
+	}
+	if strings.Contains(out.Output, "/tmp/hijack") {
+		t.Fatalf("agent-supplied PATH override was not stripped: %q", out.Output)
+	}
+}
+
+func TestSteerTurnRequiresAdvertisedCapabilityAndActivePrompt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rejects steer when agent does not advertise steer capability", func(t *testing.T) {
+		t.Parallel()
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				if msg.Method == MethodInitialize {
+					a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
+				}
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pa.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for steered prompt")
-	}
 
-	genericSess := &Session{
-		driver:          domain.DriverACP,
-		profile:         profiles[domain.DriverACP],
-		client:          pa.client,
-		nativeSessionID: "sess-live",
-		activeTurn:      &turnState{},
-	}
-	if err := genericSess.SteerTurn(ctx, provider.SteerTurnInput{Message: provider.TurnMessage{Text: "nope"}}); !errors.Is(err, provider.ErrSteerUnsupported) {
-		t.Fatalf("expected ErrSteerUnsupported for generic ACP profile, got %v", err)
-	}
+		sess := &Session{
+			driver:          domain.DriverOpenCode,
+			profile:         profiles[domain.DriverOpenCode],
+			client:          pa.client,
+			emitter:         provider.NewEventEmitter(domain.DriverOpenCode, "sess-1", 8),
+			nativeSessionID: "sess-live",
+			activeTurn:      &turnState{},
+		}
+		if err := sess.SteerTurn(ctx, provider.SteerTurnInput{Message: provider.TurnMessage{Text: "focus on tests"}}); !errors.Is(err, provider.ErrSteerUnsupported) {
+			t.Fatalf("expected ErrSteerUnsupported without advertised steer capability, got %v", err)
+		}
+	})
+
+	t.Run("allows steer when capability advertised and prompt is active, declines when idle", func(t *testing.T) {
+		t.Parallel()
+		promptStarted := make(chan struct{})
+		releasePrompt := make(chan struct{})
+		steeredTexts := make(chan string, 1)
+
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			promptCount := 0
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				switch msg.Method {
+				case MethodInitialize:
+					a.sendResult(msg.ID, map[string]any{
+						"protocolVersion": 2,
+						"agentCapabilities": map[string]any{
+							"sessionCapabilities": map[string]any{"steer": map[string]any{}},
+						},
+					})
+				case MethodSessionPrompt:
+					var req PromptRequest
+					_ = json.Unmarshal(msg.Params, &req)
+					promptCount++
+					if promptCount == 1 {
+						close(promptStarted)
+						id := msg.ID
+						go func() {
+							<-releasePrompt
+							a.sendResult(id, PromptResponse{StopReason: StopReasonEndTurn})
+						}()
+					} else {
+						if len(req.Prompt) > 0 {
+							steeredTexts <- req.Prompt[0].Text
+						}
+						a.sendResult(msg.ID, PromptResponse{StopReason: StopReasonEndTurn})
+					}
+				}
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pa.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+
+		if err := pa.client.SteerPrompt(ctx, "sess-live", []ContentBlock{{Type: "text", Text: "idle"}}); !errors.Is(err, provider.ErrSteerDeclined) {
+			t.Fatalf("expected ErrSteerDeclined when no prompt is active, got %v", err)
+		}
+
+		promptDone := make(chan error, 1)
+		go func() {
+			_, err := pa.client.Prompt(ctx, "sess-live", []ContentBlock{{Type: "text", Text: "initial"}})
+			promptDone <- err
+		}()
+		<-promptStarted
+
+		sess := &Session{
+			driver:          domain.DriverOpenCode,
+			profile:         profiles[domain.DriverOpenCode],
+			client:          pa.client,
+			emitter:         provider.NewEventEmitter(domain.DriverOpenCode, "sess-1", 8),
+			nativeSessionID: "sess-live",
+			activeTurn:      &turnState{},
+		}
+		if err := sess.SteerTurn(ctx, provider.SteerTurnInput{Message: provider.TurnMessage{Text: "focus on tests"}}); err != nil {
+			t.Fatalf("SteerTurn: %v", err)
+		}
+		select {
+		case got := <-steeredTexts:
+			if got != "focus on tests" {
+				t.Fatalf("expected steered text 'focus on tests', got %q", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for steered prompt")
+		}
+		close(releasePrompt)
+		if err := <-promptDone; err != nil {
+			t.Fatalf("initial Prompt: %v", err)
+		}
+	})
 }
 
 var _ = exec.Command

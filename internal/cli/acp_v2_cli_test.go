@@ -68,6 +68,12 @@ func TestCLIProviderUpdatesAndUpgradePreservesUserConfig(t *testing.T) {
 		t.Skip("shell script binary test")
 	}
 
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "npx"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	v1Bin := tarGzSingle(t, "bin/agent", "#!/bin/sh\necho v1\n")
 	v2Bin := tarGzSingle(t, "bin/agent", "#!/bin/sh\necho v2\n")
 	platform := acpregistry.HostPlatform()
@@ -197,6 +203,119 @@ func TestCLIProviderUpdatesAndUpgradePreservesUserConfig(t *testing.T) {
 	gotNpx := updatedCfg.Providers["demo-npx"]
 	if gotNpx.RegistryVersion != "2.0.0" || len(gotNpx.Args) < 2 || gotNpx.Args[1] != "@acme/demo@2.0.0" {
 		t.Fatalf("npx provider not upgraded: %+v", gotNpx)
+	}
+}
+
+func TestCLIProviderUpgradeAllSkipsNonRegistryLocalProviders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script binary test")
+	}
+
+	v1Bin := tarGzSingle(t, "bin/agent", "#!/bin/sh\necho v1\n")
+	v2Bin := tarGzSingle(t, "bin/agent", "#!/bin/sh\necho v2\n")
+	platform := acpregistry.HostPlatform()
+
+	var currentIdx acpregistry.Index
+	var baseURL string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			_ = json.NewEncoder(w).Encode(currentIdx)
+		case "/v1.tar.gz":
+			_, _ = w.Write(v1Bin)
+		case "/v2.tar.gz":
+			_, _ = w.Write(v2Bin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	baseURL = srv.URL
+
+	regClient := acpregistry.Client{HTTP: srv.Client(), IndexURL: baseURL + "/registry.json"}
+	opts := []cli.Option{cli.WithACPRegistry(regClient)}
+
+	currentIdx = acpregistry.Index{
+		Version: "1",
+		Agents: []acpregistry.Agent{
+			{
+				ID:      "demo-bin",
+				Name:    "Demo Bin",
+				Version: "1.0.0",
+				Distribution: acpregistry.Distribution{
+					Binary: map[acpregistry.Platform]acpregistry.BinaryTarget{
+						platform: {Archive: baseURL + "/v1.tar.gz", Cmd: "./bin/agent", SHA256: sha256Hex(v1Bin)},
+					},
+				},
+			},
+			{
+				ID:      "opencode",
+				Name:    "OpenCode",
+				Version: "2.0.0",
+				Distribution: acpregistry.Distribution{
+					NPX: &acpregistry.PackageTarget{Package: "opencode@2.0.0", Args: []string{"acp"}},
+				},
+			},
+		},
+	}
+
+	home := t.TempDir()
+	if out, stderr, err := runCLIWithOpts(t, home, opts, "provider", "install", "demo-bin", "-q"); err != nil {
+		t.Fatalf("install demo-bin: %v\n%s%s", err, out, stderr)
+	}
+
+	cfg, err := config.LoadFromDir(home)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	cfg.Providers["opencode"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverOpenCode,
+		DisplayName: "Homebrew OpenCode",
+		Command:     "/opt/homebrew/bin/opencode",
+		Args:        []string{"acp"},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	currentIdx.Agents[0].Version = "2.0.0"
+	currentIdx.Agents[0].Distribution.Binary[platform] = acpregistry.BinaryTarget{
+		Archive: baseURL + "/v2.tar.gz",
+		Cmd:     "./bin/agent",
+		SHA256:  sha256Hex(v2Bin),
+	}
+
+	out, stderr, err := runCLIWithOpts(t, home, opts, "provider", "updates", "--json")
+	if err != nil {
+		t.Fatalf("provider updates: %v\n%s%s", err, out, stderr)
+	}
+	var statuses []acpregistry.UpdateStatus
+	if err := json.Unmarshal([]byte(out), &statuses); err != nil {
+		t.Fatalf("unmarshal updates: %v\n%s", err, out)
+	}
+	if len(statuses) != 1 || statuses[0].ID != "demo-bin" {
+		t.Fatalf("expected only registry-managed demo-bin in updates, got %+v", statuses)
+	}
+
+	out, stderr, err = runCLIWithOpts(t, home, opts, "provider", "upgrade", "--all", "--json")
+	if err != nil {
+		t.Fatalf("provider upgrade --all: %v\n%s%s", err, out, stderr)
+	}
+
+	reloaded, err := config.LoadFromDir(home)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	if reloaded.Providers["demo-bin"].RegistryVersion != "2.0.0" {
+		t.Fatalf("expected demo-bin upgraded to 2.0.0, got %+v", reloaded.Providers["demo-bin"])
+	}
+	gotLocal := reloaded.Providers["opencode"]
+	if gotLocal.Command != "/opt/homebrew/bin/opencode" || gotLocal.RegistryVersion != "" {
+		t.Fatalf("upgrade --all overwrote user-managed local provider: %+v", gotLocal)
+	}
+
+	if _, _, err := runCLIWithOpts(t, home, opts, "provider", "upgrade", "opencode"); err == nil {
+		t.Fatalf("expected explicit upgrade of non-registry local provider to fail")
 	}
 }
 

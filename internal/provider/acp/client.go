@@ -43,9 +43,11 @@ type Client struct {
 	modes               *SessionModeState
 	models              *SessionModelState
 	configOptions       []SessionConfigOption
+	customAgents        []customAgentDefinition
 	availableCommands   []AvailableCommand
 	modelSwitchRejected bool
 
+	steerMu           sync.Mutex
 	promptMu          sync.Mutex
 	promptArmed       bool
 	promptWriting     bool
@@ -196,6 +198,24 @@ func (c *Client) CanListSessions() bool {
 	return caps.SessionCapabilities != nil && caps.SessionCapabilities.List != nil
 }
 
+func canSteerPrompt(caps AgentCapabilities) bool {
+	if caps.PromptCapabilities != nil && caps.PromptCapabilities.Steer {
+		return true
+	}
+	return caps.SessionCapabilities != nil && caps.SessionCapabilities.Steer != nil
+}
+
+func (c *Client) CanSteerSession() bool {
+	return canSteerPrompt(c.AgentCapabilities())
+}
+
+func (c *Client) SetCustomAgents(agents []customAgentDefinition) {
+	c.mu.Lock()
+	c.customAgents = slices.Clone(agents)
+	c.configOptions = mergeCustomAgentConfigOption(c.configOptions, c.customAgents)
+	c.mu.Unlock()
+}
+
 func (c *Client) ListSessions(ctx context.Context, cwd, cursor string) (*ListSessionsResponse, error) {
 	if !c.CanListSessions() {
 		return nil, errors.New("acp agent does not advertise session/list capability")
@@ -220,7 +240,9 @@ func (c *Client) recordSessionState(sessionID string, modes *SessionModeState, m
 		c.models = models
 	}
 	if overwrite || len(opts) > 0 {
-		c.configOptions = opts
+		c.configOptions = mergeCustomAgentConfigOption(opts, c.customAgents)
+	} else if len(c.customAgents) > 0 {
+		c.configOptions = mergeCustomAgentConfigOption(c.configOptions, c.customAgents)
 	}
 	c.mu.Unlock()
 }
@@ -397,11 +419,18 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID string
 	if err := c.transport.Call(ctx, MethodSessionSetConfigOption, req, &resp); err != nil {
 		return fmt.Errorf("acp session/set_config_option(%s): %w", configID, err)
 	}
+	c.mu.Lock()
 	if len(resp.ConfigOptions) > 0 {
-		c.mu.Lock()
-		c.configOptions = resp.ConfigOptions
-		c.mu.Unlock()
+		c.configOptions = mergeCustomAgentConfigOption(resp.ConfigOptions, c.customAgents)
+	} else if rawVal, err := json.Marshal(value); err == nil {
+		for i := range c.configOptions {
+			if c.configOptions[i].EffectiveID() == configID {
+				c.configOptions[i].CurrentValue = rawVal
+				break
+			}
+		}
 	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -590,6 +619,32 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentB
 }
 
 func (c *Client) SteerPrompt(ctx context.Context, sessionID string, blocks []ContentBlock) error {
+	if !c.CanSteerSession() {
+		return provider.ErrSteerUnsupported
+	}
+	c.steerMu.Lock()
+	defer c.steerMu.Unlock()
+
+	for {
+		c.promptMu.Lock()
+		if c.promptWriting && c.writeDone != nil {
+			wd := c.writeDone
+			c.promptMu.Unlock()
+			select {
+			case <-wd:
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		if !c.promptActive || c.cancelRequested || (c.promptSessionID != "" && sessionID != "" && c.promptSessionID != sessionID) {
+			c.promptMu.Unlock()
+			return provider.ErrSteerDeclined
+		}
+		c.promptMu.Unlock()
+		break
+	}
+
 	var raw json.RawMessage
 	if err := c.transport.Call(ctx, MethodSessionPrompt, PromptRequest{SessionID: sessionID, Prompt: blocks}, &raw); err != nil {
 		return err
@@ -783,7 +838,7 @@ func (c *Client) handleIncomingNotification(method string, params json.RawMessag
 			}
 		case "config_option_update":
 			c.mu.Lock()
-			c.configOptions = update.ConfigOptions
+			c.configOptions = mergeCustomAgentConfigOption(update.ConfigOptions, c.customAgents)
 			c.mu.Unlock()
 		case "available_commands_update":
 			c.mu.Lock()

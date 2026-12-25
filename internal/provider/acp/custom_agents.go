@@ -16,56 +16,59 @@ type customAgentDefinition struct {
 }
 
 func discoverCustomAgents(source customAgentsSource, homeDir, workdir string) []customAgentDefinition {
-	var dir string
+	var dirs []string
 	switch source {
 	case customAgentsKiro:
-		base := strings.TrimSpace(homeDir)
-		if base == "" {
-			var err error
-			base, err = os.UserHomeDir()
-			if err != nil || base == "" {
-				return nil
+		if ws := strings.TrimSpace(workdir); ws != "" {
+			dirs = append(dirs, filepath.Join(ws, ".kiro", "agents"))
+		}
+		home := strings.TrimSpace(homeDir)
+		if home == "" {
+			if resolved, err := os.UserHomeDir(); err == nil {
+				home = strings.TrimSpace(resolved)
 			}
 		}
-		dir = filepath.Join(base, ".kiro", "agents")
+		if home != "" {
+			dirs = append(dirs, filepath.Join(home, ".kiro", "agents"))
+		}
 	case customAgentsCopilot:
-		base := strings.TrimSpace(workdir)
-		if base == "" {
-			var err error
-			base, err = os.Getwd()
-			if err != nil || base == "" {
-				return nil
-			}
+		ws := strings.TrimSpace(workdir)
+		if ws == "" {
+			return nil
 		}
-		dir = filepath.Join(base, ".github", "agents")
+		dirs = append(dirs, filepath.Join(ws, ".github", "agents"))
 	default:
 		return nil
 	}
 
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
+	var agents []customAgentDefinition
+	seen := make(map[string]struct{})
+	for _, dir := range dirs {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			def, ok := parseCustomAgentFile(source, filepath.Join(dir, name), name)
+			if !ok || def.ID == "" {
+				continue
+			}
+			if _, exists := seen[def.ID]; exists {
+				continue
+			}
+			seen[def.ID] = struct{}{}
+			agents = append(agents, def)
+		}
 	}
-
-	agents := make([]customAgentDefinition, 0, len(entries))
-	seen := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, ".") {
-			continue
-		}
-		def, ok := parseCustomAgentFile(source, filepath.Join(dir, name), name)
-		if !ok || def.ID == "" {
-			continue
-		}
-		if _, exists := seen[def.ID]; exists {
-			continue
-		}
-		seen[def.ID] = struct{}{}
-		agents = append(agents, def)
+	if len(agents) == 0 {
+		return nil
 	}
 	slices.SortFunc(agents, func(a, b customAgentDefinition) int {
 		return cmp.Compare(a.ID, b.ID)

@@ -109,6 +109,7 @@ type PromptCapabilities struct {
 	Image           bool           `json:"image,omitempty"`
 	Audio           bool           `json:"audio,omitempty"`
 	EmbeddedContext bool           `json:"embeddedContext,omitempty"`
+	Steer           bool           `json:"steer,omitempty"`
 	Meta            map[string]any `json:"_meta,omitempty"`
 }
 
@@ -127,6 +128,7 @@ type SessionCapabilities struct {
 	Close                 map[string]any `json:"close,omitempty"`
 	Delete                map[string]any `json:"delete,omitempty"`
 	AdditionalDirectories map[string]any `json:"additionalDirectories,omitempty"`
+	Steer                 map[string]any `json:"steer,omitempty"`
 }
 
 type AgentCapabilities struct {
@@ -172,6 +174,7 @@ type v2InitializeResponse struct {
 				Image           json.RawMessage `json:"image,omitempty"`
 				Audio           json.RawMessage `json:"audio,omitempty"`
 				EmbeddedContext json.RawMessage `json:"embeddedContext,omitempty"`
+				Steer           json.RawMessage `json:"steer,omitempty"`
 			} `json:"prompt,omitempty"`
 			MCP *struct {
 				Stdio json.RawMessage `json:"stdio,omitempty"`
@@ -181,6 +184,7 @@ type v2InitializeResponse struct {
 			Fork                  json.RawMessage `json:"fork,omitempty"`
 			Delete                json.RawMessage `json:"delete,omitempty"`
 			AdditionalDirectories json.RawMessage `json:"additionalDirectories,omitempty"`
+			Steer                 json.RawMessage `json:"steer,omitempty"`
 		} `json:"session,omitempty"`
 	} `json:"capabilities,omitempty"`
 	AuthMethods []AuthMethod   `json:"authMethods,omitempty"`
@@ -222,12 +226,16 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 			if jsonPresent(sess.AdditionalDirectories) {
 				sc.AdditionalDirectories = map[string]any{}
 			}
+			if jsonPresent(sess.Steer) {
+				sc.Steer = map[string]any{}
+			}
 			resp.AgentCapabilities.SessionCapabilities = sc
 			if sess.Prompt != nil {
 				resp.AgentCapabilities.PromptCapabilities = &PromptCapabilities{
 					Image:           jsonPresent(sess.Prompt.Image),
 					Audio:           jsonPresent(sess.Prompt.Audio),
 					EmbeddedContext: jsonPresent(sess.Prompt.EmbeddedContext),
+					Steer:           jsonPresent(sess.Prompt.Steer),
 				}
 			}
 			if sess.MCP != nil {

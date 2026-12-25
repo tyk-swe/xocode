@@ -24,6 +24,8 @@ const (
 
 type ClientTerminals struct {
 	RootDir        string
+	BaseEnv        map[string]string
+	CheckAllowed   func(TerminalCreateRequest) *RPCError
 	MaxConcurrent  int
 	MaxOutputBytes int
 	KillGrace      time.Duration
@@ -141,7 +143,47 @@ func (t *ClientTerminals) resolveCwd(rawCwd string) (string, *RPCError) {
 	return resolved, nil
 }
 
+func isBlockedTerminalEnvKey(name string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	if upper == "" || strings.ContainsAny(upper, "=\x00") {
+		return true
+	}
+	if strings.HasPrefix(upper, "LD_") || strings.HasPrefix(upper, "DYLD_") {
+		return true
+	}
+	switch upper {
+	case "PATH", "BASH_ENV", "ENV", "ZDOTDIR", "IFS":
+		return true
+	default:
+		return false
+	}
+}
+
+func (t *ClientTerminals) buildCommandEnv(reqEnv []EnvVariable) []string {
+	var safeOverrides map[string]string
+	for _, kv := range reqEnv {
+		key := strings.TrimSpace(kv.Name)
+		if isBlockedTerminalEnvKey(key) {
+			continue
+		}
+		if safeOverrides == nil {
+			safeOverrides = make(map[string]string, len(reqEnv))
+		}
+		safeOverrides[key] = kv.Value
+	}
+	if len(t.BaseEnv) == 0 && len(safeOverrides) == 0 {
+		return nil
+	}
+	base := provider.MergeEnv(nil, t.BaseEnv)
+	return provider.MergeEnv(base, safeOverrides)
+}
+
 func (t *ClientTerminals) Create(req TerminalCreateRequest) (*TerminalCreateResponse, *RPCError) {
+	if t.CheckAllowed != nil {
+		if rpcErr := t.CheckAllowed(req); rpcErr != nil {
+			return nil, rpcErr
+		}
+	}
 	command := strings.TrimSpace(req.Command)
 	if command == "" {
 		return nil, NewRPCError(ErrCodeInvalidParams, "terminal command must not be empty")
@@ -177,14 +219,8 @@ func (t *ClientTerminals) Create(req TerminalCreateRequest) (*TerminalCreateResp
 	cmd.Dir = cwd
 	cmd.Stdout = buf
 	cmd.Stderr = buf
-	if len(req.Env) > 0 {
-		overrides := make(map[string]string, len(req.Env))
-		for _, kv := range req.Env {
-			if strings.TrimSpace(kv.Name) != "" {
-				overrides[kv.Name] = kv.Value
-			}
-		}
-		cmd.Env = provider.MergeEnv(nil, overrides)
+	if env := t.buildCommandEnv(req.Env); len(env) > 0 {
+		cmd.Env = env
 	}
 
 	mp, err := proc.StartGroup(cmd)

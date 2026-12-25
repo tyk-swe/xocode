@@ -130,11 +130,14 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-func installedRegistryAgents(cfg config.Config) []acpregistry.InstalledAgent {
+func installedRegistryAgents(cfg config.Config, agentsDir string) []acpregistry.InstalledAgent {
 	installed := make([]acpregistry.InstalledAgent, 0, len(cfg.Providers))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[id]
 		if !p.Driver.SpeaksACP() {
+			continue
+		}
+		if !acpregistry.IsManagedInstall(string(id), p.RegistryVersion, p.Command, agentsDir) {
 			continue
 		}
 		installed = append(installed, acpregistry.InstalledAgent{
@@ -171,7 +174,7 @@ func newProviderUpdatesCmd(st *rootState) *cobra.Command {
 			}
 			platform := acpregistry.HostPlatform()
 			agentsDir := filepath.Join(homeDir, config.AgentsDirName)
-			statuses := acpregistry.CheckUpdates(idx, installedRegistryAgents(cfg), platform, agentsDir)
+			statuses := acpregistry.CheckUpdates(idx, installedRegistryAgents(cfg, agentsDir), platform, agentsDir)
 			return writeList(st, cmd, statuses, "No installed ACP registry agents found.",
 				"ID\tNAME\tINSTALLED\tLATEST\tSTATUS\tINSTALLS AS",
 				func(w io.Writer, s acpregistry.UpdateStatus) {
@@ -245,6 +248,9 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 				if !existing.Driver.SpeaksACP() {
 					return fmt.Errorf("provider %q uses the %s driver, which is not an ACP registry agent", targetID, existing.Driver)
 				}
+				if !acpregistry.IsManagedInstall(targetID, existing.RegistryVersion, existing.Command, agentsDir) {
+					return fmt.Errorf("provider %q is not managed by the ACP registry (run `xocode provider install %s` to switch it to the registry package)", targetID, targetID)
+				}
 				agent, ok := idx.Agent(targetID)
 				if !ok {
 					return fmt.Errorf("the ACP registry has no agent %q", targetID)
@@ -260,7 +266,7 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 					Kind:             kind,
 				}}
 			} else {
-				for _, s := range acpregistry.CheckUpdates(idx, installedRegistryAgents(cfg), platform, agentsDir) {
+				for _, s := range acpregistry.CheckUpdates(idx, installedRegistryAgents(cfg, agentsDir), platform, agentsDir) {
 					if s.UpdateAvailable {
 						targets = append(targets, s)
 					}
