@@ -195,17 +195,16 @@ func (s *Store) AuthoredPathsBetween(ctx context.Context, repoDir, fromRef, toRe
 	if err := validateRefArg(toRef); err != nil {
 		return nil, false, err
 	}
+	if fromRef == toRef {
+		return nil, false, nil
+	}
 	timeout := s.commandTimeout()
 	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
 	if err != nil {
 		return nil, false, err
 	}
-	fromHead, err := checkpointHeadOID(ctx, dirs.repoRoot, fromRef, timeout)
-	if err != nil || fromHead == "" {
-		return nil, false, err
-	}
-	toHead, err := checkpointHeadOID(ctx, dirs.repoRoot, toRef, timeout)
-	if err != nil || toHead == "" || fromHead == toHead {
+	fromHead, toHead, err := checkpointHeadOIDs(ctx, dirs.repoRoot, fromRef, toRef, timeout)
+	if err != nil || fromHead == "" || toHead == "" || fromHead == toHead {
 		return nil, false, err
 	}
 	allRes, err := runGitArgs(ctx, dirs.repoRoot, "authored.range", timeout, "rev-list", fromHead+".."+toHead)
@@ -225,10 +224,22 @@ func (s *Store) AuthoredPathsBetween(ctx context.Context, repoDir, fromRef, toRe
 	for _, c := range localCommits {
 		localSet[c] = struct{}{}
 	}
+	if len(localSet) == len(allCommits) {
+		return nil, false, nil
+	}
+	remaining := make(map[string]struct{}, len(allCommits)-len(localSet))
+	for _, c := range allCommits {
+		if _, ok := localSet[c]; !ok {
+			remaining[c] = struct{}{}
+		}
+	}
 	if reflogRes, rErr := runGitArgs(ctx, dirs.repoRoot, "authored.reflog", timeout, "-c", "log.showSignature=false", "reflog", "--format=%H %gs"); rErr == nil {
 		for line := range strings.Lines(string(reflogRes.stdout)) {
 			oid, subject, ok := strings.Cut(strings.TrimSpace(line), " ")
 			if !ok {
+				continue
+			}
+			if _, ok := remaining[oid]; !ok {
 				continue
 			}
 			lower := strings.ToLower(subject)
@@ -238,40 +249,52 @@ func (s *Store) AuthoredPathsBetween(ctx context.Context, repoDir, fromRef, toRe
 				strings.HasPrefix(lower, "rebase (squash)") ||
 				strings.HasPrefix(lower, "rebase (fixup)") ||
 				strings.HasPrefix(lower, "rebase (reword)") {
-				if slices.Contains(allCommits, oid) {
-					localSet[oid] = struct{}{}
+				localSet[oid] = struct{}{}
+				delete(remaining, oid)
+				if len(remaining) == 0 {
+					break
 				}
 			}
 		}
 	}
-	if len(localSet) == len(allCommits) {
+	if len(remaining) == 0 {
 		return nil, false, nil
 	}
 	authored := make(map[string]struct{})
-	addDiffPaths := func(args ...string) error {
-		res, err := runGitArgs(ctx, dirs.repoRoot, "authored.paths", timeout, append([]string{"-c", "diff.relative=false", "-c", "log.showSignature=false"}, args...)...)
+	addDiffPaths := func(stdin []byte, args ...string) error {
+		res, err := runGit(ctx, gitExecOptions{
+			op:      "authored.paths",
+			dir:     dirs.repoRoot,
+			args:    append([]string{"-c", "diff.relative=false", "-c", "log.showSignature=false"}, args...),
+			stdin:   stdin,
+			timeout: timeout,
+		})
 		if err != nil {
 			return err
 		}
-		for _, p := range bytes.Split(res.stdout, []byte{0}) {
+		for p := range bytes.SplitSeq(res.stdout, []byte{0}) {
 			if len(p) > 0 {
 				authored[string(p)] = struct{}{}
 			}
 		}
 		return nil
 	}
+	var localStdin bytes.Buffer
 	for _, commit := range allCommits {
-		if _, ok := localSet[commit]; !ok {
-			continue
+		if _, ok := localSet[commit]; ok {
+			localStdin.WriteString(commit)
+			localStdin.WriteByte('\n')
 		}
-		if err := addDiffPaths("diff-tree", "--no-commit-id", "--name-only", "-r", "-z", commit); err != nil {
+	}
+	if localStdin.Len() > 0 {
+		if err := addDiffPaths(localStdin.Bytes(), "diff-tree", "--stdin", "--no-commit-id", "--name-only", "-r", "-z"); err != nil {
 			return nil, false, err
 		}
 	}
-	if err := addDiffPaths("diff", "--name-only", "-z", toHead+"^{tree}", toRef+"^{tree}"); err != nil {
+	if err := addDiffPaths(nil, "diff", "--name-only", "-z", toHead+"^{tree}", toRef+"^{tree}"); err != nil {
 		return nil, false, err
 	}
-	if err := addDiffPaths("diff", "--name-only", "-z", fromHead+"^{tree}", fromRef+"^{tree}"); err != nil {
+	if err := addDiffPaths(nil, "diff", "--name-only", "-z", fromHead+"^{tree}", fromRef+"^{tree}"); err != nil {
 		return nil, false, err
 	}
 	out := make([]string, 0, len(authored))
@@ -282,17 +305,52 @@ func (s *Store) AuthoredPathsBetween(ctx context.Context, repoDir, fromRef, toRe
 	return out, true, nil
 }
 
-func checkpointHeadOID(ctx context.Context, repoRoot, ref string, timeout time.Duration) (string, error) {
-	res, err := runGitArgs(ctx, repoRoot, "authored.head", timeout, "-c", "log.showSignature=false", "log", "--no-walk", "--format=%B", ref+"^{commit}")
+func checkpointHeadOIDs(ctx context.Context, repoRoot, fromRef, toRef string, timeout time.Duration) (string, string, error) {
+	res, err := runGit(ctx, gitExecOptions{
+		op:      "authored.head",
+		dir:     repoRoot,
+		args:    []string{"cat-file", "--batch"},
+		stdin:   []byte(fromRef + "^{commit}\n" + toRef + "^{commit}\n"),
+		timeout: timeout,
+	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	for field := range strings.FieldsSeq(string(res.stdout)) {
-		if oid, ok := strings.CutPrefix(field, "head="); ok && oid != "" {
-			return oid, nil
+	data := res.stdout
+	refs := [2]string{fromRef, toRef}
+	var heads [2]string
+	for i, ref := range refs {
+		header, rest, ok := bytes.Cut(data, []byte{'\n'})
+		if !ok {
+			return "", "", fmt.Errorf("%w: %s", ErrCheckpointNotFound, ref)
+		}
+		fields := strings.Fields(string(header))
+		if len(fields) != 3 || fields[1] != "commit" {
+			return "", "", fmt.Errorf("%w: %s", ErrCheckpointNotFound, ref)
+		}
+		size, err := strconv.Atoi(fields[2])
+		if err != nil || size < 0 || len(rest) < size {
+			return "", "", fmt.Errorf("checkpoint: malformed cat-file output for %s", ref)
+		}
+		obj := rest[:size]
+		data = rest[size:]
+		if len(data) > 0 && data[0] == '\n' {
+			data = data[1:]
+		}
+		if _, body, hasBody := bytes.Cut(obj, []byte("\n\n")); hasBody {
+			heads[i] = parseCheckpointHeadOID(string(body))
 		}
 	}
-	return "", nil
+	return heads[0], heads[1], nil
+}
+
+func parseCheckpointHeadOID(body string) string {
+	for field := range strings.FieldsSeq(body) {
+		if oid, ok := strings.CutPrefix(field, "head="); ok && oid != "" {
+			return oid
+		}
+	}
+	return ""
 }
 
 func nonEmptyLines(s string) []string {
