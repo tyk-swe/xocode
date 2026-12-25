@@ -513,3 +513,92 @@ func TestSetPaletteUpdatesStylesAndPreservesDraft(t *testing.T) {
 		t.Fatal("expected SetPalette to update rendered composer styles")
 	}
 }
+
+func TestVimModeMotionsEditsAndTransitions(t *testing.T) {
+	t.Parallel()
+
+	m := newModel().SetVimMode(true)
+	if !m.VimEnabled() || m.VimBadge() != "INSERT" {
+		t.Fatalf("expected enabled Vim mode starting in INSERT, got enabled=%v badge=%q", m.VimEnabled(), m.VimBadge())
+	}
+
+	m = typeText(m, "one two three")
+	var handled bool
+	m, handled = m.HandleEscape()
+	if !handled || m.VimBadge() != "NORMAL" {
+		t.Fatalf("first escape in Insert should enter Normal, got handled=%v badge=%q", handled, m.VimBadge())
+	}
+
+	m, handled = m.HandleEscape()
+	if handled {
+		t.Fatal("escape in Normal mode with no pending operator must fall through")
+	}
+
+	m = typeText(m, "0x")
+	if m.Value() != "ne two three" {
+		t.Fatalf("after 0x got %q, want %q", m.Value(), "ne two three")
+	}
+	m = typeText(m, "u")
+	if m.Value() != "one two three" {
+		t.Fatalf("after u got %q, want %q", m.Value(), "one two three")
+	}
+
+	m = typeText(m, "0wdw")
+	if m.Value() != "one three" {
+		t.Fatalf("after 0wdw got %q, want %q", m.Value(), "one three")
+	}
+	m = typeText(m, "0ea!")
+	if m.VimBadge() != "INSERT" || m.Value() != "one! three" {
+		t.Fatalf("after 0ea! got badge=%q value=%q, want INSERT / %q", m.VimBadge(), m.Value(), "one! three")
+	}
+
+	m, _ = m.HandleEscape()
+	m = typeText(m, "$hiX")
+	if m.Value() != "one! thrXee" {
+		t.Fatalf("after $hiX got %q, want %q", m.Value(), "one! thrXee")
+	}
+	m, _ = m.HandleEscape()
+	m = typeText(m, "u")
+	if m.Value() != "one! three" {
+		t.Fatalf("undo after insert session got %q, want %q", m.Value(), "one! three")
+	}
+
+	m = typeText(m, "osecond")
+	m, _ = m.HandleEscape()
+	m = typeText(m, "ggOzero")
+	m, _ = m.HandleEscape()
+	if m.Value() != "zero\none! three\nsecond" {
+		t.Fatalf("after o and ggO got %q", m.Value())
+	}
+	m = typeText(m, "Gdd")
+	if m.Value() != "zero\none! three" {
+		t.Fatalf("after Gdd got %q, want %q", m.Value(), "zero\none! three")
+	}
+	m = typeText(m, "ggjyykp")
+	if m.Value() != "zero\none! three\none! three" {
+		t.Fatalf("after ggjyykp got %q", m.Value())
+	}
+
+	m = typeText(m, "ggI> ")
+	m, _ = m.HandleEscape()
+	m = typeText(m, "A <")
+	m, _ = m.HandleEscape()
+	if !strings.HasPrefix(m.Value(), "> zero <\n") {
+		t.Fatalf("after I and A got %q", m.Value())
+	}
+	m = typeText(m, "ggwcwFIRST")
+	m, _ = m.HandleEscape()
+	if !strings.HasPrefix(m.Value(), "> FIRST <\n") {
+		t.Fatalf("after ggwcwFIRST got %q", m.Value())
+	}
+
+	rendered := ansi.Strip(strings.Join(m.Box(80, false, composer.Meta{
+		VimMode: m.VimBadge(),
+		Mode:    "Build",
+		Accent:  ui.Dark().Build,
+		Model:   "claude-opus-5-5",
+	}).Lines, "\n"))
+	if !strings.Contains(rendered, "NORMAL") {
+		t.Fatalf("expected NORMAL badge in rendered box:\n%s", rendered)
+	}
+}

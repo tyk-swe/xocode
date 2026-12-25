@@ -78,6 +78,7 @@ type fakeBackend struct {
 	favorites           []domain.ModelRef
 	favoriteChanges     []favoriteChange
 	defaultTheme        string
+	tuiConfig           config.TUIConfig
 	savedThemes         []string
 	failSaveTheme       error
 	forkInputs          []ForkThreadInput
@@ -1147,6 +1148,7 @@ func (f *fakeBackend) DefaultConfig() config.Config {
 	if f.defaultTheme != "" {
 		cfg.Defaults.Theme = f.defaultTheme
 	}
+	cfg.TUI = f.tuiConfig
 	return cfg
 }
 
@@ -7028,4 +7030,111 @@ func TestHomeHidesHelpHintWhileTyping(t *testing.T) {
 	assertScreen(t, m, []string{"? help"}, nil)
 	m = typeText(t, m, "drafting a prompt")
 	assertScreen(t, m, []string{"ctrl+x l threads"}, []string{"? help"})
+}
+
+func TestCustomKeybindsLeaderOverrideDisableAndHints(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{
+		Keybinds: config.TUIKeybindsConfig{
+			Leader: "ctrl+a",
+			Actions: map[string]config.KeybindOverride{
+				"commands.open": {Keys: []string{"ctrl+k"}},
+				"help.open":     {Disabled: true},
+			},
+		},
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	assertScreen(t, m, []string{"ctrl+k commands"}, []string{"ctrl+p commands"})
+
+	m = sendKey(t, m, press('x', tea.ModCtrl))
+	if m.chord == chordLeader {
+		t.Fatal("old default leader ctrl+x must not arm leader when overridden to ctrl+a")
+	}
+
+	m = sendKey(t, m, press('a', tea.ModCtrl))
+	if m.chord != chordLeader {
+		t.Fatal("configured leader ctrl+a must arm chordLeader")
+	}
+	assertScreen(t, m, []string{"ctrl+a", "l threads"}, []string{"ctrl+x"})
+
+	m = sendKey(t, m, press('n'))
+	assertScreen(t, m, []string{"ctrl+a l", "/help help"}, []string{"ctrl+x l"})
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	if len(m.dialogs) != 0 {
+		t.Fatal("old ctrl+p binding must not open commands palette after override")
+	}
+
+	m = sendKey(t, m, press('k', tea.ModCtrl))
+	assertScreen(t, m, []string{"Commands", "ctrl+a l"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('?'))
+	if len(m.dialogs) != 0 {
+		t.Fatal("disabled help.open shortcut ? must not open help dialog")
+	}
+
+	m = typeText(t, m, "/help")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Press ctrl+k to search every command", "ctrl+a l"}, []string{"Press ctrl+p"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+}
+
+func TestVimModeConfigTogglePopupPriorityAndEscapeFallthrough(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{VimMode: true}
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID:       "run_vim_active",
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusRunning,
+	})
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	if !m.composer.VimEnabled() || m.composer.VimBadge() != "INSERT" {
+		t.Fatalf("expected startup Vim INSERT mode, got enabled=%v badge=%q", m.composer.VimEnabled(), m.composer.VimBadge())
+	}
+	assertScreen(t, m, []string{"INSERT"}, nil)
+
+	m = typeText(t, m, "/hel")
+	if !m.composer.Completing() {
+		t.Fatal("expected completion popup for /hel")
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.composer.Completing() {
+		t.Fatal("esc must dismiss completion popup first")
+	}
+	if m.composer.VimBadge() != "INSERT" {
+		t.Fatalf("dismissing completion popup must keep INSERT mode, got %q", m.composer.VimBadge())
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.composer.VimBadge() != "NORMAL" {
+		t.Fatalf("esc in Insert mode must switch to NORMAL, got %q", m.composer.VimBadge())
+	}
+	assertScreen(t, m, []string{"NORMAL"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.chord != chordInterrupt {
+		t.Fatal("esc in Normal mode must fall through to handleComposerEscape and arm chordInterrupt")
+	}
+
+	m = typeText(t, m, "ddi/vim")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.composer.VimEnabled() {
+		t.Fatal("/vim must toggle Vim mode off")
+	}
+	assertScreen(t, m, []string{"Vim mode disabled"}, []string{"INSERT", "NORMAL"})
+
+	m = typeText(t, m, "/vim")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !m.composer.VimEnabled() || m.composer.VimBadge() != "INSERT" {
+		t.Fatalf("/vim must toggle Vim mode back on in INSERT, got enabled=%v badge=%q", m.composer.VimEnabled(), m.composer.VimBadge())
+	}
+	assertScreen(t, m, []string{"Vim mode enabled", "INSERT"}, nil)
 }

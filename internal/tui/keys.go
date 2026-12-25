@@ -35,6 +35,13 @@ func (m Model) arm(pending chord, timeout time.Duration) (Model, tea.Cmd) {
 	return m, m.after(timeout, chordExpiredMsg{id: m.chordID})
 }
 
+func (m Model) keys() *keymap.Registry {
+	if m.keymap != nil {
+		return m.keymap
+	}
+	return keymap.Default()
+}
+
 func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
 	switch {
@@ -44,7 +51,7 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.chord == chordLeader:
 		return m.handleLeaderKey(key)
-	case key == keymap.LeaderKey:
+	case key == m.keys().LeaderKey():
 		return m.arm(chordLeader, leaderTimeout)
 	case m.diff != nil:
 		return m.handleDiffKey(msg)
@@ -120,7 +127,7 @@ func (m Model) hasBusyThreads() bool {
 
 func (m Model) handleLeaderKey(key string) (Model, tea.Cmd) {
 	m.chord = chordNone
-	command, ok := keymap.ForLeader(key)
+	command, ok := m.keys().ForLeader(key)
 	if !ok || !m.enabled(command.ID) {
 		return m, nil
 	}
@@ -153,8 +160,8 @@ func (m Model) canOpenHelpWithQuestionMark() bool {
 }
 
 func (m Model) leaderLegend(width int) []string {
-	lines := []string{" " + ui.Fg(m.palette.Text).Bold(true).Render(keymap.LeaderKey)}
-	for _, command := range keymap.Commands() {
+	lines := []string{" " + ui.Fg(m.palette.Text).Bold(true).Render(m.keys().LeaderKey())}
+	for _, command := range m.keys().Commands() {
 		if command.Leader == "" || !m.enabled(command.ID) {
 			continue
 		}

@@ -56,7 +56,21 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 
 ## Keybindings
 
-`Ctrl+X` is the leader key. Press it, let go, then press the second key within two seconds. Dialogs, prompts, and most labels also respond to the mouse.
+`Ctrl+X` is the default leader key. Press it, let go, then press the second key within two seconds. Dialogs, prompts, and most labels also respond to the mouse.
+
+You can remap the leader key, override or disable any action binding, or enable Vim modal editing in `~/.xocode/config.toml`:
+
+```toml
+[tui]
+vim_mode = true
+
+[tui.keybinds]
+leader = "ctrl+a"
+"commands.open" = "ctrl+k"
+"help.open" = "none"
+```
+
+Set an action to `"none"` or `[]` to disable its keyboard shortcut while keeping its slash command and command palette entry available. Run `/vim` (or `/vim on` / `/vim off`) to toggle Vim mode in the active session. In Vim mode, the composer starts in `INSERT` mode, switches to `NORMAL` mode on `Esc` (supporting `h`, `j`, `k`, `l`, `w`, `b`, `e`, `0`, `$`, `gg`, `G`, `x`, `dd`, `dw`, `yy`, `p`, `u`, `i`, `a`, `I`, `A`, `o`, `O`, and `c`), and lets a second `Esc` in `NORMAL` mode cancel queued edits or interrupt an active run.
 
 | Keybinding | Action |
 | --- | --- |

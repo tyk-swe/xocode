@@ -30,6 +30,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -81,6 +82,7 @@ type Model struct {
 	revisions       *atomic.Uint64
 	canvas          *lipgloss.Canvas
 	defaultConfig   config.Config
+	keymap          *keymap.Registry
 	initialProject  domain.ProjectID
 	focused         bool
 	getenv          func(string) string
@@ -179,6 +181,10 @@ func NewModel(backend Backend, opts ...Option) Model {
 	if backend != nil {
 		defCfg = backend.DefaultConfig()
 	}
+	km, err := keymap.New(defCfg.TUI.KeybindOverrides())
+	if err != nil {
+		km = keymap.Default()
+	}
 	themeMode := defCfg.Defaults.EffectiveTheme()
 	palette := paletteForTheme(themeMode, nil)
 	homeDir, _ := os.UserHomeDir()
@@ -196,6 +202,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		revisions:         new(atomic.Uint64),
 		canvas:            lipgloss.NewCanvas(120, 36),
 		defaultConfig:     defCfg,
+		keymap:            km,
 		initialProject:    cfg.initialProject,
 		focused:           true,
 		getenv:            cfg.getenv,
@@ -206,7 +213,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		height:            36,
 		discoveringModels: backend != nil,
 		timeline:          transcript.New(palette),
-		composer:          composer.New(palette),
+		composer:          composer.New(palette).SetVimMode(defCfg.TUI.VimMode),
 		after:             afterDelay,
 		now:               time.Now,
 		execProcess:       tea.ExecProcess,
@@ -1181,6 +1188,9 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		m.composer = m.composer.Record(draft)
 		return m.dispatchUserMessage(draft, "")
 	case "esc":
+		if next, handled := m.composer.HandleEscape(); handled {
+			return m.withComposer(next), nil
+		}
 		return m.handleComposerEscape()
 	}
 

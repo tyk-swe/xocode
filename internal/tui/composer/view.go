@@ -32,6 +32,7 @@ const (
 )
 
 type Meta struct {
+	VimMode    string
 	Mode       string
 	Accent     color.Color
 	Model      string
@@ -108,8 +109,17 @@ func (m Model) details(width int, meta Meta) (string, []span) {
 		permission = warning
 	}
 	build := func(model, provider string) []detail {
+		vimStyle := lipgloss.NewStyle().Foreground(meta.Accent).Bold(true)
+		if meta.VimMode == "NORMAL" {
+			vimStyle = warning.Bold(true)
+		}
+		modeSep := ""
+		if meta.VimMode != "" {
+			modeSep = " · "
+		}
 		parts := []detail{
-			{text: meta.Mode, style: lipgloss.NewStyle().Foreground(meta.Accent), target: TargetMode},
+			{text: meta.VimMode, style: vimStyle},
+			{text: meta.Mode, style: lipgloss.NewStyle().Foreground(meta.Accent), target: TargetMode, separator: modeSep},
 			{text: model, style: text, target: TargetModel, separator: " · "},
 			{text: provider, style: muted, target: TargetModel, separator: " "},
 			{text: meta.Effort, style: warning.Bold(true), target: TargetEffort, separator: " · "},
@@ -118,7 +128,7 @@ func (m Model) details(width int, meta Meta) (string, []span) {
 			{text: meta.Notice, style: warning, separator: " · "},
 		}
 		if meta.Fast {
-			parts[4].text = "Fast"
+			parts[5].text = "Fast"
 		}
 		return parts
 	}

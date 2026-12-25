@@ -75,9 +75,9 @@ func (m Model) enabled(id keymap.ID) bool {
 }
 
 func (m Model) binding(scope keymap.Scope, key string) (keymap.ID, bool) {
-	command, ok := keymap.ForKey(scope, key)
+	command, ok := m.keys().ForKey(scope, key)
 	editsEditor := (key == "home" || key == "end" || key == "ctrl+u" || key == "ctrl+d") && m.composer.Value() != ""
-	if !ok || !m.enabled(command.ID) || editsEditor || key == "?" && !m.canOpenHelpWithQuestionMark() {
+	if !ok || !m.enabled(command.ID) || editsEditor || (command.ID == keymap.HelpOpen && key == "?" && !m.canOpenHelpWithQuestionMark()) {
 		return "", false
 	}
 	return command.ID, true
@@ -87,7 +87,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if sc.Name == "" {
 		return m.run(keymap.HelpOpen, sc)
 	}
-	command, ok := keymap.ForSlash(sc.Name)
+	command, ok := m.keys().ForSlash(sc.Name)
 	if !ok {
 		if sc.Name == "clear" && sc.Raw == "" && m.activeThreadID != "" {
 			m.freshContext = true
@@ -115,7 +115,7 @@ func (m Model) availableCommands() []keymap.Command {
 			})
 		})
 	}
-	for _, command := range keymap.Commands() {
+	for _, command := range m.keys().Commands() {
 		if command.Hidden || !m.enabled(command.ID) {
 			continue
 		}
@@ -163,7 +163,7 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 		items = append(items, dialog.Item[intent]{
 			Category:  cmd.Category,
 			Title:     cmd.Title,
-			Hint:      cmp.Or(cmd.Shortcut(), cmd.Usage()),
+			Hint:      cmp.Or(m.keys().ShortcutFor(cmd), cmd.Usage()),
 			Suggested: cmd.Suggested,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				if cmd.ID != "" {
@@ -188,7 +188,11 @@ func (m Model) helpBody(width int) []string {
 		left = fmt.Sprintf("%-*s ", helpKeyColumn, left)
 		return keys.Render(ui.Truncate(left, width)) + description.Render(ui.Truncate(right, width-lipgloss.Width(left)))
 	}
-	lines := []string{description.Render(ui.Truncate("Press ctrl+p to search every command", width))}
+	header := "Use /help or command shortcuts below"
+	if cmdKey := m.keys().Shortcut(keymap.CommandsOpen); cmdKey != "" {
+		header = fmt.Sprintf("Press %s to search every command", cmdKey)
+	}
+	lines := []string{description.Render(ui.Truncate(header, width))}
 	commands := m.availableCommands()
 	categories := []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp, categoryProvider}
 	for _, category := range categories {
@@ -197,9 +201,9 @@ func (m Model) helpBody(width int) []string {
 			if command.Category != category {
 				continue
 			}
-			bindings := command.Keys[:min(len(command.Keys), 2)]
-			if command.Leader != "" {
-				bindings = []string{keymap.LeaderKey + " " + command.Leader}
+			bindings := m.keys().BindingsFor(command)
+			if len(bindings) > 2 {
+				bindings = bindings[:2]
 			}
 			left, right := strings.Join(bindings, ", "), command.Title
 			switch {
@@ -217,7 +221,7 @@ func (m Model) helpBody(width int) []string {
 			lines = append(lines, rows...)
 		}
 	}
-	for _, section := range paneHelp {
+	for _, section := range m.paneHelpSections() {
 		lines = append(lines, "", heading.Render(section.title))
 		for _, binding := range section.rows {
 			lines = append(lines, row(binding[0], binding[1]))
@@ -226,34 +230,52 @@ func (m Model) helpBody(width int) []string {
 	return lines
 }
 
-var paneHelp = []struct {
+func (m Model) paneHelpSections() []struct {
 	title string
 	rows  [][2]string
-}{
-	{title: "Composer and files", rows: [][2]string{
-		{"@", "Reference a file, thread, project or model"},
-		{"#, $, :", "PR, skill reference or editable skill instructions"},
-		{"ctrl+s in editor", "Save a multiline comment, quote or prompt"},
-		{"ctrl+f in threads", "Browse matching messages"},
-		{"alt+m in threads", "Open thread actions (rename, pin, settle, archive, delete)"},
-		{"alt+t in workflows", "Store, hooks, signals and filters"},
-		{"/attach <path>, paste", "Attach an image or file path to the prompt"},
-		{"/project add [path]", "Register a local directory as a project"},
-		{"ctrl+x t, /shell", "Suspend TUI and open $SHELL in the active workspace"},
-		{"/edit [path]", "Open a file picker or file in $VISUAL / $EDITOR"},
-		{"ctrl+x v, alt+e, /editor", "Edit the composer prompt in $VISUAL / $EDITOR"},
-		{"/exec <command>", "Run a workspace command and show bounded output"},
-	}},
-	{title: "Transcript and context", rows: [][2]string{
-		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
-		{"ctrl+u/d, ctrl+↑↓", "Scroll transcript half a page or line by line"},
-		{"←→, 1-4, enter", "Choose an answer or approval option and confirm it"},
-		{"n, p and ], [ in diff", "Move between files and hunks"},
-		{"v, j/k, c in diff", "Select lines and add feedback"},
-		{"e, P in diff", "Edit comments or publish a public PR review"},
-		{"o in diff", "Open the selected diff file at the cursor line in $EDITOR"},
-		{"d, r in diff", "Choose the source, roll back a turn"},
-	}},
+} {
+	shellHint := "/shell"
+	if cmd, ok := m.keys().ByID(keymap.ShellOpen); ok {
+		if b := m.keys().BindingsFor(cmd); len(b) > 0 {
+			shellHint = strings.Join(b, ", ") + ", /shell"
+		}
+	}
+	editorHint := "/editor"
+	if cmd, ok := m.keys().ByID(keymap.ComposerEditor); ok {
+		if b := m.keys().BindingsFor(cmd); len(b) > 0 {
+			editorHint = strings.Join(b, ", ") + ", /editor"
+		}
+	}
+	return []struct {
+		title string
+		rows  [][2]string
+	}{
+		{title: "Composer and files", rows: [][2]string{
+			{"@", "Reference a file, thread, project or model"},
+			{"#, $, :", "PR, skill reference or editable skill instructions"},
+			{"ctrl+s in editor", "Save a multiline comment, quote or prompt"},
+			{"ctrl+f in threads", "Browse matching messages"},
+			{"alt+m in threads", "Open thread actions (rename, pin, settle, archive, delete)"},
+			{"alt+t in workflows", "Store, hooks, signals and filters"},
+			{"/attach <path>, paste", "Attach an image or file path to the prompt"},
+			{"/project add [path]", "Register a local directory as a project"},
+			{shellHint, "Suspend TUI and open $SHELL in the active workspace"},
+			{"/edit [path]", "Open a file picker or file in $VISUAL / $EDITOR"},
+			{editorHint, "Edit the composer prompt in $VISUAL / $EDITOR"},
+			{"/vim", "Toggle Vim modal editing in the composer"},
+			{"/exec <command>", "Run a workspace command and show bounded output"},
+		}},
+		{title: "Transcript and context", rows: [][2]string{
+			{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
+			{"ctrl+u/d, ctrl+↑↓", "Scroll transcript half a page or line by line"},
+			{"←→, 1-4, enter", "Choose an answer or approval option and confirm it"},
+			{"n, p and ], [ in diff", "Move between files and hunks"},
+			{"v, j/k, c in diff", "Select lines and add feedback"},
+			{"e, P in diff", "Edit comments or publish a public PR review"},
+			{"o in diff", "Open the selected diff file at the cursor line in $EDITOR"},
+			{"d, r in diff", "Choose the source, roll back a turn"},
+		}},
+	}
 }
 
 func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
@@ -492,6 +514,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			m = m.withComposer(m.composer.Restore(sc.draft.WithEditedText(sc.Raw)))
 		}
 		return m.openComposerEditor()
+	case keymap.VimToggle:
+		return m.toggleVimMode(sc.Args)
 	case keymap.ExecCommand:
 		return m.runExecCommand(sc.Raw)
 	case keymap.RunStop:
@@ -572,6 +596,28 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.dispatchUserMessage(draft, mode)
 	}
 	return m, nil
+}
+
+func (m Model) toggleVimMode(args []string) (Model, tea.Cmd) {
+	enabled := !m.composer.VimEnabled()
+	if len(args) > 1 {
+		return m, m.setToast(toastError, "Usage: /vim [on|off]")
+	}
+	if len(args) == 1 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "on", "true", "1", "enable":
+			enabled = true
+		case "off", "false", "0", "disable":
+			enabled = false
+		default:
+			return m, m.setToast(toastError, fmt.Sprintf("Unknown vim setting %q (use on or off)", args[0]))
+		}
+	}
+	m = m.withComposer(m.composer.SetVimMode(enabled))
+	if enabled {
+		return m, m.setToast(toastSuccess, "Vim mode enabled")
+	}
+	return m, m.setToast(toastInfo, "Vim mode disabled")
 }
 
 func (m Model) setEffort(args []string) (Model, tea.Cmd) {

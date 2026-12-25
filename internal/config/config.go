@@ -21,6 +21,7 @@ import (
 	"github.com/BurntSushi/toml"
 	"github.com/gofrs/flock"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
@@ -419,6 +420,162 @@ func (n NotificationsConfig) EffectiveOnPrompt() bool {
 	return n.OnPrompt == nil || *n.OnPrompt
 }
 
+type KeybindOverride struct {
+	Disabled bool     `json:"disabled,omitempty"`
+	Keys     []string `json:"keys,omitempty"`
+}
+
+type TUIKeybindsConfig struct {
+	Leader  string                     `json:"leader,omitempty"`
+	Actions map[string]KeybindOverride `json:"actions,omitempty"`
+}
+
+func (k TUIKeybindsConfig) IsZero() bool {
+	return strings.TrimSpace(k.Leader) == "" && len(k.Actions) == 0
+}
+
+func (k *TUIKeybindsConfig) UnmarshalTOML(v any) error {
+	table, ok := v.(map[string]any)
+	if !ok {
+		return fmt.Errorf("tui.keybinds must be a table")
+	}
+	*k = TUIKeybindsConfig{}
+	return decodeKeybindTable("", table, k)
+}
+
+func decodeKeybindTable(prefix string, table map[string]any, out *TUIKeybindsConfig) error {
+	keys := make([]string, 0, len(table))
+	for k := range table {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	for _, key := range keys {
+		raw := table[key]
+		fullKey := key
+		if prefix != "" {
+			fullKey = prefix + "." + key
+		}
+		if fullKey == "leader" {
+			leader, ok := raw.(string)
+			if !ok {
+				return fmt.Errorf("tui.keybinds.leader must be a string")
+			}
+			out.Leader = strings.TrimSpace(leader)
+			continue
+		}
+		if sub, ok := raw.(map[string]any); ok {
+			if err := decodeKeybindTable(fullKey, sub, out); err != nil {
+				return err
+			}
+			continue
+		}
+		override, err := parseKeybindOverride(fullKey, raw)
+		if err != nil {
+			return err
+		}
+		if out.Actions == nil {
+			out.Actions = make(map[string]KeybindOverride)
+		}
+		out.Actions[fullKey] = override
+	}
+	return nil
+}
+
+func parseKeybindOverride(action string, raw any) (KeybindOverride, error) {
+	switch val := raw.(type) {
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if strings.EqualFold(trimmed, "none") {
+			return KeybindOverride{Disabled: true}, nil
+		}
+		return KeybindOverride{Keys: []string{trimmed}}, nil
+	case []any:
+		if len(val) == 0 {
+			return KeybindOverride{Disabled: true}, nil
+		}
+		keys := make([]string, len(val))
+		for i, item := range val {
+			s, ok := item.(string)
+			if !ok {
+				return KeybindOverride{}, fmt.Errorf("tui.keybinds.%s[%d] must be a string", action, i)
+			}
+			keys[i] = strings.TrimSpace(s)
+		}
+		if len(keys) == 1 && strings.EqualFold(keys[0], "none") {
+			return KeybindOverride{Disabled: true}, nil
+		}
+		return KeybindOverride{Keys: keys}, nil
+	default:
+		return KeybindOverride{}, fmt.Errorf("tui.keybinds.%s must be a string or list of strings", action)
+	}
+}
+
+func (k TUIKeybindsConfig) MarshalTOML() ([]byte, error) {
+	var entries []string
+	if leader := strings.TrimSpace(k.Leader); leader != "" {
+		entries = append(entries, "leader = "+strconv.Quote(leader))
+	}
+	if len(k.Actions) > 0 {
+		ids := make([]string, 0, len(k.Actions))
+		for id := range k.Actions {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		for _, id := range ids {
+			ov := k.Actions[id]
+			var encoded string
+			switch {
+			case ov.Disabled || len(ov.Keys) == 0:
+				encoded = strconv.Quote("none")
+			case len(ov.Keys) == 1:
+				encoded = strconv.Quote(ov.Keys[0])
+			default:
+				quoted := make([]string, len(ov.Keys))
+				for i, key := range ov.Keys {
+					quoted[i] = strconv.Quote(key)
+				}
+				encoded = "[" + strings.Join(quoted, ", ") + "]"
+			}
+			entries = append(entries, strconv.Quote(id)+" = "+encoded)
+		}
+	}
+	if len(entries) == 0 {
+		return []byte("{}"), nil
+	}
+	return []byte("{ " + strings.Join(entries, ", ") + " }"), nil
+}
+
+type TUIConfig struct {
+	VimMode  bool              `toml:"vim_mode,omitempty" json:"vimMode,omitempty"`
+	Keybinds TUIKeybindsConfig `toml:"keybinds,omitempty" json:"keybinds,omitempty"`
+}
+
+func (t TUIConfig) IsZero() bool {
+	return !t.VimMode && t.Keybinds.IsZero()
+}
+
+func (t TUIConfig) KeybindOverrides() keymap.Overrides {
+	out := keymap.Overrides{
+		Leader: strings.TrimSpace(t.Keybinds.Leader),
+	}
+	if len(t.Keybinds.Actions) > 0 {
+		out.Actions = make(map[keymap.ID]keymap.BindingOverride, len(t.Keybinds.Actions))
+		for id, ov := range t.Keybinds.Actions {
+			out.Actions[keymap.ID(id)] = keymap.BindingOverride{
+				Disabled: ov.Disabled,
+				Keys:     slices.Clone(ov.Keys),
+			}
+		}
+	}
+	return out
+}
+
+func validateTUI(t TUIConfig) error {
+	_, err := keymap.New(t.KeybindOverrides())
+	return err
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -435,6 +592,7 @@ type Config struct {
 	Peers                       map[string]PeerEnvironment                           `toml:"peers,omitempty" json:"peers,omitempty"`
 	Notifications               NotificationsConfig                                  `toml:"notifications" json:"notifications"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
+	TUI                         TUIConfig                                            `toml:"tui,omitempty" json:"tui,omitempty"`
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
@@ -660,6 +818,10 @@ func LoadFromDir(homeDir string) (Config, error) {
 	}
 	if len(parsed.DisabledSkills) > 0 {
 		cfg.DisabledSkills = slices.Clone(parsed.DisabledSkills)
+	}
+	cfg.TUI = cloneTUI(parsed.TUI)
+	if err := validateTUI(cfg.TUI); err != nil {
+		return Config{}, err
 	}
 	cfg.Defaults.Provider = cmp.Or(parsed.Defaults.Provider, cfg.Defaults.Provider)
 	explicitDefaultModel := strings.TrimSpace(parsed.Defaults.Model)
@@ -924,6 +1086,9 @@ func Validate(cfg Config) error {
 	if err := validateNotifications(cfg.Notifications); err != nil {
 		return err
 	}
+	if err := validateTUI(cfg.TUI); err != nil {
+		return err
+	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
 		return fmt.Errorf("invalid defaults.effort: %w", err)
 	}
@@ -1167,8 +1332,28 @@ func clonePtr[T any](src *T) *T {
 	return &v
 }
 
+func cloneTUI(src TUIConfig) TUIConfig {
+	out := TUIConfig{
+		VimMode: src.VimMode,
+		Keybinds: TUIKeybindsConfig{
+			Leader: strings.TrimSpace(src.Keybinds.Leader),
+		},
+	}
+	if len(src.Keybinds.Actions) > 0 {
+		out.Keybinds.Actions = make(map[string]KeybindOverride, len(src.Keybinds.Actions))
+		for id, ov := range src.Keybinds.Actions {
+			out.Keybinds.Actions[id] = KeybindOverride{
+				Disabled: ov.Disabled,
+				Keys:     slices.Clone(ov.Keys),
+			}
+		}
+	}
+	return out
+}
+
 func (c Config) Clone() Config {
 	out := c
+	out.TUI = cloneTUI(c.TUI)
 	out.Defaults.AutoCheckpoint = clonePtr(c.Defaults.AutoCheckpoint)
 	out.Defaults.UsageLimitRetry = clonePtr(c.Defaults.UsageLimitRetry)
 	out.Settlement.AfterDays = clonePtr(c.Settlement.AfterDays)

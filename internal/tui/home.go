@@ -86,7 +86,8 @@ func (m Model) homeBanner(width int) string {
 	}
 	warning := ui.Fg(m.palette.Warning)
 	if m.activeProjectID() == "" && !m.draft.Scratch {
-		return ui.Truncate(warning.Render("△ No project registered · /project add or ctrl+o"), width)
+		openHint := cmp.Or(m.keys().Shortcut(keymap.OpenProject), "/open")
+		return ui.Truncate(warning.Render("△ No project registered · /project add or "+openHint), width)
 	}
 	active := m.activeProvider()
 	if active == nil {
@@ -101,8 +102,8 @@ func (m Model) homeBanner(width int) string {
 	msg := "△ " + providerName(*active) + " unavailable · "
 	for _, other := range m.providers {
 		if other.Available {
-			models, _ := keymap.ForSlash("models")
-			return ui.Truncate(warning.Render(msg+models.Shortcut()+" to choose another provider"), width)
+			modelsHint := cmp.Or(m.keys().Shortcut(keymap.ModelsOpen), "/models")
+			return ui.Truncate(warning.Render(msg+modelsHint+" to choose another provider"), width)
 		}
 	}
 	return ui.Truncate(warning.Render(msg+"run /connect or /doctor"), width)
@@ -115,6 +116,9 @@ func (m Model) homeRecentThreads(width int) string {
 	muted := ui.Fg(m.palette.Muted)
 	text := ui.Fg(m.palette.Text)
 	typing := !m.composer.Empty()
+	threadsKey := cmp.Or(m.keys().Shortcut(keymap.ThreadsOpen), "/threads")
+	openKey := cmp.Or(m.keys().Shortcut(keymap.OpenProject), "/open")
+	helpKey := cmp.Or(m.keys().Shortcut(keymap.HelpOpen), "/help")
 	var first, second *domain.ThreadShell
 	for i := range m.threads {
 		thread := &m.threads[i]
@@ -122,7 +126,7 @@ func (m Model) homeRecentThreads(width int) string {
 			continue
 		}
 		if typing {
-			return ui.Truncate(keyHint(m.palette, keymap.LeaderKey+" l", "threads"), width)
+			return ui.Truncate(keyHint(m.palette, threadsKey, "threads"), width)
 		}
 		switch {
 		case first == nil || thread.UpdatedAt.After(first.UpdatedAt):
@@ -133,9 +137,9 @@ func (m Model) homeRecentThreads(width int) string {
 	}
 	if first == nil {
 		if typing {
-			return ui.Truncate(keyHint(m.palette, "ctrl+o", "open"), width)
+			return ui.Truncate(keyHint(m.palette, openKey, "open"), width)
 		}
-		return ui.Truncate(keyHint(m.palette, "ctrl+o", "open")+"  "+keyHint(m.palette, "?", "help"), width)
+		return ui.Truncate(keyHint(m.palette, openKey, "open")+"  "+keyHint(m.palette, helpKey, "help"), width)
 	}
 	name := func(th *domain.ThreadShell) string {
 		return ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), 28)
@@ -145,7 +149,7 @@ func (m Model) homeRecentThreads(width int) string {
 		names += " · " + name(second)
 	}
 	line := muted.Render("Recent: ") + text.Render(names) +
-		muted.Render("  ("+keymap.LeaderKey+" l · ? help)")
+		muted.Render("  ("+threadsKey+" · "+helpKey+" help)")
 	return ui.Truncate(line, width)
 }
 

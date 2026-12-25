@@ -1,6 +1,13 @@
 package keymap
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
 
 type ID string
 
@@ -71,6 +78,7 @@ const (
 	ShellOpen        ID = "shell.open"
 	EditorOpen       ID = "editor.open"
 	ComposerEditor   ID = "composer.editor"
+	VimToggle        ID = "vim.toggle"
 	ExecCommand      ID = "exec.run"
 	Reconnect        ID = "connection.reconnect"
 	InputStash       ID = "input.stash"
@@ -94,6 +102,17 @@ const (
 	Global Scope = iota
 	Composer
 )
+
+func (s Scope) String() string {
+	switch s {
+	case Global:
+		return "global"
+	case Composer:
+		return "composer"
+	default:
+		return fmt.Sprintf("scope(%d)", s)
+	}
+}
 
 const LeaderKey = "ctrl+x"
 
@@ -121,6 +140,12 @@ type Command struct {
 	Suggested bool
 }
 
+func (c Command) clone() Command {
+	c.Keys = slices.Clone(c.Keys)
+	c.Aliases = slices.Clone(c.Aliases)
+	return c
+}
+
 func (c Command) Usage() string {
 	if c.Slash == "" {
 		return ""
@@ -132,14 +157,37 @@ func (c Command) Usage() string {
 }
 
 func (c Command) Shortcut() string {
+	return c.ShortcutWithLeader(LeaderKey)
+}
+
+func (c Command) ShortcutWithLeader(leader string) string {
 	switch {
 	case c.Leader != "":
-		return LeaderKey + " " + c.Leader
+		return leader + " " + c.Leader
 	case len(c.Keys) > 0:
 		return c.Keys[0]
 	default:
 		return ""
 	}
+}
+
+type BindingOverride struct {
+	Disabled bool
+	Keys     []string
+}
+
+type Overrides struct {
+	Leader  string
+	Actions map[ID]BindingOverride
+}
+
+type Registry struct {
+	leader   string
+	commands []Command
+	byID     map[ID]int
+	byKey    map[Scope]map[string]int
+	byLeader map[string]int
+	bySlash  map[string]int
 }
 
 var commands = []Command{
@@ -182,6 +230,7 @@ var commands = []Command{
 	{ID: RunRetry, Category: CategoryPrompt, Title: "Retry the failed worktree or setup step", Slash: "retry"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
 	{ID: ComposerEditor, Scope: Composer, Category: CategoryPrompt, Title: "Edit prompt in external editor", Leader: "v", Hint: "editor", Keys: []string{"alt+e"}, Slash: "editor", Args: "[text]"},
+	{ID: VimToggle, Category: CategoryPrompt, Title: "Toggle Vim mode", Slash: "vim"},
 	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true},
 	{ID: InputPasteImage, Scope: Composer, Category: CategoryPrompt, Title: "Paste an image from the clipboard", Keys: []string{"ctrl+v", "alt+v"}, Slash: "paste-image"},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "ctrl+enter", "alt+enter"}, Hidden: true},
@@ -230,29 +279,358 @@ var commands = []Command{
 	{ID: AppQuit, Category: CategoryApp, Title: "Quit", Leader: "q", Hint: "quit", Slash: "quit", Aliases: []string{"exit"}},
 }
 
-func Commands() []Command { return slices.Clone(commands) }
+var defaultRegistry = mustNewRegistry(Overrides{})
 
-func ForKey(scope Scope, key string) (Command, bool) {
-	return find(func(c Command) bool { return c.Scope == scope && slices.Contains(c.Keys, key) })
+func mustNewRegistry(overrides Overrides) *Registry {
+	reg, err := New(overrides)
+	if err != nil {
+		panic(fmt.Sprintf("invalid default keymap: %v", err))
+	}
+	return reg
 }
 
-func ForLeader(key string) (Command, bool) {
+func Default() *Registry { return defaultRegistry }
+
+func New(overrides Overrides) (*Registry, error) {
+	leader := LeaderKey
+	if raw := strings.TrimSpace(overrides.Leader); raw != "" {
+		normalized, err := NormalizeKey(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid tui.keybinds.leader %q: %w", overrides.Leader, err)
+		}
+		if normalized == "ctrl+c" {
+			return nil, fmt.Errorf("invalid tui.keybinds.leader %q: ctrl+c is reserved for interrupt and quit", overrides.Leader)
+		}
+		leader = normalized
+	}
+
+	resolved := make([]Command, len(commands))
+	byID := make(map[ID]int, len(commands))
+	for i, cmd := range commands {
+		resolved[i] = cmd.clone()
+		byID[cmd.ID] = i
+	}
+
+	overrideIDs := make([]ID, 0, len(overrides.Actions))
+	for id := range overrides.Actions {
+		overrideIDs = append(overrideIDs, id)
+	}
+	slices.Sort(overrideIDs)
+
+	for _, id := range overrideIDs {
+		idx, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("unknown tui.keybinds action %q", id)
+		}
+		override := overrides.Actions[id]
+		if override.Disabled || len(override.Keys) == 0 {
+			resolved[idx].Keys = nil
+			resolved[idx].Leader = ""
+			continue
+		}
+		var directKeys []string
+		var leaderSuffix string
+		for _, raw := range override.Keys {
+			trimmed := strings.TrimSpace(raw)
+			if strings.EqualFold(trimmed, "none") {
+				if len(override.Keys) > 1 {
+					return nil, fmt.Errorf("invalid tui.keybinds.%s: %q cannot be combined with other keys", id, raw)
+				}
+				directKeys = nil
+				leaderSuffix = ""
+				break
+			}
+			key, isLeader, err := parseBinding(trimmed, leader)
+			if err != nil {
+				return nil, fmt.Errorf("invalid tui.keybinds.%s key %q: %w", id, raw, err)
+			}
+			if isLeader {
+				if leaderSuffix != "" && leaderSuffix != key {
+					return nil, fmt.Errorf("invalid tui.keybinds.%s: multiple leader chords (%q and %q) are not supported", id, leaderSuffix, key)
+				}
+				leaderSuffix = key
+				continue
+			}
+			if id != AppInterrupt && key == "ctrl+c" {
+				return nil, fmt.Errorf("invalid tui.keybinds.%s key %q: ctrl+c is reserved for interrupt and quit", id, raw)
+			}
+			if !slices.Contains(directKeys, key) {
+				directKeys = append(directKeys, key)
+			}
+		}
+		resolved[idx].Keys = directKeys
+		resolved[idx].Leader = leaderSuffix
+	}
+
+	byKey := map[Scope]map[string]int{
+		Global:   make(map[string]int),
+		Composer: make(map[string]int),
+	}
+	byLeader := make(map[string]int)
+	bySlash := make(map[string]int)
+
+	for i, cmd := range resolved {
+		for _, k := range cmd.Keys {
+			if k == leader {
+				return nil, fmt.Errorf("conflicting tui.keybinds: %q binds leader key %q", cmd.ID, leader)
+			}
+			if prevIdx, exists := byKey[cmd.Scope][k]; exists {
+				return nil, fmt.Errorf("conflicting tui.keybinds in %s scope: %q and %q both bind %q", cmd.Scope, resolved[prevIdx].ID, cmd.ID, k)
+			}
+			byKey[cmd.Scope][k] = i
+		}
+		if cmd.Leader != "" {
+			if prevIdx, exists := byLeader[cmd.Leader]; exists {
+				return nil, fmt.Errorf("conflicting tui.keybinds leader chord %q: bound by both %q and %q", leader+" "+cmd.Leader, resolved[prevIdx].ID, cmd.ID)
+			}
+			byLeader[cmd.Leader] = i
+		}
+		if cmd.Slash != "" {
+			bySlash[cmd.Slash] = i
+			for _, alias := range cmd.Aliases {
+				bySlash[alias] = i
+			}
+		}
+	}
+
+	return &Registry{
+		leader:   leader,
+		commands: resolved,
+		byID:     byID,
+		byKey:    byKey,
+		byLeader: byLeader,
+		bySlash:  bySlash,
+	}, nil
+}
+
+func (r *Registry) LeaderKey() string {
+	if r == nil {
+		return LeaderKey
+	}
+	return r.leader
+}
+
+func (r *Registry) Commands() []Command {
+	if r == nil {
+		return defaultRegistry.Commands()
+	}
+	out := make([]Command, len(r.commands))
+	for i, cmd := range r.commands {
+		out[i] = cmd.clone()
+	}
+	return out
+}
+
+func (r *Registry) ByID(id ID) (Command, bool) {
+	if r == nil {
+		return defaultRegistry.ByID(id)
+	}
+	idx, ok := r.byID[id]
+	if !ok {
+		return Command{}, false
+	}
+	return r.commands[idx].clone(), true
+}
+
+func (r *Registry) ForKey(scope Scope, key string) (Command, bool) {
+	if r == nil {
+		return defaultRegistry.ForKey(scope, key)
+	}
+	idx, ok := r.byKey[scope][key]
+	if !ok {
+		return Command{}, false
+	}
+	return r.commands[idx].clone(), true
+}
+
+func (r *Registry) ForLeader(key string) (Command, bool) {
+	if r == nil {
+		return defaultRegistry.ForLeader(key)
+	}
 	if key == "" {
 		return Command{}, false
 	}
-	return find(func(c Command) bool { return c.Leader == key })
+	idx, ok := r.byLeader[key]
+	if !ok {
+		return Command{}, false
+	}
+	return r.commands[idx].clone(), true
 }
 
-func ForSlash(name string) (Command, bool) {
+func (r *Registry) ForSlash(name string) (Command, bool) {
+	if r == nil {
+		return defaultRegistry.ForSlash(name)
+	}
 	if name == "" {
 		return Command{}, false
 	}
-	return find(func(c Command) bool { return c.Slash == name || slices.Contains(c.Aliases, name) })
+	idx, ok := r.bySlash[name]
+	if !ok {
+		return Command{}, false
+	}
+	return r.commands[idx].clone(), true
 }
 
-func find(match func(Command) bool) (Command, bool) {
-	if i := slices.IndexFunc(commands, match); i >= 0 {
-		return commands[i], true
+func (r *Registry) Shortcut(id ID) string {
+	cmd, ok := r.ByID(id)
+	if !ok {
+		return ""
 	}
-	return Command{}, false
+	return r.ShortcutFor(cmd)
+}
+
+func (r *Registry) ShortcutFor(cmd Command) string {
+	return cmd.ShortcutWithLeader(r.LeaderKey())
+}
+
+func (r *Registry) BindingsFor(cmd Command) []string {
+	var out []string
+	if cmd.Leader != "" {
+		out = append(out, r.LeaderKey()+" "+cmd.Leader)
+	}
+	out = append(out, cmd.Keys...)
+	return out
+}
+
+func Commands() []Command { return defaultRegistry.Commands() }
+
+func ForKey(scope Scope, key string) (Command, bool) { return defaultRegistry.ForKey(scope, key) }
+
+func ForLeader(key string) (Command, bool) { return defaultRegistry.ForLeader(key) }
+
+func ForSlash(name string) (Command, bool) { return defaultRegistry.ForSlash(name) }
+
+func parseBinding(raw, activeLeader string) (key string, isLeader bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, fmt.Errorf("key binding cannot be empty")
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{"<leader>", "leader+", "leader "} {
+		if strings.HasPrefix(lower, prefix) {
+			suffix := strings.TrimSpace(trimmed[len(prefix):])
+			norm, err := NormalizeKey(suffix)
+			if err != nil {
+				return "", false, err
+			}
+			return norm, true, nil
+		}
+	}
+	if fields := strings.Fields(trimmed); len(fields) == 2 {
+		first, err := NormalizeKey(fields[0])
+		if err != nil {
+			return "", false, err
+		}
+		if first != activeLeader && first != LeaderKey {
+			return "", false, fmt.Errorf("expected leader %q before chord suffix %q", activeLeader, fields[1])
+		}
+		second, err := NormalizeKey(fields[1])
+		if err != nil {
+			return "", false, err
+		}
+		return second, true, nil
+	} else if len(fields) > 2 {
+		return "", false, fmt.Errorf("too many tokens in key binding")
+	}
+	norm, err := NormalizeKey(trimmed)
+	if err != nil {
+		return "", false, err
+	}
+	return norm, false, nil
+}
+
+var validModifiers = map[string]int{
+	"ctrl":  0,
+	"alt":   1,
+	"shift": 2,
+	"super": 3,
+	"meta":  4,
+}
+
+var validNamedKeys = map[string]string{
+	"enter":     "enter",
+	"return":    "enter",
+	"tab":       "tab",
+	"esc":       "esc",
+	"escape":    "esc",
+	"space":     "space",
+	"backspace": "backspace",
+	"delete":    "delete",
+	"del":       "delete",
+	"insert":    "insert",
+	"ins":       "insert",
+	"up":        "up",
+	"down":      "down",
+	"left":      "left",
+	"right":     "right",
+	"home":      "home",
+	"end":       "end",
+	"pgup":      "pgup",
+	"pageup":    "pgup",
+	"pgdown":    "pgdown",
+	"pagedown":  "pgdown",
+}
+
+func NormalizeKey(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("empty key")
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return "", fmt.Errorf("unexpected whitespace in key")
+	}
+	if trimmed == "+" {
+		return "+", nil
+	}
+	parts := strings.Split(trimmed, "+")
+	if len(parts) == 1 {
+		return normalizeBaseKey(parts[0], false)
+	}
+	seen := make(map[string]bool, len(parts)-1)
+	mods := make([]string, 0, len(parts)-1)
+	for _, part := range parts[:len(parts)-1] {
+		mod := strings.ToLower(part)
+		if _, ok := validModifiers[mod]; !ok {
+			return "", fmt.Errorf("unknown modifier %q", part)
+		}
+		if seen[mod] {
+			return "", fmt.Errorf("duplicate modifier %q", mod)
+		}
+		seen[mod] = true
+		mods = append(mods, mod)
+	}
+	base, err := normalizeBaseKey(parts[len(parts)-1], true)
+	if err != nil {
+		return "", err
+	}
+	slices.SortFunc(mods, func(a, b string) int {
+		return validModifiers[a] - validModifiers[b]
+	})
+	return strings.Join(append(mods, base), "+"), nil
+}
+
+func normalizeBaseKey(raw string, hasModifier bool) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("missing key name")
+	}
+	lower := strings.ToLower(raw)
+	if canonical, ok := validNamedKeys[lower]; ok {
+		return canonical, nil
+	}
+	if strings.HasPrefix(lower, "f") && len(lower) >= 2 {
+		if n, err := strconv.Atoi(lower[1:]); err == nil && n >= 1 && n <= 20 {
+			return lower, nil
+		}
+	}
+	if utf8.RuneCountInString(raw) == 1 {
+		r, _ := utf8.DecodeRuneInString(raw)
+		if !unicode.IsPrint(r) || unicode.IsSpace(r) {
+			return "", fmt.Errorf("invalid key %q", raw)
+		}
+		if hasModifier {
+			return strings.ToLower(raw), nil
+		}
+		return raw, nil
+	}
+	return "", fmt.Errorf("unknown key %q", raw)
 }

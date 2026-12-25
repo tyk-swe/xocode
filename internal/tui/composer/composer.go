@@ -38,6 +38,7 @@ type Model struct {
 	history      []Draft
 	recall       int
 	stashes      []Draft
+	vim          vimState
 }
 
 func New(palette ui.Palette) Model {
@@ -101,6 +102,9 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	case tea.PasteMsg:
 		return m.paste(msg.Content)
 	case tea.KeyPressMsg:
+		if m.vim.enabled && m.vim.mode == VimNormal {
+			return m.handleVimNormal(msg), nil
+		}
 		if erased, ok := m.erasePaste(msg); ok {
 			return erased, nil
 		}
@@ -114,6 +118,10 @@ func (m Model) edit(msg tea.Msg) (Model, tea.Cmd) {
 	m.input = input
 	if m.input.Value() != before {
 		m.recall = -1
+		if m.vim.enabled && m.vim.mode == VimInsert && m.vim.insertSnapshot != nil {
+			m = m.pushVimUndo(*m.vim.insertSnapshot)
+			m.vim.insertSnapshot = nil
+		}
 	}
 	m = m.sync()
 	if keyMsg, ok := msg.(tea.KeyPressMsg); ok && keyMsg.Text == "@" {
@@ -137,7 +145,18 @@ func (m Model) SetValue(value string) Model {
 }
 
 func (m Model) Reset() Model {
-	return m.SetValue("")
+	if m.vim.enabled {
+		m.vim.mode = VimInsert
+		m.vim.pending = ""
+		m.vim.undo = nil
+		m.vim.insertSnapshot = nil
+	}
+	m = m.SetValue("")
+	if m.vim.enabled {
+		snap := m.vimSnapshotNow()
+		m.vim.insertSnapshot = &snap
+	}
+	return m
 }
 
 func (m Model) replace(draft Draft) Model {

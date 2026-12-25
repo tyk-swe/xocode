@@ -809,3 +809,115 @@ theme = "solarized"
 		t.Fatalf("expected Validate error for invalid theme, got %v", err)
 	}
 }
+
+func TestTUIConfigLoadValidateCloneAndSave(t *testing.T) {
+	t.Parallel()
+
+	t.Run("valid settings round-trip through Save and Clone", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		raw := `[tui]
+vim_mode = true
+
+[tui.keybinds]
+leader = "ctrl+a"
+"commands.open" = "ctrl+k"
+"help.open" = "none"
+"input.stash" = []
+"input.newline" = ["ctrl+j", "alt+enter"]
+thread.new = "leader+c"
+`
+		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+		cfg, err := LoadFromDir(dir)
+		check.NoError(t, err, "LoadFromDir")
+
+		if !cfg.TUI.VimMode {
+			t.Fatal("expected tui.vim_mode = true")
+		}
+		if cfg.TUI.Keybinds.Leader != "ctrl+a" {
+			t.Fatalf("leader = %q, want ctrl+a", cfg.TUI.Keybinds.Leader)
+		}
+		if !cfg.TUI.Keybinds.Actions["help.open"].Disabled {
+			t.Fatal("expected help.open to be disabled")
+		}
+		if !cfg.TUI.Keybinds.Actions["input.stash"].Disabled {
+			t.Fatal("expected input.stash to be disabled")
+		}
+		if got := cfg.TUI.Keybinds.Actions["thread.new"].Keys; len(got) != 1 || got[0] != "leader+c" {
+			t.Fatalf("thread.new override = %v, want [leader+c]", got)
+		}
+
+		cloned := cfg.Clone()
+		cloned.TUI.Keybinds.Actions["commands.open"] = KeybindOverride{Keys: []string{"ctrl+y"}}
+		if got := cfg.TUI.Keybinds.Actions["commands.open"].Keys; len(got) != 1 || got[0] != "ctrl+k" {
+			t.Fatalf("Clone aliased TUI.Keybinds.Actions: %v", got)
+		}
+
+		cfg.Defaults.Theme = ThemeDark
+		check.NoError(t, Save(cfg), "Save")
+		reloaded, err := LoadFromDir(dir)
+		check.NoError(t, err, "LoadFromDir after Save")
+		if !reloaded.TUI.VimMode {
+			t.Fatal("Save dropped tui.vim_mode")
+		}
+		if reloaded.TUI.Keybinds.Leader != "ctrl+a" {
+			t.Fatalf("Save dropped leader: got %q", reloaded.TUI.Keybinds.Leader)
+		}
+		if !reloaded.TUI.Keybinds.Actions["help.open"].Disabled || !reloaded.TUI.Keybinds.Actions["input.stash"].Disabled {
+			t.Fatalf("Save dropped disabled actions: %+v", reloaded.TUI.Keybinds.Actions)
+		}
+		if got := reloaded.TUI.Keybinds.Actions["input.newline"].Keys; len(got) != 2 || got[0] != "ctrl+j" || got[1] != "alt+enter" {
+			t.Fatalf("Save dropped multi-key override: %v", got)
+		}
+	})
+
+	t.Run("rejects unknown action, malformed key, and same-scope conflict", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			toml    string
+			wantErr string
+		}{
+			{
+				name: "unknown action",
+				toml: `[tui.keybinds]
+"nope.action" = "ctrl+k"
+`,
+				wantErr: "unknown tui.keybinds action",
+			},
+			{
+				name: "malformed key",
+				toml: `[tui.keybinds]
+"commands.open" = "ctrl+notakey"
+`,
+				wantErr: "invalid tui.keybinds.commands.open",
+			},
+			{
+				name: "same-scope duplicate",
+				toml: `[tui.keybinds]
+"commands.open" = "ctrl+o"
+`,
+				wantErr: "conflicting tui.keybinds in global scope",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				dir := t.TempDir()
+				check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(tc.toml), 0o600))
+				_, err := LoadFromDir(dir)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("LoadFromDir error = %v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+
+		invalidCfg := DefaultConfig(t.TempDir())
+		invalidCfg.TUI.Keybinds.Actions = map[string]KeybindOverride{
+			"commands.open": {Keys: []string{"ctrl+o"}},
+		}
+		if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "conflicting tui.keybinds") {
+			t.Fatalf("Validate error = %v, want conflict error", err)
+		}
+	})
+}

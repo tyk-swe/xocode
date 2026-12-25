@@ -47,6 +47,7 @@ func (m Model) composerMeta() composer.Meta {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
 	spec := domain.RuntimeModeInfoFor(runtime)
 	meta := composer.Meta{
+		VimMode:    m.composer.VimBadge(),
 		Mode:       interactionLabel(interaction),
 		Accent:     m.modeColor(interaction),
 		Model:      cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
@@ -261,7 +262,9 @@ func (m Model) statusRight() []string {
 	case usage != "":
 		hints = append(hints, ui.Fg(palette.Muted).Render(usage))
 	case m.activeThreadID == "":
-		hints = append(hints, keyHint(palette, "shift+tab", "mode"))
+		if key := m.keys().Shortcut(keymap.ModeToggle); key != "" {
+			hints = append(hints, keyHint(palette, key, "mode"))
+		}
 	}
 	if len(m.backgroundOps) > 0 {
 		label := m.backgroundOps[len(m.backgroundOps)-1].title
@@ -271,13 +274,30 @@ func (m Model) statusRight() []string {
 		hints = append(hints, ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)+" "+oneLine(label)))
 	}
 	if waiting := m.threadsAwaitingInput(); waiting > 0 {
-		hints = append(hints, ui.Fg(palette.Warning).Render(fmt.Sprintf("%d waiting %s l", waiting, keymap.LeaderKey)))
+		label := fmt.Sprintf("%d waiting", waiting)
+		if key := m.keys().Shortcut(keymap.ThreadsOpen); key != "" {
+			label += " " + key
+		}
+		hints = append(hints, ui.Fg(palette.Warning).Render(label))
 	}
-	return append(hints, keyHint(palette, "ctrl+p", "commands"))
+	if key := m.keys().Shortcut(keymap.CommandsOpen); key != "" {
+		hints = append(hints, keyHint(palette, key, "commands"))
+	}
+	return hints
 }
 
 func keyHint(palette ui.Palette, key, label string) string {
 	return ui.Fg(palette.Text).Render(key) + " " + ui.Fg(palette.Muted).Render(label)
+}
+
+func formatHintShortcut(shortcut string) string {
+	if shortcut == "enter" {
+		return "↵"
+	}
+	if prefix, ok := strings.CutSuffix(shortcut, " enter"); ok {
+		return prefix + " ↵"
+	}
+	return shortcut
 }
 
 func (m Model) followUpHint() string {
@@ -295,7 +315,9 @@ func (m Model) followUpHint() string {
 	}
 	hint := keyHint(m.palette, "↵", verb)
 	if steersLive || restarts {
-		hint += "  " + keyHint(m.palette, keymap.LeaderKey+" ↵", other)
+		if key := formatHintShortcut(m.keys().Shortcut(keymap.InputAlternate)); key != "" {
+			hint += "  " + keyHint(m.palette, key, other)
+		}
 	}
 	return hint
 }
