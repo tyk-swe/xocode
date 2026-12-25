@@ -421,6 +421,66 @@ func (n NotificationsConfig) EffectiveOnPrompt() bool {
 	return n.OnPrompt == nil || *n.OnPrompt
 }
 
+type IdleCompactionMode string
+
+const (
+	IdleCompactionBeforeCacheExpiry IdleCompactionMode = "before_cache_expiry"
+	IdleCompactionOnReturn          IdleCompactionMode = "on_return"
+	IdleCompactionNever             IdleCompactionMode = "never"
+
+	MinAutoCompactTokens     = 100_000
+	MaxAutoCompactTokens     = 1_000_000
+	DefaultAutoCompactTokens = 100_000
+	DefaultIdleLeadSeconds   = 120
+	MinHandoffTokenCap       = 1024
+	MaxHandoffTokenCap       = 64000
+	DefaultHandoffTokenCap   = 4000
+)
+
+func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
+	switch mode {
+	case IdleCompactionBeforeCacheExpiry, IdleCompactionOnReturn, IdleCompactionNever:
+		return true
+	default:
+		return false
+	}
+}
+
+type CompactionConfig struct {
+	AutoCompactTokens int                `toml:"auto_compact_tokens,omitempty" json:"autoCompactTokens,omitempty"`
+	IdleMode          IdleCompactionMode `toml:"idle_mode,omitempty" json:"idleMode,omitempty"`
+	IdleLeadSeconds   *int               `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
+	HandoffTokenCap   int                `toml:"handoff_token_cap,omitempty" json:"handoffTokenCap,omitempty"`
+}
+
+func (c CompactionConfig) EffectiveAutoCompactTokens() int {
+	if c.AutoCompactTokens <= 0 {
+		return DefaultAutoCompactTokens
+	}
+	return c.AutoCompactTokens
+}
+
+func (c CompactionConfig) EffectiveIdleMode() IdleCompactionMode {
+	if c.IdleMode == "" {
+		return IdleCompactionBeforeCacheExpiry
+	}
+	return c.IdleMode
+}
+
+func (c CompactionConfig) EffectiveIdleLead() time.Duration {
+	if c.IdleLeadSeconds == nil || *c.IdleLeadSeconds <= 0 {
+		return DefaultIdleLeadSeconds * time.Second
+	}
+	return time.Duration(*c.IdleLeadSeconds) * time.Second
+}
+
+func (c CompactionConfig) EffectiveHandoffTokenCap() int {
+	if c.HandoffTokenCap <= 0 {
+		return DefaultHandoffTokenCap
+	}
+	return c.HandoffTokenCap
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -431,6 +491,7 @@ type Config struct {
 	NewWorktreesStartFromOrigin bool                                                 `toml:"new_worktrees_start_from_origin,omitempty" json:"newWorktreesStartFromOrigin,omitempty"`
 	Settlement                  SettlementConfig                                     `toml:"settlement" json:"settlement"`
 	WorktreeCleanup             WorktreeCleanupConfig                                `toml:"worktree_cleanup" json:"worktreeCleanup"`
+	Compaction                  CompactionConfig                                     `toml:"compaction,omitempty" json:"compaction,omitempty"`
 	Server                      ServerConfig                                         `toml:"server,omitempty" json:"server,omitempty"`
 	Diagnostics                 DiagnosticsConfig                                    `toml:"diagnostics,omitempty" json:"diagnostics,omitempty"`
 	PairingTokens               []PairingToken                                       `toml:"pairing_tokens,omitempty" json:"pairingTokens,omitempty"`
@@ -513,6 +574,11 @@ func DefaultConfig(homeDir string) Config {
 			CleanSettled:      new(true),
 			CleanMergedPR:     new(true),
 			ProtectDirty:      new(true),
+		},
+		Compaction: CompactionConfig{
+			AutoCompactTokens: DefaultAutoCompactTokens,
+			IdleMode:          IdleCompactionBeforeCacheExpiry,
+			IdleLeadSeconds:   new(DefaultIdleLeadSeconds),
 		},
 		Notifications: NotificationsConfig{
 			Enabled:           new(true),
@@ -614,6 +680,19 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 	cfg.WorktreeCleanup.CleanMergedPR = cmp.Or(parsed.WorktreeCleanup.CleanMergedPR, cfg.WorktreeCleanup.CleanMergedPR)
 	cfg.WorktreeCleanup.ProtectDirty = cmp.Or(parsed.WorktreeCleanup.ProtectDirty, cfg.WorktreeCleanup.ProtectDirty)
 	if err := validateWorktreeCleanup(cfg.WorktreeCleanup); err != nil {
+		return Config{}, err
+	}
+	if parsed.Compaction.AutoCompactTokens != 0 {
+		cfg.Compaction.AutoCompactTokens = parsed.Compaction.AutoCompactTokens
+	}
+	if mode := IdleCompactionMode(strings.ToLower(strings.TrimSpace(string(parsed.Compaction.IdleMode)))); mode != "" {
+		cfg.Compaction.IdleMode = mode
+	}
+	cfg.Compaction.IdleLeadSeconds = cmp.Or(parsed.Compaction.IdleLeadSeconds, cfg.Compaction.IdleLeadSeconds)
+	if parsed.Compaction.HandoffTokenCap != 0 {
+		cfg.Compaction.HandoffTokenCap = parsed.Compaction.HandoffTokenCap
+	}
+	if err := validateCompaction(cfg.Compaction); err != nil {
 		return Config{}, err
 	}
 	cfg.TextGeneration = normalizeTextGeneration(parsed.TextGeneration)
@@ -932,11 +1011,30 @@ func validateNotifications(n NotificationsConfig) error {
 	return nil
 }
 
+func validateCompaction(c CompactionConfig) error {
+	if c.AutoCompactTokens != 0 && (c.AutoCompactTokens < MinAutoCompactTokens || c.AutoCompactTokens > MaxAutoCompactTokens) {
+		return fmt.Errorf("invalid compaction.auto_compact_tokens %d: expected %d..%d", c.AutoCompactTokens, MinAutoCompactTokens, MaxAutoCompactTokens)
+	}
+	if c.IdleMode != "" && !ValidIdleCompactionMode(c.IdleMode) {
+		return fmt.Errorf("invalid compaction.idle_mode %q: expected before_cache_expiry, on_return, or never", c.IdleMode)
+	}
+	if c.IdleLeadSeconds != nil && *c.IdleLeadSeconds <= 0 {
+		return fmt.Errorf("invalid compaction.idle_lead_seconds %d: expected positive integer", *c.IdleLeadSeconds)
+	}
+	if c.HandoffTokenCap != 0 && (c.HandoffTokenCap < MinHandoffTokenCap || c.HandoffTokenCap > MaxHandoffTokenCap) {
+		return fmt.Errorf("invalid compaction.handoff_token_cap %d: expected %d..%d", c.HandoffTokenCap, MinHandoffTokenCap, MaxHandoffTokenCap)
+	}
+	return nil
+}
+
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
 		return err
 	}
 	if err := validateWorktreeCleanup(cfg.WorktreeCleanup); err != nil {
+		return err
+	}
+	if err := validateCompaction(cfg.Compaction); err != nil {
 		return err
 	}
 	if err := validateTextGeneration(cfg.TextGeneration); err != nil {
@@ -1252,6 +1350,7 @@ func (c Config) Clone() Config {
 	out.WorktreeCleanup.CleanSettled = clonePtr(c.WorktreeCleanup.CleanSettled)
 	out.WorktreeCleanup.CleanMergedPR = clonePtr(c.WorktreeCleanup.CleanMergedPR)
 	out.WorktreeCleanup.ProtectDirty = clonePtr(c.WorktreeCleanup.ProtectDirty)
+	out.Compaction.IdleLeadSeconds = clonePtr(c.Compaction.IdleLeadSeconds)
 	out.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
 	out.Diagnostics.OTLPHeaders = maps.Clone(c.Diagnostics.OTLPHeaders)
 	out.Diagnostics.KeepAwake = clonePtr(c.Diagnostics.KeepAwake)

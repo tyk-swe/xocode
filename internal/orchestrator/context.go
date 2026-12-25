@@ -162,7 +162,7 @@ func (e *Transfers) rebuildConversation(change *threadChange, instanceID domain.
 	if err != nil {
 		return err
 	}
-	return e.policy.rebuildConversation(change, instanceID, history, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+	return e.policy.rebuildConversation(change, instanceID, history, e.effectiveHandoffBudget(adapter.Capabilities()))
 }
 
 func (p CommandPolicy) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {

@@ -63,8 +63,13 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+P` | Search every command |
 | `Ctrl+O` | Open a thread or project |
 | `Ctrl+X` `N` | Start a new thread |
-| `Ctrl+X` `L` | Switch thread |
+| `Ctrl+X` `L` | Switch thread (busy runs collapse under `Working`, waiting threads stay in `Active`) |
 | `Ctrl+X` `R` | Rename the thread |
+| `Ctrl+Tab` or `Alt+.` | Switch to the next thread |
+| `Ctrl+Shift+Tab` or `Alt+,` | Switch to the previous thread |
+| `Alt+R` | Toggle between the two most recently visited threads |
+| `Alt+-` / `Alt+=` (or `Ctrl+Alt+Left` / `Ctrl+Alt+Right`) | Navigate back or forward in thread visit history |
+| `Alt+W` or `Ctrl+X` `W` | Jump to the next thread waiting for approval or input |
 | `Ctrl+X` `M` | Switch model |
 | `Ctrl+X` `A` | Switch mode |
 | `Ctrl+X` `P` | Change permissions |
@@ -81,8 +86,9 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+R` | Search prompt history |
 | `Ctrl+Z` | With an empty prompt, undo the last pin, settle, or archive change |
 | `Enter` | Send the prompt |
+| `Ctrl+Enter` or `Alt+N` | In a draft, start the thread in the background and stay in draft mode; in an existing thread, send and jump to the next actionable thread |
 | `Ctrl+X` `Enter` | While a run is active, use the other follow-up action (steer or queue) |
-| `Ctrl+J`, `Alt+Enter`, `Shift+Enter`, `Ctrl+Enter` | Insert a newline (the last two need a terminal with extended keys) |
+| `Ctrl+J`, `Alt+Enter`, `Shift+Enter` | Insert a newline (`Shift+Enter` needs a terminal with extended keys) |
 | `Esc` `Esc` | Interrupt the active run |
 | `Ctrl+C` | Clear the prompt, then interrupt the run, then quit once idle |
 | `Up` / `Down` | Recall earlier prompts (filtered by typed prefix when non-empty) |

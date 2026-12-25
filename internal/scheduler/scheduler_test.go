@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -717,6 +718,117 @@ func TestIdleCompactionWaitsForAQuietLargeSessionWithAWarmCache(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIdleCompactionHonorsModeThresholdAndOnReturn(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+
+	t.Run("never mode disables idle compaction", func(t *testing.T) {
+		t.Parallel()
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+		cfg := func() config.CompactionConfig {
+			return config.CompactionConfig{IdleMode: config.IdleCompactionNever}
+		}
+		schedulerAt(h, expiresAt.Add(-time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(cfg)).tick(t.Context())
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("never mode dispatched compaction: %d runs", runs)
+		}
+	})
+
+	t.Run("on_return skips fresh threads and compacts stale or expired threads once", func(t *testing.T) {
+		t.Parallel()
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+		cfg := func() config.CompactionConfig {
+			return config.CompactionConfig{
+				IdleMode:          config.IdleCompactionOnReturn,
+				AutoCompactTokens: 120_000,
+			}
+		}
+		fresh := schedulerAt(h, expiresAt.Add(-10*time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(cfg))
+		if fresh.CompactOnReturn(t.Context(), threadID) {
+			t.Fatal("CompactOnReturn compacted a thread whose prompt cache is still fresh")
+		}
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("fresh return dispatched compaction: %d runs", runs)
+		}
+
+		noCompact := schedulerAt(h, expiresAt.Add(time.Minute), WithIdleCompaction(h.Registry.Capabilities), WithIdleCompactionConfig(cfg))
+		if noCompact.CompactOnReturn(t.Context(), threadID) {
+			t.Fatal("CompactOnReturn compacted a provider that does not support compaction")
+		}
+
+		s := schedulerAt(h, expiresAt.Add(time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(cfg))
+		s.tick(t.Context())
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("on_return mode compacted during idle tick: %d runs", runs)
+		}
+		if !s.CompactOnReturn(t.Context(), threadID) {
+			t.Fatal("CompactOnReturn did not dispatch compaction for expired thread")
+		}
+		h.WaitFor(threadID, "on_return compaction completed", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+		})
+		if s.CompactOnReturn(t.Context(), threadID) {
+			t.Fatal("CompactOnReturn compacted an already-compacted thread")
+		}
+	})
+
+	t.Run("on_return without cache expiry waits for idle lead before compacting", func(t *testing.T) {
+		t.Parallel()
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000})
+		proj, _, err := h.Store.Projections().Get(t.Context(), threadID)
+		if err != nil {
+			t.Fatalf("read projection: %v", err)
+		}
+		completedAt := *proj.Runs[0].CompletedAt
+		cfg := func() config.CompactionConfig {
+			return config.CompactionConfig{
+				IdleMode:          config.IdleCompactionOnReturn,
+				AutoCompactTokens: 100_000,
+				IdleLeadSeconds:   new(180),
+			}
+		}
+		fresh := schedulerAt(h, completedAt.Add(time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(cfg))
+		if fresh.CompactOnReturn(t.Context(), threadID) {
+			t.Fatal("CompactOnReturn compacted a recently active thread without cache expiry")
+		}
+		stale := schedulerAt(h, completedAt.Add(4*time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(cfg))
+		if !stale.CompactOnReturn(t.Context(), threadID) {
+			t.Fatal("CompactOnReturn did not compact a stale thread without cache expiry")
+		}
+		h.WaitFor(threadID, "stale on_return compaction completed", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+		})
+	})
+
+	t.Run("custom auto_compact_tokens and idle_lead_seconds", func(t *testing.T) {
+		t.Parallel()
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+		highThreshold := func() config.CompactionConfig {
+			return config.CompactionConfig{
+				IdleMode:          config.IdleCompactionBeforeCacheExpiry,
+				AutoCompactTokens: 200_000,
+				IdleLeadSeconds:   new(300),
+			}
+		}
+		schedulerAt(h, expiresAt.Add(-4*time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(highThreshold)).tick(t.Context())
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("compacted below custom auto_compact_tokens: %d runs", runs)
+		}
+
+		wideLead := func() config.CompactionConfig {
+			return config.CompactionConfig{
+				IdleMode:          config.IdleCompactionBeforeCacheExpiry,
+				AutoCompactTokens: 100_000,
+				IdleLeadSeconds:   new(300),
+			}
+		}
+		schedulerAt(h, expiresAt.Add(-4*time.Minute), WithIdleCompaction(compactable), WithIdleCompactionConfig(wideLead)).tick(t.Context())
+		h.WaitFor(threadID, "wide lead compaction completed", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+		})
+	})
 }
 
 func TestSaveTaskDoesNotResurrectDeletedTask(t *testing.T) {

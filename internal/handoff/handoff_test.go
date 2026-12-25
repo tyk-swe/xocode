@@ -492,3 +492,49 @@ func TestChainedPortableHandoffsPreserveTruncationEvidence(t *testing.T) {
 		t.Fatalf("duplicate inherited omitted item must not be double-counted, got %+v", deduped.History)
 	}
 }
+
+func TestEffectiveBudgetTokenCapAndEnvOverride(t *testing.T) {
+	caps := domain.ProviderCapabilities{}
+	if got := EffectiveBudget(0, caps, 2048); got != 2048*CharsPerToken {
+		t.Fatalf("configured token cap budget = %d, want %d", got, 2048*CharsPerToken)
+	}
+	if got := EffectiveBudget(0, caps, 100); got != MinHandoffTokenCap*CharsPerToken {
+		t.Fatalf("below-min token cap budget = %d, want %d", got, MinHandoffTokenCap*CharsPerToken)
+	}
+	if got := EffectiveBudget(0, caps, 999999); got != MaxHandoffTokenCap*CharsPerToken {
+		t.Fatalf("above-max token cap budget = %d, want %d", got, MaxHandoffTokenCap*CharsPerToken)
+	}
+
+	rec := 5000
+	cappedCaps := domain.ProviderCapabilities{Context: domain.ContextCapabilities{MaxRecommendedHandoffChars: &rec}}
+	if got := EffectiveBudget(0, cappedCaps, 8192); got != rec {
+		t.Fatalf("provider cap not respected: got %d, want %d", got, rec)
+	}
+
+	t.Setenv(EnvContextHandoffTokenCap, "4096")
+	if got := EffectiveBudget(12000, caps, 2048); got != 4096*CharsPerToken {
+		t.Fatalf("env override budget = %d, want %d", got, 4096*CharsPerToken)
+	}
+	t.Setenv(EnvContextHandoffTokenCap, "128")
+	if got := EffectiveBudget(0, caps, 8192); got != MinHandoffTokenCap*CharsPerToken {
+		t.Fatalf("env override below min = %d, want %d", got, MinHandoffTokenCap*CharsPerToken)
+	}
+	t.Setenv(EnvContextHandoffTokenCap, "100000")
+	if got := EffectiveBudget(0, caps, 2048); got != MaxHandoffTokenCap*CharsPerToken {
+		t.Fatalf("env override above max = %d, want %d", got, MaxHandoffTokenCap*CharsPerToken)
+	}
+}
+
+func TestEstimateTurnTokensAccountsForTextAndAttachments(t *testing.T) {
+	t.Parallel()
+	attachments := []domain.ChatAttachment{
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "screen.png", Size: 4096},
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "trace.log", Size: 8000},
+		{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "empty.txt", Size: 0},
+	}
+	got := EstimateTurnTokens(strings.Repeat("a", 400), attachments, nil)
+	want := 100 + ImageAttachmentTokenEstimate + 2000 + MinFileAttachmentTokenEstimate
+	if got != want {
+		t.Fatalf("EstimateTurnTokens = %d, want %d", got, want)
+	}
+}

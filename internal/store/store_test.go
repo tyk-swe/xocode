@@ -3420,3 +3420,352 @@ func TestListShellsFilteredMaintenanceCandidates(t *testing.T) {
 		t.Fatalf("filtered candidate IDs = %v, want %v", gotIDs, wantIDs)
 	}
 }
+
+type searchDocQuerySpy struct {
+	exec    dbExecutor
+	queries []string
+}
+
+func (s *searchDocQuerySpy) record(query string) {
+	if strings.Contains(query, "thread_search_docs") || strings.Contains(query, "thread_search_fts") {
+		s.queries = append(s.queries, query)
+	}
+}
+
+func (s *searchDocQuerySpy) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	s.record(query)
+	return s.exec.ExecContext(ctx, query, args...)
+}
+
+func (s *searchDocQuerySpy) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	s.record(query)
+	return s.exec.QueryContext(ctx, query, args...)
+}
+
+func (s *searchDocQuerySpy) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	s.record(query)
+	return s.exec.QueryRowContext(ctx, query, args...)
+}
+
+func installSearchDocAuditTriggers(t *testing.T, db *sql.DB) func() (ins, upd, del int) {
+	t.Helper()
+	ctx := t.Context()
+	const ddl = `
+CREATE TEMP TABLE _search_doc_audit (op TEXT NOT NULL);
+CREATE TEMP TRIGGER _search_doc_audit_ai AFTER INSERT ON thread_search_docs BEGIN
+	INSERT INTO _search_doc_audit(op) VALUES ('insert');
+END;
+CREATE TEMP TRIGGER _search_doc_audit_au AFTER UPDATE ON thread_search_docs BEGIN
+	INSERT INTO _search_doc_audit(op) VALUES ('update');
+END;
+CREATE TEMP TRIGGER _search_doc_audit_ad AFTER DELETE ON thread_search_docs BEGIN
+	INSERT INTO _search_doc_audit(op) VALUES ('delete');
+END;`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("install audit triggers: %v", err)
+	}
+	return func() (ins, upd, del int) {
+		rows, err := db.QueryContext(ctx, "SELECT op, COUNT(*) FROM _search_doc_audit GROUP BY op")
+		if err != nil {
+			t.Fatalf("query audit counts: %v", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var op string
+			var count int
+			if err := rows.Scan(&op, &count); err != nil {
+				t.Fatalf("scan audit count: %v", err)
+			}
+			switch op {
+			case "insert":
+				ins = count
+			case "update":
+				upd = count
+			case "delete":
+				del = count
+			}
+		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM _search_doc_audit"); err != nil {
+			t.Fatalf("clear audit table: %v", err)
+		}
+		return ins, upd, del
+	}
+}
+
+func TestProjectionUpsertSearchSyncModes(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProjectID: pid, Title: "SyncModes", CreatedAt: now, UpdatedAt: now},
+		Runs:   []domain.Run{{ID: runID, ThreadID: tid, Status: domain.RunStatusRunning, RequestedAt: now}},
+		Messages: []domain.ConversationMessage{
+			{ID: "m1", ThreadID: tid, Role: domain.MessageRoleUser, Text: "Historical Anchor Alpha", CreatedAt: now},
+			{ID: "m2", ThreadID: tid, RunID: &runID, Role: domain.MessageRoleAssistant, Text: "Streaming Draft Beta", Streaming: true, CreatedAt: now},
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("initial Upsert: %v", err)
+	}
+
+	if got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ThreadID: tid},
+		Needle:           "streaming draft",
+		Limit:            5,
+	}); err != nil || len(got) != 0 {
+		t.Fatalf("streaming message should not be indexed on full sync: %+v, err=%v", got, err)
+	}
+
+	var m1RowIDBefore int64
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT rowid FROM thread_search_docs WHERE thread_id = ? AND item_id = 'm1'", string(tid),
+	).Scan(&m1RowIDBefore); err != nil {
+		t.Fatalf("query m1 rowid before: %v", err)
+	}
+
+	readAudit := installSearchDocAuditTriggers(t, s.DB())
+	spy := &searchDocQuerySpy{exec: s.DB()}
+	spiedStore := &ProjectionStore{exec: spy}
+
+	proj.Messages[1].Text = "Streaming Draft Beta Plus Delta"
+	if err := spiedStore.UpsertWithSearchSync(ctx, proj, 2, SearchSyncPlan{Mode: SearchSyncSkip}); err != nil {
+		t.Fatalf("UpsertWithSearchSync skip: %v", err)
+	}
+	if len(spy.queries) != 0 {
+		t.Fatalf("expected 0 search-doc queries on SearchSyncSkip, got %d: %v", len(spy.queries), spy.queries)
+	}
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 0 {
+		t.Fatalf("expected 0 search-doc writes on SearchSyncSkip, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+
+	proj.Messages[1].Streaming = false
+	proj.Messages[1].Text = "Settled Final Gamma"
+	spy.queries = nil
+	if err := spiedStore.UpsertWithSearchSync(ctx, proj, 3, SearchSyncPlan{
+		Mode:       SearchSyncMessages,
+		MessageIDs: []domain.MessageID{"m2"},
+	}); err != nil {
+		t.Fatalf("UpsertWithSearchSync settled insert: %v", err)
+	}
+	if len(spy.queries) != 1 {
+		t.Fatalf("expected exactly 1 targeted upsert query, got %d: %v", len(spy.queries), spy.queries)
+	}
+	if ins, upd, del := readAudit(); ins != 1 || upd != 0 || del != 0 {
+		t.Fatalf("expected 1 insert on settled message, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+
+	var m1RowIDAfter int64
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT rowid FROM thread_search_docs WHERE thread_id = ? AND item_id = 'm1'", string(tid),
+	).Scan(&m1RowIDAfter); err != nil {
+		t.Fatalf("query m1 rowid after: %v", err)
+	}
+	if m1RowIDAfter != m1RowIDBefore {
+		t.Fatalf("untouched m1 rowid changed from %d to %d", m1RowIDBefore, m1RowIDAfter)
+	}
+
+	if got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ThreadID: tid},
+		Needle:           "settled final gamma",
+		Limit:            5,
+	}); err != nil || len(got) != 1 || got[0].MessageID != "m2" {
+		t.Fatalf("settled message not searchable: %+v, err=%v", got, err)
+	}
+
+	if err := spiedStore.UpsertWithSearchSync(ctx, proj, 4, SearchSyncPlan{
+		Mode:       SearchSyncMessages,
+		MessageIDs: []domain.MessageID{"m2"},
+	}); err != nil {
+		t.Fatalf("UpsertWithSearchSync unchanged settled: %v", err)
+	}
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 0 {
+		t.Fatalf("expected 0 trigger fires on unchanged settled upsert, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+
+	proj.Messages[1].Text = ""
+	if err := spiedStore.UpsertWithSearchSync(ctx, proj, 5, SearchSyncPlan{
+		Mode:       SearchSyncMessages,
+		MessageIDs: []domain.MessageID{"m2"},
+	}); err != nil {
+		t.Fatalf("UpsertWithSearchSync empty text: %v", err)
+	}
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 1 {
+		t.Fatalf("expected 1 delete when text became empty, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+
+	proj.Messages[1].Text = "Visible Before Hidden"
+	if err := spiedStore.UpsertWithSearchSync(ctx, proj, 6, SearchSyncPlan{
+		Mode:       SearchSyncMessages,
+		MessageIDs: []domain.MessageID{"m2"},
+	}); err != nil {
+		t.Fatalf("UpsertWithSearchSync re-populate: %v", err)
+	}
+	readAudit()
+
+	proj.Runs[0].Status = domain.RunStatusRolledBack
+	if err := spiedStore.UpsertWithSearchSync(ctx, proj, 7, SearchSyncPlan{
+		Mode:       SearchSyncMessages,
+		MessageIDs: []domain.MessageID{"m2"},
+	}); err != nil {
+		t.Fatalf("UpsertWithSearchSync hidden run: %v", err)
+	}
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 1 {
+		t.Fatalf("expected 1 delete when run is hidden, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+}
+
+func makeBenchmarkProjection(msgCount int) domain.ThreadProjection {
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	payload := strings.Repeat("The quick brown fox jumps over the lazy dog 0123456789. ", 8)
+	msgs := make([]domain.ConversationMessage, 0, msgCount)
+	for i := range msgCount {
+		role := domain.MessageRoleAssistant
+		if i%2 == 0 {
+			role = domain.MessageRoleUser
+		}
+		msgs = append(msgs, domain.ConversationMessage{
+			ID:        domain.MessageID(fmt.Sprintf("msg_%04d", i)),
+			ThreadID:  tid,
+			Role:      role,
+			Text:      fmt.Sprintf("Message %d: %s", i, payload),
+			CreatedAt: now.Add(time.Duration(i) * time.Second),
+			UpdatedAt: now.Add(time.Duration(i) * time.Second),
+		})
+	}
+	return domain.ThreadProjection{
+		Thread:    domain.AppThread{ID: tid, ProjectID: pid, Title: "Bench", CreatedAt: now, UpdatedAt: now},
+		Messages:  msgs,
+		UpdatedAt: now,
+	}
+}
+
+func BenchmarkProjectionUpsertSearchSync(b *testing.B) {
+	for _, msgCount := range []int{10, 50, 200} {
+		b.Run(fmt.Sprintf("msgs=%d/full_noop", msgCount), func(b *testing.B) {
+			ctx := b.Context()
+			s, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			proj := makeBenchmarkProjection(msgCount)
+			if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var seq int64 = 2
+			for b.Loop() {
+				if err := s.Projections().Upsert(ctx, proj, seq); err != nil {
+					b.Fatal(err)
+				}
+				seq++
+			}
+		})
+
+		b.Run(fmt.Sprintf("msgs=%d/skip", msgCount), func(b *testing.B) {
+			ctx := b.Context()
+			s, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			proj := makeBenchmarkProjection(msgCount)
+			if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var seq int64 = 2
+			for b.Loop() {
+				if err := s.Projections().UpsertWithSearchSync(ctx, proj, seq, SearchSyncPlan{Mode: SearchSyncSkip}); err != nil {
+					b.Fatal(err)
+				}
+				seq++
+			}
+		})
+
+		b.Run(fmt.Sprintf("msgs=%d/targeted_settled", msgCount), func(b *testing.B) {
+			ctx := b.Context()
+			s, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			proj := makeBenchmarkProjection(msgCount)
+			if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+				b.Fatal(err)
+			}
+			lastIdx := len(proj.Messages) - 1
+			targetID := proj.Messages[lastIdx].ID
+			plan := SearchSyncPlan{Mode: SearchSyncMessages, MessageIDs: []domain.MessageID{targetID}}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var seq int64 = 2
+			for b.Loop() {
+				proj.Messages[lastIdx].Text = fmt.Sprintf("Settled revision %d with searchable content", seq)
+				if err := s.Projections().UpsertWithSearchSync(ctx, proj, seq, plan); err != nil {
+					b.Fatal(err)
+				}
+				seq++
+			}
+		})
+	}
+}
+
+func BenchmarkSyncThreadSearchDocs(b *testing.B) {
+	for _, msgCount := range []int{10, 50, 200} {
+		b.Run(fmt.Sprintf("msgs=%d/full_noop", msgCount), func(b *testing.B) {
+			ctx := b.Context()
+			s, err := Open(ctx, filepath.Join(b.TempDir(), "sync-bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			proj := makeBenchmarkProjection(msgCount)
+			if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := syncThreadSearchDocs(ctx, s.DB(), proj); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+
+		b.Run(fmt.Sprintf("msgs=%d/targeted_settled", msgCount), func(b *testing.B) {
+			ctx := b.Context()
+			s, err := Open(ctx, filepath.Join(b.TempDir(), "sync-bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer s.Close()
+			proj := makeBenchmarkProjection(msgCount)
+			if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+				b.Fatal(err)
+			}
+			lastIdx := len(proj.Messages) - 1
+			targetIDs := []domain.MessageID{proj.Messages[lastIdx].ID}
+			b.ReportAllocs()
+			b.ResetTimer()
+			var rev int64 = 1
+			for b.Loop() {
+				proj.Messages[lastIdx].Text = fmt.Sprintf("Settled revision %d with searchable content", rev)
+				if err := syncThreadSearchDocMessages(ctx, s.DB(), proj, targetIDs); err != nil {
+					b.Fatal(err)
+				}
+				rev++
+			}
+		})
+	}
+}

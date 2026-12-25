@@ -131,9 +131,15 @@ func (a *Adapter) cacheDiscoveredSessionFeatures(nativePlan, canCompact bool) {
 	a.catalogMu.Unlock()
 }
 
+func (a *Adapter) cacheCompactSupport(supported bool) {
+	a.catalogMu.Lock()
+	a.discoveredCanCompact = supported
+	a.catalogMu.Unlock()
+}
+
 func hasCompactCommand(cmds []AvailableCommand) bool {
-	return slices.ContainsFunc(cmds, func(c AvailableCommand) bool {
-		return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(c.Name)), "/") == "compact"
+	return slices.ContainsFunc(cmds, func(cmd AvailableCommand) bool {
+		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(cmd.Name), "/"), "compact")
 	})
 }
 
@@ -388,7 +394,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	agentCaps := client.AgentCapabilities()
 	a.cacheDiscoveredCapabilities(agentCaps)
-	negotiatedCaps := buildCapabilities(agentCaps, a.profile(), false, false, false, false)
+	negotiatedCaps := a.Capabilities()
 	now = time.Now().UTC()
 	s.mu.Lock()
 	s.initResp = initResp
@@ -1309,7 +1315,14 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 		}
 		return
 	case "available_commands_update", "current_mode_update", "config_option_update":
-		s.syncDiscoveredCatalog(s.sessionCwd())
+		if s.client != nil {
+			s.syncDiscoveredCatalog(s.sessionCwd())
+		} else if upd.SessionUpdate == "available_commands_update" && s.adapter != nil {
+			s.adapter.cacheCompactSupport(hasCompactCommand(upd.AvailableCommands))
+			s.mu.Lock()
+			s.session.Capabilities = s.adapter.Capabilities()
+			s.mu.Unlock()
+		}
 		s.mu.Lock()
 		pt, nativeID := s.providerThread, s.nativeSessionID
 		s.mu.Unlock()
