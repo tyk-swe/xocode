@@ -21,7 +21,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-const tempFileTTL = 24 * time.Hour
+const (
+	tempFileTTL    = 24 * time.Hour
+	tempFilePrefix = "secret-"
+)
 
 var envVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
@@ -162,8 +165,12 @@ func (s *Store) WriteTempFile(ctx context.Context, value string) (string, error)
 	if err != nil {
 		return "", err
 	}
+	return s.WriteLiteralTempFile(plain)
+}
+
+func (s *Store) WriteLiteralTempFile(value string) (string, error) {
 	s.SweepExpired(tempFileTTL)
-	f, err := os.CreateTemp(s.tempDir, "secret-*")
+	f, err := os.CreateTemp(s.tempDir, tempFilePrefix+"*")
 	if err != nil {
 		return "", fmt.Errorf("secrets store: create temp file: %w", err)
 	}
@@ -173,7 +180,7 @@ func (s *Store) WriteTempFile(ctx context.Context, value string) (string, error)
 		_ = os.Remove(path)
 		return "", fmt.Errorf("secrets store: chmod temp file: %w", err)
 	}
-	if _, err := f.WriteString(plain); err != nil {
+	if _, err := f.WriteString(value); err != nil {
 		_ = f.Close()
 		_ = os.Remove(path)
 		return "", fmt.Errorf("secrets store: write temp file: %w", err)
@@ -201,10 +208,17 @@ func (s *Store) WriteTempFiles(ctx context.Context, values map[string]string) (m
 }
 
 func (s *Store) DeleteTempFile(path string) error {
-	clean := filepath.Clean(strings.TrimSpace(path))
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return fmt.Errorf("secrets store: path %q is outside temp directory", path)
+	}
+	clean := filepath.Clean(trimmed)
 	rel, err := filepath.Rel(s.tempDir, clean)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
 		return fmt.Errorf("secrets store: path %q is outside temp directory", path)
+	}
+	if !strings.HasPrefix(rel, tempFilePrefix) || len(rel) <= len(tempFilePrefix) || strings.HasSuffix(rel, ".secret") {
+		return fmt.Errorf("secrets store: path %q is not a temp secret file", path)
 	}
 	if err := os.Remove(clean); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("secrets store: delete temp file: %w", err)

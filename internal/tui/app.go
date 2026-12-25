@@ -176,6 +176,7 @@ type Model struct {
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
 	execRun     execState
+	composerRev uint64
 	secretUndo  *secretPasteUndo
 }
 
@@ -1456,6 +1457,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 	m.jump = ""
 	if id != m.activeThreadID {
 		m = m.leaveThread()
+		m.composerRev++
 		m.activeProj, m.activeProjShell, m.diff, m.commits = nil, nil, nil, nil
 		m.timeline = m.timeline.Clear()
 		m.resetThreadViewState()

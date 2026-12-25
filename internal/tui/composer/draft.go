@@ -309,7 +309,7 @@ func (m Model) InsertRedacted(segments []RedactedSegment) Model {
 			continue
 		}
 		m.input.InsertString(seg.Text)
-		m.recall = -1
+		m = m.clearRecall()
 		m = m.sync()
 	}
 	return m

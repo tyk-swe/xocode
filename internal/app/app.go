@@ -1028,11 +1028,11 @@ func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 	return res
 }
 
-func (a *App) WriteTempSecret(ctx context.Context, value string) (string, error) {
+func (a *App) WriteTempSecret(_ context.Context, value string) (string, error) {
 	if a.secrets == nil {
 		return "", errors.New("secret store is unavailable")
 	}
-	return a.secrets.WriteTempFile(ctx, value)
+	return a.secrets.WriteLiteralTempFile(value)
 }
 
 func (a *App) DeleteTempSecret(_ context.Context, path string) error {

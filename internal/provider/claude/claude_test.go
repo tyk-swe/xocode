@@ -3310,3 +3310,134 @@ func TestClaudeRateLimitEventEmitsProactiveTelemetryWithoutFalseFailures(t *test
 		t.Fatal("expected EventRateLimitsUpdated for rejected status")
 	}
 }
+
+func TestStartTurnResolvesEnvWithoutHoldingSessionLockAndHonorsCancel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("interrupt and context cancel do not stall", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{})
+		adapter := NewAdapter(Config{
+			InstanceID:    "claude-test",
+			Binary:        "/nonexistent-claude-binary",
+			Env:           []string{"API_KEY=op://Dev/Item/key"},
+			FlushInterval: 5 * time.Millisecond,
+			RevealSecret: func(ctx context.Context, _ string) (string, error) {
+				close(entered)
+				<-ctx.Done()
+				return "", ctx.Err()
+			},
+		})
+		sessHandle, err := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+			ThreadID: domain.NewThreadID(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+		defer sessHandle.Close(context.Background())
+
+		turnCtx, cancelTurn := context.WithCancel(context.Background())
+		defer cancelTurn()
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			startErrCh <- sessHandle.StartTurn(turnCtx, provider.StartTurnInput{
+				ThreadID: domain.NewThreadID(),
+				Message:  provider.TurnMessage{Text: "hello"},
+			})
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for RevealSecret")
+		}
+
+		interruptDone := make(chan error, 1)
+		go func() {
+			interruptDone <- sessHandle.InterruptTurn(context.Background(), provider.InterruptTurnInput{})
+		}()
+		select {
+		case err := <-interruptDone:
+			if err != nil {
+				t.Fatalf("InterruptTurn: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("InterruptTurn stalled while StartTurn was resolving env")
+		}
+
+		cancelTurn()
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected context.Canceled from StartTurn, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("StartTurn did not honor caller context cancellation during env resolution")
+		}
+	})
+
+	t.Run("close does not stall and prevents launch after reveal unblocks", func(t *testing.T) {
+		t.Parallel()
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		adapter := NewAdapter(Config{
+			InstanceID:    "claude-test",
+			Binary:        "/nonexistent-claude-binary",
+			Env:           []string{"API_KEY=op://Dev/Item/key"},
+			FlushInterval: 5 * time.Millisecond,
+			RevealSecret: func(ctx context.Context, _ string) (string, error) {
+				close(entered)
+				select {
+				case <-release:
+					return "resolved-key", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			},
+		})
+		sessHandle, err := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+			ThreadID: domain.NewThreadID(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+
+		startErrCh := make(chan error, 1)
+		go func() {
+			startErrCh <- sessHandle.StartTurn(context.Background(), provider.StartTurnInput{
+				ThreadID: domain.NewThreadID(),
+				Message:  provider.TurnMessage{Text: "hello"},
+			})
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for RevealSecret")
+		}
+
+		closeDone := make(chan error, 1)
+		go func() {
+			closeDone <- sessHandle.Close(context.Background())
+		}()
+		select {
+		case err := <-closeDone:
+			if err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("Close stalled while StartTurn was resolving env")
+		}
+
+		close(release)
+		select {
+		case err := <-startErrCh:
+			if !errors.Is(err, provider.ErrSessionStopped) {
+				t.Fatalf("expected ErrSessionStopped after Close, got %v", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("StartTurn did not return after RevealSecret unblocked")
+		}
+	})
+}

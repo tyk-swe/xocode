@@ -3,9 +3,11 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 )
@@ -17,12 +19,38 @@ type secretPasteUndo struct {
 	tempPaths []string
 }
 
+type secretPasteTarget struct {
+	threadID     domain.ThreadID
+	draftMode    bool
+	drafts       int
+	editingRunID domain.RunID
+	composerRev  uint64
+}
+
 type secretPasteRedactedMsg struct {
+	target    secretPasteTarget
 	raw       string
 	segments  []composer.RedactedSegment
 	tempPaths []string
 	count     int
 	err       error
+}
+
+func (m Model) secretPasteTarget() secretPasteTarget {
+	return secretPasteTarget{
+		threadID:     m.activeThreadID,
+		draftMode:    m.draftMode,
+		drafts:       m.drafts,
+		editingRunID: m.editingQueuedRunID,
+		composerRev:  m.composerRev,
+	}
+}
+
+func (m Model) canApplySecretPaste(target secretPasteTarget) bool {
+	if len(m.dialogs) > 0 || m.diff != nil || m.prompt != nil {
+		return false
+	}
+	return m.secretPasteTarget() == target
 }
 
 func (m Model) pasteToComposer(msg tea.PasteMsg) (Model, tea.Cmd) {
@@ -34,10 +62,10 @@ func (m Model) pasteToComposer(msg tea.PasteMsg) (Model, tea.Cmd) {
 	if len(matches) == 0 {
 		return m.updateComposer(msg)
 	}
-	return m, m.redactPastedSecretsCmd(cleaned, matches)
+	return m, m.redactPastedSecretsCmd(m.secretPasteTarget(), cleaned, matches)
 }
 
-func (m Model) redactPastedSecretsCmd(cleaned string, matches []secrets.Match) tea.Cmd {
+func (m Model) redactPastedSecretsCmd(target secretPasteTarget, cleaned string, matches []secrets.Match) tea.Cmd {
 	backend := m.backend
 	ctx := m.ctx
 	return func() tea.Msg {
@@ -56,7 +84,7 @@ func (m Model) redactPastedSecretsCmd(cleaned string, matches []secrets.Match) t
 				for _, created := range tempPaths {
 					_ = backend.DeleteTempSecret(ctx, created)
 				}
-				return secretPasteRedactedMsg{err: err}
+				return secretPasteRedactedMsg{target: target, err: err}
 			}
 			tempPaths = append(tempPaths, path)
 			segments = append(segments, composer.RedactedSegment{
@@ -69,6 +97,7 @@ func (m Model) redactPastedSecretsCmd(cleaned string, matches []secrets.Match) t
 			segments = append(segments, composer.RedactedSegment{Text: cleaned[cursor:]})
 		}
 		return secretPasteRedactedMsg{
+			target:    target,
 			raw:       cleaned,
 			segments:  segments,
 			tempPaths: tempPaths,
@@ -78,6 +107,9 @@ func (m Model) redactPastedSecretsCmd(cleaned string, matches []secrets.Match) t
 }
 
 func (m Model) applyRedactedSecretPaste(msg secretPasteRedactedMsg) (Model, tea.Cmd) {
+	if !m.canApplySecretPaste(msg.target) {
+		return m, m.deleteTempSecretsCmd(msg.tempPaths)
+	}
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext("Failed to redact pasted secret", msg.err))
 	}
@@ -107,20 +139,23 @@ func (m Model) undoRedactedSecretPaste() (Model, tea.Cmd) {
 	m.secretUndo = nil
 	next, editCmd := m.composer.UndoRedactedPaste(undo.before, undo.cursor, undo.raw)
 	m = m.withComposer(next)
-	var deleteCmd tea.Cmd
-	if m.backend != nil && len(undo.tempPaths) > 0 {
-		backend := m.backend
-		ctx := m.ctx
-		paths := undo.tempPaths
-		deleteCmd = func() tea.Msg {
-			if ctx == nil {
-				ctx = context.Background()
-			}
-			for _, path := range paths {
-				_ = backend.DeleteTempSecret(ctx, path)
-			}
-			return nil
-		}
+	return m, tea.Batch(editCmd, m.deleteTempSecretsCmd(undo.tempPaths), m.setToast(toastInfo, "Restored raw paste"))
+}
+
+func (m Model) deleteTempSecretsCmd(paths []string) tea.Cmd {
+	if m.backend == nil || len(paths) == 0 {
+		return nil
 	}
-	return m, tea.Batch(editCmd, deleteCmd, m.setToast(toastInfo, "Restored raw paste"))
+	backend := m.backend
+	ctx := m.ctx
+	targets := slices.Clone(paths)
+	return func() tea.Msg {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		for _, path := range targets {
+			_ = backend.DeleteTempSecret(ctx, path)
+		}
+		return nil
+	}
 }

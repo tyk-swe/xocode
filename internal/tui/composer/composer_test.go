@@ -630,4 +630,23 @@ func TestRedactedSecretPillsNeverExpandAndUndoRestoresRawPaste(t *testing.T) {
 	if undone.Draft().Text() != "use "+rawSecret {
 		t.Fatalf("UndoRedactedPaste text = %q, want %q", undone.Draft().Text(), "use "+rawSecret)
 	}
+
+	recalledForPaste := newModel().
+		Record(composer.Plain("fix auth bug")).
+		Record(composer.Plain("fix auth tests"))
+	recalledForPaste = typeText(recalledForPaste, "fix")
+	recalledForPaste, ok = recalledForPaste.Recall(-1)
+	if !ok || recalledForPaste.Value() != "fix auth tests" {
+		t.Fatalf("expected prefix recall match, got ok=%v value=%q", ok, recalledForPaste.Value())
+	}
+	recalledForPaste = recalledForPaste.InsertRedacted([]composer.RedactedSegment{
+		{Text: " with "},
+		{Text: pill, Redacted: true},
+	})
+	if _, ok := recalledForPaste.Recall(1); ok {
+		t.Fatal("InsertRedacted must clear active recall state")
+	}
+	if _, ok := recalledForPaste.Recall(-1); ok {
+		t.Fatal("InsertRedacted must clear recall query so unmatched text does not cycle stale prefix matches")
+	}
 }

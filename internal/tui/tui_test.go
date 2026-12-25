@@ -3208,6 +3208,108 @@ func TestPastingPublicEnvVarsPassesThroughWithoutTempFiles(t *testing.T) {
 	}
 }
 
+func TestStaleRedactedSecretPasteIsDiscardedAndCleanedUp(t *testing.T) {
+	t.Parallel()
+	const rawSecret = "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+
+	cases := []struct {
+		name      string
+		setup     func(*testing.T, Model) Model
+		intervene func(*testing.T, Model) Model
+		assert    func(*testing.T, Model, *fakeBackend)
+	}{
+		{
+			name: "thread switch",
+			intervene: func(t *testing.T, m Model) Model {
+				next, open := m.selectThread("thr_2")
+				return runCmd(t, next, open)
+			},
+			assert: func(t *testing.T, m Model, _ *fakeBackend) {
+				if m.ActiveThreadID() != "thr_2" {
+					t.Fatalf("expected active thread thr_2, got %q", m.ActiveThreadID())
+				}
+				if got := m.composer.Draft().Text(); got != "" {
+					t.Fatalf("stale paste mutated thr_2 composer: %q", got)
+				}
+			},
+		},
+		{
+			name: "composer edit",
+			intervene: func(t *testing.T, m Model) Model {
+				return typeText(t, m, "typed later")
+			},
+			assert: func(t *testing.T, m Model, _ *fakeBackend) {
+				if got := m.composer.Draft().Text(); got != "typed later" {
+					t.Fatalf("stale paste mutated edited composer: %q", got)
+				}
+			},
+		},
+		{
+			name: "prompt submit",
+			setup: func(t *testing.T, m Model) Model {
+				return typeText(t, m, "send me first")
+			},
+			intervene: func(t *testing.T, m Model) Model {
+				return sendKey(t, m, press(tea.KeyEnter))
+			},
+			assert: func(t *testing.T, m Model, fb *fakeBackend) {
+				if got := m.composer.Draft().Text(); got != "" {
+					t.Fatalf("stale paste mutated submitted composer: %q", got)
+				}
+				if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "send me first" {
+					t.Fatalf("unexpected sent messages: %+v", fb.sentMessages)
+				}
+			},
+		},
+		{
+			name: "modal open",
+			intervene: func(t *testing.T, m Model) Model {
+				return sendKey(t, m, press('o', tea.ModCtrl))
+			},
+			assert: func(t *testing.T, m Model, _ *fakeBackend) {
+				if len(m.dialogs) == 0 {
+					t.Fatal("expected modal dialog to remain open")
+				}
+				if got := m.composer.Draft().Text(); got != "" {
+					t.Fatalf("stale paste mutated composer while modal was open: %q", got)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fb := newFakeBackend()
+			m := bootModel(t, fb, 140, 36)
+			defer m.Close()
+
+			if tc.setup != nil {
+				m = tc.setup(t, m)
+			}
+			next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+			m = next.(Model)
+			if pasteCmd == nil {
+				t.Fatal("expected async secret redaction command")
+			}
+
+			m = tc.intervene(t, m)
+			m = runCmd(t, m, pasteCmd)
+
+			tc.assert(t, m, fb)
+			if m.secretUndo != nil {
+				t.Fatal("stale paste must not set secretUndo")
+			}
+			if len(fb.tempSecrets) != 0 {
+				t.Fatalf("expected stale temp secret to be removed, remaining=%+v", fb.tempSecrets)
+			}
+			if len(fb.deletedTempSecrets) != 1 || !strings.HasPrefix(fb.deletedTempSecrets[0], "/tmp/xocode-test-secrets/secret-") {
+				t.Fatalf("expected 1 stale temp secret deleted, got %v", fb.deletedTempSecrets)
+			}
+		})
+	}
+}
+
 const helpIntro = "Press ctrl+p to search every command"
 
 func assertStrictFrameBounds(t *testing.T, label, view string, width, height int) {

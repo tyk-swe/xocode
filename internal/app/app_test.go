@@ -1917,9 +1917,37 @@ func TestTUIBackendTempSecretLifecycle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	var opHits atomic.Int32
+	connectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opHits.Add(1)
+		switch r.URL.Path {
+		case "/v1/vaults":
+			_, _ = w.Write([]byte(`[{"id":"v1","name":"Vault"}]`))
+		case "/v1/vaults/v1/items":
+			_, _ = w.Write([]byte(`[{"id":"i1","title":"Item"}]`))
+		case "/v1/vaults/v1/items/i1":
+			_, _ = w.Write([]byte(`{"fields":[{"id":"f1","label":"field","value":"leaked-op-secret"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer connectServer.Close()
+
+	opClient := secrets.NewOnePassword(func(key string) string {
+		switch key {
+		case "OP_CONNECT_HOST":
+			return connectServer.URL
+		case "OP_CONNECT_TOKEN":
+			return "test-connect-token"
+		default:
+			return ""
+		}
+	})
+
 	homeDir := t.TempDir()
 	a := openTestApp(t, ctx,
 		app.WithHomeDir(homeDir),
+		app.WithOnePassword(opClient),
 		app.WithExtraAdapters(mock.New()),
 		app.WithWorkerPollInterval(10*time.Millisecond),
 	)
@@ -1941,6 +1969,19 @@ func TestTUIBackendTempSecretLifecycle(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected temp secret to be deleted, stat err = %v", err)
 	}
+
+	const opRef = "op://Vault/Item/field"
+	opPath, err := backend.WriteTempSecret(ctx, opRef)
+	check.NoError(t, err, "WriteTempSecret literal op://")
+	opContent, err := os.ReadFile(opPath)
+	check.NoError(t, err, "ReadFile literal op://")
+	if string(opContent) != opRef {
+		t.Fatalf("UIWriteTempSecret must write op:// literally, got %q", string(opContent))
+	}
+	if opHits.Load() != 0 {
+		t.Fatalf("UIWriteTempSecret must not resolve 1Password references, got %d requests", opHits.Load())
+	}
+	check.NoError(t, backend.DeleteTempSecret(ctx, opPath), "DeleteTempSecret literal op://")
 }
 
 func TestDoctorPrunesOrphanAttachmentsAndCancelledDispatchCleansUp(t *testing.T) {

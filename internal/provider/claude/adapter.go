@@ -525,7 +525,61 @@ func (s *Session) ResumeThread(_ context.Context, input provider.ResumeThreadInp
 	return pt, nil
 }
 
-func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, error) {
+func (s *Session) ensureClient(ctx context.Context, input provider.StartTurnInput) (*Client, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, provider.ErrSessionStopped
+	}
+	if s.activeTurn != nil && !s.activeTurn.settled.Load() {
+		s.mu.Unlock()
+		return nil, &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassValidationError,
+			Message: "another Claude turn is already active on this session",
+		}
+	}
+	if s.client != nil {
+		select {
+		case <-s.client.Done():
+			s.client = nil
+		default:
+			client := s.client
+			s.runtimePolicy = input.RuntimePolicy
+			s.mu.Unlock()
+			return client, nil
+		}
+	}
+	env := s.adapter.cfg.Env
+	reveal := s.adapter.cfg.RevealSecret
+	s.mu.Unlock()
+
+	resolvedEnv, err := provider.ResolveEnvSlice(ctx, env, reveal)
+	if err != nil {
+		return nil, claudeErr(domain.FailureClassProviderError, true, err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, provider.ErrSessionStopped
+	}
+	if s.activeTurn != nil && !s.activeTurn.settled.Load() {
+		return nil, &provider.AdapterError{
+			Driver:  domain.DriverClaude,
+			Class:   domain.FailureClassValidationError,
+			Message: "another Claude turn is already active on this session",
+		}
+	}
+	client, err := s.ensureClientLocked(input, resolvedEnv)
+	if err != nil {
+		return nil, claudeErr(domain.FailureClassTransportError, true, err)
+	}
+	s.runtimePolicy = input.RuntimePolicy
+	return client, nil
+}
+
+func (s *Session) ensureClientLocked(input provider.StartTurnInput, resolvedEnv []string) (*Client, error) {
 	if s.client != nil {
 		select {
 		case <-s.client.Done():
@@ -552,16 +606,8 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	launchSettings := maps.Clone(settings)
 	delete(launchSettings, effortSetting)
 
-	resolvedEnv, err := provider.ResolveEnvSlice(context.Background(), s.adapter.cfg.Env, s.adapter.cfg.RevealSecret)
-	if err != nil {
-		return nil, &provider.AdapterError{
-			Driver:  domain.DriverClaude,
-			Class:   domain.FailureClassProviderError,
-			Message: err.Error(),
-			Err:     err,
-		}
-	}
 	sessionEnv := provider.MergeSessionEnv(resolvedEnv, s.sessionEnv)
+
 	opts := LaunchOptions{
 		Binary:          s.adapter.cfg.Binary,
 		ExtraArgs:       s.adapter.cfg.ExtraArgs,
@@ -638,28 +684,11 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		return claudeErr(domain.FailureClassValidationError, true, err)
 	}
 
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return provider.ErrSessionStopped
-	}
-	if s.activeTurn != nil && !s.activeTurn.settled.Load() {
-		s.mu.Unlock()
-		return &provider.AdapterError{
-			Driver:  domain.DriverClaude,
-			Class:   domain.FailureClassValidationError,
-			Message: "another Claude turn is already active on this session",
-		}
-	}
-
 	requestedModel := provider.NormalizeModelSlug(input.ModelSelection.Model)
-	client, err := s.ensureClientLocked(input)
+	client, err := s.ensureClient(ctx, input)
 	if err != nil {
-		s.mu.Unlock()
-		return claudeErr(domain.FailureClassTransportError, true, err)
+		return err
 	}
-	s.runtimePolicy = input.RuntimePolicy
-	s.mu.Unlock()
 
 	if err := s.applySelection(ctx, client, requestedModel, flagSettings(parsedOpts)); err != nil {
 		return claudeErr(domain.FailureClassProviderError, true, err)
