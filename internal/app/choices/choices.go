@@ -61,7 +61,7 @@ func selectDefaultProvider(
 	if projectDefault != "" && slices.Contains(providers, projectDefault) {
 		return projectDefault
 	}
-	if cfg.HasExplicitDefaultProvider() && slices.Contains(providers, cfg.Defaults.Provider) {
+	if (cfg.HasExplicitDefaultProvider() || cfg.HasExplicitDefaultModel()) && slices.Contains(providers, cfg.Defaults.Provider) {
 		return cfg.Defaults.Provider
 	}
 	if len(available) > 0 {

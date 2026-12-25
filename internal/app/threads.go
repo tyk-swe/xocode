@@ -249,7 +249,32 @@ func (a *App) GetThread(ctx context.Context, id domain.ThreadID) (domain.ThreadP
 func (a *App) SubscribeAll() *orchestrator.Subscription { return a.engine.SubscribeAll() }
 
 func (a *App) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
-	return a.registry.Probe(ctx, id)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gen := a.probeCacheGeneration()
+	res, err := a.registry.Probe(ctx, id)
+	if err != nil {
+		return provider.ProbeResult{}, err
+	}
+	a.probeCacheMu.Lock()
+	entry, ok := a.probeCache[id]
+	if ok && entry.modelsDiscovered {
+		if len(entry.probe.Models) > 0 {
+			res.Models = cloneModelInfos(entry.probe.Models)
+		}
+		if entry.probe.DefaultModel != "" {
+			res.DefaultModel = entry.probe.DefaultModel
+		}
+	}
+	if ctx.Err() == nil && a.probeCacheGen == gen {
+		a.probeCache[id] = cachedProbeEntry{
+			probe:            cloneProbeResult(res),
+			modelsDiscovered: ok && entry.modelsDiscovered,
+		}
+	}
+	a.probeCacheMu.Unlock()
+	return res, nil
 }
 
 type CreateThreadInput struct {

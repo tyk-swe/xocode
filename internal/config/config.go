@@ -556,6 +556,16 @@ func LoadFromDir(homeDir string) (Config, error) {
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
 
+	return parseConfig(homeDir, path, data)
+}
+
+func Parse(homeDir string, data []byte) (Config, error) {
+	return parseConfig(homeDir, ConfigPath(homeDir), data)
+}
+
+func parseConfig(homeDir, path string, data []byte) (Config, error) {
+	cfg := DefaultConfig(homeDir)
+
 	var parsed Config
 	md, err := toml.Decode(string(data), &parsed)
 	if err != nil {
@@ -975,17 +985,31 @@ func (c Config) HasExplicitDefaultProvider() bool {
 	return c.Defaults.Provider != "" && c.Defaults.Provider != builtin.Defaults.Provider
 }
 
+func (c Config) HasExplicitDefaultModel() bool {
+	if c.Explicit.Tracked {
+		return c.Explicit.Model
+	}
+	builtin := DefaultConfig(c.HomeDir)
+	return c.Defaults.Model != "" && c.Defaults.Model != builtin.Defaults.Model
+}
+
 func (c Config) ForTOMLEncode() Config {
 	out := c
-	if out.Explicit.Tracked {
-		if !out.Explicit.Provider {
-			out.Defaults.Provider = ""
-		}
-		if !out.Explicit.Model {
-			out.Defaults.Model = ""
-		}
+	if !out.HasExplicitDefaultProvider() {
+		out.Defaults.Provider = ""
+	}
+	if !out.HasExplicitDefaultModel() {
+		out.Defaults.Model = ""
 	}
 	return out
+}
+
+func Encode(cfg Config) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(cfg.ForTOMLEncode()); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 func Save(cfg Config) (retErr error) {
@@ -1135,6 +1159,7 @@ func Init(homeDir string, force bool) (Config, error) {
 			}
 		}
 		cfg := DefaultConfig(dir)
+		cfg.Explicit = GlobalExplicit{Tracked: true}
 		if err := Save(cfg); err != nil {
 			return err
 		}

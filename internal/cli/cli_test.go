@@ -4984,3 +4984,46 @@ func TestCLIDoctorUnhealthyLiveProviderReloadAndDisabledProviderOutput(t *testin
 		t.Fatalf("expected db_path change to print restart warning, got stderr: %q", dbStderr)
 	}
 }
+
+func TestCLIConfigInitPreservesAutomaticProviderFallback(t *testing.T) {
+	binDir := t.TempDir()
+	gitPath, err := exec.LookPath("git")
+	check.NoError(t, err, "find git")
+	check.NoError(t, os.Symlink(gitPath, filepath.Join(binDir, filepath.Base(gitPath))), "symlink git")
+	t.Setenv("PATH", binDir)
+
+	assertFallback := func(t *testing.T, home string) {
+		t.Helper()
+		cfg, err := config.LoadFromDir(home)
+		check.NoError(t, err, "LoadFromDir")
+		if cfg.Explicit.Provider || cfg.HasExplicitDefaultProvider() {
+			t.Fatalf("expected Explicit.Provider=false after config init, got %+v", cfg.Explicit)
+		}
+		a, err := app.Open(context.Background(), app.WithHomeDir(home), app.WithExtraAdapters(mock.New(mock.WithInstanceID("codex"))))
+		check.NoError(t, err, "app.Open")
+		defer func() { _ = a.Close(context.Background()) }()
+		sel, err := a.ResolveModelSelection(nil, "", "")
+		check.NoError(t, err, "ResolveModelSelection")
+		if sel.InstanceID != "codex" {
+			t.Fatalf("expected automatic fallback to codex after config init, got %+v", sel)
+		}
+	}
+
+	offlineHome := t.TempDir()
+	mustRunCLI(t, offlineHome, nil, "config", "init")
+	assertFallback(t, offlineHome)
+
+	onlineHome := t.TempDir()
+	srv := serveTest(t, onlineHome, app.WithDisableCheckpoints(true))
+	mustRunCLI(t, onlineHome, nil, "config", "init")
+	mustRunCLI(t, onlineHome, nil, "config", "set", "defaults.theme", "dark")
+	check.NoError(t, srv.Close(), "stop server")
+	assertFallback(t, onlineHome)
+
+	mustRunCLI(t, onlineHome, nil, "config", "set", "defaults.provider", "claude")
+	explicitCfg, err := config.LoadFromDir(onlineHome)
+	check.NoError(t, err, "LoadFromDir after explicit provider set")
+	if !explicitCfg.Explicit.Provider || !explicitCfg.HasExplicitDefaultProvider() {
+		t.Fatalf("expected Explicit.Provider=true after config set defaults.provider claude, got %+v", explicitCfg.Explicit)
+	}
+}

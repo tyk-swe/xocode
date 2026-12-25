@@ -22,6 +22,7 @@ type OrchestratorAgentRunner struct {
 	engine   *orchestrator.Engine
 	registry *provider.Registry
 	cfg      config.Config
+	prober   adapterProber
 }
 
 var _ workflow.AgentRunner = (*OrchestratorAgentRunner)(nil)
@@ -69,7 +70,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		return workflow.AgentStepResult{}, err
 	}
 
-	modelSel, err := resolveModelSelection(ctx, r.cfg, r.registry, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
+	modelSel, err := resolveModelSelection(ctx, r.cfg, r.registry, r.prober, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}
