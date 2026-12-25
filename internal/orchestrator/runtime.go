@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -21,8 +22,12 @@ type Runtime struct {
 	runsService        *Runs
 	threadsService     *Threads
 	transfersService   *Transfers
+	workspacesService  *Workspaces
 	checkpoints        *checkpoint.Store
 	disableCheckpoints bool
+	globalHooks        func() []config.HookConfig
+	repoHookCacheMu    sync.Mutex
+	repoHookCache      map[domain.ProjectID]repoHookCacheEntry
 	interruptTimeout   time.Duration
 	registry           *provider.Registry
 	secretMu           sync.Mutex

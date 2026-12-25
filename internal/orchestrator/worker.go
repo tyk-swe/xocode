@@ -28,19 +28,22 @@ var controlEffectTypes = []domain.OutboxEffectType{
 }
 
 type EffectOutcome struct {
-	EffectID       domain.EffectID
-	ThreadID       domain.ThreadID
-	Type           domain.OutboxEffectType
-	Succeeded      bool
-	RunID          *domain.RunID
-	AttemptID      *domain.RunAttemptID
-	MessageID      *domain.MessageID
-	RequestID      *domain.RuntimeRequestID
-	ModelSelection *domain.ModelSelection
-	SteerDeclined  bool
-	SessionGone    bool
-	Error          string
-	Failure        *domain.ProviderFailure
+	EffectID               domain.EffectID
+	ThreadID               domain.ThreadID
+	Type                   domain.OutboxEffectType
+	Succeeded              bool
+	RunID                  *domain.RunID
+	AttemptID              *domain.RunAttemptID
+	MessageID              *domain.MessageID
+	RequestID              *domain.RuntimeRequestID
+	ModelSelection         *domain.ModelSelection
+	HookEvent              domain.LifecycleHookEvent
+	HookContinueCheckpoint bool
+	Reason                 string
+	SteerDeclined          bool
+	SessionGone            bool
+	Error                  string
+	Failure                *domain.ProviderFailure
 }
 
 type inFlightStart struct {
@@ -106,6 +109,7 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 			domain.EffectProjectSettleScripts: engine.Workspaces.handleProjectSettleScripts,
 			domain.EffectWorkspacePrepare:     engine.Workspaces.handleWorkspacePrepare,
 			domain.EffectThreadTitleGenerate:  engine.Threads.handleThreadTitleGenerate,
+			domain.EffectLifecycleHookRun:     engine.Runtime.handleLifecycleHookRun,
 		},
 		workerCount:   workerCount,
 		pollInterval:  pollInterval,
@@ -313,7 +317,8 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 		domain.EffectProviderTurnInterrupt,
 		domain.EffectRuntimeRequestRespond,
 		domain.EffectProviderThreadRollback,
-		domain.EffectThreadTitleGenerate:
+		domain.EffectThreadTitleGenerate,
+		domain.EffectLifecycleHookRun:
 		return false
 	default:
 		return true

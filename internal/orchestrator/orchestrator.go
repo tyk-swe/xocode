@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -29,6 +30,7 @@ type EngineConfig struct {
 	Attachments          AttachmentRemover
 	Tools                ToolGateway
 	TextGen              TitleTextGenerator
+	GlobalHooks          func() []config.HookConfig
 }
 
 type Engine struct {
@@ -173,8 +175,11 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		runsService:        &e.Runs,
 		threadsService:     &e.Threads,
 		transfersService:   &e.Transfers,
+		workspacesService:  &e.Workspaces,
 		checkpoints:        cpStore,
 		disableCheckpoints: cfg.DisableCheckpoints,
+		globalHooks:        cfg.GlobalHooks,
+		repoHookCache:      make(map[domain.ProjectID]repoHookCacheEntry),
 		interruptTimeout:   interruptTimeout,
 		registry:           cfg.Registry,
 		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),

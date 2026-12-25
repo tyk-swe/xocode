@@ -161,6 +161,7 @@ type RepoConfig struct {
 	WorktreeSparsePatterns string                    `toml:"worktree_sparse_patterns_path,omitempty" json:"worktreeSparsePatternsPath,omitempty"`
 	Instructions           RepoInstructions          `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
+	Hooks                  []HookConfig              `toml:"hooks,omitempty" json:"hooks,omitempty"`
 }
 
 func RepoConfigPath(workspaceRoot string) string {
@@ -196,6 +197,27 @@ func RepoScriptsHash(scripts []domain.ProjectScript) (string, error) {
 	return HashBytes(raw), nil
 }
 
+func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig) (string, error) {
+	if len(scripts) == 0 && len(hooks) == 0 {
+		return "", nil
+	}
+	if len(hooks) == 0 {
+		return RepoScriptsHash(scripts)
+	}
+	payload := struct {
+		Scripts []domain.ProjectScript `json:"scripts,omitempty"`
+		Hooks   []HookConfig           `json:"hooks,omitempty"`
+	}{
+		Scripts: scripts,
+		Hooks:   NormalizeHooks(hooks),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return HashBytes(raw), nil
+}
+
 func ValidateRepoConfig(cfg RepoConfig) error {
 	if len(cfg.Scripts) > MaxRepoScripts {
 		return fmt.Errorf("xocode.toml defines %d scripts, exceeding the maximum of %d", len(cfg.Scripts), MaxRepoScripts)
@@ -211,6 +233,9 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 			return fmt.Errorf("xocode.toml defines duplicate script name %q", name)
 		}
 		seen[name] = struct{}{}
+	}
+	if err := ValidateHooks(RepoConfigFileName, cfg.Hooks); err != nil {
+		return err
 	}
 	if sparse := strings.TrimSpace(cfg.WorktreeSparsePatterns); sparse != "" {
 		if filepath.IsAbs(sparse) {
@@ -260,10 +285,11 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	parsed.DefaultProvider = domain.ProviderInstanceID(strings.TrimSpace(string(parsed.DefaultProvider)))
 	parsed.DefaultModel = strings.TrimSpace(parsed.DefaultModel)
 	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
+	parsed.Hooks = NormalizeHooks(parsed.Hooks)
 	if err := ValidateRepoConfig(parsed); err != nil {
 		return RepoConfig{}, "", true, err
 	}
-	hash, err := RepoScriptsHash(parsed.ToProjectScripts())
+	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks)
 	if err != nil {
 		return RepoConfig{}, "", true, fmt.Errorf("hash scripts in %s: %w", path, err)
 	}
@@ -301,6 +327,7 @@ type ResolvedProjectSettings struct {
 	WorktreeSparsePatterns ResolvedSetting[string]                `json:"worktreeSparsePatternsPath"`
 	Instructions           ResolvedSetting[RepoInstructions]      `json:"instructions"`
 	Scripts                []ResolvedProjectScript                `json:"scripts"`
+	Hooks                  []ResolvedHook                         `json:"hooks,omitempty"`
 }
 
 func globalHasExplicitUseWorktree(cfg Config) bool {
@@ -356,7 +383,7 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.RepoConfigPath = RepoConfigPath(project.WorkspaceRoot)
 	}
 	repoScripts := repoCfg.ToProjectScripts()
-	if !repoFound || len(repoScripts) == 0 {
+	if !repoFound || (len(repoScripts) == 0 && len(repoCfg.Hooks) == 0) {
 		res.RepoScriptsTrusted = true
 	} else {
 		res.RepoScriptsTrusted = project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash
@@ -436,5 +463,6 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 	}
 
 	res.Scripts = MergeProjectScripts(repoScripts, project.Scripts)
+	res.Hooks = MergeHooks(globalCfg.Hooks, repoCfg.Hooks)
 	return res
 }

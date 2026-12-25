@@ -440,6 +440,7 @@ type Config struct {
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
+	Hooks                       []HookConfig                                         `toml:"hooks,omitempty" json:"hooks,omitempty"`
 }
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
@@ -670,6 +671,12 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 	}
 	if len(parsed.DisabledSkills) > 0 {
 		cfg.DisabledSkills = slices.Clone(parsed.DisabledSkills)
+	}
+	if len(parsed.Hooks) > 0 {
+		cfg.Hooks = NormalizeHooks(parsed.Hooks)
+		if err := ValidateHooks(ConfigFileName, cfg.Hooks); err != nil {
+			return Config{}, err
+		}
 	}
 	cfg.Defaults.Provider = cmp.Or(parsed.Defaults.Provider, cfg.Defaults.Provider)
 	explicitDefaultModel := strings.TrimSpace(parsed.Defaults.Model)
@@ -974,6 +981,9 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("invalid mcp_servers.%s: %w", rawName, err)
 		}
 	}
+	if err := ValidateHooks(ConfigFileName, cfg.Hooks); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1276,5 +1286,6 @@ func (c Config) Clone() Config {
 		}
 	}
 	out.DisabledSkills = slices.Clone(c.DisabledSkills)
+	out.Hooks = slices.Clone(c.Hooks)
 	return out
 }
