@@ -33,6 +33,7 @@ type EngineConfig struct {
 	TextGen              TitleTextGenerator
 	GlobalHooks          func() []config.HookConfig
 	SessionEnv           SessionEnvResolver
+	PermissionRules      PermissionRuleManager
 }
 
 type Engine struct {
@@ -189,6 +190,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),
 		sessions:           e.sessions,
 		setupTimeout:       setupTimeout,
+		permissionRules:    cfg.PermissionRules,
 	}
 	e.commandExecutor.cancelStart = e.worker.CancelInFlightStart
 	e.commandExecutor.respondSecret = e.Runtime.RespondSecretRequest

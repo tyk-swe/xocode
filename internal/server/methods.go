@@ -198,6 +198,15 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.SetFavoriteModel, func(ctx context.Context, in rpc.SetFavoriteModelInput) ([]domain.ModelRef, error) {
 		return a.SetFavoriteModel(ctx, in.Ref, in.Favorite)
 	})
+	handle(mux, rpc.ListPermissionRules, func(ctx context.Context, in domain.ProjectID) ([]domain.ResolvedPermissionRule, error) {
+		return a.ListPermissionRules(ctx, in)
+	})
+	handle(mux, rpc.AddPermissionRule, func(ctx context.Context, in rpc.MutatePermissionRuleInput) ([]domain.ResolvedPermissionRule, error) {
+		return a.AddPermissionRule(ctx, in.ProjectID, in.Tier, in.Rule)
+	})
+	handle(mux, rpc.RemovePermissionRule, func(ctx context.Context, in rpc.MutatePermissionRuleInput) ([]domain.ResolvedPermissionRule, error) {
+		return a.RemovePermissionRule(ctx, in.ProjectID, in.Tier, in.Rule)
+	})
 	handle(mux, rpc.SetIssueTracker, func(ctx context.Context, in rpc.SetIssueTrackerInput) (domain.Project, error) {
 		return a.SetIssueTracker(ctx, in.Project, in.Tracker, in.Token)
 	})

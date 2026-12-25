@@ -46,6 +46,7 @@ type threadChange struct {
 	driver         domain.ProviderDriverKind
 	cancelStart    *domain.RunID
 	secret         *domain.RuntimeRequestRespondCommand
+	persistRule    *domain.PermissionRule
 	now            time.Time
 	proj           *domain.ThreadProjection
 	events         []domain.DomainEvent

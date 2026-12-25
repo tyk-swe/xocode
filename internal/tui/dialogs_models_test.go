@@ -640,3 +640,87 @@ func TestModelsDialogModeAdjustedProviderSwitch(t *testing.T) {
 		t.Fatalf("thread after confirmed switch = %+v", thread)
 	}
 }
+
+func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
+	t.Parallel()
+
+	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-claude", Model: "sc-primary"}, func(fb *fakeBackend) {
+		fb.permissionRules = []domain.ResolvedPermissionRule{
+			{
+				Rule:   domain.PermissionRule{Name: "allow-go-test", Action: domain.PermissionRuleAllow, Kind: domain.RequestKindCommand, CommandPrefix: "go test"},
+				Tier:   domain.PermissionRuleTierProject,
+				Active: true,
+			},
+			{
+				Rule:   domain.PermissionRule{Name: "deny-rm-rf", Action: domain.PermissionRuleDeny, Kind: domain.RequestKindCommand, CommandPrefix: "rm -rf"},
+				Tier:   domain.PermissionRuleTierGlobal,
+				Active: true,
+			},
+			{
+				Rule:      domain.PermissionRule{Name: "repo-lint", Action: domain.PermissionRuleAllow, Kind: domain.RequestKindCommand, CommandPrefix: "make lint"},
+				Tier:      domain.PermissionRuleTierRepo,
+				Active:    false,
+				Untrusted: true,
+			},
+		}
+	})
+
+	m = leader(t, m, 'p')
+	view := screen(m)
+	for _, want := range []string{"Runtime mode", "Supervised", "Project rules", "allow-go-test", "Global rules", "deny-rm-rf", "Repo rules", "repo-lint", "repo · untrusted"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected /permissions dialog to show %q, got:\n%s", want, view)
+		}
+	}
+
+	m = sendKey(t, m, press('a', tea.ModCtrl))
+	formView := screen(m)
+	if !strings.Contains(formView, "Add permission rule") {
+		t.Fatalf("expected Add permission rule form, got:\n%s", formView)
+	}
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = typeText(t, m, "git status")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.permissionRules) != 4 {
+		t.Fatalf("expected 4 rules after adding via form, got %+v", fb.permissionRules)
+	}
+
+	m = typeText(t, m, "allow-go-test")
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if slices.ContainsFunc(fb.permissionRules, func(r domain.ResolvedPermissionRule) bool { return r.Rule.Name == "allow-go-test" }) {
+		t.Fatalf("expected allow-go-test to be deleted, remaining: %+v", fb.permissionRules)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEsc))
+	m = leader(t, m, 'p')
+	m = typeText(t, m, "repo-lint")
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if !strings.Contains(screen(m), "xocode.toml") {
+		t.Fatalf("expected deleting repo rule to explain xocode.toml, got:\n%s", screen(m))
+	}
+
+	_, mPi := bootWithSelection(t, domain.ModelSelection{InstanceID: "pi", Model: "pi-1"}, func(fb *fakeBackend) {
+		fb.providers = append(fb.providers, provider.ProbeResult{
+			InstanceID:  "pi",
+			Driver:      domain.DriverPi,
+			DisplayName: "Pi",
+			Installed:   true,
+			Available:   true,
+			Capabilities: domain.ProviderCapabilities{
+				RuntimePolicy: domain.RuntimePolicyCapabilities{
+					Enforcement:           domain.RuntimePolicyNative,
+					SupportedRuntimeModes: []domain.RuntimeMode{domain.RuntimeModeFullAccess},
+				},
+			},
+			Models: []provider.ModelInfo{{ID: "pi-1", DisplayName: "Pi 1"}},
+		})
+	})
+	mPi = leader(t, mPi, 'p')
+	if !strings.Contains(screen(mPi), "intercepted prompts") {
+		t.Fatalf("expected Pi provider note in /permissions, got:\n%s", screen(mPi))
+	}
+}

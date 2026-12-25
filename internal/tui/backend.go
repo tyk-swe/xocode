@@ -282,6 +282,9 @@ type Backend interface {
 	SetTheme(ctx context.Context, theme string) error
 	ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error)
 	SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error)
+	ListPermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, error)
+	AddPermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error)
+	RemovePermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error)
 	Doctor(ctx context.Context, fix bool) (DoctorReport, error)
 	ListACPRegistryAgents(ctx context.Context) ([]ACPRegistryAgent, error)
 	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)

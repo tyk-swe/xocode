@@ -142,6 +142,17 @@ type SetFavoriteModelInput struct {
 
 const SetFavoriteModel Method[SetFavoriteModelInput, []domain.ModelRef] = "SetFavoriteModel"
 
+const ListPermissionRules Method[domain.ProjectID, []domain.ResolvedPermissionRule] = "ListPermissionRules"
+
+type MutatePermissionRuleInput struct {
+	ProjectID domain.ProjectID
+	Tier      domain.PermissionRuleTier
+	Rule      domain.PermissionRule
+}
+
+const AddPermissionRule Method[MutatePermissionRuleInput, []domain.ResolvedPermissionRule] = "AddPermissionRule"
+const RemovePermissionRule Method[MutatePermissionRuleInput, []domain.ResolvedPermissionRule] = "RemovePermissionRule"
+
 type SetIssueTrackerInput struct {
 	Project domain.Project
 	Tracker domain.IssueTracker

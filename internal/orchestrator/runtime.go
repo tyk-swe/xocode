@@ -34,6 +34,7 @@ type Runtime struct {
 	secretWaiters      map[domain.RuntimeRequestID]chan SecretResponse
 	sessions           *SessionManager
 	setupTimeout       time.Duration
+	permissionRules    PermissionRuleManager
 }
 
 type runtimePolicyUpdate struct {
@@ -45,14 +46,47 @@ type runtimePolicyUpdate struct {
 }
 
 func (e *Runtime) respondRuntimeRequest(ctx context.Context, cmd domain.RuntimeRequestRespondCommand) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
-
+	var persistRule *domain.PermissionRule
+	var persistReq *domain.RuntimeRequest
+	var projectID domain.ProjectID
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
 		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return err
 		}
-		return e.policy.DecideRuntimeRequestRespond(change, cmd, adapter.Capabilities())
+		if err := e.policy.DecideRuntimeRequestRespond(change, cmd, adapter.Capabilities()); err != nil {
+			return err
+		}
+		if change.persistRule != nil {
+			rule := *change.persistRule
+			persistRule = &rule
+			projectID = change.proj.Thread.ProjectID
+			if target := findByID(change.proj.RuntimeRequests, cmd.RequestID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID }); target != nil {
+				reqCopy := *target
+				persistReq = &reqCopy
+			}
+		}
+		return nil
 	})
+	if err != nil {
+		return receipt, err
+	}
+	if persistRule != nil && persistReq != nil {
+		level, text := "warning", fmt.Sprintf("Could not save Always allow rule %q; approved for this session instead", persistRule.DisplayName())
+		if e.permissionRules != nil {
+			if tier, saveErr := e.permissionRules.SavePermissionRule(ctx, projectID, *persistRule); saveErr == nil {
+				level = "info"
+				text = fmt.Sprintf("Saved Always allow rule %q (%s)", persistRule.DisplayName(), tier)
+			} else {
+				text = fmt.Sprintf("Could not save Always allow rule %q (%v); approved for this session instead", persistRule.DisplayName(), saveErr)
+			}
+		}
+		noticeCmdID := domain.CommandID("cmd_perm_rule_notice_" + string(receipt.CommandID))
+		_, _ = e.amendThread(ctx, cmd.ThreadID, noticeCmdID, domain.CmdRuntimeRequestRespond, func(change *threadChange) error {
+			return change.emitItem(permissionRuleNotice(change, *persistReq, level, text))
+		})
+	}
+	return receipt, nil
 }
 
 func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd domain.RuntimeRequestRespondCommand, caps domain.ProviderCapabilities) error {
@@ -112,11 +146,26 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		}
 		return p.maybeStartGoalContinuation(change)
 	}
+
+	effectDecision := cmd.Decision
+	if cmd.Decision != nil && *cmd.Decision == domain.ApprovalAcceptAlways {
+		sessionDecision := domain.ApprovalAcceptForSession
+		effectDecision = &sessionDecision
+		toolItem := findRequestToolItem(change.proj, *target)
+		if rule, ok := domain.DeriveAllowRuleForRequest(*target, toolItem); ok {
+			change.persistRule = &rule
+		} else {
+			if err := change.emitItem(permissionRuleNotice(change, *target, "warning", "Could not save Always allow rule for this request; approved for this session instead")); err != nil {
+				return err
+			}
+		}
+	}
+
 	reqID := cmd.RequestID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 		Type:      domain.EffectRuntimeRequestRespond,
 		RequestID: &reqID,
-		Decision:  cmd.Decision,
+		Decision:  effectDecision,
 		Feedback:  cmd.Feedback,
 		Answers:   cmd.Answers,
 	})

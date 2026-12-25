@@ -37,6 +37,11 @@ type (
 		favorites []domain.ModelRef
 		err       error
 	}
+	permissionRulesLoadedMsg struct {
+		rules  []domain.ResolvedPermissionRule
+		notice string
+		err    error
+	}
 	themeSavedMsg struct {
 		theme string
 		err   error
@@ -255,6 +260,35 @@ func (m Model) setFavoriteCmd(ref domain.ModelRef, favorite bool) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		favorites, err := b.SetFavoriteModel(ctx, ref, favorite)
 		return favoritesLoadedMsg{favorites: favorites, err: err}
+	})
+}
+
+func (m Model) loadPermissionRulesCmd(projectID domain.ProjectID) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		rules, err := b.ListPermissionRules(ctx, projectID)
+		return permissionRulesLoadedMsg{rules: rules, err: err}
+	})
+}
+
+func (m Model) addPermissionRuleCmd(projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		rules, err := b.AddPermissionRule(ctx, projectID, tier, rule)
+		return permissionRulesLoadedMsg{
+			rules:  rules,
+			notice: "Added " + string(rule.Action) + " rule: " + rule.DisplayName(),
+			err:    err,
+		}
+	})
+}
+
+func (m Model) removePermissionRuleCmd(projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		rules, err := b.RemovePermissionRule(ctx, projectID, tier, rule)
+		return permissionRulesLoadedMsg{
+			rules:  rules,
+			notice: "Removed rule: " + rule.DisplayName(),
+			err:    err,
+		}
 	})
 }
 

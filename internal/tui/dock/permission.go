@@ -30,6 +30,7 @@ var permissionScrollSteps = map[string]int{
 var defaultApprovalOptions = []domain.ApprovalOption{
 	{Decision: domain.ApprovalAccept, Label: "Allow once"},
 	{Decision: domain.ApprovalAcceptForSession, Label: "Allow session"},
+	{Decision: domain.ApprovalAcceptAlways, Label: "Always allow"},
 	{Decision: domain.ApprovalDecline, Label: "Deny"},
 	{Decision: domain.ApprovalCancel, Label: "Cancel"},
 }

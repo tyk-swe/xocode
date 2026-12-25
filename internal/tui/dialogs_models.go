@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -554,18 +555,55 @@ func (m Model) optionItems(
 	return items
 }
 
+const (
+	permissionRuleKeyPrefix = "rule:"
+	addPermissionRuleKey    = "action:add-permission-rule"
+)
+
 func (m Model) openPermissions() (Model, tea.Cmd) {
-	return m.openList("Permissions", dialog.Medium, listSource{items: Model.permissionItems})
+	m, dialogCmd := m.openList(
+		"Permissions",
+		dialog.Large,
+		listSource{
+			items: Model.permissionItems,
+			note:  Model.permissionDialogNote,
+		},
+		modelAction("ctrl+a", "add rule", Model.openAddPermissionRule),
+		keyAction("ctrl+d", "delete rule", true, Model.deletePermissionRuleByKey),
+	)
+	return m, tea.Batch(dialogCmd, m.loadPermissionRulesCmd(m.activeProjectID()))
+}
+
+func (m Model) permissionDialogNote() string {
+	instance, _, _, _ := m.currentSelectionSnapshot()
+	var activeProbe *provider.ProbeResult
+	for i := range m.providers {
+		if m.providers[i].InstanceID == instance {
+			activeProbe = &m.providers[i]
+			break
+		}
+	}
+	if activeProbe != nil {
+		if activeProbe.Driver == domain.DriverPi {
+			return "Note: Pi runs tools without approval prompts; xocode permission rules only apply to intercepted prompts."
+		}
+		name := strings.ToLower(string(activeProbe.InstanceID) + " " + activeProbe.DisplayName)
+		if strings.Contains(name, "kiro") || activeProbe.Capabilities.RuntimePolicy.Enforcement == domain.RuntimePolicyClientBoundary {
+			return "Note: this provider may enforce its own permissions; xocode rules only apply to intercepted prompts."
+		}
+	}
+	return "ctrl+a add rule · ctrl+d delete rule"
 }
 
 func (m Model) permissionItems() []dialog.Item[intent] {
 	_, _, current, _ := m.currentSelectionSnapshot()
 	capabilities := m.activeCapabilities()
 	specs := domain.RuntimeModes()
-	items := make([]dialog.Item[intent], len(specs))
-	for i, spec := range specs {
+	items := make([]dialog.Item[intent], 0, len(specs)+len(m.permissionRules)+1)
+	for _, spec := range specs {
 		item := dialog.Item[intent]{
 			Key:         string(spec.Mode),
+			Category:    "Runtime mode",
 			Title:       spec.Label,
 			Description: spec.Description,
 			Current:     spec.Mode == current,
@@ -578,9 +616,138 @@ func (m Model) permissionItems() []dialog.Item[intent] {
 		if !supported {
 			item.Disabled, item.Hint = true, "unsupported"
 		}
-		items[i] = item
+		items = append(items, item)
 	}
+
+	tierOrder := []struct {
+		tier     domain.PermissionRuleTier
+		category string
+	}{
+		{domain.PermissionRuleTierProject, "Project rules"},
+		{domain.PermissionRuleTierGlobal, "Global rules"},
+		{domain.PermissionRuleTierRepo, "Repo rules"},
+	}
+	for _, group := range tierOrder {
+		for i, resolved := range m.permissionRules {
+			if resolved.Tier != group.tier {
+				continue
+			}
+			hint := string(resolved.Tier)
+			markerColor := m.palette.Muted
+			switch resolved.Rule.Action {
+			case domain.PermissionRuleAllow:
+				markerColor = m.palette.Success
+			case domain.PermissionRuleAsk:
+				markerColor = m.palette.Warning
+			case domain.PermissionRuleDeny:
+				markerColor = m.palette.Error
+			}
+			if resolved.Untrusted {
+				hint = "repo · untrusted"
+				markerColor = m.palette.Muted
+			}
+			ruleSummary := describePermissionRuleTargets(resolved.Rule)
+			items = append(items, dialog.Item[intent]{
+				Key:         fmt.Sprintf("%s%d", permissionRuleKeyPrefix, i),
+				Category:    group.category,
+				Title:       fmt.Sprintf("[%s] %s", resolved.Rule.Action, resolved.Rule.DisplayName()),
+				Description: ruleSummary,
+				Keywords:    string(resolved.Rule.Action) + " " + string(resolved.Tier) + " " + ruleSummary,
+				Hint:        hint,
+				Marker:      "●",
+				MarkerColor: markerColor,
+				KeepOpen:    true,
+			})
+		}
+	}
+
+	items = append(items, dialog.Item[intent]{
+		Key:         addPermissionRuleKey,
+		Category:    "Rule actions",
+		Title:       "+ Add permission rule",
+		Description: "Create a project or global allow, ask, or deny rule",
+		KeepOpen:    true,
+		Intent:      Model.openAddPermissionRule,
+	})
 	return items
+}
+
+func describePermissionRuleTargets(rule domain.PermissionRule) string {
+	norm := rule.Normalized()
+	var parts []string
+	if norm.Kind != "" {
+		parts = append(parts, "kind="+string(norm.Kind))
+	}
+	if norm.CommandPrefix != "" {
+		parts = append(parts, "cmd="+norm.CommandPrefix)
+	}
+	if norm.Tool != "" {
+		parts = append(parts, "tool="+norm.Tool)
+	}
+	if norm.Path != "" {
+		parts = append(parts, "path="+norm.Path)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func (m Model) openAddPermissionRule() (Model, tea.Cmd) {
+	defaultTier := string(domain.PermissionRuleTierGlobal)
+	tiers := []string{string(domain.PermissionRuleTierGlobal)}
+	if m.activeProjectID() != "" {
+		defaultTier = string(domain.PermissionRuleTierProject)
+		tiers = []string{string(domain.PermissionRuleTierProject), string(domain.PermissionRuleTierGlobal)}
+	}
+	kindChoices := make([]string, len(domain.PermissionRuleKinds()))
+	for i, k := range domain.PermissionRuleKinds() {
+		kindChoices[i] = string(k)
+	}
+	fields := []dialog.Field{
+		{Label: "Tier", Value: defaultTier, Choices: tiers, Required: true},
+		{Label: "Action", Value: string(domain.PermissionRuleAllow), Choices: []string{"allow", "ask", "deny"}, Required: true},
+		{Label: "Kind", Choices: kindChoices, Placeholder: "optional (command, file-read, file-change, ...)"},
+		{Label: "Command prefix", Placeholder: "e.g. go test or git status"},
+		{Label: "Tool", Placeholder: "e.g. Bash or mcp__*"},
+		{Label: "Path glob", Placeholder: "e.g. src/**/*.go or **/.env*"},
+		{Label: "Name", Placeholder: "optional label"},
+	}
+	form, cmd := dialog.NewForm(m.palette, "Add permission rule", "save", fields, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			tier := domain.PermissionRuleTier(strings.TrimSpace(values[0]))
+			action, err := domain.ParsePermissionRuleAction(values[1])
+			if err != nil {
+				return m, m.setToast(toastError, err.Error())
+			}
+			rule := domain.PermissionRule{
+				Action:        action,
+				Kind:          domain.RequestKind(strings.TrimSpace(values[2])),
+				CommandPrefix: strings.TrimSpace(values[3]),
+				Tool:          strings.TrimSpace(values[4]),
+				Path:          strings.TrimSpace(values[5]),
+				Name:          strings.TrimSpace(values[6]),
+			}.Normalized()
+			if err := rule.Validate(); err != nil {
+				return m, m.setToast(toastError, err.Error())
+			}
+			return m, m.addPermissionRuleCmd(m.activeProjectID(), tier, rule)
+		}
+	})
+	return m.pushDialog(form.WithWidth(dialog.Large)), cmd
+}
+
+func (m Model) deletePermissionRuleByKey(selected string) (Model, tea.Cmd) {
+	rawIndex, ok := strings.CutPrefix(selected, permissionRuleKeyPrefix)
+	if !ok {
+		return m, m.setToast(toastInfo, "Select a project or global rule to delete")
+	}
+	idx, err := strconv.Atoi(rawIndex)
+	if err != nil || idx < 0 || idx >= len(m.permissionRules) {
+		return m, m.setToast(toastInfo, "Select a project or global rule to delete")
+	}
+	resolved := m.permissionRules[idx]
+	if resolved.Tier == domain.PermissionRuleTierRepo {
+		return m, m.setToast(toastInfo, "Repository rules are defined in xocode.toml and cannot be deleted here")
+	}
+	return m, m.removePermissionRuleCmd(m.activeProjectID(), resolved.Tier, resolved.Rule)
 }
 
 func (m Model) openMode() (Model, tea.Cmd) {

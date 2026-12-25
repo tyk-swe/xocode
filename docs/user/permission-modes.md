@@ -11,6 +11,33 @@ Permission modes control when an agent must ask for your approval before running
 
 Build (`default`, alias `build`) and Plan (`plan`) interaction modes are separate from permission modes. Toggle them with `Shift+Tab` or `/plan`, or pass `--interaction build` or `--interaction plan` on the CLI.
 
+## Declarative permission rules
+
+You can define fine-grained `allow`, `ask`, and `deny` rules so routine commands run without repeated prompts while dangerous commands stay blocked across every provider that emits approval requests.
+
+Add `[[permission_rules]]` entries to `~/.xocode/config.toml` (global) or a repository's `xocode.toml` (shared project defaults), or manage project and global rules interactively in `/permissions` (`Ctrl+X` `P`).
+
+```toml
+[[permission_rules]]
+name = "allow-go-test"
+action = "allow"
+kind = "command"
+command_prefix = "go test"
+
+[[permission_rules]]
+name = "deny-force-push"
+action = "deny"
+kind = "command"
+command_prefix = "git push --force"
+```
+
+Each rule specifies an `action` (`allow`, `ask`, or `deny`) and one or more targets: `kind` (`command`, `file-read`, `file-change`, `mcp-elicitation`, or `dynamic_tool_call`), `command_prefix`, `tool` (glob), or `path` (glob with `**` support). Precedence is strict across merged project, global, and repository rules: `deny` overrides `ask`, and `ask` overrides `allow`.
+
+- **Always allow**: Selecting **Always allow** in the permission dock saves a normalized project rule for future threads while approving the current session.
+- **Shell safety**: Command-prefix `allow` rules parse shell tokens and never auto-approve redirections, subshells, or compound commands (`&&`, `||`, `;`, `|`) unless every segment matches an `allow` rule.
+- **Repository trust**: `deny` and `ask` rules in `xocode.toml` apply immediately. `allow` rules in `xocode.toml` remain inactive until you trust the repository config hash with `xocode project trust`.
+- **Plan mode and ceilings**: `allow` rules never bypass Plan mode for commands or file changes and always respect scheduled and cross-thread permission ceilings.
+
 ## When changes take effect
 
 A permission or Build and Plan mode change takes effect on the next turn. Providers that cannot switch inside a live session get a new session that resumes the conversation. If you tighten permissions while a run is active, Claude Code applies the change right away, and other providers add a notice to the run so you can interrupt it.

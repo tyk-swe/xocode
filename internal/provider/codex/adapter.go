@@ -1818,6 +1818,7 @@ func (s *Session) awaitApproval(
 var nativeApprovalOptions = []domain.ApprovalOption{
 	{Decision: domain.ApprovalAccept, Label: "Allow once"},
 	{Decision: domain.ApprovalAcceptForSession, Label: "Allow for session"},
+	{Decision: domain.ApprovalAcceptAlways, Label: "Always allow"},
 	{Decision: domain.ApprovalDecline, Label: "Decline"},
 }
 

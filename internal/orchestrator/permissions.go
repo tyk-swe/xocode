@@ -4,11 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
+
+type PermissionRuleManager interface {
+	ResolvePermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, string, error)
+	SavePermissionRule(ctx context.Context, projectID domain.ProjectID, rule domain.PermissionRule) (domain.PermissionRuleTier, error)
+}
 
 const permissionApplyTimeout = 10 * time.Second
 
@@ -172,6 +179,137 @@ func looseningNotice(change *threadChange, run domain.Run) domain.TurnItem {
 		Status:      domain.TurnItemStatusCompleted,
 		Text:        "Looser permissions apply from the next turn. " + target,
 		NoticeLevel: "info",
+		CreatedBy:   domain.ActorSystem,
+		CompletedAt: &change.now,
+		UpdatedAt:   change.now,
+	}
+}
+
+func isRuleEvaluatedRequestKind(kind domain.RequestKind) bool {
+	switch kind {
+	case domain.RequestKindCommand,
+		domain.RequestKindFileRead,
+		domain.RequestKindFileChange,
+		domain.RequestKindMCPElicitation,
+		domain.RequestKindDynamicToolCall,
+		domain.RequestKindPermission:
+		return true
+	default:
+		return false
+	}
+}
+
+func findRequestToolItem(proj *domain.ThreadProjection, req domain.RuntimeRequest) *domain.TurnItem {
+	if proj == nil || req.ToolItemID == nil || *req.ToolItemID == "" {
+		return nil
+	}
+	if i := slices.IndexFunc(proj.TurnItems, func(it domain.TurnItem) bool { return it.ID == *req.ToolItemID }); i >= 0 {
+		item := proj.TurnItems[i]
+		return &item
+	}
+	return nil
+}
+
+func extractPermissionEvalInput(proj *domain.ThreadProjection, req domain.RuntimeRequest, workspaceRoot string) domain.PermissionEvalInput {
+	input := domain.PermissionEvalInput{
+		Kind:          req.Kind,
+		WorkspaceRoot: workspaceRoot,
+	}
+	if proj != nil && strings.TrimSpace(proj.Thread.WorktreePath) != "" {
+		input.WorkspaceRoot = proj.Thread.WorktreePath
+	}
+	item := findRequestToolItem(proj, req)
+	if item != nil {
+		input.Command = strings.TrimSpace(item.Command)
+		input.ToolName = strings.TrimSpace(item.ToolName)
+		if p := strings.TrimSpace(item.FileName); p != "" {
+			input.FilePaths = append(input.FilePaths, p)
+		}
+		for _, fc := range item.FileChanges {
+			if p := strings.TrimSpace(fc.Path); p != "" {
+				input.FilePaths = append(input.FilePaths, p)
+			}
+			if p := strings.TrimSpace(fc.OldPath); p != "" {
+				input.FilePaths = append(input.FilePaths, p)
+			}
+		}
+		for _, ed := range item.Edits {
+			if p := strings.TrimSpace(ed.Path); p != "" {
+				input.FilePaths = append(input.FilePaths, p)
+			}
+		}
+	}
+	if input.Command == "" && req.Kind == domain.RequestKindCommand {
+		input.Command = domain.ExtractCommandFromPrompt(req.Prompt)
+	}
+	return input
+}
+
+func evaluateRuntimeRequestRules(
+	change *threadChange,
+	req domain.RuntimeRequest,
+	rules []domain.ResolvedPermissionRule,
+	workspaceRoot string,
+) (domain.PermissionEvalResult, bool) {
+	if !isRuleEvaluatedRequestKind(req.Kind) || len(rules) == 0 {
+		return domain.PermissionEvalResult{}, false
+	}
+	input := extractPermissionEvalInput(change.proj, req, workspaceRoot)
+	res := domain.EvaluatePermissionRules(input, rules)
+	if !res.Matched {
+		return domain.PermissionEvalResult{}, false
+	}
+	if res.Action == domain.PermissionRuleAllow {
+		if !allowRulePermittedByThreadPolicy(change.proj, req) {
+			return domain.PermissionEvalResult{}, false
+		}
+	}
+	return res, true
+}
+
+func allowRulePermittedByThreadPolicy(proj *domain.ThreadProjection, req domain.RuntimeRequest) bool {
+	if proj == nil {
+		return false
+	}
+	if proj.Thread.InteractionMode == domain.InteractionModePlan && req.Kind != domain.RequestKindFileRead {
+		return false
+	}
+	var run *domain.Run
+	if req.RunID != nil {
+		run = findRun(proj, *req.RunID)
+	}
+	if run == nil {
+		run = CommandPolicy{}.ActiveRun(proj)
+	}
+	if run != nil && run.PermissionCeiling != nil {
+		if run.PermissionCeiling.InteractionMode == domain.InteractionModePlan && req.Kind != domain.RequestKindFileRead {
+			return false
+		}
+		if run.PermissionCeiling.RuntimeMode == domain.RuntimeModeApprovalRequired {
+			return false
+		}
+		if withinPermissionCeiling(proj.Thread, run.PermissionCeiling) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func permissionRuleNotice(change *threadChange, req domain.RuntimeRequest, level, text string) domain.TurnItem {
+	nodeID := req.NodeID
+	var nodePtr *domain.NodeID
+	if nodeID != "" {
+		nodePtr = &nodeID
+	}
+	return domain.TurnItem{
+		ID:          domain.TurnItemID(change.id("itm")),
+		Type:        domain.TurnItemSystemNotice,
+		ThreadID:    change.proj.Thread.ID,
+		RunID:       req.RunID,
+		NodeID:      nodePtr,
+		Status:      domain.TurnItemStatusCompleted,
+		Text:        text,
+		NoticeLevel: level,
 		CreatedBy:   domain.ActorSystem,
 		CompletedAt: &change.now,
 		UpdatedAt:   change.now,

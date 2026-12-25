@@ -287,6 +287,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		TextGen:            a.textGen,
 		GlobalHooks:        func() []config.HookConfig { return a.Config().Hooks },
 		SessionEnv:         a.resolveSessionEnv,
+		PermissionRules:    a,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)

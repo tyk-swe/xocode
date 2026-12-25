@@ -163,6 +163,7 @@ type RepoConfig struct {
 	Instructions           RepoInstructions          `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
 	Hooks                  []HookConfig              `toml:"hooks,omitempty" json:"hooks,omitempty"`
+	PermissionRules        []domain.PermissionRule   `toml:"permission_rules,omitempty" json:"permissionRules,omitempty"`
 }
 
 func RepoConfigPath(workspaceRoot string) string {
@@ -187,6 +188,32 @@ func (r RepoConfig) ToProjectScripts() []domain.ProjectScript {
 	return out
 }
 
+func (r RepoConfig) NormalizedPermissionRules() []domain.PermissionRule {
+	if len(r.PermissionRules) == 0 {
+		return nil
+	}
+	out := make([]domain.PermissionRule, len(r.PermissionRules))
+	for i, rule := range r.PermissionRules {
+		out[i] = rule.Normalized()
+	}
+	return out
+}
+
+func (r RepoConfig) AllowPermissionRules() []domain.PermissionRule {
+	var out []domain.PermissionRule
+	for _, rule := range r.PermissionRules {
+		norm := rule.Normalized()
+		if norm.Action == domain.PermissionRuleAllow {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func (r RepoConfig) HasAllowPermissionRules() bool {
+	return len(r.AllowPermissionRules()) > 0
+}
+
 func RepoScriptsHash(scripts []domain.ProjectScript) (string, error) {
 	if len(scripts) == 0 {
 		return "", nil
@@ -198,22 +225,31 @@ func RepoScriptsHash(scripts []domain.ProjectScript) (string, error) {
 	return HashBytes(raw), nil
 }
 
-func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig, githubAccount string) (string, error) {
+func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig, githubAccount string, rules []domain.PermissionRule) (string, error) {
 	trimmedAccount := strings.TrimSpace(githubAccount)
-	if len(scripts) == 0 && len(hooks) == 0 && trimmedAccount == "" {
+	var allowRules []domain.PermissionRule
+	for _, rule := range rules {
+		norm := rule.Normalized()
+		if norm.Action == domain.PermissionRuleAllow {
+			allowRules = append(allowRules, norm)
+		}
+	}
+	if len(scripts) == 0 && len(hooks) == 0 && trimmedAccount == "" && len(allowRules) == 0 {
 		return "", nil
 	}
-	if len(hooks) == 0 && trimmedAccount == "" {
+	if len(hooks) == 0 && trimmedAccount == "" && len(allowRules) == 0 {
 		return RepoScriptsHash(scripts)
 	}
 	payload := struct {
-		Scripts       []domain.ProjectScript `json:"scripts,omitempty"`
-		Hooks         []HookConfig           `json:"hooks,omitempty"`
-		GitHubAccount string                 `json:"githubAccount,omitempty"`
+		Scripts       []domain.ProjectScript  `json:"scripts,omitempty"`
+		Hooks         []HookConfig            `json:"hooks,omitempty"`
+		GitHubAccount string                  `json:"githubAccount,omitempty"`
+		AllowRules    []domain.PermissionRule `json:"allowRules,omitempty"`
 	}{
 		Scripts:       scripts,
 		Hooks:         NormalizeHooks(hooks),
 		GitHubAccount: trimmedAccount,
+		AllowRules:    allowRules,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -221,7 +257,6 @@ func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig, githubAcc
 	}
 	return HashBytes(raw), nil
 }
-
 func ValidateRepoConfig(cfg RepoConfig) error {
 	if len(cfg.Scripts) > MaxRepoScripts {
 		return fmt.Errorf("xocode.toml defines %d scripts, exceeding the maximum of %d", len(cfg.Scripts), MaxRepoScripts)
@@ -263,6 +298,11 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 			return err
 		}
 	}
+	for i, rule := range cfg.PermissionRules {
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("xocode.toml permission_rules[%d]: %w", i, err)
+		}
+	}
 	return nil
 }
 
@@ -296,10 +336,11 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
 	parsed.GitHubAccount = strings.TrimSpace(parsed.GitHubAccount)
 	parsed.Hooks = NormalizeHooks(parsed.Hooks)
+	parsed.PermissionRules = parsed.NormalizedPermissionRules()
 	if err := ValidateRepoConfig(parsed); err != nil {
 		return RepoConfig{}, "", true, err
 	}
-	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks, parsed.GitHubAccount)
+	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks, parsed.GitHubAccount, parsed.PermissionRules)
 	if err != nil {
 		return RepoConfig{}, "", true, fmt.Errorf("hash scripts in %s: %w", path, err)
 	}
@@ -338,6 +379,7 @@ type ResolvedProjectSettings struct {
 	Instructions           ResolvedSetting[RepoInstructions]      `json:"instructions"`
 	Scripts                []ResolvedProjectScript                `json:"scripts"`
 	Hooks                  []ResolvedHook                         `json:"hooks,omitempty"`
+	PermissionRules        []domain.ResolvedPermissionRule        `json:"permissionRules,omitempty"`
 }
 
 func globalHasExplicitUseWorktree(cfg Config) bool {
@@ -384,6 +426,35 @@ func MergeProjectScripts(repoScripts, localScripts []domain.ProjectScript) []Res
 	return out
 }
 
+func MergePermissionRules(globalRules, projectRules, repoRules []domain.PermissionRule, repoTrusted bool) []domain.ResolvedPermissionRule {
+	out := make([]domain.ResolvedPermissionRule, 0, len(projectRules)+len(globalRules)+len(repoRules))
+	for _, rule := range projectRules {
+		out = append(out, domain.ResolvedPermissionRule{
+			Rule:   rule.Normalized(),
+			Tier:   domain.PermissionRuleTierProject,
+			Active: true,
+		})
+	}
+	for _, rule := range globalRules {
+		out = append(out, domain.ResolvedPermissionRule{
+			Rule:   rule.Normalized(),
+			Tier:   domain.PermissionRuleTierGlobal,
+			Active: true,
+		})
+	}
+	for _, rule := range repoRules {
+		norm := rule.Normalized()
+		untrusted := norm.Action == domain.PermissionRuleAllow && !repoTrusted
+		out = append(out, domain.ResolvedPermissionRule{
+			Rule:      norm,
+			Tier:      domain.PermissionRuleTierRepo,
+			Active:    !untrusted,
+			Untrusted: untrusted,
+		})
+	}
+	return out
+}
+
 func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg RepoConfig, repoHash string, repoFound bool) ResolvedProjectSettings {
 	res := ResolvedProjectSettings{
 		RepoConfigFound: repoFound,
@@ -393,7 +464,8 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.RepoConfigPath = RepoConfigPath(project.WorkspaceRoot)
 	}
 	repoScripts := repoCfg.ToProjectScripts()
-	if !repoFound || (len(repoScripts) == 0 && len(repoCfg.Hooks) == 0 && strings.TrimSpace(repoCfg.GitHubAccount) == "") {
+	hasUntrustedSurface := len(repoScripts) > 0 || len(repoCfg.Hooks) > 0 || strings.TrimSpace(repoCfg.GitHubAccount) != "" || repoCfg.HasAllowPermissionRules()
+	if !repoFound || !hasUntrustedSurface {
 		res.RepoScriptsTrusted = true
 	} else {
 		res.RepoScriptsTrusted = project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash
@@ -474,5 +546,6 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 
 	res.Scripts = MergeProjectScripts(repoScripts, project.Scripts)
 	res.Hooks = MergeHooks(globalCfg.Hooks, repoCfg.Hooks)
+	res.PermissionRules = MergePermissionRules(globalCfg.PermissionRules, project.PermissionRules, repoCfg.NormalizedPermissionRules(), res.RepoScriptsTrusted)
 	return res
 }
