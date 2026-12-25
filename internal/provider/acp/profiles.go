@@ -11,12 +11,24 @@ type agentMode struct {
 	id      string
 }
 
+type customAgentsSource string
+
+const (
+	customAgentsNone    customAgentsSource = ""
+	customAgentsKiro    customAgentsSource = "kiro"
+	customAgentsCopilot customAgentsSource = "copilot"
+)
+
 type profile struct {
-	modeOption     string
-	modeFlag       string
-	fullAccessFlag string
-	modes          []agentMode
-	noTools        bool
+	modeOption             string
+	modeFlag               string
+	fullAccessFlag         string
+	modes                  []agentMode
+	noTools                bool
+	supportsPlanMode       bool
+	canCompactContext      bool
+	supportsActiveSteering bool
+	customAgents           customAgentsSource
 }
 
 var profiles = map[domain.ProviderDriverKind]profile{
@@ -33,6 +45,30 @@ var profiles = map[domain.ProviderDriverKind]profile{
 	domain.DriverPi: {noTools: true, modes: []agentMode{
 		{domain.RuntimeModeFullAccess, ""},
 	}},
+	domain.DriverOpenCode: {
+		supportsPlanMode:       true,
+		canCompactContext:      true,
+		supportsActiveSteering: true,
+	},
+	domain.DriverKiro: {
+		supportsPlanMode:       true,
+		canCompactContext:      true,
+		supportsActiveSteering: true,
+		customAgents:           customAgentsKiro,
+	},
+	domain.DriverCopilot: {
+		supportsPlanMode:       true,
+		canCompactContext:      true,
+		supportsActiveSteering: false,
+		customAgents:           customAgentsCopilot,
+	},
+}
+
+func (p profile) interactionModes() []domain.InteractionMode {
+	if p.supportsPlanMode {
+		return []domain.InteractionMode{domain.InteractionModeDefault, domain.InteractionModePlan}
+	}
+	return []domain.InteractionMode{domain.InteractionModeDefault}
 }
 
 func (p profile) runtimeModes() []domain.RuntimeMode {

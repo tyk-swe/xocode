@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"cmp"
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -90,6 +91,92 @@ func (e *Transfers) ImportPortableThread(ctx context.Context, in ImportPortableT
 			if _, _, err := appendTransfer(state.target, transfer, h, nil); err != nil {
 				return domain.ThreadProjection{}, err
 			}
+		}
+
+		return *state.target.proj, nil
+	})
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	return res.value, nil
+}
+
+type ImportNativeThreadInput struct {
+	CommandID       domain.CommandID
+	ProjectID       domain.ProjectID
+	Title           string
+	Driver          domain.ProviderDriverKind
+	ModelSelection  domain.ModelSelection
+	NativeSessionID string
+	RuntimeMode     domain.RuntimeMode
+	InteractionMode domain.InteractionMode
+	Branch          string
+	WorktreePath    string
+	WorktreeOwned   bool
+	CreatedBy       domain.Actor
+	CreationSource  domain.CreationSource
+}
+
+func (e *Transfers) ImportNativeThread(ctx context.Context, in ImportNativeThreadInput) (domain.ThreadProjection, error) {
+	nativeID := strings.TrimSpace(in.NativeSessionID)
+	if nativeID == "" {
+		return domain.ThreadProjection{}, errors.New("native session id is required")
+	}
+	cmdID := cmp.Or(in.CommandID, domain.NewCommandID())
+	targetID := domain.NewThreadID()
+	scope := commandScope{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			Type:      domain.CmdThreadCreate,
+			ThreadID:  targetID,
+		},
+		create:    targetID,
+		generated: true,
+	}
+
+	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.ThreadProjection, error) {
+		now := state.target.now
+		targetThread := domain.AppThread{
+			ID:                 targetID,
+			ProjectID:          in.ProjectID,
+			Title:              cmp.Or(strings.TrimSpace(in.Title), "Imported ACP Session"),
+			ProviderInstanceID: in.ModelSelection.InstanceID,
+			ModelSelection:     in.ModelSelection,
+			RuntimeMode:        cmp.Or(in.RuntimeMode, domain.RuntimeModeApprovalRequired),
+			InteractionMode:    cmp.Or(in.InteractionMode, domain.DefaultInteractionMode),
+			Branch:             in.Branch,
+			WorktreePath:       in.WorktreePath,
+			WorktreeOwned:      in.WorktreeOwned,
+			Lineage:            domain.ThreadLineage{RootThreadID: targetID},
+			CreatedBy:          cmp.Or(in.CreatedBy, domain.ActorUser),
+			CreationSource:     cmp.Or(in.CreationSource, domain.CreationSourceCLI),
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}
+		state.target.proj.Thread.ProviderInstanceID = in.ModelSelection.InstanceID
+		if err := state.target.emit(domain.EventThreadCreated, targetThread, nil, nil); err != nil {
+			return domain.ThreadProjection{}, err
+		}
+
+		ptID := domain.NewProviderThreadID()
+		appThreadID := targetID
+		driver := cmp.Or(in.Driver, domain.DriverACP)
+		pt := domain.ProviderThread{
+			ID:                 ptID,
+			Driver:             driver,
+			ProviderInstanceID: in.ModelSelection.InstanceID,
+			AppThreadID:        &appThreadID,
+			NativeThreadRef: &domain.ProviderRef{
+				Driver:   driver,
+				NativeID: nativeID,
+				Strength: domain.NativeRefStrong,
+			},
+			Status:    domain.ProviderThreadIdle,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		if err := state.target.emit(domain.EventProviderThreadUpdated, pt, nil, nil); err != nil {
+			return domain.ThreadProjection{}, err
 		}
 
 		return *state.target.proj, nil

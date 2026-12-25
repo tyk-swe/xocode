@@ -97,6 +97,25 @@ func (c *Client) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAg
 	return rpc.ListACPRegistryAgents.Invoke(ctx, c, rpc.Empty{})
 }
 
+func (c *Client) ListNativeSessions(ctx context.Context, in app.ListNativeSessionsInput) ([]provider.NativeSessionInfo, error) {
+	req := in
+	if req.Project != "" {
+		req.Project = projectQuery(req.Project)
+	}
+	if req.Cwd != "" {
+		req.Cwd = absolute(req.Cwd)
+	}
+	return rpc.ListNativeSessions.Invoke(ctx, c, req)
+}
+
+func (c *Client) ImportNativeSession(ctx context.Context, in app.ImportNativeSessionInput) (domain.ThreadProjection, error) {
+	req := in
+	if req.Project != "" {
+		req.Project = projectQuery(req.Project)
+	}
+	return rpc.ImportNativeSession.Invoke(ctx, c, req)
+}
+
 func (c *Client) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
 	return rpc.ListFavoriteModels.Invoke(ctx, c, rpc.Empty{})
 }

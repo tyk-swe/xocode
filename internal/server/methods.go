@@ -118,6 +118,12 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ListACPRegistryAgents, func(ctx context.Context, _ rpc.Empty) ([]tui.ACPRegistryAgent, error) {
 		return a.ListACPRegistryAgents(ctx)
 	})
+	handle(mux, rpc.ListNativeSessions, func(ctx context.Context, in app.ListNativeSessionsInput) ([]provider.NativeSessionInfo, error) {
+		return a.ListNativeSessions(ctx, in)
+	})
+	handle(mux, rpc.ImportNativeSession, func(ctx context.Context, in app.ImportNativeSessionInput) (domain.ThreadProjection, error) {
+		return a.ImportNativeSession(ctx, in)
+	})
 	handle(mux, rpc.ListFavoriteModels, func(ctx context.Context, in rpc.Empty) ([]domain.ModelRef, error) { return a.ListFavoriteModels(ctx) })
 	handle(mux, rpc.ListProjects, func(ctx context.Context, in rpc.Empty) ([]domain.Project, error) { return a.ListProjects(ctx) })
 	handle(mux, rpc.ListThreads, func(ctx context.Context, in app.ThreadFilter) ([]domain.ThreadShell, error) {

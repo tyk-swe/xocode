@@ -25,18 +25,28 @@ func (a *App) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent
 		return nil, err
 	}
 	platform := acpregistry.HostPlatform()
-	configured := a.Config().Providers
+	cfg := a.Config()
+	configured := cfg.Providers
+	agentsDir := filepath.Join(cfg.HomeDir, config.AgentsDirName)
 	agents := make([]tui.ACPRegistryAgent, 0, len(idx.Agents))
 	for _, agent := range idx.Agents {
 		kind, _ := agent.Kind(platform)
-		_, exists := configured[domain.ProviderInstanceID(agent.ID)]
+		existing, exists := configured[domain.ProviderInstanceID(agent.ID)]
+		installedVersion := ""
+		updateAvailable := false
+		if exists {
+			installedVersion = acpregistry.InferInstalledVersion(agent.ID, existing.RegistryVersion, existing.Command, existing.Args, agentsDir)
+			updateAvailable = acpregistry.IsNewerVersion(agent.Version, installedVersion)
+		}
 		agents = append(agents, tui.ACPRegistryAgent{
-			ID:          agent.ID,
-			Name:        agent.Name,
-			Version:     agent.Version,
-			Description: agent.Description,
-			InstallsAs:  kind,
-			Configured:  exists,
+			ID:               agent.ID,
+			Name:             agent.Name,
+			Version:          agent.Version,
+			InstalledVersion: installedVersion,
+			UpdateAvailable:  updateAvailable,
+			Description:      agent.Description,
+			InstallsAs:       kind,
+			Configured:       exists,
 		})
 	}
 	return agents, nil
@@ -110,16 +120,17 @@ func (a *App) InstallACPRegistryAgent(ctx context.Context, agentID string) (prov
 func registryProviderConfig(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {
 	enabled := true
 	return config.ProviderInstanceConfig{
-		Driver:       driver,
-		DisplayName:  cmp.Or(existing.DisplayName, agent.Name),
-		Enabled:      cmp.Or(existing.Enabled, &enabled),
-		Command:      launch.Command,
-		Args:         launch.Args,
-		Env:          mergedRegistryEnv(existing.Env, launch.Env),
-		DefaultModel: existing.DefaultModel,
-		Models:       existing.Models,
-		Workdir:      existing.Workdir,
-		AuthMethod:   existing.AuthMethod,
+		Driver:          driver,
+		DisplayName:     cmp.Or(existing.DisplayName, agent.Name),
+		Enabled:         cmp.Or(existing.Enabled, &enabled),
+		Command:         launch.Command,
+		Args:            launch.Args,
+		Env:             mergedRegistryEnv(existing.Env, launch.Env),
+		DefaultModel:    existing.DefaultModel,
+		Models:          existing.Models,
+		Workdir:         existing.Workdir,
+		AuthMethod:      existing.AuthMethod,
+		RegistryVersion: agent.Version,
 	}
 }
 

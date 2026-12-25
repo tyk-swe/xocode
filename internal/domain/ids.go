@@ -39,11 +39,19 @@ const (
 	DriverFx          ProviderDriverKind = "fx"
 	DriverAntigravity ProviderDriverKind = "antigravity"
 	DriverPi          ProviderDriverKind = "pi"
+	DriverOpenCode    ProviderDriverKind = "opencode"
+	DriverKiro        ProviderDriverKind = "kiro"
+	DriverCopilot     ProviderDriverKind = "copilot"
 	DriverMock        ProviderDriverKind = "mock"
 )
 
 func (k ProviderDriverKind) SpeaksACP() bool {
-	return k == DriverACP || k == DriverFx || k == DriverAntigravity || k == DriverPi
+	switch k {
+	case DriverACP, DriverFx, DriverAntigravity, DriverPi, DriverOpenCode, DriverKiro, DriverCopilot:
+		return true
+	default:
+		return false
+	}
 }
 
 func newPrefixedID(prefix string) string {

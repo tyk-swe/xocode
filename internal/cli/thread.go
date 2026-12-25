@@ -40,6 +40,8 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadStartCmd(st),
 		newThreadSendCmd(st),
 		newThreadListCmd(st),
+		newThreadSessionsCmd(st),
+		newThreadImportCmd(st),
 		newThreadOpenCmd(st),
 		newThreadShowCmd(st),
 		newThreadExportCmd(st),

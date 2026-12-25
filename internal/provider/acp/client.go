@@ -27,6 +27,7 @@ type ClientOptions struct {
 	ClientInfo         Implementation
 	ClientCapabilities *ClientCapabilities
 	ClientFS           *ClientFS
+	ClientTerminals    *ClientTerminals
 	OnSessionUpdate    SessionUpdateHandler
 	OnPermission       PermissionHandler
 	OnTermination      TerminationHandler
@@ -75,17 +76,23 @@ func (c *Client) TerminationError() error { return c.transport.TerminationError(
 
 func (c *Client) Close() error {
 	c.cancelAllPendingPermissions()
+	c.closeTerminals()
 	return c.transport.Close()
 }
 
-func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
-	req := InitializeRequest{
-		ProtocolVersion:    ProtocolVersionV1,
-		ClientCapabilities: c.advertisedClientCapabilities(),
-		ClientInfo:         &c.opts.ClientInfo,
+func (c *Client) closeTerminals() {
+	if c.opts.ClientTerminals != nil {
+		c.opts.ClientTerminals.CloseAll()
 	}
-	var raw json.RawMessage
-	if err := c.transport.Call(ctx, MethodInitialize, req, &raw); err != nil {
+}
+
+func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
+	caps := c.advertisedClientCapabilities()
+	raw, err := c.callInitialize(ctx, ProtocolVersionV2, caps)
+	if err != nil && shouldFallbackToV1(err) {
+		raw, err = c.callInitialize(ctx, ProtocolVersionV1, caps)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("acp initialize: %w", err)
 	}
 	resp, err := ParseInitializeResponse(raw)
@@ -96,6 +103,31 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResponse, error) {
 	c.initResp = resp
 	c.mu.Unlock()
 	return resp, nil
+}
+
+func (c *Client) callInitialize(ctx context.Context, version int, caps *ClientCapabilities) (json.RawMessage, error) {
+	req := InitializeRequest{
+		ProtocolVersion:    version,
+		ClientCapabilities: caps,
+		ClientInfo:         &c.opts.ClientInfo,
+	}
+	var raw json.RawMessage
+	if err := c.transport.Call(ctx, MethodInitialize, req, &raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func shouldFallbackToV1(err error) bool {
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	if rpcErr.Code == ErrCodeInvalidParams || rpcErr.Code == ErrCodeInvalidRequest {
+		return true
+	}
+	lower := strings.ToLower(rpcErr.Message)
+	return strings.Contains(lower, "protocol") || strings.Contains(lower, "version") || strings.Contains(lower, "unsupported")
 }
 
 func (c *Client) Authenticate(ctx context.Context, methodID string) error {
@@ -125,12 +157,17 @@ func (c *Client) advertisedClientCapabilities() *ClientCapabilities {
 		if c.opts.ClientFS == nil {
 			cp.FS = nil
 		}
-		cp.Terminal = false
+		if c.opts.ClientTerminals == nil {
+			cp.Terminal = false
+		}
 		return &cp
 	}
 	caps := &ClientCapabilities{}
 	if c.opts.ClientFS != nil {
 		caps.FS = &ClientFSCapabilities{ReadTextFile: true, WriteTextFile: true}
+	}
+	if c.opts.ClientTerminals != nil {
+		caps.Terminal = true
 	}
 	return caps
 }
@@ -152,6 +189,22 @@ func (c *Client) CanLoadSession() bool {
 func (c *Client) CanForkSession() bool {
 	caps := c.AgentCapabilities()
 	return caps.SessionCapabilities != nil && caps.SessionCapabilities.Fork != nil
+}
+
+func (c *Client) CanListSessions() bool {
+	caps := c.AgentCapabilities()
+	return caps.SessionCapabilities != nil && caps.SessionCapabilities.List != nil
+}
+
+func (c *Client) ListSessions(ctx context.Context, cwd, cursor string) (*ListSessionsResponse, error) {
+	if !c.CanListSessions() {
+		return nil, errors.New("acp agent does not advertise session/list capability")
+	}
+	var resp ListSessionsResponse
+	if err := c.transport.Call(ctx, MethodSessionList, ListSessionsRequest{Cwd: cwd, Cursor: cursor}, &resp); err != nil {
+		return nil, fmt.Errorf("acp session/list: %w", err)
+	}
+	return &resp, nil
 }
 
 func (c *Client) recordSessionState(sessionID string, modes *SessionModeState, models *SessionModelState, opts []SessionConfigOption, overwrite bool) {
@@ -536,6 +589,14 @@ func (c *Client) Prompt(ctx context.Context, sessionID string, blocks []ContentB
 	return &resp, nil
 }
 
+func (c *Client) SteerPrompt(ctx context.Context, sessionID string, blocks []ContentBlock) error {
+	var raw json.RawMessage
+	if err := c.transport.Call(ctx, MethodSessionPrompt, PromptRequest{SessionID: sessionID, Prompt: blocks}, &raw); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (c *Client) Cancel(ctx context.Context, sessionID string) (bool, error) {
 	c.promptMu.Lock()
 	if c.promptWriting {
@@ -785,13 +846,69 @@ func (c *Client) handleIncomingRequest(ctx context.Context, method string, param
 		}
 		return c.opts.ClientFS.WriteTextFile(req)
 
+	case MethodTerminalCreate:
+		if !c.terminalCapabilityEnabled() {
+			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/create capability not advertised")
+		}
+		var req TerminalCreateRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/create params: %v", err))
+		}
+		return c.opts.ClientTerminals.Create(req)
+
+	case MethodTerminalOutput:
+		if !c.terminalCapabilityEnabled() {
+			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/output capability not advertised")
+		}
+		var req TerminalOutputRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/output params: %v", err))
+		}
+		return c.opts.ClientTerminals.Output(req)
+
+	case MethodTerminalWaitForExit:
+		if !c.terminalCapabilityEnabled() {
+			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/wait_for_exit capability not advertised")
+		}
+		var req TerminalWaitForExitRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/wait_for_exit params: %v", err))
+		}
+		return c.opts.ClientTerminals.WaitForExit(ctx, req)
+
+	case MethodTerminalKill:
+		if !c.terminalCapabilityEnabled() {
+			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/kill capability not advertised")
+		}
+		var req TerminalKillRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/kill params: %v", err))
+		}
+		return c.opts.ClientTerminals.Kill(req)
+
+	case MethodTerminalRelease:
+		if !c.terminalCapabilityEnabled() {
+			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/release capability not advertised")
+		}
+		var req TerminalReleaseRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/release params: %v", err))
+		}
+		return c.opts.ClientTerminals.Release(req)
+
 	default:
 		return nil, NewRPCError(ErrCodeMethodNotFound, fmt.Sprintf("method not found: %s", method))
 	}
 }
 
+func (c *Client) terminalCapabilityEnabled() bool {
+	caps := c.advertisedClientCapabilities()
+	return c.opts.ClientTerminals != nil && caps != nil && caps.Terminal
+}
+
 func (c *Client) handleTermination(err error) {
 	c.cancelAllPendingPermissions()
+	c.closeTerminals()
 	if c.opts.OnTermination != nil {
 		c.opts.OnTermination(err)
 	}

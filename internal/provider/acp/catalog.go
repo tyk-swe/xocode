@@ -140,8 +140,18 @@ func buildModelsFromACP(configOptions []SessionConfigOption, models *SessionMode
 	return merged, defaultSlug
 }
 
+func (a *Adapter) withCustomAgentOptions(configOptions []SessionConfigOption, workdir string) []SessionConfigOption {
+	p := a.profile()
+	if p.customAgents == customAgentsNone {
+		return configOptions
+	}
+	agents := discoverCustomAgents(p.customAgents, a.cfg.HomeDir, cmp.Or(strings.TrimSpace(workdir), strings.TrimSpace(a.cfg.Workdir)))
+	return mergeCustomAgentConfigOption(configOptions, agents)
+}
+
 func (a *Adapter) cacheDiscoveredCatalog(configOptions []SessionConfigOption, models *SessionModelState) {
-	built, defSlug := buildModelsFromACP(a.profile().visibleOptions(configOptions), models, nil)
+	mergedOpts := a.withCustomAgentOptions(a.profile().visibleOptions(configOptions), a.cfg.Workdir)
+	built, defSlug := buildModelsFromACP(mergedOpts, models, nil)
 	if len(built) == 0 {
 		return
 	}
@@ -162,6 +172,16 @@ func (a *Adapter) cachedModelsAndDefault() ([]provider.ModelInfo, string) {
 		primary = discovered
 	}
 	merged := provider.MergeModelCatalog(primary, nil, a.cfg.Models)
+	if !hasDiscovered && a.profile().customAgents != customAgentsNone && len(merged) > 0 {
+		opts := a.withCustomAgentOptions(nil, a.cfg.Workdir)
+		if _, descriptors, _ := mapACPConfigOptions(opts); len(descriptors) > 0 {
+			for i := range merged {
+				if len(merged[i].Options) == 0 {
+					merged[i].Options = provider.CloneOptionDescriptors(descriptors)
+				}
+			}
+		}
+	}
 	defModel := provider.NormalizeModelSlug(a.cfg.DefaultModel)
 	if defModel == "" {
 		defModel = provider.ResolveDefaultModel(merged, discoveredDef)

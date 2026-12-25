@@ -19,9 +19,10 @@ import (
 )
 
 var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.TextGenerator   = (*Adapter)(nil)
-	_ provider.SessionHandle   = (*Session)(nil)
+	_ provider.ProviderAdapter     = (*Adapter)(nil)
+	_ provider.TextGenerator       = (*Adapter)(nil)
+	_ provider.NativeSessionLister = (*Adapter)(nil)
+	_ provider.SessionHandle       = (*Session)(nil)
 )
 
 type Config struct {
@@ -33,6 +34,7 @@ type Config struct {
 	DefaultModel   string
 	Models         []string
 	Workdir        string
+	HomeDir        string
 	EnableClientFS bool
 	FlushInterval  time.Duration
 	Driver         domain.ProviderDriverKind
@@ -132,6 +134,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 			EmitsTurnCompleted:                 true,
 			SupportsInterrupt:                  true,
 			SupportsNativeResume:               canLoad,
+			SupportsActiveSteering:             p.supportsActiveSteering,
 			SupportsSteeringByInterruptRestart: true,
 			SupportsQueuedMessages:             true,
 			TerminalStatusQuality:              domain.TerminalStatusStrong,
@@ -166,6 +169,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 			CanConsumeHandoffSummaries:  true,
 			SupportsDeltaHandoff:        true,
 			SupportsFullThreadHandoff:   true,
+			CanCompactContext:           p.canCompactContext,
 		},
 		Checkpointing: domain.CheckpointCapabilities{
 			AppCanCheckpointFilesystem: true,
@@ -179,7 +183,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 		RuntimePolicy: domain.RuntimePolicyCapabilities{
 			Enforcement:               p.enforcement(),
 			SupportedRuntimeModes:     p.runtimeModes(),
-			SupportedInteractionModes: []domain.InteractionMode{domain.InteractionModeDefault},
+			SupportedInteractionModes: p.interactionModes(),
 		},
 	}
 }
@@ -295,6 +299,9 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if a.cfg.EnableClientFS && cwd != "" {
 		opts.ClientFS = &ClientFS{RootDir: cwd}
 	}
+	if cwd != "" {
+		opts.ClientTerminals = NewClientTerminals(cwd)
+	}
 
 	client := NewClient(tr, opts)
 	s.client = client
@@ -336,6 +343,69 @@ func (a *Adapter) handshake(ctx context.Context, client *Client) (*InitializeRes
 		return nil, err
 	}
 	return initResp, nil
+}
+
+func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provider.NativeSessionInfo, error) {
+	listCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
+	defer cancel()
+
+	effectiveCwd := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(a.cfg.Workdir))
+	tr, err := SpawnTransport(listCtx, ProcessSpec{
+		Command: a.cfg.Command,
+		Args:    a.cfg.Args,
+		Cwd:     effectiveCwd,
+		Env:     a.cfg.Env,
+	})
+	if err != nil {
+		return nil, &provider.AdapterError{
+			Driver:  a.cfg.Driver,
+			Class:   domain.FailureClassTransportError,
+			Message: fmt.Sprintf("failed to launch ACP command %q", a.cfg.Command),
+			Err:     err,
+		}
+	}
+
+	client := NewClient(tr, ClientOptions{
+		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
+	})
+	client.Start()
+	defer func() { _ = client.Close() }()
+
+	if _, err := a.handshake(listCtx, client); err != nil {
+		return nil, classifyACPError(a.cfg.Driver, err, true)
+	}
+	a.cacheDiscoveredCapabilities(client.AgentCapabilities())
+	if !client.CanListSessions() {
+		return nil, &provider.AdapterError{
+			Driver:  a.cfg.Driver,
+			Class:   domain.FailureClassValidationError,
+			Message: "ACP agent does not advertise session/list capability",
+			Err:     provider.ErrUnsupported,
+		}
+	}
+
+	const maxSessionPages = 20
+	var out []provider.NativeSessionInfo
+	cursor := ""
+	for range maxSessionPages {
+		resp, err := client.ListSessions(listCtx, effectiveCwd, cursor)
+		if err != nil {
+			return nil, classifyACPError(a.cfg.Driver, err, true)
+		}
+		for _, s := range resp.Sessions {
+			out = append(out, provider.NativeSessionInfo{
+				SessionID: s.SessionID,
+				Cwd:       s.Cwd,
+				Title:     s.Title,
+				UpdatedAt: s.UpdatedAt,
+			})
+		}
+		if strings.TrimSpace(resp.NextCursor) == "" || resp.NextCursor == cursor {
+			break
+		}
+		cursor = resp.NextCursor
+	}
+	return out, nil
 }
 
 type Session struct {
@@ -649,13 +719,45 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	return nil
 }
 
-func (s *Session) SteerTurn(_ context.Context, _ provider.SteerTurnInput) error {
-	return &provider.AdapterError{
-		Driver:  s.driver,
-		Class:   domain.FailureClassValidationError,
-		Message: "strict ACP does not support active-run steering",
-		Err:     provider.ErrSteerUnsupported,
+func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) error {
+	if !s.profile.supportsActiveSteering {
+		return &provider.AdapterError{
+			Driver:  s.driver,
+			Class:   domain.FailureClassValidationError,
+			Message: "strict ACP does not support active-run steering",
+			Err:     provider.ErrSteerUnsupported,
+		}
 	}
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	ts, nativeID := s.activeTurn, s.nativeSessionID
+	s.mu.Unlock()
+	if ts == nil || nativeID == "" {
+		return provider.ErrSteerDeclined
+	}
+	if input.ProviderThread.NativeThreadRef != nil && input.ProviderThread.NativeThreadRef.NativeID != "" {
+		nativeID = input.ProviderThread.NativeThreadRef.NativeID
+	}
+	blocks, err := s.buildMessageBlocks(input.Message, input.AppContext, false, provider.StartTurnInput{})
+	if err != nil {
+		return &provider.AdapterError{
+			Driver:  s.driver,
+			Class:   domain.FailureClassValidationError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+	if err := s.client.SteerPrompt(ctx, nativeID, blocks); err != nil {
+		var rpcErr *RPCError
+		if errors.As(err, &rpcErr) {
+			return fmt.Errorf("%w: %v", provider.ErrSteerDeclined, rpcErr)
+		}
+		return classifyACPError(s.driver, err, false)
+	}
+	s.emit(ts.scope.SteerCompleted(input.Message.MessageID))
+	return nil
 }
 
 func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTurnInput) error {
@@ -941,7 +1043,11 @@ func (s *Session) buildThreadMetadata() map[string]any {
 		meta["currentModelId"] = models.CurrentModelID
 		meta["availableModels"] = models.AvailableModels
 	}
-	if opts := s.client.CurrentConfigOptions(); len(opts) > 0 {
+	opts := s.client.CurrentConfigOptions()
+	if s.adapter != nil {
+		opts = s.adapter.withCustomAgentOptions(opts, s.cwd)
+	}
+	if len(opts) > 0 {
 		meta["configOptions"] = opts
 	}
 	if cmds := s.client.AvailableCommands(); len(cmds) > 0 {
@@ -954,6 +1060,10 @@ func (s *Session) buildThreadMetadata() map[string]any {
 }
 
 func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
+	return s.buildMessageBlocks(input.Message, input.AppContext, true, input)
+}
+
+func (s *Session) buildMessageBlocks(msg provider.TurnMessage, appContext []provider.AppContextNote, includeInstructions bool, startInput provider.StartTurnInput) ([]ContentBlock, error) {
 	caps := s.client.AgentCapabilities()
 	supportsImages := caps.PromptCapabilities != nil && caps.PromptCapabilities.Image
 	supportsAudio := caps.PromptCapabilities != nil && caps.PromptCapabilities.Audio
@@ -961,9 +1071,9 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 	var mediaBlocks []ContentBlock
 	var notes []string
 	remainingAudio := int64(provider.MaxACPAudioBudgetBytes)
-	multipleAttachments := len(input.Message.Attachments) > 1
+	multipleAttachments := len(msg.Attachments) > 1
 
-	for _, attachment := range input.Message.Attachments {
+	for _, attachment := range msg.Attachments {
 		if supportsImages && provider.IsImageAttachment(attachment) {
 			data, err := provider.ReadAttachment(attachment)
 			if err != nil {
@@ -991,9 +1101,13 @@ func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlo
 		notes = append(notes, provider.AttachmentNote(attachment))
 	}
 
-	textParts := append(provider.AppContextTexts(input.AppContext), notes...)
-	if prompt := s.promptWithInstructions(input); prompt != "" {
-		textParts = append(textParts, prompt)
+	textParts := append(provider.AppContextTexts(appContext), notes...)
+	promptText := msg.Text
+	if includeInstructions {
+		promptText = s.promptWithInstructions(startInput)
+	}
+	if promptText != "" {
+		textParts = append(textParts, promptText)
 	}
 	if combined := strings.Join(textParts, "\n\n"); combined != "" || len(mediaBlocks) == 0 {
 		return slices.Insert(mediaBlocks, 0, ContentBlock{Type: "text", Text: combined}), nil

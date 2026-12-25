@@ -161,16 +161,17 @@ func ValidTheme(v string) bool {
 }
 
 type ProviderInstanceConfig struct {
-	Driver       domain.ProviderDriverKind `toml:"driver" json:"driver"`
-	DisplayName  string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
-	Enabled      *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
-	Command      string                    `toml:"command,omitempty" json:"command,omitempty"`
-	Args         []string                  `toml:"args,omitempty" json:"args,omitempty"`
-	Env          map[string]string         `toml:"env,omitempty" json:"-"`
-	DefaultModel string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
-	Models       []string                  `toml:"models,omitempty" json:"models,omitempty"`
-	Workdir      string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
-	AuthMethod   string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
+	Driver          domain.ProviderDriverKind `toml:"driver" json:"driver"`
+	DisplayName     string                    `toml:"display_name,omitempty" json:"displayName,omitempty"`
+	Enabled         *bool                     `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Command         string                    `toml:"command,omitempty" json:"command,omitempty"`
+	Args            []string                  `toml:"args,omitempty" json:"args,omitempty"`
+	Env             map[string]string         `toml:"env,omitempty" json:"-"`
+	DefaultModel    string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
+	Models          []string                  `toml:"models,omitempty" json:"models,omitempty"`
+	Workdir         string                    `toml:"workdir,omitempty" json:"workdir,omitempty"`
+	AuthMethod      string                    `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
+	RegistryVersion string                    `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
@@ -445,8 +446,11 @@ type Config struct {
 }
 
 func ValidDriver(d domain.ProviderDriverKind) bool {
+	if d.SpeaksACP() {
+		return true
+	}
 	switch d {
-	case domain.DriverClaude, domain.DriverCodex, domain.DriverACP, domain.DriverFx, domain.DriverAntigravity, domain.DriverPi, domain.DriverMock:
+	case domain.DriverClaude, domain.DriverCodex, domain.DriverMock:
 		return true
 	default:
 		return false

@@ -52,6 +52,7 @@ const (
 const (
 	JSONRPCVersion    = "2.0"
 	ProtocolVersionV1 = 1
+	ProtocolVersionV2 = 2
 )
 
 type RPCError struct {
@@ -201,7 +202,7 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 			return nil, fmt.Errorf("decode v2 initialize response: %w", err)
 		}
 		resp := &InitializeResponse{
-			ProtocolVersion:    v2.ProtocolVersion,
+			ProtocolVersion:    cmp.Or(v2.ProtocolVersion, ProtocolVersionV2),
 			AgentInfo:          v2.Info,
 			AuthMethods:        v2.AuthMethods,
 			Meta:               v2.Meta,
@@ -244,7 +245,11 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 	if err := json.Unmarshal(raw, &v1); err != nil {
 		return nil, fmt.Errorf("decode v1 initialize response: %w", err)
 	}
-	v1.ProtocolGeneration = 1
+	if v1.ProtocolVersion >= ProtocolVersionV2 {
+		v1.ProtocolGeneration = 2
+	} else {
+		v1.ProtocolGeneration = 1
+	}
 	if v1.AgentCapabilities == nil {
 		v1.AgentCapabilities = &AgentCapabilities{}
 	}
@@ -395,6 +400,26 @@ type ForkSessionRequest struct {
 }
 
 type ForkSessionResponse = NewSessionResponse
+
+type ListSessionsRequest struct {
+	Cwd    string         `json:"cwd,omitempty"`
+	Cursor string         `json:"cursor,omitempty"`
+	Meta   map[string]any `json:"_meta,omitempty"`
+}
+
+type SessionInfo struct {
+	SessionID string         `json:"sessionId"`
+	Cwd       string         `json:"cwd,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	UpdatedAt string         `json:"updatedAt,omitempty"`
+	Meta      map[string]any `json:"_meta,omitempty"`
+}
+
+type ListSessionsResponse struct {
+	Sessions   []SessionInfo  `json:"sessions"`
+	NextCursor string         `json:"nextCursor,omitempty"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
 
 type SetSessionModeRequest struct {
 	SessionID string         `json:"sessionId"`
@@ -763,3 +788,68 @@ type WriteTextFileRequest struct {
 }
 
 type WriteTextFileResponse struct{}
+
+type TerminalCreateRequest struct {
+	SessionID       string         `json:"sessionId,omitempty"`
+	Command         string         `json:"command"`
+	Args            []string       `json:"args,omitempty"`
+	Env             []EnvVariable  `json:"env,omitempty"`
+	Cwd             string         `json:"cwd,omitempty"`
+	OutputByteLimit *int           `json:"outputByteLimit,omitempty"`
+	Meta            map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalCreateResponse struct {
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalOutputRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalExitStatus struct {
+	ExitCode *int    `json:"exitCode,omitempty"`
+	Signal   *string `json:"signal,omitempty"`
+}
+
+type TerminalOutputResponse struct {
+	Output     string              `json:"output"`
+	Truncated  bool                `json:"truncated"`
+	ExitStatus *TerminalExitStatus `json:"exitStatus,omitempty"`
+	Meta       map[string]any      `json:"_meta,omitempty"`
+}
+
+type TerminalWaitForExitRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalWaitForExitResponse struct {
+	ExitCode *int           `json:"exitCode,omitempty"`
+	Signal   *string        `json:"signal,omitempty"`
+	Meta     map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalKillRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalKillResponse struct {
+	Meta map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalReleaseRequest struct {
+	SessionID  string         `json:"sessionId,omitempty"`
+	TerminalID string         `json:"terminalId"`
+	Meta       map[string]any `json:"_meta,omitempty"`
+}
+
+type TerminalReleaseResponse struct {
+	Meta map[string]any `json:"_meta,omitempty"`
+}

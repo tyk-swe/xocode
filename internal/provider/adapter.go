@@ -112,6 +112,17 @@ type ModelCatalog struct {
 	Source       string      `json:"source,omitempty"`
 }
 
+type NativeSessionInfo struct {
+	SessionID string `json:"sessionId"`
+	Cwd       string `json:"cwd,omitempty"`
+	Title     string `json:"title,omitempty"`
+	UpdatedAt string `json:"updatedAt,omitempty"`
+}
+
+type NativeSessionLister interface {
+	ListNativeSessions(ctx context.Context, cwd string) ([]NativeSessionInfo, error)
+}
+
 type ProbeResult struct {
 	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`
 	Driver         domain.ProviderDriverKind   `json:"driver"`
