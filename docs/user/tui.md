@@ -123,7 +123,7 @@ command = "status.open"
 when = "!diffOpen && composerEmpty"
 ```
 
-When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the composer and `Ctrl+Enter` sends the prompt. `when` expressions support `composerEmpty`, `diffOpen`, and `runActive` with `!`, `&&`, and `||`. Invalid keybinding rules show a startup warning and fall back to defaults, and `Ctrl+C` remains available as an interrupt fallback if `app.interrupt` is unassigned.
+When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the composer, `Ctrl+Enter` sends the prompt, and `Alt+N` remains available for background send or send-and-next. `when` expressions support `composerEmpty`, `diffOpen`, and `runActive` with `!`, `&&`, and `||`. Invalid keybinding rules show a startup warning and fall back to defaults, and `Ctrl+C` remains available as an interrupt fallback if `app.interrupt` is unassigned.
 
 ## Dialog, prompt, and diff keys
 

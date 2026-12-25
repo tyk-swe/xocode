@@ -1629,7 +1629,7 @@ func (m Model) submitBackgroundOrNext() (Model, tea.Cmd) {
 		return m, nil
 	}
 	if _, ok := ParseSlashCommand(draft.Value()); ok {
-		return m.handleComposerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+		return m.submitComposer()
 	}
 	m, persistCmd := m.recordPromptHistory(draft)
 	m = m.withComposer(m.composer.Reset())

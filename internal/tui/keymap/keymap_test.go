@@ -193,6 +193,19 @@ func TestRegistryCtrlEnterSendShortcutOmitsNewlineBinding(t *testing.T) {
 	if !slices.Contains(cmd.Keys, "shift+enter") || !slices.Contains(cmd.Keys, "ctrl+j") {
 		t.Fatalf("InputNewline.Keys should keep other newline keys: %v", cmd.Keys)
 	}
+	bgCmd, ok := reg.Command(InputBackground)
+	if !ok {
+		t.Fatal("expected InputBackground command")
+	}
+	if slices.Contains(bgCmd.Keys, "ctrl+enter") {
+		t.Fatalf("InputBackground.Keys must not contain ctrl+enter: %v", bgCmd.Keys)
+	}
+	if !slices.Contains(bgCmd.Keys, "alt+n") {
+		t.Fatalf("InputBackground.Keys should keep alt+n: %v", bgCmd.Keys)
+	}
+	if got := reg.ShortcutFor(InputBackground); got != "alt+n" {
+		t.Fatalf("ShortcutFor(InputBackground) = %q, want alt+n", got)
+	}
 }
 
 func TestRegistryCanonicalizesModifiersAndAliases(t *testing.T) {

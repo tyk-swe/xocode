@@ -463,10 +463,12 @@ func NewRegistry(opts Options) (*Registry, []string) {
 	}
 
 	if strings.EqualFold(strings.TrimSpace(opts.SendShortcut), "ctrl+enter") {
-		if idx, ok := byID[InputNewline]; ok {
-			cmds[idx].Keys = slices.DeleteFunc(cmds[idx].Keys, func(k string) bool {
-				return k == "ctrl+enter"
-			})
+		for _, id := range []ID{InputNewline, InputBackground} {
+			if idx, ok := byID[id]; ok {
+				cmds[idx].Keys = slices.DeleteFunc(cmds[idx].Keys, func(k string) bool {
+					return k == "ctrl+enter"
+				})
+			}
 		}
 	}
 
@@ -489,7 +491,7 @@ func NewRegistry(opts Options) (*Registry, []string) {
 		}
 	}
 
-	preferKey := make(map[ID]bool)
+	preferKey := map[ID]bool{ThreadWaiting: true}
 	for _, rule := range opts.Rules {
 		idx, ok := byID[rule.Command]
 		if !ok {

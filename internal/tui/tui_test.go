@@ -8363,6 +8363,23 @@ func TestConfigurableSendShortcutCtrlEnter(t *testing.T) {
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "line one\nline two" {
 		t.Fatalf("expected ctrl+enter to send multiline message, got %+v", fb.sentMessages)
 	}
+
+	m = sendKey(t, m, press(tea.KeyUp))
+	if got := m.composer.Value(); got != "line one\nline two" {
+		t.Fatalf("expected prompt history recall after ctrl+enter send, got %q", got)
+	}
+	m = m.withComposer(m.composer.Reset())
+
+	helpText := strings.Join(m.helpBody(120), "\n")
+	if !strings.Contains(helpText, "alt+n") || strings.Contains(helpText, "ctrl+enter, alt+n") {
+		t.Fatalf("expected /help to advertise alt+n without ctrl+enter for background submit:\n%s", helpText)
+	}
+
+	m = typeText(t, m, "/help")
+	m = sendKey(t, m, press('n', tea.ModAlt))
+	if len(m.dialogs) == 0 || m.composer.Value() != "" {
+		t.Fatalf("expected alt+n on slash command to execute /help instead of inserting newline, dialogs=%d composer=%q", len(m.dialogs), m.composer.Value())
+	}
 }
 
 func TestDirectDiffOpenKeybindingFiresAndPreservesBuiltInDiffNavigation(t *testing.T) {
@@ -8461,4 +8478,32 @@ func TestDynamicKeybindingHintsInHomeDraftHelpAndLeaderCollision(t *testing.T) {
 	if !strings.Contains(helpText, "/editor") {
 		t.Fatalf("expected /help paneHelp to retain /editor when unbound:\n%s", helpText)
 	}
+}
+
+func TestDynamicWaitingIndicatorHint(t *testing.T) {
+	t.Parallel()
+	newWaitingBackend := func(rules []config.KeybindingRule) *fakeBackend {
+		fb := newFakeBackend()
+		fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+			ID:       "req_wait",
+			ThreadID: "thr_2",
+			Kind:     domain.RequestKindCommand,
+			Status:   domain.RuntimeRequestPending,
+			Prompt:   "Approve command?",
+		}}
+		fb.tuiConfig = config.TUIConfig{Keybindings: rules}
+		return fb
+	}
+
+	rebound := bootModel(t, newWaitingBackend([]config.KeybindingRule{
+		{Key: "alt+q", Command: "thread.waiting"},
+	}), 120, 36)
+	defer rebound.Close()
+	assertScreen(t, rebound, []string{"1 waiting alt+q"}, []string{"1 waiting alt+w"})
+
+	unbound := bootModel(t, newWaitingBackend([]config.KeybindingRule{
+		{Command: "thread.waiting", Unbind: true},
+	}), 120, 36)
+	defer unbound.Close()
+	assertScreen(t, unbound, []string{"1 waiting ctrl+x l"}, []string{"1 waiting alt+w"})
 }
