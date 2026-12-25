@@ -432,6 +432,11 @@ CREATE TABLE IF NOT EXISTS workflow_hooks (
 CREATE INDEX IF NOT EXISTS idx_workflow_hooks_target ON workflow_hooks (project_id, workflow_name, hook_name);
 `,
 	},
+	{
+		version: 15,
+		name:    "workflow_step_wait_deadline",
+		run:     migrateWorkflowStepWaitDeadline,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
@@ -516,6 +521,82 @@ func backfillThreadSearchDocs(ctx context.Context, tx *sql.Tx) error {
 		}
 		if err := syncThreadSearchDocs(ctx, tx, proj); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func migrateWorkflowStepWaitDeadline(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect workflow_steps columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(workflow_steps)",
+	)
+	if err != nil {
+		return err
+	}
+	hasWaitDeadline := false
+	for _, col := range cols {
+		if col == "wait_deadline" {
+			hasWaitDeadline = true
+			break
+		}
+	}
+	if !hasWaitDeadline {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE workflow_steps ADD COLUMN wait_deadline TEXT"); err != nil {
+			return fmt.Errorf("add wait_deadline column: %w", err)
+		}
+	}
+	const ddl = `
+CREATE INDEX IF NOT EXISTS idx_workflow_steps_wait_deadline
+	ON workflow_steps (wait_deadline, workflow_run_id)
+	WHERE status = 'waiting' AND wait_deadline IS NOT NULL;
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create workflow_steps wait_deadline index: %w", err)
+	}
+	return backfillWorkflowStepWaitDeadlines(ctx, tx)
+}
+
+func backfillWorkflowStepWaitDeadlines(ctx context.Context, tx *sql.Tx) error {
+	type waitingStepRow struct {
+		stepID  string
+		payload string
+	}
+	rows, err := queryRows(
+		ctx, tx, "list waiting workflow steps for wait_deadline backfill",
+		func(r rowScanner) (waitingStepRow, error) {
+			var row waitingStepRow
+			return row, r.Scan(&row.stepID, &row.payload)
+		},
+		"SELECT step_id, payload_json FROM workflow_steps WHERE status = 'waiting'",
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var parsed struct {
+			WaitDeadline *time.Time `json:"waitDeadline"`
+		}
+		if err := json.Unmarshal([]byte(row.payload), &parsed); err != nil {
+			return fmt.Errorf("decode workflow step %s for wait_deadline backfill: %w", row.stepID, err)
+		}
+		if parsed.WaitDeadline == nil {
+			continue
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			"UPDATE workflow_steps SET wait_deadline = ? WHERE step_id = ?",
+			formatNullTime(parsed.WaitDeadline), row.stepID,
+		); err != nil {
+			return fmt.Errorf("update workflow step %s wait_deadline: %w", row.stepID, err)
 		}
 	}
 	return nil

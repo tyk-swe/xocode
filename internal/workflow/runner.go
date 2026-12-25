@@ -1128,18 +1128,16 @@ func (r *Runner) SweepTimeouts(ctx context.Context) error {
 	if _, err := r.workflows.PurgeExpiredBufferedSignals(ctx, now); err != nil {
 		return fmt.Errorf("workflow: purge expired buffered signals: %w", err)
 	}
-	for _, status := range []domain.WorkflowRunStatus{domain.WorkflowRunWaiting, domain.WorkflowRunPaused} {
-		runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{Status: status})
-		if err != nil {
-			return fmt.Errorf("workflow: list %s runs for timeout sweep: %w", status, err)
+	runIDs, err := r.workflows.ListExpiredWaitRunIDs(ctx, now)
+	if err != nil {
+		return fmt.Errorf("workflow: list expired wait runs for timeout sweep: %w", err)
+	}
+	for _, runID := range runIDs {
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		for _, run := range runs {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err := r.expireRunWaitingSteps(ctx, run.ID, now); err != nil {
-				return err
-			}
+		if err := r.expireRunWaitingSteps(ctx, runID, now); err != nil {
+			return err
 		}
 	}
 	return nil

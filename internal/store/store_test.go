@@ -1411,3 +1411,206 @@ func TestCloseWaitsForTheLastDatabaseConnection(t *testing.T) {
 		}
 	})
 }
+
+func TestWorkflowStepWaitDeadlineMigrationBackfillAndQueryPlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	baseNow := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	for _, m := range migrations {
+		if m.version >= 15 {
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin tx for migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d: %v", m.version, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("run migration %d: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(baseNow),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d: %v", m.version, err)
+		}
+	}
+
+	insertPreMigrationRun := func(runID domain.WorkflowRunID, status domain.WorkflowRunStatus) {
+		t.Helper()
+		raw, err := json.Marshal(domain.WorkflowRun{
+			ID:           runID,
+			ProjectID:    "proj-1",
+			WorkflowName: "wf",
+			Status:       status,
+			StartedAt:    baseNow,
+			UpdatedAt:    baseNow,
+		})
+		if err != nil {
+			t.Fatalf("marshal run: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO workflow_runs (run_id, project_id, workflow_name, status, payload_json, started_at, updated_at)
+VALUES (?, 'proj-1', 'wf', ?, ?, ?, ?)`,
+			string(runID), string(status), string(raw), formatTime(baseNow), formatTime(baseNow),
+		); err != nil {
+			t.Fatalf("insert pre-migration run: %v", err)
+		}
+	}
+	insertPreMigrationStep := func(stepID domain.WorkflowStepID, runID domain.WorkflowRunID, ordinal int, status domain.WorkflowStepStatus, payloadJSON string) {
+		t.Helper()
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO workflow_steps (step_id, workflow_run_id, ordinal, name, kind, status, payload_json, updated_at)
+VALUES (?, ?, ?, ?, 'wait', ?, ?, ?)`,
+			string(stepID), string(runID), ordinal, fmt.Sprintf("step-%d", ordinal), string(status), payloadJSON, formatTime(baseNow),
+		); err != nil {
+			t.Fatalf("insert pre-migration step: %v", err)
+		}
+	}
+
+	expiredWaitingRun := domain.WorkflowRunID("run-1-expired-waiting")
+	expiredPausedRun := domain.WorkflowRunID("run-2-expired-paused")
+	futureWaitingRun := domain.WorkflowRunID("run-3-future-waiting")
+	noDeadlineRun := domain.WorkflowRunID("run-4-no-deadline")
+	completedRun := domain.WorkflowRunID("run-5-completed")
+
+	insertPreMigrationRun(expiredWaitingRun, domain.WorkflowRunWaiting)
+	insertPreMigrationRun(expiredPausedRun, domain.WorkflowRunPaused)
+	insertPreMigrationRun(futureWaitingRun, domain.WorkflowRunWaiting)
+	insertPreMigrationRun(noDeadlineRun, domain.WorkflowRunWaiting)
+	insertPreMigrationRun(completedRun, domain.WorkflowRunCompleted)
+
+	exactBoundaryStep := domain.NewWorkflowStepID()
+	offsetExpiredStep := domain.NewWorkflowStepID()
+	pausedExpiredStep := domain.NewWorkflowStepID()
+	futureStep := domain.NewWorkflowStepID()
+	noDeadlineStep := domain.NewWorkflowStepID()
+	completedStep := domain.NewWorkflowStepID()
+	nonWaitingStep := domain.NewWorkflowStepID()
+
+	insertPreMigrationStep(exactBoundaryStep, expiredWaitingRun, 0, domain.WorkflowStepWaiting,
+		`{"id":"s1","workflowRunId":"run-1-expired-waiting","status":"waiting","waitDeadline":"2026-04-01T12:00:00Z"}`)
+	insertPreMigrationStep(offsetExpiredStep, expiredWaitingRun, 1, domain.WorkflowStepWaiting,
+		`{"id":"s2","workflowRunId":"run-1-expired-waiting","status":"waiting","waitDeadline":"2026-04-01T13:59:59+02:00"}`)
+	insertPreMigrationStep(pausedExpiredStep, expiredPausedRun, 0, domain.WorkflowStepWaiting,
+		`{"id":"s3","workflowRunId":"run-2-expired-paused","status":"waiting","waitDeadline":"2026-04-01T11:59:59.5Z"}`)
+	insertPreMigrationStep(futureStep, futureWaitingRun, 0, domain.WorkflowStepWaiting,
+		`{"id":"s4","workflowRunId":"run-3-future-waiting","status":"waiting","waitDeadline":"2026-04-01T12:00:00.000000001Z"}`)
+	insertPreMigrationStep(noDeadlineStep, noDeadlineRun, 0, domain.WorkflowStepWaiting,
+		`{"id":"s5","workflowRunId":"run-4-no-deadline","status":"waiting"}`)
+	insertPreMigrationStep(completedStep, completedRun, 0, domain.WorkflowStepWaiting,
+		`{"id":"s6","workflowRunId":"run-5-completed","status":"waiting","waitDeadline":"2026-04-01T11:00:00Z"}`)
+	insertPreMigrationStep(nonWaitingStep, futureWaitingRun, 1, domain.WorkflowStepFailed,
+		`{"id":"s7","workflowRunId":"run-3-future-waiting","status":"failed","waitDeadline":"2026-04-01T11:00:00Z"}`)
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrating db: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	var backfilled sql.NullString
+	if err := s.DB().QueryRowContext(ctx, "SELECT wait_deadline FROM workflow_steps WHERE step_id = ?", string(exactBoundaryStep)).Scan(&backfilled); err != nil {
+		t.Fatalf("query backfilled wait_deadline: %v", err)
+	}
+	if !backfilled.Valid || backfilled.String != formatTime(baseNow) {
+		t.Fatalf("backfilled wait_deadline = %+v, want %q", backfilled, formatTime(baseNow))
+	}
+	var nullDeadline sql.NullString
+	if err := s.DB().QueryRowContext(ctx, "SELECT wait_deadline FROM workflow_steps WHERE step_id = ?", string(noDeadlineStep)).Scan(&nullDeadline); err != nil {
+		t.Fatalf("query null wait_deadline: %v", err)
+	}
+	if nullDeadline.Valid {
+		t.Fatalf("expected NULL wait_deadline for step without deadline, got %q", nullDeadline.String)
+	}
+
+	dueRunIDs, err := s.Workflows().ListExpiredWaitRunIDs(ctx, baseNow)
+	if err != nil {
+		t.Fatalf("ListExpiredWaitRunIDs: %v", err)
+	}
+	wantRunIDs := []domain.WorkflowRunID{expiredWaitingRun, expiredPausedRun}
+	if len(dueRunIDs) != len(wantRunIDs) || dueRunIDs[0] != wantRunIDs[0] || dueRunIDs[1] != wantRunIDs[1] {
+		t.Fatalf("ListExpiredWaitRunIDs = %v, want %v", dueRunIDs, wantRunIDs)
+	}
+
+	newDeadline := baseNow.Add(-time.Second)
+	if err := s.Workflows().UpsertStep(ctx, domain.WorkflowStep{
+		ID:            futureStep,
+		WorkflowRunID: futureWaitingRun,
+		Ordinal:       0,
+		Name:          "step-0",
+		Kind:          domain.WorkflowStepWait,
+		Status:        domain.WorkflowStepWaiting,
+		WaitDeadline:  &newDeadline,
+		UpdatedAt:     baseNow,
+	}); err != nil {
+		t.Fatalf("UpsertStep update deadline: %v", err)
+	}
+	dueAfterUpdate, err := s.Workflows().ListExpiredWaitRunIDs(ctx, baseNow)
+	if err != nil {
+		t.Fatalf("ListExpiredWaitRunIDs after UpsertStep: %v", err)
+	}
+	if len(dueAfterUpdate) != 3 || dueAfterUpdate[2] != futureWaitingRun {
+		t.Fatalf("ListExpiredWaitRunIDs after UpsertStep = %v, want %s included", dueAfterUpdate, futureWaitingRun)
+	}
+
+	planLines, err := queryRows(
+		ctx, s.DB(), "explain expired wait run ids query",
+		func(r rowScanner) (string, error) {
+			var id, parent, notused int
+			var detail string
+			return detail, r.Scan(&id, &parent, &notused, &detail)
+		},
+		"EXPLAIN QUERY PLAN "+expiredWaitRunIDsQuery,
+		formatTime(baseNow),
+	)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	planText := strings.Join(planLines, "\n")
+	if !strings.Contains(planText, "idx_workflow_steps_wait_deadline") {
+		t.Fatalf("expected query plan to use idx_workflow_steps_wait_deadline, got:\n%s", planText)
+	}
+	if strings.Contains(planText, "SCAN ") {
+		t.Fatalf("expected query plan to avoid table scans, got:\n%s", planText)
+	}
+}
