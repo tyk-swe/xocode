@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -25,9 +26,11 @@ import (
 type Option func(*cliConfig)
 
 type TUIRequest struct {
-	Backend        *client.UI
-	InitialProject domain.ProjectID
-	Version        string
+	Backend          *client.UI
+	InitialProject   domain.ProjectID
+	InitialThread    domain.ThreadID
+	OpenThreadPicker bool
+	Version          string
 }
 
 type TUIRunner func(ctx context.Context, req TUIRequest) error
@@ -232,6 +235,46 @@ func unknownCommandError(cmd *cobra.Command, arg string) error {
 	return fmt.Errorf("unknown command %q for %q (run '%s --help' for usage)", arg, cmd.CommandPath(), cmd.CommandPath())
 }
 
+func (s *rootState) ensureInteractiveTUI() error {
+	if s.cfg.tuiRunner == nil {
+		return fmt.Errorf("interactive TUI runner is not configured")
+	}
+	if !s.isInteractiveTTY() {
+		return fmt.Errorf("interactive TUI requires a terminal (run `xocode --help` for CLI commands or `xocode thread start` to run non-interactively)")
+	}
+	return nil
+}
+
+func isExistingOrPathLike(arg string) bool {
+	if looksLikePath(arg) {
+		return true
+	}
+	_, err := os.Stat(arg)
+	return err == nil
+}
+
+const resumePickerSentinel = "picker"
+
+func resolveResumeTarget(resumeChanged bool, resumeValue string, args []string) (threadID string, openPicker bool, pathArg string) {
+	if len(args) == 1 {
+		pathArg = args[0]
+	}
+	if !resumeChanged {
+		return "", false, pathArg
+	}
+	if resumeValue != resumePickerSentinel {
+		trimmed := strings.TrimSpace(resumeValue)
+		if trimmed == "" {
+			return "", true, pathArg
+		}
+		return trimmed, false, pathArg
+	}
+	if len(args) == 1 && !isExistingOrPathLike(args[0]) {
+		return strings.TrimSpace(args[0]), false, ""
+	}
+	return "", true, pathArg
+}
+
 func NewRootCommand(opts ...Option) *cobra.Command {
 	cfg := cliConfig{
 		connect:     connectServer,
@@ -247,6 +290,10 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 	}
 
 	st := &rootState{cfg: cfg}
+	var (
+		continueLatest bool
+		resumeValue    string
+	)
 
 	root := &cobra.Command{
 		Use:   "xocode [path]",
@@ -257,8 +304,8 @@ to check the server and xocode server stop to shut it down. Supports
 Claude Code, Codex, and custom ACP agents with hidden-ref Git checkpoints,
 worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) >= 1 {
-				if _, err := os.Stat(args[0]); err != nil && !looksLikePath(args[0]) {
+			if len(args) >= 1 && !isExistingOrPathLike(args[0]) {
+				if !cmd.Flags().Changed("resume") || resumeValue != resumePickerSentinel {
 					return unknownCommandError(cmd, args[0])
 				}
 			}
@@ -268,23 +315,38 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		SilenceErrors:              true,
 		SuggestionsMinimumDistance: 2,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if st.cfg.tuiRunner == nil {
-				return fmt.Errorf("interactive TUI runner is not configured")
+			resumeChanged := cmd.Flags().Changed("resume")
+			if continueLatest && resumeChanged {
+				return fmt.Errorf("cannot combine --continue (-c) and --resume (-r)")
 			}
-			if !st.isInteractiveTTY() {
-				return fmt.Errorf("interactive TUI requires a terminal (run `xocode --help` for CLI commands or `xocode thread start` to run non-interactively)")
+			if err := st.ensureInteractiveTUI(); err != nil {
+				return err
 			}
+			resumeID, openPicker, pathArg := resolveResumeTarget(resumeChanged, resumeValue, args)
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				backend, err := a.TUIBackend(ctx)
 				if err != nil {
 					return err
 				}
-				req := TUIRequest{Backend: backend, Version: currentBuildInfo().Version}
-				targetPath := ""
-				if len(args) == 1 {
-					targetPath = args[0]
-				} else if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(st.envName) == "" {
-					targetPath = cwd
+				req := TUIRequest{
+					Backend:          backend,
+					OpenThreadPicker: openPicker,
+					Version:          currentBuildInfo().Version,
+				}
+				if resumeID != "" {
+					proj, err := resolveThreadProjection(ctx, a, resumeID)
+					if err != nil {
+						return err
+					}
+					req.InitialThread = proj.Thread.ID
+					req.InitialProject = proj.Thread.ProjectID
+					return st.cfg.tuiRunner(ctx, req)
+				}
+				targetPath := pathArg
+				if targetPath == "" && strings.TrimSpace(st.envName) == "" {
+					if cwd, err := os.Getwd(); err == nil {
+						targetPath = cwd
+					}
 				}
 				if targetPath != "" {
 					proj, _, err := a.EnsureProject(ctx, targetPath)
@@ -292,6 +354,18 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 						return err
 					}
 					req.InitialProject = proj.ID
+				}
+				if continueLatest {
+					shells, err := a.ListThreads(ctx, app.ThreadFilter{ProjectID: req.InitialProject})
+					if err != nil {
+						return err
+					}
+					if sorted := domain.SortThreadShells(shells); len(sorted) > 0 {
+						req.InitialThread = sorted[0].ID
+						if req.InitialProject == "" {
+							req.InitialProject = sorted[0].ProjectID
+						}
+					}
 				}
 				return st.cfg.tuiRunner(ctx, req)
 			})
@@ -301,6 +375,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.SetIn(cfg.stdin)
 	root.SetOut(cfg.stdout)
 	root.SetErr(cfg.stderr)
+
+	root.Flags().BoolVarP(&continueLatest, "continue", "c", false, "Resume the most recent thread")
+	root.Flags().StringVarP(&resumeValue, "resume", "r", "", "Resume a thread by ID, or open the thread picker when omitted")
+	root.Flags().Lookup("resume").NoOptDefVal = resumePickerSentinel
 
 	root.PersistentFlags().StringVar(&st.homeDir, "home", "", "Override xocode home directory (default $XOCODE_HOME or ~/.xocode)")
 	root.PersistentFlags().StringVar(&st.envName, "env", "", "Connect to a linked remote peer environment instead of the local server")

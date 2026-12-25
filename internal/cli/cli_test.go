@@ -5027,3 +5027,182 @@ func TestCLIConfigInitPreservesAutomaticProviderFallback(t *testing.T) {
 		t.Fatalf("expected Explicit.Provider=true after config set defaults.provider claude, got %+v", explicitCfg.Explicit)
 	}
 }
+
+func TestRootContinueResumeAndThreadOpen(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	repoWithThreads := newCLIRepo(t, "resume-repo")
+	emptyRepo := newCLIRepo(t, "empty-repo")
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"first reply"}})
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"second reply"}})
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	defer srv.Close()
+
+	startThread := func(title string) domain.AppThread {
+		t.Helper()
+		out := mustRunCLI(t, home, nil, "thread", "start", "hello "+title, "--project", repoWithThreads, "--provider", "mock", "--title", title, "--json")
+		var res struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(out), &res), "parse thread start json")
+		return res.Thread
+	}
+
+	first := startThread("First Thread")
+	time.Sleep(15 * time.Millisecond)
+	second := startThread("Second Thread")
+
+	runTUI := func(interactive bool, args ...string) (cli.TUIRequest, bool, error) {
+		var got cli.TUIRequest
+		called := false
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return interactive }),
+			cli.WithTUIRunner(func(_ context.Context, req cli.TUIRequest) error {
+				called = true
+				got = req
+				return nil
+			}),
+		)
+		root.SetArgs(append([]string{"--home", home}, args...))
+		err := root.ExecuteContext(context.Background())
+		return got, called, err
+	}
+
+	t.Run("continue resumes most recently updated thread", func(t *testing.T) {
+		for _, flag := range []string{"-c", "--continue"} {
+			req, called, err := runTUI(true, flag, repoWithThreads)
+			check.NoError(t, err, "xocode "+flag)
+			if !called {
+				t.Fatalf("expected TUI runner to be called for %s", flag)
+			}
+			if req.InitialThread != second.ID {
+				t.Fatalf("%s InitialThread = %q, want %q", flag, req.InitialThread, second.ID)
+			}
+			if req.InitialProject != second.ProjectID {
+				t.Fatalf("%s InitialProject = %q, want %q", flag, req.InitialProject, second.ProjectID)
+			}
+			if req.OpenThreadPicker {
+				t.Fatalf("%s expected OpenThreadPicker=false", flag)
+			}
+		}
+	})
+
+	t.Run("continue with no threads falls back to home draft mode", func(t *testing.T) {
+		req, called, err := runTUI(true, "-c", emptyRepo)
+		check.NoError(t, err, "xocode -c emptyRepo")
+		if !called {
+			t.Fatalf("expected TUI runner to be called")
+		}
+		if req.InitialProject == "" {
+			t.Fatalf("expected InitialProject to be set for emptyRepo")
+		}
+		if req.InitialThread != "" {
+			t.Fatalf("expected empty InitialThread for emptyRepo, got %q", req.InitialThread)
+		}
+		if req.OpenThreadPicker {
+			t.Fatalf("expected OpenThreadPicker=false")
+		}
+	})
+
+	t.Run("resume with thread ID supports space and equals forms", func(t *testing.T) {
+		cases := [][]string{
+			{"-r", string(first.ID)},
+			{"-r=" + string(first.ID)},
+			{"--resume", string(first.ID)},
+			{"--resume=" + string(first.ID)},
+		}
+		for _, args := range cases {
+			req, called, err := runTUI(true, args...)
+			check.NoError(t, err, fmt.Sprintf("xocode %v", args))
+			if !called {
+				t.Fatalf("expected TUI runner to be called for %v", args)
+			}
+			if req.InitialThread != first.ID {
+				t.Fatalf("%v InitialThread = %q, want %q", args, req.InitialThread, first.ID)
+			}
+			if req.InitialProject != first.ProjectID {
+				t.Fatalf("%v InitialProject = %q, want %q", args, req.InitialProject, first.ProjectID)
+			}
+			if req.OpenThreadPicker {
+				t.Fatalf("%v expected OpenThreadPicker=false", args)
+			}
+		}
+	})
+
+	t.Run("bare resume opens thread picker without misparsing path as thread ID", func(t *testing.T) {
+		for _, args := range [][]string{{"-r"}, {"--resume"}, {"-r", repoWithThreads}, {"--resume", repoWithThreads}} {
+			req, called, err := runTUI(true, args...)
+			check.NoError(t, err, fmt.Sprintf("xocode %v", args))
+			if !called {
+				t.Fatalf("expected TUI runner to be called for %v", args)
+			}
+			if !req.OpenThreadPicker {
+				t.Fatalf("%v expected OpenThreadPicker=true", args)
+			}
+			if req.InitialThread != "" {
+				t.Fatalf("%v expected empty InitialThread, got %q", args, req.InitialThread)
+			}
+			if len(args) == 2 && req.InitialProject != first.ProjectID {
+				t.Fatalf("%v InitialProject = %q, want %q", args, req.InitialProject, first.ProjectID)
+			}
+		}
+	})
+
+	t.Run("conflicting continue and resume flags are rejected", func(t *testing.T) {
+		for _, args := range [][]string{{"-c", "-r"}, {"--continue", "--resume=" + string(first.ID)}, {"-c", "-r", string(first.ID)}} {
+			_, called, err := runTUI(true, args...)
+			if err == nil {
+				t.Fatalf("expected error for conflicting flags %v", args)
+			}
+			if called {
+				t.Fatalf("expected TUI runner not to be called for %v", args)
+			}
+			if !strings.Contains(err.Error(), "--continue") || !strings.Contains(err.Error(), "--resume") {
+				t.Fatalf("unexpected conflict error for %v: %v", args, err)
+			}
+		}
+	})
+
+	t.Run("unknown thread ID fails cleanly for resume and thread open", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"-r", "thr_missing_123"},
+			{"-r=thr_missing_123"},
+			{"thread", "open", "thr_missing_123"},
+		} {
+			_, called, err := runTUI(true, args...)
+			if !errors.Is(err, orchestrator.ErrThreadNotFound) {
+				t.Fatalf("%v expected ErrThreadNotFound, got %v", args, err)
+			}
+			if called {
+				t.Fatalf("expected TUI runner not to be called for %v", args)
+			}
+		}
+	})
+
+	t.Run("thread open launches TUI into target thread and requires TTY", func(t *testing.T) {
+		req, called, err := runTUI(true, "thread", "open", string(first.ID))
+		check.NoError(t, err, "xocode thread open")
+		if !called {
+			t.Fatalf("expected TUI runner to be called")
+		}
+		if req.InitialThread != first.ID || req.InitialProject != first.ProjectID {
+			t.Fatalf("thread open got thread=%q project=%q, want thread=%q project=%q",
+				req.InitialThread, req.InitialProject, first.ID, first.ProjectID)
+		}
+		if req.OpenThreadPicker {
+			t.Fatalf("expected OpenThreadPicker=false for thread open")
+		}
+
+		_, called, err = runTUI(false, "thread", "open", string(first.ID))
+		if err == nil || !strings.Contains(err.Error(), "terminal") {
+			t.Fatalf("expected non-TTY error for thread open, got %v", err)
+		}
+		if called {
+			t.Fatalf("expected TUI runner not to be called when non-TTY")
+		}
+	})
+}

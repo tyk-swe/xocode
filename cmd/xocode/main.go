@@ -22,6 +22,12 @@ func main() {
 		if req.InitialProject != "" {
 			opts = append(opts, tui.WithInitialProject(req.InitialProject))
 		}
+		if req.InitialThread != "" {
+			opts = append(opts, tui.WithInitialThread(req.InitialThread))
+		}
+		if req.OpenThreadPicker {
+			opts = append(opts, tui.WithOpenThreadPicker(true))
+		}
 		if req.Version != "" {
 			opts = append(opts, tui.WithVersion(req.Version))
 		}
