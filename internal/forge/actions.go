@@ -52,6 +52,27 @@ func reviewFailure(comments int, body bool, err error) error {
 	return &PartialReviewError{PublishedComments: comments, PublishedBody: body, Err: err}
 }
 
+type StackStepStatus string
+
+const (
+	StackStepCompleted StackStepStatus = "completed"
+	StackStepSkipped   StackStepStatus = "skipped"
+	StackStepFailed    StackStepStatus = "failed"
+)
+
+type StackStep struct {
+	Number     int             `json:"number"`
+	URL        string          `json:"url,omitempty"`
+	Title      string          `json:"title,omitempty"`
+	HeadBranch string          `json:"headBranch,omitempty"`
+	BaseBranch string          `json:"baseBranch,omitempty"`
+	Status     StackStepStatus `json:"status"`
+	OldHeadSHA string          `json:"oldHeadSha,omitempty"`
+	NewHeadSHA string          `json:"newHeadSha,omitempty"`
+	Retargeted string          `json:"retargetedBase,omitempty"`
+	Detail     string          `json:"detail,omitempty"`
+}
+
 type PRResult struct {
 	PublishedComments int                              `json:"publishedComments,omitempty"`
 	PublishedBody     bool                             `json:"publishedBody,omitempty"`
@@ -59,6 +80,7 @@ type PRResult struct {
 	Items             []PullRequestSummary             `json:"pullRequests,omitempty"`
 	Linked            []domain.ThreadLinkedPullRequest `json:"linked,omitempty"`
 	Chains            []Chain                          `json:"chains,omitempty"`
+	StackSteps        []StackStep                      `json:"stackSteps,omitempty"`
 	Next              *int                             `json:"nextCursor,omitempty"`
 	Truncated         bool                             `json:"truncated,omitempty"`
 	Logs              []CheckLogEntry                  `json:"logs,omitempty"`

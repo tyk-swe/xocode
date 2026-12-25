@@ -494,6 +494,9 @@ func (g *gitLabClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 	if in.Body != nil {
 		update["description"] = *in.Body
 	}
+	if in.Base != nil && strings.TrimSpace(*in.Base) != "" {
+		update["target_branch"] = strings.TrimSpace(*in.Base)
+	}
 	switch in.State {
 	case "closed":
 		update["state_event"] = "close"

@@ -50,6 +50,10 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 		"Submit a review: approve, request_changes, or comment. Approving checks expectedHeadSha.")
 	addHostTool(b, "pull_request_merge", b.handlePRMerge, hasForge, openWorldAnnotations(false, true),
 		"Merge a PR. Refuses if the head moved from expectedHeadSha.")
+	addHostTool(b, "pull_request_merge_stack", b.handlePRMergeStack, hasForge, openWorldAnnotations(false, true),
+		"Merge a pull request stack bottom-to-top up to the target PR. Refuses if the head moved from expectedHeadSha.")
+	addHostTool(b, "pull_request_rebase_stack", b.handlePRRebaseStack, hasForge, openWorldAnnotations(false, true),
+		"Rebase remote pull request stack branches bottom-to-top in a detached worktree and push with force-with-lease. Refuses if the head moved from expectedHeadSha.")
 	addTool(b, "ci_logs", b.handleCILogs, hasForge, openWorldAnnotations(true, false),
 		"Read the tail of a PR's failing check logs, or one named check's.")
 	addHostTool(b, "ci_rerun", b.handleCIRerun, hasForge, openWorldAnnotations(false, false),
@@ -632,6 +636,104 @@ func (b *toolkitBuilder) handlePRMerge(ctx context.Context, input prMergeInput) 
 		"host": out.Host, "repository": out.Repository, "number": out.Number, "url": out.URL,
 		"state": state,
 	}, nil
+}
+
+type prMergeStackInput struct {
+	prTargetInput
+	ExpectedHeadSHA string `json:"expectedHeadSha"`
+	Method          string `json:"method,omitempty"`
+	Auto            bool   `json:"auto,omitempty"`
+}
+
+func (b *toolkitBuilder) handlePRMergeStack(ctx context.Context, input prMergeStackInput) (any, error) {
+	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
+	}
+	tid, err := b.targetThreadID(input.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := b.threadCwd(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	id, err := resolvePRIdentity(input.prTargetInput)
+	if err != nil {
+		return nil, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	var linked []domain.ThreadLinkedPullRequest
+	if b.backend.Store != nil && tid != "" {
+		linked, _ = b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
+	}
+	res, err := forge.MergeStack(ctx, b.backend.Forge, forge.MergeStackInput{
+		Cwd:             cwd,
+		Target:          id,
+		Linked:          linked,
+		ExpectedHeadSHA: strings.TrimSpace(input.ExpectedHeadSHA),
+		Method:          input.Method,
+		Auto:            input.Auto,
+	})
+	if err != nil {
+		return nil, stackFailure(res, err)
+	}
+	return map[string]any{
+		"url": res.URL, "outcome": res.Outcome, "steps": res.Steps,
+	}, nil
+}
+
+type prRebaseStackInput struct {
+	prTargetInput
+	ExpectedHeadSHA string `json:"expectedHeadSha"`
+}
+
+func (b *toolkitBuilder) handlePRRebaseStack(ctx context.Context, input prRebaseStackInput) (any, error) {
+	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
+	}
+	tid, err := b.targetThreadID(input.ThreadID)
+	if err != nil {
+		return nil, err
+	}
+	cwd, err := b.threadCwd(ctx, tid)
+	if err != nil {
+		return nil, err
+	}
+	id, err := resolvePRIdentity(input.prTargetInput)
+	if err != nil {
+		return nil, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	var linked []domain.ThreadLinkedPullRequest
+	if b.backend.Store != nil && tid != "" {
+		linked, _ = b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
+	}
+	res, err := forge.RebaseStack(ctx, b.backend.Forge, forge.RebaseStackInput{
+		Cwd:             cwd,
+		Target:          id,
+		Linked:          linked,
+		ExpectedHeadSHA: strings.TrimSpace(input.ExpectedHeadSHA),
+	})
+	if err != nil {
+		return nil, stackFailure(res, err)
+	}
+	return map[string]any{
+		"url": res.URL, "outcome": res.Outcome, "steps": res.Steps,
+	}, nil
+}
+
+func stackFailure(res forge.StackResult, err error) error {
+	f := forgeFailure(err)
+	if len(res.Steps) == 0 {
+		return f
+	}
+	if typed, ok := f.(Failure); ok {
+		typed.Details = map[string]any{
+			"url":     res.URL,
+			"outcome": res.Outcome,
+			"steps":   res.Steps,
+		}
+		return typed
+	}
+	return f
 }
 
 type ciLogsInput struct {

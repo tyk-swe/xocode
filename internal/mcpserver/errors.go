@@ -37,6 +37,7 @@ const (
 type Failure struct {
 	Code    FailureCode `json:"code"`
 	Message string      `json:"message"`
+	Details any         `json:"details,omitempty"`
 }
 
 func (f Failure) Error() string {

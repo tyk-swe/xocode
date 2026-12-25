@@ -1350,6 +1350,21 @@ func (f *recordingForge) recorded() []string {
 
 func (f *recordingForge) Available(context.Context, string) bool { return true }
 
+func (f *recordingForge) ReadPR(context.Context, string, forge.PullRequestIdentity, []string) (forge.PullRequestReadResult, error) {
+	return forge.PullRequestReadResult{
+		PullRequestIdentity: examplePR,
+		Title:               "Example PR",
+		State:               domain.PullRequestStateOpen,
+		HeadBranch:          "feature/inferred",
+		BaseBranch:          "main",
+		HeadSHA:             strings.Repeat("a", 40),
+	}, nil
+}
+
+func (f *recordingForge) ListPRs(context.Context, string, string, string, int) ([]forge.PullRequestSummary, error) {
+	return nil, nil
+}
+
 func (f *recordingForge) CreatePR(_ context.Context, in forge.CreatePRInput) (forge.CreatePRResult, bool, error) {
 	f.record("CreatePR")
 	return forge.CreatePRResult{PullRequestIdentity: examplePR, HeadBranch: cmp.Or(in.Head, "feature/inferred")}, true, nil
@@ -1430,17 +1445,18 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 	elsewhere := t.TempDir()
 	headSHA := strings.Repeat("a", 40)
 	tools := map[string]map[string]any{
-		"pull_request_create":  {"title": "Fix the build", "body": "Fixes the build"},
-		"pull_request_update":  {"url": examplePR.URL, "title": "Fix the build"},
-		"pull_request_respond": {"url": examplePR.URL, "body": "Done"},
-		"pull_request_review":  {"url": examplePR.URL, "verdict": "approve", "expectedHeadSha": headSHA},
-		"pull_request_merge":   {"url": examplePR.URL, "expectedHeadSha": headSHA},
-		"ci_rerun":             {"url": examplePR.URL},
-		"create_issue":         {"title": "The build is broken"},
-		"comment_on_issue":     {"key": "7", "body": "Still broken"},
-		"set_issue_state":      {"key": "7", "state": "closed"},
-		"xo_project_clone":     {"url": h.RepoDir, "destinationPath": clone},
-		"xo_project_create":    {"title": "Elsewhere", "workspaceRoot": folder, "createWorkspaceRootIfMissing": true},
+		"pull_request_create":      {"title": "Fix the build", "body": "Fixes the build"},
+		"pull_request_update":      {"url": examplePR.URL, "title": "Fix the build"},
+		"pull_request_respond":     {"url": examplePR.URL, "body": "Done"},
+		"pull_request_review":      {"url": examplePR.URL, "verdict": "approve", "expectedHeadSha": headSHA},
+		"pull_request_merge":       {"url": examplePR.URL, "expectedHeadSha": headSHA},
+		"pull_request_merge_stack": {"url": examplePR.URL, "expectedHeadSha": headSHA},
+		"ci_rerun":                 {"url": examplePR.URL},
+		"create_issue":             {"title": "The build is broken"},
+		"comment_on_issue":         {"key": "7", "body": "Still broken"},
+		"set_issue_state":          {"key": "7", "state": "closed"},
+		"xo_project_clone":         {"url": h.RepoDir, "destinationPath": clone},
+		"xo_project_create":        {"title": "Elsewhere", "workspaceRoot": folder, "createWorkspaceRootIfMissing": true},
 		"xo_project_update": {"projectId": string(h.Project.ID), "scripts": []domain.ProjectScript{
 			{Name: "setup", Command: "make setup", Setup: true},
 		}},
@@ -4924,5 +4940,132 @@ func TestServerGrantResolvesLayeredProjectInstructions(t *testing.T) {
 	}
 	if !strings.Contains(codexRendered, "Services CLAUDE fallback.") || !strings.Contains(codexRendered, "Arch glob rule.") {
 		t.Fatalf("Codex bundle missing non-native rules:\n%s", codexRendered)
+	}
+}
+
+type stackMCPForge struct {
+	recordingForge
+	prs       map[int]forge.PullRequestReadResult
+	failMerge map[int]error
+}
+
+func (f *stackMCPForge) ReadPR(_ context.Context, _ string, target forge.PullRequestIdentity, _ []string) (forge.PullRequestReadResult, error) {
+	pr, ok := f.prs[target.Number]
+	if !ok {
+		return forge.PullRequestReadResult{}, fmt.Errorf("PR #%d not found", target.Number)
+	}
+	return pr, nil
+}
+
+func (f *stackMCPForge) ListPRs(context.Context, string, string, string, int) ([]forge.PullRequestSummary, error) {
+	var out []forge.PullRequestSummary
+	for _, pr := range f.prs {
+		out = append(out, forge.PullRequestSummary{
+			Number: pr.Number, Title: pr.Title, URL: pr.URL,
+			HeadBranch: pr.HeadBranch, BaseBranch: pr.BaseBranch, State: pr.State,
+		})
+	}
+	return out, nil
+}
+
+func (f *stackMCPForge) UpdatePR(_ context.Context, in forge.UpdatePRInput) (forge.PullRequestIdentity, error) {
+	pr := f.prs[in.Target.Number]
+	if in.Base != nil {
+		pr.BaseBranch = *in.Base
+		f.prs[in.Target.Number] = pr
+	}
+	return pr.PullRequestIdentity, nil
+}
+
+func (f *stackMCPForge) MergePR(_ context.Context, in forge.MergePRInput) (forge.PullRequestIdentity, *domain.PullRequestState, error) {
+	if err := f.failMerge[in.Target.Number]; err != nil {
+		return forge.PullRequestIdentity{}, nil, err
+	}
+	pr := f.prs[in.Target.Number]
+	pr.State = domain.PullRequestStateMerged
+	f.prs[in.Target.Number] = pr
+	state := domain.PullRequestStateMerged
+	return pr.PullRequestIdentity, &state, nil
+}
+
+func TestPullRequestMergeAndRebaseStackTools(t *testing.T) {
+	t.Parallel()
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+	hosted := &stackMCPForge{
+		prs: map[int]forge.PullRequestReadResult{
+			1: {PullRequestIdentity: forge.PullRequestIdentity{Host: "github.com", Repository: "acme/repo", Number: 1, URL: "https://github.com/acme/repo/pull/1"}, Title: "L1", State: domain.PullRequestStateOpen, HeadBranch: "feat-1", BaseBranch: "main", HeadSHA: sha1},
+			2: {PullRequestIdentity: forge.PullRequestIdentity{Host: "github.com", Repository: "acme/repo", Number: 2, URL: "https://github.com/acme/repo/pull/2"}, Title: "L2", State: domain.PullRequestStateOpen, HeadBranch: "feat-2", BaseBranch: "feat-1", HeadSHA: sha2},
+			3: {PullRequestIdentity: forge.PullRequestIdentity{Host: "github.com", Repository: "acme/repo", Number: 3, URL: "https://github.com/acme/repo/pull/3"}, Title: "L3", State: domain.PullRequestStateOpen, HeadBranch: "feat-3", BaseBranch: "feat-2", HeadSHA: sha3},
+		},
+		failMerge: map[int]error{2: errors.New("required check failed")},
+	}
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = hosted
+	})
+	_, restricted := runningThread(t, h, "supervised-stack", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	if text, failed := call(t, agent(t, overHTTP(restricted)), "pull_request_rebase_stack", map[string]any{"url": hosted.prs[3].URL, "expectedHeadSha": sha3}); !failed {
+		t.Fatalf("supervised agent ran pull_request_rebase_stack: %s", text)
+	}
+
+	_, granted := runningThread(t, h, "stack", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	// Missing expectedHeadSha must be rejected.
+	for _, tool := range []string{"pull_request_merge_stack", "pull_request_rebase_stack"} {
+		text, failed := call(t, session, tool, map[string]any{"url": hosted.prs[3].URL, "expectedHeadSha": ""})
+		if !failed || !strings.Contains(text, "expectedHeadSha") {
+			t.Fatalf("%s accepted empty expectedHeadSha: failed=%v text=%s", tool, failed, text)
+		}
+	}
+
+	// Stale expectedHeadSha must be rejected before mutating.
+	text, failed := call(t, session, "pull_request_merge_stack", map[string]any{
+		"url": hosted.prs[3].URL, "expectedHeadSha": strings.Repeat("f", 40),
+	})
+	if !failed || !strings.Contains(text, "stale") {
+		t.Fatalf("expected stale head error, got failed=%v text=%s", failed, text)
+	}
+
+	// Mid-stack failure returns IsError=true AND structured details.steps with completed, failed, and skipped layers.
+	text, failed = call(t, session, "pull_request_merge_stack", map[string]any{
+		"url": hosted.prs[3].URL, "expectedHeadSha": sha3, "method": "squash",
+	})
+	if !failed {
+		t.Fatalf("expected mid-stack failure, got success: %s", text)
+	}
+	var failure struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+		Details struct {
+			Outcome string            `json:"outcome"`
+			Steps   []forge.StackStep `json:"steps"`
+		} `json:"details"`
+	}
+	if err := json.Unmarshal([]byte(text), &failure); err != nil {
+		t.Fatalf("unmarshal partial failure: %v (%s)", err, text)
+	}
+	if failure.Details.Outcome != "partial" || len(failure.Details.Steps) != 3 ||
+		failure.Details.Steps[0].Status != forge.StackStepCompleted ||
+		failure.Details.Steps[1].Status != forge.StackStepFailed ||
+		failure.Details.Steps[2].Status != forge.StackStepSkipped {
+		t.Fatalf("unexpected partial failure details: %+v", failure.Details)
+	}
+
+	// Fix #2 failure and retry: #2 and #3 complete cleanly.
+	delete(hosted.failMerge, 2)
+	text, failed = call(t, session, "pull_request_merge_stack", map[string]any{
+		"url": hosted.prs[3].URL, "expectedHeadSha": sha3, "method": "squash",
+	})
+	if failed {
+		t.Fatalf("expected retry merge stack to succeed, got %s", text)
+	}
+	var okResp struct {
+		Outcome string            `json:"outcome"`
+		Steps   []forge.StackStep `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(text), &okResp); err != nil || okResp.Outcome != "merged" || len(okResp.Steps) != 2 {
+		t.Fatalf("unexpected success response: err=%v text=%s", err, text)
 	}
 }

@@ -147,6 +147,23 @@ func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
 			fmt.Fprintln(&b, line)
 		}
 	}
+	if len(r.StackSteps) > 0 {
+		fmt.Fprintf(&b, "\nStack steps\n")
+		for _, step := range r.StackSteps {
+			line := fmt.Sprintf("- #%d", step.Number)
+			if step.HeadBranch != "" || step.BaseBranch != "" {
+				line += fmt.Sprintf(" (%s -> %s)", step.HeadBranch, step.BaseBranch)
+			}
+			line += fmt.Sprintf(": %s", step.Status)
+			if step.Retargeted != "" {
+				line += " [retargeted to " + step.Retargeted + "]"
+			}
+			if strings.TrimSpace(step.Detail) != "" {
+				line += " — " + strings.TrimSpace(step.Detail)
+			}
+			fmt.Fprintln(&b, line)
+		}
+	}
 	if r.PR != nil {
 		if b.Len() > 0 {
 			b.WriteString("\n")

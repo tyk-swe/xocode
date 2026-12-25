@@ -726,6 +726,10 @@ func (c *azureClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullReque
 	if in.Body != nil {
 		update["description"] = *in.Body
 	}
+	if in.Base != nil && strings.TrimSpace(*in.Base) != "" {
+		base := strings.TrimPrefix(strings.TrimSpace(*in.Base), "refs/heads/")
+		update["targetRefName"] = "refs/heads/" + base
+	}
 	if in.Ready != nil {
 		update["isDraft"] = !*in.Ready
 	}

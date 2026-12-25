@@ -517,6 +517,11 @@ func (b *bitbucketClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullR
 	if in.Body != nil {
 		update["description"] = *in.Body
 	}
+	if in.Base != nil && strings.TrimSpace(*in.Base) != "" {
+		update["destination"] = map[string]any{
+			"branch": map[string]string{"name": strings.TrimSpace(*in.Base)},
+		}
+	}
 	if in.Ready != nil {
 		update["draft"] = !*in.Ready
 	}

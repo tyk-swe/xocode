@@ -5276,3 +5276,51 @@ func TestConfigSetTUILeaderKeyAndSendShortcut(t *testing.T) {
 		t.Fatalf("expected invalid tui.leader_key error, got %v", err)
 	}
 }
+
+func TestPullRequestMergeStackAndRebaseStack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	home, repo, bin := t.TempDir(), newCLIRepo(t, "stack-pr"), t.TempDir()
+	execGit(t, repo, "remote", "add", "origin", "https://github.com/example/repo.git")
+	logFile := filepath.Join(bin, "gh.log")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_LOG", logFile)
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(`#!/bin/sh
+echo "$@" >> "$GH_LOG"
+case "$1 $2" in
+"pr list")
+  echo '[{"number":1,"title":"Layer 1","url":"https://github.com/example/repo/pull/1","headRefName":"feat-1","baseRefName":"main","state":"OPEN"},{"number":2,"title":"Layer 2","url":"https://github.com/example/repo/pull/2","headRefName":"feat-2","baseRefName":"feat-1","state":"OPEN"}]'
+  ;;
+"pr view")
+  case "$3" in
+  *pull/1|1) echo '{"number":1,"title":"Layer 1","url":"https://github.com/example/repo/pull/1","headRefName":"feat-1","baseRefName":"main","headRefOid":"sha1","state":"OPEN"}' ;;
+  *pull/2|2) echo '{"number":2,"title":"Layer 2","url":"https://github.com/example/repo/pull/2","headRefName":"feat-2","baseRefName":"feat-1","headRefOid":"sha2","state":"OPEN"}' ;;
+  *) echo "unknown pr $3" >&2; exit 1 ;;
+  esac
+  ;;
+"pr edit") exit 0 ;;
+"pr merge") exit 0 ;;
+*) echo "unexpected command $*" >&2; exit 1 ;;
+esac
+`), 0700), "install fake gh")
+
+	serveTest(t, home)
+	mustRunCLI(t, home, nil, "project", "add", repo)
+
+	outJSON := mustRunCLI(t, home, nil, "pr", "merge-stack", "2", "--project", repo, "--method", "squash", "--json")
+	var res forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(outJSON), &res), "decode merge-stack json")
+	if res.Outcome != "merged" || len(res.StackSteps) != 2 {
+		t.Fatalf("unexpected merge-stack result: %+v", res)
+	}
+	if res.StackSteps[0].Number != 1 || res.StackSteps[0].Status != forge.StackStepCompleted ||
+		res.StackSteps[1].Number != 2 || res.StackSteps[1].Status != forge.StackStepCompleted || res.StackSteps[1].Retargeted != "main" {
+		t.Fatalf("unexpected stack steps: %+v", res.StackSteps)
+	}
+
+	outText := mustRunCLI(t, home, nil, "pr", "merge-stack", "2", "--project", repo, "--auto")
+	if !strings.Contains(outText, "#1") || !strings.Contains(outText, "auto-merge enabled") || !strings.Contains(outText, "waiting for #1 to merge") {
+		t.Fatalf("unexpected merge-stack --auto text output:\n%s", outText)
+	}
+}

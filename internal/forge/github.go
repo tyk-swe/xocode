@@ -986,6 +986,9 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 	if in.Body != nil {
 		editArgs = append(editArgs, "--body", *in.Body)
 	}
+	if in.Base != nil && strings.TrimSpace(*in.Base) != "" {
+		editArgs = append(editArgs, "--base", strings.TrimSpace(*in.Base))
+	}
 	editArgs = appendFlagValues(editArgs, "--add-label", in.AddLabels)
 	editArgs = appendFlagValues(editArgs, "--remove-label", in.RemoveLabels)
 	editArgs = appendFlagValues(editArgs, "--add-reviewer", in.RequestReviewers)

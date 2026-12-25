@@ -223,6 +223,7 @@ type UpdatePRInput struct {
 	Target           PullRequestIdentity
 	Title            *string
 	Body             *string
+	Base             *string
 	Ready            *bool
 	State            string
 	AddLabels        []string
