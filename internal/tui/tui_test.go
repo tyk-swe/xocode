@@ -79,6 +79,7 @@ type fakeBackend struct {
 	favorites           []domain.ModelRef
 	favoriteChanges     []favoriteChange
 	defaultTheme        string
+	tuiConfig           config.TUIConfig
 	savedThemes         []string
 	failSaveTheme       error
 	forkInputs          []ForkThreadInput
@@ -1148,6 +1149,7 @@ func (f *fakeBackend) DefaultConfig() config.Config {
 	if f.defaultTheme != "" {
 		cfg.Defaults.Theme = f.defaultTheme
 	}
+	cfg.TUI = f.tuiConfig
 	return cfg
 }
 
@@ -8285,4 +8287,80 @@ func TestRapidBackgroundDraftSubmitsIsolateOriginsAndPromptDisablesBackground(t 
 	m = sendKey(t, m, press('p', tea.ModCtrl))
 	m = typeText(t, m, "Send in background")
 	assertScreen(t, m, nil, []string{"Send in background or advance to next thread"})
+}
+
+func TestConfigurableKeybindingsLeaderAndStartupWarning(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{
+		LeaderKey: "ctrl+a",
+		Keybindings: []config.KeybindingRule{
+			{Key: "ctrl+p", Command: "commands.open", Unbind: true},
+			{Key: "ctrl+k", Command: "commands.open"},
+			{Command: "app.interrupt", Unbind: true},
+			{Key: "alt+z", Command: "unknown.command"},
+		},
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "unknown.command") {
+		t.Fatalf("expected startup warning toast for invalid command, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	assertScreen(t, m, []string{"ctrl+k commands"}, []string{"ctrl+p commands"})
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("unbound ctrl+p should not open command palette")
+	}
+
+	m = sendKey(t, m, press('k', tea.ModCtrl))
+	assertScreen(t, m, []string{"Commands"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('x', tea.ModCtrl))
+	if m.chord == chordLeader {
+		t.Fatalf("old leader ctrl+x should not arm leader chord when leader_key is ctrl+a")
+	}
+
+	m = sendKey(t, m, press('a', tea.ModCtrl))
+	if m.chord != chordLeader {
+		t.Fatalf("custom leader ctrl+a should arm leader chord")
+	}
+	assertScreen(t, m, []string{"ctrl+a"}, nil)
+	m = sendKey(t, m, press('n'))
+	if !m.draftMode {
+		t.Fatalf("expected ctrl+a n to start a new draft thread")
+	}
+
+	m = typeText(t, m, "draft to clear")
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	if !m.composer.Empty() {
+		t.Fatalf("expected ctrl+c fallback to clear draft even when app.interrupt is unbound")
+	}
+}
+
+func TestConfigurableSendShortcutCtrlEnter(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{
+		SendShortcut: config.SendShortcutCtrlEnter,
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "line one")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("plain enter must not send when send_shortcut is ctrl+enter, got %+v", fb.sentMessages)
+	}
+	m = typeText(t, m, "line two")
+	if got := m.composer.Value(); got != "line one\nline two" {
+		t.Fatalf("composer value = %q, want multiline draft", got)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "line one\nline two" {
+		t.Fatalf("expected ctrl+enter to send multiline message, got %+v", fb.sentMessages)
+	}
 }

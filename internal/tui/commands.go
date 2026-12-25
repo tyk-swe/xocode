@@ -80,10 +80,21 @@ func (m Model) enabled(id keymap.ID) bool {
 	}
 }
 
+func (m Model) keyContext() keymap.Context {
+	composerEmpty := m.composer.Value() == ""
+	if m.prompt != nil {
+		composerEmpty = !m.prompt.Editing()
+	}
+	return keymap.Context{
+		ComposerEmpty: composerEmpty,
+		DiffOpen:      m.diff != nil,
+		RunActive:     m.activeRunInProgress(),
+	}
+}
+
 func (m Model) binding(scope keymap.Scope, key string) (keymap.ID, bool) {
-	command, ok := keymap.ForKey(scope, key)
-	editsEditor := (key == "home" || key == "end" || key == "ctrl+u" || key == "ctrl+d") && m.composer.Value() != ""
-	if !ok || !m.enabled(command.ID) || editsEditor || key == "?" && !m.canOpenHelpWithQuestionMark() {
+	command, ok := m.registry().ForKey(scope, key, m.keyContext())
+	if !ok || !m.enabled(command.ID) {
 		return "", false
 	}
 	return command.ID, true
@@ -121,7 +132,7 @@ func (m Model) availableCommands() []keymap.Command {
 			})
 		})
 	}
-	for _, command := range keymap.Commands() {
+	for _, command := range m.registry().Commands() {
 		if command.Hidden || !m.enabled(command.ID) {
 			continue
 		}
@@ -164,12 +175,13 @@ func (m Model) syncCommands() Model {
 func (m Model) openCommands() (Model, tea.Cmd) {
 	commands := m.availableCommands()
 	items := make([]dialog.Item[intent], 0, len(commands))
+	reg := m.registry()
 	for _, command := range commands {
 		cmd := command
 		items = append(items, dialog.Item[intent]{
 			Category:  cmd.Category,
 			Title:     cmd.Title,
-			Hint:      cmp.Or(cmd.Shortcut(), cmd.Usage()),
+			Hint:      cmp.Or(reg.Shortcut(cmd), cmd.Usage()),
 			Suggested: cmd.Suggested,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				if cmd.ID != "" {
@@ -188,13 +200,18 @@ func (m Model) openHelp() (Model, tea.Cmd) {
 }
 
 func (m Model) helpBody(width int) []string {
+	reg := m.registry()
 	heading := ui.Fg(m.palette.Muted).Bold(true)
 	keys, description := ui.Fg(m.palette.Text), ui.Fg(m.palette.Muted)
 	row := func(left, right string) string {
 		left = fmt.Sprintf("%-*s ", helpKeyColumn, left)
 		return keys.Render(ui.Truncate(left, width)) + description.Render(ui.Truncate(right, width-lipgloss.Width(left)))
 	}
-	lines := []string{description.Render(ui.Truncate("Press ctrl+p to search every command", width))}
+	intro := "Use /help or command palette to search every command"
+	if cmdKey := reg.ShortcutFor(keymap.CommandsOpen); cmdKey != "" {
+		intro = fmt.Sprintf("Press %s to search every command", cmdKey)
+	}
+	lines := []string{description.Render(ui.Truncate(intro, width))}
 	commands := m.availableCommands()
 	categories := []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp, categoryProvider}
 	for _, category := range categories {
@@ -203,10 +220,7 @@ func (m Model) helpBody(width int) []string {
 			if command.Category != category {
 				continue
 			}
-			bindings := command.Keys[:min(len(command.Keys), 2)]
-			if command.Leader != "" {
-				bindings = []string{keymap.LeaderKey + " " + command.Leader}
-			}
+			bindings := reg.DisplayBindings(command)
 			left, right := strings.Join(bindings, ", "), command.Title
 			switch {
 			case left == "":
@@ -223,10 +237,12 @@ func (m Model) helpBody(width int) []string {
 			lines = append(lines, rows...)
 		}
 	}
+	leader := reg.LeaderKey()
 	for _, section := range paneHelp {
 		lines = append(lines, "", heading.Render(section.title))
 		for _, binding := range section.rows {
-			lines = append(lines, row(binding[0], binding[1]))
+			left := strings.ReplaceAll(binding[0], keymap.LeaderKey, leader)
+			lines = append(lines, row(left, binding[1]))
 		}
 	}
 	return lines
@@ -604,7 +620,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, nil
 		}
 		if _, ok := ParseSlashCommand(draft.Value()); ok {
-			return m.handleComposerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+			return m.submitComposer()
 		}
 		mode := m.alternateFollowUpMode()
 		m, persistCmd := m.recordPromptHistory(draft)

@@ -911,3 +911,80 @@ handoff_token_cap = 8192
 		})
 	}
 }
+
+func TestTUIConfigParsingValidationAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir missing")
+	if cfg.TUI.EffectiveLeaderKey() != DefaultLeaderKey {
+		t.Fatalf("default leader key = %q, want %q", cfg.TUI.EffectiveLeaderKey(), DefaultLeaderKey)
+	}
+	if cfg.TUI.EffectiveSendShortcut() != SendShortcutEnter {
+		t.Fatalf("default send shortcut = %q, want %q", cfg.TUI.EffectiveSendShortcut(), SendShortcutEnter)
+	}
+
+	raw := `[tui]
+leader_key = "Ctrl+A"
+send_shortcut = "Ctrl+Enter"
+
+[[tui.keybindings]]
+key = "ctrl+k"
+command = "commands.open"
+
+[[tui.keybindings]]
+key = "ctrl+p"
+command = "commands.open"
+unbind = true
+
+[[tui.keybindings]]
+key = "alt+d"
+command = "diff.open"
+when = "!diffOpen && composerEmpty"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	loaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir tui")
+	if loaded.TUI.EffectiveLeaderKey() != "ctrl+a" {
+		t.Fatalf("leader_key = %q, want ctrl+a", loaded.TUI.EffectiveLeaderKey())
+	}
+	if loaded.TUI.EffectiveSendShortcut() != SendShortcutCtrlEnter {
+		t.Fatalf("send_shortcut = %q, want %q", loaded.TUI.EffectiveSendShortcut(), SendShortcutCtrlEnter)
+	}
+	if len(loaded.TUI.Keybindings) != 3 {
+		t.Fatalf("len(Keybindings) = %d, want 3", len(loaded.TUI.Keybindings))
+	}
+	if loaded.TUI.Keybindings[1].Unbind != true || loaded.TUI.Keybindings[2].When != "!diffOpen && composerEmpty" {
+		t.Fatalf("unexpected keybindings: %+v", loaded.TUI.Keybindings)
+	}
+
+	cloned := loaded.Clone()
+	cloned.TUI.Keybindings[0].Key = "ctrl+z"
+	if loaded.TUI.Keybindings[0].Key != "ctrl+k" {
+		t.Fatalf("Clone did not isolate TUI.Keybindings slice")
+	}
+
+	check.NoError(t, Save(loaded), "Save tui")
+	reloaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir round-trip")
+	if reloaded.TUI.LeaderKey != "ctrl+a" || reloaded.TUI.SendShortcut != SendShortcutCtrlEnter || len(reloaded.TUI.Keybindings) != 3 {
+		t.Fatalf("round-trip mismatch: %+v", reloaded.TUI)
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nsend_shortcut = \"alt+enter\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
+		t.Fatalf("expected tui.send_shortcut error, got %v", err)
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"ctrl+x y\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
+		t.Fatalf("expected tui.leader_key error, got %v", err)
+	}
+
+	invalidCfg := DefaultConfig(dir)
+	invalidCfg.TUI.SendShortcut = "shift+enter"
+	if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
+		t.Fatalf("expected Validate error for invalid send_shortcut, got %v", err)
+	}
+}

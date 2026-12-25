@@ -6,6 +6,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -37,14 +38,15 @@ func (m Model) arm(pending chord, timeout time.Duration) (Model, tea.Cmd) {
 
 func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := msg.String()
+	reg := m.registry()
 	switch {
-	case key == "ctrl+c":
+	case reg.IsInterruptKey(key):
 		return m.handleCtrlC(msg)
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
 	case m.chord == chordLeader:
 		return m.handleLeaderKey(key)
-	case key == keymap.LeaderKey:
+	case key == reg.LeaderKey():
 		return m.arm(chordLeader, leaderTimeout)
 	case m.diff != nil:
 		return m.handleDiffKey(msg)
@@ -81,8 +83,12 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleEditorKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
-	if id, ok := m.binding(keymap.Composer, msg.String()); ok {
-		if id == keymap.InputPasteImage && msg.String() == "ctrl+v" {
+	key := msg.String()
+	if m.sendShortcut() == config.SendShortcutCtrlEnter && key == config.SendShortcutCtrlEnter {
+		return m.handleComposerKey(msg)
+	}
+	if id, ok := m.binding(keymap.Composer, key); ok {
+		if id == keymap.InputPasteImage && key == "ctrl+v" {
 			fallback := msg
 			return m, m.pasteClipboardImageCmd(&fallback)
 		}
@@ -128,7 +134,7 @@ func (m Model) hasBusyThreads() bool {
 
 func (m Model) handleLeaderKey(key string) (Model, tea.Cmd) {
 	m.chord = chordNone
-	command, ok := keymap.ForLeader(key)
+	command, ok := m.registry().ForLeader(key, m.keyContext())
 	if !ok || !m.enabled(command.ID) {
 		return m, nil
 	}
@@ -156,16 +162,10 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) canOpenHelpWithQuestionMark() bool {
-	if m.prompt != nil {
-		return !m.prompt.Editing()
-	}
-	return m.composer.Empty()
-}
-
 func (m Model) leaderLegend(width int) []string {
-	lines := []string{" " + ui.Fg(m.palette.Text).Bold(true).Render(keymap.LeaderKey)}
-	for _, command := range keymap.Commands() {
+	reg := m.registry()
+	lines := []string{" " + ui.Fg(m.palette.Text).Bold(true).Render(reg.LeaderKey())}
+	for _, command := range reg.Commands() {
 		if command.Leader == "" || !m.enabled(command.ID) {
 			continue
 		}
