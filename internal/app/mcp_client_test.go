@@ -541,4 +541,29 @@ func TestAppMCPRemoveDeletesOAuthTokensAndExpiredListenerCloses(t *testing.T) {
 	}); err == nil {
 		t.Fatalf("expected expired abandoned OAuth flow to be evicted")
 	}
+
+	for _, badRedirect := range []string{
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"http://example.com/callback",
+		"https://example.com/callback#frag",
+	} {
+		if _, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{
+			Name:        "docs",
+			RedirectURL: badRedirect,
+		}); err == nil {
+			t.Fatalf("expected StartMCPOAuth to reject redirect URL %q", badRedirect)
+		}
+	}
+
+	customStart, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{
+		Name:        "docs",
+		RedirectURL: "https://app.example.com/oauth/callback",
+	})
+	if err != nil {
+		t.Fatalf("expected StartMCPOAuth to allow https redirect URL, got %v", err)
+	}
+	if customStart.CallbackURL != "https://app.example.com/oauth/callback" {
+		t.Fatalf("CallbackURL = %q, want https://app.example.com/oauth/callback", customStart.CallbackURL)
+	}
 }

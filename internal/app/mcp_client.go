@@ -954,6 +954,13 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 	if err != nil {
 		return domain.MCPOAuthStartResult{}, err
 	}
+	redirectURI := strings.TrimSpace(in.RedirectURL)
+	if redirectURI != "" {
+		redirectURI, err = secrets.ValidateMCPOAuthURL(redirectURI)
+		if err != nil {
+			return domain.MCPOAuthStartResult{}, fmt.Errorf("invalid OAuth redirect URL: %w", err)
+		}
+	}
 	meta, err := secrets.DiscoverMCPOAuthMetadata(ctx, a.mcpHTTP, entry.cfg.Transport.URL)
 	if err != nil {
 		return domain.MCPOAuthStartResult{}, err
@@ -969,7 +976,6 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 	state := hex.EncodeToString(stateBytes)
 	flowID := "oauth_" + rand.Text()
 
-	redirectURI := strings.TrimSpace(in.RedirectURL)
 	var ln net.Listener
 	var srv *http.Server
 	callbackCh := make(chan mcpOAuthCallbackResult, 1)
