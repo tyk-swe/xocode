@@ -84,6 +84,7 @@ type fakeBackend struct {
 	forkInputs          []ForkThreadInput
 	createdInputs       []CreateThreadInput
 	requestResponses    []domain.RuntimeRequestRespondCommand
+	requestAttachInputs []RespondRuntimeRequestInput
 	dismissedRequests   []domain.RuntimeRequestID
 	rollbackInputs      []RollbackCheckpointInput
 	answeredAsks        []AnswerWorkflowAskInput
@@ -986,6 +987,24 @@ func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID
 	if p, ok := f.threads[threadID]; ok {
 		p.Thread.ProviderInstanceID = selection.InstanceID
 		p.Thread.ModelSelection = selection
+	}
+	return nil
+}
+
+func (f *fakeBackend) RespondRuntimeRequest(_ context.Context, input RespondRuntimeRequestInput) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failSend != nil {
+		return f.failSend
+	}
+	f.requestAttachInputs = append(f.requestAttachInputs, input)
+	if p, ok := f.threads[input.ThreadID]; ok {
+		for i := range p.RuntimeRequests {
+			if p.RuntimeRequests[i].ID == input.RequestID {
+				p.RuntimeRequests[i].Status = domain.RuntimeRequestResolved
+				p.RuntimeRequests[i].Answers = input.Answers
+			}
+		}
 	}
 	return nil
 }
@@ -7876,4 +7895,224 @@ func TestKeyboardSingleBlockTogglePreservesComposerTyping(t *testing.T) {
 	if m.composer.Value() != "still typing" {
 		t.Fatalf("expected printable input to stay in composer, got %q", m.composer.Value())
 	}
+}
+
+func TestQuestionDockAttachmentsAndClipboardRouting(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	extFile := filepath.Join(dir, "error.log")
+	if err := os.WriteFile(extFile, []byte("stack trace"), 0o600); err != nil {
+		t.Fatalf("write error.log: %v", err)
+	}
+	otherFile := filepath.Join(dir, "spec.md")
+	if err := os.WriteFile(otherFile, []byte("# Spec"), 0o600); err != nil {
+		t.Fatalf("write spec.md: %v", err)
+	}
+	emptyFile := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatalf("write empty.txt: %v", err)
+	}
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+
+	t.Run("paste path, /attach, clipboard image, remove, multi-step draft preservation, and attachment-only submit", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{data: pngBytes}))
+		defer m.Close()
+		m, tick := fakeClock(m)
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID:       "req_q_att",
+				ThreadID: "thr_1",
+				Kind:     domain.RequestKindUserInput,
+				Status:   domain.RuntimeRequestPending,
+				Questions: []domain.UserInputQuestion{
+					{ID: "q1", Header: "Logs", Question: "Share logs", Required: true, AllowCustomAnswer: true},
+					{ID: "q2", Header: "Screenshot", Question: "Share screenshot", Required: true, AllowCustomAnswer: true},
+				},
+			}}
+		})
+		tick()
+
+		// Type text and paste an external file path -> attaches without losing typed text.
+		m = typeText(t, m, "see logs")
+		nextAny, _ := m.Update(tea.PasteMsg{Content: extFile})
+		m = nextAny.(Model)
+		assertScreen(t, m, []string{"see logs", "[Attached: error.log]"}, nil)
+
+		// Reject empty file without losing typed text.
+		nextAny, _ = m.Update(tea.PasteMsg{Content: emptyFile})
+		m = nextAny.(Model)
+		assertScreen(t, m, []string{"see logs", "is empty"}, nil)
+
+		// Advance to step 2 (attachment-only via /attach + clipboard image + remove one).
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Field 2 of 2", "Share screenshot"}, nil)
+
+		// /attach with valid file clears command and keeps editing.
+		m = typeText(t, m, "/attach "+otherFile)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"[Attached: spec.md]"}, nil)
+
+		// Paste clipboard image with ctrl+v into active question dock.
+		nextAny, cmd := m.Update(press('v', tea.ModCtrl))
+		m = nextAny.(Model)
+		if cmd == nil {
+			t.Fatal("expected clipboard image cmd on ctrl+v in question dock")
+		}
+		clipMsg, ok := cmd().(clipboardImageMsg)
+		if !ok {
+			t.Fatalf("expected clipboardImageMsg")
+		}
+		nextAny, _ = m.Update(clipMsg)
+		m = nextAny.(Model)
+		if m.toastLevel != toastSuccess || !strings.Contains(m.toastText, "Attached clipboard image") {
+			t.Fatalf("expected clipboard image success toast, got level=%v text=%q", m.toastLevel, m.toastText)
+		}
+		assertScreen(t, m, []string{"[Attached: spec.md]", "[Attached: clipboard-1.png]"}, nil)
+
+		// Backspace on empty input removes the last attachment (clipboard-1.png), then re-paste with alt+v.
+		m = sendKey(t, m, press(tea.KeyBackspace))
+		assertScreen(t, m, []string{"[Attached: spec.md]"}, []string{"clipboard-1.png"})
+
+		nextAny, cmd = m.Update(press('v', tea.ModAlt))
+		m = nextAny.(Model)
+		if cmd == nil {
+			t.Fatal("expected clipboard image cmd on alt+v in question dock")
+		}
+		clipMsg, _ = cmd().(clipboardImageMsg)
+		nextAny, _ = m.Update(clipMsg)
+		m = nextAny.(Model)
+		stagedPath := clipMsg.path
+
+		// Tab back to step 1 and verify draft (text + attachment) was preserved.
+		m = sendKey(t, m, press(tea.KeyTab, tea.ModShift))
+		assertScreen(t, m, []string{"Field 1 of 2", "see logs", "[Attached: error.log]"}, nil)
+
+		// Tab to step 2, then Enter (attachment-only) to review screen.
+		m = sendKey(t, m, press(tea.KeyTab))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Review your answers", "see logs, [Attached: error.log]", "[Attached: spec.md, " + filepath.Base(stagedPath) + "]"}, nil)
+
+		// Submit on review screen.
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.requestAttachInputs) != 1 {
+			t.Fatalf("expected 1 RespondRuntimeRequest call, got %+v", fb.requestAttachInputs)
+		}
+		got := fb.requestAttachInputs[0]
+		if got.RequestID != "req_q_att" {
+			t.Fatalf("unexpected request ID: %s", got.RequestID)
+		}
+		if got.Answers["q1"] != "see logs" {
+			t.Fatalf("expected q1 text answer, got %+v", got.Answers)
+		}
+		if _, hasQ2Text := got.Answers["q2"]; hasQ2Text {
+			t.Fatalf("expected q2 to be attachment-only without text answer, got %+v", got.Answers)
+		}
+		if !slices.Equal(got.AttachmentPaths["q1"], []string{extFile}) {
+			t.Fatalf("unexpected q1 attachments: %v", got.AttachmentPaths["q1"])
+		}
+		if !slices.Equal(got.AttachmentPaths["q2"], []string{otherFile, stagedPath}) {
+			t.Fatalf("unexpected q2 attachments: %v", got.AttachmentPaths["q2"])
+		}
+	})
+
+	t.Run("ctrl+v falls back cleanly when clipboard has no image", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithClipboardImageReader(fakeClipboardReader{err: ErrNoClipboardImage}))
+		defer m.Close()
+		m, tick := fakeClock(m)
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID:        "req_fallback",
+				ThreadID:  "thr_1",
+				Kind:      domain.RequestKindUserInput,
+				Status:    domain.RuntimeRequestPending,
+				Questions: []domain.UserInputQuestion{{ID: "q1", Question: "Notes?"}},
+			}}
+		})
+		tick()
+
+		nextAny, cmd := m.Update(press('v', tea.ModCtrl))
+		m = nextAny.(Model)
+		if cmd == nil {
+			t.Fatal("expected clipboard cmd on ctrl+v")
+		}
+		clipMsg, _ := cmd().(clipboardImageMsg)
+		nextAny, _ = m.Update(clipMsg)
+		m = nextAny.(Model)
+		if m.toastText != "" {
+			t.Fatalf("expected no error toast on ctrl+v text-paste fallback, got %q", m.toastText)
+		}
+	})
+
+	t.Run("enforces 100-attachment cap without losing typed text", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		m, tick := fakeClock(m)
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID:        "req_cap",
+				ThreadID:  "thr_1",
+				Kind:      domain.RequestKindUserInput,
+				Status:    domain.RuntimeRequestPending,
+				Questions: []domain.UserInputQuestion{{ID: "q1", Question: "Attach files"}},
+			}}
+		})
+		tick()
+		m = typeText(t, m, "keep my text")
+		for range domain.MaxAttachmentsPerMessage {
+			nextAny, _ := m.Update(tea.PasteMsg{Content: extFile})
+			m = nextAny.(Model)
+		}
+		nextAny, _ := m.Update(tea.PasteMsg{Content: extFile})
+		m = nextAny.(Model)
+		assertScreen(t, m, []string{"keep my text", "at most 100 attachments"}, nil)
+	})
+
+	t.Run("transcript answerSummary displays attached filenames cleanly", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		reqID := domain.RuntimeRequestID("req_done")
+		att1 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "error.log"}
+		att2 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png"}
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.Subagents = nil
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID:                reqID,
+				ThreadID:          "thr_1",
+				Kind:              domain.RequestKindUserInput,
+				Status:            domain.RuntimeRequestResolved,
+				Answers:           domain.UserInputAnswers{"q1": "see log"},
+				Attachments:       []domain.ChatAttachment{att1, att2},
+				AnswerAttachments: map[string][]string{"q1": {att1.ID}, "q2": {att2.ID}},
+				Questions: []domain.UserInputQuestion{
+					{ID: "q1", Header: "Logs", Question: "Share logs"},
+					{ID: "q2", Header: "Shot", Question: "Share shot"},
+				},
+			}}
+			p.TurnItems = []domain.TurnItem{{
+				ID:                "item_q_done",
+				Type:              domain.TurnItemUserInputRequest,
+				ThreadID:          "thr_1",
+				RequestID:         &reqID,
+				Status:            domain.TurnItemStatusCompleted,
+				Answers:           domain.UserInputAnswers{"q1": "see log"},
+				Attachments:       []domain.ChatAttachment{att1, att2},
+				AnswerAttachments: map[string][]string{"q1": {att1.ID}, "q2": {att2.ID}},
+				Questions: []domain.UserInputQuestion{
+					{ID: "q1", Header: "Logs", Question: "Share logs"},
+					{ID: "q2", Header: "Shot", Question: "Share shot"},
+				},
+			}}
+		})
+		m = sendKey(t, m, press('[', tea.ModAlt))
+		m = sendKey(t, m, press('o', tea.ModAlt))
+		assertScreen(t, m, []string{"Logs: see log [Attached: error.log]", "Shot: [Attached: shot.png]"}, nil)
+	})
 }

@@ -118,6 +118,50 @@ func (s Store) Remove(ids ...string) error {
 	return errors.Join(failures...)
 }
 
+func ValidateFile(source string) error {
+	preInfo, err := os.Stat(source)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	if !preInfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrRejected, source)
+	}
+	file, err := os.Open(source)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	defer func() { _ = file.Close() }()
+
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrRejected, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %s is not a regular file", ErrRejected, source)
+	}
+	head, err := io.ReadAll(io.LimitReader(file, 512))
+	if err != nil {
+		return fmt.Errorf("read attachment %s: %w", source, err)
+	}
+	if len(head) == 0 {
+		return fmt.Errorf("%w: %s is empty", ErrRejected, source)
+	}
+	kind, limit := classifyAttachment(head)
+	if info.Size() > limit {
+		return fmt.Errorf("%w: %s is larger than the %d MiB %s limit", ErrRejected, source, limit>>20, kind)
+	}
+	return nil
+}
+
+func classifyAttachment(head []byte) (domain.AttachmentKind, int64) {
+	switch http.DetectContentType(head) {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+		return domain.AttachmentKindImage, domain.MaxImageAttachmentBytes
+	default:
+		return domain.AttachmentKindFile, domain.MaxFileAttachmentBytes
+	}
+}
+
 func (s Store) importFile(source string) (domain.ChatAttachment, error) {
 	preInfo, err := os.Stat(source)
 	if err != nil {

@@ -1,6 +1,7 @@
 package composer
 
 import (
+	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 
 var shellEscape = regexp.MustCompile(`\\(.)`)
 
-func attachableFile(content, workspaceRoot string) (string, bool) {
+func AttachableFile(content, workspaceRoot string) (string, bool) {
 	candidate := strings.TrimSpace(content)
 	if candidate == "" || strings.ContainsRune(candidate, '\n') {
 		return "", false
@@ -27,6 +28,28 @@ func attachableFile(content, workspaceRoot string) (string, bool) {
 		return path, isImageName(path) || !inside(workspaceRoot, path)
 	}
 	return "", false
+}
+
+func ResolveAttachmentPath(rawPath, workspaceRoot string) (string, error) {
+	candidate := strings.TrimSpace(rawPath)
+	if candidate == "" {
+		return "", fmt.Errorf("file path is required")
+	}
+	for _, path := range pastedPaths(candidate) {
+		resolved := path
+		if !filepath.IsAbs(resolved) && workspaceRoot != "" {
+			resolved = filepath.Join(workspaceRoot, resolved)
+		}
+		if abs, err := filepath.Abs(resolved); err == nil {
+			resolved = abs
+		}
+		info, err := os.Stat(resolved)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		return resolved, nil
+	}
+	return "", fmt.Errorf("file not found: %s", candidate)
 }
 
 func pastedPaths(candidate string) []string {

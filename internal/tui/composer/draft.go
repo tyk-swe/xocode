@@ -239,36 +239,22 @@ func (m Model) Restore(draft Draft) Model {
 }
 
 func (m Model) AttachFile(rawPath string) (Model, error) {
-	candidate := strings.TrimSpace(rawPath)
-	if candidate == "" {
-		return m, fmt.Errorf("file path is required")
+	resolved, err := ResolveAttachmentPath(rawPath, m.root)
+	if err != nil {
+		return m, err
 	}
-	for _, path := range pastedPaths(candidate) {
-		resolved := path
-		if !filepath.IsAbs(resolved) && m.root != "" {
-			resolved = filepath.Join(m.root, resolved)
-		}
-		if abs, err := filepath.Abs(resolved); err == nil {
-			resolved = abs
-		}
-		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		label := uniqueLabel("[Attached "+filepath.Base(resolved), m.pastes)
-		if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
-			m.input.InsertString(" ")
-		}
-		m = m.insertPaste(paste{label: label, file: resolved})
+	label := uniqueLabel("[Attached "+filepath.Base(resolved), m.pastes)
+	if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
 		m.input.InsertString(" ")
-		return m.sync(), nil
 	}
-	return m, fmt.Errorf("file not found: %s", candidate)
+	m = m.insertPaste(paste{label: label, file: resolved})
+	m.input.InsertString(" ")
+	return m.sync(), nil
 }
 
 func (m Model) paste(content string) (Model, tea.Cmd) {
-	content = cleanPaste(content)
-	if file, ok := attachableFile(content, m.root); ok {
+	content = CleanPaste(content)
+	if file, ok := AttachableFile(content, m.root); ok {
 		label := uniqueLabel("[Attached "+filepath.Base(file), m.pastes)
 		return m.insertPaste(paste{label: label, file: file}), nil
 	}
@@ -325,7 +311,7 @@ func commonSuffix(a, b string) int {
 	return n
 }
 
-func cleanPaste(content string) string {
+func CleanPaste(content string) string {
 	normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(content)
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {

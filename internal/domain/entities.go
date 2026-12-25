@@ -681,6 +681,8 @@ type RuntimeRequest struct {
 	Decision           *ApprovalDecision                `json:"decision,omitempty"`
 	Feedback           string                           `json:"feedback,omitempty"`
 	Answers            UserInputAnswers                 `json:"answers,omitempty"`
+	Attachments        []ChatAttachment                 `json:"attachments,omitempty"`
+	AnswerAttachments  map[string][]string              `json:"answerAttachments,omitempty"`
 	CreatedAt          time.Time                        `json:"createdAt"`
 	ResolvedAt         *time.Time                       `json:"resolvedAt,omitempty"`
 }
@@ -1030,13 +1032,14 @@ type TurnItem struct {
 	FileResults []FileSearchResult `json:"fileResults,omitempty"`
 	WebResults  []WebSearchResult  `json:"webResults,omitempty"`
 
-	RequestID   *RuntimeRequestID   `json:"requestId,omitempty"`
-	RequestKind RequestKind         `json:"requestKind,omitempty"`
-	Prompt      string              `json:"prompt,omitempty"`
-	Reason      string              `json:"reason,omitempty"`
-	Options     []ApprovalOption    `json:"options,omitempty"`
-	Questions   []UserInputQuestion `json:"questions,omitempty"`
-	Answers     UserInputAnswers    `json:"answers,omitempty"`
+	RequestID         *RuntimeRequestID   `json:"requestId,omitempty"`
+	RequestKind       RequestKind         `json:"requestKind,omitempty"`
+	Prompt            string              `json:"prompt,omitempty"`
+	Reason            string              `json:"reason,omitempty"`
+	Options           []ApprovalOption    `json:"options,omitempty"`
+	Questions         []UserInputQuestion `json:"questions,omitempty"`
+	Answers           UserInputAnswers    `json:"answers,omitempty"`
+	AnswerAttachments map[string][]string `json:"answerAttachments,omitempty"`
 
 	CheckpointID *CheckpointID           `json:"checkpointId,omitempty"`
 	ScopeID      *CheckpointScopeID      `json:"scopeId,omitempty"`

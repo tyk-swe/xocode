@@ -547,6 +547,52 @@ func TestHelperProcess(t *testing.T) {
 
 				finishTurn("completed")
 
+			case "user_input_attachments":
+				startTurn()
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_q_attach",
+					"method":  "item/tool/requestUserInput",
+					"params": map[string]any{
+						"threadId":   p.ThreadID,
+						"turnId":     nativeTurnID,
+						"itemId":     "itm_q_attach",
+						"isBlocking": true,
+						"questions": []map[string]any{
+							{
+								"id":       "q_text_and_file",
+								"header":   "Context",
+								"question": "Share context",
+								"isOther":  true,
+							},
+							{
+								"id":       "q_only_file",
+								"header":   "Screenshot",
+								"question": "Share screenshot",
+								"isOther":  true,
+							},
+						},
+					},
+				})
+				rAttach := readMsg()
+				if rAttach == nil || !rAttach.IsResponse() || rAttach.ID.Key() != "srv_q_attach" {
+					fmt.Fprintf(os.Stderr, "unexpected user input attachment reply: %+v\n", rAttach)
+					os.Exit(1)
+				}
+				var ansResp ToolRequestUserInputResponse
+				_ = json.Unmarshal(rAttach.Result, &ansResp)
+				q1 := ansResp.Answers["q_text_and_file"].Answers
+				q2 := ansResp.Answers["q_only_file"].Answers
+				if len(q1) != 2 || q1[0] != "check this log" || !strings.Contains(q1[1], `log.txt`) || !strings.Contains(q1[1], `/tmp/stored/log.txt`) {
+					fmt.Fprintf(os.Stderr, "unexpected q_text_and_file answers: %+v\n", q1)
+					os.Exit(1)
+				}
+				if len(q2) != 1 || !strings.Contains(q2[0], `shot.png`) || !strings.Contains(q2[0], `/tmp/stored/shot.png`) {
+					fmt.Fprintf(os.Stderr, "unexpected q_only_file answers: %+v\n", q2)
+					os.Exit(1)
+				}
+				finishTurn("completed")
+
 			case "user_input_decline":
 				startTurn()
 				send(map[string]any{
@@ -3413,5 +3459,41 @@ func TestCodexRateLimitsUpdatedEmitsTelemetryAndPreservesHardLimitReset(t *testi
 	sess.mu.Unlock()
 	if fullReset == nil || fullReset.Unix() != resetEpoch {
 		t.Fatalf("expected UsageLimitResetAt %d at 100%%, got %v", resetEpoch, fullReset)
+	}
+}
+
+func TestCodexUserInputQuestionAttachments(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "user_input_attachments")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+	providertest.StartTurn(t, ctx, sess, makeCodexTurnInput(threadID, pt, "ask with attachments", policy, ""))
+
+	logAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "log.txt", Path: "/tmp/stored/log.txt"}
+	imgAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: "/tmp/stored/shot.png"}
+
+	gotQuestion := false
+	timeout := time.After(5 * time.Second)
+	for {
+		ev := providertest.NextEventBefore(t, sess, timeout)
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending && ev.RuntimeRequest.Kind == domain.RequestKindUserInput {
+			gotQuestion = true
+			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+				RequestID:         ev.RuntimeRequest.ID,
+				Answers:           domain.UserInputAnswers{"q_text_and_file": "check this log"},
+				Attachments:       []domain.ChatAttachment{logAtt, imgAtt},
+				AnswerAttachments: map[string][]string{"q_text_and_file": {logAtt.ID}, "q_only_file": {imgAtt.ID}},
+			}); err != nil {
+				t.Fatalf("respond question with attachments: %v", err)
+			}
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if !gotQuestion || ev.TerminalStatus != domain.RunStatusCompleted {
+				t.Fatalf("unexpected terminal result: gotQuestion=%v status=%v", gotQuestion, ev.TerminalStatus)
+			}
+			return
+		}
 	}
 }

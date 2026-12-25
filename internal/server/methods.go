@@ -247,6 +247,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.UISendMessage, func(ctx context.Context, in tui.SendMessageInput) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.SendMessage(ctx, in)
 	})
+	handle(mux, rpc.UIRespondRuntimeRequest, func(ctx context.Context, in tui.RespondRuntimeRequestInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.RespondRuntimeRequest(ctx, in)
+	})
 	handle(mux, rpc.UIEditQueuedRun, func(ctx context.Context, in tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
 		return backend.EditQueuedRun(ctx, in)
 	})

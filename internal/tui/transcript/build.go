@@ -450,21 +450,58 @@ func answerSummary(item *domain.TurnItem, request domain.RuntimeRequest) string 
 	if len(request.Answers) > 0 {
 		answers = request.Answers
 	}
+	attachments := item.Attachments
+	if len(request.Attachments) > 0 {
+		attachments = request.Attachments
+	}
+	answerAttachments := item.AnswerAttachments
+	if len(request.AnswerAttachments) > 0 {
+		answerAttachments = request.AnswerAttachments
+	}
+	byID := make(map[string]domain.ChatAttachment, len(attachments))
+	for _, att := range attachments {
+		byID[att.ID] = att
+	}
 	var lines []string
 	for _, question := range item.Questions {
-		answer, ok := answers[question.ID]
-		if !ok {
+		var text string
+		if answer, ok := answers[question.ID]; ok {
+			text = fmt.Sprint(answer)
+			if list, isList := answer.([]any); isList {
+				parts := make([]string, len(list))
+				for i, part := range list {
+					parts[i] = fmt.Sprint(part)
+				}
+				text = strings.Join(parts, ", ")
+			} else if list, isList := answer.([]string); isList {
+				text = strings.Join(list, ", ")
+			}
+			text = strings.TrimSpace(text)
+		}
+		var names []string
+		if len(answerAttachments) > 0 {
+			for _, id := range answerAttachments[question.ID] {
+				if att, ok := byID[id]; ok {
+					names = append(names, att.Name)
+				}
+			}
+		} else if len(item.Questions) == 1 && len(attachments) > 0 {
+			for _, att := range attachments {
+				names = append(names, att.Name)
+			}
+		}
+		if text == "" && len(names) == 0 {
 			continue
 		}
-		text := fmt.Sprint(answer)
-		if list, isList := answer.([]any); isList {
-			parts := make([]string, len(list))
-			for i, part := range list {
-				parts[i] = fmt.Sprint(part)
-			}
-			text = strings.Join(parts, ", ")
+		label := cmp.Or(question.Header, question.Question)
+		switch {
+		case text != "" && len(names) > 0:
+			lines = append(lines, label+": "+text+" [Attached: "+strings.Join(names, ", ")+"]")
+		case len(names) > 0:
+			lines = append(lines, label+": [Attached: "+strings.Join(names, ", ")+"]")
+		default:
+			lines = append(lines, label+": "+text)
 		}
-		lines = append(lines, cmp.Or(question.Header, question.Question)+": "+text)
 	}
 	return ui.SanitizeText(strings.Join(lines, "\n"))
 }

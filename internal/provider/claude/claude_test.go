@@ -405,6 +405,70 @@ func TestHelperProcess(t *testing.T) {
 			"result":     "Approved and answered SQLite.",
 		})
 
+	case "question_attachments_and_read":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_claude_qatt"})
+		writeLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "cli_req_qatt",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "AskUserQuestion",
+				"tool_use_id": "toolu_qatt",
+				"input": map[string]any{
+					"questions": []map[string]any{
+						{"header": "Log", "question": "Share log"},
+						{"header": "Shot", "question": "Share shot"},
+					},
+				},
+			},
+		})
+		respQ := readFrame()
+		respQBody, _ := respQ["response"].(map[string]any)
+		respQInner, _ := respQBody["response"].(map[string]any)
+		updatedInput, _ := respQInner["updatedInput"].(map[string]any)
+		answers, _ := updatedInput["answers"].(map[string]any)
+		ans1, _ := answers["Share log"].(string)
+		ans2, _ := answers["Share shot"].(string)
+		if respQInner["behavior"] != "allow" || !strings.Contains(ans1, "see log") || !strings.Contains(ans1, "trace.log") || !strings.Contains(ans2, "shot.png") {
+			fmt.Fprintf(os.Stderr, "unexpected question attachment response: %#v\n", respQ)
+			os.Exit(1)
+		}
+
+		// Extract saved path from ans2 note and ask to Read it; allowReadingOf must auto-approve it without user prompt.
+		_, pathPart, ok := strings.Cut(ans2, "is saved at: ")
+		if !ok {
+			fmt.Fprintf(os.Stderr, "missing saved path in note: %q\n", ans2)
+			os.Exit(1)
+		}
+		savedPath := strings.TrimSuffix(strings.TrimSpace(pathPart), "]")
+		writeLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "cli_req_read_att",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "Read",
+				"tool_use_id": "toolu_read_att",
+				"input":       map[string]any{"file_path": savedPath},
+			},
+		})
+		respRead := readFrame()
+		respReadBody, _ := respRead["response"].(map[string]any)
+		respReadInner, _ := respReadBody["response"].(map[string]any)
+		if respReadInner["behavior"] != "allow" {
+			fmt.Fprintf(os.Stderr, "expected Read of attached file to be auto-allowed, got %#v\n", respRead)
+			os.Exit(1)
+		}
+		writeLine(map[string]any{
+			"type":       "result",
+			"subtype":    "success",
+			"is_error":   false,
+			"session_id": "sess_claude_qatt",
+			"result":     "Read attached file successfully.",
+		})
+
 	case "plan_mode":
 		if readFrame() == nil {
 			return
@@ -3308,5 +3372,58 @@ func TestClaudeRateLimitEventEmitsProactiveTelemetryWithoutFalseFailures(t *test
 		}
 	default:
 		t.Fatal("expected EventRateLimitsUpdated for rejected status")
+	}
+}
+
+func TestClaudeAskUserQuestionAttachmentsAndReadPermission(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeClaudeAdapter(t, "question_attachments_and_read")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "trace.log")
+	imgPath := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(logPath, []byte("trace"), 0o600); err != nil {
+		t.Fatalf("write trace.log: %v", err)
+	}
+	if err := os.WriteFile(imgPath, []byte("png"), 0o600); err != nil {
+		t.Fatalf("write shot.png: %v", err)
+	}
+
+	policy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             dir,
+	}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+	providertest.StartTurn(t, ctx, sess, makeTurnInput(threadID, pt, "ask with attachments", policy, ""))
+
+	logAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "trace.log", Path: logPath}
+	imgAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: imgPath}
+
+	gotQuestion := false
+	timeout := time.After(5 * time.Second)
+	for {
+		ev := providertest.NextEventBefore(t, sess, timeout)
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			if ev.RuntimeRequest.Kind != domain.RequestKindUserInput {
+				t.Fatalf("expected Read of question attachment to be auto-allowed, got unexpected prompt %+v", ev.RuntimeRequest)
+			}
+			gotQuestion = true
+			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+				RequestID:         ev.RuntimeRequest.ID,
+				Answers:           domain.UserInputAnswers{"Share log": "see log"},
+				Attachments:       []domain.ChatAttachment{logAtt, imgAtt},
+				AnswerAttachments: map[string][]string{"Share log": {logAtt.ID}, "Share shot": {imgAtt.ID}},
+			}); err != nil {
+				t.Fatalf("RespondToRuntimeRequest: %v", err)
+			}
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if !gotQuestion || ev.TerminalStatus != domain.RunStatusCompleted {
+				t.Fatalf("unexpected terminal event: gotQuestion=%v status=%v", gotQuestion, ev.TerminalStatus)
+			}
+			return
+		}
 	}
 }

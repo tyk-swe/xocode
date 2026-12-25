@@ -101,6 +101,15 @@ type SendMessageInput struct {
 	DispatchMode    domain.DispatchModeType
 }
 
+type RespondRuntimeRequestInput struct {
+	ThreadID        domain.ThreadID
+	RequestID       domain.RuntimeRequestID
+	Decision        *domain.ApprovalDecision
+	Feedback        string
+	Answers         domain.UserInputAnswers
+	AttachmentPaths map[string][]string
+}
+
 type ForkThreadInput struct {
 	SourceThreadID domain.ThreadID
 	SourcePoint    domain.ThreadForkSourcePoint
@@ -256,6 +265,7 @@ type Backend interface {
 	MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error)
 	SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error
 	SendMessage(ctx context.Context, input SendMessageInput) error
+	RespondRuntimeRequest(ctx context.Context, input RespondRuntimeRequestInput) error
 	EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error)
 	Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error)
 	RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)

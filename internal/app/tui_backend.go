@@ -104,6 +104,11 @@ func (b *TUIBackend) SendMessage(ctx context.Context, input tui.SendMessageInput
 	return err
 }
 
+func (b *TUIBackend) RespondRuntimeRequest(ctx context.Context, input tui.RespondRuntimeRequestInput) error {
+	_, err := b.app.RespondRuntimeRequest(ctx, RuntimeRequestResponseInput(input))
+	return err
+}
+
 func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
 	return b.app.EditQueuedRun(ctx, QueueEdit(input))
 }

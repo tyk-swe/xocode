@@ -65,6 +65,14 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	}
 
 	isSecret := target.Kind == domain.RequestKindSecret
+	if len(cmd.Attachments) > 0 {
+		if isSecret {
+			return fmt.Errorf("%w: secret requests do not accept attachments", ErrCommandRejected)
+		}
+		if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
+			return fmt.Errorf("%w: %w", ErrCommandRejected, err)
+		}
+	}
 	updated := *target
 	updated.Status = domain.RuntimeRequestResolved
 	if target.AnswerByMessage() && cmd.Decision != nil && (*cmd.Decision == domain.ApprovalCancel || *cmd.Decision == domain.ApprovalDecline) {
@@ -74,6 +82,8 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	updated.Feedback = cmd.Feedback
 	if !isSecret {
 		updated.Answers = cmd.Answers
+		updated.Attachments = cmd.Attachments
+		updated.AnswerAttachments = cmd.AnswerAttachments
 	}
 	updated.ResolvedAt = &change.now
 	if err := change.emit(domain.EventRuntimeRequestUpdated, updated, updated.RunID, nil); err != nil {
@@ -90,6 +100,8 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		}
 		if !isSecret {
 			updItem.Answers = cmd.Answers
+			updItem.Attachments = cmd.Attachments
+			updItem.AnswerAttachments = cmd.AnswerAttachments
 		}
 		updItem.CompletedAt = &change.now
 		updItem.UpdatedAt = change.now
@@ -111,11 +123,13 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	}
 	reqID := cmd.RequestID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
-		Type:      domain.EffectRuntimeRequestRespond,
-		RequestID: &reqID,
-		Decision:  cmd.Decision,
-		Feedback:  cmd.Feedback,
-		Answers:   cmd.Answers,
+		Type:              domain.EffectRuntimeRequestRespond,
+		RequestID:         &reqID,
+		Decision:          cmd.Decision,
+		Feedback:          cmd.Feedback,
+		Answers:           cmd.Answers,
+		Attachments:       cmd.Attachments,
+		AnswerAttachments: cmd.AnswerAttachments,
 	})
 	return nil
 }
@@ -123,15 +137,34 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 func (p CommandPolicy) sendQuestionAnswers(change *threadChange, cmd domain.RuntimeRequestRespondCommand, request domain.RuntimeRequest, caps domain.ProviderCapabilities) error {
 	var text strings.Builder
 	for _, question := range request.Questions {
-		answers := provider.AnswerStrings(cmd.Answers[question.ID])
-		if len(answers) != 1 || strings.TrimSpace(answers[0]) == "" {
+		rawAnswers := provider.AnswerStrings(cmd.Answers[question.ID])
+		nonEmpty := make([]string, 0, len(rawAnswers))
+		for _, a := range rawAnswers {
+			if trimmed := strings.TrimSpace(a); trimmed != "" {
+				nonEmpty = append(nonEmpty, trimmed)
+			}
+		}
+		attached := provider.QuestionAttachments(question.ID, len(request.Questions), cmd.Attachments, cmd.AnswerAttachments)
+		if len(nonEmpty) == 0 && len(attached) == 0 {
 			return fmt.Errorf("%w: provide an answer for question %s", ErrCommandRejected, question.ID)
 		}
-		fmt.Fprintf(&text, "Question: %q\nAnswer: %s\n", question.Question, answers[0])
+		if len(nonEmpty) > 1 && !question.MultiSelect {
+			return fmt.Errorf("%w: provide an answer for question %s", ErrCommandRejected, question.ID)
+		}
+		answerText := strings.Join(nonEmpty, ", ")
+		switch {
+		case answerText != "" && len(attached) > 0:
+			fmt.Fprintf(&text, "Question: %q\nAnswer: %s\nAttachments: %s\n", question.Question, answerText, attachmentNameList(attached))
+		case len(attached) > 0:
+			fmt.Fprintf(&text, "Question: %q\nAnswer: [Attached: %s]\n", question.Question, attachmentNameList(attached))
+		default:
+			fmt.Fprintf(&text, "Question: %q\nAnswer: %s\n", question.Question, answerText)
+		}
 	}
 	message := domain.MessageDispatchCommand{
 		BaseCommand:       domain.BaseCommand{ThreadID: cmd.ThreadID, CommandID: change.cmdID, Type: domain.CmdMessageDispatch},
 		Text:              strings.TrimSpace(text.String()),
+		Attachments:       cmd.Attachments,
 		SenderThreadID:    cmd.SenderThreadID,
 		PermissionCeiling: cmd.PermissionCeiling,
 	}
@@ -500,9 +533,19 @@ func (w *Runtime) handleRuntimeRequestRespond(ctx context.Context, eff domain.Ou
 	respCtx, cancelResp := context.WithTimeout(ctx, w.setupTimeout)
 	defer cancelResp()
 	return handle.RespondToRuntimeRequest(respCtx, provider.RespondToRequestInput{
-		RequestID: *eff.Request.RequestID,
-		Decision:  eff.Request.Decision,
-		Feedback:  eff.Request.Feedback,
-		Answers:   eff.Request.Answers,
+		RequestID:         *eff.Request.RequestID,
+		Decision:          eff.Request.Decision,
+		Feedback:          eff.Request.Feedback,
+		Answers:           eff.Request.Answers,
+		Attachments:       eff.Request.Attachments,
+		AnswerAttachments: eff.Request.AnswerAttachments,
 	})
+}
+
+func attachmentNameList(attachments []domain.ChatAttachment) string {
+	names := make([]string, len(attachments))
+	for i, att := range attachments {
+		names[i] = att.Name
+	}
+	return strings.Join(names, ", ")
 }

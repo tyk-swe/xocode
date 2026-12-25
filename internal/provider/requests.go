@@ -138,6 +138,8 @@ func (p *PendingRequest) resolve(input RespondToRequestInput) domain.RuntimeRequ
 			item.Status = domain.TurnItemStatusCancelled
 		} else {
 			req.Answers, item.Answers = input.Answers, input.Answers
+			req.Attachments, item.Attachments = input.Attachments, input.Attachments
+			req.AnswerAttachments, item.AnswerAttachments = input.AnswerAttachments, input.AnswerAttachments
 		}
 	} else {
 		decision := domain.ApprovalDecline

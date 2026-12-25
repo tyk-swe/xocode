@@ -16,6 +16,55 @@ func AttachmentNote(attachment domain.ChatAttachment) string {
 	return fmt.Sprintf("[Attached %s %q is saved at: %s]", attachment.Kind, attachment.Name, attachment.Path)
 }
 
+func QuestionAttachments(
+	questionID string,
+	totalQuestions int,
+	attachments []domain.ChatAttachment,
+	answerAttachments map[string][]string,
+) []domain.ChatAttachment {
+	if len(attachments) == 0 {
+		return nil
+	}
+	if len(answerAttachments) == 0 {
+		if totalQuestions <= 1 {
+			return attachments
+		}
+		return nil
+	}
+	ids := answerAttachments[questionID]
+	if len(ids) == 0 {
+		return nil
+	}
+	byID := make(map[string]domain.ChatAttachment, len(attachments))
+	for _, att := range attachments {
+		byID[att.ID] = att
+	}
+	matched := make([]domain.ChatAttachment, 0, len(ids))
+	for _, id := range ids {
+		if att, ok := byID[id]; ok {
+			matched = append(matched, att)
+		}
+	}
+	return matched
+}
+
+func QuestionAttachmentNotes(
+	questionID string,
+	totalQuestions int,
+	attachments []domain.ChatAttachment,
+	answerAttachments map[string][]string,
+) []string {
+	matched := QuestionAttachments(questionID, totalQuestions, attachments, answerAttachments)
+	if len(matched) == 0 {
+		return nil
+	}
+	notes := make([]string, len(matched))
+	for i, att := range matched {
+		notes[i] = AttachmentNote(att)
+	}
+	return notes
+}
+
 func SplitAttachments(
 	attachments []domain.ChatAttachment,
 	sendsDirectly func(domain.ChatAttachment) bool,

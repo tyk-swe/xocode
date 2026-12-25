@@ -376,12 +376,14 @@ type QueuedRunEditCommand struct {
 
 type RuntimeRequestRespondCommand struct {
 	BaseCommand
-	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
-	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
-	RequestID         RuntimeRequestID   `json:"requestId"`
-	Decision          *ApprovalDecision  `json:"decision,omitempty"`
-	Feedback          string             `json:"feedback,omitempty"`
-	Answers           UserInputAnswers   `json:"answers,omitempty"`
+	SenderThreadID    *ThreadID           `json:"senderThreadId,omitempty"`
+	PermissionCeiling *PermissionCeiling  `json:"permissionCeiling,omitempty"`
+	RequestID         RuntimeRequestID    `json:"requestId"`
+	Decision          *ApprovalDecision   `json:"decision,omitempty"`
+	Feedback          string              `json:"feedback,omitempty"`
+	Answers           UserInputAnswers    `json:"answers,omitempty"`
+	Attachments       []ChatAttachment    `json:"attachments,omitempty"`
+	AnswerAttachments map[string][]string `json:"answerAttachments,omitempty"`
 }
 
 type CheckpointRollbackCommand struct {

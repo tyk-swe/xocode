@@ -2665,3 +2665,38 @@ func TestConfigSaveAndUpdateDoNotWriteDiskWhenProviderReloadFails(t *testing.T) 
 		t.Fatal("failed UpdateConfig mutated in-memory config")
 	}
 }
+
+func TestRespondRuntimeRequestImportsAndCleansUpAttachmentsOnRejection(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	workspace := t.TempDir()
+	a := openTestApp(t, ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(mock.New()),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	project := ensureProject(t, ctx, a, workspace)
+	created := createMockThread(t, ctx, a, project.ID, "question attachment cleanup")
+
+	srcFile := filepath.Join(t.TempDir(), "notes.txt")
+	check.NoError(t, os.WriteFile(srcFile, []byte("context notes"), 0o600), "write srcFile")
+
+	_, err := a.RespondRuntimeRequest(ctx, app.RuntimeRequestResponseInput{
+		ThreadID:        created.Thread.ID,
+		RequestID:       domain.NewRuntimeRequestID(),
+		Answers:         domain.UserInputAnswers{"q1": "see notes"},
+		AttachmentPaths: map[string][]string{"q1": {srcFile}},
+	})
+	if err == nil {
+		t.Fatal("expected RespondRuntimeRequest for missing request ID to fail")
+	}
+	entries, err := os.ReadDir(filepath.Join(homeDir, "attachments"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ReadDir attachments: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("rejected RespondRuntimeRequest must clean up imported attachments, found %d leftover", len(entries))
+	}
+}

@@ -92,7 +92,7 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 			if saved, ok := m.questionDrafts[request.ID]; ok {
 				return saved.Refresh(request), nil
 			}
-			return dock.NewQuestion(m.palette, request)
+			return dock.NewQuestion(m.palette, request, m.activeWorkspaceDir())
 		}
 		if request.Kind == domain.RequestKindSecret {
 			if shown, ok := m.prompt.(dock.Secret); ok && shown.Key() == key {
@@ -177,6 +177,15 @@ func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		if id, ok := m.binding(keymap.Global, msg.String()); ok {
 			return m.run(id, SlashCommand{})
 		}
+		if _, isQuestion := m.prompt.(dock.Question); isQuestion {
+			if id, ok := m.binding(keymap.Composer, msg.String()); ok && id == keymap.InputPasteImage {
+				if msg.String() == "ctrl+v" {
+					fallback := msg
+					return m, m.pasteClipboardImageCmd(&fallback)
+				}
+				return m, m.pasteClipboardImageCmd(nil)
+			}
+		}
 	}
 	m, cmd, handled := m.updatePrompt(msg)
 	if handled {
@@ -200,6 +209,12 @@ func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 func (m Model) updatePrompt(msg tea.Msg) (Model, tea.Cmd, bool) {
 	next, result := m.prompt.Update(msg, m.promptSize(m.composerRect.w), m.promptArmed())
 	m.prompt = next
+	if m.prompt != nil {
+		nextHeight := min(len(m.prompt.View(m.promptSize(m.composerRect.w))), max(m.height-statusRows, 1))
+		if nextHeight != m.composerRect.h {
+			m.recalculateLayout()
+		}
+	}
 	m, cmd := m.applyPromptResult(result)
 	return m, cmd, result.Handled
 }
@@ -233,6 +248,14 @@ func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
 		}))
 	case dock.Answered:
 		m.promptShownAt = m.now()
+		if len(outcome.AttachmentPaths) > 0 {
+			return m, tea.Batch(result.Cmd, m.respondRuntimeRequestWithAttachmentsCmd(RespondRuntimeRequestInput{
+				ThreadID:        outcome.ThreadID,
+				RequestID:       outcome.RequestID,
+				Answers:         outcome.Answers,
+				AttachmentPaths: outcome.AttachmentPaths,
+			}))
+		}
 		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(domain.RuntimeRequestRespondCommand{
 			BaseCommand: domain.NewBaseCommand(outcome.ThreadID, domain.CmdRuntimeRequestRespond),
 			RequestID:   outcome.RequestID,

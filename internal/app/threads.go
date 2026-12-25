@@ -388,6 +388,57 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 	})
 }
 
+type RuntimeRequestResponseInput struct {
+	ThreadID        domain.ThreadID
+	RequestID       domain.RuntimeRequestID
+	Decision        *domain.ApprovalDecision
+	Feedback        string
+	Answers         domain.UserInputAnswers
+	AttachmentPaths map[string][]string
+}
+
+func (a *App) RespondRuntimeRequest(ctx context.Context, in RuntimeRequestResponseInput) (domain.CommandReceipt, error) {
+	base := domain.NewBaseCommand(in.ThreadID, domain.CmdRuntimeRequestRespond)
+	type span struct {
+		questionID string
+		start, end int
+	}
+	qIDs := make([]string, 0, len(in.AttachmentPaths))
+	for qID := range in.AttachmentPaths {
+		qIDs = append(qIDs, qID)
+	}
+	slices.Sort(qIDs)
+	var flatPaths []string
+	var spans []span
+	for _, qID := range qIDs {
+		paths := in.AttachmentPaths[qID]
+		if len(paths) == 0 {
+			continue
+		}
+		start := len(flatPaths)
+		flatPaths = append(flatPaths, paths...)
+		spans = append(spans, span{questionID: qID, start: start, end: len(flatPaths)})
+	}
+	return Attaching(ctx, a, base.CommandID, flatPaths, func(files []domain.ChatAttachment) (domain.CommandReceipt, error) {
+		var byQuestion map[string][]string
+		if len(spans) > 0 {
+			byQuestion = make(map[string][]string, len(spans))
+			for _, sp := range spans {
+				byQuestion[sp.questionID] = domain.AttachmentIDsOf(files[sp.start:sp.end])
+			}
+		}
+		return a.Submit(ctx, domain.RuntimeRequestRespondCommand{
+			BaseCommand:       base,
+			RequestID:         in.RequestID,
+			Decision:          in.Decision,
+			Feedback:          in.Feedback,
+			Answers:           in.Answers,
+			Attachments:       files,
+			AnswerAttachments: byQuestion,
+		})
+	})
+}
+
 func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (domain.ModelSelection, error) {
 	proj, err := a.loadThreadProjection(ctx, id)
 	if err != nil {

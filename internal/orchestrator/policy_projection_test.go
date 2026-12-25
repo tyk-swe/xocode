@@ -1279,3 +1279,129 @@ func TestAtomicProviderSwitchAdjustsModesAndRejectsInvalidWithoutMutation(t *tes
 		t.Fatalf("expected human-readable label Plan without raw enum, got %v", err)
 	}
 }
+
+func TestRuntimeRequestRespondAttachmentsAndLimits(t *testing.T) {
+	t.Parallel()
+	p := CommandPolicy{}
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	caps := mock.DefaultCapabilities()
+
+	att1 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: "/tmp/shot.png", MimeType: "image/png", Size: 1024}
+	att2 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "log.txt", Path: "/tmp/log.txt", MimeType: "text/plain", Size: 512}
+
+	t.Run("rejects over-limit attachments without mutating state", func(t *testing.T) {
+		t.Parallel()
+		reqID := domain.NewRuntimeRequestID()
+		base := domain.ThreadProjection{
+			Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+			RuntimeRequests: []domain.RuntimeRequest{{
+				ID:        reqID,
+				ThreadID:  tid,
+				Kind:      domain.RequestKindUserInput,
+				Status:    domain.RuntimeRequestPending,
+				Questions: []domain.UserInputQuestion{{ID: "q1", Question: "Details?"}},
+			}},
+		}
+		tooMany := make([]domain.ChatAttachment, domain.MaxAttachmentsPerMessage+1)
+		for i := range tooMany {
+			tooMany[i] = domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: fmt.Sprintf("f%d.txt", i), Size: 10}
+		}
+		change := newThreadChange(base, domain.NewCommandID(), now)
+		err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:   reqID,
+			Attachments: tooMany,
+		}, caps)
+		if !errors.Is(err, ErrCommandRejected) {
+			t.Fatalf("expected ErrCommandRejected for >100 attachments, got %v", err)
+		}
+		if len(change.events) != 0 {
+			t.Fatalf("expected no events on rejected response, got %d", len(change.events))
+		}
+	})
+
+	t.Run("live request persists attachments on request, turn item, effect, and projection IDs", func(t *testing.T) {
+		t.Parallel()
+		reqID := domain.NewRuntimeRequestID()
+		itemID := domain.TurnItemID("reqitem_" + string(reqID))
+		base := domain.ThreadProjection{
+			Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+			RuntimeRequests: []domain.RuntimeRequest{{
+				ID:                 reqID,
+				ThreadID:           tid,
+				Kind:               domain.RequestKindUserInput,
+				Status:             domain.RuntimeRequestPending,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live"},
+				Questions:          []domain.UserInputQuestion{{ID: "q1", Question: "Screenshot?"}},
+			}},
+			TurnItems: []domain.TurnItem{{
+				ID:        itemID,
+				Type:      domain.TurnItemUserInputRequest,
+				ThreadID:  tid,
+				RequestID: &reqID,
+				Status:    domain.TurnItemStatusWaiting,
+			}},
+		}
+		change := newThreadChange(base, domain.NewCommandID(), now)
+		err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+			BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:         reqID,
+			Answers:           domain.UserInputAnswers{"q1": "see attached"},
+			Attachments:       []domain.ChatAttachment{att1},
+			AnswerAttachments: map[string][]string{"q1": {att1.ID}},
+		}, caps)
+		check.NoError(t, err, "live respond with attachment")
+		if len(change.proj.RuntimeRequests[0].Attachments) != 1 || change.proj.RuntimeRequests[0].Attachments[0].ID != att1.ID {
+			t.Fatalf("expected attachment persisted on RuntimeRequest, got %+v", change.proj.RuntimeRequests[0])
+		}
+		if len(change.proj.TurnItems[0].Attachments) != 1 || change.proj.TurnItems[0].Attachments[0].ID != att1.ID {
+			t.Fatalf("expected attachment persisted on TurnItem, got %+v", change.proj.TurnItems[0])
+		}
+		if len(change.effects) != 1 || len(change.effects[0].Request.Attachments) != 1 || !slices.Equal(change.effects[0].Request.AnswerAttachments["q1"], []string{att1.ID}) {
+			t.Fatalf("expected attachments forwarded on outbox effect, got %+v", change.effects)
+		}
+		ids := collectProjectionAttachmentIDs(*change.proj)
+		if !slices.Equal(ids, []string{att1.ID}) {
+			t.Fatalf("expected collectProjectionAttachmentIDs to include %s, got %v", att1.ID, ids)
+		}
+	})
+
+	t.Run("message-based request accepts attachment-only answers and forwards attachments to dispatched message", func(t *testing.T) {
+		t.Parallel()
+		reqID := domain.NewRuntimeRequestID()
+		base := domain.ThreadProjection{
+			Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+			RuntimeRequests: []domain.RuntimeRequest{{
+				ID:                 reqID,
+				ThreadID:           tid,
+				Kind:               domain.RequestKindUserInput,
+				Status:             domain.RuntimeRequestPending,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "message"},
+				Questions: []domain.UserInputQuestion{
+					{ID: "q1", Question: "Attach screenshot"},
+					{ID: "q2", Question: "Extra context"},
+				},
+			}},
+		}
+		change := newThreadChange(base, domain.NewCommandID(), now)
+		err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+			BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:         reqID,
+			Answers:           domain.UserInputAnswers{"q2": "see log"},
+			Attachments:       []domain.ChatAttachment{att1, att2},
+			AnswerAttachments: map[string][]string{"q1": {att1.ID}, "q2": {att2.ID}},
+		}, caps)
+		check.NoError(t, err, "message-based respond with attachment-only and text+attachment answers")
+		if len(change.proj.Messages) != 1 {
+			t.Fatalf("expected 1 dispatched user message, got %d", len(change.proj.Messages))
+		}
+		msg := change.proj.Messages[0]
+		if !strings.Contains(msg.Text, "[Attached: shot.png]") || !strings.Contains(msg.Text, "see log") || !strings.Contains(msg.Text, "log.txt") {
+			t.Fatalf("unexpected message text: %q", msg.Text)
+		}
+		if len(msg.Attachments) != 2 || msg.Attachments[0].ID != att1.ID || msg.Attachments[1].ID != att2.ID {
+			t.Fatalf("expected attachments forwarded onto dispatched message, got %+v", msg.Attachments)
+		}
+	})
+}

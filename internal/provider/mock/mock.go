@@ -60,10 +60,12 @@ type TurnScript struct {
 }
 
 type RecordedResponse struct {
-	RequestID domain.RuntimeRequestID
-	Decision  *domain.ApprovalDecision
-	Feedback  string
-	Answers   domain.UserInputAnswers
+	RequestID         domain.RuntimeRequestID
+	Decision          *domain.ApprovalDecision
+	Feedback          string
+	Answers           domain.UserInputAnswers
+	Attachments       []domain.ChatAttachment
+	AnswerAttachments map[string][]string
 }
 
 type Adapter struct {
@@ -974,10 +976,12 @@ func (s *Session) InterruptTurn(ctx context.Context, input provider.InterruptTur
 func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.RespondToRequestInput) error {
 	s.adapter.mu.Lock()
 	s.adapter.responses = append(s.adapter.responses, RecordedResponse{
-		RequestID: input.RequestID,
-		Decision:  input.Decision,
-		Feedback:  input.Feedback,
-		Answers:   input.Answers,
+		RequestID:         input.RequestID,
+		Decision:          input.Decision,
+		Feedback:          input.Feedback,
+		Answers:           input.Answers,
+		Attachments:       input.Attachments,
+		AnswerAttachments: input.AnswerAttachments,
 	})
 	respondErr := s.adapter.respondErr
 	s.adapter.mu.Unlock()
