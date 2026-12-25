@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const (
@@ -18,11 +17,7 @@ func WithUsageLimitRetry(enabled bool) Option {
 	return func(s *Scheduler) { s.usageLimitRetry = enabled }
 }
 
-func (s *Scheduler) resumeUsageLimitedRuns(ctx context.Context, now time.Time) {
-	shells, err := s.store.Projections().ListShells(ctx, store.ThreadListFilter{})
-	if err != nil {
-		return
-	}
+func (s *Scheduler) resumeUsageLimitedShells(ctx context.Context, shells []domain.ThreadShell, now time.Time) {
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return

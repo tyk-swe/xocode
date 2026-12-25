@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -15,16 +16,20 @@ type ProjectionStore struct {
 }
 
 type ThreadListFilter struct {
-	ProjectID        domain.ProjectID
-	ThreadID         domain.ThreadID
-	Busy             bool
-	ParentThreadID   domain.ThreadID
-	RootThreadID     domain.ThreadID
-	WorktreePath     string
-	IncludeArchived  bool
-	IncludeDeleted   bool
-	IncludeSubagents bool
-	Limit            int
+	ProjectID                 domain.ProjectID
+	ThreadID                  domain.ThreadID
+	Busy                      bool
+	UsageLimitRetryCandidates bool
+	PromptCacheCandidates     bool
+	PromptCacheAfter          *time.Time
+	PromptCacheBefore         *time.Time
+	ParentThreadID            domain.ThreadID
+	RootThreadID              domain.ThreadID
+	WorktreePath              string
+	IncludeArchived           bool
+	IncludeDeleted            bool
+	IncludeSubagents          bool
+	Limit                     int
 }
 
 func (s *ProjectionStore) Upsert(
@@ -365,6 +370,33 @@ func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 			"json_extract("+prefix+"shell_json, '$.queuedRunCount') > COALESCE(json_extract("+prefix+"shell_json, '$.heldQueuedRunCount'), 0) OR "+
 			"COALESCE(json_extract("+prefix+"shell_json, '$.runningTaskCount'), 0) > 0 OR "+
 			"COALESCE(json_extract("+prefix+"shell_json, '$.runningNativeCount'), 0) > 0)")
+	}
+	if filter.UsageLimitRetryCandidates || filter.PromptCacheCandidates {
+		var candidateClauses []string
+		if filter.UsageLimitRetryCandidates {
+			candidateClauses = append(candidateClauses,
+				"(json_extract("+prefix+"shell_json, '$.lastErrorClass') = ? AND ("+
+					prefix+"status = ? OR ("+prefix+"status = ? AND COALESCE(json_extract("+prefix+"shell_json, '$.heldQueuedRunCount'), 0) > 0)))")
+			args = append(args,
+				string(domain.FailureClassUsageLimit),
+				string(domain.ShellStatusFailed),
+				string(domain.ShellStatusQueued),
+			)
+		}
+		if filter.PromptCacheCandidates {
+			var cacheClauses []string
+			cacheClauses = append(cacheClauses, "json_extract("+prefix+"shell_json, '$.promptCacheExpiresAt') IS NOT NULL")
+			if filter.PromptCacheAfter != nil {
+				cacheClauses = append(cacheClauses, "julianday(json_extract("+prefix+"shell_json, '$.promptCacheExpiresAt')) >= julianday(?)")
+				args = append(args, formatTime(*filter.PromptCacheAfter))
+			}
+			if filter.PromptCacheBefore != nil {
+				cacheClauses = append(cacheClauses, "julianday(json_extract("+prefix+"shell_json, '$.promptCacheExpiresAt')) <= julianday(?)")
+				args = append(args, formatTime(*filter.PromptCacheBefore))
+			}
+			candidateClauses = append(candidateClauses, "("+strings.Join(cacheClauses, " AND ")+")")
+		}
+		where = append(where, "("+strings.Join(candidateClauses, " OR ")+")")
 	}
 	if filter.WorktreePath != "" {
 		where, args = append(where, prefix+"worktree_path = ?"), append(args, filter.WorktreePath)
