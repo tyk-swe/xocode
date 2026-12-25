@@ -6293,6 +6293,77 @@ func TestDiffViewerSearchSplitAndWhitespaceToggle(t *testing.T) {
 	assertScreen(t, m, []string{"Whitespace toggle is unavailable for PR diffs"}, nil)
 }
 
+func TestDiffHintsAndNarrowModalFilePicker(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
+		Patch: onePatch("first.go", "@@ -1,2 +1,2 @@\n-oldFirst\n+newFirst\n keep\n") +
+			onePatch("second.go", "@@ -1,2 +1,2 @@\n-oldSecond\n+newSecond\n tail\n") +
+			onePatch("third.go", "@@ -0,0 +1,2 @@\n+addedThird\n+moreThird\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "first.go", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+			{Path: "second.go", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+			{Path: "third.go", Status: checkpoint.FileAdded, Insertions: 2, Deletions: 0},
+		},
+	}
+
+	narrow := bootModel(t, fb, 80, 24)
+	defer narrow.Close()
+	narrow = typeText(t, narrow, "/diff")
+	narrow = sendKey(t, narrow, press(tea.KeyEnter))
+	assertScreen(t, narrow, []string{"j/k move", "b files"}, []string{"j/k scroll"})
+
+	narrow = sendKey(t, narrow, typed('v'))
+	if !narrow.diff.view.Selecting() {
+		t.Fatal("expected v to start selection mode")
+	}
+	assertScreen(t, narrow, []string{"SELECT", "esc cancel"}, nil)
+
+	narrow = sendKey(t, narrow, press(tea.KeyEscape))
+	if narrow.diff == nil || narrow.diff.view.Selecting() {
+		t.Fatal("expected esc during selection to cancel selection without closing diff")
+	}
+	assertScreen(t, narrow, []string{"j/k move", "b files"}, []string{"SELECT"})
+
+	narrow = sendKey(t, narrow, typed('b'))
+	if len(narrow.dialogs) != 1 {
+		t.Fatalf("expected b at 80 columns to open file picker dialog, got %d dialogs", len(narrow.dialogs))
+	}
+	assertScreen(t, narrow, []string{"Changed files", "first.go", "second.go", "third.go", "+2"}, nil)
+
+	narrow = typeText(t, narrow, "third")
+	narrow = sendKey(t, narrow, press(tea.KeyEnter))
+	if len(narrow.dialogs) != 0 {
+		t.Fatalf("expected selecting a file to close the dialog, got %d dialogs", len(narrow.dialogs))
+	}
+	if narrow.diff.view.SelectedFile() != 2 {
+		t.Fatalf("expected diff view to jump to third.go (index 2), got %d", narrow.diff.view.SelectedFile())
+	}
+	assertScreen(t, narrow, []string{"third.go", "addedThird"}, nil)
+
+	wide := bootModel(t, fb, 120, 24)
+	defer wide.Close()
+	wide = typeText(t, wide, "/diff")
+	wide = sendKey(t, wide, press(tea.KeyEnter))
+	assertScreen(t, wide, []string{"j/k move", "b file list"}, []string{"j/k scroll"})
+	if wide.diff.view.ListColumns() == 0 {
+		t.Fatal("expected inline file list visible at 120 columns")
+	}
+
+	wide = sendKey(t, wide, typed('b'))
+	if len(wide.dialogs) != 0 {
+		t.Fatalf("expected b at 120 columns to toggle inline sidebar, not open modal dialog")
+	}
+	if wide.diff.view.ListColumns() != 0 {
+		t.Fatal("expected b at 120 columns to hide inline file list")
+	}
+
+	wide = sendKey(t, wide, typed('b'))
+	if wide.diff.view.ListColumns() == 0 {
+		t.Fatal("expected second b at 120 columns to show inline file list again")
+	}
+}
+
 func TestThemeBackgroundColorDetectionAndPropagation(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

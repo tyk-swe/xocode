@@ -2,6 +2,7 @@ package diffview
 
 import (
 	"fmt"
+	"image/color"
 	"slices"
 	"strings"
 	"testing"
@@ -349,5 +350,145 @@ func TestCrossFileSearchHighlightsAndRevealsMatchesInSingleMode(t *testing.T) {
 	}
 	if got := strings.Join(rows(split), "\n"); !strings.Contains(got, "│") || !strings.Contains(got, "oldNeedle") {
 		t.Fatalf("expected split search to preserve split layout and show match:\n%s", got)
+	}
+}
+
+func fgRGB(c color.Color) string {
+	r, g, b, _ := c.RGBA()
+	return fmt.Sprintf("38;2;%d;%d;%d", r>>8, g>>8, b>>8)
+}
+
+func bgRGB(c color.Color) string {
+	r, g, b, _ := c.RGBA()
+	return fmt.Sprintf("48;2;%d;%d;%d", r>>8, g>>8, b>>8)
+}
+
+func TestCursorAndSelectionPreserveSyntaxAndDiffColors(t *testing.T) {
+	t.Parallel()
+	palette := ui.Dark()
+	diff := checkpoint.DiffResult{
+		Patch: patch("main.go", "@@ -1,3 +1,3 @@\n keep := 1\n-func oldName() string { return \"old\" }\n+func newName() string { return \"new\" }\n tail := 2\n"),
+	}
+	v := view(t, diff, 90, 10)
+	normalRows := strings.Split(v.Render(), "\n")
+
+	cursorRemoved, _ := v.Key("j")
+	removedRow := strings.Split(cursorRemoved.Render(), "\n")[3]
+	if removedRow == normalRows[3] {
+		t.Fatalf("expected cursor row to be visually distinct from normal row")
+	}
+	for _, seq := range []string{fgRGB(palette.Syntax.Keyword), fgRGB(palette.Syntax.String), fgRGB(palette.Diff.Removed), bgRGB(palette.Diff.RemovedGutter)} {
+		if !strings.Contains(removedRow, seq) {
+			t.Fatalf("expected removed cursor row to keep ANSI sequence %q, got %q", seq, removedRow)
+		}
+	}
+
+	cursorAdded, _ := cursorRemoved.Key("j")
+	addedRow := strings.Split(cursorAdded.Render(), "\n")[4]
+	if addedRow == normalRows[4] {
+		t.Fatalf("expected added cursor row to be visually distinct from normal row")
+	}
+	for _, seq := range []string{fgRGB(palette.Syntax.Keyword), fgRGB(palette.Syntax.String), fgRGB(palette.Diff.Added), bgRGB(palette.Diff.AddedGutter)} {
+		if !strings.Contains(addedRow, seq) {
+			t.Fatalf("expected added cursor row to keep ANSI sequence %q, got %q", seq, addedRow)
+		}
+	}
+
+	selectedRemoved, _ := cursorRemoved.Key("v")
+	selRemovedRow := strings.Split(selectedRemoved.Render(), "\n")[3]
+	wantRemovedBlend := bgRGB(ui.Blend(palette.Selected, palette.Diff.RemovedBg, selectionBodyAlpha))
+	for _, seq := range []string{fgRGB(palette.Syntax.Keyword), fgRGB(palette.Syntax.String), fgRGB(palette.Diff.Removed), wantRemovedBlend} {
+		if !strings.Contains(selRemovedRow, seq) {
+			t.Fatalf("expected selected removed row to keep ANSI sequence %q, got %q", seq, selRemovedRow)
+		}
+	}
+
+	selectedAdded, _ := cursorAdded.Key("v")
+	selAddedRow := strings.Split(selectedAdded.Render(), "\n")[4]
+	wantAddedBlend := bgRGB(ui.Blend(palette.Selected, palette.Diff.AddedBg, selectionBodyAlpha))
+	for _, seq := range []string{fgRGB(palette.Syntax.Keyword), fgRGB(palette.Syntax.String), fgRGB(palette.Diff.Added), wantAddedBlend} {
+		if !strings.Contains(selAddedRow, seq) {
+			t.Fatalf("expected selected added row to keep ANSI sequence %q, got %q", seq, selAddedRow)
+		}
+	}
+	if wantRemovedBlend == wantAddedBlend {
+		t.Fatalf("expected blended backgrounds for added and removed selections to remain distinct")
+	}
+
+	split, _ := v.Key("S")
+	splitSelected, _ := split.Key("j")
+	splitSelected, _ = splitSelected.Key("v")
+	splitRow := strings.Split(splitSelected.Render(), "\n")[3]
+	for _, seq := range []string{fgRGB(palette.Syntax.Keyword), fgRGB(palette.Diff.Removed), fgRGB(palette.Diff.Added)} {
+		if !strings.Contains(splitRow, seq) {
+			t.Fatalf("expected selected split row to keep ANSI sequence %q, got %q", seq, splitRow)
+		}
+	}
+}
+
+func TestScrollPreservesActiveSelectionAndCursorExtendsAfterScroll(t *testing.T) {
+	t.Parallel()
+	var lines strings.Builder
+	lines.WriteString("@@ -0,0 +1,20 @@\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&lines, "+line_%02d\n", i)
+	}
+	diff := checkpoint.DiffResult{
+		Patch: patch("first.go", lines.String()) + patch("second.go", "@@ -0,0 +1 @@\n+other_file\n"),
+	}
+
+	v := view(t, diff, 80, 6)
+	v, _ = v.Key("v")
+	v, _ = v.Key("j")
+	before, err := v.Selection()
+	if err != nil || before.Start != 1 || before.End != 2 {
+		t.Fatalf("initial selection = %+v, err = %v", before, err)
+	}
+
+	scrolled := v.Scroll(12)
+	if !scrolled.Selecting() {
+		t.Fatal("Scroll must preserve active selection")
+	}
+	after, err := scrolled.Selection()
+	if err != nil || after != before {
+		t.Fatalf("selection after Scroll = %+v (err=%v), want %+v", after, err, before)
+	}
+
+	paged, _ := v.Key("pgdown")
+	if !paged.Selecting() {
+		t.Fatal("pgdown must preserve active selection")
+	}
+	pagedSel, err := paged.Selection()
+	if err != nil || pagedSel != before {
+		t.Fatalf("selection after pgdown = %+v (err=%v), want %+v", pagedSel, err, before)
+	}
+
+	extended, _ := scrolled.Key("j")
+	if !extended.Selecting() {
+		t.Fatal("j after scrolling away must keep selection active")
+	}
+	extSel, err := extended.Selection()
+	if err != nil || extSel.Start != 1 || extSel.End != 3 {
+		t.Fatalf("extended selection = %+v (err=%v), want lines 1-3", extSel, err)
+	}
+	if got := strings.Join(rows(extended), "\n"); !strings.Contains(got, "line_03") {
+		t.Fatalf("j after scrolling away must bring cursor row back into viewport:\n%s", got)
+	}
+
+	if cleared := extended.ClearSelection(); cleared.Selecting() {
+		t.Fatal("ClearSelection must end selection")
+	}
+	if toggled, _ := extended.Key("v"); toggled.Selecting() {
+		t.Fatal("toggling v must clear active selection")
+	}
+	if nextFile, _ := extended.Key("n"); nextFile.Selecting() {
+		t.Fatal("switching files with n must clear active selection")
+	}
+	if prevFile, _ := extended.Key("p"); prevFile.Selecting() {
+		t.Fatal("switching files with p must clear active selection")
+	}
+	reloaded, _ := Files(diff)
+	if fresh := extended.WithFiles(reloaded); fresh.Selecting() {
+		t.Fatal("WithFiles must clear active selection")
 	}
 }
