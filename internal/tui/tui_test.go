@@ -7995,6 +7995,7 @@ func TestWaitingThreadDirectJumpAndStatusHint(t *testing.T) {
 
 func TestBackgroundDraftSubmitAndSendAndNext(t *testing.T) {
 	t.Parallel()
+	historyPath := filepath.Join(t.TempDir(), config.HistoryFileName)
 	fb := newFakeBackend()
 	fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
 		ID:       "req_wait",
@@ -8004,7 +8005,7 @@ func TestBackgroundDraftSubmitAndSendAndNext(t *testing.T) {
 		Prompt:   "Approve test run?",
 	}}
 
-	m := bootModel(t, fb, 120, 36)
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithHistoryPath(historyPath))
 	defer m.Close()
 
 	m = leader(t, m, 'n')
@@ -8046,6 +8047,22 @@ func TestBackgroundDraftSubmitAndSendAndNext(t *testing.T) {
 	}
 	if m.ActiveThreadID() != "thr_2" {
 		t.Fatalf("expected send-and-next to switch to waiting thread thr_2, got %q", m.ActiveThreadID())
+	}
+
+	entries, err := newHistoryStore(historyPath, promptHistoryLimit).Load()
+	if err != nil {
+		t.Fatalf("load persisted history: %v", err)
+	}
+	gotTexts := make([]string, len(entries))
+	for i, entry := range entries {
+		gotTexts[i] = entry.Text
+	}
+	wantTexts := []string{"First background task", "Second background task", "Follow up and move on"}
+	if !slices.Equal(gotTexts, wantTexts) {
+		t.Fatalf("persisted background history = %v, want %v", gotTexts, wantTexts)
+	}
+	if entries[2].ThreadID != "thr_1" {
+		t.Fatalf("expected send-and-next history entry thread ID thr_1, got %q", entries[2].ThreadID)
 	}
 }
 
@@ -8118,4 +8135,154 @@ func TestWorkingTriageBucketSeparatesBusyFromActionableThreads(t *testing.T) {
 	if line("Fix SQLite WAL lock") < 0 {
 		t.Fatalf("expected search to still find collapsed working thread:\n%s", screen(m))
 	}
+}
+
+func TestSendAndNextAdvancesIdleThreadsAndIncludesPinned(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	t3 := *fb.threads["thr_2"]
+	t3.Thread.ID = "thr_3"
+	t3.Thread.Title = "Audit retry backoff"
+	t3.Thread.Lineage = domain.ThreadLineage{RootThreadID: "thr_3"}
+	t3.Thread.UpdatedAt = fb.threads["thr_2"].UpdatedAt.Add(-time.Minute)
+	t3.UpdatedAt = t3.Thread.UpdatedAt
+	fb.threads["thr_3"] = &t3
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	var visited []domain.ThreadID
+	for _, prompt := range []string{"step 1", "step 2", "step 3"} {
+		m = typeText(t, m, prompt)
+		m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+		visited = append(visited, m.ActiveThreadID())
+	}
+	wantCycle := []domain.ThreadID{"thr_2", "thr_3", "thr_1"}
+	if !slices.Equal(visited, wantCycle) {
+		t.Fatalf("expected send-and-next to advance across idle threads %v, got %v", wantCycle, visited)
+	}
+
+	pinnedAt := time.Now().UTC()
+	pinnedUnread := *fb.threads["thr_2"]
+	pinnedUnread.Thread.ID = "thr_pin"
+	pinnedUnread.Thread.Title = "Pinned review"
+	pinnedUnread.Thread.Lineage = domain.ThreadLineage{RootThreadID: "thr_pin"}
+	pinnedUnread.Thread.PinnedAt = &pinnedAt
+	pinnedUnread.Thread.LastReadAt = nil
+	pinnedUnread.Thread.ExplicitUnread = true
+	pinnedUnread.Thread.UpdatedAt = pinnedAt.Add(-2 * time.Minute)
+	pinnedUnread.UpdatedAt = pinnedUnread.Thread.UpdatedAt
+	fb.threads["thr_pin"] = &pinnedUnread
+	m.upsertThread(domain.BuildThreadShell(pinnedUnread), true)
+
+	m = typeText(t, m, "jump to pinned unread")
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+	if m.ActiveThreadID() != "thr_pin" {
+		t.Fatalf("expected send-and-next to prioritize pinned unread thread thr_pin, got %q", m.ActiveThreadID())
+	}
+
+	pinnedWorking := pinnedUnread
+	pinnedWorking.Thread.ExplicitUnread = false
+	pinnedWorking.Runs = []domain.Run{{ID: "run_pin_busy", ThreadID: "thr_pin", Ordinal: 1, Status: domain.RunStatusRunning}}
+	fb.threads["thr_pin"] = &pinnedWorking
+	m.upsertThread(domain.BuildThreadShell(pinnedWorking), false)
+	m, _ = m.selectThread("thr_2")
+
+	m = typeText(t, m, "skip pinned working")
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+	if m.ActiveThreadID() != "thr_3" {
+		t.Fatalf("expected send-and-next to skip pinned working thread thr_pin and pick idle thr_3, got %q", m.ActiveThreadID())
+	}
+}
+
+func TestUnreadOlderThreadGroupsUnderActiveWithoutReorderingDayHeaders(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	oldTime := now.AddDate(0, 0, -3)
+	fb.threads["thr_1"].Thread.UpdatedAt = now
+	fb.threads["thr_1"].UpdatedAt = now
+	fb.threads["thr_2"].Thread.Title = "Three days old unread"
+	fb.threads["thr_2"].Thread.UpdatedAt = oldTime
+	fb.threads["thr_2"].UpdatedAt = oldTime
+	fb.threads["thr_2"].Thread.ExplicitUnread = true
+	fb.threads["thr_2"].Runs = nil
+
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+	m.now = func() time.Time { return now }
+
+	line := func(label string) int {
+		return slices.IndexFunc(strings.Split(screen(m), "\n"), func(row string) bool { return strings.Contains(row, label) })
+	}
+
+	m = leader(t, m, 'l')
+	activeHeader := line("Active")
+	oldUnreadRow := line("Three days old unread")
+	todayRow := line("▪ Implement TUI")
+	if activeHeader < 0 || oldUnreadRow <= activeHeader || todayRow <= oldUnreadRow {
+		t.Fatalf("expected Active -> older unread thread -> today's read thread:\n%s", screen(m))
+	}
+	if line("Today") >= 0 || line(oldTime.Local().Format("Mon Jan 2 2006")) >= 0 {
+		t.Fatalf("expected unread triage list not to pull older day header above Today:\n%s", screen(m))
+	}
+}
+
+func TestRapidBackgroundDraftSubmitsIsolateOriginsAndPromptDisablesBackground(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+		ID:       "req_bg_guard",
+		ThreadID: "thr_2",
+		Kind:     domain.RequestKindCommand,
+		Status:   domain.RuntimeRequestPending,
+		Prompt:   "Approve command?",
+	}}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = leader(t, m, 'n')
+	firstPlaceholder := m.placeholder()
+	m = typeText(t, m, "First failing background draft")
+	var cmd1 tea.Cmd
+	nextModel, cmd1 := m.Update(press(tea.KeyEnter, tea.ModCtrl))
+	m = nextModel.(Model)
+	secondPlaceholder := m.placeholder()
+	if secondPlaceholder == firstPlaceholder {
+		t.Fatalf("expected background draft submit to rotate placeholder from %q", firstPlaceholder)
+	}
+
+	m = typeText(t, m, "Second background draft")
+	nextModel, cmd2 := m.Update(press(tea.KeyEnter, tea.ModCtrl))
+	m = nextModel.(Model)
+	if m.placeholder() == secondPlaceholder {
+		t.Fatalf("expected second background draft submit to rotate placeholder from %q", secondPlaceholder)
+	}
+
+	msg1 := cmd1().(threadCreatedMsg)
+	msg2 := cmd2().(threadCreatedMsg)
+	if msg1.origin == msg2.origin {
+		t.Fatalf("expected rapid background draft submits to use distinct origins, both got %+v", msg1.origin)
+	}
+
+	msg1.err = errors.New("backend boom")
+	m = drainMsg(t, m, msg1)
+	if !m.composer.Empty() {
+		t.Fatalf("expected stale first background failure not to clobber later draft composer, got %q", m.composer.Value())
+	}
+
+	msg2.err = errors.New("second boom")
+	m = drainMsg(t, m, msg2)
+	if m.composer.Value() != "Second background draft" {
+		t.Fatalf("expected latest background failure to recover draft into composer, got %q", m.composer.Value())
+	}
+
+	m = sendKey(t, m, press('w', tea.ModAlt))
+	if m.prompt == nil {
+		t.Fatal("expected active permission dock prompt on waiting thread thr_2")
+	}
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "Send in background")
+	assertScreen(t, m, nil, []string{"Send in background or advance to next thread"})
 }

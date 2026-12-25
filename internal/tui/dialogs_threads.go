@@ -294,15 +294,15 @@ func (m Model) threadItems() []dialog.Item[intent] {
 		rank, _ := threadStateRank(t)
 		return rank == 2
 	})
-	hasWaiting := slices.ContainsFunc(threads, func(t domain.ThreadShell) bool {
+	hasAttention := slices.ContainsFunc(threads, func(t domain.ThreadShell) bool {
 		rank, _ := threadStateRank(t)
-		return rank == 1 && t.PendingRuntimeRequest != nil
+		return rank == 1 && (t.PendingRuntimeRequest != nil || m.unread[t.ID])
 	})
 	category := func(t domain.ThreadShell) string {
 		if _, state := threadStateRank(t); state != "" {
 			return state
 		}
-		if arranged || hasWorking || hasWaiting {
+		if arranged || hasWorking || hasAttention {
 			return categoryActive
 		}
 		return m.dayLabel(t.UpdatedAt)

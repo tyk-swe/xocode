@@ -74,6 +74,13 @@ func (h threadHistory) touchMRU(id domain.ThreadID) threadHistory {
 	return h
 }
 
+func (h threadHistory) moveTo(index int) threadHistory {
+	if index < 0 || index >= len(h.stack) {
+		return h
+	}
+	return threadHistory{stack: h.stack, index: index, mru: h.mru}
+}
+
 func (h threadHistory) remove(id domain.ThreadID) threadHistory {
 	if id == "" {
 		return h
@@ -410,17 +417,14 @@ func (m Model) navigateHistory(step int) (Model, tea.Cmd) {
 			}
 		}
 	}
-	idx := m.history.index + step
-	for idx >= 0 && idx < len(m.history.stack) {
+	for idx := m.history.index + step; idx >= 0 && idx < len(m.history.stack); idx += step {
 		id := m.history.stack[idx]
 		if id != m.activeThreadID {
 			if thread, ok := m.findThread(id); ok && thread.DeletedAt == nil {
-				m.history.index = idx
-				m.history = m.history.touchMRU(id)
+				m.history = m.history.moveTo(idx).touchMRU(id)
 				return m.selectThreadWithHistory(id, false)
 			}
 		}
-		idx += step
 	}
 	if step < 0 {
 		return m, m.setToast(toastInfo, "No previous thread in history")
@@ -442,20 +446,34 @@ func (m Model) selectNextWaitingThread() (Model, tea.Cmd) {
 	return m.selectThread(waiting[0].ID)
 }
 
+func nextStartIndex(threads []domain.ThreadShell, current domain.ThreadID) int {
+	if idx := slices.IndexFunc(threads, func(t domain.ThreadShell) bool { return t.ID == current }); idx >= 0 {
+		return (idx + 1) % len(threads)
+	}
+	return 0
+}
+
 func (m Model) nextActionableThread(exclude domain.ThreadID) (domain.ThreadID, bool) {
-	for _, thread := range m.waitingThreads() {
-		if thread.ID != exclude {
-			return thread.ID, true
+	if waiting := m.waitingThreads(); len(waiting) > 0 {
+		start := nextStartIndex(waiting, exclude)
+		for i := range len(waiting) {
+			if thread := waiting[(start+i)%len(waiting)]; thread.ID != exclude {
+				return thread.ID, true
+			}
 		}
 	}
 	ordered := m.triageOrderedThreads(false)
+	if len(ordered) == 0 {
+		return "", false
+	}
+	start := nextStartIndex(ordered, exclude)
 	for _, match := range []func(domain.ThreadShell) bool{
-		func(t domain.ThreadShell) bool { return m.triageRank(t) == 1 && m.unread[t.ID] },
-		func(t domain.ThreadShell) bool { return m.triageRank(t) == 1 },
+		func(t domain.ThreadShell) bool { return !t.Settled && !isWorkingThread(t) && m.unread[t.ID] },
+		func(t domain.ThreadShell) bool { return !t.Settled && !isWorkingThread(t) },
 		func(t domain.ThreadShell) bool { return true },
 	} {
-		for _, thread := range ordered {
-			if thread.ID != exclude && match(thread) {
+		for i := range len(ordered) {
+			if thread := ordered[(start+i)%len(ordered)]; thread.ID != exclude && match(thread) {
 				return thread.ID, true
 			}
 		}

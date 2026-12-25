@@ -196,12 +196,14 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
 	}
-	origin := m.origin()
 	if background {
+		m.draftMode = true
+		m.drafts++
 		m.draft.Title = ""
 		m.draft.Branch = ""
 		m.recalculateLayout()
 	}
+	origin := m.origin()
 	return m, m.createThreadCmd(input, restore{draft: draft, origin: origin, hasOrigin: true}, background)
 }
 

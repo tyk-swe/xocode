@@ -56,7 +56,7 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.InputAlternate:
 		return m.activeRunInProgress() && m.editingQueuedRunID == ""
 	case keymap.InputBackground:
-		return m.editingQueuedRunID == ""
+		return m.editingQueuedRunID == "" && m.prompt == nil
 	case keymap.ThreadWorktree:
 		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
