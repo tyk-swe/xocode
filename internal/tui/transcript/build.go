@@ -415,7 +415,7 @@ func (b builder) resolved(item *domain.TurnItem) (Block, bool) {
 	}
 	subject, _, _ := strings.Cut(strings.TrimSpace(cmp.Or(b.toolSubject(request.ToolItemID), item.Prompt, item.Title, asked)), "\n")
 	if item.Type == domain.TurnItemUserInputRequest {
-		if item.Status == domain.TurnItemStatusCancelled || cmp.Or(len(request.Answers), len(item.Answers)) == 0 {
+		if item.Status == domain.TurnItemStatusCancelled || cmp.Or(len(request.Answers), len(item.Answers), len(request.Attachments), len(item.Attachments)) == 0 {
 			return Notice{Text: ui.Sanitize("Question dismissed: " + subject)}, true
 		}
 		return Notice{Text: ui.Sanitize("Answered: " + subject), Body: answerSummary(item, request)}, true
@@ -450,21 +450,56 @@ func answerSummary(item *domain.TurnItem, request domain.RuntimeRequest) string 
 	if len(request.Answers) > 0 {
 		answers = request.Answers
 	}
+	attachments := item.Attachments
+	if len(request.Attachments) > 0 {
+		attachments = request.Attachments
+	}
+	answerAttachments := item.AnswerAttachments
+	if len(request.AnswerAttachments) > 0 {
+		answerAttachments = request.AnswerAttachments
+	}
+	byID := make(map[string]domain.ChatAttachment, len(attachments))
+	for _, att := range attachments {
+		byID[att.ID] = att
+	}
 	var lines []string
 	for _, question := range item.Questions {
-		answer, ok := answers[question.ID]
-		if !ok {
+		answer, hasText := answers[question.ID]
+		text := ""
+		if hasText {
+			text = fmt.Sprint(answer)
+			if list, isList := answer.([]any); isList {
+				parts := make([]string, len(list))
+				for i, part := range list {
+					parts[i] = fmt.Sprint(part)
+				}
+				text = strings.Join(parts, ", ")
+			} else if list, isList := answer.([]string); isList {
+				text = strings.Join(list, ", ")
+			}
+		}
+		var names []string
+		if ids := answerAttachments[question.ID]; len(ids) > 0 {
+			for _, id := range ids {
+				if att, ok := byID[id]; ok {
+					names = append(names, att.Name)
+				}
+			}
+		} else if len(answerAttachments) == 0 && len(item.Questions) == 1 && len(attachments) > 0 {
+			for _, att := range attachments {
+				names = append(names, att.Name)
+			}
+		}
+		if !hasText && len(names) == 0 {
 			continue
 		}
-		text := fmt.Sprint(answer)
-		if list, isList := answer.([]any); isList {
-			parts := make([]string, len(list))
-			for i, part := range list {
-				parts[i] = fmt.Sprint(part)
-			}
-			text = strings.Join(parts, ", ")
+		summary := text
+		if summary == "" {
+			summary = "[Attached: " + strings.Join(names, ", ") + "]"
+		} else if len(names) > 0 {
+			summary += " [Attached: " + strings.Join(names, ", ") + "]"
 		}
-		lines = append(lines, cmp.Or(question.Header, question.Question)+": "+text)
+		lines = append(lines, cmp.Or(question.Header, question.Question)+": "+summary)
 	}
 	return ui.SanitizeText(strings.Join(lines, "\n"))
 }

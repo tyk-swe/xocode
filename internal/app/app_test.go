@@ -2847,6 +2847,7 @@ func TestConfigSaveAndUpdateDoNotWriteDiskWhenProviderReloadFails(t *testing.T) 
 		t.Fatal("failed UpdateConfig mutated in-memory config")
 	}
 }
+
 func TestAppOnReturnCompactionDispatchedOnThreadReadMark(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -3059,4 +3060,118 @@ func (a *sessionEnvCapturingAdapter) envFor(tid domain.ThreadID) (map[string]str
 	defer a.mu.Unlock()
 	v, ok := a.captured[tid]
 	return v, ok
+}
+
+func TestRespondRuntimeRequestImportsAndCleansUpAttachments(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))
+	owner := openMockApp(t, ctx, homeDir, adapter)
+	project := addTempProject(t, ctx, owner)
+	created := createMockThread(t, ctx, owner, project.ID, "question-attachments")
+
+	reqID := domain.NewRuntimeRequestID()
+	adapter.EnqueueScript(mock.TurnScript{
+		Question: &mock.QuestionScript{
+			RequestID: reqID,
+			Questions: []domain.UserInputQuestion{{ID: "q1", Question: "Attach evidence", AllowCustomAnswer: true, Required: true}},
+		},
+		TextDeltas: []string{"Thanks."},
+	})
+	sent, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdMessageDispatch),
+		Text:        "help",
+	})
+	check.NoError(t, err, "send message")
+	_, err = owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+			return r.ID == reqID && r.Status == domain.RuntimeRequestPending
+		})
+	})
+	check.NoError(t, err, "wait for pending question")
+
+	srcDir := t.TempDir()
+	file1 := filepath.Join(srcDir, "report.txt")
+	file2 := filepath.Join(srcDir, "extra.txt")
+	check.NoError(t, os.WriteFile(file1, []byte("report body"), 0o600), "write file1")
+	check.NoError(t, os.WriteFile(file2, []byte("extra body"), 0o600), "write file2")
+
+	backend := app.NewTUIBackend(owner)
+	check.NoError(t, backend.RespondRuntimeRequest(ctx, tui.RespondRuntimeRequestInput{
+		ThreadID:              created.Thread.ID,
+		RequestID:             reqID,
+		AnswerAttachmentPaths: map[string][]string{"q1": {file1}},
+	}), "respond with attachment")
+
+	_, _, err = owner.WaitForSentMessage(ctx, created.Thread.ID, sent.MessageID)
+	check.NoError(t, err, "wait for turn completion")
+
+	proj, err := backend.GetThread(ctx, created.Thread.ID)
+	check.NoError(t, err, "get thread projection")
+	idx := slices.IndexFunc(proj.RuntimeRequests, func(r domain.RuntimeRequest) bool { return r.ID == reqID })
+	if idx < 0 || len(proj.RuntimeRequests[idx].Attachments) != 1 {
+		t.Fatalf("expected 1 persisted attachment on RuntimeRequest, got %+v", proj.RuntimeRequests)
+	}
+	keptID := proj.RuntimeRequests[idx].Attachments[0].ID
+
+	if err := backend.RespondRuntimeRequest(ctx, tui.RespondRuntimeRequestInput{
+		ThreadID:              created.Thread.ID,
+		RequestID:             reqID,
+		AnswerAttachmentPaths: map[string][]string{"q1": {file2}},
+	}); err == nil {
+		t.Fatal("expected responding to already-resolved request to fail")
+	}
+
+	entries, err := os.ReadDir(filepath.Join(homeDir, "attachments"))
+	check.NoError(t, err, "read attachments dir")
+	if len(entries) != 1 || entries[0].Name() != keptID {
+		t.Fatalf("expected rejected command's imported attachment to be cleaned up, leaving only %s, got %d entries", keptID, len(entries))
+	}
+
+	approvalReqID := domain.NewRuntimeRequestID()
+	adapter.EnqueueScript(mock.TurnScript{
+		Approval: &mock.ApprovalScript{
+			RequestID: approvalReqID,
+			Kind:      domain.RequestKindCommand,
+			Prompt:    "Run command?",
+		},
+		TextDeltas: []string{"Approved."},
+	})
+	sentApproval, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdMessageDispatch),
+		Text:        "run",
+	})
+	check.NoError(t, err, "send approval message")
+	_, err = owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+			return r.ID == approvalReqID && r.Status == domain.RuntimeRequestPending
+		})
+	})
+	check.NoError(t, err, "wait for pending approval")
+
+	accept := domain.ApprovalAccept
+	if _, err := owner.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdRuntimeRequestRespond),
+		RequestID:   approvalReqID,
+		Decision:    &accept,
+	}, map[string][]string{"q1": {file2}}); err == nil {
+		t.Fatal("expected attachments on approval request to be rejected")
+	}
+
+	entries, err = os.ReadDir(filepath.Join(homeDir, "attachments"))
+	check.NoError(t, err, "read attachments dir after rejected approval attachment")
+	if len(entries) != 1 || entries[0].Name() != keptID {
+		t.Fatalf("expected rejected non-user-input attachment to be cleaned up, leaving only %s, got %d entries", keptID, len(entries))
+	}
+
+	_, err = owner.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdRuntimeRequestRespond),
+		RequestID:   approvalReqID,
+		Decision:    &accept,
+	}, nil)
+	check.NoError(t, err, "approve without attachments")
+	_, _, err = owner.WaitForSentMessage(ctx, created.Thread.ID, sentApproval.MessageID)
+	check.NoError(t, err, "wait for approved turn completion")
 }

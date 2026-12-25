@@ -189,9 +189,10 @@ type (
 		ok    bool
 	}
 	clipboardImageMsg struct {
-		path     string
-		err      error
-		fallback *tea.KeyPressMsg
+		path              string
+		err               error
+		fallback          *tea.KeyPressMsg
+		questionRequestID domain.RuntimeRequestID
 	}
 )
 
@@ -241,17 +242,17 @@ func (m Model) loadSnapshotCmd() tea.Cmd {
 	})
 }
 
-func (m Model) pasteClipboardImageCmd(fallback *tea.KeyPressMsg) tea.Cmd {
+func (m Model) pasteClipboardImageCmd(fallback *tea.KeyPressMsg, questionRequestID domain.RuntimeRequestID) tea.Cmd {
 	store, ctx := m.clipboard, m.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return func() tea.Msg {
 		if store == nil {
-			return clipboardImageMsg{err: ErrNoClipboardTool, fallback: fallback}
+			return clipboardImageMsg{err: ErrNoClipboardTool, fallback: fallback, questionRequestID: questionRequestID}
 		}
 		path, err := store.stageImage(ctx)
-		return clipboardImageMsg{path: path, err: err, fallback: fallback}
+		return clipboardImageMsg{path: path, err: err, fallback: fallback, questionRequestID: questionRequestID}
 	}
 }
 
@@ -478,6 +479,12 @@ func (m Model) switchProviderWithModesCmd(
 
 func (m Model) respondRuntimeRequestCmd(cmd domain.RuntimeRequestRespondCommand) tea.Cmd {
 	return m.dispatchActionCmd("", true, cmd)
+}
+
+func (m Model) respondQuestionCmd(input RespondRuntimeRequestInput) tea.Cmd {
+	return m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+		return b.RespondRuntimeRequest(ctx, input)
+	})
 }
 
 func (m Model) loadGitStatusCmd(workdir string) tea.Cmd {

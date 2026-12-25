@@ -405,6 +405,62 @@ func TestHelperProcess(t *testing.T) {
 			"result":     "Approved and answered SQLite.",
 		})
 
+	case "question_attachments":
+		if readFrame() == nil {
+			return
+		}
+		writeLine(map[string]any{"type": "system", "subtype": "init", "session_id": "sess_claude_qatt"})
+		writeLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "cli_req_qatt",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "AskUserQuestion",
+				"tool_use_id": "toolu_qatt",
+				"input": map[string]any{
+					"questions": []map[string]any{
+						{"header": "Notes", "question": "Notes?"},
+						{"header": "Image", "question": "Screenshot?"},
+					},
+				},
+			},
+		})
+		respQ := readFrame()
+		respQBody, _ := respQ["response"].(map[string]any)
+		respQInner, _ := respQBody["response"].(map[string]any)
+		updatedInput, _ := respQInner["updatedInput"].(map[string]any)
+		answers, _ := updatedInput["answers"].(map[string]any)
+		if respQInner["behavior"] != "allow" {
+			fmt.Fprintf(os.Stderr, "expected allow for AskUserQuestion, got %#v\n", respQ)
+			os.Exit(1)
+		}
+		readPath := os.Getenv("FAKE_CLAUDE_ATTACHED_PATH")
+		writeLine(map[string]any{
+			"type":       "control_request",
+			"request_id": "cli_req_read_att",
+			"request": map[string]any{
+				"subtype":     "can_use_tool",
+				"tool_name":   "Read",
+				"tool_use_id": "toolu_read_att",
+				"input":       map[string]any{"file_path": readPath},
+			},
+		})
+		respRead := readFrame()
+		respReadBody, _ := respRead["response"].(map[string]any)
+		respReadInner, _ := respReadBody["response"].(map[string]any)
+		if respReadInner["behavior"] != "allow" {
+			fmt.Fprintf(os.Stderr, "expected Read on attached file to be auto-allowed, got %#v\n", respRead)
+			os.Exit(1)
+		}
+		encoded, _ := json.Marshal(answers)
+		writeLine(map[string]any{
+			"type":       "result",
+			"subtype":    "success",
+			"is_error":   false,
+			"session_id": "sess_claude_qatt",
+			"result":     string(encoded),
+		})
+
 	case "plan_mode":
 		if readFrame() == nil {
 			return
@@ -1509,6 +1565,69 @@ loop:
 	}
 	if termEv == nil || termEv.TerminalStatus != domain.RunStatusCompleted {
 		t.Fatalf("expected completed turn, got %+v", termEv)
+	}
+}
+
+func TestAskUserQuestionAttachmentsAllowsReading(t *testing.T) {
+	t.Parallel()
+	attachedFile := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(attachedFile, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write attached file: %v", err)
+	}
+	imgFile := filepath.Join(t.TempDir(), "shot.png")
+	if err := os.WriteFile(imgFile, []byte("pngdata"), 0o600); err != nil {
+		t.Fatalf("write image file: %v", err)
+	}
+	adapter := newFakeClaudeAdapter(t, "question_attachments", "FAKE_CLAUDE_ATTACHED_PATH="+attachedFile)
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             t.TempDir(),
+	}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+	providertest.StartTurn(t, ctx, sess, makeTurnInput(threadID, pt, "ask with attachments", policy, ""))
+
+	noteAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: attachedFile}
+	imgAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "shot.png", Path: imgFile}
+
+	var gotText string
+	timeout := time.After(5 * time.Second)
+	for {
+		ev := providertest.NextEventBefore(t, sess, timeout)
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			if ev.RuntimeRequest.Kind != domain.RequestKindUserInput {
+				t.Fatalf("unexpected non-question runtime request (Read on attached file should auto-allow): %+v", ev.RuntimeRequest)
+			}
+			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+				RequestID:         ev.RuntimeRequest.ID,
+				Answers:           domain.UserInputAnswers{"Notes?": "see attached"},
+				Attachments:       []domain.ChatAttachment{noteAtt, imgAtt},
+				AnswerAttachments: map[string][]string{"Notes?": {noteAtt.ID}, "Screenshot?": {imgAtt.ID}},
+			}); err != nil {
+				t.Fatalf("RespondToRuntimeRequest: %v", err)
+			}
+		}
+		if ev.Message != nil && !ev.Message.Streaming && ev.Message.Role == domain.MessageRoleAssistant {
+			gotText = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if ev.TerminalStatus != domain.RunStatusCompleted {
+				t.Fatalf("expected completed turn, got %v", ev.TerminalStatus)
+			}
+			var got map[string]string
+			if err := json.Unmarshal([]byte(gotText), &got); err != nil {
+				t.Fatalf("decode echoed answers %q: %v", gotText, err)
+			}
+			if want := "see attached\n" + provider.AttachmentNote(noteAtt); got["Notes?"] != want {
+				t.Fatalf("Notes? = %q, want %q", got["Notes?"], want)
+			}
+			if want := provider.AttachmentNote(imgAtt); got["Screenshot?"] != want {
+				t.Fatalf("Screenshot? = %q, want %q", got["Screenshot?"], want)
+			}
+			return
+		}
 	}
 }
 

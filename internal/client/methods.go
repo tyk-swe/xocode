@@ -355,6 +355,19 @@ func (c *UI) SendMessage(ctx context.Context, input tui.SendMessageInput) error 
 	return err
 }
 
+func (c *UI) RespondRuntimeRequest(ctx context.Context, input tui.RespondRuntimeRequestInput) error {
+	request := input
+	if len(input.AnswerAttachmentPaths) > 0 {
+		resolved := make(map[string][]string, len(input.AnswerAttachmentPaths))
+		for qID, paths := range input.AnswerAttachmentPaths {
+			resolved[qID] = absolutePaths(paths)
+		}
+		request.AnswerAttachmentPaths = resolved
+	}
+	_, err := rpc.UIRespondRuntimeRequest.Invoke(ctx, c, request)
+	return err
+}
+
 func (c *UI) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
 	request := input
 	request.AttachmentPaths = absolutePaths(input.AttachmentPaths)

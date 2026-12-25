@@ -1332,3 +1332,140 @@ func TestActiveProviderThreadForAdapterChecksSessionStoreKeyAndResumeCapability(
 		t.Fatalf("expected adapter without SupportsNativeResume not to match claude-a thread, got %+v", got)
 	}
 }
+
+func TestRuntimeRequestRespondAttachments(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	reqMsgID := domain.NewRuntimeRequestID()
+	reqLiveID := domain.NewRuntimeRequestID()
+	att1 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "screen.png", Path: "/tmp/screen.png", MimeType: "image/png", Size: 1024}
+	att2 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "notes.txt", Path: "/tmp/notes.txt", MimeType: "text/plain", Size: 256}
+	caps := mock.DefaultCapabilities()
+	p := CommandPolicy{}
+
+	t.Run("message-based attachment-only answer forwards attachments and retains them", func(t *testing.T) {
+		base := domain.ThreadProjection{
+			Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+			RuntimeRequests: []domain.RuntimeRequest{{
+				ID:                 reqMsgID,
+				ThreadID:           tid,
+				Kind:               domain.RequestKindUserInput,
+				Status:             domain.RuntimeRequestPending,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "message"},
+				Questions:          []domain.UserInputQuestion{{ID: "q1", Question: "Share logs?", AllowCustomAnswer: true, Required: true}},
+			}},
+			TurnItems: []domain.TurnItem{{
+				ID:          domain.TurnItemID("reqitem_" + string(reqMsgID)),
+				Type:        domain.TurnItemUserInputRequest,
+				ThreadID:    tid,
+				RequestID:   &reqMsgID,
+				RequestKind: domain.RequestKindUserInput,
+				Status:      domain.TurnItemStatusWaiting,
+				Questions:   []domain.UserInputQuestion{{ID: "q1", Question: "Share logs?", AllowCustomAnswer: true, Required: true}},
+			}},
+		}
+		change := newThreadChange(base, domain.NewCommandID(), now)
+		err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+			BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:         reqMsgID,
+			Attachments:       []domain.ChatAttachment{att1},
+			AnswerAttachments: map[string][]string{"q1": {att1.ID}},
+		}, caps)
+		check.NoError(t, err, "attachment-only message-based answer")
+
+		if len(change.proj.RuntimeRequests[0].Attachments) != 1 || change.proj.RuntimeRequests[0].Attachments[0].ID != att1.ID {
+			t.Fatalf("expected attachment on RuntimeRequest, got %+v", change.proj.RuntimeRequests[0].Attachments)
+		}
+		if len(change.proj.TurnItems[0].Attachments) != 1 || change.proj.TurnItems[0].Attachments[0].ID != att1.ID {
+			t.Fatalf("expected attachment on TurnItem, got %+v", change.proj.TurnItems[0].Attachments)
+		}
+		if len(change.proj.Messages) != 1 || len(change.proj.Messages[0].Attachments) != 1 || change.proj.Messages[0].Attachments[0].ID != att1.ID {
+			t.Fatalf("expected attachment forwarded on dispatched user message, got %+v", change.proj.Messages)
+		}
+		if !strings.Contains(change.proj.Messages[0].Text, "screen.png") {
+			t.Fatalf("expected attachment filename in dispatched message text, got %q", change.proj.Messages[0].Text)
+		}
+		retained := collectProjectionAttachmentIDs(*change.proj)
+		if !slices.Contains(retained, att1.ID) {
+			t.Fatalf("expected collectProjectionAttachmentIDs to retain %s, got %v", att1.ID, retained)
+		}
+	})
+
+	t.Run("live request persists attachments on effect and rejects over-cap", func(t *testing.T) {
+		base := domain.ThreadProjection{
+			Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+			RuntimeRequests: []domain.RuntimeRequest{{
+				ID:                 reqLiveID,
+				ThreadID:           tid,
+				Kind:               domain.RequestKindUserInput,
+				Status:             domain.RuntimeRequestPending,
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live"},
+				Questions:          []domain.UserInputQuestion{{ID: "q1", Question: "Details?", AllowCustomAnswer: true, Required: true}},
+			}},
+		}
+
+		tooMany := make([]domain.ChatAttachment, domain.MaxAttachmentsPerMessage+1)
+		for i := range tooMany {
+			tooMany[i] = domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "f.txt", Size: 10}
+		}
+		rejectChange := newThreadChange(base, domain.NewCommandID(), now)
+		if err := p.DecideRuntimeRequestRespond(rejectChange, domain.RuntimeRequestRespondCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:   reqLiveID,
+			Attachments: tooMany,
+		}, caps); !errors.Is(err, ErrCommandRejected) {
+			t.Fatalf("expected ErrCommandRejected for >%d attachments, got %v", domain.MaxAttachmentsPerMessage, err)
+		}
+
+		change := newThreadChange(base, domain.NewCommandID(), now)
+		err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+			BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+			RequestID:         reqLiveID,
+			Answers:           domain.UserInputAnswers{"q1": "see file"},
+			Attachments:       []domain.ChatAttachment{att2},
+			AnswerAttachments: map[string][]string{"q1": {att2.ID}},
+		}, caps)
+		check.NoError(t, err, "live request with attachment")
+		if len(change.effects) != 1 || len(change.effects[0].Request.Attachments) != 1 || change.effects[0].Request.Attachments[0].ID != att2.ID {
+			t.Fatalf("expected attachment on OutboxEffectRequest, got %+v", change.effects)
+		}
+		if !slices.Equal(change.effects[0].Request.AnswerAttachments["q1"], []string{att2.ID}) {
+			t.Fatalf("expected AnswerAttachments on OutboxEffectRequest, got %+v", change.effects[0].Request.AnswerAttachments)
+		}
+		if retained := collectProjectionAttachmentIDs(*change.proj); !slices.Contains(retained, att2.ID) {
+			t.Fatalf("expected RuntimeRequest attachment retained in projection, got %v", retained)
+		}
+	})
+
+	t.Run("rejects attachments on non-user-input requests", func(t *testing.T) {
+		for _, kind := range []domain.RequestKind{domain.RequestKindCommand, domain.RequestKindSecret} {
+			reqID := domain.NewRuntimeRequestID()
+			base := domain.ThreadProjection{
+				Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+				RuntimeRequests: []domain.RuntimeRequest{{
+					ID:                 reqID,
+					ThreadID:           tid,
+					Kind:               kind,
+					Status:             domain.RuntimeRequestPending,
+					ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live"},
+				}},
+			}
+			accept := domain.ApprovalAccept
+			change := newThreadChange(base, domain.NewCommandID(), now)
+			err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+				BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+				RequestID:         reqID,
+				Decision:          &accept,
+				Attachments:       []domain.ChatAttachment{att1},
+				AnswerAttachments: map[string][]string{"q1": {att1.ID}},
+			}, caps)
+			if !errors.Is(err, ErrCommandRejected) {
+				t.Fatalf("kind %s: expected ErrCommandRejected, got %v", kind, err)
+			}
+			if len(change.events) != 0 || len(change.effects) != 0 {
+				t.Fatalf("kind %s: rejected command must emit no events or effects, got events=%d effects=%d", kind, len(change.events), len(change.effects))
+			}
+		}
+	})
+}

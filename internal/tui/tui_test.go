@@ -79,87 +79,88 @@ type fakeBackend struct {
 	mcpOAuthLogouts     []domain.MCPOAuthLogoutInput
 	toolApprovals       []domain.ProjectToolApproval
 
-	sentMessages        []SendMessageInput
-	interruptedRuns     []domain.RunID
-	forceStoppedRuns    []domain.RunID
-	stoppedThreads      []domain.ThreadID
-	retriedThreads      []domain.ThreadID
-	runtimeModeSets     []domain.RuntimeMode
-	interactionSets     []domain.InteractionMode
-	modelSelections     []domain.ModelSelection
-	providerSwitches    []domain.ModelSelection
-	providerSwitchCmds  []domain.ProviderSwitchCommand
-	favorites           []domain.ModelRef
-	permissionRules     []domain.ResolvedPermissionRule
-	favoriteChanges     []favoriteChange
-	defaultTheme        string
-	tuiConfig           config.TUIConfig
-	savedThemes         []string
-	failSaveTheme       error
-	forkInputs          []ForkThreadInput
-	createdInputs       []CreateThreadInput
-	requestResponses    []domain.RuntimeRequestRespondCommand
-	dismissedRequests   []domain.RuntimeRequestID
-	rollbackInputs      []RollbackCheckpointInput
-	answeredAsks        []AnswerWorkflowAskInput
-	resumedWorkflows    []domain.WorkflowRunID
-	startedWorkflows    []string
-	cancelledWorkflows  []domain.WorkflowRunID
-	addedProjects       []string
-	listWorkflowsCalls  int
-	archivedThreads     []domain.ThreadID
-	deletedThreads      []domain.ThreadID
-	renamedThreads      map[domain.ThreadID]string
-	retitledThreads     []domain.ThreadID
-	pinnedCalls         []domain.ThreadID
-	settledCalls        []domain.ThreadID
-	readThreads         []domain.ThreadID
-	cancelledQueuedRuns []domain.RunID
-	editedQueuedRuns    []EditQueuedRunInput
-	promotedQueuedRuns  []domain.RunID
-	queueActions        []string
-	tempSecrets         map[string]string
-	deletedTempSecrets  []string
-	failWriteTempSecret error
-	diffCheckpointHits  []domain.CheckpointID
-	diffCheckpointWS    []bool
-	diffThreadHits      []domain.ThreadID
-	diffThreadWS        []bool
-	uncommittedDiffHits int
-	uncommittedDiffWS   []bool
-	branchDiffHits      int
-	branchDiffWS        []bool
-	recentCommitsHits   int
-	commitDiffHits      []string
-	commitDiffWS        []bool
-	gitStatusHits       int
-	enforceSwitchMode   bool
-	failInteractionMode error
-	failSend            error
-	failCreate          error
-	failEditQueued      error
-	failSwitch          error
-	failSubscribe       error
-	failGetThread       error
-	failDiffCheckpoint  error
-	failDiffThread      error
-	subscribeCalls      int
-	getThreadCalls      int
-	doctorReport        DoctorReport
-	doctorErr           error
-	doctorCalls         []bool
-	registryAgents      []ACPRegistryAgent
-	registryErr         error
-	listRegistryCalls   int
-	installAgentFn      func(agentID string) (provider.ProbeResult, error)
-	installedAgents     []string
-	prepareLoginFn      func(instanceID domain.ProviderInstanceID) (provider.LoginPlan, error)
-	authenticateFn      func(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
-	logoutFn            func(instanceID domain.ProviderInstanceID) (provider.ProbeResult, error)
-	listProvidersCalls  int
-	discoverModelCalls  int
-	mutationOrder       []string
-	afterSnapshot       func()
+	sentMessages          []SendMessageInput
+	interruptedRuns       []domain.RunID
+	forceStoppedRuns      []domain.RunID
+	stoppedThreads        []domain.ThreadID
+	retriedThreads        []domain.ThreadID
+	runtimeModeSets       []domain.RuntimeMode
+	interactionSets       []domain.InteractionMode
+	modelSelections       []domain.ModelSelection
+	providerSwitches      []domain.ModelSelection
+	providerSwitchCmds    []domain.ProviderSwitchCommand
+	favorites             []domain.ModelRef
+	permissionRules       []domain.ResolvedPermissionRule
+	favoriteChanges       []favoriteChange
+	defaultTheme          string
+	tuiConfig             config.TUIConfig
+	savedThemes           []string
+	failSaveTheme         error
+	forkInputs            []ForkThreadInput
+	createdInputs         []CreateThreadInput
+	requestResponses      []domain.RuntimeRequestRespondCommand
+	requestResponseInputs []RespondRuntimeRequestInput
+	dismissedRequests     []domain.RuntimeRequestID
+	rollbackInputs        []RollbackCheckpointInput
+	answeredAsks          []AnswerWorkflowAskInput
+	resumedWorkflows      []domain.WorkflowRunID
+	startedWorkflows      []string
+	cancelledWorkflows    []domain.WorkflowRunID
+	addedProjects         []string
+	listWorkflowsCalls    int
+	archivedThreads       []domain.ThreadID
+	deletedThreads        []domain.ThreadID
+	renamedThreads        map[domain.ThreadID]string
+	retitledThreads       []domain.ThreadID
+	pinnedCalls           []domain.ThreadID
+	settledCalls          []domain.ThreadID
+	readThreads           []domain.ThreadID
+	cancelledQueuedRuns   []domain.RunID
+	editedQueuedRuns      []EditQueuedRunInput
+	promotedQueuedRuns    []domain.RunID
+	queueActions          []string
+	tempSecrets           map[string]string
+	deletedTempSecrets    []string
+	failWriteTempSecret   error
+	diffCheckpointHits    []domain.CheckpointID
+	diffCheckpointWS      []bool
+	diffThreadHits        []domain.ThreadID
+	diffThreadWS          []bool
+	uncommittedDiffHits   int
+	uncommittedDiffWS     []bool
+	branchDiffHits        int
+	branchDiffWS          []bool
+	recentCommitsHits     int
+	commitDiffHits        []string
+	commitDiffWS          []bool
+	gitStatusHits         int
+	enforceSwitchMode     bool
+	failInteractionMode   error
+	failSend              error
+	failCreate            error
+	failEditQueued        error
+	failSwitch            error
+	failSubscribe         error
+	failGetThread         error
+	failDiffCheckpoint    error
+	failDiffThread        error
+	subscribeCalls        int
+	getThreadCalls        int
+	doctorReport          DoctorReport
+	doctorErr             error
+	doctorCalls           []bool
+	registryAgents        []ACPRegistryAgent
+	registryErr           error
+	listRegistryCalls     int
+	installAgentFn        func(agentID string) (provider.ProbeResult, error)
+	installedAgents       []string
+	prepareLoginFn        func(instanceID domain.ProviderInstanceID) (provider.LoginPlan, error)
+	authenticateFn        func(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
+	logoutFn              func(instanceID domain.ProviderInstanceID) (provider.ProbeResult, error)
+	listProvidersCalls    int
+	discoverModelCalls    int
+	mutationOrder         []string
+	afterSnapshot         func()
 
 	subs []chan Event
 }
@@ -1020,6 +1021,20 @@ func (f *fakeBackend) SwitchProvider(_ context.Context, threadID domain.ThreadID
 		p.Thread.ModelSelection = selection
 	}
 	return nil
+}
+
+func (f *fakeBackend) RespondRuntimeRequest(ctx context.Context, input RespondRuntimeRequestInput) error {
+	f.mu.Lock()
+	f.requestResponseInputs = append(f.requestResponseInputs, input)
+	f.mu.Unlock()
+	_, err := f.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(input.ThreadID, domain.CmdRuntimeRequestRespond),
+		RequestID:   input.RequestID,
+		Decision:    input.Decision,
+		Feedback:    input.Feedback,
+		Answers:     input.Answers,
+	})
+	return err
 }
 
 func (f *fakeBackend) SendMessage(_ context.Context, input SendMessageInput) error {
@@ -9002,4 +9017,275 @@ func TestPullRequestStackActionsAndFormatting(t *testing.T) {
 	if strings.Contains(formatted, "—") {
 		t.Fatalf("formatPRResult should not contain em-dash:\n%s", formatted)
 	}
+}
+
+func TestQuestionDockAttachments(t *testing.T) {
+	t.Parallel()
+
+	samplePNG := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+		0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41,
+		0x54, 0x78, 0x9c, 0x63, 0x60, 0x60, 0x60, 0x60,
+		0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0xa5, 0xf6,
+		0x45, 0x40, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+		0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+
+	t.Run("paste file path, /attach, clipboard image, draft preservation, and attachment-only submit", func(t *testing.T) {
+		t.Parallel()
+		extDir := t.TempDir()
+		pastedFile := filepath.Join(extDir, "trace.log")
+		attachedFile := filepath.Join(extDir, "spec.md")
+		emptyFile := filepath.Join(extDir, "empty.txt")
+		if err := os.WriteFile(pastedFile, []byte("trace"), 0o600); err != nil {
+			t.Fatalf("write pasted file: %v", err)
+		}
+		if err := os.WriteFile(attachedFile, []byte("# spec"), 0o600); err != nil {
+			t.Fatalf("write attached file: %v", err)
+		}
+		if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+			t.Fatalf("write empty file: %v", err)
+		}
+
+		fb := newFakeBackend()
+		reqID := domain.RuntimeRequestID("req_q_att")
+		fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{{
+			ID:       reqID,
+			ThreadID: "thr_1",
+			Kind:     domain.RequestKindUserInput,
+			Status:   domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{
+				{ID: "q1", Header: "Logs", Question: "Share logs?", AllowCustomAnswer: true, Required: true},
+				{ID: "q2", Header: "Screenshot", Question: "Share screenshot?", AllowCustomAnswer: true, Required: true},
+			},
+		}}
+		m := bootWithOptions(t, fb, 120, 36,
+			WithInitialThread("thr_1"),
+			WithClipboardImageReader(fakeClipboardReader{data: samplePNG}),
+		)
+		defer m.Close()
+		m.promptShownAt = m.now().Add(-time.Second)
+
+		m = typeText(t, m, "see logs")
+		nextAny, _ := m.Update(tea.PasteMsg{Content: pastedFile})
+		m = nextAny.(Model)
+		assertScreen(t, m, []string{"Attached: trace.log"}, nil)
+
+		nextAny, _ = m.Update(tea.PasteMsg{Content: emptyFile})
+		m = nextAny.(Model)
+		assertScreen(t, m, []string{"empty.txt is empty"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyTab))
+		m = typeText(t, m, "/attach "+attachedFile)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Attached: spec.md"}, nil)
+
+		m = sendKey(t, m, press('v', tea.ModCtrl))
+		assertScreen(t, m, []string{"Attached: spec.md, clipboard-1.png"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyBackspace))
+		assertScreen(t, m, []string{"Attached: spec.md"}, []string{"clipboard-1.png"})
+
+		m = sendKey(t, m, press('v', tea.ModAlt))
+		assertScreen(t, m, []string{"Attached: spec.md, clipboard-2.png"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyTab))
+		assertScreen(t, m, []string{
+			"Review your answers",
+			"see logs [Attached: trace.log]",
+			"[Attached: spec.md, clipboard-2.png]",
+		}, nil)
+
+		m = m.leaveThread()
+		m, _ = m.syncPrompt()
+		m.promptShownAt = m.now().Add(-time.Second)
+		assertScreen(t, m, []string{
+			"Review your answers",
+			"see logs [Attached: trace.log]",
+			"[Attached: spec.md, clipboard-2.png]",
+		}, nil)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.requestResponseInputs) != 1 {
+			t.Fatalf("expected 1 submitted question response, got %+v", fb.requestResponseInputs)
+		}
+		got := fb.requestResponseInputs[0]
+		if got.Answers["q1"] != "see logs" {
+			t.Fatalf("q1 answer = %v, want %q", got.Answers["q1"], "see logs")
+		}
+		if _, hasQ2Text := got.Answers["q2"]; hasQ2Text {
+			t.Fatalf("expected q2 to be attachment-only without text answer, got %+v", got.Answers)
+		}
+		if !slices.Equal(got.AnswerAttachmentPaths["q1"], []string{pastedFile}) {
+			t.Fatalf("q1 attachments = %v, want [%s]", got.AnswerAttachmentPaths["q1"], pastedFile)
+		}
+		if len(got.AnswerAttachmentPaths["q2"]) != 2 || got.AnswerAttachmentPaths["q2"][0] != attachedFile || filepath.Base(got.AnswerAttachmentPaths["q2"][1]) != "clipboard-2.png" {
+			t.Fatalf("q2 attachments = %v, want [%s, .../clipboard-2.png]", got.AnswerAttachmentPaths["q2"], attachedFile)
+		}
+	})
+
+	t.Run("ctrl+v falls back when clipboard has no image and 100-file cap preserves typed text", func(t *testing.T) {
+		t.Parallel()
+		extDir := t.TempDir()
+		sampleFile := filepath.Join(extDir, "item.txt")
+		if err := os.WriteFile(sampleFile, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write sample file: %v", err)
+		}
+
+		fb := newFakeBackend()
+		fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{{
+			ID:       "req_q_cap",
+			ThreadID: "thr_1",
+			Kind:     domain.RequestKindUserInput,
+			Status:   domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{
+				{ID: "q1", Header: "Files", Question: "Attach files?", AllowCustomAnswer: true, Required: true},
+			},
+		}}
+		m := bootWithOptions(t, fb, 120, 36,
+			WithInitialThread("thr_1"),
+			WithClipboardImageReader(fakeClipboardReader{err: ErrNoClipboardImage}),
+		)
+		defer m.Close()
+		m.promptShownAt = m.now().Add(-time.Second)
+
+		m = sendKey(t, m, press('v', tea.ModCtrl))
+		if m.toastText != "" {
+			t.Fatalf("expected no error toast on ctrl+v fallback in question dock, got %q", m.toastText)
+		}
+
+		m = typeText(t, m, "keep my text")
+		for range domain.MaxAttachmentsPerMessage {
+			nextAny, _ := m.Update(tea.PasteMsg{Content: sampleFile})
+			m = nextAny.(Model)
+		}
+		nextAny, _ := m.Update(tea.PasteMsg{Content: sampleFile})
+		m = nextAny.(Model)
+		assertScreen(t, m, []string{"at most 100 attachments", "keep my text"}, nil)
+	})
+
+	t.Run("stale async clipboard image from question dock never leaks into composer or another question", func(t *testing.T) {
+		t.Parallel()
+		extractClipboardMsg := func(t *testing.T, cmd tea.Cmd) clipboardImageMsg {
+			t.Helper()
+			if cmd == nil {
+				t.Fatal("expected async clipboard cmd")
+			}
+			msg := cmd()
+			if clip, ok := msg.(clipboardImageMsg); ok {
+				return clip
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					if sub == nil {
+						continue
+					}
+					if clip, ok := sub().(clipboardImageMsg); ok {
+						return clip
+					}
+				}
+			}
+			t.Fatalf("expected clipboardImageMsg, got %T", msg)
+			return clipboardImageMsg{}
+		}
+
+		req1 := domain.RuntimeRequest{
+			ID:       "req_q_stale_1",
+			ThreadID: "thr_1",
+			Kind:     domain.RequestKindUserInput,
+			Status:   domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{
+				{ID: "q1", Header: "Logs", Question: "Share logs?", AllowCustomAnswer: true, Required: true},
+			},
+		}
+		req2 := domain.RuntimeRequest{
+			ID:       "req_q_stale_2",
+			ThreadID: "thr_1",
+			Kind:     domain.RequestKindUserInput,
+			Status:   domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{
+				{ID: "q2", Header: "Other", Question: "Share other?", AllowCustomAnswer: true, Required: true},
+			},
+		}
+
+		fb := newFakeBackend()
+		fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{req1}
+		m := bootWithOptions(t, fb, 120, 36,
+			WithInitialThread("thr_1"),
+			WithClipboardImageReader(fakeClipboardReader{data: samplePNG}),
+		)
+		defer m.Close()
+		m.promptShownAt = m.now().Add(-time.Second)
+
+		nextAny, cmd := m.Update(press('v', tea.ModCtrl))
+		m = nextAny.(Model)
+		clipMsg := extractClipboardMsg(t, cmd)
+		if clipMsg.questionRequestID != req1.ID {
+			t.Fatalf("clipboardImageMsg.questionRequestID = %q, want %q", clipMsg.questionRequestID, req1.ID)
+		}
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.prompt == nil || m.prompt.Editing() {
+			t.Fatalf("expected question dock to leave editing mode, got prompt=%T editing=%v", m.prompt, m.prompt != nil && m.prompt.Editing())
+		}
+		nextAny, dropCmd := m.Update(clipMsg)
+		m = nextAny.(Model)
+		if dropCmd != nil {
+			t.Fatal("expected stale clipboardImageMsg while not editing to return nil cmd")
+		}
+		if len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale clipboard image not to attach to composer, got %v", m.composer.Draft().Files())
+		}
+		if m.toastText != "" {
+			t.Fatalf("expected no toast when dropping stale clipboard image, got %q", m.toastText)
+		}
+
+		m.activeProj.RuntimeRequests = []domain.RuntimeRequest{req2}
+		m, _ = m.syncPrompt()
+		nextAny, dropCmd = m.Update(clipMsg)
+		m = nextAny.(Model)
+		if dropCmd != nil || m.toastText != "" || len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale clipboard image for %s to be ignored when %s is active (cmd=%v toast=%q composerFiles=%v)", req1.ID, req2.ID, dropCmd != nil, m.toastText, m.composer.Draft().Files())
+		}
+		assertScreen(t, m, []string{"Share other?"}, []string{"Attached:"})
+
+		m.activeProj.RuntimeRequests = nil
+		m, _ = m.syncPrompt()
+		if m.prompt != nil {
+			t.Fatalf("expected prompt to clear, got %T", m.prompt)
+		}
+		nextAny, dropCmd = m.Update(clipMsg)
+		m = nextAny.(Model)
+		if dropCmd != nil || m.toastText != "" || len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale clipboard image after prompt closed to be dropped cleanly (cmd=%v toast=%q composerFiles=%v)", dropCmd != nil, m.toastText, m.composer.Draft().Files())
+		}
+
+		fbFallback := newFakeBackend()
+		fbFallback.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{req1}
+		mFallback := bootWithOptions(t, fbFallback, 120, 36,
+			WithInitialThread("thr_1"),
+			WithClipboardImageReader(fakeClipboardReader{err: ErrNoClipboardImage}),
+		)
+		defer mFallback.Close()
+		mFallback.promptShownAt = mFallback.now().Add(-time.Second)
+
+		nextAny, cmd = mFallback.Update(press('v', tea.ModCtrl))
+		mFallback = nextAny.(Model)
+		fallbackMsg := extractClipboardMsg(t, cmd)
+		if fallbackMsg.questionRequestID != req1.ID || fallbackMsg.fallback == nil {
+			t.Fatalf("expected fallback clipboardImageMsg targeting %s, got %+v", req1.ID, fallbackMsg)
+		}
+		mFallback.activeProj.RuntimeRequests = nil
+		mFallback, _ = mFallback.syncPrompt()
+		nextAny, dropCmd = mFallback.Update(fallbackMsg)
+		mFallback = nextAny.(Model)
+		if dropCmd != nil {
+			t.Fatal("expected stale question fallback key not to replay into composer")
+		}
+		if mFallback.toastText != "" || len(mFallback.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale fallback message to leave composer untouched (toast=%q files=%v)", mFallback.toastText, mFallback.composer.Draft().Files())
+		}
+	})
 }

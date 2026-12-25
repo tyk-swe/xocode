@@ -3,6 +3,7 @@ package dock
 import (
 	"cmp"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -20,14 +22,16 @@ const (
 )
 
 type answer struct {
-	cursor int
-	picked []int
-	custom string
+	cursor      int
+	picked      []int
+	custom      string
+	attachments []string
 }
 
 type Question struct {
 	palette      ui.Palette
 	request      domain.RuntimeRequest
+	root         string
 	step         int
 	reviewCursor int
 	answers      []answer
@@ -36,7 +40,7 @@ type Question struct {
 	input        textinput.Model
 }
 
-func NewQuestion(palette ui.Palette, request domain.RuntimeRequest) (Question, tea.Cmd) {
+func NewQuestion(palette ui.Palette, request domain.RuntimeRequest, root string) (Question, tea.Cmd) {
 	input := ui.NewInput(palette, customLabel)
 	input.CharLimit = 0
 	answers := make([]answer, len(request.Questions))
@@ -50,7 +54,7 @@ func NewQuestion(palette ui.Palette, request domain.RuntimeRequest) (Question, t
 			answers[i] = answer{custom: q.InitialAnswer}
 		}
 	}
-	return Question{palette: palette, request: request, answers: answers, input: input}.enter(0)
+	return Question{palette: palette, request: request, root: root, answers: answers, input: input}.enter(0)
 }
 
 func (q Question) Refresh(request domain.RuntimeRequest) Question {
@@ -117,12 +121,62 @@ func (q Question) edit() (Question, tea.Cmd) {
 func (q Question) commit() Question {
 	change := q.answers[q.step]
 	change.custom = strings.TrimSpace(q.input.Value())
-	if change.custom != "" && !q.current().MultiSelect {
+	if (change.custom != "" || len(change.attachments) > 0) && !q.current().MultiSelect {
 		change.picked = nil
 	}
 	q = q.with(change)
 	q.editing = false
 	q.input.Blur()
+	return q
+}
+
+func (q Question) totalAttachments() int {
+	total := 0
+	for _, a := range q.answers {
+		total += len(a.attachments)
+	}
+	return total
+}
+
+func (q Question) WithWarning(warning string) Question {
+	q.warning = warning
+	return q
+}
+
+func (q Question) AttachFile(path string) (Question, error) {
+	if q.reviewing() || q.step < 0 || q.step >= len(q.answers) {
+		return q, fmt.Errorf("select a question before attaching files")
+	}
+	if q.totalAttachments() >= domain.MaxAttachmentsPerMessage {
+		err := fmt.Errorf("a response takes at most %d attachments", domain.MaxAttachmentsPerMessage)
+		q.warning = err.Error()
+		return q, err
+	}
+	if err := composer.ValidateAttachmentFile(path); err != nil {
+		q.warning = err.Error()
+		return q, err
+	}
+	change := q.answers[q.step]
+	change.attachments = append(slices.Clone(change.attachments), path)
+	if !q.current().MultiSelect {
+		change.picked = nil
+	}
+	q = q.with(change)
+	q.warning = ""
+	return q, nil
+}
+
+func (q Question) RemoveLastAttachment() Question {
+	if q.reviewing() || q.step < 0 || q.step >= len(q.answers) {
+		return q
+	}
+	change := q.answers[q.step]
+	if len(change.attachments) == 0 {
+		return q
+	}
+	change.attachments = slices.Clone(change.attachments[:len(change.attachments)-1])
+	q = q.with(change)
+	q.warning = ""
 	return q
 }
 
@@ -193,6 +247,10 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 			return q, Result{Handled: true}
 		}
 		return q.choose(change.cursor)
+	case "backspace", "delete":
+		if change.cursor >= len(q.current().Options) && len(change.attachments) > 0 {
+			return q.RemoveLastAttachment(), Result{Handled: true}
+		}
 	}
 	number, err := strconv.Atoi(name)
 	if err != nil || number < 1 || number > rowCount(q.current()) {
@@ -204,7 +262,28 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 	return q.choose(number - 1)
 }
 
+func cutSlashCommand(val, name string) (string, bool) {
+	rest, ok := strings.CutPrefix(val, name)
+	if !ok {
+		return "", false
+	}
+	if rest == "" {
+		return "", true
+	}
+	if rest[0] != ' ' && rest[0] != '\t' {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
+}
+
 func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Result) {
+	if paste, isPaste := msg.(tea.PasteMsg); isPaste {
+		content := strings.ReplaceAll(strings.ReplaceAll(paste.Content, "\r\n", "\n"), "\r", "\n")
+		if file, ok := composer.AttachableFile(content, q.root); ok {
+			next, _ := q.AttachFile(file)
+			return next, Result{Handled: true}
+		}
+	}
 	switch key {
 	case "esc":
 		if len(q.current().Options) == 0 {
@@ -213,15 +292,53 @@ func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Resu
 		q.editing = false
 		q.input.Blur()
 		return q, Result{Handled: true}
+	case "backspace":
+		if q.input.Value() == "" && len(q.answers[q.step].attachments) > 0 {
+			return q.RemoveLastAttachment(), Result{Handled: true}
+		}
 	case "enter":
 		if !armed {
+			return q, Result{Handled: true}
+		}
+		val := strings.TrimSpace(q.input.Value())
+		if rest, ok := cutSlashCommand(val, "/attach"); ok {
+			if rest == "" {
+				q.warning = "Usage: /attach <path>"
+				return q, Result{Handled: true}
+			}
+			resolved, err := composer.ResolveAttachPath(rest, q.root)
+			if err != nil {
+				q.warning = err.Error()
+				return q, Result{Handled: true}
+			}
+			next, err := q.AttachFile(resolved)
+			if err != nil {
+				return next, Result{Handled: true}
+			}
+			next.input.SetValue("")
+			return next, Result{Handled: true}
+		}
+		if rest, ok := cutSlashCommand(val, "/detach"); ok {
+			change := q.answers[q.step]
+			if len(change.attachments) == 0 {
+				q.warning = "No attachments to remove"
+				return q, Result{Handled: true}
+			}
+			if strings.EqualFold(rest, "all") {
+				change.attachments = nil
+				q = q.with(change)
+				q.warning = ""
+			} else {
+				q = q.RemoveLastAttachment()
+			}
+			q.input.SetValue("")
 			return q, Result{Handled: true}
 		}
 		q = q.commit()
 		switch {
 		case q.current().MultiSelect:
 			return q, Result{Handled: true}
-		case q.answers[q.step].custom == "" && q.current().Required:
+		case q.answers[q.step].custom == "" && len(q.answers[q.step].attachments) == 0 && q.current().Required:
 			return handled(q.edit())
 		default:
 			return q.advance()
@@ -261,7 +378,7 @@ func (q Question) choose(row int) (Prompt, Result) {
 		}
 		return q.with(change), Result{Handled: true}
 	}
-	change.picked, change.custom = []int{row}, ""
+	change.picked, change.custom, change.attachments = []int{row}, "", nil
 	return q.with(change).advance()
 }
 
@@ -280,10 +397,12 @@ func (q Question) values(i int) []string {
 
 func (q Question) submit() (Prompt, Result) {
 	answers := make(domain.UserInputAnswers, len(q.request.Questions))
+	var attachments map[string][]string
 	for i, question := range q.request.Questions {
 		values := q.values(i)
+		files := slices.Clone(q.answers[i].attachments)
 		switch {
-		case len(values) == 0 && question.Required:
+		case len(values) == 0 && len(files) == 0 && question.Required:
 			next, cmd := q.enter(i)
 			next.warning = "An answer is required"
 			return handled(next, cmd)
@@ -293,8 +412,19 @@ func (q Question) submit() (Prompt, Result) {
 		default:
 			answers[question.ID] = values[0]
 		}
+		if len(files) > 0 {
+			if attachments == nil {
+				attachments = make(map[string][]string)
+			}
+			attachments[question.ID] = files
+		}
 	}
-	return q, Result{Handled: true, Outcome: Answered{ThreadID: q.request.ThreadID, RequestID: q.request.ID, Answers: answers}}
+	return q, Result{Handled: true, Outcome: Answered{
+		ThreadID:              q.request.ThreadID,
+		RequestID:             q.request.ID,
+		Answers:               answers,
+		AnswerAttachmentPaths: attachments,
+	}}
 }
 
 func (q Question) dismiss() (Prompt, Result) {
@@ -354,7 +484,7 @@ func (q Question) layout(size Size) sheet {
 		blocks := make([][]string, len(q.request.Questions))
 		for i, question := range q.request.Questions {
 			label := cmp.Or(question.Header, question.Question)
-			given := cmp.Or(strings.Join(q.values(i), ", "), "(no answer)")
+			given := formatReviewAnswer(q.values(i), q.answers[i].attachments)
 			rowStyle := text
 			if i == q.reviewCursor && len(q.request.Questions) > 1 {
 				rowStyle = ui.Fg(q.palette.Secondary).Background(q.palette.Element)
@@ -381,7 +511,7 @@ func (q Question) layout(size Size) sheet {
 		s = q.options(s, size.Height-len(s.rows)-3)
 		switch {
 		case q.editing:
-			keys = []string{"enter", "save"}
+			keys = []string{"enter", "save", "ctrl+v", "paste image"}
 		case q.current().MultiSelect:
 			keys = []string{"↑↓", "select", "space", "toggle"}
 		}
@@ -405,12 +535,14 @@ func (q Question) options(s sheet, room int) sheet {
 	text, muted := ui.Fg(q.palette.Text), ui.Fg(q.palette.Muted)
 	blocks := make([][]string, rowCount(question))
 	for i := range blocks {
-		label, description, chosen := customLabel, "", given.custom != ""
+		label, description, chosen := customLabel, "", given.custom != "" || len(given.attachments) > 0
 		if i < len(question.Options) {
 			option := question.Options[i]
 			label, description, chosen = ui.Sanitize(option.Label), option.Description, slices.Contains(given.picked, i)
 		} else if given.custom != "" {
 			label = ui.Sanitize(given.custom)
+		} else if len(given.attachments) > 0 {
+			label = ui.Sanitize("Attached: " + attachmentSummary(given.attachments))
 		}
 		style := text
 		if i == given.cursor {
@@ -433,6 +565,11 @@ func (q Question) options(s sheet, room int) sheet {
 			line = muted.Render(fmt.Sprintf("%d. ", i+1)) + field.View()
 		}
 		blocks[i] = []string{line}
+		if i >= len(question.Options) && len(given.attachments) > 0 && (q.editing || given.custom != "") {
+			for _, row := range wrapped("Attached: "+attachmentSummary(given.attachments), max(s.inner()-3, 1), muted) {
+				blocks[i] = append(blocks[i], "   "+row)
+			}
+		}
 		if description != "" {
 			for _, row := range wrapped(description, max(s.inner()-3, 1), muted) {
 				blocks[i] = append(blocks[i], "   "+row)
@@ -448,6 +585,28 @@ func (q Question) options(s sheet, room int) sheet {
 		s, used = s.clickable(i, blocks[i]...), used+len(blocks[i])
 	}
 	return s
+}
+
+func attachmentSummary(paths []string) string {
+	names := make([]string, len(paths))
+	for i, path := range paths {
+		names[i] = filepath.Base(path)
+	}
+	return strings.Join(names, ", ")
+}
+
+func formatReviewAnswer(values, attachments []string) string {
+	text := strings.Join(values, ", ")
+	switch {
+	case text != "" && len(attachments) > 0:
+		return text + " [Attached: " + attachmentSummary(attachments) + "]"
+	case len(attachments) > 0:
+		return "[Attached: " + attachmentSummary(attachments) + "]"
+	case text != "":
+		return text
+	default:
+		return "(no answer)"
+	}
 }
 
 func windowStart(blocks [][]string, cursor, room int) int {

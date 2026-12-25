@@ -16,6 +16,38 @@ func AttachmentNote(attachment domain.ChatAttachment) string {
 	return fmt.Sprintf("[Attached %s %q is saved at: %s]", attachment.Kind, attachment.Name, attachment.Path)
 }
 
+func QuestionAttachmentNotes(
+	attachments []domain.ChatAttachment,
+	answerAttachments map[string][]string,
+	questionID string,
+	totalQuestions int,
+) []string {
+	if len(attachments) == 0 {
+		return nil
+	}
+	byID := make(map[string]domain.ChatAttachment, len(attachments))
+	for _, att := range attachments {
+		byID[att.ID] = att
+	}
+	if ids := answerAttachments[questionID]; len(ids) > 0 {
+		notes := make([]string, 0, len(ids))
+		for _, id := range ids {
+			if att, ok := byID[id]; ok {
+				notes = append(notes, AttachmentNote(att))
+			}
+		}
+		return notes
+	}
+	if len(answerAttachments) == 0 && totalQuestions == 1 {
+		notes := make([]string, 0, len(attachments))
+		for _, att := range attachments {
+			notes = append(notes, AttachmentNote(att))
+		}
+		return notes
+	}
+	return nil
+}
+
 func SplitAttachments(
 	attachments []domain.ChatAttachment,
 	sendsDirectly func(domain.ChatAttachment) bool,

@@ -361,6 +361,14 @@ func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *thread
 	req := *ev.RuntimeRequest
 	req.ThreadID = cmp.Or(req.ThreadID, ev.ThreadID)
 	prev := findByID(change.proj.RuntimeRequests, req.ID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
+	if prev != nil {
+		if len(req.Attachments) == 0 && len(prev.Attachments) > 0 {
+			req.Attachments = prev.Attachments
+		}
+		if len(req.AnswerAttachments) == 0 && len(prev.AnswerAttachments) > 0 {
+			req.AnswerAttachments = prev.AnswerAttachments
+		}
+	}
 
 	var notice *domain.TurnItem
 	alreadyResolved := prev != nil && prev.Status != domain.RuntimeRequestPending
@@ -419,23 +427,25 @@ func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *thread
 	}
 	rid := req.ID
 	if err := change.emitItem(domain.TurnItem{
-		ID:               domain.TurnItemID("reqitem_" + string(req.ID)),
-		Type:             itemType,
-		ThreadID:         ev.ThreadID,
-		RunID:            req.RunID,
-		NodeID:           &req.NodeID,
-		ProviderThreadID: ev.ProviderThreadID,
-		ProviderTurnID:   req.ProviderTurnID,
-		Status:           status,
-		RequestID:        &rid,
-		RequestKind:      req.Kind,
-		Prompt:           req.Prompt,
-		Reason:           req.Reason,
-		Options:          req.Options,
-		Questions:        req.Questions,
-		Answers:          req.Answers,
-		CompletedAt:      req.ResolvedAt,
-		UpdatedAt:        change.now,
+		ID:                domain.TurnItemID("reqitem_" + string(req.ID)),
+		Type:              itemType,
+		ThreadID:          ev.ThreadID,
+		RunID:             req.RunID,
+		NodeID:            &req.NodeID,
+		ProviderThreadID:  ev.ProviderThreadID,
+		ProviderTurnID:    req.ProviderTurnID,
+		Status:            status,
+		RequestID:         &rid,
+		RequestKind:       req.Kind,
+		Prompt:            req.Prompt,
+		Reason:            req.Reason,
+		Options:           req.Options,
+		Questions:         req.Questions,
+		Answers:           req.Answers,
+		Attachments:       req.Attachments,
+		AnswerAttachments: req.AnswerAttachments,
+		CompletedAt:       req.ResolvedAt,
+		UpdatedAt:         change.now,
 	}); err != nil {
 		return err
 	}

@@ -197,10 +197,12 @@ type OutboxEffectRequest struct {
 	Reason               string             `json:"reason,omitempty"`
 	Cause                string             `json:"cause,omitempty"` // e.g., "provider_exit"
 
-	RequestID *RuntimeRequestID `json:"requestId,omitempty"`
-	Decision  *ApprovalDecision `json:"decision,omitempty"`
-	Feedback  string            `json:"feedback,omitempty"`
-	Answers   UserInputAnswers  `json:"answers,omitempty"`
+	RequestID         *RuntimeRequestID   `json:"requestId,omitempty"`
+	Decision          *ApprovalDecision   `json:"decision,omitempty"`
+	Feedback          string              `json:"feedback,omitempty"`
+	Answers           UserInputAnswers    `json:"answers,omitempty"`
+	Attachments       []ChatAttachment    `json:"attachments,omitempty"`
+	AnswerAttachments map[string][]string `json:"answerAttachments,omitempty"`
 
 	CheckpointID *CheckpointID      `json:"checkpointId,omitempty"`
 	ScopeID      *CheckpointScopeID `json:"scopeId,omitempty"`
