@@ -1150,6 +1150,13 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if len(m.dialogs) > 0 {
 		return m.updateDialog(msg)
 	}
+	if m.toastText != "" && isLeftClick(msg) {
+		area, _ := m.toastPanel()
+		if area.contains(msg.Mouse().X, msg.Mouse().Y) {
+			m.clearToast()
+			return m, nil
+		}
+	}
 	if m.diff != nil {
 		return m.handleDiffMouse(msg)
 	}

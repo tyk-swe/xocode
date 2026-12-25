@@ -735,3 +735,160 @@ func TestSetPaletteRerendersCachedEntries(t *testing.T) {
 		t.Fatalf("SetPalette should preserve text content:\ndark:\n%s\nlight:\n%s", ansi.Strip(darkView), ansi.Strip(lightView))
 	}
 }
+
+func TestJumpBarReservesBottomRowWithoutOverwritingContent(t *testing.T) {
+	t.Parallel()
+	var items []domain.TurnItem
+	for i := range 20 {
+		items = append(items, item(fmt.Sprintf("a%d", i), domain.TurnItemAssistantMessage, func(it *domain.TurnItem) {
+			it.Text = fmt.Sprintf("reply %02d", i)
+		}))
+	}
+	m := show(domain.ThreadProjection{TurnItems: items}, 60, 8)
+	atBottomRows := strings.Split(plain(m), "\n")
+	if len(atBottomRows) != 8 {
+		t.Fatalf("expected 8 rows at bottom, got %d", len(atBottomRows))
+	}
+
+	scrolled := m.LineUp(1)
+	rows := strings.Split(plain(scrolled), "\n")
+	if len(rows) != 8 {
+		t.Fatalf("expected 8 rows when scrolled up, got %d", len(rows))
+	}
+	if !strings.Contains(rows[7], "Jump to latest") {
+		t.Fatalf("expected jump bar on bottom row, got %q", rows[7])
+	}
+	for i := range 7 {
+		if strings.Contains(rows[i], "Jump to latest") {
+			t.Fatalf("jump bar must only occupy bottom row, found on row %d: %q", i, rows[i])
+		}
+	}
+	if !strings.Contains(strings.Join(rows[:7], "\n"), "reply 18") {
+		t.Fatalf("expected visible content above jump bar to remain intact:\n%s", strings.Join(rows[:7], "\n"))
+	}
+
+	paged := m.PageUp()
+	pagedRows := strings.Split(plain(paged), "\n")
+	if !strings.Contains(pagedRows[7], "Jump to latest") {
+		t.Fatalf("expected jump bar after PageUp, got %q", pagedRows[7])
+	}
+
+	jumped, _ := scrolled.Click(7)
+	assertShows(t, plain(jumped), []string{"reply 19"}, []string{"Jump to latest"})
+}
+
+func TestDisclosureCuesAndClickableActionHints(t *testing.T) {
+	t.Parallel()
+	entries := []transcript.Entry{
+		{Key: "u1", Block: transcript.User{Text: "ship it", Turn: 1}},
+		{Key: "t1", Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read a.go", Output: "package main", State: transcript.Done}}},
+		{Key: "t2", Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read empty.go", Output: "", State: transcript.Done}}},
+		{Key: "e1", Block: transcript.Explored{Calls: []transcript.Call{{Icon: "→", Label: "Read x.go", State: transcript.Done}, {Icon: "→", Label: "Read y.go", State: transcript.Done}}}},
+		{Key: "s1", Block: transcript.Subagent{Title: "Worker", Status: "done", Body: "subagent detail", State: transcript.Done}},
+		{Key: "n1", Block: transcript.Notice{Text: "Switched provider", Body: "handoff summary"}},
+		{Key: "end1", Block: transcript.TurnEnd{Mode: domain.InteractionModeDefault, Model: "m1", Checkpoint: "chk_1", Totals: domain.CheckpointFileTotals{Count: 1, Additions: 3, Deletions: 1}}},
+	}
+	m := transcript.New(ui.Dark()).SetSize(80, 30).Show("thr", entries)
+	view := plain(m)
+	assertShows(t, view, []string{
+		"actions",
+		"+ → Read a.go",
+		"   → Read empty.go",
+		"+ → Explored: 2 reads",
+		"+ ✓ Worker · done",
+		"+ Switched provider",
+		"1 file +3 -1 · diff",
+	}, []string{"+ → Read empty.go", "package main", "subagent detail", "handoff summary"})
+
+	for _, target := range []struct {
+		header string
+		opened string
+		body   string
+	}{
+		{"Read a.go", "- → Read a.go", "package main"},
+		{"Explored: 2 reads", "- → Explored: 2 reads", "Read x.go"},
+		{"Worker · done", "- ✓ Worker · done", "subagent detail"},
+		{"Switched provider", "- Switched provider", "handoff summary"},
+	} {
+		m, _ = m.Click(rowOf(t, m, target.header))
+		assertShows(t, plain(m), []string{target.opened, target.body}, nil)
+	}
+}
+
+func TestKeyboardFocusAndToggleSingleExpandableBlock(t *testing.T) {
+	t.Parallel()
+	entries := []transcript.Entry{
+		{Key: "th1", Block: transcript.Thought{Title: "Plan", Text: "thought body", State: transcript.Done}},
+		{Key: "t1", Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read a.go", Output: "tool body", State: transcript.Done}}},
+		{Key: "n1", Block: transcript.Notice{Text: "Handoff", Body: "notice body"}},
+	}
+	m := transcript.New(ui.Dark()).SetSize(80, 24).Show("thr", entries)
+
+	m = m.ToggleFocused()
+	assertShows(t, plain(m), []string{"- Handoff", "notice body", "+ → Read a.go", "+ Thought: Plan"}, []string{"tool body", "thought body"})
+
+	m = m.FocusExpandable(-1)
+	m = m.ToggleFocused()
+	assertShows(t, plain(m), []string{"- Handoff", "notice body", "- → Read a.go", "tool body", "+ Thought: Plan"}, []string{"thought body"})
+
+	m = m.ToggleFocused()
+	assertShows(t, plain(m), []string{"- Handoff", "notice body", "+ → Read a.go", "+ Thought: Plan"}, []string{"tool body", "thought body"})
+}
+
+func TestFocusIndicatorRendersForExpandableEditShellPlanAndPendingThought(t *testing.T) {
+	t.Parallel()
+
+	var editLines, shellLines, planLines []string
+	for i := range 30 {
+		editLines = append(editLines, fmt.Sprintf("line %02d", i))
+		shellLines = append(shellLines, fmt.Sprintf("out %02d", i))
+		planLines = append(planLines, fmt.Sprintf("- step %02d", i))
+	}
+
+	entries := []transcript.Entry{
+		{Key: "th_pending", Block: transcript.Thought{Title: "Analyzing", Text: "pending reasoning detail", State: transcript.Pending}},
+		{Key: "edit1", Block: transcript.Edit{Verb: "Edit", Paths: []string{"main.go"}, Edits: []domain.TextEdit{{Path: "main.go", Old: "old\n", New: strings.Join(editLines, "\n") + "\n"}}, State: transcript.Done}},
+		{Key: "shell1", Block: transcript.Shell{Command: "go test ./...", Output: strings.Join(shellLines, "\n"), State: transcript.Done}},
+		{Key: "plan1", Block: transcript.Plan{Title: "Migration plan", Markdown: strings.Join(planLines, "\n")}},
+	}
+	base := transcript.New(ui.Dark()).SetSize(80, 120).Show("thr", entries)
+	baseView := base.View(0)
+
+	assertShows(t, plain(base), []string{
+		"Thinking: Analyzing",
+		"+ ← Edit main.go",
+		"+ $ go test ./...",
+		"+ # Migration plan",
+	}, []string{"pending reasoning detail", "line 29", "out 00", "step 29"})
+
+	cases := []struct {
+		name           string
+		headerContains string
+		openedContains string
+	}{
+		{"pending thought", "Thinking: Analyzing", "pending reasoning detail"},
+		{"edit", "← Edit main.go", "line 29"},
+		{"shell", "$ go test ./...", "out 00"},
+		{"plan", "# Migration plan", "step 29"},
+	}
+
+	focused := base
+	for _, tc := range cases {
+		focused = focused.FocusExpandable(1)
+		focusedView := focused.View(0)
+		if focusedView == baseView {
+			t.Fatalf("%s: expected focused view to differ from unfocused view", tc.name)
+		}
+		headerRow := rowOf(t, focused, tc.headerContains)
+		baseRows := strings.Split(baseView, "\n")
+		focusedRows := strings.Split(focusedView, "\n")
+		if focusedRows[headerRow] == baseRows[headerRow] {
+			t.Fatalf("%s: expected header row %d to show focus styling\nunfocused: %q\nfocused:   %q", tc.name, headerRow, baseRows[headerRow], focusedRows[headerRow])
+		}
+
+		opened := focused.ToggleFocused()
+		assertShows(t, plain(opened), []string{tc.openedContains}, nil)
+		closed := opened.ToggleFocused()
+		assertShows(t, plain(closed), nil, []string{tc.openedContains})
+	}
+}

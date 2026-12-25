@@ -88,20 +88,56 @@ func (m Model) closeSidebarOverlay() Model {
 	return m
 }
 
+func (m Model) sidebarContentWidth() int {
+	return max(m.sidebarRect.w-2*sidebarInset, 1)
+}
+
+func (m Model) sidebarMaxScroll() int {
+	body := len(m.sidebarBody(m.sidebarContentWidth()))
+	return max(body-max(m.sidebarRect.h-sidebarChromeLines, 1), 0)
+}
+
 func (m Model) scrollSidebar(delta int) Model {
-	body := len(m.sidebarBody(m.sidebarRect.w - 2*sidebarInset))
-	limit := max(body-max(m.sidebarRect.h-sidebarChromeLines, 1), 0)
-	m.sidebarScroll = min(max(m.sidebarScroll+delta, 0), limit)
+	return m.scrollSidebarTo(m.sidebarScroll + delta)
+}
+
+func (m Model) scrollSidebarTo(offset int) Model {
+	m.sidebarScroll = min(max(offset, 0), m.sidebarMaxScroll())
 	return m
 }
 
 func (m Model) sidebarView() string {
-	width := m.sidebarRect.w - 2*sidebarInset
+	width := m.sidebarContentWidth()
 	body := m.sidebarBody(width)
 	height := max(m.sidebarRect.h-sidebarChromeLines, 1)
-	from := min(max(m.sidebarScroll, 0), max(len(body)-height, 0))
+	maxScroll := max(len(body)-height, 0)
+	from := min(max(m.sidebarScroll, 0), maxScroll)
 	visible := make([]string, height)
 	copy(visible, body[from:])
+	overflow := len(body) > height
+	thumbStart, thumbEnd := 0, 0
+	if overflow {
+		thumbH := max(height*height/len(body), 1)
+		if maxScroll > 0 && height > thumbH {
+			thumbStart = from * (height - thumbH) / maxScroll
+		}
+		thumbEnd = thumbStart + thumbH
+	}
+	thumb := ui.Fg(m.palette.Muted).Render("┃")
+	track := ui.Fg(m.palette.Border).Render("│")
+	for i, line := range visible {
+		clamped := ui.Truncate(line, width)
+		if !overflow {
+			visible[i] = clamped
+			continue
+		}
+		pad := strings.Repeat(" ", max(width-ansi.StringWidth(clamped), 0))
+		glyph := track
+		if i >= thumbStart && i < thumbEnd {
+			glyph = thumb
+		}
+		visible[i] = clamped + pad + " " + glyph
+	}
 	lines := slices.Concat([]string{""}, visible, []string{""}, m.sidebarFooter(width), []string{""})
 	indent := strings.Repeat(" ", sidebarInset)
 	return indent + strings.Join(lines, "\n"+indent)
@@ -202,7 +238,7 @@ func (m Model) filesSection(width int) sidebarSection {
 		stats := added.Render(fmt.Sprintf("+%d", file.Insertions)) + " " + removed.Render(fmt.Sprintf("-%d", file.Deletions))
 		path := truncateStart(oneLine(file.Path), max(width-lipgloss.Width(stats)-1, 1))
 		gap := strings.Repeat(" ", max(width-lipgloss.Width(path)-lipgloss.Width(stats), 1))
-		lines[i] = muted.Render(path) + gap + stats
+		lines[i] = ui.Truncate(muted.Render(path)+gap+stats, width)
 	}
 	return sidebarSection{title: "Modified Files", lines: lines}
 }
@@ -251,7 +287,7 @@ func (m Model) sidebarFooter(width int) []string {
 		version += muted.Render(suffix)
 	}
 	return []string{
-		rendered,
+		ui.Truncate(rendered, width),
 		ui.Truncate(version, width),
 	}
 }
@@ -320,7 +356,13 @@ func wrapPlain(value string, width int) []string {
 }
 
 func truncateStart(value string, width int) string {
+	if width <= 0 {
+		return ""
+	}
 	if overflow := ansi.StringWidth(value) - width; overflow > 0 {
+		if width == 1 {
+			return "…"
+		}
 		return ansi.TruncateLeft(value, overflow+1, "…")
 	}
 	return value

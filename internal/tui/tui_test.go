@@ -7492,3 +7492,350 @@ func TestActiveShellCacheAndInvalidation(t *testing.T) {
 		t.Fatalf("activeShell() after direct pointer replacement = %+v, want %+v", got, wantReplaced)
 	}
 }
+
+func TestCompactViewportBudgetsNeverDropPanesNegative(t *testing.T) {
+	t.Parallel()
+	heights := []int{10, 12, 16, 36}
+
+	for _, h := range heights {
+		fb := newFakeBackend()
+		fb.projects = nil
+		fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+		m := bootModel(t, fb, 80, h)
+		m = m.withComposer(m.composer.SetValue("line 1\nline 2\nline 3\nline 4"))
+		m.recalculateLayout()
+		for name, r := range map[string]paneRect{
+			"wordmark": m.wordmarkRect,
+			"composer": m.composerRect,
+			"popup":    m.popupRect,
+			"status":   m.statusRect,
+		} {
+			if r.y < 0 {
+				t.Errorf("home height=%d: %s has negative y=%d", h, name, r.y)
+			}
+		}
+		if m.wordmarkRect.h > 0 && m.wordmarkRect.y+m.wordmarkRect.h > m.composerRect.y-1 {
+			t.Errorf("home height=%d: wordmark [%d,%d) overlaps banner at y=%d", h, m.wordmarkRect.y, m.wordmarkRect.y+m.wordmarkRect.h, m.composerRect.y-1)
+		}
+		m.Close()
+	}
+
+	for _, h := range heights {
+		fb := newFakeBackend()
+		p := fb.threads["thr_1"]
+		runID := domain.RunID("run_active")
+		p.Runs = append(p.Runs,
+			domain.Run{ID: runID, ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
+			domain.Run{ID: "run_queued", ThreadID: "thr_1", Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: "msg_q"},
+		)
+		p.Messages = append(p.Messages, domain.ConversationMessage{ID: "msg_q", Role: domain.MessageRoleUser, Text: "queued follow-up"})
+		p.RuntimeRequests = append(p.RuntimeRequests, domain.RuntimeRequest{
+			ID:     "req_1",
+			RunID:  &runID,
+			Kind:   domain.RequestKindPermission,
+			Status: domain.RuntimeRequestPending,
+			Prompt: "Run go test ./...",
+		})
+		m := bootModel(t, fb, 80, h)
+		for name, r := range map[string]paneRect{
+			"header":   m.headerRect,
+			"timeline": m.timelineRect,
+			"queue":    m.queueRect,
+			"popup":    m.popupRect,
+			"composer": m.composerRect,
+			"status":   m.statusRect,
+		} {
+			if r.y < 0 {
+				t.Errorf("thread height=%d: %s has negative y=%d", h, name, r.y)
+			}
+		}
+		if m.prompt == nil || m.prompt.Fullscreen() {
+			t.Fatalf("thread height=%d: expected non-fullscreen dock prompt, got %T", h, m.prompt)
+		}
+		if m.queueRect.h != 1 || m.queueRect.y < 0 || m.queueRect.y+m.queueRect.h > m.composerRect.y {
+			t.Errorf("thread height=%d: queueRect=%+v must sit above composerRect=%+v", h, m.queueRect, m.composerRect)
+		}
+		m.Close()
+	}
+}
+
+func TestToastHeightBoundedAndDismissibleByEscAndClick(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	p := fb.threads["thr_1"]
+	p.Runs = append(p.Runs, domain.Run{ID: "run_busy", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning})
+	m := bootModel(t, fb, 80, 12)
+	defer m.Close()
+
+	longMsg := strings.Repeat("notification detail line with plenty of words ", 10)
+	_ = m.setToast(toastError, longMsg)
+	area, content := m.toastPanel()
+	if area.h > m.height/2 {
+		t.Fatalf("compact toast height=%d exceeds half of viewport height=%d", area.h, m.height)
+	}
+	if !strings.Contains(ansi.Strip(content), "esc") {
+		t.Fatalf("expected esc dismiss cue in toast:\n%s", ansi.Strip(content))
+	}
+
+	m = leader(t, m, 'b')
+	if !m.sidebarOverlaid() {
+		t.Fatal("expected sidebar overlay open on 80-col terminal")
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.sidebarOverlaid() || m.toastText == "" {
+		t.Fatalf("esc should close sidebar overlay before clearing toast: overlaid=%v toast=%q", m.sidebarOverlaid(), m.toastText)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.toastText != "" || m.chord == chordInterrupt {
+		t.Fatalf("esc should clear toast without arming interrupt: toast=%q chord=%v", m.toastText, m.chord)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.chord != chordInterrupt {
+		t.Fatalf("second esc should arm interrupt when no toast is active, got chord=%v", m.chord)
+	}
+
+	_ = m.setToast(toastInfo, "click to dismiss")
+	area, _ = m.toastPanel()
+	next, _ := m.Update(tea.MouseClickMsg{X: area.x + 1, Y: area.y + 1, Button: tea.MouseLeft})
+	m = next.(Model)
+	if m.toastText != "" {
+		t.Fatalf("left click inside toast bounds should clear toast, got %q", m.toastText)
+	}
+}
+
+func TestToastEscDoesNotStealCompletionPromptOrArmedInterrupt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("completion popup", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 100, 24)
+		defer m.Close()
+
+		m = typeText(t, m, "/")
+		if !m.composer.Completing() {
+			t.Fatal("expected slash completion popup open")
+		}
+		_ = m.setToast(toastInfo, "visible toast")
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.composer.Completing() {
+			t.Fatal("first esc should dismiss completion popup")
+		}
+		if m.toastText == "" {
+			t.Fatal("toast should remain visible when esc dismisses completion popup")
+		}
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.toastText != "" {
+			t.Fatalf("second esc should dismiss toast, got %q", m.toastText)
+		}
+	})
+
+	t.Run("dock prompt", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 100, 24)
+		defer m.Close()
+		m, tick := fakeClock(m)
+
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID:       "req_perm",
+				ThreadID: "thr_1",
+				Kind:     domain.RequestKindCommand,
+				Status:   domain.RuntimeRequestPending,
+				Prompt:   "Run build?",
+				Options: []domain.ApprovalOption{
+					{Decision: domain.ApprovalAccept, Label: "Allow once"},
+					{Decision: domain.ApprovalDecline, Label: "Deny"},
+				},
+			}}
+		})
+		tick()
+		if m.prompt == nil {
+			t.Fatal("expected permission dock prompt active")
+		}
+		_ = m.setToast(toastWarn, "background notice")
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if len(fb.dismissedRequests) != 1 || fb.dismissedRequests[0] != "req_perm" {
+			t.Fatalf("first esc should dismiss dock prompt, got dismissed=%v", fb.dismissedRequests)
+		}
+		if m.toastText == "" {
+			t.Fatal("toast should remain visible when esc handles dock prompt")
+		}
+
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = nil
+		})
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.toastText != "" {
+			t.Fatalf("esc should dismiss toast once dock prompt is gone, got %q", m.toastText)
+		}
+	})
+
+	t.Run("armed interrupt", func(t *testing.T) {
+		t.Parallel()
+		fb, m, _ := bootWithActiveRun(t)
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.chord != chordInterrupt || len(fb.interruptedRuns) != 0 {
+			t.Fatalf("first esc should arm interrupt, got chord=%v interrupted=%v", m.chord, fb.interruptedRuns)
+		}
+		_ = m.setToast(toastInfo, "toast while interrupt armed")
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if !slices.Equal(fb.interruptedRuns, []domain.RunID{"run_active"}) {
+			t.Fatalf("second esc should complete armed interrupt even with visible toast, got %v", fb.interruptedRuns)
+		}
+		if m.toastText == "" {
+			t.Fatal("toast should not steal second esc from armed interrupt")
+		}
+	})
+}
+
+func TestSidebarOverlayKeyboardScrollAndDockedScroll(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var files []checkpoint.FileDiffStat
+	for i := range 25 {
+		files = append(files, checkpoint.FileDiffStat{
+			Path:       fmt.Sprintf("internal/pkg/very/long/path/file_%02d.go", i),
+			Insertions: 1200 + i,
+			Deletions:  340 + i,
+		})
+	}
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{Files: files}
+
+	m := bootModel(t, fb, 100, 14)
+	defer m.Close()
+	m.modified.files = files
+	m = leader(t, m, 'b')
+	if !m.sidebarOverlaid() {
+		t.Fatal("expected overlaid sidebar at width 100")
+	}
+
+	for _, key := range []tea.KeyPressMsg{press(tea.KeyDown), press('j'), press(tea.KeyPgDown)} {
+		before := m.sidebarScroll
+		m = sendKey(t, m, key)
+		if !m.sidebarOverlaid() {
+			t.Fatalf("key %q closed sidebar overlay instead of scrolling", key.String())
+		}
+		if m.sidebarScroll <= before {
+			t.Fatalf("key %q did not advance sidebarScroll (before=%d after=%d)", key.String(), before, m.sidebarScroll)
+		}
+	}
+	for _, key := range []tea.KeyPressMsg{press(tea.KeyUp), press('k')} {
+		before := m.sidebarScroll
+		m = sendKey(t, m, key)
+		if !m.sidebarOverlaid() || m.sidebarScroll >= before {
+			t.Fatalf("key %q should scroll sidebar up while keeping overlay open (before=%d after=%d overlaid=%v)", key.String(), before, m.sidebarScroll, m.sidebarOverlaid())
+		}
+	}
+	m = sendKey(t, m, press(tea.KeyEnd))
+	if !m.sidebarOverlaid() || m.sidebarScroll != m.sidebarMaxScroll() {
+		t.Fatalf("end should jump to max scroll %d, got %d", m.sidebarMaxScroll(), m.sidebarScroll)
+	}
+	m = sendKey(t, m, press(tea.KeyHome))
+	if !m.sidebarOverlaid() || m.sidebarScroll != 0 {
+		t.Fatalf("home should jump to top, got %d", m.sidebarScroll)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.sidebarOverlaid() {
+		t.Fatal("esc should close sidebar overlay")
+	}
+	m = leader(t, m, 'b')
+	next, _ := m.Update(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft})
+	m = next.(Model)
+	if m.sidebarOverlaid() {
+		t.Fatal("clicking outside sidebar overlay should close it")
+	}
+
+	m.handleResize(140, 14)
+	if !m.sidebarVisible() || m.sidebarOverlaid() {
+		t.Fatalf("expected docked sidebar at width 140: visible=%v overlaid=%v", m.sidebarVisible(), m.sidebarOverlaid())
+	}
+	m = sendKey(t, m, press('j', tea.ModAlt))
+	if m.sidebarScroll == 0 {
+		t.Fatal("alt+j should scroll docked sidebar down")
+	}
+	scrolled := m.sidebarScroll
+	m = sendKey(t, m, press('k', tea.ModAlt))
+	if m.sidebarScroll >= scrolled {
+		t.Fatalf("alt+k should scroll docked sidebar up (before=%d after=%d)", scrolled, m.sidebarScroll)
+	}
+}
+
+func TestSidebarOverflowScrollbarAndWidthClamping(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var files []checkpoint.FileDiffStat
+	for i := range 20 {
+		files = append(files, checkpoint.FileDiffStat{
+			Path:       fmt.Sprintf("internal/extremely/nested/directory/structure/component_%02d.go", i),
+			Insertions: 12345,
+			Deletions:  67890,
+		})
+	}
+	m := bootModel(t, fb, 20, 14)
+	defer m.Close()
+	m.version = "v9.99.999-long-prerelease-build"
+	m.modified.files = files
+	m = leader(t, m, 'b')
+	if !m.sidebarVisible() {
+		t.Fatal("expected sidebar visible")
+	}
+
+	view := m.sidebarView()
+	plainView := ansi.Strip(view)
+	if !strings.Contains(plainView, "┃") && !strings.Contains(plainView, "│") {
+		t.Fatalf("expected overflow scrollbar cue in sidebarView:\n%s", plainView)
+	}
+	for i, line := range strings.Split(view, "\n") {
+		if w := ansi.StringWidth(line); w > m.sidebarRect.w {
+			t.Errorf("sidebarView line %d exceeds sidebarRect.w=%d (got %d): %q", i, m.sidebarRect.w, w, ansi.Strip(line))
+		}
+	}
+	contentW := m.sidebarContentWidth()
+	for i, line := range m.filesSection(contentW).lines {
+		if w := ansi.StringWidth(line); w > contentW {
+			t.Errorf("filesSection line %d exceeds width=%d (got %d): %q", i, contentW, w, ansi.Strip(line))
+		}
+	}
+	for i, line := range m.sidebarFooter(contentW) {
+		if w := ansi.StringWidth(line); w > contentW {
+			t.Errorf("sidebarFooter line %d exceeds width=%d (got %d): %q", i, contentW, w, ansi.Strip(line))
+		}
+	}
+}
+
+func TestKeyboardSingleBlockTogglePreservesComposerTyping(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	runID := domain.RunID("run_1")
+	fb.threads["thr_1"].Subagents = nil
+	fb.threads["thr_1"].TurnItems = []domain.TurnItem{
+		{ID: "th1", RunID: &runID, Type: domain.TurnItemReasoning, Text: "Plan summary\nreasoning secret", Status: domain.TurnItemStatusCompleted},
+		{ID: "t1", RunID: &runID, Type: domain.TurnItemWebSearch, Pattern: "xocode", Output: "search result payload", Status: domain.TurnItemStatusCompleted},
+	}
+	m := bootModel(t, fb, 100, 24)
+	defer m.Close()
+
+	assertScreen(t, m, []string{"+ Thought: Plan summary", "+ ◈ Web search"}, []string{"reasoning secret", "search result payload"})
+
+	m = sendKey(t, m, press('o', tea.ModAlt))
+	assertScreen(t, m, []string{"- ◈ Web search", "search result payload", "+ Thought: Plan summary"}, []string{"reasoning secret"})
+
+	m = sendKey(t, m, press('[', tea.ModAlt))
+	m = leader(t, m, 'o')
+	assertScreen(t, m, []string{"- ◈ Web search", "search result payload", "- Thought: Plan summary", "reasoning secret"}, nil)
+
+	m = typeText(t, m, "still typing")
+	if m.composer.Value() != "still typing" {
+		t.Fatalf("expected printable input to stay in composer, got %q", m.composer.Value())
+	}
+}

@@ -54,30 +54,43 @@ func (m *Model) recalculateLayout() {
 	if h < compactHeight {
 		chrome = compactChrome
 	}
-	maxRows := max(min(max(h/3, 6), h-chrome-statusRows-1), 1)
+	queueH := min(len(m.queuedRuns()), 1)
+	if home || (m.prompt != nil && m.prompt.Fullscreen()) {
+		queueH = 0
+	}
+	maxRows := max(min(max(h/3, 6), h-chrome-statusRows-queueH-1), 1)
 	m.composer = m.composer.SetPlaceholder(m.placeholder()).Resize(cw, maxRows)
 	ch := m.composer.InputHeight() + chrome
-	queueH := min(len(m.queuedRuns()), 1)
 	m.queueRect, m.popupRect, m.timelineRect, m.wordmarkRect, m.headerRect = paneRect{}, paneRect{}, paneRect{}, paneRect{}, paneRect{}
 	if home {
-		logoH := wordmarkRows(w, h)
-		gap := min(logoH, 1)
 		x := (w - cw) / 2
-		cy := max((h-ch+logoH+gap)/2, logoH+gap)
-		cy = max(min(cy, h-ch-statusRows), 0)
+		bannerH := 0
+		if m.draft.Title != "" || m.homeBanner(cw-composerInset) != "" {
+			bannerH = 1
+		}
+		maxCy := max(h-ch-statusRows, 0)
+		logoH := wordmarkRows(w, maxCy-bannerH-1)
+		gap := min(logoH, 1)
+		topH := bannerH + logoH + gap
+		cy := max((h-ch+topH)/2, topH)
+		cy = max(min(cy, maxCy), 0)
 		popupH := m.composer.PopupHeight(cy)
-		m.wordmarkRect = paneRect{x: x, y: cy - logoH - gap, w: cw, h: logoH}
+		if logoH > 0 {
+			m.wordmarkRect = paneRect{x: x, y: cy - bannerH - gap - logoH, w: cw, h: logoH}
+		}
 		m.composerRect = paneRect{x: x, y: cy, w: cw, h: ch}
-		m.popupRect = paneRect{x: x, y: cy - popupH, w: cw, h: popupH}
+		if popupH > 0 {
+			m.popupRect = paneRect{x: x, y: cy - popupH, w: cw, h: popupH}
+		}
 		m.statusRect = paneRect{x: x, y: cy + ch, w: cw, h: statusRows}
 		return
 	}
 	if m.prompt != nil {
-		ch = min(len(m.prompt.View(m.promptSize(cw))), max(h-statusRows, 1))
+		ch = min(len(m.prompt.View(m.promptSize(cw))), max(h-statusRows-queueH, 1))
 	}
-	cy := max(h-statusRows-ch, 0)
-	if m.prompt != nil && m.prompt.Fullscreen() {
-		queueH = 0
+	cy := max(h-statusRows-ch, queueH)
+	if cy+ch+statusRows > h {
+		ch = max(h-statusRows-cy, 0)
 	}
 	spacing := 0
 	if h >= compactHeight {
@@ -93,8 +106,12 @@ func (m *Model) recalculateLayout() {
 		popupH = m.composer.PopupHeight(cy - queueH)
 	}
 	m.composerRect = paneRect{x: margin, y: cy, w: cw, h: ch}
-	m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
-	m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
+	if queueH > 0 {
+		m.queueRect = paneRect{x: margin, y: cy - queueH, w: cw, h: queueH}
+	}
+	if popupH > 0 {
+		m.popupRect = paneRect{x: margin, y: cy - queueH - popupH, w: cw, h: popupH}
+	}
 	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
 	m.timelineRect = paneRect{x: margin, y: headerH, w: cw, h: max(cy-queueH-spacing-headerH, 0)}
 	m.timeline = m.timeline.SetSize(cw, m.timelineRect.h)
@@ -132,7 +149,7 @@ func (m Model) View() tea.View {
 func (m Model) drawThread(buf *lipgloss.Canvas) {
 	if m.activeThreadID == "" {
 		m.wordmarkRect.draw(buf, m.wordmark(), nil)
-		if m.draft.Title != "" {
+		if m.draft.Title != "" && m.composerRect.y > 0 {
 			title := paneRect{x: m.composerRect.x + composerInset, y: m.composerRect.y - 1, w: m.composerRect.w - composerInset, h: 1}
 			title.draw(buf, m.draftTitle(title.w), nil)
 		} else if banner := m.homeBanner(m.composerRect.w - composerInset); banner != "" && m.composerRect.y > 0 {

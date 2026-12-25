@@ -53,10 +53,18 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "esc":
 			return m.closeSidebarOverlay(), nil
+		case "up", "k":
+			return m.scrollSidebar(-1), nil
+		case "down", "j":
+			return m.scrollSidebar(1), nil
 		case "pgup":
-			return m.scrollSidebar(-m.sidebarRect.h / 2), nil
+			return m.scrollSidebar(-max(m.sidebarRect.h/2, 1)), nil
 		case "pgdown":
-			return m.scrollSidebar(m.sidebarRect.h / 2), nil
+			return m.scrollSidebar(max(m.sidebarRect.h/2, 1)), nil
+		case "home":
+			return m.scrollSidebarTo(0), nil
+		case "end":
+			return m.scrollSidebarTo(m.sidebarMaxScroll()), nil
 		}
 		m = m.closeSidebarOverlay()
 	}
@@ -139,6 +147,9 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 	case m.activeRunInProgress() && m.chord == chordInterrupt:
 		m.chord = chordNone
 		return m, m.interruptActiveRunCmd("Interrupted by user (Esc)")
+	case m.toastText != "":
+		m.clearToast()
+		return m, nil
 	case m.activeRunInProgress():
 		return m.arm(chordInterrupt, interruptTimeout)
 	}

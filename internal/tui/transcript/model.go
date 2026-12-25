@@ -33,6 +33,7 @@ type span struct {
 	start, end int
 	entry      Entry
 	open       bool
+	focused    bool
 	drawing
 }
 
@@ -43,6 +44,7 @@ type Model struct {
 	entries  []Entry
 	cache    map[string]int
 	toggled  map[string]bool
+	focused  string
 	openAll  bool
 	spans    []span
 	rows     int
@@ -90,7 +92,7 @@ func (m Model) Show(thread domain.ThreadID, entries []Entry) Model {
 	switched := thread != m.thread
 	stick := switched || m.atBottom()
 	if switched {
-		m.cache, m.toggled = nil, nil
+		m.cache, m.toggled, m.focused = nil, nil, ""
 	}
 	m.thread, m.entries = thread, entries
 	m.sync = syncState{}
@@ -134,7 +136,8 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		}
 		stick := m.atBottom()
 		open := m.open(entry.Key)
-		drawn := m.renderer.draw(entry.Block, m.width, open)
+		focused := m.focused != "" && m.focused == entry.Key
+		drawn := m.renderer.draw(entry.Block, m.width, open, focused)
 		idx := len(m.entries)
 		start := 0
 		if idx > 0 {
@@ -145,7 +148,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 			}
 		}
 		m.entries = append(m.entries, *entry)
-		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, drawing: drawn})
+		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn})
 		m.cache[entry.Key] = idx
 		m.rows = m.spans[idx].end
 		if stick {
@@ -162,13 +165,14 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		}
 	}
 	open := m.open(entry.Key)
-	if prev.entry.Key == entry.Key && prev.open == open && blocksEqual(prev.entry.Block, entry.Block) {
+	focused := m.focused != "" && m.focused == entry.Key
+	if prev.entry.Key == entry.Key && prev.open == open && prev.focused == focused && blocksEqual(prev.entry.Block, entry.Block) {
 		m.entries[last].MessageID = entry.MessageID
 		m.spans[last].entry.MessageID = entry.MessageID
 		return m, true
 	}
 	stick := m.atBottom()
-	drawn := m.renderer.draw(entry.Block, m.width, open)
+	drawn := m.renderer.draw(entry.Block, m.width, open, focused)
 	start := 0
 	if last > 0 {
 		before := m.spans[last-1]
@@ -184,7 +188,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		m.cache[entry.Key] = last
 	}
 	m.entries[last] = *entry
-	m.spans[last] = span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, drawing: drawn}
+	m.spans[last] = span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn}
 	m.rows = m.spans[last].end
 	if stick {
 		return m.Bottom(), true
@@ -197,6 +201,81 @@ func (m Model) Clear() Model { return m.Show("", nil) }
 func (m Model) ToggleAll() Model {
 	m.openAll, m.toggled = !m.openAll, nil
 	return m.layout(m.atBottom())
+}
+
+func (m Model) visibleExpandableKeys() []string {
+	ch := m.contentHeight()
+	if ch <= 0 || len(m.spans) == 0 {
+		return nil
+	}
+	end := m.offset + ch
+	var keys []string
+	for _, s := range m.spans[m.firstSpan(m.offset):] {
+		if s.start >= end {
+			break
+		}
+		if s.expandable {
+			keys = append(keys, s.entry.Key)
+		}
+	}
+	return keys
+}
+
+func (m Model) FocusExpandable(delta int) Model {
+	keys := m.visibleExpandableKeys()
+	if len(keys) == 0 {
+		if m.focused == "" {
+			return m
+		}
+		m.focused = ""
+		return m.layout(m.atBottom())
+	}
+	idx := -1
+	for i, key := range keys {
+		if key == m.focused {
+			idx = i
+			break
+		}
+	}
+	switch {
+	case idx >= 0:
+		next := (idx + delta) % len(keys)
+		if next < 0 {
+			next += len(keys)
+		}
+		m.focused = keys[next]
+	case delta < 0:
+		m.focused = keys[len(keys)-1]
+	default:
+		m.focused = keys[0]
+	}
+	return m.layout(m.atBottom())
+}
+
+func (m Model) ToggleFocused() Model {
+	keys := m.visibleExpandableKeys()
+	if len(keys) == 0 {
+		return m
+	}
+	target := keys[len(keys)-1]
+	for _, key := range keys {
+		if key == m.focused {
+			target = key
+			break
+		}
+	}
+	m.focused = target
+	return m.toggleKey(target)
+}
+
+func (m Model) toggleKey(key string) Model {
+	toggled := maps.Clone(m.toggled)
+	if toggled == nil {
+		toggled = make(map[string]bool, 1)
+	}
+	toggled[key] = !m.open(key)
+	m.toggled = toggled
+	return m.layout(false)
 }
 
 func (m Model) open(key string) bool {
@@ -222,18 +301,19 @@ func (m Model) layout(stick bool) Model {
 	previousCompact := false
 	for i, entry := range m.entries {
 		open := m.open(entry.Key)
+		focused := m.focused != "" && m.focused == entry.Key
 		var drawn drawing
-		if prev, ok := m.cache[entry.Key]; ok && m.spans[prev].open == open && blocksEqual(m.spans[prev].entry.Block, entry.Block) {
+		if prev, ok := m.cache[entry.Key]; ok && m.spans[prev].open == open && m.spans[prev].focused == focused && blocksEqual(m.spans[prev].entry.Block, entry.Block) {
 			drawn = m.spans[prev].drawing
 		} else {
-			drawn = m.renderer.draw(entry.Block, m.width, open)
+			drawn = m.renderer.draw(entry.Block, m.width, open, focused)
 		}
 		cache[entry.Key] = i
 		isCompact := compact(entry.Block, drawn.lines)
 		if i > 0 && !(previousCompact && isCompact) {
 			rows++
 		}
-		spans[i] = span{start: rows, end: rows + len(drawn.lines), entry: entry, open: open, drawing: drawn}
+		spans[i] = span{start: rows, end: rows + len(drawn.lines), entry: entry, open: open, focused: focused, drawing: drawn}
 		rows += len(drawn.lines)
 		previousCompact = isCompact
 	}
@@ -273,13 +353,7 @@ func (m Model) Click(row int) (Model, Action) {
 	if !target.expandable {
 		return m, nil
 	}
-	toggled := maps.Clone(m.toggled)
-	if toggled == nil {
-		toggled = make(map[string]bool, 1)
-	}
-	toggled[target.entry.Key] = !m.open(target.entry.Key)
-	m.toggled = toggled
-	return m.layout(false), nil
+	return m.toggleKey(target.entry.Key), nil
 }
 
 func (m Model) Scroll(msg tea.Msg) (Model, tea.Cmd) {
@@ -296,12 +370,21 @@ func (m Model) Scroll(msg tea.Msg) (Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m Model) contentHeight() int {
+	height := m.viewport.Height()
+	if !m.atBottom() {
+		return max(height-1, 0)
+	}
+	return height
+}
+
 func (m Model) scrollTo(offset int) Model {
 	height := m.viewport.Height()
 	m.offset = max(0, min(offset, m.rows-height))
-	lines := make([]string, min(m.rows, height))
+	visible := m.contentHeight()
+	lines := make([]string, min(max(m.rows-m.offset, 0), visible))
 	for _, block := range m.spans[m.firstSpan(m.offset):] {
-		if block.start >= m.offset+height {
+		if block.start >= m.offset+visible {
 			break
 		}
 		start := max(block.start, m.offset)
@@ -312,8 +395,8 @@ func (m Model) scrollTo(offset int) Model {
 }
 
 func (m Model) atBottom() bool       { return m.offset+m.viewport.Height() >= m.rows }
-func (m Model) PageUp() Model        { return m.LineUp(m.viewport.Height()) }
-func (m Model) PageDown() Model      { return m.LineDown(m.viewport.Height()) }
+func (m Model) PageUp() Model        { return m.LineUp(max(m.viewport.Height()-1, 1)) }
+func (m Model) PageDown() Model      { return m.LineDown(max(m.viewport.Height()-1, 1)) }
 func (m Model) HalfPageUp() Model    { return m.LineUp(m.viewport.Height() / 2) }
 func (m Model) HalfPageDown() Model  { return m.LineDown(m.viewport.Height() / 2) }
 func (m Model) LineUp(n int) Model   { return m.scrollTo(m.offset - n) }
