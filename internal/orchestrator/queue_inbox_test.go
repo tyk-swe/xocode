@@ -2095,6 +2095,7 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 		{ID: "hist_2", ThreadID: tid, RunID: &queuedRunID, Role: domain.MessageRoleUser, Text: "Queued Cancel Target", CreatedAt: now.Add(time.Second)},
 	}
 	check.NoError(t, env.engine.store.Projections().Upsert(ctx, proj, 1), "seed projection")
+	env.engine.evictCachedProjections(tid)
 
 	var histRowIDBefore int64
 	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
@@ -2129,6 +2130,7 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
 	check.NoError(t, err, "reload projection before metadata commit")
 	check.NoError(t, ApplyEvent(&proj, metaEv), "apply metadata event")
+	env.engine.evictCachedProjections(tid)
 	_, err = env.engine.sink.Commit(ctx, CommitInput{
 		Events:      []domain.DomainEvent{metaEv},
 		Projections: []domain.ThreadProjection{proj},
@@ -2181,6 +2183,11 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	check.NoError(t, err, "search after settlement")
 	if len(afterSettle.Matches) != 1 || afterSettle.Matches[0].MessageID != streamMsgID {
 		t.Fatalf("settled message not found: %+v", afterSettle.Matches)
+	}
+	settledProj, _, err := env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "reload projection after settlement")
+	if settledProj.Thread.Title != newTitle {
+		t.Fatalf("thread title after settlement = %q, want %q", settledProj.Thread.Title, newTitle)
 	}
 
 	var histRowIDAfter int64
@@ -2238,6 +2245,7 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
 	check.NoError(t, err, "reload projection before project move")
 	check.NoError(t, ApplyEvent(&proj, moveEv), "apply project move")
+	env.engine.evictCachedProjections(tid)
 	_, err = env.engine.sink.Commit(ctx, CommitInput{
 		Events:      []domain.DomainEvent{moveEv},
 		Projections: []domain.ThreadProjection{proj},
@@ -2262,6 +2270,7 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
 	check.NoError(t, err, "reload projection before queued cancel")
 	check.NoError(t, ApplyEvent(&proj, cancelQueuedEv), "apply queued cancel")
+	env.engine.evictCachedProjections(tid)
 	_, err = env.engine.sink.Commit(ctx, CommitInput{
 		Events:      []domain.DomainEvent{cancelQueuedEv},
 		Projections: []domain.ThreadProjection{proj},
@@ -2280,6 +2289,7 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
 	check.NoError(t, err, "reload projection before rollback")
 	check.NoError(t, ApplyEvent(&proj, rollbackEv), "apply rollback")
+	env.engine.evictCachedProjections(tid)
 	_, err = env.engine.sink.Commit(ctx, CommitInput{
 		Events:      []domain.DomainEvent{rollbackEv},
 		Projections: []domain.ThreadProjection{proj},
@@ -2339,6 +2349,7 @@ func BenchmarkIngestStreamingDeltasSearchSync(b *testing.B) {
 				if err := st.Projections().Upsert(ctx, baseProj, 1); err != nil {
 					b.Fatal(err)
 				}
+				engine.evictCachedProjections(tid)
 				msgID := domain.NewMessageID()
 				b.StartTimer()
 
