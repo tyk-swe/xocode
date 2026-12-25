@@ -374,6 +374,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.setProvider(sc.Args)
 	case keymap.ConnectOpen:
 		return m.openConnect()
+	case keymap.ToolsOpen:
+		return m.openTools()
 	case keymap.DoctorOpen:
 		return m.openDoctor()
 	case keymap.ModelsRefresh:

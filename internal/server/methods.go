@@ -312,4 +312,14 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ExportTraces, func(ctx context.Context, in rpc.ExportTracesInput) (app.TraceExportResult, error) {
 		return a.ExportTracesOTLP(ctx, in.Query, in.Endpoint)
 	})
+	handle(mux, rpc.ListMCPServers, a.ListMCPServers)
+	handle(mux, rpc.UpsertMCPServer, a.UpsertMCPServer)
+	handle(mux, rpc.ToggleMCPServer, a.ToggleMCPServer)
+	handle(mux, rpc.RemoveMCPServer, a.RemoveMCPServer)
+	handle(mux, rpc.MCPOAuthLogin, a.MCPOAuthLogin)
+	handle(mux, rpc.MCPOAuthLogout, a.MCPOAuthLogout)
+	handle(mux, rpc.DiscoverExternalMCPServers, a.DiscoverExternalMCPServers)
+	handle(mux, rpc.ImportExternalMCPServers, a.ImportExternalMCPServers)
+	handle(mux, rpc.ListSkills, a.ListSkills)
+	handle(mux, rpc.SetSkillDisabled, a.SetSkillDisabled)
 }

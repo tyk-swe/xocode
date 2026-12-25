@@ -135,6 +135,7 @@ type Model struct {
 	providersLoaded  bool
 	connect          connectState
 	doctor           doctorState
+	tools            toolsDialogState
 	activeThreadID   domain.ThreadID
 	openThreadPicker bool
 	activeProj       *domain.ThreadProjection
@@ -424,6 +425,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case doctorLoadedMsg:
 		return m.applyDoctorLoaded(msg)
+
+	case toolsLoadedMsg:
+		return m.applyToolsLoaded(msg)
+
+	case toolsMutatedMsg:
+		return m.applyToolsMutated(msg)
 
 	case favoritesLoadedMsg:
 		if msg.err != nil {

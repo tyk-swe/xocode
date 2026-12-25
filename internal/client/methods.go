@@ -469,3 +469,43 @@ func (c *Client) TraceSummary(ctx context.Context, in app.TraceSummaryInput) (ap
 func (c *Client) ExportTraces(ctx context.Context, in rpc.ExportTracesInput) (app.TraceExportResult, error) {
 	return rpc.ExportTraces.Invoke(ctx, c, in)
 }
+
+func (c *Client) ListMCPServers(ctx context.Context, projectID domain.ProjectID) ([]domain.MCPServerSummary, error) {
+	return rpc.ListMCPServers.Invoke(ctx, c, projectID)
+}
+
+func (c *Client) UpsertMCPServer(ctx context.Context, in domain.MCPServerUpsertInput) (domain.MCPServerSummary, error) {
+	return rpc.UpsertMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) ToggleMCPServer(ctx context.Context, in domain.MCPServerToggleInput) (domain.MCPServerSummary, error) {
+	return rpc.ToggleMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInput) (bool, error) {
+	return rpc.RemoveMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) MCPOAuthLogin(ctx context.Context, in domain.MCPOAuthLoginInput) (domain.MCPOAuthLoginResult, error) {
+	return rpc.MCPOAuthLogin.Invoke(ctx, c, in)
+}
+
+func (c *Client) MCPOAuthLogout(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPServerSummary, error) {
+	return rpc.MCPOAuthLogout.Invoke(ctx, c, in)
+}
+
+func (c *Client) DiscoverExternalMCPServers(ctx context.Context, projectID domain.ProjectID) ([]domain.DiscoveredMCPServer, error) {
+	return rpc.DiscoverExternalMCPServers.Invoke(ctx, c, projectID)
+}
+
+func (c *Client) ImportExternalMCPServers(ctx context.Context, in domain.ImportExternalMCPInput) (domain.ImportExternalMCPResult, error) {
+	return rpc.ImportExternalMCPServers.Invoke(ctx, c, in)
+}
+
+func (c *Client) ListSkills(ctx context.Context, projectID domain.ProjectID) ([]domain.SkillStatus, error) {
+	return rpc.ListSkills.Invoke(ctx, c, projectID)
+}
+
+func (c *Client) SetSkillDisabled(ctx context.Context, in domain.SetSkillDisabledInput) (domain.SkillStatus, error) {
+	return rpc.SetSkillDisabled.Invoke(ctx, c, in)
+}

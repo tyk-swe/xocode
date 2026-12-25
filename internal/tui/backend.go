@@ -176,6 +176,17 @@ type WorkspaceOperations interface {
 	ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error)
 	UsageLimits(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error)
 	UsageReport(ctx context.Context, query usage.Query) (usage.Report, error)
+
+	ListMCPServers(ctx context.Context, projectID domain.ProjectID) ([]domain.MCPServerSummary, error)
+	UpsertMCPServer(ctx context.Context, in domain.MCPServerUpsertInput) (domain.MCPServerSummary, error)
+	ToggleMCPServer(ctx context.Context, in domain.MCPServerToggleInput) (domain.MCPServerSummary, error)
+	RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInput) (bool, error)
+	MCPOAuthLogin(ctx context.Context, in domain.MCPOAuthLoginInput) (domain.MCPOAuthLoginResult, error)
+	MCPOAuthLogout(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPServerSummary, error)
+	DiscoverExternalMCPServers(ctx context.Context, projectID domain.ProjectID) ([]domain.DiscoveredMCPServer, error)
+	ImportExternalMCPServers(ctx context.Context, in domain.ImportExternalMCPInput) (domain.ImportExternalMCPResult, error)
+	ListSkills(ctx context.Context, projectID domain.ProjectID) ([]domain.SkillStatus, error)
+	SetSkillDisabled(ctx context.Context, in domain.SetSkillDisabledInput) (domain.SkillStatus, error)
 }
 
 type ACPRegistryAgent struct {

@@ -75,6 +75,8 @@ type toolkitBuilder struct {
 	contracts map[string]toolContract
 	uploads   *uploadStore
 	hooks     *hookStore
+	oauth     *OAuthBroker
+	gateway   *Gateway
 	tools     []registeredTool
 }
 
@@ -268,7 +270,7 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, oauth *OAuthBroker, gateway *Gateway, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
 	serverOpts := &mcp.ServerOptions{
 		Instructions: instructions,
 	}
@@ -289,6 +291,8 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		contracts: contracts,
 		uploads:   uploads,
 		hooks:     hooks,
+		oauth:     oauth,
+		gateway:   gateway,
 	}
 	b.buildAll()
 

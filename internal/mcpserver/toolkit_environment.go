@@ -19,9 +19,11 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 	addTool(b, "xo_environment_preferences_update", b.handleEnvironmentPreferencesUpdate, true, writeAnnotations(true),
 		"Update environment-wide preferences. Caller outside plan mode only, and changing customInstructions, which every agent gets, needs a full-access caller. Omitted fields are unchanged; customInstructions: '' clears it.")
 	addTool(b, "xo_mcp_servers_read", b.handleMCPServersRead, true, readOnlyAnnotations(),
-		"Read saved environment or projectId overrides. granted lists the user servers offered when this session started. A provider can decline a transport. New settings apply on the next grant.")
+		"Read saved environment or projectId overrides, OAuth connection state, and disabledSkills. granted lists the user servers offered when this session started. New settings apply on the next grant.")
 	addHostTool(b, "xo_mcp_server_update", b.handleMCPServerUpdate, true, writeAnnotations(true),
-		"Use a command with args and env, or an HTTP URL with headers. Pass server=null to remove. A project can override only enabled. Use {stored:true} to keep a private field on the same endpoint.")
+		"Use a command with args and env, or an HTTP URL with headers. Pass server=null to remove. Supports startEager to launch stdio servers at session start. Use {stored:true} to keep a private field on the same endpoint.")
+	addHostTool(b, "xo_disabled_skills_update", b.handleDisabledSkillsUpdate, true, writeAnnotations(true),
+		"Enable or disable skills globally or for a specific projectId. Changes apply on the next session grant.")
 }
 
 func (b *toolkitBuilder) handleEnvironmentRead(_ context.Context, _ emptyInput) (any, error) {
@@ -92,11 +94,14 @@ type mcpServersReadInput struct {
 	ProjectID string `json:"projectId,omitempty"`
 }
 
-func redactMCPServers(servers map[string]domain.MCPServerConfig) map[string]any {
+func (b *toolkitBuilder) redactMCPServers(servers map[string]domain.MCPServerConfig, projectID domain.ProjectID) map[string]any {
 	out := make(map[string]any, len(servers))
 	for name, srv := range servers {
 		tr := srv.Transport
-		entry := map[string]any{"enabled": srv.Enabled}
+		entry := map[string]any{
+			"enabled":    srv.Enabled,
+			"startEager": srv.StartEager,
+		}
 		key, vars := "headers", tr.Headers
 		if tr.Type == "stdio" {
 			entry["command"], entry["args"] = tr.Command, tr.Args
@@ -115,6 +120,21 @@ func redactMCPServers(servers map[string]domain.MCPServerConfig) map[string]any 
 			}
 			entry[key] = values
 		}
+		if tr.OAuth != nil || b.oauth != nil {
+			scopeKey := "global:" + name
+			if projectID != "" && tr.Type != "" {
+				scopeKey = "project:" + string(projectID) + ":" + name
+			}
+			var oauthStatus domain.MCPOAuthStatus
+			if b.oauth != nil {
+				oauthStatus = b.oauth.Status(scopeKey, tr.OAuth)
+			} else if tr.OAuth != nil {
+				oauthStatus = domain.MCPOAuthStatus{Configured: true, State: domain.MCPOAuthStateRequired, ClientID: tr.OAuth.ClientID}
+			}
+			if oauthStatus.Configured {
+				entry["oauth"] = oauthStatus
+			}
+		}
 		out[name] = entry
 	}
 	return out
@@ -131,7 +151,8 @@ func (b *toolkitBuilder) handleMCPServersRead(ctx context.Context, input mcpServ
 	if b.backend.Config == nil {
 		return nil, fail(ErrCodeOrchestrationError, "config is unavailable")
 	}
-	return b.serverSettings(b.backend.Config().MCPServers), nil
+	cfg := b.backend.Config()
+	return b.serverSettings(cfg.MCPServers, "", cfg.DisabledSkills), nil
 }
 
 type mcpVariable struct {
@@ -150,12 +171,13 @@ func (v *mcpVariable) UnmarshalJSON(raw []byte) error {
 }
 
 type mcpServerWriteSpec struct {
-	Enabled *bool                  `json:"enabled,omitempty"`
-	Command string                 `json:"command,omitempty"`
-	Args    []string               `json:"args,omitempty"`
-	Env     map[string]mcpVariable `json:"env,omitempty"`
-	URL     string                 `json:"url,omitempty"`
-	Headers map[string]mcpVariable `json:"headers,omitempty"`
+	Enabled    *bool                  `json:"enabled,omitempty"`
+	StartEager *bool                  `json:"startEager,omitempty"`
+	Command    string                 `json:"command,omitempty"`
+	Args       []string               `json:"args,omitempty"`
+	Env        map[string]mcpVariable `json:"env,omitempty"`
+	URL        string                 `json:"url,omitempty"`
+	Headers    map[string]mcpVariable `json:"headers,omitempty"`
 }
 
 type mcpServerUpdateInput struct {
@@ -206,9 +228,15 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 					validationErr = err
 					return err
 				}
+				startEager := previous.StartEager
+				if input.Server.StartEager != nil {
+					v := *input.Server.StartEager
+					startEager = &v
+				}
 				overrides[name] = domain.MCPServerProjectOverride{
-					Enabled:   input.Server.Enabled == nil || *input.Server.Enabled,
-					Transport: transport,
+					Enabled:    input.Server.Enabled == nil || *input.Server.Enabled,
+					StartEager: startEager,
+					Transport:  transport,
 				}
 			}
 			p.MCPServerOverrides = overrides
@@ -236,7 +264,15 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 			if transport == nil || transport.Type == "" {
 				return fail(ErrCodeInvalidRequest, "a new environment server needs a command or url")
 			}
-			next[name] = domain.MCPServerConfig{Enabled: input.Server.Enabled == nil || *input.Server.Enabled, Transport: *transport}
+			startEager := previous.StartEager
+			if input.Server.StartEager != nil {
+				startEager = *input.Server.StartEager
+			}
+			next[name] = domain.MCPServerConfig{
+				Enabled:    input.Server.Enabled == nil || *input.Server.Enabled,
+				StartEager: startEager,
+				Transport:  *transport,
+			}
 		}
 		cfg.MCPServers = next
 		return nil
@@ -244,11 +280,85 @@ func (b *toolkitBuilder) handleMCPServerUpdate(ctx context.Context, input mcpSer
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	return b.serverSettings(cfg.MCPServers), nil
+	if b.gateway != nil {
+		b.gateway.Invalidate("global:" + name)
+	}
+	return b.serverSettings(cfg.MCPServers, "", cfg.DisabledSkills), nil
 }
 
-func (b *toolkitBuilder) serverSettings(servers map[string]domain.MCPServerConfig) map[string]any {
-	out := map[string]any{"servers": redactMCPServers(servers), "granted": b.scope.GrantedServers}
+type disabledSkillsUpdateInput struct {
+	ProjectID string   `json:"projectId,omitempty"`
+	Enable    []string `json:"enable,omitempty"`
+	Disable   []string `json:"disable,omitempty"`
+}
+
+func (b *toolkitBuilder) handleDisabledSkillsUpdate(ctx context.Context, input disabledSkillsUpdateInput) (any, error) {
+	if len(input.Enable) == 0 && len(input.Disable) == 0 {
+		return nil, fail(ErrCodeInvalidRequest, "provide at least one skill name in enable or disable")
+	}
+	if input.ProjectID != "" {
+		initial, err := b.project(ctx, input.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := b.backend.Engine.Projects.MutateProject(ctx, initial.ID, func(p *domain.Project) error {
+			overrides := make(map[string]bool, len(p.DisabledSkillsOverride)+len(input.Enable)+len(input.Disable))
+			maps.Copy(overrides, p.DisabledSkillsOverride)
+			for _, raw := range input.Disable {
+				if name := strings.TrimSpace(raw); name != "" {
+					overrides[name] = true
+				}
+			}
+			for _, raw := range input.Enable {
+				if name := strings.TrimSpace(raw); name != "" {
+					overrides[name] = false
+				}
+			}
+			p.DisabledSkillsOverride = overrides
+			return nil
+		})
+		if err != nil {
+			return nil, mapOrchestratorError(err)
+		}
+		return map[string]any{"projectId": updated.ID, "disabledSkillsOverride": updated.DisabledSkillsOverride}, nil
+	}
+	cfg, err := b.updateConfig(func(cfg *config.Config) error {
+		set := make(map[string]bool, len(cfg.DisabledSkills)+len(input.Disable))
+		for _, s := range cfg.DisabledSkills {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				set[trimmed] = true
+			}
+		}
+		for _, raw := range input.Disable {
+			if name := strings.TrimSpace(raw); name != "" {
+				set[name] = true
+			}
+		}
+		for _, raw := range input.Enable {
+			if name := strings.TrimSpace(raw); name != "" {
+				delete(set, name)
+			}
+		}
+		next := make([]string, 0, len(set))
+		for name := range set {
+			next = append(next, name)
+		}
+		slices.Sort(next)
+		cfg.DisabledSkills = next
+		return nil
+	})
+	if err != nil {
+		return nil, mapOrchestratorError(err)
+	}
+	return map[string]any{"disabledSkills": cfg.DisabledSkills}, nil
+}
+
+func (b *toolkitBuilder) serverSettings(servers map[string]domain.MCPServerConfig, projectID domain.ProjectID, disabledSkills []string) map[string]any {
+	out := map[string]any{
+		"servers":        b.redactMCPServers(servers, projectID),
+		"granted":        b.scope.GrantedServers,
+		"disabledSkills": disabledSkills,
+	}
 	if len(b.scope.ServerErrors) > 0 {
 		out["resolutionErrors"] = b.scope.ServerErrors
 	}
@@ -262,14 +372,25 @@ func (b *toolkitBuilder) projectServers(p domain.Project) map[string]any {
 		if v.Transport != nil {
 			tr = *v.Transport
 		}
-		converted[k] = domain.MCPServerConfig{Enabled: v.Enabled, Transport: tr}
+		startEager := false
+		if v.StartEager != nil {
+			startEager = *v.StartEager
+		}
+		converted[k] = domain.MCPServerConfig{Enabled: v.Enabled, StartEager: startEager, Transport: tr}
 	}
-	return b.serverSettings(converted)
+	var disabled []string
+	for name, dis := range p.DisabledSkillsOverride {
+		if dis {
+			disabled = append(disabled, name)
+		}
+	}
+	slices.Sort(disabled)
+	return b.serverSettings(converted, p.ID, disabled)
 }
 
 func (s mcpServerWriteSpec) transport(previous *domain.MCPServerTransport) (*domain.MCPServerTransport, error) {
 	command, address := strings.TrimSpace(s.Command), strings.TrimSpace(s.URL)
-	if command == "" && address == "" && s.Enabled != nil && len(s.Args)+len(s.Env)+len(s.Headers) == 0 {
+	if command == "" && address == "" && (s.Enabled != nil || s.StartEager != nil) && len(s.Args)+len(s.Env)+len(s.Headers) == 0 {
 		return previous, nil
 	}
 	if command != "" {

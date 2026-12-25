@@ -96,3 +96,91 @@ func TestMCPCLICommands(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPServersAndSkillsCLICommands(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	projectDir := t.TempDir()
+	adapters := []provider.ProviderAdapter{mock.New()}
+
+	// Add a global stdio MCP server with a secret env var.
+	addOut := mustRunCLI(t, homeDir, adapters, "mcp", "servers", "add", "local_tools",
+		"--command", "npx", "--arg", "-y", "--arg", "@demo/mcp",
+		"--secret-env", "API_TOKEN=secret-123", "--json")
+	var added domain.MCPServerSummary
+	if err := json.Unmarshal([]byte(addOut), &added); err != nil {
+		t.Fatalf("unmarshal add: %v\n%s", err, addOut)
+	}
+	if added.Name != "local_tools" || added.Type != "stdio" || !added.Enabled || added.StartEager {
+		t.Fatalf("unexpected added server: %+v", added)
+	}
+	if strings.Contains(addOut, "secret-123") {
+		t.Fatalf("add output leaked secret: %s", addOut)
+	}
+
+	// Toggle eager-start on and verify via list.
+	toggleOut := mustRunCLI(t, homeDir, adapters, "mcp", "servers", "toggle", "local_tools", "--eager", "--json")
+	var toggled domain.MCPServerSummary
+	if err := json.Unmarshal([]byte(toggleOut), &toggled); err != nil {
+		t.Fatalf("unmarshal toggle: %v\n%s", err, toggleOut)
+	}
+	if !toggled.StartEager || !toggled.Enabled {
+		t.Fatalf("expected eager=true enabled=true, got %+v", toggled)
+	}
+
+	// Add an OAuth HTTP server.
+	addHTTPOut := mustRunCLI(t, homeDir, adapters, "mcp", "servers", "add", "linear",
+		"--url", "https://mcp.linear.app/mcp", "--oauth", "--json")
+	var addedHTTP domain.MCPServerSummary
+	if err := json.Unmarshal([]byte(addHTTPOut), &addedHTTP); err != nil {
+		t.Fatalf("unmarshal add http: %v\n%s", err, addHTTPOut)
+	}
+	if addedHTTP.Type != "http" || !addedHTTP.OAuth.Configured || addedHTTP.OAuth.State != domain.MCPOAuthStateRequired {
+		t.Fatalf("unexpected oauth server: %+v", addedHTTP)
+	}
+
+	// Register a project and override server enabled state for that project.
+	_ = mustRunCLI(t, homeDir, adapters, "project", "add", projectDir, "--json")
+	projToggleOut := mustRunCLI(t, homeDir, adapters, "mcp", "servers", "toggle", "local_tools", "--disable", "--project", projectDir, "--json")
+	var projToggled domain.MCPServerSummary
+	if err := json.Unmarshal([]byte(projToggleOut), &projToggled); err != nil {
+		t.Fatalf("unmarshal project toggle: %v\n%s", err, projToggleOut)
+	}
+	if projToggled.Enabled || projToggled.Scope != "project" {
+		t.Fatalf("expected project override disabled, got %+v", projToggled)
+	}
+
+	// Manage disabledSkills globally and per project.
+	disOut := mustRunCLI(t, homeDir, adapters, "skills", "disable", "noisy-skill", "--json")
+	var disSkill domain.SkillStatus
+	if err := json.Unmarshal([]byte(disOut), &disSkill); err != nil {
+		t.Fatalf("unmarshal skill disable: %v\n%s", err, disOut)
+	}
+	if !disSkill.Disabled {
+		t.Fatalf("expected noisy-skill disabled, got %+v", disSkill)
+	}
+
+	enProjOut := mustRunCLI(t, homeDir, adapters, "skills", "enable", "noisy-skill", "--project", projectDir, "--json")
+	var enProjSkill domain.SkillStatus
+	if err := json.Unmarshal([]byte(enProjOut), &enProjSkill); err != nil {
+		t.Fatalf("unmarshal project skill enable: %v\n%s", err, enProjOut)
+	}
+	if enProjSkill.Disabled || enProjSkill.ProjectOverride == nil || *enProjSkill.ProjectOverride {
+		t.Fatalf("expected project skill override enabled, got %+v", enProjSkill)
+	}
+
+	skillsListOut := mustRunCLI(t, homeDir, adapters, "skills", "list", "--project", projectDir, "--json")
+	var skillsList []domain.SkillStatus
+	if err := json.Unmarshal([]byte(skillsListOut), &skillsList); err != nil {
+		t.Fatalf("unmarshal skills list: %v\n%s", err, skillsListOut)
+	}
+	if len(skillsList) == 0 {
+		t.Fatalf("expected at least one skill in list")
+	}
+
+	// Remove global server.
+	remOut := mustRunCLI(t, homeDir, adapters, "mcp", "servers", "remove", "linear", "--json")
+	if !strings.Contains(remOut, `"removed": true`) {
+		t.Fatalf("unexpected remove output: %s", remOut)
+	}
+}

@@ -115,6 +115,68 @@ func (s *Store) DeleteTemp(ref domain.SecretRef) error {
 	return remove(s.tempDir, ref)
 }
 
+func oauthRecordPath(dir, key string) (string, error) {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return "", fmt.Errorf("oauth record key must not be empty")
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	return filepath.Join(dir, "oauth-"+hex.EncodeToString(sum[:16])+".json"), nil
+}
+
+func (s *Store) PutOAuthRecord(key string, payload []byte) error {
+	path, err := oauthRecordPath(s.secretsDir, key)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		return fmt.Errorf("secrets store: write oauth record: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) GetOAuthRecord(key string) ([]byte, bool, error) {
+	path, err := oauthRecordPath(s.secretsDir, key)
+	if err != nil {
+		return nil, false, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("secrets store: read oauth record: %w", err)
+	}
+	return data, true, nil
+}
+
+func (s *Store) DeleteOAuthRecord(key string) error {
+	path, err := oauthRecordPath(s.secretsDir, key)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("secrets store: delete oauth record: %w", err)
+	}
+	return nil
+}
+
+func IsSensitiveKey(name string) bool {
+	upper := strings.ReplaceAll(strings.ToUpper(strings.TrimSpace(name)), "-", "_")
+	if upper == "" {
+		return false
+	}
+	for _, marker := range []string{
+		"SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "APIKEY",
+		"AUTH", "CREDENTIAL", "PRIVATE_KEY", "ACCESS_KEY", "COOKIE", "BEARER",
+	} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return strings.HasSuffix(upper, "_KEY")
+}
+
 func put(dir, value string) (domain.SecretRef, error) {
 	ref := domain.NewSecretRef()
 	path, err := refPath(dir, ref)
@@ -301,9 +363,20 @@ func ResolveAgentTools(
 		for name, ov := range project.MCPServerOverrides {
 			base, exists := effectiveServers[name]
 			if ov.Transport != nil {
-				effectiveServers[name] = domain.MCPServerConfig{Enabled: ov.Enabled, Transport: *ov.Transport}
+				startEager := base.StartEager
+				if ov.StartEager != nil {
+					startEager = *ov.StartEager
+				}
+				effectiveServers[name] = domain.MCPServerConfig{
+					Enabled:    ov.Enabled,
+					StartEager: startEager,
+					Transport:  *ov.Transport,
+				}
 			} else if exists {
 				base.Enabled = ov.Enabled
+				if ov.StartEager != nil {
+					base.StartEager = *ov.StartEager
+				}
 				effectiveServers[name] = base
 			}
 		}
@@ -339,15 +412,37 @@ func ResolveAgentTools(
 			resolutionErrors = append(resolutionErrors, *headerErr)
 			continue
 		}
+		var oauthClientSecret string
+		if srv.Transport.OAuth != nil && srv.Transport.OAuth.ClientSecret != nil {
+			csVar := *srv.Transport.OAuth.ClientSecret
+			if csVar.Name == "" {
+				csVar.Name = "client_secret"
+			}
+			csMap, csErr := materializeVars(ctx, name, []domain.MCPServerVariable{csVar}, store)
+			if csErr != nil {
+				resolutionErrors = append(resolutionErrors, *csErr)
+				continue
+			}
+			oauthClientSecret = csMap[csVar.Name]
+		}
+		scopeKey := "global:" + name
+		if project != nil {
+			if ov, ok := project.MCPServerOverrides[name]; ok && ov.Transport != nil {
+				scopeKey = "project:" + string(project.ID) + ":" + name
+			}
+		}
 		resolved = append(resolved, domain.ResolvedMCPServer{
-			Name:    name,
-			Type:    srv.Transport.Type,
-			Command: srv.Transport.Command,
-			Args:    slices.Clone(srv.Transport.Args),
-			Env:     env,
-			URL:     srv.Transport.URL,
-			Headers: headers,
-			OAuth:   srv.Transport.OAuth,
+			Name:              name,
+			Type:              srv.Transport.Type,
+			Command:           srv.Transport.Command,
+			Args:              slices.Clone(srv.Transport.Args),
+			Env:               env,
+			URL:               srv.Transport.URL,
+			Headers:           headers,
+			OAuth:             srv.Transport.OAuth,
+			StartEager:        srv.StartEager,
+			ScopeKey:          scopeKey,
+			OAuthClientSecret: oauthClientSecret,
 		})
 	}
 

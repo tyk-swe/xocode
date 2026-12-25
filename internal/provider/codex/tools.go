@@ -36,6 +36,13 @@ func toolConfig(tools *provider.ToolServer) map[string]any {
 		"mcp_servers." + provider.ToolDirectServerName: directServer,
 	}
 	for _, srv := range tools.UserServers {
+		if srv.GatewayURL != "" {
+			cfg["mcp_servers."+srv.Name] = map[string]any{
+				"url":          srv.GatewayURL,
+				"http_headers": map[string]string{"Authorization": tools.Authorization()},
+			}
+			continue
+		}
 		if srv.Type == "stdio" {
 			cfg["mcp_servers."+srv.Name] = map[string]any{
 				"command": srv.Command,

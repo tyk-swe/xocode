@@ -20,6 +20,14 @@ func writeToolConfig(tools provider.ToolServer) (string, error) {
 		},
 	}
 	for _, srv := range tools.UserServers {
+		if srv.GatewayURL != "" {
+			servers[srv.Name] = map[string]any{
+				"type":    "http",
+				"url":     srv.GatewayURL,
+				"headers": map[string]string{"Authorization": tools.Authorization()},
+			}
+			continue
+		}
 		if srv.Type == "stdio" {
 			entry := map[string]any{
 				"type":    "stdio",

@@ -140,6 +140,11 @@ type fakeBackend struct {
 	mutationOrder       []string
 	afterSnapshot       func()
 
+	mcpServers    []domain.MCPServerSummary
+	discoveredMCP []domain.DiscoveredMCPServer
+	skills        []domain.SkillStatus
+	mcpErr        error
+
 	subs []chan Event
 }
 
@@ -1121,6 +1126,166 @@ func (f *fakeBackend) UsageReport(_ context.Context, query usage.Query) (usage.R
 		return r, nil
 	}
 	return usage.Report{Window: query.Window}, nil
+}
+
+func (f *fakeBackend) ListMCPServers(_ context.Context, _ domain.ProjectID) ([]domain.MCPServerSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return nil, f.mcpErr
+	}
+	return slices.Clone(f.mcpServers), nil
+}
+
+func (f *fakeBackend) UpsertMCPServer(_ context.Context, in domain.MCPServerUpsertInput) (domain.MCPServerSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return domain.MCPServerSummary{}, f.mcpErr
+	}
+	srvType := "http"
+	if in.Command != "" {
+		srvType = "stdio"
+	}
+	enabled := in.Enabled == nil || *in.Enabled
+	summary := domain.MCPServerSummary{
+		Name:    in.Name,
+		Scope:   "global",
+		Enabled: enabled,
+		Type:    srvType,
+		Command: in.Command,
+		Args:    in.Args,
+		URL:     in.URL,
+	}
+	if in.OAuthEnabled != nil && *in.OAuthEnabled {
+		summary.OAuth = domain.MCPOAuthStatus{Configured: true, State: domain.MCPOAuthStateRequired}
+	}
+	f.mcpServers = append(f.mcpServers, summary)
+	return summary, nil
+}
+
+func (f *fakeBackend) ToggleMCPServer(_ context.Context, in domain.MCPServerToggleInput) (domain.MCPServerSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return domain.MCPServerSummary{}, f.mcpErr
+	}
+	for i := range f.mcpServers {
+		if f.mcpServers[i].Name == in.Name {
+			if in.Enabled != nil {
+				f.mcpServers[i].Enabled = *in.Enabled
+			} else if in.StartEager == nil {
+				f.mcpServers[i].Enabled = !f.mcpServers[i].Enabled
+			}
+			if in.StartEager != nil {
+				f.mcpServers[i].StartEager = *in.StartEager
+			}
+			return f.mcpServers[i], nil
+		}
+	}
+	return domain.MCPServerSummary{}, fmt.Errorf("MCP server %q not found", in.Name)
+}
+
+func (f *fakeBackend) RemoveMCPServer(_ context.Context, in domain.MCPServerRemoveInput) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return false, f.mcpErr
+	}
+	for i := range f.mcpServers {
+		if f.mcpServers[i].Name == in.Name {
+			f.mcpServers = append(f.mcpServers[:i], f.mcpServers[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeBackend) MCPOAuthLogin(_ context.Context, in domain.MCPOAuthLoginInput) (domain.MCPOAuthLoginResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return domain.MCPOAuthLoginResult{}, f.mcpErr
+	}
+	return domain.MCPOAuthLoginResult{
+		Name:    in.Name,
+		AuthURL: "https://auth.example.test/authorize",
+		Status:  domain.MCPOAuthStatus{Configured: true, State: domain.MCPOAuthStateConnected},
+	}, nil
+}
+
+func (f *fakeBackend) MCPOAuthLogout(_ context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPServerSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return domain.MCPServerSummary{}, f.mcpErr
+	}
+	for i := range f.mcpServers {
+		if f.mcpServers[i].Name == in.Name {
+			f.mcpServers[i].OAuth.State = domain.MCPOAuthStateRequired
+			return f.mcpServers[i], nil
+		}
+	}
+	return domain.MCPServerSummary{Name: in.Name}, nil
+}
+
+func (f *fakeBackend) DiscoverExternalMCPServers(_ context.Context, _ domain.ProjectID) ([]domain.DiscoveredMCPServer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return nil, f.mcpErr
+	}
+	return slices.Clone(f.discoveredMCP), nil
+}
+
+func (f *fakeBackend) ImportExternalMCPServers(_ context.Context, in domain.ImportExternalMCPInput) (domain.ImportExternalMCPResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return domain.ImportExternalMCPResult{}, f.mcpErr
+	}
+	var res domain.ImportExternalMCPResult
+	for _, sel := range in.Selections {
+		name := sel.TargetName
+		if name == "" {
+			name = sel.RawName
+		}
+		summary := domain.MCPServerSummary{
+			Name:    name,
+			Scope:   "global",
+			Enabled: true,
+			Type:    "stdio",
+		}
+		f.mcpServers = append(f.mcpServers, summary)
+		res.Imported = append(res.Imported, summary)
+	}
+	return res, nil
+}
+
+func (f *fakeBackend) ListSkills(_ context.Context, _ domain.ProjectID) ([]domain.SkillStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return nil, f.mcpErr
+	}
+	return slices.Clone(f.skills), nil
+}
+
+func (f *fakeBackend) SetSkillDisabled(_ context.Context, in domain.SetSkillDisabledInput) (domain.SkillStatus, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.mcpErr != nil {
+		return domain.SkillStatus{}, f.mcpErr
+	}
+	for i := range f.skills {
+		if f.skills[i].Name == in.Name {
+			f.skills[i].Disabled = in.Disabled
+			return f.skills[i], nil
+		}
+	}
+	st := domain.SkillStatus{Name: in.Name, Disabled: in.Disabled}
+	f.skills = append(f.skills, st)
+	return st, nil
 }
 
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {

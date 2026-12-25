@@ -473,3 +473,43 @@ func (b *TUIBackend) UsageLimits(ctx context.Context, providerInstanceID domain.
 func (b *TUIBackend) UsageReport(ctx context.Context, query usage.Query) (usage.Report, error) {
 	return b.app.UsageReport(ctx, query)
 }
+
+func (b *TUIBackend) ListMCPServers(ctx context.Context, projectID domain.ProjectID) ([]domain.MCPServerSummary, error) {
+	return b.app.ListMCPServers(ctx, projectID)
+}
+
+func (b *TUIBackend) UpsertMCPServer(ctx context.Context, in domain.MCPServerUpsertInput) (domain.MCPServerSummary, error) {
+	return b.app.UpsertMCPServer(ctx, in)
+}
+
+func (b *TUIBackend) ToggleMCPServer(ctx context.Context, in domain.MCPServerToggleInput) (domain.MCPServerSummary, error) {
+	return b.app.ToggleMCPServer(ctx, in)
+}
+
+func (b *TUIBackend) RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInput) (bool, error) {
+	return b.app.RemoveMCPServer(ctx, in)
+}
+
+func (b *TUIBackend) MCPOAuthLogin(ctx context.Context, in domain.MCPOAuthLoginInput) (domain.MCPOAuthLoginResult, error) {
+	return b.app.MCPOAuthLogin(ctx, in)
+}
+
+func (b *TUIBackend) MCPOAuthLogout(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPServerSummary, error) {
+	return b.app.MCPOAuthLogout(ctx, in)
+}
+
+func (b *TUIBackend) DiscoverExternalMCPServers(ctx context.Context, projectID domain.ProjectID) ([]domain.DiscoveredMCPServer, error) {
+	return b.app.DiscoverExternalMCPServers(ctx, projectID)
+}
+
+func (b *TUIBackend) ImportExternalMCPServers(ctx context.Context, in domain.ImportExternalMCPInput) (domain.ImportExternalMCPResult, error) {
+	return b.app.ImportExternalMCPServers(ctx, in)
+}
+
+func (b *TUIBackend) ListSkills(ctx context.Context, projectID domain.ProjectID) ([]domain.SkillStatus, error) {
+	return b.app.ListSkills(ctx, projectID)
+}
+
+func (b *TUIBackend) SetSkillDisabled(ctx context.Context, in domain.SetSkillDisabledInput) (domain.SkillStatus, error) {
+	return b.app.SetSkillDisabled(ctx, in)
+}

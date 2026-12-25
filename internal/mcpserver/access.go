@@ -27,6 +27,7 @@ type InvocationScope struct {
 	IssueTracker       bool
 	ExposureMode       string
 	GrantedServers     []string
+	ResolvedServers    map[string]domain.ResolvedMCPServer
 	ServerErrors       map[string]string
 	ExternalScope      domain.ExternalMCPScope
 	ExternalTokenID    domain.ExternalMCPTokenID

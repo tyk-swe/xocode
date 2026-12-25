@@ -49,6 +49,7 @@ const (
 	ModelsRefresh         ID = "models.refresh"
 	ProvidersOpen         ID = "providers.open"
 	ConnectOpen           ID = "connect.open"
+	ToolsOpen             ID = "tools.open"
 	DoctorOpen            ID = "doctor.open"
 	EffortOpen            ID = "effort.open"
 	EffortCycle           ID = "effort.cycle"
@@ -197,6 +198,7 @@ var commands = []Command{
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
 	{ID: ProvidersOpen, Category: CategoryModel, Title: "Switch provider", Slash: "provider", Args: "[instance] [model]", Hidden: true},
 	{ID: ConnectOpen, Category: CategoryModel, Title: "Connect provider", Slash: "connect", Aliases: []string{"login", "auth"}},
+	{ID: ToolsOpen, Category: CategoryView, Title: "Manage MCP servers and skills", Slash: "tools", Aliases: []string{"mcp", "skills"}},
 	{ID: EffortCycle, Category: CategoryModel, Title: "Cycle reasoning effort", Keys: []string{"ctrl+t"}},
 	{ID: EffortOpen, Category: CategoryModel, Title: "Change reasoning effort", Slash: "effort", Args: "[level]"},
 	{ID: SpeedSet, Category: CategoryModel, Title: "Change speed", Slash: "speed", Aliases: []string{"fast"}, Args: "[on|off]"},

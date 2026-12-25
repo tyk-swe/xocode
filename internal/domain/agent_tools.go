@@ -57,13 +57,15 @@ type MCPServerTransport struct {
 }
 
 type MCPServerConfig struct {
-	Enabled   bool               `toml:"enabled" json:"enabled"`
-	Transport MCPServerTransport `toml:"transport" json:"transport"`
+	Enabled    bool               `toml:"enabled" json:"enabled"`
+	StartEager bool               `toml:"start_eager,omitempty" json:"startEager,omitempty"`
+	Transport  MCPServerTransport `toml:"transport" json:"transport"`
 }
 
 type MCPServerProjectOverride struct {
-	Enabled   bool                `toml:"enabled" json:"enabled"`
-	Transport *MCPServerTransport `toml:"transport,omitempty" json:"transport,omitempty"`
+	Enabled    bool                `toml:"enabled" json:"enabled"`
+	StartEager *bool               `toml:"start_eager,omitempty" json:"startEager,omitempty"`
+	Transport  *MCPServerTransport `toml:"transport,omitempty" json:"transport,omitempty"`
 }
 
 type ThreadToolOverrides struct {
@@ -72,14 +74,157 @@ type ThreadToolOverrides struct {
 }
 
 type ResolvedMCPServer struct {
-	Name    string            `json:"name"`
-	Type    string            `json:"type"` // "stdio" | "http"
-	Command string            `json:"command,omitempty"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	URL     string            `json:"url,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	OAuth   *MCPOAuthConfig   `json:"oauth,omitempty"`
+	Name              string            `json:"name"`
+	Type              string            `json:"type"` // "stdio" | "http"
+	Command           string            `json:"command,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	OAuth             *MCPOAuthConfig   `json:"oauth,omitempty"`
+	StartEager        bool              `json:"startEager,omitempty"`
+	GatewayURL        string            `json:"gatewayUrl,omitempty"`
+	ScopeKey          string            `json:"-"`
+	OAuthClientSecret string            `json:"-"`
+}
+
+type MCPOAuthState string
+
+const (
+	MCPOAuthStateNone      MCPOAuthState = "none"
+	MCPOAuthStateRequired  MCPOAuthState = "required"
+	MCPOAuthStateConnected MCPOAuthState = "connected"
+	MCPOAuthStateExpired   MCPOAuthState = "expired"
+	MCPOAuthStateError     MCPOAuthState = "error"
+)
+
+type MCPOAuthStatus struct {
+	Configured      bool          `json:"configured"`
+	State           MCPOAuthState `json:"state"`
+	ClientID        string        `json:"clientId,omitempty"`
+	ExpiresAt       *time.Time    `json:"expiresAt,omitempty"`
+	HasRefreshToken bool          `json:"hasRefreshToken,omitempty"`
+	Error           string        `json:"error,omitempty"`
+}
+
+type MCPGatewayServerStatus struct {
+	Running     bool       `json:"running"`
+	CachedTools int        `json:"cachedTools,omitempty"`
+	CachedAt    *time.Time `json:"cachedAt,omitempty"`
+	LastUsedAt  *time.Time `json:"lastUsedAt,omitempty"`
+	LastError   string     `json:"lastError,omitempty"`
+}
+
+type MCPServerSummary struct {
+	Name       string                 `json:"name"`
+	Scope      string                 `json:"scope"` // "global" | "project"
+	Enabled    bool                   `json:"enabled"`
+	StartEager bool                   `json:"startEager,omitempty"`
+	Type       string                 `json:"type"`
+	Command    string                 `json:"command,omitempty"`
+	Args       []string               `json:"args,omitempty"`
+	EnvKeys    []string               `json:"envKeys,omitempty"`
+	URL        string                 `json:"url,omitempty"`
+	HeaderKeys []string               `json:"headerKeys,omitempty"`
+	OAuth      MCPOAuthStatus         `json:"oauth"`
+	Gateway    MCPGatewayServerStatus `json:"gateway"`
+}
+
+type DiscoveredMCPServer struct {
+	Source         string             `json:"source"` // "claude" | "codex"
+	SourcePath     string             `json:"sourcePath"`
+	RawName        string             `json:"rawName"`
+	Name           string             `json:"name"`
+	NameValid      bool               `json:"nameValid"`
+	NameError      string             `json:"nameError,omitempty"`
+	AlreadyExists  bool               `json:"alreadyExists"`
+	Transport      MCPServerTransport `json:"transport"`
+	RedactedFields []string           `json:"redactedFields,omitempty"`
+	SecretValues   map[string]string  `json:"-"`
+}
+
+type SkillStatus struct {
+	Name            string `json:"name"`
+	Path            string `json:"path,omitempty"`
+	Disabled        bool   `json:"disabled"`
+	GlobalDisabled  bool   `json:"globalDisabled,omitempty"`
+	ProjectOverride *bool  `json:"projectOverride,omitempty"`
+}
+
+type MCPServerUpsertInput struct {
+	ProjectID         ProjectID         `json:"projectId,omitempty"`
+	Name              string            `json:"name"`
+	Edit              bool              `json:"edit,omitempty"`
+	Enabled           *bool             `json:"enabled,omitempty"`
+	StartEager        *bool             `json:"startEager,omitempty"`
+	Type              string            `json:"type,omitempty"`
+	Command           string            `json:"command,omitempty"`
+	Args              []string          `json:"args,omitempty"`
+	ArgsSet           bool              `json:"argsSet,omitempty"`
+	Env               map[string]string `json:"env,omitempty"`
+	SecretEnv         map[string]string `json:"secretEnv,omitempty"`
+	URL               string            `json:"url,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty"`
+	SecretHeaders     map[string]string `json:"secretHeaders,omitempty"`
+	OAuthEnabled      *bool             `json:"oauthEnabled,omitempty"`
+	OAuthClientID     *string           `json:"oauthClientId,omitempty"`
+	OAuthClientSecret *string           `json:"oauthClientSecret,omitempty"`
+}
+
+type MCPServerToggleInput struct {
+	ProjectID  ProjectID `json:"projectId,omitempty"`
+	Name       string    `json:"name"`
+	Enabled    *bool     `json:"enabled,omitempty"`
+	StartEager *bool     `json:"startEager,omitempty"`
+}
+
+type MCPServerRemoveInput struct {
+	ProjectID ProjectID `json:"projectId,omitempty"`
+	Name      string    `json:"name"`
+}
+
+type MCPOAuthLoginInput struct {
+	ProjectID ProjectID `json:"projectId,omitempty"`
+	Name      string    `json:"name"`
+	NoBrowser bool      `json:"noBrowser,omitempty"`
+	Wait      bool      `json:"wait,omitempty"`
+}
+
+type MCPOAuthLoginResult struct {
+	Name      string         `json:"name"`
+	AuthURL   string         `json:"authUrl,omitempty"`
+	Completed bool           `json:"completed"`
+	Status    MCPOAuthStatus `json:"status"`
+}
+
+type MCPOAuthLogoutInput struct {
+	ProjectID ProjectID `json:"projectId,omitempty"`
+	Name      string    `json:"name"`
+}
+
+type MCPImportSelection struct {
+	Source     string `json:"source"`
+	SourcePath string `json:"sourcePath,omitempty"`
+	RawName    string `json:"rawName"`
+	TargetName string `json:"targetName,omitempty"`
+}
+
+type ImportExternalMCPInput struct {
+	ProjectID  ProjectID            `json:"projectId,omitempty"`
+	Selections []MCPImportSelection `json:"selections,omitempty"`
+	Source     string               `json:"source,omitempty"`
+	All        bool                 `json:"all,omitempty"`
+}
+
+type ImportExternalMCPResult struct {
+	Imported []MCPServerSummary `json:"imported"`
+	Skipped  []string           `json:"skipped,omitempty"`
+}
+
+type SetSkillDisabledInput struct {
+	ProjectID ProjectID `json:"projectId,omitempty"`
+	Name      string    `json:"name"`
+	Disabled  bool      `json:"disabled"`
 }
 
 type ProjectScript struct {

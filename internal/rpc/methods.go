@@ -346,3 +346,14 @@ type ExportTracesInput struct {
 }
 
 const ExportTraces Method[ExportTracesInput, app.TraceExportResult] = "ExportTraces"
+
+const ListMCPServers Method[domain.ProjectID, []domain.MCPServerSummary] = "ListMCPServers"
+const UpsertMCPServer Method[domain.MCPServerUpsertInput, domain.MCPServerSummary] = "UpsertMCPServer"
+const ToggleMCPServer Method[domain.MCPServerToggleInput, domain.MCPServerSummary] = "ToggleMCPServer"
+const RemoveMCPServer Method[domain.MCPServerRemoveInput, bool] = "RemoveMCPServer"
+const MCPOAuthLogin Method[domain.MCPOAuthLoginInput, domain.MCPOAuthLoginResult] = "MCPOAuthLogin"
+const MCPOAuthLogout Method[domain.MCPOAuthLogoutInput, domain.MCPServerSummary] = "MCPOAuthLogout"
+const DiscoverExternalMCPServers Method[domain.ProjectID, []domain.DiscoveredMCPServer] = "DiscoverExternalMCPServers"
+const ImportExternalMCPServers Method[domain.ImportExternalMCPInput, domain.ImportExternalMCPResult] = "ImportExternalMCPServers"
+const ListSkills Method[domain.ProjectID, []domain.SkillStatus] = "ListSkills"
+const SetSkillDisabled Method[domain.SetSkillDisabledInput, domain.SkillStatus] = "SetSkillDisabled"

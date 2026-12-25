@@ -50,6 +50,7 @@ type Config struct {
 	EventLeaseDuration time.Duration
 	WebhookHTTPClient  *http.Client
 	HookClock          func() time.Time
+	Gateway            GatewayConfig
 }
 
 type callerKey struct{}
@@ -278,12 +279,15 @@ type Server struct {
 	hooks    *hookStore
 
 	mu          sync.Mutex
+	baseURL     string
 	url         string
 	externalURL string
 	configDir   string
 	http        *http.Server
 	external    *http.Server
 	events      *eventHub
+	oauth       *OAuthBroker
+	gateway     *Gateway
 	backend     Backend
 	callers     map[[sha256.Size]byte]InvocationScope
 	stopSweep   chan struct{}
@@ -325,6 +329,9 @@ func (s *Server) Serve(backend Backend) error {
 	}
 	s.hooks.configure(baseURL, wfStore)
 
+	oauthBroker := NewOAuthBroker(backend.Secrets, s.cfg.Gateway.HTTPClient, s.cfg.Gateway.Clock)
+	gateway := NewGateway(oauthBroker, s.cfg.Gateway)
+
 	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
 		scope, ok := r.Context().Value(callerKey{}).(InvocationScope)
 		if !ok {
@@ -333,12 +340,13 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, contracts, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, oauthBroker, gateway, contracts, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	sameOrigin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
 	mux.Handle(endpointPath, sameOrigin.Handler(s.authenticated(tools)))
+	mux.Handle(gatewayPathPrefix, sameOrigin.Handler(s.authenticated(gateway.HTTPHandler())))
 	mux.Handle(uploadPathPrefix, sameOrigin.Handler(http.HandlerFunc(s.handleUpload)))
 	mux.Handle("POST "+hookPathPrefix+"{token}", sameOrigin.Handler(hookEndpoint{backend: backend, hooks: s.hooks}))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
@@ -373,6 +381,9 @@ func (s *Server) Serve(backend Backend) error {
 	s.http = server
 	s.external = externalServer
 	s.events = hub
+	s.oauth = oauthBroker
+	s.gateway = gateway
+	s.baseURL = baseURL
 	s.url = baseURL + endpointPath
 	s.externalURL = externalURL
 	s.configDir = configDir
@@ -421,6 +432,18 @@ func (s *Server) ExternalURL() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.externalURL
+}
+
+func (s *Server) Gateway() *Gateway {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gateway
+}
+
+func (s *Server) OAuth() *OAuthBroker {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.oauth
 }
 
 func (s *Server) RevokeExternalToken(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
@@ -544,9 +567,11 @@ func prepareToolConfigDir(dir string) (string, error) {
 
 func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, bool) {
 	s.mu.Lock()
+	baseURL := s.baseURL
 	url := s.url
 	configDir := s.configDir
 	backend := s.backend
+	gateway := s.gateway
 	s.mu.Unlock()
 	if url == "" {
 		return provider.ToolServer{}, false
@@ -606,8 +631,27 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 	projectBundle := resolvedInstructions.ToProviderBundle()
 
 	granted := make([]string, len(resolved.Servers))
+	resolvedMap := make(map[string]domain.ResolvedMCPServer, len(resolved.Servers))
+	providerServers := make([]domain.ResolvedMCPServer, len(resolved.Servers))
 	for i, server := range resolved.Servers {
 		granted[i] = server.Name
+		resolvedMap[server.Name] = server
+		providerServers[i] = domain.ResolvedMCPServer{
+			Name:       server.Name,
+			Type:       server.Type,
+			StartEager: server.StartEager,
+			GatewayURL: baseURL + gatewayPathPrefix + server.Name,
+		}
+		if gateway != nil && server.StartEager && server.Type == "stdio" {
+			eagerCtx, cancel := context.WithTimeout(context.Background(), defaultUpstreamDialTimout)
+			if err := gateway.EnsureStarted(eagerCtx, server); err != nil {
+				if serverErrors == nil {
+					serverErrors = map[string]string{}
+				}
+				serverErrors[server.Name] = err.Error()
+			}
+			cancel()
+		}
 	}
 	token := rand.Text()
 	outputs := provider.NewToolOutputCache()
@@ -617,6 +661,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		outputs:            outputs,
 		SessionID:          req.SessionID,
 		GrantedServers:     granted,
+		ResolvedServers:    resolvedMap,
 		ServerErrors:       serverErrors,
 		ThreadID:           req.ThreadID,
 		ProjectID:          req.ProjectID,
@@ -636,7 +681,7 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 		Token:               token,
 		Bridge:              s.cfg.Bridge,
 		ConfigDir:           configDir,
-		UserServers:         resolved.Servers,
+		UserServers:         providerServers,
 		DisabledSkills:      resolved.DisabledSkills,
 		ToolsFingerprint:    resolved.Fingerprint,
 		ForgeAvailable:      forgeAvailable,
@@ -703,13 +748,21 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	server := s.http
 	external := s.external
 	hub := s.events
+	gateway := s.gateway
+	oauthBroker := s.oauth
 	configDir := s.configDir
 	stopSweep := s.stopSweep
-	s.http, s.external, s.events, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, "", "", "", nil
+	s.http, s.external, s.events, s.gateway, s.oauth, s.baseURL, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, nil, nil, "", "", "", "", nil
 	clear(s.callers)
 	s.mu.Unlock()
 	if stopSweep != nil {
 		close(stopSweep)
+	}
+	if gateway != nil {
+		gateway.Close()
+	}
+	if oauthBroker != nil {
+		oauthBroker.Close()
 	}
 	if hub != nil {
 		hub.close()
@@ -741,13 +794,21 @@ func (s *Server) Close() error {
 	server := s.http
 	external := s.external
 	hub := s.events
+	gateway := s.gateway
+	oauthBroker := s.oauth
 	configDir := s.configDir
 	stopSweep := s.stopSweep
-	s.http, s.external, s.events, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, "", "", "", nil
+	s.http, s.external, s.events, s.gateway, s.oauth, s.baseURL, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, nil, nil, "", "", "", "", nil
 	clear(s.callers)
 	s.mu.Unlock()
 	if stopSweep != nil {
 		close(stopSweep)
+	}
+	if gateway != nil {
+		gateway.Close()
+	}
+	if oauthBroker != nil {
+		oauthBroker.Close()
 	}
 	if hub != nil {
 		hub.close()
