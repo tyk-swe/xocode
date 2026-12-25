@@ -345,8 +345,13 @@ func discoverClaudeModelsLive(ctx context.Context, cfg Config) ([]provider.Model
 		"--mcp-config", `{"mcpServers":{}}`,
 	)
 
+	resolvedEnv, err := provider.ResolveEnvSlice(ctx, cfg.Env, cfg.RevealSecret)
+	if err != nil {
+		return nil, "", err
+	}
+
 	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Env = isolatedDiscoveryEnv(cfg.Env)
+	cmd.Env = isolatedDiscoveryEnv(resolvedEnv)
 	provider.IsolateProcessGroup(cmd)
 
 	stdin, err := cmd.StdinPipe()

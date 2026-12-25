@@ -315,11 +315,16 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		args = []string{"app-server", "--stdio"}
 	}
 
+	resolvedEnv, err := provider.ResolveEnvSlice(discoverCtx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return a.fallbackCatalog(), nil
+	}
+
 	client, err := StartClient(discoverCtx, LaunchOptions{
 		Binary:    a.cfg.Binary,
 		Args:      args,
 		ExtraArgs: a.cfg.ExtraArgs,
-		Env:       a.cfg.Env,
+		Env:       resolvedEnv,
 	}, nil)
 	if err != nil {
 		return a.fallbackCatalog(), nil

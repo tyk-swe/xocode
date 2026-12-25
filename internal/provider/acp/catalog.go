@@ -209,11 +209,16 @@ func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, er
 		}
 	}
 
+	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return liveProbeOutcome{}, err
+	}
+
 	tr, err := SpawnTransport(ctx, ProcessSpec{
 		Command: a.cfg.Command,
 		Args:    a.cfg.Args,
 		Cwd:     cwd,
-		Env:     a.cfg.Env,
+		Env:     resolvedEnv,
 	})
 	if err != nil {
 		return liveProbeOutcome{}, err

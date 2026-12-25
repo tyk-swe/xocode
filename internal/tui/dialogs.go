@@ -16,6 +16,7 @@ func (m Model) screenSize() dialog.Size {
 
 func (m Model) pushDialog(d dialog.Dialog[intent]) Model {
 	m.dialogs = append(slices.Clip(m.dialogs), d)
+	m.composerRev++
 	return m
 }
 

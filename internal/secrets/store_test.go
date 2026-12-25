@@ -2,8 +2,11 @@ package secrets
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,5 +181,107 @@ func TestResolveAgentToolsFailsClosedOnMissingOrBrokenSecret(t *testing.T) {
 	noStore := ResolveAgentTools(context.Background(), cfg, nil, nil, nil)
 	if len(noStore.Servers) != 0 || len(noStore.Errors) != 2 {
 		t.Fatalf("nil secret store must fail closed for all secret-backed servers, got servers=%+v errors=%+v", noStore.Servers, noStore.Errors)
+	}
+}
+
+func TestDeleteTempFileOnlyRemovesFilesInsideTempDir(t *testing.T) {
+	home := t.TempDir()
+	st, err := New(home, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	tmpPath, err := st.WriteTempFile(context.Background(), "ephemeral-secret")
+	if err != nil {
+		t.Fatalf("WriteTempFile: %v", err)
+	}
+	if err := st.DeleteTempFile(tmpPath); err != nil {
+		t.Fatalf("DeleteTempFile: %v", err)
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file to be deleted, stat err = %v", err)
+	}
+
+	tempRef, err := st.PutTemp("relayed-secret")
+	if err != nil {
+		t.Fatalf("PutTemp: %v", err)
+	}
+	putTempPath, err := refPath(st.tempDir, tempRef)
+	if err != nil {
+		t.Fatalf("refPath: %v", err)
+	}
+	if err := st.DeleteTempFile(putTempPath); err == nil {
+		t.Fatalf("expected error refusing to delete PutTemp .secret file")
+	}
+	if value, found, err := st.TakeTemp(tempRef); err != nil || !found || value != "relayed-secret" {
+		t.Fatalf("expected PutTemp secret to remain intact, got value=%q found=%v err=%v", value, found, err)
+	}
+
+	otherTemp := filepath.Join(st.tempDir, "other-file.txt")
+	if err := os.WriteFile(otherTemp, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := st.DeleteTempFile(otherTemp); err == nil {
+		t.Fatalf("expected error refusing to delete non-secret-* file inside tempDir")
+	}
+	if _, err := os.Stat(otherTemp); err != nil {
+		t.Fatalf("expected non-secret-* file to remain intact: %v", err)
+	}
+
+	outside := filepath.Join(home, "outside.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := st.DeleteTempFile(outside); err == nil {
+		t.Fatalf("expected error refusing to delete file outside tempDir")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("expected outside file to remain intact: %v", err)
+	}
+}
+
+func TestWriteLiteralTempFileNeverResolvesOnePasswordReferences(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.Error(w, "unexpected 1Password request", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	op := NewOnePassword(func(key string) string {
+		switch key {
+		case "OP_CONNECT_HOST":
+			return srv.URL
+		case "OP_CONNECT_TOKEN":
+			return "test-token"
+		default:
+			return ""
+		}
+	})
+	st, err := New(t.TempDir(), op)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	const rawRef = "op://Vault/Item/field"
+	path, err := st.WriteLiteralTempFile(rawRef)
+	if err != nil {
+		t.Fatalf("WriteLiteralTempFile: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %o", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if string(data) != rawRef {
+		t.Fatalf("temp file content = %q, want literal %q", string(data), rawRef)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("WriteLiteralTempFile must not query 1Password, got %d requests", hits.Load())
 	}
 }

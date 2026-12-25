@@ -108,6 +108,14 @@ func (b *TUIBackend) EditQueuedRun(ctx context.Context, input tui.EditQueuedRunI
 	return b.app.EditQueuedRun(ctx, QueueEdit(input))
 }
 
+func (b *TUIBackend) WriteTempSecret(ctx context.Context, value string) (string, error) {
+	return b.app.WriteTempSecret(ctx, value)
+}
+
+func (b *TUIBackend) DeleteTempSecret(ctx context.Context, path string) error {
+	return b.app.DeleteTempSecret(ctx, path)
+}
+
 func (b *TUIBackend) DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
 	return b.app.DiffCheckpoint(ctx, threadID, checkpointID, false, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
 }

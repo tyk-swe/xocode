@@ -308,6 +308,8 @@ func (m Model) saveQuestion(q dock.Question) Model {
 }
 
 func (m Model) leaveThread() Model {
+	m.secretUndo = nil
+	m.composerRev++
 	if m.activeThreadID == "" {
 		return m.withComposer(m.composer.StashDraft())
 	}

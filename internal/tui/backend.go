@@ -267,6 +267,8 @@ type Backend interface {
 	SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error
 	SendMessage(ctx context.Context, input SendMessageInput) error
 	EditQueuedRun(ctx context.Context, input EditQueuedRunInput) (domain.ThreadProjection, error)
+	WriteTempSecret(ctx context.Context, value string) (string, error)
+	DeleteTempSecret(ctx context.Context, path string) error
 	Dispatch(ctx context.Context, cmd domain.Command) (domain.ThreadProjection, error)
 	RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 

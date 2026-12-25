@@ -22,9 +22,13 @@ func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (s
 	if err != nil {
 		return "", err
 	}
+	resolvedEnv, err := provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return "", err
+	}
 	cmd := exec.CommandContext(ctx, bin, textArgs(a.cfg.ExtraArgs, req.Model)...)
 	cmd.Dir = os.TempDir()
-	cmd.Env = isolatedDiscoveryEnv(a.cfg.Env)
+	cmd.Env = isolatedDiscoveryEnv(resolvedEnv)
 	cmd.Stdin = strings.NewReader(req.Prompt)
 	stdout := &proc.CappedBuffer{Limit: textOutputLimit}
 	stderr := &proc.CappedBuffer{Limit: 4096}

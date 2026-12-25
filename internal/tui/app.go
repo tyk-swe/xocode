@@ -176,6 +176,8 @@ type Model struct {
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
 	execRun     execState
+	composerRev uint64
+	secretUndo  *secretPasteUndo
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -816,6 +818,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handlePaste(msg)
 	case clipboardImageMsg:
 		return m.applyClipboardImage(msg)
+	case secretPasteRedactedMsg:
+		return m.applyRedactedSecretPaste(msg)
 	}
 
 	if m.prompt == nil {
@@ -1417,13 +1421,13 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	case m.diff != nil:
 		return m.handleDiffPaste(msg)
 	case m.prompt == nil:
-		return m.updateComposer(msg)
+		return m.pasteToComposer(msg)
 	}
 	m, cmd, handled := m.updatePrompt(msg)
 	if handled || m.prompt != nil {
 		return m, cmd
 	}
-	m, paste := m.updateComposer(msg)
+	m, paste := m.pasteToComposer(msg)
 	return m, tea.Batch(cmd, paste)
 }
 
@@ -1453,6 +1457,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 	m.jump = ""
 	if id != m.activeThreadID {
 		m = m.leaveThread()
+		m.composerRev++
 		m.activeProj, m.activeProjShell, m.diff, m.commits = nil, nil, nil, nil
 		m.timeline = m.timeline.Clear()
 		m.resetThreadViewState()

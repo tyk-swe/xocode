@@ -32,6 +32,7 @@ type Config struct {
 	Command        string
 	Args           []string
 	Env            map[string]string
+	RevealSecret   provider.SecretRevealer
 	DefaultModel   string
 	Models         []string
 	Workdir        string
@@ -88,6 +89,11 @@ func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.Provi
 		Driver:       cfg.Driver,
 		AuthMethod:   cfg.AuthMethod,
 	})
+}
+
+func (a *Adapter) WithRevealSecret(reveal provider.SecretRevealer) *Adapter {
+	a.cfg.RevealSecret = reveal
+	return a
 }
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
@@ -327,7 +333,16 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if !a.profile().noTools {
 		openTools = input.Tools
 	}
-	mergedEnv := provider.MergeSessionEnvMap(a.cfg.Env, input.Env)
+	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return nil, &provider.AdapterError{
+			Driver:  a.cfg.Driver,
+			Class:   domain.FailureClassProviderError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+	mergedEnv := provider.MergeSessionEnvMap(resolvedEnv, input.Env)
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
 		Command:  a.cfg.Command,
 		Args:     a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
@@ -374,7 +389,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	}
 	if cwd != "" && allowsClientTerminals(runtimePolicy) {
 		terminals := NewClientTerminals(cwd)
-		terminals.BaseEnv = maps.Clone(a.cfg.Env)
+		terminals.BaseEnv = maps.Clone(resolvedEnv)
 		terminals.CheckAllowed = s.checkClientTerminalAllowed
 		opts.ClientTerminals = terminals
 	}
@@ -428,12 +443,22 @@ func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provide
 	listCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
 	defer cancel()
 
+	resolvedEnv, err := provider.ResolveEnvMap(listCtx, a.cfg.Env, a.cfg.RevealSecret)
+	if err != nil {
+		return nil, &provider.AdapterError{
+			Driver:  a.cfg.Driver,
+			Class:   domain.FailureClassProviderError,
+			Message: err.Error(),
+			Err:     err,
+		}
+	}
+
 	effectiveCwd := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(a.cfg.Workdir))
 	tr, err := SpawnTransport(listCtx, ProcessSpec{
 		Command: a.cfg.Command,
 		Args:    a.cfg.Args,
 		Cwd:     effectiveCwd,
-		Env:     a.cfg.Env,
+		Env:     resolvedEnv,
 	})
 	if err != nil {
 		return nil, &provider.AdapterError{

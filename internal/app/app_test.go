@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1808,6 +1810,178 @@ func TestProviderEnvOverridesPreserveHostEnvironment(t *testing.T) {
 	if !probe.Available {
 		t.Fatalf("expected provider probe to preserve host PATH alongside config env, got %+v", probe)
 	}
+}
+
+func TestProviderEnvResolvesOnePasswordReferencesOnLaunch(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	const resolvedSecret = "sk-resolved-from-1password-9876543210"
+	const opRef = "op://Dev/TestProvider/api_key"
+
+	connectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/vaults":
+			_, _ = w.Write([]byte(`[{"id":"v1","name":"Dev"}]`))
+		case "/v1/vaults/v1/items":
+			_, _ = w.Write([]byte(`[{"id":"i1","title":"TestProvider"}]`))
+		case "/v1/vaults/v1/items/i1":
+			_, _ = w.Write([]byte(`{"fields":[{"id":"f1","label":"api_key","value":"` + resolvedSecret + `"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer connectServer.Close()
+
+	opClient := secrets.NewOnePassword(func(key string) string {
+		switch key {
+		case "OP_CONNECT_HOST":
+			return connectServer.URL
+		case "OP_CONNECT_TOKEN":
+			return "test-connect-token"
+		default:
+			return ""
+		}
+	})
+
+	homeDir := t.TempDir()
+	binDir := t.TempDir()
+	envOut := filepath.Join(t.TempDir(), "captured-env.txt")
+	fakeClaude := filepath.Join(binDir, "fake-claude-op.sh")
+	script := "#!/bin/sh\nprintf '%s' \"$XOCODE_OP_SECRET\" > " + envOut + "\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\"}\\n'\n"
+	check.NoError(t, os.WriteFile(fakeClaude, []byte(script), 0o755), "write fake claude")
+
+	cfg := config.DefaultConfig(homeDir)
+	claudeCfg := cfg.Providers["claude"]
+	claudeCfg.Command = fakeClaude
+	claudeCfg.Env = map[string]string{"XOCODE_OP_SECRET": opRef}
+	cfg.Providers["claude"] = claudeCfg
+	check.NoError(t, config.Save(cfg), "config.Save")
+
+	a := openTestApp(t, ctx,
+		app.WithHomeDir(homeDir),
+		app.WithOnePassword(opClient),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+
+	if got := a.Config().Providers["claude"].Env["XOCODE_OP_SECRET"]; got != opRef {
+		t.Fatalf("config must keep raw op:// reference, got %q", got)
+	}
+
+	adapter, ok := a.Registry().Get("claude")
+	if !ok {
+		t.Fatal("missing claude adapter")
+	}
+	tg, ok := adapter.(provider.TextGenerator)
+	if !ok {
+		t.Fatal("claude adapter must implement TextGenerator")
+	}
+	if _, err := tg.GenerateText(ctx, provider.TextRequest{Prompt: "ping"}); err != nil {
+		t.Fatalf("GenerateText with op:// env failed: %v", err)
+	}
+	captured, err := os.ReadFile(envOut)
+	check.NoError(t, err, "read captured env")
+	if string(captured) != resolvedSecret {
+		t.Fatalf("child process received XOCODE_OP_SECRET=%q, want %q", string(captured), resolvedSecret)
+	}
+
+	brokenHome := t.TempDir()
+	brokenCfg := config.DefaultConfig(brokenHome)
+	brokenClaude := brokenCfg.Providers["claude"]
+	brokenClaude.Command = fakeClaude
+	brokenClaude.Env = map[string]string{"XOCODE_OP_SECRET": "op://Dev/MissingItem/api_key"}
+	brokenCfg.Providers["claude"] = brokenClaude
+	check.NoError(t, config.Save(brokenCfg), "config.Save broken")
+
+	brokenApp := openTestApp(t, ctx,
+		app.WithHomeDir(brokenHome),
+		app.WithOnePassword(opClient),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	brokenAdapter, ok := brokenApp.Registry().Get("claude")
+	if !ok {
+		t.Fatal("missing broken claude adapter")
+	}
+	_, err = brokenAdapter.(provider.TextGenerator).GenerateText(ctx, provider.TextRequest{Prompt: "ping"})
+	if err == nil {
+		t.Fatal("expected error when op:// resolution fails")
+	}
+	if !strings.Contains(err.Error(), "XOCODE_OP_SECRET") || !strings.Contains(err.Error(), "MissingItem") {
+		t.Fatalf("expected actionable error naming env var and missing item, got %q", err.Error())
+	}
+}
+
+func TestTUIBackendTempSecretLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	var opHits atomic.Int32
+	connectServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		opHits.Add(1)
+		switch r.URL.Path {
+		case "/v1/vaults":
+			_, _ = w.Write([]byte(`[{"id":"v1","name":"Vault"}]`))
+		case "/v1/vaults/v1/items":
+			_, _ = w.Write([]byte(`[{"id":"i1","title":"Item"}]`))
+		case "/v1/vaults/v1/items/i1":
+			_, _ = w.Write([]byte(`{"fields":[{"id":"f1","label":"field","value":"leaked-op-secret"}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer connectServer.Close()
+
+	opClient := secrets.NewOnePassword(func(key string) string {
+		switch key {
+		case "OP_CONNECT_HOST":
+			return connectServer.URL
+		case "OP_CONNECT_TOKEN":
+			return "test-connect-token"
+		default:
+			return ""
+		}
+	})
+
+	homeDir := t.TempDir()
+	a := openTestApp(t, ctx,
+		app.WithHomeDir(homeDir),
+		app.WithOnePassword(opClient),
+		app.WithExtraAdapters(mock.New()),
+		app.WithWorkerPollInterval(10*time.Millisecond),
+	)
+	backend := app.NewTUIBackend(a)
+
+	path, err := backend.WriteTempSecret(ctx, "sk-temp-lifecycle-secret")
+	check.NoError(t, err, "WriteTempSecret")
+	info, err := os.Stat(path)
+	check.NoError(t, err, "Stat temp secret")
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions, got %o", info.Mode().Perm())
+	}
+	content, err := os.ReadFile(path)
+	check.NoError(t, err, "ReadFile temp secret")
+	if string(content) != "sk-temp-lifecycle-secret" {
+		t.Fatalf("temp secret content = %q", string(content))
+	}
+	check.NoError(t, backend.DeleteTempSecret(ctx, path), "DeleteTempSecret")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected temp secret to be deleted, stat err = %v", err)
+	}
+
+	const opRef = "op://Vault/Item/field"
+	opPath, err := backend.WriteTempSecret(ctx, opRef)
+	check.NoError(t, err, "WriteTempSecret literal op://")
+	opContent, err := os.ReadFile(opPath)
+	check.NoError(t, err, "ReadFile literal op://")
+	if string(opContent) != opRef {
+		t.Fatalf("UIWriteTempSecret must write op:// literally, got %q", string(opContent))
+	}
+	if opHits.Load() != 0 {
+		t.Fatalf("UIWriteTempSecret must not resolve 1Password references, got %d requests", opHits.Load())
+	}
+	check.NoError(t, backend.DeleteTempSecret(ctx, opPath), "DeleteTempSecret literal op://")
 }
 
 func TestDoctorPrunesOrphanAttachmentsAndCancelledDispatchCleansUp(t *testing.T) {

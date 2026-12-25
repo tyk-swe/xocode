@@ -256,6 +256,12 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.UIEditQueuedRun, func(ctx context.Context, in tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
 		return backend.EditQueuedRun(ctx, in)
 	})
+	handle(mux, rpc.UIWriteTempSecret, func(ctx context.Context, in string) (string, error) {
+		return backend.WriteTempSecret(ctx, in)
+	})
+	handle(mux, rpc.UIDeleteTempSecret, func(ctx context.Context, in string) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.DeleteTempSecret(ctx, in)
+	})
 	handle(mux, rpc.UIDispatch, func(ctx context.Context, in rpc.Command) (domain.ThreadProjection, error) {
 		return backend.Dispatch(ctx, in.Command)
 	})
