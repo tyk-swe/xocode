@@ -1600,6 +1600,178 @@ func TestAuthoredPathsBetweenExcludesFetchedUpstreamCommits(t *testing.T) {
 	}
 }
 
+func TestAuthoredPathsBetweenScenarios(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("identical refs return unfiltered", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		store := NewStore()
+		cp0, err := store.CaptureBaseline(ctx, repo, "same-ref-thread")
+		if err != nil {
+			t.Fatalf("CaptureBaseline: %v", err)
+		}
+		authored, filtered, err := store.AuthoredPathsBetween(ctx, repo, cp0.Ref, cp0.Ref)
+		if err != nil || filtered || len(authored) != 0 {
+			t.Fatalf("AuthoredPathsBetween(same ref) = (%v, %v, %v), want (nil, false, nil)", authored, filtered, err)
+		}
+	})
+
+	t.Run("missing checkpoint ref returns error", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		store := NewStore()
+		cp0, err := store.CaptureBaseline(ctx, repo, "missing-ref-thread")
+		if err != nil {
+			t.Fatalf("CaptureBaseline: %v", err)
+		}
+		missingRef, err := RefName("missing-ref-thread", 99)
+		if err != nil {
+			t.Fatalf("RefName: %v", err)
+		}
+		if _, _, err := store.AuthoredPathsBetween(ctx, repo, cp0.Ref, missingRef); !errors.Is(err, ErrCheckpointNotFound) {
+			t.Fatalf("AuthoredPathsBetween(missing ref) err = %v, want ErrCheckpointNotFound", err)
+		}
+	})
+
+	t.Run("all local commits return unfiltered", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		store := NewStore()
+		cp0, err := store.CaptureBaseline(ctx, repo, "all-local-thread")
+		if err != nil {
+			t.Fatalf("CaptureBaseline: %v", err)
+		}
+		writeTestFile(t, filepath.Join(repo, "local1.txt"), "one\n")
+		runTestGit(t, repo, "add", "local1.txt")
+		runTestGit(t, repo, "commit", "-m", "local 1")
+		writeTestFile(t, filepath.Join(repo, "local2.txt"), "two\n")
+		runTestGit(t, repo, "add", "local2.txt")
+		runTestGit(t, repo, "commit", "-m", "local 2")
+
+		cp1, err := store.CaptureTurn(ctx, repo, "all-local-thread", 1)
+		if err != nil {
+			t.Fatalf("CaptureTurn: %v", err)
+		}
+		authored, filtered, err := store.AuthoredPathsBetween(ctx, repo, cp0.Ref, cp1.Ref)
+		if err != nil || filtered || len(authored) != 0 {
+			t.Fatalf("AuthoredPathsBetween(all local) = (%v, %v, %v), want (nil, false, nil)", authored, filtered, err)
+		}
+	})
+
+	t.Run("zero local commits with upstream only", func(t *testing.T) {
+		t.Parallel()
+		remote := initTestRepo(t)
+		local := filepath.Join(t.TempDir(), "local")
+		runTestGit(t, remote, "clone", "--", remote, local)
+		runTestGit(t, local, "config", "user.email", "test@example.com")
+		runTestGit(t, local, "config", "user.name", "Test")
+
+		store := NewStore()
+		cp0, err := store.CaptureBaseline(ctx, local, "zero-local-thread")
+		if err != nil {
+			t.Fatalf("CaptureBaseline: %v", err)
+		}
+		writeTestFile(t, filepath.Join(remote, "upstream.txt"), "upstream\n")
+		runTestGit(t, remote, "add", "upstream.txt")
+		runTestGit(t, remote, "commit", "-m", "upstream commit")
+		runTestGit(t, local, "pull", "--ff-only")
+
+		cp1, err := store.CaptureTurn(ctx, local, "zero-local-thread", 1)
+		if err != nil {
+			t.Fatalf("CaptureTurn: %v", err)
+		}
+		authored, filtered, err := store.AuthoredPathsBetween(ctx, local, cp0.Ref, cp1.Ref)
+		if err != nil || !filtered || len(authored) != 0 {
+			t.Fatalf("AuthoredPathsBetween(zero local) = (%v, %v, %v), want ([], true, nil)", authored, filtered, err)
+		}
+	})
+
+	t.Run("multiple local commits mixed with upstream commits", func(t *testing.T) {
+		t.Parallel()
+		remote := initTestRepo(t)
+		local := filepath.Join(t.TempDir(), "local")
+		runTestGit(t, remote, "clone", "--", remote, local)
+		runTestGit(t, local, "config", "user.email", "test@example.com")
+		runTestGit(t, local, "config", "user.name", "Test")
+
+		store := NewStore()
+		cp0, err := store.CaptureBaseline(ctx, local, "mixed-commits-thread")
+		if err != nil {
+			t.Fatalf("CaptureBaseline: %v", err)
+		}
+		writeTestFile(t, filepath.Join(remote, "upstream_a.txt"), "up a\n")
+		runTestGit(t, remote, "add", "upstream_a.txt")
+		runTestGit(t, remote, "commit", "-m", "upstream a")
+		writeTestFile(t, filepath.Join(remote, "upstream_b.txt"), "up b\n")
+		runTestGit(t, remote, "add", "upstream_b.txt")
+		runTestGit(t, remote, "commit", "-m", "upstream b")
+		runTestGit(t, local, "pull", "--ff-only")
+
+		for _, name := range []string{"local_a.txt", "local_b.txt", "local_c.txt"} {
+			writeTestFile(t, filepath.Join(local, name), name+"\n")
+			runTestGit(t, local, "add", name)
+			runTestGit(t, local, "commit", "-m", "add "+name)
+		}
+		writeTestFile(t, filepath.Join(local, "dirty.txt"), "dirty\n")
+
+		cp1, err := store.CaptureTurn(ctx, local, "mixed-commits-thread", 1)
+		if err != nil {
+			t.Fatalf("CaptureTurn: %v", err)
+		}
+		authored, filtered, err := store.AuthoredPathsBetween(ctx, local, cp0.Ref, cp1.Ref)
+		if err != nil || !filtered {
+			t.Fatalf("AuthoredPathsBetween(mixed) = (%v, %v, %v), want filtered=true", authored, filtered, err)
+		}
+		want := []string{"dirty.txt", "local_a.txt", "local_b.txt", "local_c.txt"}
+		if !slices.Equal(authored, want) {
+			t.Fatalf("authored = %v, want %v", authored, want)
+		}
+	})
+
+	t.Run("reflog matched cherry-picked commit pushed to remote", func(t *testing.T) {
+		t.Parallel()
+		remote := initTestRepo(t)
+		local := filepath.Join(t.TempDir(), "local")
+		runTestGit(t, remote, "clone", "--", remote, local)
+		runTestGit(t, local, "config", "user.email", "test@example.com")
+		runTestGit(t, local, "config", "user.name", "Test")
+
+		baseBranch := strings.TrimSpace(runTestGit(t, local, "rev-parse", "--abbrev-ref", "HEAD"))
+		runTestGit(t, local, "checkout", "-b", "side")
+		writeTestFile(t, filepath.Join(local, "picked.txt"), "cherry-picked\n")
+		runTestGit(t, local, "add", "picked.txt")
+		runTestGit(t, local, "commit", "-m", "side commit")
+		pickedOID := strings.TrimSpace(runTestGit(t, local, "rev-parse", "HEAD"))
+		runTestGit(t, local, "checkout", baseBranch)
+
+		store := NewStore()
+		cp0, err := store.CaptureBaseline(ctx, local, "reflog-match-thread")
+		if err != nil {
+			t.Fatalf("CaptureBaseline: %v", err)
+		}
+		writeTestFile(t, filepath.Join(remote, "upstream.txt"), "upstream\n")
+		runTestGit(t, remote, "add", "upstream.txt")
+		runTestGit(t, remote, "commit", "-m", "upstream commit")
+		runTestGit(t, local, "pull", "--ff-only")
+		runTestGit(t, local, "cherry-pick", pickedOID)
+		runTestGit(t, local, "push", "origin", "HEAD:refs/heads/pushed-check")
+
+		cp1, err := store.CaptureTurn(ctx, local, "reflog-match-thread", 1)
+		if err != nil {
+			t.Fatalf("CaptureTurn: %v", err)
+		}
+		authored, filtered, err := store.AuthoredPathsBetween(ctx, local, cp0.Ref, cp1.Ref)
+		if err != nil || !filtered {
+			t.Fatalf("AuthoredPathsBetween(reflog cherry-pick) = (%v, %v, %v), want filtered=true", authored, filtered, err)
+		}
+		if !slices.Equal(authored, []string{"picked.txt"}) {
+			t.Fatalf("authored = %v, want [picked.txt]", authored)
+		}
+	})
+}
+
 func TestResolveScheduledBaseBranchFailsClosedOnCorruptGitConfig(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
