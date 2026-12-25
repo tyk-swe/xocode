@@ -2,10 +2,12 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -196,6 +198,10 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		return res, err
 	}
 	effects := slices.Concat(input.Effects, deliveries)
+	var searchSyncPlans map[domain.ThreadID]store.SearchSyncPlan
+	if len(input.Projections) > 0 {
+		searchSyncPlans = classifySearchSync(input.Events)
+	}
 
 	s.commitMu.Lock()
 	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
@@ -231,7 +237,11 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		}
 
 		for _, proj := range input.Projections {
-			if err := tx.Projections().Upsert(ctx, proj, res.LastSequence); err != nil {
+			plan, hasEvents := searchSyncPlans[proj.Thread.ID]
+			if !hasEvents {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			}
+			if err := tx.Projections().UpsertWithSearchSync(ctx, proj, res.LastSequence, plan); err != nil {
 				return err
 			}
 		}
@@ -291,6 +301,80 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		}
 	}
 	return res, nil
+}
+
+type searchSyncMetadataPayload struct {
+	ProjectID *domain.ProjectID `json:"projectId"`
+}
+
+type searchSyncRunPayload struct {
+	Status    domain.RunStatus `json:"status"`
+	StartedAt *time.Time       `json:"startedAt"`
+}
+
+type searchSyncMessagePayload struct {
+	Message struct {
+		ID        domain.MessageID `json:"id"`
+		Streaming bool             `json:"streaming"`
+	} `json:"message"`
+	ID        domain.MessageID `json:"id"`
+	Streaming bool             `json:"streaming"`
+}
+
+func classifySearchSync(events []domain.DomainEvent) map[domain.ThreadID]store.SearchSyncPlan {
+	if len(events) == 0 {
+		return nil
+	}
+	plans := make(map[domain.ThreadID]store.SearchSyncPlan, 1)
+	for _, ev := range events {
+		plan, exists := plans[ev.ThreadID]
+		if !exists {
+			plan = store.SearchSyncPlan{Mode: store.SearchSyncSkip}
+		} else if plan.Mode == store.SearchSyncFull {
+			continue
+		}
+
+		switch ev.Type {
+		case domain.EventThreadDeleted, domain.EventCheckpointRollbackCompleted:
+			plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+
+		case domain.EventThreadMetadataUpdated:
+			var p searchSyncMetadataPayload
+			if err := json.Unmarshal(ev.Payload, &p); err != nil || p.ProjectID != nil {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			}
+
+		case domain.EventRunCreated, domain.EventRunUpdated:
+			var p searchSyncRunPayload
+			if err := json.Unmarshal(ev.Payload, &p); err != nil || (domain.Run{Status: p.Status, StartedAt: p.StartedAt}).Hidden() {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			}
+
+		case domain.EventMessageUpdated:
+			var p searchSyncMessagePayload
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			} else {
+				msgID := p.Message.ID
+				streaming := p.Message.Streaming
+				if msgID == "" {
+					msgID = p.ID
+					streaming = p.Streaming
+				}
+				if msgID == "" {
+					plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+				} else if !streaming {
+					plan.Mode = store.SearchSyncMessages
+					if !slices.Contains(plan.MessageIDs, msgID) {
+						plan.MessageIDs = append(plan.MessageIDs, msgID)
+					}
+				}
+			}
+		}
+
+		plans[ev.ThreadID] = plan
+	}
+	return plans
 }
 
 func (s *EventSink) hasSubscribersFor(stored []domain.StoredEvent) bool {

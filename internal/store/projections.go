@@ -32,10 +32,32 @@ type ThreadListFilter struct {
 	Limit                     int
 }
 
+type SearchSyncMode uint8
+
+const (
+	SearchSyncFull SearchSyncMode = iota
+	SearchSyncSkip
+	SearchSyncMessages
+)
+
+type SearchSyncPlan struct {
+	Mode       SearchSyncMode
+	MessageIDs []domain.MessageID
+}
+
 func (s *ProjectionStore) Upsert(
 	ctx context.Context,
 	proj domain.ThreadProjection,
 	lastSequence int64,
+) error {
+	return s.UpsertWithSearchSync(ctx, proj, lastSequence, SearchSyncPlan{Mode: SearchSyncFull})
+}
+
+func (s *ProjectionStore) UpsertWithSearchSync(
+	ctx context.Context,
+	proj domain.ThreadProjection,
+	lastSequence int64,
+	searchSync SearchSyncPlan,
 ) error {
 	if proj.Thread.ID == "" {
 		return fmt.Errorf("projection store upsert: empty thread id")
@@ -103,8 +125,16 @@ func (s *ProjectionStore) Upsert(
 		if err != nil {
 			return fmt.Errorf("projection store upsert (%s): %w", proj.Thread.ID, err)
 		}
-		if err := syncThreadSearchDocs(ctx, exec, proj); err != nil {
-			return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
+		switch searchSync.Mode {
+		case SearchSyncSkip:
+		case SearchSyncMessages:
+			if err := syncThreadSearchDocMessages(ctx, exec, proj, searchSync.MessageIDs); err != nil {
+				return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
+			}
+		default:
+			if err := syncThreadSearchDocs(ctx, exec, proj); err != nil {
+				return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
+			}
 		}
 		return syncThreadWorktrees(ctx, exec, proj.Thread)
 	})
@@ -120,6 +150,27 @@ type searchDocRow struct {
 	createdAt  string
 }
 
+func searchDocForMessage(projectID string, ordinal int, msg domain.ConversationMessage) searchDocRow {
+	return searchDocRow{
+		itemID:     string(msg.ID),
+		projectID:  projectID,
+		source:     string(msg.Role),
+		msgOrdinal: ordinal,
+		text:       msg.Text,
+		textLower:  strings.ToLower(msg.Text),
+		createdAt:  formatTime(msg.CreatedAt),
+	}
+}
+
+func findMessageIndexFromEnd(messages []domain.ConversationMessage, messageID domain.MessageID) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].ID == messageID {
+			return i
+		}
+	}
+	return -1
+}
+
 func visibleSearchDocs(proj domain.ThreadProjection) map[string]searchDocRow {
 	if proj.Thread.DeletedAt != nil || len(proj.Messages) == 0 {
 		return nil
@@ -128,21 +179,83 @@ func visibleSearchDocs(proj domain.ThreadProjection) map[string]searchDocRow {
 	desired := make(map[string]searchDocRow, len(proj.Messages))
 	projectID := string(proj.Thread.ProjectID)
 	for i, msg := range proj.Messages {
-		if hidden(msg.RunID) || msg.Text == "" {
+		if msg.Streaming || hidden(msg.RunID) || msg.Text == "" {
 			continue
 		}
-		itemID := string(msg.ID)
-		desired[itemID] = searchDocRow{
-			itemID:     itemID,
-			projectID:  projectID,
-			source:     string(msg.Role),
-			msgOrdinal: i,
-			text:       msg.Text,
-			textLower:  strings.ToLower(msg.Text),
-			createdAt:  formatTime(msg.CreatedAt),
-		}
+		doc := searchDocForMessage(projectID, i, msg)
+		desired[doc.itemID] = doc
 	}
 	return desired
+}
+
+func syncThreadSearchDocMessages(
+	ctx context.Context,
+	exec dbExecutor,
+	proj domain.ThreadProjection,
+	messageIDs []domain.MessageID,
+) error {
+	if proj.Thread.DeletedAt != nil {
+		return syncThreadSearchDocs(ctx, exec, proj)
+	}
+	if len(messageIDs) == 0 {
+		return nil
+	}
+	threadID := string(proj.Thread.ID)
+	projectID := string(proj.Thread.ProjectID)
+	hidden := domain.HiddenRuns(proj.Runs)
+
+	for _, messageID := range messageIDs {
+		idx := findMessageIndexFromEnd(proj.Messages, messageID)
+		if idx < 0 {
+			if _, err := exec.ExecContext(
+				ctx,
+				"DELETE FROM thread_search_docs WHERE thread_id = ? AND item_id = ?",
+				threadID, string(messageID),
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		msg := proj.Messages[idx]
+		if msg.Streaming {
+			continue
+		}
+		if hidden(msg.RunID) || msg.Text == "" {
+			if _, err := exec.ExecContext(
+				ctx,
+				"DELETE FROM thread_search_docs WHERE thread_id = ? AND item_id = ?",
+				threadID, string(msg.ID),
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		doc := searchDocForMessage(projectID, idx, msg)
+		if _, err := exec.ExecContext(
+			ctx,
+			`INSERT INTO thread_search_docs (
+				thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(thread_id, item_id) DO UPDATE SET
+				project_id = excluded.project_id,
+				source = excluded.source,
+				msg_ordinal = excluded.msg_ordinal,
+				text = excluded.text,
+				text_lower = excluded.text_lower,
+				created_at = excluded.created_at
+			WHERE
+				thread_search_docs.project_id != excluded.project_id OR
+				thread_search_docs.source != excluded.source OR
+				thread_search_docs.msg_ordinal != excluded.msg_ordinal OR
+				thread_search_docs.text != excluded.text OR
+				thread_search_docs.text_lower != excluded.text_lower OR
+				thread_search_docs.created_at != excluded.created_at`,
+			threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
+		); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func syncThreadSearchDocs(ctx context.Context, exec dbExecutor, proj domain.ThreadProjection) error {

@@ -2025,3 +2025,355 @@ func TestWorktreeLaunchRejectsAPlainProjectBeforeAcceptingWork(t *testing.T) {
 		t.Fatalf("invalid launch left %d threads", len(threads))
 	}
 }
+
+func installOrchestratorSearchDocAudit(t *testing.T, st *store.Store) func() (ins, upd, del int) {
+	t.Helper()
+	ctx := t.Context()
+	const ddl = `
+CREATE TEMP TABLE _orch_search_doc_audit (op TEXT NOT NULL);
+CREATE TEMP TRIGGER _orch_search_doc_audit_ai AFTER INSERT ON thread_search_docs BEGIN
+	INSERT INTO _orch_search_doc_audit(op) VALUES ('insert');
+END;
+CREATE TEMP TRIGGER _orch_search_doc_audit_au AFTER UPDATE ON thread_search_docs BEGIN
+	INSERT INTO _orch_search_doc_audit(op) VALUES ('update');
+END;
+CREATE TEMP TRIGGER _orch_search_doc_audit_ad AFTER DELETE ON thread_search_docs BEGIN
+	INSERT INTO _orch_search_doc_audit(op) VALUES ('delete');
+END;`
+	if _, err := st.DB().ExecContext(ctx, ddl); err != nil {
+		t.Fatalf("install orchestrator search audit triggers: %v", err)
+	}
+	return func() (ins, upd, del int) {
+		rows, err := st.DB().QueryContext(ctx, "SELECT op, COUNT(*) FROM _orch_search_doc_audit GROUP BY op")
+		if err != nil {
+			t.Fatalf("query audit counts: %v", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var op string
+			var count int
+			if err := rows.Scan(&op, &count); err != nil {
+				t.Fatalf("scan audit count: %v", err)
+			}
+			switch op {
+			case "insert":
+				ins = count
+			case "update":
+				upd = count
+			case "delete":
+				del = count
+			}
+		}
+		if _, err := st.DB().ExecContext(ctx, "DELETE FROM _orch_search_doc_audit"); err != nil {
+			t.Fatalf("clear audit table: %v", err)
+		}
+		return ins, upd, del
+	}
+}
+
+func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+	thread := env.createThread("Streaming Search Sync", false).Thread
+	tid := thread.ID
+	now := time.Now().UTC()
+	runID := domain.NewRunID()
+	queuedRunID := domain.NewRunID()
+
+	proj, ok, err := env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "get thread projection")
+	if !ok {
+		t.Fatal("thread projection not found")
+	}
+	proj.Runs = []domain.Run{
+		{ID: runID, ThreadID: tid, Status: domain.RunStatusRunning, RequestedAt: now, StartedAt: &now},
+		{ID: queuedRunID, ThreadID: tid, Status: domain.RunStatusQueued, RequestedAt: now},
+	}
+	proj.Messages = []domain.ConversationMessage{
+		{ID: "hist_1", ThreadID: tid, Role: domain.MessageRoleUser, Text: "Historical Anchor One", CreatedAt: now},
+		{ID: "hist_2", ThreadID: tid, RunID: &queuedRunID, Role: domain.MessageRoleUser, Text: "Queued Cancel Target", CreatedAt: now.Add(time.Second)},
+	}
+	check.NoError(t, env.engine.store.Projections().Upsert(ctx, proj, 1), "seed projection")
+
+	var histRowIDBefore int64
+	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
+		"SELECT rowid FROM thread_search_docs WHERE thread_id = ? AND item_id = 'hist_1'", string(tid),
+	).Scan(&histRowIDBefore), "query hist_1 rowid before")
+
+	readAudit := installOrchestratorSearchDocAudit(t, env.engine.store)
+
+	cmdItemID := domain.TurnItemID("cmd_1")
+	check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:      provider.EventCommandOutputDelta,
+		ThreadID:  tid,
+		RunID:     &runID,
+		ItemID:    &cmdItemID,
+		Delta:     "command stdout line\n",
+		Timestamp: now.Add(2 * time.Second),
+	}), "ingest command output delta")
+
+	reasonItemID := domain.TurnItemID("reason_1")
+	check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:      provider.EventReasoningDelta,
+		ThreadID:  tid,
+		RunID:     &runID,
+		ItemID:    &reasonItemID,
+		Delta:     "thinking step",
+		Timestamp: now.Add(3 * time.Second),
+	}), "ingest reasoning delta")
+
+	newTitle := "Renamed Without Project Change"
+	metaEv, err := domain.NewDomainEvent(domain.EventThreadMetadataUpdated, tid, ThreadMetadataUpdatedPayload{Title: &newTitle}, now.Add(4*time.Second))
+	check.NoError(t, err, "build metadata event")
+	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "reload projection before metadata commit")
+	check.NoError(t, ApplyEvent(&proj, metaEv), "apply metadata event")
+	_, err = env.engine.sink.Commit(ctx, CommitInput{
+		Events:      []domain.DomainEvent{metaEv},
+		Projections: []domain.ThreadProjection{proj},
+	})
+	check.NoError(t, err, "commit metadata update")
+
+	streamMsgID := domain.MessageID("stream_msg_1")
+	for i := range 5 {
+		check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:      provider.EventTextDelta,
+			ThreadID:  tid,
+			RunID:     &runID,
+			MessageID: &streamMsgID,
+			Delta:     fmt.Sprintf("streaming chunk %d ", i),
+			Timestamp: now.Add(time.Duration(5+i) * time.Second),
+		}), "ingest streaming text delta")
+	}
+
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 0 {
+		t.Fatalf("expected 0 search-doc writes for non-message and streaming commits, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+	midStream, err := env.engine.Threads.Search(ctx, SearchInput{Query: "streaming chunk", ThreadID: tid, Limit: 5})
+	check.NoError(t, err, "search during streaming")
+	if len(midStream.Matches) != 0 {
+		t.Fatalf("streaming message appeared before settling: %+v", midStream.Matches)
+	}
+
+	settledMsg := domain.ConversationMessage{
+		ID:        streamMsgID,
+		ThreadID:  tid,
+		RunID:     &runID,
+		Role:      domain.MessageRoleAssistant,
+		Text:      "Final Settled Streaming Answer",
+		Streaming: false,
+		CreatedAt: now.Add(10 * time.Second),
+		UpdatedAt: now.Add(10 * time.Second),
+	}
+	check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:      provider.EventMessageUpdated,
+		ThreadID:  tid,
+		RunID:     &runID,
+		Message:   &settledMsg,
+		Timestamp: now.Add(10 * time.Second),
+	}), "ingest settled message")
+
+	if ins, upd, del := readAudit(); ins != 1 || upd != 0 || del != 0 {
+		t.Fatalf("expected 1 search-doc insert on settlement, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+	afterSettle, err := env.engine.Threads.Search(ctx, SearchInput{Query: "final settled streaming", ThreadID: tid, Limit: 5})
+	check.NoError(t, err, "search after settlement")
+	if len(afterSettle.Matches) != 1 || afterSettle.Matches[0].MessageID != streamMsgID {
+		t.Fatalf("settled message not found: %+v", afterSettle.Matches)
+	}
+
+	var histRowIDAfter int64
+	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
+		"SELECT rowid FROM thread_search_docs WHERE thread_id = ? AND item_id = 'hist_1'", string(tid),
+	).Scan(&histRowIDAfter), "query hist_1 rowid after")
+	if histRowIDAfter != histRowIDBefore {
+		t.Fatalf("untouched hist_1 rowid changed from %d to %d", histRowIDBefore, histRowIDAfter)
+	}
+
+	interruptedMsgID := domain.MessageID("interrupted_stream_1")
+	check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:      provider.EventTextDelta,
+		ThreadID:  tid,
+		RunID:     &runID,
+		MessageID: &interruptedMsgID,
+		Delta:     "Crash Recovery Indexed Phrase",
+		Timestamp: now.Add(11 * time.Second),
+	}), "ingest interrupted streaming delta")
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 0 {
+		t.Fatalf("expected 0 writes before recovery, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+	_, err = env.engine.RecoverOnStartup(ctx)
+	check.NoError(t, err, "RecoverOnStartup")
+	if ins, upd, del := readAudit(); ins != 1 || upd != 0 || del != 0 {
+		t.Fatalf("expected 1 insert on crash recovery settlement, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+	recovered, err := env.engine.Threads.Search(ctx, SearchInput{Query: "crash recovery indexed", ThreadID: tid, Limit: 5})
+	check.NoError(t, err, "search after recovery")
+	if len(recovered.Matches) != 1 || recovered.Matches[0].MessageID != interruptedMsgID {
+		t.Fatalf("recovered streaming message not searchable: %+v", recovered.Matches)
+	}
+
+	emptySettled := settledMsg
+	emptySettled.Text = ""
+	check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:      provider.EventMessageUpdated,
+		ThreadID:  tid,
+		RunID:     &runID,
+		Message:   &emptySettled,
+		Timestamp: now.Add(12 * time.Second),
+	}), "ingest empty settled message")
+	if ins, upd, del := readAudit(); ins != 0 || upd != 0 || del != 1 {
+		t.Fatalf("expected 1 delete on empty settled message, got ins=%d upd=%d del=%d", ins, upd, del)
+	}
+	afterEmpty, err := env.engine.Threads.Search(ctx, SearchInput{Query: "final settled streaming", ThreadID: tid, Limit: 5})
+	check.NoError(t, err, "search after empty update")
+	if len(afterEmpty.Matches) != 0 {
+		t.Fatalf("empty settled message still searchable: %+v", afterEmpty.Matches)
+	}
+
+	movedProjectID := domain.NewProjectID()
+	moveEv, err := domain.NewDomainEvent(domain.EventThreadMetadataUpdated, tid, ThreadMetadataUpdatedPayload{ProjectID: &movedProjectID}, now.Add(13*time.Second))
+	check.NoError(t, err, "build project move event")
+	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "reload projection before project move")
+	check.NoError(t, ApplyEvent(&proj, moveEv), "apply project move")
+	_, err = env.engine.sink.Commit(ctx, CommitInput{
+		Events:      []domain.DomainEvent{moveEv},
+		Projections: []domain.ThreadProjection{proj},
+	})
+	check.NoError(t, err, "commit project move")
+	var movedDocs int
+	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM thread_search_docs WHERE thread_id = ? AND project_id = ?", string(tid), string(movedProjectID),
+	).Scan(&movedDocs), "count moved search docs")
+	if movedDocs != 3 {
+		t.Fatalf("expected all 3 search docs updated to moved project, got %d", movedDocs)
+	}
+	readAudit()
+
+	cancelQueuedEv, err := domain.NewDomainEvent(domain.EventRunUpdated, tid, domain.Run{
+		ID:          queuedRunID,
+		ThreadID:    tid,
+		Status:      domain.RunStatusCancelled,
+		RequestedAt: now,
+	}, now.Add(14*time.Second))
+	check.NoError(t, err, "build unstarted run cancel event")
+	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "reload projection before queued cancel")
+	check.NoError(t, ApplyEvent(&proj, cancelQueuedEv), "apply queued cancel")
+	_, err = env.engine.sink.Commit(ctx, CommitInput{
+		Events:      []domain.DomainEvent{cancelQueuedEv},
+		Projections: []domain.ThreadProjection{proj},
+	})
+	check.NoError(t, err, "commit queued cancel")
+	afterQueuedCancel, err := env.engine.Threads.Search(ctx, SearchInput{Query: "queued cancel target", ThreadID: tid, Limit: 5})
+	check.NoError(t, err, "search after queued cancel")
+	if len(afterQueuedCancel.Matches) != 0 {
+		t.Fatalf("unstarted cancelled run message still searchable: %+v", afterQueuedCancel.Matches)
+	}
+
+	rollbackEv, err := domain.NewDomainEvent(domain.EventCheckpointRollbackCompleted, tid, CheckpointRollbackCompletedPayload{
+		RolledBackRunIDs: []domain.RunID{runID},
+	}, now.Add(15*time.Second))
+	check.NoError(t, err, "build rollback event")
+	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "reload projection before rollback")
+	check.NoError(t, ApplyEvent(&proj, rollbackEv), "apply rollback")
+	_, err = env.engine.sink.Commit(ctx, CommitInput{
+		Events:      []domain.DomainEvent{rollbackEv},
+		Projections: []domain.ThreadProjection{proj},
+	})
+	check.NoError(t, err, "commit rollback")
+	afterRollback, err := env.engine.Threads.Search(ctx, SearchInput{Query: "crash recovery indexed", ThreadID: tid, Limit: 5})
+	check.NoError(t, err, "search after rollback")
+	if len(afterRollback.Matches) != 0 {
+		t.Fatalf("rolled-back run message still searchable: %+v", afterRollback.Matches)
+	}
+}
+
+func BenchmarkIngestStreamingDeltasSearchSync(b *testing.B) {
+	deltaText := strings.Repeat("a", 132)
+	histText := strings.Repeat("Historical conversation message payload for benchmark indexing. ", 8)
+
+	for _, msgCount := range []int{10, 50, 200} {
+		b.Run(fmt.Sprintf("msgs=%d/100_deltas_plus_settle", msgCount), func(b *testing.B) {
+			ctx := b.Context()
+			st, err := store.Open(ctx, filepath.Join(b.TempDir(), "stream-bench.db"))
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.Close()
+			engine, err := NewEngine(EngineConfig{Store: st, Registry: provider.NewRegistry(), DisableCheckpoints: true})
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer engine.Close(ctx)
+
+			now := time.Now().UTC()
+			pid := domain.NewProjectID()
+			tid := domain.NewThreadID()
+			runID := domain.NewRunID()
+			msgs := make([]domain.ConversationMessage, 0, msgCount)
+			for i := range msgCount {
+				msgs = append(msgs, domain.ConversationMessage{
+					ID:        domain.MessageID(fmt.Sprintf("hist_%04d", i)),
+					ThreadID:  tid,
+					Role:      domain.MessageRoleAssistant,
+					Text:      fmt.Sprintf("Message %d: %s", i, histText),
+					CreatedAt: now.Add(time.Duration(i) * time.Second),
+					UpdatedAt: now.Add(time.Duration(i) * time.Second),
+				})
+			}
+			baseProj := domain.ThreadProjection{
+				Thread:    domain.AppThread{ID: tid, ProjectID: pid, Title: "StreamBench", CreatedAt: now, UpdatedAt: now},
+				Runs:      []domain.Run{{ID: runID, ThreadID: tid, Status: domain.RunStatusRunning, RequestedAt: now, StartedAt: &now}},
+				Messages:  msgs,
+				UpdatedAt: now,
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				b.StopTimer()
+				if err := st.Projections().Upsert(ctx, baseProj, 1); err != nil {
+					b.Fatal(err)
+				}
+				msgID := domain.NewMessageID()
+				b.StartTimer()
+
+				for d := range 100 {
+					if err := engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+						Type:      provider.EventTextDelta,
+						ThreadID:  tid,
+						RunID:     &runID,
+						MessageID: &msgID,
+						Delta:     deltaText,
+						Timestamp: now.Add(time.Duration(msgCount+d) * time.Millisecond),
+					}); err != nil {
+						b.Fatal(err)
+					}
+				}
+				settled := domain.ConversationMessage{
+					ID:        msgID,
+					ThreadID:  tid,
+					RunID:     &runID,
+					Role:      domain.MessageRoleAssistant,
+					Text:      strings.Repeat(deltaText, 100),
+					Streaming: false,
+					CreatedAt: now,
+					UpdatedAt: now.Add(time.Second),
+				}
+				if err := engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+					Type:      provider.EventMessageUpdated,
+					ThreadID:  tid,
+					RunID:     &runID,
+					Message:   &settled,
+					Timestamp: now.Add(time.Second),
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
