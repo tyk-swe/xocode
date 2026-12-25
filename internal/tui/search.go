@@ -121,11 +121,6 @@ func (m Model) searchThreads() []dialog.Item[intent] {
 	items := m.threadItems()
 	return slices.DeleteFunc(items, func(item dialog.Item[intent]) bool {
 		id := domain.ThreadID(item.Key)
-		if m.searchProject {
-			if t, ok := m.findThread(id); ok && t.ProjectID != m.activeProjectID() {
-				return true
-			}
-		}
 		return slices.ContainsFunc(m.search.page.Matches, func(h orchestrator.ThreadSearchMatch) bool { return h.ThreadID == id })
 	})
 }

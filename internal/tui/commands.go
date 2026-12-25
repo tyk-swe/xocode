@@ -55,6 +55,8 @@ func (m Model) enabled(id keymap.ID) bool {
 		return retriable
 	case keymap.InputAlternate:
 		return m.activeRunInProgress() && m.editingQueuedRunID == ""
+	case keymap.InputBackground:
+		return m.editingQueuedRunID == ""
 	case keymap.ThreadWorktree:
 		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
@@ -313,6 +315,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleDraftWorktree()
 	case keymap.ThreadsOpen:
 		return m.openThreads()
+	case keymap.ThreadNext:
+		return m.cycleThread(1)
+	case keymap.ThreadPrev:
+		return m.cycleThread(-1)
+	case keymap.ThreadRecent:
+		return m.selectRecentThread()
+	case keymap.NavBack:
+		return m.navigateHistory(-1)
+	case keymap.NavForward:
+		return m.navigateHistory(1)
+	case keymap.ThreadWaiting:
+		return m.selectNextWaitingThread()
 	case keymap.OpenProject:
 		return m.openOpen()
 	case keymap.ProjectAdd:
@@ -597,6 +611,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		m = m.withComposer(m.composer.Reset())
 		m, sendCmd := m.dispatchUserMessage(draft, mode)
 		return m, tea.Batch(persistCmd, sendCmd)
+	case keymap.InputBackground:
+		return m.submitBackgroundOrNext()
 	}
 	return m, nil
 }

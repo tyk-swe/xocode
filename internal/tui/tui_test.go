@@ -7877,3 +7877,245 @@ func TestKeyboardSingleBlockTogglePreservesComposerTyping(t *testing.T) {
 		t.Fatalf("expected printable input to stay in composer, got %q", m.composer.Value())
 	}
 }
+
+func TestDirectThreadCyclingRecentAndNavigationHistory(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	t3 := *fb.threads["thr_2"]
+	t3.Thread.ID = "thr_3"
+	t3.Thread.Title = "Audit retry backoff"
+	t3.Thread.Lineage = domain.ThreadLineage{RootThreadID: "thr_3"}
+	t3.Thread.UpdatedAt = fb.threads["thr_2"].UpdatedAt.Add(-time.Minute)
+	t3.UpdatedAt = t3.Thread.UpdatedAt
+	fb.threads["thr_3"] = &t3
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected initial thread thr_1, got %q", m.ActiveThreadID())
+	}
+
+	m = sendKey(t, m, press('.', tea.ModAlt))
+	if len(m.dialogs) != 0 || m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected alt+. to switch directly to thr_2, got active=%q dialogs=%d", m.ActiveThreadID(), len(m.dialogs))
+	}
+
+	m = sendKey(t, m, press(tea.KeyTab, tea.ModCtrl))
+	if len(m.dialogs) != 0 || m.ActiveThreadID() != "thr_3" {
+		t.Fatalf("expected ctrl+tab to switch directly to thr_3, got active=%q dialogs=%d", m.ActiveThreadID(), len(m.dialogs))
+	}
+
+	m = sendKey(t, m, press(',', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected alt+, to switch back to thr_2, got %q", m.ActiveThreadID())
+	}
+
+	m = sendKey(t, m, press('r', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_3" {
+		t.Fatalf("expected alt+r to toggle to most recently visited thread thr_3, got %q", m.ActiveThreadID())
+	}
+	m = sendKey(t, m, press('r', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected second alt+r to bounce back to thr_2, got %q", m.ActiveThreadID())
+	}
+
+	m = sendKey(t, m, press('-', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_3" {
+		t.Fatalf("expected alt+- to navigate back to thr_3, got %q", m.ActiveThreadID())
+	}
+	m = sendKey(t, m, press('=', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected alt+= to navigate forward to thr_2, got %q", m.ActiveThreadID())
+	}
+
+	m = leader(t, m, 'n')
+	if !m.IsDraftMode() {
+		t.Fatal("expected draft mode after ctrl+x n")
+	}
+	m = sendKey(t, m, press('-', tea.ModAlt))
+	if m.IsDraftMode() || m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected alt+- from draft mode to return to thr_2, got draft=%v active=%q", m.IsDraftMode(), m.ActiveThreadID())
+	}
+
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadDeleted, ThreadID: "thr_3"}})
+	m = sendKey(t, m, press('-', tea.ModAlt))
+	if m.ActiveThreadID() == "thr_3" {
+		t.Fatal("expected deleted thread thr_3 to be pruned from navigation history")
+	}
+}
+
+func TestWaitingThreadDirectJumpAndStatusHint(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+		ID:       "req_2",
+		ThreadID: "thr_2",
+		Kind:     domain.RequestKindCommand,
+		Status:   domain.RuntimeRequestPending,
+		Prompt:   "Approve command?",
+	}}
+	t3 := *fb.threads["thr_2"]
+	t3.Thread.ID = "thr_3"
+	t3.Thread.Title = "Clarify migration plan"
+	t3.Thread.Lineage = domain.ThreadLineage{RootThreadID: "thr_3"}
+	t3.Thread.UpdatedAt = now.Add(-30 * time.Second)
+	t3.UpdatedAt = t3.Thread.UpdatedAt
+	t3.RuntimeRequests = []domain.RuntimeRequest{{
+		ID:       "req_3",
+		ThreadID: "thr_3",
+		Kind:     domain.RequestKindUserInput,
+		Status:   domain.RuntimeRequestPending,
+		Prompt:   "Choose rollout target",
+	}}
+	fb.threads["thr_3"] = &t3
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	assertScreen(t, m, []string{"2 waiting alt+w"}, []string{"waiting ctrl+x l"})
+
+	m = sendKey(t, m, press('w', tea.ModAlt))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected waiting-thread jump without opening dialog, got %d dialogs", len(m.dialogs))
+	}
+	firstWaiting := m.ActiveThreadID()
+	if firstWaiting != "thr_2" && firstWaiting != "thr_3" {
+		t.Fatalf("expected jump to a waiting thread, got %q", firstWaiting)
+	}
+	assertScreen(t, m, []string{"1 waiting alt+w"}, nil)
+
+	m = leader(t, m, 'w')
+	secondWaiting := m.ActiveThreadID()
+	if secondWaiting == firstWaiting || (secondWaiting != "thr_2" && secondWaiting != "thr_3") {
+		t.Fatalf("expected ctrl+x w to cycle to the other waiting thread, got %q (first %q)", secondWaiting, firstWaiting)
+	}
+}
+
+func TestBackgroundDraftSubmitAndSendAndNext(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+		ID:       "req_wait",
+		ThreadID: "thr_2",
+		Kind:     domain.RequestKindCommand,
+		Status:   domain.RuntimeRequestPending,
+		Prompt:   "Approve test run?",
+	}}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = leader(t, m, 'n')
+	if !m.IsDraftMode() {
+		t.Fatal("expected draft mode")
+	}
+
+	m = typeText(t, m, "First background task")
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+	if !m.IsDraftMode() {
+		t.Fatalf("expected ctrl+enter in draft mode to stay in draft mode, active=%q", m.ActiveThreadID())
+	}
+	if !m.composer.Empty() {
+		t.Fatalf("expected fresh empty composer after background submit, got %q", m.composer.Value())
+	}
+	assertScreen(t, m, []string{"Started in background:"}, nil)
+
+	m = typeText(t, m, "Second background task")
+	m = sendKey(t, m, press('n', tea.ModAlt))
+	if !m.IsDraftMode() {
+		t.Fatalf("expected alt+n in draft mode to stay in draft mode, active=%q", m.ActiveThreadID())
+	}
+	if len(fb.createdInputs) != 2 {
+		t.Fatalf("expected 2 background threads created, got %d", len(fb.createdInputs))
+	}
+	if fb.createdInputs[0].InitialMessage != "First background task" || fb.createdInputs[1].InitialMessage != "Second background task" {
+		t.Fatalf("unexpected background thread inputs: %+v", fb.createdInputs)
+	}
+
+	m = sendKey(t, m, press('-', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected alt+- from draft mode to return to thr_1, got %q", m.ActiveThreadID())
+	}
+
+	m = typeText(t, m, "Follow up and move on")
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].ThreadID != "thr_1" || fb.sentMessages[0].Text != "Follow up and move on" {
+		t.Fatalf("expected message sent to thr_1, got %+v", fb.sentMessages)
+	}
+	if m.ActiveThreadID() != "thr_2" {
+		t.Fatalf("expected send-and-next to switch to waiting thread thr_2, got %q", m.ActiveThreadID())
+	}
+}
+
+func TestWorkingTriageBucketSeparatesBusyFromActionableThreads(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	fb.threads["thr_2"].Runs = []domain.Run{{ID: "run_busy", ThreadID: "thr_2", Ordinal: 1, Status: domain.RunStatusRunning}}
+	waiting := *fb.threads["thr_1"]
+	waiting.Thread.ID = "thr_wait"
+	waiting.Thread.Title = "Needs approval now"
+	waiting.Thread.Lineage = domain.ThreadLineage{RootThreadID: "thr_wait"}
+	waiting.Thread.UpdatedAt = now.Add(-5 * time.Minute)
+	waiting.UpdatedAt = waiting.Thread.UpdatedAt
+	waiting.Runs = []domain.Run{{ID: "run_wait", ThreadID: "thr_wait", Ordinal: 1, Status: domain.RunStatusRunning}}
+	waiting.RuntimeRequests = []domain.RuntimeRequest{{
+		ID:       "req_1",
+		ThreadID: "thr_wait",
+		Kind:     domain.RequestKindCommand,
+		Status:   domain.RuntimeRequestPending,
+		Prompt:   "Approve command?",
+	}}
+	fb.threads["thr_wait"] = &waiting
+
+	settledAt := now.Add(-time.Hour)
+	settled := *fb.threads["thr_1"]
+	settled.Thread.ID = "thr_settled"
+	settled.Thread.Title = "Done cleanup"
+	settled.Thread.Lineage = domain.ThreadLineage{RootThreadID: "thr_settled"}
+	settled.Thread.SettledAt = &settledAt
+	settled.Thread.UpdatedAt = settledAt
+	settled.UpdatedAt = settledAt
+	settled.Runs = nil
+	fb.threads["thr_settled"] = &settled
+
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	line := func(label string) int {
+		return slices.IndexFunc(strings.Split(screen(m), "\n"), func(row string) bool { return strings.Contains(row, label) })
+	}
+
+	m = leader(t, m, 'l')
+	activeHeader := line("Active")
+	waitRow := line("Needs approval now")
+	workingToggle := line("Working (1)")
+	settledHeader := line("Settled")
+	if activeHeader < 0 || waitRow <= activeHeader || workingToggle <= waitRow || settledHeader <= workingToggle {
+		t.Fatalf("expected Active -> waiting thread -> Working (1) -> Settled:\n%s", screen(m))
+	}
+	if line("Fix SQLite WAL lock") >= 0 {
+		t.Fatalf("expected running thread collapsed under Working (1) by default:\n%s", screen(m))
+	}
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(m.dialogs) == 0 {
+		t.Fatal("expected toggling Working bucket to keep the threads dialog open")
+	}
+	if busyRow := line("Fix SQLite WAL lock"); busyRow <= workingToggle || busyRow >= line("Settled") {
+		t.Fatalf("expected running thread expanded under Working above Settled:\n%s", screen(m))
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if line("Fix SQLite WAL lock") >= 0 {
+		t.Fatalf("expected second Enter on Working (1) to collapse running thread again:\n%s", screen(m))
+	}
+
+	m = typeText(t, m, "SQLite")
+	if line("Fix SQLite WAL lock") < 0 {
+		t.Fatalf("expected search to still find collapsed working thread:\n%s", screen(m))
+	}
+}

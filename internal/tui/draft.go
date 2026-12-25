@@ -169,7 +169,7 @@ func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
+func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, tea.Cmd) {
 	projectID := cmp.Or(m.draft.ProjectID, m.activeProjectID())
 	if projectID == "" && !m.draft.Scratch {
 		m = m.recover(restore{draft: draft})
@@ -196,7 +196,13 @@ func (m Model) submitDraftThread(draft composer.Draft) (Model, tea.Cmd) {
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
 	}
-	return m, m.createThreadCmd(input, restore{draft: draft, origin: m.origin(), hasOrigin: true})
+	origin := m.origin()
+	if background {
+		m.draft.Title = ""
+		m.draft.Branch = ""
+		m.recalculateLayout()
+	}
+	return m, m.createThreadCmd(input, restore{draft: draft, origin: origin, hasOrigin: true}, background)
 }
 
 func (m Model) scratchDraft(title string) (Model, tea.Cmd) {

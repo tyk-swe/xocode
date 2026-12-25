@@ -218,7 +218,7 @@ func (m Model) promptLines(width, height int) ([]string, int) {
 }
 
 func editsDraft(id keymap.ID) bool {
-	return id == keymap.InputStash || id == keymap.InputNewline || id == keymap.InputAlternate
+	return id == keymap.InputStash || id == keymap.InputNewline || id == keymap.InputAlternate || id == keymap.InputBackground
 }
 
 func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
@@ -278,7 +278,7 @@ func (m Model) implementPlan(action dock.PlanAction, key, markdown string) (Mode
 			InteractionMode: domain.InteractionModeDefault,
 			UseWorktree:     true,
 			InitialMessage:  prompt,
-		}, restore{plan: key})
+		}, restore{plan: key}, false)
 	default:
 		return m.withComposer(m.composer.SetValue(planRefinePrefix)), nil
 	}

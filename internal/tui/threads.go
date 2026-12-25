@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"time"
@@ -11,7 +12,97 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-const undoWindow = 5 * time.Second
+const (
+	undoWindow       = 5 * time.Second
+	maxThreadHistory = 64
+)
+
+type threadHistory struct {
+	stack []domain.ThreadID
+	index int
+	mru   []domain.ThreadID
+}
+
+func newThreadHistory() threadHistory {
+	return threadHistory{index: -1}
+}
+
+func (h threadHistory) current() domain.ThreadID {
+	if h.index < 0 || h.index >= len(h.stack) {
+		return ""
+	}
+	return h.stack[h.index]
+}
+
+func (h threadHistory) record(id domain.ThreadID) threadHistory {
+	if id == "" {
+		return h
+	}
+	next := h.touchMRU(id)
+	if next.current() == id {
+		return next
+	}
+	var stack []domain.ThreadID
+	if next.index >= 0 && next.index < len(next.stack) {
+		stack = slices.Clone(next.stack[:next.index+1])
+	}
+	stack = append(stack, id)
+	if len(stack) > maxThreadHistory {
+		stack = slices.Clone(stack[len(stack)-maxThreadHistory:])
+	}
+	next.stack = stack
+	next.index = len(stack) - 1
+	return next
+}
+
+func (h threadHistory) touchMRU(id domain.ThreadID) threadHistory {
+	if id == "" {
+		return h
+	}
+	mru := make([]domain.ThreadID, 0, min(len(h.mru)+1, maxThreadHistory))
+	mru = append(mru, id)
+	for _, existing := range h.mru {
+		if existing == id {
+			continue
+		}
+		if len(mru) >= maxThreadHistory {
+			break
+		}
+		mru = append(mru, existing)
+	}
+	h.mru = mru
+	return h
+}
+
+func (h threadHistory) remove(id domain.ThreadID) threadHistory {
+	if id == "" {
+		return h
+	}
+	mru := slices.DeleteFunc(slices.Clone(h.mru), func(existing domain.ThreadID) bool {
+		return existing == id
+	})
+	stack := make([]domain.ThreadID, 0, len(h.stack))
+	index := -1
+	for i, existing := range h.stack {
+		if existing == id {
+			continue
+		}
+		if len(stack) > 0 && stack[len(stack)-1] == existing {
+			if i <= h.index {
+				index = len(stack) - 1
+			}
+			continue
+		}
+		stack = append(stack, existing)
+		if i <= h.index {
+			index = len(stack) - 1
+		}
+	}
+	if len(stack) > 0 && index < 0 {
+		index = 0
+	}
+	return threadHistory{stack: stack, index: index, mru: mru}
+}
 
 type threadFlag uint8
 
@@ -188,6 +279,7 @@ func (m *Model) removeThread(id domain.ThreadID) {
 	m.search.invalidated = m.search.input.Query != ""
 	m.threads = removeShellByID(m.threads, id)
 	m.archivedThreads = removeShellByID(m.archivedThreads, id)
+	m.history = m.history.remove(id)
 	m.markSeen(id)
 }
 
@@ -226,4 +318,147 @@ func isWorkingThread(thread domain.ThreadShell) bool {
 	default:
 		return false
 	}
+}
+
+func (m Model) triageRank(thread domain.ThreadShell) int {
+	rank, _ := threadStateRank(thread)
+	return rank
+}
+
+func (m Model) activePriority(thread domain.ThreadShell) int {
+	switch {
+	case thread.PendingRuntimeRequest != nil:
+		return 0
+	case m.unread[thread.ID]:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func (m Model) triageOrderedThreads(includeArchived bool) []domain.ThreadShell {
+	sorted := domain.SortThreadShells(m.listedThreads(includeArchived))
+	slices.SortStableFunc(sorted, func(a, b domain.ThreadShell) int {
+		rankA, rankB := m.triageRank(a), m.triageRank(b)
+		if c := cmp.Compare(rankA, rankB); c != 0 {
+			return c
+		}
+		if rankA == 1 {
+			return cmp.Compare(m.activePriority(a), m.activePriority(b))
+		}
+		return 0
+	})
+	return sorted
+}
+
+func (m Model) waitingThreads() []domain.ThreadShell {
+	var waiting []domain.ThreadShell
+	for _, thread := range domain.SortThreadShells(m.listedThreads(false)) {
+		if thread.PendingRuntimeRequest != nil {
+			waiting = append(waiting, thread)
+		}
+	}
+	return waiting
+}
+
+func (m Model) cycleThread(step int) (Model, tea.Cmd) {
+	threads := m.triageOrderedThreads(false)
+	if len(threads) == 0 {
+		return m, m.setToast(toastInfo, "No threads to switch to")
+	}
+	idx := slices.IndexFunc(threads, func(t domain.ThreadShell) bool { return t.ID == m.activeThreadID })
+	if idx < 0 {
+		target := threads[0]
+		if step < 0 {
+			target = threads[len(threads)-1]
+		}
+		return m.selectThread(target.ID)
+	}
+	if len(threads) == 1 {
+		return m, m.setToast(toastInfo, "No other thread to switch to")
+	}
+	nextIdx := (idx + step%len(threads) + len(threads)) % len(threads)
+	return m.selectThread(threads[nextIdx].ID)
+}
+
+func (m Model) selectRecentThread() (Model, tea.Cmd) {
+	for _, id := range m.history.mru {
+		if id == m.activeThreadID {
+			continue
+		}
+		if thread, ok := m.findThread(id); ok && thread.DeletedAt == nil {
+			return m.selectThread(id)
+		}
+	}
+	for _, thread := range m.listedThreads(false) {
+		if thread.ID != m.activeThreadID {
+			return m.selectThread(thread.ID)
+		}
+	}
+	return m, m.setToast(toastInfo, "No recent thread to switch to")
+}
+
+func (m Model) navigateHistory(step int) (Model, tea.Cmd) {
+	if step == 0 || len(m.history.stack) == 0 {
+		return m, m.setToast(toastInfo, "No thread navigation history")
+	}
+	if step < 0 && m.activeThreadID == "" {
+		if cur := m.history.current(); cur != "" {
+			if thread, ok := m.findThread(cur); ok && thread.DeletedAt == nil {
+				m.history = m.history.touchMRU(cur)
+				return m.selectThreadWithHistory(cur, false)
+			}
+		}
+	}
+	idx := m.history.index + step
+	for idx >= 0 && idx < len(m.history.stack) {
+		id := m.history.stack[idx]
+		if id != m.activeThreadID {
+			if thread, ok := m.findThread(id); ok && thread.DeletedAt == nil {
+				m.history.index = idx
+				m.history = m.history.touchMRU(id)
+				return m.selectThreadWithHistory(id, false)
+			}
+		}
+		idx += step
+	}
+	if step < 0 {
+		return m, m.setToast(toastInfo, "No previous thread in history")
+	}
+	return m, m.setToast(toastInfo, "No forward thread in history")
+}
+
+func (m Model) selectNextWaitingThread() (Model, tea.Cmd) {
+	waiting := m.waitingThreads()
+	if len(waiting) == 0 {
+		return m, m.setToast(toastInfo, "No threads waiting for input")
+	}
+	if idx := slices.IndexFunc(waiting, func(t domain.ThreadShell) bool { return t.ID == m.activeThreadID }); idx >= 0 {
+		if len(waiting) == 1 {
+			return m, m.setToast(toastInfo, "Already on the only waiting thread")
+		}
+		return m.selectThread(waiting[(idx+1)%len(waiting)].ID)
+	}
+	return m.selectThread(waiting[0].ID)
+}
+
+func (m Model) nextActionableThread(exclude domain.ThreadID) (domain.ThreadID, bool) {
+	for _, thread := range m.waitingThreads() {
+		if thread.ID != exclude {
+			return thread.ID, true
+		}
+	}
+	ordered := m.triageOrderedThreads(false)
+	for _, match := range []func(domain.ThreadShell) bool{
+		func(t domain.ThreadShell) bool { return m.triageRank(t) == 1 && m.unread[t.ID] },
+		func(t domain.ThreadShell) bool { return m.triageRank(t) == 1 },
+		func(t domain.ThreadShell) bool { return true },
+	} {
+		for _, thread := range ordered {
+			if thread.ID != exclude && match(thread) {
+				return thread.ID, true
+			}
+		}
+	}
+	return "", false
 }
