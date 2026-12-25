@@ -167,6 +167,30 @@ type RunPreparation struct {
 	RunSetup     bool             `json:"runSetup,omitempty"`
 }
 
+type ThreadGoalStatus string
+
+const (
+	ThreadGoalActive    ThreadGoalStatus = "active"
+	ThreadGoalPaused    ThreadGoalStatus = "paused"
+	ThreadGoalCompleted ThreadGoalStatus = "completed"
+	ThreadGoalStopped   ThreadGoalStatus = "stopped"
+)
+
+const DefaultGoalMaxTurns = 10
+
+type ThreadGoal struct {
+	Criteria       string           `json:"criteria"`
+	Status         ThreadGoalStatus `json:"status"`
+	CompletedTurns int              `json:"completedTurns"`
+	MaxTurns       int              `json:"maxTurns"`
+	Summary        string           `json:"summary,omitempty"`
+	UpdatedAt      time.Time        `json:"updatedAt"`
+}
+
+func (g *ThreadGoal) IsActive() bool {
+	return g != nil && g.Status == ThreadGoalActive
+}
+
 type AppThread struct {
 	ID                     ThreadID                  `json:"id"`
 	ProjectID              ProjectID                 `json:"projectId"`
@@ -199,6 +223,7 @@ type AppThread struct {
 	SnoozedUntil           *time.Time                `json:"snoozedUntil,omitempty"`
 	Tags                   []string                  `json:"tags,omitempty"`
 	ToolOverrides          *ThreadToolOverrides      `json:"toolOverrides,omitempty"`
+	Goal                   *ThreadGoal               `json:"goal,omitempty"`
 	BackgroundWaits        []BackgroundWaitTask      `json:"backgroundWaits,omitempty"`
 	LinkedPullRequests     []ThreadLinkedPullRequest `json:"linkedPullRequests,omitempty"`
 	LinkedIssues           []ThreadLinkedIssue       `json:"linkedIssues,omitempty"`
@@ -412,6 +437,7 @@ type Run struct {
 	Notification               bool               `json:"notification,omitempty"`
 	CompletionTaskIDs          []NodeID           `json:"completionTaskIds,omitempty"`
 	ContinuesSessionID         *ProviderSessionID `json:"continuesSessionId,omitempty"`
+	GoalContinuation           bool               `json:"goalContinuation,omitempty"`
 	UsageLimitRetryCancelled   bool               `json:"usageLimitRetryCancelled,omitempty"`
 	ScheduledTaskID            ScheduledTaskID    `json:"scheduledTaskId,omitempty"`
 	FreshContext               bool               `json:"freshContext,omitempty"`
@@ -871,7 +897,7 @@ func (s Subagent) IsRunning() bool {
 }
 
 func (r Run) IsAutomatic() bool {
-	return r.Notification || r.DelegatedTaskID != nil || r.IsContinuation()
+	return r.Notification || r.DelegatedTaskID != nil || r.IsContinuation() || r.GoalContinuation
 }
 
 func (r Run) IsContinuation() bool {

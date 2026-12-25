@@ -33,6 +33,7 @@ const (
 	ThreadPin             ID = "thread.pin"
 	ThreadSettle          ID = "thread.settle"
 	ThreadAutoSettle      ID = "thread.auto-settle"
+	ThreadGoal            ID = "thread.goal"
 	ThreadArchive         ID = "thread.archive"
 	ThreadDelete          ID = "thread.delete"
 	ThreadFork            ID = "thread.fork"
@@ -193,6 +194,7 @@ var commands = []Command{
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
 	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle"},
+	{ID: ThreadGoal, Category: CategoryThread, Title: "Manage autonomous thread goal", Slash: "goal", Args: "[criteria|pause|resume|clear]"},
 	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive"},
 	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},

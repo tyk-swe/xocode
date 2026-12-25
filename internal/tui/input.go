@@ -267,6 +267,9 @@ func (m Model) statusRight() []string {
 			hints = append(hints, keyHint(palette, modeKey, "mode"))
 		}
 	}
+	if goal := m.activeGoal(); goal != nil && (goal.Status == domain.ThreadGoalActive || goal.Status == domain.ThreadGoalPaused) {
+		hints = append(hints, goalPill(palette, goal))
+	}
 	if len(m.backgroundOps) > 0 {
 		label := m.backgroundOps[len(m.backgroundOps)-1].title
 		if len(m.backgroundOps) > 1 {

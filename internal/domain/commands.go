@@ -24,6 +24,7 @@ const (
 	CmdThreadTitleRegenerate    CommandType = "thread.title.regenerate"
 	CmdThreadTitleGenerated     CommandType = "thread.title.generated"
 	CmdThreadToolOverridesSet   CommandType = "thread.tool-overrides.set"
+	CmdThreadGoalUpdate         CommandType = "thread.goal.update"
 	CmdThreadBackgroundWaitSet  CommandType = "thread.background-wait.set"
 	CmdThreadWorktreeAttach     CommandType = "thread.worktree.attach"
 	CmdThreadBranchSync         CommandType = "thread.branch.sync"
@@ -207,6 +208,25 @@ type ThreadAutoSettleCommand struct {
 	SettleOnPullRequestTerminal bool                      `json:"settleOnPullRequestTerminal"`
 	KeepThreadsWithPullRequests bool                      `json:"keepThreadsWithPullRequests"`
 	PullRequests                []ThreadLinkedPullRequest `json:"pullRequests,omitempty"`
+}
+
+type ThreadGoalAction string
+
+const (
+	ThreadGoalActionSet      ThreadGoalAction = "set"
+	ThreadGoalActionPause    ThreadGoalAction = "pause"
+	ThreadGoalActionResume   ThreadGoalAction = "resume"
+	ThreadGoalActionClear    ThreadGoalAction = "clear"
+	ThreadGoalActionComplete ThreadGoalAction = "complete"
+	ThreadGoalActionBlock    ThreadGoalAction = "blocked"
+)
+
+type ThreadGoalUpdateCommand struct {
+	BaseCommand
+	Action   ThreadGoalAction `json:"action"`
+	Criteria string           `json:"criteria,omitempty"`
+	MaxTurns int              `json:"maxTurns,omitempty"`
+	Summary  string           `json:"summary,omitempty"`
 }
 
 type ThreadReadMarkCommand struct {

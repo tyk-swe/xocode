@@ -67,7 +67,13 @@ func (CommandPolicy) NextQueuedRun(proj *domain.ThreadProjection) *domain.Run {
 			return &run
 		}
 	}
-	for _, run := range proj.QueuedPrompts() {
+	queued := proj.QueuedPrompts()
+	for _, run := range queued {
+		if !run.QueueHeld && !run.GoalContinuation {
+			return &run
+		}
+	}
+	for _, run := range queued {
 		if !run.QueueHeld {
 			return &run
 		}

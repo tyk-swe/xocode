@@ -111,6 +111,9 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		return settleErr
 	}
 	appContext, deliveries := collectTurnContext(&prepared, *run, deliveries, *userMsg)
+	if note, ok := goalContextNote(&prepared, *run); ok {
+		appContext = append(appContext, note)
+	}
 	if run.OutputSchema != nil && run.Output == nil {
 		note, err := outputInstructions(*run)
 		if err != nil {

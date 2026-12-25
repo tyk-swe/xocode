@@ -26,6 +26,7 @@ const (
 	EventThreadUnreadMarked           EventType = "thread.unread-marked"
 	EventThreadTagsUpdated            EventType = "thread.tags-updated"
 	EventThreadToolOverridesUpdated   EventType = "thread.tool-overrides-updated"
+	EventThreadGoalUpdated            EventType = "thread.goal-updated"
 	EventThreadBackgroundWaitsUpdated EventType = "thread.background-waits-updated"
 	EventThreadPullRequestsUpdated    EventType = "thread.pull-requests-updated"
 	EventThreadIssuesUpdated          EventType = "thread.issues-updated"

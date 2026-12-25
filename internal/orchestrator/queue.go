@@ -105,6 +105,7 @@ func (p CommandPolicy) promoteQueue(change *threadChange) error {
 
 type queuedMessage struct {
 	notification      bool
+	goalContinuation  bool
 	taskID            *domain.NodeID
 	message           domain.ConversationMessage
 	model             domain.ModelSelection
@@ -168,6 +169,7 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		OutputSchema:       queued.outputSchema,
 		DelegatedTaskID:    queued.taskID,
 		Notification:       queued.notification,
+		GoalContinuation:   queued.goalContinuation,
 		PermissionCeiling:  queued.ceiling,
 		RequestedAt:        now,
 	}

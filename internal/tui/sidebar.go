@@ -167,6 +167,7 @@ func (m Model) sidebarBody(width int) []string {
 		return lines
 	}
 	for _, section := range []sidebarSection{
+		m.goalSection(width),
 		m.contextSection(),
 		m.todoSection(width),
 		m.filesSection(width),
@@ -178,6 +179,19 @@ func (m Model) sidebarBody(width int) []string {
 		}
 	}
 	return lines
+}
+
+func (m Model) goalSection(width int) sidebarSection {
+	goal := m.activeGoal()
+	if goal == nil {
+		return sidebarSection{}
+	}
+	lines := []string{goalPill(m.palette, goal)}
+	lines = append(lines, styledLines(ui.Fg(m.palette.Text), wrapPlain(goal.Criteria, width))...)
+	if strings.TrimSpace(goal.Summary) != "" {
+		lines = append(lines, styledLines(ui.Fg(m.palette.Muted), wrapPlain(goal.Summary, width))...)
+	}
+	return sidebarSection{title: "Goal", lines: lines}
 }
 
 func (m Model) contextSection() sidebarSection {

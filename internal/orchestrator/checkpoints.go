@@ -401,11 +401,7 @@ func (p CommandPolicy) DecideCheckpointCaptureComplete(change *threadChange, cmd
 			if err := change.emit(domain.EventRunUpdated, *run, &run.ID, nil); err != nil {
 				return err
 			}
-			queueFirstTitle(change)
-			if err := p.promoteQueue(change); err != nil {
-				return err
-			}
-			return p.applyPendingSettle(change, domain.RunStatusCompleted)
+			return p.afterRunCompleted(change)
 		}
 	}
 	return nil
