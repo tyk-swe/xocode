@@ -49,6 +49,11 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key == reg.LeaderKey():
 		return m.arm(chordLeader, leaderTimeout)
 	case m.diff != nil:
+		if !m.diff.searching {
+			if id, ok := m.diffBinding(key); ok {
+				return m.run(id, SlashCommand{})
+			}
+		}
 		return m.handleDiffKey(msg)
 	}
 	if m.sidebarOverlaid() {

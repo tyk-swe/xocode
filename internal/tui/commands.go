@@ -100,11 +100,19 @@ func (m Model) binding(scope keymap.Scope, key string) (keymap.ID, bool) {
 	return command.ID, true
 }
 
+func (m Model) diffBinding(key string) (keymap.ID, bool) {
+	command, ok := m.registry().ForDiffKey(key, m.keyContext())
+	if !ok || !m.enabled(command.ID) {
+		return "", false
+	}
+	return command.ID, true
+}
+
 func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if sc.Name == "" {
 		return m.run(keymap.HelpOpen, sc)
 	}
-	command, ok := keymap.ForSlash(sc.Name)
+	command, ok := m.registry().ForSlash(sc.Name)
 	if !ok {
 		if sc.Name == "clear" && sc.Raw == "" && m.activeThreadID != "" {
 			m.freshContext = true
@@ -237,46 +245,60 @@ func (m Model) helpBody(width int) []string {
 			lines = append(lines, rows...)
 		}
 	}
-	leader := reg.LeaderKey()
 	for _, section := range paneHelp {
 		lines = append(lines, "", heading.Render(section.title))
-		for _, binding := range section.rows {
-			left := strings.ReplaceAll(binding[0], keymap.LeaderKey, leader)
-			lines = append(lines, row(left, binding[1]))
+		for _, entry := range section.rows {
+			left := entry.key
+			if entry.command != "" {
+				if cmd, ok := reg.Command(entry.command); ok {
+					parts := reg.DisplayBindings(cmd)
+					if cmd.Slash != "" {
+						parts = append(parts, "/"+cmd.Slash)
+					}
+					left = strings.Join(parts, ", ")
+				}
+			}
+			lines = append(lines, row(left, entry.description))
 		}
 	}
 	return lines
 }
 
+type paneHelpRow struct {
+	key         string
+	command     keymap.ID
+	description string
+}
+
 var paneHelp = []struct {
 	title string
-	rows  [][2]string
+	rows  []paneHelpRow
 }{
-	{title: "Composer and files", rows: [][2]string{
-		{"@", "Reference a file, thread, project or model"},
-		{"#, $, :", "PR, skill reference or editable skill instructions"},
-		{"ctrl+s in editor", "Save a multiline comment, quote or prompt"},
-		{"ctrl+f in threads", "Browse matching messages"},
-		{"alt+m in threads", "Open thread actions (rename, pin, settle, archive, delete)"},
-		{"alt+t in workflows", "Store, hooks, signals and filters"},
-		{"/attach <path>, paste", "Attach an image or file path to the prompt"},
-		{"/project add [path]", "Register a local directory as a project"},
-		{"ctrl+x t, /shell", "Suspend TUI and open $SHELL in the active workspace"},
-		{"/edit [path]", "Open a file picker or file in $VISUAL / $EDITOR"},
-		{"ctrl+x v, alt+e, /editor", "Edit the composer prompt in $VISUAL / $EDITOR"},
-		{"/exec <command>", "Run a workspace command and show bounded output"},
+	{title: "Composer and files", rows: []paneHelpRow{
+		{key: "@", description: "Reference a file, thread, project or model"},
+		{key: "#, $, :", description: "PR, skill reference or editable skill instructions"},
+		{key: "ctrl+s in editor", description: "Save a multiline comment, quote or prompt"},
+		{key: "ctrl+f in threads", description: "Browse matching messages"},
+		{key: "alt+m in threads", description: "Open thread actions (rename, pin, settle, archive, delete)"},
+		{key: "alt+t in workflows", description: "Store, hooks, signals and filters"},
+		{key: "/attach <path>, paste", description: "Attach an image or file path to the prompt"},
+		{key: "/project add [path]", description: "Register a local directory as a project"},
+		{command: keymap.ShellOpen, description: "Suspend TUI and open $SHELL in the active workspace"},
+		{key: "/edit [path]", description: "Open a file picker or file in $VISUAL / $EDITOR"},
+		{command: keymap.ComposerEditor, description: "Edit the composer prompt in $VISUAL / $EDITOR"},
+		{key: "/exec <command>", description: "Run a workspace command and show bounded output"},
 	}},
-	{title: "Transcript and context", rows: [][2]string{
-		{"click", "Expand a row, open a turn diff, or revert and fork from a prompt"},
-		{"alt+[/], alt+o", "Target a visible block and toggle it"},
-		{"ctrl+u/d, ctrl+↑↓", "Scroll transcript half a page or line by line"},
-		{"alt+j/k, alt+pgup/dn", "Scroll the docked sidebar"},
-		{"←→, 1-4, enter", "Choose an answer or approval option and confirm it"},
-		{"n, p and ], [ in diff", "Move between files and hunks"},
-		{"v, j/k, c in diff", "Select lines and add feedback"},
-		{"e, P in diff", "Edit comments or publish a public PR review"},
-		{"o in diff", "Open the selected diff file at the cursor line in $EDITOR"},
-		{"d, r in diff", "Choose the source, roll back a turn"},
+	{title: "Transcript and context", rows: []paneHelpRow{
+		{key: "click", description: "Expand a row, open a turn diff, or revert and fork from a prompt"},
+		{key: "alt+[/], alt+o", description: "Target a visible block and toggle it"},
+		{key: "ctrl+u/d, ctrl+↑↓", description: "Scroll transcript half a page or line by line"},
+		{key: "alt+j/k, alt+pgup/dn", description: "Scroll the docked sidebar"},
+		{key: "←→, 1-4, enter", description: "Choose an answer or approval option and confirm it"},
+		{key: "n, p and ], [ in diff", description: "Move between files and hunks"},
+		{key: "v, j/k, c in diff", description: "Select lines and add feedback"},
+		{key: "e, P in diff", description: "Edit comments or publish a public PR review"},
+		{key: "o in diff", description: "Open the selected diff file at the cursor line in $EDITOR"},
+		{key: "d, r in diff", description: "Choose the source, roll back a turn"},
 	}},
 }
 

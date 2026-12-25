@@ -45,7 +45,7 @@ func (m Model) exactProviderCommand() bool {
 	if !ok || sc.Name == "" || sc.Raw != "" || sc.Name == "clear" {
 		return false
 	}
-	_, local := keymap.ForSlash(sc.Name)
+	_, local := m.registry().ForSlash(sc.Name)
 	return !local && m.supportsCommand(sc.Name)
 }
 

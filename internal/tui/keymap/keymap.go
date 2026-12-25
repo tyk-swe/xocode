@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/tyk-swe/xocode/internal/config"
 )
 
 type ID string
@@ -353,6 +355,18 @@ func (w WhenExpr) Matches(ctx Context) bool {
 	return false
 }
 
+func (w WhenExpr) matchesWith(ctx Context, pred Predicate) bool {
+	for _, clause := range w.clauses {
+		if !matchClause(clause, ctx) {
+			continue
+		}
+		if slices.Contains(clause, Term{Predicate: pred}) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchClause(clause []Term, ctx Context) bool {
 	for _, term := range clause {
 		var val bool
@@ -536,6 +550,35 @@ func NewRegistry(opts Options) (*Registry, []string) {
 		}
 	}
 
+	var shadowed []ID
+	keptKeys := make([]keyBinding, 0, len(kbs))
+	hasInterruptBinding := false
+	for _, b := range kbs {
+		if b.command == AppInterrupt {
+			hasInterruptBinding = true
+		}
+		if b.key != leaderKey {
+			keptKeys = append(keptKeys, b)
+			continue
+		}
+		if b.command == AppInterrupt {
+			keptKeys = append(keptKeys, b)
+			if !slices.Contains(shadowed, b.command) {
+				shadowed = append(shadowed, b.command)
+				warnings = append(warnings, fmt.Sprintf("leader_key %q conflicts with %s", leaderKey, b.command))
+			}
+			continue
+		}
+		if !slices.Contains(shadowed, b.command) {
+			shadowed = append(shadowed, b.command)
+			warnings = append(warnings, fmt.Sprintf("leader_key %q shadows direct binding for %s", leaderKey, b.command))
+		}
+	}
+	kbs = keptKeys
+	if !hasInterruptBinding && leaderKey == "ctrl+c" {
+		warnings = append(warnings, fmt.Sprintf("leader_key %q conflicts with %s fallback", leaderKey, AppInterrupt))
+	}
+
 	for i := range cmds {
 		id := cmds[i].ID
 		var keys []string
@@ -579,20 +622,11 @@ func defaultKeyWhen(id ID, key string) WhenExpr {
 }
 
 func validKeyToken(tok string) bool {
-	if tok == "" || strings.ContainsAny(tok, " \t\r\n") {
-		return false
-	}
-	if len(tok) > 1 && (strings.HasPrefix(tok, "+") || strings.HasSuffix(tok, "+")) {
-		return false
-	}
-	return true
+	return config.ValidKeyToken(tok)
 }
 
 func normalizeKeyToken(s string) string {
-	if len(s) == 1 {
-		return s
-	}
-	return strings.ToLower(s)
+	return config.NormalizeKeyToken(s)
 }
 
 func parseRuleKey(raw, leaderKey string) (bool, string, bool) {
@@ -609,7 +643,7 @@ func parseRuleKey(raw, leaderKey string) (bool, string, bool) {
 		}
 		return false, k, true
 	case 2:
-		prefix := strings.ToLower(fields[0])
+		prefix := normalizeKeyToken(fields[0])
 		suffix := normalizeKeyToken(fields[1])
 		if (prefix == "leader" || prefix == "<leader>" || prefix == leaderKey) && validKeyToken(suffix) {
 			return true, suffix, true
@@ -648,6 +682,18 @@ func (r *Registry) Command(id ID) (Command, bool) {
 func (r *Registry) ForKey(scope Scope, key string, ctx Context) (Command, bool) {
 	for _, b := range r.keys {
 		if b.scope == scope && b.key == key && b.when.Matches(ctx) {
+			return r.Command(b.command)
+		}
+	}
+	return Command{}, false
+}
+
+func (r *Registry) ForDiffKey(key string, ctx Context) (Command, bool) {
+	if !ctx.DiffOpen {
+		return Command{}, false
+	}
+	for _, b := range r.keys {
+		if b.key == key && b.when.matchesWith(ctx, PredDiffOpen) {
 			return r.Command(b.command)
 		}
 	}

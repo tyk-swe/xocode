@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestRegistryCustomLeaderKey(t *testing.T) {
@@ -190,5 +192,115 @@ func TestRegistryCtrlEnterSendShortcutOmitsNewlineBinding(t *testing.T) {
 	}
 	if !slices.Contains(cmd.Keys, "shift+enter") || !slices.Contains(cmd.Keys, "ctrl+j") {
 		t.Fatalf("InputNewline.Keys should keep other newline keys: %v", cmd.Keys)
+	}
+}
+
+func TestRegistryCanonicalizesModifiersAndAliases(t *testing.T) {
+	t.Parallel()
+
+	reg, warnings := NewRegistry(Options{
+		LeaderKey: "Shift+Control+A",
+		Rules: []Rule{
+			{Key: "shift+ctrl+p", Command: CommandsOpen},
+			{Key: "Option+Control+Shift+G", Command: StatusOpen},
+			{Key: "shift+control+a j", Command: DiffOpen},
+		},
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+
+	wantLeader := tea.KeyPressMsg{Code: 'a', Mod: tea.ModCtrl | tea.ModShift}.String()
+	if reg.LeaderKey() != wantLeader {
+		t.Fatalf("LeaderKey() = %q, want %q", reg.LeaderKey(), wantLeader)
+	}
+
+	wantCmdKey := tea.KeyPressMsg{Code: 'p', Mod: tea.ModCtrl | tea.ModShift}.String()
+	if cmd, ok := reg.ForKey(Global, wantCmdKey, Context{}); !ok || cmd.ID != CommandsOpen {
+		t.Fatalf("ForKey(%q) = (%v, %v), want %s", wantCmdKey, cmd.ID, ok, CommandsOpen)
+	}
+
+	wantStatusKey := tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl | tea.ModAlt | tea.ModShift}.String()
+	if cmd, ok := reg.ForKey(Global, wantStatusKey, Context{}); !ok || cmd.ID != StatusOpen {
+		t.Fatalf("ForKey(%q) = (%v, %v), want %s", wantStatusKey, cmd.ID, ok, StatusOpen)
+	}
+
+	if cmd, ok := reg.ForLeader("j", Context{}); !ok || cmd.ID != DiffOpen {
+		t.Fatalf("ForLeader(j) = (%v, %v), want %s", cmd.ID, ok, DiffOpen)
+	}
+}
+
+func TestRegistryLeaderKeyCollisionWarnsAndStripsShadowedBinding(t *testing.T) {
+	t.Parallel()
+
+	reg, warnings := NewRegistry(Options{
+		LeaderKey: "ctrl+p",
+	})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "commands.open") {
+		t.Fatalf("expected leader collision warning for commands.open, got %v", warnings)
+	}
+	if _, ok := reg.ForKey(Global, "ctrl+p", Context{}); ok {
+		t.Fatal("shadowed ctrl+p direct binding should be stripped when leader_key is ctrl+p")
+	}
+	if got := reg.ShortcutFor(CommandsOpen); got != "" {
+		t.Fatalf("ShortcutFor(CommandsOpen) = %q, want empty", got)
+	}
+
+	resolved, warnings := NewRegistry(Options{
+		LeaderKey: "ctrl+p",
+		Rules: []Rule{
+			{Key: "ctrl+p", Command: CommandsOpen, Unbind: true},
+			{Key: "ctrl+k", Command: CommandsOpen},
+		},
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("expected no warning after unbinding conflicting key, got %v", warnings)
+	}
+	if got := resolved.ShortcutFor(CommandsOpen); got != "ctrl+k" {
+		t.Fatalf("ShortcutFor(CommandsOpen) = %q, want ctrl+k", got)
+	}
+
+	interruptConflict, warnings := NewRegistry(Options{
+		LeaderKey: "ctrl+c",
+	})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], string(AppInterrupt)) {
+		t.Fatalf("expected warning for leader_key conflicting with app.interrupt, got %v", warnings)
+	}
+	if !interruptConflict.IsInterruptKey("ctrl+c") {
+		t.Fatal("app.interrupt must remain active when leader_key conflicts with ctrl+c")
+	}
+}
+
+func TestRegistryForDiffKeyMatchesOnlyExplicitDiffOpenBindings(t *testing.T) {
+	t.Parallel()
+
+	reg, warnings := NewRegistry(Options{
+		Rules: []Rule{
+			{Key: "q", Command: StatusOpen, When: "diffOpen"},
+			{Key: "x", Command: DiffOpen, When: "diffOpen && !runActive"},
+			{Key: "j", Command: HelpOpen, When: "!diffOpen"},
+		},
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+
+	if _, ok := reg.ForDiffKey("ctrl+p", Context{DiffOpen: true}); ok {
+		t.Fatal("unconditional global binding must not match ForDiffKey")
+	}
+	if _, ok := reg.ForDiffKey("j", Context{DiffOpen: true}); ok {
+		t.Fatal("!diffOpen binding must not match ForDiffKey")
+	}
+	if _, ok := reg.ForDiffKey("q", Context{DiffOpen: false}); ok {
+		t.Fatal("ForDiffKey must not match when DiffOpen is false")
+	}
+	if cmd, ok := reg.ForDiffKey("q", Context{DiffOpen: true}); !ok || cmd.ID != StatusOpen {
+		t.Fatalf("ForDiffKey(q) = (%v, %v), want %s", cmd.ID, ok, StatusOpen)
+	}
+	if cmd, ok := reg.ForDiffKey("x", Context{DiffOpen: true, RunActive: false}); !ok || cmd.ID != DiffOpen {
+		t.Fatalf("ForDiffKey(x, idle) = (%v, %v), want %s", cmd.ID, ok, DiffOpen)
+	}
+	if _, ok := reg.ForDiffKey("x", Context{DiffOpen: true, RunActive: true}); ok {
+		t.Fatal("ForDiffKey(x, runActive) should not match when runActive is true")
 	}
 }

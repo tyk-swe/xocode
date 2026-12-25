@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gofrs/flock"
@@ -168,15 +169,76 @@ func ValidSendShortcut(v string) bool {
 	return v == SendShortcutEnter || v == SendShortcutCtrlEnter
 }
 
-func ValidLeaderKey(v string) bool {
+func ValidKeyToken(v string) bool {
 	trimmed := strings.TrimSpace(v)
 	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
 		return false
 	}
-	if len(trimmed) > 1 && (strings.HasPrefix(trimmed, "+") || strings.HasSuffix(trimmed, "+")) {
+	if len(trimmed) > 1 && (strings.HasPrefix(trimmed, "+") || strings.HasSuffix(trimmed, "+") || strings.Contains(trimmed, "++")) {
 		return false
 	}
 	return true
+}
+
+func ValidLeaderKey(v string) bool {
+	return ValidKeyToken(v)
+}
+
+func NormalizeKeyToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.Contains(trimmed, "+") {
+		if utf8.RuneCountInString(trimmed) <= 1 {
+			return trimmed
+		}
+		return strings.ToLower(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "+") || strings.HasSuffix(trimmed, "+") || strings.Contains(trimmed, "++") {
+		return strings.ToLower(trimmed)
+	}
+	parts := strings.Split(trimmed, "+")
+	key := strings.ToLower(parts[len(parts)-1])
+	var hasCtrl, hasAlt, hasShift, hasMeta, hasHyper, hasSuper bool
+	var unknown []string
+	for _, part := range parts[:len(parts)-1] {
+		switch strings.ToLower(part) {
+		case "ctrl", "control":
+			hasCtrl = true
+		case "alt", "option", "opt":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "meta":
+			hasMeta = true
+		case "hyper":
+			hasHyper = true
+		case "super", "cmd", "command":
+			hasSuper = true
+		default:
+			unknown = append(unknown, strings.ToLower(part))
+		}
+	}
+	out := make([]string, 0, len(parts))
+	if hasCtrl {
+		out = append(out, "ctrl")
+	}
+	if hasAlt {
+		out = append(out, "alt")
+	}
+	if hasShift {
+		out = append(out, "shift")
+	}
+	if hasMeta {
+		out = append(out, "meta")
+	}
+	if hasHyper {
+		out = append(out, "hyper")
+	}
+	if hasSuper {
+		out = append(out, "super")
+	}
+	out = append(out, unknown...)
+	out = append(out, key)
+	return strings.Join(out, "+")
 }
 
 type KeybindingRule struct {
@@ -193,7 +255,7 @@ type TUIConfig struct {
 }
 
 func (t TUIConfig) EffectiveLeaderKey() string {
-	if key := strings.ToLower(strings.TrimSpace(t.LeaderKey)); ValidLeaderKey(key) {
+	if key := NormalizeKeyToken(t.LeaderKey); ValidLeaderKey(key) {
 		return key
 	}
 	return DefaultLeaderKey
@@ -1075,7 +1137,7 @@ func validateCompaction(c CompactionConfig) error {
 
 func normalizeTUI(t TUIConfig) TUIConfig {
 	out := TUIConfig{
-		LeaderKey:    strings.ToLower(strings.TrimSpace(t.LeaderKey)),
+		LeaderKey:    NormalizeKeyToken(t.LeaderKey),
 		SendShortcut: strings.ToLower(strings.TrimSpace(t.SendShortcut)),
 	}
 	if len(t.Keybindings) > 0 {

@@ -982,6 +982,18 @@ when = "!diffOpen && composerEmpty"
 		t.Fatalf("expected tui.leader_key error, got %v", err)
 	}
 
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"Shift+Control+A\"\n"), 0o600))
+	canonical, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir canonical leader_key")
+	if canonical.TUI.LeaderKey != "ctrl+shift+a" || canonical.TUI.EffectiveLeaderKey() != "ctrl+shift+a" {
+		t.Fatalf("canonical leader_key = %q (effective %q), want ctrl+shift+a", canonical.TUI.LeaderKey, canonical.TUI.EffectiveLeaderKey())
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"ctrl++a\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
+		t.Fatalf("expected tui.leader_key error for empty modifier segment, got %v", err)
+	}
+
 	invalidCfg := DefaultConfig(dir)
 	invalidCfg.TUI.SendShortcut = "shift+enter"
 	if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {

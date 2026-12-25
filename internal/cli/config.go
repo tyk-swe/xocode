@@ -381,7 +381,7 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			cfg.TUI.LeaderKey = ""
 			return nil
 		}
-		leader := strings.ToLower(strings.TrimSpace(value))
+		leader := config.NormalizeKeyToken(value)
 		if !config.ValidLeaderKey(leader) {
 			return fmt.Errorf("invalid tui.leader_key %q", value)
 		}

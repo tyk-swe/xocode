@@ -85,7 +85,8 @@ func (m Model) homeBanner(width int) string {
 	}
 	warning := ui.Fg(m.palette.Warning)
 	if m.activeProjectID() == "" && !m.draft.Scratch {
-		return ui.Truncate(warning.Render("△ No project registered · /project add or ctrl+o"), width)
+		openKey := cmp.Or(m.registry().ShortcutFor(keymap.OpenProject), "/open")
+		return ui.Truncate(warning.Render("△ No project registered · /project add or "+openKey), width)
 	}
 	active := m.activeProvider()
 	if active == nil {
