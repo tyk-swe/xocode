@@ -99,6 +99,9 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 	if target.Status != domain.RuntimeRequestPending {
 		return fmt.Errorf("%w: runtime request %s is %s", ErrCommandRejected, cmd.RequestID, target.Status)
 	}
+	if (len(cmd.Attachments) > 0 || len(cmd.AnswerAttachments) > 0) && target.Kind != domain.RequestKindUserInput {
+		return fmt.Errorf("%w: attachments are only supported for user input requests", ErrCommandRejected)
+	}
 	if err := domain.CheckAttachmentLimits(cmd.Attachments); err != nil {
 		return fmt.Errorf("%w: %s", ErrCommandRejected, err.Error())
 	}

@@ -9165,4 +9165,127 @@ func TestQuestionDockAttachments(t *testing.T) {
 		m = nextAny.(Model)
 		assertScreen(t, m, []string{"at most 100 attachments", "keep my text"}, nil)
 	})
+
+	t.Run("stale async clipboard image from question dock never leaks into composer or another question", func(t *testing.T) {
+		t.Parallel()
+		extractClipboardMsg := func(t *testing.T, cmd tea.Cmd) clipboardImageMsg {
+			t.Helper()
+			if cmd == nil {
+				t.Fatal("expected async clipboard cmd")
+			}
+			msg := cmd()
+			if clip, ok := msg.(clipboardImageMsg); ok {
+				return clip
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					if sub == nil {
+						continue
+					}
+					if clip, ok := sub().(clipboardImageMsg); ok {
+						return clip
+					}
+				}
+			}
+			t.Fatalf("expected clipboardImageMsg, got %T", msg)
+			return clipboardImageMsg{}
+		}
+
+		req1 := domain.RuntimeRequest{
+			ID:       "req_q_stale_1",
+			ThreadID: "thr_1",
+			Kind:     domain.RequestKindUserInput,
+			Status:   domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{
+				{ID: "q1", Header: "Logs", Question: "Share logs?", AllowCustomAnswer: true, Required: true},
+			},
+		}
+		req2 := domain.RuntimeRequest{
+			ID:       "req_q_stale_2",
+			ThreadID: "thr_1",
+			Kind:     domain.RequestKindUserInput,
+			Status:   domain.RuntimeRequestPending,
+			Questions: []domain.UserInputQuestion{
+				{ID: "q2", Header: "Other", Question: "Share other?", AllowCustomAnswer: true, Required: true},
+			},
+		}
+
+		fb := newFakeBackend()
+		fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{req1}
+		m := bootWithOptions(t, fb, 120, 36,
+			WithInitialThread("thr_1"),
+			WithClipboardImageReader(fakeClipboardReader{data: samplePNG}),
+		)
+		defer m.Close()
+		m.promptShownAt = m.now().Add(-time.Second)
+
+		nextAny, cmd := m.Update(press('v', tea.ModCtrl))
+		m = nextAny.(Model)
+		clipMsg := extractClipboardMsg(t, cmd)
+		if clipMsg.questionRequestID != req1.ID {
+			t.Fatalf("clipboardImageMsg.questionRequestID = %q, want %q", clipMsg.questionRequestID, req1.ID)
+		}
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.prompt == nil || m.prompt.Editing() {
+			t.Fatalf("expected question dock to leave editing mode, got prompt=%T editing=%v", m.prompt, m.prompt != nil && m.prompt.Editing())
+		}
+		nextAny, dropCmd := m.Update(clipMsg)
+		m = nextAny.(Model)
+		if dropCmd != nil {
+			t.Fatal("expected stale clipboardImageMsg while not editing to return nil cmd")
+		}
+		if len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale clipboard image not to attach to composer, got %v", m.composer.Draft().Files())
+		}
+		if m.toastText != "" {
+			t.Fatalf("expected no toast when dropping stale clipboard image, got %q", m.toastText)
+		}
+
+		m.activeProj.RuntimeRequests = []domain.RuntimeRequest{req2}
+		m, _ = m.syncPrompt()
+		nextAny, dropCmd = m.Update(clipMsg)
+		m = nextAny.(Model)
+		if dropCmd != nil || m.toastText != "" || len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale clipboard image for %s to be ignored when %s is active (cmd=%v toast=%q composerFiles=%v)", req1.ID, req2.ID, dropCmd != nil, m.toastText, m.composer.Draft().Files())
+		}
+		assertScreen(t, m, []string{"Share other?"}, []string{"Attached:"})
+
+		m.activeProj.RuntimeRequests = nil
+		m, _ = m.syncPrompt()
+		if m.prompt != nil {
+			t.Fatalf("expected prompt to clear, got %T", m.prompt)
+		}
+		nextAny, dropCmd = m.Update(clipMsg)
+		m = nextAny.(Model)
+		if dropCmd != nil || m.toastText != "" || len(m.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale clipboard image after prompt closed to be dropped cleanly (cmd=%v toast=%q composerFiles=%v)", dropCmd != nil, m.toastText, m.composer.Draft().Files())
+		}
+
+		fbFallback := newFakeBackend()
+		fbFallback.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{req1}
+		mFallback := bootWithOptions(t, fbFallback, 120, 36,
+			WithInitialThread("thr_1"),
+			WithClipboardImageReader(fakeClipboardReader{err: ErrNoClipboardImage}),
+		)
+		defer mFallback.Close()
+		mFallback.promptShownAt = mFallback.now().Add(-time.Second)
+
+		nextAny, cmd = mFallback.Update(press('v', tea.ModCtrl))
+		mFallback = nextAny.(Model)
+		fallbackMsg := extractClipboardMsg(t, cmd)
+		if fallbackMsg.questionRequestID != req1.ID || fallbackMsg.fallback == nil {
+			t.Fatalf("expected fallback clipboardImageMsg targeting %s, got %+v", req1.ID, fallbackMsg)
+		}
+		mFallback.activeProj.RuntimeRequests = nil
+		mFallback, _ = mFallback.syncPrompt()
+		nextAny, dropCmd = mFallback.Update(fallbackMsg)
+		mFallback = nextAny.(Model)
+		if dropCmd != nil {
+			t.Fatal("expected stale question fallback key not to replay into composer")
+		}
+		if mFallback.toastText != "" || len(mFallback.composer.Draft().Files()) != 0 {
+			t.Fatalf("expected stale fallback message to leave composer untouched (toast=%q files=%v)", mFallback.toastText, mFallback.composer.Draft().Files())
+		}
+	})
 }

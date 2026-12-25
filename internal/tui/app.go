@@ -1457,7 +1457,11 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
-	if q, ok := m.prompt.(dock.Question); ok && q.Editing() {
+	if msg.questionRequestID != "" {
+		q, ok := m.prompt.(dock.Question)
+		if !ok || domain.RuntimeRequestID(q.Key()) != msg.questionRequestID || !q.Editing() {
+			return m, nil
+		}
 		if msg.err != nil {
 			if msg.fallback != nil && (errors.Is(msg.err, ErrNoClipboardImage) || errors.Is(msg.err, ErrNoClipboardTool)) {
 				next, cmd, _ := m.updatePrompt(*msg.fallback)

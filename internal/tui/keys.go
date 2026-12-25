@@ -95,7 +95,7 @@ func (m Model) handleEditorKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	if id, ok := m.binding(keymap.Composer, key); ok {
 		if id == keymap.InputPasteImage && key == "ctrl+v" {
 			fallback := msg
-			return m, m.pasteClipboardImageCmd(&fallback)
+			return m, m.pasteClipboardImageCmd(&fallback, "")
 		}
 		return m.run(id, SlashCommand{})
 	}

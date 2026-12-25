@@ -3129,4 +3129,49 @@ func TestRespondRuntimeRequestImportsAndCleansUpAttachments(t *testing.T) {
 	if len(entries) != 1 || entries[0].Name() != keptID {
 		t.Fatalf("expected rejected command's imported attachment to be cleaned up, leaving only %s, got %d entries", keptID, len(entries))
 	}
+
+	approvalReqID := domain.NewRuntimeRequestID()
+	adapter.EnqueueScript(mock.TurnScript{
+		Approval: &mock.ApprovalScript{
+			RequestID: approvalReqID,
+			Kind:      domain.RequestKindCommand,
+			Prompt:    "Run command?",
+		},
+		TextDeltas: []string{"Approved."},
+	})
+	sentApproval, err := owner.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdMessageDispatch),
+		Text:        "run",
+	})
+	check.NoError(t, err, "send approval message")
+	_, err = owner.Engine().Threads.WaitForCondition(ctx, created.Thread.ID, func(p domain.ThreadProjection) bool {
+		return slices.ContainsFunc(p.RuntimeRequests, func(r domain.RuntimeRequest) bool {
+			return r.ID == approvalReqID && r.Status == domain.RuntimeRequestPending
+		})
+	})
+	check.NoError(t, err, "wait for pending approval")
+
+	accept := domain.ApprovalAccept
+	if _, err := owner.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdRuntimeRequestRespond),
+		RequestID:   approvalReqID,
+		Decision:    &accept,
+	}, map[string][]string{"q1": {file2}}); err == nil {
+		t.Fatal("expected attachments on approval request to be rejected")
+	}
+
+	entries, err = os.ReadDir(filepath.Join(homeDir, "attachments"))
+	check.NoError(t, err, "read attachments dir after rejected approval attachment")
+	if len(entries) != 1 || entries[0].Name() != keptID {
+		t.Fatalf("expected rejected non-user-input attachment to be cleaned up, leaving only %s, got %d entries", keptID, len(entries))
+	}
+
+	_, err = owner.RespondRuntimeRequest(ctx, domain.RuntimeRequestRespondCommand{
+		BaseCommand: domain.NewBaseCommand(created.Thread.ID, domain.CmdRuntimeRequestRespond),
+		RequestID:   approvalReqID,
+		Decision:    &accept,
+	}, nil)
+	check.NoError(t, err, "approve without attachments")
+	_, _, err = owner.WaitForSentMessage(ctx, created.Thread.ID, sentApproval.MessageID)
+	check.NoError(t, err, "wait for approved turn completion")
 }

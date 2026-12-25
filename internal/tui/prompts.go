@@ -180,11 +180,12 @@ func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	}
 	if q, ok := m.prompt.(dock.Question); ok && q.Editing() {
 		if id, ok := m.binding(keymap.Composer, msg.String()); ok && id == keymap.InputPasteImage {
+			reqID := domain.RuntimeRequestID(q.Key())
 			if msg.String() == "ctrl+v" {
 				fallback := msg
-				return m, m.pasteClipboardImageCmd(&fallback)
+				return m, m.pasteClipboardImageCmd(&fallback, reqID)
 			}
-			return m, m.pasteClipboardImageCmd(nil)
+			return m, m.pasteClipboardImageCmd(nil, reqID)
 		}
 	}
 	m, cmd, handled := m.updatePrompt(msg)

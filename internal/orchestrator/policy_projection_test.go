@@ -1437,4 +1437,35 @@ func TestRuntimeRequestRespondAttachments(t *testing.T) {
 			t.Fatalf("expected RuntimeRequest attachment retained in projection, got %v", retained)
 		}
 	})
+
+	t.Run("rejects attachments on non-user-input requests", func(t *testing.T) {
+		for _, kind := range []domain.RequestKind{domain.RequestKindCommand, domain.RequestKindSecret} {
+			reqID := domain.NewRuntimeRequestID()
+			base := domain.ThreadProjection{
+				Thread: domain.AppThread{ID: tid, ProviderInstanceID: "mock"},
+				RuntimeRequests: []domain.RuntimeRequest{{
+					ID:                 reqID,
+					ThreadID:           tid,
+					Kind:               kind,
+					Status:             domain.RuntimeRequestPending,
+					ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "live"},
+				}},
+			}
+			accept := domain.ApprovalAccept
+			change := newThreadChange(base, domain.NewCommandID(), now)
+			err := p.DecideRuntimeRequestRespond(change, domain.RuntimeRequestRespondCommand{
+				BaseCommand:       domain.NewBaseCommand(tid, domain.CmdRuntimeRequestRespond),
+				RequestID:         reqID,
+				Decision:          &accept,
+				Attachments:       []domain.ChatAttachment{att1},
+				AnswerAttachments: map[string][]string{"q1": {att1.ID}},
+			}, caps)
+			if !errors.Is(err, ErrCommandRejected) {
+				t.Fatalf("kind %s: expected ErrCommandRejected, got %v", kind, err)
+			}
+			if len(change.events) != 0 || len(change.effects) != 0 {
+				t.Fatalf("kind %s: rejected command must emit no events or effects, got events=%d effects=%d", kind, len(change.events), len(change.effects))
+			}
+		}
+	})
 }
