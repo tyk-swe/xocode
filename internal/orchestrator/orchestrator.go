@@ -32,6 +32,7 @@ type EngineConfig struct {
 	Tools                ToolGateway
 	TextGen              TitleTextGenerator
 	GlobalHooks          func() []config.HookConfig
+	SessionEnv           SessionEnvResolver
 }
 
 type Engine struct {
@@ -99,7 +100,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		ctx:          ctx,
 		cancel:       cancel,
 	}
-	e.sessions = newSessionManager(e, cfg.Tools)
+	e.sessions = newSessionManager(e, cfg.Tools, cfg.SessionEnv)
 	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval)
 	leases := newWorkspaceLeases(e.worker.Wake)
 	e.Projects = Projects{

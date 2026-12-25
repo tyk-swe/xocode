@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -23,11 +24,34 @@ import (
 const ghTimeout = 30 * time.Second
 
 type GitHubClient struct {
-	Binary string
+	Binary   string
+	Accounts *GitHubAccountResolver
 }
 
 func NewGitHubClient() *GitHubClient {
 	return &GitHubClient{Binary: "gh"}
+}
+
+func remoteForPRTarget(target PullRequestIdentity) Remote {
+	host, repo := target.Host, target.Repository
+	if (host == "" || repo == "") && target.URL != "" {
+		if parsed, err := ParsePullRequestURL(target.URL); err == nil {
+			host = cmp.Or(host, parsed.Host)
+			repo = cmp.Or(repo, parsed.Repository)
+		}
+	}
+	if host == "" && repo == "" {
+		return Remote{}
+	}
+	return Remote{Kind: KindGitHub, Host: host, Repository: repo}
+}
+
+func remoteForIssueRef(keyOrURL string) Remote {
+	host, scope, _, err := ParseIssueURL(strings.TrimSpace(keyOrURL))
+	if err != nil || (host == "" && scope == "") {
+		return Remote{}
+	}
+	return Remote{Kind: KindGitHub, Host: host, Repository: scope}
 }
 
 func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([]byte, error) {
@@ -36,11 +60,22 @@ func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([
 
 func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []byte, args ...string) ([]byte, error) {
 	bin := cmp.Or(g.Binary, "gh")
+	var authEnv map[string]string
+	if g.Accounts != nil {
+		var err error
+		authEnv, err = g.Accounts.ResolveEnv(ctx, cwd, githubRemoteFromContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+	}
 	runCtx, cancel := context.WithTimeout(ctx, ghTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	if cwd != "" {
 		cmd.Dir = cwd
+	}
+	if len(authEnv) > 0 {
+		cmd.Env = mergeGitHubCommandEnv(os.Environ(), authEnv)
 	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -53,6 +88,9 @@ func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []b
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
+		}
+		if token := authEnv["GH_TOKEN"]; token != "" {
+			msg = redactSecret(msg, token)
 		}
 		return stdout.Bytes(), fmt.Errorf("gh %s: %s", strings.Join(args, " "), msg)
 	}
@@ -356,12 +394,13 @@ func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, ru
 }
 
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(target))
 	args, err := prArgs("view", target)
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
 	args = append(args, "--json", "number,url,title,state,isDraft,author,headRefName,baseRefName,headRefOid,mergeable,body,statusCheckRollup,comments,reviews,reviewDecision,closedAt,mergedAt")
-	out, err := g.runGH(ctx, cwd, args...)
+	out, err := g.runGH(ghCtx, cwd, args...)
 	if err != nil {
 		return PullRequestReadResult{}, err
 	}
@@ -399,7 +438,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 				})
 			}
 		case "threads":
-			threads, err := g.reviewThreads(ctx, cwd, res.PullRequestIdentity)
+			threads, err := g.reviewThreads(ghCtx, cwd, res.PullRequestIdentity)
 			if err != nil {
 				return PullRequestReadResult{}, err
 			}
@@ -414,7 +453,7 @@ func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullReques
 			if err != nil {
 				return PullRequestReadResult{}, err
 			}
-			diffOut, err := g.runGH(ctx, cwd, diffArgs...)
+			diffOut, err := g.runGH(ghCtx, cwd, diffArgs...)
 			if err != nil {
 				return PullRequestReadResult{}, err
 			}
@@ -738,6 +777,7 @@ func (p ghPullRequest) hasMoreChecks() bool {
 }
 
 func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(batch.PullRequestIdentity))
 	owner, name, err := validateGitHubRepo(batch.Repository)
 	if err != nil {
 		return nil, err
@@ -764,7 +804,7 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 	query := fmt.Sprintf("query(%s) { viewer { login } repository(owner: $owner, name: $name) { %s } }\n%s",
 		strings.Join(variables, ", "), strings.Join(fields, " "), pullRequestFragment)
 	args := slices.Concat([]string{"api", "graphql"}, host, []string{"-f", "owner=" + owner, "-f", "name=" + name}, headArgs, []string{"-f", "query=" + query})
-	out, runErr := g.runGH(ctx, cwd, args...)
+	out, runErr := g.runGH(ghCtx, cwd, args...)
 	var raw struct {
 		Data struct {
 			Viewer     struct{ Login string }     `json:"viewer"`
@@ -780,7 +820,7 @@ func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullReques
 		if !pr.hasMoreChecks() {
 			return result, true
 		}
-		full, err := g.ReadPR(ctx, cwd, result.PullRequestIdentity, nil)
+		full, err := g.ReadPR(ghCtx, cwd, result.PullRequestIdentity, nil)
 		if err != nil {
 			return PullRequestReadResult{}, false
 		}
@@ -909,6 +949,7 @@ func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePR
 }
 
 func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequestIdentity, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(in.Target))
 	ref, err := prRefArg(in.Target)
 	if err != nil {
 		return PullRequestIdentity{}, err
@@ -921,16 +962,16 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 		if !*in.Ready {
 			readyArgs = append(readyArgs, "--undo")
 		}
-		if _, err := g.runGH(ctx, in.Cwd, readyArgs...); err != nil {
+		if _, err := g.runGH(ghCtx, in.Cwd, readyArgs...); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	}
 	if in.State == "closed" {
-		if _, err := g.runGH(ctx, in.Cwd, "pr", "close", ref); err != nil {
+		if _, err := g.runGH(ghCtx, in.Cwd, "pr", "close", ref); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	} else if in.State == "open" {
-		if _, err := g.runGH(ctx, in.Cwd, "pr", "reopen", ref); err != nil {
+		if _, err := g.runGH(ghCtx, in.Cwd, "pr", "reopen", ref); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	}
@@ -949,7 +990,7 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 	editArgs = appendFlagValues(editArgs, "--remove-label", in.RemoveLabels)
 	editArgs = appendFlagValues(editArgs, "--add-reviewer", in.RequestReviewers)
 	if len(editArgs) > initialArgs {
-		if _, err := g.runGH(ctx, in.Cwd, editArgs...); err != nil {
+		if _, err := g.runGH(ghCtx, in.Cwd, editArgs...); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	}
@@ -957,6 +998,7 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 }
 
 func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullRequestIdentity, reviewThreadID, body string, resolved *bool) (bool, *bool, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(target))
 	replied := false
 	if body != "" {
 		if reviewThreadID != "" {
@@ -966,7 +1008,7 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 				return false, nil, err
 			}
 			replyArgs = append(replyArgs, "-f", "query="+replyMut, "-f", "id="+reviewThreadID, "-f", "body="+body)
-			if _, err := g.runGH(ctx, cwd, replyArgs...); err != nil {
+			if _, err := g.runGH(ghCtx, cwd, replyArgs...); err != nil {
 				return false, nil, err
 			}
 			replied = true
@@ -976,7 +1018,7 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 				return false, nil, err
 			}
 			args = append(args, "--body", body)
-			if _, err := g.runGH(ctx, cwd, args...); err != nil {
+			if _, err := g.runGH(ghCtx, cwd, args...); err != nil {
 				return false, nil, err
 			}
 			replied = true
@@ -992,7 +1034,7 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 			return replied, nil, err
 		}
 		resolveArgs = append(resolveArgs, "-f", "query="+mutation, "-f", "id="+reviewThreadID)
-		if _, err := g.runGH(ctx, cwd, resolveArgs...); err != nil {
+		if _, err := g.runGH(ghCtx, cwd, resolveArgs...); err != nil {
 			return replied, nil, err
 		}
 	}
@@ -1000,9 +1042,10 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 }
 
 func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequestIdentity, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(in.Target))
 	target := in.Target
 	if in.ExpectedHeadSHA != "" || (len(in.Comments) > 0 && (target.Repository == "" || target.Number == 0)) {
-		cur, err := g.ReadPR(ctx, in.Cwd, target, nil)
+		cur, err := g.ReadPR(ghCtx, in.Cwd, target, nil)
 		if err != nil {
 			return PullRequestIdentity{}, err
 		}
@@ -1082,7 +1125,7 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 			return PullRequestIdentity{}, err
 		}
 		apiArgs = append(apiArgs, endpoint, "--input", "-")
-		if _, err := g.runGHWithInput(ctx, in.Cwd, rawBody, apiArgs...); err != nil {
+		if _, err := g.runGHWithInput(ghCtx, in.Cwd, rawBody, apiArgs...); err != nil {
 			return PullRequestIdentity{}, err
 		}
 		return target, nil
@@ -1102,15 +1145,16 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 	if in.Body != "" {
 		args = append(args, "--body", in.Body)
 	}
-	if _, err := g.runGH(ctx, in.Cwd, args...); err != nil {
+	if _, err := g.runGH(ghCtx, in.Cwd, args...); err != nil {
 		return PullRequestIdentity{}, err
 	}
 	return target, nil
 }
 
 func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullRequestIdentity, *domain.PullRequestState, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(in.Target))
 	if in.ExpectedHeadSHA != "" {
-		cur, err := g.ReadPR(ctx, in.Cwd, in.Target, nil)
+		cur, err := g.ReadPR(ghCtx, in.Cwd, in.Target, nil)
 		if err != nil {
 			return PullRequestIdentity{}, nil, err
 		}
@@ -1140,7 +1184,7 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 	if in.Auto {
 		args = append(args, "--auto")
 	}
-	if _, err := g.runGH(ctx, in.Cwd, args...); err != nil {
+	if _, err := g.runGH(ghCtx, in.Cwd, args...); err != nil {
 		return PullRequestIdentity{}, nil, err
 	}
 	state := domain.PullRequestStateMerged
@@ -1153,18 +1197,20 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 type ghCheckLink struct{ Name, State, Link string }
 
 func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullRequestIdentity, check string, tailLines int) ([]CheckLogEntry, error) {
-	if tailLines <= 0 {
-		tailLines = 200
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(target))
+	limitLines := tailLines
+	if limitLines <= 0 {
+		limitLines = 200
 	}
-	if tailLines > 2000 {
-		tailLines = 2000
+	if limitLines > 2000 {
+		limitLines = 2000
 	}
 	args, err := prArgs("checks", target)
 	if err != nil {
 		return nil, err
 	}
 	args = append(args, "--json", "name,state,link")
-	out, err := g.runGH(ctx, cwd, args...)
+	out, err := g.runGH(ghCtx, cwd, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1193,8 +1239,8 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 			if err != nil {
 				return nil, err
 			}
-			if rawLog, err := g.runGH(ctx, cwd, logArgs...); err == nil {
-				log, cut := tailLog(string(rawLog), tailLines)
+			if rawLog, err := g.runGH(ghCtx, cwd, logArgs...); err == nil {
+				log, cut := tailLog(string(rawLog), limitLines)
 				logPtr, truncated = &log, cut
 			} else {
 				detail = fmt.Sprintf("%s, log unavailable: %v", c.State, err)
@@ -1212,12 +1258,13 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(target))
 	args, err := prArgs("checks", target)
 	if err != nil {
 		return nil, err
 	}
 	args = append(args, "--json", "name,state,link")
-	out, err := g.runGH(ctx, cwd, args...)
+	out, err := g.runGH(ghCtx, cwd, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1253,7 +1300,7 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 			if err != nil {
 				return nil, err
 			}
-			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
+			if _, err := g.runGH(ghCtx, cwd, rerunArgs...); err != nil {
 				msg := err.Error()
 				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
 			} else {
@@ -1270,7 +1317,7 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 			if err != nil {
 				return nil, err
 			}
-			if _, err := g.runGH(ctx, cwd, rerunArgs...); err != nil {
+			if _, err := g.runGH(ghCtx, cwd, rerunArgs...); err != nil {
 				msg := err.Error()
 				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
 			} else {
@@ -1305,11 +1352,12 @@ func (g *GitHubClient) ListIssues(ctx context.Context, cwd, state, query string,
 }
 
 func (g *GitHubClient) ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	ref, err := validateGitHubIssueRef(keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}
-	out, err := g.runGH(ctx, cwd, "issue", "view", "--json", "number,title,body,url,state,labels,assignees,updatedAt", "--", ref)
+	out, err := g.runGH(ghCtx, cwd, "issue", "view", "--json", "number,title,body,url,state,labels,assignees,updatedAt", "--", ref)
 	if err != nil {
 		return IssueItem{}, err
 	}
@@ -1373,6 +1421,7 @@ func (g *GitHubClient) CreateIssue(ctx context.Context, cwd, title, body string,
 }
 
 func (g *GitHubClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	if internal {
 		return IssueItem{}, unsupported(KindGitHub, "internal-only issue comments")
 	}
@@ -1380,28 +1429,29 @@ func (g *GitHubClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body str
 	if err != nil {
 		return IssueItem{}, err
 	}
-	if _, err := g.runGH(ctx, cwd, "issue", "comment", "--body", body, "--", ref); err != nil {
+	if _, err := g.runGH(ghCtx, cwd, "issue", "comment", "--body", body, "--", ref); err != nil {
 		return IssueItem{}, err
 	}
-	return g.ReadIssue(ctx, cwd, ref)
+	return g.ReadIssue(ghCtx, cwd, ref)
 }
 
 func (g *GitHubClient) SetIssueState(ctx context.Context, cwd, keyOrURL, state string) (IssueItem, error) {
+	ghCtx := withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	ref, err := validateGitHubIssueRef(keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
 	}
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "closed", "close":
-		if _, err := g.runGH(ctx, cwd, "issue", "close", "--", ref); err != nil {
+		if _, err := g.runGH(ghCtx, cwd, "issue", "close", "--", ref); err != nil {
 			return IssueItem{}, err
 		}
 	case "open", "reopen":
-		if _, err := g.runGH(ctx, cwd, "issue", "reopen", "--", ref); err != nil {
+		if _, err := g.runGH(ghCtx, cwd, "issue", "reopen", "--", ref); err != nil {
 			return IssueItem{}, err
 		}
 	default:
 		return IssueItem{}, fmt.Errorf("unsupported GitHub issue state %q (expected open or closed)", state)
 	}
-	return g.ReadIssue(ctx, cwd, ref)
+	return g.ReadIssue(ghCtx, cwd, ref)
 }

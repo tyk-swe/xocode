@@ -65,10 +65,11 @@ type NotificationHandler func(method string, params json.RawMessage)
 type TerminationHandler func(err error)
 
 type ProcessSpec struct {
-	Command string
-	Args    []string
-	Cwd     string
-	Env     map[string]string
+	Command  string
+	Args     []string
+	Cwd      string
+	Env      map[string]string
+	ExactEnv bool
 }
 
 type Transport struct {
@@ -108,6 +109,7 @@ func (t *Transport) processConfig(spec ProcessSpec) provider.LineProcessConfig {
 		Args:           spec.Args,
 		CWD:            spec.Cwd,
 		Env:            env,
+		ExactEnv:       spec.ExactEnv,
 		MaxLineBytes:   maxLineBytes,
 		StderrLimit:    maxStderrTailBytes,
 		CloseGrace:     closeGrace,

@@ -19,6 +19,7 @@ type LaunchOptions struct {
 	ExtraArgs []string
 	CWD       string
 	Env       []string
+	ExactEnv  bool
 }
 
 type RPCID struct {

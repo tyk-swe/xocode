@@ -332,6 +332,7 @@ func (r *Router) client(ctx context.Context, cwd string, remote Remote, trustedO
 }
 
 var envCredentialHelp = map[Kind]string{
+	KindGitHub:      "Set GH_TOKEN (and GH_HOST for GitHub Enterprise) or run gh auth login",
 	KindGitLab:      "Set GITLAB_HOST and GITLAB_TOKEN as for glab",
 	KindBitbucket:   "Set BITBUCKET_TOKEN to an API token or access token",
 	KindForgejo:     "Set GITEA_INSTANCE_URL and GITEA_TOKEN as for gt",

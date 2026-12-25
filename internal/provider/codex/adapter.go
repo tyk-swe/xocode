@@ -305,7 +305,8 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		Args:      a.cfg.Args,
 		ExtraArgs: a.cfg.ExtraArgs,
 		CWD:       cwd,
-		Env:       provider.WithLocalNoProxy(a.cfg.Env),
+		Env:       provider.WithLocalNoProxyExact(provider.MergeSessionEnv(a.cfg.Env, input.Env)),
+		ExactEnv:  true,
 	}, sess.handleProcessExit)
 	if err != nil {
 		cancel()
