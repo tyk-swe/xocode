@@ -62,6 +62,23 @@ func refPath(dir string, ref domain.SecretRef) (string, error) {
 	return filepath.Join(dir, clean+".secret"), nil
 }
 
+func ParseSecretRef(raw string) (domain.SecretRef, bool, error) {
+	trimmed := strings.TrimSpace(raw)
+	if isOnePasswordRef(trimmed) {
+		if _, err := parseOnePasswordRef(trimmed); err != nil {
+			return "", true, err
+		}
+		return domain.SecretRef(trimmed), true, nil
+	}
+	if strings.HasPrefix(trimmed, "sec_") {
+		if len(trimmed) <= len("sec_") || strings.ContainsAny(trimmed, `/\`) || strings.Contains(trimmed, "..") {
+			return "", true, fmt.Errorf("invalid secret ref %q", raw)
+		}
+		return domain.SecretRef(trimmed), true, nil
+	}
+	return "", false, nil
+}
+
 func (s *Store) Put(ctx context.Context, value string) (domain.SecretRef, error) {
 	if !isOnePasswordRef(value) {
 		return put(s.secretsDir, value)

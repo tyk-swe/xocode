@@ -320,7 +320,15 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 	discoverCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
 	defer cancel()
 
-	models, defaultSlug, err := discoverClaudeModelsLive(discoverCtx, a.cfg)
+	cfg := a.cfg
+	if env, err := a.resolvedEnv(discoverCtx); err == nil {
+		cfg.Env = env
+		cfg.EnvResolver = nil
+		cfg.RevealSecret = nil
+	} else {
+		return a.fallbackCatalog(), nil
+	}
+	models, defaultSlug, err := discoverClaudeModelsLive(discoverCtx, cfg)
 	if err != nil || len(models) == 0 {
 		return a.fallbackCatalog(), nil
 	}

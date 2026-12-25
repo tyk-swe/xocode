@@ -33,6 +33,7 @@ type Config struct {
 	Args           []string
 	Env            map[string]string
 	RevealSecret   provider.SecretRevealer
+	EnvResolver    func(context.Context) (map[string]string, error)
 	DefaultModel   string
 	Models         []string
 	Workdir        string
@@ -99,6 +100,13 @@ func (a *Adapter) WithRevealSecret(reveal provider.SecretRevealer) *Adapter {
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return a.cfg.Driver }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
+
+func (a *Adapter) resolvedEnv(ctx context.Context) (map[string]string, error) {
+	if a.cfg.EnvResolver != nil {
+		return a.cfg.EnvResolver(ctx)
+	}
+	return provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+}
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
@@ -342,7 +350,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if !a.profile().noTools {
 		openTools = input.Tools
 	}
-	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
 		return nil, &provider.AdapterError{
 			Driver:  a.cfg.Driver,
@@ -452,7 +460,7 @@ func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provide
 	listCtx, cancel := provider.WithDefaultTimeout(ctx, discoverDefaultTimeout)
 	defer cancel()
 
-	resolvedEnv, err := provider.ResolveEnvMap(listCtx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(listCtx)
 	if err != nil {
 		return nil, &provider.AdapterError{
 			Driver:  a.cfg.Driver,
@@ -528,7 +536,7 @@ func (a *Adapter) openAuthClient(ctx context.Context) (*Client, *InitializeRespo
 			cwd = wd
 		}
 	}
-	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -612,6 +620,7 @@ func (a *Adapter) Logout(ctx context.Context) error {
 	defer func() { _ = client.Close() }()
 	return client.AuthLogout(authCtx)
 }
+
 type Session struct {
 	adapter       *Adapter
 	driver        domain.ProviderDriverKind

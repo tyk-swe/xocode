@@ -315,7 +315,7 @@ func (a *Adapter) DiscoverModels(ctx context.Context) (provider.ModelCatalog, er
 		args = []string{"app-server", "--stdio"}
 	}
 
-	resolvedEnv, err := provider.ResolveEnvSlice(discoverCtx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(discoverCtx)
 	if err != nil {
 		return a.fallbackCatalog(), nil
 	}

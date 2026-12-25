@@ -209,7 +209,7 @@ func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, er
 		}
 	}
 
-	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
 		return liveProbeOutcome{}, err
 	}

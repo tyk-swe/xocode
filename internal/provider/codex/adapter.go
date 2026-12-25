@@ -26,6 +26,7 @@ type Config struct {
 	ExtraArgs         []string
 	Env               []string
 	RevealSecret      provider.SecretRevealer
+	EnvResolver       func(context.Context) ([]string, error)
 	SessionStoreKey   string
 	DefaultModel      string
 	Models            []string
@@ -58,6 +59,13 @@ func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.Instance
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverCodex }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 func (a *Adapter) NativeSessionStoreKey() string         { return a.cfg.SessionStoreKey }
+
+func (a *Adapter) resolvedEnv(ctx context.Context) ([]string, error) {
+	if a.cfg.EnvResolver != nil {
+		return a.cfg.EnvResolver(ctx)
+	}
+	return provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+}
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{
@@ -299,7 +307,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	sess.requests = provider.NewRuntimeRequests(&sess.mu, sess.emitter)
 	sess.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, sess.onCoalescedDelta)
 
-	resolvedEnv, err := provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
 		sess.coalescer.Close()
 		sess.emitter.Close()

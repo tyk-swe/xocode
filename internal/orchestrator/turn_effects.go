@@ -288,7 +288,7 @@ func (w *Runs) prepareTurnSession(
 		err          error
 	)
 
-	existing := activeProviderThreadForDriver(proj, modelSel.InstanceID, adapter.Driver())
+	existing := activeProviderThreadForAdapter(proj, adapter, w.registry)
 	current := resolveEffectProviderThread(proj, nil)
 	returning := current != nil && current.ScheduledSession && !run.IsScheduledSession()
 	if restarted && run.IsScheduledSession() {
@@ -374,7 +374,7 @@ func (w *Runs) prepareTurnSession(
 				RuntimePolicy:  &runtimePolicy,
 				Tools:          tools,
 			})
-			if err != nil && (errors.Is(err, provider.ErrNativeThreadUnavailable) || (!rolledOver && provider.IsContextOverflowError(err)) || crossInstanceReattach) {
+			if shouldFallbackToPortableOnResumeError(err, crossInstanceReattach) || (!rolledOver && provider.IsContextOverflowError(err)) {
 				resumeErr := err
 				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 					history := historyWithout(*change.proj, run.ID)
@@ -474,6 +474,61 @@ func countAttemptsForRun(proj *domain.ThreadProjection, runID domain.RunID) int 
 		}
 	}
 	return count
+}
+
+func shouldFallbackToPortableOnResumeError(err error, crossInstanceReattach bool) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, provider.ErrNativeThreadUnavailable) {
+		return true
+	}
+	if !crossInstanceReattach {
+		return false
+	}
+	if errors.Is(err, provider.ErrSessionStopped) ||
+		errors.Is(err, provider.ErrThreadInUse) ||
+		errors.Is(err, provider.ErrRequiresSignIn) ||
+		errors.Is(err, provider.ErrInterruptTimeout) {
+		return false
+	}
+	var ae *provider.AdapterError
+	if errors.As(err, &ae) {
+		if ae.Retryable {
+			return false
+		}
+		switch ae.Class {
+		case domain.FailureClassTransportError,
+			domain.FailureClassUsageLimit,
+			domain.FailureClassPermissionError:
+			return false
+		}
+	}
+	if errors.Is(err, provider.ErrUnsupported) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"not found",
+		"no rollout found",
+		"no such session",
+		"no such thread",
+		"unknown session",
+		"unknown thread",
+		"session unavailable",
+		"thread unavailable",
+		"incompatible account",
+		"different account",
+		"cannot resume",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func collectTurnContext(

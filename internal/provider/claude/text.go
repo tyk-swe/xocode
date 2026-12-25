@@ -22,9 +22,9 @@ func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (s
 	if err != nil {
 		return "", err
 	}
-	resolvedEnv, err := provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("claude text generation: resolve env: %w", err)
 	}
 	cmd := exec.CommandContext(ctx, bin, textArgs(a.cfg.ExtraArgs, req.Model)...)
 	cmd.Dir = os.TempDir()

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
@@ -1277,5 +1278,57 @@ func TestAtomicProviderSwitchAdjustsModesAndRejectsInvalidWithoutMutation(t *tes
 	}
 	if err := p.ValidateInteractionMode(domain.InteractionModePlan, "restricted", targetCaps); err == nil || !strings.Contains(err.Error(), "Plan") || strings.Contains(err.Error(), `"plan"`) {
 		t.Fatalf("expected human-readable label Plan without raw enum, got %v", err)
+	}
+}
+
+func TestActiveProviderThreadForAdapterChecksSessionStoreKeyAndResumeCapability(t *testing.T) {
+	t.Parallel()
+
+	ptID := domain.NewProviderThreadID()
+	proj := &domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                     domain.NewThreadID(),
+			ProviderInstanceID:     "claude-a",
+			ActiveProviderThreadID: &ptID,
+		},
+		ProviderThreads: []domain.ProviderThread{
+			{
+				ID:                 ptID,
+				ProviderInstanceID: "claude-a",
+				Driver:             domain.DriverClaude,
+				Status:             domain.ProviderThreadIdle,
+				NativeThreadRef: &domain.ProviderRef{
+					Strength: domain.NativeRefStrong,
+					NativeID: "native-123",
+				},
+			},
+		},
+	}
+
+	claudeA := mock.New(mock.WithInstanceID("claude-a"), mock.WithDriver(domain.DriverClaude))
+	claudeA.SetSessionStoreKey("/store/a")
+
+	claudeShared := mock.New(mock.WithInstanceID("claude-shared"), mock.WithDriver(domain.DriverClaude))
+	claudeShared.SetSessionStoreKey("/store/a")
+
+	claudeIsolated := mock.New(mock.WithInstanceID("claude-isolated"), mock.WithDriver(domain.DriverClaude))
+	claudeIsolated.SetSessionStoreKey("/store/b")
+
+	noResumeCaps := mock.DefaultCapabilities()
+	noResumeCaps.Turns.SupportsNativeResume = false
+	claudeNoResume := mock.New(mock.WithInstanceID("claude-no-resume"), mock.WithDriver(domain.DriverClaude), mock.WithCapabilities(noResumeCaps))
+	claudeNoResume.SetSessionStoreKey("/store/a")
+
+	reg := provider.NewRegistry()
+	check.NoError(t, reg.ReplaceAll([]provider.ProviderAdapter{claudeA, claudeShared, claudeIsolated, claudeNoResume}), "ReplaceAll")
+
+	if got := activeProviderThreadForAdapter(proj, claudeShared, reg); got == nil || got.ID != ptID {
+		t.Fatalf("expected shared-store adapter with native resume to match active thread %s, got %+v", ptID, got)
+	}
+	if got := activeProviderThreadForAdapter(proj, claudeIsolated, reg); got != nil {
+		t.Fatalf("expected isolated-store adapter not to match claude-a thread, got %+v", got)
+	}
+	if got := activeProviderThreadForAdapter(proj, claudeNoResume, reg); got != nil {
+		t.Fatalf("expected adapter without SupportsNativeResume not to match claude-a thread, got %+v", got)
 	}
 }

@@ -16,9 +16,9 @@ type textTurn struct {
 }
 
 func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (string, error) {
-	resolvedEnv, err := provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("codex text generation: resolve env: %w", err)
 	}
 	client, err := StartClient(ctx, LaunchOptions{
 		Binary:    a.cfg.Binary,

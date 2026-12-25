@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -141,5 +142,127 @@ func TestSameDriverMidThreadNativeReattachFallbackToPortableContext(t *testing.T
 	}
 	if !foundNotice {
 		t.Fatalf("expected TurnItemSystemNotice informing user of portable context fallback, items=%+v", after.TurnItems)
+	}
+}
+
+func TestSameDriverMidThreadNativeReattachDoesNotFallbackOnCancel(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	var resumeAttempts atomic.Int32
+	codexA := mock.New(mock.WithInstanceID("codex-a"), mock.WithDriver(domain.DriverCodex))
+	codexA.SetSessionStoreKey("codex:/shared/sessions")
+	codexB := mock.New(
+		mock.WithInstanceID("codex-b"),
+		mock.WithDriver(domain.DriverCodex),
+		mock.WithResumeHook(func(context.Context) error {
+			if resumeAttempts.Add(1) == 1 {
+				return context.Canceled
+			}
+			return nil
+		}),
+	)
+	codexB.SetSessionStoreKey("codex:/shared/sessions")
+
+	h := NewScenarioHarness(t, WithAdapters(codexA, codexB), WithDisableCheckpoints(true))
+
+	codexA.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Account A completed step 1."}})
+	created := h.CreateThread("Cancel reattach thread", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: "codex-a", Model: "gpt-5-codex"}
+	})
+	r1 := h.Send(created.Thread.ID, "Start step 1")
+	h.WaitForRun(created.Thread.ID, *r1.RunID)
+
+	before, _, err := h.Engine.Threads.GetThreadProjection(ctx, created.Thread.ID)
+	check.NoError(t, err, "GetThreadProjection before")
+	originalProviderThreadID := *before.Thread.ActiveProviderThreadID
+
+	sw, err := h.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
+		BaseCommand:    domain.NewBaseCommand(created.Thread.ID, domain.CmdProviderSwitch),
+		ModelSelection: domain.ModelSelection{InstanceID: "codex-b", Model: "gpt-5-codex"},
+	})
+	check.NoError(t, err, "SwitchProvider")
+	if sw.Strategy != handoff.StrategyNativeReattach {
+		t.Fatalf("expected StrategyNativeReattach, got %s", sw.Strategy)
+	}
+
+	r2 := h.Send(created.Thread.ID, "Cancelled resume attempt")
+	h.WaitForRun(created.Thread.ID, *r2.RunID)
+
+	afterCancel, _, err := h.Engine.Threads.GetThreadProjection(ctx, created.Thread.ID)
+	check.NoError(t, err, "GetThreadProjection after cancel")
+	if afterCancel.Thread.ActiveProviderThreadID == nil || *afterCancel.Thread.ActiveProviderThreadID != originalProviderThreadID {
+		t.Fatalf("expected active provider thread %s preserved on context.Canceled, got %v", originalProviderThreadID, afterCancel.Thread.ActiveProviderThreadID)
+	}
+	for _, pt := range afterCancel.ProviderThreads {
+		if pt.ID == originalProviderThreadID && (pt.Status == domain.ProviderThreadClosed || pt.Status == domain.ProviderThreadArchived) {
+			t.Fatalf("context.Canceled must not retire original provider thread %s (status=%s)", pt.ID, pt.Status)
+		}
+	}
+	if len(afterCancel.ContextHandoffs) != 0 {
+		t.Fatalf("context.Canceled must not trigger portable handoff, got %+v", afterCancel.ContextHandoffs)
+	}
+
+	codexB.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Account B resumed natively after cancel."}})
+	r3 := h.Send(created.Thread.ID, "Retry natively")
+	h.WaitForRun(created.Thread.ID, *r3.RunID)
+
+	bStarts := codexB.StartCalls()
+	if len(bStarts) != 1 {
+		t.Fatalf("expected 1 start call on codex-b after successful retry, got %d", len(bStarts))
+	}
+	if len(bStarts[0].AppContext) != 0 {
+		t.Fatalf("expected native resume with no portable handoff after retry, got %+v", bStarts[0].AppContext)
+	}
+}
+
+func TestIsolatedSessionStoreSwitchDoesNotCrossResume(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	var resumedIsolated atomic.Bool
+	claudeA := mock.New(mock.WithInstanceID("claude-a"), mock.WithDriver(domain.DriverClaude))
+	claudeA.SetSessionStoreKey("claude:/isolated/a")
+	claudeB := mock.New(
+		mock.WithInstanceID("claude-b"),
+		mock.WithDriver(domain.DriverClaude),
+		mock.WithResumeHook(func(context.Context) error {
+			resumedIsolated.Store(true)
+			return errors.New("unexpected cross-store resume")
+		}),
+	)
+	claudeB.SetSessionStoreKey("claude:/isolated/b")
+
+	h := NewScenarioHarness(t, WithAdapters(claudeA, claudeB), WithDisableCheckpoints(true))
+
+	claudeA.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Claude A answered."}})
+	created := h.CreateThread("Isolated accounts thread", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: "claude-a", Model: "claude-sonnet-4-6"}
+	})
+	r1 := h.Send(created.Thread.ID, "First turn on claude-a")
+	h.WaitForRun(created.Thread.ID, *r1.RunID)
+
+	sw, err := h.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
+		BaseCommand:    domain.NewBaseCommand(created.Thread.ID, domain.CmdProviderSwitch),
+		ModelSelection: domain.ModelSelection{InstanceID: "claude-b", Model: "claude-sonnet-4-6"},
+	})
+	check.NoError(t, err, "SwitchProvider isolated stores")
+	if sw.Strategy != handoff.StrategyPortableContext {
+		t.Fatalf("expected StrategyPortableContext across isolated session stores, got %s", sw.Strategy)
+	}
+
+	claudeB.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Claude B answered fresh."}})
+	r2 := h.Send(created.Thread.ID, "Continue on claude-b")
+	h.WaitForRun(created.Thread.ID, *r2.RunID)
+
+	if resumedIsolated.Load() {
+		t.Fatalf("claude-b with distinct SessionStoreKey must not call ResumeThread on claude-a's native thread")
+	}
+	bStarts := claudeB.StartCalls()
+	if len(bStarts) != 1 {
+		t.Fatalf("expected 1 start call on claude-b, got %d", len(bStarts))
+	}
+	if len(bStarts[0].AppContext) == 0 || !strings.Contains(bStarts[0].AppContext[0].Text, "Claude A answered.") {
+		t.Fatalf("expected portable handoff context for isolated store switch, got %+v", bStarts[0].AppContext)
 	}
 }

@@ -2,8 +2,10 @@ package orchestrator
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 func findRun(proj *domain.ThreadProjection, runID domain.RunID) *domain.Run {
@@ -23,18 +25,9 @@ func findCheckpoint(proj *domain.ThreadProjection, cpID domain.CheckpointID) *do
 }
 
 func activeProviderThread(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID) *domain.ProviderThread {
-	return activeProviderThreadForDriver(proj, instanceID, "")
-}
-
-func activeProviderThreadForDriver(proj *domain.ThreadProjection, instanceID domain.ProviderInstanceID, driver domain.ProviderDriverKind) *domain.ProviderThread {
 	if proj.Thread.ActiveProviderThreadID != nil {
-		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && !pt.ScheduledSession && !isRetired(*pt) {
-			if pt.ProviderInstanceID == instanceID {
-				return pt
-			}
-			if driver != "" && pt.Driver == driver && pt.NativeThreadRef != nil && pt.NativeThreadRef.Strength == domain.NativeRefStrong && pt.NativeThreadRef.NativeID != "" {
-				return pt
-			}
+		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && pt.ProviderInstanceID == instanceID && !pt.ScheduledSession && !isRetired(*pt) {
+			return pt
 		}
 	}
 	for _, pt := range slices.Backward(proj.ProviderThreads) {
@@ -47,6 +40,63 @@ func activeProviderThreadForDriver(proj *domain.ThreadProjection, instanceID dom
 		return &pt
 	}
 	return nil
+}
+
+func hasStrongNativeRef(pt *domain.ProviderThread) bool {
+	return pt != nil &&
+		pt.NativeThreadRef != nil &&
+		pt.NativeThreadRef.Strength == domain.NativeRefStrong &&
+		strings.TrimSpace(pt.NativeThreadRef.NativeID) != ""
+}
+
+func activeProviderThreadForAdapter(proj *domain.ThreadProjection, target provider.ProviderAdapter, registry *provider.Registry) *domain.ProviderThread {
+	if target == nil {
+		return nil
+	}
+	instanceID := target.InstanceID()
+	if proj.Thread.ActiveProviderThreadID != nil {
+		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && !pt.ScheduledSession && !isRetired(*pt) {
+			if pt.ProviderInstanceID == instanceID {
+				return pt
+			}
+			if target.Driver() != "" &&
+				pt.Driver == target.Driver() &&
+				target.Capabilities().Turns.SupportsNativeResume &&
+				hasStrongNativeRef(pt) {
+				targetKey := provider.SessionStoreKey(target)
+				if targetKey != "" && registry != nil {
+					if srcAdapter, ok := registry.Get(pt.ProviderInstanceID); ok && provider.SessionStoreKey(srcAdapter) == targetKey {
+						return pt
+					}
+				}
+			}
+		}
+	}
+	return activeProviderThread(proj, instanceID)
+}
+
+func activeProviderThreadForSwitch(
+	proj *domain.ThreadProjection,
+	srcInst domain.ProviderInstanceID,
+	srcDriver domain.ProviderDriverKind,
+	srcStoreKey string,
+	activeStoreKey string,
+) *domain.ProviderThread {
+	if proj.Thread.ActiveProviderThreadID != nil {
+		if pt := findProviderThread(proj, *proj.Thread.ActiveProviderThreadID); pt != nil && !pt.ScheduledSession && !isRetired(*pt) {
+			if pt.ProviderInstanceID == srcInst {
+				return pt
+			}
+			if srcDriver != "" &&
+				pt.Driver == srcDriver &&
+				strings.TrimSpace(srcStoreKey) != "" &&
+				strings.TrimSpace(srcStoreKey) == strings.TrimSpace(activeStoreKey) &&
+				hasStrongNativeRef(pt) {
+				return pt
+			}
+		}
+	}
+	return activeProviderThread(proj, srcInst)
 }
 
 func isRetired(thread domain.ProviderThread) bool {

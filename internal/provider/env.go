@@ -98,7 +98,7 @@ func ResolveCodexBaseHome(configDir string, env map[string]string) string {
 func ResolveCodexSessionStoreKey(configDir, shadowHome string, env map[string]string) string {
 	if sh := ExpandPath(shadowHome); sh != "" {
 		sessionsPath := filepath.Join(sh, "sessions")
-		if _, err := os.Lstat(sessionsPath); err == nil {
+		if info, err := os.Stat(sessionsPath); err == nil && info.IsDir() {
 			return canonicalPath(sessionsPath)
 		}
 		base := ResolveCodexBaseHome(configDir, env)
@@ -122,12 +122,24 @@ func PrepareCodexShadowHome(shadowHome, baseHome string) (string, error) {
 		return "", fmt.Errorf("create codex sessions directory %s: %w", baseSessions, err)
 	}
 	shadowSessions := filepath.Join(sh, "sessions")
-	if _, err := os.Lstat(shadowSessions); err != nil {
-		if !os.IsNotExist(err) {
-			return "", fmt.Errorf("inspect codex shadow sessions %s: %w", shadowSessions, err)
+	linfo, lerr := os.Lstat(shadowSessions)
+	if lerr != nil {
+		if !os.IsNotExist(lerr) {
+			return "", fmt.Errorf("inspect codex shadow sessions %s: %w", shadowSessions, lerr)
 		}
 		if err := os.Symlink(baseSessions, shadowSessions); err != nil {
 			return "", fmt.Errorf("link codex shadow sessions %s -> %s: %w", shadowSessions, baseSessions, err)
+		}
+	} else {
+		sinfo, serr := os.Stat(shadowSessions)
+		if serr != nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("codex shadow sessions symlink %s is broken: %w", shadowSessions, serr)
+			}
+			return "", fmt.Errorf("stat codex shadow sessions %s: %w", shadowSessions, serr)
+		}
+		if !sinfo.IsDir() {
+			return "", fmt.Errorf("codex shadow sessions path %s is not a directory", shadowSessions)
 		}
 	}
 	return canonicalPath(shadowSessions), nil

@@ -14,9 +14,9 @@ import (
 )
 
 func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (string, error) {
-	resolvedEnv, err := provider.ResolveEnvMap(ctx, a.cfg.Env, a.cfg.RevealSecret)
+	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
-		return "", fmt.Errorf("acp text generation: %w", err)
+		return "", fmt.Errorf("acp text generation: resolve env: %w", err)
 	}
 	cwd := cmp.Or(strings.TrimSpace(a.cfg.Workdir), os.TempDir())
 	tr, err := SpawnTransport(ctx, ProcessSpec{

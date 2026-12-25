@@ -92,3 +92,22 @@ func TestPrepareCodexShadowHomeNeverOverwritesExistingUserSessions(t *testing.T)
 		t.Fatalf("existing user file was altered or lost: data=%q err=%v", string(data), err)
 	}
 }
+
+func TestPrepareCodexShadowHomeRejectsBrokenSymlink(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	baseHome := filepath.Join(tmp, "codex-base")
+	shadowHome := filepath.Join(tmp, "codex-shadow")
+	if err := os.MkdirAll(shadowHome, 0o700); err != nil {
+		t.Fatalf("mkdir shadow home: %v", err)
+	}
+	brokenTarget := filepath.Join(tmp, "missing-target", "sessions")
+	if err := os.Symlink(brokenTarget, filepath.Join(shadowHome, "sessions")); err != nil {
+		t.Fatalf("symlink broken sessions: %v", err)
+	}
+
+	if _, err := PrepareCodexShadowHome(shadowHome, baseHome); err == nil {
+		t.Fatalf("expected error for broken shadow sessions symlink, got nil")
+	}
+}

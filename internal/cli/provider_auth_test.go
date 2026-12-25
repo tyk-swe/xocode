@@ -1,12 +1,16 @@
 package cli_test
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/secrets"
@@ -127,5 +131,113 @@ func TestCLIProviderLoginAndLogoutCLIWrapper(t *testing.T) {
 	logText := string(logBytes)
 	if !strings.Contains(logText, "login|"+claudeDir) || !strings.Contains(logText, "logout|"+claudeDir) {
 		t.Fatalf("expected fake-claude login and logout invoked with CLAUDE_CONFIG_DIR=%s, got:\n%s", claudeDir, logText)
+	}
+}
+
+func TestCLIProviderAddSecretEnvPreservesOpAndSecRefs(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	opRef := "op://vault/item/field"
+	secRef := "sec_existing-reference-123"
+
+	mustRunCLI(t, homeDir, nil,
+		"provider", "add", "claude-op",
+		"--driver", "claude",
+		"--secret-env", "ANTHROPIC_API_KEY="+opRef,
+		"--secret-env", "EXTRA_SECRET="+secRef,
+	)
+
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("config.LoadFromDir: %v", err)
+	}
+	entry, ok := cfg.Providers["claude-op"]
+	if !ok {
+		t.Fatalf("expected claude-op in config")
+	}
+	if got := entry.SecretEnv["ANTHROPIC_API_KEY"]; got != domain.SecretRef(opRef) {
+		t.Fatalf("expected ANTHROPIC_API_KEY=%q stored directly, got %q", opRef, got)
+	}
+	if got := entry.SecretEnv["EXTRA_SECRET"]; got != domain.SecretRef(secRef) {
+		t.Fatalf("expected EXTRA_SECRET=%q stored directly, got %q", secRef, got)
+	}
+
+	secretsDir := filepath.Join(homeDir, config.SecretsDirName)
+	if entries, err := os.ReadDir(secretsDir); err == nil && len(entries) != 0 {
+		t.Fatalf("expected no local secret files created for op:// or sec_ refs, found %d", len(entries))
+	}
+
+	if _, _, err := runCLI(t, homeDir, nil,
+		"provider", "add", "claude-bad-op",
+		"--driver", "claude",
+		"--secret-env", "ANTHROPIC_API_KEY=op://incomplete",
+	); err == nil {
+		t.Fatalf("expected error for malformed op:// reference")
+	}
+}
+
+func TestCLIProviderLoginTerminalAuthRequiresConfirmationAndOmitsSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake binary test runs on unix")
+	}
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	markerPath := filepath.Join(homeDir, "term-auth.log")
+	authCmd := filepath.Join(homeDir, "fake-term-auth")
+	if err := os.WriteFile(authCmd, []byte("#!/bin/sh\necho \"$1|$OTHER_SECRET\" >> "+markerPath+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake-term-auth: %v", err)
+	}
+
+	fakeACP := filepath.Join(homeDir, "fake-acp")
+	acpScript := "#!/bin/sh\nwhile IFS= read -r line; do\n" +
+		"case \"$line\" in\n" +
+		"*'\"method\":\"initialize\"'*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"authMethods\":[{\"id\":\"term\",\"name\":\"Terminal Sign In\",\"type\":\"terminal\",\"_meta\":{\"terminal-auth\":{\"command\":\"" + authCmd + "\",\"args\":[\"login-now\"]}}}]}}' ;;\n" +
+		"esac\n" +
+		"done\n"
+	if err := os.WriteFile(fakeACP, []byte(acpScript), 0o755); err != nil {
+		t.Fatalf("write fake-acp: %v", err)
+	}
+
+	mustRunCLI(t, homeDir, nil,
+		"provider", "add", "acp-term",
+		"--driver", "acp",
+		"--command", fakeACP,
+		"--secret-env", "OTHER_SECRET=top-secret-must-not-leak",
+	)
+
+	runLoginWithInput := func(input string) (string, error) {
+		var stdout, stderr bytes.Buffer
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		root := cli.NewRootCommand(cli.WithStreams(&stdout, &stderr))
+		root.SetIn(strings.NewReader(input))
+		root.SetArgs([]string{"--home", homeDir, "provider", "login", "acp-term"})
+		err := root.ExecuteContext(ctx)
+		return stdout.String(), err
+	}
+
+	outDecline, err := runLoginWithInput("n\n")
+	if err == nil {
+		t.Fatalf("expected declined terminal-auth confirmation to fail, stdout:\n%s", outDecline)
+	}
+	if !strings.Contains(outDecline, authCmd) || !strings.Contains(outDecline, "login-now") {
+		t.Fatalf("expected confirmation prompt to show exact command and args, got:\n%s", outDecline)
+	}
+	if _, statErr := os.Stat(markerPath); !os.IsNotExist(statErr) {
+		t.Fatalf("terminal-auth command must not execute when declined")
+	}
+
+	outConfirm, err := runLoginWithInput("y\n")
+	if err != nil {
+		t.Fatalf("expected confirmed terminal-auth to succeed, err=%v\nstdout:\n%s", err, outConfirm)
+	}
+	logged, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read term-auth.log: %v", err)
+	}
+	if strings.TrimSpace(string(logged)) != "login-now|" {
+		t.Fatalf("expected terminal-auth invoked with arg and without OTHER_SECRET, got %q", string(logged))
 	}
 }

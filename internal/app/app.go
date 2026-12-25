@@ -248,7 +248,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, onePassword); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
-	if a.registry, err = buildRegistry(ctx, cfg, a.secrets, oc.extraAdapters); err != nil {
+	if a.registry, err = buildRegistry(cfg, a.secrets, oc.extraAdapters); err != nil {
 		return nil, err
 	}
 	if a.attachments, err = attachment.New(cfg.HomeDir); err != nil {
@@ -537,7 +537,7 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 func (a *App) prepareProviderReloadLocked(next config.Config) (preparedProviderReload, error) {
 	locals := next.DiscoverLocalProviders()
 	effective := next.WithLocalProviders(locals)
-	adapters, err := buildAdapters(context.Background(), effective, a.secrets, a.extraAdapters)
+	adapters, err := buildAdapters(effective, a.secrets, a.extraAdapters)
 	if err != nil {
 		return preparedProviderReload{}, err
 	}
@@ -1040,8 +1040,8 @@ func (a *App) DeleteTempSecret(_ context.Context, path string) error {
 	return a.secrets.DeleteTempFile(path)
 }
 
-func buildRegistry(ctx context.Context, cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) (*provider.Registry, error) {
-	adapters, err := buildAdapters(ctx, cfg, secretStore, extra)
+func buildRegistry(cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) (*provider.Registry, error) {
+	adapters, err := buildAdapters(cfg, secretStore, extra)
 	if err != nil {
 		return nil, err
 	}
@@ -1075,28 +1075,30 @@ func (a *App) isRepoConfigTrusted(ctx context.Context, repoRoot, trustHash strin
 	return false
 }
 
+func hasExplicitGitHubTokenSecretEnv(secretEnv map[string]domain.SecretRef) bool {
+	for k, ref := range secretEnv {
+		if strings.TrimSpace(string(ref)) == "" {
+			continue
+		}
+		switch k {
+		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) resolveSessionEnv(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error) {
 	if a == nil || a.githubAccounts == nil || strings.TrimSpace(cwd) == "" {
 		return nil, nil
 	}
-	if prov, ok := a.Config().Providers[instanceID]; ok && provider.HasExplicitGitHubTokenMap(prov.Env) {
+	if prov, ok := a.Config().Providers[instanceID]; ok && (provider.HasExplicitGitHubTokenMap(prov.Env) || hasExplicitGitHubTokenSecretEnv(prov.SecretEnv)) {
 		return nil, nil
 	}
 	return a.githubAccounts.ResolveEnv(ctx, cwd, forge.Remote{})
 }
 
-func sortedEnvSlice(envMap map[string]string) []string {
-	if len(envMap) == 0 {
-		return nil
-	}
-	env := make([]string, 0, len(envMap))
-	for _, k := range slices.Sorted(maps.Keys(envMap)) {
-		env = append(env, k+"="+envMap[k])
-	}
-	return env
-}
-
-func buildAdapters(ctx context.Context, cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
+func buildAdapters(cfg config.Config, secretStore *secrets.Store, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
 	var reveal provider.SecretRevealer
 	if secretStore != nil {
 		reveal = secretStore.Reveal
@@ -1107,8 +1109,27 @@ func buildAdapters(ctx context.Context, cfg config.Config, secretStore *secrets.
 		if !p.IsEnabled() {
 			continue
 		}
-		envMap, sessionStoreKey := resolveProviderEnvBestEffort(ctx, p, secretStore)
-		env := sortedEnvSlice(envMap)
+		envMap, sessionStoreKey := resolveProviderStaticEnv(p)
+		env := FormatEnvOverrides(envMap)
+		var cliEnvResolver func(context.Context) ([]string, error)
+		var acpEnvResolver func(context.Context) (map[string]string, error)
+		if len(p.SecretEnv) > 0 {
+			pCopy := p
+			cliEnvResolver = func(ctx context.Context) ([]string, error) {
+				resolved, _, err := ResolveProviderEnv(ctx, pCopy, secretStore)
+				if err != nil {
+					return nil, err
+				}
+				return FormatEnvOverrides(resolved), nil
+			}
+			acpEnvResolver = func(ctx context.Context) (map[string]string, error) {
+				resolved, _, err := ResolveProviderEnv(ctx, pCopy, secretStore)
+				if err != nil {
+					return nil, err
+				}
+				return resolved, nil
+			}
+		}
 		var adapter provider.ProviderAdapter
 		switch p.Driver {
 		case domain.DriverClaude:
@@ -1119,6 +1140,7 @@ func buildAdapters(ctx context.Context, cfg config.Config, secretStore *secrets.
 				ExtraArgs:       slices.Clone(p.Args),
 				Env:             env,
 				RevealSecret:    reveal,
+				EnvResolver:     cliEnvResolver,
 				SessionStoreKey: sessionStoreKey,
 				DefaultModel:    p.DefaultModel,
 				Models:          slices.Clone(p.Models),
@@ -1131,6 +1153,7 @@ func buildAdapters(ctx context.Context, cfg config.Config, secretStore *secrets.
 				ExtraArgs:       slices.Clone(p.Args),
 				Env:             env,
 				RevealSecret:    reveal,
+				EnvResolver:     cliEnvResolver,
 				SessionStoreKey: sessionStoreKey,
 				DefaultModel:    p.DefaultModel,
 				Models:          slices.Clone(p.Models),
@@ -1139,9 +1162,20 @@ func buildAdapters(ctx context.Context, cfg config.Config, secretStore *secrets.
 			if !p.Driver.SpeaksACP() {
 				return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
 			}
-			resolved := p
-			resolved.Env = envMap
-			adapter = acp.NewAdapterFromConfig(id, resolved).WithRevealSecret(reveal)
+			adapter = acp.NewAdapter(acp.Config{
+				InstanceID:   id,
+				DisplayName:  p.DisplayName,
+				Command:      p.Command,
+				Args:         slices.Clone(p.Args),
+				Env:          maps.Clone(envMap),
+				RevealSecret: reveal,
+				EnvResolver:  acpEnvResolver,
+				DefaultModel: p.DefaultModel,
+				Models:       slices.Clone(p.Models),
+				Workdir:      p.Workdir,
+				Driver:       p.Driver,
+				AuthMethod:   p.AuthMethod,
+			})
 		}
 		adapters = append(adapters, adapter)
 	}

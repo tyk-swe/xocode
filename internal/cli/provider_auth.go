@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/charmbracelet/x/term"
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
@@ -94,17 +95,28 @@ func newProviderAddCmd(st *rootState) *cobra.Command {
 
 			var secretEnv map[string]domain.SecretRef
 			if len(secretPairs) > 0 {
-				secretStore, err := secrets.New(homeDir, secrets.NewOnePassword(os.Getenv))
-				if err != nil {
-					return err
-				}
+				var secretStore *secrets.Store
 				secretEnv = make(map[string]domain.SecretRef, len(secretPairs))
 				for k, v := range secretPairs {
-					ref, err := secretStore.Put(cmd.Context(), v)
+					ref, isRef, err := secrets.ParseSecretRef(v)
+					if err != nil {
+						return fmt.Errorf("invalid secret reference for %s: %w", k, err)
+					}
+					if isRef {
+						secretEnv[k] = ref
+						continue
+					}
+					if secretStore == nil {
+						secretStore, err = secrets.New(homeDir, secrets.NewOnePassword(os.Getenv))
+						if err != nil {
+							return err
+						}
+					}
+					stored, err := secretStore.Put(cmd.Context(), v)
 					if err != nil {
 						return fmt.Errorf("store secret for %s: %w", k, err)
 					}
-					secretEnv[k] = ref
+					secretEnv[k] = stored
 				}
 			}
 
@@ -158,7 +170,7 @@ func newProviderAddCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&defaultModelFlag, "default-model", "", "Default model ID")
 	cmd.Flags().StringArrayVar(&modelsFlag, "model", nil, "Configured model ID (repeatable)")
 	cmd.Flags().StringArrayVar(&envFlag, "env", nil, "Environment variable in KEY=VALUE format (repeatable)")
-	cmd.Flags().StringArrayVar(&secretEnvFlag, "secret-env", nil, "Secret-backed environment variable in KEY=VALUE or KEY=op://... format (stored in secret store)")
+	cmd.Flags().StringArrayVar(&secretEnvFlag, "secret-env", nil, "Secret-backed environment variable in KEY=VALUE, KEY=sec_..., or KEY=op://... format")
 	cmd.Flags().StringVar(&configDirFlag, "config-dir", "", "Isolated config directory (CLAUDE_CONFIG_DIR for claude, base CODEX_HOME for codex)")
 	cmd.Flags().StringVar(&shadowHomeFlag, "shadow-home", "", "Codex shadow home directory (isolates credentials while sharing session history)")
 	cmd.Flags().StringVar(&workdirFlag, "workdir", "", "Optional default working directory")
@@ -208,18 +220,31 @@ func newProviderLoginCmd(st *rootState) *cobra.Command {
 				}
 				switch {
 				case chosen.Command != "":
-					if err := runInteractiveCommand(cmd, chosen.Command, chosen.Args, plan.Env, plan.Dir); err != nil {
+					if err := confirmTerminalAuthCommand(cmd, id, chosen.Command, chosen.Args); err != nil {
+						return err
+					}
+					isoOverrides, _, err := app.ProviderIsolationEnvOverrides(pcfg)
+					if err != nil {
+						return err
+					}
+					if err := runInteractiveCommand(cmd, chosen.Command, chosen.Args, app.FormatEnvOverrides(isoOverrides), plan.Dir); err != nil {
 						return fmt.Errorf("%s auth command failed: %w", id, err)
 					}
 					authRes.MethodID = chosen.ID
-				case chosen.EnvVar != "" && !envHasKey(plan.Env, chosen.EnvVar):
+				case chosen.EnvVar != "" && !providerHasEnvVar(pcfg, chosen.EnvVar):
 					token, err := promptSecretValue(cmd, chosen.EnvVar)
 					if err != nil {
 						return err
 					}
-					ref, err := secretStore.Put(cmd.Context(), token)
+					ref, isRef, err := secrets.ParseSecretRef(token)
 					if err != nil {
-						return fmt.Errorf("store secret for %s: %w", chosen.EnvVar, err)
+						return fmt.Errorf("invalid secret reference for %s: %w", chosen.EnvVar, err)
+					}
+					if !isRef {
+						ref, err = secretStore.Put(cmd.Context(), token)
+						if err != nil {
+							return fmt.Errorf("store secret for %s: %w", chosen.EnvVar, err)
+						}
 					}
 					if _, err := mutateConfig(cmd, cfg.HomeDir, func(c *config.Config) error {
 						p, ok := c.ProviderForEdit(id)
@@ -318,28 +343,32 @@ func newProviderLogoutCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			envMap, _, err := app.ResolveProviderEnv(cmd.Context(), pcfg, secretStore)
-			if err != nil {
-				return err
-			}
-			var env []string
-			if len(envMap) > 0 {
-				env = provider.MergeEnv(nil, envMap)
-			}
 			switch pcfg.Driver {
 			case domain.DriverClaude:
+				overrides, _, err := app.ProviderIsolationEnvOverrides(pcfg)
+				if err != nil {
+					return err
+				}
 				bin := cmp.Or(strings.TrimSpace(pcfg.Command), "claude")
-				if err := runInteractiveCommand(cmd, bin, []string{"logout"}, env, strings.TrimSpace(pcfg.Workdir)); err != nil {
+				if err := runInteractiveCommand(cmd, bin, []string{"logout"}, app.FormatEnvOverrides(overrides), strings.TrimSpace(pcfg.Workdir)); err != nil {
 					return fmt.Errorf("%s logout failed: %w", id, err)
 				}
 			case domain.DriverCodex:
+				overrides, _, err := app.ProviderIsolationEnvOverrides(pcfg)
+				if err != nil {
+					return err
+				}
 				bin := cmp.Or(strings.TrimSpace(pcfg.Command), "codex")
-				if err := runInteractiveCommand(cmd, bin, []string{"logout"}, env, strings.TrimSpace(pcfg.Workdir)); err != nil {
+				if err := runInteractiveCommand(cmd, bin, []string{"logout"}, app.FormatEnvOverrides(overrides), strings.TrimSpace(pcfg.Workdir)); err != nil {
 					return fmt.Errorf("%s logout failed: %w", id, err)
 				}
 			default:
 				if !pcfg.Driver.SpeaksACP() {
 					return fmt.Errorf("provider %q (driver %q) does not support logout", id, pcfg.Driver)
+				}
+				envMap, _, err := app.ResolveProviderEnv(cmd.Context(), pcfg, secretStore)
+				if err != nil {
+					return err
 				}
 				resolved := pcfg
 				resolved.Env = envMap
@@ -376,18 +405,55 @@ func loadProviderForAuth(homeDir string, id domain.ProviderInstanceID) (config.C
 	return saved, secretStore, pcfg, nil
 }
 
-func runInteractiveCommand(cmd *cobra.Command, binary string, args, env []string, dir string) error {
+func runInteractiveCommand(cmd *cobra.Command, binary string, args, envOverrides []string, dir string) error {
 	c := exec.CommandContext(cmd.Context(), binary, args...)
 	c.Stdin = cmd.InOrStdin()
 	c.Stdout = cmd.OutOrStdout()
 	c.Stderr = cmd.ErrOrStderr()
-	if len(env) > 0 {
-		c.Env = env
+	if len(envOverrides) > 0 {
+		overrides := make(map[string]string, len(envOverrides))
+		for _, entry := range envOverrides {
+			if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
+				overrides[k] = v
+			}
+		}
+		c.Env = provider.MergeEnv(os.Environ(), overrides)
 	}
 	if dir != "" {
 		c.Dir = dir
 	}
 	return c.Run()
+}
+
+func formatCommandDisplay(binary string, args []string) string {
+	parts := make([]string, 0, 1+len(args))
+	parts = append(parts, quoteCommandPart(binary))
+	for _, arg := range args {
+		parts = append(parts, quoteCommandPart(arg))
+	}
+	return strings.Join(parts, " ")
+}
+
+func quoteCommandPart(s string) string {
+	if s == "" || strings.ContainsAny(s, " \t\n\"'") {
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+func confirmTerminalAuthCommand(cmd *cobra.Command, id domain.ProviderInstanceID, binary string, args []string) error {
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Agent %q requested running a local command to sign in:\n  %s\nRun this command? [y/N]: ", id, formatCommandDisplay(binary, args))
+	reader := bufio.NewReader(cmd.InOrStdin())
+	raw, err := reader.ReadString('\n')
+	if err != nil && err != io.EOF {
+		return fmt.Errorf("read confirmation for %s auth command: %w", id, err)
+	}
+	answer := strings.ToLower(strings.TrimSpace(raw))
+	if answer != "y" && answer != "yes" {
+		return fmt.Errorf("cancelled terminal auth command for %s", id)
+	}
+	return nil
 }
 
 func pickACPAuthMethod(cmd *cobra.Command, id domain.ProviderInstanceID, methods []provider.AuthMethodInfo, explicit string) (provider.AuthMethodInfo, error) {
@@ -422,6 +488,9 @@ func pickACPAuthMethod(cmd *cobra.Command, id domain.ProviderInstanceID, methods
 		if m.Description != "" {
 			line += " - " + m.Description
 		}
+		if m.Command != "" {
+			line += " (runs: " + formatCommandDisplay(m.Command, m.Args) + ")"
+		}
 		fmt.Fprintln(out, line)
 	}
 	fmt.Fprintf(out, "Enter choice [1-%d]: ", len(methods))
@@ -446,11 +515,23 @@ func pickACPAuthMethod(cmd *cobra.Command, id domain.ProviderInstanceID, methods
 }
 
 func promptSecretValue(cmd *cobra.Command, envVar string) (string, error) {
-	fmt.Fprintf(cmd.OutOrStdout(), "Enter value for %s (stored securely in secret store): ", envVar)
-	reader := bufio.NewReader(cmd.InOrStdin())
-	raw, err := reader.ReadString('\n')
-	if err != nil && err != io.EOF {
-		return "", fmt.Errorf("read secret %s: %w", envVar, err)
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Enter value for %s (stored securely in secret store): ", envVar)
+	var raw string
+	if f, ok := cmd.InOrStdin().(*os.File); ok && term.IsTerminal(f.Fd()) {
+		b, err := term.ReadPassword(f.Fd())
+		fmt.Fprintln(out)
+		if err != nil {
+			return "", fmt.Errorf("read secret %s: %w", envVar, err)
+		}
+		raw = string(b)
+	} else {
+		reader := bufio.NewReader(cmd.InOrStdin())
+		line, err := reader.ReadString('\n')
+		if err != nil && err != io.EOF {
+			return "", fmt.Errorf("read secret %s: %w", envVar, err)
+		}
+		raw = line
 	}
 	val := strings.TrimSpace(raw)
 	if val == "" {
@@ -459,14 +540,14 @@ func promptSecretValue(cmd *cobra.Command, envVar string) (string, error) {
 	return val, nil
 }
 
-func envHasKey(env []string, key string) bool {
-	prefix := key + "="
-	for _, entry := range env {
-		if strings.HasPrefix(entry, prefix) && strings.TrimSpace(strings.TrimPrefix(entry, prefix)) != "" {
-			return true
-		}
+func providerHasEnvVar(pcfg config.ProviderInstanceConfig, key string) bool {
+	if strings.TrimSpace(pcfg.Env[key]) != "" {
+		return true
 	}
-	return false
+	if strings.TrimSpace(string(pcfg.SecretEnv[key])) != "" {
+		return true
+	}
+	return strings.TrimSpace(os.Getenv(key)) != ""
 }
 
 func probeProviderAfterAuth(ctx context.Context, st *rootState, cmd *cobra.Command, id domain.ProviderInstanceID, pcfg config.ProviderInstanceConfig, secretStore *secrets.Store) provider.ProbeResult {

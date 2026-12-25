@@ -334,13 +334,22 @@ func (e *Transfers) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitc
 			return SwitchProviderResult{}, err
 		}
 		caps := targetAdapter.Capabilities()
+		var activeStoreKey string
+		if state.target.proj.Thread.ActiveProviderThreadID != nil {
+			if pt := findProviderThread(state.target.proj, *state.target.proj.Thread.ActiveProviderThreadID); pt != nil && !pt.ScheduledSession && !isRetired(*pt) {
+				if activeAdapter, ok := e.registry.Get(pt.ProviderInstanceID); ok {
+					activeStoreKey = provider.SessionStoreKey(activeAdapter)
+				}
+			}
+		}
 		return e.policy.DecideProviderSwitchWithEndpoints(state.target, cmd, ProviderSwitchEndpoints{
-			SourceDriver:          sourceAdapter.Driver(),
-			SourceInstanceID:      sourceAdapter.InstanceID(),
-			SourceSessionStoreKey: provider.SessionStoreKey(sourceAdapter),
-			TargetDriver:          targetAdapter.Driver(),
-			TargetSessionStoreKey: provider.SessionStoreKey(targetAdapter),
-			TargetCapabilities:    caps,
+			SourceDriver:                sourceAdapter.Driver(),
+			SourceInstanceID:            sourceAdapter.InstanceID(),
+			SourceSessionStoreKey:       provider.SessionStoreKey(sourceAdapter),
+			ActiveThreadSessionStoreKey: activeStoreKey,
+			TargetDriver:                targetAdapter.Driver(),
+			TargetSessionStoreKey:       provider.SessionStoreKey(targetAdapter),
+			TargetCapabilities:          caps,
 		}, e.effectiveHandoffBudget(caps))
 	})
 	if err != nil {
@@ -355,12 +364,13 @@ func (e *Transfers) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitc
 }
 
 type ProviderSwitchEndpoints struct {
-	SourceDriver          domain.ProviderDriverKind
-	SourceInstanceID      domain.ProviderInstanceID
-	SourceSessionStoreKey string
-	TargetDriver          domain.ProviderDriverKind
-	TargetSessionStoreKey string
-	TargetCapabilities    domain.ProviderCapabilities
+	SourceDriver                domain.ProviderDriverKind
+	SourceInstanceID            domain.ProviderInstanceID
+	SourceSessionStoreKey       string
+	ActiveThreadSessionStoreKey string
+	TargetDriver                domain.ProviderDriverKind
+	TargetSessionStoreKey       string
+	TargetCapabilities          domain.ProviderCapabilities
 }
 
 func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.ProviderSwitchCommand, srcInst domain.ProviderInstanceID, caps domain.ProviderCapabilities, maxChars int) (SwitchProviderResult, error) {
@@ -410,7 +420,7 @@ func (p CommandPolicy) DecideProviderSwitchWithEndpoints(change *threadChange, c
 		}
 	}
 
-	srcPT := activeProviderThreadForDriver(proj, srcInst, endpoints.SourceDriver)
+	srcPT := activeProviderThreadForSwitch(proj, srcInst, endpoints.SourceDriver, endpoints.SourceSessionStoreKey, endpoints.ActiveThreadSessionStoreKey)
 	resolution := handoff.ResolveProviderSwitchStrategy(handoff.ProviderSwitchStrategyInput{
 		SourceProjection:      proj,
 		SourceDriver:          endpoints.SourceDriver,

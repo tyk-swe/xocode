@@ -253,6 +253,56 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 		m = sendKey(t, m, press(tea.KeyEnter))
 		assertScreen(t, m, []string{"Sign in to copilot-acp", "GitHub OAuth", "GitHub Token"}, nil)
 	})
+
+	t.Run("acp terminal-auth requires explicit confirmation before executing command", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{
+						ID:      "term-login",
+						Name:    "Terminal Sign In",
+						Type:    "terminal",
+						Command: "gh",
+						Args:    []string{"auth", "login", "--web"},
+					},
+				},
+			}, nil
+		}
+		var executedCmd string
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		m.execProcess = func(c *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			executedCmd = strings.Join(c.Args, " ")
+			return func() tea.Msg { return cb(nil) }
+		}
+
+		m = typeText(t, m, "/login acp-local")
+		m = sendKey(t, m, press(tea.KeyEnter))
+
+		if executedCmd != "" {
+			t.Fatalf("terminal-auth command must not execute before confirmation, ran %q", executedCmd)
+		}
+		assertScreen(t, m, []string{"Run acp-local sign-in command?", "gh auth login --web", "Run command", "Cancel"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if executedCmd != "" {
+			t.Fatalf("cancelling confirmation must not execute command, ran %q", executedCmd)
+		}
+
+		m = typeText(t, m, "/login acp-local")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Run acp-local sign-in command?", "gh auth login --web"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if executedCmd != "gh auth login --web" {
+			t.Fatalf("expected confirmed terminal-auth command 'gh auth login --web', got %q", executedCmd)
+		}
+		assertScreen(t, m, []string{"Finished sign-in for acp-local"}, nil)
+	})
 }
 
 func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {

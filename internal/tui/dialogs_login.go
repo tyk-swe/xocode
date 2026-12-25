@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -178,10 +179,19 @@ func (m Model) openAuthMethodPicker(instanceID domain.ProviderInstanceID, plan p
 				if hint == "" {
 					hint = chosen.ID
 				}
+				desc := chosen.Description
+				if strings.TrimSpace(chosen.Command) != "" {
+					cmdLabel := "Runs: " + formatAuthCommand(chosen.Command, chosen.Args)
+					if desc != "" {
+						desc = desc + " · " + cmdLabel
+					} else {
+						desc = cmdLabel
+					}
+				}
 				items = append(items, dialog.Item[intent]{
 					Key:         chosen.ID,
 					Title:       label,
-					Description: chosen.Description,
+					Description: desc,
 					Hint:        hint,
 					Disabled:    m.login.authenticating,
 					KeepOpen:    true,
@@ -203,7 +213,7 @@ func (m Model) openAuthMethodPicker(instanceID domain.ProviderInstanceID, plan p
 
 func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method provider.AuthMethodInfo) (Model, tea.Cmd) {
 	if strings.TrimSpace(method.Command) != "" {
-		return m.runProviderLoginExec(instanceID, method.Command, method.Args, m.login.plan.Env, m.login.plan.Dir)
+		return m.confirmTerminalAuth(instanceID, method), nil
 	}
 	m.login.authenticating = true
 	m.login.err = ""
@@ -211,6 +221,38 @@ func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method pro
 		m.setToast(toastInfo, fmt.Sprintf("Authenticating %s via %s…", instanceID, cmp.Or(method.Name, method.ID))),
 		m.authenticateProviderCmd(instanceID, method.ID, true),
 	)
+}
+
+func (m Model) confirmTerminalAuth(instanceID domain.ProviderInstanceID, method provider.AuthMethodInfo) Model {
+	commandDisplay := formatAuthCommand(method.Command, method.Args)
+	body := fmt.Sprintf("The %s agent requested running a local command to sign in:\n\n  %s\n\nOnly continue if you trust this agent.", instanceID, commandDisplay)
+	confirm := dialog.NewConfirm(m.palette, fmt.Sprintf("Run %s sign-in command?", instanceID), body, dialog.Medium, []dialog.ConfirmOption[intent]{
+		{
+			Label: "Run command",
+			Hint:  "trusted agent",
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.runProviderLoginExec(instanceID, method.Command, method.Args, m.login.plan.Env, m.login.plan.Dir)
+			},
+		},
+		{Label: "Cancel", Hint: "esc"},
+	})
+	return m.pushDialog(confirm)
+}
+
+func formatAuthCommand(command string, args []string) string {
+	parts := make([]string, 0, 1+len(args))
+	parts = append(parts, quoteAuthArg(command))
+	for _, arg := range args {
+		parts = append(parts, quoteAuthArg(arg))
+	}
+	return strings.Join(parts, " ")
+}
+
+func quoteAuthArg(s string) string {
+	if s == "" || strings.ContainsAny(s, " \t\n\"'") {
+		return strconv.Quote(s)
+	}
+	return s
 }
 
 func (m Model) runProviderLoginExec(instanceID domain.ProviderInstanceID, command string, args []string, extraEnv []string, dir string) (Model, tea.Cmd) {
