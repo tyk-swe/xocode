@@ -8632,3 +8632,42 @@ func TestDynamicWaitingIndicatorHint(t *testing.T) {
 	defer unbound.Close()
 	assertScreen(t, unbound, []string{"1 waiting ctrl+x l"}, []string{"1 waiting alt+w"})
 }
+
+func TestPullRequestStackActionsAndFormatting(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	pr := forge.PullRequestReadResult{
+		PullRequestIdentity: forge.PullRequestIdentity{Number: 12, URL: "https://example.org/o/r/pull/12"},
+		Title:               "Stacked PR",
+		State:               domain.PullRequestStateOpen,
+		HeadBranch:          "feat-2",
+		BaseBranch:          "feat-1",
+		HeadSHA:             "abc123",
+	}
+	m, _ = m.prActions(forge.PRRequest{Target: m.target()}, pr, nil)
+	m = typeText(t, m, "stack")
+	assertScreen(t, m, []string{"merge stack", "rebase stack"}, nil)
+
+	m, _ = m.editPR(forge.PRRequest{Action: "rebase-stack", PR: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
+	assertScreen(t, m, []string{"rebase-stack", "detached worktree", "--force-with-lease"}, nil)
+
+	formatted := formatPRResult(forge.PRRequest{Action: "merge-stack", PR: pr.URL}, forge.PRResult{
+		URL:     pr.URL,
+		Outcome: "partial",
+		StackSteps: []forge.StackStep{
+			{Number: 11, HeadBranch: "feat-1", BaseBranch: "main", Status: forge.StackStepCompleted, Detail: "merged"},
+			{Number: 12, HeadBranch: "feat-2", BaseBranch: "main", Status: forge.StackStepFailed, Retargeted: "main", Detail: "checks failed"},
+		},
+	})
+	for _, want := range []string{"Stack steps", "#11 (feat-1 -> main): completed - merged", "#12 (feat-2 -> main): failed [retargeted to main] - checks failed"} {
+		if !strings.Contains(formatted, want) {
+			t.Fatalf("formatPRResult missing %q:\n%s", want, formatted)
+		}
+	}
+	if strings.Contains(formatted, "—") {
+		t.Fatalf("formatPRResult should not contain em-dash:\n%s", formatted)
+	}
+}

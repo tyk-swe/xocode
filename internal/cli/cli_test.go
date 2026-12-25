@@ -5276,3 +5276,139 @@ func TestConfigSetTUILeaderKeyAndSendShortcut(t *testing.T) {
 		t.Fatalf("expected invalid tui.leader_key error, got %v", err)
 	}
 }
+
+func TestPullRequestMergeStackAndRebaseStack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fixture")
+	}
+	gitOut := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	home, bin := t.TempDir(), t.TempDir()
+	gitRoot := t.TempDir()
+	bareRemote := filepath.Join(gitRoot, "origin.git")
+	execGit(t, gitRoot, "init", "--bare", bareRemote)
+	execGit(t, bareRemote, "symbolic-ref", "HEAD", "refs/heads/main")
+
+	seed := filepath.Join(gitRoot, "seed")
+	execGit(t, gitRoot, "clone", bareRemote, seed)
+	execGit(t, seed, "config", "user.name", "Test")
+	execGit(t, seed, "config", "user.email", "test@example.com")
+	execGit(t, seed, "checkout", "-b", "main")
+	check.NoError(t, os.WriteFile(filepath.Join(seed, "base.txt"), []byte("v1\n"), 0o644), "write base")
+	execGit(t, seed, "add", "base.txt")
+	execGit(t, seed, "commit", "-m", "initial")
+	execGit(t, seed, "push", "-u", "origin", "main")
+
+	execGit(t, seed, "checkout", "-b", "feat-1", "main")
+	check.NoError(t, os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("l1\n"), 0o644), "write f1")
+	execGit(t, seed, "add", "f1.txt")
+	execGit(t, seed, "commit", "-m", "feat-1")
+	execGit(t, seed, "push", "-u", "origin", "feat-1")
+	sha1 := gitOut(seed, "rev-parse", "HEAD")
+
+	execGit(t, seed, "checkout", "-b", "feat-2", "feat-1")
+	check.NoError(t, os.WriteFile(filepath.Join(seed, "f2.txt"), []byte("l2\n"), 0o644), "write f2")
+	execGit(t, seed, "add", "f2.txt")
+	execGit(t, seed, "commit", "-m", "feat-2")
+	execGit(t, seed, "push", "-u", "origin", "feat-2")
+	sha2 := gitOut(seed, "rev-parse", "HEAD")
+
+	execGit(t, seed, "checkout", "main")
+	check.NoError(t, os.WriteFile(filepath.Join(seed, "upstream.txt"), []byte("up\n"), 0o644), "write upstream")
+	execGit(t, seed, "add", "upstream.txt")
+	execGit(t, seed, "commit", "-m", "advance main")
+	execGit(t, seed, "push", "origin", "main")
+
+	repo := filepath.Join(gitRoot, "local")
+	execGit(t, gitRoot, "clone", bareRemote, repo)
+	execGit(t, repo, "remote", "set-url", "origin", "https://github.com/example/repo.git")
+	execGit(t, repo, "config", "url."+bareRemote+".insteadOf", "https://github.com/example/repo.git")
+	beforeHead := gitOut(repo, "rev-parse", "HEAD")
+
+	logFile := filepath.Join(bin, "gh.log")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_LOG", logFile)
+	t.Setenv("SHA1", sha1)
+	t.Setenv("SHA2", sha2)
+	check.NoError(t, os.WriteFile(filepath.Join(bin, "gh"), []byte(`#!/bin/sh
+echo "$@" >> "$GH_LOG"
+case "$1 $2" in
+"pr list")
+  case "$*" in
+  *"--state merged"*) echo '[]' ;;
+  *) echo '[{"number":1,"title":"Layer 1","url":"https://github.com/example/repo/pull/1","headRefName":"feat-1","baseRefName":"main","state":"OPEN"},{"number":2,"title":"Layer 2","url":"https://github.com/example/repo/pull/2","headRefName":"feat-2","baseRefName":"feat-1","state":"OPEN"}]' ;;
+  esac
+  ;;
+"pr view")
+  case "$3" in
+  *pull/1|1) printf '{"number":1,"title":"Layer 1","url":"https://github.com/example/repo/pull/1","headRefName":"feat-1","baseRefName":"main","headRefOid":"%s","state":"OPEN"}\n' "$SHA1" ;;
+  *pull/2|2) printf '{"number":2,"title":"Layer 2","url":"https://github.com/example/repo/pull/2","headRefName":"feat-2","baseRefName":"feat-1","headRefOid":"%s","state":"OPEN"}\n' "$SHA2" ;;
+  *) echo "unknown pr $3" >&2; exit 1 ;;
+  esac
+  ;;
+"pr edit") exit 0 ;;
+"pr merge") exit 0 ;;
+*) echo "unexpected command $*" >&2; exit 1 ;;
+esac
+`), 0o700), "install fake gh")
+
+	serveTest(t, home)
+	mustRunCLI(t, home, nil, "project", "add", repo)
+
+	if _, _, err := runCLI(t, home, nil, "pr", "merge-stack", "2", "--project", repo); err == nil || !strings.Contains(err.Error(), "--head-sha") {
+		t.Fatalf("expected missing --head-sha error for merge-stack, got %v", err)
+	}
+	if _, _, err := runCLI(t, home, nil, "pr", "rebase-stack", "2", "--project", repo); err == nil || !strings.Contains(err.Error(), "--head-sha") {
+		t.Fatalf("expected missing --head-sha error for rebase-stack, got %v", err)
+	}
+
+	mustRunCLI(t, home, nil, "pr", "update", "2", "--project", repo, "--base", "main")
+	rawLog, err := os.ReadFile(logFile)
+	check.NoError(t, err, "read gh log")
+	if !strings.Contains(string(rawLog), "pr edit https://github.com/example/repo/pull/2 --base main") {
+		t.Fatalf("expected gh pr edit --base main, got:\n%s", rawLog)
+	}
+
+	outRebase := mustRunCLI(t, home, nil, "pr", "rebase-stack", "2", "--project", repo, "--head-sha", sha2, "--json")
+	var rebaseRes forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(outRebase), &rebaseRes), "decode rebase-stack json")
+	if rebaseRes.Outcome != "rebased" || len(rebaseRes.StackSteps) != 2 {
+		t.Fatalf("unexpected rebase-stack result: %+v", rebaseRes)
+	}
+	if rebaseRes.StackSteps[0].Status != forge.StackStepCompleted || rebaseRes.StackSteps[1].Status != forge.StackStepCompleted {
+		t.Fatalf("unexpected rebase-stack steps: %+v", rebaseRes.StackSteps)
+	}
+	if gotHead := gitOut(repo, "rev-parse", "HEAD"); gotHead != beforeHead {
+		t.Fatalf("local checkout HEAD changed from %s to %s", beforeHead, gotHead)
+	}
+	remoteMain := gitOut(bareRemote, "rev-parse", "refs/heads/main")
+	remoteF1 := gitOut(bareRemote, "rev-parse", "refs/heads/feat-1")
+	remoteF2 := gitOut(bareRemote, "rev-parse", "refs/heads/feat-2")
+	execGit(t, bareRemote, "merge-base", "--is-ancestor", remoteMain, remoteF1)
+	execGit(t, bareRemote, "merge-base", "--is-ancestor", remoteF1, remoteF2)
+
+	outJSON := mustRunCLI(t, home, nil, "pr", "merge-stack", "2", "--project", repo, "--head-sha", sha2, "--method", "squash", "--json")
+	var res forge.PRResult
+	check.NoError(t, json.Unmarshal([]byte(outJSON), &res), "decode merge-stack json")
+	if res.Outcome != "merged" || len(res.StackSteps) != 2 {
+		t.Fatalf("unexpected merge-stack result: %+v", res)
+	}
+	if res.StackSteps[0].Number != 1 || res.StackSteps[0].Status != forge.StackStepCompleted ||
+		res.StackSteps[1].Number != 2 || res.StackSteps[1].Status != forge.StackStepCompleted || res.StackSteps[1].Retargeted != "main" {
+		t.Fatalf("unexpected stack steps: %+v", res.StackSteps)
+	}
+
+	outText := mustRunCLI(t, home, nil, "pr", "merge-stack", "2", "--project", repo, "--head-sha", sha2, "--auto")
+	if !strings.Contains(outText, "#1") || !strings.Contains(outText, "auto-merge enabled") || !strings.Contains(outText, "waiting for #1 to merge") {
+		t.Fatalf("unexpected merge-stack --auto text output:\n%s", outText)
+	}
+}

@@ -148,21 +148,23 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 		items = append(items, item)
 	}
 
-	writeActions := []struct{ name, description string }{
-		{"comment", "Post a top-level comment on the PR"},
-		{"update", "Edit title, state, reviewers or labels"},
-		{"review", "Submit a comment, approval or change request"},
-		{"merge", "Merge or enable auto-merge for this PR"},
-		{"rerun", "Rerun failed or selected CI checks"},
-		{"generate", "Generate PR title and description"},
-		{"link", "Link this PR to the current thread"},
-		{"unlink", "Unlink this PR from the current thread"},
-		{"watch", "Watch PR until checks finish or it merges"},
-		{"unwatch", "Stop watching this PR"},
+	writeActions := []struct{ name, action, description string }{
+		{"comment", "comment", "Post a top-level comment on the PR"},
+		{"update", "update", "Edit title, state, reviewers or labels"},
+		{"review", "review", "Submit a comment, approval or change request"},
+		{"merge", "merge", "Merge or enable auto-merge for this PR"},
+		{"merge stack", "merge-stack", "Merge this PR and every open layer below it"},
+		{"rebase stack", "rebase-stack", "Rebase remote stack branches bottom-to-top in a detached worktree"},
+		{"rerun", "rerun", "Rerun failed or selected CI checks"},
+		{"generate", "generate", "Generate PR title and description"},
+		{"link", "link", "Link this PR to the current thread"},
+		{"unlink", "unlink", "Unlink this PR from the current thread"},
+		{"watch", "watch", "Watch PR until checks finish or it merges"},
+		{"unwatch", "unwatch", "Stop watching this PR"},
 	}
 	for _, spec := range writeActions {
-		action := spec.name
-		item := option(action, func(m Model) (Model, tea.Cmd) {
+		action := spec.action
+		item := option(spec.name, func(m Model) (Model, tea.Cmd) {
 			in := req(action)
 			if action == "update" {
 				in.Title, in.Body = &pr.Title, &pr.Body
@@ -276,9 +278,9 @@ func (m Model) editPR(req forge.PRRequest) (Model, tea.Cmd) {
 			}))
 		}
 		return m.menu("Review", req.PR, items)
-	case "merge", "watch", "rerun":
+	case "merge", "merge-stack", "watch", "rerun":
 		fields := []dialog.Field{{Label: "Check name (blank for all)", Value: req.Check}}
-		if req.Action == "merge" {
+		if req.Action == "merge" || req.Action == "merge-stack" {
 			fields = []dialog.Field{{Label: "Method", Value: req.Method}, {Label: "Auto merge", Value: yesNo(req.Auto), Choices: []string{"no", "yes"}, Required: true}}
 		}
 		if req.Action == "watch" {
@@ -288,7 +290,7 @@ func (m Model) editPR(req forge.PRRequest) (Model, tea.Cmd) {
 			return func(m Model) (Model, tea.Cmd) {
 				next := req
 				switch req.Action {
-				case "merge":
+				case "merge", "merge-stack":
 					next.Method, next.Auto = v[0], v[1] == "yes"
 				case "watch":
 					if v[0] == "merged" {
@@ -319,8 +321,14 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 	if req.Action == "create" {
 		lines = append(lines, fmt.Sprintf("%s from %s into %s", textValue(req.Title), cmp.Or(req.Head, "current branch"), cmp.Or(req.Base, "default branch")))
 	}
-	if req.Action == "merge" && req.Method != "" {
+	if (req.Action == "merge" || req.Action == "merge-stack") && req.Method != "" {
 		lines = append(lines, "Method: "+req.Method)
+	}
+	if req.Action == "merge-stack" && req.Auto {
+		lines = append(lines, "Auto merge: yes")
+	}
+	if req.Action == "rebase-stack" {
+		lines = append(lines, "Rebases remote stack branches in a detached worktree\nPushes updated refs with --force-with-lease")
 	}
 	if req.Action == "rerun" && req.Check != "" {
 		lines = append(lines, "Check: "+req.Check)
@@ -347,6 +355,10 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 				vote := req
 				vote.Body = nil
 				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) })
+			}
+			if len(r.StackSteps) > 0 {
+				body := formatPRResult(req, r) + "\n\nError: " + err.Error()
+				return m.details(title, body), m.setToast(toastError, err.Error())
 			}
 			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editPR(req) })
 		})

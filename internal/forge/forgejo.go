@@ -109,6 +109,7 @@ type forgejoIssue struct {
 type forgejoPREdit struct {
 	Title *string `json:"title,omitempty"`
 	Body  *string `json:"body,omitempty"`
+	Base  *string `json:"base,omitempty"`
 	State string  `json:"state,omitempty"`
 }
 
@@ -367,6 +368,7 @@ func (f *forgejoClient) ReadPR(ctx context.Context, cwd string, target PullReque
 		HeadBranch:          forgejoHeadBranch(pr),
 		BaseBranch:          pr.Base.Ref,
 		HeadSHA:             pr.Head.SHA,
+		IsCrossRepository:   pr.Head.Repo != nil && pr.Head.Repo.FullName != "" && !strings.EqualFold(pr.Head.Repo.FullName, f.repo.Repository),
 		Mergeability:        forgejoMergeability(pr),
 		CheckRuns:           checks,
 		ChecksPassed:        passed,
@@ -496,7 +498,7 @@ func (f *forgejoClient) ListPRs(ctx context.Context, _ string, state, query stri
 		out = append(out, PullRequestSummary{
 			Number: pr.Number, Title: pr.Title, URL: pr.HTMLURL, Author: pr.User.Login,
 			HeadBranch: forgejoHeadBranch(pr), BaseBranch: pr.Base.Ref, State: forgejoPRState(pr),
-			IsDraft: pr.Draft, UpdatedAt: pr.UpdatedAt,
+			IsDraft: pr.Draft, IsCrossRepository: pr.Head.Repo != nil && pr.Head.Repo.FullName != "" && !strings.EqualFold(pr.Head.Repo.FullName, f.repo.Repository), UpdatedAt: pr.UpdatedAt,
 		})
 		if len(out) >= limit {
 			break
@@ -607,9 +609,15 @@ func (f *forgejoClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullReq
 	if err != nil {
 		return PullRequestIdentity{}, err
 	}
+	var base *string
+	if in.Base != nil && strings.TrimSpace(*in.Base) != "" {
+		trimmed := strings.TrimSpace(*in.Base)
+		base = &trimmed
+	}
 	edit := forgejoPREdit{
 		Title: forgejoEditedTitle(pr, in),
 		Body:  in.Body,
+		Base:  base,
 		State: map[string]string{"closed": "closed", "open": "open"}[in.State],
 	}
 	if edit != (forgejoPREdit{}) {

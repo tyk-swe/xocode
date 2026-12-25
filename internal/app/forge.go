@@ -71,7 +71,7 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		prs, err := a.store.ThreadLinks().ListPullRequests(ctx, tid)
 		return forge.PRResult{Linked: prs, Chains: forge.Chains(prs)}, err
 	}
-	if in.Action == "review" && in.Verdict == "approve" || in.Action == "merge" || len(in.Comments) > 0 {
+	if in.Action == "review" && in.Verdict == "approve" || in.Action == "merge" || in.Action == "merge-stack" || in.Action == "rebase-stack" || len(in.Comments) > 0 {
 		if strings.TrimSpace(in.ExpectedHeadSHA) == "" {
 			return forge.PRResult{}, fmt.Errorf("supply --head-sha from the reviewed pull request")
 		}
@@ -111,10 +111,15 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		if in.State != "" && in.State != "open" && in.State != "closed" {
 			return result, fmt.Errorf("PR state must be open or closed")
 		}
-		if in.Title == nil && in.Body == nil && in.Ready == nil && in.State == "" && len(in.Labels)+len(in.Reviewers)+len(in.RemoveLabels) == 0 {
+		var base *string
+		if strings.TrimSpace(in.Base) != "" {
+			trimmed := strings.TrimSpace(in.Base)
+			base = &trimmed
+		}
+		if in.Title == nil && in.Body == nil && base == nil && in.Ready == nil && in.State == "" && len(in.Labels)+len(in.Reviewers)+len(in.RemoveLabels) == 0 {
 			return result, fmt.Errorf("specify a pull request change")
 		}
-		_, err = client.UpdatePR(ctx, forge.UpdatePRInput{Cwd: w.dir, Target: id, Title: in.Title, Body: in.Body, State: in.State, Ready: in.Ready, AddLabels: in.Labels, RemoveLabels: in.RemoveLabels, RequestReviewers: in.Reviewers})
+		_, err = client.UpdatePR(ctx, forge.UpdatePRInput{Cwd: w.dir, Target: id, Title: in.Title, Body: in.Body, Base: base, State: in.State, Ready: in.Ready, AddLabels: in.Labels, RemoveLabels: in.RemoveLabels, RequestReviewers: in.Reviewers})
 	case "comment", "resolve", "unresolve":
 		var resolve *bool
 		if in.Action != "comment" {
@@ -160,6 +165,46 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 			}
 			err = fail
 		}
+	case "merge-stack":
+		var linked []domain.ThreadLinkedPullRequest
+		if tid != "" {
+			linked, _ = a.store.ThreadLinks().ListPullRequests(ctx, tid)
+		}
+		stackRes, fail := forge.MergeStack(ctx, client, forge.MergeStackInput{
+			Cwd:             w.dir,
+			Target:          id,
+			Linked:          linked,
+			ExpectedHeadSHA: strings.TrimSpace(in.ExpectedHeadSHA),
+			Method:          in.Method,
+			Auto:            in.Auto,
+		})
+		if stackRes.URL != "" {
+			result.URL = stackRes.URL
+		}
+		if stackRes.Outcome != "" {
+			result.Outcome = stackRes.Outcome
+		}
+		result.StackSteps = stackRes.Steps
+		err = fail
+	case "rebase-stack":
+		var linked []domain.ThreadLinkedPullRequest
+		if tid != "" {
+			linked, _ = a.store.ThreadLinks().ListPullRequests(ctx, tid)
+		}
+		stackRes, fail := forge.RebaseStack(ctx, client, forge.RebaseStackInput{
+			Cwd:             w.dir,
+			Target:          id,
+			Linked:          linked,
+			ExpectedHeadSHA: strings.TrimSpace(in.ExpectedHeadSHA),
+		})
+		if stackRes.URL != "" {
+			result.URL = stackRes.URL
+		}
+		if stackRes.Outcome != "" {
+			result.Outcome = stackRes.Outcome
+		}
+		result.StackSteps = stackRes.Steps
+		err = fail
 	case "logs":
 		tail := in.Tail
 		if tail <= 0 {

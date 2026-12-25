@@ -18,26 +18,28 @@ import (
 )
 
 var prSubcommandShort = map[string]string{
-	"search":    "Search pull requests",
-	"show":      "Show pull request details",
-	"create":    "Create a pull request",
-	"update":    "Update a pull request",
-	"review":    "Submit a pull request review",
-	"comment":   "Comment on a pull request",
-	"resolve":   "Resolve a pull request review thread",
-	"unresolve": "Reopen a pull request review thread",
-	"merge":     "Merge a pull request",
-	"linked":    "List pull requests linked to a thread",
-	"link":      "Link a pull request to a thread",
-	"unlink":    "Unlink a pull request from a thread",
-	"watch":     "Watch a pull request for updates",
-	"unwatch":   "Stop watching a pull request",
-	"guide":     "Show the review guide for a pull request",
-	"generate":  "Generate a review guide for a pull request",
-	"diff":      "Show the diff for a pull request",
-	"checks":    "List checks for a pull request",
-	"logs":      "Show check logs for a pull request",
-	"rerun":     "Rerun checks for a pull request",
+	"search":       "Search pull requests",
+	"show":         "Show pull request details",
+	"create":       "Create a pull request",
+	"update":       "Update a pull request",
+	"review":       "Submit a pull request review",
+	"comment":      "Comment on a pull request",
+	"resolve":      "Resolve a pull request review thread",
+	"unresolve":    "Reopen a pull request review thread",
+	"merge":        "Merge a pull request",
+	"merge-stack":  "Merge a pull request stack bottom-to-top",
+	"rebase-stack": "Rebase remote stack branches bottom-to-top",
+	"linked":       "List pull requests linked to a thread",
+	"link":         "Link a pull request to a thread",
+	"unlink":       "Unlink a pull request from a thread",
+	"watch":        "Watch a pull request for updates",
+	"unwatch":      "Stop watching a pull request",
+	"guide":        "Show the review guide for a pull request",
+	"generate":     "Generate a review guide for a pull request",
+	"diff":         "Show the diff for a pull request",
+	"checks":       "List checks for a pull request",
+	"logs":         "Show check logs for a pull request",
+	"rerun":        "Rerun checks for a pull request",
 }
 
 var issueSubcommandShort = map[string]string{
@@ -84,7 +86,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 	flags.bind(root)
 	checks := &cobra.Command{Use: "checks", Short: "Inspect check results, logs and reruns"}
 	root.AddCommand(checks)
-	for _, name := range []string{"search", "show", "create", "update", "review", "comment", "resolve", "unresolve", "merge", "linked", "link", "unlink", "watch", "unwatch", "guide", "generate", "diff", "checks", "logs", "rerun"} {
+	for _, name := range []string{"search", "show", "create", "update", "review", "comment", "resolve", "unresolve", "merge", "merge-stack", "rebase-stack", "linked", "link", "unlink", "watch", "unwatch", "guide", "generate", "diff", "checks", "logs", "rerun"} {
 		var in forge.PRRequest
 		var title, body, until string
 		var ready bool
@@ -105,6 +107,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 		}
 		if name == "create" || name == "update" {
 			f.StringVar(&title, "title", "", "PR title")
+			f.StringVar(&in.Base, "base", "", "Target branch")
 			f.StringSliceVar(&in.Labels, "label", nil, "Labels to add")
 		}
 		if name == "create" || name == "update" || name == "review" || name == "comment" || name == "resolve" {
@@ -115,7 +118,6 @@ func newPRCmd(st *rootState) *cobra.Command {
 			f.StringSliceVar(&in.Include, "include", nil, "Include body, comments, threads or diff")
 		case "create":
 			f.StringVar(&in.Head, "head", "", "Source branch")
-			f.StringVar(&in.Base, "base", "", "Target branch")
 			f.BoolVar(&in.Draft, "draft", false, "Create a draft")
 			f.BoolVar(&in.Generate, "generate", false, "Generate PR title and body from local diff")
 		case "update":
@@ -126,7 +128,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 		case "review":
 			f.StringVar(&in.Verdict, "verdict", "comment", "approve, request_changes or comment")
 			f.StringArrayVar(&comments, "comment", nil, "Inline review JSON with path, side, line, optional startLine and body (repeatable)")
-		case "merge":
+		case "merge", "merge-stack":
 			f.StringVar(&in.Method, "method", "", "Merge method")
 			f.BoolVar(&in.Auto, "auto", false, "Enable auto merge")
 		case "resolve", "unresolve", "comment":
@@ -139,7 +141,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 		if name == "logs" {
 			f.IntVar(&in.Tail, "tail", 200, "Number of log lines")
 		}
-		if name == "review" || name == "merge" {
+		if name == "review" || name == "merge" || name == "merge-stack" || name == "rebase-stack" {
 			f.StringVar(&in.ExpectedHeadSHA, "head-sha", "", "Full reviewed commit SHA")
 		}
 		c.RunE = func(cmd *cobra.Command, args []string) error {
@@ -177,10 +179,13 @@ func newPRCmd(st *rootState) *cobra.Command {
 					req.Comments = append(req.Comments, line)
 				}
 				result, err := a.PullRequest(ctx, req)
-				if err != nil && st.asJSON && result.Outcome == "partial" {
+				if err != nil && st.asJSON && (result.Outcome == "partial" || len(result.StackSteps) > 0) {
 					return errors.Join(err, st.writeJSON(cmd, result))
 				}
 				if err != nil {
+					if len(result.StackSteps) > 0 {
+						_ = writePRResult(st, cmd, name, result)
+					}
 					return err
 				}
 				if st.asJSON {
@@ -307,6 +312,21 @@ func writePRResult(st *rootState, cmd *cobra.Command, action string, result forg
 	case "merge":
 		fmt.Fprintf(out, "Merge pull request %s (%s)\n", result.URL, cmp.Or(result.Outcome, "submitted"))
 		return nil
+	case "merge-stack", "rebase-stack":
+		return writeList(st, cmd, result.StackSteps, "No stack layers processed", "PR\tBRANCHES\tSTATUS\tDETAIL", func(w io.Writer, s forge.StackStep) {
+			branches := "-"
+			if s.HeadBranch != "" || s.BaseBranch != "" {
+				branches = valueOrDash(s.HeadBranch) + "->" + valueOrDash(s.BaseBranch)
+			}
+			detail := s.Detail
+			if s.Retargeted != "" {
+				if detail != "" {
+					detail += "; "
+				}
+				detail += "retargeted to " + s.Retargeted
+			}
+			fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", s.Number, branches, s.Status, valueOrDash(detail))
+		})
 	case "link":
 		if result.Outcome == "already linked" {
 			fmt.Fprintf(out, "Pull request already linked: %s\n", result.URL)
