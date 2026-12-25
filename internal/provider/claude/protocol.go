@@ -19,6 +19,7 @@ type LaunchOptions struct {
 	ExtraArgs          []string
 	CWD                string
 	Env                []string
+	ExactEnv           bool
 	Model              string
 	Effort             string
 	Settings           map[string]any

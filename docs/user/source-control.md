@@ -35,9 +35,11 @@ When you have multiple GitHub accounts logged into `gh`, you can map hosts, owne
 
 [github.accounts.owners]
 acme-corp = "work-dev"
+"github.enterprise.local/corp-org" = "corp-org-dev"
 
 [github.accounts.repos]
 "acme-corp/special-fork" = "contractor-dev"
+"github.enterprise.local/corp-org/service" = "corp-service-dev"
 ```
 
 You can also override the account for a single repository in its `xocode.toml`:
@@ -46,7 +48,7 @@ You can also override the account for a single repository in its `xocode.toml`:
 github_account = "work-dev"
 ```
 
-Account selection is case-insensitive and follows strict precedence from most specific to least specific: `xocode.toml` `github_account`, exact `owner/repo` in `config.toml`, `owner` in `config.toml`, `host` in `config.toml`, and finally the active `gh` login. When a rule matches, xocode resolves the token on demand via `gh auth token --hostname <host> --user <account>`, caches it briefly in memory, applies `GH_TOKEN` (and `GH_HOST` for GitHub Enterprise Server) to its own `gh` calls, and injects it into spawned coding agent sessions unless the provider's `[providers.<id>.env]` explicitly sets `GH_TOKEN` or `GITHUB_TOKEN`.
+Repository `github_account` overrides require trusting the repository's `xocode.toml` with `xocode project trust`. Account selection is case-insensitive and follows strict precedence from most specific to least specific: trusted `xocode.toml` `github_account`, exact repo (`host/owner/repo`, or `owner/repo` on `github.com`) in `config.toml`, owner (`host/owner`, or `owner` on `github.com`) in `config.toml`, `host` in `config.toml`, and finally the active `gh` login. When a rule matches, xocode resolves the token on demand via `gh auth token --hostname <host> --user <account>`, caches it briefly in memory, applies `GH_TOKEN` (and `GH_HOST` for GitHub Enterprise Server) to its own `gh` calls, and injects it into spawned coding agent sessions unless the provider's `[providers.<id>.env]` explicitly sets `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, or `GITHUB_ENTERPRISE_TOKEN`.
 
 ## Host capability limits
 

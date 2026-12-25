@@ -88,6 +88,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, onExit func(error)) (*
 		Args:           args,
 		CWD:            opts.CWD,
 		Env:            opts.Env,
+		ExactEnv:       opts.ExactEnv,
 		MaxLineBytes:   MaxIncomingMessageBytes,
 		StderrLimit:    stderrTailLimit,
 		CloseGrace:     closeGrace,

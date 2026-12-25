@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -46,10 +47,11 @@ type cachedGitHubToken struct {
 }
 
 type GitHubAccountResolver struct {
-	Binary   string
-	Accounts func() config.GitHubAccountsConfig
-	TTL      time.Duration
-	Now      func() time.Time
+	Binary      string
+	Accounts    func() config.GitHubAccountsConfig
+	RepoTrusted func(ctx context.Context, repoRoot, trustHash string) bool
+	TTL         time.Duration
+	Now         func() time.Time
 
 	mu    sync.Mutex
 	cache map[githubTokenKey]cachedGitHubToken
@@ -110,7 +112,7 @@ func (r *GitHubAccountResolver) ResolveAccount(ctx context.Context, cwd string, 
 		return "", "", nil
 	}
 	accounts := r.accountsConfig()
-	repoAccount, err := loadRepoGitHubAccount(cwd)
+	repoAccount, err := r.loadRepoGitHubAccount(ctx, cwd)
 	if err != nil {
 		return "", "", err
 	}
@@ -130,32 +132,53 @@ func (r *GitHubAccountResolver) ResolveAccount(ctx context.Context, cwd string, 
 	}
 
 	effective := target
+	sameHost := hasCwdRemote && (target.Host == "" || strings.EqualFold(target.Host, cwdRemote.Host))
 	if effective.Host == "" && hasCwdRemote {
 		effective.Host = cwdRemote.Host
 	}
-	if effective.Repository == "" && hasCwdRemote {
+	if effective.Repository == "" && sameHost {
 		effective.Repository = cwdRemote.Repository
 	}
-	if effective.Kind == "" && hasCwdRemote && strings.EqualFold(effective.Host, cwdRemote.Host) {
+	if effective.Kind == "" && sameHost {
 		effective.Kind = cwdRemote.Kind
 	}
 
 	if effective.Kind != "" && effective.Kind != KindGitHub {
 		return "", "", nil
 	}
-	host := cmp.Or(strings.TrimSpace(effective.Host), "github.com")
+
+	repo := strings.TrimSpace(effective.Repository)
+	host := strings.TrimSpace(effective.Host)
+	if host == "" {
+		if effective.Kind == KindGitHub && repo != "" {
+			host = "github.com"
+		} else {
+			return "", "", nil
+		}
+	}
 
 	if repoAccount != "" && repoOverrideApplies(target, cwdRemote, hasCwdRemote) {
 		return host, repoAccount, nil
 	}
 
-	if repo := strings.TrimSpace(effective.Repository); repo != "" {
-		if account, ok := lookupCaseInsensitive(accounts.Repos, repo); ok {
+	isGitHubCom := strings.EqualFold(host, "github.com")
+	if repo != "" {
+		if account, ok := lookupCaseInsensitive(accounts.Repos, host+"/"+repo); ok {
 			return host, account, nil
 		}
-		if owner, _, ok := strings.Cut(repo, "/"); ok && owner != "" {
-			if account, ok := lookupCaseInsensitive(accounts.Owners, owner); ok {
+		if isGitHubCom {
+			if account, ok := lookupCaseInsensitive(accounts.Repos, repo); ok {
 				return host, account, nil
+			}
+		}
+		if owner, _, ok := strings.Cut(repo, "/"); ok && owner != "" {
+			if account, ok := lookupCaseInsensitive(accounts.Owners, host+"/"+owner); ok {
+				return host, account, nil
+			}
+			if isGitHubCom {
+				if account, ok := lookupCaseInsensitive(accounts.Owners, owner); ok {
+					return host, account, nil
+				}
 			}
 		}
 	}
@@ -170,50 +193,57 @@ func repoOverrideApplies(target, cwdRemote Remote, hasCwdRemote bool) bool {
 		return true
 	}
 	if !hasCwdRemote {
-		return true
+		return false
 	}
 	if target.Repository != "" && !strings.EqualFold(target.Repository, cwdRemote.Repository) {
 		return false
 	}
-	if target.Host != "" && cwdRemote.Host != "" && !strings.EqualFold(target.Host, cwdRemote.Host) {
+	if target.Host != "" && !strings.EqualFold(target.Host, cwdRemote.Host) {
 		return false
 	}
 	return true
 }
 
-func loadRepoGitHubAccount(cwd string) (string, error) {
+func (r *GitHubAccountResolver) loadRepoGitHubAccount(ctx context.Context, cwd string) (string, error) {
 	dir := strings.TrimSpace(cwd)
 	if dir == "" {
 		return "", nil
 	}
-	root := findRepoConfigRoot(dir)
+	root := findGitRepoRoot(dir)
 	if root == "" {
 		return "", nil
 	}
-	repoCfg, _, found, err := config.LoadRepoConfig(root)
+	repoCfg, trustHash, found, err := config.LoadRepoConfig(root)
 	if err != nil {
 		return "", err
 	}
 	if !found {
 		return "", nil
 	}
-	return strings.TrimSpace(repoCfg.GitHubAccount), nil
+	account := strings.TrimSpace(repoCfg.GitHubAccount)
+	if account == "" {
+		return "", nil
+	}
+	if r.RepoTrusted == nil || trustHash == "" || !r.RepoTrusted(ctx, root, trustHash) {
+		return "", nil
+	}
+	return account, nil
 }
 
-func findRepoConfigRoot(start string) string {
-	dir := filepath.Clean(start)
-	for {
-		if _, err := os.Stat(config.RepoConfigPath(dir)); err == nil {
-			return dir
+func findGitRepoRoot(start string) string {
+	abs, err := filepath.Abs(start)
+	if err != nil {
+		return ""
+	}
+	for cur := abs; ; {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			return cur
 		}
-		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+		parent := filepath.Dir(cur)
+		if parent == cur {
 			return ""
 		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
+		cur = parent
 	}
 }
 
@@ -233,21 +263,21 @@ func lookupCaseInsensitive(m map[string]string, target string) (string, bool) {
 }
 
 func (r *GitHubAccountResolver) Token(ctx context.Context, host, account string) (string, error) {
-	host = cmp.Or(strings.TrimSpace(host), "github.com")
-	account = strings.TrimSpace(account)
-	if account == "" {
+	resolvedHost := cmp.Or(strings.TrimSpace(host), "github.com")
+	resolvedAccount := strings.TrimSpace(account)
+	if resolvedAccount == "" {
 		return "", nil
 	}
-	if err := config.ValidateGitHubAccountName(account); err != nil {
+	if err := config.ValidateGitHubAccountName(resolvedAccount); err != nil {
 		return "", err
 	}
-	if _, err := validateGitHubHost(host); err != nil {
+	if _, err := validateGitHubHost(resolvedHost); err != nil {
 		return "", err
 	}
 
 	key := githubTokenKey{
-		host:    strings.ToLower(host),
-		account: strings.ToLower(account),
+		host:    strings.ToLower(resolvedHost),
+		account: strings.ToLower(resolvedAccount),
 	}
 	now := r.now()
 
@@ -258,7 +288,7 @@ func (r *GitHubAccountResolver) Token(ctx context.Context, host, account string)
 	}
 	r.mu.Unlock()
 
-	token, err := r.fetchToken(ctx, host, account)
+	token, err := r.fetchToken(ctx, resolvedHost, resolvedAccount)
 	if err != nil {
 		return "", err
 	}
@@ -287,7 +317,20 @@ func (r *GitHubAccountResolver) fetchToken(ctx context.Context, host, account st
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("GitHub account %q on %s is not authenticated in gh; run `gh auth login --hostname %s`", account, host, host)
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("resolve GitHub token for %q on %s: %w", account, host, ctx.Err())
+		}
+		if errors.Is(err, exec.ErrNotFound) {
+			return "", fmt.Errorf("resolve GitHub token for %q on %s: %w", account, host, err)
+		}
+		if runCtx.Err() != nil {
+			return "", fmt.Errorf("resolve GitHub token for %q on %s: %w", account, host, runCtx.Err())
+		}
+		detail := strings.TrimSpace(stderr.String())
+		if detail != "" {
+			return "", fmt.Errorf("GitHub account %q on %s failed in gh (%s); run `gh auth login --hostname %s`: %w", account, host, detail, host, err)
+		}
+		return "", fmt.Errorf("GitHub account %q on %s is not authenticated in gh; run `gh auth login --hostname %s`: %w", account, host, host, err)
 	}
 	token := strings.TrimSpace(stdout.String())
 	if token == "" {
@@ -296,16 +339,20 @@ func (r *GitHubAccountResolver) fetchToken(ctx context.Context, host, account st
 	return token, nil
 }
 
+func isGitHubAuthEnvKey(key string) bool {
+	switch key {
+	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST":
+		return true
+	default:
+		return false
+	}
+}
+
 func stripGitHubAuthEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, entry := range env {
 		key, _, ok := strings.Cut(entry, "=")
-		if !ok {
-			out = append(out, entry)
-			continue
-		}
-		switch key {
-		case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST":
+		if ok && isGitHubAuthEnvKey(key) {
 			continue
 		}
 		out = append(out, entry)
@@ -317,7 +364,6 @@ func mergeGitHubCommandEnv(base []string, overrides map[string]string) []string 
 	if len(overrides) == 0 {
 		return nil
 	}
-	stripEnterprise := overrides["GH_HOST"] != ""
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, entry := range base {
 		key, _, ok := strings.Cut(entry, "=")
@@ -325,7 +371,7 @@ func mergeGitHubCommandEnv(base []string, overrides map[string]string) []string 
 			if _, replaced := overrides[key]; replaced {
 				continue
 			}
-			if stripEnterprise && key == "GH_ENTERPRISE_TOKEN" {
+			if isGitHubAuthEnvKey(key) {
 				continue
 			}
 		}

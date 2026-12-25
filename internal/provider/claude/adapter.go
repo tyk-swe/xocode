@@ -551,11 +551,13 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 	launchSettings := maps.Clone(settings)
 	delete(launchSettings, effortSetting)
 
+	sessionEnv := provider.MergeSessionEnv(s.adapter.cfg.Env, s.sessionEnv)
 	opts := LaunchOptions{
 		Binary:          s.adapter.cfg.Binary,
 		ExtraArgs:       s.adapter.cfg.ExtraArgs,
 		CWD:             cwd,
-		Env:             provider.MergeSessionEnv(s.adapter.cfg.Env, s.sessionEnv),
+		Env:             sessionEnv,
+		ExactEnv:        len(sessionEnv) > 0,
 		Model:           model,
 		Effort:          launchEffort,
 		Settings:        launchSettings,
@@ -571,7 +573,8 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 			return nil, err
 		}
 		opts.ToolConfig = path
-		opts.Env = provider.WithLocalNoProxy(opts.Env)
+		opts.Env = provider.WithLocalNoProxyExact(opts.Env)
+		opts.ExactEnv = true
 		opts.AppendSystemPrompt = buildClaudeSystemPromptAppend(s.tools)
 		for _, skill := range s.tools.DisabledSkills {
 			opts.DisallowedTools = append(opts.DisallowedTools, "Skill("+skill+")")

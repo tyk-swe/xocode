@@ -198,19 +198,22 @@ func RepoScriptsHash(scripts []domain.ProjectScript) (string, error) {
 	return HashBytes(raw), nil
 }
 
-func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig) (string, error) {
-	if len(scripts) == 0 && len(hooks) == 0 {
+func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig, githubAccount string) (string, error) {
+	trimmedAccount := strings.TrimSpace(githubAccount)
+	if len(scripts) == 0 && len(hooks) == 0 && trimmedAccount == "" {
 		return "", nil
 	}
-	if len(hooks) == 0 {
+	if len(hooks) == 0 && trimmedAccount == "" {
 		return RepoScriptsHash(scripts)
 	}
 	payload := struct {
-		Scripts []domain.ProjectScript `json:"scripts,omitempty"`
-		Hooks   []HookConfig           `json:"hooks,omitempty"`
+		Scripts       []domain.ProjectScript `json:"scripts,omitempty"`
+		Hooks         []HookConfig           `json:"hooks,omitempty"`
+		GitHubAccount string                 `json:"githubAccount,omitempty"`
 	}{
-		Scripts: scripts,
-		Hooks:   NormalizeHooks(hooks),
+		Scripts:       scripts,
+		Hooks:         NormalizeHooks(hooks),
+		GitHubAccount: trimmedAccount,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -296,7 +299,7 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	if err := ValidateRepoConfig(parsed); err != nil {
 		return RepoConfig{}, "", true, err
 	}
-	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks)
+	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks, parsed.GitHubAccount)
 	if err != nil {
 		return RepoConfig{}, "", true, fmt.Errorf("hash scripts in %s: %w", path, err)
 	}
@@ -390,7 +393,7 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.RepoConfigPath = RepoConfigPath(project.WorkspaceRoot)
 	}
 	repoScripts := repoCfg.ToProjectScripts()
-	if !repoFound || (len(repoScripts) == 0 && len(repoCfg.Hooks) == 0) {
+	if !repoFound || (len(repoScripts) == 0 && len(repoCfg.Hooks) == 0 && strings.TrimSpace(repoCfg.GitHubAccount) == "") {
 		res.RepoScriptsTrusted = true
 	} else {
 		res.RepoScriptsTrusted = project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash

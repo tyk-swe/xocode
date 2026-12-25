@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -34,10 +35,10 @@ func HostCredentials(getenv func(string) string) CredentialLookup {
 func envToken(getenv func(string) string, remote Remote) string {
 	switch remote.Kind {
 	case KindGitHub:
-		host := cmp.Or(getenv("GH_HOST"), "github.com")
+		host := cmp.Or(strings.TrimSpace(getenv("GH_HOST")), "github.com")
 		token := cmp.Or(getenv("GH_TOKEN"), getenv("GITHUB_TOKEN"))
-		if !strings.EqualFold(host, "github.com") {
-			token = cmp.Or(getenv("GH_ENTERPRISE_TOKEN"), token)
+		if !isGitHubComHost(host) {
+			token = cmp.Or(getenv("GH_ENTERPRISE_TOKEN"), getenv("GITHUB_ENTERPRISE_TOKEN"), token)
 		}
 		return tokenForHost(remote, host, token)
 	case KindGitLab:
@@ -51,6 +52,22 @@ func envToken(getenv func(string) string, remote Remote) string {
 	default:
 		return ""
 	}
+}
+
+func isGitHubComHost(raw string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return true
+	}
+	candidate := trimmed
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
+	}
+	u, err := url.Parse(candidate)
+	if err != nil {
+		return strings.EqualFold(trimmed, "github.com")
+	}
+	return strings.EqualFold(u.Hostname(), "github.com")
 }
 
 func tokenForHost(remote Remote, host, token string) string {

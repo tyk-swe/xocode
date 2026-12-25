@@ -94,13 +94,22 @@ func EnsureBaseEnv(env []string) []string {
 	return MergeEnv(os.Environ(), overrides)
 }
 
+func isExplicitGitHubTokenKey(key string) bool {
+	switch key {
+	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
+		return true
+	default:
+		return false
+	}
+}
+
 func HasExplicitGitHubToken(env []string) bool {
 	for _, entry := range env {
 		key, val, ok := strings.Cut(entry, "=")
 		if !ok || strings.TrimSpace(val) == "" {
 			continue
 		}
-		if key == "GH_TOKEN" || key == "GITHUB_TOKEN" {
+		if isExplicitGitHubTokenKey(key) {
 			return true
 		}
 	}
@@ -108,27 +117,48 @@ func HasExplicitGitHubToken(env []string) bool {
 }
 
 func HasExplicitGitHubTokenMap(env map[string]string) bool {
-	return strings.TrimSpace(env["GH_TOKEN"]) != "" || strings.TrimSpace(env["GITHUB_TOKEN"]) != ""
+	for k, v := range env {
+		if isExplicitGitHubTokenKey(k) && strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func isGitHubRoutingEnvKey(key string) bool {
-	return key == "GH_TOKEN" || key == "GITHUB_TOKEN" || key == "GH_HOST"
+	return isExplicitGitHubTokenKey(key) || key == "GH_HOST"
 }
 
 func MergeSessionEnv(providerEnv []string, sessionEnv map[string]string) []string {
 	if len(sessionEnv) == 0 {
-		return providerEnv
+		return EnsureBaseEnv(providerEnv)
 	}
 	skipGitHub := HasExplicitGitHubToken(providerEnv)
-	merged := make(map[string]string, len(sessionEnv)+len(providerEnv))
+	filteredSession := make(map[string]string, len(sessionEnv))
 	for k, v := range sessionEnv {
 		if skipGitHub && isGitHubRoutingEnvKey(k) {
 			continue
 		}
-		merged[k] = v
+		filteredSession[k] = v
 	}
-	if len(merged) == 0 {
-		return providerEnv
+	if len(filteredSession) == 0 {
+		return EnsureBaseEnv(providerEnv)
+	}
+	stripAmbientGitHub := !skipGitHub && HasExplicitGitHubTokenMap(filteredSession)
+	base := os.Environ()
+	merged := make(map[string]string, len(base)+len(filteredSession)+len(providerEnv))
+	for _, entry := range base {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if stripAmbientGitHub && isGitHubRoutingEnvKey(key) {
+			continue
+		}
+		merged[key] = val
+	}
+	for k, v := range filteredSession {
+		merged[k] = v
 	}
 	for _, entry := range providerEnv {
 		if key, val, ok := strings.Cut(entry, "="); ok {
@@ -144,21 +174,32 @@ func MergeSessionEnv(providerEnv []string, sessionEnv map[string]string) []strin
 }
 
 func MergeSessionEnvMap(providerEnv, sessionEnv map[string]string) map[string]string {
-	if len(sessionEnv) == 0 {
-		return providerEnv
-	}
 	skipGitHub := HasExplicitGitHubTokenMap(providerEnv)
-	out := make(map[string]string, len(providerEnv)+len(sessionEnv))
-	added := false
+	filteredSession := make(map[string]string, len(sessionEnv))
 	for k, v := range sessionEnv {
 		if skipGitHub && isGitHubRoutingEnvKey(k) {
 			continue
 		}
-		out[k] = v
-		added = true
+		filteredSession[k] = v
 	}
-	if !added {
-		return providerEnv
+	if len(providerEnv) == 0 && len(filteredSession) == 0 {
+		return nil
+	}
+	stripAmbientGitHub := !skipGitHub && HasExplicitGitHubTokenMap(filteredSession)
+	base := os.Environ()
+	out := make(map[string]string, len(base)+len(filteredSession)+len(providerEnv))
+	for _, entry := range base {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if stripAmbientGitHub && isGitHubRoutingEnvKey(key) {
+			continue
+		}
+		out[key] = val
+	}
+	for k, v := range filteredSession {
+		out[k] = v
 	}
 	for k, v := range providerEnv {
 		out[k] = v
@@ -167,7 +208,11 @@ func MergeSessionEnvMap(providerEnv, sessionEnv map[string]string) map[string]st
 }
 
 func WithLocalNoProxy(env []string) []string {
-	base := EnsureBaseEnv(env)
+	return WithLocalNoProxyExact(EnsureBaseEnv(env))
+}
+
+func WithLocalNoProxyExact(env []string) []string {
+	base := env
 	if len(base) == 0 {
 		base = os.Environ()
 	}

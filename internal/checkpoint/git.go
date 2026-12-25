@@ -370,6 +370,17 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 	return dirs.repoRoot, err
 }
 
+func MainRepoRoot(ctx context.Context, dir string) (string, error) {
+	dirs, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+	if err != nil {
+		return "", err
+	}
+	if dirs.isWorktree && filepath.Base(dirs.commonDir) == ".git" {
+		return CanonicalizePath(filepath.Dir(dirs.commonDir))
+	}
+	return dirs.repoRoot, nil
+}
+
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
 	canonical, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
 	if err != nil {

@@ -33,6 +33,7 @@ type LineProcessConfig struct {
 	Args           []string
 	CWD            string
 	Env            []string
+	ExactEnv       bool
 	MaxLineBytes   int
 	StderrLimit    int
 	CloseGrace     time.Duration
@@ -196,7 +197,11 @@ func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 		cmd.Dir = cwd
 	}
 	if len(cfg.Env) > 0 {
-		cmd.Env = EnsureBaseEnv(cfg.Env)
+		if cfg.ExactEnv {
+			cmd.Env = cfg.Env
+		} else {
+			cmd.Env = EnsureBaseEnv(cfg.Env)
+		}
 	}
 	IsolateProcessGroup(cmd)
 

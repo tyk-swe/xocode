@@ -1233,8 +1233,11 @@ func validateGitHubConfig(g GitHubConfig) error {
 		}
 		return nil
 	}
+	isValidSegment := func(seg string) bool {
+		return seg != "" && !strings.HasPrefix(seg, "-") && !strings.ContainsAny(seg, " \t\r\n\x00/\\?#@")
+	}
 	if err := checkMap("hosts", g.Accounts.Hosts, func(key string) error {
-		if key == "" || strings.HasPrefix(key, "-") || strings.ContainsAny(key, " \t\r\n\x00/\\?#@") {
+		if !isValidSegment(key) {
 			return errors.New("expected a GitHub hostname")
 		}
 		return nil
@@ -1242,19 +1245,28 @@ func validateGitHubConfig(g GitHubConfig) error {
 		return err
 	}
 	if err := checkMap("owners", g.Accounts.Owners, func(key string) error {
-		if key == "" || strings.HasPrefix(key, "-") || strings.ContainsAny(key, " \t\r\n\x00/\\?#@") {
-			return errors.New("expected a GitHub owner name")
+		parts := strings.Split(key, "/")
+		if len(parts) < 1 || len(parts) > 2 {
+			return errors.New("expected owner or host/owner")
+		}
+		for _, part := range parts {
+			if !isValidSegment(part) {
+				return errors.New("expected owner or host/owner")
+			}
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
 	return checkMap("repos", g.Accounts.Repos, func(key string) error {
-		owner, repo, ok := strings.Cut(key, "/")
-		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") ||
-			strings.HasPrefix(owner, "-") || strings.HasPrefix(repo, "-") ||
-			strings.ContainsAny(key, " \t\r\n\x00\\?#@") {
-			return errors.New("expected owner/repo")
+		parts := strings.Split(key, "/")
+		if len(parts) < 2 || len(parts) > 3 {
+			return errors.New("expected owner/repo or host/owner/repo")
+		}
+		for _, part := range parts {
+			if !isValidSegment(part) {
+				return errors.New("expected owner/repo or host/owner/repo")
+			}
 		}
 		return nil
 	})

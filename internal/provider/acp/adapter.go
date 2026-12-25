@@ -267,11 +267,13 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if !a.profile().noTools {
 		openTools = input.Tools
 	}
+	mergedEnv := provider.MergeSessionEnvMap(a.cfg.Env, input.Env)
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
-		Command: a.cfg.Command,
-		Args:    a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
-		Cwd:     cwd,
-		Env:     mergeToolEnv(provider.MergeSessionEnvMap(a.cfg.Env, input.Env), openTools),
+		Command:  a.cfg.Command,
+		Args:     a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
+		Cwd:      cwd,
+		Env:      mergeToolEnv(mergedEnv, openTools),
+		ExactEnv: len(mergedEnv) > 0,
 	})
 	if err != nil {
 		return nil, &provider.AdapterError{

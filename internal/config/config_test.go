@@ -1010,9 +1010,11 @@ func TestGitHubAccountsConfigParseValidateCloneAndRoundTrip(t *testing.T) {
 
 [github.accounts.owners]
 acme-corp = "work-dev"
+"github.corp.local/corp-org" = "corp-org-dev"
 
 [github.accounts.repos]
 "acme-corp/special-fork" = "contractor-dev"
+"github.corp.local/corp-org/service" = "corp-service-dev"
 `
 	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
 	cfg, err := LoadFromDir(dir)
@@ -1024,8 +1026,14 @@ acme-corp = "work-dev"
 	if got := cfg.GitHub.Accounts.Owners["acme-corp"]; got != "work-dev" {
 		t.Fatalf("owners[acme-corp] = %q, want work-dev", got)
 	}
+	if got := cfg.GitHub.Accounts.Owners["github.corp.local/corp-org"]; got != "corp-org-dev" {
+		t.Fatalf("owners[github.corp.local/corp-org] = %q, want corp-org-dev", got)
+	}
 	if got := cfg.GitHub.Accounts.Repos["acme-corp/special-fork"]; got != "contractor-dev" {
 		t.Fatalf("repos[acme-corp/special-fork] = %q, want contractor-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Repos["github.corp.local/corp-org/service"]; got != "corp-service-dev" {
+		t.Fatalf("repos[github.corp.local/corp-org/service] = %q, want corp-service-dev", got)
 	}
 
 	cloned := cfg.Clone()
@@ -1040,7 +1048,9 @@ acme-corp = "work-dev"
 	reloaded, err := LoadFromDir(roundTripDir)
 	check.NoError(t, err, "LoadFromDir roundtrip")
 	if reloaded.GitHub.Accounts.Repos["acme-corp/special-fork"] != "contractor-dev" ||
+		reloaded.GitHub.Accounts.Repos["github.corp.local/corp-org/service"] != "corp-service-dev" ||
 		reloaded.GitHub.Accounts.Owners["acme-corp"] != "work-dev" ||
+		reloaded.GitHub.Accounts.Owners["github.corp.local/corp-org"] != "corp-org-dev" ||
 		reloaded.GitHub.Accounts.Hosts["github.corp.local"] != "corp-dev" {
 		t.Fatalf("round-trip lost GitHub accounts: %+v", reloaded.GitHub.Accounts)
 	}
@@ -1054,6 +1064,16 @@ acme-corp = "work-dev"
 			name:    "invalid repo format",
 			toml:    "[github.accounts.repos]\n\"missing-slash\" = \"user1\"\n",
 			wantErr: "expected owner/repo",
+		},
+		{
+			name:    "invalid repo too many slashes",
+			toml:    "[github.accounts.repos]\n\"a/b/c/d\" = \"user1\"\n",
+			wantErr: "expected owner/repo",
+		},
+		{
+			name:    "invalid owner scheme",
+			toml:    "[github.accounts.owners]\n\"https://github.com/acme\" = \"user1\"\n",
+			wantErr: "expected owner or host/owner",
 		},
 		{
 			name:    "invalid account flag",
