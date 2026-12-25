@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -786,10 +787,10 @@ func (m Model) stashAndSetComposer(text string) Model {
 func (m Model) nextRevision() uint64 { return m.revisions.Add(1) }
 
 func (m Model) applyThreadProjection(proj domain.ThreadProjection, revision uint64) (Model, tea.Cmd) {
-	return m.applyThreadProjectionWithShell(proj, nil, revision, false)
+	return m.applyThreadProjectionWithShell(proj, nil, revision, false, transcript.SyncHintFull)
 }
 
-func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shell *domain.ThreadShell, revision uint64, metadataOnly bool) (Model, tea.Cmd) {
+func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shell *domain.ThreadShell, revision uint64, metadataOnly bool, hint transcript.SyncHint) (Model, tea.Cmd) {
 	threadChanged := m.activeProj == nil || m.activeProj.Thread.ID != proj.Thread.ID
 	if !threadChanged && revision < m.activeRevision {
 		return m, nil
@@ -823,7 +824,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		m.markSeen(proj.Thread.ID)
 	}
 	if !metadataOnly || threadChanged || !m.timeline.CanSkipMetadata(proj.Thread.ID, m.activeWorkspaceDir(), proj.Thread.ForkedFrom != nil) {
-		m = m.syncTranscript()
+		m = m.syncTranscriptWithHint(hint)
 	}
 	if threadChanged {
 		m.resetThreadViewState()
@@ -870,6 +871,101 @@ func (m Model) reloadForDeltas(ev Event, unread bool) (Model, tea.Cmd) {
 	return next, tea.Batch(notify, reload)
 }
 
+func applyDomainEvents(proj *domain.ThreadProjection, events []domain.DomainEvent) (transcript.SyncHint, error) {
+	initialLen := len(proj.TurnItems)
+	var initialLastID domain.TurnItemID
+	if initialLen > 0 {
+		initialLastID = proj.TurnItems[initialLen-1].ID
+	}
+	canHint := initialLen > 0
+	mutatedInitialTail := false
+	appended := false
+
+	for _, de := range events {
+		switch de.Type {
+		case domain.EventMessageUpdated:
+			if err := orchestrator.ApplyEvent(proj, de); err != nil {
+				return transcript.SyncHintFull, err
+			}
+		case domain.EventTurnItemUpdated:
+			beforeLen := len(proj.TurnItems)
+			var beforeLastID domain.TurnItemID
+			if beforeLen > 0 {
+				beforeLastID = proj.TurnItems[beforeLen-1].ID
+			}
+			var itemID domain.TurnItemID
+			if canHint {
+				itemID = turnItemEventID(de)
+			}
+			if err := orchestrator.ApplyEvent(proj, de); err != nil {
+				return transcript.SyncHintFull, err
+			}
+			if !canHint {
+				continue
+			}
+			afterLen := len(proj.TurnItems)
+			if itemID == "" || afterLen == 0 {
+				canHint = false
+				continue
+			}
+			afterLastID := proj.TurnItems[afterLen-1].ID
+			switch {
+			case afterLen == beforeLen:
+				if itemID != beforeLastID || afterLastID != beforeLastID {
+					canHint = false
+					continue
+				}
+				if !appended {
+					mutatedInitialTail = true
+				}
+			case afterLen == beforeLen+1:
+				if appended || mutatedInitialTail || afterLastID != itemID {
+					canHint = false
+					continue
+				}
+				appended = true
+			default:
+				canHint = false
+			}
+		default:
+			canHint = false
+			if err := orchestrator.ApplyEvent(proj, de); err != nil {
+				return transcript.SyncHintFull, err
+			}
+		}
+	}
+
+	if !canHint {
+		return transcript.SyncHintFull, nil
+	}
+	if appended {
+		if len(proj.TurnItems) == initialLen+1 {
+			return transcript.SyncHintTailAppend, nil
+		}
+		return transcript.SyncHintFull, nil
+	}
+	if len(proj.TurnItems) == initialLen && proj.TurnItems[len(proj.TurnItems)-1].ID == initialLastID {
+		return transcript.SyncHintTailMutate, nil
+	}
+	return transcript.SyncHintFull, nil
+}
+
+func turnItemEventID(ev domain.DomainEvent) domain.TurnItemID {
+	var payload struct {
+		ID   domain.TurnItemID `json:"id"`
+		Item struct {
+			ID domain.TurnItemID `json:"id"`
+		} `json:"item"`
+	}
+	if err := json.Unmarshal(ev.Payload, &payload); err != nil {
+		return ""
+	}
+	if payload.Item.ID != "" {
+		return payload.Item.ID
+	}
+	return payload.ID
+}
+
 func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 	switch ev.Type {
 	case EventThreadUpdated:
@@ -905,7 +1001,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
 			}
-			return m.applyThreadProjectionWithShell(*ev.Projection, ev.Shell, m.nextRevision(), false)
+			return m.applyThreadProjectionWithShell(*ev.Projection, ev.Shell, m.nextRevision(), false, transcript.SyncHintFull)
 		}
 		if ev.Metadata != nil && m.activeProj != nil && ev.Metadata.ID == m.activeThreadID && len(ev.DomainEvents) == 0 {
 			if ev.DurableSequence > m.lastEventSeq {
@@ -914,7 +1010,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			current := *m.activeProj
 			current.Thread = *ev.Metadata
 			current.UpdatedAt = ev.Metadata.UpdatedAt
-			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), true)
+			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), true, transcript.SyncHintFull)
 		}
 		if len(ev.DomainEvents) > 0 {
 			if m.activeProj == nil || m.activeProj.Thread.ID != threadID || m.activeRevision < m.threadLoadRev {
@@ -933,15 +1029,14 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 				}
 			}
 			current := *m.activeProj
-			for _, de := range ev.DomainEvents {
-				if err := orchestrator.ApplyEvent(&current, de); err != nil {
-					return m.reloadForDeltas(ev, false)
-				}
+			hint, err := applyDomainEvents(&current, ev.DomainEvents)
+			if err != nil {
+				return m.reloadForDeltas(ev, false)
 			}
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
 			}
-			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), false)
+			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), false, hint)
 		}
 		return m.reloadForDeltas(ev, true)
 	case EventThreadDeleted:
