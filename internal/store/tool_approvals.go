@@ -52,7 +52,10 @@ func (s *ToolApprovalStore) Has(
 	providerInstanceID domain.ProviderInstanceID,
 	toolName string,
 ) (bool, error) {
-	if projectID == "" || providerInstanceID == "" || strings.TrimSpace(toolName) == "" {
+	pid := strings.TrimSpace(string(projectID))
+	prov := strings.TrimSpace(string(providerInstanceID))
+	tool := strings.TrimSpace(toolName)
+	if pid == "" || prov == "" || tool == "" {
 		return false, nil
 	}
 	_, found, err := queryOne(
@@ -63,7 +66,7 @@ func (s *ToolApprovalStore) Has(
 		},
 		`SELECT 1 FROM project_tool_approvals
 			WHERE project_id = ? AND provider_instance_id = ? AND tool_name = ?`,
-		string(projectID), string(providerInstanceID), strings.TrimSpace(toolName),
+		pid, prov, tool,
 	)
 	return found, err
 }
@@ -77,13 +80,13 @@ func (s *ToolApprovalStore) List(
 		where []string
 		args  []any
 	)
-	if projectID != "" {
+	if pid := strings.TrimSpace(string(projectID)); pid != "" {
 		where = append(where, "project_id = ?")
-		args = append(args, string(projectID))
+		args = append(args, pid)
 	}
-	if providerInstanceID != "" {
+	if prov := strings.TrimSpace(string(providerInstanceID)); prov != "" {
 		where = append(where, "provider_instance_id = ?")
-		args = append(args, string(providerInstanceID))
+		args = append(args, prov)
 	}
 	query, queryArgs := buildSelect(
 		`SELECT project_id, provider_instance_id, tool_name, thread_id, created_at
@@ -99,11 +102,17 @@ func (s *ToolApprovalStore) Revoke(
 	providerInstanceID domain.ProviderInstanceID,
 	toolName string,
 ) (bool, error) {
+	pid := strings.TrimSpace(string(projectID))
+	prov := strings.TrimSpace(string(providerInstanceID))
+	tool := strings.TrimSpace(toolName)
+	if pid == "" || prov == "" || tool == "" {
+		return false, nil
+	}
 	return execAffectedOne(
 		ctx, s.exec, "tool approval store revoke",
 		`DELETE FROM project_tool_approvals
 			WHERE project_id = ? AND provider_instance_id = ? AND tool_name = ?`,
-		string(projectID), string(providerInstanceID), strings.TrimSpace(toolName),
+		pid, prov, tool,
 	)
 }
 
@@ -116,13 +125,13 @@ func (s *ToolApprovalStore) ResetAll(
 		where []string
 		args  []any
 	)
-	if projectID != "" {
+	if pid := strings.TrimSpace(string(projectID)); pid != "" {
 		where = append(where, "project_id = ?")
-		args = append(args, string(projectID))
+		args = append(args, pid)
 	}
-	if providerInstanceID != "" {
+	if prov := strings.TrimSpace(string(providerInstanceID)); prov != "" {
 		where = append(where, "provider_instance_id = ?")
-		args = append(args, string(providerInstanceID))
+		args = append(args, prov)
 	}
 	query := "DELETE FROM project_tool_approvals"
 	if len(where) > 0 {

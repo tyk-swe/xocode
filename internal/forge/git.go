@@ -40,7 +40,10 @@ func InspectPushHooks(ctx context.Context, cwd string) ([]LocalGitHook, error) {
 	var hooks []LocalGitHook
 
 	hooksDir, err := resolveHooksDir(ctx, cwd)
-	if err == nil && hooksDir != "" {
+	if err != nil {
+		return nil, err
+	}
+	if hooksDir != "" {
 		for _, name := range []string{"pre-push", "reference-transaction"} {
 			hookPath := filepath.Join(hooksDir, name)
 			if isExecutableHookFile(hookPath) {
@@ -81,7 +84,10 @@ func resolveHooksDir(ctx context.Context, cwd string) (string, error) {
 			return p, nil
 		}
 		top, err := gitOutput(ctx, cwd, "rev-parse", "--show-toplevel")
-		if err != nil || strings.TrimSpace(top) == "" {
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(top) == "" {
 			return filepath.Join(cwd, p), nil
 		}
 		return filepath.Join(strings.TrimSpace(top), p), nil
@@ -116,6 +122,12 @@ func inspectConfigCommandHooks(ctx context.Context, cwd string) ([]LocalGitHook,
 	if err != nil || !ok || out == "" {
 		return nil, err
 	}
+	eventsOut, _, err := gitConfigOptional(ctx, cwd, "--get-regexp", `^hook\..*\.event$`)
+	if err != nil {
+		return nil, err
+	}
+	eventsByHook := parseHookEvents(eventsOut)
+
 	var hooks []LocalGitHook
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimSpace(line)
@@ -131,6 +143,9 @@ func inspectConfigCommandHooks(ctx context.Context, cwd string) ([]LocalGitHook,
 			continue
 		}
 		name := strings.TrimSuffix(strings.TrimPrefix(key, "hook."), ".command")
+		if events, hasEvents := eventsByHook[name]; hasEvents && !hasPushHookEvent(events) {
+			continue
+		}
 		if name == "" {
 			name = key
 		}
@@ -141,6 +156,39 @@ func inspectConfigCommandHooks(ctx context.Context, cwd string) ([]LocalGitHook,
 		})
 	}
 	return hooks, nil
+}
+
+func parseHookEvents(raw string) map[string][]string {
+	if raw == "" {
+		return nil
+	}
+	out := make(map[string][]string)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, eventVal, found := strings.Cut(line, " ")
+		if !found {
+			continue
+		}
+		eventVal = strings.ToLower(strings.TrimSpace(eventVal))
+		if eventVal == "" {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(key, "hook."), ".event")
+		out[name] = append(out[name], eventVal)
+	}
+	return out
+}
+
+func hasPushHookEvent(events []string) bool {
+	for _, event := range events {
+		if event == "pre-push" || event == "reference-transaction" {
+			return true
+		}
+	}
+	return false
 }
 
 func gitConfigOptional(ctx context.Context, cwd string, args ...string) (string, bool, error) {

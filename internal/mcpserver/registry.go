@@ -262,7 +262,7 @@ func (b *toolkitBuilder) searchableCatalog() []SearchableTool {
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
-			Enabled:     t.enabled,
+			Enabled:     t.enabled && b.scope.allowsTool(t) == nil,
 		})
 	}
 	return out
@@ -339,6 +339,11 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
 			if idx < 0 || !b.tools[idx].enabled {
 				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+				return res, nil, nil
+			}
+			if denyErr := b.scope.allowsTool(b.tools[idx]); denyErr != nil {
+				res := errorToolResult(denyErr)
 				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
 				return res, nil, nil
 			}

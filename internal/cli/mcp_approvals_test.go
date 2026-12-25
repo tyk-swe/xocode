@@ -50,7 +50,6 @@ func TestMCPApprovalListRevokeAndResetCLI(t *testing.T) {
 		}
 	}
 
-	// List human output.
 	out := mustRunCLI(t, homeDir, adapters, "mcp", "approval", "list", "--project", repoDir)
 	for _, want := range []string{"delegate_task", "codex", "xo_workflow", "claude"} {
 		if !strings.Contains(out, want) {
@@ -58,20 +57,17 @@ func TestMCPApprovalListRevokeAndResetCLI(t *testing.T) {
 		}
 	}
 
-	// List JSON filtered by provider.
 	jsonOut := mustRunCLI(t, homeDir, adapters, "mcp", "approvals", "list", "--project", repoDir, "--provider", "codex", "--json")
 	var listed []domain.ProjectToolApproval
 	if err := json.Unmarshal([]byte(jsonOut), &listed); err != nil || len(listed) != 1 || listed[0].ToolName != "delegate_task" {
 		t.Fatalf("json list = %s (err=%v)", jsonOut, err)
 	}
 
-	// Revoke one approval.
 	revokeOut := mustRunCLI(t, homeDir, adapters, "mcp", "approval", "revoke", "delegate_task", "--project", repoDir, "--provider", "codex")
 	if !strings.Contains(revokeOut, "Revoked approval for delegate_task") {
 		t.Fatalf("unexpected revoke output: %q", revokeOut)
 	}
 
-	// Reset remaining approvals.
 	resetOut := mustRunCLI(t, homeDir, adapters, "mcp", "approval", "reset", "--project", repoDir, "--json")
 	var resetRes struct {
 		Revoked int64 `json:"revoked"`
@@ -80,7 +76,6 @@ func TestMCPApprovalListRevokeAndResetCLI(t *testing.T) {
 		t.Fatalf("reset json = %s (err=%v)", resetOut, err)
 	}
 
-	// List after reset is empty.
 	emptyOut := mustRunCLI(t, homeDir, adapters, "mcp", "approval", "list", "--project", repoDir)
 	if !strings.Contains(emptyOut, "No persisted tool approvals found.") {
 		t.Fatalf("expected empty list message, got %q", emptyOut)

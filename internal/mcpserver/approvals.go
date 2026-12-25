@@ -167,7 +167,7 @@ func (b *toolkitBuilder) requireToolApproval(ctx context.Context, tool *mcp.Tool
 	if err != nil {
 		return err
 	}
-	if proj.Thread.RuntimeMode == domain.RuntimeModeFullAccess {
+	if hasHostAccess(proj.Thread) {
 		return nil
 	}
 	if b.approvals.has(b.scope.SessionID, tool.Name) {
@@ -194,7 +194,8 @@ func (b *toolkitBuilder) requireToolApproval(ctx context.Context, tool *mcp.Tool
 			{Decision: domain.ApprovalAcceptAlways, Label: "Always allow in this project"},
 			{Decision: domain.ApprovalDecline, Label: "Decline"},
 		},
-		Kind: domain.RequestKindPermission,
+		Kind:             domain.RequestKindPermission,
+		SupportsFeedback: true,
 	}, 0)
 	if err != nil {
 		return mapOrchestratorError(err)
@@ -219,6 +220,9 @@ func (b *toolkitBuilder) requireToolApproval(ctx context.Context, tool *mcp.Tool
 		}
 		return nil
 	default:
+		if feedback := strings.TrimSpace(resp.Feedback); feedback != "" {
+			return failf(ErrCodeCapabilityDenied, "built-in tool %s was declined: %s", tool.Name, feedback)
+		}
 		return failf(ErrCodeCapabilityDenied, "built-in tool %s was declined", tool.Name)
 	}
 }

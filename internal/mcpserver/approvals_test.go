@@ -2,6 +2,7 @@ package mcpserver_test
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
@@ -63,13 +66,14 @@ func waitForLocalApproval(t *testing.T, h *testkit.ScenarioHarness, threadID dom
 	return domain.RuntimeRequest{}
 }
 
-func respondApproval(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID, reqID domain.RuntimeRequestID, decision domain.ApprovalDecision) {
+func respondApproval(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID, reqID domain.RuntimeRequestID, decision domain.ApprovalDecision, feedback string) {
 	t.Helper()
 	d := decision
 	if _, err := h.Engine.Dispatch(t.Context(), domain.RuntimeRequestRespondCommand{
 		BaseCommand: domain.NewBaseCommand(threadID, domain.CmdRuntimeRequestRespond),
 		RequestID:   reqID,
 		Decision:    &d,
+		Feedback:    feedback,
 	}); err != nil {
 		t.Fatalf("respondApproval(%s): %v", decision, err)
 	}
@@ -77,41 +81,42 @@ func respondApproval(t *testing.T, h *testkit.ScenarioHarness, threadID domain.T
 
 func TestBuiltInToolApprovalPromptingCachingPersistenceAndRevocation(t *testing.T) {
 	t.Parallel()
-	h, srv := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	h, srv := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"))
 	parent, tools := runningThread(t, h, "Supervised", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
 	session := agent(t, overHTTP(tools))
 
-	// Read-only tool never prompts.
 	if text, failed := call(t, session, "orchestrator_capabilities", map[string]any{}); failed {
 		t.Fatalf("read-only tool failed: %s", text)
 	}
 
-	// 1. Declining aborts without executing.
 	go func() {
 		req := waitForLocalApproval(t, h, parent)
 		if !strings.Contains(req.Prompt, "delegate_task") {
 			t.Errorf("unexpected approval prompt %q", req.Prompt)
 		}
-		respondApproval(t, h, parent, req.ID, domain.ApprovalDecline)
+		if !req.ResponseCapability.SupportsFeedback {
+			t.Errorf("expected SupportsFeedback=true on built-in tool approval request")
+		}
+		respondApproval(t, h, parent, req.ID, domain.ApprovalDecline, "run tests locally instead")
 	}()
-	if text, failed := call(t, session, "delegate_task", map[string]any{"task": "declined task"}); !failed || !strings.Contains(strings.ToLower(text), "declined") {
-		t.Fatalf("expected declined tool error, got failed=%v text=%q", failed, text)
+	if text, failed := call(t, session, "delegate_task", map[string]any{"task": "declined task"}); !failed ||
+		!strings.Contains(strings.ToLower(text), "declined") ||
+		!strings.Contains(text, "run tests locally instead") {
+		t.Fatalf("expected declined tool error with feedback, got failed=%v text=%q", failed, text)
 	}
 
-	// 2. Accept once approves one call; next call prompts again.
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"ok1"}})
 	go func() {
 		req := waitForLocalApproval(t, h, parent)
-		respondApproval(t, h, parent, req.ID, domain.ApprovalAccept)
+		respondApproval(t, h, parent, req.ID, domain.ApprovalAccept, "")
 	}()
 	first := reply[taskReply](t, session, "delegate_task", map[string]any{"task": "once-1"})
 	waitForStatus(t, h, parent, first.TaskID, domain.SubagentStatusCompleted)
 
-	// 3. AcceptForSession caches within this session; subsequent call does not prompt.
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"ok2"}}, mock.TurnScript{TextDeltas: []string{"ok3"}})
 	go func() {
 		req := waitForLocalApproval(t, h, parent)
-		respondApproval(t, h, parent, req.ID, domain.ApprovalAcceptForSession)
+		respondApproval(t, h, parent, req.ID, domain.ApprovalAcceptForSession, "")
 	}()
 	second := reply[taskReply](t, session, "delegate_task", map[string]any{"task": "session-1"})
 	waitForStatus(t, h, parent, second.TaskID, domain.SubagentStatusCompleted)
@@ -119,7 +124,6 @@ func TestBuiltInToolApprovalPromptingCachingPersistenceAndRevocation(t *testing.
 	third := reply[taskReply](t, session, "delegate_task", map[string]any{"task": "session-2"})
 	waitForStatus(t, h, parent, third.TaskID, domain.SubagentStatusCompleted)
 
-	// 4. Starting a new session clears the session cache and prompts again; AcceptAlways persists.
 	proj, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), parent)
 	if err != nil {
 		t.Fatalf("GetThreadProjection: %v", err)
@@ -138,12 +142,11 @@ func TestBuiltInToolApprovalPromptingCachingPersistenceAndRevocation(t *testing.
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"ok4"}}, mock.TurnScript{TextDeltas: []string{"ok5"}})
 	go func() {
 		req := waitForLocalApproval(t, h, parent)
-		respondApproval(t, h, parent, req.ID, domain.ApprovalAcceptAlways)
+		respondApproval(t, h, parent, req.ID, domain.ApprovalAcceptAlways, "")
 	}()
 	fourth := reply[taskReply](t, session2, "delegate_task", map[string]any{"task": "always-1"})
 	waitForStatus(t, h, parent, fourth.TaskID, domain.SubagentStatusCompleted)
 
-	// New session should NOT prompt because AcceptAlways persisted to project_tool_approvals.
 	srv.Revoke(sess2ID)
 	sess3ID := domain.NewProviderSessionID()
 	tools3, ok := srv.Grant(orchestrator.ToolGrantRequest{
@@ -158,7 +161,6 @@ func TestBuiltInToolApprovalPromptingCachingPersistenceAndRevocation(t *testing.
 	fifth := reply[taskReply](t, session3, "delegate_task", map[string]any{"task": "always-2"})
 	waitForStatus(t, h, parent, fifth.TaskID, domain.SubagentStatusCompleted)
 
-	// 5. Revoking persisted approval + invalidating cache restores prompting.
 	revoked, err := h.Store.ToolApprovals().Revoke(t.Context(), proj.Thread.ProjectID, proj.Thread.ModelSelection.InstanceID, "delegate_task")
 	if err != nil || !revoked {
 		t.Fatalf("Revoke = %v, %v", revoked, err)
@@ -167,10 +169,33 @@ func TestBuiltInToolApprovalPromptingCachingPersistenceAndRevocation(t *testing.
 
 	go func() {
 		req := waitForLocalApproval(t, h, parent)
-		respondApproval(t, h, parent, req.ID, domain.ApprovalDecline)
+		respondApproval(t, h, parent, req.ID, domain.ApprovalDecline, "")
 	}()
 	if _, failed := call(t, session3, "delegate_task", map[string]any{"task": "after-revoke"}); !failed {
 		t.Fatal("expected prompt and decline after revoking persisted approval")
+	}
+}
+
+func TestFullAccessPlanModeDoesNotBypassBuiltInToolApproval(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"))
+	threadID, tools := runningThread(t, h, "FullAccessPlan", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan))
+	session := agent(t, overHTTP(tools))
+
+	prompted := make(chan struct{}, 1)
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		prompted <- struct{}{}
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "plan mode must prompt")
+	}()
+	text, failed := call(t, session, "delegate_task", map[string]any{"task": "should prompt in plan mode"})
+	if !failed || !strings.Contains(text, "plan mode must prompt") {
+		t.Fatalf("expected plan mode built-in tool call to prompt and fail on decline, got failed=%v text=%q", failed, text)
+	}
+	select {
+	case <-prompted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("full-access plan mode bypassed built-in tool approval")
 	}
 }
 
@@ -217,13 +242,12 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 		{name: "supervised", runtime: domain.RuntimeModeApprovalRequired, interaction: domain.InteractionModeDefault},
 		{name: "auto-accept-edits", runtime: domain.RuntimeModeAutoAcceptEdits, interaction: domain.InteractionModeDefault},
 		{name: "auto", runtime: domain.RuntimeModeAuto, interaction: domain.InteractionModeDefault},
-		{name: "plan", runtime: domain.RuntimeModeAuto, interaction: domain.InteractionModePlan},
 	}
 
 	for _, tc := range modes {
 		t.Run(tc.name, func(t *testing.T) {
 			fakeForge := &pushHookForge{}
-			h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+			h, _ := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
 				b.Forge = fakeForge
 			})
 			initRepoWithPrePushHook(t, h.Project.WorkspaceRoot)
@@ -232,20 +256,22 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 			threadID, tools := runningThread(t, h, "PR "+tc.name, withModes(tc.runtime, tc.interaction))
 			session := agent(t, overHTTP(tools))
 
-			// 1. Declining push-hook prompt aborts before Forge.CreatePR is called.
 			var promptText string
 			go func() {
 				req := waitForLocalApproval(t, h, threadID)
+				if !req.ResponseCapability.SupportsFeedback {
+					t.Errorf("expected SupportsFeedback=true on push-hook approval request")
+				}
 				promptText = req.Prompt + "\n" + req.Reason
-				respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline)
+				respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "skip pushing until CI is fixed")
 			}()
 			text, failed := call(t, session, "pull_request_create", map[string]any{
 				"title": "Test PR",
 				"body":  "Body",
 				"base":  "main",
 			})
-			if !failed {
-				t.Fatalf("expected declined push-hook prompt to fail, got %q", text)
+			if !failed || !strings.Contains(text, "skip pushing until CI is fixed") {
+				t.Fatalf("expected declined push-hook prompt with feedback, got failed=%v text=%q", failed, text)
 			}
 			if fakeForge.Count() != 0 {
 				t.Fatalf("Forge.CreatePR should not be called when declined, got %d calls", fakeForge.Count())
@@ -254,10 +280,9 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 				t.Fatalf("prompt should name target branch and pre-push hook, got %q", promptText)
 			}
 
-			// 2. Approving even with ApprovalAcceptAlways succeeds once AND never caches/persists.
 			go func() {
 				req := waitForLocalApproval(t, h, threadID)
-				respondApproval(t, h, threadID, req.ID, domain.ApprovalAcceptAlways)
+				respondApproval(t, h, threadID, req.ID, domain.ApprovalAcceptAlways, "")
 			}()
 			if text, failed := call(t, session, "pull_request_create", map[string]any{
 				"title": "Test PR",
@@ -270,7 +295,6 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 				t.Fatalf("expected 1 Forge.CreatePR call, got %d", fakeForge.Count())
 			}
 
-			// Verify no push-hook approval was persisted.
 			persisted, err := h.Store.ToolApprovals().List(t.Context(), h.Project.ID, "")
 			if err != nil {
 				t.Fatalf("List tool approvals: %v", err)
@@ -281,12 +305,11 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 				}
 			}
 
-			// 3. Second call MUST prompt again even though the first used ApprovalAcceptAlways.
 			promptedAgain := make(chan struct{}, 1)
 			go func() {
 				req := waitForLocalApproval(t, h, threadID)
 				promptedAgain <- struct{}{}
-				respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline)
+				respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "")
 			}()
 			if _, failed := call(t, session, "pull_request_create", map[string]any{
 				"title": "Test PR 2",
@@ -305,7 +328,7 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 
 	t.Run("full-access skips push-hook prompt", func(t *testing.T) {
 		fakeForge := &pushHookForge{}
-		h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		h, _ := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
 			b.Forge = fakeForge
 		})
 		initRepoWithPrePushHook(t, h.Project.WorkspaceRoot)
@@ -322,4 +345,69 @@ func TestPullRequestCreatePushHookGate(t *testing.T) {
 			t.Fatalf("expected 1 Forge.CreatePR call, got %d", fakeForge.Count())
 		}
 	})
+}
+
+func TestPullRequestCreateDeniedInPlanModeAndExternalDeferredProxy(t *testing.T) {
+	t.Parallel()
+
+	for _, runtimeMode := range []domain.RuntimeMode{domain.RuntimeModeAuto, domain.RuntimeModeFullAccess} {
+		t.Run("plan-mode "+string(runtimeMode), func(t *testing.T) {
+			t.Parallel()
+			fakeForge := &pushHookForge{}
+			h, _ := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+				b.Forge = fakeForge
+			})
+			approveToolsForTest(t, h, "pull_request_create")
+			_, tools := runningThread(t, h, "PR plan", withModes(runtimeMode, domain.InteractionModePlan))
+			session := agent(t, overHTTP(tools))
+
+			text, failed := call(t, session, "pull_request_create", map[string]any{
+				"title": "Plan PR",
+				"body":  "Should be denied",
+				"base":  "main",
+			})
+			if !failed || !strings.Contains(text, string(mcpserver.ErrCodeCapabilityDenied)) {
+				t.Fatalf("expected plan-mode pull_request_create denial, got failed=%v text=%q", failed, text)
+			}
+			if fakeForge.Count() != 0 {
+				t.Fatalf("Forge.CreatePR should not be called in plan mode, got %d calls", fakeForge.Count())
+			}
+		})
+	}
+
+	for _, scope := range []domain.ExternalMCPScope{domain.ExternalMCPScopeReadOnly, domain.ExternalMCPScopeWorkspaceWrite} {
+		t.Run("external deferred-proxy "+string(scope), func(t *testing.T) {
+			t.Parallel()
+			fakeForge := &pushHookForge{}
+			h, srv := serveExternalHarness(t, mcpserver.Config{}, func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+				b.Forge = fakeForge
+			})
+			_, secret := issueExternalToken(t, h, scope, "proxy-"+string(scope))
+			session := agent(t, &mcp.StreamableClientTransport{
+				Endpoint: srv.ExternalURL(),
+				HTTPClient: &http.Client{
+					Transport: headerTransport{
+						auth:     "Bearer " + secret,
+						exposure: "deferred-proxy",
+					},
+				},
+				DisableStandaloneSSE: true,
+			})
+
+			text, failed := call(t, session, mcpserver.ToolCallName, map[string]any{
+				"name": "pull_request_create",
+				"arguments": map[string]any{
+					"title": "External PR",
+					"body":  "Should be denied",
+					"base":  "main",
+				},
+			})
+			if !failed || !strings.Contains(text, string(mcpserver.ErrCodeCapabilityDenied)) {
+				t.Fatalf("expected external %s deferred-proxy denial, got failed=%v text=%q", scope, failed, text)
+			}
+			if fakeForge.Count() != 0 {
+				t.Fatalf("Forge.CreatePR should not be called for external %s token, got %d calls", scope, fakeForge.Count())
+			}
+		})
+	}
 }

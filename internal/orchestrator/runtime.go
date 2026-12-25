@@ -434,10 +434,11 @@ func (e *Runtime) RespondSecretRequest(reqID domain.RuntimeRequestID, resp Secre
 }
 
 type ToolApprovalSpec struct {
-	Prompt  string
-	Reason  string
-	Options []domain.ApprovalOption
-	Kind    domain.RequestKind
+	Prompt           string
+	Reason           string
+	Options          []domain.ApprovalOption
+	Kind             domain.RequestKind
+	SupportsFeedback bool
 }
 
 type ToolApprovalResponse struct {
@@ -517,7 +518,8 @@ func (e *Runtime) RequestToolApproval(
 			Reason:   spec.Reason,
 			Options:  options,
 			ResponseCapability: domain.RuntimeRequestResponseCapability{
-				Type: domain.RequestResponseTypeLocalApproval,
+				Type:             domain.RequestResponseTypeLocalApproval,
+				SupportsFeedback: spec.SupportsFeedback,
 			},
 			CreatedAt: change.now,
 		}

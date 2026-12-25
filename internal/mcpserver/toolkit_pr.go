@@ -547,7 +547,8 @@ func (b *toolkitBuilder) requirePushHookApproval(ctx context.Context, cwd, head 
 			{Decision: domain.ApprovalAccept, Label: "Allow push once"},
 			{Decision: domain.ApprovalDecline, Label: "Decline"},
 		},
-		Kind: domain.RequestKindPermission,
+		Kind:             domain.RequestKindPermission,
+		SupportsFeedback: true,
 	}, 0)
 	if err != nil {
 		return mapOrchestratorError(err)
@@ -556,11 +557,23 @@ func (b *toolkitBuilder) requirePushHookApproval(ctx context.Context, cwd, head 
 	case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways:
 		return nil
 	default:
+		if feedback := strings.TrimSpace(resp.Feedback); feedback != "" {
+			return failf(ErrCodeCapabilityDenied, "pull_request_create aborted: push hooks for branch %s were not approved: %s", branch, feedback)
+		}
 		return failf(ErrCodeCapabilityDenied, "pull_request_create aborted: push hooks for branch %s were not approved", branch)
 	}
 }
 
 func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput) (any, error) {
+	if b.scope.isExternal() {
+		if !b.scope.externalHasHostAccess() {
+			return nil, failf(ErrCodeCapabilityDenied, "pull_request_create requires full-access scope (current scope: %s)", b.scope.ExternalScope)
+		}
+	} else {
+		if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "pull_request_create"); err != nil {
+			return nil, err
+		}
+	}
 	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
 	if err != nil {
 		return nil, err
