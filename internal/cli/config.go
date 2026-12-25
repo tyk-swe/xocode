@@ -29,6 +29,7 @@ type configShowOutput struct {
 	CustomInstructions string                                                      `json:"customInstructions,omitempty"`
 	Instructions       config.ResolvedInstructions                                 `json:"instructions,omitempty"`
 	Defaults           config.DefaultsConfig                                       `json:"defaults"`
+	TUI                config.TUIConfig                                            `json:"tui,omitempty"`
 	Settlement         config.SettlementConfig                                     `json:"settlement"`
 	Compaction         config.CompactionConfig                                     `json:"compaction"`
 	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
@@ -95,6 +96,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				CustomInstructions: cfg.CustomInstructions,
 				Instructions:       resolvedInstructions,
 				Defaults:           cfg.Defaults,
+				TUI:                cfg.TUI,
 				Settlement:         cfg.Settlement,
 				Compaction:         cfg.Compaction,
 				TextGeneration:     cfg.TextGeneration,
@@ -142,6 +144,13 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Auto Checkpoint:    %t\n", cfg.Defaults.AutoCheckpointEnabled())
 			fmt.Fprintf(out, "  Usage Limit Retry:  %t\n", cfg.Defaults.UsageLimitRetryEnabled())
 			fmt.Fprintf(out, "  Theme:              %s\n", cfg.Defaults.EffectiveTheme())
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "TUI:")
+			fmt.Fprintf(out, "  Leader Key:         %s\n", cfg.TUI.EffectiveLeaderKey())
+			fmt.Fprintf(out, "  Send Shortcut:      %s\n", cfg.TUI.EffectiveSendShortcut())
+			if len(cfg.TUI.Keybindings) > 0 {
+				fmt.Fprintf(out, "  Keybindings:        %d custom rules\n", len(cfg.TUI.Keybindings))
+			}
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Settlement:")
 			fmt.Fprintf(out, "  After Days:                    %s\n", strconv.FormatFloat(cfg.Settlement.EffectiveAfterDays(), 'g', -1, 64))
@@ -241,7 +250,8 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 		Long: `Set a configuration key in config.toml. Supported keys:
   defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
   defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
-  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, settlement.after_days,
+  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme,
+  tui.leader_key, tui.send_shortcut, settlement.after_days,
   settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests,
   compaction.auto_compact_tokens, compaction.idle_mode, compaction.idle_lead_seconds,
   compaction.handoff_token_cap,
@@ -365,6 +375,28 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", value)
 		}
 		cfg.Defaults.Theme = theme
+		return nil
+	case "tui.leader_key":
+		if value == "" || strings.EqualFold(value, "default") {
+			cfg.TUI.LeaderKey = ""
+			return nil
+		}
+		leader := config.NormalizeKeyToken(value)
+		if !config.ValidLeaderKey(leader) {
+			return fmt.Errorf("invalid tui.leader_key %q", value)
+		}
+		cfg.TUI.LeaderKey = leader
+		return nil
+	case "tui.send_shortcut":
+		if value == "" || strings.EqualFold(value, "default") {
+			cfg.TUI.SendShortcut = ""
+			return nil
+		}
+		shortcut := strings.ToLower(strings.TrimSpace(value))
+		if !config.ValidSendShortcut(shortcut) {
+			return fmt.Errorf("invalid tui.send_shortcut %q (expected enter or ctrl+enter)", value)
+		}
+		cfg.TUI.SendShortcut = shortcut
 		return nil
 	case "settlement.after_days":
 		days, err := strconv.ParseFloat(value, 64)
@@ -623,7 +655,7 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, notifications.enabled, notifications.method, notifications.only_when_unfocused, notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure, notifications.on_prompt, db_path, providers.<id>.<field>)", key)
+	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, tui.leader_key, tui.send_shortcut, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, notifications.enabled, notifications.method, notifications.only_when_unfocused, notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure, notifications.on_prompt, db_path, providers.<id>.<field>)", key)
 }
 
 func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, error) {

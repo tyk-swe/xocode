@@ -79,6 +79,7 @@ type fakeBackend struct {
 	favorites           []domain.ModelRef
 	favoriteChanges     []favoriteChange
 	defaultTheme        string
+	tuiConfig           config.TUIConfig
 	savedThemes         []string
 	failSaveTheme       error
 	forkInputs          []ForkThreadInput
@@ -1148,6 +1149,7 @@ func (f *fakeBackend) DefaultConfig() config.Config {
 	if f.defaultTheme != "" {
 		cfg.Defaults.Theme = f.defaultTheme
 	}
+	cfg.TUI = f.tuiConfig
 	return cfg
 }
 
@@ -8285,4 +8287,223 @@ func TestRapidBackgroundDraftSubmitsIsolateOriginsAndPromptDisablesBackground(t 
 	m = sendKey(t, m, press('p', tea.ModCtrl))
 	m = typeText(t, m, "Send in background")
 	assertScreen(t, m, nil, []string{"Send in background or advance to next thread"})
+}
+
+func TestConfigurableKeybindingsLeaderAndStartupWarning(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{
+		LeaderKey: "ctrl+a",
+		Keybindings: []config.KeybindingRule{
+			{Key: "ctrl+p", Command: "commands.open", Unbind: true},
+			{Key: "ctrl+k", Command: "commands.open"},
+			{Command: "app.interrupt", Unbind: true},
+			{Key: "alt+z", Command: "unknown.command"},
+		},
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "unknown.command") {
+		t.Fatalf("expected startup warning toast for invalid command, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	assertScreen(t, m, []string{"ctrl+k commands"}, []string{"ctrl+p commands"})
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("unbound ctrl+p should not open command palette")
+	}
+
+	m = sendKey(t, m, press('k', tea.ModCtrl))
+	assertScreen(t, m, []string{"Commands"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('x', tea.ModCtrl))
+	if m.chord == chordLeader {
+		t.Fatalf("old leader ctrl+x should not arm leader chord when leader_key is ctrl+a")
+	}
+
+	m = sendKey(t, m, press('a', tea.ModCtrl))
+	if m.chord != chordLeader {
+		t.Fatalf("custom leader ctrl+a should arm leader chord")
+	}
+	assertScreen(t, m, []string{"ctrl+a"}, nil)
+	m = sendKey(t, m, press('n'))
+	if !m.draftMode {
+		t.Fatalf("expected ctrl+a n to start a new draft thread")
+	}
+
+	m = typeText(t, m, "draft to clear")
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	if !m.composer.Empty() {
+		t.Fatalf("expected ctrl+c fallback to clear draft even when app.interrupt is unbound")
+	}
+}
+
+func TestConfigurableSendShortcutCtrlEnter(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{
+		SendShortcut: config.SendShortcutCtrlEnter,
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "line one")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("plain enter must not send when send_shortcut is ctrl+enter, got %+v", fb.sentMessages)
+	}
+	m = typeText(t, m, "line two")
+	if got := m.composer.Value(); got != "line one\nline two" {
+		t.Fatalf("composer value = %q, want multiline draft", got)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter, tea.ModCtrl))
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "line one\nline two" {
+		t.Fatalf("expected ctrl+enter to send multiline message, got %+v", fb.sentMessages)
+	}
+
+	m = sendKey(t, m, press(tea.KeyUp))
+	if got := m.composer.Value(); got != "line one\nline two" {
+		t.Fatalf("expected prompt history recall after ctrl+enter send, got %q", got)
+	}
+	m = m.withComposer(m.composer.Reset())
+
+	helpText := strings.Join(m.helpBody(120), "\n")
+	if !strings.Contains(helpText, "alt+n") || strings.Contains(helpText, "ctrl+enter, alt+n") {
+		t.Fatalf("expected /help to advertise alt+n without ctrl+enter for background submit:\n%s", helpText)
+	}
+
+	m = typeText(t, m, "/help")
+	m = sendKey(t, m, press('n', tea.ModAlt))
+	if len(m.dialogs) == 0 || m.composer.Value() != "" {
+		t.Fatalf("expected alt+n on slash command to execute /help instead of inserting newline, dialogs=%d composer=%q", len(m.dialogs), m.composer.Value())
+	}
+}
+
+func TestDirectDiffOpenKeybindingFiresAndPreservesBuiltInDiffNavigation(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig = config.TUIConfig{
+		Keybindings: []config.KeybindingRule{
+			{Key: "d", Command: "status.open", When: "diffOpen"},
+		},
+	}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = sendKey(t, m, typed('d'))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("when=diffOpen binding must not fire while diff is closed")
+	}
+	if m.composer.Value() != "d" {
+		t.Fatalf("composer value = %q, want %q", m.composer.Value(), "d")
+	}
+	m = m.withComposer(m.composer.Reset())
+
+	m = leader(t, m, 'd')
+	if m.diff == nil {
+		t.Fatalf("expected diff screen to open")
+	}
+
+	m = sendKey(t, m, typed('v'))
+	if !m.diff.view.Selecting() {
+		t.Fatalf("built-in diff selection key 'v' must still work")
+	}
+	m = sendKey(t, m, typed('j'))
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.diff == nil || m.diff.view.Selecting() {
+		t.Fatalf("expected esc to clear diff selection while keeping diff open")
+	}
+
+	m = sendKey(t, m, typed('/'))
+	if !m.diff.searching {
+		t.Fatalf("built-in diff search key '/' must still work")
+	}
+	m = sendKey(t, m, typed('d'))
+	if len(m.dialogs) != 0 || m.diff.searchInput.Value() != "d" {
+		t.Fatalf("expected 'd' during diff search to type into search input, dialogs=%d value=%q", len(m.dialogs), m.diff.searchInput.Value())
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, typed('d'))
+	assertScreen(t, m, []string{"Status"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.diff != nil {
+		t.Fatalf("expected esc to close diff screen")
+	}
+}
+
+func TestDynamicKeybindingHintsInHomeDraftHelpAndLeaderCollision(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.projects = nil
+	fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+	fb.tuiConfig = config.TUIConfig{
+		LeaderKey: "ctrl+p",
+		Keybindings: []config.KeybindingRule{
+			{Key: "ctrl+o", Command: "open.open", Unbind: true},
+			{Key: "alt+o", Command: "open.open"},
+			{Command: "shell.open", Unbind: true},
+			{Key: "ctrl+y", Command: "shell.open"},
+			{Command: "composer.editor", Unbind: true},
+		},
+	}
+	m := NewModel(fb, WithWorkspaceGit(fb))
+	defer m.Close()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = runCmd(t, next.(Model), m.Init())
+
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "commands.open") {
+		t.Fatalf("expected leader collision warning toast, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	assertScreen(t, m, []string{"/project add or alt+o"}, []string{"ctrl+o", "ctrl+p commands"})
+
+	m = typeText(t, m, "hello without project")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !strings.Contains(m.toastText, "alt+o") || strings.Contains(m.toastText, "ctrl+o") {
+		t.Fatalf("expected draft no-project toast to use rebound open.open key alt+o, got %q", m.toastText)
+	}
+
+	helpText := strings.Join(m.helpBody(100), "\n")
+	if !strings.Contains(helpText, "ctrl+y, /shell") {
+		t.Fatalf("expected /help paneHelp to show rebound shell.open key ctrl+y:\n%s", helpText)
+	}
+	if strings.Contains(helpText, "ctrl+p t") || strings.Contains(helpText, "ctrl+x t") || strings.Contains(helpText, "alt+e, /editor") || strings.Contains(helpText, "ctrl+p v") {
+		t.Fatalf("expected /help paneHelp not to show stale static shell/editor shortcuts:\n%s", helpText)
+	}
+	if !strings.Contains(helpText, "/editor") {
+		t.Fatalf("expected /help paneHelp to retain /editor when unbound:\n%s", helpText)
+	}
+}
+
+func TestDynamicWaitingIndicatorHint(t *testing.T) {
+	t.Parallel()
+	newWaitingBackend := func(rules []config.KeybindingRule) *fakeBackend {
+		fb := newFakeBackend()
+		fb.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{{
+			ID:       "req_wait",
+			ThreadID: "thr_2",
+			Kind:     domain.RequestKindCommand,
+			Status:   domain.RuntimeRequestPending,
+			Prompt:   "Approve command?",
+		}}
+		fb.tuiConfig = config.TUIConfig{Keybindings: rules}
+		return fb
+	}
+
+	rebound := bootModel(t, newWaitingBackend([]config.KeybindingRule{
+		{Key: "alt+q", Command: "thread.waiting"},
+	}), 120, 36)
+	defer rebound.Close()
+	assertScreen(t, rebound, []string{"1 waiting alt+q"}, []string{"1 waiting alt+w"})
+
+	unbound := bootModel(t, newWaitingBackend([]config.KeybindingRule{
+		{Command: "thread.waiting", Unbind: true},
+	}), 120, 36)
+	defer unbound.Close()
+	assertScreen(t, unbound, []string{"1 waiting ctrl+x l"}, []string{"1 waiting alt+w"})
 }

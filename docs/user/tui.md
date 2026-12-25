@@ -99,6 +99,32 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+G` / `Ctrl+Alt+G` | Jump to the first or latest message (`Home` and `End` also work with an empty prompt) |
 | `?` | With an empty prompt, show help |
 
+### Customizing keybindings
+
+Configure the leader key, composer send shortcut, and command keybindings under `[tui]` in `~/.xocode/config.toml` or with `xocode config set tui.leader_key <key>` and `xocode config set tui.send_shortcut <enter|ctrl+enter>`.
+
+```toml
+[tui]
+leader_key = "ctrl+a"
+send_shortcut = "ctrl+enter"
+
+[[tui.keybindings]]
+key = "ctrl+p"
+command = "commands.open"
+unbind = true
+
+[[tui.keybindings]]
+key = "ctrl+k"
+command = "commands.open"
+
+[[tui.keybindings]]
+key = "leader k"
+command = "status.open"
+when = "!diffOpen && composerEmpty"
+```
+
+When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the composer, `Ctrl+Enter` sends the prompt, and `Alt+N` remains available for background send or send-and-next. `when` expressions support `composerEmpty`, `diffOpen`, and `runActive` with `!`, `&&`, and `||`. Invalid keybinding rules show a startup warning and fall back to defaults, and `Ctrl+C` remains available as an interrupt fallback if `app.interrupt` is unassigned.
+
 ## Dialog, prompt, and diff keys
 
 | Where | Keys |

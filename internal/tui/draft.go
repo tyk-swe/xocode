@@ -10,6 +10,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 const draftTitleLimit = 120
@@ -173,7 +174,8 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 	projectID := cmp.Or(m.draft.ProjectID, m.activeProjectID())
 	if projectID == "" && !m.draft.Scratch {
 		m = m.recover(restore{draft: draft})
-		return m, m.setToast(toastError, "No project registered · run /project add [path] or press ctrl+o")
+		openKey := cmp.Or(m.registry().ShortcutFor(keymap.OpenProject), "/open")
+		return m, m.setToast(toastError, "No project registered · run /project add [path] or "+openKey)
 	}
 	text := strings.TrimSpace(draft.Text())
 	input := CreateThreadInput{

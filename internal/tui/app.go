@@ -31,6 +31,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -161,6 +162,7 @@ type Model struct {
 
 	timeline      transcript.Model
 	composer      composer.Model
+	keys          *keymap.Registry
 	historyStore  *historyStore
 	promptHistory []historyEntry
 	diff          *diffScreen
@@ -193,6 +195,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 	if historyPath == "" && defCfg.HomeDir != "" {
 		historyPath = config.HistoryPath(defCfg.HomeDir)
 	}
+	reg, keyWarnings := keymap.NewRegistry(keymapOptionsFromConfig(defCfg.TUI))
 	m := Model{
 		version:           cfg.version,
 		homeDir:           homeDir,
@@ -220,14 +223,55 @@ func NewModel(backend Backend, opts ...Option) Model {
 		timeline:          transcript.New(palette),
 		composer:          composer.New(palette),
 		historyStore:      newHistoryStore(historyPath, promptHistoryLimit),
+		keys:              reg,
 		after:             afterDelay,
 		history:           newThreadHistory(),
 		now:               time.Now,
 		execProcess:       tea.ExecProcess,
 	}
+	if len(keyWarnings) > 0 {
+		m.toastLevel = toastWarn
+		m.toastText = formatKeybindingWarnings(keyWarnings)
+		m.toastID = 1
+	}
 	m.resetDraftState()
 	m.recalculateLayout()
 	return m.syncCommands()
+}
+
+func keymapOptionsFromConfig(tuiCfg config.TUIConfig) keymap.Options {
+	rules := make([]keymap.Rule, len(tuiCfg.Keybindings))
+	for i, r := range tuiCfg.Keybindings {
+		rules[i] = keymap.Rule{
+			Key:     r.Key,
+			Command: keymap.ID(r.Command),
+			When:    r.When,
+			Unbind:  r.Unbind,
+		}
+	}
+	return keymap.Options{
+		LeaderKey:    tuiCfg.LeaderKey,
+		SendShortcut: tuiCfg.EffectiveSendShortcut(),
+		Rules:        rules,
+	}
+}
+
+func formatKeybindingWarnings(warnings []string) string {
+	if len(warnings) == 1 {
+		return "Keybinding config warning: " + warnings[0]
+	}
+	return fmt.Sprintf("Keybinding config warnings (%d): %s", len(warnings), warnings[0])
+}
+
+func (m Model) registry() *keymap.Registry {
+	if m.keys != nil {
+		return m.keys
+	}
+	return keymap.DefaultRegistry()
+}
+
+func (m Model) sendShortcut() string {
+	return m.defaultConfig.TUI.EffectiveSendShortcut()
 }
 
 func Run(ctx context.Context, backend Backend, opts ...Option) error {
@@ -289,6 +333,9 @@ func (m Model) Init() tea.Cmd {
 	}
 	if cmd := m.loadPromptHistoryCmd(); cmd != nil {
 		cmds = append(cmds, cmd)
+	}
+	if m.toastText != "" && m.toastID > 0 {
+		cmds = append(cmds, m.after(toastLifetime, toastDismissMsg{id: m.toastID}))
 	}
 	if m.backend == nil {
 		return tea.Batch(cmds...)
@@ -1257,7 +1304,8 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	key := msg.String()
-	if m.composer.Completing() && (m.editingQueuedRunID == "" || key != "enter" && key != "esc") {
+	sendKey := m.sendShortcut()
+	if m.composer.Completing() && (m.editingQueuedRunID == "" || key != sendKey && key != "esc") {
 		switch key {
 		case "tab":
 			return m.withComposer(m.composer.Complete()), nil
@@ -1282,8 +1330,8 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 	}
 
-	switch key {
-	case "up", "down":
+	switch {
+	case key == "up" || key == "down":
 		delta := 1
 		if key == "up" {
 			delta = -1
@@ -1291,50 +1339,56 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		if next, ok := m.composer.Recall(delta); ok {
 			return m.withComposer(next), nil
 		}
-	case "enter":
-		draft := m.composer.Draft()
-		text := strings.TrimSpace(draft.Text())
-		if text == "" {
-			return m, nil
-		}
-		m = m.withComposer(m.composer.Reset())
-		if _, command := ParseSlashCommand(draft.Value()); command && m.editingQueuedRunID == "" {
-			if sc, ok := ParseSlashCommand(text); ok && (len(draft.Files()) == 0 || sc.Name == "queue" || sc.Name == "steer" || sc.Name == "editor") {
-				sc.draft = draft
-				return m.executeSlashCommand(sc)
-			}
-		}
-		if m.editingQueuedRunID != "" && m.activeThreadID != "" {
-			origin := m.origin()
-			order, paths := draft.QueueFiles()
-			input := EditQueuedRunInput{
-				AttachmentEdit:  &domain.QueueAttachmentEdit{OriginalIDs: m.editingAttachmentIDs, Order: order},
-				ThreadID:        m.activeThreadID,
-				RunID:           m.editingQueuedRunID,
-				Text:            text,
-				AttachmentPaths: paths,
-			}
-			m.editingQueuedRunID = ""
-			revision := m.nextRevision()
-			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-				proj, err := b.EditQueuedRun(ctx, input)
-				return threadMutatedMsg{
-					projection: proj,
-					revision:   revision,
-					notice:     "Updated queued message",
-					err:        err,
-					lost:       restore{draft: draft, origin: origin, hasOrigin: true, editingRun: input.RunID, editingAttachmentIDs: input.AttachmentEdit.OriginalIDs},
-				}
-			})
-		}
-		m, persistCmd := m.recordPromptHistory(draft)
-		m, sendCmd := m.dispatchUserMessage(draft, "")
-		return m, tea.Batch(persistCmd, sendCmd)
-	case "esc":
+	case key == sendKey:
+		return m.submitComposer()
+	case key == "enter" && sendKey == config.SendShortcutCtrlEnter:
+		return m.withComposer(m.composer.Newline()), nil
+	case key == "esc":
 		return m.handleComposerEscape()
 	}
 
 	return m.updateComposer(msg)
+}
+
+func (m Model) submitComposer() (Model, tea.Cmd) {
+	draft := m.composer.Draft()
+	text := strings.TrimSpace(draft.Text())
+	if text == "" {
+		return m, nil
+	}
+	m = m.withComposer(m.composer.Reset())
+	if _, command := ParseSlashCommand(draft.Value()); command && m.editingQueuedRunID == "" {
+		if sc, ok := ParseSlashCommand(text); ok && (len(draft.Files()) == 0 || sc.Name == "queue" || sc.Name == "steer" || sc.Name == "editor") {
+			sc.draft = draft
+			return m.executeSlashCommand(sc)
+		}
+	}
+	if m.editingQueuedRunID != "" && m.activeThreadID != "" {
+		origin := m.origin()
+		order, paths := draft.QueueFiles()
+		input := EditQueuedRunInput{
+			AttachmentEdit:  &domain.QueueAttachmentEdit{OriginalIDs: m.editingAttachmentIDs, Order: order},
+			ThreadID:        m.activeThreadID,
+			RunID:           m.editingQueuedRunID,
+			Text:            text,
+			AttachmentPaths: paths,
+		}
+		m.editingQueuedRunID = ""
+		revision := m.nextRevision()
+		return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+			proj, err := b.EditQueuedRun(ctx, input)
+			return threadMutatedMsg{
+				projection: proj,
+				revision:   revision,
+				notice:     "Updated queued message",
+				err:        err,
+				lost:       restore{draft: draft, origin: origin, hasOrigin: true, editingRun: input.RunID, editingAttachmentIDs: input.AttachmentEdit.OriginalIDs},
+			}
+		})
+	}
+	m, persistCmd := m.recordPromptHistory(draft)
+	m, sendCmd := m.dispatchUserMessage(draft, "")
+	return m, tea.Batch(persistCmd, sendCmd)
 }
 
 func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
@@ -1575,7 +1629,7 @@ func (m Model) submitBackgroundOrNext() (Model, tea.Cmd) {
 		return m, nil
 	}
 	if _, ok := ParseSlashCommand(draft.Value()); ok {
-		return m.handleComposerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+		return m.submitComposer()
 	}
 	m, persistCmd := m.recordPromptHistory(draft)
 	m = m.withComposer(m.composer.Reset())

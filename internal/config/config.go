@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gofrs/flock"
@@ -51,6 +52,10 @@ const (
 	ThemeAuto  = "auto"
 	ThemeDark  = "dark"
 	ThemeLight = "light"
+
+	DefaultLeaderKey      = "ctrl+x"
+	SendShortcutEnter     = "enter"
+	SendShortcutCtrlEnter = "ctrl+enter"
 )
 
 func ValidPairingScope(scope string) bool {
@@ -158,6 +163,109 @@ func ValidFollowUpBehavior(v string) bool {
 
 func ValidTheme(v string) bool {
 	return v == ThemeAuto || v == ThemeDark || v == ThemeLight
+}
+
+func ValidSendShortcut(v string) bool {
+	return v == SendShortcutEnter || v == SendShortcutCtrlEnter
+}
+
+func ValidKeyToken(v string) bool {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
+		return false
+	}
+	if len(trimmed) > 1 && (strings.HasPrefix(trimmed, "+") || strings.HasSuffix(trimmed, "+") || strings.Contains(trimmed, "++")) {
+		return false
+	}
+	return true
+}
+
+func ValidLeaderKey(v string) bool {
+	return ValidKeyToken(v)
+}
+
+func NormalizeKeyToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.Contains(trimmed, "+") {
+		if utf8.RuneCountInString(trimmed) <= 1 {
+			return trimmed
+		}
+		return strings.ToLower(trimmed)
+	}
+	if strings.HasPrefix(trimmed, "+") || strings.HasSuffix(trimmed, "+") || strings.Contains(trimmed, "++") {
+		return strings.ToLower(trimmed)
+	}
+	parts := strings.Split(trimmed, "+")
+	key := strings.ToLower(parts[len(parts)-1])
+	var hasCtrl, hasAlt, hasShift, hasMeta, hasHyper, hasSuper bool
+	var unknown []string
+	for _, part := range parts[:len(parts)-1] {
+		switch strings.ToLower(part) {
+		case "ctrl", "control":
+			hasCtrl = true
+		case "alt", "option", "opt":
+			hasAlt = true
+		case "shift":
+			hasShift = true
+		case "meta":
+			hasMeta = true
+		case "hyper":
+			hasHyper = true
+		case "super", "cmd", "command":
+			hasSuper = true
+		default:
+			unknown = append(unknown, strings.ToLower(part))
+		}
+	}
+	out := make([]string, 0, len(parts))
+	if hasCtrl {
+		out = append(out, "ctrl")
+	}
+	if hasAlt {
+		out = append(out, "alt")
+	}
+	if hasShift {
+		out = append(out, "shift")
+	}
+	if hasMeta {
+		out = append(out, "meta")
+	}
+	if hasHyper {
+		out = append(out, "hyper")
+	}
+	if hasSuper {
+		out = append(out, "super")
+	}
+	out = append(out, unknown...)
+	out = append(out, key)
+	return strings.Join(out, "+")
+}
+
+type KeybindingRule struct {
+	Key     string `toml:"key,omitempty" json:"key,omitempty"`
+	Command string `toml:"command" json:"command"`
+	When    string `toml:"when,omitempty" json:"when,omitempty"`
+	Unbind  bool   `toml:"unbind,omitempty" json:"unbind,omitempty"`
+}
+
+type TUIConfig struct {
+	LeaderKey    string           `toml:"leader_key,omitempty" json:"leaderKey,omitempty"`
+	SendShortcut string           `toml:"send_shortcut,omitempty" json:"sendShortcut,omitempty"`
+	Keybindings  []KeybindingRule `toml:"keybindings,omitempty" json:"keybindings,omitempty"`
+}
+
+func (t TUIConfig) EffectiveLeaderKey() string {
+	if key := NormalizeKeyToken(t.LeaderKey); ValidLeaderKey(key) {
+		return key
+	}
+	return DefaultLeaderKey
+}
+
+func (t TUIConfig) EffectiveSendShortcut() string {
+	if shortcut := strings.ToLower(strings.TrimSpace(t.SendShortcut)); ValidSendShortcut(shortcut) {
+		return shortcut
+	}
+	return SendShortcutEnter
 }
 
 type ProviderInstanceConfig struct {
@@ -497,6 +605,7 @@ type Config struct {
 	Peers                       map[string]PeerEnvironment                           `toml:"peers,omitempty" json:"peers,omitempty"`
 	Notifications               NotificationsConfig                                  `toml:"notifications" json:"notifications"`
 	Defaults                    DefaultsConfig                                       `toml:"defaults" json:"defaults"`
+	TUI                         TUIConfig                                            `toml:"tui,omitempty" json:"tui,omitempty"`
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
@@ -800,6 +909,10 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 		}
 		cfg.Defaults.Theme = theme
 	}
+	cfg.TUI = normalizeTUI(parsed.TUI)
+	if err := validateTUI(cfg.TUI); err != nil {
+		return Config{}, err
+	}
 
 	for id, preset := range localProviderPresets() {
 		override, configured := parsed.Providers[id]
@@ -1022,6 +1135,34 @@ func validateCompaction(c CompactionConfig) error {
 	return nil
 }
 
+func normalizeTUI(t TUIConfig) TUIConfig {
+	out := TUIConfig{
+		LeaderKey:    NormalizeKeyToken(t.LeaderKey),
+		SendShortcut: strings.ToLower(strings.TrimSpace(t.SendShortcut)),
+	}
+	if len(t.Keybindings) > 0 {
+		out.Keybindings = make([]KeybindingRule, len(t.Keybindings))
+		for i, rule := range t.Keybindings {
+			out.Keybindings[i] = KeybindingRule{
+				Key:     strings.TrimSpace(rule.Key),
+				Command: strings.TrimSpace(rule.Command),
+				When:    strings.TrimSpace(rule.When),
+				Unbind:  rule.Unbind,
+			}
+		}
+	}
+	return out
+}
+
+func validateTUI(t TUIConfig) error {
+	if leader := strings.TrimSpace(t.LeaderKey); leader != "" && !ValidLeaderKey(leader) {
+		return fmt.Errorf("invalid tui.leader_key %q", t.LeaderKey)
+	}
+	if shortcut := strings.ToLower(strings.TrimSpace(t.SendShortcut)); shortcut != "" && !ValidSendShortcut(shortcut) {
+		return fmt.Errorf("invalid tui.send_shortcut %q (expected enter or ctrl+enter)", t.SendShortcut)
+	}
+	return nil
+}
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
 		return err
@@ -1042,6 +1183,9 @@ func Validate(cfg Config) error {
 		return err
 	}
 	if err := validateNotifications(cfg.Notifications); err != nil {
+		return err
+	}
+	if err := validateTUI(cfg.TUI); err != nil {
 		return err
 	}
 	if _, err := domain.NormalizeEffort(cfg.Defaults.Effort); err != nil {
@@ -1391,5 +1535,6 @@ func (c Config) Clone() Config {
 	}
 	out.DisabledSkills = slices.Clone(c.DisabledSkills)
 	out.Hooks = slices.Clone(c.Hooks)
+	out.TUI.Keybindings = slices.Clone(c.TUI.Keybindings)
 	return out
 }
