@@ -109,7 +109,8 @@ func requiredScopeForMethod(method string) string {
 		string(rpc.UIListProviders),
 		string(rpc.UIDiscoverProviderModels),
 		string(rpc.UIListWorkflows),
-		string(rpc.UIListWorkflowDefs):
+		string(rpc.UIListWorkflowDefs),
+		string(rpc.ListProjectToolApprovals):
 		return config.PairingScopeReadOnly
 
 	case string(rpc.EnsureProject),

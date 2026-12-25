@@ -13,17 +13,18 @@ import (
 )
 
 type commandExecutor struct {
-	cancelStart    func(domain.ThreadID, domain.RunID)
-	respondSecret  func(domain.RuntimeRequestID, SecretResponse) bool
-	loadProjection func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
-	store          *store.Store
-	sink           *EventSink
-	clock          func() time.Time
-	policy         CommandPolicy
-	locksMu        sync.Mutex
-	threadLocks    map[domain.ThreadID]*sync.Mutex
-	cacheMu        sync.Mutex
-	streamCache    map[domain.ThreadID]domain.ThreadProjection
+	cancelStart     func(domain.ThreadID, domain.RunID)
+	respondSecret   func(domain.RuntimeRequestID, SecretResponse) bool
+	respondApproval func(domain.RuntimeRequestID, ToolApprovalResponse) bool
+	loadProjection  func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
+	store           *store.Store
+	sink            *EventSink
+	clock           func() time.Time
+	policy          CommandPolicy
+	locksMu         sync.Mutex
+	threadLocks     map[domain.ThreadID]*sync.Mutex
+	cacheMu         sync.Mutex
+	streamCache     map[domain.ThreadID]domain.ThreadProjection
 }
 
 type commandScope struct {
@@ -139,6 +140,9 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 	}
 	if response := state.target.secret; response != nil {
 		e.respondSecret(response.RequestID, secretResponseFromCommand(*response))
+	}
+	if response := state.target.approval; response != nil && e.respondApproval != nil {
+		e.respondApproval(response.RequestID, toolApprovalResponseFromCommand(*response))
 	}
 	return execution[T]{value: value, receipt: *res.Receipt}, nil
 }

@@ -75,6 +75,32 @@ func (a *App) RevokeExternalMCPToken(ctx context.Context, id domain.ExternalMCPT
 	return a.store.MCPTokens().Revoke(ctx, id, time.Now().UTC())
 }
 
+func (a *App) ListProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.ProjectToolApproval, error) {
+	return a.store.ToolApprovals().List(ctx, projectID, providerID)
+}
+
+func (a *App) RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
+	revoked, err := a.store.ToolApprovals().Revoke(ctx, projectID, providerID, toolName)
+	if err != nil {
+		return false, err
+	}
+	if a.tools != nil {
+		a.tools.InvalidateToolApproval(projectID, providerID, toolName)
+	}
+	return revoked, nil
+}
+
+func (a *App) ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error) {
+	count, err := a.store.ToolApprovals().ResetAll(ctx, projectID, providerID)
+	if err != nil {
+		return 0, err
+	}
+	if a.tools != nil {
+		a.tools.ResetToolApprovals(projectID, providerID)
+	}
+	return count, nil
+}
+
 func (a *App) serveTools() error {
 	return a.tools.Serve(mcpserver.Backend{
 		Engine: a.engine, Store: a.store, Registry: a.registry,

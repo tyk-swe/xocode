@@ -75,6 +75,7 @@ type toolkitBuilder struct {
 	contracts map[string]toolContract
 	uploads   *uploadStore
 	hooks     *hookStore
+	approvals *sessionApprovalCache
 	tools     []registeredTool
 }
 
@@ -86,6 +87,16 @@ func addTypedTool[In, Out any](
 	b *toolkitBuilder,
 	tool *mcp.Tool,
 	enabled bool,
+	fn func(ctx context.Context, input In) (Out, error),
+) {
+	addTypedToolWithApproval(b, tool, enabled, false, fn)
+}
+
+func addTypedToolWithApproval[In, Out any](
+	b *toolkitBuilder,
+	tool *mcp.Tool,
+	enabled bool,
+	skipApproval bool,
 	fn func(ctx context.Context, input In) (Out, error),
 ) {
 	contract, ok := b.contracts[tool.Name]
@@ -107,6 +118,13 @@ func addTypedTool[In, Out any](
 			res := errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err))
 			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
 			return res, nil
+		}
+		if !skipApproval {
+			if err := b.requireToolApproval(ctx, &declared, req.Params.Arguments); err != nil {
+				res := errorToolResult(err)
+				recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+				return res, nil
+			}
 		}
 		out, err := fn(ctx, in)
 		if err != nil {
@@ -244,7 +262,7 @@ func (b *toolkitBuilder) searchableCatalog() []SearchableTool {
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: t.InputSchema,
-			Enabled:     t.enabled,
+			Enabled:     t.enabled && b.scope.allowsTool(t) == nil,
 		})
 	}
 	return out
@@ -268,7 +286,7 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
 	serverOpts := &mcp.ServerOptions{
 		Instructions: instructions,
 	}
@@ -289,6 +307,7 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		contracts: contracts,
 		uploads:   uploads,
 		hooks:     hooks,
+		approvals: approvals,
 	}
 	b.buildAll()
 
@@ -320,6 +339,11 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
 			if idx < 0 || !b.tools[idx].enabled {
 				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+				return res, nil, nil
+			}
+			if denyErr := b.scope.allowsTool(b.tools[idx]); denyErr != nil {
+				res := errorToolResult(denyErr)
 				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
 				return res, nil, nil
 			}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/textgen"
 )
@@ -40,8 +41,9 @@ func (b *toolkitBuilder) registerPullRequestTools() {
 		"Read one PR. Request detail with include. Only unresolved review threads by default. Continue lists with cursor and diff text with diffOffset.")
 	addTool(b, "pull_request_list", b.handlePRList, hasForge, openWorldAnnotations(true, false),
 		"List recent PRs in this repository. Continue with nextCursor. If truncated without a cursor, narrow the query.")
-	addHostTool(b, "pull_request_create", b.handlePRCreate, hasForge, openWorldAnnotations(false, false),
+	addTool(b, "pull_request_create", b.handlePRCreate, hasForge, openWorldAnnotations(false, false),
 		"Push this thread's branch, or head, then open its PR and link it.")
+	b.tools[len(b.tools)-1].hostOnly = true
 	addHostTool(b, "pull_request_update", b.handlePRUpdate, hasForge, openWorldAnnotations(false, false),
 		"Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready.")
 	addHostTool(b, "pull_request_respond", b.handlePRRespond, hasForge, openWorldAnnotations(false, false),
@@ -514,9 +516,73 @@ type prCreateInput struct {
 	Labels []string `json:"labels,omitempty"`
 }
 
+func (b *toolkitBuilder) requirePushHookApproval(ctx context.Context, cwd, head string) error {
+	if b.scope.isExternal() || b.scope.ThreadID == "" || b.backend.Engine == nil {
+		return nil
+	}
+	proj, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return err
+	}
+	if hasHostAccess(proj.Thread) {
+		return nil
+	}
+	branch, err := forge.ResolveHeadBranch(ctx, cwd, head)
+	if err != nil {
+		return forgeFailure(err)
+	}
+	hooks, err := forge.InspectPushHooks(ctx, cwd)
+	if err != nil {
+		return forgeFailure(err)
+	}
+	if len(hooks) == 0 {
+		return nil
+	}
+	descriptions := make([]string, len(hooks))
+	for i, hook := range hooks {
+		descriptions[i] = hook.Describe()
+	}
+	prompt := fmt.Sprintf("Allow pushing branch %s with local Git hooks?", branch)
+	reason := fmt.Sprintf("Pushing branch %s will run local Git hooks: %s", branch, strings.Join(descriptions, "; "))
+	_, resp, err := b.backend.Engine.Runtime.RequestToolApproval(ctx, b.scope.ThreadID, orchestrator.ToolApprovalSpec{
+		Prompt: prompt,
+		Reason: reason,
+		Options: []domain.ApprovalOption{
+			{Decision: domain.ApprovalAccept, Label: "Allow push once"},
+			{Decision: domain.ApprovalDecline, Label: "Decline"},
+		},
+		Kind:             domain.RequestKindPermission,
+		SupportsFeedback: true,
+	}, 0)
+	if err != nil {
+		return mapOrchestratorError(err)
+	}
+	switch resp.Decision {
+	case domain.ApprovalAccept, domain.ApprovalAcceptForSession, domain.ApprovalAcceptAlways:
+		return nil
+	default:
+		if feedback := strings.TrimSpace(resp.Feedback); feedback != "" {
+			return failf(ErrCodeCapabilityDenied, "pull_request_create aborted: push hooks for branch %s were not approved: %s", branch, feedback)
+		}
+		return failf(ErrCodeCapabilityDenied, "pull_request_create aborted: push hooks for branch %s were not approved", branch)
+	}
+}
+
 func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput) (any, error) {
+	if b.scope.isExternal() {
+		if !b.scope.externalHasHostAccess() {
+			return nil, failf(ErrCodeCapabilityDenied, "pull_request_create requires full-access scope (current scope: %s)", b.scope.ExternalScope)
+		}
+	} else {
+		if _, err := requireFullOrDefaultCaller(ctx, b.backend, b.scope, "pull_request_create"); err != nil {
+			return nil, err
+		}
+	}
 	cwd, err := b.threadCwd(ctx, b.scope.ThreadID)
 	if err != nil {
+		return nil, err
+	}
+	if err := b.requirePushHookApproval(ctx, cwd, input.Head); err != nil {
 		return nil, err
 	}
 	result, created, err := b.backend.Forge.CreatePR(ctx, forge.CreatePRInput{

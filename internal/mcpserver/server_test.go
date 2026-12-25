@@ -55,6 +55,13 @@ func (b bearer) RoundTrip(request *http.Request) (*http.Response, error) {
 
 func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.ScenarioHarness, *mcpserver.Backend)) (*testkit.ScenarioHarness, *mcpserver.Server) {
 	t.Helper()
+	h, server := serveHarnessManualApprovals(t, runDir, configure...)
+	autoApproveLocalToolRequests(t, h)
+	return h, server
+}
+
+func serveHarnessManualApprovals(t *testing.T, runDir string, configure ...func(*testkit.ScenarioHarness, *mcpserver.Backend)) (*testkit.ScenarioHarness, *mcpserver.Server) {
+	t.Helper()
 	server := mcpserver.New(mcpserver.Config{RunDir: runDir, Bridge: []string{"xocode", "mcp-bridge"}})
 	h := testkit.NewScenarioHarness(t, testkit.WithEngineConfig(func(c *orchestrator.EngineConfig) { c.Tools = server }))
 	backend := mcpserver.Backend{
@@ -74,10 +81,64 @@ func serveHarness(t *testing.T, runDir string, configure ...func(*testkit.Scenar
 	return h, server
 }
 
+func autoApproveLocalToolRequests(t *testing.T, h *testkit.ScenarioHarness) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	sub := h.Engine.SubscribeAll()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-sub.Events():
+				if !ok {
+					return
+				}
+				if ev.Event.Event.Type != domain.EventRuntimeRequestUpdated {
+					continue
+				}
+				var req domain.RuntimeRequest
+				if err := json.Unmarshal(ev.Event.Event.Payload, &req); err != nil {
+					continue
+				}
+				if req.Status != domain.RuntimeRequestPending || !req.IsLocalApproval() {
+					continue
+				}
+				decision := domain.ApprovalAccept
+				_, _ = h.Engine.Dispatch(ctx, domain.RuntimeRequestRespondCommand{
+					BaseCommand: domain.NewBaseCommand(req.ThreadID, domain.CmdRuntimeRequestRespond),
+					RequestID:   req.ID,
+					Decision:    &decision,
+				})
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		sub.Close()
+		<-done
+	})
+}
+
 func withModes(runtime domain.RuntimeMode, interaction domain.InteractionMode) func(*orchestrator.CreateThreadInput) {
 	return func(in *orchestrator.CreateThreadInput) {
 		in.RuntimeMode = runtime
 		in.InteractionMode = interaction
+	}
+}
+
+func approveToolsForTest(t *testing.T, h *testkit.ScenarioHarness, tools ...string) {
+	t.Helper()
+	for _, tool := range tools {
+		if err := h.Store.ToolApprovals().Grant(context.Background(), domain.ProjectToolApproval{
+			ProjectID:          h.Project.ID,
+			ProviderInstanceID: h.Mock.InstanceID(),
+			ToolName:           tool,
+		}); err != nil {
+			t.Fatalf("grant test tool approval %s: %v", tool, err)
+		}
 	}
 }
 
@@ -1445,7 +1506,6 @@ func TestToolsThatActOutsideTheSandboxNeedAFullAccessCaller(t *testing.T) {
 	elsewhere := t.TempDir()
 	headSHA := strings.Repeat("a", 40)
 	tools := map[string]map[string]any{
-		"pull_request_create":      {"title": "Fix the build", "body": "Fixes the build"},
 		"pull_request_update":      {"url": examplePR.URL, "title": "Fix the build"},
 		"pull_request_respond":     {"url": examplePR.URL, "body": "Done"},
 		"pull_request_review":      {"url": examplePR.URL, "verdict": "approve", "expectedHeadSha": headSHA},
@@ -3745,6 +3805,7 @@ func TestAbandonedCompletedUploadsExpireAndCleanOnRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	autoApproveLocalToolRequests(t, h)
 
 	thread := h.CreateThread("Uploads").Thread
 	grantFor := func(sessID domain.ProviderSessionID) (provider.ToolServer, *mcp.ClientSession) {
