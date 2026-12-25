@@ -442,6 +442,25 @@ CREATE INDEX IF NOT EXISTS idx_workflow_hooks_target ON workflow_hooks (project_
 		name:    "tool_payload_pruning_indexes_and_watermarks",
 		run:     migrateToolPayloadPruning,
 	},
+	{
+		version: 17,
+		name:    "events_milestone_sequence_index",
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_events_milestone_seq
+	ON events (sequence)
+	WHERE event_type IN (
+		'thread.created',
+		'thread.settled-updated',
+		'thread.archived',
+		'thread.unarchived',
+		'thread.deleted',
+		'run.created',
+		'run.updated',
+		'run.output-submitted',
+		'runtime-request.updated'
+	);
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
