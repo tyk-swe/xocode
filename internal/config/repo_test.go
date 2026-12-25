@@ -279,3 +279,83 @@ use_worktree = false
 		t.Fatalf("expected local personal script, got %+v", rProj.Scripts[2])
 	}
 }
+
+func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parses inline instructions and resolves in project settings", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		body := "instructions = \"Always run go test before committing.\"\n"
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, hash, found, err := config.LoadRepoConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig failed: %v", err)
+		}
+		if !found || cfg.Instructions.Inline != "Always run go test before committing." || len(cfg.Instructions.Globs) != 0 {
+			t.Fatalf("unexpected inline instructions: %+v", cfg.Instructions)
+		}
+		resolved := config.ResolveProjectSettings(config.DefaultConfig(t.TempDir()), domain.Project{WorkspaceRoot: dir}, cfg, hash, found)
+		if resolved.Instructions.Source != config.TierRepo || resolved.Instructions.Value.Inline != cfg.Instructions.Inline {
+			t.Fatalf("unexpected resolved instructions: %+v", resolved.Instructions)
+		}
+	})
+
+	t.Run("parses glob array instructions without unknown-key error", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dir, "docs"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "docs", "rules.md"), []byte("Use table-driven tests."), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		body := "instructions = [\"docs/*.md\"]\n"
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, found, err := config.LoadRepoConfig(dir)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig failed: %v", err)
+		}
+		if !found || len(cfg.Instructions.Globs) != 1 || cfg.Instructions.Globs[0] != "docs/*.md" {
+			t.Fatalf("unexpected glob instructions: %+v", cfg.Instructions)
+		}
+	})
+
+	t.Run("rejects escaping instruction paths and symlinks", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{
+			`instructions = ["../outside.md"]`,
+			`instructions = ["/etc/passwd"]`,
+			`instructions = ["~/secret.md"]`,
+			`instructions = "../outside.md"`,
+		} {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(raw+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, _, err := config.LoadRepoConfig(dir); err == nil {
+				t.Fatalf("expected validation error for %s", raw)
+			}
+		}
+
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "secret.md")
+		if err := os.WriteFile(outsideFile, []byte("secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repoDir := t.TempDir()
+		if err := os.Symlink(outsideFile, filepath.Join(repoDir, "leak.md")); err != nil {
+			t.Skipf("symlink creation unsupported: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte("instructions = [\"*.md\"]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := config.LoadRepoConfig(repoDir); err == nil || !strings.Contains(err.Error(), "escaping") {
+			t.Fatalf("expected symlink escape error, got %v", err)
+		}
+	})
+}

@@ -1009,13 +1009,14 @@ func (s *Session) promptWithInstructions(input provider.StartTurnInput) string {
 		return text
 	}
 	current := provider.ACPInstructionState{
-		InteractionMode:    input.RuntimePolicy.InteractionMode,
-		HasMCP:             true,
-		ExposureMode:       cmp.Or(s.tools.ExposureMode, "deferred-proxy"),
-		ForgeAvailable:     s.tools.ForgeAvailable,
-		IsSubagent:         s.tools.IsSubagent,
-		CustomInstructions: s.tools.CustomInstructions,
-		Model:              input.ModelSelection.Model,
+		InteractionMode:     input.RuntimePolicy.InteractionMode,
+		HasMCP:              true,
+		ExposureMode:        cmp.Or(s.tools.ExposureMode, "deferred-proxy"),
+		ForgeAvailable:      s.tools.ForgeAvailable,
+		IsSubagent:          s.tools.IsSubagent,
+		ProjectInstructions: s.tools.ProjectInstructions.RenderForDriver(domain.DriverACP),
+		CustomInstructions:  s.tools.CustomInstructions,
+		Model:               input.ModelSelection.Model,
 	}
 	prompt := provider.ACPPromptWithInstructions(text, current, s.instructionState)
 	s.instructionState = &current

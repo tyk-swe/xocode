@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -65,15 +66,16 @@ func removeToolConfig(path string) {
 }
 
 func buildClaudeSystemPromptAppend(tools *provider.ToolServer) string {
+	var projectInstructions, customInstructions string
+	if tools != nil {
+		projectInstructions = tools.ProjectInstructions.RenderForDriver(domain.DriverClaude)
+		customInstructions = tools.CustomInstructions
+	}
 	base := provider.BuildRuntimeInstructions(provider.RuntimeInstructionInfo{
-		Harness:            "Claude Code",
-		PullRequestLinking: tools != nil && tools.ForgeAvailable,
-		CustomInstructions: func() string {
-			if tools == nil {
-				return ""
-			}
-			return tools.CustomInstructions
-		}(),
+		Harness:             "Claude Code",
+		PullRequestLinking:  tools != nil && tools.ForgeAvailable,
+		ProjectInstructions: projectInstructions,
+		CustomInstructions:  customInstructions,
 	})
 	if tools == nil {
 		return base

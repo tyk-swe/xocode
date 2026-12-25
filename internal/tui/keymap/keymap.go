@@ -34,6 +34,7 @@ const (
 	ThreadsOpen      ID = "threads.open"
 	OpenProject      ID = "open.open"
 	ProjectAdd       ID = "project.add"
+	ProjectInit      ID = "project.init"
 	ThreadUndo       ID = "thread.undo"
 	RunStop          ID = "run.stop"
 	RunSteer         ID = "run.steer"
@@ -63,6 +64,7 @@ const (
 	SidebarToggle    ID = "sidebar.toggle"
 	ThemeSet         ID = "theme.set"
 	StatusOpen       ID = "status.open"
+	RulesOpen        ID = "rules.open"
 	UsageOpen        ID = "usage.open"
 	ErrorsOpen       ID = "errors.open"
 	SubagentsOpen    ID = "subagents.open"
@@ -159,6 +161,7 @@ var commands = []Command{
 	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
+	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project rules", Slash: "init", Args: "[--force]"},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
 	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
@@ -201,6 +204,7 @@ var commands = []Command{
 	{ID: SidebarToggle, Category: CategoryView, Title: "Toggle sidebar", Leader: "b", Hint: "sidebar"},
 	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]"},
 	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
+	{ID: RulesOpen, Category: CategoryView, Title: "Inspect active instruction rules", Slash: "rules", Aliases: []string{"memory"}},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
 	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},

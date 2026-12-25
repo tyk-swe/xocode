@@ -61,3 +61,58 @@ func TestACPPromptWithInstructionsSkipsSlashAndReinjectsOnModeChange(t *testing.
 		t.Fatalf("expected plan mode reinjection, got %q", third)
 	}
 }
+
+func TestInstructionBundleDeduplicatesByDriverAndTruncates(t *testing.T) {
+	bundle := InstructionBundle{
+		Sources: []InstructionSource{
+			{Tier: "global", Kind: InstructionKindGlobal, Label: "config.toml", Content: "Global rule."},
+			{Tier: "repo", Kind: InstructionKindRepoGlob, Label: "docs/style.md", Content: "Glob rule."},
+			{Tier: "repo", Kind: InstructionKindAgentsMD, Label: "AGENTS.md", Content: "Agents rule."},
+			{Tier: "repo", Kind: InstructionKindAgentsOverride, Label: "AGENTS.override.md", Content: "Agents override."},
+			{Tier: "repo", Kind: InstructionKindClaudeMD, Label: "packages/CLAUDE.md", Content: "Claude fallback rule."},
+		},
+	}
+
+	claudeOut := bundle.RenderForDriver(domain.DriverClaude)
+	for _, want := range []string{"Global rule.", "Glob rule.", "Agents rule.", "Agents override."} {
+		if !strings.Contains(claudeOut, want) {
+			t.Fatalf("Claude render missing %q:\n%s", want, claudeOut)
+		}
+	}
+	if strings.Contains(claudeOut, "Claude fallback rule.") {
+		t.Fatalf("Claude render should skip native CLAUDE.md:\n%s", claudeOut)
+	}
+
+	codexOut := bundle.RenderForDriver(domain.DriverCodex)
+	for _, want := range []string{"Global rule.", "Glob rule.", "Claude fallback rule."} {
+		if !strings.Contains(codexOut, want) {
+			t.Fatalf("Codex render missing %q:\n%s", want, codexOut)
+		}
+	}
+	for _, unwanted := range []string{"Agents rule.", "Agents override."} {
+		if strings.Contains(codexOut, unwanted) {
+			t.Fatalf("Codex render should skip native %q:\n%s", unwanted, codexOut)
+		}
+	}
+
+	acpOut := bundle.RenderForDriver(domain.DriverACP)
+	for _, want := range []string{"Global rule.", "Glob rule.", "Agents rule.", "Agents override.", "Claude fallback rule."} {
+		if !strings.Contains(acpOut, want) {
+			t.Fatalf("ACP render missing %q:\n%s", want, acpOut)
+		}
+	}
+
+	tight := InstructionBundle{
+		Sources: []InstructionSource{
+			{Tier: "repo", Kind: InstructionKindAgentsMD, Label: "AGENTS.md", Content: strings.Repeat("rule ", 100)},
+		},
+		MaxBytes: 120,
+	}
+	rendered := tight.RenderForDriver(domain.DriverACP)
+	if len(rendered) > 120 {
+		t.Fatalf("expected truncated render <= 120 bytes, got %d", len(rendered))
+	}
+	if !strings.Contains(rendered, "Instructions truncated at 120 bytes") {
+		t.Fatalf("expected explicit truncation notice, got:\n%s", rendered)
+	}
+}

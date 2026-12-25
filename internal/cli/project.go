@@ -24,6 +24,7 @@ func newProjectCmd(st *rootState) *cobra.Command {
 
 	cmd.AddCommand(
 		newProjectAddCmd(st),
+		newProjectInitCmd(st),
 		newProjectConfigCmd(st),
 		newProjectListCmd(st),
 		newProjectShowCmd(st),
@@ -166,6 +167,34 @@ func newProjectAddCmd(st *rootState) *cobra.Command {
 	}
 
 	flags = bindProjectConfigFlags(cmd, false)
+	return cmd
+}
+
+func newProjectInitCmd(st *rootState) *cobra.Command {
+	var force bool
+
+	cmd := &cobra.Command{
+		Use:   "init [path]",
+		Short: "Scaffold a starter AGENTS.md instructions file for a repository",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := ""
+			if len(args) > 0 {
+				target = args[0]
+			}
+			res, err := config.ScaffoldProjectInstructions(target, force)
+			if err != nil {
+				return err
+			}
+			action := "Created"
+			if res.Overwritten {
+				action = "Overwrote"
+			}
+			return st.writeResult(cmd, res, "%s %s\n", action, res.Path)
+		},
+	}
+
+	cmd.Flags().BoolVar(&force, "force", false, "Overwrite an existing AGENTS.md file")
 	return cmd
 }
 

@@ -205,18 +205,19 @@ func canonicalJSONKey(raw json.RawMessage) string {
 }
 
 type ToolServer struct {
-	URL                string
-	Token              string
-	Bridge             []string
-	ConfigDir          string
-	UserServers        []domain.ResolvedMCPServer
-	DisabledSkills     []string
-	ToolsFingerprint   string
-	ExposureMode       string
-	ForgeAvailable     bool
-	IsSubagent         bool
-	CustomInstructions string
-	Outputs            *ToolOutputCache
+	URL                 string
+	Token               string
+	Bridge              []string
+	ConfigDir           string
+	UserServers         []domain.ResolvedMCPServer
+	DisabledSkills      []string
+	ToolsFingerprint    string
+	ExposureMode        string
+	ForgeAvailable      bool
+	IsSubagent          bool
+	ProjectInstructions InstructionBundle
+	CustomInstructions  string
+	Outputs             *ToolOutputCache
 }
 
 func (s ToolServer) Authorization() string {

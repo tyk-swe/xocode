@@ -22,6 +22,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -568,10 +569,11 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 
 	var resolved secrets.ResolvedAgentTools
 	var customInstructions string
+	var globalInstructions string
 	var serverErrors map[string]string
 	if backend.Config != nil {
 		cfg := backend.Config()
-		customInstructions = cfg.CustomInstructions
+		globalInstructions = cfg.CustomInstructions
 		resolved = secrets.ResolveAgentTools(context.Background(), cfg, projPtr, req.ToolOverrides, backend.Secrets)
 		if len(resolved.Errors) > 0 {
 			serverErrors = make(map[string]string, len(resolved.Errors))
@@ -580,14 +582,28 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 				serverErrors[resErr.Server] = resErr.Error()
 				diagLines = append(diagLines, resErr.Error())
 			}
-			diag := "MCP server configuration error (excluded until fixed): " + strings.Join(diagLines, "; ")
-			if strings.TrimSpace(customInstructions) != "" {
-				customInstructions = strings.TrimSpace(customInstructions) + "\n\n" + diag
-			} else {
-				customInstructions = diag
-			}
+			customInstructions = "MCP server configuration error (excluded until fixed): " + strings.Join(diagLines, "; ")
 		}
 	}
+
+	workspaceRoot := ""
+	if projPtr != nil {
+		workspaceRoot = projPtr.WorkspaceRoot
+	}
+	resolvedInstructions, instrErr := config.ResolveInstructions(config.ResolveInstructionsInput{
+		WorkspaceRoot:      workspaceRoot,
+		Cwd:                req.Cwd,
+		GlobalInstructions: globalInstructions,
+	})
+	if instrErr != nil {
+		diag := "Project instructions error: " + instrErr.Error()
+		if customInstructions != "" {
+			customInstructions += "\n\n" + diag
+		} else {
+			customInstructions = diag
+		}
+	}
+	projectBundle := toProviderInstructionBundle(resolvedInstructions)
 
 	granted := make([]string, len(resolved.Servers))
 	for i, server := range resolved.Servers {
@@ -616,18 +632,39 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 	s.mu.Unlock()
 
 	return provider.ToolServer{
-		URL:                url,
-		Token:              token,
-		Bridge:             s.cfg.Bridge,
-		ConfigDir:          configDir,
-		UserServers:        resolved.Servers,
-		DisabledSkills:     resolved.DisabledSkills,
-		ToolsFingerprint:   resolved.Fingerprint,
-		ForgeAvailable:     forgeAvailable,
-		IsSubagent:         req.IsSubagent,
-		CustomInstructions: customInstructions,
-		Outputs:            outputs,
+		URL:                 url,
+		Token:               token,
+		Bridge:              s.cfg.Bridge,
+		ConfigDir:           configDir,
+		UserServers:         resolved.Servers,
+		DisabledSkills:      resolved.DisabledSkills,
+		ToolsFingerprint:    resolved.Fingerprint,
+		ForgeAvailable:      forgeAvailable,
+		IsSubagent:          req.IsSubagent,
+		ProjectInstructions: projectBundle,
+		CustomInstructions:  customInstructions,
+		Outputs:             outputs,
 	}, true
+}
+
+func toProviderInstructionBundle(resolved config.ResolvedInstructions) provider.InstructionBundle {
+	if len(resolved.Sources) == 0 {
+		return provider.InstructionBundle{MaxBytes: resolved.MaxBytes}
+	}
+	sources := make([]provider.InstructionSource, len(resolved.Sources))
+	for i, src := range resolved.Sources {
+		sources[i] = provider.InstructionSource{
+			Tier:    string(src.Tier),
+			Kind:    provider.InstructionKind(src.Kind),
+			Label:   src.Label,
+			Path:    src.Path,
+			Content: src.Content,
+		}
+	}
+	return provider.InstructionBundle{
+		Sources:  sources,
+		MaxBytes: resolved.MaxBytes,
+	}
 }
 
 func (s *Server) Revoke(session domain.ProviderSessionID) {

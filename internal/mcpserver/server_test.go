@@ -4848,3 +4848,81 @@ steps:
 		t.Fatalf("request after rate limit window returned %d, want 202", stCode)
 	}
 }
+
+func TestServerGrantResolvesLayeredProjectInstructions(t *testing.T) {
+	t.Parallel()
+
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	subDir := filepath.Join(h.Project.WorkspaceRoot, "services", "billing")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(h.Project.WorkspaceRoot, "docs"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Project.WorkspaceRoot, config.RepoConfigFileName), []byte("instructions = [\"docs/*.md\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Project.WorkspaceRoot, "docs", "arch.md"), []byte("Arch glob rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Project.WorkspaceRoot, "AGENTS.md"), []byte("Root AGENTS rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.Project.WorkspaceRoot, "services", "CLAUDE.md"), []byte("Services CLAUDE fallback."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "AGENTS.override.md"), []byte("Billing override rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig(t.TempDir())
+	cfg.CustomInstructions = "Global rule."
+
+	srv := mcpserver.New(mcpserver.Config{RunDir: t.TempDir()})
+	if err := srv.Serve(mcpserver.Backend{
+		Engine:   h.Engine,
+		Store:    h.Store,
+		Registry: h.Registry,
+		Config:   func() config.Config { return cfg },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	thread := h.CreateThread("Rules").Thread
+	granted, ok := srv.Grant(orchestrator.ToolGrantRequest{
+		SessionID:          domain.NewProviderSessionID(),
+		ThreadID:           thread.ID,
+		ProjectID:          h.Project.ID,
+		Cwd:                subDir,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		Driver:             domain.DriverACP,
+	})
+	if !ok {
+		t.Fatal("Grant failed")
+	}
+
+	acpRendered := granted.ProjectInstructions.RenderForDriver(domain.DriverACP)
+	for _, want := range []string{"Global rule.", "Arch glob rule.", "Root AGENTS rule.", "Services CLAUDE fallback.", "Billing override rule."} {
+		if !strings.Contains(acpRendered, want) {
+			t.Fatalf("ACP bundle missing %q:\n%s", want, acpRendered)
+		}
+	}
+
+	claudeRendered := granted.ProjectInstructions.RenderForDriver(domain.DriverClaude)
+	if strings.Contains(claudeRendered, "Services CLAUDE fallback.") {
+		t.Fatalf("Claude bundle should skip native CLAUDE.md:\n%s", claudeRendered)
+	}
+	if !strings.Contains(claudeRendered, "Root AGENTS rule.") || !strings.Contains(claudeRendered, "Billing override rule.") {
+		t.Fatalf("Claude bundle missing AGENTS rules:\n%s", claudeRendered)
+	}
+
+	codexRendered := granted.ProjectInstructions.RenderForDriver(domain.DriverCodex)
+	if strings.Contains(codexRendered, "Root AGENTS rule.") || strings.Contains(codexRendered, "Billing override rule.") {
+		t.Fatalf("Codex bundle should skip native AGENTS files:\n%s", codexRendered)
+	}
+	if !strings.Contains(codexRendered, "Services CLAUDE fallback.") || !strings.Contains(codexRendered, "Arch glob rule.") {
+		t.Fatalf("Codex bundle missing non-native rules:\n%s", codexRendered)
+	}
+}

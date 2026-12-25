@@ -1,0 +1,149 @@
+package tui
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
+)
+
+func (m Model) handleInitCommand(sc SlashCommand) (Model, tea.Cmd) {
+	force := false
+	for _, arg := range sc.Args {
+		switch strings.ToLower(strings.TrimSpace(arg)) {
+		case "--force", "-f", "force":
+			force = true
+		default:
+			return m, m.setToast(toastError, "Usage: /init [--force]")
+		}
+	}
+
+	targetDir := m.initWorkspaceDir()
+	if targetDir == "" {
+		return m, m.setToast(toastError, "Could not determine workspace directory for /init")
+	}
+
+	res, err := config.ScaffoldProjectInstructions(targetDir, force)
+	if errors.Is(err, config.ErrInstructionsExist) {
+		targetPath := res.Path
+		confirm := dialog.NewConfirm(
+			m.palette,
+			"Overwrite AGENTS.md?",
+			fmt.Sprintf("%s already exists. Overwrite it with a newly generated starter template?", targetPath),
+			dialog.Medium,
+			[]dialog.ConfirmOption[intent]{
+				{Label: "Keep existing", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
+				{Label: "Overwrite", Hint: "replace AGENTS.md", Destructive: true, Intent: func(m Model) (Model, tea.Cmd) {
+					overwritten, overwriteErr := config.ScaffoldProjectInstructions(targetDir, true)
+					if overwriteErr != nil {
+						return m, m.setToast(toastError, overwriteErr.Error())
+					}
+					return m, m.setToast(toastSuccess, "Overwrote "+overwritten.Path)
+				}},
+			},
+		)
+		return m.pushDialog(confirm), nil
+	}
+	if err != nil {
+		return m, m.setToast(toastError, err.Error())
+	}
+
+	action := "Created "
+	if res.Overwritten {
+		action = "Overwrote "
+	}
+	return m, m.setToast(toastSuccess, action+res.Path)
+}
+
+func (m Model) initWorkspaceDir() string {
+	if dir := strings.TrimSpace(m.activeWorkspaceDir()); dir != "" {
+		return dir
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return cwd
+}
+
+func (m Model) openRules() (Model, tea.Cmd) {
+	return m.openText("Rules", dialog.Large, rulesBody), nil
+}
+
+func rulesBody(m Model, width int) []string {
+	workspaceRoot := ""
+	if p := m.findProject(m.activeProjectID()); p != nil {
+		workspaceRoot = p.WorkspaceRoot
+	}
+	cwd := m.activeWorkspaceDir()
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	resolved, err := config.ResolveInstructions(config.ResolveInstructionsInput{
+		WorkspaceRoot:      workspaceRoot,
+		Cwd:                cwd,
+		GlobalInstructions: m.defaultConfig.CustomInstructions,
+	})
+
+	driver := domain.ProviderDriverKind("")
+	providerLabel := "default"
+	if p := m.activeProvider(); p != nil {
+		driver = p.Driver
+		providerLabel = cmp.Or(p.DisplayName, string(p.InstanceID))
+	}
+
+	summaryRows := []statusRow{
+		{"Workspace", cmp.Or(resolved.WorkspaceRoot, "-")},
+		{"Directory", cmp.Or(resolved.Cwd, "-")},
+		{"Provider", providerLabel},
+		{"Budget", fmt.Sprintf("%d / %d bytes", resolved.IncludedBytes, resolved.MaxBytes)},
+	}
+	if resolved.Truncated {
+		summaryRows = append(summaryRows, statusRow{
+			"Truncation",
+			fmt.Sprintf("Truncated (%d bytes total exceeds %d-byte limit)", resolved.TotalBytes, resolved.MaxBytes),
+		})
+	}
+	if err != nil {
+		summaryRows = append(summaryRows, statusRow{"Error", err.Error()})
+	}
+
+	lines := renderStatusSections(m, width, []statusSection{{title: "Active Rules", rows: summaryRows}})
+	heading := ui.Fg(m.palette.Muted).Bold(true)
+	muted := ui.Fg(m.palette.Muted)
+	text := ui.Fg(m.palette.Text)
+
+	lines = append(lines, "", heading.Render(fmt.Sprintf("Instruction Sources (%d)", len(resolved.Sources))))
+	if len(resolved.Sources) == 0 {
+		lines = append(lines, muted.Render("No active instruction sources. Run /init to scaffold AGENTS.md or set custom_instructions in config.toml."))
+		return lines
+	}
+
+	for i, src := range resolved.Sources {
+		delivery := "injected"
+		if driver != "" && (provider.InstructionSource{Kind: provider.InstructionKind(src.Kind)}).IsNativeForDriver(driver) {
+			delivery = "native"
+		}
+		sourceName := src.Label
+		if sourceName == "" && src.Path != "" {
+			sourceName = filepath.Base(src.Path)
+		}
+		entry := fmt.Sprintf("%d. [%s] %s (%d bytes, %s)", i+1, src.Tier, sourceName, src.Bytes, delivery)
+		for part := range strings.SplitSeq(ansi.Wrap(oneLine(entry), max(width, 1), ""), "\n") {
+			lines = append(lines, text.Render(part))
+		}
+	}
+	return lines
+}

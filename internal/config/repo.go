@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -27,6 +28,89 @@ type RepoScriptConfig struct {
 	StopOnSettle bool   `toml:"stop_on_settle,omitempty" json:"stopOnSettle,omitempty"`
 }
 
+type RepoInstructions struct {
+	Inline string   `json:"inline,omitempty"`
+	Globs  []string `json:"globs,omitempty"`
+}
+
+func (r RepoInstructions) IsEmpty() bool {
+	return strings.TrimSpace(r.Inline) == "" && len(r.Globs) == 0
+}
+
+func (r *RepoInstructions) UnmarshalTOML(v any) error {
+	switch raw := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			*r = RepoInstructions{}
+			return nil
+		}
+		if looksLikeInstructionPath(trimmed) {
+			*r = RepoInstructions{Globs: []string{trimmed}}
+			return nil
+		}
+		*r = RepoInstructions{Inline: trimmed}
+		return nil
+	case []any:
+		globs := make([]string, 0, len(raw))
+		for i, item := range raw {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("xocode.toml instructions[%d] must be a string", i)
+			}
+			globs = append(globs, strings.TrimSpace(s))
+		}
+		*r = RepoInstructions{Globs: globs}
+		return nil
+	default:
+		return fmt.Errorf("xocode.toml instructions must be a string or array of strings")
+	}
+}
+
+func looksLikeInstructionPath(s string) bool {
+	if strings.ContainsAny(s, "\r\n") {
+		return false
+	}
+	if strings.ContainsAny(s, " \t") {
+		return false
+	}
+	if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") || strings.HasPrefix(s, "./") || strings.HasPrefix(s, "../") || strings.HasPrefix(s, "~") || s == ".." {
+		return true
+	}
+	if strings.ContainsAny(s, "/*?\\[]") {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".txt") || strings.HasSuffix(lower, ".mdc")
+}
+
+func validateInstructionGlob(pattern string) error {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" {
+		return fmt.Errorf("xocode.toml instructions pattern must not be empty")
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || strings.HasPrefix(trimmed, "~") || filepath.VolumeName(trimmed) != "" {
+		return fmt.Errorf("xocode.toml instructions pattern %q must be a repository-relative path", pattern)
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("xocode.toml instructions pattern %q must stay within the repository", pattern)
+		}
+		if seg == "" || seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return fmt.Errorf("xocode.toml instructions pattern %q is invalid: %w", pattern, err)
+		}
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return fmt.Errorf("xocode.toml instructions pattern %q must stay within the repository", pattern)
+	}
+	return nil
+}
+
 type RepoConfig struct {
 	DefaultProvider        domain.ProviderInstanceID `toml:"default_provider,omitempty" json:"defaultProvider,omitempty"`
 	DefaultModel           string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
@@ -34,6 +118,7 @@ type RepoConfig struct {
 	DefaultStartFromOrigin *bool                     `toml:"default_start_from_origin,omitempty" json:"defaultStartFromOrigin,omitempty"`
 	WorktreeSubmodules     *bool                     `toml:"worktree_submodules,omitempty" json:"worktreeSubmodules,omitempty"`
 	WorktreeSparsePatterns string                    `toml:"worktree_sparse_patterns_path,omitempty" json:"worktreeSparsePatternsPath,omitempty"`
+	Instructions           RepoInstructions          `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
 }
 
@@ -95,6 +180,11 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must stay within the repository", sparse)
 		}
 	}
+	for _, pattern := range cfg.Instructions.Globs {
+		if err := validateInstructionGlob(pattern); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -127,6 +217,9 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	parsed.DefaultModel = strings.TrimSpace(parsed.DefaultModel)
 	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
 	if err := ValidateRepoConfig(parsed); err != nil {
+		return RepoConfig{}, "", true, err
+	}
+	if err := validateRepoInstructionPaths(root, parsed.Instructions); err != nil {
 		return RepoConfig{}, "", true, err
 	}
 	hash, err := RepoScriptsHash(parsed.ToProjectScripts())
@@ -165,6 +258,7 @@ type ResolvedProjectSettings struct {
 	DefaultStartFromOrigin ResolvedSetting[bool]                  `json:"defaultStartFromOrigin"`
 	WorktreeSubmodules     ResolvedSetting[bool]                  `json:"worktreeSubmodules"`
 	WorktreeSparsePatterns ResolvedSetting[string]                `json:"worktreeSparsePatternsPath"`
+	Instructions           ResolvedSetting[RepoInstructions]      `json:"instructions"`
 	Scripts                []ResolvedProjectScript                `json:"scripts"`
 }
 
@@ -297,6 +391,12 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: repoCfg.WorktreeSparsePatterns, Source: TierRepo}
 	} else {
 		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: "", Source: TierDefault}
+	}
+
+	if repoFound && !repoCfg.Instructions.IsEmpty() {
+		res.Instructions = ResolvedSetting[RepoInstructions]{Value: repoCfg.Instructions, Source: TierRepo}
+	} else {
+		res.Instructions = ResolvedSetting[RepoInstructions]{Value: RepoInstructions{}, Source: TierDefault}
 	}
 
 	res.Scripts = MergeProjectScripts(repoScripts, project.Scripts)

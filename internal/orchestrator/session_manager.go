@@ -154,6 +154,7 @@ func (m *SessionManager) EnsureSession(
 			SessionID:          input.ProviderSessionID,
 			ThreadID:           input.AppThread.ID,
 			ProjectID:          input.AppThread.ProjectID,
+			Cwd:                input.RuntimePolicy.Cwd,
 			ProviderInstanceID: input.AppThread.ProviderInstanceID,
 			Driver:             adapter.Driver(),
 			IsSubagent:         input.AppThread.Lineage.IsDelegatedTask(),

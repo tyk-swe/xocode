@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -24,6 +25,8 @@ type configShowOutput struct {
 	ConfigPath         string                                                      `json:"configPath"`
 	HomeDir            string                                                      `json:"homeDir"`
 	DBPath             string                                                      `json:"dbPath"`
+	CustomInstructions string                                                      `json:"customInstructions,omitempty"`
+	Instructions       config.ResolvedInstructions                                 `json:"instructions,omitempty"`
 	Defaults           config.DefaultsConfig                                       `json:"defaults"`
 	Settlement         config.SettlementConfig                                     `json:"settlement"`
 	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
@@ -77,10 +80,18 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
+			cwd, _ := os.Getwd()
+			resolvedInstructions, instrErr := config.ResolveInstructions(config.ResolveInstructionsInput{
+				Cwd:                cwd,
+				GlobalInstructions: cfg.CustomInstructions,
+			})
+
 			outPayload := configShowOutput{
 				ConfigPath:         config.ConfigPath(cfg.HomeDir),
 				HomeDir:            cfg.HomeDir,
 				DBPath:             cfg.EffectiveDBPath(),
+				CustomInstructions: cfg.CustomInstructions,
+				Instructions:       resolvedInstructions,
 				Defaults:           cfg.Defaults,
 				Settlement:         cfg.Settlement,
 				TextGeneration:     cfg.TextGeneration,
@@ -97,6 +108,24 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "Config File:        %s\n", outPayload.ConfigPath)
 			fmt.Fprintf(out, "Home Dir:           %s\n", outPayload.HomeDir)
 			fmt.Fprintf(out, "Database:           %s\n", outPayload.DBPath)
+			fmt.Fprintf(out, "Custom Instructions:%s\n", " "+valueOrDash(cfg.CustomInstructions))
+			if instrErr != nil {
+				fmt.Fprintf(out, "Instructions Error: %v\n", instrErr)
+			} else if len(resolvedInstructions.Sources) > 0 {
+				fmt.Fprintln(out)
+				fmt.Fprintf(out, "Instruction Sources (%d, %d/%d bytes):\n", len(resolvedInstructions.Sources), resolvedInstructions.IncludedBytes, resolvedInstructions.MaxBytes)
+				itw := newTabWriter(out)
+				fmt.Fprintln(itw, "TIER\tKIND\tBYTES\tSOURCE")
+				for _, src := range resolvedInstructions.Sources {
+					fmt.Fprintf(itw, "%s\t%s\t%d\t%s\n", src.Tier, src.Kind, src.Bytes, src.Label)
+				}
+				if err := itw.Flush(); err != nil {
+					return err
+				}
+				if resolvedInstructions.Truncated {
+					fmt.Fprintf(out, "  Warning: instructions exceed %d-byte limit (%d bytes total) and will be truncated.\n", resolvedInstructions.MaxBytes, resolvedInstructions.TotalBytes)
+				}
+			}
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Defaults:")
 			fmt.Fprintf(out, "  Provider:           %s\n", valueOrDash(string(cfg.Defaults.Provider)))
@@ -209,7 +238,7 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
   diagnostics.outbox_retention_hours, diagnostics.tool_payload_retention_days,
   text_generation.provider, text_generation.base_url, text_generation.api_key_env,
   text_generation.api_key_ref, text_generation.model, text_generation.models.<feature>,
-  mcp.bind_address, mcp.port, mcp.allow_local_webhooks, db_path,
+  mcp.bind_address, mcp.port, mcp.allow_local_webhooks, db_path, custom_instructions,
   providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
   providers.<id>.enabled, providers.<id>.workdir, providers.<id>.auth_method`,
 		Args: cobra.ExactArgs(2),
@@ -416,6 +445,9 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			return err
 		}
 		cfg.DBPath = path
+		return nil
+	case "custom_instructions":
+		cfg.CustomInstructions = value
 		return nil
 	case "text_generation.provider":
 		if !config.ValidTextGenerationProvider(value) {
