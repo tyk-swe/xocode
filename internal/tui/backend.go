@@ -288,14 +288,15 @@ type Backend interface {
 type Option func(*modelConfig)
 
 type modelConfig struct {
-	ctx             context.Context
-	initialProject  domain.ProjectID
-	initialThread   domain.ThreadID
-	version         string
-	workspaceGit    WorkspaceGit
-	clipboardReader ClipboardImageReader
-	getenv          func(string) string
-	clipboardWriter func(context.Context, string) error
+	ctx              context.Context
+	initialProject   domain.ProjectID
+	initialThread    domain.ThreadID
+	openThreadPicker bool
+	version          string
+	workspaceGit     WorkspaceGit
+	clipboardReader  ClipboardImageReader
+	getenv           func(string) string
+	clipboardWriter  func(context.Context, string) error
 }
 
 func WithClipboardImageReader(reader ClipboardImageReader) Option {
@@ -337,6 +338,12 @@ func WithInitialProject(projectID domain.ProjectID) Option {
 func WithInitialThread(threadID domain.ThreadID) Option {
 	return func(c *modelConfig) {
 		c.initialThread = threadID
+	}
+}
+
+func WithOpenThreadPicker(open bool) Option {
+	return func(c *modelConfig) {
+		c.openThreadPicker = open
 	}
 }
 

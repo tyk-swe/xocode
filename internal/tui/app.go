@@ -128,33 +128,34 @@ type Model struct {
 	composerRect paneRect
 	statusRect   paneRect
 
-	projects        []domain.Project
-	threads         []domain.ThreadShell
-	archivedThreads []domain.ThreadShell
-	providers       []provider.ProbeResult
-	providersLoaded bool
-	connect         connectState
-	doctor          doctorState
-	activeThreadID  domain.ThreadID
-	activeProj      *domain.ThreadProjection
-	activeProjShell *cachedThreadShell
-	activeRevision  uint64
-	lastEventSeq    int64
-	threadLoading   bool
-	threadLoadErr   string
-	threadLoadRev   uint64
-	connState       ConnectionState
-	connMessage     string
-	connAttempt     int
-	connRetryID     int
-	connRetrying    bool
-	workflows       []WorkflowOverview
-	workflowDefs    workflowDefinitions
-	git             gitState
-	usage           usageState
-	modified        modifiedFiles
-	version         string
-	homeDir         string
+	projects         []domain.Project
+	threads          []domain.ThreadShell
+	archivedThreads  []domain.ThreadShell
+	providers        []provider.ProbeResult
+	providersLoaded  bool
+	connect          connectState
+	doctor           doctorState
+	activeThreadID   domain.ThreadID
+	openThreadPicker bool
+	activeProj       *domain.ThreadProjection
+	activeProjShell  *cachedThreadShell
+	activeRevision   uint64
+	lastEventSeq     int64
+	threadLoading    bool
+	threadLoadErr    string
+	threadLoadRev    uint64
+	connState        ConnectionState
+	connMessage      string
+	connAttempt      int
+	connRetryID      int
+	connRetrying     bool
+	workflows        []WorkflowOverview
+	workflowDefs     workflowDefinitions
+	git              gitState
+	usage            usageState
+	modified         modifiedFiles
+	version          string
+	homeDir          string
 
 	timeline transcript.Model
 	composer composer.Model
@@ -202,6 +203,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		focused:           true,
 		getenv:            cfg.getenv,
 		activeThreadID:    cfg.initialThread,
+		openThreadPicker:  cfg.openThreadPicker,
 		threadLoading:     cfg.initialThread != "",
 		connState:         ConnectionConnected,
 		width:             120,
@@ -761,6 +763,16 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 		m.draftMode = true
 		m.resetDraftState()
 		m.recalculateLayout()
+	}
+	if m.openThreadPicker {
+		m.openThreadPicker = false
+		if m.activeThreadID == "" {
+			var pickerCmd tea.Cmd
+			m, pickerCmd = m.openThreads()
+			if pickerCmd != nil {
+				cmds = append(cmds, pickerCmd)
+			}
+		}
 	}
 	if pid := m.activeProjectID(); pid != "" {
 		cmds = append(cmds, m.loadWorkflowsCmd(pid))

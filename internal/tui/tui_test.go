@@ -1561,6 +1561,44 @@ func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	}
 }
 
+func TestStartupOpenThreadPicker(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithOpenThreadPicker(true))
+	defer m.Close()
+
+	if len(m.dialogs) == 0 {
+		t.Fatalf("expected thread picker dialog to open on startup")
+	}
+	v := screen(m)
+	if !strings.Contains(v, "Implement TUI") || !strings.Contains(v, "Fix SQLite WAL lock") {
+		t.Fatalf("expected thread picker dialog to list threads:\n%s", v)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected Escape to close thread picker dialog")
+	}
+
+	snap, err := fb.LoadSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("load snapshot: %v", err)
+	}
+	m = drainMsg(t, m, snapshotLoadedMsg{snapshot: snap})
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected subsequent snapshot not to reopen thread picker")
+	}
+
+	withThread := bootWithOptions(t, newFakeBackend(), 120, 36, WithInitialThread("thr_1"), WithOpenThreadPicker(true))
+	defer withThread.Close()
+	if withThread.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected active thread thr_1, got %q", withThread.ActiveThreadID())
+	}
+	if len(withThread.dialogs) != 0 {
+		t.Fatalf("expected thread picker not to open when an initial thread is set")
+	}
+}
+
 func drainQueuedEvents(t *testing.T, m Model) Model {
 	t.Helper()
 	for {

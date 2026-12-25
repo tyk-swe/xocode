@@ -40,6 +40,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadStartCmd(st),
 		newThreadSendCmd(st),
 		newThreadListCmd(st),
+		newThreadOpenCmd(st),
 		newThreadShowCmd(st),
 		newThreadExportCmd(st),
 		newThreadRenameCmd(st),
@@ -613,6 +614,31 @@ func summarizeToolItem(it domain.TurnItem) (string, bool) {
 		return fmt.Sprintf("tool %s", truncateText(cmp.Or(it.ToolName, it.Title), 70)), true
 	default:
 		return "", false
+	}
+}
+
+func newThreadOpenCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "open <thread-id>",
+		Short: "Open a thread in the interactive TUI",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := st.ensureInteractiveTUI(); err != nil {
+				return err
+			}
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
+				backend, err := a.TUIBackend(ctx)
+				if err != nil {
+					return err
+				}
+				return st.cfg.tuiRunner(ctx, TUIRequest{
+					Backend:        backend,
+					InitialProject: proj.Thread.ProjectID,
+					InitialThread:  proj.Thread.ID,
+					Version:        currentBuildInfo().Version,
+				})
+			})
+		},
 	}
 }
 

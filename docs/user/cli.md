@@ -11,7 +11,11 @@ Run `xocode --help` or `xocode <command> --help` for full flags.
 
 ```text
 xocode [path]
+xocode -c | --continue [path]
+xocode -r [thread-id] | --resume [thread-id]
 ```
+
+Use `-c` or `--continue` to resume the most recently updated thread in the resolved project (falling back to Home draft mode when no threads exist). Use `-r <thread-id>` or `--resume <thread-id>` to jump directly into a specific thread, or bare `-r` / `--resume` (optionally with `[path]`) to open the interactive thread picker on startup.
 
 See [Interactive TUI](./tui.md) for layout, keybindings, and slash commands.
 
@@ -56,6 +60,7 @@ xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--attach <path>]... [-f <file>]
                                            [--wait=false | --output-only] [-q]
 xocode thread list [--project <id|path>] [--all | --archived]
+xocode thread open <thread-id>
 xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived | --all] [--limit <n>] [--offset <n>]
 xocode thread snooze <thread-id> --until <time-or-duration>
 xocode thread unsnooze|read|unread <thread-id>
