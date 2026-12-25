@@ -21,10 +21,18 @@ type providerListEntry struct {
 	InstanceID   domain.ProviderInstanceID   `json:"instanceId"`
 	Driver       domain.ProviderDriverKind   `json:"driver"`
 	DisplayName  string                      `json:"displayName"`
+	Enabled      bool                        `json:"enabled"`
+	Status       string                      `json:"status"`
 	DefaultModel string                      `json:"defaultModel,omitempty"`
 	ModelCount   int                         `json:"modelCount"`
 	Command      string                      `json:"command,omitempty"`
 	Capabilities domain.ProviderCapabilities `json:"capabilities"`
+}
+
+type providerStatusEntry struct {
+	provider.ProbeResult
+	Enabled bool   `json:"enabled"`
+	Status  string `json:"status"`
 }
 
 type providerModelsEntry struct {
@@ -72,25 +80,49 @@ func newProviderListCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				entries := make([]providerListEntry, 0, len(probes))
+				entries := make([]providerListEntry, 0, len(probes)+len(cfg.Providers))
+				seen := make(map[domain.ProviderInstanceID]struct{}, len(probes))
 				for _, probe := range probes {
-					pcfg := cfg.Providers[probe.InstanceID]
+					seen[probe.InstanceID] = struct{}{}
+					pcfg, configured := cfg.Providers[probe.InstanceID]
+					enabled := !configured || pcfg.IsEnabled()
 					entries = append(entries, providerListEntry{
 						InstanceID:   probe.InstanceID,
 						Driver:       probe.Driver,
 						DisplayName:  probe.DisplayName,
+						Enabled:      enabled,
+						Status:       providerProbeStatus(enabled, probe.Installed, probe.Available),
 						DefaultModel: cmp.Or(pcfg.DefaultModel, probe.DefaultModel),
 						ModelCount:   len(probe.Models),
 						Command:      pcfg.Command,
 						Capabilities: probe.Capabilities,
 					})
 				}
+				for id, pcfg := range cfg.Providers {
+					if _, ok := seen[id]; ok {
+						continue
+					}
+					enabled := pcfg.IsEnabled()
+					entries = append(entries, providerListEntry{
+						InstanceID:   id,
+						Driver:       pcfg.Driver,
+						DisplayName:  cmp.Or(strings.TrimSpace(pcfg.DisplayName), string(id)),
+						Enabled:      enabled,
+						Status:       providerProbeStatus(enabled, false, false),
+						DefaultModel: pcfg.DefaultModel,
+						ModelCount:   len(pcfg.Models),
+						Command:      pcfg.Command,
+					})
+				}
+				slices.SortFunc(entries, func(a, b providerListEntry) int {
+					return cmp.Compare(a.InstanceID, b.InstanceID)
+				})
 
 				return writeList(st, cmd, entries, "No providers configured.",
-					"ID\tDRIVER\tNAME\tDEFAULT MODEL\tMODELS\tCAPABILITIES",
+					"ID\tDRIVER\tNAME\tSTATUS\tDEFAULT MODEL\tMODELS\tCAPABILITIES",
 					func(w io.Writer, e providerListEntry) {
-						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%s\n",
-							e.InstanceID, e.Driver, e.DisplayName, valueOrDash(e.DefaultModel), e.ModelCount, formatCapabilitiesSummary(e.Capabilities))
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+							e.InstanceID, e.Driver, e.DisplayName, e.Status, valueOrDash(e.DefaultModel), e.ModelCount, formatCapabilitiesSummary(e.Capabilities))
 					})
 			})
 		},
@@ -104,16 +136,51 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				cfg, err := a.Config(ctx)
+				if err != nil {
+					return err
+				}
 				probes, err := a.ProbeProviders(ctx)
 				if err != nil {
 					return err
 				}
-				return writeList(st, cmd, probes, "No providers registered.",
+				entries := make([]providerStatusEntry, 0, len(probes)+len(cfg.Providers))
+				seen := make(map[domain.ProviderInstanceID]struct{}, len(probes))
+				for _, r := range probes {
+					seen[r.InstanceID] = struct{}{}
+					pcfg, configured := cfg.Providers[r.InstanceID]
+					enabled := !configured || pcfg.IsEnabled()
+					entries = append(entries, providerStatusEntry{
+						ProbeResult: r,
+						Enabled:     enabled,
+						Status:      providerProbeStatus(enabled, r.Installed, r.Available),
+					})
+				}
+				for id, pcfg := range cfg.Providers {
+					if _, ok := seen[id]; ok {
+						continue
+					}
+					enabled := pcfg.IsEnabled()
+					entries = append(entries, providerStatusEntry{
+						ProbeResult: provider.ProbeResult{
+							InstanceID:  id,
+							Driver:      pcfg.Driver,
+							DisplayName: cmp.Or(strings.TrimSpace(pcfg.DisplayName), string(id)),
+							Detail:      "disabled in config.toml",
+						},
+						Enabled: enabled,
+						Status:  providerProbeStatus(enabled, false, false),
+					})
+				}
+				slices.SortFunc(entries, func(a, b providerStatusEntry) int {
+					return cmp.Compare(a.InstanceID, b.InstanceID)
+				})
+				return writeList(st, cmd, entries, "No providers registered.",
 					"ID\tDRIVER\tSTATUS\tVERSION\tEXECUTABLE\tDETAIL",
-					func(w io.Writer, r provider.ProbeResult) {
+					func(w io.Writer, e providerStatusEntry) {
 						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-							r.InstanceID, r.Driver, providerProbeStatus(true, r.Installed, r.Available),
-							r.Version, r.ExecutablePath, truncateText(cmp.Or(r.Error, r.Detail), 60))
+							e.InstanceID, e.Driver, e.Status,
+							e.Version, e.ExecutablePath, truncateText(cmp.Or(e.Error, e.Detail), 60))
 					})
 			})
 		},
@@ -501,10 +568,11 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 }
 
 func reconcileDefaultProvider(cfg *config.Config) {
-	if cfg.Defaults.Provider != "" {
-		if prov, ok := cfg.Providers[cfg.Defaults.Provider]; ok && prov.IsEnabled() {
-			return
-		}
+	if cfg.Defaults.Provider == "" {
+		return
+	}
+	if prov, ok := cfg.Providers[cfg.Defaults.Provider]; ok && prov.IsEnabled() {
+		return
 	}
 	fallback := config.FallbackEnabledProvider(cfg.Providers)
 	cfg.Defaults.Provider = fallback

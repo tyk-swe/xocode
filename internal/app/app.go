@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -100,10 +101,26 @@ func WithACPRegistryClient(client acpregistry.Client) Option {
 
 const providerModelDiscoveryTimeout = 8 * time.Second
 
+type cachedProbeEntry struct {
+	probe            provider.ProbeResult
+	modelsDiscovered bool
+}
+
+type preparedProviderReload struct {
+	locals   config.LocalProviders
+	adapters []provider.ProviderAdapter
+}
+
+type adapterProber interface {
+	cachedProbe(ctx context.Context, adapter provider.ProviderAdapter) provider.ProbeResult
+	cachedProbeAll(ctx context.Context, adapters []provider.ProviderAdapter) []provider.ProbeResult
+}
+
 type App struct {
 	cfgMu           sync.RWMutex
 	moveMu          sync.Mutex
 	discovered      config.LocalProviders
+	extraAdapters   []provider.ProviderAdapter
 	cfg             config.Config
 	store           *store.Store
 	checkpoints     *checkpoint.Store
@@ -130,8 +147,9 @@ type App struct {
 	monitor         *hostMonitor
 	acpRegistry     acpregistry.Client
 
-	probeCacheMu sync.RWMutex
-	probeCache   map[domain.ProviderInstanceID]provider.ProbeResult
+	probeCacheMu  sync.RWMutex
+	probeCache    map[domain.ProviderInstanceID]cachedProbeEntry
+	probeCacheGen uint64
 
 	closeOnce sync.Once
 	closeErr  error
@@ -193,15 +211,16 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		acpReg.IndexURL = cmp.Or(acpReg.IndexURL, acpregistry.DefaultIndexURL)
 	}
 	a := &App{
-		discovered:  locals,
-		cfg:         saved,
-		store:       st,
-		home:        access,
-		checkpoints: checkpoint.NewStore(cfg.PrivatePaths()...),
-		probeCache:  make(map[domain.ProviderInstanceID]provider.ProbeResult),
-		traceHTTP:   cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
-		http:        cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
-		acpRegistry: acpReg,
+		discovered:    locals,
+		extraAdapters: slices.Clone(oc.extraAdapters),
+		cfg:           saved,
+		store:         st,
+		home:          access,
+		checkpoints:   checkpoint.NewStore(cfg.PrivatePaths()...),
+		probeCache:    make(map[domain.ProviderInstanceID]cachedProbeEntry),
+		traceHTTP:     cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
+		http:          cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
+		acpRegistry:   acpReg,
 	}
 	ready := false
 	defer func() {
@@ -244,7 +263,9 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	a.workflows = workflow.NewRunner(st, NewOrchestratorAgentRunner(a.engine, a.registry, cfg))
+	agentRunner := NewOrchestratorAgentRunner(a.engine, a.registry, cfg)
+	agentRunner.prober = a
+	a.workflows = workflow.NewRunner(st, agentRunner)
 	a.scheduler = scheduler.New(st, &a.engine.Threads, &a.engine.Runs,
 		scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
@@ -362,11 +383,13 @@ func (a *App) StoredConfigForEdit() (config.Config, string, error) {
 	return current, hash, err
 }
 
-func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOnly bool) (config.Config, error) {
+func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOnly bool) (config.Config, bool, error) {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
-	fallback := a.cfg.Clone()
-	if err := config.WithLock(fallback.HomeDir, func(dir string) error {
+	prev := a.cfg.Clone()
+	var saved config.Config
+	var prepared *preparedProviderReload
+	if err := config.WithLock(prev.HomeDir, func(dir string) error {
 		path := config.ConfigPath(dir)
 		if createOnly {
 			if _, err := os.Stat(path); err == nil {
@@ -376,7 +399,7 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 			}
 		}
 		if expectedHash != "" {
-			_, currentHash, err := config.LoadEditable(dir, fallback)
+			_, currentHash, err := config.LoadEditable(dir, prev)
 			if err != nil {
 				return err
 			}
@@ -385,12 +408,22 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 			}
 		}
 		cfg.HomeDir = dir
-		return config.Save(cfg)
+		loaded, prep, err := a.prepareAndSaveConfigLocked(prev, cfg)
+		if err != nil {
+			return err
+		}
+		saved = loaded
+		prepared = prep
+		return nil
 	}); err != nil {
-		return config.Config{}, err
+		return config.Config{}, false, err
 	}
-	a.cfg = cfg.Clone()
-	return a.cfg.WithLocalProviders(a.discovered).Clone(), nil
+	if prepared != nil {
+		a.applyProviderReloadLocked(*prepared)
+	}
+	a.cfg = saved.Clone()
+	restartRequired := configChangeRequiresRestart(prev, saved)
+	return a.cfg.WithLocalProviders(a.discovered).Clone(), restartRequired, nil
 }
 
 func (a *App) SubscribeWorkflowsTracked(buffer int) *workflow.WorkflowSubscription {
@@ -404,27 +437,122 @@ func (a *App) StateVersion() int64 {
 func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error) {
 	a.cfgMu.Lock()
 	defer a.cfgMu.Unlock()
-	fallback := a.cfg.Clone()
+	prev := a.cfg.Clone()
 	var saved config.Config
-	if err := config.WithLock(fallback.HomeDir, func(dir string) error {
-		next, _, err := config.LoadEditable(dir, fallback)
+	var prepared *preparedProviderReload
+	if err := config.WithLock(prev.HomeDir, func(dir string) error {
+		next, _, err := config.LoadEditable(dir, prev)
 		if err != nil {
 			return err
 		}
+		prevProvider := next.Defaults.Provider
+		prevModel := next.Defaults.Model
 		if err := fn(&next); err != nil {
 			return err
 		}
+		if next.Defaults.Provider != prevProvider {
+			next.Explicit.Provider = next.Defaults.Provider != ""
+		}
+		if next.Defaults.Model != prevModel {
+			next.Explicit.Model = next.Defaults.Model != ""
+		}
 		next.HomeDir = dir
-		if err := config.Save(next); err != nil {
+		loaded, prep, err := a.prepareAndSaveConfigLocked(prev, next)
+		if err != nil {
 			return err
 		}
-		saved = next
+		saved = loaded
+		prepared = prep
 		return nil
 	}); err != nil {
 		return config.Config{}, err
 	}
+	if prepared != nil {
+		a.applyProviderReloadLocked(*prepared)
+	}
 	a.cfg = saved.Clone()
 	return a.cfg.WithLocalProviders(a.discovered).Clone(), nil
+}
+
+func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Config, *preparedProviderReload, error) {
+	if err := config.Validate(next); err != nil {
+		return config.Config{}, nil, err
+	}
+	raw, err := config.Encode(next)
+	if err != nil {
+		return config.Config{}, nil, fmt.Errorf("encode config: %w", err)
+	}
+	loaded, err := config.Parse(next.HomeDir, raw)
+	if err != nil {
+		return config.Config{}, nil, err
+	}
+	var prepared *preparedProviderReload
+	if !reflect.DeepEqual(prev.Providers, loaded.Providers) {
+		p, err := a.prepareProviderReloadLocked(loaded)
+		if err != nil {
+			return config.Config{}, nil, err
+		}
+		prepared = &p
+	}
+	if err := config.Save(next); err != nil {
+		return config.Config{}, nil, err
+	}
+	return loaded, prepared, nil
+}
+
+func (a *App) prepareProviderReloadLocked(next config.Config) (preparedProviderReload, error) {
+	locals := next.DiscoverLocalProviders()
+	effective := next.WithLocalProviders(locals)
+	adapters, err := buildAdapters(effective, a.extraAdapters)
+	if err != nil {
+		return preparedProviderReload{}, err
+	}
+	for _, adapter := range adapters {
+		if adapter == nil {
+			return preparedProviderReload{}, fmt.Errorf("cannot register nil provider adapter")
+		}
+		if adapter.InstanceID() == "" {
+			return preparedProviderReload{}, fmt.Errorf("provider adapter must declare a non-empty instance id")
+		}
+	}
+	return preparedProviderReload{locals: locals, adapters: adapters}, nil
+}
+
+func (a *App) applyProviderReloadLocked(prepared preparedProviderReload) {
+	_ = a.registry.ReplaceAll(prepared.adapters)
+	a.discovered = prepared.locals
+	a.probeCacheMu.Lock()
+	clear(a.probeCache)
+	a.probeCacheGen++
+	a.probeCacheMu.Unlock()
+}
+
+func configChangeRequiresRestart(prev, next config.Config) bool {
+	if prev.EffectiveDBPath() != next.EffectiveDBPath() {
+		return true
+	}
+	if !reflect.DeepEqual(prev.Server, next.Server) {
+		return true
+	}
+	if prev.MCP != next.MCP {
+		return true
+	}
+	if !reflect.DeepEqual(prev.Settlement, next.Settlement) {
+		return true
+	}
+	if !reflect.DeepEqual(prev.WorktreeCleanup, next.WorktreeCleanup) {
+		return true
+	}
+	if !reflect.DeepEqual(prev.Diagnostics, next.Diagnostics) {
+		return true
+	}
+	if prev.Defaults.AutoCheckpointEnabled() != next.Defaults.AutoCheckpointEnabled() {
+		return true
+	}
+	if prev.Defaults.UsageLimitRetryEnabled() != next.Defaults.UsageLimitRetryEnabled() {
+		return true
+	}
+	return false
 }
 
 func (a *App) Store() *store.Store { return a.store }
@@ -521,23 +649,37 @@ func (a *App) ResolveModelSelection(
 	return a.resolveSelection(context.Background(), project, domain.ModelSelection{InstanceID: providerOverride, Model: modelOverride})
 }
 
+func (a *App) probeCacheGeneration() uint64 {
+	a.probeCacheMu.RLock()
+	gen := a.probeCacheGen
+	a.probeCacheMu.RUnlock()
+	return gen
+}
+
 func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	gen := a.probeCacheGeneration()
 	results := a.registry.ProbeAll(ctx)
-	a.probeCacheMu.RLock()
-	defer a.probeCacheMu.RUnlock()
+	a.probeCacheMu.Lock()
+	defer a.probeCacheMu.Unlock()
 	for i := range results {
-		cached, ok := a.probeCache[results[i].InstanceID]
-		if !ok {
-			continue
+		id := results[i].InstanceID
+		entry, ok := a.probeCache[id]
+		if ok && entry.modelsDiscovered {
+			if len(entry.probe.Models) > 0 {
+				results[i].Models = cloneModelInfos(entry.probe.Models)
+			}
+			if entry.probe.DefaultModel != "" {
+				results[i].DefaultModel = entry.probe.DefaultModel
+			}
 		}
-		if len(cached.Models) > 0 {
-			results[i].Models = cloneModelInfos(cached.Models)
-		}
-		if cached.DefaultModel != "" {
-			results[i].DefaultModel = cached.DefaultModel
+		if ctx.Err() == nil && a.probeCacheGen == gen {
+			a.probeCache[id] = cachedProbeEntry{
+				probe:            cloneProbeResult(results[i]),
+				modelsDiscovered: ok && entry.modelsDiscovered,
+			}
 		}
 	}
 	return results
@@ -552,6 +694,7 @@ func (a *App) DiscoverAllProviderModels(ctx context.Context) []DiscoveredProvide
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	gen := a.probeCacheGeneration()
 	adapters := a.registry.List()
 	results := make([]DiscoveredProviderModels, len(adapters))
 	var wg sync.WaitGroup
@@ -566,7 +709,12 @@ func (a *App) DiscoverAllProviderModels(ctx context.Context) []DiscoveredProvide
 	out := make([]DiscoveredProviderModels, len(results))
 	a.probeCacheMu.Lock()
 	for i, entry := range results {
-		a.probeCache[entry.Probe.InstanceID] = cloneProbeResult(entry.Probe)
+		if ctx.Err() == nil && a.probeCacheGen == gen {
+			a.probeCache[entry.Probe.InstanceID] = cachedProbeEntry{
+				probe:            cloneProbeResult(entry.Probe),
+				modelsDiscovered: true,
+			}
+		}
 		out[i] = DiscoveredProviderModels{Probe: cloneProbeResult(entry.Probe), Source: entry.Source}
 	}
 	a.probeCacheMu.Unlock()
@@ -590,10 +738,18 @@ func (a *App) DiscoverProviderModelsFor(ctx context.Context, id domain.ProviderI
 	if err != nil {
 		return provider.ProbeResult{}, "", err
 	}
+	gen := a.probeCacheGeneration()
 	res, source := a.discoverAdapterModels(ctx, adapter)
-	a.probeCacheMu.Lock()
-	a.probeCache[res.InstanceID] = cloneProbeResult(res)
-	a.probeCacheMu.Unlock()
+	if ctx.Err() == nil {
+		a.probeCacheMu.Lock()
+		if a.probeCacheGen == gen {
+			a.probeCache[res.InstanceID] = cachedProbeEntry{
+				probe:            cloneProbeResult(res),
+				modelsDiscovered: true,
+			}
+		}
+		a.probeCacheMu.Unlock()
+	}
 	return cloneProbeResult(res), source, nil
 }
 
@@ -603,18 +759,82 @@ func (a *App) CachedProviderModels(ctx context.Context) []provider.ProbeResult {
 	cached := make([]provider.ProbeResult, 0, len(adapters))
 	allCached := true
 	for _, adapter := range adapters {
-		res, ok := a.probeCache[adapter.InstanceID()]
-		if !ok {
+		entry, ok := a.probeCache[adapter.InstanceID()]
+		if !ok || !entry.modelsDiscovered {
 			allCached = false
 			break
 		}
-		cached = append(cached, cloneProbeResult(res))
+		cached = append(cached, cloneProbeResult(entry.probe))
 	}
 	a.probeCacheMu.RUnlock()
 	if allCached {
 		return cached
 	}
 	return a.refreshProviderModels(ctx)
+}
+
+func (a *App) cachedProbe(ctx context.Context, adapter provider.ProviderAdapter) provider.ProbeResult {
+	id := adapter.InstanceID()
+	a.probeCacheMu.RLock()
+	entry, ok := a.probeCache[id]
+	gen := a.probeCacheGen
+	a.probeCacheMu.RUnlock()
+	if ok {
+		return cloneProbeResult(entry.probe)
+	}
+	res := adapter.Probe(ctx)
+	if ctx.Err() != nil {
+		return cloneProbeResult(res)
+	}
+	a.probeCacheMu.Lock()
+	defer a.probeCacheMu.Unlock()
+	if existing, exists := a.probeCache[id]; exists && existing.modelsDiscovered {
+		return cloneProbeResult(existing.probe)
+	}
+	if a.probeCacheGen == gen {
+		a.probeCache[id] = cachedProbeEntry{probe: cloneProbeResult(res)}
+	}
+	return cloneProbeResult(res)
+}
+
+func (a *App) cachedProbeAll(ctx context.Context, adapters []provider.ProviderAdapter) []provider.ProbeResult {
+	results := make([]provider.ProbeResult, len(adapters))
+	var missingIdx []int
+	a.probeCacheMu.RLock()
+	gen := a.probeCacheGen
+	for i, adapter := range adapters {
+		if entry, ok := a.probeCache[adapter.InstanceID()]; ok {
+			results[i] = cloneProbeResult(entry.probe)
+		} else {
+			missingIdx = append(missingIdx, i)
+		}
+	}
+	a.probeCacheMu.RUnlock()
+	if len(missingIdx) == 0 {
+		return results
+	}
+	probed := make([]provider.ProbeResult, len(missingIdx))
+	var wg sync.WaitGroup
+	for j, idx := range missingIdx {
+		wg.Go(func() {
+			probed[j] = adapters[idx].Probe(ctx)
+		})
+	}
+	wg.Wait()
+	a.probeCacheMu.Lock()
+	for j, idx := range missingIdx {
+		id := adapters[idx].InstanceID()
+		if existing, exists := a.probeCache[id]; exists && existing.modelsDiscovered {
+			results[idx] = cloneProbeResult(existing.probe)
+			continue
+		}
+		if ctx.Err() == nil && a.probeCacheGen == gen {
+			a.probeCache[id] = cachedProbeEntry{probe: cloneProbeResult(probed[j])}
+		}
+		results[idx] = cloneProbeResult(probed[j])
+	}
+	a.probeCacheMu.Unlock()
+	return results
 }
 
 func (a *App) refreshProviderModels(ctx context.Context) []provider.ProbeResult {
@@ -694,19 +914,55 @@ func (a *App) resolveSelection(ctx context.Context, project *domain.Project, exp
 			effectiveProject = &cp
 		}
 	}
-	return resolveModelSelection(ctx, a.Config(), a.registry, effectiveProject, explicit)
+	return resolveModelSelection(ctx, a.Config(), a.registry, a, effectiveProject, explicit)
 }
 
-func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+const noAvailableProvidersErrMsg = "no enabled coding-agent providers are available; install one with `xocode provider install <agent-id>`, add a custom agent with `xocode provider add-acp <id> --command <cmd>`, or run `xocode doctor` to inspect provider status"
+
+func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
 	adapters := reg.List()
 	if len(adapters) == 0 {
-		return domain.ModelSelection{}, fmt.Errorf("no provider adapters are registered")
+		return domain.ModelSelection{}, errors.New(noAvailableProvidersErrMsg)
 	}
 	ids := make([]domain.ProviderInstanceID, len(adapters))
 	for i, ad := range adapters {
 		ids[i] = ad.InstanceID()
 	}
-	selection := choices.Model(cfg, project, explicit, ids)
+
+	probeOne := func(adapter provider.ProviderAdapter) provider.ProbeResult {
+		if prober != nil {
+			return prober.cachedProbe(ctx, adapter)
+		}
+		return adapter.Probe(ctx)
+	}
+	probeAll := func(list []provider.ProviderAdapter) []provider.ProbeResult {
+		if prober != nil {
+			return prober.cachedProbeAll(ctx, list)
+		}
+		return reg.ProbeAll(ctx)
+	}
+
+	hasProjectDefault := project != nil && project.DefaultModelSelection != nil && project.DefaultModelSelection.InstanceID != ""
+	var available []domain.ProviderInstanceID
+	if explicit.InstanceID == "" && !hasProjectDefault && !cfg.HasExplicitDefaultProvider() && !cfg.HasExplicitDefaultModel() {
+		if cfg.Defaults.Provider != "" {
+			if defAdapter, ok := reg.Get(cfg.Defaults.Provider); ok && probeOne(defAdapter).Available {
+				available = []domain.ProviderInstanceID{cfg.Defaults.Provider}
+			}
+		}
+		if len(available) == 0 {
+			for _, probe := range probeAll(adapters) {
+				if probe.Available {
+					available = append(available, probe.InstanceID)
+				}
+			}
+			if len(available) == 0 {
+				return domain.ModelSelection{}, errors.New(noAvailableProvidersErrMsg)
+			}
+		}
+	}
+
+	selection := choices.ModelWithAvailability(cfg, project, explicit, ids, available)
 	adapter, err := reg.MustGet(selection.InstanceID)
 	if err != nil {
 		return domain.ModelSelection{}, fmt.Errorf("provider %q is not registered", selection.InstanceID)
@@ -714,7 +970,7 @@ func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider
 	if selection.Model != "" || adapter.Driver().SpeaksACP() {
 		return selection, nil
 	}
-	probe := adapter.Probe(ctx)
+	probe := probeOne(adapter)
 	selection.Model = provider.ResolveDefaultModel(probe.Models, probe.DefaultModel)
 	return selection, nil
 }
@@ -736,7 +992,19 @@ func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 }
 
 func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provider.Registry, error) {
+	adapters, err := buildAdapters(cfg, extra)
+	if err != nil {
+		return nil, err
+	}
 	reg := provider.NewRegistry()
+	if err := reg.ReplaceAll(adapters); err != nil {
+		return nil, fmt.Errorf("app: %w", err)
+	}
+	return reg, nil
+}
+
+func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
+	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[id]
 		if !p.IsEnabled() {
@@ -773,17 +1041,10 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 		default:
 			return nil, fmt.Errorf("app: provider %q has unsupported driver %q", id, p.Driver)
 		}
-		if err := reg.Register(adapter); err != nil {
-			return nil, fmt.Errorf("app: register provider %q: %w", id, err)
-		}
+		adapters = append(adapters, adapter)
 	}
-
-	for _, a := range extra {
-		if err := reg.Register(a); err != nil {
-			return nil, fmt.Errorf("app: register extra adapter %q: %w", a.InstanceID(), err)
-		}
-	}
-	return reg, nil
+	adapters = append(adapters, extra...)
+	return adapters, nil
 }
 
 func canonicalizeWorkspacePath(ctx context.Context, raw string) (string, error) {

@@ -809,3 +809,39 @@ theme = "solarized"
 		t.Fatalf("expected Validate error for invalid theme, got %v", err)
 	}
 }
+
+func TestInitAndDefaultSaveKeepProviderImplicit(t *testing.T) {
+	t.Parallel()
+
+	initDir := t.TempDir()
+	initialized, err := Init(initDir, false)
+	check.NoError(t, err, "Init")
+	if initialized.HasExplicitDefaultProvider() {
+		t.Fatalf("Init returned explicit default provider: %+v", initialized.Explicit)
+	}
+	reloaded, err := LoadFromDir(initDir)
+	check.NoError(t, err, "LoadFromDir after Init")
+	if !reloaded.Explicit.Tracked || reloaded.Explicit.Provider || reloaded.HasExplicitDefaultProvider() {
+		t.Fatalf("expected implicit provider after Init reload, got %+v", reloaded.Explicit)
+	}
+	if reloaded.Explicit.Model || reloaded.HasExplicitDefaultModel() {
+		t.Fatalf("expected implicit model after Init reload, got %+v", reloaded.Explicit)
+	}
+
+	saveDir := t.TempDir()
+	check.NoError(t, Save(DefaultConfig(saveDir)), "Save DefaultConfig")
+	reloadedSave, err := LoadFromDir(saveDir)
+	check.NoError(t, err, "LoadFromDir after Save(DefaultConfig)")
+	if reloadedSave.Explicit.Provider || reloadedSave.HasExplicitDefaultProvider() {
+		t.Fatalf("expected implicit provider after Save(DefaultConfig), got %+v", reloadedSave.Explicit)
+	}
+
+	explicitClaude := DefaultConfig(t.TempDir())
+	explicitClaude.Explicit = GlobalExplicit{Tracked: true, Provider: true}
+	check.NoError(t, Save(explicitClaude), "Save explicit claude")
+	loadedClaude, err := LoadFromDir(explicitClaude.HomeDir)
+	check.NoError(t, err, "LoadFromDir explicit claude")
+	if !loadedClaude.Explicit.Provider || !loadedClaude.HasExplicitDefaultProvider() || loadedClaude.Defaults.Provider != "claude" {
+		t.Fatalf("expected explicit claude default preserved, got provider=%q explicit=%+v", loadedClaude.Defaults.Provider, loadedClaude.Explicit)
+	}
+}

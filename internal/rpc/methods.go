@@ -260,8 +260,12 @@ type SaveConfigInput struct {
 	CreateOnly   bool `json:",omitempty"`
 }
 
+type SaveConfigResult struct {
+	RestartRequired bool `json:"restartRequired,omitempty"`
+}
+
 const ConfigForEdit Method[Empty, ConfigEditSnapshot] = "ConfigForEdit"
-const SaveConfig Method[SaveConfigInput, Empty] = "SaveConfig"
+const SaveConfig Method[SaveConfigInput, SaveConfigResult] = "SaveConfig"
 
 const ChangeInbox Method[domain.ThreadInboxInput, domain.CommandReceipt] = "ChangeInbox"
 

@@ -2379,3 +2379,289 @@ steps:
 		t.Fatalf("expected 3 runs after restart without duplicates, got %d", len(runsAfterRestart))
 	}
 }
+
+func TestProviderFallbackSelectionZeroProviderErrorAndDoctorHealth(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	gitPath, err := exec.LookPath("git")
+	check.NoError(t, err, "find git")
+	binDir := t.TempDir()
+	check.NoError(t, os.Symlink(gitPath, filepath.Join(binDir, filepath.Base(gitPath))), "symlink git")
+	t.Setenv("PATH", binDir)
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir))
+	project, _, err := a.EnsureProject(ctx, repoDir)
+	check.NoError(t, err, "EnsureProject")
+
+	_, err = a.CreateThread(ctx, app.CreateThreadInput{ProjectID: project.ID, Title: "No providers"})
+	if err == nil {
+		t.Fatal("expected thread start to fail when zero providers are available")
+	}
+	for _, want := range []string{"xocode provider install", "xocode provider add-acp", "xocode doctor"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("zero-provider error missing %q: %v", want, err)
+		}
+	}
+
+	report, err := a.Doctor(ctx, false)
+	check.NoError(t, err, "Doctor with zero available providers")
+	if report.Healthy {
+		t.Fatalf("expected Doctor.Healthy=false when zero enabled providers are available, got %+v", report)
+	}
+
+	codexHome := t.TempDir()
+	aWithCodex := openTestApp(t, ctx,
+		app.WithHomeDir(codexHome),
+		app.WithExtraAdapters(
+			mock.New(mock.WithInstanceID("codex")),
+			mock.New(mock.WithInstanceID("opencode")),
+		),
+	)
+	sel, err := aWithCodex.ResolveModelSelection(nil, "", "")
+	check.NoError(t, err, "ResolveModelSelection fallback to codex")
+	if sel.InstanceID != "codex" {
+		t.Fatalf("expected deterministic fallback to codex when claude is unavailable, got %+v", sel)
+	}
+
+	acpHome := t.TempDir()
+	aWithACP := openTestApp(t, ctx,
+		app.WithHomeDir(acpHome),
+		app.WithExtraAdapters(
+			mock.New(mock.WithInstanceID("zeta-acp")),
+			mock.New(mock.WithInstanceID("alpha-acp")),
+		),
+	)
+	selACP, err := aWithACP.ResolveModelSelection(nil, "", "")
+	check.NoError(t, err, "ResolveModelSelection fallback to sorted ACP")
+	if selACP.InstanceID != "alpha-acp" {
+		t.Fatalf("expected deterministic alphabetical fallback to alpha-acp, got %+v", selACP)
+	}
+}
+
+func TestConfigSaveLiveReloadsRegistryAndReportsRestartRequired(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	liveAdapter := &discoveringMockAdapter{
+		Adapter: mock.New(mock.WithInstanceID("mock-live")),
+		catalog: provider.ModelCatalog{
+			DefaultModel: "live-model",
+			Source:       "live",
+			Models:       []provider.ModelInfo{{ID: "live-model", DisplayName: "Live Model", IsDefault: true}},
+		},
+	}
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(liveAdapter))
+
+	_ = a.DiscoverAllProviderModels(ctx)
+	if calls := liveAdapter.discoverCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 initial discovery call, got %d", calls)
+	}
+
+	beforeRef, ok := a.Registry().Get("mock-live")
+	if !ok {
+		t.Fatal("expected mock-live in registry")
+	}
+
+	cfg, hash, err := a.StoredConfigForEdit()
+	check.NoError(t, err, "StoredConfigForEdit")
+	enabled := true
+	cfg.Providers["live-acp"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverACP,
+		DisplayName: "Live ACP",
+		Enabled:     &enabled,
+		Command:     "echo",
+	}
+	_, restartRequired, err := a.SaveConfigChecked(cfg, hash, false)
+	check.NoError(t, err, "SaveConfigChecked add provider")
+	if restartRequired {
+		t.Fatal("expected provider addition to apply live without restartRequired")
+	}
+	if _, ok := a.Registry().Get("live-acp"); !ok {
+		t.Fatal("expected live-acp registered immediately after SaveConfigChecked")
+	}
+	if afterRef, ok := a.Registry().Get("mock-live"); !ok || afterRef != beforeRef {
+		t.Fatal("expected existing extra adapter reference to remain intact after live reload")
+	}
+
+	_ = a.CachedProviderModels(ctx)
+	if calls := liveAdapter.discoverCalls.Load(); calls != 2 {
+		t.Fatalf("expected probeCache to be invalidated on provider reload, got %d discovery calls", calls)
+	}
+
+	_, err = a.UpdateConfig(func(c *config.Config) error {
+		disabled := false
+		p := c.Providers["live-acp"]
+		p.Enabled = &disabled
+		c.Providers["live-acp"] = p
+		return nil
+	})
+	check.NoError(t, err, "UpdateConfig disable provider")
+	if _, ok := a.Registry().Get("live-acp"); ok {
+		t.Fatal("expected disabled provider to be unregistered immediately on UpdateConfig")
+	}
+
+	cfg2, hash2, err := a.StoredConfigForEdit()
+	check.NoError(t, err, "StoredConfigForEdit for db_path")
+	cfg2.DBPath = filepath.Join(homeDir, "custom.db")
+	_, restartRequired, err = a.SaveConfigChecked(cfg2, hash2, false)
+	check.NoError(t, err, "SaveConfigChecked db_path")
+	if !restartRequired {
+		t.Fatal("expected db_path change to require server restart")
+	}
+}
+
+type probeCountingMockAdapter struct {
+	*discoveringMockAdapter
+	probeCalls atomic.Int32
+}
+
+func (p *probeCountingMockAdapter) Probe(ctx context.Context) provider.ProbeResult {
+	p.probeCalls.Add(1)
+	return p.discoveringMockAdapter.Probe(ctx)
+}
+
+func TestResolveModelSelectionUsesProbeCacheAndInvalidatesOnReload(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+
+	cfg := testkit.ConfigWithoutProviderCLIs(homeDir)
+	check.NoError(t, config.Save(cfg), "save config")
+
+	counting := &probeCountingMockAdapter{
+		discoveringMockAdapter: &discoveringMockAdapter{
+			Adapter: mock.New(mock.WithInstanceID("codex")),
+			catalog: provider.ModelCatalog{
+				DefaultModel: "codex-live",
+				Source:       "live",
+				Models:       []provider.ModelInfo{{ID: "codex-live", DisplayName: "Codex Live", IsDefault: true}},
+			},
+		},
+	}
+
+	a := openTestApp(t, ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(counting),
+	)
+	project := ensureProject(t, ctx, a, repoDir)
+
+	for range 3 {
+		sel, err := a.ResolveModelSelection(nil, "", "")
+		check.NoError(t, err, "ResolveModelSelection")
+		if sel.InstanceID != "codex" {
+			t.Fatalf("expected fallback to codex, got %+v", sel)
+		}
+	}
+	for i := range 2 {
+		thread, err := a.CreateThread(ctx, app.CreateThreadInput{
+			ProjectID: project.ID,
+			Title:     fmt.Sprintf("Cached probe thread %d", i),
+		})
+		check.NoError(t, err, "CreateThread")
+		if thread.Thread.ModelSelection.InstanceID != "codex" {
+			t.Fatalf("expected thread fallback to codex, got %+v", thread.Thread.ModelSelection)
+		}
+	}
+	if calls := counting.probeCalls.Load(); calls != 1 {
+		t.Fatalf("expected ResolveModelSelection and CreateThread to reuse probeCache (1 probe), got %d", calls)
+	}
+
+	_ = a.CachedProviderModels(ctx)
+	if calls := counting.discoverCalls.Load(); calls != 1 {
+		t.Fatalf("expected CachedProviderModels to still run model discovery after probe-only cache fill, got %d", calls)
+	}
+
+	_, err := a.UpdateConfig(func(c *config.Config) error {
+		enabled := true
+		c.Providers["extra-acp"] = config.ProviderInstanceConfig{
+			Driver:      domain.DriverACP,
+			DisplayName: "Extra ACP",
+			Enabled:     &enabled,
+			Command:     "echo",
+		}
+		return nil
+	})
+	check.NoError(t, err, "UpdateConfig live reload")
+
+	probesAfterDiscover := counting.probeCalls.Load()
+	sel, err := a.ResolveModelSelection(nil, "", "")
+	check.NoError(t, err, "ResolveModelSelection after reload")
+	if sel.InstanceID != "codex" {
+		t.Fatalf("expected fallback to codex after reload, got %+v", sel)
+	}
+	if calls := counting.probeCalls.Load(); calls != probesAfterDiscover+1 {
+		t.Fatalf("expected reload to invalidate probeCache and re-probe once, got %d (was %d)", calls, probesAfterDiscover)
+	}
+	_, err = a.ResolveModelSelection(nil, "", "")
+	check.NoError(t, err, "ResolveModelSelection cached again after reload")
+	if calls := counting.probeCalls.Load(); calls != probesAfterDiscover+1 {
+		t.Fatalf("expected post-reload probe to be cached, got %d", calls)
+	}
+}
+
+func TestConfigSaveAndUpdateDoNotWriteDiskWhenProviderReloadFails(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	initial := testkit.ConfigWithoutProviderCLIs(homeDir)
+	check.NoError(t, config.Save(initial), "save initial config")
+
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir))
+	beforeDisk, err := os.ReadFile(config.ConfigPath(homeDir))
+	check.NoError(t, err, "read initial config.toml")
+
+	cfg, hash, err := a.StoredConfigForEdit()
+	check.NoError(t, err, "StoredConfigForEdit")
+	enabled := true
+	cfg.Providers["bad-mock"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverMock,
+		DisplayName: "Unsupported Mock",
+		Enabled:     &enabled,
+	}
+	if _, _, err := a.SaveConfigChecked(cfg, hash, false); err == nil {
+		t.Fatal("expected SaveConfigChecked to fail when provider reload cannot build adapter")
+	}
+	afterSaveDisk, err := os.ReadFile(config.ConfigPath(homeDir))
+	check.NoError(t, err, "read config.toml after failed SaveConfigChecked")
+	if string(afterSaveDisk) != string(beforeDisk) {
+		t.Fatalf("failed SaveConfigChecked mutated config.toml on disk")
+	}
+	if _, ok := a.Config().Providers["bad-mock"]; ok {
+		t.Fatal("failed SaveConfigChecked mutated in-memory config")
+	}
+	if _, ok := a.Registry().Get("bad-mock"); ok {
+		t.Fatal("failed SaveConfigChecked mutated registry")
+	}
+
+	if _, err := a.UpdateConfig(func(c *config.Config) error {
+		c.Providers["bad-mock"] = config.ProviderInstanceConfig{
+			Driver:      domain.DriverMock,
+			DisplayName: "Unsupported Mock",
+			Enabled:     &enabled,
+		}
+		return nil
+	}); err == nil {
+		t.Fatal("expected UpdateConfig to fail when provider reload cannot build adapter")
+	}
+	afterUpdateDisk, err := os.ReadFile(config.ConfigPath(homeDir))
+	check.NoError(t, err, "read config.toml after failed UpdateConfig")
+	if string(afterUpdateDisk) != string(beforeDisk) {
+		t.Fatalf("failed UpdateConfig mutated config.toml on disk")
+	}
+	if _, ok := a.Config().Providers["bad-mock"]; ok {
+		t.Fatal("failed UpdateConfig mutated in-memory config")
+	}
+}

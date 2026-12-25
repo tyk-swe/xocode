@@ -15,7 +15,15 @@ func DefaultModel(cfg config.Config, project *domain.Project, providers []domain
 	return Model(cfg, project, domain.ModelSelection{}, providers)
 }
 
+func DefaultModelWithAvailability(cfg config.Config, project *domain.Project, providers, available []domain.ProviderInstanceID) domain.ModelSelection {
+	return ModelWithAvailability(cfg, project, domain.ModelSelection{}, providers, available)
+}
+
 func Model(cfg config.Config, project *domain.Project, explicit domain.ModelSelection, providers []domain.ProviderInstanceID) domain.ModelSelection {
+	return ModelWithAvailability(cfg, project, explicit, providers, nil)
+}
+
+func ModelWithAvailability(cfg config.Config, project *domain.Project, explicit domain.ModelSelection, providers, available []domain.ProviderInstanceID) domain.ModelSelection {
 	var preferred domain.ModelSelection
 	if project != nil && project.DefaultModelSelection != nil {
 		preferred = *project.DefaultModelSelection
@@ -24,13 +32,7 @@ func Model(cfg config.Config, project *domain.Project, explicit domain.ModelSele
 	if len(providers) == 0 {
 		id = cmp.Or(id, preferred.InstanceID, cfg.Defaults.Provider)
 	} else if id == "" {
-		id = providers[0]
-		if slices.Contains(providers, cfg.Defaults.Provider) {
-			id = cfg.Defaults.Provider
-		}
-		if slices.Contains(providers, preferred.InstanceID) {
-			id = preferred.InstanceID
-		}
+		id = selectDefaultProvider(cfg, preferred.InstanceID, providers, available)
 	}
 	defaults := cfg.Defaults
 	options := map[string]any{}
@@ -49,6 +51,53 @@ func Model(cfg config.Config, project *domain.Project, explicit domain.ModelSele
 		options = MergeOptions(options, preferred.Options)
 	}
 	return domain.ModelSelection{InstanceID: id, Model: cmp.Or(strings.TrimSpace(explicit.Model), model), Options: MergeOptions(options, explicit.Options)}
+}
+
+func selectDefaultProvider(
+	cfg config.Config,
+	projectDefault domain.ProviderInstanceID,
+	providers, available []domain.ProviderInstanceID,
+) domain.ProviderInstanceID {
+	if projectDefault != "" && slices.Contains(providers, projectDefault) {
+		return projectDefault
+	}
+	if (cfg.HasExplicitDefaultProvider() || cfg.HasExplicitDefaultModel()) && slices.Contains(providers, cfg.Defaults.Provider) {
+		return cfg.Defaults.Provider
+	}
+	if len(available) > 0 {
+		if cfg.Defaults.Provider != "" && slices.Contains(available, cfg.Defaults.Provider) && slices.Contains(providers, cfg.Defaults.Provider) {
+			return cfg.Defaults.Provider
+		}
+		if fallback := pickDeterministicAvailable(providers, available); fallback != "" {
+			return fallback
+		}
+	}
+	if cfg.Defaults.Provider != "" && slices.Contains(providers, cfg.Defaults.Provider) {
+		return cfg.Defaults.Provider
+	}
+	return providers[0]
+}
+
+func pickDeterministicAvailable(providers, available []domain.ProviderInstanceID) domain.ProviderInstanceID {
+	for _, preferred := range []domain.ProviderInstanceID{
+		domain.DefaultInstanceIDForDriver(domain.DriverClaude),
+		domain.DefaultInstanceIDForDriver(domain.DriverCodex),
+	} {
+		if slices.Contains(available, preferred) && slices.Contains(providers, preferred) {
+			return preferred
+		}
+	}
+	candidates := make([]domain.ProviderInstanceID, 0, len(available))
+	for _, id := range available {
+		if slices.Contains(providers, id) {
+			candidates = append(candidates, id)
+		}
+	}
+	slices.Sort(candidates)
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return ""
 }
 
 func MergeOptions(base, override map[string]any) map[string]any {

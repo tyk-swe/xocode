@@ -279,9 +279,11 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			cfg.Defaults.Provider = id
 			cfg.Defaults.Model = target.DefaultModel
 		}
+		cfg.Explicit.Provider = true
 		return nil
 	case "defaults.model", "model":
 		cfg.Defaults.Model = value
+		cfg.Explicit.Model = strings.TrimSpace(value) != ""
 		return nil
 	case "defaults.effort", "effort":
 		if value == "" || strings.EqualFold(value, "default") {
@@ -591,17 +593,21 @@ func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, 
 	}
 	defer c.Close()
 	cfg := config.DefaultConfig(homeDir)
-	var data strings.Builder
-	if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+	cfg.Explicit = config.GlobalExplicit{Tracked: true}
+	data, err := config.Encode(cfg)
+	if err != nil {
 		return config.Config{}, err
 	}
-	if _, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
-		Data:       data.String(),
+	res, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
+		Data:       string(data),
 		CreateOnly: !force,
-	}); err != nil {
+	})
+	if err != nil {
 		return config.Config{}, err
 	}
-	fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+	if res.RestartRequired {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+	}
 	return cfg, nil
 }
 
@@ -623,8 +629,16 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 			return config.Config{}, err
 		}
 		var cfg config.Config
-		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
+		md, err := toml.Decode(snap.Data, &cfg)
+		if err != nil {
 			return config.Config{}, err
+		}
+		cfg.Explicit = config.GlobalExplicit{
+			Tracked:         true,
+			Provider:        md.IsDefined("defaults", "provider"),
+			Model:           md.IsDefined("defaults", "model"),
+			UseWorktree:     md.IsDefined("defaults", "use_worktree"),
+			StartFromOrigin: md.IsDefined("new_worktrees_start_from_origin"),
 		}
 		if cfg.Providers == nil {
 			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
@@ -633,12 +647,12 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 		if err := fn(&cfg); err != nil {
 			return config.Config{}, err
 		}
-		var data strings.Builder
-		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+		data, err := config.Encode(cfg)
+		if err != nil {
 			return config.Config{}, err
 		}
-		_, err = rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
-			Data:         data.String(),
+		res, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
+			Data:         string(data),
 			ExpectedHash: snap.Hash,
 		})
 		if errors.Is(err, config.ErrConfigConflict) {
@@ -647,7 +661,9 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 		if err != nil {
 			return config.Config{}, err
 		}
-		fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+		if res.RestartRequired {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+		}
 		return cfg, nil
 	}
 	return config.Config{}, config.ErrConfigConflict

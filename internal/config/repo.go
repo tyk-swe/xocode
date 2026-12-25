@@ -318,12 +318,7 @@ func globalHasExplicitStartFromOrigin(cfg Config) bool {
 }
 
 func globalHasExplicitModel(cfg Config) bool {
-	if cfg.Explicit.Tracked {
-		return cfg.Explicit.Provider || cfg.Explicit.Model
-	}
-	builtin := DefaultConfig(cfg.HomeDir)
-	return cfg.Defaults.Provider != "" && cfg.Defaults.Provider != builtin.Defaults.Provider ||
-		cfg.Defaults.Model != "" && cfg.Defaults.Model != builtin.Defaults.Model
+	return cfg.HasExplicitDefaultProvider() || cfg.HasExplicitDefaultModel()
 }
 
 func MergeProjectScripts(repoScripts, localScripts []domain.ProjectScript) []ResolvedProjectScript {

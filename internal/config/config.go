@@ -225,8 +225,8 @@ func (w WorktreeCleanupConfig) EffectiveProtectDirty() bool {
 }
 
 type DefaultsConfig struct {
-	Provider         domain.ProviderInstanceID `toml:"provider" json:"provider"`
-	Model            string                    `toml:"model" json:"model"`
+	Provider         domain.ProviderInstanceID `toml:"provider,omitempty" json:"provider"`
+	Model            string                    `toml:"model,omitempty" json:"model"`
 	Effort           string                    `toml:"effort,omitempty" json:"effort,omitempty"`
 	FastMode         bool                      `toml:"fast_mode,omitempty" json:"fastMode,omitempty"`
 	FollowUpBehavior string                    `toml:"follow_up_behavior,omitempty" json:"followUpBehavior,omitempty"`
@@ -555,6 +555,16 @@ func LoadFromDir(homeDir string) (Config, error) {
 		}
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
+
+	return parseConfig(homeDir, path, data)
+}
+
+func Parse(homeDir string, data []byte) (Config, error) {
+	return parseConfig(homeDir, ConfigPath(homeDir), data)
+}
+
+func parseConfig(homeDir, path string, data []byte) (Config, error) {
+	cfg := DefaultConfig(homeDir)
 
 	var parsed Config
 	md, err := toml.Decode(string(data), &parsed)
@@ -967,6 +977,41 @@ func Validate(cfg Config) error {
 	return nil
 }
 
+func (c Config) HasExplicitDefaultProvider() bool {
+	if c.Explicit.Tracked {
+		return c.Explicit.Provider
+	}
+	builtin := DefaultConfig(c.HomeDir)
+	return c.Defaults.Provider != "" && c.Defaults.Provider != builtin.Defaults.Provider
+}
+
+func (c Config) HasExplicitDefaultModel() bool {
+	if c.Explicit.Tracked {
+		return c.Explicit.Model
+	}
+	builtin := DefaultConfig(c.HomeDir)
+	return c.Defaults.Model != "" && c.Defaults.Model != builtin.Defaults.Model
+}
+
+func (c Config) ForTOMLEncode() Config {
+	out := c
+	if !out.HasExplicitDefaultProvider() {
+		out.Defaults.Provider = ""
+	}
+	if !out.HasExplicitDefaultModel() {
+		out.Defaults.Model = ""
+	}
+	return out
+}
+
+func Encode(cfg Config) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(cfg.ForTOMLEncode()); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 func Save(cfg Config) (retErr error) {
 	if err := Validate(cfg); err != nil {
 		return err
@@ -996,7 +1041,7 @@ func Save(cfg Config) (retErr error) {
 	if err := f.Chmod(0o600); err != nil {
 		return fmt.Errorf("chmod temp config %s: %w", tmp, err)
 	}
-	if err := toml.NewEncoder(f).Encode(cfg); err != nil {
+	if err := toml.NewEncoder(f).Encode(cfg.ForTOMLEncode()); err != nil {
 		return fmt.Errorf("encode config %s: %w", path, err)
 	}
 	if err := f.Sync(); err != nil {
@@ -1082,14 +1127,22 @@ func Update(homeDir string, fn func(*Config) error) (Config, error) {
 		if err != nil {
 			return err
 		}
+		prevProvider := cfg.Defaults.Provider
+		prevModel := cfg.Defaults.Model
 		if err := fn(&cfg); err != nil {
 			return err
+		}
+		if cfg.Defaults.Provider != prevProvider {
+			cfg.Explicit.Provider = cfg.Defaults.Provider != ""
+		}
+		if cfg.Defaults.Model != prevModel {
+			cfg.Explicit.Model = cfg.Defaults.Model != ""
 		}
 		if err := Save(cfg); err != nil {
 			return err
 		}
-		saved = cfg
-		return nil
+		saved, err = LoadFromDir(dir)
+		return err
 	})
 	return saved, err
 }
@@ -1106,6 +1159,7 @@ func Init(homeDir string, force bool) (Config, error) {
 			}
 		}
 		cfg := DefaultConfig(dir)
+		cfg.Explicit = GlobalExplicit{Tracked: true}
 		if err := Save(cfg); err != nil {
 			return err
 		}
