@@ -290,6 +290,18 @@ func (s *ProjectionStore) Get(
 	)
 }
 
+func (s *ProjectionStore) ProjectID(
+	ctx context.Context,
+	threadID domain.ThreadID,
+) (domain.ProjectID, bool, error) {
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("projection store project id (%s)", threadID),
+		scanStringID[domain.ProjectID],
+		"SELECT project_id FROM thread_projections WHERE thread_id = ?",
+		string(threadID),
+	)
+}
+
 func (s *ProjectionStore) ListLiveThreadIDs(ctx context.Context) ([]domain.ThreadID, error) {
 	return queryRows(
 		ctx, s.exec, "projection store list live thread ids",

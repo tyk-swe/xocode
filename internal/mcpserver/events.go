@@ -25,6 +25,7 @@ const (
 	eventsSubscriptionsPath   = "/mcp/events/subscriptions"
 	defaultEventLeaseDuration = time.Hour
 	maxEventBufferSize        = 1000
+	backfillPageSize          = 500
 	defaultPollLimit          = 100
 	maxPollWait               = 30 * time.Second
 	eventLeaseSweepPeriod     = 30 * time.Second
@@ -93,6 +94,8 @@ type eventSubscription struct {
 	cursor    int64
 	expiresAt time.Time
 	buffer    []MilestoneEvent
+	head      int
+	count     int
 	dropped   uint64
 	closed    bool
 	notify    chan struct{}
@@ -120,16 +123,25 @@ func (sub *eventSubscription) push(ev MilestoneEvent) {
 		sub.mu.Unlock()
 		return
 	}
-	if len(sub.buffer) > 0 && sub.buffer[len(sub.buffer)-1].Sequence >= ev.Sequence {
-		sub.mu.Unlock()
-		return
+	if sub.count > 0 {
+		lastIdx := (sub.head + sub.count - 1) % len(sub.buffer)
+		if sub.buffer[lastIdx].Sequence >= ev.Sequence {
+			sub.mu.Unlock()
+			return
+		}
 	}
-	if len(sub.buffer) >= maxEventBufferSize {
-		excess := len(sub.buffer) - maxEventBufferSize + 1
-		sub.buffer = append([]MilestoneEvent(nil), sub.buffer[excess:]...)
-		sub.dropped += uint64(excess)
+	if len(sub.buffer) == 0 {
+		sub.buffer = make([]MilestoneEvent, maxEventBufferSize)
 	}
-	sub.buffer = append(sub.buffer, ev)
+	if sub.count == len(sub.buffer) {
+		sub.buffer[sub.head] = ev
+		sub.head = (sub.head + 1) % len(sub.buffer)
+		sub.dropped++
+	} else {
+		writeIdx := (sub.head + sub.count) % len(sub.buffer)
+		sub.buffer[writeIdx] = ev
+		sub.count++
+	}
 	notify := sub.notify
 	sub.mu.Unlock()
 
@@ -149,9 +161,14 @@ func (sub *eventSubscription) readAfter(cursor int64, limit int) ([]MilestoneEve
 	if effectiveCursor < 0 {
 		effectiveCursor = sub.cursor
 	}
-	out := make([]MilestoneEvent, 0, min(limit, len(sub.buffer)))
+	capOut := sub.count
+	if limit > 0 && limit < capOut {
+		capOut = limit
+	}
+	out := make([]MilestoneEvent, 0, capOut)
 	nextCursor := effectiveCursor
-	for _, ev := range sub.buffer {
+	for i := 0; i < sub.count; i++ {
+		ev := sub.buffer[(sub.head+i)%len(sub.buffer)]
 		if ev.Sequence <= effectiveCursor {
 			continue
 		}
@@ -356,23 +373,31 @@ func (h *eventHub) nextSeq(hint int64) int64 {
 	return h.lastSeq
 }
 
+func (h *eventHub) hasSubscribers() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs) > 0
+}
+
 func (h *eventHub) handleOrchestratorEvent(live orchestrator.LiveEvent) {
 	if live.Event.Event.Type == "" {
 		return
 	}
-	projectID := domain.ProjectID("")
-	if live.Projection != nil {
-		projectID = live.Projection.Thread.ProjectID
-	} else if live.ThreadID != "" && h.backend.Store != nil {
-		if proj, ok, err := h.backend.Store.Projections().Get(context.Background(), live.ThreadID); err == nil && ok {
-			projectID = proj.Thread.ProjectID
-		}
-	}
-	milestone, ok := milestoneFromStoredEvent(live.Event, projectID)
+	milestone, ok := milestoneFromStoredEvent(live.Event, "")
 	if !ok {
 		return
 	}
 	milestone.Sequence = h.nextSeq(live.Event.Sequence)
+	if !h.hasSubscribers() {
+		return
+	}
+	if live.Projection != nil {
+		milestone.ProjectID = live.Projection.Thread.ProjectID
+	} else if live.ThreadID != "" && h.backend.Store != nil {
+		if pid, ok, err := h.backend.Store.Projections().ProjectID(context.Background(), live.ThreadID); err == nil && ok {
+			milestone.ProjectID = pid
+		}
+	}
 	h.dispatch(milestone)
 }
 
@@ -600,25 +625,90 @@ func (h *eventHub) handleCreateSubscription(w http.ResponseWriter, r *http.Reque
 	writeJSONResponse(w, http.StatusCreated, resp)
 }
 
+var allMilestoneStoredEventTypes = []domain.EventType{
+	domain.EventThreadCreated,
+	domain.EventThreadSettledUpdated,
+	domain.EventThreadArchived,
+	domain.EventThreadUnarchived,
+	domain.EventThreadDeleted,
+	domain.EventRunCreated,
+	domain.EventRunUpdated,
+	domain.EventRunOutputSubmitted,
+	domain.EventRuntimeRequestUpdated,
+}
+
+func storedEventTypesForFilter(filter map[string]struct{}) []domain.EventType {
+	if len(filter) == 0 {
+		return allMilestoneStoredEventTypes
+	}
+	seen := make(map[domain.EventType]struct{}, len(filter))
+	add := func(eventTypes ...domain.EventType) {
+		for _, et := range eventTypes {
+			seen[et] = struct{}{}
+		}
+	}
+	for milestoneType := range filter {
+		switch milestoneType {
+		case "thread.created":
+			add(domain.EventThreadCreated)
+		case "thread.settled", "thread.unsettled":
+			add(domain.EventThreadSettledUpdated)
+		case "thread.archived":
+			add(domain.EventThreadArchived)
+		case "thread.unarchived":
+			add(domain.EventThreadUnarchived)
+		case "thread.deleted":
+			add(domain.EventThreadDeleted)
+		case "run.started":
+			add(domain.EventRunCreated, domain.EventRunUpdated)
+		case "run.completed", "run.failed", "run.cancelled":
+			add(domain.EventRunUpdated)
+		case "run.output_submitted":
+			add(domain.EventRunOutputSubmitted)
+		case "ask.created", "ask.resolved":
+			add(domain.EventRuntimeRequestUpdated)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]domain.EventType, 0, len(seen))
+	for _, et := range allMilestoneStoredEventTypes {
+		if _, ok := seen[et]; ok {
+			out = append(out, et)
+		}
+	}
+	return out
+}
+
 func (h *eventHub) backfillSubscription(ctx context.Context, sub *eventSubscription, afterSeq int64) {
-	stored, err := h.backend.Store.Events().Read(ctx, store.EventQuery{
-		AfterSequence: afterSeq,
-		ThreadID:      sub.threadID,
-	})
-	if err != nil {
+	storedTypes := storedEventTypesForFilter(sub.eventTypes)
+	if len(storedTypes) == 0 {
 		return
 	}
-	projectCache := make(map[domain.ThreadID]domain.ProjectID)
-	for _, se := range stored {
-		pid := projectCache[se.Event.ThreadID]
-		if pid == "" && se.Event.ThreadID != "" {
-			if proj, ok, err := h.backend.Store.Projections().Get(ctx, se.Event.ThreadID); err == nil && ok {
-				pid = proj.Thread.ProjectID
-				projectCache[se.Event.ThreadID] = pid
+	cursor := afterSeq
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		rows, err := h.backend.Store.Events().ReadWithProject(ctx, store.EventQuery{
+			AfterSequence: cursor,
+			ThreadID:      sub.threadID,
+			ProjectID:     sub.projectID,
+			EventTypes:    storedTypes,
+			Limit:         backfillPageSize,
+		})
+		if err != nil || len(rows) == 0 {
+			return
+		}
+		for _, row := range rows {
+			cursor = row.StoredEvent.Sequence
+			if m, ok := milestoneFromStoredEvent(row.StoredEvent, row.ProjectID); ok && sub.matches(m) {
+				sub.push(m)
 			}
 		}
-		if m, ok := milestoneFromStoredEvent(se, pid); ok && sub.matches(m) {
-			sub.push(m)
+		if len(rows) < backfillPageSize {
+			return
 		}
 	}
 }

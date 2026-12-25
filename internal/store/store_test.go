@@ -2738,3 +2738,189 @@ func TestPruneOldToolPayloadsConcurrentReadsAndWritesInterleave(t *testing.T) {
 		t.Fatalf("pass 2 expected zero work, got %+v", res2)
 	}
 }
+
+func TestProjectionStoreProjectID(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:        tid,
+			ProjectID: pid,
+			Title:     "Test Thread",
+			Lineage:   domain.ThreadLineage{RootThreadID: tid},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, "UPDATE thread_projections SET projection_json = 'not-json' WHERE thread_id = ?", string(tid)); err != nil {
+		t.Fatalf("corrupt projection_json: %v", err)
+	}
+
+	got, ok, err := s.Projections().ProjectID(ctx, tid)
+	if err != nil || !ok || got != pid {
+		t.Fatalf("ProjectID(%s) = (%q, %v, %v), want (%q, true, nil)", tid, got, ok, err, pid)
+	}
+	missing, ok, err := s.Projections().ProjectID(ctx, domain.NewThreadID())
+	if err != nil || ok || missing != "" {
+		t.Fatalf("ProjectID(missing) = (%q, %v, %v), want (\"\", false, nil)", missing, ok, err)
+	}
+}
+
+func TestEventStoreReadWithProjectAndMilestoneIndex(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	now := time.Now().UTC()
+	p1 := domain.NewProjectID()
+	p2 := domain.NewProjectID()
+	t1 := domain.NewThreadID()
+	t2 := domain.NewThreadID()
+	orphan := domain.NewThreadID()
+
+	for _, pair := range []struct {
+		tid domain.ThreadID
+		pid domain.ProjectID
+	}{{t1, p1}, {t2, p2}} {
+		if err := s.Projections().Upsert(ctx, domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:        pair.tid,
+				ProjectID: pair.pid,
+				Title:     "Thread",
+				Lineage:   domain.ThreadLineage{RootThreadID: pair.tid},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			UpdatedAt: now,
+		}, 1); err != nil {
+			t.Fatalf("Upsert: %v", err)
+		}
+	}
+
+	events := []domain.DomainEvent{
+		{ID: domain.NewEventID(), Type: domain.EventMessageUpdated, ThreadID: t1, Payload: []byte(`{}`), OccurredAt: now},
+		{ID: domain.NewEventID(), Type: domain.EventThreadCreated, ThreadID: t1, Payload: []byte(`{}`), OccurredAt: now},
+		{ID: domain.NewEventID(), Type: domain.EventTurnItemUpdated, ThreadID: t2, Payload: []byte(`{}`), OccurredAt: now},
+		{ID: domain.NewEventID(), Type: domain.EventRunUpdated, ThreadID: t2, Payload: []byte(`{"status":"completed"}`), OccurredAt: now},
+		{ID: domain.NewEventID(), Type: domain.EventRunOutputSubmitted, ThreadID: orphan, Payload: []byte(`{}`), OccurredAt: now},
+		{ID: domain.NewEventID(), Type: domain.EventThreadArchived, ThreadID: t1, Payload: []byte(`{}`), OccurredAt: now},
+	}
+	if _, err := s.Events().Append(ctx, nil, events); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+
+	if _, err := s.Events().ReadWithProject(ctx, EventQuery{Limit: 0}); err == nil {
+		t.Fatal("expected ReadWithProject with Limit 0 to fail")
+	}
+
+	milestoneTypes := []domain.EventType{
+		domain.EventThreadCreated,
+		domain.EventThreadSettledUpdated,
+		domain.EventThreadArchived,
+		domain.EventThreadUnarchived,
+		domain.EventThreadDeleted,
+		domain.EventRunCreated,
+		domain.EventRunUpdated,
+		domain.EventRunOutputSubmitted,
+		domain.EventRuntimeRequestUpdated,
+	}
+
+	var collected []StoredEventWithProject
+	var cursor int64
+	for {
+		page, err := s.Events().ReadWithProject(ctx, EventQuery{
+			AfterSequence: cursor,
+			EventTypes:    milestoneTypes,
+			Limit:         2,
+		})
+		if err != nil {
+			t.Fatalf("ReadWithProject page: %v", err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		collected = append(collected, page...)
+		cursor = page[len(page)-1].StoredEvent.Sequence
+		if len(page) < 2 {
+			break
+		}
+	}
+	if len(collected) != 4 {
+		t.Fatalf("collected %d milestone events, want 4", len(collected))
+	}
+	if collected[0].ProjectID != p1 || collected[1].ProjectID != p2 || collected[2].ProjectID != "" || collected[3].ProjectID != p1 {
+		t.Fatalf("unexpected project IDs: %+v", collected)
+	}
+
+	p1Only, err := s.Events().ReadWithProject(ctx, EventQuery{
+		ProjectID:  p1,
+		EventTypes: milestoneTypes,
+		Limit:      10,
+	})
+	if err != nil {
+		t.Fatalf("ReadWithProject p1: %v", err)
+	}
+	if len(p1Only) != 2 || p1Only[0].StoredEvent.Event.Type != domain.EventThreadCreated || p1Only[1].StoredEvent.Event.Type != domain.EventThreadArchived {
+		t.Fatalf("unexpected p1 events: %+v", p1Only)
+	}
+
+	explain := func(q EventQuery) string {
+		t.Helper()
+		query, args := buildReadWithProjectQuery(q)
+		rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+		}
+		defer rows.Close()
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatalf("scan explain: %v", err)
+			}
+			lines = append(lines, detail)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	for _, tc := range []struct {
+		name  string
+		query EventQuery
+	}{
+		{
+			name: "all milestones",
+			query: EventQuery{
+				AfterSequence: 1,
+				EventTypes:    milestoneTypes,
+				Limit:         500,
+			},
+		},
+		{
+			name: "project and subset filtered",
+			query: EventQuery{
+				AfterSequence: 1,
+				ProjectID:     p1,
+				EventTypes:    []domain.EventType{domain.EventRunUpdated},
+				Limit:         500,
+			},
+		},
+	} {
+		plan := explain(tc.query)
+		if !strings.Contains(plan, "idx_events_milestone_seq") {
+			t.Fatalf("%s query plan did not use idx_events_milestone_seq:\n%s", tc.name, plan)
+		}
+		if strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("%s query plan unexpectedly used TEMP B-TREE:\n%s", tc.name, plan)
+		}
+	}
+}
