@@ -21,11 +21,14 @@ import (
 const (
 	categoryPinned   = "Pinned"
 	categoryActive   = "Active"
+	categoryWorking  = "Working"
 	categoryToday    = "Today"
 	categorySettled  = "Settled"
 	categoryArchived = "Archived"
 	categoryThreads  = "Threads"
 	categoryProjects = "Projects"
+
+	workingToggleKey = "action:toggle-working"
 
 	threadsTab    = "threads"
 	projectsTab   = "projects"
@@ -243,18 +246,74 @@ func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {
 func threadStateRank(t domain.ThreadShell) (int, string) {
 	switch {
 	case t.ArchivedAt != nil:
-		return 3, categoryArchived
+		return 4, categoryArchived
 	case t.Settled:
-		return 2, categorySettled
+		return 3, categorySettled
 	case t.Pinned:
 		return 0, categoryPinned
+	case isWorkingThread(t):
+		return 2, categoryWorking
 	default:
 		return 1, ""
 	}
 }
 
+func (m Model) activeTriagePriority(t domain.ThreadShell, arranged bool) int {
+	if t.PendingRuntimeRequest != nil {
+		return 0
+	}
+	if !arranged && m.unread[t.ID] {
+		return 1
+	}
+	return 2
+}
+
+func (m Model) sortThreadsForTriage(threads []domain.ThreadShell, arranged bool) []domain.ThreadShell {
+	sorted := domain.SortThreadShells(threads)
+	slices.SortStableFunc(sorted, func(a, b domain.ThreadShell) int {
+		rankA, _ := threadStateRank(a)
+		rankB, _ := threadStateRank(b)
+		if rankA != rankB {
+			return cmp.Compare(rankA, rankB)
+		}
+		if rankA == 1 {
+			return cmp.Compare(m.activeTriagePriority(a, arranged), m.activeTriagePriority(b, arranged))
+		}
+		return 0
+	})
+	return sorted
+}
+
+func (m Model) workingToggleItem(count int) dialog.Item[intent] {
+	hint, description := "▾", "hide running threads"
+	if m.collapseWorking {
+		hint, description = "▸", "show running threads"
+	}
+	return dialog.Item[intent]{
+		Key:         workingToggleKey,
+		Category:    categoryWorking,
+		Title:       fmt.Sprintf("Working (%d)", count),
+		Description: description,
+		Hint:        hint,
+		Marker:      ui.SpinnerSlot,
+		MarkerColor: m.palette.Build,
+		BrowseOnly:  true,
+		KeepOpen:    true,
+		Intent: func(m Model) (Model, tea.Cmd) {
+			m.collapseWorking = !m.collapseWorking
+			return m, nil
+		},
+	}
+}
+
 func (m Model) threadItems() []dialog.Item[intent] {
 	threads := m.listedThreads(m.showArchived)
+	if m.searchProject {
+		projectID := m.activeProjectID()
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			return t.ProjectID != projectID
+		})
+	}
 	if m.groupThreads {
 		return m.groupedThreadItems(threads)
 	}
@@ -265,14 +324,31 @@ func (m Model) threadItems() []dialog.Item[intent] {
 		if _, state := threadStateRank(t); state != "" {
 			return state
 		}
-		if arranged {
+		if arranged || t.PendingRuntimeRequest != nil || m.unread[t.ID] {
 			return categoryActive
 		}
 		return m.dayLabel(t.UpdatedAt)
 	}
-	items := make([]dialog.Item[intent], len(threads))
-	for i, thread := range domain.SortThreadShells(threads) {
-		items[i] = m.threadItem(thread, category(thread), m.projectTitle(thread.ProjectID))
+	sorted := m.sortThreadsForTriage(threads, arranged)
+	workingCount := 0
+	for _, thread := range sorted {
+		if _, state := threadStateRank(thread); state == categoryWorking {
+			workingCount++
+		}
+	}
+	items := make([]dialog.Item[intent], 0, len(sorted)+1)
+	workingHeaderAdded := false
+	for _, thread := range sorted {
+		cat := category(thread)
+		if cat == categoryWorking && !workingHeaderAdded {
+			workingHeaderAdded = true
+			items = append(items, m.workingToggleItem(workingCount))
+		}
+		item := m.threadItem(thread, cat, m.projectTitle(thread.ProjectID))
+		if cat == categoryWorking && m.collapseWorking {
+			item.SearchOnly = true
+		}
+		items = append(items, item)
 	}
 	return items
 }

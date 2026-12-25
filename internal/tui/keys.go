@@ -170,8 +170,8 @@ func (m Model) leaderLegend(width int) []string {
 
 func (m Model) threadsAwaitingInput() int {
 	count := 0
-	for _, thread := range m.threads {
-		if thread.ID != m.activeThreadID && thread.PendingRuntimeRequest != nil {
+	for _, thread := range m.waitingThreads() {
+		if thread.ID != m.activeThreadID {
 			count++
 		}
 	}

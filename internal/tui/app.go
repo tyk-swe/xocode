@@ -116,6 +116,8 @@ type Model struct {
 	expandLegacyModels   bool
 	favoriteModels       []domain.ModelRef
 	groupThreads         bool
+	collapseWorking      bool
+	threadHistory        threadHistory
 	now                  func() time.Time
 
 	wordmarkRect paneRect
@@ -461,11 +463,15 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m = m.recover(lost)
 			return m, m.setToast(toastError, formatErrorWithContext("Create thread failed", msg.err))
 		}
-		if msg.origin != m.origin() {
+		if msg.background || msg.origin != m.origin() {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
+			if msg.background {
+				return m, m.setToast(toastSuccess, "Started in background: "+msg.projection.Thread.Title)
+			}
 			return m, m.setToast(toastSuccess, "Created thread: "+msg.projection.Thread.Title)
 		}
 		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
+		m.threadHistory = m.threadHistory.record(msg.projection.Thread.ID)
 		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadForkedMsg:
@@ -479,6 +485,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m = m.leaveThread()
 		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
+		m.threadHistory = m.threadHistory.record(msg.projection.Thread.ID)
 		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
 			m = m.stashAndSetComposer(msg.prompt)
@@ -807,6 +814,9 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	}
 	m.activeProj, m.activeThreadID, m.draftMode = &pCopy, proj.Thread.ID, false
 	m.threadLoading, m.threadLoadErr = false, ""
+	if len(m.threadHistory.entries) == 0 {
+		m.threadHistory = m.threadHistory.record(proj.Thread.ID)
+	}
 
 	var currentShell domain.ThreadShell
 	if shell != nil && (shell.LatestVisibleMessage != nil || len(proj.Messages) == 0) {
@@ -1220,6 +1230,10 @@ func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
+	return m.openThread(id, true)
+}
+
+func (m Model) openThread(id domain.ThreadID, recordHistory bool) (Model, tea.Cmd) {
 	if m.diff != nil {
 		m = m.finishFeedback()
 	}
@@ -1231,6 +1245,9 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 		m.resetThreadViewState()
 	}
 	m.draftMode, m.activeThreadID = false, id
+	if recordHistory {
+		m.threadHistory = m.threadHistory.record(id)
+	}
 	m.recalculateLayout()
 	m.markSeen(id)
 	scan := m.syncWorkspaceRoot()
@@ -1406,9 +1423,31 @@ func (m Model) alternateFollowUpMode() domain.DispatchModeType {
 
 func (m Model) dispatchUserMessage(draft composer.Draft, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
 	if m.draftMode || m.activeThreadID == "" {
-		return m.submitDraftThread(draft)
+		return m.submitDraftThread(draft, false)
 	}
 	return m.sendDraft(draft, strings.TrimSpace(draft.Text()), explicitMode)
+}
+
+func (m Model) sendAndNext() (Model, tea.Cmd) {
+	draft := m.composer.Draft()
+	text := strings.TrimSpace(draft.Text())
+	if text == "" {
+		return m, nil
+	}
+	if _, command := ParseSlashCommand(draft.Value()); command && m.editingQueuedRunID == "" {
+		return m.handleComposerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	}
+	m = m.withComposer(m.composer.Record(draft).Reset())
+	if m.draftMode || m.activeThreadID == "" {
+		return m.submitDraftThread(draft, true)
+	}
+	m, sendCmd := m.sendDraft(draft, text, "")
+	nextID := m.nextActionableThreadID()
+	if nextID == "" {
+		return m, sendCmd
+	}
+	m, selectCmd := m.selectThread(nextID)
+	return m, tea.Batch(sendCmd, selectCmd)
 }
 
 func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {

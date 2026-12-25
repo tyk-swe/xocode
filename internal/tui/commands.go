@@ -55,6 +55,19 @@ func (m Model) enabled(id keymap.ID) bool {
 		return retriable
 	case keymap.InputAlternate:
 		return m.activeRunInProgress() && m.editingQueuedRunID == ""
+	case keymap.InputSendNext:
+		return m.prompt == nil && m.editingQueuedRunID == ""
+	case keymap.ThreadNext, keymap.ThreadPrevious:
+		threads := m.navigableThreads()
+		return len(threads) > 1 || (len(threads) == 1 && m.activeThreadID == "")
+	case keymap.ThreadRecent:
+		return m.recentThreadTarget() != ""
+	case keymap.NavigationBack:
+		return m.canNavigateBack()
+	case keymap.NavigationForward:
+		return m.canNavigateForward()
+	case keymap.ThreadNextWaiting:
+		return m.nextWaitingThreadID() != ""
 	case keymap.ThreadWorktree:
 		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
@@ -307,6 +320,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleDraftWorktree()
 	case keymap.ThreadsOpen:
 		return m.openThreads()
+	case keymap.ThreadNext:
+		return m.cycleThread(1)
+	case keymap.ThreadPrevious:
+		return m.cycleThread(-1)
+	case keymap.ThreadRecent:
+		return m.switchRecentThread()
+	case keymap.NavigationBack:
+		return m.navigateBack()
+	case keymap.NavigationForward:
+		return m.navigateForward()
+	case keymap.ThreadNextWaiting:
+		return m.jumpToNextWaitingThread()
 	case keymap.OpenProject:
 		return m.openOpen()
 	case keymap.ProjectAdd:
@@ -559,6 +584,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, m.pasteClipboardImageCmd(nil)
 	case keymap.InputNewline:
 		return m.withComposer(m.composer.Newline()), nil
+	case keymap.InputSendNext:
+		return m.sendAndNext()
 	case keymap.InputAlternate:
 		draft := m.composer.Draft()
 		if draft.Empty() || !m.activeRunInProgress() {
