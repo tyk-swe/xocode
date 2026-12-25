@@ -7605,6 +7605,98 @@ func TestToastHeightBoundedAndDismissibleByEscAndClick(t *testing.T) {
 	}
 }
 
+func TestToastEscDoesNotStealCompletionPromptOrArmedInterrupt(t *testing.T) {
+	t.Parallel()
+
+	t.Run("completion popup", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 100, 24)
+		defer m.Close()
+
+		m = typeText(t, m, "/")
+		if !m.composer.Completing() {
+			t.Fatal("expected slash completion popup open")
+		}
+		_ = m.setToast(toastInfo, "visible toast")
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.composer.Completing() {
+			t.Fatal("first esc should dismiss completion popup")
+		}
+		if m.toastText == "" {
+			t.Fatal("toast should remain visible when esc dismisses completion popup")
+		}
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.toastText != "" {
+			t.Fatalf("second esc should dismiss toast, got %q", m.toastText)
+		}
+	})
+
+	t.Run("dock prompt", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 100, 24)
+		defer m.Close()
+		m, tick := fakeClock(m)
+
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = []domain.RuntimeRequest{{
+				ID:       "req_perm",
+				ThreadID: "thr_1",
+				Kind:     domain.RequestKindCommand,
+				Status:   domain.RuntimeRequestPending,
+				Prompt:   "Run build?",
+				Options: []domain.ApprovalOption{
+					{Decision: domain.ApprovalAccept, Label: "Allow once"},
+					{Decision: domain.ApprovalDecline, Label: "Deny"},
+				},
+			}}
+		})
+		tick()
+		if m.prompt == nil {
+			t.Fatal("expected permission dock prompt active")
+		}
+		_ = m.setToast(toastWarn, "background notice")
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if len(fb.dismissedRequests) != 1 || fb.dismissedRequests[0] != "req_perm" {
+			t.Fatalf("first esc should dismiss dock prompt, got dismissed=%v", fb.dismissedRequests)
+		}
+		if m.toastText == "" {
+			t.Fatal("toast should remain visible when esc handles dock prompt")
+		}
+
+		m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+			p.RuntimeRequests = nil
+		})
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.toastText != "" {
+			t.Fatalf("esc should dismiss toast once dock prompt is gone, got %q", m.toastText)
+		}
+	})
+
+	t.Run("armed interrupt", func(t *testing.T) {
+		t.Parallel()
+		fb, m, _ := bootWithActiveRun(t)
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if m.chord != chordInterrupt || len(fb.interruptedRuns) != 0 {
+			t.Fatalf("first esc should arm interrupt, got chord=%v interrupted=%v", m.chord, fb.interruptedRuns)
+		}
+		_ = m.setToast(toastInfo, "toast while interrupt armed")
+
+		m = sendKey(t, m, press(tea.KeyEscape))
+		if !slices.Equal(fb.interruptedRuns, []domain.RunID{"run_active"}) {
+			t.Fatalf("second esc should complete armed interrupt even with visible toast, got %v", fb.interruptedRuns)
+		}
+		if m.toastText == "" {
+			t.Fatal("toast should not steal second esc from armed interrupt")
+		}
+	})
+}
+
 func TestSidebarOverlayKeyboardScrollAndDockedScroll(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

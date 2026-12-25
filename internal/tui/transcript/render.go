@@ -50,13 +50,13 @@ func (r renderer) draw(block Block, width int, open, focused bool) drawing {
 	case Explored:
 		return r.explored(block, width, open, focused)
 	case Edit:
-		return r.edit(block, width, open)
+		return r.edit(block, width, open, focused)
 	case Shell:
-		return r.shell(block, width, open)
+		return r.shell(block, width, open, focused)
 	case Todos:
 		return drawing{lines: r.todos(block, width)}
 	case Plan:
-		return r.plan(block, width, open)
+		return r.plan(block, width, open, focused)
 	case Subagent:
 		icon := "│"
 		if block.State == Done {
@@ -189,16 +189,22 @@ func (r renderer) icon(state State, icon string) (string, lipgloss.Style) {
 	}
 }
 
-func (r renderer) disclosure(open, focused bool) string {
-	cue := "+"
+func disclosureCue(open bool) string {
 	if open {
-		cue = "-"
+		return "-"
 	}
-	style := r.fg(r.palette.Muted)
+	return "+"
+}
+
+func (r renderer) disclosureStyle(focused bool) lipgloss.Style {
 	if focused {
-		style = r.fg(r.palette.Build).Bold(true)
+		return r.fg(r.palette.Build).Bold(true)
 	}
-	return style.Render(cue)
+	return r.fg(r.palette.Muted)
+}
+
+func (r renderer) disclosure(open, focused bool) string {
+	return r.disclosureStyle(focused).Render(disclosureCue(open))
 }
 
 func (r renderer) row(state State, icon, label string, width int) string {
@@ -253,7 +259,7 @@ func (r renderer) thought(thought Thought, width int, open, focused bool) drawin
 	head := mark + " " + label
 	title := ansi.Truncate(thought.Title, max(width-len(indent)-ansi.StringWidth(head+suffix), 1), "…")
 	styledHead := warning.Render(head)
-	if focused && thought.State != Pending {
+	if focused && thought.Text != "" {
 		styledHead = r.fg(r.palette.Build).Bold(true).Render(mark) + warning.Render(" "+label)
 	}
 	lines := []string{indent + styledHead + muted.Render(title+suffix)}
@@ -302,7 +308,7 @@ func (r renderer) explored(group Explored, width int, open, focused bool) drawin
 	return drawing{lines: lines, expandable: true}
 }
 
-func (r renderer) edit(edit Edit, width int, open bool) drawing {
+func (r renderer) edit(edit Edit, width int, open, focused bool) drawing {
 	muted := r.fg(r.palette.Muted)
 	subject := "files"
 	switch {
@@ -315,7 +321,6 @@ func (r renderer) edit(edit Edit, width int, open bool) drawing {
 	if edit.State == Pending {
 		prefix = ui.SpinnerSlot + " "
 	}
-	content := []string{r.filled(prefix+edit.Verb+" "+subject, muted)}
 	files, err := diffview.ItemFiles(domain.TurnItem{DiffStr: edit.Patch, Edits: edit.Edits})
 	var body []string
 	for _, file := range files {
@@ -331,7 +336,12 @@ func (r renderer) edit(edit Edit, width int, open bool) drawing {
 	case len(files) == 0 && len(edit.Paths) > 1:
 		body = r.appendFilled(body, edit.Paths, muted)
 	}
-	hidden := max(len(body)-editPreviewRows, 0)
+	expandable := len(body) > editPreviewRows
+	header := r.filled(prefix+edit.Verb+" "+subject, muted)
+	if expandable {
+		header = r.filled(disclosureCue(open), r.disclosureStyle(focused)) + r.filled(" "+prefix+edit.Verb+" "+subject, muted)
+	}
+	content := []string{header}
 	limit := maxOpenRows
 	if !open {
 		limit = editPreviewRows
@@ -346,10 +356,14 @@ func (r renderer) edit(edit Edit, width int, open bool) drawing {
 		content = append(content, "")
 		content = r.appendFilled(content, wrap("Error: "+edit.Problem, width-panelChrome), r.fg(r.palette.Error))
 	}
-	return drawing{lines: r.card(content, width), expandable: hidden > 0}
+	bar := r.palette.Screen
+	if expandable && focused {
+		bar = r.palette.Build
+	}
+	return drawing{lines: r.panel(bar, content, width), expandable: expandable}
 }
 
-func (r renderer) shell(shell Shell, width int, open bool) drawing {
+func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
 	text, muted := r.fg(r.palette.Text), r.fg(r.palette.Muted)
 	command := wrap("$ "+shell.Command, width-panelChrome-2)
 	clipped := len(command) > shellCommandRows
@@ -360,15 +374,16 @@ func (r renderer) shell(shell Shell, width int, open bool) drawing {
 		command[0] += " " + ui.SpinnerSlot
 	}
 	content := r.appendFilled(nil, command, text)
-	hidden := 0
+	overflowed := false
 	body := ui.SanitizeText(shell.Output)
 	if body != "" {
 		output := wrap(body, width-panelChrome)
+		overflowed = len(output) > shellPreviewRows
 		limit := shellPreviewRows
 		if open {
 			limit = maxOpenRows
 		}
-		hidden = max(len(output)-limit, 0)
+		hidden := max(len(output)-limit, 0)
 		content = append(content, "")
 		if hidden > 0 {
 			content = append(content, r.filled(fmt.Sprintf("(%d earlier lines)", hidden), muted))
@@ -378,7 +393,15 @@ func (r renderer) shell(shell Shell, width int, open bool) drawing {
 	if shell.ExitCode != 0 {
 		content = append(content, "", r.filled(fmt.Sprintf("exit %d", shell.ExitCode), r.fg(r.palette.Error)))
 	}
-	return drawing{lines: r.card(content, width), expandable: clipped || strings.Count(body, "\n") >= shellPreviewRows || hidden > 0}
+	expandable := clipped || overflowed
+	if expandable && len(content) > 0 {
+		content[0] = r.filled(disclosureCue(open), r.disclosureStyle(focused)) + r.filled(" ", text) + content[0]
+	}
+	bar := r.palette.Screen
+	if expandable && focused {
+		bar = r.palette.Build
+	}
+	return drawing{lines: r.panel(bar, content, width), expandable: expandable}
 }
 
 func (r renderer) todos(todos Todos, width int) []string {
@@ -405,15 +428,24 @@ func (r renderer) todos(todos Todos, width int) []string {
 	return r.card(content, width)
 }
 
-func (r renderer) plan(plan Plan, width int, open bool) drawing {
-	bar := r.fg(r.palette.Plan).Render("┃") + "  "
+func (r renderer) plan(plan Plan, width int, open, focused bool) drawing {
 	body := strings.Split(r.md.Render(plan.Markdown, max(width-3, 1)), "\n")
 	hidden := max(len(body)-planPreviewRows, 0)
-	if hidden > 0 && !open {
+	expandable := hidden > 0
+	if expandable && !open {
 		body = append(body[:planPreviewRows], r.fg(r.palette.Muted).Render(fmt.Sprintf("(%d more lines)", hidden)))
 	}
-	title := r.fg(r.palette.Plan).Bold(true).Render(ansi.Truncate("# "+plan.Title, max(width-3, 1), "…"))
-	return drawing{lines: prefixed(append([]string{title, ""}, body...), bar), expandable: hidden > 0}
+	barColor := r.palette.Plan
+	if expandable && focused {
+		barColor = r.palette.Build
+	}
+	bar := r.fg(barColor).Render("┃") + "  "
+	titleStyle := r.fg(r.palette.Plan).Bold(true)
+	title := titleStyle.Render(ansi.Truncate("# "+plan.Title, max(width-3, 1), "…"))
+	if expandable {
+		title = r.disclosure(open, focused) + " " + titleStyle.Render(ansi.Truncate("# "+plan.Title, max(width-5, 1), "…"))
+	}
+	return drawing{lines: prefixed(append([]string{title, ""}, body...), bar), expandable: expandable}
 }
 
 func (r renderer) turnEnd(turn TurnEnd, width int) string {

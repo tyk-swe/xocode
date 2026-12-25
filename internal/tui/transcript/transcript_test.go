@@ -834,3 +834,61 @@ func TestKeyboardFocusAndToggleSingleExpandableBlock(t *testing.T) {
 	m = m.ToggleFocused()
 	assertShows(t, plain(m), []string{"- Handoff", "notice body", "+ → Read a.go", "+ Thought: Plan"}, []string{"tool body", "thought body"})
 }
+
+func TestFocusIndicatorRendersForExpandableEditShellPlanAndPendingThought(t *testing.T) {
+	t.Parallel()
+
+	var editLines, shellLines, planLines []string
+	for i := range 30 {
+		editLines = append(editLines, fmt.Sprintf("line %02d", i))
+		shellLines = append(shellLines, fmt.Sprintf("out %02d", i))
+		planLines = append(planLines, fmt.Sprintf("- step %02d", i))
+	}
+
+	entries := []transcript.Entry{
+		{Key: "th_pending", Block: transcript.Thought{Title: "Analyzing", Text: "pending reasoning detail", State: transcript.Pending}},
+		{Key: "edit1", Block: transcript.Edit{Verb: "Edit", Paths: []string{"main.go"}, Edits: []domain.TextEdit{{Path: "main.go", Old: "old\n", New: strings.Join(editLines, "\n") + "\n"}}, State: transcript.Done}},
+		{Key: "shell1", Block: transcript.Shell{Command: "go test ./...", Output: strings.Join(shellLines, "\n"), State: transcript.Done}},
+		{Key: "plan1", Block: transcript.Plan{Title: "Migration plan", Markdown: strings.Join(planLines, "\n")}},
+	}
+	base := transcript.New(ui.Dark()).SetSize(80, 120).Show("thr", entries)
+	baseView := base.View(0)
+
+	assertShows(t, plain(base), []string{
+		"Thinking: Analyzing",
+		"+ ← Edit main.go",
+		"+ $ go test ./...",
+		"+ # Migration plan",
+	}, []string{"pending reasoning detail", "line 29", "out 00", "step 29"})
+
+	cases := []struct {
+		name           string
+		headerContains string
+		openedContains string
+	}{
+		{"pending thought", "Thinking: Analyzing", "pending reasoning detail"},
+		{"edit", "← Edit main.go", "line 29"},
+		{"shell", "$ go test ./...", "out 00"},
+		{"plan", "# Migration plan", "step 29"},
+	}
+
+	focused := base
+	for _, tc := range cases {
+		focused = focused.FocusExpandable(1)
+		focusedView := focused.View(0)
+		if focusedView == baseView {
+			t.Fatalf("%s: expected focused view to differ from unfocused view", tc.name)
+		}
+		headerRow := rowOf(t, focused, tc.headerContains)
+		baseRows := strings.Split(baseView, "\n")
+		focusedRows := strings.Split(focusedView, "\n")
+		if focusedRows[headerRow] == baseRows[headerRow] {
+			t.Fatalf("%s: expected header row %d to show focus styling\nunfocused: %q\nfocused:   %q", tc.name, headerRow, baseRows[headerRow], focusedRows[headerRow])
+		}
+
+		opened := focused.ToggleFocused()
+		assertShows(t, plain(opened), []string{tc.openedContains}, nil)
+		closed := opened.ToggleFocused()
+		assertShows(t, plain(closed), nil, []string{tc.openedContains})
+	}
+}

@@ -68,10 +68,6 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		m = m.closeSidebarOverlay()
 	}
-	if key == "esc" && m.toastText != "" && !m.freshContext && m.editingQueuedRunID == "" {
-		m.clearToast()
-		return m, nil
-	}
 	if m.prompt != nil {
 		return m.handlePromptKey(msg)
 	}
@@ -151,6 +147,9 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 	case m.activeRunInProgress() && m.chord == chordInterrupt:
 		m.chord = chordNone
 		return m, m.interruptActiveRunCmd("Interrupted by user (Esc)")
+	case m.toastText != "":
+		m.clearToast()
+		return m, nil
 	case m.activeRunInProgress():
 		return m.arm(chordInterrupt, interruptTimeout)
 	}
