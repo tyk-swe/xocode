@@ -1606,7 +1606,6 @@ func TestBlockedDispatchDoesNotStallOtherTasksRetriesCompactionsOrHooks(t *testi
 		t.Fatal("blocked task did not enter CreateThread")
 	}
 
-	// Second tick while task 1 is still blocked must not re-dispatch task 1.
 	sched.tickAsync(ctx)
 
 	select {

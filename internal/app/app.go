@@ -147,10 +147,11 @@ type App struct {
 	monitor         *hostMonitor
 	acpRegistry     acpregistry.Client
 
-	probeCacheMu  sync.RWMutex
-	probeCache    map[domain.ProviderInstanceID]cachedProbeEntry
-	probeCacheGen uint64
-	workflowCache *workflowDirCache
+	probeCacheMu      sync.RWMutex
+	probeCache        map[domain.ProviderInstanceID]cachedProbeEntry
+	probeCacheGen     uint64
+	workflowCacheOnce sync.Once
+	workflowCache     *workflowDirCache
 
 	closeOnce sync.Once
 	closeErr  error

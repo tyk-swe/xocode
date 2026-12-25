@@ -3293,7 +3293,6 @@ func TestListShellsFilteredMaintenanceCandidates(t *testing.T) {
 		}},
 	})
 
-	// Unrelated active/completed threads that must be omitted.
 	upsertThread(domain.ThreadProjection{
 		Thread: domain.AppThread{ID: "thr_unrelated_idle", Title: "unrelated idle"},
 		Runs: []domain.Run{{

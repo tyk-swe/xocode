@@ -113,7 +113,7 @@ func snapshotWorkflowDir(dir string) (bool, []workflowFileMeta, error) {
 		if entry.IsDir() || strings.HasPrefix(name, ".") || !workflow.IsYAMLFile(name) {
 			continue
 		}
-		info, infoErr := entry.Info()
+		info, infoErr := workflowEntryInfo(dir, entry)
 		if infoErr != nil {
 			if errors.Is(infoErr, os.ErrNotExist) {
 				continue
@@ -131,6 +131,17 @@ func snapshotWorkflowDir(dir string) (bool, []workflowFileMeta, error) {
 		return cmp.Compare(a.name, b.name)
 	})
 	return true, files, nil
+}
+
+func workflowEntryInfo(dir string, entry os.DirEntry) (os.FileInfo, error) {
+	if entry.Type()&os.ModeSymlink == 0 {
+		return entry.Info()
+	}
+	info, err := os.Stat(filepath.Join(dir, entry.Name()))
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return entry.Info()
+	}
+	return info, err
 }
 
 func workflowFileMetaEqual(a, b []workflowFileMeta) bool {
@@ -158,9 +169,11 @@ func resolveGlobalWorkflowsDir(homeDir string) string {
 }
 
 func (a *App) workflowDirCache() *workflowDirCache {
-	if a.workflowCache == nil {
-		a.workflowCache = newWorkflowDirCache()
-	}
+	a.workflowCacheOnce.Do(func() {
+		if a.workflowCache == nil {
+			a.workflowCache = newWorkflowDirCache()
+		}
+	})
 	return a.workflowCache
 }
 
