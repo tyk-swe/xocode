@@ -2924,3 +2924,174 @@ func TestEventStoreReadWithProjectAndMilestoneIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestEventStoreAppendBatchDirectTxAndReopen(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+	nodeID := domain.NewNodeID()
+	cmd1 := domain.NewCommandID()
+	cmd2 := domain.NewCommandID()
+	fixedOffset := time.FixedZone("UTC+2", 2*3600)
+	t1 := time.Date(2026, 5, 1, 12, 0, 0, 123456000, fixedOffset)
+
+	directBatch := []domain.DomainEvent{
+		{
+			Type:               domain.EventThreadCreated,
+			ThreadID:           tid,
+			RunID:              &runID,
+			NodeID:             &nodeID,
+			Driver:             domain.DriverClaude,
+			ProviderInstanceID: "claude",
+			OccurredAt:         t1,
+		},
+		{
+			ID:         domain.NewEventID(),
+			Type:       domain.EventMessageUpdated,
+			ThreadID:   tid,
+			Payload:    json.RawMessage(`{"delta":"direct"}`),
+			OccurredAt: time.Time{},
+		},
+	}
+
+	directStored, err := s.Events().Append(ctx, &cmd1, directBatch)
+	if err != nil {
+		t.Fatalf("direct Append: %v", err)
+	}
+	if len(directStored) != len(directBatch) {
+		t.Fatalf("direct stored len = %d, want %d", len(directStored), len(directBatch))
+	}
+	if directStored[0].Event.ID == "" {
+		t.Fatal("expected generated event ID for first event")
+	}
+	if string(directStored[0].Event.Payload) != "" {
+		t.Fatalf("expected original empty payload on returned struct, got %q", string(directStored[0].Event.Payload))
+	}
+	if directStored[1].Event.OccurredAt.IsZero() || directStored[1].Event.OccurredAt.Location() != time.UTC {
+		t.Fatalf("expected UTC OccurredAt for zero timestamp, got %v", directStored[1].Event.OccurredAt)
+	}
+	if directStored[0].CommandID == nil || *directStored[0].CommandID != cmd1 || directStored[0].CommandID == &cmd1 {
+		t.Fatalf("expected copied CommandID %q, got %v", cmd1, directStored[0].CommandID)
+	}
+
+	var txStored []domain.StoredEvent
+	err = s.WithTx(ctx, func(tx *Tx) error {
+		var appendErr error
+		txStored, appendErr = tx.Events().Append(ctx, &cmd2, []domain.DomainEvent{
+			{
+				Type:       domain.EventMessageUpdated,
+				ThreadID:   tid,
+				Payload:    json.RawMessage(`{"delta":"tx-1"}`),
+				OccurredAt: t1.Add(time.Second),
+			},
+			{
+				Type:       domain.EventMessageUpdated,
+				ThreadID:   tid,
+				OccurredAt: t1.Add(2 * time.Second),
+			},
+		})
+		return appendErr
+	})
+	if err != nil {
+		t.Fatalf("tx Append: %v", err)
+	}
+
+	fallbackStore := &EventStore{exec: s.DB()}
+	fallbackStored, err := fallbackStore.Append(ctx, nil, []domain.DomainEvent{
+		{
+			Type:       domain.EventMessageUpdated,
+			ThreadID:   tid,
+			Payload:    json.RawMessage(`{"delta":"fallback"}`),
+			OccurredAt: t1.Add(3 * time.Second),
+		},
+	})
+	if err != nil {
+		t.Fatalf("fallback Append: %v", err)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close 1 repeat: %v", err)
+	}
+
+	s2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer func() { _ = s2.Close() }()
+
+	var reopenStored []domain.StoredEvent
+	err = s2.WithTx(ctx, func(tx *Tx) error {
+		var appendErr error
+		reopenStored, appendErr = tx.Events().Append(ctx, &cmd2, []domain.DomainEvent{
+			{
+				Type:       domain.EventMessageUpdated,
+				ThreadID:   tid,
+				Payload:    json.RawMessage(`{"delta":"after-reopen"}`),
+				OccurredAt: t1.Add(4 * time.Second),
+			},
+		})
+		return appendErr
+	})
+	if err != nil {
+		t.Fatalf("reopen tx Append: %v", err)
+	}
+
+	expected := make([]domain.StoredEvent, 0, len(directStored)+len(txStored)+len(fallbackStored)+len(reopenStored))
+	expected = append(expected, directStored...)
+	expected = append(expected, txStored...)
+	expected = append(expected, fallbackStored...)
+	expected = append(expected, reopenStored...)
+
+	for i := 1; i < len(expected); i++ {
+		if expected[i].Sequence <= expected[i-1].Sequence {
+			t.Fatalf("sequences not strictly ascending at %d: %d <= %d", i, expected[i].Sequence, expected[i-1].Sequence)
+		}
+	}
+
+	replayed, err := s2.Events().Read(ctx, EventQuery{ThreadID: tid})
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(replayed) != len(expected) {
+		t.Fatalf("replayed len = %d, want %d", len(replayed), len(expected))
+	}
+	for i, want := range expected {
+		got := replayed[i]
+		wantPayload := string(want.Event.Payload)
+		if wantPayload == "" {
+			wantPayload = "{}"
+		}
+		if got.Sequence != want.Sequence {
+			t.Fatalf("event %d sequence = %d, want %d", i, got.Sequence, want.Sequence)
+		}
+		if got.Event.ID != want.Event.ID || got.Event.Type != want.Event.Type || got.Event.ThreadID != want.Event.ThreadID {
+			t.Fatalf("event %d identity mismatch: got=%+v want=%+v", i, got.Event, want.Event)
+		}
+		if !reflect.DeepEqual(got.CommandID, want.CommandID) {
+			t.Fatalf("event %d CommandID = %v, want %v", i, got.CommandID, want.CommandID)
+		}
+		if !reflect.DeepEqual(got.Event.RunID, want.Event.RunID) || !reflect.DeepEqual(got.Event.NodeID, want.Event.NodeID) {
+			t.Fatalf("event %d RunID/NodeID mismatch: got=(%v,%v) want=(%v,%v)", i, got.Event.RunID, got.Event.NodeID, want.Event.RunID, want.Event.NodeID)
+		}
+		if got.Event.Driver != want.Event.Driver || got.Event.ProviderInstanceID != want.Event.ProviderInstanceID {
+			t.Fatalf("event %d provider mismatch: got=(%q,%q) want=(%q,%q)", i, got.Event.Driver, got.Event.ProviderInstanceID, want.Event.Driver, want.Event.ProviderInstanceID)
+		}
+		if string(got.Event.Payload) != wantPayload {
+			t.Fatalf("event %d payload = %q, want %q", i, string(got.Event.Payload), wantPayload)
+		}
+		if !got.Event.OccurredAt.Equal(want.Event.OccurredAt.UTC()) {
+			t.Fatalf("event %d OccurredAt = %v, want %v", i, got.Event.OccurredAt, want.Event.OccurredAt.UTC())
+		}
+	}
+}
