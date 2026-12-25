@@ -104,6 +104,47 @@ func (e *Runs) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) e
 		})
 		return err
 
+	case domain.EffectLifecycleHookRun:
+		if outcome.RunID == nil || outcome.HookEvent != domain.HookEventStop {
+			return nil
+		}
+		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdLifecycleHookRecord, func(change *threadChange) error {
+			if change.proj.Thread.DeletedAt != nil {
+				return nil
+			}
+			run := findRun(change.proj, *outcome.RunID)
+			if run == nil || run.Status != domain.RunStatusWaiting {
+				return nil
+			}
+			if err := change.emitItem(domain.TurnItem{
+				ID:          domain.TurnItemID(fmt.Sprintf("hook_stop_err_%s", outcome.EffectID)),
+				Type:        domain.TurnItemSystemNotice,
+				ThreadID:    outcome.ThreadID,
+				RunID:       outcome.RunID,
+				Status:      domain.TurnItemStatusCompleted,
+				Text:        fmt.Sprintf("Stop hook failed to run: %s", failure.Message),
+				NoticeLevel: "error",
+				CreatedBy:   domain.ActorSystem,
+				CompletedAt: &change.now,
+				UpdatedAt:   change.now,
+			}); err != nil {
+				return err
+			}
+			if outcome.HookContinueCheckpoint {
+				rid := *outcome.RunID
+				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)), domain.OutboxEffectRequest{
+					Type:  domain.EffectCheckpointCapture,
+					RunID: &rid,
+				})
+				return nil
+			}
+			return e.policy.concludeRun(change, *outcome.RunID, runOutcome{
+				status: domain.RunStatusCompleted,
+				reason: outcome.Reason,
+			})
+		})
+		return err
+
 	default:
 		return nil
 	}
@@ -202,18 +243,21 @@ func (w *Runs) reportTerminalEffectFailure(ctx context.Context, eff domain.Outbo
 	steerDeclined := eff.Request.Type == domain.EffectProviderTurnSteer &&
 		(errors.Is(execErr, provider.ErrSteerDeclined) || sessionGone)
 	err := w.RecordEffectOutcome(ctx, EffectOutcome{
-		EffectID:       eff.ID,
-		ThreadID:       eff.ThreadID,
-		Type:           eff.Request.Type,
-		Succeeded:      false,
-		RunID:          eff.Request.RunID,
-		MessageID:      eff.Request.MessageID,
-		RequestID:      eff.Request.RequestID,
-		ModelSelection: eff.Request.ModelSelection,
-		SteerDeclined:  steerDeclined,
-		SessionGone:    sessionGone,
-		Error:          execErr.Error(),
-		Failure:        &failure,
+		EffectID:               eff.ID,
+		ThreadID:               eff.ThreadID,
+		Type:                   eff.Request.Type,
+		Succeeded:              false,
+		RunID:                  eff.Request.RunID,
+		MessageID:              eff.Request.MessageID,
+		RequestID:              eff.Request.RequestID,
+		ModelSelection:         eff.Request.ModelSelection,
+		HookEvent:              eff.Request.HookEvent,
+		HookContinueCheckpoint: eff.Request.HookContinueCheckpoint,
+		Reason:                 eff.Request.Reason,
+		SteerDeclined:          steerDeclined,
+		SessionGone:            sessionGone,
+		Error:                  execErr.Error(),
+		Failure:                &failure,
 	})
 	if eff.Request.Type == domain.EffectProviderTurnInterrupt {
 		if handle, live := w.sessions.GetByThread(eff.ThreadID); live {

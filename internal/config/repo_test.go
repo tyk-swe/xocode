@@ -613,4 +613,67 @@ blocking = true
 			t.Fatalf("expected hook cap error, got %v", err)
 		}
 	})
+
+	t.Run("Validate and Save reject invalid hooks and Clone copies hooks independently", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			hooks   []config.HookConfig
+			wantErr string
+		}{
+			{
+				name:    "invalid event",
+				hooks:   []config.HookConfig{{Name: "bad", Event: "SessionEnd", Command: "true"}},
+				wantErr: "invalid event",
+			},
+			{
+				name:    "empty command",
+				hooks:   []config.HookConfig{{Name: "empty", Event: domain.HookEventStop, Command: "  "}},
+				wantErr: "non-empty name and command",
+			},
+			{
+				name: "duplicate name",
+				hooks: []config.HookConfig{
+					{Name: "dup", Event: domain.HookEventStop, Command: "true"},
+					{Name: "dup", Event: domain.HookEventPreToolUse, Command: "true"},
+				},
+				wantErr: "duplicate hook name",
+			},
+			{
+				name:    "invalid matcher",
+				hooks:   []config.HookConfig{{Name: "glob", Event: domain.HookEventPostToolUse, Command: "true", Matcher: "[bad"}},
+				wantErr: "invalid matcher",
+			},
+			{
+				name:    "timeout exceeds maximum",
+				hooks:   []config.HookConfig{{Name: "slow", Event: domain.HookEventStop, Command: "true", TimeoutSeconds: config.MaxHookTimeoutSeconds + 1}},
+				wantErr: "timeout_seconds",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				homeDir := t.TempDir()
+				cfg := config.DefaultConfig(homeDir)
+				cfg.Hooks = tc.hooks
+				if err := config.Validate(cfg); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Validate: expected error containing %q, got %v", tc.wantErr, err)
+				}
+				if err := config.Save(cfg); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Save: expected error containing %q, got %v", tc.wantErr, err)
+				}
+				if _, err := os.Stat(config.ConfigPath(homeDir)); !os.IsNotExist(err) {
+					t.Fatalf("Save must not write invalid config.toml, stat err=%v", err)
+				}
+			})
+		}
+
+		orig := config.DefaultConfig(t.TempDir())
+		orig.Hooks = []config.HookConfig{{Name: "audit", Event: domain.HookEventPreToolUse, Command: "true"}}
+		cloned := orig.Clone()
+		cloned.Hooks[0].Name = "mutated"
+		if orig.Hooks[0].Name != "audit" {
+			t.Fatalf("Clone aliased Hooks slice: got %q", orig.Hooks[0].Name)
+		}
+	})
 }

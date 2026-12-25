@@ -179,6 +179,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		checkpoints:        cpStore,
 		disableCheckpoints: cfg.DisableCheckpoints,
 		globalHooks:        cfg.GlobalHooks,
+		repoHookCache:      make(map[domain.ProjectID]repoHookCacheEntry),
 		interruptTimeout:   interruptTimeout,
 		registry:           cfg.Registry,
 		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),

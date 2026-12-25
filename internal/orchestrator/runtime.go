@@ -26,6 +26,8 @@ type Runtime struct {
 	checkpoints        *checkpoint.Store
 	disableCheckpoints bool
 	globalHooks        func() []config.HookConfig
+	repoHookCacheMu    sync.Mutex
+	repoHookCache      map[domain.ProjectID]repoHookCacheEntry
 	interruptTimeout   time.Duration
 	registry           *provider.Registry
 	secretMu           sync.Mutex

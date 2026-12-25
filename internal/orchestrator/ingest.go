@@ -168,7 +168,7 @@ func (e *Runtime) applyProviderEvent(ctx context.Context, change *threadChange, 
 		}
 		if isToolTurnItem(item.Type) {
 			itemID := item.ID
-			if prev == nil && !isTerminalTurnItemStatus(item.Status) && e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventPreToolUse) {
+			if prev == nil && !isTerminalTurnItemStatus(item.Status) && e.hasHooksForEvent(ctx, change.proj, domain.HookEventPreToolUse) {
 				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_pre_%s", itemID)), domain.OutboxEffectRequest{
 					Type:       domain.EffectLifecycleHookRun,
 					HookEvent:  domain.HookEventPreToolUse,
@@ -176,7 +176,7 @@ func (e *Runtime) applyProviderEvent(ctx context.Context, change *threadChange, 
 					TurnItemID: &itemID,
 				})
 			}
-			if isTerminalTurnItemStatus(item.Status) && (prev == nil || !isTerminalTurnItemStatus(prev.Status)) && e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventPostToolUse) {
+			if isTerminalTurnItemStatus(item.Status) && (prev == nil || !isTerminalTurnItemStatus(prev.Status)) && e.hasHooksForEvent(ctx, change.proj, domain.HookEventPostToolUse) {
 				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_post_%s", itemID)), domain.OutboxEffectRequest{
 					Type:       domain.EffectLifecycleHookRun,
 					HookEvent:  domain.HookEventPostToolUse,
@@ -399,7 +399,7 @@ func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *thread
 	}
 	if req.Status == domain.RuntimeRequestPending && isPermissionRequestKind(req.Kind) &&
 		(prev == nil || prev.Status != domain.RuntimeRequestPending) &&
-		e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventPermissionRequest) {
+		e.hasHooksForEvent(ctx, change.proj, domain.HookEventPermissionRequest) {
 		change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_perm_%s", rid)), domain.OutboxEffectRequest{
 			Type:      domain.EffectLifecycleHookRun,
 			HookEvent: domain.HookEventPermissionRequest,
@@ -568,7 +568,7 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 
 	termStatus := cmp.Or(ev.TerminalStatus, domain.RunStatusCompleted)
 	rid := targetRun.ID
-	if termStatus == domain.RunStatusCompleted && e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventStop) {
+	if termStatus == domain.RunStatusCompleted && e.hasHooksForEvent(ctx, change.proj, domain.HookEventStop) {
 		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
 			return err
 		}

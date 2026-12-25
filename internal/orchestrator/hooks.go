@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -96,31 +99,117 @@ func isPermissionRequestKind(kind domain.RequestKind) bool {
 	return kind != domain.RequestKindUserInput && kind != domain.RequestKindSecret
 }
 
-func (e *Runtime) hasHooksForEvent(ctx context.Context, projectID domain.ProjectID, ev domain.LifecycleHookEvent) bool {
+type repoHookCacheEntry struct {
+	workspaceRoot   string
+	exists          bool
+	modTimeUnix     int64
+	size            int64
+	events          uint8
+	loadErrNoticeID domain.TurnItemID
+}
+
+func hookEventBit(ev domain.LifecycleHookEvent) uint8 {
+	switch ev {
+	case domain.HookEventPreToolUse:
+		return 1 << 0
+	case domain.HookEventPostToolUse:
+		return 1 << 1
+	case domain.HookEventPermissionRequest:
+		return 1 << 2
+	case domain.HookEventStop:
+		return 1 << 3
+	default:
+		return 0
+	}
+}
+
+func (c repoHookCacheEntry) hasEvent(ev domain.LifecycleHookEvent) bool {
+	return c.events&hookEventBit(ev) != 0
+}
+
+func hookConfigErrorNoticeID(err error) domain.TurnItemID {
+	sum := config.HashBytes([]byte(err.Error()))
+	if len(sum) > 12 {
+		sum = sum[:12]
+	}
+	return domain.TurnItemID("hook_cfg_err_" + sum)
+}
+
+func hasTurnItem(items []domain.TurnItem, id domain.TurnItemID) bool {
+	return slices.ContainsFunc(items, func(it domain.TurnItem) bool { return it.ID == id })
+}
+
+func (e *Runtime) hasHooksForEvent(ctx context.Context, proj *domain.ThreadProjection, ev domain.LifecycleHookEvent) bool {
 	if e.globalHooks != nil {
 		for _, h := range e.globalHooks() {
-			if h.Event == ev {
+			if config.NormalizeHook(h).Event == ev {
 				return true
 			}
 		}
 	}
-	if projectID == "" {
+	if proj == nil || proj.Thread.ProjectID == "" {
 		return false
 	}
-	project, found, err := e.store.Projects().Get(ctx, projectID, true)
-	if err != nil || !found || strings.TrimSpace(project.WorkspaceRoot) == "" {
-		return false
-	}
-	repoCfg, _, repoFound, err := config.LoadRepoConfig(project.WorkspaceRoot)
-	if err != nil || !repoFound {
-		return false
-	}
-	for _, h := range repoCfg.Hooks {
-		if h.Event == ev {
-			return true
+
+	projectID := proj.Thread.ProjectID
+	e.repoHookCacheMu.Lock()
+	entry, cached := e.repoHookCache[projectID]
+	e.repoHookCacheMu.Unlock()
+
+	workspaceRoot := entry.workspaceRoot
+	if !cached {
+		project, found, err := e.store.Projects().Get(ctx, projectID, true)
+		if err != nil || !found || strings.TrimSpace(project.WorkspaceRoot) == "" {
+			return false
 		}
+		workspaceRoot = project.WorkspaceRoot
 	}
-	return false
+
+	info, statErr := os.Stat(config.RepoConfigPath(workspaceRoot))
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			if !cached || entry.exists {
+				e.storeRepoHookCache(projectID, repoHookCacheEntry{workspaceRoot: workspaceRoot})
+			}
+			return false
+		}
+		return !hasTurnItem(proj.TurnItems, hookConfigErrorNoticeID(statErr))
+	}
+
+	modUnix := info.ModTime().UnixNano()
+	size := info.Size()
+	if !cached || !entry.exists || entry.modTimeUnix != modUnix || entry.size != size {
+		repoCfg, _, repoFound, loadErr := config.LoadRepoConfig(workspaceRoot)
+		updated := repoHookCacheEntry{
+			workspaceRoot: workspaceRoot,
+			exists:        true,
+			modTimeUnix:   modUnix,
+			size:          size,
+		}
+		if loadErr != nil {
+			updated.loadErrNoticeID = hookConfigErrorNoticeID(loadErr)
+		} else if repoFound {
+			for _, h := range repoCfg.Hooks {
+				updated.events |= hookEventBit(h.Event)
+			}
+		}
+		e.storeRepoHookCache(projectID, updated)
+		entry = updated
+	}
+
+	if entry.hasEvent(ev) {
+		return true
+	}
+	return entry.loadErrNoticeID != "" && !hasTurnItem(proj.TurnItems, entry.loadErrNoticeID)
+}
+
+func (e *Runtime) storeRepoHookCache(projectID domain.ProjectID, entry repoHookCacheEntry) {
+	e.repoHookCacheMu.Lock()
+	defer e.repoHookCacheMu.Unlock()
+	if e.repoHookCache == nil {
+		e.repoHookCache = make(map[domain.ProjectID]repoHookCacheEntry)
+	}
+	e.repoHookCache[projectID] = entry
 }
 
 func (e *Runtime) resolveHooksForEvent(ctx context.Context, projectID domain.ProjectID, ev domain.LifecycleHookEvent) (resolvedHookSet, error) {
@@ -171,18 +260,29 @@ func (e *Runtime) handleLifecycleHookRun(ctx context.Context, eff domain.OutboxE
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
-	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
-	if err != nil {
-		return err
+	cwd, cwdErr := e.workspacesService.resolveThreadCwd(ctx, proj)
+	if cwdErr != nil {
+		_ = e.recordHookNotice(ctx, eff.ThreadID, eff.Request.RunID,
+			domain.TurnItemID(fmt.Sprintf("hook_cwd_err_%s", eff.ID)),
+			"error",
+			fmt.Sprintf("Failed to resolve workspace directory for %s hooks: %v", eff.Request.HookEvent, cwdErr),
+		)
+		if eff.Request.HookEvent == domain.HookEventStop {
+			return e.completeStopHookRun(ctx, eff, proj.Thread.ID)
+		}
+		return nil
 	}
 	driver := e.resolveThreadDriver(proj)
 	hookSet, err := e.resolveHooksForEvent(ctx, proj.Thread.ProjectID, eff.Request.HookEvent)
 	if err != nil {
-		_ = e.recordHookNotice(ctx, eff.ThreadID, eff.Request.RunID,
-			domain.TurnItemID(fmt.Sprintf("hook_cfg_err_%s", eff.ID)),
-			"error",
-			fmt.Sprintf("Failed to load repository hooks from %s: %v", config.RepoConfigFileName, err),
-		)
+		noticeID := hookConfigErrorNoticeID(err)
+		if !hasTurnItem(proj.TurnItems, noticeID) {
+			_ = e.recordHookNotice(ctx, eff.ThreadID, eff.Request.RunID,
+				noticeID,
+				"error",
+				fmt.Sprintf("Failed to load repository hooks from %s: %v", config.RepoConfigFileName, err),
+			)
+		}
 	}
 	if hookSet.untrustedRepo {
 		noticeHash := hookSet.repoHash
@@ -190,12 +290,12 @@ func (e *Runtime) handleLifecycleHookRun(ctx context.Context, eff domain.OutboxE
 			noticeHash = noticeHash[:12]
 		}
 		noticeID := domain.TurnItemID(fmt.Sprintf("hook_untrusted_%s", noticeHash))
-		if !slices.ContainsFunc(proj.TurnItems, func(it domain.TurnItem) bool { return it.ID == noticeID }) {
+		if !hasTurnItem(proj.TurnItems, noticeID) {
 			msg := fmt.Sprintf(
 				"Repository hooks in %s are untrusted for project %q and were skipped. Review %s and run `xocode project trust %s` to approve.",
 				config.RepoConfigFileName, hookSet.project.Title, config.RepoConfigPath(hookSet.project.WorkspaceRoot), hookSet.project.ID,
 			)
-			if err := e.recordHookNotice(ctx, eff.ThreadID, eff.Request.RunID, noticeID, "warning", msg); err != nil {
+			if err := e.recordHookNotice(ctx, eff.ThreadID, eff.Request.RunID, noticeID, "warning", msg); err != nil && eff.Request.HookEvent != domain.HookEventStop {
 				return err
 			}
 		}
@@ -256,7 +356,27 @@ func (e *Runtime) runPermissionRequestHooks(
 		return nil
 	}
 
-	return e.applyPermissionHookResults(ctx, eff, *req, results)
+	return e.applyPermissionHookResults(ctx, eff, *req, results, true)
+}
+
+func (e *Runtime) hasMatchingPermissionHooks(
+	ctx context.Context,
+	proj domain.ThreadProjection,
+	req *domain.RuntimeRequest,
+	linkedTool *domain.TurnItem,
+) bool {
+	permSet, err := e.resolveHooksForEvent(ctx, proj.Thread.ProjectID, domain.HookEventPermissionRequest)
+	if err != nil || len(permSet.hooks) == 0 {
+		return false
+	}
+	reqItem := findByID(proj.TurnItems, domain.TurnItemID("reqitem_"+string(req.ID)), func(it domain.TurnItem) domain.TurnItemID { return it.ID })
+	candidates := permissionMatcherCandidates(req, linkedTool, reqItem)
+	for _, h := range permSet.hooks {
+		if hookMatches(h.Matcher, candidates) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Runtime) runPreToolUseHooks(
@@ -291,7 +411,8 @@ func (e *Runtime) runPreToolUseHooks(
 		}
 	}
 	if linkedReq != nil {
-		return e.applyPermissionHookResults(ctx, eff, *linkedReq, results)
+		allowAutoApprove := !e.hasMatchingPermissionHooks(ctx, proj, linkedReq, item)
+		return e.applyPermissionHookResults(ctx, eff, *linkedReq, results, allowAutoApprove)
 	}
 
 	for idx, res := range results {
@@ -368,17 +489,26 @@ func (e *Runtime) runStopHooks(
 
 	if blockedHook != "" {
 		msg := fmt.Sprintf("Stop hook %q blocked turn completion: %s", blockedHook, blockReason)
-		if err := e.recordHookNotice(ctx, proj.Thread.ID, eff.Request.RunID,
+		_ = e.recordHookNotice(ctx, proj.Thread.ID, eff.Request.RunID,
 			domain.TurnItemID(fmt.Sprintf("hook_stop_block_%s", eff.ID)),
 			"error", msg,
-		); err != nil {
-			return err
-		}
+		)
 		if runID != "" {
 			cmdID := domain.CommandID(fmt.Sprintf("cmd_hook_stop_fail_%s", eff.ID))
 			_, err := e.amendThread(ctx, proj.Thread.ID, cmdID, domain.CmdLifecycleHookRecord, func(change *threadChange) error {
 				if change.proj.Thread.DeletedAt != nil {
 					return nil
+				}
+				run := findRun(change.proj, runID)
+				if run == nil || domain.IsRunTerminal(run.Status) {
+					return nil
+				}
+				if eff.Request.HookContinueCheckpoint {
+					rid := runID
+					change.addEffect(domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)), domain.OutboxEffectRequest{
+						Type:  domain.EffectCheckpointCapture,
+						RunID: &rid,
+					})
 				}
 				retryable := false
 				return e.policy.concludeRun(change, runID, runOutcome{
@@ -396,11 +526,16 @@ func (e *Runtime) runStopHooks(
 		return nil
 	}
 
-	if runID == "" {
+	return e.completeStopHookRun(ctx, eff, proj.Thread.ID)
+}
+
+func (e *Runtime) completeStopHookRun(ctx context.Context, eff domain.OutboxEffect, threadID domain.ThreadID) error {
+	if eff.Request.RunID == nil || *eff.Request.RunID == "" {
 		return nil
 	}
+	runID := *eff.Request.RunID
 	cmdID := domain.CommandID(fmt.Sprintf("cmd_hook_stop_pass_%s", eff.ID))
-	_, err := e.amendThread(ctx, proj.Thread.ID, cmdID, domain.CmdLifecycleHookRecord, func(change *threadChange) error {
+	_, err := e.amendThread(ctx, threadID, cmdID, domain.CmdLifecycleHookRecord, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return nil
 		}
@@ -458,6 +593,7 @@ func (e *Runtime) applyPermissionHookResults(
 	eff domain.OutboxEffect,
 	req domain.RuntimeRequest,
 	results []hookExecutionResult,
+	allowAutoApprove bool,
 ) error {
 	var (
 		allowHook  string
@@ -500,7 +636,7 @@ func (e *Runtime) applyPermissionHookResults(
 		return err
 	}
 
-	if allowHook != "" {
+	if allowHook != "" && allowAutoApprove {
 		notice := fmt.Sprintf("Permission request approved by hook %q", allowHook)
 		if err := e.recordHookNotice(ctx, req.ThreadID, req.RunID,
 			domain.TurnItemID(fmt.Sprintf("hook_perm_allow_%s", eff.ID)),
@@ -592,7 +728,11 @@ func runLifecycleHook(ctx context.Context, cwd string, hook config.ResolvedHook,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(runCtx, "sh", "-c", hook.Command)
+	shell, flag := "sh", "-c"
+	if runtime.GOOS == "windows" {
+		shell, flag = "cmd", "/C"
+	}
+	cmd := exec.CommandContext(runCtx, shell, flag, hook.Command)
 	cmd.Dir = cwd
 	cmd.Stdin = bytes.NewReader(payloadBytes)
 	stdoutBuf := &proc.CappedBuffer{Limit: hookOutputLimit}
@@ -601,8 +741,8 @@ func runLifecycleHook(ctx context.Context, cwd string, hook config.ResolvedHook,
 	cmd.Stderr = stderrBuf
 
 	runErr := proc.RunTiedToOwner(cmd)
-	stdout := stdoutBuf.String()
-	stderr := stderrBuf.String()
+	stdout := capOutput(stdoutBuf.String(), hookOutputLimit)
+	stderr := capOutput(stderrBuf.String(), hookOutputLimit)
 	combined := capOutput(combineStreams(stdout, stderr), hookOutputLimit)
 
 	status, exitCode, output := hookProcessResult(combined, runErr, runCtx.Err(), timeout)
@@ -632,10 +772,24 @@ func combineStreams(stdout, stderr string) string {
 }
 
 func capOutput(s string, limit int) string {
-	if len(s) <= limit {
-		return s
+	if limit <= 0 {
+		return ""
 	}
-	return s[:limit]
+	trimmed := s
+	if len(trimmed) > limit {
+		trimmed = trimmed[:limit]
+	}
+	if len(trimmed) == 0 {
+		return trimmed
+	}
+	i := len(trimmed) - 1
+	for i > 0 && !utf8.RuneStart(trimmed[i]) && len(trimmed)-i < utf8.UTFMax {
+		i--
+	}
+	if utf8.RuneStart(trimmed[i]) && !utf8.FullRuneInString(trimmed[i:]) {
+		return trimmed[:i]
+	}
+	return trimmed
 }
 
 func hookProcessResult(output string, runErr, deadline error, timeout time.Duration) (domain.TurnItemStatus, *int, string) {

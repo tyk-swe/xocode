@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -20,6 +21,10 @@ import (
 )
 
 func openHookTestEngine(t *testing.T, globalHooks []config.HookConfig) (*orchestrator.Engine, *mock.Adapter) {
+	return openHookTestEngineWithCheckpoints(t, globalHooks, false)
+}
+
+func openHookTestEngineWithCheckpoints(t *testing.T, globalHooks []config.HookConfig, enableCheckpoints bool) (*orchestrator.Engine, *mock.Adapter) {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
@@ -38,7 +43,7 @@ func openHookTestEngine(t *testing.T, globalHooks []config.HookConfig) (*orchest
 		Registry:           reg,
 		WorkerCount:        2,
 		WorkerPollInterval: 10 * time.Millisecond,
-		DisableCheckpoints: true,
+		DisableCheckpoints: !enableCheckpoints,
 		GlobalHooks:        func() []config.HookConfig { return globalHooks },
 	})
 	if err != nil {
@@ -624,4 +629,496 @@ func TestLifecycleHooksPreToolUseAuditModeAndStopHookBlockingAndTimeout(t *testi
 			t.Fatalf("expected Stop hook timeout output in timeline, items=%+v", p.TurnItems)
 		}
 	})
+}
+
+func TestLifecycleHooksRepoConfigErrorNoticeAndStopRecovery(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell hook test requires unix sh")
+	}
+	t.Parallel()
+
+	t.Run("invalid xocode.toml surfaces deduplicated error notice without global hooks and concludes run", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		repoDir := initTestGitRepo(t)
+		badTOML := "[[hooks]]\nname = \"bad\"\nevent = \"NotARealEvent\"\ncommand = \"true\"\n"
+		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(badTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		eng, adapter := openHookTestEngine(t, nil)
+		adapter.EnqueueScript(mock.TurnScript{
+			ToolCalls: []mock.ToolCallScript{
+				{Type: domain.TurnItemCommandExecution, ToolName: "Bash", Command: "echo one", ExitCode: 0},
+				{Type: domain.TurnItemCommandExecution, ToolName: "Bash", Command: "echo two", ExitCode: 0},
+			},
+			TextDeltas: []string{"finished"},
+		})
+
+		proj, err := eng.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+			Title:         "Bad Repo Config",
+			WorkspaceRoot: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("AddProject: %v", err)
+		}
+		thread, err := eng.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:       proj.ID,
+			Title:           "Bad Repo Config Thread",
+			ModelSelection:  domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+			RuntimeMode:     domain.RuntimeModeFullAccess,
+			InteractionMode: domain.InteractionModeDefault,
+			InitialMessage:  &domain.InitialMessageInput{Text: "run tools"},
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+
+		waitForHookCondition(t, ctx, "run completed and config error notice recorded", func() bool {
+			p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+			if err != nil || !ok || len(p.Runs) == 0 || p.Runs[0].Status != domain.RunStatusCompleted {
+				return false
+			}
+			for _, it := range p.TurnItems {
+				if it.Type == domain.TurnItemSystemNotice && it.NoticeLevel == "error" && strings.Contains(it.Text, config.RepoConfigFileName) {
+					return true
+				}
+			}
+			return false
+		})
+
+		p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+		}
+		configErrNotices := 0
+		for _, it := range p.TurnItems {
+			if it.Type == domain.TurnItemSystemNotice && strings.Contains(it.Text, "Failed to load repository hooks") {
+				configErrNotices++
+			}
+		}
+		if configErrNotices != 1 {
+			t.Fatalf("expected exactly 1 deduplicated config error notice, got %d", configErrNotices)
+		}
+	})
+
+	t.Run("terminal Stop hook effect failure concludes RunStatusWaiting cleanly", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		repoDir := initTestGitRepo(t)
+		gateDir := t.TempDir()
+		startedFile := filepath.Join(gateDir, "started")
+		releaseFile := filepath.Join(gateDir, "release")
+		t.Cleanup(func() { _ = os.WriteFile(releaseFile, []byte("go"), 0o644) })
+
+		eng, adapter := openHookTestEngine(t, []config.HookConfig{
+			{
+				Name:    "stop-gate",
+				Event:   domain.HookEventStop,
+				Command: fmt.Sprintf(`touch '%s'; while [ ! -f '%s' ]; do sleep 0.02; done`, startedFile, releaseFile),
+			},
+		})
+		proj, err := eng.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+			Title:         "Stop Effect Failure",
+			WorkspaceRoot: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("AddProject: %v", err)
+		}
+		thread, err := eng.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:       proj.ID,
+			Title:           "Stop Waiting Recovery Thread",
+			ModelSelection:  domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+			RuntimeMode:     domain.RuntimeModeFullAccess,
+			InteractionMode: domain.InteractionModeDefault,
+			InitialMessage:  &domain.InitialMessageInput{Text: "trigger stop"},
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+
+		var runID domain.RunID
+		waitForHookCondition(t, ctx, "run waiting on stop hook", func() bool {
+			if _, statErr := os.Stat(startedFile); statErr != nil {
+				return false
+			}
+			p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+			if err != nil || !ok || len(p.Runs) == 0 || p.Runs[0].Status != domain.RunStatusWaiting {
+				return false
+			}
+			runID = p.Runs[0].ID
+			return true
+		})
+
+		if err := eng.Runs.RecordEffectOutcome(ctx, orchestrator.EffectOutcome{
+			EffectID:  domain.NewEffectID(),
+			ThreadID:  thread.Thread.ID,
+			Type:      domain.EffectLifecycleHookRun,
+			HookEvent: domain.HookEventStop,
+			Succeeded: false,
+			RunID:     &runID,
+			Error:     "workspace directory unavailable",
+		}); err != nil {
+			t.Fatalf("RecordEffectOutcome: %v", err)
+		}
+
+		p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+		}
+		if p.Runs[0].Status != domain.RunStatusCompleted {
+			t.Fatalf("expected waiting run to conclude as completed on Stop hook effect failure, got %s", p.Runs[0].Status)
+		}
+		sawErrNotice := false
+		for _, it := range p.TurnItems {
+			if it.Type == domain.TurnItemSystemNotice && it.NoticeLevel == "error" && strings.Contains(it.Text, "workspace directory unavailable") {
+				sawErrNotice = true
+			}
+		}
+		if !sawErrNotice {
+			t.Fatalf("expected error notice for Stop hook effect failure, items=%+v", p.TurnItems)
+		}
+	})
+}
+
+func TestLifecycleHooksBlockedStopStillCapturesCheckpoint(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell hook test requires unix sh")
+	}
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	eng, adapter := openHookTestEngineWithCheckpoints(t, []config.HookConfig{
+		{
+			Name:    "mutate-file-during-turn",
+			Event:   domain.HookEventPostToolUse,
+			Matcher: "file_change",
+			Command: `printf "turn edit\n" > turn-change.txt`,
+		},
+		{
+			Name:     "stop-blocker",
+			Event:    domain.HookEventStop,
+			Command:  `echo "verification failed"; exit 1`,
+			Blocking: true,
+		},
+	}, true)
+
+	adapter.EnqueueScript(mock.TurnScript{
+		ToolCalls: []mock.ToolCallScript{
+			{
+				Type:     domain.TurnItemFileChange,
+				ToolName: "Edit",
+				FileName: "turn-change.txt",
+				ExitCode: 0,
+			},
+		},
+		TextDeltas: []string{"wrote file"},
+	})
+
+	proj, err := eng.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:         "Blocked Stop Checkpoint",
+		WorkspaceRoot: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	thread, err := eng.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:       proj.ID,
+		Title:           "Blocked Stop Checkpoint Thread",
+		ModelSelection:  domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		InitialMessage:  &domain.InitialMessageInput{Text: "edit file"},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	var cpID domain.CheckpointID
+	waitForHookCondition(t, ctx, "failed run has captured checkpoint", func() bool {
+		p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+		if err != nil || !ok || len(p.Runs) == 0 {
+			return false
+		}
+		if p.Runs[0].Status != domain.RunStatusFailed || p.Runs[0].CheckpointID == nil {
+			return false
+		}
+		for _, cp := range p.Checkpoints {
+			if cp.ID == *p.Runs[0].CheckpointID && cp.Status == domain.CheckpointStatusReady && cp.OrdinalWithinScope > 0 {
+				cpID = cp.ID
+				return true
+			}
+		}
+		return false
+	})
+
+	diff, err := eng.Checkpoints.DiffCheckpoint(ctx, thread.Thread.ID, cpID, false)
+	if err != nil {
+		t.Fatalf("DiffCheckpoint: %v", err)
+	}
+	if !strings.Contains(diff.Patch, "turn-change.txt") {
+		t.Fatalf("expected checkpoint diff to include turn-change.txt, got patch=%q", diff.Patch)
+	}
+}
+
+func TestLifecycleHooksPreToolUseAndPermissionRequestOrdering(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell hook test requires unix sh")
+	}
+	t.Parallel()
+
+	runCase := func(
+		t *testing.T,
+		preCmd string,
+		permCmd string,
+		wantDecision domain.ApprovalDecision,
+		wantFeedback string,
+		wantPermExecuted bool,
+	) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		repoDir := initTestGitRepo(t)
+		gateDir := t.TempDir()
+		gateStarted := filepath.Join(gateDir, "gate-started")
+		gateRelease := filepath.Join(gateDir, "gate-release")
+		permRan := filepath.Join(gateDir, "perm-ran")
+		t.Cleanup(func() { _ = os.WriteFile(gateRelease, []byte("go"), 0o644) })
+
+		eng, adapter := openHookTestEngine(t, []config.HookConfig{
+			{
+				Name:    "lane-gate",
+				Event:   domain.HookEventPreToolUse,
+				Matcher: "GateTool",
+				Command: fmt.Sprintf(`touch '%s'; while [ ! -f '%s' ]; do sleep 0.02; done`, gateStarted, gateRelease),
+			},
+			{
+				Name:    "pre-check",
+				Event:   domain.HookEventPreToolUse,
+				Matcher: "Bash",
+				Command: preCmd,
+			},
+			{
+				Name:    "perm-check",
+				Event:   domain.HookEventPermissionRequest,
+				Matcher: "Bash",
+				Command: fmt.Sprintf(`touch '%s'; %s`, permRan, permCmd),
+			},
+		})
+
+		proj, err := eng.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+			Title:         "Pre+Perm Ordering",
+			WorkspaceRoot: repoDir,
+		})
+		if err != nil {
+			t.Fatalf("AddProject: %v", err)
+		}
+		thread, err := eng.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:       proj.ID,
+			Title:           "Ordering Thread",
+			ModelSelection:  domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+		})
+		if err != nil {
+			t.Fatalf("CreateThread: %v", err)
+		}
+
+		gateItemID := domain.NewTurnItemID()
+		if err := eng.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:     provider.EventTurnItemUpdated,
+			ThreadID: thread.Thread.ID,
+			TurnItem: &domain.TurnItem{
+				ID:       gateItemID,
+				Type:     domain.TurnItemDynamicTool,
+				ThreadID: thread.Thread.ID,
+				ToolName: "GateTool",
+				Status:   domain.TurnItemStatusRunning,
+			},
+		}); err != nil {
+			t.Fatalf("ingest gate tool: %v", err)
+		}
+		waitForHookCondition(t, ctx, "lane gate running", func() bool {
+			_, err := os.Stat(gateStarted)
+			return err == nil
+		})
+
+		toolItemID := domain.NewTurnItemID()
+		reqID := domain.NewRuntimeRequestID()
+		nodeID := domain.NewNodeID()
+		if err := eng.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:     provider.EventTurnItemUpdated,
+			ThreadID: thread.Thread.ID,
+			TurnItem: &domain.TurnItem{
+				ID:       toolItemID,
+				Type:     domain.TurnItemCommandExecution,
+				ThreadID: thread.Thread.ID,
+				ToolName: "Bash",
+				Command:  "rm -rf /tmp/demo",
+				Status:   domain.TurnItemStatusRunning,
+			},
+		}); err != nil {
+			t.Fatalf("ingest bash tool: %v", err)
+		}
+		if err := eng.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:     provider.EventRuntimeRequestUpdate,
+			ThreadID: thread.Thread.ID,
+			RuntimeRequest: &domain.RuntimeRequest{
+				ID:         reqID,
+				ThreadID:   thread.Thread.ID,
+				NodeID:     nodeID,
+				ToolItemID: &toolItemID,
+				Kind:       domain.RequestKindCommand,
+				Status:     domain.RuntimeRequestPending,
+				Prompt:     "Run rm -rf /tmp/demo",
+				CreatedAt:  time.Now().UTC(),
+			},
+		}); err != nil {
+			t.Fatalf("ingest runtime request: %v", err)
+		}
+
+		if err := os.WriteFile(gateRelease, []byte("go"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var resolved domain.RuntimeRequest
+		waitForHookCondition(t, ctx, "linked runtime request resolved", func() bool {
+			p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+			if err != nil || !ok {
+				return false
+			}
+			for _, r := range p.RuntimeRequests {
+				if r.ID == reqID && r.Status == domain.RuntimeRequestResolved {
+					resolved = r
+					return true
+				}
+			}
+			return false
+		})
+
+		if resolved.Decision == nil || *resolved.Decision != wantDecision {
+			t.Fatalf("expected decision %q, got %+v", wantDecision, resolved.Decision)
+		}
+		if wantFeedback != "" && resolved.Feedback != wantFeedback {
+			t.Fatalf("expected feedback %q, got %q", wantFeedback, resolved.Feedback)
+		}
+		_, permErr := os.Stat(permRan)
+		if wantPermExecuted && permErr != nil {
+			t.Fatalf("expected PermissionRequest hook to execute, stat err=%v", permErr)
+		}
+		if !wantPermExecuted && !os.IsNotExist(permErr) {
+			t.Fatalf("expected PermissionRequest hook to be skipped after PreToolUse denial, stat err=%v", permErr)
+		}
+	}
+
+	t.Run("PreToolUse exit 0 without decision lets PermissionRequest run and decide", func(t *testing.T) {
+		t.Parallel()
+		runCase(
+			t,
+			`true`,
+			`printf '{"decision":"deny","reason":"blocked by permission hook"}'`,
+			domain.ApprovalDecline,
+			"blocked by permission hook",
+			true,
+		)
+	})
+
+	t.Run("PreToolUse explicit allow does not bypass matching PermissionRequest hook", func(t *testing.T) {
+		t.Parallel()
+		runCase(
+			t,
+			`printf '{"decision":"allow"}'`,
+			`printf '{"decision":"deny","reason":"permission hook overrides pre allow"}'`,
+			domain.ApprovalDecline,
+			"permission hook overrides pre allow",
+			true,
+		)
+	})
+
+	t.Run("PreToolUse deny resolves linked request and skips PermissionRequest hook", func(t *testing.T) {
+		t.Parallel()
+		runCase(
+			t,
+			`printf '{"decision":"deny","reason":"blocked by pre hook"}'`,
+			`printf '{"decision":"allow"}'`,
+			domain.ApprovalDecline,
+			"blocked by pre hook",
+			false,
+		)
+	})
+}
+
+func TestLifecycleHooksCappedOutputPreservesValidUTF8(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell hook test requires unix sh")
+	}
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoDir := initTestGitRepo(t)
+	utf8File := filepath.Join(t.TempDir(), "multibyte.txt")
+	if err := os.WriteFile(utf8File, []byte(strings.Repeat("한", 25000)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, adapter := openHookTestEngine(t, []config.HookConfig{
+		{
+			Name:    "utf8-output",
+			Event:   domain.HookEventStop,
+			Command: fmt.Sprintf(`cat '%s'`, utf8File),
+		},
+	})
+	proj, err := eng.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:         "UTF8 Output",
+		WorkspaceRoot: repoDir,
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	thread, err := eng.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:       proj.ID,
+		Title:           "UTF8 Hook Output Thread",
+		ModelSelection:  domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "mock-1"},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		InitialMessage:  &domain.InitialMessageInput{Text: "emit utf8"},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+
+	var hookItem *domain.TurnItem
+	waitForHookCondition(t, ctx, "utf8 hook recorded", func() bool {
+		p, ok, err := eng.Threads.GetThreadProjection(ctx, thread.Thread.ID)
+		if err != nil || !ok || len(p.Runs) == 0 || p.Runs[0].Status != domain.RunStatusCompleted {
+			return false
+		}
+		for i := range p.TurnItems {
+			if p.TurnItems[i].Type == domain.TurnItemCommandExecution && strings.Contains(p.TurnItems[i].Title, "utf8-output") {
+				hookItem = &p.TurnItems[i]
+				return true
+			}
+		}
+		return false
+	})
+
+	if hookItem == nil {
+		t.Fatal("expected hook execution item")
+	}
+	if len(hookItem.Output) > 64*1024 || len(hookItem.Output) < 64*1024-4 {
+		t.Fatalf("expected output near 64 KiB cap, got %d bytes", len(hookItem.Output))
+	}
+	if !utf8.ValidString(hookItem.Output) {
+		t.Fatalf("capped hook output split a UTF-8 rune at boundary (len=%d)", len(hookItem.Output))
+	}
 }

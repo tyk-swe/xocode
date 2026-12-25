@@ -981,6 +981,9 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("invalid mcp_servers.%s: %w", rawName, err)
 		}
 	}
+	if err := ValidateHooks(ConfigFileName, cfg.Hooks); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1283,5 +1286,6 @@ func (c Config) Clone() Config {
 		}
 	}
 	out.DisabledSkills = slices.Clone(c.DisabledSkills)
+	out.Hooks = slices.Clone(c.Hooks)
 	return out
 }
