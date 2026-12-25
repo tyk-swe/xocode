@@ -99,7 +99,7 @@ func (m Model) openRules() (Model, tea.Cmd) {
 		Driver:             driver,
 	})
 
-	return m.openText("Rules", dialog.Large, func(m Model, width int) []string {
+	return m.openTextWithDomains("Rules", dialog.Large, domainProviders|domainThreadProj|domainTheme, func(m Model, width int) []string {
 		return renderRulesBody(m, width, resolved, err)
 	}), nil
 }

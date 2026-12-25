@@ -27,35 +27,42 @@ type intent func(Model) (Model, tea.Cmd)
 const helpKeyColumn = 24
 
 type commandFingerprint struct {
-	synced               bool
-	hasActiveThread      bool
-	hasActiveProj        bool
-	isFork               bool
-	hasCheckpoints       bool
-	hasQueuedRuns        bool
-	hasQueuedMessages    bool
-	hasHeldQueuedRun     bool
-	canRetry             bool
-	activeRunInProgress  bool
-	editingQueuedRun     bool
-	scratchWorkspace     bool
-	draftMode            bool
-	draftScratch         bool
-	hasDiff              bool
-	hasSubagents         bool
-	hasActiveProject     bool
-	canUndo              bool
-	hasPrompt            bool
-	hasAvailableProvider bool
-	canCompactContext    bool
-	providerCommandsVer  uint64
+	synced                 bool
+	hasActiveThread        bool
+	hasActiveProj          bool
+	isFork                 bool
+	hasCheckpoints         bool
+	hasQueuedRuns          bool
+	hasQueuedMessages      bool
+	hasHeldQueuedRun       bool
+	canRetry               bool
+	activeRunInProgress    bool
+	editingQueuedRun       bool
+	scratchWorkspace       bool
+	draftMode              bool
+	draftScratch           bool
+	hasDiff                bool
+	sidebarVisible         bool
+	hasSubagents           bool
+	hasActiveProject       bool
+	canUndo                bool
+	hasPrompt              bool
+	hasAvailableProvider   bool
+	hasProviderNeedingAuth bool
+	canCompactContext      bool
+	providerCommandsVer    uint64
+	registry               *keymap.Registry
 }
 
 func (m Model) queuedPromptFlags() (hasRuns, hasMessages, hasHeld bool) {
 	if m.activeProj == nil {
 		return false, false, false
 	}
-	for _, run := range m.activeProj.QueuedPrompts() {
+	for i := range m.activeProj.Runs {
+		run := &m.activeProj.Runs[i]
+		if run.Status != domain.RunStatusQueued || run.IsContinuation() {
+			continue
+		}
 		hasRuns = true
 		if !run.IsAutomatic() {
 			hasMessages = true
@@ -85,28 +92,31 @@ func (m Model) commandFingerprint() commandFingerprint {
 	hasQueuedRuns, hasQueuedMessages, hasHeldQueuedRun := m.queuedPromptFlags()
 	caps, hasCaps := m.activeCapabilitiesValue()
 	return commandFingerprint{
-		synced:               true,
-		hasActiveThread:      m.activeThreadID != "",
-		hasActiveProj:        m.activeProj != nil,
-		isFork:               m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil && *m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork,
-		hasCheckpoints:       m.activeProj != nil && len(m.activeProj.Checkpoints) > 0,
-		hasQueuedRuns:        hasQueuedRuns,
-		hasQueuedMessages:    hasQueuedMessages,
-		hasHeldQueuedRun:     hasHeldQueuedRun,
-		canRetry:             m.canRetryRun(),
-		activeRunInProgress:  m.activeRunInProgress(),
-		editingQueuedRun:     m.editingQueuedRunID != "",
-		scratchWorkspace:     m.scratchWorkspace(),
-		draftMode:            m.draftMode,
-		draftScratch:         m.draft.Scratch,
-		hasDiff:              m.diff != nil,
-		hasSubagents:         m.hasVisibleSubagents(),
-		hasActiveProject:     m.activeProjectID() != "",
-		canUndo:              m.canUndo() && m.composer.Empty(),
-		hasPrompt:            m.prompt != nil,
-		hasAvailableProvider: m.hasAvailableProvider(),
-		canCompactContext:    hasCaps && caps.Context.CanCompactContext,
-		providerCommandsVer:  m.providerCommands.version,
+		synced:                 true,
+		hasActiveThread:        m.activeThreadID != "",
+		hasActiveProj:          m.activeProj != nil,
+		isFork:                 m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil && *m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork,
+		hasCheckpoints:         m.activeProj != nil && len(m.activeProj.Checkpoints) > 0,
+		hasQueuedRuns:          hasQueuedRuns,
+		hasQueuedMessages:      hasQueuedMessages,
+		hasHeldQueuedRun:       hasHeldQueuedRun,
+		canRetry:               m.canRetryRun(),
+		activeRunInProgress:    m.activeRunInProgress(),
+		editingQueuedRun:       m.editingQueuedRunID != "",
+		scratchWorkspace:       m.scratchWorkspace(),
+		draftMode:              m.draftMode,
+		draftScratch:           m.draft.Scratch,
+		hasDiff:                m.diff != nil,
+		sidebarVisible:         m.sidebarVisible(),
+		hasSubagents:           m.hasVisibleSubagents(),
+		hasActiveProject:       m.activeProjectID() != "",
+		canUndo:                m.canUndo() && m.composer.Empty(),
+		hasPrompt:              m.prompt != nil,
+		hasAvailableProvider:   m.hasAvailableProvider(),
+		hasProviderNeedingAuth: m.hasProviderNeedingAuth(),
+		canCompactContext:      hasCaps && caps.Context.CanCompactContext,
+		providerCommandsVer:    m.providerCommands.version,
+		registry:               m.registry(),
 	}
 }
 
@@ -766,7 +776,7 @@ func (m Model) handleGoalCommand(raw string) (Model, tea.Cmd) {
 		if goal == nil {
 			return m, m.setToast(toastInfo, "No goal set for this thread. Use /goal <criteria> to start one")
 		}
-		return m.openText("Thread Goal", dialog.Medium, Model.goalBody), nil
+		return m.openTextWithDomains("Thread Goal", dialog.Medium, domainThreadProj|domainThreads|domainTheme, Model.goalBody), nil
 	}
 	switch strings.ToLower(trimmed) {
 	case "pause":

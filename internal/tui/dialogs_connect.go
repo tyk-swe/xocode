@@ -25,7 +25,7 @@ func (m Model) openConnect() (Model, tea.Cmd) {
 	m.bumpDomain(domainConnect)
 	m, cmd := m.openList("Connect provider", dialog.Large, listSource{
 		connect: true,
-		domains: domainConnect | domainProviders,
+		domains: domainConnect | domainProviders | domainTheme,
 		items:   Model.connectItems,
 		note:    Model.connectNote,
 	},

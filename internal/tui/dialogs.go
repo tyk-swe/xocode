@@ -46,7 +46,7 @@ func toggleAction(key, label string, active bool, act func(Model) (Model, tea.Cm
 	return action
 }
 
-type dialogDomain uint16
+type dialogDomain uint32
 
 const (
 	domainNone   dialogDomain = 0
@@ -65,6 +65,10 @@ const (
 	domainStatus
 	domainErrors
 	domainExec
+	domainMCP
+	domainPermissions
+	domainLogin
+	domainHistory
 )
 
 type dialogVersions struct {
@@ -82,6 +86,10 @@ type dialogVersions struct {
 	status         uint64
 	errors         uint64
 	exec           uint64
+	mcp            uint64
+	permissions    uint64
+	login          uint64
+	history        uint64
 }
 
 func (m *Model) bumpDomain(domains dialogDomain) {
@@ -126,6 +134,18 @@ func (m *Model) bumpDomain(domains dialogDomain) {
 	}
 	if domains&domainExec != 0 {
 		m.dialogVer.exec++
+	}
+	if domains&domainMCP != 0 {
+		m.dialogVer.mcp++
+	}
+	if domains&domainPermissions != 0 {
+		m.dialogVer.permissions++
+	}
+	if domains&domainLogin != 0 {
+		m.dialogVer.login++
+	}
+	if domains&domainHistory != 0 {
+		m.dialogVer.history++
 	}
 }
 
@@ -172,6 +192,18 @@ func (m Model) domainSnapshot(domains dialogDomain) dialogVersions {
 	}
 	if domains&domainExec != 0 {
 		snap.exec = m.dialogVer.exec
+	}
+	if domains&domainMCP != 0 {
+		snap.mcp = m.dialogVer.mcp
+	}
+	if domains&domainPermissions != 0 {
+		snap.permissions = m.dialogVer.permissions
+	}
+	if domains&domainLogin != 0 {
+		snap.login = m.dialogVer.login
+	}
+	if domains&domainHistory != 0 {
+		snap.history = m.dialogVer.history
 	}
 	return snap
 }

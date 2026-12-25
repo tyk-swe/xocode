@@ -277,6 +277,7 @@ func (m Model) workingThreadsToggleItem(count int) dialog.Item[intent] {
 		KeepOpen:   true,
 		Intent: func(m Model) (Model, tea.Cmd) {
 			m.expandWorkingThreads = !m.expandWorkingThreads
+			m.bumpDomain(domainThreads)
 			return m, nil
 		},
 	}

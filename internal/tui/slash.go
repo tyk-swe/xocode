@@ -82,16 +82,13 @@ func activeProviderThread(p *domain.ThreadProjection) (domain.ProviderThread, bo
 }
 
 func (c providerCommandCache) matches(p *domain.ThreadProjection, pt domain.ProviderThread, hasActive bool) bool {
-	if !hasActive {
-		return !c.hasActive && c.proj == p
-	}
-	if !c.hasActive || c.providerThreadID != pt.ID || c.providerInstanceID != pt.ProviderInstanceID {
+	if c.proj != p || c.hasActive != hasActive {
 		return false
 	}
-	if !pt.UpdatedAt.IsZero() && c.updatedAt.Equal(pt.UpdatedAt) {
+	if !hasActive {
 		return true
 	}
-	return c.proj == p
+	return c.providerThreadID == pt.ID && c.providerInstanceID == pt.ProviderInstanceID && c.updatedAt.Equal(pt.UpdatedAt)
 }
 
 func providerCommandsEqual(a, b []keymap.Command) bool {

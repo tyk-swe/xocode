@@ -292,6 +292,12 @@ func (m Model) hasVisibleSubagents() bool {
 	if m.activeProj == nil || len(m.activeProj.Subagents) == 0 {
 		return false
 	}
+	if !slices.ContainsFunc(m.activeProj.Runs, func(r domain.Run) bool { return r.Hidden() }) {
+		return true
+	}
+	if slices.ContainsFunc(m.activeProj.Subagents, func(agent domain.Subagent) bool { return agent.RunID == nil }) {
+		return true
+	}
 	hidden := domain.HiddenRuns(m.activeProj.Runs)
 	return slices.ContainsFunc(m.activeProj.Subagents, func(agent domain.Subagent) bool { return !hidden(agent.RunID) })
 }

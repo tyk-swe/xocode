@@ -534,6 +534,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, formatErrorWithContext("Permission rules", msg.err))
 		}
 		m.permissionRules = msg.rules
+		m.bumpDomain(domainPermissions)
 		m = m.refreshDialogs()
 		if msg.notice != "" {
 			return m, m.setToast(toastInfo, msg.notice)
@@ -1647,16 +1648,15 @@ func (m Model) currentSelectionSnapshot() (domain.ProviderInstanceID, domain.Mod
 }
 
 func (m Model) activeRunID() domain.RunID {
-	if m.activeProj != nil {
-		for i := len(m.activeProj.Runs) - 1; i >= 0; i-- {
-			if domain.IsRunActive(m.activeProj.Runs[i].Status) {
-				return m.activeProj.Runs[i].ID
-			}
+	if m.activeProj == nil || m.activeRevision < m.threadLoadRev {
+		if i := slices.IndexFunc(m.threads, func(s domain.ThreadShell) bool { return s.ID == m.activeThreadID }); i >= 0 && m.threads[i].ActiveRunID != nil {
+			return *m.threads[i].ActiveRunID
 		}
-		return ""
 	}
-	if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
-		return *shell.ActiveRunID
+	if m.activeProj != nil {
+		if shell := m.activeShell(); shell != nil && shell.ActiveRunID != nil {
+			return *shell.ActiveRunID
+		}
 	}
 	return ""
 }

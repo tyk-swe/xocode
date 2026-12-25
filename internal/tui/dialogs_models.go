@@ -588,7 +588,7 @@ func (m Model) openPermissions() (Model, tea.Cmd) {
 		"Permissions",
 		dialog.Large,
 		listSource{
-			domains: domainProviders | domainThreadProj,
+			domains: domainProviders | domainThreadProj | domainPermissions | domainTheme,
 			items:   Model.permissionItems,
 			note:    Model.permissionDialogNote,
 		},
