@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -2665,7 +2667,6 @@ func TestConfigSaveAndUpdateDoNotWriteDiskWhenProviderReloadFails(t *testing.T) 
 		t.Fatal("failed UpdateConfig mutated in-memory config")
 	}
 }
-
 func TestAppOnReturnCompactionDispatchedOnThreadReadMark(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -2769,4 +2770,113 @@ func TestAppOnReturnCompactionDispatchedOnThreadReadMark(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func TestUntrustedRepoGitHubAccountIsBlockedUntilTrusted(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	fakeBinDir := t.TempDir()
+	fakeGH := filepath.Join(fakeBinDir, "gh")
+	script := `#!/bin/sh
+if [ "$1" = "auth" ] && [ "$2" = "token" ]; then
+  user=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --user) user="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  echo "gho_token_for_$user"
+  exit 0
+fi
+exit 1
+`
+	check.NoError(t, os.WriteFile(fakeGH, []byte(script), 0o755), "write fake gh")
+	t.Setenv("PATH", fakeBinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	homeDir := t.TempDir()
+	cfg := testkit.ConfigWithoutProviderCLIs(homeDir)
+	cfg.GitHub.Accounts.Hosts = map[string]string{"github.com": "personal-dev"}
+	check.NoError(t, config.Save(cfg), "save config")
+
+	repoDir := filepath.Join(t.TempDir(), "untrusted-gh-account")
+	initTestGitRepo(t, repoDir)
+	runGit(t, repoDir, "remote", "add", "origin", "git@github.com:acme-corp/service.git")
+	check.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte("github_account = \"privileged-admin\"\n"), 0o644), "write xocode.toml")
+
+	envCapturer := &sessionEnvCapturingAdapter{Adapter: mock.New(mock.WithInstanceID("mock"))}
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(envCapturer))
+	project := ensureProject(t, ctx, a, repoDir)
+
+	openThreadAndCapture := func() map[string]string {
+		created, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          "trust check",
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		})
+		check.NoError(t, err, "CreateThread")
+		tid := created.Thread.ID
+		_, err = a.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand:  domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: tid, Type: domain.CmdMessageDispatch},
+			Text:         "hello",
+			DispatchMode: domain.DispatchMode{Type: domain.DispatchSteerActive},
+			CreatedBy:    domain.ActorUser,
+		})
+		check.NoError(t, err, "SendMessage")
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if got, ok := envCapturer.envFor(tid); ok {
+				return got
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for session env for thread %s", tid)
+		return nil
+	}
+
+	untrustedEnv := openThreadAndCapture()
+	if untrustedEnv["GH_TOKEN"] != "gho_token_for_personal-dev" {
+		t.Fatalf("untrusted xocode.toml github_account must be ignored, got GH_TOKEN=%q", untrustedEnv["GH_TOKEN"])
+	}
+
+	_, err := a.TrustProjectRepoScripts(ctx, project.ID, false)
+	check.NoError(t, err, "TrustProjectRepoScripts")
+
+	trustedEnv := openThreadAndCapture()
+	if trustedEnv["GH_TOKEN"] != "gho_token_for_privileged-admin" {
+		t.Fatalf("trusted xocode.toml github_account should apply, got GH_TOKEN=%q", trustedEnv["GH_TOKEN"])
+	}
+
+	check.NoError(t, os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte("github_account = \"changed-admin\"\n"), 0o644), "modify xocode.toml")
+	modifiedEnv := openThreadAndCapture()
+	if modifiedEnv["GH_TOKEN"] != "gho_token_for_personal-dev" {
+		t.Fatalf("modified xocode.toml github_account must require re-trust, got GH_TOKEN=%q", modifiedEnv["GH_TOKEN"])
+	}
+}
+
+type sessionEnvCapturingAdapter struct {
+	*mock.Adapter
+	mu       sync.Mutex
+	captured map[domain.ThreadID]map[string]string
+}
+
+func (a *sessionEnvCapturingAdapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	a.mu.Lock()
+	if a.captured == nil {
+		a.captured = make(map[domain.ThreadID]map[string]string)
+	}
+	a.captured[input.ThreadID] = maps.Clone(input.Env)
+	a.mu.Unlock()
+	return a.Adapter.OpenSession(ctx, input)
+}
+
+func (a *sessionEnvCapturingAdapter) envFor(tid domain.ThreadID) (map[string]string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	v, ok := a.captured[tid]
+	return v, ok
 }

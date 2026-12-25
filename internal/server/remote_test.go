@@ -149,12 +149,56 @@ func TestRemoteTLSBindingScopedPairingAndOriginRejection(t *testing.T) {
 	}
 	defer roClient.Close()
 
+	if _, err := srv.App.UpsertMCPServer(ctx, domain.MCPServerUpsertInput{
+		Name: "docs",
+		Transport: &domain.MCPServerTransport{
+			Type:  "http",
+			URL:   "https://mcp.example.com/mcp",
+			OAuth: &domain.MCPOAuthConfig{ClientID: "cid"},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertMCPServer: %v", err)
+	}
+
 	info, err := roClient.PeerInfo(ctx)
 	if err != nil {
 		t.Fatalf("roClient.PeerInfo: %v", err)
 	}
 	if info.EnvironmentID == "" {
 		t.Fatalf("expected non-empty EnvironmentID in PeerInfo")
+	}
+	if list, err := roClient.ListMCPServers(ctx, domain.MCPServerTarget{}); err != nil || len(list.Servers) != 1 {
+		t.Fatalf("roClient.ListMCPServers: len=%d err=%v", len(list.Servers), err)
+	}
+	if view, err := roClient.GetMCPServer(ctx, domain.MCPServerGetInput{Name: "docs"}); err != nil || view.Name != "docs" {
+		t.Fatalf("roClient.GetMCPServer: view=%+v err=%v", view, err)
+	}
+	if st, err := roClient.GetMCPOAuthStatus(ctx, domain.MCPOAuthStatusInput{Name: "docs"}); err != nil || !st.Configured {
+		t.Fatalf("roClient.GetMCPOAuthStatus: status=%+v err=%v", st, err)
+	}
+	if _, err := roClient.UpsertMCPServer(ctx, domain.MCPServerUpsertInput{
+		Name:      "blocked",
+		Transport: &domain.MCPServerTransport{Type: "http", URL: "https://mcp.example.com/blocked"},
+	}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not upsert MCP server, got %v", err)
+	}
+	if _, err := roClient.ToggleMCPServer(ctx, domain.MCPServerToggleInput{Name: "docs", Enabled: false}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not toggle MCP server, got %v", err)
+	}
+	if _, err := roClient.RemoveMCPServer(ctx, domain.MCPServerRemoveInput{Name: "docs"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not remove MCP server, got %v", err)
+	}
+	if _, err := roClient.TestMCPServer(ctx, domain.MCPServerTestInput{Name: "docs"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not test MCP server, got %v", err)
+	}
+	if _, err := roClient.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not start MCP OAuth, got %v", err)
+	}
+	if _, err := roClient.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{FlowID: "f"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not complete MCP OAuth, got %v", err)
+	}
+	if _, err := roClient.LogoutMCPOAuth(ctx, domain.MCPOAuthLogoutInput{Name: "docs"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not logout MCP OAuth, got %v", err)
 	}
 	if _, _, err := roClient.EnsureProject(ctx, t.TempDir()); err == nil {
 		t.Fatalf("expected read-only token to be denied EnsureProject")
@@ -196,6 +240,12 @@ noticeReceived:
 	defer opClient.Close()
 	if _, err := opClient.CreateExternalMCPToken(ctx, "test", domain.ExternalMCPScopeFullAccess, time.Hour); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("operate token must not issue MCP credentials, got %v", err)
+	}
+	if _, err := opClient.ToggleMCPServer(ctx, domain.MCPServerToggleInput{Name: "docs", Enabled: false}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("operate token must not toggle MCP server, got %v", err)
+	}
+	if _, err := opClient.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("operate token must not start MCP OAuth, got %v", err)
 	}
 	if _, err := roClient.Doctor(ctx, true); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("read-only token must not run maintenance, got %v", err)

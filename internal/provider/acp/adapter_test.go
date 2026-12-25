@@ -2603,7 +2603,6 @@ func TestACPAdapterGenerateTextFallback(t *testing.T) {
 		t.Fatalf("reply = %q, want %q", reply, "First part.Second part.")
 	}
 }
-
 func TestACPCanCompactContextGating(t *testing.T) {
 	t.Parallel()
 
@@ -2635,5 +2634,81 @@ func TestACPCanCompactContextGating(t *testing.T) {
 		if adapter.Capabilities().Context.CanCompactContext || sess.ProviderSession().Capabilities.Context.CanCompactContext {
 			t.Fatalf("%s adapter must clear CanCompactContext when runtime omits compact command", tc.InstanceID)
 		}
+	}
+}
+
+func TestOpenSessionInjectsSessionGitHubEnvAndRespectsProviderOverride(t *testing.T) {
+	t.Setenv("GH_HOST", "ghe.stale.local")
+	t.Setenv("GH_TOKEN", "gho_ambient_gh")
+	t.Setenv("GITHUB_TOKEN", "gho_ambient_github")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "gho_ambient_ent")
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", "gho_ambient_ent_2")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	runEnvCheck := func(t *testing.T, providerEnv, sessionEnv map[string]string) map[string]string {
+		t.Helper()
+		env := map[string]string{
+			"GO_WANT_ACP_HELPER":  "1",
+			"ACP_HELPER_SCENARIO": "echo_env",
+		}
+		for k, v := range providerEnv {
+			env[k] = v
+		}
+		adapter := NewAdapter(Config{
+			InstanceID:   "acp-env-test",
+			DisplayName:  "ACP Env Test",
+			Command:      os.Args[0],
+			Args:         []string{"-test.run=^TestHelperProcess$"},
+			Env:          env,
+			Driver:       domain.DriverACP,
+			DefaultModel: "model-default",
+		})
+		tid := domain.NewThreadID()
+		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault, Cwd: t.TempDir()}
+		sess, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+			ThreadID:      tid,
+			Env:           sessionEnv,
+			RuntimePolicy: policy,
+		})
+		if err != nil {
+			t.Fatalf("OpenSession: %v", err)
+		}
+		defer sess.Close(context.Background())
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: tid, RuntimePolicy: policy})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(tid, pt, "check env", policy, domain.ModelSelection{InstanceID: adapter.InstanceID(), Model: "model-default"}))
+		raw := streamedReply(turnEvents(t, sess))
+		var got map[string]string
+		if err := json.Unmarshal([]byte(raw), &got); err != nil {
+			t.Fatalf("unmarshal agent env %q: %v", raw, err)
+		}
+		return got
+	}
+
+	gotPublic := runEnvCheck(t, nil, map[string]string{"GH_TOKEN": "gho_routed_public"})
+	if gotPublic["GH_TOKEN"] != "gho_routed_public" ||
+		gotPublic["GH_HOST"] != "" ||
+		gotPublic["GITHUB_TOKEN"] != "" ||
+		gotPublic["GH_ENTERPRISE_TOKEN"] != "" ||
+		gotPublic["GITHUB_ENTERPRISE_TOKEN"] != "" {
+		t.Fatalf("expected routed public GH_TOKEN with stale ambient GitHub env stripped, got %+v", gotPublic)
+	}
+
+	got := runEnvCheck(t, nil, map[string]string{"GH_TOKEN": "gho_routed_acp", "GH_HOST": "ghe.corp.local"})
+	if got["GH_TOKEN"] != "gho_routed_acp" ||
+		got["GH_HOST"] != "ghe.corp.local" ||
+		got["GITHUB_TOKEN"] != "" ||
+		got["GH_ENTERPRISE_TOKEN"] != "" ||
+		got["GITHUB_ENTERPRISE_TOKEN"] != "" {
+		t.Fatalf("expected routed GH_TOKEN/GH_HOST with stale ambient tokens stripped, got %+v", got)
+	}
+
+	gotOverride := runEnvCheck(t, map[string]string{"GH_ENTERPRISE_TOKEN": "gho_explicit_ent_bot"}, map[string]string{"GH_TOKEN": "gho_routed_acp", "GH_HOST": "ghe.corp.local"})
+	if gotOverride["GH_ENTERPRISE_TOKEN"] != "gho_explicit_ent_bot" || gotOverride["GH_TOKEN"] == "gho_routed_acp" || gotOverride["GH_HOST"] == "ghe.corp.local" {
+		t.Fatalf("expected explicit provider GH_ENTERPRISE_TOKEN to win, got %+v", gotOverride)
 	}
 }

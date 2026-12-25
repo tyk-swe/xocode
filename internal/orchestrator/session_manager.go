@@ -29,8 +29,11 @@ type managedSession struct {
 	closed     bool
 }
 
+type SessionEnvResolver func(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error)
+
 type SessionManager struct {
 	tools                    ToolGateway
+	sessionEnv               SessionEnvResolver
 	engineContext            func() context.Context
 	ingestEvents             func(context.Context, []provider.ProviderEvent) error
 	recordPersistenceFailure func(error)
@@ -45,9 +48,10 @@ type SessionManager struct {
 	pumpWG sync.WaitGroup
 }
 
-func newSessionManager(engine *Engine, tools ToolGateway) *SessionManager {
+func newSessionManager(engine *Engine, tools ToolGateway, sessionEnv SessionEnvResolver) *SessionManager {
 	return &SessionManager{
 		tools:                    tools,
+		sessionEnv:               sessionEnv,
 		engineContext:            engine.engineContext,
 		ingestEvents:             engine.Runtime.ingestProviderEvents,
 		recordPersistenceFailure: engine.recordPersistenceFailure,
@@ -147,28 +151,40 @@ func (m *SessionManager) EnsureSession(
 	startGen := m.detachedGen[threadID]
 	m.mu.RUnlock()
 
-	input.ProviderSessionID = cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
-	var preGranted *provider.ToolServer
-	if input.Tools == nil && m.tools != nil && input.AppThread != nil && adapter.Driver().SpeaksACP() && adapter.Capabilities().Tools.SupportsMCPTools {
-		if granted, ok := m.tools.Grant(ToolGrantRequest{
-			SessionID:          input.ProviderSessionID,
-			ThreadID:           input.AppThread.ID,
-			ProjectID:          input.AppThread.ProjectID,
-			Cwd:                input.RuntimePolicy.Cwd,
-			ProviderInstanceID: input.AppThread.ProviderInstanceID,
-			Driver:             adapter.Driver(),
-			IsSubagent:         input.AppThread.Lineage.IsDelegatedTask(),
-			BackgroundWait:     adapter.Capabilities().Tools.SupportsBackgroundWait,
-			ToolOverrides:      input.AppThread.ToolOverrides,
-		}); ok {
-			preGranted = &granted
-			input.Tools = preGranted
+	openInput := input
+	openInput.ProviderSessionID = cmp.Or(openInput.ProviderSessionID, domain.NewProviderSessionID())
+	if m.sessionEnv != nil && openInput.RuntimePolicy.Cwd != "" {
+		resolvedEnv, err := m.sessionEnv(ctx, adapter.InstanceID(), openInput.RuntimePolicy.Cwd)
+		if err != nil {
+			return nil, false, fmt.Errorf("resolve session environment (%s): %w", adapter.InstanceID(), err)
+		}
+		if len(resolvedEnv) > 0 {
+			merged := maps.Clone(resolvedEnv)
+			maps.Copy(merged, openInput.Env)
+			openInput.Env = merged
 		}
 	}
-	handle, err := adapter.OpenSession(ctx, input)
+	var preGranted *provider.ToolServer
+	if openInput.Tools == nil && m.tools != nil && openInput.AppThread != nil && adapter.Driver().SpeaksACP() && adapter.Capabilities().Tools.SupportsMCPTools {
+		if granted, ok := m.tools.Grant(ToolGrantRequest{
+			SessionID:          openInput.ProviderSessionID,
+			ThreadID:           openInput.AppThread.ID,
+			ProjectID:          openInput.AppThread.ProjectID,
+			Cwd:                openInput.RuntimePolicy.Cwd,
+			ProviderInstanceID: openInput.AppThread.ProviderInstanceID,
+			Driver:             adapter.Driver(),
+			IsSubagent:         openInput.AppThread.Lineage.IsDelegatedTask(),
+			BackgroundWait:     adapter.Capabilities().Tools.SupportsBackgroundWait,
+			ToolOverrides:      openInput.AppThread.ToolOverrides,
+		}); ok {
+			preGranted = &granted
+			openInput.Tools = preGranted
+		}
+	}
+	handle, err := adapter.OpenSession(ctx, openInput)
 	if err != nil {
 		if preGranted != nil {
-			m.tools.Revoke(input.ProviderSessionID)
+			m.tools.Revoke(openInput.ProviderSessionID)
 		}
 		return nil, false, fmt.Errorf("open provider session (%s): %w", adapter.InstanceID(), err)
 	}
@@ -180,8 +196,8 @@ func (m *SessionManager) EnsureSession(
 	ms := &managedSession{
 		handle:     handle,
 		instanceID: adapter.InstanceID(),
-		model:      input.ModelSelection.Model,
-		policy:     input.RuntimePolicy,
+		model:      openInput.ModelSelection.Model,
+		policy:     openInput.RuntimePolicy,
 		refThreads: map[domain.ThreadID]struct{}{threadID: {}},
 		tools:      grantedTools,
 	}
@@ -191,7 +207,7 @@ func (m *SessionManager) EnsureSession(
 	if m.closed {
 		m.mu.Unlock()
 		if preGranted != nil {
-			m.tools.Revoke(input.ProviderSessionID)
+			m.tools.Revoke(openInput.ProviderSessionID)
 		}
 		_ = handle.Close(context.Background())
 		return nil, false, ErrEngineClosed
@@ -199,7 +215,7 @@ func (m *SessionManager) EnsureSession(
 	if m.detachedGen[threadID] != startGen {
 		m.mu.Unlock()
 		if preGranted != nil {
-			m.tools.Revoke(input.ProviderSessionID)
+			m.tools.Revoke(openInput.ProviderSessionID)
 		}
 		_ = handle.Close(context.Background())
 		return nil, false, provider.ErrSessionStopped

@@ -127,8 +127,11 @@ type App struct {
 	registry        *provider.Registry
 	attachments     attachment.Store
 	secrets         *secrets.Store
+	mcpOAuth        *mcpOAuthManager
 	http            *http.Client
+	mcpHTTP         *http.Client
 	traceHTTP       *http.Client
+	githubAccounts  *forge.GitHubAccountResolver
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
 	prGuides        *forge.GuideRunner
@@ -223,6 +226,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		workflowCache: newWorkflowDirCache(),
 		traceHTTP:     cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
 		http:          cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
+		mcpHTTP:       cmp.Or(oc.httpClient, newMCPHTTPClient()),
 		acpRegistry:   acpReg,
 	}
 	ready := false
@@ -241,11 +245,21 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	a.githubAccounts = forge.NewGitHubAccountResolver("gh", func() config.GitHubAccountsConfig {
+		return a.Config().GitHub.Accounts
+	})
+	a.githubAccounts.RepoTrusted = a.isRepoConfigTrusted
 	if oc.forgeClient != nil {
 		a.forgeClient = oc.forgeClient
 	} else {
-		a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
+		gh := forge.NewGitHubClient()
+		gh.Accounts = a.githubAccounts
+		a.forgeClient = forge.NewRouter(gh, a.http, forge.HostCredentials(os.Getenv))
 	}
+	if a.secrets != nil && a.mcpHTTP != nil {
+		a.secrets.SetHTTPClient(a.mcpHTTP)
+	}
+	a.mcpOAuth = newMCPOAuthManager()
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
 	if a.tools, err = newToolServer(cfg.HomeDir, cfg.MCP); err != nil {
@@ -263,6 +277,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		Tools:              a.tools,
 		TextGen:            a.textGen,
 		GlobalHooks:        func() []config.HookConfig { return a.Config().Hooks },
+		SessionEnv:         a.resolveSessionEnv,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
@@ -338,6 +353,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.secrets != nil {
 			a.secrets.Stop()
+		}
+		if a.mcpOAuth != nil {
+			a.mcpOAuth.Close()
 		}
 		if a.tools != nil {
 			toolsCtx, toolsCancel := context.WithTimeout(ctx, 2*time.Second)
@@ -1009,6 +1027,39 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 	return reg, nil
 }
 
+func (a *App) isRepoConfigTrusted(ctx context.Context, repoRoot, trustHash string) bool {
+	if a == nil || a.store == nil || strings.TrimSpace(repoRoot) == "" || strings.TrimSpace(trustHash) == "" {
+		return false
+	}
+	candidates := make([]string, 0, 2)
+	if canon, err := checkpoint.CanonicalizePath(repoRoot); err == nil && canon != "" {
+		candidates = append(candidates, canon)
+	}
+	if mainRoot, err := checkpoint.MainRepoRoot(ctx, repoRoot); err == nil && mainRoot != "" && !slices.Contains(candidates, mainRoot) {
+		candidates = append(candidates, mainRoot)
+	}
+	for _, root := range candidates {
+		project, ok, err := a.store.Projects().FindActiveByWorkspaceRoot(ctx, root)
+		if err != nil || !ok {
+			continue
+		}
+		if project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == trustHash {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) resolveSessionEnv(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error) {
+	if a == nil || a.githubAccounts == nil || strings.TrimSpace(cwd) == "" {
+		return nil, nil
+	}
+	if prov, ok := a.Config().Providers[instanceID]; ok && provider.HasExplicitGitHubTokenMap(prov.Env) {
+		return nil, nil
+	}
+	return a.githubAccounts.ResolveEnv(ctx, cwd, forge.Remote{})
+}
+
 func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
 	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
@@ -1018,7 +1069,10 @@ func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provi
 		}
 		var env []string
 		if len(p.Env) > 0 {
-			env = provider.MergeEnv(nil, p.Env)
+			env = make([]string, 0, len(p.Env))
+			for _, k := range slices.Sorted(maps.Keys(p.Env)) {
+				env = append(env, k+"="+p.Env[k])
+			}
 		}
 		var adapter provider.ProviderAdapter
 		switch p.Driver {

@@ -934,3 +934,192 @@ handoff_token_cap = 8192
 		})
 	}
 }
+func TestTUIConfigParsingValidationAndRoundTrip(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir missing")
+	if cfg.TUI.EffectiveLeaderKey() != DefaultLeaderKey {
+		t.Fatalf("default leader key = %q, want %q", cfg.TUI.EffectiveLeaderKey(), DefaultLeaderKey)
+	}
+	if cfg.TUI.EffectiveSendShortcut() != SendShortcutEnter {
+		t.Fatalf("default send shortcut = %q, want %q", cfg.TUI.EffectiveSendShortcut(), SendShortcutEnter)
+	}
+
+	raw := `[tui]
+leader_key = "Ctrl+A"
+send_shortcut = "Ctrl+Enter"
+
+[[tui.keybindings]]
+key = "ctrl+k"
+command = "commands.open"
+
+[[tui.keybindings]]
+key = "ctrl+p"
+command = "commands.open"
+unbind = true
+
+[[tui.keybindings]]
+key = "alt+d"
+command = "diff.open"
+when = "!diffOpen && composerEmpty"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	loaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir tui")
+	if loaded.TUI.EffectiveLeaderKey() != "ctrl+a" {
+		t.Fatalf("leader_key = %q, want ctrl+a", loaded.TUI.EffectiveLeaderKey())
+	}
+	if loaded.TUI.EffectiveSendShortcut() != SendShortcutCtrlEnter {
+		t.Fatalf("send_shortcut = %q, want %q", loaded.TUI.EffectiveSendShortcut(), SendShortcutCtrlEnter)
+	}
+	if len(loaded.TUI.Keybindings) != 3 {
+		t.Fatalf("len(Keybindings) = %d, want 3", len(loaded.TUI.Keybindings))
+	}
+	if loaded.TUI.Keybindings[1].Unbind != true || loaded.TUI.Keybindings[2].When != "!diffOpen && composerEmpty" {
+		t.Fatalf("unexpected keybindings: %+v", loaded.TUI.Keybindings)
+	}
+
+	cloned := loaded.Clone()
+	cloned.TUI.Keybindings[0].Key = "ctrl+z"
+	if loaded.TUI.Keybindings[0].Key != "ctrl+k" {
+		t.Fatalf("Clone did not isolate TUI.Keybindings slice")
+	}
+
+	check.NoError(t, Save(loaded), "Save tui")
+	reloaded, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir round-trip")
+	if reloaded.TUI.LeaderKey != "ctrl+a" || reloaded.TUI.SendShortcut != SendShortcutCtrlEnter || len(reloaded.TUI.Keybindings) != 3 {
+		t.Fatalf("round-trip mismatch: %+v", reloaded.TUI)
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nsend_shortcut = \"alt+enter\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
+		t.Fatalf("expected tui.send_shortcut error, got %v", err)
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"ctrl+x y\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
+		t.Fatalf("expected tui.leader_key error, got %v", err)
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"Shift+Control+A\"\n"), 0o600))
+	canonical, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir canonical leader_key")
+	if canonical.TUI.LeaderKey != "ctrl+shift+a" || canonical.TUI.EffectiveLeaderKey() != "ctrl+shift+a" {
+		t.Fatalf("canonical leader_key = %q (effective %q), want ctrl+shift+a", canonical.TUI.LeaderKey, canonical.TUI.EffectiveLeaderKey())
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"ctrl++a\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
+		t.Fatalf("expected tui.leader_key error for empty modifier segment, got %v", err)
+	}
+
+	invalidCfg := DefaultConfig(dir)
+	invalidCfg.TUI.SendShortcut = "shift+enter"
+	if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
+		t.Fatalf("expected Validate error for invalid send_shortcut, got %v", err)
+	}
+}
+
+func TestGitHubAccountsConfigParseValidateCloneAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	raw := `
+[github.accounts.hosts]
+"github.com" = "personal-dev"
+"github.corp.local" = "corp-dev"
+
+[github.accounts.owners]
+acme-corp = "work-dev"
+"github.corp.local/corp-org" = "corp-org-dev"
+
+[github.accounts.repos]
+"acme-corp/special-fork" = "contractor-dev"
+"github.corp.local/corp-org/service" = "corp-service-dev"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+
+	if got := cfg.GitHub.Accounts.Hosts["github.com"]; got != "personal-dev" {
+		t.Fatalf("hosts[github.com] = %q, want personal-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Owners["acme-corp"]; got != "work-dev" {
+		t.Fatalf("owners[acme-corp] = %q, want work-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Owners["github.corp.local/corp-org"]; got != "corp-org-dev" {
+		t.Fatalf("owners[github.corp.local/corp-org] = %q, want corp-org-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Repos["acme-corp/special-fork"]; got != "contractor-dev" {
+		t.Fatalf("repos[acme-corp/special-fork] = %q, want contractor-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Repos["github.corp.local/corp-org/service"]; got != "corp-service-dev" {
+		t.Fatalf("repos[github.corp.local/corp-org/service] = %q, want corp-service-dev", got)
+	}
+
+	cloned := cfg.Clone()
+	cloned.GitHub.Accounts.Owners["acme-corp"] = "mutated"
+	if cfg.GitHub.Accounts.Owners["acme-corp"] != "work-dev" {
+		t.Fatalf("Clone aliased GitHub.Accounts.Owners: got %q", cfg.GitHub.Accounts.Owners["acme-corp"])
+	}
+
+	roundTripDir := t.TempDir()
+	cfg.HomeDir = roundTripDir
+	check.NoError(t, Save(cfg), "Save")
+	reloaded, err := LoadFromDir(roundTripDir)
+	check.NoError(t, err, "LoadFromDir roundtrip")
+	if reloaded.GitHub.Accounts.Repos["acme-corp/special-fork"] != "contractor-dev" ||
+		reloaded.GitHub.Accounts.Repos["github.corp.local/corp-org/service"] != "corp-service-dev" ||
+		reloaded.GitHub.Accounts.Owners["acme-corp"] != "work-dev" ||
+		reloaded.GitHub.Accounts.Owners["github.corp.local/corp-org"] != "corp-org-dev" ||
+		reloaded.GitHub.Accounts.Hosts["github.corp.local"] != "corp-dev" {
+		t.Fatalf("round-trip lost GitHub accounts: %+v", reloaded.GitHub.Accounts)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		toml    string
+		wantErr string
+	}{
+		{
+			name:    "invalid repo format",
+			toml:    "[github.accounts.repos]\n\"missing-slash\" = \"user1\"\n",
+			wantErr: "expected owner/repo",
+		},
+		{
+			name:    "invalid repo too many slashes",
+			toml:    "[github.accounts.repos]\n\"a/b/c/d\" = \"user1\"\n",
+			wantErr: "expected owner/repo",
+		},
+		{
+			name:    "invalid owner scheme",
+			toml:    "[github.accounts.owners]\n\"https://github.com/acme\" = \"user1\"\n",
+			wantErr: "expected owner or host/owner",
+		},
+		{
+			name:    "invalid account flag",
+			toml:    "[github.accounts.owners]\nacme = \"--evil\"\n",
+			wantErr: "invalid GitHub account name",
+		},
+		{
+			name:    "case-insensitive duplicate owner",
+			toml:    "[github.accounts.owners]\nAcme = \"u1\"\nacme = \"u2\"\n",
+			wantErr: "duplicate github.accounts.owners",
+		},
+		{
+			name:    "invalid host with slash",
+			toml:    "[github.accounts.hosts]\n\"https://github.com\" = \"u1\"\n",
+			wantErr: "expected a GitHub hostname",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Parse(t.TempDir(), []byte(tc.toml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Parse(%s): got err=%v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}

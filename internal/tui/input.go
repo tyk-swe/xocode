@@ -11,6 +11,7 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -254,6 +255,7 @@ func (m Model) preparationPhase() string {
 
 func (m Model) statusRight() []string {
 	palette := m.palette
+	reg := m.registry()
 	var hints []string
 	switch usage := m.usageLine(); {
 	case m.prompt == nil && m.activeRunInProgress() && !m.composer.Empty():
@@ -261,7 +263,9 @@ func (m Model) statusRight() []string {
 	case usage != "":
 		hints = append(hints, ui.Fg(palette.Muted).Render(usage))
 	case m.activeThreadID == "":
-		hints = append(hints, keyHint(palette, "shift+tab", "mode"))
+		if modeKey := reg.ShortcutFor(keymap.ModeToggle); modeKey != "" {
+			hints = append(hints, keyHint(palette, modeKey, "mode"))
+		}
 	}
 	if len(m.backgroundOps) > 0 {
 		label := m.backgroundOps[len(m.backgroundOps)-1].title
@@ -271,13 +275,30 @@ func (m Model) statusRight() []string {
 		hints = append(hints, ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)+" "+oneLine(label)))
 	}
 	if waiting := m.threadsAwaitingInput(); waiting > 0 {
-		hints = append(hints, ui.Fg(palette.Warning).Render(fmt.Sprintf("%d waiting alt+w", waiting)))
+		label := fmt.Sprintf("%d waiting", waiting)
+		if waitingKey := cmp.Or(reg.ShortcutFor(keymap.ThreadWaiting), reg.ShortcutFor(keymap.ThreadsOpen)); waitingKey != "" {
+			label += " " + waitingKey
+		}
+		hints = append(hints, ui.Fg(palette.Warning).Render(label))
 	}
-	return append(hints, keyHint(palette, "ctrl+p", "commands"))
+	if cmdKey := reg.ShortcutFor(keymap.CommandsOpen); cmdKey != "" {
+		hints = append(hints, keyHint(palette, cmdKey, "commands"))
+	}
+	return hints
 }
 
 func keyHint(palette ui.Palette, key, label string) string {
 	return ui.Fg(palette.Text).Render(key) + " " + ui.Fg(palette.Muted).Render(label)
+}
+
+func formatShortcutLabel(shortcut string) string {
+	if shortcut == "enter" {
+		return "↵"
+	}
+	if strings.HasSuffix(shortcut, " enter") {
+		return strings.TrimSuffix(shortcut, "enter") + "↵"
+	}
+	return shortcut
 }
 
 func (m Model) followUpHint() string {
@@ -293,9 +314,13 @@ func (m Model) followUpHint() string {
 	if m.defaultFollowUpMode() == domain.DispatchSteerActive {
 		verb, other = other, verb
 	}
-	hint := keyHint(m.palette, "↵", verb)
-	if steersLive || restarts {
-		hint += "  " + keyHint(m.palette, keymap.LeaderKey+" ↵", other)
+	sendLabel := "↵"
+	if m.sendShortcut() == config.SendShortcutCtrlEnter {
+		sendLabel = "ctrl+↵"
+	}
+	hint := keyHint(m.palette, sendLabel, verb)
+	if alt := m.registry().ShortcutFor(keymap.InputAlternate); alt != "" && (steersLive || restarts) {
+		hint += "  " + keyHint(m.palette, formatShortcutLabel(alt), other)
 	}
 	return hint
 }
@@ -434,7 +459,7 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	m.editingAttachmentIDs = domain.AttachmentIDsOf(queued[i].attachments)
 	draft := composer.FromMessage(queued[i].text, queued[i].attachments)
 	m = m.withComposer(m.composer.StashDraft().Restore(draft).Dismiss())
-	return m, m.setToast(toastInfo, "Editing queued prompt · enter saves, esc cancels")
+	return m, m.setToast(toastInfo, fmt.Sprintf("Editing queued prompt · %s saves, esc cancels", m.sendShortcut()))
 }
 
 func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {

@@ -45,6 +45,7 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 		Args:           BuildCLIArgs(opts),
 		CWD:            opts.CWD,
 		Env:            opts.Env,
+		ExactEnv:       opts.ExactEnv,
 		MaxLineBytes:   MaxIncomingLineBytes,
 		StderrLimit:    stderrTailLimit,
 		CloseGrace:     closeGrace,

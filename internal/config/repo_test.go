@@ -677,3 +677,66 @@ blocking = true
 		}
 	})
 }
+
+func TestRepoConfigGitHubAccount(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("github_account = \"  work-dev  \"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, hash1, found, err := config.LoadRepoConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRepoConfig: %v", err)
+	}
+	if !found || cfg.GitHubAccount != "work-dev" {
+		t.Fatalf("got found=%v github_account=%q, want true / work-dev", found, cfg.GitHubAccount)
+	}
+	if hash1 == "" {
+		t.Fatal("github_account must produce a non-empty trust hash")
+	}
+
+	globalCfg := config.DefaultConfig(t.TempDir())
+	proj := domain.Project{ID: "prj_gh", WorkspaceRoot: dir}
+	untrusted := config.ResolveProjectSettings(globalCfg, proj, cfg, hash1, true)
+	if untrusted.RepoScriptsTrusted {
+		t.Fatal("expected repo with github_account to be untrusted before approval")
+	}
+	proj.TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: hash1, TrustedAt: time.Now().UTC()}
+	trusted := config.ResolveProjectSettings(globalCfg, proj, cfg, hash1, true)
+	if !trusted.RepoScriptsTrusted {
+		t.Fatal("expected repo with github_account to be trusted when hash matches")
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("github_account = \"other-dev\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, hash2, _, err := config.LoadRepoConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRepoConfig modified: %v", err)
+	}
+	if hash1 == hash2 {
+		t.Fatal("expected trust hash to change when github_account changes")
+	}
+
+	scripts := []domain.ProjectScript{{Name: "setup", Command: "echo hi", Setup: true}}
+	scriptsOnlyHash, err := config.RepoScriptsHash(scripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	trustScriptsOnlyHash, err := config.RepoTrustHash(scripts, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trustScriptsOnlyHash != scriptsOnlyHash {
+		t.Fatalf("RepoTrustHash without github_account drifted from RepoScriptsHash: %s != %s", trustScriptsOnlyHash, scriptsOnlyHash)
+	}
+
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, config.RepoConfigFileName), []byte("github_account = \"--bad\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := config.LoadRepoConfig(badDir); err == nil || !strings.Contains(err.Error(), "github_account") {
+		t.Fatalf("expected invalid github_account error, got %v", err)
+	}
+}

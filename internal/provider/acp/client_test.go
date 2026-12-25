@@ -968,6 +968,11 @@ func runFakeACPAgent(scenario string) {
 						provider.ToolServerTokenEnv: os.Getenv(provider.ToolServerTokenEnv),
 						provider.ToolExposureEnv:    os.Getenv(provider.ToolExposureEnv),
 						provider.ACPMCPBinEnv:       os.Getenv(provider.ACPMCPBinEnv),
+						"GH_TOKEN":                  os.Getenv("GH_TOKEN"),
+						"GITHUB_TOKEN":              os.Getenv("GITHUB_TOKEN"),
+						"GH_ENTERPRISE_TOKEN":       os.Getenv("GH_ENTERPRISE_TOKEN"),
+						"GITHUB_ENTERPRISE_TOKEN":   os.Getenv("GITHUB_ENTERPRISE_TOKEN"),
+						"GH_HOST":                   os.Getenv("GH_HOST"),
 					})
 					sendText(string(encoded))
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})

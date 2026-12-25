@@ -466,6 +466,72 @@ func TestProbeVersionFallsBackWithoutSubcommandExtraArgs(t *testing.T) {
 	}
 }
 
+func envSliceToMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestMergeSessionEnvRespectsExplicitProviderGitHubToken(t *testing.T) {
+	t.Setenv("GH_HOST", "ghe.stale.local")
+	t.Setenv("GH_TOKEN", "gho_ambient_gh")
+	t.Setenv("GITHUB_TOKEN", "gho_ambient_github")
+	t.Setenv("GH_ENTERPRISE_TOKEN", "gho_ambient_ent")
+	t.Setenv("GITHUB_ENTERPRISE_TOKEN", "gho_ambient_ent_2")
+
+	routedGitHubCom := map[string]string{
+		"GH_TOKEN": "gho_routed_public",
+	}
+	gotPublic := envSliceToMap(provider.WithLocalNoProxyExact(provider.MergeSessionEnv([]string{"FOO=bar"}, routedGitHubCom)))
+	if gotPublic["FOO"] != "bar" || gotPublic["GH_TOKEN"] != "gho_routed_public" {
+		t.Fatalf("MergeSessionEnv public repo missing expected values: FOO=%q GH_TOKEN=%q", gotPublic["FOO"], gotPublic["GH_TOKEN"])
+	}
+	for _, stripped := range []string{"GH_HOST", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		if _, present := gotPublic[stripped]; present {
+			t.Fatalf("MergeSessionEnv leaked ambient %s=%q", stripped, gotPublic[stripped])
+		}
+	}
+
+	routed := map[string]string{
+		"GH_TOKEN": "gho_routed",
+		"GH_HOST":  "ghe.corp.local",
+	}
+	gotEnterprise := envSliceToMap(provider.MergeSessionEnv([]string{"FOO=bar"}, routed))
+	if gotEnterprise["FOO"] != "bar" || gotEnterprise["GH_TOKEN"] != "gho_routed" || gotEnterprise["GH_HOST"] != "ghe.corp.local" {
+		t.Fatalf("MergeSessionEnv enterprise repo = FOO:%q GH_TOKEN:%q GH_HOST:%q", gotEnterprise["FOO"], gotEnterprise["GH_TOKEN"], gotEnterprise["GH_HOST"])
+	}
+	for _, stripped := range []string{"GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		if _, present := gotEnterprise[stripped]; present {
+			t.Fatalf("MergeSessionEnv enterprise repo leaked ambient %s=%q", stripped, gotEnterprise[stripped])
+		}
+	}
+
+	for _, explicitKey := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		gotSlice := envSliceToMap(provider.MergeSessionEnv([]string{explicitKey + "=bot_token", "FOO=bar"}, routed))
+		if gotSlice[explicitKey] != "bot_token" || gotSlice["GH_TOKEN"] == "gho_routed" || gotSlice["GH_HOST"] == "ghe.corp.local" {
+			t.Fatalf("MergeSessionEnv with explicit %s did not suppress routed token: %+v", explicitKey, gotSlice)
+		}
+		gotMapOverride := provider.MergeSessionEnvMap(map[string]string{explicitKey: "bot_token"}, routed)
+		if gotMapOverride[explicitKey] != "bot_token" || gotMapOverride["GH_TOKEN"] == "gho_routed" || gotMapOverride["GH_HOST"] == "ghe.corp.local" {
+			t.Fatalf("MergeSessionEnvMap with explicit %s did not suppress routed token: %+v", explicitKey, gotMapOverride)
+		}
+	}
+
+	gotMap := provider.MergeSessionEnvMap(map[string]string{"FOO": "bar"}, routedGitHubCom)
+	if gotMap["GH_TOKEN"] != "gho_routed_public" || gotMap["FOO"] != "bar" {
+		t.Fatalf("MergeSessionEnvMap without override = GH_TOKEN:%q FOO:%q", gotMap["GH_TOKEN"], gotMap["FOO"])
+	}
+	for _, stripped := range []string{"GH_HOST", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"} {
+		if _, present := gotMap[stripped]; present {
+			t.Fatalf("MergeSessionEnvMap leaked ambient %s=%q", stripped, gotMap[stripped])
+		}
+	}
+}
+
 func BenchmarkTextDeltaCoalescerStreaming(b *testing.B) {
 	chunk := strings.Repeat("a", 150)
 	const flushes = 400

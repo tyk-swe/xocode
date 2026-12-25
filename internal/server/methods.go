@@ -304,6 +304,16 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.RevokeExternalMCPToken, func(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
 		return a.RevokeExternalMCPToken(ctx, id)
 	})
+	handle(mux, rpc.ListMCPServers, a.ListMCPServers)
+	handle(mux, rpc.GetMCPServer, a.GetMCPServer)
+	handle(mux, rpc.UpsertMCPServer, a.UpsertMCPServer)
+	handle(mux, rpc.ToggleMCPServer, a.ToggleMCPServer)
+	handle(mux, rpc.RemoveMCPServer, a.RemoveMCPServer)
+	handle(mux, rpc.TestMCPServer, a.TestMCPServer)
+	handle(mux, rpc.StartMCPOAuth, a.StartMCPOAuth)
+	handle(mux, rpc.CompleteMCPOAuth, a.CompleteMCPOAuth)
+	handle(mux, rpc.LogoutMCPOAuth, a.LogoutMCPOAuth)
+	handle(mux, rpc.GetMCPOAuthStatus, a.GetMCPOAuthStatus)
 	handle(mux, rpc.PeerInfo, func(ctx context.Context, _ rpc.Empty) (app.PeerInfo, error) {
 		return a.PeerInfo(), nil
 	})

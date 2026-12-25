@@ -1,6 +1,12 @@
 package keymap
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/tyk-swe/xocode/internal/config"
+)
 
 type ID string
 
@@ -76,6 +82,7 @@ const (
 	ThemeSet              ID = "theme.set"
 	StatusOpen            ID = "status.open"
 	RulesOpen             ID = "rules.open"
+	MCPOpen               ID = "mcp.open"
 	UsageOpen             ID = "usage.open"
 	ErrorsOpen            ID = "errors.open"
 	SubagentsOpen         ID = "subagents.open"
@@ -228,6 +235,7 @@ var commands = []Command{
 	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]"},
 	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
 	{ID: RulesOpen, Category: CategoryView, Title: "Inspect active instruction rules", Slash: "rules", Aliases: []string{"memory"}},
+	{ID: MCPOpen, Category: CategoryView, Title: "Manage MCP servers", Slash: "mcp"},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
 	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
@@ -260,29 +268,526 @@ var commands = []Command{
 	{ID: AppQuit, Category: CategoryApp, Title: "Quit", Leader: "q", Hint: "quit", Slash: "quit", Aliases: []string{"exit"}},
 }
 
-func Commands() []Command { return slices.Clone(commands) }
-
-func ForKey(scope Scope, key string) (Command, bool) {
-	return find(func(c Command) bool { return c.Scope == scope && slices.Contains(c.Keys, key) })
+type Context struct {
+	ComposerEmpty bool
+	DiffOpen      bool
+	RunActive     bool
 }
 
-func ForLeader(key string) (Command, bool) {
+type Predicate uint8
+
+const (
+	PredComposerEmpty Predicate = iota + 1
+	PredDiffOpen
+	PredRunActive
+)
+
+type Term struct {
+	Predicate Predicate
+	Negated   bool
+}
+
+type WhenExpr struct {
+	clauses [][]Term
+}
+
+var whenComposerEmpty = WhenExpr{clauses: [][]Term{{{Predicate: PredComposerEmpty}}}}
+
+func ParseWhen(raw string) (WhenExpr, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return WhenExpr{}, nil
+	}
+	orParts := strings.Split(trimmed, "||")
+	clauses := make([][]Term, 0, len(orParts))
+	for _, orPart := range orParts {
+		orTrimmed := strings.TrimSpace(orPart)
+		if orTrimmed == "" {
+			return WhenExpr{}, fmt.Errorf("empty clause in %q", raw)
+		}
+		andParts := strings.Split(orTrimmed, "&&")
+		terms := make([]Term, 0, len(andParts))
+		for _, andPart := range andParts {
+			tok := strings.TrimSpace(andPart)
+			if tok == "" {
+				return WhenExpr{}, fmt.Errorf("empty term in %q", raw)
+			}
+			negated := false
+			for strings.HasPrefix(tok, "!") {
+				negated = !negated
+				tok = strings.TrimSpace(tok[1:])
+			}
+			pred, ok := parsePredicate(tok)
+			if !ok {
+				return WhenExpr{}, fmt.Errorf("unknown predicate %q", tok)
+			}
+			terms = append(terms, Term{Predicate: pred, Negated: negated})
+		}
+		clauses = append(clauses, terms)
+	}
+	return WhenExpr{clauses: clauses}, nil
+}
+
+func parsePredicate(name string) (Predicate, bool) {
+	switch name {
+	case "composerEmpty":
+		return PredComposerEmpty, true
+	case "diffOpen":
+		return PredDiffOpen, true
+	case "runActive":
+		return PredRunActive, true
+	default:
+		return 0, false
+	}
+}
+
+func (w WhenExpr) IsZero() bool {
+	return len(w.clauses) == 0
+}
+
+func (w WhenExpr) Matches(ctx Context) bool {
+	if len(w.clauses) == 0 {
+		return true
+	}
+	for _, clause := range w.clauses {
+		if matchClause(clause, ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+func (w WhenExpr) matchesWith(ctx Context, pred Predicate) bool {
+	for _, clause := range w.clauses {
+		if !matchClause(clause, ctx) {
+			continue
+		}
+		if slices.Contains(clause, Term{Predicate: pred}) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchClause(clause []Term, ctx Context) bool {
+	for _, term := range clause {
+		var val bool
+		switch term.Predicate {
+		case PredComposerEmpty:
+			val = ctx.ComposerEmpty
+		case PredDiffOpen:
+			val = ctx.DiffOpen
+		case PredRunActive:
+			val = ctx.RunActive
+		}
+		if term.Negated {
+			val = !val
+		}
+		if !val {
+			return false
+		}
+	}
+	return true
+}
+
+func (w WhenExpr) Equal(other WhenExpr) bool {
+	return slices.EqualFunc(w.clauses, other.clauses, func(a, b []Term) bool {
+		return slices.Equal(a, b)
+	})
+}
+
+type Rule struct {
+	Key     string
+	Command ID
+	When    string
+	Unbind  bool
+}
+
+type Options struct {
+	LeaderKey    string
+	SendShortcut string
+	Rules        []Rule
+}
+
+type keyBinding struct {
+	command ID
+	scope   Scope
+	key     string
+	when    WhenExpr
+}
+
+type leaderBinding struct {
+	command ID
+	key     string
+	when    WhenExpr
+}
+
+type Registry struct {
+	leaderKey string
+	commands  []Command
+	byID      map[ID]int
+	keys      []keyBinding
+	leaders   []leaderBinding
+	preferKey map[ID]bool
+}
+
+var defaultRegistry = mustDefaultRegistry()
+
+func mustDefaultRegistry() *Registry {
+	reg, _ := NewRegistry(Options{})
+	return reg
+}
+
+func DefaultRegistry() *Registry {
+	return defaultRegistry
+}
+
+func NewRegistry(opts Options) (*Registry, []string) {
+	var warnings []string
+
+	leaderKey := LeaderKey
+	if raw := strings.TrimSpace(opts.LeaderKey); raw != "" {
+		normalized := normalizeKeyToken(raw)
+		if validKeyToken(normalized) {
+			leaderKey = normalized
+		} else {
+			warnings = append(warnings, fmt.Sprintf("invalid leader_key %q (using %s)", opts.LeaderKey, LeaderKey))
+		}
+	}
+
+	cmds := make([]Command, len(commands))
+	byID := make(map[ID]int, len(commands))
+	for i, c := range commands {
+		c.Keys = slices.Clone(c.Keys)
+		c.Aliases = slices.Clone(c.Aliases)
+		cmds[i] = c
+		byID[c.ID] = i
+	}
+
+	if strings.EqualFold(strings.TrimSpace(opts.SendShortcut), "ctrl+enter") {
+		for _, id := range []ID{InputNewline, InputBackground} {
+			if idx, ok := byID[id]; ok {
+				cmds[idx].Keys = slices.DeleteFunc(cmds[idx].Keys, func(k string) bool {
+					return k == "ctrl+enter"
+				})
+			}
+		}
+	}
+
+	var kbs []keyBinding
+	var lbs []leaderBinding
+	for _, c := range cmds {
+		for _, k := range c.Keys {
+			kbs = append(kbs, keyBinding{
+				command: c.ID,
+				scope:   c.Scope,
+				key:     k,
+				when:    defaultKeyWhen(c.ID, k),
+			})
+		}
+		if c.Leader != "" {
+			lbs = append(lbs, leaderBinding{
+				command: c.ID,
+				key:     c.Leader,
+			})
+		}
+	}
+
+	preferKey := map[ID]bool{ThreadWaiting: true}
+	for _, rule := range opts.Rules {
+		idx, ok := byID[rule.Command]
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("unknown keybinding command %q", rule.Command))
+			continue
+		}
+		whenExpr, err := ParseWhen(rule.When)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("invalid when %q for %s: %v", rule.When, rule.Command, err))
+			continue
+		}
+		cmd := cmds[idx]
+
+		if rule.Unbind {
+			if strings.TrimSpace(rule.Key) == "" {
+				kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
+					return b.command == rule.Command && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+				})
+				lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
+					return b.command == rule.Command && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+				})
+				continue
+			}
+			isLeader, parsedKey, ok := parseRuleKey(rule.Key, leaderKey)
+			if !ok {
+				warnings = append(warnings, fmt.Sprintf("invalid key %q for %s", rule.Key, rule.Command))
+				continue
+			}
+			if isLeader {
+				lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
+					return b.command == rule.Command && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+				})
+			} else {
+				kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
+					return b.command == rule.Command && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+				})
+			}
+			continue
+		}
+
+		isLeader, parsedKey, ok := parseRuleKey(rule.Key, leaderKey)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("invalid key %q for %s", rule.Key, rule.Command))
+			continue
+		}
+		if isLeader {
+			lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
+				return b.key == parsedKey && b.when.Equal(whenExpr)
+			})
+			lbs = append([]leaderBinding{{command: rule.Command, key: parsedKey, when: whenExpr}}, lbs...)
+			preferKey[rule.Command] = false
+		} else {
+			kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
+				return b.scope == cmd.Scope && b.key == parsedKey && b.when.Equal(whenExpr)
+			})
+			kbs = append([]keyBinding{{command: rule.Command, scope: cmd.Scope, key: parsedKey, when: whenExpr}}, kbs...)
+			preferKey[rule.Command] = true
+		}
+	}
+
+	var shadowed []ID
+	keptKeys := make([]keyBinding, 0, len(kbs))
+	hasInterruptBinding := false
+	for _, b := range kbs {
+		if b.command == AppInterrupt {
+			hasInterruptBinding = true
+		}
+		if b.key != leaderKey {
+			keptKeys = append(keptKeys, b)
+			continue
+		}
+		if b.command == AppInterrupt {
+			keptKeys = append(keptKeys, b)
+			if !slices.Contains(shadowed, b.command) {
+				shadowed = append(shadowed, b.command)
+				warnings = append(warnings, fmt.Sprintf("leader_key %q conflicts with %s", leaderKey, b.command))
+			}
+			continue
+		}
+		if !slices.Contains(shadowed, b.command) {
+			shadowed = append(shadowed, b.command)
+			warnings = append(warnings, fmt.Sprintf("leader_key %q shadows direct binding for %s", leaderKey, b.command))
+		}
+	}
+	kbs = keptKeys
+	if !hasInterruptBinding && leaderKey == "ctrl+c" {
+		warnings = append(warnings, fmt.Sprintf("leader_key %q conflicts with %s fallback", leaderKey, AppInterrupt))
+	}
+
+	for i := range cmds {
+		id := cmds[i].ID
+		var keys []string
+		for _, b := range kbs {
+			if b.command == id && !slices.Contains(keys, b.key) {
+				keys = append(keys, b.key)
+			}
+		}
+		leader := ""
+		for _, b := range lbs {
+			if b.command == id {
+				leader = b.key
+				break
+			}
+		}
+		cmds[i].Keys = keys
+		cmds[i].Leader = leader
+	}
+
+	return &Registry{
+		leaderKey: leaderKey,
+		commands:  cmds,
+		byID:      byID,
+		keys:      kbs,
+		leaders:   lbs,
+		preferKey: preferKey,
+	}, warnings
+}
+
+func defaultKeyWhen(id ID, key string) WhenExpr {
+	switch {
+	case id == ScrollHalfUp && key == "ctrl+u",
+		id == ScrollHalfDown && key == "ctrl+d",
+		id == ScrollTop && key == "home",
+		id == ScrollBottom && key == "end",
+		id == HelpOpen && key == "?":
+		return whenComposerEmpty
+	default:
+		return WhenExpr{}
+	}
+}
+
+func validKeyToken(tok string) bool {
+	return config.ValidKeyToken(tok)
+}
+
+func normalizeKeyToken(s string) string {
+	return config.NormalizeKeyToken(s)
+}
+
+func parseRuleKey(raw, leaderKey string) (bool, string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, "", false
+	}
+	fields := strings.Fields(trimmed)
+	switch len(fields) {
+	case 1:
+		k := normalizeKeyToken(fields[0])
+		if !validKeyToken(k) {
+			return false, "", false
+		}
+		return false, k, true
+	case 2:
+		prefix := normalizeKeyToken(fields[0])
+		suffix := normalizeKeyToken(fields[1])
+		if (prefix == "leader" || prefix == "<leader>" || prefix == leaderKey) && validKeyToken(suffix) {
+			return true, suffix, true
+		}
+		return false, "", false
+	default:
+		return false, "", false
+	}
+}
+
+func (r *Registry) LeaderKey() string {
+	return r.leaderKey
+}
+
+func (r *Registry) Commands() []Command {
+	out := make([]Command, len(r.commands))
+	for i, c := range r.commands {
+		c.Keys = slices.Clone(c.Keys)
+		c.Aliases = slices.Clone(c.Aliases)
+		out[i] = c
+	}
+	return out
+}
+
+func (r *Registry) Command(id ID) (Command, bool) {
+	idx, ok := r.byID[id]
+	if !ok {
+		return Command{}, false
+	}
+	c := r.commands[idx]
+	c.Keys = slices.Clone(c.Keys)
+	c.Aliases = slices.Clone(c.Aliases)
+	return c, true
+}
+
+func (r *Registry) ForKey(scope Scope, key string, ctx Context) (Command, bool) {
+	for _, b := range r.keys {
+		if b.scope == scope && b.key == key && b.when.Matches(ctx) {
+			return r.Command(b.command)
+		}
+	}
+	return Command{}, false
+}
+
+func (r *Registry) ForDiffKey(key string, ctx Context) (Command, bool) {
+	if !ctx.DiffOpen {
+		return Command{}, false
+	}
+	for _, b := range r.keys {
+		if b.key == key && b.when.matchesWith(ctx, PredDiffOpen) {
+			return r.Command(b.command)
+		}
+	}
+	return Command{}, false
+}
+
+func (r *Registry) ForLeader(key string, ctx Context) (Command, bool) {
 	if key == "" {
 		return Command{}, false
 	}
-	return find(func(c Command) bool { return c.Leader == key })
+	for _, b := range r.leaders {
+		if b.key == key && b.when.Matches(ctx) {
+			return r.Command(b.command)
+		}
+	}
+	return Command{}, false
 }
 
-func ForSlash(name string) (Command, bool) {
+func (r *Registry) ForSlash(name string) (Command, bool) {
 	if name == "" {
 		return Command{}, false
 	}
-	return find(func(c Command) bool { return c.Slash == name || slices.Contains(c.Aliases, name) })
-}
-
-func find(match func(Command) bool) (Command, bool) {
-	if i := slices.IndexFunc(commands, match); i >= 0 {
-		return commands[i], true
+	for _, c := range r.commands {
+		if c.Slash == name || slices.Contains(c.Aliases, name) {
+			return r.Command(c.ID)
+		}
 	}
 	return Command{}, false
+}
+
+func (r *Registry) IsInterruptKey(key string) bool {
+	hasBinding := false
+	for _, b := range r.keys {
+		if b.command != AppInterrupt {
+			continue
+		}
+		hasBinding = true
+		if b.key == key {
+			return true
+		}
+	}
+	return !hasBinding && key == "ctrl+c"
+}
+
+func (r *Registry) Shortcut(c Command) string {
+	if r.preferKey[c.ID] && len(c.Keys) > 0 {
+		return c.Keys[0]
+	}
+	switch {
+	case c.Leader != "":
+		return r.leaderKey + " " + c.Leader
+	case len(c.Keys) > 0:
+		return c.Keys[0]
+	default:
+		return ""
+	}
+}
+
+func (r *Registry) ShortcutFor(id ID) string {
+	c, ok := r.Command(id)
+	if !ok {
+		return ""
+	}
+	return r.Shortcut(c)
+}
+
+func (r *Registry) DisplayBindings(c Command) []string {
+	if r.preferKey[c.ID] {
+		bindings := slices.Clone(c.Keys[:min(len(c.Keys), 2)])
+		if len(bindings) < 2 && c.Leader != "" {
+			bindings = append(bindings, r.leaderKey+" "+c.Leader)
+		}
+		return bindings
+	}
+	if c.Leader != "" {
+		return []string{r.leaderKey + " " + c.Leader}
+	}
+	return slices.Clone(c.Keys[:min(len(c.Keys), 2)])
+}
+
+func Commands() []Command { return defaultRegistry.Commands() }
+
+func ForKey(scope Scope, key string) (Command, bool) {
+	return defaultRegistry.ForKey(scope, key, Context{ComposerEmpty: true})
+}
+
+func ForLeader(key string) (Command, bool) {
+	return defaultRegistry.ForLeader(key, Context{ComposerEmpty: true})
+}
+
+func ForSlash(name string) (Command, bool) {
+	return defaultRegistry.ForSlash(name)
 }

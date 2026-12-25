@@ -60,9 +60,17 @@ func newACPMCPCallCmd() *cobra.Command {
 func newMCPCmd(st *rootState) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Manage the external MCP endpoint and scoped bearer tokens",
+		Short: "Manage client MCP servers and the external MCP endpoint",
 	}
 	cmd.AddCommand(
+		newMCPAddCmd(st),
+		newMCPListCmd(st),
+		newMCPGetCmd(st),
+		newMCPRemoveCmd(st),
+		newMCPToggleCmd(st, true),
+		newMCPToggleCmd(st, false),
+		newMCPTestCmd(st),
+		newMCPAuthCmd(st),
 		newMCPURLCmd(st),
 		newMCPTokenCmd(st),
 	)

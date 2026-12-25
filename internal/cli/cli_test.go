@@ -5256,3 +5256,23 @@ func TestRootContinueResumeAndThreadOpen(t *testing.T) {
 		}
 	})
 }
+
+func TestConfigSetTUILeaderKeyAndSendShortcut(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+
+	mustRunCLI(t, home, nil, "config", "set", "tui.leader_key", "ctrl+a")
+	mustRunCLI(t, home, nil, "config", "set", "tui.send_shortcut", "ctrl+enter")
+
+	showOut := mustRunCLI(t, home, nil, "config", "show")
+	if !strings.Contains(showOut, "Leader Key:         ctrl+a") || !strings.Contains(showOut, "Send Shortcut:      ctrl+enter") {
+		t.Fatalf("unexpected config show output:\n%s", showOut)
+	}
+
+	if _, _, err := runCLI(t, home, nil, "config", "set", "tui.send_shortcut", "alt+enter"); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
+		t.Fatalf("expected invalid tui.send_shortcut error, got %v", err)
+	}
+	if _, _, err := runCLI(t, home, nil, "config", "set", "tui.leader_key", "ctrl+x y"); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
+		t.Fatalf("expected invalid tui.leader_key error, got %v", err)
+	}
+}

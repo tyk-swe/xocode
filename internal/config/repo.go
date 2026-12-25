@@ -159,6 +159,7 @@ type RepoConfig struct {
 	DefaultStartFromOrigin *bool                     `toml:"default_start_from_origin,omitempty" json:"defaultStartFromOrigin,omitempty"`
 	WorktreeSubmodules     *bool                     `toml:"worktree_submodules,omitempty" json:"worktreeSubmodules,omitempty"`
 	WorktreeSparsePatterns string                    `toml:"worktree_sparse_patterns_path,omitempty" json:"worktreeSparsePatternsPath,omitempty"`
+	GitHubAccount          string                    `toml:"github_account,omitempty" json:"githubAccount,omitempty"`
 	Instructions           RepoInstructions          `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
 	Hooks                  []HookConfig              `toml:"hooks,omitempty" json:"hooks,omitempty"`
@@ -197,19 +198,22 @@ func RepoScriptsHash(scripts []domain.ProjectScript) (string, error) {
 	return HashBytes(raw), nil
 }
 
-func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig) (string, error) {
-	if len(scripts) == 0 && len(hooks) == 0 {
+func RepoTrustHash(scripts []domain.ProjectScript, hooks []HookConfig, githubAccount string) (string, error) {
+	trimmedAccount := strings.TrimSpace(githubAccount)
+	if len(scripts) == 0 && len(hooks) == 0 && trimmedAccount == "" {
 		return "", nil
 	}
-	if len(hooks) == 0 {
+	if len(hooks) == 0 && trimmedAccount == "" {
 		return RepoScriptsHash(scripts)
 	}
 	payload := struct {
-		Scripts []domain.ProjectScript `json:"scripts,omitempty"`
-		Hooks   []HookConfig           `json:"hooks,omitempty"`
+		Scripts       []domain.ProjectScript `json:"scripts,omitempty"`
+		Hooks         []HookConfig           `json:"hooks,omitempty"`
+		GitHubAccount string                 `json:"githubAccount,omitempty"`
 	}{
-		Scripts: scripts,
-		Hooks:   NormalizeHooks(hooks),
+		Scripts:       scripts,
+		Hooks:         NormalizeHooks(hooks),
+		GitHubAccount: trimmedAccount,
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -244,6 +248,11 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 		cleaned := filepath.Clean(sparse)
 		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must stay within the repository", sparse)
+		}
+	}
+	if cfg.GitHubAccount != "" {
+		if err := ValidateGitHubAccountName(cfg.GitHubAccount); err != nil {
+			return fmt.Errorf("xocode.toml github_account: %w", err)
 		}
 	}
 	if strings.TrimSpace(cfg.Instructions.Inline) != "" && len(cfg.Instructions.Globs) > 0 {
@@ -285,11 +294,12 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	parsed.DefaultProvider = domain.ProviderInstanceID(strings.TrimSpace(string(parsed.DefaultProvider)))
 	parsed.DefaultModel = strings.TrimSpace(parsed.DefaultModel)
 	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
+	parsed.GitHubAccount = strings.TrimSpace(parsed.GitHubAccount)
 	parsed.Hooks = NormalizeHooks(parsed.Hooks)
 	if err := ValidateRepoConfig(parsed); err != nil {
 		return RepoConfig{}, "", true, err
 	}
-	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks)
+	hash, err := RepoTrustHash(parsed.ToProjectScripts(), parsed.Hooks, parsed.GitHubAccount)
 	if err != nil {
 		return RepoConfig{}, "", true, fmt.Errorf("hash scripts in %s: %w", path, err)
 	}
@@ -383,7 +393,7 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.RepoConfigPath = RepoConfigPath(project.WorkspaceRoot)
 	}
 	repoScripts := repoCfg.ToProjectScripts()
-	if !repoFound || (len(repoScripts) == 0 && len(repoCfg.Hooks) == 0) {
+	if !repoFound || (len(repoScripts) == 0 && len(repoCfg.Hooks) == 0 && strings.TrimSpace(repoCfg.GitHubAccount) == "") {
 		res.RepoScriptsTrusted = true
 	} else {
 		res.RepoScriptsTrusted = project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash
