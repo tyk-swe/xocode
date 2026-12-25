@@ -7029,3 +7029,123 @@ func TestHomeHidesHelpHintWhileTyping(t *testing.T) {
 	m = typeText(t, m, "drafting a prompt")
 	assertScreen(t, m, []string{"ctrl+x l threads"}, []string{"? help"})
 }
+
+func TestActiveShellCacheAndInvalidation(t *testing.T) {
+	run1 := domain.RunID("run_1")
+	run2 := domain.RunID("run_2")
+	proj1 := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:              "thr_1",
+			Title:           "Plan thread",
+			InteractionMode: domain.InteractionModePlan,
+		},
+		Runs: []domain.Run{
+			{ID: run1, ThreadID: "thr_1", Ordinal: 1, Status: domain.RunStatusCompleted},
+		},
+		Plans: []domain.PlanArtifact{
+			{
+				ID:       "plan_1",
+				ThreadID: "thr_1",
+				RunID:    &run1,
+				Kind:     domain.PlanKindProposedPlan,
+				Status:   domain.PlanStatusDraft,
+				Markdown: "## Plan\n1. Cache shell",
+			},
+		},
+	}
+	proj2 := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:    "thr_2",
+			Title: "Second thread",
+		},
+	}
+
+	m := NewModel(nil, WithInitialThread(proj1.Thread.ID))
+	defer m.Close()
+	m.upsertThread(domain.BuildThreadShell(proj2), false)
+	m, _ = m.applyThreadProjection(proj1, 1)
+
+	want1 := domain.BuildThreadShell(*m.activeProj)
+	gotShell := m.activeShell()
+	if gotShell == nil || !reflect.DeepEqual(*gotShell, want1) {
+		t.Fatalf("activeShell() = %+v, want %+v", gotShell, want1)
+	}
+	found, ok := m.findThread(proj1.Thread.ID)
+	if !ok || !reflect.DeepEqual(found, want1) {
+		t.Fatalf("findThread(%q) = (%+v, %v), want (%+v, true)", proj1.Thread.ID, found, ok, want1)
+	}
+	planID, planMD, hasPlan := m.readyPlan()
+	if !hasPlan || planID != "plan_1" || planMD != "## Plan\n1. Cache shell" {
+		t.Fatalf("readyPlan() = (%q, %q, %v), want (plan_1, markdown, true)", planID, planMD, hasPlan)
+	}
+
+	allocs := testing.AllocsPerRun(20, func() {
+		if sh := m.activeShell(); sh == nil || sh.ID != proj1.Thread.ID {
+			t.Fatal("unexpected activeShell")
+		}
+		if sh, ok := m.findThread(proj1.Thread.ID); !ok || sh.ID != proj1.Thread.ID {
+			t.Fatal("unexpected findThread")
+		}
+		if id, _, ok := m.readyPlan(); !ok || id != "plan_1" {
+			t.Fatal("unexpected readyPlan")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("steady-state cached shell reads allocated %.1f times per run, want 0", allocs)
+	}
+
+	updated := proj1
+	updated.Runs = append(slices.Clone(proj1.Runs), domain.Run{
+		ID:       run2,
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusRunning,
+	})
+	m, _ = m.applyThreadProjection(updated, 2)
+	wantUpdated := domain.BuildThreadShell(*m.activeProj)
+	if got := m.activeShell(); got == nil || !reflect.DeepEqual(*got, wantUpdated) {
+		t.Fatalf("activeShell() after update = %+v, want %+v", got, wantUpdated)
+	}
+	if _, _, hasPlan := m.readyPlan(); hasPlan {
+		t.Fatalf("readyPlan() = true while run_2 is active, want false")
+	}
+
+	m, _ = m.selectThread(proj2.Thread.ID)
+	if m.activeProj != nil {
+		t.Fatalf("expected activeProj to be cleared on selectThread")
+	}
+	if got := m.activeShell(); got == nil || got.ID != proj2.Thread.ID {
+		t.Fatalf("activeShell() after selectThread = %+v, want thread %q", got, proj2.Thread.ID)
+	}
+
+	m, _ = m.applyThreadProjection(proj2, 3)
+	m.enterDraftMode()
+	if m.activeProj != nil {
+		t.Fatalf("expected activeProj to be cleared on enterDraftMode")
+	}
+	if got := m.activeShell(); got != nil {
+		t.Fatalf("activeShell() after enterDraftMode = %+v, want nil", got)
+	}
+
+	direct := proj1
+	direct.Thread.Title = "Direct assignment"
+	m.draftMode = false
+	m.activeThreadID = direct.Thread.ID
+	m.activeProj = &direct
+	wantDirect := domain.BuildThreadShell(direct)
+	if got := m.activeShell(); got == nil || !reflect.DeepEqual(*got, wantDirect) {
+		t.Fatalf("activeShell() fallback = %+v, want %+v", got, wantDirect)
+	}
+	if got, ok := m.findThread(direct.Thread.ID); !ok || !reflect.DeepEqual(got, wantDirect) {
+		t.Fatalf("findThread() fallback = (%+v, %v), want (%+v, true)", got, ok, wantDirect)
+	}
+
+	m, _ = m.applyThreadProjection(proj1, 4)
+	replaced := proj1
+	replaced.Thread.Title = "Replaced pointer"
+	m.activeProj = &replaced
+	wantReplaced := domain.BuildThreadShell(replaced)
+	if got := m.activeShell(); got == nil || !reflect.DeepEqual(*got, wantReplaced) {
+		t.Fatalf("activeShell() after direct pointer replacement = %+v, want %+v", got, wantReplaced)
+	}
+}

@@ -136,6 +136,7 @@ type Model struct {
 	doctor          doctorState
 	activeThreadID  domain.ThreadID
 	activeProj      *domain.ThreadProjection
+	activeProjShell *cachedThreadShell
 	activeRevision  uint64
 	lastEventSeq    int64
 	threadLoading   bool
@@ -814,6 +815,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	} else {
 		currentShell = domain.BuildThreadShell(proj)
 	}
+	m.activeProjShell = &cachedThreadShell{proj: m.activeProj, shell: currentShell}
 	m.upsertThread(currentShell, false)
 	var notifyCmd tea.Cmd
 	m.notifications, notifyCmd = m.notifications.observeShell(currentShell, m.defaultConfig.Notifications, m.focused, m.getenv)
@@ -1226,7 +1228,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	m.jump = ""
 	if id != m.activeThreadID {
 		m = m.leaveThread()
-		m.activeProj, m.diff, m.commits = nil, nil, nil
+		m.activeProj, m.activeProjShell, m.diff, m.commits = nil, nil, nil, nil
 		m.timeline = m.timeline.Clear()
 		m.resetThreadViewState()
 	}
@@ -1427,8 +1429,16 @@ func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.
 	})
 }
 
+type cachedThreadShell struct {
+	proj  *domain.ThreadProjection
+	shell domain.ThreadShell
+}
+
 func (m Model) activeShell() *domain.ThreadShell {
 	if m.activeProj != nil {
+		if m.activeProjShell != nil && m.activeProjShell.proj == m.activeProj && m.activeProjShell.shell.ID == m.activeProj.Thread.ID {
+			return &m.activeProjShell.shell
+		}
 		sh := domain.BuildThreadShell(*m.activeProj)
 		return &sh
 	}

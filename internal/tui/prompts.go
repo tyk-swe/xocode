@@ -53,8 +53,8 @@ func (m Model) readyPlan() (string, string, bool) {
 	if m.draftMode || p == nil || p.Thread.InteractionMode != domain.InteractionModePlan {
 		return "", "", false
 	}
-	shell := domain.BuildThreadShell(*p)
-	if shell.ActiveRunID != nil || shell.QueuedRunCount > 0 || shell.LatestRunID == nil {
+	shell := m.activeShell()
+	if shell == nil || shell.ActiveRunID != nil || shell.QueuedRunCount > 0 || shell.LatestRunID == nil {
 		return "", "", false
 	}
 	latest := func(run *domain.RunID) bool { return run != nil && *run == *shell.LatestRunID }
