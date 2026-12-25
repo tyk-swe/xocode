@@ -105,7 +105,9 @@ func (m Model) undoThreadChange() (Model, tea.Cmd) {
 
 func (m Model) findThread(id domain.ThreadID) (domain.ThreadShell, bool) {
 	if m.activeProj != nil && m.activeProj.Thread.ID == id {
-		return domain.BuildThreadShell(*m.activeProj), true
+		if shell := m.activeShell(); shell != nil {
+			return *shell, true
+		}
 	}
 	return m.listedShell(id)
 }
