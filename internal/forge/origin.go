@@ -43,6 +43,7 @@ func ConfiguredForgeOrigins(getenv func(string) string) []string {
 		return nil
 	}
 	raws := []string{
+		getenv("GH_HOST"),
 		getenv("GITLAB_HOST"),
 		getenv("GITEA_CLI_HOST"),
 		getenv("GITEA_INSTANCE_URL"),

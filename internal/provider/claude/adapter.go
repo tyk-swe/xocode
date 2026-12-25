@@ -172,6 +172,7 @@ func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput
 		threadID:      input.ThreadID,
 		cwd:           cwd,
 		model:         model,
+		sessionEnv:    maps.Clone(input.Env),
 		runtimePolicy: input.RuntimePolicy,
 		nativeSessID:  strings.TrimSpace(input.InitialNativeThread),
 		attached:      make(map[string]struct{}),
@@ -413,6 +414,7 @@ type Session struct {
 	threadID        domain.ThreadID
 	cwd             string
 	model           string
+	sessionEnv      map[string]string
 	appliedModel    string
 	appliedSettings map[string]any
 	runtimePolicy   provider.RuntimePolicy
@@ -553,7 +555,7 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput) (*Client, er
 		Binary:          s.adapter.cfg.Binary,
 		ExtraArgs:       s.adapter.cfg.ExtraArgs,
 		CWD:             cwd,
-		Env:             s.adapter.cfg.Env,
+		Env:             provider.MergeSessionEnv(s.adapter.cfg.Env, s.sessionEnv),
 		Model:           model,
 		Effort:          launchEffort,
 		Settings:        launchSettings,

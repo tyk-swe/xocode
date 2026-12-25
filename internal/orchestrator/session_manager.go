@@ -29,8 +29,11 @@ type managedSession struct {
 	closed     bool
 }
 
+type SessionEnvResolver func(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error)
+
 type SessionManager struct {
 	tools                    ToolGateway
+	sessionEnv               SessionEnvResolver
 	engineContext            func() context.Context
 	ingestEvents             func(context.Context, []provider.ProviderEvent) error
 	recordPersistenceFailure func(error)
@@ -45,9 +48,10 @@ type SessionManager struct {
 	pumpWG sync.WaitGroup
 }
 
-func newSessionManager(engine *Engine, tools ToolGateway) *SessionManager {
+func newSessionManager(engine *Engine, tools ToolGateway, sessionEnv SessionEnvResolver) *SessionManager {
 	return &SessionManager{
 		tools:                    tools,
+		sessionEnv:               sessionEnv,
 		engineContext:            engine.engineContext,
 		ingestEvents:             engine.Runtime.ingestProviderEvents,
 		recordPersistenceFailure: engine.recordPersistenceFailure,
@@ -148,6 +152,17 @@ func (m *SessionManager) EnsureSession(
 	m.mu.RUnlock()
 
 	input.ProviderSessionID = cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
+	if m.sessionEnv != nil && input.RuntimePolicy.Cwd != "" {
+		resolvedEnv, err := m.sessionEnv(ctx, adapter.InstanceID(), input.RuntimePolicy.Cwd)
+		if err != nil {
+			return nil, false, fmt.Errorf("resolve session environment (%s): %w", adapter.InstanceID(), err)
+		}
+		if len(resolvedEnv) > 0 {
+			merged := maps.Clone(resolvedEnv)
+			maps.Copy(merged, input.Env)
+			input.Env = merged
+		}
+	}
 	var preGranted *provider.ToolServer
 	if input.Tools == nil && m.tools != nil && input.AppThread != nil && adapter.Driver().SpeaksACP() && adapter.Capabilities().Tools.SupportsMCPTools {
 		if granted, ok := m.tools.Grant(ToolGrantRequest{

@@ -16,12 +16,37 @@ xocode never stores a host token. It reads tokens from the environment variables
 
 | Host | Environment variables |
 | --- | --- |
+| GitHub | `GH_TOKEN` or `GITHUB_TOKEN` (with `GH_HOST` and `GH_ENTERPRISE_TOKEN` for GitHub Enterprise Server) |
 | GitLab | `GITLAB_TOKEN` with `GITLAB_HOST` (a bare host means `https://`; without `GITLAB_HOST`, the token is for `gitlab.com`) |
 | Forgejo | `GITEA_TOKEN` with `GITEA_INSTANCE_URL` or `GITEA_CLI_HOST`, as `gt` reads them |
 | Azure DevOps | `AZURE_DEVOPS_EXT_PAT` on `dev.azure.com`, as `az devops` reads it |
 | Bitbucket Cloud | `BITBUCKET_TOKEN` (an API token or access token) |
 
 Otherwise xocode asks Git's credential helper for the login it keeps for that host, which is available once you have pushed over HTTPS with a token. A token is only sent to the host it belongs to, and for Azure DevOps on `dev.azure.com` also to its identity service at `vssps.dev.azure.com` to look up a reviewer.
+
+## Several GitHub accounts
+
+When you have multiple GitHub accounts logged into `gh`, you can map hosts, owners, and repositories to `gh` usernames in `~/.xocode/config.toml` so xocode selects the right identity automatically without running `gh auth switch`:
+
+```toml
+[github.accounts.hosts]
+"github.com" = "personal-dev"
+"github.enterprise.local" = "corp-dev"
+
+[github.accounts.owners]
+acme-corp = "work-dev"
+
+[github.accounts.repos]
+"acme-corp/special-fork" = "contractor-dev"
+```
+
+You can also override the account for a single repository in its `xocode.toml`:
+
+```toml
+github_account = "work-dev"
+```
+
+Account selection is case-insensitive and follows strict precedence from most specific to least specific: `xocode.toml` `github_account`, exact `owner/repo` in `config.toml`, `owner` in `config.toml`, `host` in `config.toml`, and finally the active `gh` login. When a rule matches, xocode resolves the token on demand via `gh auth token --hostname <host> --user <account>`, caches it briefly in memory, applies `GH_TOKEN` (and `GH_HOST` for GitHub Enterprise Server) to its own `gh` calls, and injects it into spawned coding agent sessions unless the provider's `[providers.<id>.env]` explicitly sets `GH_TOKEN` or `GITHUB_TOKEN`.
 
 ## Host capability limits
 

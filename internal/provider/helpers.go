@@ -94,6 +94,78 @@ func EnsureBaseEnv(env []string) []string {
 	return MergeEnv(os.Environ(), overrides)
 }
 
+func HasExplicitGitHubToken(env []string) bool {
+	for _, entry := range env {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || strings.TrimSpace(val) == "" {
+			continue
+		}
+		if key == "GH_TOKEN" || key == "GITHUB_TOKEN" {
+			return true
+		}
+	}
+	return false
+}
+
+func HasExplicitGitHubTokenMap(env map[string]string) bool {
+	return strings.TrimSpace(env["GH_TOKEN"]) != "" || strings.TrimSpace(env["GITHUB_TOKEN"]) != ""
+}
+
+func isGitHubRoutingEnvKey(key string) bool {
+	return key == "GH_TOKEN" || key == "GITHUB_TOKEN" || key == "GH_HOST"
+}
+
+func MergeSessionEnv(providerEnv []string, sessionEnv map[string]string) []string {
+	if len(sessionEnv) == 0 {
+		return providerEnv
+	}
+	skipGitHub := HasExplicitGitHubToken(providerEnv)
+	merged := make(map[string]string, len(sessionEnv)+len(providerEnv))
+	for k, v := range sessionEnv {
+		if skipGitHub && isGitHubRoutingEnvKey(k) {
+			continue
+		}
+		merged[k] = v
+	}
+	if len(merged) == 0 {
+		return providerEnv
+	}
+	for _, entry := range providerEnv {
+		if key, val, ok := strings.Cut(entry, "="); ok {
+			merged[key] = val
+		}
+	}
+	out := make([]string, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, k+"="+v)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func MergeSessionEnvMap(providerEnv, sessionEnv map[string]string) map[string]string {
+	if len(sessionEnv) == 0 {
+		return providerEnv
+	}
+	skipGitHub := HasExplicitGitHubTokenMap(providerEnv)
+	out := make(map[string]string, len(providerEnv)+len(sessionEnv))
+	added := false
+	for k, v := range sessionEnv {
+		if skipGitHub && isGitHubRoutingEnvKey(k) {
+			continue
+		}
+		out[k] = v
+		added = true
+	}
+	if !added {
+		return providerEnv
+	}
+	for k, v := range providerEnv {
+		out[k] = v
+	}
+	return out
+}
+
 func WithLocalNoProxy(env []string) []string {
 	base := EnsureBaseEnv(env)
 	if len(base) == 0 {

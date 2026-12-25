@@ -466,6 +466,44 @@ func TestProbeVersionFallsBackWithoutSubcommandExtraArgs(t *testing.T) {
 	}
 }
 
+func TestMergeSessionEnvRespectsExplicitProviderGitHubToken(t *testing.T) {
+	t.Parallel()
+
+	routed := map[string]string{
+		"GH_TOKEN": "gho_routed",
+		"GH_HOST":  "ghe.corp.local",
+	}
+
+	// No explicit provider token: routed GH_TOKEN and GH_HOST are injected.
+	got := provider.MergeSessionEnv([]string{"FOO=bar"}, routed)
+	want := []string{"FOO=bar", "GH_HOST=ghe.corp.local", "GH_TOKEN=gho_routed"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("MergeSessionEnv without override = %v, want %v", got, want)
+	}
+
+	// Explicit GH_TOKEN in provider config wins and suppresses routed GH_TOKEN/GH_HOST.
+	gotGH := provider.MergeSessionEnv([]string{"GH_TOKEN=bot_token", "FOO=bar"}, routed)
+	if !strings.Contains(strings.Join(gotGH, ","), "GH_TOKEN=bot_token") || strings.Contains(strings.Join(gotGH, ","), "gho_routed") || strings.Contains(strings.Join(gotGH, ","), "GH_HOST=") {
+		t.Fatalf("MergeSessionEnv with explicit GH_TOKEN = %v", gotGH)
+	}
+
+	// Explicit GITHUB_TOKEN in provider config wins and suppresses routed GH_TOKEN/GH_HOST.
+	gotGitHub := provider.MergeSessionEnv([]string{"GITHUB_TOKEN=bot_github_token"}, routed)
+	if !strings.Contains(strings.Join(gotGitHub, ","), "GITHUB_TOKEN=bot_github_token") || strings.Contains(strings.Join(gotGitHub, ","), "GH_TOKEN=") || strings.Contains(strings.Join(gotGitHub, ","), "GH_HOST=") {
+		t.Fatalf("MergeSessionEnv with explicit GITHUB_TOKEN = %v", gotGitHub)
+	}
+
+	// Map variant for ACP adapters.
+	gotMap := provider.MergeSessionEnvMap(map[string]string{"FOO": "bar"}, routed)
+	if gotMap["GH_TOKEN"] != "gho_routed" || gotMap["GH_HOST"] != "ghe.corp.local" || gotMap["FOO"] != "bar" {
+		t.Fatalf("MergeSessionEnvMap without override = %+v", gotMap)
+	}
+	gotMapOverride := provider.MergeSessionEnvMap(map[string]string{"GITHUB_TOKEN": "bot_github_token"}, routed)
+	if gotMapOverride["GITHUB_TOKEN"] != "bot_github_token" || gotMapOverride["GH_TOKEN"] != "" || gotMapOverride["GH_HOST"] != "" {
+		t.Fatalf("MergeSessionEnvMap with explicit GITHUB_TOKEN = %+v", gotMapOverride)
+	}
+}
+
 func BenchmarkTextDeltaCoalescerStreaming(b *testing.B) {
 	chunk := strings.Repeat("a", 150)
 	const flushes = 400

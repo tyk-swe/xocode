@@ -129,6 +129,7 @@ type App struct {
 	secrets         *secrets.Store
 	http            *http.Client
 	traceHTTP       *http.Client
+	githubAccounts  *forge.GitHubAccountResolver
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
 	prGuides        *forge.GuideRunner
@@ -241,10 +242,15 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, secrets.NewOnePassword(os.Getenv)); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	a.githubAccounts = forge.NewGitHubAccountResolver("gh", func() config.GitHubAccountsConfig {
+		return a.Config().GitHub.Accounts
+	})
 	if oc.forgeClient != nil {
 		a.forgeClient = oc.forgeClient
 	} else {
-		a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
+		gh := forge.NewGitHubClient()
+		gh.Accounts = a.githubAccounts
+		a.forgeClient = forge.NewRouter(gh, a.http, forge.HostCredentials(os.Getenv))
 	}
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
@@ -263,6 +269,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		Tools:              a.tools,
 		TextGen:            a.textGen,
 		GlobalHooks:        func() []config.HookConfig { return a.Config().Hooks },
+		SessionEnv:         a.resolveSessionEnv,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
@@ -1009,6 +1016,16 @@ func buildRegistry(cfg config.Config, extra []provider.ProviderAdapter) (*provid
 	return reg, nil
 }
 
+func (a *App) resolveSessionEnv(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error) {
+	if a == nil || a.githubAccounts == nil || strings.TrimSpace(cwd) == "" {
+		return nil, nil
+	}
+	if prov, ok := a.Config().Providers[instanceID]; ok && provider.HasExplicitGitHubTokenMap(prov.Env) {
+		return nil, nil
+	}
+	return a.githubAccounts.ResolveEnv(ctx, cwd, forge.Remote{})
+}
+
 func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provider.ProviderAdapter, error) {
 	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
@@ -1018,7 +1035,10 @@ func buildAdapters(cfg config.Config, extra []provider.ProviderAdapter) ([]provi
 		}
 		var env []string
 		if len(p.Env) > 0 {
-			env = provider.MergeEnv(nil, p.Env)
+			env = make([]string, 0, len(p.Env))
+			for _, k := range slices.Sorted(maps.Keys(p.Env)) {
+				env = append(env, k+"="+p.Env[k])
+			}
 		}
 		var adapter provider.ProviderAdapter
 		switch p.Driver {

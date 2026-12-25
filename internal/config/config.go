@@ -588,6 +588,19 @@ func (c CompactionConfig) EffectiveHandoffTokenCap() int {
 	return c.HandoffTokenCap
 }
 
+type GitHubAccountsConfig struct {
+	Hosts  map[string]string `toml:"hosts,omitempty" json:"hosts,omitempty"`
+	Owners map[string]string `toml:"owners,omitempty" json:"owners,omitempty"`
+	Repos  map[string]string `toml:"repos,omitempty" json:"repos,omitempty"`
+}
+
+func (g GitHubAccountsConfig) IsEmpty() bool {
+	return len(g.Hosts) == 0 && len(g.Owners) == 0 && len(g.Repos) == 0
+}
+
+type GitHubConfig struct {
+	Accounts GitHubAccountsConfig `toml:"accounts,omitempty" json:"accounts,omitempty"`
+}
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -608,6 +621,7 @@ type Config struct {
 	TUI                         TUIConfig                                            `toml:"tui,omitempty" json:"tui,omitempty"`
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
+	GitHub                      GitHubConfig                                         `toml:"github,omitempty" json:"github,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
@@ -810,6 +824,10 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 		AllowLocalWebhooks: parsed.MCP.AllowLocalWebhooks,
 	}
 	if err := validateExternalMCP(cfg.MCP); err != nil {
+		return Config{}, err
+	}
+	cfg.GitHub = normalizeGitHubConfig(parsed.GitHub)
+	if err := validateGitHubConfig(cfg.GitHub); err != nil {
 		return Config{}, err
 	}
 	cfg.Server = ServerConfig{
@@ -1163,6 +1181,85 @@ func validateTUI(t TUIConfig) error {
 	}
 	return nil
 }
+
+func ValidateGitHubAccountName(raw string) error {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return errors.New("GitHub account name must not be empty")
+	}
+	if strings.HasPrefix(name, "-") || strings.ContainsAny(name, " \t\r\n\x00/\\") {
+		return fmt.Errorf("invalid GitHub account name %q", raw)
+	}
+	return nil
+}
+
+func normalizeGitHubAccountMap(src map[string]string) map[string]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(src))
+	for k, v := range src {
+		out[strings.TrimSpace(k)] = strings.TrimSpace(v)
+	}
+	return out
+}
+
+func normalizeGitHubConfig(g GitHubConfig) GitHubConfig {
+	return GitHubConfig{
+		Accounts: GitHubAccountsConfig{
+			Hosts:  normalizeGitHubAccountMap(g.Accounts.Hosts),
+			Owners: normalizeGitHubAccountMap(g.Accounts.Owners),
+			Repos:  normalizeGitHubAccountMap(g.Accounts.Repos),
+		},
+	}
+}
+
+func validateGitHubConfig(g GitHubConfig) error {
+	checkMap := func(section string, entries map[string]string, validateKey func(string) error) error {
+		seen := make(map[string]string, len(entries))
+		for rawKey, rawAccount := range entries {
+			key := strings.TrimSpace(rawKey)
+			if err := validateKey(key); err != nil {
+				return fmt.Errorf("invalid github.accounts.%s key %q: %w", section, rawKey, err)
+			}
+			lower := strings.ToLower(key)
+			if prev, dup := seen[lower]; dup {
+				return fmt.Errorf("duplicate github.accounts.%s entry %q conflicts with %q", section, rawKey, prev)
+			}
+			seen[lower] = rawKey
+			if err := ValidateGitHubAccountName(rawAccount); err != nil {
+				return fmt.Errorf("invalid github.accounts.%s[%q]: %w", section, rawKey, err)
+			}
+		}
+		return nil
+	}
+	if err := checkMap("hosts", g.Accounts.Hosts, func(key string) error {
+		if key == "" || strings.HasPrefix(key, "-") || strings.ContainsAny(key, " \t\r\n\x00/\\?#@") {
+			return errors.New("expected a GitHub hostname")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := checkMap("owners", g.Accounts.Owners, func(key string) error {
+		if key == "" || strings.HasPrefix(key, "-") || strings.ContainsAny(key, " \t\r\n\x00/\\?#@") {
+			return errors.New("expected a GitHub owner name")
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return checkMap("repos", g.Accounts.Repos, func(key string) error {
+		owner, repo, ok := strings.Cut(key, "/")
+		if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") ||
+			strings.HasPrefix(owner, "-") || strings.HasPrefix(repo, "-") ||
+			strings.ContainsAny(key, " \t\r\n\x00\\?#@") {
+			return errors.New("expected owner/repo")
+		}
+		return nil
+	})
+}
+
 func Validate(cfg Config) error {
 	if err := validateSettlement(cfg.Settlement); err != nil {
 		return err
@@ -1177,6 +1274,9 @@ func Validate(cfg Config) error {
 		return err
 	}
 	if err := validateExternalMCP(cfg.MCP); err != nil {
+		return err
+	}
+	if err := validateGitHubConfig(cfg.GitHub); err != nil {
 		return err
 	}
 	if err := validateRemoteAndDiagnostics(cfg.Server, cfg.Diagnostics, cfg.PairingTokens, cfg.Peers); err != nil {
@@ -1536,5 +1636,12 @@ func (c Config) Clone() Config {
 	out.DisabledSkills = slices.Clone(c.DisabledSkills)
 	out.Hooks = slices.Clone(c.Hooks)
 	out.TUI.Keybindings = slices.Clone(c.TUI.Keybindings)
+	out.GitHub = GitHubConfig{
+		Accounts: GitHubAccountsConfig{
+			Hosts:  maps.Clone(c.GitHub.Accounts.Hosts),
+			Owners: maps.Clone(c.GitHub.Accounts.Owners),
+			Repos:  maps.Clone(c.GitHub.Accounts.Repos),
+		},
+	}
 	return out
 }

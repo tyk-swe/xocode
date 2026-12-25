@@ -159,6 +159,7 @@ type RepoConfig struct {
 	DefaultStartFromOrigin *bool                     `toml:"default_start_from_origin,omitempty" json:"defaultStartFromOrigin,omitempty"`
 	WorktreeSubmodules     *bool                     `toml:"worktree_submodules,omitempty" json:"worktreeSubmodules,omitempty"`
 	WorktreeSparsePatterns string                    `toml:"worktree_sparse_patterns_path,omitempty" json:"worktreeSparsePatternsPath,omitempty"`
+	GitHubAccount          string                    `toml:"github_account,omitempty" json:"githubAccount,omitempty"`
 	Instructions           RepoInstructions          `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
 	Hooks                  []HookConfig              `toml:"hooks,omitempty" json:"hooks,omitempty"`
@@ -246,6 +247,11 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must stay within the repository", sparse)
 		}
 	}
+	if cfg.GitHubAccount != "" {
+		if err := ValidateGitHubAccountName(cfg.GitHubAccount); err != nil {
+			return fmt.Errorf("xocode.toml github_account: %w", err)
+		}
+	}
 	if strings.TrimSpace(cfg.Instructions.Inline) != "" && len(cfg.Instructions.Globs) > 0 {
 		return fmt.Errorf("xocode.toml instructions cannot specify both inline text and file patterns")
 	}
@@ -285,6 +291,7 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	parsed.DefaultProvider = domain.ProviderInstanceID(strings.TrimSpace(string(parsed.DefaultProvider)))
 	parsed.DefaultModel = strings.TrimSpace(parsed.DefaultModel)
 	parsed.WorktreeSparsePatterns = strings.TrimSpace(parsed.WorktreeSparsePatterns)
+	parsed.GitHubAccount = strings.TrimSpace(parsed.GitHubAccount)
 	parsed.Hooks = NormalizeHooks(parsed.Hooks)
 	if err := ValidateRepoConfig(parsed); err != nil {
 		return RepoConfig{}, "", true, err

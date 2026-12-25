@@ -271,7 +271,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		Command: a.cfg.Command,
 		Args:    a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
 		Cwd:     cwd,
-		Env:     mergeToolEnv(a.cfg.Env, openTools),
+		Env:     mergeToolEnv(provider.MergeSessionEnvMap(a.cfg.Env, input.Env), openTools),
 	})
 	if err != nil {
 		return nil, &provider.AdapterError{

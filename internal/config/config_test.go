@@ -846,7 +846,6 @@ func TestInitAndDefaultSaveKeepProviderImplicit(t *testing.T) {
 		t.Fatalf("expected explicit claude default preserved, got provider=%q explicit=%+v", loadedClaude.Defaults.Provider, loadedClaude.Explicit)
 	}
 }
-
 func TestCompactionConfigDefaultsAndValidation(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -911,7 +910,6 @@ handoff_token_cap = 8192
 		})
 	}
 }
-
 func TestTUIConfigParsingValidationAndRoundTrip(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -998,5 +996,86 @@ when = "!diffOpen && composerEmpty"
 	invalidCfg.TUI.SendShortcut = "shift+enter"
 	if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
 		t.Fatalf("expected Validate error for invalid send_shortcut, got %v", err)
+	}
+}
+
+func TestGitHubAccountsConfigParseValidateCloneAndRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	raw := `
+[github.accounts.hosts]
+"github.com" = "personal-dev"
+"github.corp.local" = "corp-dev"
+
+[github.accounts.owners]
+acme-corp = "work-dev"
+
+[github.accounts.repos]
+"acme-corp/special-fork" = "contractor-dev"
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+
+	if got := cfg.GitHub.Accounts.Hosts["github.com"]; got != "personal-dev" {
+		t.Fatalf("hosts[github.com] = %q, want personal-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Owners["acme-corp"]; got != "work-dev" {
+		t.Fatalf("owners[acme-corp] = %q, want work-dev", got)
+	}
+	if got := cfg.GitHub.Accounts.Repos["acme-corp/special-fork"]; got != "contractor-dev" {
+		t.Fatalf("repos[acme-corp/special-fork] = %q, want contractor-dev", got)
+	}
+
+	cloned := cfg.Clone()
+	cloned.GitHub.Accounts.Owners["acme-corp"] = "mutated"
+	if cfg.GitHub.Accounts.Owners["acme-corp"] != "work-dev" {
+		t.Fatalf("Clone aliased GitHub.Accounts.Owners: got %q", cfg.GitHub.Accounts.Owners["acme-corp"])
+	}
+
+	roundTripDir := t.TempDir()
+	cfg.HomeDir = roundTripDir
+	check.NoError(t, Save(cfg), "Save")
+	reloaded, err := LoadFromDir(roundTripDir)
+	check.NoError(t, err, "LoadFromDir roundtrip")
+	if reloaded.GitHub.Accounts.Repos["acme-corp/special-fork"] != "contractor-dev" ||
+		reloaded.GitHub.Accounts.Owners["acme-corp"] != "work-dev" ||
+		reloaded.GitHub.Accounts.Hosts["github.corp.local"] != "corp-dev" {
+		t.Fatalf("round-trip lost GitHub accounts: %+v", reloaded.GitHub.Accounts)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		toml    string
+		wantErr string
+	}{
+		{
+			name:    "invalid repo format",
+			toml:    "[github.accounts.repos]\n\"missing-slash\" = \"user1\"\n",
+			wantErr: "expected owner/repo",
+		},
+		{
+			name:    "invalid account flag",
+			toml:    "[github.accounts.owners]\nacme = \"--evil\"\n",
+			wantErr: "invalid GitHub account name",
+		},
+		{
+			name:    "case-insensitive duplicate owner",
+			toml:    "[github.accounts.owners]\nAcme = \"u1\"\nacme = \"u2\"\n",
+			wantErr: "duplicate github.accounts.owners",
+		},
+		{
+			name:    "invalid host with slash",
+			toml:    "[github.accounts.hosts]\n\"https://github.com\" = \"u1\"\n",
+			wantErr: "expected a GitHub hostname",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Parse(t.TempDir(), []byte(tc.toml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Parse(%s): got err=%v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
 	}
 }

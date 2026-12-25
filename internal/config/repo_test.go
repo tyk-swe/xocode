@@ -677,3 +677,30 @@ blocking = true
 		}
 	})
 }
+
+func TestRepoConfigGitHubAccount(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("github_account = \"  work-dev  \"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, hash, found, err := config.LoadRepoConfig(dir)
+	if err != nil {
+		t.Fatalf("LoadRepoConfig: %v", err)
+	}
+	if !found || cfg.GitHubAccount != "work-dev" {
+		t.Fatalf("got found=%v github_account=%q, want true / work-dev", found, cfg.GitHubAccount)
+	}
+	if hash != "" {
+		t.Fatalf("github_account must not require script trust hash, got %q", hash)
+	}
+
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, config.RepoConfigFileName), []byte("github_account = \"--bad\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := config.LoadRepoConfig(badDir); err == nil || !strings.Contains(err.Error(), "github_account") {
+		t.Fatalf("expected invalid github_account error, got %v", err)
+	}
+}

@@ -33,6 +33,13 @@ func HostCredentials(getenv func(string) string) CredentialLookup {
 
 func envToken(getenv func(string) string, remote Remote) string {
 	switch remote.Kind {
+	case KindGitHub:
+		host := cmp.Or(getenv("GH_HOST"), "github.com")
+		token := cmp.Or(getenv("GH_TOKEN"), getenv("GITHUB_TOKEN"))
+		if !strings.EqualFold(host, "github.com") {
+			token = cmp.Or(getenv("GH_ENTERPRISE_TOKEN"), token)
+		}
+		return tokenForHost(remote, host, token)
 	case KindGitLab:
 		return tokenForHost(remote, cmp.Or(getenv("GITLAB_HOST"), "gitlab.com"), getenv("GITLAB_TOKEN"))
 	case KindBitbucket:

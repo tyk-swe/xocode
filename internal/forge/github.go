@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -23,11 +24,34 @@ import (
 const ghTimeout = 30 * time.Second
 
 type GitHubClient struct {
-	Binary string
+	Binary   string
+	Accounts *GitHubAccountResolver
 }
 
 func NewGitHubClient() *GitHubClient {
 	return &GitHubClient{Binary: "gh"}
+}
+
+func remoteForPRTarget(target PullRequestIdentity) Remote {
+	host, repo := target.Host, target.Repository
+	if (host == "" || repo == "") && target.URL != "" {
+		if parsed, err := ParsePullRequestURL(target.URL); err == nil {
+			host = cmp.Or(host, parsed.Host)
+			repo = cmp.Or(repo, parsed.Repository)
+		}
+	}
+	if host == "" && repo == "" {
+		return Remote{}
+	}
+	return Remote{Kind: KindGitHub, Host: host, Repository: repo}
+}
+
+func remoteForIssueRef(keyOrURL string) Remote {
+	host, scope, _, err := ParseIssueURL(strings.TrimSpace(keyOrURL))
+	if err != nil || (host == "" && scope == "") {
+		return Remote{}
+	}
+	return Remote{Kind: KindGitHub, Host: host, Repository: scope}
 }
 
 func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([]byte, error) {
@@ -36,11 +60,22 @@ func (g *GitHubClient) runGH(ctx context.Context, cwd string, args ...string) ([
 
 func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []byte, args ...string) ([]byte, error) {
 	bin := cmp.Or(g.Binary, "gh")
+	var authEnv map[string]string
+	if g.Accounts != nil {
+		var err error
+		authEnv, err = g.Accounts.ResolveEnv(ctx, cwd, githubRemoteFromContext(ctx))
+		if err != nil {
+			return nil, err
+		}
+	}
 	runCtx, cancel := context.WithTimeout(ctx, ghTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	if cwd != "" {
 		cmd.Dir = cwd
+	}
+	if len(authEnv) > 0 {
+		cmd.Env = mergeGitHubCommandEnv(os.Environ(), authEnv)
 	}
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
@@ -53,6 +88,9 @@ func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []b
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
+		}
+		if token := authEnv["GH_TOKEN"]; token != "" {
+			msg = redactSecret(msg, token)
 		}
 		return stdout.Bytes(), fmt.Errorf("gh %s: %s", strings.Join(args, " "), msg)
 	}
@@ -356,6 +394,7 @@ func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, ru
 }
 
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(target))
 	args, err := prArgs("view", target)
 	if err != nil {
 		return PullRequestReadResult{}, err
@@ -738,6 +777,7 @@ func (p ghPullRequest) hasMoreChecks() bool {
 }
 
 func (g *GitHubClient) ReadPRs(ctx context.Context, cwd string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(batch.PullRequestIdentity))
 	owner, name, err := validateGitHubRepo(batch.Repository)
 	if err != nil {
 		return nil, err
@@ -909,6 +949,7 @@ func (g *GitHubClient) CreatePR(ctx context.Context, in CreatePRInput) (CreatePR
 }
 
 func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequestIdentity, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(in.Target))
 	ref, err := prRefArg(in.Target)
 	if err != nil {
 		return PullRequestIdentity{}, err
@@ -957,6 +998,7 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 }
 
 func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullRequestIdentity, reviewThreadID, body string, resolved *bool) (bool, *bool, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(target))
 	replied := false
 	if body != "" {
 		if reviewThreadID != "" {
@@ -1000,6 +1042,7 @@ func (g *GitHubClient) RespondPR(ctx context.Context, cwd string, target PullReq
 }
 
 func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequestIdentity, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(in.Target))
 	target := in.Target
 	if in.ExpectedHeadSHA != "" || (len(in.Comments) > 0 && (target.Repository == "" || target.Number == 0)) {
 		cur, err := g.ReadPR(ctx, in.Cwd, target, nil)
@@ -1109,6 +1152,7 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 }
 
 func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullRequestIdentity, *domain.PullRequestState, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(in.Target))
 	if in.ExpectedHeadSHA != "" {
 		cur, err := g.ReadPR(ctx, in.Cwd, in.Target, nil)
 		if err != nil {
@@ -1153,6 +1197,7 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 type ghCheckLink struct{ Name, State, Link string }
 
 func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullRequestIdentity, check string, tailLines int) ([]CheckLogEntry, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(target))
 	if tailLines <= 0 {
 		tailLines = 200
 	}
@@ -1212,6 +1257,7 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 }
 
 func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error) {
+	ctx = withGitHubRemote(ctx, remoteForPRTarget(target))
 	args, err := prArgs("checks", target)
 	if err != nil {
 		return nil, err
@@ -1305,6 +1351,7 @@ func (g *GitHubClient) ListIssues(ctx context.Context, cwd, state, query string,
 }
 
 func (g *GitHubClient) ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error) {
+	ctx = withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	ref, err := validateGitHubIssueRef(keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
@@ -1373,6 +1420,7 @@ func (g *GitHubClient) CreateIssue(ctx context.Context, cwd, title, body string,
 }
 
 func (g *GitHubClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
+	ctx = withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	if internal {
 		return IssueItem{}, unsupported(KindGitHub, "internal-only issue comments")
 	}
@@ -1387,6 +1435,7 @@ func (g *GitHubClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body str
 }
 
 func (g *GitHubClient) SetIssueState(ctx context.Context, cwd, keyOrURL, state string) (IssueItem, error) {
+	ctx = withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	ref, err := validateGitHubIssueRef(keyOrURL)
 	if err != nil {
 		return IssueItem{}, err
