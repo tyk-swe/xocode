@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image/color"
 	"slices"
 	"strings"
 
@@ -253,6 +254,10 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.finishFeedback(), nil
 
+	case "b":
+		if !m.diff.view.CanShowList() {
+			return m.openDiffFiles()
+		}
 	case "d":
 		if m.diff.source.public {
 			return m, m.setToast(toastError, "Close the PR review to change source")
@@ -331,6 +336,70 @@ func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m.withDiffView(m.diff.view.Click(mouse.X, mouse.Y-diffBodyTop)), nil
 	}
 	return m, nil
+}
+
+func (m Model) openDiffFiles() (Model, tea.Cmd) {
+	return m.openList("Changed files", dialog.Medium, listSource{items: Model.diffFileItems})
+}
+
+func (m Model) diffFileItems() []dialog.Item[intent] {
+	if m.diff == nil {
+		return nil
+	}
+	files := m.diff.view.Files()
+	selected := m.diff.view.SelectedFile()
+	items := make([]dialog.Item[intent], len(files))
+	for i, file := range files {
+		title := ui.Sanitize(file.Path)
+		if file.PreviousPath != "" {
+			title = ui.Sanitize(file.PreviousPath) + " -> " + title
+		}
+		letter, markerColor := diffFileStatus(m.palette, file.Status)
+		fileIndex := i
+		items[i] = dialog.Item[intent]{
+			Key:         fmt.Sprintf("%d:%s", i, file.Path),
+			Title:       title,
+			Hint:        diffFileCounts(file),
+			Marker:      letter,
+			MarkerColor: markerColor,
+			Current:     i == selected,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				if m.diff == nil {
+					return m, nil
+				}
+				return m.withDiffView(m.diff.view.SelectFile(fileIndex)), nil
+			},
+		}
+	}
+	return items
+}
+
+func diffFileStatus(palette ui.Palette, status checkpoint.FileChangeStatus) (string, color.Color) {
+	switch status {
+	case checkpoint.FileAdded:
+		return "A", palette.Success
+	case checkpoint.FileDeleted:
+		return "D", palette.Error
+	case checkpoint.FileRenamed:
+		return "R", palette.Warning
+	case checkpoint.FileCopied:
+		return "C", palette.Warning
+	default:
+		return "M", palette.Warning
+	}
+}
+
+func diffFileCounts(file diffview.File) string {
+	switch {
+	case file.Added > 0 && file.Removed > 0:
+		return fmt.Sprintf("+%d -%d", file.Added, file.Removed)
+	case file.Added > 0:
+		return fmt.Sprintf("+%d", file.Added)
+	case file.Removed > 0:
+		return fmt.Sprintf("-%d", file.Removed)
+	default:
+		return ""
+	}
 }
 
 func (m Model) openDiffSources() (Model, tea.Cmd) {
@@ -493,7 +562,31 @@ func (m Model) diffSearchBar(width int) string {
 }
 
 func (m Model) diffHints(width int) string {
-	hints := [][2]string{{"esc", "back"}, {"/", "search"}, {"o", "open"}, {"v", "select"}, {"c", "comment"}, {"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))}, {"d", "source"}}
+	if m.diff.view.Selecting() {
+		badge := ui.Fg(m.palette.Build).Bold(true).Render("SELECT")
+		hints := [][2]string{{"j/k", "extend"}, {"c", "comment"}, {"v", "clear"}, {"esc", "cancel"}}
+		parts := make([]string, 0, len(hints)+1)
+		parts = append(parts, badge)
+		for _, hint := range hints {
+			parts = append(parts, keyHint(m.palette, hint[0], hint[1]))
+		}
+		return ui.Truncate(strings.Join(parts, "   "), width)
+	}
+	fileListLabel := "file list"
+	if !m.diff.view.CanShowList() {
+		fileListLabel = "files"
+	}
+	hints := [][2]string{
+		{"esc", "back"},
+		{"/", "search"},
+		{"b", fileListLabel},
+		{"j/k", "move"},
+		{"v", "select"},
+		{"c", "comment"},
+		{"o", "open"},
+		{"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))},
+		{"d", "source"},
+	}
 	if m.diff.failure != "" {
 		hints = append([][2]string{{"R", "retry"}}, hints...)
 	}
@@ -515,8 +608,7 @@ func (m Model) diffHints(width int) string {
 		}
 		hints = append(hints, [2]string{"w", wsLabel})
 	}
-	hints = append(hints, [2]string{"j/k", "scroll"}, [2]string{"n/p", "file"}, [2]string{"]/[", "hunk"},
-		[2]string{"s", "single file"}, [2]string{"b", "file list"})
+	hints = append(hints, [2]string{"n/p", "file"}, [2]string{"]/[", "hunk"}, [2]string{"s", "single file"})
 	parts := make([]string, len(hints))
 	for i, hint := range hints {
 		parts[i] = keyHint(m.palette, hint[0], hint[1])

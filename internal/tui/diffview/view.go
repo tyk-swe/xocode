@@ -36,7 +36,7 @@ type View struct {
 	matches        []searchMatch
 	matchIndex     int
 	lineRows       map[lineKey]int
-	body           []string
+	rows           []bodyRow
 	fileStarts     []int
 	hunkStarts     []int
 }
@@ -105,9 +105,9 @@ func (v View) Key(key string) (View, bool) {
 	case "ctrl+u":
 		return v.Scroll(-v.height / 2), true
 	case "g", "home":
-		return v.Scroll(-len(v.body)), true
+		return v.Scroll(-len(v.rows)), true
 	case "G", "end":
-		return v.Scroll(len(v.body)), true
+		return v.Scroll(len(v.rows)), true
 	case "n":
 		return v.selectFile(v.selected + 1), true
 	case "p":
@@ -131,7 +131,9 @@ func (v View) Key(key string) (View, bool) {
 }
 
 func (v View) Scroll(delta int) View {
-	v.cursor, v.selecting = -1, false
+	if !v.selecting {
+		v.cursor = -1
+	}
 	v.offset = v.clampOffset(v.offset + delta)
 	if !v.single {
 		for i, start := range v.fileStarts {
@@ -141,6 +143,22 @@ func (v View) Scroll(delta int) View {
 		}
 	}
 	return v
+}
+
+func (v View) CanShowList() bool {
+	return v.width >= listMinWidth
+}
+
+func (v View) Files() []File {
+	return slices.Clone(v.files)
+}
+
+func (v View) SelectedFile() int {
+	return v.selected
+}
+
+func (v View) SelectFile(index int) View {
+	return v.selectFile(index)
 }
 
 func (v View) ListColumns() int {
@@ -212,7 +230,7 @@ func (v View) previousHunk() View {
 }
 
 func (v View) clampOffset(offset int) int {
-	return min(max(offset, 0), max(len(v.body)-v.height, 0))
+	return min(max(offset, 0), max(len(v.rows)-v.height, 0))
 }
 
 func (v View) listColumns() int {
@@ -234,7 +252,7 @@ func (v View) layout() View {
 	v.selecting = false
 	v.locations = make(map[int]location)
 	v.lineRows = make(map[lineKey]int)
-	var body []string
+	var rows []bodyRow
 	var fileStarts, hunkStarts []int
 	width := v.bodyWidth()
 	activeKey, hasActive := v.activeMatchKey()
@@ -243,17 +261,16 @@ func (v View) layout() View {
 			fileStarts = append(fileStarts, 0)
 			continue
 		}
-		if len(body) > 0 {
-			body = append(body, "")
+		if len(rows) > 0 {
+			rows = append(rows, bodyRow{kind: rowRaw})
 		}
-		start := len(body)
+		start := len(rows)
 		fileStarts = append(fileStarts, start)
 		v.lineRows[lineKey{file: i, hunk: -1, line: -1}] = start
 		activeHeader := hasActive && activeKey.file == i && activeKey.hunk == -1
-		body = append(body, v.fileHeader(file, width, activeHeader))
+		rows = append(rows, bodyRow{kind: rowRaw, raw: v.fileHeader(file, width, activeHeader)})
 		opts := renderOptions{
 			split:      v.split,
-			query:      v.searchQuery,
 			activeHunk: activeKey.hunk,
 			activeLine: activeKey.line,
 			hasActive:  hasActive && activeKey.file == i && activeKey.hunk >= 0,
@@ -266,13 +283,13 @@ func (v View) layout() View {
 				v.lineRows[lineKey{file: i, hunk: hunkIdx, line: lineIdx}] = start + 1 + row
 			},
 		}
-		lines, hunks := renderHunks(v.palette, file, width, opts, rec)
+		hunkRows, hunks := buildHunkRows(v.palette, file, width, opts, rec)
 		for _, hunk := range hunks {
 			hunkStarts = append(hunkStarts, start+1+hunk)
 		}
-		body = append(body, lines...)
+		rows = append(rows, hunkRows...)
 	}
-	v.body, v.fileStarts, v.hunkStarts = body, fileStarts, hunkStarts
+	v.rows, v.fileStarts, v.hunkStarts = rows, fileStarts, hunkStarts
 	v.offset = v.clampOffset(v.offset)
 	return v
 }
@@ -341,19 +358,26 @@ func (v View) listRow(i int) string {
 		base.Foreground(v.palette.Text).Render(name) + base.Render(gap) + counts + base.Render(" ")
 }
 
+func (v View) rowStateAt(i int) rowState {
+	if v.selecting && i >= min(v.anchor, v.cursor) && i <= max(v.anchor, v.cursor) {
+		if i == v.cursor {
+			return rowSelectedCursor
+		}
+		return rowSelected
+	}
+	if !v.selecting && i == v.cursor {
+		return rowCursor
+	}
+	return rowNormal
+}
+
 func (v View) Render() string {
 	rows := make([]string, max(v.height, 0))
 	width := v.bodyWidth()
 	for y := range rows {
 		line := ""
-		if i := v.offset + y; i < len(v.body) {
-			line = v.body[i]
-			if !v.selecting && i == v.cursor {
-				line = lipgloss.NewStyle().Underline(true).Foreground(v.palette.Text).Render(ansi.Strip(line))
-			}
-			if v.selecting && i >= min(v.anchor, v.cursor) && i <= max(v.anchor, v.cursor) {
-				line = lipgloss.NewStyle().Background(v.palette.Selected).Foreground(v.palette.Text).Render(ansi.Strip(line))
-			}
+		if i := v.offset + y; i < len(v.rows) {
+			line = renderBodyRow(v.palette, v.rows[i], v.searchQuery, v.rowStateAt(i))
 		}
 		if v.listColumns() > 0 {
 			line = v.listRow(v.listStart()+y) + strings.Repeat(" ", listGap) + ansi.Truncate(line, width, "")

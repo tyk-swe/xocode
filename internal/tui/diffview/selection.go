@@ -104,7 +104,7 @@ func (v View) currentLine() int {
 	if v.cursor >= 0 {
 		return v.cursor
 	}
-	for i := v.offset; i < min(len(v.body), v.offset+v.height); i++ {
+	for i := v.offset; i < min(len(v.rows), v.offset+v.height); i++ {
 		if at, ok := v.locations[i]; ok && at.file == v.selected {
 			return i
 		}
@@ -117,7 +117,7 @@ func (v View) moveCursor(step int) View {
 	if row < 0 {
 		return v.Scroll(step)
 	}
-	for i := row + step; i >= 0 && i < len(v.body); i += step {
+	for i := row + step; i >= 0 && i < len(v.rows); i += step {
 		at, ok := v.locations[i]
 		if !ok || v.selecting && at.file != v.locations[v.anchor].file {
 			continue
