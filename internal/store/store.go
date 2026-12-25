@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"modernc.org/sqlite"
@@ -37,13 +38,16 @@ type rowScanner interface {
 }
 
 type Store struct {
-	outbox OutboxStore
-	db     *sql.DB
-	path   string
+	outbox          OutboxStore
+	db              *sql.DB
+	path            string
+	eventStmtMu     sync.Mutex
+	eventInsertStmt *sql.Stmt
 }
 
 type Tx struct {
-	tx *sql.Tx
+	tx              *sql.Tx
+	eventInsertStmt *sql.Stmt
 }
 
 func Open(ctx context.Context, dbPath string) (*Store, error) {
@@ -86,6 +90,10 @@ func open(ctx context.Context, dbPath string, prepareSchema func(*Store, context
 	s := &Store{db: db, path: dbPath, outbox: OutboxStore{exec: db, statements: make(map[string]*sql.Stmt)}}
 	if err := prepareSchema(s, ctx); err != nil {
 		_ = db.Close()
+		return nil, err
+	}
+	if err := s.prepareEventInsertStmt(ctx); err != nil {
+		_ = s.Close()
 		return nil, err
 	}
 	return s, nil
@@ -168,13 +176,46 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	s.outbox.closeStatements()
 	if s.db.Stats().InUse == 0 {
+		s.outbox.closeStatements()
+		s.closeEventInsertStmt()
 		return s.db.Close()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), busyTimeout)
 	defer cancel()
-	return errors.Join(s.db.PingContext(ctx), s.db.Close())
+	pingErr := s.db.PingContext(ctx)
+	s.outbox.closeStatements()
+	s.closeEventInsertStmt()
+	return errors.Join(pingErr, s.db.Close())
+}
+
+func (s *Store) prepareEventInsertStmt(ctx context.Context) error {
+	s.eventStmtMu.Lock()
+	defer s.eventStmtMu.Unlock()
+	if s.eventInsertStmt != nil {
+		return nil
+	}
+	stmt, err := s.db.PrepareContext(ctx, eventInsertSQL)
+	if err != nil {
+		return fmt.Errorf("store: prepare event insert: %w", err)
+	}
+	s.eventInsertStmt = stmt
+	return nil
+}
+
+func (s *Store) cachedEventInsertStmt() *sql.Stmt {
+	s.eventStmtMu.Lock()
+	defer s.eventStmtMu.Unlock()
+	return s.eventInsertStmt
+}
+
+func (s *Store) closeEventInsertStmt() {
+	s.eventStmtMu.Lock()
+	defer s.eventStmtMu.Unlock()
+	if s.eventInsertStmt != nil {
+		_ = s.eventInsertStmt.Close()
+		s.eventInsertStmt = nil
+	}
 }
 
 func (s *Store) Path() string { return s.path }
@@ -213,7 +254,7 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 			_ = sqlTx.Rollback()
 		}
 	}()
-	if err := fn(&Tx{tx: sqlTx}); err != nil {
+	if err := fn(&Tx{tx: sqlTx, eventInsertStmt: s.cachedEventInsertStmt()}); err != nil {
 		return err
 	}
 	if err := sqlTx.Commit(); err != nil {
@@ -229,10 +270,12 @@ func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) error {
 		return fmt.Errorf("store: begin read tx: %w", err)
 	}
 	defer func() { _ = sqlTx.Rollback() }()
-	return fn(&Tx{tx: sqlTx})
+	return fn(&Tx{tx: sqlTx, eventInsertStmt: s.cachedEventInsertStmt()})
 }
 
-func (s *Store) Events() *EventStore                 { return &EventStore{exec: s.db} }
+func (s *Store) Events() *EventStore {
+	return &EventStore{exec: s.db, insertStmt: s.cachedEventInsertStmt()}
+}
 func (s *Store) Projections() *ProjectionStore       { return &ProjectionStore{exec: s.db} }
 func (s *Store) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: s.db} }
 func (s *Store) Outbox() *OutboxStore                { return &s.outbox }
@@ -246,7 +289,7 @@ func (s *Store) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore
 func (s *Store) Usage() *UsageStore                  { return &UsageStore{exec: s.db} }
 func (s *Store) MCPTokens() *MCPTokenStore           { return &MCPTokenStore{exec: s.db} }
 
-func (t *Tx) Events() *EventStore                 { return &EventStore{exec: t.tx} }
+func (t *Tx) Events() *EventStore                 { return &EventStore{exec: t.tx, insertStmt: t.eventInsertStmt} }
 func (t *Tx) Projections() *ProjectionStore       { return &ProjectionStore{exec: t.tx} }
 func (t *Tx) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: t.tx} }
 func (t *Tx) Outbox() *OutboxStore                { return &OutboxStore{exec: t.tx} }

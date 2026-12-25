@@ -9,8 +9,15 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+const eventInsertSQL = `INSERT INTO events (
+	event_id, command_id, thread_id, event_type,
+	run_id, node_id, driver, provider_instance_id,
+	payload_json, occurred_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
 type EventStore struct {
-	exec dbExecutor
+	exec       dbExecutor
+	insertStmt *sql.Stmt
 }
 
 type EventQuery struct {
@@ -51,6 +58,10 @@ func (s *EventStore) Append(
 	if len(events) == 0 {
 		return nil, nil
 	}
+	stmt, closeStmt := s.resolveInsertStmt(ctx)
+	if closeStmt {
+		defer stmt.Close()
+	}
 	cmdID := nullStringPtr(commandID)
 	stored := make([]domain.StoredEvent, 0, len(events))
 	for _, ev := range events {
@@ -62,13 +73,9 @@ func (s *EventStore) Append(
 		if payload == "" {
 			payload = "{}"
 		}
-		res, err := s.exec.ExecContext(
+		res, err := s.execInsert(
 			ctx,
-			`INSERT INTO events (
-				event_id, command_id, thread_id, event_type,
-				run_id, node_id, driver, provider_instance_id,
-				payload_json, occurred_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			stmt,
 			string(ev.ID), cmdID, string(ev.ThreadID), string(ev.Type),
 			nullStringPtr(ev.RunID), nullStringPtr(ev.NodeID),
 			nullString(string(ev.Driver)), nullString(string(ev.ProviderInstanceID)),
@@ -93,6 +100,23 @@ func (s *EventStore) Append(
 		})
 	}
 	return stored, nil
+}
+
+func (s *EventStore) resolveInsertStmt(ctx context.Context) (*sql.Stmt, bool) {
+	if s.insertStmt == nil {
+		return nil, false
+	}
+	if tx, ok := s.exec.(*sql.Tx); ok {
+		return tx.StmtContext(ctx, s.insertStmt), true
+	}
+	return s.insertStmt, false
+}
+
+func (s *EventStore) execInsert(ctx context.Context, stmt *sql.Stmt, args ...any) (sql.Result, error) {
+	if stmt != nil {
+		return stmt.ExecContext(ctx, args...)
+	}
+	return s.exec.ExecContext(ctx, eventInsertSQL, args...)
 }
 
 func (s *EventStore) Read(ctx context.Context, q EventQuery) ([]domain.StoredEvent, error) {
