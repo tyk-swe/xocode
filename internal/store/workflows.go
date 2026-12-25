@@ -55,12 +55,32 @@ func (s *WorkflowStore) UpsertRun(ctx context.Context, run domain.WorkflowRun) e
 	return nil
 }
 
+const workflowRunByIdempotencyKeyQuery = `SELECT payload_json FROM workflow_runs
+	WHERE project_id = ? AND workflow_name = ? AND idempotency_key = ?
+	AND idempotency_key IS NOT NULL AND idempotency_key != ''`
+
 func (s *WorkflowStore) GetRun(ctx context.Context, runID domain.WorkflowRunID) (domain.WorkflowRun, bool, error) {
 	return queryOne(
 		ctx, s.exec, fmt.Sprintf("workflow store get run (%s)", runID),
 		scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]),
 		"SELECT payload_json FROM workflow_runs WHERE run_id = ?",
 		string(runID),
+	)
+}
+
+func (s *WorkflowStore) GetRunByIdempotencyKey(
+	ctx context.Context,
+	projectID domain.ProjectID,
+	workflowName, idempotencyKey string,
+) (domain.WorkflowRun, bool, error) {
+	if idempotencyKey == "" {
+		return domain.WorkflowRun{}, false, nil
+	}
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("workflow store get run by idempotency key (%s/%s)", workflowName, idempotencyKey),
+		scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowRun]),
+		workflowRunByIdempotencyKeyQuery,
+		string(projectID), workflowName, idempotencyKey,
 	)
 }
 

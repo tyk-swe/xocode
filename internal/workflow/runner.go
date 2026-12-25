@@ -1076,19 +1076,10 @@ func findByDedupeKeyTx(
 	workflowName string,
 	dedupeKey string,
 ) (domain.WorkflowRun, bool, error) {
-	runs, err := ws.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
-	if err != nil {
-		return domain.WorkflowRun{}, false, err
+	if dedupeKey == "" {
+		return domain.WorkflowRun{}, false, nil
 	}
-	for _, run := range runs {
-		if run.WorkflowName != workflowName {
-			continue
-		}
-		if meta, err := decodePersistedMetadata(run); err == nil && meta.DedupeKey == dedupeKey {
-			return run, true, nil
-		}
-	}
-	return domain.WorkflowRun{}, false, nil
+	return ws.GetRunByIdempotencyKey(ctx, projectID, workflowName, dedupeKey)
 }
 
 func (r *Runner) StartTimeoutSweeper(ctx context.Context, interval time.Duration) {
