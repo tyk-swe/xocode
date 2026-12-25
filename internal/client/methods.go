@@ -438,6 +438,46 @@ func (c *Client) RevokeExternalMCPToken(ctx context.Context, id domain.ExternalM
 	return rpc.RevokeExternalMCPToken.Invoke(ctx, c, id)
 }
 
+func (c *Client) ListMCPServers(ctx context.Context, target domain.MCPServerTarget) (domain.MCPServerListResult, error) {
+	return rpc.ListMCPServers.Invoke(ctx, c, target)
+}
+
+func (c *Client) GetMCPServer(ctx context.Context, in domain.MCPServerGetInput) (domain.MCPServerView, error) {
+	return rpc.GetMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) UpsertMCPServer(ctx context.Context, in domain.MCPServerUpsertInput) (domain.MCPServerView, error) {
+	return rpc.UpsertMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) ToggleMCPServer(ctx context.Context, in domain.MCPServerToggleInput) (domain.MCPServerView, error) {
+	return rpc.ToggleMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) RemoveMCPServer(ctx context.Context, in domain.MCPServerRemoveInput) (bool, error) {
+	return rpc.RemoveMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (domain.MCPHealthStatus, error) {
+	return rpc.TestMCPServer.Invoke(ctx, c, in)
+}
+
+func (c *Client) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error) {
+	return rpc.StartMCPOAuth.Invoke(ctx, c, in)
+}
+
+func (c *Client) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error) {
+	return rpc.CompleteMCPOAuth.Invoke(ctx, c, in)
+}
+
+func (c *Client) LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {
+	return rpc.LogoutMCPOAuth.Invoke(ctx, c, in)
+}
+
+func (c *Client) GetMCPOAuthStatus(ctx context.Context, in domain.MCPOAuthStatusInput) (domain.MCPOAuthStatus, error) {
+	return rpc.GetMCPOAuthStatus.Invoke(ctx, c, in)
+}
+
 func (c *Client) PeerInfo(ctx context.Context) (app.PeerInfo, error) {
 	return rpc.PeerInfo.Invoke(ctx, c, rpc.Empty{})
 }

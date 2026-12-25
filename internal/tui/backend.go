@@ -176,6 +176,14 @@ type WorkspaceOperations interface {
 	ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error)
 	UsageLimits(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error)
 	UsageReport(ctx context.Context, query usage.Query) (usage.Report, error)
+	ListMCPServers(ctx context.Context, target domain.MCPServerTarget) (domain.MCPServerListResult, error)
+	GetMCPServer(ctx context.Context, in domain.MCPServerGetInput) (domain.MCPServerView, error)
+	ToggleMCPServer(ctx context.Context, in domain.MCPServerToggleInput) (domain.MCPServerView, error)
+	TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (domain.MCPHealthStatus, error)
+	StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error)
+	CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error)
+	LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error)
+	GetMCPOAuthStatus(ctx context.Context, in domain.MCPOAuthStatusInput) (domain.MCPOAuthStatus, error)
 }
 
 type ACPRegistryAgent struct {

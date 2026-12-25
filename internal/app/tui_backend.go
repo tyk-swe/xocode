@@ -473,3 +473,35 @@ func (b *TUIBackend) UsageLimits(ctx context.Context, providerInstanceID domain.
 func (b *TUIBackend) UsageReport(ctx context.Context, query usage.Query) (usage.Report, error) {
 	return b.app.UsageReport(ctx, query)
 }
+
+func (b *TUIBackend) ListMCPServers(ctx context.Context, target domain.MCPServerTarget) (domain.MCPServerListResult, error) {
+	return b.app.ListMCPServers(ctx, target)
+}
+
+func (b *TUIBackend) GetMCPServer(ctx context.Context, in domain.MCPServerGetInput) (domain.MCPServerView, error) {
+	return b.app.GetMCPServer(ctx, in)
+}
+
+func (b *TUIBackend) ToggleMCPServer(ctx context.Context, in domain.MCPServerToggleInput) (domain.MCPServerView, error) {
+	return b.app.ToggleMCPServer(ctx, in)
+}
+
+func (b *TUIBackend) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (domain.MCPHealthStatus, error) {
+	return b.app.TestMCPServer(ctx, in)
+}
+
+func (b *TUIBackend) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error) {
+	return b.app.StartMCPOAuth(ctx, in)
+}
+
+func (b *TUIBackend) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error) {
+	return b.app.CompleteMCPOAuth(ctx, in)
+}
+
+func (b *TUIBackend) LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {
+	return b.app.LogoutMCPOAuth(ctx, in)
+}
+
+func (b *TUIBackend) GetMCPOAuthStatus(ctx context.Context, in domain.MCPOAuthStatusInput) (domain.MCPOAuthStatus, error) {
+	return b.app.GetMCPOAuthStatus(ctx, in)
+}

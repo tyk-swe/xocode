@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -28,6 +29,7 @@ type Store struct {
 	secretsDir  string
 	tempDir     string
 	onePassword OnePassword
+	httpClient  *http.Client
 	mu          sync.Mutex
 	stopCh      chan struct{}
 	doneCh      chan struct{}
@@ -338,6 +340,17 @@ func ResolveAgentTools(
 		if headerErr != nil {
 			resolutionErrors = append(resolutionErrors, *headerErr)
 			continue
+		}
+		if srv.Transport.Type == "http" && srv.Transport.OAuth != nil && !hasAuthorizationHeader(headers) {
+			authHeader, oauthErr := resolveMCPOAuthHeader(ctx, name, srv.Transport, store)
+			if oauthErr != nil {
+				resolutionErrors = append(resolutionErrors, *oauthErr)
+				continue
+			}
+			if headers == nil {
+				headers = make(map[string]string, 1)
+			}
+			headers["Authorization"] = authHeader
 		}
 		resolved = append(resolved, domain.ResolvedMCPServer{
 			Name:    name,

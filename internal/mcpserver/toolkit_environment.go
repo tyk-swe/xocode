@@ -107,7 +107,7 @@ func redactMCPServers(servers map[string]domain.MCPServerConfig) map[string]any 
 		if len(vars) > 0 {
 			values := make(map[string]any, len(vars))
 			for _, v := range vars {
-				if v.Sensitive || v.ValueRedacted || v.SecretRef != "" {
+				if domain.IsSensitiveMCPVariable(v) {
 					values[v.Name] = map[string]bool{"stored": true}
 				} else {
 					values[v.Name] = v.Value

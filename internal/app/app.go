@@ -127,6 +127,7 @@ type App struct {
 	registry        *provider.Registry
 	attachments     attachment.Store
 	secrets         *secrets.Store
+	mcpOAuth        *mcpOAuthManager
 	http            *http.Client
 	traceHTTP       *http.Client
 	forgeClient     forge.Client
@@ -246,6 +247,10 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	} else {
 		a.forgeClient = forge.NewRouter(forge.NewGitHubClient(), a.http, forge.HostCredentials(os.Getenv))
 	}
+	if a.secrets != nil && a.http != nil {
+		a.secrets.SetHTTPClient(a.http)
+	}
+	a.mcpOAuth = newMCPOAuthManager()
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
 	if a.tools, err = newToolServer(cfg.HomeDir, cfg.MCP); err != nil {
@@ -338,6 +343,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.secrets != nil {
 			a.secrets.Stop()
+		}
+		if a.mcpOAuth != nil {
+			a.mcpOAuth.Close()
 		}
 		if a.tools != nil {
 			toolsCtx, toolsCancel := context.WithTimeout(ctx, 2*time.Second)

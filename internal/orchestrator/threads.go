@@ -391,6 +391,14 @@ func (e *Threads) MarkThreadUnread(ctx context.Context, threadID domain.ThreadID
 	})
 }
 
+func (e *Threads) SetThreadToolOverrides(ctx context.Context, threadID domain.ThreadID, overrides *domain.ThreadToolOverrides) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadToolOverridesSet, func(change *threadChange) error {
+		return change.emit(domain.EventThreadToolOverridesUpdated, ThreadToolOverridesUpdatedPayload{
+			ToolOverrides: overrides,
+		}, nil, nil)
+	})
+}
+
 func (e *Threads) SyncThreadBranch(ctx context.Context, threadID domain.ThreadID, worktreePath, from, to string) error {
 	_, err := e.amendThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadBranchSync, func(change *threadChange) error {
 		thread := change.proj.Thread

@@ -138,6 +138,7 @@ type Model struct {
 	providersLoaded  bool
 	connect          connectState
 	doctor           doctorState
+	mcp              mcpState
 	activeThreadID   domain.ThreadID
 	openThreadPicker bool
 	activeProj       *domain.ThreadProjection
@@ -674,6 +675,24 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case usageLoadedMsg:
 		m.usage = newUsageState(msg.limits, msg.report24h, msg.report7d, msg.err)
 		return m, nil
+
+	case mcpServersLoadedMsg:
+		return m.applyMCPServersLoaded(msg)
+
+	case mcpServerToggledMsg:
+		return m.applyMCPServerToggled(msg)
+
+	case mcpServerTestedMsg:
+		return m.applyMCPServerTested(msg)
+
+	case mcpOAuthStartedMsg:
+		return m.applyMCPOAuthStarted(msg)
+
+	case mcpOAuthCompletedMsg:
+		return m.applyMCPOAuthCompleted(msg)
+
+	case mcpOAuthLoggedOutMsg:
+		return m.applyMCPOAuthLoggedOut(msg)
 
 	case externalProcessFinishedMsg:
 		return m.finishExternalProcess(msg)
