@@ -16,7 +16,6 @@ func TestMCPGoalToolReadCompleteAndBlocked(t *testing.T) {
 
 	sess := agent(t, overHTTP(tools))
 
-	// Read with no goal set.
 	text, failed := call(t, sess, "xo_goal", map[string]any{"action": "read"})
 	if failed {
 		t.Fatalf("xo_goal read failed: %s", text)
@@ -36,7 +35,6 @@ func TestMCPGoalToolReadCompleteAndBlocked(t *testing.T) {
 		t.Fatalf("expected hasGoal=false before goal is set, got %+v", out)
 	}
 
-	// Set a goal on the thread while turn is active.
 	_, err := h.Engine.Dispatch(context.Background(), domain.ThreadGoalUpdateCommand{
 		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadGoalUpdate),
 		Action:      domain.ThreadGoalActionSet,
@@ -47,7 +45,6 @@ func TestMCPGoalToolReadCompleteAndBlocked(t *testing.T) {
 		t.Fatalf("dispatch set goal: %v", err)
 	}
 
-	// Read active goal (default action="read").
 	text, failed = call(t, sess, "xo_goal", map[string]any{})
 	if failed {
 		t.Fatalf("xo_goal default read failed: %s", text)
@@ -59,12 +56,10 @@ func TestMCPGoalToolReadCompleteAndBlocked(t *testing.T) {
 		t.Fatalf("unexpected active goal output: %+v", out)
 	}
 
-	// Missing summary is rejected.
 	if _, failed := call(t, sess, "xo_goal", map[string]any{"action": "complete"}); !failed {
 		t.Fatalf("expected xo_goal complete without summary to fail")
 	}
 
-	// Mark goal blocked.
 	text, failed = call(t, sess, "xo_goal", map[string]any{
 		"action":  "blocked",
 		"summary": "Need database credentials to run integration tests",
@@ -79,7 +74,6 @@ func TestMCPGoalToolReadCompleteAndBlocked(t *testing.T) {
 		t.Fatalf("unexpected blocked goal output: %+v", out)
 	}
 
-	// Resume and then mark goal complete.
 	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
 	_, err = h.Engine.Dispatch(context.Background(), domain.ThreadGoalUpdateCommand{
 		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadGoalUpdate),

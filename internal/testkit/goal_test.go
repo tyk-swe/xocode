@@ -17,7 +17,6 @@ func TestScenario_ThreadGoalAutonomousLoopAndRestartPersistence(t *testing.T) {
 	thread := h.CreateThread("Autonomous goal thread")
 	tid := thread.Thread.ID
 
-	// Queue 2 mock turns: turn 1 completes cleanly, turn 2 completes cleanly and hits MaxTurns=2.
 	h.Mock.EnqueueScript(mock.TurnScript{
 		TextDeltas:   []string{"Ran tests, fixing one failure."},
 		DelayPerStep: 5 * time.Millisecond,
@@ -51,7 +50,6 @@ func TestScenario_ThreadGoalAutonomousLoopAndRestartPersistence(t *testing.T) {
 		}
 	}
 
-	// Verify active goal survives engine restart on the same SQLite store.
 	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
 	_, err = h.Engine.Dispatch(context.Background(), domain.ThreadGoalUpdateCommand{
 		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadGoalUpdate),
@@ -85,7 +83,50 @@ func TestScenario_ThreadGoalAutonomousLoopAndRestartPersistence(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("get projection after restart: %v (ok=%v)", err, ok)
 	}
-	if afterRestart.Thread.Goal == nil || !afterRestart.Thread.Goal.IsActive() || afterRestart.Thread.Goal.Criteria != "All unit tests pass" {
-		t.Fatalf("expected active goal to survive server restart, got %+v", afterRestart.Thread.Goal)
+	if afterRestart.Thread.Goal == nil || afterRestart.Thread.Goal.Status != domain.ThreadGoalPaused || afterRestart.Thread.Goal.Criteria != "All unit tests pass" {
+		t.Fatalf("expected goal to pause cleanly on crash recovery, got %+v", afterRestart.Thread.Goal)
+	}
+	if afterRestart.Thread.Goal.Summary == "" {
+		t.Fatalf("expected recovery pause summary to be set, got %+v", afterRestart.Thread.Goal)
+	}
+	if active := (orchestrator.CommandPolicy{}).ActiveRun(&afterRestart); active != nil {
+		t.Fatalf("expected no active run after crash recovery, got %+v", active)
+	}
+
+	h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	_, err = reopened.Dispatch(context.Background(), domain.ThreadGoalUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadGoalUpdate),
+		Action:      domain.ThreadGoalActionResume,
+	})
+	if err != nil {
+		t.Fatalf("dispatch resume after restart: %v", err)
+	}
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelWait()
+	resumedProj, err := reopened.Threads.WaitForCondition(waitCtx, tid, func(p domain.ThreadProjection) bool {
+		return p.Thread.Goal.IsActive() && len(p.Runs) == 4 && p.Runs[3].Status == domain.RunStatusRunning
+	})
+	if err != nil {
+		t.Fatalf("wait for resumed goal turn after restart: %v", err)
+	}
+	if !resumedProj.Runs[3].GoalContinuation {
+		t.Fatalf("expected resumed run to be a goal continuation, got %+v", resumedProj.Runs[3])
+	}
+
+	_, err = reopened.Dispatch(context.Background(), domain.ThreadGoalUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadGoalUpdate),
+		Action:      domain.ThreadGoalActionComplete,
+		Summary:     "Verified all unit tests pass after restart",
+	})
+	if err != nil {
+		t.Fatalf("dispatch complete goal after restart: %v", err)
+	}
+	completedProj, ok, err := reopened.Threads.GetThreadProjection(context.Background(), tid)
+	if err != nil || !ok {
+		t.Fatalf("get completed projection: %v (ok=%v)", err, ok)
+	}
+	if completedProj.Thread.Goal == nil || completedProj.Thread.Goal.Status != domain.ThreadGoalCompleted ||
+		completedProj.Thread.Goal.Summary != "Verified all unit tests pass after restart" {
+		t.Fatalf("expected completed goal after resume, got %+v", completedProj.Thread.Goal)
 	}
 }

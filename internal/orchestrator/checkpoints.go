@@ -472,7 +472,10 @@ func (p CommandPolicy) DecideCheckpointRollbackComplete(change *threadChange, cm
 			return err
 		}
 	}
-	return p.promoteQueue(change)
+	if err := p.promoteQueue(change); err != nil {
+		return err
+	}
+	return p.maybeStartGoalContinuation(change)
 }
 
 func (e *Checkpoints) handleCheckpointRollbackFail(ctx context.Context, cmd domain.CheckpointRollbackFailCommand) (domain.CommandReceipt, error) {

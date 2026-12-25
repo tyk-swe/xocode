@@ -715,7 +715,7 @@ func (m Model) goalBody(width int) []string {
 	text := ui.Fg(m.palette.Text)
 	muted := ui.Fg(m.palette.Muted)
 	lines := []string{
-		goalPill(m.palette, goal) + "  " + muted.Render(fmt.Sprintf("%d/%d turns", goal.CompletedTurns, goal.MaxTurns)),
+		goalStatusPill(m.palette, goal.Status) + "  " + muted.Render(fmt.Sprintf("%d/%d turns", goal.CompletedTurns, goal.EffectiveMaxTurns())),
 		"",
 		heading.Render("Criteria"),
 	}

@@ -519,7 +519,7 @@ func goalOutputFrom(goal *domain.ThreadGoal, seq int64) goalOutput {
 		Criteria:       goal.Criteria,
 		Status:         goal.Status,
 		CompletedTurns: goal.CompletedTurns,
-		MaxTurns:       goal.MaxTurns,
+		MaxTurns:       goal.EffectiveMaxTurns(),
 		Summary:        goal.Summary,
 		UpdatedAt:      &updatedAt,
 		Sequence:       seq,

@@ -18,10 +18,7 @@ func goalPill(palette ui.Palette, goal *domain.ThreadGoal) string {
 	if goal == nil {
 		return ""
 	}
-	maxTurns := goal.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = domain.DefaultGoalMaxTurns
-	}
+	maxTurns := goal.EffectiveMaxTurns()
 	switch goal.Status {
 	case domain.ThreadGoalActive:
 		return pill(fmt.Sprintf("goal %d/%d", goal.CompletedTurns, maxTurns), palette.Build, palette.Selected)
@@ -33,6 +30,21 @@ func goalPill(palette ui.Palette, goal *domain.ThreadGoal) string {
 		return pill(fmt.Sprintf("goal stopped %d/%d", goal.CompletedTurns, maxTurns), palette.Error, palette.Diff.RemovedBg)
 	default:
 		return pill(fmt.Sprintf("goal %s %d/%d", goal.Status, goal.CompletedTurns, maxTurns), palette.Muted, palette.Panel)
+	}
+}
+
+func goalStatusPill(palette ui.Palette, status domain.ThreadGoalStatus) string {
+	switch status {
+	case domain.ThreadGoalActive:
+		return pill("active", palette.Build, palette.Selected)
+	case domain.ThreadGoalPaused:
+		return pill("paused", palette.Warning, palette.Element)
+	case domain.ThreadGoalCompleted:
+		return pill("done", palette.Success, palette.Element)
+	case domain.ThreadGoalStopped:
+		return pill("stopped", palette.Error, palette.Diff.RemovedBg)
+	default:
+		return pill(string(status), palette.Muted, palette.Panel)
 	}
 }
 

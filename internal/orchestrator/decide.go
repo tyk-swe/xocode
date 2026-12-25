@@ -112,7 +112,31 @@ func findRunUserTurnItem(proj *domain.ThreadProjection, runID domain.RunID) *dom
 	return &found
 }
 
-func (CommandPolicy) DecideQueuedRunCancel(
+func cancelQueuedRun(b *threadChange, cmdID domain.CommandID, runID domain.RunID) error {
+	target, err := queuedTarget(b.proj, cmdID, runID)
+	if err != nil {
+		return err
+	}
+
+	target.Status = domain.RunStatusCancelled
+	target.QueuePosition = nil
+	target.QueueHeld = false
+	target.CompletedAt = &b.now
+
+	if err := b.emitAt("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
+		return err
+	}
+	if item := findRunUserTurnItem(b.proj, runID); item != nil {
+		item.Status = domain.TurnItemStatusCancelled
+		item.UpdatedAt = b.now
+		if err := b.emitAt("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p CommandPolicy) DecideQueuedRunCancel(
 	proj domain.ThreadProjection,
 	cmd domain.QueuedRunCancelCommand,
 	now time.Time,
@@ -121,26 +145,11 @@ func (CommandPolicy) DecideQueuedRunCancel(
 		return CommandDecision{}, err
 	}
 	b := newThreadChange(proj, cmd.CommandID, now)
-	target, err := queuedTarget(b.proj, cmd.CommandID, cmd.RunID)
-	if err != nil {
+	if err := cancelQueuedRun(b, cmd.CommandID, cmd.RunID); err != nil {
 		return CommandDecision{}, err
 	}
-
-	target.Status = domain.RunStatusCancelled
-	target.QueuePosition = nil
-	target.QueueHeld = false
-	target.CompletedAt = &now
-
-	runID := target.ID
-	if err := b.emitAt("run.updated", domain.EventRunUpdated, target, &runID, nil); err != nil {
+	if err := p.maybeStartGoalContinuation(b); err != nil {
 		return CommandDecision{}, err
-	}
-	if item := findRunUserTurnItem(b.proj, runID); item != nil {
-		item.Status = domain.TurnItemStatusCancelled
-		item.UpdatedAt = now
-		if err := b.emitAt("item.updated", domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: *item}, &runID, nil); err != nil {
-			return CommandDecision{}, err
-		}
 	}
 	return b.result(), nil
 }
@@ -513,6 +522,9 @@ func (CommandPolicy) DecideThreadSettleSet(
 func settleBlocker(proj *domain.ThreadProjection) string {
 	if busy := busyReason(proj); busy != "" {
 		return busy
+	}
+	if proj.Thread.Goal.IsActive() {
+		return "a goal is active"
 	}
 	if slices.ContainsFunc(proj.Runs, isQueued) {
 		return "queued messages are waiting"

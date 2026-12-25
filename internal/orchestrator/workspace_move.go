@@ -60,7 +60,7 @@ func (p CommandPolicy) DecideThreadWorkspaceMove(change *threadChange, cmd domai
 		Type:   domain.EffectProviderSessionDetach,
 		Reason: "Workspace changed",
 	})
-	return nil
+	return p.maybeStartGoalContinuation(change)
 }
 
 func (e *Workspaces) prepareWorkspaceMove(ctx context.Context, cmd domain.ThreadWorkspaceMoveCommand) (domain.Project, string, bool, error) {

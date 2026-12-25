@@ -56,7 +56,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if err := emitGoalNotice(b, "info", fmt.Sprintf("Goal started (0/%d turns): %s", maxTurns, criteria)); err != nil {
 			return CommandDecision{}, err
 		}
-		if err := p.maybeStartGoalContinuation(b); err != nil {
+		if err := p.startGoalContinuation(b, true); err != nil {
 			return CommandDecision{}, err
 		}
 		return b.result(), nil
@@ -81,7 +81,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if err := b.emit(domain.EventThreadGoalUpdated, ThreadGoalUpdatedPayload{Goal: &updated}, nil, nil); err != nil {
 			return CommandDecision{}, err
 		}
-		if err := emitGoalNotice(b, "info", fmt.Sprintf("Goal paused (%d/%d turns).", updated.CompletedTurns, updated.MaxTurns)); err != nil {
+		if err := emitGoalNotice(b, "info", fmt.Sprintf("Goal paused (%d/%d turns).", updated.CompletedTurns, updated.EffectiveMaxTurns())); err != nil {
 			return CommandDecision{}, err
 		}
 		return b.result(), nil
@@ -91,6 +91,9 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 			return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "no goal is set for this thread")
 		}
 		if b.proj.Thread.Goal.Status == domain.ThreadGoalActive {
+			if err := p.startGoalContinuation(b, true); err != nil {
+				return CommandDecision{}, err
+			}
 			return b.result(), nil
 		}
 		if b.proj.Thread.Goal.Status != domain.ThreadGoalPaused && b.proj.Thread.Goal.Status != domain.ThreadGoalStopped {
@@ -121,7 +124,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if err := emitGoalNotice(b, "info", fmt.Sprintf("Goal resumed (%d/%d turns): %s", updated.CompletedTurns, updated.MaxTurns, updated.Criteria)); err != nil {
 			return CommandDecision{}, err
 		}
-		if err := p.maybeStartGoalContinuation(b); err != nil {
+		if err := p.startGoalContinuation(b, true); err != nil {
 			return CommandDecision{}, err
 		}
 		return b.result(), nil
@@ -148,6 +151,9 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if b.proj.Thread.Goal.Status == domain.ThreadGoalCompleted {
 			return b.result(), nil
 		}
+		if b.proj.Thread.Goal.Status != domain.ThreadGoalActive {
+			return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("cannot complete a %s goal", b.proj.Thread.Goal.Status))
+		}
 		summary := strings.TrimSpace(cmd.Summary)
 		if summary == "" {
 			return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", "goal completion requires a verification summary")
@@ -165,7 +171,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if err := b.emit(domain.EventThreadGoalUpdated, ThreadGoalUpdatedPayload{Goal: &updated}, nil, nil); err != nil {
 			return CommandDecision{}, err
 		}
-		if err := emitGoalNotice(b, "info", fmt.Sprintf("Goal completed (%d/%d turns): %s", updated.CompletedTurns, updated.MaxTurns, summary)); err != nil {
+		if err := emitGoalNotice(b, "info", fmt.Sprintf("Goal completed (%d/%d turns): %s", updated.CompletedTurns, updated.EffectiveMaxTurns(), summary)); err != nil {
 			return CommandDecision{}, err
 		}
 		return b.result(), nil
@@ -176,6 +182,9 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		}
 		if b.proj.Thread.Goal.Status == domain.ThreadGoalStopped {
 			return b.result(), nil
+		}
+		if b.proj.Thread.Goal.Status != domain.ThreadGoalActive {
+			return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("cannot mark a %s goal as blocked", b.proj.Thread.Goal.Status))
 		}
 		summary := strings.TrimSpace(cmd.Summary)
 		if summary == "" {
@@ -191,7 +200,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if err := b.emit(domain.EventThreadGoalUpdated, ThreadGoalUpdatedPayload{Goal: &updated}, nil, nil); err != nil {
 			return CommandDecision{}, err
 		}
-		if err := emitGoalNotice(b, "warning", fmt.Sprintf("Goal stopped (%d/%d turns): %s", updated.CompletedTurns, updated.MaxTurns, summary)); err != nil {
+		if err := emitGoalNotice(b, "warning", fmt.Sprintf("Goal stopped (%d/%d turns): %s", updated.CompletedTurns, updated.EffectiveMaxTurns(), summary)); err != nil {
 			return CommandDecision{}, err
 		}
 		return b.result(), nil
@@ -258,7 +267,40 @@ func (p CommandPolicy) pauseGoalOnDisruption(change *threadChange, summary, noti
 	return emitGoalNotice(change, "warning", notice)
 }
 
+func hasPendingInterruptRequest(proj *domain.ThreadProjection) bool {
+	return slices.ContainsFunc(proj.TurnItems, func(it domain.TurnItem) bool {
+		return it.Type == domain.TurnItemRunInterruptRequest && it.Status == domain.TurnItemStatusPending
+	})
+}
+
+func goalHeldByPriorFailure(proj *domain.ThreadProjection, goal *domain.ThreadGoal) bool {
+	if !queueIsHeld(proj) {
+		return false
+	}
+	if slices.ContainsFunc(proj.Runs, isHeld) || hasPendingInterruptRequest(proj) {
+		return true
+	}
+	for _, run := range slices.Backward(proj.Runs) {
+		if run.IsContinuation() && run.Status != domain.RunStatusInterrupted {
+			continue
+		}
+		switch run.Status {
+		case domain.RunStatusQueued, domain.RunStatusCancelled, domain.RunStatusRolledBack:
+			continue
+		}
+		if run.Status != domain.RunStatusInterrupted && run.Status != domain.RunStatusFailed {
+			return false
+		}
+		return run.CompletedAt == nil || !goal.UpdatedAt.After(*run.CompletedAt)
+	}
+	return false
+}
+
 func (p CommandPolicy) maybeStartGoalContinuation(change *threadChange) error {
+	return p.startGoalContinuation(change, false)
+}
+
+func (p CommandPolicy) startGoalContinuation(change *threadChange, ignoreHistoricalHold bool) error {
 	proj := change.proj
 	goal := proj.Thread.Goal
 	if !goal.IsActive() {
@@ -279,13 +321,13 @@ func (p CommandPolicy) maybeStartGoalContinuation(change *threadChange) error {
 	if slices.ContainsFunc(proj.Thread.BackgroundWaits, func(w domain.BackgroundWaitTask) bool { return w.Awaited }) {
 		return nil
 	}
-	if queueIsHeld(proj) {
+	if hasPendingInterruptRequest(proj) {
 		return nil
 	}
-	maxTurns := goal.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = domain.DefaultGoalMaxTurns
+	if !ignoreHistoricalHold && goalHeldByPriorFailure(proj, goal) {
+		return nil
 	}
+	maxTurns := goal.EffectiveMaxTurns()
 	if goal.CompletedTurns >= maxTurns {
 		return nil
 	}
@@ -302,10 +344,8 @@ func (p CommandPolicy) maybeStartGoalContinuation(change *threadChange) error {
 			CreationSource: domain.CreationSourceSystem,
 		},
 	}
-	if _, err := appendQueuedRun(change, queued, false); err != nil {
-		return err
-	}
-	return p.promoteQueue(change)
+	_, err := p.startRun(change, change.cmdID, queued)
+	return err
 }
 
 func goalContinuationPrompt(goal domain.ThreadGoal, turn, maxTurns int) string {
@@ -322,10 +362,7 @@ func goalContextNote(proj *domain.ThreadProjection, run domain.Run) (provider.Ap
 		return provider.AppContextNote{}, false
 	}
 	goal := proj.Thread.Goal
-	maxTurns := goal.MaxTurns
-	if maxTurns <= 0 {
-		maxTurns = domain.DefaultGoalMaxTurns
-	}
+	maxTurns := goal.EffectiveMaxTurns()
 	return provider.AppContextNote{
 		Key: "thread_goal",
 		Text: fmt.Sprintf(

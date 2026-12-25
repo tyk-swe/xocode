@@ -191,6 +191,13 @@ func (g *ThreadGoal) IsActive() bool {
 	return g != nil && g.Status == ThreadGoalActive
 }
 
+func (g *ThreadGoal) EffectiveMaxTurns() int {
+	if g == nil || g.MaxTurns <= 0 {
+		return DefaultGoalMaxTurns
+	}
+	return g.MaxTurns
+}
+
 type AppThread struct {
 	ID                     ThreadID                  `json:"id"`
 	ProjectID              ProjectID                 `json:"projectId"`

@@ -499,7 +499,7 @@ func EvaluateWorktreeCleanup(
 	if strings.TrimSpace(thread.WorktreePath) == "" && len(thread.RepoWorktrees) == 0 {
 		return "", false
 	}
-	if busyReason(&proj) != "" ||
+	if thread.Goal.IsActive() || busyReason(&proj) != "" ||
 		slices.ContainsFunc(proj.Runs, isQueued) ||
 		slices.ContainsFunc(proj.RuntimeRequests, func(req domain.RuntimeRequest) bool { return req.Status == domain.RuntimeRequestPending }) ||
 		slices.ContainsFunc(thread.BackgroundWaits, func(wait domain.BackgroundWaitTask) bool { return wait.Awaited }) {

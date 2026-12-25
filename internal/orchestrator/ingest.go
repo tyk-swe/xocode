@@ -407,6 +407,9 @@ func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *thread
 			RequestID: &rid,
 		})
 	}
+	if req.Status != domain.RuntimeRequestPending {
+		return e.policy.maybeStartGoalContinuation(change)
+	}
 	return nil
 }
 
@@ -705,7 +708,7 @@ func supersedeAttemptForRecovery(change *threadChange, run domain.Run) (domain.R
 }
 
 func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
-	if err := endBackgroundWaits(change, ev.ProviderSessionID, nil); err != nil {
+	if err := e.policy.clearBackgroundWaits(change, ev.ProviderSessionID, nil, false); err != nil {
 		return err
 	}
 	det := domain.ProviderSessionDetached{
@@ -738,6 +741,9 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 			}); err != nil {
 				return err
 			}
+			if err := e.policy.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused: %s", reason)); err != nil {
+				return err
+			}
 			if err := holdQueue(change); err != nil {
 				return err
 			}
@@ -758,7 +764,13 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 			return run.ID == *sub.RunID && runsOnSession(change.proj, run, ev.ProviderSessionID)
 		})
 	}
-	return endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted)
+	if err := endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted); err != nil {
+		return err
+	}
+	if !e.sessions.isShuttingDown() {
+		return e.policy.maybeStartGoalContinuation(change)
+	}
+	return nil
 }
 
 func isSupersededTurn(run domain.Run, turn domain.ProviderTurn) bool {
