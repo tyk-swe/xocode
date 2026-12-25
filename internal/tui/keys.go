@@ -170,7 +170,7 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 func (m Model) leaderLegend(width int) []string {
 	reg := m.registry()
 	lines := []string{" " + ui.Fg(m.palette.Text).Bold(true).Render(reg.LeaderKey())}
-	for _, command := range reg.Commands() {
+	for command := range reg.All() {
 		if command.Leader == "" || !m.enabled(command.ID) {
 			continue
 		}

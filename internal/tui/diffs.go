@@ -104,12 +104,14 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 		requestID:        requestID,
 		ignoreWhitespace: ignoreWhitespace,
 	}
+	m.bumpDomain(domainDiff)
 	m.recalculateLayout()
 	return m, m.loadDiffCmd(source, requestID, ignoreWhitespace)
 }
 
 func (m Model) closeDiff() Model {
 	m.diff = nil
+	m.bumpDomain(domainDiff)
 	m.recalculateLayout()
 	return m
 }
@@ -162,6 +164,7 @@ func (m Model) applyDiff(msg diffLoadedMsg) Model {
 	}
 	next.view = next.view.WithFiles(files)
 	m.diff = &next
+	m.bumpDomain(domainDiff)
 	return m
 }
 
@@ -339,7 +342,7 @@ func (m Model) handleDiffMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) openDiffFiles() (Model, tea.Cmd) {
-	return m.openList("Changed files", dialog.Medium, listSource{items: Model.diffFileItems})
+	return m.openList("Changed files", dialog.Medium, listSource{domains: domainDiff | domainTheme, items: Model.diffFileItems})
 }
 
 func (m Model) diffFileItems() []dialog.Item[intent] {
@@ -403,7 +406,7 @@ func diffFileCounts(file diffview.File) string {
 }
 
 func (m Model) openDiffSources() (Model, tea.Cmd) {
-	m, cmd := m.openList("Diff source", dialog.Medium, listSource{items: Model.diffSourceItems})
+	m, cmd := m.openList("Diff source", dialog.Medium, listSource{domains: domainDiff | domainThreadProj | domainStatus, items: Model.diffSourceItems})
 	if workdir := m.activeWorkspaceDir(); workdir != "" {
 		threadID, git, ctx := m.activeThreadID, m.workspaceGit, m.ctx
 		cmd = tea.Batch(cmd, func() tea.Msg {

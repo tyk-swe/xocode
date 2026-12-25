@@ -24,7 +24,7 @@ type statusSection struct {
 }
 
 func (m Model) openStatus() (Model, tea.Cmd) {
-	m = m.openText("Status", dialog.Large, statusBody)
+	m = m.openTextWithDomains("Status", dialog.Large, domainStatus|domainUsage|domainThreadProj|domainThreads|domainProviders|domainMCP|domainTheme, statusBody)
 	var cmds []tea.Cmd
 	if m.backend != nil {
 		cmds = append(cmds, m.loadUsageCmd(), m.loadMCPServersCmd())

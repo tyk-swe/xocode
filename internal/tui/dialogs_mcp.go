@@ -169,9 +169,11 @@ func (m Model) openMCP() (Model, tea.Cmd) {
 		m.mcp.loading = true
 		m.mcp.err = ""
 	}
+	m.bumpDomain(domainMCP)
 	m, cmd := m.openList("MCP servers", dialog.Large, listSource{
-		items: Model.mcpItems,
-		note:  Model.mcpNote,
+		domains: domainMCP | domainTheme,
+		items:   Model.mcpItems,
+		note:    Model.mcpNote,
 	},
 		keyAction("t", "test", false, func(m Model, selected string) (Model, tea.Cmd) {
 			if selected == "" {
@@ -183,10 +185,12 @@ func (m Model) openMCP() (Model, tea.Cmd) {
 			if m.backend == nil {
 				m.mcp.loading = false
 				m.mcp.err = "backend unavailable"
+				m.bumpDomain(domainMCP)
 				return m, nil
 			}
 			m.mcp.loading = true
 			m.mcp.err = ""
+			m.bumpDomain(domainMCP)
 			return m, m.loadMCPServersCmd()
 		}),
 	)
@@ -355,6 +359,7 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 				return m, m.setToast(toastError, "Backend unavailable")
 			}
 			m.mcp.oauthBusy = srv.Name
+			m.bumpDomain(domainMCP)
 			return m, tea.Batch(
 				m.setToast(toastInfo, "Starting OAuth login for "+srv.Name+"…"),
 				m.startMCPOAuthCmd(srv.Name),
@@ -366,6 +371,7 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 					return m, m.setToast(toastError, "Backend unavailable")
 				}
 				m.mcp.oauthBusy = srv.Name
+				m.bumpDomain(domainMCP)
 				return m, tea.Batch(
 					m.setToast(toastInfo, "Removing OAuth credentials for "+srv.Name+"…"),
 					m.logoutMCPOAuthCmd(srv.Name),
@@ -393,6 +399,7 @@ func (m Model) startMCPTest(name string) (Model, tea.Cmd) {
 	}
 	nextTesting[name] = true
 	m.mcp.testing = nextTesting
+	m.bumpDomain(domainMCP)
 	return m, tea.Batch(
 		m.setToast(toastInfo, "Testing MCP server "+name+"…"),
 		m.testMCPServerCmd(name),
@@ -403,6 +410,7 @@ func (m Model) applyMCPServersLoaded(msg mcpServersLoadedMsg) (Model, tea.Cmd) {
 	m.mcp.loading = false
 	if msg.err != nil {
 		m.mcp.err = msg.err.Error()
+		m.bumpDomain(domainMCP)
 		return m, nil
 	}
 	m.mcp.loaded = true
@@ -410,6 +418,7 @@ func (m Model) applyMCPServersLoaded(msg mcpServersLoadedMsg) (Model, tea.Cmd) {
 	m.mcp.servers = msg.result.Servers
 	m.mcp.activeCount = msg.result.ActiveCount
 	m.mcp.errorCount = msg.result.ErrorCount
+	m.bumpDomain(domainMCP)
 	return m, nil
 }
 
@@ -432,6 +441,7 @@ func (m Model) applyMCPServerTested(msg mcpServerTestedMsg) (Model, tea.Cmd) {
 	delete(nextTesting, msg.name)
 	m.mcp.testing = nextTesting
 	if msg.err != nil {
+		m.bumpDomain(domainMCP)
 		return m, m.setToast(toastError, "MCP test failed: "+msg.err.Error())
 	}
 	nextHealth := maps.Clone(m.mcp.health)
@@ -440,6 +450,7 @@ func (m Model) applyMCPServerTested(msg mcpServerTestedMsg) (Model, tea.Cmd) {
 	}
 	nextHealth[msg.name] = msg.status
 	m.mcp.health = nextHealth
+	m.bumpDomain(domainMCP)
 	if msg.status.OK {
 		return m, m.setToast(toastSuccess, fmt.Sprintf("MCP %s OK (%dms, %d tools)", msg.name, msg.status.LatencyMs, msg.status.ToolCount))
 	}
@@ -448,6 +459,7 @@ func (m Model) applyMCPServerTested(msg mcpServerTestedMsg) (Model, tea.Cmd) {
 
 func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 	m.mcp.oauthBusy = ""
+	m.bumpDomain(domainMCP)
 	if msg.err != nil {
 		return m, m.setToast(toastError, "OAuth start failed: "+msg.err.Error())
 	}
@@ -458,6 +470,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 				return m, m.setToast(toastError, "Backend unavailable")
 			}
 			m.mcp.oauthBusy = started.ServerName
+			m.bumpDomain(domainMCP)
 			return m, tea.Batch(
 				m.setToast(toastInfo, "Waiting for OAuth callback for "+started.ServerName+"…"),
 				m.completeMCPOAuthCmd(started.ServerName, started.FlowID, ""),
@@ -472,6 +485,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 						return m, m.setToast(toastError, "Backend unavailable")
 					}
 					m.mcp.oauthBusy = started.ServerName
+					m.bumpDomain(domainMCP)
 					return m, tea.Batch(
 						m.setToast(toastInfo, "Completing OAuth for "+started.ServerName+"…"),
 						m.completeMCPOAuthCmd(started.ServerName, started.FlowID, v[0]),
@@ -490,6 +504,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 
 func (m Model) applyMCPOAuthCompleted(msg mcpOAuthCompletedMsg) (Model, tea.Cmd) {
 	m.mcp.oauthBusy = ""
+	m.bumpDomain(domainMCP)
 	if msg.err != nil {
 		return m, m.setToast(toastError, "OAuth failed: "+msg.err.Error())
 	}
@@ -501,6 +516,7 @@ func (m Model) applyMCPOAuthCompleted(msg mcpOAuthCompletedMsg) (Model, tea.Cmd)
 
 func (m Model) applyMCPOAuthLoggedOut(msg mcpOAuthLoggedOutMsg) (Model, tea.Cmd) {
 	m.mcp.oauthBusy = ""
+	m.bumpDomain(domainMCP)
 	if msg.err != nil {
 		return m, m.setToast(toastError, "OAuth logout failed: "+msg.err.Error())
 	}

@@ -60,7 +60,7 @@ func (m Model) openQuotes() (Model, tea.Cmd) {
 	if m.activeProj == nil {
 		return m, m.setToast(toastError, "Open a thread with a reply or plan")
 	}
-	return m.openList("Quote reply or plan", dialog.Large, listSource{items: func(m Model) []dialog.Item[intent] {
+	return m.openList("Quote reply or plan", dialog.Large, listSource{domains: domainThreadProj | domainProviders, items: func(m Model) []dialog.Item[intent] {
 		if m.activeProj == nil {
 			return nil
 		}

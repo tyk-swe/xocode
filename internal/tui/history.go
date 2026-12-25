@@ -251,6 +251,7 @@ func (m Model) appendPromptHistoryCmd(entry historyEntry) tea.Cmd {
 
 func (m Model) recordPromptHistory(draft composer.Draft) (Model, tea.Cmd) {
 	m.composer = m.composer.Record(draft)
+	m.bumpDomain(domainHistory)
 	text := strings.TrimSpace(draft.Text())
 	if text == "" || strings.HasPrefix(text, "/") {
 		return m, nil
@@ -289,16 +290,23 @@ func (m Model) syncComposerHistory(threadPrompts []string) Model {
 	}
 	merged = append(merged, threadPrompts...)
 	m.composer = m.composer.SeedHistory(merged)
+	m.bumpDomain(domainHistory)
 	return m
 }
 
 func (m Model) openHistory(query string) (Model, tea.Cmd) {
-	source := listSource{items: Model.historyDialogItems}
+	source := listSource{domains: domainHistory, items: Model.historyDialogItems}
+	domains := m.domainSnapshot(source.domains)
 	list, cmd := dialog.NewSelect(m.palette, "Prompt history", dialog.Large, source.items(m))
 	if trimmed := strings.TrimSpace(query); trimmed != "" {
 		list = list.WithQuery(trimmed)
 	}
-	return m.pushDialog(listDialog{Select: list, source: source}.sync(m)), cmd
+	return m.pushDialog(listDialog{
+		Select:      list,
+		source:      source,
+		synced:      true,
+		lastDomains: domains,
+	}), cmd
 }
 
 func (m Model) historyDialogItems() []dialog.Item[intent] {

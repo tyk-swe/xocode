@@ -89,7 +89,10 @@ func (m Model) openCopyPicker() (Model, tea.Cmd) {
 	if len(items) == 0 {
 		return m, m.setToast(toastError, "No assistant reply or plan to copy")
 	}
-	return m.openList("Copy reply or plan", dialog.Large, listSource{items: Model.copyPickerItems})
+	return m.openListWithItems("Copy reply or plan", dialog.Large, listSource{
+		domains: domainThreadProj | domainProviders,
+		items:   Model.copyPickerItems,
+	}, items)
 }
 
 func (m Model) copyPickerItems() []dialog.Item[intent] {
@@ -202,6 +205,7 @@ func (m Model) openExportDialog() (Model, tea.Cmd) {
 
 func (m Model) openExportOverwriteConfirm(path, content string) (Model, tea.Cmd) {
 	return m.openList("Overwrite existing file?", dialog.Medium, listSource{
+		domains: domainStatic,
 		note: func(Model) string {
 			return fmt.Sprintf("%q already exists. Overwrite it?", path)
 		},

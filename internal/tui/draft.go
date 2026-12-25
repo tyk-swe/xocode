@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -57,8 +58,9 @@ func (m Model) scratchWorkspace() bool {
 	if m.draftMode {
 		return m.draft.Scratch
 	}
-	p := m.findProject(m.activeProjectID())
-	return p != nil && p.Scratch
+	id := m.activeProjectID()
+	i := slices.IndexFunc(m.projects, func(p domain.Project) bool { return p.ID == id })
+	return i >= 0 && m.projects[i].Scratch
 }
 
 func (m Model) openWorktree() (Model, tea.Cmd) {
@@ -101,6 +103,7 @@ func (m *Model) enterDraftMode() tea.Cmd {
 	m.toastText, m.editingQueuedRunID = "", ""
 	m.draftMode, m.activeThreadID, m.activeProj, m.activeProjShell = true, "", nil, nil
 	m.diff, m.commits = nil, nil
+	m.bumpDomain(domainThreadProj | domainThreads | domainDiff)
 	m.timeline = m.timeline.Clear()
 	*m = m.syncComposerHistory(nil)
 	m.drafts++
@@ -137,6 +140,7 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 		UseWorktree:     choices.Worktree(def.UseWorktree, project != nil && project.DefaultUseWorktree, nil),
 	}
 	m.syncDraftProviderDefaults()
+	m.bumpDomain(domainThreadProj)
 }
 
 func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
@@ -160,6 +164,7 @@ func (m *Model) syncDraftProviderDefaults() {
 	}
 	selection := m.draftDefaults(m.findProject(m.draft.ProjectID))
 	m.draft.ProviderID, m.draft.Model, m.draft.Options = selection.InstanceID, selection.Model, selection.Options
+	m.bumpDomain(domainThreadProj)
 }
 
 func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
@@ -167,6 +172,7 @@ func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 		return m, m.setToast(toastError, "Scratch drafts cannot use worktrees")
 	}
 	m.draft.UseWorktree = !m.draft.UseWorktree
+	m.bumpDomain(domainThreadProj)
 	m.recalculateLayout()
 	return m, nil
 }
@@ -214,6 +220,7 @@ func (m Model) scratchDraft(title string) (Model, tea.Cmd) {
 	m.enterDraftMode()
 	m.resetDraftStateForProject("")
 	m.draft.Scratch, m.draft.UseWorktree, m.draft.Title = true, false, title
+	m.bumpDomain(domainThreadProj)
 	m.recalculateLayout()
 	return m, m.syncWorkspaceRoot()
 }

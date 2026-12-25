@@ -64,6 +64,8 @@ func (m Model) openSwitcher(preferredTab, query string) (Model, tea.Cmd) {
 	}
 	next, cmd := m.openList("Switch", switcherWidth, listSource{
 		search:  true,
+		domains: domainThreads | domainThreadProj | domainSearch | domainTheme,
+		key:     func(m Model) any { return m.canUndo() },
 		items:   Model.switcherItems,
 		typed:   Model.searchHits,
 		note:    Model.searchNotice,
@@ -108,18 +110,21 @@ func (m Model) threadActions() []dialog.Action[intent] {
 
 	project := toggleAction("alt+o", "project", m.searchProject, func(m Model) (Model, tea.Cmd) {
 		m.searchProject = !m.searchProject
+		m.bumpDomain(domainSearch)
 		return m, nil
 	})
 	project.Tabs = tab
 
 	archived := toggleAction("ctrl+l", "archived", m.showArchived, func(m Model) (Model, tea.Cmd) {
 		m.showArchived = !m.showArchived
+		m.bumpDomain(domainThreads)
 		return m, nil
 	})
 	archived.Tabs = tab
 
 	group := toggleAction("ctrl+g", "group", m.groupThreads, func(m Model) (Model, tea.Cmd) {
 		m.groupThreads = !m.groupThreads
+		m.bumpDomain(domainThreads)
 		return m, nil
 	})
 	group.Tabs = tab
@@ -147,7 +152,8 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 	}
 	title := oneLine(cmp.Or(thread.Title, string(id)))
 	return m.openList("Thread actions", dialog.Medium, listSource{
-		note: func(Model) string { return title },
+		domains: domainThreads | domainThreadProj,
+		note:    func(Model) string { return title },
 		items: func(m Model) []dialog.Item[intent] {
 			current, ok := m.findThread(id)
 			if !ok {
@@ -271,6 +277,7 @@ func (m Model) workingThreadsToggleItem(count int) dialog.Item[intent] {
 		KeepOpen:   true,
 		Intent: func(m Model) (Model, tea.Cmd) {
 			m.expandWorkingThreads = !m.expandWorkingThreads
+			m.bumpDomain(domainThreads)
 			return m, nil
 		},
 	}

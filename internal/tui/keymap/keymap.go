@@ -2,6 +2,7 @@ package keymap
 
 import (
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 
@@ -680,6 +681,10 @@ func (r *Registry) Commands() []Command {
 	return out
 }
 
+func (r *Registry) All() iter.Seq[Command] {
+	return slices.Values(r.commands)
+}
+
 func (r *Registry) Command(id ID) (Command, bool) {
 	idx, ok := r.byID[id]
 	if !ok {
@@ -787,6 +792,8 @@ func (r *Registry) DisplayBindings(c Command) []string {
 }
 
 func Commands() []Command { return defaultRegistry.Commands() }
+
+func All() iter.Seq[Command] { return defaultRegistry.All() }
 
 func ForKey(scope Scope, key string) (Command, bool) {
 	return defaultRegistry.ForKey(scope, key, Context{ComposerEmpty: true})

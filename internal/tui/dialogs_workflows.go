@@ -64,7 +64,11 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 		}
 		return m, m.cancelWorkflowCmd(workflow.Run.ID, "Cancelled from TUI")
 	})
-	m, cmd := m.openList("Workflows", dialog.Large, listSource{items: Model.workflowItems, note: func(Model) string { return "alt+t · store, hooks, filters and signals" }}, resume, cancel, modelAction("alt+t", "tools", Model.workflowTools))
+	m, cmd := m.openList("Workflows", dialog.Large, listSource{
+		domains: domainWorkflows | domainThreadProj | domainTheme,
+		items:   Model.workflowItems,
+		note:    func(Model) string { return "alt+t · store, hooks, filters and signals" },
+	}, resume, cancel, modelAction("alt+t", "tools", Model.workflowTools))
 	if project := m.activeProjectID(); project != "" {
 		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project), m.loadWorkflowDefsCmd(project))
 	}
@@ -144,7 +148,7 @@ func (m Model) openWorkflow(id domain.WorkflowRunID) Model {
 	if workflow, ok := m.findWorkflow(id); ok {
 		title = oneLine(workflowName(workflow))
 	}
-	return m.openText(title, dialog.Large, func(m Model, width int) []string {
+	return m.openTextWithDomains(title, dialog.Large, domainWorkflows|domainTheme, func(m Model, width int) []string {
 		workflow, ok := m.findWorkflow(id)
 		if !ok {
 			return []string{"This workflow run is no longer listed"}
@@ -165,6 +169,8 @@ func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 		}
 	}
 	return m.openList(title, dialog.Large, listSource{
+		domains: domainWorkflows | domainTheme,
+		key:     func(m Model) any { return m.width },
 		note: func(m Model) string {
 			workflow, ok := m.findWorkflow(id)
 			ask := pendingAsk(workflow)
@@ -279,11 +285,25 @@ func pendingAsk(workflow WorkflowOverview) *domain.WorkflowAsk {
 }
 
 func (m Model) openSubagents() (Model, tea.Cmd) {
-	return m.openList("Subagents", dialog.Large, listSource{items: Model.subagentItems})
+	return m.openList("Subagents", dialog.Large, listSource{domains: domainThreadProj, items: Model.subagentItems})
+}
+
+func (m Model) hasVisibleSubagents() bool {
+	if m.activeProj == nil || len(m.activeProj.Subagents) == 0 {
+		return false
+	}
+	if !slices.ContainsFunc(m.activeProj.Runs, func(r domain.Run) bool { return r.Hidden() }) {
+		return true
+	}
+	if slices.ContainsFunc(m.activeProj.Subagents, func(agent domain.Subagent) bool { return agent.RunID == nil }) {
+		return true
+	}
+	hidden := domain.HiddenRuns(m.activeProj.Runs)
+	return slices.ContainsFunc(m.activeProj.Subagents, func(agent domain.Subagent) bool { return !hidden(agent.RunID) })
 }
 
 func (m Model) visibleSubagents() []domain.Subagent {
-	if m.activeProj == nil {
+	if m.activeProj == nil || len(m.activeProj.Subagents) == 0 {
 		return nil
 	}
 	hidden := domain.HiddenRuns(m.activeProj.Runs)
@@ -308,7 +328,7 @@ func (m Model) subagentItems() []dialog.Item[intent] {
 				if child != "" {
 					return m.selectThread(child)
 				}
-				return m.openText(name, dialog.Large, func(m Model, width int) []string {
+				return m.openTextWithDomains(name, dialog.Large, domainThreadProj|domainTheme, func(m Model, width int) []string {
 					return m.subagentBody(id, width)
 				}), nil
 			},

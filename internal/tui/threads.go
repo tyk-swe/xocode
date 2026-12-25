@@ -184,6 +184,7 @@ func (m Model) toggleThreadFlag(flag threadFlag, id domain.ThreadID) (Model, tea
 	}
 	was := flag.of(thread)
 	m.undo = &threadUndo{flag: flag, threadID: id, value: was, expiresAt: m.now().Add(undoWindow)}
+	m.bumpDomain(domainThreads)
 	return m, m.setThreadFlagCmd(flag, id, !was, flag.notice(!was)+" · ctrl+z to undo")
 }
 
@@ -198,6 +199,7 @@ func (m Model) undoThreadChange() (Model, tea.Cmd) {
 	}
 	undo := *m.undo
 	m.undo = nil
+	m.bumpDomain(domainThreads)
 	return m, m.setThreadFlagCmd(undo.flag, undo.threadID, undo.value, "Undone")
 }
 
@@ -257,14 +259,15 @@ func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
 			m.search.invalidated = true
 		}
 	}
-	switch {
-	case shell.DeletedAt != nil:
+	if shell.DeletedAt != nil {
 		m.removeThread(shell.ID)
 		return
-	case shell.ArchivedAt != nil:
+	}
+	m.bumpDomain(domainThreads)
+	if shell.ArchivedAt != nil {
 		m.threads = removeShellByID(m.threads, shell.ID)
 		m.archivedThreads = upsertShell(m.archivedThreads, shell)
-	default:
+	} else {
 		m.archivedThreads = removeShellByID(m.archivedThreads, shell.ID)
 		m.threads = upsertShell(m.threads, shell)
 	}
@@ -288,6 +291,7 @@ func (m *Model) removeThread(id domain.ThreadID) {
 	m.archivedThreads = removeShellByID(m.archivedThreads, id)
 	m.history = m.history.remove(id)
 	m.markSeen(id)
+	m.bumpDomain(domainThreads)
 }
 
 func (m *Model) markSeen(id domain.ThreadID) {
@@ -297,6 +301,7 @@ func (m *Model) markSeen(id domain.ThreadID) {
 	unread := maps.Clone(m.unread)
 	delete(unread, id)
 	m.unread = unread
+	m.bumpDomain(domainThreads)
 }
 
 func upsertShell(list []domain.ThreadShell, shell domain.ThreadShell) []domain.ThreadShell {

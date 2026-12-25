@@ -31,11 +31,13 @@ type selectionChange struct {
 
 func (m Model) openModels() (Model, tea.Cmd) {
 	m.expandLegacyModels = m.currentModelIsLegacy()
+	m.bumpDomain(domainProviders)
 	actions := []dialog.Action[intent]{
 		keyAction("alt+b", "favorite", false, Model.toggleFavoriteForKey),
 		keyAction("ctrl+t", "effort", false, Model.openEffortForKey),
 		modelAction("alt+l", "refresh", func(m Model) (Model, tea.Cmd) {
 			m.discoveringModels = true
+			m.bumpDomain(domainProviders)
 			return m, m.discoverModelsCmd()
 		}),
 	}
@@ -49,7 +51,12 @@ func (m Model) openModels() (Model, tea.Cmd) {
 			}),
 		)
 	}
-	return m.openList("Models", dialog.Medium, listSource{items: Model.modelItems, typed: Model.customModelItems, tabs: Model.modelTabs}, actions...)
+	return m.openList("Models", dialog.Medium, listSource{
+		domains: domainProviders | domainThreadProj,
+		items:   Model.modelItems,
+		typed:   Model.customModelItems,
+		tabs:    Model.modelTabs,
+	}, actions...)
 }
 
 func (m Model) currentModelIsLegacy() bool {
@@ -231,6 +238,7 @@ func (m Model) olderModelsItem(instance domain.ProviderInstanceID, count int) di
 		KeepOpen:   true,
 		Intent: func(m Model) (Model, tea.Cmd) {
 			m.expandLegacyModels = !m.expandLegacyModels
+			m.bumpDomain(domainProviders)
 			return m, nil
 		},
 	}
@@ -363,6 +371,7 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
 		m.draft.ProviderID, m.draft.Model = change.instance, change.model
 		m.draft.Options, m.draft.RuntimeMode = cloneOptionMap(change.options), mode
+		m.bumpDomain(domainThreadProj)
 		m.recalculateLayout()
 		if change.notice == "" {
 			return m, nil
@@ -401,6 +410,7 @@ func (m Model) confirmModeAdjustedSwitch(
 			if adjInteraction != nil {
 				m.draft.InteractionMode = *adjInteraction
 			}
+			m.bumpDomain(domainThreadProj)
 			m.recalculateLayout()
 			return m, m.setToast(toastSuccess, notice)
 		}
@@ -523,10 +533,11 @@ func (m Model) openOptions(
 	descriptors func(provider.ModelInfo) []provider.ModelOptionDescriptor,
 ) (Model, tea.Cmd) {
 	items := func(m Model) []dialog.Item[intent] { return m.optionItems(instance, modelID, descriptors) }
-	if len(items(m)) == 0 {
+	initial := items(m)
+	if len(initial) == 0 {
 		return m, m.setToast(toastInfo, cmp.Or(modelID, "This model")+" has no "+setting+" setting")
 	}
-	return m.openList(title, dialog.Medium, listSource{items: items})
+	return m.openListWithItems(title, dialog.Medium, listSource{domains: domainProviders | domainThreadProj, items: items}, initial)
 }
 
 func (m Model) optionItems(
@@ -577,8 +588,9 @@ func (m Model) openPermissions() (Model, tea.Cmd) {
 		"Permissions",
 		dialog.Large,
 		listSource{
-			items: Model.permissionItems,
-			note:  Model.permissionDialogNote,
+			domains: domainProviders | domainThreadProj | domainPermissions | domainTheme,
+			items:   Model.permissionItems,
+			note:    Model.permissionDialogNote,
 		},
 		modelAction("ctrl+a", "add rule", Model.openAddPermissionRule),
 		keyAction("ctrl+d", "delete rule", true, Model.deletePermissionRuleByKey),
@@ -763,7 +775,7 @@ func (m Model) deletePermissionRuleByKey(selected string) (Model, tea.Cmd) {
 }
 
 func (m Model) openMode() (Model, tea.Cmd) {
-	return m.openList("Mode", dialog.Medium, listSource{items: Model.modeItems})
+	return m.openList("Mode", dialog.Medium, listSource{domains: domainProviders | domainThreadProj, items: Model.modeItems})
 }
 
 func (m Model) modeItems() []dialog.Item[intent] {

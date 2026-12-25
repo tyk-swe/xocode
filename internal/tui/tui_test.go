@@ -33,6 +33,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 	"github.com/tyk-swe/xocode/internal/usage"
@@ -9286,6 +9287,445 @@ func TestQuestionDockAttachments(t *testing.T) {
 		}
 		if mFallback.toastText != "" || len(mFallback.composer.Draft().Files()) != 0 {
 			t.Fatalf("expected stale fallback message to leave composer untouched (toast=%q files=%v)", mFallback.toastText, mFallback.composer.Draft().Files())
+		}
+	})
+}
+
+func TestSyncCommandsSkipsUnchangedAndUpdatesOnChange(t *testing.T) {
+	fb := newFakeBackend()
+	p := fb.threads["thr_1"]
+	pt := &p.ProviderThreads[0]
+	p.Thread.ActiveProviderThreadID = &pt.ID
+	pt.ProviderInstanceID = p.Thread.ProviderInstanceID
+	pt.UpdatedAt = time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	pt.Metadata = map[string]any{"availableCommands": []map[string]string{
+		{"name": "pr", "description": "Inspect active pull request"},
+	}}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = m.activeProviderCommands()
+	}); allocs != 0 {
+		t.Fatalf("expected cached activeProviderCommands() to allocate 0 times, got %.1f", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = m.syncCommands()
+	}); allocs != 0 {
+		t.Fatalf("expected unchanged syncCommands() to allocate 0 times, got %.1f", allocs)
+	}
+
+	m = showThread(t, fb, m, func(proj *domain.ThreadProjection) {
+		proj.ProviderThreads[0].UpdatedAt = pt.UpdatedAt.Add(time.Minute)
+		proj.ProviderThreads[0].Metadata = map[string]any{"availableCommands": []map[string]string{
+			{"name": "pr", "description": "Inspect active pull request"},
+			{"name": "deploy", "description": "Deploy active branch"},
+		}}
+	})
+	m = typeText(t, m, "/depl")
+	assertScreen(t, m, []string{"/deploy", "Deploy active branch"}, nil)
+	m = m.withComposer(m.composer.Reset())
+
+	m = showThread(t, fb, m, func(proj *domain.ThreadProjection) {
+		proj.ProviderThreads[0].Metadata = map[string]any{"availableCommands": []map[string]string{
+			{"name": "pr", "description": "Inspect active pull request"},
+			{"name": "deploy", "description": "Deploy active branch"},
+			{"name": "review", "description": "Review current diff"},
+		}}
+	})
+	m = typeText(t, m, "/revi")
+	assertScreen(t, m, []string{"/review", "Review current diff"}, nil)
+	m = m.withComposer(m.composer.Reset())
+
+	m = showThread(t, fb, m, func(proj *domain.ThreadProjection) {
+		runLive := domain.RunID("run_live")
+		proj.Runs = append(proj.Runs,
+			domain.Run{ID: runLive, ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
+			domain.Run{ID: "run_queued", ThreadID: "thr_1", Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: "msg_q"},
+		)
+		proj.Subagents = append(proj.Subagents, domain.Subagent{
+			ID:     "sub_1",
+			RunID:  &runLive,
+			Title:  "Researcher",
+			Status: domain.SubagentStatusRunning,
+		})
+	})
+	m = typeText(t, m, "/queu")
+	assertScreen(t, m, []string{"/queued", "Manage queued prompts"}, nil)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = m.syncCommands()
+	}); allocs != 0 {
+		t.Fatalf("expected unchanged syncCommands() with queued runs and subagents to allocate 0 times, got %.1f", allocs)
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m, _ = m.openHelp()
+	assertScreen(t, m, []string{"ctrl+x"}, nil)
+	customReg, warnings := keymap.NewRegistry(keymap.Options{LeaderKey: "ctrl+b"})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected keymap warnings: %v", warnings)
+	}
+	m.keys = customReg
+	nextHelp, _ := m.Update(tea.FocusMsg{})
+	m = nextHelp.(Model)
+	assertScreen(t, m, []string{"ctrl+b"}, nil)
+}
+
+func TestDialogDomainRefreshesCoverConnectDiffSourcesAndStatus(t *testing.T) {
+	t.Run("ConnectThemeChange", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.registryAgents = []ACPRegistryAgent{{
+			ID:         "codex-acp",
+			Name:       "Codex ACP",
+			InstallsAs: "npx",
+			Configured: true,
+		}}
+		m := bootModel(t, fb, 140, 40)
+		defer m.Close()
+
+		var cmd tea.Cmd
+		m, cmd = m.openConnect()
+		m = runCmd(t, m, cmd)
+		assertScreen(t, m, []string{"Connect provider", "Codex ACP"}, nil)
+		darkMarker := ui.Fg(ui.Dark().Success).Background(ui.Dark().Selected).Render("✓")
+		if got := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()).Content; !strings.Contains(got, darkMarker) {
+			t.Fatalf("expected Connect dialog to render dark success marker before theme switch")
+		}
+
+		m = drainMsg(t, m, tea.BackgroundColorMsg{Color: color.White})
+		lightMarker := ui.Fg(ui.Light().Success).Background(ui.Light().Selected).Render("✓")
+		if got := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()).Content; !strings.Contains(got, lightMarker) {
+			t.Fatalf("expected Connect dialog to refresh marker color to light palette after theme switch")
+		}
+	})
+
+	t.Run("DiffSourcesLateGitStatus", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 40)
+		defer m.Close()
+
+		var cmd tea.Cmd
+		m, cmd = m.openDiffSources()
+		m = runCmd(t, m, cmd)
+		assertScreen(t, m, []string{"Diff source", "Branch changes"}, []string{"Branch changes since release/v2"})
+
+		next, _ := m.Update(gitStatusLoadedMsg{
+			workdir: m.activeWorkspaceDir(),
+			status:  checkpoint.WorkspaceGitStatus{Branch: "feat/demo", BaseBranch: "release/v2"},
+		})
+		m = next.(Model)
+		assertScreen(t, m, []string{"Diff source", "Branch changes since release/v2"}, nil)
+	})
+
+	t.Run("StatusForkedThreadRename", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		parent := &domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:        "thr_parent",
+				ProjectID: "proj_1",
+				Title:     "Original parent",
+				UpdatedAt: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC),
+			},
+			UpdatedAt: time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC),
+		}
+		fb.threads[parent.Thread.ID] = parent
+		fb.threads["thr_1"].Thread.ForkedFrom = &domain.ThreadForkOrigin{ThreadID: parent.Thread.ID}
+		m := bootModel(t, fb, 140, 40)
+		defer m.Close()
+
+		var cmd tea.Cmd
+		m, cmd = m.openStatus()
+		m = runCmd(t, m, cmd)
+		assertScreen(t, m, []string{"Status", "Original parent"}, nil)
+
+		renamed := domain.BuildThreadShell(*parent)
+		renamed.Title = "Renamed parent"
+		next, _ := m.Update(backendEventMsg{ok: true, event: Event{
+			Type:            EventShellUpdated,
+			DurableSequence: m.lastEventSeq + 1,
+			ThreadID:        parent.Thread.ID,
+			Shell:           &renamed,
+		}})
+		m = next.(Model)
+		assertScreen(t, m, []string{"Status", "Renamed parent"}, []string{"Original parent"})
+	})
+
+	t.Run("PermissionsRulesLoaded", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 40)
+		defer m.Close()
+
+		var cmd tea.Cmd
+		m, cmd = m.openPermissions()
+		_ = cmd
+		assertScreen(t, m, []string{"Permissions"}, []string{"allow-go-test"})
+
+		next, _ := m.Update(permissionRulesLoadedMsg{
+			rules: []domain.ResolvedPermissionRule{{
+				Tier: domain.PermissionRuleTierProject,
+				Rule: domain.PermissionRule{
+					Name:          "allow-go-test",
+					Action:        domain.PermissionRuleAllow,
+					CommandPrefix: "go test",
+				},
+			}},
+		})
+		m = next.(Model)
+		assertScreen(t, m, []string{"Permissions", "allow-go-test"}, nil)
+	})
+
+	t.Run("MCPDialogAndStatusRefresh", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 40)
+		defer m.Close()
+
+		var cmd tea.Cmd
+		m, cmd = m.openStatus()
+		_ = cmd
+		assertScreen(t, m, []string{"Status"}, []string{"2 active"})
+
+		loaded := mcpServersLoadedMsg{
+			result: domain.MCPServerListResult{
+				Servers: []domain.MCPServerView{
+					{Name: "linear", Enabled: true, DefinedIn: domain.MCPScopeGlobal, Transport: domain.MCPServerTransport{Type: "http", URL: "https://mcp.linear.app"}},
+					{Name: "github", Enabled: true, DefinedIn: domain.MCPScopeProject, Transport: domain.MCPServerTransport{Type: "stdio", Command: "gh-mcp"}},
+				},
+				ActiveCount: 2,
+			},
+		}
+		next, _ := m.Update(loaded)
+		m = next.(Model)
+		assertScreen(t, m, []string{"Status", "2 active"}, nil)
+
+		m = m.popDialog()
+		m, _ = m.openMCP()
+		next, _ = m.Update(loaded)
+		m = next.(Model)
+		assertScreen(t, m, []string{"MCP servers", "linear", "github"}, nil)
+	})
+
+	t.Run("LoginStateRefresh", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 40)
+		defer m.Close()
+
+		m, _ = m.openLogin("")
+		assertScreen(t, m, []string{"Sign in to provider"}, []string{"auth probe failed"})
+
+		next, _ := m.Update(providerLoginPlanMsg{
+			instanceID: "codex",
+			err:        errors.New("auth probe failed"),
+		})
+		m = next.(Model)
+		assertScreen(t, m, []string{"Sign in to provider", "auth probe failed"}, nil)
+	})
+}
+
+func TestActiveRunIDFallbackDuringReloadForDeltas(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	if m.activeRunInProgress() {
+		t.Fatalf("expected idle thread to have no active run")
+	}
+
+	liveRun := domain.RunID("run_live_reload")
+	shell := domain.BuildThreadShell(*m.activeProj)
+	shell.ActiveRunID = &liveRun
+	shell.Status = domain.ShellStatusRunning
+
+	next, reloadCmd := m.Update(backendEventMsg{ok: true, event: Event{
+		Type:            EventThreadUpdated,
+		DurableSequence: m.lastEventSeq + 5,
+		ThreadID:        "thr_1",
+		Shell:           &shell,
+	}})
+	m = next.(Model)
+	if reloadCmd == nil {
+		t.Fatalf("expected sequence gap event to schedule reload")
+	}
+	if got := m.activeRunID(); got != liveRun {
+		t.Fatalf("activeRunID() during reload = %q, want %q", got, liveRun)
+	}
+	if !m.activeRunInProgress() {
+		t.Fatalf("expected activeRunInProgress() to stay true while activeProj is reloading")
+	}
+}
+
+func TestRefreshDialogsSkipsUnchangedAndPreservesSelectionOnDomainChange(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	itemBuilds := 0
+	chosen := ""
+	var openCmd tea.Cmd
+	m, openCmd = m.openList("Files", dialog.Medium, listSource{
+		domains: domainWorkspaceFiles,
+		items: func(m Model) []dialog.Item[intent] {
+			itemBuilds++
+			makeItem := func(key, title string) dialog.Item[intent] {
+				return dialog.Item[intent]{
+					Key:   key,
+					Title: title,
+					Intent: func(m Model) (Model, tea.Cmd) {
+						chosen = key
+						return m, nil
+					},
+				}
+			}
+			items := []dialog.Item[intent]{
+				makeItem("a", "Alpha"),
+				makeItem("b", "Beta"),
+			}
+			for _, f := range m.filePicker.files {
+				items = append(items, makeItem(f, f))
+			}
+			return items
+		},
+	})
+	m = runCmd(t, m, openCmd)
+	if itemBuilds != 1 {
+		t.Fatalf("expected openList to build items once, got %d", itemBuilds)
+	}
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press('b'))
+	m = sendKey(t, m, press(tea.KeyBackspace))
+	m = showThread(t, fb, m, func(proj *domain.ThreadProjection) {
+		proj.TurnItems[len(proj.TurnItems)-1].Text += " streaming"
+	})
+	if itemBuilds != 1 {
+		t.Fatalf("expected navigation, filter typing, and unrelated streaming to skip dialog rebuilds, got %d builds", itemBuilds)
+	}
+
+	m.filePicker.workdir = "/work"
+	next, _ := m.Update(workspaceFilesLoadedMsg{workdir: "/work", files: []string{"gamma.go"}})
+	m = next.(Model)
+	if itemBuilds != 2 {
+		t.Fatalf("expected watched domain change to rebuild dialog once, got %d builds", itemBuilds)
+	}
+	assertScreen(t, m, []string{"gamma.go"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if chosen != "b" {
+		t.Fatalf("expected selection to remain on key %q after refresh, got %q", "b", chosen)
+	}
+
+	fallbackBuilds := 0
+	m, openCmd = m.openList("Fallback", dialog.Medium, listSource{
+		items: func(Model) []dialog.Item[intent] {
+			fallbackBuilds++
+			return []dialog.Item[intent]{{Key: "x", Title: "Xray"}}
+		},
+	})
+	m = runCmd(t, m, openCmd)
+	if fallbackBuilds != 1 {
+		t.Fatalf("expected openList fallback dialog to build once on open, got %d", fallbackBuilds)
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	if fallbackBuilds != 2 {
+		t.Fatalf("expected ungated dialog without domains or key to sync on update, got %d", fallbackBuilds)
+	}
+}
+
+func TestOpenCopyPickerBuildsOnceAndSkipsNavigationRebuilds(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	p := fb.threads["thr_1"]
+	for i := range 10 {
+		id := domain.RunID(fmt.Sprintf("run_cp_%d", i))
+		p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 2, Status: domain.RunStatusCompleted})
+		p.TurnItems = append(p.TurnItems, domain.TurnItem{
+			ID:    domain.TurnItemID(fmt.Sprintf("reply_cp_%d", i)),
+			RunID: &id,
+			Type:  domain.TurnItemAssistantMessage,
+			Text:  fmt.Sprintf("Reply number %d", i),
+		})
+	}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = typeText(t, m, "/copy pick")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Copy reply or plan", "Reply number 9"}, nil)
+
+	top := m.dialogs[len(m.dialogs)-1].(listDialog)
+	builds := 0
+	origItems := top.source.items
+	top.source.items = func(m Model) []dialog.Item[intent] {
+		builds++
+		return origItems(m)
+	}
+	m.dialogs[len(m.dialogs)-1] = top
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press('9'))
+	if builds != 0 {
+		t.Fatalf("expected /copy pick navigation and typing to skip copyPickerItems rebuilds, got %d", builds)
+	}
+}
+
+func BenchmarkDialogOpenAndNavigate(b *testing.B) {
+	p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thread", Title: "Bench"}}
+	for i := range 100 {
+		id := domain.RunID(fmt.Sprintf("run-%d", i))
+		p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 1, Status: domain.RunStatusCompleted})
+		p.TurnItems = append(p.TurnItems,
+			domain.TurnItem{ID: domain.TurnItemID("prompt-" + id), RunID: &id, Type: domain.TurnItemUserMessage, Text: fmt.Sprintf("Prompt %d", i)},
+			domain.TurnItem{ID: domain.TurnItemID("reply-" + id), RunID: &id, Type: domain.TurnItemAssistantMessage, Text: fmt.Sprintf("Assistant reply %d with **markdown** details.", i)},
+		)
+	}
+	base := NewModel(nil, WithInitialThread(p.Thread.ID))
+	defer base.Close()
+	base, _ = base.applyThreadProjection(p, 1)
+
+	b.Run("CopyPick", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			m, _ := base.openCopyPicker()
+			for _, key := range []tea.KeyPressMsg{press(tea.KeyDown), press(tea.KeyDown), press('9'), press('5')} {
+				next, _ := m.Update(key)
+				m = next.(Model)
+			}
+		}
+	})
+
+	b.Run("Quote", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			m, _ := base.openQuotes()
+			for _, key := range []tea.KeyPressMsg{press(tea.KeyDown), press(tea.KeyDown), press('9'), press('5')} {
+				next, _ := m.Update(key)
+				m = next.(Model)
+			}
+		}
+	})
+
+	files := make([]string, 200)
+	for i := range files {
+		files[i] = fmt.Sprintf("internal/pkg%02d/file_%03d.go", i/10, i)
+	}
+	b.Run("EditFile", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			m, _ := base.openFilePicker("/work")
+			next, _ := m.Update(workspaceFilesLoadedMsg{workdir: "/work", files: files})
+			m = next.(Model)
+			for _, key := range []tea.KeyPressMsg{press(tea.KeyDown), press(tea.KeyDown), press('p'), press('k'), press('g')} {
+				next, _ = m.Update(key)
+				m = next.(Model)
+			}
 		}
 	})
 }

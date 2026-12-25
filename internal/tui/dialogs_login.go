@@ -29,10 +29,12 @@ func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
 		return m.startProviderLogin(domain.ProviderInstanceID(target))
 	}
 	m.login.err = ""
+	m.bumpDomain(domainLogin)
 	return m.openList("Sign in to provider", dialog.Medium, listSource{
-		login: true,
-		items: Model.loginProviderItems,
-		note:  Model.loginNote,
+		login:   true,
+		domains: domainLogin | domainProviders | domainTheme,
+		items:   Model.loginProviderItems,
+		note:    Model.loginNote,
 	},
 		keyAction("ctrl+l", "logout", false, func(m Model, key string) (Model, tea.Cmd) {
 			if key == "" {
@@ -125,6 +127,7 @@ func (m Model) startProviderLogin(instanceID domain.ProviderInstanceID) (Model, 
 	m.login.authenticating = false
 	m.login.instanceID = instanceID
 	m.login.err = ""
+	m.bumpDomain(domainLogin)
 	return m, tea.Batch(
 		m.setToast(toastInfo, fmt.Sprintf("Preparing sign-in for %s…", instanceID)),
 		m.prepareProviderLoginCmd(instanceID),
@@ -133,6 +136,7 @@ func (m Model) startProviderLogin(instanceID domain.ProviderInstanceID) (Model, 
 
 func (m Model) applyProviderLoginPlan(msg providerLoginPlanMsg) (Model, tea.Cmd) {
 	m.login.loading = false
+	m.bumpDomain(domainLogin)
 	if msg.err != nil {
 		m.login.err = msg.err.Error()
 		return m, m.setToast(toastError, fmt.Sprintf("Sign in failed (%s): %s", msg.instanceID, msg.err.Error()))
@@ -164,12 +168,14 @@ func (m Model) applyProviderLoginPlan(msg providerLoginPlanMsg) (Model, tea.Cmd)
 func (m Model) openAuthMethodPicker(instanceID domain.ProviderInstanceID, plan provider.LoginPlan) (Model, tea.Cmd) {
 	m.login.instanceID = instanceID
 	m.login.plan = plan
+	m.bumpDomain(domainLogin)
 	if m.topDialogIsLogin() {
 		m = m.popDialog()
 	}
 	title := fmt.Sprintf("Sign in to %s", instanceID)
 	return m.openList(title, dialog.Medium, listSource{
-		login: true,
+		login:   true,
+		domains: domainLogin,
 		items: func(m Model) []dialog.Item[intent] {
 			items := make([]dialog.Item[intent], 0, len(m.login.plan.AuthMethods))
 			for _, method := range m.login.plan.AuthMethods {
@@ -217,6 +223,7 @@ func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method pro
 	}
 	m.login.authenticating = true
 	m.login.err = ""
+	m.bumpDomain(domainLogin)
 	return m, tea.Batch(
 		m.setToast(toastInfo, fmt.Sprintf("Authenticating %s via %s…", instanceID, cmp.Or(method.Name, method.ID))),
 		m.authenticateProviderCmd(instanceID, method.ID, true),
@@ -297,6 +304,7 @@ func mergeProcessEnv(base []string, extra []string) []string {
 func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) (Model, tea.Cmd) {
 	m.login.loading = false
 	m.login.authenticating = false
+	m.bumpDomain(domainLogin)
 	if msg.err != nil {
 		m.login.err = msg.err.Error()
 		return m, tea.Batch(
@@ -305,6 +313,7 @@ func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) 
 		)
 	}
 	m.discoveringModels = true
+	m.bumpDomain(domainProviders)
 	return m, tea.Batch(
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),
@@ -315,6 +324,7 @@ func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) 
 func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, tea.Cmd) {
 	m.login.loading = false
 	m.login.authenticating = false
+	m.bumpDomain(domainLogin)
 	if msg.err != nil {
 		m.login.err = msg.err.Error()
 		return m, m.setToast(toastError, fmt.Sprintf("Authentication failed (%s): %s", msg.instanceID, msg.err.Error()))
@@ -329,10 +339,12 @@ func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, te
 				m.draft.ProviderID = msg.probe.InstanceID
 				m.draft.Model = msg.probe.DefaultModel
 				m.draft.Options = nil
+				m.bumpDomain(domainThreadProj)
 			}
 		}
 	}
 	m.discoveringModels = true
+	m.bumpDomain(domainProviders)
 	m.recalculateLayout()
 
 	level := toastSuccess

@@ -61,6 +61,7 @@ func (m Model) fetchSearch(in orchestrator.SearchInput, offset int) (Model, tea.
 	state := searchState{input: in, revision: rev}
 	if in.Query == "" {
 		m.search = state
+		m.bumpDomain(domainSearch)
 		return m, nil
 	}
 	ctx, cancel := context.WithCancel(m.ctx)
@@ -69,6 +70,7 @@ func (m Model) fetchSearch(in orchestrator.SearchInput, offset int) (Model, tea.
 		state.page = m.search.page
 	}
 	m.search = state
+	m.bumpDomain(domainSearch)
 	b := m.backend
 	return m, func() tea.Msg {
 		defer cancel()
@@ -94,6 +96,7 @@ func (m Model) applySearch(msg searchResult) (Model, tea.Cmd) {
 	if msg.err == nil {
 		m.search.page = orchestrator.SearchPage{Matches: slices.Concat(m.search.page.Matches, msg.page.Matches), Next: msg.page.Next}
 	}
+	m.bumpDomain(domainSearch)
 	return m, nil
 }
 
@@ -157,5 +160,5 @@ func (m Model) openMatches(id domain.ThreadID) (Model, tea.Cmd) {
 	if m.search.input.Query == "" {
 		return m, m.setToast(toastError, "Enter a search query first")
 	}
-	return m.openList("Matching messages", dialog.Large, listSource{search: true, matches: id, items: func(m Model) []dialog.Item[intent] { return m.searchHits(m.search.input.Query) }, note: Model.searchNotice})
+	return m.openList("Matching messages", dialog.Large, listSource{search: true, matches: id, domains: domainSearch | domainThreads, items: func(m Model) []dialog.Item[intent] { return m.searchHits(m.search.input.Query) }, note: Model.searchNotice})
 }

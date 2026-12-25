@@ -403,7 +403,8 @@ func (m Model) refreshAfterExternal(workdir string) (Model, tea.Cmd) {
 
 func (m Model) openFilePicker(workdir string) (Model, tea.Cmd) {
 	m.filePicker = filePickerState{workdir: workdir, loading: true}
-	m, cmd := m.openList("Edit file", dialog.Large, listSource{items: Model.filePickerItems})
+	m.bumpDomain(domainWorkspaceFiles)
+	m, cmd := m.openList("Edit file", dialog.Large, listSource{domains: domainWorkspaceFiles, items: Model.filePickerItems})
 	scanCmd := func() tea.Msg {
 		return workspaceFilesLoadedMsg{workdir: workdir, files: composer.ScanFiles(workdir)}
 	}
@@ -416,6 +417,7 @@ func (m Model) applyWorkspaceFiles(msg workspaceFilesLoadedMsg) Model {
 	}
 	m.filePicker.loading = false
 	m.filePicker.files = msg.files
+	m.bumpDomain(domainWorkspaceFiles)
 	return m
 }
 
@@ -477,7 +479,8 @@ func (m Model) runExecCommand(raw string) (Model, tea.Cmd) {
 		running: true,
 		cancel:  cancel,
 	}
-	m = m.openTextWithClose("Exec", dialog.Large, Model.execBody, Model.cancelExec)
+	m.bumpDomain(domainExec)
+	m = m.openTextWithCloseDomains("Exec", dialog.Large, domainExec|domainTheme, Model.execBody, Model.cancelExec)
 	return m, runExecCmd(ctx, m.envLookup(), id, workdir, command, execOutputLimit)
 }
 
@@ -529,6 +532,7 @@ func (m Model) finishExecCommand(msg execFinishedMsg) (Model, tea.Cmd) {
 	m.execRun.exitCode = msg.exitCode
 	m.execRun.err = msg.err
 	m.execRun.duration = msg.duration
+	m.bumpDomain(domainExec)
 	return m.refreshAfterExternal(m.execRun.workdir)
 }
 
@@ -538,6 +542,7 @@ func (m Model) cancelExec() Model {
 		m.execRun.cancel = nil
 	}
 	m.execRun.running = false
+	m.bumpDomain(domainExec)
 	return m
 }
 

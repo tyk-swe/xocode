@@ -26,6 +26,100 @@ type intent func(Model) (Model, tea.Cmd)
 
 const helpKeyColumn = 24
 
+type commandFingerprint struct {
+	synced                 bool
+	hasActiveThread        bool
+	hasActiveProj          bool
+	isFork                 bool
+	hasCheckpoints         bool
+	hasQueuedRuns          bool
+	hasQueuedMessages      bool
+	hasHeldQueuedRun       bool
+	canRetry               bool
+	activeRunInProgress    bool
+	editingQueuedRun       bool
+	scratchWorkspace       bool
+	draftMode              bool
+	draftScratch           bool
+	hasDiff                bool
+	sidebarVisible         bool
+	hasSubagents           bool
+	hasActiveProject       bool
+	canUndo                bool
+	hasPrompt              bool
+	hasAvailableProvider   bool
+	hasProviderNeedingAuth bool
+	canCompactContext      bool
+	providerCommandsVer    uint64
+	registry               *keymap.Registry
+}
+
+func (m Model) queuedPromptFlags() (hasRuns, hasMessages, hasHeld bool) {
+	if m.activeProj == nil {
+		return false, false, false
+	}
+	for i := range m.activeProj.Runs {
+		run := &m.activeProj.Runs[i]
+		if run.Status != domain.RunStatusQueued || run.IsContinuation() {
+			continue
+		}
+		hasRuns = true
+		if !run.IsAutomatic() {
+			hasMessages = true
+		}
+		if run.QueueHeld {
+			hasHeld = true
+		}
+		if hasMessages && hasHeld {
+			break
+		}
+	}
+	return hasRuns, hasMessages, hasHeld
+}
+
+func (m Model) canRetryRun() bool {
+	if m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr != "" {
+		return true
+	}
+	if m.activeProj == nil {
+		return false
+	}
+	_, retriable := m.activeProj.PreparationToRetry()
+	return retriable
+}
+
+func (m Model) commandFingerprint() commandFingerprint {
+	hasQueuedRuns, hasQueuedMessages, hasHeldQueuedRun := m.queuedPromptFlags()
+	caps, hasCaps := m.activeCapabilitiesValue()
+	return commandFingerprint{
+		synced:                 true,
+		hasActiveThread:        m.activeThreadID != "",
+		hasActiveProj:          m.activeProj != nil,
+		isFork:                 m.activeProj != nil && m.activeProj.Thread.Lineage.RelationshipToParent != nil && *m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork,
+		hasCheckpoints:         m.activeProj != nil && len(m.activeProj.Checkpoints) > 0,
+		hasQueuedRuns:          hasQueuedRuns,
+		hasQueuedMessages:      hasQueuedMessages,
+		hasHeldQueuedRun:       hasHeldQueuedRun,
+		canRetry:               m.canRetryRun(),
+		activeRunInProgress:    m.activeRunInProgress(),
+		editingQueuedRun:       m.editingQueuedRunID != "",
+		scratchWorkspace:       m.scratchWorkspace(),
+		draftMode:              m.draftMode,
+		draftScratch:           m.draft.Scratch,
+		hasDiff:                m.diff != nil,
+		sidebarVisible:         m.sidebarVisible(),
+		hasSubagents:           m.hasVisibleSubagents(),
+		hasActiveProject:       m.activeProjectID() != "",
+		canUndo:                m.canUndo() && m.composer.Empty(),
+		hasPrompt:              m.prompt != nil,
+		hasAvailableProvider:   m.hasAvailableProvider(),
+		hasProviderNeedingAuth: m.hasProviderNeedingAuth(),
+		canCompactContext:      hasCaps && caps.Context.CanCompactContext,
+		providerCommandsVer:    m.providerCommands.version,
+		registry:               m.registry(),
+	}
+}
+
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
@@ -39,20 +133,16 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.Rollback, keymap.CheckpointsOpen:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
 	case keymap.QueuePromote, keymap.QueueEdit:
-		return len(m.queuedMessages()) > 0
+		_, hasMessages, _ := m.queuedPromptFlags()
+		return hasMessages
 	case keymap.QueueCancel, keymap.QueueOpen:
-		return len(m.queuedRuns()) > 0
+		hasRuns, _, _ := m.queuedPromptFlags()
+		return hasRuns
 	case keymap.QueueResume:
-		return slices.ContainsFunc(m.queuedRuns(), func(run queuedRun) bool { return run.held })
+		_, _, hasHeld := m.queuedPromptFlags()
+		return hasHeld
 	case keymap.RunRetry:
-		if m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr != "" {
-			return true
-		}
-		if m.activeProj == nil {
-			return false
-		}
-		_, retriable := m.activeProj.PreparationToRetry()
-		return retriable
+		return m.canRetryRun()
 	case keymap.InputAlternate:
 		return m.activeRunInProgress() && m.editingQueuedRunID == ""
 	case keymap.InputBackground:
@@ -68,7 +158,7 @@ func (m Model) enabled(id keymap.ID) bool {
 	case keymap.TranscriptToggleBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock:
 		return m.activeThreadID != "" && m.activeProj != nil && m.diff == nil
 	case keymap.SubagentsOpen:
-		return len(m.visibleSubagents()) > 0
+		return m.hasVisibleSubagents()
 	case keymap.WorkflowsOpen:
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
@@ -140,7 +230,7 @@ func (m Model) availableCommands() []keymap.Command {
 			})
 		})
 	}
-	for _, command := range m.registry().Commands() {
+	for command := range m.registry().All() {
 		if command.Hidden || !m.enabled(command.ID) {
 			continue
 		}
@@ -175,6 +265,12 @@ func (m Model) availableCommands() []keymap.Command {
 }
 
 func (m Model) syncCommands() Model {
+	m = m.syncProviderCommands()
+	fp := m.commandFingerprint()
+	if fp == m.lastCommandFingerprint {
+		return m
+	}
+	m.lastCommandFingerprint = fp
 	prevPopup := m.composer.PopupHeight(m.height)
 	m.composer = m.composer.WithCommands(m.availableCommands())
 	if m.composer.PopupHeight(m.height) != prevPopup {
@@ -207,7 +303,7 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 }
 
 func (m Model) openHelp() (Model, tea.Cmd) {
-	return m.openText("Help", dialog.Large, Model.helpBody), nil
+	return m.openTextWithKey("Help", dialog.Large, domainTheme, func(m Model) any { return m.lastCommandFingerprint }, Model.helpBody), nil
 }
 
 func (m Model) helpBody(width int) []string {
@@ -439,9 +535,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openDoctor()
 	case keymap.ModelsRefresh:
 		m.discoveringModels = true
+		m.bumpDomain(domainProviders)
 		return m, tea.Batch(m.loadProvidersCmd(), m.discoverModelsCmd(), m.setToast(toastInfo, "Refreshing live provider models..."))
 	case keymap.StateRefresh:
 		m.discoveringModels = true
+		m.bumpDomain(domainProviders)
 		cmds := []tea.Cmd{m.loadSnapshotCmd(), m.loadProvidersCmd(), m.loadFavoritesCmd(), m.discoverModelsCmd()}
 		if m.connectionDegraded() && m.connState != ConnectionIncompatible {
 			var reconnectCmd tea.Cmd
@@ -678,7 +776,7 @@ func (m Model) handleGoalCommand(raw string) (Model, tea.Cmd) {
 		if goal == nil {
 			return m, m.setToast(toastInfo, "No goal set for this thread. Use /goal <criteria> to start one")
 		}
-		return m.openText("Thread Goal", dialog.Medium, Model.goalBody), nil
+		return m.openTextWithDomains("Thread Goal", dialog.Medium, domainThreadProj|domainThreads|domainTheme, Model.goalBody), nil
 	}
 	switch strings.ToLower(trimmed) {
 	case "pause":
@@ -820,6 +918,7 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 	selection.Options = options
 	if m.draftMode || m.activeProj == nil {
 		m.draft.Options = options
+		m.bumpDomain(domainThreadProj)
 
 		m.recalculateLayout()
 		return m, m.setToast(toastSuccess, notice)
@@ -849,6 +948,7 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 	}
 	if m.draftMode || m.activeThreadID == "" {
 		m.draft.InteractionMode = mode
+		m.bumpDomain(domainThreadProj)
 		m.recalculateLayout()
 		return m, nil
 	}
@@ -879,6 +979,7 @@ func (m Model) setPermissions(mode domain.RuntimeMode) (Model, tea.Cmd) {
 	}
 	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
 		m.draft.RuntimeMode = mode
+		m.bumpDomain(domainThreadProj)
 
 		m.recalculateLayout()
 		return m, nil
@@ -928,6 +1029,7 @@ func (m Model) applyThemeMode(mode string) (Model, tea.Cmd) {
 	m.themeMode = mode
 	m.defaultConfig.Defaults.Theme = mode
 	m = m.setPalette(paletteForTheme(mode, m.terminalDark))
+	m.bumpDomain(domainTheme)
 	cmds := []tea.Cmd{m.setToast(toastSuccess, "Theme: "+mode)}
 	if mode == config.ThemeAuto {
 		cmds = append(cmds, tea.RequestBackgroundColor)
@@ -939,7 +1041,7 @@ func (m Model) applyThemeMode(mode string) (Model, tea.Cmd) {
 }
 
 func (m Model) openTheme() (Model, tea.Cmd) {
-	return m.openList("Theme", dialog.Medium, listSource{items: Model.themeItems})
+	return m.openList("Theme", dialog.Medium, listSource{domains: domainTheme, items: Model.themeItems})
 }
 
 func (m Model) themeItems() []dialog.Item[intent] {
