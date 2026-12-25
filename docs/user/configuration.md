@@ -23,6 +23,7 @@ Built-in Claude Code and Codex providers automatically discover live model catal
 
 ```toml
 # db_path = "/custom/path/state.db"  (optional, defaults to state.db in the home)
+# custom_instructions = "Keep answers concise and always run tests before finishing."
 
 [defaults]
 provider = "claude"
@@ -94,5 +95,18 @@ Supported `config set` keys (also listed by `xocode config set --help`):
 - `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
 - `notifications.enabled`, `notifications.method`, `notifications.only_when_unfocused`, `notifications.tmux_passthrough`, `notifications.on_complete`, `notifications.on_failure`, `notifications.on_prompt`
-- `db_path`
+- `db_path`, `custom_instructions`
 - `providers.<id>.default_model`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
+
+## Project instructions
+
+xocode layers global and repository instructions automatically across Claude Code, Codex, and ACP sessions in deterministic order:
+
+1. Global `custom_instructions` from `~/.xocode/config.toml`.
+2. Repository `instructions` from `xocode.toml` at the repository root, accepting either inline text or repository-relative file globs (for example `instructions = ["docs/rules/*.md", "STYLE.md"]`). Paths and symlinks that escape the repository root are rejected.
+3. Hierarchical `AGENTS.md` and `AGENTS.override.md` files from the repository root down to the active working directory. When a directory has no `AGENTS.md`, xocode falls back to `CLAUDE.md` in that directory.
+
+Before injecting instructions into a provider session, xocode skips files that the provider already loads natively (`CLAUDE.md` for Claude Code, and `AGENTS.md` / `AGENTS.override.md` for Codex), while ACP sessions receive the complete bundle. Combined injected instructions are capped at 32 KiB with an explicit truncation notice when exceeded.
+
+Scaffold a starter `AGENTS.md` in a repository without overwriting an existing file using `/init` in the TUI or `xocode project init [--force]` in the CLI. Inspect every active instruction source, its tier, byte size, and truncation status with `/rules` in the TUI or `xocode config show` in the CLI.
+

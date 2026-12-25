@@ -1,11 +1,13 @@
 package config
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -27,6 +29,129 @@ type RepoScriptConfig struct {
 	StopOnSettle bool   `toml:"stop_on_settle,omitempty" json:"stopOnSettle,omitempty"`
 }
 
+type RepoInstructions struct {
+	Inline string   `json:"inline,omitempty"`
+	Globs  []string `json:"globs,omitempty"`
+}
+
+func (r RepoInstructions) IsEmpty() bool {
+	return strings.TrimSpace(r.Inline) == "" && len(r.Globs) == 0
+}
+
+func (r *RepoInstructions) UnmarshalTOML(v any) error {
+	switch raw := v.(type) {
+	case string:
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			*r = RepoInstructions{}
+			return nil
+		}
+		if looksLikeInstructionPath(trimmed) {
+			*r = RepoInstructions{Globs: []string{trimmed}}
+			return nil
+		}
+		*r = RepoInstructions{Inline: trimmed}
+		return nil
+	case []any:
+		globs := make([]string, 0, len(raw))
+		for i, item := range raw {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("xocode.toml instructions[%d] must be a string", i)
+			}
+			globs = append(globs, strings.TrimSpace(s))
+		}
+		*r = RepoInstructions{Globs: globs}
+		return nil
+	default:
+		return fmt.Errorf("xocode.toml instructions must be a string or array of strings")
+	}
+}
+
+func (r RepoInstructions) MarshalTOML() ([]byte, error) {
+	inline := strings.TrimSpace(r.Inline)
+	if inline != "" && len(r.Globs) > 0 {
+		return nil, fmt.Errorf("xocode.toml instructions cannot specify both inline text and file patterns")
+	}
+	if len(r.Globs) > 0 {
+		return encodeTOMLValue(r.Globs)
+	}
+	return encodeTOMLValue(inline)
+}
+
+func encodeTOMLValue(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(struct{ V any }{V: v}); err != nil {
+		return nil, err
+	}
+	raw := strings.TrimSpace(buf.String())
+	val, ok := strings.CutPrefix(raw, "V = ")
+	if !ok {
+		return nil, fmt.Errorf("encode TOML value: unexpected encoder output %q", raw)
+	}
+	return []byte(val), nil
+}
+
+func hasWindowsDrivePrefix(s string) bool {
+	if len(s) < 2 || s[1] != ':' {
+		return false
+	}
+	c := s[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+func looksLikeInstructionPath(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	if strings.Contains(s, "://") {
+		return false
+	}
+	if s == ".." || s == "~" ||
+		strings.HasPrefix(s, "/") || strings.HasPrefix(s, "\\") ||
+		strings.HasPrefix(s, "./") || strings.HasPrefix(s, ".\\") ||
+		strings.HasPrefix(s, "../") || strings.HasPrefix(s, "..\\") ||
+		strings.HasPrefix(s, "~/") || strings.HasPrefix(s, "~\\") ||
+		filepath.VolumeName(s) != "" || hasWindowsDrivePrefix(s) {
+		return true
+	}
+	if strings.ContainsAny(s, "/\\") || strings.Contains(s, "**") || strings.HasPrefix(s, "*.") {
+		return true
+	}
+	lower := strings.ToLower(s)
+	return strings.HasSuffix(lower, ".md") ||
+		strings.HasSuffix(lower, ".markdown") ||
+		strings.HasSuffix(lower, ".txt") ||
+		strings.HasSuffix(lower, ".mdc")
+}
+
+func validateInstructionGlob(pattern string) error {
+	trimmed := strings.TrimSpace(pattern)
+	if trimmed == "" {
+		return fmt.Errorf("xocode.toml instructions pattern must not be empty")
+	}
+	if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "\\") || strings.HasPrefix(trimmed, "~") || filepath.VolumeName(trimmed) != "" || hasWindowsDrivePrefix(trimmed) {
+		return fmt.Errorf("xocode.toml instructions pattern %q must be a repository-relative path", pattern)
+	}
+	slashed := strings.ReplaceAll(trimmed, "\\", "/")
+	for _, seg := range strings.Split(slashed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("xocode.toml instructions pattern %q must stay within the repository", pattern)
+		}
+		if seg == "" || seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return fmt.Errorf("xocode.toml instructions pattern %q is invalid: %w", pattern, err)
+		}
+	}
+	cleaned := path.Clean(slashed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return fmt.Errorf("xocode.toml instructions pattern %q must stay within the repository", pattern)
+	}
+	return nil
+}
+
 type RepoConfig struct {
 	DefaultProvider        domain.ProviderInstanceID `toml:"default_provider,omitempty" json:"defaultProvider,omitempty"`
 	DefaultModel           string                    `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
@@ -34,6 +159,7 @@ type RepoConfig struct {
 	DefaultStartFromOrigin *bool                     `toml:"default_start_from_origin,omitempty" json:"defaultStartFromOrigin,omitempty"`
 	WorktreeSubmodules     *bool                     `toml:"worktree_submodules,omitempty" json:"worktreeSubmodules,omitempty"`
 	WorktreeSparsePatterns string                    `toml:"worktree_sparse_patterns_path,omitempty" json:"worktreeSparsePatternsPath,omitempty"`
+	Instructions           RepoInstructions          `toml:"instructions,omitempty" json:"instructions,omitempty"`
 	Scripts                []RepoScriptConfig        `toml:"scripts,omitempty" json:"scripts,omitempty"`
 }
 
@@ -93,6 +219,14 @@ func ValidateRepoConfig(cfg RepoConfig) error {
 		cleaned := filepath.Clean(sparse)
 		if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
 			return fmt.Errorf("xocode.toml worktree_sparse_patterns_path %q must stay within the repository", sparse)
+		}
+	}
+	if strings.TrimSpace(cfg.Instructions.Inline) != "" && len(cfg.Instructions.Globs) > 0 {
+		return fmt.Errorf("xocode.toml instructions cannot specify both inline text and file patterns")
+	}
+	for _, pattern := range cfg.Instructions.Globs {
+		if err := validateInstructionGlob(pattern); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -165,6 +299,7 @@ type ResolvedProjectSettings struct {
 	DefaultStartFromOrigin ResolvedSetting[bool]                  `json:"defaultStartFromOrigin"`
 	WorktreeSubmodules     ResolvedSetting[bool]                  `json:"worktreeSubmodules"`
 	WorktreeSparsePatterns ResolvedSetting[string]                `json:"worktreeSparsePatternsPath"`
+	Instructions           ResolvedSetting[RepoInstructions]      `json:"instructions"`
 	Scripts                []ResolvedProjectScript                `json:"scripts"`
 }
 
@@ -297,6 +432,12 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: repoCfg.WorktreeSparsePatterns, Source: TierRepo}
 	} else {
 		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: "", Source: TierDefault}
+	}
+
+	if repoFound && !repoCfg.Instructions.IsEmpty() {
+		res.Instructions = ResolvedSetting[RepoInstructions]{Value: repoCfg.Instructions, Source: TierRepo}
+	} else {
+		res.Instructions = ResolvedSetting[RepoInstructions]{Value: RepoInstructions{}, Source: TierDefault}
 	}
 
 	res.Scripts = MergeProjectScripts(repoScripts, project.Scripts)

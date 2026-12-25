@@ -9,6 +9,7 @@ type ToolGrantRequest struct {
 	SessionID          domain.ProviderSessionID
 	ThreadID           domain.ThreadID
 	ProjectID          domain.ProjectID
+	Cwd                string
 	ProviderInstanceID domain.ProviderInstanceID
 	Driver             domain.ProviderDriverKind
 	IsSubagent         bool
@@ -34,6 +35,7 @@ func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.A
 		SessionID:          handle.SessionID(),
 		ThreadID:           thread.ID,
 		ProjectID:          thread.ProjectID,
+		Cwd:                ms.policy.Cwd,
 		ProviderInstanceID: thread.ProviderInstanceID,
 		Driver:             handle.Driver(),
 		IsSubagent:         thread.Lineage.IsDelegatedTask(),

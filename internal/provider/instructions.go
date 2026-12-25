@@ -3,11 +3,142 @@ package provider
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-const CodexAdditionalContextValueMaxBytes = 4000
+const (
+	CodexAdditionalContextValueMaxBytes = 4000
+	DefaultMaxInstructionBytes          = 32 * 1024
+)
+
+type InstructionKind string
+
+const (
+	InstructionKindGlobal         InstructionKind = "global"
+	InstructionKindRepoInline     InstructionKind = "repo_inline"
+	InstructionKindRepoGlob       InstructionKind = "repo_glob"
+	InstructionKindAgentsMD       InstructionKind = "agents_md"
+	InstructionKindAgentsOverride InstructionKind = "agents_override_md"
+	InstructionKindClaudeMD       InstructionKind = "claude_md"
+)
+
+type InstructionSource struct {
+	Tier      string
+	Kind      InstructionKind
+	Label     string
+	Path      string
+	Content   string
+	Truncated bool
+}
+
+func (s InstructionSource) IsNativeForDriver(driver domain.ProviderDriverKind) bool {
+	switch driver {
+	case domain.DriverClaude:
+		return s.Kind == InstructionKindClaudeMD
+	case domain.DriverCodex:
+		return s.Kind == InstructionKindAgentsMD || s.Kind == InstructionKindAgentsOverride
+	default:
+		return false
+	}
+}
+
+type InstructionBundle struct {
+	Sources  []InstructionSource
+	MaxBytes int
+}
+
+type RenderedInstructions struct {
+	Text          string
+	TotalBytes    int
+	IncludedBytes int
+	MaxBytes      int
+	Truncated     bool
+}
+
+func (b InstructionBundle) RenderDetailsForDriver(driver domain.ProviderDriverKind) RenderedInstructions {
+	maxBytes := b.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxInstructionBytes
+	}
+	if len(b.Sources) == 0 {
+		return RenderedInstructions{MaxBytes: maxBytes}
+	}
+
+	var sections []string
+	anySourceTruncated := false
+	for _, src := range b.Sources {
+		if src.IsNativeForDriver(driver) {
+			continue
+		}
+		body := strings.TrimSpace(src.Content)
+		if body == "" {
+			continue
+		}
+		if src.Truncated {
+			anySourceTruncated = true
+		}
+		if label := strings.TrimSpace(src.Label); label != "" {
+			sections = append(sections, fmt.Sprintf("## Instructions (%s)\n\n%s", label, body))
+		} else {
+			sections = append(sections, body)
+		}
+	}
+	if len(sections) == 0 {
+		return RenderedInstructions{MaxBytes: maxBytes}
+	}
+
+	combined := strings.Join(sections, "\n\n")
+	if len(combined) <= maxBytes {
+		return RenderedInstructions{
+			Text:          combined,
+			TotalBytes:    len(combined),
+			IncludedBytes: len(combined),
+			MaxBytes:      maxBytes,
+			Truncated:     anySourceTruncated,
+		}
+	}
+
+	notice := fmt.Sprintf("\n\n[Instructions truncated at %d bytes (%d bytes total across %d sources).]", maxBytes, len(combined), len(sections))
+	budget := maxBytes - len(notice)
+	if budget <= 0 {
+		trimmed := truncateUTF8Bytes(strings.TrimLeft(notice, "\n"), maxBytes)
+		return RenderedInstructions{
+			Text:          trimmed,
+			TotalBytes:    len(combined),
+			IncludedBytes: len(trimmed),
+			MaxBytes:      maxBytes,
+			Truncated:     true,
+		}
+	}
+	rendered := strings.TrimRight(truncateUTF8Bytes(combined, budget), " \t\r\n") + notice
+	return RenderedInstructions{
+		Text:          rendered,
+		TotalBytes:    len(combined),
+		IncludedBytes: len(rendered),
+		MaxBytes:      maxBytes,
+		Truncated:     true,
+	}
+}
+
+func (b InstructionBundle) RenderForDriver(driver domain.ProviderDriverKind) string {
+	return b.RenderDetailsForDriver(driver).Text
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
 
 const PullRequestLinkingInstructions = `<pull_request_linking>
 Link each PR you create, take over, or push to: link_pull_request, or link_pull_requests for several, full URL, every stack layer, as your next call. Host tools don't link for you. If linking fails, say so. Skip PRs you only read or review and PRs named only as background. Call watch_pull_request when asked to monitor or babysit, or when work you were asked to do, such as a merge, still waits on checks or reviews, even after an earlier unwatch. Finish any needed branch update and push first, then watch and end your turn. Otherwise act now or hand back. Delegated children never watch, even if the brief says babysit. After PR work, a child's last line is: PR <full URL>, head <SHA>, checks and reviews <state>. Links and watches persist across pushes. For PR waits, no sleep, loops, gh --watch, Monitor or ScheduleWakeup. Before handback, call unwatch_pull_request on any PR you watch. When pull_request_* tools are listed, use them, not the host CLI such as gh or glab, to read or list PRs, and ci_logs for their checks. In a full-access thread outside plan mode, also use them to open, edit, review, reply on, close, or merge PRs, and ci_rerun for checks. Elsewhere those writes and the issue writes refuse, so use the host CLI and the user approves each one. pull_request_create links for you.
@@ -67,12 +198,13 @@ func AgentInstructions(nativeSubagents, child bool) []string {
 }
 
 type RuntimeInstructionInfo struct {
-	Harness            string
-	Model              string
-	ModelName          string
-	ReasoningEffort    string
-	PullRequestLinking bool
-	CustomInstructions string
+	Harness             string
+	Model               string
+	ModelName           string
+	ReasoningEffort     string
+	PullRequestLinking  bool
+	ProjectInstructions string
+	CustomInstructions  string
 }
 
 func BuildRuntimeInstructions(info RuntimeInstructionInfo) string {
@@ -100,6 +232,9 @@ func BuildRuntimeInstructions(info RuntimeInstructionInfo) string {
 	if info.PullRequestLinking {
 		parts = append(parts, PullRequestLinkingInstructions)
 	}
+	if project := strings.TrimSpace(info.ProjectInstructions); project != "" {
+		parts = append(parts, project)
+	}
 	if custom := strings.TrimSpace(info.CustomInstructions); custom != "" {
 		parts = append(parts, custom)
 	}
@@ -107,13 +242,14 @@ func BuildRuntimeInstructions(info RuntimeInstructionInfo) string {
 }
 
 type ACPInstructionState struct {
-	InteractionMode    domain.InteractionMode
-	HasMCP             bool
-	ExposureMode       string
-	ForgeAvailable     bool
-	IsSubagent         bool
-	CustomInstructions string
-	Model              string
+	InteractionMode     domain.InteractionMode
+	HasMCP              bool
+	ExposureMode        string
+	ForgeAvailable      bool
+	IsSubagent          bool
+	ProjectInstructions string
+	CustomInstructions  string
+	Model               string
 }
 
 func ACPPromptWithInstructions(prompt string, state ACPInstructionState, prev *ACPInstructionState) string {
@@ -131,7 +267,7 @@ func ACPPromptWithInstructions(prompt string, state ACPInstructionState, prev *A
 	if state.HasMCP {
 		parts = append(parts, AgentInstructions(false, state.IsSubagent)...)
 		parts = append(parts, BuildRuntimeInstructions(RuntimeInstructionInfo{
-			Harness: "ACP", Model: state.Model, CustomInstructions: state.CustomInstructions,
+			Harness: "ACP", Model: state.Model, ProjectInstructions: state.ProjectInstructions, CustomInstructions: state.CustomInstructions,
 			PullRequestLinking: state.ForgeAvailable,
 		}))
 		if state.ExposureMode == "deferred-proxy" {

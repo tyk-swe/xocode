@@ -311,6 +311,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openOpen()
 	case keymap.ProjectAdd:
 		return m.handleProjectCommand(sc)
+	case keymap.ProjectInit:
+		return m.handleInitCommand(sc)
 	case keymap.ThreadUndo:
 		return m.undoThreadChange()
 	case keymap.ModeToggle:
@@ -477,6 +479,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openSubagents()
 	case keymap.StatusOpen:
 		return m.openStatus()
+	case keymap.RulesOpen:
+		return m.openRules()
 	case keymap.UsageOpen:
 		return m.openUsage()
 	case keymap.ErrorsOpen:

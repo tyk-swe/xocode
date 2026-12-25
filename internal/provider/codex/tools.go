@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"unicode/utf8"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -70,11 +71,12 @@ func buildCodexAdditionalContext(model, effort string, tools *provider.ToolServe
 		}
 	}
 	runtime := provider.BuildRuntimeInstructions(provider.RuntimeInstructionInfo{
-		Harness:            "Codex",
-		Model:              model,
-		ReasoningEffort:    effort,
-		PullRequestLinking: tools.ForgeAvailable,
-		CustomInstructions: tools.CustomInstructions,
+		Harness:             "Codex",
+		Model:               model,
+		ReasoningEffort:     effort,
+		PullRequestLinking:  tools.ForgeAvailable,
+		ProjectInstructions: tools.ProjectInstructions.RenderForDriver(domain.DriverCodex),
+		CustomInstructions:  tools.CustomInstructions,
 	})
 	for start, index := 0, 0; start < len(runtime); index++ {
 		end := min(start+provider.CodexAdditionalContextValueMaxBytes, len(runtime))

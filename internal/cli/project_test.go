@@ -165,3 +165,44 @@ stop_on_settle = true
 		t.Fatal("expected Trusted=false after --revoke")
 	}
 }
+
+func TestProjectInitAndConfigCustomInstructionsCLI(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte("module example.com/test\n\ngo 1.26\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	initJSON := mustRunCLI(t, homeDir, nil, "--json", "project", "init", repoDir)
+	var initRes config.ScaffoldResult
+	if err := json.Unmarshal([]byte(initJSON), &initRes); err != nil {
+		t.Fatalf("unmarshal project init: %v\n%s", err, initJSON)
+	}
+	if initRes.Overwritten || initRes.Path != filepath.Join(repoDir, config.AgentsFileName) {
+		t.Fatalf("unexpected project init result: %+v", initRes)
+	}
+	if _, err := os.Stat(initRes.Path); err != nil {
+		t.Fatalf("expected AGENTS.md created: %v", err)
+	}
+
+	if _, _, err := runCLI(t, homeDir, nil, "project", "init", repoDir); err == nil {
+		t.Fatal("expected project init without --force to refuse overwriting existing AGENTS.md")
+	}
+
+	forceJSON := mustRunCLI(t, homeDir, nil, "--json", "project", "init", "--force", repoDir)
+	var forceRes config.ScaffoldResult
+	if err := json.Unmarshal([]byte(forceJSON), &forceRes); err != nil {
+		t.Fatalf("unmarshal project init --force: %v\n%s", err, forceJSON)
+	}
+	if !forceRes.Overwritten {
+		t.Fatalf("expected Overwritten=true with --force, got %+v", forceRes)
+	}
+
+	mustRunCLI(t, homeDir, nil, "config", "set", "custom_instructions", "Always write concise tests.")
+	showOut := mustRunCLI(t, homeDir, nil, "config", "show")
+	if !strings.Contains(showOut, "Always write concise tests.") {
+		t.Fatalf("expected config show to display saved custom_instructions, got:\n%s", showOut)
+	}
+}
