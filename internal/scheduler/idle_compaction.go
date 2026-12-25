@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
-	"github.com/tyk-swe/xocode/internal/store"
 )
 
 const (
@@ -20,11 +19,7 @@ func WithIdleCompaction(capabilities CapabilityLookup) Option {
 	return func(s *Scheduler) { s.capabilities = capabilities }
 }
 
-func (s *Scheduler) compactIdleThreads(ctx context.Context, now time.Time) {
-	shells, err := s.store.Projections().ListShells(ctx, store.ThreadListFilter{})
-	if err != nil {
-		return
-	}
+func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.ThreadShell, now time.Time) {
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return

@@ -3,9 +3,11 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1515,4 +1517,290 @@ func TestFreshSchedulePreservesManualConversation(t *testing.T) {
 	if h.Mock.StartCalls()[0].ProviderThread.ID != calls[0].ProviderThread.ID {
 		t.Fatal("lost original conversation on restart")
 	}
+}
+
+type blockingThreadCreator struct {
+	ThreadCreator
+	blockTitle string
+	entered    chan struct{}
+	release    chan struct{}
+	once       sync.Once
+	calls      atomic.Int64
+	blockedCnt atomic.Int64
+}
+
+func (b *blockingThreadCreator) CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+	b.calls.Add(1)
+	if input.Title == b.blockTitle {
+		b.blockedCnt.Add(1)
+		b.once.Do(func() { close(b.entered) })
+		select {
+		case <-b.release:
+		case <-ctx.Done():
+			return domain.ThreadProjection{}, ctx.Err()
+		}
+	}
+	return b.ThreadCreator.CreateThread(ctx, input)
+}
+
+func TestBlockedDispatchDoesNotStallOtherTasksRetriesCompactionsOrHooks(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+
+	now := time.Now().UTC()
+	resetAt := now.Add(time.Hour)
+	expiresAt := resetAt.Add(time.Minute)
+	tickTime := resetAt.Add(10 * time.Second)
+
+	retryThreadID := h.CreateThread("Usage limited").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+	if run := h.WaitForRun(retryThreadID, *h.Send(retryThreadID, "finish work").RunID); run.Status != domain.RunStatusFailed {
+		t.Fatalf("usage-limited run status = %s, want failed", run.Status)
+	}
+
+	compactThreadID := h.CreateThread("Idle compact").Thread.ID
+	h.Mock.EnqueueScript(mock.TurnScript{TokenUsage: &domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt}})
+	if run := h.WaitForRun(compactThreadID, *h.Send(compactThreadID, "read repo").RunID); run.Status != domain.RunStatusCompleted {
+		t.Fatalf("idle run status = %s, want completed", run.Status)
+	}
+
+	blocker := &blockingThreadCreator{
+		ThreadCreator: &h.Engine.Threads,
+		blockTitle:    "Blocked task",
+		entered:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	hookRan := make(chan struct{}, 2)
+	sched := New(h.Store, blocker, &h.Engine.Runs,
+		WithUsageLimitRetry(true),
+		WithIdleCompaction(compactable),
+		WithTickHook(func(context.Context, time.Time) {
+			select {
+			case hookRan <- struct{}{}:
+			default:
+			}
+		}),
+	)
+
+	savedAt := tickTime.Add(-time.Hour)
+	sched.clock = func() time.Time { return savedAt }
+	for _, title := range []string{"Blocked task", "Fast task"} {
+		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID: h.Project.ID,
+			Title:     title,
+			Prompt:    "run " + title,
+			Enabled:   true,
+			Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		}); err != nil {
+			t.Fatalf("SaveTask %s: %v", title, err)
+		}
+	}
+
+	sched.clock = func() time.Time { return tickTime }
+	sched.tickAsync(ctx)
+
+	select {
+	case <-blocker.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked task did not enter CreateThread")
+	}
+
+	// Second tick while task 1 is still blocked must not re-dispatch task 1.
+	sched.tickAsync(ctx)
+
+	select {
+	case <-hookRan:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tick hook was stalled by blocked task dispatch")
+	}
+
+	h.WaitFor(retryThreadID, "usage-limit retry ran while task 1 was blocked", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2
+	})
+	h.WaitFor(compactThreadID, "idle compaction ran while task 1 was blocked", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		shells, err := h.Store.Projections().ListShells(ctx, store.ThreadListFilter{})
+		if err != nil {
+			t.Fatalf("ListShells: %v", err)
+		}
+		if slices.ContainsFunc(shells, func(s domain.ThreadShell) bool { return s.Title == "Fast task" }) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("second due task was stalled by blocked task dispatch")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if got := blocker.blockedCnt.Load(); got != 1 {
+		t.Fatalf("blocked task dispatched %d times across overlapping ticks, want 1", got)
+	}
+
+	close(blocker.release)
+	sched.waitWorkers()
+
+	shells, err := h.Store.Projections().ListShells(ctx, store.ThreadListFilter{})
+	if err != nil {
+		t.Fatalf("ListShells after release: %v", err)
+	}
+	if !slices.ContainsFunc(shells, func(s domain.ThreadShell) bool { return s.Title == "Blocked task" }) {
+		t.Fatal("blocked task did not complete after release")
+	}
+}
+
+type boundedConcurrencyCreator struct {
+	ThreadCreator
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	started     chan struct{}
+	release     chan struct{}
+}
+
+func (c *boundedConcurrencyCreator) CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+	cur := c.inFlight.Add(1)
+	for {
+		prev := c.maxInFlight.Load()
+		if cur <= prev || c.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	select {
+	case c.started <- struct{}{}:
+	default:
+	}
+	defer c.inFlight.Add(-1)
+	select {
+	case <-c.release:
+	case <-ctx.Done():
+		return domain.ThreadProjection{}, ctx.Err()
+	}
+	return c.ThreadCreator.CreateThread(ctx, input)
+}
+
+func TestSchedulerBoundsConcurrentWorkersAndWaitsOnClose(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+
+	creator := &boundedConcurrencyCreator{
+		ThreadCreator: &h.Engine.Threads,
+		started:       make(chan struct{}, maxConcurrentTasks+4),
+		release:       make(chan struct{}),
+	}
+	sched := New(h.Store, creator, &h.Engine.Runs)
+	savedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	sched.clock = func() time.Time { return savedAt }
+
+	totalTasks := maxConcurrentTasks + 2
+	for i := range totalTasks {
+		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID: h.Project.ID,
+			Title:     fmt.Sprintf("Task %d", i),
+			Prompt:    "run",
+			Enabled:   true,
+			Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		}); err != nil {
+			t.Fatalf("SaveTask %d: %v", i, err)
+		}
+	}
+
+	sched.clock = func() time.Time { return savedAt.Add(time.Hour) }
+	sched.Start(ctx)
+
+	for range maxConcurrentTasks {
+		select {
+		case <-creator.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for worker slots to fill")
+		}
+	}
+	if maxSeen := creator.maxInFlight.Load(); maxSeen != maxConcurrentTasks {
+		t.Fatalf("max concurrent dispatches = %d, want %d", maxSeen, maxConcurrentTasks)
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		sched.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		close(creator.release)
+		t.Fatal("Close did not cancel and wait for in-flight workers")
+	}
+	if cur := creator.inFlight.Load(); cur != 0 {
+		t.Fatalf("in-flight workers after Close = %d, want 0", cur)
+	}
+}
+
+func BenchmarkSchedulerIdleTick(b *testing.B) {
+	ctx := b.Context()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	pid := domain.NewProjectID()
+	completedAt := now.Add(-time.Hour)
+	expiredAt := now.Add(-30 * time.Minute)
+	for i := range 200 {
+		ptID := domain.ProviderThreadID(fmt.Sprintf("pt_bench_%03d", i))
+		proj := domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                     domain.ThreadID(fmt.Sprintf("thr_bench_%03d", i)),
+				ProjectID:              pid,
+				Title:                  fmt.Sprintf("Historical thread %d", i),
+				ActiveProviderThreadID: &ptID,
+				CreatedAt:              now.Add(-2 * time.Hour),
+			},
+			Runs: []domain.Run{{
+				ID:          domain.RunID(fmt.Sprintf("run_bench_%03d", i)),
+				Ordinal:     1,
+				Status:      domain.RunStatusCompleted,
+				CompletedAt: &completedAt,
+			}},
+			ProviderThreads: []domain.ProviderThread{{
+				ID: ptID,
+				ContextUsage: &domain.TokenUsage{
+					UsedTokens:           120_000,
+					PromptCacheExpiresAt: &expiredAt,
+					UpdatedAt:            completedAt,
+				},
+			}},
+			UpdatedAt: completedAt,
+		}
+		if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+			b.Fatalf("Upsert %d: %v", i, err)
+		}
+	}
+
+	sched := New(st, nil, nil, WithUsageLimitRetry(true), WithIdleCompaction(compactable))
+	sched.clock = func() time.Time { return now }
+
+	after := now.Add(-time.Second).UTC()
+	before := now.Add(idleCompactionLead + time.Second).UTC()
+	candidates, err := st.Projections().ListShells(ctx, store.ThreadListFilter{
+		UsageLimitRetryCandidates: true,
+		PromptCacheCandidates:     true,
+		PromptCacheAfter:          &after,
+		PromptCacheBefore:         &before,
+	})
+	if err != nil {
+		b.Fatalf("ListShells filtered: %v", err)
+	}
+
+	b.ResetTimer()
+	for b.Loop() {
+		sched.tick(ctx)
+	}
+	b.ReportMetric(float64(len(candidates)), "candidate-rows/tick")
 }

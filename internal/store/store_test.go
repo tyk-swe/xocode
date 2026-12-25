@@ -3186,3 +3186,238 @@ func TestEventStoreAppendBatchDirectTxAndReopen(t *testing.T) {
 		}
 	}
 }
+
+func TestListShellsFilteredMaintenanceCandidates(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	pid := domain.NewProjectID()
+	completedAt := now.Add(-10 * time.Minute)
+	resetAt := now.Add(-time.Minute)
+	inWindowUTC := now.Add(time.Minute)
+	inWindowOffset := now.Add(90 * time.Second).In(time.FixedZone("UTC+2", 2*3600))
+	expiredCache := now.Add(-5 * time.Minute)
+	farFutureCache := now.Add(30 * time.Minute)
+	archivedAt := now.Add(-time.Hour)
+
+	upsertThread := func(proj domain.ThreadProjection) domain.ThreadID {
+		t.Helper()
+		proj.Thread.ProjectID = pid
+		proj.Thread.CreatedAt = now.Add(-time.Hour)
+		proj.UpdatedAt = now
+		if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+			t.Fatalf("Upsert %s: %v", proj.Thread.ID, err)
+		}
+		return proj.Thread.ID
+	}
+
+	usageLimitFailedRunID := domain.RunID("run_ul_failed")
+	usageLimitFailedID := upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_ul_failed", Title: "usage limit failed"},
+		Runs: []domain.Run{{
+			ID:          usageLimitFailedRunID,
+			Ordinal:     1,
+			Status:      domain.RunStatusFailed,
+			CompletedAt: &completedAt,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_ul_failed",
+			RunID:   &usageLimitFailedRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+
+	usageLimitHeldRunID := domain.RunID("run_ul_held_1")
+	usageLimitHeldQueuedID := upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_ul_held", Title: "usage limit held queued"},
+		Runs: []domain.Run{
+			{
+				ID:          usageLimitHeldRunID,
+				Ordinal:     1,
+				Status:      domain.RunStatusFailed,
+				CompletedAt: &completedAt,
+			},
+			{
+				ID:        "run_ul_held_2",
+				Ordinal:   2,
+				Status:    domain.RunStatusQueued,
+				QueueHeld: true,
+			},
+		},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_ul_held",
+			RunID:   &usageLimitHeldRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+
+	ptUTC := domain.ProviderThreadID("pt_cache_utc")
+	cacheInWindowUTCID := upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_cache_utc", Title: "cache in window utc", ActiveProviderThreadID: &ptUTC},
+		Runs: []domain.Run{{
+			ID:          "run_cache_utc",
+			Ordinal:     1,
+			Status:      domain.RunStatusCompleted,
+			CompletedAt: &completedAt,
+		}},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptUTC,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           150_000,
+				PromptCacheExpiresAt: &inWindowUTC,
+				UpdatedAt:            completedAt,
+			},
+		}},
+	})
+
+	ptOffset := domain.ProviderThreadID("pt_cache_offset")
+	cacheInWindowOffsetID := upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_cache_offset", Title: "cache in window offset", ActiveProviderThreadID: &ptOffset},
+		Runs: []domain.Run{{
+			ID:          "run_cache_offset",
+			Ordinal:     1,
+			Status:      domain.RunStatusCompleted,
+			CompletedAt: &completedAt,
+		}},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptOffset,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           150_000,
+				PromptCacheExpiresAt: &inWindowOffset,
+				UpdatedAt:            completedAt,
+			},
+		}},
+	})
+
+	// Unrelated active/completed threads that must be omitted.
+	upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_unrelated_idle", Title: "unrelated idle"},
+		Runs: []domain.Run{{
+			ID:          "run_unrelated_idle",
+			Ordinal:     1,
+			Status:      domain.RunStatusCompleted,
+			CompletedAt: &completedAt,
+		}},
+	})
+	otherFailRunID := domain.RunID("run_other_failure")
+	upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_other_failure", Title: "other failure"},
+		Runs: []domain.Run{{
+			ID:          otherFailRunID,
+			Ordinal:     1,
+			Status:      domain.RunStatusFailed,
+			CompletedAt: &completedAt,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_other_failure",
+			RunID:   &otherFailRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassTransportError},
+		}},
+	})
+	unheldRunID := domain.RunID("run_ul_unheld_1")
+	upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_ul_unheld_queued", Title: "usage limit unheld queued"},
+		Runs: []domain.Run{
+			{
+				ID:          unheldRunID,
+				Ordinal:     1,
+				Status:      domain.RunStatusFailed,
+				CompletedAt: &completedAt,
+			},
+			{
+				ID:      "run_ul_unheld_2",
+				Ordinal: 2,
+				Status:  domain.RunStatusQueued,
+			},
+		},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_ul_unheld",
+			RunID:   &unheldRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+	ptExpired := domain.ProviderThreadID("pt_cache_expired")
+	upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_cache_expired", Title: "cache expired", ActiveProviderThreadID: &ptExpired},
+		Runs: []domain.Run{{
+			ID:          "run_cache_expired",
+			Ordinal:     1,
+			Status:      domain.RunStatusCompleted,
+			CompletedAt: &completedAt,
+		}},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptExpired,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           150_000,
+				PromptCacheExpiresAt: &expiredCache,
+				UpdatedAt:            completedAt,
+			},
+		}},
+	})
+	ptFuture := domain.ProviderThreadID("pt_cache_future")
+	upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_cache_future", Title: "cache far future", ActiveProviderThreadID: &ptFuture},
+		Runs: []domain.Run{{
+			ID:          "run_cache_future",
+			Ordinal:     1,
+			Status:      domain.RunStatusCompleted,
+			CompletedAt: &completedAt,
+		}},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptFuture,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           150_000,
+				PromptCacheExpiresAt: &farFutureCache,
+				UpdatedAt:            completedAt,
+			},
+		}},
+	})
+	archivedRunID := domain.RunID("run_archived_ul")
+	upsertThread(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_archived_ul", Title: "archived usage limit", ArchivedAt: &archivedAt},
+		Runs: []domain.Run{{
+			ID:          archivedRunID,
+			Ordinal:     1,
+			Status:      domain.RunStatusFailed,
+			CompletedAt: &completedAt,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_archived_ul",
+			RunID:   &archivedRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+
+	after := now.Add(-time.Second)
+	before := now.Add(2*time.Minute + time.Second)
+	got, err := s.Projections().ListShells(ctx, ThreadListFilter{
+		UsageLimitRetryCandidates: true,
+		PromptCacheCandidates:     true,
+		PromptCacheAfter:          &after,
+		PromptCacheBefore:         &before,
+	})
+	if err != nil {
+		t.Fatalf("ListShells filtered: %v", err)
+	}
+
+	gotIDs := make(map[domain.ThreadID]bool, len(got))
+	for _, shell := range got {
+		gotIDs[shell.ID] = true
+	}
+	wantIDs := map[domain.ThreadID]bool{
+		usageLimitFailedID:     true,
+		usageLimitHeldQueuedID: true,
+		cacheInWindowUTCID:     true,
+		cacheInWindowOffsetID:  true,
+	}
+	if !reflect.DeepEqual(gotIDs, wantIDs) {
+		t.Fatalf("filtered candidate IDs = %v, want %v", gotIDs, wantIDs)
+	}
+}

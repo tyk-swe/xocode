@@ -3,10 +3,14 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -17,17 +21,198 @@ import (
 
 const defaultForgeTriggerLimit = 20
 
-func trustedTriggerWorkflows(homeDir string, project domain.Project) []workflow.Definition {
+type workflowFileMeta struct {
+	name    string
+	size    int64
+	modTime time.Time
+	mode    os.FileMode
+}
+
+type cachedWorkflowDef struct {
+	def  workflow.Definition
+	hash string
+}
+
+type workflowDirEntry struct {
+	exists bool
+	files  []workflowFileMeta
+	defs   []cachedWorkflowDef
+	err    error
+}
+
+type workflowDirCache struct {
+	mu      sync.Mutex
+	entries map[string]workflowDirEntry
+	loadDir func(string) ([]workflow.Definition, error)
+}
+
+func newWorkflowDirCache() *workflowDirCache {
+	return &workflowDirCache{
+		entries: make(map[string]workflowDirEntry),
+		loadDir: workflow.DiscoverDir,
+	}
+}
+
+func (c *workflowDirCache) discoverDir(dir string) ([]cachedWorkflowDef, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, nil
+	}
+	exists, files, err := snapshotWorkflowDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	entry, ok := c.entries[dir]
+	load := c.loadDir
+	c.mu.Unlock()
+	if ok && entry.exists == exists && workflowFileMetaEqual(entry.files, files) {
+		return entry.defs, entry.err
+	}
+	if !exists {
+		c.mu.Lock()
+		c.entries[dir] = workflowDirEntry{exists: false}
+		c.mu.Unlock()
+		return nil, nil
+	}
+	if load == nil {
+		load = workflow.DiscoverDir
+	}
+	defs, loadErr := load(dir)
+	var cached []cachedWorkflowDef
+	if loadErr == nil {
+		cached = make([]cachedWorkflowDef, len(defs))
+		for i, def := range defs {
+			cached[i] = cachedWorkflowDef{
+				def:  def,
+				hash: config.HashBytes([]byte(def.RawYAML)),
+			}
+		}
+	}
+	c.mu.Lock()
+	c.entries[dir] = workflowDirEntry{
+		exists: true,
+		files:  files,
+		defs:   cached,
+		err:    loadErr,
+	}
+	c.mu.Unlock()
+	return cached, loadErr
+}
+
+func snapshotWorkflowDir(dir string) (bool, []workflowFileMeta, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil, nil
+		}
+		return false, nil, err
+	}
+	var files []workflowFileMeta
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".") || !workflow.IsYAMLFile(name) {
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			if errors.Is(infoErr, os.ErrNotExist) {
+				continue
+			}
+			return false, nil, infoErr
+		}
+		files = append(files, workflowFileMeta{
+			name:    name,
+			size:    info.Size(),
+			modTime: info.ModTime(),
+			mode:    info.Mode(),
+		})
+	}
+	slices.SortFunc(files, func(a, b workflowFileMeta) int {
+		return cmp.Compare(a.name, b.name)
+	})
+	return true, files, nil
+}
+
+func workflowFileMetaEqual(a, b []workflowFileMeta) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].name != b[i].name || a[i].size != b[i].size || a[i].mode != b[i].mode || !a[i].modTime.Equal(b[i].modTime) {
+			return false
+		}
+	}
+	return true
+}
+
+func resolveGlobalWorkflowsDir(homeDir string) string {
+	if homeDir == "" {
+		if resolved, err := config.ResolveHomeDir(); err == nil {
+			homeDir = resolved
+		}
+	}
+	if homeDir == "" {
+		return ""
+	}
+	return filepath.Join(homeDir, config.WorkflowsDirName)
+}
+
+func (a *App) workflowDirCache() *workflowDirCache {
+	if a.workflowCache == nil {
+		a.workflowCache = newWorkflowDirCache()
+	}
+	return a.workflowCache
+}
+
+func mergeTrustedTriggerWorkflows(globalDefs, projectDefs []cachedWorkflowDef, trusted []string) []workflow.Definition {
+	byName := make(map[string]cachedWorkflowDef, len(globalDefs)+len(projectDefs))
+	for _, item := range globalDefs {
+		byName[item.def.Name] = item
+	}
+	for _, item := range projectDefs {
+		byName[item.def.Name] = item
+	}
+	var out []workflow.Definition
+	for _, item := range byName {
+		if len(item.def.Triggers) == 0 || !slices.Contains(trusted, item.hash) {
+			continue
+		}
+		out = append(out, item.def)
+	}
+	slices.SortFunc(out, func(a, b workflow.Definition) int {
+		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Version, b.Version))
+	})
+	return out
+}
+
+func (a *App) trustedTriggerWorkflowsForTick(
+	cache *workflowDirCache,
+	globalDir string,
+	globalDefs *[]cachedWorkflowDef,
+	globalErr *error,
+	globalLoaded *bool,
+	project domain.Project,
+) []workflow.Definition {
 	if len(project.TrustedWorkflowTriggers) == 0 {
 		return nil
 	}
-	defs, err := workflow.Discover(homeDir, project.WorkspaceRoot)
-	if err != nil {
+	if !*globalLoaded {
+		*globalDefs, *globalErr = cache.discoverDir(globalDir)
+		*globalLoaded = true
+	}
+	if *globalErr != nil {
 		return nil
 	}
-	return slices.DeleteFunc(defs, func(def workflow.Definition) bool {
-		return len(def.Triggers) == 0 || !slices.Contains(project.TrustedWorkflowTriggers, config.HashBytes([]byte(def.RawYAML)))
-	})
+	var projectDefs []cachedWorkflowDef
+	if project.WorkspaceRoot != "" {
+		var err error
+		projectDir := filepath.Join(project.WorkspaceRoot, config.DefaultDirName, config.WorkflowsDirName)
+		projectDefs, err = cache.discoverDir(projectDir)
+		if err != nil {
+			return nil
+		}
+	}
+	return mergeTrustedTriggerWorkflows(*globalDefs, projectDefs, project.TrustedWorkflowTriggers)
 }
 
 func (a *App) PollWorkflowScheduleTriggers(ctx context.Context, now time.Time) {
@@ -35,12 +220,16 @@ func (a *App) PollWorkflowScheduleTriggers(ctx context.Context, now time.Time) {
 	if err != nil {
 		return
 	}
-	homeDir := a.Config().HomeDir
+	cache := a.workflowDirCache()
+	globalDir := resolveGlobalWorkflowsDir(a.Config().HomeDir)
+	var globalDefs []cachedWorkflowDef
+	var globalErr error
+	globalLoaded := false
 	for _, project := range projects {
 		if ctx.Err() != nil {
 			return
 		}
-		for _, def := range trustedTriggerWorkflows(homeDir, project) {
+		for _, def := range a.trustedTriggerWorkflowsForTick(cache, globalDir, &globalDefs, &globalErr, &globalLoaded, project) {
 			for idx, trigger := range def.Triggers {
 				if trigger.Type != workflow.TriggerTypeSchedule {
 					continue
@@ -103,12 +292,16 @@ func (a *App) pollWorkflowForgeTriggers(ctx context.Context, projects []domain.P
 	if a.forgeClient == nil {
 		return
 	}
-	homeDir := a.Config().HomeDir
+	cache := a.workflowDirCache()
+	globalDir := resolveGlobalWorkflowsDir(a.Config().HomeDir)
+	var globalDefs []cachedWorkflowDef
+	var globalErr error
+	globalLoaded := false
 	for _, project := range projects {
 		if ctx.Err() != nil {
 			return
 		}
-		for _, def := range trustedTriggerWorkflows(homeDir, project) {
+		for _, def := range a.trustedTriggerWorkflowsForTick(cache, globalDir, &globalDefs, &globalErr, &globalLoaded, project) {
 			for idx, trigger := range def.Triggers {
 				switch trigger.Type {
 				case workflow.TriggerTypeIssue:

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -20,6 +21,8 @@ import (
 const (
 	tickInterval       = 5 * time.Second
 	fixedScheduleGrace = 10 * time.Minute
+	maxConcurrentTasks = 4
+	maxConcurrentHooks = 4
 )
 
 var (
@@ -53,20 +56,29 @@ type Scheduler struct {
 	capabilities    CapabilityLookup
 	tickHooks       []TickHook
 
-	mu      sync.Mutex
-	cancel  context.CancelFunc
-	running map[domain.ScheduledTaskID]bool
-	wakeCh  chan struct{}
-	wg      sync.WaitGroup
+	mu            sync.Mutex
+	cancel        context.CancelFunc
+	running       map[domain.ScheduledTaskID]bool
+	runningHooks  map[int]bool
+	taskSem       chan struct{}
+	hookSem       chan struct{}
+	deferredTasks atomic.Bool
+	wakeCh        chan struct{}
+	wg            sync.WaitGroup
+	workerWg      sync.WaitGroup
 }
 
 func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts ...Option) *Scheduler {
 	s := &Scheduler{
-		store:   st,
-		threads: threads, runs: runs,
-		clock:   func() time.Time { return time.Now().UTC() },
-		running: map[domain.ScheduledTaskID]bool{},
-		wakeCh:  make(chan struct{}, 1),
+		store:        st,
+		threads:      threads,
+		runs:         runs,
+		clock:        func() time.Time { return time.Now().UTC() },
+		running:      map[domain.ScheduledTaskID]bool{},
+		runningHooks: map[int]bool{},
+		taskSem:      make(chan struct{}, maxConcurrentTasks),
+		hookSem:      make(chan struct{}, maxConcurrentHooks),
+		wakeCh:       make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -196,6 +208,7 @@ func (s *Scheduler) Close() {
 		cancel()
 	}
 	s.wg.Wait()
+	s.workerWg.Wait()
 }
 
 func (s *Scheduler) Wake() {
@@ -210,7 +223,7 @@ func (s *Scheduler) loop(ctx context.Context) {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 	for {
-		s.tick(ctx)
+		s.tickAsync(ctx)
 		select {
 		case <-ctx.Done():
 			return
@@ -221,29 +234,102 @@ func (s *Scheduler) loop(ctx context.Context) {
 }
 
 func (s *Scheduler) tick(ctx context.Context) {
+	s.tickAsync(ctx)
+	s.waitWorkers()
+}
+
+func (s *Scheduler) waitWorkers() {
+	s.workerWg.Wait()
+}
+
+func (s *Scheduler) tickAsync(ctx context.Context) {
 	now := s.clock()
-	if s.usageLimitRetry {
-		s.resumeUsageLimitedRuns(ctx, now)
+	s.pollThreadMaintenance(ctx, now)
+	due, err := s.store.ScheduledTasks().ListDue(ctx, now)
+	if err == nil {
+		for _, task := range due {
+			if ctx.Err() != nil {
+				return
+			}
+			s.dispatchTaskAsync(ctx, task.ID)
+		}
+	}
+	for idx, hook := range s.tickHooks {
+		if ctx.Err() != nil {
+			return
+		}
+		s.dispatchHookAsync(ctx, idx, hook, now)
+	}
+}
+
+func (s *Scheduler) pollThreadMaintenance(ctx context.Context, now time.Time) {
+	if !s.usageLimitRetry && s.capabilities == nil {
+		return
+	}
+	filter := store.ThreadListFilter{
+		UsageLimitRetryCandidates: s.usageLimitRetry,
+		PromptCacheCandidates:     s.capabilities != nil,
 	}
 	if s.capabilities != nil {
-		s.compactIdleThreads(ctx, now)
+		after := now.Add(-time.Second).UTC()
+		before := now.Add(idleCompactionLead + time.Second).UTC()
+		filter.PromptCacheAfter = &after
+		filter.PromptCacheBefore = &before
 	}
-	due, err := s.store.ScheduledTasks().ListDue(ctx, now)
+	shells, err := s.store.Projections().ListShells(ctx, filter)
 	if err != nil {
 		return
 	}
-	for _, task := range due {
-		if ctx.Err() != nil {
-			return
-		}
-		_, _ = s.execute(ctx, task.ID, isDue, true)
+	if s.usageLimitRetry {
+		s.resumeUsageLimitedShells(ctx, shells, now)
 	}
-	for _, hook := range s.tickHooks {
-		if ctx.Err() != nil {
-			return
-		}
+	if s.capabilities != nil {
+		s.compactIdleShells(ctx, shells, now)
+	}
+}
+
+func (s *Scheduler) dispatchTaskAsync(ctx context.Context, id domain.ScheduledTaskID) {
+	if !s.markRunning(id) {
+		return
+	}
+	select {
+	case s.taskSem <- struct{}{}:
+	default:
+		s.clearRunning(id)
+		s.deferredTasks.Store(true)
+		return
+	}
+	s.workerWg.Add(1)
+	go func() {
+		defer s.workerWg.Done()
+		defer func() {
+			<-s.taskSem
+			if s.deferredTasks.Swap(false) {
+				s.Wake()
+			}
+		}()
+		defer s.clearRunning(id)
+		_, _ = s.executeMarked(ctx, id, isDue, true)
+	}()
+}
+
+func (s *Scheduler) dispatchHookAsync(ctx context.Context, idx int, hook TickHook, now time.Time) {
+	if !s.markHookRunning(idx) {
+		return
+	}
+	select {
+	case s.hookSem <- struct{}{}:
+	default:
+		s.clearHookRunning(idx)
+		return
+	}
+	s.workerWg.Add(1)
+	go func() {
+		defer s.workerWg.Done()
+		defer func() { <-s.hookSem }()
+		defer s.clearHookRunning(idx)
 		hook(ctx, now)
-	}
+	}()
 }
 
 func (s *Scheduler) SaveTask(ctx context.Context, task domain.ScheduledTask) (domain.ScheduledTask, error) {
@@ -379,6 +465,10 @@ func (s *Scheduler) execute(ctx context.Context, id domain.ScheduledTaskID, admi
 		return domain.ScheduledTask{}, fmt.Errorf("%w: %s", errTaskRunning, id)
 	}
 	defer s.clearRunning(id)
+	return s.executeMarked(ctx, id, admit, scheduled)
+}
+
+func (s *Scheduler) executeMarked(ctx context.Context, id domain.ScheduledTaskID, admit func(domain.ScheduledTask, time.Time) error, scheduled bool) (domain.ScheduledTask, error) {
 	claimed, skipped, err := s.claim(ctx, id, admit, scheduled)
 	if err != nil {
 		return domain.ScheduledTask{}, err
@@ -408,6 +498,22 @@ func (s *Scheduler) clearRunning(id domain.ScheduledTaskID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.running, id)
+}
+
+func (s *Scheduler) markHookRunning(idx int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.runningHooks[idx] {
+		return false
+	}
+	s.runningHooks[idx] = true
+	return true
+}
+
+func (s *Scheduler) clearHookRunning(idx int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.runningHooks, idx)
 }
 
 func (s *Scheduler) claim(ctx context.Context, id domain.ScheduledTaskID, admit func(domain.ScheduledTask, time.Time) error, scheduled bool) (domain.ScheduledTask, bool, error) {

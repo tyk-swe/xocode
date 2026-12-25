@@ -150,6 +150,7 @@ type App struct {
 	probeCacheMu  sync.RWMutex
 	probeCache    map[domain.ProviderInstanceID]cachedProbeEntry
 	probeCacheGen uint64
+	workflowCache *workflowDirCache
 
 	closeOnce sync.Once
 	closeErr  error
@@ -218,6 +219,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		home:          access,
 		checkpoints:   checkpoint.NewStore(cfg.PrivatePaths()...),
 		probeCache:    make(map[domain.ProviderInstanceID]cachedProbeEntry),
+		workflowCache: newWorkflowDirCache(),
 		traceHTTP:     cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
 		http:          cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
 		acpRegistry:   acpReg,
