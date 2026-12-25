@@ -1457,6 +1457,24 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
+	if q, ok := m.prompt.(dock.Question); ok && q.Editing() {
+		if msg.err != nil {
+			if msg.fallback != nil && (errors.Is(msg.err, ErrNoClipboardImage) || errors.Is(msg.err, ErrNoClipboardTool)) {
+				next, cmd, _ := m.updatePrompt(*msg.fallback)
+				return next, cmd
+			}
+			m.prompt = q.WithWarning(msg.err.Error())
+			m.recalculateLayout()
+			return m, m.setToast(toastError, msg.err.Error())
+		}
+		next, err := q.AttachFile(msg.path)
+		m.prompt = next
+		m.recalculateLayout()
+		if err != nil {
+			return m, m.setToast(toastError, err.Error())
+		}
+		return m, m.setToast(toastSuccess, "Attached clipboard image")
+	}
 	if msg.err != nil {
 		if msg.fallback != nil && (errors.Is(msg.err, ErrNoClipboardImage) || errors.Is(msg.err, ErrNoClipboardTool)) {
 			return m.updateComposer(*msg.fallback)

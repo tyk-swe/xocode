@@ -92,7 +92,7 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 			if saved, ok := m.questionDrafts[request.ID]; ok {
 				return saved.Refresh(request), nil
 			}
-			return dock.NewQuestion(m.palette, request)
+			return dock.NewQuestion(m.palette, request, m.activeWorkspaceDir())
 		}
 		if request.Kind == domain.RequestKindSecret {
 			if shown, ok := m.prompt.(dock.Secret); ok && shown.Key() == key {
@@ -178,6 +178,15 @@ func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			return m.run(id, SlashCommand{})
 		}
 	}
+	if q, ok := m.prompt.(dock.Question); ok && q.Editing() {
+		if id, ok := m.binding(keymap.Composer, msg.String()); ok && id == keymap.InputPasteImage {
+			if msg.String() == "ctrl+v" {
+				fallback := msg
+				return m, m.pasteClipboardImageCmd(&fallback)
+			}
+			return m, m.pasteClipboardImageCmd(nil)
+		}
+	}
 	m, cmd, handled := m.updatePrompt(msg)
 	if handled {
 		return m, cmd
@@ -200,6 +209,12 @@ func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 func (m Model) updatePrompt(msg tea.Msg) (Model, tea.Cmd, bool) {
 	next, result := m.prompt.Update(msg, m.promptSize(m.composerRect.w), m.promptArmed())
 	m.prompt = next
+	if m.prompt != nil && m.composerRect.w > 0 {
+		nextHeight := min(len(m.prompt.View(m.promptSize(m.composerRect.w))), max(m.height-statusRows, 1))
+		if nextHeight != m.composerRect.h {
+			m.recalculateLayout()
+		}
+	}
 	m, cmd := m.applyPromptResult(result)
 	return m, cmd, result.Handled
 }
@@ -218,7 +233,7 @@ func (m Model) promptLines(width, height int) ([]string, int) {
 }
 
 func editsDraft(id keymap.ID) bool {
-	return id == keymap.InputStash || id == keymap.InputNewline || id == keymap.InputAlternate || id == keymap.InputBackground
+	return id == keymap.InputStash || id == keymap.InputNewline || id == keymap.InputAlternate || id == keymap.InputBackground || id == keymap.InputPasteImage
 }
 
 func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
@@ -233,10 +248,11 @@ func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
 		}))
 	case dock.Answered:
 		m.promptShownAt = m.now()
-		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(domain.RuntimeRequestRespondCommand{
-			BaseCommand: domain.NewBaseCommand(outcome.ThreadID, domain.CmdRuntimeRequestRespond),
-			RequestID:   outcome.RequestID,
-			Answers:     outcome.Answers,
+		return m, tea.Batch(result.Cmd, m.respondQuestionCmd(RespondRuntimeRequestInput{
+			ThreadID:              outcome.ThreadID,
+			RequestID:             outcome.RequestID,
+			Answers:               outcome.Answers,
+			AnswerAttachmentPaths: outcome.AnswerAttachmentPaths,
 		}))
 	case dock.Dismissed:
 		m.promptShownAt = m.now()

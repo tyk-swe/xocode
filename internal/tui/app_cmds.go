@@ -480,6 +480,12 @@ func (m Model) respondRuntimeRequestCmd(cmd domain.RuntimeRequestRespondCommand)
 	return m.dispatchActionCmd("", true, cmd)
 }
 
+func (m Model) respondQuestionCmd(input RespondRuntimeRequestInput) tea.Cmd {
+	return m.actionCmd("", true, func(ctx context.Context, b Backend) error {
+		return b.RespondRuntimeRequest(ctx, input)
+	})
+}
+
 func (m Model) loadGitStatusCmd(workdir string) tea.Cmd {
 	git, ctx := m.workspaceGit, m.ctx
 	return func() tea.Msg {

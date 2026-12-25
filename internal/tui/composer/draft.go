@@ -247,36 +247,22 @@ func (m Model) Restore(draft Draft) Model {
 }
 
 func (m Model) AttachFile(rawPath string) (Model, error) {
-	candidate := strings.TrimSpace(rawPath)
-	if candidate == "" {
-		return m, fmt.Errorf("file path is required")
+	resolved, err := ResolveAttachPath(rawPath, m.root)
+	if err != nil {
+		return m, err
 	}
-	for _, path := range pastedPaths(candidate) {
-		resolved := path
-		if !filepath.IsAbs(resolved) && m.root != "" {
-			resolved = filepath.Join(m.root, resolved)
-		}
-		if abs, err := filepath.Abs(resolved); err == nil {
-			resolved = abs
-		}
-		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		label := uniqueLabel("[Attached "+filepath.Base(resolved), m.pastes)
-		if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
-			m.input.InsertString(" ")
-		}
-		m = m.insertPaste(paste{label: label, file: resolved})
+	label := uniqueLabel("[Attached "+filepath.Base(resolved), m.pastes)
+	if val := m.input.Value(); val != "" && !strings.HasSuffix(val, " ") && !strings.HasSuffix(val, "\n") {
 		m.input.InsertString(" ")
-		return m.sync(), nil
 	}
-	return m, fmt.Errorf("file not found: %s", candidate)
+	m = m.insertPaste(paste{label: label, file: resolved})
+	m.input.InsertString(" ")
+	return m.sync(), nil
 }
 
 func (m Model) paste(content string) (Model, tea.Cmd) {
 	content = cleanPaste(content)
-	if file, ok := attachableFile(content, m.root); ok {
+	if file, ok := AttachableFile(content, m.root); ok {
 		label := uniqueLabel("[Attached "+filepath.Base(file), m.pastes)
 		return m.insertPaste(paste{label: label, file: file}), nil
 	}
@@ -291,7 +277,7 @@ func CleanPaste(content string) string {
 }
 
 func (m Model) IsAttachablePaste(content string) bool {
-	_, ok := attachableFile(cleanPaste(content), m.root)
+	_, ok := AttachableFile(cleanPaste(content), m.root)
 	return ok
 }
 

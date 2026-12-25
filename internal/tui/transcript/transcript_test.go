@@ -892,3 +892,37 @@ func TestFocusIndicatorRendersForExpandableEditShellPlanAndPendingThought(t *tes
 		assertShows(t, plain(closed), nil, []string{tc.openedContains})
 	}
 }
+
+func TestAnsweredQuestionShowsAttachmentsInTranscript(t *testing.T) {
+	t.Parallel()
+	reqID := domain.RuntimeRequestID("req_att")
+	att1 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "stack.txt"}
+	att2 := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "ui.png"}
+	questions := []domain.UserInputQuestion{
+		{ID: "q1", Header: "Logs", Question: "Share logs?"},
+		{ID: "q2", Header: "Screenshot", Question: "Share screenshot?"},
+	}
+	m := show(domain.ThreadProjection{
+		RuntimeRequests: []domain.RuntimeRequest{{
+			ID:                reqID,
+			Kind:              domain.RequestKindUserInput,
+			Status:            domain.RuntimeRequestResolved,
+			Questions:         questions,
+			Answers:           domain.UserInputAnswers{"q1": "crashed on boot"},
+			Attachments:       []domain.ChatAttachment{att1, att2},
+			AnswerAttachments: map[string][]string{"q1": {att1.ID}, "q2": {att2.ID}},
+		}},
+		TurnItems: []domain.TurnItem{
+			item("q_att", domain.TurnItemUserInputRequest, func(it *domain.TurnItem) {
+				it.RequestID = &reqID
+				it.Questions = questions
+			}),
+		},
+	}, 100, 24)
+	view := plain(m.FocusExpandable(1).ToggleFocused())
+	assertShows(t, view, []string{
+		"Answered: Share logs?",
+		"Logs: crashed on boot [Attached: stack.txt]",
+		"Screenshot: [Attached: ui.png]",
+	}, []string{"Question dismissed"})
+}

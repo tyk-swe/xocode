@@ -307,10 +307,12 @@ type InterruptTurnInput struct {
 }
 
 type RespondToRequestInput struct {
-	RequestID domain.RuntimeRequestID  `json:"requestId"`
-	Decision  *domain.ApprovalDecision `json:"decision,omitempty"`
-	Feedback  string                   `json:"feedback,omitempty"`
-	Answers   domain.UserInputAnswers  `json:"answers,omitempty"`
+	RequestID         domain.RuntimeRequestID  `json:"requestId"`
+	Decision          *domain.ApprovalDecision `json:"decision,omitempty"`
+	Feedback          string                   `json:"feedback,omitempty"`
+	Answers           domain.UserInputAnswers  `json:"answers,omitempty"`
+	Attachments       []domain.ChatAttachment  `json:"attachments,omitempty"`
+	AnswerAttachments map[string][]string      `json:"answerAttachments,omitempty"`
 }
 
 type RollbackTarget struct {

@@ -547,6 +547,42 @@ func TestHelperProcess(t *testing.T) {
 
 				finishTurn("completed")
 
+			case "user_input_attachments":
+				startTurn()
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "srv_q_att",
+					"method":  "item/tool/requestUserInput",
+					"params": map[string]any{
+						"threadId":   p.ThreadID,
+						"turnId":     nativeTurnID,
+						"itemId":     "itm_q_att",
+						"isBlocking": true,
+						"questions": []map[string]any{
+							{"id": "q_notes", "header": "Notes", "question": "Any notes?", "isOther": true},
+							{"id": "q_only", "header": "Screenshot", "question": "Attach screenshot", "isOther": true},
+						},
+					},
+				})
+				r3 := readMsg()
+				if r3 == nil || !r3.IsResponse() || r3.ID.Key() != "srv_q_att" {
+					fmt.Fprintf(os.Stderr, "unexpected user input attachment reply: %+v\n", r3)
+					os.Exit(1)
+				}
+				var ansResp ToolRequestUserInputResponse
+				_ = json.Unmarshal(r3.Result, &ansResp)
+				encoded, _ := json.Marshal(ansResp.Answers)
+				send(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "item/completed",
+					"params": map[string]any{
+						"threadId": p.ThreadID,
+						"turnId":   nativeTurnID,
+						"item":     map[string]any{"type": "agentMessage", "id": "msg_att", "text": string(encoded)},
+					},
+				})
+				finishTurn("completed")
+
 			case "user_input_decline":
 				startTurn()
 				send(map[string]any{
@@ -1237,6 +1273,56 @@ func TestApprovalsAndUserInput(t *testing.T) {
 		if ev.Type == provider.EventTurnTerminal {
 			if !gotCmd || !gotFile || !gotQuestion || ev.TerminalStatus != domain.RunStatusCompleted {
 				t.Fatalf("unexpected result: cmd=%v file=%v q=%v status=%v", gotCmd, gotFile, gotQuestion, ev.TerminalStatus)
+			}
+			return
+		}
+	}
+}
+
+func TestUserInputQuestionAttachments(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeCodexAdapter(t, "user_input_attachments")
+	ctx := context.Background()
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+	providertest.StartTurn(t, ctx, sess, makeCodexTurnInput(threadID, pt, "ask with attachments", policy, ""))
+
+	noteAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindFile, Name: "trace.log", Path: "/tmp/trace.log"}
+	imgAtt := domain.ChatAttachment{ID: domain.NewAttachmentID(), Kind: domain.AttachmentKindImage, Name: "bug.png", Path: "/tmp/bug.png"}
+
+	var gotText string
+	timeout := time.After(5 * time.Second)
+	for {
+		ev := providertest.NextEventBefore(t, sess, timeout)
+		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
+			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{
+				RequestID:         ev.RuntimeRequest.ID,
+				Answers:           domain.UserInputAnswers{"q_notes": "see trace"},
+				Attachments:       []domain.ChatAttachment{noteAtt, imgAtt},
+				AnswerAttachments: map[string][]string{"q_notes": {noteAtt.ID}, "q_only": {imgAtt.ID}},
+			}); err != nil {
+				t.Fatalf("respond question with attachments: %v", err)
+			}
+		}
+		if ev.Message != nil && !ev.Message.Streaming && ev.Message.Role == domain.MessageRoleAssistant {
+			gotText = ev.Message.Text
+		}
+		if ev.Type == provider.EventTurnTerminal {
+			if ev.TerminalStatus != domain.RunStatusCompleted {
+				t.Fatalf("expected completed turn, got %v", ev.TerminalStatus)
+			}
+			var got map[string]ToolUserInputAnswer
+			if err := json.Unmarshal([]byte(gotText), &got); err != nil {
+				t.Fatalf("decode echoed answers %q: %v", gotText, err)
+			}
+			wantNotes := []string{"see trace", provider.AttachmentNote(noteAtt)}
+			if !slices.Equal(got["q_notes"].Answers, wantNotes) {
+				t.Fatalf("q_notes answers = %#v, want %#v", got["q_notes"].Answers, wantNotes)
+			}
+			wantOnly := []string{provider.AttachmentNote(imgAtt)}
+			if !slices.Equal(got["q_only"].Answers, wantOnly) {
+				t.Fatalf("q_only answers = %#v, want %#v", got["q_only"].Answers, wantOnly)
 			}
 			return
 		}

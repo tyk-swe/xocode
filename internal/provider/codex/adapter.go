@@ -2047,9 +2047,29 @@ func (s *Session) onUserInputRequest(ctx context.Context, _ RPCID, params json.R
 		return nil, &RPCError{Code: -32000, Message: "User declined to answer the question."}
 	}
 
-	answers := make(map[string]ToolUserInputAnswer, len(resp.Answers))
-	for k, v := range resp.Answers {
-		answers[k] = ToolUserInputAnswer{Answers: provider.AnswerStrings(v)}
+	answers := make(map[string]ToolUserInputAnswer, max(len(resp.Answers), len(questions)))
+	seen := make(map[string]struct{}, len(questions))
+	addAnswer := func(k string) {
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		vals := slices.Clone(provider.AnswerStrings(resp.Answers[k]))
+		vals = append(vals, provider.QuestionAttachmentNotes(resp.Attachments, resp.AnswerAttachments, k, len(questions))...)
+		if len(vals) > 0 {
+			answers[k] = ToolUserInputAnswer{Answers: vals}
+		} else if _, hasAnswer := resp.Answers[k]; hasAnswer {
+			answers[k] = ToolUserInputAnswer{Answers: vals}
+		}
+	}
+	for _, q := range questions {
+		addAnswer(q.ID)
+	}
+	for k := range resp.Answers {
+		addAnswer(k)
+	}
+	for k := range resp.AnswerAttachments {
+		addAnswer(k)
 	}
 	return ToolRequestUserInputResponse{Answers: answers}, nil
 }

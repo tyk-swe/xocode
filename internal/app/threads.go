@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -361,6 +362,43 @@ type MessageInput struct {
 	DispatchMode    domain.DispatchModeType
 	ModelSelection  *domain.ModelSelection
 	Source          domain.CreationSource
+}
+
+func (a *App) RespondRuntimeRequest(
+	ctx context.Context,
+	cmd domain.RuntimeRequestRespondCommand,
+	answerAttachmentPaths map[string][]string,
+) (domain.CommandReceipt, error) {
+	if cmd.CommandID == "" {
+		cmd.BaseCommand = domain.NewBaseCommand(cmd.ThreadID, domain.CmdRuntimeRequestRespond)
+	}
+	type questionSpan struct {
+		questionID string
+		count      int
+	}
+	var flatPaths []string
+	var spans []questionSpan
+	for _, qID := range slices.Sorted(maps.Keys(answerAttachmentPaths)) {
+		paths := answerAttachmentPaths[qID]
+		if len(paths) == 0 {
+			continue
+		}
+		spans = append(spans, questionSpan{questionID: qID, count: len(paths)})
+		flatPaths = append(flatPaths, paths...)
+	}
+	return Attaching(ctx, a, cmd.CommandID, flatPaths, func(files []domain.ChatAttachment) (domain.CommandReceipt, error) {
+		if len(files) > 0 {
+			cmd.Attachments = files
+			byQuestion := make(map[string][]string, len(spans))
+			offset := 0
+			for _, span := range spans {
+				byQuestion[span.questionID] = domain.AttachmentIDsOf(files[offset : offset+span.count])
+				offset += span.count
+			}
+			cmd.AnswerAttachments = byQuestion
+		}
+		return a.Submit(ctx, cmd)
+	})
 }
 
 func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.SendMessageResult, error) {

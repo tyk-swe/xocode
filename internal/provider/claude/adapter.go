@@ -1581,11 +1581,11 @@ func (s *Session) handleAskUserQuestion(client *Client, turn *activeTurnState, r
 
 	pending := s.openRequest(turn, asking, provider.RequestSpec{NativeID: req.RequestID, Kind: domain.RequestKindUserInput, Questions: questions})
 	if pending != nil {
-		go answerQuestion(client, req, pending, parsed)
+		go s.answerQuestion(client, req, pending, parsed, questions)
 	}
 }
 
-func answerQuestion(client *Client, req *ControlRequestMessage, pending *provider.PendingRequest, parsed AskUserQuestionInput) {
+func (s *Session) answerQuestion(client *Client, req *ControlRequestMessage, pending *provider.PendingRequest, parsed AskUserQuestionInput, questions []domain.UserInputQuestion) {
 	resp, err := pending.Wait(context.Background())
 	if err != nil {
 		_ = client.RespondControlSuccess(req.RequestID, PermissionResult{
@@ -1605,9 +1605,40 @@ func answerQuestion(client *Client, req *ControlRequestMessage, pending *provide
 		return
 	}
 
-	answersMap := make(map[string]string, len(resp.Answers))
-	for k, v := range resp.Answers {
-		answersMap[k] = strings.Join(provider.AnswerStrings(v), ", ")
+	if len(resp.Attachments) > 0 {
+		s.allowReadingOf(resp.Attachments)
+	}
+
+	answersMap := make(map[string]string, max(len(resp.Answers), len(questions)))
+	seen := make(map[string]struct{}, len(questions))
+	addAnswer := func(k string) {
+		if _, ok := seen[k]; ok {
+			return
+		}
+		seen[k] = struct{}{}
+		text := strings.Join(provider.AnswerStrings(resp.Answers[k]), ", ")
+		notes := provider.QuestionAttachmentNotes(resp.Attachments, resp.AnswerAttachments, k, len(questions))
+		switch {
+		case text != "" && len(notes) > 0:
+			answersMap[k] = text + "\n" + strings.Join(notes, "\n")
+		case len(notes) > 0:
+			answersMap[k] = strings.Join(notes, "\n")
+		case text != "":
+			answersMap[k] = text
+		default:
+			if _, hasAnswer := resp.Answers[k]; hasAnswer {
+				answersMap[k] = ""
+			}
+		}
+	}
+	for _, q := range questions {
+		addAnswer(q.ID)
+	}
+	for k := range resp.Answers {
+		addAnswer(k)
+	}
+	for k := range resp.AnswerAttachments {
+		addAnswer(k)
 	}
 	updatedRaw, _ := json.Marshal(map[string]any{"questions": parsed.Questions, "answers": answersMap})
 

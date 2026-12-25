@@ -327,6 +327,9 @@ func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
 	for _, h := range proj.ContextHandoffs {
 		addAttachments(h.Attachments)
 	}
+	for _, r := range proj.RuntimeRequests {
+		addAttachments(r.Attachments)
+	}
 	slices.Sort(ids)
 	return slices.Compact(ids)
 }

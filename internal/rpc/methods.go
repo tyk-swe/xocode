@@ -226,6 +226,7 @@ type UISwitchProviderInput struct {
 
 const UISwitchProvider Method[UISwitchProviderInput, Empty] = "UISwitchProvider"
 const UISendMessage Method[tui.SendMessageInput, Empty] = "UISendMessage"
+const UIRespondRuntimeRequest Method[tui.RespondRuntimeRequestInput, Empty] = "UIRespondRuntimeRequest"
 const UIEditQueuedRun Method[tui.EditQueuedRunInput, domain.ThreadProjection] = "UIEditQueuedRun"
 const UIWriteTempSecret Method[string, string] = "UIWriteTempSecret"
 const UIDeleteTempSecret Method[string, Empty] = "UIDeleteTempSecret"

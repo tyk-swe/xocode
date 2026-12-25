@@ -33,9 +33,10 @@ type Decided struct {
 }
 
 type Answered struct {
-	ThreadID  domain.ThreadID
-	RequestID domain.RuntimeRequestID
-	Answers   domain.UserInputAnswers
+	ThreadID              domain.ThreadID
+	RequestID             domain.RuntimeRequestID
+	Answers               domain.UserInputAnswers
+	AnswerAttachmentPaths map[string][]string
 }
 
 type Dismissed struct {
