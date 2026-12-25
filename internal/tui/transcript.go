@@ -10,12 +10,13 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
 
-func (m Model) transcriptSource() transcript.Source {
+func (m Model) transcriptSource(hint transcript.SyncHint) transcript.Source {
 	providers := m.providers
 	_, selection, _, _ := m.currentSelectionSnapshot()
 	return transcript.Source{
 		Projection: *m.activeProj,
 		Root:       m.activeWorkspaceDir(),
+		Hint:       hint,
 		ProviderName: func(id domain.ProviderInstanceID) string {
 			for i := range providers {
 				if providers[i].InstanceID == id {
@@ -42,11 +43,15 @@ func (m Model) transcriptSource() transcript.Source {
 }
 
 func (m Model) syncTranscript() Model {
+	return m.syncTranscriptWithHint(transcript.SyncHintFull)
+}
+
+func (m Model) syncTranscriptWithHint(hint transcript.SyncHint) Model {
 	if m.activeProj == nil {
 		m.timeline = m.timeline.Clear()
 		return m
 	}
-	m.timeline = m.timeline.Sync(m.transcriptSource())
+	m.timeline = m.timeline.Sync(m.transcriptSource(hint))
 	return m
 }
 
@@ -55,7 +60,7 @@ func (m Model) rebuildTranscript() Model {
 		m.timeline = m.timeline.Clear()
 		return m
 	}
-	m.timeline = m.timeline.Rebuild(m.transcriptSource())
+	m.timeline = m.timeline.Rebuild(m.transcriptSource(transcript.SyncHintFull))
 	return m
 }
 

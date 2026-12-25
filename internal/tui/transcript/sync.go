@@ -12,6 +12,14 @@ import (
 
 var syncHashSeed = maphash.MakeSeed()
 
+type SyncHint uint8
+
+const (
+	SyncHintFull SyncHint = iota
+	SyncHintTailMutate
+	SyncHintTailAppend
+)
+
 type syncState struct {
 	valid                  bool
 	threadID               domain.ThreadID
@@ -64,6 +72,34 @@ func (m Model) Sync(source Source) Model {
 	if m.sync.usedMessages != usedMessages {
 		return m.rebuildFull(source)
 	}
+	rawCount := len(p.TurnItems)
+	if !usedMessages && rawCount > 0 {
+		switch source.Hint {
+		case SyncHintTailMutate:
+			if rawCount == m.sync.itemCount {
+				lastItem := &p.TurnItems[rawCount-1]
+				prefixHash := m.sync.prefixItemsHash
+				allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
+				if allHash == m.sync.allItemsHash {
+					return m
+				}
+				if updated, ok := m.trySyncTailMutate(source, lastItem, prefixHash, allHash); ok {
+					return updated
+				}
+				return m.rebuildFull(source)
+			}
+		case SyncHintTailAppend:
+			if rawCount == m.sync.itemCount+1 {
+				lastItem := &p.TurnItems[rawCount-1]
+				prefixHash := m.sync.allItemsHash
+				allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
+				if updated, ok := m.trySyncTailAppend(source, lastItem, prefixHash, allHash); ok {
+					return updated
+				}
+				return m.rebuildFull(source)
+			}
+		}
+	}
 	if hashRuns(p.Runs) != m.sync.runsHash ||
 		hashAttempts(p.Attempts) != m.sync.attemptsHash ||
 		hashCheckpoints(p.Checkpoints) != m.sync.checkpointsHash ||
@@ -79,7 +115,6 @@ func (m Model) Sync(source Source) Model {
 		return m.rebuildFull(source)
 	}
 
-	rawCount := len(p.TurnItems)
 	if rawCount == 0 {
 		if m.sync.itemCount == 0 {
 			return m
@@ -88,16 +123,12 @@ func (m Model) Sync(source Source) Model {
 	}
 
 	if rawCount == m.sync.itemCount {
-		var h maphash.Hash
-		h.SetSeed(syncHashSeed)
-		hashRawItemsRange(&h, p, 0, rawCount-1)
-		prefixHash := h.Sum64()
+		prefixHash := hashRawItemsRange(0, p, 0, rawCount-1)
 		if prefixHash != m.sync.prefixItemsHash {
 			return m.rebuildFull(source)
 		}
 		lastItem := &p.TurnItems[rawCount-1]
-		hashTurnItem(&h, lastItem)
-		allHash := h.Sum64()
+		allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 		if allHash == m.sync.allItemsHash {
 			return m
 		}
@@ -108,16 +139,12 @@ func (m Model) Sync(source Source) Model {
 	}
 
 	if rawCount == m.sync.itemCount+1 {
-		var h maphash.Hash
-		h.SetSeed(syncHashSeed)
-		hashRawItemsRange(&h, p, 0, m.sync.itemCount)
-		prefixHash := h.Sum64()
+		prefixHash := hashRawItemsRange(0, p, 0, m.sync.itemCount)
 		if prefixHash != m.sync.allItemsHash {
 			return m.rebuildFull(source)
 		}
 		lastItem := &p.TurnItems[rawCount-1]
-		hashTurnItem(&h, lastItem)
-		allHash := h.Sum64()
+		allHash := combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 		if updated, ok := m.trySyncTailAppend(source, lastItem, prefixHash, allHash); ok {
 			return updated
 		}
@@ -266,13 +293,10 @@ func buildWithMeta(source Source) ([]Entry, syncState) {
 		return entries, state
 	}
 
-	var h maphash.Hash
-	h.SetSeed(syncHashSeed)
-	hashRawItemsRange(&h, p, 0, rawCount-1)
-	state.prefixItemsHash = h.Sum64()
+	prefixHash := hashRawItemsRange(0, p, 0, rawCount-1)
+	state.prefixItemsHash = prefixHash
 	lastItem := &p.TurnItems[rawCount-1]
-	hashTurnItem(&h, lastItem)
-	state.allItemsHash = h.Sum64()
+	state.allItemsHash = combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 
 	state.lastItemID = lastItem.ID
 	state.lastItemType = lastItem.Type
@@ -401,10 +425,26 @@ func equalRunID(has bool, prev domain.RunID, next *domain.RunID) bool {
 	return next != nil && *next == prev
 }
 
-func hashRawItemsRange(h *maphash.Hash, p domain.ThreadProjection, start, end int) {
+func hashSingleTurnItem(item *domain.TurnItem) uint64 {
+	var h maphash.Hash
+	h.SetSeed(syncHashSeed)
+	hashTurnItem(&h, item)
+	return h.Sum64()
+}
+
+func combineItemHash(acc, itemHash uint64) uint64 {
+	var h maphash.Hash
+	h.SetSeed(syncHashSeed)
+	writeUint64(&h, acc)
+	writeUint64(&h, itemHash)
+	return h.Sum64()
+}
+
+func hashRawItemsRange(acc uint64, p domain.ThreadProjection, start, end int) uint64 {
 	for i := start; i < end; i++ {
-		hashTurnItem(h, &p.TurnItems[i])
+		acc = combineItemHash(acc, hashSingleTurnItem(&p.TurnItems[i]))
 	}
+	return acc
 }
 
 func writeUint64(h *maphash.Hash, v uint64) {

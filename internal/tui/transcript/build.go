@@ -18,6 +18,7 @@ type Source struct {
 	Root         string
 	ProviderName func(domain.ProviderInstanceID) string
 	ModelName    func(domain.ProviderInstanceID, string) string
+	Hint         SyncHint
 }
 
 func Items(p domain.ThreadProjection) []*domain.TurnItem {

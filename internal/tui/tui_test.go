@@ -3,6 +3,7 @@ package tui
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image/color"
@@ -4421,6 +4422,245 @@ func BenchmarkLiveTranscriptFrame(b *testing.B) {
 			b.Fatal("missing latest reply")
 		}
 		i++
+	}
+}
+
+func makeLiveHistoryProjection(runCount, outputLines int) domain.ThreadProjection {
+	p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thread", Title: "Build"}}
+	output := strings.Repeat("\x1b[32mok\x1b[0m   internal/example\n", outputLines)
+	for i := range runCount {
+		id := domain.RunID(fmt.Sprintf("run-%d", i))
+		attempt := domain.RunAttemptID(fmt.Sprintf("attempt-%d", i))
+		p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 1, ActiveAttemptID: &attempt, Status: domain.RunStatusCompleted})
+		p.Attempts = append(p.Attempts, domain.RunAttempt{ID: attempt, RunID: id})
+		p.TurnItems = append(p.TurnItems,
+			domain.TurnItem{ID: domain.TurnItemID("prompt-" + id), RunID: &id, Type: domain.TurnItemUserMessage, Text: "Check the build"},
+			domain.TurnItem{ID: domain.TurnItemID("tool-" + id), RunID: &id, Type: domain.TurnItemCommandExecution, Command: "make check", Output: output},
+			domain.TurnItem{ID: domain.TurnItemID("reply-" + id), RunID: &id, Type: domain.TurnItemAssistantMessage, Text: "All **checks** passed."},
+		)
+	}
+	return p
+}
+
+func mustDomainEvent(tb testing.TB, threadID domain.ThreadID, evType domain.EventType, payload any) domain.DomainEvent {
+	tb.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		tb.Fatalf("marshal %s: %v", evType, err)
+	}
+	return domain.DomainEvent{
+		Type:       evType,
+		ThreadID:   threadID,
+		OccurredAt: time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC),
+		Payload:    raw,
+	}
+}
+
+func BenchmarkLiveDomainEventTranscriptFrame(b *testing.B) {
+	for _, runCount := range []int{20, 200, 300} {
+		b.Run(fmt.Sprintf("%druns", runCount), func(b *testing.B) {
+			p := makeLiveHistoryProjection(runCount, 40)
+			p.TurnItems = append(p.TurnItems, domain.TurnItem{
+				ID:        "latest",
+				Type:      domain.TurnItemAssistantMessage,
+				Text:      "Starting",
+				Streaming: true,
+			})
+			m := NewModel(nil, WithInitialThread(p.Thread.ID))
+			defer m.Close()
+			m, _ = m.applyThreadProjection(p, 1)
+			shell := domain.BuildThreadShell(p)
+
+			evA := mustDomainEvent(b, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+				Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Building", Streaming: true},
+			})
+			evB := mustDomainEvent(b, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+				Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Checking", Streaming: true},
+			})
+			events := []domain.DomainEvent{evA, evB}
+			expected := []string{"Building", "Checking"}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			i := 0
+			for b.Loop() {
+				idx := i % len(events)
+				next, _ := m.Update(backendEventMsg{ok: true, event: Event{
+					Type:         EventThreadUpdated,
+					ThreadID:     p.Thread.ID,
+					Shell:        &shell,
+					DomainEvents: []domain.DomainEvent{events[idx]},
+				}})
+				m = next.(Model)
+				if !strings.Contains(m.View().Content, expected[idx]) {
+					b.Fatal("missing latest reply")
+				}
+				i++
+			}
+		})
+	}
+}
+
+func TestLiveDomainEventTailSyncScalesConstantlyWithHistorySize(t *testing.T) {
+	measureSyncDuration := func(runCount int) time.Duration {
+		p := makeLiveHistoryProjection(runCount, 120)
+		p.TurnItems = append(p.TurnItems, domain.TurnItem{
+			ID:        "latest",
+			Type:      domain.TurnItemAssistantMessage,
+			Text:      "Starting",
+			Streaming: true,
+		})
+		m := NewModel(nil, WithInitialThread(p.Thread.ID))
+		defer m.Close()
+		m, _ = m.applyThreadProjection(p, 1)
+		shell := domain.BuildThreadShell(p)
+
+		evA := mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Building", Streaming: true},
+		})
+		evB := mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "latest", Type: domain.TurnItemAssistantMessage, Text: "Checking", Streaming: true},
+		})
+		events := []domain.DomainEvent{evA, evB}
+		for i := range 5 {
+			next, _ := m.Update(backendEventMsg{ok: true, event: Event{
+				Type:         EventThreadUpdated,
+				ThreadID:     p.Thread.ID,
+				Shell:        &shell,
+				DomainEvents: []domain.DomainEvent{events[i%2]},
+			}})
+			m = next.(Model)
+		}
+
+		const iters = 40
+		start := time.Now()
+		for i := range iters {
+			next, _ := m.Update(backendEventMsg{ok: true, event: Event{
+				Type:         EventThreadUpdated,
+				ThreadID:     p.Thread.ID,
+				Shell:        &shell,
+				DomainEvents: []domain.DomainEvent{events[i%2]},
+			}})
+			m = next.(Model)
+		}
+		return time.Since(start)
+	}
+
+	small := measureSyncDuration(20)
+	large := measureSyncDuration(200)
+	if large > small*3+50*time.Millisecond {
+		t.Fatalf("expected O(1) tail-delta sync scaling with history size: 20 runs = %v, 200 runs = %v", small, large)
+	}
+}
+
+func TestDomainEventTailSyncMatchesRebuildAndFallsBack(t *testing.T) {
+	t.Parallel()
+	r1 := domain.RunID("run_1")
+	att1 := domain.RunAttemptID("att_1")
+	start := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	p := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_stream", Title: "Stream"},
+		Runs: []domain.Run{
+			{ID: r1, Ordinal: 1, Status: domain.RunStatusRunning, StartedAt: &start, ActiveAttemptID: &att1},
+		},
+		Attempts: []domain.RunAttempt{
+			{ID: att1, RunID: r1},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: "u1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Hello", Status: domain.TurnItemStatusCompleted},
+			{ID: "q1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Queued follow-up", InputIntent: domain.InputIntentQueuedTurn, Status: domain.TurnItemStatusPending},
+			{ID: "a1", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: "Initial", Status: domain.TurnItemStatusRunning, Streaming: true},
+		},
+	}
+
+	m := NewModel(nil, WithInitialThread(p.Thread.ID))
+	defer m.Close()
+	m.width, m.height = 100, 30
+	m, _ = m.applyThreadProjection(p, 1)
+
+	assertMatchesRebuild := func(label string, evs ...domain.DomainEvent) {
+		t.Helper()
+		next, _ := m.Update(backendEventMsg{ok: true, event: Event{
+			Type:         EventThreadUpdated,
+			ThreadID:     p.Thread.ID,
+			DomainEvents: evs,
+		}})
+		m = next.(Model)
+		rebuilt := m.rebuildTranscript()
+		if got, want := m.timeline.View(0), rebuilt.timeline.View(0); got != want {
+			t.Fatalf("%s: transcript mismatch\ngot:\n%s\nwant:\n%s", label, ansi.Strip(got), ansi.Strip(want))
+		}
+	}
+
+	assertMatchesRebuild("tail mutate with interleaved message update",
+		mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item:            domain.TurnItem{ID: "a1", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: " delta", Status: domain.TurnItemStatusRunning, Streaming: true},
+			AppendTextDelta: true,
+		}),
+		mustDomainEvent(t, p.Thread.ID, domain.EventMessageUpdated, orchestrator.MessageUpdatedPayload{
+			Message: domain.ConversationMessage{ID: "m1", RunID: &r1, Role: domain.MessageRoleAssistant, Text: "Initial delta", Streaming: true},
+		}),
+	)
+
+	assertMatchesRebuild("tail append plus immediate delta in same batch",
+		mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "c1", RunID: &r1, Type: domain.TurnItemCommandExecution, Command: "go test", Output: "line 1\n", Status: domain.TurnItemStatusRunning},
+		}),
+		mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item:              domain.TurnItem{ID: "c1", RunID: &r1, Type: domain.TurnItemCommandExecution, Output: "line 2\n", Status: domain.TurnItemStatusRunning},
+			AppendOutputDelta: true,
+		}),
+	)
+
+	assertMatchesRebuild("non-tail turn item update falls back to full sync",
+		mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "u1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Hello edited", Status: domain.TurnItemStatusCompleted},
+		}),
+	)
+	if !strings.Contains(ansi.Strip(m.timeline.View(0)), "Hello edited") {
+		t.Fatalf("expected non-tail edit to appear in transcript:\n%s", ansi.Strip(m.timeline.View(0)))
+	}
+
+	assertMatchesRebuild("queued turn reorder falls back to full sync",
+		mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "q1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Queued follow-up", InputIntent: domain.InputIntentQueuedTurn, Status: domain.TurnItemStatusCompleted},
+		}),
+	)
+
+	end := start.Add(5 * time.Second)
+	assertMatchesRebuild("run completion mixed with turn item update falls back to full sync",
+		mustDomainEvent(t, p.Thread.ID, domain.EventRunUpdated, domain.Run{
+			ID: r1, Ordinal: 1, Status: domain.RunStatusCompleted, StartedAt: &start, CompletedAt: &end, ActiveAttemptID: &att1,
+		}),
+		mustDomainEvent(t, p.Thread.ID, domain.EventTurnItemUpdated, orchestrator.TurnItemUpdatedPayload{
+			Item: domain.TurnItem{ID: "q1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Queued follow-up", InputIntent: domain.InputIntentQueuedTurn, Status: domain.TurnItemStatusCompleted},
+		}),
+	)
+
+	msgOnly := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_msg_only", Title: "Messages"},
+		Messages: []domain.ConversationMessage{
+			{ID: "msg_1", Role: domain.MessageRoleAssistant, Text: "Before", Streaming: true},
+		},
+	}
+	m2 := NewModel(nil, WithInitialThread(msgOnly.Thread.ID))
+	defer m2.Close()
+	m2.width, m2.height = 100, 30
+	m2, _ = m2.applyThreadProjection(msgOnly, 1)
+	next, _ := m2.Update(backendEventMsg{ok: true, event: Event{
+		Type:     EventThreadUpdated,
+		ThreadID: msgOnly.Thread.ID,
+		DomainEvents: []domain.DomainEvent{
+			mustDomainEvent(t, msgOnly.Thread.ID, domain.EventMessageUpdated, orchestrator.MessageUpdatedPayload{
+				Message:     domain.ConversationMessage{ID: "msg_1", Role: domain.MessageRoleAssistant, Text: " After", Streaming: true},
+				AppendDelta: true,
+			}),
+		},
+	}})
+	m2 = next.(Model)
+	if !strings.Contains(ansi.Strip(m2.timeline.View(0)), "Before After") {
+		t.Fatalf("expected message-only thread update to fall back and render:\n%s", ansi.Strip(m2.timeline.View(0)))
 	}
 }
 

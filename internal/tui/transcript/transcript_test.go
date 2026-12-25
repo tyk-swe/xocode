@@ -560,6 +560,164 @@ func TestIncrementalSyncAllocationsAreIndependentOfHistorySize(t *testing.T) {
 	}
 }
 
+func TestHintedTailSyncMatchesRebuild(t *testing.T) {
+	t.Parallel()
+	const width, height = 96, 30
+	r1 := domain.RunID("run_1")
+	r2 := domain.RunID("run_2")
+	att1 := domain.RunAttemptID("att_1")
+	planID := domain.PlanID("plan_1")
+	start := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+
+	inc := transcript.New(ui.Dark()).SetSize(width, height)
+	assertStep := func(label string, p domain.ThreadProjection, root string, hint transcript.SyncHint) {
+		t.Helper()
+		src := sourceOf(p)
+		src.Root = root
+		src.Hint = hint
+		inc = inc.Sync(src)
+		fresh := transcript.New(ui.Dark()).SetSize(width, height).Rebuild(src)
+		if got, want := inc.View(0), fresh.View(0); got != want {
+			t.Fatalf("%s: hinted sync view mismatch\ngot:\n%s\nwant:\n%s", label, ansi.Strip(got), ansi.Strip(want))
+		}
+	}
+
+	p := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_hint"},
+		Runs: []domain.Run{
+			{ID: r1, Ordinal: 1, Status: domain.RunStatusRunning, StartedAt: &start, ActiveAttemptID: &att1, ProviderInstanceID: "prov_a", ModelSelection: domain.ModelSelection{Model: "m1"}},
+		},
+		Attempts: []domain.RunAttempt{
+			{ID: att1, RunID: r1},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: "u1", RunID: &r1, Type: domain.TurnItemUserMessage, Text: "Run checks", Status: domain.TurnItemStatusCompleted},
+		},
+	}
+
+	assertStep("hinted sync on invalid initial state falls back", p, "/repo", transcript.SyncHintTailMutate)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems), domain.TurnItem{
+		ID: "a1", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: "Working", Status: domain.TurnItemStatusRunning, Streaming: true,
+	})
+	assertStep("hinted tail append assistant", p, "/repo", transcript.SyncHintTailAppend)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[len(p.TurnItems)-1].Text = "Working on tests"
+	assertStep("hinted tail mutate assistant", p, "/repo", transcript.SyncHintTailMutate)
+	assertStep("hinted tail mutate no-op", p, "/repo", transcript.SyncHintTailMutate)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems), domain.TurnItem{
+		ID: "c1", RunID: &r1, Type: domain.TurnItemCommandExecution, Command: "go test ./...", Output: "run 1\n", Status: domain.TurnItemStatusRunning,
+	})
+	assertStep("hinted tail append command", p, "/repo", transcript.SyncHintTailAppend)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[len(p.TurnItems)-1].Output = "run 1\nPASS\n"
+	assertStep("hinted tail mutate command output", p, "/repo", transcript.SyncHintTailMutate)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[len(p.TurnItems)-1].Output = "run 1\nPASS\nall green\n"
+	assertStep("interleaved unhinted tail mutate after hinted updates", p, "/repo", transcript.SyncHintFull)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[0].Text = "Run checks (edited earlier item)"
+	assertStep("unhinted sync catches earlier item mutation after hinted updates", p, "/repo", transcript.SyncHintFull)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems), domain.TurnItem{
+		ID: "f1", RunID: &r1, Type: domain.TurnItemFileRead, FileName: "/repo/main.go", Status: domain.TurnItemStatusCompleted,
+	})
+	assertStep("hinted tail append unsafe type falls back", p, "/repo", transcript.SyncHintTailAppend)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems), domain.TurnItem{
+		ID: "a2", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: "Summary", Status: domain.TurnItemStatusRunning, Streaming: true,
+	})
+	assertStep("hinted tail append after fallback", p, "/repo", transcript.SyncHintTailAppend)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[len(p.TurnItems)-1].PlanID = &planID
+	assertStep("hinted tail mutate rejected by plan id falls back", p, "/repo", transcript.SyncHintTailMutate)
+
+	p.TurnItems = slices.Clone(p.TurnItems)
+	p.TurnItems[len(p.TurnItems)-1].PlanID = nil
+	p.TurnItems[len(p.TurnItems)-1].Text = "Summary without plan"
+	assertStep("hinted tail mutate with changed root falls back", p, "/other-repo", transcript.SyncHintTailMutate)
+
+	p.Thread.ForkedFrom = &domain.ThreadForkOrigin{ThreadID: "thr_parent"}
+	assertStep("hinted tail mutate with changed forked flag falls back", p, "/other-repo", transcript.SyncHintTailMutate)
+
+	p.TurnItems = append(slices.Clone(p.TurnItems),
+		domain.TurnItem{ID: "a3", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: "Extra 1", Status: domain.TurnItemStatusCompleted},
+		domain.TurnItem{ID: "a4", RunID: &r1, Type: domain.TurnItemAssistantMessage, Text: "Extra 2", Status: domain.TurnItemStatusCompleted},
+	)
+	assertStep("mismatched hint count falls back", p, "/other-repo", transcript.SyncHintTailAppend)
+
+	end := start.Add(2 * time.Second)
+	p.Runs = slices.Clone(p.Runs)
+	p.Runs[0].Status = domain.RunStatusCompleted
+	p.Runs[0].CompletedAt = &end
+	p.Runs = append(p.Runs, domain.Run{ID: r2, Ordinal: 2, Status: domain.RunStatusRunning, StartedAt: &end})
+	assertStep("unhinted metadata change after hinted updates", p, "/other-repo", transcript.SyncHintFull)
+}
+
+func BenchmarkTailSync(b *testing.B) {
+	makeProjection := func(runCount int) domain.ThreadProjection {
+		p := domain.ThreadProjection{Thread: domain.AppThread{ID: "thr_bench"}}
+		output := strings.Repeat("\x1b[32mok\x1b[0m   internal/example\n", 40)
+		for i := range runCount {
+			id := domain.RunID(fmt.Sprintf("run-%d", i))
+			att := domain.RunAttemptID(fmt.Sprintf("att-%d", i))
+			p.Runs = append(p.Runs, domain.Run{ID: id, Ordinal: i + 1, ActiveAttemptID: &att, Status: domain.RunStatusCompleted})
+			p.Attempts = append(p.Attempts, domain.RunAttempt{ID: att, RunID: id})
+			p.TurnItems = append(p.TurnItems,
+				domain.TurnItem{ID: domain.TurnItemID("u-" + id), RunID: &id, Type: domain.TurnItemUserMessage, Text: "Check the build"},
+				domain.TurnItem{ID: domain.TurnItemID("c-" + id), RunID: &id, Type: domain.TurnItemCommandExecution, Command: "make check", Output: output},
+				domain.TurnItem{ID: domain.TurnItemID("a-" + id), RunID: &id, Type: domain.TurnItemAssistantMessage, Text: "All **checks** passed."},
+			)
+		}
+		return p
+	}
+
+	for _, runCount := range []int{20, 200, 300} {
+		for _, tc := range []struct {
+			name string
+			hint transcript.SyncHint
+		}{
+			{name: "full", hint: transcript.SyncHintFull},
+			{name: "hinted", hint: transcript.SyncHintTailMutate},
+		} {
+			b.Run(fmt.Sprintf("%druns/%s", runCount, tc.name), func(b *testing.B) {
+				base := makeProjection(runCount)
+				withReply := func(text string) transcript.Source {
+					next := base
+					next.TurnItems = append(slices.Clip(base.TurnItems), domain.TurnItem{
+						ID:        "live",
+						Type:      domain.TurnItemAssistantMessage,
+						Text:      text,
+						Streaming: true,
+					})
+					src := sourceOf(next)
+					src.Hint = tc.hint
+					return src
+				}
+				s0, s1 := withReply("Building"), withReply("Checking")
+				m := transcript.New(ui.Dark()).SetSize(100, 30).Sync(sourceOf(base)).Sync(s0)
+				b.ReportAllocs()
+				b.ResetTimer()
+				i := 0
+				for b.Loop() {
+					if i%2 == 0 {
+						m = m.Sync(s1)
+					} else {
+						m = m.Sync(s0)
+					}
+					i++
+				}
+			})
+		}
+	}
+}
+
 func TestSetPaletteRerendersCachedEntries(t *testing.T) {
 	t.Parallel()
 	p := domain.ThreadProjection{
