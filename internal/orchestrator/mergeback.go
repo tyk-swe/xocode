@@ -32,7 +32,7 @@ func (e *Transfers) MergeBackThread(ctx context.Context, cmd domain.ThreadMergeB
 		if err != nil {
 			return MergeBackResult{}, err
 		}
-		return e.policy.DecideThreadMergeBack(state.target, state.source, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+		return e.policy.DecideThreadMergeBack(state.target, state.source, cmd, e.effectiveHandoffBudget(adapter.Capabilities()))
 	})
 	if err != nil {
 		return MergeBackResult{}, err

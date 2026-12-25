@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
@@ -843,5 +844,70 @@ func TestInitAndDefaultSaveKeepProviderImplicit(t *testing.T) {
 	check.NoError(t, err, "LoadFromDir explicit claude")
 	if !loadedClaude.Explicit.Provider || !loadedClaude.HasExplicitDefaultProvider() || loadedClaude.Defaults.Provider != "claude" {
 		t.Fatalf("expected explicit claude default preserved, got provider=%q explicit=%+v", loadedClaude.Defaults.Provider, loadedClaude.Explicit)
+	}
+}
+
+func TestCompactionConfigDefaultsAndValidation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir missing config")
+	if cfg.Compaction.EffectiveAutoCompactTokens() != DefaultAutoCompactTokens ||
+		cfg.Compaction.EffectiveIdleMode() != IdleCompactionBeforeCacheExpiry ||
+		cfg.Compaction.EffectiveIdleLead() != 2*time.Minute ||
+		cfg.Compaction.EffectiveHandoffTokenCap() != DefaultHandoffTokenCap {
+		t.Fatalf("unexpected default compaction config: %+v", cfg.Compaction)
+	}
+
+	validTOML := `[compaction]
+auto_compact_tokens = 250000
+idle_mode = "on_return"
+idle_lead_seconds = 300
+handoff_token_cap = 8192
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(validTOML), 0o600))
+	cfg, err = LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir valid compaction")
+	if cfg.Compaction.EffectiveAutoCompactTokens() != 250000 ||
+		cfg.Compaction.EffectiveIdleMode() != IdleCompactionOnReturn ||
+		cfg.Compaction.EffectiveIdleLead() != 5*time.Minute ||
+		cfg.Compaction.EffectiveHandoffTokenCap() != 8192 {
+		t.Fatalf("unexpected parsed compaction config: %+v", cfg.Compaction)
+	}
+
+	cloned := cfg.Clone()
+	*cloned.Compaction.IdleLeadSeconds = 999
+	if cfg.Compaction.EffectiveIdleLead() != 5*time.Minute {
+		t.Fatalf("Clone did not isolate Compaction.IdleLeadSeconds: %v", cfg.Compaction.EffectiveIdleLead())
+	}
+
+	zeroLeadCfg := DefaultConfig(dir)
+	zeroLeadCfg.Compaction.IdleLeadSeconds = new(0)
+	if err := Validate(zeroLeadCfg); err == nil || !strings.Contains(err.Error(), "compaction.idle_lead_seconds") {
+		t.Fatalf("expected Validate to reject idle_lead_seconds=0, got %v", err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		toml string
+		want string
+	}{
+		{"tokens too low", "[compaction]\nauto_compact_tokens = 50000\n", "compaction.auto_compact_tokens"},
+		{"tokens too high", "[compaction]\nauto_compact_tokens = 2000000\n", "compaction.auto_compact_tokens"},
+		{"invalid mode", "[compaction]\nidle_mode = \"always\"\n", "compaction.idle_mode"},
+		{"zero lead", "[compaction]\nidle_lead_seconds = 0\n", "compaction.idle_lead_seconds"},
+		{"negative lead", "[compaction]\nidle_lead_seconds = -5\n", "compaction.idle_lead_seconds"},
+		{"handoff cap too low", "[compaction]\nhandoff_token_cap = 512\n", "compaction.handoff_token_cap"},
+		{"handoff cap too high", "[compaction]\nhandoff_token_cap = 100000\n", "compaction.handoff_token_cap"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sub := t.TempDir()
+			check.NoError(t, os.WriteFile(ConfigPath(sub), []byte(tc.toml), 0o600))
+			if _, err := LoadFromDir(sub); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %v", tc.want, err)
+			}
+		})
 	}
 }

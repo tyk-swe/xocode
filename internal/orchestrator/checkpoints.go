@@ -28,6 +28,7 @@ type Checkpoints struct {
 	disableCheckpoints bool
 	leases             *workspaceLeases
 	maxHandoffChars    int
+	handoffTokenCap    func() int
 	registry           *provider.Registry
 	sessions           *SessionManager
 	setupTimeout       time.Duration
@@ -417,7 +418,11 @@ func (e *Checkpoints) handleCheckpointRollbackComplete(ctx context.Context, cmd 
 			return err
 		}
 
-		return e.policy.DecideCheckpointRollbackComplete(change, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities()))
+		tokenCap := 0
+		if e.handoffTokenCap != nil {
+			tokenCap = e.handoffTokenCap()
+		}
+		return e.policy.DecideCheckpointRollbackComplete(change, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities(), tokenCap))
 	})
 }
 

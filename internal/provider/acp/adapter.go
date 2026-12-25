@@ -49,6 +49,7 @@ type Adapter struct {
 	discoveredCaps    *AgentCapabilities
 	modelSwitchKnown  bool
 	canSwitchModels   bool
+	canCompact        bool
 }
 
 func NewAdapter(cfg Config) *Adapter {
@@ -86,11 +87,12 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	a.catalogMu.RLock()
 	caps := a.discoveredCaps
 	known, canSwitch := a.modelSwitchKnown, a.canSwitchModels
+	canCompact := a.canCompact
 	a.catalogMu.RUnlock()
 	if caps != nil {
-		return buildCapabilities(*caps, a.profile(), known, canSwitch)
+		return buildCapabilities(*caps, a.profile(), known, canSwitch, canCompact)
 	}
-	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch)
+	return buildCapabilities(AgentCapabilities{}, a.profile(), known, canSwitch, canCompact)
 }
 
 func (a *Adapter) profile() profile {
@@ -111,7 +113,19 @@ func (a *Adapter) cacheModelSwitchSupport(known, supported bool) {
 	a.catalogMu.Unlock()
 }
 
-func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels bool) domain.ProviderCapabilities {
+func (a *Adapter) cacheCompactSupport(supported bool) {
+	a.catalogMu.Lock()
+	a.canCompact = supported
+	a.catalogMu.Unlock()
+}
+
+func hasCompactCommand(cmds []AvailableCommand) bool {
+	return slices.ContainsFunc(cmds, func(cmd AvailableCommand) bool {
+		return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(cmd.Name), "/"), "compact")
+	})
+}
+
+func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown, canSwitchModels, canCompact bool) domain.ProviderCapabilities {
 	canLoad := agentCaps.LoadSession || (agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Resume != nil)
 	canFork := agentCaps.SessionCapabilities != nil && agentCaps.SessionCapabilities.Fork != nil
 	asks := slices.Contains(p.runtimeModes(), domain.RuntimeModeApprovalRequired)
@@ -166,6 +180,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 			CanConsumeHandoffSummaries:  true,
 			SupportsDeltaHandoff:        true,
 			SupportsFullThreadHandoff:   true,
+			CanCompactContext:           canCompact,
 		},
 		Checkpointing: domain.CheckpointCapabilities{
 			AppCanCheckpointFilesystem: true,
@@ -310,7 +325,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 
 	agentCaps := client.AgentCapabilities()
 	a.cacheDiscoveredCapabilities(agentCaps)
-	negotiatedCaps := buildCapabilities(agentCaps, a.profile(), false, false)
+	negotiatedCaps := a.Capabilities()
 	now = time.Now().UTC()
 	s.mu.Lock()
 	s.initResp = initResp
@@ -810,9 +825,15 @@ func (s *Session) syncDiscoveredCatalog() {
 	if s.adapter != nil {
 		s.adapter.cacheDiscoveredCatalog(s.client.CurrentConfigOptions(), s.client.CurrentModels())
 		s.adapter.cacheModelSwitchSupport(known, supported)
+		if cmds := s.client.AvailableCommands(); len(cmds) > 0 {
+			s.adapter.cacheCompactSupport(hasCompactCommand(cmds))
+		}
 	}
 	s.mu.Lock()
 	s.session.Capabilities.Sessions.SupportsModelSwitchInSession = known && supported
+	if s.adapter != nil {
+		s.session.Capabilities.Context.CanCompactContext = s.adapter.Capabilities().Context.CanCompactContext
+	}
 	s.mu.Unlock()
 }
 
@@ -1046,6 +1067,12 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 	case "available_commands_update", "current_mode_update", "config_option_update":
 		if upd.SessionUpdate == "config_option_update" {
 			s.syncDiscoveredCatalog()
+		}
+		if upd.SessionUpdate == "available_commands_update" && s.adapter != nil {
+			s.adapter.cacheCompactSupport(hasCompactCommand(upd.AvailableCommands))
+			s.mu.Lock()
+			s.session.Capabilities = s.adapter.Capabilities()
+			s.mu.Unlock()
 		}
 		s.mu.Lock()
 		pt, nativeID := s.providerThread, s.nativeSessionID

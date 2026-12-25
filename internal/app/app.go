@@ -258,6 +258,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		WorkerCount:        oc.workerCount,
 		WorkerPollInterval: oc.workerPollInterval,
 		DisableCheckpoints: oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled(),
+		HandoffTokenCap:    func() int { return a.Config().Compaction.HandoffTokenCap },
 		Attachments:        a.attachments,
 		Tools:              a.tools,
 		TextGen:            a.textGen,
@@ -273,6 +274,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.scheduler = scheduler.New(st, &a.engine.Threads, &a.engine.Runs,
 		scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
+		scheduler.WithIdleCompactionConfig(func() config.CompactionConfig { return a.Config().Compaction }),
 		scheduler.WithTickHook(a.PollWorkflowScheduleTriggers),
 	)
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,

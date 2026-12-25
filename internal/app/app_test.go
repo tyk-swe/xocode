@@ -2665,3 +2665,108 @@ func TestConfigSaveAndUpdateDoNotWriteDiskWhenProviderReloadFails(t *testing.T) 
 		t.Fatal("failed UpdateConfig mutated in-memory config")
 	}
 }
+
+func TestAppOnReturnCompactionDispatchedOnThreadReadMark(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Compaction.IdleMode = config.IdleCompactionOnReturn
+	cfg.Compaction.AutoCompactTokens = 100_000
+	cfg.Compaction.IdleLeadSeconds = new(120)
+	check.NoError(t, config.Save(cfg), "save config")
+
+	caps := mock.New(mock.WithInstanceID("mock")).Capabilities()
+	caps.Context.CanCompactContext = true
+	mockAdapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithCapabilities(caps),
+	)
+	freshExpiry := time.Now().UTC().Add(10 * time.Minute)
+	expiredAt := time.Now().UTC().Add(-time.Minute)
+	mockAdapter.EnqueueScript(
+		mock.TurnScript{
+			TextDeltas: []string{"loaded fresh context"},
+			TokenUsage: &domain.TokenUsage{
+				UsedTokens:           140_000,
+				MaxTokens:            new(200_000),
+				PromptCacheExpiresAt: &freshExpiry,
+			},
+		},
+		mock.TurnScript{
+			TextDeltas: []string{"loaded expired context"},
+			TokenUsage: &domain.TokenUsage{
+				UsedTokens:           140_000,
+				MaxTokens:            new(200_000),
+				PromptCacheExpiresAt: &expiredAt,
+			},
+		},
+		mock.TurnScript{
+			TextDeltas: []string{"compacted"},
+		},
+	)
+
+	a := openMockApp(t, ctx, homeDir, mockAdapter)
+	project := addTempProject(t, ctx, a)
+
+	freshThread := createMockThread(t, ctx, a, project.ID, "FreshOnReturn")
+	freshRes, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(freshThread.Thread.ID, domain.CmdMessageDispatch),
+		MessageID:   domain.NewMessageID(),
+		Text:        "read fresh repo",
+		CreatedBy:   domain.ActorUser,
+	})
+	check.NoError(t, err, "SendMessage fresh")
+	freshRun, _, err := a.WaitForSentMessage(ctx, freshThread.Thread.ID, freshRes.MessageID)
+	check.NoError(t, err, "WaitForSentMessage fresh")
+	if freshRun.Status != domain.RunStatusCompleted {
+		t.Fatalf("fresh run status = %s, want completed", freshRun.Status)
+	}
+	_, err = a.Submit(ctx, domain.ThreadReadMarkCommand{
+		BaseCommand: domain.NewBaseCommand(freshThread.Thread.ID, domain.CmdThreadReadMark),
+	})
+	check.NoError(t, err, "Submit fresh ThreadReadMarkCommand")
+
+	staleThread := createMockThread(t, ctx, a, project.ID, "StaleOnReturn")
+	sendRes, err := a.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(staleThread.Thread.ID, domain.CmdMessageDispatch),
+		MessageID:   domain.NewMessageID(),
+		Text:        "read the whole repo",
+		CreatedBy:   domain.ActorUser,
+	})
+	check.NoError(t, err, "SendMessage stale")
+	run, _, err := a.WaitForSentMessage(ctx, staleThread.Thread.ID, sendRes.MessageID)
+	check.NoError(t, err, "WaitForSentMessage stale")
+	if run.Status != domain.RunStatusCompleted {
+		t.Fatalf("stale run status = %s, want completed", run.Status)
+	}
+
+	_, err = a.Submit(ctx, domain.ThreadReadMarkCommand{
+		BaseCommand: domain.NewBaseCommand(staleThread.Thread.ID, domain.CmdThreadReadMark),
+	})
+	check.NoError(t, err, "Submit stale ThreadReadMarkCommand")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		proj, ok, err := a.Engine().Threads.GetThreadProjection(ctx, staleThread.Thread.ID)
+		check.NoError(t, err, "GetThreadProjection")
+		if ok && len(proj.Runs) >= 2 && proj.Runs[len(proj.Runs)-1].Status == domain.RunStatusCompleted {
+			freshProj, _, err := a.Engine().Threads.GetThreadProjection(ctx, freshThread.Thread.ID)
+			check.NoError(t, err, "GetThreadProjection fresh")
+			if len(freshProj.Runs) != 1 {
+				t.Fatalf("fresh thread was compacted immediately on return: %d runs", len(freshProj.Runs))
+			}
+			calls := mockAdapter.StartCalls()
+			if len(calls) != 3 || calls[2].Message.Text != "/compact" || calls[2].ThreadID != staleThread.Thread.ID {
+				t.Fatalf("expected single /compact call on stale thread, got %+v", calls)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for on_return /compact run, runs=%d", len(proj.Runs))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}

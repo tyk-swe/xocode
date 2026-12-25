@@ -19,8 +19,17 @@ type Transfers struct {
 	threadsService    *Threads
 	workspacesService *Workspaces
 	maxHandoffChars   int
+	handoffTokenCap   func() int
 	registry          *provider.Registry
 	sessions          *SessionManager
+}
+
+func (e *Transfers) effectiveHandoffBudget(caps domain.ProviderCapabilities) int {
+	tokenCap := 0
+	if e.handoffTokenCap != nil {
+		tokenCap = e.handoffTokenCap()
+	}
+	return handoff.EffectiveBudget(e.maxHandoffChars, caps, tokenCap)
 }
 
 type ForkThreadResult struct {
@@ -72,7 +81,7 @@ func (e *Transfers) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand
 		}
 
 		state.workspace = workspace
-		return e.policy.DecideThreadFork(state.target, srcProj, cmd, targetModelSel, workspace, sourceAdapter.Driver(), targetAdapter.Driver(), caps, e.maxHandoffChars)
+		return e.policy.DecideThreadFork(state.target, srcProj, cmd, targetModelSel, workspace, sourceAdapter.Driver(), targetAdapter.Driver(), caps, e.effectiveHandoffBudget(caps))
 	})
 	if err != nil {
 		return ForkThreadResult{}, err
@@ -324,7 +333,8 @@ func (e *Transfers) SwitchProvider(ctx context.Context, cmd domain.ProviderSwitc
 		if err != nil {
 			return SwitchProviderResult{}, err
 		}
-		return e.policy.DecideProviderSwitch(state.target, cmd, sourceAdapter.InstanceID(), targetAdapter.Capabilities(), e.maxHandoffChars)
+		caps := targetAdapter.Capabilities()
+		return e.policy.DecideProviderSwitch(state.target, cmd, sourceAdapter.InstanceID(), caps, e.effectiveHandoffBudget(caps))
 	})
 	if err != nil {
 		return SwitchProviderResult{}, err

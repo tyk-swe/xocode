@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -17,6 +18,7 @@ var (
 	ErrForkUnsupported         = errors.New("provider does not support native thread fork")
 	ErrSessionStopped          = errors.New("provider session stopped")
 	ErrNativeThreadUnavailable = errors.New("provider conversation is no longer available")
+	ErrContextLengthExceeded   = errors.New("provider context length exceeded")
 	ErrThreadInUse             = errors.New("provider native thread is in use")
 	ErrInterruptTimeout        = errors.New("provider did not confirm turn interrupt in time")
 	ErrRequiresSignIn          = errors.New("provider requires sign-in or authentication")
@@ -161,7 +163,54 @@ type OpenSessionInput struct {
 	InitialNativeThread string                   `json:"initialNativeThreadId,omitempty"`
 }
 
-const FailureNativeThreadUnavailable = "native_thread_unavailable"
+const (
+	FailureNativeThreadUnavailable = "native_thread_unavailable"
+	FailureContextLengthExceeded   = "context_length_exceeded"
+)
+
+func IsContextOverflowError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrContextLengthExceeded) {
+		return true
+	}
+	var adapterErr *AdapterError
+	if errors.As(err, &adapterErr) && strings.EqualFold(strings.TrimSpace(adapterErr.Code), FailureContextLengthExceeded) {
+		return true
+	}
+	return looksLikeContextOverflow(err.Error())
+}
+
+func IsContextOverflowFailure(failure *domain.ProviderFailure) bool {
+	if failure == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(failure.Code), FailureContextLengthExceeded) {
+		return true
+	}
+	return looksLikeContextOverflow(failure.Message)
+}
+
+func looksLikeContextOverflow(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"context_length_exceeded",
+		"context length exceeded",
+		"prompt is too long",
+		"maximum context length",
+		"context window exceeded",
+		"exceeds the context window",
+		"input is too long",
+		"too many tokens",
+		"token limit exceeded",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
 
 type EnsureThreadInput struct {
 	ThreadID       domain.ThreadID       `json:"threadId"`

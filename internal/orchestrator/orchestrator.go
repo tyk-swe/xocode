@@ -23,6 +23,7 @@ type EngineConfig struct {
 	WorkerPollInterval   time.Duration
 	DisableCheckpoints   bool
 	MaxHandoffChars      int
+	HandoffTokenCap      func() int
 	Clock                func() time.Time
 	StallTimeout         time.Duration
 	ProviderSetupTimeout time.Duration
@@ -131,6 +132,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		threadsService:    &e.Threads,
 		workspacesService: &e.Workspaces,
 		maxHandoffChars:   maxHandoff,
+		handoffTokenCap:   cfg.HandoffTokenCap,
 		registry:          cfg.Registry,
 		sessions:          e.sessions,
 	}
@@ -155,6 +157,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		disableCheckpoints: cfg.DisableCheckpoints,
 		leases:             leases,
 		maxHandoffChars:    maxHandoff,
+		handoffTokenCap:    cfg.HandoffTokenCap,
 		registry:           cfg.Registry,
 		sessions:           e.sessions,
 		setupTimeout:       setupTimeout,
