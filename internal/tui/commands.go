@@ -71,7 +71,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeProjectID() != ""
 	case keymap.ThreadUndo:
 		return m.canUndo() && m.composer.Empty()
-	case keymap.ComposerEditor:
+	case keymap.ComposerEditor, keymap.InputHistory:
 		return m.diff == nil && m.prompt == nil
 	default:
 		return true
@@ -569,6 +569,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		next, notice := m.composer.Stash()
 		m = m.withComposer(next)
 		return m, m.setToast(toastInfo, notice)
+	case keymap.InputHistory:
+		return m.openHistory(sc.Raw)
 	case keymap.InputAttach:
 		if strings.TrimSpace(sc.Raw) == "" {
 			return m, m.setToast(toastError, "Usage: /attach <path>")
@@ -591,8 +593,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m.handleComposerKey(tea.KeyPressMsg{Code: tea.KeyEnter})
 		}
 		mode := m.alternateFollowUpMode()
-		m = m.withComposer(m.composer.Record(draft).Reset())
-		return m.dispatchUserMessage(draft, mode)
+		m, persistCmd := m.recordPromptHistory(draft)
+		m = m.withComposer(m.composer.Reset())
+		m, sendCmd := m.dispatchUserMessage(draft, mode)
+		return m, tea.Batch(persistCmd, sendCmd)
 	}
 	return m, nil
 }

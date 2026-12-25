@@ -81,6 +81,7 @@ const (
 	ExecCommand           ID = "exec.run"
 	Reconnect             ID = "connection.reconnect"
 	InputStash            ID = "input.stash"
+	InputHistory          ID = "input.history"
 	InputAttach           ID = "input.attach"
 	InputPasteImage       ID = "input.paste_image"
 	InputNewline          ID = "input.newline"
@@ -167,7 +168,7 @@ var commands = []Command{
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
 	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project rules", Slash: "init", Args: "[--force]"},
-	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Keys: []string{"ctrl+r"}, Slash: "rename", Args: "[title]"},
+	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "r", Hint: "rename", Slash: "rename", Args: "[title]"},
 	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
@@ -189,6 +190,7 @@ var commands = []Command{
 	{ID: QueueOpen, Category: CategoryPrompt, Title: "Manage queued prompts", Slash: "queued"},
 	{ID: RunRetry, Category: CategoryPrompt, Title: "Retry the failed worktree or setup step", Slash: "retry"},
 	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
+	{ID: InputHistory, Scope: Composer, Category: CategoryPrompt, Title: "Search prompt history", Keys: []string{"ctrl+r"}, Slash: "history", Args: "[query]"},
 	{ID: ComposerEditor, Scope: Composer, Category: CategoryPrompt, Title: "Edit prompt in external editor", Leader: "v", Hint: "editor", Keys: []string{"alt+e"}, Slash: "editor", Args: "[text]"},
 	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true},
 	{ID: InputPasteImage, Scope: Composer, Category: CategoryPrompt, Title: "Paste an image from the clipboard", Keys: []string{"ctrl+v", "alt+v"}, Slash: "paste-image"},

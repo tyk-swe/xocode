@@ -101,7 +101,7 @@ func (m *Model) enterDraftMode() tea.Cmd {
 	m.draftMode, m.activeThreadID, m.activeProj, m.activeProjShell = true, "", nil, nil
 	m.diff, m.commits = nil, nil
 	m.timeline = m.timeline.Clear()
-	m.composer = m.composer.SeedHistory(nil)
+	*m = m.syncComposerHistory(nil)
 	m.drafts++
 	m.resetDraftStateForProject(preservedProjectID)
 	scan := m.syncWorkspaceRoot()
