@@ -43,21 +43,29 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 			return rpc.ConfigEditSnapshot{}, err
 		}
 		var buf bytes.Buffer
-		if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+		if err := toml.NewEncoder(&buf).Encode(cfg.ForTOMLEncode()); err != nil {
 			return rpc.ConfigEditSnapshot{}, err
 		}
 		return rpc.ConfigEditSnapshot{Data: buf.String(), Hash: hash}, nil
 	})
-	handle(mux, rpc.SaveConfig, func(ctx context.Context, in rpc.SaveConfigInput) (rpc.Empty, error) {
+	handle(mux, rpc.SaveConfig, func(ctx context.Context, in rpc.SaveConfigInput) (rpc.SaveConfigResult, error) {
 		var cfg config.Config
-		if _, err := toml.Decode(in.Data, &cfg); err != nil {
-			return rpc.Empty{}, err
+		md, err := toml.Decode(in.Data, &cfg)
+		if err != nil {
+			return rpc.SaveConfigResult{}, err
+		}
+		cfg.Explicit = config.GlobalExplicit{
+			Tracked:         true,
+			Provider:        md.IsDefined("defaults", "provider"),
+			Model:           md.IsDefined("defaults", "model"),
+			UseWorktree:     md.IsDefined("defaults", "use_worktree"),
+			StartFromOrigin: md.IsDefined("new_worktrees_start_from_origin"),
 		}
 		if cfg.Providers == nil {
 			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
 		}
-		_, err := a.SaveConfigChecked(cfg, in.ExpectedHash, in.CreateOnly)
-		return rpc.Empty{}, err
+		_, restartRequired, err := a.SaveConfigChecked(cfg, in.ExpectedHash, in.CreateOnly)
+		return rpc.SaveConfigResult{RestartRequired: restartRequired}, err
 	})
 	handle(mux, rpc.AnswerWorkflowAsk, func(ctx context.Context, in rpc.AnswerWorkflowAskInput) (domain.WorkflowAsk, error) {
 		return a.AnswerWorkflowAsk(ctx, in.ID, in.Ask, in.Answer)

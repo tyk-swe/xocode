@@ -805,8 +805,8 @@ func TestLocalProviderRegistrationFollowsPathAndExplicitSettings(t *testing.T) {
 		}
 		mustRunCLI(t, home, nil, "provider", "disable", "opencode")
 	})
-	if probe().InstanceID != "" {
-		t.Fatal("the disabled local agent was still available")
+	if p := probe(); p.InstanceID != "opencode" || p.Available || p.Installed {
+		t.Fatalf("expected disabled local agent to appear as disabled and unavailable, got %+v", p)
 	}
 	mustRunCLI(t, home, nil, "provider", "enable", "opencode")
 	if !probe().Installed {
@@ -4895,5 +4895,92 @@ func TestThreadExportMarkdownJSONAndOutputFile(t *testing.T) {
 
 	if _, _, err := runCLI(t, home, nil, "thread", "export", threadID, "--format", "yaml"); err == nil || !strings.Contains(err.Error(), "unsupported format") {
 		t.Fatalf("expected unsupported format error, got %v", err)
+	}
+}
+
+func TestCLIDoctorUnhealthyLiveProviderReloadAndDisabledProviderOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX shell script fake ACP agent")
+	}
+	homeDir := t.TempDir()
+	binDir := t.TempDir()
+	gitPath, err := exec.LookPath("git")
+	check.NoError(t, err, "find git")
+	check.NoError(t, os.Symlink(gitPath, filepath.Join(binDir, "git")), "symlink git into isolated PATH")
+	t.Setenv("PATH", binDir)
+
+	longErrPath := filepath.Join(t.TempDir(), "a-very-long-directory-name-exceeding-sixty-characters-for-doctor-error-check", "missing-acp-binary")
+	cfg := config.DefaultConfig(homeDir)
+	enabled := true
+	cfg.Providers["broken-acp"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverACP,
+		DisplayName: "Broken ACP",
+		Enabled:     &enabled,
+		Command:     longErrPath,
+	}
+	check.NoError(t, config.Save(cfg), "save initial config")
+
+	serveTest(t, homeDir)
+
+	docOut, _, docErr := runCLI(t, homeDir, nil, "doctor")
+	if docErr == nil {
+		t.Fatalf("expected doctor to exit non-zero when zero providers are available, got output:\n%s", docOut)
+	}
+	for _, want := range []string{
+		longErrPath,
+		"Orphan Attachments: 0",
+		"xocode provider install",
+		"xocode provider add-acp",
+	} {
+		if !strings.Contains(docOut, want) {
+			t.Fatalf("doctor output missing %q:\n%s", want, docOut)
+		}
+	}
+
+	docJSON, _, docJSONErr := runCLI(t, homeDir, nil, "doctor", "--json")
+	if docJSONErr == nil {
+		t.Fatalf("expected doctor --json to exit non-zero when unhealthy, got:\n%s", docJSON)
+	}
+	var report app.DoctorReport
+	check.NoError(t, json.Unmarshal([]byte(docJSON), &report), "decode doctor json")
+	if report.Healthy {
+		t.Fatalf("expected doctor JSON healthy=false, got %+v", report)
+	}
+
+	fakeACP := filepath.Join(t.TempDir(), "fake-acp")
+	script := "#!/bin/sh\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"fake-acp\",\"version\":\"1.0.0\"}}}\\n' ;;\n    *'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"sess-1\"}}\\n' ;;\n  esac\ndone\n"
+	check.NoError(t, os.WriteFile(fakeACP, []byte(script), 0o755), "write fake acp")
+
+	_, addStderr, err := runCLI(t, homeDir, nil, "provider", "add-acp", "live-agent", "--command", fakeACP)
+	check.NoError(t, err, "provider add-acp")
+	if strings.Contains(addStderr, "xocode server restart") {
+		t.Fatalf("provider add-acp should apply live without restart warning, got stderr: %q", addStderr)
+	}
+
+	statusOut := mustRunCLI(t, homeDir, nil, "provider", "status")
+	if !strings.Contains(statusOut, "live-agent") || !strings.Contains(statusOut, "available") {
+		t.Fatalf("expected live-agent available immediately without server restart, got:\n%s", statusOut)
+	}
+
+	_, disableStderr, err := runCLI(t, homeDir, nil, "provider", "disable", "claude")
+	check.NoError(t, err, "provider disable claude")
+	if strings.Contains(disableStderr, "xocode server restart") {
+		t.Fatalf("provider disable should apply live without restart warning, got stderr: %q", disableStderr)
+	}
+
+	listOut := mustRunCLI(t, homeDir, nil, "provider", "list")
+	if !strings.Contains(listOut, "claude") || !strings.Contains(listOut, "disabled") {
+		t.Fatalf("expected disabled claude in provider list output, got:\n%s", listOut)
+	}
+
+	statusAfterDisable := mustRunCLI(t, homeDir, nil, "provider", "status")
+	if !strings.Contains(statusAfterDisable, "claude") || !strings.Contains(statusAfterDisable, "disabled") {
+		t.Fatalf("expected disabled claude in provider status output, got:\n%s", statusAfterDisable)
+	}
+
+	_, dbStderr, err := runCLI(t, homeDir, nil, "config", "set", "db_path", filepath.Join(homeDir, "next.db"))
+	check.NoError(t, err, "config set db_path")
+	if !strings.Contains(dbStderr, "xocode server restart") {
+		t.Fatalf("expected db_path change to print restart warning, got stderr: %q", dbStderr)
 	}
 }

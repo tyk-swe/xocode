@@ -108,7 +108,10 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		return report, err
 	}
 	report.IntegrityCheck = integrity
-	report.Healthy = strings.EqualFold(strings.TrimSpace(integrity), "ok") && report.Git.Available
+	hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p DoctorProviderSummary) bool {
+		return p.Enabled && p.Available
+	})
+	report.Healthy = strings.EqualFold(strings.TrimSpace(integrity), "ok") && report.Git.Available && hasAvailableProvider
 
 	db := a.store.DB()
 	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL").Scan(&report.ProjectCount)

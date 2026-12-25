@@ -157,7 +157,7 @@ func (b *TUIBackend) SetTheme(_ context.Context, theme string) error {
 			return err
 		}
 		cfg.Defaults.Theme = normalized
-		_, err = b.app.SaveConfigChecked(cfg, hash, false)
+		_, _, err = b.app.SaveConfigChecked(cfg, hash, false)
 		if errors.Is(err, config.ErrConfigConflict) {
 			continue
 		}

@@ -303,7 +303,7 @@ func TestHomeCanSwitchToALocalAgentWithoutAListedModel(t *testing.T) {
 	}
 	m := bootWithOptions(t, fb, 140, 44)
 	defer m.Close()
-	assertScreen(t, m, []string{"ctrl+x m"}, []string{"provider add-acp"})
+	assertScreen(t, m, []string{"ACP Local"}, []string{"provider add-acp"})
 	m = leader(t, m, 'm')
 	m = clickOn(t, m, "ACP Local")
 	m = sendKey(t, m, press(tea.KeyEnter))

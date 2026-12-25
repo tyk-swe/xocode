@@ -139,10 +139,14 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 
 func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
 	ids := make([]domain.ProviderInstanceID, len(m.providers))
+	available := make([]domain.ProviderInstanceID, 0, len(m.providers))
 	for i, p := range m.providers {
 		ids[i] = p.InstanceID
+		if p.Available {
+			available = append(available, p.InstanceID)
+		}
 	}
-	return choices.DefaultModel(m.defaultConfig, project, ids)
+	return choices.DefaultModelWithAvailability(m.defaultConfig, project, ids, available)
 }
 
 func (m *Model) syncDraftProviderDefaults() {

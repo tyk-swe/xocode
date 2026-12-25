@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 )
 
@@ -26,7 +27,10 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				if st.asJSON {
-					return st.writeJSON(cmd, report)
+					if err := st.writeJSON(cmd, report); err != nil {
+						return err
+					}
+					return doctorHealthError(report)
 				}
 
 				out := cmd.OutOrStdout()
@@ -47,19 +51,33 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Background Queue:  %s\n", formatDoctorQueueHealth(report.OutboxCounts))
 
 				fmt.Fprintf(out, "Providers:         %d\n", len(report.Providers))
+				hasAvailableProvider := false
 				for _, p := range report.Providers {
+					if p.Enabled && p.Available {
+						hasAvailableProvider = true
+					}
 					detail := ""
 					if p.Version != "" {
 						detail = " (" + p.Version + ")"
 					} else if p.Error != "" {
-						detail = " (" + truncateText(p.Error, 60) + ")"
+						detail = " (" + strings.ReplaceAll(strings.TrimSpace(p.Error), "\n", " ") + ")"
 					}
 					fmt.Fprintf(out, "  - %s [%s]: %s%s\n", p.InstanceID, p.Driver, providerProbeStatus(p.Enabled, p.Installed, p.Available), detail)
+				}
+				if !hasAvailableProvider {
+					fmt.Fprintln(out, "  No enabled providers are currently available. Next steps:")
+					fmt.Fprintln(out, "    - Install an ACP agent:    xocode provider install <agent-id> (list with `xocode provider registry`)")
+					fmt.Fprintln(out, "    - Add a custom ACP agent:  xocode provider add-acp <id> --command <cmd>")
+					fmt.Fprintln(out, "    - Or install Claude Code (`claude`) or Codex (`codex`) on your PATH")
 				}
 
 				fmt.Fprintf(out, "Orphan Refs:       %d\n", len(report.OrphanCheckpointRefs))
 				for _, ref := range report.OrphanCheckpointRefs {
 					fmt.Fprintf(out, "  - %s (%s)\n", ref.Ref, ref.RepoRoot)
+				}
+				fmt.Fprintf(out, "Orphan Attachments: %d\n", len(report.OrphanAttachments))
+				for _, id := range report.OrphanAttachments {
+					fmt.Fprintf(out, "  - %s\n", id)
 				}
 
 				fmt.Fprintf(out, "Host Resources:    %d cores", report.Host.CPUCores)
@@ -91,14 +109,35 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(out, "  Pruned Queue Rows:       %d\n", report.Fix.PrunedOutboxRows)
 					fmt.Fprintf(out, "  Pruned Checkpoint Refs:  %d\n", report.Fix.PrunedCheckpointRefs)
 					fmt.Fprintf(out, "  Pruned Worktree Repos:   %d\n", report.Fix.PrunedWorktreeRepos)
+					fmt.Fprintf(out, "  Pruned Attachments:      %d\n", report.Fix.PrunedAttachments)
 				}
-				return nil
+				return doctorHealthError(report)
 			})
 		},
 	}
 
 	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Run SQLite VACUUM and prune stale background queue rows, orphan checkpoint refs, and stale worktrees")
 	return cmd
+}
+
+func doctorHealthError(report app.DoctorReport) error {
+	if report.Healthy {
+		return nil
+	}
+	var reasons []string
+	if !strings.EqualFold(strings.TrimSpace(report.IntegrityCheck), "ok") {
+		reasons = append(reasons, fmt.Sprintf("database integrity check %q", report.IntegrityCheck))
+	}
+	if !report.Git.Available {
+		reasons = append(reasons, "git is unavailable")
+	}
+	if !slices.ContainsFunc(report.Providers, func(p app.DoctorProviderSummary) bool { return p.Enabled && p.Available }) {
+		reasons = append(reasons, "no enabled providers are available")
+	}
+	if len(reasons) == 0 {
+		return fmt.Errorf("doctor checks failed")
+	}
+	return fmt.Errorf("doctor checks failed: %s", strings.Join(reasons, ", "))
 }
 
 func formatDoctorQueueHealth(counts map[string]int64) string {

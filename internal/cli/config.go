@@ -279,9 +279,11 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			cfg.Defaults.Provider = id
 			cfg.Defaults.Model = target.DefaultModel
 		}
+		cfg.Explicit.Provider = true
 		return nil
 	case "defaults.model", "model":
 		cfg.Defaults.Model = value
+		cfg.Explicit.Model = strings.TrimSpace(value) != ""
 		return nil
 	case "defaults.effort", "effort":
 		if value == "" || strings.EqualFold(value, "default") {
@@ -595,13 +597,16 @@ func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, 
 	if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
 		return config.Config{}, err
 	}
-	if _, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
+	res, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
 		Data:       data.String(),
 		CreateOnly: !force,
-	}); err != nil {
+	})
+	if err != nil {
 		return config.Config{}, err
 	}
-	fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+	if res.RestartRequired {
+		fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+	}
 	return cfg, nil
 }
 
@@ -637,7 +642,7 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
 			return config.Config{}, err
 		}
-		_, err = rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
+		res, err := rpc.SaveConfig.Invoke(cmd.Context(), c, rpc.SaveConfigInput{
 			Data:         data.String(),
 			ExpectedHash: snap.Hash,
 		})
@@ -647,7 +652,9 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 		if err != nil {
 			return config.Config{}, err
 		}
-		fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+		if res.RestartRequired {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Saved. Run xocode server restart after current work finishes to apply all settings.")
+		}
 		return cfg, nil
 	}
 	return config.Config{}, config.ErrConfigConflict

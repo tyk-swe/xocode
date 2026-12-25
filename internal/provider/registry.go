@@ -42,6 +42,24 @@ func (r *Registry) Unregister(id domain.ProviderInstanceID) {
 	delete(r.adapters, id)
 }
 
+func (r *Registry) ReplaceAll(adapters []ProviderAdapter) error {
+	next := make(map[domain.ProviderInstanceID]ProviderAdapter, len(adapters))
+	for _, adapter := range adapters {
+		if adapter == nil {
+			return fmt.Errorf("cannot register nil provider adapter")
+		}
+		id := adapter.InstanceID()
+		if id == "" {
+			return fmt.Errorf("provider adapter must declare a non-empty instance id")
+		}
+		next[id] = adapter
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.adapters = next
+	return nil
+}
+
 func (r *Registry) Get(instanceID domain.ProviderInstanceID) (ProviderAdapter, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
