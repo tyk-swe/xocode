@@ -461,3 +461,156 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestLifecycleHooksConfigValidationAndTrustHash(t *testing.T) {
+	t.Parallel()
+
+	t.Run("parses hooks in config.toml and xocode.toml and includes hooks in trust hash", func(t *testing.T) {
+		t.Parallel()
+		homeDir := t.TempDir()
+		globalTOML := `
+[[hooks]]
+name = "audit-tools"
+event = "PreToolUse"
+command = "cat >/dev/null"
+matcher = "Bash*"
+timeout_seconds = 15
+`
+		if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		globalCfg, err := config.LoadFromDir(homeDir)
+		if err != nil {
+			t.Fatalf("LoadFromDir with hooks: %v", err)
+		}
+		if len(globalCfg.Hooks) != 1 || globalCfg.Hooks[0].Event != domain.HookEventPreToolUse || globalCfg.Hooks[0].TimeoutSeconds != 15 {
+			t.Fatalf("unexpected global hooks: %+v", globalCfg.Hooks)
+		}
+
+		repoDir := t.TempDir()
+		repoTOML := `
+[[hooks]]
+name = "fmt"
+event = "PostToolUse"
+command = "gofmt -w ."
+matcher = "file_change"
+
+[[hooks]]
+name = "lint"
+event = "Stop"
+command = "go vet ./..."
+timeout_seconds = 45
+blocking = true
+`
+		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		repoCfg, hash1, found, err := config.LoadRepoConfig(repoDir)
+		if err != nil || !found {
+			t.Fatalf("LoadRepoConfig with hooks: found=%v err=%v", found, err)
+		}
+		if len(repoCfg.Hooks) != 2 || hash1 == "" {
+			t.Fatalf("expected 2 hooks and non-empty trust hash, got hooks=%d hash=%q", len(repoCfg.Hooks), hash1)
+		}
+		if !repoCfg.Hooks[1].Blocking || repoCfg.Hooks[1].EffectiveTimeout() != 45*time.Second {
+			t.Fatalf("unexpected stop hook config: %+v", repoCfg.Hooks[1])
+		}
+
+		proj := domain.Project{ID: "prj_hooks", WorkspaceRoot: repoDir}
+		untrusted := config.ResolveProjectSettings(globalCfg, proj, repoCfg, hash1, true)
+		if untrusted.RepoScriptsTrusted {
+			t.Fatal("expected repo hooks untrusted before approval")
+		}
+		if len(untrusted.Hooks) != 3 || untrusted.Hooks[0].Source != config.TierGlobal || untrusted.Hooks[1].Source != config.TierRepo {
+			t.Fatalf("expected merged global + repo hooks, got %+v", untrusted.Hooks)
+		}
+
+		proj.TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: hash1, TrustedAt: time.Now().UTC()}
+		trusted := config.ResolveProjectSettings(globalCfg, proj, repoCfg, hash1, true)
+		if !trusted.RepoScriptsTrusted {
+			t.Fatal("expected repo hooks trusted when hash matches")
+		}
+
+		modified := strings.Replace(repoTOML, "go vet ./...", "golangci-lint run", 1)
+		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(modified), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, hash2, _, err := config.LoadRepoConfig(repoDir)
+		if err != nil {
+			t.Fatalf("LoadRepoConfig modified: %v", err)
+		}
+		if hash1 == hash2 {
+			t.Fatal("expected trust hash to change when a hook command changes")
+		}
+	})
+
+	t.Run("rejects invalid hook definitions in xocode.toml and config.toml", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name    string
+			toml    string
+			wantErr string
+		}{
+			{
+				name:    "invalid event",
+				toml:    "[[hooks]]\nname = \"bad\"\nevent = \"SessionEnd\"\ncommand = \"true\"\n",
+				wantErr: "invalid event",
+			},
+			{
+				name:    "empty command",
+				toml:    "[[hooks]]\nname = \"empty\"\nevent = \"Stop\"\ncommand = \"   \"\n",
+				wantErr: "non-empty name and command",
+			},
+			{
+				name:    "duplicate name",
+				toml:    "[[hooks]]\nname = \"dup\"\nevent = \"Stop\"\ncommand = \"true\"\n[[hooks]]\nname = \"dup\"\nevent = \"PreToolUse\"\ncommand = \"true\"\n",
+				wantErr: "duplicate hook name",
+			},
+			{
+				name:    "invalid glob matcher",
+				toml:    "[[hooks]]\nname = \"badglob\"\nevent = \"PostToolUse\"\ncommand = \"true\"\nmatcher = \"[unclosed\"\n",
+				wantErr: "invalid matcher",
+			},
+			{
+				name:    "timeout exceeds maximum",
+				toml:    "[[hooks]]\nname = \"slow\"\nevent = \"Stop\"\ncommand = \"true\"\ntimeout_seconds = 999\n",
+				wantErr: "timeout_seconds",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				repoDir := t.TempDir()
+				if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(tc.toml), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err := config.LoadRepoConfig(repoDir); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("LoadRepoConfig: expected error containing %q, got %v", tc.wantErr, err)
+				}
+
+				homeDir := t.TempDir()
+				if err := os.WriteFile(config.ConfigPath(homeDir), []byte(tc.toml), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := config.LoadFromDir(homeDir); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("LoadFromDir: expected error containing %q, got %v", tc.wantErr, err)
+				}
+			})
+		}
+	})
+
+	t.Run("enforces hook count cap", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		var b strings.Builder
+		for i := range config.MaxHooks + 1 {
+			fmt.Fprintf(&b, "[[hooks]]\nname = \"h%d\"\nevent = \"Stop\"\ncommand = \"true\"\n\n", i)
+		}
+		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := config.LoadRepoConfig(dir); err == nil || !strings.Contains(err.Error(), "exceeding the maximum of 50") {
+			t.Fatalf("expected hook cap error, got %v", err)
+		}
+	})
+}

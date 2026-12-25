@@ -106,6 +106,7 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 			domain.EffectProjectSettleScripts: engine.Workspaces.handleProjectSettleScripts,
 			domain.EffectWorkspacePrepare:     engine.Workspaces.handleWorkspacePrepare,
 			domain.EffectThreadTitleGenerate:  engine.Threads.handleThreadTitleGenerate,
+			domain.EffectLifecycleHookRun:     engine.Runtime.handleLifecycleHookRun,
 		},
 		workerCount:   workerCount,
 		pollInterval:  pollInterval,
@@ -313,7 +314,8 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 		domain.EffectProviderTurnInterrupt,
 		domain.EffectRuntimeRequestRespond,
 		domain.EffectProviderThreadRollback,
-		domain.EffectThreadTitleGenerate:
+		domain.EffectThreadTitleGenerate,
+		domain.EffectLifecycleHookRun:
 		return false
 	default:
 		return true

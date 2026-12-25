@@ -258,6 +258,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		Attachments:        a.attachments,
 		Tools:              a.tools,
 		TextGen:            a.textGen,
+		GlobalHooks:        func() []config.HookConfig { return a.Config().Hooks },
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)

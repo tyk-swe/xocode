@@ -122,7 +122,26 @@ const (
 	EffectDelegatedTasksTighten       OutboxEffectType = "delegated-tasks.apply-permissions"
 	EffectSubagentDeliver             OutboxEffectType = "subagent.deliver"
 	EffectProviderSubagentsStop       OutboxEffectType = "provider-session.stop-subagents"
+	EffectLifecycleHookRun            OutboxEffectType = "lifecycle-hook.run"
 )
+
+type LifecycleHookEvent string
+
+const (
+	HookEventPreToolUse        LifecycleHookEvent = "PreToolUse"
+	HookEventPostToolUse       LifecycleHookEvent = "PostToolUse"
+	HookEventPermissionRequest LifecycleHookEvent = "PermissionRequest"
+	HookEventStop              LifecycleHookEvent = "Stop"
+)
+
+func ValidLifecycleHookEvent(ev LifecycleHookEvent) bool {
+	switch ev {
+	case HookEventPreToolUse, HookEventPostToolUse, HookEventPermissionRequest, HookEventStop:
+		return true
+	default:
+		return false
+	}
+}
 
 var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectProviderApplyModelSelection,
@@ -134,6 +153,7 @@ var ProcessBoundEffectTypes = []OutboxEffectType{
 	EffectRuntimeRequestRespond,
 	EffectProviderThreadRollback,
 	EffectProviderSubagentsStop,
+	EffectLifecycleHookRun,
 }
 
 var ReplaySafeEffectTypes = []OutboxEffectType{
@@ -194,6 +214,10 @@ type OutboxEffectRequest struct {
 	RepoWorktrees []ThreadRepoWorktree `json:"repoWorktrees,omitempty"`
 	ProtectDirty  bool                 `json:"protectDirty,omitempty"`
 	SettledAt     *time.Time           `json:"settledAt,omitempty"`
+
+	HookEvent              LifecycleHookEvent `json:"hookEvent,omitempty"`
+	TurnItemID             *TurnItemID        `json:"turnItemId,omitempty"`
+	HookContinueCheckpoint bool               `json:"hookContinueCheckpoint,omitempty"`
 }
 
 type OutboxEffectStatus string

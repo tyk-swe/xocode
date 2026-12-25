@@ -62,7 +62,7 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 		if change.now.IsZero() {
 			change.now = e.now()
 		}
-		if err := e.applyProviderEvent(change, ev); err != nil {
+		if err := e.applyProviderEvent(ctx, change, ev); err != nil {
 			return err
 		}
 	}
@@ -87,7 +87,7 @@ func (e *Runtime) shouldCacheStreamingProjection(proj *domain.ThreadProjection) 
 	return proj.Thread.DeletedAt == nil && e.policy.ActiveRun(proj) != nil
 }
 
-func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderEvent) error {
+func (e *Runtime) applyProviderEvent(ctx context.Context, change *threadChange, ev provider.ProviderEvent) error {
 	switch ev.Type {
 	case provider.EventSessionUpdated:
 		if ev.ProviderSession == nil {
@@ -162,10 +162,33 @@ func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderE
 		}
 		item := *ev.TurnItem
 		item.ThreadID = cmp.Or(item.ThreadID, ev.ThreadID)
-		return change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, item.NodeID)
+		prev := findByID(change.proj.TurnItems, item.ID, func(it domain.TurnItem) domain.TurnItemID { return it.ID })
+		if err := change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, ev.RunID, item.NodeID); err != nil {
+			return err
+		}
+		if isToolTurnItem(item.Type) {
+			itemID := item.ID
+			if prev == nil && !isTerminalTurnItemStatus(item.Status) && e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventPreToolUse) {
+				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_pre_%s", itemID)), domain.OutboxEffectRequest{
+					Type:       domain.EffectLifecycleHookRun,
+					HookEvent:  domain.HookEventPreToolUse,
+					RunID:      cmp.Or(item.RunID, ev.RunID),
+					TurnItemID: &itemID,
+				})
+			}
+			if isTerminalTurnItemStatus(item.Status) && (prev == nil || !isTerminalTurnItemStatus(prev.Status)) && e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventPostToolUse) {
+				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_post_%s", itemID)), domain.OutboxEffectRequest{
+					Type:       domain.EffectLifecycleHookRun,
+					HookEvent:  domain.HookEventPostToolUse,
+					RunID:      cmp.Or(item.RunID, ev.RunID),
+					TurnItemID: &itemID,
+				})
+			}
+		}
+		return nil
 
 	case provider.EventRuntimeRequestUpdate:
-		return ingestRuntimeRequestUpdate(change, ev)
+		return e.ingestRuntimeRequestUpdate(ctx, change, ev)
 
 	case provider.EventPlanUpdated:
 		return ingestPlanUpdated(change, ev)
@@ -197,7 +220,7 @@ func (e *Runtime) applyProviderEvent(change *threadChange, ev provider.ProviderE
 		return ingestRateLimitsUpdated(change, ev)
 
 	case provider.EventTurnTerminal:
-		return e.ingestTurnTerminal(change, ev)
+		return e.ingestTurnTerminal(ctx, change, ev)
 
 	case provider.EventBackgroundTasksEnded:
 		return endBackgroundWaits(change, ev.ProviderSessionID, ev.EndedTaskIDs)
@@ -331,12 +354,13 @@ func assistantMessageItem(id domain.TurnItemID, msg domain.ConversationMessage, 
 	}
 }
 
-func ingestRuntimeRequestUpdate(change *threadChange, ev provider.ProviderEvent) error {
+func (e *Runtime) ingestRuntimeRequestUpdate(ctx context.Context, change *threadChange, ev provider.ProviderEvent) error {
 	if ev.RuntimeRequest == nil {
 		return nil
 	}
 	req := *ev.RuntimeRequest
 	req.ThreadID = cmp.Or(req.ThreadID, ev.ThreadID)
+	prev := findByID(change.proj.RuntimeRequests, req.ID, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID })
 	if err := change.emit(domain.EventRuntimeRequestUpdated, req, req.RunID, &req.NodeID); err != nil {
 		return err
 	}
@@ -352,7 +376,7 @@ func ingestRuntimeRequestUpdate(change *threadChange, ev provider.ProviderEvent)
 		status = domain.TurnItemStatusCancelled
 	}
 	rid := req.ID
-	return change.emitItem(domain.TurnItem{
+	if err := change.emitItem(domain.TurnItem{
 		ID:               domain.TurnItemID("reqitem_" + string(req.ID)),
 		Type:             itemType,
 		ThreadID:         ev.ThreadID,
@@ -370,7 +394,20 @@ func ingestRuntimeRequestUpdate(change *threadChange, ev provider.ProviderEvent)
 		Answers:          req.Answers,
 		CompletedAt:      req.ResolvedAt,
 		UpdatedAt:        change.now,
-	})
+	}); err != nil {
+		return err
+	}
+	if req.Status == domain.RuntimeRequestPending && isPermissionRequestKind(req.Kind) &&
+		(prev == nil || prev.Status != domain.RuntimeRequestPending) &&
+		e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventPermissionRequest) {
+		change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_perm_%s", rid)), domain.OutboxEffectRequest{
+			Type:      domain.EffectLifecycleHookRun,
+			HookEvent: domain.HookEventPermissionRequest,
+			RunID:     req.RunID,
+			RequestID: &rid,
+		})
+	}
+	return nil
 }
 
 func ingestPlanUpdated(change *threadChange, ev provider.ProviderEvent) error {
@@ -499,7 +536,7 @@ func ingestRateLimitsUpdated(change *threadChange, ev provider.ProviderEvent) er
 	return nil
 }
 
-func (e *Runtime) ingestTurnTerminal(change *threadChange, ev provider.ProviderEvent) error {
+func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, ev provider.ProviderEvent) error {
 	targetRun := e.runsService.resolveTargetRun(change.proj, ev.RunID)
 	if ev.ProviderTurn != nil {
 		if err := change.emit(domain.EventProviderTurnUpdated, *ev.ProviderTurn, ev.RunID, &ev.ProviderTurn.NodeID); err != nil {
@@ -531,6 +568,24 @@ func (e *Runtime) ingestTurnTerminal(change *threadChange, ev provider.ProviderE
 
 	termStatus := cmp.Or(ev.TerminalStatus, domain.RunStatusCompleted)
 	rid := targetRun.ID
+	if termStatus == domain.RunStatusCompleted && e.hasHooksForEvent(ctx, change.proj.Thread.ProjectID, domain.HookEventStop) {
+		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
+			return err
+		}
+		updRun := *findRun(change.proj, rid)
+		updRun.Status = domain.RunStatusWaiting
+		if err := change.emit(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
+			return err
+		}
+		change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_stop_%s", rid)), domain.OutboxEffectRequest{
+			Type:                   domain.EffectLifecycleHookRun,
+			HookEvent:              domain.HookEventStop,
+			RunID:                  &rid,
+			Reason:                 ev.Reason,
+			HookContinueCheckpoint: !e.disableCheckpoints && e.checkpoints != nil,
+		})
+		return nil
+	}
 	if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
 		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
 			return err

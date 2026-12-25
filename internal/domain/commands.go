@@ -74,6 +74,7 @@ const (
 	CmdRunOutputSubmit             CommandType = "run.output.submit"
 	CmdProjectSettleScriptComplete CommandType = "project-settle-script.complete"
 	CmdWorkspacePrepare            CommandType = "workspace.prepare"
+	CmdLifecycleHookRecord         CommandType = "lifecycle-hook.record"
 )
 
 type DispatchModeType string
