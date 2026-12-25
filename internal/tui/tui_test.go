@@ -776,6 +776,17 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 			p.Thread.AutoSettleDisabledAt = nil
 		}
 		return *p, nil
+	case domain.ThreadGoalUpdateCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		dec, err := (orchestrator.CommandPolicy{}).DecideThreadGoalUpdate(*p, c, time.Now().UTC())
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		*p = dec.Projection
+		return *p, nil
 	case domain.ThreadReadMarkCommand:
 		if f.failGetThread != nil {
 			return domain.ThreadProjection{}, f.failGetThread

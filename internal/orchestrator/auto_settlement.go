@@ -52,7 +52,7 @@ func pullRequestsTerminalAt(prs []domain.ThreadLinkedPullRequest) (time.Time, bo
 func autoSettlementBlocked(proj domain.ThreadProjection, prs []domain.ThreadLinkedPullRequest) bool {
 	thread := proj.Thread
 	if thread.SettledAt != nil || thread.ArchivedAt != nil || thread.DeletedAt != nil ||
-		thread.PinnedAt != nil || thread.AutoSettleDisabledAt != nil || busyReason(&proj) != "" {
+		thread.PinnedAt != nil || thread.AutoSettleDisabledAt != nil || thread.Goal.IsActive() || busyReason(&proj) != "" {
 		return true
 	}
 	return slices.ContainsFunc(proj.Runs, isQueued) ||

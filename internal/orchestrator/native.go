@@ -29,7 +29,13 @@ func recordNativeSubagent(change *threadChange, update domain.Subagent) error {
 	if !next.IsRunning() {
 		next.CompletedAt = cmp.Or(next.CompletedAt, &change.now)
 	}
-	return emitNativeSubagent(change, next)
+	if err := emitNativeSubagent(change, next); err != nil {
+		return err
+	}
+	if !next.IsRunning() {
+		return (CommandPolicy{}).maybeStartGoalContinuation(change)
+	}
+	return nil
 }
 
 func mergeNativeSubagent(known, update domain.Subagent) domain.Subagent {

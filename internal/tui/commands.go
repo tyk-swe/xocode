@@ -29,7 +29,7 @@ const helpKeyColumn = 24
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
-		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.RunStop, keymap.DiffOpen:
+		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.MessageCopy, keymap.TranscriptCopy, keymap.ThreadExport:
 		return m.activeThreadID != "" && m.activeProj != nil
@@ -466,6 +466,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleThreadFlag(flagSettled, m.activeThreadID)
 	case keymap.ThreadAutoSettle:
 		return m.toggleThreadFlag(flagAutoSettleDisabled, m.activeThreadID)
+	case keymap.ThreadGoal:
+		return m.handleGoalCommand(sc.Raw)
 	case keymap.ThreadArchive:
 		return m.toggleThreadFlag(flagArchived, m.activeThreadID)
 	case keymap.ThreadDelete:
@@ -655,6 +657,75 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.submitBackgroundOrNext()
 	}
 	return m, nil
+}
+
+func (m Model) handleGoalCommand(raw string) (Model, tea.Cmd) {
+	if m.activeThreadID == "" {
+		return m, m.setToast(toastError, "No active thread for /goal")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		goal := m.activeGoal()
+		if goal == nil {
+			return m, m.setToast(toastInfo, "No goal set for this thread. Use /goal <criteria> to start one")
+		}
+		return m.openText("Thread Goal", dialog.Medium, Model.goalBody), nil
+	}
+	switch strings.ToLower(trimmed) {
+	case "pause":
+		return m, m.dispatchCmd("Goal paused", domain.ThreadGoalUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadGoalUpdate),
+			Action:      domain.ThreadGoalActionPause,
+		})
+	case "resume":
+		return m, m.dispatchCmd("Goal resumed", domain.ThreadGoalUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadGoalUpdate),
+			Action:      domain.ThreadGoalActionResume,
+		})
+	case "clear":
+		return m, m.dispatchCmd("Goal cleared", domain.ThreadGoalUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadGoalUpdate),
+			Action:      domain.ThreadGoalActionClear,
+		})
+	default:
+		return m, m.dispatchCmd("Goal started", domain.ThreadGoalUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadGoalUpdate),
+			Action:      domain.ThreadGoalActionSet,
+			Criteria:    trimmed,
+		})
+	}
+}
+
+func (m Model) activeGoal() *domain.ThreadGoal {
+	if m.activeProj != nil {
+		return m.activeProj.Thread.Goal
+	}
+	if shell, ok := m.findThread(m.activeThreadID); ok {
+		return shell.Goal
+	}
+	return nil
+}
+
+func (m Model) goalBody(width int) []string {
+	goal := m.activeGoal()
+	if goal == nil {
+		return []string{ui.Fg(m.palette.Muted).Render("No goal set for this thread.")}
+	}
+	heading := ui.Fg(m.palette.Muted).Bold(true)
+	text := ui.Fg(m.palette.Text)
+	muted := ui.Fg(m.palette.Muted)
+	lines := []string{
+		goalStatusPill(m.palette, goal.Status) + "  " + muted.Render(fmt.Sprintf("%d/%d turns", goal.CompletedTurns, goal.EffectiveMaxTurns())),
+		"",
+		heading.Render("Criteria"),
+	}
+	lines = append(lines, styledLines(text, wrapPlain(goal.Criteria, width))...)
+	if strings.TrimSpace(goal.Summary) != "" {
+		lines = append(lines, "", heading.Render("Status"))
+		lines = append(lines, styledLines(muted, wrapPlain(goal.Summary, width))...)
+	}
+	lines = append(lines, "", muted.Render("/goal pause · /goal resume · /goal clear"))
+	return lines
 }
 
 func (m Model) setEffort(args []string) (Model, tea.Cmd) {

@@ -100,14 +100,17 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 
 	if isSecret {
 		change.secret = &cmd
-		return nil
+		return p.maybeStartGoalContinuation(change)
 	}
 
 	if updated.AnswerByMessage() {
 		if updated.Status == domain.RuntimeRequestCancelled {
-			return nil
+			return p.maybeStartGoalContinuation(change)
 		}
-		return p.sendQuestionAnswers(change, cmd, updated, caps)
+		if err := p.sendQuestionAnswers(change, cmd, updated, caps); err != nil {
+			return err
+		}
+		return p.maybeStartGoalContinuation(change)
 	}
 	reqID := cmd.RequestID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
@@ -117,7 +120,7 @@ func (p CommandPolicy) DecideRuntimeRequestRespond(change *threadChange, cmd dom
 		Feedback:  cmd.Feedback,
 		Answers:   cmd.Answers,
 	})
-	return nil
+	return p.maybeStartGoalContinuation(change)
 }
 
 func (p CommandPolicy) sendQuestionAnswers(change *threadChange, cmd domain.RuntimeRequestRespondCommand, request domain.RuntimeRequest, caps domain.ProviderCapabilities) error {
@@ -403,7 +406,10 @@ func (e *Runtime) RequestSecret(
 			req.Status = domain.RuntimeRequestCancelled
 		}
 		req.ResolvedAt = &now
-		return change.emit(domain.EventRuntimeRequestUpdated, *req, req.RunID, &req.NodeID)
+		if err := change.emit(domain.EventRuntimeRequestUpdated, *req, req.RunID, &req.NodeID); err != nil {
+			return err
+		}
+		return e.policy.maybeStartGoalContinuation(change)
 	})
 	return reqID, resp, resolveErr
 }

@@ -251,7 +251,10 @@ func (p CommandPolicy) concludeRun(change *threadChange, runID domain.RunID, out
 		return err
 	}
 	if outcome.status == domain.RunStatusCompleted {
-		queueFirstTitle(change)
+		return p.afterRunCompleted(change)
+	}
+	if err := p.pauseGoalOnRunOutcome(change, outcome); err != nil {
+		return err
 	}
 	if holds {
 		if err := holdQueue(change); err != nil {
@@ -262,6 +265,26 @@ func (p CommandPolicy) concludeRun(change *threadChange, runID domain.RunID, out
 		return err
 	}
 	return p.applyPendingSettle(change, outcome.status)
+}
+
+func (p CommandPolicy) pauseGoalOnRunOutcome(change *threadChange, outcome runOutcome) error {
+	switch outcome.status {
+	case domain.RunStatusInterrupted:
+		reason := cmp.Or(outcome.reason, "Run interrupted.")
+		return p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the run was interrupted: %s", reason))
+	case domain.RunStatusFailed:
+		reason := outcome.reason
+		if reason == "" && outcome.failure != nil {
+			reason = outcome.failure.Message
+		}
+		reason = cmp.Or(reason, "Run failed.")
+		return p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the run failed: %s", reason))
+	case domain.RunStatusCancelled:
+		reason := cmp.Or(outcome.reason, "Run cancelled.")
+		return p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the run was cancelled: %s", reason))
+	default:
+		return nil
+	}
 }
 
 func (p CommandPolicy) applyPendingSettle(change *threadChange, status domain.RunStatus) error {
@@ -277,7 +300,7 @@ func (p CommandPolicy) applyPendingSettle(change *threadChange, status domain.Ru
 }
 
 func settleWhenIdle(change *threadChange) error {
-	if !change.proj.Thread.PendingSettle || busyReason(change.proj) != "" || slices.ContainsFunc(change.proj.Runs, isQueued) {
+	if !change.proj.Thread.PendingSettle || change.proj.Thread.Goal.IsActive() || busyReason(change.proj) != "" || slices.ContainsFunc(change.proj.Runs, isQueued) {
 		return nil
 	}
 	for _, w := range change.proj.Thread.BackgroundWaits {
@@ -334,19 +357,16 @@ func cancelQueuedRuns(change *threadChange, cmdID domain.CommandID, covers func(
 		if !isQueued(run) || !covers(run) {
 			continue
 		}
-		decision, err := CommandPolicy{}.DecideQueuedRunCancel(*change.proj, domain.QueuedRunCancelCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: domain.CommandID(fmt.Sprintf("%s:%s", cmdID, run.ID)),
-				ThreadID:  change.proj.Thread.ID,
-				Type:      domain.CmdQueuedRunCancel,
-			},
-			RunID: run.ID,
-		}, change.now)
-		if err != nil {
+		if err := queueableThread(*change.proj); err != nil {
 			return err
 		}
-		*change.proj = decision.Projection
-		change.events = append(change.events, decision.Events...)
+		subCmdID := domain.CommandID(fmt.Sprintf("%s:%s", cmdID, run.ID))
+		sub := newThreadChange(*change.proj, subCmdID, change.now)
+		if err := cancelQueuedRun(sub, subCmdID, run.ID); err != nil {
+			return err
+		}
+		*change.proj = *sub.proj
+		change.events = append(change.events, sub.events...)
 	}
 	return nil
 }

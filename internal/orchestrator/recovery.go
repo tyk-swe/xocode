@@ -186,7 +186,12 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		}
 	}
 
-	if err := cancelQueuedRuns(change, change.cmdID, domain.Run.IsContinuation); err != nil {
+	if err := cancelQueuedRuns(change, change.cmdID, func(run domain.Run) bool {
+		return run.IsContinuation() || run.GoalContinuation
+	}); err != nil {
+		return summary, err
+	}
+	if err := e.policy.pauseGoalOnDisruption(change, recoveryReason, fmt.Sprintf("Goal paused: %s", recoveryReason)); err != nil {
 		return summary, err
 	}
 	if err := holdQueue(change); err != nil {

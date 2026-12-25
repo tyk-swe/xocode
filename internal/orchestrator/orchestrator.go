@@ -314,6 +314,9 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 	case domain.ThreadAutoSettleCommand:
 		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadAutoSettle)
 		return applyDecision(ctx, e.commandExecutor, c, e.policy.DecideThreadAutoSettle)
+	case domain.ThreadGoalUpdateCommand:
+		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadGoalUpdate)
+		return applyDecision(ctx, e.commandExecutor, c, e.policy.DecideThreadGoalUpdate)
 	case domain.ThreadReadMarkCommand:
 		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadReadMark)
 		return applyDecision(ctx, e.commandExecutor, c, e.policy.DecideThreadReadMark)

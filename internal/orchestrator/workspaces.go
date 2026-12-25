@@ -171,7 +171,10 @@ func (p CommandPolicy) DecideWorktreeHandoff(change *threadChange, ws threadWork
 		return "", err
 	}
 	if prompt == "" {
-		return "", p.promoteQueue(change)
+		if err := p.promoteQueue(change); err != nil {
+			return "", err
+		}
+		return "", p.startGoalContinuation(change, true)
 	}
 	qm := queuedMessage{
 		message: domain.ConversationMessage{

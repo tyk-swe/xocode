@@ -157,6 +157,8 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 		return decode[domain.ThreadArchiveCommand](c, data)
 	case domain.CmdThreadAutoSettleSet:
 		return decode[domain.ThreadAutoSettleSetCommand](c, data)
+	case domain.CmdThreadGoalUpdate:
+		return decode[domain.ThreadGoalUpdateCommand](c, data)
 	case domain.CmdThreadDelete:
 		return decode[domain.ThreadDeleteCommand](c, data)
 	case domain.CmdThreadInteractionModeSet:

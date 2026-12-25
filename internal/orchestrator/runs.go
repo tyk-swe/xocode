@@ -366,6 +366,7 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		OutputSchema:         input.outputSchema,
 		DelegatedTaskID:      input.taskID,
 		Notification:         input.notification,
+		GoalContinuation:     input.goalContinuation,
 		PermissionCeiling:    input.ceiling,
 		RequestedAt:          now,
 		StartedAt:            &now,
@@ -468,6 +469,10 @@ func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunIn
 	if err := dropBackgroundWaits(change); err != nil {
 		return err
 	}
+	reason := cmp.Or(strings.TrimSpace(cmd.Reason), "Interrupted by user.")
+	if err := p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the run was interrupted: %s", reason)); err != nil {
+		return err
+	}
 	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
 		return err
 	}
@@ -496,6 +501,10 @@ func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadS
 		}
 	}
 	if err := dropBackgroundWaits(change); err != nil {
+		return err
+	}
+	reason := cmp.Or(strings.TrimSpace(cmd.Reason), "Stopped by user.")
+	if err := p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the thread was stopped: %s", reason)); err != nil {
 		return err
 	}
 	if active := p.ActiveRun(change.proj); active != nil {
@@ -624,11 +633,20 @@ func (p CommandPolicy) DecideBackgroundWait(change *threadChange, sessionID doma
 }
 
 func endBackgroundWaits(change *threadChange, sessionID domain.ProviderSessionID, ids []string) error {
+	return (CommandPolicy{}).clearBackgroundWaits(change, sessionID, ids, true)
+}
+
+func (p CommandPolicy) clearBackgroundWaits(change *threadChange, sessionID domain.ProviderSessionID, ids []string, resumeGoal bool) error {
 	current := slices.DeleteFunc(slices.Clone(change.proj.Thread.BackgroundWaits), func(t domain.BackgroundWaitTask) bool {
 		return t.SessionID == sessionID && (ids == nil || slices.Contains(ids, t.TaskID))
 	})
 	if err := storeBackgroundWaits(change, current); err != nil {
 		return err
+	}
+	if resumeGoal {
+		if err := p.maybeStartGoalContinuation(change); err != nil {
+			return err
+		}
 	}
 	return settleWhenIdle(change)
 }

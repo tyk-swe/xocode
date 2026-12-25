@@ -109,6 +109,7 @@ type ThreadShell struct {
 	AutoSettleDisabled        bool                          `json:"autoSettleDisabled,omitempty"`
 	AutoSettleDisabledAt      *time.Time                    `json:"autoSettleDisabledAt,omitempty"`
 	SnoozedUntil              *time.Time                    `json:"snoozedUntil,omitempty"`
+	Goal                      *ThreadGoal                   `json:"goal,omitempty"`
 	ExplicitUnread            bool                          `json:"explicitUnread,omitempty"`
 	LastReadAt                *time.Time                    `json:"lastReadAt,omitempty"`
 	ItemCount                 int                           `json:"itemCount"`
@@ -455,6 +456,12 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		}
 	}
 
+	var goalCopy *ThreadGoal
+	if p.Thread.Goal != nil {
+		g := *p.Thread.Goal
+		goalCopy = &g
+	}
+
 	shell := ThreadShell{
 		ID:                        p.Thread.ID,
 		ProjectID:                 p.Thread.ProjectID,
@@ -483,6 +490,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		AutoSettleDisabled:        p.Thread.AutoSettleDisabledAt != nil,
 		AutoSettleDisabledAt:      p.Thread.AutoSettleDisabledAt,
 		SnoozedUntil:              p.Thread.SnoozedUntil,
+		Goal:                      goalCopy,
 		LastReadAt:                p.Thread.LastReadAt,
 		ExplicitUnread:            p.Thread.ExplicitUnread,
 		ItemCount:                 len(p.TurnItems),

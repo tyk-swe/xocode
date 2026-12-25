@@ -86,6 +86,10 @@ type ThreadToolOverridesUpdatedPayload struct {
 	ToolOverrides *domain.ThreadToolOverrides `json:"toolOverrides,omitempty"`
 }
 
+type ThreadGoalUpdatedPayload struct {
+	Goal *domain.ThreadGoal `json:"goal,omitempty"`
+}
+
 type ThreadBackgroundWaitsUpdatedPayload struct {
 	BackgroundWaits []domain.BackgroundWaitTask `json:"backgroundWaits,omitempty"`
 }
@@ -349,6 +353,12 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	case domain.EventThreadToolOverridesUpdated:
 		err = applyPayload(ev, func(p ThreadToolOverridesUpdatedPayload) {
 			proj.Thread.ToolOverrides = p.ToolOverrides
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventThreadGoalUpdated:
+		err = applyPayload(ev, func(p ThreadGoalUpdatedPayload) {
+			proj.Thread.Goal = clonePtr(p.Goal)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
@@ -721,6 +731,7 @@ func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.WorkflowOrigin = clonePtr(t.WorkflowOrigin)
 	t.RollbackRequestID = clonePtr(t.RollbackRequestID)
 	t.RollbackFailure = clonePtr(t.RollbackFailure)
+	t.Goal = clonePtr(t.Goal)
 	t.PinnedAt = clonePtr(t.PinnedAt)
 	t.SettledAt = clonePtr(t.SettledAt)
 	t.LastReadAt = clonePtr(t.LastReadAt)

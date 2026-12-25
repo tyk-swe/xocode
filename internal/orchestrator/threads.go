@@ -264,11 +264,17 @@ func (p CommandPolicy) DecideThreadMetadataUpdate(change *threadChange, cmd doma
 			return nil
 		}
 	}
-	return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
+	if err := change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
 		Title:        title,
 		Branch:       cmd.Branch,
 		WorktreePath: cmd.WorktreePath,
-	}, nil, nil)
+	}, nil, nil); err != nil {
+		return err
+	}
+	if cmd.WorktreePath != nil {
+		return p.maybeStartGoalContinuation(change)
+	}
+	return nil
 }
 
 func (e *Threads) archiveThread(ctx context.Context, cmd domain.ThreadArchiveCommand) (domain.CommandReceipt, error) {
@@ -281,6 +287,9 @@ func (e *Threads) archiveThread(ctx context.Context, cmd domain.ThreadArchiveCom
 func (p CommandPolicy) DecideThreadArchive(change *threadChange, cmd domain.ThreadArchiveCommand) error {
 	if busy := busyReason(change.proj); busy != "" {
 		return policyErr(ErrActiveRunInProgress, change.cmdID, cmd.ThreadID, "", "", "cannot archive the thread while "+busy)
+	}
+	if err := p.pauseGoalOnDisruption(change, "Thread archived.", "Goal paused because the thread was archived."); err != nil {
+		return err
 	}
 	if err := cancelQueuedRuns(change, change.cmdID, everyRun); err != nil {
 		return err

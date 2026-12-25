@@ -180,6 +180,9 @@ func (m Model) threadHeader(width int) string {
 	if archived {
 		left += " " + ui.Fg(m.palette.Warning).Render("[archived]")
 	}
+	if badge := goalPill(m.palette, m.activeGoal()); badge != "" {
+		left += " " + badge
+	}
 	var rightParts []string
 	if branch != "" {
 		tag := "⎇ " + oneLine(branch)

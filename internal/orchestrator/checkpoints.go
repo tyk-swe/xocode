@@ -401,11 +401,7 @@ func (p CommandPolicy) DecideCheckpointCaptureComplete(change *threadChange, cmd
 			if err := change.emit(domain.EventRunUpdated, *run, &run.ID, nil); err != nil {
 				return err
 			}
-			queueFirstTitle(change)
-			if err := p.promoteQueue(change); err != nil {
-				return err
-			}
-			return p.applyPendingSettle(change, domain.RunStatusCompleted)
+			return p.afterRunCompleted(change)
 		}
 	}
 	return nil
@@ -476,7 +472,10 @@ func (p CommandPolicy) DecideCheckpointRollbackComplete(change *threadChange, cm
 			return err
 		}
 	}
-	return p.promoteQueue(change)
+	if err := p.promoteQueue(change); err != nil {
+		return err
+	}
+	return p.maybeStartGoalContinuation(change)
 }
 
 func (e *Checkpoints) handleCheckpointRollbackFail(ctx context.Context, cmd domain.CheckpointRollbackFailCommand) (domain.CommandReceipt, error) {

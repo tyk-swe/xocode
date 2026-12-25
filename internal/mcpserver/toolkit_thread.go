@@ -26,6 +26,8 @@ func (b *toolkitBuilder) registerThreadTools() {
 		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
 	addThreadTool(b, "xo_submit_output", b.handleSubmitOutput, true, readOnlyAnnotations(),
 		"Return JSON text matching this turn's outputSchema. Correct a rejected value and retry. Once accepted, the result cannot be replaced.")
+	addThreadTool(b, "xo_goal", b.handleGoal, true, writeAnnotations(true),
+		"Read this thread's active goal (action: read), mark it complete with a verification summary (action: complete), or mark it blocked when user input is needed (action: blocked).")
 }
 
 type threadOrganizeInput struct {
@@ -489,6 +491,82 @@ func (b *toolkitBuilder) handleSubmitOutput(ctx context.Context, input submitOut
 	}
 	runID, err := b.backend.Engine.Runs.SubmitValidatedRunOutput(ctx, b.scope.ThreadID, input.JSON)
 	return submitOutputResult{RunID: runID}, err
+}
+
+type goalInput struct {
+	Action  string `json:"action,omitempty"`
+	Summary string `json:"summary,omitempty"`
+}
+
+type goalOutput struct {
+	HasGoal        bool                    `json:"hasGoal"`
+	Criteria       string                  `json:"criteria,omitempty"`
+	Status         domain.ThreadGoalStatus `json:"status,omitempty"`
+	CompletedTurns int                     `json:"completedTurns,omitempty"`
+	MaxTurns       int                     `json:"maxTurns,omitempty"`
+	Summary        string                  `json:"summary,omitempty"`
+	UpdatedAt      *time.Time              `json:"updatedAt,omitempty"`
+	Sequence       int64                   `json:"sequence,omitempty"`
+}
+
+func goalOutputFrom(goal *domain.ThreadGoal, seq int64) goalOutput {
+	if goal == nil {
+		return goalOutput{HasGoal: false, Sequence: seq}
+	}
+	updatedAt := goal.UpdatedAt
+	return goalOutput{
+		HasGoal:        true,
+		Criteria:       goal.Criteria,
+		Status:         goal.Status,
+		CompletedTurns: goal.CompletedTurns,
+		MaxTurns:       goal.EffectiveMaxTurns(),
+		Summary:        goal.Summary,
+		UpdatedAt:      &updatedAt,
+		Sequence:       seq,
+	}
+}
+
+func (b *toolkitBuilder) handleGoal(ctx context.Context, input goalInput) (goalOutput, error) {
+	if err := requireThreadScope(b.scope, "xo_goal"); err != nil {
+		return goalOutput{}, err
+	}
+	tid := b.scope.ThreadID
+	action := strings.ToLower(strings.TrimSpace(input.Action))
+	if action == "" {
+		action = "read"
+	}
+	switch action {
+	case "read":
+		proj, err := b.projection(ctx, tid)
+		if err != nil {
+			return goalOutput{}, err
+		}
+		return goalOutputFrom(proj.Thread.Goal, 0), nil
+	case "complete", "blocked":
+		summary := strings.TrimSpace(input.Summary)
+		if summary == "" {
+			return goalOutput{}, failf(ErrCodeInvalidRequest, "xo_goal %s requires a non-empty summary", action)
+		}
+		cmdAction := domain.ThreadGoalActionComplete
+		if action == "blocked" {
+			cmdAction = domain.ThreadGoalActionBlock
+		}
+		rec, err := b.backend.Engine.Dispatch(ctx, domain.ThreadGoalUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadGoalUpdate),
+			Action:      cmdAction,
+			Summary:     summary,
+		})
+		if err != nil {
+			return goalOutput{}, mapOrchestratorError(err)
+		}
+		proj, err := b.projection(ctx, tid)
+		if err != nil {
+			return goalOutput{}, err
+		}
+		return goalOutputFrom(proj.Thread.Goal, rec.ResultSequence), nil
+	default:
+		return goalOutput{}, failf(ErrCodeInvalidRequest, "unknown xo_goal action %q (use read, complete, or blocked)", input.Action)
+	}
 }
 
 func (b *toolkitBuilder) assertMayRunSettleScripts(ctx context.Context, tid domain.ThreadID) error {

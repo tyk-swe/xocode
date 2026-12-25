@@ -635,6 +635,9 @@ func (p CommandPolicy) DecideDelegatedTaskComplete(change *threadChange, cmd dom
 		}
 	}
 	if sub.DeliveryState == domain.SubagentDeliveryDisposed {
+		if err := p.maybeStartGoalContinuation(change); err != nil {
+			return err
+		}
 		return settleWhenIdle(change)
 	}
 	return p.wakeParent(change, change.cmdID, *sub, child, recoveredAt)
@@ -804,6 +807,9 @@ func recordTaskDelivery(change *threadChange, cmdID domain.CommandID, sub *domai
 			return updateQueuedWake(change, run, slices.Delete(slices.Clone(ids), i, i+1))
 		}
 		if err := cancelQueuedRuns(change, cmdID, func(r domain.Run) bool { return r.ID == run.ID }); err != nil {
+			return err
+		}
+		if err := (CommandPolicy{}).maybeStartGoalContinuation(change); err != nil {
 			return err
 		}
 		return settleWhenIdle(change)

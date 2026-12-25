@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"image/color"
 
 	"charm.land/lipgloss/v2"
@@ -11,6 +12,40 @@ import (
 
 func pill(label string, foreground, background color.Color) string {
 	return lipgloss.NewStyle().Padding(0, 1).Bold(true).Foreground(foreground).Background(background).Render(label)
+}
+
+func goalPill(palette ui.Palette, goal *domain.ThreadGoal) string {
+	if goal == nil {
+		return ""
+	}
+	maxTurns := goal.EffectiveMaxTurns()
+	switch goal.Status {
+	case domain.ThreadGoalActive:
+		return pill(fmt.Sprintf("goal %d/%d", goal.CompletedTurns, maxTurns), palette.Build, palette.Selected)
+	case domain.ThreadGoalPaused:
+		return pill(fmt.Sprintf("goal paused %d/%d", goal.CompletedTurns, maxTurns), palette.Warning, palette.Element)
+	case domain.ThreadGoalCompleted:
+		return pill(fmt.Sprintf("goal done %d/%d", goal.CompletedTurns, maxTurns), palette.Success, palette.Element)
+	case domain.ThreadGoalStopped:
+		return pill(fmt.Sprintf("goal stopped %d/%d", goal.CompletedTurns, maxTurns), palette.Error, palette.Diff.RemovedBg)
+	default:
+		return pill(fmt.Sprintf("goal %s %d/%d", goal.Status, goal.CompletedTurns, maxTurns), palette.Muted, palette.Panel)
+	}
+}
+
+func goalStatusPill(palette ui.Palette, status domain.ThreadGoalStatus) string {
+	switch status {
+	case domain.ThreadGoalActive:
+		return pill("active", palette.Build, palette.Selected)
+	case domain.ThreadGoalPaused:
+		return pill("paused", palette.Warning, palette.Element)
+	case domain.ThreadGoalCompleted:
+		return pill("done", palette.Success, palette.Element)
+	case domain.ThreadGoalStopped:
+		return pill("stopped", palette.Error, palette.Diff.RemovedBg)
+	default:
+		return pill(string(status), palette.Muted, palette.Panel)
+	}
 }
 
 func workflowPill(palette ui.Palette, status domain.WorkflowRunStatus) string {
