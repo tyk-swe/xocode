@@ -2211,9 +2211,15 @@ func TestAgentWorkflowRunsWithTheModesCheckedAtStart(t *testing.T) {
 	cfg.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
 	owner := openMockApp(t, ctx, cfg.HomeDir, adapter, app.WithConfig(cfg))
 	project := addTempProject(t, ctx, owner)
-	id := createMockThread(t, ctx, owner, project.ID, "Coordinator").Thread.ID
+	created, err := owner.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Coordinator",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	check.NoError(t, err, "create coordinator")
+	id := created.Thread.ID
 	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true}, mock.TurnScript{TextDeltas: []string{"done"}})
-	_, err := owner.SendPrompt(ctx, app.MessageInput{ThreadID: id, Text: "coordinate"})
+	_, err = owner.SendPrompt(ctx, app.MessageInput{ThreadID: id, Text: "coordinate"})
 	check.NoError(t, err, "start coordinator")
 	_, err = owner.Engine().Threads.WaitForCondition(ctx, id, func(p domain.ThreadProjection) bool {
 		return slices.ContainsFunc(p.ProviderTurns, func(turn domain.ProviderTurn) bool { return turn.Status == domain.ProviderTurnRunning })

@@ -77,6 +77,7 @@ type fakeBackend struct {
 	mcpOAuthStarts      []domain.MCPOAuthStartInput
 	mcpOAuthCompletes   []domain.MCPOAuthCompleteInput
 	mcpOAuthLogouts     []domain.MCPOAuthLogoutInput
+	toolApprovals       []domain.ProjectToolApproval
 
 	sentMessages        []SendMessageInput
 	interruptedRuns     []domain.RunID
@@ -1287,6 +1288,51 @@ func (f *fakeBackend) GetMCPOAuthStatus(_ context.Context, in domain.MCPOAuthSta
 	return domain.MCPOAuthStatus{}, nil
 }
 
+func (f *fakeBackend) ListProjectToolApprovals(_ context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.ProjectToolApproval, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []domain.ProjectToolApproval
+	for _, a := range f.toolApprovals {
+		if projectID != "" && a.ProjectID != projectID {
+			continue
+		}
+		if providerID != "" && a.ProviderInstanceID != providerID {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) RevokeProjectToolApproval(_ context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, a := range f.toolApprovals {
+		if a.ProjectID == projectID && a.ProviderInstanceID == providerID && a.ToolName == toolName {
+			f.toolApprovals = slices.Delete(f.toolApprovals, i, i+1)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeBackend) ResetProjectToolApprovals(_ context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	kept := f.toolApprovals[:0]
+	var removed int64
+	for _, a := range f.toolApprovals {
+		matchProject := projectID == "" || a.ProjectID == projectID
+		matchProvider := providerID == "" || a.ProviderInstanceID == providerID
+		if matchProject && matchProvider {
+			removed++
+			continue
+		}
+		kept = append(kept, a)
+	}
+	f.toolApprovals = kept
+	return removed, nil
+}
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	f.mu.Lock()
 	defer f.mu.Unlock()

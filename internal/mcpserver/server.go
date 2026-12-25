@@ -271,11 +271,12 @@ func (up pendingUpload) remove() {
 }
 
 type Server struct {
-	scratch  singleflight.Group
-	cfg      Config
-	exposure *exposureTracker
-	uploads  *uploadStore
-	hooks    *hookStore
+	scratch   singleflight.Group
+	cfg       Config
+	exposure  *exposureTracker
+	uploads   *uploadStore
+	hooks     *hookStore
+	approvals *sessionApprovalCache
 
 	mu          sync.Mutex
 	url         string
@@ -295,11 +296,12 @@ func New(cfg Config) *Server {
 		uploads.completedTTL = cfg.CompletedUploadTTL
 	}
 	return &Server{
-		cfg:      cfg,
-		exposure: newExposureTracker(),
-		uploads:  uploads,
-		hooks:    newHookStore(cfg.HookClock),
-		callers:  map[[sha256.Size]byte]InvocationScope{},
+		cfg:       cfg,
+		exposure:  newExposureTracker(),
+		uploads:   uploads,
+		hooks:     newHookStore(cfg.HookClock),
+		approvals: newSessionApprovalCache(),
+		callers:   map[[sha256.Size]byte]InvocationScope{},
 	}
 }
 
@@ -333,7 +335,7 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, contracts, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, s.approvals, contracts, readRPCTarget(r))
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	sameOrigin := http.NewCrossOriginProtection()
@@ -652,6 +654,15 @@ func (s *Server) Revoke(session domain.ProviderSessionID) {
 	maps.DeleteFunc(s.callers, func(_ [sha256.Size]byte, c InvocationScope) bool { return c.SessionID == session })
 	s.mu.Unlock()
 	s.uploads.revokeSession(session)
+	s.approvals.revokeSession(session)
+}
+
+func (s *Server) InvalidateToolApproval(projectID domain.ProjectID, providerInstanceID domain.ProviderInstanceID, toolName string) {
+	s.approvals.revokeProjectTool(projectID, providerInstanceID, toolName)
+}
+
+func (s *Server) ResetToolApprovals(projectID domain.ProjectID, providerInstanceID domain.ProviderInstanceID) {
+	s.approvals.resetProjectTools(projectID, providerInstanceID)
 }
 
 func (s *Server) authenticated(next http.Handler) http.Handler {
@@ -716,6 +727,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 	s.uploads.clear()
 	s.hooks.clear()
+	s.approvals.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}
@@ -754,6 +766,7 @@ func (s *Server) Close() error {
 	}
 	s.uploads.clear()
 	s.hooks.clear()
+	s.approvals.clear()
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}

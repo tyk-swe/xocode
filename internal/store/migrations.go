@@ -461,6 +461,22 @@ CREATE INDEX IF NOT EXISTS idx_events_milestone_seq
 	);
 `,
 	},
+	{
+		version: 18,
+		name:    "project_tool_approvals",
+		sql: `
+CREATE TABLE IF NOT EXISTS project_tool_approvals (
+	project_id TEXT NOT NULL,
+	provider_instance_id TEXT NOT NULL,
+	tool_name TEXT NOT NULL,
+	thread_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	PRIMARY KEY (project_id, provider_instance_id, tool_name)
+);
+CREATE INDEX IF NOT EXISTS idx_project_tool_approvals_project
+	ON project_tool_approvals (project_id, created_at DESC);
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {

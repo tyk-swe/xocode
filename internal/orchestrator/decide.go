@@ -47,6 +47,7 @@ type threadChange struct {
 	cancelStart    *domain.RunID
 	secret         *domain.RuntimeRequestRespondCommand
 	persistRule    *domain.PermissionRule
+	approval       *domain.RuntimeRequestRespondCommand
 	now            time.Time
 	proj           *domain.ThreadProjection
 	events         []domain.DomainEvent

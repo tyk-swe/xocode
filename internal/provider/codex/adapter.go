@@ -19,17 +19,18 @@ import (
 )
 
 type Config struct {
-	InstanceID       domain.ProviderInstanceID
-	DisplayName      string
-	Binary           string
-	Args             []string
-	ExtraArgs        []string
-	Env              []string
-	RevealSecret     provider.SecretRevealer
-	DefaultModel     string
-	Models           []string
-	FlushInterval    time.Duration
-	InterruptTimeout time.Duration
+	InstanceID        domain.ProviderInstanceID
+	DisplayName       string
+	Binary            string
+	Args              []string
+	ExtraArgs         []string
+	Env               []string
+	RevealSecret      provider.SecretRevealer
+	DefaultModel      string
+	Models            []string
+	RequirementsPaths []string
+	FlushInterval     time.Duration
+	InterruptTimeout  time.Duration
 }
 
 type Adapter struct {
@@ -141,13 +142,8 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 			NativeRequestIDs: domain.NativeRefStrong,
 		},
 		RuntimePolicy: domain.RuntimePolicyCapabilities{
-			Enforcement: domain.RuntimePolicyNative,
-			SupportedRuntimeModes: []domain.RuntimeMode{
-				domain.RuntimeModeApprovalRequired,
-				domain.RuntimeModeAutoAcceptEdits,
-				domain.RuntimeModeAuto,
-				domain.RuntimeModeFullAccess,
-			},
+			Enforcement:           domain.RuntimePolicyNative,
+			SupportedRuntimeModes: a.supportedRuntimeModes(),
 			SupportedInteractionModes: []domain.InteractionMode{
 				domain.InteractionModeDefault,
 				domain.InteractionModePlan,

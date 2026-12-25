@@ -67,6 +67,7 @@ const (
 	EffortCycle           ID = "effort.cycle"
 	SpeedSet              ID = "speed.set"
 	PermissionsOpen       ID = "permissions.open"
+	ToolApprovalsOpen     ID = "approvals.open"
 	ModeSet               ID = "mode.set"
 	ModeToggle            ID = "mode.toggle"
 	DraftWorktree         ID = "draft.worktree"
@@ -228,6 +229,7 @@ var commands = []Command{
 	{ID: EffortOpen, Category: CategoryModel, Title: "Change reasoning effort", Slash: "effort", Args: "[level]"},
 	{ID: SpeedSet, Category: CategoryModel, Title: "Change speed", Slash: "speed", Aliases: []string{"fast"}, Args: "[on|off]"},
 	{ID: PermissionsOpen, Category: CategoryModel, Title: "Change permissions", Leader: "p", Hint: "permissions", Slash: "permissions"},
+	{ID: ToolApprovalsOpen, Category: CategoryView, Title: "Manage persisted tool approvals", Slash: "approvals", Aliases: []string{"tool-approvals"}},
 	{ID: ModeSet, Category: CategoryModel, Title: "Switch mode", Leader: "a", Hint: "mode", Slash: "mode", Args: "[mode]"},
 	{ID: ModeToggle, Scope: Composer, Category: CategoryModel, Title: "Toggle plan mode", Keys: []string{"shift+tab"}, Slash: "plan"},
 	{ID: DraftWorktree, Category: CategoryModel, Title: "Toggle local or new worktree"},
