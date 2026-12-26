@@ -32,8 +32,9 @@ type renderer struct {
 }
 
 type drawing struct {
-	lines      []string
-	expandable bool
+	lines         []string
+	expandable    bool
+	truncatedRows []int
 }
 
 func (r renderer) draw(block Block, width int, open, focused bool) drawing {
@@ -223,24 +224,29 @@ func (r renderer) expandableRow(state State, icon, label string, width int, expa
 }
 
 func (r renderer) expandable(lines []string, body string, width int, open bool) drawing {
+	var truncatedRows []int
 	if open && body != "" {
-		lines = append(lines, r.details(body, width)...)
+		detailLines, truncated := r.details(body, width)
+		if truncated {
+			truncatedRows = []int{len(lines)}
+		}
+		lines = append(lines, detailLines...)
 	}
-	return drawing{lines: lines, expandable: body != ""}
+	return drawing{lines: lines, expandable: body != "", truncatedRows: truncatedRows}
 }
 
-func (r renderer) details(text string, width int) []string {
+func (r renderer) details(text string, width int) ([]string, bool) {
 	lines := wrap(text, width-len(nested))
 	hidden := max(len(lines)-maxOpenRows, 0)
 	muted := r.fg(r.palette.Muted)
 	out := make([]string, 0, len(lines)-hidden+1)
 	if hidden > 0 {
-		out = append(out, nested+muted.Render(fmt.Sprintf("(%d earlier lines)", hidden)))
+		out = append(out, nested+muted.Render(fmt.Sprintf("(%d earlier lines · click or alt+i to view)", hidden)))
 	}
 	for _, line := range lines[hidden:] {
 		out = append(out, nested+muted.Render(line))
 	}
-	return out
+	return out, hidden > 0
 }
 
 func (r renderer) thought(thought Thought, width int, open, focused bool) drawing {
@@ -297,15 +303,20 @@ func (r renderer) explored(group Explored, width int, open, focused bool) drawin
 		verb = "Exploring: "
 	}
 	lines := []string{r.expandableRow(state, "→", verb+strings.Join(counts, ", "), width, true, open, focused)}
+	var truncatedRows []int
 	if open {
 		for _, call := range group.Calls {
 			lines = append(lines, "  "+r.row(call.State, call.Icon, call.Label, width-2))
 			if output := ui.SanitizeText(call.Output); output != "" {
-				lines = append(lines, prefixed(r.details(output, width-2), "  ")...)
+				detailLines, truncated := r.details(output, width-2)
+				if truncated {
+					truncatedRows = append(truncatedRows, len(lines))
+				}
+				lines = append(lines, prefixed(detailLines, "  ")...)
 			}
 		}
 	}
-	return drawing{lines: lines, expandable: true}
+	return drawing{lines: lines, expandable: true, truncatedRows: truncatedRows}
 }
 
 func (r renderer) edit(edit Edit, width int, open, focused bool) drawing {
@@ -346,8 +357,14 @@ func (r renderer) edit(edit Edit, width int, open, focused bool) drawing {
 	if !open {
 		limit = editPreviewRows
 	}
+	var truncatedRows []int
 	if len(body) > limit {
-		body = append(body[:limit], r.filled(fmt.Sprintf("(%d more lines)", len(body)-limit), muted))
+		label := fmt.Sprintf("(%d more lines)", len(body)-limit)
+		if open {
+			label = fmt.Sprintf("(%d more lines · click or alt+i to view)", len(body)-limit)
+			truncatedRows = []int{1 + len(content) + 1 + limit}
+		}
+		body = append(body[:limit], r.filled(label, muted))
 	}
 	if len(body) > 0 {
 		content = append(append(content, ""), body...)
@@ -360,7 +377,7 @@ func (r renderer) edit(edit Edit, width int, open, focused bool) drawing {
 	if expandable && focused {
 		bar = r.palette.Build
 	}
-	return drawing{lines: r.panel(bar, content, width), expandable: expandable}
+	return drawing{lines: r.panel(bar, content, width), expandable: expandable, truncatedRows: truncatedRows}
 }
 
 func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
@@ -376,6 +393,7 @@ func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
 	content := r.appendFilled(nil, command, text)
 	overflowed := false
 	body := ui.SanitizeText(shell.Output)
+	var truncatedRows []int
 	if body != "" {
 		output := wrap(body, width-panelChrome)
 		overflowed = len(output) > shellPreviewRows
@@ -386,7 +404,12 @@ func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
 		hidden := max(len(output)-limit, 0)
 		content = append(content, "")
 		if hidden > 0 {
-			content = append(content, r.filled(fmt.Sprintf("(%d earlier lines)", hidden), muted))
+			label := fmt.Sprintf("(%d earlier lines)", hidden)
+			if open {
+				label = fmt.Sprintf("(%d earlier lines · click or alt+i to view)", hidden)
+				truncatedRows = []int{1 + len(content)}
+			}
+			content = append(content, r.filled(label, muted))
 		}
 		content = r.appendFilled(content, output[hidden:], muted)
 	}
@@ -401,7 +424,7 @@ func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
 	if expandable && focused {
 		bar = r.palette.Build
 	}
-	return drawing{lines: r.panel(bar, content, width), expandable: expandable}
+	return drawing{lines: r.panel(bar, content, width), expandable: expandable, truncatedRows: truncatedRows}
 }
 
 func (r renderer) todos(todos Todos, width int) []string {

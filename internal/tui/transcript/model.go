@@ -1,7 +1,10 @@
 package transcript
 
 import (
+	"cmp"
+	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strings"
 
@@ -26,8 +29,11 @@ type OpenMessage struct {
 	Text string
 }
 
+type OpenBlock struct{ Entry Entry }
+
 func (OpenDiff) action()    {}
 func (OpenMessage) action() {}
+func (OpenBlock) action()   {}
 
 type span struct {
 	start, end int
@@ -221,8 +227,38 @@ func (m Model) visibleExpandableKeys() []string {
 	return keys
 }
 
-func (m Model) FocusExpandable(delta int) Model {
+func (m Model) expandableKeys() []string {
+	var keys []string
+	for _, s := range m.spans {
+		if s.expandable {
+			keys = append(keys, s.entry.Key)
+		}
+	}
+	return keys
+}
+
+func (m Model) FocusedEntry() (Entry, bool) {
+	if m.focused != "" {
+		if idx, ok := m.cache[m.focused]; ok && idx < len(m.spans) {
+			return m.spans[idx].entry, true
+		}
+	}
 	keys := m.visibleExpandableKeys()
+	if len(keys) == 0 {
+		keys = m.expandableKeys()
+	}
+	if len(keys) == 0 {
+		return Entry{}, false
+	}
+	target := keys[len(keys)-1]
+	if idx, ok := m.cache[target]; ok && idx < len(m.spans) {
+		return m.spans[idx].entry, true
+	}
+	return Entry{}, false
+}
+
+func (m Model) FocusExpandable(delta int) Model {
+	keys := m.expandableKeys()
 	if len(keys) == 0 {
 		if m.focused == "" {
 			return m
@@ -230,13 +266,7 @@ func (m Model) FocusExpandable(delta int) Model {
 		m.focused = ""
 		return m.layout(m.atBottom())
 	}
-	idx := -1
-	for i, key := range keys {
-		if key == m.focused {
-			idx = i
-			break
-		}
-	}
+	idx := slices.Index(keys, m.focused)
 	switch {
 	case idx >= 0:
 		next := (idx + delta) % len(keys)
@@ -249,21 +279,24 @@ func (m Model) FocusExpandable(delta int) Model {
 	default:
 		m.focused = keys[0]
 	}
-	return m.layout(m.atBottom())
+	m = m.layout(false)
+	return m.scrollSpanIntoView(m.focused, false)
 }
 
 func (m Model) ToggleFocused() Model {
+	if m.focused != "" {
+		if idx, ok := m.cache[m.focused]; ok && idx < len(m.spans) && m.spans[idx].expandable {
+			return m.toggleKey(m.focused)
+		}
+	}
 	keys := m.visibleExpandableKeys()
+	if len(keys) == 0 {
+		keys = m.expandableKeys()
+	}
 	if len(keys) == 0 {
 		return m
 	}
 	target := keys[len(keys)-1]
-	for _, key := range keys {
-		if key == m.focused {
-			target = key
-			break
-		}
-	}
 	m.focused = target
 	return m.toggleKey(target)
 }
@@ -273,9 +306,155 @@ func (m Model) toggleKey(key string) Model {
 	if toggled == nil {
 		toggled = make(map[string]bool, 1)
 	}
-	toggled[key] = !m.open(key)
+	opening := !m.open(key)
+	toggled[key] = opening
 	m.toggled = toggled
-	return m.layout(false)
+	m = m.layout(false)
+	if opening {
+		return m.scrollSpanIntoView(key, true)
+	}
+	return m
+}
+
+func (m Model) scrollSpanIntoView(key string, revealBody bool) Model {
+	idx, ok := m.cache[key]
+	if !ok || idx >= len(m.spans) {
+		return m
+	}
+	h := m.viewport.Height()
+	if h <= 0 {
+		return m
+	}
+	s := m.spans[idx]
+	if s.start < m.offset {
+		return m.scrollTo(s.start)
+	}
+	if !revealBody {
+		if s.start >= m.offset+m.contentHeight() {
+			return m.scrollTo(s.start - max(h-2, 0))
+		}
+		return m
+	}
+	if s.end <= m.offset+m.contentHeight() {
+		return m
+	}
+	visibleRows := h
+	if s.end < m.rows {
+		visibleRows = max(h-1, 1)
+	}
+	target := min(s.start, s.end-visibleRows)
+	if target > m.offset {
+		return m.scrollTo(target)
+	}
+	return m
+}
+
+func BlockText(block Block) (title, label, text string, ok bool) {
+	switch block := block.(type) {
+	case Reply:
+		return "Reply", "Reply", ui.SanitizeText(block.Text), true
+	case Tool:
+		return cmp.Or(ui.Sanitize(block.Call.Label), "Tool output"), "Tool", ui.SanitizeText(block.Call.Output), true
+	case Shell:
+		var parts []string
+		if cmd := strings.TrimSpace(ui.SanitizeText(block.Command)); cmd != "" {
+			parts = append(parts, "$ "+cmd)
+		}
+		if out := ui.SanitizeText(block.Output); out != "" {
+			parts = append(parts, out)
+		}
+		if block.ExitCode != 0 {
+			parts = append(parts, fmt.Sprintf("exit %d", block.ExitCode))
+		}
+		title := "Shell output"
+		if cmd := strings.TrimSpace(ui.Sanitize(block.Command)); cmd != "" {
+			title = "$ " + cmd
+		}
+		return title, "Shell", strings.Join(parts, "\n"), true
+	case Edit:
+		subject := "files"
+		switch {
+		case len(block.Paths) == 1:
+			subject = block.Paths[0]
+		case len(block.Paths) > 1:
+			subject = fmt.Sprintf("%d files", len(block.Paths))
+		}
+		title := strings.TrimSpace(ui.Sanitize(cmp.Or(block.Verb, "Edit") + " " + subject))
+		return title, "Edit", editBlockText(block), true
+	case Thought:
+		return cmp.Or(ui.Sanitize(block.Title), "Thought"), "Thought", ui.SanitizeText(block.Text), true
+	case Subagent:
+		title := ui.Sanitize(block.Title)
+		if block.Status != "" {
+			title = cmp.Or(title, "Subagent") + " · " + ui.Sanitize(block.Status)
+		}
+		return cmp.Or(title, "Subagent"), "Subagent", ui.SanitizeText(block.Body), true
+	case Plan:
+		return cmp.Or(ui.Sanitize(block.Title), "Plan"), "Plan", ui.SanitizeText(block.Markdown), true
+	case Notice:
+		return cmp.Or(ui.Sanitize(block.Text), "Notice"), "Notice", cmp.Or(ui.SanitizeText(block.Body), ui.SanitizeText(block.Text)), true
+	case Explored:
+		return "Explored", "Explored", exploredBlockText(block), true
+	case Failure:
+		return "Error", "Error", ui.SanitizeText(block.Message), true
+	default:
+		return "", "", "", false
+	}
+}
+
+func editBlockText(edit Edit) string {
+	var parts []string
+	if patch := strings.TrimRight(ui.SanitizeText(edit.Patch), "\n"); patch != "" {
+		parts = append(parts, patch)
+	} else if len(edit.Edits) > 0 {
+		for _, e := range edit.Edits {
+			var b strings.Builder
+			if len(edit.Edits) > 1 && e.Path != "" {
+				b.WriteString(ui.Sanitize(e.Path))
+				b.WriteByte('\n')
+			}
+			if oldText := strings.TrimRight(ui.SanitizeText(e.Old), "\n"); oldText != "" {
+				for _, line := range strings.Split(oldText, "\n") {
+					b.WriteString("- ")
+					b.WriteString(line)
+					b.WriteByte('\n')
+				}
+			}
+			if newText := strings.TrimRight(ui.SanitizeText(e.New), "\n"); newText != "" {
+				for _, line := range strings.Split(newText, "\n") {
+					b.WriteString("+ ")
+					b.WriteString(line)
+					b.WriteByte('\n')
+				}
+			}
+			if s := strings.TrimRight(b.String(), "\n"); s != "" {
+				parts = append(parts, s)
+			}
+		}
+	} else if len(edit.Paths) > 0 {
+		parts = append(parts, ui.SanitizeText(strings.Join(edit.Paths, "\n")))
+	}
+	if problem := ui.SanitizeText(edit.Problem); problem != "" {
+		parts = append(parts, "Error: "+problem)
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func exploredBlockText(group Explored) string {
+	var parts []string
+	for _, call := range group.Calls {
+		label := ui.Sanitize(call.Label)
+		out := ui.SanitizeText(call.Output)
+		switch {
+		case label != "" && out != "":
+			parts = append(parts, label+"\n"+out)
+		case label != "":
+			parts = append(parts, label)
+		case out != "":
+			parts = append(parts, out)
+		}
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 func (m Model) open(key string) bool {
@@ -338,6 +517,9 @@ func (m Model) Click(row int) (Model, Action) {
 		return m, nil
 	}
 	target := m.spans[i]
+	if slices.Contains(target.truncatedRows, line-target.start) {
+		return m, OpenBlock{Entry: target.entry}
+	}
 	switch block := target.entry.Block.(type) {
 	case User:
 		if block.Turn == 0 {

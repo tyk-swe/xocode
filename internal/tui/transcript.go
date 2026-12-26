@@ -2,12 +2,15 @@ package tui
 
 import (
 	"slices"
+	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 func (m Model) transcriptSource(hint transcript.SyncHint) transcript.Source {
@@ -72,9 +75,33 @@ func (m Model) clickTranscript(row int) (Model, tea.Cmd) {
 		return m.showDiff(diffSource{kind: diffTurn, checkpoint: action.Checkpoint})
 	case transcript.OpenMessage:
 		return m.openMessage(action)
+	case transcript.OpenBlock:
+		return m.openBlockModal(action.Entry)
 	default:
 		return m, nil
 	}
+}
+
+func (m Model) inspectFocusedBlock() (Model, tea.Cmd) {
+	entry, ok := m.timeline.FocusedEntry()
+	if !ok {
+		return m, m.setToast(toastInfo, "No transcript block to inspect")
+	}
+	return m.openBlockModal(entry)
+}
+
+func (m Model) openBlockModal(entry transcript.Entry) (Model, tea.Cmd) {
+	title, label, text, ok := transcript.BlockText(entry.Block)
+	if !ok || strings.TrimSpace(text) == "" {
+		return m, m.setToast(toastInfo, "Focused block has no output to inspect")
+	}
+	sanitized := ui.SanitizeText(text)
+	lowerLabel := strings.ToLower(label)
+	return m.openText(ui.Sanitize(title), dialog.Large, func(_ Model, width int) []string {
+		return strings.Split(ansi.Wrap(sanitized, max(width, 1), ""), "\n")
+	}, modelAction("c", "copy", func(m Model) (Model, tea.Cmd) {
+		return m, m.copyToClipboard(lowerLabel, sanitized)
+	})), nil
 }
 
 func (m Model) openMessage(message transcript.OpenMessage) (Model, tea.Cmd) {
