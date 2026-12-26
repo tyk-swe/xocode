@@ -1221,3 +1221,66 @@ func TestExternalMCPPollWakesImmediatelyOnDeleteRevokeAndShutdown(t *testing.T) 
 	}
 	awaitStatus("server shutdown", shutCh, http.StatusGone)
 }
+
+func TestExternalMCPIssueLinksEnforceCallerCeiling(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, srv := serveExternalHarness(t, mcpserver.Config{})
+	endpoint := srv.ExternalURL()
+
+	fullThread := h.CreateThread("Full Target", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	autoThread := h.CreateThread("Auto Target", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault)).Thread.ID
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "writer")
+	_, fullSecret := issueExternalToken(t, h, domain.ExternalMCPScopeFullAccess, "admin")
+
+	writeSess := externalSession(t, endpoint, writeSecret)
+	fullSess := externalSession(t, endpoint, fullSecret)
+
+	existingURL := "https://github.com/example/repo/issues/1"
+	otherURL := "https://github.com/example/repo/issues/2"
+
+	if text, failed := call(t, fullSess, "link_issue", map[string]any{
+		"threadId": string(fullThread), "url": existingURL,
+	}); failed {
+		t.Fatalf("full-access link_issue on full-access thread failed: %s", text)
+	}
+
+	for _, tc := range []struct {
+		tool string
+		url  string
+	}{
+		{"link_issue", otherURL},
+		{"unlink_issue", existingURL},
+	} {
+		if text, failed := call(t, writeSess, tc.tool, map[string]any{
+			"threadId": string(fullThread), "url": tc.url,
+		}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+			t.Fatalf("workspace-write %s on full-access thread = (failed=%v, %s), want %s", tc.tool, failed, text, mcpserver.ErrCodeRuntimeModeEscalation)
+		}
+	}
+
+	fullIssues, err := h.Store.ThreadLinks().ListIssues(ctx, fullThread)
+	if err != nil {
+		t.Fatalf("ListIssues: %v", err)
+	}
+	if len(fullIssues) != 1 || fullIssues[0].URL != existingURL {
+		t.Fatalf("blocked external calls mutated full-access thread issue links: %+v", fullIssues)
+	}
+
+	if text, failed := call(t, writeSess, "link_issue", map[string]any{
+		"threadId": string(autoThread), "url": otherURL,
+	}); failed {
+		t.Fatalf("workspace-write link_issue on auto thread failed: %s", text)
+	}
+	if text, failed := call(t, writeSess, "unlink_issue", map[string]any{
+		"threadId": string(autoThread), "url": otherURL,
+	}); failed {
+		t.Fatalf("workspace-write unlink_issue on auto thread failed: %s", text)
+	}
+
+	if text, failed := call(t, fullSess, "unlink_issue", map[string]any{
+		"threadId": string(fullThread), "url": existingURL,
+	}); failed {
+		t.Fatalf("full-access unlink_issue on full-access thread failed: %s", text)
+	}
+}
