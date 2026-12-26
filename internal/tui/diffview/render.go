@@ -15,7 +15,8 @@ import (
 
 const (
 	minNumberWidth       = 2
-	splitMinWidth        = 80
+	SplitMinWidth        = 80
+	splitMinWidth        = SplitMinWidth
 	selectionBodyAlpha   = 0.6
 	selectionGutterAlpha = 0.45
 )

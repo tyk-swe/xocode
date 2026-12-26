@@ -273,12 +273,12 @@ func TestSplitLayoutPairsChangesAndFallsBackWhenNarrow(t *testing.T) {
 
 	withList := view(t, diff, 110, 10)
 	withList, _ = withList.Key("S")
-	if strings.Contains(strings.Join(rows(withList), "\n"), "│") {
-		t.Fatalf("expected bodyWidth < 80 (with file list visible) to fall back to unified")
+	if !withList.EffectiveSplit() || withList.ListColumns() != 0 || !strings.Contains(strings.Join(rows(withList), "\n"), "│") {
+		t.Fatalf("expected S at 110 columns to auto-hide file list and render split layout")
 	}
-	listHidden, _ := withList.Key("b")
-	if !strings.Contains(strings.Join(rows(listHidden), "\n"), "│") {
-		t.Fatalf("expected hiding file list to activate split layout when bodyWidth >= 80")
+	listShown, _ := withList.Key("b")
+	if listShown.EffectiveSplit() || listShown.ListColumns() == 0 || strings.Contains(strings.Join(rows(listShown), "\n"), "│") {
+		t.Fatalf("expected showing file list at 110 columns to fall back to unified when bodyWidth < 80")
 	}
 }
 
@@ -567,5 +567,111 @@ func TestScrollClearsCursorWhenNotSelecting(t *testing.T) {
 	hunkNext, _ := hunk.Key("j")
 	if path, line, ok := hunkNext.Target(); !ok || path != "first.go" || line != 41 {
 		t.Fatalf("j after hunk jump target = (%q, %d, %v), want (first.go, 41, true)", path, line, ok)
+	}
+}
+
+func TestSearchRevealSetsCursorAndClearSearchPreservesIt(t *testing.T) {
+	t.Parallel()
+	diff := checkpoint.DiffResult{
+		Patch: patch("alpha.go", "@@ -1,4 +1,4 @@\n line1\n line2\n-oldNeedle\n+newNeedle\n line5\n") +
+			patch("needle_file.go", "@@ -10,3 +10,3 @@\n intro\n-before\n+afterNeedle\n outro\n"),
+	}
+
+	v := view(t, diff, 90, 12)
+	v = v.Search("needle")
+	if path, line, ok := v.Target(); !ok || path != "alpha.go" || line != 3 {
+		t.Fatalf("Target() after first match = (%q, %d, %v), want (alpha.go, 3, true)", path, line, ok)
+	}
+	selected, _ := v.Key("v")
+	sel, err := selected.Selection()
+	if err != nil || sel.File != "alpha.go" || sel.Side != "old" || sel.Code != "oldNeedle" {
+		t.Fatalf("v on first match = %+v (err=%v), want alpha.go old oldNeedle", sel, err)
+	}
+
+	v = v.NextMatch()
+	if path, line, ok := v.Target(); !ok || path != "alpha.go" || line != 3 {
+		t.Fatalf("Target() after second match = (%q, %d, %v), want (alpha.go, 3, true)", path, line, ok)
+	}
+	selected2, _ := v.Key("v")
+	sel2, err := selected2.Selection()
+	if err != nil || sel2.File != "alpha.go" || sel2.Side != "new" || sel2.Code != "newNeedle" {
+		t.Fatalf("v on second match = %+v (err=%v), want alpha.go new newNeedle", sel2, err)
+	}
+
+	v = v.NextMatch()
+	if path, _, ok := v.Target(); !ok || path != "needle_file.go" {
+		t.Fatalf("Target() after file-header match = (%q, _, %v), want needle_file.go", path, ok)
+	}
+
+	v = v.NextMatch()
+	if path, line, ok := v.Target(); !ok || path != "needle_file.go" || line != 11 {
+		t.Fatalf("Target() after fourth match = (%q, %d, %v), want (needle_file.go, 11, true)", path, line, ok)
+	}
+
+	cleared := v.ClearSearch()
+	if cleared.HasSearch() {
+		t.Fatal("ClearSearch must clear HasSearch")
+	}
+	if path, line, ok := cleared.Target(); !ok || path != "needle_file.go" || line != 11 {
+		t.Fatalf("Target() after ClearSearch = (%q, %d, %v), want (needle_file.go, 11, true)", path, line, ok)
+	}
+	selAfterClear, err := func() (Selection, error) {
+		sv, _ := cleared.Key("v")
+		return sv.Selection()
+	}()
+	if err != nil || selAfterClear.File != "needle_file.go" || selAfterClear.Code != "afterNeedle" {
+		t.Fatalf("v after ClearSearch = %+v (err=%v), want needle_file.go afterNeedle", selAfterClear, err)
+	}
+}
+
+func TestSplitAutoCollapseRestoreAndWidthGuard(t *testing.T) {
+	t.Parallel()
+	diff := checkpoint.DiffResult{
+		Patch: patch("m.go", "@@ -1,3 +1,3 @@\n keep\n-old\n+new\n tail\n"),
+	}
+
+	narrow := view(t, diff, 79, 10)
+	if narrow.CanSplit() || narrow.EffectiveSplit() {
+		t.Fatalf("79-col view must not allow split: CanSplit=%v EffectiveSplit=%v", narrow.CanSplit(), narrow.EffectiveSplit())
+	}
+	rejected, res := narrow.ToggleSplit()
+	if res != SplitTooNarrow || rejected.Split() || rejected.EffectiveSplit() {
+		t.Fatalf("ToggleSplit at 79 cols = (%v, split=%v, eff=%v), want (SplitTooNarrow, false, false)", res, rejected.Split(), rejected.EffectiveSplit())
+	}
+
+	mid := view(t, diff, 105, 10)
+	if !mid.CanSplit() || mid.ListColumns() == 0 {
+		t.Fatalf("105-col view must support split and start with file list open: CanSplit=%v ListColumns=%d", mid.CanSplit(), mid.ListColumns())
+	}
+	collapsed, res := mid.ToggleSplit()
+	if res != SplitAutoHidList || !collapsed.EffectiveSplit() || collapsed.ListColumns() != 0 {
+		t.Fatalf("ToggleSplit at 105 cols = (%v, eff=%v, listCols=%d), want (SplitAutoHidList, true, 0)", res, collapsed.EffectiveSplit(), collapsed.ListColumns())
+	}
+	if !strings.Contains(strings.Join(rows(collapsed), "\n"), "│") {
+		t.Fatalf("expected split divider after auto-collapsing file list")
+	}
+
+	restored, res := collapsed.ToggleSplit()
+	if res != SplitToggled || restored.EffectiveSplit() || restored.ListColumns() == 0 {
+		t.Fatalf("second ToggleSplit at 105 cols = (%v, eff=%v, listCols=%d), want (SplitToggled, false, >0)", res, restored.EffectiveSplit(), restored.ListColumns())
+	}
+
+	manualB, _ := collapsed.Key("b")
+	if manualB.ListColumns() == 0 || manualB.EffectiveSplit() {
+		t.Fatalf("manual b at 105 cols must show file list and drop EffectiveSplit: listCols=%d eff=%v", manualB.ListColumns(), manualB.EffectiveSplit())
+	}
+	reSplit, res := manualB.ToggleSplit()
+	if res != SplitAutoHidList || !reSplit.EffectiveSplit() || reSplit.ListColumns() != 0 {
+		t.Fatalf("ToggleSplit after manual b must re-enable split by auto-hiding list: res=%v eff=%v listCols=%d", res, reSplit.EffectiveSplit(), reSplit.ListColumns())
+	}
+
+	manualHide, _ := mid.Key("b")
+	splitAlreadyHidden, res := manualHide.ToggleSplit()
+	if res != SplitToggled || !splitAlreadyHidden.EffectiveSplit() || splitAlreadyHidden.ListColumns() != 0 {
+		t.Fatalf("ToggleSplit with manually hidden list = (%v, eff=%v, listCols=%d)", res, splitAlreadyHidden.EffectiveSplit(), splitAlreadyHidden.ListColumns())
+	}
+	backUnified, _ := splitAlreadyHidden.ToggleSplit()
+	if backUnified.ListColumns() != 0 {
+		t.Fatalf("returning to unified must not restore a file list that was hidden manually")
 	}
 }

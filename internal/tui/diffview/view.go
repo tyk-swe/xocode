@@ -18,6 +18,14 @@ const (
 	listGap      = 1
 )
 
+type SplitToggleResult uint8
+
+const (
+	SplitToggled SplitToggleResult = iota
+	SplitAutoHidList
+	SplitTooNarrow
+)
+
 type View struct {
 	locations      map[int]location
 	anchor, cursor int
@@ -32,6 +40,7 @@ type View struct {
 	single         bool
 	split          bool
 	listHidden     bool
+	listAutoHidden bool
 	searchQuery    string
 	matches        []searchMatch
 	matchIndex     int
@@ -42,11 +51,46 @@ type View struct {
 }
 
 func New(palette ui.Palette) View {
-	return View{palette: palette, matchIndex: -1}
+	return View{palette: palette, cursor: -1, matchIndex: -1}
 }
 
 func (v View) Split() bool {
 	return v.split
+}
+
+func (v View) CanSplit() bool {
+	return v.width >= splitMinWidth
+}
+
+func (v View) EffectiveSplit() bool {
+	return v.split && v.bodyWidth() >= splitMinWidth
+}
+
+func (v View) HasSearch() bool {
+	return v.searchQuery != ""
+}
+
+func (v View) ToggleSplit() (View, SplitToggleResult) {
+	if v.EffectiveSplit() {
+		v.split = false
+		if v.listAutoHidden {
+			v.listHidden = false
+			v.listAutoHidden = false
+		}
+		return v.layout(), SplitToggled
+	}
+	if !v.CanSplit() {
+		v.split = false
+		return v, SplitTooNarrow
+	}
+	v.split = true
+	result := SplitToggled
+	if v.bodyWidth() < splitMinWidth && !v.listHidden {
+		v.listHidden = true
+		v.listAutoHidden = true
+		result = SplitAutoHidList
+	}
+	return v.layout(), result
 }
 
 func (v View) SetPalette(palette ui.Palette) View {
@@ -120,10 +164,11 @@ func (v View) Key(key string) (View, bool) {
 		v.single = !v.single
 		return v.layout(), true
 	case "S":
-		v.split = !v.split
-		return v.layout(), true
+		next, _ := v.ToggleSplit()
+		return next, true
 	case "b":
 		v.listHidden = !v.listHidden
+		v.listAutoHidden = false
 		return v.layout(), true
 	default:
 		return v, false
@@ -250,6 +295,10 @@ func (v View) bodyWidth() int {
 func (v View) layout() View {
 	v.cursor = -1
 	v.selecting = false
+	return v.layoutRows()
+}
+
+func (v View) layoutRows() View {
 	v.locations = make(map[int]location)
 	v.lineRows = make(map[lineKey]int)
 	var rows []bodyRow
@@ -291,6 +340,11 @@ func (v View) layout() View {
 	}
 	v.rows, v.fileStarts, v.hunkStarts = rows, fileStarts, hunkStarts
 	v.offset = v.clampOffset(v.offset)
+	if v.cursor >= 0 {
+		if _, ok := v.locations[v.cursor]; !ok {
+			v.cursor = -1
+		}
+	}
 	return v
 }
 

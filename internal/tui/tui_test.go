@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"image/color"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -7055,13 +7056,21 @@ func TestDiffViewerSearchSplitAndWhitespaceToggle(t *testing.T) {
 	m = typeText(t, m, "alpha")
 	assertScreen(t, m, []string{"1/3", "first.go"}, nil)
 	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.diff.searching {
+		t.Fatal("expected enter in diff search to exit typing mode while keeping highlights")
+	}
+	assertScreen(t, m, []string{"1/3", "esc clear"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"2/3"}, nil)
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"3/3", "second.go"}, nil)
 	m = sendKey(t, m, press(tea.KeyEnter, tea.ModShift))
 	assertScreen(t, m, []string{"2/3", "first.go"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
-	assertScreen(t, m, []string{"/ search"}, []string{"2/3"})
+	if m.diff == nil {
+		t.Fatal("expected first esc to clear search highlights without closing diff")
+	}
+	assertScreen(t, m, []string{"/ search", "esc back"}, []string{"2/3"})
 
 	m = sendKey(t, m, press('f', tea.ModCtrl))
 	m = typeText(t, m, "nomatchxyz")
@@ -7083,6 +7092,102 @@ func TestDiffViewerSearchSplitAndWhitespaceToggle(t *testing.T) {
 	m.recalculateLayout()
 	m = sendKey(t, m, typed('w'))
 	assertScreen(t, m, []string{"Whitespace toggle is unavailable for PR diffs"}, nil)
+}
+
+func TestDiffSearchCommitActionSplitAutoCollapseAndShortcutOverlay(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
+		Patch: onePatch("first.go", "@@ -1,4 +1,4 @@\n line1\n line2\n-oldTarget\n+newTarget\n line5\n") +
+			onePatch("second.go", "@@ -10,3 +10,3 @@\n intro\n-before\n+secondTarget\n outro\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "first.go", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+			{Path: "second.go", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+		},
+	}
+
+	m := bootModel(t, fb, 105, 24)
+	defer m.Close()
+	m.getenv = envMap(map[string]string{"VISUAL": "nvim"})
+	var launched *exec.Cmd
+	m.execProcess = func(c *exec.Cmd, fn tea.ExecCallback) tea.Cmd {
+		launched = c
+		return func() tea.Msg { return fn(nil) }
+	}
+	m = typeText(t, m, "/diff")
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	m = sendKey(t, m, typed('/'))
+	m = typeText(t, m, "secondTarget")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.diff.searching || !m.diff.view.HasSearch() {
+		t.Fatalf("expected committed search state: searching=%v hasSearch=%v", m.diff.searching, m.diff.view.HasSearch())
+	}
+	if path, line, ok := m.diff.view.Target(); !ok || path != "second.go" || line != 11 {
+		t.Fatalf("Target() after search commit = (%q, %d, %v), want (second.go, 11, true)", path, line, ok)
+	}
+	m = sendKey(t, m, typed('v'))
+	sel, err := m.diff.view.Selection()
+	if err != nil || sel.File != "second.go" || sel.Start != 11 || sel.Code != "secondTarget" {
+		t.Fatalf("v after search commit = %+v (err=%v), want second.go line 11", sel, err)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.diff == nil || m.diff.view.Selecting() || !m.diff.view.HasSearch() {
+		t.Fatal("first esc must clear selection while keeping search highlights")
+	}
+	m = sendKey(t, m, typed('o'))
+	if launched == nil || !slices.Equal(launched.Args, []string{"nvim", "+11", filepath.Join("/repo/.worktrees/tui", "second.go")}) {
+		t.Fatalf("o after search commit launched %v, want nvim +11 second.go", launched)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.diff == nil || m.diff.view.HasSearch() {
+		t.Fatal("second esc must clear search highlights without closing diff")
+	}
+
+	if m.diff.view.ListColumns() == 0 {
+		t.Fatal("expected file list open at 105 columns")
+	}
+	m = sendKey(t, m, typed('S'))
+	if !m.diff.view.EffectiveSplit() || m.diff.view.ListColumns() != 0 {
+		t.Fatalf("expected S at 105 columns to auto-hide list and activate split: eff=%v listCols=%d", m.diff.view.EffectiveSplit(), m.diff.view.ListColumns())
+	}
+	assertScreen(t, m, []string{"split", "│", "S unified", "File list hidden to fit split view"}, nil)
+
+	m = sendKey(t, m, typed('S'))
+	if m.diff.view.EffectiveSplit() || m.diff.view.ListColumns() == 0 {
+		t.Fatalf("expected second S at 105 columns to return to unified and restore file list: eff=%v listCols=%d", m.diff.view.EffectiveSplit(), m.diff.view.ListColumns())
+	}
+	assertScreen(t, m, []string{"S split"}, []string{"S unified"})
+
+	narrow79 := bootModel(t, fb, 79, 24)
+	defer narrow79.Close()
+	narrow79 = typeText(t, narrow79, "/diff")
+	narrow79 = sendKey(t, narrow79, press(tea.KeyEnter))
+	narrow79 = sendKey(t, narrow79, typed('S'))
+	if narrow79.diff.view.EffectiveSplit() || narrow79.diff.view.Split() {
+		t.Fatal("expected S at 79 columns to keep unified mode")
+	}
+	assertScreen(t, narrow79, []string{"S split", "Split view requires at least 80 columns"}, []string{"S unified", "│"})
+
+	narrow80 := bootModel(t, fb, 80, 24)
+	defer narrow80.Close()
+	narrow80 = typeText(t, narrow80, "/diff")
+	narrow80 = sendKey(t, narrow80, press(tea.KeyEnter))
+	footer := ansi.Strip(narrow80.diffHints(78))
+	if strings.Contains(footer, "…") {
+		t.Fatalf("expected whole-hint fitting at 80 cols without mid-word clipping, got %q", footer)
+	}
+	if !strings.Contains(footer, "? shortcuts") {
+		t.Fatalf("expected ? shortcuts overflow cue at 80 cols, got %q", footer)
+	}
+
+	narrow80 = sendKey(t, narrow80, typed('?'))
+	if len(narrow80.dialogs) != 1 {
+		t.Fatalf("expected ? to open diff shortcuts dialog, got %d dialogs", len(narrow80.dialogs))
+	}
+	assertScreen(t, narrow80, []string{"Diff shortcuts", "Navigation", "Search", "View & Files", "n/p", "]/[", "S", "s"}, nil)
+	narrow80 = sendKey(t, narrow80, press(tea.KeyEnd))
+	assertScreen(t, narrow80, []string{"View & Files", "Selection & Review", "w", "r"}, nil)
 }
 
 func TestDiffHintsAndNarrowModalFilePicker(t *testing.T) {
