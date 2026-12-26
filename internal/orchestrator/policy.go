@@ -5,10 +5,17 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-type CommandPolicy struct{}
+type CommandPolicy struct {
+	MaxRuntimeMode domain.RuntimeMode
+}
+
+func (p CommandPolicy) AllowsRuntimeMode(mode domain.RuntimeMode) bool {
+	return p.MaxRuntimeMode == "" || !domain.IsRuntimeModeAbove(mode, p.MaxRuntimeMode)
+}
 
 func policyErr(
 	err error,
@@ -206,13 +213,19 @@ func (CommandPolicy) ensureQueuedMode(
 	return domain.DispatchMode{Type: domain.DispatchQueueAfterActive}, nil
 }
 
-func (CommandPolicy) ValidateRuntimeMode(
+func (p CommandPolicy) ValidateRuntimeMode(
 	mode domain.RuntimeMode,
 	instanceID domain.ProviderInstanceID,
 	caps domain.ProviderCapabilities,
 ) error {
 	if !domain.ValidRuntimeMode(mode) {
 		return policyErr(ErrInvalidMode, "", "", instanceID, "runtime_mode", fmt.Sprintf("unknown runtime mode %q", mode))
+	}
+	if !p.AllowsRuntimeMode(mode) {
+		return policyErr(
+			config.ErrPolicyViolation, "", "", instanceID, "runtime_mode",
+			fmt.Sprintf("runtime mode %q exceeds managed policy ceiling %q (max_runtime_mode)", domain.RuntimeModeInfoFor(mode).Label, domain.RuntimeModeInfoFor(p.MaxRuntimeMode).Label),
+		)
 	}
 	if !caps.SupportsRuntimeMode(mode) {
 		return policyErr(ErrCapabilityUnsupported, "", "", instanceID, "runtime_mode", fmt.Sprintf("provider %s does not natively support runtime mode %q, choose a supported permission mode first", instanceID, domain.RuntimeModeInfoFor(mode).Label))

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -514,5 +515,86 @@ func TestReadOnlyPairingTokenRedactsInlineMCPServerSecrets(t *testing.T) {
 	assertRedactedVars("GetMCPServer.global-http.Headers", gotGlobal.Transport.Headers)
 	if gotGlobal.Transport.OAuth == nil || gotGlobal.Transport.OAuth.ClientSecret == nil || gotGlobal.Transport.OAuth.ClientSecret.Value != "" || !gotGlobal.Transport.OAuth.ClientSecret.ValueRedacted {
 		t.Fatalf("GetMCPServer.global-http leaked OAuth.ClientSecret: %+v", gotGlobal.Transport.OAuth)
+	}
+}
+
+func TestManagedPolicyBlocksRemoteBindPairingAndExternalMCP(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "managed-policy.toml")
+	policyContent := `
+max_runtime_mode = "auto-accept-edits"
+allowed_drivers = ["claude"]
+
+[server]
+allow_remote = false
+allow_pairing = false
+
+[mcp]
+allow_external = false
+`
+	if err := os.WriteFile(policyPath, []byte(policyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(config.SetManagedPolicyPathForTest(policyPath))
+
+	ctx := context.Background()
+	for _, host := range []string{"lan", "tailscale", "0.0.0.0"} {
+		home := t.TempDir()
+		_, err := server.StartWithConfig(ctx, home, server.ListenConfig{
+			Host: host,
+			TailscaleResolver: func(context.Context) (server.TailscaleInfo, error) {
+				t.Fatalf("tailscale resolver must not be called when remote is disallowed")
+				return server.TailscaleInfo{}, nil
+			},
+		}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+		if !errors.Is(err, config.ErrPolicyViolation) {
+			t.Fatalf("host %q: expected ErrPolicyViolation before binding, got %v", host, err)
+		}
+	}
+
+	home := t.TempDir()
+	userCfg := "[mcp]\nbind_address = \"127.0.0.1\"\nport = 19191\n"
+	if err := os.WriteFile(config.ConfigPath(home), []byte(userCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := server.StartWithConfig(ctx, home, server.ListenConfig{Host: "127.0.0.1"}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("loopback start under managed policy: %v", err)
+	}
+	defer srv.Close()
+
+	if url := srv.App.ExternalMCPURL(); url != "" {
+		t.Fatalf("expected external MCP listener to be disabled by policy, got %q", url)
+	}
+	if _, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{Scope: config.PairingScopeReadOnly}); !errors.Is(err, config.ErrPolicyViolation) {
+		t.Fatalf("CreatePairingToken: expected ErrPolicyViolation, got %v", err)
+	}
+	if _, err := srv.App.CreateExternalMCPToken(ctx, "ext", domain.ExternalMCPScopeReadOnly, time.Hour); !errors.Is(err, config.ErrPolicyViolation) {
+		t.Fatalf("CreateExternalMCPToken: expected ErrPolicyViolation, got %v", err)
+	}
+
+	ep := srv.Endpoint()
+	baseURL := "http://" + ep.DialAddr()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v6/peer.info", bytes.NewReader([]byte("{}")))
+	req.Header.Set("Authorization", "Bearer xop_fake_pairing_token")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("pairing token request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("pairing token status when pairing disabled = %d, want 403", resp.StatusCode)
+	}
+
+	c, err := client.Dial(ctx, home)
+	if err != nil {
+		t.Fatalf("client.Dial: %v", err)
+	}
+	defer c.Close()
+	rpcCfg, err := c.Config(ctx)
+	if err != nil {
+		t.Fatalf("c.Config: %v", err)
+	}
+	if !rpcCfg.ManagedPolicy.Active || !rpcCfg.ManagedPolicy.IsFieldLocked("server.host") || !rpcCfg.ManagedPolicy.IsFieldLocked("defaults.runtime_mode") {
+		t.Fatalf("expected RPC Config to surface active managed policy and locked fields, got %+v", rpcCfg.ManagedPolicy)
 	}
 }

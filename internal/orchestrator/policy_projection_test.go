@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
@@ -1517,4 +1518,26 @@ func TestRuntimeRequestRespondAttachments(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestCommandPolicyMaxRuntimeModeCeiling(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	policy := CommandPolicy{MaxRuntimeMode: domain.RuntimeModeAutoAcceptEdits}
+
+	if err := policy.ValidateRuntimeMode(domain.RuntimeModeApprovalRequired, "mock", caps); err != nil {
+		t.Fatalf("expected approval-required to be allowed under ceiling, got %v", err)
+	}
+	if err := policy.ValidateRuntimeMode(domain.RuntimeModeAutoAcceptEdits, "mock", caps); err != nil {
+		t.Fatalf("expected auto-accept-edits to be allowed at ceiling, got %v", err)
+	}
+	for _, disallowed := range []domain.RuntimeMode{domain.RuntimeModeAuto, domain.RuntimeModeFullAccess} {
+		err := policy.ValidateRuntimeMode(disallowed, "mock", caps)
+		if !errors.Is(err, config.ErrPolicyViolation) {
+			t.Fatalf("mode %s: expected ErrPolicyViolation, got %v", disallowed, err)
+		}
+		if !strings.Contains(err.Error(), "max_runtime_mode") {
+			t.Fatalf("mode %s: expected max_runtime_mode in error, got %v", disallowed, err)
+		}
+	}
 }

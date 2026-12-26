@@ -29,6 +29,7 @@ func authorizeRequest(
 	pairingTokens []config.PairingToken,
 	allowedOrigins []string,
 	remoteMode bool,
+	allowPairing bool,
 	versionPrefix string,
 ) (int, string, string) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
@@ -50,6 +51,12 @@ func authorizeRequest(
 	if subtle.ConstantTimeCompare([]byte(rawToken), []byte(localToken)) == 1 {
 		grantedScope = config.PairingScopeFullAccess
 	} else {
+		if !allowPairing {
+			if strings.HasPrefix(rawToken, "xop_") {
+				return http.StatusForbidden, "remote pairing tokens are disabled by managed policy", ""
+			}
+			return http.StatusUnauthorized, "unauthorized", ""
+		}
 		tokenHash := config.HashPairingToken(rawToken)
 		now := time.Now().UTC()
 		for _, pt := range pairingTokens {

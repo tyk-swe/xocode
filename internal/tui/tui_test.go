@@ -100,6 +100,7 @@ type fakeBackend struct {
 	favoriteChanges       []favoriteChange
 	defaultTheme          string
 	tuiConfig             config.TUIConfig
+	managedPolicy         config.ManagedPolicyState
 	savedThemes           []string
 	failSaveTheme         error
 	forkInputs            []ForkThreadInput
@@ -1402,6 +1403,9 @@ func (f *fakeBackend) DefaultConfig() config.Config {
 		cfg.Defaults.Theme = f.defaultTheme
 	}
 	cfg.TUI = f.tuiConfig
+	if f.managedPolicy.Active {
+		cfg = f.managedPolicy.Apply(cfg)
+	}
 	return cfg
 }
 

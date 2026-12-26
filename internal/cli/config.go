@@ -40,6 +40,7 @@ type configShowOutput struct {
 	MCP                         config.ExternalMCPConfig                                    `json:"mcp"`
 	Notifications               config.NotificationsConfig                                  `json:"notifications"`
 	EffectiveSelection          domain.ModelSelection                                       `json:"effectiveSelection"`
+	ManagedPolicy               config.ManagedPolicyState                                   `json:"managedPolicy,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
 }
 
@@ -111,6 +112,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				MCP:                         cfg.MCP,
 				Notifications:               cfg.Notifications,
 				EffectiveSelection:          cfg.DefaultModelSelection(),
+				ManagedPolicy:               cfg.ManagedPolicy,
 				Providers:                   cfg.Providers,
 			}
 			if st.asJSON {
@@ -121,6 +123,9 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "Config File:        %s\n", outPayload.ConfigPath)
 			fmt.Fprintf(out, "Home Dir:           %s\n", outPayload.HomeDir)
 			fmt.Fprintf(out, "Database:           %s\n", outPayload.DBPath)
+			if cfg.ManagedPolicy.Active {
+				fmt.Fprintf(out, "Managed Policy:     active (%s, %d locked fields)\n", cfg.ManagedPolicy.Source, len(cfg.ManagedPolicy.LockedFields))
+			}
 			fmt.Fprintf(out, "Custom Instructions:%s\n", " "+valueOrDash(cfg.CustomInstructions))
 			if instrErr != nil {
 				fmt.Fprintf(out, "Instructions Error: %v\n", instrErr)
@@ -146,7 +151,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Effort:             %s\n", valueOrDash(cfg.Defaults.Effort))
 			fmt.Fprintf(out, "  Fast Mode:          %t\n", cfg.Defaults.FastMode)
 			fmt.Fprintf(out, "  Follow-Up Behavior: %s\n", valueOrDash(cfg.Defaults.FollowUpBehavior))
-			fmt.Fprintf(out, "  Runtime Mode:       %s\n", valueOrDash(string(cfg.Defaults.RuntimeMode)))
+			fmt.Fprintf(out, "  Runtime Mode:       %s%s\n", valueOrDash(string(cfg.Defaults.RuntimeMode)), lockedPolicySuffix(cfg, "defaults.runtime_mode"))
 			fmt.Fprintf(out, "  Interaction Mode:   %s\n", valueOrDash(string(cfg.Defaults.InteractionMode)))
 			fmt.Fprintf(out, "  Use Worktree:       %t\n", cfg.Defaults.UseWorktree)
 			fmt.Fprintf(out, "  Start From Origin:  %t\n", cfg.NewWorktreesStartFromOrigin)
@@ -174,7 +179,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Protect Dirty:       %t\n", cfg.WorktreeCleanup.EffectiveProtectDirty())
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Server:")
-			fmt.Fprintf(out, "  Host:          %s\n", cfg.Server.EffectiveHost())
+			fmt.Fprintf(out, "  Host:          %s%s\n", cfg.Server.EffectiveHost(), lockedPolicySuffix(cfg, "server.host"))
 			fmt.Fprintf(out, "  Port:          %d\n", cfg.Server.Port)
 			fmt.Fprintf(out, "  TLS Cert File: %s\n", valueOrDash(cfg.Server.TLSCertFile))
 			fmt.Fprintf(out, "  TLS Key File:  %s\n", valueOrDash(cfg.Server.TLSKeyFile))
@@ -213,9 +218,9 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			}
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "External MCP:")
-			fmt.Fprintf(out, "  Bind Address:         %s\n", valueOrDash(cfg.MCP.BindAddress))
-			fmt.Fprintf(out, "  Port:                 %d\n", cfg.MCP.Port)
-			fmt.Fprintf(out, "  Allow Local Webhooks: %t\n", cfg.MCP.AllowLocalWebhooks)
+			fmt.Fprintf(out, "  Bind Address:         %s%s\n", valueOrDash(cfg.MCP.BindAddress), lockedPolicySuffix(cfg, "mcp.bind_address"))
+			fmt.Fprintf(out, "  Port:                 %d%s\n", cfg.MCP.Port, lockedPolicySuffix(cfg, "mcp.port"))
+			fmt.Fprintf(out, "  Allow Local Webhooks: %t%s\n", cfg.MCP.AllowLocalWebhooks, lockedPolicySuffix(cfg, "mcp.allow_local_webhooks"))
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Notifications:")
 			fmt.Fprintf(out, "  Enabled:             %t\n", cfg.Notifications.IsEnabled())
@@ -237,13 +242,22 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintln(tw, "ID\tDRIVER\tENABLED\tDEFAULT MODEL\tMODELS\tCOMMAND")
 			for _, id := range ids {
 				p := cfg.Providers[id]
-				fmt.Fprintf(tw, "%s\t%s\t%t\t%s\t%s\t%s\n",
-					id, p.Driver, p.IsEnabled(), valueOrDash(p.DefaultModel),
-					cmp.Or(strings.Join(p.Models, ","), "-"), valueOrDash(p.Command))
+				enabledStr := fmt.Sprintf("%t%s", p.IsEnabled(), lockedPolicySuffix(cfg, fmt.Sprintf("providers.%s.enabled", id)))
+				cmdStr := valueOrDash(p.Command) + lockedPolicySuffix(cfg, fmt.Sprintf("providers.%s.command", id))
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					id, p.Driver, enabledStr, valueOrDash(p.DefaultModel),
+					cmp.Or(strings.Join(p.Models, ","), "-"), cmdStr)
 			}
 			return tw.Flush()
 		},
 	}
+}
+
+func lockedPolicySuffix(cfg config.Config, path string) string {
+	if cfg.ManagedPolicy.IsFieldLocked(path) {
+		return " [locked by policy]"
+	}
+	return ""
 }
 
 func newConfigInitCmd(st *rootState) *cobra.Command {

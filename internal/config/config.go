@@ -635,6 +635,7 @@ type GitHubConfig struct {
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
+	ManagedPolicy               ManagedPolicyState                                   `toml:"-" json:"managedPolicy,omitempty"`
 	DBPath                      string                                               `toml:"db_path,omitempty" json:"dbPath,omitempty"`
 	EnvironmentID               domain.EnvironmentID                                 `toml:"environment_id,omitempty" json:"environmentId,omitempty"`
 	EnvironmentLabel            string                                               `toml:"environment_label,omitempty" json:"environmentLabel,omitempty"`
@@ -774,6 +775,10 @@ func DefaultConfig(homeDir string) Config {
 }
 
 func LoadFromDir(homeDir string) (Config, error) {
+	policy, err := LoadManagedPolicy()
+	if err != nil {
+		return Config{}, err
+	}
 	cfg := DefaultConfig(homeDir)
 	path := ConfigPath(homeDir)
 
@@ -781,12 +786,12 @@ func LoadFromDir(homeDir string) (Config, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg.Explicit = GlobalExplicit{Tracked: true}
-			return cfg, nil
+			return policy.Apply(cfg), nil
 		}
 		return Config{}, fmt.Errorf("read config %s: %w", path, err)
 	}
 
-	return parseConfig(homeDir, path, data)
+	return parseConfigWithPolicy(homeDir, path, data, policy)
 }
 
 func Parse(homeDir string, data []byte) (Config, error) {
@@ -794,6 +799,14 @@ func Parse(homeDir string, data []byte) (Config, error) {
 }
 
 func parseConfig(homeDir, path string, data []byte) (Config, error) {
+	policy, err := LoadManagedPolicy()
+	if err != nil {
+		return Config{}, err
+	}
+	return parseConfigWithPolicy(homeDir, path, data, policy)
+}
+
+func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPolicyState) (Config, error) {
 	cfg := DefaultConfig(homeDir)
 
 	var parsed Config
@@ -1016,7 +1029,7 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 		}
 	}
 
-	return cfg, nil
+	return policy.Apply(cfg), nil
 }
 
 func FallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderInstanceConfig) domain.ProviderInstanceID {
@@ -1555,6 +1568,17 @@ func Encode(cfg Config) ([]byte, error) {
 }
 
 func Save(cfg Config) (retErr error) {
+	sysPolicy, err := LoadManagedPolicy()
+	if err != nil {
+		return err
+	}
+	activePolicy := sysPolicy
+	if !activePolicy.Active && cfg.ManagedPolicy.Active {
+		activePolicy = cfg.ManagedPolicy
+	}
+	if err := activePolicy.ValidateConfigWrite(cfg); err != nil {
+		return err
+	}
 	if err := Validate(cfg); err != nil {
 		return err
 	}
@@ -1708,8 +1732,13 @@ func Init(homeDir string, force bool) (Config, error) {
 				return err
 			}
 		}
+		policy, err := LoadManagedPolicy()
+		if err != nil {
+			return err
+		}
 		cfg := DefaultConfig(dir)
 		cfg.Explicit = GlobalExplicit{Tracked: true}
+		cfg = policy.Apply(cfg)
 		if err := Save(cfg); err != nil {
 			return err
 		}
@@ -1773,6 +1802,7 @@ func clonePtr[T any](src *T) *T {
 
 func (c Config) Clone() Config {
 	out := c
+	out.ManagedPolicy = c.ManagedPolicy.Clone()
 	out.Defaults.AutoCheckpoint = clonePtr(c.Defaults.AutoCheckpoint)
 	out.Defaults.UsageLimitRetry = clonePtr(c.Defaults.UsageLimitRetry)
 	out.Settlement.AfterDays = clonePtr(c.Settlement.AfterDays)

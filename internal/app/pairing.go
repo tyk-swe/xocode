@@ -40,6 +40,9 @@ func (a *App) PeerInfo() PeerInfo {
 }
 
 func (a *App) CreatePairingToken(_ context.Context, in CreatePairingTokenInput) (CreatedPairingToken, error) {
+	if !a.Config().ManagedPolicy.AllowsPairing() {
+		return CreatedPairingToken{}, fmt.Errorf("%w: remote pairing token issuance is disabled by managed policy (server.allow_pairing = false)", config.ErrPolicyViolation)
+	}
 	scope := strings.TrimSpace(in.Scope)
 	if scope == "" {
 		scope = config.PairingScopeOperate

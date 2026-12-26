@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -734,5 +735,45 @@ func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
 	mPi = leader(t, mPi, 'p')
 	if !strings.Contains(screen(mPi), "intercepted prompts") {
 		t.Fatalf("expected Pi provider note in /permissions, got:\n%s", screen(mPi))
+	}
+}
+
+func TestManagedPolicyTUIReadOnlyIndicators(t *testing.T) {
+	t.Parallel()
+	policy, err := config.ParseManagedPolicy("/etc/xocode/managed-policy.toml", []byte(`
+max_runtime_mode = "auto-accept-edits"
+allowed_drivers = ["claude"]
+
+[server]
+allow_remote = false
+`))
+	if err != nil {
+		t.Fatalf("ParseManagedPolicy: %v", err)
+	}
+
+	_, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "claude", Model: "claude-sonnet-4-6"}, func(fb *fakeBackend) {
+		fb.managedPolicy = policy
+	})
+
+	items := m.permissionItems()
+	var sawLockedFullAccess, sawAllowedSupervised bool
+	for _, it := range items {
+		if it.Key == string(domain.RuntimeModeFullAccess) {
+			sawLockedFullAccess = it.Disabled && it.Hint == "locked by policy"
+		}
+		if it.Key == string(domain.RuntimeModeApprovalRequired) {
+			sawAllowedSupervised = !it.Disabled
+		}
+	}
+	if !sawLockedFullAccess || !sawAllowedSupervised {
+		t.Fatalf("expected full-access disabled with 'locked by policy' and approval-required enabled; items=%+v", items)
+	}
+
+	lines := statusBody(m, 100)
+	rendered := strings.Join(lines, "\n")
+	for _, want := range []string{"Managed policy (read-only)", "/etc/xocode/managed-policy.toml", "auto-accept-edits", "locked by policy"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("status dialog missing %q in:\n%s", want, rendered)
+		}
 	}
 }

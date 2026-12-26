@@ -59,6 +59,9 @@ func (c Config) DiscoverLocalProviders() LocalProviders {
 	}
 	providers := localProviderPresets()
 	maps.DeleteFunc(providers, func(id domain.ProviderInstanceID, p ProviderInstanceConfig) bool {
+		if !c.ManagedPolicy.AllowsDriver(p.Driver) {
+			return true
+		}
 		if _, exists := c.Providers[id]; exists {
 			return true
 		}
@@ -73,7 +76,13 @@ func (c Config) WithLocalProviders(providers LocalProviders) Config {
 		return c
 	}
 	out := c
-	out.Providers = maps.Clone(providers)
+	out.Providers = make(map[domain.ProviderInstanceID]ProviderInstanceConfig, len(providers)+len(c.Providers))
+	for id, p := range providers {
+		if !c.ManagedPolicy.AllowsDriver(p.Driver) {
+			continue
+		}
+		out.Providers[id] = p
+	}
 	maps.Copy(out.Providers, c.Providers)
 	return out
 }

@@ -322,22 +322,30 @@ func (e *Runtime) EnforceAllowedRuntimeMode(
 	runID *domain.RunID,
 ) (domain.RuntimeMode, bool, error) {
 	caps := adapter.Capabilities()
+	modeAllowed := func(mode domain.RuntimeMode) bool {
+		return caps.SupportsRuntimeMode(mode) && e.policy.AllowsRuntimeMode(mode)
+	}
 	proj, ok, err := e.threadsService.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok {
 		return "", false, err
 	}
-	if caps.SupportsRuntimeMode(proj.Thread.RuntimeMode) {
+	if modeAllowed(proj.Thread.RuntimeMode) {
 		return proj.Thread.RuntimeMode, false, nil
 	}
 	fallback := domain.RuntimeModeApprovalRequired
-	if !caps.SupportsRuntimeMode(fallback) && len(caps.RuntimePolicy.SupportedRuntimeModes) > 0 {
-		fallback = caps.RuntimePolicy.SupportedRuntimeModes[0]
+	if !modeAllowed(fallback) {
+		for _, candidate := range caps.RuntimePolicy.SupportedRuntimeModes {
+			if e.policy.AllowsRuntimeMode(candidate) {
+				fallback = candidate
+				break
+			}
+		}
 	}
 	resolved := proj.Thread.RuntimeMode
 	downgraded := false
 	err = e.updateThread(ctx, threadID, func(change *threadChange) error {
 		current := change.proj.Thread.RuntimeMode
-		if caps.SupportsRuntimeMode(current) {
+		if modeAllowed(current) {
 			resolved = current
 			return nil
 		}
@@ -350,7 +358,11 @@ func (e *Runtime) EnforceAllowedRuntimeMode(
 				nodeID = run.RootNodeID
 			}
 		}
-		if err := change.emitItem(runtimeModeDowngradedNotice(change, current, fallback, adapter.DisplayName(), runID, nodeID)); err != nil {
+		policyOwner := adapter.DisplayName()
+		if !e.policy.AllowsRuntimeMode(current) {
+			policyOwner = "managed"
+		}
+		if err := change.emitItem(runtimeModeDowngradedNotice(change, current, fallback, policyOwner, runID, nodeID)); err != nil {
 			return err
 		}
 		resolved = fallback

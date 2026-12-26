@@ -37,7 +37,7 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 
 func statusBody(m Model, width int) []string {
 	return renderStatusSections(m, width, []statusSection{
-		m.connectionStatusSection(), m.threadStatus(), m.mcpStatusSection(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
+		m.connectionStatusSection(), m.policyStatusSection(), m.threadStatus(), m.mcpStatusSection(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
 	})
 }
 
@@ -79,18 +79,55 @@ func (m Model) connectionStatusSection() statusSection {
 	}}
 }
 
+func (m Model) policyStatusSection() statusSection {
+	policy := m.defaultConfig.ManagedPolicy
+	if !policy.Active {
+		return statusSection{}
+	}
+	rows := []statusRow{
+		{"Source", policy.Source},
+	}
+	if policy.MaxRuntimeMode != "" {
+		rows = append(rows, statusRow{"Max runtime mode", domain.RuntimeModeInfoFor(policy.MaxRuntimeMode).Label + " (" + string(policy.MaxRuntimeMode) + ")"})
+	}
+	if len(policy.AllowedDrivers) > 0 {
+		drivers := make([]string, len(policy.AllowedDrivers))
+		for i, d := range policy.AllowedDrivers {
+			drivers[i] = string(d)
+		}
+		rows = append(rows, statusRow{"Allowed drivers", strings.Join(drivers, ", ")})
+	}
+	if policy.AllowRemote != nil {
+		rows = append(rows, statusRow{"Remote server", yesNo(*policy.AllowRemote)})
+	}
+	if policy.AllowPairing != nil {
+		rows = append(rows, statusRow{"Remote pairing", yesNo(*policy.AllowPairing)})
+	}
+	if policy.AllowExternalMCP != nil {
+		rows = append(rows, statusRow{"External MCP", yesNo(*policy.AllowExternalMCP)})
+	}
+	if len(policy.LockedFields) > 0 {
+		rows = append(rows, statusRow{"Locked fields", strings.Join(policy.LockedFields, ", ")})
+	}
+	return statusSection{title: "Managed policy (read-only)", rows: rows}
+}
+
 func (m Model) threadStatus() statusSection {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
 	speed := ""
 	if isFastModeEnabled(selection.Options) {
 		speed = "Fast"
 	}
+	permissions := domain.RuntimeModeInfoFor(runtime).Label
+	if m.defaultConfig.ManagedPolicy.Active && m.defaultConfig.ManagedPolicy.MaxRuntimeMode != "" {
+		permissions += fmt.Sprintf(" (max: %s · locked by policy)", domain.RuntimeModeInfoFor(m.defaultConfig.ManagedPolicy.MaxRuntimeMode).Label)
+	}
 	rows := []statusRow{
 		{"Provider", m.providerDisplayName(instance)},
 		{"Model", selection.Model},
 		{"Effort", extractEffortFromOptions(selection.Options)},
 		{"Speed", speed},
-		{"Permissions", domain.RuntimeModeInfoFor(runtime).Label},
+		{"Permissions", permissions},
 		{"Mode", interactionLabel(interaction)},
 	}
 	if m.activeProj == nil {

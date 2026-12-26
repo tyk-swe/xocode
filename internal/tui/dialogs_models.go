@@ -637,7 +637,9 @@ func (m Model) permissionItems() []dialog.Item[intent] {
 		if capabilities != nil {
 			supported = capabilities.SupportsRuntimeMode(spec.Mode)
 		}
-		if !supported {
+		if !m.defaultConfig.ManagedPolicy.AllowsRuntimeMode(spec.Mode) {
+			item.Disabled, item.Hint = true, "locked by policy"
+		} else if !supported {
 			item.Disabled, item.Hint = true, "unsupported"
 		}
 		items = append(items, item)

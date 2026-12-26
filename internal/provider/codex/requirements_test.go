@@ -205,6 +205,27 @@ func TestCodexRequirementsModeCap(t *testing.T) {
 		}
 	})
 
+	t.Run("managed policy max_runtime_mode intersects with requirements.toml", func(t *testing.T) {
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "requirements.toml")
+		content := "allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]\n"
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		adapter := NewAdapter(Config{
+			RequirementsPaths: []string{path},
+			MaxRuntimeMode:    domain.RuntimeModeAutoAcceptEdits,
+		})
+		modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		want := []domain.RuntimeMode{
+			domain.RuntimeModeApprovalRequired,
+			domain.RuntimeModeAutoAcceptEdits,
+		}
+		if !slices.Equal(modes, want) {
+			t.Fatalf("modes = %v, want %v", modes, want)
+		}
+	})
+
 	t.Run("Probe reflects capped capabilities", func(t *testing.T) {
 		t.Parallel()
 		path := filepath.Join(t.TempDir(), "requirements.toml")

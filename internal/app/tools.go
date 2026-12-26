@@ -43,6 +43,9 @@ func (a *App) ExternalMCPURL() string {
 }
 
 func (a *App) CreateExternalMCPToken(ctx context.Context, label string, scope domain.ExternalMCPScope, ttl time.Duration) (domain.ExternalMCPTokenCreateResult, error) {
+	if !a.Config().ManagedPolicy.AllowsExternalMCP() {
+		return domain.ExternalMCPTokenCreateResult{}, fmt.Errorf("%w: external MCP gateway is disabled by managed policy (mcp.allow_external = false)", config.ErrPolicyViolation)
+	}
 	if !domain.ValidExternalMCPScope(scope) {
 		return domain.ExternalMCPTokenCreateResult{}, fmt.Errorf("invalid MCP scope %q", scope)
 	}
