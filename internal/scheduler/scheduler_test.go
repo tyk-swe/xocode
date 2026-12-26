@@ -5,8 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1914,4 +1919,188 @@ func BenchmarkSchedulerIdleTick(b *testing.B) {
 		sched.tick(ctx)
 	}
 	b.ReportMetric(float64(len(candidates)), "candidate-rows/tick")
+}
+
+func TestScheduledTaskGateScript(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script tests require POSIX sh")
+	}
+
+	t.Run("exit 0 dispatches in project root", func(t *testing.T) {
+		t.Parallel()
+		marker := filepath.Join(t.TempDir(), "gate-cwd.txt")
+		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:     "Run when ready",
+			GateScript: fmt.Sprintf(`pwd > %q && exit 0`, marker),
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		sched.tick(t.Context())
+		if threads := liveThreads(t, h); len(threads) != 1 {
+			t.Fatalf("expected 1 thread after passing gate, got %d", len(threads))
+		}
+		stored, ok, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil || !ok {
+			t.Fatalf("Get: ok=%v err=%v", ok, err)
+		}
+		if stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded || stored.PendingCommandID != "" {
+			t.Fatalf("expected succeeded with cleared pending command, got status=%s pending=%q err=%q", stored.LastRunStatus, stored.PendingCommandID, stored.LastRunError)
+		}
+		rawCwd, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("read gate cwd marker: %v", err)
+		}
+		gotDir, _ := filepath.EvalSymlinks(strings.TrimSpace(string(rawCwd)))
+		wantDir, _ := filepath.EvalSymlinks(h.Project.WorkspaceRoot)
+		if gotDir != wantDir {
+			t.Fatalf("gate cwd = %q, want project workspace %q", gotDir, wantDir)
+		}
+	})
+
+	t.Run("bound thread worktree is preferred working directory", func(t *testing.T) {
+		t.Parallel()
+		worktreeDir := t.TempDir()
+		marker := filepath.Join(t.TempDir(), "wt-cwd.txt")
+		h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+		bound := h.CreateThread("Bound worktree")
+		proj, found, err := h.Store.Projections().Get(t.Context(), bound.Thread.ID)
+		if err != nil || !found {
+			t.Fatalf("Get projection: found=%v err=%v", found, err)
+		}
+		proj.Thread.WorktreePath = worktreeDir
+		if err := h.Store.Projections().Upsert(t.Context(), proj, 1); err != nil {
+			t.Fatalf("Upsert projection: %v", err)
+		}
+		sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+		savedAt := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		sched.clock = func() time.Time { return savedAt }
+		task, err := sched.SaveTask(t.Context(), domain.ScheduledTask{
+			ProjectID:     h.Project.ID,
+			BoundThreadID: &bound.Thread.ID,
+			Prompt:        "Check worktree",
+			GateScript:    fmt.Sprintf(`pwd > %q && exit 0`, marker),
+			Enabled:       true,
+			Schedule:      domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		if err != nil {
+			t.Fatalf("SaveTask: %v", err)
+		}
+		sched.clock = func() time.Time { return savedAt.Add(time.Hour) }
+		sched.tick(t.Context())
+		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded {
+			t.Fatalf("expected succeeded bound run, got %+v err=%v", stored, err)
+		}
+		rawCwd, err := os.ReadFile(marker)
+		if err != nil {
+			t.Fatalf("read worktree cwd marker: %v", err)
+		}
+		gotDir, _ := filepath.EvalSymlinks(strings.TrimSpace(string(rawCwd)))
+		wantDir, _ := filepath.EvalSymlinks(worktreeDir)
+		if gotDir != wantDir {
+			t.Fatalf("gate cwd = %q, want bound thread worktree %q", gotDir, wantDir)
+		}
+	})
+
+	t.Run("non-zero exit skips recurring task and advances next run", func(t *testing.T) {
+		t.Parallel()
+		h, sched, task, due := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:     "Should not dispatch",
+			GateScript: `echo "nothing new" >&2; exit 3`,
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		sched.tick(t.Context())
+		if threads := liveThreads(t, h); len(threads) != 0 {
+			t.Fatalf("expected 0 threads when gate fails, got %d", len(threads))
+		}
+		stored, ok, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil || !ok {
+			t.Fatalf("Get: ok=%v err=%v", ok, err)
+		}
+		if stored.LastRunStatus != domain.ScheduledTaskStatusSkipped {
+			t.Fatalf("lastRunStatus = %q, want %q", stored.LastRunStatus, domain.ScheduledTaskStatusSkipped)
+		}
+		if !strings.Contains(stored.LastRunError, "code 3") || !strings.Contains(stored.LastRunError, "nothing new") {
+			t.Fatalf("lastRunError = %q, want exit code 3 and stderr snippet", stored.LastRunError)
+		}
+		if stored.PendingCommandID != "" || stored.PendingMessageID != "" || stored.ActiveCommandID != "" {
+			t.Fatalf("expected pending fields cleared, got pending=%q msg=%q active=%q", stored.PendingCommandID, stored.PendingMessageID, stored.ActiveCommandID)
+		}
+		if !stored.Enabled || stored.NextRunAt == nil || !stored.NextRunAt.After(due) {
+			t.Fatalf("expected recurring task enabled with NextRunAt after %v, got enabled=%v next=%v", due, stored.Enabled, stored.NextRunAt)
+		}
+	})
+
+	t.Run("non-zero exit disables one-shot task without creating thread", func(t *testing.T) {
+		t.Parallel()
+		runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
+		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:     "One-shot gated",
+			GateScript: "exit 1",
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+		})
+		sched.tick(t.Context())
+		if threads := liveThreads(t, h); len(threads) != 0 {
+			t.Fatalf("expected 0 threads for skipped one-shot task, got %d", len(threads))
+		}
+		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if stored.Enabled || stored.NextRunAt != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSkipped || stored.PendingCommandID != "" {
+			t.Fatalf("expected disabled skipped one-shot task, got %+v", stored)
+		}
+	})
+
+	t.Run("timeout skips dispatch and kills process group", func(t *testing.T) {
+		t.Parallel()
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:     "Should time out in gate",
+			GateScript: fmt.Sprintf(`sleep 30 & echo $! > %q; wait`, pidFile),
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		sched.gateTimeout = 150 * time.Millisecond
+		sched.tick(t.Context())
+		if threads := liveThreads(t, h); len(threads) != 0 {
+			t.Fatalf("expected 0 threads after gate timeout, got %d", len(threads))
+		}
+		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if stored.LastRunStatus != domain.ScheduledTaskStatusSkipped || !strings.Contains(stored.LastRunError, "timed out") || stored.PendingCommandID != "" {
+			t.Fatalf("expected skipped timeout result, got status=%s err=%q pending=%q", stored.LastRunStatus, stored.LastRunError, stored.PendingCommandID)
+		}
+		if rawPID, err := os.ReadFile(pidFile); err == nil {
+			pid := strings.TrimSpace(string(rawPID))
+			if pid != "" {
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					if exec.Command("kill", "-0", pid).Run() != nil {
+						return
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+				t.Fatalf("gate child process %s survived timeout cleanup", pid)
+			}
+		}
+	})
+
+	t.Run("empty or whitespace gate bypasses check and dispatches", func(t *testing.T) {
+		t.Parallel()
+		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+			Prompt:     "Ungated task",
+			GateScript: "   \t  ",
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+		})
+		sched.tick(t.Context())
+		if threads := liveThreads(t, h); len(threads) != 1 {
+			t.Fatalf("expected 1 thread when gate is whitespace-only, got %d", len(threads))
+		}
+		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+		if err != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded {
+			t.Fatalf("expected succeeded run, got %+v err=%v", stored, err)
+		}
+	})
 }

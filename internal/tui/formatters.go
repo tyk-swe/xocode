@@ -290,6 +290,7 @@ func formatScheduleTask(task domain.ScheduledTask) string {
 	if task.ModelSelection.Model != "" {
 		writeField(&b, "Model", task.ModelSelection.Model)
 	}
+	writeField(&b, "Gate script", task.GateScript)
 	if prompt := strings.TrimSpace(task.Prompt); prompt != "" {
 		fmt.Fprintf(&b, "\nPrompt\n%s\n", prompt)
 	}

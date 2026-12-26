@@ -7624,16 +7624,17 @@ func TestStructuredPRIssueAndScheduleDialogsAvoidRawJSONAndJargon(t *testing.T) 
 		ID:           "sch_internal_1",
 		Title:        "Nightly audit",
 		Prompt:       "Check open PRs",
+		GateScript:   "test -f .ready",
 		Enabled:      true,
 		FreshSession: true,
 		Schedule:     domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: int64(time.Hour / time.Millisecond)},
 	}
 	m = m.details(task.Title, formatScheduleTask(task))
-	assertScreen(t, m, []string{"Nightly audit", "Status: Enabled", "Schedule: Every 1h0m0s", "Check open PRs"}, []string{`"scheduledTaskId"`, `"everyMs"`})
+	assertScreen(t, m, []string{"Nightly audit", "Status: Enabled", "Schedule: Every 1h0m0s", "Gate script: test -f .ready", "Check open PRs"}, []string{`"scheduledTaskId"`, `"everyMs"`})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m, _ = m.scheduleForm(task)
-	assertScreen(t, m, []string{"Schedule", "1h0m0s", "yes", "no"}, []string{"RFC3339", "fixed_time JSON"})
+	assertScreen(t, m, []string{"Schedule", "1h0m0s", "Gate script", "test -f .ready", "yes", "no"}, []string{"RFC3339", "fixed_time JSON"})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m, _ = m.openDeleteThread("thr_1")

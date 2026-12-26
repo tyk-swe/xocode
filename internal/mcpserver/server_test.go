@@ -5230,3 +5230,50 @@ func TestPullRequestMergeAndRebaseStackTools(t *testing.T) {
 		t.Fatalf("unexpected success response: err=%v text=%s", err, text)
 	}
 }
+
+func TestScheduleTaskGateScriptSetPreserveClearAndSkip(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script test requires POSIX sh")
+	}
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Scheduler = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+	})
+	_, granted := runningThread(t, h, "Gate caller", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	created := reply[domain.ScheduledTask](t, session, "schedule_task", map[string]any{
+		"prompt":              "Inspect pending items",
+		"gateScript":          "  exit 2  ",
+		"bindToCurrentThread": false,
+		"schedule":            map[string]any{"type": "interval", "everyMs": 60_000},
+	})
+	if created.GateScript != "exit 2" {
+		t.Fatalf("created.GateScript = %q, want %q", created.GateScript, "exit 2")
+	}
+
+	ran := reply[struct {
+		ThreadID      *domain.ThreadID              `json:"threadId"`
+		LastRunStatus domain.ScheduledTaskRunStatus `json:"lastRunStatus"`
+		LastRunError  string                        `json:"lastRunError"`
+	}](t, session, "run_scheduled_task_now", map[string]any{"taskId": string(created.ID)})
+	if ran.ThreadID != nil || ran.LastRunStatus != domain.ScheduledTaskStatusSkipped || !strings.Contains(ran.LastRunError, "code 2") {
+		t.Fatalf("expected skipped run without thread, got %+v", ran)
+	}
+
+	preserved := reply[domain.ScheduledTask](t, session, "schedule_task", map[string]any{
+		"scheduledTaskId": string(created.ID),
+		"title":           "Updated title",
+	})
+	if preserved.GateScript != "exit 2" {
+		t.Fatalf("edit omitting gateScript changed it to %q", preserved.GateScript)
+	}
+
+	cleared := reply[domain.ScheduledTask](t, session, "schedule_task", map[string]any{
+		"scheduledTaskId": string(created.ID),
+		"gateScript":      "",
+	})
+	if cleared.GateScript != "" {
+		t.Fatalf("expected empty gateScript after clearing, got %q", cleared.GateScript)
+	}
+}

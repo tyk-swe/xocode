@@ -27,6 +27,7 @@ type scheduleTaskInput struct {
 	ScheduledTaskID     string                        `json:"scheduledTaskId,omitempty"`
 	ProjectID           string                        `json:"projectId,omitempty"`
 	Prompt              string                        `json:"prompt,omitempty"`
+	GateScript          *string                       `json:"gateScript,omitempty" jsonschema:"Optional shell command run before each scheduled run; non-zero exit skips dispatch. Pass an empty string on edit to clear."`
 	Schedule            *domain.ScheduledTaskSchedule `json:"schedule,omitempty" jsonschema:"Use everyMs for an interval, timeOfDay (HH:mm) and optional weekdays for fixed_time, or runAt in RFC3339 for once."`
 	Title               string                        `json:"title,omitempty"`
 	Enabled             *bool                         `json:"enabled,omitempty"`
@@ -81,7 +82,7 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 	if err != nil {
 		return domain.ScheduledTask{}, err
 	}
-	prepared, err := scheduler.Prepare(ctx, project, caller.Thread, task, scheduler.Edit{Title: input.Title, Prompt: input.Prompt, Schedule: input.Schedule, Enabled: input.Enabled, FreshSession: input.FreshSession, Bind: input.BindToCurrentThread})
+	prepared, err := scheduler.Prepare(ctx, project, caller.Thread, task, scheduler.Edit{Title: input.Title, Prompt: input.Prompt, GateScript: input.GateScript, Schedule: input.Schedule, Enabled: input.Enabled, FreshSession: input.FreshSession, Bind: input.BindToCurrentThread})
 	if err != nil {
 		return domain.ScheduledTask{}, fail(ErrCodeInvalidRequest, err.Error())
 	}
