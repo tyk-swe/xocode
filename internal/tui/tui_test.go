@@ -45,10 +45,14 @@ import (
 type fakeBackend struct {
 	rollbackErr      error
 	published        int
+	prPublishedBody  bool
 	scheduleRequests []scheduler.Request
 	prs              []forge.PRRequest
 	prErr            error
 	prFn             func(forge.PRRequest) (forge.PRResult, error)
+	issues           []forge.IssueRequest
+	issueErr         error
+	signalErr        error
 	suggestions      []prompt.Choice
 	slashCommands    prompt.SlashCommandCatalog
 	WorkspaceOperations
@@ -6301,7 +6305,26 @@ func (f *fakeBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forg
 		pr := forge.PullRequestReadResult{PullRequestIdentity: forge.PullRequestIdentity{URL: in.PR}, HeadSHA: in.ExpectedHeadSHA, DiffPatch: onePatch("demo.txt", "@@ -1,2 +1,3 @@\n-old\n+new\n+extra\n context\n")}
 		return forge.PRResult{PR: &pr}, nil
 	}
-	return forge.PRResult{PublishedComments: f.published}, f.prErr
+	return forge.PRResult{PublishedComments: f.published, PublishedBody: f.prPublishedBody}, f.prErr
+}
+
+func (f *fakeBackend) Issue(_ context.Context, in forge.IssueRequest) (forge.IssueResult, error) {
+	f.issues = append(f.issues, in)
+	return forge.IssueResult{}, f.issueErr
+}
+
+func (f *fakeBackend) FindWorkflowWait(_ context.Context, projectID domain.ProjectID, addr workflow.SignalAddress) (workflow.OpenWait, error) {
+	return workflow.OpenWait{
+		Run:  domain.WorkflowRun{ID: addr.RunID, ProjectID: projectID},
+		Step: domain.WorkflowStep{Name: addr.Wait},
+	}, nil
+}
+
+func (f *fakeBackend) SignalWorkflow(_ context.Context, wait workflow.OpenWait, _ json.RawMessage) (domain.WorkflowRun, error) {
+	if f.signalErr != nil {
+		return domain.WorkflowRun{}, f.signalErr
+	}
+	return domain.WorkflowRun{ID: wait.Run.ID, ProjectID: wait.Run.ProjectID, Status: domain.WorkflowRunRunning}, nil
 }
 
 func TestInlineReviewStaysPrivateUntilConfirmationAndSurvivesFailure(t *testing.T) {
@@ -9939,6 +9962,334 @@ func TestOpenCopyPickerBuildsOnceAndSkipsNavigationRebuilds(t *testing.T) {
 	m = sendKey(t, m, press('9'))
 	if builds != 0 {
 		t.Fatalf("expected /copy pick navigation and typing to skip copyPickerItems rebuilds, got %d", builds)
+	}
+}
+
+func TestBackgroundedPRModalSuccessRefreshAndFailureRecovery(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	key := reviewKey{url: "https://example.org/o/r/pull/9", sha: "head9"}
+	m.reviews = map[reviewKey][]feedback{
+		key: {
+			{text: "first comment"},
+			{text: "second comment"},
+		},
+	}
+	publishReq := forge.PRRequest{
+		Target:          m.target(),
+		Action:          "review",
+		PR:              key.url,
+		ExpectedHeadSHA: key.sha,
+		Verdict:         "comment",
+		Comments: []forge.ReviewLineComment{
+			{Path: "a.go", Line: 1, Body: "first comment"},
+			{Path: "a.go", Line: 2, Body: "second comment"},
+		},
+	}
+
+	m, _ = m.confirmPR(publishReq)
+	m = sendKey(t, m, press(tea.KeyDown))
+	next, opCmd := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(m.dialogs) != 0 || len(m.backgroundOps) != 1 {
+		t.Fatalf("expected backgrounded PR publish, dialogs=%d bgOps=%d", len(m.dialogs), len(m.backgroundOps))
+	}
+
+	m = drainMsg(t, m, opCmd())
+	if len(m.dialogs) != 0 {
+		t.Fatalf("backgrounded PR success must not open modal, got %d dialogs", len(m.dialogs))
+	}
+	if len(m.reviews[key]) != 0 {
+		t.Fatalf("expected backgrounded PR publish success to clear review feedback, got %+v", m.reviews[key])
+	}
+	assertScreen(t, m, []string{"publish 2 comments completed"}, nil)
+
+	m.reviews = map[reviewKey][]feedback{
+		key: {
+			{text: "first comment"},
+			{text: "second comment"},
+		},
+	}
+	fb.published, fb.prErr = 1, errors.New("rate limited")
+	m, _ = m.confirmPR(publishReq)
+	m = sendKey(t, m, press(tea.KeyDown))
+	next, opCmd = m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+
+	if len(m.reviews[key]) != 1 || m.reviews[key][0].text != "second comment" {
+		t.Fatalf("expected partial background PR failure to trim published comment, got %+v", m.reviews[key])
+	}
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected 1 recovery item queued, got %d", len(m.recoveryQueue))
+	}
+	assertScreen(t, m, []string{"publish 2 comments failed", "/recover", "1 to recover /recover"}, nil)
+
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recovery queue", "publish 2 comments"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"publish 1 comment"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	body := "PR body text"
+	fb.published, fb.prPublishedBody, fb.prErr = 0, true, errors.New("vote rejected")
+	reviewReq := forge.PRRequest{Target: m.target(), Action: "review", PR: key.url, Verdict: "request_changes", Body: &body}
+	m, _ = m.confirmPR(reviewReq)
+	m = sendKey(t, m, press(tea.KeyDown))
+	next, opCmd = m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected published-body failure queued, got %d", len(m.recoveryQueue))
+	}
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Confirm review request_changes"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	title := "Add recovery queue"
+	fb.prPublishedBody, fb.prErr = false, errors.New("validation error")
+	createReq := forge.PRRequest{Target: m.target(), Action: "create", Title: &title, Body: &body}
+	m, _ = m.confirmPR(createReq)
+	m = sendKey(t, m, press(tea.KeyDown))
+	next, opCmd = m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"create pull request", "Add recovery queue"}, nil)
+}
+
+func TestBackgroundedIssueModalFailureRecovery(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.issueErr = errors.New("issue tracker offline")
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	req := forge.IssueRequest{
+		Target: m.target(),
+		Action: "create",
+		Title:  "Fix background modal loss",
+		Body:   "Detailed issue description",
+	}
+	m, _ = m.confirmIssue(req, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
+	next, opCmd := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected no modal opened on background issue failure, got %d", len(m.dialogs))
+	}
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected 1 issue recovery item, got %d", len(m.recoveryQueue))
+	}
+	assertScreen(t, m, []string{"create issue failed", "/recover", "1 to recover /recover"}, nil)
+
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recovery queue", "create issue", "Fix background modal loss"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Create issue", "Fix background modal loss"}, nil)
+}
+
+func TestBackgroundedRollbackSuccessRefreshAndFailureRecovery(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"))
+	defer m.Close()
+
+	input := RollbackCheckpointInput{ThreadID: "thr_1", CheckpointID: "cp_1"}
+	restoredDraft := composer.Plain("Restored prompt from turn 1")
+
+	m, opCmd := m.rollbackTo(input, restoredDraft)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m, swCmd := m.selectThread("thr_2")
+	m = runCmd(t, m, swCmd)
+	m = typeText(t, m, "Active typing in thr_2")
+
+	m = drainMsg(t, m, opCmd())
+	if m.composer.Value() != "Active typing in thr_2" {
+		t.Fatalf("background rollback must not clobber thr_2 composer, got %q", m.composer.Value())
+	}
+	stashed, ok := m.threadDrafts["thr_1"]
+	if !ok || stashed.draft.Text() != "Restored prompt from turn 1" {
+		t.Fatalf("expected background rollback draft stashed for thr_1, got %+v (ok=%v)", stashed, ok)
+	}
+	assertScreen(t, m, []string{"Reverting turn completed"}, nil)
+
+	fb.rollbackErr = errors.New("dirty workspace conflict")
+	m, opCmd = m.rollbackTo(input, restoredDraft)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+
+	if len(m.dialogs) != 0 {
+		t.Fatalf("background rollback failure must not open modal, got %d dialogs", len(m.dialogs))
+	}
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected rollback failure queued in /recover, got %d", len(m.recoveryQueue))
+	}
+	if len(m.errorLog) == 0 {
+		t.Fatal("expected rollback failure recorded in errorLog")
+	}
+	assertScreen(t, m, []string{"Reverting turn failed", "/recover"}, nil)
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recovery queue", "Reverting turn"}, nil)
+	m = sendKey(t, m, press('i', tea.ModAlt))
+	assertScreen(t, m, []string{"Reverting turn", "dirty workspace conflict"}, nil)
+}
+
+func TestBackgroundedWorkflowResumeRefreshesAndRecovers(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.workflows["prj_1"] = []WorkflowOverview{{
+		Run: domain.WorkflowRun{ID: "wf_1", ProjectID: "prj_1", WorkflowName: "deploy", Status: domain.WorkflowRunRunning},
+	}}
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"))
+	defer m.Close()
+
+	addr := workflow.SignalAddress{RunID: "wf_1", Wait: "approval"}
+	m, opCmd := m.resumeWait(addr, `{"ok":true}`, false)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	fb.workflows["prj_1"] = []WorkflowOverview{{
+		Run: domain.WorkflowRun{ID: "wf_1", ProjectID: "prj_1", WorkflowName: "deploy", Status: domain.WorkflowRunCompleted},
+	}}
+	m = drainMsg(t, m, opCmd())
+	if len(m.workflows) != 1 || m.workflows[0].Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("expected background resumeWait success to refresh workflows, got %+v", m.workflows)
+	}
+
+	fb.signalErr = errors.New("wait expired")
+	m, opCmd = m.resumeWait(addr, `{"approved":true}`, false)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected failed background resumeWait queued, got %d", len(m.recoveryQueue))
+	}
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Signal JSON", `{"approved":true}`}, nil)
+}
+
+func TestFailedBackgroundPromptsToastsAndRecoverDialogFlows(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Thread.Title = "Auth Refactor"
+	fb.threads["thr_2"].Thread.Title = "Billing Cleanup"
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"))
+	defer m.Close()
+
+	m = typeText(t, m, "In-place failing prompt")
+	m, sendCmd := m.sendDraft(m.composer.Draft(), "In-place failing prompt", "")
+	m = m.withComposer(m.composer.Reset())
+	msg := sendCmd().(actionResultMsg)
+	msg.err = errors.New("temporary outage")
+	m = drainMsg(t, m, msg)
+	if m.composer.Value() != "In-place failing prompt" {
+		t.Fatalf("expected in-place failure to restore composer, got %q", m.composer.Value())
+	}
+	if !strings.Contains(m.toastText, "Auth Refactor") || !strings.Contains(m.toastText, "draft restored") {
+		t.Fatalf("expected thread title and draft restored in toast, got %q", m.toastText)
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "Stashed prompt for thr_1")
+	m, sendCmd = m.sendDraft(m.composer.Draft(), "Stashed prompt for thr_1", "")
+	m = m.withComposer(m.composer.Reset())
+	m, swCmd := m.selectThread("thr_2")
+	m = runCmd(t, m, swCmd)
+	msg = sendCmd().(actionResultMsg)
+	msg.err = errors.New("network blip")
+	m = drainMsg(t, m, msg)
+	if m.threadDrafts["thr_1"].draft.Text() != "Stashed prompt for thr_1" {
+		t.Fatalf("expected prompt stashed into threadDrafts, got %+v", m.threadDrafts["thr_1"])
+	}
+	if !strings.Contains(m.toastText, "Auth Refactor") || !strings.Contains(m.toastText, "draft stashed") {
+		t.Fatalf("expected thread title and draft stashed in toast, got %q", m.toastText)
+	}
+
+	m = typeText(t, m, "Typing in thr_2")
+	m = drainMsg(t, m, actionResultMsg{
+		err:  errors.New("second send failed"),
+		lost: restore{draft: composer.Plain("Colliding prompt for thr_1"), origin: viewOrigin{thread: "thr_1"}, hasOrigin: true, label: "Auth Refactor"},
+	})
+	if m.composer.Value() != "Typing in thr_2" {
+		t.Fatalf("colliding failure must not clobber active composer, got %q", m.composer.Value())
+	}
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected colliding send queued in recoveryQueue, got %d", len(m.recoveryQueue))
+	}
+	if !strings.Contains(m.toastText, "Auth Refactor") || !strings.Contains(m.toastText, "/recover") {
+		t.Fatalf("expected thread title and /recover in toast, got %q", m.toastText)
+	}
+	assertScreen(t, m, []string{"1 to recover /recover"}, nil)
+
+	m = leader(t, m, 'n')
+	m = typeText(t, m, "First bg draft")
+	nextModel, cmd1 := m.Update(press(tea.KeyEnter, tea.ModCtrl))
+	m = nextModel.(Model)
+	m = typeText(t, m, "Still typing second draft")
+	createdMsg := cmd1().(threadCreatedMsg)
+	createdMsg.err = errors.New("create failed")
+	m = drainMsg(t, m, createdMsg)
+	if m.composer.Value() != "Still typing second draft" {
+		t.Fatalf("failed background draft must not clobber composer, got %q", m.composer.Value())
+	}
+	if len(m.recoveryQueue) != 2 {
+		t.Fatalf("expected 2 recovery items, got %d", len(m.recoveryQueue))
+	}
+	if !strings.Contains(m.toastText, "First bg draft") || !strings.Contains(m.toastText, "/recover") {
+		t.Fatalf("expected draft label and /recover in toast, got %q", m.toastText)
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recovery queue", "First bg draft", "Auth Refactor"}, nil)
+
+	m = sendKey(t, m, press('d', tea.ModCtrl))
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected ctrl+d to dismiss newest recovery item, got %d", len(m.recoveryQueue))
+	}
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected restoring thr_1 draft to switch to thr_1, got %q", m.ActiveThreadID())
+	}
+	if m.composer.Value() != "Colliding prompt for thr_1" {
+		t.Fatalf("expected restored colliding prompt in composer, got %q", m.composer.Value())
+	}
+	if len(m.recoveryQueue) != 0 {
+		t.Fatalf("expected recoveryQueue empty after restore, got %d", len(m.recoveryQueue))
+	}
+	assertScreen(t, m, nil, []string{"to recover /recover"})
+
+	for i := range maxRecoveryEntries + 10 {
+		m = m.enqueueRecovery(recoveryItem{title: fmt.Sprintf("item-%d", i), errText: "boom"})
+	}
+	if len(m.recoveryQueue) != maxRecoveryEntries {
+		t.Fatalf("expected recoveryQueue bounded at %d, got %d", maxRecoveryEntries, len(m.recoveryQueue))
+	}
+	if m.recoveryQueue[0].title != "item-10" {
+		t.Fatalf("expected oldest overflow entries dropped, first=%q", m.recoveryQueue[0].title)
 	}
 }
 

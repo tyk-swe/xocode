@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/url"
@@ -256,10 +257,36 @@ func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea
 		targetLines = append(targetLines, "Target state: "+req.State)
 	}
 	return m.confirm(title, strings.Join(targetLines, "\n"), func(m Model) (Model, tea.Cmd) {
-		return operation(m, title, func(ctx context.Context, b Backend) (forge.IssueResult, error) { return b.Issue(ctx, req) }, func(m Model, r forge.IssueResult) (Model, tea.Cmd) {
-			return m.details(title, formatIssueResult(req, r)), nil
-		}, func(m Model, _ forge.IssueResult, err error) (Model, tea.Cmd) {
-			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssue(req, states) })
+		return startOperationWithSpec(m, operationSpec[forge.IssueResult]{
+			title:      title,
+			submitting: true,
+			run:        func(ctx context.Context, b Backend) (forge.IssueResult, error) { return b.Issue(ctx, req) },
+			onSuccessUI: func(m Model, r forge.IssueResult) (Model, tea.Cmd) {
+				return m.details(title, formatIssueResult(req, r)), nil
+			},
+			onFailureUI: func(m Model, _ forge.IssueResult, err error) (Model, tea.Cmd) {
+				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssue(req, states) })
+			},
+			onFailureRecover: func(_ Model, _ forge.IssueResult, err error) *recoveryItem {
+				errText := formatError(err)
+				detailLines := []string{errText}
+				if req.Title != "" {
+					detailLines = append(detailLines, "", "Title: "+req.Title)
+				}
+				if strings.TrimSpace(req.Body) != "" {
+					detailLines = append(detailLines, "", strings.TrimSpace(req.Body))
+				}
+				return &recoveryItem{
+					kind:        recoveryKindOperation,
+					title:       title,
+					target:      cmp.Or(req.Issue, req.Title),
+					errText:     errText,
+					detail:      strings.Join(detailLines, "\n"),
+					actionLabel: "restore",
+					restore:     func(m Model) (Model, tea.Cmd) { return m.editIssue(req, states) },
+					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmIssue(req, states) },
+				}
+			},
 		})
 	})
 }
