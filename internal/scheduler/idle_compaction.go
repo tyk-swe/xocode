@@ -2,6 +2,9 @@ package scheduler
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -59,7 +62,9 @@ func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.Threa
 		if !ok {
 			continue
 		}
-		s.dispatchCompaction(ctx, proj.Thread.ID, run)
+		if !s.dispatchCompaction(ctx, proj.Thread.ID, run) {
+			continue
+		}
 	}
 }
 
@@ -114,7 +119,36 @@ func (s *Scheduler) dispatchCompaction(ctx context.Context, threadID domain.Thre
 		CreatedBy:      domain.ActorSystem,
 		CreationSource: domain.CreationSourceSystem,
 	})
-	return err == nil
+	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return false
+		}
+		slog.WarnContext(ctx, "idle compaction dispatch failed", "thread_id", threadID, "run_id", run.ID, "error", err)
+		if s.claimCompactionFailureNotice(run.ID) {
+			_ = s.runs.RecordSystemNotice(
+				context.WithoutCancel(ctx),
+				threadID,
+				nil,
+				"warning",
+				fmt.Sprintf("Automatic idle compaction failed: %v", err),
+			)
+		}
+		return false
+	}
+	return true
+}
+
+func (s *Scheduler) claimCompactionFailureNotice(runID domain.RunID) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failedCompactions == nil {
+		s.failedCompactions = map[domain.RunID]struct{}{}
+	}
+	if _, already := s.failedCompactions[runID]; already {
+		return false
+	}
+	s.failedCompactions[runID] = struct{}{}
+	return true
 }
 
 func (s *Scheduler) canCompact(instanceID domain.ProviderInstanceID) bool {

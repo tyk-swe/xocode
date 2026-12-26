@@ -5420,3 +5420,78 @@ func TestAdditiveTrackersMultiScopeAndUpdateIssue(t *testing.T) {
 		t.Fatalf("update_issue should be gated behind host-write permissions, got success: %s", text)
 	}
 }
+
+func TestGrantEmitsDeduplicatedStartupNotices(t *testing.T) {
+	t.Parallel()
+	h := testkit.NewScenarioHarness(t)
+	root := h.Project.WorkspaceRoot
+
+	if err := os.WriteFile(filepath.Join(root, config.AgentsFileName), []byte("Root AGENTS rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, config.ClaudeFileName), []byte("Shadowed CLAUDE rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig(t.TempDir())
+	cfg.MCPServers = map[string]domain.MCPServerConfig{
+		"docs": {
+			Enabled: true,
+			Transport: domain.MCPServerTransport{
+				Type: "http",
+				URL:  "https://example.invalid/mcp",
+				Headers: []domain.MCPServerVariable{
+					{Name: "X-Missing", Sensitive: true, SecretRef: "missing-secret-ref"},
+				},
+			},
+		},
+	}
+
+	srv := mcpserver.New(mcpserver.Config{RunDir: t.TempDir()})
+	if err := srv.Serve(mcpserver.Backend{
+		Engine:   h.Engine,
+		Store:    h.Store,
+		Registry: h.Registry,
+		Config:   func() config.Config { return cfg },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+
+	thread := h.CreateThread("Startup notices").Thread
+	sessionID := domain.NewProviderSessionID()
+	req := orchestrator.ToolGrantRequest{
+		SessionID:          sessionID,
+		ThreadID:           thread.ID,
+		ProjectID:          h.Project.ID,
+		Cwd:                root,
+		ProviderInstanceID: h.Mock.InstanceID(),
+		Driver:             domain.DriverACP,
+	}
+	if _, ok := srv.Grant(req); !ok {
+		t.Fatal("first Grant failed")
+	}
+	if _, ok := srv.Grant(req); !ok {
+		t.Fatal("second Grant failed")
+	}
+
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), thread.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection failed: ok=%v err=%v", ok, err)
+	}
+	var mcpNotices, instrNotices int
+	for _, item := range proj.TurnItems {
+		if item.Type != domain.TurnItemSystemNotice {
+			continue
+		}
+		if strings.Contains(item.Text, "MCP server configuration error") && strings.Contains(item.Text, "docs") {
+			mcpNotices++
+		}
+		if strings.Contains(item.Text, "Project instructions warning") && strings.Contains(item.Text, "CLAUDE.md") {
+			instrNotices++
+		}
+	}
+	if mcpNotices != 1 || instrNotices != 1 {
+		t.Fatalf("expected 1 deduplicated MCP notice and 1 instruction warning notice, got mcp=%d instr=%d items=%+v", mcpNotices, instrNotices, proj.TurnItems)
+	}
+}

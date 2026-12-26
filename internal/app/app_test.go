@@ -2754,6 +2754,15 @@ func TestResolveModelSelectionUsesProbeCacheAndInvalidatesOnReload(t *testing.T)
 		if thread.Thread.ModelSelection.InstanceID != "codex" {
 			t.Fatalf("expected thread fallback to codex, got %+v", thread.Thread.ModelSelection)
 		}
+		hasFallbackNotice := slices.ContainsFunc(thread.TurnItems, func(item domain.TurnItem) bool {
+			return item.Type == domain.TurnItemSystemNotice &&
+				item.NoticeLevel == "warning" &&
+				strings.Contains(item.Text, "claude") &&
+				strings.Contains(item.Text, "codex")
+		})
+		if !hasFallbackNotice {
+			t.Fatalf("expected fallback system notice naming claude and codex, got %+v", thread.TurnItems)
+		}
 	}
 	if calls := counting.probeCalls.Load(); calls != 1 {
 		t.Fatalf("expected ResolveModelSelection and CreateThread to reuse probeCache (1 probe), got %d", calls)

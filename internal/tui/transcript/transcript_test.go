@@ -1255,3 +1255,21 @@ func TestToolCallVisibilitySyncParity(t *testing.T) {
 	m = m.Sync(srcFor(proj, config.ToolCallVisibilityShowAll, transcript.SyncHintFull))
 	assertShows(t, plain(m), []string{"Run checks", "Running suite", "$ go test ./...", "$ go vet ./..."}, nil)
 }
+
+func TestOverflowRolloverHandoffTitleIncludesTokenCap(t *testing.T) {
+	t.Parallel()
+	m := show(domain.ThreadProjection{
+		TurnItems: []domain.TurnItem{
+			item("h_overflow", domain.TurnItemHandoff, func(it *domain.TurnItem) {
+				it.HandoffStrategy = domain.HandoffFullThreadSummary
+				it.Reason = domain.HandoffReasonContextOverflow
+				it.HandoffTokenCap = 4000
+				it.Summary = "Summarized earlier turns."
+			}),
+		},
+	}, 100, 24)
+	view := plain(m)
+	assertShows(t, view, []string{
+		"Context overflow rollover (summarized to 4,000-token cap)",
+	}, []string{"Context handed off"})
+}

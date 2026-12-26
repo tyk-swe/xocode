@@ -448,6 +448,8 @@ const (
 	HandoffManualContext            ContextHandoffStrategy = "manual_context"
 )
 
+const HandoffReasonContextOverflow = "context_overflow"
+
 type ContextHandoffStatus string
 
 const (
@@ -1212,6 +1214,7 @@ type TurnItem struct {
 
 	ContextHandoffID *ContextHandoffID      `json:"contextHandoffId,omitempty"`
 	HandoffStrategy  ContextHandoffStrategy `json:"handoffStrategy,omitempty"`
+	HandoffTokenCap  int                    `json:"handoffTokenCap,omitempty"`
 	Summary          string                 `json:"summary,omitempty"`
 	TargetThreadID   *ThreadID              `json:"targetThreadId,omitempty"`
 	ForkSource       *ThreadForkOrigin      `json:"forkSource,omitempty"`

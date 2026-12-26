@@ -65,31 +65,33 @@ type Scheduler struct {
 	compactionConfig func() config.CompactionConfig
 	tickHooks        []TickHook
 
-	mu            sync.Mutex
-	runCtx        context.Context
-	cancel        context.CancelFunc
-	running       map[domain.ScheduledTaskID]bool
-	runningHooks  map[int]bool
-	taskSem       chan struct{}
-	hookSem       chan struct{}
-	deferredTasks atomic.Bool
-	wakeCh        chan struct{}
-	wg            sync.WaitGroup
-	workerWg      sync.WaitGroup
+	mu                sync.Mutex
+	runCtx            context.Context
+	cancel            context.CancelFunc
+	running           map[domain.ScheduledTaskID]bool
+	runningHooks      map[int]bool
+	failedCompactions map[domain.RunID]struct{}
+	taskSem           chan struct{}
+	hookSem           chan struct{}
+	deferredTasks     atomic.Bool
+	wakeCh            chan struct{}
+	wg                sync.WaitGroup
+	workerWg          sync.WaitGroup
 }
 
 func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts ...Option) *Scheduler {
 	s := &Scheduler{
-		store:        st,
-		threads:      threads,
-		runs:         runs,
-		clock:        func() time.Time { return time.Now().UTC() },
-		gateTimeout:  defaultGateTimeout,
-		running:      map[domain.ScheduledTaskID]bool{},
-		runningHooks: map[int]bool{},
-		taskSem:      make(chan struct{}, maxConcurrentTasks),
-		hookSem:      make(chan struct{}, maxConcurrentHooks),
-		wakeCh:       make(chan struct{}, 1),
+		store:             st,
+		threads:           threads,
+		runs:              runs,
+		clock:             func() time.Time { return time.Now().UTC() },
+		gateTimeout:       defaultGateTimeout,
+		running:           map[domain.ScheduledTaskID]bool{},
+		runningHooks:      map[int]bool{},
+		failedCompactions: map[domain.RunID]struct{}{},
+		taskSem:           make(chan struct{}, maxConcurrentTasks),
+		hookSem:           make(chan struct{}, maxConcurrentHooks),
+		wakeCh:            make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(s)

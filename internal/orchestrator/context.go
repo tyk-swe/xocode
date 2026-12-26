@@ -69,6 +69,10 @@ func transferHandoff(proj *domain.ThreadProjection, transfer domain.ContextTrans
 }
 
 func appendTransfer(change *threadChange, transfer domain.ContextTransfer, history domain.ContextHandoff, origin *domain.ThreadForkOrigin) (domain.ContextTransfer, domain.ContextHandoff, error) {
+	return appendTransferWithMeta(change, transfer, history, origin, "", 0)
+}
+
+func appendTransferWithMeta(change *threadChange, transfer domain.ContextTransfer, history domain.ContextHandoff, origin *domain.ThreadForkOrigin, reason string, tokenCap int) (domain.ContextTransfer, domain.ContextHandoff, error) {
 	history.ID = domain.ContextHandoffID(change.id("hnd"))
 	history.ThreadID = transfer.TargetThreadID
 	history.TransferID = &transfer.ID
@@ -87,6 +91,8 @@ func appendTransfer(change *threadChange, transfer domain.ContextTransfer, histo
 			Status:           domain.TurnItemStatusCompleted,
 			ContextHandoffID: &history.ID,
 			HandoffStrategy:  history.Strategy,
+			HandoffTokenCap:  tokenCap,
+			Reason:           reason,
 			Summary:          history.SummaryText,
 			ForkSource:       origin,
 			UpdatedAt:        change.now,
@@ -163,27 +169,40 @@ func conversationRetired(proj *domain.ThreadProjection, instanceID domain.Provid
 }
 
 func (e *Transfers) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection) error {
+	return e.rebuildConversationWithReason(change, instanceID, history, "")
+}
+
+func (e *Transfers) rebuildConversationWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, reason string) error {
 	adapter, err := e.registry.MustGet(instanceID)
 	if err != nil {
 		return err
 	}
-	return e.policy.rebuildConversation(change, instanceID, history, e.effectiveHandoffBudget(adapter.Capabilities()))
+	return e.policy.rebuildConversationWithReason(change, instanceID, history, e.effectiveHandoffBudget(adapter.Capabilities()), reason)
 }
 
 func (p CommandPolicy) rebuildConversation(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
+	return p.rebuildConversationWithReason(change, instanceID, history, budget, "")
+}
+
+func (p CommandPolicy) rebuildConversationWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int, reason string) error {
 	if err := retireConversation(change, instanceID); err != nil {
 		return err
 	}
-	return p.rebuildPendingContext(change, instanceID, history, budget)
+	return p.rebuildPendingContextWithReason(change, instanceID, history, budget, reason)
 }
 
 func (p CommandPolicy) appendHistory(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
+	return p.appendHistoryWithReason(change, instanceID, history, budget, "")
+}
+
+func (p CommandPolicy) appendHistoryWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int, reason string) error {
 	summary := handoff.BuildHandoffAt(&history, nil, budget, change.now)
 	if len(summary.History.Messages) == 0 {
 		return nil
 	}
+	tokenCap := budget / handoff.CharsPerToken
 	threadID := change.proj.Thread.ID
-	_, _, err := appendTransfer(change, domain.ContextTransfer{
+	_, _, err := appendTransferWithMeta(change, domain.ContextTransfer{
 		ID:                       domain.ContextTransferID(change.id("xfr")),
 		Type:                     domain.ContextTransferProviderHandoff,
 		SourceThreadID:           threadID,
@@ -195,15 +214,19 @@ func (p CommandPolicy) appendHistory(change *threadChange, instanceID domain.Pro
 		CreatedBy:                domain.ActorSystem,
 		CreatedAt:                change.now,
 		UpdatedAt:                change.now,
-	}, *summary, nil)
+	}, *summary, nil, reason, tokenCap)
 	return err
 }
 
 func (p CommandPolicy) rebuildPendingContext(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
+	return p.rebuildPendingContextWithReason(change, instanceID, history, budget, "")
+}
+
+func (p CommandPolicy) rebuildPendingContextWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int, reason string) error {
 	if err := supersedeContext(change); err != nil {
 		return err
 	}
-	return p.appendHistory(change, instanceID, history, budget)
+	return p.appendHistoryWithReason(change, instanceID, history, budget, reason)
 }
 
 func historyWithout(proj domain.ThreadProjection, runID domain.RunID) domain.ThreadProjection {

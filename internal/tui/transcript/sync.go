@@ -812,6 +812,8 @@ func hashTurnItem(h *maphash.Hash, item *domain.TurnItem) {
 		writeAnswers(h, item.Answers)
 	case domain.TurnItemHandoff:
 		writeString(h, string(item.HandoffStrategy))
+		writeString(h, item.Reason)
+		writeInt(h, item.HandoffTokenCap)
 		writeString(h, item.Summary)
 		writeString(h, item.Text)
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:

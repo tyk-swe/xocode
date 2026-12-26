@@ -216,6 +216,11 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 			m.freshContext = true
 			return m, m.setToast(toastInfo, "Next prompt starts a new session · esc cancels")
 		}
+		if sc.Name == "compact" && !m.supportsCustomCommand(sc.Name) && !m.supportsCommand(sc.Name) {
+			instance, _, _, _ := m.currentSelectionSnapshot()
+			providerName := cmp.Or(m.providerDisplayName(instance), "The current provider")
+			return m, m.setToast(toastInfo, fmt.Sprintf("%s does not support native /compact. Use /clear for a fresh session or start a new thread.", providerName))
+		}
 		if sc.Name != "clear" && (m.supportsCustomCommand(sc.Name) || m.supportsCommand(sc.Name)) {
 			draft := sc.draft
 			if draft.Empty() {
@@ -260,10 +265,14 @@ func (m Model) availableCommands() []keymap.Command {
 			Slash:    "clear",
 		})
 	}
-	if caps := m.activeCapabilities(); caps != nil && caps.Context.CanCompactContext && !hasSlash("compact") {
+	if !hasSlash("compact") {
+		title := "Compact conversation context"
+		if caps := m.activeCapabilities(); caps == nil || !caps.Context.CanCompactContext {
+			title = "Compact conversation context (unavailable on current provider)"
+		}
 		resolved = append(resolved, keymap.Command{
 			Category: keymap.CategoryPrompt,
-			Title:    "Compact conversation context",
+			Title:    title,
 			Slash:    "compact",
 		})
 	}

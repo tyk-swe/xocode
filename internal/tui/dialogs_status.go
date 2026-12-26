@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/dustin/go-humanize"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -170,6 +172,7 @@ func (m Model) usageStatus() statusSection {
 	}
 	rows := []statusRow{{"Context", context}}
 	if m.activeProj != nil {
+		var cacheExpiry string
 		if usage := contextUsage(m.activeProj); usage != nil {
 			rows = append(rows,
 				statusRow{"Input", tokenCount(usage.InputTokens)},
@@ -177,8 +180,23 @@ func (m Model) usageStatus() statusSection {
 				statusRow{"Output", tokenCount(usage.OutputTokens)},
 				statusRow{"Reasoning", tokenCount(usage.ReasoningOutputTokens)},
 			)
+			if usage.PromptCacheExpiresAt != nil {
+				cacheExpiry = formatCacheExpiry(*usage.PromptCacheExpiresAt, time.Now())
+			}
 		}
+		rows = append(rows, statusRow{"Prompt cache expiry", cmp.Or(cacheExpiry, "not reported")})
 	}
+	comp := m.defaultConfig.Compaction
+	handoffTokenCap := comp.EffectiveHandoffTokenCap()
+	if resolved := handoff.ResolveTokenCap(comp.HandoffTokenCap, m.getenv); resolved > 0 {
+		handoffTokenCap = resolved
+	}
+	rows = append(rows,
+		statusRow{"Idle compaction", string(comp.EffectiveIdleMode())},
+		statusRow{"Auto-compact", humanize.Comma(int64(comp.EffectiveAutoCompactTokens())) + " tokens"},
+		statusRow{"Idle lead", fmt.Sprintf("%ds", int(comp.EffectiveIdleLead().Seconds()))},
+		statusRow{"Handoff token cap", humanize.Comma(int64(handoffTokenCap)) + " tokens"},
+	)
 	rows = append(rows, statusRow{"Cost", cost})
 	if m.usage.report24h != nil && m.usage.report24h.Totals.Turns > 0 {
 		rows = append(rows, statusRow{"Last 24h (all)", formatAggregateSummary(m.usage.report24h.Totals)})
@@ -244,11 +262,21 @@ func (m Model) capabilityStatus() statusSection {
 		{"Steer a run", steeringSupport(*caps)},
 		{"Interrupt", yesNo(caps.Turns.SupportsInterrupt)},
 		{"Native fork", yesNo(caps.Threads.CanForkThread)},
+		{"Native compaction", yesNo(caps.Context.CanCompactContext)},
 		{"Rollback", yesNo(caps.CanRollbackWithConversation())},
 		{"Plan mode", yesNo(caps.SupportsInteractionMode(domain.InteractionModePlan))},
 		{"Subagents", yesNo(caps.Subagents.SupportsSubagents)},
 		{"Permission modes", strings.Join(modes, ", ")},
 	}}
+}
+
+func formatCacheExpiry(expiresAt, now time.Time) string {
+	formatted := expiresAt.Local().Format("15:04:05")
+	delta := expiresAt.Sub(now).Round(time.Second)
+	if delta > 0 {
+		return fmt.Sprintf("%s (in %s)", formatted, delta)
+	}
+	return fmt.Sprintf("%s (expired %s ago)", formatted, -delta)
 }
 
 func yesNo(b bool) string {

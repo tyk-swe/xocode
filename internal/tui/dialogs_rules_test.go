@@ -105,6 +105,19 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 	if !strings.Contains(codexView, "native") {
 		t.Fatalf("expected /instructions to label AGENTS.md as native for Codex, got:\n%s", codexView)
 	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	if err := os.WriteFile(filepath.Join(repoDir, config.ClaudeFileName), []byte("Shadowed rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m = typeText(t, m, "/rules")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	warnView := ansi.Strip(m.View().Content)
+	for _, want := range []string{"Warnings (1)", "CLAUDE.md", "AGENTS.md"} {
+		if !strings.Contains(warnView, want) {
+			t.Fatalf("expected /rules to display shadowed CLAUDE.md warning (%q), got:\n%s", want, warnView)
+		}
+	}
 }
 
 func TestWorkflowToolsDisplaysWorkflowWebhooks(t *testing.T) {

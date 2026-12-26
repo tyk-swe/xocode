@@ -386,12 +386,17 @@ func (w *Runs) prepareTurnSession(
 			})
 			if shouldFallbackToPortableOnResumeError(err, crossInstanceReattach) || (!rolledOver && provider.IsContextOverflowError(err)) {
 				resumeErr := err
+				overflowResume := !crossInstanceReattach && provider.IsContextOverflowError(resumeErr)
 				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 					history := historyWithout(*change.proj, run.ID)
 					if restarted {
 						history = historyWithoutMessage(*change.proj, promptID)
 					}
-					if err := w.transfersService.rebuildConversation(change, modelSel.InstanceID, history); err != nil {
+					reason := ""
+					if overflowResume {
+						reason = domain.HandoffReasonContextOverflow
+					}
+					if err := w.transfersService.rebuildConversationWithReason(change, modelSel.InstanceID, history, reason); err != nil {
 						return err
 					}
 					if crossInstanceReattach {
@@ -404,6 +409,20 @@ func (w *Runs) prepareTurnSession(
 							Text:      fmt.Sprintf("Native resume on %s failed (%v); fell back to portable context handoff.", modelSel.InstanceID, resumeErr),
 							UpdatedAt: change.now,
 						}, &run.ID, nil)
+					}
+					if overflowResume {
+						return change.emitItem(domain.TurnItem{
+							ID:          domain.NewTurnItemID(),
+							Type:        domain.TurnItemSystemNotice,
+							ThreadID:    proj.Thread.ID,
+							RunID:       &run.ID,
+							Status:      domain.TurnItemStatusCompleted,
+							Text:        "Context window overflowed while resuming the session; summarized earlier history and started a fresh session.",
+							NoticeLevel: "warning",
+							CreatedBy:   domain.ActorSystem,
+							CompletedAt: &change.now,
+							UpdatedAt:   change.now,
+						})
 					}
 					return nil
 				}); err != nil {
@@ -433,7 +452,21 @@ func (w *Runs) rolloverConversation(
 		if restarted {
 			history = historyWithoutMessage(*change.proj, promptID)
 		}
-		return w.transfersService.rebuildConversation(change, instanceID, history)
+		if err := w.transfersService.rebuildConversationWithReason(change, instanceID, history, domain.HandoffReasonContextOverflow); err != nil {
+			return err
+		}
+		return change.emitItem(domain.TurnItem{
+			ID:          domain.NewTurnItemID(),
+			Type:        domain.TurnItemSystemNotice,
+			ThreadID:    threadID,
+			RunID:       &runID,
+			Status:      domain.TurnItemStatusCompleted,
+			Text:        "Context window capacity reached; summarized earlier history into a fresh session before sending the turn.",
+			NoticeLevel: "warning",
+			CreatedBy:   domain.ActorSystem,
+			CompletedAt: &change.now,
+			UpdatedAt:   change.now,
+		})
 	})
 }
 
@@ -454,7 +487,21 @@ func (w *Runs) rolloverConversationForRetry(
 		if restarted {
 			history = historyWithoutMessage(*change.proj, promptID)
 		}
-		if err := w.transfersService.rebuildConversation(change, instanceID, history); err != nil {
+		if err := w.transfersService.rebuildConversationWithReason(change, instanceID, history, domain.HandoffReasonContextOverflow); err != nil {
+			return err
+		}
+		if err := change.emitItem(domain.TurnItem{
+			ID:          domain.NewTurnItemID(),
+			Type:        domain.TurnItemSystemNotice,
+			ThreadID:    threadID,
+			RunID:       &runID,
+			Status:      domain.TurnItemStatusCompleted,
+			Text:        "Context window overflowed; summarized earlier conversation history and retrying the turn.",
+			NoticeLevel: "warning",
+			CreatedBy:   domain.ActorSystem,
+			CompletedAt: &change.now,
+			UpdatedAt:   change.now,
+		}); err != nil {
 			return err
 		}
 		currentRun := findRun(change.proj, runID)

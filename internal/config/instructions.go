@@ -60,15 +60,28 @@ type InstructionSource struct {
 	Truncated bool            `json:"truncated,omitempty"`
 }
 
+const (
+	InstructionWarningUnreadableFile   = "unreadable_file"
+	InstructionWarningWalkError        = "walk_error"
+	InstructionWarningShadowedClaudeMD = "shadowed_claude_md"
+)
+
+type InstructionWarning struct {
+	Code    string `json:"code"`
+	Path    string `json:"path,omitempty"`
+	Message string `json:"message"`
+}
+
 type ResolvedInstructions struct {
-	WorkspaceRoot string              `json:"workspaceRoot,omitempty"`
-	Cwd           string              `json:"cwd,omitempty"`
-	Sources       []InstructionSource `json:"sources,omitempty"`
-	TotalBytes    int                 `json:"totalBytes"`
-	IncludedBytes int                 `json:"includedBytes"`
-	MaxBytes      int                 `json:"maxBytes"`
-	Truncated     bool                `json:"truncated"`
-	GlobCapped    bool                `json:"globCapped,omitempty"`
+	WorkspaceRoot string               `json:"workspaceRoot,omitempty"`
+	Cwd           string               `json:"cwd,omitempty"`
+	Sources       []InstructionSource  `json:"sources,omitempty"`
+	Warnings      []InstructionWarning `json:"warnings,omitempty"`
+	TotalBytes    int                  `json:"totalBytes"`
+	IncludedBytes int                  `json:"includedBytes"`
+	MaxBytes      int                  `json:"maxBytes"`
+	Truncated     bool                 `json:"truncated"`
+	GlobCapped    bool                 `json:"globCapped,omitempty"`
 }
 
 func (r ResolvedInstructions) ToProviderBundle() provider.InstructionBundle {
@@ -143,17 +156,26 @@ func ResolveInstructions(input ResolveInstructionsInput) (ResolvedInstructions, 
 				})
 			}
 			if len(repoCfg.Instructions.Globs) > 0 {
-				matched, capped, err := expandRepoInstructionGlobs(root, canonicalRoot, repoCfg.Instructions.Globs)
+				matched, capped, walkWarnings, err := expandRepoInstructionGlobs(root, canonicalRoot, repoCfg.Instructions.Globs)
 				if err != nil {
 					return result, err
 				}
 				result.GlobCapped = capped
+				result.Warnings = append(result.Warnings, walkWarnings...)
 				for _, match := range matched {
 					if _, dup := seenPaths[match.realPath]; dup {
 						continue
 					}
 					content, fileTruncated, err := readTrimmedFile(match.realPath, MaxInstructionFileBytes)
-					if err != nil || content == "" {
+					if err != nil {
+						result.Warnings = append(result.Warnings, InstructionWarning{
+							Code:    InstructionWarningUnreadableFile,
+							Path:    match.relPath,
+							Message: fmt.Sprintf("Skipped unreadable instruction file %s: %v", match.relPath, err),
+						})
+						continue
+					}
+					if content == "" {
 						continue
 					}
 					seenPaths[match.realPath] = struct{}{}
@@ -194,14 +216,22 @@ func addHierarchicalFile(result *ResolvedInstructions, seenPaths map[string]stru
 		}
 	}
 
+	claudePath := filepath.Join(dir, ClaudeFileName)
 	if !agentsAdded {
-		claudePath := filepath.Join(dir, ClaudeFileName)
 		if src, realPath, ok := loadWorkspaceInstructionFile(root, canonicalRoot, claudePath, InstructionKindClaudeMD); ok {
 			if _, dup := seenPaths[realPath]; !dup {
 				seenPaths[realPath] = struct{}{}
 				result.Sources = append(result.Sources, src)
 			}
 		}
+	} else if info, err := os.Stat(claudePath); err == nil && info.Mode().IsRegular() {
+		claudeLabel := instructionLabel(root, claudePath)
+		agentsLabel := instructionLabel(root, agentsPath)
+		result.Warnings = append(result.Warnings, InstructionWarning{
+			Code:    InstructionWarningShadowedClaudeMD,
+			Path:    claudeLabel,
+			Message: fmt.Sprintf("%s is ignored because %s takes precedence", claudeLabel, agentsLabel),
+		})
 	}
 
 	overridePath := filepath.Join(dir, AgentsOverrideFileName)
@@ -229,21 +259,25 @@ func loadWorkspaceInstructionFile(root, canonicalRoot, absPath string, kind Inst
 	if err != nil || content == "" {
 		return InstructionSource{}, "", false
 	}
+	return InstructionSource{
+		Tier:      TierRepo,
+		Kind:      kind,
+		Label:     instructionLabel(root, absPath),
+		Path:      absPath,
+		Content:   content,
+		Bytes:     len(content),
+		Truncated: fileTruncated,
+	}, realPath, true
+}
+
+func instructionLabel(root, absPath string) string {
 	label := filepath.Base(absPath)
 	if root != "" {
 		if rel, err := filepath.Rel(root, absPath); err == nil && !strings.HasPrefix(rel, "..") {
 			label = filepath.ToSlash(rel)
 		}
 	}
-	return InstructionSource{
-		Tier:      TierRepo,
-		Kind:      kind,
-		Label:     label,
-		Path:      absPath,
-		Content:   content,
-		Bytes:     len(content),
-		Truncated: fileTruncated,
-	}, realPath, true
+	return label
 }
 
 type globMatch struct {
@@ -290,16 +324,23 @@ func dirExplicitlyTargeted(dirSegs []string, patterns []compiledGlobPattern) boo
 	return false
 }
 
-func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) ([]globMatch, bool, error) {
+func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) ([]globMatch, bool, []InstructionWarning, error) {
 	if len(patterns) == 0 {
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
 	compiled := compileGlobPatterns(patterns)
 	var matches []globMatch
+	var warnings []InstructionWarning
 	seen := make(map[string]struct{})
 	capped := false
 	walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
+			rel := instructionLabel(root, p)
+			warnings = append(warnings, InstructionWarning{
+				Code:    InstructionWarningWalkError,
+				Path:    rel,
+				Message: fmt.Sprintf("Skipped unreadable path %s while expanding instruction globs: %v", rel, err),
+			})
 			return nil
 		}
 		if d.IsDir() {
@@ -360,12 +401,12 @@ func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) (
 		return nil
 	})
 	if walkErr != nil {
-		return nil, false, walkErr
+		return nil, false, warnings, walkErr
 	}
 	slices.SortFunc(matches, func(a, b globMatch) int {
 		return cmp.Compare(a.relPath, b.relPath)
 	})
-	return matches, capped, nil
+	return matches, capped, warnings, nil
 }
 
 func matchGlob(pattern, name string) bool {
