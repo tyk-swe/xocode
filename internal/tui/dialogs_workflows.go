@@ -11,6 +11,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -50,14 +51,14 @@ func (m Model) showWorkflows(args []string) (Model, tea.Cmd) {
 }
 
 func (m Model) openWorkflows() (Model, tea.Cmd) {
-	resume := keyAction("alt+g", "resume", false, func(m Model, selected string) (Model, tea.Cmd) {
+	resume := keyAction(keymap.DialogResume, "resume", false, func(m Model, selected string) (Model, tea.Cmd) {
 		workflow, ok := m.findWorkflow(domain.WorkflowRunID(selected))
 		if !ok || !domain.CanResumeWorkflowRun(workflow.Run.Status) {
 			return m, m.setToast(toastError, "That workflow run cannot be resumed")
 		}
 		return m, m.resumeWorkflowCmd(workflow.Run.ID)
 	})
-	cancel := keyAction("alt+x", "cancel", true, func(m Model, selected string) (Model, tea.Cmd) {
+	cancel := keyAction(keymap.DialogCancel, "cancel", true, func(m Model, selected string) (Model, tea.Cmd) {
 		workflow, ok := m.findWorkflow(domain.WorkflowRunID(selected))
 		if !ok || domain.IsWorkflowRunTerminal(workflow.Run.Status) {
 			return m, m.setToast(toastError, "That workflow run cannot be cancelled")
@@ -67,9 +68,9 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 	m, cmd := m.openList("Workflows", dialog.Large, listSource{
 		domains: domainWorkflows | domainThreadProj | domainTheme,
 		items:   Model.workflowItems,
-		note:    func(Model) string { return "alt+t · store, hooks, filters and signals" },
+		note:    func(Model) string { return keymap.DialogTools + " · store, hooks, filters and signals" },
 		empty:   "No workflow runs or definitions",
-	}, resume, cancel, modelAction("alt+t", "tools", Model.workflowTools))
+	}, resume, cancel, modelAction(keymap.DialogTools, "tools", Model.workflowTools))
 	if project := m.activeProjectID(); project != "" {
 		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project), m.loadWorkflowDefsCmd(project))
 	}

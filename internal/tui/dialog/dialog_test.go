@@ -243,3 +243,50 @@ func TestEditorPaletteStylingAndThemedFooter(t *testing.T) {
 		t.Fatal("expected editor rendering to change when switching from dark to light palette")
 	}
 }
+
+func TestSelectRoutesReservedReadlineKeysToInputBeforeActions(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+	items := []Item[string]{
+		{Key: "one", Title: "Alpha Beta"},
+		{Key: "two", Title: "Gamma Delta"},
+	}
+	actions := []Action[string]{
+		{Key: "ctrl+d", Label: "delete", Intent: func(string) string { return "action:ctrl+d" }},
+		{Key: "ctrl+f", Label: "find", Intent: func(string) string { return "action:ctrl+f" }},
+		{Key: "alt+b", Label: "back", Intent: func(string) string { return "action:alt+b" }},
+		{Key: "alt+x", Label: "cancel", Intent: func(string) string { return "action:alt+x" }},
+	}
+	sel, _ := NewSelect(ui.Dark(), "Test Picker", Medium, items, actions...)
+	var cur Dialog[string] = sel
+
+	for _, r := range "alpha beta" {
+		var res Result[string]
+		cur, _, res = cur.Update(tea.KeyPressMsg{Code: r, Text: string(r)}, screen)
+		if res.Chosen || res.Close {
+			t.Fatalf("typing %q should not fire an action or close: %+v", string(r), res)
+		}
+	}
+
+	var res Result[string]
+	cur, _, res = cur.Update(tea.KeyPressMsg{Code: 'b', Mod: tea.ModAlt}, screen)
+	if res.Chosen {
+		t.Fatalf("alt+b must edit query instead of firing action, got %+v", res)
+	}
+	cur, _, res = cur.Update(tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl}, screen)
+	if res.Chosen {
+		t.Fatalf("ctrl+f must edit query instead of firing action, got %+v", res)
+	}
+	cur, _, res = cur.Update(tea.KeyPressMsg{Code: 'd', Mod: tea.ModCtrl}, screen)
+	if res.Chosen {
+		t.Fatalf("ctrl+d must edit query instead of firing action, got %+v", res)
+	}
+	if got := cur.(Select[string]).Query(); got != "alpha bta" {
+		t.Fatalf("expected alt+b, ctrl+f, ctrl+d to delete 'e' in \"alpha beta\", got %q", got)
+	}
+
+	cur, _, res = cur.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModAlt}, screen)
+	if !res.Chosen || res.Intent != "action:alt+x" {
+		t.Fatalf("non-readline action alt+x should still fire, got %+v", res)
+	}
+}

@@ -12,6 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 const (
@@ -33,9 +34,9 @@ func (m Model) openModels() (Model, tea.Cmd) {
 	m.expandLegacyModels = m.currentModelIsLegacy()
 	m.bumpDomain(domainProviders)
 	actions := []dialog.Action[intent]{
-		keyAction("alt+b", "favorite", false, Model.toggleFavoriteForKey),
-		keyAction("ctrl+t", "effort", false, Model.openEffortForKey),
-		modelAction("alt+l", "refresh", func(m Model) (Model, tea.Cmd) {
+		keyAction(keymap.DialogFavorite, "favorite", false, Model.toggleFavoriteForKey),
+		keyAction(keymap.DialogEffort, "effort", false, Model.openEffortForKey),
+		modelAction(keymap.DialogRefresh, "refresh", func(m Model) (Model, tea.Cmd) {
 			m.discoveringModels = true
 			m.bumpDomain(domainProviders)
 			return m, m.discoverModelsCmd()
@@ -43,10 +44,10 @@ func (m Model) openModels() (Model, tea.Cmd) {
 	}
 	if !m.hasAvailableProvider() {
 		actions = append(actions,
-			modelAction("ctrl+g", "connect", func(m Model) (Model, tea.Cmd) {
+			modelAction(keymap.DialogConnect, "connect", func(m Model) (Model, tea.Cmd) {
 				return m.popDialog().openConnect()
 			}),
-			modelAction("ctrl+d", "doctor", func(m Model) (Model, tea.Cmd) {
+			modelAction(keymap.DialogDoctor, "doctor", func(m Model) (Model, tea.Cmd) {
 				return m.popDialog().openDoctor()
 			}),
 		)
@@ -104,7 +105,7 @@ func (m Model) modelItems() []dialog.Item[intent] {
 	if len(m.providers) == 0 {
 		return append(status, dialog.Item[intent]{
 			Title:       "No provider available",
-			Description: "ctrl+g to connect · ctrl+d for doctor",
+			Description: keymap.DialogConnect + " to connect · " + keymap.DialogDoctor + " for doctor",
 			Disabled:    true,
 		})
 	}
@@ -116,7 +117,7 @@ func (m Model) modelItems() []dialog.Item[intent] {
 	}
 	if len(favorites) == 0 {
 		favorites = []dialog.Item[intent]{{
-			Tabs: []string{favoritesTab}, Title: "No favorites yet", Description: "alt+b stars a model",
+			Tabs: []string{favoritesTab}, Title: "No favorites yet", Description: keymap.DialogFavorite + " stars a model",
 			Disabled: true, BrowseOnly: true,
 		}}
 	}
@@ -592,8 +593,8 @@ func (m Model) openPermissions() (Model, tea.Cmd) {
 			items:   Model.permissionItems,
 			note:    Model.permissionDialogNote,
 		},
-		modelAction("ctrl+a", "add rule", Model.openAddPermissionRule),
-		keyAction("ctrl+d", "delete rule", true, Model.deletePermissionRuleByKey),
+		modelAction(keymap.DialogAdd, "add rule", Model.openAddPermissionRule),
+		keyAction(keymap.DialogCancel, "delete rule", true, Model.deletePermissionRuleByKey),
 	)
 	return m, tea.Batch(dialogCmd, m.loadPermissionRulesCmd(m.activeProjectID()))
 }
@@ -616,7 +617,7 @@ func (m Model) permissionDialogNote() string {
 			return "Note: this provider may enforce its own permissions; xocode rules only apply to intercepted prompts."
 		}
 	}
-	return "ctrl+a add rule · ctrl+d delete rule"
+	return keymap.DialogAdd + " add rule · " + keymap.DialogCancel + " delete rule"
 }
 
 func (m Model) permissionItems() []dialog.Item[intent] {
@@ -732,7 +733,7 @@ func (m Model) openPermissionRuleDetails(resolved domain.ResolvedPermissionRule)
 	if resolved.Tier == domain.PermissionRuleTierRepo {
 		lines = append(lines, "", "Repository rules are defined in xocode.toml and cannot be deleted here.")
 	} else {
-		lines = append(lines, "", "Press esc to return, or ctrl+d in the permissions list to delete this rule.")
+		lines = append(lines, "", "Press esc to return, or "+keymap.DialogCancel+" in the permissions list to delete this rule.")
 	}
 	return m.details("Permission rule: "+resolved.Rule.DisplayName(), strings.Join(lines, "\n"))
 }

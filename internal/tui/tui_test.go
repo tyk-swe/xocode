@@ -3004,7 +3004,12 @@ func TestSidebarDocksOnWideTerminalsAndOverlaysNarrowOnes(t *testing.T) {
 
 	m = leader(t, m, 'b')
 	m = typeText(t, m, "hello")
-	assertScreen(t, m, []string{"hello"}, []string{section})
+	assertScreen(t, m, []string{section}, []string{"hello"})
+	if got := m.composer.Value(); got != "" {
+		t.Fatalf("unrecognized keys while sidebar is overlaid must not leak into composer, got %q", got)
+	}
+	m = sendKey(t, m, press('q'))
+	assertScreen(t, m, nil, []string{section})
 }
 
 func TestSidebarHidesUnknownUsageAndEmptySections(t *testing.T) {
@@ -3843,14 +3848,14 @@ func TestThreadsDialogManagesThreads(t *testing.T) {
 	if !slices.Contains(fb.archivedThreads, domain.ThreadID("thr_3")) || line("Finished Cleanup") >= 0 {
 		t.Fatalf("expected the archived thread hidden:\n%s", screen(m))
 	}
-	ctrl('l')
+	m = sendKey(t, m, press('a', tea.ModAlt))
 	if header, row := line("Archived"), line("Finished Cleanup"); header < 0 || row <= header {
 		t.Fatalf("expected archived threads listed on request:\n%s", screen(m))
 	}
 
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = leader(t, m, 'l')
-	ctrl('g')
+	m = sendKey(t, m, press('g', tea.ModAlt))
 	if line("Today") >= 0 || line("xocode") < 0 {
 		t.Fatalf("expected threads grouped by project:\n%s", screen(m))
 	}
@@ -4171,7 +4176,7 @@ func TestStrictFrameWidthAndHeightInvariantsAndMouseHitTesting(t *testing.T) {
 	defer m.Close()
 
 	m = clickOn(t, m, "Claude Sonnet 4")
-	if !strings.Contains(screen(m), "favorite alt+b") {
+	if !strings.Contains(screen(m), "favorite alt+s") {
 		t.Fatalf("expected clicking the model name to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -4573,7 +4578,7 @@ func TestModelSelectionUXShortcutsMouseSlashAndFreshDraft(t *testing.T) {
 
 	m = typeText(t, m, "/provider")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if !strings.Contains(screen(m), "favorite alt+b") {
+	if !strings.Contains(screen(m), "favorite alt+s") {
 		t.Fatalf("expected one Enter on the /provider popup to open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -4703,11 +4708,11 @@ func TestQueuedRowOpensTheQueueAndEditingKeepsTheDraft(t *testing.T) {
 
 	m = clickOn(t, m, "2 queued")
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('x', tea.ModAlt))
 	if len(fb.cancelledQueuedRuns) != 0 {
 		t.Fatalf("one press must not cancel, got %v", fb.cancelledQueuedRuns)
 	}
-	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('x', tea.ModAlt))
 	if !slices.Equal(fb.cancelledQueuedRuns, []domain.RunID{"run_q_2"}) {
 		t.Fatalf("expected the selected prompt to be cancelled, got %v", fb.cancelledQueuedRuns)
 	}
@@ -4761,7 +4766,7 @@ func TestHeldQueueIsShownInQueueOrderAndCanBeResumedStartedAndReordered(t *testi
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyUp, tea.ModShift))
 	m = sendKey(t, m, press(tea.KeyDown, tea.ModShift))
-	m = sendKey(t, m, press('g', tea.ModCtrl))
+	m = sendKey(t, m, press('r', tea.ModAlt))
 	m = sendKey(t, m, press('g', tea.ModAlt))
 	want := []string{
 		"move run_q_2 before run_q_3",
@@ -4838,7 +4843,7 @@ func TestComposerDetailsStayClickableOnNarrowWidth(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = clickOn(t, m, "claude-very")
-	if !strings.Contains(screen(m), "favorite alt+b") || m.draft.InteractionMode != domain.InteractionModePlan {
+	if !strings.Contains(screen(m), "favorite alt+s") || m.draft.InteractionMode != domain.InteractionModePlan {
 		t.Fatalf("clicking the model must only open the models dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
@@ -5824,9 +5829,9 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	m = typeText(t, m, "/checkpoints")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Checkpoints", "#1", "+45 -12", "cccc3333dd", "#0 Baseline"}, nil)
-	m = sendKey(t, m, press('f', tea.ModAlt))
+	m = sendKey(t, m, press('k', tea.ModAlt))
 	if len(fb.forkInputs) != 1 || fb.forkInputs[0].SourcePoint.Type != "checkpoint" {
-		t.Fatalf("alt+f in checkpoints dialog must fork from checkpoint, got %+v", fb.forkInputs)
+		t.Fatalf("alt+k in checkpoints dialog must fork from checkpoint, got %+v", fb.forkInputs)
 	}
 
 	subRunID := domain.RunID("run_sub_active")
@@ -8136,20 +8141,20 @@ func TestUnifiedSwitcherTabsDynamicFooterAndRowActions(t *testing.T) {
 	}
 
 	m = sendKey(t, m, press('o', tea.ModCtrl))
-	assertScreen(t, m, []string{"Threads", "Projects", "actions alt+m", "project:OFF", "archived:OFF", "group:OFF"}, []string{"matches ctrl+f"})
-	checkFooterOneLine("default", "actions alt+m", "move ⇧↑", "⇧↓", "project:OFF alt+o", "archived:OFF ctrl+l", "group:OFF ctrl+g")
+	assertScreen(t, m, []string{"Threads", "Projects", "actions alt+m", "project:OFF", "archived:OFF", "group:OFF"}, []string{"matches alt+v"})
+	checkFooterOneLine("default", "actions alt+m", "move ⇧↑", "⇧↓", "project:OFF alt+p", "archived:OFF alt+a", "group:OFF alt+g")
 
-	m = sendKey(t, m, press('f', tea.ModCtrl))
+	m = sendKey(t, m, press('v', tea.ModAlt))
 	assertScreen(t, m, nil, []string{"Enter a search query first"})
 
-	m = sendKey(t, m, press('g', tea.ModCtrl))
+	m = sendKey(t, m, press('g', tea.ModAlt))
 	assertScreen(t, m, []string{"group:ON"}, []string{"move ⇧↑", "⇧↓"})
-	checkFooterOneLine("grouped", "actions alt+m", "project:OFF alt+o", "archived:OFF ctrl+l", "group:ON ctrl+g")
-	m = sendKey(t, m, press('g', tea.ModCtrl))
+	checkFooterOneLine("grouped", "actions alt+m", "project:OFF alt+p", "archived:OFF alt+a", "group:ON alt+g")
+	m = sendKey(t, m, press('g', tea.ModAlt))
 
 	m = typeText(t, m, "SQLite")
-	assertScreen(t, m, []string{"matches ctrl+f"}, []string{"move ⇧↑", "⇧↓"})
-	checkFooterOneLine("filtered", "actions alt+m", "matches ctrl+f", "project:OFF alt+o", "archived:OFF ctrl+l", "group:OFF ctrl+g")
+	assertScreen(t, m, []string{"matches alt+v"}, []string{"move ⇧↑", "⇧↓"})
+	checkFooterOneLine("filtered", "actions alt+m", "matches alt+v", "project:OFF alt+p", "archived:OFF alt+a", "group:OFF alt+g")
 
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = leader(t, m, 'l')
@@ -10406,9 +10411,9 @@ func TestFailedBackgroundPromptsToastsAndRecoverDialogFlows(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Recovery queue", "First bg draft", "Auth Refactor"}, nil)
 
-	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('x', tea.ModAlt))
 	if len(m.recoveryQueue) != 1 {
-		t.Fatalf("expected ctrl+d to dismiss newest recovery item, got %d", len(m.recoveryQueue))
+		t.Fatalf("expected alt+x to dismiss newest recovery item, got %d", len(m.recoveryQueue))
 	}
 
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -10543,6 +10548,173 @@ func TestLiveVCSUpdateRefreshesStatusAndOpenWorkingDiff(t *testing.T) {
 	assertScreen(t, m, []string{"+ v2"}, nil)
 }
 
+func TestSelectDialogActionsRespectKeymapInvariants(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	fbNoProv := newFakeBackend()
+	for i := range fbNoProv.providers {
+		fbNoProv.providers[i].Available = false
+	}
+	mNoProv := bootModel(t, fbNoProv, 140, 40)
+	defer mNoProv.Close()
+
+	mWithRecovery := m.enqueueRecovery(recoveryItem{title: "Failed draft", errText: "boom"})
+
+	cases := []struct {
+		name string
+		open func() (Model, tea.Cmd)
+	}{
+		{name: "openModels", open: m.openModels},
+		{name: "openModels(no-provider)", open: mNoProv.openModels},
+		{name: "openPermissions", open: m.openPermissions},
+		{name: "openConnect", open: m.openConnect},
+		{name: "openLogin", open: func() (Model, tea.Cmd) { return m.openLogin("") }},
+		{name: "openMCP", open: m.openMCP},
+		{name: "openQueued", open: m.openQueued},
+		{name: "openWorkflows", open: m.openWorkflows},
+		{name: "openCheckpoints", open: m.openCheckpoints},
+		{name: "openThreads", open: m.openThreads},
+		{name: "openRecoveryQueue", open: mWithRecovery.openRecoveryQueue},
+	}
+
+	byDialog := make(map[string][]dialog.Action[intent], len(cases))
+	for _, tc := range cases {
+		opened, _ := tc.open()
+		if len(opened.dialogs) == 0 {
+			t.Fatalf("%s did not open a dialog", tc.name)
+		}
+		list, ok := opened.dialogs[len(opened.dialogs)-1].(listDialog)
+		if !ok {
+			t.Fatalf("%s opened %T, want listDialog", tc.name, opened.dialogs[len(opened.dialogs)-1])
+		}
+		actions := list.Actions()
+		byDialog[tc.name] = actions
+		keys := make([]string, len(actions))
+		for i, a := range actions {
+			keys[i] = a.Key
+		}
+		if problems := keymap.ValidateSelectActions(tc.name, keys); len(problems) > 0 {
+			t.Fatalf("%s failed action key validation:\n%s", tc.name, strings.Join(problems, "\n"))
+		}
+	}
+
+	findAction := func(dialogName, label string) dialog.Action[intent] {
+		t.Helper()
+		for _, a := range byDialog[dialogName] {
+			if a.Label == label {
+				return a
+			}
+		}
+		t.Fatalf("%s missing action %q", dialogName, label)
+		return dialog.Action[intent]{}
+	}
+
+	for _, name := range []string{"openQueued", "openWorkflows"} {
+		cancel := findAction(name, "cancel")
+		if cancel.Key != keymap.DialogCancel || !cancel.Confirm {
+			t.Fatalf("%s cancel = (key=%q, confirm=%v), want (%q, true)", name, cancel.Key, cancel.Confirm, keymap.DialogCancel)
+		}
+	}
+	if del := findAction("openPermissions", "delete rule"); del.Key != keymap.DialogCancel || !del.Confirm {
+		t.Fatalf("openPermissions delete rule = (key=%q, confirm=%v), want (%q, true)", del.Key, del.Confirm, keymap.DialogCancel)
+	}
+	if dismiss := findAction("openRecoveryQueue", "dismiss"); dismiss.Key != keymap.DialogCancel {
+		t.Fatalf("openRecoveryQueue dismiss key = %q, want %q", dismiss.Key, keymap.DialogCancel)
+	}
+	for _, name := range []string{"openModels", "openConnect", "openMCP"} {
+		if got := findAction(name, "refresh").Key; got != keymap.DialogRefresh {
+			t.Fatalf("%s refresh key = %q, want %q", name, got, keymap.DialogRefresh)
+		}
+	}
+	for _, name := range []string{"openModels(no-provider)", "openConnect"} {
+		if got := findAction(name, "doctor").Key; got != keymap.DialogDoctor {
+			t.Fatalf("%s doctor key = %q, want %q", name, got, keymap.DialogDoctor)
+		}
+	}
+	for _, name := range []string{"openModels(no-provider)", "openLogin"} {
+		if got := findAction(name, "connect").Key; got != keymap.DialogConnect {
+			t.Fatalf("%s connect key = %q, want %q", name, got, keymap.DialogConnect)
+		}
+	}
+
+	opened, _ := m.openModels()
+	opened = typeText(t, opened, "claude sonnet")
+	opened = sendKey(t, opened, press('b', tea.ModAlt))
+	opened = sendKey(t, opened, press('f', tea.ModCtrl))
+	opened = sendKey(t, opened, press('d', tea.ModCtrl))
+	if len(fb.favoriteChanges) != 0 {
+		t.Fatalf("readline keys in model picker must not toggle favorites, got %+v", fb.favoriteChanges)
+	}
+	if len(opened.dialogs) != 1 {
+		t.Fatalf("readline keys in model picker must keep dialog open, got %d dialogs", len(opened.dialogs))
+	}
+	if got := opened.dialogs[0].(listDialog).Query(); got != "claude snnet" {
+		t.Fatalf("expected readline keys to edit model picker query to %q, got %q", "claude snnet", got)
+	}
+}
+
+func TestSidebarOverlayTrapsUnrecognizedKeysAndDismissesCleanly(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 32)
+	defer m.Close()
+
+	m = leader(t, m, 'b')
+	if !m.sidebarOverlaid() {
+		t.Fatal("expected overlaid sidebar at width 120")
+	}
+
+	for _, key := range []tea.KeyPressMsg{
+		typed('a'),
+		typed('?'),
+		press('p', tea.ModCtrl),
+	} {
+		m = sendKey(t, m, key)
+		if !m.sidebarOverlaid() {
+			t.Fatalf("unrecognized key %q closed the sidebar overlay", key.String())
+		}
+		if len(m.dialogs) != 0 {
+			t.Fatalf("unrecognized key %q leaked to global shortcut and opened a dialog", key.String())
+		}
+		if got := m.composer.Value(); got != "" {
+			t.Fatalf("unrecognized key %q leaked into composer: %q", key.String(), got)
+		}
+	}
+
+	m = leader(t, m, 'n')
+	if !m.sidebarOverlaid() || m.IsDraftMode() {
+		t.Fatalf("non-sidebar leader chord must stay trapped while sidebar is overlaid (overlaid=%v draft=%v)", m.sidebarOverlaid(), m.IsDraftMode())
+	}
+
+	for _, dismiss := range []struct {
+		name string
+		send func(Model) Model
+	}{
+		{name: "esc", send: func(m Model) Model { return sendKey(t, m, press(tea.KeyEscape)) }},
+		{name: "q", send: func(m Model) Model { return sendKey(t, m, typed('q')) }},
+		{name: "ctrl+c", send: func(m Model) Model { return sendKey(t, m, press('c', tea.ModCtrl)) }},
+		{name: "ctrl+x b", send: func(m Model) Model { return leader(t, m, 'b') }},
+	} {
+		if !m.sidebarOverlaid() {
+			m = leader(t, m, 'b')
+		}
+		if !m.sidebarOverlaid() {
+			t.Fatalf("%s: expected sidebar overlay open before dismiss", dismiss.name)
+		}
+		m = dismiss.send(m)
+		if m.sidebarOverlaid() {
+			t.Fatalf("%s: expected sidebar overlay to close", dismiss.name)
+		}
+		if got := m.composer.Value(); got != "" {
+			t.Fatalf("%s: dismiss leaked into composer: %q", dismiss.name, got)
+		}
+	}
+}
 func TestModalBackstackBreadcrumbsAndDismissAcrossFlows(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

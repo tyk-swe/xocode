@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -107,39 +108,39 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		action.Hidden = m.groupThreads
 		return action
 	}
-	matches := onThread("ctrl+f", "matches", Model.openMatches)
+	matches := onThread(keymap.DialogMatches, "matches", Model.openMatches)
 	matches.RequireQuery = true
 
-	project := toggleAction("alt+o", "project", m.searchProject, func(m Model) (Model, tea.Cmd) {
+	project := toggleAction(keymap.DialogFilterProject, "project", m.searchProject, func(m Model) (Model, tea.Cmd) {
 		m.searchProject = !m.searchProject
 		m.bumpDomain(domainSearch)
 		return m, nil
 	})
 	project.Tabs = tab
 
-	archived := toggleAction("ctrl+l", "archived", m.showArchived, func(m Model) (Model, tea.Cmd) {
+	archived := toggleAction(keymap.DialogToggleArchived, "archived", m.showArchived, func(m Model) (Model, tea.Cmd) {
 		m.showArchived = !m.showArchived
 		m.bumpDomain(domainThreads)
 		return m, nil
 	})
 	archived.Tabs = tab
 
-	group := toggleAction("ctrl+g", "group", m.groupThreads, func(m Model) (Model, tea.Cmd) {
+	group := toggleAction(keymap.DialogToggleGroup, "group", m.groupThreads, func(m Model) (Model, tea.Cmd) {
 		m.groupThreads = !m.groupThreads
 		m.bumpDomain(domainThreads)
 		return m, nil
 	})
 	group.Tabs = tab
 
-	undo := modelAction("ctrl+z", "undo", Model.undoThreadChange)
+	undo := modelAction(keymap.DialogUndo, "undo", Model.undoThreadChange)
 	undo.Hidden = !m.canUndo()
 	undo.Tabs = tab
 
 	return []dialog.Action[intent]{
-		onThread("alt+m", "actions", Model.openThreadActions),
+		onThread(keymap.DialogActions, "actions", Model.openThreadActions),
 		matches,
-		move("shift+up", "move", domain.ThreadMoveUp),
-		move("shift+down", "", domain.ThreadMoveDown),
+		move(keymap.DialogMoveUp, "move", domain.ThreadMoveUp),
+		move(keymap.DialogMoveDown, "", domain.ThreadMoveDown),
 		project,
 		archived,
 		group,

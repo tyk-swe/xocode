@@ -317,3 +317,48 @@ func TestRegistryForDiffKeyMatchesOnlyExplicitDiffOpenBindings(t *testing.T) {
 		t.Fatal("ForDiffKey(x, runActive) should not match when runActive is true")
 	}
 }
+
+func TestValidateSelectActionsRejectsCollisionsAndAcceptsSharedVerbs(t *testing.T) {
+	t.Parallel()
+
+	for _, key := range ReservedReadlineKeys() {
+		if !IsReservedReadlineKey(key) {
+			t.Fatalf("expected %q to be reported as a reserved readline key", key)
+		}
+		problems := ValidateSelectActions("TestPicker", []string{key})
+		if len(problems) == 0 {
+			t.Fatalf("expected ValidateSelectActions to reject reserved readline key %q", key)
+		}
+	}
+
+	for _, key := range ReservedSelectNavKeys() {
+		if !IsReservedSelectNavKey(key) {
+			t.Fatalf("expected %q to be reported as a reserved picker navigation key", key)
+		}
+		problems := ValidateSelectActions("TestPicker", []string{key})
+		if len(problems) == 0 {
+			t.Fatalf("expected ValidateSelectActions to reject picker navigation key %q", key)
+		}
+	}
+
+	if problems := ValidateSelectActions("TestPicker", []string{"t"}); len(problems) == 0 {
+		t.Fatal("expected ValidateSelectActions to reject plain single-character key")
+	}
+
+	if problems := ValidateSelectActions("TestPicker", []string{DialogRefresh, DialogRefresh}); len(problems) == 0 {
+		t.Fatal("expected ValidateSelectActions to reject duplicate action keys")
+	}
+
+	shared := []string{
+		DialogCancel,
+		DialogRefresh,
+		DialogDoctor,
+		DialogConnect,
+		DialogResume,
+		DialogMoveUp,
+		DialogMoveDown,
+	}
+	if problems := ValidateSelectActions("SharedVerbs", shared); len(problems) != 0 {
+		t.Fatalf("expected shared dialog verb keys to pass validation, got: %v", problems)
+	}
+}

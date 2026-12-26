@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 type loginState struct {
@@ -36,7 +37,7 @@ func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
 		items:   Model.loginProviderItems,
 		note:    Model.loginNote,
 	},
-		keyAction("ctrl+l", "logout", false, func(m Model, key string) (Model, tea.Cmd) {
+		keyAction(keymap.DialogLogout, "logout", false, func(m Model, key string) (Model, tea.Cmd) {
 			if key == "" {
 				return m, nil
 			}
@@ -45,7 +46,7 @@ func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
 				m.logoutProviderCmd(domain.ProviderInstanceID(key)),
 			)
 		}),
-		modelAction("ctrl+g", "connect", func(m Model) (Model, tea.Cmd) {
+		modelAction(keymap.DialogConnect, "connect", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openConnect()
 		}),
 	)

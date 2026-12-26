@@ -12,6 +12,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -215,10 +216,10 @@ func (m Model) openRecoveryQueue() (Model, tea.Cmd) {
 		domains: domainRecovery,
 		items:   Model.recoveryItems,
 		note: func(m Model) string {
-			return fmt.Sprintf("%s queued · enter restores, alt+r retries, alt+i inspects, ctrl+d dismisses", pluralize(len(m.recoveryQueue), "item"))
+			return fmt.Sprintf("%s queued · enter restores, %s retries, %s inspects, %s dismisses", pluralize(len(m.recoveryQueue), "item"), keymap.DialogRetry, keymap.DialogInspect, keymap.DialogCancel)
 		},
 	},
-		onItem("alt+r", "retry", func(m Model, item recoveryItem) (Model, tea.Cmd) {
+		onItem(keymap.DialogRetry, "retry", func(m Model, item recoveryItem) (Model, tea.Cmd) {
 			action := item.retry
 			if action == nil {
 				action = item.restore
@@ -229,10 +230,10 @@ func (m Model) openRecoveryQueue() (Model, tea.Cmd) {
 			m = m.popDialog().dismissRecovery(item.id)
 			return action(m)
 		}),
-		onItem("alt+i", "inspect", func(m Model, item recoveryItem) (Model, tea.Cmd) {
+		onItem(keymap.DialogInspect, "inspect", func(m Model, item recoveryItem) (Model, tea.Cmd) {
 			return m.details(item.title, item.detail), nil
 		}),
-		onItem("ctrl+d", "dismiss", func(m Model, item recoveryItem) (Model, tea.Cmd) {
+		onItem(keymap.DialogCancel, "dismiss", func(m Model, item recoveryItem) (Model, tea.Cmd) {
 			m = m.dismissRecovery(item.id)
 			if len(m.recoveryQueue) == 0 {
 				m = m.popDialog()

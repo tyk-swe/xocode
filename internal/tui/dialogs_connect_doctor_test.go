@@ -685,12 +685,12 @@ func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {
 
 	m = leader(t, m, 'm')
 	view := screen(m)
-	for _, want := range []string{"binary missing", "Connect a provider", "Run doctor", "connect ctrl+g", "doctor ctrl+d"} {
+	for _, want := range []string{"binary missing", "Connect a provider", "Run doctor", "connect alt+c", "doctor alt+h"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected %q in model picker:\n%s", want, view)
 		}
 	}
 
-	m = sendKey(t, m, press('g', tea.ModCtrl))
+	m = sendKey(t, m, press('c', tea.ModAlt))
 	assertScreen(t, m, []string{"Connect provider", "Demo Agent"}, nil)
 }

@@ -60,7 +60,7 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.sidebarOverlaid() {
 		switch key {
-		case "esc":
+		case "esc", "q":
 			return m.closeSidebarOverlay(), nil
 		case "up", "k":
 			return m.scrollSidebar(-1), nil
@@ -75,7 +75,7 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "end":
 			return m.scrollSidebarTo(m.sidebarMaxScroll()), nil
 		}
-		m = m.closeSidebarOverlay()
+		return m, nil
 	}
 	if m.prompt != nil {
 		return m.handlePromptKey(msg)
@@ -152,6 +152,9 @@ func (m Model) handleLeaderKey(key string) (Model, tea.Cmd) {
 	m.chord = chordNone
 	command, ok := m.registry().ForLeader(key, m.keyContext())
 	if !ok || !m.enabled(command.ID) {
+		return m, nil
+	}
+	if m.sidebarOverlaid() && command.ID != keymap.SidebarToggle {
 		return m, nil
 	}
 	return m.run(command.ID, SlashCommand{})
