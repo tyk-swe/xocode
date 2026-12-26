@@ -60,18 +60,50 @@ func (m Model) workflowWaits() (Model, tea.Cmd) {
 
 func (m Model) resumeWait(addr workflow.SignalAddress, value string, withdraw bool) (Model, tea.Cmd) {
 	pid := m.activeProjectID()
-	return mutateOperation(m, "Resume "+addr.Wait, func(ctx context.Context, b Backend) (domain.WorkflowRun, error) {
-		wait, err := b.FindWorkflowWait(ctx, pid, addr)
-		if err != nil {
-			return domain.WorkflowRun{}, err
-		}
-		if withdraw {
-			return b.WithdrawWorkflowAsk(ctx, wait, value)
-		}
-		return b.SignalWorkflow(ctx, wait, json.RawMessage(value))
-	}, func(m Model, run domain.WorkflowRun) (Model, tea.Cmd) {
-		return m.closeDialogs(), m.loadWorkflowsCmd(run.ProjectID)
-	}, nil)
+	title := "Resume " + addr.Wait
+	return startOperationWithSpec(m, operationSpec[domain.WorkflowRun]{
+		title:      title,
+		submitting: true,
+		run: func(ctx context.Context, b Backend) (domain.WorkflowRun, error) {
+			wait, err := b.FindWorkflowWait(ctx, pid, addr)
+			if err != nil {
+				return domain.WorkflowRun{}, err
+			}
+			if withdraw {
+				return b.WithdrawWorkflowAsk(ctx, wait, value)
+			}
+			return b.SignalWorkflow(ctx, wait, json.RawMessage(value))
+		},
+		onSuccessState: func(m Model, run domain.WorkflowRun, _ bool) (Model, tea.Cmd) {
+			return m, m.loadWorkflowsCmd(run.ProjectID)
+		},
+		onSuccessUI: func(m Model, _ domain.WorkflowRun) (Model, tea.Cmd) {
+			return m.closeDialogs(), nil
+		},
+		onFailureRecover: func(_ Model, _ domain.WorkflowRun, err error) *recoveryItem {
+			errText := formatError(err)
+			restoreFn := func(m Model) (Model, tea.Cmd) {
+				if withdraw {
+					return m.form("Withdraw "+addr.Wait, []dialog.Field{{Label: "Reason", Value: value}}, func(v []string) intent {
+						return func(m Model) (Model, tea.Cmd) { return m.resumeWait(addr, v[0], true) }
+					})
+				}
+				return m.editText("Signal JSON", value, func(next string) intent {
+					return func(m Model) (Model, tea.Cmd) { return m.resumeWait(addr, next, false) }
+				})
+			}
+			return &recoveryItem{
+				kind:        recoveryKindOperation,
+				title:       title,
+				target:      string(addr.RunID),
+				errText:     errText,
+				detail:      errText,
+				actionLabel: "restore",
+				restore:     restoreFn,
+				retry:       func(m Model) (Model, tea.Cmd) { return m.resumeWait(addr, value, withdraw) },
+			}
+		},
+	})
 }
 
 func (m Model) hooks(req workflow.HookRequest) (Model, tea.Cmd) {
@@ -138,7 +170,35 @@ func (m Model) editEntry(e workflow.Entry) (Model, tea.Cmd) {
 }
 
 func (m Model) writeEntry(req workflow.StoreRequest) (Model, tea.Cmd) {
-	return mutateOperation(m, "Workflow store", func(ctx context.Context, b Backend) ([]workflow.Entry, error) { return b.WorkflowStore(ctx, req) }, func(m Model, _ []workflow.Entry) (Model, tea.Cmd) { return m.storeEntries("") }, nil)
+	return startOperationWithSpec(m, operationSpec[[]workflow.Entry]{
+		title:      "Workflow store",
+		submitting: true,
+		run:        func(ctx context.Context, b Backend) ([]workflow.Entry, error) { return b.WorkflowStore(ctx, req) },
+		onSuccessUI: func(m Model, _ []workflow.Entry) (Model, tea.Cmd) {
+			return m.storeEntries("")
+		},
+		onFailureRecover: func(_ Model, _ []workflow.Entry, err error) *recoveryItem {
+			errText := formatError(err)
+			restoreFn := func(m Model) (Model, tea.Cmd) {
+				if req.Action == "set" {
+					return m.editEntry(workflow.Entry{Key: req.Key, Value: req.Value})
+				}
+				return m.confirm("delete entry", req.Key, func(m Model) (Model, tea.Cmd) {
+					return m.writeEntry(req)
+				})
+			}
+			return &recoveryItem{
+				kind:        recoveryKindOperation,
+				title:       "Workflow store",
+				target:      req.Key,
+				errText:     errText,
+				detail:      errText,
+				actionLabel: "restore",
+				restore:     restoreFn,
+				retry:       func(m Model) (Model, tea.Cmd) { return m.writeEntry(req) },
+			}
+		},
+	})
 }
 
 func (m Model) matchesWorkflow(w WorkflowOverview) bool {

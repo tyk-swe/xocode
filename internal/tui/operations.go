@@ -76,10 +76,22 @@ func (l *loadingDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[i
 }
 
 type operationResult struct {
-	panel *loadingDialog
-	title string
-	err   error
-	apply intent
+	panel   *loadingDialog
+	title   string
+	err     error
+	applyFG intent
+	applyBG intent
+}
+
+type operationSpec[T any] struct {
+	title            string
+	submitting       bool
+	run              func(context.Context, Backend) (T, error)
+	onSuccessState   func(Model, T, bool) (Model, tea.Cmd)
+	onSuccessUI      func(Model, T) (Model, tea.Cmd)
+	onFailureState   func(Model, T, error) (Model, tea.Cmd)
+	onFailureUI      func(Model, T, error) (Model, tea.Cmd)
+	onFailureRecover func(Model, T, error) *recoveryItem
 }
 
 func operation[T any](m Model, title string, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
@@ -91,43 +103,86 @@ func mutateOperation[T any](m Model, title string, run func(context.Context, Bac
 }
 
 func startOperation[T any](m Model, title string, submitting bool, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
+	return startOperationWithSpec(m, operationSpec[T]{
+		title:       title,
+		submitting:  submitting,
+		run:         run,
+		onSuccessUI: success,
+		onFailureUI: failure,
+	})
+}
+
+func startOperationWithSpec[T any](m Model, spec operationSpec[T]) (Model, tea.Cmd) {
 	opCtx, cancel := context.WithCancel(m.ctx)
 	hint := "Press esc to cancel."
-	if submitting {
+	if spec.submitting {
 		hint = "Press esc to continue in the background."
 	}
 	panel := &loadingDialog{
-		title:      title,
-		submitting: submitting,
+		title:      spec.title,
+		submitting: spec.submitting,
 		cancel:     cancel,
-		Text: dialog.NewText[intent](m.palette, title, dialog.Large, func(int) []string {
+		Text: dialog.NewText[intent](m.palette, spec.title, dialog.Large, func(int) []string {
 			return []string{ui.SpinnerSlot + " Working…", "", hint}
 		}),
 	}
 	panel.detach = func(m Model) (Model, tea.Cmd) {
 		if !slices.ContainsFunc(m.backgroundOps, func(op backgroundOp) bool { return op.panel == panel }) {
-			m.backgroundOps = append(slices.Clip(m.backgroundOps), backgroundOp{panel: panel, title: title})
+			m.backgroundOps = append(slices.Clip(m.backgroundOps), backgroundOp{panel: panel, title: spec.title})
 		}
-		return m, m.setToast(toastInfo, title+" continuing in background")
+		return m, m.setToast(toastInfo, spec.title+" continuing in background")
 	}
 	backend := m.backend
 	return m.pushDialog(panel), func() tea.Msg {
 		defer cancel()
-		result, err := run(opCtx, backend)
+		result, err := spec.run(opCtx, backend)
 		return operationResult{
 			panel: panel,
-			title: title,
+			title: spec.title,
 			err:   err,
-			apply: func(m Model) (Model, tea.Cmd) {
+			applyFG: func(m Model) (Model, tea.Cmd) {
 				if err != nil {
-					if failure != nil {
-						return failure(m, result, err)
+					var stateCmd tea.Cmd
+					if spec.onFailureState != nil {
+						m, stateCmd = spec.onFailureState(m, result, err)
+					}
+					if spec.onFailureUI != nil {
+						var uiCmd tea.Cmd
+						m, uiCmd = spec.onFailureUI(m, result, err)
+						return m, tea.Batch(stateCmd, uiCmd)
 					}
 					formatted := formatError(err)
 					m.recordError(formatted)
-					return m.details("Operation failed", formatted), nil
+					return m.details("Operation failed", formatted), stateCmd
 				}
-				return success(m, result)
+				var stateCmd, uiCmd tea.Cmd
+				if spec.onSuccessState != nil {
+					m, stateCmd = spec.onSuccessState(m, result, false)
+				}
+				if spec.onSuccessUI != nil {
+					m, uiCmd = spec.onSuccessUI(m, result)
+				}
+				return m, tea.Batch(stateCmd, uiCmd)
+			},
+			applyBG: func(m Model) (Model, tea.Cmd) {
+				if err != nil {
+					var stateCmd tea.Cmd
+					if spec.onFailureState != nil {
+						m, stateCmd = spec.onFailureState(m, result, err)
+					}
+					if spec.onFailureRecover != nil {
+						if item := spec.onFailureRecover(m, result, err); item != nil {
+							m = m.enqueueRecovery(*item)
+							return m, tea.Batch(stateCmd, m.setToast(toastError, formatErrorWithContext(spec.title+" failed", err)+" · open /recover"))
+						}
+					}
+					return m, tea.Batch(stateCmd, m.setToast(toastError, formatErrorWithContext(spec.title+" failed", err)))
+				}
+				var stateCmd tea.Cmd
+				if spec.onSuccessState != nil {
+					m, stateCmd = spec.onSuccessState(m, result, true)
+				}
+				return m, tea.Batch(stateCmd, m.setToast(toastSuccess, spec.title+" completed"))
 			},
 		}
 	}
@@ -135,10 +190,13 @@ func startOperation[T any](m Model, title string, submitting bool, run func(cont
 
 func (m Model) finishOperation(msg operationResult) (Model, tea.Cmd) {
 	if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1] == msg.panel {
-		return msg.apply(m.popDialog())
+		return msg.applyFG(m.popDialog())
 	}
 	if idx := slices.IndexFunc(m.backgroundOps, func(op backgroundOp) bool { return op.panel == msg.panel }); idx >= 0 {
 		m.backgroundOps = slices.Delete(slices.Clone(m.backgroundOps), idx, idx+1)
+		if msg.applyBG != nil {
+			return msg.applyBG(m)
+		}
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatErrorWithContext(msg.title+" failed", msg.err))
 		}

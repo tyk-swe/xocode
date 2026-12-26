@@ -17,33 +17,55 @@ func (m Model) openSchedules() (Model, tea.Cmd) {
 }
 
 func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
-	var failure func(Model, scheduler.Result, error) (Model, tea.Cmd)
+	var failureUI func(Model, scheduler.Result, error) (Model, tea.Cmd)
+	var failureRecover func(Model, scheduler.Result, error) *recoveryItem
 	if req.Action == "create" || req.Action == "edit" {
-		failure = func(m Model, _ scheduler.Result, err error) (Model, tea.Cmd) {
-			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editSchedule(req, formatScheduleInput(*req.Schedule)) })
+		when := formatScheduleInput(*req.Schedule)
+		failureUI = func(m Model, _ scheduler.Result, err error) (Model, tea.Cmd) {
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editSchedule(req, when) })
+		}
+		failureRecover = func(_ Model, _ scheduler.Result, err error) *recoveryItem {
+			errText := formatError(err)
+			return &recoveryItem{
+				kind:        recoveryKindOperation,
+				title:       fmt.Sprintf("%s schedule", req.Action),
+				target:      req.Title,
+				errText:     errText,
+				detail:      errText,
+				actionLabel: "restore",
+				restore:     func(m Model) (Model, tea.Cmd) { return m.editSchedule(req, when) },
+				retry:       func(m Model) (Model, tea.Cmd) { return m.schedule(req) },
+			}
 		}
 	}
 	submitting := req.Action != "list"
-	return startOperation(m, "Schedules", submitting, func(ctx context.Context, b Backend) (scheduler.Result, error) { return b.Schedule(ctx, req) }, func(m Model, res scheduler.Result) (Model, tea.Cmd) {
-		if req.Action != "list" {
-			if res.Task != nil {
-				return m.details(res.Task.Title, formatScheduleTask(*res.Task)), nil
+	return startOperationWithSpec(m, operationSpec[scheduler.Result]{
+		title:      "Schedules",
+		submitting: submitting,
+		run:        func(ctx context.Context, b Backend) (scheduler.Result, error) { return b.Schedule(ctx, req) },
+		onSuccessUI: func(m Model, res scheduler.Result) (Model, tea.Cmd) {
+			if req.Action != "list" {
+				if res.Task != nil {
+					return m.details(res.Task.Title, formatScheduleTask(*res.Task)), nil
+				}
+				return m.closeDialogs(), m.setToast(toastSuccess, "Schedule deleted")
 			}
-			return m.closeDialogs(), m.setToast(toastSuccess, "Schedule deleted")
-		}
-		items := []dialog.Item[intent]{option("Create schedule", func(m Model) (Model, tea.Cmd) { return m.scheduleForm(domain.ScheduledTask{Enabled: true}) })}
-		for _, task := range res.Tasks {
-			item := option(task.Title, func(m Model) (Model, tea.Cmd) { return m.taskActions(task) })
-			item.Key = string(task.ID)
-			item.Hint = string(task.LastRunStatus)
-			item.Description = "Disabled"
-			if task.NextRunAt != nil {
-				item.Description = "Next " + task.NextRunAt.Local().Format(time.RFC1123)
+			items := []dialog.Item[intent]{option("Create schedule", func(m Model) (Model, tea.Cmd) { return m.scheduleForm(domain.ScheduledTask{Enabled: true}) })}
+			for _, task := range res.Tasks {
+				item := option(task.Title, func(m Model) (Model, tea.Cmd) { return m.taskActions(task) })
+				item.Key = string(task.ID)
+				item.Hint = string(task.LastRunStatus)
+				item.Description = "Disabled"
+				if task.NextRunAt != nil {
+					item.Description = "Next " + task.NextRunAt.Local().Format(time.RFC1123)
+				}
+				items = append(items, item)
 			}
-			items = append(items, item)
-		}
-		return m.menu("Schedules", m.projectTitle(req.Target.ProjectID), items)
-	}, failure)
+			return m.menu("Schedules", m.projectTitle(req.Target.ProjectID), items)
+		},
+		onFailureUI:      failureUI,
+		onFailureRecover: failureRecover,
+	})
 }
 
 func (m Model) taskActions(task domain.ScheduledTask) (Model, tea.Cmd) {

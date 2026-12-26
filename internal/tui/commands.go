@@ -53,6 +53,7 @@ type commandFingerprint struct {
 	hasProviderNeedingAuth bool
 	canCompactContext      bool
 	customCommandsVer      uint64
+	hasRecovery            bool
 	providerCommandsVer    uint64
 	registry               *keymap.Registry
 }
@@ -119,6 +120,7 @@ func (m Model) commandFingerprint() commandFingerprint {
 		hasProviderNeedingAuth: m.hasProviderNeedingAuth(),
 		canCompactContext:      hasCaps && caps.Context.CanCompactContext,
 		customCommandsVer:      m.customCommands.version,
+		hasRecovery:            len(m.recoveryQueue) > 0,
 		providerCommandsVer:    m.providerCommands.version,
 		registry:               m.registry(),
 	}
@@ -242,6 +244,9 @@ func (m Model) availableCommands() []keymap.Command {
 			command.Suggested = true
 		}
 		if command.ID == keymap.LoginOpen && m.hasProviderNeedingAuth() {
+			command.Suggested = true
+		}
+		if command.ID == keymap.RecoverOpen && len(m.recoveryQueue) > 0 {
 			command.Suggested = true
 		}
 		resolved = append(resolved, command)
@@ -688,6 +693,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openUsage()
 	case keymap.ErrorsOpen:
 		return m.openErrorLog(), nil
+	case keymap.RecoverOpen:
+		return m.openRecoveryQueue()
 	case keymap.WorkflowsOpen:
 		return m.showWorkflows(sc.Args)
 	case keymap.ShellOpen:

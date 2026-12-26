@@ -307,6 +307,7 @@ type restore struct {
 	plan                 string
 	origin               viewOrigin
 	hasOrigin            bool
+	label                string
 	editingRun           domain.RunID
 	editingAttachmentIDs []string
 }
@@ -384,20 +385,20 @@ func (m Model) canRestoreQueuedEdit(lost restore, err error) bool {
 	})
 }
 
-func (m Model) recover(lost restore) Model {
+func (m Model) recover(lost restore, err error) (Model, recoveryOutcome) {
 	if lost.plan != "" {
 		m = m.hidePlan(lost.plan, false)
 	}
 	if lost.draft.Empty() {
-		return m
+		return m, recoveryNone
 	}
 	if lost.hasOrigin && lost.origin != m.origin() {
 		if lost.origin.thread != "" && lost.editingRun == "" {
 			if _, exists := m.threadDrafts[lost.origin.thread]; !exists {
-				m = m.withThreadDraft(lost.origin.thread, lost)
+				return m.withThreadDraft(lost.origin.thread, lost), recoveryStashed
 			}
 		}
-		return m
+		return m.enqueueDraftRecovery(lost, err), recoveryQueued
 	}
 	if lost.freshContext {
 		m.freshContext = true
@@ -408,6 +409,7 @@ func (m Model) recover(lost restore) Model {
 			m.editingQueuedRunID = lost.editingRun
 			m.editingAttachmentIDs = lost.editingAttachmentIDs
 		}
+		return m, recoveryRestored
 	}
-	return m
+	return m.enqueueDraftRecovery(lost, err), recoveryQueued
 }

@@ -185,7 +185,7 @@ func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, tea.Cmd) {
 	projectID := cmp.Or(m.draft.ProjectID, m.activeProjectID())
 	if projectID == "" && !m.draft.Scratch {
-		m = m.recover(restore{draft: draft})
+		m, _ = m.recover(restore{draft: draft}, nil)
 		openKey := cmp.Or(m.registry().ShortcutFor(keymap.OpenProject), "/open")
 		return m, m.setToast(toastError, "No project registered · run /project add [path] or "+openKey)
 	}
@@ -218,7 +218,7 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 		m.recalculateLayout()
 	}
 	origin := m.origin()
-	return m, m.createThreadCmd(input, restore{draft: draft, origin: origin, hasOrigin: true}, background)
+	return m, m.createThreadCmd(input, restore{draft: draft, origin: origin, hasOrigin: true, label: input.Title}, background)
 }
 
 func (m Model) scratchDraft(title string) (Model, tea.Cmd) {

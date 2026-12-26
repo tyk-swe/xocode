@@ -40,6 +40,36 @@ func (m Model) withFeedback(items []feedback) Model {
 	return m
 }
 
+func (m Model) clearReviewFeedback(pr, sha string) Model {
+	key := reviewKey{pr, sha}
+	if _, ok := m.reviews[key]; !ok {
+		return m
+	}
+	drafts := maps.Clone(m.reviews)
+	delete(drafts, key)
+	m.reviews = drafts
+	return m
+}
+
+func (m Model) trimReviewFeedback(pr, sha string, published int) Model {
+	if published <= 0 {
+		return m
+	}
+	key := reviewKey{pr, sha}
+	existing := m.reviews[key]
+	if len(existing) == 0 {
+		return m
+	}
+	drafts := maps.Clone(m.reviews)
+	if published >= len(existing) {
+		delete(drafts, key)
+	} else {
+		drafts[key] = slices.Clone(existing[published:])
+	}
+	m.reviews = drafts
+	return m
+}
+
 func (m Model) commentSelection() (Model, tea.Cmd) {
 	selection, err := m.diff.view.Selection()
 	if err != nil {

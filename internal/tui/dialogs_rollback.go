@@ -209,26 +209,62 @@ type rollbackOutcome struct {
 }
 
 func (m Model) rollbackTo(input RollbackCheckpointInput, draft composer.Draft) (Model, tea.Cmd) {
-	return operation(m.closeDiff(), "Reverting turn", func(ctx context.Context, b Backend) (rollbackOutcome, error) {
-		if err := b.RollbackCheckpoint(ctx, input); err != nil {
-			return rollbackOutcome{}, err
-		}
-		filtered, skipped := draft.WithoutUnreadableFiles()
-		return rollbackOutcome{draft: filtered, skipped: skipped}, nil
-	}, func(m Model, outcome rollbackOutcome) (Model, tea.Cmd) {
-		if !outcome.draft.Empty() && m.activeThreadID == input.ThreadID {
-			m.editingQueuedRunID = ""
-			m = m.withComposer(m.composer.StashDraft().Restore(outcome.draft))
-		}
-		cmds := []tea.Cmd{m.loadSnapshotCmd()}
-		if len(outcome.skipped) > 0 && m.activeThreadID == input.ThreadID {
-			cmds = append(cmds, m.setToast(toastWarn, skippedAttachmentsToast(outcome.skipped)))
-		}
-		return m, tea.Batch(cmds...)
-	}, func(m Model, _ rollbackOutcome, err error) (Model, tea.Cmd) {
-		formatted := formatError(err)
-		m.recordError(formatted)
-		return m.details("Revert failed", formatted), nil
+	origin := m.origin()
+	origin.thread = input.ThreadID
+	threadLabel := m.threadTitle(input.ThreadID)
+	return startOperationWithSpec(m.closeDiff(), operationSpec[rollbackOutcome]{
+		title:      "Reverting turn",
+		submitting: true,
+		run: func(ctx context.Context, b Backend) (rollbackOutcome, error) {
+			if err := b.RollbackCheckpoint(ctx, input); err != nil {
+				return rollbackOutcome{}, err
+			}
+			filtered, skipped := draft.WithoutUnreadableFiles()
+			return rollbackOutcome{draft: filtered, skipped: skipped}, nil
+		},
+		onSuccessState: func(m Model, outcome rollbackOutcome, background bool) (Model, tea.Cmd) {
+			if !outcome.draft.Empty() {
+				if !background && m.activeThreadID == input.ThreadID {
+					m.editingQueuedRunID = ""
+					m = m.withComposer(m.composer.StashDraft().Restore(outcome.draft))
+				} else {
+					m, _ = m.recover(restore{
+						draft:     outcome.draft,
+						origin:    origin,
+						hasOrigin: true,
+						label:     threadLabel,
+					}, nil)
+				}
+			}
+			cmds := []tea.Cmd{m.loadSnapshotCmd()}
+			if len(outcome.skipped) > 0 && m.activeThreadID == input.ThreadID {
+				cmds = append(cmds, m.setToast(toastWarn, skippedAttachmentsToast(outcome.skipped)))
+			}
+			return m, tea.Batch(cmds...)
+		},
+		onFailureUI: func(m Model, _ rollbackOutcome, err error) (Model, tea.Cmd) {
+			formatted := formatError(err)
+			m.recordError(formatted)
+			return m.details("Revert failed", formatted), nil
+		},
+		onFailureRecover: func(m Model, _ rollbackOutcome, err error) *recoveryItem {
+			formatted := formatError(err)
+			target := cmp.Or(m.threadTitle(input.ThreadID), threadLabel)
+			detail := formatted
+			if target != "" {
+				detail = "Thread: " + target + "\n\n" + formatted
+			}
+			return &recoveryItem{
+				kind:        recoveryKindRollback,
+				title:       "Reverting turn",
+				target:      target,
+				errText:     formatted,
+				detail:      detail,
+				actionLabel: "inspect",
+				restore:     func(m Model) (Model, tea.Cmd) { return m.details("Revert failed", detail), nil },
+				retry:       func(m Model) (Model, tea.Cmd) { return m.rollbackTo(input, draft) },
+			}
+		},
 	})
 }
 

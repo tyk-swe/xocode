@@ -291,6 +291,9 @@ func (m Model) statusRight() []string {
 		}
 		hints = append(hints, ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)+" "+oneLine(label)))
 	}
+	if len(m.recoveryQueue) > 0 {
+		hints = append(hints, ui.Fg(palette.Error).Render(fmt.Sprintf("%d to recover /recover", len(m.recoveryQueue))))
+	}
 	if waiting := m.threadsAwaitingInput(); waiting > 0 {
 		label := fmt.Sprintf("%d waiting", waiting)
 		if waitingKey := cmp.Or(reg.ShortcutFor(keymap.ThreadWaiting), reg.ShortcutFor(keymap.ThreadsOpen)); waitingKey != "" {

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -353,29 +354,118 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 	}
 	target := strings.Join(lines, "\n")
 	return m.confirm(title, target, func(m Model) (Model, tea.Cmd) {
-		return operation(m, title, func(ctx context.Context, b Backend) (forge.PRResult, error) { return b.PullRequest(ctx, req) }, func(m Model, r forge.PRResult) (Model, tea.Cmd) {
-			if len(req.Comments) > 0 {
-				m = m.withFeedback(nil).closeDiff()
-			}
-			return m.details(title, formatPRResult(req, r)), nil
-		}, func(m Model, r forge.PRResult, err error) (Model, tea.Cmd) {
-			if len(req.Comments) > 0 {
-				m = m.withFeedback(m.feedback()[r.PublishedComments:])
-				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m, nil })
-			}
-			if r.PublishedBody {
-				vote := req
-				vote.Body = nil
-				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) })
-			}
-			if len(r.StackSteps) > 0 {
-				formatted := formatError(err)
-				body := formatPRResult(req, r) + "\n\nError: " + formatted
-				m = m.details(title, body)
-				toastCmd := m.setToast(toastError, formatted)
-				return m, toastCmd
-			}
-			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editPR(req) })
+		return startOperationWithSpec(m, operationSpec[forge.PRResult]{
+			title:      title,
+			submitting: true,
+			run:        func(ctx context.Context, b Backend) (forge.PRResult, error) { return b.PullRequest(ctx, req) },
+			onSuccessState: func(m Model, _ forge.PRResult, _ bool) (Model, tea.Cmd) {
+				if len(req.Comments) > 0 {
+					m = m.clearReviewFeedback(req.PR, req.ExpectedHeadSHA)
+				}
+				return m, nil
+			},
+			onSuccessUI: func(m Model, r forge.PRResult) (Model, tea.Cmd) {
+				if len(req.Comments) > 0 {
+					m = m.closeDiff()
+				}
+				return m.details(title, formatPRResult(req, r)), nil
+			},
+			onFailureState: func(m Model, r forge.PRResult, _ error) (Model, tea.Cmd) {
+				if len(req.Comments) > 0 {
+					m = m.trimReviewFeedback(req.PR, req.ExpectedHeadSHA, r.PublishedComments)
+				}
+				return m, nil
+			},
+			onFailureUI: func(m Model, r forge.PRResult, err error) (Model, tea.Cmd) {
+				if len(req.Comments) > 0 {
+					return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m, nil })
+				}
+				if r.PublishedBody {
+					vote := req
+					vote.Body = nil
+					return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) })
+				}
+				if len(r.StackSteps) > 0 {
+					formatted := formatError(err)
+					body := formatPRResult(req, r) + "\n\nError: " + formatted
+					m = m.details(title, body)
+					toastCmd := m.setToast(toastError, formatted)
+					return m, toastCmd
+				}
+				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editPR(req) })
+			},
+			onFailureRecover: func(_ Model, r forge.PRResult, err error) *recoveryItem {
+				errText := formatError(err)
+				if len(req.Comments) > 0 {
+					remaining := req
+					if r.PublishedComments < len(req.Comments) {
+						remaining.Comments = slices.Clone(req.Comments[r.PublishedComments:])
+					} else {
+						remaining.Comments = nil
+					}
+					detail := errText
+					if r.PublishedComments > 0 {
+						detail = fmt.Sprintf("Published %s before failing.\n\n%s", pluralize(r.PublishedComments, "comment"), errText)
+					}
+					item := &recoveryItem{
+						kind:        recoveryKindOperation,
+						title:       title,
+						target:      cmp.Or(req.PR, target),
+						errText:     errText,
+						detail:      detail,
+						actionLabel: "inspect",
+					}
+					if len(remaining.Comments) > 0 {
+						item.actionLabel = "retry"
+						item.restore = func(m Model) (Model, tea.Cmd) { return m.confirmPR(remaining) }
+						item.retry = func(m Model) (Model, tea.Cmd) { return m.confirmPR(remaining) }
+					}
+					return item
+				}
+				if r.PublishedBody {
+					vote := req
+					vote.Body = nil
+					return &recoveryItem{
+						kind:        recoveryKindOperation,
+						title:       title,
+						target:      cmp.Or(req.PR, target),
+						errText:     errText,
+						detail:      "PR review body was already published.\n\n" + errText,
+						actionLabel: "retry",
+						restore:     func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) },
+						retry:       func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) },
+					}
+				}
+				if len(r.StackSteps) > 0 {
+					body := formatPRResult(req, r) + "\n\nError: " + errText
+					return &recoveryItem{
+						kind:        recoveryKindOperation,
+						title:       title,
+						target:      cmp.Or(req.PR, target),
+						errText:     errText,
+						detail:      body,
+						actionLabel: "inspect",
+						restore:     func(m Model) (Model, tea.Cmd) { return m.details(title, body), nil },
+					}
+				}
+				detailLines := []string{errText}
+				if text := strings.TrimSpace(textValue(req.Title)); text != "" {
+					detailLines = append(detailLines, "", "Title: "+text)
+				}
+				if text := strings.TrimSpace(textValue(req.Body)); text != "" {
+					detailLines = append(detailLines, "", text)
+				}
+				return &recoveryItem{
+					kind:        recoveryKindOperation,
+					title:       title,
+					target:      cmp.Or(req.PR, textValue(req.Title), target),
+					errText:     errText,
+					detail:      strings.Join(detailLines, "\n"),
+					actionLabel: "restore",
+					restore:     func(m Model) (Model, tea.Cmd) { return m.editPR(req) },
+					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmPR(req) },
+				}
+			},
 		})
 	})
 }

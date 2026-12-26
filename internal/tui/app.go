@@ -103,6 +103,8 @@ type Model struct {
 	toastLevel        toastKind
 	toastID           int
 	errorLog          []errorLogEntry
+	recoveryQueue     []recoveryItem
+	recoverySeq       uint64
 	backgroundOps     []backgroundOp
 	discoveringModels bool
 	scanning          bool
@@ -591,8 +593,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if !lost.hasOrigin {
 				lost.origin, lost.hasOrigin = msg.origin, true
 			}
-			m = m.recover(lost)
-			return m, m.setToast(toastError, formatErrorWithContext("Create thread failed", msg.err))
+			var outcome recoveryOutcome
+			m, outcome = m.recover(lost, msg.err)
+			prefix := "Create thread failed"
+			if label := oneLine(lost.label); label != "" {
+				prefix += " (" + label + ")"
+			}
+			return m, m.setToast(toastError, formatErrorWithContext(prefix, msg.err)+recoverySuffix(outcome))
 		}
 		if msg.background || msg.origin != m.origin() {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
@@ -659,8 +666,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 				lost.draft = composer.Draft{}
 				lost.editingRun = ""
 			}
-			m = m.recover(lost)
-			return m, m.setToast(toastError, formatError(msg.err))
+			var outcome recoveryOutcome
+			m, outcome = m.recover(lost, msg.err)
+			toastText := formatError(msg.err)
+			if outcome == recoveryQueued {
+				toastText += recoverySuffix(outcome)
+			}
+			return m, m.setToast(toastError, toastText)
 		}
 		var cmds []tea.Cmd
 		if msg.notice != "" {
@@ -809,8 +821,17 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var cmds []tea.Cmd
 		switch {
 		case msg.err != nil:
-			m = m.recover(msg.lost)
-			cmds = append(cmds, m.setToast(toastError, formatError(msg.err)))
+			var outcome recoveryOutcome
+			m, outcome = m.recover(msg.lost, msg.err)
+			prefix := ""
+			if msg.lost.origin.thread != "" {
+				if title := oneLine(cmp.Or(m.threadTitle(msg.lost.origin.thread), msg.lost.label)); title != "" {
+					prefix = "Send failed (" + title + ")"
+				}
+			} else if label := oneLine(msg.lost.label); label != "" {
+				prefix = "Send failed (" + label + ")"
+			}
+			cmds = append(cmds, m.setToast(toastError, formatErrorWithContext(prefix, msg.err)+recoverySuffix(outcome)))
 		case msg.notice != "":
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
@@ -1861,6 +1882,7 @@ func (m Model) submitBackgroundOrNext() (Model, tea.Cmd) {
 
 func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.DispatchModeType) (Model, tea.Cmd) {
 	origin := m.origin()
+	label := m.threadTitle(m.activeThreadID)
 	fresh := m.freshContext
 	m.freshContext = false
 	input := SendMessageInput{
@@ -1871,7 +1893,7 @@ func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.
 		DispatchMode:    explicitMode,
 	}
 	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft, origin: origin, hasOrigin: true, freshContext: fresh}}
+		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft, origin: origin, hasOrigin: true, label: label, freshContext: fresh}}
 	})
 }
 

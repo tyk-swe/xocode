@@ -93,6 +93,7 @@ const (
 	MCPOpen                ID = "mcp.open"
 	UsageOpen              ID = "usage.open"
 	ErrorsOpen             ID = "errors.open"
+	RecoverOpen            ID = "recover.open"
 	SubagentsOpen          ID = "subagents.open"
 	WorkflowsOpen          ID = "workflows.open"
 	StateRefresh           ID = "state.refresh"
@@ -254,6 +255,7 @@ var commands = []Command{
 	{ID: MCPOpen, Category: CategoryView, Title: "Manage MCP servers", Slash: "mcp"},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
 	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors"},
+	{ID: RecoverOpen, Category: CategoryView, Title: "Recover failed background work", Slash: "recover"},
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
 	{ID: CheckpointsOpen, Category: CategoryView, Title: "Show checkpoints", Slash: "checkpoints", Aliases: []string{"checkpoint", "timeline"}},
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
