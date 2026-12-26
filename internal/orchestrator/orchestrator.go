@@ -394,6 +394,12 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.Checkpoints.handleCheckpointRollbackComplete(ctx, c)
 	case domain.CheckpointRollbackFailCommand:
 		return e.Checkpoints.handleCheckpointRollbackFail(ctx, c)
+	case domain.CheckpointRedoCommand:
+		return e.Checkpoints.RedoRollback(ctx, c)
+	case domain.CheckpointRedoCompleteCommand:
+		return e.Checkpoints.handleCheckpointRedoComplete(ctx, c)
+	case domain.CheckpointRedoFailCommand:
+		return e.Checkpoints.handleCheckpointRedoFail(ctx, c)
 	case domain.DelegatedTaskRequestCommand:
 		res, err := e.Delegation.SpawnSubagent(ctx, c)
 		return res.Receipt, err

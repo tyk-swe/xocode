@@ -125,11 +125,21 @@ type ForkThreadInput struct {
 }
 
 type RollbackCheckpointInput struct {
-	ThreadID     domain.ThreadID
-	ScopeID      domain.CheckpointScopeID
-	CheckpointID domain.CheckpointID
-	RestoreFiles bool
-	Force        bool
+	ThreadID            domain.ThreadID
+	ScopeID             domain.CheckpointScopeID
+	CheckpointID        domain.CheckpointID
+	RestoreFiles        bool
+	RestoreConversation *bool
+	Force               bool
+}
+
+func (in RollbackCheckpointInput) ShouldRestoreConversation() bool {
+	return in.RestoreConversation == nil || *in.RestoreConversation
+}
+
+type RedoCheckpointInput struct {
+	ThreadID domain.ThreadID
+	Force    bool
 }
 
 type AnswerWorkflowAskInput struct {
@@ -340,6 +350,7 @@ type Backend interface {
 	DiffCheckpoint(ctx context.Context, threadID domain.ThreadID, checkpointID domain.CheckpointID, ignoreWhitespace bool) (*checkpoint.DiffResult, error)
 	DiffThread(ctx context.Context, threadID domain.ThreadID, ignoreWhitespace bool) (*checkpoint.DiffResult, error)
 	RollbackCheckpoint(ctx context.Context, input RollbackCheckpointInput) error
+	RedoCheckpoint(ctx context.Context, input RedoCheckpointInput) error
 
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)
 	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult

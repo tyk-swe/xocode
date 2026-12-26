@@ -97,6 +97,8 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 			domain.EffectCheckpointCapture:           engine.Checkpoints.handleCheckpointCapture,
 			domain.EffectProviderThreadRollback:      engine.Checkpoints.handleProviderThreadRollback,
 			domain.EffectCheckpointRollbackFinish:    engine.Checkpoints.handleCheckpointRollbackFinish,
+			domain.EffectCheckpointRedo:              engine.Checkpoints.handleCheckpointRedo,
+			domain.EffectCheckpointRedoPrune:         engine.Checkpoints.handleCheckpointRedoPrune,
 			domain.EffectDelegatedTasksStop:          engine.Delegation.handleDelegatedTasksStop,
 			domain.EffectDelegatedTasksTighten:       engine.Delegation.handleTaskTightening,
 			domain.EffectProviderSubagentsStop:       engine.Runtime.handleProviderSubagentsStop,

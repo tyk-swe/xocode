@@ -285,7 +285,10 @@ func (p CommandPolicy) ValidateRollbackEligibility(
 	fail := func(err error, cap, detail string) (domain.Checkpoint, error) {
 		return domain.Checkpoint{}, policyErr(err, cmd.CommandID, cmd.ThreadID, inst, cap, detail)
 	}
-	if !caps.CanRollbackWithConversation() {
+	if !cmd.RestoreFiles && !cmd.ShouldRestoreConversation() {
+		return fail(ErrRollbackNotAllowed, "", "rollback must restore files, conversation, or both")
+	}
+	if cmd.ShouldRestoreConversation() && !caps.CanRollbackWithConversation() {
 		return fail(ErrCapabilityUnsupported, "rollback", fmt.Sprintf("provider %s does not support conversation rollback", inst))
 	}
 	if active := p.ActiveRun(proj); active != nil {
@@ -312,4 +315,36 @@ func (p CommandPolicy) ValidateRollbackEligibility(
 		return fail(ErrRollbackNotAllowed, "", fmt.Sprintf("checkpoint %s has status %s and cannot restore files", cmd.CheckpointID, target.Status))
 	}
 	return *target, nil
+}
+
+func (p CommandPolicy) ValidateRedoEligibility(
+	proj *domain.ThreadProjection,
+	cmd domain.CheckpointRedoCommand,
+) (domain.RollbackRedoSnapshot, error) {
+	if proj == nil {
+		return domain.RollbackRedoSnapshot{}, ErrThreadNotFound
+	}
+	if proj.Thread.DeletedAt != nil {
+		return domain.RollbackRedoSnapshot{}, ErrThreadDeleted
+	}
+	inst := proj.Thread.ProviderInstanceID
+	fail := func(err error, detail string) (domain.RollbackRedoSnapshot, error) {
+		return domain.RollbackRedoSnapshot{}, policyErr(err, cmd.CommandID, cmd.ThreadID, inst, "", detail)
+	}
+	if active := p.ActiveRun(proj); active != nil {
+		return fail(ErrActiveRunInProgress, fmt.Sprintf("cannot redo while run %s is %s", active.ID, active.Status))
+	}
+	if len(proj.RunningSubagents()) > 0 {
+		return fail(ErrActiveRunInProgress, "cannot redo while a subagent is running")
+	}
+	if proj.Thread.RollbackRequestID != nil {
+		return fail(ErrRollbackNotAllowed, "another rollback or redo is already in progress")
+	}
+	if proj.Thread.RollbackRedo == nil {
+		return fail(ErrRollbackNotAllowed, "no rollback available to redo")
+	}
+	if proj.Thread.RollbackRedo.RestoredFiles && proj.Thread.RollbackRedo.RedoRef == "" {
+		return fail(ErrRollbackNotAllowed, "redo snapshot has no file ref to restore")
+	}
+	return *proj.Thread.RollbackRedo, nil
 }

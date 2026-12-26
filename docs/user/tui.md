@@ -64,7 +64,8 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+O` | Open a thread or project |
 | `Ctrl+X` `N` | Start a new thread |
 | `Ctrl+X` `L` | Switch thread (busy runs collapse under `Working`, waiting threads stay in `Active`) |
-| `Ctrl+X` `R` | Rename the thread |
+| `Ctrl+X` `R` | Redo the last rollback |
+| `Ctrl+X` `Shift+R` | Rename the thread |
 | `Ctrl+Tab` or `Alt+.` | Switch to the next thread |
 | `Ctrl+Shift+Tab` or `Alt+,` | Switch to the previous thread |
 | `Alt+R` | Toggle between the two most recently visited threads |
@@ -177,6 +178,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/diff [checkpoint-id\|ordinal]` | View the diff |
 | `/checkpoints`, `/checkpoint`, `/timeline` | Show checkpoints |
 | `/undo [checkpoint-id\|ordinal]`, `/rollback` | Undo the last turn, or roll back to a checkpoint |
+| `/redo` | Redo the last rollback |
 | `/status` | View provider and workspace status |
 | `/shell` | Suspend the TUI and open `$SHELL` in the active thread worktree or project directory |
 | `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |

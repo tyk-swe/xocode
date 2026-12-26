@@ -98,7 +98,7 @@ func (e *Runs) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) e
 		})
 		return err
 
-	case domain.EffectProviderThreadRollback, domain.EffectCheckpointRollbackFinish:
+	case domain.EffectProviderThreadRollback, domain.EffectCheckpointRollbackFinish, domain.EffectCheckpointRedo:
 		_, err := e.amendThread(ctx, outcome.ThreadID, cmdID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
 			return e.checkpointsService.abandonRollback(change, failure.Message)
 		})

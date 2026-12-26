@@ -5467,6 +5467,56 @@ esac
 	}
 }
 
+func TestCheckpointFilesOnlyRollbackAndRedoCLI(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "files-only-redo")
+	caps := mock.DefaultCapabilities()
+	caps.Threads.CanRollbackThread = false
+	caps.Checkpointing.ProviderCanRollbackConversation = false
+	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithCapabilities(caps))
+	adapters := []provider.ProviderAdapter{mockAdapter}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "checkpoint", "rollback", "thr_1", "0", "--files-only", "--no-files"); err == nil {
+		t.Fatal("expected error when combining --files-only and --no-files")
+	}
+
+	mockAdapter.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"First."}},
+		mock.TurnScript{TextDeltas: []string{"Second."}},
+	)
+	started := mustRunCLI(t, homeDir, adapters, "thread", "start", "first", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree")
+	threadID := strings.Fields(started)[1]
+	wtPath := showThread(t, homeDir, adapters, threadID).Thread.WorktreePath
+	check.NoError(t, os.WriteFile(filepath.Join(wtPath, "README.md"), []byte("v2\n"), 0o644), "write v2")
+	mustRunCLI(t, homeDir, adapters, "thread", "send", threadID, "second")
+
+	rbOut := mustRunCLI(t, homeDir, adapters, "checkpoint", "rollback", threadID, "1", "--files-only")
+	if !strings.Contains(rbOut, "Restored files for thread") {
+		t.Fatalf("expected rollback output to confirm restoring files, got %q", rbOut)
+	}
+	if _, err := os.Stat(filepath.Join(wtPath, "README.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("README.md should have been removed when restoring checkpoint 1, stat err=%v", err)
+	}
+	if proj := showThread(t, homeDir, adapters, threadID); proj.Runs[1].Status != domain.RunStatusCompleted {
+		t.Fatalf("files-only rollback should keep run 2 completed, got %s", proj.Runs[1].Status)
+	}
+
+	redoOut := mustRunCLI(t, homeDir, adapters, "checkpoint", "redo", threadID)
+	if !strings.Contains(redoOut, "Redid rollback for thread") {
+		t.Fatalf("expected redo output to confirm redo, got %q", redoOut)
+	}
+	got, err := os.ReadFile(filepath.Join(wtPath, "README.md"))
+	check.NoError(t, err, "read README.md after redo")
+	if string(got) != "v2\n" {
+		t.Fatalf("README.md after redo = %q, want v2", string(got))
+	}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "checkpoint", "redo", threadID); err == nil {
+		t.Fatal("expected second checkpoint redo without snapshot to fail")
+	}
+}
+
 func TestConfigShowExpandedSectionsAndConfigSetRegistryParity(t *testing.T) {
 	t.Parallel()
 

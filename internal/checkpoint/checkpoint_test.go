@@ -2074,3 +2074,95 @@ func TestReadDiffFileContentsAcrossSourcesAndGuardrails(t *testing.T) {
 		t.Fatal("expected path traversal error")
 	}
 }
+
+func TestRedoSnapshotSingleAndMultiRepoLifecycle(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store := NewStore()
+
+	repo := initTestRepo(t)
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "redo-single")
+	writeTestFile(t, filepath.Join(repo, "README.md"), "turn 1 edit\n")
+	writeTestFile(t, filepath.Join(repo, "extra.txt"), "untracked before rollback\n")
+	mustCaptureTurn(t, ctx, store, repo, "redo-single", 1)
+
+	redoSnap, err := store.CaptureRedo(ctx, repo, "redo-single")
+	if err != nil {
+		t.Fatalf("CaptureRedo: %v", err)
+	}
+	wantRedoRef, err := RedoRefName("redo-single")
+	if err != nil || redoSnap.Ref != wantRedoRef {
+		t.Fatalf("CaptureRedo ref = %q, want %q (err=%v)", redoSnap.Ref, wantRedoRef, err)
+	}
+
+	if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef(cp0): %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+		t.Fatalf("README.md after rollback = %q, want baseline", got)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "extra.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected extra.txt removed on rollback, stat err=%v", err)
+	}
+
+	if err := store.RestoreRef(ctx, repo, redoSnap.Ref); err != nil {
+		t.Fatalf("RestoreRef(redo): %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "turn 1 edit\n" {
+		t.Fatalf("README.md after redo = %q, want turn 1 edit", got)
+	}
+	if got := readTestFile(t, filepath.Join(repo, "extra.txt")); got != "untracked before rollback\n" {
+		t.Fatalf("extra.txt after redo = %q, want untracked before rollback", got)
+	}
+
+	if err := store.DeleteRedoRef(ctx, repo, "redo-single"); err != nil {
+		t.Fatalf("DeleteRedoRef: %v", err)
+	}
+	if has, err := store.HasRef(ctx, repo, redoSnap.Ref); err != nil || has {
+		t.Fatalf("expected redo ref deleted, has=%v err=%v", has, err)
+	}
+
+	if _, err := store.CaptureRedo(ctx, repo, "redo-single"); err != nil {
+		t.Fatalf("second CaptureRedo: %v", err)
+	}
+	if _, err := store.DeleteThreadRefs(ctx, repo, "redo-single"); err != nil {
+		t.Fatalf("DeleteThreadRefs: %v", err)
+	}
+	if has, err := store.HasRef(ctx, repo, redoSnap.Ref); err != nil || has {
+		t.Fatalf("expected DeleteThreadRefs to delete redo ref, has=%v err=%v", has, err)
+	}
+
+	repoA := initTestRepo(t)
+	repoB := initTestRepo(t)
+	repos := []RepoTarget{{Name: "a", Dir: repoA}, {Name: "b", Dir: repoB}}
+	multi0, err := store.CaptureMulti(ctx, repos, "redo-multi", 0, "", false)
+	if err != nil {
+		t.Fatalf("CaptureMulti(0): %v", err)
+	}
+	writeTestFile(t, filepath.Join(repoA, "README.md"), "repoA edited\n")
+	writeTestFile(t, filepath.Join(repoB, "README.md"), "repoB edited\n")
+	multiRedo, err := store.CaptureRedoMulti(ctx, repos, "redo-multi")
+	if err != nil {
+		t.Fatalf("CaptureRedoMulti: %v", err)
+	}
+	if err := store.RestoreRefMulti(ctx, repos, multi0["a"].Ref); err != nil {
+		t.Fatalf("RestoreRefMulti(0): %v", err)
+	}
+	if err := store.RestoreRefMulti(ctx, repos, multiRedo["a"].Ref); err != nil {
+		t.Fatalf("RestoreRefMulti(redo): %v", err)
+	}
+	if got := readTestFile(t, filepath.Join(repoA, "README.md")); got != "repoA edited\n" {
+		t.Fatalf("repoA README.md after multi redo = %q", got)
+	}
+	if got := readTestFile(t, filepath.Join(repoB, "README.md")); got != "repoB edited\n" {
+		t.Fatalf("repoB README.md after multi redo = %q", got)
+	}
+	if err := store.DeleteRedoRefMulti(ctx, repos, "redo-multi"); err != nil {
+		t.Fatalf("DeleteRedoRefMulti: %v", err)
+	}
+	for _, r := range repos {
+		if has, err := store.HasRef(ctx, r.Dir, multiRedo[r.Name].Ref); err != nil || has {
+			t.Fatalf("expected multi redo ref deleted in %s, has=%v err=%v", r.Name, has, err)
+		}
+	}
+}

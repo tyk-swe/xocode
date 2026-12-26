@@ -2287,10 +2287,10 @@ func TestAppRollbackCheckpointRequiresForceInMainCheckout(t *testing.T) {
 	check.NoError(t, err, "wait for ready checkpoints")
 	cp0 := proj.Checkpoints[0]
 
-	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, false); !errors.Is(err, checkpoint.ErrSharedWorkspace) || !strings.Contains(err.Error(), "Rewind only the conversation") || strings.Contains(err.Error(), "--no-files") || strings.Contains(err.Error(), "--worktree") || strings.Contains(err.Error(), "another thread") {
+	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, true, false); !errors.Is(err, checkpoint.ErrSharedWorkspace) || !strings.Contains(err.Error(), "Rewind only the conversation") || strings.Contains(err.Error(), "--no-files") || strings.Contains(err.Error(), "--worktree") || strings.Contains(err.Error(), "another thread") {
 		t.Fatalf("a lone main checkout should explain conversation-only rewind without CLI flags, got %v", err)
 	}
-	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, true); err != nil {
+	if _, err := owner.RollbackCheckpoint(ctx, created.Thread.ID, cp0.ScopeID, cp0.ID, true, true, true); err != nil {
 		t.Fatalf("forced main-checkout rollback failed: %v", err)
 	}
 	check.NoError(t, owner.Engine().WaitIdle(ctx), "WaitIdle after forced rollback")

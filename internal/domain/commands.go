@@ -62,6 +62,9 @@ const (
 	CmdCheckpointCaptureComplete  CommandType = "checkpoint.capture.complete"
 	CmdCheckpointRollbackComplete CommandType = "checkpoint.rollback.complete"
 	CmdCheckpointRollbackFail     CommandType = "checkpoint.rollback.fail"
+	CmdCheckpointRedo             CommandType = "checkpoint.redo"
+	CmdCheckpointRedoComplete     CommandType = "checkpoint.redo.complete"
+	CmdCheckpointRedoFail         CommandType = "checkpoint.redo.fail"
 
 	CmdDelegatedTaskRequest     CommandType = "delegated_task.request"
 	CmdDelegatedTaskQuestion    CommandType = "delegated_task.question"
@@ -419,9 +422,14 @@ type RuntimeRequestRespondCommand struct {
 
 type CheckpointRollbackCommand struct {
 	BaseCommand
-	ScopeID      CheckpointScopeID `json:"scopeId"`
-	CheckpointID CheckpointID      `json:"checkpointId"`
-	RestoreFiles bool              `json:"restoreFiles"`
+	ScopeID             CheckpointScopeID `json:"scopeId"`
+	CheckpointID        CheckpointID      `json:"checkpointId"`
+	RestoreFiles        bool              `json:"restoreFiles"`
+	RestoreConversation *bool             `json:"restoreConversation,omitempty"`
+}
+
+func (c CheckpointRollbackCommand) ShouldRestoreConversation() bool {
+	return c.RestoreConversation == nil || *c.RestoreConversation
 }
 
 type CheckpointCaptureCompleteCommand struct {
@@ -436,10 +444,32 @@ type CheckpointRollbackCompleteCommand struct {
 	ScopeID                 CheckpointScopeID `json:"scopeId"`
 	CheckpointID            CheckpointID      `json:"checkpointId"`
 	RestoredRef             CheckpointRef     `json:"restoredRef,omitempty"`
+	RedoRef                 CheckpointRef     `json:"redoRef,omitempty"`
+	RestoreFiles            bool              `json:"restoreFiles,omitempty"`
+	RestoreConversation     *bool             `json:"restoreConversation,omitempty"`
 	RewoundProviderThreadID *ProviderThreadID `json:"rewoundProviderThreadId,omitempty"`
 }
 
+func (c CheckpointRollbackCompleteCommand) ShouldRestoreConversation() bool {
+	return c.RestoreConversation == nil || *c.RestoreConversation
+}
+
 type CheckpointRollbackFailCommand struct {
+	BaseCommand
+	RequestID CommandID `json:"requestId"`
+	Message   string    `json:"message"`
+}
+
+type CheckpointRedoCommand struct {
+	BaseCommand
+}
+
+type CheckpointRedoCompleteCommand struct {
+	BaseCommand
+	RequestID CommandID `json:"requestId"`
+}
+
+type CheckpointRedoFailCommand struct {
 	BaseCommand
 	RequestID CommandID `json:"requestId"`
 	Message   string    `json:"message"`

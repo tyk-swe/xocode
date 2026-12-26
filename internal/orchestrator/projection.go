@@ -146,25 +146,48 @@ type TurnItemUpdatedPayload struct {
 }
 
 type CheckpointRollbackRequestedPayload struct {
-	RequestID    domain.CommandID         `json:"requestId"`
-	ScopeID      domain.CheckpointScopeID `json:"scopeId"`
-	CheckpointID domain.CheckpointID      `json:"checkpointId"`
-	RestoreFiles bool                     `json:"restoreFiles"`
-	RequestedAt  time.Time                `json:"requestedAt"`
+	RequestID           domain.CommandID         `json:"requestId"`
+	ScopeID             domain.CheckpointScopeID `json:"scopeId"`
+	CheckpointID        domain.CheckpointID      `json:"checkpointId"`
+	RestoreFiles        bool                     `json:"restoreFiles"`
+	RestoreConversation *bool                    `json:"restoreConversation,omitempty"`
+	RequestedAt         time.Time                `json:"requestedAt"`
 }
 
 type CheckpointRollbackCompletedPayload struct {
-	RequestID          domain.CommandID         `json:"requestId"`
-	ScopeID            domain.CheckpointScopeID `json:"scopeId"`
-	CheckpointID       domain.CheckpointID      `json:"checkpointId"`
-	RestoredRef        domain.CheckpointRef     `json:"restoredRef,omitempty"`
-	RolledBackRunIDs   []domain.RunID           `json:"rolledBackRunIds,omitempty"`
-	StaleCheckpointIDs []domain.CheckpointID    `json:"staleCheckpointIds,omitempty"`
+	RequestID          domain.CommandID             `json:"requestId"`
+	ScopeID            domain.CheckpointScopeID     `json:"scopeId"`
+	CheckpointID       domain.CheckpointID          `json:"checkpointId"`
+	RestoredRef        domain.CheckpointRef         `json:"restoredRef,omitempty"`
+	RolledBackRunIDs   []domain.RunID               `json:"rolledBackRunIds,omitempty"`
+	StaleCheckpointIDs []domain.CheckpointID        `json:"staleCheckpointIds,omitempty"`
+	RedoSnapshot       *domain.RollbackRedoSnapshot `json:"redoSnapshot,omitempty"`
 }
 
 type CheckpointRollbackFailedPayload struct {
 	RequestID domain.CommandID `json:"requestId"`
 	Message   string           `json:"message"`
+}
+
+type CheckpointRedoRequestedPayload struct {
+	RequestID   domain.CommandID `json:"requestId"`
+	RequestedAt time.Time        `json:"requestedAt"`
+}
+
+type CheckpointRedoCompletedPayload struct {
+	RequestID           domain.CommandID             `json:"requestId"`
+	RestoredRuns        []domain.RedoRunState        `json:"restoredRuns,omitempty"`
+	RestoredPlans       []domain.RedoPlanState       `json:"restoredPlans,omitempty"`
+	RestoredCheckpoints []domain.RedoCheckpointState `json:"restoredCheckpoints,omitempty"`
+}
+
+type CheckpointRedoFailedPayload struct {
+	RequestID domain.CommandID `json:"requestId"`
+	Message   string           `json:"message"`
+}
+
+type CheckpointRedoClearedPayload struct {
+	Reason string `json:"reason,omitempty"`
 }
 
 func decodePayload[T any](ev domain.DomainEvent) (T, error) {
@@ -576,6 +599,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		err = applyPayload(ev, func(p CheckpointRollbackCompletedPayload) {
 			proj.Thread.RollbackRequestID = nil
 			proj.Thread.RollbackFailure = nil
+			proj.Thread.RollbackRedo = cloneRedoSnapshot(p.RedoSnapshot)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 			rolledBack := toSet(p.RolledBackRunIDs)
 			for i := range proj.Runs {
@@ -623,6 +647,69 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			}
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
+
+	case domain.EventCheckpointRedoRequested:
+		err = applyPayload(ev, func(p CheckpointRedoRequestedPayload) {
+			reqID := p.RequestID
+			proj.Thread.RollbackRequestID = &reqID
+			proj.Thread.RollbackFailure = nil
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventCheckpointRedoCompleted:
+		err = applyPayload(ev, func(p CheckpointRedoCompletedPayload) {
+			proj.Thread.RollbackRequestID = nil
+			proj.Thread.RollbackFailure = nil
+			proj.Thread.RollbackRedo = nil
+			proj.Thread.UpdatedAt = ev.OccurredAt
+			if len(p.RestoredRuns) > 0 {
+				byRun := make(map[domain.RunID]domain.RunStatus, len(p.RestoredRuns))
+				for _, r := range p.RestoredRuns {
+					byRun[r.RunID] = r.PreviousStatus
+				}
+				for i := range proj.Runs {
+					if status, ok := byRun[proj.Runs[i].ID]; ok {
+						proj.Runs[i].Status = status
+					}
+				}
+			}
+			if len(p.RestoredPlans) > 0 {
+				byPlan := make(map[domain.PlanID]domain.PlanArtifactStatus, len(p.RestoredPlans))
+				for _, pl := range p.RestoredPlans {
+					byPlan[pl.PlanID] = pl.PreviousStatus
+				}
+				for i := range proj.Plans {
+					if status, ok := byPlan[proj.Plans[i].ID]; ok {
+						proj.Plans[i].Status = status
+					}
+				}
+			}
+			if len(p.RestoredCheckpoints) > 0 {
+				byCP := make(map[domain.CheckpointID]domain.CheckpointStatus, len(p.RestoredCheckpoints))
+				for _, cp := range p.RestoredCheckpoints {
+					byCP[cp.CheckpointID] = cp.PreviousStatus
+				}
+				for i := range proj.Checkpoints {
+					if status, ok := byCP[proj.Checkpoints[i].ID]; ok {
+						proj.Checkpoints[i].Status = status
+					}
+				}
+			}
+		})
+
+	case domain.EventCheckpointRedoFailed:
+		err = applyPayload(ev, func(p CheckpointRedoFailedPayload) {
+			proj.Thread.RollbackRequestID = nil
+			proj.Thread.RollbackFailure = &domain.RollbackFailure{
+				RequestID: p.RequestID,
+				Message:   p.Message,
+			}
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventCheckpointRedoCleared:
+		proj.Thread.RollbackRedo = nil
+		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventContextHandoffUpdated:
 		err = decodeAndUpsert(ev, &proj.ContextHandoffs, func(c domain.ContextHandoff) domain.ContextHandoffID { return c.ID })
@@ -745,6 +832,17 @@ func cloneTokenUsage(u *domain.TokenUsage) *domain.TokenUsage {
 	})
 }
 
+func cloneRedoSnapshot(in *domain.RollbackRedoSnapshot) *domain.RollbackRedoSnapshot {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.RolledBackRuns = slices.Clone(in.RolledBackRuns)
+	out.SupersededPlans = slices.Clone(in.SupersededPlans)
+	out.StaleCheckpoints = slices.Clone(in.StaleCheckpoints)
+	return &out
+}
+
 func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.ModelSelection = cloneModelSelection(t.ModelSelection)
 	t.RepoWorktrees = slices.Clone(t.RepoWorktrees)
@@ -757,6 +855,7 @@ func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.WorkflowOrigin = clonePtr(t.WorkflowOrigin)
 	t.RollbackRequestID = clonePtr(t.RollbackRequestID)
 	t.RollbackFailure = clonePtr(t.RollbackFailure)
+	t.RollbackRedo = cloneRedoSnapshot(t.RollbackRedo)
 	t.Goal = clonePtr(t.Goal)
 	t.PinnedAt = clonePtr(t.PinnedAt)
 	t.SettledAt = clonePtr(t.SettledAt)

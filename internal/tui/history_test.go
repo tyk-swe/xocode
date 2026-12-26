@@ -225,9 +225,9 @@ func TestKeymapMovesThreadRenameToLeaderRAndKeepsSlashRename(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = leader(t, m, 'r')
+	m = leader(t, m, 'R')
 	if !strings.Contains(screen(m), "Rename thread") {
-		t.Fatalf("expected Ctrl+X R to open Rename thread dialog:\n%s", screen(m))
+		t.Fatalf("expected Ctrl+X Shift+R to open Rename thread dialog:\n%s", screen(m))
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 

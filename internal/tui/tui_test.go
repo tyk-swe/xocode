@@ -119,6 +119,8 @@ type fakeBackend struct {
 	requestResponseInputs      []RespondRuntimeRequestInput
 	dismissedRequests          []domain.RuntimeRequestID
 	rollbackInputs             []RollbackCheckpointInput
+	redoInputs                 []RedoCheckpointInput
+	redoErr                    error
 	answeredAsks               []AnswerWorkflowAskInput
 	resumedWorkflows           []domain.WorkflowRunID
 	startedWorkflows           []string
@@ -1168,6 +1170,13 @@ func (f *fakeBackend) RollbackCheckpoint(_ context.Context, input RollbackCheckp
 	defer f.mu.Unlock()
 	f.rollbackInputs = append(f.rollbackInputs, input)
 	return f.rollbackErr
+}
+
+func (f *fakeBackend) RedoCheckpoint(_ context.Context, input RedoCheckpointInput) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.redoInputs = append(f.redoInputs, input)
+	return f.redoErr
 }
 
 type favoriteChange struct {
@@ -2820,9 +2829,9 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	openTurn()
-	assertScreen(t, m, []string{"Revert Turn 1?", "Revert and keep changes", "Revert files too"}, []string{"shared checkout", "local checkout"})
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert conversation only", "Restore files only", "Revert files and conversation"}, []string{"shared checkout", "local checkout"})
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_1" || fb.rollbackInputs[0].RestoreFiles {
+	if len(fb.rollbackInputs) != 1 || fb.rollbackInputs[0].CheckpointID != "chk_1" || fb.rollbackInputs[0].RestoreFiles || !fb.rollbackInputs[0].ShouldRestoreConversation() {
 		t.Fatalf("expected the default rollback to keep files, got %+v", fb.rollbackInputs)
 	}
 	assertScreen(t, m, []string{"Build the Bubble Tea TUI layout."}, []string{"Revert Turn 1?"})
@@ -2837,21 +2846,25 @@ func TestDiffViewerRollsBackOnlyWhenSafe(t *testing.T) {
 	openTurn()
 	assertScreen(t, m, []string{"shared checkout"}, nil)
 	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Shared workspace warning", "Force revert files"}, nil)
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 2 || !fb.rollbackInputs[1].RestoreFiles || !fb.rollbackInputs[1].Force {
-		t.Fatalf("confirming shared-workspace warning must perform forced file revert, got %+v", fb.rollbackInputs)
+	if len(fb.rollbackInputs) != 2 || !fb.rollbackInputs[1].RestoreFiles || !fb.rollbackInputs[1].ShouldRestoreConversation() || !fb.rollbackInputs[1].Force {
+		t.Fatalf("confirming shared-workspace warning must perform forced file+conversation revert, got %+v", fb.rollbackInputs)
 	}
 
 	_ = fb.SwitchProvider(context.Background(), "thr_1", domain.ModelSelection{InstanceID: "acp-local", Model: "acp-default"})
+	fb.mu.Lock()
+	fb.threads["thr_1"].Thread.WorktreePath = "/repo/.worktrees/tui"
+	fb.mu.Unlock()
 	m = runCmd(t, m, m.loadThreadCmd("thr_1"))
 	openTurn()
-	assertScreen(t, m, []string{"Provider does not support conversation rollback"}, []string{"Revert and keep changes"})
+	assertScreen(t, m, []string{"Conversation rollback is unavailable", "Restore files only"}, []string{"Revert conversation only", "Revert files and conversation"})
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 2 {
-		t.Fatalf("rollback must be blocked when provider lacks conversation rollback capability")
+	if len(fb.rollbackInputs) != 3 || !fb.rollbackInputs[2].RestoreFiles || fb.rollbackInputs[2].ShouldRestoreConversation() {
+		t.Fatalf("ACP file-only rollback must restore files without conversation rollback, got %+v", fb.rollbackInputs)
 	}
 }
 
@@ -5591,12 +5604,13 @@ func TestRollbackRestoresPromptAndStashesDraftForBothModes(t *testing.T) {
 
 	m = typeText(t, m, "unsaved draft note")
 	m = leader(t, m, 'u')
-	assertScreen(t, m, []string{"Revert Turn 1?", "Revert files too"}, nil)
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert files and conversation"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if len(fb.rollbackInputs) != 1 || !fb.rollbackInputs[0].RestoreFiles {
-		t.Fatalf("expected file-restoring rollback, got %+v", fb.rollbackInputs)
+	if len(fb.rollbackInputs) != 1 || !fb.rollbackInputs[0].RestoreFiles || !fb.rollbackInputs[0].ShouldRestoreConversation() {
+		t.Fatalf("expected file-and-conversation rollback, got %+v", fb.rollbackInputs)
 	}
 	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
 		t.Fatalf("expected reverted prompt restored to composer, got %q", m.composer.Value())
@@ -5812,7 +5826,8 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	defer m.Close()
 
 	m = leader(t, m, 'u')
-	assertScreen(t, m, []string{"Revert Turn 1?", "Revert and keep changes", "Revert files too", "local checkout"}, []string{"shared checkout", "isolated worktree"})
+	assertScreen(t, m, []string{"Revert Turn 1?", "Revert conversation only", "Restore files only", "Revert files and conversation", "local checkout"}, []string{"shared checkout", "isolated worktree"})
+	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Local checkout warning", "main working tree", "Revert local files"}, []string{"Shared workspace warning", "--no-files", "--worktree"})
@@ -5845,7 +5860,8 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	defer mSub.Close()
 
 	mSub = leader(t, mSub, 'u')
-	assertScreen(t, mSub, []string{"Revert Turn 1?", "Revert files too", "shared checkout"}, []string{"local checkout"})
+	assertScreen(t, mSub, []string{"Revert Turn 1?", "Revert files and conversation", "shared checkout"}, []string{"local checkout"})
+	mSub = sendKey(t, mSub, press(tea.KeyDown))
 	mSub = sendKey(t, mSub, press(tea.KeyDown))
 	mSub = sendKey(t, mSub, press(tea.KeyEnter))
 	assertScreen(t, mSub, []string{"Shared workspace warning", "Force revert files"}, nil)
@@ -5861,7 +5877,8 @@ func TestLocalCheckoutRollbackAndCheckpointTimeline(t *testing.T) {
 	defer mArch.Close()
 
 	mArch = leader(t, mArch, 'u')
-	assertScreen(t, mArch, []string{"Revert Turn 1?", "Revert files too", "local checkout"}, []string{"shared checkout"})
+	assertScreen(t, mArch, []string{"Revert Turn 1?", "Revert files and conversation", "local checkout"}, []string{"shared checkout"})
+	mArch = sendKey(t, mArch, press(tea.KeyDown))
 	mArch = sendKey(t, mArch, press(tea.KeyDown))
 	mArch = sendKey(t, mArch, press(tea.KeyEnter))
 	assertScreen(t, mArch, []string{"Local checkout warning", "Revert local files"}, []string{"Shared workspace warning"})
@@ -10715,6 +10732,65 @@ func TestSidebarOverlayTrapsUnrecognizedKeysAndDismissesCleanly(t *testing.T) {
 		}
 	}
 }
+
+func TestRedoCommandAndLeaderKeyAndFileOnlyDraftPreservation(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	// Without a redo snapshot, /redo and ctrl+x r show "Nothing to redo".
+	m = typeText(t, m, "/redo")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Nothing to redo"}, nil)
+	if len(fb.redoInputs) != 0 {
+		t.Fatalf("expected no redo call without snapshot, got %+v", fb.redoInputs)
+	}
+
+	m = leader(t, m, 'r')
+	assertScreen(t, m, []string{"Nothing to redo"}, nil)
+
+	// With a redo snapshot on an isolated worktree, /redo executes immediately.
+	fb.threads["thr_1"].Thread.RollbackRedo = &domain.RollbackRedoSnapshot{
+		RestoredFiles:        true,
+		RestoredConversation: true,
+		RedoRef:              "refs/xocode/checkpoints/thr_1/redo",
+	}
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_1", Projection: fb.threads["thr_1"]}})
+	m = typeText(t, m, "/redo")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.redoInputs) != 1 || fb.redoInputs[0].ThreadID != "thr_1" || fb.redoInputs[0].Force {
+		t.Fatalf("expected direct redo on isolated worktree, got %+v", fb.redoInputs)
+	}
+
+	// On a shared local checkout, /redo warns and requires selecting "Force redo files" before setting Force=true.
+	fb.threads["thr_1"].Thread.WorktreePath = ""
+	fb.threads["thr_1"].Thread.RollbackRedo = &domain.RollbackRedoSnapshot{
+		RestoredFiles: true,
+		RedoRef:       "refs/xocode/checkpoints/thr_1/redo",
+	}
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadUpdated, ThreadID: "thr_1", Projection: fb.threads["thr_1"]}})
+	m = leader(t, m, 'r')
+	assertScreen(t, m, []string{"Shared workspace warning", "Force redo files"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.redoInputs) != 2 || !fb.redoInputs[1].Force {
+		t.Fatalf("expected confirmed shared checkout redo with Force=true, got %+v", fb.redoInputs)
+	}
+
+	// File-only rollback leaves the composer draft untouched.
+	m = typeText(t, m, "keep my draft")
+	m, _ = m.openRollback(fb.threads["thr_1"].Checkpoints[0])
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Shared workspace warning"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if got := m.composer.Draft().Text(); got != "keep my draft" {
+		t.Fatalf("file-only rollback should preserve composer draft, got %q", got)
+	}
+}
+
 func TestModalBackstackBreadcrumbsAndDismissAcrossFlows(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

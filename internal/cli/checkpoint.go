@@ -26,6 +26,7 @@ func newCheckpointCmd(st *rootState) *cobra.Command {
 		newCheckpointListCmd(st),
 		newCheckpointDiffCmd(st),
 		newCheckpointRollbackCmd(st),
+		newCheckpointRedoCmd(st),
 	)
 	return cmd
 }
@@ -132,16 +133,22 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 
 func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 	var (
-		forceFlag   bool
-		noFilesFlag bool
-		quietFlag   bool
+		forceFlag     bool
+		noFilesFlag   bool
+		filesOnlyFlag bool
+		quietFlag     bool
 	)
 
 	cmd := &cobra.Command{
 		Use:   "rollback <thread-id> <checkpoint-id|ordinal>",
-		Short: "Roll back provider conversation and workspace files to a checkpoint",
+		Short: "Roll back provider conversation and/or workspace files to a checkpoint",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if filesOnlyFlag && noFilesFlag {
+				return fmt.Errorf("--files-only and --no-files cannot be used together")
+			}
+			restoreFiles := !noFilesFlag
+			restoreConversation := !filesOnlyFlag
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID
 				targetCP, err := resolveCheckpoint(proj.Checkpoints, args[1])
@@ -149,7 +156,7 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 					return err
 				}
 
-				receipt, err := a.RollbackCheckpoint(ctx, tid, targetCP.ScopeID, targetCP.ID, !noFilesFlag, forceFlag)
+				receipt, err := a.RollbackCheckpoint(ctx, tid, targetCP.ScopeID, targetCP.ID, restoreFiles, restoreConversation, forceFlag)
 				if err != nil {
 					return formatRollbackError(err)
 				}
@@ -171,22 +178,85 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 					return drainErr
 				}
 
+				summaryFmt := "Rolled back thread %s to checkpoint #%d (%s)\n"
+				if filesOnlyFlag {
+					summaryFmt = "Restored files for thread %s to checkpoint #%d (%s)\n"
+				}
 				return st.writeResult(cmd, map[string]any{
-					"threadId":     tid,
-					"checkpointId": targetCP.ID,
-					"ordinal":      targetCP.OrdinalWithinScope,
-					"restoreFiles": !noFilesFlag,
-					"receipt":      receipt,
-					"projection":   finalProj,
-				}, "Rolled back thread %s to checkpoint #%d (%s)\n", tid, targetCP.OrdinalWithinScope, targetCP.ID)
+					"threadId":            tid,
+					"checkpointId":        targetCP.ID,
+					"ordinal":             targetCP.OrdinalWithinScope,
+					"restoreFiles":        restoreFiles,
+					"restoreConversation": restoreConversation,
+					"receipt":             receipt,
+					"projection":          finalProj,
+				}, summaryFmt, tid, targetCP.OrdinalWithinScope, targetCP.ID)
 			})
 		},
 	}
 
-	cmd.Flags().BoolVar(&forceFlag, "force", false, "Bypass shared-workspace isolation check (still enforces provider rollback capability)")
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Bypass shared-workspace isolation check")
 	cmd.Flags().BoolVar(&noFilesFlag, "no-files", false, "Rewind conversation only without modifying workspace files")
+	cmd.Flags().BoolVar(&filesOnlyFlag, "files-only", false, "Restore workspace files only without modifying provider conversation")
+	cmd.MarkFlagsMutuallyExclusive("files-only", "no-files")
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
+}
+
+func newCheckpointRedoCmd(st *rootState) *cobra.Command {
+	var (
+		forceFlag bool
+		quietFlag bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "redo <thread-id>",
+		Short: "Redo the most recent checkpoint rollback on a thread",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
+				tid := proj.Thread.ID
+				receipt, err := a.RedoCheckpoint(ctx, tid, forceFlag)
+				if err != nil {
+					return formatRedoError(err)
+				}
+
+				st.writeStatus(cmd, quietFlag, "Waiting for redo on thread %s...", tid)
+				drainErr := a.WaitThread(ctx, tid)
+				finalProj, err := loadProjection(context.WithoutCancel(ctx), a, tid)
+				if err != nil {
+					return errors.Join(drainErr, err)
+				}
+				if finalProj.Thread.RollbackFailure != nil && finalProj.Thread.RollbackFailure.RequestID == receipt.CommandID {
+					msg := finalProj.Thread.RollbackFailure.Message
+					if strings.Contains(msg, checkpoint.ErrSharedWorkspace.Error()) {
+						return errors.Join(drainErr, fmt.Errorf("redo failed: %s (hint: pass --force to overwrite local checkout files, or start threads with --worktree)", msg))
+					}
+					return errors.Join(drainErr, fmt.Errorf("redo failed: %s", msg))
+				}
+				if drainErr != nil {
+					return drainErr
+				}
+
+				return st.writeResult(cmd, map[string]any{
+					"threadId":   tid,
+					"receipt":    receipt,
+					"projection": finalProj,
+				}, "Redid rollback for thread %s\n", tid)
+			})
+		},
+	}
+
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Bypass shared-workspace isolation check")
+	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
+	return cmd
+}
+
+func formatRedoError(err error) error {
+	if err == nil || !errors.Is(err, checkpoint.ErrSharedWorkspace) {
+		return err
+	}
+	return fmt.Errorf("%w (hint: pass --force to overwrite local checkout files, or start threads with --worktree)", err)
 }
 
 func formatRollbackError(err error) error {

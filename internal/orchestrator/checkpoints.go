@@ -327,11 +327,12 @@ func (e *Checkpoints) RollbackToCheckpoint(ctx context.Context, cmd domain.Check
 func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.CheckpointRollbackCommand, targetCP domain.Checkpoint, force bool, requireWorktree ...bool) error {
 	scopeID := cmp.Or(cmd.ScopeID, targetCP.ScopeID)
 	if err := change.emit(domain.EventCheckpointRollbackRequested, CheckpointRollbackRequestedPayload{
-		RequestID:    change.cmdID,
-		ScopeID:      scopeID,
-		CheckpointID: targetCP.ID,
-		RestoreFiles: cmd.RestoreFiles,
-		RequestedAt:  change.now,
+		RequestID:           change.cmdID,
+		ScopeID:             scopeID,
+		CheckpointID:        targetCP.ID,
+		RestoreFiles:        cmd.RestoreFiles,
+		RestoreConversation: clonePtr(cmd.RestoreConversation),
+		RequestedAt:         change.now,
 	}, nil, nil); err != nil {
 		return err
 	}
@@ -346,12 +347,17 @@ func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.C
 		detail = "require_worktree"
 	}
 	cpID := targetCP.ID
+	effectType := domain.EffectProviderThreadRollback
+	if !cmd.ShouldRestoreConversation() {
+		effectType = domain.EffectCheckpointRollbackFinish
+	}
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
-		Type:         domain.EffectProviderThreadRollback,
-		CheckpointID: &cpID,
-		ScopeID:      &scopeID,
-		RestoreFiles: cmd.RestoreFiles,
-		Detail:       detail,
+		Type:                effectType,
+		CheckpointID:        &cpID,
+		ScopeID:             &scopeID,
+		RestoreFiles:        cmd.RestoreFiles,
+		RestoreConversation: clonePtr(cmd.RestoreConversation),
+		Detail:              detail,
 	})
 	return nil
 }
@@ -432,17 +438,58 @@ func (p CommandPolicy) DecideCheckpointRollbackComplete(change *threadChange, cm
 		}
 	}
 
-	var rolledBackRuns []domain.RunID
-	for _, r := range change.proj.Runs {
-		if r.Ordinal > targetOrd && r.Status != domain.RunStatusRolledBack && !isQueued(r) {
-			rolledBackRuns = append(rolledBackRuns, r.ID)
+	restoreConv := cmd.ShouldRestoreConversation()
+	var (
+		rolledBackRuns []domain.RunID
+		staleCPs       []domain.CheckpointID
+		redoRuns       []domain.RedoRunState
+		redoPlans      []domain.RedoPlanState
+		redoCPs        []domain.RedoCheckpointState
+	)
+	if restoreConv {
+		rolledBackSet := make(map[domain.RunID]struct{})
+		for _, r := range change.proj.Runs {
+			if r.Ordinal > targetOrd && r.Status != domain.RunStatusRolledBack && !isQueued(r) {
+				rolledBackRuns = append(rolledBackRuns, r.ID)
+				rolledBackSet[r.ID] = struct{}{}
+				redoRuns = append(redoRuns, domain.RedoRunState{
+					RunID:          r.ID,
+					PreviousStatus: r.Status,
+				})
+			}
+		}
+		for _, pl := range change.proj.Plans {
+			if pl.RunID != nil {
+				if _, ok := rolledBackSet[*pl.RunID]; ok && pl.Status != domain.PlanStatusSuperseded {
+					redoPlans = append(redoPlans, domain.RedoPlanState{
+						PlanID:         pl.ID,
+						PreviousStatus: pl.Status,
+					})
+				}
+			}
+		}
+		for _, cp := range change.proj.Checkpoints {
+			if targetCP != nil && cp.OrdinalWithinScope > targetCP.OrdinalWithinScope && cp.Status != domain.CheckpointStatusStale {
+				staleCPs = append(staleCPs, cp.ID)
+				redoCPs = append(redoCPs, domain.RedoCheckpointState{
+					CheckpointID:   cp.ID,
+					PreviousStatus: cp.Status,
+				})
+			}
 		}
 	}
-	var staleCPs []domain.CheckpointID
-	for _, cp := range change.proj.Checkpoints {
-		if targetCP != nil && cp.OrdinalWithinScope > targetCP.OrdinalWithinScope && cp.Status != domain.CheckpointStatusStale {
-			staleCPs = append(staleCPs, cp.ID)
-		}
+
+	redoSnapshot := &domain.RollbackRedoSnapshot{
+		RedoRef:              cmd.RedoRef,
+		ScopeID:              cmd.ScopeID,
+		TargetCheckpointID:   cmd.CheckpointID,
+		TargetOrdinal:        targetOrd,
+		RestoredFiles:        cmd.RestoreFiles || cmd.RestoredRef != "",
+		RestoredConversation: restoreConv,
+		RolledBackRuns:       redoRuns,
+		SupersededPlans:      redoPlans,
+		StaleCheckpoints:     redoCPs,
+		CreatedAt:            change.now,
 	}
 
 	if err := change.emit(domain.EventCheckpointRollbackCompleted, CheckpointRollbackCompletedPayload{
@@ -452,23 +499,132 @@ func (p CommandPolicy) DecideCheckpointRollbackComplete(change *threadChange, cm
 		RestoredRef:        cmd.RestoredRef,
 		RolledBackRunIDs:   rolledBackRuns,
 		StaleCheckpointIDs: staleCPs,
+		RedoSnapshot:       redoSnapshot,
 	}, nil, nil); err != nil {
 		return err
 	}
-	if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
-		return err
-	}
-	if err := retireConversationsHolding(change, rolledBackRuns, cmd.RewoundProviderThreadID); err != nil {
-		return err
-	}
-	instanceID := change.proj.Thread.ProviderInstanceID
-	switch {
-	case cmd.RewoundProviderThreadID == nil:
-		if err := p.rebuildConversation(change, instanceID, *change.proj, budget); err != nil {
+	if restoreConv {
+		if err := restoreMergeBacks(change, rolledBackRuns); err != nil {
 			return err
 		}
-	case pendingContext(change.proj) != nil:
-		if err := p.rebuildPendingContext(change, instanceID, *change.proj, budget); err != nil {
+		if err := retireConversationsHolding(change, rolledBackRuns, cmd.RewoundProviderThreadID); err != nil {
+			return err
+		}
+		instanceID := change.proj.Thread.ProviderInstanceID
+		switch {
+		case cmd.RewoundProviderThreadID == nil:
+			if err := p.rebuildConversation(change, instanceID, *change.proj, budget); err != nil {
+				return err
+			}
+		case pendingContext(change.proj) != nil:
+			if err := p.rebuildPendingContext(change, instanceID, *change.proj, budget); err != nil {
+				return err
+			}
+		}
+	}
+	if err := p.promoteQueue(change); err != nil {
+		return err
+	}
+	return p.maybeStartGoalContinuation(change)
+}
+
+func (e *Checkpoints) RedoRollback(ctx context.Context, cmd domain.CheckpointRedoCommand, opts ...RollbackOption) (domain.CommandReceipt, error) {
+	cmd.CommandID = cmp.Or(cmd.CommandID, domain.NewCommandID())
+	var cfg rollbackOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointRedo, func(change *threadChange) error {
+		if change.proj.Thread.ArchivedAt != nil {
+			return ErrThreadArchived
+		}
+		redo, err := e.policy.ValidateRedoEligibility(change.proj, cmd)
+		if err != nil {
+			return err
+		}
+		if redo.RestoredFiles && !cfg.force {
+			iso, err := e.CheckRollbackIsolation(ctx, cmd.ThreadID, cfg.requireWorktree)
+			if err != nil {
+				return err
+			}
+			if !iso.Isolated {
+				return iso.Err()
+			}
+		}
+		return e.policy.DecideCheckpointRedo(change, redo, cfg.force, cfg.requireWorktree)
+	})
+}
+
+func (CommandPolicy) DecideCheckpointRedo(change *threadChange, redo domain.RollbackRedoSnapshot, force bool, requireWorktree ...bool) error {
+	if err := change.emit(domain.EventCheckpointRedoRequested, CheckpointRedoRequestedPayload{
+		RequestID:   change.cmdID,
+		RequestedAt: change.now,
+	}, nil, nil); err != nil {
+		return err
+	}
+	if err := holdQueue(change); err != nil {
+		return err
+	}
+	detail := ""
+	switch {
+	case force:
+		detail = "force"
+	case len(requireWorktree) > 0 && requireWorktree[0]:
+		detail = "require_worktree"
+	}
+	restoreConv := redo.RestoredConversation
+	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
+		Type:                domain.EffectCheckpointRedo,
+		RestoreFiles:        redo.RestoredFiles,
+		RestoreConversation: &restoreConv,
+		Detail:              detail,
+	})
+	return nil
+}
+
+func (e *Checkpoints) handleCheckpointRedoComplete(ctx context.Context, cmd domain.CheckpointRedoCompleteCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointRedoComplete, func(change *threadChange) error {
+		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
+		if err != nil {
+			return err
+		}
+		tokenCap := 0
+		if e.handoffTokenCap != nil {
+			tokenCap = e.handoffTokenCap()
+		}
+		return e.policy.DecideCheckpointRedoComplete(change, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities(), tokenCap))
+	})
+}
+
+func (p CommandPolicy) DecideCheckpointRedoComplete(change *threadChange, cmd domain.CheckpointRedoCompleteCommand, budget int) error {
+	redo := change.proj.Thread.RollbackRedo
+	var (
+		restoredRuns        []domain.RedoRunState
+		restoredPlans       []domain.RedoPlanState
+		restoredCheckpoints []domain.RedoCheckpointState
+		restoreConv         bool
+	)
+	if redo != nil {
+		restoredRuns = slices.Clone(redo.RolledBackRuns)
+		restoredPlans = slices.Clone(redo.SupersededPlans)
+		restoredCheckpoints = slices.Clone(redo.StaleCheckpoints)
+		restoreConv = redo.RestoredConversation
+	}
+
+	if err := change.emit(domain.EventCheckpointRedoCompleted, CheckpointRedoCompletedPayload{
+		RequestID:           cmd.RequestID,
+		RestoredRuns:        restoredRuns,
+		RestoredPlans:       restoredPlans,
+		RestoredCheckpoints: restoredCheckpoints,
+	}, nil, nil); err != nil {
+		return err
+	}
+	if restoreConv {
+		instanceID := change.proj.Thread.ProviderInstanceID
+		if err := p.rebuildConversation(change, instanceID, *change.proj, budget); err != nil {
 			return err
 		}
 	}
@@ -476,6 +632,22 @@ func (p CommandPolicy) DecideCheckpointRollbackComplete(change *threadChange, cm
 		return err
 	}
 	return p.maybeStartGoalContinuation(change)
+}
+
+func (e *Checkpoints) handleCheckpointRedoFail(ctx context.Context, cmd domain.CheckpointRedoFailCommand) (domain.CommandReceipt, error) {
+	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointRedoFail, func(change *threadChange) error {
+		return e.policy.DecideCheckpointRedoFail(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideCheckpointRedoFail(change *threadChange, cmd domain.CheckpointRedoFailCommand) error {
+	if err := change.emit(domain.EventCheckpointRedoFailed, CheckpointRedoFailedPayload{
+		RequestID: cmd.RequestID,
+		Message:   cmd.Message,
+	}, nil, nil); err != nil {
+		return err
+	}
+	return holdQueue(change)
 }
 
 func (e *Checkpoints) handleCheckpointRollbackFail(ctx context.Context, cmd domain.CheckpointRollbackFailCommand) (domain.CommandReceipt, error) {

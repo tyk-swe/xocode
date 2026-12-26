@@ -189,6 +189,26 @@ func (s *Store) Capture(ctx context.Context, opts CaptureOptions) (*Checkpoint, 
 	if err != nil {
 		return nil, err
 	}
+	return s.captureToRef(ctx, opts, ref)
+}
+
+func (s *Store) CaptureRedo(ctx context.Context, repoDir, threadID string, excludePaths ...string) (*Checkpoint, error) {
+	ref, err := RedoRefName(threadID)
+	if err != nil {
+		return nil, err
+	}
+	return s.captureToRef(ctx, CaptureOptions{
+		RepoDir:      repoDir,
+		ThreadID:     threadID,
+		Ordinal:      -1,
+		ExcludePaths: excludePaths,
+		Message:      fmt.Sprintf("xocode redo snapshot ref=%s thread=%s", ref, threadID),
+		Timeout:      s.captureTimeout(),
+		SkipIfExists: false,
+	}, ref)
+}
+
+func (s *Store) captureToRef(ctx context.Context, opts CaptureOptions, ref string) (*Checkpoint, error) {
 	defaultTimeout := s.captureTimeout()
 	if opts.Ordinal == 0 {
 		defaultTimeout = s.baselineTimeout()
@@ -603,6 +623,16 @@ func (s *Store) deleteRefsAfterRepo(ctx context.Context, repoRoot, threadID, pre
 		stdin.WriteString(info.Ref)
 		stdin.WriteByte('\n')
 	}
+	if keepOrdinal < 0 {
+		if redoRef, err := RedoRefName(threadID); err == nil {
+			if _, exists, checkErr := resolveCommitRef(ctx, repoRoot, redoRef, timeout); checkErr == nil && exists {
+				deleted = append(deleted, redoRef)
+				stdin.WriteString("delete ")
+				stdin.WriteString(redoRef)
+				stdin.WriteByte('\n')
+			}
+		}
+	}
 	if len(deleted) == 0 {
 		return nil, nil
 	}
@@ -616,6 +646,43 @@ func (s *Store) deleteRefsAfterRepo(ctx context.Context, repoRoot, threadID, pre
 		return nil, err
 	}
 	return deleted, nil
+}
+
+func (s *Store) DeleteRedoRef(ctx context.Context, repoDir, threadID string) error {
+	redoRef, err := RedoRefName(threadID)
+	if err != nil {
+		return err
+	}
+	dirs, err := resolveRepoDirs(ctx, repoDir, s.commandTimeout())
+	if err != nil {
+		return err
+	}
+
+	unlock := s.lockRepo(dirs.repoRoot)
+	defer unlock()
+
+	return s.deleteRefRecursive(ctx, dirs.repoRoot, redoRef)
+}
+
+func (s *Store) deleteRefRecursive(ctx context.Context, repoRoot, ref string) error {
+	timeout := s.commandTimeout()
+	submodules, err := listInitializedSubmodules(ctx, repoRoot, timeout)
+	if err != nil {
+		return err
+	}
+	for _, relPath := range submodules {
+		subDir := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+		if err := s.deleteRefRecursive(ctx, subDir, ref); err != nil &&
+			!errors.Is(err, ErrNotGitRepo) && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if _, exists, err := resolveCommitRef(ctx, repoRoot, ref, timeout); err != nil {
+		return err
+	} else if !exists {
+		return nil
+	}
+	return s.DeleteRef(ctx, repoRoot, ref)
 }
 
 func (s *Store) DeleteThreadRefs(ctx context.Context, repoDir, threadID string) ([]string, error) {

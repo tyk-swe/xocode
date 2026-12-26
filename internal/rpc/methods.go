@@ -132,14 +132,26 @@ const ResolveProject Method[string, domain.Project] = "ResolveProject"
 const ResumeWorkflow Method[domain.WorkflowRunID, domain.WorkflowRun] = "ResumeWorkflow"
 
 type RollbackCheckpointInput struct {
-	ID         domain.ThreadID
-	Scope      domain.CheckpointScopeID
-	Checkpoint domain.CheckpointID
-	Restore    bool
-	Force      bool
+	ID                  domain.ThreadID
+	Scope               domain.CheckpointScopeID
+	Checkpoint          domain.CheckpointID
+	Restore             bool
+	RestoreConversation *bool
+	Force               bool
+}
+
+func (in RollbackCheckpointInput) ShouldRestoreConversation() bool {
+	return in.RestoreConversation == nil || *in.RestoreConversation
 }
 
 const RollbackCheckpoint Method[RollbackCheckpointInput, domain.CommandReceipt] = "RollbackCheckpoint"
+
+type RedoCheckpointInput struct {
+	ID    domain.ThreadID
+	Force bool
+}
+
+const RedoCheckpoint Method[RedoCheckpointInput, domain.CommandReceipt] = "RedoCheckpoint"
 const SendPrompt Method[app.MessageInput, orchestrator.SendMessageResult] = "SendPrompt"
 
 type SetFavoriteModelInput struct {
@@ -250,6 +262,7 @@ type UIDiffThreadInput struct {
 const UIDiffCheckpoint Method[UIDiffCheckpointInput, *checkpoint.DiffResult] = "UIDiffCheckpoint"
 const UIDiffThread Method[UIDiffThreadInput, *checkpoint.DiffResult] = "UIDiffThread"
 const UIRollbackCheckpoint Method[tui.RollbackCheckpointInput, Empty] = "UIRollbackCheckpoint"
+const UIRedoCheckpoint Method[tui.RedoCheckpointInput, Empty] = "UIRedoCheckpoint"
 const UIListProviders Method[Empty, []provider.ProbeResult] = "UIListProviders"
 const UIDiscoverProviderModels Method[Empty, map[domain.ProviderInstanceID]provider.ProbeResult] = "UIDiscoverProviderModels"
 const UIListWorkflows Method[domain.ProjectID, []tui.WorkflowOverview] = "UIListWorkflows"

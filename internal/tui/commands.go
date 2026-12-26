@@ -138,6 +138,8 @@ func (m Model) enabled(id keymap.ID) bool {
 			*m.activeProj.Thread.Lineage.RelationshipToParent == domain.ThreadRelationshipFork
 	case keymap.Rollback, keymap.CheckpointsOpen:
 		return m.activeProj != nil && len(m.activeProj.Checkpoints) > 0
+	case keymap.Redo:
+		return m.activeProj != nil
 	case keymap.QueuePromote, keymap.QueueEdit:
 		_, hasMessages, _ := m.queuedPromptFlags()
 		return hasMessages
@@ -659,6 +661,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			return m, m.setToast(toastError, "No turns to revert")
 		}
 		return m.revertTurn(turns[len(turns)-1].Ordinal)
+	case keymap.Redo:
+		return m.openRedo()
 	case keymap.TranscriptExpand:
 		m.timeline = m.timeline.ToggleAll()
 		return m, nil

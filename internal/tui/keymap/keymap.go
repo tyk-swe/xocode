@@ -80,6 +80,7 @@ const (
 	DiffOpen               ID = "diff.open"
 	CheckpointsOpen        ID = "checkpoints.open"
 	Rollback               ID = "rollback.open"
+	Redo                   ID = "rollback.redo"
 	TranscriptExpand       ID = "transcript.expand"
 	TranscriptVisibility   ID = "transcript.visibility"
 	TranscriptToggleBlock  ID = "transcript.toggle_block"
@@ -200,7 +201,7 @@ var commands = []Command{
 	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
 	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
 	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project instructions", Slash: "init", Args: "[--force]"},
-	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "r", Hint: "rename", Slash: "rename", Args: "[title]"},
+	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "R", Hint: "rename", Slash: "rename", Args: "[title]"},
 	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle"},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
@@ -267,6 +268,7 @@ var commands = []Command{
 	{ID: TranscriptPrevBlock, Category: CategoryView, Title: "Target previous transcript block", Keys: []string{"alt+["}, Hidden: true},
 	{ID: TranscriptNextBlock, Category: CategoryView, Title: "Target next transcript block", Keys: []string{"alt+]"}, Hidden: true},
 	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]"},
+	{ID: Redo, Category: CategoryView, Title: "Redo the last rollback", Leader: "r", Hint: "redo", Slash: "redo"},
 	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents"},
 	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list|tools]"},
 	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell"},

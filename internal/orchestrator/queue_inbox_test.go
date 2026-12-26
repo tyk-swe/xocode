@@ -716,8 +716,11 @@ func TestRollbackRestoreFilesFalseKeepsWorkspaceChanges(t *testing.T) {
 	check.NoError(t, env.engine.WaitThreadSettled(ctx, tid), "wait for rollback cleanup")
 	refs, err := env.engine.Checkpoints.checkpoints.ListRefs(ctx, env.repoDir, string(tid))
 	check.NoError(t, err, "ListRefs after conversation-only rollback")
-	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
-		t.Fatalf("expected rolled-back ref ordinal 2 pruned, got %+v", refs)
+	if len(refs) != 3 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 || refs[2].Ordinal != 2 {
+		t.Fatalf("expected forward ref ordinal 2 preserved for redo until next run, got %+v", refs)
+	}
+	if proj.Thread.RollbackRedo == nil || !proj.Thread.RollbackRedo.RestoredConversation || proj.Thread.RollbackRedo.RestoredFiles {
+		t.Fatalf("expected conversation-only redo snapshot saved, got %+v", proj.Thread.RollbackRedo)
 	}
 
 	wtThread := env.createThread("Isolated Worktree", true)

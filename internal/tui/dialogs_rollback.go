@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
@@ -17,10 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
-const (
-	rollbackShaLength  = 10
-	rollbackBlockedMsg = "Provider does not support conversation rollback. Coordinated rollback is blocked before modifying workspace files."
-)
+const rollbackShaLength = 10
 
 func (m Model) revertTurn(ordinal int) (Model, tea.Cmd) {
 	if m.activeProj == nil {
@@ -41,73 +37,169 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 	if m.activeProj == nil {
 		return m, m.setToast(toastError, "No active thread")
 	}
-	if caps := m.activeCapabilities(); caps != nil && !caps.CanRollbackWithConversation() {
-		return m.openTextWithDomains("Revert unavailable", dialog.Medium, domainTheme, func(_ Model, width int) []string {
-			return strings.Split(ansi.Wrap(rollbackBlockedMsg, width, ""), "\n")
-		}), nil
+	canRollbackConv := true
+	if caps := m.activeCapabilities(); caps != nil {
+		canRollbackConv = caps.CanRollbackWithConversation()
 	}
+	canRestoreFiles := target.Status == domain.CheckpointStatusReady
 	discarded := runsAfter(m.activeProj, checkpointOrdinal(target))
-	if len(discarded) == 0 {
+	if !canRollbackConv && !canRestoreFiles {
+		return m, m.setToast(toastError, fmt.Sprintf("Checkpoint #%d has no restorable file snapshot", checkpointOrdinal(target)))
+	}
+	if len(discarded) == 0 && !canRestoreFiles {
 		return m, m.setToast(toastError, fmt.Sprintf("Nothing after checkpoint #%d to revert", checkpointOrdinal(target)))
 	}
 	threadID := m.activeThreadID
-	message, ok := m.activeProj.RunPrompt(discarded[0])
-	if !ok {
-		message.Text = promptOfRun(m.activeProj, discarded[0].ID)
+	var draft composer.Draft
+	var missing []string
+	if len(discarded) > 0 {
+		message, ok := m.activeProj.RunPrompt(discarded[0])
+		if !ok {
+			message.Text = promptOfRun(m.activeProj, discarded[0].ID)
+		}
+		draft = composer.FromMessage(message.Text, message.Attachments)
+		_, missing = draft.WithoutUnreadableFiles()
 	}
-	draft := composer.FromMessage(message.Text, message.Attachments)
-	_, missing := draft.WithoutUnreadableFiles()
-	apply := func(restoreFiles, force bool) intent {
+	noop := func(m Model) (Model, tea.Cmd) { return m, nil }
+	apply := func(restoreFiles, restoreConversation, force bool) intent {
 		return func(m Model) (Model, tea.Cmd) {
+			rc := restoreConversation
+			restoreDraft := composer.Draft{}
+			if restoreConversation {
+				restoreDraft = draft
+			}
 			return m.rollbackTo(RollbackCheckpointInput{
-				ThreadID:     threadID,
-				ScopeID:      target.ScopeID,
-				CheckpointID: target.ID,
-				RestoreFiles: restoreFiles,
-				Force:        force,
-			}, draft)
+				ThreadID:            threadID,
+				ScopeID:             target.ScopeID,
+				CheckpointID:        target.ID,
+				RestoreFiles:        restoreFiles,
+				RestoreConversation: &rc,
+				Force:               force,
+			}, restoreDraft)
 		}
 	}
-	confirmLocal := func() intent {
+	confirmLocal := func(restoreConversation bool) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			confirm := dialog.NewConfirm(m.palette, "Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout.", dialog.Medium, []dialog.ConfirmOption[intent]{
-				{Label: "Revert and keep changes", Intent: apply(false, false)},
-				{Label: "Revert local files", Hint: "local checkout", Destructive: true, Intent: apply(true, true)},
-			})
+			var options []dialog.ConfirmOption[intent]
+			if restoreConversation {
+				options = []dialog.ConfirmOption[intent]{
+					{Label: "Revert conversation only", Intent: apply(false, true, false)},
+					{Label: "Revert local files", Hint: "local checkout", Destructive: true, Intent: apply(true, true, true)},
+				}
+			} else {
+				options = []dialog.ConfirmOption[intent]{
+					{Label: "Cancel", Intent: noop},
+					{Label: "Restore local files", Hint: "local checkout", Destructive: true, Intent: apply(true, false, true)},
+				}
+			}
+			confirm := dialog.NewConfirm(m.palette, "Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout.", dialog.Medium, options)
 			return m.pushDialog(confirm), nil
 		}
 	}
-	confirmShared := func() intent {
+	confirmShared := func(restoreConversation bool) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			confirm := dialog.NewConfirm(m.palette, "Shared workspace warning", "Another active thread shares this local checkout. Reverting files may overwrite its uncommitted work.", dialog.Medium, []dialog.ConfirmOption[intent]{
-				{Label: "Revert and keep changes", Intent: apply(false, false)},
-				{Label: "Force revert files", Hint: "shared checkout", Destructive: true, Intent: apply(true, true)},
-			})
+			var options []dialog.ConfirmOption[intent]
+			if restoreConversation {
+				options = []dialog.ConfirmOption[intent]{
+					{Label: "Revert conversation only", Intent: apply(false, true, false)},
+					{Label: "Force revert files", Hint: "shared checkout", Destructive: true, Intent: apply(true, true, true)},
+				}
+			} else {
+				options = []dialog.ConfirmOption[intent]{
+					{Label: "Cancel", Intent: noop},
+					{Label: "Force restore files", Hint: "shared checkout", Destructive: true, Intent: apply(true, false, true)},
+				}
+			}
+			confirm := dialog.NewConfirm(m.palette, "Shared workspace warning", "Another active thread shares this local checkout. Reverting files may overwrite its uncommitted work.", dialog.Medium, options)
 			return m.pushDialog(confirm), nil
 		}
-	}
-	note := rollbackNote(target, len(discarded), draft.Value())
-	if len(missing) > 0 {
-		note += "\n" + missingAttachmentsNote(missing)
 	}
 	isolated := false
 	if shell := m.activeShell(); shell != nil {
 		isolated = shell.IsIsolatedWorktree()
 	}
-	var files dialog.ConfirmOption[intent]
-	switch {
-	case isolated:
-		files = dialog.ConfirmOption[intent]{Label: "Revert files too", Intent: apply(true, false)}
-	case m.hasSharedWorkspaceConflict():
-		files = dialog.ConfirmOption[intent]{Label: "Revert files too", Hint: "shared checkout", Intent: confirmShared()}
-	default:
-		files = dialog.ConfirmOption[intent]{Label: "Revert files too", Hint: "local checkout", Intent: confirmLocal()}
+	fileOption := func(label string, restoreConversation bool) dialog.ConfirmOption[intent] {
+		switch {
+		case isolated:
+			return dialog.ConfirmOption[intent]{Label: label, Intent: apply(true, restoreConversation, false)}
+		case m.hasSharedWorkspaceConflict():
+			return dialog.ConfirmOption[intent]{Label: label, Hint: "shared checkout", Intent: confirmShared(restoreConversation)}
+		default:
+			return dialog.ConfirmOption[intent]{Label: label, Hint: "local checkout", Intent: confirmLocal(restoreConversation)}
+		}
 	}
-	options := []dialog.ConfirmOption[intent]{
-		{Label: "Revert and keep changes", Intent: apply(false, false)},
-		files,
+
+	var note string
+	var options []dialog.ConfirmOption[intent]
+	if canRollbackConv && len(discarded) > 0 {
+		note = rollbackNote(target, len(discarded), draft.Value())
+		if len(missing) > 0 {
+			note += "\n" + missingAttachmentsNote(missing)
+		}
+		options = append(options, dialog.ConfirmOption[intent]{Label: "Revert conversation only", Intent: apply(false, true, false)})
+		if canRestoreFiles {
+			options = append(options,
+				fileOption("Restore files only", false),
+				fileOption("Revert files and conversation", true),
+			)
+		}
+	} else {
+		note = fileOnlyRollbackNote(target, !canRollbackConv)
+		options = []dialog.ConfirmOption[intent]{
+			fileOption("Restore files only", false),
+			{Label: "Cancel", Intent: noop},
+		}
 	}
 	return m.pushDialog(dialog.NewConfirm(m.palette, title, note, dialog.Medium, options)), nil
+}
+
+func (m Model) openRedo() (Model, tea.Cmd) {
+	if m.activeProj == nil {
+		return m, m.setToast(toastError, "No active thread")
+	}
+	redo := m.activeProj.Thread.RollbackRedo
+	if redo == nil {
+		return m, m.setToast(toastError, "Nothing to redo")
+	}
+	threadID := m.activeThreadID
+	if !redo.RestoredFiles {
+		return m.redoRollback(RedoCheckpointInput{ThreadID: threadID})
+	}
+	isolated := false
+	if shell := m.activeShell(); shell != nil {
+		isolated = shell.IsIsolatedWorktree()
+	}
+	if isolated {
+		return m.redoRollback(RedoCheckpointInput{ThreadID: threadID})
+	}
+	noop := func(m Model) (Model, tea.Cmd) { return m, nil }
+	applyForce := func(m Model) (Model, tea.Cmd) {
+		return m.redoRollback(RedoCheckpointInput{ThreadID: threadID, Force: true})
+	}
+	if m.hasSharedWorkspaceConflict() {
+		confirm := dialog.NewConfirm(m.palette, "Shared workspace warning", "Another active thread shares this local checkout. Redoing this rollback will overwrite uncommitted work in your local checkout.", dialog.Medium, []dialog.ConfirmOption[intent]{
+			{Label: "Cancel", Intent: noop},
+			{Label: "Force redo files", Hint: "shared checkout", Destructive: true, Intent: applyForce},
+		})
+		return m.pushDialog(confirm), nil
+	}
+	confirm := dialog.NewConfirm(m.palette, "Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Redoing this rollback will overwrite uncommitted changes in your local checkout.", dialog.Medium, []dialog.ConfirmOption[intent]{
+		{Label: "Cancel", Intent: noop},
+		{Label: "Redo local files", Hint: "local checkout", Destructive: true, Intent: applyForce},
+	})
+	return m.pushDialog(confirm), nil
+}
+
+func (m Model) redoRollback(input RedoCheckpointInput) (Model, tea.Cmd) {
+	return operation(m.closeDiff(), "Redoing rollback", func(ctx context.Context, b Backend) (struct{}, error) {
+		return struct{}{}, b.RedoCheckpoint(ctx, input)
+	}, func(m Model, _ struct{}) (Model, tea.Cmd) {
+		return m, tea.Batch(m.loadSnapshotCmd(), m.setToast(toastInfo, "Restored pre-rollback state"))
+	}, func(m Model, _ struct{}, err error) (Model, tea.Cmd) {
+		formatted := formatError(err)
+		m.recordError(formatted)
+		return m.details("Redo failed", formatted), nil
+	})
 }
 
 func (m Model) hasSharedWorkspaceConflict() bool {
@@ -305,6 +397,21 @@ func rollbackNote(target domain.Checkpoint, turns int, prompt string) string {
 	if strings.TrimSpace(prompt) != "" {
 		lines = append(lines, "Prompt: "+firstLinePreview(prompt, dialog.Medium))
 	}
+	return strings.Join(lines, "\n")
+}
+
+func fileOnlyRollbackNote(target domain.Checkpoint, convUnavailable bool) string {
+	sha := target.CommitSHA
+	if len(sha) > rollbackShaLength {
+		sha = sha[:rollbackShaLength]
+	}
+	var lines []string
+	if convUnavailable {
+		lines = append(lines, "Conversation rollback is unavailable for this provider. Workspace files will be restored while keeping the conversation intact.")
+	} else {
+		lines = append(lines, "Restores workspace files without modifying the conversation.")
+	}
+	lines = append(lines, fmt.Sprintf("Checkpoint #%d %s", checkpointOrdinal(target), sha))
 	return strings.Join(lines, "\n")
 }
 
