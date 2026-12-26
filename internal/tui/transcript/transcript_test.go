@@ -9,6 +9,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -1073,4 +1074,184 @@ func TestClickTruncationNoticeRowEmitsOpenBlock(t *testing.T) {
 			t.Fatalf("expected OpenBlock for ed1, got %#v", action)
 		}
 	})
+}
+
+func TestToolCallVisibilityModesAndExploredGrouping(t *testing.T) {
+	t.Parallel()
+	exitOne := 1
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr"},
+		TurnItems: []domain.TurnItem{
+			item("u1", domain.TurnItemUserMessage, func(it *domain.TurnItem) { it.Text = "Fix the build" }),
+			item("th1", domain.TurnItemReasoning, func(it *domain.TurnItem) { it.Text = "Check failing tests first" }),
+			item("r_done_1", domain.TurnItemFileRead, func(it *domain.TurnItem) { it.FileName = "/repo/a.go" }),
+			item("s_done_1", domain.TurnItemFileSearch, func(it *domain.TurnItem) { it.ToolName, it.Pattern = "Grep", "alpha" }),
+			item("c_done", domain.TurnItemCommandExecution, func(it *domain.TurnItem) { it.Command = "go vet ./..." }),
+			item("r_done_2", domain.TurnItemFileRead, func(it *domain.TurnItem) { it.FileName = "/repo/b.go" }),
+			item("r_fail", domain.TurnItemFileRead, func(it *domain.TurnItem) {
+				it.FileName = "/repo/secret.go"
+				it.Status = domain.TurnItemStatusFailed
+				it.Output = "permission denied"
+			}),
+			item("s_pending", domain.TurnItemFileSearch, func(it *domain.TurnItem) {
+				it.ToolName, it.Pattern = "Grep", "beta"
+				it.Status = domain.TurnItemStatusRunning
+			}),
+			item("c_fail", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+				it.Command = "go test ./..."
+				it.ExitCode = &exitOne
+			}),
+			item("c_stopped", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+				it.Command = "sleep 30"
+				it.Status = domain.TurnItemStatusInterrupted
+			}),
+			item("e_done", domain.TurnItemFileChange, func(it *domain.TurnItem) { it.FileName = "/repo/clean.go" }),
+			item("e_fail", domain.TurnItemFileChange, func(it *domain.TurnItem) {
+				it.FileName = "/repo/broken.go"
+				it.Status = domain.TurnItemStatusFailed
+			}),
+			item("dyn_done", domain.TurnItemDynamicTool, func(it *domain.TurnItem) { it.ToolName = "fetch_ok" }),
+			item("dyn_pending", domain.TurnItemDynamicTool, func(it *domain.TurnItem) {
+				it.ToolName = "fetch_live"
+				it.Status = domain.TurnItemStatusPending
+			}),
+			item("p1", domain.TurnItemProposedPlan, func(it *domain.TurnItem) { it.Markdown = "Ship the fix" }),
+			item("err1", domain.TurnItemError, func(it *domain.TurnItem) { it.Text = "provider hiccup" }),
+			item("a1", domain.TurnItemAssistantMessage, func(it *domain.TurnItem) { it.Text = "All done." }),
+		},
+	}
+
+	renderMode := func(mode string) string {
+		src := sourceOf(proj)
+		src.ToolCallVisibility = mode
+		m := transcript.New(ui.Dark()).SetSize(100, 80).Show("thr", transcript.Build(src)).ToggleAll()
+		return plain(m)
+	}
+
+	assertShows(t, renderMode(config.ToolCallVisibilityShowAll), []string{
+		"Fix the build",
+		"Thought: Check failing tests first",
+		"Read a.go",
+		`Grep "alpha"`,
+		"$ go vet ./...",
+		"Read b.go",
+		"Read secret.go",
+		`Grep "beta"`,
+		"$ go test ./...",
+		"$ sleep 30",
+		"Edit clean.go",
+		"Edit broken.go",
+		"fetch_ok",
+		"fetch_live",
+		"Ship the fix",
+		"provider hiccup",
+		"All done.",
+	}, nil)
+
+	assertShows(t, renderMode(config.ToolCallVisibilityHideSuccessful), []string{
+		"Fix the build",
+		"Thought: Check failing tests first",
+		"Exploring: 1 read, 1 search",
+		"Read secret.go",
+		`Grep "beta"`,
+		"$ go test ./...",
+		"$ sleep 30",
+		"Edit broken.go",
+		"fetch_live",
+		"Ship the fix",
+		"provider hiccup",
+		"All done.",
+	}, []string{
+		"Read a.go",
+		`Grep "alpha"`,
+		"$ go vet ./...",
+		"Read b.go",
+		"Edit clean.go",
+		"fetch_ok",
+	})
+
+	assertShows(t, renderMode(config.ToolCallVisibilityHideAll), []string{
+		"Fix the build",
+		"Thought: Check failing tests first",
+		"Ship the fix",
+		"provider hiccup",
+		"All done.",
+	}, []string{
+		"Explored:",
+		"Exploring:",
+		"Read secret.go",
+		"$ go test ./...",
+		"$ sleep 30",
+		"Edit broken.go",
+		"fetch_live",
+	})
+
+	assertShows(t, renderMode(config.ToolCallVisibilityZen), []string{
+		"Fix the build",
+		"Ship the fix",
+		"provider hiccup",
+		"All done.",
+	}, []string{
+		"Thought:",
+		"Check failing tests first",
+		"Explored:",
+		"Exploring:",
+		"Read secret.go",
+		"$ go test ./...",
+		"Edit broken.go",
+		"fetch_live",
+	})
+}
+
+func TestToolCallVisibilitySyncParity(t *testing.T) {
+	t.Parallel()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr"},
+		Runs:   []domain.Run{{ID: runID, Ordinal: 1, Status: domain.RunStatusRunning}},
+		TurnItems: []domain.TurnItem{
+			item("u1", domain.TurnItemUserMessage, func(it *domain.TurnItem) { it.Text = "Run checks" }),
+			item("th1", domain.TurnItemReasoning, func(it *domain.TurnItem) { it.Text = "Running suite" }),
+			item("c1", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+				it.Command = "go test ./..."
+				it.Status = domain.TurnItemStatusRunning
+			}),
+		},
+	}
+
+	srcFor := func(p domain.ThreadProjection, mode string, hint transcript.SyncHint) transcript.Source {
+		src := sourceOf(p)
+		src.ToolCallVisibility = mode
+		src.Hint = hint
+		return src
+	}
+
+	m := transcript.New(ui.Dark()).SetSize(80, 30).Sync(srcFor(proj, config.ToolCallVisibilityShowAll, transcript.SyncHintFull))
+	assertShows(t, plain(m), []string{"Run checks", "Running suite", "$ go test ./..."}, nil)
+
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityHideSuccessful, transcript.SyncHintFull))
+	assertShows(t, plain(m), []string{"$ go test ./..."}, nil)
+
+	proj.TurnItems[2].Status = domain.TurnItemStatusCompleted
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityHideSuccessful, transcript.SyncHintTailMutate))
+	rebuilt := transcript.New(ui.Dark()).SetSize(80, 30).Rebuild(srcFor(proj, config.ToolCallVisibilityHideSuccessful, transcript.SyncHintFull))
+	if plain(m) != plain(rebuilt) {
+		t.Fatalf("incremental Sync after completing shell diverged from Rebuild:\nSync:\n%s\nRebuild:\n%s", plain(m), plain(rebuilt))
+	}
+	assertShows(t, plain(m), []string{"Run checks", "Running suite"}, []string{"$ go test ./..."})
+
+	proj.TurnItems = append(proj.TurnItems, item("c2", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+		it.Command = "go vet ./..."
+		it.Status = domain.TurnItemStatusCompleted
+	}))
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityHideSuccessful, transcript.SyncHintTailAppend))
+	rebuilt = transcript.New(ui.Dark()).SetSize(80, 30).Rebuild(srcFor(proj, config.ToolCallVisibilityHideSuccessful, transcript.SyncHintFull))
+	if plain(m) != plain(rebuilt) {
+		t.Fatalf("incremental Sync after appending completed shell diverged from Rebuild:\nSync:\n%s\nRebuild:\n%s", plain(m), plain(rebuilt))
+	}
+
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintFull))
+	assertShows(t, plain(m), []string{"Run checks"}, []string{"Running suite", "$ go test ./...", "$ go vet ./..."})
+
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityShowAll, transcript.SyncHintFull))
+	assertShows(t, plain(m), []string{"Run checks", "Running suite", "$ go test ./...", "$ go vet ./..."}, nil)
 }

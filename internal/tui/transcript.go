@@ -21,9 +21,10 @@ func (m Model) transcriptSourceFor(proj domain.ThreadProjection, hint transcript
 	providers := m.providers
 	_, selection, _, _ := m.currentSelectionSnapshot()
 	return transcript.Source{
-		Projection: proj,
-		Root:       m.activeWorkspaceDir(),
-		Hint:       hint,
+		Projection:         proj,
+		Root:               m.activeWorkspaceDir(),
+		Hint:               hint,
+		ToolCallVisibility: m.toolCallVisibility,
 		ProviderName: func(id domain.ProviderInstanceID) string {
 			for i := range providers {
 				if providers[i].InstanceID == id {

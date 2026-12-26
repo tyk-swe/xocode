@@ -56,6 +56,11 @@ const (
 	DefaultLeaderKey      = "ctrl+x"
 	SendShortcutEnter     = "enter"
 	SendShortcutCtrlEnter = "ctrl+enter"
+
+	ToolCallVisibilityShowAll        = "show_all"
+	ToolCallVisibilityHideSuccessful = "hide_successful"
+	ToolCallVisibilityHideAll        = "hide_all"
+	ToolCallVisibilityZen            = "zen"
 )
 
 func ValidPairingScope(scope string) bool {
@@ -176,6 +181,15 @@ func ValidSendShortcut(v string) bool {
 	return v == SendShortcutEnter || v == SendShortcutCtrlEnter
 }
 
+func ValidToolCallVisibility(v string) bool {
+	switch v {
+	case ToolCallVisibilityShowAll, ToolCallVisibilityHideSuccessful, ToolCallVisibilityHideAll, ToolCallVisibilityZen:
+		return true
+	default:
+		return false
+	}
+}
+
 func ValidKeyToken(v string) bool {
 	trimmed := strings.TrimSpace(v)
 	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n") {
@@ -256,9 +270,10 @@ type KeybindingRule struct {
 }
 
 type TUIConfig struct {
-	LeaderKey    string           `toml:"leader_key,omitempty" json:"leaderKey,omitempty"`
-	SendShortcut string           `toml:"send_shortcut,omitempty" json:"sendShortcut,omitempty"`
-	Keybindings  []KeybindingRule `toml:"keybindings,omitempty" json:"keybindings,omitempty"`
+	LeaderKey          string           `toml:"leader_key,omitempty" json:"leaderKey,omitempty"`
+	SendShortcut       string           `toml:"send_shortcut,omitempty" json:"sendShortcut,omitempty"`
+	ToolCallVisibility string           `toml:"tool_call_visibility,omitempty" json:"toolCallVisibility,omitempty"`
+	Keybindings        []KeybindingRule `toml:"keybindings,omitempty" json:"keybindings,omitempty"`
 }
 
 func (t TUIConfig) EffectiveLeaderKey() string {
@@ -273,6 +288,13 @@ func (t TUIConfig) EffectiveSendShortcut() string {
 		return shortcut
 	}
 	return SendShortcutEnter
+}
+
+func (t TUIConfig) EffectiveToolCallVisibility() string {
+	if vis := strings.ToLower(strings.TrimSpace(t.ToolCallVisibility)); ValidToolCallVisibility(vis) {
+		return vis
+	}
+	return ToolCallVisibilityShowAll
 }
 
 type ProviderInstanceConfig struct {
@@ -1248,8 +1270,9 @@ func validateCompaction(c CompactionConfig) error {
 
 func normalizeTUI(t TUIConfig) TUIConfig {
 	out := TUIConfig{
-		LeaderKey:    NormalizeKeyToken(t.LeaderKey),
-		SendShortcut: strings.ToLower(strings.TrimSpace(t.SendShortcut)),
+		LeaderKey:          NormalizeKeyToken(t.LeaderKey),
+		SendShortcut:       strings.ToLower(strings.TrimSpace(t.SendShortcut)),
+		ToolCallVisibility: strings.ToLower(strings.TrimSpace(t.ToolCallVisibility)),
 	}
 	if len(t.Keybindings) > 0 {
 		out.Keybindings = make([]KeybindingRule, len(t.Keybindings))
@@ -1271,6 +1294,9 @@ func validateTUI(t TUIConfig) error {
 	}
 	if shortcut := strings.ToLower(strings.TrimSpace(t.SendShortcut)); shortcut != "" && !ValidSendShortcut(shortcut) {
 		return fmt.Errorf("invalid tui.send_shortcut %q (expected enter or ctrl+enter)", t.SendShortcut)
+	}
+	if vis := strings.ToLower(strings.TrimSpace(t.ToolCallVisibility)); vis != "" && !ValidToolCallVisibility(vis) {
+		return fmt.Errorf("invalid tui.tool_call_visibility %q (expected show_all, hide_successful, hide_all, or zen)", t.ToolCallVisibility)
 	}
 	return nil
 }

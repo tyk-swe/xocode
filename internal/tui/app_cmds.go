@@ -49,6 +49,10 @@ type (
 		theme string
 		err   error
 	}
+	toolCallVisibilitySavedMsg struct {
+		visibility string
+		err        error
+	}
 	modelsDiscoveredMsg struct {
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
 	}
@@ -338,6 +342,12 @@ func (m Model) removePermissionRuleCmd(projectID domain.ProjectID, tier domain.P
 func (m Model) saveThemeCmd(theme string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		return themeSavedMsg{theme: theme, err: b.SetTheme(ctx, theme)}
+	})
+}
+
+func (m Model) saveToolCallVisibilityCmd(visibility string) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		return toolCallVisibilitySavedMsg{visibility: visibility, err: b.SetToolCallVisibility(ctx, visibility)}
 	})
 }
 

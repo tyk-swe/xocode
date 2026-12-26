@@ -119,6 +119,9 @@ func (m Model) Accept() (Model, string) {
 	case popupCommands:
 		command := m.popup.commands[m.popup.cursor]
 		if !command.NeedsArgs {
+			if typed := strings.TrimPrefix(strings.TrimSpace(m.input.Value()), "/"); slices.Contains(command.Aliases, typed) {
+				return m.Reset(), "/" + typed
+			}
 			return m.Reset(), "/" + command.Slash
 		}
 		return m.Complete(), ""

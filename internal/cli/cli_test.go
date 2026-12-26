@@ -5305,10 +5305,19 @@ func TestConfigSetTUILeaderKeyAndSendShortcut(t *testing.T) {
 
 	mustRunCLI(t, home, nil, "config", "set", "tui.leader_key", "ctrl+a")
 	mustRunCLI(t, home, nil, "config", "set", "tui.send_shortcut", "ctrl+enter")
+	mustRunCLI(t, home, nil, "config", "set", "tui.tool_call_visibility", "zen")
 
 	showOut := mustRunCLI(t, home, nil, "config", "show")
-	if !strings.Contains(showOut, "Leader Key:         ctrl+a") || !strings.Contains(showOut, "Send Shortcut:      ctrl+enter") {
+	if !strings.Contains(showOut, "Leader Key:         ctrl+a") ||
+		!strings.Contains(showOut, "Send Shortcut:      ctrl+enter") ||
+		!strings.Contains(showOut, "Tool Visibility:    zen") {
 		t.Fatalf("unexpected config show output:\n%s", showOut)
+	}
+
+	mustRunCLI(t, home, nil, "config", "set", "tui.tool_call_visibility", "default")
+	resetOut := mustRunCLI(t, home, nil, "config", "show")
+	if !strings.Contains(resetOut, "Tool Visibility:    show_all") {
+		t.Fatalf("expected default tool_call_visibility after reset:\n%s", resetOut)
 	}
 
 	if _, _, err := runCLI(t, home, nil, "config", "set", "tui.send_shortcut", "alt+enter"); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
@@ -5316,6 +5325,9 @@ func TestConfigSetTUILeaderKeyAndSendShortcut(t *testing.T) {
 	}
 	if _, _, err := runCLI(t, home, nil, "config", "set", "tui.leader_key", "ctrl+x y"); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
 		t.Fatalf("expected invalid tui.leader_key error, got %v", err)
+	}
+	if _, _, err := runCLI(t, home, nil, "config", "set", "tui.tool_call_visibility", "quiet"); err == nil || !strings.Contains(err.Error(), "tui.tool_call_visibility") {
+		t.Fatalf("expected invalid tui.tool_call_visibility error, got %v", err)
 	}
 }
 

@@ -177,6 +177,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintln(out, "TUI:")
 			fmt.Fprintf(out, "  Leader Key:         %s\n", cfg.TUI.EffectiveLeaderKey())
 			fmt.Fprintf(out, "  Send Shortcut:      %s\n", cfg.TUI.EffectiveSendShortcut())
+			fmt.Fprintf(out, "  Tool Visibility:    %s\n", cfg.TUI.EffectiveToolCallVisibility())
 			if len(cfg.TUI.Keybindings) > 0 {
 				fmt.Fprintf(out, "  Keybindings:        %d custom rules\n", len(cfg.TUI.Keybindings))
 			}
@@ -520,6 +521,21 @@ func configSetSpecs() []configSetSpec {
 					return fmt.Errorf("invalid tui.send_shortcut %q (expected enter or ctrl+enter)", value)
 				}
 				cfg.TUI.SendShortcut = shortcut
+				return nil
+			},
+		},
+		{
+			key: "tui.tool_call_visibility",
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" || strings.EqualFold(value, "default") {
+					cfg.TUI.ToolCallVisibility = ""
+					return nil
+				}
+				vis := strings.ToLower(strings.TrimSpace(value))
+				if !config.ValidToolCallVisibility(vis) {
+					return fmt.Errorf("invalid tui.tool_call_visibility %q (expected show_all, hide_successful, hide_all, or zen)", value)
+				}
+				cfg.TUI.ToolCallVisibility = vis
 				return nil
 			},
 		},

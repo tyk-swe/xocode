@@ -345,6 +345,7 @@ type Backend interface {
 	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult
 	DefaultConfig() config.Config
 	SetTheme(ctx context.Context, theme string) error
+	SetToolCallVisibility(ctx context.Context, visibility string) error
 	ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error)
 	SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error)
 	ListPermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, error)
