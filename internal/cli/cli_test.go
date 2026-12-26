@@ -744,7 +744,7 @@ func TestProviderCommandsKeepEnvironmentValuesOutOfTheirOutput(t *testing.T) {
 	homeDir := t.TempDir()
 	const token = "tok-env-51d7"
 	for _, args := range [][]string{
-		{"provider", "add-acp", "vault-acp", "--command", "echo", "--env", "API_TOKEN=" + token, "--json"},
+		{"provider", "add-acp", "vault-acp", "--command", "echo", "--agent-env", "API_TOKEN=" + token, "--json"},
 		{"provider", "disable", "vault-acp", "--json"},
 		{"provider", "enable", "vault-acp", "--json"},
 		{"config", "show", "--json"},
@@ -5410,5 +5410,85 @@ esac
 	outText := mustRunCLI(t, home, nil, "pr", "merge-stack", "2", "--project", repo, "--head-sha", sha2, "--auto")
 	if !strings.Contains(outText, "#1") || !strings.Contains(outText, "auto-merge enabled") || !strings.Contains(outText, "waiting for #1 to merge") {
 		t.Fatalf("unexpected merge-stack --auto text output:\n%s", outText)
+	}
+}
+
+func TestConfigShowExpandedSectionsAndConfigSetRegistryParity(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mustRunCLI(t, homeDir, nil, "config", "set", "server.port", "8420")
+	mustRunCLI(t, homeDir, nil, "config", "set", "diagnostics.keep_awake", "false")
+
+	showJSON := mustRunCLI(t, homeDir, nil, "--json", "config", "show")
+	var payload struct {
+		NewWorktreesStartFromOrigin bool                         `json:"newWorktreesStartFromOrigin"`
+		WorktreeCleanup             config.WorktreeCleanupConfig `json:"worktreeCleanup"`
+		Server                      config.ServerConfig          `json:"server"`
+		Diagnostics                 config.DiagnosticsConfig     `json:"diagnostics"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(showJSON), &payload), "unmarshal config show json")
+	if payload.Server.Port != 8420 {
+		t.Fatalf("expected server.port=8420 in config show json, got %+v", payload.Server)
+	}
+	if payload.Diagnostics.KeepAwake == nil || *payload.Diagnostics.KeepAwake {
+		t.Fatalf("expected diagnostics.keep_awake=false in config show json, got %+v", payload.Diagnostics)
+	}
+	if !strings.Contains(showJSON, `"newWorktreesStartFromOrigin"`) || !strings.Contains(showJSON, `"worktreeCleanup"`) {
+		t.Fatalf("expected newWorktreesStartFromOrigin and worktreeCleanup keys in config show json:\n%s", showJSON)
+	}
+
+	showText := mustRunCLI(t, homeDir, nil, "config", "show")
+	for _, want := range []string{
+		"Start From Origin:",
+		"Worktree Cleanup:",
+		"Server:",
+		"Port:          8420",
+		"Diagnostics:",
+		"Keep Awake:                  false",
+	} {
+		if !strings.Contains(showText, want) {
+			t.Fatalf("expected %q in config show text output:\n%s", want, showText)
+		}
+	}
+
+	// Verify config set --help and unknown-key error list the exact same supported keys.
+	helpOut := mustRunCLI(t, homeDir, nil, "config", "set", "--help")
+	_, _, unknownErr := runCLI(t, homeDir, nil, "config", "set", "not.a.real.key", "1")
+	if unknownErr == nil {
+		t.Fatal("expected error for unknown config key")
+	}
+	errMsg := unknownErr.Error()
+	const helpMarker = "Supported keys:"
+	_, afterHelp, ok := strings.Cut(helpOut, helpMarker)
+	if !ok {
+		t.Fatalf("expected %q in config set --help:\n%s", helpMarker, helpOut)
+	}
+	beforeUsage, _, _ := strings.Cut(afterHelp, "\n\nUsage:")
+	rawHelpKeys := strings.Split(beforeUsage, ",")
+	if len(rawHelpKeys) == 0 {
+		t.Fatalf("parsed zero keys from config set --help:\n%s", helpOut)
+	}
+	for _, raw := range rawHelpKeys {
+		key := strings.TrimSpace(raw)
+		if key == "" {
+			continue
+		}
+		if !strings.Contains(errMsg, key) {
+			t.Fatalf("unknown-key error omitted key %q listed in --help:\nerr: %s", key, errMsg)
+		}
+	}
+}
+
+func TestProviderAddACPRejectsKeyValueInEnvFlag(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	_, _, err := runCLI(t, homeDir, nil, "provider", "add-acp", "my-agent", "--command", "echo", "--env", "FOO=bar")
+	if err == nil {
+		t.Fatal("expected actionable error when passing KEY=VALUE to --env on provider add-acp")
+	}
+	if !strings.Contains(err.Error(), "--agent-env") {
+		t.Fatalf("expected error to direct user to --agent-env, got: %v", err)
 	}
 }

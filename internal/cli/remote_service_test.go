@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
 )
@@ -140,5 +141,59 @@ func TestCLIPairAndEnvironmentLink(t *testing.T) {
 
 	if _, stderr, err := runCLI(t, localHome, nil, "environment", "unlink", "workstation"); err != nil {
 		t.Fatalf("environment unlink: %v (stderr=%s)", err, stderr)
+	}
+}
+
+func TestCLIProviderAddACPRemotePeerAndAgentEnv(t *testing.T) {
+	remoteHome := t.TempDir()
+	localHome := t.TempDir()
+
+	srv, err := server.StartWithConfig(context.Background(), remoteHome, server.ListenConfig{
+		Host:       "0.0.0.0",
+		RequireTLS: true,
+	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.StartWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	pairOut, stderr, err := runCLI(t, remoteHome, nil, "--json", "pair", "--scope", "full-access", "--label", "laptop")
+	if err != nil {
+		t.Fatalf("pair: %v (stderr=%s)", err, stderr)
+	}
+	var paired struct {
+		Token          string `json:"token"`
+		TLSFingerprint string `json:"tlsFingerprint"`
+	}
+	if err := json.Unmarshal([]byte(pairOut), &paired); err != nil {
+		t.Fatalf("parse pair json: %v\n%s", err, pairOut)
+	}
+
+	ep := srv.Endpoint()
+	remoteURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	if _, stderr, err := runCLI(t, localHome, nil, "environment", "link", "remote-peer",
+		"--url", remoteURL, "--token", paired.Token, "--fingerprint", paired.TLSFingerprint, "--scope", "full-access"); err != nil {
+		t.Fatalf("environment link: %v (stderr=%s)", err, stderr)
+	}
+
+	addOut, stderr, err := runCLI(t, localHome, nil, "provider", "add-acp", "my-agent",
+		"--command", "echo", "--agent-env", "FOO=bar", "--env", "remote-peer")
+	if err != nil {
+		t.Fatalf("provider add-acp --env remote-peer: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(addOut, `Saved ACP provider "my-agent"`) {
+		t.Fatalf("unexpected add-acp output:\n%s", addOut)
+	}
+
+	remoteCfg, err := config.LoadFromDir(remoteHome)
+	if err != nil {
+		t.Fatalf("load remote config: %v", err)
+	}
+	prov, ok := remoteCfg.Providers["my-agent"]
+	if !ok {
+		t.Fatalf("expected my-agent saved on remote peer, got providers: %+v", remoteCfg.Providers)
+	}
+	if prov.Env["FOO"] != "bar" {
+		t.Fatalf("expected FOO=bar in remote provider env, got %+v", prov.Env)
 	}
 }

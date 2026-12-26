@@ -366,20 +366,32 @@ type ResolvedProjectScript struct {
 	Source SettingTier `json:"source"`
 }
 
+type ResolvedWorktreeCleanupSettings struct {
+	Enabled           ResolvedSetting[bool]    `json:"enabled"`
+	InactiveAfterDays ResolvedSetting[float64] `json:"inactiveAfterDays"`
+	CleanSettled      ResolvedSetting[bool]    `json:"cleanSettled"`
+	CleanMergedPR     ResolvedSetting[bool]    `json:"cleanMergedPr"`
+	ProtectDirty      ResolvedSetting[bool]    `json:"protectDirty"`
+}
+
 type ResolvedProjectSettings struct {
-	RepoConfigPath         string                                 `json:"repoConfigPath,omitempty"`
-	RepoConfigFound        bool                                   `json:"repoConfigFound"`
-	RepoScriptsHash        string                                 `json:"repoScriptsHash,omitempty"`
-	RepoScriptsTrusted     bool                                   `json:"repoScriptsTrusted"`
-	DefaultModelSelection  ResolvedSetting[domain.ModelSelection] `json:"defaultModelSelection"`
-	DefaultUseWorktree     ResolvedSetting[bool]                  `json:"defaultUseWorktree"`
-	DefaultStartFromOrigin ResolvedSetting[bool]                  `json:"defaultStartFromOrigin"`
-	WorktreeSubmodules     ResolvedSetting[bool]                  `json:"worktreeSubmodules"`
-	WorktreeSparsePatterns ResolvedSetting[string]                `json:"worktreeSparsePatternsPath"`
-	Instructions           ResolvedSetting[RepoInstructions]      `json:"instructions"`
-	Scripts                []ResolvedProjectScript                `json:"scripts"`
-	Hooks                  []ResolvedHook                         `json:"hooks,omitempty"`
-	PermissionRules        []domain.ResolvedPermissionRule        `json:"permissionRules,omitempty"`
+	RepoConfigPath         string                                        `json:"repoConfigPath,omitempty"`
+	RepoConfigFound        bool                                          `json:"repoConfigFound"`
+	RepoScriptsHash        string                                        `json:"repoScriptsHash,omitempty"`
+	RepoScriptsTrusted     bool                                          `json:"repoScriptsTrusted"`
+	DefaultModelSelection  ResolvedSetting[domain.ModelSelection]        `json:"defaultModelSelection"`
+	DefaultUseWorktree     ResolvedSetting[bool]                         `json:"defaultUseWorktree"`
+	DefaultStartFromOrigin ResolvedSetting[bool]                         `json:"defaultStartFromOrigin"`
+	WorktreeBaseDir        ResolvedSetting[string]                       `json:"worktreeBaseDir"`
+	WorktreeBranchTemplate ResolvedSetting[string]                       `json:"worktreeBranchTemplate"`
+	WorktreeSubmodules     ResolvedSetting[domain.WorktreeSubmoduleMode] `json:"worktreeSubmodules"`
+	WorktreeSparsePatterns ResolvedSetting[string]                       `json:"worktreeSparsePatternsPath"`
+	WorktreeLayoutHook     ResolvedSetting[string]                       `json:"worktreeLayoutHook"`
+	WorktreeCleanup        ResolvedWorktreeCleanupSettings               `json:"worktreeCleanup"`
+	Instructions           ResolvedSetting[RepoInstructions]             `json:"instructions"`
+	Scripts                []ResolvedProjectScript                       `json:"scripts"`
+	Hooks                  []ResolvedHook                                `json:"hooks,omitempty"`
+	PermissionRules        []domain.ResolvedPermissionRule               `json:"permissionRules,omitempty"`
 }
 
 func globalHasExplicitUseWorktree(cfg Config) bool {
@@ -526,17 +538,51 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.DefaultModelSelection = ResolvedSetting[domain.ModelSelection]{Value: baseSelection, Source: TierDefault}
 	}
 
-	if repoFound && repoCfg.WorktreeSubmodules != nil {
-		res.WorktreeSubmodules = ResolvedSetting[bool]{Value: *repoCfg.WorktreeSubmodules, Source: TierRepo}
+	defaultBaseDir := ""
+	if strings.TrimSpace(project.WorkspaceRoot) != "" {
+		defaultBaseDir = filepath.Join(filepath.Dir(project.WorkspaceRoot), ".xocode-worktrees")
+	}
+	if project.WorktreePolicy != nil && strings.TrimSpace(project.WorktreePolicy.BaseDir) != "" {
+		res.WorktreeBaseDir = ResolvedSetting[string]{Value: strings.TrimSpace(project.WorktreePolicy.BaseDir), Source: TierProject}
 	} else {
-		res.WorktreeSubmodules = ResolvedSetting[bool]{Value: false, Source: TierDefault}
+		res.WorktreeBaseDir = ResolvedSetting[string]{Value: defaultBaseDir, Source: TierDefault}
 	}
 
-	if repoFound && repoCfg.WorktreeSparsePatterns != "" {
-		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: repoCfg.WorktreeSparsePatterns, Source: TierRepo}
+	if project.WorktreePolicy != nil && strings.TrimSpace(project.WorktreePolicy.BranchTemplate) != "" {
+		res.WorktreeBranchTemplate = ResolvedSetting[string]{Value: strings.TrimSpace(project.WorktreePolicy.BranchTemplate), Source: TierProject}
 	} else {
+		res.WorktreeBranchTemplate = ResolvedSetting[string]{Value: "xocode/{thread}", Source: TierDefault}
+	}
+
+	switch {
+	case project.WorktreePolicy != nil && project.WorktreePolicy.Submodules != "":
+		res.WorktreeSubmodules = ResolvedSetting[domain.WorktreeSubmoduleMode]{Value: project.WorktreePolicy.Submodules, Source: TierProject}
+	case repoFound && repoCfg.WorktreeSubmodules != nil:
+		mode := domain.WorktreeSubmodulesNone
+		if *repoCfg.WorktreeSubmodules {
+			mode = domain.WorktreeSubmodulesRecursive
+		}
+		res.WorktreeSubmodules = ResolvedSetting[domain.WorktreeSubmoduleMode]{Value: mode, Source: TierRepo}
+	default:
+		res.WorktreeSubmodules = ResolvedSetting[domain.WorktreeSubmoduleMode]{Value: domain.WorktreeSubmodulesNone, Source: TierDefault}
+	}
+
+	switch {
+	case project.WorktreePolicy != nil && strings.TrimSpace(project.WorktreePolicy.SparsePatternsPath) != "":
+		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: strings.TrimSpace(project.WorktreePolicy.SparsePatternsPath), Source: TierProject}
+	case repoFound && strings.TrimSpace(repoCfg.WorktreeSparsePatterns) != "":
+		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: strings.TrimSpace(repoCfg.WorktreeSparsePatterns), Source: TierRepo}
+	default:
 		res.WorktreeSparsePatterns = ResolvedSetting[string]{Value: "", Source: TierDefault}
 	}
+
+	if project.WorktreePolicy != nil && strings.TrimSpace(project.WorktreePolicy.LayoutHook) != "" {
+		res.WorktreeLayoutHook = ResolvedSetting[string]{Value: strings.TrimSpace(project.WorktreePolicy.LayoutHook), Source: TierProject}
+	} else {
+		res.WorktreeLayoutHook = ResolvedSetting[string]{Value: "", Source: TierDefault}
+	}
+
+	res.WorktreeCleanup = resolveWorktreeCleanupSettings(globalCfg, project.WorktreeCleanup)
 
 	if repoFound && !repoCfg.Instructions.IsEmpty() {
 		res.Instructions = ResolvedSetting[RepoInstructions]{Value: repoCfg.Instructions, Source: TierRepo}
@@ -548,4 +594,55 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 	res.Hooks = MergeHooks(globalCfg.Hooks, repoCfg.Hooks)
 	res.PermissionRules = MergePermissionRules(globalCfg.PermissionRules, project.PermissionRules, repoCfg.NormalizedPermissionRules(), res.RepoScriptsTrusted)
 	return res
+}
+
+func resolveCleanupBool(projVal *bool, globalExplicit bool, globalVal bool) ResolvedSetting[bool] {
+	if projVal != nil {
+		return ResolvedSetting[bool]{Value: *projVal, Source: TierProject}
+	}
+	if globalExplicit {
+		return ResolvedSetting[bool]{Value: globalVal, Source: TierGlobal}
+	}
+	return ResolvedSetting[bool]{Value: globalVal, Source: TierDefault}
+}
+
+func resolveWorktreeCleanupSettings(globalCfg Config, proj *domain.WorktreeCleanupPolicy) ResolvedWorktreeCleanupSettings {
+	g := globalCfg.WorktreeCleanup
+	expEnabled := g.Enabled != nil
+	expInactive := g.InactiveAfterDays != nil
+	expSettled := g.CleanSettled != nil
+	expMerged := g.CleanMergedPR != nil
+	expDirty := g.ProtectDirty != nil
+	if globalCfg.Explicit.Tracked {
+		expEnabled = globalCfg.Explicit.WorktreeCleanupEnabled
+		expInactive = globalCfg.Explicit.WorktreeCleanupInactiveAfterDays
+		expSettled = globalCfg.Explicit.WorktreeCleanupCleanSettled
+		expMerged = globalCfg.Explicit.WorktreeCleanupCleanMergedPR
+		expDirty = globalCfg.Explicit.WorktreeCleanupProtectDirty
+	}
+
+	var pEnabled, pSettled, pMerged, pDirty *bool
+	var pInactive *float64
+	if proj != nil {
+		pEnabled = proj.Enabled
+		pInactive = proj.InactiveAfterDays
+		pSettled = proj.CleanSettled
+		pMerged = proj.CleanMergedPR
+		pDirty = proj.ProtectDirty
+	}
+
+	inactive := ResolvedSetting[float64]{Value: g.EffectiveInactiveAfterDays(), Source: TierDefault}
+	if pInactive != nil && *pInactive > 0 {
+		inactive = ResolvedSetting[float64]{Value: *pInactive, Source: TierProject}
+	} else if expInactive {
+		inactive = ResolvedSetting[float64]{Value: g.EffectiveInactiveAfterDays(), Source: TierGlobal}
+	}
+
+	return ResolvedWorktreeCleanupSettings{
+		Enabled:           resolveCleanupBool(pEnabled, expEnabled, g.EffectiveEnabled()),
+		InactiveAfterDays: inactive,
+		CleanSettled:      resolveCleanupBool(pSettled, expSettled, g.EffectiveCleanSettled()),
+		CleanMergedPR:     resolveCleanupBool(pMerged, expMerged, g.EffectiveCleanMergedPR()),
+		ProtectDirty:      resolveCleanupBool(pDirty, expDirty, g.EffectiveProtectDirty()),
+	}
 }

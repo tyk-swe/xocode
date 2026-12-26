@@ -55,7 +55,7 @@ xocode provider add-acp my-acp-agent \
   --display-name "My ACP Agent" \
   --default-model default \
   --model custom-model-1 \
-  --env MY_AGENT_LOG=warn \
+  --agent-env MY_AGENT_LOG=warn \
   --workdir /path/to/agent/dir
 ```
 

@@ -21,7 +21,7 @@ In the TUI, press `Ctrl+X` `D` (or run `/diff`) to open the full-screen diff vie
 
 Register either a single Git repository or a parent folder containing multiple repositories with `xocode project add <path>`. Use `--track <path>` (repeatable) to include sibling or external repositories in the same project, and `--ignore-repo <pattern>` to exclude nested repositories you do not want managed.
 
-Configure per-project worktree creation and cleanup policies with `xocode project add` or `xocode project config <id-or-path>`:
+Configure per-project worktree creation and cleanup policies with `xocode project add` or `xocode project set <id-or-path>`:
 
 - `--worktree-base <dir>` sets a custom base directory for thread worktrees.
 - `--worktree-branch-template <template>` generates semantic branch names using `{title}`, `{thread}`, `{repo}`, and `{short}` placeholders.

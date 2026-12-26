@@ -9,6 +9,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 )
@@ -65,8 +66,8 @@ stop_on_settle = true
 	if shown.Settings.DefaultModelSelection.Value.Model != "repo-default-model" || shown.Settings.DefaultModelSelection.Source != config.TierRepo {
 		t.Fatalf("expected repo-default-model from repo, got %+v", shown.Settings.DefaultModelSelection)
 	}
-	if !shown.Settings.WorktreeSubmodules.Value || shown.Settings.WorktreeSubmodules.Source != config.TierRepo {
-		t.Fatalf("expected worktree_submodules=true from repo, got %+v", shown.Settings.WorktreeSubmodules)
+	if shown.Settings.WorktreeSubmodules.Value != domain.WorktreeSubmodulesRecursive || shown.Settings.WorktreeSubmodules.Source != config.TierRepo {
+		t.Fatalf("expected worktree_submodules=recursive from repo, got %+v", shown.Settings.WorktreeSubmodules)
 	}
 	if len(shown.Settings.Scripts) != 2 {
 		t.Fatalf("expected 2 repo scripts, got %d", len(shown.Settings.Scripts))
@@ -204,5 +205,105 @@ func TestProjectInitAndConfigCustomInstructionsCLI(t *testing.T) {
 	showOut := mustRunCLI(t, homeDir, nil, "config", "show")
 	if !strings.Contains(showOut, "Always write concise tests.") {
 		t.Fatalf("expected config show to display saved custom_instructions, got:\n%s", showOut)
+	}
+}
+
+func TestProjectSetConsolidationDeprecatedAliasHelpAndShow(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "consolidated-app")
+	extraDir := newCLIRepo(t, "extra-lib")
+	sparseFile := filepath.Join(t.TempDir(), "sparse-patterns")
+	if err := os.WriteFile(sparseFile, []byte("src/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+
+	for _, args := range [][]string{
+		{"project", "--help"},
+		{"project", "set", "--help"},
+		{"project", "script", "add", "--help"},
+	} {
+		helpOut := mustRunCLI(t, homeDir, adapters, args...)
+		if strings.Contains(strings.ToLower(helpOut), "sqlite") {
+			t.Fatalf("unexpected SQLite reference in %v output:\n%s", args, helpOut)
+		}
+	}
+
+	mustRunCLI(t, homeDir, adapters, "project", "add", repoDir)
+
+	setJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "set", repoDir,
+		"--title", "Unified App",
+		"--provider", "mock",
+		"--model", "mock-v2",
+		"--use-worktree=true",
+		"--worktree-submodules", "recursive",
+		"--worktree-sparse-patterns", sparseFile,
+		"--worktree-layout-hook", "echo ready",
+		"--worktree-cleanup-enabled=true",
+		"--worktree-cleanup-inactive-days", "5",
+		"--track", extraDir,
+		"--ignore-repo", "vendor-*",
+	)
+	var setRes app.ProjectShowResult
+	if err := json.Unmarshal([]byte(setJSON), &setRes); err != nil {
+		t.Fatalf("unmarshal consolidated project set: %v\n%s", err, setJSON)
+	}
+	if setRes.Project.Title != "Unified App" {
+		t.Fatalf("expected title Unified App, got %q", setRes.Project.Title)
+	}
+	if setRes.Settings.DefaultModelSelection.Value.Model != "mock-v2" || setRes.Settings.DefaultModelSelection.Source != config.TierProject {
+		t.Fatalf("expected project model override, got %+v", setRes.Settings.DefaultModelSelection)
+	}
+	if setRes.Settings.WorktreeSubmodules.Value != domain.WorktreeSubmodulesRecursive || setRes.Settings.WorktreeSubmodules.Source != config.TierProject {
+		t.Fatalf("expected project worktree_submodules=recursive, got %+v", setRes.Settings.WorktreeSubmodules)
+	}
+	if setRes.Settings.WorktreeSparsePatterns.Value != sparseFile || setRes.Settings.WorktreeSparsePatterns.Source != config.TierProject {
+		t.Fatalf("expected project sparse patterns %q, got %+v", sparseFile, setRes.Settings.WorktreeSparsePatterns)
+	}
+	if !setRes.Settings.WorktreeCleanup.Enabled.Value || setRes.Settings.WorktreeCleanup.Enabled.Source != config.TierProject {
+		t.Fatalf("expected project cleanup enabled=true, got %+v", setRes.Settings.WorktreeCleanup.Enabled)
+	}
+	if setRes.Settings.WorktreeCleanup.InactiveAfterDays.Value != 5 || setRes.Settings.WorktreeCleanup.InactiveAfterDays.Source != config.TierProject {
+		t.Fatalf("expected project cleanup inactive days=5, got %+v", setRes.Settings.WorktreeCleanup.InactiveAfterDays)
+	}
+
+	showText := mustRunCLI(t, homeDir, adapters, "project", "show", repoDir)
+	for _, want := range []string{
+		"Workflow Triggers:",
+		"worktree_base_dir",
+		"worktree_branch_template",
+		"worktree_submodules",
+		"recursive",
+		"worktree_sparse_patterns_path",
+		sparseFile,
+		"worktree_layout_hook",
+		"echo ready",
+		"worktree_cleanup_enabled",
+		"worktree_cleanup_inactive_days",
+		"Repositories (",
+		"Tracked Folders (",
+		"Ignored Repos (",
+		"vendor-*",
+	} {
+		if !strings.Contains(showText, want) {
+			t.Fatalf("expected %q in project show output:\n%s", want, showText)
+		}
+	}
+
+	cfgOut, cfgErr, err := runCLI(t, homeDir, adapters, "--json", "project", "config", repoDir, "--worktree-submodules", "init")
+	if err != nil {
+		t.Fatalf("project config alias failed: %v (stderr=%s)", err, cfgErr)
+	}
+	if !strings.Contains(cfgErr, "deprecated") || !strings.Contains(cfgErr, "xocode project set") {
+		t.Fatalf("expected deprecation warning on stderr, got: %q", cfgErr)
+	}
+	var aliasRes app.ProjectShowResult
+	if err := json.Unmarshal([]byte(cfgOut), &aliasRes); err != nil {
+		t.Fatalf("unmarshal project config alias json: %v\n%s", err, cfgOut)
+	}
+	if aliasRes.Settings.WorktreeSubmodules.Value != domain.WorktreeSubmodulesInit || aliasRes.Settings.WorktreeSubmodules.Source != config.TierProject {
+		t.Fatalf("expected project config alias to update worktree_submodules=init, got %+v", aliasRes.Settings.WorktreeSubmodules)
 	}
 }

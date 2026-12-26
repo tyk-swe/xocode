@@ -54,13 +54,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		if err != nil {
 			return rpc.SaveConfigResult{}, err
 		}
-		cfg.Explicit = config.GlobalExplicit{
-			Tracked:         true,
-			Provider:        md.IsDefined("defaults", "provider"),
-			Model:           md.IsDefined("defaults", "model"),
-			UseWorktree:     md.IsDefined("defaults", "use_worktree"),
-			StartFromOrigin: md.IsDefined("new_worktrees_start_from_origin"),
-		}
+		cfg.Explicit = config.ExplicitFromMetaData(md)
 		if cfg.Providers == nil {
 			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
 		}
