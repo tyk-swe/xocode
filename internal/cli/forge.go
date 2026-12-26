@@ -46,6 +46,7 @@ var issueSubcommandShort = map[string]string{
 	"search":     "Search project issues",
 	"show":       "Show issue details",
 	"create":     "Create a project issue",
+	"edit":       "Edit a project issue",
 	"comment":    "Comment on a project issue",
 	"transition": "Change the state of a project issue",
 	"linked":     "List issues linked to a thread",
@@ -477,10 +478,14 @@ func newIssueCmd(st *rootState) *cobra.Command {
 	root := &cobra.Command{Use: "issue", Short: "Manage project issues"}
 	var flags workspaceFlags
 	flags.bind(root)
-	for _, name := range []string{"search", "show", "create", "comment", "transition", "linked", "link", "unlink"} {
+	for _, name := range []string{"search", "show", "create", "edit", "comment", "transition", "linked", "link", "unlink"} {
 		var in forge.IssueRequest
 		c := &cobra.Command{Use: name + " <key-or-url>", Short: issueSubcommandShort[name], Args: cobra.ExactArgs(1)}
 		f := c.Flags()
+		if name != "linked" && name != "unlink" {
+			f.StringVar(&in.Tracker, "tracker", "", "Target tracker (e.g. git, linear, jira)")
+			f.StringVar(&in.Scope, "scope", "", "Target tracker scope (e.g. ENG, INFRA, WEB)")
+		}
 		switch name {
 		case "search":
 			c.Use, c.Args = "search [query]", cobra.MaximumNArgs(1)
@@ -494,6 +499,12 @@ func newIssueCmd(st *rootState) *cobra.Command {
 			f.StringVar(&in.Body, "body", "", "Issue description")
 			f.StringSliceVar(&in.Labels, "label", nil, "Labels")
 			f.StringSliceVar(&in.Assignees, "assignee", nil, "Assignees")
+		case "edit":
+			c.Aliases = []string{"update"}
+			f.StringVar(&in.Title, "title", "", "New issue title")
+			f.StringVar(&in.Body, "body", "", "New issue description")
+			f.StringSliceVar(&in.Labels, "label", nil, "Replace issue labels")
+			f.StringSliceVar(&in.Assignees, "assignee", nil, "Replace issue assignees")
 		case "comment":
 			f.StringVar(&in.Body, "body", "", "Comment text")
 			f.BoolVar(&in.Internal, "internal", false, "Post an internal note on supported trackers")
@@ -510,6 +521,26 @@ func newIssueCmd(st *rootState) *cobra.Command {
 				}
 				req := in
 				req.Target, req.Action = target, name
+				if name == "edit" {
+					var update forge.UpdateIssueInput
+					if cmd.Flags().Changed("title") {
+						title := in.Title
+						update.Title = &title
+					}
+					if cmd.Flags().Changed("body") {
+						body := in.Body
+						update.Body = &body
+					}
+					if cmd.Flags().Changed("label") {
+						labels := append([]string{}, in.Labels...)
+						update.Labels = &labels
+					}
+					if cmd.Flags().Changed("assignee") {
+						assignees := append([]string{}, in.Assignees...)
+						update.Assignees = &assignees
+					}
+					req.Update = &update
+				}
 				if len(args) > 0 {
 					if name == "search" {
 						req.Query = args[0]
@@ -548,6 +579,13 @@ func writeIssueResult(st *rootState, cmd *cobra.Command, action string, result f
 			return nil
 		}
 		fmt.Fprintf(out, "Created issue %s: %s (%s)\n", result.Issue.Key, result.Issue.Title, valueOrDash(result.Issue.URL))
+		return nil
+	case "edit":
+		if result.Issue == nil {
+			fmt.Fprintln(out, "Updated issue")
+			return nil
+		}
+		fmt.Fprintf(out, "Updated issue %s: %s (%s)\n", result.Issue.Key, result.Issue.Title, valueOrDash(result.Issue.URL))
 		return nil
 	case "comment":
 		if result.Issue == nil {

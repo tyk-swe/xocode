@@ -2,33 +2,103 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"net/url"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
+
+type issueTrackerChoice struct {
+	label   string
+	tracker string
+	scope   string
+}
+
+func (m Model) issueTrackerChoices(includeAll bool) []issueTrackerChoice {
+	p := m.findProject(m.activeProjectID())
+	if p == nil || !p.HasIssueTrackers() {
+		return nil
+	}
+	bindings := p.EffectiveIssueTrackers()
+	jiraCount := 0
+	for _, b := range bindings {
+		if b.Kind == domain.IssueTrackerJira {
+			jiraCount++
+		}
+	}
+	var choices []issueTrackerChoice
+	if includeAll {
+		choices = append(choices, issueTrackerChoice{label: "All trackers", tracker: "", scope: ""})
+	}
+	choices = append(choices, issueTrackerChoice{label: "Git host", tracker: "git", scope: ""})
+	for _, b := range bindings {
+		trackerID := string(b.Kind)
+		if b.Kind == domain.IssueTrackerJira && jiraCount > 1 {
+			if u, err := url.Parse(b.Site); err == nil && u.Host != "" {
+				trackerID = strings.ToLower(u.Host)
+			}
+		}
+		for _, scope := range b.Scopes() {
+			choices = append(choices, issueTrackerChoice{
+				label:   fmt.Sprintf("%s / %s", trackerID, scope),
+				tracker: trackerID,
+				scope:   scope,
+			})
+		}
+	}
+	return choices
+}
+
+func (m Model) selectIssueTracker(title string, includeAll bool, next func(tracker, scope string) intent) (Model, tea.Cmd) {
+	choices := m.issueTrackerChoices(includeAll)
+	if len(choices) == 0 {
+		return next("", "")(m)
+	}
+	items := make([]dialog.Item[intent], 0, len(choices))
+	for _, c := range choices {
+		choice := c
+		items = append(items, option(choice.label, next(choice.tracker, choice.scope)))
+	}
+	return m.menu(title+" — tracker", m.activeWorkspaceDir(), items)
+}
 
 func (m Model) openIssues() (Model, tea.Cmd) {
 	target := m.target()
 	items := []dialog.Item[intent]{
 		option("Search issues", func(m Model) (Model, tea.Cmd) {
-			return m.hostSearch(func(opts forge.ListOptions) intent {
+			return m.selectIssueTracker("Search issues", true, func(tracker, scope string) intent {
 				return func(m Model) (Model, tea.Cmd) {
-					return m.readIssue(forge.IssueRequest{Target: target, Action: "search", ListOptions: opts})
+					return m.hostSearch(func(opts forge.ListOptions) intent {
+						return func(m Model) (Model, tea.Cmd) {
+							return m.readIssue(forge.IssueRequest{Target: target, Action: "search", Tracker: tracker, Scope: scope, ListOptions: opts})
+						}
+					})
 				}
 			})
 		}),
 		option("Open by key or URL", func(m Model) (Model, tea.Cmd) {
-			return m.form("Open issue", []dialog.Field{{Label: "Key or URL", Required: true}}, func(v []string) intent {
+			return m.selectIssueTracker("Open issue", true, func(tracker, scope string) intent {
 				return func(m Model) (Model, tea.Cmd) {
-					return m.readIssue(forge.IssueRequest{Target: target, Action: "show", Issue: v[0]})
+					return m.form("Open issue", []dialog.Field{{Label: "Key or URL", Required: true}}, func(v []string) intent {
+						return func(m Model) (Model, tea.Cmd) {
+							return m.readIssue(forge.IssueRequest{Target: target, Action: "show", Issue: v[0], Tracker: tracker, Scope: scope})
+						}
+					})
 				}
 			})
 		}),
 		option("Create issue", func(m Model) (Model, tea.Cmd) {
-			return m.editIssue(forge.IssueRequest{Target: target, Action: "create"}, nil)
+			return m.selectIssueTracker("Create issue", false, func(tracker, scope string) intent {
+				return func(m Model) (Model, tea.Cmd) {
+					return m.editIssue(forge.IssueRequest{Target: target, Action: "create", Tracker: tracker, Scope: scope}, nil)
+				}
+			})
 		}),
 	}
 	if target.ThreadID != "" {
@@ -45,12 +115,18 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 		if issue := result.Issue; issue != nil {
 			states := issue.States
 			items = append(items, option("Details", func(m Model) (Model, tea.Cmd) { return m.details(issue.Title, formatIssueDetails(*issue)), nil }))
-			for _, action := range []string{"comment", "internal note", "transition", "link", "unlink"} {
+			for _, action := range []string{"edit", "comment", "internal note", "transition", "link", "unlink"} {
 				next := req
 				if issue.URL != "" {
 					next.Issue = issue.URL
 				}
 				next.Action = action
+				if action == "edit" {
+					next.Title = issue.Title
+					next.Body = issue.Body
+					next.Labels = slices.Clone(issue.Labels)
+					next.Assignees = slices.Clone(issue.Assignees)
+				}
 				if action == "internal note" {
 					next.Action, next.Internal = "comment", true
 				}
@@ -70,7 +146,7 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 		}
 		add := func(key, url, title string) {
 			item := option(key+" "+title, func(m Model) (Model, tea.Cmd) {
-				return m.readIssue(forge.IssueRequest{Action: "show", Target: req.Target, Issue: url})
+				return m.readIssue(forge.IssueRequest{Action: "show", Target: req.Target, Issue: url, Tracker: req.Tracker, Scope: req.Scope})
 			})
 			item.Description = url
 			items = append(items, item)
@@ -100,6 +176,24 @@ func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cm
 			return func(m Model) (Model, tea.Cmd) {
 				in := next
 				in.Body = text
+				if in.Action == "edit" {
+					title := in.Title
+					desc := in.Body
+					labels := slices.Clone(in.Labels)
+					if labels == nil {
+						labels = []string{}
+					}
+					assignees := slices.Clone(in.Assignees)
+					if assignees == nil {
+						assignees = []string{}
+					}
+					in.Update = &forge.UpdateIssueInput{
+						Title:     &title,
+						Body:      &desc,
+						Labels:    &labels,
+						Assignees: &assignees,
+					}
+				}
 				return m.confirmIssue(in, states)
 			}
 		})
@@ -109,6 +203,14 @@ func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cm
 		return body(req)
 	case "create":
 		return m.form("Create issue", []dialog.Field{{Label: "Title", Value: req.Title, Required: true}, {Label: "Labels", Value: strings.Join(req.Labels, ",")}, {Label: "Assignees", Value: strings.Join(req.Assignees, ",")}}, func(v []string) intent {
+			return func(m Model) (Model, tea.Cmd) {
+				next := req
+				next.Title, next.Labels, next.Assignees = v[0], csv(v[1]), csv(v[2])
+				return body(next)
+			}
+		})
+	case "edit":
+		return m.form("Edit issue", []dialog.Field{{Label: "Title", Value: req.Title, Required: true}, {Label: "Labels", Value: strings.Join(req.Labels, ",")}, {Label: "Assignees", Value: strings.Join(req.Assignees, ",")}}, func(v []string) intent {
 			return func(m Model) (Model, tea.Cmd) {
 				next := req
 				next.Title, next.Labels, next.Assignees = v[0], csv(v[1]), csv(v[2])
@@ -133,6 +235,9 @@ func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea
 		title = "post internal note"
 	}
 	var targetLines []string
+	if req.Tracker != "" || req.Scope != "" {
+		targetLines = append(targetLines, "Tracker: "+strings.TrimSpace(req.Tracker+" "+req.Scope))
+	}
 	if req.Issue != "" {
 		targetLines = append(targetLines, "Issue: "+req.Issue)
 	} else if dir := m.activeWorkspaceDir(); dir != "" {
@@ -140,6 +245,12 @@ func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea
 	}
 	if req.Title != "" {
 		targetLines = append(targetLines, "Title: "+req.Title)
+	}
+	if len(req.Labels) > 0 {
+		targetLines = append(targetLines, "Labels: "+strings.Join(req.Labels, ", "))
+	}
+	if len(req.Assignees) > 0 {
+		targetLines = append(targetLines, "Assignees: "+strings.Join(req.Assignees, ", "))
 	}
 	if req.State != "" {
 		targetLines = append(targetLines, "Target state: "+req.State)

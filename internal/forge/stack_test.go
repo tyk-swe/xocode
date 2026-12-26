@@ -172,6 +172,10 @@ func (f *fakeStackClient) CommentIssue(context.Context, string, string, string, 
 	return IssueItem{}, nil
 }
 
+func (f *fakeStackClient) UpdateIssue(context.Context, string, string, UpdateIssueInput) (IssueItem, error) {
+	return IssueItem{}, nil
+}
+
 func (f *fakeStackClient) SetIssueState(context.Context, string, string, string) (IssueItem, error) {
 	return IssueItem{}, nil
 }

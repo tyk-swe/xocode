@@ -61,14 +61,20 @@ type jiraNewIssue struct {
 }
 
 type jiraClient struct {
-	api     restAPI
-	site    string
-	host    string
-	project string
+	api      restAPI
+	site     string
+	host     string
+	project  string
+	projects []string
 }
 
-func newJiraClient(httpClient *http.Client, site *url.URL, project, email, token string) *jiraClient {
-	return &jiraClient{site: site.String(), host: site.Host, project: project, api: restAPI{
+func newJiraClient(httpClient *http.Client, site *url.URL, projects []string, email, token string) *jiraClient {
+	normalized := slices.Clone(projects)
+	primary := ""
+	if len(normalized) > 0 {
+		primary = normalized[0]
+	}
+	return &jiraClient{site: site.String(), host: site.Host, project: primary, projects: normalized, api: restAPI{
 		http: httpClient, base: site.String(), kind: KindJira,
 		authorize: func(r *http.Request) { r.SetBasicAuth(email, token) },
 	}}
@@ -82,12 +88,14 @@ func (c *jiraClient) Verify(ctx context.Context) error {
 	if me.AccountID == "" {
 		return fmt.Errorf("%s did not answer as Jira Cloud, check the site", c.site)
 	}
-	var project jiraRef
-	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/project/"+url.PathEscape(c.project), nil, &project); err != nil {
-		return err
-	}
-	if !strings.EqualFold(project.Key, c.project) {
-		return fmt.Errorf("could not find Jira project %s on %s", c.project, c.site)
+	for _, proj := range c.projects {
+		var project jiraRef
+		if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/project/"+url.PathEscape(proj), nil, &project); err != nil {
+			return err
+		}
+		if !strings.EqualFold(project.Key, proj) {
+			return fmt.Errorf("could not find Jira project %s on %s", proj, c.site)
+		}
 	}
 	return nil
 }
@@ -167,9 +175,17 @@ func (c *jiraClient) ListIssues(ctx context.Context, _ string, state, query stri
 	if err != nil {
 		return nil, err
 	}
+	projectClause := "project = " + jqlQuote(c.project)
+	if len(c.projects) > 1 {
+		quoted := make([]string, len(c.projects))
+		for i, p := range c.projects {
+			quoted[i] = jqlQuote(p)
+		}
+		projectClause = "project IN (" + strings.Join(quoted, ", ") + ")"
+	}
 	run := func(includeKey bool) ([]jiraIssue, bool, error) {
 		textClauses, usedKey := jiraTextClause(query, includeKey)
-		jql := strings.Join(slices.Concat([]string{"project = " + jqlQuote(c.project)}, byState, textClauses), " AND ") + " ORDER BY updated DESC"
+		jql := strings.Join(slices.Concat([]string{projectClause}, byState, textClauses), " AND ") + " ORDER BY updated DESC"
 		var found struct {
 			Issues []jiraIssue `json:"issues"`
 		}
@@ -238,8 +254,8 @@ func (c *jiraClient) issueTypeID(ctx context.Context) (string, error) {
 	return types[0].ID, nil
 }
 
-func (c *jiraClient) assignable(ctx context.Context, by, who string) ([]jiraUser, error) {
-	params := url.Values{"project": {c.project}, by: {who}, "maxResults": {"1000"}}
+func (c *jiraClient) assignable(ctx context.Context, projectKey, by, who string) ([]jiraUser, error) {
+	params := url.Values{"project": {projectKey}, by: {who}, "maxResults": {"1000"}}
 	var users []jiraUser
 	if _, err := c.api.do(ctx, http.MethodGet, "/rest/api/3/user/assignable/search?"+params.Encode(), nil, &users); err != nil {
 		return nil, err
@@ -250,24 +266,28 @@ func (c *jiraClient) assignable(ctx context.Context, by, who string) ([]jiraUser
 }
 
 func (c *jiraClient) assignee(ctx context.Context, assignees []string) (*jiraRef, error) {
+	return c.assigneeForProject(ctx, c.project, assignees)
+}
+
+func (c *jiraClient) assigneeForProject(ctx context.Context, projectKey string, assignees []string) (*jiraRef, error) {
 	if len(assignees) == 0 {
 		return nil, nil
 	}
 	who := strings.TrimSpace(assignees[0])
-	byName, err := c.assignable(ctx, "query", who)
+	byName, err := c.assignable(ctx, projectKey, "query", who)
 	if err != nil || len(byName) > 0 || strings.ContainsAny(who, " @") {
-		return c.oneAssignee(byName, who, err)
+		return c.oneAssignee(projectKey, byName, who, err)
 	}
-	byID, err := c.assignable(ctx, "accountId", who)
-	return c.oneAssignee(byID, who, err)
+	byID, err := c.assignable(ctx, projectKey, "accountId", who)
+	return c.oneAssignee(projectKey, byID, who, err)
 }
 
-func (c *jiraClient) oneAssignee(matches []jiraUser, who string, err error) (*jiraRef, error) {
+func (c *jiraClient) oneAssignee(projectKey string, matches []jiraUser, who string, err error) (*jiraRef, error) {
 	if err != nil {
 		return nil, err
 	}
 	if len(matches) != 1 {
-		return nil, fmt.Errorf("%d people who can take issues in Jira project %s go by %q, pass their account ID", len(matches), c.project, who)
+		return nil, fmt.Errorf("%d people who can take issues in Jira project %s go by %q, pass their account ID", len(matches), projectKey, who)
 	}
 	return &jiraRef{AccountID: matches[0].AccountID}, nil
 }
@@ -312,6 +332,49 @@ func (c *jiraClient) written(ctx context.Context, key string) IssueItem {
 		return IssueItem{Host: c.host, Scope: project, Key: key, URL: c.site + "/browse/" + key}
 	}
 	return c.item(issue)
+}
+
+func (c *jiraClient) UpdateIssue(ctx context.Context, _ string, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
+	if in.Empty() {
+		return IssueItem{}, fmt.Errorf("specify an issue change")
+	}
+	if in.Assignees != nil && len(*in.Assignees) > 1 {
+		return IssueItem{}, fmt.Errorf("a Jira issue can have only one assignee: %w", ErrUnsupported)
+	}
+	issue, err := c.projectIssue(ctx, keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	projectKey, _, _ := strings.Cut(issue.Key, "-")
+	fields := map[string]any{}
+	if in.Title != nil {
+		fields["summary"] = *in.Title
+	}
+	if in.Body != nil {
+		fields["description"] = markdownDescription(*in.Body)
+	}
+	if in.Labels != nil {
+		labels := *in.Labels
+		if labels == nil {
+			labels = []string{}
+		}
+		fields["labels"] = labels
+	}
+	if in.Assignees != nil {
+		if len(*in.Assignees) == 0 {
+			fields["assignee"] = nil
+		} else {
+			assignee, err := c.assigneeForProject(ctx, projectKey, *in.Assignees)
+			if err != nil {
+				return IssueItem{}, err
+			}
+			fields["assignee"] = assignee
+		}
+	}
+	if _, err := c.api.do(ctx, http.MethodPut, "/rest/api/3/issue/"+url.PathEscape(issue.Key), map[string]any{"fields": fields}, nil); err != nil {
+		return IssueItem{}, err
+	}
+	return c.written(ctx, issue.Key), nil
 }
 
 func (c *jiraClient) CommentIssue(ctx context.Context, _ string, keyOrURL, body string, internal bool) (IssueItem, error) {
@@ -375,8 +438,8 @@ func (c *jiraClient) projectIssue(ctx context.Context, keyOrURL string) (jiraIss
 	if err != nil {
 		return jiraIssue{}, err
 	}
-	if !strings.HasPrefix(issue.Key, c.project+"-") {
-		return jiraIssue{}, fmt.Errorf("%s is now in another Jira project, and this project only changes issues in %s", issue.Key, c.project)
+	if !slices.ContainsFunc(c.projects, func(p string) bool { return strings.HasPrefix(issue.Key, p+"-") }) {
+		return jiraIssue{}, fmt.Errorf("%s is now in another Jira project, and this project only changes issues in %s", issue.Key, strings.Join(c.projects, ", "))
 	}
 	return issue, nil
 }

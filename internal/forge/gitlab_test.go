@@ -479,3 +479,39 @@ func TestGitLabReadPRConcurrentSubRequestsPreserveCheckOrder(t *testing.T) {
 		}
 	})
 }
+
+func TestGitLabUpdateIssue(t *testing.T) {
+	t.Parallel()
+	var gotPayload map[string]any
+	httpClient := &http.Client{Transport: forgeTestTransport(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v4/users":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 9, "username": "alice"}})
+		case r.Method == http.MethodPut && r.URL.EscapedPath() == "/api/v4/projects/team%2Fweb/issues/14":
+			_ = json.NewDecoder(r.Body).Decode(&gotPayload)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid": 14, "title": "Edited", "description": "Body", "state": "opened",
+				"web_url": "https://gitlab.example/team/web/-/issues/14", "labels": []string{"bug", "p1"},
+				"assignees": []map[string]any{{"username": "alice"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})}
+	remote := Remote{Kind: KindGitLab, Host: "gitlab.example", Repository: "team/web", WebURL: "https://gitlab.example"}
+	client := newGitLabClient(httpClient, remote, Credential{Secret: "glpat-test"})
+	title, body := "Edited", "Body"
+	labels, assignees := []string{"bug", "p1"}, []string{"alice"}
+	updated, err := client.UpdateIssue(t.Context(), "", "14", UpdateIssueInput{
+		Title: &title, Body: &body, Labels: &labels, Assignees: &assignees,
+	})
+	if err != nil || updated.Key != "14" || updated.Title != "Edited" {
+		t.Fatalf("GitLab UpdateIssue = %+v, %v", updated, err)
+	}
+	raw, _ := json.Marshal(gotPayload)
+	for _, want := range []string{`"title":"Edited"`, `"description":"Body"`, `"labels":"bug,p1"`, `"assignee_ids":[9]`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("GitLab PUT payload = %s, missing %s", raw, want)
+		}
+	}
+}

@@ -741,3 +741,43 @@ func TestThreadProjectionLegacyVisibleTurnItemsJSONAndNoDuplication(t *testing.T
 		t.Fatalf("expected turn item payload to appear once in marshaled JSON, got %d occurrences", count)
 	}
 }
+
+func TestProjectMigratesLegacyIssueTrackerJSONAndMultiScopes(t *testing.T) {
+	legacyJSON := `{"id":"prj_1","title":"Web","workspaceRoot":"/tmp/web","issueTracker":{"kind":"linear","scope":"ENG","tokenRef":"sec_1"}}`
+	var p Project
+	if err := json.Unmarshal([]byte(legacyJSON), &p); err != nil {
+		t.Fatalf("Unmarshal legacy project JSON: %v", err)
+	}
+	if !p.HasIssueTrackers() {
+		t.Fatal("expected HasIssueTrackers() to be true after legacy unmarshal")
+	}
+	if len(p.IssueTrackers) != 1 || p.IssueTrackers[0].Kind != IssueTrackerLinear || p.IssueTrackers[0].Scope != "ENG" || p.IssueTrackers[0].TokenRef != "sec_1" {
+		t.Fatalf("IssueTrackers after legacy migration = %+v", p.IssueTrackers)
+	}
+	if p.IssueTracker == nil || p.IssueTracker.Scope != "ENG" {
+		t.Fatalf("legacy IssueTracker field was not preserved: %+v", p.IssueTracker)
+	}
+
+	multi := IssueTracker{
+		Kind:             IssueTrackerLinear,
+		Scope:            "eng",
+		AdditionalScopes: []string{"infra", "ENG", "ops"},
+	}
+	scopes := multi.Scopes()
+	wantScopes := []string{"ENG", "INFRA", "OPS"}
+	if len(scopes) != len(wantScopes) {
+		t.Fatalf("Scopes() = %v, want %v", scopes, wantScopes)
+	}
+	for i := range wantScopes {
+		if scopes[i] != wantScopes[i] {
+			t.Fatalf("Scopes()[%d] = %q, want %q", i, scopes[i], wantScopes[i])
+		}
+	}
+	if !multi.MatchesScope("infra") || multi.MatchesScope("web") {
+		t.Fatalf("MatchesScope mismatch for %+v", multi)
+	}
+	scoped := multi.WithScope("infra")
+	if scoped.Scope != "INFRA" || len(scoped.AdditionalScopes) != 0 {
+		t.Fatalf("WithScope(infra) = %+v", scoped)
+	}
+}

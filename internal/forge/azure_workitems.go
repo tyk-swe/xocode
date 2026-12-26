@@ -275,6 +275,40 @@ func (c *azureClient) CreateIssue(ctx context.Context, _ string, title, body str
 	return c.issueItem(project, item, kind.States), nil
 }
 
+func (c *azureClient) UpdateIssue(ctx context.Context, cwd, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
+	if in.Empty() {
+		return IssueItem{}, fmt.Errorf("specify an issue change")
+	}
+	if in.Assignees != nil && len(*in.Assignees) > 1 {
+		return IssueItem{}, unsupported(KindAzureDevOps, "more than one assignee, a work item has a single Assigned To")
+	}
+	ref, err := c.workItemRef(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	var ops []azurePatchOp
+	if in.Title != nil {
+		ops = append(ops, azurePatchOp{Op: "add", Path: "/fields/System.Title", Value: *in.Title})
+	}
+	if in.Body != nil {
+		ops = append(ops, azurePatchOp{Op: "add", Path: "/fields/System.Description", Value: *in.Body})
+	}
+	if in.Labels != nil {
+		ops = append(ops, azurePatchOp{Op: "add", Path: "/fields/System.Tags", Value: strings.Join(*in.Labels, "; ")})
+	}
+	if in.Assignees != nil {
+		assignee := ""
+		if len(*in.Assignees) == 1 {
+			assignee = strings.TrimPrefix((*in.Assignees)[0], "@")
+		}
+		ops = append(ops, azurePatchOp{Op: "add", Path: "/fields/System.AssignedTo", Value: assignee})
+	}
+	if _, err := c.api.send(ctx, http.MethodPatch, azureVersioned(ref.path()), azureJSONPatch, ops, nil); err != nil {
+		return IssueItem{}, err
+	}
+	return c.ReadIssue(ctx, cwd, keyOrURL)
+}
+
 func (c *azureClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
 	if internal {
 		return IssueItem{}, unsupported(KindAzureDevOps, "internal comments, everyone who can see a work item sees all of its comments")

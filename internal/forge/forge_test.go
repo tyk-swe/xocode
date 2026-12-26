@@ -1233,3 +1233,41 @@ echo "${line% }" >> "` + logFile + `"
 		}
 	}
 }
+
+func TestGitHubClientUpdateIssue(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "gh.log")
+	bin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
+  printf '%s\n' '{"number":42,"title":"Old","body":"Old body","url":"https://github.com/o/r/issues/42","state":"OPEN","labels":[{"name":"bug"},{"name":"stale"}],"assignees":[{"login":"alice"},{"login":"olduser"}]}'
+  exit 0
+fi
+line=""
+for arg in "$@"; do
+  line="${line}[${arg}] "
+done
+echo "${line% }" >> "` + logFile + `"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+	title, body := "New title", "New body"
+	labels, assignees := []string{"bug", "urgent"}, []string{"alice", "@bob"}
+	if _, err := client.UpdateIssue(t.Context(), dir, "#42", UpdateIssueInput{
+		Title: &title, Body: &body, Labels: &labels, Assignees: &assignees,
+	}); err != nil {
+		t.Fatalf("UpdateIssue: %v", err)
+	}
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.TrimSpace(string(raw))
+	want := "[issue] [edit] [--title] [New title] [--body] [New body] [--add-label] [urgent] [--remove-label] [stale] [--add-assignee] [bob] [--remove-assignee] [olduser] [--] [#42]"
+	if got != want {
+		t.Fatalf("gh issue edit args =\n%s\nwant:\n%s", got, want)
+	}
+}

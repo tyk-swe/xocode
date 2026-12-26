@@ -10222,3 +10222,35 @@ func TestEditorDialogLiveThemeUpdate(t *testing.T) {
 		t.Fatal("expected open dialog.Editor to restyle when palette changes")
 	}
 }
+
+func TestIssueDialogEditAndTrackerSelector(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m.projects[0].IssueTrackers = []domain.IssueTracker{{
+		Kind:             domain.IssueTrackerLinear,
+		Scope:            "ENG",
+		AdditionalScopes: []string{"INFRA"},
+	}}
+	m, _ = m.openIssues()
+	assertScreen(t, m, []string{"Search issues", "Open by key or URL", "Create issue"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"All trackers", "Git host", "linear / ENG", "linear / INFRA"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m, _ = m.editIssue(forge.IssueRequest{
+		Action:    "edit",
+		Issue:     "https://linear.app/team/issue/INFRA-2",
+		Title:     "Fix DNS",
+		Body:      "Original details",
+		Labels:    []string{"infra"},
+		Assignees: []string{"ana"},
+	}, []string{"Todo", "Done"})
+	assertScreen(t, m, []string{"Edit issue", "Fix DNS", "infra", "ana"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Issue edit", "Original details"}, nil)
+	m = sendKey(t, m, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
+	assertScreen(t, m, []string{"Confirm edit issue", "Title: Fix DNS", "Labels: infra", "Assignees: ana"}, nil)
+}

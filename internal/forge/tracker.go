@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -19,10 +20,22 @@ var (
 
 var issueStateAliases = map[string]bool{"open": true, "reopen": true, "closed": false, "close": false}
 
+type UpdateIssueInput struct {
+	Title     *string   `json:"title,omitempty"`
+	Body      *string   `json:"body,omitempty"`
+	Labels    *[]string `json:"labels,omitempty"`
+	Assignees *[]string `json:"assignees,omitempty"`
+}
+
+func (in UpdateIssueInput) Empty() bool {
+	return in.Title == nil && in.Body == nil && in.Labels == nil && in.Assignees == nil
+}
+
 type IssueTracker interface {
 	ListIssues(ctx context.Context, cwd, state, query string, limit int) ([]IssueItem, error)
 	ReadIssue(ctx context.Context, cwd, keyOrURL string) (IssueItem, error)
 	CreateIssue(ctx context.Context, cwd, title, body string, labels, assignees []string) (IssueItem, error)
+	UpdateIssue(ctx context.Context, cwd, keyOrURL string, in UpdateIssueInput) (IssueItem, error)
 	CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error)
 	SetIssueState(ctx context.Context, cwd, keyOrURL, state string) (IssueItem, error)
 }
@@ -38,6 +51,52 @@ func trackerScope(kind, scope string) (string, error) {
 		return "", fmt.Errorf("%q is not a %s key like ENG", scope, kind)
 	}
 	return key, nil
+}
+
+func trackerScopeKindLabel(kind domain.IssueTrackerKind) string {
+	if kind == domain.IssueTrackerJira {
+		return "Jira project"
+	}
+	return "Linear team"
+}
+
+func ValidateIssueTracker(tracker domain.IssueTracker) (domain.IssueTracker, error) {
+	label := trackerScopeKindLabel(tracker.Kind)
+	primary, err := trackerScope(label, tracker.Scope)
+	if err != nil {
+		return domain.IssueTracker{}, err
+	}
+	seen := []string{primary}
+	var additional []string
+	for _, raw := range tracker.AdditionalScopes {
+		key, err := trackerScope(label, raw)
+		if err != nil {
+			return domain.IssueTracker{}, err
+		}
+		if slices.Contains(seen, key) {
+			continue
+		}
+		seen = append(seen, key)
+		additional = append(additional, key)
+	}
+	out := tracker
+	out.Scope = primary
+	out.AdditionalScopes = additional
+	if out.Kind == domain.IssueTrackerJira {
+		origin, err := jiraSite(out.Site)
+		if err != nil {
+			return domain.IssueTracker{}, err
+		}
+		out.Site = origin.String()
+		out.Email = strings.TrimSpace(out.Email)
+	}
+	return out, nil
+}
+
+func WithAdditionalScopes(tracker domain.IssueTracker, scopes []string) (domain.IssueTracker, error) {
+	next := tracker
+	next.AdditionalScopes = append(slices.Clone(tracker.AdditionalScopes), scopes...)
+	return ValidateIssueTracker(next)
 }
 
 func LinearTracker(team string) (domain.IssueTracker, error) {
@@ -85,13 +144,21 @@ func JiraTracker(site, project, email string) (domain.IssueTracker, error) {
 func NewTracker(httpClient *http.Client, tracker domain.IssueTracker, token string) (Tracker, error) {
 	switch tracker.Kind {
 	case domain.IssueTrackerLinear:
-		return newLinearClient(httpClient, linearAPI, tracker.Scope, token), nil
-	case domain.IssueTrackerJira:
-		site, err := jiraSite(tracker.Site)
+		validated, err := ValidateIssueTracker(tracker)
 		if err != nil {
 			return nil, err
 		}
-		return newJiraClient(httpClient, site, tracker.Scope, tracker.Email, token), nil
+		return newLinearClient(httpClient, linearAPI, validated.Scopes(), token), nil
+	case domain.IssueTrackerJira:
+		validated, err := ValidateIssueTracker(tracker)
+		if err != nil {
+			return nil, err
+		}
+		site, err := jiraSite(validated.Site)
+		if err != nil {
+			return nil, err
+		}
+		return newJiraClient(httpClient, site, validated.Scopes(), validated.Email, token), nil
 	default:
 		return nil, fmt.Errorf("unknown issue tracker %q", tracker.Kind)
 	}

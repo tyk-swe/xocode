@@ -54,13 +54,29 @@ func (b *toolkitBuilder) handleProjectList(ctx context.Context, input projectLis
 	return map[string]any{"projects": page, "nextCursor": next}, nil
 }
 
+func sanitizeIssueTracker(t domain.IssueTracker) domain.IssueTracker {
+	return domain.IssueTracker{
+		Kind:             t.Kind,
+		Scope:            t.Scope,
+		AdditionalScopes: slices.Clone(t.AdditionalScopes),
+		Site:             t.Site,
+		Email:            t.Email,
+	}
+}
+
 func agentProject(p domain.Project) domain.Project {
 	view := p
 	view.MCPServerOverrides = nil
-	if p.IssueTracker == nil {
-		return view
+	if p.IssueTracker != nil {
+		sanitized := sanitizeIssueTracker(*p.IssueTracker)
+		view.IssueTracker = &sanitized
 	}
-	view.IssueTracker = &domain.IssueTracker{Kind: p.IssueTracker.Kind, Scope: p.IssueTracker.Scope, Site: p.IssueTracker.Site, Email: p.IssueTracker.Email}
+	if len(p.IssueTrackers) > 0 {
+		view.IssueTrackers = make([]domain.IssueTracker, len(p.IssueTrackers))
+		for i, t := range p.IssueTrackers {
+			view.IssueTrackers[i] = sanitizeIssueTracker(t)
+		}
+	}
 	return view
 }
 
@@ -299,9 +315,16 @@ func (b *toolkitBuilder) handleProjectDelete(ctx context.Context, input projectD
 	if err := b.backend.Engine.Projects.RemoveProject(ctx, domain.ProjectID(input.ProjectID)); err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	if p.IssueTracker != nil && b.backend.Secrets != nil {
-		if err := b.backend.Secrets.Delete(p.IssueTracker.TokenRef); err != nil {
-			return nil, fail(ErrCodeOrchestrationError, err.Error())
+	if b.backend.Secrets != nil {
+		seen := map[domain.SecretRef]bool{}
+		for _, tracker := range p.EffectiveIssueTrackers() {
+			if tracker.TokenRef == "" || seen[tracker.TokenRef] {
+				continue
+			}
+			seen[tracker.TokenRef] = true
+			if err := b.backend.Secrets.Delete(tracker.TokenRef); err != nil {
+				return nil, fail(ErrCodeOrchestrationError, err.Error())
+			}
 		}
 	}
 	return map[string]any{"projectId": input.ProjectID, "deleted": true}, nil

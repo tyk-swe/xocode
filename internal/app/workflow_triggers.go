@@ -329,24 +329,24 @@ func (a *App) pollWorkflowForgeTriggers(ctx context.Context, projects []domain.P
 }
 
 func (a *App) fireIssueTrigger(ctx context.Context, project domain.Project, def workflow.Definition, idx int, trigger workflow.TriggerSpec) {
-	var tracker forge.IssueTracker = a.forgeClient
-	if project.IssueTracker != nil {
-		opened, err := a.openTracker(ctx, *project.IssueTracker)
-		if err != nil {
-			slog.Warn("workflow issue trigger skipped: failed to open configured issue tracker",
-				"project_id", project.ID,
-				"workflow", def.Name,
-				"tracker", project.IssueTracker.Kind,
-				"error", err,
-			)
-			return
-		}
-		tracker = opened
+	var gitHost forge.IssueTracker
+	if a.forgeClient != nil {
+		gitHost = a.forgeClient
 	}
+	resolver := forge.NewProjectIssueResolver(project, gitHost, func(ctx context.Context, cfg domain.IssueTracker) (forge.IssueTracker, error) {
+		return a.openTracker(ctx, cfg)
+	})
 	state := cmp.Or(strings.TrimSpace(trigger.State), "open")
 	limit := cmp.Or(trigger.Limit, defaultForgeTriggerLimit)
-	issues, err := tracker.ListIssues(ctx, project.WorkspaceRoot, state, trigger.Query, limit)
+	issues, err := resolver.ListIssues(ctx, project.WorkspaceRoot, state, trigger.Query, limit, "", "")
 	if err != nil {
+		if project.HasIssueTrackers() {
+			slog.Warn("workflow issue trigger skipped: failed to list issues",
+				"project_id", project.ID,
+				"workflow", def.Name,
+				"error", err,
+			)
+		}
 		return
 	}
 	for _, issue := range issues {
