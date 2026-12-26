@@ -1,7 +1,6 @@
 package config
 
 import (
-	"cmp"
 	"maps"
 	"os"
 	"slices"
@@ -15,7 +14,7 @@ type LocalProviders map[domain.ProviderInstanceID]ProviderInstanceConfig
 func localProviderPresets() LocalProviders {
 	return LocalProviders{
 		"antigravity-acp":    {Driver: domain.DriverAntigravity, DisplayName: "Antigravity", Command: "agy", Args: []string{"acp", "--process-per-session"}},
-		"cursor":             {Driver: domain.DriverACP, DisplayName: "Cursor", Command: "cursor-agent", Args: []string{"acp"}},
+		"cursor":             {Driver: domain.DriverCursor, DisplayName: "Cursor", Command: "cursor-agent", Args: []string{"acp"}},
 		"fx":                 {Driver: domain.DriverFx, DisplayName: "fx", Command: "fx", Args: []string{"acp"}},
 		"gemini":             {Driver: domain.DriverACP, DisplayName: "Gemini CLI", Command: "gemini", Args: []string{"--acp"}},
 		"github-copilot-cli": {Driver: domain.DriverCopilot, DisplayName: "GitHub Copilot", Command: "copilot", Args: []string{"--acp"}},
@@ -23,12 +22,15 @@ func localProviderPresets() LocalProviders {
 		"kiro":               {Driver: domain.DriverKiro, DisplayName: "Kiro CLI", Command: "kiro-cli", Args: []string{"acp"}},
 		"muse-code":          {Driver: domain.DriverACP, DisplayName: "Muse Code", Command: "muse", Args: []string{"acp"}, Env: map[string]string{"MUSE_EXPERIMENTAL_ACP": "on"}},
 		"opencode":           {Driver: domain.DriverOpenCode, DisplayName: "OpenCode", Command: "opencode", Args: []string{"acp"}},
-		"pi-acp":             {Driver: domain.DriverPi, DisplayName: "Pi", Command: "pi-acp"},
+		"pi":                 {Driver: domain.DriverPi, DisplayName: "Pi", Command: "pi"},
 	}
 }
 
 func ACPDriver(id domain.ProviderInstanceID) domain.ProviderDriverKind {
-	return cmp.Or(localProviderPresets()[id].Driver, domain.DriverACP)
+	if d := localProviderPresets()[id].Driver; d.SpeaksACP() {
+		return d
+	}
+	return domain.DriverACP
 }
 
 func (c Config) ProviderForEdit(id domain.ProviderInstanceID) (ProviderInstanceConfig, bool) {
@@ -51,7 +53,7 @@ func executable(command string) os.FileInfo {
 func (c Config) DiscoverLocalProviders() LocalProviders {
 	var configured []os.FileInfo
 	for _, p := range c.Providers {
-		if p.Driver.SpeaksACP() {
+		if p.Driver.SpeaksACP() || p.Driver == domain.DriverPi {
 			configured = append(configured, executable(p.Command))
 		}
 	}
@@ -61,10 +63,7 @@ func (c Config) DiscoverLocalProviders() LocalProviders {
 			return true
 		}
 		file := executable(p.Command)
-		if file == nil || slices.ContainsFunc(configured, func(other os.FileInfo) bool { return os.SameFile(file, other) }) {
-			return true
-		}
-		return p.Driver == domain.DriverPi && executable("pi") == nil
+		return file == nil || slices.ContainsFunc(configured, func(other os.FileInfo) bool { return os.SameFile(file, other) })
 	})
 	return providers
 }

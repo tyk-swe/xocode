@@ -73,7 +73,7 @@ func TestLocalProvidersRespectConfiguredInstances(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	for _, command := range []string{"opencode", "kiro-cli", "agy", "pi-acp", "cursor-agent"} {
+	for _, command := range []string{"opencode", "kiro-cli", "agy", "cursor-agent"} {
 		check.NoError(t, os.WriteFile(filepath.Join(bin, command+ext), nil, 0o700))
 	}
 	check.NoError(t, os.Link(filepath.Join(bin, "cursor-agent"+ext), filepath.Join(bin, "agent"+ext)))
@@ -105,12 +105,24 @@ command = "wrapper"
 	if p := got.Providers["antigravity-acp"]; p.Command != "wrapper" || p.Driver != domain.DriverACP || len(p.Args) != 0 {
 		t.Fatalf("local launch settings leaked into an explicit instance: %+v", p)
 	}
-	if _, exists := got.Providers["pi-acp"]; exists {
-		t.Fatal("a bridge without its agent should not be offered")
+	if _, exists := got.Providers["pi"]; exists {
+		t.Fatal("pi should not be offered when pi binary is absent")
 	}
 	check.NoError(t, os.WriteFile(filepath.Join(bin, "pi"+ext), nil, 0o700))
-	if p := cfg.DiscoverLocalProviders()["pi-acp"]; p.Driver != domain.DriverPi {
-		t.Fatalf("the local bridge must use Pi's permission modes, got %q", p.Driver)
+	discovered := cfg.DiscoverLocalProviders()
+	if p, ok := discovered["pi"]; !ok || p.Driver != domain.DriverPi || p.Command != "pi" {
+		t.Fatalf("expected native pi to be discovered without pi-acp, got %+v (ok=%v)", p, ok)
+	}
+	if gotDriver := ACPDriver("cursor"); gotDriver != domain.DriverCursor {
+		t.Fatalf("ACPDriver(cursor) = %q, want %q", gotDriver, domain.DriverCursor)
+	}
+	if gotDriver := ACPDriver("pi"); gotDriver != domain.DriverACP {
+		t.Fatalf("ACPDriver(pi) = %q, want %q", gotDriver, domain.DriverACP)
+	}
+	// Verify cursor discovers under DriverCursor when not shadowed by an existing alias.
+	emptyCfg := DefaultConfig(t.TempDir())
+	if p, ok := emptyCfg.DiscoverLocalProviders()["cursor"]; !ok || p.Driver != domain.DriverCursor || p.Command != "cursor-agent" {
+		t.Fatalf("expected cursor to discover with DriverCursor, got %+v (ok=%v)", p, ok)
 	}
 }
 

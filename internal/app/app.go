@@ -28,6 +28,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/acp"
 	"github.com/tyk-swe/xocode/internal/provider/claude"
 	"github.com/tyk-swe/xocode/internal/provider/codex"
+	"github.com/tyk-swe/xocode/internal/provider/pi"
 	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/service"
@@ -1155,6 +1156,19 @@ func buildAdapters(cfg config.Config, secretStore *secrets.Store, extra []provid
 			})
 		case domain.DriverCodex:
 			adapter = codex.NewAdapter(codex.Config{
+				InstanceID:      id,
+				DisplayName:     p.DisplayName,
+				Binary:          p.Command,
+				ExtraArgs:       slices.Clone(p.Args),
+				Env:             env,
+				RevealSecret:    reveal,
+				EnvResolver:     cliEnvResolver,
+				SessionStoreKey: sessionStoreKey,
+				DefaultModel:    p.DefaultModel,
+				Models:          slices.Clone(p.Models),
+			})
+		case domain.DriverPi:
+			adapter = pi.NewAdapter(pi.Config{
 				InstanceID:      id,
 				DisplayName:     p.DisplayName,
 				Binary:          p.Command,

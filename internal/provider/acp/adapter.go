@@ -1402,23 +1402,26 @@ func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) 
 	if s.profile.modeOption == "" {
 		return nil
 	}
-	current := s.currentOptionValue(s.profile.modeOption)
+	current, hasOption := s.currentOptionValue(s.profile.modeOption)
 	if current == mode {
 		return nil
 	}
 	if s.profile.modeFlag != "" {
+		if !hasOption {
+			return nil
+		}
 		return fmt.Errorf("%s is in %q mode instead of %q", s.driver, current, mode)
 	}
 	return s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode)
 }
 
-func (s *Session) currentOptionValue(id string) string {
+func (s *Session) currentOptionValue(id string) (string, bool) {
 	opts := s.client.CurrentConfigOptions()
 	i := slices.IndexFunc(opts, func(o SessionConfigOption) bool { return o.EffectiveID() == id })
 	if i < 0 {
-		return ""
+		return "", false
 	}
-	return opts[i].CurrentStringValue()
+	return opts[i].CurrentStringValue(), true
 }
 
 func (s *Session) rememberNonPlanMode(nativeSessionID string, target nativePlanTarget) {

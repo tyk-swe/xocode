@@ -174,7 +174,7 @@ func (m *SessionManager) EnsureSession(
 		}
 	}
 	var preGranted *provider.ToolServer
-	if openInput.Tools == nil && m.tools != nil && openInput.AppThread != nil && adapter.Driver().SpeaksACP() && adapter.Capabilities().Tools.SupportsMCPTools {
+	if openInput.Tools == nil && m.tools != nil && openInput.AppThread != nil && (adapter.Driver().SpeaksACP() || adapter.Driver() == domain.DriverPi) && adapter.Capabilities().Tools.SupportsMCPTools {
 		if granted, ok := m.tools.Grant(ToolGrantRequest{
 			SessionID:          openInput.ProviderSessionID,
 			ThreadID:           openInput.AppThread.ID,
