@@ -13,23 +13,26 @@ import (
 )
 
 type InvocationScope struct {
-	scratch            *singleflight.Group
-	secrets            *secretRequests
-	outputs            *provider.ToolOutputCache
-	SessionID          domain.ProviderSessionID
-	ThreadID           domain.ThreadID
-	ProjectID          domain.ProjectID
-	ProviderInstanceID domain.ProviderInstanceID
-	Driver             domain.ProviderDriverKind
-	IsSubagent         bool
-	BackgroundWait     bool
-	ForgeAvailable     bool
-	IssueTracker       bool
-	ExposureMode       string
-	GrantedServers     []string
-	ServerErrors       map[string]string
-	ExternalScope      domain.ExternalMCPScope
-	ExternalTokenID    domain.ExternalMCPTokenID
+	scratch                     *singleflight.Group
+	secrets                     *secretRequests
+	outputs                     *provider.ToolOutputCache
+	SessionID                   domain.ProviderSessionID
+	ThreadID                    domain.ThreadID
+	ProjectID                   domain.ProjectID
+	ProviderInstanceID          domain.ProviderInstanceID
+	Driver                      domain.ProviderDriverKind
+	IsSubagent                  bool
+	BackgroundWait              bool
+	ForgeAvailable              bool
+	IssueTracker                bool
+	ExposureMode                string
+	GrantedServers              []string
+	ServerErrors                map[string]string
+	ExternalScope               domain.ExternalMCPScope
+	ExternalTokenID             domain.ExternalMCPTokenID
+	PeerForwarded               bool
+	ForwardedRuntimeCeiling     domain.RuntimeMode
+	ForwardedInteractionCeiling domain.InteractionMode
 }
 
 func (s InvocationScope) isExternal() bool {
@@ -37,25 +40,32 @@ func (s InvocationScope) isExternal() bool {
 }
 
 func (s InvocationScope) externalRuntimeCeiling() domain.RuntimeMode {
+	var base domain.RuntimeMode
 	switch s.ExternalScope {
 	case domain.ExternalMCPScopeFullAccess:
-		return domain.RuntimeModeFullAccess
+		base = domain.RuntimeModeFullAccess
 	case domain.ExternalMCPScopeWorkspaceWrite:
-		return domain.RuntimeModeAuto
+		base = domain.RuntimeModeAuto
 	default:
-		return domain.RuntimeModeApprovalRequired
+		base = domain.RuntimeModeApprovalRequired
 	}
+	if s.ForwardedRuntimeCeiling != "" && domain.IsRuntimeModeAbove(base, s.ForwardedRuntimeCeiling) {
+		return s.ForwardedRuntimeCeiling
+	}
+	return base
 }
 
 func (s InvocationScope) externalInteractionCeiling() domain.InteractionMode {
-	if s.ExternalScope == domain.ExternalMCPScopeReadOnly {
+	if s.ExternalScope == domain.ExternalMCPScopeReadOnly || s.ForwardedInteractionCeiling == domain.InteractionModePlan {
 		return domain.InteractionModePlan
 	}
 	return domain.InteractionModeDefault
 }
 
 func (s InvocationScope) externalHasHostAccess() bool {
-	return s.ExternalScope == domain.ExternalMCPScopeFullAccess
+	return s.ExternalScope == domain.ExternalMCPScopeFullAccess &&
+		s.externalRuntimeCeiling() == domain.RuntimeModeFullAccess &&
+		s.externalInteractionCeiling() != domain.InteractionModePlan
 }
 
 func (s InvocationScope) externalCallerThread() domain.AppThread {

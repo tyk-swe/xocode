@@ -13,6 +13,7 @@ import (
 )
 
 type authScopeContextKey struct{}
+type authTokenIDContextKey struct{}
 
 func withAuthScope(ctx context.Context, scope string) context.Context {
 	return context.WithValue(ctx, authScopeContextKey{}, scope)
@@ -23,6 +24,15 @@ func authScopeFromContext(ctx context.Context) string {
 	return scope
 }
 
+func withAuthTokenID(ctx context.Context, tokenID string) context.Context {
+	return context.WithValue(ctx, authTokenIDContextKey{}, tokenID)
+}
+
+func authTokenIDFromContext(ctx context.Context) string {
+	tokenID, _ := ctx.Value(authTokenIDContextKey{}).(string)
+	return tokenID
+}
+
 func authorizeRequest(
 	r *http.Request,
 	localToken string,
@@ -31,31 +41,32 @@ func authorizeRequest(
 	remoteMode bool,
 	allowPairing bool,
 	versionPrefix string,
-) (int, string, string) {
+) (int, string, string, string) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
 		if !originAllowed(origin, allowedOrigins) {
-			return http.StatusForbidden, "origin not allowed", ""
+			return http.StatusForbidden, "origin not allowed", "", ""
 		}
 	} else if remoteMode && len(allowedOrigins) > 0 {
-		return http.StatusForbidden, "missing origin", ""
+		return http.StatusForbidden, "missing origin", "", ""
 	}
 
 	authHeader := r.Header.Get("Authorization")
 	rawToken, ok := strings.CutPrefix(authHeader, "Bearer ")
 	if !ok || rawToken == "" {
-		return http.StatusUnauthorized, "unauthorized", ""
+		return http.StatusUnauthorized, "unauthorized", "", ""
 	}
 
 	grantedScope := ""
+	tokenID := ""
 	if subtle.ConstantTimeCompare([]byte(rawToken), []byte(localToken)) == 1 {
 		grantedScope = config.PairingScopeFullAccess
 	} else {
 		if !allowPairing {
 			if strings.HasPrefix(rawToken, "xop_") {
-				return http.StatusForbidden, "remote pairing tokens are disabled by managed policy", ""
+				return http.StatusForbidden, "remote pairing tokens are disabled by managed policy", "", ""
 			}
-			return http.StatusUnauthorized, "unauthorized", ""
+			return http.StatusUnauthorized, "unauthorized", "", ""
 		}
 		tokenHash := config.HashPairingToken(rawToken)
 		now := time.Now().UTC()
@@ -65,21 +76,22 @@ func authorizeRequest(
 			}
 			if subtle.ConstantTimeCompare([]byte(tokenHash), []byte(pt.TokenHash)) == 1 {
 				grantedScope = pt.Scope
+				tokenID = pt.ID
 				break
 			}
 		}
 	}
 	if grantedScope == "" {
-		return http.StatusUnauthorized, "unauthorized", ""
+		return http.StatusUnauthorized, "unauthorized", "", ""
 	}
 
 	methodName := strings.TrimPrefix(r.URL.Path, versionPrefix)
 	methodName = strings.TrimPrefix(methodName, "/")
 	required := requiredScopeForMethod(methodName)
 	if !config.PairingScopeAllows(grantedScope, required) {
-		return http.StatusForbidden, "insufficient token scope", ""
+		return http.StatusForbidden, "insufficient token scope", "", ""
 	}
-	return http.StatusOK, "", grantedScope
+	return http.StatusOK, "", grantedScope, tokenID
 }
 
 func originAllowed(origin string, allowed []string) bool {
@@ -97,6 +109,8 @@ func requiredScopeForMethod(method string) string {
 		"events",
 		string(rpc.Config),
 		string(rpc.PeerInfo),
+		string(rpc.RevokeCurrentPairingToken),
+		string(rpc.PeerMCPCall),
 		string(rpc.ListProjects),
 		string(rpc.ListThreads),
 		string(rpc.GetThread),

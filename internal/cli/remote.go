@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 func newPairCmd(st *rootState) *cobra.Command {
@@ -129,7 +130,7 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 	}
 
 	var (
-		urlFlag         string
+		urlFlags        []string
 		tokenFlag       string
 		fingerprintFlag string
 		scopeFlag       string
@@ -150,71 +151,80 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 			}
 			sshTarget := strings.TrimSpace(sshFlag)
 			isSSH := sshTarget != ""
+			hasURL := slices.ContainsFunc(urlFlags, func(s string) bool { return strings.TrimSpace(s) != "" })
 			if isSSH {
-				if strings.TrimSpace(urlFlag) != "" || strings.TrimSpace(tokenFlag) != "" ||
+				if hasURL || strings.TrimSpace(tokenFlag) != "" ||
 					strings.TrimSpace(fingerprintFlag) != "" || insecureFlag {
 					return fmt.Errorf("--ssh cannot be combined with --url, --token, --fingerprint, or --insecure")
 				}
-			} else {
-				if strings.TrimSpace(remoteHomeFlag) != "" || strings.TrimSpace(binaryURLFlag) != "" {
-					return fmt.Errorf("--remote-home and --binary-url require --ssh")
-				}
-				if strings.TrimSpace(urlFlag) == "" || strings.TrimSpace(tokenFlag) == "" {
-					return fmt.Errorf("--url and --token are required (or pass --ssh <target>)")
-				}
-			}
-			home, err := st.localHomeDir()
-			if err != nil {
-				return err
-			}
-			peer := config.PeerEnvironment{
-				Name:               name,
-				URL:                strings.TrimSpace(urlFlag),
-				Token:              strings.TrimSpace(tokenFlag),
-				Scope:              strings.TrimSpace(scopeFlag),
-				TLSFingerprint:     strings.TrimSpace(fingerprintFlag),
-				InsecureSkipVerify: insecureFlag,
-				SSHTarget:          sshTarget,
-				RemoteHome:         strings.TrimSpace(remoteHomeFlag),
-				BinaryURL:          strings.TrimSpace(binaryURLFlag),
-				LinkedAt:           time.Now().UTC(),
-			}
-			if !skipVerifyFlag {
-				remote, err := client.DialRemote(cmd.Context(), peer)
+				home, err := st.localHomeDir()
 				if err != nil {
-					return fmt.Errorf("verify remote environment %q: %w", name, err)
+					return err
 				}
-				if info, err := remote.PeerInfo(cmd.Context()); err == nil {
-					peer.EnvironmentID = info.EnvironmentID
+				peer := config.PeerEnvironment{
+					Name:       name,
+					Scope:      strings.TrimSpace(scopeFlag),
+					SSHTarget:  sshTarget,
+					RemoteHome: strings.TrimSpace(remoteHomeFlag),
+					BinaryURL:  strings.TrimSpace(binaryURLFlag),
+					LinkedAt:   time.Now().UTC(),
 				}
-				remote.Close()
-			}
-			if _, err := config.Update(home, func(cfg *config.Config) error {
-				if cfg.Peers == nil {
-					cfg.Peers = make(map[string]config.PeerEnvironment)
+				if !skipVerifyFlag {
+					remote, err := client.DialRemote(cmd.Context(), peer)
+					if err != nil {
+						return err
+					}
+					if info, err := remote.PeerInfo(cmd.Context()); err == nil {
+						peer.EnvironmentID = info.EnvironmentID
+					}
+					remote.Close()
 				}
-				cfg.Peers[name] = peer
-				return nil
-			}); err != nil {
-				return err
+				if _, err := config.Update(home, func(cfg *config.Config) error {
+					if cfg.Peers == nil {
+						cfg.Peers = make(map[string]config.PeerEnvironment)
+					}
+					cfg.Peers[name] = peer
+					return nil
+				}); err != nil {
+					return err
+				}
+				return st.writeResult(cmd, peer, "Linked environment %s (%s)\n", name, "ssh://"+peer.SSHTarget)
 			}
-			displayTarget := peer.URL
-			if peer.IsSSH() {
-				displayTarget = "ssh://" + peer.SSHTarget
+			if strings.TrimSpace(remoteHomeFlag) != "" || strings.TrimSpace(binaryURLFlag) != "" {
+				return fmt.Errorf("--remote-home and --binary-url require --ssh")
 			}
-			return st.writeResult(cmd, peer, "Linked environment %s (%s)\n", name, displayTarget)
+			if !hasURL || strings.TrimSpace(tokenFlag) == "" {
+				return fmt.Errorf("--url and --token are required (or pass --ssh <target>)")
+			}
+			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
+				link, err := a.AddPeerLink(ctx, domain.PeerLinkAddInput{
+					Name:               name,
+					CandidateURLs:      urlFlags,
+					Token:              strings.TrimSpace(tokenFlag),
+					Scope:              strings.TrimSpace(scopeFlag),
+					TLSFingerprint:     strings.TrimSpace(fingerprintFlag),
+					InsecureSkipVerify: insecureFlag,
+					SkipVerify:         skipVerifyFlag,
+				})
+				if err != nil {
+					return err
+				}
+				displayURL := cmp.Or(link.ActiveURL, firstOrEmpty(link.CandidateURLs))
+				return st.writeResult(cmd, link, "Linked environment %s (%s)\n", link.Name, displayURL)
+			})
 		},
 	}
-	linkCmd.Flags().StringVar(&urlFlag, "url", "", "Remote xocode server URL (e.g. https://host:7420)")
+	linkCmd.Flags().StringArrayVar(&urlFlags, "url", nil, "Remote xocode server URL (repeatable for multi-URL probing, e.g. https://host:7420)")
 	linkCmd.Flags().StringVar(&tokenFlag, "token", "", "Scoped pairing token from `xocode pair`")
 	linkCmd.Flags().StringVar(&fingerprintFlag, "fingerprint", "", "Expected SHA-256 TLS certificate fingerprint")
-	linkCmd.Flags().StringVar(&scopeFlag, "scope", "", "Optional recorded token scope")
+	linkCmd.Flags().StringVar(&scopeFlag, "scope", "", "Optional expected token scope")
 	linkCmd.Flags().BoolVar(&insecureFlag, "insecure", false, "Skip TLS certificate verification")
-	linkCmd.Flags().BoolVar(&skipVerifyFlag, "no-verify", false, "Save peer metadata without dialing the remote server")
+	linkCmd.Flags().BoolVar(&skipVerifyFlag, "no-verify", false, "Save peer metadata without probing the remote server")
 	linkCmd.Flags().StringVar(&sshFlag, "ssh", "", "SSH target or ~/.ssh/config host alias for zero-config tunneled connection")
 	linkCmd.Flags().StringVar(&remoteHomeFlag, "remote-home", "", "Optional remote xocode home directory (default ~/.xocode)")
 	linkCmd.Flags().StringVar(&binaryURLFlag, "binary-url", "", "Optional release base URL or archive URL override for remote bootstrap")
 
+	var probeListFlag bool
 	listCmd := &cobra.Command{
 		Use:   "list",
 		Short: "List linked peer environments",
@@ -228,48 +238,112 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			names := slices.Sorted(maps.Keys(cfg.Peers))
-			peers := make([]config.PeerEnvironment, 0, len(names))
-			for _, n := range names {
-				peers = append(peers, cfg.Peers[n])
-			}
-			return writeList(st, cmd, peers, "No linked environments.", "NAME\tURL\tSCOPE\tENV ID", func(w io.Writer, p config.PeerEnvironment) {
-				target := p.URL
-				if p.IsSSH() {
-					target = "ssh://" + p.SSHTarget
+			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
+				peers, err := a.ListPeerLinks(ctx, probeListFlag)
+				if err != nil {
+					return err
 				}
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, target, valueOrDash(p.Scope), valueOrDash(string(p.EnvironmentID)))
+				seen := make(map[string]struct{}, len(peers))
+				for _, p := range peers {
+					seen[p.Name] = struct{}{}
+				}
+				for _, name := range slices.Sorted(maps.Keys(cfg.Peers)) {
+					if _, exists := seen[name]; exists {
+						continue
+					}
+					p := cfg.Peers[name]
+					target := p.URL
+					if p.IsSSH() {
+						target = "ssh://" + p.SSHTarget
+					}
+					var urls []string
+					if target != "" {
+						urls = []string{target}
+					}
+					peers = append(peers, domain.PeerLink{
+						EnvironmentID: p.EnvironmentID,
+						Name:          p.Name,
+						Label:         p.Name,
+						CandidateURLs: urls,
+						ActiveURL:     target,
+						GrantedScope:  p.Scope,
+						Status:        domain.PeerLinkStatusUnverified,
+						LinkedAt:      p.LinkedAt,
+						UpdatedAt:     p.LinkedAt,
+					})
+				}
+				slices.SortFunc(peers, func(a, b domain.PeerLink) int {
+					return cmp.Compare(a.Name, b.Name)
+				})
+				return writeList(st, cmd, peers, "No linked environments.", "NAME\tSTATUS\tURL\tSCOPE\tENV ID", func(w io.Writer, p domain.PeerLink) {
+					displayURL := cmp.Or(p.ActiveURL, firstOrEmpty(p.CandidateURLs))
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.Name, valueOrDash(string(p.Status)), valueOrDash(displayURL), valueOrDash(p.GrantedScope), valueOrDash(string(p.EnvironmentID)))
+				})
+			})
+		},
+	}
+	listCmd.Flags().BoolVar(&probeListFlag, "probe", false, "Probe each linked peer to refresh reachability status")
+
+	probeCmd := &cobra.Command{
+		Use:   "probe <name-or-env-id>",
+		Short: "Probe candidate URLs for a linked peer environment",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := strings.TrimSpace(args[0])
+			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
+				link, err := a.ProbePeerLink(ctx, target)
+				if err != nil {
+					return err
+				}
+				displayURL := cmp.Or(link.ActiveURL, firstOrEmpty(link.CandidateURLs))
+				return st.writeResult(cmd, link, "Peer %s: status=%s url=%s scope=%s\n", link.Name, link.Status, valueOrDash(displayURL), valueOrDash(link.GrantedScope))
 			})
 		},
 	}
 
 	unlinkCmd := &cobra.Command{
-		Use:   "unlink <name>",
-		Short: "Remove a linked peer environment",
+		Use:   "unlink <name-or-env-id>",
+		Short: "Remove a linked peer environment and revoke its remote pairing token",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name := strings.TrimSpace(args[0])
+			target := strings.TrimSpace(args[0])
 			home, err := st.localHomeDir()
 			if err != nil {
 				return err
 			}
-			found := false
-			if _, err := config.Update(home, func(cfg *config.Config) error {
-				if _, ok := cfg.Peers[name]; ok {
-					delete(cfg.Peers, name)
-					found = true
+			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
+				res, err := a.RemovePeerLink(ctx, target)
+				if err != nil {
+					return err
 				}
-				return nil
-			}); err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("linked environment %q not found", name)
-			}
-			return st.writeResult(cmd, map[string]any{"name": name, "unlinked": true}, "Unlinked environment %s\n", name)
+				if res.Removed {
+					return st.writeResult(cmd, res, "Unlinked environment %s (remoteRevoked=%t)\n", cmp.Or(res.Name, target), res.RemoteRevoked)
+				}
+				removed := false
+				if _, err := config.Update(home, func(cfg *config.Config) error {
+					if _, ok := cfg.Peers[target]; ok {
+						delete(cfg.Peers, target)
+						removed = true
+					}
+					return nil
+				}); err != nil {
+					return err
+				}
+				if !removed {
+					return fmt.Errorf("linked environment %q not found", target)
+				}
+				return st.writeResult(cmd, domain.PeerLinkRemoveResult{Removed: true, Name: target}, "Unlinked environment %s\n", target)
+			})
 		},
 	}
 
-	group.AddCommand(linkCmd, listCmd, unlinkCmd)
+	group.AddCommand(linkCmd, listCmd, probeCmd, unlinkCmd)
 	return group
+}
+
+func firstOrEmpty(items []string) string {
+	if len(items) == 0 {
+		return ""
+	}
+	return items[0]
 }

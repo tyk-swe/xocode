@@ -38,6 +38,7 @@ type Backend struct {
 	TextGen          *textgen.Service
 	Config           func() config.Config
 	UpdateConfig     func(func(*config.Config) error) (config.Config, error)
+	PeerLinks        PeerLinkService
 }
 
 func (b Backend) homeDir() string {
@@ -65,7 +66,7 @@ type registeredTool struct {
 	enabled    bool
 	threadOnly bool
 	hostOnly   bool
-	contract   func() (toolContract, error)
+	contract   func(forwardable bool) (toolContract, error)
 	call       mcp.ToolHandler
 }
 
@@ -112,15 +113,31 @@ func addTypedToolWithApproval[In, Out any](
 	if contract.output != nil {
 		declared.OutputSchema = contract.output
 	}
+	toolIdx := len(b.tools)
 	call := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		in, err := decodeArguments[In](tool.Name, contract, req.Params.Arguments)
+		rawArgs := req.Params.Arguments
+		if tool.Name != "xo_peer_link_remove" {
+			if targetEnvID, strippedArgs, hasEnvID, parseErr := extractEnvironmentID(rawArgs); parseErr != nil {
+				res := errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, parseErr))
+				recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+				return res, nil
+			} else if hasEnvID && targetEnvID != "" {
+				if targetEnvID != string(b.localEnvironmentID()) {
+					res, err := b.forwardToolCall(ctx, b.tools[toolIdx], targetEnvID, strippedArgs)
+					recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
+					return res, err
+				}
+				rawArgs = strippedArgs
+			}
+		}
+		in, err := decodeArguments[In](tool.Name, contract, rawArgs)
 		if err != nil {
 			res := errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err))
 			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
 			return res, nil
 		}
 		if !skipApproval {
-			if err := b.requireToolApproval(ctx, &declared, req.Params.Arguments); err != nil {
+			if err := b.requireToolApproval(ctx, &declared, rawArgs); err != nil {
 				res := errorToolResult(err)
 				recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
 				return res, nil

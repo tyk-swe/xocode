@@ -29,6 +29,8 @@ type CreatedPairingToken struct {
 type PeerInfo struct {
 	EnvironmentID    domain.EnvironmentID `json:"environmentId"`
 	EnvironmentLabel string               `json:"environmentLabel"`
+	GrantedScope     string               `json:"grantedScope,omitempty"`
+	TokenID          string               `json:"tokenId,omitempty"`
 }
 
 func (a *App) PeerInfo() PeerInfo {

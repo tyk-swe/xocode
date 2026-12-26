@@ -606,6 +606,22 @@ func (c *Client) RevokePairingToken(ctx context.Context, id string) (bool, error
 	return rpc.RevokePairingToken.Invoke(ctx, c, id)
 }
 
+func (c *Client) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error) {
+	return rpc.ListPeerLinks.Invoke(ctx, c, probe)
+}
+
+func (c *Client) AddPeerLink(ctx context.Context, in domain.PeerLinkAddInput) (domain.PeerLink, error) {
+	return rpc.AddPeerLink.Invoke(ctx, c, in)
+}
+
+func (c *Client) ProbePeerLink(ctx context.Context, identifier string) (domain.PeerLink, error) {
+	return rpc.ProbePeerLink.Invoke(ctx, c, identifier)
+}
+
+func (c *Client) RemovePeerLink(ctx context.Context, identifier string) (domain.PeerLinkRemoveResult, error) {
+	return rpc.RemovePeerLink.Invoke(ctx, c, identifier)
+}
+
 func (c *Client) ExportThreadHandoff(ctx context.Context, id domain.ThreadID) (app.ThreadHandoffBundle, error) {
 	return rpc.ExportThreadHandoff.Invoke(ctx, c, id)
 }

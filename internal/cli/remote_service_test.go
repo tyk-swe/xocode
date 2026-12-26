@@ -3,10 +3,13 @@ package cli_test
 import (
 	"context"
 	"encoding/json"
+	"net"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
@@ -104,14 +107,24 @@ func TestCLIPairAndEnvironmentLink(t *testing.T) {
 
 	ep := srv.Endpoint()
 	remoteURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve dead port: %v", err)
+	}
+	deadURL := "https://" + deadLn.Addr().String()
+	_ = deadLn.Close()
 
 	linkOut, stderr, err := runCLI(t, localHome, nil, "environment", "link", "workstation",
-		"--url", remoteURL, "--token", paired.Token, "--fingerprint", paired.TLSFingerprint, "--scope", "operate")
+		"--url", deadURL, "--url", remoteURL, "--token", paired.Token, "--fingerprint", paired.TLSFingerprint, "--scope", "operate")
 	if err != nil {
 		t.Fatalf("environment link: %v (stderr=%s)", err, stderr)
 	}
-	if !strings.Contains(linkOut, "Linked environment workstation") {
+	if !strings.Contains(linkOut, "Linked environment workstation") || !strings.Contains(linkOut, remoteURL) {
 		t.Fatalf("unexpected link output:\n%s", linkOut)
+	}
+
+	if cfgRaw, err := os.ReadFile(config.ConfigPath(localHome)); err == nil && strings.Contains(string(cfgRaw), paired.Token) {
+		t.Fatalf("config.toml must not store raw peer tokens")
 	}
 
 	// Execute a CLI command against the linked remote environment via --env.
@@ -135,12 +148,36 @@ func TestCLIPairAndEnvironmentLink(t *testing.T) {
 	if err != nil {
 		t.Fatalf("environment list: %v (stderr=%s)", err, stderr)
 	}
-	if !strings.Contains(listOut, "workstation") {
-		t.Fatalf("expected workstation in list:\n%s", listOut)
+	if !strings.Contains(listOut, "workstation") || !strings.Contains(listOut, "connected") {
+		t.Fatalf("expected connected workstation in list:\n%s", listOut)
+	}
+	if strings.Contains(listOut, paired.Token) {
+		t.Fatalf("environment list leaked raw pairing token:\n%s", listOut)
 	}
 
-	if _, stderr, err := runCLI(t, localHome, nil, "environment", "unlink", "workstation"); err != nil {
+	probeOut, stderr, err := runCLI(t, localHome, nil, "environment", "probe", "workstation")
+	if err != nil {
+		t.Fatalf("environment probe: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(probeOut, "status=connected") {
+		t.Fatalf("unexpected probe output:\n%s", probeOut)
+	}
+
+	unlinkOut, stderr, err := runCLI(t, localHome, nil, "environment", "unlink", "workstation")
+	if err != nil {
 		t.Fatalf("environment unlink: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(unlinkOut, "remoteRevoked=true") {
+		t.Fatalf("expected remoteRevoked=true in unlink output:\n%s", unlinkOut)
+	}
+
+	if _, err := client.DialRemote(context.Background(), config.PeerEnvironment{
+		Name:           "revoked",
+		URL:            remoteURL,
+		Token:          paired.Token,
+		TLSFingerprint: paired.TLSFingerprint,
+	}); err == nil {
+		t.Fatalf("expected remote pairing token to be revoked after unlink")
 	}
 }
 func TestCLIProviderAddACPRemotePeerAndAgentEnv(t *testing.T) {

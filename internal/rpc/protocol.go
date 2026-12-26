@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	Version            = 6
+	Version            = domain.RPCProtocolVersion
 	StateVersionHeader = "X-Xocode-State-Version"
 )
 

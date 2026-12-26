@@ -271,6 +271,19 @@ func (s *rootState) manageServer(cmd *cobra.Command, action string) error {
 	return s.writeResult(cmd, map[string]any{"running": true, "pid": c.PID(), "protocol": rpc.Version}, "Server running (pid %d)\n", c.PID())
 }
 
+func (s *rootState) withLocalClient(cmd *cobra.Command, run func(context.Context, *client.Client) error) error {
+	home, err := s.localHomeDir()
+	if err != nil {
+		return err
+	}
+	c, disconnect, err := s.cfg.connect(cmd.Context(), home)
+	if err != nil {
+		return err
+	}
+	defer disconnect()
+	return run(cmd.Context(), c)
+}
+
 func (s *rootState) withClient(cmd *cobra.Command, run func(context.Context, *client.Client) error) error {
 	home, err := s.home()
 	if err != nil {
@@ -278,6 +291,24 @@ func (s *rootState) withClient(cmd *cobra.Command, run func(context.Context, *cl
 	}
 	ctx := cmd.Context()
 	if envName := strings.TrimSpace(s.envName); envName != "" {
+		localClient, disconnect, localErr := s.cfg.connect(ctx, home)
+		if localErr == nil {
+			defer disconnect()
+			proxied, proxyErr := localClient.DialPeerProxy(ctx, envName)
+			if proxyErr == nil {
+				defer proxied.Close()
+				return run(ctx, proxied)
+			}
+			if peer, legacyErr := resolvePeerEnvironment(home, envName); legacyErr == nil {
+				c, err := client.DialRemote(ctx, peer)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				return run(ctx, c)
+			}
+			return proxyErr
+		}
 		peer, err := resolvePeerEnvironment(home, envName)
 		if err != nil {
 			return err

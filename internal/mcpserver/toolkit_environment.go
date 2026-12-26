@@ -22,6 +22,13 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 		"Read saved environment or projectId overrides. granted lists the user servers offered when this session started. A provider can decline a transport. New settings apply on the next grant.")
 	addHostTool(b, "xo_mcp_server_update", b.handleMCPServerUpdate, true, writeAnnotations(true),
 		"Use a command with args and env, or an HTTP URL with headers. Pass server=null to remove. A project can override only enabled. Use {stored:true} to keep a private field on the same endpoint.")
+	peerEnabled := b.backend.PeerLinks != nil && !b.scope.PeerForwarded
+	addTool(b, "xo_peer_links_list", b.handlePeerLinksList, peerEnabled, readOnlyAnnotations(),
+		"List linked peer xocode environments, their reachability status, candidate URLs, and granted scope without exposing tokens. Pass probe=true to refresh reachability.")
+	addHostTool(b, "xo_peer_link_add", b.handlePeerLinkAdd, peerEnabled, writeAnnotations(false),
+		"Link a remote xocode server on this server, probing candidate URLs and storing credentials in the secret store.")
+	addHostTool(b, "xo_peer_link_remove", b.handlePeerLinkRemove, peerEnabled, writeAnnotations(true),
+		"Unlink a peer xocode server, revoking its remote pairing token and deleting local credentials.")
 }
 
 func (b *toolkitBuilder) handleEnvironmentRead(_ context.Context, _ emptyInput) (any, error) {
@@ -305,4 +312,100 @@ func (s mcpServerWriteSpec) transport(previous *domain.MCPServerTransport) (*dom
 		return nil, err
 	}
 	return &domain.MCPServerTransport{Type: "http", URL: address, Headers: headers, OAuth: oauth}, nil
+}
+
+type peerLinksListInput struct {
+	Probe bool `json:"probe,omitempty" jsonschema:"When true, probe each linked peer to refresh reachability status before returning."`
+}
+
+type peerLinksListOutput struct {
+	LocalEnvironmentID domain.EnvironmentID `json:"localEnvironmentId,omitempty"`
+	Peers              []domain.PeerLink    `json:"peers"`
+}
+
+func (b *toolkitBuilder) handlePeerLinksList(ctx context.Context, input peerLinksListInput) (peerLinksListOutput, error) {
+	if b.scope.PeerForwarded {
+		return peerLinksListOutput{}, fail(ErrCodeCapabilityDenied, "xo_peer_links_list is not available on forwarded peer requests")
+	}
+	if b.backend.PeerLinks == nil {
+		return peerLinksListOutput{}, fail(ErrCodeOrchestrationError, "peer links are unavailable")
+	}
+	peers, err := b.backend.PeerLinks.ListPeerLinks(ctx, input.Probe)
+	if err != nil {
+		return peerLinksListOutput{}, mapOrchestratorError(err)
+	}
+	if peers == nil {
+		peers = []domain.PeerLink{}
+	}
+	return peerLinksListOutput{
+		LocalEnvironmentID: b.localEnvironmentID(),
+		Peers:              peers,
+	}, nil
+}
+
+type peerLinkAddInput struct {
+	Name               string   `json:"name" jsonschema:"Unique alias for the linked peer environment."`
+	URL                string   `json:"url,omitempty" jsonschema:"Single peer server URL (e.g. https://host:7420)."`
+	CandidateURLs      []string `json:"candidateUrls,omitempty" jsonschema:"Ordered list of candidate peer server URLs to probe."`
+	Token              string   `json:"token" jsonschema:"Scoped pairing token issued by the remote xocode server."`
+	Scope              string   `json:"scope,omitempty" jsonschema:"Optional expected scope (read-only, operate, full-access)."`
+	TLSFingerprint     string   `json:"tlsFingerprint,omitempty" jsonschema:"Expected SHA-256 TLS certificate fingerprint."`
+	InsecureSkipVerify bool     `json:"insecureSkipVerify,omitempty" jsonschema:"Skip TLS certificate verification when connecting to this peer."`
+	SkipVerify         bool     `json:"skipVerify,omitempty" jsonschema:"Save peer link metadata without probing the remote server first."`
+}
+
+func (b *toolkitBuilder) handlePeerLinkAdd(ctx context.Context, input peerLinkAddInput) (domain.PeerLink, error) {
+	if b.scope.PeerForwarded {
+		return domain.PeerLink{}, fail(ErrCodeCapabilityDenied, "xo_peer_link_add is not available on forwarded peer requests")
+	}
+	if b.backend.PeerLinks == nil {
+		return domain.PeerLink{}, fail(ErrCodeOrchestrationError, "peer links are unavailable")
+	}
+	candidates := make([]string, 0, len(input.CandidateURLs)+1)
+	if trimmed := strings.TrimSpace(input.URL); trimmed != "" {
+		candidates = append(candidates, trimmed)
+	}
+	candidates = append(candidates, input.CandidateURLs...)
+	link, err := b.backend.PeerLinks.AddPeerLink(ctx, domain.PeerLinkAddInput{
+		Name:               input.Name,
+		CandidateURLs:      candidates,
+		Token:              input.Token,
+		Scope:              input.Scope,
+		TLSFingerprint:     input.TLSFingerprint,
+		InsecureSkipVerify: input.InsecureSkipVerify,
+		SkipVerify:         input.SkipVerify,
+	})
+	if err != nil {
+		return domain.PeerLink{}, fail(ErrCodeInvalidRequest, err.Error())
+	}
+	return link, nil
+}
+
+type peerLinkRemoveInput struct {
+	EnvironmentID string `json:"environmentId,omitempty" jsonschema:"Target linked peer environment ID."`
+	Name          string `json:"name,omitempty" jsonschema:"Target linked peer alias name."`
+}
+
+func (b *toolkitBuilder) handlePeerLinkRemove(ctx context.Context, input peerLinkRemoveInput) (domain.PeerLinkRemoveResult, error) {
+	if b.scope.PeerForwarded {
+		return domain.PeerLinkRemoveResult{}, fail(ErrCodeCapabilityDenied, "xo_peer_link_remove is not available on forwarded peer requests")
+	}
+	if b.backend.PeerLinks == nil {
+		return domain.PeerLinkRemoveResult{}, fail(ErrCodeOrchestrationError, "peer links are unavailable")
+	}
+	identifier := strings.TrimSpace(input.EnvironmentID)
+	if identifier == "" {
+		identifier = strings.TrimSpace(input.Name)
+	}
+	if identifier == "" {
+		return domain.PeerLinkRemoveResult{}, fail(ErrCodeInvalidRequest, "environmentId or name is required")
+	}
+	res, err := b.backend.PeerLinks.RemovePeerLink(ctx, identifier)
+	if err != nil {
+		return domain.PeerLinkRemoveResult{}, mapOrchestratorError(err)
+	}
+	if !res.Removed {
+		return domain.PeerLinkRemoveResult{}, failf(ErrCodeInvalidRequest, "linked peer environment %q not found", identifier)
+	}
+	return res, nil
 }

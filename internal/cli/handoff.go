@@ -30,33 +30,46 @@ func newThreadHandoffCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("thread ID and peer environment name are required")
 			}
 
-			home, err := st.home()
-			if err != nil {
-				return err
-			}
-			cfg, err := config.LoadFromDir(home)
-			if err != nil {
-				return err
-			}
-			peer, ok := cfg.Peers[peerName]
-			if !ok {
-				return fmt.Errorf("linked environment %q not found (link one with `xocode environment link %s --url ... --token ...`)", peerName, peerName)
-			}
-
-			var bundle app.ThreadHandoffBundle
+			var (
+				bundle app.ThreadHandoffBundle
+				remote *client.Client
+				closeR func()
+			)
 			if err := st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				var exportErr error
 				bundle, exportErr = a.ExportThreadHandoff(ctx, threadID)
-				return exportErr
+				if exportErr != nil {
+					return exportErr
+				}
+				if proxied, proxyErr := a.DialPeerProxy(ctx, peerName); proxyErr == nil {
+					remote = proxied
+					closeR = proxied.Close
+				}
+				return nil
 			}); err != nil {
 				return err
 			}
-
-			remote, err := client.DialRemote(cmd.Context(), peer)
-			if err != nil {
-				return fmt.Errorf("connect to peer %q: %w", peerName, err)
+			if remote == nil {
+				home, err := st.home()
+				if err != nil {
+					return err
+				}
+				cfg, err := config.LoadFromDir(home)
+				if err != nil {
+					return err
+				}
+				peer, ok := cfg.Peers[peerName]
+				if !ok {
+					return fmt.Errorf("linked environment %q not found (link one with `xocode environment link %s --url ... --token ...`)", peerName, peerName)
+				}
+				dialed, err := client.DialRemote(cmd.Context(), peer)
+				if err != nil {
+					return fmt.Errorf("connect to peer %q: %w", peerName, err)
+				}
+				remote = dialed
+				closeR = dialed.Close
 			}
-			defer remote.Close()
+			defer closeR()
 
 			imported, err := remote.ImportThreadHandoff(cmd.Context(), app.ImportThreadHandoffInput{
 				Bundle:      bundle,

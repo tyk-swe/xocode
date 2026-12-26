@@ -24,7 +24,7 @@ var toolContracts = sync.OnceValues(func() (map[string]toolContract, error) {
 	b.buildAll()
 	contracts := make(map[string]toolContract, len(b.tools))
 	for _, t := range b.tools {
-		contract, err := t.contract()
+		contract, err := t.contract(toolSupportsPeerForwarding(t.Name, t.threadOnly))
 		if err != nil {
 			return nil, fmt.Errorf("MCP tool %s: %w", t.Name, err)
 		}
@@ -33,12 +33,23 @@ var toolContracts = sync.OnceValues(func() (map[string]toolContract, error) {
 	return contracts, nil
 })
 
-func contractFor[In, Out any]() (toolContract, error) {
+func contractFor[In, Out any](forwardable bool) (toolContract, error) {
 	input, err := jsonschema.For[In](nil)
 	if err != nil {
 		return toolContract{}, err
 	}
 	describeInput[In](input.Properties)
+	if forwardable {
+		if input.Properties == nil {
+			input.Properties = make(map[string]*jsonschema.Schema)
+		}
+		if _, exists := input.Properties["environmentId"]; !exists {
+			input.Properties["environmentId"] = &jsonschema.Schema{
+				Type:        "string",
+				Description: "Optional linked peer environment ID to forward this tool call to. Omit or pass the local environment ID to run locally.",
+			}
+		}
+	}
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return toolContract{}, err

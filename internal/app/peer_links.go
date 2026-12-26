@@ -1,0 +1,623 @@
+package app
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+)
+
+const (
+	peerProbeTimeout  = 5 * time.Second
+	peerRevokeTimeout = 5 * time.Second
+)
+
+type peerRPCResponse[T any] struct {
+	Code  string `json:"Code,omitempty"`
+	Value T      `json:"Value"`
+	Error string `json:"Error,omitempty"`
+}
+
+func normalizeCandidateURLs(raw []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		parsed, err := url.Parse(trimmed)
+		if err != nil || parsed.Hostname() == "" || parsed.User != nil {
+			return nil, fmt.Errorf("invalid peer URL %q: expected absolute http or https URL without embedded credentials", item)
+		}
+		scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return nil, fmt.Errorf("invalid peer URL %q: expected http or https scheme", item)
+		}
+		normalized := strings.TrimRight(parsed.String(), "/")
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("at least one peer URL is required")
+	}
+	return out, nil
+}
+
+func newPeerHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
+	transport := &http.Transport{IdleConnTimeout: 30 * time.Second}
+	fp := strings.ToLower(strings.TrimSpace(tlsFingerprint))
+	if fp != "" {
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+			VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+				if len(rawCerts) == 0 {
+					return fmt.Errorf("remote server presented no TLS certificate")
+				}
+				sum := sha256.Sum256(rawCerts[0])
+				got := hex.EncodeToString(sum[:])
+				if got != fp {
+					return fmt.Errorf("remote TLS fingerprint mismatch: got %s, want %s", got, fp)
+				}
+				return nil
+			},
+		}
+	} else if insecureSkipVerify {
+		transport.TLSClientConfig = &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: true,
+		}
+	}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+func peerEndpointURL(baseURL, method string) string {
+	return fmt.Sprintf("%s/v%d/%s", strings.TrimRight(baseURL, "/"), domain.RPCProtocolVersion, strings.TrimPrefix(method, "/"))
+}
+
+func callPeerRPC[I, O any](ctx context.Context, hc *http.Client, baseURL, token, method string, in I) (O, int, error) {
+	var zero O
+	payload, err := json.Marshal(in)
+	if err != nil {
+		return zero, 0, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, peerEndpointURL(baseURL, method), bytes.NewReader(payload))
+	if err != nil {
+		return zero, 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return zero, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return zero, resp.StatusCode, fmt.Errorf("peer %s returned %d: %s", method, resp.StatusCode, msg)
+	}
+	var decoded peerRPCResponse[O]
+	decoder := json.NewDecoder(resp.Body)
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return zero, resp.StatusCode, fmt.Errorf("decode peer %s response: %w", method, err)
+	}
+	if decoded.Error != "" {
+		return zero, resp.StatusCode, errors.New(decoded.Error)
+	}
+	return decoded.Value, resp.StatusCode, nil
+}
+
+type peerProbeAttempt struct {
+	index int
+	url   string
+	info  PeerInfo
+	err   error
+}
+
+func probeCandidateURLs(
+	ctx context.Context,
+	candidates []string,
+	token string,
+	tlsFingerprint string,
+	insecureSkipVerify bool,
+) (string, PeerInfo, error) {
+	if len(candidates) == 0 {
+		return "", PeerInfo{}, fmt.Errorf("no candidate peer URLs configured")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, peerProbeTimeout)
+	defer cancel()
+
+	hc := newPeerHTTPClient(tlsFingerprint, insecureSkipVerify)
+	defer hc.CloseIdleConnections()
+
+	results := make(chan peerProbeAttempt, len(candidates))
+	var wg sync.WaitGroup
+	for i, candidate := range candidates {
+		wg.Add(1)
+		go func(idx int, target string) {
+			defer wg.Done()
+			info, _, err := callPeerRPC[struct{}, PeerInfo](probeCtx, hc, target, token, "PeerInfo", struct{}{})
+			results <- peerProbeAttempt{index: idx, url: target, info: info, err: err}
+		}(i, candidate)
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	errs := make([]string, len(candidates))
+	for attempt := range results {
+		if attempt.err == nil {
+			cancel()
+			return attempt.url, attempt.info, nil
+		}
+		errs[attempt.index] = fmt.Sprintf("%s: %v", attempt.url, attempt.err)
+	}
+	filtered := make([]string, 0, len(errs))
+	for _, msg := range errs {
+		if msg != "" {
+			filtered = append(filtered, msg)
+		}
+	}
+	return "", PeerInfo{}, fmt.Errorf("all peer candidate URLs failed (%s)", strings.Join(filtered, "; "))
+}
+
+func orderedProbeURLs(link domain.PeerLink) []string {
+	out := make([]string, 0, len(link.CandidateURLs)+1)
+	if active := strings.TrimSpace(link.ActiveURL); active != "" {
+		out = append(out, active)
+	}
+	for _, u := range link.CandidateURLs {
+		trimmed := strings.TrimSpace(u)
+		if trimmed == "" || slices.Contains(out, trimmed) {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func (a *App) AddPeerLink(ctx context.Context, in domain.PeerLinkAddInput) (domain.PeerLink, error) {
+	name := strings.TrimSpace(in.Name)
+	if name == "" {
+		return domain.PeerLink{}, fmt.Errorf("peer name is required")
+	}
+	rawToken := strings.TrimSpace(in.Token)
+	if rawToken == "" {
+		return domain.PeerLink{}, fmt.Errorf("peer pairing token is required")
+	}
+	candidates, err := normalizeCandidateURLs(in.CandidateURLs)
+	if err != nil {
+		return domain.PeerLink{}, err
+	}
+	requestedScope := strings.TrimSpace(in.Scope)
+	if requestedScope != "" && !config.ValidPairingScope(requestedScope) {
+		return domain.PeerLink{}, fmt.Errorf("invalid peer scope %q (expected read-only, operate, or full-access)", requestedScope)
+	}
+	if a.secrets == nil {
+		return domain.PeerLink{}, fmt.Errorf("secret store is unavailable")
+	}
+
+	now := time.Now().UTC()
+	localEnvID := a.Config().EnvironmentID
+	link := domain.PeerLink{
+		Name:               name,
+		Label:              name,
+		CandidateURLs:      candidates,
+		GrantedScope:       cmp.Or(requestedScope, config.PairingScopeOperate),
+		TLSFingerprint:     strings.TrimSpace(in.TLSFingerprint),
+		InsecureSkipVerify: in.InsecureSkipVerify,
+		Status:             domain.PeerLinkStatusUnverified,
+		LinkedAt:           now,
+		UpdatedAt:          now,
+	}
+
+	if !in.SkipVerify {
+		activeURL, info, probeErr := probeCandidateURLs(ctx, candidates, rawToken, link.TLSFingerprint, link.InsecureSkipVerify)
+		if probeErr != nil {
+			return domain.PeerLink{}, fmt.Errorf("verify peer %q: %w", name, probeErr)
+		}
+		if info.EnvironmentID != "" && info.EnvironmentID == localEnvID {
+			return domain.PeerLink{}, fmt.Errorf("cannot link environment %q to itself", info.EnvironmentID)
+		}
+		link.EnvironmentID = info.EnvironmentID
+		link.Label = cmp.Or(strings.TrimSpace(info.EnvironmentLabel), name)
+		link.ActiveURL = activeURL
+		if config.ValidPairingScope(strings.TrimSpace(info.GrantedScope)) {
+			link.GrantedScope = strings.TrimSpace(info.GrantedScope)
+		}
+		link.RemoteTokenID = strings.TrimSpace(info.TokenID)
+		link.Status = domain.PeerLinkStatusConnected
+		link.LastProbedAt = &now
+	}
+
+	if link.EnvironmentID != "" {
+		if existingByEnv, found, err := a.store.PeerLinks().GetByEnvironmentID(ctx, link.EnvironmentID); err != nil {
+			return domain.PeerLink{}, err
+		} else if found && existingByEnv.Name != name {
+			return domain.PeerLink{}, fmt.Errorf("peer environment %q is already linked as %q", link.EnvironmentID, existingByEnv.Name)
+		}
+	}
+
+	existingByName, hadExisting, err := a.store.PeerLinks().GetByName(ctx, name)
+	if err != nil {
+		return domain.PeerLink{}, err
+	}
+
+	secretRef, err := a.secrets.Put(ctx, rawToken)
+	if err != nil {
+		return domain.PeerLink{}, fmt.Errorf("store peer token: %w", err)
+	}
+	link.TokenSecretRef = secretRef
+
+	if err := a.store.PeerLinks().Upsert(ctx, link); err != nil {
+		_ = a.secrets.Delete(secretRef)
+		return domain.PeerLink{}, err
+	}
+	if hadExisting && existingByName.TokenSecretRef != "" && existingByName.TokenSecretRef != secretRef {
+		_ = a.secrets.Delete(existingByName.TokenSecretRef)
+	}
+	return link, nil
+}
+
+func (a *App) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error) {
+	links, err := a.store.PeerLinks().List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !probe || len(links) == 0 {
+		return links, nil
+	}
+	out := make([]domain.PeerLink, len(links))
+	var wg sync.WaitGroup
+	for i, link := range links {
+		wg.Add(1)
+		go func(idx int, item domain.PeerLink) {
+			defer wg.Done()
+			probed, probeErr := a.probeStoredPeerLink(ctx, item)
+			if probeErr != nil {
+				out[idx] = item
+				return
+			}
+			out[idx] = probed
+		}(i, link)
+	}
+	wg.Wait()
+	return out, nil
+}
+
+func (a *App) ResolvePeerLink(ctx context.Context, identifier string) (domain.PeerLink, bool, error) {
+	return a.store.PeerLinks().Resolve(ctx, identifier)
+}
+
+func (a *App) ProbePeerLink(ctx context.Context, identifier string) (domain.PeerLink, error) {
+	link, found, err := a.store.PeerLinks().Resolve(ctx, identifier)
+	if err != nil {
+		return domain.PeerLink{}, err
+	}
+	if !found {
+		return domain.PeerLink{}, fmt.Errorf("linked peer environment %q not found", identifier)
+	}
+	return a.probeStoredPeerLink(ctx, link)
+}
+
+func (a *App) probeStoredPeerLink(ctx context.Context, link domain.PeerLink) (domain.PeerLink, error) {
+	token, err := a.loadPeerToken(ctx, link)
+	if err != nil {
+		now := time.Now().UTC()
+		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+		link.Status = domain.PeerLinkStatusUnreachable
+		link.LastProbedAt = &now
+		link.LastError = err.Error()
+		link.UpdatedAt = now
+		return link, nil
+	}
+	now := time.Now().UTC()
+	activeURL, info, probeErr := probeCandidateURLs(ctx, orderedProbeURLs(link), token, link.TLSFingerprint, link.InsecureSkipVerify)
+	if probeErr != nil {
+		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
+		link.Status = domain.PeerLinkStatusUnreachable
+		link.LastProbedAt = &now
+		link.LastError = probeErr.Error()
+		link.UpdatedAt = now
+		return link, nil
+	}
+	grantedScope := link.GrantedScope
+	if config.ValidPairingScope(strings.TrimSpace(info.GrantedScope)) {
+		grantedScope = strings.TrimSpace(info.GrantedScope)
+	}
+	label := cmp.Or(strings.TrimSpace(info.EnvironmentLabel), link.Label, link.Name)
+	remoteTokenID := cmp.Or(strings.TrimSpace(info.TokenID), link.RemoteTokenID)
+	envID := cmp.Or(info.EnvironmentID, link.EnvironmentID)
+	if err := a.store.PeerLinks().UpdateProbeState(
+		ctx, link.Name, envID, label, activeURL, grantedScope, remoteTokenID,
+		domain.PeerLinkStatusConnected, now, "",
+	); err != nil {
+		return domain.PeerLink{}, err
+	}
+	link.EnvironmentID = envID
+	link.Label = label
+	link.ActiveURL = activeURL
+	link.GrantedScope = grantedScope
+	link.RemoteTokenID = remoteTokenID
+	link.Status = domain.PeerLinkStatusConnected
+	link.LastProbedAt = &now
+	link.LastError = ""
+	link.UpdatedAt = now
+	return link, nil
+}
+
+func (a *App) RemovePeerLink(ctx context.Context, identifier string) (domain.PeerLinkRemoveResult, error) {
+	link, found, err := a.store.PeerLinks().Resolve(ctx, identifier)
+	if err != nil {
+		return domain.PeerLinkRemoveResult{}, err
+	}
+	if !found {
+		return domain.PeerLinkRemoveResult{Removed: false}, nil
+	}
+
+	res := domain.PeerLinkRemoveResult{
+		Removed:       true,
+		EnvironmentID: link.EnvironmentID,
+		Name:          link.Name,
+	}
+
+	if token, tokenErr := a.loadPeerToken(ctx, link); tokenErr == nil && token != "" {
+		revokeCtx, cancel := context.WithTimeout(ctx, peerRevokeTimeout)
+		revoked, revokeErr := revokeRemotePeerToken(revokeCtx, link, token)
+		cancel()
+		res.RemoteRevoked = revoked
+		if revokeErr != nil {
+			res.RemoteRevokeError = revokeErr.Error()
+		}
+	} else if tokenErr != nil {
+		res.RemoteRevokeError = tokenErr.Error()
+	}
+
+	if a.secrets != nil && link.TokenSecretRef != "" {
+		if delErr := a.secrets.Delete(link.TokenSecretRef); delErr != nil {
+			return domain.PeerLinkRemoveResult{}, fmt.Errorf("delete peer secret: %w", delErr)
+		}
+	}
+	if _, _, err := a.store.PeerLinks().Delete(ctx, link.Name); err != nil {
+		return domain.PeerLinkRemoveResult{}, err
+	}
+	return res, nil
+}
+
+func revokeRemotePeerToken(ctx context.Context, link domain.PeerLink, token string) (bool, error) {
+	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
+	defer hc.CloseIdleConnections()
+
+	var errs []string
+	for _, target := range orderedProbeURLs(link) {
+		revoked, status, err := callPeerRPC[struct{}, bool](ctx, hc, target, token, "RevokeCurrentPairingToken", struct{}{})
+		if err == nil {
+			return revoked, nil
+		}
+		if status == http.StatusUnauthorized {
+			return false, fmt.Errorf("remote token already invalid or revoked")
+		}
+		errs = append(errs, fmt.Sprintf("%s: %v", target, err))
+	}
+	return false, fmt.Errorf("revoke remote token failed (%s)", strings.Join(errs, "; "))
+}
+
+func (a *App) loadPeerToken(ctx context.Context, link domain.PeerLink) (string, error) {
+	if a.secrets == nil {
+		return "", fmt.Errorf("secret store is unavailable")
+	}
+	token, ok, err := a.secrets.Get(ctx, link.TokenSecretRef)
+	if err != nil {
+		return "", fmt.Errorf("read peer token secret: %w", err)
+	}
+	if !ok || strings.TrimSpace(token) == "" {
+		return "", fmt.Errorf("peer token secret for %q is missing", link.Name)
+	}
+	return strings.TrimSpace(token), nil
+}
+
+func (a *App) resolveReachablePeerURL(ctx context.Context, link domain.PeerLink, token string) (string, error) {
+	urls := orderedProbeURLs(link)
+	if len(urls) == 0 {
+		return "", fmt.Errorf("peer %q has no candidate URLs", link.Name)
+	}
+	if len(urls) == 1 && link.ActiveURL != "" {
+		return link.ActiveURL, nil
+	}
+	if link.ActiveURL != "" && link.Status == domain.PeerLinkStatusConnected {
+		return link.ActiveURL, nil
+	}
+	activeURL, info, err := probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
+	now := time.Now().UTC()
+	if err != nil {
+		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+		return "", err
+	}
+	_ = a.store.PeerLinks().UpdateProbeState(
+		ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, activeURL, info.GrantedScope, info.TokenID,
+		domain.PeerLinkStatusConnected, now, "",
+	)
+	return activeURL, nil
+}
+
+func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
+	targetID := strings.TrimSpace(string(req.EnvironmentID))
+	if targetID == "" {
+		return domain.PeerMCPCallResult{}, fmt.Errorf("target environmentId is required")
+	}
+	link, found, err := a.store.PeerLinks().Resolve(ctx, targetID)
+	if err != nil {
+		return domain.PeerMCPCallResult{}, err
+	}
+	if !found {
+		return domain.PeerMCPCallResult{}, fmt.Errorf("linked peer environment %q not found", targetID)
+	}
+	token, err := a.loadPeerToken(ctx, link)
+	if err != nil {
+		return domain.PeerMCPCallResult{}, err
+	}
+	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
+	defer hc.CloseIdleConnections()
+
+	primaryURL, err := a.resolveReachablePeerURL(ctx, link, token)
+	if err != nil {
+		return domain.PeerMCPCallResult{}, fmt.Errorf("connect to peer %q: %w", link.Name, err)
+	}
+	callInput := req
+	callInput.EnvironmentID = ""
+
+	res, status, callErr := callPeerRPC[domain.PeerMCPCallInput, domain.PeerMCPCallResult](ctx, hc, primaryURL, token, "PeerMCPCall", callInput)
+	if callErr == nil {
+		return res, nil
+	}
+	if status != 0 {
+		return domain.PeerMCPCallResult{}, callErr
+	}
+
+	remaining := slices.DeleteFunc(orderedProbeURLs(link), func(u string) bool { return u == primaryURL })
+	if len(remaining) == 0 {
+		now := time.Now().UTC()
+		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, callErr.Error())
+		return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, callErr)
+	}
+	fallbackURL, info, probeErr := probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
+	now := time.Now().UTC()
+	if probeErr != nil {
+		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
+		return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, probeErr)
+	}
+	_ = a.store.PeerLinks().UpdateProbeState(
+		ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, fallbackURL, info.GrantedScope, info.TokenID,
+		domain.PeerLinkStatusConnected, now, "",
+	)
+	res, _, retryErr := callPeerRPC[domain.PeerMCPCallInput, domain.PeerMCPCallResult](ctx, hc, fallbackURL, token, "PeerMCPCall", callInput)
+	if retryErr != nil {
+		return domain.PeerMCPCallResult{}, retryErr
+	}
+	return res, nil
+}
+
+func (a *App) HandlePeerMCPCall(ctx context.Context, grantedScope string, in domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
+	if a.tools == nil {
+		return domain.PeerMCPCallResult{}, fmt.Errorf("MCP tool server is unavailable")
+	}
+	return a.tools.CallPeerForwarded(ctx, grantedScope, in)
+}
+
+func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath string, r *http.Request, w http.ResponseWriter) {
+	link, found, err := a.store.PeerLinks().Resolve(ctx, identifier)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !found {
+		http.Error(w, fmt.Sprintf("linked peer environment %q not found", identifier), http.StatusNotFound)
+		return
+	}
+	token, err := a.loadPeerToken(ctx, link)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
+	defer hc.CloseIdleConnections()
+
+	targetURL, err := a.resolveReachablePeerURL(ctx, link, token)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+
+	doProxy := func(baseURL string) (*http.Response, error) {
+		endpoint := peerEndpointURL(baseURL, subPath)
+		if r.URL.RawQuery != "" {
+			endpoint += "?" + r.URL.RawQuery
+		}
+		upstreamReq, reqErr := http.NewRequestWithContext(ctx, r.Method, endpoint, bytes.NewReader(bodyBytes))
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		upstreamReq.Header.Set("Authorization", "Bearer "+token)
+		if ct := r.Header.Get("Content-Type"); ct != "" {
+			upstreamReq.Header.Set("Content-Type", ct)
+		}
+		return hc.Do(upstreamReq)
+	}
+
+	resp, err := doProxy(targetURL)
+	if err != nil {
+		remaining := slices.DeleteFunc(orderedProbeURLs(link), func(u string) bool { return u == targetURL })
+		if len(remaining) > 0 {
+			fallbackURL, info, probeErr := probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
+			if probeErr == nil {
+				now := time.Now().UTC()
+				_ = a.store.PeerLinks().UpdateProbeState(
+					ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, fallbackURL, info.GrantedScope, info.TokenID,
+					domain.PeerLinkStatusConnected, now, "",
+				)
+				resp, err = doProxy(fallbackURL)
+			}
+		}
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	for k, vals := range resp.Header {
+		for _, v := range vals {
+			w.Header().Add(k, v)
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	if flusher, ok := w.(http.Flusher); ok && strings.Contains(resp.Header.Get("Content-Type"), "ndjson") {
+		buf := make([]byte, 4096)
+		for {
+			n, readErr := resp.Body.Read(buf)
+			if n > 0 {
+				_, _ = w.Write(buf[:n])
+				flusher.Flush()
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		return
+	}
+	_, _ = io.Copy(w, resp.Body)
+}

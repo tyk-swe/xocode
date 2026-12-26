@@ -160,6 +160,13 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 	mux.HandleFunc("POST /status", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK); s.cancel() })
 	mux.HandleFunc("POST /events", events(s.App))
+	mux.HandleFunc("POST /peer/{peer}/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		if authTokenIDFromContext(r.Context()) != "" {
+			http.Error(w, "peer proxy is only available to local clients", http.StatusForbidden)
+			return
+		}
+		s.App.ProxyPeerHTTP(r.Context(), r.PathValue("peer"), r.PathValue("path"), r, w)
+	})
 	handler := http.StripPrefix(versionPrefix, mux)
 	var active sync.WaitGroup
 	h := &http.Server{
@@ -172,14 +179,15 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			if len(origins) == 0 {
 				origins = cfg.Server.AllowedOrigins
 			}
-			status, msg, scope := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, cfg.ManagedPolicy.AllowsPairing(), versionPrefix)
+			status, msg, scope, tokenID := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, cfg.ManagedPolicy.AllowsPairing(), versionPrefix)
 			if status != http.StatusOK {
 				http.Error(w, msg, status)
 				return
 			}
 			active.Add(1)
 			defer active.Done()
-			handler.ServeHTTP(w, r.WithContext(withAuthScope(r.Context(), scope)))
+			reqCtx := withAuthTokenID(withAuthScope(r.Context(), scope), tokenID)
+			handler.ServeHTTP(w, r.WithContext(reqCtx))
 		}),
 	}
 	if err := publish(path, endpoint); err != nil {
