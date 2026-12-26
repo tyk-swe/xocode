@@ -26,10 +26,10 @@ type statusSection struct {
 }
 
 func (m Model) openStatus() (Model, tea.Cmd) {
-	m = m.openTextWithDomains("Status", dialog.Large, domainStatus|domainUsage|domainThreadProj|domainThreads|domainProviders|domainMCP|domainTheme, statusBody)
+	m = m.openTextWithDomains("Status", dialog.Large, domainStatus|domainThreadProj|domainThreads|domainProviders|domainMCP|domainTheme, statusBody)
 	var cmds []tea.Cmd
 	if m.backend != nil {
-		cmds = append(cmds, m.loadUsageCmd(), m.loadMCPServersCmd())
+		cmds = append(cmds, m.loadMCPServersCmd())
 	}
 	if dir := m.activeWorkspaceDir(); dir != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(dir))
@@ -39,7 +39,7 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 
 func statusBody(m Model, width int) []string {
 	return renderStatusSections(m, width, []statusSection{
-		m.connectionStatusSection(), m.policyStatusSection(), m.threadStatus(), m.mcpStatusSection(), m.usageStatus(), m.quotaStatus(), m.gitStatusSection(), m.capabilityStatus(),
+		m.connectionStatusSection(), m.policyStatusSection(), m.threadStatus(), m.mcpStatusSection(), m.compactionStatus(), m.gitStatusSection(), m.capabilityStatus(),
 	})
 }
 
@@ -158,31 +158,12 @@ func interactionLabel(mode domain.InteractionMode) string {
 	return "Build"
 }
 
-func (m Model) usageStatus() statusSection {
-	summary := m.usageSummary()
-	var context, cost string
-	if summary.tokens > 0 {
-		context = humanize.Comma(int64(summary.tokens)) + " tokens"
-	}
-	if summary.percent != nil {
-		context += fmt.Sprintf(" (%d%%)", *summary.percent)
-	}
-	if summary.cost != nil {
-		cost = fmt.Sprintf("$%.4f", *summary.cost)
-	}
-	rows := []statusRow{{"Context", context}}
+func (m Model) compactionStatus() statusSection {
+	var rows []statusRow
 	if m.activeProj != nil {
 		var cacheExpiry string
-		if usage := contextUsage(m.activeProj); usage != nil {
-			rows = append(rows,
-				statusRow{"Input", tokenCount(usage.InputTokens)},
-				statusRow{"Cached input", tokenCount(usage.CachedInputTokens)},
-				statusRow{"Output", tokenCount(usage.OutputTokens)},
-				statusRow{"Reasoning", tokenCount(usage.ReasoningOutputTokens)},
-			)
-			if usage.PromptCacheExpiresAt != nil {
-				cacheExpiry = formatCacheExpiry(*usage.PromptCacheExpiresAt, time.Now())
-			}
+		if usage := contextUsage(m.activeProj); usage != nil && usage.PromptCacheExpiresAt != nil {
+			cacheExpiry = formatCacheExpiry(*usage.PromptCacheExpiresAt, time.Now())
 		}
 		rows = append(rows, statusRow{"Prompt cache expiry", cmp.Or(cacheExpiry, "not reported")})
 	}
@@ -197,6 +178,32 @@ func (m Model) usageStatus() statusSection {
 		statusRow{"Idle lead", fmt.Sprintf("%ds", int(comp.EffectiveIdleLead().Seconds()))},
 		statusRow{"Handoff token cap", humanize.Comma(int64(handoffTokenCap)) + " tokens"},
 	)
+	return statusSection{title: "Compaction", rows: rows}
+}
+
+func (m Model) usageStatus() statusSection {
+	summary := m.usageSummary()
+	var context, cost string
+	if summary.tokens > 0 {
+		context = humanize.Comma(int64(summary.tokens)) + " tokens"
+	}
+	if summary.percent != nil {
+		context += fmt.Sprintf(" (%d%%)", *summary.percent)
+	}
+	if summary.cost != nil {
+		cost = fmt.Sprintf("$%.4f", *summary.cost)
+	}
+	rows := []statusRow{{"Context", context}}
+	if m.activeProj != nil {
+		if usage := contextUsage(m.activeProj); usage != nil {
+			rows = append(rows,
+				statusRow{"Input", tokenCount(usage.InputTokens)},
+				statusRow{"Cached input", tokenCount(usage.CachedInputTokens)},
+				statusRow{"Output", tokenCount(usage.OutputTokens)},
+				statusRow{"Reasoning", tokenCount(usage.ReasoningOutputTokens)},
+			)
+		}
+	}
 	rows = append(rows, statusRow{"Cost", cost})
 	if m.usage.report24h != nil && m.usage.report24h.Totals.Turns > 0 {
 		rows = append(rows, statusRow{"Last 24h (all)", formatAggregateSummary(m.usage.report24h.Totals)})

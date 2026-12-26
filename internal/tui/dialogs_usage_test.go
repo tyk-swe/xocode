@@ -63,22 +63,25 @@ func TestStatusAndUsageSlashCommandDisplayQuotasAndRollups(t *testing.T) {
 	defer m.Close()
 	m.now = func() time.Time { return now }
 
-	// Open /status and drain async loadUsageCmd.
 	m = typeText(t, m, "/status")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	statusView := ansi.Strip(m.View().Content)
-	for _, want := range []string{"Provider quotas", "five_hour", "60%", "resets in 2h15m", "Last 24h (all)", "Last 7d (all)", "18,000 tokens"} {
+	for _, want := range []string{"Status", "Thread", "Provider capabilities"} {
 		if !strings.Contains(statusView, want) {
 			t.Fatalf("/status missing %q in view:\n%s", want, statusView)
 		}
 	}
+	for _, unwanted := range []string{"Provider quotas", "Last 24h (all)", "Last 7d (all)"} {
+		if strings.Contains(statusView, unwanted) {
+			t.Fatalf("/status should not duplicate %q rendered by /usage:\n%s", unwanted, statusView)
+		}
+	}
 
-	// Close /status, open /usage, and verify dedicated Usage & Limits dialog.
 	m = sendKey(t, m, press(tea.KeyEscape))
 	m = typeText(t, m, "/usage")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	usageView := ansi.Strip(m.View().Content)
-	for _, want := range []string{"Usage & Limits", "Provider quotas", "60%", "Last 24 hours", "Last 7 days", "Cache savings"} {
+	for _, want := range []string{"Usage & Limits", "Provider quotas", "five_hour", "60%", "resets in 2h15m", "Last 24 hours", "Last 7 days", "Cache savings", "18,000 tokens"} {
 		if !strings.Contains(usageView, want) {
 			t.Fatalf("/usage missing %q in view:\n%s", want, usageView)
 		}

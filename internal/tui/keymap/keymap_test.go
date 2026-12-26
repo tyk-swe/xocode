@@ -362,3 +362,63 @@ func TestValidateSelectActionsRejectsCollisionsAndAcceptsSharedVerbs(t *testing.
 		t.Fatalf("expected shared dialog verb keys to pass validation, got: %v", problems)
 	}
 }
+
+func TestShortcutAndDisplayBindingsShowDirectKeysBeforeLeader(t *testing.T) {
+	t.Parallel()
+
+	reg := DefaultRegistry()
+	for _, tc := range []struct {
+		id           ID
+		wantShortcut string
+		wantDisplay  []string
+	}{
+		{ThreadWaiting, "alt+w, ctrl+x w", []string{"alt+w", "ctrl+x w"}},
+		{ComposerEditor, "alt+e, ctrl+x v", []string{"alt+e", "ctrl+x v"}},
+		{TranscriptToggleBlock, "alt+o, ctrl+x o", []string{"alt+o", "ctrl+x o"}},
+		{ThreadsOpen, "ctrl+o, ctrl+x l", []string{"ctrl+o", "ctrl+x l"}},
+		{ThreadNew, "ctrl+x n", []string{"ctrl+x n"}},
+		{ThreadNext, "ctrl+tab, alt+.", []string{"ctrl+tab", "alt+."}},
+	} {
+		cmd, ok := reg.Command(tc.id)
+		if !ok {
+			t.Fatalf("Command(%s) not found", tc.id)
+		}
+		if got := cmd.Shortcut(); got != tc.wantShortcut {
+			t.Fatalf("Command(%s).Shortcut() = %q, want %q", tc.id, got, tc.wantShortcut)
+		}
+		if got := reg.DisplayBindings(cmd); !slices.Equal(got, tc.wantDisplay) {
+			t.Fatalf("DisplayBindings(%s) = %v, want %v", tc.id, got, tc.wantDisplay)
+		}
+	}
+}
+
+func TestSwitcherConsolidationAndLegacyCommandIDs(t *testing.T) {
+	t.Parallel()
+
+	reg := DefaultRegistry()
+	for _, slash := range []string{"threads", "sessions", "open", "search"} {
+		cmd, ok := reg.ForSlash(slash)
+		if !ok || cmd.ID != ThreadsOpen {
+			t.Fatalf("ForSlash(%q) = (%v, %v), want %s", slash, cmd.ID, ok, ThreadsOpen)
+		}
+	}
+
+	custom, warnings := NewRegistry(Options{
+		Rules: []Rule{
+			{Key: "ctrl+o", Command: OpenProject, Unbind: true},
+			{Key: "alt+p", Command: OpenProject},
+		},
+	})
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected warnings: %v", warnings)
+	}
+	if _, ok := custom.ForKey(Global, "ctrl+o", Context{}); ok {
+		t.Fatal("expected ctrl+o to be unbound via open.open alias")
+	}
+	if cmd, ok := custom.ForKey(Global, "alt+p", Context{}); !ok || cmd.ID != ThreadsOpen {
+		t.Fatalf("ForKey(alt+p) = (%v, %v), want %s", cmd.ID, ok, ThreadsOpen)
+	}
+	if got := custom.ShortcutFor(OpenProject); got != "alt+p" {
+		t.Fatalf("ShortcutFor(OpenProject) = %q, want alt+p", got)
+	}
+}
