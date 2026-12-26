@@ -61,9 +61,8 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | Keybinding | Action |
 | --- | --- |
 | `Ctrl+P` | Search every command |
-| `Ctrl+O` | Open a thread or project |
+| `Ctrl+O` or `Ctrl+X` `L` | Switch thread or project, or search conversations (busy runs collapse under `Working`, waiting threads stay in `Active`) |
 | `Ctrl+X` `N` | Start a new thread |
-| `Ctrl+X` `L` | Switch thread (busy runs collapse under `Working`, waiting threads stay in `Active`) |
 | `Ctrl+X` `R` | Redo the last rollback |
 | `Ctrl+X` `Shift+R` | Rename the thread |
 | `Ctrl+Tab` or `Alt+.` | Switch to the next thread |
@@ -78,6 +77,9 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+X` `D` | View the diff |
 | `Ctrl+X` `S` | View provider and workspace status |
 | `Ctrl+X` `E` | Expand or collapse tool output |
+| `Ctrl+X` `Z` | Cycle tool-call visibility (`show_all`, `hide_successful`, `hide_all`, `zen`) |
+| `Ctrl+X` `O` or `Alt+O` | Toggle the focused transcript block |
+| `Alt+I` | Inspect the focused transcript block in a full-output viewer |
 | `Ctrl+X` `T` | Suspend the TUI and open `$SHELL` in the active workspace |
 | `Ctrl+X` `V` or `Alt+E` | Edit the composer prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+X` `U` | Undo the last turn |
@@ -149,7 +151,6 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/clear` | Start a fresh provider session with your next prompt in this thread. `Esc` cancels before sending. Earlier messages and checkpoints stay visible |
 | `/compact` | Compact the conversation when the provider supports it |
 | `/scratch [title]` | Start a private scratch draft without a worktree |
-| `/search [query]` | Search thread metadata and conversation text |
 | `/snooze [time]`, `/unsnooze` | Set or clear a thread snooze |
 | `/quote` | Choose an assistant reply or plan and edit the quoted excerpt |
 | `/copy [all\|pick]` | Copy the latest assistant reply, pick a reply or plan, or copy the full Markdown transcript |
@@ -158,28 +159,43 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/prs`, `/issues` | Search or manage pull requests, checks and issues in the active workspace |
 | `/new [title]` | Start a new thread, optionally with a title |
 | `/worktree [branch] [base]` | Start a new thread in an isolated Git worktree |
-| `/threads`, `/sessions` | Switch thread |
-| `/open` | Open a thread or project |
+| `/threads [query]`, `/sessions`, `/open`, `/search [query]` | Switch thread or project, or search conversations |
 | `/project add [path]` | Add a project directory |
+| `/init [--force]` | Initialize `AGENTS.md` project rules |
 | `/rename [title]` | Rename the thread |
+| `/retitle` | Regenerate thread title |
 | `/history [query]` | Search saved prompt history |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
 | `/auto-settle` | Toggle whether the thread can settle automatically |
+| `/goal [criteria\|pause\|resume\|clear]` | Manage autonomous thread goal |
+| `/add-dir <path>` | Add an external directory to this thread |
+| `/dirs [remove <path>]` | List or remove attached thread directories |
 | `/delete` | Delete the thread |
 | `/fork [title]` | Fork the thread from its latest stable point |
+| `/side [prompt]`, `/side-chat`, `/sidechat` | Open an ephemeral side chat without modifying the main thread |
 | `/merge-back` | Hand this fork's work to its parent thread |
 | `/models [model-id]`, `/model` | Pick a model, or switch to the one you name |
 | `/provider [instance] [model]` | Switch provider with a native or portable context handoff |
+| `/connect` | Connect provider |
+| `/login [provider]`, `/auth` | Sign in to provider |
 | `/effort [level]` | Change reasoning effort |
 | `/speed [on\|off]`, `/fast` | Change speed |
-| `/permissions` | Change permissions |
-| `/mode [mode]` | Switch mode, or set `supervised`, `auto-edits`, `auto`, `full`, `plan`, `build`, or `default` |
+| `/permissions [mode]` | Change permissions (`runtime_mode`) |
+| `/approvals`, `/tool-approvals` | Manage persisted tool approvals |
+| `/mode [mode]` | Switch interaction mode (`build`, `plan`, or `default`), or set a permission mode |
 | `/plan` | Toggle Plan mode |
+| `/theme [auto\|dark\|light]` | Change theme |
 | `/diff [checkpoint-id\|ordinal]` | View the diff |
 | `/checkpoints`, `/checkpoint`, `/timeline` | Show checkpoints |
+| `/visibility [show_all\|hide_successful\|hide_all\|zen]`, `/zen` | Cycle or set tool-call visibility in the transcript |
 | `/undo [checkpoint-id\|ordinal]`, `/rollback` | Undo the last turn, or roll back to a checkpoint |
 | `/redo` | Redo the last rollback |
 | `/status` | View provider and workspace status |
+| `/instructions`, `/rules`, `/memory` | Inspect active instruction sources |
+| `/mcp` | Manage MCP servers |
+| `/usage`, `/usage-limits`, `/limits` | View usage and limits |
+| `/errors` | View recent errors |
+| `/recover` | Inspect and recover failed background work |
 | `/shell` | Suspend the TUI and open `$SHELL` in the active thread worktree or project directory |
 | `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |
 | `/edit [path]` | Open a fuzzy workspace file picker, or edit a specific file in `$VISUAL` or `$EDITOR` |
@@ -191,7 +207,11 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/attach <path>` | Attach a file or image to the prompt |
 | `/paste-image` | Paste an image from the clipboard into the prompt |
 | `/resume` | Resume a held queue |
+| `/queued` | Manage queued prompts |
 | `/retry` | Retry the worktree creation or setup scripts that failed the first run |
+| `/doctor` | Run doctor |
+| `/triage` | Collect a redacted diagnostic bundle and launch guided triage |
+| `/reconnect` | Reconnect to server |
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
 

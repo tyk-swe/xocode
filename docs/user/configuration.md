@@ -24,6 +24,8 @@ Built-in Claude Code and Codex providers automatically discover live model catal
 ```toml
 # db_path = "/custom/path/state.db"  (optional, defaults to state.db in the home)
 # custom_instructions = "Keep answers concise and always run tests before finishing."
+# new_worktrees_start_from_origin = false
+# disabled_skills = ["example-skill"]
 
 [defaults]
 provider = "claude"
@@ -43,6 +45,19 @@ after_days = 7
 settle_on_pull_request_terminal = true
 keep_threads_with_pull_requests = false
 
+[worktree_cleanup]
+enabled = false
+inactive_after_days = 7
+clean_settled = true
+clean_merged_pr = true
+protect_dirty = true
+
+[compaction]
+auto_compact_tokens = 100000
+idle_mode = "before_cache_expiry" # before_cache_expiry, on_return, or never
+idle_lead_seconds = 120
+handoff_token_cap = 4000
+
 [notifications]
 enabled = true
 method = "auto" # auto, osc9, osc777, bel, or off
@@ -51,6 +66,50 @@ tmux_passthrough = true
 on_complete = true
 on_failure = true
 on_prompt = true
+
+[server]
+host = "127.0.0.1"
+port = 0
+# tls_cert_file = "/path/to/cert.pem"
+# tls_key_file = "/path/to/key.pem"
+# allowed_origins = ["https://example.com"]
+
+[diagnostics]
+prune_interval_hours = 6
+outbox_retention_hours = 24
+tool_payload_retention_days = 7
+# otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
+keep_awake = true
+
+[text_generation]
+provider = "openai" # openai, anthropic, openrouter, ollama, or openai-compatible
+# base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+# api_key_ref = "secret:openai-key"
+model = "gpt-5-mini"
+
+[text_generation.models]
+default = "gpt-5-mini"
+# thread_title = "gpt-5-nano"
+# pr_guide = "gpt-5-mini"
+# commit = "gpt-5-nano"
+# branch = "gpt-5-nano"
+# pr_copy = "gpt-5-mini"
+
+[mcp]
+bind_address = "127.0.0.1"
+port = 0
+allow_local_webhooks = false
+
+[tui]
+leader_key = "ctrl+x"
+send_shortcut = "enter"
+tool_call_visibility = "show_all" # show_all, hide_successful, hide_all, or zen
+
+[github.accounts]
+# hosts = { "github.com" = "personal" }
+# owners = { "my-org" = "work" }
+# repos = { "my-org/repo" = "work" }
 
 [providers.claude]
 driver = "claude"
@@ -76,9 +135,34 @@ enabled = true
 
 [providers.my-acp-agent.env]
 MY_AGENT_LOG = "warn"
+
+# Client MCP servers can also be managed with `xocode mcp add|remove|enable|disable`.
+# [mcp_servers.docs]
+# enabled = true
+
+# Lifecycle hooks run shell commands on PreToolUse, PostToolUse, PermissionRequest, or Stop.
+# [[hooks]]
+# name = "lint-after-edit"
+# event = "PostToolUse"
+# matcher = "*edit*"
+# command = "gofmt -l ."
+# timeout_seconds = 30
+# blocking = false
+
+# Global permission rules can also be managed with `/permissions` in the TUI.
+# [[permission_rules]]
 ```
 
 A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in.
+
+See [Interactive TUI](./tui.md#customizing-keybindings) for `[tui]` keybindings, [Checkpoints and worktrees](./checkpoints.md) for `[worktree_cleanup]`, [Local server and diagnostics](./server.md) for `[server]` and `[diagnostics]`, [Pull requests, checks and issues](./source-control.md) for `[github]`, and [Permission modes](./permission-modes.md) for `[[permission_rules]]`.
+
+## Compaction, text generation, external MCP, and hooks
+
+- `[compaction]`: Controls automatic context compaction and handoff sizing. `auto_compact_tokens` sets the token threshold (100000 to 1000000, default `100000`). `idle_mode` chooses when idle compaction runs (`before_cache_expiry`, `on_return`, or `never`), `idle_lead_seconds` sets how many seconds before cache expiry to compact (default `120`), and `handoff_token_cap` bounds portable provider handoff summaries (1024 to 64000, default `4000`).
+- `[text_generation]`: Configures an auxiliary model provider (`openai`, `anthropic`, `openrouter`, `ollama`, or `openai-compatible`) for generating thread titles, PR review guides, commit messages, branch names, and PR copy. Set `api_key_env` or `api_key_ref` for authentication, `base_url` for custom endpoints, and override per-feature models under `[text_generation.models]` (`default`, `thread_title`, `pr_guide`, `commit`, `branch`, `pr_copy`).
+- `[mcp]`: Configures the optional external MCP HTTP listener (`bind_address`, `port`, and `allow_local_webhooks`). Manage bearer tokens and inspect the endpoint URL with `xocode mcp url` and `xocode mcp token`. Client MCP servers live under `[mcp_servers]` and can be managed with `xocode mcp add`.
+- `[[hooks]]`: Defines global lifecycle hooks (up to 50) that run shell commands on `PreToolUse`, `PostToolUse`, `PermissionRequest`, or `Stop`. Each entry takes `name`, `event`, `command`, optional glob `matcher`, `timeout_seconds` (default `30`, max `300`), and `blocking` (whether a non-zero exit blocks the action).
 
 ## Inspecting and updating settings
 
@@ -88,13 +172,19 @@ xocode config init [--force]
 xocode config set <key> <value>
 ```
 
-`xocode config show` uses the running server's settings. When the server is stopped, it previews the settings and providers for your current shell. After changing provider configuration or environment variables, let active work finish and run `xocode server restart` from the desired shell.
+`xocode config show` uses the running server's settings. When the server is stopped, it previews the settings and providers for your current shell. Provider configuration edits made through `xocode provider` or `xocode config set` reload the running server's provider registry live without restarting the server. If you change shell environment variables (such as `PATH` or API keys) that the background server inherits, let active work finish and run `xocode server restart` from the desired shell.
 
 Supported `config set` keys (also listed by `xocode config set --help`):
 
 - `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
+- `tui.leader_key`, `tui.send_shortcut`, `tui.tool_call_visibility`
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
+- `compaction.auto_compact_tokens`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
 - `notifications.enabled`, `notifications.method`, `notifications.only_when_unfocused`, `notifications.tmux_passthrough`, `notifications.on_complete`, `notifications.on_failure`, `notifications.on_prompt`
+- `server.host`, `server.port`, `server.tls_cert_file`, `server.tls_key_file`
+- `diagnostics.otlp_endpoint`, `diagnostics.keep_awake`, `diagnostics.prune_interval_hours`, `diagnostics.outbox_retention_hours`, `diagnostics.tool_payload_retention_days`
+- `text_generation.provider`, `text_generation.base_url`, `text_generation.api_key_env`, `text_generation.api_key_ref`, `text_generation.model`, `text_generation.models.<feature>`
+- `mcp.bind_address`, `mcp.port`, `mcp.allow_local_webhooks`
 - `db_path`, `custom_instructions`
 - `providers.<id>.default_model`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
 
