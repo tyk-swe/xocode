@@ -31,6 +31,10 @@ func (t Text[I]) SetPalette(palette ui.Palette) Dialog[I] {
 	return t.WithPalette(palette)
 }
 
+func (t Text[I]) Title() string {
+	return t.title
+}
+
 func (t Text[I]) WithBody(body func(width int) []string) Text[I] {
 	t.body = body
 	return t
@@ -60,8 +64,10 @@ func (t Text[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		}
 		lines, height := t.layout(screen)
 		switch msg.String() {
-		case "esc", "ctrl+c", "enter", "q", "?":
-			return t, nil, Result[I]{Close: true}
+		case "esc", "enter", "q", "?":
+			return t, nil, Result[I]{Close: true, Transition: TransitionPop}
+		case "ctrl+c":
+			return t, nil, Result[I]{Close: true, Transition: TransitionCloseAll}
 		case "up", "k":
 			return t.scrolledBy(-1, screen), nil, Result[I]{}
 		case "down", "j":
@@ -79,8 +85,8 @@ func (t Text[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		return t.scrolledBy(scrollStep(msg), screen), nil, Result[I]{}
 	case tea.MouseClickMsg:
 		area := t.Panel(screen).Area
-		if clickedOutsideOrClose(msg, area) {
-			return t, nil, Result[I]{Close: true}
+		if transition, ok := mouseDismiss(msg, area); ok {
+			return t, nil, Result[I]{Close: true, Transition: transition}
 		}
 		if msg.Button == tea.MouseLeft && len(t.actions) > 0 {
 			_, height := t.layout(screen)

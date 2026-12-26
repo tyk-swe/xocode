@@ -9,6 +9,7 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -235,7 +236,7 @@ func (m Model) render() string {
 		paneRect{y: h - len(lines), w: w, h: len(lines)}.draw(buf, strings.Join(lines, "\n"), m.palette.Panel)
 	}
 	if len(m.dialogs) > 0 {
-		panel := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize())
+		panel := dialog.ApplyBreadcrumbs(m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()), m.palette, m.dialogTrail())
 		area := panel.Area
 		content := strings.ReplaceAll(panel.Content, ui.SpinnerSlot, ui.SpinnerFrame(m.scanFrame/2))
 		paneRect{x: area.Min.X, y: area.Min.Y, w: area.Dx(), h: area.Dy()}.draw(buf, content, m.palette.Panel)

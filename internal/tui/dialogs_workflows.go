@@ -68,6 +68,7 @@ func (m Model) openWorkflows() (Model, tea.Cmd) {
 		domains: domainWorkflows | domainThreadProj | domainTheme,
 		items:   Model.workflowItems,
 		note:    func(Model) string { return "alt+t · store, hooks, filters and signals" },
+		empty:   "No workflow runs or definitions",
 	}, resume, cancel, modelAction("alt+t", "tools", Model.workflowTools))
 	if project := m.activeProjectID(); project != "" {
 		return m, tea.Batch(cmd, m.loadWorkflowsCmd(project), m.loadWorkflowDefsCmd(project))
@@ -89,6 +90,7 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 			Category: "Runs",
 			Title:    oneLine(workflowName(workflow)),
 			Hint:     string(workflow.Run.Status),
+			KeepOpen: true,
 			Intent:   func(m Model) (Model, tea.Cmd) { return m.openWorkflow(id), nil },
 		}
 		if name := workflow.Run.WorkflowName; name != item.Title {
@@ -108,6 +110,7 @@ func (m Model) workflowItems() []dialog.Item[intent] {
 			Title:       oneLine(def.Name),
 			Description: oneLine(def.Description),
 			Hint:        pluralize(def.StepCount, "step") + " · run",
+			KeepOpen:    len(def.Inputs) > 0,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				return m.openStartWorkflow(project, def)
 			},
@@ -137,7 +140,7 @@ func (m Model) openStartWorkflow(projectID domain.ProjectID, def WorkflowDefinit
 					inputs[spec.Name] = values[i]
 				}
 			}
-			return m, tea.Batch(m.setToast(toastInfo, "Starting workflow "+def.Name+"…"), m.startWorkflowCmd(projectID, def.Name, inputs))
+			return m.closeDialogs(), tea.Batch(m.setToast(toastInfo, "Starting workflow "+def.Name+"…"), m.startWorkflowCmd(projectID, def.Name, inputs))
 		}
 	})
 	return m.pushDialog(form), cmd
@@ -198,7 +201,7 @@ func (m Model) openWorkflowAskFreeText(workflow WorkflowOverview, ask domain.Wor
 		{Label: "Answer", Placeholder: "Type your answer", Required: true},
 	}, func(values []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			return m, m.answerWorkflowAskCmd(AnswerWorkflowAskInput{
+			return m.closeDialogs(), m.answerWorkflowAskCmd(AnswerWorkflowAskInput{
 				RunID:  workflow.Run.ID,
 				AskID:  ask.ID,
 				Choice: values[0],
@@ -218,6 +221,7 @@ func answerItems(id domain.WorkflowRunID, ask domain.WorkflowAsk) []dialog.Item[
 			Key:         input.Choice,
 			Title:       title,
 			Description: oneLine(choice.Description),
+			KeepOpen:    choice.RequireReason,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				if choice.RequireReason {
 					return m.openWorkflowAskReason(input, title)
@@ -227,6 +231,8 @@ func answerItems(id domain.WorkflowRunID, ask domain.WorkflowAsk) []dialog.Item[
 		}
 		if choice.RequireReason {
 			item.Hint = "requires reason"
+		} else {
+			item.Transition = dialog.TransitionCloseAll
 		}
 		items[i] = item
 	}
@@ -240,7 +246,7 @@ func (m Model) openWorkflowAskReason(input AnswerWorkflowAskInput, choiceLabel s
 		return func(m Model) (Model, tea.Cmd) {
 			answer := input
 			answer.Reason = values[0]
-			return m, m.answerWorkflowAskCmd(answer)
+			return m.closeDialogs(), m.answerWorkflowAskCmd(answer)
 		}
 	})
 	return m.pushDialog(form), cmd
@@ -285,7 +291,7 @@ func pendingAsk(workflow WorkflowOverview) *domain.WorkflowAsk {
 }
 
 func (m Model) openSubagents() (Model, tea.Cmd) {
-	return m.openList("Subagents", dialog.Large, listSource{domains: domainThreadProj, items: Model.subagentItems})
+	return m.openList("Subagents", dialog.Large, listSource{domains: domainThreadProj, items: Model.subagentItems, empty: "No subagents"})
 }
 
 func (m Model) hasVisibleSubagents() bool {
@@ -324,6 +330,7 @@ func (m Model) subagentItems() []dialog.Item[intent] {
 			Title:       name,
 			Description: oneLine(strings.TrimSpace(string(agent.ProviderInstanceID) + " " + agent.Model)),
 			Hint:        string(agent.Status),
+			KeepOpen:    child == "",
 			Intent: func(m Model) (Model, tea.Cmd) {
 				if child != "" {
 					return m.selectThread(child)

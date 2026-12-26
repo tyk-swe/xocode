@@ -56,6 +56,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 				public: req.Verdict == "comment",
 				target: req.Target,
 			}
+			m = m.closeDialogs()
 			m.diff = &diffScreen{source: src, view: diffview.New(m.palette)}
 			m.bumpDomain(domainDiff)
 			m.recalculateLayout()
@@ -91,7 +92,11 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			if r.Truncated && r.Next == nil {
 				note += "Narrow the search to see more results"
 			}
-			return m.menu("Pull requests", note, items)
+			title := "Search results"
+			if req.Action == "linked" {
+				title = "Linked pull requests"
+			}
+			return m.menuWithEmpty(title, note, "No pull requests found", items)
 		}
 		if req.Action == "checks" {
 			for _, check := range r.PR.CheckRuns {
@@ -103,7 +108,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 				item.Hint = cmp.Or(check.Conclusion, check.Status)
 				items = append(items, item)
 			}
-			return m.menu("Checks · select to read logs", req.PR, items)
+			return m.menuWithEmpty("Checks · select to read logs", req.PR, "No checks reported", items)
 		}
 		if req.Action == "logs" {
 			var text strings.Builder

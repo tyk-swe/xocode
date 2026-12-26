@@ -55,7 +55,7 @@ func (m Model) workflowWaits() (Model, tea.Cmd) {
 			}
 		}
 	}
-	return m.menu("Workflow waits", "", items)
+	return m.menuWithEmpty("Workflow waits", "", "No waiting workflow steps", items)
 }
 
 func (m Model) resumeWait(addr workflow.SignalAddress, value string, withdraw bool) (Model, tea.Cmd) {
@@ -69,7 +69,9 @@ func (m Model) resumeWait(addr workflow.SignalAddress, value string, withdraw bo
 			return b.WithdrawWorkflowAsk(ctx, wait, value)
 		}
 		return b.SignalWorkflow(ctx, wait, json.RawMessage(value))
-	}, func(m Model, run domain.WorkflowRun) (Model, tea.Cmd) { return m, m.loadWorkflowsCmd(run.ProjectID) }, nil)
+	}, func(m Model, run domain.WorkflowRun) (Model, tea.Cmd) {
+		return m.closeDialogs(), m.loadWorkflowsCmd(run.ProjectID)
+	}, nil)
 }
 
 func (m Model) hooks(req workflow.HookRequest) (Model, tea.Cmd) {
@@ -85,7 +87,7 @@ func (m Model) hooks(req workflow.HookRequest) (Model, tea.Cmd) {
 				})
 			}))
 		}
-		return m.menu("Project hooks", "Select a hook to reveal its URL", items)
+		return m.menuWithEmpty("Project hooks", "Select a hook to reveal its URL", "No project hooks configured", items)
 	}, nil)
 }
 

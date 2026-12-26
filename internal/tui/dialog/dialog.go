@@ -26,16 +26,37 @@ type Panel struct {
 	Area    uv.Rectangle
 }
 
+type Transition uint8
+
+const (
+	TransitionKeep Transition = iota
+	TransitionPop
+	TransitionReplace
+	TransitionCloseAll
+)
+
 type Result[I any] struct {
-	Close  bool
-	Chosen bool
-	Intent I
+	Close      bool
+	Transition Transition
+	Chosen     bool
+	Intent     I
+}
+
+func (r Result[I]) Effect() Transition {
+	if r.Transition != TransitionKeep {
+		return r.Transition
+	}
+	if r.Close {
+		return TransitionPop
+	}
+	return TransitionKeep
 }
 
 type Dialog[I any] interface {
 	Update(tea.Msg, Size) (Dialog[I], tea.Cmd, Result[I])
 	Panel(Size) Panel
 	SetPalette(ui.Palette) Dialog[I]
+	Title() string
 }
 
 func place(screen Size, width, height int) uv.Rectangle {
@@ -47,23 +68,99 @@ func place(screen Size, width, height int) uv.Rectangle {
 	return uv.Rect((screen.Width-w)/2, max(min(screen.Height/4, screen.Height-h), 0), w, h)
 }
 
-func header(p ui.Palette, title string, width int) []string {
-	closeHint := lipgloss.NewStyle().Foreground(p.Muted).Render("esc")
-	name := ansi.Truncate(title, max(width-2*inset-lipgloss.Width(closeHint)-1, 0), "…")
-	gap := max(width-2*inset-lipgloss.Width(name)-lipgloss.Width(closeHint), 1)
-	line := strings.Repeat(" ", inset) + lipgloss.NewStyle().Foreground(p.Text).Bold(true).Render(name) +
-		strings.Repeat(" ", gap) + closeHint
-	return []string{"", line, ""}
+func headerHint(nested bool) string {
+	if nested {
+		return "esc back"
+	}
+	return "esc"
 }
 
-func clickedOutsideOrClose(msg tea.MouseClickMsg, area uv.Rectangle) bool {
+func Header(p ui.Palette, trail []string, width int) string {
+	nested := len(trail) > 1
+	closeHint := lipgloss.NewStyle().Foreground(p.Muted).Render(headerHint(nested))
+	avail := max(width-2*inset-lipgloss.Width(closeHint)-1, 0)
+
+	var current string
+	if len(trail) > 0 {
+		current = trail[len(trail)-1]
+	}
+
+	prefix := ""
+	if nested {
+		parents := trail[:len(trail)-1]
+		fullPrefix := strings.Join(parents, " › ") + " › "
+		shortPrefix := "… › " + parents[len(parents)-1] + " › "
+		currentWidth := lipgloss.Width(current)
+		switch {
+		case lipgloss.Width(fullPrefix)+currentWidth <= avail:
+			prefix = fullPrefix
+		case len(parents) > 1 && lipgloss.Width(shortPrefix)+currentWidth <= avail:
+			prefix = shortPrefix
+		default:
+			prefixBudget := avail - currentWidth
+			if prefixBudget < 4 {
+				minCurrent := min(currentWidth, max(avail-4, avail/2))
+				prefixBudget = avail - minCurrent
+			}
+			switch {
+			case prefixBudget < 4:
+				prefix = ""
+			case len(parents) == 1 && prefixBudget >= 5:
+				prefix = ansi.Truncate(parents[0], prefixBudget-3, "…") + " › "
+			case len(parents) > 1 && prefixBudget >= 8:
+				prefix = "… › " + ansi.Truncate(parents[len(parents)-1], prefixBudget-7, "…") + " › "
+			default:
+				prefix = "… › "
+			}
+		}
+	}
+
+	nameBudget := max(avail-lipgloss.Width(prefix), 0)
+	name := ansi.Truncate(current, nameBudget, "…")
+	leftWidth := lipgloss.Width(prefix) + lipgloss.Width(name)
+	gap := max(width-2*inset-leftWidth-lipgloss.Width(closeHint), 1)
+	return strings.Repeat(" ", inset) +
+		lipgloss.NewStyle().Foreground(p.Muted).Render(prefix) +
+		lipgloss.NewStyle().Foreground(p.Text).Bold(true).Render(name) +
+		strings.Repeat(" ", gap) + closeHint
+}
+
+func ApplyBreadcrumbs(panel Panel, p ui.Palette, trail []string) Panel {
+	if len(trail) <= 1 {
+		return panel
+	}
+	lines := strings.Split(panel.Content, "\n")
+	if len(lines) <= 1 {
+		return panel
+	}
+	lines[1] = Header(p, trail, panel.Area.Dx())
+	panel.Content = strings.Join(lines, "\n")
+	return panel
+}
+
+func header(p ui.Palette, title string, width int) []string {
+	return []string{"", Header(p, []string{title}, width), ""}
+}
+
+func ClickedHeaderClose(msg tea.MouseClickMsg, area uv.Rectangle, nested bool) bool {
 	if msg.Button != tea.MouseLeft {
 		return false
 	}
-	if !uv.Pos(msg.X, msg.Y).In(area) {
-		return true
+	hintWidth := len(headerHint(nested))
+	return msg.Y == area.Min.Y+1 && msg.X >= area.Max.X-inset-hintWidth && msg.X < area.Max.X-inset
+}
+
+func mouseDismiss(msg tea.MouseClickMsg, area uv.Rectangle) (Transition, bool) {
+	if msg.Button != tea.MouseLeft {
+		return TransitionKeep, false
 	}
-	return msg.Y == area.Min.Y+1 && msg.X >= area.Max.X-inset-len("esc") && msg.X < area.Max.X-inset
+	if !uv.Pos(msg.X, msg.Y).In(area) {
+		return TransitionCloseAll, true
+	}
+	if ClickedHeaderClose(msg, area, false) {
+		return TransitionPop, true
+	}
+	return TransitionKeep, false
 }
 
 func scrollStep(msg tea.MouseWheelMsg) int {

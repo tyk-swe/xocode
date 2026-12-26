@@ -68,6 +68,8 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Resolution errors:", "OAuth login required"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"MCP servers › MCP: docs", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
 
 	fb.mu.Lock()
 	fb.mcpTestFn = func(in domain.MCPServerTestInput) (domain.MCPHealthStatus, error) {

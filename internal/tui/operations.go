@@ -35,14 +35,22 @@ func (l *loadingDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[i
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
-		case "esc", "ctrl+c":
+		case "esc":
 			if l.submitting {
-				return l, nil, dialog.Result[intent]{Close: true, Chosen: true, Intent: l.detach}
+				return l, nil, dialog.Result[intent]{Close: true, Transition: dialog.TransitionPop, Chosen: true, Intent: l.detach}
 			}
 			if l.cancel != nil {
 				l.cancel()
 			}
-			return l, nil, dialog.Result[intent]{Close: true}
+			return l, nil, dialog.Result[intent]{Close: true, Transition: dialog.TransitionPop}
+		case "ctrl+c":
+			if l.submitting {
+				return l, nil, dialog.Result[intent]{Close: true, Transition: dialog.TransitionCloseAll, Chosen: true, Intent: l.detach}
+			}
+			if l.cancel != nil {
+				l.cancel()
+			}
+			return l, nil, dialog.Result[intent]{Close: true, Transition: dialog.TransitionCloseAll}
 		}
 		if l.submitting {
 			return l, nil, dialog.Result[intent]{}
@@ -56,7 +64,7 @@ func (l *loadingDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[i
 		_, cmd, result := l.Text.Update(msg, screen)
 		if result.Close {
 			if l.submitting {
-				return l, cmd, dialog.Result[intent]{Close: true, Chosen: true, Intent: l.detach}
+				return l, cmd, dialog.Result[intent]{Close: true, Transition: result.Effect(), Chosen: true, Intent: l.detach}
 			}
 			if l.cancel != nil {
 				l.cancel()
@@ -140,12 +148,16 @@ func (m Model) finishOperation(msg operationResult) (Model, tea.Cmd) {
 }
 
 func option(label string, fn intent) dialog.Item[intent] {
-	return dialog.Item[intent]{Key: label, Title: label, Intent: fn}
+	return dialog.Item[intent]{Key: label, Title: label, KeepOpen: true, Intent: fn}
 }
 
 func (m Model) menu(title, note string, items []dialog.Item[intent]) (Model, tea.Cmd) {
+	return m.menuWithEmpty(title, note, "", items)
+}
+
+func (m Model) menuWithEmpty(title, note, empty string, items []dialog.Item[intent]) (Model, tea.Cmd) {
 	list, cmd := dialog.NewSelect(m.palette, ui.Sanitize(title), dialog.Large, items)
-	return m.pushDialog(list.WithNote(ui.SanitizeText(note))), cmd
+	return m.pushDialog(list.WithNote(ui.SanitizeText(note)).WithEmpty(empty)), cmd
 }
 
 func (m Model) confirm(title, target string, submit intent) (Model, tea.Cmd) {
