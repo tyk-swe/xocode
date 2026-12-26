@@ -136,6 +136,10 @@ type MCPOAuthCompleteInput struct {
 	TimeoutMs int    `json:"timeoutMs,omitempty"`
 }
 
+type MCPOAuthCancelInput struct {
+	FlowID string `json:"flowId"`
+}
+
 type MCPOAuthLogoutInput struct {
 	Name   string          `json:"name"`
 	Target MCPServerTarget `json:"target,omitempty"`

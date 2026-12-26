@@ -193,6 +193,7 @@ type WorkspaceOperations interface {
 	TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (domain.MCPHealthStatus, error)
 	StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error)
 	CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error)
+	CancelMCPOAuth(ctx context.Context, in domain.MCPOAuthCancelInput) (bool, error)
 	LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error)
 	GetMCPOAuthStatus(ctx context.Context, in domain.MCPOAuthStatusInput) (domain.MCPOAuthStatus, error)
 }
@@ -362,6 +363,7 @@ type modelConfig struct {
 	clipboardReader  ClipboardImageReader
 	getenv           func(string) string
 	clipboardWriter  func(context.Context, string) error
+	browserOpener    func(string) error
 	historyPath      string
 }
 
@@ -377,6 +379,14 @@ func WithClipboardWriter(fn func(context.Context, string) error) Option {
 	return func(c *modelConfig) {
 		if fn != nil {
 			c.clipboardWriter = fn
+		}
+	}
+}
+
+func WithBrowserOpener(fn func(string) error) Option {
+	return func(c *modelConfig) {
+		if fn != nil {
+			c.browserOpener = fn
 		}
 	}
 }

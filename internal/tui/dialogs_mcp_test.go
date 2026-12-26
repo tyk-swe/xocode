@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -116,11 +118,20 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	m = typeText(t, m, "OAuth login")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	assertScreen(t, m, []string{"OAuth login: docs", "https://auth.example.test/authorize", "Wait for browser callback", "Paste authorization code"}, nil)
+	assertScreen(t, m, []string{
+		"OAuth login: docs",
+		"https://auth.example.test/authorize",
+		"Open in browser",
+		"Copy authorization URL",
+		"View authorization URL and instructions",
+		"Wait for browser callback",
+		"Paste callback URL or code + state",
+		"Cancel login",
+	}, nil)
 
 	m = typeText(t, m, "View authorization URL")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	assertScreen(t, m, []string{"OAuth: docs", "Authorization URL:", "https://auth.example.test/authorize"}, nil)
+	assertScreen(t, m, []string{"OAuth: docs", "Authorization URL:", "https://auth.example.test/authorize", "copy URL"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
 	assertScreen(t, m, []string{"OAuth login: docs"}, nil)
 	for range len("View authorization URL") {
@@ -128,6 +139,7 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 	}
 	assertScreen(t, m, []string{"OAuth login: docs", "Wait for browser callback"}, nil)
 
+	m = typeText(t, m, "Wait for browser callback")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	fb.mu.Lock()
 	completeCount := len(fb.mcpOAuthCompletes)
@@ -154,8 +166,11 @@ func TestMCPDialogNilBackendAndScopeActions(t *testing.T) {
 	if cmd := nilModel.startMCPOAuthCmd("docs"); cmd != nil {
 		t.Fatalf("expected nil startMCPOAuthCmd with nil backend")
 	}
-	if cmd := nilModel.completeMCPOAuthCmd("docs", "flow", "code"); cmd != nil {
+	if cmd := nilModel.completeMCPOAuthCmd("docs", "flow", "code", "state"); cmd != nil {
 		t.Fatalf("expected nil completeMCPOAuthCmd with nil backend")
+	}
+	if cmd := nilModel.cancelMCPOAuthCmd("docs", "flow"); cmd != nil {
+		t.Fatalf("expected nil cancelMCPOAuthCmd with nil backend")
 	}
 	if cmd := nilModel.logoutMCPOAuthCmd("docs"); cmd != nil {
 		t.Fatalf("expected nil logoutMCPOAuthCmd with nil backend")
@@ -228,4 +243,142 @@ func TestMCPDialogNilBackendAndScopeActions(t *testing.T) {
 		"Enable for this thread",
 		"Disable for this project",
 	}, []string{"Disable globally", "Enable globally"})
+}
+
+func TestMCPOAuthMenuBrowserCopyViewRetryAndCancel(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.mcpListResult = domain.MCPServerListResult{
+		Scope: domain.MCPScopeGlobal,
+		Servers: []domain.MCPServerView{
+			{
+				Name:      "docs",
+				Enabled:   true,
+				DefinedIn: domain.MCPScopeGlobal,
+				Transport: domain.MCPServerTransport{
+					Type:  "http",
+					URL:   "https://docs.example.test/mcp",
+					OAuth: &domain.MCPOAuthConfig{ClientID: "cid-1"},
+				},
+				OAuth: domain.MCPOAuthStatus{
+					Configured:    true,
+					Authenticated: false,
+					ClientID:      "cid-1",
+				},
+			},
+		},
+	}
+
+	var openedURLs []string
+	var openErr error
+	var copied []string
+
+	m := bootWithOptions(t, fb, 120, 36,
+		WithInitialThread("thr_1"),
+		WithBrowserOpener(func(rawURL string) error {
+			openedURLs = append(openedURLs, rawURL)
+			return openErr
+		}),
+		WithClipboardWriter(func(_ context.Context, text string) error {
+			copied = append(copied, text)
+			return nil
+		}),
+	)
+	defer m.Close()
+
+	openOAuthMenu := func(m Model) Model {
+		m = typeText(t, m, "/mcp")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		m = typeText(t, m, "OAuth login")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"OAuth login: docs", "Open in browser"}, nil)
+		return m
+	}
+
+	m = openOAuthMenu(m)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(openedURLs) != 1 || openedURLs[0] != "https://auth.example.test/authorize?state=abc" {
+		t.Fatalf("expected browser opener called with auth URL, got %+v", openedURLs)
+	}
+	assertScreen(t, m, []string{"OAuth login: docs"}, nil)
+
+	openErr = errors.New("no display")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"OAuth login: docs", "Could not open browser: no display"}, nil)
+	openErr = nil
+
+	m = typeText(t, m, "Copy authorization URL")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(copied) != 1 || copied[0] != "https://auth.example.test/authorize?state=abc" {
+		t.Fatalf("expected clipboard copy of auth URL, got %+v", copied)
+	}
+	assertScreen(t, m, []string{"OAuth login: docs", "Copied authorization URL"}, nil)
+	for range len("Copy authorization URL") {
+		m = sendKey(t, m, press(tea.KeyBackspace))
+	}
+
+	m = typeText(t, m, "View authorization URL")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"OAuth: docs", "copy URL"}, nil)
+	m = sendKey(t, m, press('c'))
+	if len(copied) != 2 || copied[1] != "https://auth.example.test/authorize?state=abc" {
+		t.Fatalf("expected copy action in instructions dialog to copy auth URL, got %+v", copied)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"OAuth login: docs"}, nil)
+	for range len("View authorization URL") {
+		m = sendKey(t, m, press(tea.KeyBackspace))
+	}
+
+	fb.mu.Lock()
+	fb.mcpOAuthCompleteFn = func(in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error) {
+		if in.State != "abc" {
+			return domain.MCPOAuthStatus{}, errors.New("OAuth state mismatch: OAuth state is required")
+		}
+		return domain.MCPOAuthStatus{Configured: true, Authenticated: true}, nil
+	}
+	fb.mu.Unlock()
+
+	m = typeText(t, m, "Paste callback URL")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Complete OAuth: docs", "Code or callback URL", "State (optional if in URL)"}, nil)
+	m = typeText(t, m, "bare-code-only")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"OAuth login: docs", "OAuth failed: OAuth state mismatch"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Complete OAuth: docs"}, nil)
+	m = typeText(t, m, "valid-code-123")
+	m = sendKey(t, m, press(tea.KeyTab))
+	m = typeText(t, m, "abc")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"OAuth authenticated for docs"}, []string{"OAuth login: docs"})
+
+	fb.mu.Lock()
+	completes := append([]domain.MCPOAuthCompleteInput(nil), fb.mcpOAuthCompletes...)
+	fb.mu.Unlock()
+	if len(completes) != 2 || completes[0].Code != "bare-code-only" || completes[0].State != "" || completes[1].Code != "valid-code-123" || completes[1].State != "abc" {
+		t.Fatalf("unexpected CompleteMCPOAuth calls: %+v", completes)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = openOAuthMenu(m)
+	m = typeText(t, m, "Cancel login")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Canceled OAuth login for docs"}, []string{"OAuth login: docs"})
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = openOAuthMenu(m)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"Canceled OAuth login for docs"}, []string{"OAuth login: docs"})
+
+	fb.mu.Lock()
+	cancels := append([]domain.MCPOAuthCancelInput(nil), fb.mcpOAuthCancels...)
+	fb.mu.Unlock()
+	if len(cancels) != 2 || cancels[0].FlowID != "flow-1" || cancels[1].FlowID != "flow-1" {
+		t.Fatalf("expected 2 CancelMCPOAuth calls for flow-1, got %+v", cancels)
+	}
 }

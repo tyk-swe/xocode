@@ -374,6 +374,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.TestMCPServer, a.TestMCPServer)
 	handle(mux, rpc.StartMCPOAuth, a.StartMCPOAuth)
 	handle(mux, rpc.CompleteMCPOAuth, a.CompleteMCPOAuth)
+	handle(mux, rpc.CancelMCPOAuth, a.CancelMCPOAuth)
 	handle(mux, rpc.LogoutMCPOAuth, a.LogoutMCPOAuth)
 	handle(mux, rpc.GetMCPOAuthStatus, a.GetMCPOAuthStatus)
 	handle(mux, rpc.ListProjectToolApprovals, func(ctx context.Context, in rpc.ProjectToolApprovalFilterInput) ([]domain.ProjectToolApproval, error) {

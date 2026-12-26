@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -288,15 +289,68 @@ func TestCLIMCPOAuthLoginBareCodeCustomRedirectAndCodeFlag(t *testing.T) {
 		cli.WithStdin(strings.NewReader("bare-code-123\n")),
 		cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
 	}, "mcp", "auth", "login", "docs", "--no-browser", "--json")
-	if err != nil {
-		t.Fatalf("interactive bare code login failed: %v\n%s%s", err, out, stderr)
+	if err == nil || !strings.Contains(err.Error(), "state mismatch") {
+		t.Fatalf("expected bare code without state to fail with state mismatch, got err=%v out=%s stderr=%s", err, out, stderr)
 	}
-	var status domain.MCPOAuthStatus
-	if err := json.Unmarshal([]byte(out), &status); err != nil {
-		t.Fatalf("unmarshal bare code status: %v\n%s", err, out)
+
+	pr, pw := io.Pipe()
+	type cliRes struct {
+		out    string
+		stderr string
+		err    error
 	}
-	if !status.Authenticated {
-		t.Fatalf("expected authenticated after bare code paste, got %+v", status)
+	resCh := make(chan cliRes, 1)
+	var stderrBuf bytes.Buffer
+	var stderrMu sync.Mutex
+	stderrWriter := &lockedWriter{mu: &stderrMu, w: &stderrBuf}
+	go func() {
+		var stdout bytes.Buffer
+		cmd := cli.NewRootCommand(
+			withTestServer(),
+			cli.WithStreams(&stdout, stderrWriter),
+			cli.WithStdin(pr),
+			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+		)
+		cmd.SetArgs([]string{"--home", homeDir, "mcp", "auth", "login", "docs", "--no-browser"})
+		runErr := cmd.ExecuteContext(ctx)
+		stderrMu.Lock()
+		se := stderrBuf.String()
+		stderrMu.Unlock()
+		resCh <- cliRes{out: stdout.String(), stderr: se, err: runErr}
+	}()
+
+	var authState string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		stderrMu.Lock()
+		se := stderrBuf.String()
+		stderrMu.Unlock()
+		if idx := strings.Index(se, "state="); idx >= 0 {
+			rest := se[idx+len("state="):]
+			if end := strings.IndexAny(rest, "& \r\n"); end >= 0 {
+				authState = rest[:end]
+			} else {
+				authState = rest
+			}
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if authState == "" {
+		_ = pw.Close()
+		t.Fatalf("did not observe authorization URL state in CLI stderr")
+	}
+
+	_, _ = io.WriteString(pw, "bare-code-without-state\n")
+	_, _ = io.WriteString(pw, "code=retried-code-123&state="+url.QueryEscape(authState)+"\n")
+	_ = pw.Close()
+
+	interactiveRes := <-resCh
+	if interactiveRes.err != nil {
+		t.Fatalf("interactive retry login failed: %v\nstdout:\n%s\nstderr:\n%s", interactiveRes.err, interactiveRes.out, interactiveRes.stderr)
+	}
+	if !strings.Contains(interactiveRes.stderr, "state mismatch") || !strings.Contains(interactiveRes.out, "Authenticated: true") {
+		t.Fatalf("expected retry error on stderr and authenticated status on stdout, got stdout=%q stderr=%q", interactiveRes.out, interactiveRes.stderr)
 	}
 
 	if _, _, err := runWithOpts(nil, "mcp", "auth", "logout", "docs", "--json"); err != nil {
@@ -304,7 +358,7 @@ func TestCLIMCPOAuthLoginBareCodeCustomRedirectAndCodeFlag(t *testing.T) {
 	}
 
 	start := time.Now()
-	_, _, err = runWithOpts([]cli.Option{
+	_, customStderr, err := runWithOpts([]cli.Option{
 		cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return false }),
 	}, "mcp", "auth", "login", "docs", "--redirect-url", "https://app.example.com/cb", "--timeout", "10s")
 	if err == nil || !strings.Contains(err.Error(), "no local callback listener") {
@@ -313,17 +367,29 @@ func TestCLIMCPOAuthLoginBareCodeCustomRedirectAndCodeFlag(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("custom --redirect-url blocked for %v, expected immediate return", elapsed)
 	}
+	customState := ""
+	if idx := strings.Index(customStderr, "state="); idx >= 0 {
+		rest := customStderr[idx+len("state="):]
+		if end := strings.IndexAny(rest, "& \r\n"); end >= 0 {
+			customState = rest[:end]
+		} else {
+			customState = rest
+		}
+	}
+	if customState == "" {
+		t.Fatalf("expected authorization URL state in custom redirect stderr:\n%s", customStderr)
+	}
 
-	out, stderr, err = runWithOpts(nil, "mcp", "auth", "login", "docs", "--code", "manual-code-456", "--json")
+	out, stderr, err = runWithOpts(nil, "mcp", "auth", "login", "docs", "--code", "manual-code-456", "--state", customState, "--json")
 	if err != nil {
-		t.Fatalf("mcp auth login --code failed: %v\n%s%s", err, out, stderr)
+		t.Fatalf("mcp auth login --code --state failed: %v\n%s%s", err, out, stderr)
 	}
 	var status2 domain.MCPOAuthStatus
 	if err := json.Unmarshal([]byte(out), &status2); err != nil {
 		t.Fatalf("unmarshal --code status: %v\n%s", err, out)
 	}
 	if !status2.Authenticated {
-		t.Fatalf("expected authenticated after --code, got %+v", status2)
+		t.Fatalf("expected authenticated after --code --state, got %+v", status2)
 	}
 	mu.Lock()
 	gotRedirect := lastRedirectURI
@@ -332,4 +398,15 @@ func TestCLIMCPOAuthLoginBareCodeCustomRedirectAndCodeFlag(t *testing.T) {
 	if gotRedirect != "https://app.example.com/cb" || gotVerifier == "" {
 		t.Fatalf("expected original flow redirect_uri & verifier, got redirect=%q verifier=%q", gotRedirect, gotVerifier)
 	}
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
