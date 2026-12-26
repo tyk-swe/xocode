@@ -386,6 +386,7 @@ var paneHelp = []struct {
 		{key: "/edit [path]", description: "Open a file picker or file in $VISUAL / $EDITOR"},
 		{command: keymap.ComposerEditor, description: "Edit the composer prompt in $VISUAL / $EDITOR"},
 		{key: "/exec <command>", description: "Run a workspace command and show bounded output"},
+		{key: "!<command>", description: "Run a workspace shell command (escape literal ! with \\!)"},
 	}},
 	{title: "Transcript and context", rows: []paneHelpRow{
 		{key: "click", description: "Expand a row, open a turn diff, or revert and fork from a prompt"},

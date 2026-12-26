@@ -454,7 +454,7 @@ func TestHelpDialogDocumentsNewCommands(t *testing.T) {
 	defer m.Close()
 	m, _ = m.openHelp()
 	body := strings.Join(m.helpBody(100), "\n")
-	for _, want := range []string{"/shell", "ctrl+x t", "/edit", "ctrl+x v", "/exec", "o in diff"} {
+	for _, want := range []string{"/shell", "ctrl+x t", "/edit", "ctrl+x v", "/exec", "!<command>", "o in diff"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("expected help text to document %q", want)
 		}
@@ -492,5 +492,208 @@ func TestPromptEditorSeedAndAttachment(t *testing.T) {
 	m = sendKey(t, m, press('e', tea.ModAlt))
 	if got := m.composer.Value(); got != "edited edited review [Attached notes.txt]" || !slices.Equal(m.composer.Draft().Files(), []string{file}) {
 		t.Fatalf("edited shortcut prompt = %q, files = %v", got, m.composer.Draft().Files())
+	}
+}
+
+func TestParseShellCommand(t *testing.T) {
+	tests := []struct {
+		input   string
+		wantCmd string
+		wantOK  bool
+	}{
+		{input: "!git status", wantCmd: "git status", wantOK: true},
+		{input: "  !  echo hi  ", wantCmd: "echo hi", wantOK: true},
+		{input: "!", wantCmd: "", wantOK: true},
+		{input: "  !   ", wantCmd: "", wantOK: true},
+		{input: `\!git status`, wantCmd: "", wantOK: false},
+		{input: "/exec echo hi", wantCmd: "", wantOK: false},
+		{input: "hello !world", wantCmd: "", wantOK: false},
+		{input: "", wantCmd: "", wantOK: false},
+	}
+	for _, tc := range tests {
+		gotCmd, gotOK := ParseShellCommand(tc.input)
+		if gotCmd != tc.wantCmd || gotOK != tc.wantOK {
+			t.Fatalf("ParseShellCommand(%q) = (%q, %v), want (%q, %v)", tc.input, gotCmd, gotOK, tc.wantCmd, tc.wantOK)
+		}
+	}
+}
+
+func TestShellPrefixSubmitAndBackgroundRouting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell command test uses POSIX sh syntax")
+	}
+
+	workdir := t.TempDir()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Thread.WorktreePath = workdir
+	m := bootTestModel(t, fb)
+	defer m.Close()
+	m.getenv = envMap(map[string]string{"SHELL": "/bin/sh"})
+
+	m = typeText(t, m, "!")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, "Usage: !<command>") {
+		t.Fatalf("bare ! toast = (%v, %q), want usage error toast", m.toastLevel, m.toastText)
+	}
+	if len(m.dialogs) != 0 || len(fb.sentMessages) != 0 {
+		t.Fatalf("bare ! should neither open dialog nor send message (dialogs=%d sent=%d)", len(m.dialogs), len(fb.sentMessages))
+	}
+
+	m = typeText(t, m, "!echo from-submit")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("expected ! command not to be dispatched to model, got %+v", fb.sentMessages)
+	}
+	if view := screen(m); !strings.Contains(view, "from-submit") {
+		t.Fatalf("expected Exec dialog to show stdout from ! submit, got:\n%s", view)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	recalled, ok := m.composer.Recall(-1)
+	if !ok || recalled.Value() != "!echo from-submit" {
+		t.Fatalf("expected ! command in composer history, got (%q, ok=%v)", recalled.Value(), ok)
+	}
+
+	m = m.withComposer(m.composer.SetValue("!echo from-bg"))
+	next, cmd := m.submitBackgroundOrNext()
+	m = runCmd(t, next, cmd)
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("expected background submit of ! command not to send to model, got %+v", fb.sentMessages)
+	}
+	if view := screen(m); !strings.Contains(view, "from-bg") {
+		t.Fatalf("expected Exec dialog from background submit, got:\n%s", view)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	file := filepath.Join(workdir, "notes.txt")
+	if err := os.WriteFile(file, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m = typeText(t, m, "!check ")
+	attached, err := m.composer.AttachFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m = m.withComposer(attached)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.sentMessages) != 1 || !strings.HasPrefix(fb.sentMessages[0].Text, "!check ") {
+		t.Fatalf("expected file-attached ! prompt to dispatch to model, got %+v", fb.sentMessages)
+	}
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected file-attached ! prompt not to open Exec dialog")
+	}
+}
+
+func TestShellPrefixEscapeSendsLiteralBang(t *testing.T) {
+	fb := newFakeBackend()
+	m := bootTestModel(t, fb)
+	defer m.Close()
+
+	m = typeText(t, m, `\!git status`)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected escaped \\! prompt not to open Exec dialog")
+	}
+	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "!git status" {
+		t.Fatalf("sentMessages = %+v, want single literal !git status message", fb.sentMessages)
+	}
+	recalled, ok := m.composer.Recall(-1)
+	if !ok || recalled.Value() != `\!git status` {
+		t.Fatalf("expected escaped prompt in history for safe recall, got (%q, ok=%v)", recalled.Value(), ok)
+	}
+
+	m = m.withComposer(m.composer.SetValue(`  \!hello background`))
+	next, cmd := m.submitBackgroundOrNext()
+	m = runCmd(t, next, cmd)
+	if len(fb.sentMessages) != 2 || fb.sentMessages[1].Text != "!hello background" {
+		t.Fatalf("background sentMessages = %+v, want literal !hello background", fb.sentMessages)
+	}
+}
+
+func TestExecAttachInsertsComposerPillAndBlocksWhileRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell command test uses POSIX sh syntax")
+	}
+
+	workdir := t.TempDir()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Thread.WorktreePath = workdir
+	m := bootTestModel(t, fb)
+	defer m.Close()
+	m.getenv = envMap(map[string]string{"SHELL": "/bin/sh"})
+
+	runningModel, cmd := m.runExecCommand("sleep 30")
+	if len(runningModel.dialogs) == 0 || !runningModel.execRun.running {
+		t.Fatalf("expected running Exec dialog")
+	}
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- cmd()
+	}()
+
+	runningModel = sendKey(t, runningModel, press('a'))
+	if len(runningModel.dialogs) == 0 {
+		t.Fatalf("expected attach while running to keep Exec dialog open")
+	}
+	if runningModel.composer.Value() != "" {
+		t.Fatalf("expected composer to remain empty while command is running, got %q", runningModel.composer.Value())
+	}
+	if runningModel.toastLevel != toastInfo || !strings.Contains(runningModel.toastText, "running") {
+		t.Fatalf("expected status toast when attaching during active run, got (%v, %q)", runningModel.toastLevel, runningModel.toastText)
+	}
+
+	runningModel = sendKey(t, runningModel, press(tea.KeyEscape))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for cancelled sleep command")
+	}
+
+	next, cmd := m.runExecCommand("printf 'out ```code```\\n'; printf 'err-msg\\n' >&2; exit 3")
+	m = runCmd(t, next, cmd)
+	if view := screen(m); !strings.Contains(view, "Attach") {
+		t.Fatalf("expected Exec dialog footer to show Attach action, got:\n%s", view)
+	}
+
+	m = sendKey(t, m, press('a'))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected attaching finished Exec output to close dialog")
+	}
+	if m.toastLevel != toastInfo || !strings.Contains(m.toastText, "Attached") {
+		t.Fatalf("expected confirmation toast after attach, got (%v, %q)", m.toastLevel, m.toastText)
+	}
+	if !strings.Contains(m.composer.Value(), "[Exec:") {
+		t.Fatalf("expected composer value to contain Exec paste pill, got %q", m.composer.Value())
+	}
+	expanded := m.composer.Draft().Text()
+	for _, want := range []string{"````text", "$ printf 'out ```code```", "exit 3", "stdout:", "out ```code```", "stderr:", "err-msg", "\n````"} {
+		if !strings.Contains(expanded, want) {
+			t.Fatalf("expected expanded composer draft to contain %q, got:\n%s", want, expanded)
+		}
+	}
+
+	m = m.withComposer(m.composer.Reset())
+	next, cmd = m.runExecCommand("true")
+	m = runCmd(t, next, cmd)
+	m = sendKey(t, m, press('a'))
+	emptyExpanded := m.composer.Draft().Text()
+	for _, want := range []string{"$ true", "exit 0", "(no output)"} {
+		if !strings.Contains(emptyExpanded, want) {
+			t.Fatalf("expected empty-output attachment to contain %q, got:\n%s", want, emptyExpanded)
+		}
+	}
+
+	truncated := formatExecAttachment(execState{
+		command:         "seq 1 1000",
+		stdout:          "1\n2",
+		truncatedStdout: true,
+		stderr:          "warn",
+		truncatedStderr: true,
+		duration:        5 * time.Millisecond,
+	})
+	for _, want := range []string{"stdout (truncated):", "stderr (truncated):"} {
+		if !strings.Contains(truncated, want) {
+			t.Fatalf("expected truncated attachment to contain %q, got:\n%s", want, truncated)
+		}
 	}
 }

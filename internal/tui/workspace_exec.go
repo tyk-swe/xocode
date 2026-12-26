@@ -480,7 +480,14 @@ func (m Model) runExecCommand(raw string) (Model, tea.Cmd) {
 		cancel:  cancel,
 	}
 	m.bumpDomain(domainExec)
-	m = m.openTextWithCloseDomains("Exec", dialog.Large, domainExec|domainTheme, Model.execBody, Model.cancelExec)
+	m = m.openTextWithCloseDomains(
+		"Exec",
+		dialog.Large,
+		domainExec|domainTheme,
+		Model.execBody,
+		Model.cancelExec,
+		modelAction("a", "Attach", Model.attachExecOutput),
+	)
 	return m, runExecCmd(ctx, m.envLookup(), id, workdir, command, execOutputLimit)
 }
 
@@ -546,6 +553,89 @@ func (m Model) cancelExec() Model {
 	return m
 }
 
+func (m Model) attachExecOutput() (Model, tea.Cmd) {
+	if m.execRun.running {
+		return m, m.setToast(toastInfo, "Command is still running")
+	}
+	if strings.TrimSpace(m.execRun.command) == "" {
+		return m, nil
+	}
+	label := execReferenceLabel(m.execRun.command)
+	formatted := formatExecAttachment(m.execRun)
+	m = m.withComposer(m.composer.Reference(label, formatted))
+	m = m.popDialog()
+	return m, m.setToast(toastInfo, "Attached command output")
+}
+
+func execReferenceLabel(command string) string {
+	preview := strings.Join(strings.Fields(ui.Sanitize(command)), " ")
+	if preview == "" {
+		return "Exec"
+	}
+	return "Exec: " + ui.Truncate(preview, 32)
+}
+
+func execStatusText(state execState) string {
+	if state.err == nil {
+		return fmt.Sprintf("exit 0 · %s", state.duration.Round(time.Millisecond))
+	}
+	switch {
+	case errors.Is(state.err, context.DeadlineExceeded):
+		return fmt.Sprintf("timed out after %s", state.duration.Round(time.Millisecond))
+	case errors.Is(state.err, context.Canceled):
+		return "cancelled"
+	default:
+		return fmt.Sprintf("exit %d · %s", state.exitCode, state.duration.Round(time.Millisecond))
+	}
+}
+
+func markdownFence(content string) string {
+	longest := 0
+	run := 0
+	for i := range len(content) {
+		if content[i] == '`' {
+			run++
+			if run > longest {
+				longest = run
+			}
+		} else {
+			run = 0
+		}
+	}
+	return strings.Repeat("`", max(3, longest+1))
+}
+
+func formatExecAttachment(state execState) string {
+	var body strings.Builder
+	body.WriteString("$ ")
+	body.WriteString(ui.Sanitize(state.command))
+	body.WriteByte('\n')
+	body.WriteString(execStatusText(state))
+
+	appendSection := func(label, raw string, truncated bool) {
+		if raw == "" && !truncated {
+			return
+		}
+		body.WriteString("\n\n")
+		body.WriteString(label)
+		if truncated {
+			body.WriteString(" (truncated)")
+		}
+		body.WriteString(":\n")
+		body.WriteString(strings.TrimRight(ui.Sanitize(raw), "\n"))
+	}
+
+	appendSection("stdout", state.stdout, state.truncatedStdout)
+	appendSection("stderr", state.stderr, state.truncatedStderr)
+	if state.stdout == "" && state.stderr == "" && !state.truncatedStdout && !state.truncatedStderr {
+		body.WriteString("\n\n(no output)")
+	}
+
+	content := body.String()
+	fence := markdownFence(content)
+	return fence + "text\n" + content + "\n" + fence
+}
+
 func (m Model) execBody(width int) []string {
 	state := m.execRun
 	muted := ui.Fg(m.palette.Muted)
@@ -563,15 +653,13 @@ func (m Model) execBody(width int) []string {
 		return lines
 	}
 
-	status := okStyle.Render(fmt.Sprintf("exit 0 · %s", state.duration.Round(time.Millisecond)))
+	statusText := execStatusText(state)
+	status := okStyle.Render(statusText)
 	if state.err != nil {
-		switch {
-		case errors.Is(state.err, context.DeadlineExceeded):
-			status = errStyle.Render(fmt.Sprintf("timed out after %s", state.duration.Round(time.Millisecond)))
-		case errors.Is(state.err, context.Canceled):
-			status = warnStyle.Render("cancelled")
-		default:
-			status = errStyle.Render(fmt.Sprintf("exit %d · %s", state.exitCode, state.duration.Round(time.Millisecond)))
+		if errors.Is(state.err, context.Canceled) {
+			status = warnStyle.Render(statusText)
+		} else {
+			status = errStyle.Render(statusText)
 		}
 	}
 	lines = append(lines, status)

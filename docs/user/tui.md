@@ -181,7 +181,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/shell` | Suspend the TUI and open `$SHELL` in the active thread worktree or project directory |
 | `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |
 | `/edit [path]` | Open a fuzzy workspace file picker, or edit a specific file in `$VISUAL` or `$EDITOR` |
-| `/exec <command>` | Run a command in the active workspace and view bounded stdout, stderr, and exit code inline |
+| `/exec <command>`, `!<command>` | Run a command in the active workspace, view bounded stdout, stderr, and exit code inline, and press `a` to attach output to the composer (escape a literal `!` with `\!`) |
 | `/workflows [resume\|list\|tools]`, `/workflow` | Open workflows or resume one |
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |
