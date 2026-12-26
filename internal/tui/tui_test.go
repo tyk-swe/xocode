@@ -3226,7 +3226,7 @@ func TestStatusAndSubagentDialogsShowThreadDetails(t *testing.T) {
 	defer m.Close()
 
 	m = leader(t, m, 's')
-	assertScreen(t, m, []string{"origin/feat/live (↑2 ↓0)", "42,500 tokens (21%)", "Provider capabilities", "Rollback", "/repo/.worktrees/tui"}, nil)
+	assertScreen(t, m, []string{"origin/feat/live (↑2 ↓0)", "Provider capabilities", "Rollback", "/repo/.worktrees/tui"}, []string{"42,500 tokens (21%)"})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = sendKey(t, m, press('p', tea.ModCtrl))
@@ -9373,15 +9373,15 @@ func TestDynamicKeybindingHintsInHomeDraftHelpAndLeaderCollision(t *testing.T) {
 		t.Fatalf("expected draft no-project toast to use rebound open.open key alt+o, got %q", m.toastText)
 	}
 
-	helpText := strings.Join(m.helpBody(100), "\n")
-	if !strings.Contains(helpText, "ctrl+y, /shell") {
-		t.Fatalf("expected /help paneHelp to show rebound shell.open key ctrl+y:\n%s", helpText)
+	helpText := ansi.Strip(strings.Join(m.helpBody(100), "\n"))
+	if !strings.Contains(helpText, "ctrl+y") || !strings.Contains(helpText, "Open workspace shell  /shell") {
+		t.Fatalf("expected /help to show rebound shell.open key ctrl+y:\n%s", helpText)
 	}
 	if strings.Contains(helpText, "ctrl+p t") || strings.Contains(helpText, "ctrl+x t") || strings.Contains(helpText, "alt+e, /editor") || strings.Contains(helpText, "ctrl+p v") {
-		t.Fatalf("expected /help paneHelp not to show stale static shell/editor shortcuts:\n%s", helpText)
+		t.Fatalf("expected /help not to show stale static shell/editor shortcuts:\n%s", helpText)
 	}
 	if !strings.Contains(helpText, "/editor") {
-		t.Fatalf("expected /help paneHelp to retain /editor when unbound:\n%s", helpText)
+		t.Fatalf("expected /help to retain /editor when unbound:\n%s", helpText)
 	}
 }
 
@@ -10847,6 +10847,168 @@ func TestCompactSlashCommandProvidesFallbackGuidanceWhenUnsupported(t *testing.T
 	assertScreen(t, m, []string{"does not support native /compact", "/clear"}, []string{"Unknown or unavailable command /compact"})
 	if len(fb.sentMessages) != 0 {
 		t.Fatalf("expected unsupported /compact not to dispatch a provider message, got %+v", fb.sentMessages)
+	}
+}
+
+func TestCommandPaletteTieredBrowseTabsSearchAndShortcuts(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 50)
+	defer m.Close()
+
+	var coreCount int
+	var suggestedCount int
+	for _, cmd := range m.availableCommands() {
+		if !cmd.SearchOnly && cmd.Category != categoryCustom && cmd.Category != categoryProvider {
+			coreCount++
+		}
+		if cmd.Suggested {
+			suggestedCount++
+		}
+	}
+	if coreCount == 0 || coreCount > 20 {
+		t.Fatalf("expected <= 20 core commands in default palette browse view, got %d", coreCount)
+	}
+	if suggestedCount < 6 {
+		t.Fatalf("expected at least 6 suggested core commands, got %d", suggestedCount)
+	}
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	paletteView := screen(m)
+	for _, want := range []string{
+		"Core", "Thread", "Model", "View", "App",
+		"New thread", "Switch thread or project", "Switch model", "View diff", "Toggle plan interaction mode", "View status",
+		"ctrl+o, ctrl+x l", "alt+w, ctrl+x w",
+	} {
+		if !strings.Contains(paletteView, want) {
+			t.Fatalf("expected default command palette to contain %q:\n%s", want, paletteView)
+		}
+	}
+	for _, hiddenFromDefault := range []string{"Run doctor", "Export thread", "Snooze thread"} {
+		if strings.Contains(paletteView, hiddenFromDefault) {
+			t.Fatalf("expected search-only command %q to stay hidden in default browse view:\n%s", hiddenFromDefault, paletteView)
+		}
+	}
+
+	m = typeText(t, m, "alt+e")
+	assertScreen(t, m, []string{"Edit prompt in external editor", "alt+e, ctrl+x v"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "alt+o")
+	assertScreen(t, m, []string{"Toggle focused transcript block", "alt+o, ctrl+x o"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = typeText(t, m, "/doctor")
+	assertScreen(t, m, []string{"Run doctor"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Doctor"}, nil)
+}
+
+func TestSwitcherConsolidationAndAliasDispatchParity(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 140, 44)
+	defer m.Close()
+
+	helpText := ansi.Strip(strings.Join(m.helpBody(120), "\n"))
+	if !strings.Contains(helpText, "ctrl+o, ctrl+x l") || !strings.Contains(helpText, "Switch thread or project") {
+		t.Fatalf("expected /help to list canonical Switch command:\n%s", helpText)
+	}
+	for _, duplicate := range []string{"Open a thread or project", "Search conversations"} {
+		if strings.Contains(helpText, duplicate) {
+			t.Fatalf("expected /help not to list duplicate switcher command %q:\n%s", duplicate, helpText)
+		}
+	}
+
+	m = typeText(t, m, "/threads")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Switch", "Threads", "Projects"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = typeText(t, m, "/search needle")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(m.dialogs) == 0 {
+		t.Fatal("expected /search needle to open Switch dialog")
+	}
+	l, ok := m.dialogs[len(m.dialogs)-1].(listDialog)
+	if !ok || l.Query() != "needle" {
+		t.Fatalf("expected /search needle to prefill switcher query with %q, got %q", "needle", l.Query())
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	emptyFB := newFakeBackend()
+	emptyFB.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+	emptyM := bootModel(t, emptyFB, 140, 44)
+	defer emptyM.Close()
+	emptyM = typeText(t, emptyM, "/open")
+	emptyM = sendKey(t, emptyM, press(tea.KeyEnter))
+	assertScreen(t, emptyM, []string{"Switch", "Add project directory"}, nil)
+}
+
+func TestPermissionsSlashCommandValidatesRuntimeModesOnly(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/permissions plan")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, "Unknown permission mode") {
+		t.Fatalf("expected /permissions plan to fail with permission usage error, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	if m.interactionMode() == domain.InteractionModePlan {
+		t.Fatal("/permissions plan must not switch interaction mode to plan")
+	}
+
+	m.toastText, m.toastLevel = "", toastInfo
+	m = typeText(t, m, "/permissions full-access")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.toastLevel == toastError {
+		t.Fatalf("expected /permissions full-access to succeed, got error toast %q", m.toastText)
+	}
+	if m.activeProj.Thread.RuntimeMode != domain.RuntimeModeFullAccess {
+		t.Fatalf("RuntimeMode = %q, want %q", m.activeProj.Thread.RuntimeMode, domain.RuntimeModeFullAccess)
+	}
+}
+
+func TestHelpBodyMultiBindingShortcutsAndZeroPaneHelpOverlap(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 40)
+	defer m.Close()
+
+	helpText := ansi.Strip(strings.Join(m.helpBody(120), "\n"))
+	for _, want := range []string{"alt+w, ctrl+x w", "alt+e, ctrl+x v", "alt+o, ctrl+x o", "ctrl+o, ctrl+x l"} {
+		if !strings.Contains(helpText, want) {
+			t.Fatalf("expected /help to include multi-binding shortcut %q:\n%s", want, helpText)
+		}
+	}
+
+	registeredSlash := make(map[string]bool)
+	registeredBindings := make(map[string]bool)
+	reg := m.registry()
+	for _, cmd := range m.availableCommands() {
+		if cmd.Slash != "" {
+			registeredSlash["/"+cmd.Slash] = true
+		}
+		for _, binding := range reg.DisplayBindings(cmd) {
+			registeredBindings[binding] = true
+		}
+	}
+	for _, section := range paneHelp {
+		for _, entry := range section.rows {
+			for part := range strings.SplitSeq(entry.key, ",") {
+				token := strings.TrimSpace(part)
+				if registeredBindings[token] {
+					t.Fatalf("paneHelp section %q duplicates registered binding %q in row %q", section.title, token, entry.key)
+				}
+				if first, _, _ := strings.Cut(token, " "); registeredSlash[first] {
+					t.Fatalf("paneHelp section %q duplicates registered slash command %q in row %q", section.title, first, entry.key)
+				}
+			}
+		}
 	}
 }
 

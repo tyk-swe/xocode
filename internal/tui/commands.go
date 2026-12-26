@@ -249,20 +249,24 @@ func (m Model) availableCommands() []keymap.Command {
 		}
 		if command.ID == keymap.ConnectOpen && !m.hasAvailableProvider() {
 			command.Suggested = true
+			command.SearchOnly = false
 		}
 		if command.ID == keymap.LoginOpen && m.hasProviderNeedingAuth() {
 			command.Suggested = true
+			command.SearchOnly = false
 		}
 		if command.ID == keymap.RecoverOpen && len(m.recoveryQueue) > 0 {
 			command.Suggested = true
+			command.SearchOnly = false
 		}
 		resolved = append(resolved, command)
 	}
 	if m.activeThreadID != "" && !hasSlash("clear") {
 		resolved = append(resolved, keymap.Command{
-			Category: keymap.CategoryThread,
-			Title:    "Start a fresh session on the next prompt",
-			Slash:    "clear",
+			Category:   keymap.CategoryThread,
+			Title:      "Start a fresh session on the next prompt",
+			Slash:      "clear",
+			SearchOnly: true,
 		})
 	}
 	if !hasSlash("compact") {
@@ -271,9 +275,10 @@ func (m Model) availableCommands() []keymap.Command {
 			title = "Compact conversation context (unavailable on current provider)"
 		}
 		resolved = append(resolved, keymap.Command{
-			Category: keymap.CategoryPrompt,
-			Title:    title,
-			Slash:    "compact",
+			Category:   keymap.CategoryPrompt,
+			Title:      title,
+			Slash:      "compact",
+			SearchOnly: true,
 		})
 	}
 	for _, command := range m.activeCustomCommands() {
@@ -304,17 +309,72 @@ func (m Model) syncCommands() Model {
 	return m
 }
 
+const (
+	commandsTabCore     = "core"
+	commandsTabThread   = "thread"
+	commandsTabModel    = "model"
+	commandsTabView     = "view"
+	commandsTabApp      = "app"
+	commandsTabCustom   = "custom"
+	commandsTabProvider = "provider"
+)
+
+func commandTabKey(category string) string {
+	switch category {
+	case keymap.CategoryThread, keymap.CategoryPrompt:
+		return commandsTabThread
+	case keymap.CategoryModel:
+		return commandsTabModel
+	case keymap.CategoryView:
+		return commandsTabView
+	case keymap.CategoryApp:
+		return commandsTabApp
+	case categoryCustom:
+		return commandsTabCustom
+	case categoryProvider:
+		return commandsTabProvider
+	default:
+		return commandsTabApp
+	}
+}
+
 func (m Model) openCommands() (Model, tea.Cmd) {
 	commands := m.availableCommands()
 	items := make([]dialog.Item[intent], 0, len(commands))
 	reg := m.registry()
+	hasCustomCommands := false
+	hasProviderCommands := false
 	for _, command := range commands {
 		cmd := command
+		bindings := reg.DisplayBindings(cmd)
+		hint := cmp.Or(strings.Join(bindings, ", "), cmd.Usage())
+		catTab := commandTabKey(cmd.Category)
+		if cmd.Category == categoryCustom {
+			hasCustomCommands = true
+		}
+		if cmd.Category == categoryProvider {
+			hasProviderCommands = true
+		}
+		tabs := []string{catTab}
+		if !cmd.SearchOnly && cmd.Category != categoryCustom && cmd.Category != categoryProvider {
+			tabs = []string{commandsTabCore, catTab}
+		}
+		keywords := make([]string, 0, len(cmd.Aliases)+len(bindings)+2)
+		if cmd.Slash != "" {
+			keywords = append(keywords, cmd.Slash, "/"+cmd.Slash)
+		}
+		for _, alias := range cmd.Aliases {
+			keywords = append(keywords, alias, "/"+alias)
+		}
+		keywords = append(keywords, bindings...)
 		items = append(items, dialog.Item[intent]{
-			Category:  cmd.Category,
-			Title:     cmd.Title,
-			Hint:      cmp.Or(reg.Shortcut(cmd), cmd.Usage()),
-			Suggested: cmd.Suggested,
+			Category:   cmd.Category,
+			Title:      cmd.Title,
+			Keywords:   strings.Join(keywords, " "),
+			Hint:       hint,
+			Tabs:       tabs,
+			Suggested:  cmd.Suggested,
+			SearchOnly: cmd.SearchOnly,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				if cmd.ID != "" {
 					return m.run(cmd.ID, SlashCommand{})
@@ -326,7 +386,21 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 			},
 		})
 	}
+	tabs := []dialog.Tab{
+		{Key: commandsTabCore, Label: "Core"},
+		{Key: commandsTabThread, Label: "Thread"},
+		{Key: commandsTabModel, Label: "Model"},
+		{Key: commandsTabView, Label: "View"},
+		{Key: commandsTabApp, Label: "App"},
+	}
+	if hasCustomCommands {
+		tabs = append(tabs, dialog.Tab{Key: commandsTabCustom, Label: "Custom"})
+	}
+	if hasProviderCommands {
+		tabs = append(tabs, dialog.Tab{Key: commandsTabProvider, Label: "Provider"})
+	}
 	list, cmd := dialog.NewSelect(m.palette, "Commands", dialog.Medium, items)
+	list = list.WithTabs(tabs, commandsTabCore)
 	return m.pushDialog(list), cmd
 }
 
@@ -375,17 +449,7 @@ func (m Model) helpBody(width int) []string {
 	for _, section := range paneHelp {
 		lines = append(lines, "", heading.Render(section.title))
 		for _, entry := range section.rows {
-			left := entry.key
-			if entry.command != "" {
-				if cmd, ok := reg.Command(entry.command); ok {
-					parts := reg.DisplayBindings(cmd)
-					if cmd.Slash != "" {
-						parts = append(parts, "/"+cmd.Slash)
-					}
-					left = strings.Join(parts, ", ")
-				}
-			}
-			lines = append(lines, row(left, entry.description))
+			lines = append(lines, row(entry.key, entry.description))
 		}
 	}
 	return lines
@@ -393,7 +457,6 @@ func (m Model) helpBody(width int) []string {
 
 type paneHelpRow struct {
 	key         string
-	command     keymap.ID
 	description string
 }
 
@@ -408,17 +471,11 @@ var paneHelp = []struct {
 		{key: keymap.DialogMatches + " in threads", description: "Browse matching messages"},
 		{key: keymap.DialogActions + " in threads", description: "Open thread actions (rename, pin, settle, archive, delete)"},
 		{key: keymap.DialogTools + " in workflows", description: "Store, webhooks, signals and filters"},
-		{key: "/attach <path>, paste", description: "Attach an image or file path to the prompt"},
-		{key: "/project add [path]", description: "Register a local directory as a project"},
-		{command: keymap.ShellOpen, description: "Suspend TUI and open $SHELL in the active workspace"},
-		{key: "/edit [path]", description: "Open a file picker or file in $VISUAL / $EDITOR"},
-		{command: keymap.ComposerEditor, description: "Edit the composer prompt in $VISUAL / $EDITOR"},
-		{key: "/exec <command>", description: "Run a workspace command and show bounded output"},
 		{key: "!<command>", description: "Run a workspace shell command (escape literal ! with \\!)"},
 	}},
 	{title: "Transcript and context", rows: []paneHelpRow{
 		{key: "click", description: "Expand a row, open a turn diff, or revert and fork from a prompt"},
-		{key: "alt+[/], alt+o", description: "Target a visible block and toggle it"},
+		{key: "alt+[/]", description: "Target previous or next visible transcript block"},
 		{key: "ctrl+u/d, ctrl+↑↓", description: "Scroll transcript half a page or line by line"},
 		{key: "alt+j/k, alt+pgup/dn", description: "Scroll the docked sidebar"},
 		{key: "←→, 1-4, enter", description: "Choose an answer or approval option and confirm it"},
@@ -482,7 +539,14 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.DraftWorktree:
 		return m.toggleDraftWorktree()
 	case keymap.ThreadsOpen:
-		return m.openThreads()
+		switch {
+		case sc.Name == "search":
+			return m.openSearch(sc.Raw)
+		case sc.Raw != "":
+			return m.openSwitcher(threadsTab, sc.Raw)
+		default:
+			return m.openOpen()
+		}
 	case keymap.ThreadNext:
 		return m.cycleThread(1)
 	case keymap.ThreadPrev:
@@ -541,10 +605,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.SpeedSet:
 		return m.setFastMode(sc.Args)
 	case keymap.PermissionsOpen:
-		if len(sc.Args) > 0 {
-			return m.setMode(sc.Args)
-		}
-		return m.openPermissions()
+		return m.setPermissionMode(sc.Args)
 	case keymap.ModeSet:
 		return m.setMode(sc.Args)
 	case keymap.ModelsOpen:
@@ -1070,6 +1131,18 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 	}
 
 	return m, m.dispatchActionCmd(notice, true, choices.SelectModel(m.activeThreadID, selection))
+}
+
+func (m Model) setPermissionMode(args []string) (Model, tea.Cmd) {
+	if len(args) == 0 {
+		return m.openPermissions()
+	}
+	arg := strings.TrimSpace(args[0])
+	mode, err := domain.ParseRuntimeMode(arg)
+	if err != nil {
+		return m, m.setToast(toastError, fmt.Sprintf("Unknown permission mode %q (use %s)", arg, domain.ValidRuntimeModesDescription()))
+	}
+	return m.setPermissions(mode)
 }
 
 func (m Model) setMode(args []string) (Model, tea.Cmd) {

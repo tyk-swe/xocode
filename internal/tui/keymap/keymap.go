@@ -141,19 +141,20 @@ const (
 )
 
 type Command struct {
-	ID        ID
-	Scope     Scope
-	Category  string
-	Title     string
-	Keys      []string
-	Leader    string
-	Hint      string
-	Slash     string
-	Aliases   []string
-	Args      string
-	NeedsArgs bool
-	Hidden    bool
-	Suggested bool
+	ID         ID
+	Scope      Scope
+	Category   string
+	Title      string
+	Keys       []string
+	Leader     string
+	Hint       string
+	Slash      string
+	Aliases    []string
+	Args       string
+	NeedsArgs  bool
+	Hidden     bool
+	Suggested  bool
+	SearchOnly bool
 }
 
 func (c Command) Usage() string {
@@ -167,113 +168,108 @@ func (c Command) Usage() string {
 }
 
 func (c Command) Shortcut() string {
-	switch {
-	case c.Leader != "":
-		return LeaderKey + " " + c.Leader
-	case len(c.Keys) > 0:
-		return c.Keys[0]
-	default:
-		return ""
+	bindings := slices.Clone(c.Keys[:min(len(c.Keys), 2)])
+	if c.Leader != "" {
+		bindings = append(bindings, LeaderKey+" "+c.Leader)
 	}
+	return strings.Join(bindings, ", ")
 }
 
 var commands = []Command{
-	{ID: Scratch, Category: CategoryThread, Title: "New scratch thread", Slash: "scratch", Args: "[title]"},
-	{ID: Snooze, Category: CategoryThread, Title: "Snooze thread", Slash: "snooze", Args: "[time or duration]"},
-	{ID: Unsnooze, Category: CategoryThread, Title: "Unsnooze thread", Slash: "unsnooze", Args: ""},
-	{ID: Search, Category: CategoryThread, Title: "Search conversations", Slash: "search", Args: "[query]"},
-	{ID: Quote, Category: CategoryThread, Title: "Quote reply or plan", Slash: "quote"},
-	{ID: MessageCopy, Category: CategoryThread, Title: "Copy reply", Slash: "copy", Args: "[all|pick]"},
-	{ID: TranscriptCopy, Category: CategoryThread, Title: "Copy transcript"},
-	{ID: ThreadExport, Category: CategoryThread, Title: "Export thread", Slash: "export", Args: "[path]"},
-	{ID: PRsOpen, Category: CategoryView, Title: "Pull requests", Slash: "prs"},
-	{ID: IssuesOpen, Category: CategoryView, Title: "Issues", Slash: "issues"},
-	{ID: SchedulesOpen, Category: CategoryView, Title: "Schedules", Slash: "schedules"},
+	{ID: Scratch, Category: CategoryThread, Title: "New scratch thread", Slash: "scratch", Args: "[title]", SearchOnly: true},
+	{ID: Snooze, Category: CategoryThread, Title: "Snooze thread", Slash: "snooze", Args: "[time or duration]", SearchOnly: true},
+	{ID: Unsnooze, Category: CategoryThread, Title: "Unsnooze thread", Slash: "unsnooze", Args: "", SearchOnly: true},
+	{ID: Quote, Category: CategoryThread, Title: "Quote reply or plan", Slash: "quote", SearchOnly: true},
+	{ID: MessageCopy, Category: CategoryThread, Title: "Copy reply", Slash: "copy", Args: "[all|pick]", SearchOnly: true},
+	{ID: TranscriptCopy, Category: CategoryThread, Title: "Copy transcript", SearchOnly: true},
+	{ID: ThreadExport, Category: CategoryThread, Title: "Export thread", Slash: "export", Args: "[path]", SearchOnly: true},
+	{ID: PRsOpen, Category: CategoryView, Title: "Pull requests", Slash: "prs", SearchOnly: true},
+	{ID: IssuesOpen, Category: CategoryView, Title: "Issues", Slash: "issues", SearchOnly: true},
+	{ID: SchedulesOpen, Category: CategoryView, Title: "Schedules", Slash: "schedules", SearchOnly: true},
 	{ID: ThreadNew, Category: CategoryThread, Title: "New thread", Leader: "n", Hint: "new", Slash: "new", Args: "[title]", Suggested: true},
-	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch] [base]"},
-	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread", Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions"}, Suggested: true},
-	{ID: ThreadNext, Category: CategoryThread, Title: "Next thread", Keys: []string{"ctrl+tab", "alt+."}},
-	{ID: ThreadPrev, Category: CategoryThread, Title: "Previous thread", Keys: []string{"ctrl+shift+tab", "alt+,"}},
-	{ID: ThreadRecent, Category: CategoryThread, Title: "Switch to recent thread", Keys: []string{"alt+r"}},
-	{ID: NavBack, Category: CategoryThread, Title: "Navigate back", Keys: []string{"alt+-", "ctrl+alt+left"}},
-	{ID: NavForward, Category: CategoryThread, Title: "Navigate forward", Keys: []string{"alt+=", "ctrl+alt+right"}},
+	{ID: ThreadWorktree, Category: CategoryThread, Title: "New thread in a worktree", Slash: "worktree", Args: "[branch] [base]", SearchOnly: true},
+	{ID: ThreadsOpen, Category: CategoryThread, Title: "Switch thread or project", Keys: []string{"ctrl+o"}, Leader: "l", Hint: "threads", Slash: "threads", Aliases: []string{"sessions", "open", "search"}, Args: "[query]", Suggested: true},
+	{ID: ThreadNext, Category: CategoryThread, Title: "Next thread", Keys: []string{"ctrl+tab", "alt+."}, SearchOnly: true},
+	{ID: ThreadPrev, Category: CategoryThread, Title: "Previous thread", Keys: []string{"ctrl+shift+tab", "alt+,"}, SearchOnly: true},
+	{ID: ThreadRecent, Category: CategoryThread, Title: "Switch to recent thread", Keys: []string{"alt+r"}, SearchOnly: true},
+	{ID: NavBack, Category: CategoryThread, Title: "Navigate back", Keys: []string{"alt+-", "ctrl+alt+left"}, SearchOnly: true},
+	{ID: NavForward, Category: CategoryThread, Title: "Navigate forward", Keys: []string{"alt+=", "ctrl+alt+right"}, SearchOnly: true},
 	{ID: ThreadWaiting, Category: CategoryThread, Title: "Next waiting thread", Leader: "w", Hint: "waiting", Keys: []string{"alt+w"}},
-	{ID: OpenProject, Category: CategoryThread, Title: "Open a thread or project", Keys: []string{"ctrl+o"}, Slash: "open", Suggested: true},
-	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]"},
-	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project instructions", Slash: "init", Args: "[--force]"},
-	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "R", Hint: "rename", Slash: "rename", Args: "[title]"},
-	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle"},
-	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin"},
-	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle"},
-	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle"},
-	{ID: ThreadGoal, Category: CategoryThread, Title: "Manage autonomous thread goal", Slash: "goal", Args: "[criteria|pause|resume|clear]"},
-	{ID: ThreadAddDir, Category: CategoryThread, Title: "Add an external directory to this thread", Slash: "add-dir", Args: "<path>", NeedsArgs: true},
-	{ID: ThreadDirs, Category: CategoryThread, Title: "List or remove attached thread directories", Slash: "dirs", Args: "[remove <path>]"},
-	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive"},
-	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete"},
-	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},
-	{ID: ThreadSideChat, Category: CategoryThread, Title: "Open side chat", Slash: "side", Aliases: []string{"side-chat", "sidechat"}, Args: "[prompt]"},
-	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back"},
+	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]", SearchOnly: true},
+	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project instructions", Slash: "init", Args: "[--force]", SearchOnly: true},
+	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "R", Hint: "rename", Slash: "rename", Args: "[title]", SearchOnly: true},
+	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle", SearchOnly: true},
+	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin", SearchOnly: true},
+	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle", SearchOnly: true},
+	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle", SearchOnly: true},
+	{ID: ThreadGoal, Category: CategoryThread, Title: "Manage autonomous thread goal", Slash: "goal", Args: "[criteria|pause|resume|clear]", SearchOnly: true},
+	{ID: ThreadAddDir, Category: CategoryThread, Title: "Add an external directory to this thread", Slash: "add-dir", Args: "<path>", NeedsArgs: true, SearchOnly: true},
+	{ID: ThreadDirs, Category: CategoryThread, Title: "List or remove attached thread directories", Slash: "dirs", Args: "[remove <path>]", SearchOnly: true},
+	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive", SearchOnly: true},
+	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete", SearchOnly: true},
+	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]", SearchOnly: true},
+	{ID: ThreadSideChat, Category: CategoryThread, Title: "Open side chat", Slash: "side", Aliases: []string{"side-chat", "sidechat"}, Args: "[prompt]", SearchOnly: true},
+	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back", SearchOnly: true},
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 
 	{ID: RunStop, Category: CategoryPrompt, Title: "Stop run", Slash: "stop", Args: "[reason]"},
 	{ID: RunSteer, Category: CategoryPrompt, Title: "Steer the running turn", Slash: "steer", Args: "<instruction>", NeedsArgs: true, Hidden: true},
 	{ID: RunQueue, Category: CategoryPrompt, Title: "Queue a follow-up", Slash: "queue", Args: "<message>", NeedsArgs: true, Hidden: true},
-	{ID: InputAlternate, Scope: Composer, Category: CategoryPrompt, Title: "Send as the other follow-up, steer or queue", Leader: "enter", Hint: "other follow-up"},
-	{ID: InputBackground, Scope: Composer, Category: CategoryPrompt, Title: "Send in background or advance to next thread", Keys: []string{"ctrl+enter", "alt+n"}},
-	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the next queued prompt", Keys: []string{"alt+s"}},
-	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}},
-	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}},
-	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume"},
-	{ID: QueueOpen, Category: CategoryPrompt, Title: "Manage queued prompts", Slash: "queued"},
-	{ID: RunRetry, Category: CategoryPrompt, Title: "Retry the failed worktree or setup step", Slash: "retry"},
-	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}},
-	{ID: InputHistory, Scope: Composer, Category: CategoryPrompt, Title: "Search prompt history", Keys: []string{"ctrl+r"}, Slash: "history", Args: "[query]"},
+	{ID: InputAlternate, Scope: Composer, Category: CategoryPrompt, Title: "Send as the other follow-up, steer or queue", Leader: "enter", Hint: "other follow-up", SearchOnly: true},
+	{ID: InputBackground, Scope: Composer, Category: CategoryPrompt, Title: "Send in background or advance to next thread", Keys: []string{"ctrl+enter", "alt+n"}, SearchOnly: true},
+	{ID: QueuePromote, Scope: Composer, Category: CategoryPrompt, Title: "Steer with the next queued prompt", Keys: []string{"alt+s"}, SearchOnly: true},
+	{ID: QueueEdit, Scope: Composer, Category: CategoryPrompt, Title: "Edit the latest queued prompt", Keys: []string{"alt+up"}, SearchOnly: true},
+	{ID: QueueCancel, Scope: Composer, Category: CategoryPrompt, Title: "Cancel the latest queued prompt", Keys: []string{"alt+x"}, SearchOnly: true},
+	{ID: QueueResume, Category: CategoryPrompt, Title: "Resume the held queue", Slash: "resume", SearchOnly: true},
+	{ID: QueueOpen, Category: CategoryPrompt, Title: "Manage queued prompts", Slash: "queued", SearchOnly: true},
+	{ID: RunRetry, Category: CategoryPrompt, Title: "Retry the failed worktree or setup step", Slash: "retry", SearchOnly: true},
+	{ID: InputStash, Scope: Composer, Category: CategoryPrompt, Title: "Stash or restore the draft", Keys: []string{"ctrl+s"}, SearchOnly: true},
+	{ID: InputHistory, Scope: Composer, Category: CategoryPrompt, Title: "Search prompt history", Keys: []string{"ctrl+r"}, Slash: "history", Args: "[query]", SearchOnly: true},
 	{ID: ComposerEditor, Scope: Composer, Category: CategoryPrompt, Title: "Edit prompt in external editor", Leader: "v", Hint: "editor", Keys: []string{"alt+e"}, Slash: "editor", Args: "[text]"},
-	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true},
-	{ID: InputPasteImage, Scope: Composer, Category: CategoryPrompt, Title: "Paste an image from the clipboard", Keys: []string{"ctrl+v", "alt+v"}, Slash: "paste-image"},
+	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true, SearchOnly: true},
+	{ID: InputPasteImage, Scope: Composer, Category: CategoryPrompt, Title: "Paste an image from the clipboard", Keys: []string{"ctrl+v", "alt+v"}, Slash: "paste-image", SearchOnly: true},
 	{ID: InputPasteRaw, Scope: Composer, Category: CategoryPrompt, Title: "Paste last redacted secret as raw text", Keys: []string{"alt+u"}, Hidden: true},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "alt+enter"}, Hidden: true},
 
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
 	{ID: ProvidersOpen, Category: CategoryModel, Title: "Switch provider", Slash: "provider", Args: "[instance] [model]", Hidden: true},
-	{ID: ConnectOpen, Category: CategoryModel, Title: "Connect provider", Slash: "connect"},
-	{ID: LoginOpen, Category: CategoryModel, Title: "Sign in to provider", Slash: "login", Aliases: []string{"auth"}, Args: "[provider]"},
-	{ID: EffortCycle, Category: CategoryModel, Title: "Cycle reasoning effort", Keys: []string{"ctrl+t"}},
+	{ID: ConnectOpen, Category: CategoryModel, Title: "Connect provider", Slash: "connect", SearchOnly: true},
+	{ID: LoginOpen, Category: CategoryModel, Title: "Sign in to provider", Slash: "login", Aliases: []string{"auth"}, Args: "[provider]", SearchOnly: true},
+	{ID: EffortCycle, Category: CategoryModel, Title: "Cycle reasoning effort", Keys: []string{"ctrl+t"}, SearchOnly: true},
 	{ID: EffortOpen, Category: CategoryModel, Title: "Change reasoning effort", Slash: "effort", Args: "[level]"},
-	{ID: SpeedSet, Category: CategoryModel, Title: "Change speed", Slash: "speed", Aliases: []string{"fast"}, Args: "[on|off]"},
-	{ID: PermissionsOpen, Category: CategoryModel, Title: "Change permissions (runtime_mode)", Leader: "p", Hint: "permissions", Slash: "permissions"},
-	{ID: ToolApprovalsOpen, Category: CategoryView, Title: "Manage persisted tool approvals", Slash: "approvals", Aliases: []string{"tool-approvals"}},
-	{ID: ModeSet, Category: CategoryModel, Title: "Switch interaction mode (interaction_mode)", Leader: "a", Hint: "mode", Slash: "mode", Args: "[mode]"},
-	{ID: ModeToggle, Scope: Composer, Category: CategoryModel, Title: "Toggle plan interaction mode", Keys: []string{"shift+tab"}, Slash: "plan"},
-	{ID: DraftWorktree, Category: CategoryModel, Title: "Toggle local or new worktree"},
-	{ID: ModelsRefresh, Category: CategoryModel, Title: "Refresh provider models"},
+	{ID: SpeedSet, Category: CategoryModel, Title: "Change speed", Slash: "speed", Aliases: []string{"fast"}, Args: "[on|off]", SearchOnly: true},
+	{ID: PermissionsOpen, Category: CategoryModel, Title: "Change permissions (runtime_mode)", Leader: "p", Hint: "permissions", Slash: "permissions", Args: "[mode]"},
+	{ID: ToolApprovalsOpen, Category: CategoryView, Title: "Manage persisted tool approvals", Slash: "approvals", Aliases: []string{"tool-approvals"}, SearchOnly: true},
+	{ID: ModeSet, Category: CategoryModel, Title: "Switch interaction mode (interaction_mode)", Leader: "a", Hint: "mode", Slash: "mode", Args: "[mode]", SearchOnly: true},
+	{ID: ModeToggle, Scope: Composer, Category: CategoryModel, Title: "Toggle plan interaction mode", Keys: []string{"shift+tab"}, Slash: "plan", Suggested: true},
+	{ID: DraftWorktree, Category: CategoryModel, Title: "Toggle local or new worktree", SearchOnly: true},
+	{ID: ModelsRefresh, Category: CategoryModel, Title: "Refresh provider models", SearchOnly: true},
 
-	{ID: SidebarToggle, Category: CategoryView, Title: "Toggle sidebar", Leader: "b", Hint: "sidebar"},
+	{ID: SidebarToggle, Category: CategoryView, Title: "Toggle sidebar", Leader: "b", Hint: "sidebar", SearchOnly: true},
 	{ID: SidebarScrollUp, Category: CategoryView, Title: "Scroll sidebar up", Keys: []string{"alt+pgup", "alt+k"}, Hidden: true},
 	{ID: SidebarScrollDown, Category: CategoryView, Title: "Scroll sidebar down", Keys: []string{"alt+pgdown", "alt+j"}, Hidden: true},
-	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]"},
-	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status"},
-	{ID: RulesOpen, Category: CategoryView, Title: "Inspect active instructions", Slash: "instructions", Aliases: []string{"rules", "memory"}},
-	{ID: MCPOpen, Category: CategoryView, Title: "Manage MCP servers", Slash: "mcp"},
+	{ID: ThemeSet, Category: CategoryView, Title: "Change theme", Slash: "theme", Args: "[auto|dark|light]", SearchOnly: true},
+	{ID: StatusOpen, Category: CategoryView, Title: "View status", Leader: "s", Hint: "status", Slash: "status", Suggested: true},
+	{ID: RulesOpen, Category: CategoryView, Title: "Inspect active instructions", Slash: "instructions", Aliases: []string{"rules", "memory"}, SearchOnly: true},
+	{ID: MCPOpen, Category: CategoryView, Title: "Manage MCP servers", Slash: "mcp", SearchOnly: true},
 	{ID: UsageOpen, Category: CategoryView, Title: "View usage and limits", Slash: "usage", Aliases: []string{"usage-limits", "limits"}},
-	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors"},
-	{ID: RecoverOpen, Category: CategoryView, Title: "Recover failed background work", Slash: "recover"},
-	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
-	{ID: CheckpointsOpen, Category: CategoryView, Title: "Show checkpoints", Slash: "checkpoints", Aliases: []string{"checkpoint", "timeline"}},
-	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
-	{ID: TranscriptVisibility, Category: CategoryView, Title: "Cycle tool-call visibility", Leader: "z", Hint: "visibility", Slash: "visibility", Aliases: []string{"zen"}, Args: "[show_all|hide_successful|hide_all|zen]"},
+	{ID: ErrorsOpen, Category: CategoryView, Title: "View recent errors", Slash: "errors", SearchOnly: true},
+	{ID: RecoverOpen, Category: CategoryView, Title: "Recover failed background work", Slash: "recover", SearchOnly: true},
+	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]", Suggested: true},
+	{ID: CheckpointsOpen, Category: CategoryView, Title: "Show checkpoints", Slash: "checkpoints", Aliases: []string{"checkpoint", "timeline"}, SearchOnly: true},
+	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details", SearchOnly: true},
+	{ID: TranscriptVisibility, Category: CategoryView, Title: "Cycle tool-call visibility", Leader: "z", Hint: "visibility", Slash: "visibility", Aliases: []string{"zen"}, Args: "[show_all|hide_successful|hide_all|zen]", SearchOnly: true},
 	{ID: TranscriptToggleBlock, Category: CategoryView, Title: "Toggle focused transcript block", Leader: "o", Hint: "block", Keys: []string{"alt+o"}},
-	{ID: TranscriptInspectBlock, Category: CategoryView, Title: "Inspect focused transcript block", Keys: []string{"alt+i"}},
+	{ID: TranscriptInspectBlock, Category: CategoryView, Title: "Inspect focused transcript block", Keys: []string{"alt+i"}, SearchOnly: true},
 	{ID: TranscriptPrevBlock, Category: CategoryView, Title: "Target previous transcript block", Keys: []string{"alt+["}, Hidden: true},
 	{ID: TranscriptNextBlock, Category: CategoryView, Title: "Target next transcript block", Keys: []string{"alt+]"}, Hidden: true},
-	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]"},
-	{ID: Redo, Category: CategoryView, Title: "Redo the last rollback", Leader: "r", Hint: "redo", Slash: "redo"},
-	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents"},
-	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list|tools]"},
-	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell"},
-	{ID: EditorOpen, Category: CategoryView, Title: "Edit workspace file", Slash: "edit", Args: "[path]"},
-	{ID: ExecCommand, Category: CategoryView, Title: "Run command in workspace", Slash: "exec", Args: "<command>", NeedsArgs: true},
+	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]", SearchOnly: true},
+	{ID: Redo, Category: CategoryView, Title: "Redo the last rollback", Leader: "r", Hint: "redo", Slash: "redo", SearchOnly: true},
+	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents", SearchOnly: true},
+	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list|tools]", SearchOnly: true},
+	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell", SearchOnly: true},
+	{ID: EditorOpen, Category: CategoryView, Title: "Edit workspace file", Slash: "edit", Args: "[path]", SearchOnly: true},
+	{ID: ExecCommand, Category: CategoryView, Title: "Run command in workspace", Slash: "exec", Args: "<command>", NeedsArgs: true, SearchOnly: true},
 	{ID: ScrollPageUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a page", Keys: []string{"pgup"}, Hidden: true},
 	{ID: ScrollPageDown, Scope: Composer, Category: CategoryView, Title: "Scroll down a page", Keys: []string{"pgdown"}, Hidden: true},
 	{ID: ScrollHalfUp, Scope: Composer, Category: CategoryView, Title: "Scroll up half a page", Keys: []string{"ctrl+u"}, Hidden: true},
@@ -284,11 +280,11 @@ var commands = []Command{
 	{ID: ScrollBottom, Scope: Composer, Category: CategoryView, Title: "Jump to the latest message", Keys: []string{"ctrl+alt+g", "end"}, Hidden: true},
 
 	{ID: CommandsOpen, Category: CategoryApp, Title: "Show commands", Keys: []string{"ctrl+p"}, Hidden: true},
-	{ID: DoctorOpen, Category: CategoryApp, Title: "Run doctor", Slash: "doctor"},
-	{ID: TriageOpen, Category: CategoryApp, Title: "Start guided triage", Slash: "triage"},
+	{ID: DoctorOpen, Category: CategoryApp, Title: "Run doctor", Slash: "doctor", SearchOnly: true},
+	{ID: TriageOpen, Category: CategoryApp, Title: "Start guided triage", Slash: "triage", SearchOnly: true},
 	{ID: HelpOpen, Category: CategoryApp, Title: "Help", Keys: []string{"?"}, Slash: "help"},
-	{ID: StateRefresh, Category: CategoryApp, Title: "Reload threads and workflows"},
-	{ID: Reconnect, Category: CategoryApp, Title: "Reconnect to server", Slash: "reconnect"},
+	{ID: StateRefresh, Category: CategoryApp, Title: "Reload threads and workflows", SearchOnly: true},
+	{ID: Reconnect, Category: CategoryApp, Title: "Reconnect to server", Slash: "reconnect", SearchOnly: true},
 	{ID: AppInterrupt, Category: CategoryApp, Title: "Clear the draft, interrupt, or quit", Keys: []string{"ctrl+c"}, Hidden: true},
 	{ID: AppQuit, Category: CategoryApp, Title: "Quit", Leader: "q", Hint: "quit", Slash: "quit", Aliases: []string{"exit"}},
 }
@@ -520,7 +516,8 @@ func NewRegistry(opts Options) (*Registry, []string) {
 
 	preferKey := map[ID]bool{ThreadWaiting: true}
 	for _, rule := range opts.Rules {
-		idx, ok := byID[rule.Command]
+		targetID := canonicalID(rule.Command)
+		idx, ok := byID[targetID]
 		if !ok {
 			warnings = append(warnings, fmt.Sprintf("unknown keybinding command %q", rule.Command))
 			continue
@@ -535,10 +532,10 @@ func NewRegistry(opts Options) (*Registry, []string) {
 		if rule.Unbind {
 			if strings.TrimSpace(rule.Key) == "" {
 				kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
-					return b.command == rule.Command && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+					return b.command == targetID && (whenExpr.IsZero() || b.when.Equal(whenExpr))
 				})
 				lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
-					return b.command == rule.Command && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+					return b.command == targetID && (whenExpr.IsZero() || b.when.Equal(whenExpr))
 				})
 				continue
 			}
@@ -549,11 +546,11 @@ func NewRegistry(opts Options) (*Registry, []string) {
 			}
 			if isLeader {
 				lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
-					return b.command == rule.Command && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+					return b.command == targetID && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
 				})
 			} else {
 				kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
-					return b.command == rule.Command && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+					return b.command == targetID && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
 				})
 			}
 			continue
@@ -568,14 +565,14 @@ func NewRegistry(opts Options) (*Registry, []string) {
 			lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
 				return b.key == parsedKey && b.when.Equal(whenExpr)
 			})
-			lbs = append([]leaderBinding{{command: rule.Command, key: parsedKey, when: whenExpr}}, lbs...)
-			preferKey[rule.Command] = false
+			lbs = append([]leaderBinding{{command: targetID, key: parsedKey, when: whenExpr}}, lbs...)
+			preferKey[targetID] = false
 		} else {
 			kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
 				return b.scope == cmd.Scope && b.key == parsedKey && b.when.Equal(whenExpr)
 			})
-			kbs = append([]keyBinding{{command: rule.Command, scope: cmd.Scope, key: parsedKey, when: whenExpr}}, kbs...)
-			preferKey[rule.Command] = true
+			kbs = append([]keyBinding{{command: targetID, scope: cmd.Scope, key: parsedKey, when: whenExpr}}, kbs...)
+			preferKey[targetID] = true
 		}
 	}
 
@@ -701,8 +698,17 @@ func (r *Registry) All() iter.Seq[Command] {
 	return slices.Values(r.commands)
 }
 
+func canonicalID(id ID) ID {
+	switch id {
+	case OpenProject, Search:
+		return ThreadsOpen
+	default:
+		return id
+	}
+}
+
 func (r *Registry) Command(id ID) (Command, bool) {
-	idx, ok := r.byID[id]
+	idx, ok := r.byID[canonicalID(id)]
 	if !ok {
 		return Command{}, false
 	}
@@ -794,17 +800,11 @@ func (r *Registry) ShortcutFor(id ID) string {
 }
 
 func (r *Registry) DisplayBindings(c Command) []string {
-	if r.preferKey[c.ID] {
-		bindings := slices.Clone(c.Keys[:min(len(c.Keys), 2)])
-		if len(bindings) < 2 && c.Leader != "" {
-			bindings = append(bindings, r.leaderKey+" "+c.Leader)
-		}
-		return bindings
-	}
+	bindings := slices.Clone(c.Keys[:min(len(c.Keys), 2)])
 	if c.Leader != "" {
-		return []string{r.leaderKey + " " + c.Leader}
+		bindings = append(bindings, r.leaderKey+" "+c.Leader)
 	}
-	return slices.Clone(c.Keys[:min(len(c.Keys), 2)])
+	return bindings
 }
 
 func Commands() []Command { return defaultRegistry.Commands() }
