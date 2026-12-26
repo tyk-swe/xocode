@@ -27,7 +27,7 @@ func (v View) Search(query string) View {
 	v.matches = v.findMatches(query)
 	if len(v.matches) == 0 {
 		v.matchIndex = -1
-		return v.layout()
+		return v.layoutRows()
 	}
 	v.matchIndex = 0
 	return v.revealMatch()
@@ -57,7 +57,7 @@ func (v View) ClearSearch() View {
 	v.searchQuery = ""
 	v.matches = nil
 	v.matchIndex = -1
-	v = v.layout()
+	v = v.layoutRows()
 	v.offset = v.clampOffset(offset)
 	return v
 }
@@ -103,20 +103,30 @@ func (v View) findMatches(query string) []searchMatch {
 
 func (v View) revealMatch() View {
 	if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
-		return v.layout()
+		return v.layoutRows()
 	}
 	match := v.matches[v.matchIndex]
 	v.selected = match.file
+	v.selecting = false
 	if v.selected < v.listOffset {
 		v.listOffset = v.selected
 	} else if v.height > 0 && v.selected >= v.listOffset+v.height {
 		v.listOffset = v.selected - v.height + 1
 	}
-	v = v.layout()
+	v = v.layoutRows()
 	key := lineKey{file: match.file, hunk: match.hunk, line: match.line}
 	if row, ok := v.lineRows[key]; ok {
 		if v.height <= 0 || row < v.offset || row >= v.offset+v.height {
 			v.offset = v.clampOffset(row - v.height/3)
+		}
+		if match.hunk >= 0 {
+			if _, isCode := v.locations[row]; isCode {
+				v.cursor = row
+			} else {
+				v.cursor = -1
+			}
+		} else {
+			v.cursor = -1
 		}
 	}
 	return v

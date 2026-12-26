@@ -91,12 +91,11 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 		return m, nil
 	}
 	ignoreWhitespace := false
+	prevSplit := false
 	view := diffview.New(m.palette)
 	if m.diff != nil {
 		ignoreWhitespace = m.diff.ignoreWhitespace
-		if m.diff.view.Split() {
-			view, _ = view.Key("S")
-		}
+		prevSplit = m.diff.view.EffectiveSplit()
 	}
 	requestID := m.nextRevision()
 	m.diff = &diffScreen{
@@ -108,6 +107,10 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 	}
 	m.bumpDomain(domainDiff)
 	m.recalculateLayout()
+	if prevSplit {
+		toggled, _ := m.diff.view.ToggleSplit()
+		m = m.withDiffView(toggled)
+	}
 	return m, m.loadDiffCmd(source, requestID, ignoreWhitespace)
 }
 
@@ -258,8 +261,22 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		next := *m.diff
 		next.searching = true
 		next.searchInput = ui.NewInput(m.palette, "Search diff…")
+		if query, _, _ := next.view.SearchStatus(); query != "" {
+			next.searchInput.SetValue(query)
+			next.searchInput.CursorEnd()
+		}
 		next.searchInput.Focus()
 		m.diff = &next
+		return m, nil
+	case "enter":
+		if m.diff.view.HasSearch() {
+			return m.withDiffView(m.diff.view.NextMatch()), nil
+		}
+		return m, nil
+	case "shift+enter":
+		if m.diff.view.HasSearch() {
+			return m.withDiffView(m.diff.view.PrevMatch()), nil
+		}
 		return m, nil
 	case "w":
 		if m.diff.source.kind == diffPR {
@@ -276,11 +293,32 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.editFeedback()
 	case "P":
 		return m.publishReview()
-	case "esc", "q":
+	case "esc":
+		if m.diff.view.Selecting() {
+			return m.withDiffView(m.diff.view.ClearSelection()), nil
+		}
+		if m.diff.view.HasSearch() {
+			return m.withDiffView(m.diff.view.ClearSearch()), nil
+		}
+		return m.finishFeedback(), nil
+	case "q":
 		if m.diff.view.Selecting() {
 			return m.withDiffView(m.diff.view.ClearSelection()), nil
 		}
 		return m.finishFeedback(), nil
+	case "S":
+		view, res := m.diff.view.ToggleSplit()
+		m = m.withDiffView(view)
+		switch res {
+		case diffview.SplitTooNarrow:
+			return m, m.setToast(toastInfo, fmt.Sprintf("Split view requires at least %d columns", diffview.SplitMinWidth))
+		case diffview.SplitAutoHidList:
+			return m, m.setToast(toastInfo, "File list hidden to fit split view")
+		default:
+			return m, nil
+		}
+	case "?":
+		return m.openText("Diff shortcuts", dialog.Medium, Model.diffShortcutsBody), nil
 
 	case "b":
 		if !m.diff.view.CanShowList() {
@@ -320,7 +358,11 @@ func (m Model) handleDiffSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.diff = &next
 		return m, nil
 	case "enter":
-		return m.withDiffView(m.diff.view.NextMatch()), nil
+		next := *m.diff
+		next.searching = false
+		next.searchInput.Blur()
+		m.diff = &next
+		return m, nil
 	case "shift+enter":
 		return m.withDiffView(m.diff.view.PrevMatch()), nil
 	case "ctrl+f":
@@ -530,8 +572,17 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	if screen.ignoreWhitespace {
 		totals = ui.Fg(palette.Secondary).Render("no ws") + "  " + totals
 	}
-	if screen.view.Split() {
+	if screen.view.EffectiveSplit() {
 		totals = ui.Fg(palette.Secondary).Render("split") + "  " + totals
+	}
+	if !screen.searching {
+		if query, current, total := screen.view.SearchStatus(); query != "" {
+			if total == 0 {
+				totals = ui.Fg(palette.Error).Render("no matches") + "  " + totals
+			} else {
+				totals = ui.Fg(palette.Secondary).Render(fmt.Sprintf("%d/%d", current, total)) + "  " + totals
+			}
+		}
 	}
 	if screen.truncated {
 		totals = ui.Fg(palette.Warning).Render("truncated") + "  " + totals
@@ -574,9 +625,9 @@ func (m Model) diffSearchBar(width int) string {
 		status = ui.Fg(m.palette.Secondary).Render(fmt.Sprintf("%d/%d", current, total))
 	}
 	hints := strings.Join([]string{
-		keyHint(m.palette, "enter", "next"),
+		keyHint(m.palette, "enter", "commit"),
 		keyHint(m.palette, "shift+enter", "prev"),
-		keyHint(m.palette, "esc", "close"),
+		keyHint(m.palette, "esc", "cancel"),
 	}, "  ")
 	right := hints
 	if status != "" {
@@ -590,6 +641,7 @@ func (m Model) diffSearchBar(width int) string {
 }
 
 func (m Model) diffHints(width int) string {
+	overflow := keyHint(m.palette, "?", "shortcuts")
 	if m.diff.view.Selecting() {
 		badge := ui.Fg(m.palette.Build).Bold(true).Render("SELECT")
 		hints := [][2]string{{"j/k", "extend"}, {"c", "comment"}, {"v", "clear"}, {"esc", "cancel"}}
@@ -598,37 +650,43 @@ func (m Model) diffHints(width int) string {
 		for _, hint := range hints {
 			parts = append(parts, keyHint(m.palette, hint[0], hint[1]))
 		}
-		return ui.Truncate(strings.Join(parts, "   "), width)
+		return fitDiffHints(parts, overflow, width)
 	}
 	fileListLabel := "file list"
 	if !m.diff.view.CanShowList() {
 		fileListLabel = "files"
 	}
+	escLabel := "back"
+	if m.diff.view.HasSearch() {
+		escLabel = "clear"
+	}
+	splitLabel := "split"
+	if m.diff.view.EffectiveSplit() {
+		splitLabel = "unified"
+	}
 	hints := [][2]string{
-		{"esc", "back"},
+		{"esc", escLabel},
 		{"/", "search"},
 		{"b", fileListLabel},
 		{"j/k", "move"},
 		{"v", "select"},
+		{"S", splitLabel},
 		{"c", "comment"},
 		{"o", "open"},
-		{"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))},
-		{"d", "source"},
 	}
+	if _, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
+		hints = append(hints, [2]string{"r", "roll back"})
+	}
+	hints = append(hints,
+		[2]string{"e", fmt.Sprintf("feedback (%d)", len(m.feedback()))},
+		[2]string{"d", "source"},
+	)
 	if m.diff.failure != "" {
 		hints = append([][2]string{{"R", "retry"}}, hints...)
 	}
 	if m.diff.source.public {
 		hints = append([][2]string{{"P", "publish review"}}, hints...)
 	}
-	if _, ok := m.findCheckpoint(m.diff.source.checkpoint); ok {
-		hints = append(hints, [2]string{"r", "roll back"})
-	}
-	splitLabel := "split"
-	if m.diff.view.Split() {
-		splitLabel = "unified"
-	}
-	hints = append(hints, [2]string{"S", splitLabel})
 	if m.diff.source.kind != diffPR {
 		wsLabel := "hide ws"
 		if m.diff.ignoreWhitespace {
@@ -641,5 +699,107 @@ func (m Model) diffHints(width int) string {
 	for i, hint := range hints {
 		parts[i] = keyHint(m.palette, hint[0], hint[1])
 	}
-	return ui.Truncate(strings.Join(parts, "   "), width)
+	return fitDiffHints(parts, overflow, width)
+}
+
+func fitDiffHints(parts []string, overflow string, width int) string {
+	const sep = "  "
+	sepWidth := lipgloss.Width(sep)
+	joined := strings.Join(parts, sep)
+	if lipgloss.Width(joined) <= width {
+		return joined
+	}
+	overflowWidth := lipgloss.Width(overflow)
+	if overflowWidth > width {
+		return ui.Truncate(overflow, width)
+	}
+	var fitted []string
+	used := 0
+	for _, part := range parts {
+		partWidth := lipgloss.Width(part)
+		need := partWidth
+		if len(fitted) > 0 {
+			need += sepWidth
+		}
+		if used+need+sepWidth+overflowWidth > width {
+			break
+		}
+		fitted = append(fitted, part)
+		used += need
+	}
+	fitted = append(fitted, overflow)
+	return strings.Join(fitted, sep)
+}
+
+type diffShortcutSection struct {
+	title string
+	rows  [][2]string
+}
+
+var diffShortcutSections = []diffShortcutSection{
+	{
+		title: "Navigation",
+		rows: [][2]string{
+			{"j/k, up/down", "Move cursor line by line"},
+			{"pgup/pgdown", "Scroll a full page"},
+			{"ctrl+u/ctrl+d", "Scroll half a page"},
+			{"g/G, home/end", "Jump to top or bottom"},
+			{"n/p", "Next or previous file"},
+			{"]/[", "Next or previous hunk"},
+		},
+	},
+	{
+		title: "Search",
+		rows: [][2]string{
+			{"/, ctrl+f", "Search across files and hunks"},
+			{"enter", "Commit search or next match"},
+			{"shift+enter", "Step to previous match"},
+			{"esc", "Cancel typing or clear search"},
+		},
+	},
+	{
+		title: "View & Files",
+		rows: [][2]string{
+			{"S", "Toggle split / unified (80+ cols)"},
+			{"s", "Toggle single-file / all-files"},
+			{"b", "Toggle file list or file picker"},
+			{"w", "Toggle ignoring whitespace"},
+			{"d", "Switch diff source"},
+			{"o", "Open file and line in editor"},
+			{"R", "Retry loading diff"},
+		},
+	},
+	{
+		title: "Selection & Review",
+		rows: [][2]string{
+			{"v", "Start or clear line selection"},
+			{"c", "Comment on selected lines"},
+			{"e", "Edit or remove pending feedback"},
+			{"P", "Publish public PR review"},
+			{"r", "Roll back turn checkpoint"},
+			{"esc, q", "Clear mode or close diff"},
+			{"?", "Show diff shortcuts"},
+		},
+	},
+}
+
+func (m Model) diffShortcutsBody(width int) []string {
+	const keyCol = 16
+	heading := ui.Fg(m.palette.Muted).Bold(true)
+	keys, description := ui.Fg(m.palette.Text), ui.Fg(m.palette.Muted)
+	row := func(left, right string) string {
+		padded := fmt.Sprintf("%-*s ", keyCol, left)
+		return keys.Render(ui.Truncate(padded, width)) + description.Render(ui.Truncate(right, max(width-lipgloss.Width(padded), 0)))
+	}
+	var lines []string
+	for i, section := range diffShortcutSections {
+		if i > 0 {
+			lines = append(lines, "")
+		}
+		lines = append(lines, heading.Render(section.title))
+		for _, entry := range section.rows {
+			lines = append(lines, row(entry[0], entry[1]))
+		}
+	}
+	return lines
 }

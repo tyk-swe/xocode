@@ -139,7 +139,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. Press `c` to comment, `e` to edit or remove comments. Close the diff to return private feedback to the composer |
 | PR reviews | Open a public review draft from PR details, add comments and press `P` to publish. Confirm the target and SHA. Leaving the viewer keeps public comments separate from the agent draft |
 | Workflows | `Ctrl+T` store, hooks, filters, signals and withdrawals, `Ctrl+R` resume, `Alt+X` twice to cancel |
-| Diff viewer | `/` / `Ctrl+F` search (`Enter` / `Shift+Enter` next or previous match), `S` split view, `w` hide whitespace, `j` / `k` scroll, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `o` open file in `$VISUAL` or `$EDITOR`, `d` source, `r` roll back a turn, `q` or `Esc` close |
+| Diff viewer | `/` / `Ctrl+F` search (`Enter` commits search then steps to next match, `Shift+Enter` previous match, `Esc` clears highlights), `S` split view, `w` hide whitespace, `j` / `k` move, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `o` open file in `$VISUAL` or `$EDITOR`, `d` source, `r` roll back a turn, `?` shortcuts, `q` or `Esc` close |
 
 ## Composer slash commands
 
