@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -160,6 +161,7 @@ type Model struct {
 	workflows        []WorkflowOverview
 	workflowDefs     workflowDefinitions
 	git              gitState
+	vcsGen           uint64
 	usage            usageState
 	modified         modifiedFiles
 	version          string
@@ -1252,6 +1254,15 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if pid := m.activeProjectID(); pid != "" {
 			return m, m.loadWorkflowsCmd(pid)
 		}
+	case EventVCSUpdated:
+		if ev.GitStatus == nil || !sameWorkspaceDir(ev.Workdir, m.activeWorkspaceDir()) {
+			return m, nil
+		}
+		m.git = newGitState(*ev.GitStatus, nil)
+		m.vcsGen++
+		m.bumpDomain(domainStatus)
+		m, diffCmd := m.refreshDiff(false)
+		return m, diffCmd
 	case EventNotice:
 		if ev.Err != nil {
 			return m, m.setToast(toastError, formatError(ev.Err))
@@ -1899,6 +1910,25 @@ func (m Model) activeWorkspaceDir() string {
 		return p.WorkspaceRoot
 	}
 	return ""
+}
+
+func sameWorkspaceDir(a, b string) bool {
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ca, errA := checkpoint.CanonicalizePath(a)
+	if errA != nil {
+		ca = filepath.Clean(a)
+	}
+	cb, errB := checkpoint.CanonicalizePath(b)
+	if errB != nil {
+		cb = filepath.Clean(b)
+	}
+	return ca == cb
 }
 
 func (m Model) findProvider(id domain.ProviderInstanceID) *provider.ProbeResult {

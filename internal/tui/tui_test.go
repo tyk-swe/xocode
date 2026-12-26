@@ -9909,6 +9909,61 @@ func BenchmarkDialogOpenAndNavigate(b *testing.B) {
 	})
 }
 
+func TestLiveVCSUpdateRefreshesStatusAndOpenWorkingDiff(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	firstPatch := "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n-old\n+v1\n"
+	secondPatch := "diff --git a/app.go b/app.go\n--- a/app.go\n+++ b/app.go\n@@ -1 +1 @@\n-old\n+v2\n"
+	fb.uncommittedDiff = checkpoint.DiffResult{Patch: firstPatch}
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	var cmd tea.Cmd
+	m, cmd = m.showDiff(diffSource{kind: diffUncommitted})
+	m = runCmd(t, m, cmd)
+	if m.diff == nil || !m.diff.loaded {
+		t.Fatalf("expected initial uncommitted diff to be loaded")
+	}
+	initialRev := m.diff.revision
+	assertScreen(t, m, []string{"+ v1"}, []string{"+ v2"})
+
+	m, otherCmd := m.handleBackendEvent(Event{
+		Type:      EventVCSUpdated,
+		Workdir:   "/some/other/repo",
+		GitStatus: &checkpoint.WorkspaceGitStatus{Branch: "other-branch"},
+	})
+	if otherCmd != nil {
+		t.Fatalf("expected EventVCSUpdated for unrelated workspace to be ignored")
+	}
+	if m.diff.revision != initialRev {
+		t.Fatalf("expected diff revision unchanged for unrelated workspace, got %q vs %q", m.diff.revision, initialRev)
+	}
+
+	fb.mu.Lock()
+	fb.uncommittedDiff = checkpoint.DiffResult{Patch: secondPatch}
+	fb.mu.Unlock()
+	m, refreshCmd := m.handleBackendEvent(Event{
+		Type:    EventVCSUpdated,
+		Workdir: m.activeWorkspaceDir(),
+		GitStatus: &checkpoint.WorkspaceGitStatus{
+			Branch:           "feat/live-branch",
+			HeadCommit:       "deadbeef",
+			UncommittedFiles: 1,
+		},
+	})
+	if m.git.status == nil || m.git.status.Branch != "feat/live-branch" {
+		t.Fatalf("expected live git status branch feat/live-branch, got %+v", m.git.status)
+	}
+	if m.diff.revision == initialRev {
+		t.Fatalf("expected diffRevision to change after live VCS update, still %q", m.diff.revision)
+	}
+	if refreshCmd == nil {
+		t.Fatalf("expected live VCS update to trigger refreshDiff command")
+	}
+	m = runCmd(t, m, refreshCmd)
+	assertScreen(t, m, []string{"+ v2"}, nil)
+}
+
 func TestModalBackstackBreadcrumbsAndDismissAcrossFlows(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

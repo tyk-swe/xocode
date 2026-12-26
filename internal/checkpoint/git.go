@@ -287,9 +287,18 @@ func isNotGitRepoStderr(stderr string) bool {
 		strings.Contains(lower, "must be run in a work tree")
 }
 
+type RepoMetadataDirs struct {
+	WorkspaceDir string
+	RepoRoot     string
+	GitDir       string
+	CommonDir    string
+	IsWorktree   bool
+}
+
 type repoDirs struct {
 	workspaceDir string
 	repoRoot     string
+	gitDir       string
 	commonDir    string
 	isWorktree   bool
 }
@@ -345,8 +354,23 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (re
 	return repoDirs{
 		workspaceDir: canonical,
 		repoRoot:     root,
+		gitDir:       gitDir,
 		commonDir:    commonDir,
 		isWorktree:   gitDir != commonDir,
+	}, nil
+}
+
+func ResolveRepoMetadataDirs(ctx context.Context, dir string) (RepoMetadataDirs, error) {
+	dirs, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+	if err != nil {
+		return RepoMetadataDirs{}, err
+	}
+	return RepoMetadataDirs{
+		WorkspaceDir: dirs.workspaceDir,
+		RepoRoot:     dirs.repoRoot,
+		GitDir:       dirs.gitDir,
+		CommonDir:    dirs.commonDir,
+		IsWorktree:   dirs.isWorktree,
 	}, nil
 }
 
