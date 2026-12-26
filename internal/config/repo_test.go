@@ -284,6 +284,130 @@ use_worktree = false
 	}
 }
 
+func TestResolveProjectSettingsWorktreePolicyAndCleanup(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	globalDefault, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir default: %v", err)
+	}
+
+	repoCfg := config.RepoConfig{
+		WorktreeSubmodules:     new(true),
+		WorktreeSparsePatterns: ".repo-sparse",
+	}
+	projEmpty := domain.Project{ID: "prj_wt", WorkspaceRoot: "/tmp/workspace/app"}
+
+	rDefault := config.ResolveProjectSettings(globalDefault, projEmpty, config.RepoConfig{}, "", false)
+	if rDefault.WorktreeSubmodules.Value != domain.WorktreeSubmodulesNone || rDefault.WorktreeSubmodules.Source != config.TierDefault {
+		t.Fatalf("expected default submodules=none, got %+v", rDefault.WorktreeSubmodules)
+	}
+	if rDefault.WorktreeSparsePatterns.Value != "" || rDefault.WorktreeSparsePatterns.Source != config.TierDefault {
+		t.Fatalf("expected default sparse empty, got %+v", rDefault.WorktreeSparsePatterns)
+	}
+	if rDefault.WorktreeBaseDir.Value != filepath.Join("/tmp/workspace", ".xocode-worktrees") || rDefault.WorktreeBaseDir.Source != config.TierDefault {
+		t.Fatalf("expected default base dir, got %+v", rDefault.WorktreeBaseDir)
+	}
+	if rDefault.WorktreeBranchTemplate.Value != "xocode/{thread}" || rDefault.WorktreeBranchTemplate.Source != config.TierDefault {
+		t.Fatalf("expected default branch template, got %+v", rDefault.WorktreeBranchTemplate)
+	}
+	if rDefault.WorktreeLayoutHook.Value != "" || rDefault.WorktreeLayoutHook.Source != config.TierDefault {
+		t.Fatalf("expected default layout hook empty, got %+v", rDefault.WorktreeLayoutHook)
+	}
+	if rDefault.WorktreeCleanup.Enabled.Value || rDefault.WorktreeCleanup.Enabled.Source != config.TierDefault {
+		t.Fatalf("expected default cleanup enabled=false, got %+v", rDefault.WorktreeCleanup.Enabled)
+	}
+	if rDefault.WorktreeCleanup.InactiveAfterDays.Value != 7 || rDefault.WorktreeCleanup.InactiveAfterDays.Source != config.TierDefault {
+		t.Fatalf("expected default cleanup inactive days=7, got %+v", rDefault.WorktreeCleanup.InactiveAfterDays)
+	}
+
+	rRepo := config.ResolveProjectSettings(globalDefault, projEmpty, repoCfg, "", true)
+	if rRepo.WorktreeSubmodules.Value != domain.WorktreeSubmodulesRecursive || rRepo.WorktreeSubmodules.Source != config.TierRepo {
+		t.Fatalf("expected repo submodules=recursive, got %+v", rRepo.WorktreeSubmodules)
+	}
+	if rRepo.WorktreeSparsePatterns.Value != ".repo-sparse" || rRepo.WorktreeSparsePatterns.Source != config.TierRepo {
+		t.Fatalf("expected repo sparse patterns, got %+v", rRepo.WorktreeSparsePatterns)
+	}
+
+	globalTOML := `
+[worktree_cleanup]
+enabled = true
+inactive_after_days = 14
+protect_dirty = false
+`
+	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	globalExplicit, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		t.Fatalf("LoadFromDir explicit: %v", err)
+	}
+	rGlobal := config.ResolveProjectSettings(globalExplicit, projEmpty, repoCfg, "", true)
+	if !rGlobal.WorktreeCleanup.Enabled.Value || rGlobal.WorktreeCleanup.Enabled.Source != config.TierGlobal {
+		t.Fatalf("expected global cleanup enabled=true, got %+v", rGlobal.WorktreeCleanup.Enabled)
+	}
+	if rGlobal.WorktreeCleanup.InactiveAfterDays.Value != 14 || rGlobal.WorktreeCleanup.InactiveAfterDays.Source != config.TierGlobal {
+		t.Fatalf("expected global cleanup inactive days=14, got %+v", rGlobal.WorktreeCleanup.InactiveAfterDays)
+	}
+	if rGlobal.WorktreeCleanup.ProtectDirty.Value || rGlobal.WorktreeCleanup.ProtectDirty.Source != config.TierGlobal {
+		t.Fatalf("expected global protect_dirty=false, got %+v", rGlobal.WorktreeCleanup.ProtectDirty)
+	}
+	if !rGlobal.WorktreeCleanup.CleanSettled.Value || rGlobal.WorktreeCleanup.CleanSettled.Source != config.TierDefault {
+		t.Fatalf("expected default clean_settled=true, got %+v", rGlobal.WorktreeCleanup.CleanSettled)
+	}
+
+	projOverride := domain.Project{
+		ID:            "prj_wt",
+		WorkspaceRoot: "/tmp/workspace/app",
+		WorktreePolicy: &domain.WorktreePolicy{
+			BaseDir:            "/custom/wt",
+			BranchTemplate:     "feat/{title}",
+			Submodules:         domain.WorktreeSubmodulesInit,
+			SparsePatternsPath: "/custom/sparse",
+			LayoutHook:         "echo hi",
+		},
+		WorktreeCleanup: &domain.WorktreeCleanupPolicy{
+			Enabled:           new(false),
+			InactiveAfterDays: new(3.5),
+			CleanSettled:      new(false),
+			CleanMergedPR:     new(false),
+			ProtectDirty:      new(true),
+		},
+	}
+	rProj := config.ResolveProjectSettings(globalExplicit, projOverride, repoCfg, "", true)
+	if rProj.WorktreeBaseDir.Value != "/custom/wt" || rProj.WorktreeBaseDir.Source != config.TierProject {
+		t.Fatalf("expected project base dir, got %+v", rProj.WorktreeBaseDir)
+	}
+	if rProj.WorktreeBranchTemplate.Value != "feat/{title}" || rProj.WorktreeBranchTemplate.Source != config.TierProject {
+		t.Fatalf("expected project branch template, got %+v", rProj.WorktreeBranchTemplate)
+	}
+	if rProj.WorktreeSubmodules.Value != domain.WorktreeSubmodulesInit || rProj.WorktreeSubmodules.Source != config.TierProject {
+		t.Fatalf("expected project submodules=init overriding repo, got %+v", rProj.WorktreeSubmodules)
+	}
+	if rProj.WorktreeSparsePatterns.Value != "/custom/sparse" || rProj.WorktreeSparsePatterns.Source != config.TierProject {
+		t.Fatalf("expected project sparse patterns overriding repo, got %+v", rProj.WorktreeSparsePatterns)
+	}
+	if rProj.WorktreeLayoutHook.Value != "echo hi" || rProj.WorktreeLayoutHook.Source != config.TierProject {
+		t.Fatalf("expected project layout hook, got %+v", rProj.WorktreeLayoutHook)
+	}
+	if rProj.WorktreeCleanup.Enabled.Value || rProj.WorktreeCleanup.Enabled.Source != config.TierProject {
+		t.Fatalf("expected project cleanup enabled=false, got %+v", rProj.WorktreeCleanup.Enabled)
+	}
+	if rProj.WorktreeCleanup.InactiveAfterDays.Value != 3.5 || rProj.WorktreeCleanup.InactiveAfterDays.Source != config.TierProject {
+		t.Fatalf("expected project cleanup inactive days=3.5, got %+v", rProj.WorktreeCleanup.InactiveAfterDays)
+	}
+	if rProj.WorktreeCleanup.CleanSettled.Value || rProj.WorktreeCleanup.CleanSettled.Source != config.TierProject {
+		t.Fatalf("expected project clean_settled=false, got %+v", rProj.WorktreeCleanup.CleanSettled)
+	}
+	if rProj.WorktreeCleanup.CleanMergedPR.Value || rProj.WorktreeCleanup.CleanMergedPR.Source != config.TierProject {
+		t.Fatalf("expected project clean_merged_pr=false, got %+v", rProj.WorktreeCleanup.CleanMergedPR)
+	}
+	if !rProj.WorktreeCleanup.ProtectDirty.Value || rProj.WorktreeCleanup.ProtectDirty.Source != config.TierProject {
+		t.Fatalf("expected project protect_dirty=true, got %+v", rProj.WorktreeCleanup.ProtectDirty)
+	}
+}
+
 func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 	t.Parallel()
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -25,7 +26,6 @@ func newProjectCmd(st *rootState) *cobra.Command {
 	cmd.AddCommand(
 		newProjectAddCmd(st),
 		newProjectInitCmd(st),
-		newProjectConfigCmd(st),
 		newProjectListCmd(st),
 		newProjectShowCmd(st),
 		newProjectSetCmd(st),
@@ -139,6 +139,28 @@ func (f *projectConfigFlags) toPatch(cmd *cobra.Command) (app.ProjectConfigPatch
 	return patch, nil
 }
 
+func (f *projectConfigFlags) hasNonTitleChanges(cmd *cobra.Command) bool {
+	flags := cmd.Flags()
+	for _, name := range []string{
+		"workflow-triggers",
+		"worktree-base",
+		"worktree-branch-template",
+		"worktree-submodules",
+		"worktree-sparse-patterns",
+		"worktree-layout-hook",
+		"worktree-cleanup-enabled",
+		"worktree-cleanup-inactive-days",
+		"worktree-cleanup-settled",
+		"worktree-cleanup-merged-pr",
+		"worktree-cleanup-protect-dirty",
+	} {
+		if flags.Changed(name) {
+			return true
+		}
+	}
+	return len(f.trackFolders) > 0 || len(f.untrackFolders) > 0 || len(f.ignoreRepos) > 0 || len(f.unignoreRepos) > 0
+}
+
 func newProjectAddCmd(st *rootState) *cobra.Command {
 	var flags *projectConfigFlags
 
@@ -195,37 +217,6 @@ func newProjectInitCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&force, "force", false, "Overwrite an existing AGENTS.md file")
-	return cmd
-}
-
-func newProjectConfigCmd(st *rootState) *cobra.Command {
-	var flags *projectConfigFlags
-
-	cmd := &cobra.Command{
-		Use:   "config <id-or-path>",
-		Short: "Update tracked repositories, ignored patterns, and worktree policies for a project",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
-			patch, err := flags.toPatch(cmd)
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				proj, err := a.ResolveProject(ctx, args[0])
-				if err != nil {
-					return err
-				}
-				updated, err := a.ConfigureProject(ctx, proj.ID, patch)
-				if err != nil {
-					return err
-				}
-				return st.writeResult(cmd, map[string]any{"project": updated},
-					"Updated project %s (%s) with %d repositories\n", updated.Title, updated.ID, len(updated.Repositories))
-			})
-		},
-	}
-
-	flags = bindProjectConfigFlags(cmd, true)
 	return cmd
 }
 
@@ -419,6 +410,13 @@ func repoTrustStatus(settings config.ResolvedProjectSettings) string {
 	return "untrusted"
 }
 
+func workflowTriggerStatus(proj domain.Project) string {
+	if len(proj.TrustedWorkflowTriggers) == 0 {
+		return "disabled"
+	}
+	return fmt.Sprintf("enabled (%d approved)", len(proj.TrustedWorkflowTriggers))
+}
+
 func newProjectShowCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "show [id-or-path]",
@@ -438,10 +436,11 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 					return st.writeJSON(cmd, res)
 				}
 				out := cmd.OutOrStdout()
-				fmt.Fprintf(out, "Project:       %s (%s)\n", res.Project.Title, res.Project.ID)
-				fmt.Fprintf(out, "Workspace:     %s\n", res.Project.WorkspaceRoot)
-				fmt.Fprintf(out, "Repo Config:   %s\n", valueOrDash(res.Settings.RepoConfigPath))
-				fmt.Fprintf(out, "Repo Scripts:  %s\n", repoTrustStatus(res.Settings))
+				fmt.Fprintf(out, "Project:           %s (%s)\n", res.Project.Title, res.Project.ID)
+				fmt.Fprintf(out, "Workspace:         %s\n", res.Project.WorkspaceRoot)
+				fmt.Fprintf(out, "Repo Config:       %s\n", valueOrDash(res.Settings.RepoConfigPath))
+				fmt.Fprintf(out, "Repo Scripts:      %s\n", repoTrustStatus(res.Settings))
+				fmt.Fprintf(out, "Workflow Triggers: %s\n", workflowTriggerStatus(res.Project))
 				fmt.Fprintln(out)
 				fmt.Fprintln(out, "Settings:")
 				tw := newTabWriter(out)
@@ -449,10 +448,44 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(tw, "default_model\t%s\t%s\n", formatModelSelection(res.Settings.DefaultModelSelection.Value), res.Settings.DefaultModelSelection.Source)
 				fmt.Fprintf(tw, "default_use_worktree\t%t\t%s\n", res.Settings.DefaultUseWorktree.Value, res.Settings.DefaultUseWorktree.Source)
 				fmt.Fprintf(tw, "default_start_from_origin\t%t\t%s\n", res.Settings.DefaultStartFromOrigin.Value, res.Settings.DefaultStartFromOrigin.Source)
-				fmt.Fprintf(tw, "worktree_submodules\t%t\t%s\n", res.Settings.WorktreeSubmodules.Value, res.Settings.WorktreeSubmodules.Source)
+				fmt.Fprintf(tw, "worktree_base_dir\t%s\t%s\n", valueOrDash(res.Settings.WorktreeBaseDir.Value), res.Settings.WorktreeBaseDir.Source)
+				fmt.Fprintf(tw, "worktree_branch_template\t%s\t%s\n", valueOrDash(res.Settings.WorktreeBranchTemplate.Value), res.Settings.WorktreeBranchTemplate.Source)
+				fmt.Fprintf(tw, "worktree_submodules\t%s\t%s\n", res.Settings.WorktreeSubmodules.Value, res.Settings.WorktreeSubmodules.Source)
 				fmt.Fprintf(tw, "worktree_sparse_patterns_path\t%s\t%s\n", valueOrDash(res.Settings.WorktreeSparsePatterns.Value), res.Settings.WorktreeSparsePatterns.Source)
+				fmt.Fprintf(tw, "worktree_layout_hook\t%s\t%s\n", valueOrDash(res.Settings.WorktreeLayoutHook.Value), res.Settings.WorktreeLayoutHook.Source)
+				fmt.Fprintf(tw, "worktree_cleanup_enabled\t%t\t%s\n", res.Settings.WorktreeCleanup.Enabled.Value, res.Settings.WorktreeCleanup.Enabled.Source)
+				fmt.Fprintf(tw, "worktree_cleanup_inactive_days\t%s\t%s\n", strconv.FormatFloat(res.Settings.WorktreeCleanup.InactiveAfterDays.Value, 'g', -1, 64), res.Settings.WorktreeCleanup.InactiveAfterDays.Source)
+				fmt.Fprintf(tw, "worktree_cleanup_settled\t%t\t%s\n", res.Settings.WorktreeCleanup.CleanSettled.Value, res.Settings.WorktreeCleanup.CleanSettled.Source)
+				fmt.Fprintf(tw, "worktree_cleanup_merged_pr\t%t\t%s\n", res.Settings.WorktreeCleanup.CleanMergedPR.Value, res.Settings.WorktreeCleanup.CleanMergedPR.Source)
+				fmt.Fprintf(tw, "worktree_cleanup_protect_dirty\t%t\t%s\n", res.Settings.WorktreeCleanup.ProtectDirty.Value, res.Settings.WorktreeCleanup.ProtectDirty.Source)
 				if err := tw.Flush(); err != nil {
 					return err
+				}
+
+				fmt.Fprintf(out, "\nRepositories (%d):\n", len(res.Project.Repositories))
+				if len(res.Project.Repositories) == 0 {
+					fmt.Fprintln(out, "  None discovered.")
+				} else {
+					rtw := newTabWriter(out)
+					fmt.Fprintln(rtw, "NAME\tTRACKED\tPATH")
+					for _, r := range res.Project.Repositories {
+						fmt.Fprintf(rtw, "%s\t%t\t%s\n", r.Name, r.Tracked, r.Path)
+					}
+					if err := rtw.Flush(); err != nil {
+						return err
+					}
+				}
+				if len(res.Project.TrackedFolders) > 0 {
+					fmt.Fprintf(out, "\nTracked Folders (%d):\n", len(res.Project.TrackedFolders))
+					for _, folder := range res.Project.TrackedFolders {
+						fmt.Fprintf(out, "  %s\n", folder)
+					}
+				}
+				if len(res.Project.IgnoredRepos) > 0 {
+					fmt.Fprintf(out, "\nIgnored Repos (%d):\n", len(res.Project.IgnoredRepos))
+					for _, pattern := range res.Project.IgnoredRepos {
+						fmt.Fprintf(out, "  %s\n", pattern)
+					}
 				}
 
 				fmt.Fprintf(out, "\nScripts (%d):\n", len(res.Settings.Scripts))
@@ -474,7 +507,7 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 
 func newProjectSetCmd(st *rootState) *cobra.Command {
 	var (
-		title                string
+		cfgFlags             *projectConfigFlags
 		providerID           string
 		model                string
 		clearModel           bool
@@ -485,56 +518,88 @@ func newProjectSetCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "set <id-or-path>",
-		Short: "Store local per-project setting overrides in SQLite without modifying xocode.toml",
-		Args:  cobra.ExactArgs(1),
+		Use:     "set <id-or-path>",
+		Aliases: []string{"config"},
+		Short:   "Update local project overrides, tracked repositories, and worktree policies without modifying xocode.toml",
+		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.CalledAs() == "config" {
+				fmt.Fprintln(cmd.ErrOrStderr(), "Warning: `xocode project config` is deprecated; use `xocode project set` instead.")
+			}
+
+			patch, err := cfgFlags.toPatch(cmd)
+			if err != nil {
+				return err
+			}
+			titleChanged := cmd.Flags().Changed("title")
+			if titleChanged && strings.TrimSpace(cfgFlags.title) == "" {
+				return fmt.Errorf("project title cannot be blank")
+			}
+
 			update := app.ProjectSettingsUpdate{
 				ClearModel:           clearModel,
 				ClearUseWorktree:     clearUseWorktree,
 				ClearStartFromOrigin: clearStartFromOrigin,
 			}
-			changed := clearModel || clearUseWorktree || clearStartFromOrigin
-			if cmd.Flags().Changed("title") {
-				update.Title = &title
-				changed = true
-			}
+			hasSettingsChanges := clearModel || clearUseWorktree || clearStartFromOrigin
 			if cmd.Flags().Changed("provider") {
 				id := domain.ProviderInstanceID(strings.TrimSpace(providerID))
 				update.Provider = &id
-				changed = true
+				hasSettingsChanges = true
 			}
 			if cmd.Flags().Changed("model") {
 				update.Model = &model
-				changed = true
+				hasSettingsChanges = true
 			}
 			if cmd.Flags().Changed("use-worktree") {
 				update.UseWorktree = &useWorktree
-				changed = true
+				hasSettingsChanges = true
 			}
 			if cmd.Flags().Changed("start-from-origin") {
 				update.StartFromOrigin = &startFromOrigin
-				changed = true
+				hasSettingsChanges = true
 			}
-			if !changed {
-				return fmt.Errorf("specify at least one setting flag (for example --use-worktree, --start-from-origin, --provider, --model, or --title)")
+
+			hasConfigChanges := cfgFlags.hasNonTitleChanges(cmd)
+			if titleChanged && !hasConfigChanges {
+				v := cfgFlags.title
+				update.Title = &v
+				patch.Title = nil
+				hasSettingsChanges = true
 			}
+			if !hasConfigChanges && !hasSettingsChanges {
+				return fmt.Errorf("specify at least one setting flag (for example --title, --provider, --model, --use-worktree, --worktree-submodules, or --track)")
+			}
+
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				proj, err := a.ResolveProject(ctx, args[0])
 				if err != nil {
 					return err
 				}
-				update.ProjectID = proj.ID
-				res, err := a.UpdateProjectSettings(ctx, update)
-				if err != nil {
-					return err
+				if hasConfigChanges {
+					if _, err := a.ConfigureProject(ctx, proj.ID, patch); err != nil {
+						return err
+					}
+				}
+				var res app.ProjectShowResult
+				if hasSettingsChanges {
+					update.ProjectID = proj.ID
+					res, err = a.UpdateProjectSettings(ctx, update)
+					if err != nil {
+						return err
+					}
+				} else {
+					res, err = a.ShowProject(ctx, proj.ID)
+					if err != nil {
+						return err
+					}
 				}
 				return st.writeResult(cmd, res, "Updated settings for project %s (%s)\n", res.Project.Title, res.Project.ID)
 			})
 		},
 	}
 
-	cmd.Flags().StringVar(&title, "title", "", "Set display title for the project")
+	cfgFlags = bindProjectConfigFlags(cmd, true)
 	cmd.Flags().StringVar(&providerID, "provider", "", "Set local default provider instance override")
 	cmd.Flags().StringVar(&model, "model", "", "Set local default model override")
 	cmd.Flags().BoolVar(&clearModel, "clear-model", false, "Clear local default model selection override")
@@ -628,7 +693,7 @@ func newProjectScriptAddCmd(st *rootState) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "add <id-or-path>",
-		Short: "Add a local lifecycle script to a project in SQLite",
+		Short: "Add a local lifecycle script override to a project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {

@@ -158,6 +158,49 @@ func TestMultiRepoWorktreeCreationPolicyAndAggregatedDiff(t *testing.T) {
 	}
 }
 
+func TestWorktreeCreateHonorsProjectPolicyOverRepoConfig(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repoDir := initOrchestratorRepo(t, filepath.Join(t.TempDir(), "repo"), map[string]string{
+		"a/one.txt":    "one\n",
+		"b/two.txt":    "two\n",
+		".repo-sparse": "a/\n",
+		"xocode.toml":  "worktree_sparse_patterns_path = \".repo-sparse\"\n",
+	})
+	projectSparse := filepath.Join(t.TempDir(), "project-sparse")
+	if err := os.WriteFile(projectSparse, []byte("b/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ws := threadWorkspace{
+		branch:       "xocode/test-policy",
+		worktreePath: filepath.Join(t.TempDir(), "wt"),
+		repoDir:      repoDir,
+		policy: &domain.WorktreePolicy{
+			Submodules:         domain.WorktreeSubmodulesNone,
+			SparsePatternsPath: projectSparse,
+			LayoutHook:         "echo hook > .hook-ran",
+		},
+	}
+	created, err := ws.create(ctx, "")
+	if err != nil {
+		t.Fatalf("threadWorkspace.create: %v", err)
+	}
+	defer func() { _ = created.discard(context.Background()) }()
+
+	if _, err := os.Stat(filepath.Join(created.worktreePath, "b", "two.txt")); err != nil {
+		t.Fatalf("expected project sparse pattern b/two.txt present: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(created.worktreePath, "a", "one.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected repo sparse pattern a/one.txt overridden by project policy, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(created.worktreePath, ".hook-ran")); err != nil {
+		t.Fatalf("expected layout hook file present: %v", err)
+	}
+}
+
 func TestWorktreeCleanupAllowsNestedWorktreeUnderProjectRootButProtectsProjectAndSiblings(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

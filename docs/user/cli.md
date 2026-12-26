@@ -182,7 +182,7 @@ xocode provider status
 xocode provider models [provider-id] [--live=false] [-q]
 xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
                                              [--default-model <model>] [--model <id> ...]
-                                             [--env K=V ...] [--workdir <dir>]
+                                             [--agent-env K=V ...] [--workdir <dir>]
 xocode provider registry
 xocode provider install <agent-id> [-q]
 xocode provider remove <id>                  (aliases: rm, delete)

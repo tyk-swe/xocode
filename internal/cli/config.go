@@ -23,20 +23,24 @@ import (
 )
 
 type configShowOutput struct {
-	ConfigPath         string                                                      `json:"configPath"`
-	HomeDir            string                                                      `json:"homeDir"`
-	DBPath             string                                                      `json:"dbPath"`
-	CustomInstructions string                                                      `json:"customInstructions,omitempty"`
-	Instructions       config.ResolvedInstructions                                 `json:"instructions,omitempty"`
-	Defaults           config.DefaultsConfig                                       `json:"defaults"`
-	TUI                config.TUIConfig                                            `json:"tui,omitempty"`
-	Settlement         config.SettlementConfig                                     `json:"settlement"`
-	Compaction         config.CompactionConfig                                     `json:"compaction"`
-	TextGeneration     config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
-	MCP                config.ExternalMCPConfig                                    `json:"mcp"`
-	Notifications      config.NotificationsConfig                                  `json:"notifications"`
-	EffectiveSelection domain.ModelSelection                                       `json:"effectiveSelection"`
-	Providers          map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
+	ConfigPath                  string                                                      `json:"configPath"`
+	HomeDir                     string                                                      `json:"homeDir"`
+	DBPath                      string                                                      `json:"dbPath"`
+	CustomInstructions          string                                                      `json:"customInstructions,omitempty"`
+	Instructions                config.ResolvedInstructions                                 `json:"instructions,omitempty"`
+	NewWorktreesStartFromOrigin bool                                                        `json:"newWorktreesStartFromOrigin"`
+	Defaults                    config.DefaultsConfig                                       `json:"defaults"`
+	TUI                         config.TUIConfig                                            `json:"tui,omitempty"`
+	Settlement                  config.SettlementConfig                                     `json:"settlement"`
+	WorktreeCleanup             config.WorktreeCleanupConfig                                `json:"worktreeCleanup"`
+	Compaction                  config.CompactionConfig                                     `json:"compaction"`
+	Server                      config.ServerConfig                                         `json:"server"`
+	Diagnostics                 config.DiagnosticsConfig                                    `json:"diagnostics"`
+	TextGeneration              config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
+	MCP                         config.ExternalMCPConfig                                    `json:"mcp"`
+	Notifications               config.NotificationsConfig                                  `json:"notifications"`
+	EffectiveSelection          domain.ModelSelection                                       `json:"effectiveSelection"`
+	Providers                   map[domain.ProviderInstanceID]config.ProviderInstanceConfig `json:"providers"`
 }
 
 func newConfigCmd(st *rootState) *cobra.Command {
@@ -90,20 +94,24 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			})
 
 			outPayload := configShowOutput{
-				ConfigPath:         config.ConfigPath(cfg.HomeDir),
-				HomeDir:            cfg.HomeDir,
-				DBPath:             cfg.EffectiveDBPath(),
-				CustomInstructions: cfg.CustomInstructions,
-				Instructions:       resolvedInstructions,
-				Defaults:           cfg.Defaults,
-				TUI:                cfg.TUI,
-				Settlement:         cfg.Settlement,
-				Compaction:         cfg.Compaction,
-				TextGeneration:     cfg.TextGeneration,
-				MCP:                cfg.MCP,
-				Notifications:      cfg.Notifications,
-				EffectiveSelection: cfg.DefaultModelSelection(),
-				Providers:          cfg.Providers,
+				ConfigPath:                  config.ConfigPath(cfg.HomeDir),
+				HomeDir:                     cfg.HomeDir,
+				DBPath:                      cfg.EffectiveDBPath(),
+				CustomInstructions:          cfg.CustomInstructions,
+				Instructions:                resolvedInstructions,
+				NewWorktreesStartFromOrigin: cfg.NewWorktreesStartFromOrigin,
+				Defaults:                    cfg.Defaults,
+				TUI:                         cfg.TUI,
+				Settlement:                  cfg.Settlement,
+				WorktreeCleanup:             cfg.WorktreeCleanup,
+				Compaction:                  cfg.Compaction,
+				Server:                      cfg.Server,
+				Diagnostics:                 cfg.Diagnostics,
+				TextGeneration:              cfg.TextGeneration,
+				MCP:                         cfg.MCP,
+				Notifications:               cfg.Notifications,
+				EffectiveSelection:          cfg.DefaultModelSelection(),
+				Providers:                   cfg.Providers,
 			}
 			if st.asJSON {
 				return st.writeJSON(cmd, outPayload)
@@ -141,6 +149,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Runtime Mode:       %s\n", valueOrDash(string(cfg.Defaults.RuntimeMode)))
 			fmt.Fprintf(out, "  Interaction Mode:   %s\n", valueOrDash(string(cfg.Defaults.InteractionMode)))
 			fmt.Fprintf(out, "  Use Worktree:       %t\n", cfg.Defaults.UseWorktree)
+			fmt.Fprintf(out, "  Start From Origin:  %t\n", cfg.NewWorktreesStartFromOrigin)
 			fmt.Fprintf(out, "  Auto Checkpoint:    %t\n", cfg.Defaults.AutoCheckpointEnabled())
 			fmt.Fprintf(out, "  Usage Limit Retry:  %t\n", cfg.Defaults.UsageLimitRetryEnabled())
 			fmt.Fprintf(out, "  Theme:              %s\n", cfg.Defaults.EffectiveTheme())
@@ -156,6 +165,29 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  After Days:                    %s\n", strconv.FormatFloat(cfg.Settlement.EffectiveAfterDays(), 'g', -1, 64))
 			fmt.Fprintf(out, "  Settle On PR Merge Or Close:   %t\n", cfg.Settlement.EffectiveSettleOnPullRequestTerminal())
 			fmt.Fprintf(out, "  Keep Threads With Pull Requests: %t\n", cfg.Settlement.KeepThreadsWithPullRequests)
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Worktree Cleanup:")
+			fmt.Fprintf(out, "  Enabled:             %t\n", cfg.WorktreeCleanup.EffectiveEnabled())
+			fmt.Fprintf(out, "  Inactive After Days: %s\n", strconv.FormatFloat(cfg.WorktreeCleanup.EffectiveInactiveAfterDays(), 'g', -1, 64))
+			fmt.Fprintf(out, "  Clean Settled:       %t\n", cfg.WorktreeCleanup.EffectiveCleanSettled())
+			fmt.Fprintf(out, "  Clean Merged PR:     %t\n", cfg.WorktreeCleanup.EffectiveCleanMergedPR())
+			fmt.Fprintf(out, "  Protect Dirty:       %t\n", cfg.WorktreeCleanup.EffectiveProtectDirty())
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Server:")
+			fmt.Fprintf(out, "  Host:          %s\n", cfg.Server.EffectiveHost())
+			fmt.Fprintf(out, "  Port:          %d\n", cfg.Server.Port)
+			fmt.Fprintf(out, "  TLS Cert File: %s\n", valueOrDash(cfg.Server.TLSCertFile))
+			fmt.Fprintf(out, "  TLS Key File:  %s\n", valueOrDash(cfg.Server.TLSKeyFile))
+			if len(cfg.Server.AllowedOrigins) > 0 {
+				fmt.Fprintf(out, "  Allowed Origins: %s\n", strings.Join(cfg.Server.AllowedOrigins, ", "))
+			}
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Diagnostics:")
+			fmt.Fprintf(out, "  OTLP Endpoint:               %s\n", valueOrDash(cfg.Diagnostics.OTLPEndpoint))
+			fmt.Fprintf(out, "  Keep Awake:                  %t\n", cfg.Diagnostics.KeepAwakeEnabled())
+			fmt.Fprintf(out, "  Prune Interval Hours:        %d\n", int(cfg.Diagnostics.EffectivePruneInterval().Hours()))
+			fmt.Fprintf(out, "  Outbox Retention Hours:      %d\n", int(cfg.Diagnostics.EffectiveOutboxRetention().Hours()))
+			fmt.Fprintf(out, "  Tool Payload Retention Days: %d\n", int(cfg.Diagnostics.EffectiveToolPayloadRetention().Hours()/24))
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Compaction:")
 			fmt.Fprintf(out, "  Auto-Compact Tokens: %d\n", cfg.Compaction.EffectiveAutoCompactTokens())
@@ -247,26 +279,8 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "set <key> <value>",
 		Short: "Set a configuration value in config.toml",
-		Long: `Set a configuration key in config.toml. Supported keys:
-  defaults.provider, defaults.model, defaults.effort, defaults.fast_mode,
-  defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode,
-  defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme,
-  tui.leader_key, tui.send_shortcut, settlement.after_days,
-  settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests,
-  compaction.auto_compact_tokens, compaction.idle_mode, compaction.idle_lead_seconds,
-  compaction.handoff_token_cap,
-  notifications.enabled, notifications.method, notifications.only_when_unfocused,
-  notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure,
-  notifications.on_prompt,
-  server.host, server.port, server.tls_cert_file, server.tls_key_file,
-  diagnostics.otlp_endpoint, diagnostics.keep_awake, diagnostics.prune_interval_hours,
-  diagnostics.outbox_retention_hours, diagnostics.tool_payload_retention_days,
-  text_generation.provider, text_generation.base_url, text_generation.api_key_env,
-  text_generation.api_key_ref, text_generation.model, text_generation.models.<feature>,
-  mcp.bind_address, mcp.port, mcp.allow_local_webhooks, db_path, custom_instructions,
-  providers.<id>.default_model, providers.<id>.command, providers.<id>.display_name,
-  providers.<id>.enabled, providers.<id>.workdir, providers.<id>.auth_method`,
-		Args: cobra.ExactArgs(2),
+		Long:  formatConfigSetLong(),
+		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			homeDir, err := st.localHomeDir()
 			if err != nil {
@@ -290,326 +304,675 @@ func newConfigSetCmd(st *rootState) *cobra.Command {
 	}
 }
 
+type configSetSpec struct {
+	key     string
+	aliases []string
+	apply   func(cfg *config.Config, key, value string) error
+}
+
+type providerConfigFieldSpec struct {
+	field string
+	apply func(cfg *config.Config, id domain.ProviderInstanceID, p *config.ProviderInstanceConfig, key, value string) error
+}
+
+func parseBoolConfigValue(key, value string) (bool, error) {
+	v, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("invalid boolean for %s: %q", key, value)
+	}
+	return v, nil
+}
+
+func configSetSpecs() []configSetSpec {
+	return []configSetSpec{
+		{
+			key:     "defaults.provider",
+			aliases: []string{"provider"},
+			apply: func(cfg *config.Config, _, value string) error {
+				id := domain.ProviderInstanceID(value)
+				target, ok := cfg.ProviderForEdit(id)
+				if !ok {
+					return fmt.Errorf("provider %q is not configured", value)
+				}
+				if cfg.Defaults.Provider != id {
+					cfg.Providers[id] = target
+					cfg.Defaults.Provider = id
+					cfg.Defaults.Model = target.DefaultModel
+				}
+				cfg.Explicit.Provider = true
+				return nil
+			},
+		},
+		{
+			key:     "defaults.model",
+			aliases: []string{"model"},
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.Defaults.Model = value
+				cfg.Explicit.Model = strings.TrimSpace(value) != ""
+				return nil
+			},
+		},
+		{
+			key:     "defaults.effort",
+			aliases: []string{"effort"},
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" || strings.EqualFold(value, "default") {
+					cfg.Defaults.Effort = ""
+					return nil
+				}
+				effort, err := domain.NormalizeEffort(value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.Effort = effort
+				return nil
+			},
+		},
+		{
+			key:     "defaults.fast_mode",
+			aliases: []string{"fast_mode"},
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.FastMode = v
+				return nil
+			},
+		},
+		{
+			key:     "defaults.follow_up_behavior",
+			aliases: []string{"follow_up_behavior"},
+			apply: func(cfg *config.Config, _, value string) error {
+				if !config.ValidFollowUpBehavior(value) {
+					return fmt.Errorf("invalid follow_up_behavior %q (expected steer or queue)", value)
+				}
+				cfg.Defaults.FollowUpBehavior = value
+				return nil
+			},
+		},
+		{
+			key:     "defaults.runtime_mode",
+			aliases: []string{"runtime_mode"},
+			apply: func(cfg *config.Config, _, value string) error {
+				mode, err := domain.ParseRuntimeMode(value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.RuntimeMode = mode
+				return nil
+			},
+		},
+		{
+			key:     "defaults.interaction_mode",
+			aliases: []string{"interaction_mode"},
+			apply: func(cfg *config.Config, _, value string) error {
+				mode, err := domain.ParseInteractionMode(value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.InteractionMode = mode
+				return nil
+			},
+		},
+		{
+			key:     "defaults.use_worktree",
+			aliases: []string{"use_worktree"},
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.UseWorktree = v
+				cfg.Explicit.UseWorktree = true
+				return nil
+			},
+		},
+		{
+			key:     "defaults.auto_checkpoint",
+			aliases: []string{"auto_checkpoint"},
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.AutoCheckpoint = &v
+				return nil
+			},
+		},
+		{
+			key:     "defaults.usage_limit_retry",
+			aliases: []string{"usage_limit_retry"},
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Defaults.UsageLimitRetry = &v
+				return nil
+			},
+		},
+		{
+			key:     "defaults.theme",
+			aliases: []string{"theme"},
+			apply: func(cfg *config.Config, _, value string) error {
+				theme := strings.ToLower(strings.TrimSpace(value))
+				if !config.ValidTheme(theme) {
+					return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", value)
+				}
+				cfg.Defaults.Theme = theme
+				return nil
+			},
+		},
+		{
+			key: "tui.leader_key",
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" || strings.EqualFold(value, "default") {
+					cfg.TUI.LeaderKey = ""
+					return nil
+				}
+				leader := config.NormalizeKeyToken(value)
+				if !config.ValidLeaderKey(leader) {
+					return fmt.Errorf("invalid tui.leader_key %q", value)
+				}
+				cfg.TUI.LeaderKey = leader
+				return nil
+			},
+		},
+		{
+			key: "tui.send_shortcut",
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" || strings.EqualFold(value, "default") {
+					cfg.TUI.SendShortcut = ""
+					return nil
+				}
+				shortcut := strings.ToLower(strings.TrimSpace(value))
+				if !config.ValidSendShortcut(shortcut) {
+					return fmt.Errorf("invalid tui.send_shortcut %q (expected enter or ctrl+enter)", value)
+				}
+				cfg.TUI.SendShortcut = shortcut
+				return nil
+			},
+		},
+		{
+			key: "settlement.after_days",
+			apply: func(cfg *config.Config, key, value string) error {
+				days, err := strconv.ParseFloat(value, 64)
+				if err != nil || days <= 0 {
+					return fmt.Errorf("invalid positive number of days for %s: %q", key, value)
+				}
+				cfg.Settlement.AfterDays = &days
+				return nil
+			},
+		},
+		{
+			key: "settlement.settle_on_pull_request_terminal",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Settlement.SettleOnPullRequestTerminal = &v
+				return nil
+			},
+		},
+		{
+			key: "settlement.keep_threads_with_pull_requests",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Settlement.KeepThreadsWithPullRequests = v
+				return nil
+			},
+		},
+		{
+			key: "compaction.auto_compact_tokens",
+			apply: func(cfg *config.Config, key, value string) error {
+				tokens, err := strconv.Atoi(value)
+				if err != nil || tokens < config.MinAutoCompactTokens || tokens > config.MaxAutoCompactTokens {
+					return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinAutoCompactTokens, config.MaxAutoCompactTokens)
+				}
+				cfg.Compaction.AutoCompactTokens = tokens
+				return nil
+			},
+		},
+		{
+			key: "compaction.idle_mode",
+			apply: func(cfg *config.Config, key, value string) error {
+				mode := config.IdleCompactionMode(strings.ToLower(strings.TrimSpace(value)))
+				if !config.ValidIdleCompactionMode(mode) {
+					return fmt.Errorf("invalid value for %s: %q (expected before_cache_expiry, on_return, or never)", key, value)
+				}
+				cfg.Compaction.IdleMode = mode
+				return nil
+			},
+		},
+		{
+			key: "compaction.idle_lead_seconds",
+			apply: func(cfg *config.Config, key, value string) error {
+				secs, err := strconv.Atoi(value)
+				if err != nil || secs <= 0 {
+					return fmt.Errorf("invalid positive integer for %s: %q", key, value)
+				}
+				cfg.Compaction.IdleLeadSeconds = &secs
+				return nil
+			},
+		},
+		{
+			key: "compaction.handoff_token_cap",
+			apply: func(cfg *config.Config, key, value string) error {
+				tokens, err := strconv.Atoi(value)
+				if err != nil || tokens < config.MinHandoffTokenCap || tokens > config.MaxHandoffTokenCap {
+					return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinHandoffTokenCap, config.MaxHandoffTokenCap)
+				}
+				cfg.Compaction.HandoffTokenCap = tokens
+				return nil
+			},
+		},
+		{
+			key: "notifications.enabled",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Notifications.Enabled = &v
+				return nil
+			},
+		},
+		{
+			key: "notifications.method",
+			apply: func(cfg *config.Config, _, value string) error {
+				method := config.NotificationMethod(strings.ToLower(strings.TrimSpace(value)))
+				if !config.ValidNotificationMethod(method) {
+					return fmt.Errorf("invalid notifications.method %q (expected auto, osc9, osc777, bel, or off)", value)
+				}
+				cfg.Notifications.Method = method
+				return nil
+			},
+		},
+		{
+			key: "notifications.only_when_unfocused",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Notifications.OnlyWhenUnfocused = &v
+				return nil
+			},
+		},
+		{
+			key: "notifications.tmux_passthrough",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Notifications.TmuxPassthrough = &v
+				return nil
+			},
+		},
+		{
+			key: "notifications.on_complete",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Notifications.OnComplete = &v
+				return nil
+			},
+		},
+		{
+			key: "notifications.on_failure",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Notifications.OnFailure = &v
+				return nil
+			},
+		},
+		{
+			key: "notifications.on_prompt",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Notifications.OnPrompt = &v
+				return nil
+			},
+		},
+		{
+			key: "server.host",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.Server.Host = value
+				return nil
+			},
+		},
+		{
+			key: "server.port",
+			apply: func(cfg *config.Config, key, value string) error {
+				port, err := strconv.Atoi(value)
+				if err != nil || port < 0 || port > 65535 {
+					return fmt.Errorf("invalid port for %s: %q", key, value)
+				}
+				cfg.Server.Port = port
+				return nil
+			},
+		},
+		{
+			key: "server.tls_cert_file",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.Server.TLSCertFile = value
+				return nil
+			},
+		},
+		{
+			key: "server.tls_key_file",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.Server.TLSKeyFile = value
+				return nil
+			},
+		},
+		{
+			key: "diagnostics.otlp_endpoint",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.Diagnostics.OTLPEndpoint = value
+				return nil
+			},
+		},
+		{
+			key: "diagnostics.keep_awake",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Diagnostics.KeepAwake = &v
+				return nil
+			},
+		},
+		{
+			key: "diagnostics.prune_interval_hours",
+			apply: func(cfg *config.Config, key, value string) error {
+				hours, err := strconv.Atoi(value)
+				if err != nil || hours <= 0 {
+					return fmt.Errorf("invalid positive hours for %s: %q", key, value)
+				}
+				cfg.Diagnostics.PruneIntervalHours = hours
+				return nil
+			},
+		},
+		{
+			key: "diagnostics.outbox_retention_hours",
+			apply: func(cfg *config.Config, key, value string) error {
+				hours, err := strconv.Atoi(value)
+				if err != nil || hours <= 0 {
+					return fmt.Errorf("invalid positive hours for %s: %q", key, value)
+				}
+				cfg.Diagnostics.OutboxRetentionHours = hours
+				return nil
+			},
+		},
+		{
+			key: "diagnostics.tool_payload_retention_days",
+			apply: func(cfg *config.Config, key, value string) error {
+				days, err := strconv.Atoi(value)
+				if err != nil || days <= 0 {
+					return fmt.Errorf("invalid positive days for %s: %q", key, value)
+				}
+				cfg.Diagnostics.ToolPayloadRetentionDays = days
+				return nil
+			},
+		},
+		{
+			key: "text_generation.provider",
+			apply: func(cfg *config.Config, _, value string) error {
+				if !config.ValidTextGenerationProvider(value) {
+					return fmt.Errorf("invalid text_generation.provider %q", value)
+				}
+				cfg.TextGeneration.Provider = strings.ToLower(strings.TrimSpace(value))
+				return nil
+			},
+		},
+		{
+			key: "text_generation.base_url",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.BaseURL = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.api_key_env",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.APIKeyEnv = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.api_key_ref",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.APIKeyRef = domain.SecretRef(value)
+				return nil
+			},
+		},
+		{
+			key: "text_generation.model",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Model = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.models.default",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Models.Default = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.models.thread_title",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Models.ThreadTitle = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.models.pr_guide",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Models.PRGuide = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.models.commit",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Models.Commit = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.models.branch",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Models.Branch = value
+				return nil
+			},
+		},
+		{
+			key: "text_generation.models.pr_copy",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.TextGeneration.Models.PRCopy = value
+				return nil
+			},
+		},
+		{
+			key: "mcp.bind_address",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.MCP.BindAddress = strings.TrimSpace(value)
+				return nil
+			},
+		},
+		{
+			key: "mcp.port",
+			apply: func(cfg *config.Config, key, value string) error {
+				port, err := strconv.Atoi(value)
+				if err != nil || port < 0 || port > 65535 {
+					return fmt.Errorf("invalid port for %s: %q (expected 0..65535)", key, value)
+				}
+				cfg.MCP.Port = port
+				return nil
+			},
+		},
+		{
+			key: "mcp.allow_local_webhooks",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.MCP.AllowLocalWebhooks = v
+				return nil
+			},
+		},
+		{
+			key: "db_path",
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" {
+					return fmt.Errorf("db_path must not be empty")
+				}
+				path, err := filepath.Abs(value)
+				if err != nil {
+					return err
+				}
+				cfg.DBPath = path
+				return nil
+			},
+		},
+		{
+			key: "custom_instructions",
+			apply: func(cfg *config.Config, _, value string) error {
+				cfg.CustomInstructions = value
+				return nil
+			},
+		},
+	}
+}
+
+func providerConfigFieldSpecs() []providerConfigFieldSpec {
+	return []providerConfigFieldSpec{
+		{
+			field: "default_model",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
+				p.DefaultModel = value
+				return nil
+			},
+		},
+		{
+			field: "command",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, key, value string) error {
+				if value == "" {
+					return fmt.Errorf("%s must not be empty", key)
+				}
+				command, err := commandPath(value)
+				if err != nil {
+					return err
+				}
+				p.Command = command
+				return nil
+			},
+		},
+		{
+			field: "display_name",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
+				p.DisplayName = value
+				return nil
+			},
+		},
+		{
+			field: "enabled",
+			apply: func(cfg *config.Config, id domain.ProviderInstanceID, p *config.ProviderInstanceConfig, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				p.Enabled = &v
+				cfg.Providers[id] = *p
+				reconcileDefaultProvider(cfg)
+				return nil
+			},
+		},
+		{
+			field: "workdir",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
+				p.Workdir = value
+				return nil
+			},
+		},
+		{
+			field: "auth_method",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
+				p.AuthMethod = value
+				return nil
+			},
+		},
+	}
+}
+
+func supportedConfigKeys() []string {
+	specs := configSetSpecs()
+	provFields := providerConfigFieldSpecs()
+	keys := make([]string, 0, len(specs)+len(provFields))
+	for _, spec := range specs {
+		keys = append(keys, spec.key)
+	}
+	for _, pf := range provFields {
+		keys = append(keys, "providers.<id>."+pf.field)
+	}
+	return keys
+}
+
+func formatConfigSetLong() string {
+	keys := supportedConfigKeys()
+	var b strings.Builder
+	b.WriteString("Set a configuration key in config.toml. Supported keys:\n")
+	lineLen := 0
+	for i, k := range keys {
+		sep := ", "
+		if i == len(keys)-1 {
+			sep = ""
+		}
+		token := k + sep
+		if lineLen == 0 {
+			b.WriteString("  ")
+			b.WriteString(token)
+			lineLen = 2 + len(token)
+			continue
+		}
+		if lineLen+len(token) > 84 {
+			b.WriteByte('\n')
+			b.WriteString("  ")
+			b.WriteString(token)
+			lineLen = 2 + len(token)
+			continue
+		}
+		b.WriteString(token)
+		lineLen += len(token)
+	}
+	return b.String()
+}
+
 func applyConfigSet(cfg *config.Config, key, value string) error {
 	normalized := strings.ToLower(strings.TrimSpace(key))
-	switch normalized {
-	case "defaults.provider", "provider":
-		id := domain.ProviderInstanceID(value)
-		target, ok := cfg.ProviderForEdit(id)
-		if !ok {
-			return fmt.Errorf("provider %q is not configured", value)
+	for _, spec := range configSetSpecs() {
+		if normalized == spec.key || slices.Contains(spec.aliases, normalized) {
+			return spec.apply(cfg, key, value)
 		}
-		if cfg.Defaults.Provider != id {
-			cfg.Providers[id] = target
-			cfg.Defaults.Provider = id
-			cfg.Defaults.Model = target.DefaultModel
-		}
-		cfg.Explicit.Provider = true
-		return nil
-	case "defaults.model", "model":
-		cfg.Defaults.Model = value
-		cfg.Explicit.Model = strings.TrimSpace(value) != ""
-		return nil
-	case "defaults.effort", "effort":
-		if value == "" || strings.EqualFold(value, "default") {
-			cfg.Defaults.Effort = ""
-			return nil
-		}
-		effort, err := domain.NormalizeEffort(value)
-		if err != nil {
-			return err
-		}
-		cfg.Defaults.Effort = effort
-		return nil
-	case "defaults.fast_mode", "fast_mode":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Defaults.FastMode = v
-		return nil
-	case "defaults.follow_up_behavior", "follow_up_behavior":
-		if !config.ValidFollowUpBehavior(value) {
-			return fmt.Errorf("invalid follow_up_behavior %q (expected steer or queue)", value)
-		}
-		cfg.Defaults.FollowUpBehavior = value
-		return nil
-	case "defaults.runtime_mode", "runtime_mode":
-		mode, err := domain.ParseRuntimeMode(value)
-		if err != nil {
-			return err
-		}
-		cfg.Defaults.RuntimeMode = mode
-		return nil
-	case "defaults.interaction_mode", "interaction_mode":
-		mode, err := domain.ParseInteractionMode(value)
-		if err != nil {
-			return err
-		}
-		cfg.Defaults.InteractionMode = mode
-		return nil
-	case "defaults.use_worktree", "use_worktree":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Defaults.UseWorktree = v
-		cfg.Explicit.UseWorktree = true
-		return nil
-	case "defaults.auto_checkpoint", "auto_checkpoint":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Defaults.AutoCheckpoint = &v
-		return nil
-	case "defaults.usage_limit_retry", "usage_limit_retry":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Defaults.UsageLimitRetry = &v
-		return nil
-	case "defaults.theme", "theme":
-		theme := strings.ToLower(strings.TrimSpace(value))
-		if !config.ValidTheme(theme) {
-			return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", value)
-		}
-		cfg.Defaults.Theme = theme
-		return nil
-	case "tui.leader_key":
-		if value == "" || strings.EqualFold(value, "default") {
-			cfg.TUI.LeaderKey = ""
-			return nil
-		}
-		leader := config.NormalizeKeyToken(value)
-		if !config.ValidLeaderKey(leader) {
-			return fmt.Errorf("invalid tui.leader_key %q", value)
-		}
-		cfg.TUI.LeaderKey = leader
-		return nil
-	case "tui.send_shortcut":
-		if value == "" || strings.EqualFold(value, "default") {
-			cfg.TUI.SendShortcut = ""
-			return nil
-		}
-		shortcut := strings.ToLower(strings.TrimSpace(value))
-		if !config.ValidSendShortcut(shortcut) {
-			return fmt.Errorf("invalid tui.send_shortcut %q (expected enter or ctrl+enter)", value)
-		}
-		cfg.TUI.SendShortcut = shortcut
-		return nil
-	case "settlement.after_days":
-		days, err := strconv.ParseFloat(value, 64)
-		if err != nil || days <= 0 {
-			return fmt.Errorf("invalid positive number of days for %s: %q", key, value)
-		}
-		cfg.Settlement.AfterDays = &days
-		return nil
-	case "settlement.settle_on_pull_request_terminal":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Settlement.SettleOnPullRequestTerminal = &v
-		return nil
-	case "settlement.keep_threads_with_pull_requests":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Settlement.KeepThreadsWithPullRequests = v
-		return nil
-	case "compaction.auto_compact_tokens":
-		tokens, err := strconv.Atoi(value)
-		if err != nil || tokens < config.MinAutoCompactTokens || tokens > config.MaxAutoCompactTokens {
-			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinAutoCompactTokens, config.MaxAutoCompactTokens)
-		}
-		cfg.Compaction.AutoCompactTokens = tokens
-		return nil
-	case "compaction.idle_mode":
-		mode := config.IdleCompactionMode(strings.ToLower(strings.TrimSpace(value)))
-		if !config.ValidIdleCompactionMode(mode) {
-			return fmt.Errorf("invalid value for %s: %q (expected before_cache_expiry, on_return, or never)", key, value)
-		}
-		cfg.Compaction.IdleMode = mode
-		return nil
-	case "compaction.idle_lead_seconds":
-		secs, err := strconv.Atoi(value)
-		if err != nil || secs <= 0 {
-			return fmt.Errorf("invalid positive integer for %s: %q", key, value)
-		}
-		cfg.Compaction.IdleLeadSeconds = &secs
-		return nil
-	case "compaction.handoff_token_cap":
-		tokens, err := strconv.Atoi(value)
-		if err != nil || tokens < config.MinHandoffTokenCap || tokens > config.MaxHandoffTokenCap {
-			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinHandoffTokenCap, config.MaxHandoffTokenCap)
-		}
-		cfg.Compaction.HandoffTokenCap = tokens
-		return nil
-	case "mcp.bind_address":
-		cfg.MCP.BindAddress = strings.TrimSpace(value)
-		return nil
-	case "mcp.port":
-		port, err := strconv.Atoi(value)
-		if err != nil || port < 0 || port > 65535 {
-			return fmt.Errorf("invalid port for %s: %q (expected 0..65535)", key, value)
-		}
-		cfg.MCP.Port = port
-		return nil
-	case "mcp.allow_local_webhooks":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.MCP.AllowLocalWebhooks = v
-		return nil
-	case "notifications.enabled":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Notifications.Enabled = &v
-		return nil
-	case "notifications.method":
-		method := config.NotificationMethod(strings.ToLower(strings.TrimSpace(value)))
-		if !config.ValidNotificationMethod(method) {
-			return fmt.Errorf("invalid notifications.method %q (expected auto, osc9, osc777, bel, or off)", value)
-		}
-		cfg.Notifications.Method = method
-		return nil
-	case "notifications.only_when_unfocused":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Notifications.OnlyWhenUnfocused = &v
-		return nil
-	case "notifications.tmux_passthrough":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Notifications.TmuxPassthrough = &v
-		return nil
-	case "notifications.on_complete":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Notifications.OnComplete = &v
-		return nil
-	case "notifications.on_failure":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Notifications.OnFailure = &v
-		return nil
-	case "notifications.on_prompt":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Notifications.OnPrompt = &v
-		return nil
-	case "db_path":
-		if value == "" {
-			return fmt.Errorf("db_path must not be empty")
-		}
-		path, err := filepath.Abs(value)
-		if err != nil {
-			return err
-		}
-		cfg.DBPath = path
-		return nil
-	case "custom_instructions":
-		cfg.CustomInstructions = value
-		return nil
-	case "text_generation.provider":
-		if !config.ValidTextGenerationProvider(value) {
-			return fmt.Errorf("invalid text_generation.provider %q", value)
-		}
-		cfg.TextGeneration.Provider = strings.ToLower(strings.TrimSpace(value))
-		return nil
-	case "text_generation.base_url":
-		cfg.TextGeneration.BaseURL = value
-		return nil
-	case "text_generation.api_key_env":
-		cfg.TextGeneration.APIKeyEnv = value
-		return nil
-	case "text_generation.api_key_ref":
-		cfg.TextGeneration.APIKeyRef = domain.SecretRef(value)
-		return nil
-	case "text_generation.model":
-		cfg.TextGeneration.Model = value
-		return nil
-	case "text_generation.models.default":
-		cfg.TextGeneration.Models.Default = value
-		return nil
-	case "text_generation.models.thread_title":
-		cfg.TextGeneration.Models.ThreadTitle = value
-		return nil
-	case "text_generation.models.pr_guide":
-		cfg.TextGeneration.Models.PRGuide = value
-		return nil
-	case "text_generation.models.commit":
-		cfg.TextGeneration.Models.Commit = value
-		return nil
-	case "text_generation.models.branch":
-		cfg.TextGeneration.Models.Branch = value
-		return nil
-	case "text_generation.models.pr_copy":
-		cfg.TextGeneration.Models.PRCopy = value
-		return nil
-	case "server.host":
-		cfg.Server.Host = value
-		return nil
-	case "server.port":
-		port, err := strconv.Atoi(value)
-		if err != nil || port < 0 || port > 65535 {
-			return fmt.Errorf("invalid port for %s: %q", key, value)
-		}
-		cfg.Server.Port = port
-		return nil
-	case "server.tls_cert_file":
-		cfg.Server.TLSCertFile = value
-		return nil
-	case "server.tls_key_file":
-		cfg.Server.TLSKeyFile = value
-		return nil
-	case "diagnostics.otlp_endpoint":
-		cfg.Diagnostics.OTLPEndpoint = value
-		return nil
-	case "diagnostics.keep_awake":
-		v, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("invalid boolean for %s: %q", key, value)
-		}
-		cfg.Diagnostics.KeepAwake = &v
-		return nil
-	case "diagnostics.prune_interval_hours":
-		hours, err := strconv.Atoi(value)
-		if err != nil || hours <= 0 {
-			return fmt.Errorf("invalid positive hours for %s: %q", key, value)
-		}
-		cfg.Diagnostics.PruneIntervalHours = hours
-		return nil
-	case "diagnostics.outbox_retention_hours":
-		hours, err := strconv.Atoi(value)
-		if err != nil || hours <= 0 {
-			return fmt.Errorf("invalid positive hours for %s: %q", key, value)
-		}
-		cfg.Diagnostics.OutboxRetentionHours = hours
-		return nil
-	case "diagnostics.tool_payload_retention_days":
-		days, err := strconv.Atoi(value)
-		if err != nil || days <= 0 {
-			return fmt.Errorf("invalid positive days for %s: %q", key, value)
-		}
-		cfg.Diagnostics.ToolPayloadRetentionDays = days
-		return nil
 	}
 
 	if rest, ok := strings.CutPrefix(key, "providers."); ok {
@@ -621,42 +984,25 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 			if !exists {
 				return fmt.Errorf("provider %q is not configured", id)
 			}
-			switch field {
-			case "default_model":
-				p.DefaultModel = value
-			case "command":
-				if value == "" {
-					return fmt.Errorf("%s must not be empty", key)
+			provFields := providerConfigFieldSpecs()
+			for _, pf := range provFields {
+				if pf.field == field {
+					if err := pf.apply(cfg, id, &p, key, value); err != nil {
+						return err
+					}
+					cfg.Providers[id] = p
+					return nil
 				}
-				command, err := commandPath(value)
-				if err != nil {
-					return err
-				}
-				p.Command = command
-			case "display_name":
-				p.DisplayName = value
-			case "enabled":
-				v, err := strconv.ParseBool(value)
-				if err != nil {
-					return fmt.Errorf("invalid boolean for %s: %q", key, value)
-				}
-				p.Enabled = &v
-				cfg.Providers[id] = p
-				reconcileDefaultProvider(cfg)
-				return nil
-			case "workdir":
-				p.Workdir = value
-			case "auth_method":
-				p.AuthMethod = value
-			default:
-				return fmt.Errorf("unsupported provider config field %q (expected default_model, command, display_name, enabled, workdir, or auth_method)", field)
 			}
-			cfg.Providers[id] = p
-			return nil
+			names := make([]string, len(provFields))
+			for i, pf := range provFields {
+				names[i] = pf.field
+			}
+			return fmt.Errorf("unsupported provider config field %q (expected %s)", field, strings.Join(names, ", "))
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: defaults.provider, defaults.model, defaults.effort, defaults.fast_mode, defaults.follow_up_behavior, defaults.runtime_mode, defaults.interaction_mode, defaults.use_worktree, defaults.auto_checkpoint, defaults.usage_limit_retry, defaults.theme, tui.leader_key, tui.send_shortcut, settlement.after_days, settlement.settle_on_pull_request_terminal, settlement.keep_threads_with_pull_requests, notifications.enabled, notifications.method, notifications.only_when_unfocused, notifications.tmux_passthrough, notifications.on_complete, notifications.on_failure, notifications.on_prompt, db_path, providers.<id>.<field>)", key)
+	return fmt.Errorf("unknown config key %q (supported: %s)", key, strings.Join(supportedConfigKeys(), ", "))
 }
 
 func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, error) {
@@ -689,6 +1035,30 @@ func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, 
 
 const maxConfigUpdateRetries = 16
 
+func (s *rootState) mutateConfig(cmd *cobra.Command, fn func(*config.Config) error) (config.Config, error) {
+	home, err := s.home()
+	if err != nil {
+		return config.Config{}, err
+	}
+	if envName := strings.TrimSpace(s.envName); envName != "" {
+		peer, err := resolvePeerEnvironment(home, envName)
+		if err != nil {
+			return config.Config{}, err
+		}
+		c, err := client.DialRemote(cmd.Context(), peer)
+		if err != nil {
+			return config.Config{}, err
+		}
+		defer c.Close()
+		remoteHome := ""
+		if remoteCfg, cfgErr := c.Config(cmd.Context()); cfgErr == nil {
+			remoteHome = remoteCfg.HomeDir
+		}
+		return mutateConfigWithClient(cmd, c, remoteHome, fn)
+	}
+	return mutateConfig(cmd, home, fn)
+}
+
 func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) error) (config.Config, error) {
 	c, err := client.Dial(cmd.Context(), homeDir)
 	if errors.Is(err, client.ErrStopped) {
@@ -698,7 +1068,10 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 		return config.Config{}, err
 	}
 	defer c.Close()
+	return mutateConfigWithClient(cmd, c, homeDir, fn)
+}
 
+func mutateConfigWithClient(cmd *cobra.Command, c *client.Client, homeDir string, fn func(*config.Config) error) (config.Config, error) {
 	for range maxConfigUpdateRetries {
 		snap, err := rpc.ConfigForEdit.Invoke(cmd.Context(), c, rpc.Empty{})
 		if err != nil {
@@ -709,13 +1082,7 @@ func mutateConfig(cmd *cobra.Command, homeDir string, fn func(*config.Config) er
 		if err != nil {
 			return config.Config{}, err
 		}
-		cfg.Explicit = config.GlobalExplicit{
-			Tracked:         true,
-			Provider:        md.IsDefined("defaults", "provider"),
-			Model:           md.IsDefined("defaults", "model"),
-			UseWorktree:     md.IsDefined("defaults", "use_worktree"),
-			StartFromOrigin: md.IsDefined("new_worktrees_start_from_origin"),
-		}
+		cfg.Explicit = config.ExplicitFromMetaData(md)
 		if cfg.Providers == nil {
 			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
 		}

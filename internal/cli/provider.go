@@ -408,7 +408,7 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 		displayNameFlag  string
 		defaultModelFlag string
 		modelsFlag       []string
-		envFlag          []string
+		agentEnvFlag     []string
 		workdirFlag      string
 	)
 
@@ -417,6 +417,9 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 		Short: "Register a custom strict ACP-compliant CLI agent in config.toml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.Contains(st.envName, "=") {
+				return fmt.Errorf("--env selects a linked remote peer environment; pass agent process environment variables with --agent-env %s", st.envName)
+			}
 			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
 			if id == "" {
 				return fmt.Errorf("provider id must not be empty")
@@ -424,12 +427,16 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 			if strings.TrimSpace(commandFlag) == "" {
 				return fmt.Errorf("--command is required")
 			}
-			command, err := commandPath(commandFlag)
-			if err != nil {
-				return err
+			command := strings.TrimSpace(commandFlag)
+			if strings.TrimSpace(st.envName) == "" {
+				resolved, err := commandPath(commandFlag)
+				if err != nil {
+					return err
+				}
+				command = resolved
 			}
 
-			envMap, err := parseKeyValuePairs(envFlag, "--env")
+			envMap, err := parseKeyValuePairs(agentEnvFlag, "--agent-env")
 			if err != nil {
 				return err
 			}
@@ -441,10 +448,6 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				}
 			}
 
-			homeDir, err := st.localHomeDir()
-			if err != nil {
-				return err
-			}
 			enabled := true
 			entry := config.ProviderInstanceConfig{
 				Driver:       domain.DriverACP,
@@ -457,7 +460,7 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				Models:       models,
 				Workdir:      strings.TrimSpace(workdirFlag),
 			}
-			cfg, err := mutateConfig(cmd, homeDir, func(cfg *config.Config) error {
+			cfg, err := st.mutateConfig(cmd, func(cfg *config.Config) error {
 				if cfg.Providers == nil {
 					cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
 				}
@@ -468,11 +471,15 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 				return err
 			}
 
+			configPath := config.ConfigPath(cfg.HomeDir)
+			if strings.TrimSpace(cfg.HomeDir) == "" {
+				configPath = "remote:" + strings.TrimSpace(st.envName)
+			}
 			return st.writeResult(cmd, map[string]any{
 				"id":         id,
-				"configPath": config.ConfigPath(cfg.HomeDir),
+				"configPath": configPath,
 				"provider":   entry,
-			}, "Saved ACP provider %q (%s) to %s\n", id, entry.Command, config.ConfigPath(cfg.HomeDir))
+			}, "Saved ACP provider %q (%s) to %s\n", id, entry.Command, configPath)
 		},
 	}
 
@@ -481,7 +488,7 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&displayNameFlag, "display-name", "", "Human-friendly display name")
 	cmd.Flags().StringVar(&defaultModelFlag, "default-model", "", "Default model ID")
 	cmd.Flags().StringArrayVar(&modelsFlag, "model", nil, "Configured model ID for the ACP agent (repeatable)")
-	cmd.Flags().StringArrayVar(&envFlag, "env", nil, "Environment variable in KEY=VALUE format (repeatable)")
+	cmd.Flags().StringArrayVar(&agentEnvFlag, "agent-env", nil, "Environment variable for the ACP agent process in KEY=VALUE format (repeatable)")
 	cmd.Flags().StringVar(&workdirFlag, "workdir", "", "Optional default working directory")
 	_ = cmd.MarkFlagRequired("command")
 	return cmd

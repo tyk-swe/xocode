@@ -257,19 +257,19 @@ func plannedWorkspaceFromThread(project domain.Project, thread domain.AppThread)
 	}
 }
 
-func worktreeOptionsFromPolicy(policy *domain.WorktreePolicy) []checkpoint.WorktreeOption {
-	if policy == nil {
-		return nil
-	}
+func worktreeOptionsFromResolved(repoDir string, resolved config.ResolvedProjectSettings) []checkpoint.WorktreeOption {
 	var opts []checkpoint.WorktreeOption
-	if policy.Submodules != "" {
-		opts = append(opts, checkpoint.WithWorktreeSubmodules(string(policy.Submodules)))
+	if resolved.WorktreeSubmodules.Value != "" {
+		opts = append(opts, checkpoint.WithWorktreeSubmodules(string(resolved.WorktreeSubmodules.Value)))
 	}
-	if strings.TrimSpace(policy.SparsePatternsPath) != "" {
-		opts = append(opts, checkpoint.WithWorktreeSparsePatternsPath(policy.SparsePatternsPath))
+	if sparse := strings.TrimSpace(resolved.WorktreeSparsePatterns.Value); sparse != "" {
+		if resolved.WorktreeSparsePatterns.Source == config.TierRepo && !filepath.IsAbs(sparse) {
+			sparse = filepath.Join(repoDir, sparse)
+		}
+		opts = append(opts, checkpoint.WithWorktreeSparsePatternsPath(sparse))
 	}
-	if strings.TrimSpace(policy.LayoutHook) != "" {
-		opts = append(opts, checkpoint.WithWorktreeLayoutHook(policy.LayoutHook))
+	if hook := strings.TrimSpace(resolved.WorktreeLayoutHook.Value); hook != "" {
+		opts = append(opts, checkpoint.WithWorktreeLayoutHook(hook))
 	}
 	return opts
 }
@@ -279,18 +279,18 @@ func (w threadWorkspace) create(ctx context.Context, baseRef string) (threadWork
 }
 
 func (w threadWorkspace) createWithRepoBases(ctx context.Context, baseRef string, repoBaseRefs map[string]string) (threadWorkspace, error) {
-	repoCfg, _, _, err := config.LoadRepoConfig(w.repoDir)
+	repoCfg, repoHash, repoFound, err := config.LoadRepoConfig(w.repoDir)
 	if err != nil {
 		return threadWorkspace{}, fmt.Errorf("create thread worktree: %w", err)
 	}
-	var opts []checkpoint.WorktreeOption
-	if repoCfg.WorktreeSubmodules != nil && *repoCfg.WorktreeSubmodules {
-		opts = append(opts, checkpoint.WithWorktreeSubmodules(string(domain.WorktreeSubmodulesRecursive)))
-	}
-	if repoCfg.WorktreeSparsePatterns != "" {
-		opts = append(opts, checkpoint.WithWorktreeSparsePatternsPath(filepath.Join(w.repoDir, repoCfg.WorktreeSparsePatterns)))
-	}
-	opts = append(opts, worktreeOptionsFromPolicy(w.policy)...)
+	resolved := config.ResolveProjectSettings(
+		config.Config{},
+		domain.Project{WorkspaceRoot: w.repoDir, WorktreePolicy: w.policy},
+		repoCfg,
+		repoHash,
+		repoFound,
+	)
+	opts := worktreeOptionsFromResolved(w.repoDir, resolved)
 	if len(w.repoWorktrees) == 0 {
 		info, err := checkpoint.CreateWorktree(ctx, w.repoDir, baseRef, w.branch, w.worktreePath, opts...)
 		if err != nil {

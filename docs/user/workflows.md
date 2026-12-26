@@ -106,7 +106,7 @@ Set `quiet` (for example `quiet: "5m"`) on an agent step to nudge a silent agent
 
 ## Declarative triggers
 
-Automatic runs are off by default. Review the workflows for your project, then run `xocode project config <project> --workflow-triggers` to approve the current definitions. Repeat the command after adding or editing a triggered workflow. Use `--workflow-triggers=false` to disable automatic runs. You can still run workflows manually.
+Automatic runs are off by default. Review the workflows for your project, then run `xocode project set <project> --workflow-triggers` to approve the current definitions. Repeat the command after adding or editing a triggered workflow. Use `--workflow-triggers=false` to disable automatic runs. You can still run workflows manually.
 
 Workflows can declare `triggers` for recurring schedules or forge issues and pull requests:
 

@@ -367,11 +367,31 @@ func (d DefaultsConfig) UsageLimitRetryEnabled() bool {
 }
 
 type GlobalExplicit struct {
-	Tracked         bool
-	Provider        bool
-	Model           bool
-	UseWorktree     bool
-	StartFromOrigin bool
+	Tracked                          bool
+	Provider                         bool
+	Model                            bool
+	UseWorktree                      bool
+	StartFromOrigin                  bool
+	WorktreeCleanupEnabled           bool
+	WorktreeCleanupInactiveAfterDays bool
+	WorktreeCleanupCleanSettled      bool
+	WorktreeCleanupCleanMergedPR     bool
+	WorktreeCleanupProtectDirty      bool
+}
+
+func ExplicitFromMetaData(md toml.MetaData) GlobalExplicit {
+	return GlobalExplicit{
+		Tracked:                          true,
+		Provider:                         md.IsDefined("defaults", "provider"),
+		Model:                            md.IsDefined("defaults", "model"),
+		UseWorktree:                      md.IsDefined("defaults", "use_worktree"),
+		StartFromOrigin:                  md.IsDefined("new_worktrees_start_from_origin"),
+		WorktreeCleanupEnabled:           md.IsDefined("worktree_cleanup", "enabled"),
+		WorktreeCleanupInactiveAfterDays: md.IsDefined("worktree_cleanup", "inactive_after_days"),
+		WorktreeCleanupCleanSettled:      md.IsDefined("worktree_cleanup", "clean_settled"),
+		WorktreeCleanupCleanMergedPR:     md.IsDefined("worktree_cleanup", "clean_merged_pr"),
+		WorktreeCleanupProtectDirty:      md.IsDefined("worktree_cleanup", "protect_dirty"),
+	}
 }
 
 const (
@@ -782,13 +802,7 @@ func parseConfig(homeDir, path string, data []byte) (Config, error) {
 		return Config{}, fmt.Errorf("parse config %s: unknown config keys: %s", path, strings.Join(keys, ", "))
 	}
 
-	cfg.Explicit = GlobalExplicit{
-		Tracked:         true,
-		Provider:        md.IsDefined("defaults", "provider"),
-		Model:           md.IsDefined("defaults", "model"),
-		UseWorktree:     md.IsDefined("defaults", "use_worktree"),
-		StartFromOrigin: md.IsDefined("new_worktrees_start_from_origin"),
-	}
+	cfg.Explicit = ExplicitFromMetaData(md)
 
 	cfg.DBPath = cmp.Or(parsed.DBPath, cfg.DBPath)
 	cfg.EnvironmentID = cmp.Or(parsed.EnvironmentID, cfg.EnvironmentID)
