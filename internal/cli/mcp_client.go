@@ -5,15 +5,13 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/url"
-	"os/exec"
-	"runtime"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/browser"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -469,6 +467,7 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 		redirectURL string
 		noBrowser   bool
 		codeFlag    string
+		stateFlag   string
 		flowFlag    string
 		timeout     time.Duration
 	)
@@ -483,14 +482,16 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 			}
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				code := strings.TrimSpace(codeFlag)
+				state := strings.TrimSpace(stateFlag)
 				flowID := strings.TrimSpace(flowFlag)
-				if code != "" || flowID != "" {
+				if code != "" || flowID != "" || state != "" {
 					if flowID == "" {
 						flowID = app.MCPOAuthServerFlowID(name)
 					}
 					status, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
 						FlowID:    flowID,
 						Code:      code,
+						State:     state,
 						TimeoutMs: int(timeout.Milliseconds()),
 					})
 					if err != nil {
@@ -523,25 +524,53 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(errOut, "%s\n", started.Instructions)
 				}
 				if !noBrowser {
-					if err := openBrowserURL(started.AuthorizationURL); err != nil && !st.asJSON {
+					if err := browser.OpenURL(started.AuthorizationURL); err != nil && !st.asJSON {
 						fmt.Fprintf(cmd.ErrOrStderr(), "Could not open browser automatically (%v). Open the URL above manually.\n", err)
 					}
 				}
 
 				customRedirect := strings.TrimSpace(redirectURL) != ""
 				if (noBrowser || customRedirect) && st.isInteractive(cmd) {
-					if customRedirect {
-						fmt.Fprint(cmd.ErrOrStderr(), "Paste authorization code or callback URL: ")
-					} else {
-						fmt.Fprint(cmd.ErrOrStderr(), "Paste authorization code or callback URL (or press Enter to wait for local callback): ")
+					reader := bufio.NewReader(cmd.InOrStdin())
+					var lastErr error
+					for {
+						if customRedirect {
+							fmt.Fprint(cmd.ErrOrStderr(), "Paste full callback URL or code=...&state=...: ")
+						} else {
+							fmt.Fprint(cmd.ErrOrStderr(), "Paste full callback URL or code=...&state=... (or press Enter to wait for local callback): ")
+						}
+						line, readErr := reader.ReadString('\n')
+						code = strings.TrimSpace(line)
+						if code == "" && readErr != nil {
+							if lastErr != nil {
+								return lastErr
+							}
+							return readErr
+						}
+						status, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+							FlowID:    started.FlowID,
+							Code:      code,
+							State:     state,
+							TimeoutMs: int(timeout.Milliseconds()),
+						})
+						if err == nil {
+							if st.asJSON {
+								return st.writeJSON(cmd, status)
+							}
+							return writeMCPOAuthStatus(cmd.OutOrStdout(), name, status)
+						}
+						if readErr != nil || !isRetryableMCPOAuthInputError(err) || ctx.Err() != nil || !time.Now().UTC().Before(started.ExpiresAt) {
+							return err
+						}
+						lastErr = err
+						fmt.Fprintf(cmd.ErrOrStderr(), "%v\n", err)
 					}
-					line, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
-					code = strings.TrimSpace(line)
 				}
 
 				status, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
 					FlowID:    started.FlowID,
 					Code:      code,
+					State:     state,
 					TimeoutMs: int(timeout.Milliseconds()),
 				})
 				if err != nil {
@@ -558,7 +587,8 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringArrayVar(&scopes, "scope", nil, "OAuth scope to request (repeatable)")
 	cmd.Flags().StringVar(&redirectURL, "redirect-url", "", "Override OAuth redirect URL")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "Do not attempt to open a local browser (headless/remote mode)")
-	cmd.Flags().StringVar(&codeFlag, "code", "", "Authorization code or full callback URL to complete a pending login flow")
+	cmd.Flags().StringVar(&codeFlag, "code", "", "Full callback URL, query string (code=...&state=...), or authorization code (with --state) to complete a pending login flow")
+	cmd.Flags().StringVar(&stateFlag, "state", "", "OAuth state value when completing login with a bare authorization code")
 	cmd.Flags().StringVar(&flowFlag, "flow", "", "Pending OAuth flow ID to complete")
 	cmd.Flags().DurationVar(&timeout, "timeout", 2*time.Minute, "Maximum time to wait for OAuth callback")
 	return cmd
@@ -765,45 +795,12 @@ func formatBoolOnOff(b bool) string {
 	return "no"
 }
 
-func validateBrowserURL(rawURL string) (string, error) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
-		return "", fmt.Errorf("browser URL must not be empty")
+func isRetryableMCPOAuthInputError(err error) bool {
+	if err == nil {
+		return false
 	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Hostname() == "" || parsed.User != nil {
-		return "", fmt.Errorf("invalid browser URL %q", rawURL)
-	}
-	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("refusing to open non-http(s) URL scheme %q", parsed.Scheme)
-	}
-	return parsed.String(), nil
-}
-
-func openBrowserURL(rawURL string) error {
-	validated, err := validateBrowserURL(rawURL)
-	if err != nil {
-		return err
-	}
-	var name string
-	var args []string
-	switch runtime.GOOS {
-	case "darwin":
-		name = "open"
-		args = []string{validated}
-	case "windows":
-		name = "rundll32"
-		args = []string{"url.dll,FileProtocolHandler", validated}
-	default:
-		name = "xdg-open"
-		args = []string{validated}
-	}
-	if _, err := exec.LookPath(name); err != nil {
-		return err
-	}
-	cmd := exec.Command(name, args...)
-	return cmd.Start()
+	msg := err.Error()
+	return strings.Contains(msg, "OAuth state mismatch") || strings.Contains(msg, "OAuth authorization code is required")
 }
 
 func (s *rootState) isInteractive(cmd *cobra.Command) bool {

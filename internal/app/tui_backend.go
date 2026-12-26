@@ -549,6 +549,10 @@ func (b *TUIBackend) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCom
 	return b.app.CompleteMCPOAuth(ctx, in)
 }
 
+func (b *TUIBackend) CancelMCPOAuth(ctx context.Context, in domain.MCPOAuthCancelInput) (bool, error) {
+	return b.app.CancelMCPOAuth(ctx, in)
+}
+
 func (b *TUIBackend) LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {
 	return b.app.LogoutMCPOAuth(ctx, in)
 }

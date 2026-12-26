@@ -4,13 +4,17 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
+	"github.com/tyk-swe/xocode/internal/browser"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 type mcpState struct {
@@ -51,8 +55,21 @@ type mcpOAuthStartedMsg struct {
 
 type mcpOAuthCompletedMsg struct {
 	name   string
+	flowID string
 	status domain.MCPOAuthStatus
 	err    error
+}
+
+type mcpOAuthCanceledMsg struct {
+	name     string
+	flowID   string
+	canceled bool
+	err      error
+}
+
+type mcpOAuthBrowserOpenedMsg struct {
+	name string
+	err  error
 }
 
 type mcpOAuthLoggedOutMsg struct {
@@ -130,7 +147,7 @@ func (m Model) startMCPOAuthCmd(name string) tea.Cmd {
 	}
 }
 
-func (m Model) completeMCPOAuthCmd(name, flowID, code string) tea.Cmd {
+func (m Model) completeMCPOAuthCmd(name, flowID, code, state string) tea.Cmd {
 	if m.backend == nil {
 		return nil
 	}
@@ -140,8 +157,33 @@ func (m Model) completeMCPOAuthCmd(name, flowID, code string) tea.Cmd {
 		status, err := backend.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
 			FlowID: flowID,
 			Code:   code,
+			State:  state,
 		})
-		return mcpOAuthCompletedMsg{name: name, status: status, err: err}
+		return mcpOAuthCompletedMsg{name: name, flowID: flowID, status: status, err: err}
+	}
+}
+
+func (m Model) cancelMCPOAuthCmd(name, flowID string) tea.Cmd {
+	if m.backend == nil || strings.TrimSpace(flowID) == "" {
+		return nil
+	}
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		canceled, err := backend.CancelMCPOAuth(ctx, domain.MCPOAuthCancelInput{
+			FlowID: flowID,
+		})
+		return mcpOAuthCanceledMsg{name: name, flowID: flowID, canceled: canceled, err: err}
+	}
+}
+
+func (m Model) openOAuthBrowserCmd(name, rawURL string) tea.Cmd {
+	opener := m.browserOpener
+	if opener == nil {
+		opener = browser.OpenURL
+	}
+	return func() tea.Msg {
+		return mcpOAuthBrowserOpenedMsg{name: name, err: opener(rawURL)}
 	}
 }
 
@@ -465,6 +507,25 @@ func (m Model) applyMCPServerTested(msg mcpServerTestedMsg) (Model, tea.Cmd) {
 	return m, m.setToast(toastError, fmt.Sprintf("MCP %s failed: %s", msg.name, msg.status.Error))
 }
 
+type oauthMenuDialog struct {
+	dialog.Select[intent]
+	flowID    string
+	onDismiss func(Model) (Model, tea.Cmd)
+}
+
+func (d oauthMenuDialog) SetPalette(palette ui.Palette) dialog.Dialog[intent] {
+	d.Select = d.WithPalette(palette)
+	return d
+}
+
+func (d oauthMenuDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
+	next, cmd, result := d.Select.Update(msg, screen)
+	if updated, ok := next.(dialog.Select[intent]); ok {
+		d.Select = updated
+	}
+	return d, cmd, result
+}
+
 func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 	m.mcp.oauthBusy = ""
 	m.bumpDomain(domainMCP)
@@ -480,29 +541,31 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 		m.bumpDomain(domainMCP)
 		return m, tea.Batch(
 			m.setToast(toastInfo, "Waiting for OAuth callback for "+started.ServerName+"…"),
-			m.completeMCPOAuthCmd(started.ServerName, started.FlowID, ""),
+			m.completeMCPOAuthCmd(started.ServerName, started.FlowID, "", ""),
 		)
 	})
 	waitAction.Transition = dialog.TransitionPop
+	cancelAction := option("Cancel login", func(m Model) (Model, tea.Cmd) {
+		return m, m.cancelMCPOAuthCmd(started.ServerName, started.FlowID)
+	})
+	cancelAction.Transition = dialog.TransitionPop
 	items := []dialog.Item[intent]{
-		waitAction,
-		option("Paste authorization code or callback URL (headless)", func(m Model) (Model, tea.Cmd) {
-			return m.form("Complete OAuth: "+started.ServerName, []dialog.Field{
-				{Label: "Code or callback URL", Placeholder: "Paste code or full http://127.0.0.1:.../callback?code=...", Required: true},
-			}, func(v []string) intent {
-				return func(m Model) (Model, tea.Cmd) {
-					if m.backend == nil {
-						return m, m.setToast(toastError, "Backend unavailable")
-					}
-					m.mcp.oauthBusy = started.ServerName
-					m.bumpDomain(domainMCP)
-					return m, tea.Batch(
-						m.setToast(toastInfo, "Completing OAuth for "+started.ServerName+"…"),
-						m.completeMCPOAuthCmd(started.ServerName, started.FlowID, v[0]),
-					)
-				}
-			})
-		}),
+		{
+			Key:      "Open in browser",
+			Title:    "Open in browser",
+			KeepOpen: true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m, m.openOAuthBrowserCmd(started.ServerName, started.AuthorizationURL)
+			},
+		},
+		{
+			Key:      "Copy authorization URL",
+			Title:    "Copy authorization URL",
+			KeepOpen: true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m, m.copyToClipboard("authorization URL", started.AuthorizationURL)
+			},
+		},
 		{
 			Key:      "View authorization URL and instructions",
 			Title:    "View authorization URL and instructions",
@@ -510,11 +573,54 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 			Intent: func(m Model) (Model, tea.Cmd) {
 				body := fmt.Sprintf("Authorization URL:\n%s\n\nCallback URL:\n%s\n\nInstructions:\n%s",
 					started.AuthorizationURL, cmp.Or(started.CallbackURL, "(custom)"), started.Instructions)
-				return m.details("OAuth: "+started.ServerName, body), nil
+				return m.openTextWithDomains(
+					ui.Sanitize("OAuth: "+started.ServerName),
+					dialog.Large,
+					domainTheme,
+					func(_ Model, width int) []string {
+						return strings.Split(ansi.Wrap(ui.SanitizeText(body), width, ""), "\n")
+					},
+					modelAction("c", "copy URL", func(m Model) (Model, tea.Cmd) {
+						return m, m.copyToClipboard("authorization URL", started.AuthorizationURL)
+					}),
+				), nil
 			},
 		},
+		waitAction,
+		{
+			Key:      "Paste callback URL or code + state",
+			Title:    "Paste callback URL or code + state",
+			KeepOpen: true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.form("Complete OAuth: "+started.ServerName, []dialog.Field{
+					{Label: "Code or callback URL", Placeholder: "Paste full callback URL, code=...&state=..., or code", Required: true},
+					{Label: "State (optional if in URL)", Placeholder: "OAuth state value (required for bare code)", Required: false},
+				}, func(v []string) intent {
+					return func(m Model) (Model, tea.Cmd) {
+						if m.backend == nil {
+							return m, m.setToast(toastError, "Backend unavailable")
+						}
+						m.mcp.oauthBusy = started.ServerName
+						m.bumpDomain(domainMCP)
+						return m, tea.Batch(
+							m.setToast(toastInfo, "Completing OAuth for "+started.ServerName+"…"),
+							m.completeMCPOAuthCmd(started.ServerName, started.FlowID, v[0], v[1]),
+						)
+					}
+				})
+			},
+		},
+		cancelAction,
 	}
-	return m.menu("OAuth login: "+started.ServerName, started.AuthorizationURL, items)
+	list, cmd := dialog.NewSelect(m.palette, ui.Sanitize("OAuth login: "+started.ServerName), dialog.Large, items)
+	menu := oauthMenuDialog{
+		Select: list.WithNote(ui.SanitizeText(started.AuthorizationURL)),
+		flowID: started.FlowID,
+		onDismiss: func(m Model) (Model, tea.Cmd) {
+			return m, m.cancelMCPOAuthCmd(started.ServerName, started.FlowID)
+		},
+	}
+	return m.pushDialog(menu), cmd
 }
 
 func (m Model) applyMCPOAuthCompleted(msg mcpOAuthCompletedMsg) (Model, tea.Cmd) {
@@ -523,10 +629,37 @@ func (m Model) applyMCPOAuthCompleted(msg mcpOAuthCompletedMsg) (Model, tea.Cmd)
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext("OAuth failed", msg.err))
 	}
+	if msg.flowID != "" {
+		m.dialogs = slices.DeleteFunc(slices.Clone(m.dialogs), func(d dialog.Dialog[intent]) bool {
+			menu, ok := d.(oauthMenuDialog)
+			return ok && menu.flowID == msg.flowID
+		})
+	}
 	return m, tea.Batch(
 		m.setToast(toastSuccess, "OAuth authenticated for "+msg.name),
 		m.loadMCPServersCmd(),
 	)
+}
+
+func (m Model) applyMCPOAuthCanceled(msg mcpOAuthCanceledMsg) (Model, tea.Cmd) {
+	if m.mcp.oauthBusy == msg.name {
+		m.mcp.oauthBusy = ""
+		m.bumpDomain(domainMCP)
+	}
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("OAuth cancel failed", msg.err))
+	}
+	if msg.canceled {
+		return m, m.setToast(toastInfo, "Canceled OAuth login for "+msg.name)
+	}
+	return m, nil
+}
+
+func (m Model) applyMCPOAuthBrowserOpened(msg mcpOAuthBrowserOpenedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("Could not open browser", msg.err))
+	}
+	return m, m.setToast(toastInfo, "Opened browser for "+msg.name+" OAuth login")
 }
 
 func (m Model) applyMCPOAuthLoggedOut(msg mcpOAuthLoggedOutMsg) (Model, tea.Cmd) {

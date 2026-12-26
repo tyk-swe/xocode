@@ -197,6 +197,9 @@ func TestRemoteTLSBindingScopedPairingAndOriginRejection(t *testing.T) {
 	if _, err := roClient.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{FlowID: "f"}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("read-only token must not complete MCP OAuth, got %v", err)
 	}
+	if _, err := roClient.CancelMCPOAuth(ctx, domain.MCPOAuthCancelInput{FlowID: "f"}); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only token must not cancel MCP OAuth, got %v", err)
+	}
 	if _, err := roClient.LogoutMCPOAuth(ctx, domain.MCPOAuthLogoutInput{Name: "docs"}); err == nil || !strings.Contains(err.Error(), "403") {
 		t.Fatalf("read-only token must not logout MCP OAuth, got %v", err)
 	}

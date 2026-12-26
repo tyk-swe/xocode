@@ -163,8 +163,8 @@ func (m *mcpOAuthManager) take(id string) (*pendingMCPOAuthFlow, bool) {
 }
 
 func (m *mcpOAuthManager) resolve(rawFlowID, state string, requireState, stateConflict, consume bool) (*pendingMCPOAuthFlow, error) {
+	var expired *pendingMCPOAuthFlow
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	now := time.Now().UTC()
 	var flow *pendingMCPOAuthFlow
@@ -184,16 +184,18 @@ func (m *mcpOAuthManager) resolve(rawFlowID, state string, requireState, stateCo
 			}
 		}
 		if flow == nil {
+			if latest == nil {
+				m.mu.Unlock()
+				return nil, fmt.Errorf("no pending OAuth login flow for MCP server %q; start login first or pass --flow", serverName)
+			}
 			if requireState || state != "" {
-				if latest == nil {
-					return nil, fmt.Errorf("no pending OAuth login flow for MCP server %q; start login first or pass --flow", serverName)
+				m.mu.Unlock()
+				if state == "" {
+					return nil, fmt.Errorf("OAuth state mismatch: OAuth state is required; paste the full redirected callback URL or pass --state")
 				}
-				return nil, fmt.Errorf("OAuth state mismatch")
+				return nil, fmt.Errorf("OAuth state mismatch: verify you pasted the full redirected callback URL or matching --state")
 			}
 			flow = latest
-		}
-		if flow == nil {
-			return nil, fmt.Errorf("no pending OAuth login flow for MCP server %q; start login first or pass --flow", serverName)
 		}
 	} else if rawFlowID == "" && state != "" {
 		for _, candidate := range m.flows {
@@ -206,18 +208,43 @@ func (m *mcpOAuthManager) resolve(rawFlowID, state string, requireState, stateCo
 			}
 		}
 		if flow == nil {
+			m.mu.Unlock()
 			return nil, fmt.Errorf("OAuth flow not found or already completed")
 		}
 	} else {
 		var ok bool
 		flow, ok = m.flows[rawFlowID]
 		if !ok {
+			m.mu.Unlock()
 			return nil, fmt.Errorf("OAuth flow %q not found or already completed", rawFlowID)
+		}
+		if now.After(flow.expiresAt) {
+			if flow.timer != nil {
+				flow.timer.Stop()
+				flow.timer = nil
+			}
+			delete(m.flows, flow.id)
+			expired = flow
 		}
 	}
 
-	if stateConflict || (requireState && subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1) {
-		return nil, fmt.Errorf("OAuth state mismatch")
+	if expired != nil {
+		m.mu.Unlock()
+		expired.closeServer()
+		return nil, fmt.Errorf("OAuth flow expired; start login again")
+	}
+
+	if stateConflict {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("OAuth state mismatch: callback URL state does not match --state")
+	}
+	if requireState && state == "" {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("OAuth state mismatch: OAuth state is required; paste the full redirected callback URL or pass --state")
+	}
+	if requireState && subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1 {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("OAuth state mismatch: verify you pasted the full redirected callback URL or matching --state")
 	}
 
 	if consume {
@@ -227,6 +254,7 @@ func (m *mcpOAuthManager) resolve(rawFlowID, state string, requireState, stateCo
 		}
 		delete(m.flows, flow.id)
 	}
+	m.mu.Unlock()
 	return flow, nil
 }
 
@@ -1152,12 +1180,12 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 	registered = true
 
 	instructions := fmt.Sprintf(
-		"Open the authorization URL in a browser. Local callback: %s. For headless or remote sessions, copy the authorization code or redirected callback URL and paste it to complete login.",
+		"Open the authorization URL in a browser. Local callback: %s. For headless or remote sessions, paste the full redirected callback URL (or code=...&state=...) to complete login.",
 		redirectURI,
 	)
 	if callbackCh == nil {
 		instructions = fmt.Sprintf(
-			"Open the authorization URL in a browser. Redirect URL: %s. Copy the authorization code or redirected callback URL and pass it with --code to complete login.",
+			"Open the authorization URL in a browser. Redirect URL: %s. Copy the full redirected callback URL and pass it with --code (or pass --code with --state) to complete login.",
 			redirectURI,
 		)
 	}
@@ -1181,6 +1209,34 @@ type parsedOAuthCode struct {
 	hasInput      bool
 }
 
+func parseOAuthQueryValues(q url.Values, rawState string) parsedOAuthCode {
+	state := rawState
+	urlState := strings.TrimSpace(q.Get("state"))
+	stateConflict := false
+	if urlState != "" {
+		if state != "" && subtle.ConstantTimeCompare([]byte(urlState), []byte(state)) != 1 {
+			stateConflict = true
+		} else {
+			state = urlState
+		}
+	}
+	return parsedOAuthCode{
+		code:          strings.TrimSpace(q.Get("code")),
+		state:         state,
+		oauthErr:      cmp.Or(strings.TrimSpace(q.Get("error_description")), strings.TrimSpace(q.Get("error"))),
+		fromURL:       true,
+		stateConflict: stateConflict,
+		hasInput:      true,
+	}
+}
+
+func hasOAuthQueryFields(q url.Values) bool {
+	return strings.TrimSpace(q.Get("code")) != "" ||
+		strings.TrimSpace(q.Get("state")) != "" ||
+		strings.TrimSpace(q.Get("error")) != "" ||
+		strings.TrimSpace(q.Get("error_description")) != ""
+}
+
 func parseOAuthCodeInput(rawCode, rawState string) parsedOAuthCode {
 	trimmed := strings.TrimSpace(rawCode)
 	state := strings.TrimSpace(rawState)
@@ -1190,23 +1246,18 @@ func parseOAuthCodeInput(rawCode, rawState string) parsedOAuthCode {
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
 		if parsed, err := url.Parse(trimmed); err == nil {
 			q := parsed.Query()
-			urlState := strings.TrimSpace(q.Get("state"))
-			stateConflict := false
-			if urlState != "" {
-				if state != "" && subtle.ConstantTimeCompare([]byte(urlState), []byte(state)) != 1 {
-					stateConflict = true
-				} else {
-					state = urlState
+			if !hasOAuthQueryFields(q) && parsed.Fragment != "" {
+				if fq, err := url.ParseQuery(strings.TrimPrefix(parsed.Fragment, "?")); err == nil && hasOAuthQueryFields(fq) {
+					q = fq
 				}
 			}
-			return parsedOAuthCode{
-				code:          strings.TrimSpace(q.Get("code")),
-				state:         state,
-				oauthErr:      cmp.Or(strings.TrimSpace(q.Get("error_description")), strings.TrimSpace(q.Get("error"))),
-				fromURL:       true,
-				stateConflict: stateConflict,
-				hasInput:      true,
-			}
+			return parseOAuthQueryValues(q, state)
+		}
+	}
+	if strings.HasPrefix(trimmed, "?") || strings.HasPrefix(trimmed, "#") || strings.Contains(trimmed, "=") {
+		rawQuery := strings.TrimLeft(trimmed, "?#")
+		if q, err := url.ParseQuery(rawQuery); err == nil && hasOAuthQueryFields(q) {
+			return parseOAuthQueryValues(q, state)
 		}
 	}
 	return parsedOAuthCode{
@@ -1224,7 +1275,6 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 	var err error
 	code := parsed.code
 	state := parsed.state
-	requireState := parsed.fromURL || state != ""
 
 	if !parsed.hasInput {
 		flow, err = a.mcpOAuth.resolve(rawFlowID, state, false, false, false)
@@ -1236,7 +1286,7 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow expired; start login again")
 		}
 		if flow.callbackCh == nil {
-			return domain.MCPOAuthStatus{}, fmt.Errorf("no local callback listener is running for custom redirect URL %q; pass the authorization code or callback URL", flow.redirectURI)
+			return domain.MCPOAuthStatus{}, fmt.Errorf("no local callback listener is running for custom redirect URL %q; pass the full callback URL or --code with --state", flow.redirectURI)
 		}
 		wait := defaultOAuthWaitTime
 		if in.TimeoutMs > 0 {
@@ -1260,31 +1310,33 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 			}
 			code = res.code
 			state = res.state
-			requireState = true
 		case <-flow.done:
-			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow %q expired or was completed elsewhere", flow.id)
+			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow %q expired, was canceled, or was completed elsewhere", flow.id)
 		case <-waitCtx.Done():
 			return domain.MCPOAuthStatus{}, fmt.Errorf("timed out waiting for OAuth callback: %w", waitCtx.Err())
 		}
 	} else {
-		flow, err = a.mcpOAuth.resolve(rawFlowID, state, requireState, parsed.stateConflict, true)
+		if code == "" && parsed.oauthErr == "" {
+			if _, err := a.mcpOAuth.resolve(rawFlowID, state, true, parsed.stateConflict, false); err != nil {
+				return domain.MCPOAuthStatus{}, err
+			}
+			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization code is required; paste the full redirected callback URL or code with --state")
+		}
+		flow, err = a.mcpOAuth.resolve(rawFlowID, state, true, parsed.stateConflict, true)
 		if err != nil {
 			return domain.MCPOAuthStatus{}, err
 		}
 		defer flow.closeServer()
-		if time.Now().UTC().After(flow.expiresAt) {
-			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow expired; start login again")
-		}
 		if parsed.oauthErr != "" {
 			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization denied: %s", parsed.oauthErr)
 		}
 	}
 
 	if code == "" {
-		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization code is required")
+		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization code is required; paste the full redirected callback URL or code with --state")
 	}
-	if parsed.stateConflict || (requireState && subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1) {
-		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth state mismatch")
+	if parsed.stateConflict || subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1 {
+		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth state mismatch: verify you pasted the full redirected callback URL or matching --state")
 	}
 
 	clientSecret, err := a.secrets.ResolveMCPOAuthClientSecret(ctx, flow.oauthCfg)
@@ -1302,6 +1354,19 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 		Name:   flow.serverName,
 		Target: flow.target,
 	})
+}
+
+func (a *App) CancelMCPOAuth(_ context.Context, in domain.MCPOAuthCancelInput) (bool, error) {
+	flowID := strings.TrimSpace(in.FlowID)
+	if flowID == "" {
+		return false, nil
+	}
+	flow, ok := a.mcpOAuth.take(flowID)
+	if !ok {
+		return false, nil
+	}
+	flow.closeServer()
+	return true, nil
 }
 
 func (a *App) LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {

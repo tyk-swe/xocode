@@ -21,6 +21,7 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
+	"github.com/tyk-swe/xocode/internal/browser"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/clipboard"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -74,6 +75,7 @@ type Model struct {
 	backend         Backend
 	workspaceGit    WorkspaceGit
 	clipboardWriter func(context.Context, string) error
+	browserOpener   func(string) error
 	ctx             context.Context
 	palette         ui.Palette
 	themeMode       string
@@ -188,7 +190,7 @@ type Model struct {
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
-	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}, clipboardWriter: clipboard.Write, getenv: os.Getenv}
+	cfg := modelConfig{ctx: context.Background(), workspaceGit: checkpointGit{}, clipboardWriter: clipboard.Write, browserOpener: browser.OpenURL, getenv: os.Getenv}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -212,6 +214,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		backend:           backend,
 		workspaceGit:      cfg.workspaceGit,
 		clipboardWriter:   cfg.clipboardWriter,
+		browserOpener:     cfg.browserOpener,
 		ctx:               cfg.ctx,
 		palette:           palette,
 		themeMode:         themeMode,
@@ -739,6 +742,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case mcpOAuthCompletedMsg:
 		return m.applyMCPOAuthCompleted(msg)
+
+	case mcpOAuthCanceledMsg:
+		return m.applyMCPOAuthCanceled(msg)
+
+	case mcpOAuthBrowserOpenedMsg:
+		return m.applyMCPOAuthBrowserOpened(msg)
 
 	case mcpOAuthLoggedOutMsg:
 		return m.applyMCPOAuthLoggedOut(msg)

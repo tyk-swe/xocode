@@ -75,11 +75,13 @@ type fakeBackend struct {
 	mcpTestFn           func(domain.MCPServerTestInput) (domain.MCPHealthStatus, error)
 	mcpOAuthStartFn     func(domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error)
 	mcpOAuthCompleteFn  func(domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error)
+	mcpOAuthCancelFn    func(domain.MCPOAuthCancelInput) (bool, error)
 	mcpOAuthLogoutFn    func(domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error)
 	mcpToggles          []domain.MCPServerToggleInput
 	mcpTests            []domain.MCPServerTestInput
 	mcpOAuthStarts      []domain.MCPOAuthStartInput
 	mcpOAuthCompletes   []domain.MCPOAuthCompleteInput
+	mcpOAuthCancels     []domain.MCPOAuthCancelInput
 	mcpOAuthLogouts     []domain.MCPOAuthLogoutInput
 	toolApprovals       []domain.ProjectToolApproval
 
@@ -1294,6 +1296,17 @@ func (f *fakeBackend) CompleteMCPOAuth(_ context.Context, in domain.MCPOAuthComp
 		return fn(in)
 	}
 	return domain.MCPOAuthStatus{Configured: true, Authenticated: true}, nil
+}
+
+func (f *fakeBackend) CancelMCPOAuth(_ context.Context, in domain.MCPOAuthCancelInput) (bool, error) {
+	f.mu.Lock()
+	f.mcpOAuthCancels = append(f.mcpOAuthCancels, in)
+	fn := f.mcpOAuthCancelFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return true, nil
 }
 
 func (f *fakeBackend) LogoutMCPOAuth(_ context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {

@@ -294,12 +294,59 @@ func TestAppMCPOAuthCSRFStateValidation(t *testing.T) {
 	}); err == nil || !strings.Contains(err.Error(), "state mismatch") {
 		t.Fatalf("expected state mismatch for unmatched callback URL via server flow lookup, got %v", err)
 	}
+	if _, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: startedBare.FlowID,
+		Code:   "auth-code-42",
+	}); err == nil || !strings.Contains(err.Error(), "state mismatch") {
+		t.Fatalf("expected state mismatch for bare code without state, got %v", err)
+	}
+	if _, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: startedBare.FlowID,
+		Code:   startedBare.CallbackURL + "?state=" + url.QueryEscape(startedBare.State),
+	}); err == nil || !strings.Contains(err.Error(), "authorization code is required") {
+		t.Fatalf("expected missing code validation error, got %v", err)
+	}
 	bareStatus, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
 		FlowID: startedBare.FlowID,
 		Code:   "auth-code-42",
+		State:  startedBare.State,
 	})
 	if err != nil || !bareStatus.Authenticated {
-		t.Fatalf("expected active pending flow to survive unmatched callback URL and authenticate on bare code, got status=%+v err=%v", bareStatus, err)
+		t.Fatalf("expected active pending flow to survive validation errors and authenticate with explicit state, got status=%+v err=%v", bareStatus, err)
+	}
+
+	startedQuery, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs", NoBrowser: true})
+	if err != nil {
+		t.Fatalf("StartMCPOAuth query: %v", err)
+	}
+	queryStatus, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: startedQuery.FlowID,
+		Code:   "code=query-code-99&state=" + url.QueryEscape(startedQuery.State),
+	})
+	if err != nil || !queryStatus.Authenticated {
+		t.Fatalf("expected query string code+state to authenticate, got status=%+v err=%v", queryStatus, err)
+	}
+
+	startedCancel, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs", NoBrowser: true})
+	if err != nil {
+		t.Fatalf("StartMCPOAuth cancel: %v", err)
+	}
+	canceled, err := a.CancelMCPOAuth(ctx, domain.MCPOAuthCancelInput{FlowID: startedCancel.FlowID})
+	if err != nil || !canceled {
+		t.Fatalf("CancelMCPOAuth = (%v, %v), want (true, nil)", canceled, err)
+	}
+	if canceledAgain, err := a.CancelMCPOAuth(ctx, domain.MCPOAuthCancelInput{FlowID: startedCancel.FlowID}); err != nil || canceledAgain {
+		t.Fatalf("second CancelMCPOAuth = (%v, %v), want (false, nil)", canceledAgain, err)
+	}
+	if _, err := http.Get(startedCancel.CallbackURL + "?code=after-cancel&state=" + url.QueryEscape(startedCancel.State)); err == nil {
+		t.Fatalf("expected loopback callback listener to close immediately on CancelMCPOAuth")
+	}
+	if _, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: startedCancel.FlowID,
+		Code:   "after-cancel",
+		State:  startedCancel.State,
+	}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("expected canceled flow to reject completion, got %v", err)
 	}
 
 	started3, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs", NoBrowser: true})
@@ -599,8 +646,9 @@ func TestAppMCPRemoveDeletesOAuthTokensAndExpiredListenerCloses(t *testing.T) {
 	statusAfterCode, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
 		FlowID: app.MCPOAuthServerFlowID("docs"),
 		Code:   "code-after-custom-redirect",
+		State:  customStart.State,
 	})
 	if err != nil || !statusAfterCode.Authenticated {
-		t.Fatalf("expected completing pending custom-redirect flow by server lookup to succeed, got status=%+v err=%v", statusAfterCode, err)
+		t.Fatalf("expected completing pending custom-redirect flow by server lookup with state to succeed, got status=%+v err=%v", statusAfterCode, err)
 	}
 }

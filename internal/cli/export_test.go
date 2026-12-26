@@ -1,6 +1,8 @@
 package cli
 
+import "github.com/tyk-swe/xocode/internal/browser"
+
 var (
-	OpenBrowserURLForTest     = openBrowserURL
-	ValidateBrowserURLForTest = validateBrowserURL
+	OpenBrowserURLForTest     = browser.OpenURL
+	ValidateBrowserURLForTest = browser.ValidateURL
 )

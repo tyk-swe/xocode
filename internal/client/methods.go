@@ -548,6 +548,10 @@ func (c *Client) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthComplet
 	return rpc.CompleteMCPOAuth.Invoke(ctx, c, in)
 }
 
+func (c *Client) CancelMCPOAuth(ctx context.Context, in domain.MCPOAuthCancelInput) (bool, error) {
+	return rpc.CancelMCPOAuth.Invoke(ctx, c, in)
+}
+
 func (c *Client) LogoutMCPOAuth(ctx context.Context, in domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error) {
 	return rpc.LogoutMCPOAuth.Invoke(ctx, c, in)
 }

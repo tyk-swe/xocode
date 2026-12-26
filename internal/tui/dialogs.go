@@ -459,6 +459,20 @@ func (m Model) refreshDialogs() Model {
 	return m
 }
 
+func (m Model) closeDialog(d dialog.Dialog[intent], chosen bool) (Model, tea.Cmd) {
+	switch closed := d.(type) {
+	case textDialog:
+		if closed.onClose != nil {
+			m = closed.onClose(m)
+		}
+	case oauthMenuDialog:
+		if !chosen && closed.onDismiss != nil {
+			return closed.onDismiss(m)
+		}
+	}
+	return m, nil
+}
+
 func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	top := len(m.dialogs) - 1
 	screen := m.screenSize()
@@ -467,22 +481,31 @@ func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	}
 	next, cmd, result := m.dialogs[top].Update(msg, screen)
 	m.dialogs = slices.Clip(m.dialogs[:top])
+	var dismissCmd tea.Cmd
 	switch result.Effect() {
 	case dialog.TransitionKeep:
 		m = m.pushDialog(next)
 	case dialog.TransitionPop, dialog.TransitionReplace:
-		if td, ok := next.(textDialog); ok && td.onClose != nil {
-			m = td.onClose(m)
-		}
+		m, dismissCmd = m.closeDialog(next, result.Chosen)
 	case dialog.TransitionCloseAll:
-		if td, ok := next.(textDialog); ok && td.onClose != nil {
-			m = td.onClose(m)
+		var cmds []tea.Cmd
+		m, dismissCmd = m.closeDialog(next, result.Chosen)
+		if dismissCmd != nil {
+			cmds = append(cmds, dismissCmd)
 		}
-		m = m.closeDialogs()
+		for i := len(m.dialogs) - 1; i >= 0; i-- {
+			var c tea.Cmd
+			m, c = m.closeDialog(m.dialogs[i], false)
+			if c != nil {
+				cmds = append(cmds, c)
+			}
+		}
+		m.dialogs = nil
+		dismissCmd = tea.Batch(cmds...)
 	}
 	if !result.Chosen || result.Intent == nil {
-		return m, cmd
+		return m, tea.Batch(cmd, dismissCmd)
 	}
 	m, chosen := result.Intent(m)
-	return m, tea.Batch(cmd, chosen)
+	return m, tea.Batch(cmd, dismissCmd, chosen)
 }

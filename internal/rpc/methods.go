@@ -355,6 +355,7 @@ const RemoveMCPServer Method[domain.MCPServerRemoveInput, bool] = "RemoveMCPServ
 const TestMCPServer Method[domain.MCPServerTestInput, domain.MCPHealthStatus] = "TestMCPServer"
 const StartMCPOAuth Method[domain.MCPOAuthStartInput, domain.MCPOAuthStartResult] = "StartMCPOAuth"
 const CompleteMCPOAuth Method[domain.MCPOAuthCompleteInput, domain.MCPOAuthStatus] = "CompleteMCPOAuth"
+const CancelMCPOAuth Method[domain.MCPOAuthCancelInput, bool] = "CancelMCPOAuth"
 const LogoutMCPOAuth Method[domain.MCPOAuthLogoutInput, domain.MCPOAuthStatus] = "LogoutMCPOAuth"
 const GetMCPOAuthStatus Method[domain.MCPOAuthStatusInput, domain.MCPOAuthStatus] = "GetMCPOAuthStatus"
 
