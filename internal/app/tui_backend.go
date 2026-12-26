@@ -18,6 +18,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -211,6 +212,10 @@ func (b *TUIBackend) Doctor(ctx context.Context, fix bool) (tui.DoctorReport, er
 		return tui.DoctorReport{}, err
 	}
 	return DoctorReportForTUI(report), nil
+}
+
+func (b *TUIBackend) SignalProcess(ctx context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error) {
+	return b.app.SignalProcess(ctx, in)
 }
 
 func (b *TUIBackend) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent, error) {

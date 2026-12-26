@@ -12,7 +12,9 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/usage"
 )
 
@@ -81,6 +83,10 @@ type (
 	doctorLoadedMsg struct {
 		report DoctorReport
 		fix    bool
+		err    error
+	}
+	processSignaledMsg struct {
+		result service.SignalProcessResult
 		err    error
 	}
 	threadLoadedMsg struct {
@@ -364,6 +370,17 @@ func (m Model) loadDoctorCmd(fix bool) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		report, err := b.Doctor(ctx, fix)
 		return doctorLoadedMsg{report: report, fix: fix, err: err}
+	})
+}
+
+func (m Model) signalProcessCmd(pid int, startTimeMs int64, sig proc.SignalKind) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.SignalProcess(ctx, service.SignalProcessInput{
+			PID:         pid,
+			StartTimeMs: startTimeMs,
+			Signal:      sig,
+		})
+		return processSignaledMsg{result: res, err: err}
 	})
 }
 

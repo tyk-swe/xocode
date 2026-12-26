@@ -96,6 +96,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	})
 	handle(mux, rpc.InspectHealth, func(ctx context.Context, _ rpc.Empty) (app.DoctorReport, error) { return a.Doctor(ctx, false) })
 	handle(mux, rpc.Doctor, func(ctx context.Context, in bool) (app.DoctorReport, error) { return a.Doctor(ctx, in) })
+	handle(mux, rpc.SignalProcess, a.SignalProcess)
 	handle(mux, rpc.EnsureProject, func(ctx context.Context, in string) (rpc.Pair[domain.Project, bool], error) {
 		first, second, err := a.EnsureProject(ctx, in)
 		return rpc.Pair[domain.Project, bool]{First: redactRPCProject(first), Second: second}, err
