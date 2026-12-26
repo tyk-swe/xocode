@@ -41,6 +41,15 @@ func ParseSlashCommand(input string) (SlashCommand, bool) {
 	}, true
 }
 
+func ParseShellCommand(input string) (string, bool) {
+	trimmed := strings.TrimSpace(input)
+	body, found := strings.CutPrefix(trimmed, "!")
+	if !found {
+		return "", false
+	}
+	return strings.TrimSpace(body), true
+}
+
 func (m Model) exactProviderCommand() bool {
 	sc, ok := ParseSlashCommand(m.composer.Value())
 	if !ok || sc.Name == "" || sc.Raw != "" || sc.Name == "clear" {

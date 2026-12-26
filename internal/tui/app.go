@@ -1439,6 +1439,15 @@ func (m Model) submitComposer() (Model, tea.Cmd) {
 			return m.executeSlashCommand(sc)
 		}
 	}
+	if _, shell := ParseShellCommand(draft.Value()); shell && m.editingQueuedRunID == "" && len(draft.Files()) == 0 {
+		command, _ := ParseShellCommand(text)
+		if command == "" {
+			return m, m.setToast(toastError, "Usage: !<command>")
+		}
+		m, persistCmd := m.recordPromptHistory(draft)
+		m, execCmd := m.runExecCommand(command)
+		return m, tea.Batch(persistCmd, execCmd)
+	}
 	if m.editingQueuedRunID != "" && m.activeThreadID != "" {
 		origin := m.origin()
 		order, paths := draft.QueueFiles()
@@ -1463,7 +1472,11 @@ func (m Model) submitComposer() (Model, tea.Cmd) {
 		})
 	}
 	m, persistCmd := m.recordPromptHistory(draft)
-	m, sendCmd := m.dispatchUserMessage(draft, "")
+	sendDraft := draft
+	if unescaped, ok := draft.UnescapePrefix("!"); ok {
+		sendDraft = unescaped
+	}
+	m, sendCmd := m.dispatchUserMessage(sendDraft, "")
 	return m, tea.Batch(persistCmd, sendCmd)
 }
 
@@ -1742,14 +1755,22 @@ func (m Model) submitBackgroundOrNext() (Model, tea.Cmd) {
 	if _, ok := ParseSlashCommand(draft.Value()); ok {
 		return m.submitComposer()
 	}
+	if _, ok := ParseShellCommand(draft.Value()); ok && len(draft.Files()) == 0 {
+		return m.submitComposer()
+	}
 	m, persistCmd := m.recordPromptHistory(draft)
 	m = m.withComposer(m.composer.Reset())
+	sendDraft := draft
+	if unescaped, ok := draft.UnescapePrefix("!"); ok {
+		sendDraft = unescaped
+		text = strings.TrimSpace(sendDraft.Text())
+	}
 	if m.draftMode || m.activeThreadID == "" {
-		m, createCmd := m.submitDraftThread(draft, true)
+		m, createCmd := m.submitDraftThread(sendDraft, true)
 		return m, tea.Batch(persistCmd, createCmd)
 	}
 	currentID := m.activeThreadID
-	m, sendCmd := m.sendDraft(draft, text, "")
+	m, sendCmd := m.sendDraft(sendDraft, text, "")
 	if nextID, ok := m.nextActionableThread(currentID); ok {
 		var switchCmd tea.Cmd
 		m, switchCmd = m.selectThread(nextID)

@@ -231,6 +231,26 @@ func (d Draft) trimmed() Draft {
 	return Draft{value: strings.TrimSpace(d.value), pastes: pastes}
 }
 
+func (d Draft) UnescapePrefix(prefix string) (Draft, bool) {
+	trimmed := strings.TrimLeftFunc(d.value, unicode.IsSpace)
+	if !strings.HasPrefix(trimmed, `\`+prefix) {
+		return d, false
+	}
+	cut := len(d.value) - len(trimmed)
+	value := d.value[:cut] + d.value[cut+1:]
+	if len(d.pastes) == 0 {
+		return Draft{value: value}, true
+	}
+	pastes := make([]paste, len(d.pastes))
+	for i, p := range d.pastes {
+		if p.at > cut {
+			p = p.moved(-1)
+		}
+		pastes[i] = p
+	}
+	return Draft{value: value, pastes: pastes}, true
+}
+
 func (d Draft) Empty() bool {
 	return strings.TrimSpace(d.value) == ""
 }
