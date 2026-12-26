@@ -34,6 +34,7 @@ type ProjectTrustResult struct {
 	Trusted     bool           `json:"trusted"`
 	ScriptsHash string         `json:"scriptsHash,omitempty"`
 	ScriptCount int            `json:"scriptCount"`
+	HookCount   int            `json:"hookCount"`
 }
 
 type ProjectScriptAddResult struct {
@@ -168,6 +169,7 @@ func (a *App) TrustProjectRepoScripts(ctx context.Context, projectID domain.Proj
 		Trusted:     !revoke,
 		ScriptsHash: repoHash,
 		ScriptCount: len(repoCfg.Scripts),
+		HookCount:   len(repoCfg.Hooks),
 	}, nil
 }
 

@@ -128,7 +128,7 @@ func (m Model) threadStatus() statusSection {
 		{"Effort", extractEffortFromOptions(selection.Options)},
 		{"Speed", speed},
 		{"Permissions", permissions},
-		{"Mode", interactionLabel(interaction)},
+		{"Interaction mode", interactionLabel(interaction)},
 	}
 	if m.activeProj == nil {
 		return statusSection{title: "New thread", rows: rows}

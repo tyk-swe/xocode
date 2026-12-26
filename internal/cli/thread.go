@@ -249,8 +249,10 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
 	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
-	cmd.Flags().StringVar(&modeFlag, "mode", "", "Runtime permission mode ("+domain.ValidRuntimeModesDescription()+")")
-	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode ("+domain.ValidInteractionModesDescription()+")")
+	cmd.Flags().StringVar(&modeFlag, "permissions", "", "Permissions / runtime_mode ("+domain.ValidRuntimeModesDescription()+")")
+	cmd.Flags().StringVar(&modeFlag, "mode", "", "Alias for --permissions (runtime_mode: "+domain.ValidRuntimeModesDescription()+")")
+	cmd.MarkFlagsMutuallyExclusive("permissions", "mode")
+	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode / interaction_mode ("+domain.ValidInteractionModesDescription()+")")
 	cmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate thread in a dedicated Git worktree")
 	cmd.Flags().StringVar(&branchFlag, "branch", "", "Branch name when creating a worktree")
 	cmd.Flags().StringVar(&baseBranchFlag, "base", "", "Base Git ref when creating a worktree")
@@ -1074,13 +1076,13 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "mode <thread-id>",
-		Short: "Update a thread's runtime permission mode and/or interaction mode",
+		Short: "Update a thread's permissions (runtime_mode) and/or interaction mode (interaction_mode)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rawRuntime := strings.TrimSpace(runtimeFlag)
 			rawInteraction := strings.TrimSpace(interactionFlag)
 			if rawRuntime == "" && rawInteraction == "" {
-				return fmt.Errorf("provide --mode and/or --interaction")
+				return fmt.Errorf("provide --permissions (or --mode) and/or --interaction")
 			}
 			var runtimeMode domain.RuntimeMode
 			if rawRuntime != "" {
@@ -1117,8 +1119,10 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&runtimeFlag, "mode", "", "Runtime permission mode ("+domain.ValidRuntimeModesDescription()+")")
-	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode ("+domain.ValidInteractionModesDescription()+")")
+	cmd.Flags().StringVar(&runtimeFlag, "permissions", "", "Permissions / runtime_mode ("+domain.ValidRuntimeModesDescription()+")")
+	cmd.Flags().StringVar(&runtimeFlag, "mode", "", "Alias for --permissions (runtime_mode: "+domain.ValidRuntimeModesDescription()+")")
+	cmd.MarkFlagsMutuallyExclusive("permissions", "mode")
+	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode / interaction_mode ("+domain.ValidInteractionModesDescription()+")")
 	return cmd
 }
 

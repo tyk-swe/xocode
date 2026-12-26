@@ -28,6 +28,7 @@ type configShowOutput struct {
 	DBPath                      string                                                      `json:"dbPath"`
 	CustomInstructions          string                                                      `json:"customInstructions,omitempty"`
 	Instructions                config.ResolvedInstructions                                 `json:"instructions,omitempty"`
+	Hooks                       []config.HookConfig                                         `json:"hooks,omitempty"`
 	NewWorktreesStartFromOrigin bool                                                        `json:"newWorktreesStartFromOrigin"`
 	Defaults                    config.DefaultsConfig                                       `json:"defaults"`
 	TUI                         config.TUIConfig                                            `json:"tui,omitempty"`
@@ -100,6 +101,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				DBPath:                      cfg.EffectiveDBPath(),
 				CustomInstructions:          cfg.CustomInstructions,
 				Instructions:                resolvedInstructions,
+				Hooks:                       cfg.Hooks,
 				NewWorktreesStartFromOrigin: cfg.NewWorktreesStartFromOrigin,
 				Defaults:                    cfg.Defaults,
 				TUI:                         cfg.TUI,
@@ -142,6 +144,19 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				}
 				if resolvedInstructions.Truncated {
 					fmt.Fprintf(out, "  Warning: instructions exceed %d-byte limit (%d bytes total) and will be truncated.\n", resolvedInstructions.MaxBytes, resolvedInstructions.TotalBytes)
+				}
+			}
+			if len(cfg.Hooks) > 0 {
+				fmt.Fprintln(out)
+				fmt.Fprintf(out, "Lifecycle Hooks (%d):\n", len(cfg.Hooks))
+				htw := newTabWriter(out)
+				fmt.Fprintln(htw, "NAME\tEVENT\tMATCHER\tTIMEOUT\tBLOCKING\tCOMMAND")
+				for _, h := range cfg.Hooks {
+					fmt.Fprintf(htw, "%s\t%s\t%s\t%s\t%t\t%s\n",
+						h.Name, h.Event, valueOrDash(h.Matcher), h.EffectiveTimeout(), h.Blocking, h.Command)
+				}
+				if err := htw.Flush(); err != nil {
+					return err
 				}
 			}
 			fmt.Fprintln(out)

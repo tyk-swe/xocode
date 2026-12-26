@@ -396,7 +396,7 @@ var paneHelp = []struct {
 		{key: "ctrl+s in editor", description: "Save a multiline comment, quote or prompt"},
 		{key: "ctrl+f in threads", description: "Browse matching messages"},
 		{key: "alt+m in threads", description: "Open thread actions (rename, pin, settle, archive, delete)"},
-		{key: "alt+t in workflows", description: "Store, hooks, signals and filters"},
+		{key: "alt+t in workflows", description: "Store, webhooks, signals and filters"},
 		{key: "/attach <path>, paste", description: "Attach an image or file path to the prompt"},
 		{key: "/project add [path]", description: "Register a local directory as a project"},
 		{command: keymap.ShellOpen, description: "Suspend TUI and open $SHELL in the active workspace"},

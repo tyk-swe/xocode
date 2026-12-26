@@ -53,17 +53,24 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m = typeText(t, m, "/rules")
-	m = sendKey(t, m, press(tea.KeyEnter))
-	rulesView := ansi.Strip(m.View().Content)
-	for _, want := range []string{
-		"Active Rules",
-		"config.toml (custom_instructions)",
-		"xocode.toml (instructions)",
-		"AGENTS.md",
-	} {
-		if !strings.Contains(rulesView, want) {
-			t.Fatalf("/rules missing %q in view:\n%s", want, rulesView)
+	for _, slash := range []string{"/instructions", "/rules", "/memory"} {
+		m = typeText(t, m, slash)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		view := ansi.Strip(m.View().Content)
+		for _, want := range []string{
+			"Instructions",
+			"Active Instructions",
+			"Instruction Sources",
+			"config.toml (custom_instructions)",
+			"xocode.toml (instructions)",
+			"AGENTS.md",
+		} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("%s missing %q in view:\n%s", slash, want, view)
+			}
+		}
+		if slash != "/memory" {
+			m = sendKey(t, m, press(tea.KeyEscape))
 		}
 	}
 
@@ -73,29 +80,46 @@ func TestInitAndRulesSlashCommands(t *testing.T) {
 	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 120, Height: 36})
 	resizedView := ansi.Strip(m.View().Content)
 	if !strings.Contains(resizedView, "AGENTS.md") {
-		t.Fatalf("expected open /rules dialog to reuse cached snapshot on resize instead of re-reading disk:\n%s", resizedView)
+		t.Fatalf("expected open /instructions dialog to reuse cached snapshot on resize instead of re-reading disk:\n%s", resizedView)
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	if err := os.WriteFile(agentsPath, []byte(strings.Repeat("rule line\n", 4000)), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m = typeText(t, m, "/rules")
+	m = typeText(t, m, "/instructions")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	truncView := ansi.Strip(m.View().Content)
 	if !strings.Contains(truncView, "Truncated") {
-		t.Fatalf("expected /rules to report truncation when exceeding byte budget, got:\n%s", truncView)
+		t.Fatalf("expected /instructions to report truncation when exceeding byte budget, got:\n%s", truncView)
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m.activeProj.Thread.ProviderInstanceID = "codex"
-	m = typeText(t, m, "/rules")
+	m = typeText(t, m, "/instructions")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	codexView := ansi.Strip(m.View().Content)
 	if strings.Contains(codexView, "Truncated") {
-		t.Fatalf("expected /rules not to report truncation when large AGENTS.md is native to Codex, got:\n%s", codexView)
+		t.Fatalf("expected /instructions not to report truncation when large AGENTS.md is native to Codex, got:\n%s", codexView)
 	}
 	if !strings.Contains(codexView, "native") {
-		t.Fatalf("expected /rules to label AGENTS.md as native for Codex, got:\n%s", codexView)
+		t.Fatalf("expected /instructions to label AGENTS.md as native for Codex, got:\n%s", codexView)
+	}
+}
+
+func TestWorkflowToolsDisplaysWorkflowWebhooks(t *testing.T) {
+	t.Parallel()
+
+	m := bootModel(t, newFakeBackend(), 140, 40)
+	defer m.Close()
+
+	m = typeText(t, m, "/workflows tools")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	view := ansi.Strip(m.View().Content)
+	if !strings.Contains(view, "Workflow tools") || !strings.Contains(view, "Workflow webhooks") {
+		t.Fatalf("expected Workflow tools menu to display Workflow webhooks, got:\n%s", view)
+	}
+	if strings.Contains(view, "Project hooks") {
+		t.Fatalf("expected Workflow tools menu not to display Project hooks, got:\n%s", view)
 	}
 }

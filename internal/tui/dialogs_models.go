@@ -816,7 +816,7 @@ func (m Model) deletePermissionRuleByKey(selected string) (Model, tea.Cmd) {
 }
 
 func (m Model) openMode() (Model, tea.Cmd) {
-	return m.openList("Mode", dialog.Medium, listSource{domains: domainProviders | domainThreadProj, items: Model.modeItems})
+	return m.openList("Interaction mode", dialog.Medium, listSource{domains: domainProviders | domainThreadProj, items: Model.modeItems})
 }
 
 func (m Model) modeItems() []dialog.Item[intent] {
