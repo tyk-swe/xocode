@@ -9869,3 +9869,175 @@ func BenchmarkDialogOpenAndNavigate(b *testing.B) {
 		}
 	})
 }
+
+func TestModalBackstackBreadcrumbsAndDismissAcrossFlows(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	pr := forge.PullRequestReadResult{
+		PullRequestIdentity: forge.PullRequestIdentity{Number: 17, URL: "https://example.org/o/r/pull/17"},
+		Title:               "Fix dialog layout",
+		State:               domain.PullRequestStateOpen,
+		HeadBranch:          "feat/dialogs",
+		BaseBranch:          "main",
+		HeadSHA:             "abc1234",
+		CheckRuns:           []forge.PullRequestCheck{{Name: "ci/test", Status: "completed", Conclusion: "success"}},
+	}
+	fb.prFn = func(req forge.PRRequest) (forge.PRResult, error) {
+		switch req.Action {
+		case "search":
+			return forge.PRResult{Items: []forge.PullRequestSummary{{
+				Number: pr.Number,
+				URL:    pr.URL,
+				Title:  pr.Title,
+			}}}, nil
+		case "show", "checks":
+			cp := pr
+			return forge.PRResult{PR: &cp}, nil
+		default:
+			return forge.PRResult{}, nil
+		}
+	}
+
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m, _ = m.openPRs()
+	assertScreen(t, m, []string{"Pull requests", "esc"}, []string{"esc back"})
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Pull requests › Search", "esc back"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Pull requests › Search results", "#17 Fix dialog layout", "esc back"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Search results › #17 Fix dialog layout", "esc back"}, nil)
+
+	m = typeText(t, m, "checks")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Checks · select to read logs", "ci/test", "esc back"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"#17 Fix dialog layout", "esc back"}, []string{"ci/test"})
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"Pull requests › Search results", "esc back"}, nil)
+
+	panel := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize())
+	m = drainMsg(t, m, tea.MouseClickMsg{X: panel.Area.Max.X - 5, Y: panel.Area.Min.Y + 1, Button: tea.MouseLeft})
+	if len(m.dialogs) != 1 {
+		t.Fatalf("clicking esc back should pop one level to root Pull requests, got %d dialogs", len(m.dialogs))
+	}
+	assertScreen(t, m, []string{"Pull requests"}, []string{"esc back"})
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(m.dialogs) != 2 {
+		t.Fatalf("expected 2 dialogs after drilling into Search, got %d", len(m.dialogs))
+	}
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("ctrl+c must dismiss the full modal stack, got %d dialogs", len(m.dialogs))
+	}
+
+	m, _ = m.openIssues()
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Issues › Search", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"Issues"}, []string{"esc back"})
+	m = drainMsg(t, m, tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft})
+	if len(m.dialogs) != 0 {
+		t.Fatalf("clicking outside modal must dismiss full stack, got %d dialogs", len(m.dialogs))
+	}
+
+	m, _ = m.taskActions(domain.ScheduledTask{ID: "sch_1", Title: "Nightly audit", Prompt: "Check PRs", Enabled: true})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Nightly audit › Nightly audit", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(m.dialogs) != 1 {
+		t.Fatalf("esc from schedule details should return to task actions, got %d dialogs", len(m.dialogs))
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = leader(t, m, 'l')
+	m = sendKey(t, m, press('m', tea.ModAlt))
+	assertScreen(t, m, []string{"Switch › Thread actions", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Switch › Thread actions › Rename thread", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"Switch › Thread actions", "esc back"}, nil)
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	if len(m.dialogs) != 0 {
+		t.Fatalf("ctrl+c must close Threads modal stack, got %d dialogs", len(m.dialogs))
+	}
+
+	m = typeText(t, m, "/workflows")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press('t', tea.ModAlt))
+	assertScreen(t, m, []string{"Workflows › Workflow tools", "esc back"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"Workflows"}, []string{"esc back"})
+}
+
+func TestNestedLoadingDialogCancelAndCompletionPreserveParent(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, _ = m.openPRs()
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	m, readCmd := operation(m, "Loading PR", func(ctx context.Context, _ Backend) (string, error) {
+		started <- ctx
+		<-release
+		return "done", ctx.Err()
+	}, func(m Model, s string) (Model, tea.Cmd) {
+		return m.details("Loaded PR", s), nil
+	}, nil)
+
+	assertScreen(t, m, []string{"Pull requests › Loading PR", "Working…", "esc back"}, nil)
+	resultCh := make(chan tea.Msg, 1)
+	go func() { resultCh <- readCmd() }()
+	opCtx := <-started
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	select {
+	case <-opCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected esc to cancel nested loadingDialog")
+	}
+	close(release)
+	m = drainMsg(t, m, <-resultCh)
+	if len(m.dialogs) != 1 || m.dialogs[0].Title() != "Pull requests" {
+		t.Fatalf("canceling nested loadingDialog should return to parent Pull requests, got %d dialogs", len(m.dialogs))
+	}
+
+	m, doneCmd := operation(m, "Loading PR", func(context.Context, Backend) (string, error) {
+		return "PR details body", nil
+	}, func(m Model, s string) (Model, tea.Cmd) {
+		return m.details("Loaded PR", s), nil
+	}, nil)
+	m = runCmd(t, m, doneCmd)
+	assertScreen(t, m, []string{"Pull requests › Loaded PR", "PR details body", "esc back"}, []string{"Working…"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if len(m.dialogs) != 1 || m.dialogs[0].Title() != "Pull requests" {
+		t.Fatalf("esc after completed loadingDialog must return to parent menu without spinner, got %d dialogs", len(m.dialogs))
+	}
+}
+
+func TestEditorDialogLiveThemeUpdate(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m, _ = m.editBody("PR comment", "Looks good", func(string) intent {
+		return func(m Model) (Model, tea.Cmd) { return m, nil }
+	})
+	darkRender := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()).Content
+	m = m.setPalette(ui.Light())
+	lightRender := m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()).Content
+	if darkRender == lightRender {
+		t.Fatal("expected open dialog.Editor to restyle when palette changes")
+	}
+}

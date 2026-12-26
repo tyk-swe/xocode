@@ -86,7 +86,11 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 			next.Cursor = *result.Next
 			items = append(items, option("Next page", func(m Model) (Model, tea.Cmd) { return m.readIssue(next) }))
 		}
-		return m.menu("Issues", "", items)
+		title := "Search results"
+		if req.Action == "linked" {
+			title = "Linked issues"
+		}
+		return m.menuWithEmpty(title, "", "No issues found", items)
 	}, nil)
 }
 

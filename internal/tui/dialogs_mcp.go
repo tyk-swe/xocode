@@ -327,19 +327,23 @@ func mcpScopeToggleAction(srv domain.MCPServerView, scope domain.MCPScope, suffi
 	if currentEnabled {
 		toggleWord = "Disable"
 	}
-	return option(toggleWord+" "+suffix, func(m Model) (Model, tea.Cmd) {
+	item := option(toggleWord+" "+suffix, func(m Model) (Model, tea.Cmd) {
 		return m, m.toggleMCPServerCmd(srv.Name, target, nextEnabled)
 	})
+	item.Transition = dialog.TransitionPop
+	return item
 }
 
 func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
+	testAction := option("Test connection", func(m Model) (Model, tea.Cmd) {
+		return m.startMCPTest(srv.Name)
+	})
+	testAction.Transition = dialog.TransitionPop
 	items := []dialog.Item[intent]{
 		option("Inspect details", func(m Model) (Model, tea.Cmd) {
 			return m.details("MCP: "+srv.Name, formatTUIMCPDetails(srv, m.mcp.health[srv.Name])), nil
 		}),
-		option("Test connection", func(m Model) (Model, tea.Cmd) {
-			return m.startMCPTest(srv.Name)
-		}),
+		testAction,
 	}
 	if m.activeThreadID != "" {
 		tid := m.activeThreadID
@@ -354,7 +358,7 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 	}
 
 	if srv.OAuth.Configured {
-		items = append(items, option("OAuth login", func(m Model) (Model, tea.Cmd) {
+		loginAction := option("OAuth login", func(m Model) (Model, tea.Cmd) {
 			if m.backend == nil {
 				return m, m.setToast(toastError, "Backend unavailable")
 			}
@@ -364,9 +368,11 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 				m.setToast(toastInfo, "Starting OAuth login for "+srv.Name+"…"),
 				m.startMCPOAuthCmd(srv.Name),
 			)
-		}))
+		})
+		loginAction.Transition = dialog.TransitionPop
+		items = append(items, loginAction)
 		if srv.OAuth.Authenticated {
-			items = append(items, option("OAuth logout", func(m Model) (Model, tea.Cmd) {
+			logoutAction := option("OAuth logout", func(m Model) (Model, tea.Cmd) {
 				if m.backend == nil {
 					return m, m.setToast(toastError, "Backend unavailable")
 				}
@@ -376,7 +382,9 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 					m.setToast(toastInfo, "Removing OAuth credentials for "+srv.Name+"…"),
 					m.logoutMCPOAuthCmd(srv.Name),
 				)
-			}))
+			})
+			logoutAction.Transition = dialog.TransitionPop
+			items = append(items, logoutAction)
 		}
 	}
 
@@ -464,18 +472,20 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 		return m, m.setToast(toastError, formatErrorWithContext("OAuth start failed", msg.err))
 	}
 	started := msg.result
+	waitAction := option("Wait for browser callback", func(m Model) (Model, tea.Cmd) {
+		if m.backend == nil {
+			return m, m.setToast(toastError, "Backend unavailable")
+		}
+		m.mcp.oauthBusy = started.ServerName
+		m.bumpDomain(domainMCP)
+		return m, tea.Batch(
+			m.setToast(toastInfo, "Waiting for OAuth callback for "+started.ServerName+"…"),
+			m.completeMCPOAuthCmd(started.ServerName, started.FlowID, ""),
+		)
+	})
+	waitAction.Transition = dialog.TransitionPop
 	items := []dialog.Item[intent]{
-		option("Wait for browser callback", func(m Model) (Model, tea.Cmd) {
-			if m.backend == nil {
-				return m, m.setToast(toastError, "Backend unavailable")
-			}
-			m.mcp.oauthBusy = started.ServerName
-			m.bumpDomain(domainMCP)
-			return m, tea.Batch(
-				m.setToast(toastInfo, "Waiting for OAuth callback for "+started.ServerName+"…"),
-				m.completeMCPOAuthCmd(started.ServerName, started.FlowID, ""),
-			)
-		}),
+		waitAction,
 		option("Paste authorization code or callback URL (headless)", func(m Model) (Model, tea.Cmd) {
 			return m.form("Complete OAuth: "+started.ServerName, []dialog.Field{
 				{Label: "Code or callback URL", Placeholder: "Paste code or full http://127.0.0.1:.../callback?code=...", Required: true},

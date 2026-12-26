@@ -29,7 +29,7 @@ func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
 			if res.Task != nil {
 				return m.details(res.Task.Title, formatScheduleTask(*res.Task)), nil
 			}
-			return m, m.setToast(toastSuccess, "Schedule deleted")
+			return m.closeDialogs(), m.setToast(toastSuccess, "Schedule deleted")
 		}
 		items := []dialog.Item[intent]{option("Create schedule", func(m Model) (Model, tea.Cmd) { return m.scheduleForm(domain.ScheduledTask{Enabled: true}) })}
 		for _, task := range res.Tasks {

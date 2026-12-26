@@ -44,6 +44,10 @@ func (c Confirm[I]) SetPalette(palette ui.Palette) Dialog[I] {
 	return c
 }
 
+func (c Confirm[I]) Title() string {
+	return c.title
+}
+
 func (c Confirm[I]) messageLines(screen Size) []string {
 	if strings.TrimSpace(c.message) == "" {
 		return nil
@@ -70,15 +74,17 @@ func (c Confirm[I]) choose(index int) Result[I] {
 	if index < 0 || index >= len(c.options) {
 		return Result[I]{}
 	}
-	return Result[I]{Close: true, Chosen: true, Intent: c.options[index].Intent}
+	return Result[I]{Close: true, Transition: TransitionReplace, Chosen: true, Intent: c.options[index].Intent}
 }
 
 func (c Confirm[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
-		case "esc", "ctrl+c":
-			return c, nil, Result[I]{Close: true}
+		case "esc":
+			return c, nil, Result[I]{Close: true, Transition: TransitionPop}
+		case "ctrl+c":
+			return c, nil, Result[I]{Close: true, Transition: TransitionCloseAll}
 		case "up", "k", "left", "shift+tab", "ctrl+p":
 			return c.move(-1), nil, Result[I]{}
 		case "down", "j", "right", "tab", "ctrl+n":
@@ -88,8 +94,8 @@ func (c Confirm[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result
 		}
 	case tea.MouseClickMsg:
 		area := c.Panel(screen).Area
-		if clickedOutsideOrClose(msg, area) {
-			return c, nil, Result[I]{Close: true}
+		if transition, ok := mouseDismiss(msg, area); ok {
+			return c, nil, Result[I]{Close: true, Transition: transition}
 		}
 		if msg.Button != tea.MouseLeft {
 			return c, nil, Result[I]{}

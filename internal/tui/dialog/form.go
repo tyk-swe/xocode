@@ -63,6 +63,10 @@ func (f Form[I]) SetPalette(palette ui.Palette) Dialog[I] {
 	return f
 }
 
+func (f Form[I]) Title() string {
+	return f.title
+}
+
 func (f Form[I]) WithWidth(width int) Form[I] {
 	if width > 0 {
 		f.width = width
@@ -161,8 +165,10 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		switch msg.String() {
-		case "esc", "ctrl+c":
-			return f, nil, Result[I]{Close: true}
+		case "esc":
+			return f, nil, Result[I]{Close: true, Transition: TransitionPop}
+		case "ctrl+c":
+			return f, nil, Result[I]{Close: true, Transition: TransitionCloseAll}
 		case "enter":
 			values := f.values()
 			for i, field := range f.fields {
@@ -177,7 +183,7 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 					return next, cmd, Result[I]{}
 				}
 			}
-			return f, nil, Result[I]{Close: true, Chosen: true, Intent: f.submit(values)}
+			return f, nil, Result[I]{Close: true, Transition: TransitionReplace, Chosen: true, Intent: f.submit(values)}
 		case "tab", "down":
 			next, cmd := f.focused(f.focus + 1)
 			return next, cmd, Result[I]{}
@@ -207,8 +213,8 @@ func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]
 		}
 	case tea.MouseClickMsg:
 		area := f.Panel(screen).Area
-		if clickedOutsideOrClose(msg, area) {
-			return f, nil, Result[I]{Close: true}
+		if transition, ok := mouseDismiss(msg, area); ok {
+			return f, nil, Result[I]{Close: true, Transition: transition}
 		}
 		first, rows := f.inputRows(screen, len(f.noteLines(screen)))
 		if index := slices.Index(rows, msg.Y-area.Min.Y); msg.Button == tea.MouseLeft && index >= 0 {

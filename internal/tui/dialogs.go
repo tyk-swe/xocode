@@ -27,6 +27,24 @@ func (m Model) popDialog() Model {
 	return m
 }
 
+func (m Model) closeDialogs() Model {
+	for i := len(m.dialogs) - 1; i >= 0; i-- {
+		if td, ok := m.dialogs[i].(textDialog); ok && td.onClose != nil {
+			m = td.onClose(m)
+		}
+	}
+	m.dialogs = nil
+	return m
+}
+
+func (m Model) dialogTrail() []string {
+	trail := make([]string, len(m.dialogs))
+	for i, d := range m.dialogs {
+		trail[i] = d.Title()
+	}
+	return trail
+}
+
 func keyAction(key, label string, confirm bool, act func(Model, string) (Model, tea.Cmd)) dialog.Action[intent] {
 	return dialog.Action[intent]{
 		Key: key, Label: label, Confirm: confirm,
@@ -218,6 +236,7 @@ type listSource struct {
 	items   func(Model) []dialog.Item[intent]
 	typed   func(Model, string) []dialog.Item[intent]
 	note    func(Model) string
+	empty   string
 	tabs    func(Model) ([]dialog.Tab, string)
 	actions func(Model) []dialog.Action[intent]
 }
@@ -302,6 +321,7 @@ func (m Model) openListWithItems(title string, width int, source listSource, ite
 		Title:   title,
 		Width:   width,
 		Items:   items,
+		Empty:   source.empty,
 		Actions: actions,
 	}
 	if source.typed != nil {
@@ -441,12 +461,24 @@ func (m Model) refreshDialogs() Model {
 
 func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	top := len(m.dialogs) - 1
-	next, cmd, result := m.dialogs[top].Update(msg, m.screenSize())
+	screen := m.screenSize()
+	if click, ok := msg.(tea.MouseClickMsg); ok && top > 0 && dialog.ClickedHeaderClose(click, m.dialogs[top].Panel(screen).Area, true) {
+		msg = tea.KeyPressMsg{Code: tea.KeyEscape}
+	}
+	next, cmd, result := m.dialogs[top].Update(msg, screen)
 	m.dialogs = slices.Clip(m.dialogs[:top])
-	if !result.Close {
+	switch result.Effect() {
+	case dialog.TransitionKeep:
 		m = m.pushDialog(next)
-	} else if td, ok := next.(textDialog); ok && td.onClose != nil {
-		m = td.onClose(m)
+	case dialog.TransitionPop, dialog.TransitionReplace:
+		if td, ok := next.(textDialog); ok && td.onClose != nil {
+			m = td.onClose(m)
+		}
+	case dialog.TransitionCloseAll:
+		if td, ok := next.(textDialog); ok && td.onClose != nil {
+			m = td.onClose(m)
+		}
+		m = m.closeDialogs()
 	}
 	if !result.Chosen || result.Intent == nil {
 		return m, cmd

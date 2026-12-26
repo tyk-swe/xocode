@@ -118,4 +118,128 @@ func TestEditorMouseOutsideDismissAndInlineValidation(t *testing.T) {
 	if !res.Close || res.Chosen {
 		t.Fatalf("expected outside mouse click to close editor, got %+v", res)
 	}
+	if res.Effect() != TransitionCloseAll {
+		t.Fatalf("expected outside mouse click to dismiss full stack, got %v", res.Effect())
+	}
+}
+
+func TestBreadcrumbHeaderHintsAndNarrowTruncation(t *testing.T) {
+	t.Parallel()
+	palette := ui.Dark()
+
+	root := ansi.Strip(Header(palette, []string{"Pull requests"}, 60))
+	if !strings.Contains(root, "Pull requests") || !strings.Contains(root, "esc") || strings.Contains(root, "esc back") {
+		t.Fatalf("root header should show title and esc only: %q", root)
+	}
+
+	nested := ansi.Strip(Header(palette, []string{"Pull requests", "#17 Fix dialog layout", "Checks"}, 88))
+	if !strings.Contains(nested, "Pull requests › #17 Fix dialog layout › Checks") || !strings.Contains(nested, "esc back") {
+		t.Fatalf("nested header should show full breadcrumb trail and esc back: %q", nested)
+	}
+
+	narrow := ansi.Strip(Header(palette, []string{"Pull requests", "Search results", "#17 Fix dialog layout", "Checks"}, 44))
+	if !strings.Contains(narrow, "Checks") || !strings.Contains(narrow, "esc back") {
+		t.Fatalf("narrow breadcrumb header must keep current title and esc back readable: %q", narrow)
+	}
+	if got := ansi.StringWidth(narrow); got > 44 {
+		t.Fatalf("narrow header width = %d, exceeds 44: %q", got, narrow)
+	}
+}
+
+func TestSelectEmptyStateVsNoResultsAndTransitions(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+
+	defaultEmpty, _ := NewSelect[string](ui.Dark(), "Empty", Medium, nil)
+	plain := ansi.Strip(defaultEmpty.Panel(screen).Content)
+	if strings.Contains(plain, "No results found") || !strings.Contains(plain, "Nothing to show") {
+		t.Fatalf("unfiltered empty select should show default empty state:\n%s", plain)
+	}
+
+	customEmpty, _ := NewSelectWithConfig(SelectConfig[string]{
+		Palette: ui.Dark(),
+		Title:   "Checks",
+		Width:   Medium,
+		Empty:   "No checks reported",
+	})
+	plain = ansi.Strip(customEmpty.Panel(screen).Content)
+	if !strings.Contains(plain, "No checks reported") || strings.Contains(plain, "No results found") {
+		t.Fatalf("unfiltered empty select should show custom empty copy:\n%s", plain)
+	}
+
+	filtered, _, _ := customEmpty.Update(tea.KeyPressMsg{Code: 'z', Text: "z"}, screen)
+	plain = ansi.Strip(filtered.Panel(screen).Content)
+	if !strings.Contains(plain, "No results found") || strings.Contains(plain, "No checks reported") {
+		t.Fatalf("filtered select with zero matches should show No results found:\n%s", plain)
+	}
+
+	sel, _ := NewSelect(ui.Dark(), "Menu", Medium, []Item[string]{
+		{Key: "drill", Title: "Drill down", KeepOpen: true, Intent: "drill"},
+		{Key: "pop", Title: "Pop one", Transition: TransitionPop, Intent: "pop"},
+		{Key: "close", Title: "Close all", Transition: TransitionCloseAll, Intent: "close"},
+	})
+	var cur Dialog[string] = sel
+	_, _, res := cur.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if res.Close || res.Effect() != TransitionKeep || !res.Chosen || res.Intent != "drill" {
+		t.Fatalf("expected KeepOpen item to keep dialog open, got %+v", res)
+	}
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || res.Effect() != TransitionPop || res.Intent != "pop" {
+		t.Fatalf("expected TransitionPop item to pop one level, got %+v", res)
+	}
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || res.Effect() != TransitionCloseAll || res.Intent != "close" {
+		t.Fatalf("expected TransitionCloseAll item to close stack, got %+v", res)
+	}
+
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: tea.KeyEscape}, screen)
+	if res.Effect() != TransitionPop {
+		t.Fatalf("expected esc to pop one level, got %v", res.Effect())
+	}
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}, screen)
+	if res.Effect() != TransitionCloseAll {
+		t.Fatalf("expected ctrl+c to dismiss full stack, got %v", res.Effect())
+	}
+}
+
+func TestEditorPaletteStylingAndThemedFooter(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+	dark, light := ui.Dark(), ui.Light()
+
+	ed, _ := NewEditor(dark, "Comment", "save", "hello", func(v string) string { return v })
+	if ed.input.Styles().Cursor.Color != dark.Text {
+		t.Fatalf("cursor color = %v, want dark text %v", ed.input.Styles().Cursor.Color, dark.Text)
+	}
+	if ed.input.Styles().Focused.Text.GetForeground() != dark.Text {
+		t.Fatalf("focused text color = %v, want dark text %v", ed.input.Styles().Focused.Text.GetForeground(), dark.Text)
+	}
+	if ed.input.Styles().Focused.Placeholder.GetForeground() != dark.Muted {
+		t.Fatalf("placeholder color = %v, want dark muted %v", ed.input.Styles().Focused.Placeholder.GetForeground(), dark.Muted)
+	}
+	if ed.input.Styles().Focused.Prompt.GetForeground() != dark.Text {
+		t.Fatalf("prompt color = %v, want dark text %v", ed.input.Styles().Focused.Prompt.GetForeground(), dark.Text)
+	}
+
+	darkPanel := ed.Panel(screen).Content
+	if !strings.Contains(ansi.Strip(darkPanel), "save ctrl+s") || !strings.Contains(ansi.Strip(darkPanel), "cancel esc") {
+		t.Fatalf("expected editor footer labels and key hints:\n%s", ansi.Strip(darkPanel))
+	}
+
+	updated := ed.SetPalette(light).(Editor[string])
+	if updated.input.Styles().Cursor.Color != light.Text {
+		t.Fatalf("cursor color after SetPalette = %v, want light text %v", updated.input.Styles().Cursor.Color, light.Text)
+	}
+	if updated.input.Styles().Focused.Text.GetForeground() != light.Text {
+		t.Fatalf("focused text color after SetPalette = %v, want light text %v", updated.input.Styles().Focused.Text.GetForeground(), light.Text)
+	}
+	if updated.input.Styles().Focused.Placeholder.GetForeground() != light.Muted {
+		t.Fatalf("placeholder color after SetPalette = %v, want light muted %v", updated.input.Styles().Focused.Placeholder.GetForeground(), light.Muted)
+	}
+	lightPanel := updated.Panel(screen).Content
+	if darkPanel == lightPanel {
+		t.Fatal("expected editor rendering to change when switching from dark to light palette")
+	}
 }

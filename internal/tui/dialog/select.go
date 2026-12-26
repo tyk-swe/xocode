@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"cmp"
 	"image/color"
 	"slices"
 	"strings"
@@ -38,6 +39,7 @@ type Item[I any] struct {
 	SearchOnly  bool
 	BrowseOnly  bool
 	KeepOpen    bool
+	Transition  Transition
 	Intent      I
 }
 
@@ -60,6 +62,7 @@ type Select[I any] struct {
 	title           string
 	width           int
 	note            string
+	empty           string
 	base            []Item[I]
 	typed           func(query string) []Item[I]
 	items           []Item[I]
@@ -91,6 +94,7 @@ type SelectConfig[I any] struct {
 	Tabs    []Tab
 	Tab     string
 	Note    string
+	Empty   string
 	Query   func(string) []Item[I]
 	Actions []Action[I]
 }
@@ -115,6 +119,7 @@ func NewSelectWithConfig[I any](cfg SelectConfig[I]) (Select[I], tea.Cmd) {
 		base:    cfg.Items,
 		tabs:    cfg.Tabs,
 		note:    cfg.Note,
+		empty:   cfg.Empty,
 		typed:   cfg.Query,
 		actions: cfg.Actions,
 		input:   input,
@@ -136,6 +141,15 @@ func (s Select[I]) WithPalette(palette ui.Palette) Select[I] {
 
 func (s Select[I]) SetPalette(palette ui.Palette) Dialog[I] {
 	return s.WithPalette(palette)
+}
+
+func (s Select[I]) Title() string {
+	return s.title
+}
+
+func (s Select[I]) WithEmpty(message string) Select[I] {
+	s.empty = message
+	return s
 }
 
 func (s Select[I]) WithItems(items []Item[I]) Select[I] {
@@ -458,8 +472,10 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 		}
 		s.armed = confirmation{}
 		switch msg.String() {
-		case "esc", "ctrl+c":
-			return s, nil, Result[I]{Close: true}
+		case "esc":
+			return s, nil, Result[I]{Close: true, Transition: TransitionPop}
+		case "ctrl+c":
+			return s, nil, Result[I]{Close: true, Transition: TransitionCloseAll}
 		case "up", "ctrl+p":
 			return s.move(-1).scrolled(screen), nil, Result[I]{}
 		case "down", "ctrl+n":
@@ -486,8 +502,8 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 		return s, nil, Result[I]{}
 	case tea.MouseClickMsg:
 		area := s.Panel(screen).Area
-		if clickedOutsideOrClose(msg, area) {
-			return s, nil, Result[I]{Close: true}
+		if transition, ok := mouseDismiss(msg, area); ok {
+			return s, nil, Result[I]{Close: true, Transition: transition}
 		}
 		height := s.listHeight(screen)
 		tabLine := msg.Y - area.Min.Y - headerLines - len(s.noteLines(screen))
@@ -530,7 +546,11 @@ func (s Select[I]) choose(index int) Result[I] {
 		return Result[I]{}
 	}
 	item := s.items[s.rows[index].item]
-	return Result[I]{Close: !item.KeepOpen, Chosen: true, Intent: item.Intent}
+	transition := item.Transition
+	if transition == TransitionKeep && !item.KeepOpen {
+		transition = TransitionPop
+	}
+	return Result[I]{Close: transition != TransitionKeep, Transition: transition, Chosen: true, Intent: item.Intent}
 }
 
 func (s Select[I]) Panel(screen Size) Panel {
@@ -547,7 +567,11 @@ func (s Select[I]) Panel(screen Size) Panel {
 	}
 	lines = append(lines, strings.Repeat(" ", inset)+input.View(), "")
 	if len(s.rows) == 0 {
-		lines = append(lines, strings.Repeat(" ", inset)+ui.Fg(s.palette.Muted).Render("No results found"))
+		message := "No results found"
+		if s.Query() == "" {
+			message = cmp.Or(s.empty, "Nothing to show")
+		}
+		lines = append(lines, strings.Repeat(" ", inset)+ui.Fg(s.palette.Muted).Render(message))
 	}
 	from := s.visibleFrom(height)
 	for i := from; i < min(from+height, len(s.rows)); i++ {

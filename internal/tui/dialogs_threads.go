@@ -69,6 +69,7 @@ func (m Model) openSwitcher(preferredTab, query string) (Model, tea.Cmd) {
 		items:   Model.switcherItems,
 		typed:   Model.searchHits,
 		note:    Model.searchNotice,
+		empty:   "No threads or projects",
 		tabs:    tabs,
 		actions: Model.threadActions,
 	})
@@ -176,12 +177,12 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 				readTitle, readCmd = "Mark read", domain.CmdThreadReadMark
 			}
 			return []dialog.Item[intent]{
-				{Key: "rename", Title: "Rename thread", Description: "Edit the thread title", Intent: func(m Model) (Model, tea.Cmd) { return m.openRename(id) }},
+				{Key: "rename", Title: "Rename thread", Description: "Edit the thread title", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openRename(id) }},
 				{Key: "pin", Title: pinTitle, Description: "Keep this thread at the top", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagPinned, id) }},
 				{Key: "settle", Title: settleTitle, Description: "Move between active and settled", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagSettled, id) }},
 				{Key: "archive", Title: archiveTitle, Description: "Hide or restore from the main list", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagArchived, id) }},
 				{Key: "read", Title: readTitle, Description: "Update inbox unread indicator", Intent: func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, readCmd, "") }},
-				{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }},
+				{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }},
 			}
 		},
 	})
@@ -211,6 +212,9 @@ func (m Model) openDeleteThread(id domain.ThreadID) (Model, tea.Cmd) {
 	confirm := dialog.NewConfirm(m.palette, "Delete thread?", "Permanently delete \""+oneLine(title)+"\" and remove its saved checkpoints and worktree?", dialog.Medium, []dialog.ConfirmOption[intent]{
 		{Label: "Keep thread", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
 		{Label: "Delete permanently", Hint: "cannot undo", Destructive: true, Intent: func(m Model) (Model, tea.Cmd) {
+			if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
+				m = m.popDialog()
+			}
 			return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 				_, err := b.Dispatch(ctx, choices.DeleteThread(id))
 				return threadDeletedMsg{threadID: id, err: err}
@@ -231,6 +235,9 @@ func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
 		return func(m Model) (Model, tea.Cmd) {
 			if values[0] == "" {
 				return m, nil
+			}
+			if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
+				m = m.popDialog()
 			}
 			return m, m.renameThreadCmd(id, values[0])
 		}
@@ -507,6 +514,7 @@ func (m Model) projectItems() []dialog.Item[intent] {
 		Title:    "Add project directory…",
 		Keywords: "project add",
 		Hint:     "/project add",
+		KeepOpen: true,
 		Intent:   func(m Model) (Model, tea.Cmd) { return m.openAddProject() },
 	})
 	return items

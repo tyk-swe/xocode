@@ -69,6 +69,7 @@ func (m Model) editComment(index int, f feedback) (Model, tea.Cmd) {
 				items = append(items, updated)
 			} else {
 				items[index] = updated
+				m = m.closeDialogs()
 			}
 			return m.withFeedback(items).withDiffView(m.diff.view.ClearSelection()), nil
 		}
@@ -79,11 +80,13 @@ func (m Model) editFeedback() (Model, tea.Cmd) {
 	var items []dialog.Item[intent]
 	for i, f := range m.feedback() {
 		item := option(f.selection.Label(), func(m Model) (Model, tea.Cmd) {
+			remove := option("Remove", func(m Model) (Model, tea.Cmd) {
+				return m.withFeedback(slices.Delete(slices.Clone(m.feedback()), i, i+1)), nil
+			})
+			remove.Transition = dialog.TransitionCloseAll
 			return m.menu(f.selection.Label(), f.text, []dialog.Item[intent]{
 				option("Edit", func(m Model) (Model, tea.Cmd) { return m.editComment(i, f) }),
-				option("Remove", func(m Model) (Model, tea.Cmd) {
-					return m.withFeedback(slices.Delete(slices.Clone(m.feedback()), i, i+1)), nil
-				}),
+				remove,
 				option("View captured code", func(m Model) (Model, tea.Cmd) {
 					return m.details(f.source, f.selection.Feedback(f.source, f.text)), nil
 				}),
@@ -93,7 +96,7 @@ func (m Model) editFeedback() (Model, tea.Cmd) {
 		item.Description = oneLine(f.text)
 		items = append(items, item)
 	}
-	return m.menu("Pending feedback", "", items)
+	return m.menuWithEmpty("Pending feedback", "", "No pending feedback", items)
 }
 
 func (m Model) finishFeedback() Model {
