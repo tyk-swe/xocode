@@ -93,95 +93,97 @@ type fakeBackend struct {
 	mcpOAuthLogouts     []domain.MCPOAuthLogoutInput
 	toolApprovals       []domain.ProjectToolApproval
 
-	sentMessages          []SendMessageInput
-	interruptedRuns       []domain.RunID
-	forceStoppedRuns      []domain.RunID
-	stoppedThreads        []domain.ThreadID
-	retriedThreads        []domain.ThreadID
-	runtimeModeSets       []domain.RuntimeMode
-	interactionSets       []domain.InteractionMode
-	modelSelections       []domain.ModelSelection
-	providerSwitches      []domain.ModelSelection
-	providerSwitchCmds    []domain.ProviderSwitchCommand
-	favorites             []domain.ModelRef
-	permissionRules       []domain.ResolvedPermissionRule
-	favoriteChanges       []favoriteChange
-	defaultTheme          string
-	tuiConfig             config.TUIConfig
-	managedPolicy         config.ManagedPolicyState
-	savedThemes           []string
-	failSaveTheme         error
-	forkInputs            []ForkThreadInput
-	createdInputs         []CreateThreadInput
-	requestResponses      []domain.RuntimeRequestRespondCommand
-	requestResponseInputs []RespondRuntimeRequestInput
-	dismissedRequests     []domain.RuntimeRequestID
-	rollbackInputs        []RollbackCheckpointInput
-	answeredAsks          []AnswerWorkflowAskInput
-	resumedWorkflows      []domain.WorkflowRunID
-	startedWorkflows      []string
-	cancelledWorkflows    []domain.WorkflowRunID
-	addedProjects         []string
-	listWorkflowsCalls    int
-	archivedThreads       []domain.ThreadID
-	deletedThreads        []domain.ThreadID
-	deleteCommands        []domain.ThreadDeleteCommand
-	renamedThreads        map[domain.ThreadID]string
-	retitledThreads       []domain.ThreadID
-	pinnedCalls           []domain.ThreadID
-	settledCalls          []domain.ThreadID
-	readThreads           []domain.ThreadID
-	cancelledQueuedRuns   []domain.RunID
-	editedQueuedRuns      []EditQueuedRunInput
-	promotedQueuedRuns    []domain.RunID
-	queueActions          []string
-	tempSecrets           map[string]string
-	deletedTempSecrets    []string
-	failWriteTempSecret   error
-	diffCheckpointHits    []domain.CheckpointID
-	diffCheckpointWS      []bool
-	diffThreadHits        []domain.ThreadID
-	diffThreadWS          []bool
-	uncommittedDiffHits   int
-	uncommittedDiffWS     []bool
-	branchDiffHits        int
-	branchDiffWS          []bool
-	recentCommitsHits     int
-	commitDiffHits        []string
-	commitDiffWS          []bool
-	gitStatusHits         int
-	enforceSwitchMode     bool
-	failInteractionMode   error
-	failSend              error
-	failCreate            error
-	failEditQueued        error
-	failSwitch            error
-	failSubscribe         error
-	failGetThread         error
-	failDiffCheckpoint    error
-	failDiffThread        error
-	subscribeCalls        int
-	getThreadCalls        int
-	doctorReport          DoctorReport
-	doctorErr             error
-	doctorCalls           []bool
-	signalProcessFn       func(in service.SignalProcessInput) (service.SignalProcessResult, error)
-	signalProcessCalls    []service.SignalProcessInput
-	triageBundle          TriageBundle
-	triageErr             error
-	triageCalls           int
-	registryAgents        []ACPRegistryAgent
-	registryErr           error
-	listRegistryCalls     int
-	installAgentFn        func(agentID string) (provider.ProbeResult, error)
-	installedAgents       []string
-	prepareLoginFn        func(instanceID domain.ProviderInstanceID) (provider.LoginPlan, error)
-	authenticateFn        func(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
-	logoutFn              func(instanceID domain.ProviderInstanceID) (provider.ProbeResult, error)
-	listProvidersCalls    int
-	discoverModelCalls    int
-	mutationOrder         []string
-	afterSnapshot         func()
+	sentMessages               []SendMessageInput
+	interruptedRuns            []domain.RunID
+	forceStoppedRuns           []domain.RunID
+	stoppedThreads             []domain.ThreadID
+	retriedThreads             []domain.ThreadID
+	runtimeModeSets            []domain.RuntimeMode
+	interactionSets            []domain.InteractionMode
+	modelSelections            []domain.ModelSelection
+	providerSwitches           []domain.ModelSelection
+	providerSwitchCmds         []domain.ProviderSwitchCommand
+	favorites                  []domain.ModelRef
+	permissionRules            []domain.ResolvedPermissionRule
+	favoriteChanges            []favoriteChange
+	defaultTheme               string
+	tuiConfig                  config.TUIConfig
+	managedPolicy              config.ManagedPolicyState
+	savedThemes                []string
+	failSaveTheme              error
+	savedToolCallVisibilities  []string
+	failSaveToolCallVisibility error
+	forkInputs                 []ForkThreadInput
+	createdInputs              []CreateThreadInput
+	requestResponses           []domain.RuntimeRequestRespondCommand
+	requestResponseInputs      []RespondRuntimeRequestInput
+	dismissedRequests          []domain.RuntimeRequestID
+	rollbackInputs             []RollbackCheckpointInput
+	answeredAsks               []AnswerWorkflowAskInput
+	resumedWorkflows           []domain.WorkflowRunID
+	startedWorkflows           []string
+	cancelledWorkflows         []domain.WorkflowRunID
+	addedProjects              []string
+	listWorkflowsCalls         int
+	archivedThreads            []domain.ThreadID
+	deletedThreads             []domain.ThreadID
+	deleteCommands             []domain.ThreadDeleteCommand
+	renamedThreads             map[domain.ThreadID]string
+	retitledThreads            []domain.ThreadID
+	pinnedCalls                []domain.ThreadID
+	settledCalls               []domain.ThreadID
+	readThreads                []domain.ThreadID
+	cancelledQueuedRuns        []domain.RunID
+	editedQueuedRuns           []EditQueuedRunInput
+	promotedQueuedRuns         []domain.RunID
+	queueActions               []string
+	tempSecrets                map[string]string
+	deletedTempSecrets         []string
+	failWriteTempSecret        error
+	diffCheckpointHits         []domain.CheckpointID
+	diffCheckpointWS           []bool
+	diffThreadHits             []domain.ThreadID
+	diffThreadWS               []bool
+	uncommittedDiffHits        int
+	uncommittedDiffWS          []bool
+	branchDiffHits             int
+	branchDiffWS               []bool
+	recentCommitsHits          int
+	commitDiffHits             []string
+	commitDiffWS               []bool
+	gitStatusHits              int
+	enforceSwitchMode          bool
+	failInteractionMode        error
+	failSend                   error
+	failCreate                 error
+	failEditQueued             error
+	failSwitch                 error
+	failSubscribe              error
+	failGetThread              error
+	failDiffCheckpoint         error
+	failDiffThread             error
+	subscribeCalls             int
+	getThreadCalls             int
+	doctorReport               DoctorReport
+	doctorErr                  error
+	doctorCalls                []bool
+	signalProcessFn            func(in service.SignalProcessInput) (service.SignalProcessResult, error)
+	signalProcessCalls         []service.SignalProcessInput
+	triageBundle               TriageBundle
+	triageErr                  error
+	triageCalls                int
+	registryAgents             []ACPRegistryAgent
+	registryErr                error
+	listRegistryCalls          int
+	installAgentFn             func(agentID string) (provider.ProbeResult, error)
+	installedAgents            []string
+	prepareLoginFn             func(instanceID domain.ProviderInstanceID) (provider.LoginPlan, error)
+	authenticateFn             func(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
+	logoutFn                   func(instanceID domain.ProviderInstanceID) (provider.ProbeResult, error)
+	listProvidersCalls         int
+	discoverModelCalls         int
+	mutationOrder              []string
+	afterSnapshot              func()
 
 	subs []chan Event
 }
@@ -1459,6 +1461,17 @@ func (f *fakeBackend) SetTheme(_ context.Context, theme string) error {
 	}
 	f.savedThemes = append(f.savedThemes, theme)
 	f.defaultTheme = theme
+	return nil
+}
+
+func (f *fakeBackend) SetToolCallVisibility(_ context.Context, visibility string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failSaveToolCallVisibility != nil {
+		return f.failSaveToolCallVisibility
+	}
+	f.savedToolCallVisibilities = append(f.savedToolCallVisibilities, visibility)
+	f.tuiConfig.ToolCallVisibility = visibility
 	return nil
 }
 
@@ -7538,6 +7551,121 @@ func TestThemeSlashCommandAndPickerDialog(t *testing.T) {
 	}
 	if !reflect.DeepEqual(m.palette, ui.Dark()) {
 		t.Fatal("expected ui.Dark() palette after selecting dark")
+	}
+}
+
+func TestToolCallVisibilityCycleSlashAndPersistence(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	runID := domain.RunID("run_vis")
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:        "thr_vis",
+			ProjectID: "proj_1",
+			Title:     "Visibility check",
+		},
+		Runs: []domain.Run{{ID: runID, Ordinal: 1, Status: domain.RunStatusCompleted}},
+		TurnItems: []domain.TurnItem{
+			{ID: "u1", Type: domain.TurnItemUserMessage, RunID: &runID, Text: "Inspect repo", Status: domain.TurnItemStatusCompleted},
+			{ID: "th1", Type: domain.TurnItemReasoning, RunID: &runID, Text: "Checking files", Status: domain.TurnItemStatusCompleted},
+			{ID: "c_done", Type: domain.TurnItemCommandExecution, RunID: &runID, Command: "go vet ./...", Status: domain.TurnItemStatusCompleted},
+			{ID: "c_fail", Type: domain.TurnItemCommandExecution, RunID: &runID, Command: "go test ./...", Status: domain.TurnItemStatusFailed},
+			{ID: "a1", Type: domain.TurnItemAssistantMessage, RunID: &runID, Text: "Summary ready.", Status: domain.TurnItemStatusCompleted},
+		},
+	}
+	fb.threads[proj.Thread.ID] = &proj
+
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread(proj.Thread.ID))
+	defer m.Close()
+
+	view := screen(m)
+	for _, want := range []string{"Inspect repo", "Checking files", "$ go vet ./...", "$ go test ./...", "Summary ready."} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in default show_all view:\n%s", want, view)
+		}
+	}
+
+	cycle := func() {
+		t.Helper()
+		m = sendKey(t, m, press('x', tea.ModCtrl))
+		m = sendKey(t, m, press('z'))
+	}
+	runSlash := func(cmd string) {
+		t.Helper()
+		m = typeText(t, m, cmd)
+		m = sendKey(t, m, press(tea.KeyEnter))
+	}
+
+	cycle()
+	if m.toolCallVisibility != config.ToolCallVisibilityHideSuccessful {
+		t.Fatalf("after 1st cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideSuccessful)
+	}
+	view = screen(m)
+	if strings.Contains(view, "$ go vet ./...") || !strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Checking files") {
+		t.Fatalf("unexpected hide_successful view:\n%s", view)
+	}
+
+	cycle()
+	if m.toolCallVisibility != config.ToolCallVisibilityHideAll {
+		t.Fatalf("after 2nd cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideAll)
+	}
+	view = screen(m)
+	if strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Checking files") {
+		t.Fatalf("unexpected hide_all view:\n%s", view)
+	}
+
+	cycle()
+	if m.toolCallVisibility != config.ToolCallVisibilityZen {
+		t.Fatalf("after 3rd cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityZen)
+	}
+	view = screen(m)
+	if strings.Contains(view, "Checking files") || strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Summary ready.") {
+		t.Fatalf("unexpected zen view:\n%s", view)
+	}
+
+	cycle()
+	if m.toolCallVisibility != config.ToolCallVisibilityShowAll {
+		t.Fatalf("after 4th cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityShowAll)
+	}
+
+	runSlash("/zen")
+	if m.toolCallVisibility != config.ToolCallVisibilityZen {
+		t.Fatalf("after /zen: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityZen)
+	}
+	runSlash("/zen")
+	if m.toolCallVisibility != config.ToolCallVisibilityShowAll {
+		t.Fatalf("after 2nd /zen: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityShowAll)
+	}
+
+	runSlash("/visibility hide_all")
+	if m.toolCallVisibility != config.ToolCallVisibilityHideAll {
+		t.Fatalf("after /visibility hide_all: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideAll)
+	}
+
+	runSlash("/visibility invalid")
+	if m.toolCallVisibility != config.ToolCallVisibilityHideAll || m.toastLevel != toastError {
+		t.Fatalf("expected error toast for invalid visibility, got mode=%q toast=%q level=%v", m.toolCallVisibility, m.toastText, m.toastLevel)
+	}
+
+	wantSaved := []string{
+		config.ToolCallVisibilityHideSuccessful,
+		config.ToolCallVisibilityHideAll,
+		config.ToolCallVisibilityZen,
+		config.ToolCallVisibilityShowAll,
+		config.ToolCallVisibilityZen,
+		config.ToolCallVisibilityShowAll,
+		config.ToolCallVisibilityHideAll,
+	}
+	if !slices.Equal(fb.savedToolCallVisibilities, wantSaved) {
+		t.Fatalf("saved visibilities = %v, want %v", fb.savedToolCallVisibilities, wantSaved)
+	}
+
+	fbZen := newFakeBackend()
+	fbZen.tuiConfig.ToolCallVisibility = config.ToolCallVisibilityZen
+	mZen := bootModel(t, fbZen, 120, 36)
+	defer mZen.Close()
+	if mZen.toolCallVisibility != config.ToolCallVisibilityZen {
+		t.Fatalf("initial visibility from config = %q, want %q", mZen.toolCallVisibility, config.ToolCallVisibilityZen)
 	}
 }
 

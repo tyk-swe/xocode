@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -14,11 +15,19 @@ import (
 const awaited = "…"
 
 type Source struct {
-	Projection   domain.ThreadProjection
-	Root         string
-	ProviderName func(domain.ProviderInstanceID) string
-	ModelName    func(domain.ProviderInstanceID, string) string
-	Hint         SyncHint
+	Projection         domain.ThreadProjection
+	Root               string
+	ProviderName       func(domain.ProviderInstanceID) string
+	ModelName          func(domain.ProviderInstanceID, string) string
+	Hint               SyncHint
+	ToolCallVisibility string
+}
+
+func effectiveVisibility(raw string) string {
+	if vis := strings.ToLower(strings.TrimSpace(raw)); config.ValidToolCallVisibility(vis) {
+		return vis
+	}
+	return config.ToolCallVisibilityShowAll
 }
 
 func Items(p domain.ThreadProjection) []*domain.TurnItem {
@@ -107,7 +116,9 @@ func buildEntries(source Source) ([]Entry, bool) {
 		}
 		switch first := items[start]; {
 		case end-start > 1:
-			entries = append(entries, b.explored(items[start:end]))
+			if entry, ok := b.explored(items[start:end]); ok {
+				entries = append(entries, entry)
+			}
 		case first.Type == domain.TurnItemTodoList && start != lastTodos:
 		default:
 			if block, ok := b.block(first); ok {
@@ -235,12 +246,39 @@ func sameRun(a, b *domain.TurnItem) bool {
 	return a.RunID == b.RunID || a.RunID != nil && b.RunID != nil && *a.RunID == *b.RunID
 }
 
-func (b builder) explored(items []*domain.TurnItem) Entry {
-	calls := make([]Call, len(items))
-	for i, item := range items {
-		calls[i] = b.call(item)
+func (b builder) visibility() string {
+	return effectiveVisibility(b.source.ToolCallVisibility)
+}
+
+func (b builder) hideSuccessfulTools() bool {
+	return b.visibility() == config.ToolCallVisibilityHideSuccessful
+}
+
+func (b builder) hideAllTools() bool {
+	vis := b.visibility()
+	return vis == config.ToolCallVisibilityHideAll || vis == config.ToolCallVisibilityZen
+}
+
+func (b builder) hideThoughts() bool {
+	return b.visibility() == config.ToolCallVisibilityZen
+}
+
+func (b builder) explored(items []*domain.TurnItem) (Entry, bool) {
+	if b.hideAllTools() {
+		return Entry{}, false
 	}
-	return Entry{Key: "explored-" + string(items[0].ID), Block: Explored{Calls: calls}}
+	calls := make([]Call, 0, len(items))
+	for _, item := range items {
+		call := b.call(item)
+		if b.hideSuccessfulTools() && call.State == Done {
+			continue
+		}
+		calls = append(calls, call)
+	}
+	if len(calls) == 0 {
+		return Entry{}, false
+	}
+	return Entry{Key: "explored-" + string(items[0].ID), Block: Explored{Calls: calls}}, true
 }
 
 func (b builder) path(p string) string { return ui.RelativePath(b.source.Root, p) }
@@ -312,6 +350,9 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		text := ui.SanitizeText(item.Text)
 		return Reply{Text: text}, strings.TrimSpace(text) != ""
 	case domain.TurnItemReasoning:
+		if b.hideThoughts() {
+			return nil, false
+		}
 		text := strings.TrimSpace(ui.SanitizeText(item.Text))
 		first, _, _ := strings.Cut(text, "\n")
 		thought := Thought{
@@ -322,8 +363,18 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		}
 		return thought, text != "" || thought.State == Pending
 	case domain.TurnItemFileRead, domain.TurnItemFileSearch, domain.TurnItemWebSearch, domain.TurnItemDynamicTool:
-		return Tool{Call: b.call(item)}, true
+		if b.hideAllTools() {
+			return nil, false
+		}
+		call := b.call(item)
+		if b.hideSuccessfulTools() && call.State == Done {
+			return nil, false
+		}
+		return Tool{Call: call}, true
 	case domain.TurnItemCommandExecution:
+		if b.hideAllTools() {
+			return nil, false
+		}
 		shell := Shell{
 			Command: ui.SanitizeText(cmp.Or(item.Command, item.Title, awaited)),
 			Output:  strings.TrimRight(item.Output, "\n"),
@@ -332,9 +383,19 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		if item.ExitCode != nil && *item.ExitCode != 0 {
 			shell.ExitCode, shell.State = *item.ExitCode, Failed
 		}
+		if b.hideSuccessfulTools() && shell.State == Done {
+			return nil, false
+		}
 		return shell, true
 	case domain.TurnItemFileChange:
-		return b.edit(item), true
+		if b.hideAllTools() {
+			return nil, false
+		}
+		edit := b.edit(item)
+		if b.hideSuccessfulTools() && edit.State == Done {
+			return nil, false
+		}
+		return edit, true
 	case domain.TurnItemSubagent:
 		return makeSubagent(cmp.Or(item.Title, "Subagent"), cmp.Or(item.Progress, string(item.Status)), item.Prompt, item.Result, b.state(item)), true
 	case domain.TurnItemProposedPlan:

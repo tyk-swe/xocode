@@ -958,10 +958,14 @@ func TestTUIConfigParsingValidationAndRoundTrip(t *testing.T) {
 	if cfg.TUI.EffectiveSendShortcut() != SendShortcutEnter {
 		t.Fatalf("default send shortcut = %q, want %q", cfg.TUI.EffectiveSendShortcut(), SendShortcutEnter)
 	}
+	if cfg.TUI.EffectiveToolCallVisibility() != ToolCallVisibilityShowAll {
+		t.Fatalf("default tool_call_visibility = %q, want %q", cfg.TUI.EffectiveToolCallVisibility(), ToolCallVisibilityShowAll)
+	}
 
 	raw := `[tui]
 leader_key = "Ctrl+A"
 send_shortcut = "Ctrl+Enter"
+tool_call_visibility = "Hide_Successful"
 
 [[tui.keybindings]]
 key = "ctrl+k"
@@ -986,6 +990,9 @@ when = "!diffOpen && composerEmpty"
 	if loaded.TUI.EffectiveSendShortcut() != SendShortcutCtrlEnter {
 		t.Fatalf("send_shortcut = %q, want %q", loaded.TUI.EffectiveSendShortcut(), SendShortcutCtrlEnter)
 	}
+	if loaded.TUI.EffectiveToolCallVisibility() != ToolCallVisibilityHideSuccessful {
+		t.Fatalf("tool_call_visibility = %q, want %q", loaded.TUI.EffectiveToolCallVisibility(), ToolCallVisibilityHideSuccessful)
+	}
 	if len(loaded.TUI.Keybindings) != 3 {
 		t.Fatalf("len(Keybindings) = %d, want 3", len(loaded.TUI.Keybindings))
 	}
@@ -1002,7 +1009,7 @@ when = "!diffOpen && composerEmpty"
 	check.NoError(t, Save(loaded), "Save tui")
 	reloaded, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir round-trip")
-	if reloaded.TUI.LeaderKey != "ctrl+a" || reloaded.TUI.SendShortcut != SendShortcutCtrlEnter || len(reloaded.TUI.Keybindings) != 3 {
+	if reloaded.TUI.LeaderKey != "ctrl+a" || reloaded.TUI.SendShortcut != SendShortcutCtrlEnter || reloaded.TUI.ToolCallVisibility != ToolCallVisibilityHideSuccessful || len(reloaded.TUI.Keybindings) != 3 {
 		t.Fatalf("round-trip mismatch: %+v", reloaded.TUI)
 	}
 
@@ -1032,6 +1039,17 @@ when = "!diffOpen && composerEmpty"
 	invalidCfg.TUI.SendShortcut = "shift+enter"
 	if err := Validate(invalidCfg); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
 		t.Fatalf("expected Validate error for invalid send_shortcut, got %v", err)
+	}
+
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\ntool_call_visibility = \"quiet\"\n"), 0o600))
+	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.tool_call_visibility") {
+		t.Fatalf("expected tui.tool_call_visibility error, got %v", err)
+	}
+
+	invalidVisCfg := DefaultConfig(dir)
+	invalidVisCfg.TUI.ToolCallVisibility = "quiet"
+	if err := Validate(invalidVisCfg); err == nil || !strings.Contains(err.Error(), "tui.tool_call_visibility") {
+		t.Fatalf("expected Validate error for invalid tool_call_visibility, got %v", err)
 	}
 }
 

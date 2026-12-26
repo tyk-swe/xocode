@@ -509,6 +509,46 @@ func (u *UI) SetTheme(ctx context.Context, theme string) error {
 	return config.ErrConfigConflict
 }
 
+func (u *UI) SetToolCallVisibility(ctx context.Context, visibility string) error {
+	normalized := strings.ToLower(strings.TrimSpace(visibility))
+	if !config.ValidToolCallVisibility(normalized) {
+		return fmt.Errorf("invalid tui.tool_call_visibility %q (expected show_all, hide_successful, hide_all, or zen)", visibility)
+	}
+	for range 16 {
+		snap, err := rpc.ConfigForEdit.Invoke(ctx, u.Client, rpc.Empty{})
+		if err != nil {
+			return err
+		}
+		var cfg config.Config
+		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
+			return err
+		}
+		if cfg.Providers == nil {
+			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+		}
+		cfg.TUI.ToolCallVisibility = normalized
+		var data strings.Builder
+		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+			return err
+		}
+		_, err = rpc.SaveConfig.Invoke(ctx, u.Client, rpc.SaveConfigInput{
+			Data:         data.String(),
+			ExpectedHash: snap.Hash,
+		})
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		u.cfgMu.Lock()
+		u.cfg.TUI.ToolCallVisibility = normalized
+		u.cfgMu.Unlock()
+		return nil
+	}
+	return config.ErrConfigConflict
+}
+
 func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error) {
 	return c.SubscribeSince(ctx, 0)
 }

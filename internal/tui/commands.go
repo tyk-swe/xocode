@@ -662,6 +662,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.TranscriptExpand:
 		m.timeline = m.timeline.ToggleAll()
 		return m, nil
+	case keymap.TranscriptVisibility:
+		return m.setToolCallVisibility(sc)
 	case keymap.TranscriptToggleBlock:
 		m.timeline = m.timeline.ToggleFocused()
 		return m, nil
@@ -1193,4 +1195,51 @@ func (m Model) themeItems() []dialog.Item[intent] {
 		}
 	}
 	return items
+}
+
+var toolCallVisibilityOrder = []string{
+	config.ToolCallVisibilityShowAll,
+	config.ToolCallVisibilityHideSuccessful,
+	config.ToolCallVisibilityHideAll,
+	config.ToolCallVisibilityZen,
+}
+
+func nextToolCallVisibility(current string) string {
+	for i, mode := range toolCallVisibilityOrder {
+		if mode == current {
+			return toolCallVisibilityOrder[(i+1)%len(toolCallVisibilityOrder)]
+		}
+	}
+	return config.ToolCallVisibilityHideSuccessful
+}
+
+func (m Model) setToolCallVisibility(sc SlashCommand) (Model, tea.Cmd) {
+	if len(sc.Args) > 1 {
+		return m, m.setToast(toastError, "Usage: /visibility [show_all|hide_successful|hide_all|zen]")
+	}
+	if len(sc.Args) == 1 {
+		mode := strings.ToLower(strings.TrimSpace(sc.Args[0]))
+		if !config.ValidToolCallVisibility(mode) {
+			return m, m.setToast(toastError, fmt.Sprintf("Unknown visibility %q (use show_all, hide_successful, hide_all, or zen)", sc.Args[0]))
+		}
+		return m.applyToolCallVisibility(mode)
+	}
+	if sc.Name == "zen" {
+		if m.toolCallVisibility == config.ToolCallVisibilityZen {
+			return m.applyToolCallVisibility(config.ToolCallVisibilityShowAll)
+		}
+		return m.applyToolCallVisibility(config.ToolCallVisibilityZen)
+	}
+	return m.applyToolCallVisibility(nextToolCallVisibility(m.toolCallVisibility))
+}
+
+func (m Model) applyToolCallVisibility(mode string) (Model, tea.Cmd) {
+	m.toolCallVisibility = mode
+	m.defaultConfig.TUI.ToolCallVisibility = mode
+	m = m.syncTranscript()
+	cmds := []tea.Cmd{m.setToast(toastSuccess, "Tool visibility: "+mode)}
+	if m.backend != nil {
+		cmds = append(cmds, m.saveToolCallVisibilityCmd(mode))
+	}
+	return m, tea.Batch(cmds...)
 }

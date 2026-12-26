@@ -63,33 +63,34 @@ func (s *subState) channel() <-chan Event {
 }
 
 type Model struct {
-	suggestCancel   context.CancelFunc
-	workflowLabels  workflow.Labels
-	askKind         string
-	privateFeedback []feedback
-	reviews         map[reviewKey][]feedback
-	suggest         prompt.Suggestions
-	suggestRev      uint64
-	search          searchState
-	searchProject   bool
-	jump            domain.MessageID
-	backend         Backend
-	workspaceGit    WorkspaceGit
-	clipboardWriter func(context.Context, string) error
-	browserOpener   func(string) error
-	ctx             context.Context
-	palette         ui.Palette
-	themeMode       string
-	terminalDark    *bool
-	sub             *subState
-	clipboard       *clipboardStore
-	revisions       *atomic.Uint64
-	canvas          *lipgloss.Canvas
-	defaultConfig   config.Config
-	initialProject  domain.ProjectID
-	focused         bool
-	getenv          func(string) string
-	notifications   notificationState
+	suggestCancel      context.CancelFunc
+	workflowLabels     workflow.Labels
+	askKind            string
+	privateFeedback    []feedback
+	reviews            map[reviewKey][]feedback
+	suggest            prompt.Suggestions
+	suggestRev         uint64
+	search             searchState
+	searchProject      bool
+	jump               domain.MessageID
+	backend            Backend
+	workspaceGit       WorkspaceGit
+	clipboardWriter    func(context.Context, string) error
+	browserOpener      func(string) error
+	ctx                context.Context
+	palette            ui.Palette
+	themeMode          string
+	toolCallVisibility string
+	terminalDark       *bool
+	sub                *subState
+	clipboard          *clipboardStore
+	revisions          *atomic.Uint64
+	canvas             *lipgloss.Canvas
+	defaultConfig      config.Config
+	initialProject     domain.ProjectID
+	focused            bool
+	getenv             func(string) string
+	notifications      notificationState
 
 	width             int
 	height            int
@@ -208,6 +209,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		defCfg = backend.DefaultConfig()
 	}
 	themeMode := defCfg.Defaults.EffectiveTheme()
+	toolCallVisibility := defCfg.TUI.EffectiveToolCallVisibility()
 	palette := paletteForTheme(themeMode, nil)
 	homeDir, _ := os.UserHomeDir()
 	historyPath := cfg.historyPath
@@ -216,38 +218,39 @@ func NewModel(backend Backend, opts ...Option) Model {
 	}
 	reg, keyWarnings := keymap.NewRegistry(keymapOptionsFromConfig(defCfg.TUI))
 	m := Model{
-		version:           cfg.version,
-		homeDir:           homeDir,
-		backend:           backend,
-		workspaceGit:      cfg.workspaceGit,
-		clipboardWriter:   cfg.clipboardWriter,
-		browserOpener:     cfg.browserOpener,
-		ctx:               cfg.ctx,
-		palette:           palette,
-		themeMode:         themeMode,
-		sub:               &subState{},
-		clipboard:         newClipboardStore(cfg.clipboardReader),
-		revisions:         new(atomic.Uint64),
-		canvas:            lipgloss.NewCanvas(120, 36),
-		defaultConfig:     defCfg,
-		initialProject:    cfg.initialProject,
-		focused:           true,
-		getenv:            cfg.getenv,
-		activeThreadID:    cfg.initialThread,
-		openThreadPicker:  cfg.openThreadPicker,
-		threadLoading:     cfg.initialThread != "",
-		connState:         ConnectionConnected,
-		width:             120,
-		height:            36,
-		discoveringModels: backend != nil,
-		timeline:          transcript.New(palette),
-		composer:          composer.New(palette),
-		historyStore:      newHistoryStore(historyPath, promptHistoryLimit),
-		keys:              reg,
-		after:             afterDelay,
-		history:           newThreadHistory(),
-		now:               time.Now,
-		execProcess:       tea.ExecProcess,
+		version:            cfg.version,
+		homeDir:            homeDir,
+		backend:            backend,
+		workspaceGit:       cfg.workspaceGit,
+		clipboardWriter:    cfg.clipboardWriter,
+		browserOpener:      cfg.browserOpener,
+		ctx:                cfg.ctx,
+		palette:            palette,
+		themeMode:          themeMode,
+		toolCallVisibility: toolCallVisibility,
+		sub:                &subState{},
+		clipboard:          newClipboardStore(cfg.clipboardReader),
+		revisions:          new(atomic.Uint64),
+		canvas:             lipgloss.NewCanvas(120, 36),
+		defaultConfig:      defCfg,
+		initialProject:     cfg.initialProject,
+		focused:            true,
+		getenv:             cfg.getenv,
+		activeThreadID:     cfg.initialThread,
+		openThreadPicker:   cfg.openThreadPicker,
+		threadLoading:      cfg.initialThread != "",
+		connState:          ConnectionConnected,
+		width:              120,
+		height:             36,
+		discoveringModels:  backend != nil,
+		timeline:           transcript.New(palette),
+		composer:           composer.New(palette),
+		historyStore:       newHistoryStore(historyPath, promptHistoryLimit),
+		keys:               reg,
+		after:              afterDelay,
+		history:            newThreadHistory(),
+		now:                time.Now,
+		execProcess:        tea.ExecProcess,
 	}
 	if len(keyWarnings) > 0 {
 		m.toastLevel = toastWarn
@@ -495,6 +498,11 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case themeSavedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatErrorWithContext("Failed to save theme", msg.err))
+		}
+		return m, nil
+	case toolCallVisibilitySavedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to save tool visibility", msg.err))
 		}
 		return m, nil
 	case toastDismissMsg:

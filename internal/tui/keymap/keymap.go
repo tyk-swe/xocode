@@ -81,6 +81,7 @@ const (
 	CheckpointsOpen        ID = "checkpoints.open"
 	Rollback               ID = "rollback.open"
 	TranscriptExpand       ID = "transcript.expand"
+	TranscriptVisibility   ID = "transcript.visibility"
 	TranscriptToggleBlock  ID = "transcript.toggle_block"
 	TranscriptInspectBlock ID = "transcript.inspect_block"
 	TranscriptPrevBlock    ID = "transcript.prev_block"
@@ -260,6 +261,7 @@ var commands = []Command{
 	{ID: DiffOpen, Category: CategoryView, Title: "View diff", Leader: "d", Hint: "diff", Slash: "diff", Args: "[checkpoint]"},
 	{ID: CheckpointsOpen, Category: CategoryView, Title: "Show checkpoints", Slash: "checkpoints", Aliases: []string{"checkpoint", "timeline"}},
 	{ID: TranscriptExpand, Category: CategoryView, Title: "Expand or collapse tool output", Leader: "e", Hint: "details"},
+	{ID: TranscriptVisibility, Category: CategoryView, Title: "Cycle tool-call visibility", Leader: "z", Hint: "visibility", Slash: "visibility", Aliases: []string{"zen"}, Args: "[show_all|hide_successful|hide_all|zen]"},
 	{ID: TranscriptToggleBlock, Category: CategoryView, Title: "Toggle focused transcript block", Leader: "o", Hint: "block", Keys: []string{"alt+o"}},
 	{ID: TranscriptInspectBlock, Category: CategoryView, Title: "Inspect focused transcript block", Keys: []string{"alt+i"}},
 	{ID: TranscriptPrevBlock, Category: CategoryView, Title: "Target previous transcript block", Keys: []string{"alt+["}, Hidden: true},

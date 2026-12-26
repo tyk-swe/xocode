@@ -189,6 +189,26 @@ func (b *TUIBackend) SetTheme(_ context.Context, theme string) error {
 	return config.ErrConfigConflict
 }
 
+func (b *TUIBackend) SetToolCallVisibility(_ context.Context, visibility string) error {
+	normalized := strings.ToLower(strings.TrimSpace(visibility))
+	if !config.ValidToolCallVisibility(normalized) {
+		return fmt.Errorf("invalid tui.tool_call_visibility %q (expected show_all, hide_successful, hide_all, or zen)", visibility)
+	}
+	for range 16 {
+		cfg, hash, err := b.app.StoredConfigForEdit()
+		if err != nil {
+			return err
+		}
+		cfg.TUI.ToolCallVisibility = normalized
+		_, _, err = b.app.SaveConfigChecked(cfg, hash, false)
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		return err
+	}
+	return config.ErrConfigConflict
+}
+
 func (b *TUIBackend) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
 	return b.app.ListFavoriteModels(ctx)
 }
