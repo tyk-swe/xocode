@@ -13,7 +13,9 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/prompt"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/secrets"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 type workspace struct {
@@ -54,6 +56,123 @@ func (a *App) workspace(ctx context.Context, target domain.WorkspaceTarget) (wor
 func (a *App) skills(w workspace) []prompt.Skill {
 	home, _ := os.UserHomeDir()
 	return prompt.Skills(w.dir, home, secrets.DisabledSkills(a.Config(), &w.project, w.thread.ToolOverrides))
+}
+
+func (a *App) SlashCommands(ctx context.Context, target domain.WorkspaceTarget) (prompt.SlashCommandCatalog, error) {
+	var dir string
+	if target != (domain.WorkspaceTarget{}) {
+		w, err := a.workspace(ctx, target)
+		if err != nil {
+			return prompt.SlashCommandCatalog{}, err
+		}
+		dir = w.dir
+	}
+	home, _ := os.UserHomeDir()
+	return prompt.DiscoverSlashCommands(dir, home, keymap.IsBuiltinSlash), nil
+}
+
+type resolvedSlashCommand struct {
+	matched          bool
+	text             string
+	modelSelection   *domain.ModelSelection
+	runtimeMode      *domain.RuntimeMode
+	interactionMode  *domain.InteractionMode
+	providerOverride bool
+}
+
+func (a *App) resolveSlashCommand(
+	ctx context.Context,
+	dir string,
+	baseSelection domain.ModelSelection,
+	hasExplicitProvider, hasExplicitModel, hasExplicitRuntime, hasExplicitInteraction bool,
+	rawText string,
+) (resolvedSlashCommand, error) {
+	name, rawArgs, ok := prompt.ParseSlashInvocation(rawText)
+	if !ok || keymap.IsBuiltinSlash(name) {
+		return resolvedSlashCommand{text: rawText}, nil
+	}
+	home, _ := os.UserHomeDir()
+	catalog := prompt.DiscoverSlashCommands(dir, home, keymap.IsBuiltinSlash)
+	idx := slices.IndexFunc(catalog.Commands, func(cmd prompt.SlashCommand) bool {
+		return cmd.Name == name
+	})
+	if idx < 0 {
+		return resolvedSlashCommand{text: rawText}, nil
+	}
+	cmd := catalog.Commands[idx]
+	res := resolvedSlashCommand{
+		matched: true,
+		text:    prompt.ExpandSlashCommand(cmd, rawArgs),
+	}
+
+	targetProvider := domain.ProviderInstanceID(strings.TrimSpace(cmd.Provider))
+	targetModel := strings.TrimSpace(cmd.Model)
+	if targetProvider == "" && strings.Contains(targetModel, "/") {
+		prefix, rest, _ := strings.Cut(targetModel, "/")
+		if _, found := a.registry.Get(domain.ProviderInstanceID(prefix)); found {
+			targetProvider = domain.ProviderInstanceID(prefix)
+			targetModel = strings.TrimSpace(rest)
+		}
+	}
+
+	if targetProvider != "" || targetModel != "" {
+		providerID := cmp.Or(targetProvider, baseSelection.InstanceID)
+		adapter, err := a.registry.MustGet(providerID)
+		if err != nil {
+			return resolvedSlashCommand{}, fmt.Errorf("slash command /%s: provider %q is not available", cmd.Name, providerID)
+		}
+		probe := a.cachedProbe(ctx, adapter)
+		if !probe.Available {
+			return resolvedSlashCommand{}, fmt.Errorf("slash command /%s: provider %q is not available", cmd.Name, providerID)
+		}
+		if targetModel != "" && (len(probe.Models) > 0 || probe.DefaultModel != "") {
+			validModel := targetModel == probe.DefaultModel || slices.ContainsFunc(probe.Models, func(m provider.ModelInfo) bool {
+				return m.ID == targetModel
+			})
+			if !validModel {
+				return resolvedSlashCommand{}, fmt.Errorf("slash command /%s: model %q is not available for provider %q", cmd.Name, targetModel, providerID)
+			}
+		}
+		override := baseSelection
+		changed := false
+		if targetProvider != "" && !hasExplicitProvider {
+			if targetProvider != baseSelection.InstanceID {
+				override.InstanceID = targetProvider
+				override.Model = ""
+				override.Options = nil
+				if targetModel == "" && !adapter.Driver().SpeaksACP() {
+					override.Model = provider.ResolveDefaultModel(probe.Models, probe.DefaultModel)
+				}
+				res.providerOverride = true
+			} else {
+				override.InstanceID = targetProvider
+			}
+			changed = true
+		}
+		if targetModel != "" && !hasExplicitModel {
+			override.Model = targetModel
+			changed = true
+		}
+		if changed {
+			res.modelSelection = &override
+		}
+	}
+
+	if mode := strings.TrimSpace(cmd.Mode); mode != "" {
+		if interaction, err := domain.ParseInteractionMode(mode); err == nil {
+			if !hasExplicitInteraction {
+				res.interactionMode = &interaction
+			}
+		} else if runtimeMode, err := domain.ParseRuntimeMode(mode); err == nil {
+			if !hasExplicitRuntime {
+				res.runtimeMode = &runtimeMode
+			}
+		} else {
+			return resolvedSlashCommand{}, fmt.Errorf("slash command /%s: invalid mode %q (expected %s, or %s)", cmd.Name, mode, domain.ValidInteractionModesDescription(), domain.ValidRuntimeModesDescription())
+		}
+	}
+
+	return res, nil
 }
 
 func (a *App) models(ctx context.Context) []string {

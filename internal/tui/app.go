@@ -182,6 +182,7 @@ type Model struct {
 	secretUndo  *secretPasteUndo
 
 	lastCommandFingerprint commandFingerprint
+	customCommands         customCommandCache
 	providerCommands       providerCommandCache
 	dialogVer              dialogVersions
 }
@@ -319,6 +320,9 @@ func (m Model) Close() {
 	if m.suggestCancel != nil {
 		m.suggestCancel()
 	}
+	if m.customCommands.cancel != nil {
+		m.customCommands.cancel()
+	}
 	if m.search.cancel != nil {
 		m.search.cancel()
 	}
@@ -420,9 +424,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	updated, prompt := updated.syncPrompt()
 	updated, search := updated.syncSearch()
 	updated, refs := updated.syncReferences()
+	updated, customCmds := updated.syncCustomCommands()
 	updated = updated.syncCommands()
 	updated, scan := updated.refreshDialogs().syncScanner()
-	return updated, tea.Batch(cmd, prompt, scan, search, refs)
+	return updated, tea.Batch(cmd, prompt, scan, search, refs, customCmds)
 }
 
 func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -443,6 +448,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, formatError(msg.err))
 		}
 		return m.withComposer(m.composer.WithChoices(msg.choices)), nil
+	case customCommandsMsg:
+		return m.applyCustomCommands(msg)
 	case searchResult:
 		return m.applySearch(msg)
 	case composer.FilesMsg:

@@ -73,19 +73,27 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if err != nil {
 		return err
 	}
-	if mode, downgraded, err := w.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, &run.ID); err != nil {
-		return err
-	} else if downgraded {
-		proj.Thread.RuntimeMode = mode
+	effectiveRuntime := effectiveRunRuntimeMode(proj.Thread.RuntimeMode, run.RuntimeMode)
+	effectiveInteraction := effectiveRunInteractionMode(proj.Thread.InteractionMode, run.InteractionMode)
+	if run.RuntimeMode == nil {
+		if mode, downgraded, err := w.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, &run.ID); err != nil {
+			return err
+		} else if downgraded {
+			proj.Thread.RuntimeMode = mode
+			effectiveRuntime = mode
+		}
 	}
 	if !restarted {
-		if err := withinPermissionCeiling(proj.Thread, run.PermissionCeiling); err != nil {
+		checkThread := proj.Thread
+		checkThread.RuntimeMode = effectiveRuntime
+		checkThread.InteractionMode = effectiveInteraction
+		if err := withinPermissionCeiling(checkThread, run.PermissionCeiling); err != nil {
 			return err
 		}
 	}
 	runtimePolicy := provider.RuntimePolicy{
-		RuntimeMode:     proj.Thread.RuntimeMode,
-		InteractionMode: proj.Thread.InteractionMode,
+		RuntimeMode:     effectiveRuntime,
+		InteractionMode: effectiveInteraction,
 		Cwd:             cwd,
 		AdditionalDirs:  slices.Clone(proj.Thread.AdditionalDirs),
 	}

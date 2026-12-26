@@ -753,6 +753,8 @@ func cloneAppThread(t domain.AppThread) domain.AppThread {
 
 func cloneRun(r domain.Run) domain.Run {
 	r.ModelSelection = cloneModelSelection(r.ModelSelection)
+	r.RuntimeMode = clonePtr(r.RuntimeMode)
+	r.InteractionMode = clonePtr(r.InteractionMode)
 	r.ProviderThreadID = clonePtr(r.ProviderThreadID)
 	r.RootNodeID = clonePtr(r.RootNodeID)
 	r.ActiveAttemptID = clonePtr(r.ActiveAttemptID)

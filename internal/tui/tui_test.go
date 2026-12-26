@@ -49,6 +49,7 @@ type fakeBackend struct {
 	prErr            error
 	prFn             func(forge.PRRequest) (forge.PRResult, error)
 	suggestions      []prompt.Choice
+	slashCommands    prompt.SlashCommandCatalog
 	WorkspaceOperations
 	mu sync.Mutex
 
@@ -6204,6 +6205,12 @@ func (f *fakeBackend) Search(ctx context.Context, in orchestrator.SearchInput) (
 
 func (f *fakeBackend) Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error) {
 	return f.suggestions, nil
+}
+
+func (f *fakeBackend) SlashCommands(ctx context.Context, target domain.WorkspaceTarget) (prompt.SlashCommandCatalog, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.slashCommands, nil
 }
 
 func (f *fakeBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {

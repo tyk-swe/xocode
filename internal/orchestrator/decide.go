@@ -425,8 +425,8 @@ func (p CommandPolicy) startQueuedRun(b *threadChange, queued domain.Run) error 
 		Reason:             domain.RunAttemptInitial,
 		Status:             domain.RunAttemptStatusPending,
 		StartedModes: &domain.StartedModes{
-			RuntimeMode:     next.Thread.RuntimeMode,
-			InteractionMode: next.Thread.InteractionMode,
+			RuntimeMode:     effectiveRunRuntimeMode(next.Thread.RuntimeMode, started.RuntimeMode),
+			InteractionMode: effectiveRunInteractionMode(next.Thread.InteractionMode, started.InteractionMode),
 		},
 		StartedAt: &now,
 	}, &runID, &rootNodeID); err != nil {

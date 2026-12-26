@@ -299,22 +299,25 @@ type ProviderSwitchCommand struct {
 
 type MessageDispatchCommand struct {
 	BaseCommand
-	MessageID         MessageID          `json:"messageId"`
-	Text              string             `json:"text"`
-	Attachments       []ChatAttachment   `json:"attachments,omitempty"`
-	ModelSelection    *ModelSelection    `json:"modelSelection,omitempty"`
-	DispatchMode      DispatchMode       `json:"dispatchMode"`
-	DeliveryIntent    string             `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
-	ExplicitQueue     bool               `json:"explicitQueue,omitempty"`
-	FreshContext      bool               `json:"freshContext,omitempty"`
-	OutputSchema      map[string]any     `json:"outputSchema,omitzero"`
-	CreatedBy         Actor              `json:"createdBy"`
-	CreationSource    CreationSource     `json:"creationSource"`
-	SenderThreadID    *ThreadID          `json:"senderThreadId,omitempty"`
-	PermissionCeiling *PermissionCeiling `json:"permissionCeiling,omitempty"`
-	Notification      bool               `json:"notification,omitempty"`
-	UsageLimitRetryOf RunID              `json:"usageLimitRetryOf,omitempty"`
-	ScheduledTaskID   ScheduledTaskID    `json:"scheduledTaskId,omitempty"`
+	MessageID             MessageID          `json:"messageId"`
+	Text                  string             `json:"text"`
+	Attachments           []ChatAttachment   `json:"attachments,omitempty"`
+	ModelSelection        *ModelSelection    `json:"modelSelection,omitempty"`
+	AllowProviderOverride bool               `json:"allowProviderOverride,omitempty"`
+	RuntimeMode           *RuntimeMode       `json:"runtimeMode,omitempty"`
+	InteractionMode       *InteractionMode   `json:"interactionMode,omitempty"`
+	DispatchMode          DispatchMode       `json:"dispatchMode"`
+	DeliveryIntent        string             `json:"deliveryIntent,omitempty"` // "auto" | "steer" | "restart"
+	ExplicitQueue         bool               `json:"explicitQueue,omitempty"`
+	FreshContext          bool               `json:"freshContext,omitempty"`
+	OutputSchema          map[string]any     `json:"outputSchema,omitzero"`
+	CreatedBy             Actor              `json:"createdBy"`
+	CreationSource        CreationSource     `json:"creationSource"`
+	SenderThreadID        *ThreadID          `json:"senderThreadId,omitempty"`
+	PermissionCeiling     *PermissionCeiling `json:"permissionCeiling,omitempty"`
+	Notification          bool               `json:"notification,omitempty"`
+	UsageLimitRetryOf     RunID              `json:"usageLimitRetryOf,omitempty"`
+	ScheduledTaskID       ScheduledTaskID    `json:"scheduledTaskId,omitempty"`
 }
 
 type MessageDelivery struct {

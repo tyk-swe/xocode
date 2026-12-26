@@ -482,6 +482,10 @@ func (b *TUIBackend) Suggest(ctx context.Context, in prompt.Suggestions) ([]prom
 	return b.app.Suggest(ctx, in)
 }
 
+func (b *TUIBackend) SlashCommands(ctx context.Context, target domain.WorkspaceTarget) (prompt.SlashCommandCatalog, error) {
+	return b.app.SlashCommands(ctx, target)
+}
+
 func (b *TUIBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {
 	return b.app.PullRequest(ctx, in)
 }
