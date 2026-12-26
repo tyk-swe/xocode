@@ -47,6 +47,8 @@ type cliConfig struct {
 	tuiRunner        TUIRunner
 	interactiveCheck InteractiveCheck
 	acpRegistry      acpregistry.Client
+	triageLookPath   TriageLookPath
+	triageLauncher   TriageLauncher
 }
 
 type Connector func(context.Context, string) (*client.Client, func(), error)
@@ -83,6 +85,18 @@ func WithACPRegistry(client acpregistry.Client) Option {
 func WithInteractiveCheck(fn InteractiveCheck) Option {
 	return func(c *cliConfig) {
 		c.interactiveCheck = fn
+	}
+}
+
+func WithTriageLookPath(fn TriageLookPath) Option {
+	return func(c *cliConfig) {
+		c.triageLookPath = fn
+	}
+}
+
+func WithTriageLauncher(fn TriageLauncher) Option {
+	return func(c *cliConfig) {
+		c.triageLauncher = fn
 	}
 }
 
@@ -431,6 +445,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newPolicyCmd(st),
 		newMCPCmd(st),
 		newDoctorCmd(st),
+		newTriageCmd(st),
 		newVersionCmd(st),
 		newSSHHelperCmd(st),
 		newMCPBridgeCmd(),

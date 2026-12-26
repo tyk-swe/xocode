@@ -167,6 +167,9 @@ type fakeBackend struct {
 	doctorCalls           []bool
 	signalProcessFn       func(in service.SignalProcessInput) (service.SignalProcessResult, error)
 	signalProcessCalls    []service.SignalProcessInput
+	triageBundle          TriageBundle
+	triageErr             error
+	triageCalls           int
 	registryAgents        []ACPRegistryAgent
 	registryErr           error
 	listRegistryCalls     int
@@ -1672,6 +1675,16 @@ func (f *fakeBackend) SignalProcess(_ context.Context, in service.SignalProcessI
 		return fn(in)
 	}
 	return service.SignalProcessResult{PID: in.PID, Signal: in.Signal, Signaled: true}, nil
+}
+
+func (f *fakeBackend) PrepareTriage(_ context.Context) (TriageBundle, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.triageCalls++
+	if f.triageErr != nil {
+		return TriageBundle{}, f.triageErr
+	}
+	return f.triageBundle, nil
 }
 
 func (f *fakeBackend) ListACPRegistryAgents(_ context.Context) ([]ACPRegistryAgent, error) {

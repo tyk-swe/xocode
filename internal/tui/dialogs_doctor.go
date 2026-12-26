@@ -58,6 +58,9 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 		modelAction("c", "connect", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openConnect()
 		}),
+		modelAction("t", "triage", func(m Model) (Model, tea.Cmd) {
+			return m.popDialog().startTriage()
+		}),
 	)
 	return m, m.loadDoctorCmd(false)
 }
@@ -170,6 +173,29 @@ func (m Model) applyDoctorLoaded(msg doctorLoadedMsg) (Model, tea.Cmd) {
 		return m, m.setToast(toastSuccess, "Maintenance fixes applied")
 	}
 	return m, nil
+}
+
+func (m Model) startTriage() (Model, tea.Cmd) {
+	if m.backend == nil {
+		return m, m.setToast(toastError, "Triage unavailable without a connected backend")
+	}
+	return m, tea.Batch(
+		m.prepareTriageCmd(),
+		m.setToast(toastInfo, "Preparing redacted diagnostic bundle…"),
+	)
+}
+
+func (m Model) applyTriagePrepared(msg triagePreparedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("Triage failed", msg.err))
+	}
+	next, cmd := m.scratchDraft("Triage diagnostics")
+	next = next.withComposer(next.composer.SetValue(msg.bundle.Prompt))
+	toast := "Triage bundle ready · review and send"
+	if strings.TrimSpace(msg.bundle.Dir) != "" {
+		toast = fmt.Sprintf("Triage bundle ready (%s) · review and send", msg.bundle.Dir)
+	}
+	return next, tea.Batch(cmd, next.setToast(toastSuccess, toast))
 }
 
 func doctorBody(m Model, width int) []string {

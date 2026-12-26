@@ -77,6 +77,10 @@ func (c *Client) SignalProcess(ctx context.Context, in service.SignalProcessInpu
 	return rpc.SignalProcess.Invoke(ctx, c, in)
 }
 
+func (c *Client) PrepareTriage(ctx context.Context, in app.TriageBundleInput) (app.TriageBundle, error) {
+	return rpc.PrepareTriage.Invoke(ctx, c, in)
+}
+
 func (c *Client) EnsureProject(ctx context.Context, dir string) (domain.Project, bool, error) {
 	r, err := rpc.EnsureProject.Invoke(ctx, c, absolute(dir))
 	return r.First, r.Second, err
@@ -428,6 +432,14 @@ func (c *UI) Doctor(ctx context.Context, fix bool) (tui.DoctorReport, error) {
 
 func (c *UI) SignalProcess(ctx context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error) {
 	return c.Client.SignalProcess(ctx, in)
+}
+
+func (c *UI) PrepareTriage(ctx context.Context) (tui.TriageBundle, error) {
+	bundle, err := c.Client.PrepareTriage(ctx, app.TriageBundleInput{})
+	if err != nil {
+		return tui.TriageBundle{}, err
+	}
+	return app.TriageBundleForTUI(bundle), nil
 }
 
 func (c *UI) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {

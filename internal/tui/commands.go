@@ -551,6 +551,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openLogin(sc.Raw)
 	case keymap.DoctorOpen:
 		return m.openDoctor()
+	case keymap.TriageOpen:
+		return m.startTriage()
 	case keymap.ModelsRefresh:
 		m.discoveringModels = true
 		m.bumpDomain(domainProviders)

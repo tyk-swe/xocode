@@ -221,6 +221,14 @@ func (b *TUIBackend) SignalProcess(ctx context.Context, in service.SignalProcess
 	return b.app.SignalProcess(ctx, in)
 }
 
+func (b *TUIBackend) PrepareTriage(ctx context.Context) (tui.TriageBundle, error) {
+	bundle, err := b.app.PrepareTriage(ctx, TriageBundleInput{})
+	if err != nil {
+		return tui.TriageBundle{}, err
+	}
+	return TriageBundleForTUI(bundle), nil
+}
+
 func (b *TUIBackend) ListACPRegistryAgents(ctx context.Context) ([]tui.ACPRegistryAgent, error) {
 	return b.app.ListACPRegistryAgents(ctx)
 }
