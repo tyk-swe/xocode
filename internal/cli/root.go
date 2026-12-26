@@ -314,6 +314,7 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 	}
 
 	st := &rootState{cfg: cfg}
+	client.SetSSHClientVersion(currentBuildInfo().Version)
 	var (
 		continueLatest bool
 		resumeValue    string
@@ -430,6 +431,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newMCPCmd(st),
 		newDoctorCmd(st),
 		newVersionCmd(st),
+		newSSHHelperCmd(st),
 		newMCPBridgeCmd(),
 		newACPMCPCallCmd(),
 	)

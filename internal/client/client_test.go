@@ -16,7 +16,9 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/ssh"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
@@ -334,5 +336,94 @@ func TestImportNativeSessionAbsolutizesRelativeCwdAndProject(t *testing.T) {
 	}
 	if got.Cwd != wantSub {
 		t.Fatalf("wire Cwd = %q, want %q", got.Cwd, wantSub)
+	}
+}
+
+type fakeSSHTunnel struct {
+	port   int
+	remote ssh.RemoteEndpoint
+	alive  atomic.Bool
+	closed atomic.Int32
+}
+
+func (f *fakeSSHTunnel) LocalPort() int             { return f.port }
+func (f *fakeSSHTunnel) Remote() ssh.RemoteEndpoint { return f.remote }
+func (f *fakeSSHTunnel) Alive() bool                { return f.alive.Load() }
+func (f *fakeSSHTunnel) Close() error {
+	f.alive.Store(false)
+	f.closed.Add(1)
+	return nil
+}
+
+func TestDialRemoteSSHOpensReusesAndClosesTunnel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer ssh-secret-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/status"):
+			w.WriteHeader(http.StatusOK)
+		default:
+			_, _ = w.Write([]byte(`{"Value":{"EnvironmentID":"env_ssh_1"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+
+	var opens atomic.Int32
+	var created []*fakeSSHTunnel
+	origOpen := openSSHTunnel
+	openSSHTunnel = func(_ context.Context, opts ssh.TunnelOptions) (sshTunnel, error) {
+		opens.Add(1)
+		if opts.Target != "devbox" || opts.RemoteHome != "~/.xocode-remote" {
+			return nil, fmt.Errorf("unexpected opts: %+v", opts)
+		}
+		ft := &fakeSSHTunnel{
+			port: port,
+			remote: ssh.RemoteEndpoint{
+				Host:    "127.0.0.1",
+				Port:    port,
+				Token:   "ssh-secret-tok",
+				PID:     4242,
+				Version: rpc.Version,
+			},
+		}
+		ft.alive.Store(true)
+		created = append(created, ft)
+		return ft, nil
+	}
+	t.Cleanup(func() { openSSHTunnel = origOpen })
+
+	c, err := DialRemote(t.Context(), config.PeerEnvironment{
+		Name:       "devbox",
+		SSHTarget:  "devbox",
+		RemoteHome: "~/.xocode-remote",
+	})
+	if err != nil {
+		t.Fatalf("DialRemote SSH: %v", err)
+	}
+	if opens.Load() != 1 {
+		t.Fatalf("expected 1 tunnel open, got %d", opens.Load())
+	}
+	if c.PID() != 4242 {
+		t.Fatalf("PID = %d, want 4242", c.PID())
+	}
+
+	created[0].alive.Store(false)
+	if err := c.connect(t.Context()); err != nil {
+		t.Fatalf("reconnect after tunnel drop: %v", err)
+	}
+	if opens.Load() != 2 {
+		t.Fatalf("expected tunnel re-open after drop, got %d opens", opens.Load())
+	}
+	if created[0].closed.Load() != 1 {
+		t.Fatalf("expected old tunnel to be closed on reconnect, got %d", created[0].closed.Load())
+	}
+
+	c.Close()
+	if created[1].closed.Load() != 1 {
+		t.Fatalf("expected active tunnel to be closed on Client.Close, got %d", created[1].closed.Load())
 	}
 }
