@@ -364,14 +364,14 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		if err != nil {
 			return domain.MCPServerListResult{}, err
 		}
-		return redactRPCMCPServerListResult(res), nil
+		return redactRPCMCPServerListResult(ctx, res), nil
 	})
 	handle(mux, rpc.GetMCPServer, func(ctx context.Context, in domain.MCPServerGetInput) (domain.MCPServerView, error) {
 		view, err := a.GetMCPServer(ctx, in)
 		if err != nil {
 			return domain.MCPServerView{}, err
 		}
-		return redactRPCMCPServerView(view), nil
+		return redactRPCMCPServerView(ctx, view), nil
 	})
 	handle(mux, rpc.UpsertMCPServer, a.UpsertMCPServer)
 	handle(mux, rpc.ToggleMCPServer, a.ToggleMCPServer)
@@ -473,18 +473,26 @@ func redactRPCProjects(projects []domain.Project) []domain.Project {
 	return out
 }
 
-func redactRPCMCPServerView(view domain.MCPServerView) domain.MCPServerView {
-	view.Transport = redactRPCMCPTransport(view.Transport)
+func redactRPCMCPServerView(ctx context.Context, view domain.MCPServerView) domain.MCPServerView {
+	if authScopeFromContext(ctx) != config.PairingScopeFullAccess {
+		view.Transport = redactRPCMCPTransport(view.Transport)
+		return view
+	}
+	view.Transport = domain.RedactMCPServerTransport(view.Transport)
+	if view.Transport.OAuth != nil && view.Transport.OAuth.ClientSecret != nil {
+		secret := redactRPCMCPVariable(*view.Transport.OAuth.ClientSecret)
+		view.Transport.OAuth.ClientSecret = &secret
+	}
 	return view
 }
 
-func redactRPCMCPServerListResult(res domain.MCPServerListResult) domain.MCPServerListResult {
+func redactRPCMCPServerListResult(ctx context.Context, res domain.MCPServerListResult) domain.MCPServerListResult {
 	if len(res.Servers) == 0 {
 		return res
 	}
 	servers := make([]domain.MCPServerView, len(res.Servers))
 	for i, srv := range res.Servers {
-		servers[i] = redactRPCMCPServerView(srv)
+		servers[i] = redactRPCMCPServerView(ctx, srv)
 	}
 	res.Servers = servers
 	return res
