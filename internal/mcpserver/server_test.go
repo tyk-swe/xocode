@@ -4749,6 +4749,8 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 
 	url7 := "https://github.com/example/app/pull/7"
 	url8 := "https://github.com/example/app/pull/8"
+	issueURL1 := "https://github.com/example/app/issues/1"
+	issueURL2 := "https://github.com/example/app/issues/2"
 
 	existingPR := forge.PullRequestReadResult{
 		PullRequestIdentity: forge.PullRequestIdentity{Host: "github.com", Repository: "example/app", Number: 8, URL: url8},
@@ -4759,6 +4761,9 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 		ChecksPending:       1,
 	}
 	if _, _, err := forge.WatchPR(ctx, h.Store, fullAccessTarget, existingPR, domain.PullRequestWatchUntilMerged, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := forge.LinkIssue(ctx, h.Store, fullAccessTarget, forge.IssueLink(issueURL1, "")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -4773,6 +4778,8 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 		{"link_pull_requests", map[string]any{"threadId": string(fullAccessTarget), "urls": []string{url7}}},
 		{"unlink_pull_request", map[string]any{"threadId": string(fullAccessTarget), "number": 8}},
 		{"unlink_pull_requests", map[string]any{"threadId": string(fullAccessTarget), "states": []string{"open"}}},
+		{"link_issue", map[string]any{"threadId": string(fullAccessTarget), "url": issueURL2}},
+		{"unlink_issue", map[string]any{"threadId": string(fullAccessTarget), "url": issueURL1}},
 	} {
 		text, isErr := call(t, plannerClient, tc.tool, tc.args)
 		if !isErr || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
@@ -4788,6 +4795,8 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 		{"watch_pull_request", map[string]any{"threadId": string(fullAccessTarget), "url": url7, "until": "merged"}},
 		{"unwatch_pull_request", map[string]any{"threadId": string(fullAccessTarget), "number": 8}},
 		{"link_pull_request", map[string]any{"threadId": string(fullAccessTarget), "url": url7}},
+		{"link_issue", map[string]any{"threadId": string(fullAccessTarget), "url": issueURL2}},
+		{"unlink_issue", map[string]any{"threadId": string(fullAccessTarget), "url": issueURL1}},
 	} {
 		text, isErr := call(t, fullPlanClient, tc.tool, tc.args)
 		if !isErr || !strings.Contains(text, string(mcpserver.ErrCodeInteractionModeEscalation)) {
@@ -4801,6 +4810,20 @@ func TestCrossThreadPRWatchAndLinkEnforceCallerCeiling(t *testing.T) {
 	}
 	if len(targetLinks) != 1 || targetLinks[0].Number != 8 || !targetLinks[0].Watching {
 		t.Fatalf("blocked cross-thread calls mutated target PR state: %+v", targetLinks)
+	}
+	targetIssues, err := h.Store.ThreadLinks().ListIssues(ctx, fullAccessTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targetIssues) != 1 || targetIssues[0].URL != issueURL1 {
+		t.Fatalf("blocked cross-thread calls mutated target issue links: %+v", targetIssues)
+	}
+
+	if text, isErr := call(t, plannerClient, "link_issue", map[string]any{"url": issueURL2}); isErr {
+		t.Fatalf("same-thread link_issue failed for plan caller: %s", text)
+	}
+	if text, isErr := call(t, plannerClient, "unlink_issue", map[string]any{"url": issueURL2}); isErr {
+		t.Fatalf("same-thread unlink_issue failed for plan caller: %s", text)
 	}
 
 	supervisedClient := agent(t, overHTTP(supervised))

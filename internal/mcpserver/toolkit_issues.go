@@ -229,6 +229,9 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 	if err != nil {
 		return nil, err
 	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
+		return nil, err
+	}
 	issue, err := b.linkedIssue(ctx, tid, input)
 	if err != nil {
 		return nil, err
@@ -244,6 +247,9 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 func (b *toolkitBuilder) handleUnlinkIssue(ctx context.Context, input issueTargetInput) (any, error) {
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	issue, err := b.storedIssue(ctx, tid, input)
