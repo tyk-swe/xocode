@@ -3,13 +3,19 @@ package cli
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
+	"text/tabwriter"
+	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/proc"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
@@ -94,6 +100,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				for _, w := range report.Host.Warnings {
 					fmt.Fprintf(out, "  WARNING [%s]: %s\n", w.Resource, w.Message)
 				}
+				writeDoctorProcesses(out, report.Processes)
 				if report.LastPrune != nil {
 					fmt.Fprintf(out, "Last Cleanup:      %s\n",
 						usererr.FormatDoctorLastPrune(
@@ -119,7 +126,91 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 	}
 
 	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Compact the database and clean up stale queue items, unused checkpoints, and stale worktrees")
+	cmd.AddCommand(newDoctorSignalCmd(st))
 	return cmd
+}
+
+func newDoctorSignalCmd(st *rootState) *cobra.Command {
+	var pid int
+	var startTimeMs int64
+	var signalName string
+
+	cmd := &cobra.Command{
+		Use:   "signal",
+		Short: "Send a guarded SIGTERM or SIGKILL to a verified xocode descendant process",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			sigKind, err := proc.ParseSignalKind(signalName)
+			if err != nil {
+				return err
+			}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				res, err := a.SignalProcess(ctx, service.SignalProcessInput{
+					PID:         pid,
+					StartTimeMs: startTimeMs,
+					Signal:      sigKind,
+				})
+				if err != nil {
+					return err
+				}
+				if st.asJSON {
+					return st.writeJSON(cmd, res)
+				}
+				out := cmd.OutOrStdout()
+				fmt.Fprintf(out, "Sent %s to pid %d (remaining child processes: %d)\n", res.Signal, res.PID, len(res.Snapshot.Processes))
+				return nil
+			})
+		},
+	}
+
+	cmd.Flags().IntVar(&pid, "pid", 0, "PID of the descendant process to signal")
+	cmd.Flags().Int64Var(&startTimeMs, "start-time-ms", 0, "Observed startTimeMs from `xocode doctor` to guard against PID reuse")
+	cmd.Flags().StringVar(&signalName, "signal", string(proc.SignalTerm), "Signal to send (SIGTERM or SIGKILL)")
+	_ = cmd.MarkFlagRequired("pid")
+	_ = cmd.MarkFlagRequired("start-time-ms")
+	return cmd
+}
+
+func writeDoctorProcesses(out io.Writer, diag service.ProcessDiagnostics) {
+	switch {
+	case !diag.Supported:
+		fmt.Fprintln(out, "Child Processes:   unsupported on this platform")
+		return
+	case diag.Error != "":
+		fmt.Fprintf(out, "Child Processes:   unavailable (%s)\n", diag.Error)
+		return
+	case len(diag.Processes) == 0:
+		fmt.Fprintf(out, "Child Processes:   0 active (root pid %d)\n", diag.RootPID)
+		return
+	}
+	fmt.Fprintf(out, "Child Processes:   %d active (root pid %d)\n", len(diag.Processes), diag.RootPID)
+	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "  PID\tPPID\tDEPTH\tCATEGORY\tCPU%\tRSS\tELAPSED\tSTART_MS\tCOMMAND")
+	for _, p := range diag.Processes {
+		fmt.Fprintf(tw, "  %d\t%d\t%d\t%s\t%.1f%%\t%s\t%s\t%d\t%s\n",
+			p.PID,
+			p.ParentPID,
+			p.Depth,
+			p.Category,
+			p.CPUPercent,
+			humanize.Bytes(p.RSSBytes),
+			formatProcessElapsed(p.ElapsedMs),
+			p.StartTimeMs,
+			p.Command,
+		)
+	}
+	_ = tw.Flush()
+}
+
+func formatProcessElapsed(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	d := (time.Duration(ms) * time.Millisecond).Truncate(time.Second)
+	if d < time.Second {
+		return "<1s"
+	}
+	return d.String()
 }
 
 func doctorHealthError(report app.DoctorReport) error {

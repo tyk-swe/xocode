@@ -4,12 +4,16 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/dustin/go-humanize"
 
+	"github.com/tyk-swe/xocode/internal/proc"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 	"github.com/tyk-swe/xocode/internal/usererr"
@@ -48,11 +52,104 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 			m.bumpDomain(domainDoctor)
 			return m, m.loadDoctorCmd(true)
 		}),
+		modelAction("s", "signal", func(m Model) (Model, tea.Cmd) {
+			return m.openDoctorProcessPicker()
+		}),
 		modelAction("c", "connect", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openConnect()
 		}),
 	)
 	return m, m.loadDoctorCmd(false)
+}
+
+func (m Model) applyProcessSignaled(msg processSignaledMsg) (Model, tea.Cmd) {
+	m.doctor.loading = false
+	m.bumpDomain(domainDoctor)
+	if msg.err != nil {
+		m.doctor.err = formatError(msg.err)
+		m = m.refreshDialogs()
+		return m, m.setToast(toastError, formatErrorWithContext("Signal failed", msg.err))
+	}
+	m.doctor.err = ""
+	if m.doctor.report != nil {
+		m.doctor.report.Processes = msg.result.Snapshot
+	}
+	m = m.refreshDialogs()
+	return m, m.setToast(toastSuccess, fmt.Sprintf("Sent %s to pid %d", msg.result.Signal, msg.result.PID))
+}
+
+func (m Model) openDoctorProcessPicker() (Model, tea.Cmd) {
+	if m.doctor.report == nil || len(m.doctor.report.Processes.Processes) == 0 {
+		return m, m.setToast(toastInfo, "No active child processes to signal")
+	}
+	source := listSource{
+		domains: domainDoctor,
+		items: func(m Model) []dialog.Item[intent] {
+			if m.doctor.report == nil {
+				return nil
+			}
+			procs := m.doctor.report.Processes.Processes
+			items := make([]dialog.Item[intent], 0, len(procs))
+			for _, p := range procs {
+				procCopy := p
+				items = append(items, dialog.Item[intent]{
+					Key:      strconv.Itoa(p.PID),
+					Category: string(p.Category),
+					Title:    fmt.Sprintf("pid %d  %s", p.PID, cmp.Or(p.Command, "(unknown)")),
+					Description: fmt.Sprintf("depth %d · %.1f%% CPU · %s · %s",
+						p.Depth, p.CPUPercent, humanize.Bytes(p.RSSBytes), formatDoctorElapsed(p.ElapsedMs)),
+					Keywords: fmt.Sprintf("%d %s %s", p.PID, p.Category, p.Command),
+					Intent: func(m Model) (Model, tea.Cmd) {
+						return m.openDoctorSignalConfirm(procCopy), nil
+					},
+				})
+			}
+			return items
+		},
+	}
+	return m.openList("Signal child process", dialog.Large, source)
+}
+
+func (m Model) openDoctorSignalConfirm(p service.ProcessInfo) Model {
+	msg := fmt.Sprintf(
+		"PID %d (%s, depth %d)\nCPU: %.1f%% · RSS: %s · Elapsed: %s\nStart: %d\nCommand: %s",
+		p.PID,
+		p.Category,
+		p.Depth,
+		p.CPUPercent,
+		humanize.Bytes(p.RSSBytes),
+		formatDoctorElapsed(p.ElapsedMs),
+		p.StartTimeMs,
+		cmp.Or(p.Command, "(unknown)"),
+	)
+	options := []dialog.ConfirmOption[intent]{
+		{
+			Label:       "Send SIGTERM",
+			Hint:        "graceful stop",
+			Destructive: true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				m.doctor.loading = true
+				m.doctor.err = ""
+				m.bumpDomain(domainDoctor)
+				return m, m.signalProcessCmd(p.PID, p.StartTimeMs, proc.SignalTerm)
+			},
+		},
+		{
+			Label:       "Send SIGKILL",
+			Hint:        "force kill",
+			Destructive: true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				m.doctor.loading = true
+				m.doctor.err = ""
+				m.bumpDomain(domainDoctor)
+				return m, m.signalProcessCmd(p.PID, p.StartTimeMs, proc.SignalKill)
+			},
+		},
+		{
+			Label: "Cancel",
+		},
+	}
+	return m.pushDialog(dialog.NewConfirm(m.palette, fmt.Sprintf("Signal process %d?", p.PID), msg, dialog.Medium, options))
 }
 
 func (m Model) applyDoctorLoaded(msg doctorLoadedMsg) (Model, tea.Cmd) {
@@ -108,6 +205,8 @@ func doctorBody(m Model, width int) []string {
 	report := *m.doctor.report
 	sections := []statusSection{
 		doctorEnvironmentSection(report),
+		doctorHostSection(report.Host),
+		doctorProcessesSection(report.Processes),
 		doctorProvidersSection(report),
 		doctorStateSection(report),
 	}
@@ -168,14 +267,6 @@ func doctorEnvironmentSection(report DoctorReport) statusSection {
 		statusRow{"Config", report.ConfigPath},
 		statusRow{"Database", report.DBPath},
 	)
-	for _, w := range report.Host.Warnings {
-		label := "Host warning"
-		if r := strings.TrimSpace(w.Resource); r != "" {
-			rows = append(rows, statusRow{label, fmt.Sprintf("[%s] %s", r, w.Message)})
-		} else {
-			rows = append(rows, statusRow{label, w.Message})
-		}
-	}
 	return statusSection{
 		title: "Environment",
 		rows:  rows,
@@ -281,6 +372,91 @@ func doctorFixSection(fix DoctorFixSummary) statusSection {
 		rows = append(rows, statusRow{"Cleaned files", fmt.Sprintf("%d", fix.PrunedAttachments)})
 	}
 	return statusSection{title: "Maintenance", rows: rows}
+}
+
+func doctorHostSection(host DoctorHostHealth) statusSection {
+	var rows []statusRow
+	if host.CPUCores > 0 {
+		cpuVal := fmt.Sprintf("%d cores", host.CPUCores)
+		if host.CPULoad1m > 0 {
+			cpuVal = fmt.Sprintf("%d cores · load %.2f", host.CPUCores, host.CPULoad1m)
+		}
+		rows = append(rows, statusRow{"CPU", cpuVal})
+	}
+	if host.MemoryTotalBytes > 0 {
+		rows = append(rows, statusRow{
+			"Memory",
+			fmt.Sprintf("%.1f%% used (%s avail / %s)", host.MemoryUsedPercent, humanize.Bytes(host.MemoryAvailableBytes), humanize.Bytes(host.MemoryTotalBytes)),
+		})
+	}
+	if host.DiskTotalBytes > 0 {
+		rows = append(rows, statusRow{
+			"Disk",
+			fmt.Sprintf("%.1f%% used (%s avail / %s)", host.DiskUsedPercent, humanize.Bytes(host.DiskAvailableBytes), humanize.Bytes(host.DiskTotalBytes)),
+		})
+	}
+	for _, w := range host.Warnings {
+		val := w.Message
+		if r := strings.TrimSpace(w.Resource); r != "" {
+			val = fmt.Sprintf("[%s] %s", r, w.Message)
+		}
+		rows = append(rows, statusRow{
+			label: "Warning",
+			value: val,
+		})
+	}
+	return statusSection{title: "Host", rows: rows}
+}
+
+func doctorProcessesSection(diag service.ProcessDiagnostics) statusSection {
+	if !diag.Supported {
+		if diag.RootPID == 0 && diag.Error == "" && len(diag.Processes) == 0 {
+			return statusSection{title: "Child Processes"}
+		}
+		return statusSection{
+			title: "Child Processes",
+			rows:  []statusRow{{"Status", "Unsupported on this platform"}},
+		}
+	}
+	if diag.Error != "" {
+		return statusSection{
+			title: "Child Processes",
+			rows:  []statusRow{{"Error", diag.Error}},
+		}
+	}
+	if len(diag.Processes) == 0 {
+		return statusSection{
+			title: "Child Processes",
+			rows:  []statusRow{{"Active", fmt.Sprintf("None (root pid %d)", diag.RootPID)}},
+		}
+	}
+	rows := make([]statusRow, 0, len(diag.Processes)+1)
+	rows = append(rows, statusRow{"Active", fmt.Sprintf("%d (root pid %d · press s to signal)", len(diag.Processes), diag.RootPID)})
+	for _, p := range diag.Processes {
+		rows = append(rows, statusRow{
+			label: fmt.Sprintf("pid %d", p.PID),
+			value: fmt.Sprintf("[%s] d=%d · %.1f%% CPU · %s · %s · %s",
+				p.Category,
+				p.Depth,
+				p.CPUPercent,
+				humanize.Bytes(p.RSSBytes),
+				formatDoctorElapsed(p.ElapsedMs),
+				cmp.Or(p.Command, "(unknown)"),
+			),
+		})
+	}
+	return statusSection{title: "Child Processes", rows: rows}
+}
+
+func formatDoctorElapsed(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	d := (time.Duration(ms) * time.Millisecond).Truncate(time.Second)
+	if d < time.Second {
+		return "<1s"
+	}
+	return d.String()
 }
 
 func slicesNonEmpty(values ...string) []string {

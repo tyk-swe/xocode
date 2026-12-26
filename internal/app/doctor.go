@@ -55,29 +55,30 @@ type DoctorFixSummary struct {
 }
 
 type DoctorReport struct {
-	HomeDir              string                  `json:"homeDir"`
-	ConfigPath           string                  `json:"configPath"`
-	DBPath               string                  `json:"dbPath"`
-	DBSizeBytes          int64                   `json:"dbSizeBytes"`
-	IntegrityCheck       string                  `json:"integrityCheck"`
-	Healthy              bool                    `json:"healthy"`
-	HealthIssues         []string                `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus         `json:"git"`
-	Providers            []DoctorProviderSummary `json:"providers"`
-	ProjectCount         int                     `json:"projectCount"`
-	ThreadCount          int                     `json:"threadCount"`
-	ArchivedThreadCount  int                     `json:"archivedThreadCount"`
-	DeletedThreadCount   int                     `json:"deletedThreadCount"`
-	EventCount           int64                   `json:"eventCount"`
-	ReceiptCount         int64                   `json:"receiptCount"`
-	OutboxCounts         map[string]int64        `json:"outboxCounts"`
-	WorkflowRunCount     int64                   `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                `json:"orphanAttachments,omitempty"`
-	Host                 service.HostHealth      `json:"host"`
-	LastPrune            *PruneResult            `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary        `json:"fix"`
+	HomeDir              string                     `json:"homeDir"`
+	ConfigPath           string                     `json:"configPath"`
+	DBPath               string                     `json:"dbPath"`
+	DBSizeBytes          int64                      `json:"dbSizeBytes"`
+	IntegrityCheck       string                     `json:"integrityCheck"`
+	Healthy              bool                       `json:"healthy"`
+	HealthIssues         []string                   `json:"healthIssues,omitempty"`
+	Git                  DoctorGitStatus            `json:"git"`
+	Providers            []DoctorProviderSummary    `json:"providers"`
+	ProjectCount         int                        `json:"projectCount"`
+	ThreadCount          int                        `json:"threadCount"`
+	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
+	DeletedThreadCount   int                        `json:"deletedThreadCount"`
+	EventCount           int64                      `json:"eventCount"`
+	ReceiptCount         int64                      `json:"receiptCount"`
+	OutboxCounts         map[string]int64           `json:"outboxCounts"`
+	WorkflowRunCount     int64                      `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
+	Host                 service.HostHealth         `json:"host"`
+	Processes            service.ProcessDiagnostics `json:"processes"`
+	LastPrune            *PruneResult               `json:"lastPrune,omitempty"`
+	Fix                  DoctorFixSummary           `json:"fix"`
 }
 
 func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
@@ -96,6 +97,7 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		OutboxCounts:         map[string]int64{},
 		OrphanCheckpointRefs: []OrphanCheckpointRef{},
 		Host:                 a.HostHealth(),
+		Processes:            service.SampleCurrentProcessDiagnostics(),
 	}
 	if a.pruner != nil {
 		report.LastPrune = a.pruner.LastResult()
@@ -227,6 +229,10 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	}
 
 	return report, nil
+}
+
+func (a *App) SignalProcess(_ context.Context, input service.SignalProcessInput) (service.SignalProcessResult, error) {
+	return service.SignalDescendantProcess(os.Getpid(), input)
 }
 
 func probeGitStatus(ctx context.Context) DoctorGitStatus {
@@ -386,6 +392,13 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			DiskAvailableBytes:   report.Host.DiskAvailableBytes,
 			DiskUsedPercent:      report.Host.DiskUsedPercent,
 			Warnings:             hostWarnings,
+		},
+		Processes: service.ProcessDiagnostics{
+			RootPID:   report.Processes.RootPID,
+			SampledAt: report.Processes.SampledAt,
+			Supported: report.Processes.Supported,
+			Error:     report.Processes.Error,
+			Processes: slices.Clone(report.Processes.Processes),
 		},
 		LastPrune: lastPrune,
 		Fix: tui.DoctorFixSummary{

@@ -13,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -62,6 +63,7 @@ const DiscoverAllProviderModels Method[Empty, []app.DiscoveredProviderModels] = 
 const DiscoverProviderModelsFor Method[domain.ProviderInstanceID, Pair[provider.ProbeResult, string]] = "DiscoverProviderModelsFor"
 const Doctor Method[bool, app.DoctorReport] = "Doctor"
 const InspectHealth Method[Empty, app.DoctorReport] = "InspectHealth"
+const SignalProcess Method[service.SignalProcessInput, service.SignalProcessResult] = "SignalProcess"
 const EnsureProject Method[string, Pair[domain.Project, bool]] = "EnsureProject"
 
 type FindWorkflowWaitInput struct {

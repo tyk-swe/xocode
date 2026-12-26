@@ -240,6 +240,7 @@ func (t *ClientTerminals) Create(req TerminalCreateRequest) (*TerminalCreateResp
 		t.mu.Unlock()
 		return nil, NewRPCError(ErrCodeInternalError, fmt.Sprintf("start terminal command %q: %v", command, err))
 	}
+	proc.RegisterCategory(mp.PID(), proc.CategoryTerminalRoot)
 
 	mt := &managedTerminal{
 		id:     id,
@@ -249,6 +250,7 @@ func (t *ClientTerminals) Create(req TerminalCreateRequest) (*TerminalCreateResp
 	}
 	go func() {
 		<-mp.Done()
+		proc.UnregisterCategory(mp.PID())
 		status := terminalExitStatusFromError(mp.Err())
 		mt.mu.Lock()
 		mt.exitStatus = status

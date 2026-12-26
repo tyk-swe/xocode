@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -273,29 +274,30 @@ type DoctorPruneSummary struct {
 }
 
 type DoctorReport struct {
-	HomeDir              string                  `json:"homeDir"`
-	ConfigPath           string                  `json:"configPath"`
-	DBPath               string                  `json:"dbPath"`
-	DBSizeBytes          int64                   `json:"dbSizeBytes"`
-	IntegrityCheck       string                  `json:"integrityCheck"`
-	Healthy              bool                    `json:"healthy"`
-	HealthIssues         []string                `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus         `json:"git"`
-	Providers            []DoctorProviderSummary `json:"providers"`
-	ProjectCount         int                     `json:"projectCount"`
-	ThreadCount          int                     `json:"threadCount"`
-	ArchivedThreadCount  int                     `json:"archivedThreadCount"`
-	DeletedThreadCount   int                     `json:"deletedThreadCount"`
-	EventCount           int64                   `json:"eventCount"`
-	ReceiptCount         int64                   `json:"receiptCount"`
-	OutboxCounts         map[string]int64        `json:"outboxCounts"`
-	WorkflowRunCount     int64                   `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                `json:"orphanAttachments,omitempty"`
-	Host                 DoctorHostHealth        `json:"host"`
-	LastPrune            *DoctorPruneSummary     `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary        `json:"fix"`
+	HomeDir              string                     `json:"homeDir"`
+	ConfigPath           string                     `json:"configPath"`
+	DBPath               string                     `json:"dbPath"`
+	DBSizeBytes          int64                      `json:"dbSizeBytes"`
+	IntegrityCheck       string                     `json:"integrityCheck"`
+	Healthy              bool                       `json:"healthy"`
+	HealthIssues         []string                   `json:"healthIssues,omitempty"`
+	Git                  DoctorGitStatus            `json:"git"`
+	Providers            []DoctorProviderSummary    `json:"providers"`
+	ProjectCount         int                        `json:"projectCount"`
+	ThreadCount          int                        `json:"threadCount"`
+	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
+	DeletedThreadCount   int                        `json:"deletedThreadCount"`
+	EventCount           int64                      `json:"eventCount"`
+	ReceiptCount         int64                      `json:"receiptCount"`
+	OutboxCounts         map[string]int64           `json:"outboxCounts"`
+	WorkflowRunCount     int64                      `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
+	Host                 DoctorHostHealth           `json:"host"`
+	Processes            service.ProcessDiagnostics `json:"processes"`
+	LastPrune            *DoctorPruneSummary        `json:"lastPrune,omitempty"`
+	Fix                  DoctorFixSummary           `json:"fix"`
 }
 
 type Backend interface {
@@ -330,6 +332,7 @@ type Backend interface {
 	AddPermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error)
 	RemovePermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error)
 	Doctor(ctx context.Context, fix bool) (DoctorReport, error)
+	SignalProcess(ctx context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error)
 	ListACPRegistryAgents(ctx context.Context) ([]ACPRegistryAgent, error)
 	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)
 	PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error)

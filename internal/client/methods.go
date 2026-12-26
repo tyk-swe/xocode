@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usage"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -70,6 +71,10 @@ func (c *Client) Doctor(ctx context.Context, fix bool) (app.DoctorReport, error)
 		return rpc.InspectHealth.Invoke(ctx, c, rpc.Empty{})
 	}
 	return rpc.Doctor.Invoke(ctx, c, fix)
+}
+
+func (c *Client) SignalProcess(ctx context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error) {
+	return rpc.SignalProcess.Invoke(ctx, c, in)
 }
 
 func (c *Client) EnsureProject(ctx context.Context, dir string) (domain.Project, bool, error) {
@@ -419,6 +424,10 @@ func (c *UI) Doctor(ctx context.Context, fix bool) (tui.DoctorReport, error) {
 		return tui.DoctorReport{}, err
 	}
 	return app.DoctorReportForTUI(report), nil
+}
+
+func (c *UI) SignalProcess(ctx context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error) {
+	return c.Client.SignalProcess(ctx, in)
 }
 
 func (c *UI) ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]tui.WorkflowOverview, error) {

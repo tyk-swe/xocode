@@ -11,7 +11,9 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/service"
 )
 
 func TestConnectDialogStatesAndInstallFlow(t *testing.T) {
@@ -389,6 +391,143 @@ func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {
 
 	m = sendKey(t, m, press('c'))
 	assertScreen(t, m, []string{"Connect provider", "Demo Agent"}, nil)
+}
+
+func TestDoctorDialogHostHealthProcessesAndGuardedSignal(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.doctorReport = DoctorReport{
+		ConfigPath:     "/home/user/.xocode/config.toml",
+		DBPath:         "/home/user/.xocode/xocode.db",
+		DBSizeBytes:    32768,
+		IntegrityCheck: "ok",
+		Healthy:        true,
+		Git:            DoctorGitStatus{Available: true, Version: "2.45.0", Path: "/usr/bin/git"},
+		Host: DoctorHostHealth{
+			CPUCores:             8,
+			CPULoad1m:            18.5,
+			MemoryTotalBytes:     16 << 30,
+			MemoryAvailableBytes: 1 << 30,
+			MemoryUsedPercent:    93.8,
+			DiskTotalBytes:       100 << 30,
+			DiskAvailableBytes:   20 << 30,
+			DiskUsedPercent:      80.0,
+			Warnings: []DoctorResourceWarning{
+				{Resource: "memory", Severity: "warning", Message: "Host memory pressure high: 93.8% used"},
+			},
+		},
+		Processes: service.ProcessDiagnostics{
+			RootPID:   1000,
+			Supported: true,
+			Processes: []service.ProcessInfo{
+				{
+					PID:         2042,
+					ParentPID:   1000,
+					StartTimeMs: 1700000123456,
+					Command:     "claude --acp --stdio",
+					CPUPercent:  74.5,
+					RSSBytes:    512 << 20,
+					ElapsedMs:   95_000,
+					Depth:       1,
+					Category:    proc.CategoryProviderRoot,
+				},
+				{
+					PID:         2099,
+					ParentPID:   1000,
+					StartTimeMs: 1700000129999,
+					Command:     "bash -c npm test",
+					CPUPercent:  12.0,
+					RSSBytes:    64 << 20,
+					ElapsedMs:   15_000,
+					Depth:       1,
+					Category:    proc.CategoryTerminalRoot,
+				},
+			},
+		},
+	}
+	fb.signalProcessFn = func(in service.SignalProcessInput) (service.SignalProcessResult, error) {
+		return service.SignalProcessResult{
+			PID:      in.PID,
+			Signal:   in.Signal,
+			Signaled: true,
+			Snapshot: service.ProcessDiagnostics{
+				RootPID:   1000,
+				Supported: true,
+				Processes: []service.ProcessInfo{
+					{
+						PID:         2099,
+						ParentPID:   1000,
+						StartTimeMs: 1700000129999,
+						Command:     "bash -c npm test",
+						CPUPercent:  12.0,
+						RSSBytes:    64 << 20,
+						ElapsedMs:   16_000,
+						Depth:       1,
+						Category:    proc.CategoryTerminalRoot,
+					},
+				},
+			},
+		}, nil
+	}
+
+	m := bootModel(t, fb, 130, 42)
+	defer m.Close()
+
+	m = typeText(t, m, "/doctor")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{
+		"Doctor",
+		"Host",
+		"8 cores",
+		"Host memory pressure high",
+		"Child Processes",
+		"pid 2042",
+		"provider-root",
+		"claude",
+		"signal s",
+	}, nil)
+
+	m = sendKey(t, m, press('s'))
+	assertScreen(t, m, []string{"Signal child process", "pid 2042", "claude --acp --stdio"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Signal process 2042?", "Send SIGTERM", "Send SIGKILL", "Cancel"}, nil)
+
+	fb.mu.Lock()
+	callsBeforeConfirm := len(fb.signalProcessCalls)
+	fb.mu.Unlock()
+	if callsBeforeConfirm != 0 {
+		t.Fatalf("expected 0 signal calls before confirmation, got %d", callsBeforeConfirm)
+	}
+
+	// Select Cancel (index 2)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	fb.mu.Lock()
+	callsAfterCancel := len(fb.signalProcessCalls)
+	fb.mu.Unlock()
+	if callsAfterCancel != 0 {
+		t.Fatalf("expected 0 signal calls after Cancel, got %d", callsAfterCancel)
+	}
+
+	// Open picker again, pick pid 2042, and confirm Send SIGTERM
+	m = sendKey(t, m, press('s'))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Signal process 2042?", "Send SIGTERM"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	fb.mu.Lock()
+	gotCalls := append([]service.SignalProcessInput(nil), fb.signalProcessCalls...)
+	fb.mu.Unlock()
+	if len(gotCalls) != 1 {
+		t.Fatalf("expected 1 signal call after confirmation, got %d", len(gotCalls))
+	}
+	if gotCalls[0].PID != 2042 || gotCalls[0].StartTimeMs != 1700000123456 || gotCalls[0].Signal != proc.SignalTerm {
+		t.Fatalf("unexpected signal call: %+v", gotCalls[0])
+	}
+	assertScreen(t, m, []string{"Sent SIGTERM to pid 2042", "1 (root pid 1000", "pid 2099"}, []string{"provider-root"})
 }
 
 func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) {

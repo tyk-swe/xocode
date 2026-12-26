@@ -31,6 +31,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/codex"
 	"github.com/tyk-swe/xocode/internal/scheduler"
+	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
@@ -156,6 +157,8 @@ type fakeBackend struct {
 	doctorReport          DoctorReport
 	doctorErr             error
 	doctorCalls           []bool
+	signalProcessFn       func(in service.SignalProcessInput) (service.SignalProcessResult, error)
+	signalProcessCalls    []service.SignalProcessInput
 	registryAgents        []ACPRegistryAgent
 	registryErr           error
 	listRegistryCalls     int
@@ -1606,6 +1609,17 @@ func (f *fakeBackend) Doctor(_ context.Context, fix bool) (DoctorReport, error) 
 		report.Fix.Vacuumed = true
 	}
 	return report, nil
+}
+
+func (f *fakeBackend) SignalProcess(_ context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error) {
+	f.mu.Lock()
+	f.signalProcessCalls = append(f.signalProcessCalls, in)
+	fn := f.signalProcessFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return service.SignalProcessResult{PID: in.PID, Signal: in.Signal, Signaled: true}, nil
 }
 
 func (f *fakeBackend) ListACPRegistryAgents(_ context.Context) ([]ACPRegistryAgent, error) {

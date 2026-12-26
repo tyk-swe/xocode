@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 const defaultPipeDrainGrace = 250 * time.Millisecond
@@ -232,6 +234,15 @@ func SpawnLineProcess(cfg LineProcessConfig) (*LineProcess, error) {
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
 		return nil, fmt.Errorf("spawn %s (%s): %w", cfg.Name, binary, err)
+	}
+	if cmd.Process != nil {
+		pid := cmd.Process.Pid
+		proc.RegisterCategory(pid, proc.CategoryProviderRoot)
+		origWait := wait
+		wait = func() error {
+			defer proc.UnregisterCategory(pid)
+			return origWait()
+		}
 	}
 
 	p := &LineProcess{
