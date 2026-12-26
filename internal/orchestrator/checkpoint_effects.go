@@ -491,7 +491,7 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 	if err != nil {
 		return failRollback(err.Error())
 	}
-	if !adapter.Capabilities().CanRollbackWithConversation() {
+	if eff.Request.ShouldRestoreConversation() && !adapter.Capabilities().CanRollbackWithConversation() {
 		return failRollback(fmt.Sprintf("provider %s cannot roll back conversation", proj.Thread.ProviderInstanceID))
 	}
 	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
@@ -519,6 +519,14 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 		if !isoRes.Isolated {
 			return failRollback(isoRes.Err().Error())
 		}
+	}
+
+	if !eff.Request.ShouldRestoreConversation() {
+		if err := w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil); err != nil {
+			return err
+		}
+		keepLease = true
+		return nil
 	}
 
 	targetOrd := targetCP.OrdinalWithinScope
@@ -611,12 +619,13 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 func (w *Checkpoints) queueRollbackFinish(ctx context.Context, eff domain.OutboxEffect, requestID domain.CommandID, checkpointID domain.CheckpointID, rewound *domain.ProviderThreadID) error {
 	_, err := w.amendThread(context.WithoutCancel(ctx), eff.ThreadID, domain.CommandID(fmt.Sprintf("cmd_rb_finish_%s", eff.ID)), domain.CmdCheckpointRollback, func(change *threadChange) error {
 		change.addEffect(requestID, domain.OutboxEffectRequest{
-			Type:             domain.EffectCheckpointRollbackFinish,
-			CheckpointID:     &checkpointID,
-			ScopeID:          eff.Request.ScopeID,
-			RestoreFiles:     eff.Request.RestoreFiles,
-			ProviderThreadID: rewound,
-			Detail:           eff.Request.Detail,
+			Type:                domain.EffectCheckpointRollbackFinish,
+			CheckpointID:        &checkpointID,
+			ScopeID:             eff.Request.ScopeID,
+			RestoreFiles:        eff.Request.RestoreFiles,
+			RestoreConversation: clonePtr(eff.Request.RestoreConversation),
+			ProviderThreadID:    rewound,
+			Detail:              eff.Request.Detail,
 		})
 		return nil
 	})
@@ -631,6 +640,24 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || eff.Request.CheckpointID == nil {
 		return err
 	}
+	reqID := eff.CommandID
+	if proj.Thread.RollbackRequestID != nil {
+		reqID = *proj.Thread.RollbackRequestID
+	}
+	failID := domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID))
+	failRollback := func(msg string) error {
+		_, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackFailCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: failID,
+				ThreadID:  eff.ThreadID,
+				Type:      domain.CmdCheckpointRollbackFail,
+			},
+			RequestID: reqID,
+			Message:   msg,
+		})
+		return err
+	}
+
 	targetCP := findCheckpoint(&proj, *eff.Request.CheckpointID)
 	if targetCP == nil {
 		return fmt.Errorf("checkpoint %s not found", *eff.Request.CheckpointID)
@@ -644,6 +671,16 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 			return errWorkspaceLeaseBusy
 		}
 	}
+	if !eff.Request.ShouldRestoreConversation() && eff.Request.RestoreFiles && eff.Request.Detail != "force" {
+		requireWorktree := eff.Request.Detail == "require_worktree"
+		isoRes, isoErr := w.CheckRollbackIsolation(ctx, proj.Thread.ID, requireWorktree)
+		if isoErr != nil {
+			return failRollback(isoErr.Error())
+		}
+		if !isoRes.Isolated {
+			return failRollback(isoRes.Err().Error())
+		}
+	}
 	snapshot := w.checkpoints != nil && targetCP.Ref != ""
 	completeID := domain.CommandID(fmt.Sprintf("cmd_rb_done_%s", eff.ID))
 	_, completed, err := w.store.Receipts().GetByCommandID(ctx, completeID)
@@ -654,13 +691,27 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 		if proj.Thread.RollbackRequestID == nil {
 			return nil
 		}
+		var redoRef domain.CheckpointRef
 		if snapshot && eff.Request.RestoreFiles {
 			if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
-				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref)); err != nil {
-					return fmt.Errorf("workspace restore failed after provider rollback: %w", err)
+				if _, err := w.checkpoints.CaptureRedoMulti(ctx, repos, string(proj.Thread.ID)); err != nil {
+					return fmt.Errorf("pre-rollback redo snapshot failed: %w", err)
 				}
-			} else if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
-				return fmt.Errorf("workspace restore failed after provider rollback: %w", err)
+				if ref, refErr := checkpoint.RedoRefName(string(proj.Thread.ID)); refErr == nil {
+					redoRef = domain.CheckpointRef(ref)
+				}
+				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref)); err != nil {
+					return fmt.Errorf("workspace restore failed: %w", err)
+				}
+			} else {
+				captured, err := w.checkpoints.CaptureRedo(ctx, cwd, string(proj.Thread.ID))
+				if err != nil {
+					return fmt.Errorf("pre-rollback redo snapshot failed: %w", err)
+				}
+				redoRef = domain.CheckpointRef(captured.Ref)
+				if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
+					return fmt.Errorf("workspace restore failed: %w", err)
+				}
 			}
 		}
 		scopeID := targetCP.ScopeID
@@ -681,18 +732,129 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 			ScopeID:                 scopeID,
 			CheckpointID:            targetCP.ID,
 			RestoredRef:             restoredRef,
+			RedoRef:                 redoRef,
+			RestoreFiles:            eff.Request.RestoreFiles,
+			RestoreConversation:     clonePtr(eff.Request.RestoreConversation),
 			RewoundProviderThreadID: eff.Request.ProviderThreadID,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.OutboxEffect) error {
+	leaseKey := string(eff.CommandID)
+	defer w.leases.Release(leaseKey)
+
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil {
+		return err
+	}
+	reqID := eff.CommandID
+	if proj.Thread.RollbackRequestID != nil {
+		reqID = *proj.Thread.RollbackRequestID
+	}
+	failID := domain.CommandID(fmt.Sprintf("cmd_redo_fail_%s", eff.ID))
+	failRedo := func(msg string) error {
+		_, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRedoFailCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: failID,
+				ThreadID:  eff.ThreadID,
+				Type:      domain.CmdCheckpointRedoFail,
+			},
+			RequestID: reqID,
+			Message:   msg,
+		})
+		return err
+	}
+
+	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	if err != nil {
+		return failRedo(err.Error())
+	}
+	if eff.Request.RestoreFiles {
+		if _, ok := w.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
+			return errWorkspaceLeaseBusy
+		}
+		if eff.Request.Detail != "force" {
+			requireWorktree := eff.Request.Detail == "require_worktree"
+			isoRes, isoErr := w.CheckRollbackIsolation(ctx, proj.Thread.ID, requireWorktree)
+			if isoErr != nil {
+				return failRedo(isoErr.Error())
+			}
+			if !isoRes.Isolated {
+				return failRedo(isoRes.Err().Error())
+			}
+		}
+	}
+
+	completeID := domain.CommandID(fmt.Sprintf("cmd_redo_done_%s", eff.ID))
+	_, completed, err := w.store.Receipts().GetByCommandID(ctx, completeID)
+	if err != nil {
+		return err
+	}
+	if !completed {
+		if proj.Thread.RollbackRequestID == nil {
+			return nil
+		}
+		redo := proj.Thread.RollbackRedo
+		if redo == nil {
+			return failRedo("no rollback available to redo")
+		}
+		if w.checkpoints != nil && redo.RestoredFiles && redo.RedoRef != "" {
+			if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(redo.RedoRef)); err != nil {
+					return failRedo(fmt.Sprintf("redo workspace restore failed: %v", err))
+				}
+			} else if err := w.checkpoints.RestoreRef(ctx, cwd, string(redo.RedoRef)); err != nil {
+				return failRedo(fmt.Sprintf("redo workspace restore failed: %v", err))
+			}
+		}
+		if _, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRedoCompleteCommand{
+			BaseCommand: domain.BaseCommand{
+				CommandID: completeID,
+				ThreadID:  eff.ThreadID,
+				Type:      domain.CmdCheckpointRedoComplete,
+			},
+			RequestID: *proj.Thread.RollbackRequestID,
 		}); err != nil {
 			return err
 		}
 	}
 	if w.checkpoints != nil {
 		if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
-			_, _ = w.checkpoints.DeleteRefsAfterMulti(ctx, repos, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+			_ = w.checkpoints.DeleteRedoRefMulti(ctx, repos, string(proj.Thread.ID))
 		} else {
-			_, _ = w.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), targetCP.OrdinalWithinScope)
+			_ = w.checkpoints.DeleteRedoRef(ctx, cwd, string(proj.Thread.ID))
 		}
 	}
+	return nil
+}
+
+func (w *Checkpoints) handleCheckpointRedoPrune(ctx context.Context, eff domain.OutboxEffect) error {
+	if w.checkpoints == nil {
+		return nil
+	}
+	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	if err != nil || !ok || proj.Thread.DeletedAt != nil {
+		return err
+	}
+	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	if err != nil {
+		return nil
+	}
+	if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+		if eff.Request.KeepOrdinal != nil {
+			_, _ = w.checkpoints.DeleteRefsAfterMulti(ctx, repos, string(proj.Thread.ID), *eff.Request.KeepOrdinal)
+		}
+		_ = w.checkpoints.DeleteRedoRefMulti(ctx, repos, string(proj.Thread.ID))
+		return nil
+	}
+	if eff.Request.KeepOrdinal != nil {
+		_, _ = w.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), *eff.Request.KeepOrdinal)
+	}
+	_ = w.checkpoints.DeleteRedoRef(ctx, cwd, string(proj.Thread.ID))
 	return nil
 }
 

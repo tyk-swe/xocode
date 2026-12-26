@@ -63,6 +63,10 @@ const (
 	EventCheckpointRollbackRequested EventType = "checkpoint.rollback-requested"
 	EventCheckpointRollbackCompleted EventType = "checkpoint.rollback-completed"
 	EventCheckpointRollbackFailed    EventType = "checkpoint.rollback-failed"
+	EventCheckpointRedoRequested     EventType = "checkpoint.redo-requested"
+	EventCheckpointRedoCompleted     EventType = "checkpoint.redo-completed"
+	EventCheckpointRedoFailed        EventType = "checkpoint.redo-failed"
+	EventCheckpointRedoCleared       EventType = "checkpoint.redo-cleared"
 
 	EventContextHandoffUpdated  EventType = "context-handoff.updated"
 	EventContextTransferCreated EventType = "context-transfer.created"
@@ -115,6 +119,8 @@ const (
 	EffectProviderThreadRollback      OutboxEffectType = "provider-thread.rollback"
 	EffectCheckpointCapture           OutboxEffectType = "checkpoint.capture"
 	EffectCheckpointRollbackFinish    OutboxEffectType = "checkpoint.rollback-finish"
+	EffectCheckpointRedo              OutboxEffectType = "checkpoint.redo"
+	EffectCheckpointRedoPrune         OutboxEffectType = "checkpoint.redo-prune"
 	EffectDelegatedTasksStop          OutboxEffectType = "delegated-tasks.stop"
 	EffectAttachmentCleanup           OutboxEffectType = "attachment.cleanup"
 	EffectThreadContentPurge          OutboxEffectType = "thread-content.purge"
@@ -163,6 +169,8 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectProviderSessionDetach,
 	EffectCheckpointCapture,
 	EffectCheckpointRollbackFinish,
+	EffectCheckpointRedo,
+	EffectCheckpointRedoPrune,
 	EffectDelegatedTasksStop,
 	EffectDelegatedTasksTighten,
 	EffectSubagentDeliver,
@@ -206,9 +214,11 @@ type OutboxEffectRequest struct {
 	Attachments       []ChatAttachment    `json:"attachments,omitempty"`
 	AnswerAttachments map[string][]string `json:"answerAttachments,omitempty"`
 
-	CheckpointID *CheckpointID      `json:"checkpointId,omitempty"`
-	ScopeID      *CheckpointScopeID `json:"scopeId,omitempty"`
-	RestoreFiles bool               `json:"restoreFiles,omitempty"`
+	CheckpointID        *CheckpointID      `json:"checkpointId,omitempty"`
+	ScopeID             *CheckpointScopeID `json:"scopeId,omitempty"`
+	RestoreFiles        bool               `json:"restoreFiles,omitempty"`
+	RestoreConversation *bool              `json:"restoreConversation,omitempty"`
+	KeepOrdinal         *int               `json:"keepOrdinal,omitempty"`
 
 	SubagentID   *NodeID `json:"subagentId,omitempty"`
 	NativeTaskID string  `json:"nativeTaskId,omitempty"`
@@ -223,6 +233,10 @@ type OutboxEffectRequest struct {
 	HookEvent              LifecycleHookEvent `json:"hookEvent,omitempty"`
 	TurnItemID             *TurnItemID        `json:"turnItemId,omitempty"`
 	HookContinueCheckpoint bool               `json:"hookContinueCheckpoint,omitempty"`
+}
+
+func (r OutboxEffectRequest) ShouldRestoreConversation() bool {
+	return r.RestoreConversation == nil || *r.RestoreConversation
 }
 
 type OutboxEffectStatus string

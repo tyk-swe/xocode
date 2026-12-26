@@ -69,6 +69,14 @@ func RefName(threadID string, ordinal int) (string, error) {
 	return fmt.Sprintf("%s/%s/%d", CheckpointRefsPrefix, threadID, ordinal), nil
 }
 
+func RedoRefName(threadID string) (string, error) {
+	prefix, err := RefPrefix(threadID)
+	if err != nil {
+		return "", err
+	}
+	return prefix + "/redo", nil
+}
+
 func ParseRefOrdinal(threadID, ref string) (int, bool) {
 	prefix, err := RefPrefix(threadID)
 	if err != nil {

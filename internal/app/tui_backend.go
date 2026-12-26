@@ -140,7 +140,7 @@ func (b *TUIBackend) DiffThread(ctx context.Context, threadID domain.ThreadID, i
 }
 
 func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {
-	receipt, err := b.app.RollbackCheckpoint(ctx, input.ThreadID, input.ScopeID, input.CheckpointID, input.RestoreFiles, input.Force)
+	receipt, err := b.app.RollbackCheckpoint(ctx, input.ThreadID, input.ScopeID, input.CheckpointID, input.RestoreFiles, input.ShouldRestoreConversation(), input.Force)
 	if err != nil {
 		return err
 	}
@@ -153,6 +153,24 @@ func (b *TUIBackend) RollbackCheckpoint(ctx context.Context, input tui.RollbackC
 	}
 	if failed := proj.Thread.RollbackFailure; failed != nil && failed.RequestID == receipt.CommandID {
 		return fmt.Errorf("revert failed: %s", failed.Message)
+	}
+	return nil
+}
+
+func (b *TUIBackend) RedoCheckpoint(ctx context.Context, input tui.RedoCheckpointInput) error {
+	receipt, err := b.app.RedoCheckpoint(ctx, input.ThreadID, input.Force)
+	if err != nil {
+		return err
+	}
+	if err := b.app.WaitEffects(ctx, receipt.CommandID); err != nil {
+		return err
+	}
+	proj, err := b.GetThread(ctx, input.ThreadID)
+	if err != nil {
+		return err
+	}
+	if failed := proj.Thread.RollbackFailure; failed != nil && failed.RequestID == receipt.CommandID {
+		return fmt.Errorf("redo failed: %s", failed.Message)
 	}
 	return nil
 }

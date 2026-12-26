@@ -448,6 +448,30 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 	}); err != nil {
 		return "", err
 	}
+	if proj.Thread.RollbackRedo != nil {
+		var keepOrdinal *int
+		hasStale := false
+		maxOrd := -1
+		for _, cp := range proj.Checkpoints {
+			if cp.Status == domain.CheckpointStatusStale {
+				hasStale = true
+				continue
+			}
+			maxOrd = max(maxOrd, cp.OrdinalWithinScope)
+		}
+		if hasStale && maxOrd >= 0 {
+			keepOrdinal = &maxOrd
+		}
+		if err := change.emit(domain.EventCheckpointRedoCleared, CheckpointRedoClearedPayload{
+			Reason: "new_run_started",
+		}, &runID, nil); err != nil {
+			return "", err
+		}
+		change.addEffect(cmdID, domain.OutboxEffectRequest{
+			Type:        domain.EffectCheckpointRedoPrune,
+			KeepOrdinal: keepOrdinal,
+		})
+	}
 	change.addEffect(cmdID, domain.OutboxEffectRequest{
 		Type:      launch,
 		RunID:     &runID,

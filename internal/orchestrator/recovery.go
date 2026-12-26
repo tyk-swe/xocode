@@ -84,7 +84,7 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 		if eff.Request.Type == domain.EffectCheckpointCapture && eff.Request.RunID != nil {
 			pendingCheckpointByRun[*eff.Request.RunID] = true
 		}
-		if eff.Request.Type == domain.EffectCheckpointRollbackFinish {
+		if eff.Request.Type == domain.EffectCheckpointRollbackFinish || eff.Request.Type == domain.EffectCheckpointRedo {
 			hasPendingRollback = true
 		}
 	}

@@ -223,7 +223,10 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.ResumeWorkflow(lifetime, in)
 	})
 	handle(mux, rpc.RollbackCheckpoint, func(ctx context.Context, in rpc.RollbackCheckpointInput) (domain.CommandReceipt, error) {
-		return a.RollbackCheckpoint(ctx, in.ID, in.Scope, in.Checkpoint, in.Restore, in.Force)
+		return a.RollbackCheckpoint(ctx, in.ID, in.Scope, in.Checkpoint, in.Restore, in.ShouldRestoreConversation(), in.Force)
+	})
+	handle(mux, rpc.RedoCheckpoint, func(ctx context.Context, in rpc.RedoCheckpointInput) (domain.CommandReceipt, error) {
+		return a.RedoCheckpoint(ctx, in.ID, in.Force)
 	})
 	handle(mux, rpc.SendPrompt, func(ctx context.Context, in app.MessageInput) (orchestrator.SendMessageResult, error) {
 		return a.SendPrompt(ctx, in)
@@ -322,6 +325,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	})
 	handle(mux, rpc.UIRollbackCheckpoint, func(ctx context.Context, in tui.RollbackCheckpointInput) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.RollbackCheckpoint(ctx, in)
+	})
+	handle(mux, rpc.UIRedoCheckpoint, func(ctx context.Context, in tui.RedoCheckpointInput) (rpc.Empty, error) {
+		return rpc.Empty{}, backend.RedoCheckpoint(ctx, in)
 	})
 	handle(mux, rpc.UIListProviders, func(ctx context.Context, in rpc.Empty) ([]provider.ProbeResult, error) {
 		return backend.ListProviders(ctx)

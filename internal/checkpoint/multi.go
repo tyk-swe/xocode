@@ -44,6 +44,25 @@ func (s *Store) CaptureMulti(
 	return results, nil
 }
 
+func (s *Store) CaptureRedoMulti(
+	ctx context.Context,
+	repos []RepoTarget,
+	threadID string,
+) (map[string]*Checkpoint, error) {
+	if len(repos) == 0 {
+		return nil, fmt.Errorf("%w: no repositories to capture", ErrNotGitRepo)
+	}
+	results := make(map[string]*Checkpoint, len(repos))
+	for _, repo := range repos {
+		cp, err := s.CaptureRedo(ctx, repo.Dir, threadID)
+		if err != nil {
+			return nil, fmt.Errorf("redo snapshot capture repo %q: %w", repo.Name, err)
+		}
+		results[repo.Name] = cp
+	}
+	return results, nil
+}
+
 func (s *Store) DiffRefsMulti(
 	ctx context.Context,
 	repos []RepoTarget,
@@ -191,6 +210,18 @@ func (s *Store) DeleteRefsAfterMulti(ctx context.Context, repos []RepoTarget, th
 
 func (s *Store) DeleteThreadRefsMulti(ctx context.Context, repos []RepoTarget, threadID string) ([]string, error) {
 	return s.DeleteRefsAfterMulti(ctx, repos, threadID, -1)
+}
+
+func (s *Store) DeleteRedoRefMulti(ctx context.Context, repos []RepoTarget, threadID string) error {
+	for _, repo := range repos {
+		if err := s.DeleteRedoRef(ctx, repo.Dir, threadID); err != nil {
+			if errors.Is(err, ErrNotGitRepo) || errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 func filterDiffOptsForRepo(repoName string, opts []DiffOption, cfg diffConfig) ([]DiffOption, bool) {

@@ -572,10 +572,25 @@ func (a *App) DiffThread(ctx context.Context, id domain.ThreadID, opts ...checkp
 	return a.engine.Checkpoints.DiffThread(ctx, id, opts...)
 }
 
-func (a *App) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restore, force bool) (domain.CommandReceipt, error) {
+func (a *App) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restoreFiles, restoreConversation, force bool) (domain.CommandReceipt, error) {
 	return a.engine.Checkpoints.RollbackToCheckpoint(
 		ctx,
-		domain.CheckpointRollbackCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdCheckpointRollback), ScopeID: scope, CheckpointID: cp, RestoreFiles: restore},
+		domain.CheckpointRollbackCommand{
+			BaseCommand:         domain.NewBaseCommand(id, domain.CmdCheckpointRollback),
+			ScopeID:             scope,
+			CheckpointID:        cp,
+			RestoreFiles:        restoreFiles,
+			RestoreConversation: &restoreConversation,
+		},
+		orchestrator.WithRequireWorktree(true),
+		orchestrator.WithForceRollback(force),
+	)
+}
+
+func (a *App) RedoCheckpoint(ctx context.Context, id domain.ThreadID, force bool) (domain.CommandReceipt, error) {
+	return a.engine.Checkpoints.RedoRollback(
+		ctx,
+		domain.CheckpointRedoCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdCheckpointRedo)},
 		orchestrator.WithRequireWorktree(true),
 		orchestrator.WithForceRollback(force),
 	)

@@ -255,8 +255,19 @@ func (c *Client) ResumeWorkflow(ctx context.Context, id domain.WorkflowRunID) (d
 	return rpc.ResumeWorkflow.Invoke(ctx, c, id)
 }
 
-func (c *Client) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restore bool, force bool) (domain.CommandReceipt, error) {
-	return rpc.RollbackCheckpoint.Invoke(ctx, c, rpc.RollbackCheckpointInput{ID: id, Scope: scope, Checkpoint: cp, Restore: restore, Force: force})
+func (c *Client) RollbackCheckpoint(ctx context.Context, id domain.ThreadID, scope domain.CheckpointScopeID, cp domain.CheckpointID, restoreFiles bool, restoreConversation bool, force bool) (domain.CommandReceipt, error) {
+	return rpc.RollbackCheckpoint.Invoke(ctx, c, rpc.RollbackCheckpointInput{
+		ID:                  id,
+		Scope:               scope,
+		Checkpoint:          cp,
+		Restore:             restoreFiles,
+		RestoreConversation: &restoreConversation,
+		Force:               force,
+	})
+}
+
+func (c *Client) RedoCheckpoint(ctx context.Context, id domain.ThreadID, force bool) (domain.CommandReceipt, error) {
+	return rpc.RedoCheckpoint.Invoke(ctx, c, rpc.RedoCheckpointInput{ID: id, Force: force})
 }
 
 func (c *Client) SendPrompt(ctx context.Context, in app.MessageInput) (orchestrator.SendMessageResult, error) {
@@ -410,6 +421,11 @@ func (c *UI) DiffThread(ctx context.Context, threadID domain.ThreadID, ignoreWhi
 
 func (c *UI) RollbackCheckpoint(ctx context.Context, input tui.RollbackCheckpointInput) error {
 	_, err := rpc.UIRollbackCheckpoint.Invoke(ctx, c, input)
+	return err
+}
+
+func (c *UI) RedoCheckpoint(ctx context.Context, input tui.RedoCheckpointInput) error {
+	_, err := rpc.UIRedoCheckpoint.Invoke(ctx, c, input)
 	return err
 }
 

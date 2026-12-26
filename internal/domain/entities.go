@@ -313,6 +313,7 @@ type AppThread struct {
 	CreationSource         CreationSource            `json:"creationSource"`
 	RollbackRequestID      *CommandID                `json:"rollbackRequestId,omitempty"`
 	RollbackFailure        *RollbackFailure          `json:"rollbackFailure,omitempty"`
+	RollbackRedo           *RollbackRedoSnapshot     `json:"rollbackRedo,omitempty"`
 	CreatedAt              time.Time                 `json:"createdAt"`
 	UpdatedAt              time.Time                 `json:"updatedAt"`
 	PinnedAt               *time.Time                `json:"pinnedAt,omitempty"`
@@ -340,6 +341,34 @@ func (t AppThread) IsIsolatedWorktree() bool {
 type RollbackFailure struct {
 	RequestID CommandID `json:"requestId"`
 	Message   string    `json:"message"`
+}
+
+type RedoRunState struct {
+	RunID          RunID     `json:"runId"`
+	PreviousStatus RunStatus `json:"previousStatus"`
+}
+
+type RedoPlanState struct {
+	PlanID         PlanID             `json:"planId"`
+	PreviousStatus PlanArtifactStatus `json:"previousStatus"`
+}
+
+type RedoCheckpointState struct {
+	CheckpointID   CheckpointID     `json:"checkpointId"`
+	PreviousStatus CheckpointStatus `json:"previousStatus"`
+}
+
+type RollbackRedoSnapshot struct {
+	RedoRef              CheckpointRef         `json:"redoRef,omitempty"`
+	ScopeID              CheckpointScopeID     `json:"scopeId,omitempty"`
+	TargetCheckpointID   CheckpointID          `json:"targetCheckpointId"`
+	TargetOrdinal        int                   `json:"targetOrdinal"`
+	RestoredFiles        bool                  `json:"restoredFiles"`
+	RestoredConversation bool                  `json:"restoredConversation"`
+	RolledBackRuns       []RedoRunState        `json:"rolledBackRuns,omitempty"`
+	SupersededPlans      []RedoPlanState       `json:"supersededPlans,omitempty"`
+	StaleCheckpoints     []RedoCheckpointState `json:"staleCheckpoints,omitempty"`
+	CreatedAt            time.Time             `json:"createdAt"`
 }
 
 type ContextTransferType string

@@ -569,8 +569,13 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	waitForSettledEffects(t, h, tid)
 	refs, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
 	check.NoError(t, err, "ListRefs after rollback")
-	if len(refs) != 2 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 {
-		t.Fatalf("expected refs [0, 1] after pruning ordinal 2, got %+v", refs)
+	if len(refs) != 3 || refs[0].Ordinal != 0 || refs[1].Ordinal != 1 || refs[2].Ordinal != 2 {
+		t.Fatalf("expected refs [0, 1, 2] preserved for redo until next run, got %+v", refs)
+	}
+	redoRef, err := checkpoint.RedoRefName(string(tid))
+	check.NoError(t, err, "RedoRefName")
+	if hasRedo, err := h.Checkpoints.HasRef(context.Background(), h.RepoDir, redoRef); err != nil || !hasRedo {
+		t.Fatalf("expected redo ref %s captured before rollback, hasRedo=%v err=%v", redoRef, hasRedo, err)
 	}
 
 	h.WriteFile("app.txt", "version 3\n")
@@ -578,6 +583,15 @@ func TestScenario5_CoordinatedRollback(t *testing.T) {
 	nextRun := h.WaitForRun(tid, *h.Send(tid, "Make a change after rollback").RunID)
 	if nextRun.CheckpointID == nil {
 		t.Fatal("expected a checkpoint for the turn after rollback")
+	}
+	waitForSettledEffects(t, h, tid)
+	if hasRedo, err := h.Checkpoints.HasRef(context.Background(), h.RepoDir, redoRef); err != nil || hasRedo {
+		t.Fatalf("expected redo ref pruned when next run started, hasRedo=%v err=%v", hasRedo, err)
+	}
+	refsAfterNext, err := h.Checkpoints.ListRefs(context.Background(), h.RepoDir, string(tid))
+	check.NoError(t, err, "ListRefs after next run")
+	if len(refsAfterNext) != 3 || refsAfterNext[0].Ordinal != 0 || refsAfterNext[1].Ordinal != 1 || refsAfterNext[2].Ordinal != 3 {
+		t.Fatalf("expected stale ordinal 2 pruned and new ordinal 3 captured, got %+v", refsAfterNext)
 	}
 	turnDiff, err := h.Engine.Checkpoints.DiffCheckpoint(context.Background(), tid, *nextRun.CheckpointID, false)
 	check.NoError(t, err, "diff after rollback")
@@ -5703,5 +5717,204 @@ func TestReactiveAsyncOverflowRolloverCappedToOneRetry(t *testing.T) {
 	}
 	if got := len(h.Mock.StartCalls()); got != 5 {
 		t.Fatalf("expected at most 2 StartTurn attempts for third run (5 total), got %d", got)
+	}
+}
+
+func TestFileOnlyRollbackOnProviderWithoutConversationRollbackAndRedo(t *testing.T) {
+	t.Parallel()
+	caps := mock.DefaultCapabilities()
+	caps.Threads.CanRollbackThread = false
+	caps.Checkpointing.ProviderCanRollbackConversation = false
+	noRollbackAdapter := mock.New(mock.WithInstanceID("claude-like"), mock.WithCapabilities(caps))
+
+	h := NewScenarioHarness(t, WithAdapters(noRollbackAdapter))
+	ctx := context.Background()
+	wtPath := filepath.Join(h.TempDir, "wt-file-only")
+	created := h.CreateThread("File-only restore", func(in *orchestrator.CreateThreadInput) {
+		in.ModelSelection = domain.ModelSelection{InstanceID: noRollbackAdapter.InstanceID(), Model: "mock-1"}
+		in.CreateWorktree = true
+		in.WorktreePath = wtPath
+	})
+	tid := created.Thread.ID
+	workDir := created.Thread.WorktreePath
+
+	noRollbackAdapter.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"Applied edit one."}},
+		mock.TurnScript{TextDeltas: []string{"Applied edit two."}},
+	)
+	check.NoError(t, os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("turn 1 content\n"), 0o644), "write turn 1")
+	r1 := h.Send(tid, "edit one")
+	h.WaitForRun(tid, *r1.RunID)
+	check.NoError(t, os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("turn 2 content\n"), 0o644), "write turn 2")
+	check.NoError(t, os.WriteFile(filepath.Join(workDir, "extra.txt"), []byte("turn 2 extra\n"), 0o644), "write turn 2 extra")
+	r2 := h.Send(tid, "edit two")
+	h.WaitForRun(tid, *r2.RunID)
+	waitForSettledEffects(t, h, tid)
+
+	projBefore, _, err := h.Engine.Threads.GetThreadProjection(ctx, tid)
+	check.NoError(t, err, "get projection before file-only rollback")
+	if len(projBefore.Checkpoints) < 3 {
+		t.Fatalf("expected baseline + 2 turn checkpoints, got %d", len(projBefore.Checkpoints))
+	}
+	targetCP := projBefore.Checkpoints[1]
+	activePTBefore := *projBefore.Thread.ActiveProviderThreadID
+
+	restoreConv := false
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:         domain.NewBaseCommand(tid, domain.CmdCheckpointRollback),
+		CheckpointID:        targetCP.ID,
+		RestoreFiles:        true,
+		RestoreConversation: &restoreConv,
+	})
+	check.NoError(t, err, "file-only rollback on non-rollback provider")
+
+	projAfter := h.WaitFor(tid, "file-only rollback redo snapshot recorded", func(p domain.ThreadProjection) bool {
+		return p.Thread.RollbackRedo != nil
+	})
+	waitForSettledEffects(t, h, tid)
+
+	gotApp, err := os.ReadFile(filepath.Join(workDir, "app.txt"))
+	check.NoError(t, err, "read app.txt after file-only rollback")
+	if string(gotApp) != "turn 1 content\n" {
+		t.Fatalf("app.txt = %q, want turn 1 content", string(gotApp))
+	}
+	if _, err := os.Stat(filepath.Join(workDir, "extra.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected extra.txt removed after file-only rollback, err=%v", err)
+	}
+	for _, run := range projAfter.Runs {
+		if run.Status != domain.RunStatusCompleted {
+			t.Fatalf("file-only rollback must keep run %s completed, got %s", run.ID, run.Status)
+		}
+	}
+	for _, cp := range projAfter.Checkpoints {
+		if cp.Status != domain.CheckpointStatusReady {
+			t.Fatalf("file-only rollback must keep checkpoint %s ready, got %s", cp.ID, cp.Status)
+		}
+	}
+	if projAfter.Thread.ActiveProviderThreadID == nil || *projAfter.Thread.ActiveProviderThreadID != activePTBefore {
+		t.Fatalf("file-only rollback must keep active provider thread %s, got %v", activePTBefore, projAfter.Thread.ActiveProviderThreadID)
+	}
+	if projAfter.Thread.RollbackRedo.RestoredConversation || !projAfter.Thread.RollbackRedo.RestoredFiles {
+		t.Fatalf("unexpected RollbackRedo flags: %+v", projAfter.Thread.RollbackRedo)
+	}
+
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRedoCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdCheckpointRedo),
+	})
+	check.NoError(t, err, "redo file-only rollback")
+	h.WaitFor(tid, "redo snapshot cleared", func(p domain.ThreadProjection) bool {
+		return p.Thread.RollbackRedo == nil
+	})
+	waitForSettledEffects(t, h, tid)
+
+	gotApp, err = os.ReadFile(filepath.Join(workDir, "app.txt"))
+	check.NoError(t, err, "read app.txt after redo")
+	if string(gotApp) != "turn 2 content\n" {
+		t.Fatalf("app.txt after redo = %q, want turn 2 content", string(gotApp))
+	}
+	gotExtra, err := os.ReadFile(filepath.Join(workDir, "extra.txt"))
+	check.NoError(t, err, "read extra.txt after redo")
+	if string(gotExtra) != "turn 2 extra\n" {
+		t.Fatalf("extra.txt after redo = %q, want turn 2 extra", string(gotExtra))
+	}
+
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRedoCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdCheckpointRedo),
+	})
+	if !errors.Is(err, orchestrator.ErrRollbackNotAllowed) {
+		t.Fatalf("second redo without snapshot err = %v, want ErrRollbackNotAllowed", err)
+	}
+}
+
+func TestCombinedRollbackRedoAndDeferredPruneOnNewRun(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	wtPath := filepath.Join(h.TempDir, "wt-combined-redo")
+	created := h.CreateThread("Combined redo", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.WorktreePath = wtPath
+	})
+	tid := created.Thread.ID
+	workDir := created.Thread.WorktreePath
+
+	h.Mock.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"First turn done."}},
+		mock.TurnScript{TextDeltas: []string{"Second turn done."}},
+	)
+	check.NoError(t, os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("v1\n"), 0o644), "write v1")
+	r1 := h.Send(tid, "first prompt")
+	h.WaitForRun(tid, *r1.RunID)
+	check.NoError(t, os.WriteFile(filepath.Join(workDir, "app.txt"), []byte("v2\n"), 0o644), "write v2")
+	r2 := h.Send(tid, "second prompt")
+	h.WaitForRun(tid, *r2.RunID)
+	waitForSettledEffects(t, h, tid)
+
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, tid)
+	check.NoError(t, err, "get projection")
+	cp1 := proj.Checkpoints[1]
+	cp2 := proj.Checkpoints[2]
+
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.NewBaseCommand(tid, domain.CmdCheckpointRollback),
+		CheckpointID: cp1.ID,
+		RestoreFiles: true,
+	})
+	check.NoError(t, err, "combined rollback")
+	h.WaitFor(tid, "combined rollback completed", func(p domain.ThreadProjection) bool {
+		return p.Thread.RollbackRedo != nil && p.Runs[1].Status == domain.RunStatusRolledBack
+	})
+	waitForSettledEffects(t, h, tid)
+
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRedoCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdCheckpointRedo),
+	})
+	check.NoError(t, err, "redo combined rollback")
+	redone := h.WaitFor(tid, "combined redo completed", func(p domain.ThreadProjection) bool {
+		return p.Thread.RollbackRedo == nil && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	waitForSettledEffects(t, h, tid)
+
+	gotApp, err := os.ReadFile(filepath.Join(workDir, "app.txt"))
+	check.NoError(t, err, "read app.txt after combined redo")
+	if string(gotApp) != "v2\n" {
+		t.Fatalf("app.txt after combined redo = %q, want v2", string(gotApp))
+	}
+	if redone.Checkpoints[2].Status != domain.CheckpointStatusReady {
+		t.Fatalf("expected checkpoint 2 restored to ready, got %s", redone.Checkpoints[2].Status)
+	}
+	redoRef, err := checkpoint.RedoRefName(string(tid))
+	check.NoError(t, err, "RedoRefName")
+	if has, err := h.Checkpoints.HasRef(ctx, workDir, redoRef); err != nil || has {
+		t.Fatalf("expected redo ref deleted after redo, has=%v err=%v", has, err)
+	}
+
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.NewBaseCommand(tid, domain.CmdCheckpointRollback),
+		CheckpointID: cp1.ID,
+		RestoreFiles: true,
+	})
+	check.NoError(t, err, "second combined rollback")
+	h.WaitFor(tid, "second rollback completed", func(p domain.ThreadProjection) bool {
+		return p.Thread.RollbackRedo != nil && p.Runs[1].Status == domain.RunStatusRolledBack
+	})
+	waitForSettledEffects(t, h, tid)
+
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"Branching turn."}})
+	r3 := h.Send(tid, "new direction")
+	h.WaitForRun(tid, *r3.RunID)
+	waitForSettledEffects(t, h, tid)
+
+	if has, err := h.Checkpoints.HasRef(ctx, workDir, redoRef); err != nil || has {
+		t.Fatalf("expected redo ref pruned after new run, has=%v err=%v", has, err)
+	}
+	if has, err := h.Checkpoints.HasRef(ctx, workDir, string(cp2.Ref)); err != nil || has {
+		t.Fatalf("expected stale forward ref %s pruned after new run, has=%v err=%v", cp2.Ref, has, err)
+	}
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRedoCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdCheckpointRedo),
+	})
+	if !errors.Is(err, orchestrator.ErrRollbackNotAllowed) {
+		t.Fatalf("redo after new run err = %v, want ErrRollbackNotAllowed", err)
 	}
 }
