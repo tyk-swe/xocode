@@ -289,6 +289,7 @@ type CreateThreadInput struct {
 	InteractionMode domain.InteractionMode
 	Worktree        *bool
 	Branch, BaseRef string
+	AdditionalDirs  []string
 	InitialMessage  string
 	AttachmentPaths []string
 	Source          domain.CreationSource
@@ -348,7 +349,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		return a.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID: id, ProjectID: project.ID, Title: cmp.Or(title, choices.Title(in.InitialMessage, in.AttachmentPaths)), GenerateTitle: title == "" || in.GenerateTitle,
 			ModelSelection: selection, RuntimeMode: cmp.Or(in.RuntimeMode, defaults.RuntimeMode), InteractionMode: cmp.Or(in.InteractionMode, defaults.InteractionMode),
-			Branch: in.Branch, BaseBranch: in.BaseRef, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
+			Branch: in.Branch, BaseBranch: in.BaseRef, AdditionalDirs: in.AdditionalDirs, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
 	})
 }

@@ -392,10 +392,15 @@ func selectAutoDeniedPermissionOption(req RequestPermissionRequest) RequestPermi
 }
 
 func mergeRuntimePolicy(base, turn provider.RuntimePolicy) provider.RuntimePolicy {
+	additionalDirs := base.AdditionalDirs
+	if len(turn.AdditionalDirs) > 0 {
+		additionalDirs = turn.AdditionalDirs
+	}
 	return provider.RuntimePolicy{
 		RuntimeMode:     cmp.Or(turn.RuntimeMode, base.RuntimeMode, domain.RuntimeModeApprovalRequired),
 		InteractionMode: cmp.Or(turn.InteractionMode, base.InteractionMode, domain.InteractionModeDefault),
 		Cwd:             cmp.Or(turn.Cwd, base.Cwd),
+		AdditionalDirs:  slices.Clone(additionalDirs),
 		ApprovalPolicy:  cmp.Or(turn.ApprovalPolicy, base.ApprovalPolicy),
 		SandboxPolicy:   cmp.Or(turn.SandboxPolicy, base.SandboxPolicy),
 	}

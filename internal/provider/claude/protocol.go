@@ -18,6 +18,7 @@ type LaunchOptions struct {
 	Binary             string
 	ExtraArgs          []string
 	CWD                string
+	AdditionalDirs     []string
 	Env                []string
 	ExactEnv           bool
 	Model              string
@@ -88,6 +89,11 @@ func BuildCLIArgs(opts LaunchOptions) []string {
 	}
 	for _, disallowed := range opts.DisallowedTools {
 		args = append(args, "--disallowedTools", disallowed)
+	}
+	for _, dir := range opts.AdditionalDirs {
+		if trimmed := strings.TrimSpace(dir); trimmed != "" {
+			args = append(args, "--add-dir", trimmed)
+		}
 	}
 	if mode := strings.TrimSpace(opts.PermissionMode); mode != "" {
 		args = append(args, "--permission-mode", mode)

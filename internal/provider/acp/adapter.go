@@ -510,10 +510,14 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		OnTermination:   s.handleTransportTermination,
 	}
 	if a.cfg.EnableClientFS && cwd != "" {
-		opts.ClientFS = &ClientFS{RootDir: cwd}
+		opts.ClientFS = &ClientFS{
+			RootDir:        cwd,
+			AdditionalDirs: slices.Clone(runtimePolicy.AdditionalDirs),
+		}
 	}
 	if cwd != "" && allowsClientTerminals(runtimePolicy) {
 		terminals := NewClientTerminals(cwd)
+		terminals.AdditionalDirs = slices.Clone(runtimePolicy.AdditionalDirs)
 		terminals.BaseEnv = maps.Clone(sessionEnv)
 		terminals.ExactEnv = exactEnv
 		terminals.CheckAllowed = s.checkClientTerminalAllowed
@@ -741,22 +745,23 @@ type Session struct {
 	threadID      domain.ThreadID
 	client        *Client
 
-	mu                   sync.Mutex
-	initResp             *InitializeResponse
-	session              domain.ProviderSession
-	providerThread       *domain.ProviderThread
-	nativeSessionID      string
-	nonPlanModeSessionID string
-	nonPlanModeID        string
-	tools                *provider.ToolServer
-	instructionState     *provider.ACPInstructionState
-	skippedHTTP          bool
-	activeTurn           *turnState
-	lastTurn             *turnState
-	turnsByID            map[domain.ProviderTurnID]*turnState
-	contextReport        *domain.TokenUsage
-	closed               bool
-	exitedEmitted        bool
+	mu                        sync.Mutex
+	initResp                  *InitializeResponse
+	session                   domain.ProviderSession
+	providerThread            *domain.ProviderThread
+	nativeSessionID           string
+	nonPlanModeSessionID      string
+	nonPlanModeID             string
+	tools                     *provider.ToolServer
+	instructionState          *provider.ACPInstructionState
+	skippedHTTP               bool
+	unsupportedAdditionalDirs bool
+	activeTurn                *turnState
+	lastTurn                  *turnState
+	turnsByID                 map[domain.ProviderTurnID]*turnState
+	contextReport             *domain.TokenUsage
+	closed                    bool
+	exitedEmitted             bool
 
 	permMu       sync.Mutex
 	pendingPerms map[domain.RuntimeRequestID]*pendingPermission
@@ -903,7 +908,18 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.syncCustomAgents(cwd)
 	tools := s.offeredTools(input.Tools)
-	resp, err := s.client.NewSession(ctx, cwd, s.mcpServers(tools))
+	additionalDirs := input.RuntimePolicy.AdditionalDirs
+	if len(additionalDirs) == 0 {
+		s.mu.Lock()
+		additionalDirs = slices.Clone(s.runtimePolicy.AdditionalDirs)
+		s.mu.Unlock()
+	}
+	if len(additionalDirs) > 0 && !s.client.CanUseAdditionalDirectories() {
+		s.mu.Lock()
+		s.unsupportedAdditionalDirs = true
+		s.mu.Unlock()
+	}
+	resp, err := s.client.NewSession(ctx, cwd, s.mcpServers(tools), additionalDirs...)
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
 	}
@@ -1077,8 +1093,17 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 	skippedHTTP := s.skippedHTTP
 	s.skippedHTTP = false
+	unsupportedAdditionalDirs := s.unsupportedAdditionalDirs
+	s.unsupportedAdditionalDirs = false
+	noticeCount := 0
 	if skippedHTTP {
-		ts.nextOrdinal = 1
+		noticeCount++
+	}
+	if unsupportedAdditionalDirs {
+		noticeCount++
+	}
+	if noticeCount > 0 {
+		ts.nextOrdinal = noticeCount
 	}
 	s.client.ArmPrompt(nativeID)
 	s.activeTurn, s.lastTurn = ts, ts
@@ -1098,8 +1123,14 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	evStart.Timestamp = now
 	evStart.ProviderTurn = ts.scope.ProviderTurn(domain.ProviderTurnRunning, ts.model, nil, "")
 	s.emit(evStart)
+	noticeOrdinal := 0
 	if skippedHTTP {
-		s.emit(ts.scope.SystemNoticeEvent(1, "This agent does not support HTTP MCP servers. xocode only sent command servers.", "warning", now))
+		noticeOrdinal++
+		s.emit(ts.scope.SystemNoticeEvent(noticeOrdinal, "This agent does not support HTTP MCP servers. xocode only sent command servers.", "warning", now))
+	}
+	if unsupportedAdditionalDirs {
+		noticeOrdinal++
+		s.emit(ts.scope.SystemNoticeEvent(noticeOrdinal, "This agent does not advertise additionalDirectories support. xocode still allows client-handled file and terminal operations in the attached directories.", "warning", now))
 	}
 
 	s.turnWg.Add(1)

@@ -83,6 +83,42 @@ func TestFilesFromAPreviousWorkspaceAreIgnored(t *testing.T) {
 	}
 }
 
+func TestMentionCompletesFilesFromAdditionalDirsWithPrefix(t *testing.T) {
+	t.Parallel()
+	primary := workspace(t, "app.go")
+	extraParent := t.TempDir()
+	backend := filepath.Join(extraParent, "backend")
+	if err := os.MkdirAll(filepath.Join(backend, "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	apiFile := filepath.Join(backend, "api", "handler.go")
+	if err := os.WriteFile(apiFile, []byte("package api\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, scan := newModel().SetRoots(primary, []string{backend})
+	if scan != nil {
+		m, _ = m.Update(scan())
+	}
+	m = typeText(m, "inspect @backend/api/hand")
+
+	popup := ansi.Strip(strings.Join(m.Popup(80, m.PopupHeight(10)), "\n"))
+	if !strings.Contains(popup, "backend/api/handler.go") {
+		t.Fatalf("expected prefixed additional-dir file in popup, got:\n%s", popup)
+	}
+
+	m, cmd := m.Accept()
+	if cmd != "" {
+		t.Fatalf("expected empty command on file completion, got %q", cmd)
+	}
+	if got := m.Value(); got != "inspect @backend/api/handler.go " {
+		t.Fatalf("unexpected display value %q", got)
+	}
+	if expanded := m.Draft().Text(); expanded != "inspect File "+apiFile+" " {
+		t.Fatalf("expected expanded path to point to external file %q, got %q", apiFile, expanded)
+	}
+}
+
 func TestSlashCompletionRunsCommandsThatNeedNoArguments(t *testing.T) {
 	t.Parallel()
 	m, command := typeText(newModel(), "/hel").Accept()

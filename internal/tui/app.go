@@ -1644,8 +1644,21 @@ func (m Model) retryActiveThread() (Model, tea.Cmd) {
 	return m.startThreadLoad(m.activeThreadID)
 }
 
+func (m Model) activeAdditionalDirs() []string {
+	if m.draftMode {
+		return nil
+	}
+	if m.activeProj != nil {
+		return m.activeProj.Thread.AdditionalDirs
+	}
+	if shell := m.activeShell(); shell != nil {
+		return shell.AdditionalDirs
+	}
+	return nil
+}
+
 func (m *Model) syncWorkspaceRoot() tea.Cmd {
-	next, scan := m.composer.SetRoot(m.activeWorkspaceDir())
+	next, scan := m.composer.SetRoots(m.activeWorkspaceDir(), m.activeAdditionalDirs())
 	m.composer = next
 	return scan
 }

@@ -799,6 +799,14 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 		}
 		*p = dec.Projection
 		return *p, nil
+	case domain.ThreadAdditionalDirsSetCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		p.Thread.AdditionalDirs = slices.Clone(c.AdditionalDirs)
+		p.Thread.UpdatedAt = time.Now().UTC()
+		return *p, nil
 	case domain.ThreadReadMarkCommand:
 		if f.failGetThread != nil {
 			return domain.ThreadProjection{}, f.failGetThread

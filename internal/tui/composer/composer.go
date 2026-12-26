@@ -22,24 +22,26 @@ const (
 )
 
 type Model struct {
-	choices      []prompt.Choice
-	commands     []keymap.Command
-	commandsSet  bool
-	palette      ui.Palette
-	input        textarea.Model
-	root         string
-	files        []string
-	scannedAt    time.Time
-	popup        popup
-	dismissed    string
-	pastes       []paste
-	synced       string
-	syncedCursor int
-	history      []Draft
-	recall       int
-	recallDraft  Draft
-	recallQuery  string
-	stashes      []Draft
+	choices        []prompt.Choice
+	commands       []keymap.Command
+	commandsSet    bool
+	palette        ui.Palette
+	input          textarea.Model
+	root           string
+	additionalDirs []string
+	files          []string
+	filePaths      map[string]string
+	scannedAt      time.Time
+	popup          popup
+	dismissed      string
+	pastes         []paste
+	synced         string
+	syncedCursor   int
+	history        []Draft
+	recall         int
+	recallDraft    Draft
+	recallQuery    string
+	stashes        []Draft
 }
 
 func New(palette ui.Palette) Model {
@@ -92,10 +94,11 @@ func (m Model) SetPlaceholder(placeholder string) Model {
 
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	if scanned, ok := msg.(FilesMsg); ok {
-		if scanned.root != m.root {
+		if scanned.root != m.root || !slices.Equal(scanned.additionalDirs, m.additionalDirs) {
 			return m, nil
 		}
 		m.files = scanned.files
+		m.filePaths = scanned.filePaths
 		m.scannedAt = time.Now()
 		return m.sync(), nil
 	}

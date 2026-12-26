@@ -176,6 +176,7 @@ type RuntimePolicy struct {
 	RuntimeMode     domain.RuntimeMode     `json:"runtimeMode"`
 	InteractionMode domain.InteractionMode `json:"interactionMode"`
 	Cwd             string                 `json:"cwd"`
+	AdditionalDirs  []string               `json:"additionalDirs,omitempty"`
 	ApprovalPolicy  domain.ApprovalPolicy  `json:"approvalPolicy,omitempty"`
 	SandboxPolicy   domain.SandboxMode     `json:"sandboxPolicy,omitempty"`
 }

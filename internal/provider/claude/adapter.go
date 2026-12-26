@@ -550,18 +550,27 @@ func (s *Session) ensureClient(ctx context.Context, input provider.StartTurnInpu
 			Message: "another Claude turn is already active on this session",
 		}
 	}
+	var staleClient *Client
 	if s.client != nil {
 		select {
 		case <-s.client.Done():
 			s.client = nil
 		default:
-			client := s.client
-			s.runtimePolicy = input.RuntimePolicy
-			s.mu.Unlock()
-			return client, nil
+			if !slices.Equal(s.runtimePolicy.AdditionalDirs, input.RuntimePolicy.AdditionalDirs) {
+				staleClient = s.client
+				s.client = nil
+			} else {
+				client := s.client
+				s.runtimePolicy = input.RuntimePolicy
+				s.mu.Unlock()
+				return client, nil
+			}
 		}
 	}
 	s.mu.Unlock()
+	if staleClient != nil {
+		_ = staleClient.Close()
+	}
 
 	resolvedEnv, err := s.adapter.resolvedEnv(ctx)
 	if err != nil {
@@ -621,6 +630,7 @@ func (s *Session) ensureClientLocked(input provider.StartTurnInput, resolvedEnv 
 		Binary:          s.adapter.cfg.Binary,
 		ExtraArgs:       s.adapter.cfg.ExtraArgs,
 		CWD:             cwd,
+		AdditionalDirs:  slices.Clone(input.RuntimePolicy.AdditionalDirs),
 		Env:             sessionEnv,
 		ExactEnv:        len(sessionEnv) > 0,
 		Model:           model,

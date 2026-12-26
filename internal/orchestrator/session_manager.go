@@ -79,7 +79,7 @@ func (m *SessionManager) GetByThread(threadID domain.ThreadID) (provider.Session
 }
 
 func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provider.RuntimePolicy, model string) bool {
-	if ms.closed || ms.instanceID != adapter.InstanceID() || ms.policy.Cwd != policy.Cwd {
+	if ms.closed || ms.instanceID != adapter.InstanceID() || ms.policy.Cwd != policy.Cwd || !slices.Equal(ms.policy.AdditionalDirs, policy.AdditionalDirs) {
 		return false
 	}
 	caps := adapter.Capabilities().Sessions
