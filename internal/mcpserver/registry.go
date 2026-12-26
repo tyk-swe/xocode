@@ -313,6 +313,9 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 
 	mode := scope.ExposureMode
 	sessionKey := string(scope.SessionID) + "\x00" + string(scope.ThreadID)
+	if scope.isExternal() {
+		sessionKey = "external\x00" + string(scope.ExternalTokenID) + "\x00" + string(scope.ExternalScope)
+	}
 
 	if mode == "deferred" || mode == "deferred-proxy" {
 		mcp.AddTool(server, &mcp.Tool{
@@ -337,13 +340,18 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 				return res, nil, nil
 			}
 			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
-			if idx < 0 || !b.tools[idx].enabled {
+			if idx < 0 {
 				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
 				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
 				return res, nil, nil
 			}
 			if denyErr := b.scope.allowsTool(b.tools[idx]); denyErr != nil {
 				res := errorToolResult(denyErr)
+				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
+				return res, nil, nil
+			}
+			if !b.tools[idx].enabled {
+				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
 				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
 				return res, nil, nil
 			}

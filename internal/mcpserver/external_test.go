@@ -667,6 +667,272 @@ func TestExternalMCPBatchRequestsDeferredExposureAndLargePayloads(t *testing.T) 
 	}
 }
 
+func TestExternalMCPScopeFailClosedAcrossExposureModesAndBatches(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, srv := serveExternalHarness(t, mcpserver.Config{})
+	endpoint := srv.ExternalURL()
+	_, readSecret := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "ro-fail-closed")
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "ww-fail-closed")
+
+	postRPC := func(secret, exposure string, payload any) (int, []byte) {
+		t.Helper()
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if exposure != "" {
+			req.Header.Set(provider.ToolExposureHeader, exposure)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post %s: %v", endpoint, err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		return resp.StatusCode, raw
+	}
+
+	initialProjects, err := h.Store.Projects().List(ctx, false)
+	if err != nil {
+		t.Fatalf("list initial projects: %v", err)
+	}
+	cloneDest := filepath.Join(t.TempDir(), "clone-denied")
+
+	// 1. read-only token calling xo_project_create across direct, deferred-proxy (tool_call), and JSON-RPC batch array.
+	for _, tc := range []struct {
+		name     string
+		exposure string
+		payload  any
+	}{
+		{
+			name: "direct",
+			payload: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "xo_project_create",
+					"arguments": map[string]any{"title": "scope-check-direct"},
+				},
+			},
+		},
+		{
+			name:     "deferred-proxy tool_call",
+			exposure: "deferred-proxy",
+			payload: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      2,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name": mcpserver.ToolCallName,
+					"arguments": map[string]any{
+						"name":      "xo_project_create",
+						"arguments": map[string]any{"title": "scope-check-deferred"},
+					},
+				},
+			},
+		},
+		{
+			name: "json-rpc batch array",
+			payload: []map[string]any{
+				{
+					"jsonrpc": "2.0",
+					"id":      3,
+					"method":  "tools/call",
+					"params": map[string]any{
+						"name":      "xo_project_create",
+						"arguments": map[string]any{"title": "scope-check-batch"},
+					},
+				},
+			},
+		},
+	} {
+		status, raw := postRPC(readSecret, tc.exposure, tc.payload)
+		if status != http.StatusOK || !strings.Contains(string(raw), string(mcpserver.ErrCodeCapabilityDenied)) {
+			t.Fatalf("read-only xo_project_create (%s): expected %s, got status=%d body=%s", tc.name, mcpserver.ErrCodeCapabilityDenied, status, raw)
+		}
+	}
+
+	// Verify no project was created by any of the read-only attempts.
+	afterROProjects, err := h.Store.Projects().List(ctx, false)
+	if err != nil {
+		t.Fatalf("list projects after read-only attempts: %v", err)
+	}
+	if len(afterROProjects) != len(initialProjects) {
+		t.Fatalf("read-only xo_project_create mutated projects: got %d, want %d", len(afterROProjects), len(initialProjects))
+	}
+
+	// 2. Mixed JSON-RPC batch array: allowed read-only call succeeds while forbidden write call returns capability_denied.
+	status, raw := postRPC(readSecret, "", []map[string]any{
+		{
+			"jsonrpc": "2.0",
+			"id":      10,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "xo_project_list", "arguments": map[string]any{}},
+		},
+		{
+			"jsonrpc": "2.0",
+			"id":      11,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "xo_project_create",
+				"arguments": map[string]any{"title": "scope-check-mixed-batch"},
+			},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("mixed batch status = %d, body=%s", status, raw)
+	}
+	var batchResponses []struct {
+		ID     int             `json:"id"`
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &batchResponses); err != nil {
+		t.Fatalf("unmarshal mixed batch response: %v (raw=%s)", err, raw)
+	}
+	if len(batchResponses) != 2 {
+		t.Fatalf("mixed batch response count = %d, want 2 (raw=%s)", len(batchResponses), raw)
+	}
+	for _, item := range batchResponses {
+		text := string(item.Result)
+		switch item.ID {
+		case 10:
+			if strings.Contains(text, `"isError":true`) || !strings.Contains(text, string(h.Project.ID)) {
+				t.Fatalf("mixed batch allowed xo_project_list failed: %s", text)
+			}
+		case 11:
+			if !strings.Contains(text, string(mcpserver.ErrCodeCapabilityDenied)) {
+				t.Fatalf("mixed batch forbidden xo_project_create expected %s, got: %s", mcpserver.ErrCodeCapabilityDenied, text)
+			}
+		default:
+			t.Fatalf("unexpected batch response id %d", item.ID)
+		}
+	}
+
+	// 3. workspace-write token calling xo_project_clone across direct, deferred-proxy (tool_call), and JSON-RPC batch array.
+	cloneArgs := map[string]any{"url": "https://example.com/a.git", "destinationPath": cloneDest}
+	for _, tc := range []struct {
+		name     string
+		exposure string
+		payload  any
+	}{
+		{
+			name: "direct",
+			payload: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      20,
+				"method":  "tools/call",
+				"params":  map[string]any{"name": "xo_project_clone", "arguments": cloneArgs},
+			},
+		},
+		{
+			name:     "deferred-proxy tool_call",
+			exposure: "deferred-proxy",
+			payload: map[string]any{
+				"jsonrpc": "2.0",
+				"id":      21,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      mcpserver.ToolCallName,
+					"arguments": map[string]any{"name": "xo_project_clone", "arguments": cloneArgs},
+				},
+			},
+		},
+		{
+			name: "json-rpc batch array",
+			payload: []map[string]any{
+				{
+					"jsonrpc": "2.0",
+					"id":      22,
+					"method":  "tools/call",
+					"params":  map[string]any{"name": "xo_project_clone", "arguments": cloneArgs},
+				},
+			},
+		},
+	} {
+		status, raw := postRPC(writeSecret, tc.exposure, tc.payload)
+		if status != http.StatusOK || !strings.Contains(string(raw), string(mcpserver.ErrCodeCapabilityDenied)) {
+			t.Fatalf("workspace-write xo_project_clone (%s): expected %s, got status=%d body=%s", tc.name, mcpserver.ErrCodeCapabilityDenied, status, raw)
+		}
+	}
+
+	// 4. deferred-proxy tool_call preserves thread_credential_required for thread-only tools and allows permitted tools.
+	status, raw = postRPC(readSecret, "deferred-proxy", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      30,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      mcpserver.ToolCallName,
+			"arguments": map[string]any{"name": "send_to_user", "arguments": map[string]any{"message": "hi"}},
+		},
+	})
+	if status != http.StatusOK || !strings.Contains(string(raw), string(mcpserver.ErrCodeThreadCredentialRequired)) {
+		t.Fatalf("read-only deferred-proxy send_to_user: expected %s, got status=%d body=%s", mcpserver.ErrCodeThreadCredentialRequired, status, raw)
+	}
+	status, raw = postRPC(readSecret, "deferred-proxy", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      31,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      mcpserver.ToolCallName,
+			"arguments": map[string]any{"name": "xo_project_list", "arguments": map[string]any{}},
+		},
+	})
+	if status != http.StatusOK || strings.Contains(string(raw), `"isError":true`) || !strings.Contains(string(raw), string(h.Project.ID)) {
+		t.Fatalf("read-only deferred-proxy xo_project_list should succeed, got status=%d body=%s", status, raw)
+	}
+
+	// 5. deferred tool_search filters out forbidden tools for both read-only and workspace-write tokens.
+	roDeferredSess := agent(t, &mcp.StreamableClientTransport{
+		Endpoint:             endpoint,
+		HTTPClient:           &http.Client{Transport: headerTransport{auth: "Bearer " + readSecret, exposure: "deferred"}},
+		DisableStandaloneSSE: true,
+	})
+	roSearch := reply[struct {
+		Tools []mcpserver.ListedTool `json:"tools"`
+	}](t, roDeferredSess, mcpserver.ToolSearchName, map[string]any{"query": "xo_project_create xo_project_clone xo_project_list"})
+	roFound := make([]string, 0, len(roSearch.Tools))
+	for _, tool := range roSearch.Tools {
+		roFound = append(roFound, tool.Name)
+	}
+	if slices.Contains(roFound, "xo_project_create") || slices.Contains(roFound, "xo_project_clone") {
+		t.Fatalf("read-only tool_search exposed forbidden tools: %v", roFound)
+	}
+	if !slices.Contains(roFound, "xo_project_list") {
+		t.Fatalf("read-only tool_search missing allowed tool xo_project_list: %v", roFound)
+	}
+
+	wwDeferredSess := agent(t, &mcp.StreamableClientTransport{
+		Endpoint:             endpoint,
+		HTTPClient:           &http.Client{Transport: headerTransport{auth: "Bearer " + writeSecret, exposure: "deferred"}},
+		DisableStandaloneSSE: true,
+	})
+	wwSearch := reply[struct {
+		Tools []mcpserver.ListedTool `json:"tools"`
+	}](t, wwDeferredSess, mcpserver.ToolSearchName, map[string]any{"query": "xo_project_create xo_project_clone"})
+	wwFound := make([]string, 0, len(wwSearch.Tools))
+	for _, tool := range wwSearch.Tools {
+		wwFound = append(wwFound, tool.Name)
+	}
+	if slices.Contains(wwFound, "xo_project_clone") {
+		t.Fatalf("workspace-write tool_search exposed host-only tool xo_project_clone: %v", wwFound)
+	}
+	if !slices.Contains(wwFound, "xo_project_create") {
+		t.Fatalf("workspace-write tool_search missing allowed tool xo_project_create: %v", wwFound)
+	}
+}
+
 func TestExternalMCPThreadConfigureEnforcesModeCeilingAndModelOptions(t *testing.T) {
 	t.Parallel()
 	modeOption := provider.ModelOptionDescriptor{
