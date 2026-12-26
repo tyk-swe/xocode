@@ -150,6 +150,11 @@ func (r *Runner) SendSignal(ctx context.Context, projectID domain.ProjectID, add
 		if err != nil {
 			return SignalResult{}, err
 		}
+		if opts.Authorize != nil {
+			if err := opts.Authorize(wait.Run); err != nil {
+				return SignalResult{}, err
+			}
+		}
 		wait.ResumeOptions = opts
 		run, err := r.Signal(ctx, wait, value)
 		return SignalResult{Run: run, StepName: wait.Step.Name}, err
@@ -172,6 +177,11 @@ func (r *Runner) SendSignal(ctx context.Context, projectID domain.ProjectID, add
 			if run, found, err := ws.SignaledRun(ctx, projectID, opts.SignalID); err != nil {
 				return err
 			} else if found {
+				if opts.Authorize != nil {
+					if err := opts.Authorize(run); err != nil {
+						return err
+					}
+				}
 				dupRun = &run
 				duplicate = true
 				return nil
@@ -191,6 +201,11 @@ func (r *Runner) SendSignal(ctx context.Context, projectID domain.ProjectID, add
 			return err
 		}
 		if ok {
+			if opts.Authorize != nil {
+				if err := opts.Authorize(wait.Run); err != nil {
+					return err
+				}
+			}
 			done := wait.Step
 			done.Output = output
 			done.SignalID = opts.SignalID

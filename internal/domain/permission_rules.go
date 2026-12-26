@@ -317,7 +317,13 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 				if i+1 < n && raw[i+1] == '>' {
 					i++
 				}
-				i = skipRedirectTarget(raw, i)
+				scanned := scanRedirectTarget(raw, i, &res)
+				i = scanned.end
+				inSingle = inSingle || scanned.unclosedSingle
+				inDouble = inDouble || scanned.unclosedDouble
+				unclosedSubshell = unclosedSubshell || scanned.unclosedSubshell
+				unclosedBacktick = unclosedBacktick || scanned.unclosedBacktick
+				escaped = escaped || scanned.trailingEscape
 			} else {
 				res.HasCompound = true
 				res.HasSubshell = true
@@ -382,7 +388,13 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 					i++
 				}
 			}
-			i = skipRedirectTarget(raw, i)
+			scanned := scanRedirectTarget(raw, i, &res)
+			i = scanned.end
+			inSingle = inSingle || scanned.unclosedSingle
+			inDouble = inDouble || scanned.unclosedDouble
+			unclosedSubshell = unclosedSubshell || scanned.unclosedSubshell
+			unclosedBacktick = unclosedBacktick || scanned.unclosedBacktick
+			escaped = escaped || scanned.trailingEscape
 		default:
 			curToken.WriteByte(ch)
 			hasToken = true
@@ -481,11 +493,21 @@ func extractBacktickSubshell(raw string, openTickIdx int) (string, int, bool) {
 	return inner.String(), len(raw) - 1, false
 }
 
-func skipRedirectTarget(raw string, opEnd int) int {
+type redirectScanResult struct {
+	end              int
+	unclosedSingle   bool
+	unclosedDouble   bool
+	unclosedSubshell bool
+	unclosedBacktick bool
+	trailingEscape   bool
+}
+
+func scanRedirectTarget(raw string, opEnd int, res *ParsedShellCommand) redirectScanResult {
 	i := opEnd + 1
 	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
 		i++
 	}
+	var out redirectScanResult
 	inSingle := false
 	inDouble := false
 	for i < len(raw) {
@@ -498,36 +520,95 @@ func skipRedirectTarget(raw string, opEnd int) int {
 			continue
 		}
 		if inDouble {
-			if ch == '\\' && i+1 < len(raw) {
-				i += 2
-				continue
-			}
-			if ch == '"' {
+			switch ch {
+			case '\\':
+				if i+1 < len(raw) {
+					i += 2
+				} else {
+					out.trailingEscape = true
+					i++
+				}
+			case '"':
 				inDouble = false
+				i++
+			case '`':
+				res.HasSubshell = true
+				inner, closeIdx, closed := extractBacktickSubshell(raw, i)
+				if strings.TrimSpace(inner) != "" {
+					res.NestedCommands = append(res.NestedCommands, inner)
+				}
+				if !closed {
+					out.unclosedBacktick = true
+				}
+				i = closeIdx + 1
+			case '$':
+				if i+1 < len(raw) && raw[i+1] == '(' {
+					res.HasSubshell = true
+					inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
+					if strings.TrimSpace(inner) != "" {
+						res.NestedCommands = append(res.NestedCommands, inner)
+					}
+					if !closed {
+						out.unclosedSubshell = true
+					}
+					i = closeIdx + 1
+				} else {
+					i++
+				}
+			default:
+				i++
 			}
-			i++
 			continue
 		}
-		if ch == '\'' {
+		switch ch {
+		case '\'':
 			inSingle = true
 			i++
-			continue
-		}
-		if ch == '"' {
+		case '"':
 			inDouble = true
 			i++
-			continue
+		case '\\':
+			if i+1 < len(raw) {
+				i += 2
+			} else {
+				out.trailingEscape = true
+				i++
+			}
+		case '`':
+			res.HasSubshell = true
+			inner, closeIdx, closed := extractBacktickSubshell(raw, i)
+			if strings.TrimSpace(inner) != "" {
+				res.NestedCommands = append(res.NestedCommands, inner)
+			}
+			if !closed {
+				out.unclosedBacktick = true
+			}
+			i = closeIdx + 1
+		case '$':
+			if i+1 < len(raw) && raw[i+1] == '(' {
+				res.HasSubshell = true
+				inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
+				if strings.TrimSpace(inner) != "" {
+					res.NestedCommands = append(res.NestedCommands, inner)
+				}
+				if !closed {
+					out.unclosedSubshell = true
+				}
+				i = closeIdx + 1
+			} else {
+				i++
+			}
+		case ' ', '\t', '\r', '\n', ';', '|', '&', '>', '<', '(', ')':
+			out.end = i - 1
+			return out
+		default:
+			i++
 		}
-		if ch == '\\' && i+1 < len(raw) {
-			i += 2
-			continue
-		}
-		if ch == ' ' || ch == '\t' || ch == '\n' || ch == ';' || ch == '|' || ch == '&' || ch == '>' || ch == '<' {
-			break
-		}
-		i++
 	}
-	return i - 1
+	out.end = i - 1
+	out.unclosedSingle = inSingle
+	out.unclosedDouble = inDouble
+	return out
 }
 
 func validateGlobPattern(pattern string) error {

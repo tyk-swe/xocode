@@ -42,6 +42,7 @@ type mcpOAuthCallbackResult struct {
 
 type pendingMCPOAuthFlow struct {
 	id           string
+	seq          uint64
 	serverName   string
 	serverURL    string
 	target       domain.MCPServerTarget
@@ -56,11 +57,15 @@ type pendingMCPOAuthFlow struct {
 	srv          *http.Server
 	ln           net.Listener
 	callbackCh   chan mcpOAuthCallbackResult
+	done         chan struct{}
 	closeOnce    sync.Once
 }
 
 func (f *pendingMCPOAuthFlow) closeServer() {
 	f.closeOnce.Do(func() {
+		if f.done != nil {
+			close(f.done)
+		}
 		if f.srv != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			_ = f.srv.Shutdown(ctx)
@@ -72,8 +77,15 @@ func (f *pendingMCPOAuthFlow) closeServer() {
 	})
 }
 
+const mcpOAuthServerFlowPrefix = "server:"
+
+func MCPOAuthServerFlowID(serverName string) string {
+	return mcpOAuthServerFlowPrefix + strings.TrimSpace(serverName)
+}
+
 type mcpOAuthManager struct {
 	mu    sync.Mutex
+	seq   uint64
 	flows map[string]*pendingMCPOAuthFlow
 	ttl   time.Duration
 }
@@ -116,6 +128,8 @@ func (m *mcpOAuthManager) put(flow *pendingMCPOAuthFlow) {
 	flow.timer = time.AfterFunc(wait, func() {
 		m.expire(flow.id, flow)
 	})
+	m.seq++
+	flow.seq = m.seq
 	m.flows[flow.id] = flow
 	m.mu.Unlock()
 
@@ -146,6 +160,74 @@ func (m *mcpOAuthManager) take(id string) (*pendingMCPOAuthFlow, bool) {
 		delete(m.flows, id)
 	}
 	return flow, ok
+}
+
+func (m *mcpOAuthManager) resolve(rawFlowID, state string, requireState, stateConflict, consume bool) (*pendingMCPOAuthFlow, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := time.Now().UTC()
+	var flow *pendingMCPOAuthFlow
+
+	if serverName, ok := strings.CutPrefix(rawFlowID, mcpOAuthServerFlowPrefix); ok {
+		var latest *pendingMCPOAuthFlow
+		for _, candidate := range m.flows {
+			if candidate.serverName != serverName || now.After(candidate.expiresAt) {
+				continue
+			}
+			if state != "" && subtle.ConstantTimeCompare([]byte(candidate.state), []byte(state)) == 1 {
+				flow = candidate
+				break
+			}
+			if latest == nil || candidate.seq > latest.seq {
+				latest = candidate
+			}
+		}
+		if flow == nil {
+			if requireState || state != "" {
+				if latest == nil {
+					return nil, fmt.Errorf("no pending OAuth login flow for MCP server %q; start login first or pass --flow", serverName)
+				}
+				return nil, fmt.Errorf("OAuth state mismatch")
+			}
+			flow = latest
+		}
+		if flow == nil {
+			return nil, fmt.Errorf("no pending OAuth login flow for MCP server %q; start login first or pass --flow", serverName)
+		}
+	} else if rawFlowID == "" && state != "" {
+		for _, candidate := range m.flows {
+			if now.After(candidate.expiresAt) {
+				continue
+			}
+			if subtle.ConstantTimeCompare([]byte(candidate.state), []byte(state)) == 1 {
+				flow = candidate
+				break
+			}
+		}
+		if flow == nil {
+			return nil, fmt.Errorf("OAuth flow not found or already completed")
+		}
+	} else {
+		var ok bool
+		flow, ok = m.flows[rawFlowID]
+		if !ok {
+			return nil, fmt.Errorf("OAuth flow %q not found or already completed", rawFlowID)
+		}
+	}
+
+	if stateConflict || (requireState && subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1) {
+		return nil, fmt.Errorf("OAuth state mismatch")
+	}
+
+	if consume {
+		if flow.timer != nil {
+			flow.timer.Stop()
+			flow.timer = nil
+		}
+		delete(m.flows, flow.id)
+	}
+	return flow, nil
 }
 
 func (m *mcpOAuthManager) Close() {
@@ -978,8 +1060,9 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 
 	var ln net.Listener
 	var srv *http.Server
-	callbackCh := make(chan mcpOAuthCallbackResult, 1)
+	var callbackCh chan mcpOAuthCallbackResult
 	if redirectURI == "" {
+		callbackCh = make(chan mcpOAuthCallbackResult, 1)
 		ln, err = net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return domain.MCPOAuthStartResult{}, fmt.Errorf("listen for OAuth callback: %w", err)
@@ -1029,6 +1112,7 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 		srv:          srv,
 		ln:           ln,
 		callbackCh:   callbackCh,
+		done:         make(chan struct{}),
 	}
 	registered := false
 	defer func() {
@@ -1071,6 +1155,12 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 		"Open the authorization URL in a browser. Local callback: %s. For headless or remote sessions, copy the authorization code or redirected callback URL and paste it to complete login.",
 		redirectURI,
 	)
+	if callbackCh == nil {
+		instructions = fmt.Sprintf(
+			"Open the authorization URL in a browser. Redirect URL: %s. Copy the authorization code or redirected callback URL and pass it with --code to complete login.",
+			redirectURI,
+		)
+	}
 	return domain.MCPOAuthStartResult{
 		FlowID:           flowID,
 		ServerName:       name,
@@ -1082,36 +1172,72 @@ func (a *App) StartMCPOAuth(ctx context.Context, in domain.MCPOAuthStartInput) (
 	}, nil
 }
 
-func parseOAuthCodeInput(rawCode, rawState string) (code, state string) {
+type parsedOAuthCode struct {
+	code          string
+	state         string
+	oauthErr      string
+	fromURL       bool
+	stateConflict bool
+	hasInput      bool
+}
+
+func parseOAuthCodeInput(rawCode, rawState string) parsedOAuthCode {
 	trimmed := strings.TrimSpace(rawCode)
-	state = strings.TrimSpace(rawState)
+	state := strings.TrimSpace(rawState)
+	if trimmed == "" {
+		return parsedOAuthCode{state: state}
+	}
 	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
 		if parsed, err := url.Parse(trimmed); err == nil {
-			if c := strings.TrimSpace(parsed.Query().Get("code")); c != "" {
-				code = c
+			q := parsed.Query()
+			urlState := strings.TrimSpace(q.Get("state"))
+			stateConflict := false
+			if urlState != "" {
+				if state != "" && subtle.ConstantTimeCompare([]byte(urlState), []byte(state)) != 1 {
+					stateConflict = true
+				} else {
+					state = urlState
+				}
 			}
-			if s := strings.TrimSpace(parsed.Query().Get("state")); s != "" && state == "" {
-				state = s
+			return parsedOAuthCode{
+				code:          strings.TrimSpace(q.Get("code")),
+				state:         state,
+				oauthErr:      cmp.Or(strings.TrimSpace(q.Get("error_description")), strings.TrimSpace(q.Get("error"))),
+				fromURL:       true,
+				stateConflict: stateConflict,
+				hasInput:      true,
 			}
-			return code, state
 		}
 	}
-	return trimmed, state
+	return parsedOAuthCode{
+		code:     trimmed,
+		state:    state,
+		hasInput: true,
+	}
 }
 
 func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error) {
-	flow, ok := a.mcpOAuth.take(strings.TrimSpace(in.FlowID))
-	if !ok {
-		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow %q not found or already completed", in.FlowID)
-	}
-	defer flow.closeServer()
+	parsed := parseOAuthCodeInput(in.Code, in.State)
+	rawFlowID := strings.TrimSpace(in.FlowID)
 
-	if time.Now().UTC().After(flow.expiresAt) {
-		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow expired; start login again")
-	}
+	var flow *pendingMCPOAuthFlow
+	var err error
+	code := parsed.code
+	state := parsed.state
+	requireState := parsed.fromURL || state != ""
 
-	code, state := parseOAuthCodeInput(in.Code, in.State)
-	if code == "" {
+	if !parsed.hasInput {
+		flow, err = a.mcpOAuth.resolve(rawFlowID, state, false, false, false)
+		if err != nil {
+			return domain.MCPOAuthStatus{}, err
+		}
+		if time.Now().UTC().After(flow.expiresAt) {
+			a.mcpOAuth.expire(flow.id, flow)
+			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow expired; start login again")
+		}
+		if flow.callbackCh == nil {
+			return domain.MCPOAuthStatus{}, fmt.Errorf("no local callback listener is running for custom redirect URL %q; pass the authorization code or callback URL", flow.redirectURI)
+		}
 		wait := defaultOAuthWaitTime
 		if in.TimeoutMs > 0 {
 			wait = time.Duration(in.TimeoutMs) * time.Millisecond
@@ -1123,20 +1249,41 @@ func (a *App) CompleteMCPOAuth(ctx context.Context, in domain.MCPOAuthCompleteIn
 		defer cancel()
 		select {
 		case res := <-flow.callbackCh:
+			taken, ok := a.mcpOAuth.take(flow.id)
+			if !ok {
+				return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow %q not found or already completed", flow.id)
+			}
+			flow = taken
+			defer flow.closeServer()
 			if res.err != "" {
 				return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization denied: %s", res.err)
 			}
 			code = res.code
 			state = res.state
+			requireState = true
+		case <-flow.done:
+			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow %q expired or was completed elsewhere", flow.id)
 		case <-waitCtx.Done():
 			return domain.MCPOAuthStatus{}, fmt.Errorf("timed out waiting for OAuth callback: %w", waitCtx.Err())
+		}
+	} else {
+		flow, err = a.mcpOAuth.resolve(rawFlowID, state, requireState, parsed.stateConflict, true)
+		if err != nil {
+			return domain.MCPOAuthStatus{}, err
+		}
+		defer flow.closeServer()
+		if time.Now().UTC().After(flow.expiresAt) {
+			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth flow expired; start login again")
+		}
+		if parsed.oauthErr != "" {
+			return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization denied: %s", parsed.oauthErr)
 		}
 	}
 
 	if code == "" {
 		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth authorization code is required")
 	}
-	if subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1 {
+	if parsed.stateConflict || (requireState && subtle.ConstantTimeCompare([]byte(state), []byte(flow.state)) != 1) {
 		return domain.MCPOAuthStatus{}, fmt.Errorf("OAuth state mismatch")
 	}
 

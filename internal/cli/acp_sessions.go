@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -97,12 +98,22 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 				interactionMode = parsed
 			}
 
+			project := strings.TrimSpace(projectFlag)
+			cwd := strings.TrimSpace(cwdFlag)
+			if project == "" && cwd == "" {
+				wd, err := os.Getwd()
+				if err != nil {
+					return fmt.Errorf("determine working directory: %w", err)
+				}
+				project = wd
+			}
+
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				proj, err := a.ImportNativeSession(ctx, app.ImportNativeSessionInput{
 					ProviderInstanceID: providerID,
 					NativeSessionID:    nativeID,
-					Project:            strings.TrimSpace(projectFlag),
-					Cwd:                strings.TrimSpace(cwdFlag),
+					Project:            project,
+					Cwd:                cwd,
 					Title:              strings.TrimSpace(titleFlag),
 					Model:              strings.TrimSpace(modelFlag),
 					RuntimeMode:        runtimeMode,

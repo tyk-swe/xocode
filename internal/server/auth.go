@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 	"slices"
@@ -11,6 +12,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/rpc"
 )
 
+type authScopeContextKey struct{}
+
+func withAuthScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, authScopeContextKey{}, scope)
+}
+
+func authScopeFromContext(ctx context.Context) string {
+	scope, _ := ctx.Value(authScopeContextKey{}).(string)
+	return scope
+}
+
 func authorizeRequest(
 	r *http.Request,
 	localToken string,
@@ -18,20 +30,20 @@ func authorizeRequest(
 	allowedOrigins []string,
 	remoteMode bool,
 	versionPrefix string,
-) (int, string) {
+) (int, string, string) {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin != "" {
 		if !originAllowed(origin, allowedOrigins) {
-			return http.StatusForbidden, "origin not allowed"
+			return http.StatusForbidden, "origin not allowed", ""
 		}
 	} else if remoteMode && len(allowedOrigins) > 0 {
-		return http.StatusForbidden, "missing origin"
+		return http.StatusForbidden, "missing origin", ""
 	}
 
 	authHeader := r.Header.Get("Authorization")
 	rawToken, ok := strings.CutPrefix(authHeader, "Bearer ")
 	if !ok || rawToken == "" {
-		return http.StatusUnauthorized, "unauthorized"
+		return http.StatusUnauthorized, "unauthorized", ""
 	}
 
 	grantedScope := ""
@@ -51,16 +63,16 @@ func authorizeRequest(
 		}
 	}
 	if grantedScope == "" {
-		return http.StatusUnauthorized, "unauthorized"
+		return http.StatusUnauthorized, "unauthorized", ""
 	}
 
 	methodName := strings.TrimPrefix(r.URL.Path, versionPrefix)
 	methodName = strings.TrimPrefix(methodName, "/")
 	required := requiredScopeForMethod(methodName)
 	if !config.PairingScopeAllows(grantedScope, required) {
-		return http.StatusForbidden, "insufficient token scope"
+		return http.StatusForbidden, "insufficient token scope", ""
 	}
-	return http.StatusOK, ""
+	return http.StatusOK, "", grantedScope
 }
 
 func originAllowed(origin string, allowed []string) bool {

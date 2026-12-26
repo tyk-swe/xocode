@@ -65,6 +65,17 @@ func (s InvocationScope) externalCallerThread() domain.AppThread {
 	}
 }
 
+func (b *toolkitBuilder) resolveCallerThread(ctx context.Context) (domain.AppThread, error) {
+	if b.scope.ThreadID != "" {
+		caller, err := b.projection(ctx, b.scope.ThreadID)
+		if err != nil {
+			return domain.AppThread{}, err
+		}
+		return caller.Thread, nil
+	}
+	return b.scope.externalCallerThread(), nil
+}
+
 func (s InvocationScope) allowsTool(t registeredTool) error {
 	if !s.isExternal() {
 		return nil

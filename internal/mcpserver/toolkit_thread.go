@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -334,17 +335,15 @@ func (b *toolkitBuilder) handleThreadConfigure(ctx context.Context, input thread
 		}, nil
 	}
 	selection := orchestrator.InheritModelSelection(*input.ModelSelection, proj.Thread.ModelSelection)
-	if b.scope.ThreadID != "" {
-		caller, err := b.projection(ctx, b.scope.ThreadID)
-		if err != nil {
-			return nil, err
-		}
-		if err := assertModeCeiling(caller.Thread, proj.Thread.RuntimeMode, proj.Thread.InteractionMode); err != nil {
-			return nil, err
-		}
-		if err := b.checkModelOptions(ctx, caller.Thread, selection, input.ModelSelection.Options); err != nil {
-			return nil, err
-		}
+	caller, err := b.resolveCallerThread(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := assertModeCeiling(caller, proj.Thread.RuntimeMode, proj.Thread.InteractionMode); err != nil {
+		return nil, err
+	}
+	if err := b.checkModelOptions(ctx, caller, selection, input.ModelSelection.Options); err != nil {
+		return nil, err
 	}
 	if selection.InstanceID != proj.Thread.ProviderInstanceID {
 		sw, err := b.backend.Engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{
@@ -578,7 +577,16 @@ func (b *toolkitBuilder) assertMayRunSettleScripts(ctx context.Context, tid doma
 	if err != nil {
 		return mapOrchestratorError(err)
 	}
-	if !slices.ContainsFunc(project.Scripts, func(script domain.ProjectScript) bool { return script.Settle }) {
+	repoCfg, repoHash, repoFound, err := config.LoadRepoConfig(project.WorkspaceRoot)
+	if err != nil {
+		return requireHostAccessCaller(ctx, b.backend, b.scope, "xo_thread_organize settle with project settle scripts")
+	}
+	merged := config.MergeProjectScripts(repoCfg.ToProjectScripts(), project.Scripts)
+	trusted := !repoFound || repoHash == "" || (project.TrustedRepoScripts != nil && project.TrustedRepoScripts.ScriptsHash == repoHash)
+	hasEffectiveSettle := slices.ContainsFunc(merged, func(script config.ResolvedProjectScript) bool {
+		return script.Settle && (script.Source != config.TierRepo || trusted)
+	})
+	if !hasEffectiveSettle {
 		return nil
 	}
 	return requireHostAccessCaller(ctx, b.backend, b.scope, "xo_thread_organize settle with project settle scripts")

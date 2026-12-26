@@ -241,7 +241,7 @@ func (m Model) confirmTerminalAuth(instanceID domain.ProviderInstanceID, method 
 				return m.runProviderLoginExec(instanceID, method.Command, method.Args, m.login.plan.Env, m.login.plan.Dir)
 			},
 		},
-		{Label: "Cancel", Hint: "esc"},
+		{Label: "Cancel", Hint: "esc", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
 	})
 	return m.pushDialog(confirm)
 }

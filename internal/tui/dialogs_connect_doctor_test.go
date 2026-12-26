@@ -295,6 +295,19 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 
 		m = typeText(t, m, "/login acp-local")
 		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Run acp-local sign-in command?", "Run command", "Cancel"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if executedCmd != "" {
+			t.Fatalf("choosing Cancel must not execute command, ran %q", executedCmd)
+		}
+		if len(m.dialogs) != 0 {
+			t.Fatalf("expected Cancel to close confirmation dialog, got %d open dialogs", len(m.dialogs))
+		}
+
+		m = typeText(t, m, "/login acp-local")
+		m = sendKey(t, m, press(tea.KeyEnter))
 		assertScreen(t, m, []string{"Run acp-local sign-in command?", "gh auth login --web"}, nil)
 
 		m = sendKey(t, m, press(tea.KeyEnter))

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/mcpserver"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -544,4 +546,412 @@ func TestExternalMCPEventLeaseExpiry(t *testing.T) {
 	if pollResp.StatusCode != http.StatusGone && pollResp.StatusCode != http.StatusNotFound {
 		t.Fatalf("expired poll status = %d, want 410 or 404", pollResp.StatusCode)
 	}
+}
+
+func TestExternalMCPBatchRequestsDeferredExposureAndLargePayloads(t *testing.T) {
+	t.Parallel()
+	h, srv := serveExternalHarness(t, mcpserver.Config{})
+	endpoint := srv.ExternalURL()
+	thread := h.CreateThread("Batch Target", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault)).Thread.ID
+	_, readSecret := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "ro-batch")
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "ww-batch")
+
+	postRPC := func(secret, exposure string, body []byte) (int, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if exposure != "" {
+			req.Header.Set(provider.ToolExposureHeader, exposure)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("post %s: %v", endpoint, err)
+		}
+		defer resp.Body.Close()
+		raw, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		return resp.StatusCode, raw
+	}
+
+	roBatch, _ := json.Marshal([]map[string]any{
+		{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "xo_thread_send",
+				"arguments": map[string]any{"threadId": string(thread), "message": "batch-bypass"},
+			},
+		},
+	})
+	status, raw := postRPC(readSecret, "", roBatch)
+	if status != http.StatusOK || !strings.Contains(string(raw), string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("read-only batch call should return capability denied, got status=%d body=%s", status, raw)
+	}
+	proj, _, err := h.Engine.Threads.GetThreadProjection(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	if len(proj.Messages) != 0 {
+		t.Fatalf("read-only batch request mutated thread messages: %+v", proj.Messages)
+	}
+
+	wwBatch, _ := json.Marshal([]map[string]any{
+		{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "xo_project_clone",
+				"arguments": map[string]any{"url": "https://example.com/a.git", "destinationPath": filepath.Join(t.TempDir(), "clone")},
+			},
+		},
+	})
+	status, raw = postRPC(writeSecret, "", wwBatch)
+	if status != http.StatusOK || !strings.Contains(string(raw), string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("workspace-write batch host call should return capability denied, got status=%d body=%s", status, raw)
+	}
+
+	listBatch, _ := json.Marshal([]map[string]any{
+		{"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+	})
+	status, raw = postRPC(readSecret, "deferred", listBatch)
+	if status != http.StatusOK {
+		t.Fatalf("batched tools/list status = %d, body=%s", status, raw)
+	}
+	if strings.Contains(string(raw), `"xo_thread_send"`) {
+		t.Fatalf("batched tools/list leaked denied tool to read-only caller: %s", raw)
+	}
+	if strings.Contains(string(raw), `"xo_project_list"`) {
+		t.Fatalf("batched tools/list bypassed deferred exposure filtering: %s", raw)
+	}
+	if !strings.Contains(string(raw), `"orchestrator_capabilities"`) {
+		t.Fatalf("batched tools/list missing direct tool orchestrator_capabilities: %s", raw)
+	}
+
+	largeMsg := strings.Repeat("x", (1<<20)+4096)
+	largeCall, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "xo_thread_send",
+			"arguments": map[string]any{"threadId": string(thread), "message": largeMsg},
+		},
+	})
+	status, raw = postRPC(readSecret, "", largeCall)
+	if status != http.StatusOK || !strings.Contains(string(raw), string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("oversized read-only call should return capability denied, got status=%d body=%s", status, raw)
+	}
+	status, raw = postRPC(writeSecret, "", largeCall)
+	if status != http.StatusOK || strings.Contains(string(raw), `"isError":true`) || strings.Contains(string(raw), `"error":`) {
+		t.Fatalf("oversized workspace-write call failed (possible body truncation): status=%d body=%s", status, raw)
+	}
+	proj, _, err = h.Engine.Threads.GetThreadProjection(context.Background(), thread)
+	if err != nil {
+		t.Fatalf("GetThreadProjection after large send: %v", err)
+	}
+	if len(proj.Messages) == 0 || len(proj.Messages[0].Text) != len(largeMsg) {
+		gotLen := 0
+		if len(proj.Messages) > 0 {
+			gotLen = len(proj.Messages[0].Text)
+		}
+		t.Fatalf("large message length = %d, want %d", gotLen, len(largeMsg))
+	}
+}
+
+func TestExternalMCPThreadConfigureEnforcesModeCeilingAndModelOptions(t *testing.T) {
+	t.Parallel()
+	modeOption := provider.ModelOptionDescriptor{
+		ID:      "mode",
+		Role:    provider.ModelOptionRoleMode,
+		Kind:    provider.ModelOptionSelect,
+		Choices: []provider.ModelOptionChoice{{ID: "default"}, {ID: "bypassPermissions"}},
+	}
+	effortOption := provider.ModelOptionDescriptor{
+		ID:      "effort",
+		Kind:    provider.ModelOptionSelect,
+		Choices: []provider.ModelOptionChoice{{ID: "low"}, {ID: "high"}},
+	}
+	h, srv := serveExternalHarness(t, mcpserver.Config{}, func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Providers = func(ctx context.Context) []provider.ProbeResult {
+			probe := h.Mock.Probe(ctx)
+			for i := range probe.Models {
+				probe.Models[i].Options = []provider.ModelOptionDescriptor{modeOption, effortOption}
+			}
+			return []provider.ProbeResult{probe}
+		}
+	})
+	endpoint := srv.ExternalURL()
+	fullThread := h.CreateThread("Full Target", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault)).Thread.ID
+	autoThread := h.CreateThread("Auto Target", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault)).Thread.ID
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "writer")
+	_, fullSecret := issueExternalToken(t, h, domain.ExternalMCPScopeFullAccess, "admin")
+
+	writeSess := externalSession(t, endpoint, writeSecret)
+	fullSess := externalSession(t, endpoint, fullSecret)
+	instance := string(h.Mock.InstanceID())
+
+	if text, failed := call(t, writeSess, "xo_thread_configure", map[string]any{
+		"threadId": string(fullThread),
+		"modelSelection": map[string]any{
+			"instanceId": instance,
+			"model":      "mock-model-1",
+			"options":    map[string]any{"effort": "high"},
+		},
+	}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("workspace-write configured a full-access thread: failed=%v text=%s", failed, text)
+	}
+
+	if text, failed := call(t, writeSess, "xo_thread_configure", map[string]any{
+		"threadId": string(autoThread),
+		"modelSelection": map[string]any{
+			"instanceId": instance,
+			"model":      "mock-model-1",
+			"options":    map[string]any{"mode": "bypassPermissions"},
+		},
+	}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("workspace-write set ModelOptionRoleMode option: failed=%v text=%s", failed, text)
+	}
+
+	if text, failed := call(t, writeSess, "xo_thread_configure", map[string]any{
+		"threadId": string(autoThread),
+		"modelSelection": map[string]any{
+			"instanceId": instance,
+			"model":      "mock-model-1",
+			"options":    map[string]any{"effort": "high"},
+		},
+	}); failed {
+		t.Fatalf("workspace-write should configure non-mode option on auto thread: %s", text)
+	}
+
+	if text, failed := call(t, fullSess, "xo_thread_configure", map[string]any{
+		"threadId": string(fullThread),
+		"modelSelection": map[string]any{
+			"instanceId": instance,
+			"model":      "mock-model-1",
+			"options":    map[string]any{"mode": "bypassPermissions"},
+		},
+	}); failed {
+		t.Fatalf("full-access should configure full-access thread and mode option: %s", text)
+	}
+}
+
+func TestExternalMCPWorkflowSignalEnforcesPermissions(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, srv := serveExternalHarness(t, mcpserver.Config{})
+	endpoint := srv.ExternalURL()
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "writer")
+	_, fullSecret := issueExternalToken(t, h, domain.ExternalMCPScopeFullAccess, "admin")
+	writeSess := externalSession(t, endpoint, writeSecret)
+	fullSess := externalSession(t, endpoint, fullSecret)
+
+	runner := workflow.NewRunner(h.Store, nil)
+	shellDef, err := workflow.Parse([]byte(`name: deploy-shell
+steps:
+  - id: gate
+    type: wait
+    channel: ship
+  - id: run_cmd
+    type: shell
+    cmd: "printf ok"
+`), "deploy-shell.yaml")
+	if err != nil {
+		t.Fatalf("Parse shellDef: %v", err)
+	}
+	shellRun, err := runner.Start(ctx, shellDef, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatalf("Start shellRun: %v", err)
+	}
+
+	fullAgentDef, err := workflow.Parse([]byte(`name: deploy-full-agent
+steps:
+  - id: gate
+    type: wait
+    channel: go
+  - id: act
+    type: agent
+    runtime_mode: full-access
+    prompt: "deploy"
+`), "deploy-full-agent.yaml")
+	if err != nil {
+		t.Fatalf("Parse fullAgentDef: %v", err)
+	}
+	fullAgentRun, err := runner.Start(ctx, fullAgentDef, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatalf("Start fullAgentRun: %v", err)
+	}
+
+	safeDef, err := workflow.Parse([]byte(`name: safe-wait
+steps:
+  - id: gate
+    type: wait
+    channel: done
+`), "safe-wait.yaml")
+	if err != nil {
+		t.Fatalf("Parse safeDef: %v", err)
+	}
+	safeRun, err := runner.Start(ctx, safeDef, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatalf("Start safeRun: %v", err)
+	}
+
+	if text, failed := call(t, writeSess, "xo_workflow", map[string]any{
+		"action": "signal", "runId": string(shellRun.ID), "wait": "gate", "value": "go",
+	}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("workspace-write signaled shell workflow: failed=%v text=%s", failed, text)
+	}
+	if text, failed := call(t, writeSess, "xo_workflow", map[string]any{
+		"action": "signal", "runId": string(fullAgentRun.ID), "wait": "gate", "value": "go",
+	}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("workspace-write signaled full-access agent workflow: failed=%v text=%s", failed, text)
+	}
+	if text, failed := call(t, writeSess, "xo_workflow", map[string]any{
+		"action": "signal", "workflow": "deploy-shell", "channel": "future-channel", "value": "go",
+	}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("workspace-write buffered wildcard channel signal: failed=%v text=%s", failed, text)
+	}
+
+	safeRes := reply[struct{ Run domain.WorkflowRun }](t, writeSess, "xo_workflow", map[string]any{
+		"action": "signal", "runId": string(safeRun.ID), "wait": "gate", "value": "ok",
+	})
+	if safeRes.Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("workspace-write safe workflow status = %s, want completed", safeRes.Run.Status)
+	}
+
+	fullRes := reply[struct{ Run domain.WorkflowRun }](t, fullSess, "xo_workflow", map[string]any{
+		"action": "signal", "runId": string(shellRun.ID), "wait": "gate", "value": "ok",
+	})
+	if fullRes.Run.Status != domain.WorkflowRunCompleted {
+		t.Fatalf("full-access shell workflow status = %s, want completed", fullRes.Run.Status)
+	}
+}
+
+func TestExternalMCPSettleRespectsTrustedRepoSettleScripts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, srv := serveExternalHarness(t, mcpserver.Config{})
+	repoTOML := "[[scripts]]\nname = \"cleanup\"\ncommand = \"true\"\nsettle = true\n"
+	if err := os.WriteFile(config.RepoConfigPath(h.RepoDir), []byte(repoTOML), 0o600); err != nil {
+		t.Fatalf("write xocode.toml: %v", err)
+	}
+	_, repoHash, found, err := config.LoadRepoConfig(h.RepoDir)
+	if err != nil || !found {
+		t.Fatalf("LoadRepoConfig: found=%v err=%v", found, err)
+	}
+	project := h.Project
+	project.TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: repoHash, TrustedAt: time.Now().UTC()}
+	if err := h.Engine.Projects.UpdateProject(ctx, project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+
+	target := h.CreateThread("Repo Settle Target", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault)).Thread.ID
+	_, writeSecret := issueExternalToken(t, h, domain.ExternalMCPScopeWorkspaceWrite, "writer")
+	_, fullSecret := issueExternalToken(t, h, domain.ExternalMCPScopeFullAccess, "admin")
+
+	writeSess := externalSession(t, srv.ExternalURL(), writeSecret)
+	if text, failed := call(t, writeSess, "xo_thread_organize", map[string]any{
+		"threadId": string(target), "action": "settle",
+	}); !failed || !strings.Contains(text, string(mcpserver.ErrCodeCapabilityDenied)) {
+		t.Fatalf("workspace-write settled thread with trusted xocode.toml settle script: failed=%v text=%s", failed, text)
+	}
+
+	fullSess := externalSession(t, srv.ExternalURL(), fullSecret)
+	if text, failed := call(t, fullSess, "xo_thread_organize", map[string]any{
+		"threadId": string(target), "action": "settle",
+	}); failed {
+		t.Fatalf("full-access could not settle thread with trusted xocode.toml settle script: %s", text)
+	}
+}
+
+func TestExternalMCPPollWakesImmediatelyOnDeleteRevokeAndShutdown(t *testing.T) {
+	t.Parallel()
+	h, srv := serveExternalHarness(t, mcpserver.Config{ExternalAddr: "127.0.0.1:0"})
+	baseURL := strings.TrimSuffix(srv.ExternalURL(), "/mcp")
+
+	createSub := func(secret string) string {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp/events/subscriptions", strings.NewReader(`{}`))
+		req.Header.Set("Authorization", "Bearer "+secret)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("create sub: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("create sub status = %d", resp.StatusCode)
+		}
+		var out struct {
+			SubscriptionID string `json:"subscriptionId"`
+		}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return out.SubscriptionID
+	}
+
+	startLongPoll := func(secret, subID string) <-chan int {
+		ch := make(chan int, 1)
+		go func() {
+			req, _ := http.NewRequest(http.MethodGet, baseURL+"/mcp/events/subscriptions/"+subID+"/poll?waitMs=30000", nil)
+			req.Header.Set("Authorization", "Bearer "+secret)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				ch <- -1
+				return
+			}
+			_ = resp.Body.Close()
+			ch <- resp.StatusCode
+		}()
+		time.Sleep(50 * time.Millisecond)
+		return ch
+	}
+
+	awaitStatus := func(label string, ch <-chan int, want int) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			if got != want {
+				t.Fatalf("%s: poll status = %d, want %d", label, got, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: long-poll did not wake up promptly", label)
+		}
+	}
+
+	tok1, secret1 := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "poll-del-revoke")
+	subDel := createSub(secret1)
+	delCh := startLongPoll(secret1, subDel)
+	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/mcp/events/subscriptions/"+subDel, nil)
+	delReq.Header.Set("Authorization", "Bearer "+secret1)
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil {
+		t.Fatalf("delete sub: %v", err)
+	}
+	_ = delResp.Body.Close()
+	awaitStatus("delete subscription", delCh, http.StatusGone)
+
+	subRevoke := createSub(secret1)
+	revCh := startLongPoll(secret1, subRevoke)
+	if revoked, err := srv.RevokeExternalToken(context.Background(), tok1.ID); err != nil || !revoked {
+		t.Fatalf("RevokeExternalToken: revoked=%v err=%v", revoked, err)
+	}
+	awaitStatus("revoke token", revCh, http.StatusGone)
+
+	_, secret2 := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "poll-shutdown")
+	subShutdown := createSub(secret2)
+	shutCh := startLongPoll(secret2, subShutdown)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Server.Shutdown blocked on long-poll: %v", err)
+	}
+	awaitStatus("server shutdown", shutCh, http.StatusGone)
 }

@@ -514,7 +514,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 	for i := range p.Runs {
 		r := &p.Runs[i]
 		runOrdinalByID[r.ID] = r.Ordinal
-		if latestRun == nil || r.Ordinal > latestRun.Ordinal {
+		if !r.Hidden() && (latestRun == nil || r.Ordinal > latestRun.Ordinal) {
 			latestRun = r
 		}
 		if r.Status == RunStatusCompleted || r.Status == RunStatusFailed {

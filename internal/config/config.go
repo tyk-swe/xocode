@@ -1423,7 +1423,55 @@ func (c Config) HasExplicitDefaultModel() bool {
 	return c.Defaults.Model != "" && c.Defaults.Model != builtin.Defaults.Model
 }
 
-func (c Config) ForTOMLEncode() Config {
+func (c Config) HasExplicitUseWorktree() bool {
+	return globalHasExplicitUseWorktree(c)
+}
+
+func (c Config) HasExplicitStartFromOrigin() bool {
+	return globalHasExplicitStartFromOrigin(c)
+}
+
+type TOMLDefaultsConfig struct {
+	Provider         domain.ProviderInstanceID `toml:"provider,omitempty"`
+	Model            string                    `toml:"model,omitempty"`
+	Effort           string                    `toml:"effort,omitempty"`
+	FastMode         bool                      `toml:"fast_mode,omitempty"`
+	FollowUpBehavior string                    `toml:"follow_up_behavior,omitempty"`
+	RuntimeMode      domain.RuntimeMode        `toml:"runtime_mode"`
+	InteractionMode  domain.InteractionMode    `toml:"interaction_mode"`
+	UseWorktree      *bool                     `toml:"use_worktree,omitempty"`
+	AutoCheckpoint   *bool                     `toml:"auto_checkpoint,omitempty"`
+	UsageLimitRetry  *bool                     `toml:"usage_limit_retry,omitempty"`
+	Theme            string                    `toml:"theme,omitempty"`
+}
+
+type TOMLConfig struct {
+	DBPath                      string                                               `toml:"db_path,omitempty"`
+	EnvironmentID               domain.EnvironmentID                                 `toml:"environment_id,omitempty"`
+	EnvironmentLabel            string                                               `toml:"environment_label,omitempty"`
+	CustomInstructions          string                                               `toml:"custom_instructions,omitempty"`
+	NewWorktreesStartFromOrigin *bool                                                `toml:"new_worktrees_start_from_origin,omitempty"`
+	Settlement                  SettlementConfig                                     `toml:"settlement"`
+	WorktreeCleanup             WorktreeCleanupConfig                                `toml:"worktree_cleanup"`
+	Compaction                  CompactionConfig                                     `toml:"compaction,omitempty"`
+	Server                      ServerConfig                                         `toml:"server,omitempty"`
+	Diagnostics                 DiagnosticsConfig                                    `toml:"diagnostics,omitempty"`
+	PairingTokens               []PairingToken                                       `toml:"pairing_tokens,omitempty"`
+	Peers                       map[string]PeerEnvironment                           `toml:"peers,omitempty"`
+	Notifications               NotificationsConfig                                  `toml:"notifications"`
+	Defaults                    TOMLDefaultsConfig                                   `toml:"defaults"`
+	TUI                         TUIConfig                                            `toml:"tui,omitempty"`
+	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty"`
+	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty"`
+	GitHub                      GitHubConfig                                         `toml:"github,omitempty"`
+	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers"`
+	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty"`
+	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty"`
+	Hooks                       []HookConfig                                         `toml:"hooks,omitempty"`
+	PermissionRules             []domain.PermissionRule                              `toml:"permission_rules,omitempty"`
+}
+
+func (c Config) ForTOMLEncode() TOMLConfig {
 	out := c
 	if !out.HasExplicitDefaultProvider() {
 		out.Defaults.Provider = ""
@@ -1431,7 +1479,53 @@ func (c Config) ForTOMLEncode() Config {
 	if !out.HasExplicitDefaultModel() {
 		out.Defaults.Model = ""
 	}
-	return out
+	var startFromOrigin *bool
+	if out.HasExplicitStartFromOrigin() {
+		v := out.NewWorktreesStartFromOrigin
+		startFromOrigin = &v
+	}
+	var useWorktree *bool
+	if out.HasExplicitUseWorktree() {
+		v := out.Defaults.UseWorktree
+		useWorktree = &v
+	}
+	return TOMLConfig{
+		DBPath:                      out.DBPath,
+		EnvironmentID:               out.EnvironmentID,
+		EnvironmentLabel:            out.EnvironmentLabel,
+		CustomInstructions:          out.CustomInstructions,
+		NewWorktreesStartFromOrigin: startFromOrigin,
+		Settlement:                  out.Settlement,
+		WorktreeCleanup:             out.WorktreeCleanup,
+		Compaction:                  out.Compaction,
+		Server:                      out.Server,
+		Diagnostics:                 out.Diagnostics,
+		PairingTokens:               out.PairingTokens,
+		Peers:                       out.Peers,
+		Notifications:               out.Notifications,
+		Defaults: TOMLDefaultsConfig{
+			Provider:         out.Defaults.Provider,
+			Model:            out.Defaults.Model,
+			Effort:           out.Defaults.Effort,
+			FastMode:         out.Defaults.FastMode,
+			FollowUpBehavior: out.Defaults.FollowUpBehavior,
+			RuntimeMode:      out.Defaults.RuntimeMode,
+			InteractionMode:  out.Defaults.InteractionMode,
+			UseWorktree:      useWorktree,
+			AutoCheckpoint:   out.Defaults.AutoCheckpoint,
+			UsageLimitRetry:  out.Defaults.UsageLimitRetry,
+			Theme:            out.Defaults.Theme,
+		},
+		TUI:             out.TUI,
+		TextGeneration:  out.TextGeneration,
+		MCP:             out.MCP,
+		GitHub:          out.GitHub,
+		Providers:       out.Providers,
+		MCPServers:      out.MCPServers,
+		DisabledSkills:  out.DisabledSkills,
+		Hooks:           out.Hooks,
+		PermissionRules: out.PermissionRules,
+	}
 }
 
 func Encode(cfg Config) ([]byte, error) {
@@ -1497,11 +1591,11 @@ func HashBytes(data []byte) string {
 }
 
 func Hash(cfg Config) (string, error) {
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
+	encoded, err := Encode(cfg)
+	if err != nil {
 		return "", err
 	}
-	return HashBytes(buf.Bytes()), nil
+	return HashBytes(encoded), nil
 }
 
 func LoadEditable(homeDir string, fallback Config) (Config, string, error) {
@@ -1559,6 +1653,8 @@ func Update(homeDir string, fn func(*Config) error) (Config, error) {
 		}
 		prevProvider := cfg.Defaults.Provider
 		prevModel := cfg.Defaults.Model
+		prevUseWorktree := cfg.Defaults.UseWorktree
+		prevStartFromOrigin := cfg.NewWorktreesStartFromOrigin
 		if err := fn(&cfg); err != nil {
 			return err
 		}
@@ -1567,6 +1663,12 @@ func Update(homeDir string, fn func(*Config) error) (Config, error) {
 		}
 		if cfg.Defaults.Model != prevModel {
 			cfg.Explicit.Model = cfg.Defaults.Model != ""
+		}
+		if cfg.Defaults.UseWorktree != prevUseWorktree {
+			cfg.Explicit.UseWorktree = true
+		}
+		if cfg.NewWorktreesStartFromOrigin != prevStartFromOrigin {
+			cfg.Explicit.StartFromOrigin = true
 		}
 		if err := Save(cfg); err != nil {
 			return err

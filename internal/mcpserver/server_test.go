@@ -1950,6 +1950,106 @@ func TestSettlingAThreadWithSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
 	}
 }
 
+func TestSettlingAThreadWithTrustedRepoSettleScriptsNeedsAFullAccessAgent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	repoTOML := "[[scripts]]\nname = \"cleanup\"\ncommand = \"true\"\nsettle = true\n"
+	if err := os.WriteFile(config.RepoConfigPath(h.RepoDir), []byte(repoTOML), 0o600); err != nil {
+		t.Fatalf("write xocode.toml: %v", err)
+	}
+	_, repoHash, found, err := config.LoadRepoConfig(h.RepoDir)
+	if err != nil || !found {
+		t.Fatalf("LoadRepoConfig: found=%v err=%v", found, err)
+	}
+	project := h.Project
+	project.TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: repoHash, TrustedAt: time.Now().UTC()}
+	if err := h.Engine.Projects.UpdateProject(ctx, project); err != nil {
+		t.Fatalf("UpdateProject: %v", err)
+	}
+	settled := func(thread domain.ThreadID) bool {
+		proj, ok, err := h.Engine.Threads.GetThreadProjection(ctx, thread)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+		}
+		return proj.Thread.SettledAt != nil || proj.Thread.PendingSettle
+	}
+	_, autoTools := runningThread(t, h, "Auto", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault))
+	idle := h.CreateThread("Idle").Thread.ID
+	if text, failed := call(t, agent(t, overHTTP(autoTools)), "xo_thread_organize", map[string]any{"threadId": string(idle), "action": "settle"}); !failed || settled(idle) {
+		t.Fatalf("an auto agent settled a thread with trusted xocode.toml settle script: failed=%v: %s", failed, text)
+	}
+	_, fullAccess := runningThread(t, h, "Full access", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	if text, failed := call(t, agent(t, overHTTP(fullAccess)), "xo_thread_organize", map[string]any{"threadId": string(idle), "action": "settle"}); failed || !settled(idle) {
+		t.Fatalf("a full-access agent could not settle a thread with trusted xocode.toml settle script: failed=%v: %s", failed, text)
+	}
+}
+
+func TestRestrictedAgentsCannotBypassWorkflowPermissionsViaChannelSignal(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))
+	wfDir := filepath.Join(h.RepoDir, config.DefaultDirName, config.WorkflowsDirName)
+	if err := os.MkdirAll(wfDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	shellYAML := "name: shell-wf\nsteps:\n  - id: wait_ready\n    type: wait\n    channel: ready\n  - id: run\n    type: shell\n    cmd: \"printf ok\"\n"
+	agentYAML := "name: agent-wf\nsteps:\n  - id: wait_ready\n    type: wait\n    channel: ready\n  - id: act\n    type: agent\n    prompt: \"work\"\n"
+	if err := os.WriteFile(filepath.Join(wfDir, "shell-wf.yaml"), []byte(shellYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wfDir, "agent-wf.yaml"), []byte(agentYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, autoTools := runningThread(t, h, "Auto", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault))
+	_, planTools := runningThread(t, h, "Plan", withModes(domain.RuntimeModeFullAccess, domain.InteractionModePlan))
+	_, fullTools := runningThread(t, h, "Full", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+
+	autoSess := agent(t, overHTTP(autoTools))
+	planSess := agent(t, overHTTP(planTools))
+	fullSess := agent(t, overHTTP(fullTools))
+
+	if text, failed := call(t, autoSess, "xo_workflow", map[string]any{
+		"action": "signal", "workflow": "shell-wf", "channel": "ready", "value": "go",
+	}); !failed {
+		t.Fatalf("auto agent buffered signal for shell workflow before wait opened: %s", text)
+	}
+	if text, failed := call(t, planSess, "xo_workflow", map[string]any{
+		"action": "signal", "workflow": "agent-wf", "channel": "ready", "value": "go",
+	}); !failed {
+		t.Fatalf("plan agent buffered signal for default-mode agent workflow before wait opened: %s", text)
+	}
+	if text, failed := call(t, autoSess, "xo_workflow", map[string]any{
+		"action": "signal", "workflow": "unknown-wf", "channel": "ready", "value": "go",
+	}); !failed {
+		t.Fatalf("auto agent buffered signal for unknown workflow: %s", text)
+	}
+
+	// Verify no buffered signal was stored by starting shell-wf and confirming it still waits.
+	shellDef, err := workflow.Parse([]byte(shellYAML), "shell-wf.yaml")
+	if err != nil {
+		t.Fatalf("Parse shellYAML: %v", err)
+	}
+	run, err := workflow.NewRunner(h.Store, nil).Start(ctx, shellDef, h.Project.ID, h.RepoDir, nil, "")
+	if err != nil {
+		t.Fatalf("Start shell-wf: %v", err)
+	}
+	if run.Status != domain.WorkflowRunWaiting {
+		t.Fatalf("rejected channel signal was still buffered and woke shell-wf (status=%s)", run.Status)
+	}
+
+	// Full-access agent can still buffer a pre-arrival signal for shell-wf on another channel.
+	res := reply[struct {
+		Buffered bool `json:"buffered"`
+	}](t, fullSess, "xo_workflow", map[string]any{
+		"action": "signal", "workflow": "shell-wf", "channel": "future", "value": "go",
+	})
+	if !res.Buffered {
+		t.Fatalf("full-access pre-arrival signal should be buffered: %+v", res)
+	}
+}
+
 func TestAgentsCanHaveTheirThreadRetitledMidTurn(t *testing.T) {
 	t.Parallel()
 	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"))

@@ -1,10 +1,17 @@
 package cli_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
@@ -12,6 +19,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/server"
 )
 
 func TestMCPCLICommands(t *testing.T) {
@@ -203,5 +211,125 @@ func TestOpenBrowserURLValidation(t *testing.T) {
 		if err := cli.OpenBrowserURLForTest(invalid); err == nil {
 			t.Fatalf("OpenBrowserURLForTest(%q) succeeded, want error", invalid)
 		}
+	}
+}
+
+func TestCLIMCPOAuthLoginBareCodeCustomRedirectAndCodeFlag(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	var mu sync.Mutex
+	var lastRedirectURI string
+	var lastCodeVerifier string
+	var srvURL string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"authorization_endpoint": srvURL + "/authorize",
+			"token_endpoint":         srvURL + "/token",
+		})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		lastRedirectURI = r.FormValue("redirect_uri")
+		lastCodeVerifier = r.FormValue("code_verifier")
+		mu.Unlock()
+		if r.FormValue("code") == "" || r.FormValue("code_verifier") == "" {
+			http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token":  "cli-oauth-token",
+			"token_type":    "Bearer",
+			"refresh_token": "cli-oauth-refresh",
+			"expires_in":    3600,
+		})
+	})
+	oauthSrv := httptest.NewServer(mux)
+	t.Cleanup(oauthSrv.Close)
+	srvURL = oauthSrv.URL
+
+	homeDir := t.TempDir()
+	srv, err := server.Start(ctx, homeDir,
+		app.WithExtraAdapters(mock.New()),
+		app.WithHTTPClient(oauthSrv.Client()),
+		app.WithDisableCheckpoints(true),
+	)
+	if err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	runWithOpts := func(extra []cli.Option, args ...string) (string, string, error) {
+		var stdout, stderr bytes.Buffer
+		opts := append([]cli.Option{
+			withTestServer(),
+			cli.WithStreams(&stdout, &stderr),
+		}, extra...)
+		cmd := cli.NewRootCommand(opts...)
+		cmd.SetArgs(append([]string{"--home", homeDir}, args...))
+		err := cmd.ExecuteContext(ctx)
+		return stdout.String(), stderr.String(), err
+	}
+
+	if out, stderr, err := runWithOpts(nil,
+		"mcp", "add", "docs",
+		"--url", srvURL+"/mcp",
+		"--oauth",
+		"--oauth-client-id", "cli-client",
+		"--json",
+	); err != nil {
+		t.Fatalf("mcp add: %v\n%s%s", err, out, stderr)
+	}
+
+	out, stderr, err := runWithOpts([]cli.Option{
+		cli.WithStdin(strings.NewReader("bare-code-123\n")),
+		cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+	}, "mcp", "auth", "login", "docs", "--no-browser", "--json")
+	if err != nil {
+		t.Fatalf("interactive bare code login failed: %v\n%s%s", err, out, stderr)
+	}
+	var status domain.MCPOAuthStatus
+	if err := json.Unmarshal([]byte(out), &status); err != nil {
+		t.Fatalf("unmarshal bare code status: %v\n%s", err, out)
+	}
+	if !status.Authenticated {
+		t.Fatalf("expected authenticated after bare code paste, got %+v", status)
+	}
+
+	if _, _, err := runWithOpts(nil, "mcp", "auth", "logout", "docs", "--json"); err != nil {
+		t.Fatalf("mcp auth logout: %v", err)
+	}
+
+	start := time.Now()
+	_, _, err = runWithOpts([]cli.Option{
+		cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return false }),
+	}, "mcp", "auth", "login", "docs", "--redirect-url", "https://app.example.com/cb", "--timeout", "10s")
+	if err == nil || !strings.Contains(err.Error(), "no local callback listener") {
+		t.Fatalf("expected immediate error for custom --redirect-url without code, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("custom --redirect-url blocked for %v, expected immediate return", elapsed)
+	}
+
+	out, stderr, err = runWithOpts(nil, "mcp", "auth", "login", "docs", "--code", "manual-code-456", "--json")
+	if err != nil {
+		t.Fatalf("mcp auth login --code failed: %v\n%s%s", err, out, stderr)
+	}
+	var status2 domain.MCPOAuthStatus
+	if err := json.Unmarshal([]byte(out), &status2); err != nil {
+		t.Fatalf("unmarshal --code status: %v\n%s", err, out)
+	}
+	if !status2.Authenticated {
+		t.Fatalf("expected authenticated after --code, got %+v", status2)
+	}
+	mu.Lock()
+	gotRedirect := lastRedirectURI
+	gotVerifier := lastCodeVerifier
+	mu.Unlock()
+	if gotRedirect != "https://app.example.com/cb" || gotVerifier == "" {
+		t.Fatalf("expected original flow redirect_uri & verifier, got redirect=%q verifier=%q", gotRedirect, gotVerifier)
 	}
 }

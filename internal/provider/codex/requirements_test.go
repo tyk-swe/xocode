@@ -3,6 +3,7 @@ package codex
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -34,6 +35,121 @@ func TestCodexRequirementsModeCap(t *testing.T) {
 		modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
 		if !slices.Equal(modes, defaultSupportedRuntimeModes) {
 			t.Fatalf("modes = %v, want %v", modes, defaultSupportedRuntimeModes)
+		}
+	})
+
+	t.Run("unreadable existing requirements file fails closed and recovers on chmod", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root Unix permissions")
+		}
+		t.Parallel()
+		path := filepath.Join(t.TempDir(), "requirements.toml")
+		if err := os.WriteFile(path, []byte("allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+		adapter := NewAdapter(Config{RequirementsPaths: []string{path}})
+		modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		wantClosed := []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+		if !slices.Equal(modes, wantClosed) {
+			t.Fatalf("unreadable file modes = %v, want %v", modes, wantClosed)
+		}
+		if adapter.allowsSandboxMode("workspace-write") {
+			t.Fatalf("expected unreadable requirements file to disallow workspace-write escalation")
+		}
+
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		modes = adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		wantRecovered := []domain.RuntimeMode{
+			domain.RuntimeModeApprovalRequired,
+			domain.RuntimeModeAutoAcceptEdits,
+			domain.RuntimeModeAuto,
+		}
+		if !slices.Equal(modes, wantRecovered) {
+			t.Fatalf("recovered modes = %v, want %v", modes, wantRecovered)
+		}
+		if !adapter.allowsSandboxMode("workspace-write") {
+			t.Fatalf("expected recovered requirements file to allow workspace-write")
+		}
+	})
+
+	t.Run("unreadable parent directory fails closed and recovers on chmod", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root Unix permissions")
+		}
+		t.Parallel()
+		parentDir := filepath.Join(t.TempDir(), "restricted")
+		if err := os.MkdirAll(parentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(parentDir, "requirements.toml")
+		if err := os.WriteFile(path, []byte("allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(parentDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(parentDir, 0o700) })
+
+		adapter := NewAdapter(Config{RequirementsPaths: []string{path}})
+		modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		if want := []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}; !slices.Equal(modes, want) {
+			t.Fatalf("stat-error modes = %v, want %v", modes, want)
+		}
+		if adapter.allowsSandboxMode("workspace-write") {
+			t.Fatalf("expected stat-error requirements path to disallow workspace-write")
+		}
+
+		if err := os.Chmod(parentDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		modes = adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		wantRecovered := []domain.RuntimeMode{
+			domain.RuntimeModeApprovalRequired,
+			domain.RuntimeModeAutoAcceptEdits,
+			domain.RuntimeModeAuto,
+		}
+		if !slices.Equal(modes, wantRecovered) {
+			t.Fatalf("recovered modes = %v, want %v", modes, wantRecovered)
+		}
+	})
+
+	t.Run("read-only and workspace-write sandbox caps are consistent", func(t *testing.T) {
+		t.Parallel()
+		roPath := filepath.Join(t.TempDir(), "ro.toml")
+		if err := os.WriteFile(roPath, []byte("allowed_sandbox_modes = [\"read-only\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		roAdapter := NewAdapter(Config{RequirementsPaths: []string{roPath}})
+		roModes := roAdapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		if want := []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}; !slices.Equal(roModes, want) {
+			t.Fatalf("read-only modes = %v, want %v", roModes, want)
+		}
+		if roAdapter.allowsSandboxMode("workspace-write") {
+			t.Fatalf("read-only cap must not allow workspace-write")
+		}
+
+		wsPath := filepath.Join(t.TempDir(), "ws.toml")
+		if err := os.WriteFile(wsPath, []byte("allowed_sandbox_modes = [\"workspace-write\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		wsAdapter := NewAdapter(Config{RequirementsPaths: []string{wsPath}})
+		wsModes := wsAdapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+		wantWS := []domain.RuntimeMode{
+			domain.RuntimeModeAutoAcceptEdits,
+			domain.RuntimeModeAuto,
+		}
+		if !slices.Equal(wsModes, wantWS) {
+			t.Fatalf("workspace-write modes = %v, want %v", wsModes, wantWS)
+		}
+		if !wsAdapter.allowsSandboxMode("workspace-write") || wsAdapter.allowsSandboxMode("read-only") {
+			t.Fatalf("unexpected sandbox allowance for workspace-write-only requirements")
 		}
 	})
 

@@ -68,9 +68,12 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.CancelWorkflow(ctx, in.ID, in.Reason)
 	})
 	handle(mux, rpc.ClearIssueTracker, func(ctx context.Context, in domain.Project) (domain.Project, error) {
-		return a.ClearIssueTracker(ctx, in)
+		p, err := a.ClearIssueTracker(ctx, in)
+		return redactRPCProject(p), err
 	})
-	handle(mux, rpc.Config, func(ctx context.Context, in rpc.Empty) (config.Config, error) { return a.Config(), nil })
+	handle(mux, rpc.Config, func(ctx context.Context, in rpc.Empty) (config.Config, error) {
+		return redactRPCConfig(a.Config()), nil
+	})
 	handle(mux, rpc.CreateThread, func(ctx context.Context, in app.CreateThreadInput) (domain.ThreadProjection, error) {
 		return a.CreateThread(ctx, in)
 	})
@@ -94,7 +97,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.Doctor, func(ctx context.Context, in bool) (app.DoctorReport, error) { return a.Doctor(ctx, in) })
 	handle(mux, rpc.EnsureProject, func(ctx context.Context, in string) (rpc.Pair[domain.Project, bool], error) {
 		first, second, err := a.EnsureProject(ctx, in)
-		return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+		return rpc.Pair[domain.Project, bool]{First: redactRPCProject(first), Second: second}, err
 	})
 	handle(mux, rpc.FindWorkflowWait, func(ctx context.Context, in rpc.FindWorkflowWaitInput) (workflow.OpenWait, error) {
 		return a.FindWorkflowWait(ctx, in.ID, in.Address)
@@ -128,14 +131,21 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.ImportNativeSession(ctx, in)
 	})
 	handle(mux, rpc.ListFavoriteModels, func(ctx context.Context, in rpc.Empty) ([]domain.ModelRef, error) { return a.ListFavoriteModels(ctx) })
-	handle(mux, rpc.ListProjects, func(ctx context.Context, in rpc.Empty) ([]domain.Project, error) { return a.ListProjects(ctx) })
+	handle(mux, rpc.ListProjects, func(ctx context.Context, in rpc.Empty) ([]domain.Project, error) {
+		projects, err := a.ListProjects(ctx)
+		return redactRPCProjects(projects), err
+	})
 	handle(mux, rpc.ListThreads, func(ctx context.Context, in app.ThreadFilter) ([]domain.ThreadShell, error) {
 		return a.ListThreads(ctx, in)
 	})
 	handle(mux, rpc.ListWorkflowRuns, func(ctx context.Context, in rpc.ListWorkflowRunsInput) ([]domain.WorkflowRun, error) {
 		return a.ListWorkflowRuns(ctx, in.ProjectID, in.Status)
 	})
-	handle(mux, rpc.LoadSnapshot, func(ctx context.Context, in rpc.Empty) (domain.ShellSnapshot, error) { return a.LoadSnapshot(ctx) })
+	handle(mux, rpc.LoadSnapshot, func(ctx context.Context, in rpc.Empty) (domain.ShellSnapshot, error) {
+		snap, err := a.LoadSnapshot(ctx)
+		snap.Projects = redactRPCProjects(snap.Projects)
+		return snap, err
+	})
 	handle(mux, rpc.MergeBackThread, func(ctx context.Context, in rpc.MergeBackThreadInput) (orchestrator.MergeBackResult, error) {
 		return a.MergeBackThread(ctx, in.ID, in.RunID)
 	})
@@ -162,32 +172,46 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 				patch.Title = &t
 			}
 			first, second, err := a.RegisterProjectWithOptions(ctx, in.Path, patch)
-			return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+			return rpc.Pair[domain.Project, bool]{First: redactRPCProject(first), Second: second}, err
 		}
 		first, second, err := a.RegisterProject(ctx, in.Path, in.Title)
-		return rpc.Pair[domain.Project, bool]{First: first, Second: second}, err
+		return rpc.Pair[domain.Project, bool]{First: redactRPCProject(first), Second: second}, err
 	})
 	handle(mux, rpc.ConfigureProject, func(ctx context.Context, in rpc.ConfigureProjectInput) (domain.Project, error) {
-		return a.ConfigureProject(ctx, in.ProjectID, in.Patch)
+		p, err := a.ConfigureProject(ctx, in.ProjectID, in.Patch)
+		return redactRPCProject(p), err
 	})
 	handle(mux, rpc.RemoveProject, func(ctx context.Context, in domain.Project) (rpc.Empty, error) {
 		return rpc.Empty{}, a.RemoveProject(ctx, in)
 	})
-	handle(mux, rpc.ResolveProject, func(ctx context.Context, in string) (domain.Project, error) { return a.ResolveProject(ctx, in) })
+	handle(mux, rpc.ResolveProject, func(ctx context.Context, in string) (domain.Project, error) {
+		p, err := a.ResolveProject(ctx, in)
+		return redactRPCProject(p), err
+	})
 	handle(mux, rpc.ShowProject, func(ctx context.Context, in domain.ProjectID) (app.ProjectShowResult, error) {
-		return a.ShowProject(ctx, in)
+		res, err := a.ShowProject(ctx, in)
+		res.Project = redactRPCProject(res.Project)
+		return res, err
 	})
 	handle(mux, rpc.UpdateProjectSettings, func(ctx context.Context, in app.ProjectSettingsUpdate) (app.ProjectShowResult, error) {
-		return a.UpdateProjectSettings(ctx, in)
+		res, err := a.UpdateProjectSettings(ctx, in)
+		res.Project = redactRPCProject(res.Project)
+		return res, err
 	})
 	handle(mux, rpc.TrustProjectRepoScripts, func(ctx context.Context, in rpc.TrustProjectRepoScriptsInput) (app.ProjectTrustResult, error) {
-		return a.TrustProjectRepoScripts(ctx, in.ProjectID, in.Revoke)
+		res, err := a.TrustProjectRepoScripts(ctx, in.ProjectID, in.Revoke)
+		res.Project = redactRPCProject(res.Project)
+		return res, err
 	})
 	handle(mux, rpc.AddProjectScript, func(ctx context.Context, in rpc.AddProjectScriptInput) (app.ProjectScriptAddResult, error) {
-		return a.AddProjectScript(ctx, in.ProjectID, in.Script, in.Replace)
+		res, err := a.AddProjectScript(ctx, in.ProjectID, in.Script, in.Replace)
+		res.Project = redactRPCProject(res.Project)
+		return res, err
 	})
 	handle(mux, rpc.RemoveProjectScript, func(ctx context.Context, in rpc.RemoveProjectScriptInput) (app.ProjectScriptRemoveResult, error) {
-		return a.RemoveProjectScript(ctx, in.ProjectID, in.Name)
+		res, err := a.RemoveProjectScript(ctx, in.ProjectID, in.Name)
+		res.Project = redactRPCProject(res.Project)
+		return res, err
 	})
 	handle(mux, rpc.ResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (domain.WorkflowRun, error) {
 		return a.ResumeWorkflow(lifetime, in)
@@ -211,7 +235,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.RemovePermissionRule(ctx, in.ProjectID, in.Tier, in.Rule)
 	})
 	handle(mux, rpc.SetIssueTracker, func(ctx context.Context, in rpc.SetIssueTrackerInput) (domain.Project, error) {
-		return a.SetIssueTracker(ctx, in.Project, in.Tracker, in.Token)
+		p, err := a.SetIssueTracker(ctx, in.Project, in.Tracker, in.Token)
+		return redactRPCProject(p), err
 	})
 	handle(mux, rpc.SignalWorkflow, func(ctx context.Context, in rpc.SignalWorkflowInput) (domain.WorkflowRun, error) {
 		return a.SignalWorkflow(lifetime, in.Wait, in.Value)
@@ -246,7 +271,10 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		first, second, err := a.WorkflowRun(ctx, in)
 		return rpc.Pair[workflow.RunDetail, bool]{First: first, Second: second}, err
 	})
-	handle(mux, rpc.UIAddProject, func(ctx context.Context, in string) (domain.Project, error) { return backend.AddProject(ctx, in) })
+	handle(mux, rpc.UIAddProject, func(ctx context.Context, in string) (domain.Project, error) {
+		p, err := backend.AddProject(ctx, in)
+		return redactRPCProject(p), err
+	})
 	handle(mux, rpc.UIGetThread, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
 		return backend.GetThread(ctx, in)
 	})
@@ -325,8 +353,20 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.RevokeExternalMCPToken, func(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
 		return a.RevokeExternalMCPToken(ctx, id)
 	})
-	handle(mux, rpc.ListMCPServers, a.ListMCPServers)
-	handle(mux, rpc.GetMCPServer, a.GetMCPServer)
+	handle(mux, rpc.ListMCPServers, func(ctx context.Context, in domain.MCPServerTarget) (domain.MCPServerListResult, error) {
+		res, err := a.ListMCPServers(ctx, in)
+		if err != nil {
+			return domain.MCPServerListResult{}, err
+		}
+		return redactRPCMCPServerListResult(ctx, res), nil
+	})
+	handle(mux, rpc.GetMCPServer, func(ctx context.Context, in domain.MCPServerGetInput) (domain.MCPServerView, error) {
+		view, err := a.GetMCPServer(ctx, in)
+		if err != nil {
+			return domain.MCPServerView{}, err
+		}
+		return redactRPCMCPServerView(ctx, view), nil
+	})
 	handle(mux, rpc.UpsertMCPServer, a.UpsertMCPServer)
 	handle(mux, rpc.ToggleMCPServer, a.ToggleMCPServer)
 	handle(mux, rpc.RemoveMCPServer, a.RemoveMCPServer)
@@ -358,4 +398,96 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ExportTraces, func(ctx context.Context, in rpc.ExportTracesInput) (app.TraceExportResult, error) {
 		return a.ExportTracesOTLP(ctx, in.Query, in.Endpoint)
 	})
+}
+
+func redactRPCMCPVariable(v domain.MCPServerVariable) domain.MCPServerVariable {
+	redacted := domain.RedactMCPVariable(v)
+	if redacted.Value != "" {
+		redacted.Value = ""
+		redacted.ValueRedacted = true
+	}
+	return redacted
+}
+
+func redactRPCMCPTransport(tr domain.MCPServerTransport) domain.MCPServerTransport {
+	redacted := domain.RedactMCPServerTransport(tr)
+	for i, v := range redacted.Env {
+		redacted.Env[i] = redactRPCMCPVariable(v)
+	}
+	for i, v := range redacted.Headers {
+		redacted.Headers[i] = redactRPCMCPVariable(v)
+	}
+	if redacted.OAuth != nil && redacted.OAuth.ClientSecret != nil {
+		secret := redactRPCMCPVariable(*redacted.OAuth.ClientSecret)
+		redacted.OAuth.ClientSecret = &secret
+	}
+	return redacted
+}
+
+func redactRPCConfig(cfg config.Config) config.Config {
+	if len(cfg.MCPServers) == 0 {
+		return cfg
+	}
+	redacted := make(map[string]domain.MCPServerConfig, len(cfg.MCPServers))
+	for name, srv := range cfg.MCPServers {
+		redacted[name] = domain.MCPServerConfig{
+			Enabled:   srv.Enabled,
+			Transport: redactRPCMCPTransport(srv.Transport),
+		}
+	}
+	cfg.MCPServers = redacted
+	return cfg
+}
+
+func redactRPCProject(p domain.Project) domain.Project {
+	if len(p.MCPServerOverrides) == 0 {
+		return p
+	}
+	redacted := make(map[string]domain.MCPServerProjectOverride, len(p.MCPServerOverrides))
+	for name, ov := range p.MCPServerOverrides {
+		cp := domain.MCPServerProjectOverride{Enabled: ov.Enabled}
+		if ov.Transport != nil {
+			tr := redactRPCMCPTransport(*ov.Transport)
+			cp.Transport = &tr
+		}
+		redacted[name] = cp
+	}
+	p.MCPServerOverrides = redacted
+	return p
+}
+
+func redactRPCProjects(projects []domain.Project) []domain.Project {
+	if len(projects) == 0 {
+		return projects
+	}
+	out := make([]domain.Project, len(projects))
+	for i, p := range projects {
+		out[i] = redactRPCProject(p)
+	}
+	return out
+}
+
+func redactRPCMCPServerView(ctx context.Context, view domain.MCPServerView) domain.MCPServerView {
+	if authScopeFromContext(ctx) != config.PairingScopeFullAccess {
+		view.Transport = redactRPCMCPTransport(view.Transport)
+		return view
+	}
+	view.Transport = domain.RedactMCPServerTransport(view.Transport)
+	if view.Transport.OAuth != nil && view.Transport.OAuth.ClientSecret != nil {
+		secret := redactRPCMCPVariable(*view.Transport.OAuth.ClientSecret)
+		view.Transport.OAuth.ClientSecret = &secret
+	}
+	return view
+}
+
+func redactRPCMCPServerListResult(ctx context.Context, res domain.MCPServerListResult) domain.MCPServerListResult {
+	if len(res.Servers) == 0 {
+		return res
+	}
+	servers := make([]domain.MCPServerView, len(res.Servers))
+	for i, srv := range res.Servers {
+		servers[i] = redactRPCMCPServerView(ctx, srv)
+	}
+	res.Servers = servers
+	return res
 }

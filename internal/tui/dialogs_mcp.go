@@ -175,7 +175,7 @@ func (m Model) openMCP() (Model, tea.Cmd) {
 		items:   Model.mcpItems,
 		note:    Model.mcpNote,
 	},
-		keyAction("t", "test", false, func(m Model, selected string) (Model, tea.Cmd) {
+		keyAction("ctrl+t", "test", false, func(m Model, selected string) (Model, tea.Cmd) {
 			if selected == "" {
 				return m, nil
 			}
@@ -212,7 +212,7 @@ func (m Model) mcpNote() string {
 		if m.mcp.errorCount > 0 {
 			summary += " · " + pluralize(m.mcp.errorCount, "error")
 		}
-		return summary + " · Enter for actions · t to test"
+		return summary + " · Enter for actions · ctrl+t to test"
 	}
 }
 
@@ -493,11 +493,16 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 				}
 			})
 		}),
-		option("View authorization URL and instructions", func(m Model) (Model, tea.Cmd) {
-			body := fmt.Sprintf("Authorization URL:\n%s\n\nCallback URL:\n%s\n\nInstructions:\n%s",
-				started.AuthorizationURL, cmp.Or(started.CallbackURL, "(custom)"), started.Instructions)
-			return m.details("OAuth: "+started.ServerName, body), nil
-		}),
+		{
+			Key:      "View authorization URL and instructions",
+			Title:    "View authorization URL and instructions",
+			KeepOpen: true,
+			Intent: func(m Model) (Model, tea.Cmd) {
+				body := fmt.Sprintf("Authorization URL:\n%s\n\nCallback URL:\n%s\n\nInstructions:\n%s",
+					started.AuthorizationURL, cmp.Or(started.CallbackURL, "(custom)"), started.Instructions)
+				return m.details("OAuth: "+started.ServerName, body), nil
+			},
+		},
 	}
 	return m.menu("OAuth login: "+started.ServerName, started.AuthorizationURL, items)
 }

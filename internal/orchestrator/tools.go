@@ -1,9 +1,37 @@
 package orchestrator
 
 import (
+	"maps"
+
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
+
+type cachedToolGrant struct {
+	server    provider.ToolServer
+	overrides *domain.ThreadToolOverrides
+}
+
+func cloneToolOverrides(o *domain.ThreadToolOverrides) *domain.ThreadToolOverrides {
+	if o == nil {
+		return nil
+	}
+	return &domain.ThreadToolOverrides{
+		MCPServers: maps.Clone(o.MCPServers),
+		Skills:     maps.Clone(o.Skills),
+	}
+}
+
+func toolOverridesEqual(a, b *domain.ThreadToolOverrides) bool {
+	var aMCP, bMCP, aSkills, bSkills map[string]bool
+	if a != nil {
+		aMCP, aSkills = a.MCPServers, a.Skills
+	}
+	if b != nil {
+		bMCP, bSkills = b.MCPServers, b.Skills
+	}
+	return maps.Equal(aMCP, bMCP) && maps.Equal(aSkills, bSkills)
+}
 
 type ToolGrantRequest struct {
 	SessionID          domain.ProviderSessionID
@@ -22,12 +50,20 @@ type ToolGateway interface {
 	Revoke(domain.ProviderSessionID)
 }
 
+func (m *SessionManager) InvalidateTools(threadID domain.ThreadID) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if ms := m.byThread[threadID]; ms != nil {
+		delete(ms.tools, threadID)
+	}
+}
+
 func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.AppThread) *provider.ToolServer {
 	gateway := m.tools
 	if gateway == nil {
 		return nil
 	}
-	ms, granted := m.grantedTools(handle.SessionID(), thread.ID)
+	ms, granted := m.grantedTools(handle.SessionID(), thread.ID, thread.ToolOverrides)
 	if ms == nil || granted != nil {
 		return granted
 	}
@@ -51,22 +87,25 @@ func (m *SessionManager) ToolsFor(handle provider.SessionHandle, thread domain.A
 		gateway.Revoke(handle.SessionID())
 		return nil
 	}
-	if earlier, ok := ms.tools[thread.ID]; ok {
-		return &earlier
+	if earlier, ok := ms.tools[thread.ID]; ok && toolOverridesEqual(earlier.overrides, thread.ToolOverrides) {
+		return &earlier.server
 	}
-	ms.tools[thread.ID] = fresh
+	ms.tools[thread.ID] = cachedToolGrant{
+		server:    fresh,
+		overrides: cloneToolOverrides(thread.ToolOverrides),
+	}
 	return &fresh
 }
 
-func (m *SessionManager) grantedTools(sessionID domain.ProviderSessionID, threadID domain.ThreadID) (*managedSession, *provider.ToolServer) {
+func (m *SessionManager) grantedTools(sessionID domain.ProviderSessionID, threadID domain.ThreadID, overrides *domain.ThreadToolOverrides) (*managedSession, *provider.ToolServer) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	ms := m.bySession[sessionID]
 	if ms == nil || ms.closed {
 		return nil, nil
 	}
-	if granted, ok := ms.tools[threadID]; ok {
-		return ms, &granted
+	if granted, ok := ms.tools[threadID]; ok && toolOverridesEqual(granted.overrides, overrides) {
+		return ms, &granted.server
 	}
 	return ms, nil
 }

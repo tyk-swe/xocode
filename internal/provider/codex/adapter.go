@@ -407,8 +407,8 @@ func codexOptionsFromSelection(opts map[string]any) (effort, serviceTier, summar
 	return effort, serviceTier, summary, explicitFastOff
 }
 
-func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string) string {
-	if approval == "untrusted" && policy.SandboxPolicy == "" && policy.InteractionMode != domain.InteractionModePlan {
+func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string, allowWorkspaceWrite bool) string {
+	if approval == "untrusted" && policy.SandboxPolicy == "" && policy.InteractionMode != domain.InteractionModePlan && allowWorkspaceWrite {
 		return "workspace-write"
 	}
 	return threadSandbox
@@ -681,6 +681,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 	s.mu.Unlock()
 
+	allowWorkspaceWrite := s.adapter == nil || s.adapter.allowsSandboxMode("workspace-write")
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
 		Input:             userInput(input.Message, input.AppContext),
@@ -689,7 +690,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		CWD:               provider.CanonicalizeCWD(input.RuntimePolicy.Cwd),
 		ApprovalPolicy:    approval,
 		ApprovalsReviewer: reviewer,
-		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox)),
+		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox, allowWorkspaceWrite)),
 		Effort:            effort,
 		ServiceTier:       serviceTier,
 		Summary:           summary,
@@ -1672,6 +1673,10 @@ func (s *Session) onRateLimitsUpdated(params json.RawMessage) {
 	}
 	s.mu.Lock()
 	s.rateLimitSnap = MergeRateLimits(s.rateLimitSnap, n.RateLimits)
+	if s.rateLimitSnap == nil {
+		s.mu.Unlock()
+		return
+	}
 	merged := *s.rateLimitSnap
 	threadID := s.threadID
 	s.mu.Unlock()

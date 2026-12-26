@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
@@ -218,6 +220,51 @@ func TestDiffOpenLaunchesEditorAtCursorLineAndRefreshesDiff(t *testing.T) {
 	}
 }
 
+func TestPRDiffRefreshOnEditorReturnAndRetryKeepsPRDiff(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.uncommittedDiff = checkpoint.DiffResult{
+		Patch: onePatch("local_only.txt", "@@ -1 +1 @@\n-local-before\n+local-uncommitted\n"),
+	}
+	callCount := 0
+	fb.prFn = func(in forge.PRRequest) (forge.PRResult, error) {
+		if in.Action != "diff" {
+			return forge.PRResult{}, nil
+		}
+		callCount++
+		pr := forge.PullRequestReadResult{
+			PullRequestIdentity: forge.PullRequestIdentity{URL: in.PR},
+			HeadSHA:             in.ExpectedHeadSHA,
+			DiffPatch:           onePatch("pr_file.go", fmt.Sprintf("@@ -1 +1 @@\n-pr-old\n+pr-rev-%d\n", callCount)),
+		}
+		return forge.PRResult{PR: &pr}, nil
+	}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m.getenv = envMap(map[string]string{"VISUAL": "nvim"})
+	m.execProcess = func(c *exec.Cmd, fn tea.ExecCallback) tea.Cmd {
+		return func() tea.Msg { return fn(nil) }
+	}
+
+	req := forge.PRRequest{Action: "diff", PR: "https://example.org/o/r/pull/42", ExpectedHeadSHA: "head42", Target: m.target()}
+	m, open := m.readPR(req)
+	m = runCmd(t, m, open)
+	assertScreen(t, m, []string{"pr_file.go", "pr-rev-1"}, []string{"local_only.txt", "local-uncommitted"})
+
+	m = sendKey(t, m, press('o'))
+	if len(fb.uncommittedDiffWS) != 0 {
+		t.Fatalf("expected editor return on PR diff not to call UncommittedDiff, got %d calls", len(fb.uncommittedDiffWS))
+	}
+	assertScreen(t, m, []string{"pr_file.go", "pr-rev-2"}, []string{"local_only.txt", "local-uncommitted"})
+
+	m = sendKey(t, m, press('R'))
+	if len(fb.uncommittedDiffWS) != 0 {
+		t.Fatalf("expected retry on PR diff not to call UncommittedDiff, got %d calls", len(fb.uncommittedDiffWS))
+	}
+	assertScreen(t, m, []string{"pr_file.go", "pr-rev-3"}, []string{"local_only.txt", "local-uncommitted"})
+}
+
 func TestEditWithoutArgsOpensFuzzyFilePickerAndLaunchesEditor(t *testing.T) {
 	workdir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(workdir, "internal"), 0o755); err != nil {
@@ -331,13 +378,18 @@ func TestExecCommandCapturesOutputExitCodeAndCancelsOnDismiss(t *testing.T) {
 	m := bootTestModel(t, fb)
 	m.getenv = envMap(map[string]string{"SHELL": "/bin/sh"})
 
-	next, cmd := m.executeSlashCommand(SlashCommand{Name: "exec", Raw: "echo out-line; echo err-line >&2; exit 7"})
+	next, cmd := m.executeSlashCommand(SlashCommand{Name: "exec", Raw: "printf 'out-line-1\\nout-line-2\\n'; printf 'err-line-1\\nerr-line-2\\n' >&2; exit 7"})
 	m = runCmd(t, next, cmd)
 
 	view := screen(m)
-	for _, want := range []string{"exit 7", "out-line", "err-line"} {
+	for _, want := range []string{"exit 7", "out-line-1", "out-line-2", "err-line-1", "err-line-2"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("expected exec modal to contain %q, got:\n%s", want, view)
+		}
+	}
+	for _, unwanted := range []string{"out-line-1out-line-2", "err-line-1err-line-2"} {
+		if strings.Contains(view, unwanted) {
+			t.Fatalf("expected exec modal to preserve newlines instead of concatenating %q, got:\n%s", unwanted, view)
 		}
 	}
 

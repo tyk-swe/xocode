@@ -740,7 +740,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if err != nil {
 			return m, m.setToast(toastError, err.Error())
 		}
-		return m.withComposer(next), m.setToast(toastSuccess, "Attached file")
+		m = m.withComposer(next)
+		toastCmd := m.setToast(toastSuccess, "Attached file")
+		return m, toastCmd
 	case keymap.InputPasteImage:
 		return m, m.pasteClipboardImageCmd(nil, "")
 	case keymap.InputPasteRaw:

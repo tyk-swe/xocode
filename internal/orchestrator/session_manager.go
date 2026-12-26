@@ -20,13 +20,14 @@ const (
 )
 
 type managedSession struct {
-	handle     provider.SessionHandle
-	instanceID domain.ProviderInstanceID
-	model      string
-	policy     provider.RuntimePolicy
-	refThreads map[domain.ThreadID]struct{}
-	tools      map[domain.ThreadID]provider.ToolServer
-	closed     bool
+	handle        provider.SessionHandle
+	instanceID    domain.ProviderInstanceID
+	model         string
+	policy        provider.RuntimePolicy
+	refThreads    map[domain.ThreadID]struct{}
+	tools         map[domain.ThreadID]cachedToolGrant
+	acpPreGranted bool
+	closed        bool
 }
 
 type SessionEnvResolver func(ctx context.Context, instanceID domain.ProviderInstanceID, cwd string) (map[string]string, error)
@@ -89,6 +90,14 @@ func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provid
 		(ms.policy.RuntimeMode == policy.RuntimeMode && ms.policy.InteractionMode == policy.InteractionMode)
 }
 
+func (ms *managedSession) hasMatchingTools(threadID domain.ThreadID, appThread *domain.AppThread) bool {
+	if !ms.acpPreGranted || appThread == nil {
+		return true
+	}
+	cached, ok := ms.tools[threadID]
+	return ok && toolOverridesEqual(cached.overrides, appThread.ToolOverrides)
+}
+
 func (m *SessionManager) ShareSession(
 	sourceThreadID, threadID domain.ThreadID,
 	adapter provider.ProviderAdapter,
@@ -136,7 +145,7 @@ func (m *SessionManager) EnsureSession(
 		return nil, false, ErrEngineClosed
 	}
 	existing := m.byThread[threadID]
-	if existing != nil && existing.serves(adapter, input.RuntimePolicy, input.ModelSelection.Model) {
+	if existing != nil && existing.serves(adapter, input.RuntimePolicy, input.ModelSelection.Model) && existing.hasMatchingTools(threadID, input.AppThread) {
 		h := existing.handle
 		m.mu.RUnlock()
 		return h, false, nil
@@ -189,17 +198,21 @@ func (m *SessionManager) EnsureSession(
 		return nil, false, fmt.Errorf("open provider session (%s): %w", adapter.InstanceID(), err)
 	}
 
-	grantedTools := map[domain.ThreadID]provider.ToolServer{}
+	grantedTools := map[domain.ThreadID]cachedToolGrant{}
 	if preGranted != nil {
-		grantedTools[threadID] = *preGranted
+		grantedTools[threadID] = cachedToolGrant{
+			server:    *preGranted,
+			overrides: cloneToolOverrides(openInput.AppThread.ToolOverrides),
+		}
 	}
 	ms := &managedSession{
-		handle:     handle,
-		instanceID: adapter.InstanceID(),
-		model:      openInput.ModelSelection.Model,
-		policy:     openInput.RuntimePolicy,
-		refThreads: map[domain.ThreadID]struct{}{threadID: {}},
-		tools:      grantedTools,
+		handle:        handle,
+		instanceID:    adapter.InstanceID(),
+		model:         openInput.ModelSelection.Model,
+		policy:        openInput.RuntimePolicy,
+		refThreads:    map[domain.ThreadID]struct{}{threadID: {}},
+		tools:         grantedTools,
+		acpPreGranted: preGranted != nil,
 	}
 
 	var replaced provider.SessionHandle

@@ -424,6 +424,7 @@ func configSetSpecs() []configSetSpec {
 					return err
 				}
 				cfg.Defaults.UseWorktree = v
+				cfg.Explicit.UseWorktree = true
 				return nil
 			},
 		},
@@ -1086,8 +1087,24 @@ func mutateConfigWithClient(cmd *cobra.Command, c *client.Client, homeDir string
 			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
 		}
 		cfg.HomeDir = homeDir
+		prevProvider := cfg.Defaults.Provider
+		prevModel := cfg.Defaults.Model
+		prevUseWorktree := cfg.Defaults.UseWorktree
+		prevStartFromOrigin := cfg.NewWorktreesStartFromOrigin
 		if err := fn(&cfg); err != nil {
 			return config.Config{}, err
+		}
+		if cfg.Defaults.Provider != prevProvider {
+			cfg.Explicit.Provider = cfg.Defaults.Provider != ""
+		}
+		if cfg.Defaults.Model != prevModel {
+			cfg.Explicit.Model = cfg.Defaults.Model != ""
+		}
+		if cfg.Defaults.UseWorktree != prevUseWorktree {
+			cfg.Explicit.UseWorktree = true
+		}
+		if cfg.NewWorktreesStartFromOrigin != prevStartFromOrigin {
+			cfg.Explicit.StartFromOrigin = true
 		}
 		data, err := config.Encode(cfg)
 		if err != nil {

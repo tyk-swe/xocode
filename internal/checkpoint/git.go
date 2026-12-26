@@ -473,6 +473,7 @@ func stageWorkspaceToTempIndex(
 	}
 
 	baseFlags := slices.Concat(prefixFlags, scratchIndexConfigFlags)
+	sparse := isSparseCheckout(ctx, dir, timeout)
 	if headExists {
 		if _, err := runGit(ctx, gitExecOptions{
 			op:      opPrefix + ".read-tree",
@@ -484,6 +485,12 @@ func stageWorkspaceToTempIndex(
 			cleanup()
 			return nil, nil, err
 		}
+		if sparse {
+			if err := preserveSkipWorktreeBits(ctx, dir, opPrefix, indexEnv, baseFlags, timeout); err != nil {
+				cleanup()
+				return nil, nil, err
+			}
+		}
 	}
 
 	nestedRepos, err := listUntrackedNestedGitRepos(ctx, dir, indexEnv, baseFlags, timeout)
@@ -493,10 +500,15 @@ func stageWorkspaceToTempIndex(
 	}
 	allExcludes := slices.Concat(filterIgnoredExcludePaths(ctx, dir, excludePaths, timeout), nestedRepos)
 	excludeSpecs := normalizeExcludePathspecs(allExcludes)
+	addArgs := []string{"add", "-A"}
+	if sparse {
+		addArgs = append(addArgs, "--sparse")
+	}
+	addArgs = append(addArgs, "--", ".")
 	if _, err := runGit(ctx, gitExecOptions{
 		op:      opPrefix + ".add",
 		dir:     dir,
-		args:    slices.Concat(baseFlags, []string{"add", "-A", "--", "."}, excludeSpecs),
+		args:    slices.Concat(baseFlags, addArgs, excludeSpecs),
 		env:     indexEnv,
 		timeout: timeout,
 	}); err != nil {
@@ -505,6 +517,70 @@ func stageWorkspaceToTempIndex(
 	}
 
 	return indexEnv, cleanup, nil
+}
+
+func preserveSkipWorktreeBits(
+	ctx context.Context,
+	dir, opPrefix string,
+	indexEnv map[string]string,
+	baseFlags []string,
+	timeout time.Duration,
+) error {
+	realRes, err := runGit(ctx, gitExecOptions{
+		op:      opPrefix + ".list-skip-worktree",
+		dir:     dir,
+		args:    []string{"--no-optional-locks", "-c", "advice.sparseIndexExpanded=false", "ls-files", "-t", "-z"},
+		timeout: timeout,
+	})
+	if err != nil {
+		return err
+	}
+	var skipPaths []string
+	for entry := range bytes.SplitSeq(realRes.stdout, []byte{0}) {
+		if len(entry) > 2 && entry[0] == 'S' && entry[1] == ' ' {
+			skipPaths = append(skipPaths, string(entry[2:]))
+		}
+	}
+	if len(skipPaths) == 0 {
+		return nil
+	}
+
+	tempRes, err := runGit(ctx, gitExecOptions{
+		op:      opPrefix + ".list-temp-index",
+		dir:     dir,
+		args:    slices.Concat(baseFlags, []string{"ls-files", "-z"}),
+		env:     indexEnv,
+		timeout: timeout,
+	})
+	if err != nil {
+		return err
+	}
+	inTemp := make(map[string]struct{})
+	for entry := range bytes.SplitSeq(tempRes.stdout, []byte{0}) {
+		if len(entry) > 0 {
+			inTemp[string(entry)] = struct{}{}
+		}
+	}
+
+	var stdinBuf bytes.Buffer
+	for _, p := range skipPaths {
+		if _, ok := inTemp[p]; ok {
+			stdinBuf.WriteString(p)
+			stdinBuf.WriteByte(0)
+		}
+	}
+	if stdinBuf.Len() == 0 {
+		return nil
+	}
+	_, err = runGit(ctx, gitExecOptions{
+		op:      opPrefix + ".apply-skip-worktree",
+		dir:     dir,
+		args:    slices.Concat(baseFlags, []string{"update-index", "--skip-worktree", "-z", "--stdin"}),
+		env:     indexEnv,
+		stdin:   stdinBuf.Bytes(),
+		timeout: timeout,
+	})
+	return err
 }
 
 func listUntrackedNestedGitRepos(

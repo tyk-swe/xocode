@@ -445,4 +445,75 @@ func TestEvaluatePermissionRulesShellBypassHardeningAndGlobDoS(t *testing.T) {
 			t.Fatal("expected matching multi-doublestar glob to return true")
 		}
 	})
+
+	t.Run("command substitution inside redirect targets triggers deny and ask", func(t *testing.T) {
+		redirectRules := append(rules, ResolvedPermissionRule{
+			Rule:   PermissionRule{Name: "ask-git-push", Action: PermissionRuleAsk, Kind: RequestKindCommand, CommandPrefix: "git push"},
+			Tier:   PermissionRuleTierGlobal,
+			Active: true,
+		})
+		for _, tc := range []struct {
+			cmd    string
+			action PermissionRuleAction
+			name   string
+		}{
+			{`echo hi > $(rm -rf /tmp/x)`, PermissionRuleDeny, "deny-rm-rf"},
+			{`echo hi >> $(rm -rf /tmp/x)`, PermissionRuleDeny, "deny-rm-rf"},
+			{`cat < $(rm -rf /tmp/x)`, PermissionRuleDeny, "deny-rm-rf"},
+			{`cat <<< $(rm -rf /tmp/x)`, PermissionRuleDeny, "deny-rm-rf"},
+			{`echo hi 2> $(rm -rf /tmp/x)`, PermissionRuleDeny, "deny-rm-rf"},
+			{`echo hi &> $(rm -rf /tmp/x)`, PermissionRuleDeny, "deny-rm-rf"},
+			{`echo hi > "$(rm -rf /tmp/x)"`, PermissionRuleDeny, "deny-rm-rf"},
+			{`cat <<< "$(rm -rf /tmp/x)"`, PermissionRuleDeny, "deny-rm-rf"},
+			{"echo hi > `rm -rf /tmp/x`", PermissionRuleDeny, "deny-rm-rf"},
+			{"echo hi > \"`rm -rf /tmp/x`\"", PermissionRuleDeny, "deny-rm-rf"},
+			{`echo hi > $(git push origin main)`, PermissionRuleAsk, "ask-git-push"},
+		} {
+			parsed, err := ParseShellCommand(tc.cmd)
+			if err != nil {
+				t.Fatalf("ParseShellCommand(%q): %v", tc.cmd, err)
+			}
+			if !parsed.HasSubshell || !parsed.HasRedirection {
+				t.Fatalf("command %q: HasSubshell=%v HasRedirection=%v, want both true", tc.cmd, parsed.HasSubshell, parsed.HasRedirection)
+			}
+			res := EvaluatePermissionRules(PermissionEvalInput{
+				Kind:     RequestKindCommand,
+				ToolName: "Bash",
+				Command:  tc.cmd,
+			}, redirectRules)
+			if !res.Matched || res.Action != tc.action || res.Rule.Rule.Name != tc.name {
+				t.Fatalf("command %q: got %+v, want %s %s", tc.cmd, res, tc.action, tc.name)
+			}
+		}
+
+		parsedWithTrailing, err := ParseShellCommand(`echo hi > $(rm -rf /tmp/x) extra`)
+		if err != nil {
+			t.Fatalf("ParseShellCommand trailing arg: %v", err)
+		}
+		if len(parsedWithTrailing.Segments) != 1 || len(parsedWithTrailing.Segments[0]) != 3 || parsedWithTrailing.Segments[0][2] != "extra" {
+			t.Fatalf("unexpected segments after unquoted redirect substitution: %+v", parsedWithTrailing.Segments)
+		}
+
+		for _, singleQuoted := range []string{
+			`echo hi > '$(rm -rf /tmp/x)'`,
+			"echo hi > '`rm -rf /tmp/x`'",
+			`cat <<< '$(rm -rf /tmp/x)'`,
+		} {
+			parsed, err := ParseShellCommand(singleQuoted)
+			if err != nil {
+				t.Fatalf("ParseShellCommand(%q): %v", singleQuoted, err)
+			}
+			if parsed.HasSubshell || len(parsed.NestedCommands) != 0 {
+				t.Fatalf("single-quoted redirect %q must not expand subshell: %+v", singleQuoted, parsed)
+			}
+			res := EvaluatePermissionRules(PermissionEvalInput{
+				Kind:     RequestKindCommand,
+				ToolName: "Bash",
+				Command:  singleQuoted,
+			}, redirectRules)
+			if res.Matched {
+				t.Fatalf("single-quoted redirect %q must not match deny/allow, got %+v", singleQuoted, res)
+			}
+		}
+	})
 }

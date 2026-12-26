@@ -66,7 +66,10 @@ func (s *Store) DiffRefsMulti(
 	}
 
 	for _, repo := range repos {
-		repoOpts := filterDiffOptsForRepo(repo.Name, opts, cfg)
+		repoOpts, include := filterDiffOptsForRepo(repo.Name, opts, cfg)
+		if !include {
+			continue
+		}
 		res, err := s.DiffRefs(ctx, repo.Dir, fromRef, toRef, repoOpts...)
 		if err != nil {
 			if errors.Is(err, ErrCheckpointNotFound) || errors.Is(err, ErrNotGitRepo) {
@@ -101,7 +104,10 @@ func UncommittedDiffMulti(ctx context.Context, repos []RepoTarget, opts ...DiffO
 	}
 
 	for _, repo := range repos {
-		repoOpts := filterDiffOptsForRepo(repo.Name, opts, cfg)
+		repoOpts, include := filterDiffOptsForRepo(repo.Name, opts, cfg)
+		if !include {
+			continue
+		}
 		res, err := UncommittedDiff(ctx, repo.Dir, repoOpts...)
 		if err != nil {
 			if errors.Is(err, ErrNotGitRepo) {
@@ -127,8 +133,18 @@ func (s *Store) RestoreRefMulti(ctx context.Context, repos []RepoTarget, targetR
 		return fmt.Errorf("%w: no repositories to restore", ErrNotGitRepo)
 	}
 
+	cfg := resolveRestoreConfig(opts)
 	timeout := s.commandTimeout()
+	type plannedRepoRestore struct {
+		repo     RepoTarget
+		excludes []string
+	}
+	planned := make([]plannedRepoRestore, 0, len(repos))
 	for _, repo := range repos {
+		repoExcludes, skip := childExcludePaths(repo.Name, cfg.excludePaths)
+		if skip {
+			continue
+		}
 		dirs, err := resolveRepoDirs(ctx, repo.Dir, timeout)
 		if err != nil {
 			return fmt.Errorf("rollback precondition failed for repo %q: %w", repo.Name, err)
@@ -140,24 +156,19 @@ func (s *Store) RestoreRefMulti(ctx context.Context, repos []RepoTarget, targetR
 		if !ok {
 			return fmt.Errorf("rollback precondition failed for repo %q: %w: %s", repo.Name, ErrCheckpointNotFound, targetRef)
 		}
-		recorded, err := checkpointRecordedSubmodules(ctx, dirs.repoRoot, commitOID, timeout)
-		if err != nil {
+		if _, err := s.collectSubRestoreTargets(ctx, dirs.repoRoot, commitOID, targetRef, repoExcludes, timeout); err != nil {
 			return fmt.Errorf("rollback precondition failed for repo %q: %w", repo.Name, err)
 		}
-		for _, relPath := range recorded {
-			subDir := filepath.Join(dirs.repoRoot, filepath.FromSlash(relPath))
-			if _, err := os.Stat(filepath.Join(subDir, ".git")); err != nil {
-				return fmt.Errorf("rollback precondition failed for repo %q submodule %q: %w", repo.Name, relPath, ErrCheckpointNotFound)
-			}
-			if _, found, err := resolveCommitRef(ctx, subDir, targetRef, timeout); err != nil || !found {
-				return fmt.Errorf("rollback precondition failed for repo %q submodule %q: %w", repo.Name, relPath, ErrCheckpointNotFound)
-			}
-		}
+		planned = append(planned, plannedRepoRestore{repo: repo, excludes: repoExcludes})
 	}
 
-	for _, repo := range repos {
-		if err := s.RestoreRef(ctx, repo.Dir, targetRef, opts...); err != nil {
-			return fmt.Errorf("checkpoint restore repo %q: %w", repo.Name, err)
+	for _, item := range planned {
+		var repoOpts []RestoreOption
+		if len(item.excludes) > 0 {
+			repoOpts = []RestoreOption{WithRestoreExcludePaths(item.excludes...)}
+		}
+		if err := s.RestoreRef(ctx, item.repo.Dir, targetRef, repoOpts...); err != nil {
+			return fmt.Errorf("checkpoint restore repo %q: %w", item.repo.Name, err)
 		}
 	}
 	return nil
@@ -182,9 +193,9 @@ func (s *Store) DeleteThreadRefsMulti(ctx context.Context, repos []RepoTarget, t
 	return s.DeleteRefsAfterMulti(ctx, repos, threadID, -1)
 }
 
-func filterDiffOptsForRepo(repoName string, opts []DiffOption, cfg diffConfig) []DiffOption {
+func filterDiffOptsForRepo(repoName string, opts []DiffOption, cfg diffConfig) ([]DiffOption, bool) {
 	if !cfg.hasAllowedPaths && len(cfg.filePaths) == 0 && len(cfg.excludePaths) == 0 {
-		return opts
+		return opts, true
 	}
 	prefix := strings.Trim(filepath.ToSlash(repoName), "/") + "/"
 	stripPrefix := func(paths []string) []string {
@@ -207,12 +218,20 @@ func filterDiffOptsForRepo(repoName string, opts []DiffOption, cfg diffConfig) [
 		}
 	}
 	if len(cfg.filePaths) > 0 {
-		out = append(out, WithDiffFilePaths(stripPrefix(cfg.filePaths)...))
+		stripped := stripPrefix(cfg.filePaths)
+		if len(stripped) == 0 {
+			return nil, false
+		}
+		out = append(out, WithDiffFilePaths(stripped...))
 	}
 	if cfg.hasAllowedPaths {
-		out = append(out, WithDiffAllowedPaths(stripPrefix(cfg.allowedPaths)...))
+		stripped := stripPrefix(cfg.allowedPaths)
+		if len(stripped) == 0 {
+			return nil, false
+		}
+		out = append(out, WithDiffAllowedPaths(stripped...))
 	}
-	return out
+	return out, true
 }
 
 func appendRepoDiffResult(

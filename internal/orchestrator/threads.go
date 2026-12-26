@@ -17,6 +17,7 @@ type Threads struct {
 	*commandExecutor
 	health   context.Context
 	registry *provider.Registry
+	sessions *SessionManager
 	textGen  TitleTextGenerator
 }
 
@@ -401,11 +402,18 @@ func (e *Threads) MarkThreadUnread(ctx context.Context, threadID domain.ThreadID
 }
 
 func (e *Threads) SetThreadToolOverrides(ctx context.Context, threadID domain.ThreadID, overrides *domain.ThreadToolOverrides) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadToolOverridesSet, func(change *threadChange) error {
+	receipt, err := e.amendLiveThread(ctx, threadID, domain.NewCommandID(), domain.CmdThreadToolOverridesSet, func(change *threadChange) error {
 		return change.emit(domain.EventThreadToolOverridesUpdated, ThreadToolOverridesUpdatedPayload{
 			ToolOverrides: overrides,
 		}, nil, nil)
 	})
+	if err != nil {
+		return domain.CommandReceipt{}, err
+	}
+	if e.sessions != nil {
+		e.sessions.InvalidateTools(threadID)
+	}
+	return receipt, nil
 }
 
 func (e *Threads) SyncThreadBranch(ctx context.Context, threadID domain.ThreadID, worktreePath, from, to string) error {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -330,9 +331,17 @@ func (a *App) pollWorkflowForgeTriggers(ctx context.Context, projects []domain.P
 func (a *App) fireIssueTrigger(ctx context.Context, project domain.Project, def workflow.Definition, idx int, trigger workflow.TriggerSpec) {
 	var tracker forge.IssueTracker = a.forgeClient
 	if project.IssueTracker != nil {
-		if opened, err := a.openTracker(ctx, *project.IssueTracker); err == nil {
-			tracker = opened
+		opened, err := a.openTracker(ctx, *project.IssueTracker)
+		if err != nil {
+			slog.Warn("workflow issue trigger skipped: failed to open configured issue tracker",
+				"project_id", project.ID,
+				"workflow", def.Name,
+				"tracker", project.IssueTracker.Kind,
+				"error", err,
+			)
+			return
 		}
+		tracker = opened
 	}
 	state := cmp.Or(strings.TrimSpace(trigger.State), "open")
 	limit := cmp.Or(trigger.Limit, defaultForgeTriggerLimit)

@@ -969,12 +969,30 @@ func (g *GitHubClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullRequ
 			return PullRequestIdentity{}, err
 		}
 	}
-	if in.State == "closed" {
-		if _, err := g.runGH(ghCtx, in.Cwd, "pr", "close", ref); err != nil {
-			return PullRequestIdentity{}, err
+	if in.State == "closed" || in.State == "open" {
+		stateRef := ref
+		if stateRef == "" {
+			viewOut, err := g.runGH(ghCtx, in.Cwd, "pr", "view", "--json", "number")
+			if err != nil {
+				return PullRequestIdentity{}, err
+			}
+			var viewed struct {
+				Number int `json:"number"`
+			}
+			if err := json.Unmarshal(viewOut, &viewed); err != nil {
+				return PullRequestIdentity{}, fmt.Errorf("resolve current branch pull request number: %w", err)
+			}
+			if viewed.Number <= 0 {
+				return PullRequestIdentity{}, fmt.Errorf("resolve current branch pull request number: no pull request found")
+			}
+			stateRef = strconv.Itoa(viewed.Number)
+			ref = stateRef
 		}
-	} else if in.State == "open" {
-		if _, err := g.runGH(ghCtx, in.Cwd, "pr", "reopen", ref); err != nil {
+		subcmd := "close"
+		if in.State == "open" {
+			subcmd = "reopen"
+		}
+		if _, err := g.runGH(ghCtx, in.Cwd, "pr", subcmd, stateRef); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	}
