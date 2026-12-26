@@ -115,6 +115,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 			return out.Value, fmt.Errorf("%w: %s", checkpoint.ErrSharedWorkspace, msg)
 		case "config_conflict":
 			return out.Value, fmt.Errorf("%w (%s)", config.ErrConfigConflict, out.Error)
+		case "policy_violation":
+			msg := strings.TrimPrefix(out.Error, config.ErrPolicyViolation.Error()+": ")
+			if msg == config.ErrPolicyViolation.Error() {
+				return out.Value, config.ErrPolicyViolation
+			}
+			return out.Value, fmt.Errorf("%w: %s", config.ErrPolicyViolation, msg)
 		case "already_exists":
 			return out.Value, fmt.Errorf("%w: %s", os.ErrExist, out.Error)
 		}

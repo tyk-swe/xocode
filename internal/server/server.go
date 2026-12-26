@@ -105,11 +105,19 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		allowedOrigins = srvCfg.AllowedOrigins
 	}
 
+	policy := s.App.Config().ManagedPolicy
+	if !policy.AllowsRemoteServer() && (strings.EqualFold(rawHost, "lan") || strings.EqualFold(rawHost, "tailscale")) {
+		return fmt.Errorf("%w: server.host %q is disallowed by managed policy (server.allow_remote = false)", config.ErrPolicyViolation, rawHost)
+	}
+
 	bindHost, advertiseHost, tailscaleDNS, err := resolveBindHost(ctx, rawHost, listenCfg.TailscaleResolver)
 	if err != nil {
 		return err
 	}
 	remoteMode := !isLoopbackHost(bindHost) || tailscaleDNS != ""
+	if remoteMode && !policy.AllowsRemoteServer() {
+		return fmt.Errorf("%w: server.host %q resolves to non-loopback address %q which is disallowed by managed policy (server.allow_remote = false)", config.ErrPolicyViolation, rawHost, bindHost)
+	}
 	useTLS := remoteMode || listenCfg.RequireTLS || certFile != "" || keyFile != ""
 
 	network := "tcp"
@@ -164,7 +172,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			if len(origins) == 0 {
 				origins = cfg.Server.AllowedOrigins
 			}
-			status, msg, scope := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, versionPrefix)
+			status, msg, scope := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, cfg.ManagedPolicy.AllowsPairing(), versionPrefix)
 			if status != http.StatusOK {
 				http.Error(w, msg, status)
 				return
@@ -232,6 +240,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "shared_workspace"
 			case errors.Is(err, config.ErrConfigConflict):
 				result.Code = "config_conflict"
+			case errors.Is(err, config.ErrPolicyViolation):
+				result.Code = "policy_violation"
 			case errors.Is(err, os.ErrExist):
 				result.Code = "already_exists"
 			}

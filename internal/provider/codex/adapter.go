@@ -31,6 +31,7 @@ type Config struct {
 	DefaultModel      string
 	Models            []string
 	RequirementsPaths []string
+	MaxRuntimeMode    domain.RuntimeMode
 	FlushInterval     time.Duration
 	InterruptTimeout  time.Duration
 }

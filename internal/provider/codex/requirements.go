@@ -62,7 +62,23 @@ type requirementsCache struct {
 }
 
 func (a *Adapter) supportedRuntimeModes() []domain.RuntimeMode {
-	return slices.Clone(a.effectiveRequirements().modes)
+	return filterRuntimeModesByCeiling(a.effectiveRequirements().modes, a.cfg.MaxRuntimeMode)
+}
+
+func filterRuntimeModesByCeiling(modes []domain.RuntimeMode, ceiling domain.RuntimeMode) []domain.RuntimeMode {
+	if ceiling == "" {
+		return slices.Clone(modes)
+	}
+	out := make([]domain.RuntimeMode, 0, len(modes))
+	for _, mode := range modes {
+		if !domain.IsRuntimeModeAbove(mode, ceiling) {
+			out = append(out, mode)
+		}
+	}
+	if len(out) == 0 {
+		return []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+	}
+	return out
 }
 
 func (a *Adapter) allowsSandboxMode(mode string) bool {

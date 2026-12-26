@@ -34,6 +34,7 @@ type EngineConfig struct {
 	GlobalHooks          func() []config.HookConfig
 	SessionEnv           SessionEnvResolver
 	PermissionRules      PermissionRuleManager
+	MaxRuntimeMode       domain.RuntimeMode
 }
 
 type Engine struct {
@@ -92,6 +93,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 			store:       cfg.Store,
 			sink:        NewEventSink(cfg.Store),
 			clock:       clock,
+			policy:      CommandPolicy{MaxRuntimeMode: cfg.MaxRuntimeMode},
 			threadLocks: make(map[domain.ThreadID]*sync.Mutex),
 			streamCache: make(map[domain.ThreadID]domain.ThreadProjection),
 		},

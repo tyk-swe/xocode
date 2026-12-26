@@ -272,7 +272,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.mcpOAuth = newMCPOAuthManager()
 	a.prGuides = forge.NewGuideRunner(st, a.forgeClient)
 	a.textGen = textgen.New(a.Config, a.registry, oc.httpClient, os.Getenv, a.secrets.Get)
-	if a.tools, err = newToolServer(cfg.HomeDir, cfg.MCP); err != nil {
+	mcpCfg := cfg.MCP
+	if !cfg.ManagedPolicy.AllowsExternalMCP() {
+		mcpCfg = config.ExternalMCPConfig{}
+	}
+	if a.tools, err = newToolServer(cfg.HomeDir, mcpCfg); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
 	a.engine, err = orchestrator.NewEngine(orchestrator.EngineConfig{
@@ -289,6 +293,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		GlobalHooks:        func() []config.HookConfig { return a.Config().Hooks },
 		SessionEnv:         a.resolveSessionEnv,
 		PermissionRules:    a,
+		MaxRuntimeMode:     cfg.ManagedPolicy.MaxRuntimeMode,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
@@ -518,6 +523,20 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 }
 
 func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Config, *preparedProviderReload, error) {
+	sysPolicy, err := config.LoadManagedPolicy()
+	if err != nil {
+		return config.Config{}, nil, err
+	}
+	activePolicy := sysPolicy
+	if !activePolicy.Active && prev.ManagedPolicy.Active {
+		activePolicy = prev.ManagedPolicy
+	}
+	if err := activePolicy.ValidateConfigWrite(next); err != nil {
+		return config.Config{}, nil, err
+	}
+	if activePolicy.Active && !next.ManagedPolicy.Active {
+		next.ManagedPolicy = activePolicy.Clone()
+	}
 	if err := config.Validate(next); err != nil {
 		return config.Config{}, nil, err
 	}
@@ -528,6 +547,9 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 	loaded, err := config.Parse(next.HomeDir, raw)
 	if err != nil {
 		return config.Config{}, nil, err
+	}
+	if !loaded.ManagedPolicy.Active && activePolicy.Active {
+		loaded = activePolicy.Apply(loaded)
 	}
 	var prepared *preparedProviderReload
 	if !reflect.DeepEqual(prev.Providers, loaded.Providers) {
@@ -704,7 +726,11 @@ func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
 		ctx = context.Background()
 	}
 	gen := a.probeCacheGeneration()
+	policy := a.Config().ManagedPolicy
 	results := a.registry.ProbeAll(ctx)
+	for i := range results {
+		results[i] = applyPolicyToProbe(results[i], policy)
+	}
 	a.probeCacheMu.Lock()
 	defer a.probeCacheMu.Unlock()
 	for i := range results {
@@ -825,7 +851,7 @@ func (a *App) cachedProbe(ctx context.Context, adapter provider.ProviderAdapter)
 	if ok {
 		return cloneProbeResult(entry.probe)
 	}
-	res := adapter.Probe(ctx)
+	res := applyPolicyToProbe(adapter.Probe(ctx), a.Config().ManagedPolicy)
 	if ctx.Err() != nil {
 		return cloneProbeResult(res)
 	}
@@ -856,11 +882,12 @@ func (a *App) cachedProbeAll(ctx context.Context, adapters []provider.ProviderAd
 	if len(missingIdx) == 0 {
 		return results
 	}
+	policy := a.Config().ManagedPolicy
 	probed := make([]provider.ProbeResult, len(missingIdx))
 	var wg sync.WaitGroup
 	for j, idx := range missingIdx {
 		wg.Go(func() {
-			probed[j] = adapters[idx].Probe(ctx)
+			probed[j] = applyPolicyToProbe(adapters[idx].Probe(ctx), policy)
 		})
 	}
 	wg.Wait()
@@ -890,8 +917,8 @@ func (a *App) refreshProviderModels(ctx context.Context) []provider.ProbeResult 
 }
 
 func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.ProviderAdapter) (provider.ProbeResult, string) {
-	res := adapter.Probe(ctx)
 	cfg := a.Config()
+	res := applyPolicyToProbe(adapter.Probe(ctx), cfg.ManagedPolicy)
 	pcfg, configured := cfg.Providers[adapter.InstanceID()]
 	if (configured && !pcfg.IsEnabled()) || !res.Available {
 		return res, "fallback"
@@ -1032,6 +1059,25 @@ func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {
 func cloneProbeResult(res provider.ProbeResult) provider.ProbeResult {
 	res.Models = cloneModelInfos(res.Models)
 	res.AuthMethods = slices.Clone(res.AuthMethods)
+	res.Capabilities.RuntimePolicy.SupportedRuntimeModes = slices.Clone(res.Capabilities.RuntimePolicy.SupportedRuntimeModes)
+	return res
+}
+
+func applyPolicyToProbe(res provider.ProbeResult, policy config.ManagedPolicyState) provider.ProbeResult {
+	if !policy.Active || policy.MaxRuntimeMode == "" {
+		return res
+	}
+	modes := res.Capabilities.RuntimePolicy.SupportedRuntimeModes
+	if len(modes) == 0 {
+		return res
+	}
+	filtered := make([]domain.RuntimeMode, 0, len(modes))
+	for _, m := range modes {
+		if policy.AllowsRuntimeMode(m) {
+			filtered = append(filtered, m)
+		}
+	}
+	res.Capabilities.RuntimePolicy.SupportedRuntimeModes = filtered
 	return res
 }
 
@@ -1115,7 +1161,7 @@ func buildAdapters(cfg config.Config, secretStore *secrets.Store, extra []provid
 	adapters := make([]provider.ProviderAdapter, 0, len(cfg.Providers)+len(extra))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		p := cfg.Providers[id]
-		if !p.IsEnabled() {
+		if !p.IsEnabled() || !cfg.ManagedPolicy.AllowsDriver(p.Driver) {
 			continue
 		}
 		envMap, sessionStoreKey := resolveProviderStaticEnv(p)
@@ -1166,6 +1212,7 @@ func buildAdapters(cfg config.Config, secretStore *secrets.Store, extra []provid
 				SessionStoreKey: sessionStoreKey,
 				DefaultModel:    p.DefaultModel,
 				Models:          slices.Clone(p.Models),
+				MaxRuntimeMode:  cfg.ManagedPolicy.MaxRuntimeMode,
 			})
 		case domain.DriverPi:
 			adapter = pi.NewAdapter(pi.Config{
