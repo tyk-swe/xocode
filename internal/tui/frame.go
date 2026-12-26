@@ -31,6 +31,7 @@ func (m *Model) recalculateLayout() {
 	w, h := m.width, m.height
 	home := m.activeThreadID == ""
 	m.sidebarRect = paneRect{}
+	m.sideChatRect = paneRect{}
 	columnW := w
 	if m.sidebarVisible() {
 		pw := min(w, sidebarWidth)
@@ -116,6 +117,7 @@ func (m *Model) recalculateLayout() {
 	m.statusRect = paneRect{x: margin, y: cy + ch, w: cw, h: statusRows}
 	m.timelineRect = paneRect{x: margin, y: headerH, w: cw, h: max(cy-queueH-spacing-headerH, 0)}
 	m.timeline = m.timeline.SetSize(cw, m.timelineRect.h)
+	m.layoutSideChat()
 }
 
 func (r paneRect) draw(canvas *lipgloss.Canvas, content string, bg color.Color) {
@@ -222,11 +224,15 @@ func (m Model) render() string {
 		m.drawThread(buf)
 	}
 	paintBackground(buf, buf.Bounds(), m.palette.Screen)
-	if m.sidebarVisible() {
+	if m.sidebarVisible() && !m.sideChatVisible() {
 		if m.sidebarOverlaid() {
 			ui.Dim(buf, buf.Bounds(), m.palette)
 		}
 		m.sidebarRect.draw(buf, m.sidebarView(), m.palette.Panel)
+	}
+	if m.sideChatVisible() {
+		ui.Dim(buf, buf.Bounds(), m.palette)
+		m.sideChatRect.draw(buf, m.sideChatView(), m.palette.Panel)
 	}
 	if len(m.dialogs) > 0 {
 		ui.Dim(buf, buf.Bounds(), m.palette)

@@ -55,6 +55,8 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m.handleDiffKey(msg)
+	case m.sideChatVisible():
+		return m.handleSideChatKey(msg)
 	}
 	if m.sidebarOverlaid() {
 		switch key {
@@ -110,6 +112,15 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.diff != nil:
 		return m.closeDiff(), nil
+	case m.sideChatVisible():
+		if m.sideChat.composer.Value() != "" {
+			sc := *m.sideChat
+			sc.composer = sc.composer.Reset()
+			m.sideChat = &sc
+			m.recalculateLayout()
+			return m, nil
+		}
+		return m.closeSideChat()
 	case m.sidebarOverlaid():
 		return m.closeSidebarOverlay(), nil
 	case m.prompt != nil && m.prompt.Editing():

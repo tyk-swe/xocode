@@ -528,6 +528,8 @@ type ForkInput struct {
 	SourceThreadID domain.ThreadID
 	SourcePoint    domain.ThreadForkSourcePoint
 	Title          string
+	SideChat       bool
+	Group          *domain.ThreadGroup
 	ModelSelection *domain.ModelSelection
 	Source         domain.CreationSource
 }
@@ -540,6 +542,8 @@ func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.For
 		SourceThreadID: input.SourceThreadID,
 		SourcePoint:    point,
 		Title:          strings.TrimSpace(input.Title),
+		SideChat:       input.SideChat,
+		Group:          input.Group,
 		CreatedBy:      domain.ActorUser,
 		CreationSource: input.Source,
 	}
@@ -610,13 +614,33 @@ func (a *App) Apply(ctx context.Context, cmd domain.Command) (domain.ThreadProje
 	return a.loadThreadProjection(ctx, cmd.GetThreadID())
 }
 
-func (a *App) DeleteThread(ctx context.Context, id domain.ThreadID, force bool) (domain.CommandReceipt, error) {
-	if force {
+type DeleteThreadOption func(*deleteThreadOptions)
+
+type deleteThreadOptions struct {
+	onlyIfUnused bool
+}
+
+func WithOnlyIfUnused(onlyIfUnused bool) DeleteThreadOption {
+	return func(opts *deleteThreadOptions) {
+		opts.onlyIfUnused = onlyIfUnused
+	}
+}
+
+func (a *App) DeleteThread(ctx context.Context, id domain.ThreadID, force bool, opts ...DeleteThreadOption) (domain.CommandReceipt, error) {
+	var cfg deleteThreadOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	if force && !cfg.onlyIfUnused {
 		if _, err := a.Submit(ctx, domain.ThreadStopCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadStop), StopDelegatedTasks: true, Reason: "deleted with --force"}); err != nil {
 			return domain.CommandReceipt{}, err
 		}
 	}
-	return a.Submit(ctx, choices.DeleteThread(id))
+	cmd := choices.DeleteThread(id)
+	cmd.OnlyIfUnused = cfg.onlyIfUnused
+	return a.Submit(ctx, cmd)
 }
 
 func (a *App) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error) {

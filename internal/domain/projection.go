@@ -86,6 +86,7 @@ type ThreadShell struct {
 	WorktreeCleanedAt         *time.Time                    `json:"worktreeCleanedAt,omitempty"`
 	UsesIsolatedWorktree      bool                          `json:"usesIsolatedWorktree,omitempty"`
 	Lineage                   ThreadLineage                 `json:"lineage"`
+	Group                     *ThreadGroup                  `json:"group,omitempty"`
 	ForkedFrom                *ThreadForkOrigin             `json:"forkedFrom,omitempty"`
 	WorkflowOrigin            *ThreadWorkflowOrigin         `json:"workflowOrigin,omitempty"`
 	ActiveProviderThreadID    *ProviderThreadID             `json:"activeProviderThreadId,omitempty"`
@@ -463,6 +464,12 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		goalCopy = &g
 	}
 
+	var groupCopy *ThreadGroup
+	if p.Thread.Group != nil {
+		g := *p.Thread.Group
+		groupCopy = &g
+	}
+
 	shell := ThreadShell{
 		ID:                        p.Thread.ID,
 		ProjectID:                 p.Thread.ProjectID,
@@ -479,6 +486,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		WorktreeCleanedAt:         p.Thread.WorktreeCleanedAt,
 		UsesIsolatedWorktree:      p.Thread.IsIsolatedWorktree(),
 		Lineage:                   p.Thread.Lineage,
+		Group:                     groupCopy,
 		ForkedFrom:                p.Thread.ForkedFrom,
 		WorkflowOrigin:            p.Thread.WorkflowOrigin,
 		ActiveProviderThreadID:    p.Thread.ActiveProviderThreadID,

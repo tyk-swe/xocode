@@ -95,6 +95,7 @@ type Model struct {
 	height            int
 	sidebar           sidebarState
 	sidebarScroll     int
+	sideChat          *sideChatPane
 	prompt            dock.Prompt
 	promptShownAt     time.Time
 	hiddenPlans       map[string]bool
@@ -123,6 +124,7 @@ type Model struct {
 	favoriteModels       []domain.ModelRef
 	permissionRules      []domain.ResolvedPermissionRule
 	groupThreads         bool
+	collapsedGroups      map[string]bool
 	history              threadHistory
 	now                  func() time.Time
 
@@ -132,6 +134,7 @@ type Model struct {
 	queueRect    paneRect
 	timelineRect paneRect
 	sidebarRect  paneRect
+	sideChatRect paneRect
 	composerRect paneRect
 	statusRect   paneRect
 
@@ -611,13 +614,32 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
 			return m, toastCmd
 		}
+		var closeSideCmd tea.Cmd
+		if m.sideChat != nil {
+			m, closeSideCmd = m.closeSideChat()
+		}
 		m = m.leaveThread()
 		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
 			m = m.stashAndSetComposer(msg.prompt)
 		}
-		return m, tea.Batch(toastCmd, projCmd)
+		return m, tea.Batch(closeSideCmd, toastCmd, projCmd)
+
+	case sideChatOpenedMsg:
+		return m.handleSideChatOpened(msg)
+
+	case sideChatLoadedMsg:
+		return m.handleSideChatLoaded(msg)
+
+	case sideChatSentMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Side chat send failed", msg.err))
+		}
+		return m, nil
+
+	case sideChatClosedMsg:
+		return m, nil
 
 	case threadMergedMsg:
 		if msg.err != nil {
@@ -1170,6 +1192,12 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if threadID == "" && ev.Metadata != nil {
 			threadID = ev.Metadata.ID
 		}
+		if m.sideChat != nil && threadID == m.sideChat.threadID {
+			if ev.DurableSequence > m.lastEventSeq {
+				m.lastEventSeq = ev.DurableSequence
+			}
+			return m.applySideChatEvent(ev)
+		}
 		if threadID != m.activeThreadID || m.activeThreadID == "" {
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
@@ -1519,6 +1547,8 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m.updateDialog(msg)
 	case m.diff != nil:
 		return m.handleDiffPaste(msg)
+	case m.sideChatVisible():
+		return m.handleSideChatPaste(msg)
 	case m.prompt == nil:
 		return m.pasteToComposer(msg)
 	}
@@ -1577,7 +1607,11 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 		m = m.finishFeedback()
 	}
 	m.jump = ""
+	var closeSideCmd tea.Cmd
 	if id != m.activeThreadID {
+		if m.sideChat != nil {
+			m, closeSideCmd = m.closeSideChat()
+		}
 		m = m.leaveThread()
 		m.composerRev++
 		m.activeProj, m.activeProjShell, m.diff, m.commits = nil, nil, nil, nil
@@ -1595,7 +1629,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 	scan := m.syncWorkspaceRoot()
 	var loadCmd tea.Cmd
 	m, loadCmd = m.startThreadLoad(id)
-	return m, tea.Batch(scan, loadCmd, m.dispatchCmd("", domain.ThreadReadMarkCommand{
+	return m, tea.Batch(closeSideCmd, scan, loadCmd, m.dispatchCmd("", domain.ThreadReadMarkCommand{
 		BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadReadMark),
 	}))
 }

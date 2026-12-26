@@ -65,6 +65,10 @@ func DeleteThread(id domain.ThreadID) domain.ThreadDeleteCommand {
 	return domain.ThreadDeleteCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadDelete)}
 }
 
+func DeleteThreadIfUnused(id domain.ThreadID) domain.ThreadDeleteCommand {
+	return domain.ThreadDeleteCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadDelete), OnlyIfUnused: true}
+}
+
 func SetArchived(id domain.ThreadID, archived bool) domain.Command {
 	if archived {
 		return domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadArchive)}

@@ -28,10 +28,11 @@ const (
 	categoryThreads  = "Threads"
 	categoryProjects = "Projects"
 
-	threadsTab        = "threads"
-	projectsTab       = "projects"
-	switcherWidth     = 96
-	workingThreadsKey = "working-threads:"
+	threadsTab           = "threads"
+	projectsTab          = "projects"
+	switcherWidth        = 96
+	workingThreadsKey    = "working-threads:"
+	threadGroupKeyPrefix = "thread-group:"
 )
 
 var statusPillLabels = map[domain.ThreadStatusPill]string{
@@ -290,6 +291,55 @@ func (m Model) workingThreadsToggleItem(count int) dialog.Item[intent] {
 	}
 }
 
+func (m Model) threadGroupToggleItem(group domain.ThreadGroup, category string, count int) dialog.Item[intent] {
+	collapsed := m.isThreadGroupCollapsed(group.ID)
+	hint := "▾"
+	if collapsed {
+		hint = "▸"
+	}
+	groupID := group.ID
+	return dialog.Item[intent]{
+		Key:        threadGroupKeyPrefix + groupID,
+		Category:   category,
+		Title:      fmt.Sprintf("%s (%d)", oneLine(domain.NormalizeThreadGroupTitle(group.Title)), count),
+		Hint:       hint,
+		BrowseOnly: true,
+		KeepOpen:   true,
+		Intent: func(m Model) (Model, tea.Cmd) {
+			m.toggleThreadGroup(groupID)
+			return m, nil
+		},
+	}
+}
+
+func (m Model) appendThreadEntries(items []dialog.Item[intent], entries []threadListEntry, categoryFor func(domain.ThreadShell) string, detailFor func(domain.ThreadShell) string, forceSearchOnly bool) []dialog.Item[intent] {
+	for _, entry := range entries {
+		if entry.group == nil {
+			thread := entry.threads[0]
+			item := m.threadItem(thread, categoryFor(thread), detailFor(thread))
+			if forceSearchOnly {
+				item.SearchOnly = true
+			}
+			items = append(items, item)
+			continue
+		}
+		cat := categoryFor(entry.threads[0])
+		if !forceSearchOnly {
+			items = append(items, m.threadGroupToggleItem(*entry.group, cat, len(entry.threads)))
+		}
+		collapsed := forceSearchOnly || m.isThreadGroupCollapsed(entry.group.ID)
+		for _, thread := range entry.threads {
+			item := m.threadItem(thread, cat, detailFor(thread))
+			item.Title = "  " + item.Title
+			if collapsed {
+				item.SearchOnly = true
+			}
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
 func (m Model) threadItems() []dialog.Item[intent] {
 	threads := m.triageOrderedThreads(m.showArchived)
 	if m.searchProject {
@@ -327,23 +377,21 @@ func (m Model) threadItems() []dialog.Item[intent] {
 			workingCount++
 		}
 	}
-	items := make([]dialog.Item[intent], 0, len(threads)+1)
+	entries := groupTriageEntries(threads)
+	items := make([]dialog.Item[intent], 0, len(threads)+len(entries)+1)
 	workingToggleInserted := false
-	for _, thread := range threads {
-		rank, _ := threadStateRank(thread)
+	detail := func(t domain.ThreadShell) string { return m.projectTitle(t.ProjectID) }
+	for _, entry := range entries {
+		rank, _ := threadStateRank(entry.threads[0])
 		if rank == 2 {
 			if !workingToggleInserted {
 				items = append(items, m.workingThreadsToggleItem(workingCount))
 				workingToggleInserted = true
 			}
-			item := m.threadItem(thread, categoryWorking, m.projectTitle(thread.ProjectID))
-			if !m.expandWorkingThreads {
-				item.SearchOnly = true
-			}
-			items = append(items, item)
+			items = m.appendThreadEntries(items, []threadListEntry{entry}, func(domain.ThreadShell) string { return categoryWorking }, detail, !m.expandWorkingThreads)
 			continue
 		}
-		items = append(items, m.threadItem(thread, category(thread), m.projectTitle(thread.ProjectID)))
+		items = m.appendThreadEntries(items, []threadListEntry{entry}, category, detail, false)
 	}
 	return items
 }
@@ -368,12 +416,18 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 			cmp.Compare(unpinned(a), unpinned(b)),
 		)
 	})
-	items := make([]dialog.Item[intent], len(threads))
-	for i, thread := range threads {
-		_, state := threadStateRank(thread)
-		items[i] = m.threadItem(thread, m.projectTitle(thread.ProjectID), strings.ToLower(state))
-	}
-	return items
+	entries := groupTriageEntries(threads)
+	items := make([]dialog.Item[intent], 0, len(threads)+len(entries))
+	return m.appendThreadEntries(
+		items,
+		entries,
+		func(t domain.ThreadShell) string { return m.projectTitle(t.ProjectID) },
+		func(t domain.ThreadShell) string {
+			_, state := threadStateRank(t)
+			return strings.ToLower(state)
+		},
+		false,
+	)
 }
 
 func (m Model) threadItem(thread domain.ThreadShell, category, detail string) dialog.Item[intent] {
