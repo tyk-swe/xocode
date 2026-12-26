@@ -68,6 +68,7 @@ const (
 	ConnectOpen            ID = "connect.open"
 	LoginOpen              ID = "login.open"
 	DoctorOpen             ID = "doctor.open"
+	TriageOpen             ID = "triage.open"
 	EffortOpen             ID = "effort.open"
 	EffortCycle            ID = "effort.cycle"
 	SpeedSet               ID = "speed.set"
@@ -280,6 +281,7 @@ var commands = []Command{
 
 	{ID: CommandsOpen, Category: CategoryApp, Title: "Show commands", Keys: []string{"ctrl+p"}, Hidden: true},
 	{ID: DoctorOpen, Category: CategoryApp, Title: "Run doctor", Slash: "doctor"},
+	{ID: TriageOpen, Category: CategoryApp, Title: "Start guided triage", Slash: "triage"},
 	{ID: HelpOpen, Category: CategoryApp, Title: "Help", Keys: []string{"?"}, Slash: "help"},
 	{ID: StateRefresh, Category: CategoryApp, Title: "Reload threads and workflows"},
 	{ID: Reconnect, Category: CategoryApp, Title: "Reconnect to server", Slash: "reconnect"},

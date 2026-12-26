@@ -541,6 +541,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case processSignaledMsg:
 		return m.applyProcessSignaled(msg)
 
+	case triagePreparedMsg:
+		return m.applyTriagePrepared(msg)
+
 	case favoritesLoadedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatErrorWithContext("Favorite models", msg.err))

@@ -90,6 +90,10 @@ type (
 		result service.SignalProcessResult
 		err    error
 	}
+	triagePreparedMsg struct {
+		bundle TriageBundle
+		err    error
+	}
 	threadLoadedMsg struct {
 		threadID   domain.ThreadID
 		projection domain.ThreadProjection
@@ -393,6 +397,13 @@ func (m Model) signalProcessCmd(pid int, startTimeMs int64, sig proc.SignalKind)
 			Signal:      sig,
 		})
 		return processSignaledMsg{result: res, err: err}
+	})
+}
+
+func (m Model) prepareTriageCmd() tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		bundle, err := b.PrepareTriage(ctx)
+		return triagePreparedMsg{bundle: bundle, err: err}
 	})
 }
 

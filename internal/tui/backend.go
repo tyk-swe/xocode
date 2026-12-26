@@ -255,6 +255,15 @@ type DoctorFixSummary struct {
 	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
 }
 
+type TriageBundle struct {
+	Dir          string `json:"dir"`
+	PlaybookPath string `json:"playbookPath"`
+	ContextPath  string `json:"contextPath"`
+	SummaryPath  string `json:"summaryPath"`
+	PromptPath   string `json:"promptPath"`
+	Prompt       string `json:"prompt"`
+}
+
 type DoctorResourceWarning struct {
 	Resource string `json:"resource"`
 	Severity string `json:"severity"`
@@ -343,6 +352,7 @@ type Backend interface {
 	RemovePermissionRule(ctx context.Context, projectID domain.ProjectID, tier domain.PermissionRuleTier, rule domain.PermissionRule) ([]domain.ResolvedPermissionRule, error)
 	Doctor(ctx context.Context, fix bool) (DoctorReport, error)
 	SignalProcess(ctx context.Context, in service.SignalProcessInput) (service.SignalProcessResult, error)
+	PrepareTriage(ctx context.Context) (TriageBundle, error)
 	ListACPRegistryAgents(ctx context.Context) ([]ACPRegistryAgent, error)
 	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)
 	PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error)

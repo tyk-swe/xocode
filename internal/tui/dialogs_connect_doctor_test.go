@@ -530,6 +530,71 @@ func TestDoctorDialogHostHealthProcessesAndGuardedSignal(t *testing.T) {
 	assertScreen(t, m, []string{"Sent SIGTERM to pid 2042", "1 (root pid 1000", "pid 2099"}, []string{"provider-root"})
 }
 
+func TestDoctorDialogTriageActionAndSlashCommand(t *testing.T) {
+	t.Parallel()
+
+	const expectedPrompt = "Help me triage a xocode issue using /tmp/xocode-triage-123"
+
+	t.Run("pressing t in doctor dialog opens prefilled scratch triage thread", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.doctorReport = DoctorReport{
+			IntegrityCheck: "ok",
+			Healthy:        false,
+		}
+		fb.triageBundle = TriageBundle{
+			Dir:    "/tmp/xocode-triage-123",
+			Prompt: expectedPrompt,
+		}
+
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/doctor")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Doctor", "triage t"}, nil)
+
+		m = sendKey(t, m, press('t'))
+		if len(m.dialogs) != 0 {
+			t.Fatalf("expected doctor dialog to close after pressing t, still have %d dialogs", len(m.dialogs))
+		}
+		if !m.draftMode || !m.draft.Scratch {
+			t.Fatalf("expected scratch draft mode after triage, got draftMode=%v scratch=%v", m.draftMode, m.draft.Scratch)
+		}
+		if got := m.composer.Value(); got != expectedPrompt {
+			t.Fatalf("expected composer prefilled with triage prompt %q, got %q", expectedPrompt, got)
+		}
+		fb.mu.Lock()
+		calls := fb.triageCalls
+		fb.mu.Unlock()
+		if calls != 1 {
+			t.Fatalf("expected 1 PrepareTriage call, got %d", calls)
+		}
+	})
+
+	t.Run("/triage slash command opens prefilled scratch triage thread", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.triageBundle = TriageBundle{
+			Dir:    "/tmp/xocode-triage-456",
+			Prompt: expectedPrompt,
+		}
+
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/triage")
+		m = sendKey(t, m, press(tea.KeyEnter))
+
+		if !m.draftMode || !m.draft.Scratch {
+			t.Fatalf("expected scratch draft mode after /triage, got draftMode=%v scratch=%v", m.draftMode, m.draft.Scratch)
+		}
+		if got := m.composer.Value(); got != expectedPrompt {
+			t.Fatalf("expected composer prefilled with triage prompt %q, got %q", expectedPrompt, got)
+		}
+	})
+}
+
 func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) {
 	t.Parallel()
 
