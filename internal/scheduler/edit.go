@@ -21,6 +21,7 @@ type Request struct {
 
 type Edit struct {
 	Title, Prompt               string
+	GateScript                  *string
 	Schedule                    *domain.ScheduledTaskSchedule
 	Bind, Enabled, FreshSession *bool
 }
@@ -78,6 +79,9 @@ func Prepare(ctx context.Context, project domain.Project, thread domain.AppThrea
 	}
 	first, _, _ := strings.Cut(task.Prompt, "\n")
 	task.Title = cmp.Or(strings.TrimSpace(edit.Title), task.Title, fmt.Sprintf("%.80s", first))
+	if edit.GateScript != nil {
+		task.GateScript = strings.TrimSpace(*edit.GateScript)
+	}
 	if edit.Enabled != nil {
 		task.Enabled = *edit.Enabled
 	}

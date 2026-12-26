@@ -4509,7 +4509,7 @@ func TestScheduleHumanDefaultAndJSONOutput(t *testing.T) {
 	check.NoError(t, err, "create thread")
 	tid := string(created.Thread.ID)
 
-	createOut := mustRunCLI(t, home, adapters, "schedule", "create", "--thread", tid, "--title", "Daily Check", "--prompt", "check status", "--schedule", "1h")
+	createOut := mustRunCLI(t, home, adapters, "schedule", "create", "--thread", tid, "--title", "Daily Check", "--prompt", "check status", "--schedule", "1h", "--gate-script", "exit 0")
 	if strings.HasPrefix(strings.TrimSpace(createOut), "{") || !strings.Contains(createOut, "Created schedule") || !strings.Contains(createOut, "Daily Check") {
 		t.Fatalf("expected human output for schedule create, got:\n%s", createOut)
 	}
@@ -4522,13 +4522,13 @@ func TestScheduleHumanDefaultAndJSONOutput(t *testing.T) {
 	id := string(tasks[0].ID)
 
 	showOut := mustRunCLI(t, home, adapters, "schedule", "show", id)
-	if strings.HasPrefix(strings.TrimSpace(showOut), "{") || !strings.Contains(showOut, "Daily Check") || !strings.Contains(showOut, "Schedule:") {
+	if strings.HasPrefix(strings.TrimSpace(showOut), "{") || !strings.Contains(showOut, "Daily Check") || !strings.Contains(showOut, "Schedule:") || !strings.Contains(showOut, "Gate:      exit 0") {
 		t.Fatalf("expected human output for schedule show, got:\n%s", showOut)
 	}
 	var showJSON domain.ScheduledTask
 	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, adapters, "schedule", "show", id, "--json")), &showJSON), "schedule show --json")
-	if showJSON.ID != tasks[0].ID {
-		t.Fatalf("schedule show --json ID = %q, want %q", showJSON.ID, tasks[0].ID)
+	if showJSON.ID != tasks[0].ID || showJSON.GateScript != "exit 0" {
+		t.Fatalf("schedule show --json = %+v, want ID=%q GateScript=%q", showJSON, tasks[0].ID, "exit 0")
 	}
 
 	for _, tc := range []struct {
@@ -4546,6 +4546,18 @@ func TestScheduleHumanDefaultAndJSONOutput(t *testing.T) {
 		}
 	}
 	check.NoError(t, srv.App.WaitThread(ctx, created.Thread.ID), "wait scheduled run")
+
+	var preservedJSON domain.ScheduledTask
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, adapters, "schedule", "show", id, "--json")), &preservedJSON), "schedule show after unrelated edit")
+	if preservedJSON.GateScript != "exit 0" {
+		t.Fatalf("expected gateScript preserved on unrelated edit, got %q", preservedJSON.GateScript)
+	}
+	mustRunCLI(t, home, adapters, "schedule", "edit", id, "--gate-script", "")
+	var clearedJSON domain.ScheduledTask
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, home, adapters, "schedule", "show", id, "--json")), &clearedJSON), "schedule show after clearing gate")
+	if clearedJSON.GateScript != "" {
+		t.Fatalf("expected gateScript cleared after --gate-script \"\", got %q", clearedJSON.GateScript)
+	}
 }
 
 func TestPRAndIssueHumanDefaultAndJSONOutput(t *testing.T) {

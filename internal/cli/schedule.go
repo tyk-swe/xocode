@@ -33,7 +33,7 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 	flags.bind(root)
 	for _, name := range []string{"list", "show", "create", "edit", "enable", "disable", "run", "delete"} {
 		var edit scheduler.Edit
-		var when, at, zone string
+		var when, at, zone, gateScript string
 		var days []int
 		var fresh, bind, enabled bool
 		c := &cobra.Command{Use: name + " <id>", Short: scheduleSubcommandShort[name], Args: cobra.ExactArgs(1)}
@@ -50,6 +50,7 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 		if name == "create" || name == "edit" {
 			f.StringVar(&edit.Title, "title", "", "Display title")
 			f.StringVar(&edit.Prompt, "prompt", "", "Message to send")
+			f.StringVar(&gateScript, "gate-script", "", "Optional shell command that must exit 0 before dispatching")
 			f.StringVar(&when, "schedule", "", "Duration, RFC3339 timestamp or schedule JSON")
 			f.StringVar(&at, "at", "", "Fixed time of day (HH:MM)")
 			f.StringVar(&zone, "timezone", "", "Time zone for --at")
@@ -94,6 +95,9 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 				}
 				if f.Changed("enabled") {
 					req.Enabled = &enabled
+				}
+				if f.Changed("gate-script") {
+					req.GateScript = &gateScript
 				}
 				res, err := a.Schedule(ctx, req)
 				if err != nil {
@@ -182,6 +186,9 @@ func writeScheduledTaskResult(out io.Writer, action string, task *domain.Schedul
 	}
 	if task.RuntimeMode != "" || task.InteractionMode != "" {
 		fmt.Fprintf(out, "Modes:     runtime=%s, interaction=%s\n", cmp.Or(string(task.RuntimeMode), "-"), cmp.Or(string(task.InteractionMode), "-"))
+	}
+	if strings.TrimSpace(task.GateScript) != "" {
+		fmt.Fprintf(out, "Gate:      %s\n", task.GateScript)
 	}
 	if strings.TrimSpace(task.Prompt) != "" {
 		fmt.Fprintf(out, "Prompt:    %s\n", task.Prompt)

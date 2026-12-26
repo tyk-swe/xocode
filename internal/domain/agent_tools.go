@@ -173,6 +173,7 @@ const (
 	ScheduledTaskStatusSucceeded ScheduledTaskRunStatus = "succeeded"
 	ScheduledTaskStatusFailed    ScheduledTaskRunStatus = "failed"
 	ScheduledTaskStatusMissed    ScheduledTaskRunStatus = "missed"
+	ScheduledTaskStatusSkipped   ScheduledTaskRunStatus = "skipped"
 )
 
 type ScheduledTask struct {
@@ -182,6 +183,7 @@ type ScheduledTask struct {
 	ThreadID             *ThreadID              `json:"threadId,omitempty"`
 	Title                string                 `json:"title"`
 	Prompt               string                 `json:"prompt,omitempty"`
+	GateScript           string                 `json:"gateScript,omitempty"`
 	Enabled              bool                   `json:"enabled"`
 	FreshSession         bool                   `json:"freshSession"`
 	UseWorktree          bool                   `json:"useWorktree,omitempty"`

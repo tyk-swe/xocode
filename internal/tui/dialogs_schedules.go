@@ -64,7 +64,7 @@ func (m Model) taskActions(task domain.ScheduledTask) (Model, tea.Cmd) {
 }
 
 func (m Model) scheduleForm(task domain.ScheduledTask) (Model, tea.Cmd) {
-	req := scheduler.Request{Action: "edit", ID: task.ID, Target: m.target(), Edit: scheduler.Edit{Title: task.Title, Prompt: task.Prompt, FreshSession: &task.FreshSession, Enabled: &task.Enabled}}
+	req := scheduler.Request{Action: "edit", ID: task.ID, Target: m.target(), Edit: scheduler.Edit{Title: task.Title, Prompt: task.Prompt, GateScript: new(task.GateScript), FreshSession: &task.FreshSession, Enabled: &task.Enabled}}
 	if task.ID == "" {
 		req.Action = "create"
 		req.Bind = new(m.activeThreadID != "")
@@ -78,16 +78,21 @@ func (m Model) editSchedule(req scheduler.Request, when string) (Model, tea.Cmd)
 	if req.Bind != nil {
 		bind = yesNo(*req.Bind)
 	}
+	gateScript := ""
+	if req.GateScript != nil {
+		gateScript = *req.GateScript
+	}
 	return m.form("Schedule", []dialog.Field{
 		{Label: "Title", Value: req.Title},
 		{Label: "Schedule", Value: when, Placeholder: "e.g. 1h, 30m, or 2026-01-15T09:00:00Z", Required: true},
 		{Label: "Bind to active thread", Value: bind, Choices: []string{"yes", "no", "keep"}, Required: true},
 		{Label: "Fresh session", Value: yesNo(*req.FreshSession), Choices: []string{"yes", "no"}, Required: true},
 		{Label: "Enabled", Value: yesNo(*req.Enabled), Choices: []string{"yes", "no"}, Required: true},
+		{Label: "Gate script", Value: gateScript, Placeholder: "optional shell command (exit 0 to run)"},
 	}, func(v []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
 			draft := req
-			draft.Title, draft.FreshSession, draft.Enabled = v[0], new(v[3] == "yes"), new(v[4] == "yes")
+			draft.Title, draft.FreshSession, draft.Enabled, draft.GateScript = v[0], new(v[3] == "yes"), new(v[4] == "yes"), new(v[5])
 			draft.Bind = nil
 			if v[2] != "keep" {
 				draft.Bind = new(v[2] == "yes")

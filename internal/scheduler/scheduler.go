@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -24,6 +27,9 @@ const (
 	fixedScheduleGrace = 10 * time.Minute
 	maxConcurrentTasks = 4
 	maxConcurrentHooks = 4
+	defaultGateTimeout = 60 * time.Second
+	gateOutputLimit    = 4 * 1024
+	gateReasonMaxLen   = 200
 )
 
 var (
@@ -53,6 +59,7 @@ type Scheduler struct {
 	threads          ThreadCreator
 	runs             *orchestrator.Runs
 	clock            func() time.Time
+	gateTimeout      time.Duration
 	usageLimitRetry  bool
 	capabilities     CapabilityLookup
 	compactionConfig func() config.CompactionConfig
@@ -77,6 +84,7 @@ func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts .
 		threads:      threads,
 		runs:         runs,
 		clock:        func() time.Time { return time.Now().UTC() },
+		gateTimeout:  defaultGateTimeout,
 		running:      map[domain.ScheduledTaskID]bool{},
 		runningHooks: map[int]bool{},
 		taskSem:      make(chan struct{}, maxConcurrentTasks),
@@ -487,6 +495,11 @@ func (s *Scheduler) executeMarked(ctx context.Context, id domain.ScheduledTaskID
 	if claimed.LastRunStatus == domain.ScheduledTaskStatusFailed {
 		return claimed, errors.New(claimed.LastRunError)
 	}
+	if gate := strings.TrimSpace(claimed.GateScript); gate != "" {
+		if reason, ok := s.evaluateGate(ctx, claimed, gate); !ok {
+			return s.settleSkipped(context.WithoutCancel(ctx), claimed, reason)
+		}
+	}
 	threadID, runID, runErr := s.dispatch(ctx, claimed)
 	settled, err := s.settle(context.WithoutCancel(ctx), claimed, threadID, runID, runErr)
 	return settled, errors.Join(runErr, err)
@@ -735,6 +748,121 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		return nil, nil, err
 	}
 	return target, res.RunID, nil
+}
+
+func (s *Scheduler) evaluateGate(ctx context.Context, task domain.ScheduledTask, script string) (string, bool) {
+	dir, err := s.resolveGateDir(ctx, task)
+	if err != nil {
+		return fmt.Sprintf("gate script directory lookup failed: %v", err), false
+	}
+	timeout := s.gateTimeout
+	if timeout <= 0 {
+		timeout = defaultGateTimeout
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	shell, flag := "sh", "-c"
+	if runtime.GOOS == "windows" {
+		shell, flag = "cmd", "/C"
+	}
+	cmd := exec.CommandContext(runCtx, shell, flag, script)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	stdoutBuf := &proc.CappedBuffer{Limit: gateOutputLimit}
+	stderrBuf := &proc.CappedBuffer{Limit: gateOutputLimit}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+
+	runErr := proc.RunTiedToOwner(cmd)
+	if runErr == nil {
+		return "", true
+	}
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return fmt.Sprintf("gate script timed out after %s", timeout), false
+	}
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return "gate script canceled", false
+	}
+	detail := gateFailureSnippet(stderrBuf.String(), stdoutBuf.String())
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		if detail != "" {
+			return fmt.Sprintf("gate script exited with code %d: %s", exitErr.ExitCode(), detail), false
+		}
+		return fmt.Sprintf("gate script exited with code %d", exitErr.ExitCode()), false
+	}
+	if detail != "" {
+		return fmt.Sprintf("gate script failed: %s", detail), false
+	}
+	return fmt.Sprintf("gate script failed: %v", runErr), false
+}
+
+func (s *Scheduler) resolveGateDir(ctx context.Context, task domain.ScheduledTask) (string, error) {
+	if task.BoundThreadID != nil && *task.BoundThreadID != "" {
+		proj, found, err := s.store.Projections().Get(ctx, *task.BoundThreadID)
+		if err != nil {
+			return "", err
+		}
+		if found && proj.Thread.DeletedAt == nil {
+			if dir := strings.TrimSpace(proj.Thread.WorktreePath); dir != "" {
+				return dir, nil
+			}
+		}
+	}
+	project, found, err := s.store.Projects().Get(ctx, task.ProjectID, false)
+	if err != nil {
+		return "", err
+	}
+	if found {
+		return strings.TrimSpace(project.WorkspaceRoot), nil
+	}
+	return "", nil
+}
+
+func gateFailureSnippet(stderr, stdout string) string {
+	raw := strings.TrimSpace(stderr)
+	if raw == "" {
+		raw = strings.TrimSpace(stdout)
+	}
+	if raw == "" {
+		return ""
+	}
+	first, _, _ := strings.Cut(raw, "\n")
+	line := strings.TrimSpace(strings.TrimSuffix(first, "\r"))
+	if len(line) > gateReasonMaxLen {
+		return line[:gateReasonMaxLen] + "..."
+	}
+	return line
+}
+
+func (s *Scheduler) settleSkipped(ctx context.Context, claimed domain.ScheduledTask, reason string) (domain.ScheduledTask, error) {
+	finishedAt := s.clock()
+	settled, found, err := s.update(ctx, claimed.ID, func(current domain.ScheduledTask) (domain.ScheduledTask, error) {
+		return finishSkippedRun(current, reason, finishedAt), nil
+	})
+	if err != nil {
+		return finishSkippedRun(claimed, reason, finishedAt), fmt.Errorf("save the skipped result of scheduled task %s: %w", claimed.ID, err)
+	}
+	if !found {
+		return finishSkippedRun(claimed, reason, finishedAt), nil
+	}
+	return settled, nil
+}
+
+func finishSkippedRun(task domain.ScheduledTask, reason string, at time.Time) domain.ScheduledTask {
+	finished := task
+	finished.UpdatedAt = at
+	finished.PendingCommandID = ""
+	finished.PendingMessageID = ""
+	finished.PendingThreadCleared = false
+	finished.PriorNextRunAt = nil
+	finished.PriorEnabled = false
+	finished.ActiveCommandID = ""
+	finished.LastRunStatus = domain.ScheduledTaskStatusSkipped
+	finished.LastRunError = reason
+	return finished
 }
 
 func (s *Scheduler) settle(ctx context.Context, claimed domain.ScheduledTask, threadID *domain.ThreadID, runID *domain.RunID, runErr error) (domain.ScheduledTask, error) {
