@@ -36,6 +36,7 @@ const (
 	DriverClaude      ProviderDriverKind = "claude"
 	DriverCodex       ProviderDriverKind = "codex"
 	DriverACP         ProviderDriverKind = "acp"
+	DriverCursor      ProviderDriverKind = "cursor"
 	DriverFx          ProviderDriverKind = "fx"
 	DriverAntigravity ProviderDriverKind = "antigravity"
 	DriverPi          ProviderDriverKind = "pi"
@@ -47,7 +48,7 @@ const (
 
 func (k ProviderDriverKind) SpeaksACP() bool {
 	switch k {
-	case DriverACP, DriverFx, DriverAntigravity, DriverPi, DriverOpenCode, DriverKiro, DriverCopilot:
+	case DriverACP, DriverCursor, DriverFx, DriverAntigravity, DriverOpenCode, DriverKiro, DriverCopilot:
 		return true
 	default:
 		return false

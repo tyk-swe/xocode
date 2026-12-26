@@ -822,7 +822,7 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 		agent += ".exe"
 	}
 	check.NoError(t, os.WriteFile(agent, nil, 0o700))
-	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %[1]q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %[1]q\n\n[providers.pi]\ndriver = \"pi\"\ncommand = %[1]q\n", agent)
+	toml := fmt.Sprintf("[providers.fx]\ndriver = \"fx\"\ncommand = %[1]q\n\n[providers.antigravity]\ndriver = \"antigravity\"\ncommand = %[1]q\n\n[providers.cursor]\ndriver = \"cursor\"\ncommand = %[1]q\n\n[providers.pi]\ndriver = \"pi\"\ncommand = %[1]q\n", agent)
 	check.NoError(t, os.WriteFile(config.ConfigPath(homeDir), []byte(toml), 0o600))
 	mustRunCLI(t, homeDir, nil, "config", "set", "providers.antigravity.auth_method", "gemini-api-key")
 	if cfg, err := config.LoadFromDir(homeDir); err != nil || cfg.Providers["antigravity"].AuthMethod != "gemini-api-key" {
@@ -841,7 +841,8 @@ func TestAgentDriversLoadWithTheModesTheAgentRunsIn(t *testing.T) {
 	}{
 		{"fx", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}, true},
 		{"antigravity", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAutoAcceptEdits, domain.RuntimeModeFullAccess}, true},
-		{"pi", []domain.RuntimeMode{domain.RuntimeModeFullAccess}, false},
+		{"cursor", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}, true},
+		{"pi", []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAutoAcceptEdits, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}, true},
 	} {
 		i := slices.IndexFunc(probes, func(p provider.ProbeResult) bool { return p.InstanceID == want.id })
 		if i < 0 || !probes[i].Installed || !slices.Equal(probes[i].Capabilities.RuntimePolicy.SupportedRuntimeModes, want.modes) || probes[i].Capabilities.Approvals.SupportsCommandApproval != want.approvals {

@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/acp"
 	"github.com/tyk-swe/xocode/internal/provider/claude"
 	"github.com/tyk-swe/xocode/internal/provider/codex"
+	"github.com/tyk-swe/xocode/internal/provider/pi"
 	"github.com/tyk-swe/xocode/internal/secrets"
 )
 
@@ -581,6 +582,17 @@ func probeProviderAfterAuth(ctx context.Context, st *rootState, cmd *cobra.Comma
 		}).Probe(ctx)
 	case domain.DriverCodex:
 		return codex.NewAdapter(codex.Config{
+			InstanceID:      id,
+			DisplayName:     pcfg.DisplayName,
+			Binary:          pcfg.Command,
+			ExtraArgs:       slices.Clone(pcfg.Args),
+			Env:             env,
+			SessionStoreKey: sessionStoreKey,
+			DefaultModel:    pcfg.DefaultModel,
+			Models:          slices.Clone(pcfg.Models),
+		}).Probe(ctx)
+	case domain.DriverPi:
+		return pi.NewAdapter(pi.Config{
 			InstanceID:      id,
 			DisplayName:     pcfg.DisplayName,
 			Binary:          pcfg.Command,

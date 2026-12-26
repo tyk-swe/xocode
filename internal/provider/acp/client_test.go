@@ -576,6 +576,7 @@ func TestACPTransportCloseBoundedAndRaceFree(t *testing.T) {
 }
 
 var fakeAgentModes = map[string][]string{
+	"cursor_modes":      {"agent", "ask", "plan"},
 	"fx_modes":          {"auto", "ask", "full-access"},
 	"fx_modes_no_flag":  {"auto", "ask", "full-access"},
 	"antigravity_modes": {"default", "accept-edits", "plan"},
@@ -616,6 +617,15 @@ func fakeModeOptions(modes []string, mode string) []map[string]any {
 }
 
 func fakeStartMode(scenario string) string {
+	if scenario == "cursor_modes" {
+		if slices.Contains(os.Args, "--force") {
+			return "agent"
+		}
+		if i := slices.Index(os.Args, "--mode"); i >= 0 && i+1 < len(os.Args) {
+			return os.Args[i+1]
+		}
+		return fakeAgentModes[scenario][0]
+	}
 	if !strings.HasPrefix(scenario, "fx_modes") {
 		return fakeAgentModes[scenario][0]
 	}
@@ -803,7 +813,18 @@ func runFakeACPAgent(scenario string) {
 			}
 			if len(modes) > 0 {
 				agentMode = fakeStartMode(scenario)
-				sendResult(msg.ID, map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)})
+				payload := map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)}
+				if scenario == "cursor_modes" {
+					payload["modes"] = map[string]any{
+						"currentModeId": agentMode,
+						"availableModes": []map[string]any{
+							{"id": "agent", "name": "Agent"},
+							{"id": "plan", "name": "Plan"},
+							{"id": "ask", "name": "Ask"},
+						},
+					}
+				}
+				sendResult(msg.ID, payload)
 				continue
 			}
 			var res map[string]any
@@ -1032,6 +1053,9 @@ func runFakeACPAgent(scenario string) {
 					}
 					if scenario == "antigravity_modes" && slices.Contains(os.Args, "--dangerously-skip-permissions") {
 						sendText("skip ")
+					}
+					if scenario == "cursor_modes" && slices.Contains(os.Args, "--force") {
+						sendText("force ")
 					}
 					sendText("mode=" + mode)
 					sendResult(idCopy, PromptResponse{StopReason: StopReasonEndTurn})

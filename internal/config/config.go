@@ -658,7 +658,7 @@ func ValidDriver(d domain.ProviderDriverKind) bool {
 		return true
 	}
 	switch d {
-	case domain.DriverClaude, domain.DriverCodex, domain.DriverMock:
+	case domain.DriverClaude, domain.DriverCodex, domain.DriverPi, domain.DriverMock:
 		return true
 	default:
 		return false

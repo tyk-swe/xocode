@@ -29,6 +29,16 @@ type profile struct {
 }
 
 var profiles = map[domain.ProviderDriverKind]profile{
+	domain.DriverCursor: {
+		modeOption:     "mode",
+		modeFlag:       "--mode",
+		fullAccessFlag: "--force",
+		modes: []agentMode{
+			{domain.RuntimeModeApprovalRequired, "ask"},
+			{domain.RuntimeModeAuto, "agent"},
+			{domain.RuntimeModeFullAccess, "agent"},
+		},
+	},
 	domain.DriverFx: {modeOption: "mode", modeFlag: "--permission-mode", modes: []agentMode{
 		{domain.RuntimeModeApprovalRequired, "ask"},
 		{domain.RuntimeModeAuto, "auto"},
@@ -38,9 +48,6 @@ var profiles = map[domain.ProviderDriverKind]profile{
 		{domain.RuntimeModeApprovalRequired, "default"},
 		{domain.RuntimeModeAutoAcceptEdits, "accept-edits"},
 		{domain.RuntimeModeFullAccess, "default"},
-	}},
-	domain.DriverPi: {noTools: true, modes: []agentMode{
-		{domain.RuntimeModeFullAccess, ""},
 	}},
 	domain.DriverOpenCode: {},
 	domain.DriverKiro: {

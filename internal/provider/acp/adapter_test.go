@@ -959,11 +959,22 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 	fxSavedMode := filepath.Join(t.TempDir(), "fx-saved-mode")
 	fx := newFakeAgentAdapter("fx_modes", domain.DriverFx, "", fxSavedMode)
 	antigravity := newFakeAgentAdapter("antigravity_modes", domain.DriverAntigravity, "", "")
+	cursor := newFakeAgentAdapter("cursor_modes", domain.DriverCursor, "", "")
 	if got, want := fx.Capabilities().RuntimePolicy.SupportedRuntimeModes, []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}; !slices.Equal(got, want) {
 		t.Fatalf("fx runtime modes = %v, want %v", got, want)
 	}
 	if got, want := antigravity.Capabilities().RuntimePolicy.SupportedRuntimeModes, []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAutoAcceptEdits, domain.RuntimeModeFullAccess}; !slices.Equal(got, want) {
 		t.Fatalf("antigravity runtime modes = %v, want %v", got, want)
+	}
+	cursorCaps := cursor.Capabilities()
+	if cursorCaps.RuntimePolicy.Enforcement != domain.RuntimePolicyNative {
+		t.Fatalf("cursor enforcement = %q, want %q", cursorCaps.RuntimePolicy.Enforcement, domain.RuntimePolicyNative)
+	}
+	if got, want := cursorCaps.RuntimePolicy.SupportedRuntimeModes, []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}; !slices.Equal(got, want) {
+		t.Fatalf("cursor runtime modes = %v, want %v", got, want)
+	}
+	if cursorCaps.Threads.CanRollbackThread || cursorCaps.Checkpointing.ProviderCanRollbackConversation || cursorCaps.Subagents.SupportsSubagents || cursorCaps.Subagents.EmitsSubagentLifecycle {
+		t.Fatalf("cursor ACP profile must not claim rollback or subagent lifecycles: %+v", cursorCaps)
 	}
 	for _, tc := range []struct {
 		agent      *Adapter
@@ -977,11 +988,17 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 		{antigravity, domain.RuntimeModeApprovalRequired, "plan", "mode=default"},
 		{antigravity, domain.RuntimeModeAutoAcceptEdits, "plan", "mode=accept-edits"},
 		{antigravity, domain.RuntimeModeFullAccess, "plan", "skip mode=default"},
+		{cursor, domain.RuntimeModeApprovalRequired, "plan", "mode=ask"},
+		{cursor, domain.RuntimeModeAuto, "plan", "mode=agent"},
+		{cursor, domain.RuntimeModeFullAccess, "plan", "force mode=agent"},
 	} {
 		got, err := run(tc.agent, tc.mode, tc.modeOption)
 		if err != nil || got != tc.want {
 			t.Fatalf("the %s thread in %s ran the agent with %q (err %v), want %q", tc.agent.cfg.Driver, tc.mode, got, err, tc.want)
 		}
+	}
+	if !cursor.Capabilities().SupportsInteractionMode(domain.InteractionModePlan) {
+		t.Fatalf("cursor should expose plan interaction mode when advertised, got %+v", cursor.Capabilities().RuntimePolicy.SupportedInteractionModes)
 	}
 	if saved, err := os.ReadFile(fxSavedMode); err == nil {
 		t.Fatalf("fx threads changed fx's own default mode to %q", saved)
@@ -1003,7 +1020,7 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 	}{
 		{"an agent that rejects the mode", newFakeAgentAdapter("fx_modes", domain.DriverAntigravity, "", ""), domain.RuntimeModeFullAccess},
 		{"an fx that ignores the launch mode", newFakeAgentAdapter("fx_modes_no_flag", domain.DriverFx, "", fxSavedMode), domain.RuntimeModeFullAccess},
-		{"a thread in a mode the agent lacks", newFakeAgentAdapter("fx_modes", domain.DriverPi, "", ""), domain.RuntimeModeApprovalRequired},
+		{"a thread in a mode the agent lacks", newFakeAgentAdapter("cursor_modes", domain.DriverCursor, "", ""), domain.RuntimeModeAutoAcceptEdits},
 	} {
 		var refused *provider.AdapterError
 		if _, err := run(tc.agent, tc.mode, ""); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
@@ -1124,28 +1141,11 @@ func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
 	}
 }
 
-func TestPiGetsNoToolServersItCannotUse(t *testing.T) {
+func TestNoToolsProfileDisablesMCPCapability(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	pi := newFakeAgentAdapter("echo_mcp", domain.DriverPi, "", "")
-	if pi.Capabilities().Tools.SupportsMCPTools {
-		t.Fatal("pi should not report MCP tools, pi-acp does not pass them to pi")
-	}
-	threadID := domain.NewThreadID()
-	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: t.TempDir()}
-	sess := providertest.OpenSession(t, ctx, pi, provider.OpenSessionInput{ThreadID: threadID, RuntimePolicy: policy})
-	tools := &provider.ToolServer{URL: "http://127.0.0.1:4/mcp", Token: "tool-secret", Bridge: []string{"/opt/xocode", "mcp-bridge"}}
-	thread, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: threadID, RuntimePolicy: policy, Tools: tools})
-	if err != nil {
-		t.Fatalf("EnsureThread: %v", err)
-	}
-	in := startInput(threadID, thread, "delegate this")
-	in.RuntimePolicy = policy
-	providertest.StartTurn(t, ctx, sess, in)
-	echoed := streamedReply(turnEvents(t, sess))
-	if got := echoed; got != "null" && got != "[]" {
-		t.Fatalf("pi was offered tool servers %s", got)
+	caps := buildCapabilities(AgentCapabilities{}, profile{noTools: true}, false, false, false, false)
+	if caps.Tools.SupportsMCPTools {
+		t.Fatal("a noTools ACP profile must not report SupportsMCPTools")
 	}
 }
 
@@ -2496,7 +2496,7 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 		}, domain.RequestKindCommand)
 	})
 
-	t.Run("native mode and pi profiles keep prompting without client-boundary auto-approval", func(t *testing.T) {
+	t.Run("native mode profiles keep prompting without client-boundary auto-approval", func(t *testing.T) {
 		fx := newFakeAgentAdapter("fx_modes", domain.DriverFx, "", "")
 		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAuto, Cwd: workspace}
 		runExpectAsk(t, fx, policy, nil, map[string]any{
@@ -2504,10 +2504,10 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 			"options":  stdOptions,
 		}, domain.RequestKindCommand)
 
-		pi := newFakeAgentAdapter("standard", domain.DriverPi, "", "")
-		piPolicy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: workspace}
-		runExpectAsk(t, pi, piPolicy, nil, map[string]any{
-			"toolCall": map[string]any{"toolCallId": "tc-pi-exec", "kind": "execute"},
+		cursor := newFakeAgentAdapter("cursor_modes", domain.DriverCursor, "", "")
+		cursorPolicy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAuto, Cwd: workspace}
+		runExpectAsk(t, cursor, cursorPolicy, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-cursor-exec", "kind": "execute"},
 			"options":  stdOptions,
 		}, domain.RequestKindCommand)
 	})
@@ -2612,27 +2612,6 @@ func TestOpenSessionExportsToolFallbackEnvToAgentProcess(t *testing.T) {
 			got[provider.ToolExposureEnv] != tools.ExposureMode ||
 			got[provider.ACPMCPBinEnv] != tools.Bridge[0] {
 			t.Fatalf("unexpected ACP agent env: %+v", got)
-		}
-	})
-
-	t.Run("no-tools profile omits fallback env", func(t *testing.T) {
-		piAdapter := NewAdapter(Config{
-			InstanceID:  "pi",
-			DisplayName: "Pi",
-			Command:     os.Args[0],
-			Args:        []string{"-test.run=^TestHelperProcess$"},
-			Env: map[string]string{
-				"GO_WANT_ACP_HELPER":  "1",
-				"ACP_HELPER_SCENARIO": "echo_env",
-			},
-			Driver:       domain.DriverPi,
-			DefaultModel: "model-default",
-		})
-		got := readAgentEnv(t, piAdapter, domain.RuntimeModeFullAccess)
-		for _, key := range []string{provider.ToolServerURLEnv, provider.ToolServerTokenEnv, provider.ToolExposureEnv, provider.ACPMCPBinEnv} {
-			if got[key] != "" {
-				t.Fatalf("expected %s to be omitted for no-tools profile, got %q", key, got[key])
-			}
 		}
 	})
 }
