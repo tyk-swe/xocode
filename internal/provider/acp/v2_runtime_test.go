@@ -234,6 +234,65 @@ func TestACPClientV2NegotiationAndV1Fallback(t *testing.T) {
 			t.Fatalf("expected v1 generation from v1 payload, got gen=%d ver=%d", resp.ProtocolGeneration, resp.ProtocolVersion)
 		}
 	})
+
+	t.Run("parses v2 capabilities when optional info is omitted", func(t *testing.T) {
+		t.Parallel()
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				if msg.Method == MethodInitialize {
+					a.sendResult(msg.ID, map[string]any{
+						"protocolVersion": 2,
+						"capabilities": map[string]any{
+							"session": map[string]any{
+								"fork":                  map[string]any{},
+								"delete":                map[string]any{},
+								"additionalDirectories": map[string]any{},
+								"steer":                 map[string]any{},
+								"prompt": map[string]any{
+									"image":           map[string]any{},
+									"audio":           map[string]any{},
+									"embeddedContext": map[string]any{},
+									"steer":           map[string]any{},
+								},
+								"mcp": map[string]any{
+									"stdio": map[string]any{},
+									"http":  map[string]any{},
+									"acp":   map[string]any{},
+								},
+							},
+						},
+					})
+				}
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		resp, err := pa.client.Initialize(ctx)
+		if err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		if resp.ProtocolGeneration != 2 {
+			t.Fatalf("ProtocolGeneration = %d, want 2", resp.ProtocolGeneration)
+		}
+		if !pa.client.CanLoadSession() || !pa.client.CanForkSession() || !pa.client.CanListSessions() || !pa.client.CanSteerSession() {
+			t.Fatalf("expected v2 session capabilities without info field: %+v", resp.AgentCapabilities)
+		}
+		caps := pa.client.AgentCapabilities()
+		if caps.PromptCapabilities == nil || !caps.PromptCapabilities.Image || !caps.PromptCapabilities.Audio || !caps.PromptCapabilities.EmbeddedContext || !caps.PromptCapabilities.Steer {
+			t.Fatalf("unexpected v2 prompt capabilities: %+v", caps.PromptCapabilities)
+		}
+		if caps.MCPCapabilities == nil || !caps.MCPCapabilities.Stdio || !caps.MCPCapabilities.HTTP || !caps.MCPCapabilities.ACP {
+			t.Fatalf("unexpected v2 mcp capabilities: %+v", caps.MCPCapabilities)
+		}
+		if caps.SessionCapabilities == nil || caps.SessionCapabilities.Delete == nil || caps.SessionCapabilities.AdditionalDirectories == nil {
+			t.Fatalf("unexpected v2 session capabilities: %+v", caps.SessionCapabilities)
+		}
+	})
 }
 
 func TestACPClientSessionResumeVsLoadRouting(t *testing.T) {
@@ -918,6 +977,678 @@ done
 		!strings.Contains(logText, `"configId":"agent"`) ||
 		!strings.Contains(logText, `"value":"security-auditor"`) {
 		t.Fatalf("expected selecting discovered custom agent to call session/set_config_option, log:\n%s", logText)
+	}
+
+	sess := handle.(*Session)
+	applied, err := sess.Client().SetOption(ctx, "sess-copilot-1", "agent", DefaultModelSentinel)
+	if err != nil || !applied {
+		t.Fatalf("expected switching custom agent back to Default to apply, applied=%v err=%v", applied, err)
+	}
+	rawLog, err = os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read rpc log after reset: %v", err)
+	}
+	logText = string(rawLog)
+	if !strings.Contains(logText, `"configId":"agent","value":"Default"`) {
+		t.Fatalf("expected switching custom agent back to Default to call session/set_config_option, log:\n%s", logText)
+	}
+}
+
+func TestACPSelectOptionCanSwitchBackToOfferedDefault(t *testing.T) {
+	t.Parallel()
+
+	var setCalls []SetSessionConfigOptionRequest
+	pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+		for a.reader.Scan() {
+			var msg RPCMessage
+			if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+				continue
+			}
+			switch msg.Method {
+			case MethodInitialize:
+				a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
+			case MethodSessionNew:
+				a.sendResult(msg.ID, map[string]any{
+					"sessionId": "sess-opt",
+					"configOptions": []map[string]any{
+						{
+							"id":           "verbosity",
+							"type":         "select",
+							"name":         "Verbosity",
+							"currentValue": "verbose",
+							"options": []map[string]any{
+								{"value": "default", "name": "Default"},
+								{"value": "verbose", "name": "Verbose"},
+							},
+						},
+						{
+							"id":           "style",
+							"type":         "select",
+							"name":         "Style",
+							"currentValue": "brief",
+							"options": []map[string]any{
+								{"value": "brief", "name": "Brief"},
+								{"value": "detailed", "name": "Detailed"},
+							},
+						},
+					},
+				})
+			case MethodSessionSetConfigOption:
+				var req SetSessionConfigOptionRequest
+				_ = json.Unmarshal(msg.Params, &req)
+				setCalls = append(setCalls, req)
+				a.sendResult(msg.ID, map[string]any{})
+			}
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := pa.client.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if _, err := pa.client.NewSession(ctx, t.TempDir(), nil); err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+
+	applied, err := pa.client.SetOption(ctx, "sess-opt", "verbosity", "default")
+	if err != nil || !applied {
+		t.Fatalf("expected switching offered default option to apply, applied=%v err=%v", applied, err)
+	}
+	applied, err = pa.client.SetOption(ctx, "sess-opt", "style", DefaultModelSentinel)
+	if err != nil || applied {
+		t.Fatalf("expected unoffered Default value to be ignored, applied=%v err=%v", applied, err)
+	}
+	if len(setCalls) != 1 || setCalls[0].ConfigID != "verbosity" || setCalls[0].Value != "default" {
+		t.Fatalf("unexpected set_config_option calls: %+v", setCalls)
+	}
+}
+
+func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
+	t.Parallel()
+
+	t.Run("switches via session/set_mode and restores previous mode", func(t *testing.T) {
+		t.Parallel()
+		var modeCalls []string
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				switch msg.Method {
+				case MethodInitialize:
+					a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
+				case MethodSessionNew:
+					a.sendResult(msg.ID, map[string]any{
+						"sessionId": "sess-plan-modes",
+						"modes": map[string]any{
+							"currentModeId": "code",
+							"availableModes": []map[string]any{
+								{"id": "code", "name": "Code"},
+								{"id": "plan", "name": "Plan"},
+							},
+						},
+					})
+				case MethodSessionSetMode:
+					var req SetSessionModeRequest
+					_ = json.Unmarshal(msg.Params, &req)
+					modeCalls = append(modeCalls, req.ModeID)
+					a.sendResult(msg.ID, map[string]any{})
+				case MethodSessionPrompt:
+					a.sendResult(msg.ID, PromptResponse{StopReason: StopReasonEndTurn})
+				}
+			}
+		})
+
+		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
+		sess := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       pa.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-modes", 32),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-plan-modes", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+		}
+		t.Cleanup(func() { sess.coalescer.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pa.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: "thr-plan"})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		runTurn := func(mode domain.InteractionMode) {
+			t.Helper()
+			if err := sess.StartTurn(ctx, provider.StartTurnInput{
+				ThreadID:       "thr-plan",
+				RunID:          domain.NewRunID(),
+				ProviderThread: pt,
+				Message:        provider.TurnMessage{Text: "hi"},
+				RuntimePolicy:  provider.RuntimePolicy{InteractionMode: mode},
+			}); err != nil {
+				t.Fatalf("StartTurn(%s): %v", mode, err)
+			}
+			for ev := range sess.Events() {
+				if ev.Type == provider.EventTurnTerminal {
+					return
+				}
+			}
+		}
+
+		runTurn(domain.InteractionModePlan)
+		runTurn(domain.InteractionModePlan)
+		runTurn(domain.InteractionModeDefault)
+		if !slices.Equal(modeCalls, []string{"plan", "code"}) {
+			t.Fatalf("session/set_mode calls = %v, want [plan code]", modeCalls)
+		}
+	})
+
+	t.Run("switches via mode config option and restores previous value", func(t *testing.T) {
+		t.Parallel()
+		var optCalls []any
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				switch msg.Method {
+				case MethodInitialize:
+					a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
+				case MethodSessionNew:
+					a.sendResult(msg.ID, map[string]any{
+						"sessionId": "sess-plan-opt",
+						"configOptions": []map[string]any{
+							{
+								"id":           "mode",
+								"category":     "mode",
+								"type":         "select",
+								"name":         "Mode",
+								"currentValue": "build",
+								"options": []map[string]any{
+									{"value": "build", "name": "Build"},
+									{"value": "plan", "name": "Plan"},
+								},
+							},
+						},
+					})
+				case MethodSessionSetConfigOption:
+					var req SetSessionConfigOptionRequest
+					_ = json.Unmarshal(msg.Params, &req)
+					optCalls = append(optCalls, req.Value)
+					a.sendResult(msg.ID, map[string]any{})
+				case MethodSessionPrompt:
+					a.sendResult(msg.ID, PromptResponse{StopReason: StopReasonEndTurn})
+				}
+			}
+		})
+
+		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
+		sess := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       pa.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-opt", 32),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-plan-opt", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+		}
+		t.Cleanup(func() { sess.coalescer.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pa.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: "thr-plan-opt"})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		runTurn := func(mode domain.InteractionMode) {
+			t.Helper()
+			if err := sess.StartTurn(ctx, provider.StartTurnInput{
+				ThreadID:       "thr-plan-opt",
+				RunID:          domain.NewRunID(),
+				ProviderThread: pt,
+				Message:        provider.TurnMessage{Text: "hi"},
+				RuntimePolicy:  provider.RuntimePolicy{InteractionMode: mode},
+			}); err != nil {
+				t.Fatalf("StartTurn(%s): %v", mode, err)
+			}
+			for ev := range sess.Events() {
+				if ev.Type == provider.EventTurnTerminal {
+					return
+				}
+			}
+		}
+
+		runTurn(domain.InteractionModePlan)
+		runTurn(domain.InteractionModeDefault)
+		if !slices.Equal(optCalls, []any{"plan", "build"}) {
+			t.Fatalf("session/set_config_option mode calls = %v, want [plan build]", optCalls)
+		}
+	})
+
+	t.Run("falls back to legacy set_mode when set_config_option returns method not found and fails if switch unsupported", func(t *testing.T) {
+		t.Parallel()
+		var legacyCalls []string
+		pa := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				switch msg.Method {
+				case MethodInitialize:
+					a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
+				case MethodSessionNew:
+					a.sendResult(msg.ID, map[string]any{
+						"sessionId": "sess-plan-fallback",
+						"modes": map[string]any{
+							"currentModeId": "code",
+							"availableModes": []map[string]any{
+								{"id": "code", "name": "Code"},
+								{"id": "plan", "name": "Plan"},
+							},
+						},
+						"configOptions": []map[string]any{
+							{
+								"id":           "mode",
+								"category":     "mode",
+								"type":         "select",
+								"name":         "Mode",
+								"currentValue": "code",
+								"options": []map[string]any{
+									{"value": "code", "name": "Code"},
+									{"value": "plan", "name": "Plan"},
+								},
+							},
+						},
+					})
+				case MethodSessionSetConfigOption:
+					a.sendError(msg.ID, ErrCodeMethodNotFound, "method not found")
+				case MethodSessionSetMode:
+					var req SetSessionModeRequest
+					_ = json.Unmarshal(msg.Params, &req)
+					legacyCalls = append(legacyCalls, req.ModeID)
+					a.sendResult(msg.ID, map[string]any{})
+				case MethodSessionPrompt:
+					a.sendResult(msg.ID, PromptResponse{StopReason: StopReasonEndTurn})
+				}
+			}
+		})
+
+		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
+		sess := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       pa.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-fallback", 32),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-plan-fallback", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+		}
+		t.Cleanup(func() { sess.coalescer.Close() })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pa.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		pt, err := sess.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: "thr-plan-fallback"})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		if err := sess.StartTurn(ctx, provider.StartTurnInput{
+			ThreadID:       "thr-plan-fallback",
+			RunID:          domain.NewRunID(),
+			ProviderThread: pt,
+			Message:        provider.TurnMessage{Text: "plan"},
+			RuntimePolicy:  provider.RuntimePolicy{InteractionMode: domain.InteractionModePlan},
+		}); err != nil {
+			t.Fatalf("StartTurn(plan): %v", err)
+		}
+		for ev := range sess.Events() {
+			if ev.Type == provider.EventTurnTerminal {
+				break
+			}
+		}
+		if err := sess.StartTurn(ctx, provider.StartTurnInput{
+			ThreadID:       "thr-plan-fallback",
+			RunID:          domain.NewRunID(),
+			ProviderThread: pt,
+			Message:        provider.TurnMessage{Text: "default"},
+			RuntimePolicy:  provider.RuntimePolicy{InteractionMode: domain.InteractionModeDefault},
+		}); err != nil {
+			t.Fatalf("StartTurn(default): %v", err)
+		}
+		for ev := range sess.Events() {
+			if ev.Type == provider.EventTurnTerminal {
+				break
+			}
+		}
+		if !slices.Equal(legacyCalls, []string{"plan", "code"}) {
+			t.Fatalf("legacy set_mode calls = %v, want [plan code]", legacyCalls)
+		}
+
+		paFail := newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+			for a.reader.Scan() {
+				var msg RPCMessage
+				if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+					continue
+				}
+				switch msg.Method {
+				case MethodInitialize:
+					a.sendResult(msg.ID, map[string]any{"protocolVersion": 2})
+				case MethodSessionNew:
+					a.sendResult(msg.ID, map[string]any{
+						"sessionId": "sess-plan-fail",
+						"configOptions": []map[string]any{
+							{
+								"id":           "mode",
+								"category":     "mode",
+								"type":         "select",
+								"name":         "Mode",
+								"currentValue": "code",
+								"options": []map[string]any{
+									{"value": "code", "name": "Code"},
+									{"value": "plan", "name": "Plan"},
+								},
+							},
+						},
+					})
+				case MethodSessionSetConfigOption:
+					a.sendError(msg.ID, ErrCodeMethodNotFound, "method not found")
+				}
+			}
+		})
+		sessFail := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       paFail.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-fail", 32),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-plan-fail", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+		}
+		t.Cleanup(func() { sessFail.coalescer.Close() })
+		if _, err := paFail.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize fail agent: %v", err)
+		}
+		ptFail, err := sessFail.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: "thr-plan-fail"})
+		if err != nil {
+			t.Fatalf("EnsureThread fail agent: %v", err)
+		}
+		if err := sessFail.StartTurn(ctx, provider.StartTurnInput{
+			ThreadID:       "thr-plan-fail",
+			RunID:          domain.NewRunID(),
+			ProviderThread: ptFail,
+			Message:        provider.TurnMessage{Text: "plan"},
+			RuntimePolicy:  provider.RuntimePolicy{InteractionMode: domain.InteractionModePlan},
+		}); err == nil {
+			t.Fatalf("expected StartTurn to fail when mode switch method is unsupported")
+		}
+	})
+
+	t.Run("restores previous non-plan mode across session replacement on same adapter", func(t *testing.T) {
+		t.Parallel()
+		var modeCalls []string
+		currentMode := "architect"
+		newAgent := func() *pipeAgent {
+			return newPipeAgent(t, ClientOptions{}, func(a *pipeAgent) {
+				for a.reader.Scan() {
+					var msg RPCMessage
+					if err := json.Unmarshal(a.reader.Bytes(), &msg); err != nil {
+						continue
+					}
+					switch msg.Method {
+					case MethodInitialize:
+						a.sendResult(msg.ID, map[string]any{
+							"protocolVersion": 2,
+							"capabilities": map[string]any{
+								"session": map[string]any{"resume": map[string]any{}},
+							},
+						})
+					case MethodSessionNew, MethodSessionResume:
+						a.sendResult(msg.ID, map[string]any{
+							"sessionId": "sess-reattach",
+							"modes": map[string]any{
+								"currentModeId": currentMode,
+								"availableModes": []map[string]any{
+									{"id": "code", "name": "Code"},
+									{"id": "architect", "name": "Architect"},
+									{"id": "plan", "name": "Plan"},
+								},
+							},
+						})
+					case MethodSessionSetMode:
+						var req SetSessionModeRequest
+						_ = json.Unmarshal(msg.Params, &req)
+						currentMode = req.ModeID
+						modeCalls = append(modeCalls, req.ModeID)
+						a.sendResult(msg.ID, map[string]any{})
+					case MethodSessionPrompt:
+						a.sendResult(msg.ID, PromptResponse{StopReason: StopReasonEndTurn})
+					}
+				}
+			})
+		}
+
+		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		pa1 := newAgent()
+		sess1 := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       pa1.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-1", 32),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-1", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+		}
+		t.Cleanup(func() { sess1.coalescer.Close() })
+		if _, err := pa1.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize 1: %v", err)
+		}
+		pt, err := sess1.EnsureThread(ctx, provider.EnsureThreadInput{ThreadID: "thr-reattach"})
+		if err != nil {
+			t.Fatalf("EnsureThread: %v", err)
+		}
+		if err := sess1.StartTurn(ctx, provider.StartTurnInput{
+			ThreadID:       "thr-reattach",
+			RunID:          domain.NewRunID(),
+			ProviderThread: pt,
+			Message:        provider.TurnMessage{Text: "enter plan"},
+			RuntimePolicy:  provider.RuntimePolicy{InteractionMode: domain.InteractionModePlan},
+		}); err != nil {
+			t.Fatalf("StartTurn(plan): %v", err)
+		}
+		for ev := range sess1.Events() {
+			if ev.Type == provider.EventTurnTerminal {
+				break
+			}
+		}
+
+		pa2 := newAgent()
+		sess2 := &Session{
+			adapter:      adapter,
+			driver:       domain.DriverOpenCode,
+			profile:      profiles[domain.DriverOpenCode],
+			client:       pa2.client,
+			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-2", 32),
+			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+			session:      provider.NewProviderSession("sess-2", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+		}
+		t.Cleanup(func() { sess2.coalescer.Close() })
+		if _, err := pa2.client.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize 2: %v", err)
+		}
+		resumed, err := sess2.ResumeThread(ctx, provider.ResumeThreadInput{
+			ThreadID:       "thr-reattach",
+			ProviderThread: pt,
+			RuntimePolicy:  &provider.RuntimePolicy{InteractionMode: domain.InteractionModeDefault},
+		})
+		if err != nil {
+			t.Fatalf("ResumeThread: %v", err)
+		}
+		if err := sess2.StartTurn(ctx, provider.StartTurnInput{
+			ThreadID:       "thr-reattach",
+			RunID:          domain.NewRunID(),
+			ProviderThread: resumed,
+			Message:        provider.TurnMessage{Text: "leave plan"},
+			RuntimePolicy:  provider.RuntimePolicy{InteractionMode: domain.InteractionModeDefault},
+		}); err != nil {
+			t.Fatalf("StartTurn(default): %v", err)
+		}
+		for ev := range sess2.Events() {
+			if ev.Type == provider.EventTurnTerminal {
+				break
+			}
+		}
+		if !slices.Equal(modeCalls, []string{"plan", "architect"}) {
+			t.Fatalf("modeCalls across reattach = %v, want [plan architect]", modeCalls)
+		}
+	})
+}
+
+func TestOpenSessionClientTerminalsReceiveSessionAndToolEnvAndStripAmbientGitHub(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell fake ACP agent requires unix sh")
+	}
+
+	t.Setenv("GH_TOKEN", "gho_ambient_gh")
+	t.Setenv("GITHUB_TOKEN", "gho_ambient_github")
+	t.Setenv("GH_HOST", "ghe.ambient.local")
+
+	workspace := t.TempDir()
+	outFile := filepath.Join(t.TempDir(), "term-env.txt")
+	agentScript := filepath.Join(t.TempDir(), "fake-term-env.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":2}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-env"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%s\n' '{"jsonrpc":"2.0","id":901,"method":"terminal/create","params":{"sessionId":"sess-env","command":"/bin/sh","args":["-c","printf '\''GH=%s|GITHUB=%s|HOST=%s|SESS=%s|BIN=%s|URL=%s|TOK=%s|EXP=%s'\'' \"$GH_TOKEN\" \"$GITHUB_TOKEN\" \"$GH_HOST\" \"$SESSION_ONLY_VAR\" \"$XOCODE_ACP_MCP_BIN\" \"$XOCODE_MCP_URL\" \"$XOCODE_MCP_TOKEN\" \"$XO_TOOL_EXPOSURE\""]}}'
+      IFS= read -r cresp
+      tid=$(printf '%s\n' "$cresp" | sed -n 's/.*"terminalId":"\([^"]*\)".*/\1/p')
+      printf '{"jsonrpc":"2.0","id":902,"method":"terminal/wait_for_exit","params":{"sessionId":"sess-env","terminalId":"%s"}}\n' "$tid"
+      IFS= read -r wresp
+      printf '{"jsonrpc":"2.0","id":903,"method":"terminal/output","params":{"sessionId":"sess-env","terminalId":"%s"}}\n' "$tid"
+      IFS= read -r oresp
+      printf '%s\n' "$oresp" > "` + outFile + `"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(agentScript, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	tools := &provider.ToolServer{
+		URL:          "http://127.0.0.1:45555/mcp",
+		Token:        "tok-term-mcp",
+		Bridge:       []string{"/opt/xocode/bin/xocode", "mcp-bridge"},
+		ExposureMode: "deferred-proxy",
+	}
+	policy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             workspace,
+	}
+	adapter := NewAdapter(Config{
+		InstanceID: "acp-term-env",
+		Driver:     domain.DriverACP,
+		Command:    agentScript,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	handle, err := adapter.OpenSession(ctx, provider.OpenSessionInput{
+		ThreadID:      "thr-term-env",
+		Tools:         tools,
+		Env:           map[string]string{"GH_TOKEN": "gho_session_tok", "SESSION_ONLY_VAR": "from-session"},
+		RuntimePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession: %v", err)
+	}
+	defer func() { _ = handle.Close(context.Background()) }()
+
+	pt, err := handle.EnsureThread(ctx, provider.EnsureThreadInput{
+		ThreadID:      "thr-term-env",
+		Tools:         tools,
+		RuntimePolicy: policy,
+	})
+	if err != nil {
+		t.Fatalf("EnsureThread: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ev := range handle.Events() {
+			if ev.Type == provider.EventTurnTerminal {
+				return
+			}
+		}
+	}()
+
+	if err := handle.StartTurn(ctx, provider.StartTurnInput{
+		ThreadID:       "thr-term-env",
+		RunID:          "run-term-env",
+		ProviderThread: pt,
+		Message:        provider.TurnMessage{Text: "check terminal env"},
+		RuntimePolicy:  policy,
+	}); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for turn terminal event")
+	}
+
+	raw, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("read terminal output file: %v", err)
+	}
+	var msg RPCMessage
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		t.Fatalf("unmarshal terminal/output response: %v (%s)", err, string(raw))
+	}
+	var outResp TerminalOutputResponse
+	if err := json.Unmarshal(msg.Result, &outResp); err != nil {
+		t.Fatalf("unmarshal TerminalOutputResponse: %v", err)
+	}
+	want := "GH=gho_session_tok|GITHUB=|HOST=|SESS=from-session|BIN=/opt/xocode/bin/xocode|URL=http://127.0.0.1:45555/mcp|TOK=tok-term-mcp|EXP=deferred-proxy"
+	if outResp.Output != want {
+		t.Fatalf("terminal env output = %q, want %q", outResp.Output, want)
 	}
 }
 

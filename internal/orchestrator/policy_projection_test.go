@@ -786,6 +786,55 @@ func TestCheckpointCaptureCompleteAppliesPendingSettle(t *testing.T) {
 	}
 }
 
+func TestPendingSettleDoesNotSettleWithPendingRuntimeRequest(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+	tid := domain.NewThreadID()
+	rid := domain.NewRunID()
+	nodeID := domain.NewNodeID()
+	reqID := domain.NewRuntimeRequestID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:            tid,
+			PendingSettle: true,
+		},
+		Runs: []domain.Run{
+			{ID: rid, ThreadID: tid, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: now, StartedAt: &now},
+		},
+		RuntimeRequests: []domain.RuntimeRequest{
+			{
+				ID:                 reqID,
+				ThreadID:           tid,
+				RunID:              &rid,
+				NodeID:             nodeID,
+				Kind:               domain.RequestKindUserInput,
+				Status:             domain.RuntimeRequestPending,
+				Prompt:             "Which option?",
+				ResponseCapability: domain.RuntimeRequestResponseCapability{Type: "message"},
+				CreatedAt:          now,
+			},
+		},
+	}
+
+	change := newThreadChange(proj, domain.NewCommandID(), now)
+	err := (CommandPolicy{}).concludeRun(change, rid, runOutcome{status: domain.RunStatusCompleted})
+	check.NoError(t, err, "concludeRun with answer-by-message request")
+	if change.proj.Thread.SettledAt != nil {
+		t.Fatal("PendingSettle must not settle a thread while a pending runtime request awaits a response")
+	}
+	if !change.proj.Thread.PendingSettle {
+		t.Fatal("PendingSettle should remain armed until the pending runtime request is resolved")
+	}
+
+	change.proj.RuntimeRequests[0].Status = domain.RuntimeRequestResolved
+	err = settleWhenIdle(change)
+	check.NoError(t, err, "settleWhenIdle after request resolved")
+	if change.proj.Thread.SettledAt == nil || change.proj.Thread.PendingSettle {
+		t.Fatalf("expected thread to settle once runtime request cleared, settled=%v pending=%v", change.proj.Thread.SettledAt, change.proj.Thread.PendingSettle)
+	}
+}
+
 func TestResolveMessageDispatchAutoDoesNotSteerDuringInterruptOrBehindSameSenderQueue(t *testing.T) {
 	t.Parallel()
 	now := time.Now().UTC()

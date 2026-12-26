@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -296,4 +297,90 @@ func TestWorkspaceLeaseBlocksConcurrentTurnStartDuringRollback(t *testing.T) {
 		t.Fatal("shared turn lease did not succeed after rollback lease release")
 	}
 	releaseShared()
+}
+
+func TestMoveMultiRepoWorktreeThreadClearsStaleRepoWorktrees(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	multiRoot := t.TempDir()
+	apiRepo := initOrchestratorRepo(t, filepath.Join(multiRoot, "api"), map[string]string{"server.go": "package api\n"})
+	webRepo := initOrchestratorRepo(t, filepath.Join(multiRoot, "web"), map[string]string{"index.ts": "export const v = 1;\n"})
+
+	multiProj, err := env.engine.Projects.AddProject(ctx, AddProjectInput{Title: "Multi", WorkspaceRoot: multiRoot})
+	check.NoError(t, err, "add multi project")
+	multiProj, err = env.engine.Projects.MutateProject(ctx, multiProj.ID, func(p *domain.Project) error {
+		p.Repositories = []domain.ProjectRepository{
+			{Name: "api", Path: apiRepo},
+			{Name: "web", Path: webRepo},
+		}
+		return nil
+	})
+	check.NoError(t, err, "configure multi project repos")
+
+	targetRoot := t.TempDir()
+	targetProj, err := env.engine.Projects.AddProject(ctx, AddProjectInput{Title: "Target", WorkspaceRoot: targetRoot})
+	check.NoError(t, err, "add target project")
+	explicitDest := t.TempDir()
+
+	assertNoRepoWorktrees := func(threadID domain.ThreadID) {
+		t.Helper()
+		proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, threadID)
+		if err != nil || !ok {
+			t.Fatalf("get projection %s: ok=%v err=%v", threadID, ok, err)
+		}
+		if len(proj.Thread.RepoWorktrees) != 0 {
+			t.Fatalf("expected stale RepoWorktrees cleared, got %+v", proj.Thread.RepoWorktrees)
+		}
+		rebuilt, ok, err := env.engine.Threads.RebuildThreadProjection(ctx, threadID)
+		if err != nil || !ok {
+			t.Fatalf("rebuild projection %s: ok=%v err=%v", threadID, ok, err)
+		}
+		if len(rebuilt.Thread.RepoWorktrees) != 0 {
+			t.Fatalf("rebuilt projection retained stale RepoWorktrees: %+v", rebuilt.Thread.RepoWorktrees)
+		}
+		var wtRows int
+		if err := env.engine.store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM thread_worktrees WHERE thread_id = ?", string(threadID)).Scan(&wtRows); err != nil {
+			t.Fatalf("count thread_worktrees: %v", err)
+		}
+		if wtRows != 0 {
+			t.Fatalf("thread_worktrees rows = %d, want 0", wtRows)
+		}
+	}
+
+	toRoot, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      multiProj.ID,
+		Title:          "Move to root",
+		ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-v1"},
+		CreateWorktree: true,
+	})
+	check.NoError(t, err, "create multi-repo thread for root move")
+	if len(toRoot.Thread.RepoWorktrees) != 2 {
+		t.Fatalf("expected 2 initial RepoWorktrees, got %+v", toRoot.Thread.RepoWorktrees)
+	}
+	env.dispatch(ctx, domain.ThreadWorkspaceMoveCommand{
+		BaseCommand:          domain.NewBaseCommand(toRoot.Thread.ID, domain.CmdThreadWorkspaceMove),
+		ProjectID:            targetProj.ID,
+		ExpectedProjectID:    toRoot.Thread.ProjectID,
+		ExpectedWorktreePath: toRoot.Thread.WorktreePath,
+	})
+	assertNoRepoWorktrees(toRoot.Thread.ID)
+
+	toExplicit, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      multiProj.ID,
+		Title:          "Move to explicit worktree",
+		ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID(), Model: "mock-v1"},
+		CreateWorktree: true,
+	})
+	check.NoError(t, err, "create multi-repo thread for explicit move")
+	env.dispatch(ctx, domain.ThreadWorkspaceMoveCommand{
+		BaseCommand:          domain.NewBaseCommand(toExplicit.Thread.ID, domain.CmdThreadWorkspaceMove),
+		ProjectID:            targetProj.ID,
+		WorktreePath:         explicitDest,
+		ExpectedProjectID:    toExplicit.Thread.ProjectID,
+		ExpectedWorktreePath: toExplicit.Thread.WorktreePath,
+	})
+	assertNoRepoWorktrees(toExplicit.Thread.ID)
 }

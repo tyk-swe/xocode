@@ -75,6 +75,7 @@ func (b *toolkitBuilder) handleEnvironmentPreferencesUpdate(ctx context.Context,
 		}
 		if input.NewWorktreesStartFromOrigin != nil {
 			cfg.NewWorktreesStartFromOrigin = *input.NewWorktreesStartFromOrigin
+			cfg.Explicit.StartFromOrigin = true
 		}
 		return nil
 	})

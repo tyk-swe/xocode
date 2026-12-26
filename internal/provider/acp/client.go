@@ -37,15 +37,16 @@ type Client struct {
 	transport *Transport
 	opts      ClientOptions
 
-	mu                  sync.RWMutex
-	initResp            *InitializeResponse
-	sessionID           string
-	modes               *SessionModeState
-	models              *SessionModelState
-	configOptions       []SessionConfigOption
-	customAgents        []customAgentDefinition
-	availableCommands   []AvailableCommand
-	modelSwitchRejected bool
+	mu                      sync.RWMutex
+	initResp                *InitializeResponse
+	sessionID               string
+	modes                   *SessionModeState
+	models                  *SessionModelState
+	configOptions           []SessionConfigOption
+	customAgents            []customAgentDefinition
+	availableCommands       []AvailableCommand
+	modelSwitchRejected     bool
+	configOptionUnsupported bool
 
 	steerMu           sync.Mutex
 	promptMu          sync.Mutex
@@ -388,6 +389,12 @@ func (c *Client) trySetCategoryConfigOption(ctx context.Context, sessionID strin
 	if opt == nil {
 		return false, false, nil
 	}
+	c.mu.RLock()
+	unsupported := c.configOptionUnsupported
+	c.mu.RUnlock()
+	if unsupported {
+		return false, false, nil
+	}
 	if opt.CurrentStringValue() == value {
 		return true, true, nil
 	}
@@ -410,12 +417,25 @@ func (c *Client) SetMode(ctx context.Context, sessionID, modeID string) (bool, e
 	}
 
 	c.mu.RLock()
-	configOpt, modes := c.findConfigOptionByCategoryLocked("mode"), c.modes
+	configOpt := c.findConfigOptionByCategoryLocked("mode")
 	c.mu.RUnlock()
 
-	if handled, applied, err := c.trySetCategoryConfigOption(ctx, sessionID, configOpt, modeID); handled {
+	if handled, applied, err := c.trySetCategoryConfigOption(ctx, sessionID, configOpt, modeID); handled && (applied || err != nil) {
 		return applied, err
 	}
+	return c.SetLegacyMode(ctx, sessionID, modeID)
+}
+
+func (c *Client) SetLegacyMode(ctx context.Context, sessionID, modeID string) (bool, error) {
+	modeID = strings.TrimSpace(modeID)
+	if modeID == "" {
+		return false, nil
+	}
+
+	c.mu.RLock()
+	modes := c.modes
+	c.mu.RUnlock()
+
 	if modes == nil || !slices.ContainsFunc(modes.AvailableModes, func(m SessionMode) bool { return m.ID == modeID }) {
 		return false, nil
 	}
@@ -492,11 +512,29 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID string
 	}
 	var resp SetSessionConfigOptionResponse
 	if err := c.transport.Call(ctx, MethodSessionSetConfigOption, req, &resp); err != nil {
+		if isMethodNotFound(err) {
+			c.mu.Lock()
+			c.configOptionUnsupported = true
+			c.mu.Unlock()
+		}
 		return fmt.Errorf("acp session/set_config_option(%s): %w", configID, err)
 	}
 	c.mu.Lock()
 	if len(resp.ConfigOptions) > 0 {
+		hasConfigInResp := slices.ContainsFunc(resp.ConfigOptions, func(o SessionConfigOption) bool {
+			return o.EffectiveID() == configID
+		})
 		c.configOptions = mergeCustomAgentConfigOption(resp.ConfigOptions, c.customAgents)
+		if !hasConfigInResp {
+			if rawVal, err := json.Marshal(value); err == nil {
+				for i := range c.configOptions {
+					if c.configOptions[i].EffectiveID() == configID {
+						c.configOptions[i].CurrentValue = rawVal
+						break
+					}
+				}
+			}
+		}
 	} else if rawVal, err := json.Marshal(value); err == nil {
 		for i := range c.configOptions {
 			if c.configOptions[i].EffectiveID() == configID {
@@ -511,7 +549,7 @@ func (c *Client) SetConfigOption(ctx context.Context, sessionID, configID string
 
 func (c *Client) SetThoughtLevel(ctx context.Context, sessionID, level string) (bool, error) {
 	trimmed := strings.TrimSpace(level)
-	if trimmed == "" || strings.EqualFold(trimmed, DefaultModelSentinel) {
+	if trimmed == "" {
 		return false, nil
 	}
 
@@ -569,7 +607,7 @@ func (c *Client) applyConfigOptionValue(ctx context.Context, sessionID string, o
 			return false, nil
 		}
 		trimmed := strings.TrimSpace(strVal)
-		if trimmed == "" || strings.EqualFold(trimmed, DefaultModelSentinel) || !optionOffersValue(opt, trimmed) {
+		if trimmed == "" || !optionOffersValue(opt, trimmed) {
 			return false, nil
 		}
 		if opt.CurrentStringValue() == trimmed {

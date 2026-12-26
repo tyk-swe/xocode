@@ -10,6 +10,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
 
 func syntheticPickerProviders() []provider.ProbeResult {
@@ -688,11 +689,22 @@ func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
 	}
 
 	m = typeText(t, m, "allow-go-test")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Permission rule: allow-go-test", "Tier: project", "Action: allow", "Command prefix: go test"}, nil)
+	m = sendKey(t, m, press(tea.KeyEsc))
+	assertScreen(t, m, []string{"Permissions", "allow-go-test"}, nil)
+
 	m = sendKey(t, m, press('d', tea.ModCtrl))
 	m = sendKey(t, m, press('d', tea.ModCtrl))
 	if slices.ContainsFunc(fb.permissionRules, func(r domain.ResolvedPermissionRule) bool { return r.Rule.Name == "allow-go-test" }) {
 		t.Fatalf("expected allow-go-test to be deleted, remaining: %+v", fb.permissionRules)
 	}
+
+	nilSelect, _ := dialog.NewSelect(m.palette, "Nil intent", dialog.Medium, []dialog.Item[intent]{
+		{Key: "noop", Title: "No-op item"},
+	})
+	m = m.pushDialog(nilSelect)
+	m = sendKey(t, m, press(tea.KeyEnter))
 
 	m = sendKey(t, m, press(tea.KeyEsc))
 	m = leader(t, m, 'p')

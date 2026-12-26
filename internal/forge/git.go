@@ -117,41 +117,56 @@ func isExecutableHookFile(path string) bool {
 	return info.Mode()&0o111 != 0
 }
 
+type gitConfigEntry struct {
+	key string
+	val string
+}
+
+func parseNullConfigEntries(raw string) []gitConfigEntry {
+	if raw == "" {
+		return nil
+	}
+	var out []gitConfigEntry
+	for entry := range strings.SplitSeq(raw, "\x00") {
+		if entry == "" {
+			continue
+		}
+		key, val, found := strings.Cut(entry, "\n")
+		if !found {
+			continue
+		}
+		out = append(out, gitConfigEntry{key: key, val: val})
+	}
+	return out
+}
+
 func inspectConfigCommandHooks(ctx context.Context, cwd string) ([]LocalGitHook, error) {
-	out, ok, err := gitConfigOptional(ctx, cwd, "--get-regexp", `^hook\..*\.command$`)
+	out, ok, err := gitConfigOptional(ctx, cwd, "--null", "--get-regexp", `^hook\..*\.command$`)
 	if err != nil || !ok || out == "" {
 		return nil, err
 	}
-	eventsOut, _, err := gitConfigOptional(ctx, cwd, "--get-regexp", `^hook\..*\.event$`)
+	eventsOut, _, err := gitConfigOptional(ctx, cwd, "--null", "--get-regexp", `^hook\..*\.event$`)
 	if err != nil {
 		return nil, err
 	}
 	eventsByHook := parseHookEvents(eventsOut)
 
 	var hooks []LocalGitHook
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		key, cmdVal, found := strings.Cut(line, " ")
-		if !found {
-			continue
-		}
-		cmdVal = strings.TrimSpace(cmdVal)
+	for _, entry := range parseNullConfigEntries(out) {
+		cmdVal := strings.TrimSpace(entry.val)
 		if cmdVal == "" {
 			continue
 		}
-		name := strings.TrimSuffix(strings.TrimPrefix(key, "hook."), ".command")
+		name := strings.TrimSuffix(strings.TrimPrefix(entry.key, "hook."), ".command")
 		if events, hasEvents := eventsByHook[name]; hasEvents && !hasPushHookEvent(events) {
 			continue
 		}
 		if name == "" {
-			name = key
+			name = entry.key
 		}
 		hooks = append(hooks, LocalGitHook{
 			Name:    name,
-			Source:  key,
+			Source:  entry.key,
 			Command: cmdVal,
 		})
 	}
@@ -159,24 +174,17 @@ func inspectConfigCommandHooks(ctx context.Context, cwd string) ([]LocalGitHook,
 }
 
 func parseHookEvents(raw string) map[string][]string {
-	if raw == "" {
+	entries := parseNullConfigEntries(raw)
+	if len(entries) == 0 {
 		return nil
 	}
 	out := make(map[string][]string)
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		key, eventVal, found := strings.Cut(line, " ")
-		if !found {
-			continue
-		}
-		eventVal = strings.ToLower(strings.TrimSpace(eventVal))
+	for _, entry := range entries {
+		eventVal := strings.ToLower(strings.TrimSpace(entry.val))
 		if eventVal == "" {
 			continue
 		}
-		name := strings.TrimSuffix(strings.TrimPrefix(key, "hook."), ".event")
+		name := strings.TrimSuffix(strings.TrimPrefix(entry.key, "hook."), ".event")
 		out[name] = append(out[name], eventVal)
 	}
 	return out
@@ -203,7 +211,7 @@ func gitConfigOptional(ctx context.Context, cwd string, args ...string) (string,
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	if err == nil {
-		return strings.TrimSpace(stdout.String()), true, nil
+		return stdout.String(), true, nil
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stderr.String()) == "" {

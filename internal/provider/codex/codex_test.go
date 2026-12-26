@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -3460,6 +3461,14 @@ func TestCodexRateLimitsUpdatedEmitsTelemetryAndPreservesHardLimitReset(t *testi
 		emitter:   provider.NewEventEmitter(domain.DriverCodex, sessID, 16),
 	}
 
+	// Non-codex limitId arriving before any codex limit must not panic or emit.
+	sess.onRateLimitsUpdated(json.RawMessage(`{"rateLimits":{"limitId":"other_service","primary":{"usedPercent":50}}}`))
+	select {
+	case ev := <-sess.Events():
+		t.Fatalf("unexpected event for non-codex limitId before any codex limit: %+v", ev)
+	default:
+	}
+
 	resetEpoch := time.Date(2026, 12, 24, 15, 0, 0, 0, time.UTC).Unix()
 	payload := fmt.Sprintf(`{"rateLimits":{"limitId":"codex","planType":"pro","primary":{"usedPercent":45.5,"resetsAt":%d,"windowDurationMins":300},"secondary":{"usedPercent":12,"resetsAt":%d,"windowDurationMins":10080}}}`, resetEpoch, resetEpoch+3600)
 	sess.onRateLimitsUpdated(json.RawMessage(payload))
@@ -3500,4 +3509,66 @@ func TestCodexRateLimitsUpdatedEmitsTelemetryAndPreservesHardLimitReset(t *testi
 	if fullReset == nil || fullReset.Unix() != resetEpoch {
 		t.Fatalf("expected UsageLimitResetAt %d at 100%%, got %v", resetEpoch, fullReset)
 	}
+}
+
+func TestCodexRequirementsCapPreventsTurnSandboxEscalation(t *testing.T) {
+	t.Parallel()
+
+	runInspect := func(t *testing.T, reqPath string) (threadSandbox, turnSandboxType string) {
+		t.Helper()
+		ctx := context.Background()
+		threadID := domain.NewThreadID()
+		policy := provider.RuntimePolicy{
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+			Cwd:             t.TempDir(),
+		}
+		adapter := newFakeCodexAdapter(t, "inspect_turn_params")
+		adapter.cfg.RequirementsPaths = []string{reqPath}
+		sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+		providertest.StartTurn(t, ctx, sess, makeCodexTurnInput(threadID, pt, "write it", policy, "synth-codex-1"))
+		echoed, _, _ := finishCodexTurn(t, sess, domain.ApprovalAccept)
+		var sent struct {
+			TurnStartParams
+			ThreadSandbox string `json:"threadSandbox"`
+		}
+		if err := json.Unmarshal([]byte(echoed), &sent); err != nil {
+			t.Fatalf("unmarshal turn params (%q): %v", echoed, err)
+		}
+		turnPolicy, _ := sent.SandboxPolicy.(map[string]any)
+		tp, _ := turnPolicy["type"].(string)
+		return sent.ThreadSandbox, tp
+	}
+
+	t.Run("read-only requirements cap keeps StartTurn sandbox at readOnly", func(t *testing.T) {
+		t.Parallel()
+		reqPath := filepath.Join(t.TempDir(), "requirements.toml")
+		if err := os.WriteFile(reqPath, []byte("allowed_sandbox_modes = [\"read-only\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		threadSB, turnSB := runInspect(t, reqPath)
+		if threadSB != "read-only" || turnSB != "readOnly" {
+			t.Fatalf("got threadSandbox=%q turnSandbox=%q, want read-only / readOnly", threadSB, turnSB)
+		}
+	})
+
+	t.Run("unreadable requirements file fails closed and keeps StartTurn sandbox at readOnly", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root Unix permissions")
+		}
+		t.Parallel()
+		reqPath := filepath.Join(t.TempDir(), "requirements.toml")
+		if err := os.WriteFile(reqPath, []byte("allowed_sandbox_modes = [\"danger-full-access\"]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(reqPath, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(reqPath, 0o600) })
+
+		threadSB, turnSB := runInspect(t, reqPath)
+		if threadSB != "read-only" || turnSB != "readOnly" {
+			t.Fatalf("got threadSandbox=%q turnSandbox=%q, want read-only / readOnly", threadSB, turnSB)
+		}
+	})
 }

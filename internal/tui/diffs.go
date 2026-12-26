@@ -14,6 +14,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
@@ -35,6 +36,7 @@ const (
 type diffSource struct {
 	pr, sha    string
 	public     bool
+	target     domain.WorkspaceTarget
 	kind       diffKind
 	checkpoint domain.CheckpointID
 	commit     string
@@ -117,19 +119,42 @@ func (m Model) closeDiff() Model {
 }
 
 func (m Model) loadDiffCmd(source diffSource, requestID uint64, ignoreWhitespace bool) tea.Cmd {
-	threadID, workdir, base, git := m.activeThreadID, m.activeWorkspaceDir(), m.baseBranch(), m.workspaceGit
+	threadID, target, workdir, base, git := m.activeThreadID, m.target(), m.activeWorkspaceDir(), m.baseBranch(), m.workspaceGit
+	if source.target != (domain.WorkspaceTarget{}) {
+		target = source.target
+	}
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		result, err := fetchDiff(ctx, b, git, threadID, source, workdir, base, ignoreWhitespace)
+		result, err := fetchDiff(ctx, b, git, threadID, target, source, workdir, base, ignoreWhitespace)
 		return diffLoadedMsg{threadID: threadID, source: source, requestID: requestID, diff: result, err: err}
 	})
 }
 
-func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID domain.ThreadID, source diffSource, workdir, base string, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
+func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID domain.ThreadID, target domain.WorkspaceTarget, source diffSource, workdir, base string, ignoreWhitespace bool) (*checkpoint.DiffResult, error) {
 	switch source.kind {
 	case diffTurn:
 		return backend.DiffCheckpoint(ctx, threadID, source.checkpoint, ignoreWhitespace)
 	case diffAllTurns:
 		return backend.DiffThread(ctx, threadID, ignoreWhitespace)
+	case diffPR:
+		if strings.TrimSpace(source.pr) == "" {
+			return nil, errors.New("pull request reference unavailable")
+		}
+		res, err := backend.PullRequest(ctx, forge.PRRequest{
+			Target:          target,
+			Action:          "diff",
+			PR:              source.pr,
+			ExpectedHeadSHA: source.sha,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if res.PR == nil {
+			return nil, errors.New("pull request diff unavailable")
+		}
+		if source.public && (res.PR.HeadSHA == "" || (source.sha != "" && res.PR.HeadSHA != source.sha)) {
+			return nil, errors.New("The reviewed head changed, reopen the PR")
+		}
+		return &checkpoint.DiffResult{Patch: res.PR.DiffPatch}, nil
 	}
 	if workdir == "" {
 		return nil, errors.New("this thread has no workspace directory")
@@ -212,7 +237,7 @@ func (m Model) withDiffView(view diffview.View) Model {
 }
 
 func (m Model) retryDiff() (Model, tea.Cmd) {
-	if m.diff == nil || m.activeThreadID == "" {
+	if m.diff == nil || (m.activeThreadID == "" && m.diff.source.kind != diffPR) {
 		return m, nil
 	}
 	next := *m.diff

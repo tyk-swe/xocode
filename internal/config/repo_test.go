@@ -974,3 +974,115 @@ command_prefix = "make lint"
 		}
 	}
 }
+
+func TestSaveLoadRoundTripPreservesImplicitAndExplicitWorktreeDefaults(t *testing.T) {
+	t.Parallel()
+
+	repoCfg := config.RepoConfig{
+		DefaultUseWorktree:     new(true),
+		DefaultStartFromOrigin: new(true),
+	}
+	proj := domain.Project{ID: "prj_rt", WorkspaceRoot: "/tmp/repo"}
+
+	t.Run("saving config without explicit worktree defaults preserves repo true", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		if _, err := config.Init(home, false); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		loaded, err := config.LoadFromDir(home)
+		if err != nil {
+			t.Fatalf("LoadFromDir after Init: %v", err)
+		}
+		if loaded.Explicit.UseWorktree || loaded.Explicit.StartFromOrigin {
+			t.Fatalf("expected implicit worktree flags after Init, got %+v", loaded.Explicit)
+		}
+		updated, err := config.Update(home, func(cfg *config.Config) error {
+			cfg.Defaults.Theme = config.ThemeDark
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Update unrelated field: %v", err)
+		}
+		raw, err := os.ReadFile(config.ConfigPath(home))
+		if err != nil {
+			t.Fatalf("read config.toml: %v", err)
+		}
+		if strings.Contains(string(raw), "use_worktree") {
+			t.Fatalf("config.toml unexpectedly encoded implicit use_worktree:\n%s", raw)
+		}
+		if strings.Contains(string(raw), "new_worktrees_start_from_origin") {
+			t.Fatalf("config.toml unexpectedly encoded implicit new_worktrees_start_from_origin:\n%s", raw)
+		}
+		resolved := config.ResolveProjectSettings(updated, proj, repoCfg, "", true)
+		if !resolved.DefaultUseWorktree.Value || resolved.DefaultUseWorktree.Source != config.TierRepo {
+			t.Fatalf("expected repo default_use_worktree=true after Save->Load, got %+v", resolved.DefaultUseWorktree)
+		}
+		if !resolved.DefaultStartFromOrigin.Value || resolved.DefaultStartFromOrigin.Source != config.TierRepo {
+			t.Fatalf("expected repo default_start_from_origin=true after Save->Load, got %+v", resolved.DefaultStartFromOrigin)
+		}
+	})
+
+	t.Run("saving config with explicit false preserves global override over repo true", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		initial := "new_worktrees_start_from_origin = false\n\n[defaults]\nuse_worktree = false\n"
+		if err := os.WriteFile(config.ConfigPath(home), []byte(initial), 0o600); err != nil {
+			t.Fatalf("write config.toml: %v", err)
+		}
+		loaded, err := config.LoadFromDir(home)
+		if err != nil {
+			t.Fatalf("LoadFromDir: %v", err)
+		}
+		if err := config.Save(loaded); err != nil {
+			t.Fatalf("Save: %v", err)
+		}
+		reloaded, err := config.LoadFromDir(home)
+		if err != nil {
+			t.Fatalf("LoadFromDir after Save: %v", err)
+		}
+		if !reloaded.Explicit.UseWorktree || reloaded.Defaults.UseWorktree {
+			t.Fatalf("expected explicit use_worktree=false after round-trip, got explicit=%+v val=%v", reloaded.Explicit, reloaded.Defaults.UseWorktree)
+		}
+		if !reloaded.Explicit.StartFromOrigin || reloaded.NewWorktreesStartFromOrigin {
+			t.Fatalf("expected explicit new_worktrees_start_from_origin=false after round-trip, got explicit=%+v val=%v", reloaded.Explicit, reloaded.NewWorktreesStartFromOrigin)
+		}
+		resolved := config.ResolveProjectSettings(reloaded, proj, repoCfg, "", true)
+		if resolved.DefaultUseWorktree.Value || resolved.DefaultUseWorktree.Source != config.TierGlobal {
+			t.Fatalf("expected global use_worktree=false overriding repo true, got %+v", resolved.DefaultUseWorktree)
+		}
+		if resolved.DefaultStartFromOrigin.Value || resolved.DefaultStartFromOrigin.Source != config.TierGlobal {
+			t.Fatalf("expected global new_worktrees_start_from_origin=false overriding repo true, got %+v", resolved.DefaultStartFromOrigin)
+		}
+	})
+
+	t.Run("Update toggling worktree booleans persists explicit values", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		if _, err := config.Init(home, false); err != nil {
+			t.Fatalf("Init: %v", err)
+		}
+		setTrue, err := config.Update(home, func(cfg *config.Config) error {
+			cfg.Defaults.UseWorktree = true
+			cfg.NewWorktreesStartFromOrigin = true
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Update true: %v", err)
+		}
+		if !setTrue.Defaults.UseWorktree || !setTrue.Explicit.UseWorktree || !setTrue.NewWorktreesStartFromOrigin || !setTrue.Explicit.StartFromOrigin {
+			t.Fatalf("expected explicit true values after Update, got %+v explicit=%+v", setTrue.Defaults, setTrue.Explicit)
+		}
+		setFalse, err := config.Update(home, func(cfg *config.Config) error {
+			cfg.Defaults.UseWorktree = false
+			cfg.NewWorktreesStartFromOrigin = false
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("Update false: %v", err)
+		}
+		if setFalse.Defaults.UseWorktree || !setFalse.Explicit.UseWorktree || setFalse.NewWorktreesStartFromOrigin || !setFalse.Explicit.StartFromOrigin {
+			t.Fatalf("expected explicit false values after toggling back, got %+v explicit=%+v", setFalse.Defaults, setFalse.Explicit)
+		}
+	})
+}

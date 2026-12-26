@@ -5,6 +5,8 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+
+	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 type InhibitorFactory func(ctx context.Context) (*exec.Cmd, bool)
@@ -64,13 +66,11 @@ func (k *KeepAwake) SetActive(want bool) {
 	cmd, ok := k.factory(ctx)
 	if !ok || cmd == nil {
 		cancel()
-		k.active = true
 		k.mu.Unlock()
 		return
 	}
 	if err := cmd.Start(); err != nil {
 		cancel()
-		k.active = true
 		k.mu.Unlock()
 		return
 	}
@@ -83,6 +83,14 @@ func (k *KeepAwake) SetActive(want bool) {
 	go func() {
 		defer close(done)
 		_ = cmd.Wait()
+		k.mu.Lock()
+		if k.done == done {
+			k.active = false
+			k.cancel = nil
+			k.done = nil
+		}
+		k.mu.Unlock()
+		cancel()
 	}()
 }
 
@@ -97,13 +105,17 @@ func defaultInhibitorFactory(ctx context.Context) (*exec.Cmd, bool) {
 		if err != nil {
 			return nil, false
 		}
-		return exec.CommandContext(ctx, path, "-i"), true
+		cmd := exec.CommandContext(ctx, path, "-i")
+		proc.KillGroupOnCancel(cmd)
+		return cmd, true
 	case "linux":
 		path, err := exec.LookPath("systemd-inhibit")
 		if err != nil {
 			return nil, false
 		}
-		return exec.CommandContext(ctx, path, "--what=idle:sleep", "--who=xocode", "--why=active coding agent run or PR watch", "sleep", "infinity"), true
+		cmd := exec.CommandContext(ctx, path, "--what=idle:sleep", "--who=xocode", "--why=active coding agent run or PR watch", "sleep", "infinity")
+		proc.KillGroupOnCancel(cmd)
+		return cmd, true
 	default:
 		return nil, false
 	}

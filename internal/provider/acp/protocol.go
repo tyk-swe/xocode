@@ -212,6 +212,7 @@ type InitializeResponse struct {
 type v2InitializeResponse struct {
 	ProtocolVersion int             `json:"protocolVersion"`
 	Info            *Implementation `json:"info,omitempty"`
+	AgentInfo       *Implementation `json:"agentInfo,omitempty"`
 	Capabilities    *struct {
 		Session *struct {
 			Prompt *struct {
@@ -236,7 +237,8 @@ type v2InitializeResponse struct {
 }
 
 func jsonPresent(raw json.RawMessage) bool {
-	return len(raw) > 0 && string(raw) != "null" && string(raw) != "false"
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) && !bytes.Equal(trimmed, []byte("false"))
 }
 
 func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
@@ -244,14 +246,16 @@ func ParseInitializeResponse(raw json.RawMessage) (*InitializeResponse, error) {
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return nil, fmt.Errorf("decode initialize response: %w", err)
 	}
-	if _, hasInfo := probe["info"]; hasInfo {
+	_, hasInfo := probe["info"]
+	_, hasCapabilities := probe["capabilities"]
+	if hasInfo || hasCapabilities {
 		var v2 v2InitializeResponse
 		if err := json.Unmarshal(raw, &v2); err != nil {
 			return nil, fmt.Errorf("decode v2 initialize response: %w", err)
 		}
 		resp := &InitializeResponse{
 			ProtocolVersion:    cmp.Or(v2.ProtocolVersion, ProtocolVersionV2),
-			AgentInfo:          v2.Info,
+			AgentInfo:          cmp.Or(v2.Info, v2.AgentInfo),
 			AuthMethods:        v2.AuthMethods,
 			Meta:               v2.Meta,
 			ProtocolGeneration: 2,

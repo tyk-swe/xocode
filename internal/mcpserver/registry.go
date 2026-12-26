@@ -286,7 +286,7 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache, contracts map[string]toolContract, request rpcTarget) *mcp.Server {
+func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache, contracts map[string]toolContract) *mcp.Server {
 	serverOpts := &mcp.ServerOptions{
 		Instructions: instructions,
 	}
@@ -361,36 +361,50 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		})
 	}
 
+	var deniedExternal map[string]error
+	if scope.isExternal() {
+		deniedExternal = make(map[string]error)
+	}
 	for _, t := range b.tools {
 		if scope.isExternal() {
-			denyErr := scope.allowsTool(t)
-			if request.listing() {
-				if !t.enabled || denyErr != nil {
-					continue
-				}
-			} else if called := request.calledTool(); called != "" {
-				if called != t.Name {
-					continue
-				}
-				if denyErr != nil {
-					errToReturn := denyErr
-					server.AddTool(t.Tool, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-						return errorToolResult(errToReturn), nil
-					})
-					continue
-				}
+			if denyErr := scope.allowsTool(t); denyErr != nil {
+				deniedExternal[t.Name] = denyErr
+				continue
 			}
 		}
 		if !t.enabled {
 			continue
 		}
-		if request.listing() && !exposure.isListed(sessionKey, t.Name, mode) {
-			continue
-		}
-		if called := request.calledTool(); called != "" && called != t.Name {
-			continue
-		}
 		server.AddTool(t.Tool, t.call)
+	}
+	if len(deniedExternal) > 0 || mode == "deferred" || mode == "deferred-proxy" {
+		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "tools/call" && len(deniedExternal) > 0 {
+					if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
+						if denyErr, denied := deniedExternal[callReq.Params.Name]; denied {
+							return errorToolResult(denyErr), nil
+						}
+					}
+				}
+				res, err := next(ctx, method, req)
+				if err != nil || method != "tools/list" {
+					return res, err
+				}
+				if mode == "deferred" || mode == "deferred-proxy" {
+					if listRes, ok := res.(*mcp.ListToolsResult); ok {
+						filtered := make([]*mcp.Tool, 0, len(listRes.Tools))
+						for _, tool := range listRes.Tools {
+							if exposure.isListed(sessionKey, tool.Name, mode) {
+								filtered = append(filtered, tool)
+							}
+						}
+						listRes.Tools = filtered
+					}
+				}
+				return res, nil
+			}
+		})
 	}
 	return server
 }

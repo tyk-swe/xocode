@@ -141,6 +141,8 @@ func TestCLIProviderUpdatesAndUpgradePreservesUserConfig(t *testing.T) {
 	binCfg.Workdir = "/tmp/custom-work"
 	binCfg.AuthMethod = "api-key"
 	binCfg.Env = map[string]string{"USER_TOKEN": "keep-me"}
+	binCfg.SecretEnv = map[string]domain.SecretRef{"API_KEY": "sec_keep_123"}
+	binCfg.ConfigDir = "/tmp/custom-config"
 	cfg.Providers["demo-bin"] = binCfg
 	if err := config.Save(cfg); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -197,7 +199,8 @@ func TestCLIProviderUpdatesAndUpgradePreservesUserConfig(t *testing.T) {
 		t.Fatalf("binary provider not upgraded: %+v", gotBin)
 	}
 	if gotBin.DisplayName != "My Custom Bin" || gotBin.DefaultModel != "custom-model" || len(gotBin.Models) != 2 ||
-		gotBin.Workdir != "/tmp/custom-work" || gotBin.AuthMethod != "api-key" || gotBin.Env["USER_TOKEN"] != "keep-me" {
+		gotBin.Workdir != "/tmp/custom-work" || gotBin.AuthMethod != "api-key" || gotBin.Env["USER_TOKEN"] != "keep-me" ||
+		gotBin.SecretEnv["API_KEY"] != "sec_keep_123" || gotBin.ConfigDir != "/tmp/custom-config" {
 		t.Fatalf("user overrides were not preserved on upgrade: %+v", gotBin)
 	}
 	gotNpx := updatedCfg.Providers["demo-npx"]
@@ -402,5 +405,53 @@ done
 	}
 	if !found {
 		t.Fatalf("imported thread missing linked NativeThreadRef=native-sess-1: %+v", proj.ProviderThreads)
+	}
+
+	subDir := filepath.Join(repoDir, "nested")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	t.Chdir(repoDir)
+
+	defaultImportOut := mustRunCLI(t, home, nil, "thread", "import",
+		"native-sess-default-proj",
+		"--provider", "fake-acp",
+		"--json",
+	)
+	var defaultImported struct {
+		ThreadID  domain.ThreadID  `json:"threadId"`
+		ProjectID domain.ProjectID `json:"projectId"`
+	}
+	if err := json.Unmarshal([]byte(defaultImportOut), &defaultImported); err != nil {
+		t.Fatalf("unmarshal default-project import: %v\n%s", err, defaultImportOut)
+	}
+	if defaultImported.ThreadID == "" || defaultImported.ProjectID != proj.Thread.ProjectID {
+		t.Fatalf("expected default-project import to resolve project %s, got %+v", proj.Thread.ProjectID, defaultImported)
+	}
+
+	relCwdOut := mustRunCLI(t, home, nil, "thread", "import",
+		"native-sess-rel-cwd",
+		"--provider", "fake-acp",
+		"--project", "Demo",
+		"--cwd", "./nested",
+		"--json",
+	)
+	var relImported struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+	}
+	if err := json.Unmarshal([]byte(relCwdOut), &relImported); err != nil {
+		t.Fatalf("unmarshal relative-cwd import: %v\n%s", err, relCwdOut)
+	}
+	relShowOut := mustRunCLI(t, home, nil, "thread", "show", string(relImported.ThreadID), "--json")
+	var relProj domain.ThreadProjection
+	if err := json.Unmarshal([]byte(relShowOut), &relProj); err != nil {
+		t.Fatalf("unmarshal relative-cwd thread show: %v\n%s", err, relShowOut)
+	}
+	wantSubDir, err := filepath.EvalSymlinks(subDir)
+	if err != nil {
+		wantSubDir = subDir
+	}
+	if relProj.Thread.WorktreePath != wantSubDir {
+		t.Fatalf("relative --cwd WorktreePath = %q, want %q", relProj.Thread.WorktreePath, wantSubDir)
 	}
 }

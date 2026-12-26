@@ -164,14 +164,14 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			if len(origins) == 0 {
 				origins = cfg.Server.AllowedOrigins
 			}
-			status, msg := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, versionPrefix)
+			status, msg, scope := authorizeRequest(r, endpoint.Token, cfg.PairingTokens, origins, remoteMode, versionPrefix)
 			if status != http.StatusOK {
 				http.Error(w, msg, status)
 				return
 			}
 			active.Add(1)
 			defer active.Done()
-			handler.ServeHTTP(w, r)
+			handler.ServeHTTP(w, r.WithContext(withAuthScope(r.Context(), scope)))
 		}),
 	}
 	if err := publish(path, endpoint); err != nil {

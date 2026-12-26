@@ -1169,3 +1169,67 @@ func (c *countingGitHub) ReadIssue(context.Context, string, string) (IssueItem, 
 	c.calls.Add(1)
 	return IssueItem{}, nil
 }
+
+func TestGitHubClientUpdatePRStateOmitsEmptyRef(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "gh.log")
+	bin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo '{"number":77}'
+  exit 0
+fi
+if [ "$1" = "pr" ] && { [ "$2" = "close" ] || [ "$2" = "reopen" ]; }; then
+  if [ "$#" -lt 3 ] || [ -z "$3" ]; then
+    echo "accepts 1 arg(s), received 0" >&2
+    exit 1
+  fi
+fi
+line=""
+for arg in "$@"; do
+  if [ -z "$arg" ]; then
+    echo "empty arg passed to gh" >&2
+    exit 1
+  fi
+  line="${line}[${arg}] "
+done
+echo "${line% }" >> "` + logFile + `"
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+
+	if _, err := client.UpdatePR(t.Context(), UpdatePRInput{Cwd: dir, State: "closed"}); err != nil {
+		t.Fatalf("UpdatePR close without ref: %v", err)
+	}
+	if _, err := client.UpdatePR(t.Context(), UpdatePRInput{Cwd: dir, State: "open"}); err != nil {
+		t.Fatalf("UpdatePR reopen without ref: %v", err)
+	}
+	if _, err := client.UpdatePR(t.Context(), UpdatePRInput{Cwd: dir, Target: PullRequestIdentity{Number: 12}, State: "closed"}); err != nil {
+		t.Fatalf("UpdatePR close with ref: %v", err)
+	}
+
+	raw, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	want := []string{
+		"[pr] [close] [77]",
+		"[pr] [reopen] [77]",
+		"[pr] [close] [12]",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("gh invocations = %q, want %q", lines, want)
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			t.Fatalf("invocation %d = %q, want %q", i, lines[i], want[i])
+		}
+	}
+}

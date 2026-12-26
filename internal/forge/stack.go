@@ -541,14 +541,14 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 			tmpRefs = append(tmpRefs, mergedRef)
 			if err := runGit(ctx, in.Cwd, "fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", fmt.Sprintf("+refs/heads/%s:%s", lastMerged.HeadBranch, mergedRef)); err == nil {
 				if sha, err := gitOutput(ctx, in.Cwd, "rev-parse", "--verify", mergedRef+"^{commit}"); err == nil {
-					if verified, ok := verifiedAncestorCommit(ctx, in.Cwd, sha, oldSHAs[0]); ok {
+					if verified, ok := resolveMergedParentBase(ctx, in.Cwd, sha, oldSHAs[0], stackBaseSHA); ok {
 						mergedParentOldSHA = verified
 					}
 				}
 			}
 		}
 		if mergedParentOldSHA == "" && lastMerged.HeadSHA != "" {
-			if verified, ok := verifiedAncestorCommit(ctx, in.Cwd, lastMerged.HeadSHA, oldSHAs[0]); ok {
+			if verified, ok := resolveMergedParentBase(ctx, in.Cwd, lastMerged.HeadSHA, oldSHAs[0], stackBaseSHA); ok {
 				mergedParentOldSHA = verified
 			}
 		}
@@ -751,7 +751,7 @@ func remoteDefaultBranch(ctx context.Context, cwd string) string {
 	return strings.TrimPrefix(ref, "refs/remotes/origin/")
 }
 
-func verifiedAncestorCommit(ctx context.Context, cwd, candidate, descendant string) (string, bool) {
+func resolveMergedParentBase(ctx context.Context, cwd, candidate, descendant, targetBase string) (string, bool) {
 	c := strings.TrimSpace(candidate)
 	if c == "" || strings.HasPrefix(c, "-") {
 		return "", false
@@ -760,10 +760,18 @@ func verifiedAncestorCommit(ctx context.Context, cwd, candidate, descendant stri
 	if err != nil {
 		return "", false
 	}
+	base := sha
 	if err := runGit(ctx, cwd, "merge-base", "--is-ancestor", sha, descendant); err != nil {
+		mb, err := gitOutput(ctx, cwd, "merge-base", sha, descendant)
+		if err != nil || mb == "" {
+			return "", false
+		}
+		base = mb
+	}
+	if err := runGit(ctx, cwd, "merge-base", "--is-ancestor", base, targetBase); err == nil {
 		return "", false
 	}
-	return sha, true
+	return base, true
 }
 
 func rebaseGitConfigArgs(ctx context.Context, wtPath string) []string {

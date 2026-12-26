@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1435,12 +1436,17 @@ func TestShareSessionClosesZeroRefReplacedSession(t *testing.T) {
 }
 
 type stubToolGateway struct {
+	mu      sync.Mutex
 	grants  int
+	lastReq ToolGrantRequest
 	revoked []domain.ProviderSessionID
 }
 
 func (g *stubToolGateway) Grant(req ToolGrantRequest) (provider.ToolServer, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.grants++
+	g.lastReq = req
 	return provider.ToolServer{
 		URL:    "http://127.0.0.1:41234/mcp",
 		Token:  fmt.Sprintf("tok-%d", g.grants),
@@ -1449,7 +1455,15 @@ func (g *stubToolGateway) Grant(req ToolGrantRequest) (provider.ToolServer, bool
 }
 
 func (g *stubToolGateway) Revoke(id domain.ProviderSessionID) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
 	g.revoked = append(g.revoked, id)
+}
+
+func (g *stubToolGateway) snapshot() (int, ToolGrantRequest, []domain.ProviderSessionID) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.grants, g.lastReq, slices.Clone(g.revoked)
 }
 
 type acpOpenCaptureAdapter struct {
@@ -1499,8 +1513,9 @@ func TestEnsureSessionPreGrantsACPToolsAndRevokesOnOpenError(t *testing.T) {
 		t.Fatalf("expected pre-granted ACP tools on OpenSession, got %+v", acpAdapter.gotTools)
 	}
 	reused := env.engine.sessions.ToolsFor(handle, thread)
-	if reused == nil || reused.Token != "tok-1" || gateway.grants != 1 {
-		t.Fatalf("ToolsFor should reuse pre-granted token without extra grant, got reused=%+v grants=%d", reused, gateway.grants)
+	grants, _, _ := gateway.snapshot()
+	if reused == nil || reused.Token != "tok-1" || grants != 1 {
+		t.Fatalf("ToolsFor should reuse pre-granted token without extra grant, got reused=%+v grants=%d", reused, grants)
 	}
 
 	failing := &acpOpenCaptureAdapter{
@@ -1517,8 +1532,176 @@ func TestEnsureSessionPreGrantsACPToolsAndRevokesOnOpenError(t *testing.T) {
 	}); err == nil {
 		t.Fatal("expected OpenSession failure")
 	}
-	if len(gateway.revoked) != 1 {
-		t.Fatalf("expected pre-granted session token revoked on OpenSession error, revoked=%v", gateway.revoked)
+	_, _, revoked := gateway.snapshot()
+	if len(revoked) != 1 {
+		t.Fatalf("expected pre-granted session token revoked on OpenSession error, revoked=%v", revoked)
+	}
+}
+
+func TestSetThreadToolOverridesInvalidatesCachedToolsAndACPSession(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	gateway := &stubToolGateway{}
+	env.engine.sessions.tools = gateway
+
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, InteractionMode: domain.InteractionModeDefault, Cwd: env.repoDir}
+
+	regular := env.createThread("Regular Tools", false).Thread
+	h1, _, err := env.engine.sessions.EnsureSession(ctx, regular.ID, env.mockAdapter, provider.OpenSessionInput{
+		AppThread:      &regular,
+		ThreadID:       regular.ID,
+		ModelSelection: regular.ModelSelection,
+		RuntimePolicy:  policy,
+	})
+	check.NoError(t, err, "EnsureSession regular")
+	first := env.engine.sessions.ToolsFor(h1, regular)
+	grants, _, _ := gateway.snapshot()
+	if first == nil || first.Token != "tok-1" || grants != 1 {
+		t.Fatalf("initial ToolsFor = %+v grants=%d, want tok-1 / 1", first, grants)
+	}
+
+	nextOverrides := &domain.ThreadToolOverrides{
+		MCPServers: map[string]bool{"docs": false},
+		Skills:     map[string]bool{"review": false},
+	}
+	_, err = env.engine.Threads.SetThreadToolOverrides(ctx, regular.ID, nextOverrides)
+	check.NoError(t, err, "SetThreadToolOverrides regular")
+	updatedProj, ok, err := env.engine.Threads.GetThreadProjection(ctx, regular.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection regular: ok=%v err=%v", ok, err)
+	}
+	refreshed := env.engine.sessions.ToolsFor(h1, updatedProj.Thread)
+	grants, lastReq, _ := gateway.snapshot()
+	if refreshed == nil || refreshed.Token != "tok-2" || grants != 2 {
+		t.Fatalf("refreshed ToolsFor = %+v grants=%d, want tok-2 / 2", refreshed, grants)
+	}
+	if lastReq.ToolOverrides == nil || lastReq.ToolOverrides.MCPServers["docs"] || lastReq.ToolOverrides.Skills["review"] {
+		t.Fatalf("Grant did not receive updated overrides: %+v", lastReq.ToolOverrides)
+	}
+
+	acpAdapter := &acpOpenCaptureAdapter{
+		Adapter: mock.New(mock.WithInstanceID("acp-tools-inv"), mock.WithDriver(domain.DriverACP)),
+	}
+	check.NoError(t, env.engine.Runtime.registry.Register(acpAdapter), "Register acp-tools-inv")
+	acpCreated, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      env.project.ID,
+		Title:          "ACP Tool Invalidation",
+		ModelSelection: domain.ModelSelection{InstanceID: acpAdapter.InstanceID(), Model: "mock-v1"},
+	})
+	check.NoError(t, err, "CreateThread acp")
+	acpThread := acpCreated.Thread
+	acpH1, _, err := env.engine.sessions.EnsureSession(ctx, acpThread.ID, acpAdapter, provider.OpenSessionInput{
+		AppThread:      &acpThread,
+		ThreadID:       acpThread.ID,
+		ModelSelection: acpThread.ModelSelection,
+		RuntimePolicy:  policy,
+	})
+	check.NoError(t, err, "EnsureSession acp 1")
+
+	_, err = env.engine.Threads.SetThreadToolOverrides(ctx, acpThread.ID, nextOverrides)
+	check.NoError(t, err, "SetThreadToolOverrides acp")
+	acpUpdated, ok, err := env.engine.Threads.GetThreadProjection(ctx, acpThread.ID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection acp: ok=%v err=%v", ok, err)
+	}
+	acpH2, isNew, err := env.engine.sessions.EnsureSession(ctx, acpThread.ID, acpAdapter, provider.OpenSessionInput{
+		AppThread:      &acpUpdated.Thread,
+		ThreadID:       acpThread.ID,
+		ModelSelection: acpUpdated.Thread.ModelSelection,
+		RuntimePolicy:  policy,
+	})
+	check.NoError(t, err, "EnsureSession acp 2")
+	if !isNew || acpH2.SessionID() == acpH1.SessionID() {
+		t.Fatalf("expected ACP session reopen after tool override change, isNew=%v s1=%s s2=%s", isNew, acpH1.SessionID(), acpH2.SessionID())
+	}
+	_, lastReq, _ = gateway.snapshot()
+	if lastReq.ToolOverrides == nil || lastReq.ToolOverrides.MCPServers["docs"] {
+		t.Fatalf("reopened ACP session did not receive updated overrides: %+v", lastReq.ToolOverrides)
+	}
+}
+
+func TestWaitForDelegatedTaskReturnsWhenEventSinkCloses(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	parent := env.createThread("Wait Sink Close", false).Thread.ID
+	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	sent, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(parent, domain.CmdMessageDispatch),
+		Text:        "parent run",
+	})
+	check.NoError(t, err, "SendMessage parent")
+	_, err = env.engine.Threads.WaitForCondition(ctx, parent, func(p domain.ThreadProjection) bool {
+		active := CommandPolicy{}.ActiveRun(&p)
+		return active != nil && active.ID == *sent.RunID && active.Status == domain.RunStatusRunning
+	})
+	check.NoError(t, err, "wait parent running")
+
+	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	task, err := env.engine.Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+		BaseCommand: domain.NewBaseCommand(parent, domain.CmdDelegatedTaskRequest),
+		Task:        "long child task",
+	})
+	check.NoError(t, err, "SpawnSubagent")
+
+	type waitOutcome struct {
+		timedOut bool
+		err      error
+	}
+	done := make(chan waitOutcome, 1)
+	go func() {
+		timedOut, err := env.engine.Delegation.WaitForDelegatedTask(ctx, parent, task.SubagentID, 30*time.Second)
+		done <- waitOutcome{timedOut: timedOut, err: err}
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	env.engine.sink.Close()
+
+	select {
+	case out := <-done:
+		if !errors.Is(out.err, ErrEngineClosed) || out.timedOut {
+			t.Fatalf("WaitForDelegatedTask after sink close = (timedOut=%v, err=%v), want (false, ErrEngineClosed)", out.timedOut, out.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForDelegatedTask spun or hung after EventSink closed")
+	}
+}
+
+func TestCrashRecoveryClearsPendingSettleOnInterruptedRun(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	env.engine.worker.Stop()
+	tid := env.createThread("Pending Settle Recovery", false).Thread.ID
+	_, err := env.engine.Threads.SetThreadPendingSettle(ctx, tid, true)
+	check.NoError(t, err, "SetThreadPendingSettle")
+	_, err = env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(tid, domain.CmdMessageDispatch),
+		Text:        "interrupted by crash",
+	})
+	check.NoError(t, err, "SendMessage")
+
+	summary, err := env.engine.recoverThreadLocked(ctx, tid, nil)
+	check.NoError(t, err, "recoverThreadLocked")
+	if summary.InterruptedRuns != 1 {
+		t.Fatalf("InterruptedRuns = %d, want 1", summary.InterruptedRuns)
+	}
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+	}
+	if proj.Thread.PendingSettle {
+		t.Fatal("expected crash recovery to clear PendingSettle when interrupting an active run")
+	}
+	if proj.Thread.SettledAt != nil {
+		t.Fatal("interrupted run must not settle thread")
 	}
 }
 

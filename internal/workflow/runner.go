@@ -471,6 +471,7 @@ func (r *Runner) Resume(ctx context.Context, runID domain.WorkflowRunID) (domain
 type ResumeOptions struct {
 	AgentDefaults domain.StartedModes
 	SignalID      string
+	Authorize     func(domain.WorkflowRun) error `json:"-"`
 }
 
 func (r *Runner) ResumeWith(ctx context.Context, runID domain.WorkflowRunID, opts ResumeOptions) (domain.WorkflowRun, error) {

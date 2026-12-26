@@ -117,9 +117,13 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	defaults := b.workflowDefaults()
 	switch input.Action {
 	case "signal":
+		projectID, err := b.workflowProjectID(ctx)
+		if err != nil {
+			return nil, err
+		}
 		signalID := strings.TrimSpace(input.SignalID)
 		if signalID != "" {
-			if run, found, err := wfStore.SignaledRun(ctx, b.scope.ProjectID, signalID); err != nil {
+			if run, found, err := wfStore.SignaledRun(ctx, projectID, signalID); err != nil {
 				return nil, err
 			} else if found {
 				if err := b.assertCallerMayResume(ctx, run, defaults); err != nil {
@@ -130,10 +134,23 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			}
 		}
 		address := workflow.SignalAddress{RunID: domain.WorkflowRunID(input.RunID), Wait: input.Wait, Workflow: input.Workflow, Channel: input.Channel}
-		wait, err := runner.FindOpenWait(ctx, b.scope.ProjectID, address)
+		wait, err := runner.FindOpenWait(ctx, projectID, address)
 		if err != nil {
 			if errors.Is(err, workflow.ErrNothingWaiting) && address.Workflow != "" && address.Channel != "" {
-				res, sendErr := runner.SendSignal(ctx, b.scope.ProjectID, address, input.Value, workflow.ResumeOptions{AgentDefaults: defaults, SignalID: signalID})
+				caller, callerErr := b.resolveCallerThread(ctx)
+				if callerErr != nil {
+					return nil, callerErr
+				}
+				if permErr := b.assertCallerMaySignalChannel(ctx, caller, projectID, address.Workflow, defaults); permErr != nil {
+					return nil, permErr
+				}
+				res, sendErr := runner.SendSignal(ctx, projectID, address, input.Value, workflow.ResumeOptions{
+					AgentDefaults: defaults,
+					SignalID:      signalID,
+					Authorize: func(run domain.WorkflowRun) error {
+						return assertMayResumeForCaller(caller, run, defaults)
+					},
+				})
 				if sendErr != nil {
 					return nil, sendErr
 				}
@@ -291,40 +308,93 @@ func (b *toolkitBuilder) workflowDefaults() domain.StartedModes {
 	return domain.StartedModes{RuntimeMode: cmp.Or(defaults.RuntimeMode, domain.DefaultRuntimeMode), InteractionMode: cmp.Or(defaults.InteractionMode, domain.DefaultInteractionMode)}
 }
 
+func (b *toolkitBuilder) workflowProjectID(ctx context.Context) (domain.ProjectID, error) {
+	if b.scope.ProjectID != "" {
+		return b.scope.ProjectID, nil
+	}
+	if b.scope.ThreadID != "" {
+		proj, err := b.projection(ctx, b.scope.ThreadID)
+		if err != nil {
+			return "", err
+		}
+		return proj.Thread.ProjectID, nil
+	}
+	return "", nil
+}
+
 func (b *toolkitBuilder) assertCallerMayResume(ctx context.Context, run domain.WorkflowRun, defaults domain.StartedModes) error {
-	if b.scope.ThreadID == "" {
-		return nil
-	}
-	def, parseErr := workflow.SavedDefinition(run)
-	if parseErr == nil {
-		return b.assertCallerWorkflowPermissions(ctx, def.WithAgentDefaults(defaults))
-	}
-	caller, err := b.projection(ctx, b.scope.ThreadID)
+	caller, err := b.resolveCallerThread(ctx)
 	if err != nil {
 		return err
 	}
-	return assertHostAccess(caller.Thread, "resuming a workflow run whose steps cannot be read")
+	return assertMayResumeForCaller(caller, run, defaults)
+}
+
+func assertMayResumeForCaller(caller domain.AppThread, run domain.WorkflowRun, defaults domain.StartedModes) error {
+	def, parseErr := workflow.SavedDefinition(run)
+	if parseErr == nil {
+		return assertWorkflowPermissionsForCaller(caller, def.WithAgentDefaults(defaults))
+	}
+	return assertHostAccess(caller, "resuming a workflow run whose steps cannot be read")
 }
 
 func (b *toolkitBuilder) assertCallerWorkflowPermissions(ctx context.Context, def workflow.Definition) error {
-	if b.scope.ThreadID == "" {
-		return nil
-	}
-	caller, err := b.projection(ctx, b.scope.ThreadID)
+	caller, err := b.resolveCallerThread(ctx)
 	if err != nil {
 		return err
 	}
+	return assertWorkflowPermissionsForCaller(caller, def)
+}
+
+func assertWorkflowPermissionsForCaller(caller domain.AppThread, def workflow.Definition) error {
 	for _, step := range def.Steps {
 		switch {
 		case step.Type == workflow.StepTypeShell || step.EffectiveCmd() != "":
-			if err := assertHostAccess(caller.Thread, "a workflow shell step"); err != nil {
+			if err := assertHostAccess(caller, "a workflow shell step"); err != nil {
 				return err
 			}
 		case step.Type == workflow.StepTypeAgent:
-			if err := assertModeCeiling(caller.Thread, step.RuntimeMode, step.InteractionMode); err != nil {
+			if err := assertModeCeiling(caller, step.RuntimeMode, step.InteractionMode); err != nil {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (b *toolkitBuilder) assertCallerMaySignalChannel(ctx context.Context, caller domain.AppThread, projectID domain.ProjectID, workflowName string, defaults domain.StartedModes) error {
+	if hasHostAccess(caller) {
+		return nil
+	}
+	if projectID == "" {
+		return assertHostAccess(caller, "signaling a workflow channel without a project")
+	}
+	runs, err := b.backend.Store.Workflows().ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
+	if err != nil {
+		return mapOrchestratorError(err)
+	}
+	checkedRun := false
+	for _, run := range runs {
+		if run.WorkflowName != workflowName || domain.IsWorkflowRunTerminal(run.Status) {
+			continue
+		}
+		if err := assertMayResumeForCaller(caller, run, defaults); err != nil {
+			return err
+		}
+		checkedRun = true
+	}
+	proj, ok, err := b.backend.Store.Projects().Get(ctx, projectID, false)
+	if err != nil {
+		return mapOrchestratorError(err)
+	}
+	if ok {
+		def, found, findErr := workflow.FindByNameOrAllowedPath(b.backend.homeDir(), proj.WorkspaceRoot, workflowName)
+		if findErr == nil && found {
+			return assertWorkflowPermissionsForCaller(caller, def.WithAgentDefaults(defaults))
+		}
+	}
+	if !checkedRun {
+		return assertHostAccess(caller, "signaling a workflow whose steps cannot be read")
 	}
 	return nil
 }

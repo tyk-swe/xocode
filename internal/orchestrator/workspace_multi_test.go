@@ -157,3 +157,284 @@ func TestMultiRepoWorktreeCreationPolicyAndAggregatedDiff(t *testing.T) {
 		t.Fatalf("expected api/server.go and web/index.ts in aggregated multi-repo diff, got %+v", diff.Files)
 	}
 }
+
+func TestWorktreeCleanupAllowsNestedWorktreeUnderProjectRootButProtectsProjectAndSiblings(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	parentDir := t.TempDir()
+	workspaceRoot := initOrchestratorRepo(t, filepath.Join(parentDir, "repo"), map[string]string{"main.go": "package main\n"})
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := provider.NewRegistry()
+	if err := reg.Register(mock.New(mock.WithInstanceID("mock"))); err != nil {
+		t.Fatalf("register mock: %v", err)
+	}
+	engine, err := NewEngine(EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		Checkpoints:        checkpoint.NewStore(),
+		WorkerCount:        1,
+		WorkerPollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if _, err := engine.Start(ctx); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer func() { _ = engine.Close(context.Background()) }()
+
+	if _, err := engine.Projects.AddProject(ctx, AddProjectInput{
+		Title:         "Parent Code Root",
+		WorkspaceRoot: parentDir,
+	}); err != nil {
+		t.Fatalf("AddProject parent: %v", err)
+	}
+	proj, err := engine.Projects.AddProject(ctx, AddProjectInput{
+		Title:         "Repo",
+		WorkspaceRoot: workspaceRoot,
+	})
+	if err != nil {
+		t.Fatalf("AddProject repo: %v", err)
+	}
+	proj, err = engine.Projects.MutateProject(ctx, proj.ID, func(p *domain.Project) error {
+		p.WorktreePolicy = &domain.WorktreePolicy{BaseDir: ".worktrees"}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("MutateProject: %v", err)
+	}
+
+	t1, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Nested WT 1",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		CreateWorktree: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread t1: %v", err)
+	}
+	t2, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Nested WT 2",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		CreateWorktree: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread t2: %v", err)
+	}
+	if !checkpoint.PathContains(workspaceRoot, t1.Thread.WorktreePath) {
+		t.Fatalf("expected t1 worktree %q nested inside %q", t1.Thread.WorktreePath, workspaceRoot)
+	}
+
+	if _, err := engine.Dispatch(ctx, domain.ThreadDeleteCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: t1.Thread.ID, Type: domain.CmdThreadDelete},
+	}); err != nil {
+		t.Fatalf("delete t1: %v", err)
+	}
+	if err := engine.WaitIdle(ctx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+
+	if _, err := os.Stat(t1.Thread.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected nested worktree %q removed on thread delete, stat err=%v", t1.Thread.WorktreePath, err)
+	}
+	if _, err := os.Stat(t2.Thread.WorktreePath); err != nil {
+		t.Fatalf("sibling worktree %q must remain intact: %v", t2.Thread.WorktreePath, err)
+	}
+	if _, err := os.Stat(workspaceRoot); err != nil {
+		t.Fatalf("project root %q must remain intact: %v", workspaceRoot, err)
+	}
+
+	if err := engine.Workspaces.handleWorktreeCleanup(ctx, domain.OutboxEffect{
+		ID:       domain.NewEffectID(),
+		ThreadID: t2.Thread.ID,
+		Request:  domain.OutboxEffectRequest{Type: domain.EffectWorktreeCleanup, WorktreePath: workspaceRoot},
+	}); err != nil {
+		t.Fatalf("handleWorktreeCleanup on project root: %v", err)
+	}
+	if _, err := os.Stat(workspaceRoot); err != nil {
+		t.Fatalf("project root must never be deleted: %v", err)
+	}
+}
+
+func TestMultiRepoForkAndDelegationPreserveAndProvisionRepoWorktrees(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	workspaceRoot := t.TempDir()
+	apiRepo := initOrchestratorRepo(t, filepath.Join(workspaceRoot, "api"), map[string]string{"server.go": "package api\n"})
+	webRepo := initOrchestratorRepo(t, filepath.Join(workspaceRoot, "web"), map[string]string{"index.ts": "export const v = 1;\n"})
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	reg := provider.NewRegistry()
+	if err := reg.Register(adapter); err != nil {
+		t.Fatalf("register mock: %v", err)
+	}
+	engine, err := NewEngine(EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		Checkpoints:        checkpoint.NewStore(),
+		WorkerCount:        1,
+		WorkerPollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if _, err := engine.Start(ctx); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer func() { _ = engine.Close(context.Background()) }()
+
+	proj, err := engine.Projects.AddProject(ctx, AddProjectInput{
+		Title:         "Platform",
+		WorkspaceRoot: workspaceRoot,
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+	proj, err = engine.Projects.MutateProject(ctx, proj.ID, func(p *domain.Project) error {
+		p.Repositories = []domain.ProjectRepository{
+			{Name: "api", Path: apiRepo},
+			{Name: "web", Path: webRepo},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("MutateProject: %v", err)
+	}
+
+	parent, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Parent Multi",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		CreateWorktree: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread parent: %v", err)
+	}
+	if len(parent.Thread.RepoWorktrees) != 2 {
+		t.Fatalf("expected 2 parent repo worktrees, got %+v", parent.Thread.RepoWorktrees)
+	}
+
+	parentAPIWT := parent.Thread.RepoWorktrees[0].WorktreePath
+	if err := os.WriteFile(filepath.Join(parentAPIWT, "parent_only.go"), []byte("package api\n// parent-only\n"), 0o644); err != nil {
+		t.Fatalf("write parent-only file: %v", err)
+	}
+	for _, args := range [][]string{{"add", "parent_only.go"}, {"commit", "-m", "parent-only commit"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = parentAPIWT
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+
+	reusedFork, err := engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.NewBaseCommand(parent.Thread.ID, domain.CmdThreadFork),
+		SourceThreadID: parent.Thread.ID,
+		Title:          "Reused Fork",
+	})
+	if err != nil {
+		t.Fatalf("ForkThread reuse: %v", err)
+	}
+	if len(reusedFork.Projection.Thread.RepoWorktrees) != 2 {
+		t.Fatalf("reused fork lost RepoWorktrees: %+v", reusedFork.Projection.Thread.RepoWorktrees)
+	}
+	if reusedFork.Projection.Thread.RepoWorktrees[0].WorktreePath != parent.Thread.RepoWorktrees[0].WorktreePath {
+		t.Fatalf("reused fork worktree path mismatch: got %+v want %+v", reusedFork.Projection.Thread.RepoWorktrees, parent.Thread.RepoWorktrees)
+	}
+
+	newWTFork, err := engine.Transfers.ForkThread(ctx, domain.ThreadForkCommand{
+		BaseCommand:    domain.NewBaseCommand(parent.Thread.ID, domain.CmdThreadFork),
+		SourceThreadID: parent.Thread.ID,
+		Title:          "Isolated Fork",
+		Workspace:      &domain.WorkspaceStrategy{Type: domain.WorkspaceStrategyWorktree},
+	})
+	if err != nil {
+		t.Fatalf("ForkThread new worktree: %v", err)
+	}
+	if len(newWTFork.Projection.Thread.RepoWorktrees) != 2 {
+		t.Fatalf("new-worktree fork missing RepoWorktrees: %+v", newWTFork.Projection.Thread.RepoWorktrees)
+	}
+	for i, rw := range newWTFork.Projection.Thread.RepoWorktrees {
+		if rw.WorktreePath == parent.Thread.RepoWorktrees[i].WorktreePath {
+			t.Fatalf("new-worktree fork reused parent repo worktree path %q", rw.WorktreePath)
+		}
+		if _, err := os.Stat(rw.WorktreePath); err != nil {
+			t.Fatalf("fork repo worktree %q missing on disk: %v", rw.WorktreePath, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(newWTFork.Projection.Thread.RepoWorktrees[0].WorktreePath, "parent_only.go")); err != nil {
+		t.Fatalf("isolated fork did not inherit parent-only commit: %v", err)
+	}
+
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	sent, err := engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(parent.Thread.ID, domain.CmdMessageDispatch),
+		Text:        "delegate work",
+	})
+	if err != nil || sent.RunID == nil {
+		t.Fatalf("SendMessage parent: run=%v err=%v", sent.RunID, err)
+	}
+	if _, err := engine.Threads.WaitForCondition(ctx, parent.Thread.ID, func(p domain.ThreadProjection) bool {
+		active := CommandPolicy{}.ActiveRun(&p)
+		return active != nil && active.Status == domain.RunStatusRunning
+	}); err != nil {
+		t.Fatalf("wait for running parent: %v", err)
+	}
+
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"reused child done"}})
+	reusedChild, err := engine.Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+		BaseCommand: domain.NewBaseCommand(parent.Thread.ID, domain.CmdDelegatedTaskRequest),
+		Task:        "inspect repos",
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubagent reuse: %v", err)
+	}
+	reusedChildProj, ok, err := engine.Threads.GetThreadProjection(ctx, reusedChild.ChildThreadID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection reused child: ok=%v err=%v", ok, err)
+	}
+	if len(reusedChildProj.Thread.RepoWorktrees) != 2 || reusedChildProj.Thread.RepoWorktrees[0].WorktreePath != parent.Thread.RepoWorktrees[0].WorktreePath {
+		t.Fatalf("delegated task lost parent RepoWorktrees: %+v", reusedChildProj.Thread.RepoWorktrees)
+	}
+
+	adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"isolated child done"}})
+	isolatedChild, err := engine.Delegation.SpawnSubagent(ctx, domain.DelegatedTaskRequestCommand{
+		BaseCommand: domain.NewBaseCommand(parent.Thread.ID, domain.CmdDelegatedTaskRequest),
+		Task:        "edit in isolated worktree",
+		Workspace:   &domain.WorkspaceStrategy{Type: domain.WorkspaceStrategyWorktree},
+	})
+	if err != nil {
+		t.Fatalf("SpawnSubagent isolated worktree: %v", err)
+	}
+	isolatedChildProj, ok, err := engine.Threads.GetThreadProjection(ctx, isolatedChild.ChildThreadID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection isolated child: ok=%v err=%v", ok, err)
+	}
+	if len(isolatedChildProj.Thread.RepoWorktrees) != 2 {
+		t.Fatalf("isolated delegated task missing RepoWorktrees: %+v", isolatedChildProj.Thread.RepoWorktrees)
+	}
+	for i, rw := range isolatedChildProj.Thread.RepoWorktrees {
+		if rw.WorktreePath == parent.Thread.RepoWorktrees[i].WorktreePath {
+			t.Fatalf("isolated delegated task reused parent repo worktree path %q", rw.WorktreePath)
+		}
+		if _, err := os.Stat(rw.WorktreePath); err != nil {
+			t.Fatalf("isolated child repo worktree %q missing on disk: %v", rw.WorktreePath, err)
+		}
+	}
+}

@@ -232,7 +232,7 @@ func RenderWindowsTaskXML(spec Spec) string {
 		priority = 4
 	}
 	var b strings.Builder
-	b.WriteString(`<?xml version="1.0" encoding="UTF-16"?>` + "\n")
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
 	b.WriteString(`<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">` + "\n")
 	b.WriteString("  <RegistrationInfo>\n")
 	b.WriteString("    <Description>xocode background coding-agent server</Description>\n")

@@ -79,7 +79,19 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 		}, nil
 	}
 	fb.mu.Unlock()
-	m = sendKey(t, m, press('t'))
+	m = typeText(t, m, "http")
+	fb.mu.Lock()
+	testsWhileSearching := len(fb.mcpTests)
+	fb.mu.Unlock()
+	if testsWhileSearching != 0 {
+		t.Fatalf("expected typing 't' in MCP search not to trigger test probe, got %d tests", testsWhileSearching)
+	}
+	assertScreen(t, m, []string{"docs"}, []string{"local-fs"})
+	for range 4 {
+		m = sendKey(t, m, press(tea.KeyBackspace))
+	}
+
+	m = sendKey(t, m, press('t', tea.ModCtrl))
 	assertScreen(t, m, []string{"MCP docs OK (18ms, 3 tools)"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -103,6 +115,16 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 	m = typeText(t, m, "OAuth login")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"OAuth login: docs", "https://auth.example.test/authorize", "Wait for browser callback", "Paste authorization code"}, nil)
+
+	m = typeText(t, m, "View authorization URL")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"OAuth: docs", "Authorization URL:", "https://auth.example.test/authorize"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"OAuth login: docs"}, nil)
+	for range len("View authorization URL") {
+		m = sendKey(t, m, press(tea.KeyBackspace))
+	}
+	assertScreen(t, m, []string{"OAuth login: docs", "Wait for browser callback"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyEnter))
 	fb.mu.Lock()

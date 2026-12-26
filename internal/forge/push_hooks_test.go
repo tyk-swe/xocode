@@ -146,17 +146,30 @@ func TestInspectPushHooks(t *testing.T) {
 	runGit(t, dir, "config", "hook.reftx.command", "audit-refs")
 	runGit(t, dir, "config", "hook.reftx.event", "reference-transaction")
 
+	runGit(t, dir, "config", "hook.guarded.command", "echo commit-only")
+	runGit(t, dir, "config", "hook.guarded.event", "pre-commit")
+	runGit(t, dir, "config", "hook.guarded push.command", "echo push-with-space")
+	runGit(t, dir, "config", "hook.guarded push.event", "pre-push")
+
+	runGit(t, dir, "config", "hook.only commit.command", "gofmt -l .")
+	runGit(t, dir, "config", "hook.only commit.event", "pre-commit")
+
+	runGit(t, dir, "config", "hook.multi line.command", "echo line1\necho line2")
+	runGit(t, dir, "config", "hook.multi line.event", "pre-push")
+
 	hooks, err = forge.InspectPushHooks(t.Context(), dir)
 	if err != nil {
 		t.Fatalf("InspectPushHooks with config hooks: %v", err)
 	}
-	if len(hooks) != 4 {
-		t.Fatalf("expected 4 hooks (pre-push, lint, pushcheck, reftx), got %+v", hooks)
+	if len(hooks) != 6 {
+		t.Fatalf("expected 6 hooks (pre-push, lint, pushcheck, reftx, guarded push, multi line), got %+v", hooks)
 	}
-	if slices.ContainsFunc(hooks, func(h forge.LocalGitHook) bool {
-		return h.Name == "precommitonly"
-	}) {
-		t.Fatalf("pre-commit-only hook should not trigger push-hook gate: %+v", hooks)
+	for _, excluded := range []string{"precommitonly", "guarded", "only commit"} {
+		if slices.ContainsFunc(hooks, func(h forge.LocalGitHook) bool {
+			return h.Name == excluded
+		}) {
+			t.Fatalf("pre-commit-only hook %q should not trigger push-hook gate: %+v", excluded, hooks)
+		}
 	}
 	for _, want := range []struct {
 		name, source, command string
@@ -164,6 +177,8 @@ func TestInspectPushHooks(t *testing.T) {
 		{name: "lint", source: "hook.lint.command", command: "golangci-lint run"},
 		{name: "pushcheck", source: "hook.pushcheck.command", command: "go test ./..."},
 		{name: "reftx", source: "hook.reftx.command", command: "audit-refs"},
+		{name: "guarded push", source: "hook.guarded push.command", command: "echo push-with-space"},
+		{name: "multi line", source: "hook.multi line.command", command: "echo line1\necho line2"},
 	} {
 		if !slices.ContainsFunc(hooks, func(h forge.LocalGitHook) bool {
 			return h.Name == want.name && h.Source == want.source && h.Command == want.command

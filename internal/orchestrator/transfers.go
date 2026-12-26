@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -179,6 +178,7 @@ func (p CommandPolicy) DecideThreadFork(change *threadChange, srcProj domain.Thr
 		Branch:             workspace.branch,
 		WorktreePath:       workspace.worktreePath,
 		WorktreeOwned:      workspace.owned,
+		RepoWorktrees:      slices.Clone(workspace.repoWorktrees),
 		Lineage: domain.ThreadLineage{
 			ParentThreadID:       &srcID,
 			RelationshipToParent: &rel,
@@ -257,7 +257,17 @@ func (e *Transfers) resolveForkWorkspace(
 			wtPath = cmp.Or(strings.TrimSpace(strategy.WorktreePath), wtPath)
 			branch = cmp.Or(strings.TrimSpace(strategy.Branch), branch)
 		}
-		return threadWorkspace{branch: branch, worktreePath: wtPath, owned: srcProj.Thread.WorktreeOwned && wtPath == srcProj.Thread.WorktreePath}, nil
+		sameWT := wtPath == srcProj.Thread.WorktreePath
+		var repoWTs []domain.ThreadRepoWorktree
+		if sameWT {
+			repoWTs = slices.Clone(srcProj.Thread.RepoWorktrees)
+		}
+		return threadWorkspace{
+			branch:        branch,
+			worktreePath:  wtPath,
+			owned:         srcProj.Thread.WorktreeOwned && sameWT,
+			repoWorktrees: repoWTs,
+		}, nil
 	}
 	switch strategy.Type {
 	case "root":
@@ -270,22 +280,14 @@ func (e *Transfers) resolveForkWorkspace(
 		if !ok {
 			return threadWorkspace{}, ErrProjectNotFound
 		}
-		baseRef := strings.TrimSpace(strategy.BaseRef)
-		if baseRef == "" {
-			cwd, err := e.workspacesService.resolveThreadCwd(ctx, srcProj)
-			if err != nil {
-				return threadWorkspace{}, err
-			}
-			head, err := checkpoint.HeadCommit(ctx, cwd)
-			if err != nil {
-				return threadWorkspace{}, err
-			}
-			baseRef = head
+		cwd, err := e.workspacesService.resolveThreadCwd(ctx, srcProj)
+		if err != nil {
+			return threadWorkspace{}, err
 		}
-		return provisionThreadWorkspace(ctx, project, targetThreadID, CreateThreadInput{
+		return provisionDerivedWorkspace(ctx, project, srcProj, cwd, targetThreadID, CreateThreadInput{
 			CreateWorktree: true,
 			Branch:         strategy.Branch,
-			BaseBranch:     baseRef,
+			BaseBranch:     strategy.BaseRef,
 			WorktreePath:   strategy.WorktreePath,
 		})
 	default:

@@ -448,7 +448,7 @@ func (m Model) updateDialog(msg tea.Msg) (Model, tea.Cmd) {
 	} else if td, ok := next.(textDialog); ok && td.onClose != nil {
 		m = td.onClose(m)
 	}
-	if !result.Chosen {
+	if !result.Chosen || result.Intent == nil {
 		return m, cmd
 	}
 	m, chosen := result.Intent(m)

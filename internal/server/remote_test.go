@@ -312,3 +312,204 @@ func TestTailscaleListenerResolution(t *testing.T) {
 		t.Fatalf("expected run/tls/server.crt to exist: %v", err)
 	}
 }
+
+func TestReadOnlyPairingTokenRedactsInlineMCPServerSecrets(t *testing.T) {
+	home := t.TempDir()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	fixedPort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	srv, err := server.StartWithConfig(context.Background(), home, server.ListenConfig{
+		Host:       "127.0.0.1",
+		Port:       fixedPort,
+		RequireTLS: true,
+	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.StartWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ctx := context.Background()
+	if _, err := srv.App.UpdateConfig(func(cfg *config.Config) error {
+		cfg.MCPServers = map[string]domain.MCPServerConfig{
+			"global-http": {
+				Enabled: true,
+				Transport: domain.MCPServerTransport{
+					Type: "http",
+					URL:  "https://mcp.example.com/global",
+					Headers: []domain.MCPServerVariable{
+						{Name: "Authorization", Value: "secret-header-sensitive", Sensitive: true, Prefix: "Bearer "},
+						{Name: "X-Inline-Key", Value: "secret-header-inline"},
+						{Name: "X-Ref-Key", SecretRef: "sec_global_ref", Prefix: "Token "},
+					},
+					OAuth: &domain.MCPOAuthConfig{
+						ClientID:     "cid-global",
+						ClientSecret: &domain.MCPServerVariable{Name: "client_secret", Value: "secret-oauth-global"},
+					},
+				},
+			},
+			"global-stdio": {
+				Enabled: true,
+				Transport: domain.MCPServerTransport{
+					Type:    "stdio",
+					Command: "mcp-tool",
+					Env: []domain.MCPServerVariable{
+						{Name: "API_TOKEN", Value: "secret-env-global", Sensitive: true},
+					},
+				},
+			},
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	projDir := t.TempDir()
+	proj, _, err := srv.App.EnsureProject(ctx, projDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+	if _, err := srv.App.UpsertMCPServer(ctx, domain.MCPServerUpsertInput{
+		Name:         "proj-http",
+		ProjectID:    proj.ID,
+		StoreSecrets: false,
+		Transport: &domain.MCPServerTransport{
+			Type: "http",
+			URL:  "https://mcp.example.com/project",
+			Headers: []domain.MCPServerVariable{
+				{Name: "Authorization", Value: "secret-project-header", Sensitive: true, Prefix: "Bearer "},
+				{Name: "X-Ref", SecretRef: "sec_proj_ref"},
+			},
+			OAuth: &domain.MCPOAuthConfig{
+				ClientID:     "cid-proj",
+				ClientSecret: &domain.MCPServerVariable{Name: "client_secret", Value: "secret-oauth-proj", Sensitive: true},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("UpsertMCPServer(project): %v", err)
+	}
+
+	roToken, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{
+		Scope: config.PairingScopeReadOnly,
+		Label: "ro-secret-check",
+	})
+	if err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	ep := srv.Endpoint()
+	baseURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	roClient, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "ro-secret",
+		URL:            baseURL,
+		Token:          roToken.Token,
+		TLSFingerprint: ep.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("DialRemote: %v", err)
+	}
+	defer roClient.Close()
+
+	assertRedactedVars := func(label string, vars []domain.MCPServerVariable) {
+		t.Helper()
+		for _, v := range vars {
+			if v.Value != "" {
+				t.Fatalf("%s leaked inline value for %q: %q", label, v.Name, v.Value)
+			}
+			if !v.ValueRedacted {
+				t.Fatalf("%s expected ValueRedacted=true for %q: %+v", label, v.Name, v)
+			}
+		}
+	}
+	assertRedactedProject := func(label string, p domain.Project) {
+		t.Helper()
+		ov, ok := p.MCPServerOverrides["proj-http"]
+		if !ok || ov.Transport == nil {
+			t.Fatalf("%s missing proj-http override: %+v", label, p.MCPServerOverrides)
+		}
+		assertRedactedVars(label+".Headers", ov.Transport.Headers)
+		if ov.Transport.Headers[1].SecretRef != "sec_proj_ref" {
+			t.Fatalf("%s dropped SecretRef: %+v", label, ov.Transport.Headers[1])
+		}
+		if ov.Transport.OAuth == nil || ov.Transport.OAuth.ClientSecret == nil {
+			t.Fatalf("%s missing OAuth.ClientSecret", label)
+		}
+		if ov.Transport.OAuth.ClientSecret.Value != "" || !ov.Transport.OAuth.ClientSecret.ValueRedacted {
+			t.Fatalf("%s leaked OAuth.ClientSecret: %+v", label, ov.Transport.OAuth.ClientSecret)
+		}
+	}
+
+	gotCfg, err := roClient.Config(ctx)
+	if err != nil {
+		t.Fatalf("roClient.Config: %v", err)
+	}
+	httpSrv := gotCfg.MCPServers["global-http"]
+	assertRedactedVars("Config.global-http.Headers", httpSrv.Transport.Headers)
+	if httpSrv.Transport.Headers[2].SecretRef != "sec_global_ref" || httpSrv.Transport.Headers[2].Prefix != "Token " {
+		t.Fatalf("Config dropped SecretRef/Prefix: %+v", httpSrv.Transport.Headers[2])
+	}
+	if httpSrv.Transport.OAuth == nil || httpSrv.Transport.OAuth.ClientSecret == nil || httpSrv.Transport.OAuth.ClientSecret.Value != "" {
+		t.Fatalf("Config leaked global OAuth.ClientSecret: %+v", httpSrv.Transport.OAuth)
+	}
+	stdioSrv := gotCfg.MCPServers["global-stdio"]
+	assertRedactedVars("Config.global-stdio.Env", stdioSrv.Transport.Env)
+
+	projects, err := roClient.ListProjects(ctx)
+	if err != nil || len(projects) == 0 {
+		t.Fatalf("roClient.ListProjects: len=%d err=%v", len(projects), err)
+	}
+	assertRedactedProject("ListProjects", projects[0])
+
+	snap, err := roClient.LoadSnapshot(ctx)
+	if err != nil || len(snap.Projects) == 0 {
+		t.Fatalf("roClient.LoadSnapshot: len=%d err=%v", len(snap.Projects), err)
+	}
+	assertRedactedProject("LoadSnapshot", snap.Projects[0])
+
+	resolved, err := roClient.ResolveProject(ctx, projDir)
+	if err != nil {
+		t.Fatalf("roClient.ResolveProject: %v", err)
+	}
+	assertRedactedProject("ResolveProject", resolved)
+
+	shown, err := roClient.ShowProject(ctx, proj.ID)
+	if err != nil {
+		t.Fatalf("roClient.ShowProject: %v", err)
+	}
+	assertRedactedProject("ShowProject", shown.Project)
+
+	listed, err := roClient.ListMCPServers(ctx, domain.MCPServerTarget{ProjectID: proj.ID})
+	if err != nil {
+		t.Fatalf("roClient.ListMCPServers: %v", err)
+	}
+	var sawGlobalHTTP, sawProjHTTP bool
+	for _, info := range listed.Servers {
+		assertRedactedVars("ListMCPServers."+info.Name+".Headers", info.Transport.Headers)
+		assertRedactedVars("ListMCPServers."+info.Name+".Env", info.Transport.Env)
+		if info.Transport.OAuth != nil && info.Transport.OAuth.ClientSecret != nil {
+			if info.Transport.OAuth.ClientSecret.Value != "" || !info.Transport.OAuth.ClientSecret.ValueRedacted {
+				t.Fatalf("ListMCPServers.%s leaked OAuth.ClientSecret: %+v", info.Name, info.Transport.OAuth.ClientSecret)
+			}
+		}
+		if info.Name == "global-http" {
+			sawGlobalHTTP = true
+		}
+		if info.Name == "proj-http" {
+			sawProjHTTP = true
+		}
+	}
+	if !sawGlobalHTTP || !sawProjHTTP {
+		t.Fatalf("ListMCPServers missing expected servers: global=%v proj=%v", sawGlobalHTTP, sawProjHTTP)
+	}
+
+	gotGlobal, err := roClient.GetMCPServer(ctx, domain.MCPServerGetInput{Name: "global-http"})
+	if err != nil {
+		t.Fatalf("roClient.GetMCPServer(global-http): %v", err)
+	}
+	assertRedactedVars("GetMCPServer.global-http.Headers", gotGlobal.Transport.Headers)
+	if gotGlobal.Transport.OAuth == nil || gotGlobal.Transport.OAuth.ClientSecret == nil || gotGlobal.Transport.OAuth.ClientSecret.Value != "" || !gotGlobal.Transport.OAuth.ClientSecret.ValueRedacted {
+		t.Fatalf("GetMCPServer.global-http leaked OAuth.ClientSecret: %+v", gotGlobal.Transport.OAuth)
+	}
+}

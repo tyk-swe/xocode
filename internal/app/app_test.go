@@ -1024,7 +1024,7 @@ func TestAWorkflowAgentStepWhoseThreadIsDeletedReportsTheDeletion(t *testing.T) 
 	threadID := domain.NewThreadID()
 	finished := make(chan error, 1)
 	go func() {
-		_, err := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Registry(), owner.Config()).RunAgentStep(ctx, workflow.AgentStepRequest{
+		_, err := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Registry(), owner.Config).RunAgentStep(ctx, workflow.AgentStepRequest{
 			RunID:        "wfr_deleted",
 			ThreadID:     threadID,
 			WorkflowName: "review",
@@ -2350,7 +2350,7 @@ func TestWorkflowAgentStepReturnsFinalAssistantMessageOnly(t *testing.T) {
 	})
 	check.NoError(t, owner.Store().Projections().Upsert(ctx, proj, 999), "Upsert multi-message projection")
 
-	runner := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Registry(), owner.Config())
+	runner := app.NewOrchestratorAgentRunner(owner.Engine(), owner.Registry(), owner.Config)
 	adopted, ok, err := runner.AdoptAgentStep(ctx, workflow.AgentStepRequest{
 		RunID:     domain.NewWorkflowRunID(),
 		ThreadID:  proj.Thread.ID,
@@ -3174,4 +3174,74 @@ func TestRespondRuntimeRequestImportsAndCleansUpAttachments(t *testing.T) {
 	check.NoError(t, err, "approve without attachments")
 	_, _, err = owner.WaitForSentMessage(ctx, created.Thread.ID, sentApproval.MessageID)
 	check.NoError(t, err, "wait for approved turn completion")
+}
+
+func TestWorkflowAgentRunnerReadsLiveConfigUpdates(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Provider = "claude"
+	cfg.Defaults.Model = "claude-initial"
+	cfg.Defaults.RuntimeMode = domain.RuntimeModeApprovalRequired
+	check.NoError(t, config.Save(cfg), "save initial config")
+
+	adapter := mock.New(mock.WithInstanceID("claude"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"ok"}}))
+	owner := openMockApp(t, ctx, homeDir, adapter)
+	project := addTempProject(t, ctx, owner)
+
+	_, err := owner.UpdateConfig(func(next *config.Config) error {
+		next.Defaults.Model = "claude-live-updated"
+		next.Defaults.RuntimeMode = domain.RuntimeModeFullAccess
+		return nil
+	})
+	check.NoError(t, err, "UpdateConfig")
+
+	wfDir := filepath.Join(project.WorkspaceRoot, config.DefaultDirName, config.WorkflowsDirName)
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+	wfYAML := `name: live-config-check
+steps:
+  - id: step1
+    type: agent
+    prompt: "hello"
+`
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "live-config-check.yaml"), []byte(wfYAML), 0o644), "write workflow")
+
+	run, err := owner.StartWorkflow(ctx, project.ID, "live-config-check", nil, "")
+	check.NoError(t, err, "StartWorkflow")
+
+	var stepThreadID domain.ThreadID
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		detail, ok, err := owner.WorkflowRun(ctx, run.ID)
+		check.NoError(t, err, "WorkflowRun")
+		if ok && domain.IsWorkflowRunTerminal(detail.Run.Status) {
+			if detail.Run.Status != domain.WorkflowRunCompleted {
+				t.Fatalf("workflow status = %s, want completed", detail.Run.Status)
+			}
+			if len(detail.Steps) == 0 || detail.Steps[0].ThreadID == nil {
+				t.Fatalf("expected workflow step with thread id, got %+v", detail.Steps)
+			}
+			stepThreadID = *detail.Steps[0].ThreadID
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for workflow %s", run.ID)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	proj, ok, err := owner.GetThread(ctx, stepThreadID)
+	check.NoError(t, err, "GetThread")
+	if !ok {
+		t.Fatalf("workflow thread %s not found", stepThreadID)
+	}
+	if proj.Thread.ModelSelection.Model != "claude-live-updated" {
+		t.Fatalf("workflow thread Model = %q, want %q", proj.Thread.ModelSelection.Model, "claude-live-updated")
+	}
+	if proj.Thread.RuntimeMode != domain.RuntimeModeFullAccess {
+		t.Fatalf("workflow thread RuntimeMode = %q, want %q", proj.Thread.RuntimeMode, domain.RuntimeModeFullAccess)
+	}
 }

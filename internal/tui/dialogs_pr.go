@@ -49,7 +49,13 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			if req.Verdict == "comment" && (r.PR.HeadSHA == "" || r.PR.HeadSHA != req.ExpectedHeadSHA) {
 				return m, m.setToast(toastError, "The reviewed head changed, reopen the PR")
 			}
-			src := diffSource{kind: diffPR, pr: r.PR.URL, sha: r.PR.HeadSHA, public: req.Verdict == "comment"}
+			src := diffSource{
+				kind:   diffPR,
+				pr:     cmp.Or(r.PR.URL, req.PR),
+				sha:    r.PR.HeadSHA,
+				public: req.Verdict == "comment",
+				target: req.Target,
+			}
 			m.diff = &diffScreen{source: src, view: diffview.New(m.palette)}
 			m.bumpDomain(domainDiff)
 			m.recalculateLayout()
@@ -359,7 +365,9 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 			}
 			if len(r.StackSteps) > 0 {
 				body := formatPRResult(req, r) + "\n\nError: " + err.Error()
-				return m.details(title, body), m.setToast(toastError, err.Error())
+				m = m.details(title, body)
+				toastCmd := m.setToast(toastError, err.Error())
+				return m, toastCmd
 			}
 			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editPR(req) })
 		})

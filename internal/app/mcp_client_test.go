@@ -279,9 +279,27 @@ func TestAppMCPOAuthCSRFStateValidation(t *testing.T) {
 	if _, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
 		FlowID: started2.FlowID,
 		Code:   "auth-code-42",
-		State:  "",
+		State:  "wrong-state",
 	}); err == nil || !strings.Contains(err.Error(), "state mismatch") {
-		t.Fatalf("expected state mismatch for empty state, got %v", err)
+		t.Fatalf("expected state mismatch for mismatched explicit state, got %v", err)
+	}
+
+	startedBare, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs", NoBrowser: true})
+	if err != nil {
+		t.Fatalf("StartMCPOAuth bare: %v", err)
+	}
+	if _, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: app.MCPOAuthServerFlowID("docs"),
+		Code:   startedBare.CallbackURL + "?code=stale-code&state=expired-state",
+	}); err == nil || !strings.Contains(err.Error(), "state mismatch") {
+		t.Fatalf("expected state mismatch for unmatched callback URL via server flow lookup, got %v", err)
+	}
+	bareStatus, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: startedBare.FlowID,
+		Code:   "auth-code-42",
+	})
+	if err != nil || !bareStatus.Authenticated {
+		t.Fatalf("expected active pending flow to survive unmatched callback URL and authenticate on bare code, got status=%+v err=%v", bareStatus, err)
 	}
 
 	started3, err := a.StartMCPOAuth(ctx, domain.MCPOAuthStartInput{Name: "docs", NoBrowser: true})
@@ -565,5 +583,24 @@ func TestAppMCPRemoveDeletesOAuthTokensAndExpiredListenerCloses(t *testing.T) {
 	}
 	if customStart.CallbackURL != "https://app.example.com/oauth/callback" {
 		t.Fatalf("CallbackURL = %q, want https://app.example.com/oauth/callback", customStart.CallbackURL)
+	}
+
+	waitStart := time.Now()
+	if _, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID:    customStart.FlowID,
+		TimeoutMs: 5000,
+	}); err == nil || !strings.Contains(err.Error(), "no local callback listener") {
+		t.Fatalf("expected immediate error for custom redirect URL without code, got %v", err)
+	}
+	if elapsed := time.Since(waitStart); elapsed > time.Second {
+		t.Fatalf("custom redirect URL without code blocked for %v, expected immediate return", elapsed)
+	}
+
+	statusAfterCode, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+		FlowID: app.MCPOAuthServerFlowID("docs"),
+		Code:   "code-after-custom-redirect",
+	})
+	if err != nil || !statusAfterCode.Authenticated {
+		t.Fatalf("expected completing pending custom-redirect flow by server lookup to succeed, got status=%+v err=%v", statusAfterCode, err)
 	}
 }

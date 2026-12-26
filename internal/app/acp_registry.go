@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
-	"github.com/tyk-swe/xocode/internal/provider/acp"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
@@ -110,28 +110,22 @@ func (a *App) InstallACPRegistryAgent(ctx context.Context, agentID string) (prov
 		}, nil
 	}
 
-	adapter := acp.NewAdapterFromConfig(id, entry)
-	if err := a.registry.Register(adapter); err != nil {
-		return provider.ProbeResult{}, fmt.Errorf("register provider %q: %w", id, err)
-	}
 	return a.ProbeProvider(ctx, id)
 }
 
 func registryProviderConfig(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {
 	enabled := true
-	return config.ProviderInstanceConfig{
-		Driver:          driver,
-		DisplayName:     cmp.Or(existing.DisplayName, agent.Name),
-		Enabled:         cmp.Or(existing.Enabled, &enabled),
-		Command:         launch.Command,
-		Args:            launch.Args,
-		Env:             mergedRegistryEnv(existing.Env, launch.Env),
-		DefaultModel:    existing.DefaultModel,
-		Models:          existing.Models,
-		Workdir:         existing.Workdir,
-		AuthMethod:      existing.AuthMethod,
-		RegistryVersion: agent.Version,
-	}
+	next := existing
+	next.Driver = driver
+	next.DisplayName = cmp.Or(existing.DisplayName, agent.Name)
+	next.Enabled = cmp.Or(existing.Enabled, &enabled)
+	next.Command = launch.Command
+	next.Args = slices.Clone(launch.Args)
+	next.Env = mergedRegistryEnv(existing.Env, launch.Env)
+	next.SecretEnv = maps.Clone(existing.SecretEnv)
+	next.Models = slices.Clone(existing.Models)
+	next.RegistryVersion = agent.Version
+	return next
 }
 
 func mergedRegistryEnv(user, registry map[string]string) map[string]string {
