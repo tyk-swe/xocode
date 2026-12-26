@@ -138,8 +138,8 @@ func (m Model) applyProviderLoginPlan(msg providerLoginPlanMsg) (Model, tea.Cmd)
 	m.login.loading = false
 	m.bumpDomain(domainLogin)
 	if msg.err != nil {
-		m.login.err = msg.err.Error()
-		return m, m.setToast(toastError, fmt.Sprintf("Sign in failed (%s): %s", msg.instanceID, msg.err.Error()))
+		m.login.err = formatError(msg.err)
+		return m, m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Sign in failed (%s)", msg.instanceID), msg.err))
 	}
 	m.login.instanceID = msg.instanceID
 	m.login.plan = msg.plan
@@ -306,10 +306,10 @@ func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) 
 	m.login.authenticating = false
 	m.bumpDomain(domainLogin)
 	if msg.err != nil {
-		m.login.err = msg.err.Error()
+		m.login.err = formatError(msg.err)
 		return m, tea.Batch(
 			m.loadProvidersCmd(),
-			m.setToast(toastError, fmt.Sprintf("Sign in exited with error (%s): %s", msg.instanceID, msg.err.Error())),
+			m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Sign in exited with error (%s)", msg.instanceID), msg.err)),
 		)
 	}
 	m.discoveringModels = true
@@ -326,8 +326,8 @@ func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, te
 	m.login.authenticating = false
 	m.bumpDomain(domainLogin)
 	if msg.err != nil {
-		m.login.err = msg.err.Error()
-		return m, m.setToast(toastError, fmt.Sprintf("Authentication failed (%s): %s", msg.instanceID, msg.err.Error()))
+		m.login.err = formatError(msg.err)
+		return m, m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Authentication failed (%s)", msg.instanceID), msg.err))
 	}
 	if m.topDialogIsLogin() {
 		m = m.popDialog()
@@ -372,7 +372,7 @@ func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, te
 
 func (m Model) applyProviderLogoutFinished(msg providerLogoutFinishedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
-		return m, m.setToast(toastError, fmt.Sprintf("Sign out failed (%s): %s", msg.instanceID, msg.err.Error()))
+		return m, m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Sign out failed (%s)", msg.instanceID), msg.err))
 	}
 	if msg.probe.InstanceID != "" {
 		m.upsertProvider(msg.probe)

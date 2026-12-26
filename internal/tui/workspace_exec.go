@@ -285,7 +285,7 @@ func (m Model) openEditor(rawPath string) (Model, tea.Cmd) {
 	}
 	target, err := resolveEditPath(workdir, rawPath)
 	if err != nil {
-		return m, m.setToast(toastError, err.Error())
+		return m, m.setToast(toastError, formatError(err))
 	}
 	return m.openFileInEditor(workdir, target, 0)
 }
@@ -304,7 +304,7 @@ func (m Model) openDiffFile() (Model, tea.Cmd) {
 	}
 	target, err := resolveEditPath(workdir, relPath)
 	if err != nil {
-		return m, m.setToast(toastError, err.Error())
+		return m, m.setToast(toastError, formatError(err))
 	}
 	return m.openFileInEditor(workdir, target, line)
 }
@@ -319,7 +319,7 @@ func (m Model) openFileInEditor(workdir, path string, line int) (Model, tea.Cmd)
 func (m Model) openComposerEditor() (Model, tea.Cmd) {
 	file, err := os.CreateTemp("", "xocode-prompt-*.md")
 	if err != nil {
-		return m, m.setToast(toastError, "Could not create temporary prompt file: "+err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("Could not create temporary prompt file", err))
 	}
 	tempPath := file.Name()
 	draft := m.composer.Draft()
@@ -327,11 +327,11 @@ func (m Model) openComposerEditor() (Model, tea.Cmd) {
 	if _, err := file.WriteString(draft.Text()); err != nil {
 		_ = file.Close()
 		_ = os.Remove(tempPath)
-		return m, m.setToast(toastError, "Could not write temporary prompt file: "+err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("Could not write temporary prompt file", err))
 	}
 	if err := file.Close(); err != nil {
 		_ = os.Remove(tempPath)
-		return m, m.setToast(toastError, "Could not close temporary prompt file: "+err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("Could not close temporary prompt file", err))
 	}
 	workdir := strings.TrimSpace(m.activeWorkspaceDir())
 	cmd := buildEditorCmd(m.envLookup(), workdir, tempPath, 0)
@@ -348,7 +348,7 @@ func (m Model) openComposerEditor() (Model, tea.Cmd) {
 func (m Model) finishExternalProcess(msg externalProcessFinishedMsg) (Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	if msg.err != nil {
-		cmds = append(cmds, m.setToast(toastError, fmt.Sprintf("Failed to run %s: %v", msg.kind, msg.err)))
+		cmds = append(cmds, m.setToast(toastError, formatErrorWithContext("Failed to run "+msg.kind, msg.err)))
 	}
 	m, refreshCmd := m.refreshAfterExternal(msg.workdir)
 	if refreshCmd != nil {
@@ -364,9 +364,9 @@ func (m Model) finishComposerEditor(msg composerEditorFinishedMsg) (Model, tea.C
 	var cmds []tea.Cmd
 	switch {
 	case msg.err != nil:
-		cmds = append(cmds, m.setToast(toastError, "External editor failed: "+msg.err.Error()))
+		cmds = append(cmds, m.setToast(toastError, formatErrorWithContext("External editor failed", msg.err)))
 	case msg.readErr != nil:
-		cmds = append(cmds, m.setToast(toastError, "Could not read edited prompt: "+msg.readErr.Error()))
+		cmds = append(cmds, m.setToast(toastError, formatErrorWithContext("Could not read edited prompt", msg.readErr)))
 	default:
 		m = m.withComposer(m.composer.Restore(msg.draft.WithEditedText(msg.content)))
 	}
@@ -447,7 +447,7 @@ func (m Model) filePickerItems() []dialog.Item[intent] {
 			Intent: func(m Model) (Model, tea.Cmd) {
 				target, err := resolveEditPath(workdir, rel)
 				if err != nil {
-					return m, m.setToast(toastError, err.Error())
+					return m, m.setToast(toastError, formatError(err))
 				}
 				return m.openFileInEditor(workdir, target, 0)
 			},

@@ -778,7 +778,7 @@ func (m Model) openAddPermissionRule() (Model, tea.Cmd) {
 			tier := domain.PermissionRuleTier(strings.TrimSpace(values[0]))
 			action, err := domain.ParsePermissionRuleAction(values[1])
 			if err != nil {
-				return m, m.setToast(toastError, err.Error())
+				return m, m.setToast(toastError, formatError(err))
 			}
 			rule := domain.PermissionRule{
 				Action:        action,
@@ -789,7 +789,7 @@ func (m Model) openAddPermissionRule() (Model, tea.Cmd) {
 				Name:          strings.TrimSpace(values[6]),
 			}.Normalized()
 			if err := rule.Validate(); err != nil {
-				return m, m.setToast(toastError, err.Error())
+				return m, m.setToast(toastError, formatError(err))
 			}
 			return m, m.addPermissionRuleCmd(m.activeProjectID(), tier, rule)
 		}

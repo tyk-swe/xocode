@@ -31,7 +31,7 @@ func newUsageState(limits []domain.RateLimitSnapshot, r24, r7 *usage.Report, err
 		report7d:  r7,
 	}
 	if err != nil {
-		st.err = err.Error()
+		st.err = formatError(err)
 	}
 	return st
 }

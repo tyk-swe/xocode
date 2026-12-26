@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 type doctorState struct {
@@ -58,13 +60,16 @@ func (m Model) applyDoctorLoaded(msg doctorLoadedMsg) (Model, tea.Cmd) {
 	m.doctor.fixing = false
 	m.bumpDomain(domainDoctor)
 	if msg.err != nil {
-		m.doctor.err = msg.err.Error()
-		return m, m.setToast(toastError, "Doctor failed: "+msg.err.Error())
+		m.doctor.err = formatError(msg.err)
+		return m, m.setToast(toastError, formatErrorWithContext("Doctor failed", msg.err))
 	}
 	report := msg.report
 	m.doctor.err = ""
 	m.doctor.report = &report
 	if msg.fix {
+		if !report.Healthy {
+			return m, m.setToast(toastWarn, "Maintenance finished, but health issues remain")
+		}
 		return m, m.setToast(toastSuccess, "Maintenance fixes applied")
 	}
 	return m, nil
@@ -148,16 +153,43 @@ func doctorEnvironmentSection(report DoctorReport) statusSection {
 	if report.DBSizeBytes > 0 {
 		sqliteVal = fmt.Sprintf("%s (%s)", sqliteVal, humanize.Bytes(uint64(report.DBSizeBytes)))
 	}
+	rows := []statusRow{
+		{"Status", health},
+	}
+	if !report.Healthy {
+		issues := doctorReportIssues(report)
+		if len(issues) > 0 {
+			rows = append(rows, statusRow{"Issues", strings.Join(issues, "; ")})
+		}
+	}
+	rows = append(rows,
+		statusRow{"Git", gitVal},
+		statusRow{"SQLite", sqliteVal},
+		statusRow{"Config", report.ConfigPath},
+		statusRow{"Database", report.DBPath},
+	)
+	for _, w := range report.Host.Warnings {
+		label := "Host warning"
+		if r := strings.TrimSpace(w.Resource); r != "" {
+			rows = append(rows, statusRow{label, fmt.Sprintf("[%s] %s", r, w.Message)})
+		} else {
+			rows = append(rows, statusRow{label, w.Message})
+		}
+	}
 	return statusSection{
 		title: "Environment",
-		rows: []statusRow{
-			{"Status", health},
-			{"Git", gitVal},
-			{"SQLite", sqliteVal},
-			{"Config", report.ConfigPath},
-			{"Database", report.DBPath},
-		},
+		rows:  rows,
 	}
+}
+
+func doctorReportIssues(report DoctorReport) []string {
+	if len(report.HealthIssues) > 0 {
+		return report.HealthIssues
+	}
+	hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p DoctorProviderSummary) bool {
+		return p.Enabled && p.Available
+	})
+	return usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider)
 }
 
 func doctorProvidersSection(report DoctorReport) statusSection {
@@ -167,8 +199,12 @@ func doctorProvidersSection(report DoctorReport) statusSection {
 			rows:  []statusRow{{"Configured", "None · press c or run /connect"}},
 		}
 	}
-	rows := make([]statusRow, 0, len(report.Providers))
+	rows := make([]statusRow, 0, len(report.Providers)+1)
+	hasAvailableProvider := false
 	for _, p := range report.Providers {
+		if p.Enabled && p.Available {
+			hasAvailableProvider = true
+		}
 		status := doctorProviderStatus(p)
 		parts := []string{fmt.Sprintf("[%s] %s", p.Driver, status)}
 		if p.Version != "" {
@@ -183,6 +219,12 @@ func doctorProvidersSection(report DoctorReport) statusSection {
 		rows = append(rows, statusRow{
 			label: cmp.Or(strings.TrimSpace(p.DisplayName), string(p.InstanceID)),
 			value: strings.Join(parts, " · "),
+		})
+	}
+	if !hasAvailableProvider {
+		rows = append(rows, statusRow{
+			label: "Next step",
+			value: "No available provider · press c or run /connect",
 		})
 	}
 	return statusSection{title: "Providers", rows: rows}
@@ -207,24 +249,36 @@ func doctorStateSection(report DoctorReport) statusSection {
 	rows := []statusRow{
 		{"Projects", fmt.Sprintf("%d", report.ProjectCount)},
 		{"Threads", threads},
-		{"Orphan refs", fmt.Sprintf("%d", len(report.OrphanCheckpointRefs))},
+		{"Background queue", usererr.FormatDoctorQueueHealth(usererr.TUI, report.OutboxCounts)},
+		{"Unused checkpoints", fmt.Sprintf("%d", len(report.OrphanCheckpointRefs))},
 		{"Workflows", workflows},
 	}
 	if len(report.OrphanAttachments) > 0 {
-		rows = append(rows, statusRow{"Orphan files", fmt.Sprintf("%d", len(report.OrphanAttachments))})
+		rows = append(rows, statusRow{"Unused files", fmt.Sprintf("%d", len(report.OrphanAttachments))})
+	}
+	if report.LastPrune != nil {
+		rows = append(rows, statusRow{
+			"Last cleanup",
+			usererr.FormatDoctorLastPrune(
+				report.LastPrune.RanAt,
+				report.LastPrune.PrunedOutboxRows,
+				report.LastPrune.PrunedToolItems,
+				report.LastPrune.BytesSaved,
+			),
+		})
 	}
 	return statusSection{title: "State", rows: rows}
 }
 
 func doctorFixSection(fix DoctorFixSummary) statusSection {
 	rows := []statusRow{
-		{"VACUUM", yesNo(fix.Vacuumed)},
-		{"Pruned outbox", fmt.Sprintf("%d", fix.PrunedOutboxRows)},
-		{"Pruned refs", fmt.Sprintf("%d", fix.PrunedCheckpointRefs)},
-		{"Pruned worktrees", fmt.Sprintf("%d", fix.PrunedWorktreeRepos)},
+		{"Database compacted", yesNo(fix.Vacuumed)},
+		{"Cleaned queue items", fmt.Sprintf("%d", fix.PrunedOutboxRows)},
+		{"Cleaned checkpoints", fmt.Sprintf("%d", fix.PrunedCheckpointRefs)},
+		{"Cleaned worktrees", fmt.Sprintf("%d", fix.PrunedWorktreeRepos)},
 	}
 	if fix.PrunedAttachments > 0 {
-		rows = append(rows, statusRow{"Pruned files", fmt.Sprintf("%d", fix.PrunedAttachments)})
+		rows = append(rows, statusRow{"Cleaned files", fmt.Sprintf("%d", fix.PrunedAttachments)})
 	}
 	return statusSection{title: "Maintenance", rows: rows}
 }

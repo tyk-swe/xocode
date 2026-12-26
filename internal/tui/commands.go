@@ -605,7 +605,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if len(sc.Args) > 0 {
 			cp, err := m.resolveCheckpointArg(sc.Args[0])
 			if err != nil {
-				return m, m.setToast(toastError, err.Error())
+				return m, m.setToast(toastError, formatError(err))
 			}
 			return m.showDiff(diffSource{kind: diffTurn, checkpoint: cp.ID})
 		}
@@ -622,7 +622,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		if len(sc.Args) > 0 {
 			cp, err := m.resolveCheckpointArg(sc.Args[0])
 			if err != nil {
-				return m, m.setToast(toastError, err.Error())
+				return m, m.setToast(toastError, formatError(err))
 			}
 			return m.openRollback(cp)
 		}
@@ -738,7 +738,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		}
 		next, err := m.composer.AttachFile(sc.Raw)
 		if err != nil {
-			return m, m.setToast(toastError, err.Error())
+			return m, m.setToast(toastError, formatError(err))
 		}
 		m = m.withComposer(next)
 		toastCmd := m.setToast(toastSuccess, "Attached file")
@@ -845,7 +845,7 @@ func (m Model) setEffort(args []string) (Model, tea.Cmd) {
 	if raw := strings.ToLower(strings.TrimSpace(args[0])); raw != "" && raw != "default" {
 		normalized, err := domain.NormalizeEffort(raw)
 		if err != nil {
-			return m, m.setToast(toastError, err.Error())
+			return m, m.setToast(toastError, formatError(err))
 		}
 		effort = normalized
 	}
@@ -967,7 +967,7 @@ func (m Model) handleProjectCommand(sc SlashCommand) (Model, tea.Cmd) {
 		if target == "" {
 			cwd, err := os.Getwd()
 			if err != nil {
-				return m, m.setToast(toastError, "Could not determine current directory: "+err.Error())
+				return m, m.setToast(toastError, formatErrorWithContext("Could not determine current directory", err))
 			}
 			target = cwd
 		}

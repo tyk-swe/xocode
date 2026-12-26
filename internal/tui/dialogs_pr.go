@@ -364,9 +364,10 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmPR(vote) })
 			}
 			if len(r.StackSteps) > 0 {
-				body := formatPRResult(req, r) + "\n\nError: " + err.Error()
+				formatted := formatError(err)
+				body := formatPRResult(req, r) + "\n\nError: " + formatted
 				m = m.details(title, body)
-				toastCmd := m.setToast(toastError, err.Error())
+				toastCmd := m.setToast(toastError, formatted)
 				return m, toastCmd
 			}
 			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editPR(req) })

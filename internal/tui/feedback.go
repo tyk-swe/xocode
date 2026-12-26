@@ -43,7 +43,7 @@ func (m Model) withFeedback(items []feedback) Model {
 func (m Model) commentSelection() (Model, tea.Cmd) {
 	selection, err := m.diff.view.Selection()
 	if err != nil {
-		return m, m.setToast(toastError, err.Error())
+		return m, m.setToast(toastError, formatError(err))
 	}
 	source := m.diff.source
 	name := m.diffTitle(source)

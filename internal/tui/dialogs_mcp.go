@@ -409,7 +409,7 @@ func (m Model) startMCPTest(name string) (Model, tea.Cmd) {
 func (m Model) applyMCPServersLoaded(msg mcpServersLoadedMsg) (Model, tea.Cmd) {
 	m.mcp.loading = false
 	if msg.err != nil {
-		m.mcp.err = msg.err.Error()
+		m.mcp.err = formatError(msg.err)
 		m.bumpDomain(domainMCP)
 		return m, nil
 	}
@@ -424,7 +424,7 @@ func (m Model) applyMCPServersLoaded(msg mcpServersLoadedMsg) (Model, tea.Cmd) {
 
 func (m Model) applyMCPServerToggled(msg mcpServerToggledMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
-		return m, m.setToast(toastError, "MCP toggle failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("MCP toggle failed", msg.err))
 	}
 	state := "disabled"
 	if msg.view.Enabled {
@@ -442,7 +442,7 @@ func (m Model) applyMCPServerTested(msg mcpServerTestedMsg) (Model, tea.Cmd) {
 	m.mcp.testing = nextTesting
 	if msg.err != nil {
 		m.bumpDomain(domainMCP)
-		return m, m.setToast(toastError, "MCP test failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("MCP test failed", msg.err))
 	}
 	nextHealth := maps.Clone(m.mcp.health)
 	if nextHealth == nil {
@@ -461,7 +461,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 	m.mcp.oauthBusy = ""
 	m.bumpDomain(domainMCP)
 	if msg.err != nil {
-		return m, m.setToast(toastError, "OAuth start failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("OAuth start failed", msg.err))
 	}
 	started := msg.result
 	items := []dialog.Item[intent]{
@@ -511,7 +511,7 @@ func (m Model) applyMCPOAuthCompleted(msg mcpOAuthCompletedMsg) (Model, tea.Cmd)
 	m.mcp.oauthBusy = ""
 	m.bumpDomain(domainMCP)
 	if msg.err != nil {
-		return m, m.setToast(toastError, "OAuth failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("OAuth failed", msg.err))
 	}
 	return m, tea.Batch(
 		m.setToast(toastSuccess, "OAuth authenticated for "+msg.name),
@@ -523,7 +523,7 @@ func (m Model) applyMCPOAuthLoggedOut(msg mcpOAuthLoggedOutMsg) (Model, tea.Cmd)
 	m.mcp.oauthBusy = ""
 	m.bumpDomain(domainMCP)
 	if msg.err != nil {
-		return m, m.setToast(toastError, "OAuth logout failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("OAuth logout failed", msg.err))
 	}
 	return m, tea.Batch(
 		m.setToast(toastSuccess, "Removed OAuth credentials for "+msg.name),

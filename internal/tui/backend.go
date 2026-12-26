@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -241,6 +242,34 @@ type DoctorFixSummary struct {
 	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
 }
 
+type DoctorResourceWarning struct {
+	Resource string `json:"resource"`
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
+}
+
+type DoctorHostHealth struct {
+	SampledAt            time.Time               `json:"sampledAt"`
+	CPUCores             int                     `json:"cpuCores"`
+	CPULoad1m            float64                 `json:"cpuLoad1m,omitempty"`
+	MemoryTotalBytes     uint64                  `json:"memoryTotalBytes,omitempty"`
+	MemoryAvailableBytes uint64                  `json:"memoryAvailableBytes,omitempty"`
+	MemoryUsedPercent    float64                 `json:"memoryUsedPercent,omitempty"`
+	DiskTotalBytes       uint64                  `json:"diskTotalBytes,omitempty"`
+	DiskAvailableBytes   uint64                  `json:"diskAvailableBytes,omitempty"`
+	DiskUsedPercent      float64                 `json:"diskUsedPercent,omitempty"`
+	Warnings             []DoctorResourceWarning `json:"warnings,omitempty"`
+}
+
+type DoctorPruneSummary struct {
+	RanAt            time.Time `json:"ranAt"`
+	PrunedOutboxRows int64     `json:"prunedOutboxRows"`
+	PrunedThreads    int       `json:"prunedThreads"`
+	PrunedToolItems  int       `json:"prunedToolItems"`
+	PrunedEvents     int       `json:"prunedEvents"`
+	BytesSaved       int64     `json:"bytesSaved"`
+}
+
 type DoctorReport struct {
 	HomeDir              string                  `json:"homeDir"`
 	ConfigPath           string                  `json:"configPath"`
@@ -248,6 +277,7 @@ type DoctorReport struct {
 	DBSizeBytes          int64                   `json:"dbSizeBytes"`
 	IntegrityCheck       string                  `json:"integrityCheck"`
 	Healthy              bool                    `json:"healthy"`
+	HealthIssues         []string                `json:"healthIssues,omitempty"`
 	Git                  DoctorGitStatus         `json:"git"`
 	Providers            []DoctorProviderSummary `json:"providers"`
 	ProjectCount         int                     `json:"projectCount"`
@@ -261,6 +291,8 @@ type DoctorReport struct {
 	PendingWorkflowAsks  int64                   `json:"pendingWorkflowAsks"`
 	OrphanCheckpointRefs []OrphanCheckpointRef   `json:"orphanCheckpointRefs"`
 	OrphanAttachments    []string                `json:"orphanAttachments,omitempty"`
+	Host                 DoctorHostHealth        `json:"host"`
+	LastPrune            *DoctorPruneSummary     `json:"lastPrune,omitempty"`
 	Fix                  DoctorFixSummary        `json:"fix"`
 }
 

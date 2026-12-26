@@ -4928,12 +4928,18 @@ func TestCLIDoctorUnhealthyLiveProviderReloadAndDisabledProviderOutput(t *testin
 	}
 	for _, want := range []string{
 		longErrPath,
-		"Orphan Attachments: 0",
+		"Unused Attachments: 0",
+		"Unused Checkpoints: 0",
 		"xocode provider install",
 		"xocode provider add-acp",
 	} {
 		if !strings.Contains(docOut, want) {
 			t.Fatalf("doctor output missing %q:\n%s", want, docOut)
+		}
+	}
+	for _, forbid := range []string{"VACUUM", "Orphan Refs", "Orphan refs", "Pruned outbox", "Pruned refs", "outbox=", "toolItems="} {
+		if strings.Contains(docOut, forbid) {
+			t.Fatalf("doctor output must not contain %q:\n%s", forbid, docOut)
 		}
 	}
 

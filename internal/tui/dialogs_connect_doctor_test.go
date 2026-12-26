@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -368,15 +369,16 @@ func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {
 		"ok",
 		"Claude",
 		"authentication expired",
-		"Orphan refs",
+		"Unused checkpoints",
+		"Background queue",
 		"refresh r",
 		"fix f",
 		"connect c",
-	}, nil)
+	}, []string{"Orphan refs", "VACUUM", "Pruned outbox", "Pruned refs", "outbox=", "toolItems="})
 
 	m = sendKey(t, m, press('r'))
 	m = sendKey(t, m, press('f'))
-	assertScreen(t, m, []string{"Maintenance", "VACUUM", "Maintenance fixes applied"}, nil)
+	assertScreen(t, m, []string{"Maintenance", "Database compacted", "Cleaned queue items", "Cleaned checkpoints", "Maintenance fixes applied"}, []string{"VACUUM", "Pruned outbox", "Pruned refs"})
 
 	fb.mu.Lock()
 	calls := append([]bool(nil), fb.doctorCalls...)
@@ -387,6 +389,77 @@ func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {
 
 	m = sendKey(t, m, press('c'))
 	assertScreen(t, m, []string{"Connect provider", "Demo Agent"}, nil)
+}
+
+func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.doctorReport = DoctorReport{
+		ConfigPath:     "/home/user/.xocode/config.toml",
+		DBPath:         "/home/user/.xocode/xocode.db",
+		DBSizeBytes:    32768,
+		IntegrityCheck: "ok",
+		Healthy:        false,
+		HealthIssues:   []string{"no enabled providers are available"},
+		Git: DoctorGitStatus{
+			Available: true,
+			Version:   "2.45.0",
+			Path:      "/usr/bin/git",
+		},
+		Providers: []DoctorProviderSummary{
+			{
+				InstanceID:  "claude",
+				Driver:      domain.DriverClaude,
+				DisplayName: "Claude",
+				Enabled:     true,
+				Installed:   false,
+				Available:   false,
+			},
+			{
+				InstanceID:  "codex",
+				Driver:      domain.DriverCodex,
+				DisplayName: "Codex",
+				Enabled:     true,
+				Installed:   false,
+				Available:   false,
+			},
+		},
+		OutboxCounts: map[string]int64{"failed": 2},
+		Host: DoctorHostHealth{
+			CPUCores: 8,
+			Warnings: []DoctorResourceWarning{
+				{Resource: "disk", Severity: "warning", Message: "Host disk pressure high: 95.0% used"},
+			},
+		},
+		LastPrune: &DoctorPruneSummary{
+			RanAt:            time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC),
+			PrunedOutboxRows: 4,
+			PrunedToolItems:  3,
+			BytesSaved:       1024,
+		},
+	}
+
+	m := bootModel(t, fb, 120, 44)
+	defer m.Close()
+
+	m = typeText(t, m, "/doctor")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{
+		"Issues detected",
+		"no enabled providers are available",
+		"press c or run /connect",
+		"Host disk pressure high: 95.0% used",
+		"attention needed",
+		"4 queue items, 3 tool outputs",
+		"bytes saved",
+	}, []string{"VACUUM", "Orphan refs", "Pruned outbox", "Pruned refs", "outbox=", "toolItems="})
+
+	m = sendKey(t, m, press('f'))
+	assertScreen(t, m, []string{
+		"Maintenance finished, but health issues remain",
+		"Database compacted",
+	}, []string{"Maintenance fixes applied", "VACUUM"})
 }
 
 func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {

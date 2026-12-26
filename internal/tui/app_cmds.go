@@ -420,7 +420,7 @@ func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {
 	}
 	cmd, action, err := choices.StopCommand(shell, reason, m.stopUnresponsive())
 	if err != nil {
-		return m.setToast(toastError, err.Error())
+		return m.setToast(toastError, formatError(err))
 	}
 	notice := map[string]string{"force stopped": "Force stopped", "interrupted": "Interrupt requested", "stopped": "Thread stopped"}
 	return m.dispatchActionCmd(notice[action], false, cmd)

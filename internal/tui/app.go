@@ -477,7 +477,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case themeSavedMsg:
 		if msg.err != nil {
-			return m, m.setToast(toastError, "Failed to save theme: "+msg.err.Error())
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to save theme", msg.err))
 		}
 		return m, nil
 	case toastDismissMsg:
@@ -560,7 +560,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.threadLoading = false
 		if msg.err != nil {
-			m.threadLoadErr = msg.err.Error()
+			m.threadLoadErr = formatError(msg.err)
 			m.bumpDomain(domainThreadProj)
 			return m, m.setToast(toastError, formatErrorWithContext("Failed to load thread", msg.err))
 		}
@@ -805,15 +805,16 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmds = append(cmds, snapCmd)
 		}
 		if errors.Is(msg.err, ErrIncompatibleProtocol) {
+			formatted := formatError(msg.err)
 			m.connState = ConnectionIncompatible
-			m.connMessage = msg.err.Error()
+			m.connMessage = formatted
 			m.connRetrying = false
 			m.bumpDomain(domainStatus)
-			cmds = append(cmds, m.setToast(toastError, msg.err.Error()))
+			cmds = append(cmds, m.setToast(toastError, formatted))
 			return m, tea.Batch(cmds...)
 		}
 		m.connState = ConnectionReconnecting
-		m.connMessage = msg.err.Error()
+		m.connMessage = formatError(msg.err)
 		m.bumpDomain(domainStatus)
 		var retryCmd tea.Cmd
 		m, retryCmd = m.scheduleReconnect()
@@ -1494,15 +1495,16 @@ func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
 				next, cmd, _ := m.updatePrompt(*msg.fallback)
 				return next, cmd
 			}
-			m.prompt = q.WithWarning(msg.err.Error())
+			formatted := formatError(msg.err)
+			m.prompt = q.WithWarning(formatted)
 			m.recalculateLayout()
-			return m, m.setToast(toastError, msg.err.Error())
+			return m, m.setToast(toastError, formatted)
 		}
 		next, err := q.AttachFile(msg.path)
 		m.prompt = next
 		m.recalculateLayout()
 		if err != nil {
-			return m, m.setToast(toastError, err.Error())
+			return m, m.setToast(toastError, formatError(err))
 		}
 		return m, m.setToast(toastSuccess, "Attached clipboard image")
 	}
@@ -1510,11 +1512,11 @@ func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
 		if msg.fallback != nil && (errors.Is(msg.err, ErrNoClipboardImage) || errors.Is(msg.err, ErrNoClipboardTool)) {
 			return m.updateComposer(*msg.fallback)
 		}
-		return m, m.setToast(toastError, msg.err.Error())
+		return m, m.setToast(toastError, formatError(msg.err))
 	}
 	next, err := m.composer.AttachFile(msg.path)
 	if err != nil {
-		return m, m.setToast(toastError, err.Error())
+		return m, m.setToast(toastError, formatError(err))
 	}
 	m = m.withComposer(next)
 	return m, m.setToast(toastSuccess, "Attached clipboard image")

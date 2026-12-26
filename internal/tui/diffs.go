@@ -185,7 +185,7 @@ func (m Model) applyDiff(msg diffLoadedMsg) Model {
 		next.truncated = msg.diff.Truncated
 	}
 	if err != nil {
-		next.failure = err.Error()
+		next.failure = formatError(err)
 	}
 	next.view = next.view.WithFiles(files)
 	m.diff = &next

@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -11,6 +10,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 func newDoctorCmd(st *rootState) *cobra.Command {
@@ -71,11 +71,11 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					fmt.Fprintln(out, "    - Or install Claude Code (`claude`) or Codex (`codex`) on your PATH")
 				}
 
-				fmt.Fprintf(out, "Orphan Refs:       %d\n", len(report.OrphanCheckpointRefs))
+				fmt.Fprintf(out, "Unused Checkpoints: %d\n", len(report.OrphanCheckpointRefs))
 				for _, ref := range report.OrphanCheckpointRefs {
 					fmt.Fprintf(out, "  - %s (%s)\n", ref.Ref, ref.RepoRoot)
 				}
-				fmt.Fprintf(out, "Orphan Attachments: %d\n", len(report.OrphanAttachments))
+				fmt.Fprintf(out, "Unused Attachments: %d\n", len(report.OrphanAttachments))
 				for _, id := range report.OrphanAttachments {
 					fmt.Fprintf(out, "  - %s\n", id)
 				}
@@ -95,28 +95,30 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(out, "  WARNING [%s]: %s\n", w.Resource, w.Message)
 				}
 				if report.LastPrune != nil {
-					fmt.Fprintf(out, "Last Auto Prune:   %s (outbox=%d, toolItems=%d, saved=%d bytes)\n",
-						report.LastPrune.RanAt.Format("2006-01-02T15:04:05Z"),
-						report.LastPrune.PrunedOutboxRows,
-						report.LastPrune.PrunedToolItems,
-						report.LastPrune.BytesSaved,
+					fmt.Fprintf(out, "Last Cleanup:      %s\n",
+						usererr.FormatDoctorLastPrune(
+							report.LastPrune.RanAt,
+							report.LastPrune.PrunedOutboxRows,
+							report.LastPrune.PrunedToolItems,
+							report.LastPrune.BytesSaved,
+						),
 					)
 				}
 
 				if report.Fix.Applied {
-					fmt.Fprintf(out, "\nFixes Applied:\n")
-					fmt.Fprintf(out, "  VACUUM:                  %v\n", report.Fix.Vacuumed)
-					fmt.Fprintf(out, "  Pruned Queue Rows:       %d\n", report.Fix.PrunedOutboxRows)
-					fmt.Fprintf(out, "  Pruned Checkpoint Refs:  %d\n", report.Fix.PrunedCheckpointRefs)
-					fmt.Fprintf(out, "  Pruned Worktree Repos:   %d\n", report.Fix.PrunedWorktreeRepos)
-					fmt.Fprintf(out, "  Pruned Attachments:      %d\n", report.Fix.PrunedAttachments)
+					fmt.Fprintf(out, "\nMaintenance Applied:\n")
+					fmt.Fprintf(out, "  Database Compacted:      %v\n", report.Fix.Vacuumed)
+					fmt.Fprintf(out, "  Cleaned Queue Items:     %d\n", report.Fix.PrunedOutboxRows)
+					fmt.Fprintf(out, "  Cleaned Checkpoints:     %d\n", report.Fix.PrunedCheckpointRefs)
+					fmt.Fprintf(out, "  Cleaned Worktrees:       %d\n", report.Fix.PrunedWorktreeRepos)
+					fmt.Fprintf(out, "  Cleaned Attachments:     %d\n", report.Fix.PrunedAttachments)
 				}
 				return doctorHealthError(report)
 			})
 		},
 	}
 
-	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Run SQLite VACUUM and prune stale background queue rows, orphan checkpoint refs, and stale worktrees")
+	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Compact the database and clean up stale queue items, unused checkpoints, and stale worktrees")
 	return cmd
 }
 
@@ -124,15 +126,10 @@ func doctorHealthError(report app.DoctorReport) error {
 	if report.Healthy {
 		return nil
 	}
-	var reasons []string
-	if !strings.EqualFold(strings.TrimSpace(report.IntegrityCheck), "ok") {
-		reasons = append(reasons, fmt.Sprintf("database integrity check %q", report.IntegrityCheck))
-	}
-	if !report.Git.Available {
-		reasons = append(reasons, "git is unavailable")
-	}
-	if !slices.ContainsFunc(report.Providers, func(p app.DoctorProviderSummary) bool { return p.Enabled && p.Available }) {
-		reasons = append(reasons, "no enabled providers are available")
+	reasons := report.HealthIssues
+	if len(reasons) == 0 {
+		hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p app.DoctorProviderSummary) bool { return p.Enabled && p.Available })
+		reasons = usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider)
 	}
 	if len(reasons) == 0 {
 		return fmt.Errorf("doctor checks failed")
@@ -141,19 +138,5 @@ func doctorHealthError(report app.DoctorReport) error {
 }
 
 func formatDoctorQueueHealth(counts map[string]int64) string {
-	if len(counts) == 0 {
-		return "healthy (idle)"
-	}
-	parts := make([]string, 0, len(counts))
-	for _, k := range slices.Sorted(maps.Keys(counts)) {
-		parts = append(parts, fmt.Sprintf("%s=%d", k, counts[k]))
-	}
-	summary := strings.Join(parts, ", ")
-	if counts["failed"] > 0 {
-		return fmt.Sprintf("attention needed (%s; run `xocode doctor --fix` to prune stale entries)", summary)
-	}
-	if counts["pending"] > 0 || counts["running"] > 0 {
-		return fmt.Sprintf("active (%s)", summary)
-	}
-	return fmt.Sprintf("healthy (%s)", summary)
+	return usererr.FormatDoctorQueueHealth(usererr.CLI, counts)
 }

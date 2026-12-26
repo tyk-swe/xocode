@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 const (
@@ -149,11 +150,11 @@ func (q Question) AttachFile(path string) (Question, error) {
 	}
 	if q.totalAttachments() >= domain.MaxAttachmentsPerMessage {
 		err := fmt.Errorf("a response takes at most %d attachments", domain.MaxAttachmentsPerMessage)
-		q.warning = err.Error()
+		q.warning = usererr.Format(usererr.TUI, err)
 		return q, err
 	}
 	if err := composer.ValidateAttachmentFile(path); err != nil {
-		q.warning = err.Error()
+		q.warning = usererr.Format(usererr.TUI, err)
 		return q, err
 	}
 	change := q.answers[q.step]
@@ -308,7 +309,7 @@ func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Resu
 			}
 			resolved, err := composer.ResolveAttachPath(rest, q.root)
 			if err != nil {
-				q.warning = err.Error()
+				q.warning = usererr.Format(usererr.TUI, err)
 				return q, Result{Handled: true}
 			}
 			next, err := q.AttachFile(resolved)

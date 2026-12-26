@@ -102,7 +102,7 @@ func (m Model) applySearch(msg searchResult) (Model, tea.Cmd) {
 
 func (m Model) searchNotice() string {
 	if m.search.err != nil {
-		return m.search.err.Error()
+		return formatError(m.search.err)
 	}
 	if m.search.loading {
 		return "Searching conversations…"
