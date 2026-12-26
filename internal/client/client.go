@@ -71,13 +71,14 @@ func currentSSHClientVersion() string {
 }
 
 type Client struct {
-	home     string
-	remote   bool
-	peer     *config.PeerEnvironment
-	tunnel   sshTunnel
-	http     *http.Client
-	mu       sync.RWMutex
-	endpoint rpc.Endpoint
+	home       string
+	remote     bool
+	pathPrefix string
+	peer       *config.PeerEnvironment
+	tunnel     sshTunnel
+	http       *http.Client
+	mu         sync.RWMutex
+	endpoint   rpc.Endpoint
 
 	ensureFn       func(context.Context, string) (*Client, error)
 	nowFn          func() time.Time
@@ -258,6 +259,26 @@ func (c *Client) ensureSSHTunnel(ctx context.Context) error {
 	return nil
 }
 
+func (c *Client) DialPeerProxy(ctx context.Context, peerIdentifier string) (*Client, error) {
+	trimmed := strings.TrimSpace(peerIdentifier)
+	if trimmed == "" {
+		return nil, fmt.Errorf("peer identifier is required")
+	}
+	c.mu.RLock()
+	ep := c.endpoint
+	c.mu.RUnlock()
+	proxied := &Client{
+		remote:     true,
+		pathPrefix: "peer/" + url.PathEscape(trimmed) + "/",
+		http:       newHTTPClient(ep.TLSFingerprint, false),
+		endpoint:   ep,
+	}
+	if err := proxied.connect(ctx); err != nil {
+		proxied.Close()
+		return nil, err
+	}
+	return proxied, nil
+}
 func (c *Client) connect(ctx context.Context) error {
 	var e rpc.Endpoint
 	if c.remote {
@@ -358,7 +379,8 @@ func (c *Client) request(ctx context.Context, e rpc.Endpoint, path string, data 
 }
 
 func (c *Client) requestResponse(ctx context.Context, e rpc.Endpoint, path string, data []byte) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL(path), bytes.NewReader(data))
+	fullPath := c.pathPrefix + strings.TrimPrefix(path, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL(fullPath), bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}

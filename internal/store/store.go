@@ -289,6 +289,7 @@ func (s *Store) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore
 func (s *Store) Usage() *UsageStore                  { return &UsageStore{exec: s.db} }
 func (s *Store) MCPTokens() *MCPTokenStore           { return &MCPTokenStore{exec: s.db} }
 func (s *Store) ToolApprovals() *ToolApprovalStore   { return &ToolApprovalStore{exec: s.db} }
+func (s *Store) PeerLinks() *PeerLinkStore           { return &PeerLinkStore{exec: s.db} }
 
 func (t *Tx) Events() *EventStore                 { return &EventStore{exec: t.tx, insertStmt: t.eventInsertStmt} }
 func (t *Tx) Projections() *ProjectionStore       { return &ProjectionStore{exec: t.tx} }
@@ -303,6 +304,7 @@ func (t *Tx) Usage() *UsageStore                  { return &UsageStore{exec: t.t
 func (t *Tx) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore{exec: t.tx} }
 func (t *Tx) MCPTokens() *MCPTokenStore           { return &MCPTokenStore{exec: t.tx} }
 func (t *Tx) ToolApprovals() *ToolApprovalStore   { return &ToolApprovalStore{exec: t.tx} }
+func (t *Tx) PeerLinks() *PeerLinkStore           { return &PeerLinkStore{exec: t.tx} }
 
 func (s *Store) IntegrityCheck(ctx context.Context) (string, error) {
 	var res string

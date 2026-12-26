@@ -121,6 +121,7 @@ func (a *App) serveTools() error {
 		TextGen:      a.textGen,
 		Config:       a.Config,
 		UpdateConfig: a.UpdateConfig,
+		PeerLinks:    a,
 	})
 }
 

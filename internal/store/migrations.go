@@ -477,6 +477,32 @@ CREATE INDEX IF NOT EXISTS idx_project_tool_approvals_project
 	ON project_tool_approvals (project_id, created_at DESC);
 `,
 	},
+	{
+		version: 19,
+		name:    "peer_links",
+		sql: `
+CREATE TABLE IF NOT EXISTS peer_links (
+	name TEXT PRIMARY KEY,
+	environment_id TEXT NOT NULL DEFAULT '',
+	label TEXT NOT NULL DEFAULT '',
+	candidate_urls_json TEXT NOT NULL,
+	active_url TEXT NOT NULL DEFAULT '',
+	granted_scope TEXT NOT NULL,
+	token_secret_ref TEXT NOT NULL,
+	remote_token_id TEXT NOT NULL DEFAULT '',
+	tls_fingerprint TEXT NOT NULL DEFAULT '',
+	insecure_skip_verify INTEGER NOT NULL DEFAULT 0,
+	status TEXT NOT NULL DEFAULT 'unverified',
+	last_probed_at TEXT,
+	last_error TEXT NOT NULL DEFAULT '',
+	linked_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_environment_id
+	ON peer_links (environment_id)
+	WHERE environment_id != '';
+`,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {

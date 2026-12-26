@@ -1054,21 +1054,18 @@ func (s *rootState) mutateConfig(cmd *cobra.Command, fn func(*config.Config) err
 	if err != nil {
 		return config.Config{}, err
 	}
-	if envName := strings.TrimSpace(s.envName); envName != "" {
-		peer, err := resolvePeerEnvironment(home, envName)
-		if err != nil {
-			return config.Config{}, err
-		}
-		c, err := client.DialRemote(cmd.Context(), peer)
-		if err != nil {
-			return config.Config{}, err
-		}
-		defer c.Close()
-		remoteHome := ""
-		if remoteCfg, cfgErr := c.Config(cmd.Context()); cfgErr == nil {
-			remoteHome = remoteCfg.HomeDir
-		}
-		return mutateConfigWithClient(cmd, c, remoteHome, fn)
+	if strings.TrimSpace(s.envName) != "" {
+		var updated config.Config
+		err := s.withClient(cmd, func(ctx context.Context, c *client.Client) error {
+			remoteHome := ""
+			if remoteCfg, cfgErr := c.Config(ctx); cfgErr == nil {
+				remoteHome = remoteCfg.HomeDir
+			}
+			var mutateErr error
+			updated, mutateErr = mutateConfigWithClient(cmd, c, remoteHome, fn)
+			return mutateErr
+		})
+		return updated, err
 	}
 	return mutateConfig(cmd, home, fn)
 }

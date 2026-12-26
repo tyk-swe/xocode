@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/BurntSushi/toml"
@@ -388,13 +389,30 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.ResetProjectToolApprovals(ctx, in.ProjectID, in.ProviderInstanceID)
 	})
 	handle(mux, rpc.PeerInfo, func(ctx context.Context, _ rpc.Empty) (app.PeerInfo, error) {
-		return a.PeerInfo(), nil
+		info := a.PeerInfo()
+		info.GrantedScope = authScopeFromContext(ctx)
+		info.TokenID = authTokenIDFromContext(ctx)
+		return info, nil
 	})
 	handle(mux, rpc.CreatePairingToken, a.CreatePairingToken)
 	handle(mux, rpc.ListPairingTokens, func(ctx context.Context, _ rpc.Empty) ([]config.PairingToken, error) {
 		return a.ListPairingTokens(ctx), nil
 	})
 	handle(mux, rpc.RevokePairingToken, a.RevokePairingToken)
+	handle(mux, rpc.RevokeCurrentPairingToken, func(ctx context.Context, _ rpc.Empty) (bool, error) {
+		tokenID := authTokenIDFromContext(ctx)
+		if tokenID == "" {
+			return false, fmt.Errorf("current request is not authenticated with a pairing token")
+		}
+		return a.RevokePairingToken(ctx, tokenID)
+	})
+	handle(mux, rpc.ListPeerLinks, a.ListPeerLinks)
+	handle(mux, rpc.AddPeerLink, a.AddPeerLink)
+	handle(mux, rpc.ProbePeerLink, a.ProbePeerLink)
+	handle(mux, rpc.RemovePeerLink, a.RemovePeerLink)
+	handle(mux, rpc.PeerMCPCall, func(ctx context.Context, in domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
+		return a.HandlePeerMCPCall(ctx, authScopeFromContext(ctx), in)
+	})
 	handle(mux, rpc.ExportThreadHandoff, a.ExportThreadHandoff)
 	handle(mux, rpc.ImportThreadHandoff, a.ImportThreadHandoff)
 	handle(mux, rpc.TraceSummary, a.TraceSummary)

@@ -382,6 +382,12 @@ const CreatePairingToken Method[app.CreatePairingTokenInput, app.CreatedPairingT
 const ListPairingTokens Method[Empty, []config.PairingToken] = "ListPairingTokens"
 
 const RevokePairingToken Method[string, bool] = "RevokePairingToken"
+const RevokeCurrentPairingToken Method[Empty, bool] = "RevokeCurrentPairingToken"
+const ListPeerLinks Method[bool, []domain.PeerLink] = "ListPeerLinks"
+const AddPeerLink Method[domain.PeerLinkAddInput, domain.PeerLink] = "AddPeerLink"
+const ProbePeerLink Method[string, domain.PeerLink] = "ProbePeerLink"
+const RemovePeerLink Method[string, domain.PeerLinkRemoveResult] = "RemovePeerLink"
+const PeerMCPCall Method[domain.PeerMCPCallInput, domain.PeerMCPCallResult] = "PeerMCPCall"
 
 const ExportThreadHandoff Method[domain.ThreadID, app.ThreadHandoffBundle] = "ExportThreadHandoff"
 
