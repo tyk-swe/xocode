@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/browser"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -217,13 +218,13 @@ func (m Model) openMCP() (Model, tea.Cmd) {
 		items:   Model.mcpItems,
 		note:    Model.mcpNote,
 	},
-		keyAction("ctrl+t", "test", false, func(m Model, selected string) (Model, tea.Cmd) {
+		keyAction(keymap.DialogTest, "test", false, func(m Model, selected string) (Model, tea.Cmd) {
 			if selected == "" {
 				return m, nil
 			}
 			return m.startMCPTest(selected)
 		}),
-		modelAction("ctrl+r", "refresh", func(m Model) (Model, tea.Cmd) {
+		modelAction(keymap.DialogRefresh, "refresh", func(m Model) (Model, tea.Cmd) {
 			if m.backend == nil {
 				m.mcp.loading = false
 				m.mcp.err = "backend unavailable"
@@ -254,7 +255,7 @@ func (m Model) mcpNote() string {
 		if m.mcp.errorCount > 0 {
 			summary += " · " + pluralize(m.mcp.errorCount, "error")
 		}
-		return summary + " · Enter for actions · ctrl+t to test"
+		return summary + " · Enter for actions · " + keymap.DialogTest + " to test"
 	}
 }
 
@@ -266,7 +267,7 @@ func (m Model) mcpItems() []dialog.Item[intent] {
 		return []dialog.Item[intent]{{
 			Title:       "Failed to load MCP servers",
 			Description: m.mcp.err,
-			Hint:        "ctrl+r to retry",
+			Hint:        keymap.DialogRefresh + " to retry",
 			Disabled:    true,
 		}}
 	}

@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 const (
@@ -143,10 +144,10 @@ func (m Model) openCheckpoints() (Model, tea.Cmd) {
 		})
 	}
 	return m.openList("Checkpoints", dialog.Large, listSource{domains: domainThreadProj, items: Model.checkpointItems},
-		onCheckpoint("alt+r", "revert", func(m Model, cp domain.Checkpoint) (Model, tea.Cmd) {
+		onCheckpoint(keymap.DialogRevert, "revert", func(m Model, cp domain.Checkpoint) (Model, tea.Cmd) {
 			return m.openRollback(cp)
 		}),
-		onCheckpoint("alt+f", "fork", func(m Model, cp domain.Checkpoint) (Model, tea.Cmd) {
+		onCheckpoint(keymap.DialogFork, "fork", func(m Model, cp domain.Checkpoint) (Model, tea.Cmd) {
 			return m, m.forkThreadCmd(ForkThreadInput{
 				SourceThreadID: m.activeThreadID,
 				SourcePoint:    domain.ThreadForkSourcePoint{Type: "checkpoint", CheckpointID: cp.ID},

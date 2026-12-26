@@ -360,9 +360,9 @@ func TestModelsDialogFavoritesPersistAndLead(t *testing.T) {
 	quick := domain.ModelRef{InstanceID: "synth-claude", Model: "sc-quick"}
 	m = leader(t, m, 'm')
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press('b', tea.ModAlt))
+	m = sendKey(t, m, press('s', tea.ModAlt))
 	if !reflect.DeepEqual(fb.favoriteChanges, []favoriteChange{{ref: quick, favorite: true}}) {
-		t.Fatalf("alt+b should star the highlighted model, got %+v", fb.favoriteChanges)
+		t.Fatalf("alt+s should star the highlighted model, got %+v", fb.favoriteChanges)
 	}
 	if line := screenLine(m, "Synth Quick"); !strings.Contains(line, "★") {
 		t.Fatalf("a starred model should show a star, got %q", line)
@@ -381,16 +381,16 @@ func TestModelsDialogFavoritesPersistAndLead(t *testing.T) {
 
 	m = leader(t, m, 'm')
 	m = typeText(t, m, "org/custom-slug-9")
-	m = sendKey(t, m, press('b', tea.ModAlt))
+	m = sendKey(t, m, press('s', tea.ModAlt))
 	if len(fb.favoriteChanges) != 1 {
 		t.Fatalf("a typed model that no provider lists cannot be starred, got %+v", fb.favoriteChanges)
 	}
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = leader(t, m, 'm')
-	m = sendKey(t, m, press('b', tea.ModAlt))
+	m = sendKey(t, m, press('s', tea.ModAlt))
 	if len(fb.favoriteChanges) != 2 || fb.favoriteChanges[1] != (favoriteChange{ref: quick}) || !strings.Contains(screen(m), "No favorites yet") {
-		t.Fatalf("alt+b again should unstar it, got %+v\n%s", fb.favoriteChanges, screen(m))
+		t.Fatalf("alt+s again should unstar it, got %+v\n%s", fb.favoriteChanges, screen(m))
 	}
 }
 
@@ -398,7 +398,7 @@ func TestModelsDialogRefusesToStarACustomModel(t *testing.T) {
 	t.Parallel()
 	fb, m := bootWithSelection(t, domain.ModelSelection{InstanceID: "synth-codex", Model: "custom/private-model"})
 	m = leader(t, m, 'm')
-	m = sendKey(t, m, press('b', tea.ModAlt))
+	m = sendKey(t, m, press('s', tea.ModAlt))
 	if len(fb.favoriteChanges) != 0 || !strings.Contains(screen(m), "Only listed models can be favorites") {
 		t.Fatalf("the current custom model is not in any catalog and cannot be starred, got %+v\n%s", fb.favoriteChanges, screen(m))
 	}
@@ -432,7 +432,7 @@ func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
 	m = leader(t, m, 'm')
 	m = sendKey(t, m, press(tea.KeyDown))
 
-	refreshing, _ := m.Update(press('l', tea.ModAlt))
+	refreshing, _ := m.Update(press('r', tea.ModCtrl))
 	if !strings.Contains(screen(refreshing.(Model)), "Discovering models") {
 		t.Fatalf("expected a discovery indicator:\n%s", screen(refreshing.(Model)))
 	}
@@ -440,7 +440,7 @@ func TestModelsDialogRefreshKeepsTheHighlightedModel(t *testing.T) {
 	updated := syntheticPickerProviders()[0]
 	updated.Models = append([]provider.ModelInfo{{ID: "sc-live-new", DisplayName: "Synth Live New"}}, updated.Models...)
 	fb.discoveredProviders = map[domain.ProviderInstanceID]provider.ProbeResult{updated.InstanceID: updated}
-	m = sendKey(t, m, press('l', tea.ModAlt))
+	m = sendKey(t, m, press('r', tea.ModCtrl))
 	if !strings.Contains(screen(m), "Synth Live New") || strings.Contains(screen(m), "Discovering models") {
 		t.Fatalf("expected the discovered model in the open dialog:\n%s", screen(m))
 	}
@@ -675,7 +675,7 @@ func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
 		}
 	}
 
-	m = sendKey(t, m, press('a', tea.ModCtrl))
+	m = sendKey(t, m, press('a', tea.ModAlt))
 	formView := screen(m)
 	if !strings.Contains(formView, "Add permission rule") {
 		t.Fatalf("expected Add permission rule form, got:\n%s", formView)
@@ -695,8 +695,8 @@ func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEsc))
 	assertScreen(t, m, []string{"Permissions", "allow-go-test"}, nil)
 
-	m = sendKey(t, m, press('d', tea.ModCtrl))
-	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	m = sendKey(t, m, press('x', tea.ModAlt))
 	if slices.ContainsFunc(fb.permissionRules, func(r domain.ResolvedPermissionRule) bool { return r.Rule.Name == "allow-go-test" }) {
 		t.Fatalf("expected allow-go-test to be deleted, remaining: %+v", fb.permissionRules)
 	}
@@ -710,8 +710,8 @@ func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEsc))
 	m = leader(t, m, 'p')
 	m = typeText(t, m, "repo-lint")
-	m = sendKey(t, m, press('d', tea.ModCtrl))
-	m = sendKey(t, m, press('d', tea.ModCtrl))
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	m = sendKey(t, m, press('x', tea.ModAlt))
 	if !strings.Contains(screen(m), "xocode.toml") {
 		t.Fatalf("expected deleting repo rule to explain xocode.toml, got:\n%s", screen(m))
 	}

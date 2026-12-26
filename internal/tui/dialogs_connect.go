@@ -10,6 +10,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 type connectState struct {
@@ -29,7 +30,7 @@ func (m Model) openConnect() (Model, tea.Cmd) {
 		items:   Model.connectItems,
 		note:    Model.connectNote,
 	},
-		modelAction("ctrl+r", "refresh", func(m Model) (Model, tea.Cmd) {
+		modelAction(keymap.DialogRefresh, "refresh", func(m Model) (Model, tea.Cmd) {
 			if m.connect.installing != "" {
 				return m, nil
 			}
@@ -38,7 +39,7 @@ func (m Model) openConnect() (Model, tea.Cmd) {
 			m.bumpDomain(domainConnect)
 			return m, m.loadACPRegistryCmd()
 		}),
-		modelAction("ctrl+d", "doctor", func(m Model) (Model, tea.Cmd) {
+		modelAction(keymap.DialogDoctor, "doctor", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openDoctor()
 		}),
 	)
@@ -66,7 +67,7 @@ func (m Model) connectItems() []dialog.Item[intent] {
 		return []dialog.Item[intent]{{
 			Title:       "Failed to load ACP registry",
 			Description: m.connect.err,
-			Hint:        "ctrl+r to retry",
+			Hint:        keymap.DialogRefresh + " to retry",
 			Disabled:    true,
 		}}
 	}

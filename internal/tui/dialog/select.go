@@ -12,6 +12,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/sahilm/fuzzy"
 
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -189,6 +190,10 @@ func (s Select[I]) WithQueryItems(typed func(query string) []Item[I]) Select[I] 
 func (s Select[I]) WithNote(note string) Select[I] {
 	s.note = note
 	return s
+}
+
+func (s Select[I]) Actions() []Action[I] {
+	return slices.Clone(s.actions)
 }
 
 func (s Select[I]) WithActions(actions []Action[I]) Select[I] {
@@ -466,6 +471,10 @@ func (s Select[I]) visibleFrom(height int) int {
 func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
+		if keymap.IsReservedReadlineKey(msg.String()) {
+			s.armed = confirmation{}
+			break
+		}
 		if i := slices.IndexFunc(s.actions, func(a Action[I]) bool { return a.Key == msg.String() && s.actionAvailable(a) }); i >= 0 {
 			next, result := s.perform(s.actions[i])
 			return next, nil, result

@@ -95,7 +95,7 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 		m = sendKey(t, m, press(tea.KeyBackspace))
 	}
 
-	m = sendKey(t, m, press('t', tea.ModCtrl))
+	m = sendKey(t, m, press('t', tea.ModAlt))
 	assertScreen(t, m, []string{"MCP docs OK (18ms, 3 tools)"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyEnter))
