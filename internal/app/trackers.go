@@ -66,6 +66,7 @@ func (a *App) RemoveProject(ctx context.Context, project domain.Project) error {
 	if err := a.engine.Projects.RemoveProject(ctx, project.ID); err != nil {
 		return err
 	}
+	a.syncVCSWorkspaces(ctx)
 	return a.forgetTrackerToken(project)
 }
 

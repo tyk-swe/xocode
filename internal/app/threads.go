@@ -64,6 +64,7 @@ func (a *App) RegisterProjectWithOptions(ctx context.Context, path string, patch
 	if err != nil {
 		return domain.Project{}, false, err
 	}
+	a.syncVCSWorkspaces(ctx)
 	return updated, created, nil
 }
 
@@ -365,7 +366,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	startFromOrigin := worktree && resolved.DefaultStartFromOrigin.Value
 	title := strings.TrimSpace(in.Title)
 	id := domain.NewCommandID()
-	return Attaching(ctx, a, id, in.AttachmentPaths, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
+	proj, err := Attaching(ctx, a, id, in.AttachmentPaths, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		var initial *domain.InitialMessageInput
 		if strings.TrimSpace(message) != "" || len(files) > 0 {
 			initial = &domain.InitialMessageInput{Text: message, Attachments: files}
@@ -376,6 +377,10 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 			Branch: in.Branch, BaseBranch: in.BaseRef, AdditionalDirs: in.AdditionalDirs, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
 	})
+	if err == nil && strings.TrimSpace(proj.Thread.WorktreePath) != "" {
+		a.syncVCSWorkspaces(ctx)
+	}
+	return proj, err
 }
 
 type MessageInput struct {

@@ -55,8 +55,9 @@ type Store struct {
 
 	privatePaths []string
 
-	locksMu sync.Mutex
-	locks   map[string]*sync.Mutex
+	locksMu          sync.Mutex
+	locks            map[string]*sync.Mutex
+	repoMutationHook func(repoRoot string) func()
 }
 
 func NewStore(privatePaths ...string) *Store {
@@ -69,6 +70,12 @@ func NewStore(privatePaths ...string) *Store {
 		privatePaths:    canonicalizePaths(privatePaths),
 		locks:           make(map[string]*sync.Mutex),
 	}
+}
+
+func (s *Store) SetRepoMutationHook(fn func(repoRoot string) func()) {
+	s.locksMu.Lock()
+	defer s.locksMu.Unlock()
+	s.repoMutationHook = fn
 }
 
 func (s *Store) privateExcludes(repoRoot string) []string {
@@ -92,10 +99,20 @@ func (s *Store) lockRepo(key string) func() {
 		mu = &sync.Mutex{}
 		s.locks[key] = mu
 	}
+	hook := s.repoMutationHook
 	s.locksMu.Unlock()
 
 	mu.Lock()
-	return mu.Unlock
+	var releaseHook func()
+	if hook != nil {
+		releaseHook = hook(key)
+	}
+	return func() {
+		if releaseHook != nil {
+			releaseHook()
+		}
+		mu.Unlock()
+	}
 }
 
 func positiveDuration(d, fallback time.Duration) time.Duration {

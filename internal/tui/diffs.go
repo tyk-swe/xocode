@@ -101,7 +101,7 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 	m.diff = &diffScreen{
 		source:           source,
 		view:             view,
-		revision:         diffRevision(m.activeProj, source),
+		revision:         diffRevision(m.activeProj, source, m.vcsGen),
 		requestID:        requestID,
 		ignoreWhitespace: ignoreWhitespace,
 	}
@@ -196,7 +196,7 @@ func (m Model) applyDiff(msg diffLoadedMsg) Model {
 	return m
 }
 
-func diffRevision(projection *domain.ThreadProjection, source diffSource) string {
+func diffRevision(projection *domain.ThreadProjection, source diffSource, vcsGen uint64) string {
 	if projection == nil || source.kind == diffPR || source.kind == diffTurn || source.kind == diffCommit {
 		return ""
 	}
@@ -214,14 +214,14 @@ func diffRevision(projection *domain.ThreadProjection, source diffSource) string
 			changes++
 		}
 	}
-	return fmt.Sprintf("%s/%d", latest, changes)
+	return fmt.Sprintf("%s/%d/%d", latest, changes, vcsGen)
 }
 
 func (m Model) refreshDiff(force bool) (Model, tea.Cmd) {
 	if m.diff == nil {
 		return m, nil
 	}
-	revision := diffRevision(m.activeProj, m.diff.source)
+	revision := diffRevision(m.activeProj, m.diff.source, m.vcsGen)
 	if !force && revision == m.diff.revision {
 		return m, nil
 	}

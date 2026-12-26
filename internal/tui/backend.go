@@ -27,6 +27,7 @@ const (
 	EventThreadDeleted    EventType = "thread.deleted"
 	EventShellUpdated     EventType = "shell.updated"
 	EventWorkflowUpdated  EventType = "workflow.updated"
+	EventVCSUpdated       EventType = "vcs.updated"
 	EventNotice           EventType = "notice"
 	EventResync           EventType = "resync"
 	EventConnectionStatus EventType = "connection.status"
@@ -71,12 +72,14 @@ type Event struct {
 	ConnectionState ConnectionState `json:",omitempty"`
 	DurableSequence int64
 	ThreadID        domain.ThreadID
-	Projection      *domain.ThreadProjection `json:",omitempty"`
-	Shell           *domain.ThreadShell      `json:",omitempty"`
-	Workflow        *WorkflowOverview        `json:",omitempty"`
-	DomainEvents    []domain.DomainEvent     `json:",omitempty"`
-	Message         string                   `json:",omitempty"`
-	Err             error                    `json:",omitempty"`
+	Projection      *domain.ThreadProjection       `json:",omitempty"`
+	Shell           *domain.ThreadShell            `json:",omitempty"`
+	Workflow        *WorkflowOverview              `json:",omitempty"`
+	Workdir         string                         `json:",omitempty"`
+	GitStatus       *checkpoint.WorkspaceGitStatus `json:",omitempty"`
+	DomainEvents    []domain.DomainEvent           `json:",omitempty"`
+	Message         string                         `json:",omitempty"`
+	Err             error                          `json:",omitempty"`
 }
 
 type CreateThreadInput struct {

@@ -21,6 +21,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usage"
+	"github.com/tyk-swe/xocode/internal/vcs"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -333,6 +334,11 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 	if b.app.notices != nil {
 		noticeCh, unsubNotice = b.app.notices.Subscribe()
 	}
+	var vcsCh <-chan vcs.Update
+	var unsubVCS func()
+	if b.app.vcs != nil {
+		vcsCh, unsubVCS = b.app.SubscribeVCS()
+	}
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {
 		bufSize = tuiSubscribeBuffer
@@ -348,6 +354,9 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 			wfSub.Close()
 			if unsubNotice != nil {
 				unsubNotice()
+			}
+			if unsubVCS != nil {
+				unsubVCS()
 			}
 			<-done
 		})
@@ -416,6 +425,17 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 					continue
 				}
 				enqueue(tui.Event{Type: tui.EventNotice, Message: msg})
+			case upd, ok := <-vcsCh:
+				if !ok {
+					vcsCh = nil
+					continue
+				}
+				status := upd.Status
+				enqueue(tui.Event{
+					Type:      tui.EventVCSUpdated,
+					Workdir:   upd.Workdir,
+					GitStatus: &status,
+				})
 			}
 		}
 	}()

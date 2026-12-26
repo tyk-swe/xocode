@@ -140,6 +140,7 @@ type App struct {
 	githubAccounts  *forge.GitHubAccountResolver
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
+	vcs             *vcsCoordinator
 	prGuides        *forge.GuideRunner
 	textGen         *textgen.Service
 	settlement      *settlementSweeper
@@ -311,6 +312,8 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,
 		forge.WithPollHook(a.pollWorkflowForgeTriggers),
 	)
+	a.vcs = newVCSCoordinator(st, a.engine)
+	a.checkpoints.SetRepoMutationHook(a.vcs.Pause)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
 	a.pruner = newDBPruner(st, func() config.DiagnosticsConfig { return a.Config().Diagnostics })
@@ -334,6 +337,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.workflows.StartTimeoutSweeper(context.Background(), 0)
 	a.scheduler.Start(context.Background())
 	a.prWatcher.Start(context.Background())
+	a.vcs.Start(context.Background())
 	ready = true
 	return a, nil
 }
@@ -363,6 +367,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.prWatcher != nil {
 			a.prWatcher.Close()
+		}
+		if a.vcs != nil {
+			a.vcs.Close()
 		}
 		if a.scheduler != nil {
 			a.scheduler.Close()
