@@ -47,7 +47,7 @@ func (m Model) handleInitCommand(sc SlashCommand) (Model, tea.Cmd) {
 				{Label: "Overwrite", Hint: "replace AGENTS.md", Destructive: true, Intent: func(m Model) (Model, tea.Cmd) {
 					overwritten, overwriteErr := config.ScaffoldProjectInstructions(targetDir, true)
 					if overwriteErr != nil {
-						return m, m.setToast(toastError, overwriteErr.Error())
+						return m, m.setToast(toastError, formatError(overwriteErr))
 					}
 					return m, m.setToast(toastSuccess, "Overwrote "+overwritten.Path)
 				}},
@@ -56,7 +56,7 @@ func (m Model) handleInitCommand(sc SlashCommand) (Model, tea.Cmd) {
 		return m.pushDialog(confirm), nil
 	}
 	if err != nil {
-		return m, m.setToast(toastError, err.Error())
+		return m, m.setToast(toastError, formatError(err))
 	}
 
 	action := "Created "
@@ -129,7 +129,7 @@ func renderRulesBody(m Model, width int, resolved config.ResolvedInstructions, r
 		summaryRows = append(summaryRows, statusRow{"Truncation", detail})
 	}
 	if resolveErr != nil {
-		summaryRows = append(summaryRows, statusRow{"Error", resolveErr.Error()})
+		summaryRows = append(summaryRows, statusRow{"Error", formatError(resolveErr)})
 	}
 
 	lines := renderStatusSections(m, width, []statusSection{{title: "Active Rules", rows: summaryRows}})

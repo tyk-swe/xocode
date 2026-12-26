@@ -407,6 +407,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.PersistentFlags().StringVar(&st.homeDir, "home", "", "Override xocode home directory (default $XOCODE_HOME or ~/.xocode)")
 	root.PersistentFlags().StringVar(&st.envName, "env", "", "Connect to a linked remote peer environment instead of the local server")
 	root.PersistentFlags().BoolVar(&st.asJSON, "json", false, "Emit machine-readable JSON output")
+	root.PersistentFlags().Bool("debug", false, "Include raw technical details in error output")
 
 	root.AddCommand(
 		newPRCmd(st),

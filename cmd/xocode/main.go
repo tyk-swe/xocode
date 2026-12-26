@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 func main() {
@@ -38,10 +41,42 @@ func main() {
 		cli.WithTUIRunner(runTUI),
 		cli.WithInteractiveCheck(cli.IsInteractiveTTY),
 	); err != nil {
-		if _, ok := errors.AsType[*cli.InputRequiredError](err); ok {
-			os.Exit(2)
-		}
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		os.Exit(writeCLIError(os.Stderr, err, debugEnabled(os.Args[1:], os.Getenv)))
 	}
+}
+
+func writeCLIError(stderr io.Writer, err error, debug bool) int {
+	if err == nil {
+		return 0
+	}
+	if _, ok := errors.AsType[*cli.InputRequiredError](err); ok {
+		return 2
+	}
+	formatted := usererr.Format(usererr.CLI, err)
+	fmt.Fprintf(stderr, "error: %s\n", formatted)
+	if debug {
+		raw := strings.TrimSpace(err.Error())
+		if raw != "" && raw != formatted {
+			fmt.Fprintf(stderr, "debug: %s\n", raw)
+		}
+	}
+	return 1
+}
+
+func debugEnabled(args []string, getenv func(string) string) bool {
+	if getenv != nil {
+		v := strings.ToLower(strings.TrimSpace(getenv("XOCODE_DEBUG")))
+		if v != "" && v != "0" && v != "false" {
+			return true
+		}
+	}
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "--debug" || arg == "--debug=true" || arg == "--debug=1" {
+			return true
+		}
+	}
+	return false
 }

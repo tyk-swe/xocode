@@ -1,0 +1,223 @@
+package usererr
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
+)
+
+func TestFormatOrchestratorSentinelsBySurface(t *testing.T) {
+	t.Parallel()
+
+	tuiSlashTokens := []string{"/stop", "/archive", "/project", "/checkpoints", "/models", "/mode", "/permissions", "/connect"}
+
+	cases := []struct {
+		name    string
+		err     error
+		wantTUI string
+		wantCLI string
+	}{
+		{
+			name:    "active run",
+			err:     orchestrator.ErrActiveRunInProgress,
+			wantTUI: "/stop",
+			wantCLI: "xocode thread stop",
+		},
+		{
+			name:    "thread archived",
+			err:     orchestrator.ErrThreadArchived,
+			wantTUI: "/archive",
+			wantCLI: "xocode thread unarchive",
+		},
+		{
+			name:    "project not found",
+			err:     orchestrator.ErrProjectNotFound,
+			wantTUI: "/project add",
+			wantCLI: "xocode project add",
+		},
+		{
+			name:    "checkpoint not found",
+			err:     orchestrator.ErrCheckpointNotFound,
+			wantTUI: "/checkpoints",
+			wantCLI: "xocode checkpoint list",
+		},
+		{
+			name:    "capability unsupported",
+			err:     orchestrator.ErrCapabilityUnsupported,
+			wantTUI: "/models",
+			wantCLI: "xocode provider list",
+		},
+		{
+			name:    "invalid mode",
+			err:     orchestrator.ErrInvalidMode,
+			wantTUI: "/mode",
+			wantCLI: "xocode --help",
+		},
+		{
+			name:    "policy error with detail",
+			err:     &orchestrator.PolicyError{Err: orchestrator.ErrActiveRunInProgress, Detail: "orchestrator: wait for current turn"},
+			wantTUI: "wait for current turn",
+			wantCLI: "xocode thread stop",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			gotTUI := Format(TUI, tc.err)
+			if !strings.Contains(gotTUI, tc.wantTUI) {
+				t.Fatalf("Format(TUI, %v) = %q, want substring %q", tc.err, gotTUI, tc.wantTUI)
+			}
+			if strings.Contains(gotTUI, "orchestrator:") {
+				t.Fatalf("Format(TUI, %v) = %q, must not contain internal prefix", tc.err, gotTUI)
+			}
+
+			gotCLI := Format(CLI, tc.err)
+			if !strings.Contains(gotCLI, tc.wantCLI) {
+				t.Fatalf("Format(CLI, %v) = %q, want substring %q", tc.err, gotCLI, tc.wantCLI)
+			}
+			if strings.Contains(gotCLI, "orchestrator:") {
+				t.Fatalf("Format(CLI, %v) = %q, must not contain internal prefix", tc.err, gotCLI)
+			}
+			for _, slash := range tuiSlashTokens {
+				if strings.Contains(gotCLI, slash) {
+					t.Fatalf("Format(CLI, %v) = %q, must not leak TUI slash command %q", tc.err, gotCLI, slash)
+				}
+			}
+		})
+	}
+}
+
+func TestFormatTransportACPConfigAndInternalErrors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		surface Surface
+		err     error
+		want    string
+		forbid  string
+	}{
+		{
+			name:    "context canceled",
+			surface: CLI,
+			err:     context.Canceled,
+			want:    "Request cancelled.",
+		},
+		{
+			name:    "context deadline exceeded",
+			surface: TUI,
+			err:     context.DeadlineExceeded,
+			want:    "Request timed out",
+		},
+		{
+			name:    "server stopped CLI",
+			surface: CLI,
+			err:     errors.New("xocode server is not running"),
+			want:    "xocode server status",
+		},
+		{
+			name:    "server 503",
+			surface: TUI,
+			err:     errors.New("xocode server pr/action: 503 Service Unavailable"),
+			want:    "temporarily unavailable",
+			forbid:  "pr/action",
+		},
+		{
+			name:    "acp missing runner",
+			surface: TUI,
+			err:     errors.New("acp registry: Demo runs through npx, which is not on PATH"),
+			want:    "Install the required tool",
+			forbid:  "acp registry:",
+		},
+		{
+			name:    "acp unsupported platform CLI",
+			surface: CLI,
+			err:     errors.New("acp registry: demo has no distribution for linux-arm64"),
+			want:    "xocode provider registry",
+			forbid:  "/connect",
+		},
+		{
+			name:    "acp checksum mismatch",
+			surface: TUI,
+			err:     errors.New("acp registry: install demo 1.0: the archive's SHA-256 is aaa, but the registry lists bbb"),
+			want:    "checksum verification",
+			forbid:  "acp registry:",
+		},
+		{
+			name:    "config conflict",
+			surface: CLI,
+			err:     config.ErrConfigConflict,
+			want:    "Configuration changed while saving",
+		},
+		{
+			name:    "config parse error",
+			surface: CLI,
+			err:     errors.New("parse config /tmp/config.toml: unknown config keys: foo"),
+			want:    "Invalid configuration file (unknown config keys: foo)",
+			forbid:  "parse config",
+		},
+		{
+			name:    "permission denied",
+			surface: TUI,
+			err:     fmt.Errorf("open /secret: %w", os.ErrPermission),
+			want:    "Permission denied",
+		},
+		{
+			name:    "doctor vacuum internal prefix",
+			surface: CLI,
+			err:     errors.New("doctor vacuum: disk full"),
+			want:    "Could not compact the database (disk full)",
+			forbid:  "doctor vacuum:",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := Format(tc.surface, tc.err)
+			if !strings.Contains(got, tc.want) {
+				t.Fatalf("Format(%v, %v) = %q, want substring %q", tc.surface, tc.err, got, tc.want)
+			}
+			if tc.forbid != "" && strings.Contains(got, tc.forbid) {
+				t.Fatalf("Format(%v, %v) = %q, must not contain %q", tc.surface, tc.err, got, tc.forbid)
+			}
+		})
+	}
+}
+
+func TestDoctorPresentationHelpers(t *testing.T) {
+	t.Parallel()
+
+	issues := DoctorHealthIssues("corrupt", false, false)
+	if len(issues) != 3 {
+		t.Fatalf("expected 3 health issues, got %v", issues)
+	}
+
+	tuiQueue := FormatDoctorQueueHealth(TUI, map[string]int64{"failed": 2})
+	if !strings.Contains(tuiQueue, "press f") || strings.Contains(tuiQueue, "xocode doctor") {
+		t.Fatalf("unexpected TUI queue health: %q", tuiQueue)
+	}
+
+	cliQueue := FormatDoctorQueueHealth(CLI, map[string]int64{"failed": 2})
+	if !strings.Contains(cliQueue, "xocode doctor --fix") {
+		t.Fatalf("unexpected CLI queue health: %q", cliQueue)
+	}
+
+	prune := FormatDoctorLastPrune(time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC), 5, 3, 2048)
+	for _, forbid := range []string{"outbox=", "toolItems="} {
+		if strings.Contains(prune, forbid) {
+			t.Fatalf("FormatDoctorLastPrune(%q) must not contain %q", prune, forbid)
+		}
+	}
+	if !strings.Contains(prune, "5 queue items, 3 tool outputs, 2048 bytes saved") {
+		t.Fatalf("unexpected FormatDoctorLastPrune: %q", prune)
+	}
+}

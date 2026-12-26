@@ -234,7 +234,7 @@ func (m Model) exportThreadCmd(path, content string, allowOverwrite bool) tea.Cm
 
 func (m Model) finishExport(msg threadExportedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
-		return m, m.setToast(toastError, "Export failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("Export failed", msg.err))
 	}
 	return m, m.setToast(toastSuccess, "Exported thread to "+msg.path)
 }

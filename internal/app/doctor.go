@@ -16,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 type OrphanCheckpointRef struct {
@@ -60,6 +61,7 @@ type DoctorReport struct {
 	DBSizeBytes          int64                   `json:"dbSizeBytes"`
 	IntegrityCheck       string                  `json:"integrityCheck"`
 	Healthy              bool                    `json:"healthy"`
+	HealthIssues         []string                `json:"healthIssues,omitempty"`
 	Git                  DoctorGitStatus         `json:"git"`
 	Providers            []DoctorProviderSummary `json:"providers"`
 	ProjectCount         int                     `json:"projectCount"`
@@ -111,7 +113,8 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p DoctorProviderSummary) bool {
 		return p.Enabled && p.Available
 	})
-	report.Healthy = strings.EqualFold(strings.TrimSpace(integrity), "ok") && report.Git.Available && hasAvailableProvider
+	report.HealthIssues = usererr.DoctorHealthIssues(integrity, report.Git.Available, hasAvailableProvider)
+	report.Healthy = len(report.HealthIssues) == 0
 
 	db := a.store.DB()
 	_ = db.QueryRowContext(ctx, "SELECT COUNT(*) FROM projects WHERE deleted_at IS NULL").Scan(&report.ProjectCount)
@@ -327,6 +330,25 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 	for k, v := range report.OutboxCounts {
 		outbox[k] = v
 	}
+	hostWarnings := make([]tui.DoctorResourceWarning, len(report.Host.Warnings))
+	for i, w := range report.Host.Warnings {
+		hostWarnings[i] = tui.DoctorResourceWarning{
+			Resource: w.Resource,
+			Severity: w.Severity,
+			Message:  w.Message,
+		}
+	}
+	var lastPrune *tui.DoctorPruneSummary
+	if report.LastPrune != nil {
+		lastPrune = &tui.DoctorPruneSummary{
+			RanAt:            report.LastPrune.RanAt,
+			PrunedOutboxRows: report.LastPrune.PrunedOutboxRows,
+			PrunedThreads:    report.LastPrune.PrunedThreads,
+			PrunedToolItems:  report.LastPrune.PrunedToolItems,
+			PrunedEvents:     report.LastPrune.PrunedEvents,
+			BytesSaved:       report.LastPrune.BytesSaved,
+		}
+	}
 	return tui.DoctorReport{
 		HomeDir:        report.HomeDir,
 		ConfigPath:     report.ConfigPath,
@@ -334,6 +356,7 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 		DBSizeBytes:    report.DBSizeBytes,
 		IntegrityCheck: report.IntegrityCheck,
 		Healthy:        report.Healthy,
+		HealthIssues:   slices.Clone(report.HealthIssues),
 		Git: tui.DoctorGitStatus{
 			Available: report.Git.Available,
 			Version:   report.Git.Version,
@@ -352,6 +375,19 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 		PendingWorkflowAsks:  report.PendingWorkflowAsks,
 		OrphanCheckpointRefs: orphans,
 		OrphanAttachments:    slices.Clone(report.OrphanAttachments),
+		Host: tui.DoctorHostHealth{
+			SampledAt:            report.Host.SampledAt,
+			CPUCores:             report.Host.CPUCores,
+			CPULoad1m:            report.Host.CPULoad1m,
+			MemoryTotalBytes:     report.Host.MemoryTotalBytes,
+			MemoryAvailableBytes: report.Host.MemoryAvailableBytes,
+			MemoryUsedPercent:    report.Host.MemoryUsedPercent,
+			DiskTotalBytes:       report.Host.DiskTotalBytes,
+			DiskAvailableBytes:   report.Host.DiskAvailableBytes,
+			DiskUsedPercent:      report.Host.DiskUsedPercent,
+			Warnings:             hostWarnings,
+		},
+		LastPrune: lastPrune,
 		Fix: tui.DoctorFixSummary{
 			Applied:              report.Fix.Applied,
 			Vacuumed:             report.Fix.Vacuumed,

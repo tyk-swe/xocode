@@ -308,4 +308,11 @@ func TestPruneNowTraceSummaryAndOTLPExport(t *testing.T) {
 	if report.Host.CPUCores <= 0 || report.LastPrune == nil {
 		t.Fatalf("expected Host and LastPrune in DoctorReport, got %+v", report)
 	}
+	tuiReport := app.DoctorReportForTUI(report)
+	if tuiReport.Host.CPUCores != report.Host.CPUCores || tuiReport.LastPrune == nil || tuiReport.LastPrune.PrunedToolItems != report.LastPrune.PrunedToolItems {
+		t.Fatalf("expected DoctorReportForTUI to preserve Host and LastPrune, got %+v", tuiReport)
+	}
+	if len(tuiReport.HealthIssues) != len(report.HealthIssues) {
+		t.Fatalf("expected DoctorReportForTUI to preserve HealthIssues (%v), got %v", report.HealthIssues, tuiReport.HealthIssues)
+	}
 }

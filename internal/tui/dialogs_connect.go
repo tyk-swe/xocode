@@ -132,8 +132,8 @@ func (m Model) applyACPRegistryLoaded(msg acpRegistryLoadedMsg) (Model, tea.Cmd)
 	m.connect.loading = false
 	m.bumpDomain(domainConnect)
 	if msg.err != nil {
-		m.connect.err = msg.err.Error()
-		return m, m.setToast(toastError, "ACP registry: "+msg.err.Error())
+		m.connect.err = formatError(msg.err)
+		return m, m.setToast(toastError, formatErrorWithContext("ACP registry", msg.err))
 	}
 	m.connect.err = ""
 	m.connect.agents = msg.agents
@@ -144,7 +144,7 @@ func (m Model) applyACPAgentInstalled(msg acpAgentInstalledMsg) (Model, tea.Cmd)
 	m.connect.installing = ""
 	m.bumpDomain(domainConnect)
 	if msg.err != nil {
-		return m, m.setToast(toastError, "Install failed: "+msg.err.Error())
+		return m, m.setToast(toastError, formatErrorWithContext("Install failed", msg.err))
 	}
 	for i := range m.connect.agents {
 		if m.connect.agents[i].ID == msg.agentID {

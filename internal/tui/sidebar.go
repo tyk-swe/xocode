@@ -46,7 +46,7 @@ type gitState struct {
 
 func newGitState(status checkpoint.WorkspaceGitStatus, err error) gitState {
 	if err != nil {
-		return gitState{err: err.Error()}
+		return gitState{err: formatError(err)}
 	}
 	return gitState{status: &status}
 }
