@@ -424,29 +424,59 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.PersistentFlags().BoolVar(&st.asJSON, "json", false, "Emit machine-readable JSON output")
 	root.PersistentFlags().Bool("debug", false, "Include raw technical details in error output")
 
-	root.AddCommand(
+	const (
+		groupCore       = "core"
+		groupAutomation = "automation"
+		groupSettings   = "settings"
+		groupServer     = "server"
+	)
+
+	root.AddGroup(
+		&cobra.Group{ID: groupCore, Title: "Core workflows:"},
+		&cobra.Group{ID: groupAutomation, Title: "Automation and tools:"},
+		&cobra.Group{ID: groupSettings, Title: "Providers and settings:"},
+		&cobra.Group{ID: groupServer, Title: "Server and environments:"},
+	)
+
+	addGrouped := func(groupID string, cmds ...*cobra.Command) {
+		for _, c := range cmds {
+			c.GroupID = groupID
+			root.AddCommand(c)
+		}
+	}
+
+	addGrouped(groupCore,
+		newThreadCmd(st),
+		newProjectCmd(st),
+		newCheckpointCmd(st),
 		newPRCmd(st),
-		newGitCmd(st),
 		newIssueCmd(st),
+		newGitCmd(st),
+	)
+	addGrouped(groupAutomation,
+		newWorkflowCmd(st),
 		newScheduleCmd(st),
-		newServeCmd(st),
+		newMCPCmd(st),
+	)
+	addGrouped(groupSettings,
+		newProviderCmd(st),
+		newConfigCmd(st),
+		newPolicyCmd(st),
+		newUsageCmd(st),
+		newDoctorCmd(st),
+		newTriageCmd(st),
+		newVersionCmd(st),
+	)
+	addGrouped(groupServer,
 		newServerCmd(st),
+		newServeCmd(st),
 		newServiceCmd(st),
 		newPairCmd(st),
 		newEnvironmentCmd(st),
 		newTraceCmd(st),
-		newProjectCmd(st),
-		newThreadCmd(st),
-		newCheckpointCmd(st),
-		newWorkflowCmd(st),
-		newProviderCmd(st),
-		newUsageCmd(st),
-		newConfigCmd(st),
-		newPolicyCmd(st),
-		newMCPCmd(st),
-		newDoctorCmd(st),
-		newTriageCmd(st),
-		newVersionCmd(st),
+	)
+
+	root.AddCommand(
 		newSSHHelperCmd(st),
 		newMCPBridgeCmd(),
 		newACPMCPCallCmd(),

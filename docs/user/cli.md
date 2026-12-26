@@ -3,7 +3,9 @@
 Global flags available on every command:
 
 - `--home <dir>`: Override the xocode home directory (default `$XOCODE_HOME` or `~/.xocode`).
+- `--env <name>`: Connect to a linked remote peer environment instead of the local server.
 - `--json`: Emit machine-readable JSON output. Without `--json`, commands print concise human-readable summaries or tables, and pagination hints are written to stderr so stdout stays clean for piping.
+- `--debug`: Include raw technical details in error output.
 
 Run `xocode --help` or `xocode <command> --help` for full flags.
 
@@ -19,7 +21,7 @@ Use `-c` or `--continue` to resume the most recently updated thread in the resol
 
 See [Interactive TUI](./tui.md) for layout, keybindings, and slash commands.
 
-## Local server
+## Local server, services, and remote environments
 
 ```text
 xocode server status
@@ -27,7 +29,18 @@ xocode server start
 xocode server logs
 xocode server stop
 xocode server restart
-xocode serve
+xocode serve [--host <host>] [--port <port>] [--tls-cert <path>] [--tls-key <path>] [--allow-origin <origin>]...
+xocode service install [--host <host>] [--port <port>] [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
+xocode service status|restart|uninstall [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
+xocode service protect [--host <host>] [--port <port>] [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
+xocode pair [--scope <read-only|operate|full-access>] [--label <text>] [--ttl <duration>] [--url <url>]
+xocode pair list
+xocode pair revoke <token-id>
+xocode environment link <name> (--url <url>... --token <token> [--fingerprint <sha256>] [--scope <scope>] [--insecure] [--no-verify] | --ssh <target> [--remote-home <dir>] [--binary-url <url>])  (alias: env)
+xocode environment list [--probe]
+xocode environment probe <name-or-env-id>
+xocode environment unlink <name-or-env-id>
+xocode trace summary [--project <id-or-path>] [--thread <id>] [--since <duration>] [--export] [--otlp-endpoint <url>]
 ```
 
 See [Local server and diagnostics](./server.md).
@@ -35,11 +48,32 @@ See [Local server and diagnostics](./server.md).
 ## Projects
 
 ```text
-xocode project add <path> [--title <name>]
+xocode project add <path> [--title <name>] [--track <path>]... [--ignore-repo <pattern>]...
+                          [--worktree-base <dir>] [--worktree-branch-template <tmpl>]
+                          [--worktree-submodules <none|init|recursive>] [--worktree-sparse-patterns <path>]
+                          [--worktree-layout-hook <cmd>] [--worktree-cleanup-enabled]
+                          [--worktree-cleanup-inactive-days <n>] [--worktree-cleanup-settled]
+                          [--worktree-cleanup-merged-pr] [--worktree-cleanup-protect-dirty]
+xocode project init [path] [--force]
+xocode project config <id-or-path> [--title <name>] [--track <path>]... [--untrack <path>]...
+                                   [--ignore-repo <pattern>]... [--unignore-repo <pattern>]...
+                                   [--workflow-triggers] [--worktree-base <dir>] [--worktree-branch-template <tmpl>]
+                                   [--worktree-submodules <none|init|recursive>] [--worktree-sparse-patterns <path>]
+                                   [--worktree-layout-hook <cmd>] [--worktree-cleanup-enabled]
+                                   [--worktree-cleanup-inactive-days <n>] [--worktree-cleanup-settled]
+                                   [--worktree-cleanup-merged-pr] [--worktree-cleanup-protect-dirty]
 xocode project list
-xocode project remove <id-or-path>          (aliases: rm, delete)
-xocode project tracker linear <project> --team <key>
-xocode project tracker jira <project> --site <site> --project <key> --email <email>
+xocode project show [id-or-path]
+xocode project set <id-or-path> [--title <name>] [--provider <id>] [--model <id> | --clear-model]
+                                [--use-worktree | --clear-use-worktree]
+                                [--start-from-origin | --clear-start-from-origin]
+xocode project trust [id-or-path] [--revoke]
+xocode project script list [id-or-path]                     (alias: ls)
+xocode project script add <id-or-path> --name <name> --command <cmd> [--setup] [--settle] [--async] [--stop-on-settle] [--replace]
+xocode project script remove <id-or-path> <name>            (aliases: rm, delete)
+xocode project remove <id-or-path>                          (aliases: rm, delete)
+xocode project tracker linear <project> --team <key> [--additional-scope <key>]...
+xocode project tracker jira <project> --site <site> --project <key> --email <email> [--additional-scope <key>]...
 xocode project tracker clear <project>
 ```
 
@@ -50,7 +84,7 @@ See [Pull requests, checks and issues](./source-control.md#linear-and-jira-cloud
 ```text
 xocode thread start [prompt|-] [--project <id|path> | --scratch] [--provider <id>] [--model <id>]
                                [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
-                               [--mode <runtime-mode>] [--interaction <default|plan>]
+                               [--permissions <runtime-mode>] [--interaction <default|plan>]
                                [--worktree] [--branch <name>] [--base <ref>]
                                [--title <title>] [--attach <path>]... [-f <file>]
                                [--wait=false | --output-only] [-q]
@@ -60,6 +94,8 @@ xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--attach <path>]... [-f <file>]
                                            [--wait=false | --output-only] [-q]
 xocode thread list [--project <id|path>] [--all | --archived]
+xocode thread sessions --provider <id> [--project <id|path>] [--cwd <dir>]
+xocode thread import <native-session-id> --provider <id> [--project <id|path>] [--cwd <dir>] [--title <title>] [--model <id>] [--mode <runtime-mode>] [--interaction <default|plan>]
 xocode thread open <thread-id>
 xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived | --all] [--limit <n>] [--offset <n>]
 xocode thread snooze <thread-id> --until <time-or-duration>
@@ -68,7 +104,8 @@ xocode thread show <thread-id>
 xocode thread export <thread-id> [--format <markdown|md|json>] [--output <path>] [--include-tools] [--include-thoughts]
 xocode thread rename <thread-id> <title>
 xocode thread move <thread-id> --project <id|path> [--directory <path>]
-xocode thread mode <thread-id> [--mode <runtime-mode>] [--interaction <default|plan>]
+xocode thread handoff <thread-id> <peer-env> [--project <id|title>] [--worktree] [--branch <name>]
+xocode thread mode <thread-id> [--permissions <runtime-mode>] [--interaction <default|plan>]
 xocode thread auto-settle <thread-id> <never|default>
 xocode thread archive <thread-id>
 xocode thread unarchive <thread-id>
@@ -92,14 +129,15 @@ xocode thread queue cancel <thread-id> <run-id>
 
 When `thread start`, `thread send`, `thread retry`, `thread queue resume`, `thread queue start`, `workflow run`, `workflow resume`, `workflow signal`, `workflow withdraw`, or `workflow answer --resume` waits with `--json` and work blocks on an approval or question, the command exits with status 2 and prints JSON with `status` set to `needs_input` and the pending `request`. Use `request.threadId` and `request.id` to respond, including when a child thread or workflow step needs input. The server keeps the work alive. Without `--json`, the command streams progress to stderr, prints approval or answer instructions, and keeps waiting.
 
-A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates and status lines on stderr. Mode flags (`--mode`, `--interaction`, and `config set runtime_mode` or `interaction_mode`) accept both canonical values and friendly labels case-insensitively (`supervised` or `approval`, `auto-edits` or `auto-edit`, `auto`, `full`, `build`, `plan`). Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
+A prompt of `-`, or `-f -`, is read from stdin, and `-f <file>` reads it from a file. `--output-only` prints only the final reply, and `-q` hides progress updates and status lines on stderr. Mode flags (`--permissions` or its alias `--mode`, `--interaction`, and `config set runtime_mode` or `interaction_mode`) accept both canonical values and friendly labels case-insensitively (`supervised` or `approval`, `auto-edits` or `auto-edit`, `auto`, `full`, `build`, `plan`). Both `thread start` and `thread send` also accept the repeatable context flags (`--ref-file`, `--ref-thread`, `--ref-project`, `--ref-model`, `--ref-pr`, `--skill`, `--expand-skill`, `--quote`, `--diff-comment`) described in [Interactive TUI](./tui.md#prompt-context-and-private-feedback). See [Working with threads](./threads.md) for queueing, steering, merge-back, search, snooze, and settlement behavior.
 
 ## Checkpoints
 
 ```text
 xocode checkpoint list <thread-id>
 xocode checkpoint diff <thread-id> [--checkpoint <id|ordinal>] [--full] [--stat]
-xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal> [--force] [--no-files] [-q]
+xocode checkpoint rollback <thread-id> <checkpoint-id|ordinal> [--force] [--no-files | --files-only] [-q]
+xocode checkpoint redo <thread-id> [--force] [-q]
 ```
 
 See [Checkpoints and worktrees](./checkpoints.md).
@@ -139,13 +177,17 @@ xocode pr generate|guide <pr>
 xocode pr checks list <pr> [--cursor <n>]
 xocode pr checks logs <pr> [--check <name>] [--tail <lines>]
 xocode pr checks rerun <pr> [--check <name>]
-xocode issue search [query] [--state <state>] [--limit <n>] [--cursor <n>]
-xocode issue show <issue>
-xocode issue create --title <title> [--body <text>] [--label <name>] [--assignee <user>]
-xocode issue comment <issue> --body <text> [--internal]
-xocode issue transition <issue> --state <state>
+xocode issue search [query] [--state <state>] [--tracker <name>] [--scope <key>] [--limit <n>] [--cursor <n>]
+xocode issue show <issue> [--tracker <name>] [--scope <key>]
+xocode issue create --title <title> [--body <text>] [--label <name>] [--assignee <user>] [--tracker <name>] [--scope <key>]
+xocode issue edit <issue> [--title <title>] [--body <text>] [--label <name>] [--assignee <user>] [--tracker <name>] [--scope <key>]  (alias: update)
+xocode issue comment <issue> --body <text> [--internal] [--tracker <name>] [--scope <key>]
+xocode issue transition <issue> --state <state> [--tracker <name>] [--scope <key>]
 xocode issue linked --thread <id>
 xocode issue link|unlink <issue> --thread <id>
+xocode git commit-message [--staged] [--project <id-or-path> | --thread <id>]       (aliases: commit-msg, commit)
+xocode git branch-name [description] [--project <id-or-path> | --thread <id>]       (alias: branch)
+xocode git pr-copy [--base <branch>] [--head <ref>] [--project <id-or-path> | --thread <id>]
 ```
 
 See [Pull requests, checks and issues](./source-control.md).
@@ -156,8 +198,8 @@ See [Pull requests, checks and issues](./source-control.md).
 xocode workflow store list [--prefix <prefix>]
 xocode workflow store get|delete <key>
 xocode workflow store set <key> <json-value>
-xocode workflow hooks [list] [--project <id|path>] [--reveal]
-xocode workflow hooks reveal <workflow> <hook> [--project <id|path>]
+xocode workflow webhooks [list] [--project <id|path>] [--reveal]  (alias: hooks)
+xocode workflow webhooks reveal <workflow> <webhook> [--project <id|path>]
 xocode workflow defs [--project <id|path>]
 xocode workflow run <name-or-yaml-path> [--project <id|path>] [--input k=v ...] [--key <dedupe-key>] [--tag <tag>] [--subject <text>] [-q]
 xocode workflow list [--project <id|path>] [--status <status>] [--tag <tag>] [--subject <text>]
@@ -174,7 +216,32 @@ Workflow execution commands stream step transitions and active thread tool progr
 
 See [Workflows](./workflows.md).
 
-## Providers, configuration, and diagnostics
+## MCP servers and tool approvals
+
+```text
+xocode mcp add <name> [--transport <stdio|http>] [--command <cmd>] [--arg <arg>]... [--url <url>]
+                      [--project <id-or-path>] [--env K=V]... [--env-secret K=V]... [--env-secret-ref K=REF]...
+                      [--header K=V]... [--header-secret K=V]... [--header-secret-ref K=REF]... [--header-prefix K=PREFIX]...
+                      [--oauth] [--oauth-client-id <id>] [--oauth-client-secret <secret> | --oauth-client-secret-ref <ref>]
+                      [--disabled] [-- <command-args>...]
+xocode mcp list [--project <id-or-path> | --thread <id>]
+xocode mcp get <name> [--project <id-or-path> | --thread <id>]
+xocode mcp remove <name> [--project <id-or-path> | --thread <id>]           (alias: rm)
+xocode mcp enable|disable <name> [--project <id-or-path> | --thread <id>]
+xocode mcp test <name> [--project <id-or-path> | --thread <id>] [--timeout <duration>]
+xocode mcp auth login <name> [--project <id-or-path> | --thread <id>] [--scope <scope>]... [--redirect-url <url>]
+                             [--no-browser] [--code <code>] [--timeout <duration>]
+xocode mcp auth logout|status <name> [--project <id-or-path> | --thread <id>]
+xocode mcp url
+xocode mcp token create [--scope <read-only|workspace-write|full-access>] [--label <text>] [--days <n>]
+xocode mcp token list [--all]
+xocode mcp token revoke <token-id>
+xocode mcp approval list [--project <id-or-path>] [--provider <id>]         (alias: approvals)
+xocode mcp approval revoke <tool-name> --provider <id> [--project <id-or-path>]
+xocode mcp approval reset [--project <id-or-path>] [--provider <id>]
+```
+
+## Providers, usage, configuration, and diagnostics
 
 ```text
 xocode provider list
@@ -188,10 +255,17 @@ xocode provider install <agent-id> [-q]
 xocode provider remove <id>                  (aliases: rm, delete)
 xocode provider enable <id>
 xocode provider disable <id>
+xocode usage limits [--provider <id>]
+xocode usage tokens [--window <24h|7d|30d|90d>] [--project <id-or-path>] [--provider <id>]
+xocode usage cost [--window <24h|7d|30d|90d>] [--project <id-or-path>] [--provider <id>]
 xocode config show
 xocode config init [--force]
 xocode config set <key> <value>
+xocode policy status
+xocode policy validate <path>
 xocode doctor [--fix]
+xocode doctor signal --pid <pid> --start-time-ms <ms> [--signal <SIGTERM|SIGKILL>]
+xocode triage [--agent <cli>] [--bundle-only]
 xocode version
 ```
 
