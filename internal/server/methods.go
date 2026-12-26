@@ -33,6 +33,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.PullRequest, a.PullRequest)
 	handle(mux, rpc.GenerateCopy, a.GenerateCopy)
 	handle(mux, rpc.Suggest, a.Suggest)
+	handle(mux, rpc.SlashCommands, a.SlashCommands)
 	handle(mux, rpc.Search, a.Search)
 	handle(mux, rpc.ChangeInbox, a.ChangeInbox)
 	handle(mux, rpc.UsageLimits, a.UsageLimits)

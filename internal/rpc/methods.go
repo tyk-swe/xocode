@@ -292,6 +292,8 @@ const Search Method[orchestrator.SearchInput, orchestrator.SearchPage] = "Search
 
 const Suggest Method[prompt.Suggestions, []prompt.Choice] = "Suggest"
 
+const SlashCommands Method[domain.WorkspaceTarget, prompt.SlashCommandCatalog] = "SlashCommands"
+
 const PullRequest Method[forge.PRRequest, forge.PRResult] = "PullRequest"
 
 const GenerateCopy Method[app.CopyRequest, app.CopyResult] = "GenerateCopy"

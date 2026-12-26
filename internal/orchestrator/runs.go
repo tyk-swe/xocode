@@ -125,7 +125,11 @@ func (e *Runs) SendMessage(ctx context.Context, cmd domain.MessageDispatchComman
 		scope.source = *cmd.SenderThreadID
 	}
 	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (SendMessageResult, error) {
-		adapter, err := e.registry.MustGet(state.target.proj.Thread.ProviderInstanceID)
+		instanceID := state.target.proj.Thread.ProviderInstanceID
+		if cmd.AllowProviderOverride && cmd.ModelSelection != nil && cmd.ModelSelection.InstanceID != "" {
+			instanceID = cmd.ModelSelection.InstanceID
+		}
+		adapter, err := e.registry.MustGet(instanceID)
 		if err != nil {
 			return SendMessageResult{}, err
 		}
@@ -149,6 +153,20 @@ func (e *Runs) SendMessage(ctx context.Context, cmd domain.MessageDispatchComman
 	result := res.value
 	result.Receipt = res.receipt
 	return result, nil
+}
+
+func effectiveRunRuntimeMode(threadMode domain.RuntimeMode, override *domain.RuntimeMode) domain.RuntimeMode {
+	if override != nil && *override != "" {
+		return *override
+	}
+	return threadMode
+}
+
+func effectiveRunInteractionMode(threadMode domain.InteractionMode, override *domain.InteractionMode) domain.InteractionMode {
+	if override != nil && *override != "" {
+		return *override
+	}
+	return threadMode
 }
 
 func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.MessageDispatchCommand, caps domain.ProviderCapabilities) (SendMessageResult, error) {
@@ -183,18 +201,20 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 
 	modelSel := proj.Thread.ModelSelection
 	if cmd.ModelSelection != nil {
-		if cmd.ModelSelection.InstanceID != "" && cmd.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID {
+		if cmd.ModelSelection.InstanceID != "" && cmd.ModelSelection.InstanceID != proj.Thread.ProviderInstanceID && !cmd.AllowProviderOverride {
 			return SendMessageResult{}, policyErr(
 				ErrCommandRejected, change.cmdID, cmd.ThreadID, cmd.ModelSelection.InstanceID, "",
 				fmt.Sprintf("moving from provider %s to %s needs a provider switch", proj.Thread.ProviderInstanceID, cmd.ModelSelection.InstanceID),
 			)
 		}
 		override := *cmd.ModelSelection
-		override.InstanceID = proj.Thread.ProviderInstanceID
-		if override.Model == "" {
+		if override.InstanceID == "" {
+			override.InstanceID = proj.Thread.ProviderInstanceID
+		}
+		if override.Model == "" && override.InstanceID == proj.Thread.ProviderInstanceID {
 			override.Model = modelSel.Model
 		}
-		if len(override.Options) == 0 {
+		if len(override.Options) == 0 && override.InstanceID == proj.Thread.ProviderInstanceID {
 			override.Options = modelSel.Options
 		}
 		modelSel = override
@@ -221,6 +241,8 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 			SenderThreadID: cmd.SenderThreadID,
 		},
 		model:             modelSel,
+		runtimeMode:       clonePtr(cmd.RuntimeMode),
+		interactionMode:   clonePtr(cmd.InteractionMode),
 		explicitQueue:     cmd.ExplicitQueue,
 		freshContext:      cmd.FreshContext,
 		outputSchema:      cmd.OutputSchema,
@@ -355,6 +377,8 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		Ordinal:              nextRunOrdinal(proj),
 		ProviderInstanceID:   input.model.InstanceID,
 		ModelSelection:       input.model,
+		RuntimeMode:          clonePtr(input.runtimeMode),
+		InteractionMode:      clonePtr(input.interactionMode),
 		ProviderThreadID:     conversation,
 		UserMessageID:        mid,
 		RootNodeID:           &rootNodeID,
@@ -383,8 +407,8 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 		Reason:             domain.RunAttemptInitial,
 		Status:             domain.RunAttemptStatusPending,
 		StartedModes: &domain.StartedModes{
-			RuntimeMode:     proj.Thread.RuntimeMode,
-			InteractionMode: proj.Thread.InteractionMode,
+			RuntimeMode:     effectiveRunRuntimeMode(proj.Thread.RuntimeMode, input.runtimeMode),
+			InteractionMode: effectiveRunInteractionMode(proj.Thread.InteractionMode, input.interactionMode),
 		},
 		StartedAt: &now,
 	}, &runID, &rootNodeID); err != nil {

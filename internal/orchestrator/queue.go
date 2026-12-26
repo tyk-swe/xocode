@@ -109,6 +109,8 @@ type queuedMessage struct {
 	taskID            *domain.NodeID
 	message           domain.ConversationMessage
 	model             domain.ModelSelection
+	runtimeMode       *domain.RuntimeMode
+	interactionMode   *domain.InteractionMode
 	explicitQueue     bool
 	freshContext      bool
 	scheduledTaskID   domain.ScheduledTaskID
@@ -159,6 +161,8 @@ func appendQueuedRun(change *threadChange, queued queuedMessage, held bool) (dom
 		Ordinal:            nextRunOrdinal(proj),
 		ProviderInstanceID: queued.model.InstanceID,
 		ModelSelection:     queued.model,
+		RuntimeMode:        clonePtr(queued.runtimeMode),
+		InteractionMode:    clonePtr(queued.interactionMode),
 		UserMessageID:      msg.ID,
 		Status:             domain.RunStatusQueued,
 		QueuePosition:      &position,

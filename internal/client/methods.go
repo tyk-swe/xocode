@@ -460,6 +460,10 @@ func (c *Client) Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.C
 	return rpc.Suggest.Invoke(ctx, c, in)
 }
 
+func (c *Client) SlashCommands(ctx context.Context, target domain.WorkspaceTarget) (prompt.SlashCommandCatalog, error) {
+	return rpc.SlashCommands.Invoke(ctx, c, target)
+}
+
 func (c *Client) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {
 	return rpc.PullRequest.Invoke(ctx, c, in)
 }

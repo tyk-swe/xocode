@@ -429,6 +429,8 @@ type Run struct {
 	Ordinal                    int                `json:"ordinal"`
 	ProviderInstanceID         ProviderInstanceID `json:"providerInstanceId"`
 	ModelSelection             ModelSelection     `json:"modelSelection"`
+	RuntimeMode                *RuntimeMode       `json:"runtimeMode,omitempty"`
+	InteractionMode            *InteractionMode   `json:"interactionMode,omitempty"`
 	ProviderThreadID           *ProviderThreadID  `json:"providerThreadId,omitempty"`
 	UserMessageID              MessageID          `json:"userMessageId"`
 	RootNodeID                 *NodeID            `json:"rootNodeId,omitempty"`

@@ -810,3 +810,15 @@ func ForLeader(key string) (Command, bool) {
 func ForSlash(name string) (Command, bool) {
 	return defaultRegistry.ForSlash(name)
 }
+
+func IsBuiltinSlash(name string) bool {
+	trimmed := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "/"))
+	if trimmed == "" {
+		return false
+	}
+	if trimmed == "clear" {
+		return true
+	}
+	_, ok := defaultRegistry.ForSlash(trimmed)
+	return ok
+}

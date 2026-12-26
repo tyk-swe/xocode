@@ -52,6 +52,7 @@ type commandFingerprint struct {
 	hasAvailableProvider   bool
 	hasProviderNeedingAuth bool
 	canCompactContext      bool
+	customCommandsVer      uint64
 	providerCommandsVer    uint64
 	registry               *keymap.Registry
 }
@@ -117,6 +118,7 @@ func (m Model) commandFingerprint() commandFingerprint {
 		hasAvailableProvider:   m.hasAvailableProvider(),
 		hasProviderNeedingAuth: m.hasProviderNeedingAuth(),
 		canCompactContext:      hasCaps && caps.Context.CanCompactContext,
+		customCommandsVer:      m.customCommands.version,
 		providerCommandsVer:    m.providerCommands.version,
 		registry:               m.registry(),
 	}
@@ -210,7 +212,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 			m.freshContext = true
 			return m, m.setToast(toastInfo, "Next prompt starts a new session · esc cancels")
 		}
-		if sc.Name != "clear" && m.supportsCommand(sc.Name) {
+		if sc.Name != "clear" && (m.supportsCustomCommand(sc.Name) || m.supportsCommand(sc.Name)) {
 			draft := sc.draft
 			if draft.Empty() {
 				draft = composer.Plain("/" + sc.Name)
@@ -258,6 +260,11 @@ func (m Model) availableCommands() []keymap.Command {
 			Slash:    "compact",
 		})
 	}
+	for _, command := range m.activeCustomCommands() {
+		if !hasSlash(command.Slash) {
+			resolved = append(resolved, command)
+		}
+	}
 	for _, command := range m.activeProviderCommands() {
 		if !hasSlash(command.Slash) {
 			resolved = append(resolved, command)
@@ -296,6 +303,9 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 				if cmd.ID != "" {
 					return m.run(cmd.ID, SlashCommand{})
 				}
+				if cmd.NeedsArgs {
+					return m.withComposer(m.composer.SetValue("/" + cmd.Slash + " ")), nil
+				}
 				return m.executeSlashCommand(SlashCommand{Name: cmd.Slash, draft: composer.Plain("/" + cmd.Slash)})
 			},
 		})
@@ -322,7 +332,7 @@ func (m Model) helpBody(width int) []string {
 	}
 	lines := []string{description.Render(ui.Truncate(intro, width))}
 	commands := m.availableCommands()
-	categories := []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp, categoryProvider}
+	categories := []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp, categoryCustom, categoryProvider}
 	for _, category := range categories {
 		var rows []string
 		for _, command := range commands {
@@ -543,7 +553,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.StateRefresh:
 		m.discoveringModels = true
 		m.bumpDomain(domainProviders)
-		cmds := []tea.Cmd{m.loadSnapshotCmd(), m.loadProvidersCmd(), m.loadFavoritesCmd(), m.discoverModelsCmd()}
+		var customCmd tea.Cmd
+		m, customCmd = m.refreshCustomCommands()
+		cmds := []tea.Cmd{m.loadSnapshotCmd(), m.loadProvidersCmd(), m.loadFavoritesCmd(), m.discoverModelsCmd(), customCmd}
 		if m.connectionDegraded() && m.connState != ConnectionIncompatible {
 			var reconnectCmd tea.Cmd
 			m, reconnectCmd = m.reconnectNow()

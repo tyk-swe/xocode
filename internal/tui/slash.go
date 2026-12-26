@@ -2,17 +2,25 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
-const categoryProvider = "Provider"
+const (
+	categoryCustom   = "Custom"
+	categoryProvider = "Provider"
+)
 
 type SlashCommand struct {
 	draft composer.Draft
@@ -168,4 +176,147 @@ func (m Model) activeProviderCommands() []keymap.Command {
 		return nil
 	}
 	return parseProviderCommands(pt)
+}
+
+type customCommandKey struct {
+	target       domain.WorkspaceTarget
+	worktreePath string
+	refreshGen   uint64
+}
+
+type customCommandCache struct {
+	key         customCommandKey
+	requested   bool
+	rev         uint64
+	cancel      context.CancelFunc
+	commands    []keymap.Command
+	diagnostics []prompt.SlashCommandDiagnostic
+	version     uint64
+	warnedSig   string
+}
+
+type customCommandsMsg struct {
+	rev     uint64
+	catalog prompt.SlashCommandCatalog
+	err     error
+}
+
+func (m Model) customCommandKey() customCommandKey {
+	worktree := ""
+	if m.activeProj != nil {
+		worktree = m.activeProj.Thread.WorktreePath
+	}
+	return customCommandKey{
+		target:       m.target(),
+		worktreePath: worktree,
+		refreshGen:   m.customCommands.key.refreshGen,
+	}
+}
+
+func (m Model) syncCustomCommands() (Model, tea.Cmd) {
+	if m.backend == nil {
+		return m, nil
+	}
+	key := m.customCommandKey()
+	if m.customCommands.requested && m.customCommands.key == key {
+		return m, nil
+	}
+	return m.fetchCustomCommands(key)
+}
+
+func (m Model) refreshCustomCommands() (Model, tea.Cmd) {
+	if m.backend == nil {
+		return m, nil
+	}
+	key := m.customCommandKey()
+	key.refreshGen++
+	return m.fetchCustomCommands(key)
+}
+
+func (m Model) fetchCustomCommands(key customCommandKey) (Model, tea.Cmd) {
+	if m.customCommands.cancel != nil {
+		m.customCommands.cancel()
+	}
+	m.customCommands.key = key
+	m.customCommands.requested = true
+	m.customCommands.rev++
+	rev := m.customCommands.rev
+	ctx, cancel := context.WithCancel(m.ctx)
+	m.customCommands.cancel = cancel
+	b := m.backend
+	target := key.target
+	return m, func() tea.Msg {
+		defer cancel()
+		catalog, err := b.SlashCommands(ctx, target)
+		return customCommandsMsg{rev: rev, catalog: catalog, err: err}
+	}
+}
+
+func (m Model) applyCustomCommands(msg customCommandsMsg) (Model, tea.Cmd) {
+	if msg.rev != m.customCommands.rev || msg.err != nil {
+		return m, nil
+	}
+	commands := make([]keymap.Command, 0, len(msg.catalog.Commands))
+	for _, entry := range msg.catalog.Commands {
+		if entry.Name == "" {
+			continue
+		}
+		commands = append(commands, keymap.Command{
+			Category:  categoryCustom,
+			Title:     cmp.Or(entry.Description, "Run custom command /"+entry.Name),
+			Slash:     entry.Name,
+			Args:      entry.ArgumentHint,
+			NeedsArgs: entry.ExpectsArgs,
+		})
+	}
+	if !customCommandsEqual(m.customCommands.commands, commands) {
+		m.customCommands.commands = commands
+		m.customCommands.version++
+	}
+	m.customCommands.diagnostics = msg.catalog.Diagnostics
+	if len(msg.catalog.Diagnostics) > 0 {
+		sig := customDiagnosticsSignature(msg.catalog.Diagnostics)
+		if sig != m.customCommands.warnedSig {
+			m.customCommands.warnedSig = sig
+			return m, m.setToast(toastWarn, formatCustomCommandDiagnostics(msg.catalog.Diagnostics))
+		}
+	} else {
+		m.customCommands.warnedSig = ""
+	}
+	return m, nil
+}
+
+func customCommandsEqual(a, b []keymap.Command) bool {
+	return slices.EqualFunc(a, b, func(x, y keymap.Command) bool {
+		return x.Category == y.Category && x.Title == y.Title && x.Slash == y.Slash &&
+			x.Args == y.Args && x.NeedsArgs == y.NeedsArgs
+	})
+}
+
+func customDiagnosticsSignature(diags []prompt.SlashCommandDiagnostic) string {
+	var b strings.Builder
+	for _, d := range diags {
+		b.WriteString(d.Path)
+		b.WriteByte('|')
+		b.WriteString(d.Message)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func formatCustomCommandDiagnostics(diags []prompt.SlashCommandDiagnostic) string {
+	if len(diags) == 1 {
+		return "Custom command warning: " + diags[0].Message
+	}
+	return fmt.Sprintf("Custom command warnings (%d): %s", len(diags), diags[0].Message)
+}
+
+func (m Model) activeCustomCommands() []keymap.Command {
+	return m.customCommands.commands
+}
+
+func (m Model) supportsCustomCommand(name string) bool {
+	return slices.ContainsFunc(m.customCommands.commands, func(cmd keymap.Command) bool {
+		return strings.EqualFold(cmd.Slash, name)
+	})
 }

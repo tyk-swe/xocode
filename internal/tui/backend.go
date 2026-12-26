@@ -182,6 +182,7 @@ type WorkspaceOperations interface {
 	Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error)
 	PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error)
 	Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error)
+	SlashCommands(ctx context.Context, target domain.WorkspaceTarget) (prompt.SlashCommandCatalog, error)
 	Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error)
 	ChangeInbox(ctx context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error)
 	UsageLimits(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error)

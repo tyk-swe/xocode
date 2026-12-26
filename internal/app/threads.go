@@ -314,15 +314,39 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	if !ok {
 		return domain.ThreadProjection{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, in.ProjectID)
 	}
-	message, err := a.expand(ctx, domain.WorkspaceTarget{ProjectID: project.ID}, in.InitialMessage, in.References)
-	if err != nil {
-		return domain.ThreadProjection{}, err
-	}
 	resolved, err := a.ResolveProjectSettings(project)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
 	selection, err := a.resolveSelection(ctx, &project, in.ModelSelection)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	slashResolved, err := a.resolveSlashCommand(
+		ctx,
+		project.WorkspaceRoot,
+		selection,
+		in.ModelSelection.InstanceID != "",
+		in.ModelSelection.Model != "",
+		in.RuntimeMode != "",
+		in.InteractionMode != "",
+		in.InitialMessage,
+	)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if slashResolved.modelSelection != nil {
+		selection = *slashResolved.modelSelection
+	}
+	runtimeMode := in.RuntimeMode
+	if slashResolved.runtimeMode != nil {
+		runtimeMode = *slashResolved.runtimeMode
+	}
+	interactionMode := in.InteractionMode
+	if slashResolved.interactionMode != nil {
+		interactionMode = *slashResolved.interactionMode
+	}
+	message, err := a.expand(ctx, domain.WorkspaceTarget{ProjectID: project.ID}, slashResolved.text, in.References)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
@@ -348,7 +372,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		}
 		return a.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID: id, ProjectID: project.ID, Title: cmp.Or(title, choices.Title(in.InitialMessage, in.AttachmentPaths)), GenerateTitle: title == "" || in.GenerateTitle,
-			ModelSelection: selection, RuntimeMode: cmp.Or(in.RuntimeMode, defaults.RuntimeMode), InteractionMode: cmp.Or(in.InteractionMode, defaults.InteractionMode),
+			ModelSelection: selection, RuntimeMode: cmp.Or(runtimeMode, defaults.RuntimeMode), InteractionMode: cmp.Or(interactionMode, defaults.InteractionMode),
 			Branch: in.Branch, BaseBranch: in.BaseRef, AdditionalDirs: in.AdditionalDirs, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
 	})
@@ -403,7 +427,38 @@ func (a *App) RespondRuntimeRequest(
 }
 
 func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.SendMessageResult, error) {
-	text, err := a.expand(ctx, domain.WorkspaceTarget{ThreadID: in.ThreadID}, in.Text, in.References)
+	rawText := in.Text
+	var slashResolved resolvedSlashCommand
+	if _, _, isSlash := prompt.ParseSlashInvocation(rawText); isSlash {
+		w, err := a.workspace(ctx, domain.WorkspaceTarget{ThreadID: in.ThreadID})
+		if err != nil {
+			return orchestrator.SendMessageResult{}, err
+		}
+		baseSelection := w.thread.ModelSelection
+		if in.ModelSelection != nil {
+			if in.ModelSelection.InstanceID != "" {
+				baseSelection.InstanceID = in.ModelSelection.InstanceID
+			}
+			if in.ModelSelection.Model != "" {
+				baseSelection.Model = in.ModelSelection.Model
+			}
+		}
+		slashResolved, err = a.resolveSlashCommand(
+			ctx,
+			w.dir,
+			baseSelection,
+			in.ModelSelection != nil && in.ModelSelection.InstanceID != "",
+			in.ModelSelection != nil && in.ModelSelection.Model != "",
+			false,
+			false,
+			rawText,
+		)
+		if err != nil {
+			return orchestrator.SendMessageResult{}, err
+		}
+		rawText = slashResolved.text
+	}
+	text, err := a.expand(ctx, domain.WorkspaceTarget{ThreadID: in.ThreadID}, rawText, in.References)
 	if err != nil {
 		return orchestrator.SendMessageResult{}, err
 	}
@@ -413,6 +468,10 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 	}
 	delivery := domain.DeliveryFor(mode)
 	base := domain.NewBaseCommand(in.ThreadID, domain.CmdMessageDispatch)
+	turnModelSelection := in.ModelSelection
+	if slashResolved.modelSelection != nil {
+		turnModelSelection = slashResolved.modelSelection
+	}
 	return Attaching(ctx, a, base.CommandID, in.AttachmentPaths, func(files []domain.ChatAttachment) (orchestrator.SendMessageResult, error) {
 		if in.ModelSelection != nil {
 			if _, err := a.Submit(ctx, choices.SelectModel(in.ThreadID, *in.ModelSelection)); err != nil {
@@ -420,9 +479,20 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 			}
 		}
 		return a.SendMessage(ctx, domain.MessageDispatchCommand{
-			BaseCommand: base, FreshContext: in.FreshContext, MessageID: domain.NewMessageID(), Text: text, Attachments: files, ModelSelection: in.ModelSelection,
-			DispatchMode: delivery.DispatchMode, DeliveryIntent: delivery.DeliveryIntent, ExplicitQueue: delivery.ExplicitQueue,
-			CreatedBy: domain.ActorUser, CreationSource: in.Source,
+			BaseCommand:           base,
+			FreshContext:          in.FreshContext,
+			MessageID:             domain.NewMessageID(),
+			Text:                  text,
+			Attachments:           files,
+			ModelSelection:        turnModelSelection,
+			AllowProviderOverride: slashResolved.providerOverride,
+			RuntimeMode:           slashResolved.runtimeMode,
+			InteractionMode:       slashResolved.interactionMode,
+			DispatchMode:          delivery.DispatchMode,
+			DeliveryIntent:        delivery.DeliveryIntent,
+			ExplicitQueue:         delivery.ExplicitQueue,
+			CreatedBy:             domain.ActorUser,
+			CreationSource:        in.Source,
 		})
 	})
 }
