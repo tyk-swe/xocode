@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -468,6 +469,7 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 		redirectURL string
 		noBrowser   bool
 		codeFlag    string
+		flowFlag    string
 		timeout     time.Duration
 	)
 	cmd := &cobra.Command{
@@ -480,6 +482,26 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 				return err
 			}
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				code := strings.TrimSpace(codeFlag)
+				flowID := strings.TrimSpace(flowFlag)
+				if code != "" || flowID != "" {
+					if flowID == "" {
+						flowID = app.MCPOAuthServerFlowID(name)
+					}
+					status, err := a.CompleteMCPOAuth(ctx, domain.MCPOAuthCompleteInput{
+						FlowID:    flowID,
+						Code:      code,
+						TimeoutMs: int(timeout.Milliseconds()),
+					})
+					if err != nil {
+						return err
+					}
+					if st.asJSON {
+						return st.writeJSON(cmd, status)
+					}
+					return writeMCPOAuthStatus(cmd.OutOrStdout(), name, status)
+				}
+
 				target, err := scope.resolve(ctx, a)
 				if err != nil {
 					return err
@@ -497,18 +519,22 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 
 				if !st.asJSON {
 					errOut := cmd.ErrOrStderr()
-					fmt.Fprintf(errOut, "Authorize MCP server %s:\n  %s\n", name, started.AuthorizationURL)
+					fmt.Fprintf(errOut, "Authorize MCP server %s (flow %s):\n  %s\n", name, started.FlowID, started.AuthorizationURL)
 					fmt.Fprintf(errOut, "%s\n", started.Instructions)
 				}
-				if !noBrowser && codeFlag == "" {
+				if !noBrowser {
 					if err := openBrowserURL(started.AuthorizationURL); err != nil && !st.asJSON {
 						fmt.Fprintf(cmd.ErrOrStderr(), "Could not open browser automatically (%v). Open the URL above manually.\n", err)
 					}
 				}
 
-				code := strings.TrimSpace(codeFlag)
-				if code == "" && noBrowser && st.isInteractive(cmd) {
-					fmt.Fprint(cmd.ErrOrStderr(), "Paste authorization code or callback URL (or press Enter to wait for local callback): ")
+				customRedirect := strings.TrimSpace(redirectURL) != ""
+				if (noBrowser || customRedirect) && st.isInteractive(cmd) {
+					if customRedirect {
+						fmt.Fprint(cmd.ErrOrStderr(), "Paste authorization code or callback URL: ")
+					} else {
+						fmt.Fprint(cmd.ErrOrStderr(), "Paste authorization code or callback URL (or press Enter to wait for local callback): ")
+					}
 					line, _ := bufio.NewReader(cmd.InOrStdin()).ReadString('\n')
 					code = strings.TrimSpace(line)
 				}
@@ -532,7 +558,8 @@ func newMCPAuthLoginCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringArrayVar(&scopes, "scope", nil, "OAuth scope to request (repeatable)")
 	cmd.Flags().StringVar(&redirectURL, "redirect-url", "", "Override OAuth redirect URL")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "Do not attempt to open a local browser (headless/remote mode)")
-	cmd.Flags().StringVar(&codeFlag, "code", "", "Authorization code or full callback URL to complete login directly")
+	cmd.Flags().StringVar(&codeFlag, "code", "", "Authorization code or full callback URL to complete a pending login flow")
+	cmd.Flags().StringVar(&flowFlag, "flow", "", "Pending OAuth flow ID to complete")
 	cmd.Flags().DurationVar(&timeout, "timeout", 2*time.Minute, "Maximum time to wait for OAuth callback")
 	return cmd
 }

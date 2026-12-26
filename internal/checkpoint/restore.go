@@ -24,45 +24,32 @@ func WithRestoreExcludePaths(paths ...string) RestoreOption {
 	}
 }
 
-func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts ...RestoreOption) error {
-	if err := validateRefArg(targetRef); err != nil {
-		return err
-	}
-
+func resolveRestoreConfig(opts []RestoreOption) restoreConfig {
 	var cfg restoreConfig
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
 		}
 	}
+	return cfg
+}
 
-	timeout := s.commandTimeout()
-	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
-	if err != nil {
-		return err
-	}
-	workspaceDir, repoRoot := dirs.workspaceDir, dirs.repoRoot
+type subRestoreTarget struct {
+	dir       string
+	commitOID string
+	excludes  []string
+}
 
-	unlock := s.lockRepo(repoRoot)
-	defer unlock()
-
-	commitOID, ok, err := resolveCommitRef(ctx, repoRoot, targetRef, timeout)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("%w: %s", ErrCheckpointNotFound, targetRef)
-	}
-
-	type subRestoreTarget struct {
-		dir       string
-		commitOID string
-		excludes  []string
-	}
+func (s *Store) collectSubRestoreTargets(
+	ctx context.Context,
+	repoRoot, commitOID, targetRef string,
+	excludePaths []string,
+	timeout time.Duration,
+) ([]subRestoreTarget, error) {
 	var subTargets []subRestoreTarget
 	seenRoots := map[string]struct{}{repoRoot: {}}
-	var collectSubTargets func(dir, oid string, parentExcludes []string) error
-	collectSubTargets = func(dir, oid string, parentExcludes []string) error {
+	var walk func(dir, oid string, parentExcludes []string) error
+	walk = func(dir, oid string, parentExcludes []string) error {
 		recorded, err := checkpointRecordedSubmodules(ctx, dir, oid, timeout)
 		if err != nil {
 			return err
@@ -101,13 +88,45 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 				return fmt.Errorf("%w: submodule %q missing %s", ErrCheckpointNotFound, relPath, targetRef)
 			}
 			subTargets = append(subTargets, subRestoreTarget{dir: subDirs.repoRoot, commitOID: subOID, excludes: childExcludes})
-			if err := collectSubTargets(subDirs.repoRoot, subOID, childExcludes); err != nil {
+			if err := walk(subDirs.repoRoot, subOID, childExcludes); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err := collectSubTargets(repoRoot, commitOID, slices.Concat(cfg.excludePaths, s.privateExcludes(repoRoot))); err != nil {
+	if err := walk(repoRoot, commitOID, slices.Concat(excludePaths, s.privateExcludes(repoRoot))); err != nil {
+		return nil, err
+	}
+	return subTargets, nil
+}
+
+func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts ...RestoreOption) error {
+	if err := validateRefArg(targetRef); err != nil {
+		return err
+	}
+
+	cfg := resolveRestoreConfig(opts)
+
+	timeout := s.commandTimeout()
+	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
+	if err != nil {
+		return err
+	}
+	workspaceDir, repoRoot := dirs.workspaceDir, dirs.repoRoot
+
+	unlock := s.lockRepo(repoRoot)
+	defer unlock()
+
+	commitOID, ok, err := resolveCommitRef(ctx, repoRoot, targetRef, timeout)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrCheckpointNotFound, targetRef)
+	}
+
+	subTargets, err := s.collectSubRestoreTargets(ctx, repoRoot, commitOID, targetRef, cfg.excludePaths, timeout)
+	if err != nil {
 		return err
 	}
 

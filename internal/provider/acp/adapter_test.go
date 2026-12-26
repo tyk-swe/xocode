@@ -2444,6 +2444,58 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 		}
 	})
 
+	t.Run("plan mode never auto-approves mutations or commands", func(t *testing.T) {
+		for _, mode := range []domain.RuntimeMode{
+			domain.RuntimeModeAutoAcceptEdits,
+			domain.RuntimeModeAuto,
+			domain.RuntimeModeFullAccess,
+		} {
+			policy := provider.RuntimePolicy{
+				RuntimeMode:     mode,
+				InteractionMode: domain.InteractionModePlan,
+				Cwd:             workspace,
+			}
+			readResp := runAuto(t, adapter, policy, nil, map[string]any{
+				"toolCall": map[string]any{"toolCallId": "tc-plan-read", "kind": "read"},
+				"options":  stdOptions,
+			})
+			if readResp.Outcome.Outcome != "selected" || readResp.Outcome.OptionID != "once_opt" {
+				t.Fatalf("%s plan mode should still auto-allow reads, got %+v", mode, readResp)
+			}
+			for _, tc := range []struct {
+				kind string
+				locs []map[string]any
+			}{
+				{"edit", []map[string]any{{"path": "src/existing.go"}}},
+				{"delete", []map[string]any{{"path": "src/existing.go"}}},
+				{"move", []map[string]any{{"path": "src/existing.go"}}},
+				{"execute", nil},
+			} {
+				resp := runAuto(t, adapter, policy, nil, map[string]any{
+					"toolCall": map[string]any{"toolCallId": "tc-plan-" + tc.kind, "kind": tc.kind, "locations": tc.locs},
+					"options":  stdOptions,
+				})
+				if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "reject_once_opt" {
+					t.Fatalf("%s plan mode must deny %s instead of auto-approving, got %+v", mode, tc.kind, resp)
+				}
+			}
+		}
+
+		supervisedPlan := provider.RuntimePolicy{
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModePlan,
+			Cwd:             workspace,
+		}
+		runExpectAsk(t, adapter, supervisedPlan, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-plan-sup-edit", "kind": "edit", "locations": []map[string]any{{"path": "src/existing.go"}}},
+			"options":  stdOptions,
+		}, domain.RequestKindFileChange)
+		runExpectAsk(t, adapter, supervisedPlan, nil, map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-plan-sup-exec", "kind": "execute"},
+			"options":  stdOptions,
+		}, domain.RequestKindCommand)
+	})
+
 	t.Run("native mode and pi profiles keep prompting without client-boundary auto-approval", func(t *testing.T) {
 		fx := newFakeAgentAdapter("fx_modes", domain.DriverFx, "", "")
 		policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeAuto, Cwd: workspace}

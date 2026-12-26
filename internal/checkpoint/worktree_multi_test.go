@@ -284,3 +284,208 @@ func TestMultiRepoCaptureDiffAndAtomicRestore(t *testing.T) {
 		t.Fatalf("expected both repos restored to v1, got api=%q web=%q", string(apiData), string(webData))
 	}
 }
+
+func TestSparseWorktreeStagePreservesSkipWorktreeBits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	mainRepo := initTestGitRepo(t, filepath.Join(t.TempDir(), "main-repo"), map[string]string{
+		"src/app.go":       "package app\n",
+		"src/remove.go":    "package app\nfunc removeMe() {}\n",
+		"docs/guide.md":    "# guide\n",
+		"other/secret.txt": "keep\n",
+	})
+	patternsFile := filepath.Join(t.TempDir(), "sparse-patterns.txt")
+	if err := os.WriteFile(patternsFile, []byte("/*\n!/*/\n/src/\n"), 0o644); err != nil {
+		t.Fatalf("write sparse patterns: %v", err)
+	}
+
+	wtSparse := filepath.Join(t.TempDir(), "wt-sparse")
+	if _, err := CreateWorktree(ctx, mainRepo, "", "feat-sparse-stage", wtSparse,
+		WithWorktreeSparsePatternsPath(patternsFile),
+	); err != nil {
+		t.Fatalf("CreateWorktree sparse: %v", err)
+	}
+
+	cleanDiff, err := UncommittedDiff(ctx, wtSparse)
+	if err != nil {
+		t.Fatalf("UncommittedDiff clean sparse worktree: %v", err)
+	}
+	if len(cleanDiff.Files) != 0 {
+		t.Fatalf("expected clean sparse worktree diff to have 0 files, got %+v", cleanDiff.Files)
+	}
+
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, wtSparse, "sparse-wt")
+	if err != nil {
+		t.Fatalf("CaptureBaseline: %v", err)
+	}
+	baseTreeFiles := strings.Fields(runGitTest(t, wtSparse, "ls-tree", "-r", "--name-only", cp0.CommitOID))
+	for _, keep := range []string{"docs/guide.md", "other/secret.txt", "src/app.go", "src/remove.go"} {
+		if !strings.Contains(" "+strings.Join(baseTreeFiles, " ")+" ", " "+keep+" ") {
+			t.Fatalf("baseline checkpoint tree lost %q: %v", keep, baseTreeFiles)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(wtSparse, "src", "app.go"), []byte("package app\n// edited\n"), 0o644); err != nil {
+		t.Fatalf("edit src/app.go: %v", err)
+	}
+	if err := os.Remove(filepath.Join(wtSparse, "src", "remove.go")); err != nil {
+		t.Fatalf("remove src/remove.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtSparse, "src", "new.go"), []byte("package app\nfunc brandNew() {}\n"), 0o644); err != nil {
+		t.Fatalf("write src/new.go: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(wtSparse, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtSparse, "docs", "extra.md"), []byte("extra\n"), 0o644); err != nil {
+		t.Fatalf("write docs/extra.md: %v", err)
+	}
+
+	dirtyDiff, err := UncommittedDiff(ctx, wtSparse)
+	if err != nil {
+		t.Fatalf("UncommittedDiff dirty sparse worktree: %v", err)
+	}
+	gotStatuses := make(map[string]FileChangeStatus, len(dirtyDiff.Files))
+	for _, f := range dirtyDiff.Files {
+		gotStatuses[f.Path] = f.Status
+	}
+	wantStatuses := map[string]FileChangeStatus{
+		"docs/extra.md": FileAdded,
+		"src/app.go":    FileModified,
+		"src/new.go":    FileAdded,
+		"src/remove.go": FileDeleted,
+	}
+	if len(gotStatuses) != len(wantStatuses) {
+		t.Fatalf("dirty sparse diff files = %+v, want %+v", gotStatuses, wantStatuses)
+	}
+	for p, want := range wantStatuses {
+		if gotStatuses[p] != want {
+			t.Fatalf("dirty sparse diff %s = %q, want %q", p, gotStatuses[p], want)
+		}
+	}
+
+	cp1, err := store.CaptureTurn(ctx, wtSparse, "sparse-wt", 1)
+	if err != nil {
+		t.Fatalf("CaptureTurn: %v", err)
+	}
+	turnTreeFiles := strings.Fields(runGitTest(t, wtSparse, "ls-tree", "-r", "--name-only", cp1.CommitOID))
+	for _, keep := range []string{"docs/guide.md", "other/secret.txt"} {
+		if !strings.Contains(" "+strings.Join(turnTreeFiles, " ")+" ", " "+keep+" ") {
+			t.Fatalf("turn checkpoint tree lost sparse-excluded %q: %v", keep, turnTreeFiles)
+		}
+	}
+
+	lsFiles := runGitTest(t, wtSparse, "ls-files", "-t")
+	if !strings.Contains(lsFiles, "S docs/guide.md") || !strings.Contains(lsFiles, "S other/secret.txt") {
+		t.Fatalf("real index lost SKIP_WORKTREE bits:\n%s", lsFiles)
+	}
+	if _, err := os.Stat(filepath.Join(wtSparse, "docs", "guide.md")); !os.IsNotExist(err) {
+		t.Fatalf("docs/guide.md should remain absent from disk, stat err=%v", err)
+	}
+
+	if err := store.RestoreRef(ctx, wtSparse, cp0.Ref); err != nil {
+		t.Fatalf("RestoreRef: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(wtSparse, "src", "app.go")); err != nil || string(got) != "package app\n" {
+		t.Fatalf("restored src/app.go = %q, err=%v", string(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(wtSparse, "src", "remove.go")); err != nil {
+		t.Fatalf("expected src/remove.go restored: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wtSparse, "docs", "guide.md")); !os.IsNotExist(err) {
+		t.Fatalf("docs/guide.md materialized on restore, stat err=%v", err)
+	}
+}
+
+func TestMultiRepoDiffFilePathsAndRestorePreconditions(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+	ctx := context.Background()
+
+	nestedSub := initTestGitRepo(t, filepath.Join(t.TempDir(), "nested-sub"), map[string]string{"deep.txt": "deep-v1\n"})
+	subRepo := initTestGitRepo(t, filepath.Join(t.TempDir(), "sub-repo"), map[string]string{"sub.txt": "sub-v1\n"})
+	runGitTest(t, subRepo, "-c", "protocol.file.allow=always", "submodule", "add", nestedSub, "nested")
+	runGitTest(t, subRepo, "commit", "-m", "add nested submodule")
+
+	api := initTestGitRepo(t, filepath.Join(t.TempDir(), "api"), map[string]string{"handler.go": "v1\n"})
+	runGitTest(t, api, "-c", "protocol.file.allow=always", "submodule", "add", subRepo, "deps/sub")
+	runGitTest(t, api, "submodule", "update", "--init", "--recursive")
+	runGitTest(t, api, "commit", "-m", "add submodule")
+
+	web := initTestGitRepo(t, filepath.Join(t.TempDir(), "web"), map[string]string{"app.ts": "v1\n"})
+
+	store := NewStore()
+	targets := []RepoTarget{
+		{Name: "web", Dir: web},
+		{Name: "api", Dir: api},
+	}
+
+	baseRef, err := RefName("thr_multi_sub", 0)
+	if err != nil {
+		t.Fatalf("RefName base: %v", err)
+	}
+	if _, err := store.CaptureMulti(ctx, targets, "thr_multi_sub", 0, "", false); err != nil {
+		t.Fatalf("CaptureMulti baseline: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(api, "handler.go"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatalf("write api: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(web, "app.ts"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatalf("write web: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(api, "deps", "sub", "nested", "deep.txt"), []byte("deep-v2\n"), 0o644); err != nil {
+		t.Fatalf("write nested sub: %v", err)
+	}
+
+	turnRef, err := RefName("thr_multi_sub", 1)
+	if err != nil {
+		t.Fatalf("RefName turn 1: %v", err)
+	}
+	if _, err := store.CaptureMulti(ctx, targets, "thr_multi_sub", 1, baseRef, false); err != nil {
+		t.Fatalf("CaptureMulti turn 1: %v", err)
+	}
+
+	filteredDiff, err := store.DiffRefsMulti(ctx, targets, baseRef, turnRef, WithDiffFilePaths("api/handler.go"))
+	if err != nil {
+		t.Fatalf("DiffRefsMulti filtered: %v", err)
+	}
+	if len(filteredDiff.Files) != 1 || filteredDiff.Files[0].Path != "api/handler.go" {
+		t.Fatalf("DiffRefsMulti WithDiffFilePaths leaked non-matching repo files: %+v", filteredDiff.Files)
+	}
+
+	filteredUncommitted, err := UncommittedDiffMulti(ctx, targets, WithDiffFilePaths("api/handler.go"))
+	if err != nil {
+		t.Fatalf("UncommittedDiffMulti filtered: %v", err)
+	}
+	if len(filteredUncommitted.Files) != 1 || filteredUncommitted.Files[0].Path != "api/handler.go" {
+		t.Fatalf("UncommittedDiffMulti WithDiffFilePaths leaked non-matching repo files: %+v", filteredUncommitted.Files)
+	}
+
+	nestedDir := filepath.Join(api, "deps", "sub", "nested")
+	if err := store.DeleteRef(ctx, nestedDir, baseRef); err != nil {
+		t.Fatalf("DeleteRef nested submodule: %v", err)
+	}
+	if err := store.RestoreRefMulti(ctx, targets, baseRef); err == nil {
+		t.Fatal("expected RestoreRefMulti to fail when nested submodule lacks targetRef")
+	}
+	if got, _ := os.ReadFile(filepath.Join(web, "app.ts")); string(got) != "v2\n" {
+		t.Fatalf("expected web untouched after nested submodule precondition failure, got %q", string(got))
+	}
+
+	if err := store.RestoreRefMulti(ctx, targets, baseRef, WithRestoreExcludePaths("api/deps/sub/nested", "api/handler.go")); err != nil {
+		t.Fatalf("RestoreRefMulti with repo-prefixed excludes: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(web, "app.ts")); string(got) != "v1\n" {
+		t.Fatalf("expected web/app.ts restored to v1, got %q", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(api, "handler.go")); string(got) != "v2\n" {
+		t.Fatalf("expected excluded api/handler.go preserved at v2, got %q", string(got))
+	}
+	if got, _ := os.ReadFile(filepath.Join(nestedDir, "deep.txt")); string(got) != "deep-v2\n" {
+		t.Fatalf("expected excluded nested submodule preserved at deep-v2, got %q", string(got))
+	}
+}

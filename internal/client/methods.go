@@ -130,6 +130,9 @@ func (c *Client) ImportNativeSession(ctx context.Context, in app.ImportNativeSes
 	if req.Project != "" {
 		req.Project = projectQuery(req.Project)
 	}
+	if req.Cwd != "" {
+		req.Cwd = absolute(req.Cwd)
+	}
 	return rpc.ImportNativeSession.Invoke(ctx, c, req)
 }
 

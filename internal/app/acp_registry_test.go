@@ -198,6 +198,126 @@ func TestAppACPRegistryListInstallAndDriverGuard(t *testing.T) {
 	}
 }
 
+func TestInstallACPRegistryAgentPreservesSecretEnvIsolationAndWiredAdapter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test binary requires unix")
+	}
+	t.Parallel()
+
+	envCheckScript := `#!/bin/sh
+if [ "$API_TOKEN" != "super-secret-acp-token" ]; then
+  echo "missing API_TOKEN=$API_TOKEN" >&2
+  exit 1
+fi
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"demo-agent","version":"2.0.0"}}}'
+IFS= read -r _
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"ses_ok"}}'
+`
+	archive := buildTestTarGz(t, "bin/demo-acp", envCheckScript)
+	sum := sha256.Sum256(archive)
+	platform := acpregistry.HostPlatform()
+
+	var srv *httptest.Server
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			idx := acpregistry.Index{
+				Version: "1",
+				Agents: []acpregistry.Agent{{
+					ID:      "demo-agent",
+					Name:    "Demo Agent",
+					Version: "2.0.0",
+					Distribution: acpregistry.Distribution{
+						Binary: map[acpregistry.Platform]acpregistry.BinaryTarget{
+							platform: {
+								Archive: srv.URL + "/demo.tar.gz",
+								SHA256:  hex.EncodeToString(sum[:]),
+								Cmd:     "./bin/demo-acp",
+							},
+						},
+					},
+				}},
+			}
+			_ = json.NewEncoder(w).Encode(idx)
+		case "/demo.tar.gz":
+			_, _ = w.Write(archive)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	home := t.TempDir()
+	configDir := filepath.Join(t.TempDir(), "xdg-config")
+
+	a, err := Open(t.Context(),
+		WithHomeDir(home),
+		WithDisableCheckpoints(true),
+		WithACPRegistryClient(acpregistry.Client{HTTP: srv.Client(), IndexURL: srv.URL + "/registry.json"}),
+	)
+	if err != nil {
+		t.Fatalf("open app: %v", err)
+	}
+	defer func() { _ = a.Close(t.Context()) }()
+
+	secretRef, err := a.secrets.Put(t.Context(), "super-secret-acp-token")
+	if err != nil {
+		t.Fatalf("secrets.Put: %v", err)
+	}
+	if _, err := a.UpdateConfig(func(cfg *config.Config) error {
+		cfg.Providers["demo-agent"] = config.ProviderInstanceConfig{
+			Driver:          domain.DriverACP,
+			DisplayName:     "Custom Demo",
+			Command:         "/nonexistent/v1",
+			SecretEnv:       map[string]domain.SecretRef{"API_TOKEN": secretRef},
+			ConfigDir:       configDir,
+			DefaultModel:    "demo-model",
+			RegistryVersion: "1.0.0",
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateConfig: %v", err)
+	}
+
+	probe, err := a.InstallACPRegistryAgent(t.Context(), "demo-agent")
+	if err != nil {
+		t.Fatalf("InstallACPRegistryAgent: %v", err)
+	}
+	if !probe.Installed || !probe.Available {
+		t.Fatalf("expected secret-wired probe to succeed, got %+v", probe)
+	}
+
+	reloaded, err := config.LoadFromDir(home)
+	if err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+	got := reloaded.Providers["demo-agent"]
+	if got.SecretEnv["API_TOKEN"] != secretRef {
+		t.Fatalf("SecretEnv[API_TOKEN] = %q, want %q", got.SecretEnv["API_TOKEN"], secretRef)
+	}
+	if got.ConfigDir != configDir {
+		t.Fatalf("ConfigDir = %q, want %q", got.ConfigDir, configDir)
+	}
+	if got.RegistryVersion != "2.0.0" {
+		t.Fatalf("RegistryVersion = %q, want 2.0.0", got.RegistryVersion)
+	}
+
+	preserved := registryProviderConfig(
+		config.ProviderInstanceConfig{
+			SecretEnv:  map[string]domain.SecretRef{"API_TOKEN": secretRef},
+			ConfigDir:  configDir,
+			ShadowHome: "/tmp/shadow",
+		},
+		acpregistry.Agent{ID: "demo-agent", Name: "Demo Agent", Version: "2.0.0"},
+		domain.DriverACP,
+		acpregistry.Launch{Command: "/bin/demo"},
+	)
+	if preserved.ShadowHome != "/tmp/shadow" || preserved.ConfigDir != configDir || preserved.SecretEnv["API_TOKEN"] != secretRef {
+		t.Fatalf("registryProviderConfig dropped user fields: %+v", preserved)
+	}
+}
+
 func TestImportNativeSessionValidationAndCwdPreservation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell fake ACP agent requires unix sh")

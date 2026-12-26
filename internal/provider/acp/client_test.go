@@ -385,6 +385,28 @@ func TestACPClientFSContainmentAndUnadvertisedRejection(t *testing.T) {
 		t.Fatalf("expected symlink escape to be rejected")
 	}
 
+	danglingTarget := filepath.Join(outsideDir, "created-via-dangling.txt")
+	if err := os.Symlink(danglingTarget, filepath.Join(root, "dangling_file.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if _, rpcErr := cfs.WriteTextFile(WriteTextFileRequest{Path: "dangling_file.txt", Content: "escaped"}); rpcErr == nil {
+		t.Fatalf("expected WriteTextFile via dangling symlink to be rejected")
+	}
+	if _, err := os.Stat(danglingTarget); !os.IsNotExist(err) {
+		t.Fatalf("dangling symlink target should not exist outside workspace, stat err=%v", err)
+	}
+
+	danglingDirTarget := filepath.Join(outsideDir, "missing-dir")
+	if err := os.Symlink(danglingDirTarget, filepath.Join(root, "dangling_dir")); err != nil {
+		t.Fatal(err)
+	}
+	if _, rpcErr := cfs.WriteTextFile(WriteTextFileRequest{Path: "dangling_dir/nested.txt", Content: "escaped"}); rpcErr == nil {
+		t.Fatalf("expected WriteTextFile through dangling directory symlink to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(danglingDirTarget, "nested.txt")); !os.IsNotExist(err) {
+		t.Fatalf("dangling directory symlink target should not exist outside workspace, stat err=%v", err)
+	}
+
 	var reply strings.Builder
 	client := spawnFakeACPClient(t, "standard", ClientOptions{
 		OnSessionUpdate: func(_ SessionNotification, u *SessionUpdateEnvelope) {

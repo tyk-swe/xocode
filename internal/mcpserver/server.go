@@ -1,11 +1,9 @@
 package mcpserver
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -335,7 +333,7 @@ func (s *Server) Serve(backend Backend) error {
 		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
 			scope.ExposureMode = hdr
 		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, s.approvals, contracts, readRPCTarget(r))
+		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, s.approvals, contracts)
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	sameOrigin := http.NewCrossOriginProtection()
@@ -441,38 +439,6 @@ func (s *Server) RevokeExternalToken(ctx context.Context, id domain.ExternalMCPT
 		hub.revokeToken(id)
 	}
 	return revoked, nil
-}
-
-type rpcTarget struct {
-	Method string `json:"method"`
-	Params struct {
-		Name string `json:"name"`
-	} `json:"params"`
-}
-
-func (t rpcTarget) listing() bool { return t.Method == "tools/list" }
-
-func (t rpcTarget) calledTool() string {
-	if t.Method != "tools/call" {
-		return ""
-	}
-	return t.Params.Name
-}
-
-func readRPCTarget(r *http.Request) rpcTarget {
-	if r.Body == nil || r.Method != http.MethodPost {
-		return rpcTarget{}
-	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil {
-		return rpcTarget{}
-	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	var target rpcTarget
-	if err := json.Unmarshal(body, &target); err != nil {
-		return rpcTarget{}
-	}
-	return target
 }
 
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {

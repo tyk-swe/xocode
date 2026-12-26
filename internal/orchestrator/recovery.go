@@ -197,6 +197,11 @@ func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.Thread
 	if err := holdQueue(change); err != nil {
 		return summary, err
 	}
+	if summary.InterruptedRuns > 0 {
+		if err := e.policy.applyPendingSettle(change, domain.RunStatusInterrupted); err != nil {
+			return summary, err
+		}
+	}
 
 	if len(change.events) == 0 {
 		return summary, nil

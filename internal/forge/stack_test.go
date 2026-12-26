@@ -939,3 +939,100 @@ func TestGitHubClientUpdatePRBaseRetarget(t *testing.T) {
 		t.Fatalf("gh invocation = %q, want --base main", got)
 	}
 }
+
+func TestRebaseStackSquashMergedParentWithFollowupCommits(t *testing.T) {
+	for _, deleteMergedBranch := range []bool{false, true} {
+		name := "branch_present"
+		if deleteMergedBranch {
+			name = "branch_deleted_local_sha"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			bareRemote := filepath.Join(root, "origin.git")
+			runTestGit(t, root, "init", "--bare", bareRemote)
+
+			seed := filepath.Join(root, "seed")
+			runTestGit(t, root, "clone", bareRemote, seed)
+			runTestGit(t, seed, "checkout", "-b", "main")
+			if err := os.WriteFile(filepath.Join(seed, "base.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runTestGit(t, seed, "add", "base.txt")
+			runTestGit(t, seed, "commit", "-m", "initial")
+			runTestGit(t, seed, "push", "-u", "origin", "main")
+
+			runTestGit(t, seed, "checkout", "-b", "feat-1", "main")
+			if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("a1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runTestGit(t, seed, "add", "f1.txt")
+			runTestGit(t, seed, "commit", "-m", "feat-1 A1")
+
+			runTestGit(t, seed, "checkout", "-b", "feat-2", "feat-1")
+			if err := os.WriteFile(filepath.Join(seed, "f2.txt"), []byte("b1\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runTestGit(t, seed, "add", "f2.txt")
+			runTestGit(t, seed, "commit", "-m", "feat-2 B1")
+			runTestGit(t, seed, "push", "-u", "origin", "feat-2")
+			feat2SHA := runTestGit(t, seed, "rev-parse", "HEAD")
+
+			runTestGit(t, seed, "checkout", "feat-1")
+			if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("a2\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runTestGit(t, seed, "add", "f1.txt")
+			runTestGit(t, seed, "commit", "-m", "feat-1 A2")
+			runTestGit(t, seed, "push", "-u", "origin", "feat-1")
+			feat1HeadSHA := runTestGit(t, seed, "rev-parse", "HEAD")
+
+			localRepo := filepath.Join(root, "local")
+			runTestGit(t, root, "clone", bareRemote, localRepo)
+			runTestGit(t, localRepo, "fetch", "origin", "feat-1")
+
+			runTestGit(t, seed, "checkout", "main")
+			if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("a2\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runTestGit(t, seed, "add", "f1.txt")
+			runTestGit(t, seed, "commit", "-m", "feat-1 (#1) squash M2")
+			runTestGit(t, seed, "push", "origin", "main")
+			if deleteMergedBranch {
+				runTestGit(t, seed, "push", "origin", ":feat-1")
+			}
+
+			client := newFakeStackClient(
+				testPR(1, "feat-1", "main", feat1HeadSHA, domain.PullRequestStateMerged),
+				testPR(2, "feat-2", "feat-1", feat2SHA, domain.PullRequestStateOpen),
+			)
+
+			res, err := RebaseStack(t.Context(), client, RebaseStackInput{
+				Cwd:             localRepo,
+				Target:          PullRequestIdentity{Number: 2},
+				ExpectedHeadSHA: feat2SHA,
+			})
+			if err != nil {
+				t.Fatalf("RebaseStack failed when merged parent had follow-up commit: %v", err)
+			}
+			if res.Outcome != "rebased" {
+				t.Fatalf("outcome = %q, want rebased", res.Outcome)
+			}
+			if len(res.Steps) != 2 || res.Steps[1].Status != StackStepCompleted || res.Steps[1].Retargeted != "main" {
+				t.Fatalf("unexpected steps: %+v", res.Steps)
+			}
+
+			remoteMain := runTestGit(t, bareRemote, "rev-parse", "refs/heads/main")
+			remoteF2 := runTestGit(t, bareRemote, "rev-parse", "refs/heads/feat-2")
+			runTestGit(t, bareRemote, "merge-base", "--is-ancestor", remoteMain, remoteF2)
+			if count := runTestGit(t, bareRemote, "rev-list", "--count", remoteMain+".."+remoteF2); count != "1" {
+				t.Fatalf("expected only B1 on top of main, got %s commits", count)
+			}
+			if got := runTestGit(t, bareRemote, "show", remoteF2+":f1.txt"); got != "a2" {
+				t.Fatalf("rebased feat-2 f1.txt = %q, want a2", got)
+			}
+			if got := runTestGit(t, bareRemote, "show", remoteF2+":f2.txt"); got != "b1" {
+				t.Fatalf("rebased feat-2 f2.txt = %q, want b1", got)
+			}
+		})
+	}
+}

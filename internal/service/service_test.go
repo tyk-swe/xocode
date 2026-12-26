@@ -1,13 +1,22 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/proc"
 )
 
 func TestEnvFileParsingAndApply(t *testing.T) {
@@ -108,6 +117,17 @@ func TestServiceManagerLifecycleAcrossPlatforms(t *testing.T) {
 				if !strings.Contains(unit, "<Task") || !strings.Contains(unit, "--port 7420") {
 					t.Fatalf("unexpected windows task xml:\n%s", unit)
 				}
+				if !strings.Contains(unit, `encoding="UTF-8"`) || strings.Contains(unit, `encoding="UTF-16"`) {
+					t.Fatalf("expected UTF-8 XML declaration matching file bytes:\n%s", unit)
+				}
+				dec := xml.NewDecoder(bytes.NewReader(unitBytes))
+				for {
+					if _, err := dec.Token(); errors.Is(err, io.EOF) {
+						break
+					} else if err != nil {
+						t.Fatalf("windows task xml failed to parse as UTF-8 XML: %v\n%s", err, unit)
+					}
+				}
 			}
 
 			protected, err := Protect(ctx, opts)
@@ -172,6 +192,130 @@ func TestKeepAwakeLifecycle(t *testing.T) {
 	if ka.Active() {
 		t.Fatalf("expected inactive after SetActive(false)")
 	}
+}
+
+func TestKeepAwakeFailureEarlyExitAndProcessGroup(t *testing.T) {
+	t.Run("unavailable factory stays inactive and retries", func(t *testing.T) {
+		var calls atomic.Int32
+		var available atomic.Bool
+		ka := NewKeepAwake(true, func(ctx context.Context) (*exec.Cmd, bool) {
+			calls.Add(1)
+			if !available.Load() {
+				return nil, false
+			}
+			cmd := exec.CommandContext(ctx, "sleep", "30")
+			proc.KillGroupOnCancel(cmd)
+			return cmd, true
+		})
+		defer ka.Close()
+
+		ka.SetActive(true)
+		if ka.Active() {
+			t.Fatal("expected inactive when factory returns ok=false")
+		}
+		available.Store(true)
+		ka.SetActive(true)
+		if !ka.Active() {
+			t.Fatal("expected active after retry when factory succeeds")
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("factory calls = %d, want 2", got)
+		}
+	})
+
+	t.Run("start error stays inactive and retries", func(t *testing.T) {
+		var calls atomic.Int32
+		ka := NewKeepAwake(true, func(ctx context.Context) (*exec.Cmd, bool) {
+			if calls.Add(1) == 1 {
+				return exec.CommandContext(ctx, filepath.Join(t.TempDir(), "does-not-exist")), true
+			}
+			cmd := exec.CommandContext(ctx, "sleep", "30")
+			proc.KillGroupOnCancel(cmd)
+			return cmd, true
+		})
+		defer ka.Close()
+
+		ka.SetActive(true)
+		if ka.Active() {
+			t.Fatal("expected inactive when cmd.Start fails")
+		}
+		ka.SetActive(true)
+		if !ka.Active() {
+			t.Fatal("expected active on subsequent retry")
+		}
+	})
+
+	t.Run("early exit clears active state for retry", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix shell command")
+		}
+		var calls atomic.Int32
+		ka := NewKeepAwake(true, func(ctx context.Context) (*exec.Cmd, bool) {
+			if calls.Add(1) == 1 {
+				return exec.CommandContext(ctx, "sh", "-c", "exit 0"), true
+			}
+			cmd := exec.CommandContext(ctx, "sleep", "30")
+			proc.KillGroupOnCancel(cmd)
+			return cmd, true
+		})
+		defer ka.Close()
+
+		ka.SetActive(true)
+		deadline := time.Now().Add(3 * time.Second)
+		for ka.Active() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if ka.Active() {
+			t.Fatal("expected Active() to become false after inhibitor exited early")
+		}
+		ka.SetActive(true)
+		if !ka.Active() {
+			t.Fatal("expected retry to activate after early exit")
+		}
+	})
+
+	t.Run("defaultInhibitorFactory configures process group kill", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix process groups")
+		}
+		if cmd, ok := defaultInhibitorFactory(t.Context()); ok {
+			if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid || cmd.Cancel == nil {
+				t.Fatalf("expected defaultInhibitorFactory to configure KillGroupOnCancel, got SysProcAttr=%+v Cancel=%v", cmd.SysProcAttr, cmd.Cancel != nil)
+			}
+		}
+
+		pidFile := filepath.Join(t.TempDir(), "child.pid")
+		ka := NewKeepAwake(true, func(ctx context.Context) (*exec.Cmd, bool) {
+			cmd := exec.CommandContext(ctx, "sh", "-c", `sleep 60 & echo $! > "$1"; wait`, "--", pidFile)
+			proc.KillGroupOnCancel(cmd)
+			return cmd, true
+		})
+		ka.SetActive(true)
+		var childPID int
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(pidFile); err == nil {
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(raw))); err == nil && pid > 0 {
+					childPID = pid
+					break
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if childPID == 0 {
+			ka.Close()
+			t.Fatal("child process did not write pid file")
+		}
+		ka.SetActive(false)
+		deadline = time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if err := exec.Command("kill", "-0", strconv.Itoa(childPID)).Run(); err != nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("grandchild sleep pid %d survived SetActive(false)", childPID)
+	})
 }
 
 func TestHostPressureWarnings(t *testing.T) {

@@ -293,7 +293,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
 	}
 
-	agentRunner := NewOrchestratorAgentRunner(a.engine, a.registry, cfg)
+	agentRunner := NewOrchestratorAgentRunner(a.engine, a.registry, a.Config)
 	agentRunner.prober = a
 	a.workflows = workflow.NewRunner(st, agentRunner)
 	a.scheduler = scheduler.New(st, &a.engine.Threads, &a.engine.Runs,
@@ -481,6 +481,8 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 		}
 		prevProvider := next.Defaults.Provider
 		prevModel := next.Defaults.Model
+		prevUseWorktree := next.Defaults.UseWorktree
+		prevStartFromOrigin := next.NewWorktreesStartFromOrigin
 		if err := fn(&next); err != nil {
 			return err
 		}
@@ -489,6 +491,12 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 		}
 		if next.Defaults.Model != prevModel {
 			next.Explicit.Model = next.Defaults.Model != ""
+		}
+		if next.Defaults.UseWorktree != prevUseWorktree {
+			next.Explicit.UseWorktree = true
+		}
+		if next.NewWorktreesStartFromOrigin != prevStartFromOrigin {
+			next.Explicit.StartFromOrigin = true
 		}
 		next.HomeDir = dir
 		loaded, prep, err := a.prepareAndSaveConfigLocked(prev, next)

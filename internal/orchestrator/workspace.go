@@ -49,6 +49,51 @@ func provisionThreadWorkspace(ctx context.Context, project domain.Project, threa
 	return plannedWorktreeWithRepos(project, threadID, input, repos).create(ctx, input.BaseBranch)
 }
 
+func provisionDerivedWorkspace(
+	ctx context.Context,
+	project domain.Project,
+	source domain.ThreadProjection,
+	sourceCwd string,
+	targetThreadID domain.ThreadID,
+	input CreateThreadInput,
+) (threadWorkspace, error) {
+	repos, err := checkpoint.DiscoverRepositories(ctx, project.WorkspaceRoot, project.TrackedFolders, project.IgnoredRepos)
+	if err != nil {
+		return threadWorkspace{}, err
+	}
+	if len(repos) == 0 {
+		return threadWorkspace{}, fmt.Errorf("%w: worktrees require a Git repository. Open a repository inside %s or start without a worktree", ErrCommandRejected, project.WorkspaceRoot)
+	}
+	planned := plannedWorktreeWithRepos(project, targetThreadID, input, repos)
+	baseRef := strings.TrimSpace(input.BaseBranch)
+	if len(planned.repoWorktrees) == 0 {
+		if baseRef == "" {
+			head, err := checkpoint.HeadCommit(ctx, sourceCwd)
+			if err != nil {
+				return threadWorkspace{}, err
+			}
+			baseRef = head
+		}
+		return planned.create(ctx, baseRef)
+	}
+	repoBaseRefs := make(map[string]string, len(planned.repoWorktrees))
+	if baseRef == "" {
+		for _, rw := range source.Thread.RepoWorktrees {
+			if strings.TrimSpace(rw.WorktreePath) == "" {
+				continue
+			}
+			head, err := checkpoint.HeadCommit(ctx, rw.WorktreePath)
+			if err != nil {
+				return threadWorkspace{}, fmt.Errorf("resolve head for source repo worktree %s: %w", rw.WorktreePath, err)
+			}
+			if head != "" {
+				repoBaseRefs[canonicalDirPath(rw.RepoPath)] = head
+			}
+		}
+	}
+	return planned.createWithRepoBases(ctx, baseRef, repoBaseRefs)
+}
+
 func launchWorkspace(ctx context.Context, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, *domain.RunPreparation, error) {
 	if !input.CreateWorktree {
 		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil, nil
@@ -230,6 +275,10 @@ func worktreeOptionsFromPolicy(policy *domain.WorktreePolicy) []checkpoint.Workt
 }
 
 func (w threadWorkspace) create(ctx context.Context, baseRef string) (threadWorkspace, error) {
+	return w.createWithRepoBases(ctx, baseRef, nil)
+}
+
+func (w threadWorkspace) createWithRepoBases(ctx context.Context, baseRef string, repoBaseRefs map[string]string) (threadWorkspace, error) {
 	repoCfg, _, _, err := config.LoadRepoConfig(w.repoDir)
 	if err != nil {
 		return threadWorkspace{}, fmt.Errorf("create thread worktree: %w", err)
@@ -264,7 +313,8 @@ func (w threadWorkspace) create(ctx context.Context, baseRef string) (threadWork
 	actual := make([]domain.ThreadRepoWorktree, 0, len(w.repoWorktrees))
 	for _, target := range w.repoWorktrees {
 		branch := cmp.Or(target.Branch, w.branch)
-		info, err := checkpoint.CreateWorktree(ctx, target.RepoPath, baseRef, branch, target.WorktreePath, opts...)
+		targetBase := cmp.Or(repoBaseRefs[canonicalDirPath(target.RepoPath)], baseRef)
+		info, err := checkpoint.CreateWorktree(ctx, target.RepoPath, targetBase, branch, target.WorktreePath, opts...)
 		if err != nil {
 			partial := threadWorkspace{worktreePath: w.worktreePath, createdRepos: created}
 			_ = partial.discard(ctx)
@@ -611,23 +661,24 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 	if err != nil {
 		return err
 	}
-	keep := []string{project.WorkspaceRoot}
+	protectedRoots := []string{project.WorkspaceRoot}
 	for _, repo := range project.Repositories {
-		keep = append(keep, repo.Path)
+		protectedRoots = append(protectedRoots, repo.Path)
 	}
 	for _, p := range projects {
-		keep = append(keep, p.WorkspaceRoot)
+		protectedRoots = append(protectedRoots, p.WorkspaceRoot)
 		for _, repo := range p.Repositories {
-			keep = append(keep, repo.Path)
+			protectedRoots = append(protectedRoots, repo.Path)
 		}
 	}
+	var activeWorktrees []string
 	for _, shell := range shells {
 		if shell.ID == eff.ThreadID {
 			continue
 		}
-		keep = append(keep, shell.WorktreePath)
+		activeWorktrees = append(activeWorktrees, shell.WorktreePath)
 		for _, rw := range shell.RepoWorktrees {
-			keep = append(keep, rw.WorktreePath)
+			activeWorktrees = append(activeWorktrees, rw.WorktreePath)
 		}
 	}
 
@@ -636,7 +687,16 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 		if err != nil {
 			return false, err
 		}
-		return slices.ContainsFunc(keep, func(other string) bool {
+		if slices.ContainsFunc(protectedRoots, func(root string) bool {
+			if strings.TrimSpace(root) == "" {
+				return false
+			}
+			canonical, err := checkpoint.CanonicalizePath(root)
+			return err == nil && checkpoint.PathContains(target, canonical)
+		}) {
+			return true, nil
+		}
+		return slices.ContainsFunc(activeWorktrees, func(other string) bool {
 			if strings.TrimSpace(other) == "" {
 				return false
 			}

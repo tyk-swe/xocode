@@ -44,9 +44,17 @@ func (p CommandPolicy) DecideThreadWorkspaceMove(change *threadChange, cmd domai
 		return nil
 	}
 	payload := ThreadMetadataUpdatedPayload{
-		ProjectID:     &target.ID,
-		WorktreePath:  &worktreePath,
-		WorktreeOwned: thread.WorktreeOwned && !cwdChanged && worktreePath != "",
+		ProjectID: &target.ID,
+	}
+	if worktreePath == "" {
+		payload.ClearWorktree = true
+	} else {
+		payload.WorktreePath = &worktreePath
+		payload.WorktreeOwned = thread.WorktreeOwned && !cwdChanged
+		if cwdChanged || target.ID != thread.ProjectID {
+			empty := []domain.ThreadRepoWorktree{}
+			payload.RepoWorktrees = &empty
+		}
 	}
 	if cwdChanged {
 		noBranch := ""

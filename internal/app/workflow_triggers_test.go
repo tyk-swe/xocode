@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/workflow"
@@ -294,6 +296,81 @@ func TestAppWorkflowDirCacheConcurrentLazyInit(t *testing.T) {
 		if got[i] != got[0] {
 			t.Fatalf("goroutine %d got different cache instance", i)
 		}
+	}
+}
+
+type spyForgeIssueClient struct {
+	forge.Client
+	listIssueCalls atomic.Int32
+}
+
+func (s *spyForgeIssueClient) Available(context.Context, string) bool { return true }
+
+func (s *spyForgeIssueClient) ListIssues(context.Context, string, string, string, int) ([]forge.IssueItem, error) {
+	s.listIssueCalls.Add(1)
+	return []forge.IssueItem{{Key: "GH-1", Title: "Should not trigger", State: "open"}}, nil
+}
+
+func (s *spyForgeIssueClient) ListPRs(context.Context, string, string, string, int) ([]forge.PullRequestSummary, error) {
+	return nil, nil
+}
+
+func TestFireIssueTriggerDoesNotFallbackToForgeWhenConfiguredTrackerFails(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	homeDir := t.TempDir()
+	repoDir := t.TempDir()
+
+	wfDir := filepath.Join(repoDir, config.DefaultDirName, config.WorkflowsDirName)
+	check.NoError(t, os.MkdirAll(wfDir, 0o755), "mkdir workflows")
+	wfYAML := `name: issue-triage
+triggers:
+  - type: issue
+    state: open
+steps:
+  - id: log
+    type: shell
+    cmd: "printf triggered"
+`
+	check.NoError(t, os.WriteFile(filepath.Join(wfDir, "issue-triage.yaml"), []byte(wfYAML), 0o644), "write workflow")
+
+	spyForge := &spyForgeIssueClient{}
+	a, err := Open(ctx,
+		WithHomeDir(homeDir),
+		WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))),
+		WithForgeClient(spyForge),
+		WithDisableCheckpoints(true),
+		WithWorkerCount(1),
+		WithWorkerPollInterval(10*time.Millisecond),
+	)
+	check.NoError(t, err, "Open")
+	t.Cleanup(func() { _ = a.Close(context.Background()) })
+	a.scheduler.Close()
+	a.prWatcher.Close()
+
+	proj, _, err := a.EnsureProject(ctx, repoDir)
+	check.NoError(t, err, "EnsureProject")
+	_, err = a.ConfigureProject(ctx, proj.ID, ProjectConfigPatch{WorkflowTriggers: new(true)})
+	check.NoError(t, err, "approve triggers")
+	_, err = a.engine.Projects.MutateProject(ctx, proj.ID, func(p *domain.Project) error {
+		p.IssueTracker = &domain.IssueTracker{
+			Kind:     "linear",
+			Scope:    "ENG",
+			TokenRef: "sec_missing_token_ref",
+		}
+		return nil
+	})
+	check.NoError(t, err, "attach broken issue tracker")
+
+	a.PollWorkflowForgeTriggers(ctx)
+
+	if calls := spyForge.listIssueCalls.Load(); calls != 0 {
+		t.Fatalf("fireIssueTrigger fell back to forgeClient.ListIssues (%d calls) when configured tracker failed to open", calls)
+	}
+	runs, err := a.ListWorkflowRuns(ctx, proj.ID, "")
+	check.NoError(t, err, "ListWorkflowRuns")
+	if len(runs) != 0 {
+		t.Fatalf("expected 0 workflow runs when configured tracker fails to open, got %+v", runs)
 	}
 }
 

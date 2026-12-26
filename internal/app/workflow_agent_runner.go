@@ -21,13 +21,13 @@ import (
 type OrchestratorAgentRunner struct {
 	engine   *orchestrator.Engine
 	registry *provider.Registry
-	cfg      config.Config
+	cfg      func() config.Config
 	prober   adapterProber
 }
 
 var _ workflow.AgentRunner = (*OrchestratorAgentRunner)(nil)
 
-func NewOrchestratorAgentRunner(engine *orchestrator.Engine, registry *provider.Registry, cfg config.Config) *OrchestratorAgentRunner {
+func NewOrchestratorAgentRunner(engine *orchestrator.Engine, registry *provider.Registry, cfg func() config.Config) *OrchestratorAgentRunner {
 	return &OrchestratorAgentRunner{engine: engine, registry: registry, cfg: cfg}
 }
 
@@ -70,7 +70,12 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		return workflow.AgentStepResult{}, err
 	}
 
-	modelSel, err := resolveModelSelection(ctx, r.cfg, r.registry, r.prober, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
+	cfg := config.Config{}
+	if r.cfg != nil {
+		cfg = r.cfg()
+	}
+
+	modelSel, err := resolveModelSelection(ctx, cfg, r.registry, r.prober, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}
@@ -81,8 +86,8 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		ProjectID:       projectID,
 		Title:           fmt.Sprintf("[%s] %s", req.WorkflowName, cmp.Or(strings.TrimSpace(req.StepName), req.StepID)),
 		ModelSelection:  modelSel,
-		RuntimeMode:     cmp.Or(req.RuntimeMode, r.cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode),
-		InteractionMode: cmp.Or(req.InteractionMode, r.cfg.Defaults.InteractionMode, domain.DefaultInteractionMode),
+		RuntimeMode:     cmp.Or(req.RuntimeMode, cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode),
+		InteractionMode: cmp.Or(req.InteractionMode, cfg.Defaults.InteractionMode, domain.DefaultInteractionMode),
 		CreateWorktree:  req.UseWorktree,
 		Lineage: &domain.ThreadLineage{
 			RootThreadID: req.ThreadID,

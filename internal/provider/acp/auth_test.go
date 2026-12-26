@@ -60,6 +60,19 @@ func runFakeACPAuthServer(scenario string) {
 		}
 		switch req.Method {
 		case MethodInitialize:
+			if scenario == "v2_auth_login" {
+				sendResult(req.ID, map[string]any{
+					"protocolVersion": 2,
+					"info":            map[string]any{"name": "fake-v2-auth-acp", "version": "2.0.0"},
+					"authMethods": []map[string]any{
+						{"id": "oauth-browser", "name": "Browser OAuth", "type": "oauth"},
+					},
+					"capabilities": map[string]any{
+						"session": map[string]any{},
+					},
+				})
+				continue
+			}
 			sendResult(req.ID, map[string]any{
 				"protocolVersion": 1,
 				"agentInfo":       map[string]any{"name": "fake-auth-acp", "version": "1.0.0"},
@@ -72,7 +85,7 @@ func runFakeACPAuthServer(scenario string) {
 				},
 			})
 		case MethodAuthenticate:
-			if scenario == "login_fallback" {
+			if scenario == "login_fallback" || scenario == "v2_auth_login" {
 				sendErr(req.ID, ErrCodeMethodNotFound, "method not found")
 				continue
 			}
@@ -201,5 +214,28 @@ func TestACPAdapterAuthenticateAndLogoutFallbacks(t *testing.T) {
 	logoutFallback := newAuthTestAdapter(t, "logout_fallback")
 	if err := logoutFallback.Logout(ctx); err != nil {
 		t.Fatalf("Logout fallback to v1 logout: %v", err)
+	}
+}
+
+func TestACPAdapterV2HandshakeUsesAuthLoginWithSavedAuthMethod(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	adapter := NewAdapter(Config{
+		InstanceID:  "fake-v2-auth",
+		DisplayName: "Fake V2 Auth ACP",
+		Command:     os.Args[0],
+		Args:        []string{"-test.run=^TestACPAuthHelperProcess$"},
+		AuthMethod:  "oauth-browser",
+		Env: map[string]string{
+			"GO_WANT_ACP_AUTH_HELPER": "1",
+			"ACP_AUTH_SCENARIO":       "v2_auth_login",
+		},
+	})
+
+	probe := adapter.Probe(ctx)
+	if !probe.Available || probe.AuthRequired {
+		t.Fatalf("expected v2 Probe with saved AuthMethod to succeed via auth/login, got %+v", probe)
 	}
 }

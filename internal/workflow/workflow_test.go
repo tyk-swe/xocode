@@ -3195,3 +3195,50 @@ steps:
 		}
 	}
 }
+
+func TestSendSignalHonorsAuthorizeAndProjectScope(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+	runner := workflow.NewRunner(st, nil)
+	projectA := domain.NewProjectID()
+	projectB := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	def, err := workflow.Parse([]byte(`
+name: auth-gate
+steps:
+  - id: wait_go
+    type: wait
+    channel: go
+  - id: finish
+    type: shell
+    cmd: "printf done"
+`), "auth-gate.yaml")
+	check.NoError(t, err, "Parse")
+
+	runA, err := runner.Start(ctx, def, projectA, workDir, nil, "")
+	check.NoError(t, err, "Start")
+
+	if _, err := runner.FindOpenWait(ctx, projectB, workflow.SignalAddress{RunID: runA.ID, Wait: "wait_go"}); !errors.Is(err, workflow.ErrRunNotFound) {
+		t.Fatalf("FindOpenWait across projects = %v, want ErrRunNotFound", err)
+	}
+
+	denyErr := errors.New("denied")
+	if _, err := runner.SendSignal(ctx, projectA, workflow.SignalAddress{Workflow: "auth-gate", Channel: "go"}, "ok", workflow.ResumeOptions{
+		Authorize: func(domain.WorkflowRun) error { return denyErr },
+	}); !errors.Is(err, denyErr) {
+		t.Fatalf("SendSignal channel with failing Authorize = %v, want %v", err, denyErr)
+	}
+	if _, err := runner.SendSignal(ctx, projectA, workflow.SignalAddress{RunID: runA.ID, Wait: "wait_go"}, "ok", workflow.ResumeOptions{
+		Authorize: func(domain.WorkflowRun) error { return denyErr },
+	}); !errors.Is(err, denyErr) {
+		t.Fatalf("SendSignal run with failing Authorize = %v, want %v", err, denyErr)
+	}
+
+	detail, ok, err := runner.GetRun(ctx, runA.ID)
+	check.NoError(t, err, "GetRun")
+	if !ok || detail.Run.Status != domain.WorkflowRunWaiting || detail.Steps[0].Status != domain.WorkflowStepWaiting {
+		t.Fatalf("denied SendSignal must leave wait untouched, got run=%s step=%s", detail.Run.Status, detail.Steps[0].Status)
+	}
+}

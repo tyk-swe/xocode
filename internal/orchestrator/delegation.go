@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
@@ -206,7 +205,12 @@ func (e *Delegation) taskWorkspace(
 	strategy *domain.WorkspaceStrategy,
 ) (threadWorkspace, error) {
 	if strategy == nil || strategy.Type == "" {
-		return threadWorkspace{branch: parent.Thread.Branch, worktreePath: parent.Thread.WorktreePath, owned: parent.Thread.WorktreeOwned}, nil
+		return threadWorkspace{
+			branch:        parent.Thread.Branch,
+			worktreePath:  parent.Thread.WorktreePath,
+			owned:         parent.Thread.WorktreeOwned,
+			repoWorktrees: slices.Clone(parent.Thread.RepoWorktrees),
+		}, nil
 	}
 	if strategy.Type != domain.WorkspaceStrategyWorktree {
 		return threadWorkspace{}, fmt.Errorf("%w: a delegated task cannot use workspace %q", ErrCommandRejected, strategy.Type)
@@ -222,14 +226,9 @@ func (e *Delegation) taskWorkspace(
 	if err != nil {
 		return threadWorkspace{}, err
 	}
-	head, err := checkpoint.HeadCommit(ctx, cwd)
-	if err != nil {
-		return threadWorkspace{}, err
-	}
-	return provisionThreadWorkspace(ctx, project, childID, CreateThreadInput{
+	return provisionDerivedWorkspace(ctx, project, parent, cwd, childID, CreateThreadInput{
 		CreateWorktree: true,
 		Branch:         strategy.Branch,
-		BaseBranch:     head,
 	})
 }
 
@@ -265,6 +264,7 @@ func (p CommandPolicy) DecideDelegatedTask(change, childChange *threadChange, d 
 		Branch:             d.workspace.branch,
 		WorktreePath:       d.workspace.worktreePath,
 		WorktreeOwned:      d.workspace.owned,
+		RepoWorktrees:      slices.Clone(d.workspace.repoWorktrees),
 		Lineage: domain.ThreadLineage{
 			ParentThreadID:       &parentID,
 			RelationshipToParent: &relationship,
@@ -916,8 +916,14 @@ func (e *Delegation) WaitForDelegatedTask(ctx context.Context, parentID domain.T
 			return false, ctx.Err()
 		case <-timer.C:
 			return true, nil
-		case <-parentSub.Events():
-		case <-childSub.Events():
+		case _, ok := <-parentSub.Events():
+			if !ok {
+				return false, ErrEngineClosed
+			}
+		case _, ok := <-childSub.Events():
+			if !ok {
+				return false, ErrEngineClosed
+			}
 		}
 	}
 }

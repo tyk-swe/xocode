@@ -46,6 +46,7 @@ type fakeBackend struct {
 	scheduleRequests []scheduler.Request
 	prs              []forge.PRRequest
 	prErr            error
+	prFn             func(forge.PRRequest) (forge.PRResult, error)
 	suggestions      []prompt.Choice
 	WorkspaceOperations
 	mu sync.Mutex
@@ -6024,6 +6025,9 @@ func TestSlashAttachPlanReopenAndEventResync(t *testing.T) {
 	if !slices.Equal(m.composer.Draft().Files(), []string{sample}) {
 		t.Fatalf("expected /attach to attach %s, got %v", sample, m.composer.Draft().Files())
 	}
+	if m.toastLevel != toastSuccess || m.toastText != "Attached file" {
+		t.Fatalf("expected /attach success toast, got (%v, %q)", m.toastLevel, m.toastText)
+	}
 	m = m.withComposer(m.composer.Reset())
 
 	m = showThread(t, fb, m, func(p *domain.ThreadProjection) { proposePlan(p, 1) })
@@ -6195,6 +6199,9 @@ func (f *fakeBackend) Suggest(ctx context.Context, in prompt.Suggestions) ([]pro
 
 func (f *fakeBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error) {
 	f.prs = append(f.prs, in)
+	if f.prFn != nil {
+		return f.prFn(in)
+	}
 	if in.Action == "diff" {
 		pr := forge.PullRequestReadResult{PullRequestIdentity: forge.PullRequestIdentity{URL: in.PR}, HeadSHA: in.ExpectedHeadSHA, DiffPatch: onePatch("demo.txt", "@@ -1,2 +1,3 @@\n-old\n+new\n+extra\n context\n")}
 		return forge.PRResult{PR: &pr}, nil
@@ -9017,6 +9024,26 @@ func TestPullRequestStackActionsAndFormatting(t *testing.T) {
 	}
 	if strings.Contains(formatted, "—") {
 		t.Fatalf("formatPRResult should not contain em-dash:\n%s", formatted)
+	}
+
+	fb.prFn = func(in forge.PRRequest) (forge.PRResult, error) {
+		return forge.PRResult{
+			URL:     in.PR,
+			Outcome: "partial",
+			StackSteps: []forge.StackStep{
+				{Number: 11, HeadBranch: "feat-1", BaseBranch: "main", Status: forge.StackStepCompleted, Detail: "merged"},
+				{Number: 12, HeadBranch: "feat-2", BaseBranch: "main", Status: forge.StackStepFailed, Detail: "checks failed"},
+			},
+		}, errors.New("merge blocked")
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Stack steps", "Error: merge blocked"}, nil)
+	if m.toastLevel != toastError || m.toastText != "merge blocked" {
+		t.Fatalf("expected partial stack failure to set error toast, got (%v, %q)", m.toastLevel, m.toastText)
+	}
+	if !slices.ContainsFunc(m.errorLog, func(e errorLogEntry) bool { return strings.Contains(e.message, "merge blocked") }) {
+		t.Fatalf("expected partial stack failure to record error log entry, got %+v", m.errorLog)
 	}
 }
 

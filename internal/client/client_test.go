@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
@@ -285,5 +286,53 @@ func TestSubscribeSinceRelaunchesAndEmitsConnectedAndResync(t *testing.T) {
 	}
 	if launches.Load() != 1 {
 		t.Fatalf("expected 1 relaunch attempt, got %d", launches.Load())
+	}
+}
+
+func TestImportNativeSessionAbsolutizesRelativeCwdAndProject(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "work")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(dir)
+
+	var got app.ImportNativeSessionInput
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	c := &Client{
+		home:     t.TempDir(),
+		http:     srv.Client(),
+		endpoint: rpc.Endpoint{Version: rpc.Version, Port: port, Token: "tok"},
+	}
+
+	if _, err := c.ImportNativeSession(t.Context(), app.ImportNativeSessionInput{
+		ProviderInstanceID: "fake-acp",
+		NativeSessionID:    "ses-1",
+		Project:            ".",
+		Cwd:                "./work",
+	}); err != nil {
+		t.Fatalf("ImportNativeSession: %v", err)
+	}
+
+	wantDir, err := filepath.Abs(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSub := filepath.Join(wantDir, "work")
+	if got.Project != wantDir {
+		t.Fatalf("wire Project = %q, want %q", got.Project, wantDir)
+	}
+	if got.Cwd != wantSub {
+		t.Fatalf("wire Cwd = %q, want %q", got.Cwd, wantSub)
 	}
 }

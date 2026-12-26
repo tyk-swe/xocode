@@ -356,19 +356,17 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 
 func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {
 	enabled := true
-	return config.ProviderInstanceConfig{
-		Driver:          driver,
-		DisplayName:     cmp.Or(existing.DisplayName, agent.Name),
-		Enabled:         cmp.Or(existing.Enabled, &enabled),
-		Command:         launch.Command,
-		Args:            launch.Args,
-		Env:             mergedEnv(existing.Env, launch.Env),
-		DefaultModel:    existing.DefaultModel,
-		Models:          existing.Models,
-		Workdir:         existing.Workdir,
-		AuthMethod:      existing.AuthMethod,
-		RegistryVersion: agent.Version,
-	}
+	next := existing
+	next.Driver = driver
+	next.DisplayName = cmp.Or(existing.DisplayName, agent.Name)
+	next.Enabled = cmp.Or(existing.Enabled, &enabled)
+	next.Command = launch.Command
+	next.Args = slices.Clone(launch.Args)
+	next.Env = mergedEnv(existing.Env, launch.Env)
+	next.SecretEnv = maps.Clone(existing.SecretEnv)
+	next.Models = slices.Clone(existing.Models)
+	next.RegistryVersion = agent.Version
+	return next
 }
 
 func mergedEnv(user, registry map[string]string) map[string]string {

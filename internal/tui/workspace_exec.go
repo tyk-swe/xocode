@@ -585,7 +585,7 @@ func (m Model) execBody(width int) []string {
 			header += " (truncated)"
 		}
 		lines = append(lines, "", muted.Bold(true).Render(header))
-		clean := strings.TrimRight(ui.Sanitize(body), "\n")
+		clean := strings.TrimRight(ui.SanitizeText(body), "\n")
 		for rawLine := range strings.SplitSeq(clean, "\n") {
 			for wrapped := range strings.SplitSeq(ansi.Wrap(rawLine, max(width, 1), ""), "\n") {
 				lines = append(lines, styleFn(wrapped))

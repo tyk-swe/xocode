@@ -300,13 +300,8 @@ func (p CommandPolicy) applyPendingSettle(change *threadChange, status domain.Ru
 }
 
 func settleWhenIdle(change *threadChange) error {
-	if !change.proj.Thread.PendingSettle || change.proj.Thread.Goal.IsActive() || busyReason(change.proj) != "" || slices.ContainsFunc(change.proj.Runs, isQueued) {
+	if !change.proj.Thread.PendingSettle || settleBlocker(change.proj) != "" {
 		return nil
-	}
-	for _, w := range change.proj.Thread.BackgroundWaits {
-		if w.Awaited {
-			return nil
-		}
 	}
 	if err := change.emit(domain.EventThreadPendingSettleUpdated, ThreadPendingSettleUpdatedPayload{
 		PendingSettle: false,

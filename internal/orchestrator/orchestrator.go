@@ -111,6 +111,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		commandExecutor: e.commandExecutor,
 		health:          e.health,
 		registry:        cfg.Registry,
+		sessions:        e.sessions,
 		textGen:         cfg.TextGen,
 	}
 	e.Runs = Runs{

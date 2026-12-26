@@ -99,6 +99,7 @@ type eventSubscription struct {
 	dropped   uint64
 	closed    bool
 	notify    chan struct{}
+	done      chan struct{}
 	cancel    context.CancelFunc
 }
 
@@ -191,8 +192,12 @@ func (sub *eventSubscription) close() {
 		return
 	}
 	sub.closed = true
+	done := sub.done
 	cancel := sub.cancel
 	sub.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
 	if cancel != nil {
 		cancel()
 	}
@@ -586,6 +591,7 @@ func (h *eventHub) handleCreateSubscription(w http.ResponseWriter, r *http.Reque
 		cursor:        startCursor,
 		expiresAt:     now.Add(h.leaseDuration),
 		notify:        make(chan struct{}, 1),
+		done:          make(chan struct{}),
 		cancel:        cancel,
 	}
 
@@ -822,6 +828,12 @@ func (h *eventHub) handlePollSubscription(w http.ResponseWriter, r *http.Request
 		select {
 		case <-r.Context().Done():
 			return
+		case <-h.stop:
+			writeJSONError(w, http.StatusGone, "subscription closed")
+			return
+		case <-sub.done:
+			writeJSONError(w, http.StatusGone, "subscription closed")
+			return
 		case <-timer.C:
 		case <-sub.notify:
 		}
@@ -895,6 +907,8 @@ func (h *eventHub) handleStreamSubscription(w http.ResponseWriter, r *http.Reque
 		case <-r.Context().Done():
 			return
 		case <-h.stop:
+			return
+		case <-sub.done:
 			return
 		case <-sub.notify:
 			if sub.isExpiredOrClosed(h.now()) || !writeBatch() {

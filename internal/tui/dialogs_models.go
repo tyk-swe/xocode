@@ -670,6 +670,7 @@ func (m Model) permissionItems() []dialog.Item[intent] {
 				hint = "repo · untrusted"
 				markerColor = m.palette.Muted
 			}
+			resolvedRule := resolved
 			ruleSummary := describePermissionRuleTargets(resolved.Rule)
 			items = append(items, dialog.Item[intent]{
 				Key:         fmt.Sprintf("%s%d", permissionRuleKeyPrefix, i),
@@ -681,6 +682,9 @@ func (m Model) permissionItems() []dialog.Item[intent] {
 				Marker:      "●",
 				MarkerColor: markerColor,
 				KeepOpen:    true,
+				Intent: func(m Model) (Model, tea.Cmd) {
+					return m.openPermissionRuleDetails(resolvedRule), nil
+				},
 			})
 		}
 	}
@@ -694,6 +698,41 @@ func (m Model) permissionItems() []dialog.Item[intent] {
 		Intent:      Model.openAddPermissionRule,
 	})
 	return items
+}
+
+func (m Model) openPermissionRuleDetails(resolved domain.ResolvedPermissionRule) Model {
+	norm := resolved.Rule.Normalized()
+	tier := string(resolved.Tier)
+	if resolved.Untrusted {
+		tier += " (untrusted)"
+	}
+	status := "inactive"
+	if resolved.Active {
+		status = "active"
+	}
+	lines := []string{
+		"Tier: " + tier,
+		"Action: " + string(norm.Action),
+		"Status: " + status,
+	}
+	if norm.Kind != "" {
+		lines = append(lines, "Kind: "+string(norm.Kind))
+	}
+	if norm.CommandPrefix != "" {
+		lines = append(lines, "Command prefix: "+norm.CommandPrefix)
+	}
+	if norm.Tool != "" {
+		lines = append(lines, "Tool: "+norm.Tool)
+	}
+	if norm.Path != "" {
+		lines = append(lines, "Path glob: "+norm.Path)
+	}
+	if resolved.Tier == domain.PermissionRuleTierRepo {
+		lines = append(lines, "", "Repository rules are defined in xocode.toml and cannot be deleted here.")
+	} else {
+		lines = append(lines, "", "Press esc to return, or ctrl+d in the permissions list to delete this rule.")
+	}
+	return m.details("Permission rule: "+resolved.Rule.DisplayName(), strings.Join(lines, "\n"))
 }
 
 func describePermissionRuleTargets(rule domain.PermissionRule) string {

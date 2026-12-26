@@ -56,6 +56,8 @@ type Adapter struct {
 	canSwitchModels      bool
 	discoveredNativePlan bool
 	discoveredCanCompact bool
+	nonPlanModes         map[string]string
+	legacyPlanSessions   map[string]bool
 }
 
 func NewAdapter(cfg Config) *Adapter {
@@ -124,6 +126,50 @@ func (a *Adapter) profile() profile {
 	return profiles[a.cfg.Driver]
 }
 
+func (a *Adapter) rememberNonPlanMode(nativeSessionID, modeID string) {
+	if nativeSessionID == "" || modeID == "" || strings.EqualFold(modeID, "plan") {
+		return
+	}
+	a.catalogMu.Lock()
+	if a.nonPlanModes == nil {
+		a.nonPlanModes = make(map[string]string)
+	}
+	a.nonPlanModes[nativeSessionID] = modeID
+	a.catalogMu.Unlock()
+}
+
+func (a *Adapter) savedNonPlanMode(nativeSessionID string) string {
+	if nativeSessionID == "" {
+		return ""
+	}
+	a.catalogMu.RLock()
+	modeID := a.nonPlanModes[nativeSessionID]
+	a.catalogMu.RUnlock()
+	return modeID
+}
+
+func (a *Adapter) markLegacyPlanMode(nativeSessionID string) {
+	if nativeSessionID == "" {
+		return
+	}
+	a.catalogMu.Lock()
+	if a.legacyPlanSessions == nil {
+		a.legacyPlanSessions = make(map[string]bool)
+	}
+	a.legacyPlanSessions[nativeSessionID] = true
+	a.catalogMu.Unlock()
+}
+
+func (a *Adapter) usesLegacyPlanMode(nativeSessionID string) bool {
+	if nativeSessionID == "" {
+		return false
+	}
+	a.catalogMu.RLock()
+	useLegacy := a.legacyPlanSessions[nativeSessionID]
+	a.catalogMu.RUnlock()
+	return useLegacy
+}
+
 func (a *Adapter) cacheDiscoveredCapabilities(caps AgentCapabilities) {
 	cp := caps
 	a.catalogMu.Lock()
@@ -157,12 +203,15 @@ func hasCompactCommand(cmds []AvailableCommand) bool {
 	})
 }
 
-func hasNativePlanMode(modes *SessionModeState, opts []SessionConfigOption, runtimeModeOption string) bool {
-	if modes != nil && slices.ContainsFunc(modes.AvailableModes, func(m SessionMode) bool {
-		return strings.EqualFold(strings.TrimSpace(m.ID), "plan")
-	}) {
-		return true
-	}
+type nativePlanTarget struct {
+	configOptionID string
+	planValue      string
+	currentValue   string
+	fallbackValue  string
+	offeredValues  []string
+}
+
+func findNativePlanTarget(modes *SessionModeState, opts []SessionConfigOption, runtimeModeOption string) (nativePlanTarget, bool) {
 	for _, opt := range opts {
 		cat := strings.ToLower(strings.TrimSpace(opt.Category))
 		id := strings.ToLower(strings.TrimSpace(opt.EffectiveID()))
@@ -172,13 +221,70 @@ func hasNativePlanMode(modes *SessionModeState, opts []SessionConfigOption, runt
 		if runtimeModeOption != "" && strings.EqualFold(opt.EffectiveID(), runtimeModeOption) {
 			continue
 		}
-		if slices.ContainsFunc(opt.SelectChoices(), func(ch SessionConfigSelectOption) bool {
-			return strings.EqualFold(strings.TrimSpace(ch.Value), "plan")
-		}) {
-			return true
+		choices := opt.SelectChoices()
+		var planVal, fallbackVal string
+		offered := make([]string, 0, len(choices))
+		for _, ch := range choices {
+			val := strings.TrimSpace(ch.Value)
+			if val == "" {
+				continue
+			}
+			offered = append(offered, val)
+			if strings.EqualFold(val, "plan") {
+				if planVal == "" {
+					planVal = val
+				}
+				continue
+			}
+			if fallbackVal == "" || strings.EqualFold(val, "default") {
+				fallbackVal = val
+			}
+		}
+		if planVal != "" {
+			return nativePlanTarget{
+				configOptionID: opt.EffectiveID(),
+				planValue:      planVal,
+				currentValue:   strings.TrimSpace(opt.CurrentStringValue()),
+				fallbackValue:  fallbackVal,
+				offeredValues:  offered,
+			}, true
 		}
 	}
-	return false
+	if modes == nil {
+		return nativePlanTarget{}, false
+	}
+	var planVal, fallbackVal string
+	offered := make([]string, 0, len(modes.AvailableModes))
+	for _, m := range modes.AvailableModes {
+		val := strings.TrimSpace(m.ID)
+		if val == "" {
+			continue
+		}
+		offered = append(offered, val)
+		if strings.EqualFold(val, "plan") {
+			if planVal == "" {
+				planVal = val
+			}
+			continue
+		}
+		if fallbackVal == "" || strings.EqualFold(val, "default") {
+			fallbackVal = val
+		}
+	}
+	if planVal == "" {
+		return nativePlanTarget{}, false
+	}
+	return nativePlanTarget{
+		planValue:     planVal,
+		currentValue:  strings.TrimSpace(modes.CurrentModeID),
+		fallbackValue: fallbackVal,
+		offeredValues: offered,
+	}, true
+}
+
+func hasNativePlanMode(modes *SessionModeState, opts []SessionConfigOption, runtimeModeOption string) bool {
+	_, ok := findNativePlanTarget(modes, opts, runtimeModeOption)
+	return ok
 }
 
 func allowsClientTerminals(policy provider.RuntimePolicy) bool {
@@ -360,12 +466,14 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		}
 	}
 	mergedEnv := provider.MergeSessionEnvMap(resolvedEnv, input.Env)
+	sessionEnv := mergeToolEnv(mergedEnv, openTools)
+	exactEnv := len(mergedEnv) > 0
 	tr, err := SpawnTransport(context.Background(), ProcessSpec{
 		Command:  a.cfg.Command,
 		Args:     a.profile().launchArgs(a.cfg.Args, runtimePolicy.RuntimeMode),
 		Cwd:      cwd,
-		Env:      mergeToolEnv(mergedEnv, openTools),
-		ExactEnv: len(mergedEnv) > 0,
+		Env:      sessionEnv,
+		ExactEnv: exactEnv,
 	})
 	if err != nil {
 		return nil, &provider.AdapterError{
@@ -406,7 +514,8 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	}
 	if cwd != "" && allowsClientTerminals(runtimePolicy) {
 		terminals := NewClientTerminals(cwd)
-		terminals.BaseEnv = maps.Clone(resolvedEnv)
+		terminals.BaseEnv = maps.Clone(sessionEnv)
+		terminals.ExactEnv = exactEnv
 		terminals.CheckAllowed = s.checkClientTerminalAllowed
 		opts.ClientTerminals = terminals
 	}
@@ -450,7 +559,7 @@ func (a *Adapter) handshake(ctx context.Context, client *Client) (*InitializeRes
 	if a.cfg.AuthMethod == "" {
 		return initResp, nil
 	}
-	if err := client.Authenticate(ctx, a.cfg.AuthMethod); err != nil {
+	if _, err := client.AuthLogin(ctx, a.cfg.AuthMethod); err != nil {
 		return initResp, err
 	}
 	return initResp, nil
@@ -632,20 +741,22 @@ type Session struct {
 	threadID      domain.ThreadID
 	client        *Client
 
-	mu               sync.Mutex
-	initResp         *InitializeResponse
-	session          domain.ProviderSession
-	providerThread   *domain.ProviderThread
-	nativeSessionID  string
-	tools            *provider.ToolServer
-	instructionState *provider.ACPInstructionState
-	skippedHTTP      bool
-	activeTurn       *turnState
-	lastTurn         *turnState
-	turnsByID        map[domain.ProviderTurnID]*turnState
-	contextReport    *domain.TokenUsage
-	closed           bool
-	exitedEmitted    bool
+	mu                   sync.Mutex
+	initResp             *InitializeResponse
+	session              domain.ProviderSession
+	providerThread       *domain.ProviderThread
+	nativeSessionID      string
+	nonPlanModeSessionID string
+	nonPlanModeID        string
+	tools                *provider.ToolServer
+	instructionState     *provider.ACPInstructionState
+	skippedHTTP          bool
+	activeTurn           *turnState
+	lastTurn             *turnState
+	turnsByID            map[domain.ProviderTurnID]*turnState
+	contextReport        *domain.TokenUsage
+	closed               bool
+	exitedEmitted        bool
 
 	permMu       sync.Mutex
 	pendingPerms map[domain.RuntimeRequestID]*pendingPermission
@@ -798,7 +909,9 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	s.rememberTools(tools)
 	s.syncDiscoveredCatalog(cwd)
-	_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection)
+	effectivePolicy := mergeRuntimePolicy(s.runtimePolicy, input.RuntimePolicy)
+	_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, input.ModelSelection, effectivePolicy.InteractionMode)
+	_ = s.applyInteractionMode(ctx, resp.SessionID, effectivePolicy.InteractionMode)
 	return s.newProviderThread(input.ThreadID, resp.SessionID, nil), nil
 }
 
@@ -848,9 +961,14 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 		s.syncDiscoveredCatalog(cwd)
 	}
 
-	if input.ModelSelection != nil {
-		_, _ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection)
+	effectivePolicy := s.runtimePolicy
+	if input.RuntimePolicy != nil {
+		effectivePolicy = mergeRuntimePolicy(s.runtimePolicy, *input.RuntimePolicy)
 	}
+	if input.ModelSelection != nil {
+		_, _ = s.applyLazySessionSettings(ctx, nativeID, *input.ModelSelection, effectivePolicy.InteractionMode)
+	}
+	_ = s.applyInteractionMode(ctx, nativeID, effectivePolicy.InteractionMode)
 
 	pt := input.ProviderThread
 	pt.ProviderInstanceID = s.instanceID
@@ -889,6 +1007,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
+	turnPolicy := mergeRuntimePolicy(s.runtimePolicy, input.RuntimePolicy)
 	if err := s.applyRuntimeMode(ctx, nativeID); err != nil {
 		return &provider.AdapterError{
 			Driver:              s.driver,
@@ -899,12 +1018,22 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	resolvedModel, err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection)
+	resolvedModel, err := s.applyLazySessionSettings(ctx, nativeID, input.ModelSelection, turnPolicy.InteractionMode)
 	if err != nil {
 		return &provider.AdapterError{
 			Driver:              s.driver,
 			Class:               domain.FailureClassProviderError,
 			Message:             fmt.Sprintf("the ACP agent rejected the model settings: %v", err),
+			RefusedBeforePrompt: true,
+			Err:                 err,
+		}
+	}
+
+	if err := s.applyInteractionMode(ctx, nativeID, turnPolicy.InteractionMode); err != nil {
+		return &provider.AdapterError{
+			Driver:              s.driver,
+			Class:               domain.FailureClassProviderError,
+			Message:             fmt.Sprintf("the ACP agent rejected the %s interaction mode: %v", turnPolicy.InteractionMode, err),
 			RefusedBeforePrompt: true,
 			Err:                 err,
 		}
@@ -926,7 +1055,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	turnID := domain.NewProviderTurnID()
 	ts := &turnState{
 		scope:               provider.NewTurnScope(s.driver, input, turnID, now),
-		runtimePolicy:       mergeRuntimePolicy(s.runtimePolicy, input.RuntimePolicy),
+		runtimePolicy:       turnPolicy,
 		model:               resolvedModel,
 		cancelFunc:          turnCancel,
 		settleDone:          make(chan struct{}),
@@ -1121,9 +1250,14 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	s.rememberTools(tools)
 	s.syncDiscoveredCatalog(cwd)
-	if input.ModelSelection != nil {
-		_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection)
+	forkPolicy := s.runtimePolicy
+	if input.RuntimePolicy != nil {
+		forkPolicy = mergeRuntimePolicy(s.runtimePolicy, *input.RuntimePolicy)
 	}
+	if input.ModelSelection != nil {
+		_, _ = s.applyLazySessionSettings(ctx, resp.SessionID, *input.ModelSelection, forkPolicy.InteractionMode)
+	}
+	_ = s.applyInteractionMode(ctx, resp.SessionID, forkPolicy.InteractionMode)
 	return s.newProviderThread(input.TargetThreadID, resp.SessionID, &domain.ProviderThreadForkOrigin{
 		ProviderThreadID: input.SourceProviderThread.ID,
 		ProviderTurnID:   input.ProviderTurnID,
@@ -1256,7 +1390,125 @@ func (s *Session) currentOptionValue(id string) string {
 	return opts[i].CurrentStringValue()
 }
 
-func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection) (string, error) {
+func (s *Session) rememberNonPlanMode(nativeSessionID string, target nativePlanTarget) {
+	s.mu.Lock()
+	if s.nonPlanModeSessionID != nativeSessionID {
+		s.nonPlanModeSessionID = nativeSessionID
+		s.nonPlanModeID = ""
+	}
+	if target.currentValue != "" && !strings.EqualFold(target.currentValue, "plan") {
+		s.nonPlanModeID = target.currentValue
+	}
+	s.mu.Unlock()
+	if s.adapter != nil {
+		s.adapter.rememberNonPlanMode(nativeSessionID, target.currentValue)
+	}
+}
+
+func (s *Session) savedNonPlanMode(nativeSessionID string) string {
+	s.mu.Lock()
+	saved := ""
+	if s.nonPlanModeSessionID == nativeSessionID {
+		saved = s.nonPlanModeID
+	}
+	s.mu.Unlock()
+	if saved != "" {
+		return saved
+	}
+	if s.adapter != nil {
+		return s.adapter.savedNonPlanMode(nativeSessionID)
+	}
+	return ""
+}
+
+func (s *Session) desiredModeForTarget(nativeSessionID string, target nativePlanTarget, mode domain.InteractionMode) (string, bool) {
+	inPlan := strings.EqualFold(target.currentValue, "plan")
+	if mode == domain.InteractionModePlan {
+		if inPlan {
+			return "", false
+		}
+		return target.planValue, target.planValue != ""
+	}
+	if !inPlan {
+		return "", false
+	}
+	saved := s.savedNonPlanMode(nativeSessionID)
+	if saved != "" && slices.Contains(target.offeredValues, saved) {
+		return saved, true
+	}
+	if target.fallbackValue == "" {
+		return "", false
+	}
+	return target.fallbackValue, true
+}
+
+func (s *Session) currentNativePlanTarget(nativeSessionID string) (nativePlanTarget, bool) {
+	if s.client == nil {
+		return nativePlanTarget{}, false
+	}
+	modes := s.client.CurrentModes()
+	var opts []SessionConfigOption
+	if s.adapter == nil || !s.adapter.usesLegacyPlanMode(nativeSessionID) {
+		opts = s.client.CurrentConfigOptions()
+	}
+	return findNativePlanTarget(modes, opts, s.profile.modeOption)
+}
+
+func (s *Session) applyInteractionMode(ctx context.Context, nativeSessionID string, mode domain.InteractionMode) error {
+	if s.client == nil {
+		return nil
+	}
+	target, ok := s.currentNativePlanTarget(nativeSessionID)
+	if !ok {
+		return nil
+	}
+	s.rememberNonPlanMode(nativeSessionID, target)
+
+	desired, needsSwitch := s.desiredModeForTarget(nativeSessionID, target, mode)
+	if !needsSwitch {
+		return nil
+	}
+
+	if target.configOptionID != "" {
+		err := s.client.SetConfigOption(ctx, nativeSessionID, target.configOptionID, desired)
+		if err == nil {
+			return nil
+		}
+		if !isMethodNotFound(err) {
+			return fmt.Errorf("switch ACP mode to %q: %w", desired, err)
+		}
+		legacyTarget, hasLegacy := findNativePlanTarget(s.client.CurrentModes(), nil, s.profile.modeOption)
+		if !hasLegacy {
+			return fmt.Errorf("switch ACP mode to %q: %w", desired, err)
+		}
+		if s.adapter != nil {
+			s.adapter.markLegacyPlanMode(nativeSessionID)
+		}
+		s.rememberNonPlanMode(nativeSessionID, legacyTarget)
+		legacyDesired, legacyNeedsSwitch := s.desiredModeForTarget(nativeSessionID, legacyTarget, mode)
+		if !legacyNeedsSwitch {
+			return nil
+		}
+		applied, modeErr := s.client.SetLegacyMode(ctx, nativeSessionID, legacyDesired)
+		if modeErr != nil {
+			return fmt.Errorf("switch ACP mode to %q: %w", legacyDesired, modeErr)
+		}
+		if !applied {
+			return fmt.Errorf("ACP session did not switch mode to %q", legacyDesired)
+		}
+		return nil
+	}
+	applied, err := s.client.SetLegacyMode(ctx, nativeSessionID, desired)
+	if err != nil {
+		return fmt.Errorf("switch ACP mode to %q: %w", desired, err)
+	}
+	if !applied {
+		return fmt.Errorf("ACP session did not switch mode to %q", desired)
+	}
+	return nil
+}
+
+func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID string, sel domain.ModelSelection, interactionMode domain.InteractionMode) (string, error) {
 	requestedModel := strings.TrimSpace(sel.Model)
 	resolvedModel := s.client.CurrentModelID()
 	if requestedModel != "" && !strings.EqualFold(requestedModel, DefaultModelSentinel) {
@@ -1292,9 +1544,15 @@ func (s *Session) applyLazySessionSettings(ctx context.Context, nativeSessionID 
 	}
 
 	modelOptID := s.client.ModelConfigOptionID()
+	planOptID := ""
+	if interactionMode == domain.InteractionModePlan {
+		if target, ok := s.currentNativePlanTarget(nativeSessionID); ok {
+			planOptID = target.configOptionID
+		}
+	}
 	for _, k := range slices.Sorted(maps.Keys(sel.Options)) {
 		trimmedKey := strings.TrimSpace(k)
-		if k == "effort" || k == "reasoningEffort" || trimmedKey == s.profile.modeOption || (modelOptID != "" && trimmedKey == modelOptID) {
+		if k == "effort" || k == "reasoningEffort" || trimmedKey == s.profile.modeOption || (modelOptID != "" && trimmedKey == modelOptID) || (planOptID != "" && trimmedKey == planOptID) {
 			continue
 		}
 		if _, err := s.client.SetOption(ctx, nativeSessionID, k, sel.Options[k]); err != nil {
@@ -1454,6 +1712,12 @@ func (s *Session) handleSessionUpdate(notification SessionNotification, upd *Ses
 	case "available_commands_update", "current_mode_update", "config_option_update":
 		if s.client != nil {
 			s.syncDiscoveredCatalog(s.sessionCwd())
+			if upd.SessionUpdate == "current_mode_update" || upd.SessionUpdate == "config_option_update" {
+				targetSessionID := cmp.Or(notification.SessionID, activeNativeID)
+				if target, ok := s.currentNativePlanTarget(targetSessionID); ok {
+					s.rememberNonPlanMode(targetSessionID, target)
+				}
+			}
 		} else if upd.SessionUpdate == "available_commands_update" && s.adapter != nil {
 			s.adapter.cacheCompactSupport(hasCompactCommand(upd.AvailableCommands))
 			s.mu.Lock()

@@ -25,6 +25,7 @@ const (
 type ClientTerminals struct {
 	RootDir        string
 	BaseEnv        map[string]string
+	ExactEnv       bool
 	CheckAllowed   func(TerminalCreateRequest) *RPCError
 	MaxConcurrent  int
 	MaxOutputBytes int
@@ -174,7 +175,15 @@ func (t *ClientTerminals) buildCommandEnv(reqEnv []EnvVariable) []string {
 	if len(t.BaseEnv) == 0 && len(safeOverrides) == 0 {
 		return nil
 	}
-	base := provider.MergeEnv(nil, t.BaseEnv)
+	var base []string
+	if t.ExactEnv && len(t.BaseEnv) > 0 {
+		base = make([]string, 0, len(t.BaseEnv))
+		for k, v := range t.BaseEnv {
+			base = append(base, k+"="+v)
+		}
+	} else {
+		base = provider.MergeEnv(nil, t.BaseEnv)
+	}
 	return provider.MergeEnv(base, safeOverrides)
 }
 

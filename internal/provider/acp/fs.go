@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -93,8 +94,13 @@ func canonicalPathWithMissingSuffix(path string) (string, error) {
 			parts := append([]string{resolved}, suffix...)
 			return filepath.Join(parts...), nil
 		}
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, os.ErrNotExist) {
 			return "", err
+		}
+		if _, lstatErr := os.Lstat(cur); lstatErr == nil {
+			return "", fmt.Errorf("dangling symlink %q", cur)
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return "", lstatErr
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {

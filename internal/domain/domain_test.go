@@ -487,6 +487,12 @@ func TestBuildThreadShellIgnoresHiddenRunsAndClearsStaleErrors(t *testing.T) {
 	}
 
 	shell := BuildThreadShell(proj)
+	if shell.Status != ShellStatusCompleted {
+		t.Fatalf("shell.Status = %q, want %q when latest run is rolled back", shell.Status, ShellStatusCompleted)
+	}
+	if shell.LatestRunID == nil || *shell.LatestRunID != run1 {
+		t.Fatalf("shell.LatestRunID = %v, want %s", shell.LatestRunID, run1)
+	}
 	if shell.LatestVisibleMessage == nil || shell.LatestVisibleMessage.Text != "kept answer" {
 		t.Fatalf("LatestVisibleMessage = %+v, want kept answer", shell.LatestVisibleMessage)
 	}
@@ -498,17 +504,53 @@ func TestBuildThreadShellIgnoresHiddenRunsAndClearsStaleErrors(t *testing.T) {
 	}
 
 	proj.Runs[1].Status = RunStatusFailed
+	proj.Runs[1].StartedAt = &fail2
 	shell = BuildThreadShell(proj)
 	if shell.LastError != "rolled back error" || shell.LastErrorClass != FailureClassProviderError {
 		t.Fatalf("expected failed run error surfaced, got %q (%s)", shell.LastError, shell.LastErrorClass)
 	}
 
+	hiddenSteerCancel := NewRunID()
 	proj.Runs = append(proj.Runs, Run{
-		ID: run3, ThreadID: tid, Ordinal: 3, Status: RunStatusCompleted, RequestedAt: done3, CompletedAt: &done3,
+		ID: hiddenSteerCancel, ThreadID: tid, Ordinal: 3, Status: RunStatusCancelled, RequestedAt: done3, CompletedAt: &done3,
+	})
+	shell = BuildThreadShell(proj)
+	if shell.Status != ShellStatusFailed {
+		t.Fatalf("hidden cancelled queued run overwrote shell.Status = %q, want %q", shell.Status, ShellStatusFailed)
+	}
+	if shell.LatestRunID == nil || *shell.LatestRunID != run2 {
+		t.Fatalf("hidden cancelled queued run overwrote shell.LatestRunID = %v, want %s", shell.LatestRunID, run2)
+	}
+
+	startedCancel := NewRunID()
+	startedAt := done3.Add(time.Second)
+	proj.Runs = append(proj.Runs, Run{
+		ID: startedCancel, ThreadID: tid, Ordinal: 4, Status: RunStatusCancelled, RequestedAt: startedAt, StartedAt: &startedAt, CompletedAt: &startedAt,
+	})
+	shell = BuildThreadShell(proj)
+	if shell.Status != ShellStatusCancelled || shell.LatestRunID == nil || *shell.LatestRunID != startedCancel {
+		t.Fatalf("started cancelled run should stay visible: status=%q latest=%v", shell.Status, shell.LatestRunID)
+	}
+
+	proj.Runs = append(proj.Runs, Run{
+		ID: run3, ThreadID: tid, Ordinal: 5, Status: RunStatusCompleted, RequestedAt: startedAt.Add(time.Second), CompletedAt: new(startedAt.Add(time.Second)),
 	})
 	shell = BuildThreadShell(proj)
 	if shell.LastError != "" || shell.LastErrorClass != "" {
 		t.Fatalf("expected subsequent completed run to clear LastError, got %q (%s)", shell.LastError, shell.LastErrorClass)
+	}
+
+	allHidden := ThreadProjection{
+		Thread: AppThread{ID: tid, Lineage: ThreadLineage{RootThreadID: tid}},
+		Runs: []Run{
+			{ID: NewRunID(), ThreadID: tid, Ordinal: 1, Status: RunStatusRolledBack, RequestedAt: now, CompletedAt: &done1},
+			{ID: NewRunID(), ThreadID: tid, Ordinal: 2, Status: RunStatusCancelled, RequestedAt: fail2, CompletedAt: &fail2},
+		},
+		UpdatedAt: fail2,
+	}
+	hiddenShell := BuildThreadShell(allHidden)
+	if hiddenShell.Status != ShellStatusIdle || hiddenShell.LatestRunID != nil {
+		t.Fatalf("all-hidden runs should fall back to idle with nil LatestRunID, got status=%q latest=%v", hiddenShell.Status, hiddenShell.LatestRunID)
 	}
 }
 

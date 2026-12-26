@@ -328,6 +328,9 @@ func evaluatePermissionDisposition(policy provider.RuntimePolicy, req RequestPer
 	if policyRequiresApproval(policy) {
 		return dispositionAsk
 	}
+	if policy.InteractionMode == domain.InteractionModePlan {
+		return dispositionDeny
+	}
 
 	var trackedPaths changedPaths
 	if tracked != nil {

@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,20 +28,48 @@ type requirementsFile struct {
 }
 
 type requirementsFileStamp struct {
-	path   string
-	exists bool
-	modNS  int64
-	size   int64
+	path    string
+	exists  bool
+	statErr bool
+	modNS   int64
+	size    int64
+	mode    os.FileMode
+}
+
+type requirementsState struct {
+	modes            []domain.RuntimeMode
+	allowedSandboxes map[string]struct{}
+	failClosed       bool
+}
+
+func (r requirementsState) allowsSandbox(mode string) bool {
+	norm := normalizeRequirementSandbox(mode)
+	if r.failClosed {
+		return norm == "read-only"
+	}
+	if r.allowedSandboxes == nil {
+		return true
+	}
+	_, ok := r.allowedSandboxes[norm]
+	return ok
 }
 
 type requirementsCache struct {
 	mu     sync.Mutex
 	stamps []requirementsFileStamp
-	modes  []domain.RuntimeMode
+	state  requirementsState
 	valid  bool
 }
 
 func (a *Adapter) supportedRuntimeModes() []domain.RuntimeMode {
+	return slices.Clone(a.effectiveRequirements().modes)
+}
+
+func (a *Adapter) allowsSandboxMode(mode string) bool {
+	return a.effectiveRequirements().allowsSandbox(mode)
+}
+
+func (a *Adapter) effectiveRequirements() requirementsState {
 	paths := a.requirementsPaths()
 	stamps := make([]requirementsFileStamp, 0, len(paths))
 	for _, rawPath := range paths {
@@ -49,48 +78,107 @@ func (a *Adapter) supportedRuntimeModes() []domain.RuntimeMode {
 			continue
 		}
 		stamp := requirementsFileStamp{path: path}
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+		info, err := os.Stat(path)
+		if err == nil && !info.IsDir() {
 			stamp.exists = true
 			stamp.modNS = info.ModTime().UnixNano()
 			stamp.size = info.Size()
+			stamp.mode = info.Mode()
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			stamp.statErr = true
 		}
 		stamps = append(stamps, stamp)
 	}
 
 	a.reqCache.mu.Lock()
 	if a.reqCache.valid && slices.Equal(a.reqCache.stamps, stamps) {
-		cached := slices.Clone(a.reqCache.modes)
+		cached := a.reqCache.state
 		a.reqCache.mu.Unlock()
 		return cached
 	}
 	a.reqCache.mu.Unlock()
 
-	allowed := slices.Clone(defaultSupportedRuntimeModes)
-	for _, stamp := range stamps {
+	var (
+		allowedApprovals map[string]struct{}
+		allowedSandboxes map[string]struct{}
+		failClosed       bool
+	)
+	for i := range stamps {
+		stamp := stamps[i]
+		if stamp.statErr {
+			failClosed = true
+			break
+		}
 		if !stamp.exists {
 			continue
 		}
 		data, err := os.ReadFile(stamp.path)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				stamps[i] = requirementsFileStamp{path: stamp.path}
+				continue
+			}
+			failClosed = true
+			break
 		}
 		var req requirementsFile
 		if _, err := toml.Decode(string(data), &req); err != nil {
-			allowed = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+			failClosed = true
 			break
 		}
-		allowed = filterRuntimeModesByRequirements(allowed, req)
+		if req.AllowedApprovalPolicies != nil {
+			fileApprovals := make(map[string]struct{}, len(*req.AllowedApprovalPolicies))
+			for _, v := range *req.AllowedApprovalPolicies {
+				if norm := normalizeRequirementApproval(v); norm != "" {
+					fileApprovals[norm] = struct{}{}
+				}
+			}
+			allowedApprovals = intersectRequirementSets(allowedApprovals, fileApprovals)
+		}
+		if req.AllowedSandboxModes != nil {
+			fileSandboxes := make(map[string]struct{}, len(*req.AllowedSandboxModes))
+			for _, v := range *req.AllowedSandboxModes {
+				if norm := normalizeRequirementSandbox(v); norm != "" {
+					fileSandboxes[norm] = struct{}{}
+				}
+			}
+			allowedSandboxes = intersectRequirementSets(allowedSandboxes, fileSandboxes)
+		}
 	}
-	if len(allowed) == 0 {
-		allowed = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+
+	state := requirementsState{
+		allowedSandboxes: allowedSandboxes,
+		failClosed:       failClosed,
+	}
+	if failClosed {
+		state.modes = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+	} else {
+		allowed := filterRuntimeModes(defaultSupportedRuntimeModes, allowedApprovals, state)
+		if len(allowed) == 0 {
+			allowed = []domain.RuntimeMode{domain.RuntimeModeApprovalRequired}
+		}
+		state.modes = allowed
 	}
 
 	a.reqCache.mu.Lock()
 	a.reqCache.stamps = stamps
-	a.reqCache.modes = slices.Clone(allowed)
+	a.reqCache.state = state
 	a.reqCache.valid = true
 	a.reqCache.mu.Unlock()
-	return allowed
+	return state
+}
+
+func intersectRequirementSets(existing, incoming map[string]struct{}) map[string]struct{} {
+	if existing == nil {
+		return incoming
+	}
+	out := make(map[string]struct{}, min(len(existing), len(incoming)))
+	for k := range existing {
+		if _, ok := incoming[k]; ok {
+			out[k] = struct{}{}
+		}
+	}
+	return out
 }
 
 func (a *Adapter) requirementsPaths() []string {
@@ -159,39 +247,26 @@ func lookupEnv(env []string, key string) string {
 	return ""
 }
 
-func filterRuntimeModesByRequirements(modes []domain.RuntimeMode, req requirementsFile) []domain.RuntimeMode {
-	if req.AllowedApprovalPolicies == nil && req.AllowedSandboxModes == nil {
-		return modes
+func filterRuntimeModes(modes []domain.RuntimeMode, allowedApprovals map[string]struct{}, state requirementsState) []domain.RuntimeMode {
+	if allowedApprovals == nil && state.allowedSandboxes == nil {
+		return slices.Clone(modes)
 	}
-	var allowedApprovals map[string]struct{}
-	if req.AllowedApprovalPolicies != nil {
-		allowedApprovals = make(map[string]struct{}, len(*req.AllowedApprovalPolicies))
-		for _, v := range *req.AllowedApprovalPolicies {
-			if norm := normalizeRequirementApproval(v); norm != "" {
-				allowedApprovals[norm] = struct{}{}
-			}
-		}
-	}
-	var allowedSandboxes map[string]struct{}
-	if req.AllowedSandboxModes != nil {
-		allowedSandboxes = make(map[string]struct{}, len(*req.AllowedSandboxModes))
-		for _, v := range *req.AllowedSandboxModes {
-			if norm := normalizeRequirementSandbox(v); norm != "" {
-				allowedSandboxes[norm] = struct{}{}
-			}
-		}
-	}
-
+	allowWorkspaceWrite := state.allowsSandbox("workspace-write")
 	out := make([]domain.RuntimeMode, 0, len(modes))
 	for _, mode := range modes {
-		approval, sandbox, _ := CodexPolicyParams(provider.RuntimePolicy{RuntimeMode: mode})
+		policy := provider.RuntimePolicy{RuntimeMode: mode}
+		approval, threadSandbox, _ := CodexPolicyParams(policy)
 		if allowedApprovals != nil {
 			if _, ok := allowedApprovals[normalizeRequirementApproval(approval)]; !ok {
 				continue
 			}
 		}
-		if allowedSandboxes != nil {
-			if _, ok := allowedSandboxes[normalizeRequirementSandbox(sandbox)]; !ok {
+		if state.allowedSandboxes != nil {
+			if !state.allowsSandbox(threadSandbox) {
+				continue
+			}
+			effectiveTurnSandbox := turnSandbox(policy, approval, threadSandbox, allowWorkspaceWrite)
+			if !state.allowsSandbox(effectiveTurnSandbox) {
 				continue
 			}
 		}
