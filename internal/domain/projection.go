@@ -109,6 +109,7 @@ type ThreadShell struct {
 	AutoSettleDisabled        bool                          `json:"autoSettleDisabled,omitempty"`
 	AutoSettleDisabledAt      *time.Time                    `json:"autoSettleDisabledAt,omitempty"`
 	SnoozedUntil              *time.Time                    `json:"snoozedUntil,omitempty"`
+	AdditionalDirs            []string                      `json:"additionalDirs,omitempty"`
 	Goal                      *ThreadGoal                   `json:"goal,omitempty"`
 	ExplicitUnread            bool                          `json:"explicitUnread,omitempty"`
 	LastReadAt                *time.Time                    `json:"lastReadAt,omitempty"`
@@ -490,6 +491,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		AutoSettleDisabled:        p.Thread.AutoSettleDisabledAt != nil,
 		AutoSettleDisabledAt:      p.Thread.AutoSettleDisabledAt,
 		SnoozedUntil:              p.Thread.SnoozedUntil,
+		AdditionalDirs:            slices.Clone(p.Thread.AdditionalDirs),
 		Goal:                      goalCopy,
 		LastReadAt:                p.Thread.LastReadAt,
 		ExplicitUnread:            p.Thread.ExplicitUnread,

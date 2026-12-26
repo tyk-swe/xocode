@@ -322,6 +322,8 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 	case domain.ThreadGoalUpdateCommand:
 		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadGoalUpdate)
 		return applyDecision(ctx, e.commandExecutor, c, e.policy.DecideThreadGoalUpdate)
+	case domain.ThreadAdditionalDirsSetCommand:
+		return e.Threads.setAdditionalDirs(ctx, c)
 	case domain.ThreadReadMarkCommand:
 		c.BaseCommand = normalizedBase(c.BaseCommand, domain.CmdThreadReadMark)
 		return applyDecision(ctx, e.commandExecutor, c, e.policy.DecideThreadReadMark)

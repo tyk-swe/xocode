@@ -39,6 +39,7 @@ func (c *Client) Config(ctx context.Context) (config.Config, error) {
 func (c *Client) CreateThread(ctx context.Context, in app.CreateThreadInput) (domain.ThreadProjection, error) {
 	request := in
 	request.AttachmentPaths = absolutePaths(in.AttachmentPaths)
+	request.AdditionalDirs = absolutePaths(in.AdditionalDirs)
 	request.References.Projects = projectQueries(in.References.Projects)
 	return rpc.CreateThread.Invoke(ctx, c, request)
 }

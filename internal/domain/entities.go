@@ -213,6 +213,7 @@ type AppThread struct {
 	WorktreeOwned          bool                      `json:"worktreeOwned,omitempty"`
 	RepoWorktrees          []ThreadRepoWorktree      `json:"repoWorktrees,omitempty"`
 	WorktreeCleanedAt      *time.Time                `json:"worktreeCleanedAt,omitempty"`
+	AdditionalDirs         []string                  `json:"additionalDirs,omitempty"`
 	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
 	Lineage                ThreadLineage             `json:"lineage"`
 	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`

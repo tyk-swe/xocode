@@ -32,6 +32,7 @@ type CreateThreadInput struct {
 	InteractionMode domain.InteractionMode
 	Branch          string
 	WorktreePath    string
+	AdditionalDirs  []string
 	CreateWorktree  bool
 	BaseBranch      string
 	StartFromOrigin bool
@@ -171,13 +172,19 @@ func (e *Threads) createThread(ctx context.Context, input CreateThreadInput) (ex
 				return domain.ThreadProjection{}, err
 			}
 		}
+		normalizedAdditionalDirs, err := NormalizeAdditionalDirs(input.AdditionalDirs, project.WorkspaceRoot)
+		if err != nil {
+			return domain.ThreadProjection{}, policyErr(ErrCommandRejected, cmdID, input.ThreadID, "", "", err.Error())
+		}
 		workspace, preparation, err := launchWorkspace(ctx, project, threadID, input)
 		if err != nil {
 			return domain.ThreadProjection{}, err
 		}
 
 		state.workspace = workspace
-		return e.policy.DecideThreadCreate(state.target, input, modelSel, modes, workspace, preparation)
+		createIn := input
+		createIn.AdditionalDirs = normalizedAdditionalDirs
+		return e.policy.DecideThreadCreate(state.target, createIn, modelSel, modes, workspace, preparation)
 	})
 }
 
@@ -203,6 +210,7 @@ func (p CommandPolicy) DecideThreadCreate(change *threadChange, input CreateThre
 		WorktreePath:       workspace.worktreePath,
 		WorktreeOwned:      workspace.owned,
 		RepoWorktrees:      slices.Clone(workspace.repoWorktrees),
+		AdditionalDirs:     slices.Clone(input.AdditionalDirs),
 		Lineage:            lineage,
 		ForkedFrom:         input.ForkedFrom,
 		WorkflowOrigin:     input.WorkflowOrigin,
@@ -245,6 +253,28 @@ func (e *Threads) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMet
 
 		return e.policy.DecideThreadMetadataUpdate(change, cmd)
 	})
+}
+
+func (e *Threads) setAdditionalDirs(ctx context.Context, cmd domain.ThreadAdditionalDirsSetCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadAdditionalDirsSet, func(change *threadChange) error {
+		baseDir := change.proj.Thread.WorktreePath
+		if baseDir == "" {
+			if project, found, err := e.store.Projects().Get(ctx, change.proj.Thread.ProjectID, false); err == nil && found {
+				baseDir = project.WorkspaceRoot
+			}
+		}
+		normalized, err := NormalizeAdditionalDirs(cmd.AdditionalDirs, baseDir)
+		if err != nil {
+			return policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
+		}
+		return e.policy.DecideThreadAdditionalDirsSet(change, normalized)
+	})
+}
+
+func (p CommandPolicy) DecideThreadAdditionalDirsSet(change *threadChange, dirs []string) error {
+	return change.emit(domain.EventThreadAdditionalDirsUpdated, ThreadAdditionalDirsUpdatedPayload{
+		AdditionalDirs: slices.Clone(dirs),
+	}, nil, nil)
 }
 
 func (p CommandPolicy) DecideThreadMetadataUpdate(change *threadChange, cmd domain.ThreadMetadataUpdateCommand) error {

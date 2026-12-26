@@ -9,7 +9,8 @@ import (
 )
 
 type ClientFS struct {
-	RootDir string
+	RootDir        string
+	AdditionalDirs []string
 }
 
 func (f *ClientFS) ReadTextFile(req ReadTextFileRequest) (*ReadTextFileResponse, *RPCError) {
@@ -46,10 +47,14 @@ func (f *ClientFS) WriteTextFile(req WriteTextFileRequest) (*WriteTextFileRespon
 }
 
 func (f *ClientFS) resolveContainedPath(rawPath string) (string, *RPCError) {
-	return resolveContainedPathInRoot(f.RootDir, rawPath)
+	return resolveContainedPathInRoots(f.RootDir, f.AdditionalDirs, rawPath)
 }
 
 func resolveContainedPathInRoot(rootDir, rawPath string) (string, *RPCError) {
+	return resolveContainedPathInRoots(rootDir, nil, rawPath)
+}
+
+func resolveContainedPathInRoots(rootDir string, additionalDirs []string, rawPath string) (string, *RPCError) {
 	if strings.TrimSpace(rawPath) == "" || strings.ContainsRune(rawPath, '\x00') {
 		return "", NewRPCError(ErrCodeInvalidParams, "invalid file path")
 	}
@@ -71,11 +76,30 @@ func resolveContainedPathInRoot(rootDir, rawPath string) (string, *RPCError) {
 		return "", NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("cannot resolve path %q: %v", rawPath, err))
 	}
 
-	rel, err := filepath.Rel(rootCanon, canon)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if isPathWithinRoot(rootCanon, canon) {
+		return canon, nil
+	}
+	for _, extra := range additionalDirs {
+		if strings.TrimSpace(extra) == "" {
+			continue
+		}
+		extraCanon, err := canonicalPathWithMissingSuffix(extra)
+		if err != nil {
+			continue
+		}
+		if isPathWithinRoot(extraCanon, canon) {
+			return canon, nil
+		}
+	}
+	if len(additionalDirs) == 0 {
 		return "", NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("path %q escapes workspace root", rawPath))
 	}
-	return canon, nil
+	return "", NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("path %q escapes allowed workspace directories", rawPath))
+}
+
+func isPathWithinRoot(rootCanon, canon string) bool {
+	rel, err := filepath.Rel(rootCanon, canon)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }
 
 // canonicalPathWithMissingSuffix resolves symlinks on the deepest existing ancestor

@@ -414,14 +414,40 @@ func turnSandbox(policy provider.RuntimePolicy, approval, threadSandbox string, 
 	return threadSandbox
 }
 
-func codexSandboxPolicyObject(sandbox string) map[string]any {
+func codexSandboxPolicyObject(sandbox, cwd string, additionalDirs []string) map[string]any {
 	switch sandbox {
 	case "read-only":
 		return map[string]any{"type": "readOnly"}
 	case "danger-full-access":
 		return map[string]any{"type": "dangerFullAccess"}
 	default:
-		return map[string]any{"type": "workspaceWrite"}
+		if len(additionalDirs) == 0 {
+			return map[string]any{"type": "workspaceWrite"}
+		}
+		roots := make([]string, 0, len(additionalDirs)+1)
+		seen := make(map[string]struct{}, len(additionalDirs)+1)
+		addRoot := func(dir string) {
+			trimmed := strings.TrimSpace(dir)
+			if trimmed == "" {
+				return
+			}
+			if _, exists := seen[trimmed]; exists {
+				return
+			}
+			seen[trimmed] = struct{}{}
+			roots = append(roots, trimmed)
+		}
+		addRoot(cwd)
+		for _, dir := range additionalDirs {
+			addRoot(dir)
+		}
+		if len(roots) == 0 {
+			return map[string]any{"type": "workspaceWrite"}
+		}
+		return map[string]any{
+			"type":          "workspaceWrite",
+			"writableRoots": roots,
+		}
 	}
 }
 
@@ -681,16 +707,17 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	}
 	s.mu.Unlock()
 
+	canonicalCWD := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	allowWorkspaceWrite := s.adapter == nil || s.adapter.allowsSandboxMode("workspace-write")
 	params := TurnStartParams{
 		ThreadID:          nativeThreadID,
 		Input:             userInput(input.Message, input.AppContext),
 		AdditionalContext: buildCodexAdditionalContext(model, effort, s.toolsForThread(nativeThreadID)),
 		Model:             model,
-		CWD:               provider.CanonicalizeCWD(input.RuntimePolicy.Cwd),
+		CWD:               canonicalCWD,
 		ApprovalPolicy:    approval,
 		ApprovalsReviewer: reviewer,
-		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox, allowWorkspaceWrite)),
+		SandboxPolicy:     codexSandboxPolicyObject(turnSandbox(input.RuntimePolicy, approval, sandbox, allowWorkspaceWrite), canonicalCWD, input.RuntimePolicy.AdditionalDirs),
 		Effort:            effort,
 		ServiceTier:       serviceTier,
 		Summary:           summary,

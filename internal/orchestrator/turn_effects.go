@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -86,6 +87,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		RuntimeMode:     proj.Thread.RuntimeMode,
 		InteractionMode: proj.Thread.InteractionMode,
 		Cwd:             cwd,
+		AdditionalDirs:  slices.Clone(proj.Thread.AdditionalDirs),
 	}
 
 	providerCtx, cancelProvider := context.WithTimeout(startCtx, w.setupTimeout)

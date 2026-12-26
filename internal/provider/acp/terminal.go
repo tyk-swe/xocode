@@ -24,6 +24,7 @@ const (
 
 type ClientTerminals struct {
 	RootDir        string
+	AdditionalDirs []string
 	BaseEnv        map[string]string
 	ExactEnv       bool
 	CheckAllowed   func(TerminalCreateRequest) *RPCError
@@ -130,7 +131,7 @@ func (t *ClientTerminals) resolveCwd(rawCwd string) (string, *RPCError) {
 	if target == "" {
 		target = "."
 	}
-	resolved, rpcErr := resolveContainedPathInRoot(t.RootDir, target)
+	resolved, rpcErr := resolveContainedPathInRoots(t.RootDir, t.AdditionalDirs, target)
 	if rpcErr != nil {
 		return "", rpcErr
 	}

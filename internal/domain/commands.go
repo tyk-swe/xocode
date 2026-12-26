@@ -25,6 +25,7 @@ const (
 	CmdThreadTitleGenerated     CommandType = "thread.title.generated"
 	CmdThreadToolOverridesSet   CommandType = "thread.tool-overrides.set"
 	CmdThreadGoalUpdate         CommandType = "thread.goal.update"
+	CmdThreadAdditionalDirsSet  CommandType = "thread.additional-dirs.set"
 	CmdThreadBackgroundWaitSet  CommandType = "thread.background-wait.set"
 	CmdThreadWorktreeAttach     CommandType = "thread.worktree.attach"
 	CmdThreadBranchSync         CommandType = "thread.branch.sync"
@@ -227,6 +228,11 @@ type ThreadGoalUpdateCommand struct {
 	Criteria string           `json:"criteria,omitempty"`
 	MaxTurns int              `json:"maxTurns,omitempty"`
 	Summary  string           `json:"summary,omitempty"`
+}
+
+type ThreadAdditionalDirsSetCommand struct {
+	BaseCommand
+	AdditionalDirs []string `json:"additionalDirs,omitempty"`
 }
 
 type ThreadReadMarkCommand struct {

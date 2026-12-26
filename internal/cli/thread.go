@@ -125,6 +125,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		outputOnlyFlag  bool
 		quietFlag       bool
 		attachFlags     []string
+		addDirFlags     []string
 	)
 
 	cmd := &cobra.Command{
@@ -190,7 +191,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 				proj, err := a.CreateThread(ctx, app.CreateThreadInput{References: refs,
 					Scratch:   scratch,
 					ProjectID: project.ID, Title: titleFlag, ModelSelection: domain.ModelSelection{InstanceID: domain.ProviderInstanceID(strings.TrimSpace(providerFlag)), Model: modelFlag, Options: modelFlags(cmd, effort, fastFlag)},
-					RuntimeMode: runtimeMode, InteractionMode: interactionMode, Worktree: worktree, Branch: branch, BaseRef: baseBranch,
+					RuntimeMode: runtimeMode, InteractionMode: interactionMode, Worktree: worktree, Branch: branch, BaseRef: baseBranch, AdditionalDirs: addDirFlags,
 					InitialMessage: prompt, AttachmentPaths: attachFlags, Source: domain.CreationSourceCLI,
 				})
 				if err != nil {
@@ -260,6 +261,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates and status banners")
 	contextFlags(cmd, &refs)
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
+	cmd.Flags().StringArrayVar(&addDirFlags, "add-dir", nil, "Grant the thread access to an additional directory (repeatable)")
 	return cmd
 }
 

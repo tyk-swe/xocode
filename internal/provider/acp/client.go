@@ -279,6 +279,11 @@ func (c *Client) CanListSessions() bool {
 	return caps.SessionCapabilities != nil && caps.SessionCapabilities.List != nil
 }
 
+func (c *Client) CanUseAdditionalDirectories() bool {
+	caps := c.AgentCapabilities()
+	return caps.SessionCapabilities != nil && caps.SessionCapabilities.AdditionalDirectories != nil
+}
+
 func canSteerPrompt(caps AgentCapabilities) bool {
 	if caps.PromptCapabilities != nil && caps.PromptCapabilities.Steer {
 		return true
@@ -328,12 +333,16 @@ func (c *Client) recordSessionState(sessionID string, modes *SessionModeState, m
 	c.mu.Unlock()
 }
 
-func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer) (*NewSessionResponse, error) {
+func (c *Client) NewSession(ctx context.Context, cwd string, mcpServers []MCPServer, additionalDirs ...string) (*NewSessionResponse, error) {
 	if mcpServers == nil {
 		mcpServers = []MCPServer{}
 	}
+	req := NewSessionRequest{Cwd: cwd, MCPServers: mcpServers}
+	if len(additionalDirs) > 0 && c.CanUseAdditionalDirectories() {
+		req.AdditionalDirectories = slices.Clone(additionalDirs)
+	}
 	var resp NewSessionResponse
-	if err := c.transport.Call(ctx, MethodSessionNew, NewSessionRequest{Cwd: cwd, MCPServers: mcpServers}, &resp); err != nil {
+	if err := c.transport.Call(ctx, MethodSessionNew, req, &resp); err != nil {
 		return nil, fmt.Errorf("acp session/new: %w", err)
 	}
 	if strings.TrimSpace(resp.SessionID) == "" {

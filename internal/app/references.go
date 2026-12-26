@@ -17,9 +17,10 @@ import (
 )
 
 type workspace struct {
-	project domain.Project
-	thread  domain.AppThread
-	dir     string
+	project        domain.Project
+	thread         domain.AppThread
+	dir            string
+	additionalDirs []string
 }
 
 func (a *App) workspace(ctx context.Context, target domain.WorkspaceTarget) (workspace, error) {
@@ -42,7 +43,12 @@ func (a *App) workspace(ctx context.Context, target domain.WorkspaceTarget) (wor
 	if !ok {
 		return workspace{}, fmt.Errorf("project %q not found", id)
 	}
-	return workspace{project, thread, cmp.Or(thread.WorktreePath, project.WorkspaceRoot)}, nil
+	return workspace{
+		project:        project,
+		thread:         thread,
+		dir:            cmp.Or(thread.WorktreePath, project.WorkspaceRoot),
+		additionalDirs: slices.Clone(thread.AdditionalDirs),
+	}, nil
 }
 
 func (a *App) skills(w workspace) []prompt.Skill {
@@ -158,12 +164,9 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 		parts = append(parts, text)
 	}
 	for _, name := range refs.Files {
-		file := name
-		if !filepath.IsAbs(name) {
-			file = filepath.Join(w.dir, name)
-		}
-		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("file %q not found", file)
+		file, err := resolveWorkspaceFile(w, name)
+		if err != nil {
+			return "", err
 		}
 		parts = append(parts, "File "+file)
 	}
@@ -251,6 +254,33 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 		parts = append(parts, comment)
 	}
 	return strings.Join(parts, "\n\n"), nil
+}
+
+func resolveWorkspaceFile(w workspace, name string) (string, error) {
+	if filepath.IsAbs(name) {
+		if info, err := os.Stat(name); err != nil || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("file %q not found", name)
+		}
+		return name, nil
+	}
+	primary := filepath.Join(w.dir, name)
+	if info, err := os.Stat(primary); err == nil && info.Mode().IsRegular() {
+		return primary, nil
+	}
+	for _, dir := range w.additionalDirs {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+			return candidate, nil
+		}
+		prefix := filepath.Base(dir) + "/"
+		if rel, ok := strings.CutPrefix(filepath.ToSlash(name), prefix); ok && rel != "" {
+			candidate = filepath.Join(dir, filepath.FromSlash(rel))
+			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+				return candidate, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("file %q not found", primary)
 }
 
 func (a *App) prIdentity(ctx context.Context, w workspace, raw string) (forge.PullRequestIdentity, error) {

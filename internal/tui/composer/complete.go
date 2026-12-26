@@ -50,30 +50,45 @@ func (p popup) size() int {
 }
 
 type FilesMsg struct {
-	root  string
-	files []string
+	root           string
+	additionalDirs []string
+	files          []string
+	filePaths      map[string]string
 }
 
 func (m Model) SetRoot(root string) (Model, tea.Cmd) {
+	return m.SetRoots(root, nil)
+}
+
+func (m Model) SetRoots(root string, additionalDirs []string) (Model, tea.Cmd) {
 	root = strings.TrimSpace(root)
-	if root == m.root {
+	cleaned := cleanAdditionalDirs(root, additionalDirs)
+	if root == m.root && slices.Equal(cleaned, m.additionalDirs) {
 		return m, nil
 	}
-	m.root, m.files, m.scannedAt = root, nil, time.Time{}
-	if root == "" {
+	m.root, m.additionalDirs, m.files, m.filePaths, m.scannedAt = root, cleaned, nil, nil, time.Time{}
+	if root == "" && len(cleaned) == 0 {
 		return m.sync(), nil
 	}
 	m.scannedAt = time.Now()
-	return m.sync(), func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
+	dirsCopy := slices.Clone(cleaned)
+	return m.sync(), func() tea.Msg {
+		files, paths := scanWorkspaceFiles(root, dirsCopy, fileLimit)
+		return FilesMsg{root: root, additionalDirs: dirsCopy, files: files, filePaths: paths}
+	}
 }
 
 func (m Model) RefreshFiles() (Model, tea.Cmd) {
-	if m.root == "" || (!m.scannedAt.IsZero() && time.Since(m.scannedAt) < fileRefreshTTL) {
+	if (m.root == "" && len(m.additionalDirs) == 0) || (!m.scannedAt.IsZero() && time.Since(m.scannedAt) < fileRefreshTTL) {
 		return m, nil
 	}
 	root := m.root
+	dirsCopy := slices.Clone(m.additionalDirs)
 	m.scannedAt = time.Now()
-	return m, func() tea.Msg { return FilesMsg{root: root, files: scanFiles(root, fileLimit)} }
+	return m, func() tea.Msg {
+		files, paths := scanWorkspaceFiles(root, dirsCopy, fileLimit)
+		return FilesMsg{root: root, additionalDirs: dirsCopy, files: files, filePaths: paths}
+	}
 }
 
 func (m Model) Completing() bool {
@@ -134,7 +149,11 @@ func (m Model) Complete() Model {
 		}
 		file := m.popup.files[index]
 		m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
-		m = m.insertPaste(paste{label: "@" + file, text: "File " + filepath.Join(m.root, file)})
+		absPath, ok := m.filePaths[file]
+		if !ok {
+			absPath = filepath.Join(m.root, file)
+		}
+		m = m.insertPaste(paste{label: "@" + file, text: "File " + absPath})
 		m.input.InsertString(" ")
 		return m.sync()
 	default:
@@ -256,6 +275,89 @@ func matchFiles(files []string, query string) []string {
 
 func ScanFiles(root string) []string {
 	return scanFiles(root, fileLimit)
+}
+
+func cleanAdditionalDirs(root string, dirs []string) []string {
+	if len(dirs) == 0 {
+		return nil
+	}
+	cleanRoot := ""
+	if root != "" {
+		cleanRoot = filepath.Clean(root)
+	}
+	seen := make(map[string]struct{}, len(dirs))
+	out := make([]string, 0, len(dirs))
+	for _, raw := range dirs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		cleaned := filepath.Clean(trimmed)
+		if cleanRoot != "" && cleaned == cleanRoot {
+			continue
+		}
+		if _, exists := seen[cleaned]; exists {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	return out
+}
+
+func additionalDirPrefixes(dirs []string) []string {
+	baseCount := make(map[string]int, len(dirs))
+	for _, dir := range dirs {
+		baseCount[filepath.Base(dir)]++
+	}
+	prefixes := make([]string, len(dirs))
+	for i, dir := range dirs {
+		base := filepath.Base(dir)
+		if baseCount[base] == 1 {
+			prefixes[i] = base
+			continue
+		}
+		parent := filepath.Base(filepath.Dir(dir))
+		if parent != "" && parent != "." && parent != string(filepath.Separator) {
+			prefixes[i] = parent + "/" + base
+		} else {
+			prefixes[i] = base
+		}
+	}
+	return prefixes
+}
+
+func scanWorkspaceFiles(root string, additionalDirs []string, limit int) ([]string, map[string]string) {
+	if len(additionalDirs) == 0 {
+		if root == "" {
+			return nil, nil
+		}
+		return scanFiles(root, limit), nil
+	}
+	var files []string
+	paths := make(map[string]string)
+	if root != "" {
+		primary := scanFiles(root, limit)
+		files = append(files, primary...)
+		for _, rel := range primary {
+			paths[rel] = filepath.Join(root, filepath.FromSlash(rel))
+		}
+	}
+	prefixes := additionalDirPrefixes(additionalDirs)
+	for i, dir := range additionalDirs {
+		remaining := limit - len(files)
+		if remaining <= 0 {
+			break
+		}
+		extra := scanFiles(dir, remaining)
+		prefix := prefixes[i]
+		for _, rel := range extra {
+			display := prefix + "/" + rel
+			files = append(files, display)
+			paths[display] = filepath.Join(dir, filepath.FromSlash(rel))
+		}
+	}
+	return files, paths
 }
 
 func scanFiles(root string, limit int) []string {

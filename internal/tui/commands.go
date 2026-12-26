@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -123,7 +125,7 @@ func (m Model) commandFingerprint() commandFingerprint {
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
-		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.RunStop, keymap.DiffOpen:
+		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.ThreadAddDir, keymap.ThreadDirs, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.MessageCopy, keymap.TranscriptCopy, keymap.ThreadExport:
 		return m.activeThreadID != "" && m.activeProj != nil
@@ -574,6 +576,10 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleThreadFlag(flagAutoSettleDisabled, m.activeThreadID)
 	case keymap.ThreadGoal:
 		return m.handleGoalCommand(sc.Raw)
+	case keymap.ThreadAddDir:
+		return m.handleAddDirCommand(sc.Raw)
+	case keymap.ThreadDirs:
+		return m.handleDirsCommand(sc.Raw)
 	case keymap.ThreadArchive:
 		return m.toggleThreadFlag(flagArchived, m.activeThreadID)
 	case keymap.ThreadDelete:
@@ -814,6 +820,102 @@ func (m Model) activeGoal() *domain.ThreadGoal {
 		return shell.Goal
 	}
 	return nil
+}
+
+func trimMatchingQuotes(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+func (m Model) handleAddDirCommand(raw string) (Model, tea.Cmd) {
+	if m.activeThreadID == "" {
+		return m, m.setToast(toastError, "No active thread for /add-dir")
+	}
+	path := trimMatchingQuotes(raw)
+	if path == "" {
+		return m, m.setToast(toastError, "Usage: /add-dir <path>")
+	}
+	canon, err := orchestrator.NormalizeAdditionalDir(path, m.activeWorkspaceDir())
+	if err != nil {
+		return m, m.setToast(toastError, formatError(err))
+	}
+	current := m.activeAdditionalDirs()
+	if slices.Contains(current, canon) {
+		return m, m.setToast(toastInfo, "Directory already attached: "+canon)
+	}
+	updated := append(slices.Clone(current), canon)
+	return m, m.dispatchCmd("Added directory: "+canon, domain.ThreadAdditionalDirsSetCommand{
+		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadAdditionalDirsSet),
+		AdditionalDirs: updated,
+	})
+}
+
+func (m Model) handleDirsCommand(raw string) (Model, tea.Cmd) {
+	if m.activeThreadID == "" {
+		return m, m.setToast(toastError, "No active thread for /dirs")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		dirs := m.activeAdditionalDirs()
+		if len(dirs) == 0 {
+			return m, m.setToast(toastInfo, "No additional directories attached. Use /add-dir <path> to add one")
+		}
+		return m.openTextWithDomains("Attached Directories", dialog.Medium, domainThreadProj|domainThreads|domainTheme, Model.dirsBody), nil
+	}
+	fields := strings.Fields(trimmed)
+	if !strings.EqualFold(fields[0], "remove") {
+		return m, m.setToast(toastError, "Usage: /dirs [remove <path>]")
+	}
+	targetRaw := trimMatchingQuotes(strings.TrimSpace(trimmed[len(fields[0]):]))
+	if targetRaw == "" {
+		return m, m.setToast(toastError, "Usage: /dirs remove <path>")
+	}
+	current := m.activeAdditionalDirs()
+	if len(current) == 0 {
+		return m, m.setToast(toastInfo, "No additional directories attached")
+	}
+	targetCanon, err := orchestrator.NormalizeAdditionalDir(targetRaw, m.activeWorkspaceDir())
+	if err != nil {
+		base := m.activeWorkspaceDir()
+		candidate := targetRaw
+		if !filepath.IsAbs(candidate) && base != "" {
+			candidate = filepath.Join(base, candidate)
+		}
+		targetCanon = filepath.Clean(candidate)
+	}
+	idx := slices.IndexFunc(current, func(dir string) bool {
+		return dir == targetRaw || dir == targetCanon
+	})
+	if idx < 0 {
+		return m, m.setToast(toastError, "Directory is not attached: "+targetRaw)
+	}
+	removed := current[idx]
+	updated := slices.Delete(slices.Clone(current), idx, idx+1)
+	return m, m.dispatchCmd("Removed directory: "+removed, domain.ThreadAdditionalDirsSetCommand{
+		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadAdditionalDirsSet),
+		AdditionalDirs: updated,
+	})
+}
+
+func (m Model) dirsBody(width int) []string {
+	var lines []string
+	if wd := m.activeWorkspaceDir(); wd != "" {
+		lines = append(lines, "Primary workspace:", "  "+wd, "")
+	}
+	dirs := m.activeAdditionalDirs()
+	if len(dirs) == 0 {
+		lines = append(lines, "No additional directories attached.")
+		return lines
+	}
+	lines = append(lines, "Additional directories:")
+	for _, dir := range dirs {
+		lines = append(lines, "  "+dir)
+	}
+	lines = append(lines, "", "Use /dirs remove <path> to revoke access.")
+	return lines
 }
 
 func (m Model) goalBody(width int) []string {

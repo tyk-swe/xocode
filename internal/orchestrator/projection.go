@@ -102,6 +102,10 @@ type ThreadIssuesUpdatedPayload struct {
 	Issues []domain.ThreadLinkedIssue `json:"issues,omitempty"`
 }
 
+type ThreadAdditionalDirsUpdatedPayload struct {
+	AdditionalDirs []string `json:"additionalDirs,omitempty"`
+}
+
 type ThreadRuntimeModeUpdatedPayload struct {
 	RuntimeMode domain.RuntimeMode `json:"runtimeMode"`
 }
@@ -359,6 +363,12 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	case domain.EventThreadGoalUpdated:
 		err = applyPayload(ev, func(p ThreadGoalUpdatedPayload) {
 			proj.Thread.Goal = clonePtr(p.Goal)
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventThreadAdditionalDirsUpdated:
+		err = applyPayload(ev, func(p ThreadAdditionalDirsUpdatedPayload) {
+			proj.Thread.AdditionalDirs = slices.Clone(p.AdditionalDirs)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
@@ -723,6 +733,7 @@ func cloneTokenUsage(u *domain.TokenUsage) *domain.TokenUsage {
 func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.ModelSelection = cloneModelSelection(t.ModelSelection)
 	t.RepoWorktrees = slices.Clone(t.RepoWorktrees)
+	t.AdditionalDirs = slices.Clone(t.AdditionalDirs)
 	t.WorktreeCleanedAt = clonePtr(t.WorktreeCleanedAt)
 	t.ActiveProviderThreadID = clonePtr(t.ActiveProviderThreadID)
 	t.Lineage.ParentThreadID = clonePtr(t.Lineage.ParentThreadID)

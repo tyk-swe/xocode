@@ -328,9 +328,10 @@ type MCPServer struct {
 }
 
 type NewSessionRequest struct {
-	Cwd        string         `json:"cwd"`
-	MCPServers []MCPServer    `json:"mcpServers"`
-	Meta       map[string]any `json:"_meta,omitempty"`
+	Cwd                   string         `json:"cwd"`
+	AdditionalDirectories []string       `json:"additionalDirectories,omitempty"`
+	MCPServers            []MCPServer    `json:"mcpServers"`
+	Meta                  map[string]any `json:"_meta,omitempty"`
 }
 
 type SessionMode struct {
