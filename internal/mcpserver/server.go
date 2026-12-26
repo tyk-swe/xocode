@@ -285,6 +285,7 @@ type Server struct {
 	events      *eventHub
 	backend     Backend
 	callers     map[[sha256.Size]byte]InvocationScope
+	seenNotices map[domain.ProviderSessionID]map[string]struct{}
 	stopSweep   chan struct{}
 }
 
@@ -294,12 +295,13 @@ func New(cfg Config) *Server {
 		uploads.completedTTL = cfg.CompletedUploadTTL
 	}
 	return &Server{
-		cfg:       cfg,
-		exposure:  newExposureTracker(),
-		uploads:   uploads,
-		hooks:     newHookStore(cfg.HookClock),
-		approvals: newSessionApprovalCache(),
-		callers:   map[[sha256.Size]byte]InvocationScope{},
+		cfg:         cfg,
+		exposure:    newExposureTracker(),
+		uploads:     uploads,
+		hooks:       newHookStore(cfg.HookClock),
+		approvals:   newSessionApprovalCache(),
+		callers:     map[[sha256.Size]byte]InvocationScope{},
+		seenNotices: map[domain.ProviderSessionID]map[string]struct{}{},
 	}
 }
 
@@ -571,6 +573,25 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 			customInstructions = diag
 		}
 	}
+	if backend.Engine != nil && req.ThreadID != "" {
+		if len(resolved.Errors) > 0 {
+			diagLines := make([]string, 0, len(resolved.Errors))
+			for _, resErr := range resolved.Errors {
+				diagLines = append(diagLines, resErr.Error())
+			}
+			s.emitStartupNotice(backend.Engine, req.SessionID, req.ThreadID, "warning", "MCP server configuration error (excluded until fixed): "+strings.Join(diagLines, "; "))
+		}
+		if instrErr != nil {
+			s.emitStartupNotice(backend.Engine, req.SessionID, req.ThreadID, "error", "Project instructions error: "+instrErr.Error())
+		}
+		if len(resolvedInstructions.Warnings) > 0 {
+			warnLines := make([]string, 0, len(resolvedInstructions.Warnings))
+			for _, warn := range resolvedInstructions.Warnings {
+				warnLines = append(warnLines, warn.Message)
+			}
+			s.emitStartupNotice(backend.Engine, req.SessionID, req.ThreadID, "warning", "Project instructions warning: "+strings.Join(warnLines, "; "))
+		}
+	}
 	projectBundle := resolvedInstructions.ToProviderBundle()
 
 	granted := make([]string, len(resolved.Servers))
@@ -615,9 +636,31 @@ func (s *Server) Grant(req orchestrator.ToolGrantRequest) (provider.ToolServer, 
 	}, true
 }
 
+func (s *Server) emitStartupNotice(engine *orchestrator.Engine, sessionID domain.ProviderSessionID, threadID domain.ThreadID, level, text string) {
+	key := string(threadID) + "\x00" + level + "\x00" + text
+	s.mu.Lock()
+	if s.seenNotices == nil {
+		s.seenNotices = map[domain.ProviderSessionID]map[string]struct{}{}
+	}
+	sessionSeen := s.seenNotices[sessionID]
+	if sessionSeen == nil {
+		sessionSeen = map[string]struct{}{}
+		s.seenNotices[sessionID] = sessionSeen
+	}
+	if _, already := sessionSeen[key]; already {
+		s.mu.Unlock()
+		return
+	}
+	sessionSeen[key] = struct{}{}
+	s.mu.Unlock()
+
+	_ = engine.Threads.RecordSystemNotice(context.Background(), threadID, nil, level, text)
+}
+
 func (s *Server) Revoke(session domain.ProviderSessionID) {
 	s.mu.Lock()
 	maps.DeleteFunc(s.callers, func(_ [sha256.Size]byte, c InvocationScope) bool { return c.SessionID == session })
+	delete(s.seenNotices, session)
 	s.mu.Unlock()
 	s.uploads.revokeSession(session)
 	s.approvals.revokeSession(session)

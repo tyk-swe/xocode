@@ -319,7 +319,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
-	selection, err := a.resolveSelection(ctx, &project, in.ModelSelection)
+	selection, fallback, err := a.resolveSelectionWithFallback(ctx, &project, in.ModelSelection)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
@@ -377,10 +377,20 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 			Branch: in.Branch, BaseBranch: in.BaseRef, AdditionalDirs: in.AdditionalDirs, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
 	})
-	if err == nil && strings.TrimSpace(proj.Thread.WorktreePath) != "" {
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if strings.TrimSpace(proj.Thread.WorktreePath) != "" {
 		a.syncVCSWorkspaces(ctx)
 	}
-	return proj, err
+	if notice := fallback.Notice(); notice != "" {
+		if err := a.engine.Threads.RecordSystemNotice(ctx, proj.Thread.ID, nil, "warning", notice); err == nil {
+			if updated, ok, getErr := a.engine.Threads.GetThreadProjection(ctx, proj.Thread.ID); getErr == nil && ok {
+				proj = updated
+			}
+		}
+	}
+	return proj, nil
 }
 
 type MessageInput struct {

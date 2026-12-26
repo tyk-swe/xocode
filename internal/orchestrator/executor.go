@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -369,4 +370,31 @@ func (e *commandExecutor) updateThread(ctx context.Context, threadID domain.Thre
 	e.evictCachedProjections(threadID)
 	_, err = e.sink.Commit(ctx, input)
 	return err
+}
+
+func (e *commandExecutor) RecordSystemNotice(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, level, text string) error {
+	trimmed := strings.TrimSpace(text)
+	if threadID == "" || trimmed == "" {
+		return nil
+	}
+	if level == "" {
+		level = "info"
+	}
+	return e.updateThread(ctx, threadID, func(change *threadChange) error {
+		if change.proj.Thread.DeletedAt != nil {
+			return nil
+		}
+		return change.emitItem(domain.TurnItem{
+			ID:          domain.NewTurnItemID(),
+			Type:        domain.TurnItemSystemNotice,
+			ThreadID:    threadID,
+			RunID:       runID,
+			Status:      domain.TurnItemStatusCompleted,
+			Text:        trimmed,
+			NoticeLevel: level,
+			CreatedBy:   domain.ActorSystem,
+			CompletedAt: &change.now,
+			UpdatedAt:   change.now,
+		})
+	})
 }

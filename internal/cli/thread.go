@@ -198,6 +198,11 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				if !st.asJSON && !quietFlag && !outputOnlyFlag {
+					for _, item := range proj.TurnItems {
+						if item.Type == domain.TurnItemSystemNotice && (item.NoticeLevel == "warning" || item.NoticeLevel == "error") && strings.TrimSpace(item.Text) != "" {
+							fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", item.Text)
+						}
+					}
 					printThreadCreated(cmd.OutOrStdout(), proj)
 				}
 				if !waitFlag {

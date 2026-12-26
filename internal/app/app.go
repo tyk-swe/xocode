@@ -982,6 +982,11 @@ func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID
 }
 
 func (a *App) resolveSelection(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+	selection, _, err := a.resolveSelectionWithFallback(ctx, project, explicit)
+	return selection, err
+}
+
+func (a *App) resolveSelectionWithFallback(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	effectiveProject := project
 	if project != nil && project.DefaultModelSelection == nil {
 		if resolved, err := a.ResolveProjectSettings(*project); err == nil && resolved.DefaultModelSelection.Source == config.TierRepo {
@@ -996,10 +1001,10 @@ func (a *App) resolveSelection(ctx context.Context, project *domain.Project, exp
 
 const noAvailableProvidersErrMsg = "no enabled coding-agent providers are available; install one with `xocode provider install <agent-id>`, add a custom agent with `xocode provider add-acp <id> --command <cmd>`, or run `xocode doctor` to inspect provider status"
 
-func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	adapters := reg.List()
 	if len(adapters) == 0 {
-		return domain.ModelSelection{}, errors.New(noAvailableProvidersErrMsg)
+		return domain.ModelSelection{}, nil, errors.New(noAvailableProvidersErrMsg)
 	}
 	ids := make([]domain.ProviderInstanceID, len(adapters))
 	for i, ad := range adapters {
@@ -1021,10 +1026,18 @@ func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider
 
 	hasProjectDefault := project != nil && project.DefaultModelSelection != nil && project.DefaultModelSelection.InstanceID != ""
 	var available []domain.ProviderInstanceID
+	var defaultUnavailableReason string
 	if explicit.InstanceID == "" && !hasProjectDefault && !cfg.HasExplicitDefaultProvider() && !cfg.HasExplicitDefaultModel() {
 		if cfg.Defaults.Provider != "" {
-			if defAdapter, ok := reg.Get(cfg.Defaults.Provider); ok && probeOne(defAdapter).Available {
-				available = []domain.ProviderInstanceID{cfg.Defaults.Provider}
+			if defAdapter, ok := reg.Get(cfg.Defaults.Provider); ok {
+				defProbe := probeOne(defAdapter)
+				if defProbe.Available {
+					available = []domain.ProviderInstanceID{cfg.Defaults.Provider}
+				} else {
+					defaultUnavailableReason = cmp.Or(strings.TrimSpace(defProbe.Error), strings.TrimSpace(defProbe.Detail), "unavailable")
+				}
+			} else {
+				defaultUnavailableReason = "not registered"
 			}
 		}
 		if len(available) == 0 {
@@ -1034,22 +1047,25 @@ func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider
 				}
 			}
 			if len(available) == 0 {
-				return domain.ModelSelection{}, errors.New(noAvailableProvidersErrMsg)
+				return domain.ModelSelection{}, nil, errors.New(noAvailableProvidersErrMsg)
 			}
 		}
 	}
 
-	selection := choices.ModelWithAvailability(cfg, project, explicit, ids, available)
+	selection, fallback := choices.ModelWithAvailabilityResult(cfg, project, explicit, ids, available)
+	if fallback != nil && defaultUnavailableReason != "" && fallback.Requested == cfg.Defaults.Provider {
+		fallback.Reason = defaultUnavailableReason
+	}
 	adapter, err := reg.MustGet(selection.InstanceID)
 	if err != nil {
-		return domain.ModelSelection{}, fmt.Errorf("provider %q is not registered", selection.InstanceID)
+		return domain.ModelSelection{}, nil, fmt.Errorf("provider %q is not registered", selection.InstanceID)
 	}
 	if selection.Model != "" || adapter.Driver().SpeaksACP() {
-		return selection, nil
+		return selection, fallback, nil
 	}
 	probe := probeOne(adapter)
 	selection.Model = provider.ResolveDefaultModel(probe.Models, probe.DefaultModel)
-	return selection, nil
+	return selection, fallback, nil
 }
 
 func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {

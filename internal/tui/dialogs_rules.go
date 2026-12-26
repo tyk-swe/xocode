@@ -128,6 +128,9 @@ func renderRulesBody(m Model, width int, resolved config.ResolvedInstructions, r
 		}
 		summaryRows = append(summaryRows, statusRow{"Truncation", detail})
 	}
+	if len(resolved.Warnings) > 0 {
+		summaryRows = append(summaryRows, statusRow{"Warnings", fmt.Sprintf("%d", len(resolved.Warnings))})
+	}
 	if resolveErr != nil {
 		summaryRows = append(summaryRows, statusRow{"Error", formatError(resolveErr)})
 	}
@@ -136,6 +139,17 @@ func renderRulesBody(m Model, width int, resolved config.ResolvedInstructions, r
 	heading := ui.Fg(m.palette.Muted).Bold(true)
 	muted := ui.Fg(m.palette.Muted)
 	text := ui.Fg(m.palette.Text)
+
+	if len(resolved.Warnings) > 0 {
+		warningStyle := ui.Fg(m.palette.Warning)
+		lines = append(lines, "", heading.Render(fmt.Sprintf("Warnings (%d)", len(resolved.Warnings))))
+		for i, warn := range resolved.Warnings {
+			entry := fmt.Sprintf("%d. %s", i+1, warn.Message)
+			for part := range strings.SplitSeq(ansi.Wrap(oneLine(entry), max(width, 1), ""), "\n") {
+				lines = append(lines, warningStyle.Render(part))
+			}
+		}
+	}
 
 	lines = append(lines, "", heading.Render(fmt.Sprintf("Instruction Sources (%d)", len(resolved.Sources))))
 	if len(resolved.Sources) == 0 {

@@ -5665,6 +5665,27 @@ func TestReactiveSyncOverflowRolloverCappedToOneRetry(t *testing.T) {
 	if len(starts[2].AppContext) == 0 || !strings.Contains(starts[2].AppContext[0].Text, "seed history") {
 		t.Fatalf("expected handoff context on retry, got %+v", starts[2].AppContext)
 	}
+	afterRollover, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), tid)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection after rollover: ok=%v err=%v", ok, err)
+	}
+	hasOverflowNotice := slices.ContainsFunc(afterRollover.TurnItems, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemSystemNotice &&
+			item.NoticeLevel == "warning" &&
+			strings.Contains(strings.ToLower(item.Text), "overflow") &&
+			strings.Contains(strings.ToLower(item.Text), "retrying")
+	})
+	if !hasOverflowNotice {
+		t.Fatalf("expected overflow rollover system notice in transcript, got %+v", afterRollover.TurnItems)
+	}
+	hasOverflowHandoff := slices.ContainsFunc(afterRollover.TurnItems, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemHandoff &&
+			item.Reason == domain.HandoffReasonContextOverflow &&
+			item.HandoffTokenCap > 0
+	})
+	if !hasOverflowHandoff {
+		t.Fatalf("expected overflow rollover handoff item with reason and token cap, got %+v", afterRollover.TurnItems)
+	}
 
 	h.Mock.EnqueueScript(mock.TurnScript{StartTurnErr: provider.ErrContextLengthExceeded})
 	h.Mock.EnqueueScript(mock.TurnScript{StartTurnErr: provider.ErrContextLengthExceeded})

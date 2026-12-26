@@ -2104,3 +2104,40 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		}
 	})
 }
+
+func TestFailedIdleCompactionRecordsSingleWarningNotice(t *testing.T) {
+	t.Parallel()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+
+	proj, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), threadID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection failed: ok=%v err=%v", ok, err)
+	}
+	run := proj.Runs[0]
+	run.ModelSelection = domain.ModelSelection{InstanceID: "unregistered-provider"}
+
+	s := schedulerAt(h, expiresAt.Add(-time.Minute), WithIdleCompaction(compactable))
+	if s.dispatchCompaction(t.Context(), threadID, run) {
+		t.Fatal("expected dispatchCompaction to fail for unregistered provider")
+	}
+	if s.dispatchCompaction(t.Context(), threadID, run) {
+		t.Fatal("expected second dispatchCompaction to fail for unregistered provider")
+	}
+
+	after, ok, err := h.Engine.Threads.GetThreadProjection(t.Context(), threadID)
+	if err != nil || !ok {
+		t.Fatalf("GetThreadProjection after failed compaction: ok=%v err=%v", ok, err)
+	}
+	notices := 0
+	for _, item := range after.TurnItems {
+		if item.Type == domain.TurnItemSystemNotice &&
+			item.NoticeLevel == "warning" &&
+			strings.Contains(item.Text, "Automatic idle compaction failed") {
+			notices++
+		}
+	}
+	if notices != 1 {
+		t.Fatalf("expected 1 deduplicated idle compaction failure notice, got %d (items=%+v)", notices, after.TurnItems)
+	}
+}

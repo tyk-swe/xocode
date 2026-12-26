@@ -378,3 +378,75 @@ func TestResolveInstructionsTruncationParityWithRenderForDriver(t *testing.T) {
 		t.Fatalf("expected header overhead to trigger truncation consistently: resolved=%+v rendered=%+v", boundary, boundaryRendered)
 	}
 }
+
+func TestResolveInstructionsRecordsStructuredWarnings(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, config.AgentsFileName), []byte("Root AGENTS rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, config.ClaudeFileName), []byte("Shadowed CLAUDE rule."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	resolved, err := config.ResolveInstructions(config.ResolveInstructionsInput{
+		WorkspaceRoot: root,
+		Cwd:           root,
+	})
+	if err != nil {
+		t.Fatalf("ResolveInstructions failed: %v", err)
+	}
+	if len(resolved.Warnings) != 1 {
+		t.Fatalf("expected 1 shadowed CLAUDE.md warning, got %+v", resolved.Warnings)
+	}
+	if resolved.Warnings[0].Code != config.InstructionWarningShadowedClaudeMD || resolved.Warnings[0].Path != config.ClaudeFileName {
+		t.Fatalf("unexpected shadowed warning: %+v", resolved.Warnings[0])
+	}
+
+	if os.Geteuid() == 0 {
+		return
+	}
+
+	globRoot := t.TempDir()
+	docsDir := filepath.Join(globRoot, "docs")
+	blockedDir := filepath.Join(globRoot, "restricted")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(blockedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unreadableFile := filepath.Join(docsDir, "secret.md")
+	if err := os.WriteFile(unreadableFile, []byte("cannot read"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(unreadableFile, 0o644) })
+	if err := os.Chmod(blockedDir, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(blockedDir, 0o755) })
+	if err := os.WriteFile(filepath.Join(globRoot, config.RepoConfigFileName), []byte("instructions = [\"docs/*.md\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	globResolved, err := config.ResolveInstructions(config.ResolveInstructionsInput{
+		WorkspaceRoot: globRoot,
+		Cwd:           globRoot,
+	})
+	if err != nil {
+		t.Fatalf("ResolveInstructions with unreadable paths failed: %v", err)
+	}
+	var sawUnreadable, sawWalkErr bool
+	for _, w := range globResolved.Warnings {
+		switch w.Code {
+		case config.InstructionWarningUnreadableFile:
+			sawUnreadable = true
+		case config.InstructionWarningWalkError:
+			sawWalkErr = true
+		}
+	}
+	if !sawUnreadable || !sawWalkErr {
+		t.Fatalf("expected both unreadable_file and walk_error warnings, got %+v", globResolved.Warnings)
+	}
+}

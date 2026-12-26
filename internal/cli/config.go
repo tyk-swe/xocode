@@ -146,6 +146,13 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(out, "  Warning: instructions exceed %d-byte limit (%d bytes total) and will be truncated.\n", resolvedInstructions.MaxBytes, resolvedInstructions.TotalBytes)
 				}
 			}
+			if len(resolvedInstructions.Warnings) > 0 {
+				fmt.Fprintln(out)
+				fmt.Fprintf(out, "Instruction Warnings (%d):\n", len(resolvedInstructions.Warnings))
+				for _, warn := range resolvedInstructions.Warnings {
+					fmt.Fprintf(out, "  - %s\n", warn.Message)
+				}
+			}
 			if len(cfg.Hooks) > 0 {
 				fmt.Fprintln(out)
 				fmt.Fprintf(out, "Lifecycle Hooks (%d):\n", len(cfg.Hooks))

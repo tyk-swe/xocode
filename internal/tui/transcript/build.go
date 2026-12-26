@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
+
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
@@ -410,8 +412,15 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		return b.resolved(item)
 	case domain.TurnItemHandoff:
 		title := "Context handed off"
-		if item.HandoffStrategy == domain.HandoffForkDeltaSummary {
+		switch {
+		case item.HandoffStrategy == domain.HandoffForkDeltaSummary:
 			title = "Fork merged back, sent with the next message"
+		case item.Reason == domain.HandoffReasonContextOverflow:
+			if item.HandoffTokenCap > 0 {
+				title = fmt.Sprintf("Context overflow rollover (summarized to %s-token cap)", humanize.Comma(int64(item.HandoffTokenCap)))
+			} else {
+				title = "Context overflow rollover (earlier history summarized)"
+			}
 		}
 		return Notice{Text: title, Body: ui.SanitizeText(cmp.Or(item.Summary, item.Text))}, true
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:

@@ -10791,6 +10791,65 @@ func TestRedoCommandAndLeaderKeyAndFileOnlyDraftPreservation(t *testing.T) {
 	}
 }
 
+func TestStatusDialogShowsCompactionPolicyCacheExpiryAndCapability(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.providers[0].Capabilities.Context.CanCompactContext = true
+	expiresAt := time.Now().Add(5 * time.Minute)
+	fb.threads["thr_1"].ProviderThreads[0].ContextUsage = &domain.TokenUsage{
+		UsedTokens:           42_000,
+		InputTokens:          30_000,
+		PromptCacheExpiresAt: &expiresAt,
+	}
+
+	m := bootModel(t, fb, 140, 48)
+	defer m.Close()
+	m.defaultConfig.Compaction = config.CompactionConfig{
+		IdleMode:          config.IdleCompactionOnReturn,
+		AutoCompactTokens: 120_000,
+		IdleLeadSeconds:   new(90),
+		HandoffTokenCap:   6_000,
+	}
+
+	var cmd tea.Cmd
+	m, cmd = m.openStatus()
+	m = runCmd(t, m, cmd)
+	assertScreen(t, m, []string{
+		"Status",
+		"Prompt cache expiry",
+		"Idle compaction",
+		"on_return",
+		"Auto-compact",
+		"120,000 tokens",
+		"Idle lead",
+		"90s",
+		"Handoff token cap",
+		"6,000 tokens",
+		"Native compaction",
+	}, nil)
+}
+
+func TestCompactSlashCommandProvidesFallbackGuidanceWhenUnsupported(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.providers[0].Capabilities.Context.CanCompactContext = false
+	m := bootModel(t, fb, 140, 35)
+	defer m.Close()
+
+	hasCompact := slices.ContainsFunc(m.availableCommands(), func(c keymap.Command) bool {
+		return c.Slash == "compact"
+	})
+	if !hasCompact {
+		t.Fatal("expected /compact to remain registered in availableCommands when CanCompactContext is false")
+	}
+
+	m = sendKey(t, typeText(t, m, "/compact"), press(tea.KeyEnter))
+	assertScreen(t, m, []string{"does not support native /compact", "/clear"}, []string{"Unknown or unavailable command /compact"})
+	if len(fb.sentMessages) != 0 {
+		t.Fatalf("expected unsupported /compact not to dispatch a provider message, got %+v", fb.sentMessages)
+	}
+}
+
 func TestModalBackstackBreadcrumbsAndDismissAcrossFlows(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

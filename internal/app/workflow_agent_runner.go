@@ -75,7 +75,7 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		cfg = r.cfg()
 	}
 
-	modelSel, err := resolveModelSelection(ctx, cfg, r.registry, r.prober, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
+	modelSel, fallback, err := resolveModelSelection(ctx, cfg, r.registry, r.prober, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}
@@ -108,6 +108,9 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 	})
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: create thread: %w", req.StepID, err)
+	}
+	if notice := fallback.Notice(); notice != "" {
+		_ = r.engine.Threads.RecordSystemNotice(ctx, proj.Thread.ID, nil, "warning", notice)
 	}
 
 	if len(proj.Runs) == 0 {
