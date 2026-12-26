@@ -1456,6 +1456,16 @@ func (f *recordingForge) CIRerun(context.Context, string, forge.PullRequestIdent
 	return nil, nil
 }
 
+func (f *recordingForge) ListIssues(context.Context, string, string, string, int) ([]forge.IssueItem, error) {
+	f.record("ListIssues")
+	return []forge.IssueItem{{Host: "github.com", Scope: "o/r", Key: "42", URL: "https://github.com/o/r/issues/42", Title: "GH issue"}}, nil
+}
+
+func (f *recordingForge) ReadIssue(_ context.Context, _, key string) (forge.IssueItem, error) {
+	f.record("ReadIssue")
+	return forge.IssueItem{Host: "github.com", Scope: "o/r", Key: key, URL: "https://github.com/o/r/issues/" + strings.TrimPrefix(key, "#"), Title: "GH issue"}, nil
+}
+
 func (f *recordingForge) CreateIssue(context.Context, string, string, string, []string, []string) (forge.IssueItem, error) {
 	f.record("CreateIssue")
 	return forge.IssueItem{}, nil
@@ -1464,6 +1474,11 @@ func (f *recordingForge) CreateIssue(context.Context, string, string, string, []
 func (f *recordingForge) CommentIssue(context.Context, string, string, string, bool) (forge.IssueItem, error) {
 	f.record("CommentIssue")
 	return forge.IssueItem{}, nil
+}
+
+func (f *recordingForge) UpdateIssue(_ context.Context, _, key string, _ forge.UpdateIssueInput) (forge.IssueItem, error) {
+	f.record("UpdateIssue")
+	return forge.IssueItem{Host: "github.com", Scope: "o/r", Key: key, URL: "https://github.com/o/r/issues/" + strings.TrimPrefix(key, "#"), Title: "Updated"}, nil
 }
 
 func (f *recordingForge) SetIssueState(context.Context, string, string, string) (forge.IssueItem, error) {
@@ -1704,6 +1719,24 @@ func (l *linearIssues) CreateIssue(_ context.Context, _, title, _ string, _, _ [
 func (l *linearIssues) CommentIssue(_ context.Context, _, key, _ string, _ bool) (forge.IssueItem, error) {
 	l.record("CommentIssue " + key)
 	return linearItem(key), nil
+}
+
+func (l *linearIssues) UpdateIssue(_ context.Context, _, key string, in forge.UpdateIssueInput) (forge.IssueItem, error) {
+	l.record("UpdateIssue " + key)
+	item := linearItem(key)
+	if in.Title != nil {
+		item.Title = *in.Title
+	}
+	if in.Body != nil {
+		item.Body = *in.Body
+	}
+	if in.Labels != nil {
+		item.Labels = slices.Clone(*in.Labels)
+	}
+	if in.Assignees != nil {
+		item.Assignees = slices.Clone(*in.Assignees)
+	}
+	return item, nil
 }
 
 func (l *linearIssues) SetIssueState(_ context.Context, _, key, state string) (forge.IssueItem, error) {
@@ -5298,5 +5331,92 @@ func TestScheduleTaskGateScriptSetPreserveClearAndSkip(t *testing.T) {
 	})
 	if cleared.GateScript != "" {
 		t.Fatalf("expected empty gateScript after clearing, got %q", cleared.GateScript)
+	}
+}
+
+func TestAdditiveTrackersMultiScopeAndUpdateIssue(t *testing.T) {
+	t.Parallel()
+	gitForge := &recordingForge{}
+	tracker := &linearIssues{}
+	var opened []domain.IssueTracker
+	var mu sync.Mutex
+	h, _ := serveHarness(t, filepath.Join(t.TempDir(), "run"), func(_ *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		b.Forge = gitForge
+		b.Trackers = func(_ context.Context, config domain.IssueTracker) (forge.IssueTracker, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			opened = append(opened, config)
+			return tracker, nil
+		}
+	})
+	project := h.Project
+	project.IssueTrackers = []domain.IssueTracker{{
+		Kind:             domain.IssueTrackerLinear,
+		Scope:            "ENG",
+		AdditionalScopes: []string{"INFRA"},
+		TokenRef:         "sec_linear_multi",
+	}}
+	if err := h.Store.Projects().Upsert(context.Background(), project); err != nil {
+		t.Fatal(err)
+	}
+
+	_, granted := runningThread(t, h, "Multi tracker", withModes(domain.RuntimeModeFullAccess, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(granted))
+
+	if text, failed := call(t, session, "list_issues", map[string]any{"state": "open"}); failed {
+		t.Fatalf("additive list_issues failed: %s", text)
+	}
+	if text, failed := call(t, session, "list_issues", map[string]any{"tracker": "git"}); failed {
+		t.Fatalf("git list_issues failed: %s", text)
+	}
+	if text, failed := call(t, session, "read_issue", map[string]any{"key": "INFRA-9"}); failed || !strings.Contains(text, "INFRA-9") {
+		t.Fatalf("read_issue INFRA-9: failed=%v text=%s", failed, text)
+	}
+	if text, failed := call(t, session, "read_issue", map[string]any{"key": "#42"}); failed {
+		t.Fatalf("read_issue #42: %s", text)
+	}
+	if text, failed := call(t, session, "create_issue", map[string]any{"tracker": "git", "title": "GitHub bug"}); failed {
+		t.Fatalf("create_issue on git: %s", text)
+	}
+	if text, failed := call(t, session, "create_issue", map[string]any{"tracker": "linear", "scope": "INFRA", "title": "Infra task"}); failed {
+		t.Fatalf("create_issue on INFRA: %s", text)
+	}
+	if text, failed := call(t, session, "update_issue", map[string]any{
+		"key":       "INFRA-9",
+		"title":     "Renamed infra",
+		"body":      "Updated details",
+		"labels":    []string{"infra"},
+		"assignees": []string{"ana"},
+	}); failed || !strings.Contains(text, `"title":"Renamed infra"`) {
+		t.Fatalf("update_issue Linear: failed=%v text=%s", failed, text)
+	}
+	if text, failed := call(t, session, "update_issue", map[string]any{
+		"key":   "#42",
+		"title": "Renamed GH",
+	}); failed {
+		t.Fatalf("update_issue GitHub: %s", text)
+	}
+
+	if text, failed := call(t, session, "xo_project_read", map[string]any{"projectId": string(h.Project.ID)}); failed || strings.Contains(text, "sec_linear_multi") || !strings.Contains(text, `"INFRA"`) {
+		t.Fatalf("xo_project_read leaked token or omitted additionalScopes: %s", text)
+	}
+
+	gitCalls := gitForge.recorded()
+	for _, want := range []string{"ListIssues", "ReadIssue", "CreateIssue", "UpdateIssue"} {
+		if !slices.Contains(gitCalls, want) {
+			t.Errorf("git forge missing %s; got %v", want, gitCalls)
+		}
+	}
+	mu.Lock()
+	openedSnap := slices.Clone(opened)
+	mu.Unlock()
+	if !slices.ContainsFunc(openedSnap, func(c domain.IssueTracker) bool { return c.Kind == domain.IssueTrackerLinear && c.Scope == "INFRA" }) {
+		t.Errorf("expected INFRA scope to be opened, got %+v", openedSnap)
+	}
+
+	_, readOnlyGranted := runningThread(t, h, "Plan only", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModePlan))
+	readOnlySession := agent(t, overHTTP(readOnlyGranted))
+	if text, failed := call(t, readOnlySession, "update_issue", map[string]any{"key": "INFRA-9", "title": "Blocked"}); !failed {
+		t.Fatalf("update_issue should be gated behind host-write permissions, got success: %s", text)
 	}
 }

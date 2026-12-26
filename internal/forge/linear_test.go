@@ -325,7 +325,7 @@ func TestLinearPaginatesTeamDetailsAndSearchesExactIssueNumber(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	client := newLinearClient(srv.Client(), srv.URL, "ENG", "lin_key")
+	client := newLinearClient(srv.Client(), srv.URL, []string{"ENG"}, "lin_key")
 	created, err := client.CreateIssue(context.Background(), "", "Paged", "", []string{"Page2Team", "Page2Workspace"}, []string{"zoe@example.com"})
 	if err != nil || created.Key != "ENG-99" {
 		t.Fatalf("CreateIssue with paginated member and labels = %+v, %v", created, err)
@@ -351,5 +351,102 @@ func TestLinearPaginatesTeamDetailsAndSearchesExactIssueNumber(t *testing.T) {
 		if !strings.Contains(string(raw), `{"number":{"eq":123}}`) {
 			t.Fatalf("filter %d missing exact number clause: %s", i, raw)
 		}
+	}
+}
+
+func TestLinearMultiScopeAndUpdateIssue(t *testing.T) {
+	t.Parallel()
+	var verifiedTeams []string
+	var listFilter map[string]any
+	var updateVars map[string]any
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case strings.Contains(body.Query, "query XoTeam("):
+			key, _ := body.Variables["key"].(string)
+			verifiedTeams = append(verifiedTeams, key)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"teams": map[string]any{"nodes": []map[string]any{{
+					"id": "team-" + strings.ToLower(key),
+					"labels": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes":    []map[string]any{{"id": "lbl-1", "name": "Bug"}, {"id": "lbl-2", "name": "Urgent"}},
+					},
+					"members": map[string]any{
+						"pageInfo": map[string]any{"hasNextPage": false},
+						"nodes":    []map[string]any{{"id": "usr-1", "name": "Ana", "displayName": "ana", "email": "ana@example.com"}},
+					},
+				}}},
+				"issueLabels": map[string]any{"pageInfo": map[string]any{"hasNextPage": false}, "nodes": []map[string]any{}},
+			}})
+		case strings.Contains(body.Query, "query XoIssues("):
+			listFilter, _ = body.Variables["filter"].(map[string]any)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"issues": map[string]any{"nodes": []map[string]any{}}}})
+		case strings.Contains(body.Query, "query XoIssue("):
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"issue": map[string]any{
+					"id": "iss-infra-2", "identifier": "INFRA-2", "title": "Old title", "description": "Old body",
+					"url":   "https://linear.app/team/issue/INFRA-2/old-title",
+					"state": map[string]any{"name": "Todo", "type": "unstarted"},
+					"team":  map[string]any{"key": "INFRA", "states": map[string]any{"nodes": []map[string]any{}}},
+				},
+			}})
+		case strings.Contains(body.Query, "mutation XoIssueUpdate("):
+			updateVars = body.Variables
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+				"issueUpdate": map[string]any{"success": true, "issue": map[string]any{
+					"id": "iss-infra-2", "identifier": "INFRA-2", "title": "New title", "description": "New body",
+					"url":      "https://linear.app/team/issue/INFRA-2/new-title",
+					"state":    map[string]any{"name": "Todo", "type": "unstarted"},
+					"assignee": map[string]any{"displayName": "ana"},
+					"labels":   map[string]any{"nodes": []map[string]any{{"name": "Bug"}, {"name": "Urgent"}}},
+					"team":     map[string]any{"key": "INFRA", "states": map[string]any{"nodes": []map[string]any{}}},
+				}},
+			}})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := newLinearClient(srv.Client(), srv.URL, []string{"ENG", "INFRA"}, "lin_key")
+	if err := client.Verify(context.Background()); err != nil {
+		t.Fatalf("Verify multi-scope: %v", err)
+	}
+	if !slices.Equal(verifiedTeams, []string{"ENG", "INFRA"}) {
+		t.Fatalf("Verify checked teams %v, want [ENG INFRA]", verifiedTeams)
+	}
+	if _, err := client.ListIssues(context.Background(), "", "open", "", 10); err != nil {
+		t.Fatalf("ListIssues multi-scope: %v", err)
+	}
+	rawFilter, _ := json.Marshal(listFilter)
+	if !strings.Contains(string(rawFilter), `{"in":["ENG","INFRA"]}`) {
+		t.Fatalf("multi-scope ListIssues filter = %s", rawFilter)
+	}
+
+	title := "New title"
+	body := "New body"
+	labels := []string{"Bug", "Urgent"}
+	assignees := []string{"ana@example.com"}
+	updated, err := client.UpdateIssue(context.Background(), "", "INFRA-2", UpdateIssueInput{
+		Title: &title, Body: &body, Labels: &labels, Assignees: &assignees,
+	})
+	if err != nil || updated.Key != "INFRA-2" || updated.Title != "New title" {
+		t.Fatalf("UpdateIssue = %+v, %v", updated, err)
+	}
+	rawUpdate, _ := json.Marshal(updateVars)
+	for _, want := range []string{`"id":"iss-infra-2"`, `"title":"New title"`, `"description":"New body"`, `"labelIds":["lbl-1","lbl-2"]`, `"assigneeId":"usr-1"`} {
+		if !strings.Contains(string(rawUpdate), want) {
+			t.Fatalf("UpdateIssue variables = %s, missing %s", rawUpdate, want)
+		}
+	}
+
+	two := []string{"ana", "bo"}
+	if _, err := client.UpdateIssue(context.Background(), "", "INFRA-2", UpdateIssueInput{Assignees: &two}); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("UpdateIssue with 2 assignees = %v, want ErrUnsupported", err)
 	}
 }

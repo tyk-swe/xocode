@@ -303,19 +303,26 @@ func (a *App) Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResu
 			return a.linkIssue(ctx, tid, link)
 		}
 	}
-	var tracker forge.IssueTracker = a.forgeClient
-	if config := w.project.IssueTracker; config != nil {
-		tracker, err = a.openTracker(ctx, *config)
+	var gitHost forge.IssueTracker
+	if a.forgeClient != nil {
+		gitHost = a.forgeClient
+	}
+	resolver := forge.NewProjectIssueResolver(w.project, gitHost, func(ctx context.Context, cfg domain.IssueTracker) (forge.IssueTracker, error) {
+		return a.openTracker(ctx, cfg)
+	})
+	var item forge.IssueItem
+	var tracker forge.IssueTracker
+	switch in.Action {
+	case "search":
+		items, next, more, err := forge.Page(in.Cursor, in.Limit, func(n int) ([]forge.IssueItem, error) {
+			return resolver.ListIssues(ctx, w.dir, in.State, in.Query, n, in.Tracker, in.Scope)
+		})
+		return forge.IssueResult{Items: items, Next: next, Truncated: more}, err
+	case "show", "link":
+		tracker, err = resolver.ResolveForIssue(ctx, in.Issue, in.Tracker, in.Scope)
 		if err != nil {
 			return forge.IssueResult{}, err
 		}
-	}
-	var item forge.IssueItem
-	switch in.Action {
-	case "search":
-		items, next, more, err := forge.Page(in.Cursor, in.Limit, func(n int) ([]forge.IssueItem, error) { return tracker.ListIssues(ctx, w.dir, in.State, in.Query, n) })
-		return forge.IssueResult{Items: items, Next: next, Truncated: more}, err
-	case "show", "link":
 		item, err = tracker.ReadIssue(ctx, w.dir, in.Issue)
 		if err == nil && in.Action == "link" {
 			return a.linkIssue(ctx, tid, domain.ThreadLinkedIssue{Key: item.Key, URL: item.URL, Host: item.Host, Scope: item.Scope})
@@ -324,21 +331,67 @@ func (a *App) Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResu
 		if strings.TrimSpace(in.Title) == "" {
 			return forge.IssueResult{}, fmt.Errorf("provide an issue title")
 		}
+		tracker, err = resolver.ResolveForCreate(ctx, in.Tracker, in.Scope)
+		if err != nil {
+			return forge.IssueResult{}, err
+		}
 		item, err = tracker.CreateIssue(ctx, w.dir, in.Title, in.Body, in.Labels, in.Assignees)
+	case "edit", "update":
+		update := issueUpdateFromRequest(in)
+		if update.Empty() {
+			return forge.IssueResult{}, fmt.Errorf("specify an issue change")
+		}
+		tracker, err = resolver.ResolveForIssue(ctx, in.Issue, in.Tracker, in.Scope)
+		if err != nil {
+			return forge.IssueResult{}, err
+		}
+		item, err = tracker.UpdateIssue(ctx, w.dir, in.Issue, update)
 	case "comment":
 		if strings.TrimSpace(in.Body) == "" {
 			return forge.IssueResult{}, fmt.Errorf("comment body is required")
+		}
+		tracker, err = resolver.ResolveForIssue(ctx, in.Issue, in.Tracker, in.Scope)
+		if err != nil {
+			return forge.IssueResult{}, err
 		}
 		item, err = tracker.CommentIssue(ctx, w.dir, in.Issue, in.Body, in.Internal)
 	case "transition":
 		if in.State == "" {
 			return forge.IssueResult{}, fmt.Errorf("provide the target state")
 		}
+		tracker, err = resolver.ResolveForIssue(ctx, in.Issue, in.Tracker, in.Scope)
+		if err != nil {
+			return forge.IssueResult{}, err
+		}
 		item, err = tracker.SetIssueState(ctx, w.dir, in.Issue, in.State)
 	default:
 		return forge.IssueResult{}, fmt.Errorf("unknown issue operation %q", in.Action)
 	}
 	return forge.IssueResult{Issue: &item}, err
+}
+
+func issueUpdateFromRequest(in forge.IssueRequest) forge.UpdateIssueInput {
+	if in.Update != nil {
+		return *in.Update
+	}
+	var out forge.UpdateIssueInput
+	if in.Title != "" {
+		title := in.Title
+		out.Title = &title
+	}
+	if in.Body != "" {
+		body := in.Body
+		out.Body = &body
+	}
+	if in.Labels != nil {
+		labels := slices.Clone(in.Labels)
+		out.Labels = &labels
+	}
+	if in.Assignees != nil {
+		assignees := slices.Clone(in.Assignees)
+		out.Assignees = &assignees
+	}
+	return out
 }
 
 func (a *App) linkIssue(ctx context.Context, tid domain.ThreadID, link domain.ThreadLinkedIssue) (forge.IssueResult, error) {

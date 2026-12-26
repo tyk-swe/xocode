@@ -275,6 +275,7 @@ func newProjectTrackerCmd(st *rootState) *cobra.Command {
 
 func newProjectTrackerLinearCmd(st *rootState) *cobra.Command {
 	var team string
+	var additionalScopes []string
 	cmd := &cobra.Command{
 		Use:   "linear <id-or-path>",
 		Short: "Use a Linear team for the project's issues, reading a personal API key from stdin",
@@ -284,16 +285,24 @@ func newProjectTrackerLinearCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if len(additionalScopes) > 0 {
+				tracker, err = forge.WithAdditionalScopes(tracker, additionalScopes)
+				if err != nil {
+					return err
+				}
+			}
 			return setProjectTracker(st, cmd, args[0], tracker, "Linear API key")
 		},
 	}
 	cmd.Flags().StringVar(&team, "team", "", "Key of the Linear team, like ENG")
+	cmd.Flags().StringSliceVar(&additionalScopes, "additional-scope", nil, "Additional Linear team keys, like INFRA")
 	_ = cmd.MarkFlagRequired("team")
 	return cmd
 }
 
 func newProjectTrackerJiraCmd(st *rootState) *cobra.Command {
 	var site, project, email string
+	var additionalScopes []string
 	cmd := &cobra.Command{
 		Use:   "jira <id-or-path>",
 		Short: "Use a Jira Cloud project for the project's issues, reading an API token from stdin",
@@ -303,12 +312,19 @@ func newProjectTrackerJiraCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if len(additionalScopes) > 0 {
+				tracker, err = forge.WithAdditionalScopes(tracker, additionalScopes)
+				if err != nil {
+					return err
+				}
+			}
 			return setProjectTracker(st, cmd, args[0], tracker, "Jira API token")
 		},
 	}
 	cmd.Flags().StringVar(&site, "site", "", "Jira Cloud site, like your-team.atlassian.net")
 	cmd.Flags().StringVar(&project, "project", "", "Key of the Jira project, like WEB")
 	cmd.Flags().StringVar(&email, "email", "", "Email address of the Atlassian account the API token belongs to")
+	cmd.Flags().StringSliceVar(&additionalScopes, "additional-scope", nil, "Additional Jira project keys, like OPS")
 	for _, name := range []string{"site", "project", "email"} {
 		_ = cmd.MarkFlagRequired(name)
 	}

@@ -1444,6 +1444,80 @@ func (g *GitHubClient) CreateIssue(ctx context.Context, cwd, title, body string,
 	return IssueItem{Host: host, Scope: scope, Key: key, URL: issueURL, Title: title, Body: body, State: "open"}, nil
 }
 
+func (g *GitHubClient) UpdateIssue(ctx context.Context, cwd, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
+	if in.Empty() {
+		return IssueItem{}, fmt.Errorf("specify an issue change")
+	}
+	ghCtx := withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
+	ref, err := validateGitHubIssueRef(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	args := []string{"issue", "edit"}
+	if in.Title != nil {
+		args = append(args, "--title", *in.Title)
+	}
+	if in.Body != nil {
+		args = append(args, "--body", *in.Body)
+	}
+	if in.Labels != nil || in.Assignees != nil {
+		current, err := g.ReadIssue(ghCtx, cwd, ref)
+		if err != nil {
+			return IssueItem{}, err
+		}
+		if in.Labels != nil {
+			addLabels, removeLabels := diffStringSet(current.Labels, *in.Labels, false)
+			args = appendFlagValues(args, "--add-label", addLabels)
+			args = appendFlagValues(args, "--remove-label", removeLabels)
+		}
+		if in.Assignees != nil {
+			addAssignees, removeAssignees := diffStringSet(current.Assignees, *in.Assignees, true)
+			args = appendFlagValues(args, "--add-assignee", addAssignees)
+			args = appendFlagValues(args, "--remove-assignee", removeAssignees)
+		}
+	}
+	if len(args) > 2 {
+		args = append(args, "--", ref)
+		if _, err := g.runGH(ghCtx, cwd, args...); err != nil {
+			return IssueItem{}, err
+		}
+	}
+	return g.ReadIssue(ghCtx, cwd, ref)
+}
+
+func diffStringSet(current, desired []string, trimAt bool) (add, remove []string) {
+	normalize := func(s string) string {
+		s = strings.TrimSpace(s)
+		if trimAt {
+			s = strings.TrimPrefix(s, "@")
+		}
+		return s
+	}
+	want := make([]string, 0, len(desired))
+	for _, d := range desired {
+		if n := normalize(d); n != "" && !slices.ContainsFunc(want, func(x string) bool { return strings.EqualFold(x, n) }) {
+			want = append(want, n)
+		}
+	}
+	have := make([]string, 0, len(current))
+	for _, c := range current {
+		if n := normalize(c); n != "" {
+			have = append(have, n)
+		}
+	}
+	for _, w := range want {
+		if !slices.ContainsFunc(have, func(h string) bool { return strings.EqualFold(h, w) }) {
+			add = append(add, w)
+		}
+	}
+	for _, h := range have {
+		if !slices.ContainsFunc(want, func(w string) bool { return strings.EqualFold(w, h) }) {
+			remove = append(remove, h)
+		}
+	}
+	return add, remove
+}
+
 func (g *GitHubClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
 	ghCtx := withGitHubRemote(ctx, remoteForIssueRef(keyOrURL))
 	if internal {

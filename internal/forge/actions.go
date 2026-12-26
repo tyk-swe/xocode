@@ -95,7 +95,9 @@ type PRResult struct {
 type IssueRequest struct {
 	Target                     domain.WorkspaceTarget
 	Action, Issue, Title, Body string
+	Tracker, Scope             string
 	Labels, Assignees          []string
+	Update                     *UpdateIssueInput
 	Internal                   bool
 	ListOptions
 }

@@ -683,6 +683,10 @@ func (b *bitbucketClient) CreateIssue(context.Context, string, string, string, [
 	return IssueItem{}, errBitbucketIssues
 }
 
+func (b *bitbucketClient) UpdateIssue(context.Context, string, string, UpdateIssueInput) (IssueItem, error) {
+	return IssueItem{}, errBitbucketIssues
+}
+
 func (b *bitbucketClient) CommentIssue(context.Context, string, string, string, bool) (IssueItem, error) {
 	return IssueItem{}, errBitbucketIssues
 }

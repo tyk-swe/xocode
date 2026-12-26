@@ -2,6 +2,8 @@ package domain
 
 import (
 	"cmp"
+	"encoding/json"
+	"slices"
 	"strings"
 	"time"
 
@@ -76,6 +78,7 @@ type Project struct {
 	MCPServerOverrides         map[string]MCPServerProjectOverride `json:"mcpServerOverrides,omitempty"`
 	DisabledSkillsOverride     map[string]bool                     `json:"disabledSkillsOverride,omitempty"`
 	IssueTracker               *IssueTracker                       `json:"issueTracker,omitempty"`
+	IssueTrackers              []IssueTracker                      `json:"issueTrackers,omitempty"`
 	CreatedAt                  time.Time                           `json:"createdAt"`
 	UpdatedAt                  time.Time                           `json:"updatedAt"`
 	ArchivedAt                 *time.Time                          `json:"archivedAt,omitempty"`
@@ -95,11 +98,70 @@ const (
 )
 
 type IssueTracker struct {
-	Kind     IssueTrackerKind `json:"kind"`
-	Scope    string           `json:"scope"`
-	Site     string           `json:"site,omitempty"`
-	Email    string           `json:"email,omitempty"`
-	TokenRef SecretRef        `json:"tokenRef,omitempty"`
+	Kind             IssueTrackerKind `json:"kind"`
+	Scope            string           `json:"scope"`
+	AdditionalScopes []string         `json:"additionalScopes,omitempty"`
+	Site             string           `json:"site,omitempty"`
+	Email            string           `json:"email,omitempty"`
+	TokenRef         SecretRef        `json:"tokenRef,omitempty"`
+}
+
+func (t IssueTracker) Scopes() []string {
+	scopes := make([]string, 0, 1+len(t.AdditionalScopes))
+	add := func(raw string) {
+		key := strings.ToUpper(strings.TrimSpace(raw))
+		if key == "" || slices.Contains(scopes, key) {
+			return
+		}
+		scopes = append(scopes, key)
+	}
+	add(t.Scope)
+	for _, s := range t.AdditionalScopes {
+		add(s)
+	}
+	return scopes
+}
+
+func (t IssueTracker) MatchesScope(scope string) bool {
+	target := strings.ToUpper(strings.TrimSpace(scope))
+	if target == "" {
+		return false
+	}
+	return slices.Contains(t.Scopes(), target)
+}
+
+func (t IssueTracker) WithScope(scope string) IssueTracker {
+	out := t
+	out.Scope = strings.ToUpper(strings.TrimSpace(scope))
+	out.AdditionalScopes = nil
+	return out
+}
+
+func (p *Project) UnmarshalJSON(raw []byte) error {
+	type projectAlias Project
+	var decoded projectAlias
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*p = Project(decoded)
+	if len(p.IssueTrackers) == 0 && p.IssueTracker != nil {
+		p.IssueTrackers = []IssueTracker{*p.IssueTracker}
+	}
+	return nil
+}
+
+func (p Project) EffectiveIssueTrackers() []IssueTracker {
+	if len(p.IssueTrackers) > 0 {
+		return slices.Clone(p.IssueTrackers)
+	}
+	if p.IssueTracker != nil {
+		return []IssueTracker{*p.IssueTracker}
+	}
+	return nil
+}
+
+func (p Project) HasIssueTrackers() bool {
+	return len(p.EffectiveIssueTrackers()) > 0
 }
 
 type ThreadRelationship string

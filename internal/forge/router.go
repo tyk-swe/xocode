@@ -501,6 +501,14 @@ func (r *Router) CreateIssue(ctx context.Context, cwd, title, body string, label
 	return c.CreateIssue(ctx, cwd, title, body, labels, assignees)
 }
 
+func (r *Router) UpdateIssue(ctx context.Context, cwd, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
+	c, err := r.forIssue(ctx, cwd, keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	return c.UpdateIssue(ctx, cwd, keyOrURL, in)
+}
+
 func (r *Router) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
 	c, err := r.forIssue(ctx, cwd, keyOrURL)
 	if err != nil {

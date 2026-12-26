@@ -788,6 +788,42 @@ func (g *gitLabClient) CreateIssue(ctx context.Context, _ string, title, body st
 	return g.issueItem(issue), nil
 }
 
+func (g *gitLabClient) UpdateIssue(ctx context.Context, _ string, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
+	if in.Empty() {
+		return IssueItem{}, fmt.Errorf("specify an issue change")
+	}
+	path, err := g.issuePath(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	payload := map[string]any{}
+	if in.Title != nil {
+		payload["title"] = *in.Title
+	}
+	if in.Body != nil {
+		payload["description"] = *in.Body
+	}
+	if in.Labels != nil {
+		payload["labels"] = strings.Join(*in.Labels, ",")
+	}
+	if in.Assignees != nil {
+		if len(*in.Assignees) == 0 {
+			payload["assignee_ids"] = []int{}
+		} else {
+			ids, err := g.userIDs(ctx, *in.Assignees)
+			if err != nil {
+				return IssueItem{}, err
+			}
+			payload["assignee_ids"] = ids
+		}
+	}
+	var issue gitLabIssue
+	if _, err := g.api.do(ctx, http.MethodPut, path, payload, &issue); err != nil {
+		return IssueItem{}, err
+	}
+	return g.issueItem(issue), nil
+}
+
 func (g *gitLabClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
 	path, err := g.issuePath(keyOrURL)
 	if err != nil {

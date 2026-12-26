@@ -861,6 +861,54 @@ func (f *forgejoClient) CreateIssue(ctx context.Context, cwd string, title, body
 	return f.ReadIssue(ctx, cwd, strconv.Itoa(issue.Number))
 }
 
+func (f *forgejoClient) replaceLabels(ctx context.Context, number int, names []string) error {
+	if names == nil {
+		names = []string{}
+	}
+	var applied []forgejoLabel
+	if _, err := f.api.do(ctx, http.MethodPut, f.issuePath(number)+"/labels", map[string][]string{"labels": names}, &applied); err != nil {
+		return err
+	}
+	missing := slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+		return slices.ContainsFunc(applied, func(l forgejoLabel) bool { return l.Name == name })
+	})
+	if len(missing) > 0 {
+		return fmt.Errorf("%s has no label named %s", f.repo.Repository, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func (f *forgejoClient) UpdateIssue(ctx context.Context, cwd, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
+	if in.Empty() {
+		return IssueItem{}, fmt.Errorf("specify an issue change")
+	}
+	number, err := forgejoIssueNumber(keyOrURL)
+	if err != nil {
+		return IssueItem{}, err
+	}
+	payload := map[string]any{}
+	if in.Title != nil {
+		payload["title"] = *in.Title
+	}
+	if in.Body != nil {
+		payload["body"] = *in.Body
+	}
+	if in.Assignees != nil {
+		payload["assignees"] = forgejoUsernames(*in.Assignees)
+	}
+	if len(payload) > 0 {
+		if _, err := f.api.do(ctx, http.MethodPatch, f.issuePath(number), payload, nil); err != nil {
+			return IssueItem{}, err
+		}
+	}
+	if in.Labels != nil {
+		if err := f.replaceLabels(ctx, number, *in.Labels); err != nil {
+			return IssueItem{}, err
+		}
+	}
+	return f.ReadIssue(ctx, cwd, strconv.Itoa(number))
+}
+
 func (f *forgejoClient) CommentIssue(ctx context.Context, cwd, keyOrURL, body string, internal bool) (IssueItem, error) {
 	if internal {
 		return IssueItem{}, unsupported(KindForgejo, "internal issue comments, every comment is visible to anyone who can read the issue")

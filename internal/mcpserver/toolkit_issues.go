@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -19,6 +20,8 @@ func (b *toolkitBuilder) registerIssueTools() {
 		"Read an issue: body, state, labels, assignees, and linked pull requests. Pass its url or key.")
 	addHostTool(b, "create_issue", b.handleCreateIssue, hasIssues, openWorldAnnotations(false, false),
 		"File an issue in a project's tracker.")
+	addHostTool(b, "update_issue", b.handleUpdateIssue, hasIssues, openWorldAnnotations(false, false),
+		"Update an issue's title, body, labels, or assignees.")
 	addHostTool(b, "comment_on_issue", b.handleCommentOnIssue, hasIssues, openWorldAnnotations(false, false),
 		"Post a comment on an issue.")
 	addHostTool(b, "set_issue_state", b.handleSetIssueState, hasIssues, openWorldAnnotations(false, false),
@@ -34,6 +37,8 @@ func (b *toolkitBuilder) registerIssueTools() {
 type listIssuesInput struct {
 	Cursor    int    `json:"cursor,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
+	Tracker   string `json:"tracker,omitempty"`
+	Scope     string `json:"scope,omitempty"`
 	State     string `json:"state,omitempty"`
 	Query     string `json:"query,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
@@ -64,31 +69,35 @@ func (b *toolkitBuilder) issueProject(ctx context.Context, tid domain.ThreadID, 
 	return proj, cmp.Or(view.Thread.WorktreePath, proj.WorkspaceRoot), nil
 }
 
-func (b *toolkitBuilder) issues(ctx context.Context, tid domain.ThreadID, projectID string) (forge.IssueTracker, string, error) {
+func mapIssueResolverError(err error) error {
+	if errors.Is(err, forge.ErrNoIssueTracker) {
+		return fail(ErrCodeCapabilityDenied, err.Error())
+	}
+	return forgeFailure(err)
+}
+
+func (b *toolkitBuilder) issuesResolver(ctx context.Context, tid domain.ThreadID, projectID string) (*forge.ProjectIssueResolver, string, error) {
 	proj, cwd, err := b.issueProject(ctx, tid, projectID)
 	if err != nil {
 		return nil, "", err
 	}
-	if proj.IssueTracker == nil && b.backend.Forge == nil {
-		return nil, "", fail(ErrCodeCapabilityDenied, "this project has no issue tracker and no Git host xocode can reach")
+	if !proj.HasIssueTrackers() && b.backend.Forge == nil {
+		return nil, "", fail(ErrCodeCapabilityDenied, forge.ErrNoIssueTracker.Error())
 	}
-	if proj.IssueTracker == nil {
-		return b.backend.Forge, cwd, nil
+	var gitHost forge.IssueTracker
+	if b.backend.Forge != nil {
+		gitHost = b.backend.Forge
 	}
-	tracker, err := b.backend.Trackers(ctx, *proj.IssueTracker)
-	if err != nil {
-		return nil, "", forgeFailure(err)
-	}
-	return tracker, cwd, nil
+	return forge.NewProjectIssueResolver(proj, gitHost, b.backend.Trackers), cwd, nil
 }
 
 func (b *toolkitBuilder) handleListIssues(ctx context.Context, input listIssuesInput) (any, error) {
-	issues, cwd, err := b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+	resolver, cwd, err := b.issuesResolver(ctx, b.scope.ThreadID, input.ProjectID)
 	if err != nil {
 		return nil, err
 	}
 	items, next, more, err := hostPage(input.Cursor, input.Limit, func(n int) ([]forge.IssueItem, error) {
-		return issues.ListIssues(ctx, cwd, input.State, input.Query, n)
+		return resolver.ListIssues(ctx, cwd, input.State, input.Query, n, input.Tracker, input.Scope)
 	})
 	if err != nil {
 		return nil, err
@@ -101,17 +110,31 @@ type issueTargetInput struct {
 	Key       string `json:"key,omitempty"`
 	ProjectID string `json:"projectId,omitempty"`
 	ThreadID  string `json:"threadId,omitempty"`
+	Tracker   string `json:"tracker,omitempty"`
+	Scope     string `json:"scope,omitempty"`
 }
 
-func (b *toolkitBuilder) targetIssues(ctx context.Context, input issueTargetInput) (forge.IssueTracker, string, error) {
+func (b *toolkitBuilder) targetIssueResolver(ctx context.Context, input issueTargetInput) (*forge.ProjectIssueResolver, string, error) {
 	if strings.TrimSpace(input.ProjectID) != "" || input.ThreadID == "" {
-		return b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+		return b.issuesResolver(ctx, b.scope.ThreadID, input.ProjectID)
 	}
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
 		return nil, "", err
 	}
-	return b.issues(ctx, tid, "")
+	return b.issuesResolver(ctx, tid, "")
+}
+
+func (b *toolkitBuilder) targetIssues(ctx context.Context, input issueTargetInput, ref string) (forge.IssueTracker, string, error) {
+	resolver, cwd, err := b.targetIssueResolver(ctx, input)
+	if err != nil {
+		return nil, "", err
+	}
+	tracker, err := resolver.ResolveForIssue(ctx, ref, input.Tracker, input.Scope)
+	if err != nil {
+		return nil, "", mapIssueResolverError(err)
+	}
+	return tracker, cwd, nil
 }
 
 func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetInput) (forge.IssueItem, error) {
@@ -119,7 +142,7 @@ func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetI
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	issues, cwd, err := b.targetIssues(ctx, input)
+	issues, cwd, err := b.targetIssues(ctx, input, ref)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -128,6 +151,8 @@ func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetI
 
 type createIssueInput struct {
 	ProjectID string   `json:"projectId,omitempty"`
+	Tracker   string   `json:"tracker,omitempty"`
+	Scope     string   `json:"scope,omitempty"`
 	Title     string   `json:"title"`
 	Body      string   `json:"body,omitempty"`
 	Labels    []string `json:"labels,omitempty"`
@@ -135,11 +160,44 @@ type createIssueInput struct {
 }
 
 func (b *toolkitBuilder) handleCreateIssue(ctx context.Context, input createIssueInput) (forge.IssueItem, error) {
-	issues, cwd, err := b.issues(ctx, b.scope.ThreadID, input.ProjectID)
+	resolver, cwd, err := b.issuesResolver(ctx, b.scope.ThreadID, input.ProjectID)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
+	issues, err := resolver.ResolveForCreate(ctx, input.Tracker, input.Scope)
+	if err != nil {
+		return forge.IssueItem{}, mapIssueResolverError(err)
+	}
 	return forgeResult(issues.CreateIssue(ctx, cwd, input.Title, input.Body, input.Labels, input.Assignees))
+}
+
+type updateIssueInput struct {
+	issueTargetInput
+	Title     *string   `json:"title,omitempty"`
+	Body      *string   `json:"body,omitempty"`
+	Labels    *[]string `json:"labels,omitempty"`
+	Assignees *[]string `json:"assignees,omitempty"`
+}
+
+func (b *toolkitBuilder) handleUpdateIssue(ctx context.Context, input updateIssueInput) (forge.IssueItem, error) {
+	ref := cmp.Or(input.URL, input.Key)
+	if ref == "" {
+		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
+	}
+	update := forge.UpdateIssueInput{
+		Title:     input.Title,
+		Body:      input.Body,
+		Labels:    input.Labels,
+		Assignees: input.Assignees,
+	}
+	if update.Empty() {
+		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "specify at least one field to update: title, body, labels, or assignees")
+	}
+	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput, ref)
+	if err != nil {
+		return forge.IssueItem{}, err
+	}
+	return forgeResult(issues.UpdateIssue(ctx, cwd, ref, update))
 }
 
 type commentIssueInput struct {
@@ -154,7 +212,7 @@ func (b *toolkitBuilder) handleCommentOnIssue(ctx context.Context, input comment
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
 	internal := strings.EqualFold(strings.TrimSpace(input.Audience), string(domain.IssueAudienceInternal))
-	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput)
+	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput, ref)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -171,7 +229,7 @@ func (b *toolkitBuilder) handleSetIssueState(ctx context.Context, input setIssue
 	if ref == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
-	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput)
+	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput, ref)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -190,9 +248,13 @@ func (b *toolkitBuilder) linkedIssue(ctx context.Context, tid domain.ThreadID, i
 	if issue.Host != "" {
 		return issue, nil
 	}
-	issues, cwd, err := b.issues(ctx, tid, input.ProjectID)
+	resolver, cwd, err := b.issuesResolver(ctx, tid, input.ProjectID)
 	if err != nil {
 		return domain.ThreadLinkedIssue{}, err
+	}
+	issues, err := resolver.ResolveForIssue(ctx, issue.Key, input.Tracker, input.Scope)
+	if err != nil {
+		return domain.ThreadLinkedIssue{}, mapIssueResolverError(err)
 	}
 	item, err := issues.ReadIssue(ctx, cwd, issue.Key)
 	if err != nil {

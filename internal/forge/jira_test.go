@@ -396,3 +396,85 @@ func TestJiraListIssuesMatchesExactKeyAndFallsBackWhenKeyRejected(t *testing.T) 
 		t.Fatalf("HTTP 429 must not trigger a fallback retry, got %d requests (%v)", len(jqls), jqls)
 	}
 }
+
+func TestJiraMultiScopeAndUpdateIssue(t *testing.T) {
+	t.Parallel()
+	var verifiedProjects []string
+	var lastJQL string
+	var putBody map[string]any
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/myself":
+			_ = json.NewEncoder(w).Encode(map[string]any{"accountId": "me-1"})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/rest/api/3/project/"):
+			key := strings.TrimPrefix(r.URL.Path, "/rest/api/3/project/")
+			verifiedProjects = append(verifiedProjects, key)
+			_ = json.NewEncoder(w).Encode(map[string]any{"key": key})
+		case r.Method == http.MethodPost && r.URL.Path == "/rest/api/3/search/jql":
+			var req struct {
+				JQL string `json:"jql"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			lastJQL = req.JQL
+			_ = json.NewEncoder(w).Encode(map[string]any{"issues": []any{}})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/issue/OPS-4":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"key": "OPS-4",
+				"fields": map[string]any{
+					"summary": "Updated Jira",
+					"status":  map[string]any{"name": "To Do", "statusCategory": map[string]any{"key": "new"}},
+					"labels":  []string{"ops"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/rest/api/3/user/assignable/search":
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"accountId": "acc-42", "displayName": "Ana", "emailAddress": "ana@example.com"},
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/rest/api/3/issue/OPS-4":
+			_ = json.NewDecoder(r.Body).Decode(&putBody)
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	site, _ := jiraSite("team")
+	siteClient := newJiraClient(srv.Client(), site, []string{"WEB", "OPS"}, "me@example.com", "tok")
+	siteClient.api.base = srv.URL
+
+	if err := siteClient.Verify(context.Background()); err != nil {
+		t.Fatalf("Verify multi-scope Jira: %v", err)
+	}
+	if !slices.Equal(verifiedProjects, []string{"WEB", "OPS"}) {
+		t.Fatalf("Verify checked projects %v, want [WEB OPS]", verifiedProjects)
+	}
+	if _, err := siteClient.ListIssues(context.Background(), "", "open", "", 10); err != nil {
+		t.Fatalf("ListIssues multi-scope Jira: %v", err)
+	}
+	if !strings.Contains(lastJQL, `project IN ("WEB", "OPS")`) {
+		t.Fatalf("multi-scope Jira JQL = %q", lastJQL)
+	}
+
+	title := "Updated Jira"
+	body := "Details here"
+	labels := []string{"ops"}
+	assignees := []string{"ana@example.com"}
+	updated, err := siteClient.UpdateIssue(context.Background(), "", "OPS-4", UpdateIssueInput{
+		Title: &title, Body: &body, Labels: &labels, Assignees: &assignees,
+	})
+	if err != nil || updated.Key != "OPS-4" || updated.Title != "Updated Jira" {
+		t.Fatalf("Jira UpdateIssue = %+v, %v", updated, err)
+	}
+	rawPut, _ := json.Marshal(putBody)
+	for _, want := range []string{`"summary":"Updated Jira"`, `"labels":["ops"]`, `"assignee":{"accountId":"acc-42"}`, `"Details here"`} {
+		if !strings.Contains(string(rawPut), want) {
+			t.Fatalf("Jira PUT body = %s, missing %s", rawPut, want)
+		}
+	}
+
+	two := []string{"ana", "bo"}
+	if _, err := siteClient.UpdateIssue(context.Background(), "", "OPS-4", UpdateIssueInput{Assignees: &two}); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("Jira UpdateIssue with 2 assignees = %v, want ErrUnsupported", err)
+	}
+}
