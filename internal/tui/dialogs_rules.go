@@ -99,7 +99,7 @@ func (m Model) openRules() (Model, tea.Cmd) {
 		Driver:             driver,
 	})
 
-	return m.openTextWithDomains("Rules", dialog.Large, domainProviders|domainThreadProj|domainTheme, func(m Model, width int) []string {
+	return m.openTextWithDomains("Instructions", dialog.Large, domainProviders|domainThreadProj|domainTheme, func(m Model, width int) []string {
 		return renderRulesBody(m, width, resolved, err)
 	}), nil
 }
@@ -132,7 +132,7 @@ func renderRulesBody(m Model, width int, resolved config.ResolvedInstructions, r
 		summaryRows = append(summaryRows, statusRow{"Error", formatError(resolveErr)})
 	}
 
-	lines := renderStatusSections(m, width, []statusSection{{title: "Active Rules", rows: summaryRows}})
+	lines := renderStatusSections(m, width, []statusSection{{title: "Active Instructions", rows: summaryRows}})
 	heading := ui.Fg(m.palette.Muted).Bold(true)
 	muted := ui.Fg(m.palette.Muted)
 	text := ui.Fg(m.palette.Text)

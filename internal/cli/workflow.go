@@ -700,9 +700,14 @@ func newWorkflowStoreCmd(st *rootState) *cobra.Command {
 func newHooksCmd(st *rootState) *cobra.Command {
 	var project string
 	var reveal bool
-	group := &cobra.Command{Use: "hooks", Short: "List workflow hooks, revealing private URLs only on request", Args: cobra.NoArgs}
+	group := &cobra.Command{
+		Use:     "webhooks",
+		Aliases: []string{"hooks"},
+		Short:   "List workflow webhooks, revealing private URLs only on request",
+		Args:    cobra.NoArgs,
+	}
 	group.PersistentFlags().StringVar(&project, "project", "", "Project ID, path or title")
-	group.PersistentFlags().BoolVar(&reveal, "reveal", false, "Include private hook URLs")
+	group.PersistentFlags().BoolVar(&reveal, "reveal", false, "Include private webhook URLs")
 	run := func(cmd *cobra.Command, args []string) error {
 		return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 			p, err := resolveProjectForFlag(ctx, a, project, false)
@@ -717,10 +722,13 @@ func newHooksCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return writeList(st, cmd, hooks, "No hooks", "WORKFLOW\tHOOK\tURL", func(w io.Writer, h workflow.Hook) { fmt.Fprintf(w, "%s\t%s\t%s\n", h.Workflow, h.Name, h.URL) })
+			return writeList(st, cmd, hooks, "No webhooks", "WORKFLOW\tWEBHOOK\tURL", func(w io.Writer, h workflow.Hook) { fmt.Fprintf(w, "%s\t%s\t%s\n", h.Workflow, h.Name, h.URL) })
 		})
 	}
 	group.RunE = run
-	group.AddCommand(&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: run, Short: "List project hooks"}, &cobra.Command{Use: "reveal <workflow> <hook>", Args: cobra.ExactArgs(2), RunE: run, Short: "Reveal one private URL"})
+	group.AddCommand(
+		&cobra.Command{Use: "list", Args: cobra.NoArgs, RunE: run, Short: "List project workflow webhooks"},
+		&cobra.Command{Use: "reveal <workflow> <webhook>", Args: cobra.ExactArgs(2), RunE: run, Short: "Reveal one private webhook URL"},
+	)
 	return group
 }

@@ -208,6 +208,99 @@ func TestProjectInitAndConfigCustomInstructionsCLI(t *testing.T) {
 	}
 }
 
+func TestConfigAndProjectShowTrustLifecycleHooksCLI(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "hooks-only")
+
+	globalTOML := `[[hooks]]
+name = "global-audit"
+event = "PreToolUse"
+matcher = "Bash*"
+timeout_seconds = 15
+blocking = true
+command = "echo global"
+`
+	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repoTOML := `[[hooks]]
+name = "repo-stop-check"
+event = "Stop"
+command = "echo stop"
+`
+	if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgText := mustRunCLI(t, homeDir, nil, "config", "show")
+	for _, want := range []string{"Lifecycle Hooks (1):", "global-audit", "PreToolUse", "Bash*", "15s", "echo global"} {
+		if !strings.Contains(cfgText, want) {
+			t.Fatalf("config show missing %q:\n%s", want, cfgText)
+		}
+	}
+
+	cfgJSON := mustRunCLI(t, homeDir, nil, "config", "show", "--json")
+	var cfgPayload struct {
+		Hooks []config.HookConfig `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(cfgJSON), &cfgPayload); err != nil {
+		t.Fatalf("unmarshal config show --json: %v\n%s", err, cfgJSON)
+	}
+	if len(cfgPayload.Hooks) != 1 || cfgPayload.Hooks[0].Name != "global-audit" {
+		t.Fatalf("expected global-audit hook in config show JSON, got %+v", cfgPayload.Hooks)
+	}
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+	mustRunCLI(t, homeDir, adapters, "project", "add", repoDir)
+
+	untrustedText := mustRunCLI(t, homeDir, adapters, "project", "show", repoDir)
+	for _, want := range []string{
+		"Repo Trust:",
+		"untrusted",
+		"Scripts (0):",
+		"Lifecycle Hooks (2):",
+		"global-audit",
+		"repo-stop-check",
+		"Stop",
+		"30s",
+	} {
+		if !strings.Contains(untrustedText, want) {
+			t.Fatalf("project show (untrusted) missing %q:\n%s", want, untrustedText)
+		}
+	}
+
+	trustText := mustRunCLI(t, homeDir, adapters, "project", "trust", repoDir)
+	if !strings.Contains(trustText, "Trusted 0 repo script(s) and 1 lifecycle hook(s)") {
+		t.Fatalf("expected hook count in project trust output, got:\n%s", trustText)
+	}
+
+	trustJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "trust", repoDir)
+	var trustRes app.ProjectTrustResult
+	if err := json.Unmarshal([]byte(trustJSON), &trustRes); err != nil {
+		t.Fatalf("unmarshal project trust --json: %v\n%s", err, trustJSON)
+	}
+	if !trustRes.Trusted || trustRes.ScriptCount != 0 || trustRes.HookCount != 1 {
+		t.Fatalf("unexpected trust result for hooks-only repo: %+v", trustRes)
+	}
+
+	trustedText := mustRunCLI(t, homeDir, adapters, "project", "show", repoDir)
+	if !strings.Contains(trustedText, "Repo Trust:        trusted") {
+		t.Fatalf("expected trusted status in project show:\n%s", trustedText)
+	}
+	if strings.Contains(trustedText, "untrusted") {
+		t.Fatalf("expected no untrusted hooks after trust:\n%s", trustedText)
+	}
+
+	revokeText := mustRunCLI(t, homeDir, adapters, "project", "trust", "--revoke", repoDir)
+	if !strings.Contains(revokeText, "scripts and lifecycle hooks") {
+		t.Fatalf("expected revoke output to mention scripts and lifecycle hooks, got:\n%s", revokeText)
+	}
+}
+
 func TestProjectSetConsolidationDeprecatedAliasHelpAndShow(t *testing.T) {
 	t.Parallel()
 

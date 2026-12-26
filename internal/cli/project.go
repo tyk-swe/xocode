@@ -70,7 +70,7 @@ func bindProjectConfigFlags(cmd *cobra.Command, includeRemoval bool) *projectCon
 	cmd.Flags().StringVar(&f.branchTemplate, "worktree-branch-template", "", "Template for semantic worktree branch names (supports {title}, {thread}, {repo}, {short})")
 	cmd.Flags().StringVar(&f.worktreeSubmodules, "worktree-submodules", "", "Submodule policy for new worktrees: none, init, or recursive")
 	cmd.Flags().StringVar(&f.sparsePatternsPath, "worktree-sparse-patterns", "", "Path to a sparse-checkout patterns file for new worktrees")
-	cmd.Flags().StringVar(&f.worktreeLayoutHook, "worktree-layout-hook", "", "Shell command to run after creating a worktree")
+	cmd.Flags().StringVar(&f.worktreeLayoutHook, "worktree-layout-hook", "", "Shell command to run once after creating a worktree (not an agent lifecycle hook)")
 	cmd.Flags().BoolVar(&f.cleanupEnabled, "worktree-cleanup-enabled", false, "Enable or disable automatic worktree cleanup for this project")
 	cmd.Flags().Float64Var(&f.cleanupInactiveDays, "worktree-cleanup-inactive-days", 0, "Days of thread inactivity before automatic worktree cleanup")
 	cmd.Flags().BoolVar(&f.cleanupSettled, "worktree-cleanup-settled", true, "Clean worktrees when a thread settles")
@@ -436,7 +436,7 @@ func workflowTriggerStatus(proj domain.Project) string {
 func newProjectShowCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "show [id-or-path]",
-		Short: "Show effective project settings with source tiers and merged lifecycle scripts",
+		Short: "Show effective project settings with source tiers and merged lifecycle scripts and hooks",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
@@ -455,7 +455,7 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Project:           %s (%s)\n", res.Project.Title, res.Project.ID)
 				fmt.Fprintf(out, "Workspace:         %s\n", res.Project.WorkspaceRoot)
 				fmt.Fprintf(out, "Repo Config:       %s\n", valueOrDash(res.Settings.RepoConfigPath))
-				fmt.Fprintf(out, "Repo Scripts:      %s\n", repoTrustStatus(res.Settings))
+				fmt.Fprintf(out, "Repo Trust:        %s\n", repoTrustStatus(res.Settings))
 				fmt.Fprintf(out, "Workflow Triggers: %s\n", workflowTriggerStatus(res.Project))
 				fmt.Fprintln(out)
 				fmt.Fprintln(out, "Settings:")
@@ -507,15 +507,34 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "\nScripts (%d):\n", len(res.Settings.Scripts))
 				if len(res.Settings.Scripts) == 0 {
 					fmt.Fprintln(out, "  None configured.")
+				} else {
+					stw := newTabWriter(out)
+					fmt.Fprintln(stw, "NAME\tSOURCE\tSETUP\tSETTLE\tASYNC\tSTOP-ON-SETTLE\tCOMMAND")
+					for _, s := range res.Settings.Scripts {
+						fmt.Fprintf(stw, "%s\t%s\t%t\t%t\t%t\t%t\t%s\n",
+							s.Name, s.Source, s.Setup, s.Settle, s.Async, s.StopOnSettle, s.Command)
+					}
+					if err := stw.Flush(); err != nil {
+						return err
+					}
+				}
+
+				fmt.Fprintf(out, "\nLifecycle Hooks (%d):\n", len(res.Settings.Hooks))
+				if len(res.Settings.Hooks) == 0 {
+					fmt.Fprintln(out, "  None configured.")
 					return nil
 				}
-				stw := newTabWriter(out)
-				fmt.Fprintln(stw, "NAME\tSOURCE\tSETUP\tSETTLE\tASYNC\tSTOP-ON-SETTLE\tCOMMAND")
-				for _, s := range res.Settings.Scripts {
-					fmt.Fprintf(stw, "%s\t%s\t%t\t%t\t%t\t%t\t%s\n",
-						s.Name, s.Source, s.Setup, s.Settle, s.Async, s.StopOnSettle, s.Command)
+				htw := newTabWriter(out)
+				fmt.Fprintln(htw, "NAME\tSOURCE\tSTATUS\tEVENT\tMATCHER\tTIMEOUT\tBLOCKING\tCOMMAND")
+				for _, h := range res.Settings.Hooks {
+					status := "active"
+					if h.Source == config.TierRepo && !res.Settings.RepoScriptsTrusted {
+						status = "untrusted"
+					}
+					fmt.Fprintf(htw, "%s\t%s\t%s\t%s\t%s\t%s\t%t\t%s\n",
+						h.Name, h.Source, status, h.Event, valueOrDash(h.Matcher), h.EffectiveTimeout(), h.Blocking, h.Command)
 				}
-				return stw.Flush()
+				return htw.Flush()
 			})
 		},
 	}
@@ -631,7 +650,7 @@ func newProjectTrustCmd(st *rootState) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "trust [id-or-path]",
-		Short: "Approve or revoke execution of checked-in xocode.toml lifecycle scripts",
+		Short: "Approve or revoke execution of checked-in xocode.toml lifecycle scripts and hooks",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
@@ -644,14 +663,14 @@ func newProjectTrustCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				if revoke {
-					return st.writeResult(cmd, res, "Revoked script trust for project %s (%s)\n", res.Project.Title, res.Project.ID)
+					return st.writeResult(cmd, res, "Revoked trust for repo scripts and lifecycle hooks for project %s (%s)\n", res.Project.Title, res.Project.ID)
 				}
-				return st.writeResult(cmd, res, "Trusted %d repo script(s) for project %s (%s)\n", res.ScriptCount, res.Project.Title, res.Project.ID)
+				return st.writeResult(cmd, res, "Trusted %d repo script(s) and %d lifecycle hook(s) for project %s (%s)\n", res.ScriptCount, res.HookCount, res.Project.Title, res.Project.ID)
 			})
 		},
 	}
 
-	cmd.Flags().BoolVar(&revoke, "revoke", false, "Revoke trust for checked-in xocode.toml scripts")
+	cmd.Flags().BoolVar(&revoke, "revoke", false, "Revoke trust for checked-in xocode.toml scripts and lifecycle hooks")
 	return cmd
 }
 

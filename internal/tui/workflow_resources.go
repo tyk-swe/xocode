@@ -15,7 +15,7 @@ import (
 func (m Model) workflowTools() (Model, tea.Cmd) {
 	return m.menu("Workflow tools", "", []dialog.Item[intent]{
 		option("Shared workflow store", func(m Model) (Model, tea.Cmd) { return m.storeEntries("") }),
-		option("Project hooks", func(m Model) (Model, tea.Cmd) { return m.hooks(workflow.HookRequest{ProjectID: m.activeProjectID()}) }),
+		option("Workflow webhooks", func(m Model) (Model, tea.Cmd) { return m.hooks(workflow.HookRequest{ProjectID: m.activeProjectID()}) }),
 		option("Filter runs and questions", Model.workflowFilters),
 		option("Signal a wait or withdraw a question", Model.workflowWaits),
 	})
@@ -107,7 +107,7 @@ func (m Model) resumeWait(addr workflow.SignalAddress, value string, withdraw bo
 }
 
 func (m Model) hooks(req workflow.HookRequest) (Model, tea.Cmd) {
-	return operation(m, "Workflow hooks", func(ctx context.Context, b Backend) ([]workflow.Hook, error) { return b.WorkflowHooks(ctx, req) }, func(m Model, hooks []workflow.Hook) (Model, tea.Cmd) {
+	return operation(m, "Workflow webhooks", func(ctx context.Context, b Backend) ([]workflow.Hook, error) { return b.WorkflowHooks(ctx, req) }, func(m Model, hooks []workflow.Hook) (Model, tea.Cmd) {
 		var items []dialog.Item[intent]
 		for _, hook := range hooks {
 			if req.Reveal {
@@ -119,7 +119,7 @@ func (m Model) hooks(req workflow.HookRequest) (Model, tea.Cmd) {
 				})
 			}))
 		}
-		return m.menuWithEmpty("Project hooks", "Select a hook to reveal its URL", "No project hooks configured", items)
+		return m.menuWithEmpty("Workflow webhooks", "Select a webhook to reveal its URL", "No workflow webhooks configured", items)
 	}, nil)
 }
 

@@ -4491,6 +4491,27 @@ func TestModeAliasesAndValidationAcrossCLI(t *testing.T) {
 		t.Fatalf("thread mode aliases did not normalize: runtime=%q interaction=%q", updated.RuntimeMode, updated.InteractionMode)
 	}
 
+	permStartJSON := mustRunCLI(t, home, adapters, "thread", "start", "--project", repo, "--provider", "mock", "--permissions", "full-access", "--interaction", "plan", "--wait=false", "--json")
+	var permStarted struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(permStartJSON), &permStarted), "decode permissions started thread")
+	if permStarted.Thread.RuntimeMode != domain.RuntimeModeFullAccess || permStarted.Thread.InteractionMode != domain.InteractionModePlan {
+		t.Fatalf("thread start --permissions did not apply: runtime=%q interaction=%q", permStarted.Thread.RuntimeMode, permStarted.Thread.InteractionMode)
+	}
+
+	permModeJSON := mustRunCLI(t, home, adapters, "thread", "mode", string(permStarted.Thread.ID), "--permissions", "auto-edits", "--json")
+	var permUpdated struct {
+		RuntimeMode domain.RuntimeMode `json:"runtimeMode"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(permModeJSON), &permUpdated), "decode permissions mode update")
+	if permUpdated.RuntimeMode != domain.RuntimeModeAutoAcceptEdits {
+		t.Fatalf("thread mode --permissions did not apply: runtime=%q", permUpdated.RuntimeMode)
+	}
+
+	if _, _, err := runCLI(t, home, adapters, "thread", "start", "--project", repo, "--permissions", "full-access", "--mode", "supervised", "--wait=false"); err == nil {
+		t.Fatal("expected thread start to reject both --permissions and --mode together")
+	}
 	if _, _, err := runCLI(t, home, adapters, "thread", "mode", string(started.Thread.ID), "--mode", "nope"); err == nil || !strings.Contains(err.Error(), "supervised") {
 		t.Fatalf("thread mode error missing valid choices: %v", err)
 	}
@@ -4695,11 +4716,13 @@ steps:
 
 	serveTest(t, home)
 	mustRunCLI(t, home, nil, "project", "add", repo)
-	hooksOut := mustRunCLI(t, home, nil, "workflow", "hooks", "--project", repo)
-	firstLine, _, _ := strings.Cut(hooksOut, "\n")
-	for _, col := range []string{"WORKFLOW", "HOOK", "URL"} {
-		if !strings.Contains(firstLine, col) {
-			t.Fatalf("workflow hooks header missing %q: %q", col, firstLine)
+	for _, sub := range []string{"webhooks", "hooks"} {
+		hooksOut := mustRunCLI(t, home, nil, "workflow", sub, "--project", repo)
+		firstLine, _, _ := strings.Cut(hooksOut, "\n")
+		for _, col := range []string{"WORKFLOW", "WEBHOOK", "URL"} {
+			if !strings.Contains(firstLine, col) {
+				t.Fatalf("workflow %s header missing %q: %q", sub, col, firstLine)
+			}
 		}
 	}
 

@@ -108,5 +108,35 @@ xocode layers global and repository instructions automatically across Claude Cod
 
 Before injecting instructions into a provider session, xocode skips files that the provider already loads natively (`CLAUDE.md` for Claude Code, and `AGENTS.md` / `AGENTS.override.md` for Codex), while ACP sessions receive the complete bundle. Combined injected instructions are capped at 32 KiB with an explicit truncation notice when exceeded.
 
-Scaffold a starter `AGENTS.md` in a repository without overwriting an existing file using `/init` in the TUI or `xocode project init [--force]` in the CLI. Inspect every active instruction source, its tier, byte size, and truncation status with `/rules` in the TUI or `xocode config show` in the CLI.
+Scaffold a starter `AGENTS.md` in a repository without overwriting an existing file using `/init` in the TUI or `xocode project init [--force]` in the CLI. Inspect every active instruction source, its tier, byte size, and truncation status with `/instructions` (aliases `/rules`, `/memory`) in the TUI or `xocode config show` in the CLI.
+
+## Lifecycle hooks
+
+Declarative `[[hooks]]` entries run shell commands on agent lifecycle events (`PreToolUse`, `PostToolUse`, `PermissionRequest`, and `Stop`). You can configure global hooks in `~/.xocode/config.toml` and repository hooks in `xocode.toml` at the repository root.
+
+```toml
+[[hooks]]
+name = "audit-tools"
+event = "PreToolUse"
+matcher = "Bash*"
+timeout_seconds = 30
+blocking = true
+command = "./scripts/audit-tool.sh"
+```
+
+Each hook defines `name`, `event`, and `command`, with optional `matcher` (glob pattern matched against the tool name), `timeout_seconds` (defaults to `30`, maximum `300`), and `blocking` (whether a non-zero exit or deny decision blocks the event).
+
+Global hooks in `~/.xocode/config.toml` are always active and appear in `xocode config show` (both text and `--json` output). Repository hooks and `[[scripts]]` in `xocode.toml` are security-gated together by repository trust. Untrusted repository hooks are skipped until you inspect them with `xocode project show` and approve them with `xocode project trust <project>` (or revoke approval with `xocode project trust --revoke <project>`). Changing scripts or hooks in `xocode.toml` invalidates prior trust until you approve the updated file again.
+
+## Canonical terms and aliases
+
+To keep CLI flags, TUI commands, and configuration keys consistent while preserving backward compatibility, xocode uses the following canonical terms alongside their supported aliases:
+
+- **Lifecycle hooks**: Declarative `[[hooks]]` in `config.toml` and `xocode.toml` that run on agent events (`PreToolUse`, `PostToolUse`, `PermissionRequest`, `Stop`). Inspect them with `xocode config show` and `xocode project show`.
+- **Workflow webhooks**: Incoming HTTP webhook URLs for YAML workflows. Manage them with `xocode workflow webhooks` (alias `xocode workflow hooks`) or `Workflow webhooks` in the TUI `Workflow tools` menu.
+- **Worktree layout hook**: The `--worktree-layout-hook` project flag, which runs a shell command once after creating a worktree rather than on agent lifecycle events.
+- **Instructions**: Layered global and repository guidance (`custom_instructions`, `xocode.toml` `instructions`, and `AGENTS.md` / `CLAUDE.md`). Inspect them with `/instructions` in the TUI (aliases `/rules`, `/memory`) or `xocode config show` in the CLI.
+- **Permissions (`runtime_mode`)**: Controls approval requirements for tool execution. Configure the default via `defaults.runtime_mode`, set it on CLI thread commands with `--permissions` (alias `--mode`), or change it in the TUI with `/permissions`.
+- **Interaction mode (`interaction_mode`)**: Controls build vs plan workflow behavior. Configure the default via `defaults.interaction_mode`, set it on CLI thread commands with `--interaction`, or change it in the TUI with `/mode` or `/plan`.
+
 
