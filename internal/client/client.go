@@ -26,6 +26,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/ssh"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -42,9 +43,38 @@ const (
 	relaunchCooldown        = 15 * time.Second
 )
 
+type sshTunnel interface {
+	LocalPort() int
+	Remote() ssh.RemoteEndpoint
+	Alive() bool
+	Close() error
+}
+
+var (
+	sshClientVersionMu sync.RWMutex
+	sshClientVersion   string
+	openSSHTunnel      = func(ctx context.Context, opts ssh.TunnelOptions) (sshTunnel, error) {
+		return ssh.OpenTunnel(ctx, opts)
+	}
+)
+
+func SetSSHClientVersion(v string) {
+	sshClientVersionMu.Lock()
+	sshClientVersion = strings.TrimSpace(v)
+	sshClientVersionMu.Unlock()
+}
+
+func currentSSHClientVersion() string {
+	sshClientVersionMu.RLock()
+	defer sshClientVersionMu.RUnlock()
+	return sshClientVersion
+}
+
 type Client struct {
 	home     string
 	remote   bool
+	peer     *config.PeerEnvironment
+	tunnel   sshTunnel
 	http     *http.Client
 	mu       sync.RWMutex
 	endpoint rpc.Endpoint
@@ -100,6 +130,9 @@ func Dial(ctx context.Context, home string) (*Client, error) {
 }
 
 func DialRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, error) {
+	if peer.IsSSH() {
+		return dialSSHRemote(ctx, peer)
+	}
 	parsed, err := url.Parse(strings.TrimSpace(peer.URL))
 	if err != nil {
 		return nil, fmt.Errorf("parse peer url %q: %w", peer.URL, err)
@@ -143,9 +176,94 @@ func DialRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, erro
 	return c, nil
 }
 
+func dialSSHRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, error) {
+	tun, err := openSSHTunnel(ctx, ssh.TunnelOptions{
+		Target:           strings.TrimSpace(peer.SSHTarget),
+		RemoteHome:       strings.TrimSpace(peer.RemoteHome),
+		BinaryURL:        strings.TrimSpace(peer.BinaryURL),
+		ExpectedVersion:  currentSSHClientVersion(),
+		ExpectedProtocol: rpc.Version,
+	})
+	if err != nil {
+		return nil, err
+	}
+	remote := tun.Remote()
+	peerCopy := peer
+	ep := rpc.Endpoint{
+		Host:    "127.0.0.1",
+		Scheme:  "http",
+		Port:    tun.LocalPort(),
+		Token:   remote.Token,
+		PID:     remote.PID,
+		Version: remote.Version,
+	}
+	if ep.Version == 0 {
+		ep.Version = rpc.Version
+	}
+	c := &Client{
+		remote:   true,
+		peer:     &peerCopy,
+		tunnel:   tun,
+		http:     newHTTPClient("", false),
+		endpoint: ep,
+	}
+	if err := c.connect(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return c, nil
+}
+
+func (c *Client) ensureSSHTunnel(ctx context.Context) error {
+	c.mu.RLock()
+	peer := c.peer
+	tun := c.tunnel
+	c.mu.RUnlock()
+	if peer == nil || !peer.IsSSH() {
+		return nil
+	}
+	if tun != nil && tun.Alive() {
+		return nil
+	}
+	next, err := openSSHTunnel(ctx, ssh.TunnelOptions{
+		Target:           strings.TrimSpace(peer.SSHTarget),
+		RemoteHome:       strings.TrimSpace(peer.RemoteHome),
+		BinaryURL:        strings.TrimSpace(peer.BinaryURL),
+		ExpectedVersion:  currentSSHClientVersion(),
+		ExpectedProtocol: rpc.Version,
+	})
+	if err != nil {
+		return err
+	}
+	remote := next.Remote()
+	ep := rpc.Endpoint{
+		Host:    "127.0.0.1",
+		Scheme:  "http",
+		Port:    next.LocalPort(),
+		Token:   remote.Token,
+		PID:     remote.PID,
+		Version: remote.Version,
+	}
+	if ep.Version == 0 {
+		ep.Version = rpc.Version
+	}
+	c.mu.Lock()
+	old := c.tunnel
+	c.tunnel = next
+	c.endpoint = ep
+	c.mu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+	return nil
+}
+
 func (c *Client) connect(ctx context.Context) error {
 	var e rpc.Endpoint
 	if c.remote {
+		if err := c.ensureSSHTunnel(ctx); err != nil {
+			return err
+		}
 		c.mu.RLock()
 		e = c.endpoint
 		c.mu.RUnlock()
@@ -201,11 +319,16 @@ func (c *Client) connect(ctx context.Context) error {
 }
 
 func (c *Client) Close() {
-	c.mu.RLock()
+	c.mu.Lock()
 	hc := c.http
-	c.mu.RUnlock()
+	tun := c.tunnel
+	c.tunnel = nil
+	c.mu.Unlock()
 	if hc != nil {
 		hc.CloseIdleConnections()
+	}
+	if tun != nil {
+		_ = tun.Close()
 	}
 }
 

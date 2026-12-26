@@ -135,18 +135,33 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 		scopeFlag       string
 		insecureFlag    bool
 		skipVerifyFlag  bool
+		sshFlag         string
+		remoteHomeFlag  string
+		binaryURLFlag   string
 	)
 	linkCmd := &cobra.Command{
 		Use:   "link <name>",
-		Short: "Link a remote xocode server using a pairing token",
+		Short: "Link a remote xocode server via pairing token or SSH",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := strings.TrimSpace(args[0])
 			if name == "" {
 				return fmt.Errorf("environment name is required")
 			}
-			if strings.TrimSpace(urlFlag) == "" || strings.TrimSpace(tokenFlag) == "" {
-				return fmt.Errorf("--url and --token are required")
+			sshTarget := strings.TrimSpace(sshFlag)
+			isSSH := sshTarget != ""
+			if isSSH {
+				if strings.TrimSpace(urlFlag) != "" || strings.TrimSpace(tokenFlag) != "" ||
+					strings.TrimSpace(fingerprintFlag) != "" || insecureFlag {
+					return fmt.Errorf("--ssh cannot be combined with --url, --token, --fingerprint, or --insecure")
+				}
+			} else {
+				if strings.TrimSpace(remoteHomeFlag) != "" || strings.TrimSpace(binaryURLFlag) != "" {
+					return fmt.Errorf("--remote-home and --binary-url require --ssh")
+				}
+				if strings.TrimSpace(urlFlag) == "" || strings.TrimSpace(tokenFlag) == "" {
+					return fmt.Errorf("--url and --token are required (or pass --ssh <target>)")
+				}
 			}
 			home, err := st.localHomeDir()
 			if err != nil {
@@ -159,6 +174,9 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 				Scope:              strings.TrimSpace(scopeFlag),
 				TLSFingerprint:     strings.TrimSpace(fingerprintFlag),
 				InsecureSkipVerify: insecureFlag,
+				SSHTarget:          sshTarget,
+				RemoteHome:         strings.TrimSpace(remoteHomeFlag),
+				BinaryURL:          strings.TrimSpace(binaryURLFlag),
 				LinkedAt:           time.Now().UTC(),
 			}
 			if !skipVerifyFlag {
@@ -180,7 +198,11 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 			}); err != nil {
 				return err
 			}
-			return st.writeResult(cmd, peer, "Linked environment %s (%s)\n", name, peer.URL)
+			displayTarget := peer.URL
+			if peer.IsSSH() {
+				displayTarget = "ssh://" + peer.SSHTarget
+			}
+			return st.writeResult(cmd, peer, "Linked environment %s (%s)\n", name, displayTarget)
 		},
 	}
 	linkCmd.Flags().StringVar(&urlFlag, "url", "", "Remote xocode server URL (e.g. https://host:7420)")
@@ -189,6 +211,9 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 	linkCmd.Flags().StringVar(&scopeFlag, "scope", "", "Optional recorded token scope")
 	linkCmd.Flags().BoolVar(&insecureFlag, "insecure", false, "Skip TLS certificate verification")
 	linkCmd.Flags().BoolVar(&skipVerifyFlag, "no-verify", false, "Save peer metadata without dialing the remote server")
+	linkCmd.Flags().StringVar(&sshFlag, "ssh", "", "SSH target or ~/.ssh/config host alias for zero-config tunneled connection")
+	linkCmd.Flags().StringVar(&remoteHomeFlag, "remote-home", "", "Optional remote xocode home directory (default ~/.xocode)")
+	linkCmd.Flags().StringVar(&binaryURLFlag, "binary-url", "", "Optional release base URL or archive URL override for remote bootstrap")
 
 	listCmd := &cobra.Command{
 		Use:   "list",
@@ -209,7 +234,11 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 				peers = append(peers, cfg.Peers[n])
 			}
 			return writeList(st, cmd, peers, "No linked environments.", "NAME\tURL\tSCOPE\tENV ID", func(w io.Writer, p config.PeerEnvironment) {
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, p.URL, valueOrDash(p.Scope), valueOrDash(string(p.EnvironmentID)))
+				target := p.URL
+				if p.IsSSH() {
+					target = "ssh://" + p.SSHTarget
+				}
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.Name, target, valueOrDash(p.Scope), valueOrDash(string(p.EnvironmentID)))
 			})
 		},
 	}

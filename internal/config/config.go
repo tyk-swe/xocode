@@ -115,12 +115,19 @@ func (p PairingToken) IsExpired(now time.Time) bool {
 type PeerEnvironment struct {
 	Name               string               `toml:"name" json:"name"`
 	EnvironmentID      domain.EnvironmentID `toml:"environment_id,omitempty" json:"environmentId,omitempty"`
-	URL                string               `toml:"url" json:"url"`
-	Token              string               `toml:"token" json:"-"`
+	URL                string               `toml:"url,omitempty" json:"url,omitempty"`
+	Token              string               `toml:"token,omitempty" json:"-"`
 	Scope              string               `toml:"scope,omitempty" json:"scope,omitempty"`
 	TLSFingerprint     string               `toml:"tls_fingerprint,omitempty" json:"tlsFingerprint,omitempty"`
 	InsecureSkipVerify bool                 `toml:"insecure_skip_verify,omitempty" json:"insecureSkipVerify,omitempty"`
+	SSHTarget          string               `toml:"ssh_target,omitempty" json:"sshTarget,omitempty"`
+	RemoteHome         string               `toml:"remote_home,omitempty" json:"remoteHome,omitempty"`
+	BinaryURL          string               `toml:"binary_url,omitempty" json:"binaryUrl,omitempty"`
 	LinkedAt           time.Time            `toml:"linked_at,omitempty" json:"linkedAt,omitempty"`
+}
+
+func (p PeerEnvironment) IsSSH() bool {
+	return strings.TrimSpace(p.SSHTarget) != ""
 }
 
 type DiagnosticsConfig struct {
@@ -1182,8 +1189,19 @@ func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, toke
 		if strings.TrimSpace(name) == "" {
 			return fmt.Errorf("peer environment name must not be empty")
 		}
-		if strings.TrimSpace(peer.URL) == "" {
-			return fmt.Errorf("peer %q requires a url", name)
+		sshTarget := strings.TrimSpace(peer.SSHTarget)
+		if sshTarget != "" {
+			if strings.HasPrefix(sshTarget, "-") || strings.ContainsAny(sshTarget, " \t\r\n") {
+				return fmt.Errorf("peer %q has invalid ssh_target %q", name, peer.SSHTarget)
+			}
+			if binURL := strings.TrimSpace(peer.BinaryURL); binURL != "" {
+				u, err := url.Parse(binURL)
+				if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+					return fmt.Errorf("peer %q has invalid binary_url %q: expected http or https URL", name, peer.BinaryURL)
+				}
+			}
+		} else if strings.TrimSpace(peer.URL) == "" {
+			return fmt.Errorf("peer %q requires a url or ssh_target", name)
 		}
 		if peer.Scope != "" && !ValidPairingScope(peer.Scope) {
 			return fmt.Errorf("peer %q has invalid scope %q", name, peer.Scope)

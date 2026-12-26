@@ -143,7 +143,6 @@ func TestCLIPairAndEnvironmentLink(t *testing.T) {
 		t.Fatalf("environment unlink: %v (stderr=%s)", err, stderr)
 	}
 }
-
 func TestCLIProviderAddACPRemotePeerAndAgentEnv(t *testing.T) {
 	remoteHome := t.TempDir()
 	localHome := t.TempDir()
@@ -195,5 +194,110 @@ func TestCLIProviderAddACPRemotePeerAndAgentEnv(t *testing.T) {
 	}
 	if prov.Env["FOO"] != "bar" {
 		t.Fatalf("expected FOO=bar in remote provider env, got %+v", prov.Env)
+	}
+}
+
+func TestCLISSHHelperSubcommands(t *testing.T) {
+	home := t.TempDir()
+
+	portOut, stderr, err := runCLI(t, home, nil, "__ssh-helper", "pick-port")
+	if err != nil {
+		t.Fatalf("pick-port: %v (stderr=%s)", err, stderr)
+	}
+	if strings.TrimSpace(portOut) == "" {
+		t.Fatalf("expected non-empty port from pick-port")
+	}
+
+	verOut, stderr, err := runCLI(t, home, nil, "--json", "__ssh-helper", "version")
+	if err != nil {
+		t.Fatalf("version: %v (stderr=%s)", err, stderr)
+	}
+	var ver struct {
+		Version  string `json:"version"`
+		Protocol int    `json:"protocol"`
+		OS       string `json:"os"`
+		Arch     string `json:"arch"`
+	}
+	if err := json.Unmarshal([]byte(verOut), &ver); err != nil {
+		t.Fatalf("parse version json: %v\n%s", err, verOut)
+	}
+	if ver.Version == "" || ver.Protocol <= 0 || ver.OS == "" || ver.Arch == "" {
+		t.Fatalf("unexpected version payload: %+v", ver)
+	}
+
+	ownedOut, stderr, err := runCLI(t, home, nil, "__ssh-helper", "home-owned")
+	if err != nil {
+		t.Fatalf("home-owned: %v (stderr=%s)", err, stderr)
+	}
+	if strings.TrimSpace(ownedOut) != "ok" {
+		t.Fatalf("unexpected home-owned output: %q", ownedOut)
+	}
+
+	if _, _, err := runCLI(t, home, nil, "__ssh-helper", "runtime-port"); err == nil {
+		t.Fatal("expected runtime-port to fail when server is stopped")
+	}
+
+	srv, err := server.Start(context.Background(), home, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer srv.Close()
+
+	rtOut, stderr, err := runCLI(t, home, nil, "--json", "__ssh-helper", "runtime-port")
+	if err != nil {
+		t.Fatalf("runtime-port while running: %v (stderr=%s)", err, stderr)
+	}
+	var ep struct {
+		Host    string `json:"host"`
+		Port    int    `json:"port"`
+		Token   string `json:"token"`
+		PID     int    `json:"pid"`
+		Version int    `json:"version"`
+	}
+	if err := json.Unmarshal([]byte(rtOut), &ep); err != nil {
+		t.Fatalf("parse runtime-port json: %v\n%s", err, rtOut)
+	}
+	if ep.Host != "127.0.0.1" || ep.Port != srv.Endpoint().Port || ep.Token != srv.Endpoint().Token {
+		t.Fatalf("unexpected runtime-port endpoint: %+v (want port=%d)", ep, srv.Endpoint().Port)
+	}
+
+	waitOut, stderr, err := runCLI(t, home, nil, "--json", "__ssh-helper", "wait-ready", "--timeout", "3s")
+	if err != nil {
+		t.Fatalf("wait-ready: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(waitOut, srv.Endpoint().Token) {
+		t.Fatalf("wait-ready output missing server token:\n%s", waitOut)
+	}
+}
+
+func TestCLIEnvironmentLinkSSHFlags(t *testing.T) {
+	home := t.TempDir()
+
+	if _, _, err := runCLI(t, home, nil, "environment", "link", "bad", "--ssh", "devbox", "--url", "https://example.com"); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatalf("expected mutual exclusivity error for --ssh + --url, got: %v", err)
+	}
+	if _, _, err := runCLI(t, home, nil, "environment", "link", "bad", "--remote-home", "~/.xocode"); err == nil || !strings.Contains(err.Error(), "require --ssh") {
+		t.Fatalf("expected error for --remote-home without --ssh, got: %v", err)
+	}
+
+	linkOut, stderr, err := runCLI(t, home, nil, "environment", "link", "devbox",
+		"--ssh", "devbox-alias", "--remote-home", "~/.xocode-dev", "--binary-url", "https://releases.example.com/v0.1.0", "--no-verify")
+	if err != nil {
+		t.Fatalf("environment link --ssh --no-verify: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(linkOut, "Linked environment devbox (ssh://devbox-alias)") {
+		t.Fatalf("unexpected link output:\n%s", linkOut)
+	}
+
+	listOut, stderr, err := runCLI(t, home, nil, "environment", "list")
+	if err != nil {
+		t.Fatalf("environment list: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(listOut, "devbox") || !strings.Contains(listOut, "ssh://devbox-alias") {
+		t.Fatalf("unexpected environment list output:\n%s", listOut)
+	}
+
+	if _, stderr, err := runCLI(t, home, nil, "environment", "unlink", "devbox"); err != nil {
+		t.Fatalf("environment unlink: %v (stderr=%s)", err, stderr)
 	}
 }

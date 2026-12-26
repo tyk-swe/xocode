@@ -1135,3 +1135,60 @@ acme-corp = "work-dev"
 		})
 	}
 }
+
+func TestSSHPeerEnvironmentParseAndValidation(t *testing.T) {
+	t.Parallel()
+
+	raw := `
+[peers.devbox]
+name = "devbox"
+ssh_target = "devbox-alias"
+remote_home = "~/.xocode-dev"
+binary_url = "https://releases.example.com/xocode/v0.1.0"
+`
+	cfg, err := Parse(t.TempDir(), []byte(raw))
+	if err != nil {
+		t.Fatalf("Parse valid SSH peer: %v", err)
+	}
+	peer, ok := cfg.Peers["devbox"]
+	if !ok {
+		t.Fatal("expected devbox peer")
+	}
+	if !peer.IsSSH() || peer.SSHTarget != "devbox-alias" || peer.RemoteHome != "~/.xocode-dev" || peer.BinaryURL != "https://releases.example.com/xocode/v0.1.0" {
+		t.Fatalf("unexpected SSH peer: %+v", peer)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		toml    string
+		wantErr string
+	}{
+		{
+			name:    "ssh target starting with dash",
+			toml:    "[peers.bad]\nssh_target = \"-oProxyCommand=evil\"\n",
+			wantErr: "invalid ssh_target",
+		},
+		{
+			name:    "ssh target with whitespace",
+			toml:    "[peers.bad]\nssh_target = \"host extra\"\n",
+			wantErr: "invalid ssh_target",
+		},
+		{
+			name:    "invalid binary_url scheme",
+			toml:    "[peers.bad]\nssh_target = \"devbox\"\nbinary_url = \"ftp://example.com/bin\"\n",
+			wantErr: "invalid binary_url",
+		},
+		{
+			name:    "missing url and ssh_target",
+			toml:    "[peers.empty]\nname = \"empty\"\n",
+			wantErr: "requires a url or ssh_target",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Parse(t.TempDir(), []byte(tc.toml)); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Parse(%s): got err=%v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
