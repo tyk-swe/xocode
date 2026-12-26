@@ -135,6 +135,61 @@ func TestLineageListingRules(t *testing.T) {
 	if IsListedThreadLineage(ThreadLineage{RootThreadID: rootID, WorkflowStep: true}) {
 		t.Fatal("workflow step thread must not be listed in main sidebar")
 	}
+	if IsListedThreadLineage(ThreadLineage{ParentThreadID: &rootID, RelationshipToParent: &forkRel, RootThreadID: rootID, SideChat: true, SideChatContextThreadID: &rootID}) {
+		t.Fatal("side chat thread must not be listed in main sidebar")
+	}
+	sideChatShell := ThreadShell{
+		ID: NewThreadID(),
+		Lineage: ThreadLineage{
+			ParentThreadID:          &rootID,
+			RelationshipToParent:    &forkRel,
+			RootThreadID:            rootID,
+			SideChat:                true,
+			SideChatContextThreadID: &rootID,
+		},
+		PendingRuntimeRequest: &PendingRuntimeRequestSummary{ID: NewRuntimeRequestID()},
+	}
+	if sideChatShell.IsListed() {
+		t.Fatal("side chat shell must never be listed even with pending runtime request")
+	}
+}
+
+func TestThreadGroupRulesAndLegacyDeserialization(t *testing.T) {
+	if got := NormalizeThreadGroupTitle("  Fix   auth\tflow  "); got != "Fix auth flow" {
+		t.Fatalf("NormalizeThreadGroupTitle = %q, want %q", got, "Fix auth flow")
+	}
+	if got := NormalizeThreadGroupTitle("   "); got != "Thread group" {
+		t.Fatalf("NormalizeThreadGroupTitle(blank) = %q, want %q", got, "Thread group")
+	}
+	group := NewThreadGroup("  Refactor parser ")
+	if group.ID == "" || group.Title != "Refactor parser" {
+		t.Fatalf("unexpected group: %+v", group)
+	}
+
+	rootID := NewThreadID()
+	subRel := ThreadRelationshipSubagent
+	if !CanShareThreadGroup(AppThread{ID: rootID, Lineage: ThreadLineage{RootThreadID: rootID}}) {
+		t.Fatal("listed primary thread should be able to share a group")
+	}
+	if CanShareThreadGroup(AppThread{ID: rootID, Lineage: ThreadLineage{RootThreadID: rootID, SideChat: true}}) {
+		t.Fatal("side chat thread must not share a group")
+	}
+	if CanShareThreadGroup(AppThread{ID: rootID, Lineage: ThreadLineage{ParentThreadID: &rootID, RelationshipToParent: &subRel, RootThreadID: rootID}}) {
+		t.Fatal("subagent thread must not share a group")
+	}
+
+	legacyThreadJSON := `{"id":"thr_legacy","projectId":"prj_1","title":"Legacy","providerInstanceId":"claude","modelSelection":{"instanceId":"claude","model":"sonnet"},"runtimeMode":"approval-required","interactionMode":"default","lineage":{"rootThreadId":"thr_legacy"},"createdBy":"user","creationSource":"cli","createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z"}`
+	var thread AppThread
+	if err := json.Unmarshal([]byte(legacyThreadJSON), &thread); err != nil {
+		t.Fatalf("unmarshal legacy AppThread: %v", err)
+	}
+	if thread.Group != nil || thread.Lineage.SideChat || thread.Lineage.SideChatContextThreadID != nil {
+		t.Fatalf("unexpected legacy thread fields: group=%+v lineage=%+v", thread.Group, thread.Lineage)
+	}
+	shell := BuildThreadShell(ThreadProjection{Thread: thread, UpdatedAt: thread.UpdatedAt})
+	if shell.Group != nil || !shell.IsListed() {
+		t.Fatalf("unexpected legacy shell: group=%+v listed=%v", shell.Group, shell.IsListed())
+	}
 }
 
 func TestEffectClassificationDisjoint(t *testing.T) {

@@ -14,6 +14,7 @@ const (
 	EventThreadUnarchived             EventType = "thread.unarchived"
 	EventThreadDeleted                EventType = "thread.deleted"
 	EventThreadMetadataUpdated        EventType = "thread.metadata-updated"
+	EventThreadGroupUpdated           EventType = "thread.group-updated"
 	EventThreadTitleGenerated         EventType = "thread.title-generated"
 	EventThreadBranchSynced           EventType = "thread.branch-synced"
 	EventThreadPinnedUpdated          EventType = "thread.pinned-updated"

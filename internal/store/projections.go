@@ -464,7 +464,11 @@ func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 		where = append(where, prefix+"archived_at IS NULL")
 	}
 	if !filter.IncludeSubagents {
-		where = append(where, "("+prefix+"relationship_to_parent IS NULL OR "+prefix+"relationship_to_parent != 'subagent')", prefix+"workflow_step = 0")
+		where = append(where,
+			"("+prefix+"relationship_to_parent IS NULL OR "+prefix+"relationship_to_parent != 'subagent')",
+			prefix+"workflow_step = 0",
+			"COALESCE(json_extract("+prefix+"shell_json, '$.lineage.sideChat'), 0) = 0",
+		)
 	}
 	if filter.ProjectID != "" {
 		where, args = append(where, prefix+"project_id = ?"), append(args, string(filter.ProjectID))

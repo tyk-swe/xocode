@@ -279,6 +279,8 @@ type ThreadForkCommand struct {
 	TargetThreadID    ThreadID              `json:"targetThreadId"`
 	SourcePoint       ThreadForkSourcePoint `json:"sourcePoint"`
 	Title             string                `json:"title,omitempty"`
+	SideChat          bool                  `json:"sideChat,omitempty"`
+	Group             *ThreadGroup          `json:"group,omitempty"`
 	ModelSelection    *ModelSelection       `json:"modelSelection,omitempty"`
 	Workspace         *WorkspaceStrategy    `json:"workspace,omitempty"`
 	CreatedBy         Actor                 `json:"createdBy"`

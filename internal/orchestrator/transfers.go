@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -80,7 +82,7 @@ func (e *Transfers) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand
 		}
 
 		state.workspace = workspace
-		return e.policy.DecideThreadFork(state.target, srcProj, cmd, targetModelSel, workspace, sourceAdapter.Driver(), targetAdapter.Driver(), caps, e.effectiveHandoffBudget(caps))
+		return e.policy.DecideThreadFork(state.target, state.sourceChange, srcProj, cmd, targetModelSel, workspace, sourceAdapter.Driver(), targetAdapter.Driver(), caps, e.effectiveHandoffBudget(caps))
 	})
 	if err != nil {
 		return ForkThreadResult{}, err
@@ -113,10 +115,18 @@ func (e *Transfers) ForkThread(ctx context.Context, cmd domain.ThreadForkCommand
 	return result, nil
 }
 
-func (p CommandPolicy) DecideThreadFork(change *threadChange, srcProj domain.ThreadProjection, cmd domain.ThreadForkCommand, targetModelSel domain.ModelSelection, workspace threadWorkspace, sourceDriver, targetDriver domain.ProviderDriverKind, caps domain.ProviderCapabilities, maxChars int) (ForkThreadResult, error) {
+func (p CommandPolicy) DecideThreadFork(change *threadChange, sourceChange *threadChange, srcProj domain.ThreadProjection, cmd domain.ThreadForkCommand, targetModelSel domain.ModelSelection, workspace threadWorkspace, sourceDriver, targetDriver domain.ProviderDriverKind, caps domain.ProviderCapabilities, maxChars int) (ForkThreadResult, error) {
 	targetID, now := change.proj.Thread.ID, change.now
 	if srcProj.Thread.DeletedAt != nil {
 		return ForkThreadResult{}, ErrThreadDeleted
+	}
+	if cmd.SideChat {
+		if srcProj.Thread.Lineage.SideChat {
+			return ForkThreadResult{}, fmt.Errorf("%w: cannot open a side chat from another side chat", ErrCommandRejected)
+		}
+		if srcProj.Thread.Lineage.IsDelegatedTask() {
+			return ForkThreadResult{}, fmt.Errorf("%w: cannot open a side chat from a subagent thread", ErrCommandRejected)
+		}
 	}
 
 	if err := withinPermissionCeiling(srcProj.Thread, cmd.PermissionCeiling); err != nil {
@@ -167,10 +177,49 @@ func (p CommandPolicy) DecideThreadFork(change *threadChange, srcProj domain.Thr
 		forkOrigin.CheckpointID = cmd.SourcePoint.CheckpointID
 	}
 
+	defaultTitle := srcProj.Thread.Title + " (fork)"
+	if cmd.SideChat {
+		defaultTitle = srcProj.Thread.Title + " (side chat)"
+	}
+
+	lineage := domain.ThreadLineage{
+		ParentThreadID:       &srcID,
+		RelationshipToParent: &rel,
+		RootThreadID:         cmp.Or(srcProj.Thread.Lineage.RootThreadID, srcID),
+	}
+	var targetGroup *domain.ThreadGroup
+	if cmd.SideChat {
+		contextID := srcID
+		lineage.SideChat = true
+		lineage.SideChatContextThreadID = &contextID
+	} else if cmd.Group != nil && strings.TrimSpace(cmd.Group.ID) != "" {
+		targetGroup = &domain.ThreadGroup{
+			ID:    strings.TrimSpace(cmd.Group.ID),
+			Title: domain.NormalizeThreadGroupTitle(cmd.Group.Title),
+		}
+	} else if domain.CanShareThreadGroup(srcProj.Thread) {
+		if srcProj.Thread.Group != nil {
+			g := *srcProj.Thread.Group
+			targetGroup = &g
+		} else {
+			g := domain.ThreadGroup{
+				ID:    uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("grp|%s|%s", change.cmdID, srcID))).String(),
+				Title: domain.NormalizeThreadGroupTitle(srcProj.Thread.Title),
+			}
+			targetGroup = &g
+			if sourceChange != nil {
+				groupCopy := g
+				if err := sourceChange.emit(domain.EventThreadGroupUpdated, ThreadGroupUpdatedPayload{Group: &groupCopy}, nil, nil); err != nil {
+					return ForkThreadResult{}, err
+				}
+			}
+		}
+	}
+
 	targetThread := domain.AppThread{
 		ID:                 targetID,
 		ProjectID:          srcProj.Thread.ProjectID,
-		Title:              cmp.Or(strings.TrimSpace(cmd.Title), srcProj.Thread.Title+" (fork)"),
+		Title:              cmp.Or(strings.TrimSpace(cmd.Title), defaultTitle),
 		ProviderInstanceID: targetModelSel.InstanceID,
 		ModelSelection:     targetModelSel,
 		RuntimeMode:        runtimeMode,
@@ -179,16 +228,13 @@ func (p CommandPolicy) DecideThreadFork(change *threadChange, srcProj domain.Thr
 		WorktreePath:       workspace.worktreePath,
 		WorktreeOwned:      workspace.owned,
 		RepoWorktrees:      slices.Clone(workspace.repoWorktrees),
-		Lineage: domain.ThreadLineage{
-			ParentThreadID:       &srcID,
-			RelationshipToParent: &rel,
-			RootThreadID:         cmp.Or(srcProj.Thread.Lineage.RootThreadID, srcID),
-		},
-		ForkedFrom:     forkOrigin,
-		CreatedBy:      createdBy,
-		CreationSource: creationSource,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		Lineage:            lineage,
+		Group:              targetGroup,
+		ForkedFrom:         forkOrigin,
+		CreatedBy:          createdBy,
+		CreationSource:     creationSource,
+		CreatedAt:          now,
+		UpdatedAt:          now,
 	}
 
 	srcPoint := domain.ContextSourcePoint{ThreadID: srcID}

@@ -14,10 +14,14 @@ import (
 )
 
 func (m Model) transcriptSource(hint transcript.SyncHint) transcript.Source {
+	return m.transcriptSourceFor(*m.activeProj, hint)
+}
+
+func (m Model) transcriptSourceFor(proj domain.ThreadProjection, hint transcript.SyncHint) transcript.Source {
 	providers := m.providers
 	_, selection, _, _ := m.currentSelectionSnapshot()
 	return transcript.Source{
-		Projection: *m.activeProj,
+		Projection: proj,
 		Root:       m.activeWorkspaceDir(),
 		Hint:       hint,
 		ProviderName: func(id domain.ProviderInstanceID) string {

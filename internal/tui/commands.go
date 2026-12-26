@@ -608,6 +608,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
 			Title:          sc.Raw,
 		}, "")
+	case keymap.ThreadSideChat:
+		return m.openSideChat(sc.Raw)
 	case keymap.ThreadMergeBack:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread to merge back")

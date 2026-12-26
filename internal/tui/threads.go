@@ -252,6 +252,9 @@ func (m Model) hasNewActivity(shell domain.ThreadShell) bool {
 }
 
 func (m *Model) upsertThread(shell domain.ThreadShell, markUnread bool) {
+	if shell.Lineage.SideChat {
+		return
+	}
 	newActivity := markUnread && m.hasNewActivity(shell)
 	if m.search.input.Query != "" {
 		previous, found := m.listedShell(shell.ID)
@@ -373,8 +376,66 @@ func (m Model) waitingThreads() []domain.ThreadShell {
 	return waiting
 }
 
+type threadListEntry struct {
+	group   *domain.ThreadGroup
+	threads []domain.ThreadShell
+}
+
+func (m Model) isThreadGroupCollapsed(groupID string) bool {
+	return m.collapsedGroups[groupID]
+}
+
+func (m *Model) toggleThreadGroup(groupID string) {
+	if groupID == "" {
+		return
+	}
+	next := maps.Clone(m.collapsedGroups)
+	if next == nil {
+		next = map[string]bool{}
+	}
+	if next[groupID] {
+		delete(next, groupID)
+	} else {
+		next[groupID] = true
+	}
+	m.collapsedGroups = next
+	m.bumpDomain(domainThreads)
+}
+
+func groupTriageEntries(threads []domain.ThreadShell) []threadListEntry {
+	counts := make(map[string]int, len(threads))
+	for _, thread := range threads {
+		if thread.Group != nil && thread.Group.ID != "" {
+			counts[thread.Group.ID]++
+		}
+	}
+	entries := make([]threadListEntry, 0, len(threads))
+	groupIndex := make(map[string]int, len(counts))
+	for _, thread := range threads {
+		if thread.Group != nil && thread.Group.ID != "" && counts[thread.Group.ID] > 1 {
+			if idx, ok := groupIndex[thread.Group.ID]; ok {
+				entries[idx].threads = append(entries[idx].threads, thread)
+				continue
+			}
+			g := *thread.Group
+			groupIndex[g.ID] = len(entries)
+			entries = append(entries, threadListEntry{
+				group:   &g,
+				threads: []domain.ThreadShell{thread},
+			})
+			continue
+		}
+		entries = append(entries, threadListEntry{threads: []domain.ThreadShell{thread}})
+	}
+	return entries
+}
+
 func (m Model) cycleThread(step int) (Model, tea.Cmd) {
-	threads := m.triageOrderedThreads(false)
+	entries := groupTriageEntries(m.triageOrderedThreads(false))
+	threads := make([]domain.ThreadShell, 0, len(entries))
+	for _, entry := range entries {
+		threads = append(threads, entry.threads...)
+	}
 	if len(threads) == 0 {
 		return m, m.setToast(toastInfo, "No threads to switch to")
 	}

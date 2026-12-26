@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 type RepoScriptTrust struct {
@@ -108,10 +110,12 @@ const (
 )
 
 type ThreadLineage struct {
-	ParentThreadID       *ThreadID           `json:"parentThreadId,omitempty"`
-	RelationshipToParent *ThreadRelationship `json:"relationshipToParent,omitempty"`
-	RootThreadID         ThreadID            `json:"rootThreadId"`
-	WorkflowStep         bool                `json:"workflowStep,omitempty"`
+	ParentThreadID          *ThreadID           `json:"parentThreadId,omitempty"`
+	RelationshipToParent    *ThreadRelationship `json:"relationshipToParent,omitempty"`
+	RootThreadID            ThreadID            `json:"rootThreadId"`
+	WorkflowStep            bool                `json:"workflowStep,omitempty"`
+	SideChat                bool                `json:"sideChat,omitempty"`
+	SideChatContextThreadID *ThreadID           `json:"sideChatContextThreadId,omitempty"`
 }
 
 func (l ThreadLineage) IsDelegatedTask() bool {
@@ -119,7 +123,31 @@ func (l ThreadLineage) IsDelegatedTask() bool {
 }
 
 func IsListedThreadLineage(lineage ThreadLineage) bool {
-	return !lineage.WorkflowStep && (lineage.RelationshipToParent == nil || *lineage.RelationshipToParent != ThreadRelationshipSubagent)
+	return !lineage.WorkflowStep && !lineage.SideChat && (lineage.RelationshipToParent == nil || *lineage.RelationshipToParent != ThreadRelationshipSubagent)
+}
+
+type ThreadGroup struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+func NormalizeThreadGroupTitle(title string) string {
+	normalized := strings.Join(strings.Fields(title), " ")
+	if normalized == "" {
+		return "Thread group"
+	}
+	return normalized
+}
+
+func NewThreadGroup(title string) ThreadGroup {
+	return ThreadGroup{
+		ID:    uuid.NewString(),
+		Title: NormalizeThreadGroupTitle(title),
+	}
+}
+
+func CanShareThreadGroup(thread AppThread) bool {
+	return thread.DeletedAt == nil && IsListedThreadLineage(thread.Lineage)
 }
 
 type ThreadWorkflowOrigin struct {
@@ -216,6 +244,7 @@ type AppThread struct {
 	AdditionalDirs         []string                  `json:"additionalDirs,omitempty"`
 	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
 	Lineage                ThreadLineage             `json:"lineage"`
+	Group                  *ThreadGroup              `json:"group,omitempty"`
 	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`
 	WorkflowOrigin         *ThreadWorkflowOrigin     `json:"workflowOrigin,omitempty"`
 	CreatedBy              Actor                     `json:"createdBy"`

@@ -119,6 +119,8 @@ type ForkThreadInput struct {
 	SourceThreadID domain.ThreadID
 	SourcePoint    domain.ThreadForkSourcePoint
 	Title          string
+	SideChat       bool
+	Group          *domain.ThreadGroup
 	ModelSelection *domain.ModelSelection
 }
 

@@ -80,7 +80,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return a.CreateThread(ctx, in)
 	})
 	handle(mux, rpc.DeleteThread, func(ctx context.Context, in rpc.DeleteThreadInput) (domain.CommandReceipt, error) {
-		return a.DeleteThread(ctx, in.ID, in.Force)
+		return a.DeleteThread(ctx, in.ID, in.Force, app.WithOnlyIfUnused(in.OnlyIfUnused))
 	})
 	handle(mux, rpc.DiffCheckpoint, func(ctx context.Context, in rpc.DiffCheckpointInput) (*checkpoint.DiffResult, error) {
 		return a.DiffCheckpoint(ctx, in.ID, in.Checkpoint, in.Full, diffOptions(in.Stat)...)

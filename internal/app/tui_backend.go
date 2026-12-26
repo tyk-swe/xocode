@@ -82,6 +82,8 @@ func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) 
 		SourceThreadID: input.SourceThreadID,
 		SourcePoint:    input.SourcePoint,
 		Title:          input.Title,
+		SideChat:       input.SideChat,
+		Group:          input.Group,
 		ModelSelection: input.ModelSelection,
 		Source:         domain.CreationSourceTUI,
 	})

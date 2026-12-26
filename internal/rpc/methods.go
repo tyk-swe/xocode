@@ -38,8 +38,9 @@ const Config Method[Empty, config.Config] = "Config"
 const CreateThread Method[app.CreateThreadInput, domain.ThreadProjection] = "CreateThread"
 
 type DeleteThreadInput struct {
-	ID    domain.ThreadID
-	Force bool
+	ID           domain.ThreadID
+	Force        bool
+	OnlyIfUnused bool
 }
 
 const DeleteThread Method[DeleteThreadInput, domain.CommandReceipt] = "DeleteThread"

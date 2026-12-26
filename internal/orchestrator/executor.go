@@ -35,10 +35,11 @@ type commandScope struct {
 }
 
 type commandState struct {
-	target    *threadChange
-	source    domain.ThreadProjection
-	child     *threadChange
-	workspace threadWorkspace
+	target       *threadChange
+	source       domain.ThreadProjection
+	sourceChange *threadChange
+	child        *threadChange
+	workspace    threadWorkspace
 }
 
 type execution[T any] struct {
@@ -80,6 +81,8 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 			return execution[T]{}, err
 		}
 		state.source = source
+		sourceCopy := CloneProjection(source)
+		state.sourceChange = &threadChange{cmdID: base.CommandID, proj: &sourceCopy, now: now}
 	}
 	proj := domain.ThreadProjection{Thread: domain.AppThread{ID: base.ThreadID}}
 	if scope.create != base.ThreadID || scope.create == "" {
@@ -119,6 +122,9 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 	}
 	accepted := newThreadReceipt(base.CommandID, base.ThreadID, base.Type, now)
 	input := CommitInput{CommandID: &base.CommandID, Receipt: &accepted}
+	if state.sourceChange != nil {
+		input.include(state.sourceChange)
+	}
 	if state.child != nil {
 		input.include(state.child)
 	}

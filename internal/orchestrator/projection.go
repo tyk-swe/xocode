@@ -39,6 +39,10 @@ type ThreadMetadataUpdatedPayload struct {
 	StaleCheckpointIDs []domain.CheckpointID `json:"staleCheckpointIds,omitempty"`
 }
 
+type ThreadGroupUpdatedPayload struct {
+	Group *domain.ThreadGroup `json:"group,omitempty"`
+}
+
 type ThreadTitleGeneratedPayload struct {
 	Title string `json:"title"`
 }
@@ -275,6 +279,17 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 			if p.WorktreeCleanedAt != nil {
 				ts := *p.WorktreeCleanedAt
 				proj.Thread.WorktreeCleanedAt = &ts
+			}
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventThreadGroupUpdated:
+		err = applyPayload(ev, func(p ThreadGroupUpdatedPayload) {
+			if p.Group == nil {
+				proj.Thread.Group = nil
+			} else {
+				g := *p.Group
+				proj.Thread.Group = &g
 			}
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})

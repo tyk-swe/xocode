@@ -21,7 +21,7 @@ type ThreadOrder struct {
 }
 
 func (s ThreadShell) IsListed() bool {
-	return s.DeletedAt == nil && (IsListedThreadLineage(s.Lineage) || s.PendingRuntimeRequest != nil)
+	return s.DeletedAt == nil && !s.Lineage.SideChat && (IsListedThreadLineage(s.Lineage) || s.PendingRuntimeRequest != nil)
 }
 
 func (s ThreadShell) listSection() int {

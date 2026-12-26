@@ -121,6 +121,7 @@ type fakeBackend struct {
 	listWorkflowsCalls    int
 	archivedThreads       []domain.ThreadID
 	deletedThreads        []domain.ThreadID
+	deleteCommands        []domain.ThreadDeleteCommand
 	renamedThreads        map[domain.ThreadID]string
 	retitledThreads       []domain.ThreadID
 	pinnedCalls           []domain.ThreadID
@@ -743,6 +744,12 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 		}
 		return domain.ThreadProjection{}, nil
 	case domain.ThreadDeleteCommand:
+		f.deleteCommands = append(f.deleteCommands, c)
+		if c.OnlyIfUnused {
+			if p, ok := f.threads[c.ThreadID]; ok && len(p.Runs) > 0 {
+				return domain.ThreadProjection{}, orchestrator.ErrCommandRejected
+			}
+		}
 		f.deletedThreads = append(f.deletedThreads, c.ThreadID)
 		delete(f.threads, c.ThreadID)
 		return domain.ThreadProjection{}, nil
@@ -992,13 +999,35 @@ func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (doma
 	id := domain.ThreadID(fmt.Sprintf("thr_fork_%d", len(f.forkInputs)))
 	title := input.Title
 	if title == "" {
-		title = src.Thread.Title + " (fork)"
+		if input.SideChat {
+			title = src.Thread.Title + " (side chat)"
+		} else {
+			title = src.Thread.Title + " (fork)"
+		}
 	}
 	now := time.Now().UTC()
 	cp := *src
+	cp.Runs = nil
+	cp.Messages = nil
 	cp.Thread.ID = id
 	cp.Thread.Title = title
 	cp.Thread.ForkedFrom = &domain.ThreadForkOrigin{Type: "latest_stable", ThreadID: input.SourceThreadID}
+	rel := domain.ThreadRelationshipFork
+	srcID := input.SourceThreadID
+	cp.Thread.Lineage = domain.ThreadLineage{
+		ParentThreadID:       &srcID,
+		RelationshipToParent: &rel,
+		RootThreadID:         src.Thread.Lineage.RootThreadID,
+	}
+	if input.SideChat {
+		ctxID := srcID
+		cp.Thread.Lineage.SideChat = true
+		cp.Thread.Lineage.SideChatContextThreadID = &ctxID
+		cp.Thread.Group = nil
+	} else if input.Group != nil {
+		g := *input.Group
+		cp.Thread.Group = &g
+	}
 	cp.Thread.UpdatedAt = now
 	cp.UpdatedAt = now
 	f.threads[id] = &cp

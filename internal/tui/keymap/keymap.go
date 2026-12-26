@@ -40,6 +40,7 @@ const (
 	ThreadArchive          ID = "thread.archive"
 	ThreadDelete           ID = "thread.delete"
 	ThreadFork             ID = "thread.fork"
+	ThreadSideChat         ID = "thread.side-chat"
 	ThreadMergeBack        ID = "thread.merge-back"
 	ThreadsOpen            ID = "threads.open"
 	ThreadNext             ID = "thread.next"
@@ -207,6 +208,7 @@ var commands = []Command{
 	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive"},
 	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete"},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]"},
+	{ID: ThreadSideChat, Category: CategoryThread, Title: "Open side chat", Slash: "side", Aliases: []string{"side-chat", "sidechat"}, Args: "[prompt]"},
 	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back"},
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 

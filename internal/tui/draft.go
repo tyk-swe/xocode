@@ -31,13 +31,18 @@ type draftState struct {
 }
 
 func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
+	var closeSideCmd tea.Cmd
+	if m.sideChat != nil {
+		m, closeSideCmd = m.closeSideChat()
+	}
 	if p := m.findProject(projectID); p != nil && p.Scratch {
-		return m.scratchDraft("")
+		next, cmd := m.scratchDraft("")
+		return next, tea.Batch(closeSideCmd, cmd)
 	}
 	scan := m.enterDraftMode()
 	m.resetDraftStateForProject(projectID)
 	m.recalculateLayout()
-	cmds := []tea.Cmd{scan, m.syncWorkspaceRoot(), m.loadWorkflowsCmd(projectID)}
+	cmds := []tea.Cmd{closeSideCmd, scan, m.syncWorkspaceRoot(), m.loadWorkflowsCmd(projectID)}
 	if wd := m.activeWorkspaceDir(); wd != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(wd))
 	}
