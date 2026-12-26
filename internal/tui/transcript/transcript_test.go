@@ -926,3 +926,151 @@ func TestAnsweredQuestionShowsAttachmentsInTranscript(t *testing.T) {
 		"Screenshot: [Attached: ui.png]",
 	}, []string{"Question dismissed"})
 }
+
+func TestFocusExpandableCyclesOffScreenBlocksAndScrollsHeaderIntoView(t *testing.T) {
+	t.Parallel()
+	var entries []transcript.Entry
+	entries = append(entries, transcript.Entry{
+		Key:   "tool_top",
+		Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read top.go", Output: "top output", State: transcript.Done}},
+	})
+	for i := range 12 {
+		entries = append(entries, transcript.Entry{
+			Key:   fmt.Sprintf("reply_%d", i),
+			Block: transcript.Reply{Text: fmt.Sprintf("spacer reply %02d", i)},
+		})
+	}
+	entries = append(entries, transcript.Entry{
+		Key:   "tool_bottom",
+		Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read bottom.go", Output: "bottom output", State: transcript.Done}},
+	})
+
+	m := transcript.New(ui.Dark()).SetSize(80, 8).Show("thr", entries)
+	assertShows(t, plain(m), []string{"Read bottom.go"}, []string{"Read top.go"})
+
+	m = m.FocusExpandable(1)
+	assertShows(t, plain(m), []string{"Read top.go"}, []string{"Read bottom.go"})
+	entry, ok := m.FocusedEntry()
+	if !ok || entry.Key != "tool_top" {
+		t.Fatalf("FocusedEntry() = (%q, %v), want (tool_top, true)", entry.Key, ok)
+	}
+
+	m = m.FocusExpandable(1)
+	assertShows(t, plain(m), []string{"Read bottom.go"}, []string{"Read top.go"})
+	entry, ok = m.FocusedEntry()
+	if !ok || entry.Key != "tool_bottom" {
+		t.Fatalf("FocusedEntry() = (%q, %v), want (tool_bottom, true)", entry.Key, ok)
+	}
+
+	m = m.FocusExpandable(-1)
+	assertShows(t, plain(m), []string{"Read top.go"}, []string{"Read bottom.go"})
+}
+
+func TestToggleFocusedAutoScrollsExpandedBlockWhileKeepingHeaderVisible(t *testing.T) {
+	t.Parallel()
+	shortBody := strings.Join([]string{"detail 1", "detail 2", "detail 3"}, "\n")
+	var tallLines []string
+	for i := range 20 {
+		tallLines = append(tallLines, fmt.Sprintf("tall line %02d", i))
+	}
+	entries := []transcript.Entry{
+		{Key: "r1", Block: transcript.Reply{Text: "intro 1"}},
+		{Key: "r2", Block: transcript.Reply{Text: "intro 2"}},
+		{Key: "r3", Block: transcript.Reply{Text: "intro 3"}},
+		{Key: "short_tool", Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read short.go", Output: shortBody, State: transcript.Done}}},
+		{Key: "r4", Block: transcript.Reply{Text: "outro 1"}},
+		{Key: "tall_tool", Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read tall.go", Output: strings.Join(tallLines, "\n"), State: transcript.Done}}},
+		{Key: "r5", Block: transcript.Reply{Text: "outro 2"}},
+	}
+
+	m := transcript.New(ui.Dark()).SetSize(80, 8).Show("thr", entries).Top()
+	m = m.FocusExpandable(1)
+	m = m.ToggleFocused()
+	assertShows(t, plain(m), []string{"- → Read short.go", "detail 1", "detail 3"}, nil)
+
+	m = m.FocusExpandable(1)
+	m = m.ToggleFocused()
+	view := plain(m)
+	assertShows(t, view, []string{"- → Read tall.go", "tall line 00"}, nil)
+	rows := strings.Split(view, "\n")
+	if !strings.Contains(rows[0], "Read tall.go") {
+		t.Fatalf("expected tall block header to stay clamped at top row, got:\n%s", view)
+	}
+}
+
+func TestClickTruncationNoticeRowEmitsOpenBlock(t *testing.T) {
+	t.Parallel()
+	var shellLines, toolLines, editLines []string
+	for i := range 420 {
+		shellLines = append(shellLines, fmt.Sprintf("shell line %03d", i))
+		toolLines = append(toolLines, fmt.Sprintf("tool line %03d", i))
+		editLines = append(editLines, fmt.Sprintf("edit line %03d", i))
+	}
+
+	t.Run("shell", func(t *testing.T) {
+		t.Parallel()
+		entries := []transcript.Entry{{
+			Key:   "sh1",
+			Block: transcript.Shell{Command: "make test", Output: strings.Join(shellLines, "\n"), State: transcript.Done},
+		}}
+		m := transcript.New(ui.Dark()).SetSize(90, 20).Show("thr", entries)
+		m = m.FocusExpandable(1).ToggleFocused()
+		view := plain(m)
+		assertShows(t, view, []string{"earlier lines · click or alt+i to view"}, []string{"shell line 000"})
+
+		_, action := m.Click(rowOf(t, m, "earlier lines"))
+		openBlock, ok := action.(transcript.OpenBlock)
+		if !ok || openBlock.Entry.Key != "sh1" {
+			t.Fatalf("expected OpenBlock for sh1, got %#v", action)
+		}
+		_, _, fullText, ok := transcript.BlockText(openBlock.Entry.Block)
+		if !ok || !strings.Contains(fullText, "shell line 000") || !strings.Contains(fullText, "shell line 419") {
+			t.Fatalf("expected full unsliced shell text, got ok=%v len=%d", ok, len(fullText))
+		}
+
+		collapsed, action := m.Click(rowOf(t, m, "$ make test"))
+		if action != nil {
+			t.Fatalf("clicking header should collapse without emitting action, got %#v", action)
+		}
+		assertShows(t, plain(collapsed), []string{"+ $ make test"}, []string{"click or alt+i to view"})
+	})
+
+	t.Run("tool", func(t *testing.T) {
+		t.Parallel()
+		entries := []transcript.Entry{{
+			Key:   "tl1",
+			Block: transcript.Tool{Call: transcript.Call{Icon: "→", Label: "Read big.log", Output: strings.Join(toolLines, "\n"), State: transcript.Done}},
+		}}
+		m := transcript.New(ui.Dark()).SetSize(90, 20).Show("thr", entries)
+		m = m.FocusExpandable(1).ToggleFocused()
+		assertShows(t, plain(m), []string{"earlier lines · click or alt+i to view"}, []string{"tool line 000"})
+
+		_, action := m.Click(rowOf(t, m, "earlier lines"))
+		openBlock, ok := action.(transcript.OpenBlock)
+		if !ok || openBlock.Entry.Key != "tl1" {
+			t.Fatalf("expected OpenBlock for tl1, got %#v", action)
+		}
+	})
+
+	t.Run("edit", func(t *testing.T) {
+		t.Parallel()
+		entries := []transcript.Entry{{
+			Key: "ed1",
+			Block: transcript.Edit{
+				Verb:  "Edit",
+				Paths: []string{"big.go"},
+				Edits: []domain.TextEdit{{Path: "big.go", Old: "old\n", New: strings.Join(editLines, "\n") + "\n"}},
+				State: transcript.Done,
+			},
+		}}
+		m := transcript.New(ui.Dark()).SetSize(90, 20).Show("thr", entries)
+		m = m.FocusExpandable(1).ToggleFocused().Bottom()
+		assertShows(t, plain(m), []string{"more lines · click or alt+i to view"}, nil)
+
+		_, action := m.Click(rowOf(t, m, "more lines"))
+		openBlock, ok := action.(transcript.OpenBlock)
+		if !ok || openBlock.Entry.Key != "ed1" {
+			t.Fatalf("expected OpenBlock for ed1, got %#v", action)
+		}
+	})
+}

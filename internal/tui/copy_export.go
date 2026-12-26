@@ -87,9 +87,9 @@ func (m Model) openCopyPicker() (Model, tea.Cmd) {
 	}
 	items := m.copyPickerItems()
 	if len(items) == 0 {
-		return m, m.setToast(toastError, "No assistant reply or plan to copy")
+		return m, m.setToast(toastError, "No transcript block to copy")
 	}
-	return m.openListWithItems("Copy reply or plan", dialog.Large, listSource{
+	return m.openListWithItems("Copy transcript block", dialog.Large, listSource{
 		domains: domainThreadProj | domainProviders,
 		items:   Model.copyPickerItems,
 	}, items)
@@ -107,23 +107,27 @@ func (m Model) copyPickerItems() []dialog.Item[intent] {
 		ModelName:    m.modelDisplayName,
 	})
 	for _, entry := range slices.Backward(entries) {
-		var label, text string
-		switch block := entry.Block.(type) {
-		case transcript.Reply:
-			label, text = "Reply", block.Text
-		case transcript.Plan:
-			label, text = "Plan", block.Markdown
+		var useBlockTitle bool
+		switch entry.Block.(type) {
+		case transcript.Reply, transcript.Plan, transcript.Shell, transcript.Failure:
+		case transcript.Tool, transcript.Subagent, transcript.Edit:
+			useBlockTitle = true
 		default:
 			continue
 		}
-		if strings.TrimSpace(text) == "" {
+		blockTitle, label, text, ok := transcript.BlockText(entry.Block)
+		if !ok || strings.TrimSpace(text) == "" {
 			continue
+		}
+		preview := text
+		if useBlockTitle && strings.TrimSpace(blockTitle) != "" {
+			preview = blockTitle
 		}
 		lowerLabel := strings.ToLower(label)
 		copiedText := text
 		items = append(items, dialog.Item[intent]{
 			Key:   entry.Key,
-			Title: firstLinePreview(copiedText, 70),
+			Title: firstLinePreview(preview, 70),
 			Hint:  label,
 			Intent: func(m Model) (Model, tea.Cmd) {
 				return m, m.copyToClipboard(lowerLabel, copiedText)

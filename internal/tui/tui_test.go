@@ -9836,7 +9836,7 @@ func TestOpenCopyPickerBuildsOnceAndSkipsNavigationRebuilds(t *testing.T) {
 
 	m = typeText(t, m, "/copy pick")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	assertScreen(t, m, []string{"Copy reply or plan", "Reply number 9"}, nil)
+	assertScreen(t, m, []string{"Copy transcript block", "Reply number 9"}, nil)
 
 	top := m.dialogs[len(m.dialogs)-1].(listDialog)
 	builds := 0

@@ -2,15 +2,19 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/clipboard"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
@@ -19,6 +23,7 @@ func testCopyExportModel(t *testing.T, workdir string, writer func(context.Conte
 	fb := newFakeBackend()
 	fb.projects[0].WorkspaceRoot = workdir
 	fb.threads["thr_1"].Thread.WorktreePath = workdir
+	fb.threads["thr_1"].Subagents = nil
 
 	run1 := domain.RunID("run_1")
 	fb.threads["thr_1"].TurnItems = []domain.TurnItem{
@@ -230,5 +235,126 @@ func TestSlashExportDirectAndDialogWithOverwriteGuard(t *testing.T) {
 	m = runSlash(t, m, "/export "+badPath)
 	if m.toastLevel != toastError || !strings.Contains(m.toastText, "Export failed") {
 		t.Fatalf("toast = (%v, %q), want export failure toast", m.toastLevel, m.toastText)
+	}
+}
+
+func TestCopyPickIncludesShellToolFailureSubagentAndEditBlocksWhileBareCopyStaysReplyOnly(t *testing.T) {
+	var copied string
+	m, _ := testCopyExportModel(t, t.TempDir(), func(_ context.Context, text string) error {
+		copied = text
+		return nil
+	})
+
+	run1 := domain.RunID("run_1")
+	var shellLines []string
+	for i := range 430 {
+		shellLines = append(shellLines, fmt.Sprintf("\x1b[32mline %03d\x1b[0m", i))
+	}
+	exitCode := 1
+	m.activeProj.TurnItems = []domain.TurnItem{
+		{ID: "u1", RunID: &run1, Type: domain.TurnItemUserMessage, Text: "Run checks", Status: domain.TurnItemStatusCompleted},
+		{ID: "a1", RunID: &run1, Type: domain.TurnItemAssistantMessage, Text: "Latest reply body", Status: domain.TurnItemStatusCompleted},
+		{ID: "sh1", RunID: &run1, Type: domain.TurnItemCommandExecution, Command: "go test ./...", Output: strings.Join(shellLines, "\n"), ExitCode: &exitCode, Status: domain.TurnItemStatusFailed},
+		{ID: "tl1", RunID: &run1, Type: domain.TurnItemDynamicTool, ToolName: "fetch_logs", Output: "\x1b[31mtool output line\x1b[0m", Status: domain.TurnItemStatusCompleted},
+		{ID: "ed1", RunID: &run1, Type: domain.TurnItemFileChange, FileName: "main.go", Edits: []domain.TextEdit{{Path: "main.go", Old: "oldVal\n", New: "newVal\n"}}, Status: domain.TurnItemStatusCompleted},
+		{ID: "sub1", RunID: &run1, Type: domain.TurnItemSubagent, Title: "Audit worker", Prompt: "check logs", Result: "found 2 warnings", Status: domain.TurnItemStatusCompleted},
+		{ID: "err1", RunID: &run1, Type: domain.TurnItemError, Text: "provider rate limit exceeded", Status: domain.TurnItemStatusFailed},
+	}
+
+	m = runSlash(t, m, "/copy")
+	if copied != "Latest reply body" {
+		t.Fatalf("bare /copy = %q, want latest reply only", copied)
+	}
+
+	items := m.copyPickerItems()
+	var hints []string
+	for _, it := range items {
+		hints = append(hints, it.Hint)
+	}
+	for _, wantHint := range []string{"Reply", "Shell", "Tool", "Edit", "Error", "Subagent"} {
+		if !slices.Contains(hints, wantHint) {
+			t.Fatalf("expected hint %q in copyPickerItems, got %v", wantHint, hints)
+		}
+	}
+
+	for _, tc := range []struct {
+		hint     string
+		contains []string
+		absent   []string
+	}{
+		{hint: "Shell", contains: []string{"$ go test ./...", "line 000", "line 429", "exit 1"}, absent: []string{"\x1b["}},
+		{hint: "Tool", contains: []string{"tool output line"}, absent: []string{"\x1b["}},
+		{hint: "Error", contains: []string{"provider rate limit exceeded"}},
+		{hint: "Subagent", contains: []string{"found 2 warnings"}},
+		{hint: "Edit", contains: []string{"- oldVal", "+ newVal"}},
+	} {
+		idx := slices.IndexFunc(items, func(it dialog.Item[intent]) bool { return it.Hint == tc.hint })
+		if idx < 0 {
+			t.Fatalf("missing %s item", tc.hint)
+		}
+		copied = ""
+		next, cmd := items[idx].Intent(m)
+		next = runCmd(t, next, cmd)
+		for _, want := range tc.contains {
+			if !strings.Contains(copied, want) {
+				t.Errorf("%s copy missing %q in %q", tc.hint, want, copied)
+			}
+		}
+		for _, unwanted := range tc.absent {
+			if strings.Contains(copied, unwanted) {
+				t.Errorf("%s copy must not contain %q in %q", tc.hint, unwanted, copied)
+			}
+		}
+		if next.toastLevel != toastSuccess {
+			t.Errorf("%s copy toast = (%v, %q), want success", tc.hint, next.toastLevel, next.toastText)
+		}
+	}
+}
+
+func TestTranscriptInspectBlockOpensFullOutputModalAndCopies(t *testing.T) {
+	var copied string
+	m, _ := testCopyExportModel(t, t.TempDir(), func(_ context.Context, text string) error {
+		copied = text
+		return nil
+	})
+	m, _ = updateModel(t, m, tea.WindowSizeMsg{Width: 120, Height: 32})
+
+	run1 := domain.RunID("run_1")
+	var shellLines []string
+	for i := range 430 {
+		shellLines = append(shellLines, fmt.Sprintf("\x1b[33mbuild output %03d\x1b[0m", i))
+	}
+	m.activeProj.TurnItems = []domain.TurnItem{
+		{ID: "sh1", RunID: &run1, Type: domain.TurnItemCommandExecution, Command: "make all", Output: strings.Join(shellLines, "\n"), Status: domain.TurnItemStatusCompleted},
+	}
+	m = m.rebuildTranscript()
+
+	next, cmd := m.run(keymap.TranscriptInspectBlock, SlashCommand{})
+	m = runCmd(t, next, cmd)
+	if len(m.dialogs) != 1 {
+		t.Fatalf("expected full-output text modal to open, got %d dialogs", len(m.dialogs))
+	}
+	if _, ok := m.dialogs[0].(textDialog); !ok {
+		t.Fatalf("expected textDialog, got %T", m.dialogs[0])
+	}
+
+	panel := m.dialogs[0].Panel(m.screenSize()).Content
+	if strings.Contains(panel, "\x1b[33m") {
+		t.Fatalf("expected modal text to sanitize ANSI escapes")
+	}
+	plainPanel := ansi.Strip(panel)
+	if !strings.Contains(plainPanel, "$ make all") || !strings.Contains(plainPanel, "build output 000") || !strings.Contains(plainPanel, "copy") {
+		t.Fatalf("expected modal to show title, earliest unsliced output, and copy action:\n%s", plainPanel)
+	}
+
+	m = sendKey(t, m, press('c'))
+	if !strings.Contains(copied, "build output 000") || !strings.Contains(copied, "build output 429") {
+		t.Fatalf("expected modal copy action to copy full unsliced output, got len=%d", len(copied))
+	}
+	if strings.Contains(copied, "\x1b[") {
+		t.Fatalf("expected copied text to be clean plain text without ANSI escapes")
+	}
+	if m.toastLevel != toastSuccess || !strings.Contains(m.toastText, "Copied shell") {
+		t.Fatalf("toast = (%v, %q), want shell copy success toast", m.toastLevel, m.toastText)
 	}
 }

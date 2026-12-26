@@ -159,7 +159,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SidebarScrollUp, keymap.SidebarScrollDown:
 		return m.sidebarVisible()
-	case keymap.TranscriptToggleBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock:
+	case keymap.TranscriptToggleBlock, keymap.TranscriptInspectBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock:
 		return m.activeThreadID != "" && m.activeProj != nil && m.diff == nil
 	case keymap.SubagentsOpen:
 		return m.hasVisibleSubagents()
@@ -656,6 +656,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.TranscriptToggleBlock:
 		m.timeline = m.timeline.ToggleFocused()
 		return m, nil
+	case keymap.TranscriptInspectBlock:
+		return m.inspectFocusedBlock()
 	case keymap.TranscriptPrevBlock:
 		m.timeline = m.timeline.FocusExpandable(-1)
 		return m, nil
