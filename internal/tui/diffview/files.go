@@ -30,20 +30,26 @@ type Line struct {
 }
 
 type Hunk struct {
-	Header string
-	Lines  []Line
+	Header   string
+	OldStart int
+	OldCount int
+	NewStart int
+	NewCount int
+	Lines    []Line
 }
 
 type File struct {
-	Path         string
-	PreviousPath string
-	Status       checkpoint.FileChangeStatus
-	Added        int
-	Removed      int
-	Binary       bool
-	Truncated    bool
-	Snippet      bool
-	Hunks        []Hunk
+	Path           string
+	PreviousPath   string
+	Status         checkpoint.FileChangeStatus
+	Added          int
+	Removed        int
+	Binary         bool
+	Truncated      bool
+	Snippet        bool
+	ExpandDisabled bool
+	FullLines      []string
+	Hunks          []Hunk
 }
 
 const (
@@ -218,7 +224,14 @@ func fromPatch(source *gitdiff.File) File {
 }
 
 func fromFragment(fragment *gitdiff.TextFragment) Hunk {
-	hunk := Hunk{Header: ui.Sanitize(fragment.Header()), Lines: make([]Line, len(fragment.Lines))}
+	hunk := Hunk{
+		Header:   ui.Sanitize(fragment.Header()),
+		OldStart: int(fragment.OldPosition),
+		OldCount: int(fragment.OldLines),
+		NewStart: int(fragment.NewPosition),
+		NewCount: int(fragment.NewLines),
+		Lines:    make([]Line, len(fragment.Lines)),
+	}
 	before, after := int(fragment.OldPosition), int(fragment.NewPosition)
 	for i, source := range fragment.Lines {
 		line := Line{Old: before, Number: after, Text: strings.TrimRight(source.Line, "\r\n")}

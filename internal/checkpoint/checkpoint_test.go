@@ -1837,3 +1837,240 @@ func TestCommitDiffRejectsShallowBoundaryAndDiffsGenuineRoot(t *testing.T) {
 		t.Fatalf("CommitDiff on shallow boundary = %v, want ErrInvalidRef", err)
 	}
 }
+
+func TestParseDiffTreeForTargetedRestoreThresholdsAndUnsafeCases(t *testing.T) {
+	t.Parallel()
+
+	makeEntry := func(srcMode, dstMode, status, path string) []byte {
+		return []byte(fmt.Sprintf(":%s %s 1111111 2222222 %s\x00%s\x00", srcMode, dstMode, status, path))
+	}
+
+	var atLimit bytes.Buffer
+	for i := range maxTargetedRestorePaths {
+		atLimit.Write(makeEntry("100644", "000000", "D", fmt.Sprintf("gen/file_%04d.txt", i)))
+	}
+	plan, ok := parseDiffTreeForTargetedRestore(atLimit.Bytes(), nil, maxTargetedRestorePaths)
+	if !ok || len(plan.toDelete) != maxTargetedRestorePaths || len(plan.toRestore) != 0 {
+		t.Fatalf("at 512 limit = (ok=%v, del=%d, res=%d), want (true, 512, 0)", ok, len(plan.toDelete), len(plan.toRestore))
+	}
+
+	var overLimit bytes.Buffer
+	overLimit.Write(atLimit.Bytes())
+	overLimit.Write(makeEntry("000000", "100644", "A", "gen/extra.txt"))
+	if _, ok := parseDiffTreeForTargetedRestore(overLimit.Bytes(), nil, maxTargetedRestorePaths); ok {
+		t.Fatal("expected > 512 paths to fall back to full restore")
+	}
+
+	var withExcludes bytes.Buffer
+	withExcludes.Write(makeEntry("100644", "000000", "D", "keep_excluded/a.txt"))
+	withExcludes.Write(makeEntry("100644", "100644", "M", "src/main.go"))
+	withExcludes.Write(makeEntry("100644", "000000", "D", "added.txt"))
+	plan, ok = parseDiffTreeForTargetedRestore(withExcludes.Bytes(), []string{"keep_excluded"}, maxTargetedRestorePaths)
+	if !ok {
+		t.Fatal("expected valid plan with excluded path filtered")
+	}
+	if !slices.Equal(plan.toDelete, []string{"added.txt"}) || !slices.Equal(plan.toRestore, []string{"src/main.go"}) {
+		t.Fatalf("plan = %+v, want toDelete=[added.txt] toRestore=[src/main.go]", plan)
+	}
+
+	unsafeCases := map[string][]byte{
+		"submodule":       makeEntry("160000", "160000", "M", "deps/sub"),
+		"type_change":     makeEntry("100644", "120000", "T", "link.txt"),
+		"gitignore":       makeEntry("100644", "100644", "M", ".gitignore"),
+		"traversal":       makeEntry("100644", "000000", "D", "../escape.txt"),
+		"dotgit":          makeEntry("100644", "000000", "D", ".git/config"),
+		"prefix_conflict": append(makeEntry("100644", "000000", "D", "dir/child.txt"), makeEntry("000000", "100644", "A", "dir")...),
+	}
+	for name, raw := range unsafeCases {
+		if _, ok := parseDiffTreeForTargetedRestore(raw, nil, maxTargetedRestorePaths); ok {
+			t.Errorf("case %s: expected fallback (ok=false), got ok=true", name)
+		}
+	}
+}
+
+func TestTargetedRestoreAndLargeFallbackProduceExactWorkingTree(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("targeted rollback within 512 paths skips full git clean and preserves excludes and index", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		privateDir := filepath.Join(repo, ".private_state")
+		store := NewStore(privateDir)
+
+		writeTestFile(t, filepath.Join(repo, "keep.txt"), "baseline keep\n")
+		writeTestFile(t, filepath.Join(repo, "delete_me_later.txt"), "will be deleted\n")
+		runTestGit(t, repo, "add", "keep.txt", "delete_me_later.txt")
+		runTestGit(t, repo, "commit", "-m", "add tracked files")
+
+		writeTestFile(t, filepath.Join(privateDir, "secret.txt"), "private v1\n")
+		writeTestFile(t, filepath.Join(repo, "excluded_dir", "note.txt"), "excluded v1\n")
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "targeted-thread", "excluded_dir")
+
+		writeTestFile(t, filepath.Join(repo, "keep.txt"), "modified\n")
+		if err := os.Remove(filepath.Join(repo, "delete_me_later.txt")); err != nil {
+			t.Fatalf("remove delete_me_later.txt: %v", err)
+		}
+		writeTestFile(t, filepath.Join(repo, "nested", "new_file.txt"), "new untracked\n")
+		writeTestFile(t, filepath.Join(privateDir, "secret.txt"), "private v2\n")
+		writeTestFile(t, filepath.Join(repo, "excluded_dir", "note.txt"), "excluded v2\n")
+		emptyUntrackedDir := filepath.Join(repo, "empty_untracked_dir")
+		if err := os.MkdirAll(emptyUntrackedDir, 0o755); err != nil {
+			t.Fatalf("mkdir empty_untracked_dir: %v", err)
+		}
+
+		indexBefore, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+		if err != nil {
+			t.Fatalf("read .git/index: %v", err)
+		}
+
+		if err := store.RestoreRef(ctx, repo, cp0.Ref, WithRestoreExcludePaths("excluded_dir")); err != nil {
+			t.Fatalf("RestoreRef targeted: %v", err)
+		}
+
+		if got := readTestFile(t, filepath.Join(repo, "keep.txt")); got != "baseline keep\n" {
+			t.Fatalf("keep.txt = %q, want baseline keep", got)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "delete_me_later.txt")); got != "will be deleted\n" {
+			t.Fatalf("delete_me_later.txt = %q, want restored", got)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "nested", "new_file.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected nested/new_file.txt deleted, stat err = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "nested")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected empty parent dir nested pruned, stat err = %v", err)
+		}
+		if _, err := os.Stat(emptyUntrackedDir); err != nil {
+			t.Fatalf("expected targeted restore to skip full git clean -fd (empty_untracked_dir should remain), stat err = %v", err)
+		}
+		if got := readTestFile(t, filepath.Join(privateDir, "secret.txt")); got != "private v2\n" {
+			t.Fatalf("private file mutated = %q, want private v2", got)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "excluded_dir", "note.txt")); got != "excluded v2\n" {
+			t.Fatalf("excluded file mutated = %q, want excluded v2", got)
+		}
+		indexAfter, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+		if err != nil {
+			t.Fatalf("read .git/index after: %v", err)
+		}
+		if !bytes.Equal(indexBefore, indexAfter) {
+			t.Fatal("targeted RestoreRef must not mutate user's .git/index")
+		}
+	})
+
+	t.Run("rollback exceeding 512 paths falls back cleanly to full-tree restore", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		store := NewStore()
+
+		writeTestFile(t, filepath.Join(repo, "keep.log"), "ignored stays\n")
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "large-thread")
+
+		writeTestFile(t, filepath.Join(repo, "README.md"), "edited before big refactor\n")
+		for i := range maxTargetedRestorePaths + 8 {
+			writeTestFile(t, filepath.Join(repo, "bulk", fmt.Sprintf("f_%04d.txt", i)), "generated\n")
+		}
+
+		if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+			t.Fatalf("RestoreRef >512 fallback: %v", err)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+			t.Fatalf("README.md = %q, want baseline", got)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "bulk")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected bulk directory cleaned by fallback restore, stat err = %v", err)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "keep.log")); got != "ignored stays\n" {
+			t.Fatalf("ignored keep.log = %q, want preserved", got)
+		}
+	})
+
+	t.Run("file replaced by directory falls back cleanly to full-tree restore", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		store := NewStore()
+
+		writeTestFile(t, filepath.Join(repo, "entry"), "regular file\n")
+		runTestGit(t, repo, "add", "entry")
+		runTestGit(t, repo, "commit", "-m", "add entry")
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "type-conflict-thread")
+
+		if err := os.Remove(filepath.Join(repo, "entry")); err != nil {
+			t.Fatalf("remove entry: %v", err)
+		}
+		writeTestFile(t, filepath.Join(repo, "entry", "nested.txt"), "now a directory\n")
+
+		if err := store.RestoreRef(ctx, repo, cp0.Ref); err != nil {
+			t.Fatalf("RestoreRef type conflict fallback: %v", err)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "entry")); got != "regular file\n" {
+			t.Fatalf("entry = %q, want regular file", got)
+		}
+	})
+}
+
+func TestReadDiffFileContentsAcrossSourcesAndGuardrails(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	store := NewStore()
+
+	writeTestFile(t, filepath.Join(repo, "app.go"), "package main\n\nfunc main() {}\n")
+	writeTestFile(t, filepath.Join(repo, "img.bin"), "abc\x00def")
+	runTestGit(t, repo, "add", "app.go", "img.bin")
+	runTestGit(t, repo, "commit", "-m", "add app and bin")
+	headSHA := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+
+	cp0 := mustCaptureBaseline(t, ctx, store, repo, "diff-content-thread")
+	writeTestFile(t, filepath.Join(repo, "app.go"), "package main\n\nfunc main() { println(1) }\n")
+	cp1 := mustCaptureTurn(t, ctx, store, repo, "diff-content-thread", 1)
+
+	writeTestFile(t, filepath.Join(repo, "app.go"), "package main\r\n\r\nfunc main() { println(2) }\r\n")
+
+	fromHead, err := ReadDiffFileContents(ctx, repo, headSHA, "app.go")
+	if err != nil {
+		t.Fatalf("ReadDiffFileContents(HEAD): %v", err)
+	}
+	if !slices.Equal(fromHead.Lines, []string{"package main", "", "func main() {}"}) {
+		t.Fatalf("HEAD lines = %q", fromHead.Lines)
+	}
+
+	fromCP, err := ReadDiffFileContents(ctx, repo, cp1.CommitOID, "app.go")
+	if err != nil {
+		t.Fatalf("ReadDiffFileContents(cp1): %v", err)
+	}
+	if !slices.Equal(fromCP.Lines, []string{"package main", "", "func main() { println(1) }"}) {
+		t.Fatalf("cp1 lines = %q", fromCP.Lines)
+	}
+	_ = cp0
+
+	fromWorking, err := ReadDiffFileContents(ctx, repo, "WORKING", "app.go")
+	if err != nil {
+		t.Fatalf("ReadDiffFileContents(WORKING): %v", err)
+	}
+	if !slices.Equal(fromWorking.Lines, []string{"package main", "", "func main() { println(2) }"}) {
+		t.Fatalf("WORKING lines = %q", fromWorking.Lines)
+	}
+
+	binWorking, err := ReadDiffFileContents(ctx, repo, "WORKING", "img.bin")
+	if err != nil || !binWorking.Binary || len(binWorking.Lines) != 0 {
+		t.Fatalf("binary WORKING = (%+v, %v), want Binary=true", binWorking, err)
+	}
+	binCommit, err := ReadDiffFileContents(ctx, repo, headSHA, "img.bin")
+	if err != nil || !binCommit.Binary || len(binCommit.Lines) != 0 {
+		t.Fatalf("binary commit = (%+v, %v), want Binary=true", binCommit, err)
+	}
+
+	largePath := filepath.Join(repo, "large.txt")
+	if err := os.WriteFile(largePath, bytes.Repeat([]byte("a"), DefaultMaxDiffFileBytes+16), 0o644); err != nil {
+		t.Fatalf("write large.txt: %v", err)
+	}
+	largeRes, err := ReadDiffFileContents(ctx, repo, "WORKING", "large.txt")
+	if err != nil || !largeRes.Truncated || len(largeRes.Lines) != 0 {
+		t.Fatalf("large WORKING = (%+v, %v), want Truncated=true", largeRes, err)
+	}
+
+	if _, err := ReadDiffFileContents(ctx, repo, "WORKING", "../escape.txt"); err == nil {
+		t.Fatal("expected path traversal error")
+	}
+}

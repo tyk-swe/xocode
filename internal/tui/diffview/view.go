@@ -13,10 +13,34 @@ import (
 )
 
 const (
-	listMinWidth = 100
-	listWidth    = 36
-	listGap      = 1
+	listMinWidth       = 100
+	listWidth          = 36
+	listGap            = 1
+	DefaultExpandLines = 20
 )
+
+type ExpandDirection uint8
+
+const (
+	ExpandAround ExpandDirection = iota
+	ExpandUp
+	ExpandDown
+	ExpandAll
+)
+
+type ExpandTarget struct {
+	FileIndex int
+	FilePath  string
+	HunkIndex int
+	Direction ExpandDirection
+	CanExpand bool
+	HasLines  bool
+}
+
+type hunkRef struct {
+	file int
+	hunk int
+}
 
 type SplitToggleResult uint8
 
@@ -28,6 +52,7 @@ const (
 
 type View struct {
 	locations      map[int]location
+	rowHunks       map[int]hunkRef
 	anchor, cursor int
 	selecting      bool
 	palette        ui.Palette
@@ -170,6 +195,20 @@ func (v View) Key(key string) (View, bool) {
 		v.listHidden = !v.listHidden
 		v.listAutoHidden = false
 		return v.layout(), true
+	case "x":
+		target := v.ExpandTarget()
+		if !target.CanExpand || !target.HasLines {
+			return v, false
+		}
+		next, _ := v.ExpandContext(target.FileIndex, target.HunkIndex, target.Direction, DefaultExpandLines)
+		return next, true
+	case "X":
+		target := v.ExpandTarget()
+		if !target.CanExpand || !target.HasLines {
+			return v, false
+		}
+		next, _ := v.ExpandContext(target.FileIndex, target.HunkIndex, ExpandAll, 0)
+		return next, true
 	default:
 		return v, false
 	}
@@ -300,6 +339,7 @@ func (v View) layout() View {
 
 func (v View) layoutRows() View {
 	v.locations = make(map[int]location)
+	v.rowHunks = make(map[int]hunkRef)
 	v.lineRows = make(map[lineKey]int)
 	var rows []bodyRow
 	var fileStarts, hunkStarts []int
@@ -325,11 +365,14 @@ func (v View) layoutRows() View {
 			hasActive:  hasActive && activeKey.file == i && activeKey.hunk >= 0,
 		}
 		rec := rowRecorder{
-			markLocation: func(row int, line Line) {
-				v.locations[start+1+row] = location{i, line}
+			markLocation: func(row, hunkIdx, lineIdx int, line Line) {
+				v.locations[start+1+row] = location{file: i, hunk: hunkIdx, lineIdx: lineIdx, line: line}
 			},
 			markLine: func(hunkIdx, lineIdx, row int) {
 				v.lineRows[lineKey{file: i, hunk: hunkIdx, line: lineIdx}] = start + 1 + row
+			},
+			markHunk: func(hunkIdx, row int) {
+				v.rowHunks[start+1+row] = hunkRef{file: i, hunk: hunkIdx}
 			},
 		}
 		hunkRows, hunks := buildHunkRows(v.palette, file, width, opts, rec)
@@ -346,6 +389,390 @@ func (v View) layoutRows() View {
 		}
 	}
 	return v
+}
+
+func fileCanExpand(file File) bool {
+	if file.Binary || file.Truncated || file.Snippet || file.ExpandDisabled || file.Status == checkpoint.FileDeleted {
+		return false
+	}
+	return len(file.Hunks) > 0
+}
+
+func (v View) ExpandTarget() ExpandTarget {
+	if len(v.files) == 0 {
+		return ExpandTarget{}
+	}
+	fileIdx := v.selected
+	hunkIdx := 0
+	dir := ExpandAround
+	if v.cursor >= 0 {
+		if at, ok := v.locations[v.cursor]; ok && at.file >= 0 && at.file < len(v.files) {
+			fileIdx = at.file
+			hunkIdx = at.hunk
+			file := v.files[fileIdx]
+			if hunkIdx >= 0 && hunkIdx < len(file.Hunks) {
+				hunk := file.Hunks[hunkIdx]
+				switch {
+				case len(hunk.Lines) > 1 && at.lineIdx == 0:
+					dir = ExpandUp
+				case len(hunk.Lines) > 1 && at.lineIdx == len(hunk.Lines)-1:
+					dir = ExpandDown
+				}
+			}
+		}
+	} else {
+		found := false
+		for i := v.offset; i < min(len(v.rows), v.offset+max(v.height, 1)); i++ {
+			if ref, ok := v.rowHunks[i]; ok && ref.file == fileIdx {
+				hunkIdx = ref.hunk
+				found = true
+				break
+			}
+			if at, ok := v.locations[i]; ok && at.file == fileIdx {
+				hunkIdx = at.hunk
+				found = true
+				break
+			}
+		}
+		if !found && fileIdx >= 0 && fileIdx < len(v.files) {
+			hunkIdx = 0
+		}
+	}
+	if fileIdx < 0 || fileIdx >= len(v.files) {
+		return ExpandTarget{}
+	}
+	file := v.files[fileIdx]
+	canExpand := fileCanExpand(file)
+	return ExpandTarget{
+		FileIndex: fileIdx,
+		FilePath:  file.Path,
+		HunkIndex: min(max(hunkIdx, 0), max(len(file.Hunks)-1, 0)),
+		Direction: dir,
+		CanExpand: canExpand,
+		HasLines:  canExpand && len(file.FullLines) > 0,
+	}
+}
+
+func (v View) WithFileLines(fileIdx int, lines []string) View {
+	if fileIdx < 0 || fileIdx >= len(v.files) {
+		return v
+	}
+	nextFiles := slices.Clone(v.files)
+	file := nextFiles[fileIdx]
+	file.FullLines = slices.Clone(lines)
+	nextFiles[fileIdx] = file
+	v.files = nextFiles
+	return v
+}
+
+func (v View) DisableFileExpand(fileIdx int) View {
+	if fileIdx < 0 || fileIdx >= len(v.files) {
+		return v
+	}
+	nextFiles := slices.Clone(v.files)
+	file := nextFiles[fileIdx]
+	file.ExpandDisabled = true
+	nextFiles[fileIdx] = file
+	v.files = nextFiles
+	return v
+}
+
+func (v View) ExpandContext(fileIdx, hunkIdx int, dir ExpandDirection, count int) (View, bool) {
+	if fileIdx < 0 || fileIdx >= len(v.files) {
+		return v, false
+	}
+	file := v.files[fileIdx]
+	if !fileCanExpand(file) || len(file.FullLines) == 0 || hunkIdx < 0 || hunkIdx >= len(file.Hunks) {
+		return v, false
+	}
+
+	nextHunks, changed := expandFileHunks(file.Hunks, file.FullLines, hunkIdx, dir, count)
+	if !changed {
+		return v, false
+	}
+
+	cursorLoc, hasCursor := v.locations[v.cursor]
+	anchorLoc, hasAnchor := v.locations[v.anchor]
+	wasSelecting := v.selecting
+	oldCursor := v.cursor
+	oldOffset := v.offset
+
+	nextFiles := slices.Clone(v.files)
+	file.Hunks = nextHunks
+	nextFiles[fileIdx] = file
+	v.files = nextFiles
+
+	if v.searchQuery != "" {
+		v.matches = v.findMatches(v.searchQuery)
+		if len(v.matches) == 0 {
+			v.matchIndex = -1
+		} else if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
+			v.matchIndex = 0
+		}
+	}
+
+	v = v.layout()
+
+	newCursor := -1
+	if hasCursor && oldCursor >= 0 {
+		newCursor = findMatchingLocationRow(v.locations, cursorLoc)
+	}
+	newAnchor := -1
+	if wasSelecting && hasAnchor {
+		newAnchor = findMatchingLocationRow(v.locations, anchorLoc)
+	}
+	if wasSelecting && newAnchor >= 0 && newCursor >= 0 {
+		v.selecting = true
+		v.anchor = newAnchor
+		v.cursor = newCursor
+	} else if newCursor >= 0 {
+		v.cursor = newCursor
+	}
+	if newCursor >= 0 && oldCursor >= 0 {
+		v.offset = v.clampOffset(oldOffset + (newCursor - oldCursor))
+	} else {
+		v.offset = v.clampOffset(oldOffset)
+	}
+	return v, true
+}
+
+func findMatchingLocationRow(locations map[int]location, target location) int {
+	best := -1
+	for row, loc := range locations {
+		if loc.file != target.file || loc.line.Op != target.line.Op {
+			continue
+		}
+		if loc.line.Old == target.line.Old && loc.line.Number == target.line.Number {
+			if best < 0 || row < best {
+				best = row
+			}
+		}
+	}
+	return best
+}
+
+func hunkOldBefore(h Hunk) int {
+	if h.OldCount == 0 {
+		return h.OldStart
+	}
+	return h.OldStart - 1
+}
+
+func hunkOldEnd(h Hunk) int {
+	if h.OldCount == 0 {
+		return h.OldStart
+	}
+	return h.OldStart + h.OldCount - 1
+}
+
+func hunkNewBefore(h Hunk) int {
+	if h.NewCount == 0 {
+		return h.NewStart
+	}
+	return h.NewStart - 1
+}
+
+func hunkNewEnd(h Hunk) int {
+	if h.NewCount == 0 {
+		return h.NewStart
+	}
+	return h.NewStart + h.NewCount - 1
+}
+
+func formatExpandedHunkHeader(h Hunk) string {
+	suffix := ""
+	if idx := strings.Index(h.Header, "@@"); idx >= 0 {
+		rest := h.Header[idx+2:]
+		if end := strings.Index(rest, "@@"); end >= 0 {
+			suffix = rest[end+2:]
+		}
+	}
+	return fmt.Sprintf("@@ -%d,%d +%d,%d @@%s", h.OldStart, h.OldCount, h.NewStart, h.NewCount, suffix)
+}
+
+func buildContextLines(fullLines []string, startNew, endNew, startOld int) []Line {
+	if endNew < startNew || startNew < 1 || endNew > len(fullLines) {
+		return nil
+	}
+	out := make([]Line, 0, endNew-startNew+1)
+	for n := startNew; n <= endNew; n++ {
+		out = append(out, Line{
+			Old:    startOld + (n - startNew),
+			Op:     Context,
+			Number: n,
+			Text:   fullLines[n-1],
+		})
+	}
+	return out
+}
+
+func prependContextToHunk(h Hunk, fullLines []string, startNew, endNew int) Hunk {
+	count := endNew - startNew + 1
+	if count <= 0 {
+		return h
+	}
+	oldBefore := hunkOldBefore(h)
+	startOld := oldBefore - count + 1
+	if startOld < 1 {
+		shift := 1 - startOld
+		startOld = 1
+		startNew += shift
+		count = endNew - startNew + 1
+		if count <= 0 {
+			return h
+		}
+	}
+	added := buildContextLines(fullLines, startNew, endNew, startOld)
+	if len(added) == 0 {
+		return h
+	}
+	h.Lines = slices.Concat(added, h.Lines)
+	if h.OldCount == 0 {
+		h.OldStart = startOld
+	} else {
+		h.OldStart -= len(added)
+	}
+	h.OldCount += len(added)
+	if h.NewCount == 0 {
+		h.NewStart = startNew
+	} else {
+		h.NewStart -= len(added)
+	}
+	h.NewCount += len(added)
+	h.Header = formatExpandedHunkHeader(h)
+	return h
+}
+
+func appendContextToHunk(h Hunk, fullLines []string, startNew, endNew int) Hunk {
+	count := endNew - startNew + 1
+	if count <= 0 {
+		return h
+	}
+	startOld := hunkOldEnd(h) + 1
+	added := buildContextLines(fullLines, startNew, endNew, startOld)
+	if len(added) == 0 {
+		return h
+	}
+	h.Lines = slices.Concat(h.Lines, added)
+	if h.OldCount == 0 {
+		h.OldStart = startOld
+	}
+	h.OldCount += len(added)
+	if h.NewCount == 0 {
+		h.NewStart = startNew
+	}
+	h.NewCount += len(added)
+	h.Header = formatExpandedHunkHeader(h)
+	return h
+}
+
+func mergeAdjacentHunks(hunks []Hunk) []Hunk {
+	if len(hunks) < 2 {
+		return hunks
+	}
+	out := make([]Hunk, 0, len(hunks))
+	out = append(out, hunks[0])
+	for i := 1; i < len(hunks); i++ {
+		prev := out[len(out)-1]
+		curr := hunks[i]
+		if hunkNewEnd(prev) >= hunkNewBefore(curr) {
+			prev.Lines = slices.Concat(prev.Lines, curr.Lines)
+			prev.OldCount += curr.OldCount
+			prev.NewCount += curr.NewCount
+			prev.Header = formatExpandedHunkHeader(prev)
+			out[len(out)-1] = prev
+			continue
+		}
+		out = append(out, curr)
+	}
+	return out
+}
+
+func expandFileHunks(hunks []Hunk, fullLines []string, hunkIdx int, dir ExpandDirection, count int) ([]Hunk, bool) {
+	if len(hunks) == 0 || len(fullLines) == 0 {
+		return hunks, false
+	}
+	next := slices.Clone(hunks)
+	totalLines := len(fullLines)
+
+	if dir == ExpandAll {
+		changed := false
+		if startBefore := hunkNewBefore(next[0]); startBefore >= 1 {
+			next[0] = prependContextToHunk(next[0], fullLines, 1, startBefore)
+			changed = true
+		}
+		for i := 0; i < len(next)-1; i++ {
+			gapStart := hunkNewEnd(next[i]) + 1
+			gapEnd := hunkNewBefore(next[i+1])
+			if gapStart <= gapEnd && gapEnd <= totalLines {
+				next[i] = appendContextToHunk(next[i], fullLines, gapStart, gapEnd)
+				changed = true
+			}
+		}
+		last := len(next) - 1
+		if afterStart := hunkNewEnd(next[last]) + 1; afterStart <= totalLines {
+			next[last] = appendContextToHunk(next[last], fullLines, afterStart, totalLines)
+			changed = true
+		}
+		if !changed {
+			return hunks, false
+		}
+		return mergeAdjacentHunks(next), true
+	}
+
+	if count <= 0 {
+		count = DefaultExpandLines
+	}
+	expandAbove := func(idx int) bool {
+		minNew := 1
+		if idx > 0 {
+			minNew = hunkNewEnd(next[idx-1]) + 1
+		}
+		endNew := min(hunkNewBefore(next[idx]), totalLines)
+		if endNew < minNew {
+			return false
+		}
+		startNew := max(minNew, endNew-count+1)
+		before := len(next[idx].Lines)
+		next[idx] = prependContextToHunk(next[idx], fullLines, startNew, endNew)
+		return len(next[idx].Lines) > before
+	}
+	expandBelow := func(idx int) bool {
+		maxNew := totalLines
+		if idx+1 < len(next) {
+			maxNew = min(hunkNewBefore(next[idx+1]), totalLines)
+		}
+		startNew := hunkNewEnd(next[idx]) + 1
+		if startNew > maxNew {
+			return false
+		}
+		endNew := min(maxNew, startNew+count-1)
+		before := len(next[idx].Lines)
+		next[idx] = appendContextToHunk(next[idx], fullLines, startNew, endNew)
+		return len(next[idx].Lines) > before
+	}
+
+	changed := false
+	switch dir {
+	case ExpandUp:
+		changed = expandAbove(hunkIdx)
+		if !changed {
+			changed = expandBelow(hunkIdx)
+		}
+	case ExpandDown:
+		changed = expandBelow(hunkIdx)
+		if !changed {
+			changed = expandAbove(hunkIdx)
+		}
+	default:
+		up := expandAbove(hunkIdx)
+		down := expandBelow(hunkIdx)
+		changed = up || down
+	}
+	if !changed {
+		return hunks, false
+	}
+	return mergeAdjacentHunks(next), true
 }
 
 func (v View) fileHeader(file File, width int, activeMatch bool) string {

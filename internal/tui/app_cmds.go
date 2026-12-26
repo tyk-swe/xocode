@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/tui/diffview"
 	"github.com/tyk-swe/xocode/internal/usage"
 )
 
@@ -156,6 +157,17 @@ type (
 		source    diffSource
 		requestID uint64
 		diff      *checkpoint.DiffResult
+		err       error
+	}
+	diffFileContentsMsg struct {
+		threadID  domain.ThreadID
+		requestID uint64
+		fileIdx   int
+		filePath  string
+		hunkIdx   int
+		dir       diffview.ExpandDirection
+		count     int
+		contents  checkpoint.DiffFileContents
 		err       error
 	}
 	commitsLoadedMsg struct {

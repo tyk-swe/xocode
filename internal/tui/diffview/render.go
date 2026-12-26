@@ -74,8 +74,9 @@ type renderOptions struct {
 }
 
 type rowRecorder struct {
-	markLocation func(row int, line Line)
+	markLocation func(row, hunkIdx, lineIdx int, line Line)
 	markLine     func(hunkIdx, lineIdx, row int)
+	markHunk     func(hunkIdx, row int)
 }
 
 func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []int) {
@@ -103,7 +104,11 @@ func buildHunkRows(palette ui.Palette, file File, width int, opts renderOptions,
 	useSplit := opts.split && width >= splitMinWidth
 	band := ui.Fg(palette.Diff.Hunk).Background(palette.Panel).Width(width)
 	for hunkIdx, hunk := range file.Hunks {
-		starts = append(starts, len(rows))
+		hunkRow := len(rows)
+		starts = append(starts, hunkRow)
+		if rec.markHunk != nil {
+			rec.markHunk(hunkIdx, hunkRow)
+		}
 		if !file.Snippet {
 			rows = append(rows, bodyRow{kind: rowRaw, raw: band.Render(ui.Truncate(" "+strings.TrimSpace(hunk.Header), width))})
 		}
@@ -112,9 +117,9 @@ func buildHunkRows(palette ui.Palette, file File, width int, opts renderOptions,
 		if opts.hasActive && opts.activeHunk == hunkIdx {
 			activeLine = opts.activeLine
 		}
-		markLoc := func(i int, line Line) {
+		markLoc := func(i, lineIdx int, line Line) {
 			if rec.markLocation != nil {
-				rec.markLocation(baseRow+i, line)
+				rec.markLocation(baseRow+i, hunkIdx, lineIdx, line)
 			}
 		}
 		markLine := func(lineIdx, i int) {
@@ -156,7 +161,7 @@ func colorsForOp(palette ui.Palette, op Op) rowColors {
 	}
 }
 
-func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, activeLine int, mark func(int, Line), markLine func(int, int)) []bodyRow {
+func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, activeLine int, mark func(int, int, Line), markLine func(int, int)) []bodyRow {
 	before := highlightSide(palette, language, hunk, Added)
 	after := highlightSide(palette, language, hunk, Removed)
 	gutterWidth := 0
@@ -177,7 +182,7 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 			if wrapIdx == 0 && markLine != nil {
 				markLine(i, len(rows))
 			}
-			mark(len(rows), line)
+			mark(len(rows), i, line)
 			rows = append(rows, bodyRow{
 				kind: rowUnified,
 				cell: rowCell{
@@ -197,7 +202,7 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 	return rows
 }
 
-func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, activeLine int, mark func(int, Line), markLine func(int, int)) []bodyRow {
+func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, activeLine int, mark func(int, int, Line), markLine func(int, int)) []bodyRow {
 	before := highlightSide(palette, language, hunk, Added)
 	after := highlightSide(palette, language, hunk, Removed)
 	leftWidth := (width - 1) / 2
@@ -270,9 +275,9 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 				rightCell = &cell
 			}
 			if rightIdx >= 0 {
-				mark(rowIdx, hunk.Lines[rightIdx])
+				mark(rowIdx, rightIdx, hunk.Lines[rightIdx])
 			} else if leftIdx >= 0 {
-				mark(rowIdx, hunk.Lines[leftIdx])
+				mark(rowIdx, leftIdx, hunk.Lines[leftIdx])
 			}
 			rows = append(rows, bodyRow{
 				kind:       rowSplit,

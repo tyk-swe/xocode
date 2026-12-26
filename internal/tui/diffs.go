@@ -50,6 +50,7 @@ type diffScreen struct {
 	failure          string
 	revision         string
 	requestID        uint64
+	contentRef       string
 	ignoreWhitespace bool
 	searching        bool
 	searchInput      textinput.Model
@@ -180,12 +181,13 @@ func (m Model) applyDiff(msg diffLoadedMsg) Model {
 		return m
 	}
 	next := *m.diff
-	next.loaded, next.failure, next.truncated = true, "", false
+	next.loaded, next.failure, next.truncated, next.contentRef = true, "", false, ""
 	var files []diffview.File
 	err := msg.err
 	if err == nil && msg.diff != nil {
 		files, err = diffview.Files(*msg.diff)
 		next.truncated = msg.diff.Truncated
+		next.contentRef = diffContentRef(*msg.diff)
 	}
 	if err != nil {
 		next.failure = formatError(err)
@@ -194,6 +196,84 @@ func (m Model) applyDiff(msg diffLoadedMsg) Model {
 	m.diff = &next
 	m.bumpDomain(domainDiff)
 	return m
+}
+
+func diffContentRef(result checkpoint.DiffResult) string {
+	if result.ToCommit != "" {
+		return result.ToCommit
+	}
+	if result.ToRef == "WORKING" {
+		return "WORKING"
+	}
+	return ""
+}
+
+func (m Model) expandDiffContext(expandAll bool) (Model, tea.Cmd) {
+	if m.diff == nil || !m.diff.loaded || m.diff.failure != "" {
+		return m, nil
+	}
+	target := m.diff.view.ExpandTarget()
+	if !target.CanExpand {
+		return m, m.setToast(toastInfo, "Context expansion is unavailable for this file")
+	}
+	dir := target.Direction
+	count := diffview.DefaultExpandLines
+	if expandAll {
+		dir = diffview.ExpandAll
+		count = 0
+	}
+	if target.HasLines {
+		nextView, changed := m.diff.view.ExpandContext(target.FileIndex, target.HunkIndex, dir, count)
+		if !changed {
+			return m, nil
+		}
+		m = m.withDiffView(nextView)
+		m.bumpDomain(domainDiff)
+		return m, nil
+	}
+	workdir := m.activeWorkspaceDir()
+	contentRef := m.diff.contentRef
+	if workdir == "" || contentRef == "" {
+		return m, m.setToast(toastInfo, "Context expansion is unavailable for this diff")
+	}
+	threadID := m.activeThreadID
+	requestID := m.diff.requestID
+	git := m.workspaceGit
+	return m, m.backendCmd(func(ctx context.Context, _ Backend) tea.Msg {
+		contents, err := git.ReadDiffFileContents(ctx, workdir, contentRef, target.FilePath)
+		return diffFileContentsMsg{
+			threadID:  threadID,
+			requestID: requestID,
+			fileIdx:   target.FileIndex,
+			filePath:  target.FilePath,
+			hunkIdx:   target.HunkIndex,
+			dir:       dir,
+			count:     count,
+			contents:  contents,
+			err:       err,
+		}
+	})
+}
+
+func (m Model) applyDiffFileContents(msg diffFileContentsMsg) (Model, tea.Cmd) {
+	if m.diff == nil || msg.threadID != m.activeThreadID || msg.requestID != m.diff.requestID {
+		return m, nil
+	}
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("Context expansion failed", msg.err))
+	}
+	if msg.contents.Binary || msg.contents.Truncated {
+		m = m.withDiffView(m.diff.view.DisableFileExpand(msg.fileIdx))
+		m.bumpDomain(domainDiff)
+		return m, m.setToast(toastInfo, "Context expansion is unavailable for binary or large files")
+	}
+	view := m.diff.view.WithFileLines(msg.fileIdx, msg.contents.Lines)
+	if expanded, ok := view.ExpandContext(msg.fileIdx, msg.hunkIdx, msg.dir, msg.count); ok {
+		view = expanded
+	}
+	m = m.withDiffView(view)
+	m.bumpDomain(domainDiff)
+	return m, nil
 }
 
 func diffRevision(projection *domain.ThreadProjection, source diffSource, vcsGen uint64) string {
@@ -338,6 +418,10 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m.revertTurn(checkpointOrdinal(cp))
 		}
 		return m, nil
+	case "x":
+		return m.expandDiffContext(false)
+	case "X":
+		return m.expandDiffContext(true)
 	}
 	if view, ok := m.diff.view.Key(key); ok {
 		return m.withDiffView(view), nil
@@ -693,6 +777,9 @@ func (m Model) diffHints(width int) string {
 			wsLabel = "show ws"
 		}
 		hints = append(hints, [2]string{"w", wsLabel})
+	}
+	if m.diff.contentRef != "" && m.diff.view.ExpandTarget().CanExpand {
+		hints = append(hints, [2]string{"x", "expand"})
 	}
 	hints = append(hints, [2]string{"n/p", "file"}, [2]string{"]/[", "hunk"}, [2]string{"s", "single file"})
 	parts := make([]string, len(hints))

@@ -570,6 +570,97 @@ func TestScrollClearsCursorWhenNotSelecting(t *testing.T) {
 	}
 }
 
+func TestContextExpansionUnifiedAndSplitPreservesCursorSearchAndSelection(t *testing.T) {
+	t.Parallel()
+	fullLines := make([]string, 30)
+	for i := range fullLines {
+		fullLines[i] = fmt.Sprintf("ctx_line_%02d", i+1)
+	}
+	fullLines[9] = "changed_ten_new"
+	fullLines[19] = "changed_twenty_new"
+	fullLines[4] = "needle_in_expanded_top"
+
+	diff := checkpoint.DiffResult{
+		Patch: patch("sample.go",
+			"@@ -9,3 +9,3 @@\n ctx_line_09\n-changed_ten_old\n+changed_ten_new\n ctx_line_11\n"+
+				"@@ -19,3 +19,3 @@\n ctx_line_19\n-changed_twenty_old\n+changed_twenty_new\n ctx_line_21\n"),
+	}
+
+	v := view(t, diff, 90, 40)
+	target := v.ExpandTarget()
+	if !target.CanExpand || target.HasLines || target.FilePath != "sample.go" {
+		t.Fatalf("initial ExpandTarget = %+v, want CanExpand=true HasLines=false", target)
+	}
+	if _, handled := v.Key("x"); handled {
+		t.Fatal("x must return handled=false before file lines are loaded")
+	}
+
+	v = v.WithFileLines(0, fullLines)
+	// Place cursor on changed_ten_new, start selection, and activate search before expanding.
+	v, _ = v.Key("j")
+	v, _ = v.Key("j")
+	v, _ = v.Key("v")
+	beforeSel, err := v.Selection()
+	if err != nil || beforeSel.Code != "changed_ten_new" {
+		t.Fatalf("before selection = %+v, err=%v", beforeSel, err)
+	}
+	v = v.Search("needle_in_expanded_top")
+	if _, _, total := v.SearchStatus(); total != 0 {
+		t.Fatalf("expected 0 matches before expansion, got %d", total)
+	}
+
+	expanded, ok := v.Key("x")
+	if !ok {
+		t.Fatal("expected x to expand context once file lines are loaded")
+	}
+	plain := strings.Join(rows(expanded), "\n")
+	for _, want := range []string{"ctx_line_01", "needle_in_expanded_top", "ctx_line_15", "changed_twenty_new"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q in expanded unified view:\n%s", want, plain)
+		}
+	}
+	if _, _, total := expanded.SearchStatus(); total != 1 {
+		t.Fatalf("expected search to find newly expanded match, got total=%d", total)
+	}
+	afterSel, err := expanded.Selection()
+	if err != nil || afterSel.Code != "changed_ten_new" {
+		t.Fatalf("selection after expand = %+v (err=%v), want changed_ten_new", afterSel, err)
+	}
+
+	// Expand remaining trailing lines with X and verify split mode renders expanded context on both sides.
+	fullView, ok := expanded.Key("X")
+	if !ok {
+		t.Fatal("expected X to expand all remaining lines")
+	}
+	splitView, _ := fullView.Key("S")
+	splitPlain := strings.Join(rows(splitView), "\n")
+	for _, want := range []string{"ctx_line_01", "ctx_line_30", "│"} {
+		if !strings.Contains(splitPlain, want) {
+			t.Fatalf("expected %q in expanded split view:\n%s", want, splitPlain)
+		}
+	}
+}
+
+func TestContextExpansionDisabledForBinaryTruncatedDeletedAndSnippets(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		file File
+	}{
+		{name: "binary", file: File{Path: "a.bin", Binary: true, Hunks: []Hunk{{Header: "@@ -1 +1 @@"}}}},
+		{name: "truncated", file: File{Path: "big.go", Truncated: true, Hunks: []Hunk{{Header: "@@ -1 +1 @@"}}}},
+		{name: "deleted", file: File{Path: "old.go", Status: checkpoint.FileDeleted, Hunks: []Hunk{{Header: "@@ -1 +0,0 @@"}}}},
+		{name: "snippet", file: File{Path: "edit.go", Snippet: true, Hunks: []Hunk{{Header: "@@ -1 +1 @@"}}}},
+		{name: "empty_hunks", file: File{Path: "empty.go"}},
+	}
+	for _, tc := range cases {
+		v := New(ui.Dark()).Resize(80, 12).WithFiles([]File{tc.file})
+		if target := v.ExpandTarget(); target.CanExpand {
+			t.Errorf("%s: expected CanExpand=false, got %+v", tc.name, target)
+		}
+	}
+}
+
 func TestSearchRevealSetsCursorAndClearSearchPreservesIt(t *testing.T) {
 	t.Parallel()
 	diff := checkpoint.DiffResult{
