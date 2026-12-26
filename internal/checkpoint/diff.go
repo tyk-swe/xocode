@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,8 +16,10 @@ import (
 )
 
 const (
-	DefaultMaxPatchBytes = 10 * 1024 * 1024
-	diffTruncatedMarker  = "\n... (diff truncated)\n"
+	DefaultMaxPatchBytes    = 10 * 1024 * 1024
+	DefaultMaxDiffFileBytes = 2 * 1024 * 1024
+	diffTruncatedMarker     = "\n... (diff truncated)\n"
+	binaryCheckBytes        = 8000
 )
 
 type FileChangeStatus string
@@ -47,6 +52,94 @@ type DiffResult struct {
 	TotalDeletions  int            `json:"total_deletions"`
 	Patch           string         `json:"patch"`
 	Truncated       bool           `json:"truncated,omitempty"`
+}
+
+type DiffFileContents struct {
+	Path      string   `json:"path"`
+	Lines     []string `json:"lines"`
+	Binary    bool     `json:"binary,omitempty"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+func ReadDiffFileContents(ctx context.Context, workdir, ref, filePath string) (DiffFileContents, error) {
+	relPath := cleanRelativePath(filePath)
+	if !isSafeRepoRelativePath(relPath) {
+		return DiffFileContents{}, fmt.Errorf("checkpoint: invalid file path %q", filePath)
+	}
+	dirs, err := resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
+	if err != nil {
+		return DiffFileContents{}, err
+	}
+	trimmedRef := strings.TrimSpace(ref)
+	if trimmedRef == "" || trimmedRef == "WORKING" {
+		fullPath, safe := safeRepoChildPath(dirs.repoRoot, relPath)
+		if !safe {
+			return DiffFileContents{}, fmt.Errorf("checkpoint: file path %q escapes repository root", filePath)
+		}
+		f, err := os.Open(fullPath)
+		if err != nil {
+			return DiffFileContents{}, err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return DiffFileContents{}, err
+		}
+		if info.IsDir() {
+			return DiffFileContents{}, fmt.Errorf("checkpoint: %q is a directory", relPath)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, DefaultMaxDiffFileBytes+1))
+		if err != nil {
+			return DiffFileContents{}, err
+		}
+		return buildDiffFileContents(relPath, data, len(data) > DefaultMaxDiffFileBytes), nil
+	}
+	if err := validateRefArg(trimmedRef); err != nil {
+		return DiffFileContents{}, err
+	}
+	res, err := runGit(ctx, gitExecOptions{
+		op:             "diff.file-contents",
+		dir:            dirs.repoRoot,
+		args:           []string{"--no-optional-locks", "cat-file", "blob", trimmedRef + ":" + relPath},
+		timeout:        defaultCommandTimeout,
+		maxStdoutBytes: DefaultMaxDiffFileBytes + 1,
+		truncateStdout: true,
+	})
+	if err != nil {
+		if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
+			return DiffFileContents{}, err
+		}
+		return DiffFileContents{}, fmt.Errorf("checkpoint: read %s at %s: %w", relPath, trimmedRef, err)
+	}
+	truncated := res.stdoutTruncated || len(res.stdout) > DefaultMaxDiffFileBytes
+	return buildDiffFileContents(relPath, res.stdout, truncated), nil
+}
+
+func buildDiffFileContents(relPath string, data []byte, truncated bool) DiffFileContents {
+	if truncated {
+		return DiffFileContents{Path: relPath, Truncated: true}
+	}
+	sample := data[:min(len(data), binaryCheckBytes)]
+	if bytes.IndexByte(sample, 0) >= 0 {
+		return DiffFileContents{Path: relPath, Binary: true}
+	}
+	return DiffFileContents{
+		Path:  relPath,
+		Lines: splitDiffFileLines(data),
+	}
+}
+
+func splitDiffFileLines(data []byte) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	trimmed := bytes.TrimSuffix(data, []byte{'\n'})
+	rawLines := bytes.Split(trimmed, []byte{'\n'})
+	lines := make([]string, len(rawLines))
+	for i, raw := range rawLines {
+		lines[i] = string(bytes.TrimSuffix(raw, []byte{'\r'}))
+	}
+	return lines
 }
 
 type DiffOption func(*diffConfig)

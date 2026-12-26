@@ -60,8 +60,10 @@ func Capture(files []File, path, side string, start, end int) (Selection, error)
 }
 
 type location struct {
-	file int
-	line Line
+	file    int
+	hunk    int
+	lineIdx int
+	line    Line
 }
 
 func (v View) ClearSelection() View { v.selecting = false; return v }

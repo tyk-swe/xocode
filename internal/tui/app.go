@@ -711,6 +711,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case diffLoadedMsg:
 		return m.applyDiff(msg), nil
 
+	case diffFileContentsMsg:
+		return m.applyDiffFileContents(msg)
+
 	case commitsLoadedMsg:
 		if msg.threadID == m.activeThreadID {
 			m.commits = msg.commits

@@ -152,6 +152,7 @@ type WorkspaceGit interface {
 	BranchDiff(ctx context.Context, workdir, baseRef string, ignoreWhitespace bool) (checkpoint.DiffResult, error)
 	RecentCommits(ctx context.Context, workdir string, limit int) ([]checkpoint.GitCommitSummary, error)
 	CommitDiff(ctx context.Context, workdir, sha string, ignoreWhitespace bool) (checkpoint.DiffResult, error)
+	ReadDiffFileContents(ctx context.Context, workdir, ref, path string) (checkpoint.DiffFileContents, error)
 }
 
 type checkpointGit struct{}
@@ -174,6 +175,10 @@ func (checkpointGit) RecentCommits(ctx context.Context, workdir string, limit in
 
 func (checkpointGit) CommitDiff(ctx context.Context, workdir, sha string, ignoreWhitespace bool) (checkpoint.DiffResult, error) {
 	return checkpoint.CommitDiff(ctx, workdir, sha, checkpoint.WithIgnoreWhitespace(ignoreWhitespace))
+}
+
+func (checkpointGit) ReadDiffFileContents(ctx context.Context, workdir, ref, path string) (checkpoint.DiffFileContents, error) {
+	return checkpoint.ReadDiffFileContents(ctx, workdir, ref, path)
 }
 
 type WorkspaceOperations interface {

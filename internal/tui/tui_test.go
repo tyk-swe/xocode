@@ -66,6 +66,9 @@ type fakeBackend struct {
 	branchDiff          checkpoint.DiffResult
 	recentCommits       []checkpoint.GitCommitSummary
 	commitDiffs         map[string]checkpoint.DiffResult
+	diffFileContents    map[string]checkpoint.DiffFileContents
+	diffFileHits        []string
+	failDiffFileContent error
 	gitStatus           checkpoint.WorkspaceGitStatus
 	usageLimits         []domain.RateLimitSnapshot
 	usageReports        map[usage.Window]usage.Report
@@ -1518,6 +1521,22 @@ func (f *fakeBackend) CommitDiff(_ context.Context, _, sha string, ignoreWhitesp
 		return d, nil
 	}
 	return checkpoint.DiffResult{ToRef: sha}, nil
+}
+
+func (f *fakeBackend) ReadDiffFileContents(_ context.Context, _, ref, path string) (checkpoint.DiffFileContents, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.diffFileHits = append(f.diffFileHits, ref+":"+path)
+	if f.failDiffFileContent != nil {
+		return checkpoint.DiffFileContents{}, f.failDiffFileContent
+	}
+	if c, ok := f.diffFileContents[ref+":"+path]; ok {
+		return c, nil
+	}
+	if c, ok := f.diffFileContents[path]; ok {
+		return c, nil
+	}
+	return checkpoint.DiffFileContents{Path: path}, nil
 }
 
 func (f *fakeBackend) ListWorkflows(_ context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error) {
@@ -7138,6 +7157,45 @@ func TestDiffViewerSearchSplitAndWhitespaceToggle(t *testing.T) {
 	m.recalculateLayout()
 	m = sendKey(t, m, typed('w'))
 	assertScreen(t, m, []string{"Whitespace toggle is unavailable for PR diffs"}, nil)
+}
+
+func TestDiffContextExpansionLazilyLoadsActiveFileAndCaches(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
+		FromCommit: "aaa111",
+		ToCommit:   "bbb222",
+		Patch: onePatch("first.go", "@@ -10,3 +10,3 @@\n line10\n-old11\n+new11\n line12\n") +
+			onePatch("second.go", "@@ -10,3 +10,3 @@\n s10\n-sold\n+snew\n s12\n"),
+	}
+	fullLines := make([]string, 20)
+	for i := range fullLines {
+		fullLines[i] = fmt.Sprintf("first_ctx_%02d", i+1)
+	}
+	fullLines[10] = "new11"
+	fb.diffFileContents = map[string]checkpoint.DiffFileContents{
+		"bbb222:first.go": {Path: "first.go", Lines: fullLines},
+	}
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/diff")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.diffFileHits) != 0 {
+		t.Fatalf("opening diff must not eagerly load file contents, got %v", fb.diffFileHits)
+	}
+
+	m = sendKey(t, m, typed('x'))
+	if len(fb.diffFileHits) != 1 || fb.diffFileHits[0] != "bbb222:first.go" {
+		t.Fatalf("expected lazy fetch for first.go only, got %v", fb.diffFileHits)
+	}
+	assertScreen(t, m, []string{"first_ctx_01", "first_ctx_20"}, nil)
+
+	m = sendKey(t, m, typed('x'))
+	if len(fb.diffFileHits) != 1 {
+		t.Fatalf("expected cached file contents on repeat x, got %v", fb.diffFileHits)
+	}
 }
 
 func TestDiffSearchCommitActionSplitAutoCollapseAndShortcutOverlay(t *testing.T) {
