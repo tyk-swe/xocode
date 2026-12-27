@@ -112,7 +112,6 @@ func (m *Model) enterDraftMode() tea.Cmd {
 	m.timeline = m.timeline.Clear()
 	*m = m.syncComposerHistory(nil)
 	m.drafts++
-	m.composerRev++
 	m.resetDraftStateForProject(preservedProjectID)
 	scan := m.syncWorkspaceRoot()
 	m.recalculateLayout()

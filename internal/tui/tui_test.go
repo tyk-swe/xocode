@@ -3532,106 +3532,213 @@ func TestPastingPublicEnvVarsPassesThroughWithoutTempFiles(t *testing.T) {
 	}
 }
 
-func TestStaleRedactedSecretPasteIsDiscardedAndCleanedUp(t *testing.T) {
+func TestSynchronousPendingSecretPasteHandlesConcurrentEditsThreadsAndCleanup(t *testing.T) {
 	t.Parallel()
-	const rawSecret = "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+	rawSecret := "OPENAI_API_KEY=" + "sk-proj-" + "abcdefghijklmnopqrstuvwxyz123456"
 
-	cases := []struct {
-		name      string
-		setup     func(*testing.T, Model) Model
-		intervene func(*testing.T, Model) Model
-		assert    func(*testing.T, Model, *fakeBackend)
-	}{
-		{
-			name: "thread switch",
-			intervene: func(t *testing.T, m Model) Model {
-				next, open := m.selectThread("thr_2")
-				return runCmd(t, next, open)
-			},
-			assert: func(t *testing.T, m Model, _ *fakeBackend) {
-				if m.ActiveThreadID() != "thr_2" {
-					t.Fatalf("expected active thread thr_2, got %q", m.ActiveThreadID())
-				}
-				if got := m.composer.Draft().Text(); got != "" {
-					t.Fatalf("stale paste mutated thr_2 composer: %q", got)
-				}
-			},
-		},
-		{
-			name: "composer edit",
-			intervene: func(t *testing.T, m Model) Model {
-				return typeText(t, m, "typed later")
-			},
-			assert: func(t *testing.T, m Model, _ *fakeBackend) {
-				if got := m.composer.Draft().Text(); got != "typed later" {
-					t.Fatalf("stale paste mutated edited composer: %q", got)
-				}
-			},
-		},
-		{
-			name: "prompt submit",
-			setup: func(t *testing.T, m Model) Model {
-				return typeText(t, m, "send me first")
-			},
-			intervene: func(t *testing.T, m Model) Model {
-				return sendKey(t, m, press(tea.KeyEnter))
-			},
-			assert: func(t *testing.T, m Model, fb *fakeBackend) {
-				if got := m.composer.Draft().Text(); got != "" {
-					t.Fatalf("stale paste mutated submitted composer: %q", got)
-				}
-				if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "send me first" {
-					t.Fatalf("unexpected sent messages: %+v", fb.sentMessages)
-				}
-			},
-		},
-		{
-			name: "modal open",
-			intervene: func(t *testing.T, m Model) Model {
-				return sendKey(t, m, press('o', tea.ModCtrl))
-			},
-			assert: func(t *testing.T, m Model, _ *fakeBackend) {
-				if len(m.dialogs) == 0 {
-					t.Fatal("expected modal dialog to remain open")
-				}
-				if got := m.composer.Draft().Text(); got != "" {
-					t.Fatalf("stale paste mutated composer while modal was open: %q", got)
-				}
-			},
-		},
-	}
+	t.Run("typing and cursor moves preserve pill and typed text", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			fb := newFakeBackend()
-			m := bootModel(t, fb, 140, 36)
-			defer m.Close()
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = next.(Model)
+		if pasteCmd == nil {
+			t.Fatal("expected async secret redaction command")
+		}
+		if got := m.composer.Draft().Text(); got != "[Redacting OPENAI_API_KEY…]" {
+			t.Fatalf("expected synchronous pending pill, got %q", got)
+		}
+		if !strings.Contains(screen(m), "redacting secret…") {
+			t.Fatalf("expected pending redaction notice on screen:\n%s", screen(m))
+		}
 
-			if tc.setup != nil {
-				m = tc.setup(t, m)
-			}
-			next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
-			m = next.(Model)
-			if pasteCmd == nil {
-				t.Fatal("expected async secret redaction command")
-			}
+		m = typeText(t, m, " please review")
+		m = sendKey(t, m, press(tea.KeyLeft))
+		m = runCmd(t, m, pasteCmd)
 
-			m = tc.intervene(t, m)
-			m = runCmd(t, m, pasteCmd)
+		want := "[Secret OPENAI_API_KEY: /tmp/xocode-test-secrets/secret-1] please review"
+		if got := m.composer.Draft().Text(); got != want {
+			t.Fatalf("composer text = %q, want %q", got, want)
+		}
+	})
 
-			tc.assert(t, m, fb)
-			if m.secretUndo != nil {
-				t.Fatal("stale paste must not set secretUndo")
-			}
-			if len(fb.tempSecrets) != 0 {
-				t.Fatalf("expected stale temp secret to be removed, remaining=%+v", fb.tempSecrets)
-			}
-			if len(fb.deletedTempSecrets) != 1 || !strings.HasPrefix(fb.deletedTempSecrets[0], "/tmp/xocode-test-secrets/secret-") {
-				t.Fatalf("expected 1 stale temp secret deleted, got %v", fb.deletedTempSecrets)
-			}
-		})
-	}
+	t.Run("thread switch resolves pill in saved thread draft without mutating active thread", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = next.(Model)
+		if pasteCmd == nil {
+			t.Fatal("expected async secret redaction command")
+		}
+
+		m, open := m.selectThread("thr_2")
+		m = runCmd(t, m, open)
+		m = runCmd(t, m, pasteCmd)
+
+		if m.ActiveThreadID() != "thr_2" {
+			t.Fatalf("expected active thread thr_2, got %q", m.ActiveThreadID())
+		}
+		if got := m.composer.Draft().Text(); got != "" {
+			t.Fatalf("resolved paste for thr_1 mutated thr_2 composer: %q", got)
+		}
+		saved, ok := m.threadDrafts["thr_1"]
+		if !ok {
+			t.Fatal("expected saved thread draft for thr_1")
+		}
+		want := "[Secret OPENAI_API_KEY: /tmp/xocode-test-secrets/secret-1]"
+		if got := saved.draft.Text(); got != want {
+			t.Fatalf("saved thr_1 draft = %q, want %q", got, want)
+		}
+		if len(fb.deletedTempSecrets) != 0 {
+			t.Fatalf("temp secret for saved thr_1 draft must not be deleted, got %v", fb.deletedTempSecrets)
+		}
+	})
+
+	t.Run("deleting pending pill before write completes deletes orphaned temp file", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = next.(Model)
+		m = sendKey(t, m, press(tea.KeyBackspace))
+		if got := m.composer.Draft().Text(); got != "" {
+			t.Fatalf("expected pending pill erased, got %q", got)
+		}
+
+		m = runCmd(t, m, pasteCmd)
+		if len(fb.tempSecrets) != 0 {
+			t.Fatalf("expected orphaned temp secret removed, remaining=%+v", fb.tempSecrets)
+		}
+		if len(fb.deletedTempSecrets) != 1 {
+			t.Fatalf("expected 1 orphaned temp secret deleted, got %v", fb.deletedTempSecrets)
+		}
+	})
+
+	t.Run("submitting with pending redaction is blocked with clear notice", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "check ")
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = next.(Model)
+		m = sendKey(t, m, press(tea.KeyEnter))
+
+		if len(fb.sentMessages) != 0 {
+			t.Fatalf("must not send prompt while redaction is pending, sent=%+v", fb.sentMessages)
+		}
+		if !strings.Contains(m.toastText, "Waiting for secret redaction") {
+			t.Fatalf("expected pending submit toast, got %q", m.toastText)
+		}
+
+		m = runCmd(t, m, pasteCmd)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.sentMessages) != 1 || !strings.Contains(fb.sentMessages[0].Text, "[Secret OPENAI_API_KEY: /tmp/xocode-test-secrets/secret-1]") {
+			t.Fatalf("expected resolved prompt to send after completion, got %+v", fb.sentMessages)
+		}
+	})
+
+	t.Run("write failure shows error toast blocks submit and supports alt+u recovery", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.failWriteTempSecret = errors.New("disk full")
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = next.(Model)
+		m = runCmd(t, m, pasteCmd)
+
+		if !strings.Contains(m.toastText, "alt+u") || !strings.Contains(m.toastText, "disk full") {
+			t.Fatalf("expected error toast with raw-paste recovery, got %q", m.toastText)
+		}
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.sentMessages) != 0 {
+			t.Fatalf("must not send failed redaction placeholder, sent=%+v", fb.sentMessages)
+		}
+
+		m = sendKey(t, m, press('u', tea.ModAlt))
+		if got := m.composer.Draft().Text(); got != rawSecret {
+			t.Fatalf("expected alt+u to restore raw secret after failure, got %q", got)
+		}
+	})
+
+	t.Run("alt+u restores raw text in place even after typing elsewhere and shows toast when empty", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		// Pressing alt+u with no redacted pills shows an informational toast.
+		m = sendKey(t, m, press('u', tea.ModAlt))
+		if !strings.Contains(m.toastText, "No redacted secret") {
+			t.Fatalf("expected toast when no redacted pills exist, got %q", m.toastText)
+		}
+
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = runCmd(t, next.(Model), pasteCmd)
+		m = typeText(t, m, " follow-up note")
+		if !strings.Contains(screen(m), "alt+u paste raw") {
+			t.Fatalf("expected composer notice to stay visible after typing:\n%s", screen(m))
+		}
+
+		m = sendKey(t, m, press('u', tea.ModAlt))
+		if got := m.composer.Draft().Text(); got != rawSecret+" follow-up note" {
+			t.Fatalf("expected raw secret restored in place with follow-up preserved, got %q", got)
+		}
+		if len(fb.deletedTempSecrets) != 1 {
+			t.Fatalf("expected temp secret deleted on alt+u, got %v", fb.deletedTempSecrets)
+		}
+	})
+
+	t.Run("deleting redacted pill or deleting thread cleans up temp files", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		next, pasteCmd := m.Update(tea.PasteMsg{Content: rawSecret})
+		m = runCmd(t, next.(Model), pasteCmd)
+		if len(fb.tempSecrets) != 1 {
+			t.Fatalf("expected 1 temp secret, got %+v", fb.tempSecrets)
+		}
+
+		m = sendKey(t, m, press(tea.KeyBackspace))
+		if len(fb.tempSecrets) != 0 || len(fb.deletedTempSecrets) != 1 {
+			t.Fatalf("expected backspace on redacted pill to delete temp file, remaining=%+v deleted=%v", fb.tempSecrets, fb.deletedTempSecrets)
+		}
+
+		// Paste again, switch to thr_2 so thr_1 draft is stashed, then delete thr_1.
+		next, pasteCmd = m.Update(tea.PasteMsg{Content: rawSecret})
+		m = runCmd(t, next.(Model), pasteCmd)
+		m, open := m.selectThread("thr_2")
+		m = runCmd(t, m, open)
+		m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadDeleted, ThreadID: "thr_1"}})
+		if len(fb.tempSecrets) != 0 || len(fb.deletedTempSecrets) != 2 {
+			t.Fatalf("expected deleting thread with stashed draft to clean up temp file, remaining=%+v deleted=%v", fb.tempSecrets, fb.deletedTempSecrets)
+		}
+	})
+
+	t.Run("InputPasteRaw is discoverable in command palette search", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootModel(t, fb, 140, 36)
+		defer m.Close()
+
+		m = sendKey(t, m, press('p', tea.ModCtrl))
+		m = typeText(t, m, "raw")
+		if !strings.Contains(screen(m), "Paste last redacted secret as raw text") {
+			t.Fatalf("expected InputPasteRaw in command palette search results:\n%s", screen(m))
+		}
+	})
 }
 
 const helpIntro = "Press ctrl+p to search every command"

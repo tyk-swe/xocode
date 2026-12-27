@@ -368,7 +368,11 @@ func (m Model) finishComposerEditor(msg composerEditorFinishedMsg) (Model, tea.C
 	case msg.readErr != nil:
 		cmds = append(cmds, m.setToast(toastError, formatErrorWithContext("Could not read edited prompt", msg.readErr)))
 	default:
+		prevPaths := m.composer.TempSecretPaths()
 		m = m.withComposer(m.composer.Restore(msg.draft.WithEditedText(msg.content)))
+		if removed := removedTempSecretPaths(prevPaths, m.composer.TempSecretPaths()); len(removed) > 0 {
+			cmds = append(cmds, m.deleteTempSecretsCmd(removed))
+		}
 	}
 	m, refreshCmd := m.refreshAfterExternal(msg.workdir)
 	if refreshCmd != nil {

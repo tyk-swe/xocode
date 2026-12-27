@@ -326,8 +326,6 @@ func (m Model) saveQuestion(q dock.Question) Model {
 }
 
 func (m Model) leaveThread() Model {
-	m.secretUndo = nil
-	m.composerRev++
 	if m.activeThreadID == "" {
 		return m.withComposer(m.composer.StashDraft())
 	}
@@ -341,6 +339,15 @@ func (m Model) leaveThread() Model {
 	m.prompt = nil
 	m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
 	return m.withComposer(m.composer.Reset())
+}
+
+func (m Model) discardThreadDraft(threadID domain.ThreadID) (Model, tea.Cmd) {
+	saved, ok := m.threadDrafts[threadID]
+	if !ok {
+		return m, nil
+	}
+	m = m.withoutThreadDraft(threadID)
+	return m, m.deleteTempSecretsCmd(saved.draft.TempSecretPaths())
 }
 
 func (m Model) withThreadDraft(threadID domain.ThreadID, draft restore) Model {

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -619,14 +620,12 @@ func TestMultilineDraftAllowsCursorMovementBeforePrefixRecall(t *testing.T) {
 func TestRedactedSecretPillsNeverExpandAndUndoRestoresRawPaste(t *testing.T) {
 	t.Parallel()
 	const pill = "[Secret OPENAI_API_KEY: /tmp/secret-1]"
-	const rawSecret = "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz123456"
+	rawSecret := "OPENAI_API_KEY=" + "sk-proj-" + "abcdefghijklmnopqrstuvwxyz123456"
 
 	m := typeText(newModel(), "use ")
-	before := m.Draft()
-	cursor := m.CursorOffset()
 
 	m = m.InsertRedacted([]composer.RedactedSegment{
-		{Text: pill, Redacted: true},
+		{Text: pill, Raw: rawSecret, Redacted: true, RedactionID: "r0000000000000001", TempPath: "/tmp/secret-1"},
 		{Text: " now"},
 	})
 
@@ -653,18 +652,24 @@ func TestRedactedSecretPillsNeverExpandAndUndoRestoresRawPaste(t *testing.T) {
 		t.Fatalf("recalled text = %q (ok=%v)", recalled.Draft().Text(), ok)
 	}
 
-	erased := m
+	undone, tempPath, ok := m.UndoLatestRedacted()
+	if !ok {
+		t.Fatal("expected UndoLatestRedacted to restore pill")
+	}
+	if tempPath != "/tmp/secret-1" {
+		t.Fatalf("tempPath = %q, want /tmp/secret-1", tempPath)
+	}
+	if undone.Draft().Text() != "use "+rawSecret+" now" {
+		t.Fatalf("UndoLatestRedacted text = %q, want %q", undone.Draft().Text(), "use "+rawSecret+" now")
+	}
+
+	erased := m.Restore(draft)
 	for range len(" now") {
 		erased = press(erased, tea.KeyPressMsg{Code: tea.KeyLeft})
 	}
 	erased = press(erased, tea.KeyPressMsg{Code: tea.KeyBackspace})
 	if erased.Draft().Value() != "use  now" {
 		t.Fatalf("expected backspace at pill edge to erase whole pill, got %q", erased.Draft().Value())
-	}
-
-	undone, _ := m.UndoRedactedPaste(before, cursor, rawSecret)
-	if undone.Draft().Text() != "use "+rawSecret {
-		t.Fatalf("UndoRedactedPaste text = %q, want %q", undone.Draft().Text(), "use "+rawSecret)
 	}
 
 	recalledForPaste := newModel().
@@ -677,12 +682,85 @@ func TestRedactedSecretPillsNeverExpandAndUndoRestoresRawPaste(t *testing.T) {
 	}
 	recalledForPaste = recalledForPaste.InsertRedacted([]composer.RedactedSegment{
 		{Text: " with "},
-		{Text: pill, Redacted: true},
+		{Text: pill, Raw: rawSecret, Redacted: true, RedactionID: "r0000000000000002", TempPath: "/tmp/secret-1"},
 	})
 	if _, ok := recalledForPaste.Recall(1); ok {
 		t.Fatal("InsertRedacted must clear active recall state")
 	}
 	if _, ok := recalledForPaste.Recall(-1); ok {
 		t.Fatal("InsertRedacted must clear recall query so unmatched text does not cycle stale prefix matches")
+	}
+}
+
+func TestPendingRedactedPillsResolveFailAndUndoInPlace(t *testing.T) {
+	t.Parallel()
+	raw1 := "OPENAI_API_KEY=" + "sk-proj-" + "abcdefghijklmnopqrstuvwxyz123456"
+	raw2 := "GITHUB_TOKEN=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+
+	m := newModel().InsertRedacted([]composer.RedactedSegment{
+		{Text: "[Redacting OPENAI_API_KEY…]", Raw: raw1, Redacted: true, RedactionID: "r0000000000000001", Pending: true},
+	})
+	if !m.HasPendingRedaction() {
+		t.Fatal("expected pending redaction")
+	}
+
+	// Type after pending pill, move cursor before it, and type prefix.
+	m = typeText(m, " suffix")
+	for range utf8.RuneCountInString("[Redacting OPENAI_API_KEY…] suffix") {
+		m = press(m, tea.KeyPressMsg{Code: tea.KeyLeft})
+	}
+	m = typeText(m, "prefix ")
+	// Move cursor to between "suf" and "fix".
+	for range utf8.RuneCountInString("[Redacting OPENAI_API_KEY…] suf") {
+		m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
+	}
+
+	resolved, ok := m.ResolveRedaction("r0000000000000001", "[Secret OPENAI_API_KEY: /tmp/s1]", "/tmp/s1")
+	if !ok {
+		t.Fatal("expected ResolveRedaction to succeed")
+	}
+	if resolved.HasPendingRedaction() {
+		t.Fatal("expected pending flag cleared after resolve")
+	}
+	if got := resolved.Draft().Text(); got != "prefix [Secret OPENAI_API_KEY: /tmp/s1] suffix" {
+		t.Fatalf("resolved text = %q", got)
+	}
+	// Cursor should still be between "suf" and "fix".
+	resolved = typeText(resolved, "X")
+	if got := resolved.Draft().Text(); got != "prefix [Secret OPENAI_API_KEY: /tmp/s1] sufXfix" {
+		t.Fatalf("cursor not preserved across resolve, got %q", got)
+	}
+
+	// Insert a second pending pill and mark it failed.
+	resolved = resolved.InsertRedacted([]composer.RedactedSegment{
+		{Text: " "},
+		{Text: "[Redacting GITHUB_TOKEN…]", Raw: raw2, Redacted: true, RedactionID: "r0000000000000002", Pending: true},
+	})
+	failed, ok := resolved.FailRedaction("r0000000000000002", "[Secret GITHUB_TOKEN: redaction failed]")
+	if !ok || !failed.HasFailedRedaction() {
+		t.Fatalf("expected FailRedaction to mark pill failed (ok=%v)", ok)
+	}
+
+	// Undo restores latest pill (raw2) first, then raw1.
+	afterFirstUndo, path2, ok := failed.UndoLatestRedacted()
+	if !ok || path2 != "" {
+		t.Fatalf("first undo = (path=%q, ok=%v), want empty path and ok=true", path2, ok)
+	}
+	if afterFirstUndo.HasFailedRedaction() {
+		t.Fatal("expected failed flag cleared after undoing failed pill")
+	}
+	if !strings.Contains(afterFirstUndo.Draft().Text(), raw2) {
+		t.Fatalf("expected raw2 restored in place, got %q", afterFirstUndo.Draft().Text())
+	}
+
+	afterSecondUndo, path1, ok := afterFirstUndo.UndoLatestRedacted()
+	if !ok || path1 != "/tmp/s1" {
+		t.Fatalf("second undo = (path=%q, ok=%v), want /tmp/s1 and ok=true", path1, ok)
+	}
+	if !strings.Contains(afterSecondUndo.Draft().Text(), raw1) || !strings.Contains(afterSecondUndo.Draft().Text(), "prefix ") {
+		t.Fatalf("expected raw1 restored with surrounding text preserved, got %q", afterSecondUndo.Draft().Text())
+	}
+	if _, _, ok := afterSecondUndo.UndoLatestRedacted(); ok {
+		t.Fatal("expected no more redacted pills to undo")
 	}
 }
