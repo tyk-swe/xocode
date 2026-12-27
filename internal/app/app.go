@@ -124,6 +124,7 @@ type adapterProber interface {
 
 type App struct {
 	cfgMu           sync.RWMutex
+	cfgWriteMu      sync.Mutex
 	moveMu          sync.Mutex
 	discovered      config.LocalProviders
 	extraAdapters   []provider.ProviderAdapter
@@ -431,9 +432,13 @@ func (a *App) StoredConfigForEdit() (config.Config, string, error) {
 }
 
 func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOnly bool) (config.Config, bool, error) {
-	a.cfgMu.Lock()
-	defer a.cfgMu.Unlock()
+	a.cfgWriteMu.Lock()
+	defer a.cfgWriteMu.Unlock()
+
+	a.cfgMu.RLock()
 	prev := a.cfg.Clone()
+	a.cfgMu.RUnlock()
+
 	var saved config.Config
 	var prepared *preparedProviderReload
 	if err := config.WithLock(prev.HomeDir, func(dir string) error {
@@ -455,7 +460,7 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 			}
 		}
 		cfg.HomeDir = dir
-		loaded, prep, err := a.prepareAndSaveConfigLocked(prev, cfg)
+		loaded, prep, err := a.prepareAndSaveConfig(prev, cfg)
 		if err != nil {
 			return err
 		}
@@ -465,12 +470,17 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 	}); err != nil {
 		return config.Config{}, false, err
 	}
+
+	a.cfgMu.Lock()
 	if prepared != nil {
 		a.applyProviderReloadLocked(*prepared)
 	}
 	a.cfg = saved.Clone()
+	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
+	a.cfgMu.Unlock()
+
 	restartRequired := configChangeRequiresRestart(prev, saved)
-	return a.cfg.WithLocalProviders(a.discovered).Clone(), restartRequired, nil
+	return effective, restartRequired, nil
 }
 
 func (a *App) SubscribeWorkflowsTracked(buffer int) *workflow.WorkflowSubscription {
@@ -482,9 +492,13 @@ func (a *App) StateVersion() int64 {
 }
 
 func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error) {
-	a.cfgMu.Lock()
-	defer a.cfgMu.Unlock()
+	a.cfgWriteMu.Lock()
+	defer a.cfgWriteMu.Unlock()
+
+	a.cfgMu.RLock()
 	prev := a.cfg.Clone()
+	a.cfgMu.RUnlock()
+
 	var saved config.Config
 	var prepared *preparedProviderReload
 	if err := config.WithLock(prev.HomeDir, func(dir string) error {
@@ -512,7 +526,7 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 			next.Explicit.StartFromOrigin = true
 		}
 		next.HomeDir = dir
-		loaded, prep, err := a.prepareAndSaveConfigLocked(prev, next)
+		loaded, prep, err := a.prepareAndSaveConfig(prev, next)
 		if err != nil {
 			return err
 		}
@@ -522,14 +536,19 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 	}); err != nil {
 		return config.Config{}, err
 	}
+
+	a.cfgMu.Lock()
 	if prepared != nil {
 		a.applyProviderReloadLocked(*prepared)
 	}
 	a.cfg = saved.Clone()
-	return a.cfg.WithLocalProviders(a.discovered).Clone(), nil
+	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
+	a.cfgMu.Unlock()
+
+	return effective, nil
 }
 
-func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Config, *preparedProviderReload, error) {
+func (a *App) prepareAndSaveConfig(prev, next config.Config) (config.Config, *preparedProviderReload, error) {
 	sysPolicy, err := config.LoadManagedPolicy()
 	if err != nil {
 		return config.Config{}, nil, err
@@ -560,7 +579,7 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 	}
 	var prepared *preparedProviderReload
 	if !reflect.DeepEqual(prev.Providers, loaded.Providers) {
-		p, err := a.prepareProviderReloadLocked(loaded)
+		p, err := a.prepareProviderReload(loaded)
 		if err != nil {
 			return config.Config{}, nil, err
 		}
@@ -572,7 +591,7 @@ func (a *App) prepareAndSaveConfigLocked(prev, next config.Config) (config.Confi
 	return loaded, prepared, nil
 }
 
-func (a *App) prepareProviderReloadLocked(next config.Config) (preparedProviderReload, error) {
+func (a *App) prepareProviderReload(next config.Config) (preparedProviderReload, error) {
 	locals := next.DiscoverLocalProviders()
 	effective := next.WithLocalProviders(locals)
 	adapters, err := buildAdapters(effective, a.secrets, a.extraAdapters)
