@@ -4218,3 +4218,338 @@ INSERT INTO thread_projections (
 		t.Fatalf("ListRecoveryCandidateThreadIDs after replay = %v, want %v", got2, want)
 	}
 }
+
+func TestThreadAttachmentsMigrationBackfillSyncAndQueryPlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	baseNow := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+	for _, m := range migrations {
+		if m.version >= 20 {
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin tx for migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d: %v", m.version, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("run migration %d: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(baseNow),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d: %v", m.version, err)
+		}
+	}
+
+	pid := domain.NewProjectID()
+	liveID := domain.NewThreadID()
+	deletedID := domain.NewThreadID()
+
+	msgAtt := domain.NewAttachmentID()
+	turnItemAtt := domain.NewAttachmentID()
+	turnItemAnsAtt := domain.NewAttachmentID()
+	handoffAtt := domain.NewAttachmentID()
+	reqAtt := domain.NewAttachmentID()
+	reqAnsAtt := domain.NewAttachmentID()
+	sharedAtt := domain.NewAttachmentID()
+	deletedOnlyAtt := domain.NewAttachmentID()
+	textOnlyAtt := domain.NewAttachmentID()
+
+	makeAttachment := func(id string) domain.ChatAttachment {
+		return domain.ChatAttachment{ID: id, Kind: domain.AttachmentKindFile, Name: "f.txt", Size: 1}
+	}
+
+	liveProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 liveID,
+			ProjectID:          pid,
+			Title:              "Live",
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.InteractionModeDefault,
+			Lineage:            domain.ThreadLineage{RootThreadID: liveID},
+			CreatedAt:          baseNow,
+			UpdatedAt:          baseNow,
+		},
+		Messages: []domain.ConversationMessage{{
+			ID:          domain.NewMessageID(),
+			ThreadID:    liveID,
+			Role:        domain.MessageRoleUser,
+			Text:        "mentioning " + textOnlyAtt + " in text only",
+			Attachments: []domain.ChatAttachment{makeAttachment(msgAtt), makeAttachment(sharedAtt)},
+			CreatedAt:   baseNow,
+			UpdatedAt:   baseNow,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:                domain.NewTurnItemID(),
+			ThreadID:          liveID,
+			Attachments:       []domain.ChatAttachment{makeAttachment(turnItemAtt)},
+			AnswerAttachments: map[string][]string{"q1": {turnItemAnsAtt}},
+			UpdatedAt:         baseNow,
+		}},
+		ContextHandoffs: []domain.ContextHandoff{{
+			ID:          domain.NewContextHandoffID(),
+			ThreadID:    liveID,
+			Attachments: []domain.ChatAttachment{makeAttachment(handoffAtt)},
+			CreatedAt:   baseNow,
+		}},
+		RuntimeRequests: []domain.RuntimeRequest{{
+			ID:                domain.NewRuntimeRequestID(),
+			ThreadID:          liveID,
+			Attachments:       []domain.ChatAttachment{makeAttachment(reqAtt)},
+			AnswerAttachments: map[string][]string{"q2": {reqAnsAtt}},
+			CreatedAt:         baseNow,
+		}},
+		UpdatedAt: baseNow,
+	}
+
+	deletedAt := baseNow.Add(time.Minute)
+	deletedProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 deletedID,
+			ProjectID:          pid,
+			Title:              "Deleted",
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.InteractionModeDefault,
+			Lineage:            domain.ThreadLineage{RootThreadID: deletedID},
+			CreatedAt:          baseNow,
+			UpdatedAt:          deletedAt,
+			DeletedAt:          &deletedAt,
+		},
+		Messages: []domain.ConversationMessage{{
+			ID:          domain.NewMessageID(),
+			ThreadID:    deletedID,
+			Role:        domain.MessageRoleUser,
+			Attachments: []domain.ChatAttachment{makeAttachment(deletedOnlyAtt), makeAttachment(sharedAtt)},
+			CreatedAt:   baseNow,
+			UpdatedAt:   baseNow,
+		}},
+		UpdatedAt: deletedAt,
+	}
+
+	insertV19Projection := func(proj domain.ThreadProjection) {
+		t.Helper()
+		shellBytes, err := json.Marshal(domain.BuildThreadShell(proj))
+		if err != nil {
+			t.Fatalf("marshal shell: %v", err)
+		}
+		projBytes, err := json.Marshal(proj)
+		if err != nil {
+			t.Fatalf("marshal proj: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, workflow_step, status,
+	last_sequence, shell_json, projection_json, created_at, updated_at, deleted_at
+) VALUES (?, ?, ?, 0, 'idle', 1, ?, ?, ?, ?, ?)`,
+			string(proj.Thread.ID), string(proj.Thread.ProjectID), string(proj.Thread.Lineage.RootThreadID),
+			string(shellBytes), string(projBytes),
+			formatTime(proj.Thread.CreatedAt), formatTime(proj.UpdatedAt), formatNullTime(proj.Thread.DeletedAt),
+		); err != nil {
+			t.Fatalf("insert v19 projection %s: %v", proj.Thread.ID, err)
+		}
+	}
+
+	insertV19Projection(liveProj)
+	insertV19Projection(deletedProj)
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrating db to v21: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	allExpectedLive := []string{msgAtt, turnItemAtt, turnItemAnsAtt, handoffAtt, reqAtt, reqAnsAtt, sharedAtt}
+	for _, id := range allExpectedLive {
+		ref, err := s.Projections().ReferencedByLiveThread(ctx, id)
+		if err != nil {
+			t.Fatalf("ReferencedByLiveThread(%s): %v", id, err)
+		}
+		if !ref {
+			t.Fatalf("expected attachment %s to be referenced after v21 backfill", id)
+		}
+	}
+	for _, id := range []string{deletedOnlyAtt, textOnlyAtt, ""} {
+		ref, err := s.Projections().ReferencedByLiveThread(ctx, id)
+		if err != nil {
+			t.Fatalf("ReferencedByLiveThread(%q): %v", id, err)
+		}
+		if ref {
+			t.Fatalf("expected %q not to be referenced by live thread", id)
+		}
+	}
+
+	batchIDs := make([]string, 0, attachmentLookupChunkSize+150)
+	batchIDs = append(batchIDs, msgAtt, deletedOnlyAtt)
+	for range attachmentLookupChunkSize + 100 {
+		batchIDs = append(batchIDs, domain.NewAttachmentID())
+	}
+	batchIDs = append(batchIDs, reqAnsAtt, turnItemAnsAtt, handoffAtt, "")
+	gotBatch, err := s.Projections().ReferencedAttachmentIDs(ctx, batchIDs)
+	if err != nil {
+		t.Fatalf("ReferencedAttachmentIDs: %v", err)
+	}
+	for _, want := range []string{msgAtt, reqAnsAtt, turnItemAnsAtt, handoffAtt} {
+		if _, ok := gotBatch[want]; !ok {
+			t.Fatalf("ReferencedAttachmentIDs missing %s", want)
+		}
+	}
+	if _, ok := gotBatch[deletedOnlyAtt]; ok {
+		t.Fatalf("ReferencedAttachmentIDs unexpectedly included deleted-only attachment %s", deletedOnlyAtt)
+	}
+
+	liveProj.Messages[0].Text = "updated streaming text without attachment changes"
+	if err := s.Projections().UpsertWithSearchSync(ctx, liveProj, 2, SearchSyncPlan{Mode: SearchSyncSkip}); err != nil {
+		t.Fatalf("UpsertWithSearchSync unchanged attachments: %v", err)
+	}
+	var totalBefore, totalAfter int
+	if err := s.DB().QueryRowContext(ctx, "SELECT total_changes()").Scan(&totalBefore); err != nil {
+		t.Fatalf("total_changes before: %v", err)
+	}
+	if err := syncThreadAttachments(ctx, s.DB(), liveProj); err != nil {
+		t.Fatalf("syncThreadAttachments noop: %v", err)
+	}
+	if err := s.DB().QueryRowContext(ctx, "SELECT total_changes()").Scan(&totalAfter); err != nil {
+		t.Fatalf("total_changes after: %v", err)
+	}
+	if totalAfter != totalBefore {
+		t.Fatalf("expected zero SQL writes when attachments unchanged, got %d changes", totalAfter-totalBefore)
+	}
+
+	secondID := domain.NewThreadID()
+	secondOnlyAtt := domain.NewAttachmentID()
+	secondProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 secondID,
+			ProjectID:          pid,
+			Title:              "Second",
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.InteractionModeDefault,
+			Lineage:            domain.ThreadLineage{RootThreadID: secondID},
+			CreatedAt:          baseNow,
+			UpdatedAt:          baseNow,
+		},
+		Messages: []domain.ConversationMessage{{
+			ID:          domain.NewMessageID(),
+			ThreadID:    secondID,
+			Role:        domain.MessageRoleUser,
+			Attachments: []domain.ChatAttachment{makeAttachment(sharedAtt), makeAttachment(secondOnlyAtt)},
+			CreatedAt:   baseNow,
+			UpdatedAt:   baseNow,
+		}},
+		UpdatedAt: baseNow,
+	}
+	if err := s.Projections().Upsert(ctx, secondProj, 1); err != nil {
+		t.Fatalf("Upsert second thread: %v", err)
+	}
+
+	editedAtt := domain.NewAttachmentID()
+	liveProj.Messages[0].Attachments = []domain.ChatAttachment{makeAttachment(editedAtt), makeAttachment(sharedAtt)}
+	if err := s.Projections().Upsert(ctx, liveProj, 3); err != nil {
+		t.Fatalf("Upsert edited live thread: %v", err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, msgAtt); err != nil || ref {
+		t.Fatalf("expected removed msgAtt unreferenced, ref=%v err=%v", ref, err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, editedAtt); err != nil || !ref {
+		t.Fatalf("expected added editedAtt referenced, ref=%v err=%v", ref, err)
+	}
+
+	softDelAt := baseNow.Add(2 * time.Minute)
+	liveProj.Thread.DeletedAt = &softDelAt
+	if err := s.Projections().Upsert(ctx, liveProj, 4); err != nil {
+		t.Fatalf("Upsert soft-deleted live thread: %v", err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, editedAtt); err != nil || ref {
+		t.Fatalf("expected soft-deleted thread attachment unreferenced, ref=%v err=%v", ref, err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, sharedAtt); err != nil || !ref {
+		t.Fatalf("expected sharedAtt still referenced by second thread, ref=%v err=%v", ref, err)
+	}
+
+	if err := s.Projections().Delete(ctx, secondID); err != nil {
+		t.Fatalf("Delete second thread: %v", err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, sharedAtt); err != nil || ref {
+		t.Fatalf("expected sharedAtt unreferenced after hard delete, ref=%v err=%v", ref, err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, secondOnlyAtt); err != nil || ref {
+		t.Fatalf("expected secondOnlyAtt unreferenced after hard delete, ref=%v err=%v", ref, err)
+	}
+
+	explainPlan := func(query string, args ...any) string {
+		t.Helper()
+		lines, err := queryRows(
+			ctx, s.DB(), "explain attachment query",
+			func(r rowScanner) (string, error) {
+				var id, parent, notused int
+				var detail string
+				return detail, r.Scan(&id, &parent, &notused, &detail)
+			},
+			"EXPLAIN QUERY PLAN "+query,
+			args...,
+		)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN (%s): %v", query, err)
+		}
+		return strings.Join(lines, "\n")
+	}
+
+	singlePlan := explainPlan(referencedByLiveThreadQuery, msgAtt)
+	if !strings.Contains(singlePlan, "SEARCH thread_attachments USING COVERING INDEX") ||
+		strings.Contains(singlePlan, "thread_projections") ||
+		strings.Contains(singlePlan, "SCAN thread_") {
+		t.Fatalf("unexpected query plan for ReferencedByLiveThread:\n%s", singlePlan)
+	}
+	batchPlan := explainPlan(referencedAttachmentIDsQuery(3), msgAtt, editedAtt, sharedAtt)
+	if !strings.Contains(batchPlan, "SEARCH thread_attachments USING COVERING INDEX") ||
+		strings.Contains(batchPlan, "thread_projections") ||
+		strings.Contains(batchPlan, "SCAN ") {
+		t.Fatalf("unexpected query plan for ReferencedAttachmentIDs:\n%s", batchPlan)
+	}
+}

@@ -187,14 +187,15 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 
 	if ids, err := a.attachments.ListIDs(); err != nil && fix {
 		return report, err
-	} else if err == nil {
-		for _, id := range ids {
-			referenced, refErr := a.store.Projections().ReferencedByLiveThread(ctx, id)
-			if refErr == nil && !referenced {
-				report.OrphanAttachments = append(report.OrphanAttachments, id)
+	} else if err == nil && len(ids) > 0 {
+		if referenced, refErr := a.store.Projections().ReferencedAttachmentIDs(ctx, ids); refErr == nil {
+			for _, id := range ids {
+				if _, ok := referenced[id]; !ok {
+					report.OrphanAttachments = append(report.OrphanAttachments, id)
+				}
 			}
+			slices.Sort(report.OrphanAttachments)
 		}
-		slices.Sort(report.OrphanAttachments)
 	}
 
 	if !fix {

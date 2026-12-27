@@ -364,39 +364,31 @@ type AttachmentRemover interface {
 }
 
 func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
-	var ids []string
-	addAttachments := func(list []domain.ChatAttachment) {
-		ids = append(ids, domain.AttachmentIDsOf(list)...)
-	}
-	for _, m := range proj.Messages {
-		addAttachments(m.Attachments)
-	}
-	for _, it := range proj.TurnItems {
-		addAttachments(it.Attachments)
-	}
-	for _, h := range proj.ContextHandoffs {
-		addAttachments(h.Attachments)
-	}
-	for _, r := range proj.RuntimeRequests {
-		addAttachments(r.Attachments)
-	}
-	slices.Sort(ids)
-	return slices.Compact(ids)
+	return domain.ProjectionAttachmentIDs(proj)
 }
 
 func (e *Workspaces) RemoveUnreferencedAttachments(ctx context.Context, ids ...string) error {
-	if e.attachments == nil {
+	if e.attachments == nil || len(ids) == 0 {
 		return nil
 	}
+	candidates := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if !domain.IsAttachmentID(id) {
-			continue
+		if domain.IsAttachmentID(id) {
+			candidates = append(candidates, id)
 		}
-		referenced, err := e.store.Projections().ReferencedByLiveThread(ctx, id)
-		if err != nil {
-			return err
-		}
-		if referenced {
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	slices.Sort(candidates)
+	candidates = slices.Compact(candidates)
+
+	referenced, err := e.store.Projections().ReferencedAttachmentIDs(ctx, candidates)
+	if err != nil {
+		return err
+	}
+	for _, id := range candidates {
+		if _, ok := referenced[id]; ok {
 			continue
 		}
 		if err := e.attachments.Remove(id); err != nil {

@@ -3703,3 +3703,115 @@ func BenchmarkWorkflowDetails(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
 }
+
+func setupAttachmentBenchApp(b *testing.B, orphanCount int) (*app.App, []string) {
+	b.Helper()
+	ctx := b.Context()
+	homeDir := b.TempDir()
+	a, err := app.Open(ctx,
+		app.WithHomeDir(homeDir),
+		app.WithExtraAdapters(mock.New()),
+		app.WithWorkerPollInterval(time.Hour),
+	)
+	if err != nil {
+		b.Fatalf("app.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	const (
+		threadCount     = 100
+		attachmentCount = 200
+		payloadBytes    = 100 * 1024
+	)
+
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	padding := strings.Repeat("x", payloadBytes)
+	referencedCount := attachmentCount - orphanCount
+
+	allIDs := make([]string, attachmentCount)
+	for i := range attachmentCount {
+		id := domain.NewAttachmentID()
+		allIDs[i] = id
+		dir := filepath.Join(homeDir, "attachments", id)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			b.Fatalf("mkdir attachment %d: %v", i, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "blob.txt"), []byte("data"), 0o600); err != nil {
+			b.Fatalf("write attachment %d: %v", i, err)
+		}
+	}
+
+	perThread := make([][]domain.ChatAttachment, threadCount)
+	for i := range referencedCount {
+		idx := i % threadCount
+		id := allIDs[i]
+		perThread[idx] = append(perThread[idx], domain.ChatAttachment{
+			ID:   id,
+			Kind: domain.AttachmentKindFile,
+			Name: "blob.txt",
+			Path: filepath.Join(homeDir, "attachments", id, "blob.txt"),
+			Size: 4,
+		})
+	}
+
+	for i := range threadCount {
+		tid := domain.NewThreadID()
+		proj := domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 tid,
+				ProjectID:          pid,
+				Title:              fmt.Sprintf("Bench thread %d", i),
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+				RuntimeMode:        domain.RuntimeModeApprovalRequired,
+				InteractionMode:    domain.InteractionModeDefault,
+				Lineage:            domain.ThreadLineage{RootThreadID: tid},
+				CreatedAt:          now,
+				UpdatedAt:          now,
+			},
+			Messages: []domain.ConversationMessage{{
+				ID:          domain.NewMessageID(),
+				ThreadID:    tid,
+				Role:        domain.MessageRoleUser,
+				Text:        padding,
+				Attachments: perThread[i],
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}},
+			UpdatedAt: now,
+		}
+		if err := a.Store().Projections().UpsertWithSearchSync(ctx, proj, int64(i+1), store.SearchSyncPlan{Mode: store.SearchSyncSkip}); err != nil {
+			b.Fatalf("upsert bench thread %d: %v", i, err)
+		}
+	}
+	return a, allIDs
+}
+
+func BenchmarkDoctorAttachmentLiveness(b *testing.B) {
+	a, _ := setupAttachmentBenchApp(b, 20)
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		report, err := a.Doctor(ctx, false)
+		if err != nil {
+			b.Fatalf("Doctor: %v", err)
+		}
+		if len(report.OrphanAttachments) != 20 {
+			b.Fatalf("OrphanAttachments = %d, want 20", len(report.OrphanAttachments))
+		}
+	}
+}
+
+func BenchmarkWorkspacesRemoveUnreferencedAttachments(b *testing.B) {
+	a, ids := setupAttachmentBenchApp(b, 0)
+	ctx := b.Context()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := a.Engine().Workspaces.RemoveUnreferencedAttachments(ctx, ids...); err != nil {
+			b.Fatalf("RemoveUnreferencedAttachments: %v", err)
+		}
+	}
+}
