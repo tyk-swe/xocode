@@ -95,11 +95,13 @@ func HashPairingToken(raw string) string {
 }
 
 type ServerConfig struct {
-	Host           string   `toml:"host,omitempty" json:"host,omitempty"`
-	Port           int      `toml:"port,omitempty" json:"port,omitempty"`
-	TLSCertFile    string   `toml:"tls_cert_file,omitempty" json:"tlsCertFile,omitempty"`
-	TLSKeyFile     string   `toml:"tls_key_file,omitempty" json:"tlsKeyFile,omitempty"`
-	AllowedOrigins []string `toml:"allowed_origins,omitempty" json:"allowedOrigins,omitempty"`
+	Host               string   `toml:"host,omitempty" json:"host,omitempty"`
+	Port               int      `toml:"port,omitempty" json:"port,omitempty"`
+	TLSCertFile        string   `toml:"tls_cert_file,omitempty" json:"tlsCertFile,omitempty"`
+	TLSKeyFile         string   `toml:"tls_key_file,omitempty" json:"tlsKeyFile,omitempty"`
+	AllowedOrigins     []string `toml:"allowed_origins,omitempty" json:"allowedOrigins,omitempty"`
+	TailscaleServe     bool     `toml:"tailscale_serve,omitempty" json:"tailscaleServe,omitempty"`
+	TailscaleServePort int      `toml:"tailscale_serve_port,omitempty" json:"tailscaleServePort,omitempty"`
 }
 
 func (s ServerConfig) EffectiveHost() string {
@@ -930,11 +932,13 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 		return Config{}, err
 	}
 	cfg.Server = ServerConfig{
-		Host:           strings.TrimSpace(parsed.Server.Host),
-		Port:           parsed.Server.Port,
-		TLSCertFile:    strings.TrimSpace(parsed.Server.TLSCertFile),
-		TLSKeyFile:     strings.TrimSpace(parsed.Server.TLSKeyFile),
-		AllowedOrigins: slices.Clone(parsed.Server.AllowedOrigins),
+		Host:               strings.TrimSpace(parsed.Server.Host),
+		Port:               parsed.Server.Port,
+		TLSCertFile:        strings.TrimSpace(parsed.Server.TLSCertFile),
+		TLSKeyFile:         strings.TrimSpace(parsed.Server.TLSKeyFile),
+		AllowedOrigins:     slices.Clone(parsed.Server.AllowedOrigins),
+		TailscaleServe:     parsed.Server.TailscaleServe,
+		TailscaleServePort: parsed.Server.TailscaleServePort,
 	}
 	cfg.Diagnostics = DiagnosticsConfig{
 		PruneIntervalHours:       parsed.Diagnostics.PruneIntervalHours,
@@ -1241,6 +1245,9 @@ func validateTextGeneration(t TextGenerationConfig) error {
 func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, tokens []PairingToken, peers map[string]PeerEnvironment) error {
 	if srv.Port < 0 || srv.Port > 65535 {
 		return fmt.Errorf("invalid server.port %d: expected 0..65535", srv.Port)
+	}
+	if srv.TailscaleServePort < 0 || srv.TailscaleServePort > 65535 {
+		return fmt.Errorf("invalid server.tailscale_serve_port %d: expected 0..65535", srv.TailscaleServePort)
 	}
 	if (srv.TLSCertFile == "") != (srv.TLSKeyFile == "") {
 		return fmt.Errorf("server.tls_cert_file and server.tls_key_file must both be set")

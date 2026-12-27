@@ -206,6 +206,10 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Port:          %d\n", cfg.Server.Port)
 			fmt.Fprintf(out, "  TLS Cert File: %s\n", valueOrDash(cfg.Server.TLSCertFile))
 			fmt.Fprintf(out, "  TLS Key File:  %s\n", valueOrDash(cfg.Server.TLSKeyFile))
+			fmt.Fprintf(out, "  Tailscale Serve: %t%s\n", cfg.Server.TailscaleServe, lockedPolicySuffix(cfg, "server.tailscale_serve"))
+			if cfg.Server.TailscaleServePort > 0 {
+				fmt.Fprintf(out, "  Tailscale Serve Port: %d\n", cfg.Server.TailscaleServePort)
+			}
 			if len(cfg.Server.AllowedOrigins) > 0 {
 				fmt.Fprintf(out, "  Allowed Origins: %s\n", strings.Join(cfg.Server.AllowedOrigins, ", "))
 			}
@@ -729,6 +733,28 @@ func configSetSpecs() []configSetSpec {
 			key: "server.tls_key_file",
 			apply: func(cfg *config.Config, _, value string) error {
 				cfg.Server.TLSKeyFile = value
+				return nil
+			},
+		},
+		{
+			key: "server.tailscale_serve",
+			apply: func(cfg *config.Config, key, value string) error {
+				v, err := parseBoolConfigValue(key, value)
+				if err != nil {
+					return err
+				}
+				cfg.Server.TailscaleServe = v
+				return nil
+			},
+		},
+		{
+			key: "server.tailscale_serve_port",
+			apply: func(cfg *config.Config, key, value string) error {
+				port, err := strconv.Atoi(value)
+				if err != nil || port < 0 || port > 65535 {
+					return fmt.Errorf("invalid port for %s: %q", key, value)
+				}
+				cfg.Server.TailscaleServePort = port
 				return nil
 			},
 		},

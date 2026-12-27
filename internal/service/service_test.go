@@ -70,6 +70,38 @@ func TestEnvFileParsingAndApply(t *testing.T) {
 	}
 }
 
+func TestServiceManagerTailscaleServeFlagsAcrossPlatforms(t *testing.T) {
+	ctx := context.Background()
+
+	for _, plat := range []string{"linux", "darwin", "windows"} {
+		t.Run(plat, func(t *testing.T) {
+			home := t.TempDir()
+			svcDir := t.TempDir()
+			opts := Options{
+				Platform:           plat,
+				HomeDir:            home,
+				BinaryPath:         "/usr/local/bin/xocode",
+				ServiceDir:         svcDir,
+				TailscaleServe:     true,
+				TailscaleServePort: 8443,
+				SkipSystemCtl:      true,
+			}
+			info, err := Install(ctx, opts)
+			if err != nil {
+				t.Fatalf("Install(%s): %v", plat, err)
+			}
+			unitBytes, err := os.ReadFile(info.UnitPath)
+			if err != nil {
+				t.Fatalf("read unit %s: %v", info.UnitPath, err)
+			}
+			unit := string(unitBytes)
+			if !strings.Contains(unit, "--tailscale-serve") || !strings.Contains(unit, "--tailscale-serve-port") || !strings.Contains(unit, "8443") {
+				t.Fatalf("expected tailscale serve flags in %s unit:\n%s", plat, unit)
+			}
+		})
+	}
+}
+
 func TestServiceManagerLifecycleAcrossPlatforms(t *testing.T) {
 	ctx := context.Background()
 

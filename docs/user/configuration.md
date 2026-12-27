@@ -186,7 +186,7 @@ Supported `config set` keys (also listed by `xocode config set --help`):
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
 - `compaction.auto_compact_tokens`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
 - `notifications.enabled`, `notifications.method`, `notifications.only_when_unfocused`, `notifications.tmux_passthrough`, `notifications.on_complete`, `notifications.on_failure`, `notifications.on_prompt`
-- `server.host`, `server.port`, `server.tls_cert_file`, `server.tls_key_file`
+- `server.host`, `server.port`, `server.tls_cert_file`, `server.tls_key_file`, `server.tailscale_serve`, `server.tailscale_serve_port`
 - `diagnostics.otlp_endpoint`, `diagnostics.keep_awake`, `diagnostics.prune_interval_hours`, `diagnostics.outbox_retention_hours`, `diagnostics.tool_payload_retention_days`
 - `text_generation.provider`, `text_generation.base_url`, `text_generation.api_key_env`, `text_generation.api_key_ref`, `text_generation.model`, `text_generation.models.<feature>`
 - `mcp.bind_address`, `mcp.port`, `mcp.allow_local_webhooks`
