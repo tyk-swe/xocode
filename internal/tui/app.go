@@ -97,6 +97,8 @@ type Model struct {
 	sidebar           sidebarState
 	sidebarScroll     int
 	sideChat          *sideChatPane
+	sideChatThreads   map[domain.ThreadID]domain.ThreadID
+	sideChatSeq       uint64
 	prompt            dock.Prompt
 	promptShownAt     time.Time
 	hiddenPlans       map[string]bool
@@ -246,6 +248,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		timeline:           transcript.New(palette),
 		composer:           composer.New(palette),
 		historyStore:       newHistoryStore(historyPath, promptHistoryLimit),
+		sideChatThreads:    make(map[domain.ThreadID]domain.ThreadID),
 		keys:               reg,
 		after:              afterDelay,
 		history:            newThreadHistory(),
@@ -651,10 +654,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleSideChatLoaded(msg)
 
 	case sideChatSentMsg:
-		if msg.err != nil {
-			return m, m.setToast(toastError, formatErrorWithContext("Side chat send failed", msg.err))
-		}
-		return m, nil
+		return m.handleSideChatSent(msg)
 
 	case sideChatClosedMsg:
 		return m, nil
@@ -1224,7 +1224,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if threadID == "" && ev.Metadata != nil {
 			threadID = ev.Metadata.ID
 		}
-		if m.sideChat != nil && threadID == m.sideChat.threadID {
+		if m.sideChat != nil && m.sideChat.threadID != "" && threadID == m.sideChat.threadID {
 			if ev.DurableSequence > m.lastEventSeq {
 				m.lastEventSeq = ev.DurableSequence
 			}
@@ -1420,6 +1420,9 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.diff != nil {
 		return m.handleDiffMouse(msg)
+	}
+	if m.sideChatVisible() {
+		return m.handleSideChatMouse(msg)
 	}
 
 	mouse := msg.Mouse()

@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
@@ -29,12 +30,17 @@ type sideChatPane struct {
 	timeline        transcript.Model
 	composer        composer.Model
 	hasSent         bool
+	loading         bool
+	openSeq         uint64
 }
 
 type sideChatOpenedMsg struct {
 	contextThreadID domain.ThreadID
 	projection      domain.ThreadProjection
 	prompt          string
+	openSeq         uint64
+	resumed         bool
+	staleCachedID   domain.ThreadID
 	err             error
 }
 
@@ -44,12 +50,104 @@ type sideChatClosedMsg struct {
 }
 
 type sideChatSentMsg struct {
-	threadID domain.ThreadID
-	err      error
+	threadID    domain.ThreadID
+	prompt      string
+	prevHasSent bool
+	err         error
 }
 
 func (m Model) sideChatVisible() bool {
 	return m.sideChat != nil && m.diff == nil
+}
+
+func (m Model) sideChatContextTitle(contextThreadID domain.ThreadID) string {
+	title := string(contextThreadID)
+	if m.activeProj != nil && m.activeProj.Thread.ID == contextThreadID {
+		return cmp.Or(m.activeProj.Thread.Title, title)
+	}
+	if shell, ok := m.findThread(contextThreadID); ok {
+		return cmp.Or(shell.Title, title)
+	}
+	return title
+}
+
+func (m *Model) rememberSideChat(contextThreadID, threadID domain.ThreadID) {
+	if contextThreadID == "" || threadID == "" {
+		return
+	}
+	if m.sideChatThreads == nil {
+		m.sideChatThreads = make(map[domain.ThreadID]domain.ThreadID)
+	}
+	m.sideChatThreads[contextThreadID] = threadID
+}
+
+func (m *Model) forgetSideChat(contextThreadID, threadID domain.ThreadID) {
+	if m.sideChatThreads == nil || contextThreadID == "" {
+		return
+	}
+	if threadID == "" || m.sideChatThreads[contextThreadID] == threadID {
+		delete(m.sideChatThreads, contextThreadID)
+	}
+}
+
+func (m Model) cachedSideChatID(contextThreadID domain.ThreadID) domain.ThreadID {
+	if m.sideChatThreads == nil {
+		return ""
+	}
+	return m.sideChatThreads[contextThreadID]
+}
+
+func (m Model) sideChatActiveRunID() domain.RunID {
+	if m.sideChat == nil || m.sideChat.loading || m.sideChat.proj == nil {
+		return ""
+	}
+	shell := domain.BuildThreadShell(*m.sideChat.proj)
+	if shell.ActiveRunID != nil {
+		return *shell.ActiveRunID
+	}
+	return ""
+}
+
+func (m Model) sideChatRunInProgress() bool {
+	return m.sideChatActiveRunID() != ""
+}
+
+func (m Model) sideChatStopUnresponsive() bool {
+	if m.sideChat == nil || m.sideChat.proj == nil {
+		return false
+	}
+	request, found := m.sideChat.proj.StopRequest(m.sideChatActiveRunID())
+	return found && request.UnresponsiveAt != nil
+}
+
+func (m Model) interruptSideChatRunCmd(reason string) tea.Cmd {
+	if m.sideChat == nil || m.sideChat.threadID == "" {
+		return nil
+	}
+	shell := domain.ThreadShell{ID: m.sideChat.threadID}
+	if id := m.sideChatActiveRunID(); id != "" {
+		shell.ActiveRunID = &id
+	}
+	cmd, action, err := choices.StopCommand(shell, reason, m.sideChatStopUnresponsive())
+	if err != nil {
+		return m.setToast(toastError, formatError(err))
+	}
+	notice := map[string]string{"force stopped": "Force stopped", "interrupted": "Interrupt requested", "stopped": "Side chat stopped"}
+	return m.dispatchActionCmd(notice[action], false, cmd)
+}
+
+func parseSideChatArgs(raw string) (bool, string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "new" {
+		return true, ""
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "new "); ok {
+		return true, strings.TrimSpace(rest)
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "new\t"); ok {
+		return true, strings.TrimSpace(rest)
+	}
+	return false, trimmed
 }
 
 func (m Model) activeThreadLineage() (domain.ThreadLineage, bool) {
@@ -62,7 +160,15 @@ func (m Model) activeThreadLineage() (domain.ThreadLineage, bool) {
 	return domain.ThreadLineage{}, false
 }
 
-func (m Model) openSideChat(prompt string) (Model, tea.Cmd) {
+func (m Model) openSideChat(raw string) (Model, tea.Cmd) {
+	fresh, prompt := parseSideChatArgs(raw)
+	return m.openSideChatWithMode(prompt, fresh)
+}
+
+func (m Model) openSideChatWithMode(prompt string, fresh bool) (Model, tea.Cmd) {
+	if m.diff != nil {
+		return m, m.setToast(toastError, "Close diff view before opening side chat")
+	}
 	if m.activeThreadID == "" {
 		return m, m.setToast(toastError, "No active thread for side chat")
 	}
@@ -75,7 +181,10 @@ func (m Model) openSideChat(prompt string) (Model, tea.Cmd) {
 		}
 	}
 	trimmed := strings.TrimSpace(prompt)
-	if m.sideChat != nil && m.sideChat.contextThreadID == m.activeThreadID {
+	if !fresh && m.sideChat != nil && m.sideChat.contextThreadID == m.activeThreadID {
+		if m.sideChat.loading {
+			return m, nil
+		}
 		if trimmed != "" {
 			return m.sendSideChatPrompt(trimmed)
 		}
@@ -86,7 +195,38 @@ func (m Model) openSideChat(prompt string) (Model, tea.Cmd) {
 		m, closeCmd = m.closeSideChat()
 	}
 	sourceID := m.activeThreadID
+	var cachedID domain.ThreadID
+	if !fresh {
+		cachedID = m.cachedSideChatID(sourceID)
+	}
+	m.sideChatSeq++
+	seq := m.sideChatSeq
+	m.sideChat = &sideChatPane{
+		contextThreadID: sourceID,
+		contextTitle:    m.sideChatContextTitle(sourceID),
+		timeline:        transcript.New(m.palette),
+		composer:        composer.New(m.palette).SetPlaceholder("Ask a side question…"),
+		loading:         true,
+		openSeq:         seq,
+	}
+	m.recalculateLayout()
+	var scanCmd tea.Cmd
+	m, scanCmd = m.syncScanner()
 	openCmd := m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		var staleCachedID domain.ThreadID
+		if cachedID != "" {
+			proj, err := b.GetThread(ctx, cachedID)
+			if err == nil && proj.Thread.ID != "" && proj.Thread.DeletedAt == nil {
+				return sideChatOpenedMsg{
+					contextThreadID: sourceID,
+					projection:      proj,
+					prompt:          trimmed,
+					openSeq:         seq,
+					resumed:         true,
+				}
+			}
+			staleCachedID = cachedID
+		}
 		proj, err := b.ForkThread(ctx, ForkThreadInput{
 			SourceThreadID: sourceID,
 			SourcePoint:    domain.ThreadForkSourcePoint{Type: "latest_stable"},
@@ -96,25 +236,31 @@ func (m Model) openSideChat(prompt string) (Model, tea.Cmd) {
 			contextThreadID: sourceID,
 			projection:      proj,
 			prompt:          trimmed,
+			openSeq:         seq,
+			staleCachedID:   staleCachedID,
 			err:             err,
 		}
 	})
-	return m, tea.Batch(closeCmd, openCmd)
+	return m, tea.Batch(closeCmd, openCmd, scanCmd)
 }
 
 func (m Model) handleSideChatOpened(msg sideChatOpenedMsg) (Model, tea.Cmd) {
+	if msg.staleCachedID != "" {
+		m.forgetSideChat(msg.contextThreadID, msg.staleCachedID)
+	}
+	stale := m.sideChat == nil || !m.sideChat.loading || m.sideChat.openSeq != msg.openSeq || msg.contextThreadID != m.activeThreadID
 	if msg.err != nil {
+		if !stale {
+			m.sideChat = nil
+			m.recalculateLayout()
+		}
 		return m, m.setToast(toastError, formatErrorWithContext("Side chat failed", msg.err))
 	}
-	if msg.contextThreadID != m.activeThreadID {
-		threadID := msg.projection.Thread.ID
-		return m, m.deleteSideChatIfUnusedCmd(threadID)
-	}
-	contextTitle := string(msg.contextThreadID)
-	if m.activeProj != nil && m.activeProj.Thread.ID == msg.contextThreadID {
-		contextTitle = cmp.Or(m.activeProj.Thread.Title, contextTitle)
-	} else if shell, ok := m.findThread(msg.contextThreadID); ok {
-		contextTitle = cmp.Or(shell.Title, contextTitle)
+	if stale {
+		if msg.resumed {
+			return m, nil
+		}
+		return m, m.deleteSideChatIfUnusedCmd(msg.projection.Thread.ID)
 	}
 	proj := msg.projection
 	comp := composer.New(m.palette).SetPlaceholder("Ask a side question…")
@@ -122,11 +268,12 @@ func (m Model) handleSideChatOpened(msg sideChatOpenedMsg) (Model, tea.Cmd) {
 	m.sideChat = &sideChatPane{
 		threadID:        proj.Thread.ID,
 		contextThreadID: msg.contextThreadID,
-		contextTitle:    contextTitle,
+		contextTitle:    m.sideChatContextTitle(msg.contextThreadID),
 		proj:            &proj,
 		timeline:        tl,
 		composer:        comp,
-		hasSent:         len(proj.Runs) > 0,
+		hasSent:         msg.resumed || len(proj.Runs) > 0,
+		openSeq:         msg.openSeq,
 	}
 	m.recalculateLayout()
 	m.sideChat.timeline = m.sideChat.timeline.Sync(m.transcriptSourceFor(proj, transcript.SyncHintFull))
@@ -137,7 +284,7 @@ func (m Model) handleSideChatOpened(msg sideChatOpenedMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) sendSideChatPrompt(text string) (Model, tea.Cmd) {
-	if m.sideChat == nil {
+	if m.sideChat == nil || m.sideChat.loading {
 		return m, nil
 	}
 	trimmed := strings.TrimSpace(text)
@@ -145,6 +292,7 @@ func (m Model) sendSideChatPrompt(text string) (Model, tea.Cmd) {
 		return m, nil
 	}
 	sc := *m.sideChat
+	prevHasSent := sc.hasSent
 	sc.hasSent = true
 	sc.composer = sc.composer.Reset()
 	m.sideChat = &sc
@@ -156,8 +304,34 @@ func (m Model) sendSideChatPrompt(text string) (Model, tea.Cmd) {
 			Text:         trimmed,
 			DispatchMode: domain.DispatchStartImmediately,
 		})
-		return sideChatSentMsg{threadID: threadID, err: err}
+		return sideChatSentMsg{
+			threadID:    threadID,
+			prompt:      trimmed,
+			prevHasSent: prevHasSent,
+			err:         err,
+		}
 	})
+}
+
+func (m Model) handleSideChatSent(msg sideChatSentMsg) (Model, tea.Cmd) {
+	if msg.err == nil {
+		if m.sideChat != nil && m.sideChat.threadID == msg.threadID {
+			m.rememberSideChat(m.sideChat.contextThreadID, msg.threadID)
+		}
+		return m, nil
+	}
+	if m.sideChat != nil && m.sideChat.threadID == msg.threadID {
+		sc := *m.sideChat
+		if sc.composer.Empty() && msg.prompt != "" {
+			sc.composer = sc.composer.SetValue(msg.prompt)
+		}
+		if sc.proj == nil || len(sc.proj.Runs) == 0 {
+			sc.hasSent = msg.prevHasSent
+		}
+		m.sideChat = &sc
+		m.recalculateLayout()
+	}
+	return m, m.setToast(toastError, formatErrorWithContext("Side chat send failed", msg.err))
 }
 
 func (m Model) deleteSideChatIfUnusedCmd(threadID domain.ThreadID) tea.Cmd {
@@ -176,12 +350,38 @@ func (m Model) closeSideChat() (Model, tea.Cmd) {
 	}
 	sc := m.sideChat
 	m.sideChat = nil
+	if m.chord == chordInterrupt {
+		m.chord = chordNone
+	}
 	m.recalculateLayout()
-	unused := !sc.hasSent && (sc.proj == nil || len(sc.proj.Runs) == 0)
-	if !unused {
+	if sc.loading || sc.threadID == "" {
 		return m, nil
 	}
+	unused := !sc.hasSent && (sc.proj == nil || len(sc.proj.Runs) == 0)
+	if !unused {
+		m.rememberSideChat(sc.contextThreadID, sc.threadID)
+		return m, nil
+	}
+	m.forgetSideChat(sc.contextThreadID, sc.threadID)
 	return m, m.deleteSideChatIfUnusedCmd(sc.threadID)
+}
+
+func (m Model) handleSideChatEscape() (tea.Model, tea.Cmd) {
+	if m.sideChat == nil {
+		return m, nil
+	}
+	if m.sideChat.loading {
+		return m.closeSideChat()
+	}
+	if m.sideChatRunInProgress() {
+		if m.chord == chordInterrupt {
+			m.chord = chordNone
+			return m, m.interruptSideChatRunCmd("Interrupted by user (Esc)")
+		}
+		next, armCmd := m.arm(chordInterrupt, interruptTimeout)
+		return next, tea.Batch(armCmd, next.setToast(toastInfo, "Side chat running · press esc again to interrupt"))
+	}
+	return m.closeSideChat()
 }
 
 func (m Model) handleSideChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -189,15 +389,31 @@ func (m Model) handleSideChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	key := msg.String()
-	switch key {
-	case "esc":
-		return m.closeSideChat()
-	case "enter":
+	if key == "esc" {
+		return m.handleSideChatEscape()
+	}
+	if m.chord == chordInterrupt {
+		m.chord = chordNone
+	}
+	if m.sideChat.loading {
+		return m, nil
+	}
+	sendKey := m.sendShortcut()
+	switch {
+	case key == "ctrl+n":
+		return m.openSideChatWithMode("", true)
+	case key == sendKey:
 		if strings.TrimSpace(m.sideChat.composer.Value()) != "" {
 			return m.sendSideChatPrompt(m.sideChat.composer.Value())
 		}
 		return m, nil
-	case "pgup", "pgdown", "alt+up", "alt+down":
+	case key == "enter" && sendKey == config.SendShortcutCtrlEnter:
+		sc := *m.sideChat
+		sc.composer = sc.composer.Newline()
+		m.sideChat = &sc
+		m.recalculateLayout()
+		return m, nil
+	case key == "pgup" || key == "pgdown" || key == "alt+up" || key == "alt+down":
 		sc := *m.sideChat
 		var cmd tea.Cmd
 		sc.timeline, cmd = sc.timeline.Scroll(msg)
@@ -212,8 +428,29 @@ func (m Model) handleSideChatKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) handleSideChatPaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+func (m Model) handleSideChatMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.sideChat == nil {
+		return m, nil
+	}
+	mouse := msg.Mouse()
+	if m.sideChatRect.contains(mouse.X, mouse.Y) {
+		if _, ok := wheelStep(msg, 1); ok && !m.sideChat.loading {
+			sc := *m.sideChat
+			var cmd tea.Cmd
+			sc.timeline, cmd = sc.timeline.Scroll(msg)
+			m.sideChat = &sc
+			return m, cmd
+		}
+		return m, nil
+	}
+	if isLeftClick(msg) && !m.sideChatRunInProgress() {
+		return m.closeSideChat()
+	}
+	return m, nil
+}
+
+func (m Model) handleSideChatPaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
+	if m.sideChat == nil || m.sideChat.loading {
 		return m, nil
 	}
 	sc := *m.sideChat
@@ -321,15 +558,27 @@ func (m Model) sideChatView() string {
 	heading := ui.Fg(m.palette.Text).Bold(true)
 	muted := ui.Fg(m.palette.Muted)
 
-	header := alignLeftRight(heading.Render("Side chat"), muted.Render("esc close"), width)
+	headerHint := "esc close"
+	if sc.loading {
+		headerHint = "esc cancel"
+	} else if m.sideChatRunInProgress() {
+		headerHint = "ctrl+c stop"
+	}
+	header := alignLeftRight(heading.Render("Side chat"), muted.Render(headerHint), width)
 	subtitle := ui.Truncate(muted.Render("from "+oneLine(sc.contextTitle)), width)
 
 	inputH := sc.composer.InputHeight()
 	timelineH := max(m.sideChatRect.h-sideChatChromeLines-inputH, 1)
 	var bodyLines []string
-	if sc.proj != nil && (len(sc.proj.Messages) > 0 || len(sc.proj.Runs) > 0) {
+	switch {
+	case sc.loading:
+		bodyLines = []string{
+			"",
+			muted.Render(ui.Truncate(ui.SpinnerFrame(m.scanFrame/2)+" Opening side chat…", width)),
+		}
+	case sc.proj != nil && (len(sc.proj.Messages) > 0 || len(sc.proj.Runs) > 0):
 		bodyLines = strings.Split(sc.timeline.View(m.scanFrame/2), "\n")
-	} else {
+	default:
 		bodyLines = []string{
 			"",
 			muted.Render(ui.Truncate("Quick question without leaving this thread.", width)),
@@ -351,9 +600,20 @@ func (m Model) sideChatView() string {
 	for i, line := range promptLines {
 		promptLines[i] = ui.Truncate(line, width)
 	}
-	hintText := "enter send · esc close"
-	if !sc.hasSent && (sc.proj == nil || len(sc.proj.Runs) == 0) {
-		hintText = "enter send · esc discard"
+	sendLabel := "enter"
+	if m.sendShortcut() == config.SendShortcutCtrlEnter {
+		sendLabel = "ctrl+enter"
+	}
+	hintText := sendLabel + " send · ctrl+n new · esc close"
+	switch {
+	case sc.loading:
+		hintText = "esc cancel"
+	case m.sideChatRunInProgress() && m.chord == chordInterrupt:
+		hintText = "esc again to interrupt"
+	case m.sideChatRunInProgress():
+		hintText = "ctrl+c stop · esc×2 interrupt"
+	case !sc.hasSent && (sc.proj == nil || len(sc.proj.Runs) == 0):
+		hintText = sendLabel + " send · esc discard"
 	}
 	footer := ui.Truncate(muted.Render(hintText), width)
 

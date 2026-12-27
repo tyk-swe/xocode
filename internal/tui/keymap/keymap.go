@@ -208,7 +208,7 @@ var commands = []Command{
 	{ID: ThreadArchive, Category: CategoryThread, Title: "Archive or unarchive thread", Slash: "archive", SearchOnly: true},
 	{ID: ThreadDelete, Category: CategoryThread, Title: "Delete thread", Slash: "delete", SearchOnly: true},
 	{ID: ThreadFork, Category: CategoryThread, Title: "Fork thread", Slash: "fork", Args: "[title]", SearchOnly: true},
-	{ID: ThreadSideChat, Category: CategoryThread, Title: "Open side chat", Slash: "side", Aliases: []string{"side-chat", "sidechat"}, Args: "[prompt]", SearchOnly: true},
+	{ID: ThreadSideChat, Category: CategoryThread, Title: "Open side chat", Slash: "side", Aliases: []string{"side-chat", "sidechat"}, Args: "[new] [prompt]", SearchOnly: true},
 	{ID: ThreadMergeBack, Category: CategoryThread, Title: "Merge this fork back into its parent", Slash: "merge-back", SearchOnly: true},
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 

@@ -384,10 +384,11 @@ func (m Model) animating() bool {
 	})
 	loadingThread := m.threadLoading || (m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr == "")
 	loadingDiff := m.diff != nil && !m.diff.loaded
+	sideChatActive := m.sideChatVisible() && (m.sideChat.loading || m.sideChatRunInProgress())
 	reconnecting := m.connState == ConnectionReconnecting
 	return m.activeRunInProgress() || len(m.backgroundOps) > 0 ||
 		(listing && slices.ContainsFunc(m.threads, isWorkingThread)) ||
-		loadingModal || loadingThread || loadingDiff || reconnecting
+		loadingModal || loadingThread || loadingDiff || sideChatActive || reconnecting
 }
 
 func (m Model) syncScanner() (Model, tea.Cmd) {
