@@ -12,25 +12,23 @@ import (
 )
 
 func (b *toolkitBuilder) registerIssueTools() {
-	hasIssues := b.backend.Forge != nil && b.scope.ForgeAvailable || b.scope.IssueTracker
-
-	addTool(b, "list_issues", b.handleListIssues, hasIssues, openWorldAnnotations(true, false),
+	addTool(b, "list_issues", (*toolkitBuilder).handleListIssues, hasIssues, openWorldAnnotations(true, false),
 		"List the most recently updated issues. Continue with nextCursor. If truncated without a cursor, narrow the query.")
-	addTool(b, "read_issue", b.handleReadIssue, hasIssues, openWorldAnnotations(true, false),
+	addTool(b, "read_issue", (*toolkitBuilder).handleReadIssue, hasIssues, openWorldAnnotations(true, false),
 		"Read an issue: body, state, labels, assignees, and linked pull requests. Pass its url or key.")
-	addHostTool(b, "create_issue", b.handleCreateIssue, hasIssues, openWorldAnnotations(false, false),
+	addHostTool(b, "create_issue", (*toolkitBuilder).handleCreateIssue, hasIssues, openWorldAnnotations(false, false),
 		"File an issue in a project's tracker.")
-	addHostTool(b, "update_issue", b.handleUpdateIssue, hasIssues, openWorldAnnotations(false, false),
+	addHostTool(b, "update_issue", (*toolkitBuilder).handleUpdateIssue, hasIssues, openWorldAnnotations(false, false),
 		"Update an issue's title, body, labels, or assignees.")
-	addHostTool(b, "comment_on_issue", b.handleCommentOnIssue, hasIssues, openWorldAnnotations(false, false),
+	addHostTool(b, "comment_on_issue", (*toolkitBuilder).handleCommentOnIssue, hasIssues, openWorldAnnotations(false, false),
 		"Post a comment on an issue.")
-	addHostTool(b, "set_issue_state", b.handleSetIssueState, hasIssues, openWorldAnnotations(false, false),
+	addHostTool(b, "set_issue_state", (*toolkitBuilder).handleSetIssueState, hasIssues, openWorldAnnotations(false, false),
 		"Move an issue to one of its states (e.g. open or closed).")
-	addTool(b, "link_issue", b.handleLinkIssue, true, writeAnnotations(false),
+	addTool(b, "link_issue", (*toolkitBuilder).handleLinkIssue, alwaysEnabled, writeAnnotations(false),
 		"Link an issue to a thread so xocode shows it beside the thread.")
-	addTool(b, "unlink_issue", b.handleUnlinkIssue, true, writeAnnotations(true),
+	addTool(b, "unlink_issue", (*toolkitBuilder).handleUnlinkIssue, alwaysEnabled, writeAnnotations(true),
 		"Remove an issue link from a thread. The issue itself is not changed.")
-	addTool(b, "list_thread_issues", b.handleListThreadIssues, true, readOnlyAnnotations(),
+	addTool(b, "list_thread_issues", (*toolkitBuilder).handleListThreadIssues, alwaysEnabled, readOnlyAnnotations(),
 		"List the issues linked to a thread.")
 }
 

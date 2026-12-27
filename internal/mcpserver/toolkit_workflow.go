@@ -14,7 +14,7 @@ import (
 )
 
 func (b *toolkitBuilder) registerWorkflowTools() {
-	addTool(b, "xo_workflow", b.handleWorkflow, true, writeAnnotations(true),
+	addTool(b, "xo_workflow", (*toolkitBuilder).handleWorkflow, alwaysEnabled, writeAnnotations(true),
 		"Project workflows. List newest runs by workflow, status, tag and subject. Pass before=nextBefore for older runs. Filter questions by kind. Only the user handles questions. Signal external waits with runId and wait, or workflow and channel. Reuse signalId for retries. Hooks need full access outside plan mode. The key-value store is shared across projects. Writing or deleting entries (store_set, store_delete) requires a top-level full-access caller outside plan mode.")
 }
 

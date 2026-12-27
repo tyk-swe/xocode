@@ -22,33 +22,33 @@ const runningTaskNext = "Completion wakes this thread. Do not wait on it or poll
 var taskRoles = []string{"implementation", "research", "review", "design", "test", "general"}
 
 func (b *toolkitBuilder) registerOrchestratorTools() {
-	addTool(b, "orchestrator_capabilities", b.handleCapabilities, true, readOnlyAnnotations(),
+	addTool(b, "orchestrator_capabilities", (*toolkitBuilder).handleCapabilities, alwaysEnabled, readOnlyAnnotations(),
 		"Check available providers, allowed modes and inherited settings before delegating. Search the full catalog for omitted models. Refresh after changing provider settings.")
-	addThreadTool(b, "delegate_task", b.handleDelegateTask, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+	addThreadTool(b, "delegate_task", (*toolkitBuilder).handleDelegateTask, notSubagent, openWorldAnnotations(false, true),
 		"Start one child agent with only task. No parent history. Separate checkout or PR per child: isolation:'worktree'. Keep taskId for task_status, task_cancel, and task_wake_policy. No secrets in task.")
-	addThreadTool(b, "task_status", b.handleTaskStatus, true, writeAnnotations(false),
+	addThreadTool(b, "task_status", (*toolkitBuilder).handleTaskStatus, alwaysEnabled, writeAnnotations(false),
 		"Read one delegated task you started. Do not call it on a running task before its completion wakes you. workState: working, waiting_for_children, result_available. Reading a terminal result acknowledges it, which cancels a settled_only task's wake that has not started.")
-	addThreadTool(b, "task_cancel", b.handleTaskCancel, true, writeAnnotations(true),
+	addThreadTool(b, "task_cancel", (*toolkitBuilder).handleTaskCancel, alwaysEnabled, writeAnnotations(true),
 		"Stop one delegated task by taskId. Stops its running and queued turns, its delegates, and its PR watches. A finished task keeps its result, and its wake is cancelled if it has not started.")
-	addThreadTool(b, "task_wake_policy", b.handleTaskWakePolicy, true, writeAnnotations(false),
+	addThreadTool(b, "task_wake_policy", (*toolkitBuilder).handleTaskWakePolicy, alwaysEnabled, writeAnnotations(false),
 		"Change completionWake of one delegated task you started. settled_only: reading its result with task_status cancels its wake. always: it wakes this thread even then.")
-	addThreadTool(b, "create_threads", b.handleCreateThreads, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+	addThreadTool(b, "create_threads", (*toolkitBuilder).handleCreateThreads, notSubagent, openWorldAnnotations(false, true),
 		"Create 1 to 20 new top-level threads in this project.")
-	addTool(b, "xo_thread_list", b.handleThreadList, !b.scope.IsSubagent, readOnlyAnnotations(),
+	addTool(b, "xo_thread_list", (*toolkitBuilder).handleThreadList, notSubagent, readOnlyAnnotations(),
 		"List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents.")
-	addTool(b, "xo_thread_read", b.handleThreadRead, true, readOnlyAnnotations(),
+	addTool(b, "xo_thread_read", (*toolkitBuilder).handleThreadRead, alwaysEnabled, readOnlyAnnotations(),
 		"Read the latest messages by default. For older ones pass beforePosition=earlierPosition. Read forward from afterPosition=-1, then nextPosition. Use activity for commands and file changes. To continue cut text pass itemId and textOffset=nextTextOffset.")
-	addTool(b, "xo_thread_update", b.handleThreadUpdate, true, writeAnnotations(false),
+	addTool(b, "xo_thread_update", (*toolkitBuilder).handleThreadUpdate, alwaysEnabled, writeAnnotations(false),
 		"Rename with title, replace tags (an empty list clears them), or use action=regenerate_title for a provider-generated title. Omit threadId for this thread.")
-	addTool(b, "xo_thread_send", b.handleThreadSend, true, openWorldAnnotations(false, true),
+	addTool(b, "xo_thread_send", (*toolkitBuilder).handleThreadSend, alwaysEnabled, openWorldAnnotations(false, true),
 		"Message a thread. Omit mode to honor follow-up preferences. A follow-up to your completed child starts another tracked task in the same thread. Keep the returned taskId.")
-	addTool(b, "xo_thread_wait", b.handleThreadWait, true, readOnlyAnnotations(),
+	addTool(b, "xo_thread_wait", (*toolkitBuilder).handleThreadWait, alwaysEnabled, readOnlyAnnotations(),
 		"Wait for the specified run or the latest run in a thread. Returns immediately if idle. Set untilOutput to return when output arrives or the run ends. outputMissing means a requested result never arrived. On timeout, follow next when present.")
-	addTool(b, "xo_thread_interrupt", b.handleThreadInterrupt, true, writeAnnotations(true),
+	addTool(b, "xo_thread_interrupt", (*toolkitBuilder).handleThreadInterrupt, alwaysEnabled, writeAnnotations(true),
 		"Interrupt a top-level thread's running turn (or stop=true to stop the thread, force=true to end a provider that ignored the interrupt). For a delegate, use task_cancel.")
-	addThreadTool(b, "xo_background_wait", b.handleBackgroundWait, b.scope.BackgroundWait, writeAnnotations(false),
+	addThreadTool(b, "xo_background_wait", (*toolkitBuilder).handleBackgroundWait, hasBackgroundWait, writeAnnotations(false),
 		"Keep thread Working for a background shell/Monitor: pass taskIds once started (not subagents, delegates, dev servers). waiting=false clears.")
-	addTool(b, "xo_workflow_stop", b.handleWorkflowStop, true, writeAnnotations(true),
+	addTool(b, "xo_workflow_stop", (*toolkitBuilder).handleWorkflowStop, alwaysEnabled, writeAnnotations(true),
 		"Cancel a project workflow by runId or request cancellation of your own delegated task by subagentId. Leave the calling thread running.")
 }
 

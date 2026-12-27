@@ -19,19 +19,19 @@ import (
 )
 
 func (b *toolkitBuilder) registerProjectTools() {
-	addTool(b, "xo_project_list", b.handleProjectList, true, readOnlyAnnotations(),
+	addTool(b, "xo_project_list", (*toolkitBuilder).handleProjectList, alwaysEnabled, readOnlyAnnotations(),
 		"List registered projects.")
-	addTool(b, "xo_project_read", b.handleProjectRead, true, readOnlyAnnotations(),
+	addTool(b, "xo_project_read", (*toolkitBuilder).handleProjectRead, alwaysEnabled, readOnlyAnnotations(),
 		"Read the workspace, defaults and scripts. Use xo_mcp_servers_read for project server overrides.")
-	addTool(b, "xo_project_create", b.handleProjectCreate, true, writeAnnotations(true),
+	addTool(b, "xo_project_create", (*toolkitBuilder).handleProjectCreate, alwaysEnabled, writeAnnotations(true),
 		"Register a project folder. createWorkspaceRootIfMissing creates it; no workspaceRoot initializes a new git repo. Setting workspaceRoot or scripts needs a full-access caller outside plan mode.")
-	addTool(b, "xo_project_update", b.handleProjectUpdate, true, writeAnnotations(true),
+	addTool(b, "xo_project_update", (*toolkitBuilder).handleProjectUpdate, alwaysEnabled, writeAnnotations(true),
 		"Update one project's settings. Pass defaultModelSelection=null to clear. Omitted fields are unchanged. Top-level caller outside plan mode only. Changing scripts needs a full-access caller outside plan mode.")
-	addHostTool(b, "xo_project_delete", b.handleProjectDelete, !b.scope.IsSubagent, writeAnnotations(true),
+	addHostTool(b, "xo_project_delete", (*toolkitBuilder).handleProjectDelete, notSubagent, writeAnnotations(true),
 		"Remove a project registration and leave the folder on disk. Nonempty projects require force. Finish pending work and remove schedules first. Top-level threads only.")
-	addHostTool(b, "xo_project_clone", b.handleProjectClone, true, openWorldAnnotations(false, true),
+	addHostTool(b, "xo_project_clone", (*toolkitBuilder).handleProjectClone, alwaysEnabled, openWorldAnnotations(false, true),
 		"Clone a git repository into a new or empty destinationPath.")
-	addTool(b, "xo_thread_launch", b.handleThreadLaunch, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+	addTool(b, "xo_thread_launch", (*toolkitBuilder).handleThreadLaunch, notSubagent, openWorldAnnotations(false, true),
 		"Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode. A new worktree runs the project setup scripts before the first turn only for such a caller.")
 }
 

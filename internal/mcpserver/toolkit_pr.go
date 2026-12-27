@@ -17,48 +17,46 @@ import (
 const childPRReportNext = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>."
 
 func (b *toolkitBuilder) registerPullRequestTools() {
-	hasForge := b.backend.Forge != nil && b.scope.ForgeAvailable
-
-	addTool(b, "link_pull_request", b.handleLinkPR, true, writeAnnotations(false),
+	addTool(b, "link_pull_request", (*toolkitBuilder).handleLinkPR, alwaysEnabled, writeAnnotations(false),
 		"Link a PR to this thread. xocode shows its status and settles the thread on merge. For several PRs, use link_pull_requests.")
-	addTool(b, "link_pull_requests", b.handleLinkPRs, true, writeAnnotations(false),
+	addTool(b, "link_pull_requests", (*toolkitBuilder).handleLinkPRs, alwaysEnabled, writeAnnotations(false),
 		"Link several PRs to a thread. URLs that are not PRs come back in invalidUrls.")
-	addTool(b, "unlink_pull_request", b.handleUnlinkPR, true, writeAnnotations(true),
+	addTool(b, "unlink_pull_request", (*toolkitBuilder).handleUnlinkPR, alwaysEnabled, writeAnnotations(true),
 		"Remove a PR link from this thread.")
-	addTool(b, "unlink_pull_requests", b.handleUnlinkPRs, true, writeAnnotations(true),
+	addTool(b, "unlink_pull_requests", (*toolkitBuilder).handleUnlinkPRs, alwaysEnabled, writeAnnotations(true),
 		"Unlink a thread's PRs whose last known state is in states.")
-	addTool(b, "list_thread_pull_requests", b.handleListThreadPRs, true, readOnlyAnnotations(),
+	addTool(b, "list_thread_pull_requests", (*toolkitBuilder).handleListThreadPRs, alwaysEnabled, readOnlyAnnotations(),
 		"List a thread's PRs, with last known state and stack order.")
-	addTool(b, "watch_pull_request", b.handleWatchPR, !b.scope.IsSubagent, writeAnnotations(false),
+	addTool(b, "watch_pull_request", (*toolkitBuilder).handleWatchPR, notSubagent, writeAnnotations(false),
 		"Watch an open PR for checks (default) or until merged. If watching is false, act on the returned checks now. Otherwise xocode wakes you for changes to checks, comments, reviews, conflicts or state.")
-	addTool(b, "unwatch_pull_request", b.handleUnwatchPR, !b.scope.IsSubagent, writeAnnotations(false),
+	addTool(b, "unwatch_pull_request", (*toolkitBuilder).handleUnwatchPR, notSubagent, writeAnnotations(false),
 		"Stop watching a PR for this thread. It stays linked.")
-	addTool(b, "write_pull_request_guides", b.handleWritePRGuides, hasForge, openWorldAnnotations(false, false),
+	addTool(b, "write_pull_request_guides", (*toolkitBuilder).handleWritePRGuides, hasForge, openWorldAnnotations(false, false),
 		"Review up to 20 PR diffs with the current provider. Providers without text generation get a diff outline. Read the outcome with read_pull_request_guide.")
-	addTool(b, "read_pull_request_guide", b.handleReadPRGuide, hasForge, openWorldAnnotations(true, false),
+	addTool(b, "read_pull_request_guide", (*toolkitBuilder).handleReadPRGuide, hasForge, openWorldAnnotations(true, false),
 		"Read a PR's stored review guide and run state. Never starts a run.")
-	addTool(b, "pull_request_read", b.handlePRRead, hasForge, openWorldAnnotations(true, false),
+	addTool(b, "pull_request_read", (*toolkitBuilder).handlePRRead, hasForge, openWorldAnnotations(true, false),
 		"Read one PR. Request detail with include. Only unresolved review threads by default. Continue lists with cursor and diff text with diffOffset.")
-	addTool(b, "pull_request_list", b.handlePRList, hasForge, openWorldAnnotations(true, false),
+	addTool(b, "pull_request_list", (*toolkitBuilder).handlePRList, hasForge, openWorldAnnotations(true, false),
 		"List recent PRs in this repository. Continue with nextCursor. If truncated without a cursor, narrow the query.")
-	addTool(b, "pull_request_create", b.handlePRCreate, hasForge, openWorldAnnotations(false, false),
+	addTool(b, "pull_request_create", (*toolkitBuilder).handlePRCreate, hasForge, openWorldAnnotations(false, false),
 		"Push this thread's branch, or head, then open its PR and link it.")
 	b.tools[len(b.tools)-1].hostOnly = true
-	addHostTool(b, "pull_request_update", b.handlePRUpdate, hasForge, openWorldAnnotations(false, false),
+	addHostTool(b, "pull_request_update", (*toolkitBuilder).handlePRUpdate, hasForge, openWorldAnnotations(false, false),
 		"Edit a PR's title, body, labels, or reviewers, close or reopen it, or set ready.")
-	addHostTool(b, "pull_request_respond", b.handlePRRespond, hasForge, openWorldAnnotations(false, false),
+	addHostTool(b, "pull_request_respond", (*toolkitBuilder).handlePRRespond, hasForge, openWorldAnnotations(false, false),
 		"Reply to, resolve, or reopen a review thread. Without reviewThreadId, comment on the PR.")
-	addHostTool(b, "pull_request_review", b.handlePRReview, hasForge, openWorldAnnotations(false, false),
+	addHostTool(b, "pull_request_review", (*toolkitBuilder).handlePRReview, hasForge, openWorldAnnotations(false, false),
 		"Submit a review: approve, request_changes, or comment. Approving checks expectedHeadSha.")
-	addHostTool(b, "pull_request_merge", b.handlePRMerge, hasForge, openWorldAnnotations(false, true),
+	addHostTool(b, "pull_request_merge", (*toolkitBuilder).handlePRMerge, hasForge, openWorldAnnotations(false, true),
 		"Merge a PR. Refuses if the head moved from expectedHeadSha.")
-	addHostTool(b, "pull_request_merge_stack", b.handlePRMergeStack, hasForge, openWorldAnnotations(false, true),
+	addHostTool(b, "pull_request_merge_stack", (*toolkitBuilder).handlePRMergeStack, hasForge, openWorldAnnotations(false, true),
 		"Merge a pull request stack bottom-to-top up to the target PR. Refuses if the head moved from expectedHeadSha.")
-	addHostTool(b, "pull_request_rebase_stack", b.handlePRRebaseStack, hasForge, openWorldAnnotations(false, true),
+	addHostTool(b, "pull_request_rebase_stack", (*toolkitBuilder).handlePRRebaseStack, hasForge, openWorldAnnotations(false, true),
 		"Rebase remote pull request stack branches bottom-to-top in a detached worktree and push with force-with-lease. Refuses if the head moved from expectedHeadSha.")
-	addTool(b, "ci_logs", b.handleCILogs, hasForge, openWorldAnnotations(true, false),
+	addTool(b, "ci_logs", (*toolkitBuilder).handleCILogs, hasForge, openWorldAnnotations(true, false),
 		"Read the tail of a PR's failing check logs, or one named check's.")
-	addHostTool(b, "ci_rerun", b.handleCIRerun, hasForge, openWorldAnnotations(false, false),
+	addHostTool(b, "ci_rerun", (*toolkitBuilder).handleCIRerun, hasForge, openWorldAnnotations(false, false),
 		"Re-run a PR's failing checks, or one named check.")
 }
 

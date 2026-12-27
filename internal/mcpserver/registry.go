@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tyk-swe/xocode/internal/attachment"
@@ -61,34 +61,88 @@ var implementation = &mcp.Implementation{Name: provider.ToolServerName, Version:
 
 const instructions = "xocode orchestrates threads, sub-agents, worktrees, workflows, pull requests, issues, and scheduled tasks. Call orchestrator_capabilities before delegating work."
 
+type toolEnableFunc func(InvocationScope, Backend) bool
+
+func alwaysEnabled(InvocationScope, Backend) bool             { return true }
+func notSubagent(scope InvocationScope, _ Backend) bool       { return !scope.IsSubagent }
+func hasThreadScope(scope InvocationScope, _ Backend) bool    { return scope.ThreadID != "" }
+func hasBackgroundWait(scope InvocationScope, _ Backend) bool { return scope.BackgroundWait }
+func hasForge(scope InvocationScope, backend Backend) bool {
+	return backend.Forge != nil && scope.ForgeAvailable
+}
+func hasIssues(scope InvocationScope, backend Backend) bool {
+	return backend.Forge != nil && scope.ForgeAvailable || scope.IssueTracker
+}
+func peerLinksEnabled(scope InvocationScope, backend Backend) bool {
+	return backend.PeerLinks != nil && !scope.PeerForwarded
+}
+
 type registeredTool struct {
 	*mcp.Tool
-	enabled    bool
+	enabled    toolEnableFunc
 	threadOnly bool
 	hostOnly   bool
 	contract   func(forwardable bool) (toolContract, error)
-	call       mcp.ToolHandler
+	call       func(b *toolkitBuilder, ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error)
+}
+
+func (t registeredTool) isEnabled(scope InvocationScope, backend Backend) bool {
+	return t.enabled == nil || t.enabled(scope, backend)
+}
+
+type toolCatalog struct {
+	tools  []registeredTool
+	byName map[string]registeredTool
+}
+
+func newToolCatalog(contracts map[string]toolContract) *toolCatalog {
+	catalog := &toolCatalog{}
+	b := &toolkitBuilder{
+		contracts: contracts,
+		catalog:   catalog,
+	}
+	b.buildAll()
+	catalog.tools = b.tools
+	catalog.byName = make(map[string]registeredTool, len(b.tools))
+	for _, t := range b.tools {
+		catalog.byName[t.Name] = t
+	}
+	return catalog
+}
+
+func (c *toolCatalog) searchable(scope InvocationScope, backend Backend) []SearchableTool {
+	out := make([]SearchableTool, 0, len(c.tools))
+	for _, t := range c.tools {
+		out = append(out, SearchableTool{
+			Name:        t.Name,
+			Description: t.Description,
+			InputSchema: t.InputSchema,
+			Enabled:     t.isEnabled(scope, backend) && scope.allowsTool(t) == nil,
+		})
+	}
+	return out
 }
 
 type toolkitBuilder struct {
 	backend   Backend
 	scope     InvocationScope
 	contracts map[string]toolContract
+	catalog   *toolCatalog
 	uploads   *uploadStore
 	hooks     *hookStore
 	approvals *sessionApprovalCache
 	tools     []registeredTool
 }
 
-func addTool[In, Out any](b *toolkitBuilder, name string, fn func(context.Context, In) (Out, error), enabled bool, annotations *mcp.ToolAnnotations, description string) {
+func addTool[In, Out any](b *toolkitBuilder, name string, fn func(*toolkitBuilder, context.Context, In) (Out, error), enabled toolEnableFunc, annotations *mcp.ToolAnnotations, description string) {
 	addTypedTool(b, &mcp.Tool{Name: name, Description: description, Annotations: annotations}, enabled, fn)
 }
 
 func addTypedTool[In, Out any](
 	b *toolkitBuilder,
 	tool *mcp.Tool,
-	enabled bool,
-	fn func(ctx context.Context, input In) (Out, error),
+	enabled toolEnableFunc,
+	fn func(b *toolkitBuilder, ctx context.Context, input In) (Out, error),
 ) {
 	addTypedToolWithApproval(b, tool, enabled, false, fn)
 }
@@ -96,9 +150,9 @@ func addTypedTool[In, Out any](
 func addTypedToolWithApproval[In, Out any](
 	b *toolkitBuilder,
 	tool *mcp.Tool,
-	enabled bool,
+	enabled toolEnableFunc,
 	skipApproval bool,
-	fn func(ctx context.Context, input In) (Out, error),
+	fn func(b *toolkitBuilder, ctx context.Context, input In) (Out, error),
 ) {
 	contract, ok := b.contracts[tool.Name]
 	if !ok {
@@ -114,7 +168,8 @@ func addTypedToolWithApproval[In, Out any](
 		declared.OutputSchema = contract.output
 	}
 	toolIdx := len(b.tools)
-	call := func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	catalog := b.catalog
+	call := func(b *toolkitBuilder, ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		rawArgs := req.Params.Arguments
 		if tool.Name != "xo_peer_link_remove" {
 			if targetEnvID, strippedArgs, hasEnvID, parseErr := extractEnvironmentID(rawArgs); parseErr != nil {
@@ -123,7 +178,7 @@ func addTypedToolWithApproval[In, Out any](
 				return res, nil
 			} else if hasEnvID && targetEnvID != "" {
 				if targetEnvID != string(b.localEnvironmentID()) {
-					res, err := b.forwardToolCall(ctx, b.tools[toolIdx], targetEnvID, strippedArgs)
+					res, err := b.forwardToolCall(ctx, catalog.tools[toolIdx], targetEnvID, strippedArgs)
 					recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
 					return res, err
 				}
@@ -143,7 +198,7 @@ func addTypedToolWithApproval[In, Out any](
 				return res, nil
 			}
 		}
-		out, err := fn(ctx, in)
+		out, err := fn(b, ctx, in)
 		if err != nil {
 			res := errorToolResult(err)
 			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
@@ -272,17 +327,11 @@ func (b *toolkitBuilder) buildAll() {
 	b.registerIssueTools()
 }
 
-func (b *toolkitBuilder) searchableCatalog() []SearchableTool {
-	out := make([]SearchableTool, 0, len(b.tools))
-	for _, t := range b.tools {
-		out = append(out, SearchableTool{
-			Name:        t.Name,
-			Description: t.Description,
-			InputSchema: t.InputSchema,
-			Enabled:     t.enabled && b.scope.allowsTool(t) == nil,
-		})
+func exposureSessionKey(scope InvocationScope) string {
+	if scope.isExternal() {
+		return "external\x00" + string(scope.ExternalTokenID) + "\x00" + string(scope.ExternalScope)
 	}
-	return out
+	return string(scope.SessionID) + "\x00" + string(scope.ThreadID)
 }
 
 type toolSearchInput struct {
@@ -303,11 +352,11 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
-func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache, contracts map[string]toolContract) *mcp.Server {
+func newSharedToolServer(backend Backend, catalog *toolCatalog, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache, external bool) *mcp.Server {
 	serverOpts := &mcp.ServerOptions{
 		Instructions: instructions,
 	}
-	if scope.isExternal() {
+	if external {
 		caps := &mcp.ServerCapabilities{}
 		caps.AddExtension(eventsExtensionName, map[string]any{
 			"endpoint":     eventsBasePath,
@@ -318,119 +367,158 @@ func newToolServer(backend Backend, scope InvocationScope, exposure *exposureTra
 		serverOpts.Capabilities = caps
 	}
 	server := mcp.NewServer(implementation, serverOpts)
-	b := &toolkitBuilder{
-		backend:   backend,
-		scope:     scope,
-		contracts: contracts,
-		uploads:   uploads,
-		hooks:     hooks,
-		approvals: approvals,
-	}
-	b.buildAll()
 
-	mode := scope.ExposureMode
-	sessionKey := string(scope.SessionID) + "\x00" + string(scope.ThreadID)
-	if scope.isExternal() {
-		sessionKey = "external\x00" + string(scope.ExternalTokenID) + "\x00" + string(scope.ExternalScope)
-	}
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        ToolSearchName,
+		Description: "Find xocode tools you do not have yet. If tool_call is available, pass it the returned tool's name and your arguments. Otherwise search loads the tools so you can call them by name.",
+		Annotations: readOnlyAnnotations(),
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in toolSearchInput) (*mcp.CallToolResult, toolSearchOutput, error) {
+		scope, _ := ctx.Value(callerKey{}).(InvocationScope)
+		found := exposure.search(exposureSessionKey(scope), in.Query, scope.ExposureMode, catalog.searchable(scope, backend))
+		return nil, toolSearchOutput{Tools: found}, nil
+	})
 
-	if mode == "deferred" || mode == "deferred-proxy" {
-		mcp.AddTool(server, &mcp.Tool{
-			Name:        ToolSearchName,
-			Description: "Find xocode tools you do not have yet. If tool_call is available, pass it the returned tool's name and your arguments. Otherwise search loads the tools so you can call them by name.",
-			Annotations: readOnlyAnnotations(),
-		}, func(_ context.Context, _ *mcp.CallToolRequest, in toolSearchInput) (*mcp.CallToolResult, toolSearchOutput, error) {
-			found := exposure.search(sessionKey, in.Query, mode, b.searchableCatalog())
-			return nil, toolSearchOutput{Tools: found}, nil
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        ToolCallName,
+		Description: "Run a deferred xocode tool by name with its JSON arguments.",
+		Annotations: openWorldAnnotations(false, true),
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
+		scope, _ := ctx.Value(callerKey{}).(InvocationScope)
+		if in.Name == ToolSearchName || in.Name == ToolCallName {
+			res := errorToolResult(failf(ErrCodeInvalidRequest, "call %s directly instead of through %s", in.Name, ToolCallName))
+			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
+			return res, nil, nil
+		}
+		reg, ok := catalog.byName[in.Name]
+		if !ok {
+			res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
+			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
+			return res, nil, nil
+		}
+		if denyErr := scope.allowsTool(reg); denyErr != nil {
+			res := errorToolResult(denyErr)
+			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
+			return res, nil, nil
+		}
+		if !reg.isEnabled(scope, backend) {
+			res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
+			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
+			return res, nil, nil
+		}
+		rawArgs, err := json.Marshal(in.Arguments)
+		if err != nil {
+			res := errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err))
+			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
+			return res, nil, nil
+		}
+		b := &toolkitBuilder{
+			backend:   backend,
+			scope:     scope,
+			uploads:   uploads,
+			hooks:     hooks,
+			approvals: approvals,
+		}
+		res, err := reg.call(b, ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: in.Name, Arguments: rawArgs}})
+		if err == nil {
+			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
+		}
+		return res, nil, err
+	})
+
+	for _, t := range catalog.tools {
+		tool := t
+		server.AddTool(tool.Tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			scope, _ := ctx.Value(callerKey{}).(InvocationScope)
+			b := &toolkitBuilder{
+				backend:   backend,
+				scope:     scope,
+				uploads:   uploads,
+				hooks:     hooks,
+				approvals: approvals,
+			}
+			return tool.call(b, ctx, req)
 		})
 	}
 
-	if mode == "deferred-proxy" {
-		mcp.AddTool(server, &mcp.Tool{
-			Name:        ToolCallName,
-			Description: "Run a deferred xocode tool by name with its JSON arguments.",
-			Annotations: openWorldAnnotations(false, true),
-		}, func(ctx context.Context, req *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
-			if in.Name == ToolSearchName || in.Name == ToolCallName {
-				res := errorToolResult(failf(ErrCodeInvalidRequest, "call %s directly instead of through %s", in.Name, ToolCallName))
-				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
-				return res, nil, nil
-			}
-			idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == in.Name })
-			if idx < 0 {
-				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
-				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
-				return res, nil, nil
-			}
-			if denyErr := b.scope.allowsTool(b.tools[idx]); denyErr != nil {
-				res := errorToolResult(denyErr)
-				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
-				return res, nil, nil
-			}
-			if !b.tools[idx].enabled {
-				res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
-				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
-				return res, nil, nil
-			}
-			rawArgs, err := json.Marshal(in.Arguments)
-			if err != nil {
-				res := errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err))
-				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
-				return res, nil, nil
-			}
-			res, err := b.tools[idx].call(ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: in.Name, Arguments: rawArgs}})
-			if err == nil {
-				recordToolResult(b.scope.outputs, ToolCallName, req.Params.Arguments, res)
-			}
-			return res, nil, err
-		})
-	}
-
-	var deniedExternal map[string]error
-	if scope.isExternal() {
-		deniedExternal = make(map[string]error)
-	}
-	for _, t := range b.tools {
-		if scope.isExternal() {
-			if denyErr := scope.allowsTool(t); denyErr != nil {
-				deniedExternal[t.Name] = denyErr
-				continue
-			}
-		}
-		if !t.enabled {
-			continue
-		}
-		server.AddTool(t.Tool, t.call)
-	}
-	if len(deniedExternal) > 0 || mode == "deferred" || mode == "deferred-proxy" {
-		server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
-			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-				if method == "tools/call" && len(deniedExternal) > 0 {
-					if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
-						if denyErr, denied := deniedExternal[callReq.Params.Name]; denied {
-							return errorToolResult(denyErr), nil
-						}
-					}
-				}
-				res, err := next(ctx, method, req)
-				if err != nil || method != "tools/list" {
-					return res, err
-				}
-				if mode == "deferred" || mode == "deferred-proxy" {
-					if listRes, ok := res.(*mcp.ListToolsResult); ok {
-						filtered := make([]*mcp.Tool, 0, len(listRes.Tools))
-						for _, tool := range listRes.Tools {
-							if exposure.isListed(sessionKey, tool.Name, mode) {
-								filtered = append(filtered, tool)
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			scope, hasScope := ctx.Value(callerKey{}).(InvocationScope)
+			if method == "tools/call" && hasScope {
+				if callReq, ok := req.(*mcp.CallToolRequest); ok && callReq.Params != nil {
+					name := callReq.Params.Name
+					mode := scope.ExposureMode
+					switch name {
+					case ToolSearchName:
+						if mode != "deferred" && mode != "deferred-proxy" {
+							return nil, &jsonrpc.Error{
+								Code:    jsonrpc.CodeInvalidParams,
+								Message: fmt.Sprintf("unknown tool %q", name),
 							}
 						}
-						listRes.Tools = filtered
+					case ToolCallName:
+						if mode != "deferred-proxy" {
+							return nil, &jsonrpc.Error{
+								Code:    jsonrpc.CodeInvalidParams,
+								Message: fmt.Sprintf("unknown tool %q", name),
+							}
+						}
+					default:
+						if reg, ok := catalog.byName[name]; ok {
+							if scope.isExternal() {
+								if denyErr := scope.allowsTool(reg); denyErr != nil {
+									return errorToolResult(denyErr), nil
+								}
+							}
+							if !reg.isEnabled(scope, backend) {
+								return nil, &jsonrpc.Error{
+									Code:    jsonrpc.CodeInvalidParams,
+									Message: fmt.Sprintf("unknown tool %q", name),
+								}
+							}
+						}
 					}
 				}
-				return res, nil
 			}
-		})
-	}
+			res, err := next(ctx, method, req)
+			if err != nil || method != "tools/list" || !hasScope {
+				return res, err
+			}
+			if listRes, ok := res.(*mcp.ListToolsResult); ok {
+				mode := scope.ExposureMode
+				sessionKey := exposureSessionKey(scope)
+				filtered := make([]*mcp.Tool, 0, len(listRes.Tools))
+				for _, tool := range listRes.Tools {
+					switch tool.Name {
+					case ToolSearchName:
+						if mode == "deferred" || mode == "deferred-proxy" {
+							filtered = append(filtered, tool)
+						}
+					case ToolCallName:
+						if mode == "deferred-proxy" {
+							filtered = append(filtered, tool)
+						}
+					default:
+						reg, ok := catalog.byName[tool.Name]
+						if !ok {
+							continue
+						}
+						if scope.isExternal() && scope.allowsTool(reg) != nil {
+							continue
+						}
+						if !reg.isEnabled(scope, backend) {
+							continue
+						}
+						if (mode == "deferred" || mode == "deferred-proxy") && !exposure.isListed(sessionKey, tool.Name, mode) {
+							continue
+						}
+						filtered = append(filtered, tool)
+					}
+				}
+				listRes.Tools = filtered
+			}
+			return res, nil
+		}
+	})
 	return server
 }
 

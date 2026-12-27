@@ -13,13 +13,13 @@ import (
 )
 
 func (b *toolkitBuilder) registerScheduleTools() {
-	addTool(b, "schedule_task", b.handleScheduleTask, !b.scope.IsSubagent, writeAnnotations(true),
+	addTool(b, "schedule_task", (*toolkitBuilder).handleScheduleTask, notSubagent, writeAnnotations(true),
 		"Create with prompt and schedule. Reuse clientRequestId to retry a creation. Edit by scheduledTaskId. Runs while the server is running. By default a same-project task continues this thread.")
-	addTool(b, "list_scheduled_tasks", b.handleListScheduledTasks, !b.scope.IsSubagent, readOnlyAnnotations(),
+	addTool(b, "list_scheduled_tasks", (*toolkitBuilder).handleListScheduledTasks, notSubagent, readOnlyAnnotations(),
 		"List scheduled tasks in a project, defaulting to this one. Pass scheduledTaskId to include the full prompt.")
-	addTool(b, "delete_scheduled_task", b.handleDeleteScheduledTask, !b.scope.IsSubagent, writeAnnotations(true),
+	addTool(b, "delete_scheduled_task", (*toolkitBuilder).handleDeleteScheduledTask, notSubagent, writeAnnotations(true),
 		"Remove a schedule by scheduledTaskId. Any already started work continues. Needs a caller with at least the task's permissions.")
-	addTool(b, "run_scheduled_task_now", b.handleRunScheduledTaskNow, !b.scope.IsSubagent, openWorldAnnotations(false, true),
+	addTool(b, "run_scheduled_task_now", (*toolkitBuilder).handleRunScheduledTaskNow, notSubagent, openWorldAnnotations(false, true),
 		"Run one scheduled task now. Needs a caller outside plan mode with at least the task's permissions.")
 }
 

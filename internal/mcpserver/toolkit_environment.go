@@ -14,20 +14,19 @@ import (
 )
 
 func (b *toolkitBuilder) registerEnvironmentTools() {
-	addTool(b, "xo_environment_read", b.handleEnvironmentRead, true, readOnlyAnnotations(),
+	addTool(b, "xo_environment_read", (*toolkitBuilder).handleEnvironmentRead, alwaysEnabled, readOnlyAnnotations(),
 		"Read this xocode instance's identity, preferences, and current machine info. Providers and models: orchestrator_capabilities.")
-	addTool(b, "xo_environment_preferences_update", b.handleEnvironmentPreferencesUpdate, true, writeAnnotations(true),
+	addTool(b, "xo_environment_preferences_update", (*toolkitBuilder).handleEnvironmentPreferencesUpdate, alwaysEnabled, writeAnnotations(true),
 		"Update environment-wide preferences. Caller outside plan mode only, and changing customInstructions, which every agent gets, needs a full-access caller. Omitted fields are unchanged; customInstructions: '' clears it.")
-	addTool(b, "xo_mcp_servers_read", b.handleMCPServersRead, true, readOnlyAnnotations(),
+	addTool(b, "xo_mcp_servers_read", (*toolkitBuilder).handleMCPServersRead, alwaysEnabled, readOnlyAnnotations(),
 		"Read saved environment or projectId overrides. granted lists the user servers offered when this session started. A provider can decline a transport. New settings apply on the next grant.")
-	addHostTool(b, "xo_mcp_server_update", b.handleMCPServerUpdate, true, writeAnnotations(true),
+	addHostTool(b, "xo_mcp_server_update", (*toolkitBuilder).handleMCPServerUpdate, alwaysEnabled, writeAnnotations(true),
 		"Use a command with args and env, or an HTTP URL with headers. Pass server=null to remove. A project can override only enabled. Use {stored:true} to keep a private field on the same endpoint.")
-	peerEnabled := b.backend.PeerLinks != nil && !b.scope.PeerForwarded
-	addTool(b, "xo_peer_links_list", b.handlePeerLinksList, peerEnabled, readOnlyAnnotations(),
+	addTool(b, "xo_peer_links_list", (*toolkitBuilder).handlePeerLinksList, peerLinksEnabled, readOnlyAnnotations(),
 		"List linked peer xocode environments, their reachability status, candidate URLs, and granted scope without exposing tokens. Pass probe=true to refresh reachability.")
-	addHostTool(b, "xo_peer_link_add", b.handlePeerLinkAdd, peerEnabled, writeAnnotations(false),
+	addHostTool(b, "xo_peer_link_add", (*toolkitBuilder).handlePeerLinkAdd, peerLinksEnabled, writeAnnotations(false),
 		"Link a remote xocode server on this server, probing candidate URLs and storing credentials in the secret store.")
-	addHostTool(b, "xo_peer_link_remove", b.handlePeerLinkRemove, peerEnabled, writeAnnotations(true),
+	addHostTool(b, "xo_peer_link_remove", (*toolkitBuilder).handlePeerLinkRemove, peerLinksEnabled, writeAnnotations(true),
 		"Unlink a peer xocode server, revoking its remote pairing token and deleting local credentials.")
 }
 

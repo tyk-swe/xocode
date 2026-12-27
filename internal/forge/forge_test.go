@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1373,5 +1374,143 @@ esac
 	}
 	if strings.Contains(string(rawLog), "100") || !strings.Contains(string(rawLog), "200") {
 		t.Fatalf("CIRerun invoked unexpected runs: %q", string(rawLog))
+	}
+}
+
+func BenchmarkGitHubClientAvailable(b *testing.B) {
+	dir := b.TempDir()
+	bin := filepath.Join(dir, "gh")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		b.Fatal(err)
+	}
+	b.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	client := NewGitHubClient()
+	ctx := context.Background()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !client.Available(ctx, "") {
+			b.Fatal("expected gh to be available")
+		}
+	}
+}
+
+func TestGitHubClientAvailableCachesLookPathWithTTLAndPathInvalidation(t *testing.T) {
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	currentTime := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		now = now.Add(d)
+		nowMu.Unlock()
+	}
+
+	var lookups atomic.Int64
+	var available atomic.Bool
+	client := &GitHubClient{
+		Binary: "gh",
+		now:    currentTime,
+		lookPath: func(file string) (string, error) {
+			lookups.Add(1)
+			if available.Load() {
+				return "/usr/bin/" + file, nil
+			}
+			return "", errors.New("not found")
+		},
+	}
+
+	ctx := t.Context()
+	t.Setenv("PATH", "/path/a")
+
+	if client.Available(ctx, "") {
+		t.Fatal("expected Available to be false before binary is installed")
+	}
+	if client.Available(ctx, "") {
+		t.Fatal("expected cached false within TTL")
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("lookPath calls within TTL = %d, want 1", got)
+	}
+
+	available.Store(true)
+	advance(ghLookPathTTL - time.Second)
+	if client.Available(ctx, "") {
+		t.Fatal("expected cached false just before TTL expiry")
+	}
+	if got := lookups.Load(); got != 1 {
+		t.Fatalf("lookPath calls before TTL expiry = %d, want 1", got)
+	}
+
+	advance(time.Second)
+	if !client.Available(ctx, "") {
+		t.Fatal("expected Available to become true after TTL expiry")
+	}
+	if got := lookups.Load(); got != 2 {
+		t.Fatalf("lookPath calls after TTL expiry = %d, want 2", got)
+	}
+
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !client.Available(ctx, "") {
+				t.Errorf("concurrent Available returned false")
+			}
+		}()
+	}
+	wg.Wait()
+	if got := lookups.Load(); got != 2 {
+		t.Fatalf("lookPath calls after concurrent cached reads = %d, want 2", got)
+	}
+
+	t.Setenv("PATH", "/path/b")
+	if !client.Available(ctx, "") {
+		t.Fatal("expected Available to remain true after PATH change")
+	}
+	if got := lookups.Load(); got != 3 {
+		t.Fatalf("lookPath calls after PATH change = %d, want 3", got)
+	}
+}
+
+func TestGitHubClientAvailableDoesNotCacheRepoViewForNonEmptyCwd(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "ok")
+	countFile := filepath.Join(dir, "count")
+	bin := filepath.Join(dir, "gh")
+	script := `#!/bin/sh
+echo x >> "` + countFile + `"
+if [ -f "` + stateFile + `" ]; then
+  echo '{"nameWithOwner":"o/r"}'
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+	ctx := t.Context()
+
+	if client.Available(ctx, dir) {
+		t.Fatal("expected Available(ctx, dir) to be false before repo state exists")
+	}
+	if err := os.WriteFile(stateFile, []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !client.Available(ctx, dir) {
+		t.Fatal("expected Available(ctx, dir) to be true after repo state changes")
+	}
+	raw, err := os.ReadFile(countFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(strings.Split(strings.TrimSpace(string(raw)), "\n")); got != 2 {
+		t.Fatalf("gh repo view invocations = %d, want 2", got)
 	}
 }

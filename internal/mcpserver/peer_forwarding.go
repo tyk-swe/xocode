@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -279,7 +278,7 @@ func (s *Server) CallPeerForwarded(ctx context.Context, grantedScope string, in 
 		return peerErrorResult(failf(ErrCodeCapabilityDenied, "tool %q cannot be invoked over peer forwarding", toolName)), nil
 	}
 
-	contracts, err := toolContracts()
+	catalog, err := s.sharedCatalog()
 	if err != nil {
 		return domain.PeerMCPCallResult{}, err
 	}
@@ -313,21 +312,10 @@ func (s *Server) CallPeerForwarded(ctx context.Context, grantedScope string, in 
 		ForwardedInteractionCeiling: clampedInteraction,
 	}
 
-	b := &toolkitBuilder{
-		backend:   backend,
-		scope:     scope,
-		contracts: contracts,
-		uploads:   s.uploads,
-		hooks:     s.hooks,
-		approvals: s.approvals,
-	}
-	b.buildAll()
-
-	idx := slices.IndexFunc(b.tools, func(t registeredTool) bool { return t.Name == toolName })
-	if idx < 0 || !b.tools[idx].enabled {
+	tool, ok := catalog.byName[toolName]
+	if !ok || !tool.isEnabled(scope, backend) {
 		return peerErrorResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", toolName)), nil
 	}
-	tool := b.tools[idx]
 	requiredScope := requiredPairingScopeForTool(tool)
 	if !config.PairingScopeAllows(grantedScope, requiredScope) {
 		return peerErrorResult(failf(
@@ -340,7 +328,14 @@ func (s *Server) CallPeerForwarded(ctx context.Context, grantedScope string, in 
 		return peerErrorResult(denyErr), nil
 	}
 
-	res, callErr := tool.call(ctx, &mcp.CallToolRequest{
+	b := &toolkitBuilder{
+		backend:   backend,
+		scope:     scope,
+		uploads:   s.uploads,
+		hooks:     s.hooks,
+		approvals: s.approvals,
+	}
+	res, callErr := tool.call(b, ctx, &mcp.CallToolRequest{
 		Params: &mcp.CallToolParamsRaw{
 			Name:      toolName,
 			Arguments: in.Arguments,

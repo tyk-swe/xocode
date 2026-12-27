@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -275,6 +276,7 @@ type Server struct {
 	uploads   *uploadStore
 	hooks     *hookStore
 	approvals *sessionApprovalCache
+	catalog   atomic.Pointer[toolCatalog]
 
 	mu          sync.Mutex
 	url         string
@@ -305,8 +307,26 @@ func New(cfg Config) *Server {
 	}
 }
 
-func (s *Server) Serve(backend Backend) error {
+func (s *Server) sharedCatalog() (*toolCatalog, error) {
+	if catalog := s.catalog.Load(); catalog != nil {
+		return catalog, nil
+	}
 	contracts, err := toolContracts()
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if catalog := s.catalog.Load(); catalog != nil {
+		return catalog, nil
+	}
+	catalog := newToolCatalog(contracts)
+	s.catalog.Store(catalog)
+	return catalog, nil
+}
+
+func (s *Server) Serve(backend Backend) error {
+	catalog, err := s.sharedCatalog()
 	if err != nil {
 		return err
 	}
@@ -327,20 +347,17 @@ func (s *Server) Serve(backend Backend) error {
 	}
 	s.hooks.configure(baseURL, wfStore)
 
-	tools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		scope, ok := r.Context().Value(callerKey{}).(InvocationScope)
-		if !ok {
+	internalMCP := newSharedToolServer(backend, catalog, s.exposure, s.uploads, s.hooks, s.approvals, false)
+	internalTools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		if _, ok := r.Context().Value(callerKey{}).(InvocationScope); !ok {
 			return nil
 		}
-		if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
-			scope.ExposureMode = hdr
-		}
-		return newToolServer(backend, scope, s.exposure, s.uploads, s.hooks, s.approvals, contracts)
+		return internalMCP
 	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 
 	sameOrigin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
-	mux.Handle(endpointPath, sameOrigin.Handler(s.authenticated(tools)))
+	mux.Handle(endpointPath, sameOrigin.Handler(s.authenticated(internalTools)))
 	mux.Handle(uploadPathPrefix, sameOrigin.Handler(http.HandlerFunc(s.handleUpload)))
 	mux.Handle("POST "+hookPathPrefix+"{token}", sameOrigin.Handler(hookEndpoint{backend: backend, hooks: s.hooks}))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: readHeaderTimeout}
@@ -360,8 +377,16 @@ func (s *Server) Serve(backend Backend) error {
 		hub = newEventHub(backend, s.cfg.EventLeaseDuration, s.cfg.AllowLocalWebhooks, s.cfg.WebhookHTTPClient)
 		hub.start()
 
+		externalMCP := newSharedToolServer(backend, catalog, s.exposure, s.uploads, s.hooks, s.approvals, true)
+		externalTools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+			if _, ok := r.Context().Value(callerKey{}).(InvocationScope); !ok {
+				return nil
+			}
+			return externalMCP
+		}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+
 		extMux := http.NewServeMux()
-		extMux.Handle(endpointPath, sameOrigin.Handler(s.authenticatedExternal(tools)))
+		extMux.Handle(endpointPath, sameOrigin.Handler(s.authenticatedExternal(externalTools)))
 		extMux.Handle("POST "+eventsSubscriptionsPath, sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleCreateSubscription))))
 		extMux.Handle("POST "+eventsSubscriptionsPath+"/{id}/renew", sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleRenewSubscription))))
 		extMux.Handle("DELETE "+eventsSubscriptionsPath+"/{id}", sameOrigin.Handler(s.authenticatedExternal(http.HandlerFunc(hub.handleDeleteSubscription))))
@@ -674,6 +699,13 @@ func (s *Server) ResetToolApprovals(projectID domain.ProjectID, providerInstance
 	s.approvals.resetProjectTools(projectID, providerInstanceID)
 }
 
+func exposureModeFromRequest(r *http.Request) string {
+	if hdr := strings.TrimSpace(r.Header.Get(provider.ToolExposureHeader)); hdr == "deferred" || hdr == "deferred-proxy" {
+		return hdr
+	}
+	return ""
+}
+
 func (s *Server) authenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -683,6 +715,9 @@ func (s *Server) authenticated(next http.Handler) http.Handler {
 		if !bearer || !known {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
+		}
+		if hdr := exposureModeFromRequest(r); hdr != "" {
+			from.ExposureMode = hdr
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, from)))
 	})
@@ -713,6 +748,7 @@ func (s *Server) authenticatedExternal(next http.Handler) http.Handler {
 			ExternalScope:   tok.Scope,
 			ExternalTokenID: tok.ID,
 			ForgeAvailable:  forgeAvailable,
+			ExposureMode:    exposureModeFromRequest(r),
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), callerKey{}, scope)))
 	})
