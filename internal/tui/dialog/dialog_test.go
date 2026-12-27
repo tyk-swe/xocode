@@ -1,8 +1,11 @@
 package dialog
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -317,5 +320,175 @@ func TestSelectRoutesReservedReadlineKeysToInputBeforeActions(t *testing.T) {
 	cur, _, res = cur.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModAlt}, screen)
 	if !res.Chosen || res.Intent != "action:alt+x" {
 		t.Fatalf("non-readline action alt+x should still fire, got %+v", res)
+	}
+}
+
+func TestTextDialogCachesBodyByWidthAndInvalidates(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 24}
+
+	var calls atomic.Int64
+	makeBody := func(prefix string, counter *atomic.Int64) func(int) []string {
+		return func(width int) []string {
+			counter.Add(1)
+			lines := make([]string, 60)
+			for i := range lines {
+				lines[i] = fmt.Sprintf("%s-%02d-w%d", prefix, i, width)
+			}
+			return lines
+		}
+	}
+
+	dlg := NewText[string](ui.Dark(), "Output", Large, makeBody("line", &calls), Action[string]{
+		Key:    "c",
+		Label:  "copy",
+		Intent: func(string) string { return "copy" },
+	})
+
+	for _, tc := range []struct {
+		msg        tea.KeyPressMsg
+		transition Transition
+	}{
+		{tea.KeyPressMsg{Code: tea.KeyEscape}, TransitionPop},
+		{tea.KeyPressMsg{Code: tea.KeyEnter}, TransitionPop},
+		{tea.KeyPressMsg{Code: 'q', Text: "q"}, TransitionPop},
+		{tea.KeyPressMsg{Code: '?', Text: "?"}, TransitionPop},
+		{tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}, TransitionCloseAll},
+	} {
+		_, _, res := dlg.Update(tc.msg, screen)
+		if !res.Close || res.Effect() != tc.transition {
+			t.Fatalf("close key %q: got %+v, want close with %v", tc.msg.String(), res, tc.transition)
+		}
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("close keys invoked body %d times, want 0", got)
+	}
+
+	var cur Dialog[string] = dlg
+	firstPanel := cur.Panel(screen)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("initial Panel invoked body %d times, want 1", got)
+	}
+	for range 4 {
+		if p := cur.Panel(screen); p.Content != firstPanel.Content || p.Area != firstPanel.Area {
+			t.Fatal("repeated Panel at same size changed output")
+		}
+	}
+
+	scrollMsgs := []tea.Msg{
+		tea.KeyPressMsg{Code: tea.KeyDown},
+		tea.KeyPressMsg{Code: 'j', Text: "j"},
+		tea.KeyPressMsg{Code: tea.KeyPgDown},
+		tea.KeyPressMsg{Code: tea.KeySpace},
+		tea.KeyPressMsg{Code: tea.KeyUp},
+		tea.KeyPressMsg{Code: 'k', Text: "k"},
+		tea.KeyPressMsg{Code: tea.KeyPgUp},
+		tea.KeyPressMsg{Code: 'G', Text: "G"},
+		tea.KeyPressMsg{Code: tea.KeyEnd},
+		tea.KeyPressMsg{Code: 'g', Text: "g"},
+		tea.KeyPressMsg{Code: tea.KeyHome},
+		tea.MouseWheelMsg{Button: tea.MouseWheelDown},
+		tea.MouseWheelMsg{Button: tea.MouseWheelDown},
+		tea.MouseWheelMsg{Button: tea.MouseWheelUp},
+	}
+	for _, msg := range scrollMsgs {
+		var res Result[string]
+		cur, _, res = cur.Update(msg, screen)
+		if res.Close || res.Chosen {
+			t.Fatalf("scroll msg %T unexpectedly closed or chose: %+v", msg, res)
+		}
+		_ = cur.Panel(screen)
+	}
+	if !strings.Contains(ansi.Strip(cur.Panel(screen).Content), "line-01-") {
+		t.Fatalf("expected scroll offset 1 to show line-01:\n%s", ansi.Strip(cur.Panel(screen).Content))
+	}
+
+	area := cur.Panel(screen).Area
+	_, _, res := cur.Update(tea.MouseClickMsg{X: area.Min.X + inset, Y: area.Max.Y - 2, Button: tea.MouseLeft}, screen)
+	if !res.Chosen || res.Intent != "copy" {
+		t.Fatalf("clicking footer action: got %+v, want copy intent", res)
+	}
+	_, _, res = cur.Update(tea.MouseClickMsg{X: 0, Y: 0, Button: tea.MouseLeft}, screen)
+	if !res.Close || res.Effect() != TransitionCloseAll {
+		t.Fatalf("clicking outside dialog: got %+v, want TransitionCloseAll", res)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("scrolling, mouse events, and repeated Panel invoked body %d times, want 1", got)
+	}
+
+	narrow := Size{Width: 60, Height: 24}
+	narrowPanel := cur.Panel(narrow)
+	if !strings.Contains(ansi.Strip(narrowPanel.Content), "-w50") {
+		t.Fatalf("expected narrow render to recompute for width 50:\n%s", ansi.Strip(narrowPanel.Content))
+	}
+	_ = cur.Panel(narrow)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("width change invoked body %d times, want 2", got)
+	}
+
+	beforeBodyChange := cur.(Text[string])
+	var updatedCalls atomic.Int64
+	withNewBody := beforeBodyChange.WithBody(makeBody("fresh", &updatedCalls))
+	if !strings.Contains(ansi.Strip(withNewBody.Panel(narrow).Content), "fresh-") {
+		t.Fatalf("WithBody did not render updated content")
+	}
+	_ = withNewBody.Panel(narrow)
+	if got := updatedCalls.Load(); got != 1 {
+		t.Fatalf("WithBody invoked new body %d times, want 1", got)
+	}
+	_ = beforeBodyChange.Panel(narrow)
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("WithBody mutated prior copy cache: calls = %d, want 2", got)
+	}
+
+	withNewPalette := withNewBody.SetPalette(ui.Light())
+	_ = withNewPalette.Panel(narrow)
+	_ = withNewPalette.Panel(narrow)
+	if got := updatedCalls.Load(); got != 2 {
+		t.Fatalf("SetPalette invoked body %d times total, want 2", got)
+	}
+	_ = withNewBody.Panel(narrow)
+	if got := updatedCalls.Load(); got != 2 {
+		t.Fatalf("SetPalette mutated prior copy cache: updatedCalls = %d, want 2", got)
+	}
+
+	var wg sync.WaitGroup
+	shared := withNewPalette.(Text[string])
+	for range 8 {
+		wg.Add(1)
+		go func(copyDlg Text[string]) {
+			defer wg.Done()
+			for range 10 {
+				_ = copyDlg.Panel(screen)
+			}
+		}(shared)
+	}
+	wg.Wait()
+}
+
+func BenchmarkTextDialogScrollAndRender(b *testing.B) {
+	screen := Size{Width: 120, Height: 40}
+	var sb strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&sb, "line %04d: build step output with enough detail to wrap cleanly across the modal content width\n", i)
+	}
+	raw := sb.String()
+	var cur Dialog[string] = NewText[string](ui.Dark(), "Build log", Large, func(width int) []string {
+		return strings.Split(ansi.Wrap(raw, max(width, 1), ""), "\n")
+	})
+	_ = cur.Panel(screen)
+
+	down := tea.KeyPressMsg{Code: tea.KeyDown}
+	up := tea.KeyPressMsg{Code: tea.KeyUp}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		key := down
+		if i%2 == 1 {
+			key = up
+		}
+		cur, _, _ = cur.Update(key, screen)
+		_ = cur.Panel(screen)
 	}
 }

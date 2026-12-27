@@ -5752,6 +5752,56 @@ func TestScanTickAndStreamingAvoidRedundantWork(t *testing.T) {
 	}
 }
 
+func TestStaticTextDialogAvoidsRefreshInvalidation(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs, domain.Run{
+		ID: "run_live", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning,
+	})
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	bodyCalls := 0
+	m = m.openText("Static output", dialog.Large, func(_ Model, width int) []string {
+		bodyCalls++
+		lines := make([]string, 80)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("output line %02d (w=%d)", i, width)
+		}
+		return lines
+	})
+	_ = m.View()
+	if bodyCalls != 1 {
+		t.Fatalf("initial View invoked static modal body %d times, want 1", bodyCalls)
+	}
+
+	for _, msg := range []tea.Msg{
+		press(tea.KeyDown),
+		press(tea.KeyPgDown),
+		press(tea.KeyUp),
+		tea.MouseWheelMsg{Button: tea.MouseWheelDown},
+		scanTickMsg{},
+		scanTickMsg{},
+		scanTickMsg{},
+		scanTickMsg{},
+		scanTickMsg{},
+	} {
+		next, _ := m.Update(msg)
+		m = next.(Model)
+		_ = m.View()
+	}
+	if bodyCalls != 1 {
+		t.Fatalf("scrolling and scanTickMsg recomputed static modal body %d times, want 1", bodyCalls)
+	}
+
+	m.bumpDomain(domainTheme)
+	m = m.refreshDialogs()
+	_ = m.View()
+	if bodyCalls != 2 {
+		t.Fatalf("theme change should refresh static modal body once, got %d total calls", bodyCalls)
+	}
+}
+
 func TestWorkflowAskRequireReasonPromptsBeforeSubmitting(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
