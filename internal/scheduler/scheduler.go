@@ -26,6 +26,7 @@ const (
 	tickInterval       = 5 * time.Second
 	fixedScheduleGrace = 10 * time.Minute
 	maxConcurrentTasks = 4
+	maxConcurrentGates = 8
 	maxConcurrentHooks = 4
 	defaultGateTimeout = 60 * time.Second
 	gateOutputLimit    = 4 * 1024
@@ -90,8 +91,10 @@ type Scheduler struct {
 	runningHooks      map[int]bool
 	failedCompactions map[domain.RunID]struct{}
 	taskSem           chan struct{}
+	gateSem           chan struct{}
 	hookSem           chan struct{}
 	deferredTasks     atomic.Bool
+	deferredGates     atomic.Bool
 	wakeCh            chan struct{}
 	wg                sync.WaitGroup
 	workerWg          sync.WaitGroup
@@ -108,6 +111,7 @@ func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts .
 		runningHooks:      map[int]bool{},
 		failedCompactions: map[domain.RunID]struct{}{},
 		taskSem:           make(chan struct{}, maxConcurrentTasks),
+		gateSem:           make(chan struct{}, maxConcurrentGates),
 		hookSem:           make(chan struct{}, maxConcurrentHooks),
 		wakeCh:            make(chan struct{}, 1),
 	}
@@ -284,7 +288,7 @@ func (s *Scheduler) tickAsync(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			s.dispatchTaskAsync(ctx, task.ID)
+			s.dispatchTaskAsync(ctx, task)
 		}
 	}
 	for idx, hook := range s.tickHooks {
@@ -324,29 +328,165 @@ func (s *Scheduler) pollThreadMaintenance(ctx context.Context, now time.Time) {
 	}
 }
 
-func (s *Scheduler) dispatchTaskAsync(ctx context.Context, id domain.ScheduledTaskID) {
+func (s *Scheduler) dispatchTaskAsync(ctx context.Context, task domain.ScheduledTask) {
+	if strings.TrimSpace(task.GateScript) != "" {
+		s.dispatchGatedTaskAsync(ctx, task.ID)
+		return
+	}
+	s.dispatchUngatedTaskAsync(ctx, task.ID)
+}
+
+func (s *Scheduler) dispatchUngatedTaskAsync(ctx context.Context, id domain.ScheduledTaskID) {
 	if !s.markRunning(id) {
 		return
 	}
 	select {
 	case s.taskSem <- struct{}{}:
 	default:
-		s.clearRunning(id)
 		s.deferredTasks.Store(true)
+		if len(s.taskSem) < cap(s.taskSem) {
+			s.Wake()
+		}
+		s.clearRunning(id)
 		return
 	}
 	s.workerWg.Add(1)
 	go func() {
 		defer s.workerWg.Done()
-		defer func() {
-			<-s.taskSem
-			if s.deferredTasks.Swap(false) {
-				s.Wake()
-			}
-		}()
 		defer s.clearRunning(id)
-		_, _ = s.executeMarked(ctx, id, isDue, true)
+		s.runUngatedWithTaskSlot(ctx, id)
 	}()
+}
+
+func (s *Scheduler) dispatchGatedTaskAsync(ctx context.Context, id domain.ScheduledTaskID) {
+	if !s.markRunning(id) {
+		return
+	}
+	select {
+	case s.gateSem <- struct{}{}:
+	default:
+		s.deferredGates.Store(true)
+		if len(s.gateSem) < cap(s.gateSem) {
+			s.Wake()
+		}
+		s.clearRunning(id)
+		return
+	}
+	s.workerWg.Add(1)
+	go func() {
+		defer s.workerWg.Done()
+		defer s.clearRunning(id)
+		claimed, ready := s.claimAndEvaluateWithGateSlot(ctx, id)
+		if !ready {
+			return
+		}
+		s.acquireAndDispatchClaimed(ctx, claimed)
+	}()
+}
+
+func (s *Scheduler) runUngatedWithTaskSlot(ctx context.Context, id domain.ScheduledTaskID) {
+	claimed, gate, handOff := s.claimWithTaskSlotOrHandOff(ctx, id)
+	if !handOff {
+		return
+	}
+	if !s.evaluateClaimedWithGateSlot(ctx, claimed, gate) {
+		return
+	}
+	s.acquireAndDispatchClaimed(ctx, claimed)
+}
+
+func (s *Scheduler) claimWithTaskSlotOrHandOff(ctx context.Context, id domain.ScheduledTaskID) (domain.ScheduledTask, string, bool) {
+	defer s.releaseTaskSlot()
+	claimed, skipped, err := s.claim(ctx, id, isDue, true)
+	if err != nil || skipped || claimed.LastRunStatus == domain.ScheduledTaskStatusFailed {
+		return domain.ScheduledTask{}, "", false
+	}
+	if gate := strings.TrimSpace(claimed.GateScript); gate != "" {
+		return claimed, gate, true
+	}
+	_, _ = s.dispatchAndSettle(ctx, claimed)
+	return domain.ScheduledTask{}, "", false
+}
+
+func (s *Scheduler) evaluateClaimedWithGateSlot(ctx context.Context, claimed domain.ScheduledTask, gate string) bool {
+	if !s.acquireGateSlot(ctx) {
+		_, _ = s.settle(context.WithoutCancel(ctx), claimed, nil, nil, ctx.Err())
+		return false
+	}
+	defer s.releaseGateSlot()
+	if reason, ok := s.evaluateGate(ctx, claimed, gate); !ok {
+		_, _ = s.settleSkipped(context.WithoutCancel(ctx), claimed, reason)
+		return false
+	}
+	return true
+}
+
+func (s *Scheduler) claimAndEvaluateWithGateSlot(ctx context.Context, id domain.ScheduledTaskID) (domain.ScheduledTask, bool) {
+	defer s.releaseGateSlot()
+	claimed, skipped, err := s.claim(ctx, id, isDue, true)
+	if err != nil || skipped || claimed.LastRunStatus == domain.ScheduledTaskStatusFailed {
+		return domain.ScheduledTask{}, false
+	}
+	if gate := strings.TrimSpace(claimed.GateScript); gate != "" {
+		if reason, ok := s.evaluateGate(ctx, claimed, gate); !ok {
+			_, _ = s.settleSkipped(context.WithoutCancel(ctx), claimed, reason)
+			return domain.ScheduledTask{}, false
+		}
+	}
+	return claimed, true
+}
+
+func (s *Scheduler) acquireAndDispatchClaimed(ctx context.Context, claimed domain.ScheduledTask) {
+	if !s.acquireTaskSlot(ctx) {
+		_, _ = s.settle(context.WithoutCancel(ctx), claimed, nil, nil, ctx.Err())
+		return
+	}
+	defer s.releaseTaskSlot()
+	_, _ = s.dispatchAndSettle(ctx, claimed)
+}
+
+func (s *Scheduler) dispatchAndSettle(ctx context.Context, claimed domain.ScheduledTask) (domain.ScheduledTask, error) {
+	threadID, runID, runErr := s.dispatch(ctx, claimed)
+	settled, err := s.settle(context.WithoutCancel(ctx), claimed, threadID, runID, runErr)
+	return settled, errors.Join(runErr, err)
+}
+
+func (s *Scheduler) acquireTaskSlot(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case s.taskSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Scheduler) acquireGateSlot(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case s.gateSem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *Scheduler) releaseTaskSlot() {
+	<-s.taskSem
+	if s.deferredTasks.Swap(false) {
+		s.Wake()
+	}
+}
+
+func (s *Scheduler) releaseGateSlot() {
+	<-s.gateSem
+	if s.deferredGates.Swap(false) {
+		s.Wake()
+	}
 }
 
 func (s *Scheduler) dispatchHookAsync(ctx context.Context, idx int, hook TickHook, now time.Time) {
@@ -520,9 +660,7 @@ func (s *Scheduler) executeMarked(ctx context.Context, id domain.ScheduledTaskID
 			return s.settleSkipped(context.WithoutCancel(ctx), claimed, reason)
 		}
 	}
-	threadID, runID, runErr := s.dispatch(ctx, claimed)
-	settled, err := s.settle(context.WithoutCancel(ctx), claimed, threadID, runID, runErr)
-	return settled, errors.Join(runErr, err)
+	return s.dispatchAndSettle(ctx, claimed)
 }
 
 func (s *Scheduler) markRunning(id domain.ScheduledTaskID) bool {
