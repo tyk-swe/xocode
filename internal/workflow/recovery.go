@@ -14,6 +14,7 @@ func (r *Runner) RecoverOnStartup(ctx context.Context) error {
 	if err := r.workflows.ReleaseAllPoolLeases(ctx); err != nil {
 		return fmt.Errorf("workflow: release stale pool leases: %w", err)
 	}
+	r.broadcastAllPoolWakes()
 	runs, err := r.workflows.ListRuns(ctx, store.WorkflowRunFilter{Status: domain.WorkflowRunRunning})
 	if err != nil {
 		return fmt.Errorf("workflow: list interrupted runs: %w", err)
