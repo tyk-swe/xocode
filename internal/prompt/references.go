@@ -1,17 +1,162 @@
 package prompt
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
+
+const (
+	maxFileLineRangeLines = 500
+	maxDirectoryEntries   = 100
+	binarySampleBytes     = 8192
+)
+
+func SkipDirectory(name string) bool {
+	switch name {
+	case ".git", "node_modules", "vendor", ".xocode", "dist", "build":
+		return true
+	}
+	return false
+}
+
+var lineRangeSuffixPattern = regexp.MustCompile(`^[Ll]?(-?\d+)(?:-(?:[Ll]?(-?\d+))?)?$`)
+
+type LineRange struct {
+	Start int
+	End   int
+}
+
+func ParseFileLineRange(raw string) (string, *LineRange, error) {
+	idx := strings.LastIndexByte(raw, '#')
+	if idx <= 0 {
+		return raw, nil, nil
+	}
+	base, suffix := raw[:idx], raw[idx+1:]
+	matches := lineRangeSuffixPattern.FindStringSubmatch(suffix)
+	if matches == nil {
+		return raw, nil, nil
+	}
+	start, err := strconv.Atoi(matches[1])
+	if err != nil || start < 1 {
+		return "", nil, fmt.Errorf("invalid line range %q: start line must be >= 1", suffix)
+	}
+	var end int
+	switch {
+	case matches[2] != "":
+		parsedEnd, err := strconv.Atoi(matches[2])
+		if err != nil || parsedEnd < 1 {
+			return "", nil, fmt.Errorf("invalid line range %q: end line must be >= 1", suffix)
+		}
+		if parsedEnd < start {
+			return "", nil, fmt.Errorf("invalid line range %q: end line %d is before start line %d", suffix, parsedEnd, start)
+		}
+		end = parsedEnd
+	case strings.HasSuffix(suffix, "-"):
+		end = 0
+	default:
+		end = start
+	}
+	return base, &LineRange{Start: start, End: end}, nil
+}
+
+func FormatFileLineRange(absPath string, r LineRange) (string, error) {
+	if r.Start < 1 {
+		return "", fmt.Errorf("invalid line range: start line must be >= 1")
+	}
+	if r.End != 0 && r.End < r.Start {
+		return "", fmt.Errorf("invalid line range: end line %d is before start line %d", r.End, r.Start)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("cannot read line range from %s", absPath)
+	}
+	file, err := os.Open(absPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, binarySampleBytes)
+	sample, err := reader.Peek(binarySampleBytes)
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	if bytes.IndexByte(sample, 0) >= 0 {
+		return "", fmt.Errorf("cannot read line range from binary file %s", absPath)
+	}
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(nil, domain.MaxFileAttachmentBytes)
+	var body strings.Builder
+	var line int
+	for scanner.Scan() {
+		line++
+		if line < r.Start {
+			continue
+		}
+		if bytes.IndexByte(scanner.Bytes(), 0) >= 0 {
+			return "", fmt.Errorf("cannot read line range from binary file %s", absPath)
+		}
+		fmt.Fprintf(&body, "\n%d: %s", line, scanner.Bytes())
+		if line == r.End || line-r.Start+1 == maxFileLineRangeLines {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", err
+	}
+	if line < r.Start {
+		return "", fmt.Errorf("line %d exceeds file length (%d lines) in %s", r.Start, line, absPath)
+	}
+	return fmt.Sprintf("File %s (lines %d-%d)%s", absPath, r.Start, line, body.String()), nil
+}
+
+func FormatDirectoryRef(absPath string) (string, error) {
+	entries, err := os.ReadDir(absPath)
+	if err != nil {
+		return "", err
+	}
+	visible := make([]string, 0, min(len(entries), maxDirectoryEntries))
+	total := 0
+	for _, entry := range entries {
+		if entry.IsDir() && SkipDirectory(entry.Name()) {
+			continue
+		}
+		total++
+		if len(visible) >= maxDirectoryEntries {
+			continue
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		}
+		visible = append(visible, name)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Directory %s", absPath)
+	for _, name := range visible {
+		b.WriteByte('\n')
+		b.WriteString(name)
+	}
+	if total > maxDirectoryEntries {
+		fmt.Fprintf(&b, "\n... (%d more entries)", total-maxDirectoryEntries)
+	}
+	return b.String(), nil
+}
 
 type References struct {
 	Files, Threads, Projects, Models, PRs, Skills, Expand, Quotes, Comments []string

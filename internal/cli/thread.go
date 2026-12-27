@@ -1749,7 +1749,7 @@ func newSearchCmd(st *rootState) *cobra.Command {
 
 func contextFlags(c *cobra.Command, refs *prompt.References) {
 	f := c.Flags()
-	f.StringArrayVar(&refs.Files, "ref-file", nil, "Reference a workspace file (repeatable)")
+	f.StringArrayVar(&refs.Files, "ref-file", nil, "Reference a file, line range (file#L2-L5), or directory (repeatable)")
 	f.StringArrayVar(&refs.Threads, "ref-thread", nil, "Reference a thread ID or title (repeatable)")
 	f.StringArrayVar(&refs.Projects, "ref-project", nil, "Reference a project (repeatable)")
 	f.StringArrayVar(&refs.Models, "ref-model", nil, "Mention a model by [provider/]model (repeatable)")

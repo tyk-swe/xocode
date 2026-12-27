@@ -283,11 +283,11 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 		parts = append(parts, text)
 	}
 	for _, name := range refs.Files {
-		file, err := resolveWorkspaceFile(w, name)
+		formatted, err := resolveWorkspaceFile(w, name)
 		if err != nil {
 			return "", err
 		}
-		parts = append(parts, "File "+file)
+		parts = append(parts, formatted)
 	}
 	if len(refs.Threads) > 0 {
 		threads, err := a.ListThreads(ctx, ThreadFilter{IncludeArchived: true})
@@ -376,30 +376,47 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 }
 
 func resolveWorkspaceFile(w workspace, name string) (string, error) {
-	if filepath.IsAbs(name) {
-		if info, err := os.Stat(name); err != nil || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("file %q not found", name)
-		}
-		return name, nil
+	if name == "" {
+		return "", fmt.Errorf("file reference requires a path")
 	}
-	primary := filepath.Join(w.dir, name)
-	if info, err := os.Stat(primary); err == nil && info.Mode().IsRegular() {
-		return primary, nil
+	rawPath, lineRange, err := prompt.ParseFileLineRange(name)
+	if err != nil {
+		return "", err
 	}
-	for _, dir := range w.additionalDirs {
-		candidate := filepath.Join(dir, name)
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate, nil
-		}
-		prefix := filepath.Base(dir) + "/"
-		if rel, ok := strings.CutPrefix(filepath.ToSlash(name), prefix); ok && rel != "" {
-			candidate = filepath.Join(dir, filepath.FromSlash(rel))
-			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-				return candidate, nil
+	path := filepath.Clean(filepath.FromSlash(rawPath))
+	candidates := []string{path}
+	if !filepath.IsAbs(path) {
+		candidates = []string{filepath.Join(w.dir, path)}
+		for _, dir := range w.additionalDirs {
+			candidates = append(candidates, filepath.Join(dir, path))
+			base := filepath.Base(dir)
+			if path == base {
+				candidates = append(candidates, dir)
+			} else if rel, ok := strings.CutPrefix(path, base+string(filepath.Separator)); ok {
+				candidates = append(candidates, filepath.Join(dir, rel))
 			}
 		}
 	}
-	return "", fmt.Errorf("file %q not found", primary)
+	for _, candidate := range candidates {
+		info, err := os.Stat(candidate)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			if lineRange != nil {
+				return "", fmt.Errorf("cannot specify a line range for directory %q", name)
+			}
+			return prompt.FormatDirectoryRef(candidate)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if lineRange != nil {
+			return prompt.FormatFileLineRange(candidate, *lineRange)
+		}
+		return "File " + candidate, nil
+	}
+	return "", fmt.Errorf("file %q not found", candidates[0])
 }
 
 func (a *App) prIdentity(ctx context.Context, w workspace, raw string) (forge.PullRequestIdentity, error) {

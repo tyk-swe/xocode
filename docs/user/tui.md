@@ -32,13 +32,15 @@ A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB 
 
 ## Prompt context and private feedback
 
-In the composer, type `@` for files, threads, projects, and models, `#` for pull requests, `$` for skill paths, and `:` for editable skill instructions. Choose with the arrow keys and `Tab` or `Enter`.
+In the composer, type `@` for files, directories, threads, projects, and models, `#` for pull requests, `$` for skill paths, and `:` for editable skill instructions. Choose with the arrow keys and `Tab` or `Enter`.
+
+Use `@src/` or `--ref-file src/` to include up to 100 names from the directory, without reading the files inside. A plain file reference includes its path. Add a range before accepting a suggestion, as in `@src/main.go#L2-L5`, or use `--ref-file src/main.go#2-5` to include the numbered lines. Both ends are inclusive. Use `#L2` for one line or `#L2-` to start at line 2 and continue to the end. Each range includes up to 500 lines.
 
 From the CLI, both `thread start` and `thread send` accept these repeatable flags. Ordinary prompt text stays literal. Context becomes part of the message sent to the agent and appears in history.
 
 | Flag | Context |
 | --- | --- |
-| `--ref-file <path>` | An absolute path or a file relative to the target workspace. |
+| `--ref-file <path>` | A file, line range, or directory, using an absolute path or one relative to the target workspace. |
 | `--ref-thread <id-or-title>` | A stable link the agent can use to read history on demand. |
 | `--ref-project <id-or-path>` | The project name and workspace path. |
 | `--ref-model <provider/model>` | A model mention that leaves the active model unchanged. An unambiguous model name also works. |
@@ -137,7 +139,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | Models | `Tab` / `Shift+Tab` switch provider, `Ctrl+F` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
 | Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
-| Composer references | `@` files, threads, projects and models, `#` pull requests, `$` skill paths, `:` editable skill instructions. Choose with the arrow keys and `Tab` or `Enter` |
+| Composer references | `@` files, directories, threads, projects and models, `#` pull requests, `$` skill paths, `:` editable skill instructions. Choose with the arrow keys and `Tab` or `Enter` |
 | Multiline dialogs | `Enter` newline, `Ctrl+S` continue, `Esc` cancel |
 | Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. Press `c` to comment, `e` to edit or remove comments. Close the diff to return private feedback to the composer |
 | PR reviews | Open a public review draft from PR details, add comments and press `P` to publish. Confirm the target and SHA. Leaving the viewer keeps public comments separate from the agent draft |
