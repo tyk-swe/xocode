@@ -38,6 +38,9 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if err != nil {
 		return err
 	}
+	if err := CheckWorkspaceReachable(cwd); err != nil {
+		return err
+	}
 	releaseLease, acquired := w.leases.TryAcquireShared(cwd)
 	if !acquired {
 		return errWorkspaceLeaseBusy

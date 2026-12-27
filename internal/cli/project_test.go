@@ -400,3 +400,76 @@ func TestProjectSetConsolidationDeprecatedAliasHelpAndShow(t *testing.T) {
 		t.Fatalf("expected project config alias to update worktree_submodules=init, got %+v", aliasRes.Settings.WorktreeSubmodules)
 	}
 }
+
+func TestProjectShowMissingHealthAndRelocateCLI(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	oldDir := newCLIRepo(t, "movable-app")
+	newDir := newCLIRepo(t, "movable-app-new")
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+
+	addOut := mustRunCLI(t, homeDir, adapters, "--json", "project", "add", oldDir)
+	var added struct {
+		Project domain.Project `json:"project"`
+	}
+	if err := json.Unmarshal([]byte(addOut), &added); err != nil {
+		t.Fatalf("unmarshal project add: %v\n%s", err, addOut)
+	}
+
+	mustRunCLI(t, homeDir, adapters, "thread", "start", "--project", string(added.Project.ID), "--provider", "mock", "--title", "Preserved thread")
+
+	if err := os.RemoveAll(oldDir); err != nil {
+		t.Fatalf("remove old project dir: %v", err)
+	}
+
+	showJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "show", string(added.Project.ID))
+	var missingShow app.ProjectShowResult
+	if err := json.Unmarshal([]byte(showJSON), &missingShow); err != nil {
+		t.Fatalf("unmarshal missing project show: %v\n%s", err, showJSON)
+	}
+	if missingShow.WorkspaceHealth != app.WorkspaceHealthMissing {
+		t.Fatalf("WorkspaceHealth = %q, want %q", missingShow.WorkspaceHealth, app.WorkspaceHealthMissing)
+	}
+	if missingShow.MissingWorkspacePath != added.Project.WorkspaceRoot {
+		t.Fatalf("MissingWorkspacePath = %q, want %q", missingShow.MissingWorkspacePath, added.Project.WorkspaceRoot)
+	}
+
+	showText := mustRunCLI(t, homeDir, adapters, "project", "show", string(added.Project.ID))
+	for _, want := range []string{"Workspace Health:", "missing", "xocode project relocate"} {
+		if !strings.Contains(showText, want) {
+			t.Fatalf("expected %q in project show output:\n%s", want, showText)
+		}
+	}
+
+	_, conflictErrOut, conflictErr := runCLI(t, homeDir, adapters, "project", "relocate", string(added.Project.ID), newDir, "--expect-missing-root", filepath.Join(t.TempDir(), "wrong"))
+	if conflictErr == nil {
+		t.Fatal("expected conflict error for wrong --expect-missing-root")
+	}
+	if !strings.Contains(conflictErrOut, "does not match") && !strings.Contains(conflictErr.Error(), "does not match") {
+		t.Fatalf("unexpected conflict output: err=%v stderr=%s", conflictErr, conflictErrOut)
+	}
+
+	relocJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "relocate", string(added.Project.ID), newDir, "--expect-missing-root", added.Project.WorkspaceRoot)
+	var relocated app.ProjectShowResult
+	if err := json.Unmarshal([]byte(relocJSON), &relocated); err != nil {
+		t.Fatalf("unmarshal project relocate: %v\n%s", err, relocJSON)
+	}
+	if relocated.WorkspaceHealth != app.WorkspaceHealthReachable {
+		t.Fatalf("WorkspaceHealth after relocate = %q, want %q", relocated.WorkspaceHealth, app.WorkspaceHealthReachable)
+	}
+	canonNewDir, _ := filepath.EvalSymlinks(newDir)
+	if relocated.Project.WorkspaceRoot != newDir && relocated.Project.WorkspaceRoot != canonNewDir {
+		t.Fatalf("WorkspaceRoot after relocate = %q, want %q", relocated.Project.WorkspaceRoot, newDir)
+	}
+
+	threadsOut := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--project", string(added.Project.ID))
+	var threads []domain.ThreadShell
+	if err := json.Unmarshal([]byte(threadsOut), &threads); err != nil {
+		t.Fatalf("unmarshal thread list: %v\n%s", err, threadsOut)
+	}
+	if len(threads) != 1 || threads[0].Title != "Preserved thread" {
+		t.Fatalf("expected preserved thread after relocate, got %+v", threads)
+	}
+}

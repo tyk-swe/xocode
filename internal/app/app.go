@@ -703,6 +703,8 @@ func (a *App) ResolveProject(ctx context.Context, idOrPath string) (domain.Proje
 		var roots []string
 		if canon, err := canonicalizeWorkspacePath(ctx, q); err == nil {
 			roots = append(roots, canon)
+		} else if canon, cerr := checkpoint.CanonicalizePath(q); cerr == nil {
+			roots = append(roots, canon)
 		}
 		if abs, err := filepath.Abs(q); err == nil {
 			roots = append(roots, filepath.Clean(abs))

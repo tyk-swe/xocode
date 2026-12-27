@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,9 +13,19 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
+type WorkspaceHealthStatus string
+
+const (
+	WorkspaceHealthReachable WorkspaceHealthStatus = "reachable"
+	WorkspaceHealthMissing   WorkspaceHealthStatus = "missing"
+)
+
 type ProjectShowResult struct {
-	Project  domain.Project                 `json:"project"`
-	Settings config.ResolvedProjectSettings `json:"settings"`
+	Project              domain.Project                 `json:"project"`
+	Settings             config.ResolvedProjectSettings `json:"settings"`
+	WorkspaceHealth      WorkspaceHealthStatus          `json:"workspaceHealth"`
+	MissingWorkspacePath string                         `json:"missingWorkspacePath,omitempty"`
+	WorkspaceHealthError string                         `json:"workspaceHealthError,omitempty"`
 }
 
 type ProjectSettingsUpdate struct {
@@ -57,6 +68,31 @@ func (a *App) ResolveProjectSettings(project domain.Project) (config.ResolvedPro
 	return config.ResolveProjectSettings(a.Config(), project, repoCfg, repoHash, repoFound), nil
 }
 
+func (a *App) buildProjectShowResult(project domain.Project) (ProjectShowResult, error) {
+	if reachErr := orchestrator.CheckWorkspaceReachable(project.WorkspaceRoot); reachErr != nil {
+		if errors.Is(reachErr, orchestrator.ErrWorkspaceMissing) {
+			settings := config.ResolveProjectSettings(a.Config(), project, config.RepoConfig{}, "", false)
+			return ProjectShowResult{
+				Project:              project,
+				Settings:             settings,
+				WorkspaceHealth:      WorkspaceHealthMissing,
+				MissingWorkspacePath: project.WorkspaceRoot,
+				WorkspaceHealthError: reachErr.Error(),
+			}, nil
+		}
+		return ProjectShowResult{}, reachErr
+	}
+	settings, err := a.ResolveProjectSettings(project)
+	if err != nil {
+		return ProjectShowResult{}, err
+	}
+	return ProjectShowResult{
+		Project:         project,
+		Settings:        settings,
+		WorkspaceHealth: WorkspaceHealthReachable,
+	}, nil
+}
+
 func (a *App) ShowProject(ctx context.Context, projectID domain.ProjectID) (ProjectShowResult, error) {
 	project, ok, err := a.engine.Projects.GetProject(ctx, projectID)
 	if err != nil {
@@ -65,11 +101,16 @@ func (a *App) ShowProject(ctx context.Context, projectID domain.ProjectID) (Proj
 	if !ok {
 		return ProjectShowResult{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, projectID)
 	}
-	settings, err := a.ResolveProjectSettings(project)
+	return a.buildProjectShowResult(project)
+}
+
+func (a *App) RelocateProject(ctx context.Context, in orchestrator.RelocateProjectInput) (ProjectShowResult, error) {
+	updated, err := a.engine.Projects.RelocateProject(ctx, in)
 	if err != nil {
 		return ProjectShowResult{}, err
 	}
-	return ProjectShowResult{Project: project, Settings: settings}, nil
+	a.syncVCSWorkspaces(ctx)
+	return a.buildProjectShowResult(updated)
 }
 
 func (a *App) UpdateProjectSettings(ctx context.Context, in ProjectSettingsUpdate) (ProjectShowResult, error) {
@@ -133,11 +174,7 @@ func (a *App) UpdateProjectSettings(ctx context.Context, in ProjectSettingsUpdat
 	if err != nil {
 		return ProjectShowResult{}, err
 	}
-	settings, err := a.ResolveProjectSettings(updated)
-	if err != nil {
-		return ProjectShowResult{}, err
-	}
-	return ProjectShowResult{Project: updated, Settings: settings}, nil
+	return a.buildProjectShowResult(updated)
 }
 
 func (a *App) TrustProjectRepoScripts(ctx context.Context, projectID domain.ProjectID, revoke bool) (ProjectTrustResult, error) {

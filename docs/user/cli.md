@@ -67,6 +67,7 @@ xocode project show [id-or-path]
 xocode project set <id-or-path> [--title <name>] [--provider <id>] [--model <id> | --clear-model]
                                 [--use-worktree | --clear-use-worktree]
                                 [--start-from-origin | --clear-start-from-origin]
+xocode project relocate <id-or-path> <new-path> [--expect-missing-root <path>]
 xocode project trust [id-or-path] [--revoke]
 xocode project script list [id-or-path]                     (alias: ls)
 xocode project script add <id-or-path> --name <name> --command <cmd> [--setup] [--settle] [--async] [--stop-on-settle] [--replace]

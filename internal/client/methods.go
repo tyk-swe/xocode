@@ -235,6 +235,17 @@ func (c *Client) ShowProject(ctx context.Context, projectID domain.ProjectID) (a
 	return rpc.ShowProject.Invoke(ctx, c, projectID)
 }
 
+func (c *Client) RelocateProject(ctx context.Context, in orchestrator.RelocateProjectInput) (app.ProjectShowResult, error) {
+	req := in
+	if !c.remote {
+		req.NewWorkspaceRoot = absolute(in.NewWorkspaceRoot)
+		if req.ExpectedMissingWorkspaceRoot != "" {
+			req.ExpectedMissingWorkspaceRoot = absolute(in.ExpectedMissingWorkspaceRoot)
+		}
+	}
+	return rpc.RelocateProject.Invoke(ctx, c, req)
+}
+
 func (c *Client) UpdateProjectSettings(ctx context.Context, in app.ProjectSettingsUpdate) (app.ProjectShowResult, error) {
 	return rpc.UpdateProjectSettings.Invoke(ctx, c, in)
 }

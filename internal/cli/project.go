@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 func newProjectCmd(st *rootState) *cobra.Command {
@@ -29,6 +30,7 @@ func newProjectCmd(st *rootState) *cobra.Command {
 		newProjectListCmd(st),
 		newProjectShowCmd(st),
 		newProjectSetCmd(st),
+		newProjectRelocateCmd(st),
 		newProjectTrustCmd(st),
 		newProjectScriptCmd(st),
 		newProjectRemoveCmd(st),
@@ -555,6 +557,12 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 				out := cmd.OutOrStdout()
 				fmt.Fprintf(out, "Project:           %s (%s)\n", res.Project.Title, res.Project.ID)
 				fmt.Fprintf(out, "Workspace:         %s\n", res.Project.WorkspaceRoot)
+				if res.WorkspaceHealth == app.WorkspaceHealthMissing {
+					fmt.Fprintf(out, "Workspace Health:  %s (%s)\n", res.WorkspaceHealth, res.MissingWorkspacePath)
+					fmt.Fprintf(out, "Recovery:          Reconnect the drive or run `xocode project relocate %s <new-path>`\n", res.Project.ID)
+				} else {
+					fmt.Fprintf(out, "Workspace Health:  %s\n", res.WorkspaceHealth)
+				}
 				fmt.Fprintf(out, "Repo Config:       %s\n", valueOrDash(res.Settings.RepoConfigPath))
 				fmt.Fprintf(out, "Repo Trust:        %s\n", repoTrustStatus(res.Settings))
 				fmt.Fprintf(out, "Workflow Triggers: %s\n", workflowTriggerStatus(res.Project))
@@ -648,6 +656,38 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+}
+
+func newProjectRelocateCmd(st *rootState) *cobra.Command {
+	var expectMissingRoot string
+
+	cmd := &cobra.Command{
+		Use:   "relocate <id-or-path> <new-path>",
+		Short: "Update a project's workspace path in place while preserving its threads",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				proj, err := a.ResolveProject(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				oldRoot := proj.WorkspaceRoot
+				res, err := a.RelocateProject(ctx, orchestrator.RelocateProjectInput{
+					ProjectID:                    proj.ID,
+					NewWorkspaceRoot:             args[1],
+					ExpectedMissingWorkspaceRoot: expectMissingRoot,
+				})
+				if err != nil {
+					return err
+				}
+				return st.writeResult(cmd, res, "Relocated project %s (%s) from %s to %s\n",
+					res.Project.Title, res.Project.ID, oldRoot, res.Project.WorkspaceRoot)
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&expectMissingRoot, "expect-missing-root", "", "Require the project's current workspace root to match this missing path before relocating")
+	return cmd
 }
 
 func newProjectSetCmd(st *rootState) *cobra.Command {

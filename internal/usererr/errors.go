@@ -3,6 +3,7 @@ package usererr
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"strings"
@@ -119,6 +120,23 @@ func Format(surface Surface, err error) string {
 	}
 	if errors.Is(err, config.ErrConfigConflict) {
 		return "Configuration changed while saving. Retry the update."
+	}
+
+	var missingErr *orchestrator.WorkspaceMissingError
+	if errors.As(err, &missingErr) && strings.TrimSpace(missingErr.Path) != "" {
+		return fmt.Sprintf("Workspace folder %q is missing or unreachable. Reconnect the drive or run `xocode project relocate <project> <new-path>`.", missingErr.Path)
+	}
+	if errors.Is(err, orchestrator.ErrWorkspaceMissing) {
+		if detail := stripInternalPrefixes(strings.TrimSpace(err.Error())); detail != "" {
+			return detail
+		}
+		return "Workspace folder is missing or unreachable. Reconnect the drive or run `xocode project relocate <project> <new-path>`."
+	}
+	if errors.Is(err, orchestrator.ErrProjectRelocateConflict) {
+		if detail := stripInternalPrefixes(strings.TrimSpace(err.Error())); detail != "" {
+			return detail
+		}
+		return "Project relocation conflicted with current workspace state. Run `xocode project show` and retry."
 	}
 
 	var policyErr *orchestrator.PolicyError
