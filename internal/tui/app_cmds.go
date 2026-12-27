@@ -53,6 +53,10 @@ type (
 		visibility string
 		err        error
 	}
+	hiddenTagsSavedMsg struct {
+		tags []string
+		err  error
+	}
 	modelsDiscoveredMsg struct {
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
 	}
@@ -352,6 +356,13 @@ func (m Model) saveToolCallVisibilityCmd(visibility string) tea.Cmd {
 	})
 }
 
+func (m Model) saveHiddenTagsCmd(tags []string) tea.Cmd {
+	cloned := slices.Clone(tags)
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		return hiddenTagsSavedMsg{tags: cloned, err: b.SetHiddenTags(ctx, cloned)}
+	})
+}
+
 func (m Model) discoverModelsCmd() tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		return modelsDiscoveredMsg{discovered: b.DiscoverProviderModels(ctx)}
@@ -463,6 +474,10 @@ func (m Model) forkThreadCmd(input ForkThreadInput, prompt string) tea.Cmd {
 
 func (m Model) renameThreadCmd(threadID domain.ThreadID, title string) tea.Cmd {
 	return m.dispatchCmd("Renamed thread", choices.RenameThread(threadID, title))
+}
+
+func (m Model) updateThreadTagsCmd(threadID domain.ThreadID, tags []string) tea.Cmd {
+	return m.dispatchCmd("Updated tags", choices.UpdateTags(threadID, tags))
 }
 
 func (m Model) interruptActiveRunCmd(reason string) tea.Cmd {

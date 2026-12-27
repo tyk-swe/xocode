@@ -186,6 +186,8 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 		return decode[domain.ThreadInteractionModeSetCommand](c, data)
 	case domain.CmdThreadMetadataUpdate:
 		return decode[domain.ThreadMetadataUpdateCommand](c, data)
+	case domain.CmdThreadTagsUpdate:
+		return decode[domain.ThreadTagsUpdateCommand](c, data)
 	case domain.CmdThreadModelSelectionSet:
 		return decode[domain.ThreadModelSelectionSetCommand](c, data)
 	case domain.CmdThreadModesSet:

@@ -339,6 +339,20 @@ func (t AppThread) IsIsolatedWorktree() bool {
 	return strings.TrimSpace(t.WorktreePath) != "" || len(t.RepoWorktrees) > 0
 }
 
+func (t *AppThread) UnmarshalJSON(data []byte) error {
+	type alias AppThread
+	var raw struct {
+		*alias
+		Tags json.RawMessage `json:"tags,omitempty"`
+	}
+	raw.alias = (*alias)(t)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	t.Tags = DecodeStoredThreadTags(raw.Tags)
+	return nil
+}
+
 type RollbackFailure struct {
 	RequestID CommandID `json:"requestId"`
 	Message   string    `json:"message"`

@@ -466,3 +466,130 @@ func TestNotificationsPromptKindsAndConfigToggles(t *testing.T) {
 		t.Fatalf("secret notification got %q, want %q", raw, wantS)
 	}
 }
+
+func TestNotificationsSuppressedForHiddenTagsAndInheritedChildren(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().UTC()
+	parentID := domain.ThreadID("thr_parent")
+	subagentID := domain.ThreadID("thr_subagent")
+	sideChatID := domain.ThreadID("thr_sidechat")
+	visibleID := domain.ThreadID("thr_visible")
+	subRel := domain.ThreadRelationshipSubagent
+	forkRel := domain.ThreadRelationshipFork
+
+	m := NewModel(nil, WithEnv(mapEnv(map[string]string{"TERM_PROGRAM": "ghostty"})))
+	m.defaultConfig.Notifications.Method = config.NotificationMethodOSC9
+	m.defaultConfig.Notifications.OnlyWhenUnfocused = new(false)
+	m.hiddenTags = []string{"auto"}
+
+	m, _ = updateModel(t, m, snapshotLoadedMsg{
+		snapshot: domain.ShellSnapshot{
+			Threads: []domain.ThreadShell{
+				{ID: parentID, Title: "Auto Parent", Tags: []string{"auto"}, Lineage: domain.ThreadLineage{RootThreadID: parentID}, UpdatedAt: now},
+				{ID: subagentID, Title: "Auto Subagent", Lineage: domain.ThreadLineage{ParentThreadID: &parentID, RelationshipToParent: &subRel, RootThreadID: parentID}, UpdatedAt: now},
+				{ID: sideChatID, Title: "Auto SideChat", Lineage: domain.ThreadLineage{ParentThreadID: &parentID, RelationshipToParent: &forkRel, RootThreadID: parentID, SideChat: true, SideChatContextThreadID: &parentID}, UpdatedAt: now},
+				{ID: visibleID, Title: "Visible Thread", Tags: []string{"manual"}, Lineage: domain.ThreadLineage{RootThreadID: visibleID}, UpdatedAt: now},
+			},
+		},
+	})
+
+	runParent := domain.RunID("run_parent")
+	m, raw := updateModel(t, m, backendEventMsg{
+		ok: true,
+		event: Event{
+			Type: EventShellUpdated,
+			Shell: &domain.ThreadShell{
+				ID:          parentID,
+				Title:       "Auto Parent",
+				Tags:        []string{"auto"},
+				Lineage:     domain.ThreadLineage{RootThreadID: parentID},
+				LatestRunID: &runParent,
+				Status:      domain.ShellStatusCompleted,
+				UpdatedAt:   now,
+			},
+		},
+	})
+	if len(raw) != 0 {
+		t.Fatalf("expected direct hidden-tag thread notification suppressed, got %q", raw)
+	}
+
+	runSub := domain.RunID("run_sub")
+	m, raw = updateModel(t, m, backendEventMsg{
+		ok: true,
+		event: Event{
+			Type: EventShellUpdated,
+			Shell: &domain.ThreadShell{
+				ID:          subagentID,
+				Title:       "Auto Subagent",
+				Lineage:     domain.ThreadLineage{ParentThreadID: &parentID, RelationshipToParent: &subRel, RootThreadID: parentID},
+				LatestRunID: &runSub,
+				Status:      domain.ShellStatusCompleted,
+				UpdatedAt:   now,
+			},
+		},
+	})
+	if len(raw) != 0 {
+		t.Fatalf("expected child subagent notification suppressed via parent tag, got %q", raw)
+	}
+
+	m, raw = updateModel(t, m, backendEventMsg{
+		ok: true,
+		event: Event{
+			Type: EventShellUpdated,
+			Shell: &domain.ThreadShell{
+				ID:      sideChatID,
+				Title:   "Auto SideChat",
+				Lineage: domain.ThreadLineage{ParentThreadID: &parentID, RelationshipToParent: &forkRel, RootThreadID: parentID, SideChat: true, SideChatContextThreadID: &parentID},
+				PendingRuntimeRequest: &domain.PendingRuntimeRequestSummary{
+					ID:        "req_side",
+					Kind:      domain.RequestKindPermission,
+					Prompt:    "Allow tool?",
+					CreatedAt: now,
+				},
+				UpdatedAt: now,
+			},
+		},
+	})
+	if len(raw) != 0 {
+		t.Fatalf("expected side chat notification suppressed via parent tag, got %q", raw)
+	}
+
+	sideProj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:      sideChatID,
+			Title:   "Auto SideChat",
+			Lineage: domain.ThreadLineage{ParentThreadID: &parentID, RelationshipToParent: &forkRel, RootThreadID: parentID, SideChat: true, SideChatContextThreadID: &parentID},
+		},
+		RuntimeRequests: []domain.RuntimeRequest{
+			{ID: "req_prompt_side", Kind: domain.RequestKindPermission, Status: domain.RuntimeRequestPending, Prompt: "Run command?"},
+		},
+	}
+	m.activeProj = &sideProj
+	m.activeThreadID = sideChatID
+	var promptCmd tea.Cmd
+	m, promptCmd = m.syncPrompt()
+	if seqs := collectRawSeqs(promptCmd); len(seqs) != 0 {
+		t.Fatalf("expected observePrompt notification suppressed for inherited hidden side chat, got %q", seqs)
+	}
+
+	runVisible := domain.RunID("run_visible")
+	m, raw = updateModel(t, m, backendEventMsg{
+		ok: true,
+		event: Event{
+			Type: EventShellUpdated,
+			Shell: &domain.ThreadShell{
+				ID:          visibleID,
+				Title:       "Visible Thread",
+				Tags:        []string{"manual"},
+				Lineage:     domain.ThreadLineage{RootThreadID: visibleID},
+				LatestRunID: &runVisible,
+				Status:      domain.ShellStatusCompleted,
+				UpdatedAt:   now,
+			},
+		},
+	})
+	if len(raw) != 1 || !strings.Contains(raw[0], "Visible Thread") {
+		t.Fatalf("expected visible thread notification to emit, got %q", raw)
+	}
+}

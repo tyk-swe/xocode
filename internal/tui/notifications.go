@@ -105,12 +105,15 @@ func planNotificationKey(threadID domain.ThreadID, runID domain.RunID) string {
 	return "plan:" + string(threadID) + ":" + string(runID)
 }
 
-func (n notificationState) observeShell(shell domain.ThreadShell, cfg config.NotificationsConfig, focused bool, getenv func(string) string) (notificationState, tea.Cmd) {
+func (n notificationState) observeShell(shell domain.ThreadShell, hidden map[domain.ThreadID]struct{}, cfg config.NotificationsConfig, focused bool, getenv func(string) string) (notificationState, tea.Cmd) {
 	if !n.hydrated {
 		return n.seedShell(shell), nil
 	}
 	if shell.DeletedAt != nil || shell.ArchivedAt != nil {
 		return n, nil
+	}
+	if _, isHidden := hidden[shell.ID]; isHidden {
+		return n.seedShell(shell), nil
 	}
 	title := cmp.Or(strings.TrimSpace(shell.Title), defaultNotificationTitle)
 
@@ -169,8 +172,20 @@ func (n notificationState) observeShell(shell domain.ThreadShell, cfg config.Not
 	return n, nil
 }
 
-func (n notificationState) observePrompt(proj *domain.ThreadProjection, prompt dock.Prompt, cfg config.NotificationsConfig, focused bool, getenv func(string) string) (notificationState, tea.Cmd) {
+func (n notificationState) observePrompt(proj *domain.ThreadProjection, prompt dock.Prompt, hidden map[domain.ThreadID]struct{}, cfg config.NotificationsConfig, focused bool, getenv func(string) string) (notificationState, tea.Cmd) {
 	if !n.hydrated || proj == nil || prompt == nil {
+		return n, nil
+	}
+	if _, isHidden := hidden[proj.Thread.ID]; isHidden {
+		switch prompt.(type) {
+		case dock.Permission, dock.Question, dock.Secret:
+			return n.withSeen(requestNotificationKey(domain.RuntimeRequestID(prompt.Key()))), nil
+		case dock.Plan:
+			shell := domain.BuildThreadShell(*proj)
+			if shell.LatestRunID != nil {
+				return n.withSeen(planNotificationKey(proj.Thread.ID, *shell.LatestRunID), runNotificationKey("completed", proj.Thread.ID, *shell.LatestRunID)), nil
+			}
+		}
 		return n, nil
 	}
 	title := cmp.Or(strings.TrimSpace(proj.Thread.Title), defaultNotificationTitle)

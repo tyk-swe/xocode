@@ -255,6 +255,20 @@ func (e *Threads) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMet
 	})
 }
 
+func (e *Threads) updateThreadTags(ctx context.Context, cmd domain.ThreadTagsUpdateCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadTagsUpdate, func(change *threadChange) error {
+		return e.policy.DecideThreadTagsUpdate(change, cmd)
+	})
+}
+
+func (p CommandPolicy) DecideThreadTagsUpdate(change *threadChange, cmd domain.ThreadTagsUpdateCommand) error {
+	normalized, err := domain.NormalizeThreadTags(cmd.Tags)
+	if err != nil {
+		return policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
+	}
+	return change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: normalized}, nil, nil)
+}
+
 func (e *Threads) setAdditionalDirs(ctx context.Context, cmd domain.ThreadAdditionalDirsSetCommand) (domain.CommandReceipt, error) {
 	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadAdditionalDirsSet, func(change *threadChange) error {
 		baseDir := change.proj.Thread.WorktreePath
@@ -288,7 +302,11 @@ func (p CommandPolicy) DecideThreadMetadataUpdate(change *threadChange, cmd doma
 	}
 
 	if cmd.Tags != nil {
-		if err := change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: cmd.Tags}, nil, nil); err != nil {
+		normalized, err := domain.NormalizeThreadTags(cmd.Tags)
+		if err != nil {
+			return policyErr(ErrCommandRejected, change.cmdID, cmd.ThreadID, "", "", err.Error())
+		}
+		if err := change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: normalized}, nil, nil); err != nil {
 			return err
 		}
 		if title == nil && cmd.Branch == nil && cmd.WorktreePath == nil {

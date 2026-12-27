@@ -5710,3 +5710,74 @@ func TestProviderAddACPRejectsKeyValueInEnvFlag(t *testing.T) {
 		t.Fatalf("expected error to direct user to --agent-env, got: %v", err)
 	}
 }
+
+func TestThreadTagAndListTagFilters(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	projectDir := t.TempDir()
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+	mustRunCLI(t, homeDir, adapters, "project", "add", projectDir, "--title", "tag-proj")
+
+	startThread := func(title string) domain.ThreadID {
+		out := mustRunCLI(t, homeDir, adapters, "--json", "thread", "start", "--project", projectDir, "--provider", "mock", "--title", title)
+		var resp struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		if err := json.Unmarshal([]byte(out), &resp); err != nil {
+			t.Fatalf("unmarshal thread start: %v\n%s", err, out)
+		}
+		return resp.Thread.ID
+	}
+
+	autoID := startThread("Auto CI Thread")
+	manualID := startThread("Manual Work Thread")
+
+	tagOut := mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "  auto  ", "ci", "auto")
+	if !strings.Contains(tagOut, "auto, ci") {
+		t.Fatalf("expected normalized tags output, got:\n%s", tagOut)
+	}
+
+	showOut := mustRunCLI(t, homeDir, adapters, "thread", "show", string(autoID))
+	if !strings.Contains(showOut, "Tags:        auto, ci") {
+		t.Fatalf("expected Tags line in thread show output, got:\n%s", showOut)
+	}
+
+	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(manualID), "--add", "manual")
+	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "--remove", "ci", "--add", "nightly")
+
+	onlyAutoJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--tag", "auto")
+	var onlyAuto []domain.ThreadShell
+	if err := json.Unmarshal([]byte(onlyAutoJSON), &onlyAuto); err != nil {
+		t.Fatalf("unmarshal thread list --tag: %v\n%s", err, onlyAutoJSON)
+	}
+	if len(onlyAuto) != 1 || onlyAuto[0].ID != autoID || !slices.Equal(onlyAuto[0].Tags, []string{"auto", "nightly"}) {
+		t.Fatalf("thread list --tag auto = %+v, want only %s with [auto nightly]", onlyAuto, autoID)
+	}
+
+	hideAutoJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--hide-tag", "auto")
+	var hideAuto []domain.ThreadShell
+	if err := json.Unmarshal([]byte(hideAutoJSON), &hideAuto); err != nil {
+		t.Fatalf("unmarshal thread list --hide-tag: %v\n%s", err, hideAutoJSON)
+	}
+	if len(hideAuto) != 1 || hideAuto[0].ID != manualID {
+		t.Fatalf("thread list --hide-tag auto = %+v, want only %s", hideAuto, manualID)
+	}
+
+	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "--clear")
+	clearedJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--tag", "auto")
+	var cleared []domain.ThreadShell
+	if err := json.Unmarshal([]byte(clearedJSON), &cleared); err != nil {
+		t.Fatalf("unmarshal cleared thread list: %v\n%s", err, clearedJSON)
+	}
+	if len(cleared) != 0 {
+		t.Fatalf("expected no threads with tag auto after --clear, got %+v", cleared)
+	}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "bad\ntag"); err == nil {
+		t.Fatal("expected error for multi-line tag")
+	}
+	if _, _, err := runCLI(t, homeDir, adapters, "thread", "tag", string(autoID), strings.Repeat("x", domain.MaxThreadTagLength+1)); err == nil {
+		t.Fatal("expected error for over-64-char tag")
+	}
+}

@@ -26,6 +26,10 @@ func RenameThread(id domain.ThreadID, title string) domain.ThreadMetadataUpdateC
 	return domain.ThreadMetadataUpdateCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadMetadataUpdate), Title: &title}
 }
 
+func UpdateTags(id domain.ThreadID, tags []string) domain.ThreadTagsUpdateCommand {
+	return domain.ThreadTagsUpdateCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadTagsUpdate), Tags: tags}
+}
+
 func SetSettled(id domain.ThreadID, settled bool) domain.ThreadSettleSetCommand {
 	return domain.ThreadSettleSetCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadSettleSet), Settled: settled}
 }

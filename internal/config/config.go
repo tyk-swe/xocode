@@ -275,6 +275,7 @@ type TUIConfig struct {
 	LeaderKey          string           `toml:"leader_key,omitempty" json:"leaderKey,omitempty"`
 	SendShortcut       string           `toml:"send_shortcut,omitempty" json:"sendShortcut,omitempty"`
 	ToolCallVisibility string           `toml:"tool_call_visibility,omitempty" json:"toolCallVisibility,omitempty"`
+	HiddenTags         []string         `toml:"hidden_tags,omitempty" json:"hiddenTags,omitempty"`
 	Keybindings        []KeybindingRule `toml:"keybindings,omitempty" json:"keybindings,omitempty"`
 }
 
@@ -1314,6 +1315,7 @@ func normalizeTUI(t TUIConfig) TUIConfig {
 		LeaderKey:          NormalizeKeyToken(t.LeaderKey),
 		SendShortcut:       strings.ToLower(strings.TrimSpace(t.SendShortcut)),
 		ToolCallVisibility: strings.ToLower(strings.TrimSpace(t.ToolCallVisibility)),
+		HiddenTags:         domain.SanitizeStoredThreadTags(t.HiddenTags),
 	}
 	if len(t.Keybindings) > 0 {
 		out.Keybindings = make([]KeybindingRule, len(t.Keybindings))
@@ -1930,6 +1932,7 @@ func (c Config) Clone() Config {
 	}
 	out.DisabledSkills = slices.Clone(c.DisabledSkills)
 	out.Hooks = slices.Clone(c.Hooks)
+	out.TUI.HiddenTags = slices.Clone(c.TUI.HiddenTags)
 	out.TUI.Keybindings = slices.Clone(c.TUI.Keybindings)
 	out.GitHub = GitHubConfig{
 		Accounts: GitHubAccountsConfig{

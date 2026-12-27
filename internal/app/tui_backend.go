@@ -227,6 +227,26 @@ func (b *TUIBackend) SetToolCallVisibility(_ context.Context, visibility string)
 	return config.ErrConfigConflict
 }
 
+func (b *TUIBackend) SetHiddenTags(_ context.Context, tags []string) error {
+	normalized, err := domain.NormalizeThreadTags(tags)
+	if err != nil {
+		return err
+	}
+	for range 16 {
+		cfg, hash, err := b.app.StoredConfigForEdit()
+		if err != nil {
+			return err
+		}
+		cfg.TUI.HiddenTags = normalized
+		_, _, err = b.app.SaveConfigChecked(cfg, hash, false)
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		return err
+	}
+	return config.ErrConfigConflict
+}
+
 func (b *TUIBackend) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
 	return b.app.ListFavoriteModels(ctx)
 }
