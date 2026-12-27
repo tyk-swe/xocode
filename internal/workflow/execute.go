@@ -408,7 +408,7 @@ func (s *runState) runStepOnce(spec StepSpec, step *domain.WorkflowStep) error {
 		if err != nil {
 			return err
 		}
-		defer s.runner.releasePoolLease(s.persistCtx, leaseID)
+		defer s.runner.releasePoolLease(s.persistCtx, spec.Pool, leaseID)
 	}
 	switch spec.Type {
 	case StepTypeShell:

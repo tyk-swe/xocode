@@ -164,7 +164,7 @@ type Runner struct {
 	startMu sync.Mutex
 
 	poolMu   sync.Mutex
-	poolWake chan struct{}
+	poolWake map[string]chan struct{}
 
 	mu        sync.Mutex
 	closed    bool
@@ -200,7 +200,7 @@ func NewRunner(st *store.Store, agentRunner AgentRunner, opts ...RunnerOption) *
 		workflows:   st.Workflows(),
 		agentRunner: agentRunner,
 		now:         func() time.Time { return time.Now().UTC() },
-		poolWake:    make(chan struct{}),
+		poolWake:    make(map[string]chan struct{}),
 		active:      make(map[domain.WorkflowRunID]*activeRun),
 		subs:        make(map[int]*WorkflowSubscription),
 	}
@@ -831,7 +831,7 @@ func (r *Runner) Cancel(ctx context.Context, runID domain.WorkflowRunID, reason 
 		break
 	}
 
-	r.broadcastPoolWake()
+	r.broadcastAllPoolWakes()
 	for i := range cancelledAsks {
 		r.emit(EventAskCancelled, updatedRun, nil, &cancelledAsks[i])
 	}
@@ -1012,17 +1012,38 @@ func (r *Runner) claimNextPending(workflowName string) (*preparedRun, bool, bool
 	return prep, resumed, true
 }
 
-func (r *Runner) poolNotify() <-chan struct{} {
+func (r *Runner) poolNotify(poolName string) <-chan struct{} {
 	r.poolMu.Lock()
 	defer r.poolMu.Unlock()
-	return r.poolWake
+	if r.poolWake == nil {
+		r.poolWake = make(map[string]chan struct{})
+	}
+	ch := r.poolWake[poolName]
+	if ch == nil {
+		ch = make(chan struct{})
+		r.poolWake[poolName] = ch
+	}
+	return ch
 }
 
-func (r *Runner) broadcastPoolWake() {
+func (r *Runner) broadcastPoolWake(poolName string) {
 	r.poolMu.Lock()
-	close(r.poolWake)
-	r.poolWake = make(chan struct{})
+	ch := r.poolWake[poolName]
+	delete(r.poolWake, poolName)
 	r.poolMu.Unlock()
+	if ch != nil {
+		close(ch)
+	}
+}
+
+func (r *Runner) broadcastAllPoolWakes() {
+	r.poolMu.Lock()
+	wakes := r.poolWake
+	r.poolWake = make(map[string]chan struct{})
+	r.poolMu.Unlock()
+	for _, ch := range wakes {
+		close(ch)
+	}
 }
 
 func (r *Runner) acquirePoolLease(
@@ -1037,7 +1058,7 @@ func (r *Runner) acquirePoolLease(
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		notify := r.poolNotify()
+		notify := r.poolNotify(poolName)
 		var acquired bool
 		err := r.store.WithTx(ctx, func(tx *store.Tx) error {
 			var txErr error
@@ -1050,24 +1071,20 @@ func (r *Runner) acquirePoolLease(
 		if acquired {
 			return leaseID, nil
 		}
-		timer := time.NewTimer(25 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return "", ctx.Err()
 		case <-notify:
-			timer.Stop()
-		case <-timer.C:
 		}
 	}
 }
 
-func (r *Runner) releasePoolLease(ctx context.Context, leaseID string) {
+func (r *Runner) releasePoolLease(ctx context.Context, poolName, leaseID string) {
 	if leaseID == "" {
 		return
 	}
 	_ = r.workflows.ReleasePoolLease(ctx, leaseID)
-	r.broadcastPoolWake()
+	r.broadcastPoolWake(poolName)
 }
 
 func findByDedupeKeyTx(

@@ -2803,6 +2803,324 @@ steps:
 	}
 }
 
+func TestStepPoolWaitEmitsZeroIdleSQLiteQueries(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+
+	firstIn := make(chan struct{})
+	release := make(chan struct{})
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			if req.Prompt == "holder" {
+				close(firstIn)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return workflow.AgentStepResult{}, ctx.Err()
+				}
+			}
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	defer func() { _ = runner.Shutdown(ctx) }()
+
+	def, err := workflow.Parse([]byte(`
+name: pooled-zero-poll
+pools:
+  deploy: 1
+inputs:
+  mode:
+    type: string
+    default: "waiter"
+steps:
+  - id: work
+    type: agent
+    pool: deploy
+    prompt: "{{.Inputs.mode}}"
+`), "pooled-zero-poll.yaml")
+	check.NoError(t, err, "Parse")
+
+	var txBegins atomic.Int64
+	var poolReads atomic.Int64
+	var sqlWrites atomic.Int64
+	registerQueryCounter(t, st, func(action sqlite.AuthorizerActionCode, arg1, _ string) {
+		switch action {
+		case sqlite.AuthTransaction:
+			if arg1 == "BEGIN" {
+				txBegins.Add(1)
+			}
+		case sqlite.AuthRead:
+			if arg1 == "workflow_pool_leases" {
+				poolReads.Add(1)
+			}
+		case sqlite.AuthInsert, sqlite.AuthUpdate, sqlite.AuthDelete:
+			sqlWrites.Add(1)
+		}
+	})
+
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+	const waiterCount = 5
+
+	doneCh := make(chan error, waiterCount+1)
+	go func() {
+		_, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "holder"}, "")
+		doneCh <- err
+	}()
+	<-firstIn
+
+	beforeWaiters := poolReads.Load()
+	for range waiterCount {
+		go func() {
+			_, err := runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "waiter"}, "")
+			doneCh <- err
+		}()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for poolReads.Load() < beforeWaiters+waiterCount {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d pool waiters to block (reads=%d)", waiterCount, poolReads.Load()-beforeWaiters)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	txBegins.Store(0)
+	poolReads.Store(0)
+	sqlWrites.Store(0)
+
+	time.Sleep(250 * time.Millisecond)
+
+	if got := txBegins.Load(); got != 0 {
+		t.Fatalf("expected 0 SQLite transactions while %d steps wait on full pool, got %d", waiterCount, got)
+	}
+	if got := poolReads.Load(); got != 0 {
+		t.Fatalf("expected 0 workflow_pool_leases reads while %d steps wait on full pool, got %d", waiterCount, got)
+	}
+	if got := sqlWrites.Load(); got != 0 {
+		t.Fatalf("expected 0 SQLite write queries while %d steps wait on full pool, got %d", waiterCount, got)
+	}
+
+	close(release)
+	for range waiterCount + 1 {
+		select {
+		case err := <-doneCh:
+			check.NoError(t, err, "pooled run")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for pooled runs to finish")
+		}
+	}
+	if count, err := st.Workflows().CountPoolLeases(ctx, "deploy"); err != nil || count != 0 {
+		t.Fatalf("expected 0 active pool leases after completion, got count=%d err=%v", count, err)
+	}
+}
+
+func TestStepPoolCrossPoolIsolationAndCancelWakeup(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	st, _ := openTestStore(t)
+
+	poolAIn := make(chan struct{})
+	poolARelease := make(chan struct{})
+	poolBIn := make(chan struct{})
+	poolBWaiterIn := make(chan struct{})
+	poolBRelease := make(chan struct{})
+	var poolBReleaseOnce sync.Once
+	releasePoolB := func() { poolBReleaseOnce.Do(func() { close(poolBRelease) }) }
+
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			switch req.Prompt {
+			case "hold-a":
+				close(poolAIn)
+				select {
+				case <-poolARelease:
+				case <-ctx.Done():
+					return workflow.AgentStepResult{}, ctx.Err()
+				}
+			case "hold-b":
+				close(poolBIn)
+				select {
+				case <-poolBRelease:
+				case <-ctx.Done():
+					return workflow.AgentStepResult{}, ctx.Err()
+				}
+			case "wait-b":
+				select {
+				case <-poolBWaiterIn:
+				default:
+					close(poolBWaiterIn)
+				}
+			}
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	defer func() {
+		releasePoolB()
+		_ = runner.Shutdown(ctx)
+	}()
+
+	defA, err := workflow.Parse([]byte(`
+name: wf-pool-a
+pools:
+  poolA: 1
+inputs:
+  mode:
+    type: string
+    default: "hold-a"
+steps:
+  - id: work
+    type: agent
+    pool: poolA
+    prompt: "{{.Inputs.mode}}"
+`), "wf-pool-a.yaml")
+	check.NoError(t, err, "Parse defA")
+
+	defATimeout, err := workflow.Parse([]byte(`
+name: wf-pool-a-timeout
+pools:
+  poolA: 1
+steps:
+  - id: work
+    type: agent
+    pool: poolA
+    timeout: 50ms
+    prompt: "timeout-a"
+`), "wf-pool-a-timeout.yaml")
+	check.NoError(t, err, "Parse defATimeout")
+
+	defB, err := workflow.Parse([]byte(`
+name: wf-pool-b
+pools:
+  poolB: 1
+inputs:
+  mode:
+    type: string
+    default: "hold-b"
+steps:
+  - id: work
+    type: agent
+    pool: poolB
+    prompt: "{{.Inputs.mode}}"
+`), "wf-pool-b.yaml")
+	check.NoError(t, err, "Parse defB")
+
+	var poolSelects atomic.Int64
+	registerQueryCounter(t, st, func(action sqlite.AuthorizerActionCode, arg1, arg2 string) {
+		if action == sqlite.AuthRead && arg1 == "workflow_pool_leases" && arg2 == "pool_name" {
+			poolSelects.Add(1)
+		}
+	})
+
+	projectID := domain.NewProjectID()
+	workDir := t.TempDir()
+
+	doneA := make(chan error, 1)
+	go func() {
+		_, err := runner.Start(ctx, defA, projectID, workDir, map[string]any{"mode": "hold-a"}, "")
+		doneA <- err
+	}()
+	<-poolAIn
+
+	timeoutRun, timeoutErr := runner.Start(ctx, defATimeout, projectID, workDir, nil, "")
+	if timeoutErr == nil || !strings.Contains(timeoutErr.Error(), context.DeadlineExceeded.Error()) {
+		t.Fatalf("expected timed-out step waiting on full poolA to report deadline exceeded, got %v", timeoutErr)
+	}
+	if timeoutRun.Status != domain.WorkflowRunPaused {
+		t.Fatalf("expected timed-out run status paused, got %s", timeoutRun.Status)
+	}
+	timeoutDetail, ok, err := runner.GetRun(ctx, timeoutRun.ID)
+	check.NoError(t, err, "GetRun timeoutRun")
+	if !ok || len(timeoutDetail.Steps) != 1 || timeoutDetail.Steps[0].Status != domain.WorkflowStepFailed {
+		t.Fatalf("expected failed step on timed-out pool wait, got ok=%v steps=%+v", ok, timeoutDetail.Steps)
+	}
+
+	doneBHolder := make(chan error, 1)
+	go func() {
+		_, err := runner.Start(ctx, defB, projectID, workDir, map[string]any{"mode": "hold-b"}, "")
+		doneBHolder <- err
+	}()
+	<-poolBIn
+
+	runsB, err := runner.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
+	check.NoError(t, err, "ListRuns wf-pool-b")
+	var holderBRunID domain.WorkflowRunID
+	for _, r := range runsB {
+		if r.WorkflowName == "wf-pool-b" {
+			holderBRunID = r.ID
+			break
+		}
+	}
+	if holderBRunID == "" {
+		t.Fatal("expected active wf-pool-b run")
+	}
+
+	const bWaiters = 3
+	doneBWaiters := make(chan error, bWaiters)
+	beforeBWaiters := poolSelects.Load()
+	for range bWaiters {
+		go func() {
+			_, err := runner.Start(ctx, defB, projectID, workDir, map[string]any{"mode": "wait-b"}, "")
+			doneBWaiters <- err
+		}()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for poolSelects.Load() < beforeBWaiters+bWaiters {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %d poolB waiters to block", bWaiters)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(25 * time.Millisecond)
+
+	poolSelects.Store(0)
+	close(poolARelease)
+	select {
+	case err := <-doneA:
+		check.NoError(t, err, "poolA holder run")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for poolA holder to finish")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := poolSelects.Load(); got != 0 {
+		t.Fatalf("releasing poolA woke poolB waiters: observed %d workflow_pool_leases reads, want 0", got)
+	}
+
+	cancelled, err := runner.Cancel(ctx, holderBRunID, "cancel holder")
+	check.NoError(t, err, "Cancel poolB holder")
+	if cancelled.Status != domain.WorkflowRunCancelled {
+		t.Fatalf("expected cancelled status, got %s", cancelled.Status)
+	}
+
+	select {
+	case <-poolBWaiterIn:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected Runner.Cancel to wake poolB waiters immediately")
+	}
+
+	for range bWaiters {
+		select {
+		case err := <-doneBWaiters:
+			check.NoError(t, err, "poolB waiter run")
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for poolB waiters to complete")
+		}
+	}
+	select {
+	case <-doneBHolder:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cancelled poolB holder to exit")
+	}
+	if count, err := st.Workflows().CountPoolLeases(ctx, "poolB"); err != nil || count != 0 {
+		t.Fatalf("expected 0 poolB leases after cancel and waiter completion, got count=%d err=%v", count, err)
+	}
+}
+
 func TestTypedAgentStepOutputSchemaAndQuietParsing(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -3241,4 +3559,117 @@ steps:
 	if !ok || detail.Run.Status != domain.WorkflowRunWaiting || detail.Steps[0].Status != domain.WorkflowStepWaiting {
 		t.Fatalf("denied SendSignal must leave wait untouched, got run=%s step=%s", detail.Run.Status, detail.Steps[0].Status)
 	}
+}
+
+func BenchmarkPoolWaitContentionGetRunLatency(b *testing.B) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(b.TempDir(), "state.sqlite"))
+	if err != nil {
+		b.Fatalf("open store: %v", err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+
+	firstIn := make(chan struct{})
+	release := make(chan struct{})
+	agent := &fakeAgentRunner{
+		handler: func(ctx context.Context, req workflow.AgentStepRequest) (workflow.AgentStepResult, error) {
+			if req.Prompt == "holder" {
+				close(firstIn)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return workflow.AgentStepResult{}, ctx.Err()
+				}
+			}
+			return workflow.AgentStepResult{Output: req.Prompt}, nil
+		},
+	}
+	runner := workflow.NewRunner(st, agent)
+	b.Cleanup(func() { _ = runner.Shutdown(ctx) })
+
+	def, err := workflow.Parse([]byte(`
+name: pooled-bench
+pools:
+  deploy: 1
+inputs:
+  mode:
+    type: string
+    default: "waiter"
+steps:
+  - id: work
+    type: agent
+    pool: deploy
+    prompt: "{{.Inputs.mode}}"
+`), "pooled-bench.yaml")
+	if err != nil {
+		b.Fatalf("Parse: %v", err)
+	}
+
+	var txBegins atomic.Int64
+	var poolReads atomic.Int64
+	registerQueryCounter(b, st, func(action sqlite.AuthorizerActionCode, arg1, _ string) {
+		switch action {
+		case sqlite.AuthTransaction:
+			if arg1 == "BEGIN" {
+				txBegins.Add(1)
+			}
+		case sqlite.AuthRead:
+			if arg1 == "workflow_pool_leases" {
+				poolReads.Add(1)
+			}
+		}
+	})
+
+	projectID := domain.NewProjectID()
+	workDir := b.TempDir()
+	const waiterCount = 10
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _ = runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "holder"}, "")
+	}()
+	<-firstIn
+
+	runs, err := runner.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
+	if err != nil || len(runs) == 0 {
+		b.Fatalf("ListRuns: len=%d err=%v", len(runs), err)
+	}
+	holderRunID := runs[0].ID
+
+	beforeWaiters := poolReads.Load()
+	for range waiterCount {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = runner.Start(ctx, def, projectID, workDir, map[string]any{"mode": "waiter"}, "")
+		}()
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for poolReads.Load() < beforeWaiters+waiterCount {
+		if time.Now().After(deadline) {
+			b.Fatalf("timed out waiting for %d pool waiters to block", waiterCount)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	b.ReportAllocs()
+	txBegins.Store(0)
+	poolReads.Store(0)
+	b.ResetTimer()
+	for b.Loop() {
+		detail, ok, err := runner.GetRun(ctx, holderRunID)
+		if err != nil || !ok || detail.Run.ID != holderRunID {
+			b.Fatalf("GetRun: ok=%v err=%v", ok, err)
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(txBegins.Load())/float64(b.N), "tx/op")
+	b.ReportMetric(float64(poolReads.Load())/float64(b.N), "pool-reads/op")
+
+	close(release)
+	wg.Wait()
 }
