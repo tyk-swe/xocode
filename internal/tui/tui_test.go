@@ -7665,41 +7665,84 @@ func TestToolCallVisibilityCycleSlashAndPersistence(t *testing.T) {
 	if m.toolCallVisibility != config.ToolCallVisibilityHideSuccessful {
 		t.Fatalf("after 1st cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideSuccessful)
 	}
+	if m.toastText != "Tool visibility: Failures only" {
+		t.Fatalf("after 1st cycle: toast = %q, want %q", m.toastText, "Tool visibility: Failures only")
+	}
 	view = screen(m)
-	if strings.Contains(view, "$ go vet ./...") || !strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Checking files") {
+	if strings.Contains(view, "$ go vet ./...") || !strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Checking files") || !strings.Contains(view, "1 tool hidden") {
 		t.Fatalf("unexpected hide_successful view:\n%s", view)
+	}
+	status := ansi.Strip(m.statusLine(120))
+	if !strings.Contains(status, "Failures only") || !strings.Contains(status, "ctrl+x z") {
+		t.Fatalf("expected persistent badge with shortcut in statusLine, got %q", status)
+	}
+	m = drainMsg(t, m, toastDismissMsg{id: m.toastID})
+	if m.toastText != "" {
+		t.Fatalf("expected toast to clear after expiry, got %q", m.toastText)
+	}
+	status = ansi.Strip(m.statusLine(120))
+	if !strings.Contains(status, "Failures only") {
+		t.Fatalf("expected visibility badge to persist after toast expiry, got %q", status)
+	}
+	for _, narrow := range []int{40, 60, 80} {
+		line := m.statusLine(narrow)
+		if strings.Contains(line, "\n") || lipgloss.Width(line) > narrow {
+			t.Fatalf("statusLine(%d) wrapped or overflowed (width=%d): %q", narrow, lipgloss.Width(line), ansi.Strip(line))
+		}
 	}
 
 	cycle()
 	if m.toolCallVisibility != config.ToolCallVisibilityHideAll {
 		t.Fatalf("after 2nd cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideAll)
 	}
+	if m.toastText != "Tool visibility: Tools hidden" {
+		t.Fatalf("after 2nd cycle: toast = %q, want %q", m.toastText, "Tool visibility: Tools hidden")
+	}
 	view = screen(m)
-	if strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Checking files") {
+	if strings.Contains(view, "$ go vet ./...") || !strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Checking files") || !strings.Contains(view, "1 tool hidden") {
 		t.Fatalf("unexpected hide_all view:\n%s", view)
+	}
+	if status := ansi.Strip(m.statusLine(120)); !strings.Contains(status, "Tools hidden") {
+		t.Fatalf("expected Tools hidden badge in statusLine, got %q", status)
 	}
 
 	cycle()
 	if m.toolCallVisibility != config.ToolCallVisibilityZen {
 		t.Fatalf("after 3rd cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityZen)
 	}
+	if m.toastText != "Tool visibility: Zen" {
+		t.Fatalf("after 3rd cycle: toast = %q, want %q", m.toastText, "Tool visibility: Zen")
+	}
 	view = screen(m)
-	if strings.Contains(view, "Checking files") || strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Summary ready.") {
+	if strings.Contains(view, "Checking files") || strings.Contains(view, "$ go vet ./...") || !strings.Contains(view, "$ go test ./...") || !strings.Contains(view, "Summary ready.") || !strings.Contains(view, "1 tool hidden") {
 		t.Fatalf("unexpected zen view:\n%s", view)
+	}
+	if status := ansi.Strip(m.statusLine(120)); !strings.Contains(status, "Zen") {
+		t.Fatalf("expected Zen badge in statusLine, got %q", status)
 	}
 
 	cycle()
 	if m.toolCallVisibility != config.ToolCallVisibilityShowAll {
 		t.Fatalf("after 4th cycle: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityShowAll)
 	}
+	if m.toastText != "Tool visibility: All tools" {
+		t.Fatalf("after 4th cycle: toast = %q, want %q", m.toastText, "Tool visibility: All tools")
+	}
+	if status := ansi.Strip(m.statusLine(120)); strings.Contains(status, "Failures only") || strings.Contains(status, "Tools hidden") || strings.Contains(status, "Zen") {
+		t.Fatalf("expected no visibility badge in show_all statusLine, got %q", status)
+	}
 
+	runSlash("/visibility hide_successful")
+	if m.toolCallVisibility != config.ToolCallVisibilityHideSuccessful {
+		t.Fatalf("after /visibility hide_successful: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideSuccessful)
+	}
 	runSlash("/zen")
 	if m.toolCallVisibility != config.ToolCallVisibilityZen {
 		t.Fatalf("after /zen: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityZen)
 	}
 	runSlash("/zen")
-	if m.toolCallVisibility != config.ToolCallVisibilityShowAll {
-		t.Fatalf("after 2nd /zen: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityShowAll)
+	if m.toolCallVisibility != config.ToolCallVisibilityHideSuccessful {
+		t.Fatalf("after 2nd /zen: mode = %q, want %q", m.toolCallVisibility, config.ToolCallVisibilityHideSuccessful)
 	}
 
 	runSlash("/visibility hide_all")
@@ -7717,8 +7760,9 @@ func TestToolCallVisibilityCycleSlashAndPersistence(t *testing.T) {
 		config.ToolCallVisibilityHideAll,
 		config.ToolCallVisibilityZen,
 		config.ToolCallVisibilityShowAll,
+		config.ToolCallVisibilityHideSuccessful,
 		config.ToolCallVisibilityZen,
-		config.ToolCallVisibilityShowAll,
+		config.ToolCallVisibilityHideSuccessful,
 		config.ToolCallVisibilityHideAll,
 	}
 	if !slices.Equal(fb.savedToolCallVisibilities, wantSaved) {
@@ -7731,6 +7775,14 @@ func TestToolCallVisibilityCycleSlashAndPersistence(t *testing.T) {
 	defer mZen.Close()
 	if mZen.toolCallVisibility != config.ToolCallVisibilityZen {
 		t.Fatalf("initial visibility from config = %q, want %q", mZen.toolCallVisibility, config.ToolCallVisibilityZen)
+	}
+	if status := ansi.Strip(mZen.statusLine(120)); !strings.Contains(status, "Zen") {
+		t.Fatalf("expected Zen badge immediately on startup from config, got %q", status)
+	}
+	mZen = typeText(t, mZen, "/zen")
+	mZen = sendKey(t, mZen, press(tea.KeyEnter))
+	if mZen.toolCallVisibility != config.ToolCallVisibilityShowAll {
+		t.Fatalf("exiting /zen without prior mode = %q, want %q", mZen.toolCallVisibility, config.ToolCallVisibilityShowAll)
 	}
 }
 

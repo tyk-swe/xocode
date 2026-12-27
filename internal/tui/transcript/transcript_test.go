@@ -1249,34 +1249,79 @@ func TestToolCallVisibilityModesAndExploredGrouping(t *testing.T) {
 	assertShows(t, renderMode(config.ToolCallVisibilityHideAll), []string{
 		"Fix the build",
 		"Thought: Check failing tests first",
+		"Exploring: 1 read, 1 search",
+		"Read secret.go",
+		`Grep "beta"`,
+		"$ go test ./...",
+		"Edit broken.go",
+		"fetch_live",
 		"Ship the fix",
 		"provider hiccup",
 		"All done.",
 	}, []string{
-		"Explored:",
-		"Exploring:",
-		"Read secret.go",
-		"$ go test ./...",
+		"Read a.go",
+		`Grep "alpha"`,
+		"$ go vet ./...",
+		"Read b.go",
 		"$ sleep 30",
-		"Edit broken.go",
-		"fetch_live",
+		"Edit clean.go",
+		"fetch_ok",
 	})
 
 	assertShows(t, renderMode(config.ToolCallVisibilityZen), []string{
 		"Fix the build",
+		"Exploring: 1 read, 1 search",
+		"Read secret.go",
+		`Grep "beta"`,
+		"$ go test ./...",
+		"Edit broken.go",
+		"fetch_live",
 		"Ship the fix",
 		"provider hiccup",
 		"All done.",
 	}, []string{
 		"Thought:",
 		"Check failing tests first",
-		"Explored:",
-		"Exploring:",
-		"Read secret.go",
-		"$ go test ./...",
-		"Edit broken.go",
-		"fetch_live",
+		"Read a.go",
+		`Grep "alpha"`,
+		"$ go vet ./...",
+		"Read b.go",
+		"$ sleep 30",
+		"Edit clean.go",
+		"fetch_ok",
 	})
+
+	completedProj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr"},
+		Runs:   []domain.Run{{ID: runID, Ordinal: 1, Status: domain.RunStatusCompleted}},
+		TurnItems: []domain.TurnItem{
+			item("u1", domain.TurnItemUserMessage, func(it *domain.TurnItem) { it.Text = "Fix the build" }),
+			item("th1", domain.TurnItemReasoning, func(it *domain.TurnItem) { it.Text = "Check failing tests first" }),
+			item("r_done_1", domain.TurnItemFileRead, func(it *domain.TurnItem) { it.FileName = "/repo/a.go" }),
+			item("s_done_1", domain.TurnItemFileSearch, func(it *domain.TurnItem) { it.ToolName, it.Pattern = "Grep", "alpha" }),
+			item("c_done", domain.TurnItemCommandExecution, func(it *domain.TurnItem) { it.Command = "go vet ./..." }),
+			item("c_stopped", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+				it.Command = "sleep 30"
+				it.Status = domain.TurnItemStatusInterrupted
+			}),
+			item("c_fail", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+				it.Command = "go test ./..."
+				it.ExitCode = &exitOne
+			}),
+			item("e_done", domain.TurnItemFileChange, func(it *domain.TurnItem) { it.FileName = "/repo/clean.go" }),
+			item("a1", domain.TurnItemAssistantMessage, func(it *domain.TurnItem) { it.Text = "All done." }),
+		},
+	}
+	renderCompleted := func(mode string) string {
+		src := sourceOf(completedProj)
+		src.ToolCallVisibility = mode
+		m := transcript.New(ui.Dark()).SetSize(100, 80).Show("thr", transcript.Build(src))
+		return plain(m)
+	}
+	assertShows(t, renderCompleted(config.ToolCallVisibilityShowAll), []string{"All done."}, []string{"tools hidden", "tool hidden"})
+	assertShows(t, renderCompleted(config.ToolCallVisibilityHideSuccessful), []string{"$ go test ./...", "$ sleep 30", "4 tools hidden"}, []string{"$ go vet ./..."})
+	assertShows(t, renderCompleted(config.ToolCallVisibilityHideAll), []string{"$ go test ./...", "5 tools hidden"}, []string{"$ go vet ./...", "$ sleep 30"})
+	assertShows(t, renderCompleted(config.ToolCallVisibilityZen), []string{"$ go test ./...", "5 tools hidden"}, []string{"Thought:", "$ go vet ./...", "$ sleep 30"})
 }
 
 func TestToolCallVisibilitySyncParity(t *testing.T) {
@@ -1328,8 +1373,40 @@ func TestToolCallVisibilitySyncParity(t *testing.T) {
 	m = m.Sync(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintFull))
 	assertShows(t, plain(m), []string{"Run checks"}, []string{"Running suite", "$ go test ./...", "$ go vet ./..."})
 
+	proj.TurnItems = append(proj.TurnItems, item("c3", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+		it.Command = "golangci-lint run"
+		it.Status = domain.TurnItemStatusRunning
+	}))
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintTailAppend))
+	rebuilt = transcript.New(ui.Dark()).SetSize(80, 30).Rebuild(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintFull))
+	if plain(m) != plain(rebuilt) {
+		t.Fatalf("incremental Sync after appending pending shell in zen diverged from Rebuild:\nSync:\n%s\nRebuild:\n%s", plain(m), plain(rebuilt))
+	}
+	assertShows(t, plain(m), []string{"$ golangci-lint run"}, []string{"Running suite", "$ go test ./...", "$ go vet ./..."})
+
+	exitOne := 1
+	proj.TurnItems[4].Status = domain.TurnItemStatusCompleted
+	proj.TurnItems[4].ExitCode = &exitOne
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintTailMutate))
+	rebuilt = transcript.New(ui.Dark()).SetSize(80, 30).Rebuild(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintFull))
+	if plain(m) != plain(rebuilt) {
+		t.Fatalf("incremental Sync after failing shell in zen diverged from Rebuild:\nSync:\n%s\nRebuild:\n%s", plain(m), plain(rebuilt))
+	}
+	assertShows(t, plain(m), []string{"$ golangci-lint run"}, nil)
+
+	proj.Runs[0].Status = domain.RunStatusCompleted
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintFull))
+	rebuilt = transcript.New(ui.Dark()).SetSize(80, 30).Rebuild(srcFor(proj, config.ToolCallVisibilityZen, transcript.SyncHintFull))
+	if plain(m) != plain(rebuilt) {
+		t.Fatalf("Sync after run completion in zen diverged from Rebuild:\nSync:\n%s\nRebuild:\n%s", plain(m), plain(rebuilt))
+	}
+	assertShows(t, plain(m), []string{"$ golangci-lint run", "2 tools hidden"}, []string{"Running suite", "$ go test ./...", "$ go vet ./..."})
+
+	m = m.Sync(srcFor(proj, config.ToolCallVisibilityHideAll, transcript.SyncHintFull))
+	assertShows(t, plain(m), []string{"Running suite", "$ golangci-lint run", "2 tools hidden"}, []string{"$ go test ./...", "$ go vet ./..."})
+
 	m = m.Sync(srcFor(proj, config.ToolCallVisibilityShowAll, transcript.SyncHintFull))
-	assertShows(t, plain(m), []string{"Run checks", "Running suite", "$ go test ./...", "$ go vet ./..."}, nil)
+	assertShows(t, plain(m), []string{"Run checks", "Running suite", "$ go test ./...", "$ go vet ./...", "$ golangci-lint run"}, []string{"tools hidden"})
 }
 
 func TestOverflowRolloverHandoffTitleIncludesTokenCap(t *testing.T) {

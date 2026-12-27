@@ -1312,7 +1312,11 @@ func (m Model) setToolCallVisibility(sc SlashCommand) (Model, tea.Cmd) {
 	}
 	if sc.Name == "zen" {
 		if m.toolCallVisibility == config.ToolCallVisibilityZen {
-			return m.applyToolCallVisibility(config.ToolCallVisibilityShowAll)
+			target := config.ToolCallVisibilityShowAll
+			if config.ValidToolCallVisibility(m.previousToolCallVisibility) && m.previousToolCallVisibility != config.ToolCallVisibilityZen {
+				target = m.previousToolCallVisibility
+			}
+			return m.applyToolCallVisibility(target)
 		}
 		return m.applyToolCallVisibility(config.ToolCallVisibilityZen)
 	}
@@ -1320,10 +1324,13 @@ func (m Model) setToolCallVisibility(sc SlashCommand) (Model, tea.Cmd) {
 }
 
 func (m Model) applyToolCallVisibility(mode string) (Model, tea.Cmd) {
+	if mode == config.ToolCallVisibilityZen && m.toolCallVisibility != config.ToolCallVisibilityZen && config.ValidToolCallVisibility(m.toolCallVisibility) {
+		m.previousToolCallVisibility = m.toolCallVisibility
+	}
 	m.toolCallVisibility = mode
 	m.defaultConfig.TUI.ToolCallVisibility = mode
 	m = m.syncTranscript()
-	cmds := []tea.Cmd{m.setToast(toastSuccess, "Tool visibility: "+mode)}
+	cmds := []tea.Cmd{m.setToast(toastSuccess, "Tool visibility: "+toolCallVisibilityLabel(mode))}
 	if m.backend != nil {
 		cmds = append(cmds, m.saveToolCallVisibilityCmd(mode))
 	}

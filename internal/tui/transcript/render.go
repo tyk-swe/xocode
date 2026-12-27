@@ -626,6 +626,9 @@ func (r renderer) turnEnd(turn TurnEnd, width int) string {
 	case domain.RunStatusFailed:
 		details = append(details, "failed")
 	}
+	if turn.HiddenTools > 0 {
+		details = append(details, plural(turn.HiddenTools, "tool", "tools")+" hidden")
+	}
 	for _, detail := range details {
 		line += muted.Render(" · " + detail)
 	}

@@ -83,12 +83,13 @@ type Subagent struct {
 }
 
 type TurnEnd struct {
-	Mode       domain.InteractionMode
-	Model      string
-	Elapsed    time.Duration
-	Status     domain.RunStatus
-	Totals     domain.CheckpointFileTotals
-	Checkpoint domain.CheckpointID
+	Mode        domain.InteractionMode
+	Model       string
+	Elapsed     time.Duration
+	Status      domain.RunStatus
+	Totals      domain.CheckpointFileTotals
+	Checkpoint  domain.CheckpointID
+	HiddenTools int
 }
 
 type Failure struct{ Message string }

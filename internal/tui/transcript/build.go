@@ -56,6 +56,7 @@ type builder struct {
 	modes       map[domain.RunAttemptID]domain.InteractionMode
 	checkpoints map[domain.RunID]*domain.Checkpoint
 	claimed     map[string]bool
+	hiddenTools map[domain.RunID]int
 	hidden      func(*domain.RunID) bool
 }
 
@@ -72,6 +73,7 @@ func buildEntries(source Source) ([]Entry, bool) {
 		modes:       make(map[domain.RunAttemptID]domain.InteractionMode, len(p.Attempts)),
 		checkpoints: make(map[domain.RunID]*domain.Checkpoint, len(p.Checkpoints)),
 		claimed:     make(map[string]bool),
+		hiddenTools: make(map[domain.RunID]int, len(p.Runs)),
 		hidden:      domain.HiddenRuns(p.Runs),
 	}
 	for i := range p.Runs {
@@ -207,7 +209,12 @@ func (b builder) turnEnd(run *domain.Run) (Entry, bool) {
 	default:
 		return Entry{}, false
 	}
-	turn := TurnEnd{Mode: b.mode(run), Status: run.Status, Elapsed: elapsed(run.StartedAt, run.CompletedAt)}
+	turn := TurnEnd{
+		Mode:        b.mode(run),
+		Status:      run.Status,
+		Elapsed:     elapsed(run.StartedAt, run.CompletedAt),
+		HiddenTools: b.hiddenTools[run.ID],
+	}
 	if model := run.ModelSelection.Model; model != "" {
 		turn.Model = ui.Sanitize(b.source.ModelName(run.ProviderInstanceID, model))
 	}
@@ -252,13 +259,21 @@ func (b builder) visibility() string {
 	return effectiveVisibility(b.source.ToolCallVisibility)
 }
 
-func (b builder) hideSuccessfulTools() bool {
-	return b.visibility() == config.ToolCallVisibilityHideSuccessful
+func (b builder) shouldHideTool(state State) bool {
+	switch b.visibility() {
+	case config.ToolCallVisibilityHideSuccessful:
+		return state == Done
+	case config.ToolCallVisibilityHideAll, config.ToolCallVisibilityZen:
+		return state != Pending && state != Failed
+	default:
+		return false
+	}
 }
 
-func (b builder) hideAllTools() bool {
-	vis := b.visibility()
-	return vis == config.ToolCallVisibilityHideAll || vis == config.ToolCallVisibilityZen
+func (b builder) recordHiddenTool(item *domain.TurnItem) {
+	if b.hiddenTools != nil && item.RunID != nil {
+		b.hiddenTools[*item.RunID]++
+	}
 }
 
 func (b builder) hideThoughts() bool {
@@ -266,13 +281,11 @@ func (b builder) hideThoughts() bool {
 }
 
 func (b builder) explored(items []*domain.TurnItem) (Entry, bool) {
-	if b.hideAllTools() {
-		return Entry{}, false
-	}
 	calls := make([]Call, 0, len(items))
 	for _, item := range items {
 		call := b.call(item)
-		if b.hideSuccessfulTools() && call.State == Done {
+		if b.shouldHideTool(call.State) {
+			b.recordHiddenTool(item)
 			continue
 		}
 		calls = append(calls, call)
@@ -365,18 +378,13 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		}
 		return thought, text != "" || thought.State == Pending
 	case domain.TurnItemFileRead, domain.TurnItemFileSearch, domain.TurnItemWebSearch, domain.TurnItemDynamicTool:
-		if b.hideAllTools() {
-			return nil, false
-		}
 		call := b.call(item)
-		if b.hideSuccessfulTools() && call.State == Done {
+		if b.shouldHideTool(call.State) {
+			b.recordHiddenTool(item)
 			return nil, false
 		}
 		return Tool{Call: call}, true
 	case domain.TurnItemCommandExecution:
-		if b.hideAllTools() {
-			return nil, false
-		}
 		shell := Shell{
 			Command: ui.SanitizeText(cmp.Or(item.Command, item.Title, awaited)),
 			Output:  strings.TrimRight(item.Output, "\n"),
@@ -385,16 +393,15 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		if item.ExitCode != nil && *item.ExitCode != 0 {
 			shell.ExitCode, shell.State = *item.ExitCode, Failed
 		}
-		if b.hideSuccessfulTools() && shell.State == Done {
+		if b.shouldHideTool(shell.State) {
+			b.recordHiddenTool(item)
 			return nil, false
 		}
 		return shell, true
 	case domain.TurnItemFileChange:
-		if b.hideAllTools() {
-			return nil, false
-		}
 		edit := b.edit(item)
-		if b.hideSuccessfulTools() && edit.State == Done {
+		if b.shouldHideTool(edit.State) {
+			b.recordHiddenTool(item)
 			return nil, false
 		}
 		return edit, true

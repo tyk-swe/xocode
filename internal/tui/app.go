@@ -63,34 +63,35 @@ func (s *subState) channel() <-chan Event {
 }
 
 type Model struct {
-	suggestCancel      context.CancelFunc
-	workflowLabels     workflow.Labels
-	askKind            string
-	privateFeedback    []feedback
-	reviews            map[reviewKey][]feedback
-	suggest            prompt.Suggestions
-	suggestRev         uint64
-	search             searchState
-	searchProject      bool
-	jump               domain.MessageID
-	backend            Backend
-	workspaceGit       WorkspaceGit
-	clipboardWriter    func(context.Context, string) error
-	browserOpener      func(string) error
-	ctx                context.Context
-	palette            ui.Palette
-	themeMode          string
-	toolCallVisibility string
-	terminalDark       *bool
-	sub                *subState
-	clipboard          *clipboardStore
-	revisions          *atomic.Uint64
-	canvas             *lipgloss.Canvas
-	defaultConfig      config.Config
-	initialProject     domain.ProjectID
-	focused            bool
-	getenv             func(string) string
-	notifications      notificationState
+	suggestCancel              context.CancelFunc
+	workflowLabels             workflow.Labels
+	askKind                    string
+	privateFeedback            []feedback
+	reviews                    map[reviewKey][]feedback
+	suggest                    prompt.Suggestions
+	suggestRev                 uint64
+	search                     searchState
+	searchProject              bool
+	jump                       domain.MessageID
+	backend                    Backend
+	workspaceGit               WorkspaceGit
+	clipboardWriter            func(context.Context, string) error
+	browserOpener              func(string) error
+	ctx                        context.Context
+	palette                    ui.Palette
+	themeMode                  string
+	toolCallVisibility         string
+	previousToolCallVisibility string
+	terminalDark               *bool
+	sub                        *subState
+	clipboard                  *clipboardStore
+	revisions                  *atomic.Uint64
+	canvas                     *lipgloss.Canvas
+	defaultConfig              config.Config
+	initialProject             domain.ProjectID
+	focused                    bool
+	getenv                     func(string) string
+	notifications              notificationState
 
 	width             int
 	height            int
