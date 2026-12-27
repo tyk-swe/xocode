@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1508,6 +1509,176 @@ func TestInspectWorkspaceGitReportsStagedOnlyChanges(t *testing.T) {
 	}
 }
 
+func TestInspectWorkspaceGitDirtyEdgeCases(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("untracked_binary_symlink_no_trailing_newline_and_spaces", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+
+		if err := os.WriteFile(filepath.Join(repo, "blob.bin"), []byte{0x89, 'P', 'N', 'G', 0x00, '\n', 'a', '\n'}, 0o644); err != nil {
+			t.Fatalf("write blob.bin: %v", err)
+		}
+		writeTestFile(t, filepath.Join(repo, "empty.txt"), "")
+		writeTestFile(t, filepath.Join(repo, "no_newline.txt"), "alpha\nbeta")
+		writeTestFile(t, filepath.Join(repo, "dir with spaces", "my notes.txt"), "one\ntwo\nthree\n")
+
+		wantFiles := 4
+		wantAdditions := 5
+		if err := os.Symlink("README.md", filepath.Join(repo, "readme_link")); err == nil {
+			wantFiles++
+			wantAdditions++
+		} else if runtime.GOOS != "windows" {
+			t.Fatalf("symlink: %v", err)
+		}
+
+		st, err := InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			t.Fatalf("InspectWorkspaceGit: %v", err)
+		}
+		if st.UncommittedFiles != wantFiles || st.Additions != wantAdditions || st.Deletions != 0 {
+			t.Fatalf("InspectWorkspaceGit = (%d files, +%d -%d), want (%d files, +%d -0)",
+				st.UncommittedFiles, st.Additions, st.Deletions, wantFiles, wantAdditions)
+		}
+
+		diff, err := UncommittedDiff(ctx, repo, WithStatOnly(true))
+		if err != nil {
+			t.Fatalf("UncommittedDiff: %v", err)
+		}
+		if st.UncommittedFiles != len(diff.Files) || st.Additions != diff.TotalInsertions || st.Deletions != diff.TotalDeletions {
+			t.Fatalf("InspectWorkspaceGit (%d, +%d -%d) diverged from UncommittedDiff (%d, +%d -%d)",
+				st.UncommittedFiles, st.Additions, st.Deletions, len(diff.Files), diff.TotalInsertions, diff.TotalDeletions)
+		}
+	})
+
+	t.Run("renamed_tracked_file_with_spaces", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		writeTestFile(t, filepath.Join(repo, "old name.txt"), "line1\nline2\n")
+		runTestGit(t, repo, "add", "old name.txt")
+		runTestGit(t, repo, "commit", "-m", "add spaced file")
+
+		runTestGit(t, repo, "mv", "old name.txt", "new name.txt")
+		writeTestFile(t, filepath.Join(repo, "new name.txt"), "line1\nline2\nline3\n")
+		writeTestFile(t, filepath.Join(repo, "zzz after rename.txt"), "after\n")
+
+		st, err := InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			t.Fatalf("InspectWorkspaceGit: %v", err)
+		}
+		if st.UncommittedFiles != 2 || st.Additions != 2 || st.Deletions != 0 {
+			t.Fatalf("InspectWorkspaceGit = %+v, want 2 files +2 -0", st)
+		}
+	})
+
+	t.Run("staged_only_reverted_with_unstaged_and_untracked", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		writeTestFile(t, filepath.Join(repo, "other.txt"), "old\n")
+		runTestGit(t, repo, "add", "other.txt")
+		runTestGit(t, repo, "commit", "-m", "add other.txt")
+
+		readme := filepath.Join(repo, "README.md")
+		original := readTestFile(t, readme)
+		writeTestFile(t, readme, original+"staged 1\nstaged 2\n")
+		runTestGit(t, repo, "add", "README.md")
+		writeTestFile(t, readme, original)
+
+		writeTestFile(t, filepath.Join(repo, "other.txt"), "new\n")
+		writeTestFile(t, filepath.Join(repo, "fresh.txt"), "u1\nu2")
+
+		st, err := InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			t.Fatalf("InspectWorkspaceGit: %v", err)
+		}
+		if st.UncommittedFiles != 3 || st.Additions != 5 || st.Deletions != 1 {
+			t.Fatalf("InspectWorkspaceGit = %+v, want 3 files +5 -1", st)
+		}
+	})
+
+	t.Run("unborn_repo_with_staged_and_untracked", func(t *testing.T) {
+		t.Parallel()
+		repo := t.TempDir()
+		runTestGit(t, repo, "init", "-b", "main")
+
+		writeTestFile(t, filepath.Join(repo, "staged.txt"), "s1\ns2\n")
+		runTestGit(t, repo, "add", "staged.txt")
+
+		stagedDeleted := filepath.Join(repo, "staged_deleted.txt")
+		writeTestFile(t, stagedDeleted, "sd1\n")
+		runTestGit(t, repo, "add", "staged_deleted.txt")
+		if err := os.Remove(stagedDeleted); err != nil {
+			t.Fatalf("remove staged_deleted.txt: %v", err)
+		}
+
+		writeTestFile(t, filepath.Join(repo, "untracked.txt"), "u1\nu2")
+
+		st, err := InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			t.Fatalf("InspectWorkspaceGit on unborn repo: %v", err)
+		}
+		if st.Branch != "main" || st.DetachedHEAD || st.HeadCommit != "" {
+			t.Fatalf("unexpected unborn branch metadata: %+v", st)
+		}
+		if st.UncommittedFiles != 3 || st.Additions != 5 || st.Deletions != 0 {
+			t.Fatalf("InspectWorkspaceGit on unborn repo = %+v, want 3 files +5 -0", st)
+		}
+	})
+
+	t.Run("untracked_nested_git_repo", func(t *testing.T) {
+		t.Parallel()
+		repo := initTestRepo(t)
+		nested := filepath.Join(repo, "nested_repo")
+		if err := os.MkdirAll(nested, 0o755); err != nil {
+			t.Fatalf("mkdir nested_repo: %v", err)
+		}
+		runTestGit(t, nested, "init", "-b", "main")
+		writeTestFile(t, filepath.Join(nested, "inner.txt"), "ignored by parent\n")
+
+		st, err := InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			t.Fatalf("InspectWorkspaceGit with nested repo only: %v", err)
+		}
+		if st.UncommittedFiles != 0 || st.Additions != 0 || st.Deletions != 0 {
+			t.Fatalf("expected nested repo excluded from counts, got %+v", st)
+		}
+
+		writeTestFile(t, filepath.Join(repo, "sibling.txt"), "hi\n")
+		writeTestFile(t, filepath.Join(repo, "README.md"), "hello\nline2\nline3\n")
+
+		st, err = InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			t.Fatalf("InspectWorkspaceGit with nested repo and dirty files: %v", err)
+		}
+		if st.UncommittedFiles != 2 || st.Additions != 2 || st.Deletions != 0 {
+			t.Fatalf("InspectWorkspaceGit = %+v, want 2 files +2 -0", st)
+		}
+	})
+}
+
+func TestInspectWorkspaceGitWithoutWritableTempDir(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	writeTestFile(t, filepath.Join(repo, "README.md"), "hello\nline2\nline3\n")
+	writeTestFile(t, filepath.Join(repo, "staged.txt"), "staged\n")
+	runTestGit(t, repo, "add", "staged.txt")
+	writeTestFile(t, filepath.Join(repo, "untracked.txt"), "untracked\n")
+
+	tmpDir := filepath.Join(t.TempDir(), "missing")
+	t.Setenv("TMPDIR", tmpDir)
+	t.Setenv("TEMP", tmpDir)
+	t.Setenv("TMP", tmpDir)
+
+	st, err := InspectWorkspaceGit(ctx, repo)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit: %v", err)
+	}
+	if st.UncommittedFiles != 3 || st.Additions != 3 || st.Deletions != 0 {
+		t.Fatalf("InspectWorkspaceGit = %+v, want 3 files +3 -0", st)
+	}
+}
+
 func TestCaptureAndRestoreSubmoduleUncommittedEdits(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -2163,6 +2334,64 @@ func TestRedoSnapshotSingleAndMultiRepoLifecycle(t *testing.T) {
 	for _, r := range repos {
 		if has, err := store.HasRef(ctx, r.Dir, multiRedo[r.Name].Ref); err != nil || has {
 			t.Fatalf("expected multi redo ref deleted in %s, has=%v err=%v", r.Name, has, err)
+		}
+	}
+}
+
+func BenchmarkInspectWorkspaceGitDirty(b *testing.B) {
+	ctx := context.Background()
+	repo := b.TempDir()
+	runBenchGit := func(args ...string) {
+		b.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = buildGitEnv(map[string]string{
+			"GIT_AUTHOR_NAME":     "Bench User",
+			"GIT_AUTHOR_EMAIL":    "bench@example.com",
+			"GIT_COMMITTER_NAME":  "Bench User",
+			"GIT_COMMITTER_EMAIL": "bench@example.com",
+		})
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Fatalf("git %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
+		}
+	}
+	runBenchGit("init", "-b", "main")
+	runBenchGit("config", "user.name", "Bench User")
+	runBenchGit("config", "user.email", "bench@example.com")
+
+	for i := range 300 {
+		dir := filepath.Join(repo, fmt.Sprintf("pkg%02d", i%10))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatalf("mkdir %s: %v", dir, err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("file_%03d.txt", i))
+		content := fmt.Sprintf("line 1 of %d\nline 2 of %d\nline 3 of %d\n", i, i, i)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			b.Fatalf("write %s: %v", path, err)
+		}
+	}
+	runBenchGit("add", ".")
+	runBenchGit("commit", "-m", "initial 300 files")
+
+	if err := os.WriteFile(filepath.Join(repo, "pkg00", "file_000.txt"), []byte("line 1 of 0\nchanged\nline 3 of 0\n"), 0o644); err != nil {
+		b.Fatalf("modify tracked file: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "pkg01", "file_001.txt"), []byte("line 1 of 1\nstaged\nline 3 of 1\n"), 0o644); err != nil {
+		b.Fatalf("modify staged file: %v", err)
+	}
+	runBenchGit("add", filepath.Join("pkg01", "file_001.txt"))
+	if err := os.WriteFile(filepath.Join(repo, "untracked_bench.txt"), []byte("new line 1\nnew line 2\n"), 0o644); err != nil {
+		b.Fatalf("write untracked file: %v", err)
+	}
+
+	b.ResetTimer()
+	for b.Loop() {
+		st, err := InspectWorkspaceGit(ctx, repo)
+		if err != nil {
+			b.Fatalf("InspectWorkspaceGit: %v", err)
+		}
+		if st.UncommittedFiles != 3 || st.Additions != 4 || st.Deletions != 2 {
+			b.Fatalf("unexpected status: %+v", st)
 		}
 	}
 }
