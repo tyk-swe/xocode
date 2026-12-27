@@ -120,6 +120,9 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.recalculateLayout()
 			return m, nil
 		}
+		if m.sideChatRunInProgress() {
+			return m, m.interruptSideChatRunCmd("Interrupted by user (Ctrl+C)")
+		}
 		return m.closeSideChat()
 	case m.sidebarOverlaid():
 		return m.closeSidebarOverlay(), nil

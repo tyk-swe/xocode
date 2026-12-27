@@ -159,7 +159,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		return !m.scratchWorkspace()
 	case keymap.DraftWorktree:
 		return m.draftMode && !m.draft.Scratch
-	case keymap.SidebarToggle:
+	case keymap.SidebarToggle, keymap.ThreadSideChat:
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SidebarScrollUp, keymap.SidebarScrollDown:
 		return m.sidebarVisible()
