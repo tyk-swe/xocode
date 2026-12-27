@@ -33,9 +33,10 @@ func newCheckpointCmd(st *rootState) *cobra.Command {
 
 func newCheckpointListCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "list <thread-id>",
-		Short: "List captured checkpoints for a thread",
-		Args:  cobra.ExactArgs(1),
+		Use:               "list <thread-id>",
+		Short:             "List captured checkpoints for a thread",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				return writeList(st, cmd, proj.Checkpoints,
@@ -62,9 +63,10 @@ func newCheckpointDiffCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "diff <thread-id>",
-		Short: "Show unified diff or file stats for a checkpoint or full thread",
-		Args:  cobra.ExactArgs(1),
+		Use:               "diff <thread-id>",
+		Short:             "Show unified diff or file stats for a checkpoint or full thread",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID
@@ -140,9 +142,10 @@ func newCheckpointRollbackCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "rollback <thread-id> <checkpoint-id|ordinal>",
-		Short: "Roll back provider conversation and/or workspace files to a checkpoint",
-		Args:  cobra.ExactArgs(2),
+		Use:               "rollback <thread-id> <checkpoint-id|ordinal>",
+		Short:             "Roll back provider conversation and/or workspace files to a checkpoint",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeCheckpointRollbackArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if filesOnlyFlag && noFilesFlag {
 				return fmt.Errorf("--files-only and --no-files cannot be used together")
@@ -210,9 +213,10 @@ func newCheckpointRedoCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "redo <thread-id>",
-		Short: "Redo the most recent checkpoint rollback on a thread",
-		Args:  cobra.ExactArgs(1),
+		Use:               "redo <thread-id>",
+		Short:             "Redo the most recent checkpoint rollback on a thread",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID

@@ -270,6 +270,13 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 	contextFlags(cmd, &refs)
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
 	cmd.Flags().StringArrayVar(&addDirFlags, "add-dir", nil, "Grant the thread access to an additional directory (repeatable)")
+	_ = cmd.RegisterFlagCompletionFunc("project", st.completeProjectFlag)
+	_ = cmd.RegisterFlagCompletionFunc("provider", st.completeProviderFlag)
+	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
+	_ = cmd.RegisterFlagCompletionFunc("effort", completeEffortFlag)
+	_ = cmd.RegisterFlagCompletionFunc("permissions", completeRuntimeModeFlag)
+	_ = cmd.RegisterFlagCompletionFunc("mode", completeRuntimeModeFlag)
+	_ = cmd.RegisterFlagCompletionFunc("interaction", completeInteractionModeFlag)
 	return cmd
 }
 
@@ -337,9 +344,10 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "send <thread-id> [message|-]",
-		Short: "Send a message to an existing thread",
-		Args:  cobra.MinimumNArgs(1),
+		Use:               "send <thread-id> [message|-]",
+		Short:             "Send a message to an existing thread",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateWaitOutputFlags(st.asJSON, waitFlag, outputOnlyFlag); err != nil {
 				return err
@@ -442,6 +450,8 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	contextFlags(cmd, &refs)
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
 	cmd.MarkFlagsMutuallyExclusive("steer", "queue")
+	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
+	_ = cmd.RegisterFlagCompletionFunc("effort", completeEffortFlag)
 	return cmd
 }
 
@@ -566,6 +576,7 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&includeArchived, "archived", false, "Include archived threads (alias for --all)")
 	cmd.Flags().StringArrayVar(&tagFlags, "tag", nil, "Include only threads with the given tag (repeatable)")
 	cmd.Flags().StringArrayVar(&hideTagFlags, "hide-tag", nil, "Hide threads with the given tag and their child threads (repeatable)")
+	_ = cmd.RegisterFlagCompletionFunc("project", st.completeProjectFlag)
 	return cmd
 }
 
@@ -675,9 +686,10 @@ func summarizeToolItem(it domain.TurnItem) (string, bool) {
 
 func newThreadOpenCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "open <thread-id>",
-		Short: "Open a thread in the interactive TUI",
-		Args:  cobra.ExactArgs(1),
+		Use:               "open <thread-id>",
+		Short:             "Open a thread in the interactive TUI",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := st.ensureInteractiveTUI(); err != nil {
 				return err
@@ -702,9 +714,10 @@ func newThreadOpenCmd(st *rootState) *cobra.Command {
 
 func newThreadShowCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "show <thread-id>",
-		Short: "Show full thread state, runs, tools, plans, usage, messages, checkpoints, and pending requests",
-		Args:  cobra.ExactArgs(1),
+		Use:               "show <thread-id>",
+		Short:             "Show full thread state, runs, tools, plans, usage, messages, checkpoints, and pending requests",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				if st.asJSON {
@@ -878,9 +891,10 @@ func newThreadExportCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "export <thread-id>",
-		Short: "Export a thread transcript as Markdown or JSON",
-		Args:  cobra.ExactArgs(1),
+		Use:               "export <thread-id>",
+		Short:             "Export a thread transcript as Markdown or JSON",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format := strings.ToLower(strings.TrimSpace(formatFlag))
 			if st.asJSON && !cmd.Flags().Changed("format") {
@@ -929,14 +943,16 @@ func newThreadExportCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVarP(&outputFlag, "output", "o", "", "Write output to a file path instead of stdout")
 	cmd.Flags().BoolVar(&includeTools, "include-tools", false, "Include tool calls and outputs in Markdown output")
 	cmd.Flags().BoolVar(&includeThoughts, "include-thoughts", false, "Include reasoning sections in Markdown output")
+	_ = cmd.RegisterFlagCompletionFunc("format", completeExportFormatFlag)
 	return cmd
 }
 
 func newThreadRenameCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "rename <thread-id> <title>",
-		Short: "Rename a thread",
-		Args:  cobra.MinimumNArgs(2),
+		Use:               "rename <thread-id> <title>",
+		Short:             "Rename a thread",
+		Args:              cobra.MinimumNArgs(2),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			title := strings.TrimSpace(strings.Join(args[1:], " "))
 			if title == "" {
@@ -969,9 +985,10 @@ func newThreadTagCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "tag <thread-id> [tag...]",
-		Short: "Set, add, remove, or clear tags on a thread",
-		Args:  cobra.MinimumNArgs(1),
+		Use:               "tag <thread-id> [tag...]",
+		Short:             "Set, add, remove, or clear tags on a thread",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			positional := args[1:]
 			hasFlags := len(addFlags) > 0 || len(removeFlags) > 0 || clearFlag
@@ -1067,9 +1084,10 @@ func newThreadMoveCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "move <thread-id>",
-		Short: "Move a thread to another project and, optionally, another directory",
-		Args:  cobra.ExactArgs(1),
+		Use:               "move <thread-id>",
+		Short:             "Move a thread to another project and, optionally, another directory",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(projectFlag) == "" {
 				return fmt.Errorf("--project is required")
@@ -1116,14 +1134,17 @@ func newThreadMoveCmd(st *rootState) *cobra.Command {
 
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Destination project ID, workspace path, or title")
 	cmd.Flags().StringVar(&directoryFlag, "directory", "", "Existing directory for the thread (default: project root)")
+	_ = cmd.RegisterFlagCompletionFunc("project", st.completeProjectFlag)
+	_ = cmd.RegisterFlagCompletionFunc("directory", completeDirectoryFlag)
 	return cmd
 }
 
 func newThreadAutoSettleCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "auto-settle <thread-id> <never|default>",
-		Short: "Set whether a thread is exempt from automatic settlement",
-		Args:  cobra.ExactArgs(2),
+		Use:               "auto-settle <thread-id> <never|default>",
+		Short:             "Set whether a thread is exempt from automatic settlement",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadAutoSettleArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var disabled bool
 			switch strings.ToLower(strings.TrimSpace(args[1])) {
@@ -1186,9 +1207,10 @@ func (st *rootState) changeThreadState(
 
 func newThreadArchiveCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "archive <thread-id>",
-		Short: "Archive a thread",
-		Args:  cobra.ExactArgs(1),
+		Use:               "archive <thread-id>",
+		Short:             "Archive a thread",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: st.changeThreadState("archived", true, "Archived", "", nil, func(tid domain.ThreadID) domain.Command {
 			return choices.SetArchived(tid, true)
 		}),
@@ -1199,9 +1221,10 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 	var quietFlag bool
 
 	cmd := &cobra.Command{
-		Use:   "settle <thread-id>",
-		Short: "Settle a thread and run its project's settle scripts",
-		Args:  cobra.ExactArgs(1),
+		Use:               "settle <thread-id>",
+		Short:             "Settle a thread and run its project's settle scripts",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: st.changeThreadState("settled", true, "Settled", "Running settle scripts for thread %s...", &quietFlag, func(tid domain.ThreadID) domain.Command {
 			return choices.SetSettled(tid, true)
 		}),
@@ -1213,9 +1236,10 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 
 func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "unarchive <thread-id>",
-		Short: "Unarchive a thread",
-		Args:  cobra.ExactArgs(1),
+		Use:               "unarchive <thread-id>",
+		Short:             "Unarchive a thread",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: st.changeThreadState("archived", false, "Unarchived", "", nil, func(tid domain.ThreadID) domain.Command {
 			return choices.SetArchived(tid, false)
 		}),
@@ -1229,9 +1253,10 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "mode <thread-id>",
-		Short: "Update a thread's permissions (runtime_mode) and/or interaction mode (interaction_mode)",
-		Args:  cobra.ExactArgs(1),
+		Use:               "mode <thread-id>",
+		Short:             "Update a thread's permissions (runtime_mode) and/or interaction mode (interaction_mode)",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			rawRuntime := strings.TrimSpace(runtimeFlag)
 			rawInteraction := strings.TrimSpace(interactionFlag)
@@ -1277,6 +1302,9 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&runtimeFlag, "mode", "", "Alias for --permissions (runtime_mode: "+domain.ValidRuntimeModesDescription()+")")
 	cmd.MarkFlagsMutuallyExclusive("permissions", "mode")
 	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode / interaction_mode ("+domain.ValidInteractionModesDescription()+")")
+	_ = cmd.RegisterFlagCompletionFunc("permissions", completeRuntimeModeFlag)
+	_ = cmd.RegisterFlagCompletionFunc("mode", completeRuntimeModeFlag)
+	_ = cmd.RegisterFlagCompletionFunc("interaction", completeInteractionModeFlag)
 	return cmd
 }
 
@@ -1290,9 +1318,10 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "fork <thread-id>",
-		Short: "Fork a thread from its latest stable point, a run, or a checkpoint",
-		Args:  cobra.ExactArgs(1),
+		Use:               "fork <thread-id>",
+		Short:             "Fork a thread from its latest stable point, a run, or a checkpoint",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, srcProj domain.ThreadProjection) error {
 				sourceID := srcProj.Thread.ID
@@ -1346,6 +1375,8 @@ func newThreadForkCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Target model ID for forked thread")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional title for the forked thread")
 	cmd.MarkFlagsMutuallyExclusive("run", "checkpoint")
+	_ = cmd.RegisterFlagCompletionFunc("provider", st.completeProviderFlag)
+	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
 	return cmd
 }
 
@@ -1353,9 +1384,10 @@ func newThreadMergeBackCmd(st *rootState) *cobra.Command {
 	var runFlag string
 
 	cmd := &cobra.Command{
-		Use:   "merge-back <fork-thread-id>",
-		Short: "Hand a fork's work to its parent thread with the parent's next message",
-		Args:  cobra.ExactArgs(1),
+		Use:               "merge-back <fork-thread-id>",
+		Short:             "Hand a fork's work to its parent thread with the parent's next message",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, forkProj domain.ThreadProjection) error {
 				forkID := forkProj.Thread.ID
@@ -1392,9 +1424,10 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "switch-provider <thread-id>",
-		Short: "Switch a thread's provider mid-conversation (native or portable context handoff)",
-		Args:  cobra.ExactArgs(1),
+		Use:               "switch-provider <thread-id>",
+		Short:             "Switch a thread's provider mid-conversation (native or portable context handoff)",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(providerFlag) == "" {
 				return fmt.Errorf("--provider is required")
@@ -1420,6 +1453,8 @@ func newThreadSwitchProviderCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&providerFlag, "provider", "", "Target provider instance ID (required)")
 	cmd.Flags().StringVar(&modelFlag, "model", "", "Optional target model ID")
 	_ = cmd.MarkFlagRequired("provider")
+	_ = cmd.RegisterFlagCompletionFunc("provider", st.completeProviderFlag)
+	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
 	return cmd
 }
 
@@ -1430,9 +1465,10 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "stop <thread-id>",
-		Short: "Interrupt an active turn or stop a thread",
-		Args:  cobra.ExactArgs(1),
+		Use:               "stop <thread-id>",
+		Short:             "Interrupt an active turn or stop a thread",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID
@@ -1469,9 +1505,10 @@ func newThreadApproveCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "approve <thread-id> <request-id>",
-		Short: "Respond to a pending approval request on a thread",
-		Args:  cobra.ExactArgs(2),
+		Use:               "approve <thread-id> <request-id>",
+		Short:             "Respond to a pending approval request on a thread",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				tid := proj.Thread.ID
@@ -1524,9 +1561,10 @@ func newThreadAnswerCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "answer <thread-id> <request-id>",
-		Short: "Submit answers to a pending structured agent question",
-		Args:  cobra.ExactArgs(2),
+		Use:               "answer <thread-id> <request-id>",
+		Short:             "Submit answers to a pending structured agent question",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			answers := make(domain.UserInputAnswers)
 			if strings.TrimSpace(answersJSON) != "" {
@@ -1591,10 +1629,11 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:     "delete <thread-id>",
-		Aliases: []string{"rm"},
-		Short:   "Delete a thread (and clean up its hidden checkpoint refs & worktree)",
-		Args:    cobra.ExactArgs(1),
+		Use:               "delete <thread-id>",
+		Aliases:           []string{"rm"},
+		Short:             "Delete a thread (and clean up its hidden checkpoint refs & worktree)",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
 				receipt, err := a.DeleteThread(ctx, tid, force)
@@ -1684,7 +1723,7 @@ var inboxSubcommandShort = map[string]string{
 
 func newInboxCmd(st *rootState, name string, action domain.CommandType) *cobra.Command {
 	var until string
-	cmd := &cobra.Command{Use: name + " <id>", Short: inboxSubcommandShort[name], Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: name + " <id>", Short: inboxSubcommandShort[name], Args: cobra.ExactArgs(1), ValidArgsFunction: st.completeThreadIDArg, RunE: func(cmd *cobra.Command, args []string) error {
 		if name == "snooze" && until == "" {
 			return fmt.Errorf("provide --until with a time or duration")
 		}
@@ -1744,6 +1783,8 @@ func newSearchCmd(st *rootState) *cobra.Command {
 	f.BoolVar(&includeAll, "all", false, "Include archived threads (alias for --archived)")
 	f.IntVar(&opts.Offset, "offset", 0, "Skip matching results")
 	f.IntVar(&opts.Limit, "limit", 20, "Results per page (1 to 100)")
+	_ = c.RegisterFlagCompletionFunc("project", st.completeProjectFlag)
+	_ = c.RegisterFlagCompletionFunc("thread", st.completeThreadIDFlag)
 	return c
 }
 

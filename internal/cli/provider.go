@@ -242,9 +242,10 @@ func newProviderModelsCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "models [provider-id]",
-		Short: "List discovered or fallback models, context windows, efforts, and speed tiers",
-		Args:  cobra.MaximumNArgs(1),
+		Use:               "models [provider-id]",
+		Short:             "List discovered or fallback models, context windows, efforts, and speed tiers",
+		Args:              cobra.MaximumNArgs(1),
+		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				if liveFlag {
@@ -496,10 +497,11 @@ func newProviderAddACPCmd(st *rootState) *cobra.Command {
 
 func newProviderRemoveCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:     "remove <id>",
-		Aliases: []string{"rm", "delete"},
-		Short:   "Remove a custom provider instance from config.toml",
-		Args:    cobra.ExactArgs(1),
+		Use:               "remove <id>",
+		Aliases:           []string{"rm", "delete"},
+		Short:             "Remove a custom provider instance from config.toml",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
 			if id == "" {
@@ -540,9 +542,10 @@ func newProviderSetEnabledCmd(st *rootState, enable bool) *cobra.Command {
 		use, short, verb = "enable <id>", "Enable a configured provider in config.toml", "Enabled"
 	}
 	return &cobra.Command{
-		Use:   use,
-		Short: short,
-		Args:  cobra.ExactArgs(1),
+		Use:               use,
+		Short:             short,
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
 			if id == "" {

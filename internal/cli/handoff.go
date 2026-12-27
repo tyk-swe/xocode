@@ -20,9 +20,10 @@ func newThreadHandoffCmd(st *rootState) *cobra.Command {
 		branchFlag   string
 	)
 	cmd := &cobra.Command{
-		Use:   "handoff <thread-id> <peer-env>",
-		Short: "Hand off an idle thread and its local Git state to a linked peer environment",
-		Args:  cobra.ExactArgs(2),
+		Use:               "handoff <thread-id> <peer-env>",
+		Short:             "Hand off an idle thread and its local Git state to a linked peer environment",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadHandoffArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			threadID := domain.ThreadID(strings.TrimSpace(args[0]))
 			peerName := strings.TrimSpace(args[1])

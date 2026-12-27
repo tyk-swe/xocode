@@ -30,7 +30,7 @@ func checkCLICommandGroups(root *cobra.Command) []string {
 			}
 			continue
 		}
-		if cmd.Name() == "help" || cmd.Name() == "completion" {
+		if cmd.Name() == "help" {
 			continue
 		}
 		if cmd.GroupID == "" {
@@ -71,7 +71,7 @@ func checkCLIDocsParity(root *cobra.Command, doc string) []string {
 	})
 
 	for _, cmd := range root.Commands() {
-		if cmd.Hidden || cmd.Name() == "help" || cmd.Name() == "completion" {
+		if cmd.Hidden || cmd.Name() == "help" {
 			continue
 		}
 		if !docMentionsCommand(doc, cmd.Name()) {
@@ -136,7 +136,7 @@ func TestCLICommandGroupsAndHelpOutput(t *testing.T) {
 	}
 
 	for _, cmd := range root.Commands() {
-		if cmd.Hidden || cmd.Name() == "help" || cmd.Name() == "completion" {
+		if cmd.Hidden || cmd.Name() == "help" {
 			continue
 		}
 		if !strings.Contains(help, "\n  "+cmd.Name()+" ") {

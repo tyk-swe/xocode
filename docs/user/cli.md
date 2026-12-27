@@ -276,7 +276,8 @@ xocode policy validate <path>
 xocode doctor [--fix]
 xocode doctor signal --pid <pid> --start-time-ms <ms> [--signal <SIGTERM|SIGKILL>]
 xocode triage [--agent <cli>] [--bundle-only]
+xocode completion <bash|zsh|fish|powershell>
 xocode version
 ```
 
-See [Providers and ACP](./providers.md), [Configuration](./configuration.md), and [Local server and diagnostics](./server.md).
+`xocode completion` generates shell completion scripts with dynamic completions for thread IDs, projects, providers, models, configuration keys, linked environments, and mode flags. See [Providers and ACP](./providers.md), [Configuration](./configuration.md), [Install and setup](./install.md#shell-completion), and [Local server and diagnostics](./server.md).

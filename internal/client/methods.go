@@ -183,6 +183,10 @@ func (c *Client) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID
 	return rpc.ProbeProvider.Invoke(ctx, c, id)
 }
 
+func (c *Client) ProviderCatalog(ctx context.Context) ([]provider.ProbeResult, error) {
+	return rpc.ProviderCatalog.Invoke(ctx, c, rpc.Empty{})
+}
+
 func (c *Client) ProbeProviders(ctx context.Context) ([]provider.ProbeResult, error) {
 	return rpc.ProbeProviders.Invoke(ctx, c, rpc.Empty{})
 }

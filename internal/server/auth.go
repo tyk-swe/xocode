@@ -123,6 +123,7 @@ func requiredScopeForMethod(method string) string {
 		string(rpc.ShowProject),
 		string(rpc.Search),
 		string(rpc.ProbeProvider),
+		string(rpc.ProviderCatalog),
 		string(rpc.ProbeProviders),
 		string(rpc.DiscoverAllProviderModels),
 		string(rpc.DiscoverProviderModelsFor),

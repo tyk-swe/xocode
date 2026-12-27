@@ -323,9 +323,10 @@ func newConfigInitCmd(st *rootState) *cobra.Command {
 
 func newConfigGetCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "get <key>",
-		Short: "Get a configuration value from config.toml",
-		Args:  cobra.ExactArgs(1),
+		Use:               "get <key>",
+		Short:             "Get a configuration value from config.toml",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeConfigGetArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			homeDir, err := st.localHomeDir()
 			if err != nil {
@@ -462,10 +463,11 @@ func lookupConfigGet(cfg config.Config, key string) (any, error) {
 
 func newConfigSetCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "set <key> <value>",
-		Short: "Set a configuration value in config.toml",
-		Long:  formatConfigSetLong(),
-		Args:  cobra.ExactArgs(2),
+		Use:               "set <key> <value>",
+		Short:             "Set a configuration value in config.toml",
+		Long:              formatConfigSetLong(),
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeConfigSetArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			homeDir, err := st.localHomeDir()
 			if err != nil {

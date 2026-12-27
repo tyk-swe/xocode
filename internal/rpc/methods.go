@@ -110,6 +110,7 @@ type MoveThreadInput struct {
 const MoveThread Method[MoveThreadInput, Empty] = "MoveThread"
 const OpenWorkflowAsks Method[domain.WorkflowRunID, []domain.WorkflowAsk] = "OpenWorkflowAsks"
 const ProbeProvider Method[domain.ProviderInstanceID, provider.ProbeResult] = "ProbeProvider"
+const ProviderCatalog Method[Empty, []provider.ProbeResult] = "ProviderCatalog"
 const ProbeProviders Method[Empty, []provider.ProbeResult] = "ProbeProviders"
 const RegenerateThreadTitle Method[domain.ThreadID, domain.ThreadProjection] = "RegenerateThreadTitle"
 
