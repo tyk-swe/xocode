@@ -385,3 +385,99 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestOfflineTraceSummaryAndTriageDiagnosticsWithPartialFailure(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	traceDir := filepath.Join(homeDir, config.RunDirName, config.TracesDirName)
+	if err := os.MkdirAll(traceDir, 0o700); err != nil {
+		t.Fatalf("mkdir traces: %v", err)
+	}
+
+	validContent := strings.Join([]string{
+		`{"name":"POST /events","kind":"rpc","startTime":"2026-12-26T10:00:00Z","durationMs":99999,"status":"ok","level":"info","streaming":true}`,
+		`{"name":"POST /ResolveProject","kind":"rpc","startTime":"2026-12-26T10:01:00Z","durationMs":120.5,"status":"error","level":"error","errorCode":"not_found","cause":"project not found for /Users/alice/repo"}`,
+		`{"name":"POST /ResolveProject","kind":"rpc","startTime":"2026-12-26T10:02:00Z","durationMs":90.0,"status":"error","level":"error","errorCode":"not_found","cause":"project not found for /Users/alice/repo"}`,
+		`{"name":"POST /Broken","durationMs":`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(traceDir, "trace.jsonl"), []byte(validContent), 0o600); err != nil {
+		t.Fatalf("write trace.jsonl: %v", err)
+	}
+
+	// Run `xocode trace summary --json` while daemon is stopped (no server running).
+	var stdout, stderr bytes.Buffer
+	cmd := cli.NewRootCommand(
+		cli.WithStreams(&stdout, &stderr),
+		cli.WithStdin(strings.NewReader("")),
+	)
+	cmd.SetArgs([]string{"--home", homeDir, "trace", "summary", "--json"})
+	if err := cmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("offline trace summary failed: %v\n%s%s", err, stdout.String(), stderr.String())
+	}
+
+	var traceRes app.TraceSummary
+	if err := json.Unmarshal(stdout.Bytes(), &traceRes); err != nil {
+		t.Fatalf("unmarshal trace summary: %v\n%s", err, stdout.String())
+	}
+	if !traceRes.Offline {
+		t.Fatalf("expected offline=true when daemon is stopped")
+	}
+	if traceRes.LocalTraces == nil {
+		t.Fatalf("expected LocalTraces populated")
+	}
+	for _, sp := range traceRes.LocalTraces.SlowSpans {
+		if sp.Name == "POST /events" {
+			t.Fatalf("expected POST /events excluded from SlowSpans")
+		}
+	}
+	if len(traceRes.LocalTraces.GroupedFailures) != 1 || traceRes.LocalTraces.GroupedFailures[0].Count != 2 {
+		t.Fatalf("expected grouped failure count=2, got %+v", traceRes.LocalTraces.GroupedFailures)
+	}
+	if strings.Contains(traceRes.LocalTraces.GroupedFailures[0].Cause, "alice") {
+		t.Fatalf("expected username redacted in cause, got %q", traceRes.LocalTraces.GroupedFailures[0].Cause)
+	}
+	if traceRes.LocalTraces.PartialFailure == nil || traceRes.LocalTraces.PartialFailure.MalformedLines != 1 {
+		t.Fatalf("expected partialFailure with malformedLines=1, got %+v", traceRes.LocalTraces.PartialFailure)
+	}
+
+	// Run offline `xocode triage --bundle-only --json` and confirm traceDiagnostics is included.
+	stdout.Reset()
+	stderr.Reset()
+	triageCmd := cli.NewRootCommand(
+		cli.WithConnector(func(context.Context, string) (*client.Client, func(), error) {
+			return nil, nil, errors.New("daemon stopped")
+		}),
+		cli.WithStreams(&stdout, &stderr),
+		cli.WithStdin(strings.NewReader("")),
+	)
+	triageCmd.SetArgs([]string{"--home", homeDir, "triage", "--bundle-only", "--json"})
+	if err := triageCmd.ExecuteContext(context.Background()); err != nil {
+		t.Fatalf("offline triage failed: %v\n%s%s", err, stdout.String(), stderr.String())
+	}
+	var triageRes struct {
+		Bundle app.TriageBundle `json:"bundle"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &triageRes); err != nil {
+		t.Fatalf("unmarshal triage json: %v\n%s", err, stdout.String())
+	}
+	defer os.RemoveAll(triageRes.Bundle.Dir)
+
+	td := triageRes.Bundle.Summary.TraceDiagnostics
+	if td == nil {
+		t.Fatalf("expected traceDiagnostics in triage summary")
+	}
+	if len(td.GroupedFailures) != 1 || td.GroupedFailures[0].Count != 2 {
+		t.Fatalf("expected grouped failure count=2 in triage, got %+v", td.GroupedFailures)
+	}
+	if td.PartialFailure == nil || td.PartialFailure.MalformedLines != 1 {
+		t.Fatalf("expected partialFailure in triage, got %+v", td.PartialFailure)
+	}
+	ctxMD, err := os.ReadFile(triageRes.Bundle.ContextPath)
+	if err != nil {
+		t.Fatalf("read diagnostic-context.md: %v", err)
+	}
+	if !strings.Contains(string(ctxMD), "## Local Trace Diagnostics") || strings.Contains(string(ctxMD), "alice") {
+		t.Fatalf("unexpected diagnostic-context.md:\n%s", string(ctxMD))
+	}
+}

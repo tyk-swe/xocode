@@ -15,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/trace"
 )
 
 type TraceSummaryInput struct {
@@ -48,15 +50,17 @@ type ToolLatencySummary struct {
 }
 
 type TraceSummary struct {
-	GeneratedAt     time.Time                `json:"generatedAt"`
-	TotalRuns       int                      `json:"totalRuns"`
-	CompletedRuns   int                      `json:"completedRuns"`
-	FailedRuns      int                      `json:"failedRuns"`
-	InterruptedRuns int                      `json:"interruptedRuns"`
-	RunLatency      LatencyStats             `json:"runLatency"`
-	QueueWait       LatencyStats             `json:"queueWait"`
-	ByProvider      []ProviderLatencySummary `json:"byProvider"`
-	ByTool          []ToolLatencySummary     `json:"byTool"`
+	GeneratedAt     time.Time                 `json:"generatedAt"`
+	Offline         bool                      `json:"offline,omitempty"`
+	TotalRuns       int                       `json:"totalRuns"`
+	CompletedRuns   int                       `json:"completedRuns"`
+	FailedRuns      int                       `json:"failedRuns"`
+	InterruptedRuns int                       `json:"interruptedRuns"`
+	RunLatency      LatencyStats              `json:"runLatency"`
+	QueueWait       LatencyStats              `json:"queueWait"`
+	ByProvider      []ProviderLatencySummary  `json:"byProvider"`
+	ByTool          []ToolLatencySummary      `json:"byTool"`
+	LocalTraces     *trace.DiagnosticsSummary `json:"localTraces,omitempty"`
 }
 
 func (a *App) TraceSummary(ctx context.Context, in TraceSummaryInput) (TraceSummary, error) {
@@ -64,7 +68,54 @@ func (a *App) TraceSummary(ctx context.Context, in TraceSummaryInput) (TraceSumm
 	if err != nil {
 		return TraceSummary{}, err
 	}
-	return BuildTraceSummary(projections, in.Since), nil
+	summary := BuildTraceSummary(projections, in.Since)
+	if a.traceSink != nil {
+		_ = a.traceSink.Flush(ctx)
+	}
+	cfg := a.Config()
+	if strings.TrimSpace(cfg.HomeDir) != "" {
+		literals := collectConfigSecretLiterals(cfg)
+		var dropped int64
+		if a.traceSink != nil {
+			dropped = a.traceSink.Dropped()
+		}
+		diag := trace.AnalyzeDir(trace.TracesDir(cfg.HomeDir), trace.AnalyzeOptions{
+			Since:        in.Since,
+			DroppedSpans: dropped,
+			Redact: func(s string) string {
+				return redactTriageTextWithLiterals(s, cfg.HomeDir, literals)
+			},
+		})
+		summary.LocalTraces = &diag
+	}
+	return summary, nil
+}
+
+func BuildOfflineTraceSummary(homeDir string, since *time.Time) TraceSummary {
+	resolvedHome := strings.TrimSpace(homeDir)
+	if resolvedHome == "" {
+		if h, err := config.ResolveHomeDir(); err == nil {
+			resolvedHome = h
+		}
+	}
+	cfg, err := config.LoadFromDir(resolvedHome)
+	if err != nil {
+		cfg = config.DefaultConfig(resolvedHome)
+	}
+	literals := collectConfigSecretLiterals(cfg)
+	diag := trace.AnalyzeDir(trace.TracesDir(resolvedHome), trace.AnalyzeOptions{
+		Since: since,
+		Redact: func(s string) string {
+			return redactTriageTextWithLiterals(s, resolvedHome, literals)
+		},
+	})
+	return TraceSummary{
+		GeneratedAt: time.Now().UTC(),
+		Offline:     true,
+		ByProvider:  []ProviderLatencySummary{},
+		ByTool:      []ToolLatencySummary{},
+		LocalTraces: &diag,
+	}
 }
 
 func (a *App) loadTraceProjections(ctx context.Context, in TraceSummaryInput) ([]domain.ThreadProjection, error) {

@@ -13,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/handoff"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/trace"
 )
 
 type EngineConfig struct {
@@ -36,6 +37,7 @@ type EngineConfig struct {
 	SessionEnv           SessionEnvResolver
 	PermissionRules      PermissionRuleManager
 	MaxRuntimeMode       domain.RuntimeMode
+	TraceRecorder        trace.Recorder
 }
 
 type Engine struct {
@@ -106,7 +108,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		cancel:       cancel,
 	}
 	e.sessions = newSessionManager(e, cfg.Tools, cfg.SessionEnv)
-	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval)
+	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval, cfg.TraceRecorder)
 	leases := newWorkspaceLeases(e.worker.Wake)
 	e.Projects = Projects{
 		commandExecutor: e.commandExecutor,

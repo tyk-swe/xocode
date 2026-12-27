@@ -34,6 +34,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/textgen"
+	"github.com/tyk-swe/xocode/internal/trace"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -144,6 +145,7 @@ type App struct {
 	http            *http.Client
 	mcpHTTP         *http.Client
 	traceHTTP       *http.Client
+	traceSink       *trace.Sink
 	githubAccounts  *forge.GitHubAccountResolver
 	forgeClient     forge.Client
 	prWatcher       *forge.Watcher
@@ -260,6 +262,21 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.secrets, err = secrets.New(cfg.HomeDir, onePassword); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	if cfg.Diagnostics.TraceSinkEnabled() && strings.TrimSpace(cfg.HomeDir) != "" {
+		if sink, sinkErr := trace.NewSink(trace.SinkConfig{
+			Dir:         trace.TracesDir(cfg.HomeDir),
+			HomeDir:     cfg.HomeDir,
+			MaxBytes:    cfg.Diagnostics.EffectiveTraceMaxBytes(),
+			MaxFiles:    cfg.Diagnostics.EffectiveTraceMaxFiles(),
+			BatchWindow: cfg.Diagnostics.EffectiveTraceBatchWindow(),
+			RedactLiterals: func() []string {
+				return collectConfigSecretLiterals(a.Config())
+			},
+		}); sinkErr == nil {
+			a.traceSink = sink
+			st.SetTraceRecorder(sink)
+		}
+	}
 	if a.registry, err = buildRegistry(cfg, a.secrets, oc.extraAdapters); err != nil {
 		return nil, err
 	}
@@ -307,6 +324,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		SessionEnv:         a.resolveSessionEnv,
 		PermissionRules:    a,
 		MaxRuntimeMode:     cfg.ManagedPolicy.MaxRuntimeMode,
+		TraceRecorder:      a.TraceRecorder(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: init orchestrator engine: %w", err)
@@ -423,12 +441,29 @@ func (a *App) Close(ctx context.Context) error {
 		if a.store != nil {
 			errs = append(errs, a.store.Close())
 		}
+		if a.traceSink != nil {
+			errs = append(errs, a.traceSink.Close(ctx))
+		}
 		if a.home.release != nil {
 			errs = append(errs, a.home.release())
 		}
 		a.closeErr = errors.Join(errs...)
 	})
 	return a.closeErr
+}
+
+func (a *App) TraceRecorder() trace.Recorder {
+	if a == nil || a.traceSink == nil {
+		return nil
+	}
+	return a.traceSink
+}
+
+func (a *App) FlushTraces(ctx context.Context) error {
+	if a == nil || a.traceSink == nil {
+		return nil
+	}
+	return a.traceSink.Flush(ctx)
 }
 
 func (a *App) Config() config.Config {

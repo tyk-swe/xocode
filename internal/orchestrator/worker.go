@@ -11,6 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/trace"
 )
 
 const (
@@ -59,6 +60,7 @@ type EffectWorker struct {
 	recordPersistenceFailure    func(error)
 	effectSettled               func(domain.ThreadID, domain.CommandID)
 	reportTerminalEffectFailure func(context.Context, domain.OutboxEffect, error) error
+	traceRecorder               trace.Recorder
 	workerCount                 int
 	pollInterval                time.Duration
 
@@ -74,7 +76,7 @@ type EffectWorker struct {
 	wg      sync.WaitGroup
 }
 
-func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration) *EffectWorker {
+func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration, recorder trace.Recorder) *EffectWorker {
 	if workerCount <= 0 {
 		workerCount = defaultWorkerCount
 	}
@@ -85,6 +87,7 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 		store: engine.store, now: engine.now, recordPersistenceFailure: engine.recordPersistenceFailure,
 		reportTerminalEffectFailure: engine.Runs.reportTerminalEffectFailure,
 		effectSettled:               engine.sink.effectSettled,
+		traceRecorder:               recorder,
 		handlers: map[domain.OutboxEffectType]effectHandler{
 			domain.EffectProviderTurnRestart:         engine.Runs.handleProviderTurnRestart,
 			domain.EffectProviderTurnStart:           engine.Runs.handleProviderTurnStart,
@@ -256,9 +259,12 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 	}
 	w.Wake()
 
+	execStart := time.Now().UTC()
 	execErr := w.executeEffect(ctx, eff)
+	execDur := time.Since(execStart)
 	now := w.now()
 	if execErr == nil {
+		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusOK, trace.LevelInfo, nil)
 		persistCtx := context.WithoutCancel(ctx)
 		_, err := w.store.Outbox().Succeed(persistCtx, eff.ID, workerID, now)
 		w.notePersistence(ctx, eff, err)
@@ -268,23 +274,57 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 	}
 
 	if errors.Is(execErr, errWorkspaceLeaseBusy) && ctx.Err() == nil {
+		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelWarn, execErr)
 		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), 25*time.Millisecond, now)
 		w.notePersistence(ctx, eff, err)
 		return true, nil
 	}
 	if isRetryableEffectError(eff, execErr) && eff.AttemptCount < maxEffectRetryAttempts && ctx.Err() == nil {
+		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelWarn, execErr)
 		backoff := time.Duration(eff.AttemptCount) * 50 * time.Millisecond
 		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), backoff, now)
 		w.notePersistence(ctx, eff, err)
 		return true, nil
 	}
 
+	w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelError, execErr)
 	w.notePersistence(ctx, eff, w.reportTerminalEffectFailure(ctx, eff, execErr))
 	_, err = w.store.Outbox().Fail(ctx, eff.ID, workerID, execErr.Error(), now)
 	w.notePersistence(ctx, eff, err)
 	w.effectSettled(eff.ThreadID, eff.CommandID)
 	w.Wake()
 	return true, nil
+}
+
+func (w *EffectWorker) recordEffectSpan(eff domain.OutboxEffect, workerID string, start time.Time, dur time.Duration, status trace.Status, level trace.Level, err error) {
+	if w.traceRecorder == nil {
+		return
+	}
+	cause := ""
+	errCode := ""
+	if err != nil {
+		cause = err.Error()
+		if errors.Is(err, errWorkspaceLeaseBusy) {
+			errCode = "workspace_lease_busy"
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			errCode = "deadline_exceeded"
+		} else if errors.Is(err, context.Canceled) {
+			errCode = "canceled"
+		}
+	}
+	w.traceRecorder.Record(trace.Record{
+		Name:       "outbox." + string(eff.Request.Type),
+		Kind:       "worker",
+		StartTime:  start,
+		DurationMs: float64(dur) / float64(time.Millisecond),
+		Status:     status,
+		Level:      level,
+		ErrorCode:  errCode,
+		Cause:      cause,
+		Attributes: map[string]string{
+			"worker": workerID,
+		},
+	})
 }
 
 func (w *EffectWorker) notePersistence(ctx context.Context, eff domain.OutboxEffect, err error) {
