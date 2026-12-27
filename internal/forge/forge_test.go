@@ -1271,3 +1271,107 @@ echo "${line% }" >> "` + logFile + `"
 		t.Fatalf("gh issue edit args =\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestGitHubClientClassifiesApprovalGatesSeparatelyAndSkipsThemInCIRerun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	t.Parallel()
+	dir := t.TempDir()
+	rerunLog := filepath.Join(dir, "rerun.log")
+	graphql := `{"data":{"viewer":{"login":"bot"},"repository":{"n0":{
+		"number":19,"url":"https://github.com/owner/repo/pull/19","state":"OPEN","headRefName":"feat","headRefOid":"sha19",
+		"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"pageInfo":{"hasNextPage":false},"nodes":[
+			{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"},
+			{"name":"fork-gate","status":"COMPLETED","conclusion":"ACTION_REQUIRED"},
+			{"name":"deploy-prod","status":"WAITING","conclusion":"","checkSuite":{"workflowRun":{"pendingDeploymentRequests":{"nodes":[{"reviewers":{"totalCount":2}}]}}}},
+			{"name":"wait-timer","status":"WAITING","conclusion":"","checkSuite":{"workflowRun":{"pendingDeploymentRequests":{"nodes":[{"reviewers":{"totalCount":0}}]}}}},
+			{"name":"build","status":"IN_PROGRESS","conclusion":"","checkSuite":{"workflowRun":{"pendingDeploymentRequests":{"nodes":[{"reviewers":{"totalCount":1}}]}}}},
+			{"name":"unit","status":"COMPLETED","conclusion":"FAILURE"}
+		]}}}}]}
+	}}}}`
+	prView := `{"number":19,"url":"https://github.com/owner/repo/pull/19","state":"OPEN","headRefName":"feat","headRefOid":"sha19",
+		"statusCheckRollup":[
+			{"name":"fork-gate","status":"COMPLETED","conclusion":"ACTION_REQUIRED"},
+			{"name":"deploy-prod","status":"WAITING","conclusion":""},
+			{"name":"unit","status":"COMPLETED","conclusion":"FAILURE"}
+		]}`
+	prChecks := `[
+		{"name":"fork-gate","state":"ACTION_REQUIRED","link":"https://github.com/owner/repo/actions/runs/100/job/1"},
+		{"name":"unit","state":"FAILURE","link":"https://github.com/owner/repo/actions/runs/200/job/2"}
+	]`
+	script := fmt.Sprintf(`#!/bin/sh
+case "$1 $2" in
+  'api graphql')
+    case "$*" in
+      *pendingDeploymentRequests*) ;;
+      *) echo "missing pendingDeploymentRequests in query" >&2; exit 1 ;;
+    esac
+    cat <<'JSON'
+%s
+JSON
+    ;;
+  'pr view')
+    cat <<'JSON'
+%s
+JSON
+    ;;
+  'pr checks')
+    cat <<'JSON'
+%s
+JSON
+    ;;
+  'run rerun')
+    echo "$*" >> '%s'
+    ;;
+  *)
+    echo "unexpected gh command: $*" >&2
+    exit 1
+    ;;
+esac
+`, graphql, prView, prChecks, rerunLog)
+	bin := filepath.Join(dir, "gh")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	client := &GitHubClient{Binary: bin}
+	target := PullRequestIdentity{Host: "github.com", Repository: "owner/repo", Number: 19}
+
+	prs, err := client.ReadPRs(t.Context(), dir, PullRequestBatch{
+		PullRequestIdentity: PullRequestIdentity{Host: "github.com", Repository: "owner/repo"},
+		Numbers:             []int{19},
+	})
+	if err != nil {
+		t.Fatalf("ReadPRs: %v", err)
+	}
+	if len(prs) != 1 {
+		t.Fatalf("expected 1 PR, got %d", len(prs))
+	}
+	got := prs[0]
+	if got.ChecksPassed != 1 || got.ChecksPending != 2 || !slices.Equal(got.ChecksFailed, []string{"unit"}) || !slices.Equal(got.ChecksAwaitingApproval, []string{"fork-gate", "deploy-prod"}) {
+		t.Fatalf("ReadPRs checks = passed=%d pending=%d failed=%v awaitingApproval=%v", got.ChecksPassed, got.ChecksPending, got.ChecksFailed, got.ChecksAwaitingApproval)
+	}
+
+	viewed, err := client.ReadPR(t.Context(), dir, target, nil)
+	if err != nil {
+		t.Fatalf("ReadPR: %v", err)
+	}
+	if viewed.ChecksPassed != 0 || viewed.ChecksPending != 1 || !slices.Equal(viewed.ChecksFailed, []string{"unit"}) || !slices.Equal(viewed.ChecksAwaitingApproval, []string{"fork-gate"}) {
+		t.Fatalf("ReadPR checks = passed=%d pending=%d failed=%v awaitingApproval=%v", viewed.ChecksPassed, viewed.ChecksPending, viewed.ChecksFailed, viewed.ChecksAwaitingApproval)
+	}
+
+	reruns, err := client.CIRerun(t.Context(), dir, target, "")
+	if err != nil {
+		t.Fatalf("CIRerun: %v", err)
+	}
+	if len(reruns) != 1 || reruns[0].Name != "unit" || !reruns[0].Rerun {
+		t.Fatalf("CIRerun entries = %+v, want only unit rerun", reruns)
+	}
+	rawLog, err := os.ReadFile(rerunLog)
+	if err != nil {
+		t.Fatalf("read rerun log: %v", err)
+	}
+	if strings.Contains(string(rawLog), "100") || !strings.Contains(string(rawLog), "200") {
+		t.Fatalf("CIRerun invoked unexpected runs: %q", string(rawLog))
+	}
+}

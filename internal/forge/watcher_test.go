@@ -733,3 +733,122 @@ func TestWatcherPollsRepositoriesConcurrently(t *testing.T) {
 		}
 	}
 }
+
+func TestWatcherTracksAwaitingApprovalSeparatelyFromFailuresAndKeepsChecksWatchActive(t *testing.T) {
+	ctx := context.Background()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	open := domain.PullRequestStateOpen
+	now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
+
+	t.Run("deduplicates awaiting-approval notices and finishes checks watch only after approval completes", func(t *testing.T) {
+		th := h.CreateThread("approval gate watch").Thread
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 30, State: &open, HeadSHA: "sha30",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := pullRequest(30, "feat-gate", "sha30", open)
+		cur.ChecksAwaitingApproval = []string{"deploy-staging"}
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{cur}
+		}})
+		watcher.now = func() time.Time { return now }
+
+		watcher.pollOnce(ctx)
+		link1 := linkedPullRequest(t, h, th.ID, 30)
+		if !link1.Watching || link1.LastChecks != domain.PullRequestChecksAwaitingApproval || !slices.Equal(link1.LastAwaitingApprovalChecks, []string{"deploy-staging"}) {
+			t.Fatalf("after first approval gate: %+v", link1)
+		}
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("expected 1 notice for awaiting approval, got %d", got)
+		}
+		msgs := projection(t, h, th.ID).Messages
+		lastNotice := msgs[len(msgs)-1].Text
+		if !strings.Contains(lastNotice, "failed=0 awaitingApproval=1") {
+			t.Fatalf("awaiting-approval notice = %q, want failed=0 awaitingApproval=1", lastNotice)
+		}
+
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 1 {
+			t.Fatalf("repeated poll with same awaiting-approval check emitted duplicate notice (%d total)", got)
+		}
+
+		cur.ChecksAwaitingApproval = []string{"deploy-staging", "deploy-prod"}
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 2 {
+			t.Fatalf("second newly gated check should emit a new notice, got %d", got)
+		}
+		link2 := linkedPullRequest(t, h, th.ID, 30)
+		if !link2.Watching || link2.LastChecks != domain.PullRequestChecksAwaitingApproval {
+			t.Fatalf("watch should remain active while multiple approval gates are pending: %+v", link2)
+		}
+
+		cur.ChecksAwaitingApproval = nil
+		cur.ChecksPending = 1
+		watcher.pollOnce(ctx)
+		if got := watchNotices(t, h, th.ID); got != 2 {
+			t.Fatalf("moving from awaiting approval to pending should not wake, got %d", got)
+		}
+		if !linkedPullRequest(t, h, th.ID, 30).Watching {
+			t.Fatal("watch stopped while approved job was still running")
+		}
+
+		cur.ChecksPending = 0
+		cur.ChecksPassed = 2
+		watcher.pollOnce(ctx)
+		link3 := linkedPullRequest(t, h, th.ID, 30)
+		if link3.Watching || link3.LastChecks != domain.PullRequestChecksPassed {
+			t.Fatalf("watch should stop once approved checks pass: %+v", link3)
+		}
+		if got := watchNotices(t, h, th.ID); got != 3 {
+			t.Fatalf("expected final pass notice, got %d", got)
+		}
+	})
+
+	t.Run("mixed failure and awaiting approval prioritizes failed state while keeping checks watch active", func(t *testing.T) {
+		th := h.CreateThread("mixed failure and approval").Thread
+		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 31, State: &open, HeadSHA: "sha31",
+			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 2, LastPolledAt: &now,
+			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := pullRequest(31, "feat-mixed", "sha31", open)
+		cur.ChecksFailed = []string{"unit"}
+		cur.ChecksAwaitingApproval = []string{"deploy-prod"}
+		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
+			return []PullRequestReadResult{cur}
+		}})
+		watcher.now = func() time.Time { return now }
+
+		watcher.pollOnce(ctx)
+		link1 := linkedPullRequest(t, h, th.ID, 31)
+		if !link1.Watching || link1.LastChecks != domain.PullRequestChecksFailed {
+			t.Fatalf("mixed failure+approval should prioritize failed state and stay watching: %+v", link1)
+		}
+		msgs := projection(t, h, th.ID).Messages
+		if !strings.Contains(msgs[len(msgs)-1].Text, "failed=1 awaitingApproval=1") {
+			t.Fatalf("mixed notice = %q, want failed=1 awaitingApproval=1", msgs[len(msgs)-1].Text)
+		}
+
+		cur.ChecksAwaitingApproval = nil
+		cur.ChecksPassed = 1
+		watcher.pollOnce(ctx)
+		link2 := linkedPullRequest(t, h, th.ID, 31)
+		if link2.Watching || link2.LastChecks != domain.PullRequestChecksFailed {
+			t.Fatalf("watch should stop once remaining gated check finishes: %+v", link2)
+		}
+	})
+
+	t.Run("Watch keeps checks-only watch active when PR is already awaiting approval", func(t *testing.T) {
+		pr := pullRequest(32, "feat-initial-gate", "sha32", open)
+		pr.ChecksAwaitingApproval = []string{"deploy-prod"}
+		watch := pr.Watch(domain.ThreadLinkedPullRequest{}, domain.PullRequestWatchUntilChecks, now)
+		if !watch.Watching || watch.LastChecks != domain.PullRequestChecksAwaitingApproval {
+			t.Fatalf("initial watch on awaiting-approval PR = %+v, want watching=true lastChecks=awaiting_approval", watch)
+		}
+	})
+}

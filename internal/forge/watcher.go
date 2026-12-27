@@ -381,59 +381,63 @@ func (w *Watcher) recordHostRateLimit(host string, resetAt time.Time, group []st
 
 func watchNotificationKey(threadID domain.ThreadID, prev domain.ThreadLinkedPullRequest, cur PullRequestReadResult) string {
 	raw, _ := json.Marshal(struct {
-		ThreadID         domain.ThreadID                  `json:"threadId"`
-		Host             string                           `json:"host"`
-		Repository       string                           `json:"repository"`
-		Number           int                              `json:"number"`
-		PrevGeneration   int64                            `json:"prevGeneration"`
-		WatchStartedAt   *time.Time                       `json:"watchStartedAt,omitempty"`
-		PrevState        *domain.PullRequestState         `json:"prevState,omitempty"`
-		PrevHead         string                           `json:"prevHead,omitempty"`
-		PrevChecks       domain.PullRequestChecksState    `json:"prevChecks,omitempty"`
-		PrevPending      int                              `json:"prevPending,omitempty"`
-		PrevFailed       []string                         `json:"prevFailed,omitempty"`
-		PrevMergeability string                           `json:"prevMergeability,omitempty"`
-		PrevDecision     string                           `json:"prevDecision,omitempty"`
-		PrevComments     int                              `json:"prevComments,omitempty"`
-		PrevReviews      int                              `json:"prevReviews,omitempty"`
-		PrevRemarks      []domain.PullRequestRemarkDigest `json:"prevRemarks,omitempty"`
-		CurState         domain.PullRequestState          `json:"curState"`
-		CurHead          string                           `json:"curHead,omitempty"`
-		CurChecks        domain.PullRequestChecksState    `json:"curChecks,omitempty"`
-		CurPending       int                              `json:"curPending,omitempty"`
-		CurFailed        []string                         `json:"curFailed,omitempty"`
-		CurMergeability  string                           `json:"curMergeability,omitempty"`
-		CurDecision      string                           `json:"curDecision,omitempty"`
-		CurComments      int                              `json:"curComments,omitempty"`
-		CurReviews       int                              `json:"curReviews,omitempty"`
-		CurRemarks       []domain.PullRequestRemarkDigest `json:"curRemarks,omitempty"`
+		ThreadID             domain.ThreadID                  `json:"threadId"`
+		Host                 string                           `json:"host"`
+		Repository           string                           `json:"repository"`
+		Number               int                              `json:"number"`
+		PrevGeneration       int64                            `json:"prevGeneration"`
+		WatchStartedAt       *time.Time                       `json:"watchStartedAt,omitempty"`
+		PrevState            *domain.PullRequestState         `json:"prevState,omitempty"`
+		PrevHead             string                           `json:"prevHead,omitempty"`
+		PrevChecks           domain.PullRequestChecksState    `json:"prevChecks,omitempty"`
+		PrevPending          int                              `json:"prevPending,omitempty"`
+		PrevFailed           []string                         `json:"prevFailed,omitempty"`
+		PrevAwaitingApproval []string                         `json:"prevAwaitingApproval,omitempty"`
+		PrevMergeability     string                           `json:"prevMergeability,omitempty"`
+		PrevDecision         string                           `json:"prevDecision,omitempty"`
+		PrevComments         int                              `json:"prevComments,omitempty"`
+		PrevReviews          int                              `json:"prevReviews,omitempty"`
+		PrevRemarks          []domain.PullRequestRemarkDigest `json:"prevRemarks,omitempty"`
+		CurState             domain.PullRequestState          `json:"curState"`
+		CurHead              string                           `json:"curHead,omitempty"`
+		CurChecks            domain.PullRequestChecksState    `json:"curChecks,omitempty"`
+		CurPending           int                              `json:"curPending,omitempty"`
+		CurFailed            []string                         `json:"curFailed,omitempty"`
+		CurAwaitingApproval  []string                         `json:"curAwaitingApproval,omitempty"`
+		CurMergeability      string                           `json:"curMergeability,omitempty"`
+		CurDecision          string                           `json:"curDecision,omitempty"`
+		CurComments          int                              `json:"curComments,omitempty"`
+		CurReviews           int                              `json:"curReviews,omitempty"`
+		CurRemarks           []domain.PullRequestRemarkDigest `json:"curRemarks,omitempty"`
 	}{
-		ThreadID:         threadID,
-		Host:             cur.Host,
-		Repository:       cur.Repository,
-		Number:           cur.Number,
-		PrevGeneration:   prev.WatchGeneration,
-		WatchStartedAt:   prev.WatchStartedAt,
-		PrevState:        prev.State,
-		PrevHead:         prev.HeadSHA,
-		PrevChecks:       prev.LastChecks,
-		PrevPending:      prev.LastChecksPending,
-		PrevFailed:       sortedUniqueStrings(prev.LastFailedChecks),
-		PrevMergeability: prev.LastMergeability,
-		PrevDecision:     prev.LastReviewDecision,
-		PrevComments:     prev.LastCommentCount,
-		PrevReviews:      prev.LastReviewCount,
-		PrevRemarks:      externalRemarks(prev.LastRemarks, cmp.Or(cur.Viewer, prev.LastViewer)),
-		CurState:         cur.State,
-		CurHead:          cur.HeadSHA,
-		CurChecks:        checksState(cur),
-		CurPending:       cur.ChecksPending,
-		CurFailed:        sortedUniqueStrings(cur.ChecksFailed),
-		CurMergeability:  knownMergeability(cur.Mergeability),
-		CurDecision:      cur.ReviewDecision,
-		CurComments:      cur.CommentCount,
-		CurReviews:       cur.ReviewCount,
-		CurRemarks:       externalRemarks(cur.Remarks, cmp.Or(cur.Viewer, prev.LastViewer)),
+		ThreadID:             threadID,
+		Host:                 cur.Host,
+		Repository:           cur.Repository,
+		Number:               cur.Number,
+		PrevGeneration:       prev.WatchGeneration,
+		WatchStartedAt:       prev.WatchStartedAt,
+		PrevState:            prev.State,
+		PrevHead:             prev.HeadSHA,
+		PrevChecks:           prev.LastChecks,
+		PrevPending:          prev.LastChecksPending,
+		PrevFailed:           sortedUniqueStrings(prev.LastFailedChecks),
+		PrevAwaitingApproval: sortedUniqueStrings(prev.LastAwaitingApprovalChecks),
+		PrevMergeability:     prev.LastMergeability,
+		PrevDecision:         prev.LastReviewDecision,
+		PrevComments:         prev.LastCommentCount,
+		PrevReviews:          prev.LastReviewCount,
+		PrevRemarks:          externalRemarks(prev.LastRemarks, cmp.Or(cur.Viewer, prev.LastViewer)),
+		CurState:             cur.State,
+		CurHead:              cur.HeadSHA,
+		CurChecks:            checksState(cur),
+		CurPending:           cur.ChecksPending,
+		CurFailed:            sortedUniqueStrings(cur.ChecksFailed),
+		CurAwaitingApproval:  sortedUniqueStrings(cur.ChecksAwaitingApproval),
+		CurMergeability:      knownMergeability(cur.Mergeability),
+		CurDecision:          cur.ReviewDecision,
+		CurComments:          cur.CommentCount,
+		CurReviews:           cur.ReviewCount,
+		CurRemarks:           externalRemarks(cur.Remarks, cmp.Or(cur.Viewer, prev.LastViewer)),
 	})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:12])
@@ -481,8 +485,8 @@ func (w *Watcher) apply(ctx context.Context, l store.ThreadPullRequestLink, cur 
 		}
 		if !delivered {
 			notice := fmt.Sprintf(
-				"Watched PR %s updated: state=%s, checks passed=%d pending=%d failed=%d, mergeable=%s, comments=%d, reviews=%d, reviewDecision=%s.",
-				cur.URL, cur.State, cur.ChecksPassed, cur.ChecksPending, len(cur.ChecksFailed),
+				"Watched PR %s updated: state=%s, checks passed=%d pending=%d failed=%d awaitingApproval=%d, mergeable=%s, comments=%d, reviews=%d, reviewDecision=%s.",
+				cur.URL, cur.State, cur.ChecksPassed, cur.ChecksPending, len(cur.ChecksFailed), len(cur.ChecksAwaitingApproval),
 				cur.Mergeability, cur.CommentCount, cur.ReviewCount, cur.ReviewDecision,
 			)
 			if _, err := w.runs.SendMessage(ctx, domain.MessageDispatchCommand{
@@ -530,6 +534,8 @@ func checksState(pr PullRequestReadResult) domain.PullRequestChecksState {
 	switch {
 	case len(pr.ChecksFailed) > 0:
 		return domain.PullRequestChecksFailed
+	case len(pr.ChecksAwaitingApproval) > 0:
+		return domain.PullRequestChecksAwaitingApproval
 	case pr.ChecksPending == 0 && pr.ChecksPassed > 0:
 		return domain.PullRequestChecksPassed
 	default:
@@ -538,7 +544,7 @@ func checksState(pr PullRequestReadResult) domain.PullRequestChecksState {
 }
 
 func allChecksFinished(pr PullRequestReadResult) bool {
-	return pr.ChecksPending == 0 && (pr.ChecksPassed > 0 || len(pr.ChecksFailed) > 0)
+	return pr.ChecksPending == 0 && len(pr.ChecksAwaitingApproval) == 0 && (pr.ChecksPassed > 0 || len(pr.ChecksFailed) > 0)
 }
 
 func sortedUniqueStrings(items []string) []string {
@@ -630,16 +636,22 @@ func syncedLink(prev domain.ThreadLinkedPullRequest, cur PullRequestReadResult, 
 	mergeability := knownMergeability(cur.Mergeability)
 	failedChecks := sortedUniqueStrings(cur.ChecksFailed)
 	prevFailed := sortedUniqueStrings(prev.LastFailedChecks)
+	awaitingApprovalChecks := sortedUniqueStrings(cur.ChecksAwaitingApproval)
+	prevAwaitingApproval := sortedUniqueStrings(prev.LastAwaitingApprovalChecks)
 	if headMoved {
 		prevFailed = nil
+		prevAwaitingApproval = nil
 	}
 	newFailures := slices.ContainsFunc(failedChecks, func(name string) bool {
 		return !slices.Contains(prevFailed, name)
 	})
+	newAwaitingApproval := slices.ContainsFunc(awaitingApprovalChecks, func(name string) bool {
+		return !slices.Contains(prevAwaitingApproval, name)
+	})
 	finishedNow := allChecksFinished(cur)
-	checksFinishedAfterPending := finishedNow && (prev.LastChecksPending > 0 || prev.LastChecks == domain.PullRequestChecksPending || headMoved)
+	checksFinishedAfterPending := finishedNow && (prev.LastChecksPending > 0 || len(prevAwaitingApproval) > 0 || prev.LastChecks == domain.PullRequestChecksPending || prev.LastChecks == domain.PullRequestChecksAwaitingApproval || headMoved)
 	checksStatusChanged := checks != prev.LastChecks && checks != domain.PullRequestChecksPending
-	checksNews := newFailures || checksStatusChanged || (checksFinishedAfterPending && checks != domain.PullRequestChecksPending)
+	checksNews := newFailures || newAwaitingApproval || checksStatusChanged || (checksFinishedAfterPending && checks != domain.PullRequestChecksPending)
 
 	viewer := cmp.Or(cur.Viewer, prev.LastViewer)
 	curExt := externalRemarks(cur.Remarks, viewer)
@@ -681,6 +693,7 @@ func syncedLink(prev domain.ThreadLinkedPullRequest, cur PullRequestReadResult, 
 	next.LastChecks = checks
 	next.LastChecksPending = cur.ChecksPending
 	next.LastFailedChecks = failedChecks
+	next.LastAwaitingApprovalChecks = awaitingApprovalChecks
 	next.LastMergeability = cmp.Or(mergeability, prev.LastMergeability)
 	next.LastCommentCount = cur.CommentCount
 	next.LastReviewCount = cur.ReviewCount

@@ -103,6 +103,9 @@ func formatPRChecksSummary(pr forge.PullRequestReadResult) string {
 	if pr.ChecksPending > 0 {
 		parts = append(parts, fmt.Sprintf("%d pending", pr.ChecksPending))
 	}
+	if len(pr.ChecksAwaitingApproval) > 0 {
+		parts = append(parts, fmt.Sprintf("%d awaiting approval (%s)", len(pr.ChecksAwaitingApproval), strings.Join(pr.ChecksAwaitingApproval, ", ")))
+	}
 	if len(pr.ChecksFailed) > 0 {
 		parts = append(parts, fmt.Sprintf("%d failed (%s)", len(pr.ChecksFailed), strings.Join(pr.ChecksFailed, ", ")))
 	}
