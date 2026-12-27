@@ -10357,6 +10357,91 @@ func TestBackgroundedRollbackSuccessRefreshAndFailureRecovery(t *testing.T) {
 	assertScreen(t, m, []string{"Reverting turn", "dirty workspace conflict"}, nil)
 }
 
+func TestBackgroundedRedoSuccessRefreshAndFailureRecovery(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var snapshotLoads int
+	fb.afterSnapshot = func() {
+		snapshotLoads++
+	}
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"))
+	defer m.Close()
+
+	input := RedoCheckpointInput{ThreadID: "thr_1"}
+	beforeLoads := snapshotLoads
+
+	m, opCmd := m.redoRollback(input)
+	m = drainMsg(t, m, opCmd())
+	if snapshotLoads <= beforeLoads {
+		t.Fatalf("expected foreground redo success to call loadSnapshotCmd, loads=%d before=%d", snapshotLoads, beforeLoads)
+	}
+	assertScreen(t, m, []string{"Restored pre-rollback state"}, nil)
+
+	fb.redoErr = errors.New("foreground redo failure")
+	m, opCmd = m.redoRollback(input)
+	m = drainMsg(t, m, opCmd())
+	if len(m.errorLog) == 0 {
+		t.Fatal("expected foreground redo failure recorded in errorLog")
+	}
+	assertScreen(t, m, []string{"Redo failed", "foreground redo failure"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	fb.redoErr = nil
+	beforeLoads = snapshotLoads
+	m, opCmd = m.redoRollback(input)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+	if snapshotLoads <= beforeLoads {
+		t.Fatalf("expected background redo success to call loadSnapshotCmd, loads=%d before=%d", snapshotLoads, beforeLoads)
+	}
+	assertScreen(t, m, []string{"Redoing rollback completed"}, nil)
+
+	fb.redoErr = errors.New("redo ref missing")
+	m, opCmd = m.redoRollback(input)
+	m = sendKey(t, m, press(tea.KeyEscape))
+	m = drainMsg(t, m, opCmd())
+
+	if len(m.dialogs) != 0 {
+		t.Fatalf("background redo failure must not open modal, got %d dialogs", len(m.dialogs))
+	}
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected redo failure queued in /recover, got %d", len(m.recoveryQueue))
+	}
+	item := m.recoveryQueue[0]
+	if item.kind != recoveryKindRollback {
+		t.Fatalf("recovery item kind = %v, want recoveryKindRollback", item.kind)
+	}
+	wantTitle := fb.threads["thr_1"].Thread.Title
+	if item.target != wantTitle {
+		t.Fatalf("recovery item target = %q, want %q", item.target, wantTitle)
+	}
+	if !strings.Contains(item.detail, "Thread: "+wantTitle) || !strings.Contains(item.detail, "redo ref missing") {
+		t.Fatalf("unexpected recovery item detail: %q", item.detail)
+	}
+	if item.actionLabel != "inspect" || item.restore == nil || item.retry == nil {
+		t.Fatalf("expected inspectable and retryable recovery item, got %+v", item)
+	}
+	assertScreen(t, m, []string{"Redoing rollback failed", "/recover"}, nil)
+
+	m = m.withComposer(m.composer.Reset())
+	m = typeText(t, m, "/recover")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Recovery queue", "Redoing rollback"}, nil)
+	m = sendKey(t, m, press('i', tea.ModAlt))
+	assertScreen(t, m, []string{"Redoing rollback", "Thread: " + wantTitle, "redo ref missing"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	fb.redoErr = nil
+	redoCallsBeforeRetry := len(fb.redoInputs)
+	m = sendKey(t, m, press('r', tea.ModAlt))
+	if len(fb.redoInputs) != redoCallsBeforeRetry+1 {
+		t.Fatalf("expected /recover retry to invoke RedoCheckpoint, calls=%d want=%d", len(fb.redoInputs), redoCallsBeforeRetry+1)
+	}
+	if len(m.recoveryQueue) != 0 {
+		t.Fatalf("expected recovery item dismissed after retry, got %d", len(m.recoveryQueue))
+	}
+}
+
 func TestBackgroundedWorkflowResumeRefreshesAndRecovers(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
