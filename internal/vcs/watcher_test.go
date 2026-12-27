@@ -613,3 +613,106 @@ func BenchmarkWatcherSharedRefFanout(b *testing.B) {
 	b.ReportMetric(float64(peak.Load()), "peak_concurrency")
 	b.ReportMetric(float64(totalInspects.Load())/float64(b.N), "inspects/op")
 }
+
+func TestWatcherEmitsOnRemoteRefCreateAndUpdate(t *testing.T) {
+	bare := filepath.Join(t.TempDir(), "remote.git")
+	runGit(t, filepath.Dir(bare), "init", "--bare", "-b", "main", bare)
+
+	seed := filepath.Join(t.TempDir(), "seed")
+	runGit(t, filepath.Dir(seed), "clone", bare, seed)
+	runGit(t, seed, "checkout", "-B", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "initial")
+	runGit(t, seed, "push", "-u", "origin", "main")
+
+	localDir := filepath.Join(t.TempDir(), "local")
+	runGit(t, filepath.Dir(localDir), "clone", bare, localDir)
+	repo, err := checkpoint.CanonicalizePath(localDir)
+	if err != nil {
+		t.Fatalf("canonicalize: %v", err)
+	}
+
+	w := NewWatcher(WithDebounce(50 * time.Millisecond))
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.Watch(context.Background(), repo); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	updates, unsub := w.Subscribe()
+	defer unsub()
+
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatalf("write README v2: %v", err)
+	}
+	runGit(t, seed, "add", "README.md")
+	runGit(t, seed, "commit", "-m", "upstream commit")
+	runGit(t, seed, "push", "origin", "main")
+
+	runGit(t, repo, "fetch", "origin")
+	upd := waitForUpdate(t, updates, 2*time.Second, func(u Update) bool {
+		return u.Workdir == repo && u.Status.Branch == "main" && u.Status.Behind == 1 && u.Status.Ahead == 0
+	})
+	if upd.Status.Upstream != "origin/main" {
+		t.Fatalf("expected upstream origin/main, got %q", upd.Status.Upstream)
+	}
+}
+
+func TestWatcherDynamicallyRegistersNewRemoteSubdirs(t *testing.T) {
+	repo := initTestRepo(t)
+	var inspectCalls atomic.Int32
+	w := NewWatcher(
+		WithDebounce(30*time.Millisecond),
+		WithInspectFunc(func(context.Context, string) (checkpoint.WorkspaceGitStatus, error) {
+			n := int(inspectCalls.Add(1))
+			return checkpoint.WorkspaceGitStatus{
+				RepoRoot: repo,
+				Branch:   "main",
+				Behind:   n,
+			}, nil
+		}),
+	)
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.Watch(context.Background(), repo); err != nil {
+		t.Fatalf("Watch: %v", err)
+	}
+	updates, unsub := w.Subscribe()
+	defer unsub()
+
+	remotesDir := filepath.Join(repo, ".git", "refs", "remotes")
+	originDir := filepath.Join(remotesDir, "origin")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir refs/remotes/origin: %v", err)
+	}
+	first := waitForUpdate(t, updates, 2*time.Second, func(u Update) bool {
+		return u.Workdir == repo && u.Status.Behind >= 1
+	})
+
+	nestedDir := filepath.Join(originDir, "feat")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatalf("mkdir refs/remotes/origin/feat: %v", err)
+	}
+	refFile := filepath.Join(nestedDir, "topic")
+	if err := os.WriteFile(refFile, []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatalf("write remote ref: %v", err)
+	}
+	second := waitForUpdate(t, updates, 2*time.Second, func(u Update) bool {
+		return u.Workdir == repo && u.Status.Behind > first.Status.Behind
+	})
+
+	if err := os.WriteFile(refFile, []byte("fedcba9876543210fedcba9876543210fedcba98\n"), 0o644); err != nil {
+		t.Fatalf("update remote ref: %v", err)
+	}
+	waitForUpdate(t, updates, 2*time.Second, func(u Update) bool {
+		return u.Workdir == repo && u.Status.Behind > second.Status.Behind
+	})
+}

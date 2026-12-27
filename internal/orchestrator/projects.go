@@ -29,6 +29,7 @@ type AddProjectInput struct {
 	DefaultModelSelection  *domain.ModelSelection
 	DefaultUseWorktree     bool
 	DefaultStartFromOrigin *bool
+	DefaultAutoPull        *bool
 	Scripts                []domain.ProjectScript
 }
 
@@ -53,6 +54,7 @@ func (e *Projects) AddProject(ctx context.Context, input AddProjectInput) (domai
 		DefaultModelSelection:  input.DefaultModelSelection,
 		DefaultUseWorktree:     input.DefaultUseWorktree,
 		DefaultStartFromOrigin: input.DefaultStartFromOrigin,
+		DefaultAutoPull:        input.DefaultAutoPull,
 		Scripts:                input.Scripts,
 		CreatedAt:              now,
 		UpdatedAt:              now,

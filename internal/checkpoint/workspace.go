@@ -44,9 +44,15 @@ type GitCommitSummary struct {
 }
 
 func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatus, error) {
-	dirs, err := resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
+	dirs, ok, err := discoverGitMetadataDirs(workdir)
 	if err != nil {
 		return WorkspaceGitStatus{}, err
+	}
+	if !ok {
+		dirs, err = resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
+		if err != nil {
+			return WorkspaceGitStatus{}, err
+		}
 	}
 	repoRoot := dirs.repoRoot
 
@@ -54,9 +60,12 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 	if err != nil {
 		return WorkspaceGitStatus{}, err
 	}
-	baseBranch, err := detectBaseBranch(ctx, repoRoot, defaultCommandTimeout)
-	if err != nil {
-		return WorkspaceGitStatus{}, err
+	baseBranch, baseOK := detectBaseBranchFromMetadata(dirs.gitDir, dirs.commonDir)
+	if !baseOK {
+		baseBranch, err = detectBaseBranch(ctx, repoRoot, defaultCommandTimeout)
+		if err != nil {
+			return WorkspaceGitStatus{}, err
+		}
 	}
 
 	status := WorkspaceGitStatus{
@@ -603,6 +612,121 @@ func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duratio
 		}
 	}
 	return "", nil
+}
+
+func detectBaseBranchFromMetadata(gitDir, commonDir string) (string, bool) {
+	if gitDir == "" || isReftableRepo(gitDir, commonDir) {
+		return "", false
+	}
+	if target, state := readRemoteHeadSymref(gitDir, commonDir); state == refMetadataInvalid {
+		return "", false
+	} else if state == refMetadataResolved && target != "" {
+		refState := checkRefInMetadata(gitDir, commonDir, "refs/remotes/"+target)
+		if refState == refMetadataInvalid {
+			return "", false
+		}
+		if refState == refMetadataResolved {
+			return target, true
+		}
+	}
+	for _, c := range []struct{ ref, name string }{
+		{"refs/heads/main", "main"},
+		{"refs/remotes/origin/main", "origin/main"},
+		{"refs/heads/master", "master"},
+		{"refs/remotes/origin/master", "origin/master"},
+	} {
+		state := checkRefInMetadata(gitDir, commonDir, c.ref)
+		if state == refMetadataInvalid {
+			return "", false
+		}
+		if state == refMetadataResolved {
+			return c.name, true
+		}
+	}
+	return "", true
+}
+
+func readRemoteHeadSymref(gitDir, commonDir string) (string, refMetadataState) {
+	relRef := filepath.FromSlash("refs/remotes/origin/HEAD")
+	candidates := []string{filepath.Join(gitDir, relRef)}
+	if commonDir != "" && commonDir != gitDir {
+		candidates = append(candidates, filepath.Join(commonDir, relRef))
+	}
+	for _, refPath := range candidates {
+		raw, err := os.ReadFile(refPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", refMetadataInvalid
+		}
+		line := strings.TrimSpace(string(raw))
+		rawTarget, ok := strings.CutPrefix(line, "ref:")
+		if !ok {
+			return "", refMetadataMissing
+		}
+		refName := strings.TrimSpace(rawTarget)
+		if target, ok := strings.CutPrefix(refName, "refs/remotes/"); ok && target != "" && !strings.Contains(target, "..") {
+			return target, refMetadataResolved
+		}
+		return "", refMetadataInvalid
+	}
+	return "", refMetadataMissing
+}
+
+func FetchRemote(ctx context.Context, repoRoot string) error {
+	dirs, ok, err := discoverGitMetadataDirs(repoRoot)
+	if err != nil {
+		return err
+	}
+	target := dirs.repoRoot
+	if !ok {
+		target, err = RepoRoot(ctx, repoRoot)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = runGit(ctx, gitExecOptions{
+		op:      "fetch-remote",
+		dir:     target,
+		args:    []string{"--no-optional-locks", "fetch", "--quiet"},
+		env:     map[string]string{"GIT_TERMINAL_PROMPT": "0"},
+		timeout: defaultCommandTimeout,
+	})
+	return err
+}
+
+func FastForwardToUpstream(ctx context.Context, repoRoot string, expected WorkspaceGitStatus) error {
+	trimmed := strings.TrimSpace(expected.Upstream)
+	if err := validateRefArg(trimmed); err != nil {
+		return err
+	}
+	dirs, ok, err := discoverGitMetadataDirs(repoRoot)
+	if err != nil {
+		return err
+	}
+	target := dirs.repoRoot
+	if !ok {
+		target, err = RepoRoot(ctx, repoRoot)
+		if err != nil {
+			return err
+		}
+	}
+	current, err := inspectPorcelainV2(ctx, target, defaultCommandTimeout)
+	if err != nil {
+		return err
+	}
+	if current.dirty || current.branch != expected.Branch || current.headOID != expected.HeadCommit || current.upstream != trimmed || current.ahead != 0 || current.behind <= 0 {
+		return fmt.Errorf("workspace changed before fast-forward")
+	}
+	_, err = runGit(ctx, gitExecOptions{
+		op:      "fast-forward-upstream",
+		dir:     target,
+		args:    []string{"--no-optional-locks", "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--quiet", "--end-of-options", trimmed},
+		env:     map[string]string{"GIT_TERMINAL_PROMPT": "0"},
+		timeout: defaultCommandTimeout,
+	})
+	return err
 }
 
 func resolveMergeBase(ctx context.Context, repoRoot, baseOID, headOID string, timeout time.Duration) (string, error) {

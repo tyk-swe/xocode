@@ -654,6 +654,23 @@ func (g GitHubAccountsConfig) IsEmpty() bool {
 type GitHubConfig struct {
 	Accounts GitHubAccountsConfig `toml:"accounts,omitempty" json:"accounts,omitempty"`
 }
+
+const DefaultVCSFetchIntervalSeconds = 60
+
+type VCSConfig struct {
+	FetchIntervalSeconds *int `toml:"fetch_interval_seconds,omitempty" json:"fetchIntervalSeconds,omitempty"`
+}
+
+func (v VCSConfig) EffectiveFetchInterval() time.Duration {
+	if v.FetchIntervalSeconds == nil {
+		return DefaultVCSFetchIntervalSeconds * time.Second
+	}
+	if *v.FetchIntervalSeconds <= 0 {
+		return 0
+	}
+	return time.Duration(*v.FetchIntervalSeconds) * time.Second
+}
+
 type Config struct {
 	HomeDir                     string                                               `toml:"-" json:"homeDir"`
 	Explicit                    GlobalExplicit                                       `toml:"-" json:"-"`
@@ -676,6 +693,7 @@ type Config struct {
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty" json:"textGeneration,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
 	GitHub                      GitHubConfig                                         `toml:"github,omitempty" json:"github,omitempty"`
+	VCS                         VCSConfig                                            `toml:"vcs,omitempty" json:"vcs,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
@@ -892,6 +910,12 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 	}
 	cfg.GitHub = normalizeGitHubConfig(parsed.GitHub)
 	if err := validateGitHubConfig(cfg.GitHub); err != nil {
+		return Config{}, err
+	}
+	cfg.VCS = VCSConfig{
+		FetchIntervalSeconds: clonePtr(parsed.VCS.FetchIntervalSeconds),
+	}
+	if err := validateVCS(cfg.VCS); err != nil {
 		return Config{}, err
 	}
 	cfg.Server = ServerConfig{
@@ -1156,6 +1180,13 @@ func validateWorktreeCleanup(w WorktreeCleanupConfig) error {
 	maxDays := float64(math.MaxInt64) / float64(24*time.Hour)
 	if w.InactiveAfterDays != nil && (*w.InactiveAfterDays <= 0 || *w.InactiveAfterDays > maxDays || math.IsNaN(*w.InactiveAfterDays) || math.IsInf(*w.InactiveAfterDays, 0)) {
 		return fmt.Errorf("invalid worktree_cleanup.inactive_after_days %v: expected a positive number of days", *w.InactiveAfterDays)
+	}
+	return nil
+}
+
+func validateVCS(v VCSConfig) error {
+	if v.FetchIntervalSeconds != nil && *v.FetchIntervalSeconds < 0 {
+		return fmt.Errorf("invalid vcs.fetch_interval_seconds %d: expected >= 0", *v.FetchIntervalSeconds)
 	}
 	return nil
 }
@@ -1521,6 +1552,7 @@ type TOMLConfig struct {
 	TextGeneration              TextGenerationConfig                                 `toml:"text_generation,omitempty"`
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty"`
 	GitHub                      GitHubConfig                                         `toml:"github,omitempty"`
+	VCS                         VCSConfig                                            `toml:"vcs,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty"`
@@ -1577,6 +1609,7 @@ func (c Config) ForTOMLEncode() TOMLConfig {
 		TextGeneration:  out.TextGeneration,
 		MCP:             out.MCP,
 		GitHub:          out.GitHub,
+		VCS:             out.VCS,
 		Providers:       out.Providers,
 		MCPServers:      out.MCPServers,
 		DisabledSkills:  out.DisabledSkills,

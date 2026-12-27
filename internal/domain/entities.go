@@ -72,6 +72,7 @@ type Project struct {
 	DefaultUseWorktree         bool                                `json:"defaultUseWorktree,omitempty"`
 	DefaultUseWorktreeOverride *bool                               `json:"defaultUseWorktreeOverride,omitempty"`
 	DefaultStartFromOrigin     *bool                               `json:"defaultStartFromOrigin,omitempty"`
+	DefaultAutoPull            *bool                               `json:"defaultAutoPull,omitempty"`
 	Scripts                    []ProjectScript                     `json:"scripts,omitempty"`
 	PermissionRules            []PermissionRule                    `json:"permissionRules,omitempty"`
 	TrustedRepoScripts         *RepoScriptTrust                    `json:"trustedRepoScripts,omitempty"`

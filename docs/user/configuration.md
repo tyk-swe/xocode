@@ -111,6 +111,9 @@ tool_call_visibility = "show_all" # show_all, hide_successful, hide_all, or zen
 # owners = { "my-org" = "work" }
 # repos = { "my-org/repo" = "work" }
 
+[vcs]
+# fetch_interval_seconds = 60  (0 disables background remote fetch)
+
 [providers.claude]
 driver = "claude"
 display_name = "Claude Code"
@@ -152,6 +155,8 @@ MY_AGENT_LOG = "warn"
 # Global permission rules can also be managed with `/permissions` in the TUI.
 # [[permission_rules]]
 ```
+
+Background Git fetch runs once per repository and backs off when idle. Set `fetch_interval_seconds = 0` under `[vcs]` to disable it. To fast-forward the clean default branch when it falls behind its upstream, run `xocode project set <id-or-path> --auto-pull`. This is a local opt-in for each project. Run `xocode project set <id-or-path> --clear-auto-pull` to turn it off.
 
 A provider `command` must be a command name found on `PATH` or an absolute path, and relative paths are never resolved against the project directory. `xocode provider add-acp` and `xocode config set providers.<id>.command` turn a relative command into an absolute path from the directory you run them in.
 

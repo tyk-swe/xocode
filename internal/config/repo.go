@@ -382,6 +382,7 @@ type ResolvedProjectSettings struct {
 	DefaultModelSelection  ResolvedSetting[domain.ModelSelection]        `json:"defaultModelSelection"`
 	DefaultUseWorktree     ResolvedSetting[bool]                         `json:"defaultUseWorktree"`
 	DefaultStartFromOrigin ResolvedSetting[bool]                         `json:"defaultStartFromOrigin"`
+	DefaultAutoPull        ResolvedSetting[bool]                         `json:"defaultAutoPull"`
 	WorktreeBaseDir        ResolvedSetting[string]                       `json:"worktreeBaseDir"`
 	WorktreeBranchTemplate ResolvedSetting[string]                       `json:"worktreeBranchTemplate"`
 	WorktreeSubmodules     ResolvedSetting[domain.WorktreeSubmoduleMode] `json:"worktreeSubmodules"`
@@ -505,6 +506,12 @@ func ResolveProjectSettings(globalCfg Config, project domain.Project, repoCfg Re
 		res.DefaultStartFromOrigin = ResolvedSetting[bool]{Value: *repoCfg.DefaultStartFromOrigin, Source: TierRepo}
 	default:
 		res.DefaultStartFromOrigin = ResolvedSetting[bool]{Value: false, Source: TierDefault}
+	}
+
+	if project.DefaultAutoPull != nil {
+		res.DefaultAutoPull = ResolvedSetting[bool]{Value: *project.DefaultAutoPull, Source: TierProject}
+	} else {
+		res.DefaultAutoPull = ResolvedSetting[bool]{Value: false, Source: TierDefault}
 	}
 
 	baseSelection := globalCfg.DefaultModelSelection()
