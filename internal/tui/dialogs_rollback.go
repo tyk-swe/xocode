@@ -191,14 +191,42 @@ func (m Model) openRedo() (Model, tea.Cmd) {
 }
 
 func (m Model) redoRollback(input RedoCheckpointInput) (Model, tea.Cmd) {
-	return operation(m.closeDiff(), "Redoing rollback", func(ctx context.Context, b Backend) (struct{}, error) {
-		return struct{}{}, b.RedoCheckpoint(ctx, input)
-	}, func(m Model, _ struct{}) (Model, tea.Cmd) {
-		return m, tea.Batch(m.loadSnapshotCmd(), m.setToast(toastInfo, "Restored pre-rollback state"))
-	}, func(m Model, _ struct{}, err error) (Model, tea.Cmd) {
-		formatted := formatError(err)
-		m.recordError(formatted)
-		return m.details("Redo failed", formatted), nil
+	threadLabel := m.threadTitle(input.ThreadID)
+	return startOperationWithSpec(m.closeDiff(), operationSpec[struct{}]{
+		title:      "Redoing rollback",
+		submitting: true,
+		run: func(ctx context.Context, b Backend) (struct{}, error) {
+			return struct{}{}, b.RedoCheckpoint(ctx, input)
+		},
+		onSuccessState: func(m Model, _ struct{}, _ bool) (Model, tea.Cmd) {
+			return m, m.loadSnapshotCmd()
+		},
+		onSuccessUI: func(m Model, _ struct{}) (Model, tea.Cmd) {
+			return m, m.setToast(toastInfo, "Restored pre-rollback state")
+		},
+		onFailureUI: func(m Model, _ struct{}, err error) (Model, tea.Cmd) {
+			formatted := formatError(err)
+			m.recordError(formatted)
+			return m.details("Redo failed", formatted), nil
+		},
+		onFailureRecover: func(m Model, _ struct{}, err error) *recoveryItem {
+			formatted := formatError(err)
+			target := cmp.Or(m.threadTitle(input.ThreadID), threadLabel)
+			detail := formatted
+			if target != "" {
+				detail = "Thread: " + target + "\n\n" + formatted
+			}
+			return &recoveryItem{
+				kind:        recoveryKindRollback,
+				title:       "Redoing rollback",
+				target:      target,
+				errText:     formatted,
+				detail:      detail,
+				actionLabel: "inspect",
+				restore:     func(m Model) (Model, tea.Cmd) { return m.details("Redo failed", detail), nil },
+				retry:       func(m Model) (Model, tea.Cmd) { return m.redoRollback(input) },
+			}
+		},
 	})
 }
 

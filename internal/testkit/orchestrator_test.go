@@ -5939,3 +5939,91 @@ func TestCombinedRollbackRedoAndDeferredPruneOnNewRun(t *testing.T) {
 		t.Fatalf("redo after new run err = %v, want ErrRollbackNotAllowed", err)
 	}
 }
+
+func TestRollbackFinishRestoreFailurePreservesRedoSnapshotAndDoesNotRetry(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("read-only directory restore failure requires non-root POSIX permissions")
+	}
+	h := NewScenarioHarness(t)
+	ctx := context.Background()
+	wtPath := filepath.Join(h.TempDir, "wt-rollback-restore-fail")
+	created := h.CreateThread("Rollback restore fail", func(in *orchestrator.CreateThreadInput) {
+		in.CreateWorktree = true
+		in.WorktreePath = wtPath
+	})
+	tid := created.Thread.ID
+	workDir := created.Thread.WorktreePath
+	lockedDir := filepath.Join(workDir, "locked")
+	check.NoError(t, os.MkdirAll(lockedDir, 0o755), "mkdir locked")
+	defer func() { _ = os.Chmod(lockedDir, 0o755) }()
+
+	h.Mock.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"First turn done."}},
+		mock.TurnScript{TextDeltas: []string{"Second turn done."}},
+	)
+	check.NoError(t, os.WriteFile(filepath.Join(lockedDir, "keep.txt"), []byte("v1\n"), 0o644), "write keep v1")
+	r1 := h.Send(tid, "first prompt")
+	h.WaitForRun(tid, *r1.RunID)
+
+	check.NoError(t, os.WriteFile(filepath.Join(lockedDir, "keep.txt"), []byte("v2\n"), 0o644), "write keep v2")
+	check.NoError(t, os.WriteFile(filepath.Join(workDir, "added.txt"), []byte("pre-rollback work\n"), 0o644), "write added.txt")
+	r2 := h.Send(tid, "second prompt")
+	h.WaitForRun(tid, *r2.RunID)
+	waitForSettledEffects(t, h, tid)
+
+	proj, _, err := h.Engine.Threads.GetThreadProjection(ctx, tid)
+	check.NoError(t, err, "get projection")
+	cp1 := proj.Checkpoints[1]
+
+	check.NoError(t, os.Chmod(lockedDir, 0o555), "chmod locked dir read-only")
+
+	_, err = h.Engine.Dispatch(ctx, domain.CheckpointRollbackCommand{
+		BaseCommand:  domain.NewBaseCommand(tid, domain.CmdCheckpointRollback),
+		CheckpointID: cp1.ID,
+		RestoreFiles: true,
+	})
+	check.NoError(t, err, "dispatch rollback")
+
+	settled := h.WaitFor(tid, "rollback settled with failure", func(p domain.ThreadProjection) bool {
+		return p.Thread.RollbackRequestID == nil && p.Thread.RollbackFailure != nil
+	})
+	waitForSettledEffects(t, h, tid)
+
+	if !strings.Contains(settled.Thread.RollbackFailure.Message, "workspace restore failed") {
+		t.Fatalf("RollbackFailure.Message = %q, want workspace restore failed", settled.Thread.RollbackFailure.Message)
+	}
+	if _, statErr := os.Stat(filepath.Join(workDir, "added.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected mid-flight restore to have deleted added.txt before failing, stat err = %v", statErr)
+	}
+
+	effects, err := h.Store.Outbox().ListByThread(ctx, tid, false)
+	check.NoError(t, err, "list outbox effects")
+	var finishAttempts int
+	for _, eff := range effects {
+		if eff.Request.Type == domain.EffectCheckpointRollbackFinish {
+			finishAttempts += eff.AttemptCount
+		}
+	}
+	if finishAttempts != 1 {
+		t.Fatalf("EffectCheckpointRollbackFinish total AttemptCount = %d, want 1", finishAttempts)
+	}
+
+	redoRef, err := checkpoint.RedoRefName(string(tid))
+	check.NoError(t, err, "RedoRefName")
+	hasRedo, err := h.Checkpoints.HasRef(ctx, workDir, redoRef)
+	check.NoError(t, err, "HasRef redo")
+	if !hasRedo {
+		t.Fatalf("expected redo ref %s to exist after restore failure", redoRef)
+	}
+
+	showAdded := exec.CommandContext(ctx, "git", "show", redoRef+":added.txt")
+	showAdded.Dir = workDir
+	out, err := showAdded.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git show %s:added.txt failed (redo snapshot overwritten?): %v\n%s", redoRef, err, string(out))
+	}
+	if string(out) != "pre-rollback work\n" {
+		t.Fatalf("redo snapshot added.txt = %q, want %q", string(out), "pre-rollback work\n")
+	}
+}

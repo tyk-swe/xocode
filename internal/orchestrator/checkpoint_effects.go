@@ -646,6 +646,12 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 	}
 	failID := domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID))
 	failRollback := func(msg string) error {
+		if eff.Request.ShouldRestoreConversation() {
+			_, err := w.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
+				return w.abandonRollback(change, msg)
+			})
+			return err
+		}
 		_, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackFailCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: failID,
@@ -656,6 +662,12 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 			Message:   msg,
 		})
 		return err
+	}
+	failOrCancel := func(prefix string, err error) error {
+		if ctx.Err() != nil {
+			return err
+		}
+		return failRollback(fmt.Sprintf("%s: %v", prefix, err))
 	}
 
 	targetCP := findCheckpoint(&proj, *eff.Request.CheckpointID)
@@ -695,22 +707,22 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 		if snapshot && eff.Request.RestoreFiles {
 			if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
 				if _, err := w.checkpoints.CaptureRedoMulti(ctx, repos, string(proj.Thread.ID)); err != nil {
-					return fmt.Errorf("pre-rollback redo snapshot failed: %w", err)
+					return failOrCancel("pre-rollback redo snapshot failed", err)
 				}
 				if ref, refErr := checkpoint.RedoRefName(string(proj.Thread.ID)); refErr == nil {
 					redoRef = domain.CheckpointRef(ref)
 				}
 				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref)); err != nil {
-					return fmt.Errorf("workspace restore failed: %w", err)
+					return failOrCancel("workspace restore failed", err)
 				}
 			} else {
 				captured, err := w.checkpoints.CaptureRedo(ctx, cwd, string(proj.Thread.ID))
 				if err != nil {
-					return fmt.Errorf("pre-rollback redo snapshot failed: %w", err)
+					return failOrCancel("pre-rollback redo snapshot failed", err)
 				}
 				redoRef = domain.CheckpointRef(captured.Ref)
 				if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
-					return fmt.Errorf("workspace restore failed: %w", err)
+					return failOrCancel("workspace restore failed", err)
 				}
 			}
 		}

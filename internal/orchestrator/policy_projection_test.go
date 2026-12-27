@@ -1541,3 +1541,19 @@ func TestCommandPolicyMaxRuntimeModeCeiling(t *testing.T) {
 		}
 	}
 }
+
+func TestIsRetryableEffectErrorDisablesRollbackFinishAndRedoRetries(t *testing.T) {
+	t.Parallel()
+	genericErr := errors.New("workspace restore failed")
+	for _, effType := range []domain.OutboxEffectType{
+		domain.EffectCheckpointRollbackFinish,
+		domain.EffectCheckpointRedo,
+	} {
+		eff := domain.OutboxEffect{
+			Request: domain.OutboxEffectRequest{Type: effType},
+		}
+		if isRetryableEffectError(eff, genericErr) {
+			t.Fatalf("expected %s to be non-retryable", effType)
+		}
+	}
+}

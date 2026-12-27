@@ -319,6 +319,8 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 		domain.EffectProviderTurnInterrupt,
 		domain.EffectRuntimeRequestRespond,
 		domain.EffectProviderThreadRollback,
+		domain.EffectCheckpointRollbackFinish,
+		domain.EffectCheckpointRedo,
 		domain.EffectThreadTitleGenerate,
 		domain.EffectLifecycleHookRun:
 		return false
