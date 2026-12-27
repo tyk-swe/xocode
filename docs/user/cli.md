@@ -168,6 +168,7 @@ Use `--project <id-or-path>` or `--thread <id>` to select the workspace. The def
 xocode pr search [query] [--state <state>] [--limit <n>] [--cursor <n>]
 xocode pr show <pr> [--include body,comments,threads,diff] [--cursor <n>]
 xocode pr diff <pr>
+xocode pr checkout <number-or-url> [--branch <branch>] [--title <title>]
 xocode pr create --title <title> [--body <text>] [--head <branch>] [--base <branch>] [--draft] [--label <name>]
 xocode pr update <pr> [--title <title>] [--body <text>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
 xocode pr comment <pr> --body <text> [--review-thread <id>]
@@ -189,10 +190,15 @@ xocode issue comment <issue> --body <text> [--internal] [--tracker <name>] [--sc
 xocode issue transition <issue> --state <state> [--tracker <name>] [--scope <key>]
 xocode issue linked --thread <id>
 xocode issue link|unlink <issue> --thread <id>
+xocode git run [commit|commit_push|commit_push_pr] [--branch <branch>] [--auto-branch] [-m <message>] [--base <base>] [--title <title>] [--body <body>] [--draft] [--allow-push-hooks] [--allow-base-push]
 xocode git commit-message [--staged] [--project <id-or-path> | --thread <id>]       (aliases: commit-msg, commit)
 xocode git branch-name [description] [--project <id-or-path> | --thread <id>]       (alias: branch)
 xocode git pr-copy [--base <branch>] [--head <ref>] [--project <id-or-path> | --thread <id>]
 ```
+
+By default, `xocode git run` stages all changes, commits them, pushes the branch, and opens a pull request. Choose `commit` or `commit_push` to stop earlier. Review local push hooks before retrying with `--allow-push-hooks`.
+
+Use `xocode pr checkout` to open a pull request in a dedicated thread worktree. Run the command again to fast-forward a clean checkout. Both actions are available in the TUI under `/prs`.
 
 See [Pull requests, checks and issues](./source-control.md).
 

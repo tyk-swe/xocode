@@ -25,6 +25,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/service"
@@ -406,6 +407,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "project_relocate_conflict"
 			case errors.Is(err, os.ErrExist):
 				result.Code = "already_exists"
+			case errors.Is(err, forge.ErrPushHooksApprovalRequired):
+				result.Code = "push_hooks_approval_required"
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")

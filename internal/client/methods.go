@@ -521,6 +521,14 @@ func (c *Client) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRR
 	return rpc.PullRequest.Invoke(ctx, c, in)
 }
 
+func (c *Client) RunStackedGitAction(ctx context.Context, in forge.StackedGitRequest) (forge.StackedGitResult, error) {
+	return rpc.RunStackedGitAction.Invoke(ctx, c, in)
+}
+
+func (c *Client) CheckoutPullRequest(ctx context.Context, in forge.PRCheckoutRequest) (forge.PRCheckoutResult, error) {
+	return rpc.CheckoutPullRequest.Invoke(ctx, c, in)
+}
+
 func (c *Client) GenerateCopy(ctx context.Context, in app.CopyRequest) (app.CopyResult, error) {
 	return rpc.GenerateCopy.Invoke(ctx, c, in)
 }

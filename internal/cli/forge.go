@@ -20,6 +20,7 @@ import (
 var prSubcommandShort = map[string]string{
 	"search":       "Search pull requests",
 	"show":         "Show pull request details",
+	"checkout":     "Check out a pull request into a thread worktree",
 	"create":       "Create a pull request",
 	"update":       "Update a pull request",
 	"review":       "Submit a pull request review",
@@ -86,7 +87,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 	var flags workspaceFlags
 	flags.bind(root)
 	checks := &cobra.Command{Use: "checks", Short: "Inspect check results, logs and reruns"}
-	root.AddCommand(checks)
+	root.AddCommand(checks, newPRCheckoutCmd(st, &flags))
 	for _, name := range []string{"search", "show", "create", "update", "review", "comment", "resolve", "unresolve", "merge", "merge-stack", "rebase-stack", "linked", "link", "unlink", "watch", "unwatch", "guide", "generate", "diff", "checks", "logs", "rerun"} {
 		var in forge.PRRequest
 		var title, body, until string
@@ -207,6 +208,51 @@ func newPRCmd(st *rootState) *cobra.Command {
 		}
 	}
 	return root
+}
+
+func newPRCheckoutCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
+	var title, branch string
+	cmd := &cobra.Command{
+		Use:   "checkout <number-or-url>",
+		Short: prSubcommandShort["checkout"],
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				target, err := flags.resolve(ctx, a)
+				if err != nil {
+					return err
+				}
+				res, err := a.CheckoutPullRequest(ctx, forge.PRCheckoutRequest{
+					Target: target,
+					PR:     args[0],
+					Title:  title,
+					Branch: branch,
+				})
+				if err != nil {
+					return err
+				}
+				if st.asJSON {
+					return st.writeJSON(cmd, res)
+				}
+				verb := "Checked out"
+				if res.Refreshed {
+					verb = "Refreshed"
+				}
+				out := cmd.OutOrStdout()
+				fmt.Fprintf(out, "%s PR #%d (%s)\n", verb, res.PRNumber, res.PRURL)
+				fmt.Fprintf(out, "Thread: %s\n", res.ThreadID)
+				fmt.Fprintf(out, "Worktree: %s\n", res.WorktreePath)
+				fmt.Fprintf(out, "Branch: %s\n", res.Branch)
+				if res.Upstream != "" {
+					fmt.Fprintf(out, "Upstream: %s\n", res.Upstream)
+				}
+				return nil
+			})
+		},
+	}
+	cmd.Flags().StringVar(&title, "title", "", "Custom title for the created thread")
+	cmd.Flags().StringVar(&branch, "branch", "", "Local branch name to check out")
+	return cmd
 }
 
 func writePRResult(st *rootState, cmd *cobra.Command, action string, result forge.PRResult) error {

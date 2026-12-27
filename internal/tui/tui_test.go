@@ -96,6 +96,10 @@ type fakeBackend struct {
 	sessionToolApprovals []domain.SessionToolApproval
 	peerLinks            []domain.PeerLink
 	peerLinksErr         error
+	stackedGitFn         func(forge.StackedGitRequest) (forge.StackedGitResult, error)
+	prCheckoutFn         func(forge.PRCheckoutRequest) (forge.PRCheckoutResult, error)
+	stackedGitCalls      []forge.StackedGitRequest
+	prCheckoutCalls      []forge.PRCheckoutRequest
 
 	sentMessages               []SendMessageInput
 	interruptedRuns            []domain.RunID
@@ -6542,6 +6546,28 @@ func (f *fakeBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forg
 		return forge.PRResult{PR: &pr}, nil
 	}
 	return forge.PRResult{PublishedComments: f.published, PublishedBody: f.prPublishedBody}, f.prErr
+}
+
+func (f *fakeBackend) RunStackedGitAction(_ context.Context, in forge.StackedGitRequest) (forge.StackedGitResult, error) {
+	f.mu.Lock()
+	f.stackedGitCalls = append(f.stackedGitCalls, in)
+	fn := f.stackedGitFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return forge.StackedGitResult{Action: in.Action, Outcome: "completed"}, nil
+}
+
+func (f *fakeBackend) CheckoutPullRequest(_ context.Context, in forge.PRCheckoutRequest) (forge.PRCheckoutResult, error) {
+	f.mu.Lock()
+	f.prCheckoutCalls = append(f.prCheckoutCalls, in)
+	fn := f.prCheckoutFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(in)
+	}
+	return forge.PRCheckoutResult{PRURL: in.PR}, nil
 }
 
 func (f *fakeBackend) Issue(_ context.Context, in forge.IssueRequest) (forge.IssueResult, error) {

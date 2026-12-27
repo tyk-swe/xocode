@@ -176,6 +176,52 @@ func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
 	return strings.TrimSpace(b.String())
 }
 
+func formatStackedGitResult(r forge.StackedGitResult) string {
+	var b strings.Builder
+	writeField(&b, "Action", string(r.Action))
+	writeField(&b, "Outcome", cmp.Or(r.Outcome, "completed"))
+	writeField(&b, "Branch", r.Branch)
+	writeField(&b, "Base", r.BaseBranch)
+	writeField(&b, "Commit", r.CommitSHA)
+	writeField(&b, "PR", r.PRURL)
+	if len(r.Phases) > 0 {
+		fmt.Fprintf(&b, "\nPhases\n")
+		for _, phase := range r.Phases {
+			line := fmt.Sprintf("- %s: %s", phase.Phase, phase.Status)
+			if phase.Detail != "" {
+				line += " (" + phase.Detail + ")"
+			}
+			fmt.Fprintln(&b, line)
+		}
+	}
+	if len(r.UnapprovedHooks) > 0 {
+		fmt.Fprintf(&b, "\nUnapproved push hooks\n")
+		for _, hook := range r.UnapprovedHooks {
+			fmt.Fprintf(&b, "- %s\n", hook.Describe())
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatPRCheckoutResult(r forge.PRCheckoutResult) string {
+	var b strings.Builder
+	status := "Created worktree"
+	if r.Refreshed {
+		status = "Refreshed worktree"
+	}
+	writeField(&b, "Status", status)
+	writeField(&b, "PR", fmt.Sprintf("#%d %s", r.PRNumber, r.PRURL))
+	writeField(&b, "Thread", string(r.ThreadID))
+	writeField(&b, "Title", r.ThreadTitle)
+	writeField(&b, "Worktree", r.WorktreePath)
+	writeField(&b, "Branch", r.Branch)
+	writeField(&b, "Upstream", r.Upstream)
+	if r.IsCrossRepository {
+		writeField(&b, "Source", "cross-repository fork")
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func formatPRGuide(rec *store.PRGuideRecord, stale bool) string {
 	var b strings.Builder
 	if rec.Repository != "" && rec.Number > 0 {

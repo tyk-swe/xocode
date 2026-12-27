@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
@@ -137,6 +138,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrProjectRelocateConflict, msg)
 		case "already_exists":
 			return out.Value, fmt.Errorf("%w: %s", os.ErrExist, out.Error)
+		case "push_hooks_approval_required":
+			msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPushHooksApprovalRequired.Error()), ": ")
+			if msg == "" {
+				return out.Value, forge.ErrPushHooksApprovalRequired
+			}
+			return out.Value, fmt.Errorf("%w: %s", forge.ErrPushHooksApprovalRequired, msg)
 		}
 		return out.Value, errors.New(out.Error)
 	}
