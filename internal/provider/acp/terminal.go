@@ -83,6 +83,7 @@ type boundedTerminalBuffer struct {
 	mu        sync.Mutex
 	limit     int
 	buf       []byte
+	writeIdx  int
 	truncated bool
 }
 
@@ -98,17 +99,46 @@ func (b *boundedTerminalBuffer) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	if len(p) >= b.limit {
-		trimmed := trimLeadingUTF8(p[len(p)-b.limit:])
-		b.buf = append(b.buf[:0], trimmed...)
+		if cap(b.buf) < b.limit {
+			b.buf = make([]byte, b.limit)
+		} else {
+			b.buf = b.buf[:b.limit]
+		}
+		copy(b.buf, p[len(p)-b.limit:])
+		b.writeIdx = 0
 		b.truncated = true
 		return len(p), nil
 	}
-	b.buf = append(b.buf, p...)
-	if len(b.buf) > b.limit {
-		overflow := len(b.buf) - b.limit
-		trimmed := trimLeadingUTF8(b.buf[overflow:])
-		b.buf = append(b.buf[:0], trimmed...)
+	if !b.truncated && len(b.buf)+len(p) <= b.limit {
+		b.buf = append(b.buf, p...)
+		if len(b.buf) == b.limit {
+			b.writeIdx = 0
+		} else {
+			b.writeIdx = len(b.buf)
+		}
+		return len(p), nil
+	}
+	if !b.truncated {
+		if len(b.buf) < b.limit {
+			if cap(b.buf) >= b.limit {
+				b.buf = b.buf[:b.limit]
+			} else {
+				full := make([]byte, b.limit)
+				copy(full, b.buf)
+				b.buf = full
+			}
+		}
 		b.truncated = true
+	}
+	n := copy(b.buf[b.writeIdx:], p)
+	if n < len(p) {
+		copy(b.buf, p[n:])
+		b.writeIdx = len(p) - n
+	} else {
+		b.writeIdx += n
+		if b.writeIdx == b.limit {
+			b.writeIdx = 0
+		}
 	}
 	return len(p), nil
 }
@@ -116,7 +146,17 @@ func (b *boundedTerminalBuffer) Write(p []byte) (int, error) {
 func (b *boundedTerminalBuffer) snapshot() (string, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return string(b.buf), b.truncated
+
+	if !b.truncated {
+		return string(b.buf), false
+	}
+	if b.writeIdx == 0 {
+		return string(trimLeadingUTF8(b.buf)), true
+	}
+	out := make([]byte, len(b.buf))
+	tail := copy(out, b.buf[b.writeIdx:])
+	copy(out[tail:], b.buf[:b.writeIdx])
+	return string(trimLeadingUTF8(out)), true
 }
 
 func trimLeadingUTF8(data []byte) []byte {
