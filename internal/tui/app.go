@@ -77,6 +77,7 @@ type Model struct {
 	workspaceGit               WorkspaceGit
 	clipboardWriter            func(context.Context, string) error
 	browserOpener              func(string) error
+	offlineTriage              OfflineTriageBuilder
 	ctx                        context.Context
 	palette                    ui.Palette
 	themeMode                  string
@@ -234,6 +235,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		workspaceGit:       cfg.workspaceGit,
 		clipboardWriter:    cfg.clipboardWriter,
 		browserOpener:      cfg.browserOpener,
+		offlineTriage:      cfg.offlineTriage,
 		ctx:                cfg.ctx,
 		palette:            palette,
 		themeMode:          themeMode,
@@ -1827,7 +1829,7 @@ func (m Model) retryActiveThread() (Model, tea.Cmd) {
 
 func (m Model) activeAdditionalDirs() []string {
 	if m.draftMode {
-		return nil
+		return m.draft.AdditionalDirs
 	}
 	if m.activeProj != nil {
 		return m.activeProj.Thread.AdditionalDirs

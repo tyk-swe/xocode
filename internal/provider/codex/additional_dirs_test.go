@@ -44,4 +44,14 @@ func TestCodexSandboxPolicyObjectWritableRoots(t *testing.T) {
 	if _, hasRoots := full["writableRoots"]; hasRoots {
 		t.Fatalf("expected dangerFullAccess to omit writableRoots, got %#v", full)
 	}
+
+	triageScratch := codexSandboxPolicyObject("workspace-write", "/home/user/.xocode/scratch/thread-1", []string{"/tmp/xocode-triage-123"})
+	triageRoots, ok := triageScratch["writableRoots"].([]string)
+	if !ok {
+		t.Fatalf("expected []string writableRoots for triage scratch thread, got %T (%#v)", triageScratch["writableRoots"], triageScratch["writableRoots"])
+	}
+	wantTriage := []string{"/home/user/.xocode/scratch/thread-1", "/tmp/xocode-triage-123"}
+	if !slices.Equal(triageRoots, wantTriage) {
+		t.Fatalf("expected triage writableRoots %v, got %v", wantTriage, triageRoots)
+	}
 }

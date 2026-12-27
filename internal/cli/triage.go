@@ -5,13 +5,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -74,8 +77,13 @@ func newTriageCmd(st *rootState) *cobra.Command {
 				launcher = defaultTriageLauncher
 			}
 
+			localProviders := loadLocalTriageProviders(st)
+
 			if st.asJSON {
-				plan, _ := resolveTriageAgent(agentFlag, bundle, lookPath)
+				plan, _, err := resolveTriageAgent(agentFlag, localProviders, lookPath)
+				if err != nil {
+					return err
+				}
 				return st.writeJSON(cmd, triageJSONResult{
 					Bundle:        bundle,
 					DetectedAgent: plan.Name,
@@ -91,7 +99,11 @@ func newTriageCmd(st *rootState) *cobra.Command {
 				return nil
 			}
 
-			plan, found := resolveTriageAgent(agentFlag, bundle, lookPath)
+			plan, found, err := resolveTriageAgent(agentFlag, localProviders, lookPath)
+			if err != nil {
+				writeTriageManualNextSteps(out, bundle)
+				return err
+			}
 			if !found {
 				if trimmed := strings.TrimSpace(agentFlag); trimmed != "" {
 					writeTriageManualNextSteps(out, bundle)
@@ -141,6 +153,9 @@ func prepareTriageBundle(cmd *cobra.Command, st *rootState) (app.TriageBundle, e
 		return prepErr
 	})
 	if err == nil {
+		if strings.TrimSpace(st.envName) != "" {
+			return app.MaterializeTriageBundle(bundle)
+		}
 		return bundle, nil
 	}
 	if strings.TrimSpace(st.envName) != "" {
@@ -154,19 +169,32 @@ func prepareTriageBundle(cmd *cobra.Command, st *rootState) (app.TriageBundle, e
 	return app.BuildOfflineTriageBundle(cmd.Context(), homeDir, input, err)
 }
 
-func resolveTriageAgent(agentFlag string, bundle app.TriageBundle, lookPath TriageLookPath) (triageAgentPlan, bool) {
+func loadLocalTriageProviders(st *rootState) map[domain.ProviderInstanceID]config.ProviderInstanceConfig {
+	homeDir, err := st.effectiveHomeDir()
+	if err != nil {
+		return nil
+	}
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		cfg = config.DefaultConfig(homeDir)
+	}
+	return cfg.Providers
+}
+
+func resolveTriageAgent(agentFlag string, providers map[domain.ProviderInstanceID]config.ProviderInstanceConfig, lookPath TriageLookPath) (triageAgentPlan, bool, error) {
 	if trimmed := strings.TrimSpace(agentFlag); trimmed != "" {
-		return resolveExplicitTriageAgent(trimmed, bundle, lookPath)
+		return resolveExplicitTriageAgent(trimmed, providers, lookPath)
 	}
 
 	for _, candidate := range []string{"claude", "codex"} {
 		if path, err := lookPath(candidate); err == nil {
-			return triageAgentPlan{Name: candidate, Command: path}, true
+			return triageAgentPlan{Name: candidate, Command: path}, true, nil
 		}
 	}
 
-	for _, p := range bundle.Summary.Config.Providers {
-		if !p.Enabled || p.Driver == domain.DriverMock {
+	for _, id := range slices.Sorted(maps.Keys(providers)) {
+		p := providers[id]
+		if !p.IsEnabled() || p.Driver == domain.DriverMock || p.Driver.SpeaksACP() {
 			continue
 		}
 		command := strings.TrimSpace(p.Command)
@@ -175,20 +203,27 @@ func resolveTriageAgent(agentFlag string, bundle app.TriageBundle, lookPath Tria
 		}
 		if path, err := lookPath(command); err == nil {
 			return triageAgentPlan{
-				Name:    cmp.Or(string(p.InstanceID), command),
+				Name:    cmp.Or(string(id), command),
 				Command: path,
 				Args:    append([]string(nil), p.Args...),
-			}, true
+			}, true, nil
 		}
 	}
 
-	return triageAgentPlan{}, false
+	return triageAgentPlan{}, false, nil
 }
 
-func resolveExplicitTriageAgent(agent string, bundle app.TriageBundle, lookPath TriageLookPath) (triageAgentPlan, bool) {
-	for _, p := range bundle.Summary.Config.Providers {
-		if !strings.EqualFold(string(p.InstanceID), agent) {
+func resolveExplicitTriageAgent(agent string, providers map[domain.ProviderInstanceID]config.ProviderInstanceConfig, lookPath TriageLookPath) (triageAgentPlan, bool, error) {
+	for _, id := range slices.Sorted(maps.Keys(providers)) {
+		if !strings.EqualFold(string(id), agent) {
 			continue
+		}
+		p := providers[id]
+		if p.Driver.SpeaksACP() {
+			return triageAgentPlan{}, false, fmt.Errorf("provider %q uses ACP driver %q, which cannot be launched as an interactive triage CLI; use an interactive CLI such as claude or codex, or run with --bundle-only", id, p.Driver)
+		}
+		if p.Driver == domain.DriverMock {
+			return triageAgentPlan{}, false, fmt.Errorf("provider %q uses mock driver %q and cannot be launched as a triage CLI", id, p.Driver)
 		}
 		command := strings.TrimSpace(p.Command)
 		if command == "" {
@@ -204,18 +239,18 @@ func resolveExplicitTriageAgent(agent string, bundle app.TriageBundle, lookPath 
 		}
 		if path, err := lookPath(command); err == nil {
 			return triageAgentPlan{
-				Name:    string(p.InstanceID),
+				Name:    string(id),
 				Command: path,
 				Args:    append([]string(nil), p.Args...),
-			}, true
+			}, true, nil
 		}
-		return triageAgentPlan{}, false
+		return triageAgentPlan{}, false, nil
 	}
 
 	if path, err := lookPath(agent); err == nil {
-		return triageAgentPlan{Name: agent, Command: path}, true
+		return triageAgentPlan{Name: agent, Command: path}, true, nil
 	}
-	return triageAgentPlan{}, false
+	return triageAgentPlan{}, false, nil
 }
 
 func writeTriageBundleSummary(out io.Writer, bundle app.TriageBundle) {

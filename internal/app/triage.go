@@ -146,6 +146,13 @@ type TriageDiagnosticSummary struct {
 	LocalPaths   TriageLocalPaths     `json:"localPaths"`
 }
 
+type TriageBundleFiles struct {
+	Playbook string `json:"playbook,omitempty"`
+	Context  string `json:"context,omitempty"`
+	Summary  string `json:"summary,omitempty"`
+	Prompt   string `json:"prompt,omitempty"`
+}
+
 type TriageBundle struct {
 	Dir          string                  `json:"dir"`
 	PlaybookPath string                  `json:"playbookPath"`
@@ -154,6 +161,7 @@ type TriageBundle struct {
 	PromptPath   string                  `json:"promptPath"`
 	Prompt       string                  `json:"prompt"`
 	Summary      TriageDiagnosticSummary `json:"summary"`
+	Files        *TriageBundleFiles      `json:"files,omitempty"`
 }
 
 var (
@@ -289,6 +297,7 @@ func TriageBundleForTUI(bundle TriageBundle) tui.TriageBundle {
 		SummaryPath:  bundle.SummaryPath,
 		PromptPath:   bundle.PromptPath,
 		Prompt:       bundle.Prompt,
+		Offline:      bundle.Summary.Offline,
 	}
 }
 
@@ -533,6 +542,15 @@ func redactDoctorReport(report DoctorReport, redact func(string) string) DoctorR
 		}
 		out.Host.Warnings = warnings
 	}
+
+	out.Processes.Error = redact(report.Processes.Error)
+	if len(report.Processes.Processes) > 0 {
+		procs := slices.Clone(report.Processes.Processes)
+		for i := range procs {
+			procs[i].Command = redact(procs[i].Command)
+		}
+		out.Processes.Processes = procs
+	}
 	return out
 }
 
@@ -710,6 +728,77 @@ func writeTriageBundle(summary TriageDiagnosticSummary) (TriageBundle, error) {
 		PromptPath:   promptPath,
 		Prompt:       promptText,
 		Summary:      summary,
+		Files: &TriageBundleFiles{
+			Playbook: TriagePlaybook,
+			Context:  contextMD,
+			Summary:  string(rawSummary),
+			Prompt:   promptText,
+		},
+	}, nil
+}
+
+func MaterializeTriageBundle(bundle TriageBundle) (TriageBundle, error) {
+	dir, err := os.MkdirTemp("", "xocode-triage-*")
+	if err != nil {
+		return TriageBundle{}, fmt.Errorf("create local triage bundle directory: %w", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return TriageBundle{}, fmt.Errorf("restrict local triage bundle directory permissions: %w", err)
+	}
+
+	playbookPath := filepath.Join(dir, triagePlaybookFilename)
+	summaryPath := filepath.Join(dir, triageSummaryFilename)
+	contextPath := filepath.Join(dir, triageContextFilename)
+	promptPath := filepath.Join(dir, triagePromptFilename)
+
+	playbook := TriagePlaybook
+	var summaryRaw, contextMD string
+	if bundle.Files != nil {
+		if bundle.Files.Playbook != "" {
+			playbook = bundle.Files.Playbook
+		}
+		summaryRaw = bundle.Files.Summary
+		contextMD = bundle.Files.Context
+	}
+	if summaryRaw == "" {
+		raw, err := json.MarshalIndent(bundle.Summary, "", "  ")
+		if err != nil {
+			return TriageBundle{}, fmt.Errorf("marshal diagnostic summary: %w", err)
+		}
+		summaryRaw = string(append(raw, '\n'))
+	}
+	if contextMD == "" {
+		contextMD = renderTriageContextMarkdown(bundle.Summary)
+	}
+	promptText := buildTriagePrompt(dir, playbookPath, contextPath, summaryPath, bundle.Summary)
+
+	if err := os.WriteFile(playbookPath, []byte(playbook), 0o600); err != nil {
+		return TriageBundle{}, fmt.Errorf("write local triage playbook: %w", err)
+	}
+	if err := os.WriteFile(summaryPath, []byte(summaryRaw), 0o600); err != nil {
+		return TriageBundle{}, fmt.Errorf("write local diagnostic summary: %w", err)
+	}
+	if err := os.WriteFile(contextPath, []byte(contextMD), 0o600); err != nil {
+		return TriageBundle{}, fmt.Errorf("write local diagnostic context: %w", err)
+	}
+	if err := os.WriteFile(promptPath, []byte(promptText), 0o600); err != nil {
+		return TriageBundle{}, fmt.Errorf("write local triage prompt: %w", err)
+	}
+
+	return TriageBundle{
+		Dir:          dir,
+		PlaybookPath: playbookPath,
+		ContextPath:  contextPath,
+		SummaryPath:  summaryPath,
+		PromptPath:   promptPath,
+		Prompt:       promptText,
+		Summary:      bundle.Summary,
+		Files: &TriageBundleFiles{
+			Playbook: playbook,
+			Context:  contextMD,
+			Summary:  summaryRaw,
+			Prompt:   promptText,
+		},
 	}, nil
 }
 

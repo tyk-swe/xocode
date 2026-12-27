@@ -99,8 +99,9 @@ type (
 		err    error
 	}
 	triagePreparedMsg struct {
-		bundle TriageBundle
-		err    error
+		bundle  TriageBundle
+		offline bool
+		err     error
 	}
 	threadLoadedMsg struct {
 		threadID   domain.ThreadID
@@ -423,10 +424,31 @@ func (m Model) signalProcessCmd(pid int, startTimeMs int64, sig proc.SignalKind)
 }
 
 func (m Model) prepareTriageCmd() tea.Cmd {
-	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		bundle, err := b.PrepareTriage(ctx)
-		return triagePreparedMsg{bundle: bundle, err: err}
-	})
+	backend, ctx := m.backend, m.ctx
+	offlineBuilder := m.offlineTriage
+	homeDir := m.defaultConfig.HomeDir
+	connected := backend != nil && m.connState == ConnectionConnected
+	return func() tea.Msg {
+		var backendErr error
+		if connected {
+			bundle, err := backend.PrepareTriage(ctx)
+			if err == nil {
+				return triagePreparedMsg{bundle: bundle, offline: bundle.Offline}
+			}
+			backendErr = err
+		} else {
+			backendErr = errors.New("triage unavailable without a connected backend")
+		}
+		if offlineBuilder != nil {
+			bundle, offlineErr := offlineBuilder(ctx, homeDir, backendErr)
+			if offlineErr == nil {
+				bundle.Offline = true
+				return triagePreparedMsg{bundle: bundle, offline: true}
+			}
+			return triagePreparedMsg{err: offlineErr}
+		}
+		return triagePreparedMsg{err: backendErr}
+	}
 }
 
 func (m Model) loadThreadCmd(threadID domain.ThreadID) tea.Cmd {

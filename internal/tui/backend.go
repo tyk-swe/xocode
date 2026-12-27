@@ -94,6 +94,7 @@ type CreateThreadInput struct {
 	WorktreeSet     bool
 	Branch          string
 	BaseRef         string
+	AdditionalDirs  []string
 	InitialMessage  string
 	AttachmentPaths []string
 }
@@ -272,7 +273,10 @@ type TriageBundle struct {
 	SummaryPath  string `json:"summaryPath"`
 	PromptPath   string `json:"promptPath"`
 	Prompt       string `json:"prompt"`
+	Offline      bool   `json:"offline,omitempty"`
 }
+
+type OfflineTriageBuilder func(ctx context.Context, homeDir string, startupErr error) (TriageBundle, error)
 
 type DoctorResourceWarning struct {
 	Resource string `json:"resource"`
@@ -404,6 +408,7 @@ type modelConfig struct {
 	getenv           func(string) string
 	clipboardWriter  func(context.Context, string) error
 	browserOpener    func(string) error
+	offlineTriage    OfflineTriageBuilder
 	historyPath      string
 	draftsPath       string
 }
@@ -489,5 +494,13 @@ func WithHistoryPath(path string) Option {
 func WithDraftsPath(path string) Option {
 	return func(c *modelConfig) {
 		c.draftsPath = path
+	}
+}
+
+func WithOfflineTriageBuilder(fn OfflineTriageBuilder) Option {
+	return func(c *modelConfig) {
+		if fn != nil {
+			c.offlineTriage = fn
+		}
 	}
 }

@@ -175,7 +175,7 @@ func (m Model) applyDoctorLoaded(msg doctorLoadedMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) startTriage() (Model, tea.Cmd) {
-	if m.backend == nil {
+	if m.backend == nil && m.offlineTriage == nil {
 		return m, m.setToast(toastError, "Triage unavailable without a connected backend")
 	}
 	return m, tea.Batch(
@@ -188,13 +188,68 @@ func (m Model) applyTriagePrepared(msg triagePreparedMsg) (Model, tea.Cmd) {
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext("Triage failed", msg.err))
 	}
-	next, cmd := m.scratchDraft("Triage diagnostics")
-	next = next.withComposer(next.composer.SetValue(msg.bundle.Prompt))
-	toast := "Triage bundle ready · review and send"
-	if strings.TrimSpace(msg.bundle.Dir) != "" {
-		toast = fmt.Sprintf("Triage bundle ready (%s) · review and send", msg.bundle.Dir)
+	if msg.offline || msg.bundle.Offline {
+		return m.showOfflineTriageBundle(msg.bundle)
 	}
-	return next, tea.Batch(cmd, next.setToast(toastSuccess, toast))
+	hadDraft := !m.composer.Empty()
+	if hadDraft {
+		m = m.withComposer(m.composer.StashDraft())
+	}
+	next, cmd := m.scratchDraft("Triage diagnostics")
+	var syncCmd tea.Cmd
+	if dir := strings.TrimSpace(msg.bundle.Dir); dir != "" {
+		next.draft.AdditionalDirs = []string{dir}
+		syncCmd = next.syncWorkspaceRoot()
+	}
+	next = next.stashAndSetComposer(msg.bundle.Prompt)
+	toast := "Triage bundle ready · review and send"
+	if dir := strings.TrimSpace(msg.bundle.Dir); dir != "" {
+		toast = fmt.Sprintf("Triage bundle ready (%s) · review and send", dir)
+	}
+	if hadDraft {
+		toast += " · previous draft stashed"
+	}
+	return next, tea.Batch(cmd, syncCmd, next.setToast(toastSuccess, toast))
+}
+
+func (m Model) showOfflineTriageBundle(bundle TriageBundle) (Model, tea.Cmd) {
+	next := m.openText("Offline triage bundle", dialog.Large, func(m Model, width int) []string {
+		label, value := ui.Fg(m.palette.Muted), ui.Fg(m.palette.Text)
+		heading := ui.Fg(m.palette.Muted).Bold(true)
+		lines := []string{
+			value.Render("Backend unavailable. Generated a redacted diagnostic bundle locally."),
+			"",
+			heading.Render("Bundle files"),
+		}
+		addRow := func(name, path string) {
+			if strings.TrimSpace(path) == "" {
+				return
+			}
+			prefix := fmt.Sprintf("%-*s", statusLabelWidth, ui.Truncate(name, statusLabelWidth-1))
+			for part := range strings.SplitSeq(ansi.Wrap(oneLine(path), max(width-statusLabelWidth, 1), ""), "\n") {
+				lines = append(lines, label.Render(prefix)+value.Render(part))
+				prefix = strings.Repeat(" ", statusLabelWidth)
+			}
+		}
+		addRow("Directory", bundle.Dir)
+		addRow("Context", bundle.ContextPath)
+		addRow("Summary JSON", bundle.SummaryPath)
+		addRow("Playbook", bundle.PlaybookPath)
+		addRow("Prompt", bundle.PromptPath)
+		lines = append(lines,
+			"",
+			heading.Render("Next steps"),
+			value.Render("1. Review diagnostic-context.md and confirm no sensitive data is present."),
+			value.Render("2. Run `xocode triage` in a terminal to launch a local agent CLI."),
+			value.Render("3. Or open a GitHub issue at https://github.com/tyk-swe/xocode/issues/new and attach diagnostic-context.md."),
+		)
+		return lines
+	})
+	toast := "Offline triage bundle ready · run `xocode triage` to continue"
+	if dir := strings.TrimSpace(bundle.Dir); dir != "" {
+		toast = fmt.Sprintf("Offline triage bundle ready (%s) · run `xocode triage` to continue", dir)
+	}
+	return next, next.setToast(toastWarn, toast)
 }
 
 func doctorBody(m Model, width int) []string {
