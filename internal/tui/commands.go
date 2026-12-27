@@ -780,10 +780,14 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.EditorOpen:
 		return m.openEditor(sc.Raw)
 	case keymap.ComposerEditor:
+		var deleteCmd tea.Cmd
 		if sc.Name != "" {
+			prevPaths := m.composer.TempSecretPaths()
 			m = m.withComposer(m.composer.Restore(sc.draft.WithEditedText(sc.Raw)))
+			deleteCmd = m.deleteTempSecretsCmd(removedTempSecretPaths(prevPaths, m.composer.TempSecretPaths()))
 		}
-		return m.openComposerEditor()
+		m, openCmd := m.openComposerEditor()
+		return m, tea.Batch(deleteCmd, openCmd)
 	case keymap.ExecCommand:
 		return m.runExecCommand(sc.Raw)
 	case keymap.RunStop:
@@ -861,6 +865,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		draft := m.composer.Draft()
 		if draft.Empty() || !m.activeRunInProgress() {
 			return m, nil
+		}
+		if m, cmd, blocked := m.blockUnresolvedRedaction(draft); blocked {
+			return m, cmd
 		}
 		if _, ok := ParseSlashCommand(draft.Value()); ok {
 			return m.submitComposer()

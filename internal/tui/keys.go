@@ -167,8 +167,9 @@ func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 	switch {
 	case m.editingQueuedRunID != "":
 		m.editingQueuedRunID = ""
+		removed := m.composer.Draft().TempSecretPaths()
 		m = m.withComposer(m.composer.Reset())
-		return m, m.setToast(toastInfo, "Cancelled editing queued message")
+		return m, tea.Batch(m.deleteTempSecretsCmd(removed), m.setToast(toastInfo, "Cancelled editing queued message"))
 	case m.freshContext:
 		m.freshContext = false
 		return m, m.setToast(toastInfo, "Keeping current session")

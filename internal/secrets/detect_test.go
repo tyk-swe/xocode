@@ -156,6 +156,135 @@ func TestPillLabel(t *testing.T) {
 	if got := PillLabel("", "/tmp/secret-2"); got != "[Secret: /tmp/secret-2]" {
 		t.Fatalf("got %q", got)
 	}
+	if got := PendingPillLabel("OPENAI_API_KEY"); got != "[Redacting OPENAI_API_KEY…]" {
+		t.Fatalf("got %q", got)
+	}
+	if got := PendingPillLabel(""); got != "[Redacting secret…]" {
+		t.Fatalf("got %q", got)
+	}
+	if got := FailedPillLabel("OPENAI_API_KEY"); got != "[Secret OPENAI_API_KEY: redaction failed]" {
+		t.Fatalf("got %q", got)
+	}
+	if got := FailedPillLabel(""); got != "[Secret: redaction failed]" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestDetectIgnoresPWDIndentedCodeAndSpacedAssignmentsWhileKeepingTokens(t *testing.T) {
+	t.Parallel()
+
+	openAIKey := "sk-proj-" + "abcdefghijklmnopqrstuvwxyz123456"
+	githubToken := "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	pemKey := "-----BEGIN PRIVATE " + "KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE " + "KEY-----"
+
+	noMatchCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "PWD env var",
+			input: "PWD=/Users/dev/project",
+		},
+		{
+			name:  "OLD_PWD env var",
+			input: "OLD_PWD=/Users/dev/other-project",
+		},
+		{
+			name:  "indented code assignment with spaces",
+			input: `    key = "config_value"`,
+		},
+		{
+			name:  "indented uppercase assignment",
+			input: "    API_KEY=super-secret-value-1234",
+		},
+		{
+			name:  "spaces around equals in uppercase assignment",
+			input: `API_KEY = "super-secret-value-1234"`,
+		},
+		{
+			name:  "lowercase generic env assignment",
+			input: `api_key="super-secret-value-1234"`,
+		},
+		{
+			name:  "mixed case generic env assignment",
+			input: `AuthToken=super-secret-value-1234`,
+		},
+	}
+
+	for _, tc := range noMatchCases {
+		t.Run("no_match/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := Detect(tc.input); len(got) != 0 {
+				t.Fatalf("Detect(%q) = %+v, want no matches", tc.input, got)
+			}
+		})
+	}
+
+	tokenCases := []struct {
+		name      string
+		input     string
+		wantName  string
+		wantValue string
+		wantSpan  string
+	}{
+		{
+			name:      "indented code with openai key",
+			input:     `    apiKey = "` + openAIKey + `"`,
+			wantName:  "",
+			wantValue: openAIKey,
+			wantSpan:  openAIKey,
+		},
+		{
+			name:      "indented code with github token",
+			input:     "\ttoken = \"" + githubToken + "\"",
+			wantName:  "",
+			wantValue: githubToken,
+			wantSpan:  githubToken,
+		},
+		{
+			name:      "indented code with aws key",
+			input:     `    awsKey = "` + awsKey + `"`,
+			wantName:  "",
+			wantValue: awsKey,
+			wantSpan:  awsKey,
+		},
+		{
+			name:      "indented bearer header",
+			input:     "    Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123",
+			wantName:  "",
+			wantValue: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123",
+			wantSpan:  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123",
+		},
+		{
+			name:      "indented pem private key",
+			input:     "  " + pemKey,
+			wantName:  "",
+			wantValue: pemKey,
+			wantSpan:  pemKey,
+		},
+		{
+			name:      "lowercase unindented env with known token",
+			input:     "my_var=" + githubToken,
+			wantName:  "my_var",
+			wantValue: githubToken,
+			wantSpan:  "my_var=" + githubToken,
+		},
+	}
+
+	for _, tc := range tokenCases {
+		t.Run("token/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := Detect(tc.input)
+			if len(got) != 1 {
+				t.Fatalf("Detect(%q) returned %d matches, want 1 (%+v)", tc.input, len(got), got)
+			}
+			if got[0].Name != tc.wantName || got[0].Value != tc.wantValue || tc.input[got[0].Start:got[0].End] != tc.wantSpan {
+				t.Fatalf("got %+v (span=%q), want name=%q value=%q span=%q",
+					got[0], tc.input[got[0].Start:got[0].End], tc.wantName, tc.wantValue, tc.wantSpan)
+			}
+		})
+	}
 }
 
 func BenchmarkDetectTypicalClipboardPayload(b *testing.B) {

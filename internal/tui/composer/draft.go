@@ -23,17 +23,25 @@ const (
 )
 
 type paste struct {
-	at       int
-	label    string
-	text     string
-	file     string
-	storedID string
-	redacted bool
+	at          int
+	label       string
+	text        string
+	file        string
+	storedID    string
+	redacted    bool
+	redactionID string
+	pending     bool
+	failed      bool
+	tempPath    string
 }
 
 type RedactedSegment struct {
-	Text     string
-	Redacted bool
+	Text        string
+	Raw         string
+	Redacted    bool
+	RedactionID string
+	Pending     bool
+	TempPath    string
 }
 
 func (p paste) moved(delta int) paste {
@@ -121,7 +129,18 @@ func (d Draft) WithEditedText(edited string) Draft {
 		if at < 0 {
 			continue
 		}
-		pastes = append(pastes, paste{at: at, label: p.label, file: p.file, storedID: p.storedID, redacted: p.redacted})
+		pastes = append(pastes, paste{
+			at:          at,
+			label:       p.label,
+			text:        p.text,
+			file:        p.file,
+			storedID:    p.storedID,
+			redacted:    p.redacted,
+			redactionID: p.redactionID,
+			pending:     p.pending,
+			failed:      p.failed,
+			tempPath:    p.tempPath,
+		})
 	}
 	slices.SortFunc(pastes, func(a, b paste) int { return cmp.Compare(a.at, b.at) })
 	return Draft{value: value, pastes: pastes}
@@ -195,12 +214,16 @@ func (d Draft) WithoutUnreadableFiles() (Draft, []string) {
 			continue
 		}
 		kept = append(kept, paste{
-			at:       len(out),
-			label:    p.label,
-			text:     p.text,
-			file:     p.file,
-			storedID: p.storedID,
-			redacted: p.redacted,
+			at:          len(out),
+			label:       p.label,
+			text:        p.text,
+			file:        p.file,
+			storedID:    p.storedID,
+			redacted:    p.redacted,
+			redactionID: p.redactionID,
+			pending:     p.pending,
+			failed:      p.failed,
+			tempPath:    p.tempPath,
 		})
 		out = append(out, d.value[p.at:end]...)
 		pos = end
@@ -255,6 +278,64 @@ func (d Draft) Empty() bool {
 	return strings.TrimSpace(d.value) == ""
 }
 
+func (d Draft) HasPendingRedaction() bool {
+	return slices.ContainsFunc(d.pastes, func(p paste) bool { return p.redacted && p.pending })
+}
+
+func (d Draft) HasFailedRedaction() bool {
+	return slices.ContainsFunc(d.pastes, func(p paste) bool { return p.redacted && p.failed })
+}
+
+func (d Draft) HasRedactedPills() bool {
+	return slices.ContainsFunc(d.pastes, func(p paste) bool { return p.redacted })
+}
+
+func (d Draft) TempSecretPaths() []string {
+	var paths []string
+	for _, p := range d.pastes {
+		if p.redacted && p.tempPath != "" {
+			paths = append(paths, p.tempPath)
+		}
+	}
+	return paths
+}
+
+func (d Draft) ResolveRedaction(id, label, tempPath string) (Draft, bool) {
+	return d.updateRedaction(id, label, false, false, tempPath)
+}
+
+func (d Draft) FailRedaction(id, label string) (Draft, bool) {
+	return d.updateRedaction(id, label, false, true, "")
+}
+
+func (d Draft) updateRedaction(id, label string, pending, failed bool, tempPath string) (Draft, bool) {
+	if id == "" {
+		return d, false
+	}
+	idx := slices.IndexFunc(d.pastes, func(p paste) bool { return p.redacted && p.redactionID == id })
+	if idx < 0 {
+		return d, false
+	}
+	target := d.pastes[idx]
+	end := target.at + len(target.label)
+	if target.at < 0 || end > len(d.value) {
+		return d, false
+	}
+	value := d.value[:target.at] + label + d.value[end:]
+	delta := len(label) - len(target.label)
+	pastes := slices.Clone(d.pastes)
+	pastes[idx].label = label
+	pastes[idx].pending = pending
+	pastes[idx].failed = failed
+	pastes[idx].tempPath = tempPath
+	for i := range pastes {
+		if i != idx && pastes[i].at >= end {
+			pastes[i] = pastes[i].moved(delta)
+		}
+	}
+	return Draft{value: value, pastes: pastes}, true
+}
+
 func (m Model) Draft() Draft {
 	ordered := slices.SortedFunc(slices.Values(m.pastes), func(a, b paste) int { return cmp.Compare(a.at, b.at) })
 	return Draft{value: m.input.Value(), pastes: ordered}
@@ -305,13 +386,49 @@ func (m Model) CursorOffset() int {
 	return m.cursorOffset()
 }
 
+func (m Model) HasPendingRedaction() bool {
+	return slices.ContainsFunc(m.pastes, func(p paste) bool { return p.redacted && p.pending })
+}
+
+func (m Model) HasFailedRedaction() bool {
+	return slices.ContainsFunc(m.pastes, func(p paste) bool { return p.redacted && p.failed })
+}
+
+func (m Model) HasRedactedPills() bool {
+	return slices.ContainsFunc(m.pastes, func(p paste) bool { return p.redacted })
+}
+
+func (m Model) TempSecretPaths() []string {
+	var paths []string
+	appendPastes := func(pastes []paste) {
+		for _, p := range pastes {
+			if p.redacted && p.tempPath != "" {
+				paths = append(paths, p.tempPath)
+			}
+		}
+	}
+	appendPastes(m.pastes)
+	appendPastes(m.recallDraft.pastes)
+	for _, stashed := range m.stashes {
+		appendPastes(stashed.pastes)
+	}
+	return paths
+}
+
 func (m Model) InsertRedacted(segments []RedactedSegment) Model {
 	for _, seg := range segments {
 		if seg.Text == "" {
 			continue
 		}
 		if seg.Redacted {
-			m = m.insertPaste(paste{label: seg.Text, redacted: true})
+			m = m.insertPaste(paste{
+				label:       seg.Text,
+				text:        seg.Raw,
+				redacted:    true,
+				redactionID: seg.RedactionID,
+				pending:     seg.Pending,
+				tempPath:    seg.TempPath,
+			})
 			continue
 		}
 		m.input.InsertString(seg.Text)
@@ -321,15 +438,142 @@ func (m Model) InsertRedacted(segments []RedactedSegment) Model {
 	return m
 }
 
-func (m Model) UndoRedactedPaste(before Draft, at int, raw string) (Model, tea.Cmd) {
-	m = m.Restore(before)
-	if at >= 0 && at < len(before.value) {
-		for range utf8.RuneCountInString(before.value[at:]) {
+func (m Model) ResolveRedaction(id, label, tempPath string) (Model, bool) {
+	if next, ok := m.updateActiveRedaction(id, label, false, false, tempPath); ok {
+		return next, true
+	}
+	return m.ResolveStashedRedaction(id, label, tempPath)
+}
+
+func (m Model) ResolveStashedRedaction(id, label, tempPath string) (Model, bool) {
+	if updated, ok := m.recallDraft.ResolveRedaction(id, label, tempPath); ok {
+		m.recallDraft = updated
+		return m, true
+	}
+	for i := range m.stashes {
+		if updated, ok := m.stashes[i].ResolveRedaction(id, label, tempPath); ok {
+			stashes := slices.Clone(m.stashes)
+			stashes[i] = updated
+			m.stashes = stashes
+			return m, true
+		}
+	}
+	return m, false
+}
+
+func (m Model) FailRedaction(id, label string) (Model, bool) {
+	if next, ok := m.updateActiveRedaction(id, label, false, true, ""); ok {
+		return next, true
+	}
+	return m.FailStashedRedaction(id, label)
+}
+
+func (m Model) FailStashedRedaction(id, label string) (Model, bool) {
+	if updated, ok := m.recallDraft.FailRedaction(id, label); ok {
+		m.recallDraft = updated
+		return m, true
+	}
+	for i := range m.stashes {
+		if updated, ok := m.stashes[i].FailRedaction(id, label); ok {
+			stashes := slices.Clone(m.stashes)
+			stashes[i] = updated
+			m.stashes = stashes
+			return m, true
+		}
+	}
+	return m, false
+}
+
+func (m Model) updateActiveRedaction(id, label string, pending, failed bool, tempPath string) (Model, bool) {
+	if id == "" {
+		return m, false
+	}
+	idx := slices.IndexFunc(m.pastes, func(p paste) bool { return p.redacted && p.redactionID == id })
+	if idx < 0 {
+		return m, false
+	}
+	target := m.pastes[idx]
+	value := m.input.Value()
+	end := target.at + len(target.label)
+	if target.at < 0 || end > len(value) {
+		return m, false
+	}
+	cursor := m.cursorOffset()
+	newValue := value[:target.at] + label + value[end:]
+	delta := len(label) - len(target.label)
+	newPastes := slices.Clone(m.pastes)
+	newPastes[idx].label = label
+	newPastes[idx].pending = pending
+	newPastes[idx].failed = failed
+	newPastes[idx].tempPath = tempPath
+	for i := range newPastes {
+		if i != idx && newPastes[i].at >= end {
+			newPastes[i] = newPastes[i].moved(delta)
+		}
+	}
+	newCursor := adjustCursorForReplacement(cursor, target.at, end, len(label))
+	return m.replaceWithCursor(newValue, newPastes, newCursor), true
+}
+
+func (m Model) UndoLatestRedacted() (Model, string, bool) {
+	idx := -1
+	for i, p := range m.pastes {
+		if !p.redacted {
+			continue
+		}
+		if idx < 0 || p.redactionID > m.pastes[idx].redactionID || (p.redactionID == m.pastes[idx].redactionID && i > idx) {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return m, "", false
+	}
+	target := m.pastes[idx]
+	value := m.input.Value()
+	end := target.at + len(target.label)
+	if target.at < 0 || end > len(value) {
+		return m, "", false
+	}
+	cursor := m.cursorOffset()
+	replacement := target.text
+	newValue := value[:target.at] + replacement + value[end:]
+	delta := len(replacement) - len(target.label)
+	newPastes := make([]paste, 0, len(m.pastes)-1)
+	for i, p := range m.pastes {
+		if i == idx {
+			continue
+		}
+		if p.at >= end {
+			p = p.moved(delta)
+		}
+		newPastes = append(newPastes, p)
+	}
+	newCursor := adjustCursorForReplacement(cursor, target.at, end, len(replacement))
+	m = m.clearRecall()
+	return m.replaceWithCursor(newValue, newPastes, newCursor), target.tempPath, true
+}
+
+func adjustCursorForReplacement(cursor, start, oldEnd, newLen int) int {
+	switch {
+	case cursor <= start:
+		return cursor
+	case cursor >= oldEnd:
+		return cursor + newLen - (oldEnd - start)
+	default:
+		return start + newLen
+	}
+}
+
+func (m Model) replaceWithCursor(value string, pastes []paste, cursor int) Model {
+	m.input.SetValue(value)
+	m.input.MoveToEnd()
+	if cursor >= 0 && cursor < len(value) {
+		for range utf8.RuneCountInString(value[cursor:]) {
 			m.input, _ = m.input.Update(tea.KeyPressMsg{Code: tea.KeyLeft})
 		}
-		m = m.sync()
 	}
-	return m.paste(raw)
+	m.pastes, m.synced, m.syncedCursor = pastes, value, cursor
+	return m.sync()
 }
 
 func (m Model) insertPaste(added paste) Model {
@@ -341,7 +585,17 @@ func (m Model) insertPaste(added paste) Model {
 	if inserted == "" {
 		return m
 	}
-	m.pastes = append(slices.Clip(m.pastes), paste{at: at, label: inserted, text: added.text, file: added.file, redacted: added.redacted})
+	m.pastes = append(slices.Clip(m.pastes), paste{
+		at:          at,
+		label:       inserted,
+		text:        added.text,
+		file:        added.file,
+		redacted:    added.redacted,
+		redactionID: added.redactionID,
+		pending:     added.pending,
+		failed:      added.failed,
+		tempPath:    added.tempPath,
+	})
 	return m
 }
 

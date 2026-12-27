@@ -34,7 +34,6 @@ var secretEnvKeywords = []string{
 	"TOKEN",
 	"PASSWORD",
 	"PASSWD",
-	"PWD",
 	"CREDENTIAL",
 	"AUTH",
 	"PRIVATE",
@@ -129,6 +128,20 @@ func PillLabel(name, path string) string {
 	return fmt.Sprintf("[Secret: %s]", path)
 }
 
+func PendingPillLabel(name string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return fmt.Sprintf("[Redacting %s…]", trimmed)
+	}
+	return "[Redacting secret…]"
+}
+
+func FailedPillLabel(name string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return fmt.Sprintf("[Secret %s: redaction failed]", trimmed)
+	}
+	return "[Secret: redaction failed]"
+}
+
 func Detect(text string) []Match {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -216,7 +229,7 @@ func scanEnvAssignments(text string, matches *[]Match, skipped *[]span) {
 				*skipped = append(*skipped, span{start: assignStart, end: assignEnd})
 			} else if !isIgnoredValue(val) {
 				knownToken := matchesKnownToken(val)
-				if (isSecretEnvName(name) && len(val) >= 8) || knownToken {
+				if (isUpperEnvName(name) && isSecretEnvName(name) && len(val) >= 8) || knownToken {
 					*matches = append(*matches, Match{
 						Start: assignStart,
 						End:   assignEnd,
@@ -231,16 +244,13 @@ func scanEnvAssignments(text string, matches *[]Match, skipped *[]span) {
 }
 
 func parseEnvLine(line string, base int) (start, end int, name, val string, ok bool) {
-	i := 0
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
-	if i >= len(line) || line[i] == '#' {
+	if len(line) == 0 || line[0] == ' ' || line[0] == '\t' || line[0] == '#' {
 		return 0, 0, "", "", false
 	}
-	assignStart := base + i
-	if strings.HasPrefix(line[i:], "export") && i+6 < len(line) && (line[i+6] == ' ' || line[i+6] == '\t') {
-		i += 6
+	i := 0
+	assignStart := base
+	if strings.HasPrefix(line, "export") && len(line) > 6 && (line[6] == ' ' || line[6] == '\t') {
+		i = 6
 		for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 			i++
 		}
@@ -254,17 +264,11 @@ func parseEnvLine(line string, base int) (start, end int, name, val string, ok b
 		i++
 	}
 	name = line[nameStart:i]
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
 	if i >= len(line) || line[i] != '=' {
 		return 0, 0, "", "", false
 	}
 	i++
-	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
-		i++
-	}
-	if i >= len(line) {
+	if i >= len(line) || line[i] == ' ' || line[i] == '\t' {
 		return 0, 0, "", "", false
 	}
 	if line[i] == '"' || line[i] == '\'' {
@@ -285,6 +289,20 @@ func parseEnvLine(line string, base int) (start, end int, name, val string, ok b
 		return 0, 0, "", "", false
 	}
 	return assignStart, base + i, name, line[valStart:i], true
+}
+
+func isUpperEnvName(name string) bool {
+	hasUpper := false
+	for i := range len(name) {
+		b := name[i]
+		if b >= 'a' && b <= 'z' {
+			return false
+		}
+		if b >= 'A' && b <= 'Z' {
+			hasUpper = true
+		}
+	}
+	return hasUpper
 }
 
 func isIdentStart(b byte) bool {

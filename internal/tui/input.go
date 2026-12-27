@@ -63,7 +63,11 @@ func (m Model) composerMeta() composer.Meta {
 		meta.Notice = "editing queued prompt"
 	} else if m.freshContext {
 		meta.Notice = "New session · esc cancels"
-	} else if m.secretUndo != nil {
+	} else if m.composer.HasPendingRedaction() {
+		meta.Notice = "redacting secret…"
+	} else if m.composer.HasFailedRedaction() {
+		meta.Notice = "secret redaction failed · alt+u paste raw"
+	} else if m.composer.HasRedactedPills() {
 		meta.Notice = "secret redacted · alt+u paste raw"
 	} else if p := m.activeProvider(); p != nil && !p.Available {
 		meta.Notice = "unavailable · /connect or /doctor"
@@ -123,28 +127,21 @@ func (m Model) composerBox(width int) composer.Box {
 }
 
 func (m Model) updateComposer(msg tea.Msg) (Model, tea.Cmd) {
-	prevValue, prevCursor, prevPopup := m.composer.Value(), m.composer.CursorOffset(), m.composer.PopupHeight(m.height)
+	prevValue, prevPopup := m.composer.Value(), m.composer.PopupHeight(m.height)
+	prevTempPaths := m.composer.TempSecretPaths()
 	next, cmd := m.composer.Update(msg)
 	m.composer = next
-	if m.composer.Value() != prevValue {
-		m.secretUndo = nil
-	}
-	if m.composer.Value() != prevValue || m.composer.CursorOffset() != prevCursor {
-		m.composerRev++
-	}
 	if m.composer.Value() != prevValue || m.composer.PopupHeight(m.height) != prevPopup {
 		m.recalculateLayout()
+	}
+	removed := removedTempSecretPaths(prevTempPaths, m.composer.TempSecretPaths())
+	if len(removed) > 0 {
+		return m, tea.Batch(cmd, m.deleteTempSecretsCmd(removed))
 	}
 	return m, cmd
 }
 
 func (m Model) withComposer(next composer.Model) Model {
-	if next.Value() != m.composer.Value() {
-		m.secretUndo = nil
-	}
-	if next.Value() != m.composer.Value() || next.CursorOffset() != m.composer.CursorOffset() {
-		m.composerRev++
-	}
 	m.composer = next
 	m.recalculateLayout()
 	return m

@@ -191,8 +191,6 @@ type Model struct {
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
 	execRun     execState
-	composerRev uint64
-	secretUndo  *secretPasteUndo
 
 	lastCommandFingerprint commandFingerprint
 	customCommands         customCommandCache
@@ -1072,6 +1070,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	if !metadataOnly || threadChanged || !m.timeline.CanSkipMetadata(proj.Thread.ID, m.activeWorkspaceDir(), proj.Thread.ForkedFrom != nil) {
 		m = m.syncTranscriptWithHint(hint)
 	}
+	var discardedDraftSecrets []string
 	if threadChanged {
 		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
@@ -1082,10 +1081,12 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 				m = m.withComposer(m.composer.Restore(saved.draft))
 				m.freshContext = saved.freshContext
 				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
+			} else {
+				discardedDraftSecrets = saved.draft.TempSecretPaths()
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets)}
 	m.recalculateLayout()
 
 	if m.jump != "" {
@@ -1296,8 +1297,16 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			m.lastEventSeq = ev.DurableSequence
 		}
 		m.removeThread(ev.ThreadID)
+		var discardCmd tea.Cmd
+		m, discardCmd = m.discardThreadDraft(ev.ThreadID)
 		if m.activeThreadID == ev.ThreadID {
-			return m, m.enterDraftMode()
+			activePaths := m.composer.Draft().TempSecretPaths()
+			m = m.withComposer(m.composer.Reset())
+			enterCmd := m.enterDraftMode()
+			return m, tea.Batch(discardCmd, m.deleteTempSecretsCmd(activePaths), enterCmd)
+		}
+		if discardCmd != nil {
+			return m, discardCmd
 		}
 	case EventShellUpdated:
 		if ev.DurableSequence > m.lastEventSeq {
@@ -1491,6 +1500,9 @@ func (m Model) handleComposerKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		case "enter":
 			if m.exactProviderCommand() {
 				draft := m.composer.Draft()
+				if m, cmd, blocked := m.blockUnresolvedRedaction(draft); blocked {
+					return m, cmd
+				}
 				return m.withComposer(m.composer.Reset()).dispatchUserMessage(draft, "")
 			}
 			next, command := m.composer.Accept()
@@ -1528,6 +1540,9 @@ func (m Model) submitComposer() (Model, tea.Cmd) {
 	text := strings.TrimSpace(draft.Text())
 	if text == "" {
 		return m, nil
+	}
+	if m, cmd, blocked := m.blockUnresolvedRedaction(draft); blocked {
+		return m, cmd
 	}
 	m = m.withComposer(m.composer.Reset())
 	if _, command := ParseSlashCommand(draft.Value()); command && m.editingQueuedRunID == "" {
@@ -1649,7 +1664,6 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 			m, closeSideCmd = m.closeSideChat()
 		}
 		m = m.leaveThread()
-		m.composerRev++
 		m.activeProj, m.activeProjShell, m.diff, m.commits = nil, nil, nil, nil
 		m.timeline = m.timeline.Clear()
 		m.resetThreadViewState()
@@ -1867,6 +1881,9 @@ func (m Model) submitBackgroundOrNext() (Model, tea.Cmd) {
 	text := strings.TrimSpace(draft.Text())
 	if text == "" {
 		return m, nil
+	}
+	if m, cmd, blocked := m.blockUnresolvedRedaction(draft); blocked {
+		return m, cmd
 	}
 	if _, ok := ParseSlashCommand(draft.Value()); ok {
 		return m.submitComposer()

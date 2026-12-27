@@ -228,7 +228,7 @@ var commands = []Command{
 	{ID: ComposerEditor, Scope: Composer, Category: CategoryPrompt, Title: "Edit prompt in external editor", Leader: "v", Hint: "editor", Keys: []string{"alt+e"}, Slash: "editor", Args: "[text]"},
 	{ID: InputAttach, Scope: Composer, Category: CategoryPrompt, Title: "Attach a file or image", Slash: "attach", Args: "<path>", NeedsArgs: true, SearchOnly: true},
 	{ID: InputPasteImage, Scope: Composer, Category: CategoryPrompt, Title: "Paste an image from the clipboard", Keys: []string{"ctrl+v", "alt+v"}, Slash: "paste-image", SearchOnly: true},
-	{ID: InputPasteRaw, Scope: Composer, Category: CategoryPrompt, Title: "Paste last redacted secret as raw text", Keys: []string{"alt+u"}, Hidden: true},
+	{ID: InputPasteRaw, Scope: Composer, Category: CategoryPrompt, Title: "Paste last redacted secret as raw text", Keys: []string{"alt+u"}, SearchOnly: true},
 	{ID: InputNewline, Scope: Composer, Category: CategoryPrompt, Title: "Insert a newline", Keys: []string{"shift+enter", "ctrl+j", "alt+enter"}, Hidden: true},
 
 	{ID: ModelsOpen, Category: CategoryModel, Title: "Switch model", Leader: "m", Hint: "models", Slash: "models", Aliases: []string{"model"}, Args: "[model]", Suggested: true},
