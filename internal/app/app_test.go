@@ -3831,3 +3831,31 @@ func BenchmarkWorkspacesRemoveUnreferencedAttachments(b *testing.B) {
 		}
 	}
 }
+
+func TestAppPrunesWorktreeCacheOnStartupAndShutdown(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	startupStale := filepath.Join(homeDir, "cache", "worktrees", "staging", "stale-startup")
+	if err := os.MkdirAll(startupStale, 0o755); err != nil {
+		t.Fatalf("mkdir startupStale: %v", err)
+	}
+
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	if _, err := os.Stat(startupStale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected startup prune to remove %s, err=%v", startupStale, err)
+	}
+
+	shutdownStale := filepath.Join(homeDir, "cache", "worktrees", "staging", "stale-shutdown")
+	if err := os.MkdirAll(shutdownStale, 0o755); err != nil {
+		t.Fatalf("mkdir shutdownStale: %v", err)
+	}
+	if err := a.Close(ctx); err != nil {
+		t.Fatalf("app.Close: %v", err)
+	}
+	if _, err := os.Stat(shutdownStale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected shutdown prune to remove %s, err=%v", shutdownStale, err)
+	}
+}

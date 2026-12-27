@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/store"
 )
@@ -22,6 +23,7 @@ type commandExecutor struct {
 	sink            *EventSink
 	clock           func() time.Time
 	policy          CommandPolicy
+	worktreeCache   *checkpoint.WorktreeCheckoutCache
 	locksMu         sync.Mutex
 	threadLocks     map[domain.ThreadID]*sync.Mutex
 	cacheMu         sync.Mutex

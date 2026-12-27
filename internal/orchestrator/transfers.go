@@ -330,7 +330,7 @@ func (e *Transfers) resolveForkWorkspace(
 		if err != nil {
 			return threadWorkspace{}, err
 		}
-		return provisionDerivedWorkspace(ctx, project, srcProj, cwd, targetThreadID, CreateThreadInput{
+		return provisionDerivedWorkspace(ctx, e.worktreeCache, project, srcProj, cwd, targetThreadID, CreateThreadInput{
 			CreateWorktree: true,
 			Branch:         strategy.Branch,
 			BaseBranch:     strategy.BaseRef,

@@ -226,7 +226,7 @@ func (e *Delegation) taskWorkspace(
 	if err != nil {
 		return threadWorkspace{}, err
 	}
-	return provisionDerivedWorkspace(ctx, project, parent, cwd, childID, CreateThreadInput{
+	return provisionDerivedWorkspace(ctx, e.worktreeCache, project, parent, cwd, childID, CreateThreadInput{
 		CreateWorktree: true,
 		Branch:         strategy.Branch,
 	})

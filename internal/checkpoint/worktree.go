@@ -23,6 +23,7 @@ type worktreeConfig struct {
 	submodules         string
 	sparsePatternsPath string
 	layoutHook         string
+	cache              *WorktreeCheckoutCache
 }
 
 func WithWorktreeSubmodules(mode string) WorktreeOption {
@@ -35,6 +36,10 @@ func WithWorktreeSparsePatternsPath(path string) WorktreeOption {
 
 func WithWorktreeLayoutHook(hook string) WorktreeOption {
 	return func(c *worktreeConfig) { c.layoutHook = strings.TrimSpace(hook) }
+}
+
+func WithWorktreeCache(cache *WorktreeCheckoutCache) WorktreeOption {
+	return func(c *worktreeConfig) { c.cache = cache }
 }
 
 type WorktreeDirtyStatus struct {
@@ -147,29 +152,53 @@ func CreateWorktree(ctx context.Context, repoDir, baseBranch, branchName, worktr
 	if baseRef == "" {
 		baseRef = "HEAD"
 	}
-	args := []string{"worktree", "add"}
-	if cfg.sparsePatternsPath != "" {
-		args = append(args, "--no-checkout")
-	}
-	switch {
-	case createsBranch:
-		args = append(args, "-b", branchName, "--", targetPath, baseRef)
-	case branchName != "":
-		args = append(args, "--", targetPath, branchName)
-	default:
-		args = append(args, "--detach", "--", targetPath, baseRef)
+
+	var warmOutcome warmCreateOutcome
+	if cfg.cache != nil {
+		if cfg.sparsePatternsPath != "" {
+			cfg.cache.CancelPrepared(targetPath)
+		} else {
+			targetRef := baseRef
+			if !createsBranch && branchName != "" {
+				targetRef = branchName
+			}
+			var warmErr error
+			warmOutcome, warmErr = cfg.cache.createWarmWorktree(ctx, canonicalRepo, targetPath, targetRef, branchName, createsBranch)
+			if warmErr != nil {
+				return nil, warmErr
+			}
+		}
 	}
 
-	res, err := runGitArgs(ctx, canonicalRepo, "worktree.create", defaultCommandTimeout, args...)
-	if err != nil {
-		lower := strings.ToLower(string(res.stderr))
-		if strings.Contains(lower, "already exists") {
-			if strings.Contains(lower, "branch named") {
-				return nil, fmt.Errorf("%w: %s", ErrBranchExists, branchName)
-			}
-			return nil, fmt.Errorf("%w: %s", ErrWorktreeExists, targetPath)
+	if !warmOutcome.created {
+		args := []string{"worktree", "add"}
+		if cfg.sparsePatternsPath != "" {
+			args = append(args, "--no-checkout")
 		}
-		return nil, err
+		switch {
+		case createsBranch:
+			args = append(args, "-b", branchName, "--", targetPath, baseRef)
+		case branchName != "":
+			args = append(args, "--", targetPath, branchName)
+		default:
+			args = append(args, "--detach", "--", targetPath, baseRef)
+		}
+
+		res, err := runGitArgs(ctx, canonicalRepo, "worktree.create", defaultCommandTimeout, args...)
+		if err != nil {
+			lower := strings.ToLower(string(res.stderr))
+			if strings.Contains(lower, "already exists") {
+				if strings.Contains(lower, "branch named") {
+					return nil, fmt.Errorf("%w: %s", ErrBranchExists, branchName)
+				}
+				return nil, fmt.Errorf("%w: %s", ErrWorktreeExists, targetPath)
+			}
+			return nil, err
+		}
+	}
+
+	if cfg.cache != nil && warmOutcome.shouldRefresh {
+		cfg.cache.populate(warmOutcome)
 	}
 
 	createdPath, err := CanonicalizePath(targetPath)

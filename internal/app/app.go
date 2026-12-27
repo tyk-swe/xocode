@@ -136,6 +136,7 @@ type App struct {
 	cfg             config.Config
 	store           *store.Store
 	checkpoints     *checkpoint.Store
+	worktreeCache   *checkpoint.WorktreeCheckoutCache
 	registry        *provider.Registry
 	attachments     attachment.Store
 	secrets         *secrets.Store
@@ -236,6 +237,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		store:         st,
 		home:          access,
 		checkpoints:   checkpoint.NewStore(cfg.PrivatePaths()...),
+		worktreeCache: checkpoint.NewWorktreeCheckoutCache(filepath.Join(cfg.HomeDir, "cache", "worktrees")),
 		probeCache:    make(map[domain.ProviderInstanceID]cachedProbeEntry),
 		workflowCache: newWorkflowDirCache(),
 		traceHTTP:     cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
@@ -288,10 +290,12 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if a.tools, err = newToolServer(cfg.HomeDir, mcpCfg); err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	_ = a.worktreeCache.Prune(ctx)
 	a.engine, err = orchestrator.NewEngine(orchestrator.EngineConfig{
 		Store:              st,
 		Registry:           a.registry,
 		Checkpoints:        a.checkpoints,
+		WorktreeCache:      a.worktreeCache,
 		WorkerCount:        oc.workerCount,
 		WorkerPollInterval: oc.workerPollInterval,
 		DisableCheckpoints: oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled(),
@@ -412,6 +416,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.engine != nil {
 			errs = append(errs, a.engine.Close(ctx))
+		}
+		if a.worktreeCache != nil {
+			errs = append(errs, a.worktreeCache.Close())
 		}
 		if a.store != nil {
 			errs = append(errs, a.store.Close())

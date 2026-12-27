@@ -19,6 +19,7 @@ type EngineConfig struct {
 	Store                *store.Store
 	Registry             *provider.Registry
 	Checkpoints          *checkpoint.Store
+	WorktreeCache        *checkpoint.WorktreeCheckoutCache
 	WorkerCount          int
 	WorkerPollInterval   time.Duration
 	DisableCheckpoints   bool
@@ -90,12 +91,13 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	interruptTimeout := cmp.Or(cfg.InterruptTimeout, defaultInterruptTimeout)
 	e := &Engine{
 		commandExecutor: &commandExecutor{
-			store:       cfg.Store,
-			sink:        NewEventSink(cfg.Store),
-			clock:       clock,
-			policy:      CommandPolicy{MaxRuntimeMode: cfg.MaxRuntimeMode},
-			threadLocks: make(map[domain.ThreadID]*sync.Mutex),
-			streamCache: make(map[domain.ThreadID]domain.ThreadProjection),
+			store:         cfg.Store,
+			sink:          NewEventSink(cfg.Store),
+			clock:         clock,
+			policy:        CommandPolicy{MaxRuntimeMode: cfg.MaxRuntimeMode},
+			worktreeCache: cfg.WorktreeCache,
+			threadLocks:   make(map[domain.ThreadID]*sync.Mutex),
+			streamCache:   make(map[domain.ThreadID]domain.ThreadProjection),
 		},
 		health:       health,
 		fail:         fail,

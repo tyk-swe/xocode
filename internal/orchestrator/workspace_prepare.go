@@ -103,7 +103,7 @@ func (e *Workspaces) prepareWorktree(ctx context.Context, eff domain.OutboxEffec
 		return "", "", err
 	}
 	doneID := domain.CommandID("cmd_prepare_worktree_done_" + string(eff.ID))
-	planned := plannedWorkspaceFromThread(project, thread)
+	planned := plannedWorkspaceFromThread(project, thread, e.worktreeCache)
 	ws, createErr := planned.create(ctx, prep.BaseRef)
 	if ctx.Err() != nil {
 		return "", "", errors.Join(ctx.Err(), ws.discard(ctx))

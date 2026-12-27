@@ -176,7 +176,7 @@ func (e *Threads) createThread(ctx context.Context, input CreateThreadInput) (ex
 		if err != nil {
 			return domain.ThreadProjection{}, policyErr(ErrCommandRejected, cmdID, input.ThreadID, "", "", err.Error())
 		}
-		workspace, preparation, err := launchWorkspace(ctx, project, threadID, input)
+		workspace, preparation, err := launchWorkspace(ctx, e.worktreeCache, project, threadID, input)
 		if err != nil {
 			return domain.ThreadProjection{}, err
 		}
