@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/tui/ui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 const (
@@ -190,7 +191,7 @@ func (m Model) Popup(width, height int) []string {
 		}
 		name := names[i]
 		if i == m.popup.cursor && m.popup.err != nil {
-			name = m.popup.err.Error()
+			name = usererr.Format(usererr.TUI, m.popup.err)
 			marker = m.palette.Warning
 		}
 		if notes[i] != "" {
