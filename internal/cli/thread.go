@@ -875,6 +875,7 @@ func newThreadExportCmd(st *rootState) *cobra.Command {
 		outputFlag      string
 		includeTools    bool
 		includeThoughts bool
+		sanitizeFlag    bool
 	)
 
 	cmd := &cobra.Command{
@@ -899,16 +900,19 @@ func newThreadExportCmd(st *rootState) *cobra.Command {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(_ context.Context, _ *client.Client, proj domain.ThreadProjection) error {
 				var payload []byte
 				if asJSON {
-					data, err := json.MarshalIndent(proj, "", "  ")
+					data, err := export.MarshalPortableJSON(proj, export.JSONOptions{
+						Sanitize: sanitizeFlag,
+					})
 					if err != nil {
 						return err
 					}
-					payload = append(data, '\n')
+					payload = data
 				} else {
 					payload = []byte(export.Markdown(proj, export.Options{
 						IncludeTools:    includeTools,
 						IncludeThoughts: includeThoughts,
 						Root:            proj.Thread.WorktreePath,
+						Sanitize:        sanitizeFlag,
 					}))
 				}
 
@@ -929,6 +933,7 @@ func newThreadExportCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVarP(&outputFlag, "output", "o", "", "Write output to a file path instead of stdout")
 	cmd.Flags().BoolVar(&includeTools, "include-tools", false, "Include tool calls and outputs in Markdown output")
 	cmd.Flags().BoolVar(&includeThoughts, "include-thoughts", false, "Include reasoning sections in Markdown output")
+	cmd.Flags().BoolVar(&sanitizeFlag, "sanitize", false, "Redact detected secrets, tokens, private keys, and local home directory paths")
 	return cmd
 }
 

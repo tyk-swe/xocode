@@ -17,6 +17,8 @@ type Options struct {
 	IncludeTools    bool
 	IncludeThoughts bool
 	Root            string
+	Sanitize        bool
+	HomeDir         string
 }
 
 func DefaultFilename(proj domain.ThreadProjection) string {
@@ -75,7 +77,11 @@ func Markdown(proj domain.ThreadProjection, opts Options) string {
 		}
 	}
 
-	return strings.Join(sections, "\n\n") + "\n"
+	out := strings.Join(sections, "\n\n") + "\n"
+	if opts.Sanitize {
+		return SanitizeText(out, opts.HomeDir)
+	}
+	return out
 }
 
 func renderHeader(proj domain.ThreadProjection) string {

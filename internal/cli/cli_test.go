@@ -37,6 +37,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/export"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -5037,14 +5038,131 @@ func TestThreadExportMarkdownJSONAndOutputFile(t *testing.T) {
 	}
 
 	jsonOut := mustRunCLI(t, home, nil, "thread", "export", threadID, "--format", "json")
-	var exported domain.ThreadProjection
-	check.NoError(t, json.Unmarshal([]byte(jsonOut), &exported), "decode exported json")
-	if exported.Thread.ID != started.Thread.ID {
-		t.Fatalf("exported thread id = %q, want %q", exported.Thread.ID, started.Thread.ID)
+	var exported export.PortableEnvelope
+	check.NoError(t, json.Unmarshal([]byte(jsonOut), &exported), "decode exported json envelope")
+	if exported.SchemaVersion != export.PortableSchemaVersion {
+		t.Fatalf("exported schemaVersion = %d, want %d", exported.SchemaVersion, export.PortableSchemaVersion)
+	}
+	if exported.ExportedAt.IsZero() {
+		t.Fatalf("expected non-zero exportedAt timestamp")
+	}
+	if exported.Sanitized {
+		t.Fatalf("expected sanitized=false without --sanitize")
+	}
+	if exported.Data.Thread.ID != started.Thread.ID {
+		t.Fatalf("exported thread id = %q, want %q", exported.Data.Thread.ID, started.Thread.ID)
 	}
 
 	if _, _, err := runCLI(t, home, nil, "thread", "export", threadID, "--format", "yaml"); err == nil || !strings.Contains(err.Error(), "unsupported format") {
 		t.Fatalf("expected unsupported format error, got %v", err)
+	}
+}
+
+func TestThreadPortableExportSanitizeAndImportRoundTripAndCompetitors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	repoA := newCLIRepo(t, "export-src")
+	repoB := newCLIRepo(t, "import-dst")
+
+	syntheticKey := "sk-proj-1234567890abcdefghijklmnop"
+	syntheticBearer := "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.syntheticpayloadtoken"
+	promptWithSecrets := "Check " + filepath.Join(home, "secret-dir", "cfg.toml") + " with " + syntheticKey + " and " + syntheticBearer
+
+	adapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithScripts(
+			mock.TurnScript{TextDeltas: []string{"Reviewed config at " + filepath.Join(home, "secret-dir", "cfg.toml")}},
+			mock.TurnScript{TextDeltas: []string{"Continuing imported conversation cleanly."}},
+		),
+	)
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	defer srv.Close()
+
+	startOut := mustRunCLI(t, home, nil, "thread", "start", promptWithSecrets, "--project", repoA, "--provider", "mock", "--title", "Portable Demo", "--json")
+	var started struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(startOut), &started), "parse thread start json")
+
+	exportPath := filepath.Join(t.TempDir(), "session.json")
+	mustRunCLI(t, home, nil, "thread", "export", string(started.Thread.ID), "--format", "json", "--sanitize", "-o", exportPath)
+
+	rawExport, err := os.ReadFile(exportPath)
+	check.NoError(t, err, "read sanitized export")
+	if strings.Contains(string(rawExport), syntheticKey) || strings.Contains(string(rawExport), "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9") || strings.Contains(string(rawExport), filepath.Join(home, "secret-dir")) {
+		t.Fatalf("sanitized export leaked secret or home path:\n%s", string(rawExport))
+	}
+	var env export.PortableEnvelope
+	check.NoError(t, json.Unmarshal(rawExport, &env), "decode sanitized envelope")
+	if !env.Sanitized || env.SchemaVersion != export.PortableSchemaVersion {
+		t.Fatalf("unexpected envelope metadata: %+v", env)
+	}
+
+	importOut := mustRunCLI(t, home, nil, "thread", "import", "--file", exportPath, "--project", repoB, "--provider", "mock", "--json")
+	var imported struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+		Title    string          `json:"title"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(importOut), &imported), "decode import json")
+	if imported.ThreadID == "" || imported.ThreadID == started.Thread.ID {
+		t.Fatalf("expected distinct imported thread ID, got %q (source %q)", imported.ThreadID, started.Thread.ID)
+	}
+
+	showOut := mustRunCLI(t, home, nil, "thread", "show", string(imported.ThreadID), "--json")
+	var shown domain.ThreadProjection
+	check.NoError(t, json.Unmarshal([]byte(showOut), &shown), "decode imported thread projection")
+	if len(shown.ContextHandoffs) != 1 || shown.ContextHandoffs[0].History == nil || len(shown.ContextHandoffs[0].History.Messages) < 2 {
+		t.Fatalf("expected imported handoff history, got %+v", shown.ContextHandoffs)
+	}
+
+	if _, _, err := runCLI(t, home, nil, "thread", "import", "--file", exportPath, "--project", repoB, "--provider", "mock"); err == nil || !strings.Contains(err.Error(), "already imported") {
+		t.Fatalf("expected duplicate conflict error, got %v", err)
+	}
+
+	forcedOut := mustRunCLI(t, home, nil, "thread", "import", "--file", exportPath, "--project", repoB, "--provider", "mock", "--force", "--json")
+	var forced struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(forcedOut), &forced), "decode forced import json")
+	if forced.ThreadID == "" || forced.ThreadID == imported.ThreadID {
+		t.Fatalf("expected distinct thread ID on --force, got %q vs %q", forced.ThreadID, imported.ThreadID)
+	}
+
+	claudePath := filepath.Join(t.TempDir(), "claude.jsonl")
+	claudeBody := `{"type":"summary","summary":"Claude Migration","sessionId":"claude-123"}` + "\n" +
+		`{"type":"user","sessionId":"claude-123","message":{"role":"user","content":"Help debug flaky test"}}` + "\n" +
+		`{"type":"assistant","sessionId":"claude-123","message":{"role":"assistant","content":[{"type":"text","text":"Check the race condition in worker.go."}]}}` + "\n"
+	check.NoError(t, os.WriteFile(claudePath, []byte(claudeBody), 0o644), "write claude fixture")
+	claudeOut := mustRunCLI(t, home, nil, "thread", "import", "--file", claudePath, "--from", "claude", "--project", repoB, "--provider", "mock", "--json")
+	var claudeImported struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+		Title    string          `json:"title"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(claudeOut), &claudeImported), "decode claude import")
+	if claudeImported.ThreadID == "" || claudeImported.Title != "Claude Migration" {
+		t.Fatalf("unexpected claude import result: %+v", claudeImported)
+	}
+
+	openCodePath := filepath.Join(t.TempDir(), "opencode.json")
+	openCodeBody := `{"info":{"id":"oc-99","title":"OpenCode Migration"},"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"Explain cache invalidation"}]},{"info":{"role":"assistant"},"parts":[{"type":"text","text":"Invalidate on write."}]}]}`
+	check.NoError(t, os.WriteFile(openCodePath, []byte(openCodeBody), 0o644), "write opencode fixture")
+	openCodeOut := mustRunCLI(t, home, nil, "thread", "import", "--file", openCodePath, "--from", "opencode", "--project", repoB, "--provider", "mock", "--json")
+	var openCodeImported struct {
+		ThreadID domain.ThreadID `json:"threadId"`
+		Title    string          `json:"title"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(openCodeOut), &openCodeImported), "decode opencode import")
+	if openCodeImported.ThreadID == "" || openCodeImported.Title != "OpenCode Migration" {
+		t.Fatalf("unexpected opencode import result: %+v", openCodeImported)
+	}
+
+	sendOut := mustRunCLI(t, home, nil, "thread", "send", string(claudeImported.ThreadID), "What should we fix first?", "--json")
+	if !strings.Contains(sendOut, "Continuing imported conversation cleanly.") {
+		t.Fatalf("expected imported thread to be resumable on mock provider, got:\n%s", sendOut)
+	}
+
+	if _, _, err := runCLI(t, home, nil, "thread", "import", "--file", "file:///etc/hosts", "--project", repoB); err == nil || !strings.Contains(err.Error(), "unsupported URL scheme") {
+		t.Fatalf("expected non-http scheme rejection, got %v", err)
 	}
 }
 

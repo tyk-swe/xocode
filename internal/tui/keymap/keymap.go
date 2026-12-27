@@ -24,6 +24,7 @@ const (
 	MessageCopy            ID = "message.copy"
 	TranscriptCopy         ID = "transcript.copy"
 	ThreadExport           ID = "thread.export"
+	ThreadImport           ID = "thread.import"
 	PRsOpen                ID = "prs.open"
 	IssuesOpen             ID = "issues.open"
 	SchedulesOpen          ID = "schedules.open"
@@ -183,6 +184,7 @@ var commands = []Command{
 	{ID: MessageCopy, Category: CategoryThread, Title: "Copy reply", Slash: "copy", Args: "[all|pick]", SearchOnly: true},
 	{ID: TranscriptCopy, Category: CategoryThread, Title: "Copy transcript", SearchOnly: true},
 	{ID: ThreadExport, Category: CategoryThread, Title: "Export thread", Slash: "export", Args: "[path]", SearchOnly: true},
+	{ID: ThreadImport, Category: CategoryThread, Title: "Import session", Slash: "import", Args: "[path]", SearchOnly: true},
 	{ID: PRsOpen, Category: CategoryView, Title: "Pull requests", Slash: "prs", SearchOnly: true},
 	{ID: IssuesOpen, Category: CategoryView, Title: "Issues", Slash: "issues", SearchOnly: true},
 	{ID: SchedulesOpen, Category: CategoryView, Title: "Schedules", Slash: "schedules", SearchOnly: true},

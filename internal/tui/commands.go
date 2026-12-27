@@ -515,6 +515,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.copyTranscript()
 	case keymap.ThreadExport:
 		return m.exportCommand(sc)
+	case keymap.ThreadImport:
+		return m.importCommand(sc)
 	case keymap.PRsOpen:
 		return m.openPRs()
 	case keymap.IssuesOpen:

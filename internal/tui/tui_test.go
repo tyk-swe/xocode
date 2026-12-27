@@ -124,6 +124,8 @@ type fakeBackend struct {
 	failSaveHiddenTags         error
 	failSaveToolCallVisibility error
 	forkInputs                 []ForkThreadInput
+	importInputs               []ImportPortableSessionInput
+	importErr                  error
 	createdInputs              []CreateThreadInput
 	requestResponses           []domain.RuntimeRequestRespondCommand
 	requestResponseInputs      []RespondRuntimeRequestInput
@@ -1023,6 +1025,48 @@ func (f *fakeBackend) RegenerateThreadTitle(_ context.Context, threadID domain.T
 	f.retitledThreads = append(f.retitledThreads, threadID)
 	p.Thread.Title = "Tidy layout"
 	return *p, nil
+}
+
+func (f *fakeBackend) ImportPortableSession(_ context.Context, input ImportPortableSessionInput) (domain.ThreadProjection, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.importInputs = append(f.importInputs, input)
+	if f.importErr != nil {
+		return domain.ThreadProjection{}, f.importErr
+	}
+	projectID := domain.ProjectID("proj_1")
+	if len(f.projects) > 0 {
+		projectID = f.projects[0].ID
+		for _, p := range f.projects {
+			if string(p.ID) == input.Project || p.WorkspaceRoot == input.Project {
+				projectID = p.ID
+				break
+			}
+		}
+	}
+	id := domain.ThreadID(fmt.Sprintf("thr_import_%d", len(f.importInputs)))
+	title := input.Title
+	if title == "" {
+		title = "Imported Session"
+	}
+	now := time.Now().UTC()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 id,
+			ProjectID:          projectID,
+			Title:              title,
+			ProviderInstanceID: domain.ProviderInstanceID("mock"),
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock"},
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.DefaultInteractionMode,
+			Lineage:            domain.ThreadLineage{RootThreadID: id},
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		},
+		UpdatedAt: now,
+	}
+	f.threads[id] = &proj
+	return proj, nil
 }
 
 func (f *fakeBackend) ForkThread(_ context.Context, input ForkThreadInput) (domain.ThreadProjection, error) {

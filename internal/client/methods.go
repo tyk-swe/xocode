@@ -146,6 +146,14 @@ func (c *Client) ImportNativeSession(ctx context.Context, in app.ImportNativeSes
 	return rpc.ImportNativeSession.Invoke(ctx, c, req)
 }
 
+func (c *Client) ImportPortableSession(ctx context.Context, in app.ImportPortableSessionInput) (domain.ThreadProjection, error) {
+	req := in
+	if req.Project != "" {
+		req.Project = projectQuery(req.Project)
+	}
+	return rpc.ImportPortableSession.Invoke(ctx, c, req)
+}
+
 func (c *Client) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {
 	return rpc.ListFavoriteModels.Invoke(ctx, c, rpc.Empty{})
 }
@@ -377,6 +385,20 @@ func (c *UI) CreateThread(ctx context.Context, input tui.CreateThreadInput) (dom
 
 func (c *UI) ForkThread(ctx context.Context, input tui.ForkThreadInput) (domain.ThreadProjection, error) {
 	return rpc.UIForkThread.Invoke(ctx, c, input)
+}
+
+func (c *UI) ImportPortableSession(ctx context.Context, input tui.ImportPortableSessionInput) (domain.ThreadProjection, error) {
+	return c.Client.ImportPortableSession(ctx, app.ImportPortableSessionInput{
+		Project:         input.Project,
+		Provider:        input.Provider,
+		Model:           input.Model,
+		Title:           input.Title,
+		SourceFormat:    input.SourceFormat,
+		SourceSessionID: input.SourceSessionID,
+		Payload:         input.Payload,
+		Force:           input.Force,
+		CreationSource:  domain.CreationSourceTUI,
+	})
 }
 
 func (c *UI) MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {

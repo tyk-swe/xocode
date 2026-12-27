@@ -238,6 +238,88 @@ func TestSlashExportDirectAndDialogWithOverwriteGuard(t *testing.T) {
 	}
 }
 
+func TestSlashExportDialogJSONAndSanitizeToggle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, "repo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	m, _ := testCopyExportModel(t, dir, func(context.Context, string) error { return nil })
+	secret := "sk-proj-1234567890abcdefghijklmnop"
+	m.activeProj.TurnItems[0].Text = "Use " + secret + " in " + filepath.Join(home, "repo", "a.go")
+
+	m = runSlash(t, m, "/export")
+	if len(m.dialogs) != 1 {
+		t.Fatalf("expected export form dialog, got %d dialogs", len(m.dialogs))
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	jsonPath := filepath.Join(dir, "implement-tui.json")
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("read exported json %s: %v", jsonPath, err)
+	}
+	if strings.Contains(string(data), secret) || strings.Contains(string(data), filepath.Join(home, "repo")) {
+		t.Fatalf("expected sanitized JSON export, got:\n%s", string(data))
+	}
+	if !strings.Contains(string(data), `"schemaVersion": 1`) || !strings.Contains(string(data), `"sanitized": true`) {
+		t.Fatalf("expected portable envelope metadata in:\n%s", string(data))
+	}
+}
+
+func TestSlashImportDirectFileAndDetectedClaudeSession(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, "work", "demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir demo: %v", err)
+	}
+
+	encoded := strings.NewReplacer("/", "-", "\\", "-", ":", "-").Replace(dir)
+	claudeDir := filepath.Join(home, ".claude", "projects", encoded)
+	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
+		t.Fatalf("mkdir claude dir: %v", err)
+	}
+	claudeFile := filepath.Join(claudeDir, "chat1.jsonl")
+	claudePayload := `{"type":"summary","summary":"Detected Claude Chat","sessionId":"cs-1"}` + "\n" +
+		`{"type":"user","sessionId":"cs-1","message":{"role":"user","content":"Hello from Claude"}}` + "\n"
+	if err := os.WriteFile(claudeFile, []byte(claudePayload), 0o644); err != nil {
+		t.Fatalf("write claude file: %v", err)
+	}
+
+	m, fb := testCopyExportModel(t, dir, func(context.Context, string) error { return nil })
+
+	jsonFile := filepath.Join(dir, "portable.json")
+	if err := os.WriteFile(jsonFile, []byte(`{"info":{"id":"oc-1","title":"Local Import"},"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"Hi"}]}]}`), 0o644); err != nil {
+		t.Fatalf("write json file: %v", err)
+	}
+	m = runSlash(t, m, "/import "+jsonFile)
+	if m.activeThreadID != "thr_import_1" {
+		t.Fatalf("activeThreadID = %q, want thr_import_1", m.activeThreadID)
+	}
+	if len(fb.importInputs) != 1 || fb.importInputs[0].SourceFormat != "auto" {
+		t.Fatalf("unexpected import inputs: %+v", fb.importInputs)
+	}
+
+	m = runSlash(t, m, "/import")
+	if len(m.dialogs) != 1 {
+		t.Fatalf("expected import picker dialog, got %d dialogs", len(m.dialogs))
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.activeThreadID != "thr_import_2" {
+		t.Fatalf("activeThreadID after claude session import = %q, want thr_import_2", m.activeThreadID)
+	}
+	if len(fb.importInputs) != 2 || fb.importInputs[1].SourceFormat != "claude" {
+		t.Fatalf("expected second import to use claude format, got %+v", fb.importInputs)
+	}
+}
+
 func TestCopyPickIncludesShellToolFailureSubagentAndEditBlocksWhileBareCopyStaysReplyOnly(t *testing.T) {
 	var copied string
 	m, _ := testCopyExportModel(t, t.TempDir(), func(_ context.Context, text string) error {
