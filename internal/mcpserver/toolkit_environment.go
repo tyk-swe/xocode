@@ -23,11 +23,11 @@ func (b *toolkitBuilder) registerEnvironmentTools() {
 	addHostTool(b, "xo_mcp_server_update", (*toolkitBuilder).handleMCPServerUpdate, alwaysEnabled, writeAnnotations(true),
 		"Use a command with args and env, or an HTTP URL with headers. Pass server=null to remove. A project can override only enabled. Use {stored:true} to keep a private field on the same endpoint.")
 	addTool(b, "xo_peer_links_list", (*toolkitBuilder).handlePeerLinksList, peerLinksEnabled, readOnlyAnnotations(),
-		"List linked peer xocode environments, their reachability status, candidate URLs, and granted scope without exposing tokens. Pass probe=true to refresh reachability.")
+		"List linked HTTP and SSH peer xocode environments, their reachability status, transport targets, and granted scope without exposing tokens. Pass probe=true to refresh reachability.")
 	addHostTool(b, "xo_peer_link_add", (*toolkitBuilder).handlePeerLinkAdd, peerLinksEnabled, writeAnnotations(false),
-		"Link a remote xocode server on this server, probing candidate URLs and storing credentials in the secret store.")
+		"Link a remote xocode server on this server via HTTP pairing token or SSH target, verifying reachability unless skipVerify=true.")
 	addHostTool(b, "xo_peer_link_remove", (*toolkitBuilder).handlePeerLinkRemove, peerLinksEnabled, writeAnnotations(true),
-		"Unlink a peer xocode server, revoking its remote pairing token and deleting local credentials.")
+		"Unlink an HTTP or SSH peer xocode server, closing any active SSH tunnel or revoking its remote pairing token and deleting local credentials.")
 }
 
 func (b *toolkitBuilder) handleEnvironmentRead(_ context.Context, _ emptyInput) (any, error) {
@@ -344,9 +344,12 @@ func (b *toolkitBuilder) handlePeerLinksList(ctx context.Context, input peerLink
 
 type peerLinkAddInput struct {
 	Name               string   `json:"name" jsonschema:"Unique alias for the linked peer environment."`
-	URL                string   `json:"url,omitempty" jsonschema:"Single peer server URL (e.g. https://host:7420)."`
-	CandidateURLs      []string `json:"candidateUrls,omitempty" jsonschema:"Ordered list of candidate peer server URLs to probe."`
-	Token              string   `json:"token" jsonschema:"Scoped pairing token issued by the remote xocode server."`
+	SSHTarget          string   `json:"sshTarget,omitempty" jsonschema:"SSH target or ~/.ssh/config host alias for zero-config tunneled peer connection (mutually exclusive with url/candidateUrls/token)."`
+	RemoteHome         string   `json:"remoteHome,omitempty" jsonschema:"Optional remote xocode home directory when linking via sshTarget (default ~/.xocode)."`
+	BinaryURL          string   `json:"binaryUrl,omitempty" jsonschema:"Optional release base URL or archive URL override for remote SSH bootstrap."`
+	URL                string   `json:"url,omitempty" jsonschema:"Single HTTP/HTTPS peer server URL (e.g. https://host:7420)."`
+	CandidateURLs      []string `json:"candidateUrls,omitempty" jsonschema:"Ordered list of candidate HTTP/HTTPS peer server URLs to probe."`
+	Token              string   `json:"token,omitempty" jsonschema:"Scoped pairing token issued by the remote xocode server (required for HTTP/HTTPS peers, omitted for sshTarget)."`
 	Scope              string   `json:"scope,omitempty" jsonschema:"Optional expected scope (read-only, operate, full-access)."`
 	TLSFingerprint     string   `json:"tlsFingerprint,omitempty" jsonschema:"Expected SHA-256 TLS certificate fingerprint."`
 	InsecureSkipVerify bool     `json:"insecureSkipVerify,omitempty" jsonschema:"Skip TLS certificate verification when connecting to this peer."`
@@ -365,8 +368,16 @@ func (b *toolkitBuilder) handlePeerLinkAdd(ctx context.Context, input peerLinkAd
 		candidates = append(candidates, trimmed)
 	}
 	candidates = append(candidates, input.CandidateURLs...)
+	transport := domain.PeerLinkTransportHTTP
+	if strings.TrimSpace(input.SSHTarget) != "" {
+		transport = domain.PeerLinkTransportSSH
+	}
 	link, err := b.backend.PeerLinks.AddPeerLink(ctx, domain.PeerLinkAddInput{
 		Name:               input.Name,
+		Transport:          transport,
+		SSHTarget:          input.SSHTarget,
+		RemoteHome:         input.RemoteHome,
+		BinaryURL:          input.BinaryURL,
 		CandidateURLs:      candidates,
 		Token:              input.Token,
 		Scope:              input.Scope,

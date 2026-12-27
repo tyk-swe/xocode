@@ -673,3 +673,7 @@ func (b *TUIBackend) RevokeSessionToolApproval(ctx context.Context, sessionID do
 func (b *TUIBackend) ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error) {
 	return b.app.ResetProjectToolApprovals(ctx, projectID, providerID)
 }
+
+func (b *TUIBackend) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error) {
+	return b.app.ListPeerLinks(ctx, probe)
+}

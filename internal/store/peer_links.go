@@ -15,22 +15,34 @@ type PeerLinkStore struct {
 	exec dbExecutor
 }
 
-const peerLinkColumns = `name, environment_id, label, candidate_urls_json, active_url, granted_scope,
-	token_secret_ref, remote_token_id, tls_fingerprint, insecure_skip_verify, status,
-	last_probed_at, last_error, linked_at, updated_at`
+const peerLinkColumns = `name, environment_id, label, transport, ssh_target, remote_home, binary_url,
+	candidate_urls_json, active_url, granted_scope, token_secret_ref, remote_token_id,
+	tls_fingerprint, insecure_skip_verify, status, last_probed_at, last_error, linked_at, updated_at`
 
 func (s *PeerLinkStore) Upsert(ctx context.Context, link domain.PeerLink) error {
 	name := strings.TrimSpace(link.Name)
 	if name == "" {
 		return fmt.Errorf("peer link store upsert: name is required")
 	}
-	if strings.TrimSpace(string(link.TokenSecretRef)) == "" {
-		return fmt.Errorf("peer link store upsert: token_secret_ref is required")
+	transport := link.EffectiveTransport()
+	sshTarget := strings.TrimSpace(link.SSHTarget)
+	if transport == domain.PeerLinkTransportSSH {
+		if sshTarget == "" {
+			return fmt.Errorf("peer link store upsert: ssh_target is required for ssh transport")
+		}
+	} else {
+		if strings.TrimSpace(string(link.TokenSecretRef)) == "" {
+			return fmt.Errorf("peer link store upsert: token_secret_ref is required")
+		}
+		if len(link.CandidateURLs) == 0 {
+			return fmt.Errorf("peer link store upsert: at least one candidate URL is required")
+		}
 	}
-	if len(link.CandidateURLs) == 0 {
-		return fmt.Errorf("peer link store upsert: at least one candidate URL is required")
+	candidateURLs := link.CandidateURLs
+	if candidateURLs == nil {
+		candidateURLs = []string{}
 	}
-	urlsJSON, err := json.Marshal(link.CandidateURLs)
+	urlsJSON, err := json.Marshal(candidateURLs)
 	if err != nil {
 		return fmt.Errorf("peer link store upsert: marshal candidate urls: %w", err)
 	}
@@ -43,13 +55,17 @@ func (s *PeerLinkStore) Upsert(ctx context.Context, link domain.PeerLink) error 
 	_, err = s.exec.ExecContext(
 		ctx,
 		`INSERT INTO peer_links (
-			name, environment_id, label, candidate_urls_json, active_url, granted_scope,
-			token_secret_ref, remote_token_id, tls_fingerprint, insecure_skip_verify,
-			status, last_probed_at, last_error, linked_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			name, environment_id, label, transport, ssh_target, remote_home, binary_url,
+			candidate_urls_json, active_url, granted_scope, token_secret_ref, remote_token_id,
+			tls_fingerprint, insecure_skip_verify, status, last_probed_at, last_error, linked_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(name) DO UPDATE SET
 			environment_id = excluded.environment_id,
 			label = excluded.label,
+			transport = excluded.transport,
+			ssh_target = excluded.ssh_target,
+			remote_home = excluded.remote_home,
+			binary_url = excluded.binary_url,
 			candidate_urls_json = excluded.candidate_urls_json,
 			active_url = excluded.active_url,
 			granted_scope = excluded.granted_scope,
@@ -64,6 +80,10 @@ func (s *PeerLinkStore) Upsert(ctx context.Context, link domain.PeerLink) error 
 		name,
 		strings.TrimSpace(string(link.EnvironmentID)),
 		strings.TrimSpace(link.Label),
+		string(transport),
+		sshTarget,
+		strings.TrimSpace(link.RemoteHome),
+		strings.TrimSpace(link.BinaryURL),
 		string(urlsJSON),
 		strings.TrimSpace(link.ActiveURL),
 		strings.TrimSpace(link.GrantedScope),
@@ -192,6 +212,7 @@ func scanPeerLink(r rowScanner) (domain.PeerLink, error) {
 	var (
 		link          domain.PeerLink
 		envID         string
+		transport     string
 		urlsJSON      string
 		secretRef     string
 		insecureInt   int
@@ -204,6 +225,10 @@ func scanPeerLink(r rowScanner) (domain.PeerLink, error) {
 		&link.Name,
 		&envID,
 		&link.Label,
+		&transport,
+		&link.SSHTarget,
+		&link.RemoteHome,
+		&link.BinaryURL,
 		&urlsJSON,
 		&link.ActiveURL,
 		&link.GrantedScope,
@@ -220,11 +245,15 @@ func scanPeerLink(r rowScanner) (domain.PeerLink, error) {
 		return domain.PeerLink{}, err
 	}
 	link.EnvironmentID = domain.EnvironmentID(envID)
+	link.Transport = domain.PeerLinkTransport(transport)
+	link.Transport = link.EffectiveTransport()
 	link.TokenSecretRef = domain.SecretRef(secretRef)
 	link.InsecureSkipVerify = insecureInt != 0
 	link.Status = domain.PeerLinkStatus(status)
-	if err := json.Unmarshal([]byte(urlsJSON), &link.CandidateURLs); err != nil {
-		return domain.PeerLink{}, fmt.Errorf("decode candidate_urls_json: %w", err)
+	if strings.TrimSpace(urlsJSON) != "" {
+		if err := json.Unmarshal([]byte(urlsJSON), &link.CandidateURLs); err != nil {
+			return domain.PeerLink{}, fmt.Errorf("decode candidate_urls_json: %w", err)
+		}
 	}
 	if lastProbed, err := parseNullTime(lastProbedRaw); err != nil {
 		return domain.PeerLink{}, err

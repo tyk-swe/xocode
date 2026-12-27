@@ -522,6 +522,51 @@ CREATE INDEX IF NOT EXISTS idx_thread_attachments_thread
 `,
 		run: backfillThreadAttachments,
 	},
+	{
+		version: 22,
+		name:    "peer_links_ssh_transport",
+		run:     migratePeerLinksSSHTransport,
+	},
+}
+
+func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect peer_links columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(peer_links)",
+	)
+	if err != nil {
+		return err
+	}
+	hasCol := make(map[string]bool, len(cols))
+	for _, col := range cols {
+		hasCol[col] = true
+	}
+	additions := []struct {
+		name string
+		ddl  string
+	}{
+		{"transport", "ALTER TABLE peer_links ADD COLUMN transport TEXT NOT NULL DEFAULT 'http'"},
+		{"ssh_target", "ALTER TABLE peer_links ADD COLUMN ssh_target TEXT NOT NULL DEFAULT ''"},
+		{"remote_home", "ALTER TABLE peer_links ADD COLUMN remote_home TEXT NOT NULL DEFAULT ''"},
+		{"binary_url", "ALTER TABLE peer_links ADD COLUMN binary_url TEXT NOT NULL DEFAULT ''"},
+	}
+	for _, add := range additions {
+		if hasCol[add.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, add.ddl); err != nil {
+			return fmt.Errorf("add %s column: %w", add.name, err)
+		}
+	}
+	return nil
 }
 
 func backfillThreadAttachments(ctx context.Context, tx *sql.Tx) error {

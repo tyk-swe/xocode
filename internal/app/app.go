@@ -51,6 +51,7 @@ type openConfig struct {
 	forgeClient        forge.Client
 	acpRegistry        *acpregistry.Client
 	onePassword        secrets.OnePassword
+	sshTunnelOpener    SSHTunnelOpener
 }
 
 func WithHomeDir(dir string) Option {
@@ -105,6 +106,10 @@ func WithOnePassword(op secrets.OnePassword) Option {
 	return func(c *openConfig) { c.onePassword = op }
 }
 
+func WithSSHTunnelOpener(opener SSHTunnelOpener) Option {
+	return func(c *openConfig) { c.sshTunnelOpener = opener }
+}
+
 const providerModelDiscoveryTimeout = 8 * time.Second
 
 type cachedProbeEntry struct {
@@ -157,6 +162,7 @@ type App struct {
 	keepAwake       *service.KeepAwake
 	monitor         *hostMonitor
 	acpRegistry     acpregistry.Client
+	sshTunnels      *sshTunnelPool
 
 	probeCacheMu      sync.RWMutex
 	probeCache        map[domain.ProviderInstanceID]cachedProbeEntry
@@ -236,6 +242,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		http:          cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
 		mcpHTTP:       cmp.Or(oc.httpClient, newMCPHTTPClient()),
 		acpRegistry:   acpReg,
+		sshTunnels:    newSSHTunnelPool(oc.sshTunnelOpener, defaultSSHTunnelIdleTTL, defaultSSHTunnelReapInterval),
 	}
 	ready := false
 	defer func() {
@@ -330,6 +337,10 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: %w", err)
 	}
+	if err := a.migrateLegacySSHPeers(ctx); err != nil {
+		return nil, fmt.Errorf("app: migrate legacy ssh peers: %w", err)
+	}
+	a.sshTunnels.Start(context.Background())
 	a.settlement.sweepOnce(ctx)
 	a.settlement.Start(context.Background())
 	a.worktreeCleanup.sweepOnce(ctx)
@@ -384,6 +395,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.mcpOAuth != nil {
 			a.mcpOAuth.Close()
+		}
+		if a.sshTunnels != nil {
+			a.sshTunnels.Close()
 		}
 		if a.tools != nil {
 			toolsCtx, toolsCancel := context.WithTimeout(ctx, 2*time.Second)

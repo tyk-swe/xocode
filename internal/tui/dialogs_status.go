@@ -25,11 +25,48 @@ type statusSection struct {
 	rows  []statusRow
 }
 
+type peerLinksState struct {
+	loaded bool
+	links  []domain.PeerLink
+	err    string
+}
+
+type peerLinksLoadedMsg struct {
+	links []domain.PeerLink
+	err   error
+}
+
+func (m Model) loadPeerLinksCmd() tea.Cmd {
+	if m.backend == nil {
+		return nil
+	}
+	backend := m.backend
+	ctx := m.ctx
+	return func() tea.Msg {
+		links, err := backend.ListPeerLinks(ctx, false)
+		return peerLinksLoadedMsg{links: links, err: err}
+	}
+}
+
+func (m Model) applyPeerLinksLoaded(msg peerLinksLoadedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		m.peers.err = formatError(msg.err)
+		m.bumpDomain(domainStatus)
+		return m, nil
+	}
+	m.peers = peerLinksState{
+		loaded: true,
+		links:  msg.links,
+	}
+	m.bumpDomain(domainStatus)
+	return m, nil
+}
+
 func (m Model) openStatus() (Model, tea.Cmd) {
 	m = m.openTextWithDomains("Status", dialog.Large, domainStatus|domainThreadProj|domainThreads|domainProviders|domainMCP|domainTheme, statusBody)
 	var cmds []tea.Cmd
 	if m.backend != nil {
-		cmds = append(cmds, m.loadMCPServersCmd())
+		cmds = append(cmds, m.loadMCPServersCmd(), m.loadPeerLinksCmd())
 	}
 	if dir := m.activeWorkspaceDir(); dir != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(dir))
@@ -39,8 +76,44 @@ func (m Model) openStatus() (Model, tea.Cmd) {
 
 func statusBody(m Model, width int) []string {
 	return renderStatusSections(m, width, []statusSection{
-		m.connectionStatusSection(), m.policyStatusSection(), m.threadStatus(), m.mcpStatusSection(), m.compactionStatus(), m.gitStatusSection(), m.capabilityStatus(),
+		m.connectionStatusSection(), m.policyStatusSection(), m.threadStatus(), m.peerEnvironmentsSection(), m.mcpStatusSection(), m.compactionStatus(), m.gitStatusSection(), m.capabilityStatus(),
 	})
+}
+
+func (m Model) peerEnvironmentsSection() statusSection {
+	if !m.peers.loaded && m.peers.err == "" {
+		return statusSection{}
+	}
+	if m.peers.err != "" && !m.peers.loaded {
+		return statusSection{
+			title: "Peer environments",
+			rows:  []statusRow{{"Status", "unavailable (" + m.peers.err + ")"}},
+		}
+	}
+	if len(m.peers.links) == 0 {
+		return statusSection{
+			title: "Peer environments",
+			rows:  []statusRow{{"Linked", "none"}},
+		}
+	}
+	rows := make([]statusRow, 0, len(m.peers.links))
+	for _, peer := range m.peers.links {
+		parts := []string{cmp.Or(string(peer.Status), string(domain.PeerLinkStatusUnverified))}
+		if target := peer.DisplayTarget(); target != "" {
+			parts = append(parts, target)
+		}
+		if scope := strings.TrimSpace(peer.GrantedScope); scope != "" {
+			parts = append(parts, scope)
+		}
+		if envID := strings.TrimSpace(string(peer.EnvironmentID)); envID != "" {
+			parts = append(parts, envID)
+		}
+		rows = append(rows, statusRow{
+			label: cmp.Or(strings.TrimSpace(peer.Name), "(unnamed)"),
+			value: strings.Join(parts, " · "),
+		})
+	}
+	return statusSection{title: "Peer environments", rows: rows}
 }
 
 func renderStatusSections(m Model, width int, sections []statusSection) []string {

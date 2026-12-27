@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -157,38 +156,22 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 					strings.TrimSpace(fingerprintFlag) != "" || insecureFlag {
 					return fmt.Errorf("--ssh cannot be combined with --url, --token, --fingerprint, or --insecure")
 				}
-				home, err := st.localHomeDir()
-				if err != nil {
-					return err
-				}
-				peer := config.PeerEnvironment{
-					Name:       name,
-					Scope:      strings.TrimSpace(scopeFlag),
-					SSHTarget:  sshTarget,
-					RemoteHome: strings.TrimSpace(remoteHomeFlag),
-					BinaryURL:  strings.TrimSpace(binaryURLFlag),
-					LinkedAt:   time.Now().UTC(),
-				}
-				if !skipVerifyFlag {
-					remote, err := client.DialRemote(cmd.Context(), peer)
+				return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
+					link, err := a.AddPeerLink(ctx, domain.PeerLinkAddInput{
+						Name:       name,
+						Transport:  domain.PeerLinkTransportSSH,
+						SSHTarget:  sshTarget,
+						RemoteHome: strings.TrimSpace(remoteHomeFlag),
+						BinaryURL:  strings.TrimSpace(binaryURLFlag),
+						Scope:      strings.TrimSpace(scopeFlag),
+						SkipVerify: skipVerifyFlag,
+					})
 					if err != nil {
 						return err
 					}
-					if info, err := remote.PeerInfo(cmd.Context()); err == nil {
-						peer.EnvironmentID = info.EnvironmentID
-					}
-					remote.Close()
-				}
-				if _, err := config.Update(home, func(cfg *config.Config) error {
-					if cfg.Peers == nil {
-						cfg.Peers = make(map[string]config.PeerEnvironment)
-					}
-					cfg.Peers[name] = peer
-					return nil
-				}); err != nil {
-					return err
-				}
-				return st.writeResult(cmd, peer, "Linked environment %s (%s)\n", name, "ssh://"+peer.SSHTarget)
+					displayURL := cmp.Or(link.ActiveURL, link.DisplayTarget())
+					return st.writeResult(cmd, link, "Linked environment %s (%s)\n", link.Name, displayURL)
+				})
 			}
 			if strings.TrimSpace(remoteHomeFlag) != "" || strings.TrimSpace(binaryURLFlag) != "" {
 				return fmt.Errorf("--remote-home and --binary-url require --ssh")
@@ -199,6 +182,7 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
 				link, err := a.AddPeerLink(ctx, domain.PeerLinkAddInput{
 					Name:               name,
+					Transport:          domain.PeerLinkTransportHTTP,
 					CandidateURLs:      urlFlags,
 					Token:              strings.TrimSpace(tokenFlag),
 					Scope:              strings.TrimSpace(scopeFlag),
@@ -209,7 +193,7 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				displayURL := cmp.Or(link.ActiveURL, firstOrEmpty(link.CandidateURLs))
+				displayURL := cmp.Or(link.ActiveURL, link.DisplayTarget())
 				return st.writeResult(cmd, link, "Linked environment %s (%s)\n", link.Name, displayURL)
 			})
 		},
@@ -230,53 +214,16 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 		Short: "List linked peer environments",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			home, err := st.localHomeDir()
-			if err != nil {
-				return err
-			}
-			cfg, err := config.LoadFromDir(home)
-			if err != nil {
-				return err
-			}
 			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
 				peers, err := a.ListPeerLinks(ctx, probeListFlag)
 				if err != nil {
 					return err
 				}
-				seen := make(map[string]struct{}, len(peers))
-				for _, p := range peers {
-					seen[p.Name] = struct{}{}
-				}
-				for _, name := range slices.Sorted(maps.Keys(cfg.Peers)) {
-					if _, exists := seen[name]; exists {
-						continue
-					}
-					p := cfg.Peers[name]
-					target := p.URL
-					if p.IsSSH() {
-						target = "ssh://" + p.SSHTarget
-					}
-					var urls []string
-					if target != "" {
-						urls = []string{target}
-					}
-					peers = append(peers, domain.PeerLink{
-						EnvironmentID: p.EnvironmentID,
-						Name:          p.Name,
-						Label:         p.Name,
-						CandidateURLs: urls,
-						ActiveURL:     target,
-						GrantedScope:  p.Scope,
-						Status:        domain.PeerLinkStatusUnverified,
-						LinkedAt:      p.LinkedAt,
-						UpdatedAt:     p.LinkedAt,
-					})
-				}
 				slices.SortFunc(peers, func(a, b domain.PeerLink) int {
 					return cmp.Compare(a.Name, b.Name)
 				})
 				return writeList(st, cmd, peers, "No linked environments.", "NAME\tSTATUS\tURL\tSCOPE\tENV ID", func(w io.Writer, p domain.PeerLink) {
-					displayURL := cmp.Or(p.ActiveURL, firstOrEmpty(p.CandidateURLs))
+					displayURL := cmp.Or(p.ActiveURL, p.DisplayTarget())
 					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.Name, valueOrDash(string(p.Status)), valueOrDash(displayURL), valueOrDash(p.GrantedScope), valueOrDash(string(p.EnvironmentID)))
 				})
 			})
@@ -286,7 +233,7 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 
 	probeCmd := &cobra.Command{
 		Use:   "probe <name-or-env-id>",
-		Short: "Probe candidate URLs for a linked peer environment",
+		Short: "Probe a linked peer environment to refresh reachability status",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := strings.TrimSpace(args[0])
@@ -295,7 +242,7 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				displayURL := cmp.Or(link.ActiveURL, firstOrEmpty(link.CandidateURLs))
+				displayURL := cmp.Or(link.ActiveURL, link.DisplayTarget())
 				return st.writeResult(cmd, link, "Peer %s: status=%s url=%s scope=%s\n", link.Name, link.Status, valueOrDash(displayURL), valueOrDash(link.GrantedScope))
 			})
 		},
@@ -307,43 +254,19 @@ func newEnvironmentCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target := strings.TrimSpace(args[0])
-			home, err := st.localHomeDir()
-			if err != nil {
-				return err
-			}
 			return st.withLocalClient(cmd, func(ctx context.Context, a *client.Client) error {
 				res, err := a.RemovePeerLink(ctx, target)
 				if err != nil {
 					return err
 				}
-				if res.Removed {
-					return st.writeResult(cmd, res, "Unlinked environment %s (remoteRevoked=%t)\n", cmp.Or(res.Name, target), res.RemoteRevoked)
-				}
-				removed := false
-				if _, err := config.Update(home, func(cfg *config.Config) error {
-					if _, ok := cfg.Peers[target]; ok {
-						delete(cfg.Peers, target)
-						removed = true
-					}
-					return nil
-				}); err != nil {
-					return err
-				}
-				if !removed {
+				if !res.Removed {
 					return fmt.Errorf("linked environment %q not found", target)
 				}
-				return st.writeResult(cmd, domain.PeerLinkRemoveResult{Removed: true, Name: target}, "Unlinked environment %s\n", target)
+				return st.writeResult(cmd, res, "Unlinked environment %s (remoteRevoked=%t)\n", cmp.Or(res.Name, target), res.RemoteRevoked)
 			})
 		},
 	}
 
 	group.AddCommand(linkCmd, listCmd, probeCmd, unlinkCmd)
 	return group
-}
-
-func firstOrEmpty(items []string) string {
-	if len(items) == 0 {
-		return ""
-	}
-	return items[0]
 }

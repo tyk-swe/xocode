@@ -94,6 +94,8 @@ type fakeBackend struct {
 	mcpOAuthLogouts      []domain.MCPOAuthLogoutInput
 	toolApprovals        []domain.ProjectToolApproval
 	sessionToolApprovals []domain.SessionToolApproval
+	peerLinks            []domain.PeerLink
+	peerLinksErr         error
 
 	sentMessages               []SendMessageInput
 	interruptedRuns            []domain.RunID
@@ -1487,6 +1489,15 @@ func (f *fakeBackend) ResetProjectToolApprovals(_ context.Context, projectID dom
 	}
 	f.sessionToolApprovals = keptSession
 	return removed, nil
+}
+
+func (f *fakeBackend) ListPeerLinks(_ context.Context, _ bool) ([]domain.PeerLink, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.peerLinksErr != nil {
+		return nil, f.peerLinksErr
+	}
+	return slices.Clone(f.peerLinks), nil
 }
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	f.mu.Lock()

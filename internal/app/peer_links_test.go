@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 )
@@ -155,7 +156,7 @@ func TestSingleURLPeerRetriesForwardMCPToolAndProxyPeerHTTP(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/v1/peer/peer1/status", bytes.NewReader(nil))
-	a.ProxyPeerHTTP(ctx, "peer1", "status", req, rec)
+	a.ProxyPeerHTTP(ctx, "peer1", "status", config.PairingScopeReadOnly, req, rec)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ProxyPeerHTTP(status) code = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
 	}
@@ -169,7 +170,7 @@ func TestSingleURLPeerRetriesForwardMCPToolAndProxyPeerHTTP(t *testing.T) {
 
 	writeRec := httptest.NewRecorder()
 	writeReq := httptest.NewRequest(http.MethodPost, "/v1/peer/peer1/SendPrompt", bytes.NewReader([]byte(`{"text":"hi"}`)))
-	a.ProxyPeerHTTP(ctx, "peer1", "SendPrompt", writeReq, writeRec)
+	a.ProxyPeerHTTP(ctx, "peer1", "SendPrompt", config.PairingScopeOperate, writeReq, writeRec)
 	if writeRec.Code != http.StatusBadGateway {
 		t.Fatalf("ProxyPeerHTTP(SendPrompt) code = %d, want 502", writeRec.Code)
 	}
@@ -186,7 +187,7 @@ func TestSingleURLPeerRetriesForwardMCPToolAndProxyPeerHTTP(t *testing.T) {
 	}
 	proxyWriteCalls.Store(0)
 	multiReq := httptest.NewRequest(http.MethodPost, "/v1/peer/peer1/SendPrompt", strings.NewReader(`{"text":"hi"}`))
-	a.ProxyPeerHTTP(ctx, link.Name, "SendPrompt", multiReq, httptest.NewRecorder())
+	a.ProxyPeerHTTP(ctx, link.Name, "SendPrompt", config.PairingScopeOperate, multiReq, httptest.NewRecorder())
 	if calls := proxyWriteCalls.Load(); calls != 1 {
 		t.Fatalf("write replayed across alternate peer addresses after EOF, got %d attempts", calls)
 	}
@@ -232,7 +233,7 @@ func TestProxyPeerHTTPNDJSONAbruptCloseEmitsDisconnectSignal(t *testing.T) {
 	}
 
 	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		a.ProxyPeerHTTP(r.Context(), "stream-peer", "events", r, w)
+		a.ProxyPeerHTTP(r.Context(), "stream-peer", "events", config.PairingScopeReadOnly, r, w)
 	}))
 	t.Cleanup(proxySrv.Close)
 
