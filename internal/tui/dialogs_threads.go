@@ -31,7 +31,7 @@ const (
 
 	threadsTab           = "threads"
 	projectsTab          = "projects"
-	switcherWidth        = 96
+	switcherWidth        = 104
 	workingThreadsKey    = "working-threads:"
 	threadGroupKeyPrefix = "thread-group:"
 )
@@ -118,6 +118,13 @@ func (m Model) threadActions() []dialog.Action[intent] {
 	})
 	project.Tabs = tab
 
+	tagsLabel := "tags"
+	if len(m.hiddenTags) > 0 {
+		tagsLabel = fmt.Sprintf("tags:%d", len(m.hiddenTags))
+	}
+	tags := modelAction(keymap.DialogFilterTags, tagsLabel, Model.openHiddenTagsFilter)
+	tags.Tabs = tab
+
 	archived := toggleAction(keymap.DialogToggleArchived, "archived", m.showArchived, func(m Model) (Model, tea.Cmd) {
 		m.showArchived = !m.showArchived
 		m.bumpDomain(domainThreads)
@@ -142,6 +149,7 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		move(keymap.DialogMoveUp, "move", domain.ThreadMoveUp),
 		move(keymap.DialogMoveDown, "", domain.ThreadMoveDown),
 		project,
+		tags,
 		archived,
 		group,
 		undo,
@@ -178,8 +186,13 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 			if m.unread[id] {
 				readTitle, readCmd = "Mark read", domain.CmdThreadReadMark
 			}
+			tagsDesc := "Add or remove thread tags"
+			if len(current.Tags) > 0 {
+				tagsDesc = formatThreadTags(current.Tags)
+			}
 			return []dialog.Item[intent]{
 				{Key: "rename", Title: "Rename thread", Description: "Edit the thread title", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openRename(id) }},
+				{Key: "tags", Title: "Edit tags", Description: tagsDesc, KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openEditTags(id) }},
 				{Key: "pin", Title: pinTitle, Description: "Keep this thread at the top", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagPinned, id) }},
 				{Key: "settle", Title: settleTitle, Description: "Move between active and settled", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagSettled, id) }},
 				{Key: "archive", Title: archiveTitle, Description: "Hide or restore from the main list", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagArchived, id) }},
@@ -245,6 +258,180 @@ func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
 		}
 	})
 	return m.pushDialog(form), cmd
+}
+
+func parseTagInput(raw string) ([]string, error) {
+	if strings.ContainsAny(raw, "\r\n") {
+		return nil, fmt.Errorf("thread tag must be a single line")
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	candidates := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			continue
+		}
+		candidates = append(candidates, part)
+	}
+	return domain.NormalizeThreadTags(candidates)
+}
+
+func formatThreadTags(tags []string) string {
+	clean := domain.SanitizeStoredThreadTags(tags)
+	if len(clean) == 0 {
+		return ""
+	}
+	badges := make([]string, len(clean))
+	for i, tag := range clean {
+		badges[i] = "#" + tag
+	}
+	return strings.Join(badges, " ")
+}
+
+func (m Model) hiddenThreadIDs(extra ...domain.ThreadShell) map[domain.ThreadID]struct{} {
+	if len(m.hiddenTags) == 0 {
+		return nil
+	}
+	shells := make([]domain.ThreadShell, 0, len(m.threads)+len(m.archivedThreads)+len(extra))
+	shells = append(shells, m.threads...)
+	shells = append(shells, m.archivedThreads...)
+	shells = append(shells, extra...)
+	return domain.HiddenThreadIDs(shells, m.hiddenTags)
+}
+
+func (m Model) hiddenListedThreadCount() int {
+	if len(m.hiddenTags) == 0 {
+		return 0
+	}
+	hidden := m.hiddenThreadIDs()
+	if len(hidden) == 0 {
+		return 0
+	}
+	threads := m.triageOrderedThreads(m.showArchived)
+	if m.searchProject {
+		activeProject := m.activeProjectID()
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			return t.ProjectID != activeProject
+		})
+	}
+	count := 0
+	for _, t := range threads {
+		if _, ok := hidden[t.ID]; ok {
+			count++
+		}
+	}
+	return count
+}
+
+func (m Model) allKnownTags() []string {
+	seen := make(map[string]struct{})
+	var tags []string
+	addAll := func(raw []string) {
+		for _, tag := range domain.SanitizeStoredThreadTags(raw) {
+			if _, ok := seen[tag]; ok {
+				continue
+			}
+			seen[tag] = struct{}{}
+			tags = append(tags, tag)
+		}
+	}
+	for i := range m.threads {
+		addAll(m.threads[i].Tags)
+	}
+	for i := range m.archivedThreads {
+		addAll(m.archivedThreads[i].Tags)
+	}
+	addAll(m.hiddenTags)
+	slices.Sort(tags)
+	return tags
+}
+
+func (m Model) setHiddenTags(tags []string) (Model, tea.Cmd) {
+	clean := domain.SanitizeStoredThreadTags(tags)
+	m.hiddenTags = clean
+	m.defaultConfig.TUI.HiddenTags = slices.Clone(clean)
+	m.bumpDomain(domainThreads | domainSearch)
+	if m.backend == nil {
+		return m, nil
+	}
+	return m, m.saveHiddenTagsCmd(clean)
+}
+
+func (m Model) toggleHiddenTag(tag string) (Model, tea.Cmd) {
+	if idx := slices.Index(m.hiddenTags, tag); idx >= 0 {
+		next := slices.Delete(slices.Clone(m.hiddenTags), idx, idx+1)
+		return m.setHiddenTags(next)
+	}
+	next := append(slices.Clone(m.hiddenTags), tag)
+	return m.setHiddenTags(next)
+}
+
+func (m Model) openEditTags(id domain.ThreadID) (Model, tea.Cmd) {
+	thread, ok := m.findThread(id)
+	if !ok {
+		return m, m.setToast(toastError, "No active thread to tag")
+	}
+	form, cmd := dialog.NewForm(m.palette, "Edit tags", "save", []dialog.Field{
+		{Label: "Tags", Value: strings.Join(domain.SanitizeStoredThreadTags(thread.Tags), ", "), Placeholder: "Comma-separated tags (e.g. auto, ci)"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			tags, err := parseTagInput(values[0])
+			if err != nil {
+				return m, m.setToast(toastError, formatError(err))
+			}
+			if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
+				m = m.popDialog()
+			}
+			return m, m.updateThreadTagsCmd(id, tags)
+		}
+	})
+	return m.pushDialog(form), cmd
+}
+
+func (m Model) openHiddenTagsFilter() (Model, tea.Cmd) {
+	return m.openList("Hidden tags", dialog.Medium, listSource{
+		domains: domainThreads | domainTheme,
+		note: func(m Model) string {
+			if len(m.hiddenTags) == 0 {
+				return "Select a tag to hide matching threads and alerts"
+			}
+			return fmt.Sprintf("Hiding %s", formatThreadTags(m.hiddenTags))
+		},
+		empty: "No tags yet (edit a thread to add tags)",
+		items: func(m Model) []dialog.Item[intent] {
+			known := m.allKnownTags()
+			items := make([]dialog.Item[intent], 0, len(known)+1)
+			if len(m.hiddenTags) > 0 {
+				items = append(items, dialog.Item[intent]{
+					Key:         "action:show-all-tags",
+					Title:       "Show all hidden tags",
+					Description: "Clear all hidden-tag filters",
+					Hint:        fmt.Sprintf("%d hidden", len(m.hiddenTags)),
+					Intent:      func(m Model) (Model, tea.Cmd) { return m.setHiddenTags(nil) },
+				})
+			}
+			for _, tag := range known {
+				tagName := tag
+				hidden := slices.Contains(m.hiddenTags, tagName)
+				item := dialog.Item[intent]{
+					Key:      "tag:" + tagName,
+					Title:    "#" + tagName,
+					Hint:     "visible",
+					KeepOpen: true,
+					Intent:   func(m Model) (Model, tea.Cmd) { return m.toggleHiddenTag(tagName) },
+				}
+				if hidden {
+					item.Hint = "hidden"
+					item.Marker = "●"
+					item.MarkerColor = m.palette.Warning
+				}
+				items = append(items, item)
+			}
+			return items
+		},
+	})
 }
 
 func (m Model) listedThreads(includeArchived bool) []domain.ThreadShell {
@@ -343,6 +530,12 @@ func (m Model) appendThreadEntries(items []dialog.Item[intent], entries []thread
 
 func (m Model) threadItems() []dialog.Item[intent] {
 	threads := m.triageOrderedThreads(m.showArchived)
+	if hidden := m.hiddenThreadIDs(); len(hidden) > 0 {
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			_, ok := hidden[t.ID]
+			return ok
+		})
+	}
 	if m.searchProject {
 		activeProject := m.activeProjectID()
 		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
@@ -451,6 +644,9 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 	if thread.QueuedRunCount > 0 {
 		parts = append(parts, fmt.Sprintf("%d queued", thread.QueuedRunCount))
 	}
+	if tagBadges := formatThreadTags(thread.Tags); tagBadges != "" {
+		parts = append(parts, tagBadges)
+	}
 	item := dialog.Item[intent]{
 		Key:         string(thread.ID),
 		Category:    category,
@@ -459,6 +655,7 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 		Keywords: strings.Join([]string{
 			string(thread.ID), m.projectTitle(thread.ProjectID), thread.Branch,
 			string(thread.ProviderInstanceID), thread.ModelSelection.Model,
+			strings.Join(domain.SanitizeStoredThreadTags(thread.Tags), " "),
 		}, " "),
 		Hint:    m.threadHint(thread),
 		Current: thread.ID == m.activeThreadID,

@@ -147,7 +147,13 @@ func (m Model) syncPrompt() (Model, tea.Cmd) {
 	var notifyCmd tea.Cmd
 	if appeared {
 		m.promptShownAt = m.now()
-		m.notifications, notifyCmd = m.notifications.observePrompt(m.activeProj, next, m.defaultConfig.Notifications, m.focused, m.getenv)
+		var hidden map[domain.ThreadID]struct{}
+		if m.activeProj != nil {
+			hidden = m.hiddenThreadIDs(domain.BuildThreadShell(*m.activeProj))
+		} else {
+			hidden = m.hiddenThreadIDs()
+		}
+		m.notifications, notifyCmd = m.notifications.observePrompt(m.activeProj, next, hidden, m.defaultConfig.Notifications, m.focused, m.getenv)
 	}
 	needsLayout := appeared || hadPrompt != (next != nil) || (next != nil && next.Fullscreen() != prevFull)
 	if !needsLayout && next != nil {

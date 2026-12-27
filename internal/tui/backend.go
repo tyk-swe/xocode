@@ -357,6 +357,7 @@ type Backend interface {
 	DefaultConfig() config.Config
 	SetTheme(ctx context.Context, theme string) error
 	SetToolCallVisibility(ctx context.Context, visibility string) error
+	SetHiddenTags(ctx context.Context, tags []string) error
 	ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error)
 	SetFavoriteModel(ctx context.Context, ref domain.ModelRef, favorite bool) ([]domain.ModelRef, error)
 	ListPermissionRules(ctx context.Context, projectID domain.ProjectID) ([]domain.ResolvedPermissionRule, error)

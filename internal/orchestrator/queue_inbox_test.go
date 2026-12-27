@@ -484,6 +484,20 @@ func TestThreadRenamePinSettleAutoUnsettleAndRead(t *testing.T) {
 	}
 	env.dispatch(ctx, domain.ThreadMetadataUpdateCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Title: new("  Renamed Thread  ")})
 
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadTagsUpdateCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadTagsUpdate), Tags: []string{"bad\ntag"}}); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("expected ErrCommandRejected for multi-line tag, got %v", err)
+	}
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadTagsUpdateCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadTagsUpdate), Tags: []string{strings.Repeat("a", domain.MaxThreadTagLength+1)}}); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("expected ErrCommandRejected for over-length tag, got %v", err)
+	}
+	if _, err := env.engine.Dispatch(ctx, domain.ThreadTagsUpdateCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadTagsUpdate), Tags: []string{"   "}}); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("expected ErrCommandRejected for empty tag, got %v", err)
+	}
+	env.dispatch(ctx, domain.ThreadTagsUpdateCommand{BaseCommand: domain.NewBaseCommand(tid, domain.CmdThreadTagsUpdate), Tags: []string{"  auto  ", "ci", "auto"}})
+	if got := env.projection(ctx, tid).Thread.Tags; !slices.Equal(got, []string{"auto", "ci"}) {
+		t.Fatalf("expected normalized tags [auto ci], got %v", got)
+	}
+
 	env.dispatch(ctx, domain.ThreadPinSetCommand{BaseCommand: domain.BaseCommand{ThreadID: tid}, Pinned: true})
 	proj := env.projection(ctx, tid)
 	shell := domain.BuildThreadShell(proj)

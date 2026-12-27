@@ -86,6 +86,17 @@ type ThreadTagsUpdatedPayload struct {
 	Tags []string `json:"tags,omitempty"`
 }
 
+func (p *ThreadTagsUpdatedPayload) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Tags json.RawMessage `json:"tags,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	p.Tags = domain.DecodeStoredThreadTags(raw.Tags)
+	return nil
+}
+
 type ThreadToolOverridesUpdatedPayload struct {
 	ToolOverrides *domain.ThreadToolOverrides `json:"toolOverrides,omitempty"`
 }
@@ -388,7 +399,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 
 	case domain.EventThreadTagsUpdated:
 		err = applyPayload(ev, func(p ThreadTagsUpdatedPayload) {
-			proj.Thread.Tags = slices.Clone(p.Tags)
+			proj.Thread.Tags = domain.SanitizeStoredThreadTags(p.Tags)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 

@@ -126,6 +126,7 @@ type Model struct {
 	undo                 *threadUndo
 	unread               map[domain.ThreadID]bool
 	showArchived         bool
+	hiddenTags           []string
 	expandLegacyModels   bool
 	expandWorkingThreads bool
 	favoriteModels       []domain.ModelRef
@@ -236,6 +237,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		palette:            palette,
 		themeMode:          themeMode,
 		toolCallVisibility: toolCallVisibility,
+		hiddenTags:         domain.SanitizeStoredThreadTags(defCfg.TUI.HiddenTags),
 		sub:                &subState{},
 		clipboard:          newClipboardStore(cfg.clipboardReader),
 		revisions:          new(atomic.Uint64),
@@ -545,6 +547,11 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case toolCallVisibilitySavedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatErrorWithContext("Failed to save tool visibility", msg.err))
+		}
+		return m, nil
+	case hiddenTagsSavedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to save hidden tags", msg.err))
 		}
 		return m, nil
 	case toastDismissMsg:
@@ -1019,9 +1026,10 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	if !m.notifications.hydrated {
 		m.notifications = m.notifications.seedShells(allThreads)
 	} else {
+		hidden := m.hiddenThreadIDs()
 		for i := range msg.snapshot.Threads {
 			var notifyCmd tea.Cmd
-			m.notifications, notifyCmd = m.notifications.observeShell(msg.snapshot.Threads[i], m.defaultConfig.Notifications, m.focused, m.getenv)
+			m.notifications, notifyCmd = m.notifications.observeShell(msg.snapshot.Threads[i], hidden, m.defaultConfig.Notifications, m.focused, m.getenv)
 			if notifyCmd != nil {
 				cmds = append(cmds, notifyCmd)
 			}
@@ -1109,7 +1117,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	m.activeProjShell = &cachedThreadShell{proj: m.activeProj, shell: currentShell}
 	m.upsertThread(currentShell, false)
 	var notifyCmd tea.Cmd
-	m.notifications, notifyCmd = m.notifications.observeShell(currentShell, m.defaultConfig.Notifications, m.focused, m.getenv)
+	m.notifications, notifyCmd = m.notifications.observeShell(currentShell, m.hiddenThreadIDs(currentShell), m.defaultConfig.Notifications, m.focused, m.getenv)
 	if !proj.Thread.ExplicitUnread {
 		m.markSeen(proj.Thread.ID)
 	}
@@ -1163,7 +1171,7 @@ func (m Model) reloadForDeltas(ev Event, unread bool) (Model, tea.Cmd) {
 	var notify tea.Cmd
 	if ev.Shell != nil {
 		m.upsertThread(*ev.Shell, unread)
-		m.notifications, notify = m.notifications.observeShell(*ev.Shell, m.defaultConfig.Notifications, m.focused, m.getenv)
+		m.notifications, notify = m.notifications.observeShell(*ev.Shell, m.hiddenThreadIDs(*ev.Shell), m.defaultConfig.Notifications, m.focused, m.getenv)
 	}
 	next, reload := m.startThreadLoad(m.activeThreadID)
 	return next, tea.Batch(notify, reload)
@@ -1298,7 +1306,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			}
 			m.upsertThread(shell, true)
 			var notifyCmd tea.Cmd
-			m.notifications, notifyCmd = m.notifications.observeShell(shell, m.defaultConfig.Notifications, m.focused, m.getenv)
+			m.notifications, notifyCmd = m.notifications.observeShell(shell, m.hiddenThreadIDs(shell), m.defaultConfig.Notifications, m.focused, m.getenv)
 			return m, notifyCmd
 		}
 		if ev.Projection != nil {
@@ -1366,7 +1374,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.Shell != nil {
 			m.upsertThread(*ev.Shell, true)
 			var notifyCmd tea.Cmd
-			m.notifications, notifyCmd = m.notifications.observeShell(*ev.Shell, m.defaultConfig.Notifications, m.focused, m.getenv)
+			m.notifications, notifyCmd = m.notifications.observeShell(*ev.Shell, m.hiddenThreadIDs(*ev.Shell), m.defaultConfig.Notifications, m.focused, m.getenv)
 			return m, notifyCmd
 		}
 		return m, m.loadSnapshotCmd()

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"cmp"
+	"encoding/json"
 	"regexp"
 	"slices"
 	"strings"
@@ -130,6 +131,20 @@ type ThreadShell struct {
 
 func (s ThreadShell) IsIsolatedWorktree() bool {
 	return s.UsesIsolatedWorktree || strings.TrimSpace(s.WorktreePath) != "" || len(s.RepoWorktrees) > 0
+}
+
+func (s *ThreadShell) UnmarshalJSON(data []byte) error {
+	type alias ThreadShell
+	var raw struct {
+		*alias
+		Tags json.RawMessage `json:"tags,omitempty"`
+	}
+	raw.alias = (*alias)(s)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	s.Tags = DecodeStoredThreadTags(raw.Tags)
+	return nil
 }
 
 func (s ThreadShell) StatusPill() ThreadStatusPill {
@@ -474,7 +489,7 @@ func BuildThreadShell(p ThreadProjection) ThreadShell {
 		ID:                        p.Thread.ID,
 		ProjectID:                 p.Thread.ProjectID,
 		Title:                     p.Thread.Title,
-		Tags:                      slices.Clone(p.Thread.Tags),
+		Tags:                      SanitizeStoredThreadTags(p.Thread.Tags),
 		ProviderInstanceID:        p.Thread.ProviderInstanceID,
 		ModelSelection:            p.Thread.ModelSelection,
 		RuntimeMode:               p.Thread.RuntimeMode,

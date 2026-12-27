@@ -168,6 +168,11 @@ type ThreadMetadataUpdateCommand struct {
 	WorktreePath *string  `json:"worktreePath,omitempty"`
 }
 
+type ThreadTagsUpdateCommand struct {
+	BaseCommand
+	Tags []string `json:"tags"`
+}
+
 type ThreadWorkspaceMoveCommand struct {
 	BaseCommand
 	ProjectID            ProjectID `json:"projectId"`

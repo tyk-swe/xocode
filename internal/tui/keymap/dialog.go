@@ -28,6 +28,7 @@ const (
 	DialogActions        = "alt+m"
 	DialogMatches        = "alt+v"
 	DialogFilterProject  = "alt+p"
+	DialogFilterTags     = "alt+t"
 	DialogToggleArchived = "alt+a"
 	DialogToggleGroup    = "alt+g"
 	DialogUndo           = "ctrl+z"

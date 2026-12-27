@@ -302,6 +302,8 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return result.receipt, err
 	case domain.ThreadMetadataUpdateCommand:
 		return e.Threads.updateThreadMetadata(ctx, c)
+	case domain.ThreadTagsUpdateCommand:
+		return e.Threads.updateThreadTags(ctx, c)
 	case domain.ThreadTitleRegenerateCommand:
 		return e.Threads.regenerateThreadTitle(ctx, c)
 	case domain.ThreadWorkspaceMoveCommand:

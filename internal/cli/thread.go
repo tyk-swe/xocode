@@ -46,6 +46,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadShowCmd(st),
 		newThreadExportCmd(st),
 		newThreadRenameCmd(st),
+		newThreadTagCmd(st),
 		newThreadMoveCmd(st),
 		newThreadHandoffCmd(st),
 		newThreadAutoSettleCmd(st),
@@ -506,6 +507,8 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 		projectFlag     string
 		includeAll      bool
 		includeArchived bool
+		tagFlags        []string
+		hideTagFlags    []string
 	)
 
 	cmd := &cobra.Command{
@@ -513,6 +516,14 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 		Short: "List threads",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			wantedTags, err := domain.NormalizeThreadTags(tagFlags)
+			if err != nil {
+				return fmt.Errorf("invalid --tag: %w", err)
+			}
+			hiddenTags, err := domain.NormalizeThreadTags(hideTagFlags)
+			if err != nil {
+				return fmt.Errorf("invalid --hide-tag: %w", err)
+			}
 			return withResolved(cmd, st.withClient, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, projectID domain.ProjectID) error {
 				shells, err := a.ListThreads(ctx, app.ThreadFilter{
 					ProjectID:       projectID,
@@ -521,6 +532,7 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				shells = filterThreadShellsByTags(shells, wantedTags, hiddenTags)
 				projectNames := make(map[domain.ProjectID]string)
 				if !st.asJSON {
 					if projects, perr := a.ListProjects(ctx); perr == nil {
@@ -552,7 +564,40 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Filter by project ID, path, or title")
 	cmd.Flags().BoolVar(&includeAll, "all", false, "Include archived threads")
 	cmd.Flags().BoolVar(&includeArchived, "archived", false, "Include archived threads (alias for --all)")
+	cmd.Flags().StringArrayVar(&tagFlags, "tag", nil, "Include only threads with the given tag (repeatable)")
+	cmd.Flags().StringArrayVar(&hideTagFlags, "hide-tag", nil, "Hide threads with the given tag and their child threads (repeatable)")
 	return cmd
+}
+
+func filterThreadShellsByTags(shells []domain.ThreadShell, wantedTags, hiddenTags []string) []domain.ThreadShell {
+	if len(wantedTags) == 0 && len(hiddenTags) == 0 {
+		return shells
+	}
+	hidden := domain.HiddenThreadIDs(shells, hiddenTags)
+	wantedSet := make(map[string]struct{}, len(wantedTags))
+	for _, tag := range wantedTags {
+		wantedSet[tag] = struct{}{}
+	}
+	filtered := make([]domain.ThreadShell, 0, len(shells))
+	for _, shell := range shells {
+		if _, isHidden := hidden[shell.ID]; isHidden {
+			continue
+		}
+		if len(wantedSet) > 0 {
+			matched := false
+			for _, tag := range domain.SanitizeStoredThreadTags(shell.Tags) {
+				if _, ok := wantedSet[tag]; ok {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
+		filtered = append(filtered, shell)
+	}
+	return filtered
 }
 
 func threadShowContextUsage(proj domain.ThreadProjection) (*domain.TokenUsage, *float64) {
@@ -670,6 +715,9 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Title:       %s\n", proj.Thread.Title)
 				fmt.Fprintf(out, "Project:     %s\n", proj.Thread.ProjectID)
 				fmt.Fprintf(out, "Status:      %s\n", formatThreadListStatus(shell))
+				if len(shell.Tags) > 0 {
+					fmt.Fprintf(out, "Tags:        %s\n", strings.Join(shell.Tags, ", "))
+				}
 				fmt.Fprintf(out, "Provider:    %s (%s)\n", proj.Thread.ProviderInstanceID, proj.Thread.ModelSelection.Model)
 				fmt.Fprintf(out, "Modes:       runtime=%s, interaction=%s\n", proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
 				if proj.Thread.WorktreePath != "" {
@@ -909,6 +957,105 @@ func newThreadRenameCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+}
+
+func newThreadTagCmd(st *rootState) *cobra.Command {
+	var (
+		addFlags    []string
+		removeFlags []string
+		clearFlag   bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "tag <thread-id> [tag...]",
+		Short: "Set, add, remove, or clear tags on a thread",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			positional := args[1:]
+			hasFlags := len(addFlags) > 0 || len(removeFlags) > 0 || clearFlag
+			if len(positional) > 0 && hasFlags {
+				return fmt.Errorf("cannot combine positional tags with --add, --remove, or --clear")
+			}
+			if clearFlag && (len(addFlags) > 0 || len(removeFlags) > 0) {
+				return fmt.Errorf("cannot combine --clear with --add or --remove")
+			}
+			if len(positional) == 0 && !hasFlags {
+				return fmt.Errorf("specify tags to set, or use --add, --remove, or --clear")
+			}
+
+			var setTags, addTags, removeTags []string
+			var err error
+			if len(positional) > 0 {
+				setTags, err = domain.NormalizeThreadTags(positional)
+				if err != nil {
+					return err
+				}
+			}
+			if len(addFlags) > 0 {
+				addTags, err = domain.NormalizeThreadTags(addFlags)
+				if err != nil {
+					return fmt.Errorf("invalid --add tag: %w", err)
+				}
+			}
+			if len(removeFlags) > 0 {
+				removeTags, err = domain.NormalizeThreadTags(removeFlags)
+				if err != nil {
+					return fmt.Errorf("invalid --remove tag: %w", err)
+				}
+			}
+
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, current domain.ThreadProjection) error {
+				tid := current.Thread.ID
+				var nextTags []string
+				switch {
+				case clearFlag:
+					nextTags = nil
+				case len(positional) > 0:
+					nextTags = setTags
+				default:
+					existing := domain.SanitizeStoredThreadTags(current.Thread.Tags)
+					removeSet := make(map[string]struct{}, len(removeTags))
+					for _, tag := range removeTags {
+						removeSet[tag] = struct{}{}
+					}
+					merged := make([]string, 0, len(existing)+len(addTags))
+					for _, tag := range existing {
+						if _, drop := removeSet[tag]; !drop {
+							merged = append(merged, tag)
+						}
+					}
+					merged = append(merged, addTags...)
+					nextTags, err = domain.NormalizeThreadTags(merged)
+					if err != nil {
+						return err
+					}
+				}
+
+				if _, err := a.Submit(ctx, choices.UpdateTags(tid, nextTags)); err != nil {
+					return err
+				}
+				proj, err := loadProjection(ctx, a, tid)
+				if err != nil {
+					return err
+				}
+				payload := map[string]any{
+					"threadId":   tid,
+					"tags":       proj.Thread.Tags,
+					"thread":     proj.Thread,
+					"projection": proj,
+				}
+				if len(proj.Thread.Tags) == 0 {
+					return st.writeResult(cmd, payload, "Cleared tags on thread %s\n", tid)
+				}
+				return st.writeResult(cmd, payload, "Updated tags on thread %s: %s\n", tid, strings.Join(proj.Thread.Tags, ", "))
+			})
+		},
+	}
+
+	cmd.Flags().StringArrayVar(&addFlags, "add", nil, "Add a tag to the thread (repeatable)")
+	cmd.Flags().StringArrayVar(&removeFlags, "remove", nil, "Remove a tag from the thread (repeatable)")
+	cmd.Flags().BoolVar(&clearFlag, "clear", false, "Remove all tags from the thread")
+	return cmd
 }
 
 func newThreadMoveCmd(st *rootState) *cobra.Command {

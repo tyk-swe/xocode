@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -966,6 +967,7 @@ func TestTUIConfigParsingValidationAndRoundTrip(t *testing.T) {
 leader_key = "Ctrl+A"
 send_shortcut = "Ctrl+Enter"
 tool_call_visibility = "Hide_Successful"
+hidden_tags = ["  auto  ", "", "ci", "auto", "bad\nline"]
 
 [[tui.keybindings]]
 key = "ctrl+k"
@@ -993,6 +995,9 @@ when = "!diffOpen && composerEmpty"
 	if loaded.TUI.EffectiveToolCallVisibility() != ToolCallVisibilityHideSuccessful {
 		t.Fatalf("tool_call_visibility = %q, want %q", loaded.TUI.EffectiveToolCallVisibility(), ToolCallVisibilityHideSuccessful)
 	}
+	if !slices.Equal(loaded.TUI.HiddenTags, []string{"auto", "ci"}) {
+		t.Fatalf("hidden_tags = %v, want [auto ci]", loaded.TUI.HiddenTags)
+	}
 	if len(loaded.TUI.Keybindings) != 3 {
 		t.Fatalf("len(Keybindings) = %d, want 3", len(loaded.TUI.Keybindings))
 	}
@@ -1001,6 +1006,10 @@ when = "!diffOpen && composerEmpty"
 	}
 
 	cloned := loaded.Clone()
+	cloned.TUI.HiddenTags[0] = "changed"
+	if loaded.TUI.HiddenTags[0] != "auto" {
+		t.Fatalf("Clone did not isolate TUI.HiddenTags slice")
+	}
 	cloned.TUI.Keybindings[0].Key = "ctrl+z"
 	if loaded.TUI.Keybindings[0].Key != "ctrl+k" {
 		t.Fatalf("Clone did not isolate TUI.Keybindings slice")
@@ -1009,7 +1018,7 @@ when = "!diffOpen && composerEmpty"
 	check.NoError(t, Save(loaded), "Save tui")
 	reloaded, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir round-trip")
-	if reloaded.TUI.LeaderKey != "ctrl+a" || reloaded.TUI.SendShortcut != SendShortcutCtrlEnter || reloaded.TUI.ToolCallVisibility != ToolCallVisibilityHideSuccessful || len(reloaded.TUI.Keybindings) != 3 {
+	if reloaded.TUI.LeaderKey != "ctrl+a" || reloaded.TUI.SendShortcut != SendShortcutCtrlEnter || reloaded.TUI.ToolCallVisibility != ToolCallVisibilityHideSuccessful || !slices.Equal(reloaded.TUI.HiddenTags, []string{"auto", "ci"}) || len(reloaded.TUI.Keybindings) != 3 {
 		t.Fatalf("round-trip mismatch: %+v", reloaded.TUI)
 	}
 

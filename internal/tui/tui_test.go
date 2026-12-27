@@ -114,6 +114,8 @@ type fakeBackend struct {
 	savedThemes                []string
 	failSaveTheme              error
 	savedToolCallVisibilities  []string
+	savedHiddenTags            [][]string
+	failSaveHiddenTags         error
 	failSaveToolCallVisibility error
 	forkInputs                 []ForkThreadInput
 	createdInputs              []CreateThreadInput
@@ -133,6 +135,7 @@ type fakeBackend struct {
 	deletedThreads             []domain.ThreadID
 	deleteCommands             []domain.ThreadDeleteCommand
 	renamedThreads             map[domain.ThreadID]string
+	updatedTags                map[domain.ThreadID][]string
 	retitledThreads            []domain.ThreadID
 	pinnedCalls                []domain.ThreadID
 	settledCalls               []domain.ThreadID
@@ -779,6 +782,21 @@ func (f *fakeBackend) Dispatch(_ context.Context, cmd domain.Command) (domain.Th
 			f.renamedThreads[c.ThreadID] = trimmed
 			p.Thread.Title = trimmed
 		}
+		return *p, nil
+	case domain.ThreadTagsUpdateCommand:
+		p, ok := f.threads[c.ThreadID]
+		if !ok {
+			return domain.ThreadProjection{}, fmt.Errorf("thread %s not found", c.ThreadID)
+		}
+		normalized, err := domain.NormalizeThreadTags(c.Tags)
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		if f.updatedTags == nil {
+			f.updatedTags = make(map[domain.ThreadID][]string)
+		}
+		f.updatedTags[c.ThreadID] = slices.Clone(normalized)
+		p.Thread.Tags = slices.Clone(normalized)
 		return *p, nil
 	case domain.ThreadPinSetCommand:
 		p, ok := f.threads[c.ThreadID]
@@ -1521,6 +1539,18 @@ func (f *fakeBackend) SetToolCallVisibility(_ context.Context, visibility string
 	}
 	f.savedToolCallVisibilities = append(f.savedToolCallVisibilities, visibility)
 	f.tuiConfig.ToolCallVisibility = visibility
+	return nil
+}
+
+func (f *fakeBackend) SetHiddenTags(_ context.Context, tags []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failSaveHiddenTags != nil {
+		return f.failSaveHiddenTags
+	}
+	cloned := slices.Clone(tags)
+	f.savedHiddenTags = append(f.savedHiddenTags, cloned)
+	f.tuiConfig.HiddenTags = cloned
 	return nil
 }
 
@@ -11512,4 +11542,73 @@ func TestIssueDialogEditAndTrackerSelector(t *testing.T) {
 	assertScreen(t, m, []string{"Issue edit", "Original details"}, nil)
 	m = sendKey(t, m, tea.KeyPressMsg{Code: 's', Mod: tea.ModCtrl})
 	assertScreen(t, m, []string{"Confirm edit issue", "Title: Fix DNS", "Labels: infra", "Assignees: ana"}, nil)
+}
+
+func TestThreadSwitcherTagEditingAndHiddenTagFilter(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	parentID := domain.ThreadID("thr_1")
+	subRel := domain.ThreadRelationshipSubagent
+	subID := domain.ThreadID("thr_sub")
+	fb.threads[subID] = &domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 subID,
+			ProjectID:          "proj_1",
+			Title:              "Delegated Worker",
+			ProviderInstanceID: "claude",
+			Lineage: domain.ThreadLineage{
+				ParentThreadID:       &parentID,
+				RelationshipToParent: &subRel,
+				RootThreadID:         parentID,
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		UpdatedAt: now,
+	}
+
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = leader(t, m, 'l')
+	m = sendKey(t, m, press('m', tea.ModAlt))
+	m = typeText(t, m, "Edit tags")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Edit tags", "Comma-separated tags"}, nil)
+
+	m = typeText(t, m, "auto, ci")
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if !slices.Equal(fb.updatedTags[parentID], []string{"auto", "ci"}) {
+		t.Fatalf("expected CmdThreadTagsUpdate to persist [auto ci], got %+v", fb.updatedTags)
+	}
+	assertScreen(t, m, []string{"#auto #ci"}, nil)
+
+	m = sendKey(t, m, press('t', tea.ModAlt))
+	assertScreen(t, m, []string{"Hidden tags", "#auto", "#ci"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.savedHiddenTags) == 0 || !slices.Equal(fb.savedHiddenTags[len(fb.savedHiddenTags)-1], []string{"auto"}) {
+		t.Fatalf("expected SetHiddenTags([auto]), got %+v", fb.savedHiddenTags)
+	}
+	hidden := m.hiddenThreadIDs()
+	if _, ok := hidden[parentID]; !ok {
+		t.Fatalf("expected parent thread %s in hiddenThreadIDs, got %+v", parentID, hidden)
+	}
+	if _, ok := hidden[subID]; !ok {
+		t.Fatalf("expected child subagent %s to inherit hidden state, got %+v", subID, hidden)
+	}
+
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"1 thread hidden by tag"}, []string{"#auto #ci"})
+
+	m = sendKey(t, m, press('t', tea.ModAlt))
+	assertScreen(t, m, []string{"Show all hidden tags"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.savedHiddenTags) < 2 || len(fb.savedHiddenTags[len(fb.savedHiddenTags)-1]) != 0 {
+		t.Fatalf("expected Show all hidden tags to clear persisted hidden tags, got %+v", fb.savedHiddenTags)
+	}
+	assertScreen(t, m, []string{"#auto #ci"}, []string{"1 thread hidden by tag"})
 }

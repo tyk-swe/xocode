@@ -108,6 +108,11 @@ func (m Model) searchNotice() string {
 		return "Searching conversations…"
 	}
 	if m.search.input.Query == "" {
+		if count := m.hiddenListedThreadCount(); count == 1 {
+			return "1 thread hidden by tag"
+		} else if count > 1 {
+			return fmt.Sprintf("%d threads hidden by tag", count)
+		}
 		return ""
 	}
 	scope := "all projects"
@@ -132,8 +137,15 @@ func (m Model) searchHits(query string) []dialog.Item[intent] {
 	if query != m.search.input.Query {
 		return nil
 	}
+	var hidden map[domain.ThreadID]struct{}
+	if m.search.input.ThreadID == "" {
+		hidden = m.hiddenThreadIDs()
+	}
 	var items []dialog.Item[intent]
 	for _, hit := range m.search.page.Matches {
+		if _, isHidden := hidden[hit.ThreadID]; isHidden {
+			continue
+		}
 		item := dialog.Item[intent]{Title: hit.Title, Key: string(hit.ThreadID), Category: "Matches", Description: oneLine(hit.Snippet), Hint: hit.Source}
 		if m.search.input.ThreadID != "" {
 			item.Key = string(hit.MessageID)
