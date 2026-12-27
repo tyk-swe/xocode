@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -12,7 +14,10 @@ import (
 	"time"
 )
 
-const defaultRecentCommitsLimit = 100
+const (
+	defaultRecentCommitsLimit = 100
+	untrackedReadBufBytes     = 32 * 1024
+)
 
 type WorkspaceGitStatus struct {
 	RepoRoot         string `json:"repoRoot,omitempty"`
@@ -67,89 +72,236 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 	}
 
 	if porcelain.dirty {
-		diffRes, err := uncommittedDiffForRoot(ctx, repoRoot, dirs.commonDir, porcelain.headOID, porcelain.headOID != "", resolveDiffConfig([]DiffOption{WithStatOnly(true)}))
+		files, additions, deletions, err := inspectDirtySummary(ctx, repoRoot, porcelain, defaultCommandTimeout)
 		if err != nil {
 			return WorkspaceGitStatus{}, err
 		}
-		seen := make(map[string]struct{}, len(diffRes.Files))
-		for _, f := range diffRes.Files {
-			seen[f.Path] = struct{}{}
-		}
-		staged, stagedErr := stagedDiffForRoot(ctx, repoRoot, porcelain.headOID, porcelain.headOID != "")
-		status.UncommittedFiles = len(diffRes.Files)
-		status.Additions = diffRes.TotalInsertions
-		status.Deletions = diffRes.TotalDeletions
-		if stagedErr == nil {
-			for _, f := range staged.Files {
-				if _, ok := seen[f.Path]; ok {
-					continue
-				}
-				seen[f.Path] = struct{}{}
-				status.UncommittedFiles++
-				status.Additions += f.Insertions
-				status.Deletions += f.Deletions
-			}
-		}
+		status.UncommittedFiles = files
+		status.Additions = additions
+		status.Deletions = deletions
 	}
 	return status, nil
 }
 
-func stagedDiffForRoot(ctx context.Context, repoRoot, headOID string, headExists bool) (DiffResult, error) {
-	targetArgs := []string{"--cached"}
-	if headExists {
-		targetArgs = []string{"--cached", headOID}
+func inspectDirtySummary(ctx context.Context, repoRoot string, porcelain porcelainStatus, timeout time.Duration) (int, int, int, error) {
+	seen := make(map[string]struct{}, len(porcelain.untrackedPaths))
+	var files, additions, deletions int
+
+	addNumstat := func(entries []numstatEntry) {
+		for _, entry := range entries {
+			if _, ok := seen[entry.path]; ok {
+				continue
+			}
+			seen[entry.path] = struct{}{}
+			files++
+			additions += entry.insertions
+			deletions += entry.deletions
+		}
 	}
-	baseArgs := slices.Concat([]string{"--no-optional-locks"}, buildBaseDiffArgs(false))
-	return executeGitDiff(
-		ctx, repoRoot, "staged-diff", baseArgs, targetArgs, nil,
-		resolveDiffConfig([]DiffOption{WithStatOnly(true)}), defaultCommandTimeout,
-		DiffResult{},
-	)
+
+	if porcelain.hasTrackedDirty {
+		baseRef := porcelain.headOID
+		if baseRef == "" {
+			var err error
+			baseRef, err = emptyTreeOID(ctx, repoRoot, timeout)
+			if err != nil {
+				return 0, 0, 0, err
+			}
+		}
+		entries, err := runNumstatDiff(ctx, repoRoot, "dirty-numstat", []string{baseRef}, timeout)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		addNumstat(entries)
+	}
+
+	if porcelain.hasStaged {
+		targetArgs := []string{"--cached"}
+		if porcelain.headOID != "" {
+			targetArgs = []string{"--cached", porcelain.headOID}
+		}
+		entries, err := runNumstatDiff(ctx, repoRoot, "staged-numstat", targetArgs, timeout)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		addNumstat(entries)
+	}
+
+	var readBuf []byte
+	for _, relPath := range porcelain.untrackedPaths {
+		if _, ok := seen[relPath]; ok {
+			continue
+		}
+		fullPath := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return 0, 0, 0, err
+		}
+		if info.IsDir() {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			seen[relPath] = struct{}{}
+			files++
+			additions++
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if readBuf == nil {
+			readBuf = make([]byte, untrackedReadBufBytes)
+		}
+		lines, ok, err := countUntrackedFileLines(ctx, fullPath, readBuf)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		if !ok {
+			continue
+		}
+		seen[relPath] = struct{}{}
+		files++
+		additions += lines
+	}
+
+	return files, additions, deletions, nil
+}
+
+func runNumstatDiff(ctx context.Context, repoRoot, op string, targetArgs []string, timeout time.Duration) ([]numstatEntry, error) {
+	args := slices.Concat([]string{"--no-optional-locks"}, buildBaseDiffArgs(false), []string{"--numstat", "-z", "-M"}, targetArgs)
+	res, err := runGit(ctx, gitExecOptions{
+		op:      op,
+		dir:     repoRoot,
+		args:    args,
+		timeout: positiveDuration(timeout, defaultCommandTimeout),
+	})
+	if err != nil {
+		return nil, err
+	}
+	return parseNumstatZ(res.stdout), nil
+}
+
+func countUntrackedFileLines(ctx context.Context, path string, buf []byte) (int, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	defer f.Close()
+
+	var checked, lines int
+	var lastByte byte
+	var nonEmpty bool
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
+		n, readErr := f.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if checked < binaryCheckBytes {
+				checkLen := min(len(chunk), binaryCheckBytes-checked)
+				if bytes.IndexByte(chunk[:checkLen], 0) >= 0 {
+					return 0, true, nil
+				}
+				checked += checkLen
+			}
+			lines += bytes.Count(chunk, []byte{'\n'})
+			lastByte = chunk[n-1]
+			nonEmpty = true
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return 0, false, readErr
+		}
+	}
+
+	if nonEmpty && lastByte != '\n' {
+		lines++
+	}
+	return lines, true, nil
 }
 
 type porcelainStatus struct {
-	headOID  string
-	branch   string
-	detached bool
-	upstream string
-	ahead    int
-	behind   int
-	dirty    bool
+	headOID         string
+	branch          string
+	detached        bool
+	upstream        string
+	ahead           int
+	behind          int
+	dirty           bool
+	hasTrackedDirty bool
+	hasStaged       bool
+	untrackedPaths  []string
 }
 
 func inspectPorcelainV2(ctx context.Context, repoRoot string, timeout time.Duration) (porcelainStatus, error) {
 	res, err := runGitArgs(ctx, repoRoot, "status-porcelain-v2", timeout,
-		"--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-uall",
+		"--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-uall", "-z",
 	)
 	if err != nil {
 		return porcelainStatus{}, err
 	}
 
 	var st porcelainStatus
-	for line := range strings.Lines(string(res.stdout)) {
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
+	records := bytes.Split(res.stdout, []byte{0})
+	for i := 0; i < len(records); i++ {
+		if len(records[i]) == 0 {
 			continue
 		}
-		if oid, ok := strings.CutPrefix(line, "# branch.oid "); ok {
+		rec := string(records[i])
+		if oid, ok := strings.CutPrefix(rec, "# branch.oid "); ok {
 			if oid != "(initial)" {
 				st.headOID = oid
 			}
-		} else if head, ok := strings.CutPrefix(line, "# branch.head "); ok {
+			continue
+		}
+		if head, ok := strings.CutPrefix(rec, "# branch.head "); ok {
 			if head == "(detached)" {
 				st.detached = true
 			} else {
 				st.branch = head
 			}
-		} else if up, ok := strings.CutPrefix(line, "# branch.upstream "); ok {
+			continue
+		}
+		if up, ok := strings.CutPrefix(rec, "# branch.upstream "); ok {
 			st.upstream = up
-		} else if ab, ok := strings.CutPrefix(line, "# branch.ab "); ok {
+			continue
+		}
+		if ab, ok := strings.CutPrefix(rec, "# branch.ab "); ok {
 			if fields := strings.Fields(ab); len(fields) == 2 {
 				st.ahead, _ = strconv.Atoi(strings.TrimPrefix(fields[0], "+"))
 				st.behind, _ = strconv.Atoi(strings.TrimPrefix(fields[1], "-"))
 			}
-		} else if !strings.HasPrefix(line, "# ") {
-			st.dirty = true
+			continue
+		}
+		if strings.HasPrefix(rec, "# ") {
+			continue
+		}
+
+		st.dirty = true
+		if path, ok := strings.CutPrefix(rec, "? "); ok {
+			if path != "" && !strings.HasSuffix(path, "/") {
+				st.untrackedPaths = append(st.untrackedPaths, path)
+			}
+			continue
+		}
+		if strings.HasPrefix(rec, "1 ") || strings.HasPrefix(rec, "2 ") || strings.HasPrefix(rec, "u ") {
+			st.hasTrackedDirty = true
+			if len(rec) >= 4 && rec[2] != '.' {
+				st.hasStaged = true
+			}
+			if strings.HasPrefix(rec, "2 ") {
+				i++
+			}
 		}
 	}
 	if st.headOID == "" {
