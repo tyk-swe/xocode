@@ -527,6 +527,11 @@ CREATE INDEX IF NOT EXISTS idx_thread_attachments_thread
 		name:    "peer_links_ssh_transport",
 		run:     migratePeerLinksSSHTransport,
 	},
+	{
+		version: 23,
+		name:    "thread_projections_maintenance_indexes",
+		run:     migrateProjectionMaintenanceIndexes,
+	},
 }
 
 func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
@@ -896,6 +901,106 @@ CREATE INDEX IF NOT EXISTS idx_projections_needs_recovery
 			desired, row.threadID,
 		); err != nil {
 			return fmt.Errorf("update thread %s needs_recovery: %w", row.threadID, err)
+		}
+	}
+	return nil
+}
+
+func migrateProjectionMaintenanceIndexes(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect thread_projections columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(thread_projections)",
+	)
+	if err != nil {
+		return err
+	}
+	hasCol := make(map[string]bool, len(cols))
+	for _, col := range cols {
+		hasCol[col] = true
+	}
+	additions := []struct {
+		name string
+		ddl  string
+	}{
+		{"side_chat", "ALTER TABLE thread_projections ADD COLUMN side_chat INTEGER NOT NULL DEFAULT 0"},
+		{"usage_limit_retry_candidate", "ALTER TABLE thread_projections ADD COLUMN usage_limit_retry_candidate INTEGER NOT NULL DEFAULT 0"},
+		{"prompt_cache_expires_at", "ALTER TABLE thread_projections ADD COLUMN prompt_cache_expires_at TEXT"},
+	}
+	for _, add := range additions {
+		if hasCol[add.name] {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, add.ddl); err != nil {
+			return fmt.Errorf("add %s column: %w", add.name, err)
+		}
+	}
+
+	const ddl = `
+CREATE INDEX IF NOT EXISTS idx_projections_usage_limit_retry
+	ON thread_projections (usage_limit_retry_candidate, updated_at DESC, thread_id ASC)
+	WHERE deleted_at IS NULL
+		AND archived_at IS NULL
+		AND relationship_to_parent IS NOT 'subagent'
+		AND workflow_step = 0
+		AND side_chat = 0
+		AND usage_limit_retry_candidate = 1;
+
+CREATE INDEX IF NOT EXISTS idx_projections_prompt_cache_expires
+	ON thread_projections (prompt_cache_expires_at, updated_at DESC, thread_id ASC)
+	WHERE deleted_at IS NULL
+		AND archived_at IS NULL
+		AND relationship_to_parent IS NOT 'subagent'
+		AND workflow_step = 0
+		AND side_chat = 0
+		AND prompt_cache_expires_at IS NOT NULL;
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create projection maintenance indexes: %w", err)
+	}
+
+	type maintenanceRow struct {
+		threadID             string
+		sideChat             int
+		usageLimitCandidate  int
+		promptCacheExpiresAt sql.NullString
+		shellJSON            string
+	}
+	rows, err := queryRows(
+		ctx, tx, "list projections for maintenance column backfill",
+		func(r rowScanner) (maintenanceRow, error) {
+			var row maintenanceRow
+			return row, r.Scan(&row.threadID, &row.sideChat, &row.usageLimitCandidate, &row.promptCacheExpiresAt, &row.shellJSON)
+		},
+		"SELECT thread_id, side_chat, usage_limit_retry_candidate, prompt_cache_expires_at, shell_json FROM thread_projections",
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var shell domain.ThreadShell
+		if err := json.Unmarshal([]byte(row.shellJSON), &shell); err != nil {
+			return fmt.Errorf("decode shell %s for maintenance backfill: %w", row.threadID, err)
+		}
+		sideChat, usageLimitCandidate, promptCacheExpiresAt := shellMaintenanceColumns(shell)
+		if row.sideChat == sideChat &&
+			row.usageLimitCandidate == usageLimitCandidate &&
+			row.promptCacheExpiresAt == promptCacheExpiresAt {
+			continue
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			"UPDATE thread_projections SET side_chat = ?, usage_limit_retry_candidate = ?, prompt_cache_expires_at = ? WHERE thread_id = ?",
+			sideChat, usageLimitCandidate, promptCacheExpiresAt, row.threadID,
+		); err != nil {
+			return fmt.Errorf("update thread %s maintenance columns: %w", row.threadID, err)
 		}
 	}
 	return nil

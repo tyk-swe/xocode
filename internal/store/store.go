@@ -47,6 +47,22 @@ type Store struct {
 	eventStmtMu     sync.Mutex
 	eventInsertStmt *sql.Stmt
 	traceRecorder   atomic.Pointer[trace.Recorder]
+	quotaVersion    atomic.Uint64
+	projectVersion  atomic.Uint64
+}
+
+func (s *Store) QuotaVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.quotaVersion.Load()
+}
+
+func (s *Store) ProjectVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.projectVersion.Load()
 }
 
 func (s *Store) SetTraceRecorder(r trace.Recorder) {
@@ -97,6 +113,8 @@ func (s *Store) recordTxSpan(name string, start time.Time, wait time.Duration, e
 type Tx struct {
 	tx              *sql.Tx
 	eventInsertStmt *sql.Stmt
+	quotaVersion    *atomic.Uint64
+	projectVersion  *atomic.Uint64
 }
 
 func Open(ctx context.Context, dbPath string) (*Store, error) {
@@ -309,7 +327,12 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) (txErr error)
 			_ = sqlTx.Rollback()
 		}
 	}()
-	if err := fn(&Tx{tx: sqlTx, eventInsertStmt: s.cachedEventInsertStmt()}); err != nil {
+	if err := fn(&Tx{
+		tx:              sqlTx,
+		eventInsertStmt: s.cachedEventInsertStmt(),
+		quotaVersion:    &s.quotaVersion,
+		projectVersion:  &s.projectVersion,
+	}); err != nil {
 		return err
 	}
 	if err := sqlTx.Commit(); err != nil {
@@ -331,41 +354,54 @@ func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) (txErr error)
 		return fmt.Errorf("store: begin read tx: %w", err)
 	}
 	defer func() { _ = sqlTx.Rollback() }()
-	return fn(&Tx{tx: sqlTx, eventInsertStmt: s.cachedEventInsertStmt()})
+	return fn(&Tx{
+		tx:              sqlTx,
+		eventInsertStmt: s.cachedEventInsertStmt(),
+		quotaVersion:    &s.quotaVersion,
+		projectVersion:  &s.projectVersion,
+	})
 }
 
 func (s *Store) Events() *EventStore {
 	return &EventStore{exec: s.db, insertStmt: s.cachedEventInsertStmt()}
 }
-func (s *Store) Projections() *ProjectionStore       { return &ProjectionStore{exec: s.db} }
-func (s *Store) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: s.db} }
-func (s *Store) Outbox() *OutboxStore                { return &s.outbox }
-func (s *Store) Projects() *ProjectStore             { return &ProjectStore{exec: s.db} }
+func (s *Store) Projections() *ProjectionStore  { return &ProjectionStore{exec: s.db} }
+func (s *Store) Receipts() *CommandReceiptStore { return &CommandReceiptStore{exec: s.db} }
+func (s *Store) Outbox() *OutboxStore           { return &s.outbox }
+func (s *Store) Projects() *ProjectStore {
+	return &ProjectStore{exec: s.db, projectVersion: &s.projectVersion}
+}
 func (s *Store) Workflows() *WorkflowStore           { return &WorkflowStore{exec: s.db} }
 func (s *Store) Favorites() *FavoriteModelStore      { return &FavoriteModelStore{exec: s.db} }
 func (s *Store) ScheduledTasks() *ScheduledTaskStore { return &ScheduledTaskStore{exec: s.db} }
 func (s *Store) PRGuides() *PRGuideStore             { return &PRGuideStore{exec: s.db} }
 func (s *Store) ThreadLinks() *ThreadLinkStore       { return &ThreadLinkStore{exec: s.db} }
 func (s *Store) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore{exec: s.db} }
-func (s *Store) Usage() *UsageStore                  { return &UsageStore{exec: s.db} }
-func (s *Store) MCPTokens() *MCPTokenStore           { return &MCPTokenStore{exec: s.db} }
-func (s *Store) ToolApprovals() *ToolApprovalStore   { return &ToolApprovalStore{exec: s.db} }
-func (s *Store) PeerLinks() *PeerLinkStore           { return &PeerLinkStore{exec: s.db} }
+func (s *Store) Usage() *UsageStore {
+	return &UsageStore{exec: s.db, quotaVersion: &s.quotaVersion}
+}
+func (s *Store) MCPTokens() *MCPTokenStore         { return &MCPTokenStore{exec: s.db} }
+func (s *Store) ToolApprovals() *ToolApprovalStore { return &ToolApprovalStore{exec: s.db} }
+func (s *Store) PeerLinks() *PeerLinkStore         { return &PeerLinkStore{exec: s.db} }
 
-func (t *Tx) Events() *EventStore                 { return &EventStore{exec: t.tx, insertStmt: t.eventInsertStmt} }
-func (t *Tx) Projections() *ProjectionStore       { return &ProjectionStore{exec: t.tx} }
-func (t *Tx) Receipts() *CommandReceiptStore      { return &CommandReceiptStore{exec: t.tx} }
-func (t *Tx) Outbox() *OutboxStore                { return &OutboxStore{exec: t.tx} }
-func (t *Tx) Projects() *ProjectStore             { return &ProjectStore{exec: t.tx} }
+func (t *Tx) Events() *EventStore            { return &EventStore{exec: t.tx, insertStmt: t.eventInsertStmt} }
+func (t *Tx) Projections() *ProjectionStore  { return &ProjectionStore{exec: t.tx} }
+func (t *Tx) Receipts() *CommandReceiptStore { return &CommandReceiptStore{exec: t.tx} }
+func (t *Tx) Outbox() *OutboxStore           { return &OutboxStore{exec: t.tx} }
+func (t *Tx) Projects() *ProjectStore {
+	return &ProjectStore{exec: t.tx, projectVersion: t.projectVersion}
+}
 func (t *Tx) Workflows() *WorkflowStore           { return &WorkflowStore{exec: t.tx} }
 func (t *Tx) ScheduledTasks() *ScheduledTaskStore { return &ScheduledTaskStore{exec: t.tx} }
 func (t *Tx) PRGuides() *PRGuideStore             { return &PRGuideStore{exec: t.tx} }
 func (t *Tx) ThreadLinks() *ThreadLinkStore       { return &ThreadLinkStore{exec: t.tx} }
-func (t *Tx) Usage() *UsageStore                  { return &UsageStore{exec: t.tx} }
-func (t *Tx) ThreadSearch() *ThreadSearchStore    { return &ThreadSearchStore{exec: t.tx} }
-func (t *Tx) MCPTokens() *MCPTokenStore           { return &MCPTokenStore{exec: t.tx} }
-func (t *Tx) ToolApprovals() *ToolApprovalStore   { return &ToolApprovalStore{exec: t.tx} }
-func (t *Tx) PeerLinks() *PeerLinkStore           { return &PeerLinkStore{exec: t.tx} }
+func (t *Tx) Usage() *UsageStore {
+	return &UsageStore{exec: t.tx, quotaVersion: t.quotaVersion}
+}
+func (t *Tx) ThreadSearch() *ThreadSearchStore  { return &ThreadSearchStore{exec: t.tx} }
+func (t *Tx) MCPTokens() *MCPTokenStore         { return &MCPTokenStore{exec: t.tx} }
+func (t *Tx) ToolApprovals() *ToolApprovalStore { return &ToolApprovalStore{exec: t.tx} }
+func (t *Tx) PeerLinks() *PeerLinkStore         { return &PeerLinkStore{exec: t.tx} }
 
 func (s *Store) IntegrityCheck(ctx context.Context) (string, error) {
 	var res string

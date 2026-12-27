@@ -4673,3 +4673,246 @@ INSERT INTO thread_projections (
 		t.Fatalf("unexpected query plan for ReferencedAttachmentIDs:\n%s", batchPlan)
 	}
 }
+
+func TestMigrateProjectionMaintenanceCandidates(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "xocode.db")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	foundTarget := false
+	for _, m := range migrations {
+		if m.version >= 23 {
+			foundTarget = true
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
+		}
+	}
+	if !foundTarget {
+		_ = rawDB.Close()
+		t.Fatal("migration 23 not found")
+	}
+
+	pid := domain.NewProjectID()
+	completedAt := now.Add(-10 * time.Minute)
+	resetAt := now.Add(-time.Minute)
+	inWindowOffset := now.Add(90 * time.Second).In(time.FixedZone("UTC+2", 2*3600))
+	expiredCache := now.Add(-5 * time.Minute)
+
+	insertV22Row := func(proj domain.ThreadProjection) domain.ThreadID {
+		t.Helper()
+		proj.Thread.ProjectID = pid
+		proj.Thread.CreatedAt = now.Add(-time.Hour)
+		if proj.Thread.Lineage.RootThreadID == "" {
+			proj.Thread.Lineage.RootThreadID = proj.Thread.ID
+		}
+		proj.UpdatedAt = now
+		shell := domain.BuildThreadShell(proj)
+		shellBytes, err := json.Marshal(shell)
+		if err != nil {
+			t.Fatalf("marshal shell: %v", err)
+		}
+		projBytes, err := json.Marshal(proj)
+		if err != nil {
+			t.Fatalf("marshal proj: %v", err)
+		}
+		wfStep := 0
+		if proj.Thread.Lineage.WorkflowStep {
+			wfStep = 1
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at,
+	tool_payloads_pruned_at, needs_recovery
+) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, NULL, 0)`,
+			string(proj.Thread.ID), string(proj.Thread.ProjectID), string(proj.Thread.Lineage.RootThreadID),
+			nullStringPtr(proj.Thread.Lineage.ParentThreadID), nullStringPtr(proj.Thread.Lineage.RelationshipToParent),
+			wfStep, string(shell.Status), string(shellBytes), string(projBytes),
+			formatTime(proj.Thread.CreatedAt), formatTime(proj.UpdatedAt),
+			formatNullTime(proj.Thread.ArchivedAt), formatNullTime(proj.Thread.DeletedAt),
+		); err != nil {
+			t.Fatalf("insert v22 row %s: %v", proj.Thread.ID, err)
+		}
+		return proj.Thread.ID
+	}
+
+	ulRunID := domain.RunID("run_mig_ul")
+	ulID := insertV22Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_mig_ul", Title: "usage limit"},
+		Runs: []domain.Run{{
+			ID:          ulRunID,
+			Ordinal:     1,
+			Status:      domain.RunStatusFailed,
+			CompletedAt: &completedAt,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_mig_ul",
+			RunID:   &ulRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+
+	heldRunID := domain.RunID("run_mig_held_1")
+	heldID := insertV22Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_mig_held", Title: "held queued"},
+		Runs: []domain.Run{
+			{ID: heldRunID, Ordinal: 1, Status: domain.RunStatusFailed, CompletedAt: &completedAt},
+			{ID: "run_mig_held_2", Ordinal: 2, Status: domain.RunStatusQueued, QueueHeld: true},
+		},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_mig_held",
+			RunID:   &heldRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+
+	ptOffset := domain.ProviderThreadID("pt_mig_offset")
+	offsetID := insertV22Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_mig_offset", Title: "offset cache", ActiveProviderThreadID: &ptOffset},
+		Runs:   []domain.Run{{ID: "run_mig_offset", Ordinal: 1, Status: domain.RunStatusCompleted, CompletedAt: &completedAt}},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptOffset,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           150_000,
+				PromptCacheExpiresAt: &inWindowOffset,
+				UpdatedAt:            completedAt,
+			},
+		}},
+	})
+
+	sideChatRunID := domain.RunID("run_mig_sidechat")
+	insertV22Row(domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:      "thr_mig_sidechat",
+			Title:   "side chat usage limit",
+			Lineage: domain.ThreadLineage{SideChat: true},
+		},
+		Runs: []domain.Run{{ID: sideChatRunID, Ordinal: 1, Status: domain.RunStatusFailed, CompletedAt: &completedAt}},
+		TurnItems: []domain.TurnItem{{
+			ID:      "item_mig_sidechat",
+			RunID:   &sideChatRunID,
+			Type:    domain.TurnItemError,
+			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
+		}},
+	})
+
+	ptExpired := domain.ProviderThreadID("pt_mig_expired")
+	insertV22Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_mig_expired", Title: "expired cache", ActiveProviderThreadID: &ptExpired},
+		Runs:   []domain.Run{{ID: "run_mig_expired", Ordinal: 1, Status: domain.RunStatusCompleted, CompletedAt: &completedAt}},
+		ProviderThreads: []domain.ProviderThread{{
+			ID: ptExpired,
+			ContextUsage: &domain.TokenUsage{
+				UsedTokens:           150_000,
+				PromptCacheExpiresAt: &expiredCache,
+				UpdatedAt:            completedAt,
+			},
+		}},
+	})
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open (migrate v22 -> v23): %v", err)
+	}
+	defer s.Close()
+
+	after := now.Add(-time.Second)
+	before := now.Add(2*time.Minute + time.Second)
+	filter := ThreadListFilter{
+		UsageLimitRetryCandidates: true,
+		PromptCacheCandidates:     true,
+		PromptCacheAfter:          &after,
+		PromptCacheBefore:         &before,
+	}
+
+	checkCandidates := func(st *Store, label string) {
+		t.Helper()
+		got, err := st.Projections().ListShells(ctx, filter)
+		if err != nil {
+			t.Fatalf("ListShells (%s): %v", label, err)
+		}
+		gotIDs := make(map[domain.ThreadID]bool, len(got))
+		for _, shell := range got {
+			gotIDs[shell.ID] = true
+		}
+		wantIDs := map[domain.ThreadID]bool{
+			ulID:     true,
+			heldID:   true,
+			offsetID: true,
+		}
+		if !reflect.DeepEqual(gotIDs, wantIDs) {
+			t.Fatalf("ListShells (%s) = %v, want %v", label, gotIDs, wantIDs)
+		}
+	}
+
+	checkCandidates(s, "after v23 migration")
+
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 23"); err != nil {
+		t.Fatalf("delete schema_migrations >= 23: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	s2, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-Open after clearing migration 23: %v", err)
+	}
+	defer s2.Close()
+	checkCandidates(s2, "after v23 replay")
+}

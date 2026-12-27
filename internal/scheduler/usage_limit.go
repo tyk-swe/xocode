@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -11,10 +12,111 @@ import (
 const (
 	usageLimitContinuationPrompt = "Continue where you left off."
 	usageLimitMaxOverdue         = 24 * time.Hour
+	usageLimitFailoverCooldown   = time.Minute
 )
+
+type failoverCacheVersion struct {
+	epoch          uint64
+	quotaVersion   uint64
+	projectVersion uint64
+}
+
+type usageLimitWaitEntry struct {
+	updatedAt         time.Time
+	hasResetAt        bool
+	resetAt           time.Time
+	nextFailoverCheck time.Time
+	failoverVersion   failoverCacheVersion
+}
+
+type failoverTickKey struct {
+	projectID   domain.ProjectID
+	instanceID  domain.ProviderInstanceID
+	model       string
+	optionsJSON string
+}
+
+type failoverTickResult struct {
+	selection domain.ModelSelection
+	notice    string
+	ok        bool
+}
 
 func WithUsageLimitRetry(enabled bool) Option {
 	return func(s *Scheduler) { s.usageLimitRetry = enabled }
+}
+
+func (s *Scheduler) InvalidateUsageLimitFailoverCache() {
+	s.failoverEpoch.Add(1)
+}
+
+func (s *Scheduler) currentFailoverVersion() failoverCacheVersion {
+	version := failoverCacheVersion{epoch: s.failoverEpoch.Load()}
+	if s.store != nil {
+		version.quotaVersion = s.store.QuotaVersion()
+		version.projectVersion = s.store.ProjectVersion()
+	}
+	return version
+}
+
+func (s *Scheduler) shouldSkipUsageLimitShell(
+	threadID domain.ThreadID,
+	updatedAt time.Time,
+	now time.Time,
+	version failoverCacheVersion,
+) bool {
+	s.mu.Lock()
+	entry, ok := s.usageLimitWaits[threadID]
+	s.mu.Unlock()
+	if !ok || !entry.updatedAt.Equal(updatedAt) {
+		return false
+	}
+	if !entry.hasResetAt {
+		return true
+	}
+	if !entry.resetAt.After(now) {
+		return false
+	}
+	if s.usageLimitFailover == nil {
+		return true
+	}
+	return entry.failoverVersion == version && now.Before(entry.nextFailoverCheck)
+}
+
+func (s *Scheduler) setUsageLimitWait(threadID domain.ThreadID, entry usageLimitWaitEntry) {
+	s.mu.Lock()
+	s.usageLimitWaits[threadID] = entry
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) clearUsageLimitWait(threadID domain.ThreadID) {
+	s.mu.Lock()
+	delete(s.usageLimitWaits, threadID)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) pruneUsageLimitWaits(seen map[domain.ThreadID]struct{}) {
+	s.mu.Lock()
+	for id := range s.usageLimitWaits {
+		if _, ok := seen[id]; !ok {
+			delete(s.usageLimitWaits, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func makeFailoverTickKey(projectID domain.ProjectID, primary domain.ModelSelection) failoverTickKey {
+	key := failoverTickKey{
+		projectID:  projectID,
+		instanceID: primary.InstanceID,
+		model:      primary.Model,
+	}
+	if len(primary.Options) > 0 {
+		if raw, err := json.Marshal(primary.Options); err == nil {
+			key.optionsJSON = string(raw)
+		}
+	}
+	return key
 }
 
 func (s *Scheduler) recordSystemNotice(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, severity, text string) {
@@ -29,6 +131,10 @@ func (s *Scheduler) recordSystemNotice(ctx context.Context, threadID domain.Thre
 }
 
 func (s *Scheduler) resumeUsageLimitedShells(ctx context.Context, shells []domain.ThreadShell, now time.Time) {
+	version := s.currentFailoverVersion()
+	seen := make(map[domain.ThreadID]struct{}, len(shells))
+	tickFailovers := make(map[failoverTickKey]failoverTickResult)
+
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return
@@ -42,12 +148,17 @@ func (s *Scheduler) resumeUsageLimitedShells(ctx context.Context, shells []domai
 		if shell.Status != domain.ShellStatusFailed && !(shell.Status == domain.ShellStatusQueued && shell.HeldQueuedRunCount > 0) {
 			continue
 		}
+		seen[shell.ID] = struct{}{}
+		if s.shouldSkipUsageLimitShell(shell.ID, shell.UpdatedAt, now, version) {
+			continue
+		}
 		proj, found, err := s.store.Projections().Get(ctx, shell.ID)
 		if err != nil || !found {
 			continue
 		}
 		run, resetAt, ok := usageLimitPending(proj, now)
 		if !ok {
+			s.setUsageLimitWait(shell.ID, usageLimitWaitEntry{updatedAt: shell.UpdatedAt})
 			continue
 		}
 		selection := run.ModelSelection
@@ -55,18 +166,38 @@ func (s *Scheduler) resumeUsageLimitedShells(ctx context.Context, shells []domai
 		var fallbackNotice string
 		if resetAt.After(now) {
 			if s.usageLimitFailover == nil {
+				s.setUsageLimitWait(shell.ID, usageLimitWaitEntry{
+					updatedAt:  shell.UpdatedAt,
+					hasResetAt: true,
+					resetAt:    resetAt,
+				})
 				continue
 			}
-			fbSel, notice, ok := s.usageLimitFailover(ctx, proj.Thread.ProjectID, run.ModelSelection, now)
-			if !ok {
+			key := makeFailoverTickKey(proj.Thread.ProjectID, run.ModelSelection)
+			fb, checked := tickFailovers[key]
+			if !checked {
+				fbSel, notice, ok := s.usageLimitFailover(ctx, proj.Thread.ProjectID, run.ModelSelection, now)
+				fb = failoverTickResult{selection: fbSel, notice: notice, ok: ok}
+				tickFailovers[key] = fb
+			}
+			if !fb.ok {
+				s.setUsageLimitWait(shell.ID, usageLimitWaitEntry{
+					updatedAt:         shell.UpdatedAt,
+					hasResetAt:        true,
+					resetAt:           resetAt,
+					nextFailoverCheck: now.Add(usageLimitFailoverCooldown),
+					failoverVersion:   version,
+				})
 				continue
 			}
-			selection = fbSel
-			allowProviderOverride = fbSel.InstanceID != proj.Thread.ProviderInstanceID
-			fallbackNotice = notice
+			selection = fb.selection
+			allowProviderOverride = fb.selection.InstanceID != proj.Thread.ProviderInstanceID
+			fallbackNotice = fb.notice
 		} else if now.Sub(resetAt) > usageLimitMaxOverdue {
+			s.setUsageLimitWait(shell.ID, usageLimitWaitEntry{updatedAt: shell.UpdatedAt})
 			continue
 		}
+		s.clearUsageLimitWait(shell.ID)
 		res, err := s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.CommandID("cmd_usage_limit_" + string(run.ID)),
@@ -88,6 +219,7 @@ func (s *Scheduler) resumeUsageLimitedShells(ctx context.Context, shells []domai
 			s.recordSystemNotice(ctx, proj.Thread.ID, nil, "warning", fallbackNotice)
 		}
 	}
+	s.pruneUsageLimitWaits(seen)
 }
 
 func retryCeiling(proj domain.ThreadProjection, run domain.Run) *domain.PermissionCeiling {

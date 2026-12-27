@@ -88,6 +88,7 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 	if domain.ProjectionNeedsRecovery(proj) {
 		needsRecovery = 1
 	}
+	sideChat, usageLimitCandidate, promptCacheExpiresAt := shellMaintenanceColumns(shell)
 	return withExecTx(ctx, s.exec, func(exec dbExecutor) error {
 		_, err = exec.ExecContext(
 			ctx,
@@ -96,8 +97,9 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				relationship_to_parent, workflow_step, status, worktree_path,
 				last_sequence, shell_json, projection_json,
 				created_at, updated_at, archived_at, deleted_at,
-				tool_payloads_pruned_at, needs_recovery
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+				tool_payloads_pruned_at, needs_recovery,
+				side_chat, usage_limit_retry_candidate, prompt_cache_expires_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
 			ON CONFLICT(thread_id) DO UPDATE SET
 				project_id = excluded.project_id,
 				root_thread_id = excluded.root_thread_id,
@@ -113,7 +115,10 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				archived_at = excluded.archived_at,
 				deleted_at = excluded.deleted_at,
 				tool_payloads_pruned_at = NULL,
-				needs_recovery = excluded.needs_recovery`,
+				needs_recovery = excluded.needs_recovery,
+				side_chat = excluded.side_chat,
+				usage_limit_retry_candidate = excluded.usage_limit_retry_candidate,
+				prompt_cache_expires_at = excluded.prompt_cache_expires_at`,
 			string(proj.Thread.ID),
 			string(proj.Thread.ProjectID),
 			string(proj.Thread.Lineage.RootThreadID),
@@ -130,6 +135,9 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 			formatNullTime(proj.Thread.ArchivedAt),
 			formatNullTime(proj.Thread.DeletedAt),
 			needsRecovery,
+			sideChat,
+			usageLimitCandidate,
+			promptCacheExpiresAt,
 		)
 		if err != nil {
 			return fmt.Errorf("projection store upsert (%s): %w", proj.Thread.ID, err)
@@ -614,6 +622,20 @@ func (s *ProjectionStore) ListShells(
 	return queryRows(ctx, s.exec, "projection store list shells", scanJSON[domain.ThreadShell](nil), query, args...)
 }
 
+func shellMaintenanceColumns(shell domain.ThreadShell) (int, int, sql.NullString) {
+	sideChat := 0
+	if shell.Lineage.SideChat {
+		sideChat = 1
+	}
+	usageLimitCandidate := 0
+	if shell.LastErrorClass == domain.FailureClassUsageLimit &&
+		(shell.Status == domain.ShellStatusFailed ||
+			(shell.Status == domain.ShellStatusQueued && shell.HeldQueuedRunCount > 0)) {
+		usageLimitCandidate = 1
+	}
+	return sideChat, usageLimitCandidate, formatNullTime(shell.PromptCacheExpiresAt)
+}
+
 func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 	var where []string
 	var args []any
@@ -626,9 +648,9 @@ func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 	}
 	if !filter.IncludeSubagents {
 		where = append(where,
-			"("+prefix+"relationship_to_parent IS NULL OR "+prefix+"relationship_to_parent != 'subagent')",
+			prefix+"relationship_to_parent IS NOT 'subagent'",
 			prefix+"workflow_step = 0",
-			"COALESCE(json_extract("+prefix+"shell_json, '$.lineage.sideChat'), 0) = 0",
+			prefix+"side_chat = 0",
 		)
 	}
 	if filter.ProjectID != "" {
@@ -652,24 +674,17 @@ func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 	if filter.UsageLimitRetryCandidates || filter.PromptCacheCandidates {
 		var candidateClauses []string
 		if filter.UsageLimitRetryCandidates {
-			candidateClauses = append(candidateClauses,
-				"(json_extract("+prefix+"shell_json, '$.lastErrorClass') = ? AND ("+
-					prefix+"status = ? OR ("+prefix+"status = ? AND COALESCE(json_extract("+prefix+"shell_json, '$.heldQueuedRunCount'), 0) > 0)))")
-			args = append(args,
-				string(domain.FailureClassUsageLimit),
-				string(domain.ShellStatusFailed),
-				string(domain.ShellStatusQueued),
-			)
+			candidateClauses = append(candidateClauses, prefix+"usage_limit_retry_candidate = 1")
 		}
 		if filter.PromptCacheCandidates {
 			var cacheClauses []string
-			cacheClauses = append(cacheClauses, "json_extract("+prefix+"shell_json, '$.promptCacheExpiresAt') IS NOT NULL")
+			cacheClauses = append(cacheClauses, prefix+"prompt_cache_expires_at IS NOT NULL")
 			if filter.PromptCacheAfter != nil {
-				cacheClauses = append(cacheClauses, "julianday(json_extract("+prefix+"shell_json, '$.promptCacheExpiresAt')) >= julianday(?)")
+				cacheClauses = append(cacheClauses, prefix+"prompt_cache_expires_at >= ?")
 				args = append(args, formatTime(*filter.PromptCacheAfter))
 			}
 			if filter.PromptCacheBefore != nil {
-				cacheClauses = append(cacheClauses, "julianday(json_extract("+prefix+"shell_json, '$.promptCacheExpiresAt')) <= julianday(?)")
+				cacheClauses = append(cacheClauses, prefix+"prompt_cache_expires_at <= ?")
 				args = append(args, formatTime(*filter.PromptCacheBefore))
 			}
 			candidateClauses = append(candidateClauses, "("+strings.Join(cacheClauses, " AND ")+")")
@@ -684,6 +699,30 @@ func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 }
 
 func (filter ThreadListFilter) selectThreads(columns string) (string, []any) {
+	if filter.UsageLimitRetryCandidates && filter.PromptCacheCandidates {
+		ulFilter := filter
+		ulFilter.PromptCacheCandidates = false
+		ulFilter.PromptCacheAfter = nil
+		ulFilter.PromptCacheBefore = nil
+		ulFilter.Limit = 0
+		ulWhere, ulArgs := ulFilter.whereClauses("")
+
+		pcFilter := filter
+		pcFilter.UsageLimitRetryCandidates = false
+		pcFilter.Limit = 0
+		pcWhere, pcArgs := pcFilter.whereClauses("")
+
+		subQuery := "SELECT rowid FROM thread_projections WHERE " + strings.Join(ulWhere, " AND ") +
+			" UNION SELECT rowid FROM thread_projections WHERE " + strings.Join(pcWhere, " AND ")
+		args := append(ulArgs, pcArgs...)
+		return buildSelect(
+			"SELECT "+columns+" FROM thread_projections",
+			[]string{"rowid IN (" + subQuery + ")"},
+			"updated_at DESC, thread_id ASC",
+			filter.Limit,
+			args,
+		)
+	}
 	where, args := filter.whereClauses("")
 	return buildSelect("SELECT "+columns+" FROM thread_projections", where, "updated_at DESC, thread_id ASC", filter.Limit, args)
 }
