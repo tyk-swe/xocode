@@ -81,6 +81,10 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 	if proj.Thread.Lineage.WorkflowStep {
 		wfStep = 1
 	}
+	needsRecovery := 0
+	if domain.ProjectionNeedsRecovery(proj) {
+		needsRecovery = 1
+	}
 	return withExecTx(ctx, s.exec, func(exec dbExecutor) error {
 		_, err = exec.ExecContext(
 			ctx,
@@ -89,8 +93,8 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				relationship_to_parent, workflow_step, status, worktree_path,
 				last_sequence, shell_json, projection_json,
 				created_at, updated_at, archived_at, deleted_at,
-				tool_payloads_pruned_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+				tool_payloads_pruned_at, needs_recovery
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
 			ON CONFLICT(thread_id) DO UPDATE SET
 				project_id = excluded.project_id,
 				root_thread_id = excluded.root_thread_id,
@@ -105,7 +109,8 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				updated_at = excluded.updated_at,
 				archived_at = excluded.archived_at,
 				deleted_at = excluded.deleted_at,
-				tool_payloads_pruned_at = NULL`,
+				tool_payloads_pruned_at = NULL,
+				needs_recovery = excluded.needs_recovery`,
 			string(proj.Thread.ID),
 			string(proj.Thread.ProjectID),
 			string(proj.Thread.Lineage.RootThreadID),
@@ -121,6 +126,7 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 			formatTime(proj.UpdatedAt),
 			formatNullTime(proj.Thread.ArchivedAt),
 			formatNullTime(proj.Thread.DeletedAt),
+			needsRecovery,
 		)
 		if err != nil {
 			return fmt.Errorf("projection store upsert (%s): %w", proj.Thread.ID, err)
@@ -420,11 +426,24 @@ func (s *ProjectionStore) ProjectID(
 	)
 }
 
+const listRecoveryCandidateThreadIDsQuery = `SELECT thread_id
+FROM thread_projections
+WHERE deleted_at IS NULL AND needs_recovery = 1
+ORDER BY updated_at DESC, thread_id ASC`
+
 func (s *ProjectionStore) ListLiveThreadIDs(ctx context.Context) ([]domain.ThreadID, error) {
 	return queryRows(
 		ctx, s.exec, "projection store list live thread ids",
 		scanStringID[domain.ThreadID],
 		"SELECT thread_id FROM thread_projections WHERE deleted_at IS NULL ORDER BY updated_at DESC, thread_id ASC",
+	)
+}
+
+func (s *ProjectionStore) ListRecoveryCandidateThreadIDs(ctx context.Context) ([]domain.ThreadID, error) {
+	return queryRows(
+		ctx, s.exec, "projection store list recovery candidate thread ids",
+		scanStringID[domain.ThreadID],
+		listRecoveryCandidateThreadIDsQuery,
 	)
 }
 

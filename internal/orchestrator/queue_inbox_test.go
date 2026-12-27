@@ -1691,7 +1691,7 @@ func TestCrashRecoveryClearsPendingSettleOnInterruptedRun(t *testing.T) {
 	})
 	check.NoError(t, err, "SendMessage")
 
-	summary, err := env.engine.recoverThreadLocked(ctx, tid, nil)
+	summary, err := env.engine.recoverThreadLocked(ctx, tid, nil, nil)
 	check.NoError(t, err, "recoverThreadLocked")
 	if summary.InterruptedRuns != 1 {
 		t.Fatalf("InterruptedRuns = %d, want 1", summary.InterruptedRuns)
