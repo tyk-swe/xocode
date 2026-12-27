@@ -112,3 +112,82 @@ func TestAppLiveVCSUpdatesAndImmediateWorktreeBranchSync(t *testing.T) {
 		t.Fatalf("expected 0 watched dirs after RemoveProject, got %d", got)
 	}
 }
+
+func TestAppVCSWatcherUnwatchesArchivedAndSettledWorktrees(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	repo := initVCSRepo(t)
+	adapter := mock.New()
+	a, err := Open(ctx, WithHomeDir(t.TempDir()), WithDisableCheckpoints(true), WithExtraAdapters(adapter))
+	check.NoError(t, err, "Open")
+	defer func() { _ = a.Close(context.Background()) }()
+
+	project, _, err := a.RegisterProject(ctx, repo, "vcs-lifecycle")
+	check.NoError(t, err, "RegisterProject")
+
+	useWorktree := true
+	thread, err := a.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Lifecycle worktree",
+		ModelSelection: domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		Worktree:       &useWorktree,
+		Branch:         "feat/lifecycle",
+	})
+	check.NoError(t, err, "CreateThread")
+	wtPath := thread.Thread.WorktreePath
+	if wtPath == "" {
+		t.Fatalf("expected thread worktree path to be populated")
+	}
+
+	isWatched := func(target string) bool {
+		for _, dir := range a.vcs.watcher.WatchedWorkspaces() {
+			if sameCanonicalPath(dir, target) {
+				return true
+			}
+		}
+		return false
+	}
+
+	waitForWatched := func(target string, want bool, label string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if isWatched(target) == want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("%s: expected watched(%s)=%v, watched workspaces=%v", label, target, want, a.vcs.watcher.WatchedWorkspaces())
+	}
+
+	waitForWatched(repo, true, "project root initially watched")
+	waitForWatched(wtPath, true, "active worktree initially watched")
+
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadArchiveCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadArchive),
+	})
+	check.NoError(t, err, "ArchiveThread")
+	waitForWatched(wtPath, false, "archived worktree unwatched")
+	waitForWatched(repo, true, "project root remains watched after archive")
+
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadUnarchiveCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadUnarchive),
+	})
+	check.NoError(t, err, "UnarchiveThread")
+	waitForWatched(wtPath, true, "unarchived worktree re-watched")
+
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadSettleSet),
+		Settled:     true,
+	})
+	check.NoError(t, err, "SetThreadSettled(true)")
+	waitForWatched(wtPath, false, "settled worktree unwatched")
+
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{
+		BaseCommand: domain.NewBaseCommand(thread.Thread.ID, domain.CmdThreadSettleSet),
+		Settled:     false,
+	})
+	check.NoError(t, err, "SetThreadSettled(false)")
+	waitForWatched(wtPath, true, "unsettled worktree re-watched")
+}

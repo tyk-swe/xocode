@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -17,10 +18,15 @@ import (
 )
 
 const (
-	defaultDebounce      = 250 * time.Millisecond
-	subscriberBufferSize = 32
-	relevantOps          = fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename
+	defaultDebounce          = 250 * time.Millisecond
+	maxDefaultInspectWorkers = 4
+	subscriberBufferSize     = 32
+	relevantOps              = fsnotify.Create | fsnotify.Write | fsnotify.Remove | fsnotify.Rename
 )
+
+func defaultMaxConcurrentInspects() int {
+	return max(1, min(runtime.NumCPU(), maxDefaultInspectWorkers))
+}
 
 type Update struct {
 	Workdir string
@@ -53,6 +59,14 @@ func WithResolveFunc(fn func(context.Context, string) (checkpoint.RepoMetadataDi
 	}
 }
 
+func WithMaxConcurrentInspects(n int) Option {
+	return func(w *Watcher) {
+		if n > 0 {
+			w.maxConcurrentInspects = n
+		}
+	}
+}
+
 type watchedWorkspace struct {
 	workdir           string
 	repoRoot          string
@@ -60,6 +74,7 @@ type watchedWorkspace struct {
 	commonDir         string
 	watchedDirs       map[string]struct{}
 	timer             *time.Timer
+	queued            bool
 	inspecting        bool
 	dirtyWhileInspect bool
 	pendingAfterPause bool
@@ -68,9 +83,10 @@ type watchedWorkspace struct {
 }
 
 type Watcher struct {
-	debounce time.Duration
-	inspect  func(context.Context, string) (checkpoint.WorkspaceGitStatus, error)
-	resolve  func(context.Context, string) (checkpoint.RepoMetadataDirs, error)
+	debounce              time.Duration
+	maxConcurrentInspects int
+	inspect               func(context.Context, string) (checkpoint.WorkspaceGitStatus, error)
+	resolve               func(context.Context, string) (checkpoint.RepoMetadataDirs, error)
 
 	mu            sync.Mutex
 	ctx           context.Context
@@ -80,6 +96,8 @@ type Watcher struct {
 	workspaces    map[string]*watchedWorkspace
 	dirWorkspaces map[string]map[string]struct{}
 	pausedRepos   map[string]int
+	pendingQueue  []string
+	queueNotify   chan struct{}
 	wg            sync.WaitGroup
 
 	subMu     sync.Mutex
@@ -89,13 +107,15 @@ type Watcher struct {
 
 func NewWatcher(opts ...Option) *Watcher {
 	w := &Watcher{
-		debounce:      defaultDebounce,
-		inspect:       checkpoint.InspectWorkspaceGit,
-		resolve:       checkpoint.ResolveRepoMetadataDirs,
-		workspaces:    make(map[string]*watchedWorkspace),
-		dirWorkspaces: make(map[string]map[string]struct{}),
-		pausedRepos:   make(map[string]int),
-		subs:          make(map[chan Update]struct{}),
+		debounce:              defaultDebounce,
+		maxConcurrentInspects: defaultMaxConcurrentInspects(),
+		inspect:               checkpoint.InspectWorkspaceGit,
+		resolve:               checkpoint.ResolveRepoMetadataDirs,
+		workspaces:            make(map[string]*watchedWorkspace),
+		dirWorkspaces:         make(map[string]map[string]struct{}),
+		pausedRepos:           make(map[string]int),
+		queueNotify:           make(chan struct{}, 1),
+		subs:                  make(map[chan Update]struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -127,6 +147,10 @@ func (w *Watcher) Start(ctx context.Context) error {
 	}
 	w.wg.Add(1)
 	go w.loop(runCtx, fsw)
+	for range w.maxConcurrentInspects {
+		w.wg.Add(1)
+		go w.workerLoop(runCtx)
+	}
 	return nil
 }
 
@@ -147,6 +171,7 @@ func (w *Watcher) Close() {
 			ws.timer = nil
 		}
 	}
+	w.pendingQueue = nil
 	clear(w.workspaces)
 	clear(w.dirWorkspaces)
 	w.mu.Unlock()
@@ -452,6 +477,10 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 			newlyCreatedDirs = walkExistingDirs(evPath)
 		}
 	}
+	var refHeadsDirs []string
+	if base == "refs" {
+		refHeadsDirs = walkExistingDirs(filepath.Join(evPath, "heads"))
+	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -481,13 +510,16 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 				continue
 			}
 			if base == "refs" {
-				headsDir := filepath.Join(evPath, "heads")
-				for _, d := range walkExistingDirs(headsDir) {
+				for _, d := range refHeadsDirs {
 					w.addDirLocked(wsKey, ws, d)
 				}
 				continue
 			}
-			if isWatchedGitRootFile(base) {
+			if parent == ws.gitDir && isPerWorktreeGitRootFile(base) {
+				w.scheduleWorkspaceLocked(wsKey)
+				continue
+			}
+			if isSharedGitRootFile(base) {
 				w.scheduleWorkspaceLocked(wsKey)
 			}
 			continue
@@ -495,11 +527,19 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 
 		gitHeads := filepath.Join(ws.gitDir, "refs", "heads")
 		commonHeads := filepath.Join(ws.commonDir, "refs", "heads")
-		if isSameOrSubdir(parent, gitHeads) || (ws.commonDir != "" && isSameOrSubdir(parent, commonHeads)) {
+		inGitHeads := isSameOrSubdir(parent, gitHeads)
+		inCommonHeads := ws.commonDir != "" && isSameOrSubdir(parent, commonHeads)
+		if inGitHeads || inCommonHeads {
 			for _, d := range newlyCreatedDirs {
 				w.addDirLocked(wsKey, ws, d)
 			}
-			w.scheduleWorkspaceLocked(wsKey)
+			headsRoot := commonHeads
+			if inGitHeads {
+				headsRoot = gitHeads
+			}
+			if shouldScheduleForBranchRef(ws, headsRoot, evPath, len(newlyCreatedDirs) > 0) {
+				w.scheduleWorkspaceLocked(wsKey)
+			}
 			continue
 		}
 
@@ -526,6 +566,9 @@ func (w *Watcher) scheduleWorkspaceLocked(key string) {
 		ws.dirtyWhileInspect = true
 		return
 	}
+	if ws.queued {
+		return
+	}
 	if ws.timer != nil {
 		ws.timer.Reset(w.debounce)
 		return
@@ -538,36 +581,95 @@ func (w *Watcher) scheduleWorkspaceLocked(key string) {
 
 func (w *Watcher) onDebounce(runCtx context.Context, key string) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.closed || runCtx.Err() != nil {
-		w.mu.Unlock()
 		return
 	}
 	ws := w.workspaces[key]
 	if ws == nil {
-		w.mu.Unlock()
 		return
 	}
 	ws.timer = nil
 	if w.pausedRepos[ws.repoRoot] > 0 {
 		ws.pendingAfterPause = true
-		w.mu.Unlock()
 		return
 	}
 	if ws.inspecting {
 		ws.dirtyWhileInspect = true
-		w.mu.Unlock()
 		return
 	}
-	ws.inspecting = true
-	workdir := ws.workdir
-	w.wg.Add(1)
-	w.mu.Unlock()
+	if ws.queued {
+		return
+	}
+	ws.queued = true
+	w.pendingQueue = append(w.pendingQueue, key)
+	w.signalQueueLocked()
+}
 
-	go w.runInspect(runCtx, key, workdir)
+func (w *Watcher) signalQueueLocked() {
+	select {
+	case w.queueNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Watcher) workerLoop(runCtx context.Context) {
+	defer w.wg.Done()
+	for {
+		key, workdir, ok := w.dequeueInspect(runCtx)
+		if !ok {
+			return
+		}
+		w.runInspect(runCtx, key, workdir)
+	}
+}
+
+func (w *Watcher) dequeueInspect(runCtx context.Context) (string, string, bool) {
+	for {
+		w.mu.Lock()
+		if w.closed || runCtx.Err() != nil {
+			w.mu.Unlock()
+			return "", "", false
+		}
+		for len(w.pendingQueue) > 0 {
+			key := w.pendingQueue[0]
+			w.pendingQueue[0] = ""
+			w.pendingQueue = w.pendingQueue[1:]
+			if len(w.pendingQueue) == 0 {
+				w.pendingQueue = nil
+			}
+			ws := w.workspaces[key]
+			if ws == nil {
+				continue
+			}
+			ws.queued = false
+			if w.pausedRepos[ws.repoRoot] > 0 {
+				ws.pendingAfterPause = true
+				continue
+			}
+			if ws.inspecting {
+				ws.dirtyWhileInspect = true
+				continue
+			}
+			ws.inspecting = true
+			workdir := ws.workdir
+			if len(w.pendingQueue) > 0 {
+				w.signalQueueLocked()
+			}
+			w.mu.Unlock()
+			return key, workdir, true
+		}
+		w.mu.Unlock()
+
+		select {
+		case <-runCtx.Done():
+			return "", "", false
+		case <-w.queueNotify:
+		}
+	}
 }
 
 func (w *Watcher) runInspect(runCtx context.Context, key, workdir string) {
-	defer w.wg.Done()
 	status, err := w.inspect(runCtx, workdir)
 
 	w.mu.Lock()
@@ -594,13 +696,44 @@ func (w *Watcher) runInspect(runCtx context.Context, key, workdir string) {
 	}
 }
 
-func isWatchedGitRootFile(name string) bool {
+func isPerWorktreeGitRootFile(name string) bool {
 	switch name {
-	case "HEAD", "HEAD.lock", "index", "index.lock", "packed-refs", "packed-refs.lock", "reftable":
+	case "HEAD", "HEAD.lock", "index", "index.lock":
 		return true
 	default:
 		return false
 	}
+}
+
+func isSharedGitRootFile(name string) bool {
+	switch name {
+	case "packed-refs", "packed-refs.lock", "reftable":
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldScheduleForBranchRef(ws *watchedWorkspace, headsRoot, evPath string, isDirCreate bool) bool {
+	if !ws.hasStatus {
+		return true
+	}
+	rel, err := filepath.Rel(headsRoot, evPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return true
+	}
+	refName := strings.TrimSuffix(filepath.ToSlash(rel), ".lock")
+	if refName == "" {
+		return true
+	}
+	if ws.lastStatus.Branch == refName || ws.lastStatus.BaseBranch == refName {
+		return true
+	}
+	if isDirCreate {
+		prefix := refName + "/"
+		return strings.HasPrefix(ws.lastStatus.Branch, prefix) || strings.HasPrefix(ws.lastStatus.BaseBranch, prefix)
+	}
+	return false
 }
 
 func collectGitMetadataDirs(gitDir, commonDir string) []string {

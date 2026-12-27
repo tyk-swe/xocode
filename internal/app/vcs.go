@@ -122,6 +122,8 @@ func shouldResyncVCSWorkspaces(live orchestrator.LiveEvent) bool {
 	}
 	switch live.Event.Event.Type {
 	case domain.EventThreadCreated,
+		domain.EventThreadArchived,
+		domain.EventThreadUnarchived,
 		domain.EventThreadDeleted,
 		domain.EventThreadMetadataUpdated,
 		domain.EventThreadSettledUpdated:
@@ -140,7 +142,7 @@ func (c *vcsCoordinator) syncWorkspaces(ctx context.Context) {
 		return
 	}
 	shells, err := c.store.Projections().ListShells(ctx, store.ThreadListFilter{
-		IncludeArchived:  true,
+		IncludeArchived:  false,
 		IncludeSubagents: true,
 	})
 	if err != nil {
@@ -155,6 +157,9 @@ func (c *vcsCoordinator) syncWorkspaces(ctx context.Context) {
 		}
 	}
 	for _, s := range shells {
+		if s.Settled {
+			continue
+		}
 		if _, active := activeProjects[s.ProjectID]; !active {
 			continue
 		}

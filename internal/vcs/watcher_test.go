@@ -2,10 +2,12 @@ package vcs
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,7 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 )
 
-func runGit(t *testing.T, dir string, args ...string) {
+func runGit(t testing.TB, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
@@ -29,7 +31,7 @@ func runGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
-func initTestRepo(t *testing.T) string {
+func initTestRepo(t testing.TB) string {
 	t.Helper()
 	dir := t.TempDir()
 	runGit(t, dir, "init", "-b", "main")
@@ -43,6 +45,29 @@ func initTestRepo(t *testing.T) string {
 		t.Fatalf("canonicalize: %v", err)
 	}
 	return canonical
+}
+
+func addLinkedWorktree(t testing.TB, repo, branch string) string {
+	t.Helper()
+	wtPath := filepath.Join(t.TempDir(), filepath.Base(branch))
+	runGit(t, repo, "worktree", "add", "-b", branch, wtPath)
+	canonical, err := checkpoint.CanonicalizePath(wtPath)
+	if err != nil {
+		t.Fatalf("canonicalize worktree: %v", err)
+	}
+	return canonical
+}
+
+func recordPeakAtomic(peak *atomic.Int32, value int32) {
+	for {
+		prev := peak.Load()
+		if value <= prev {
+			return
+		}
+		if peak.CompareAndSwap(prev, value) {
+			return
+		}
+	}
 }
 
 func waitForUpdate(t *testing.T, ch <-chan Update, timeout time.Duration, match func(Update) bool) Update {
@@ -280,4 +305,311 @@ func TestWatcherCleanupAndZeroLeakedGoroutines(t *testing.T) {
 	if after := runtime.NumGoroutine(); after > before {
 		t.Fatalf("goroutine leak detected: before=%d after=%d", before, after)
 	}
+}
+
+func TestWatcherBoundedConcurrentInspects(t *testing.T) {
+	const (
+		worktreeCount = 16
+		maxConcurrent = 3
+	)
+	repo := initTestRepo(t)
+	workdirs := make([]string, 0, worktreeCount)
+	workdirs = append(workdirs, repo)
+	for i := 1; i < worktreeCount; i++ {
+		workdirs = append(workdirs, addLinkedWorktree(t, repo, fmt.Sprintf("pool/wt-%02d", i)))
+	}
+
+	var (
+		active atomic.Int32
+		peak   atomic.Int32
+		mu     sync.Mutex
+		seen   = make(map[string]struct{}, worktreeCount)
+		done   = make(chan struct{})
+	)
+
+	w := NewWatcher(
+		WithDebounce(20*time.Millisecond),
+		WithMaxConcurrentInspects(maxConcurrent),
+		WithInspectFunc(func(ctx context.Context, dir string) (checkpoint.WorkspaceGitStatus, error) {
+			cur := active.Add(1)
+			recordPeakAtomic(&peak, cur)
+			defer active.Add(-1)
+
+			timer := time.NewTimer(25 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return checkpoint.WorkspaceGitStatus{}, ctx.Err()
+			case <-timer.C:
+			}
+
+			mu.Lock()
+			if _, ok := seen[dir]; !ok {
+				seen[dir] = struct{}{}
+				if len(seen) == worktreeCount {
+					close(done)
+				}
+			}
+			mu.Unlock()
+
+			return checkpoint.WorkspaceGitStatus{
+				RepoRoot:   dir,
+				Branch:     "main",
+				HeadCommit: "packed-rev",
+			}, nil
+		}),
+	)
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Close()
+
+	for _, dir := range workdirs {
+		if err := w.Watch(context.Background(), dir); err != nil {
+			t.Fatalf("Watch %s: %v", dir, err)
+		}
+	}
+
+	packedRefs := filepath.Join(repo, ".git", "packed-refs")
+	if err := os.WriteFile(packedRefs, []byte("# pack-refs with: peeled fully-peeled sorted\n"), 0o644); err != nil {
+		t.Fatalf("write packed-refs: %v", err)
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		mu.Lock()
+		completed := len(seen)
+		mu.Unlock()
+		t.Fatalf("timed out waiting for all %d worktrees to complete, got %d", worktreeCount, completed)
+	}
+
+	if got := peak.Load(); got > maxConcurrent {
+		t.Fatalf("peak concurrent inspects = %d, want <= %d", got, maxConcurrent)
+	}
+	if got := peak.Load(); got < 1 {
+		t.Fatalf("expected at least 1 inspect call, got peak=%d", got)
+	}
+}
+
+func TestWatcherIsolatesPerWorktreeRootAndBranchRefEvents(t *testing.T) {
+	repo := initTestRepo(t)
+	wtAlpha := addLinkedWorktree(t, repo, "feat/alpha")
+	wtBeta := addLinkedWorktree(t, repo, "feat/beta")
+
+	branches := map[string]string{
+		repo:    "main",
+		wtAlpha: "feat/alpha",
+		wtBeta:  "feat/beta",
+	}
+
+	var (
+		mu     sync.Mutex
+		counts = make(map[string]int)
+		seq    atomic.Int64
+	)
+
+	w := NewWatcher(
+		WithDebounce(25*time.Millisecond),
+		WithInspectFunc(func(_ context.Context, dir string) (checkpoint.WorkspaceGitStatus, error) {
+			n := seq.Add(1)
+			mu.Lock()
+			counts[dir]++
+			mu.Unlock()
+			return checkpoint.WorkspaceGitStatus{
+				RepoRoot:   dir,
+				Branch:     branches[dir],
+				BaseBranch: "main",
+				HeadCommit: fmt.Sprintf("rev-%d", n),
+			}, nil
+		}),
+	)
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Close()
+
+	for _, dir := range []string{repo, wtAlpha, wtBeta} {
+		if err := w.Watch(context.Background(), dir); err != nil {
+			t.Fatalf("Watch %s: %v", dir, err)
+		}
+	}
+
+	waitForCount := func(dir string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			got := counts[dir]
+			mu.Unlock()
+			if got >= want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		mu.Lock()
+		got := counts[dir]
+		mu.Unlock()
+		t.Fatalf("timed out waiting for %s inspect count >= %d, got %d", dir, want, got)
+	}
+
+	resetCounts := func() {
+		mu.Lock()
+		clear(counts)
+		mu.Unlock()
+	}
+
+	countFor := func(dir string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[dir]
+	}
+
+	packedRefs := filepath.Join(repo, ".git", "packed-refs")
+	if err := os.WriteFile(packedRefs, []byte("# warmup\n"), 0o644); err != nil {
+		t.Fatalf("write packed-refs warmup: %v", err)
+	}
+	waitForCount(repo, 1)
+	waitForCount(wtAlpha, 1)
+	waitForCount(wtBeta, 1)
+	time.Sleep(80 * time.Millisecond)
+
+	resetCounts()
+	headLock := filepath.Join(repo, ".git", "HEAD.lock")
+	if err := os.WriteFile(headLock, []byte("1"), 0o644); err != nil {
+		t.Fatalf("write HEAD.lock: %v", err)
+	}
+	_ = os.Remove(headLock)
+	waitForCount(repo, 1)
+
+	indexLock := filepath.Join(repo, ".git", "index.lock")
+	if err := os.WriteFile(indexLock, []byte("1"), 0o644); err != nil {
+		t.Fatalf("write index.lock: %v", err)
+	}
+	_ = os.Remove(indexLock)
+	waitForCount(repo, 2)
+	time.Sleep(150 * time.Millisecond)
+
+	if got := countFor(wtAlpha); got != 0 {
+		t.Fatalf("expected wtAlpha not to be inspected on main HEAD/index changes, got %d", got)
+	}
+	if got := countFor(wtBeta); got != 0 {
+		t.Fatalf("expected wtBeta not to be inspected on main HEAD/index changes, got %d", got)
+	}
+
+	resetCounts()
+	alphaRefLock := filepath.Join(repo, ".git", "refs", "heads", "feat", "alpha.lock")
+	if err := os.WriteFile(alphaRefLock, []byte("1"), 0o644); err != nil {
+		t.Fatalf("write alpha.lock: %v", err)
+	}
+	_ = os.Remove(alphaRefLock)
+	waitForCount(wtAlpha, 1)
+	time.Sleep(150 * time.Millisecond)
+
+	if got := countFor(repo); got != 0 {
+		t.Fatalf("expected main worktree not to be inspected on feat/alpha ref update, got %d", got)
+	}
+	if got := countFor(wtBeta); got != 0 {
+		t.Fatalf("expected wtBeta not to be inspected on feat/alpha ref update, got %d", got)
+	}
+
+	resetCounts()
+	mainRefLock := filepath.Join(repo, ".git", "refs", "heads", "main.lock")
+	if err := os.WriteFile(mainRefLock, []byte("1"), 0o644); err != nil {
+		t.Fatalf("write main.lock: %v", err)
+	}
+	_ = os.Remove(mainRefLock)
+	waitForCount(repo, 1)
+	waitForCount(wtAlpha, 1)
+	waitForCount(wtBeta, 1)
+}
+
+func BenchmarkWatcherSharedRefFanout(b *testing.B) {
+	const worktreeCount = 16
+	repo := initTestRepo(b)
+	workdirs := make([]string, 0, worktreeCount)
+	workdirs = append(workdirs, repo)
+	for i := 1; i < worktreeCount; i++ {
+		workdirs = append(workdirs, addLinkedWorktree(b, repo, fmt.Sprintf("bench/wt-%02d", i)))
+	}
+
+	var (
+		active        atomic.Int32
+		peak          atomic.Int32
+		totalInspects atomic.Int64
+		roundMu       sync.Mutex
+		roundSeen     map[string]struct{}
+		roundDone     chan struct{}
+	)
+
+	w := NewWatcher(
+		WithDebounce(10*time.Millisecond),
+		WithInspectFunc(func(ctx context.Context, dir string) (checkpoint.WorkspaceGitStatus, error) {
+			cur := active.Add(1)
+			recordPeakAtomic(&peak, cur)
+			defer active.Add(-1)
+			totalInspects.Add(1)
+
+			timer := time.NewTimer(5 * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-ctx.Done():
+				return checkpoint.WorkspaceGitStatus{}, ctx.Err()
+			case <-timer.C:
+			}
+
+			roundMu.Lock()
+			if roundSeen != nil {
+				if _, ok := roundSeen[dir]; !ok {
+					roundSeen[dir] = struct{}{}
+					if len(roundSeen) == worktreeCount && roundDone != nil {
+						close(roundDone)
+						roundDone = nil
+					}
+				}
+			}
+			roundMu.Unlock()
+
+			return checkpoint.WorkspaceGitStatus{
+				RepoRoot:   dir,
+				Branch:     "main",
+				HeadCommit: fmt.Sprintf("rev-%d", totalInspects.Load()),
+			}, nil
+		}),
+	)
+	if err := w.Start(context.Background()); err != nil {
+		b.Fatalf("Start: %v", err)
+	}
+	defer w.Close()
+
+	for _, dir := range workdirs {
+		if err := w.Watch(context.Background(), dir); err != nil {
+			b.Fatalf("Watch %s: %v", dir, err)
+		}
+	}
+
+	packedRefs := filepath.Join(repo, ".git", "packed-refs")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		done := make(chan struct{})
+		roundMu.Lock()
+		roundSeen = make(map[string]struct{}, worktreeCount)
+		roundDone = done
+		roundMu.Unlock()
+
+		payload := fmt.Sprintf("# pack-refs with: peeled fully-peeled sorted\n%040d refs/heads/bench\n", i+1)
+		if err := os.WriteFile(packedRefs, []byte(payload), 0o644); err != nil {
+			b.Fatalf("write packed-refs: %v", err)
+		}
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			b.Fatalf("timed out waiting for %d worktrees to complete inspection", worktreeCount)
+		}
+	}
+	b.StopTimer()
+
+	b.ReportMetric(float64(peak.Load()), "peak_concurrency")
+	b.ReportMetric(float64(totalInspects.Load())/float64(b.N), "inspects/op")
 }
