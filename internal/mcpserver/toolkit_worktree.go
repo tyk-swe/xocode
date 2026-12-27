@@ -12,11 +12,11 @@ import (
 )
 
 func (b *toolkitBuilder) registerWorktreeTools() {
-	addThreadTool(b, "xo_worktree_status", b.handleWorktreeStatus, true, readOnlyAnnotations(),
+	addThreadTool(b, "xo_worktree_status", (*toolkitBuilder).handleWorktreeStatus, alwaysEnabled, readOnlyAnnotations(),
 		"Report this thread's worktree: attached or not, path, branch, project root, and the startFromOrigin default. Check before xo_worktree_handoff.")
-	addTool(b, "xo_worktree_list", b.handleWorktreeList, true, readOnlyAnnotations(),
+	addTool(b, "xo_worktree_list", (*toolkitBuilder).handleWorktreeList, alwaysEnabled, readOnlyAnnotations(),
 		"List local and remote branches with commit IDs and checkout paths. Matching remote branches are hidden unless requested. Omit threadId for this thread.")
-	addThreadTool(b, "xo_worktree_handoff", b.handleWorktreeHandoff, true, openWorldAnnotations(false, true),
+	addThreadTool(b, "xo_worktree_handoff", (*toolkitBuilder).handleWorktreeHandoff, alwaysEnabled, openWorldAnnotations(false, true),
 		"Move THIS thread into a new git worktree on a new branch. Call last in your turn. The move ends the live session. continuationPrompt resumes work there next turn. Not in plan mode. Setup scripts run only for a full-access caller.")
 }
 

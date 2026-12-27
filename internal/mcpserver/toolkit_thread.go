@@ -13,21 +13,21 @@ import (
 )
 
 func (b *toolkitBuilder) registerThreadTools() {
-	addTool(b, "xo_thread_organize", b.handleThreadOrganize, true, writeAnnotations(true),
+	addTool(b, "xo_thread_organize", (*toolkitBuilder).handleThreadOrganize, alwaysEnabled, writeAnnotations(true),
 		"Pin, snooze, settle, archive, or mark a thread unread. Omit threadId for this thread. snooze needs snoozedUntil. Settling this thread applies at turn end.")
-	addTool(b, "xo_queue", b.handleQueue, true, writeAnnotations(true),
+	addTool(b, "xo_queue", (*toolkitBuilder).handleQueue, alwaysEnabled, writeAnnotations(true),
 		"List queued messages in delivery order with 1,000-character previews. Read up to 16,000 characters by queuedRunId. Edit keeps attachments. Reorder before another message or omit beforeRunId to move to the end. Automatic notices can only be read or cancelled.")
-	addTool(b, "xo_pending_request", b.handlePendingRequest, true, writeAnnotations(true),
+	addTool(b, "xo_pending_request", (*toolkitBuilder).handlePendingRequest, alwaysEnabled, writeAnnotations(true),
 		"Pending user questions in a thread. list: their ids (approvals are not listed). read: one by requestId. respond: answer one with answers; cannot approve permission requests.")
-	addTool(b, "xo_thread_configure", b.handleThreadConfigure, true, writeAnnotations(true),
+	addTool(b, "xo_thread_configure", (*toolkitBuilder).handleThreadConfigure, alwaysEnabled, writeAnnotations(true),
 		"Read a thread's provider, model, and modes, or set its provider, model, and options with modelSelection. Permission modes stay.")
-	addTool(b, "xo_thread_transfer", b.handleThreadTransfer, true, writeAnnotations(true),
+	addTool(b, "xo_thread_transfer", (*toolkitBuilder).handleThreadTransfer, alwaysEnabled, writeAnnotations(true),
 		"Fork from a stable point, merge a fork’s findings back into its original parent, or read transfer status. For merge_back, targetThreadId checks the intended parent.")
-	addTool(b, "xo_thread_search", b.handleThreadSearch, !b.scope.IsSubagent, readOnlyAnnotations(),
+	addTool(b, "xo_thread_search", (*toolkitBuilder).handleThreadSearch, notSubagent, readOnlyAnnotations(),
 		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
-	addThreadTool(b, "xo_submit_output", b.handleSubmitOutput, true, readOnlyAnnotations(),
+	addThreadTool(b, "xo_submit_output", (*toolkitBuilder).handleSubmitOutput, alwaysEnabled, readOnlyAnnotations(),
 		"Return JSON text matching this turn's outputSchema. Correct a rejected value and retry. Once accepted, the result cannot be replaced.")
-	addThreadTool(b, "xo_goal", b.handleGoal, true, writeAnnotations(true),
+	addThreadTool(b, "xo_goal", (*toolkitBuilder).handleGoal, alwaysEnabled, writeAnnotations(true),
 		"Read this thread's active goal (action: read), mark it complete with a verification summary (action: complete), or mark it blocked when user input is needed (action: blocked).")
 }
 

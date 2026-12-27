@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -21,11 +22,26 @@ import (
 	"github.com/tyk-swe/xocode/internal/proc"
 )
 
-const ghTimeout = 30 * time.Second
+const (
+	ghTimeout     = 30 * time.Second
+	ghLookPathTTL = 30 * time.Second
+)
+
+type ghLookPathCache struct {
+	mu      sync.Mutex
+	bin     string
+	pathEnv string
+	found   bool
+	expires time.Time
+}
 
 type GitHubClient struct {
 	Binary   string
 	Accounts *GitHubAccountResolver
+
+	lookPathCache ghLookPathCache
+	now           func() time.Time
+	lookPath      func(string) (string, error)
 }
 
 func NewGitHubClient() *GitHubClient {
@@ -97,9 +113,44 @@ func (g *GitHubClient) runGHWithInput(ctx context.Context, cwd string, stdin []b
 	return stdout.Bytes(), nil
 }
 
+func (g *GitHubClient) binaryAvailable(bin string) bool {
+	pathEnv := os.Getenv("PATH")
+	nowFn := g.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+
+	g.lookPathCache.mu.Lock()
+	if !g.lookPathCache.expires.IsZero() &&
+		now.Before(g.lookPathCache.expires) &&
+		g.lookPathCache.bin == bin &&
+		g.lookPathCache.pathEnv == pathEnv {
+		found := g.lookPathCache.found
+		g.lookPathCache.mu.Unlock()
+		return found
+	}
+	g.lookPathCache.mu.Unlock()
+
+	lookPathFn := g.lookPath
+	if lookPathFn == nil {
+		lookPathFn = exec.LookPath
+	}
+	_, err := lookPathFn(bin)
+	found := err == nil
+
+	g.lookPathCache.mu.Lock()
+	g.lookPathCache.bin = bin
+	g.lookPathCache.pathEnv = pathEnv
+	g.lookPathCache.found = found
+	g.lookPathCache.expires = now.Add(ghLookPathTTL)
+	g.lookPathCache.mu.Unlock()
+	return found
+}
+
 func (g *GitHubClient) Available(ctx context.Context, cwd string) bool {
 	bin := cmp.Or(g.Binary, "gh")
-	if _, err := exec.LookPath(bin); err != nil {
+	if !g.binaryAvailable(bin) {
 		return false
 	}
 	if cwd == "" {
