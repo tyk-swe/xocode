@@ -692,6 +692,253 @@ func TestDecideThreadAutoSettle(t *testing.T) {
 	})
 }
 
+func TestEvaluateAutoSettlementShell(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC().Truncate(time.Second)
+	threadID := domain.NewThreadID()
+	oldAt := now.Add(-8 * 24 * time.Hour)
+	recentAt := now.Add(-time.Hour)
+	openState := domain.PullRequestStateOpen
+	mergedState := domain.PullRequestStateMerged
+	closedState := domain.PullRequestStateClosed
+	runID := domain.NewRunID()
+
+	baseProjection := func(activityAt time.Time) domain.ThreadProjection {
+		completedAt := activityAt
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:        threadID,
+				CreatedAt: activityAt,
+				UpdatedAt: activityAt,
+			},
+			Runs: []domain.Run{{
+				ID:          runID,
+				ThreadID:    threadID,
+				Ordinal:     1,
+				Status:      domain.RunStatusCompleted,
+				RequestedAt: activityAt,
+				CompletedAt: &completedAt,
+			}},
+		}
+	}
+	baseCommand := func() domain.ThreadAutoSettleCommand {
+		return domain.ThreadAutoSettleCommand{
+			BaseCommand:                 domain.NewBaseCommand(threadID, domain.CmdThreadAutoSettle),
+			InactivityDays:              7,
+			SettleOnPullRequestTerminal: true,
+		}
+	}
+
+	eligibleCases := []struct {
+		name  string
+		setup func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand)
+	}{
+		{"inactive thread", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			return baseProjection(oldAt), baseCommand()
+		}},
+		{"merged pull request on recent thread", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(now.Add(-3 * time.Hour))
+			cmd := baseCommand()
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+				Host: "github.com", Repository: "owner/repo", Number: 1, State: &mergedState, MergedAt: &recentAt,
+			}}
+			return proj, cmd
+		}},
+		{"closed pull request on recent thread", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(now.Add(-3 * time.Hour))
+			cmd := baseCommand()
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+				Host: "github.com", Repository: "owner/repo", Number: 2, State: &closedState, ClosedAt: &recentAt,
+			}}
+			return proj, cmd
+		}},
+		{"stacked terminal pull requests", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(now.Add(-4 * time.Hour))
+			earlier := now.Add(-3 * time.Hour)
+			cmd := baseCommand()
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{
+				{Source: domain.PRLinkCreated, Number: 1, HeadBranch: "base", State: &mergedState, MergedAt: &earlier},
+				{Source: domain.PRLinkAgent, Number: 2, HeadBranch: "top", BaseBranch: "base", State: &mergedState, MergedAt: &recentAt},
+			}
+			return proj, cmd
+		}},
+		{"paused goal on inactive thread", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.Goal = &domain.ThreadGoal{Criteria: "done", Status: domain.ThreadGoalPaused, UpdatedAt: oldAt}
+			return proj, baseCommand()
+		}},
+		{"completed goal on inactive thread", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.Goal = &domain.ThreadGoal{Criteria: "done", Status: domain.ThreadGoalCompleted, UpdatedAt: oldAt}
+			return proj, baseCommand()
+		}},
+	}
+	for _, tc := range eligibleCases {
+		t.Run("eligible/"+tc.name, func(t *testing.T) {
+			proj, cmd := tc.setup()
+			shell := domain.BuildThreadShell(proj)
+			if !EvaluateAutoSettlement(proj, cmd, now) {
+				t.Fatal("expected EvaluateAutoSettlement to return true")
+			}
+			if !EvaluateAutoSettlementShell(shell, cmd, now) {
+				t.Fatal("expected EvaluateAutoSettlementShell to return true whenever EvaluateAutoSettlement returns true")
+			}
+		})
+	}
+
+	rejectedCases := []struct {
+		name  string
+		setup func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand)
+	}{
+		{"settled", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.SettledAt = &oldAt
+			return proj, baseCommand()
+		}},
+		{"archived", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.ArchivedAt = &oldAt
+			return proj, baseCommand()
+		}},
+		{"deleted", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.DeletedAt = &oldAt
+			return proj, baseCommand()
+		}},
+		{"pinned", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.PinnedAt = &oldAt
+			return proj, baseCommand()
+		}},
+		{"auto settle disabled", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.AutoSettleDisabledAt = &oldAt
+			return proj, baseCommand()
+		}},
+		{"active goal", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.Goal = &domain.ThreadGoal{Criteria: "ship", Status: domain.ThreadGoalActive, UpdatedAt: oldAt}
+			return proj, baseCommand()
+		}},
+		{"active run", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Runs[0].Status = domain.RunStatusRunning
+			return proj, baseCommand()
+		}},
+		{"queued run", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Runs[0].Status = domain.RunStatusQueued
+			return proj, baseCommand()
+		}},
+		{"running task subagent", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Subagents = []domain.Subagent{{
+				ID: domain.NewNodeID(), ThreadID: threadID, Origin: domain.SubagentOriginAppOwned, Status: domain.SubagentStatusRunning,
+			}}
+			return proj, baseCommand()
+		}},
+		{"running native subagent", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Subagents = []domain.Subagent{{
+				ID: domain.NewNodeID(), ThreadID: threadID, Origin: domain.SubagentOriginProviderNative, Status: domain.SubagentStatusRunning,
+			}}
+			return proj, baseCommand()
+		}},
+		{"pending runtime request", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.RuntimeRequests = []domain.RuntimeRequest{{
+				ID: domain.NewRuntimeRequestID(), ThreadID: threadID, Status: domain.RuntimeRequestPending,
+			}}
+			return proj, baseCommand()
+		}},
+		{"active background wait", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			proj.Thread.BackgroundWaits = []domain.BackgroundWaitTask{{TaskID: "bg-1", Awaited: true}}
+			return proj, baseCommand()
+		}},
+		{"open pull request before inactivity", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(recentAt)
+			cmd := baseCommand()
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+				Host: "github.com", Repository: "owner/repo", Number: 10, State: &openState,
+			}}
+			return proj, cmd
+		}},
+		{"watched pull request", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			cmd := baseCommand()
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+				Host: "github.com", Repository: "owner/repo", Number: 11, State: &mergedState, MergedAt: &recentAt, Watching: true,
+			}}
+			return proj, cmd
+		}},
+		{"keep threads with pull requests", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			cmd := baseCommand()
+			cmd.KeepThreadsWithPullRequests = true
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+				Host: "github.com", Repository: "owner/repo", Number: 12, State: &mergedState, MergedAt: &recentAt,
+			}}
+			return proj, cmd
+		}},
+		{"terminal pull request with settle on terminal disabled before inactivity", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(recentAt)
+			cmd := baseCommand()
+			cmd.SettleOnPullRequestTerminal = false
+			cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+				Host: "github.com", Repository: "owner/repo", Number: 13, State: &mergedState, MergedAt: &recentAt,
+			}}
+			return proj, cmd
+		}},
+		{"snoozed thread", func() (domain.ThreadProjection, domain.ThreadAutoSettleCommand) {
+			proj := baseProjection(oldAt)
+			until := now.Add(time.Hour)
+			proj.Thread.SnoozedUntil = &until
+			return proj, baseCommand()
+		}},
+	}
+	for _, tc := range rejectedCases {
+		t.Run("rejected/"+tc.name, func(t *testing.T) {
+			proj, cmd := tc.setup()
+			shell := domain.BuildThreadShell(proj)
+			if EvaluateAutoSettlement(proj, cmd, now) {
+				t.Fatal("expected EvaluateAutoSettlement to return false")
+			}
+			if EvaluateAutoSettlementShell(shell, cmd, now) {
+				t.Fatal("expected EvaluateAutoSettlementShell to return false")
+			}
+		})
+	}
+
+	t.Run("residual cases pass shell pre-filter for authoritative projection verification", func(t *testing.T) {
+		reactivated := baseProjection(oldAt)
+		reactivated.Messages = []domain.ConversationMessage{{
+			ID: domain.NewMessageID(), ThreadID: threadID, Role: domain.MessageRoleUser, CreatedBy: domain.ActorUser, Text: "keep working", CreatedAt: recentAt, UpdatedAt: recentAt,
+		}}
+		mergedAt := now.Add(-2 * time.Hour)
+		cmd := baseCommand()
+		cmd.PullRequests = []domain.ThreadLinkedPullRequest{{
+			Host: "github.com", Repository: "owner/repo", Number: 20, State: &mergedState, MergedAt: &mergedAt,
+		}}
+		if !EvaluateAutoSettlementShell(domain.BuildThreadShell(reactivated), cmd, now) {
+			t.Fatal("expected reactivated merged-PR thread to pass shell pre-filter")
+		}
+		if EvaluateAutoSettlement(reactivated, cmd, now) {
+			t.Fatal("expected authoritative check to reject reactivated merged-PR thread")
+		}
+
+		rollingBack := baseProjection(oldAt)
+		rollbackID := domain.NewCommandID()
+		rollingBack.Thread.RollbackRequestID = &rollbackID
+		if !EvaluateAutoSettlementShell(domain.BuildThreadShell(rollingBack), baseCommand(), now) {
+			t.Fatal("expected thread with active rollback to pass shell pre-filter")
+		}
+		if EvaluateAutoSettlement(rollingBack, baseCommand(), now) {
+			t.Fatal("expected authoritative check to reject thread with active rollback")
+		}
+	})
+}
+
 func TestMessageDecisionDeterministicThroughRunCreation(t *testing.T) {
 	t.Parallel()
 	proj := domain.ThreadProjection{Thread: domain.AppThread{ID: domain.NewThreadID(), ProviderInstanceID: domain.ProviderInstanceID(domain.DriverMock)}}

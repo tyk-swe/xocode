@@ -239,3 +239,195 @@ func TestSettleScriptsNeverRunInAWorktreeAnotherThreadUses(t *testing.T) {
 		t.Fatalf("settle scripts ran in a worktree another thread also uses: %v", err)
 	}
 }
+
+func TestSettlementSweepSkipsFullProjectionLoadForIneligibleThreads(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	home, workspace := t.TempDir(), t.TempDir()
+
+	a := openSettlementTestApp(t, home)
+	defer func() { _ = a.Close(context.Background()) }()
+	project, _, err := a.EnsureProject(ctx, workspace)
+	check.NoError(t, err, "EnsureProject")
+
+	now := time.Now().UTC()
+	oldAt := now.Add(-14 * 24 * time.Hour)
+	openState := domain.PullRequestStateOpen
+	mergedState := domain.PullRequestStateMerged
+	mergedAt := now.Add(-time.Hour)
+
+	seedThread := func(mutate func(*domain.ThreadProjection)) domain.ThreadID {
+		t.Helper()
+		created, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		})
+		check.NoError(t, err, "CreateThread")
+		if mutate != nil {
+			mutate(&created)
+			check.NoError(t, a.Store().Projections().Upsert(ctx, created, 1), "Upsert")
+		}
+		return created.Thread.ID
+	}
+
+	openPRThread := seedThread(nil)
+	check.NoError(t, a.Store().ThreadLinks().UpsertPullRequest(ctx, openPRThread, domain.ThreadLinkedPullRequest{
+		Host: "github.com", Repository: "owner/repo", Number: 1, State: &openState,
+	}), "UpsertPullRequest open")
+
+	watchedPRThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+	})
+	check.NoError(t, a.Store().ThreadLinks().UpsertPullRequest(ctx, watchedPRThread, domain.ThreadLinkedPullRequest{
+		Host: "github.com", Repository: "owner/repo", Number: 2, State: &mergedState, MergedAt: &mergedAt, Watching: true,
+	}), "UpsertPullRequest watched")
+
+	activeGoalThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+		p.Thread.Goal = &domain.ThreadGoal{Criteria: "finish", Status: domain.ThreadGoalActive, UpdatedAt: oldAt}
+	})
+
+	busyRunThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+		p.Runs = []domain.Run{{
+			ID: domain.NewRunID(), ThreadID: p.Thread.ID, Ordinal: 1, Status: domain.RunStatusRunning, RequestedAt: oldAt,
+		}}
+	})
+
+	queuedRunThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+		p.Runs = []domain.Run{{
+			ID: domain.NewRunID(), ThreadID: p.Thread.ID, Ordinal: 1, Status: domain.RunStatusQueued, RequestedAt: oldAt,
+		}}
+	})
+
+	runningSubagentThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+		p.Subagents = []domain.Subagent{{
+			ID: domain.NewNodeID(), ThreadID: p.Thread.ID, Origin: domain.SubagentOriginAppOwned, Status: domain.SubagentStatusRunning,
+		}}
+	})
+
+	pendingRequestThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+		p.RuntimeRequests = []domain.RuntimeRequest{{
+			ID: domain.NewRuntimeRequestID(), ThreadID: p.Thread.ID, Status: domain.RuntimeRequestPending,
+		}}
+	})
+
+	backgroundWaitThread := seedThread(func(p *domain.ThreadProjection) {
+		p.Thread.CreatedAt = oldAt
+		p.Thread.UpdatedAt = oldAt
+		p.Thread.BackgroundWaits = []domain.BackgroundWaitTask{{TaskID: "wait-1", Awaited: true}}
+	})
+
+	runSweep := func(rules config.SettlementConfig) []domain.ThreadID {
+		sweeper := newSettlementSweeper(a.Store(), a.Engine(), rules)
+		var loaded []domain.ThreadID
+		baseLoad := sweeper.loadProjection
+		sweeper.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
+			loaded = append(loaded, id)
+			return baseLoad(ctx, id)
+		}
+		sweeper.sweepOnce(ctx)
+		return loaded
+	}
+
+	rules := config.DefaultConfig(home).Settlement
+	if loaded := runSweep(rules); len(loaded) != 0 {
+		t.Fatalf("expected zero full projection loads for ineligible threads, got %d (%v)", len(loaded), loaded)
+	}
+
+	mergedPRThread := seedThread(func(p *domain.ThreadProjection) {
+		recentBeforeMerge := now.Add(-2 * time.Hour)
+		p.Thread.CreatedAt = recentBeforeMerge
+		p.Thread.UpdatedAt = recentBeforeMerge
+	})
+	check.NoError(t, a.Store().ThreadLinks().UpsertPullRequest(ctx, mergedPRThread, domain.ThreadLinkedPullRequest{
+		Host: "github.com", Repository: "owner/repo", Number: 3, State: &mergedState, MergedAt: &mergedAt,
+	}), "UpsertPullRequest merged")
+
+	keepRules := rules
+	keepRules.KeepThreadsWithPullRequests = true
+	if loaded := runSweep(keepRules); len(loaded) != 0 {
+		t.Fatalf("expected zero full projection loads when KeepThreadsWithPullRequests is set, got %d (%v)", len(loaded), loaded)
+	}
+
+	loaded := runSweep(rules)
+	if len(loaded) != 1 || loaded[0] != mergedPRThread {
+		t.Fatalf("expected only the eligible merged-PR thread %s to load its full projection, got %v", mergedPRThread, loaded)
+	}
+	if !settled(t, a, mergedPRThread) {
+		t.Fatal("expected the eligible merged-PR thread to settle")
+	}
+	for _, id := range []domain.ThreadID{
+		openPRThread, watchedPRThread, activeGoalThread, busyRunThread,
+		queuedRunThread, runningSubagentThread, pendingRequestThread, backgroundWaitThread,
+	} {
+		if settled(t, a, id) {
+			t.Fatalf("expected ineligible thread %s to remain unsettled", id)
+		}
+	}
+}
+
+func BenchmarkSettlementSweepOnce(b *testing.B) {
+	ctx := context.Background()
+	home, workspace := b.TempDir(), b.TempDir()
+	a, err := Open(ctx,
+		WithHomeDir(home),
+		WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))),
+		WithWorkerCount(1),
+		WithWorkerPollInterval(10*time.Millisecond),
+	)
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	project, _, err := a.EnsureProject(ctx, workspace)
+	if err != nil {
+		b.Fatalf("EnsureProject: %v", err)
+	}
+
+	openState := domain.PullRequestStateOpen
+	for i := range 50 {
+		created, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		})
+		if err != nil {
+			b.Fatalf("CreateThread(%d): %v", i, err)
+		}
+		if err := a.Store().ThreadLinks().UpsertPullRequest(ctx, created.Thread.ID, domain.ThreadLinkedPullRequest{
+			Host:       "github.com",
+			Repository: "owner/repo",
+			Number:     i + 1,
+			State:      &openState,
+		}); err != nil {
+			b.Fatalf("UpsertPullRequest(%d): %v", i, err)
+		}
+	}
+
+	sweeper := newSettlementSweeper(a.Store(), a.Engine(), config.DefaultConfig(home).Settlement)
+	var projectionLoads int
+	baseLoad := sweeper.loadProjection
+	sweeper.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
+		projectionLoads++
+		return baseLoad(ctx, id)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		sweeper.sweepOnce(ctx)
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(projectionLoads)/float64(b.N), "proj-gets/op")
+}

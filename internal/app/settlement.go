@@ -14,9 +14,10 @@ import (
 const settlementSweepInterval = time.Minute
 
 type settlementSweeper struct {
-	store    *store.Store
-	dispatch func(context.Context, domain.Command) (domain.CommandReceipt, error)
-	rules    config.SettlementConfig
+	store          *store.Store
+	dispatch       func(context.Context, domain.Command) (domain.CommandReceipt, error)
+	loadProjection func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
+	rules          config.SettlementConfig
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -24,7 +25,12 @@ type settlementSweeper struct {
 }
 
 func newSettlementSweeper(st *store.Store, engine *orchestrator.Engine, rules config.SettlementConfig) *settlementSweeper {
-	return &settlementSweeper{store: st, dispatch: engine.Dispatch, rules: rules}
+	return &settlementSweeper{
+		store:          st,
+		dispatch:       engine.Dispatch,
+		loadProjection: st.Projections().Get,
+		rules:          rules,
+	}
 }
 
 func (s *settlementSweeper) Start(ctx context.Context) {
@@ -78,26 +84,26 @@ func (s *settlementSweeper) sweepOnce(ctx context.Context) {
 		prsByThread[link.ThreadID] = append(prsByThread[link.ThreadID], link.PR)
 	}
 	now := time.Now().UTC()
-	inactiveBefore := now.Add(-time.Duration(s.rules.EffectiveAfterDays() * float64(24*time.Hour)))
+	inactivityDays := s.rules.EffectiveAfterDays()
+	settleOnPRTerminal := s.rules.EffectiveSettleOnPullRequestTerminal()
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return
 		}
-		prs := prsByThread[shell.ID]
-		if shell.Settled || shell.PinnedAt != nil || shell.AutoSettleDisabled || (len(prs) == 0 && shell.ActivityAt.After(inactiveBefore)) {
+		cmd := domain.ThreadAutoSettleCommand{
+			InactivityDays:              inactivityDays,
+			SettleOnPullRequestTerminal: settleOnPRTerminal,
+			KeepThreadsWithPullRequests: s.rules.KeepThreadsWithPullRequests,
+			PullRequests:                prsByThread[shell.ID],
+		}
+		if !orchestrator.EvaluateAutoSettlementShell(shell, cmd, now) {
 			continue
 		}
-		proj, found, err := s.store.Projections().Get(ctx, shell.ID)
+		proj, found, err := s.loadProjection(ctx, shell.ID)
 		if err != nil || !found {
 			continue
 		}
-		cmd := domain.ThreadAutoSettleCommand{
-			BaseCommand:                 domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: shell.ID, Type: domain.CmdThreadAutoSettle},
-			InactivityDays:              s.rules.EffectiveAfterDays(),
-			SettleOnPullRequestTerminal: s.rules.EffectiveSettleOnPullRequestTerminal(),
-			KeepThreadsWithPullRequests: s.rules.KeepThreadsWithPullRequests,
-			PullRequests:                prs,
-		}
+		cmd.BaseCommand = domain.BaseCommand{CommandID: domain.NewCommandID(), ThreadID: shell.ID, Type: domain.CmdThreadAutoSettle}
 		if orchestrator.EvaluateAutoSettlement(proj, cmd, now) {
 			_, _ = s.dispatch(ctx, cmd)
 		}
