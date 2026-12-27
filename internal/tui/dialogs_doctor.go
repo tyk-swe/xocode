@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -100,7 +99,7 @@ func (m Model) openDoctorProcessPicker() (Model, tea.Cmd) {
 					Category: string(p.Category),
 					Title:    fmt.Sprintf("pid %d  %s", p.PID, cmp.Or(p.Command, "(unknown)")),
 					Description: fmt.Sprintf("depth %d · %.1f%% CPU · %s · %s",
-						p.Depth, p.CPUPercent, humanize.Bytes(p.RSSBytes), formatDoctorElapsed(p.ElapsedMs)),
+						p.Depth, p.CPUPercent, humanize.Bytes(p.RSSBytes), usererr.FormatDoctorProcessElapsed(p.ElapsedMs)),
 					Keywords: fmt.Sprintf("%d %s %s", p.PID, p.Category, p.Command),
 					Intent: func(m Model) (Model, tea.Cmd) {
 						return m.openDoctorSignalConfirm(procCopy), nil
@@ -115,17 +114,20 @@ func (m Model) openDoctorProcessPicker() (Model, tea.Cmd) {
 
 func (m Model) openDoctorSignalConfirm(p service.ProcessInfo) Model {
 	msg := fmt.Sprintf(
-		"PID %d (%s, depth %d)\nCPU: %.1f%% · RSS: %s · Elapsed: %s\nStart: %d\nCommand: %s",
+		"PID %d (%s, depth %d)\nCPU: %.1f%% · RSS: %s · Elapsed: %s\nStart: %s\nCommand: %s",
 		p.PID,
 		p.Category,
 		p.Depth,
 		p.CPUPercent,
 		humanize.Bytes(p.RSSBytes),
-		formatDoctorElapsed(p.ElapsedMs),
-		p.StartTimeMs,
+		usererr.FormatDoctorProcessElapsed(p.ElapsedMs),
+		usererr.FormatDoctorProcessStart(p.StartTimeMs),
 		cmp.Or(p.Command, "(unknown)"),
 	)
 	options := []dialog.ConfirmOption[intent]{
+		{
+			Label: "Cancel",
+		},
 		{
 			Label:       "Send SIGTERM",
 			Hint:        "graceful stop",
@@ -147,9 +149,6 @@ func (m Model) openDoctorSignalConfirm(p service.ProcessInfo) Model {
 				m.bumpDomain(domainDoctor)
 				return m, m.signalProcessCmd(p.PID, p.StartTimeMs, proc.SignalKill)
 			},
-		},
-		{
-			Label: "Cancel",
 		},
 	}
 	return m.pushDialog(dialog.NewConfirm(m.palette, fmt.Sprintf("Signal process %d?", p.PID), msg, dialog.Medium, options))
@@ -461,28 +460,17 @@ func doctorProcessesSection(diag service.ProcessDiagnostics) statusSection {
 	for _, p := range diag.Processes {
 		rows = append(rows, statusRow{
 			label: fmt.Sprintf("pid %d", p.PID),
-			value: fmt.Sprintf("[%s] d=%d · %.1f%% CPU · %s · %s · %s",
+			value: fmt.Sprintf("[%s] depth %d · %.1f%% CPU · %s · %s · %s",
 				p.Category,
 				p.Depth,
 				p.CPUPercent,
 				humanize.Bytes(p.RSSBytes),
-				formatDoctorElapsed(p.ElapsedMs),
+				usererr.FormatDoctorProcessElapsed(p.ElapsedMs),
 				cmp.Or(p.Command, "(unknown)"),
 			),
 		})
 	}
 	return statusSection{title: "Child Processes", rows: rows}
-}
-
-func formatDoctorElapsed(ms int64) string {
-	if ms <= 0 {
-		return "0s"
-	}
-	d := (time.Duration(ms) * time.Millisecond).Truncate(time.Second)
-	if d < time.Second {
-		return "<1s"
-	}
-	return d.String()
 }
 
 func slicesNonEmpty(values ...string) []string {

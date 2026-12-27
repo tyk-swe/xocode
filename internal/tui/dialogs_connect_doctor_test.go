@@ -484,15 +484,22 @@ func TestDoctorDialogHostHealthProcessesAndGuardedSignal(t *testing.T) {
 		"Child Processes",
 		"pid 2042",
 		"provider-root",
+		"depth 1",
 		"claude",
 		"signal s",
-	}, nil)
+	}, []string{"d=1"})
 
 	m = sendKey(t, m, press('s'))
 	assertScreen(t, m, []string{"Signal child process", "pid 2042", "claude --acp --stdio"}, nil)
 
 	m = sendKey(t, m, press(tea.KeyEnter))
-	assertScreen(t, m, []string{"Signal process 2042?", "Send SIGTERM", "Send SIGKILL", "Cancel"}, nil)
+	assertScreen(t, m, []string{
+		"Signal process 2042?",
+		"Start: 2023-11-14T22:15:23Z",
+		"Cancel",
+		"Send SIGTERM",
+		"Send SIGKILL",
+	}, []string{"1700000123456"})
 
 	fb.mu.Lock()
 	callsBeforeConfirm := len(fb.signalProcessCalls)
@@ -501,21 +508,18 @@ func TestDoctorDialogHostHealthProcessesAndGuardedSignal(t *testing.T) {
 		t.Fatalf("expected 0 signal calls before confirmation, got %d", callsBeforeConfirm)
 	}
 
-	// Select Cancel (index 2)
-	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	fb.mu.Lock()
 	callsAfterCancel := len(fb.signalProcessCalls)
 	fb.mu.Unlock()
 	if callsAfterCancel != 0 {
-		t.Fatalf("expected 0 signal calls after Cancel, got %d", callsAfterCancel)
+		t.Fatalf("expected 0 signal calls after immediate Enter (Cancel), got %d", callsAfterCancel)
 	}
 
-	// Open picker again, pick pid 2042, and confirm Send SIGTERM
 	m = sendKey(t, m, press('s'))
 	m = sendKey(t, m, press(tea.KeyEnter))
-	assertScreen(t, m, []string{"Signal process 2042?", "Send SIGTERM"}, nil)
+	assertScreen(t, m, []string{"Signal process 2042?", "Cancel", "Send SIGTERM"}, nil)
+	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 
 	fb.mu.Lock()

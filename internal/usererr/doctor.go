@@ -51,3 +51,21 @@ func FormatDoctorLastPrune(ranAt time.Time, prunedQueueItems int64, prunedToolIt
 		bytesSaved,
 	)
 }
+
+func FormatDoctorProcessStart(startTimeMs int64) string {
+	if startTimeMs <= 0 {
+		return "unknown"
+	}
+	return time.UnixMilli(startTimeMs).UTC().Format("2006-01-02T15:04:05Z")
+}
+
+func FormatDoctorProcessElapsed(ms int64) string {
+	if ms <= 0 {
+		return "0s"
+	}
+	d := (time.Duration(ms) * time.Millisecond).Truncate(time.Second)
+	if d < time.Second {
+		return "<1s"
+	}
+	return d.String()
+}

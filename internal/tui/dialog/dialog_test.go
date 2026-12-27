@@ -54,6 +54,35 @@ func TestConfirmDialogNoSearchKeyboardAndMouse(t *testing.T) {
 	}
 }
 
+func TestConfirmDialogDefaultsToFirstNonDestructiveOption(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+
+	confirm := NewConfirm(ui.Dark(), "Terminate process?", "Choose an action.", Medium, []ConfirmOption[string]{
+		{Label: "Terminate", Destructive: true, Intent: "terminate"},
+		{Label: "Cancel", Intent: "cancel"},
+	})
+	if confirm.cursor != 1 {
+		t.Fatalf("initial cursor = %d, want 1", confirm.cursor)
+	}
+	_, _, res := confirm.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || !res.Chosen || res.Intent != "cancel" {
+		t.Fatalf("expected immediate enter to choose safe option, got %+v", res)
+	}
+
+	allDestructive := NewConfirm(ui.Dark(), "Force action?", "All options are destructive.", Medium, []ConfirmOption[string]{
+		{Label: "Stop", Destructive: true, Intent: "stop"},
+		{Label: "Kill", Destructive: true, Intent: "kill"},
+	})
+	if allDestructive.cursor != 0 {
+		t.Fatalf("all-destructive initial cursor = %d, want 0", allDestructive.cursor)
+	}
+	_, _, res = allDestructive.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || !res.Chosen || res.Intent != "stop" {
+		t.Fatalf("expected fallback enter to choose index 0, got %+v", res)
+	}
+}
+
 func TestFormChoicesCycleWithoutFreeTyping(t *testing.T) {
 	t.Parallel()
 	screen := Size{Width: 100, Height: 30}
