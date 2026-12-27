@@ -155,6 +155,7 @@ type Model struct {
 	login            loginState
 	doctor           doctorState
 	mcp              mcpState
+	peers            peerLinksState
 	activeThreadID   domain.ThreadID
 	openThreadPicker bool
 	activeProj       *domain.ThreadProjection
@@ -833,6 +834,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case mcpServersLoadedMsg:
 		return m.applyMCPServersLoaded(msg)
+
+	case peerLinksLoadedMsg:
+		return m.applyPeerLinksLoaded(msg)
 
 	case mcpServerToggledMsg:
 		return m.applyMCPServerToggled(msg)

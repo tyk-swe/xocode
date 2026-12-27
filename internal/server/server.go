@@ -166,7 +166,12 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			http.Error(w, "peer proxy is only available to local clients", http.StatusForbidden)
 			return
 		}
-		s.App.ProxyPeerHTTP(r.Context(), r.PathValue("peer"), r.PathValue("path"), r, w)
+		path := r.PathValue("path")
+		requiredScope := requiredScopeForMethod(path)
+		if path == string(rpc.PeerMCPCall) {
+			requiredScope = config.PairingScopeFullAccess
+		}
+		s.App.ProxyPeerHTTP(r.Context(), r.PathValue("peer"), path, requiredScope, r, w)
 	})
 	handler := http.StripPrefix(versionPrefix, mux)
 	var active sync.WaitGroup

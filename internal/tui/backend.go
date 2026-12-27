@@ -385,6 +385,8 @@ type Backend interface {
 	RevokeSessionToolApproval(ctx context.Context, sessionID domain.ProviderSessionID, toolName string) (bool, error)
 	ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error)
 
+	ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error)
+
 	// The returned unsubscribe function must be safe to call multiple times.
 	Subscribe(ctx context.Context) (<-chan Event, func(), error)
 }

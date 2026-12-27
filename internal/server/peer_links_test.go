@@ -3,11 +3,13 @@ package server_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
+	"github.com/tyk-swe/xocode/internal/ssh"
 )
 
 type bearerTransport struct {
@@ -483,5 +486,236 @@ func TestMCPPeerForwardingClampingRequestIDScopingAndHopRejection(t *testing.T) 
 	})
 	if err != nil || !escalateRes.IsError || !strings.Contains(escalateRes.Content, "capability_denied") {
 		t.Fatalf("expected restricted caller to be denied host-only tool even on full-access link, err=%v res=%+v", err, escalateRes)
+	}
+}
+
+type fakeServerSSHTunnel struct {
+	port   int
+	remote ssh.RemoteEndpoint
+	alive  atomic.Bool
+	closed atomic.Int32
+}
+
+func (f *fakeServerSSHTunnel) LocalPort() int             { return f.port }
+func (f *fakeServerSSHTunnel) Remote() ssh.RemoteEndpoint { return f.remote }
+func (f *fakeServerSSHTunnel) Alive() bool                { return f.alive.Load() }
+func (f *fakeServerSSHTunnel) Close() error {
+	f.alive.Store(false)
+	f.closed.Add(1)
+	return nil
+}
+
+func TestSSHPeerLinksProbeMCPForwardingScopeAndProxy(t *testing.T) {
+	ctx := context.Background()
+
+	// Start remote loopback server B (plain HTTP loopback, just like an SSH-tunneled remote daemon).
+	homeB := t.TempDir()
+	cfgB := config.DefaultConfig(homeB)
+	cfgB.EnvironmentLabel = "devbox-remote"
+	cfgB.MCPServers = map[string]domain.MCPServerConfig{
+		"docs": {Transport: domain.MCPServerTransport{
+			Type: "http", URL: "https://docs.example.invalid",
+			Headers: []domain.MCPServerVariable{{Name: "X-Key", Value: "inline-header"}},
+		}},
+		"local": {Transport: domain.MCPServerTransport{
+			Type: "stdio", Command: "local-tool",
+			Env: []domain.MCPServerVariable{{Name: "EXAMPLE", Value: "inline-env"}},
+		}},
+	}
+	if err := config.Save(cfgB); err != nil {
+		t.Fatalf("save config B: %v", err)
+	}
+	srvB, err := server.Start(ctx, homeB, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("start server B: %v", err)
+	}
+	t.Cleanup(func() { _ = srvB.Close() })
+	epB := srvB.Endpoint()
+	envIDB := srvB.App.Config().EnvironmentID
+
+	projB, _, err := srvB.App.EnsureProject(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureProject on B: %v", err)
+	}
+
+	// Start local server A with a fake SSH tunnel opener pointing at srvB.
+	var (
+		failOpens atomic.Bool
+		openCount atomic.Int32
+		lastTun   atomic.Pointer[fakeServerSSHTunnel]
+	)
+	opener := func(_ context.Context, opts ssh.TunnelOptions) (app.SSHTunnel, error) {
+		if failOpens.Load() {
+			return nil, errors.New("ssh: connection refused")
+		}
+		openCount.Add(1)
+		ft := &fakeServerSSHTunnel{
+			port: epB.Port,
+			remote: ssh.RemoteEndpoint{
+				Host:    "127.0.0.1",
+				Port:    epB.Port,
+				Token:   epB.Token,
+				PID:     epB.PID,
+				Version: domain.RPCProtocolVersion,
+			},
+		}
+		ft.alive.Store(true)
+		lastTun.Store(ft)
+		return ft, nil
+	}
+
+	homeA := t.TempDir()
+	cfgA := config.DefaultConfig(homeA)
+	cfgA.EnvironmentLabel = "laptop"
+	cfgA.MCP = config.ExternalMCPConfig{BindAddress: "127.0.0.1", Port: 0}
+	if err := config.Save(cfgA); err != nil {
+		t.Fatalf("save config A: %v", err)
+	}
+	srvA, err := server.Start(ctx, homeA,
+		app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))),
+		app.WithSSHTunnelOpener(opener),
+	)
+	if err != nil {
+		t.Fatalf("start server A: %v", err)
+	}
+	t.Cleanup(func() { _ = srvA.Close() })
+
+	// 1. AddPeerLink with --ssh verifies via tunnel, sets connected status, and preserves configured scope.
+	link, err := srvA.App.AddPeerLink(ctx, domain.PeerLinkAddInput{
+		Name:       "devbox",
+		Transport:  domain.PeerLinkTransportSSH,
+		SSHTarget:  "devbox-alias",
+		RemoteHome: "~/.xocode-dev",
+		Scope:      config.PairingScopeReadOnly,
+	})
+	if err != nil {
+		t.Fatalf("AddPeerLink(ssh): %v", err)
+	}
+	if !link.IsSSH() || link.Status != domain.PeerLinkStatusConnected || link.EnvironmentID != envIDB {
+		t.Fatalf("unexpected SSH peer link: %+v", link)
+	}
+	if link.GrantedScope != config.PairingScopeReadOnly {
+		t.Fatalf("expected SSH peer link to preserve configured scope read-only, got %q", link.GrantedScope)
+	}
+	if openCount.Load() != 1 {
+		t.Fatalf("expected 1 tunnel open, got %d", openCount.Load())
+	}
+
+	// 2. ListPeerLinks --probe and ProbePeerLink by env ID reuse the healthy cached tunnel.
+	probed, err := srvA.App.ProbePeerLink(ctx, string(envIDB))
+	if err != nil {
+		t.Fatalf("ProbePeerLink(envID): %v", err)
+	}
+	if probed.Status != domain.PeerLinkStatusConnected || probed.GrantedScope != config.PairingScopeReadOnly {
+		t.Fatalf("unexpected probed SSH link: %+v", probed)
+	}
+	if openCount.Load() != 1 {
+		t.Fatalf("expected probe to reuse cached tunnel, opens=%d", openCount.Load())
+	}
+
+	// 3. MCP xo_peer_links_list returns SSH peer; forwarding read-only tool succeeds; mutating tool respects read-only scope.
+	fullSessA := openMCPSessionForServer(t, srvA, domain.ExternalMCPScopeFullAccess)
+	listOut, isErr := callMCPTool(t, fullSessA, "xo_peer_links_list", map[string]any{"probe": true})
+	if isErr {
+		t.Fatalf("xo_peer_links_list failed: %s", listOut)
+	}
+	if !strings.Contains(listOut, "devbox") || !strings.Contains(listOut, string(envIDB)) || !strings.Contains(listOut, "ssh://devbox-alias") {
+		t.Fatalf("expected SSH peer in xo_peer_links_list output: %s", listOut)
+	}
+
+	projOut, isErr := callMCPTool(t, fullSessA, "xo_project_list", map[string]any{"environmentId": string(envIDB)})
+	if isErr || !strings.Contains(projOut, string(projB.ID)) {
+		t.Fatalf("expected forwarded xo_project_list over SSH tunnel to return projB (%s): isErr=%v out=%s", projB.ID, isErr, projOut)
+	}
+
+	// Mutating tool against read-only SSH peer must be denied by scope ceiling.
+	mutOut, isErr := callMCPTool(t, fullSessA, "xo_thread_launch", map[string]any{
+		"environmentId": string(envIDB),
+		"projectId":     string(projB.ID),
+		"title":         "Should Be Denied",
+	})
+	if !isErr || !strings.Contains(mutOut, "capability_denied") {
+		t.Fatalf("expected read-only SSH peer to deny mutating tool, isErr=%v out=%s", isErr, mutOut)
+	}
+
+	// 4. ProxyPeerHTTP via DialPeerProxy works against the SSH peer.
+	localClient, err := client.Dial(ctx, homeA)
+	if err != nil {
+		t.Fatalf("client.Dial(homeA): %v", err)
+	}
+	defer localClient.Close()
+	proxied, err := localClient.DialPeerProxy(ctx, "devbox")
+	if err != nil {
+		t.Fatalf("DialPeerProxy(devbox): %v", err)
+	}
+	defer proxied.Close()
+	proxiedInfo, err := proxied.PeerInfo(ctx)
+	if err != nil {
+		t.Fatalf("proxied.PeerInfo: %v", err)
+	}
+	if proxiedInfo.EnvironmentID != envIDB {
+		t.Fatalf("proxied EnvironmentID = %q, want %q", proxiedInfo.EnvironmentID, envIDB)
+	}
+	if proxiedInfo.GrantedScope != link.GrantedScope {
+		t.Errorf("proxied scope = %q, want %q", proxiedInfo.GrantedScope, link.GrantedScope)
+	}
+	listed, err := proxied.ListMCPServers(ctx, domain.MCPServerTarget{})
+	if err != nil || len(listed.Servers) != 2 {
+		t.Fatalf("proxied MCP servers = %d, error = %v", len(listed.Servers), err)
+	}
+	for _, server := range listed.Servers {
+		detail, err := proxied.GetMCPServer(ctx, domain.MCPServerGetInput{Name: server.Name})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, view := range []domain.MCPServerView{server, detail} {
+			vars := append(view.Transport.Headers, view.Transport.Env...)
+			if len(vars) != 1 || vars[0].Value != "" || !vars[0].ValueRedacted {
+				t.Errorf("restricted SSH proxy did not redact the inline value for %q", view.Name)
+			}
+		}
+	}
+	if _, _, err := proxied.EnsureProject(ctx, t.TempDir()); err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("read-only SSH proxy accepted a write, got %v", err)
+	}
+
+	// 5. When tunnel dies and SSH fails, probe persists unreachable status and lastError.
+	firstTun := lastTun.Load()
+	firstTun.alive.Store(false)
+	failOpens.Store(true)
+	unreachable, err := srvA.App.ProbePeerLink(ctx, "devbox")
+	if err != nil {
+		t.Fatalf("ProbePeerLink(unreachable): %v", err)
+	}
+	if unreachable.Status != domain.PeerLinkStatusUnreachable || !strings.Contains(unreachable.LastError, "connection refused") {
+		t.Fatalf("expected unreachable status with error, got %+v", unreachable)
+	}
+
+	// 6. Recover, re-probe to reopen tunnel, then unlink via MCP xo_peer_link_remove by environmentId and verify tunnel closes.
+	failOpens.Store(false)
+	recovered, err := srvA.App.ProbePeerLink(ctx, "devbox")
+	if err != nil || recovered.Status != domain.PeerLinkStatusConnected {
+		t.Fatalf("expected recovery probe to succeed: err=%v link=%+v", err, recovered)
+	}
+	activeTun := lastTun.Load()
+	removeOut, isErr := callMCPTool(t, fullSessA, "xo_peer_link_remove", map[string]any{"environmentId": string(envIDB)})
+	if isErr {
+		t.Fatalf("xo_peer_link_remove failed: %s", removeOut)
+	}
+	if activeTun.closed.Load() != 1 {
+		t.Fatalf("expected active SSH tunnel to close on unlink, closed=%d", activeTun.closed.Load())
+	}
+
+	// 7. MCP xo_peer_link_add supports sshTarget.
+	addOut, isErr := callMCPTool(t, fullSessA, "xo_peer_link_add", map[string]any{
+		"name":      "devbox-mcp",
+		"sshTarget": "devbox-alias",
+		"scope":     "operate",
+	})
+	if isErr {
+		t.Fatalf("xo_peer_link_add(ssh) failed: %s", addOut)
+	}
+	if !strings.Contains(addOut, string(envIDB)) || !strings.Contains(addOut, "connected") {
+		t.Fatalf("unexpected xo_peer_link_add(ssh) output: %s", addOut)
 	}
 }

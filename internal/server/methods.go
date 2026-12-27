@@ -445,30 +445,6 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	})
 }
 
-func redactRPCMCPVariable(v domain.MCPServerVariable) domain.MCPServerVariable {
-	redacted := domain.RedactMCPVariable(v)
-	if redacted.Value != "" {
-		redacted.Value = ""
-		redacted.ValueRedacted = true
-	}
-	return redacted
-}
-
-func redactRPCMCPTransport(tr domain.MCPServerTransport) domain.MCPServerTransport {
-	redacted := domain.RedactMCPServerTransport(tr)
-	for i, v := range redacted.Env {
-		redacted.Env[i] = redactRPCMCPVariable(v)
-	}
-	for i, v := range redacted.Headers {
-		redacted.Headers[i] = redactRPCMCPVariable(v)
-	}
-	if redacted.OAuth != nil && redacted.OAuth.ClientSecret != nil {
-		secret := redactRPCMCPVariable(*redacted.OAuth.ClientSecret)
-		redacted.OAuth.ClientSecret = &secret
-	}
-	return redacted
-}
-
 func redactRPCConfig(cfg config.Config) config.Config {
 	if len(cfg.MCPServers) == 0 {
 		return cfg
@@ -477,7 +453,7 @@ func redactRPCConfig(cfg config.Config) config.Config {
 	for name, srv := range cfg.MCPServers {
 		redacted[name] = domain.MCPServerConfig{
 			Enabled:   srv.Enabled,
-			Transport: redactRPCMCPTransport(srv.Transport),
+			Transport: domain.RedactMCPTransportLiterals(srv.Transport),
 		}
 	}
 	cfg.MCPServers = redacted
@@ -492,7 +468,7 @@ func redactRPCProject(p domain.Project) domain.Project {
 	for name, ov := range p.MCPServerOverrides {
 		cp := domain.MCPServerProjectOverride{Enabled: ov.Enabled}
 		if ov.Transport != nil {
-			tr := redactRPCMCPTransport(*ov.Transport)
+			tr := domain.RedactMCPTransportLiterals(*ov.Transport)
 			cp.Transport = &tr
 		}
 		redacted[name] = cp
@@ -514,12 +490,12 @@ func redactRPCProjects(projects []domain.Project) []domain.Project {
 
 func redactRPCMCPServerView(ctx context.Context, view domain.MCPServerView) domain.MCPServerView {
 	if authScopeFromContext(ctx) != config.PairingScopeFullAccess {
-		view.Transport = redactRPCMCPTransport(view.Transport)
+		view.Transport = domain.RedactMCPTransportLiterals(view.Transport)
 		return view
 	}
 	view.Transport = domain.RedactMCPServerTransport(view.Transport)
 	if view.Transport.OAuth != nil && view.Transport.OAuth.ClientSecret != nil {
-		secret := redactRPCMCPVariable(*view.Transport.OAuth.ClientSecret)
+		secret := domain.RedactMCPVariableLiteral(*view.Transport.OAuth.ClientSecret)
 		view.Transport.OAuth.ClientSecret = &secret
 	}
 	return view

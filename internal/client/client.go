@@ -388,7 +388,11 @@ func (c *Client) connect(ctx context.Context) error {
 			c.mu.Unlock()
 		}
 	}
-	ping, stop := context.WithTimeout(ctx, 2*time.Second)
+	timeout := 2 * time.Second
+	if c.pathPrefix != "" {
+		timeout = sshReconnectTimeout
+	}
+	ping, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	if e.Version != rpc.Version {
 		dialer := net.Dialer{Timeout: 2 * time.Second}

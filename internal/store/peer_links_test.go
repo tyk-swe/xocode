@@ -78,3 +78,62 @@ func TestPeerLinkStoreCRUDAndResolve(t *testing.T) {
 		t.Fatalf("List after delete: len=%d err=%v", len(listed), err)
 	}
 }
+
+func TestPeerLinkStoreSSHTransport(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	// SSH transport without ssh_target must be rejected.
+	if err := st.PeerLinks().Upsert(ctx, domain.PeerLink{
+		Name:         "bad-ssh",
+		Transport:    domain.PeerLinkTransportSSH,
+		GrantedScope: config.PairingScopeOperate,
+	}); err == nil {
+		t.Fatalf("expected error for SSH peer link without ssh_target")
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	envID := domain.NewEnvironmentID()
+	link := domain.PeerLink{
+		EnvironmentID: envID,
+		Name:          "devbox",
+		Label:         "Dev Box",
+		Transport:     domain.PeerLinkTransportSSH,
+		SSHTarget:     "devbox-alias",
+		RemoteHome:    "~/.xocode-remote",
+		BinaryURL:     "https://releases.example.com/v0.1.0",
+		ActiveURL:     "ssh://devbox-alias",
+		GrantedScope:  config.PairingScopeOperate,
+		Status:        domain.PeerLinkStatusConnected,
+		LastProbedAt:  &now,
+		LinkedAt:      now,
+		UpdatedAt:     now,
+	}
+	if err := st.PeerLinks().Upsert(ctx, link); err != nil {
+		t.Fatalf("Upsert SSH link: %v", err)
+	}
+
+	got, ok, err := st.PeerLinks().Resolve(ctx, string(envID))
+	if err != nil || !ok {
+		t.Fatalf("Resolve(envID): ok=%v err=%v", ok, err)
+	}
+	if got.Transport != domain.PeerLinkTransportSSH || !got.IsSSH() {
+		t.Fatalf("expected ssh transport, got %+v", got)
+	}
+	if got.SSHTarget != "devbox-alias" || got.RemoteHome != "~/.xocode-remote" || got.BinaryURL != "https://releases.example.com/v0.1.0" {
+		t.Fatalf("unexpected SSH metadata: %+v", got)
+	}
+	if got.TokenSecretRef != "" || len(got.CandidateURLs) != 0 {
+		t.Fatalf("expected empty token_secret_ref and candidate_urls for SSH link, got %+v", got)
+	}
+
+	deleted, ok, err := st.PeerLinks().Delete(ctx, string(envID))
+	if err != nil || !ok || deleted.Name != "devbox" {
+		t.Fatalf("Delete(envID): ok=%v deleted=%+v err=%v", ok, deleted, err)
+	}
+}

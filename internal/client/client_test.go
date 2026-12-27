@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
@@ -760,4 +761,28 @@ func TestSSHOpenEventStreamReconnectsAndRespectsCancellation(t *testing.T) {
 		t.Fatalf("expected context.DeadlineExceeded during blocked SSH reconnect, got %v", err)
 	}
 	close(blockThird)
+}
+
+type delayedPeerStatus struct{}
+
+func (delayedPeerStatus) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-time.After(3 * time.Second):
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	}
+}
+
+func TestPeerProxyAllowsTimeForTunnelBootstrap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Client{
+			remote: true, pathPrefix: "peer/devbox/",
+			http:     &http.Client{Transport: delayedPeerStatus{}},
+			endpoint: rpc.Endpoint{Port: 1234, Version: rpc.Version},
+		}
+		if err := c.connect(t.Context()); err != nil {
+			t.Fatalf("connect through delayed peer proxy: %v", err)
+		}
+	})
 }

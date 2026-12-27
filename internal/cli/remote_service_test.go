@@ -11,6 +11,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
 )
@@ -336,5 +337,47 @@ func TestCLIEnvironmentLinkSSHFlags(t *testing.T) {
 
 	if _, stderr, err := runCLI(t, home, nil, "environment", "unlink", "devbox"); err != nil {
 		t.Fatalf("environment unlink: %v (stderr=%s)", err, stderr)
+	}
+}
+
+func TestCLIEnvironmentSSHPeerMigrationProbeAndUnlinkByEnvID(t *testing.T) {
+	home := t.TempDir()
+	envID := domain.NewEnvironmentID()
+	cfg := config.DefaultConfig(home)
+	cfg.Peers = map[string]config.PeerEnvironment{
+		"legacy-ssh": {
+			Name:          "legacy-ssh",
+			EnvironmentID: envID,
+			SSHTarget:     "127.0.0.1",
+			Scope:         config.PairingScopeOperate,
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	listOut, stderr, err := runCLI(t, home, nil, "environment", "list")
+	if err != nil {
+		t.Fatalf("environment list: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(listOut, "legacy-ssh") || !strings.Contains(listOut, "ssh://127.0.0.1") || !strings.Contains(listOut, string(envID)) {
+		t.Fatalf("expected migrated legacy SSH peer in list:\n%s", listOut)
+	}
+
+	// Unlinking by environment ID succeeds for SSH peers.
+	unlinkOut, stderr, err := runCLI(t, home, nil, "environment", "unlink", string(envID))
+	if err != nil {
+		t.Fatalf("environment unlink by envID: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(unlinkOut, "Unlinked environment legacy-ssh") {
+		t.Fatalf("unexpected unlink output:\n%s", unlinkOut)
+	}
+
+	afterOut, stderr, err := runCLI(t, home, nil, "environment", "list")
+	if err != nil {
+		t.Fatalf("environment list after unlink: %v (stderr=%s)", err, stderr)
+	}
+	if strings.Contains(afterOut, "legacy-ssh") {
+		t.Fatalf("expected legacy-ssh to be removed after unlink:\n%s", afterOut)
 	}
 }

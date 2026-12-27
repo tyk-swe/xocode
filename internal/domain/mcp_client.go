@@ -201,6 +201,30 @@ func RedactMCPServerTransport(tr MCPServerTransport) MCPServerTransport {
 	}
 }
 
+func RedactMCPVariableLiteral(v MCPServerVariable) MCPServerVariable {
+	redacted := RedactMCPVariable(v)
+	if redacted.Value != "" {
+		redacted.Value = ""
+		redacted.ValueRedacted = true
+	}
+	return redacted
+}
+
+func RedactMCPTransportLiterals(tr MCPServerTransport) MCPServerTransport {
+	redacted := RedactMCPServerTransport(tr)
+	for i, v := range redacted.Env {
+		redacted.Env[i] = RedactMCPVariableLiteral(v)
+	}
+	for i, v := range redacted.Headers {
+		redacted.Headers[i] = RedactMCPVariableLiteral(v)
+	}
+	if redacted.OAuth != nil && redacted.OAuth.ClientSecret != nil {
+		secret := RedactMCPVariableLiteral(*redacted.OAuth.ClientSecret)
+		redacted.OAuth.ClientSecret = &secret
+	}
+	return redacted
+}
+
 func RedactMCPServerConfig(cfg MCPServerConfig) MCPServerConfig {
 	return MCPServerConfig{
 		Enabled:   cfg.Enabled,
