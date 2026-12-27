@@ -2126,6 +2126,202 @@ func TestAppConfigAndUpdateConfigAreRaceFree(t *testing.T) {
 	}
 }
 
+func TestAppConfigDoesNotBlockDuringConfigWrites(t *testing.T) {
+	t.Parallel()
+
+	t.Run("UpdateConfigCallback", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		a := openTestApp(t, ctx, app.WithHomeDir(t.TempDir()), app.WithDisableCheckpoints(true))
+
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		writeErr := make(chan error, 1)
+		var releaseOnce sync.Once
+		unlockWriter := func() { releaseOnce.Do(func() { close(release) }) }
+		defer func() {
+			unlockWriter()
+			<-writeErr
+		}()
+
+		go func() {
+			_, err := a.UpdateConfig(func(cfg *config.Config) error {
+				close(entered)
+				<-release
+				cfg.CustomInstructions = "updated-via-callback"
+				return nil
+			})
+			writeErr <- err
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for UpdateConfig callback to start")
+		}
+
+		readDone := make(chan config.Config, 1)
+		go func() {
+			readDone <- a.Config()
+		}()
+
+		select {
+		case got := <-readDone:
+			if got.CustomInstructions != "" {
+				t.Fatalf("Config() during uncommitted write = %q, want empty", got.CustomInstructions)
+			}
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("App.Config blocked while UpdateConfig was running")
+		}
+
+		unlockWriter()
+		if err := <-writeErr; err != nil {
+			t.Fatalf("UpdateConfig: %v", err)
+		}
+		writeErr <- nil
+		if got := a.Config().CustomInstructions; got != "updated-via-callback" {
+			t.Fatalf("Config() after UpdateConfig = %q, want updated-via-callback", got)
+		}
+	})
+
+	t.Run("ExternalConfigLock", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		homeDir := t.TempDir()
+		a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithDisableCheckpoints(true))
+
+		editable, hash, err := a.StoredConfigForEdit()
+		check.NoError(t, err, "StoredConfigForEdit")
+		editable.CustomInstructions = "updated-after-lock"
+
+		locked := make(chan struct{})
+		releaseLock := make(chan struct{})
+		lockErr := make(chan error, 1)
+		saveErr := make(chan error, 1)
+		var releaseOnce sync.Once
+		unlockExternal := func() { releaseOnce.Do(func() { close(releaseLock) }) }
+		defer func() {
+			unlockExternal()
+			<-lockErr
+			<-saveErr
+		}()
+
+		go func() {
+			lockErr <- config.WithLock(homeDir, func(string) error {
+				close(locked)
+				<-releaseLock
+				return nil
+			})
+		}()
+
+		select {
+		case <-locked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out acquiring external config.lock")
+		}
+
+		go func() {
+			_, _, err := a.SaveConfigChecked(editable, hash, false)
+			saveErr <- err
+		}()
+
+		time.Sleep(30 * time.Millisecond)
+
+		readDone := make(chan config.Config, 1)
+		go func() {
+			readDone <- a.Config()
+		}()
+
+		select {
+		case got := <-readDone:
+			if got.CustomInstructions != "" {
+				t.Fatalf("Config() while SaveConfigChecked waits on lock = %q, want empty", got.CustomInstructions)
+			}
+		case <-time.After(250 * time.Millisecond):
+			t.Fatal("App.Config blocked while SaveConfigChecked waited on external config.lock")
+		}
+
+		unlockExternal()
+		if err := <-lockErr; err != nil {
+			t.Fatalf("external WithLock: %v", err)
+		}
+		lockErr <- nil
+		if err := <-saveErr; err != nil {
+			t.Fatalf("SaveConfigChecked: %v", err)
+		}
+		saveErr <- nil
+		if got := a.Config().CustomInstructions; got != "updated-after-lock" {
+			t.Fatalf("Config() after SaveConfigChecked = %q, want updated-after-lock", got)
+		}
+	})
+}
+
+func BenchmarkConfigReadDuringWrite(b *testing.B) {
+	ctx := context.Background()
+	a, err := app.Open(ctx, app.WithHomeDir(b.TempDir()), app.WithDisableCheckpoints(true))
+	if err != nil {
+		b.Fatalf("open app: %v", err)
+	}
+	b.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	stop := make(chan struct{})
+	writerStarted := make(chan struct{})
+	writerDone := make(chan error, 1)
+	var writes atomic.Int64
+	go func() {
+		var startedOnce sync.Once
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				writerDone <- nil
+				return
+			default:
+			}
+			_, err := a.UpdateConfig(func(cfg *config.Config) error {
+				startedOnce.Do(func() { close(writerStarted) })
+				cfg.CustomInstructions = fmt.Sprintf("bench-%d", i)
+				return nil
+			})
+			if err != nil {
+				writerDone <- err
+				return
+			}
+			writes.Add(1)
+		}
+	}()
+	<-writerStarted
+
+	var mu sync.Mutex
+	var samples []int64
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		local := make([]int64, 0, 1024)
+		for pb.Next() {
+			start := time.Now()
+			_ = a.Config()
+			local = append(local, time.Since(start).Nanoseconds())
+		}
+		mu.Lock()
+		samples = append(samples, local...)
+		mu.Unlock()
+	})
+	b.StopTimer()
+
+	close(stop)
+	if err := <-writerDone; err != nil {
+		b.Fatalf("writer UpdateConfig: %v", err)
+	}
+
+	if len(samples) > 0 {
+		slices.Sort(samples)
+		p99Idx := int(float64(len(samples)-1) * 0.99)
+		b.ReportMetric(float64(samples[p99Idx]), "p99-ns/op")
+		b.ReportMetric(float64(samples[len(samples)-1]), "max-ns/op")
+	}
+	b.ReportMetric(float64(writes.Load()), "writes")
+}
+
 func TestFollowUpDuringProviderStartupWaitsForNextTurn(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
