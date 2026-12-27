@@ -247,6 +247,10 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		p, err := a.SetIssueTracker(ctx, in.Project, in.Tracker, in.Token)
 		return redactRPCProject(p), err
 	})
+	handle(mux, rpc.RemoveIssueTracker, func(ctx context.Context, in rpc.RemoveIssueTrackerInput) (domain.Project, error) {
+		p, err := a.RemoveIssueTracker(ctx, in.Project, in.Target)
+		return redactRPCProject(p), err
+	})
 	handle(mux, rpc.SignalWorkflow, func(ctx context.Context, in rpc.SignalWorkflowInput) (domain.WorkflowRun, error) {
 		return a.SignalWorkflow(lifetime, in.Wait, in.Value)
 	})

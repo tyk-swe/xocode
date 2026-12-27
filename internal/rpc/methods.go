@@ -180,6 +180,13 @@ type SetIssueTrackerInput struct {
 
 const SetIssueTracker Method[SetIssueTrackerInput, domain.Project] = "SetIssueTracker"
 
+type RemoveIssueTrackerInput struct {
+	Project domain.Project
+	Target  app.RemoveIssueTrackerInput
+}
+
+const RemoveIssueTracker Method[RemoveIssueTrackerInput, domain.Project] = "RemoveIssueTracker"
+
 type SignalWorkflowInput struct {
 	Wait  workflow.OpenWait
 	Value json.RawMessage

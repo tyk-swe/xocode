@@ -771,7 +771,9 @@ func (g *gitLabClient) ReadIssue(ctx context.Context, _ string, keyOrURL string)
 	if _, err := g.api.do(ctx, http.MethodGet, path, nil, &issue); err != nil {
 		return IssueItem{}, err
 	}
-	return g.issueItem(issue), nil
+	item := g.issueItem(issue)
+	item.SupportsInternalNotes = g.requireInternalNotes(ctx) == nil
+	return item, nil
 }
 
 func (g *gitLabClient) CreateIssue(ctx context.Context, _ string, title, body string, labels, assignees []string) (IssueItem, error) {

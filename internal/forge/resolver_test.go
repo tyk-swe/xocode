@@ -218,8 +218,21 @@ func TestProjectIssueResolverAdditiveAndMultiScopeRouting(t *testing.T) {
 	if err != nil || tr != gitHost {
 		t.Fatalf("ResolveForCreate(github) = %v, %v", tr, err)
 	}
-	if _, err := resolver.ResolveForIssue(ctx, "UNKNOWN-1", "", ""); err == nil || !strings.Contains(err.Error(), "UNKNOWN") {
-		t.Fatalf("expected unknown scope error, got %v", err)
+	if _, err := resolver.ResolveForIssue(ctx, "UNKNOWN-1", "", ""); !errors.Is(err, ErrUnmatchedIssueScope) || !strings.Contains(err.Error(), "UNKNOWN") {
+		t.Fatalf("expected ErrUnmatchedIssueScope for UNKNOWN, got %v", err)
+	}
+
+	ambiguousProject := domain.Project{
+		IssueTrackers: []domain.IssueTracker{
+			{Kind: domain.IssueTrackerLinear, Scope: "SHARED", TokenRef: "sec_lin"},
+			{Kind: domain.IssueTrackerJira, Scope: "SHARED", Site: "https://team.atlassian.net", Email: "dev@team.test", TokenRef: "sec_jira"},
+		},
+	}
+	ambiguousResolver := NewProjectIssueResolver(ambiguousProject, gitHost, func(_ context.Context, cfg domain.IssueTracker) (IssueTracker, error) {
+		return linearStub, nil
+	})
+	if _, err := ambiguousResolver.ResolveForIssue(ctx, "SHARED-9", "", ""); !errors.Is(err, ErrAmbiguousIssueTracker) {
+		t.Fatalf("expected ErrAmbiguousIssueTracker for SHARED-9, got %v", err)
 	}
 }
 

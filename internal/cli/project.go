@@ -267,10 +267,54 @@ func newProjectRemoveCmd(st *rootState) *cobra.Command {
 func newProjectTrackerCmd(st *rootState) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "tracker",
-		Short: "Keep a project's issues in Linear or Jira instead of its git host",
+		Short: "Configure, list, or remove Linear and Jira issue tracker bindings for a project",
 	}
-	cmd.AddCommand(newProjectTrackerLinearCmd(st), newProjectTrackerJiraCmd(st), newProjectTrackerClearCmd(st))
+	cmd.AddCommand(
+		newProjectTrackerListCmd(st),
+		newProjectTrackerLinearCmd(st),
+		newProjectTrackerJiraCmd(st),
+		newProjectTrackerRemoveCmd(st),
+		newProjectTrackerClearCmd(st),
+	)
 	return cmd
+}
+
+func newProjectTrackerListCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "list [id-or-path]",
+		Short: "List configured issue tracker bindings for a project",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				proj, err := resolveProjectArg(ctx, a, args)
+				if err != nil {
+					return err
+				}
+				trackers := proj.EffectiveIssueTrackers()
+				if st.asJSON {
+					if trackers == nil {
+						trackers = []domain.IssueTracker{}
+					}
+					return st.writeJSON(cmd, map[string]any{"project": proj, "trackers": trackers})
+				}
+				out := cmd.OutOrStdout()
+				if len(trackers) == 0 {
+					fmt.Fprintln(out, "No issue trackers configured (using git host).")
+					return nil
+				}
+				return writeIssueTrackersTable(out, trackers)
+			})
+		},
+	}
+}
+
+func writeIssueTrackersTable(out io.Writer, trackers []domain.IssueTracker) error {
+	tw := newTabWriter(out)
+	fmt.Fprintln(tw, "KIND\tSITE\tEMAIL\tSCOPES")
+	for _, t := range trackers {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.Kind, valueOrDash(t.Site), valueOrDash(t.Email), strings.Join(t.Scopes(), ", "))
+	}
+	return tw.Flush()
 }
 
 func newProjectTrackerLinearCmd(st *rootState) *cobra.Command {
@@ -278,7 +322,7 @@ func newProjectTrackerLinearCmd(st *rootState) *cobra.Command {
 	var additionalScopes []string
 	cmd := &cobra.Command{
 		Use:   "linear <id-or-path>",
-		Short: "Use a Linear team for the project's issues, reading a personal API key from stdin",
+		Short: "Add or update a Linear tracker binding for a project, reading a personal API key from stdin",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tracker, err := forge.LinearTracker(team)
@@ -305,7 +349,7 @@ func newProjectTrackerJiraCmd(st *rootState) *cobra.Command {
 	var additionalScopes []string
 	cmd := &cobra.Command{
 		Use:   "jira <id-or-path>",
-		Short: "Use a Jira Cloud project for the project's issues, reading an API token from stdin",
+		Short: "Add or update a Jira Cloud tracker binding for a project, reading an API token from stdin",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tracker, err := forge.JiraTracker(site, project, email)
@@ -328,6 +372,42 @@ func newProjectTrackerJiraCmd(st *rootState) *cobra.Command {
 	for _, name := range []string{"site", "project", "email"} {
 		_ = cmd.MarkFlagRequired(name)
 	}
+	return cmd
+}
+
+func newProjectTrackerRemoveCmd(st *rootState) *cobra.Command {
+	var kind, site, scope string
+	cmd := &cobra.Command{
+		Use:   "remove <id-or-path>",
+		Short: "Remove one issue tracker binding or a single scope without affecting other trackers",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				proj, err := a.ResolveProject(ctx, args[0])
+				if err != nil {
+					return err
+				}
+				updated, err := a.RemoveIssueTracker(ctx, proj, app.RemoveIssueTrackerInput{
+					Kind:  domain.IssueTrackerKind(kind),
+					Site:  site,
+					Scope: scope,
+				})
+				if err != nil {
+					return err
+				}
+				remaining := updated.EffectiveIssueTrackers()
+				if len(remaining) == 0 {
+					return st.writeResult(cmd, map[string]any{"project": updated},
+						"Removed issue tracker from %s (no issue trackers configured; using git host)\n", updated.Title)
+				}
+				return st.writeResult(cmd, map[string]any{"project": updated},
+					"Updated issue trackers for %s (%s)\n", updated.Title, trackerSummary(remaining))
+			})
+		},
+	}
+	cmd.Flags().StringVar(&kind, "kind", "", "Tracker kind to remove: linear or jira")
+	cmd.Flags().StringVar(&site, "site", "", "Jira Cloud site to remove, like your-team.atlassian.net")
+	cmd.Flags().StringVar(&scope, "scope", "", "Single team or project scope to remove from a tracker binding")
 	return cmd
 }
 
@@ -363,22 +443,43 @@ func setProjectTracker(st *rootState, cmd *cobra.Command, ref string, tracker do
 		if err != nil {
 			return err
 		}
+		trackers := updated.EffectiveIssueTrackers()
+		if len(trackers) > 1 {
+			return st.writeResult(cmd, map[string]any{"project": updated},
+				"Configured %s for %s (configured trackers: %s)\n", trackerLabel(tracker), updated.Title, trackerSummary(trackers))
+		}
 		return st.writeResult(cmd, map[string]any{"project": updated},
-			"Issues for %s now go to %s\n", updated.Title, trackerLabel(tracker))
+			"Configured %s for %s\n", trackerLabel(tracker), updated.Title)
 	})
 }
 
 func trackerLabel(t domain.IssueTracker) string {
+	scopes := t.Scopes()
+	joined := strings.Join(scopes, ", ")
 	if t.Kind == domain.IssueTrackerJira {
+		if len(scopes) > 1 {
+			return fmt.Sprintf("Jira projects %s on %s", joined, t.Site)
+		}
 		return fmt.Sprintf("Jira project %s on %s", t.Scope, t.Site)
 	}
+	if len(scopes) > 1 {
+		return "Linear teams " + joined
+	}
 	return "Linear team " + t.Scope
+}
+
+func trackerSummary(trackers []domain.IssueTracker) string {
+	labels := make([]string, 0, len(trackers))
+	for _, t := range trackers {
+		labels = append(labels, trackerLabel(t))
+	}
+	return strings.Join(labels, "; ")
 }
 
 func newProjectTrackerClearCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "clear <id-or-path>",
-		Short: "Send a project's issues back to its git host and delete the stored tracker token",
+		Short: "Remove all configured issue trackers and delete all stored tracker tokens for a project",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
@@ -390,7 +491,7 @@ func newProjectTrackerClearCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return st.writeResult(cmd, map[string]any{"project": updated}, "Issues for %s now go to its git host\n", updated.Title)
+				return st.writeResult(cmd, map[string]any{"project": updated}, "Removed all issue trackers for %s (using git host)\n", updated.Title)
 			})
 		},
 	}
@@ -502,6 +603,14 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 					for _, pattern := range res.Project.IgnoredRepos {
 						fmt.Fprintf(out, "  %s\n", pattern)
 					}
+				}
+
+				trackers := res.Project.EffectiveIssueTrackers()
+				fmt.Fprintf(out, "\nIssue Trackers (%d):\n", len(trackers))
+				if len(trackers) == 0 {
+					fmt.Fprintln(out, "  None configured (using git host).")
+				} else if err := writeIssueTrackersTable(out, trackers); err != nil {
+					return err
 				}
 
 				fmt.Fprintf(out, "\nScripts (%d):\n", len(res.Settings.Scripts))

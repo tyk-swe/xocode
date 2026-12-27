@@ -2936,6 +2936,120 @@ func TestProjectTrackerKeepsItsTokenInTheSecretsStoreOnly(t *testing.T) {
 	}
 }
 
+func runWithMultiTrackerStdin(t *testing.T, homeDir, stdin string, args ...string) (string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	transport := linearAPI(func(r *http.Request) (*http.Response, error) {
+		reply := func(status int, body string) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: status,
+				Status:     fmt.Sprintf("%d %s", status, http.StatusText(status)),
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Request:    r,
+			}, nil
+		}
+		if r.URL.Host == "api.linear.app" {
+			return fakeLinearTeam(r)
+		}
+		if strings.HasSuffix(r.URL.Host, ".atlassian.net") {
+			if r.URL.Path == "/rest/api/3/myself" {
+				return reply(http.StatusOK, `{"accountId":"acc-1","displayName":"Dev"}`)
+			}
+			if key, ok := strings.CutPrefix(r.URL.Path, "/rest/api/3/project/"); ok {
+				return reply(http.StatusOK, fmt.Sprintf(`{"id":"10001","key":%q,"name":"Project"}`, key))
+			}
+			return reply(http.StatusOK, `{}`)
+		}
+		return reply(http.StatusNotFound, `{"error":"unexpected host"}`)
+	})
+	root := cli.NewRootCommand(
+		withTestServer(app.WithHTTPClient(&http.Client{Transport: transport})),
+		cli.WithStreams(&stdout, &stderr),
+	)
+	root.SetIn(strings.NewReader(stdin))
+	root.SetArgs(append([]string{"--home", homeDir}, args...))
+	err := root.ExecuteContext(ctx)
+	return stdout.String(), err
+}
+
+func TestProjectShowAndTrackerListRemoveWorkflow(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "multi-tracker-repo")
+	if _, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "add", repoDir, "--title", "Platform"); err != nil {
+		t.Fatalf("project add: %v", err)
+	}
+
+	out, err := runWithMultiTrackerStdin(t, homeDir, "lin_api_good\n", "project", "tracker", "linear", repoDir, "--team", "ENG", "--additional-scope", "INFRA")
+	if err != nil || !strings.Contains(out, "Linear teams ENG, INFRA") {
+		t.Fatalf("project tracker linear: %q %v", out, err)
+	}
+	out, err = runWithMultiTrackerStdin(t, homeDir, "jira_tok_a\n", "project", "tracker", "jira", repoDir, "--site", "site-a.atlassian.net", "--project", "WEB", "--email", "dev@site-a.test", "--additional-scope", "OPS")
+	if err != nil || !strings.Contains(out, "Jira projects WEB, OPS on https://site-a.atlassian.net") || !strings.Contains(out, "Linear teams ENG, INFRA") {
+		t.Fatalf("project tracker jira: %q %v", out, err)
+	}
+
+	showOut, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "show", repoDir)
+	if err != nil {
+		t.Fatalf("project show: %v", err)
+	}
+	for _, want := range []string{"Issue Trackers (2):", "linear", "ENG, INFRA", "jira", "https://site-a.atlassian.net", "dev@site-a.test", "WEB, OPS"} {
+		if !strings.Contains(showOut, want) {
+			t.Fatalf("project show missing %q:\n%s", want, showOut)
+		}
+	}
+
+	listOut, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "tracker", "list", repoDir)
+	if err != nil {
+		t.Fatalf("project tracker list: %v", err)
+	}
+	for _, want := range []string{"KIND", "SITE", "EMAIL", "SCOPES", "linear", "ENG, INFRA", "jira", "https://site-a.atlassian.net", "WEB, OPS"} {
+		if !strings.Contains(listOut, want) {
+			t.Fatalf("project tracker list missing %q:\n%s", want, listOut)
+		}
+	}
+
+	listJSON, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "tracker", "list", repoDir, "--json")
+	if err != nil {
+		t.Fatalf("project tracker list --json: %v", err)
+	}
+	var parsedList struct {
+		Trackers []domain.IssueTracker `json:"trackers"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(listJSON), &parsedList), "unmarshal tracker list json")
+	if len(parsedList.Trackers) != 2 {
+		t.Fatalf("expected 2 trackers in JSON list, got %+v", parsedList.Trackers)
+	}
+
+	if _, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "tracker", "remove", repoDir, "--kind", "linear", "--scope", "INFRA"); err != nil {
+		t.Fatalf("remove linear scope INFRA: %v", err)
+	}
+	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 1 {
+		t.Fatalf("expected Linear token preserved after removing one scope, got %v", held)
+	}
+
+	if _, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "tracker", "remove", repoDir, "--kind", "jira", "--site", "site-a.atlassian.net"); err != nil {
+		t.Fatalf("remove jira site-a: %v", err)
+	}
+	if held := filesHolding(t, homeDir, "jira_tok_a"); len(held) != 0 {
+		t.Fatalf("expected Jira token deleted, got %v", held)
+	}
+	if held := filesHolding(t, homeDir, "lin_api_good"); len(held) != 1 {
+		t.Fatalf("expected Linear token still preserved, got %v", held)
+	}
+
+	listAfter, err := runWithMultiTrackerStdin(t, homeDir, "", "project", "tracker", "list", repoDir)
+	if err != nil {
+		t.Fatalf("project tracker list after remove: %v", err)
+	}
+	if strings.Contains(listAfter, "jira") || strings.Contains(listAfter, "INFRA") || !strings.Contains(listAfter, "ENG") {
+		t.Fatalf("unexpected tracker list after targeted removals:\n%s", listAfter)
+	}
+}
+
 func TestProjectRenameTimestamps(t *testing.T) {
 	t.Parallel()
 	home, repo := t.TempDir(), t.TempDir()

@@ -72,8 +72,10 @@ xocode project script list [id-or-path]                     (alias: ls)
 xocode project script add <id-or-path> --name <name> --command <cmd> [--setup] [--settle] [--async] [--stop-on-settle] [--replace]
 xocode project script remove <id-or-path> <name>            (aliases: rm, delete)
 xocode project remove <id-or-path>                          (aliases: rm, delete)
+xocode project tracker list [id-or-path]
 xocode project tracker linear <project> --team <key> [--additional-scope <key>]...
 xocode project tracker jira <project> --site <site> --project <key> --email <email> [--additional-scope <key>]...
+xocode project tracker remove <project> [--kind <linear|jira>] [--site <site>] [--scope <key>]
 xocode project tracker clear <project>
 ```
 

@@ -297,6 +297,10 @@ func (c *Client) SetIssueTracker(ctx context.Context, project domain.Project, tr
 	return rpc.SetIssueTracker.Invoke(ctx, c, rpc.SetIssueTrackerInput{Project: project, Tracker: tracker, Token: token})
 }
 
+func (c *Client) RemoveIssueTracker(ctx context.Context, project domain.Project, target app.RemoveIssueTrackerInput) (domain.Project, error) {
+	return rpc.RemoveIssueTracker.Invoke(ctx, c, rpc.RemoveIssueTrackerInput{Project: project, Target: target})
+}
+
 func (c *Client) SignalWorkflow(ctx context.Context, wait workflow.OpenWait, value json.RawMessage) (domain.WorkflowRun, error) {
 	return rpc.SignalWorkflow.Invoke(ctx, c, rpc.SignalWorkflowInput{Wait: wait, Value: value})
 }

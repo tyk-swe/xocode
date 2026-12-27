@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -14,6 +15,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 )
+
+type resolverStubTracker struct {
+	forge.IssueTracker
+}
 
 type issueTrackerChoice struct {
 	label   string
@@ -84,20 +89,16 @@ func (m Model) openIssues() (Model, tea.Cmd) {
 			})
 		}),
 		option("Open by key or URL", func(m Model) (Model, tea.Cmd) {
-			return m.selectIssueTracker("Open issue", true, func(tracker, scope string) intent {
+			return m.form("Open issue", []dialog.Field{{Label: "Key or URL", Required: true}}, func(v []string) intent {
 				return func(m Model) (Model, tea.Cmd) {
-					return m.form("Open issue", []dialog.Field{{Label: "Key or URL", Required: true}}, func(v []string) intent {
-						return func(m Model) (Model, tea.Cmd) {
-							return m.readIssue(forge.IssueRequest{Target: target, Action: "show", Issue: v[0], Tracker: tracker, Scope: scope})
-						}
-					})
+					return m.openIssueByKeyOrURL(target, v[0])
 				}
 			})
 		}),
 		option("Create issue", func(m Model) (Model, tea.Cmd) {
 			return m.selectIssueTracker("Create issue", false, func(tracker, scope string) intent {
 				return func(m Model) (Model, tea.Cmd) {
-					return m.editIssue(forge.IssueRequest{Target: target, Action: "create", Tracker: tracker, Scope: scope}, nil)
+					return m.editIssueWithBaseline(forge.IssueRequest{Target: target, Action: "create", Tracker: tracker, Scope: scope}, nil, nil)
 				}
 			})
 		}),
@@ -110,28 +111,55 @@ func (m Model) openIssues() (Model, tea.Cmd) {
 	return m.menu("Issues", m.activeWorkspaceDir(), items)
 }
 
+func (m Model) openIssueByKeyOrURL(target domain.WorkspaceTarget, keyOrURL string) (Model, tea.Cmd) {
+	p := m.findProject(m.activeProjectID())
+	if p != nil && p.HasIssueTrackers() {
+		resolver := forge.NewProjectIssueResolver(*p, resolverStubTracker{}, func(context.Context, domain.IssueTracker) (forge.IssueTracker, error) {
+			return resolverStubTracker{}, nil
+		})
+		if _, err := resolver.ResolveForIssue(context.Background(), keyOrURL, "", ""); errors.Is(err, forge.ErrAmbiguousIssueTracker) || errors.Is(err, forge.ErrUnmatchedIssueScope) {
+			return m.selectIssueTracker("Open issue", false, func(tracker, scope string) intent {
+				return func(m Model) (Model, tea.Cmd) {
+					return m.readIssue(forge.IssueRequest{Target: target, Action: "show", Issue: keyOrURL, Tracker: tracker, Scope: scope})
+				}
+			})
+		}
+	}
+	return m.readIssue(forge.IssueRequest{Target: target, Action: "show", Issue: keyOrURL})
+}
+
 func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 	return operation(m, "Issues", func(ctx context.Context, b Backend) (forge.IssueResult, error) { return b.Issue(ctx, req) }, func(m Model, result forge.IssueResult) (Model, tea.Cmd) {
 		var items []dialog.Item[intent]
 		if issue := result.Issue; issue != nil {
 			states := issue.States
+			snapshot := *issue
+			snapshot.Labels = slices.Clone(issue.Labels)
+			snapshot.Assignees = slices.Clone(issue.Assignees)
 			items = append(items, option("Details", func(m Model) (Model, tea.Cmd) { return m.details(issue.Title, formatIssueDetails(*issue)), nil }))
-			for _, action := range []string{"edit", "comment", "internal note", "transition", "link", "unlink"} {
+			actions := []string{"edit", "comment"}
+			if issue.SupportsInternalNotes {
+				actions = append(actions, "internal note")
+			}
+			actions = append(actions, "transition", "link", "unlink")
+			for _, action := range actions {
 				next := req
 				if issue.URL != "" {
 					next.Issue = issue.URL
 				}
 				next.Action = action
+				var baseline *forge.IssueItem
 				if action == "edit" {
-					next.Title = issue.Title
-					next.Body = issue.Body
-					next.Labels = slices.Clone(issue.Labels)
-					next.Assignees = slices.Clone(issue.Assignees)
+					next.Title = snapshot.Title
+					next.Body = snapshot.Body
+					next.Labels = slices.Clone(snapshot.Labels)
+					next.Assignees = slices.Clone(snapshot.Assignees)
+					baseline = &snapshot
 				}
 				if action == "internal note" {
 					next.Action, next.Internal = "comment", true
 				}
-				items = append(items, option(action, func(m Model) (Model, tea.Cmd) { return m.editIssue(next, states) }))
+				items = append(items, option(action, func(m Model) (Model, tea.Cmd) { return m.editIssueWithBaseline(next, states, baseline) }))
 			}
 			var noteLines []string
 			if issue.URL != "" {
@@ -171,31 +199,51 @@ func (m Model) readIssue(req forge.IssueRequest) (Model, tea.Cmd) {
 	}, nil)
 }
 
+func buildIssueUpdate(in forge.IssueRequest, baseline *forge.IssueItem) forge.UpdateIssueInput {
+	var update forge.UpdateIssueInput
+	if baseline == nil || in.Title != baseline.Title {
+		title := in.Title
+		update.Title = &title
+	}
+	if baseline == nil || in.Body != baseline.Body {
+		desc := in.Body
+		update.Body = &desc
+	}
+	if baseline == nil || !slices.Equal(in.Labels, baseline.Labels) {
+		labels := slices.Clone(in.Labels)
+		if labels == nil {
+			labels = []string{}
+		}
+		update.Labels = &labels
+	}
+	if baseline == nil || !slices.Equal(in.Assignees, baseline.Assignees) {
+		assignees := slices.Clone(in.Assignees)
+		if assignees == nil {
+			assignees = []string{}
+		}
+		update.Assignees = &assignees
+	}
+	return update
+}
+
 func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cmd) {
+	return m.editIssueWithBaseline(req, states, nil)
+}
+
+func (m Model) editIssueWithBaseline(req forge.IssueRequest, states []string, baseline *forge.IssueItem) (Model, tea.Cmd) {
 	body := func(next forge.IssueRequest) (Model, tea.Cmd) {
 		return m.editBody("Issue "+next.Action, next.Body, func(text string) intent {
 			return func(m Model) (Model, tea.Cmd) {
 				in := next
 				in.Body = text
 				if in.Action == "edit" {
-					title := in.Title
-					desc := in.Body
-					labels := slices.Clone(in.Labels)
-					if labels == nil {
-						labels = []string{}
+					update := buildIssueUpdate(in, baseline)
+					if update.Empty() {
+						return m, m.setToast(toastInfo, "No changes to save")
 					}
-					assignees := slices.Clone(in.Assignees)
-					if assignees == nil {
-						assignees = []string{}
-					}
-					in.Update = &forge.UpdateIssueInput{
-						Title:     &title,
-						Body:      &desc,
-						Labels:    &labels,
-						Assignees: &assignees,
-					}
+					in.Update = &update
 				}
-				return m.confirmIssue(in, states)
+				return m.confirmIssueWithBaseline(in, states, baseline)
 			}
 		})
 	}
@@ -211,10 +259,18 @@ func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cm
 			}
 		})
 	case "edit":
-		return m.form("Edit issue", []dialog.Field{{Label: "Title", Value: req.Title, Required: true}, {Label: "Labels", Value: strings.Join(req.Labels, ",")}, {Label: "Assignees", Value: strings.Join(req.Assignees, ",")}}, func(v []string) intent {
+		initialLabels := strings.Join(req.Labels, ",")
+		initialAssignees := strings.Join(req.Assignees, ",")
+		return m.form("Edit issue", []dialog.Field{{Label: "Title", Value: req.Title, Required: true}, {Label: "Labels", Value: initialLabels}, {Label: "Assignees", Value: initialAssignees}}, func(v []string) intent {
 			return func(m Model) (Model, tea.Cmd) {
 				next := req
-				next.Title, next.Labels, next.Assignees = v[0], csv(v[1]), csv(v[2])
+				next.Title = v[0]
+				if v[1] != initialLabels {
+					next.Labels = csv(v[1])
+				}
+				if v[2] != initialAssignees {
+					next.Assignees = csv(v[2])
+				}
 				return body(next)
 			}
 		})
@@ -223,14 +279,18 @@ func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cm
 			return func(m Model) (Model, tea.Cmd) {
 				next := req
 				next.State = v[0]
-				return m.confirmIssue(next, states)
+				return m.confirmIssueWithBaseline(next, states, baseline)
 			}
 		})
 	}
-	return m.confirmIssue(req, states)
+	return m.confirmIssueWithBaseline(req, states, baseline)
 }
 
 func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea.Cmd) {
+	return m.confirmIssueWithBaseline(req, states, nil)
+}
+
+func (m Model) confirmIssueWithBaseline(req forge.IssueRequest, states []string, baseline *forge.IssueItem) (Model, tea.Cmd) {
 	title := req.Action + " issue"
 	if req.Internal {
 		title = "post internal note"
@@ -244,14 +304,26 @@ func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea
 	} else if dir := m.activeWorkspaceDir(); dir != "" {
 		targetLines = append(targetLines, "Workspace: "+dir)
 	}
-	if req.Title != "" {
-		targetLines = append(targetLines, "Title: "+req.Title)
-	}
-	if len(req.Labels) > 0 {
-		targetLines = append(targetLines, "Labels: "+strings.Join(req.Labels, ", "))
-	}
-	if len(req.Assignees) > 0 {
-		targetLines = append(targetLines, "Assignees: "+strings.Join(req.Assignees, ", "))
+	if req.Action == "edit" && req.Update != nil {
+		if req.Update.Title != nil {
+			targetLines = append(targetLines, "Title: "+*req.Update.Title)
+		}
+		if req.Update.Labels != nil {
+			targetLines = append(targetLines, "Labels: "+strings.Join(*req.Update.Labels, ", "))
+		}
+		if req.Update.Assignees != nil {
+			targetLines = append(targetLines, "Assignees: "+strings.Join(*req.Update.Assignees, ", "))
+		}
+	} else {
+		if req.Title != "" {
+			targetLines = append(targetLines, "Title: "+req.Title)
+		}
+		if len(req.Labels) > 0 {
+			targetLines = append(targetLines, "Labels: "+strings.Join(req.Labels, ", "))
+		}
+		if len(req.Assignees) > 0 {
+			targetLines = append(targetLines, "Assignees: "+strings.Join(req.Assignees, ", "))
+		}
 	}
 	if req.State != "" {
 		targetLines = append(targetLines, "Target state: "+req.State)
@@ -265,7 +337,7 @@ func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea
 				return m.details(title, formatIssueResult(req, r)), nil
 			},
 			onFailureUI: func(m Model, _ forge.IssueResult, err error) (Model, tea.Cmd) {
-				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssue(req, states) })
+				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssueWithBaseline(req, states, baseline) })
 			},
 			onFailureRecover: func(_ Model, _ forge.IssueResult, err error) *recoveryItem {
 				errText := formatError(err)
@@ -283,8 +355,8 @@ func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea
 					errText:     errText,
 					detail:      strings.Join(detailLines, "\n"),
 					actionLabel: "restore",
-					restore:     func(m Model) (Model, tea.Cmd) { return m.editIssue(req, states) },
-					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmIssue(req, states) },
+					restore:     func(m Model) (Model, tea.Cmd) { return m.editIssueWithBaseline(req, states, baseline) },
+					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmIssueWithBaseline(req, states, baseline) },
 				}
 			},
 		})
