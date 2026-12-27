@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -142,7 +143,10 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
 			}
 		}
-		return syncThreadWorktrees(ctx, exec, proj.Thread)
+		if err := syncThreadWorktrees(ctx, exec, proj.Thread); err != nil {
+			return err
+		}
+		return syncThreadAttachments(ctx, exec, proj)
 	})
 }
 
@@ -390,14 +394,143 @@ func syncThreadWorktrees(ctx context.Context, exec dbExecutor, thread domain.App
 	return nil
 }
 
+const (
+	referencedByLiveThreadQuery = "SELECT EXISTS (SELECT 1 FROM thread_attachments WHERE attachment_id = ?)"
+	attachmentLookupChunkSize   = 500
+)
+
+func syncThreadAttachments(ctx context.Context, exec dbExecutor, proj domain.ThreadProjection) error {
+	threadID := string(proj.Thread.ID)
+	var desired []string
+	if proj.Thread.DeletedAt == nil {
+		desired = domain.ProjectionAttachmentIDs(proj)
+	}
+
+	existing, err := queryRows(
+		ctx, exec, "list thread attachments",
+		func(r rowScanner) (string, error) {
+			var id string
+			return id, r.Scan(&id)
+		},
+		"SELECT attachment_id FROM thread_attachments WHERE thread_id = ? ORDER BY attachment_id",
+		threadID,
+	)
+	if err != nil {
+		return err
+	}
+
+	if slices.Equal(existing, desired) {
+		return nil
+	}
+	if len(desired) == 0 {
+		if _, err := exec.ExecContext(ctx, "DELETE FROM thread_attachments WHERE thread_id = ?", threadID); err != nil {
+			return fmt.Errorf("projection store clear thread attachments (%s): %w", threadID, err)
+		}
+		return nil
+	}
+
+	i, j := 0, 0
+	for i < len(existing) && j < len(desired) {
+		switch {
+		case existing[i] == desired[j]:
+			i++
+			j++
+		case existing[i] < desired[j]:
+			if _, err := exec.ExecContext(
+				ctx,
+				"DELETE FROM thread_attachments WHERE thread_id = ? AND attachment_id = ?",
+				threadID, existing[i],
+			); err != nil {
+				return fmt.Errorf("projection store delete thread attachment (%s, %s): %w", threadID, existing[i], err)
+			}
+			i++
+		default:
+			if _, err := exec.ExecContext(
+				ctx,
+				"INSERT OR IGNORE INTO thread_attachments (attachment_id, thread_id) VALUES (?, ?)",
+				desired[j], threadID,
+			); err != nil {
+				return fmt.Errorf("projection store insert thread attachment (%s, %s): %w", threadID, desired[j], err)
+			}
+			j++
+		}
+	}
+	for ; i < len(existing); i++ {
+		if _, err := exec.ExecContext(
+			ctx,
+			"DELETE FROM thread_attachments WHERE thread_id = ? AND attachment_id = ?",
+			threadID, existing[i],
+		); err != nil {
+			return fmt.Errorf("projection store delete thread attachment (%s, %s): %w", threadID, existing[i], err)
+		}
+	}
+	for ; j < len(desired); j++ {
+		if _, err := exec.ExecContext(
+			ctx,
+			"INSERT OR IGNORE INTO thread_attachments (attachment_id, thread_id) VALUES (?, ?)",
+			desired[j], threadID,
+		); err != nil {
+			return fmt.Errorf("projection store insert thread attachment (%s, %s): %w", threadID, desired[j], err)
+		}
+	}
+	return nil
+}
+
+func referencedAttachmentIDsQuery(n int) string {
+	return "SELECT DISTINCT attachment_id FROM thread_attachments WHERE attachment_id IN (" + placeholders(n) + ")"
+}
+
 func (s *ProjectionStore) ReferencedByLiveThread(ctx context.Context, token string) (bool, error) {
+	if token == "" {
+		return false, nil
+	}
 	var referenced bool
-	err := s.exec.QueryRowContext(ctx,
-		"SELECT EXISTS (SELECT 1 FROM thread_projections WHERE deleted_at IS NULL AND instr(projection_json, ?) > 0)",
-		token,
-	).Scan(&referenced)
+	err := s.exec.QueryRowContext(ctx, referencedByLiveThreadQuery, token).Scan(&referenced)
 	if err != nil {
 		return false, fmt.Errorf("store: look up references to %s: %w", token, err)
+	}
+	return referenced, nil
+}
+
+func (s *ProjectionStore) ReferencedAttachmentIDs(ctx context.Context, ids []string) (map[string]struct{}, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	unique := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if id != "" {
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return nil, nil
+	}
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+
+	referenced := make(map[string]struct{}, len(unique))
+	for start := 0; start < len(unique); start += attachmentLookupChunkSize {
+		end := min(start+attachmentLookupChunkSize, len(unique))
+		chunk := unique[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		found, err := queryRows(
+			ctx, s.exec, "projection store referenced attachment ids",
+			func(r rowScanner) (string, error) {
+				var id string
+				return id, r.Scan(&id)
+			},
+			referencedAttachmentIDsQuery(len(chunk)),
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range found {
+			referenced[id] = struct{}{}
+		}
 	}
 	return referenced, nil
 }
@@ -558,6 +691,9 @@ func (s *ProjectionStore) Delete(ctx context.Context, threadID domain.ThreadID) 
 	return withExecTx(ctx, s.exec, func(exec dbExecutor) error {
 		if _, err := exec.ExecContext(ctx, "DELETE FROM thread_search_docs WHERE thread_id = ?", string(threadID)); err != nil {
 			return fmt.Errorf("projection store delete search docs (%s): %w", threadID, err)
+		}
+		if _, err := exec.ExecContext(ctx, "DELETE FROM thread_attachments WHERE thread_id = ?", string(threadID)); err != nil {
+			return fmt.Errorf("projection store delete attachments (%s): %w", threadID, err)
 		}
 		if _, err := exec.ExecContext(ctx, "DELETE FROM thread_projections WHERE thread_id = ?", string(threadID)); err != nil {
 			return fmt.Errorf("projection store delete (%s): %w", threadID, err)

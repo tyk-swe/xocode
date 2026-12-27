@@ -508,6 +508,61 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_environment_id
 		name:    "thread_projections_needs_recovery_index",
 		run:     migrateProjectionNeedsRecovery,
 	},
+	{
+		version: 21,
+		name:    "thread_attachments",
+		sql: `
+CREATE TABLE IF NOT EXISTS thread_attachments (
+	attachment_id TEXT NOT NULL,
+	thread_id TEXT NOT NULL,
+	PRIMARY KEY (attachment_id, thread_id)
+);
+CREATE INDEX IF NOT EXISTS idx_thread_attachments_thread
+	ON thread_attachments (thread_id);
+`,
+		run: backfillThreadAttachments,
+	},
+}
+
+func backfillThreadAttachments(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "DELETE FROM thread_attachments"); err != nil {
+		return fmt.Errorf("clear thread_attachments: %w", err)
+	}
+	type projectionRow struct {
+		threadID string
+		raw      string
+	}
+	rows, err := queryRows(
+		ctx, tx, "list projections for attachment backfill",
+		func(r rowScanner) (projectionRow, error) {
+			var row projectionRow
+			return row, r.Scan(&row.threadID, &row.raw)
+		},
+		"SELECT thread_id, projection_json FROM thread_projections WHERE deleted_at IS NULL",
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var proj domain.ThreadProjection
+		if err := json.Unmarshal([]byte(row.raw), &proj); err != nil {
+			return fmt.Errorf("decode projection for attachment backfill (%s): %w", row.threadID, err)
+		}
+		threadID := string(proj.Thread.ID)
+		if threadID == "" {
+			threadID = row.threadID
+		}
+		for _, attachmentID := range domain.ProjectionAttachmentIDs(proj) {
+			if _, err := tx.ExecContext(
+				ctx,
+				"INSERT OR IGNORE INTO thread_attachments (attachment_id, thread_id) VALUES (?, ?)",
+				attachmentID, threadID,
+			); err != nil {
+				return fmt.Errorf("backfill thread_attachments (%s, %s): %w", threadID, attachmentID, err)
+			}
+		}
+	}
+	return nil
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {

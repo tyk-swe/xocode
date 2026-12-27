@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"regexp"
+	"slices"
 )
 
 type AttachmentKind string
@@ -62,4 +63,43 @@ func AttachmentIDsOf(attachments []ChatAttachment) []string {
 		ids = append(ids, attachment.ID)
 	}
 	return ids
+}
+
+func ProjectionAttachmentIDs(proj ThreadProjection) []string {
+	var ids []string
+	addAttachments := func(list []ChatAttachment) {
+		for _, attachment := range list {
+			if attachment.ID != "" {
+				ids = append(ids, attachment.ID)
+			}
+		}
+	}
+	addAnswerAttachments := func(byQuestion map[string][]string) {
+		for _, list := range byQuestion {
+			for _, id := range list {
+				if id != "" {
+					ids = append(ids, id)
+				}
+			}
+		}
+	}
+	for _, m := range proj.Messages {
+		addAttachments(m.Attachments)
+	}
+	for _, it := range proj.TurnItems {
+		addAttachments(it.Attachments)
+		addAnswerAttachments(it.AnswerAttachments)
+	}
+	for _, h := range proj.ContextHandoffs {
+		addAttachments(h.Attachments)
+	}
+	for _, r := range proj.RuntimeRequests {
+		addAttachments(r.Attachments)
+		addAnswerAttachments(r.AnswerAttachments)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
