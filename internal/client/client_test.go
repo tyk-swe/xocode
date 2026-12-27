@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -426,4 +427,337 @@ func TestDialRemoteSSHOpensReusesAndClosesTunnel(t *testing.T) {
 	if created[1].closed.Load() != 1 {
 		t.Fatalf("expected active tunnel to be closed on Client.Close, got %d", created[1].closed.Load())
 	}
+}
+
+func TestSSHRequestReconnectsOnDeadTunnelAndCompletesOnNewPort(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Value":[]}`))
+	}))
+	t.Cleanup(srv1.Close)
+	port1 := srv1.Listener.Addr().(*net.TCPAddr).Port
+
+	var srv2Hits atomic.Int32
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv2Hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"Value":[]}`))
+	}))
+	t.Cleanup(srv2.Close)
+	port2 := srv2.Listener.Addr().(*net.TCPAddr).Port
+
+	var opens atomic.Int32
+	var tunnels []*fakeSSHTunnel
+	origOpen := openSSHTunnel
+	openSSHTunnel = func(_ context.Context, _ ssh.TunnelOptions) (sshTunnel, error) {
+		n := opens.Add(1)
+		port := port1
+		if n > 1 {
+			port = port2
+		}
+		ft := &fakeSSHTunnel{
+			port: port,
+			remote: ssh.RemoteEndpoint{
+				Host:    "127.0.0.1",
+				Port:    port,
+				Token:   "tok",
+				PID:     1000 + int(n),
+				Version: rpc.Version,
+			},
+		}
+		ft.alive.Store(true)
+		tunnels = append(tunnels, ft)
+		return ft, nil
+	}
+	t.Cleanup(func() { openSSHTunnel = origOpen })
+
+	c, err := DialRemote(t.Context(), config.PeerEnvironment{Name: "devbox", SSHTarget: "devbox"})
+	if err != nil {
+		t.Fatalf("DialRemote: %v", err)
+	}
+	defer c.Close()
+
+	tunnels[0].alive.Store(false)
+	srv1.Close()
+
+	body, err := c.Request(t.Context(), string(rpc.ListProjects), []byte(`{}`))
+	if err != nil {
+		t.Fatalf("Request after dead tunnel: %v", err)
+	}
+	_ = body.Close()
+
+	if opens.Load() != 2 {
+		t.Fatalf("expected 2 tunnel opens (initial + reconnect), got %d", opens.Load())
+	}
+	if srv2Hits.Load() != 1 {
+		t.Fatalf("expected request to complete on new port, got %d hits", srv2Hits.Load())
+	}
+	if c.Endpoint().Port != port2 {
+		t.Fatalf("endpoint port = %d, want %d", c.Endpoint().Port, port2)
+	}
+}
+
+func TestSSHConcurrentRequestsSerializeSingleReconnect(t *testing.T) {
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv1.Close)
+	port1 := srv1.Listener.Addr().(*net.TCPAddr).Port
+
+	var srv2Hits atomic.Int32
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv2Hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv2.Close)
+	port2 := srv2.Listener.Addr().(*net.TCPAddr).Port
+
+	var opens atomic.Int32
+	var mu sync.Mutex
+	var tunnels []*fakeSSHTunnel
+	reconnectStarted := make(chan struct{})
+	allowReconnect := make(chan struct{})
+
+	origOpen := openSSHTunnel
+	openSSHTunnel = func(ctx context.Context, _ ssh.TunnelOptions) (sshTunnel, error) {
+		n := opens.Add(1)
+		port := port1
+		if n > 1 {
+			if n == 2 {
+				close(reconnectStarted)
+				select {
+				case <-allowReconnect:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			port = port2
+		}
+		ft := &fakeSSHTunnel{
+			port: port,
+			remote: ssh.RemoteEndpoint{
+				Host:    "127.0.0.1",
+				Port:    port,
+				Token:   "tok",
+				PID:     2000 + int(n),
+				Version: rpc.Version,
+			},
+		}
+		ft.alive.Store(true)
+		mu.Lock()
+		tunnels = append(tunnels, ft)
+		mu.Unlock()
+		return ft, nil
+	}
+	t.Cleanup(func() { openSSHTunnel = origOpen })
+
+	c, err := DialRemote(t.Context(), config.PeerEnvironment{Name: "devbox", SSHTarget: "devbox"})
+	if err != nil {
+		t.Fatalf("DialRemote: %v", err)
+	}
+	defer c.Close()
+
+	tunnels[0].alive.Store(false)
+	srv1.Close()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			body, reqErr := c.Request(t.Context(), "status", nil)
+			if reqErr == nil {
+				_ = body.Close()
+			}
+			errs <- reqErr
+		}()
+	}
+
+	<-reconnectStarted
+	time.Sleep(20 * time.Millisecond)
+	close(allowReconnect)
+	wg.Wait()
+	close(errs)
+
+	for reqErr := range errs {
+		if reqErr != nil {
+			t.Fatalf("concurrent Request failed: %v", reqErr)
+		}
+	}
+	if opens.Load() != 2 {
+		t.Fatalf("expected exactly 1 reconnect open (total 2), got %d", opens.Load())
+	}
+	if srv2Hits.Load() != workers {
+		t.Fatalf("expected %d hits on replacement tunnel, got %d", workers, srv2Hits.Load())
+	}
+}
+
+func TestSSHRequestRetriesIdempotentReadOnEOFButNotWrite(t *testing.T) {
+	var srv1ReadHits atomic.Int32
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/status") {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		srv1ReadHits.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv1.Close)
+	port1 := srv1.Listener.Addr().(*net.TCPAddr).Port
+
+	var srv2WriteHits atomic.Int32
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/ListProjects") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"Value":[]}`))
+			return
+		}
+		srv2WriteHits.Add(1)
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+				return
+			}
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv2.Close)
+	port2 := srv2.Listener.Addr().(*net.TCPAddr).Port
+
+	var srv3Hits atomic.Int32
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv3Hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv3.Close)
+	port3 := srv3.Listener.Addr().(*net.TCPAddr).Port
+
+	ports := []int{port1, port2, port3}
+	var opens atomic.Int32
+	origOpen := openSSHTunnel
+	openSSHTunnel = func(_ context.Context, _ ssh.TunnelOptions) (sshTunnel, error) {
+		idx := int(opens.Add(1)) - 1
+		if idx >= len(ports) {
+			idx = len(ports) - 1
+		}
+		port := ports[idx]
+		ft := &fakeSSHTunnel{
+			port: port,
+			remote: ssh.RemoteEndpoint{
+				Host:    "127.0.0.1",
+				Port:    port,
+				Token:   "tok",
+				PID:     3000 + idx,
+				Version: rpc.Version,
+			},
+		}
+		ft.alive.Store(true)
+		return ft, nil
+	}
+	t.Cleanup(func() { openSSHTunnel = origOpen })
+
+	c, err := DialRemote(t.Context(), config.PeerEnvironment{Name: "devbox", SSHTarget: "devbox"})
+	if err != nil {
+		t.Fatalf("DialRemote: %v", err)
+	}
+	defer c.Close()
+
+	body, err := c.Request(t.Context(), string(rpc.ListProjects), []byte(`{}`))
+	if err != nil {
+		t.Fatalf("idempotent read should recover and retry on EOF: %v", err)
+	}
+	_ = body.Close()
+	if opens.Load() != 2 || srv1ReadHits.Load() != 1 {
+		t.Fatalf("expected 1 read hit on srv1 and reconnect to srv2, opens=%d srv1Hits=%d", opens.Load(), srv1ReadHits.Load())
+	}
+
+	if _, err := c.Request(t.Context(), string(rpc.SendPrompt), []byte(`{"text":"hello"}`)); err == nil {
+		t.Fatalf("non-idempotent write after EOF must return error without retrying")
+	}
+	if opens.Load() != 3 {
+		t.Fatalf("expected tunnel to be refreshed after EOF, opens=%d", opens.Load())
+	}
+	if srv2WriteHits.Load() != 1 || srv3Hits.Load() != 0 {
+		t.Fatalf("expected write not to retry on srv3, srv2Hits=%d srv3Hits=%d", srv2WriteHits.Load(), srv3Hits.Load())
+	}
+}
+
+func TestSSHOpenEventStreamReconnectsAndRespectsCancellation(t *testing.T) {
+	srv1, _ := newMockEventServer(t, nil)
+	port1 := srv1.Listener.Addr().(*net.TCPAddr).Port
+	srv2, srv2Streams := newMockEventServer(t, nil)
+	port2 := srv2.Listener.Addr().(*net.TCPAddr).Port
+
+	var opens atomic.Int32
+	var tunnels []*fakeSSHTunnel
+	blockThird := make(chan struct{})
+	origOpen := openSSHTunnel
+	openSSHTunnel = func(ctx context.Context, _ ssh.TunnelOptions) (sshTunnel, error) {
+		n := opens.Add(1)
+		if n == 3 {
+			select {
+			case <-blockThird:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		port := port1
+		if n > 1 {
+			port = port2
+		}
+		ft := &fakeSSHTunnel{
+			port: port,
+			remote: ssh.RemoteEndpoint{
+				Host:    "127.0.0.1",
+				Port:    port,
+				Token:   "tok",
+				PID:     4000 + int(n),
+				Version: rpc.Version,
+			},
+		}
+		ft.alive.Store(true)
+		tunnels = append(tunnels, ft)
+		return ft, nil
+	}
+	t.Cleanup(func() { openSSHTunnel = origOpen })
+
+	c, err := DialRemote(t.Context(), config.PeerEnvironment{Name: "devbox", SSHTarget: "devbox"})
+	if err != nil {
+		t.Fatalf("DialRemote: %v", err)
+	}
+	defer c.Close()
+
+	tunnels[0].alive.Store(false)
+	srv1.Close()
+
+	ch, unsub, err := c.Subscribe(t.Context())
+	if err != nil {
+		t.Fatalf("Subscribe after dead SSH tunnel: %v", err)
+	}
+	ev := <-ch
+	if ev.Type != tui.EventNotice {
+		t.Fatalf("expected notice event from replacement tunnel, got %+v", ev)
+	}
+	unsub()
+	if srv2Streams.Load() != 1 {
+		t.Fatalf("expected event stream on replacement tunnel, got %d", srv2Streams.Load())
+	}
+
+	tunnels[1].alive.Store(false)
+	shortCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	_, err = c.Request(shortCtx, "status", nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded during blocked SSH reconnect, got %v", err)
+	}
+	close(blockThird)
 }
