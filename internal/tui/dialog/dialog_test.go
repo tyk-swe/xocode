@@ -492,3 +492,201 @@ func BenchmarkTextDialogScrollAndRender(b *testing.B) {
 		_ = cur.Panel(screen)
 	}
 }
+
+func rowKeys[I any](sel Select[I], rows []row) []string {
+	keys := make([]string, len(rows))
+	for i, r := range rows {
+		if r.item < 0 {
+			if r.header == "" {
+				keys[i] = "sep"
+			} else {
+				keys[i] = "header:" + r.header
+			}
+			continue
+		}
+		keys[i] = sel.items[r.item].Key
+	}
+	return keys
+}
+
+func TestSelectMatchRowsRankingAndParity(t *testing.T) {
+	t.Parallel()
+
+	items := []Item[string]{
+		{Key: "browse-exact", Title: "alpha beta", BrowseOnly: true, Starred: true},
+		{Key: "fuzzy-plain-1", Title: "a_l_p_h_a b_e_t_a"},
+		{Key: "fuzzy-starred", Title: "a_l_p_h_a b_e_t_a", Starred: true},
+		{Key: "fuzzy-plain-2", Title: "a_l_p_h_a b_e_t_a"},
+		{Key: "elsewhere-plain", Title: "Deploy", Description: "alpha", Keywords: "beta", Disabled: true},
+		{Key: "elsewhere-starred", Title: "Release", Category: "alpha beta", Starred: true},
+		{Key: "intitle-plain", Title: "Run alpha beta now"},
+		{Key: "intitle-starred", Title: "Preview beta alpha", Starred: true, Disabled: true},
+		{Key: "exact-padded-plain", Title: "  Alpha   Beta  "},
+		{Key: "exact-starred", Title: "ALPHA BETA", Starred: true},
+		{Key: "nomatch", Title: "gamma delta", Description: "unrelated"},
+	}
+
+	sel, _ := NewSelect(ui.Dark(), "Search", Medium, items)
+	rows := sel.matchRows("alpha beta")
+
+	wantKeys := []string{
+		"exact-starred",
+		"exact-padded-plain",
+		"intitle-starred",
+		"intitle-plain",
+		"elsewhere-starred",
+		"elsewhere-plain",
+		"fuzzy-starred",
+		"fuzzy-plain-1",
+		"fuzzy-plain-2",
+	}
+	if got := rowKeys(sel, rows); !slices.Equal(got, wantKeys) {
+		t.Fatalf("matchRows keys = %v, want %v", got, wantKeys)
+	}
+
+	wantDisabled := map[string]bool{
+		"intitle-starred": true,
+		"elsewhere-plain": true,
+	}
+	for _, r := range rows {
+		key := sel.items[r.item].Key
+		if r.disabled != wantDisabled[key] {
+			t.Fatalf("row %q disabled = %v, want %v", key, r.disabled, wantDisabled[key])
+		}
+	}
+
+	fuzzyItems := []Item[string]{
+		{Key: "lower", Title: "foobarbaz"},
+		{Key: "camel", Title: "FooBarBaz"},
+		{Key: "tie-first", Title: "f_x_b_x_b"},
+		{Key: "tie-second", Title: "f_x_b_x_b"},
+	}
+	fuzzySel, _ := NewSelect(ui.Dark(), "Fuzzy", Medium, fuzzyItems)
+	gotFuzzy := rowKeys(fuzzySel, fuzzySel.matchRows("fbb"))
+	if slices.Index(gotFuzzy, "camel") > slices.Index(gotFuzzy, "lower") {
+		t.Fatalf("expected CamelCase title to outrank lowercase title, got %v", gotFuzzy)
+	}
+	if slices.Index(gotFuzzy, "tie-first") > slices.Index(gotFuzzy, "tie-second") {
+		t.Fatalf("expected equal-score fuzzy matches to keep base index order, got %v", gotFuzzy)
+	}
+}
+
+func TestSelectIndexRefreshesOnWithItemsWithTabsAndQueryItems(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+
+	initial := []Item[string]{
+		{Key: "old-1", Title: "Alpha Old", Tabs: []string{"one"}},
+		{Key: "old-2", Title: "Beta Old", Tabs: []string{"two"}},
+	}
+	sel, _ := NewSelectWithConfig(SelectConfig[string]{
+		Palette: ui.Dark(),
+		Title:   "Picker",
+		Width:   Medium,
+		Items:   initial,
+		Tabs: []Tab{
+			{Key: "one", Label: "One"},
+			{Key: "two", Label: "Two"},
+		},
+		Query: func(q string) []Item[string] {
+			return []Item[string]{{Key: "typed:" + q, Category: "Custom", Title: "Use " + q}}
+		},
+	})
+
+	typed, _, _ := sel.Update(tea.KeyPressMsg{Code: 'a', Text: "alpha"}, screen)
+	filtered := typed.(Select[string])
+	if got := rowKeys(filtered, filtered.rows); !slices.Equal(got, []string{"old-1", "sep", "header:Custom", "typed:alpha"}) {
+		t.Fatalf("initial filtered rows = %v", got)
+	}
+
+	updated := filtered.WithItems([]Item[string]{
+		{Key: "new-browse", Title: "Alpha Hidden", BrowseOnly: true},
+		{Key: "new-1", Title: "Alpha Fresh"},
+	})
+	if got := rowKeys(updated, updated.rows); !slices.Equal(got, []string{"new-1", "sep", "header:Custom", "typed:alpha"}) {
+		t.Fatalf("rows after WithItems = %v", got)
+	}
+	if got := rowKeys(filtered, filtered.matchRows("alpha")); !slices.Equal(got, []string{"old-1"}) {
+		t.Fatalf("original Select copy was mutated by WithItems: %v", got)
+	}
+
+	retabbed := updated.WithTabsAndItems(
+		[]Tab{{Key: "all", Label: "All"}},
+		"all",
+		[]Item[string]{
+			{Key: "tab-1", Title: "Gamma", Description: "alpha note", Tabs: []string{"all"}},
+			{Key: "tab-2", Title: "Alpha Star", Starred: true, Tabs: []string{"all"}},
+		},
+	)
+	if got := rowKeys(retabbed, retabbed.rows); !slices.Equal(got, []string{"tab-2", "tab-1", "sep", "header:Custom", "typed:alpha"}) {
+		t.Fatalf("rows after WithTabsAndItems = %v", got)
+	}
+	if got := rowKeys(updated, updated.matchRows("alpha")); !slices.Equal(got, []string{"new-1"}) {
+		t.Fatalf("previous Select copy was mutated by WithTabsAndItems: %v", got)
+	}
+
+	prioritized := retabbed.WithQuery("alpha")
+	if got := rowKeys(prioritized, prioritized.rows); !slices.Equal(got, []string{"header:Custom", "typed:alpha", "tab-2", "tab-1"}) {
+		t.Fatalf("rows after WithQuery = %v", got)
+	}
+}
+
+func TestSelectMatchRowsLinearAllocationRegression(t *testing.T) {
+	items := benchmarkSelectItems(5000)
+	sel, _ := NewSelect(ui.Dark(), "Large", Medium, items)
+
+	var rows []row
+	allocs := testing.AllocsPerRun(5, func() {
+		rows = sel.matchRows("a")
+	})
+
+	wantCount := 5000 - 5000/25
+	if len(rows) != wantCount {
+		t.Fatalf("len(rows) = %d, want %d", len(rows), wantCount)
+	}
+	if allocs > 200 {
+		t.Fatalf("matchRows on 5000 items allocated %.0f times per run, want <= 200 (linear allocation bound)", allocs)
+	}
+}
+
+func benchmarkSelectItems(n int) []Item[int] {
+	titles := []string{
+		"Thread %d alpha",
+		"Checkpoint %d beta",
+		"Refactor handler %d",
+		"Deploy config %d",
+		"Workspace file %d",
+	}
+	categories := []string{"Threads", "Checkpoints", "Commands", "Files"}
+	items := make([]Item[int], n)
+	for i := range n {
+		items[i] = Item[int]{
+			Key:         fmt.Sprintf("item-%d", i),
+			Category:    categories[i%len(categories)],
+			Title:       fmt.Sprintf(titles[i%len(titles)], i),
+			Description: fmt.Sprintf("path/to/workspace/entry_%d", i),
+			Keywords:    fmt.Sprintf("kw%d branch", i%50),
+			Starred:     i%11 == 0,
+			Disabled:    i%17 == 0,
+			BrowseOnly:  i%25 == 0,
+			Intent:      i,
+		}
+	}
+	return items
+}
+
+func BenchmarkSelectMatchRows(b *testing.B) {
+	sizes := []int{500, 2000, 5000}
+	queries := []string{"a", "th"}
+	for _, n := range sizes {
+		sel, _ := NewSelect(ui.Dark(), "Bench", Medium, benchmarkSelectItems(n))
+		for _, query := range queries {
+			b.Run(fmt.Sprintf("N=%d/q=%s", n, query), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = sel.matchRows(query)
+				}
+			})
+		}
+	}
+}

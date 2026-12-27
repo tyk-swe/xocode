@@ -36,6 +36,7 @@ func (s Select[I]) WithTabsAndItems(tabs []Tab, preferred string, items []Item[I
 	selected, previous := s.selectedKey(), s.cursor
 	s.tabs = tabs
 	s.base = items
+	s.search = buildSearchIndex(items)
 	s.tab = s.resolveTab(preferred)
 	s = s.rebuild()
 	if selected != "" {
