@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"slices"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -30,12 +31,16 @@ func NewConfirm[I any](palette ui.Palette, title, message string, width int, opt
 	if width <= 0 {
 		width = Medium
 	}
+	cursor := max(slices.IndexFunc(options, func(opt ConfirmOption[I]) bool {
+		return !opt.Destructive
+	}), 0)
 	return Confirm[I]{
 		palette: palette,
 		title:   title,
 		message: message,
 		width:   width,
 		options: options,
+		cursor:  cursor,
 	}
 }
 

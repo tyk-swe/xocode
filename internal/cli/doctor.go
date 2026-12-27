@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 	"text/tabwriter"
-	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/spf13/cobra"
@@ -185,32 +184,23 @@ func writeDoctorProcesses(out io.Writer, diag service.ProcessDiagnostics) {
 	}
 	fmt.Fprintf(out, "Child Processes:   %d active (root pid %d)\n", len(diag.Processes), diag.RootPID)
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "  PID\tPPID\tDEPTH\tCATEGORY\tCPU%\tRSS\tELAPSED\tSTART_MS\tCOMMAND")
+	fmt.Fprintln(tw, "  PID\tPPID\tDEPTH\tCATEGORY\tCPU%\tRSS\tELAPSED\tSTARTED\tSTART_MS\tCOMMAND")
 	for _, p := range diag.Processes {
-		fmt.Fprintf(tw, "  %d\t%d\t%d\t%s\t%.1f%%\t%s\t%s\t%d\t%s\n",
+		fmt.Fprintf(tw, "  %d\t%d\t%d\t%s\t%.1f%%\t%s\t%s\t%s\t%d\t%s\n",
 			p.PID,
 			p.ParentPID,
 			p.Depth,
 			p.Category,
 			p.CPUPercent,
 			humanize.Bytes(p.RSSBytes),
-			formatProcessElapsed(p.ElapsedMs),
+			usererr.FormatDoctorProcessElapsed(p.ElapsedMs),
+			usererr.FormatDoctorProcessStart(p.StartTimeMs),
 			p.StartTimeMs,
 			p.Command,
 		)
 	}
 	_ = tw.Flush()
-}
-
-func formatProcessElapsed(ms int64) string {
-	if ms <= 0 {
-		return "0s"
-	}
-	d := (time.Duration(ms) * time.Millisecond).Truncate(time.Second)
-	if d < time.Second {
-		return "<1s"
-	}
-	return d.String()
+	fmt.Fprintln(out, "  Stop a child process: xocode doctor signal --pid <PID> --start-time-ms <START_MS> [--signal SIGTERM|SIGKILL]")
 }
 
 func doctorHealthError(report app.DoctorReport) error {

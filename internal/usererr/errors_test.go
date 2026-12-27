@@ -220,4 +220,20 @@ func TestDoctorPresentationHelpers(t *testing.T) {
 	if !strings.Contains(prune, "5 queue items, 3 tool outputs, 2048 bytes saved") {
 		t.Fatalf("unexpected FormatDoctorLastPrune: %q", prune)
 	}
+
+	if got := FormatDoctorProcessStart(1700000123456); got != "2023-11-14T22:15:23Z" {
+		t.Fatalf("FormatDoctorProcessStart(1700000123456) = %q, want %q", got, "2023-11-14T22:15:23Z")
+	}
+	if got := FormatDoctorProcessStart(0); got != "unknown" {
+		t.Fatalf("FormatDoctorProcessStart(0) = %q, want %q", got, "unknown")
+	}
+	if got := FormatDoctorProcessElapsed(0); got != "0s" {
+		t.Fatalf("FormatDoctorProcessElapsed(0) = %q, want %q", got, "0s")
+	}
+	if got := FormatDoctorProcessElapsed(500); got != "<1s" {
+		t.Fatalf("FormatDoctorProcessElapsed(500) = %q, want %q", got, "<1s")
+	}
+	if got := FormatDoctorProcessElapsed(95_000); got != "1m35s" {
+		t.Fatalf("FormatDoctorProcessElapsed(95_000) = %q, want %q", got, "1m35s")
+	}
 }

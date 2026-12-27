@@ -16,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 func TestCLIDoctorIncludesProcessDiagnosticsAndGuardedSignal(t *testing.T) {
@@ -58,7 +59,17 @@ func TestCLIDoctorIncludesProcessDiagnosticsAndGuardedSignal(t *testing.T) {
 	}
 
 	textOut := mustRunCLI(t, homeDir, adapters, "doctor")
-	for _, want := range []string{"Host Resources:", "Child Processes:", strconv.Itoa(target.PID), "terminal-root"} {
+	for _, want := range []string{
+		"Host Resources:",
+		"Child Processes:",
+		"STARTED",
+		"START_MS",
+		strconv.Itoa(target.PID),
+		"terminal-root",
+		usererr.FormatDoctorProcessStart(target.StartTimeMs),
+		strconv.FormatInt(target.StartTimeMs, 10),
+		"xocode doctor signal --pid <PID> --start-time-ms <START_MS> [--signal SIGTERM|SIGKILL]",
+	} {
 		if !strings.Contains(textOut, want) {
 			t.Fatalf("expected %q in doctor output:\n%s", want, textOut)
 		}
