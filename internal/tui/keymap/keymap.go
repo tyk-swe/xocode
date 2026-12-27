@@ -239,7 +239,7 @@ var commands = []Command{
 	{ID: EffortOpen, Category: CategoryModel, Title: "Change reasoning effort", Slash: "effort", Args: "[level]"},
 	{ID: SpeedSet, Category: CategoryModel, Title: "Change speed", Slash: "speed", Aliases: []string{"fast"}, Args: "[on|off]", SearchOnly: true},
 	{ID: PermissionsOpen, Category: CategoryModel, Title: "Change permissions (runtime_mode)", Leader: "p", Hint: "permissions", Slash: "permissions", Args: "[mode]"},
-	{ID: ToolApprovalsOpen, Category: CategoryView, Title: "Manage persisted tool approvals", Slash: "approvals", Aliases: []string{"tool-approvals"}, SearchOnly: true},
+	{ID: ToolApprovalsOpen, Category: CategoryView, Title: "Manage tool approvals", Slash: "approvals", Aliases: []string{"tool-approvals"}, SearchOnly: true},
 	{ID: ModeSet, Category: CategoryModel, Title: "Switch interaction mode (interaction_mode)", Leader: "a", Hint: "mode", Slash: "mode", Args: "[mode]", SearchOnly: true},
 	{ID: ModeToggle, Scope: Composer, Category: CategoryModel, Title: "Toggle plan interaction mode", Keys: []string{"shift+tab"}, Slash: "plan", Suggested: true},
 	{ID: DraftWorktree, Category: CategoryModel, Title: "Toggle local or new worktree", SearchOnly: true},

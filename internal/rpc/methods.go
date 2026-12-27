@@ -387,8 +387,15 @@ type RevokeProjectToolApprovalInput struct {
 	ToolName           string
 }
 
+type RevokeSessionToolApprovalInput struct {
+	SessionID domain.ProviderSessionID
+	ToolName  string
+}
+
 const ListProjectToolApprovals Method[ProjectToolApprovalFilterInput, []domain.ProjectToolApproval] = "ListProjectToolApprovals"
+const ListSessionToolApprovals Method[ProjectToolApprovalFilterInput, []domain.SessionToolApproval] = "ListSessionToolApprovals"
 const RevokeProjectToolApproval Method[RevokeProjectToolApprovalInput, bool] = "RevokeProjectToolApproval"
+const RevokeSessionToolApproval Method[RevokeSessionToolApprovalInput, bool] = "RevokeSessionToolApproval"
 const ResetProjectToolApprovals Method[ProjectToolApprovalFilterInput, int64] = "ResetProjectToolApprovals"
 const PeerInfo Method[Empty, app.PeerInfo] = "PeerInfo"
 

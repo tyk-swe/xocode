@@ -691,6 +691,14 @@ func (s *Server) Revoke(session domain.ProviderSessionID) {
 	s.approvals.revokeSession(session)
 }
 
+func (s *Server) ListSessionToolApprovals(projectID domain.ProjectID, providerInstanceID domain.ProviderInstanceID) []domain.SessionToolApproval {
+	return s.approvals.list(projectID, providerInstanceID)
+}
+
+func (s *Server) RevokeSessionToolApproval(sessionID domain.ProviderSessionID, toolName string) bool {
+	return s.approvals.revokeSessionTool(sessionID, toolName)
+}
+
 func (s *Server) InvalidateToolApproval(projectID domain.ProjectID, providerInstanceID domain.ProviderInstanceID, toolName string) {
 	s.approvals.revokeProjectTool(projectID, providerInstanceID, toolName)
 }

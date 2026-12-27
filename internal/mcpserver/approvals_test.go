@@ -411,3 +411,246 @@ func TestPullRequestCreateDeniedInPlanModeAndExternalDeferredProxy(t *testing.T)
 		})
 	}
 }
+
+func TestBuiltInToolApprovalPromptFormatsArgsRedactsSecretsAndCapsLength(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"))
+	threadID, tools := runningThread(t, h, "FormattedPrompt", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+
+	var captured domain.RuntimeRequest
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		captured = req
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "")
+	}()
+	if _, failed := call(t, session, "xo_thread_organize", map[string]any{
+		"action":   "archive",
+		"threadId": "thr_123",
+	}); !failed {
+		t.Fatal("expected declined xo_thread_organize call to fail")
+	}
+
+	if !strings.Contains(captured.Prompt, "xo_thread_organize:archive") || !strings.Contains(captured.Prompt, "thr_123") {
+		t.Fatalf("prompt missing action or threadId: %q", captured.Prompt)
+	}
+	if !strings.Contains(captured.Reason, "archive") || !strings.Contains(captured.Reason, "thr_123") {
+		t.Fatalf("reason missing action or threadId: %q", captured.Reason)
+	}
+	var sessionLabel, projectLabel string
+	for _, opt := range captured.Options {
+		switch opt.Decision {
+		case domain.ApprovalAcceptForSession:
+			sessionLabel = opt.Label
+		case domain.ApprovalAcceptAlways:
+			projectLabel = opt.Label
+		}
+	}
+	if !strings.Contains(sessionLabel, "xo_thread_organize:archive") {
+		t.Fatalf("session option label should name exact scope key, got %q", sessionLabel)
+	}
+	if !strings.Contains(projectLabel, "xo_thread_organize:archive") {
+		t.Fatalf("project option label should name exact scope key, got %q", projectLabel)
+	}
+
+	longReason := strings.Repeat("x", 1200)
+	secretVal := "top-secret-token-value-987654"
+	var secretReq domain.RuntimeRequest
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		secretReq = req
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "")
+	}()
+	if _, failed := call(t, session, "xo_workflow", map[string]any{
+		"action": "signal",
+		"runId":  "run_42",
+		"input": map[string]any{
+			"apiToken": secretVal,
+			"env":      "prod",
+		},
+		"reason": longReason,
+	}); !failed {
+		t.Fatal("expected declined xo_workflow call to fail")
+	}
+	combined := secretReq.Prompt + "\n" + secretReq.Reason
+	if strings.Contains(combined, secretVal) {
+		t.Fatalf("approval prompt/reason leaked secret value: %q", combined)
+	}
+	if !strings.Contains(combined, "<redacted>") {
+		t.Fatalf("approval prompt/reason should indicate redaction: %q", combined)
+	}
+	if !strings.Contains(secretReq.Prompt, "run_42") || !strings.Contains(secretReq.Reason, "run_42") {
+		t.Fatalf("approval prompt/reason missing runId: prompt=%q reason=%q", secretReq.Prompt, secretReq.Reason)
+	}
+	if len(secretReq.Prompt) > 220 {
+		t.Fatalf("prompt was not capped: len=%d prompt=%q", len(secretReq.Prompt), secretReq.Prompt)
+	}
+	if strings.Contains(secretReq.Reason, strings.Repeat("x", 100)) {
+		t.Fatalf("long argument value was not truncated in reason: %q", secretReq.Reason)
+	}
+}
+
+func TestBuiltInToolApprovalActionScopingAndLegacyBareRowIsolation(t *testing.T) {
+	t.Parallel()
+	h, srv := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"))
+	threadID, tools := runningThread(t, h, "ActionScoping", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+
+	// Legacy bare tool_name row must NOT pre-approve action-scoped calls on xo_thread_organize.
+	approveToolsForTest(t, h, "xo_thread_organize")
+
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		if !strings.Contains(req.Prompt, "xo_thread_organize:archive") {
+			t.Errorf("expected xo_thread_organize:archive prompt, got %q", req.Prompt)
+		}
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "archive blocked")
+	}()
+	if text, failed := call(t, session, "xo_thread_organize", map[string]any{
+		"action": "archive",
+	}); !failed || !strings.Contains(text, "archive blocked") {
+		t.Fatalf("legacy bare row must not pre-approve archive, got failed=%v text=%q", failed, text)
+	}
+
+	// Legacy bare row remains visible and revocable in store.
+	persisted, err := h.Store.ToolApprovals().List(t.Context(), h.Project.ID, "")
+	if err != nil {
+		t.Fatalf("List tool approvals: %v", err)
+	}
+	if !slices.ContainsFunc(persisted, func(a domain.ProjectToolApproval) bool { return a.ToolName == "xo_thread_organize" }) {
+		t.Fatalf("expected legacy bare xo_thread_organize row to remain listable, got %+v", persisted)
+	}
+	revoked, err := h.Store.ToolApprovals().Revoke(t.Context(), h.Project.ID, h.Mock.InstanceID(), "xo_thread_organize")
+	if err != nil || !revoked {
+		t.Fatalf("expected legacy bare row to be revocable, got revoked=%v err=%v", revoked, err)
+	}
+
+	// Grant xo_thread_organize:pin for session -> repeated pin succeeds, archive still prompts.
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalAcceptForSession, "")
+	}()
+	if text, failed := call(t, session, "xo_thread_organize", map[string]any{"action": "pin"}); failed {
+		t.Fatalf("first pin failed: %s", text)
+	}
+	if text, failed := call(t, session, "xo_thread_organize", map[string]any{"action": "pin"}); failed {
+		t.Fatalf("second pin should use session grant without prompting: %s", text)
+	}
+
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "different action")
+	}()
+	if text, failed := call(t, session, "xo_thread_organize", map[string]any{"action": "archive"}); !failed || !strings.Contains(text, "different action") {
+		t.Fatalf("xo_thread_organize:archive must still prompt after pinning, got failed=%v text=%q", failed, text)
+	}
+
+	// Verify session grant listing and single-grant revocation causes pin to prompt again.
+	sessionGrants := srv.ListSessionToolApprovals(h.Project.ID, "")
+	if len(sessionGrants) != 1 || sessionGrants[0].ToolName != "xo_thread_organize:pin" {
+		t.Fatalf("expected 1 session grant for xo_thread_organize:pin, got %+v", sessionGrants)
+	}
+	if !srv.RevokeSessionToolApproval(sessionGrants[0].SessionID, "xo_thread_organize:pin") {
+		t.Fatal("expected RevokeSessionToolApproval to return true")
+	}
+	if remaining := srv.ListSessionToolApprovals(h.Project.ID, ""); len(remaining) != 0 {
+		t.Fatalf("expected 0 session grants after revoke, got %+v", remaining)
+	}
+
+	// Grant xo_thread_organize:pin for project -> new session allows pin, still prompts for archive.
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalAcceptAlways, "")
+	}()
+	if text, failed := call(t, session, "xo_thread_organize", map[string]any{"action": "pin"}); failed {
+		t.Fatalf("pin after session revoke failed: %s", text)
+	}
+
+	proj, _, err := h.Engine.Threads.GetThreadProjection(t.Context(), threadID)
+	if err != nil {
+		t.Fatalf("GetThreadProjection: %v", err)
+	}
+	tools2, ok := srv.Grant(orchestrator.ToolGrantRequest{
+		SessionID:          domain.NewProviderSessionID(),
+		ThreadID:           threadID,
+		ProviderInstanceID: proj.Thread.ModelSelection.InstanceID,
+	})
+	if !ok {
+		t.Fatal("failed to grant second session")
+	}
+	session2 := agent(t, overHTTP(tools2))
+	if text, failed := call(t, session2, "xo_thread_organize", map[string]any{"action": "pin"}); failed {
+		t.Fatalf("pin on new session should use persisted project grant: %s", text)
+	}
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "archive still prompts")
+	}()
+	if text, failed := call(t, session2, "xo_thread_organize", map[string]any{"action": "archive"}); !failed || !strings.Contains(text, "archive still prompts") {
+		t.Fatalf("archive on new session must still prompt, got failed=%v text=%q", failed, text)
+	}
+
+	// Granting xo_workflow:signal still prompts for xo_workflow:cancel.
+	approveToolsForTest(t, h, "xo_workflow:signal")
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		if !strings.Contains(req.Prompt, "xo_workflow:cancel") {
+			t.Errorf("expected xo_workflow:cancel prompt, got %q", req.Prompt)
+		}
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "cancel blocked")
+	}()
+	if text, failed := call(t, session2, "xo_workflow", map[string]any{"action": "cancel", "runId": "run_99"}); !failed || !strings.Contains(text, "cancel blocked") {
+		t.Fatalf("xo_workflow:cancel must prompt even when xo_workflow:signal is approved, got failed=%v text=%q", failed, text)
+	}
+}
+
+func TestBuiltInToolApprovalReadOnlyMultiActionExemptions(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarnessManualApprovals(t, filepath.Join(t.TempDir(), "run"))
+	threadID, tools := runningThread(t, h, "ReadOnlyMultiAction", withModes(domain.RuntimeModeApprovalRequired, domain.InteractionModeDefault))
+	session := agent(t, overHTTP(tools))
+
+	// xo_goal read paths (omitted action and explicit "read") succeed without prompting.
+	if text, failed := call(t, session, "xo_goal", map[string]any{}); failed {
+		t.Fatalf("xo_goal with empty action should be read-only, failed: %s", text)
+	}
+	if text, failed := call(t, session, "xo_goal", map[string]any{"action": "read"}); failed {
+		t.Fatalf("xo_goal read should be read-only, failed: %s", text)
+	}
+
+	// xo_thread_configure read paths (omitted or null modelSelection) succeed without prompting.
+	if text, failed := call(t, session, "xo_thread_configure", map[string]any{}); failed {
+		t.Fatalf("xo_thread_configure with empty args should be read-only, failed: %s", text)
+	}
+	if text, failed := call(t, session, "xo_thread_configure", map[string]any{"modelSelection": nil}); failed {
+		t.Fatalf("xo_thread_configure with modelSelection=null should be read-only, failed: %s", text)
+	}
+
+	// Mutating xo_goal and xo_thread_configure still prompt with action-scoped keys.
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		if !strings.Contains(req.Prompt, "xo_goal:complete") {
+			t.Errorf("expected xo_goal:complete prompt, got %q", req.Prompt)
+		}
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "goal mutate")
+	}()
+	if text, failed := call(t, session, "xo_goal", map[string]any{"action": "complete", "summary": "done"}); !failed || !strings.Contains(text, "goal mutate") {
+		t.Fatalf("mutating xo_goal should prompt, got failed=%v text=%q", failed, text)
+	}
+
+	go func() {
+		req := waitForLocalApproval(t, h, threadID)
+		if !strings.Contains(req.Prompt, "xo_thread_configure:set") {
+			t.Errorf("expected xo_thread_configure:set prompt, got %q", req.Prompt)
+		}
+		respondApproval(t, h, threadID, req.ID, domain.ApprovalDecline, "configure mutate")
+	}()
+	if text, failed := call(t, session, "xo_thread_configure", map[string]any{
+		"modelSelection": map[string]any{
+			"instanceId": string(h.Mock.InstanceID()),
+			"model":      "mock-model",
+		},
+	}); !failed || !strings.Contains(text, "configure mutate") {
+		t.Fatalf("mutating xo_thread_configure should prompt, got failed=%v text=%q", failed, text)
+	}
+}
