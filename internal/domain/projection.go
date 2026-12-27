@@ -651,3 +651,92 @@ func (p ThreadProjection) TranscriptItems() []*TurnItem {
 		return duplicate || hidden(item.RunID)
 	})
 }
+
+func ProjectionNeedsRecovery(p ThreadProjection) bool {
+	if p.Thread.DeletedAt != nil {
+		return false
+	}
+	if len(p.Thread.BackgroundWaits) > 0 || p.Thread.RollbackRequestID != nil || p.Thread.Goal.IsActive() {
+		return true
+	}
+	for _, ps := range p.ProviderSessions {
+		if ps.Status != ProviderSessionStopped && ps.Status != ProviderSessionError {
+			return true
+		}
+	}
+	for _, pt := range p.ProviderThreads {
+		if pt.Status == ProviderThreadActive {
+			return true
+		}
+	}
+	for _, run := range p.Runs {
+		if IsRunActive(run.Status) {
+			return true
+		}
+		if run.Status == RunStatusQueued && (!run.QueueHeld || run.IsContinuation() || run.GoalContinuation) {
+			return true
+		}
+	}
+	for _, att := range p.Attempts {
+		if att.Status == RunAttemptStatusPending || att.Status == RunAttemptStatusRunning {
+			return true
+		}
+	}
+	for _, turn := range p.ProviderTurns {
+		if turn.Status == ProviderTurnPending || turn.Status == ProviderTurnRunning {
+			return true
+		}
+	}
+	for _, msg := range p.Messages {
+		if msg.Streaming {
+			return true
+		}
+	}
+
+	var appOwnedSubagents map[NodeID]bool
+	for _, sub := range p.Subagents {
+		if sub.Origin == SubagentOriginAppOwned {
+			if appOwnedSubagents == nil {
+				appOwnedSubagents = make(map[NodeID]bool)
+			}
+			appOwnedSubagents[sub.ID] = true
+			continue
+		}
+		if sub.IsRunning() {
+			return true
+		}
+	}
+	for _, req := range p.RuntimeRequests {
+		if req.Status != RuntimeRequestPending {
+			continue
+		}
+		if req.SubagentID != nil && appOwnedSubagents[*req.SubagentID] {
+			continue
+		}
+		return true
+	}
+	for _, node := range p.Nodes {
+		if IsWorkActive(node.Status) && !appOwnedSubagents[node.ID] {
+			return true
+		}
+	}
+	for _, item := range p.TurnItems {
+		open := item.Status == TurnItemStatusPending ||
+			item.Status == TurnItemStatusRunning ||
+			item.Status == TurnItemStatusWaiting
+		if !open && !item.Streaming {
+			continue
+		}
+		if item.Type == TurnItemUserMessage && item.InputIntent == InputIntentQueuedTurn {
+			continue
+		}
+		if item.SubagentID != nil && appOwnedSubagents[*item.SubagentID] {
+			continue
+		}
+		if item.RequestID != nil && item.NodeID != nil && appOwnedSubagents[*item.NodeID] {
+			continue
+		}
+		return true
+	}
+	return false
+}

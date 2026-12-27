@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -19,6 +20,12 @@ type RecoverySummary struct {
 }
 
 const recoveryReason = "Interrupted when the previous xocode process ended."
+
+var recoveryOutboxEffectTypes = []domain.OutboxEffectType{
+	domain.EffectCheckpointCapture,
+	domain.EffectCheckpointRollbackFinish,
+	domain.EffectCheckpointRedo,
+}
 
 // RecoverOnStartup enforces V2 Invariant #4 (Honest Crash & Exit Recovery):
 //   - Retires unsettled process-bound outbox effects via OutboxStore.ReconcileAfterProcessLoss
@@ -42,14 +49,24 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 		return summary, fmt.Errorf("recovery: queue purges of deleted threads: %w", err)
 	}
 
-	threadIDs, err := e.store.Projections().ListLiveThreadIDs(ctx)
+	candidateIDs, err := e.store.Projections().ListRecoveryCandidateThreadIDs(ctx)
 	if err != nil {
 		return summary, fmt.Errorf("recovery: list thread ids: %w", err)
 	}
 
+	threadIDs := unionRecoveryThreadIDs(candidateIDs, reconcileRes.RetiredRequests)
+	if len(threadIDs) == 0 {
+		return summary, nil
+	}
+
+	unsettledByThread, err := e.store.Outbox().ListUnsettledByTypes(ctx, recoveryOutboxEffectTypes)
+	if err != nil {
+		return summary, fmt.Errorf("recovery: list unsettled outbox: %w", err)
+	}
+
 	for _, threadID := range threadIDs {
 		unlock := e.lockThread(threadID)
-		threadSummary, err := e.recoverThreadLocked(ctx, threadID, reconcileRes.RetiredRequests[threadID])
+		threadSummary, err := e.recoverThreadLocked(ctx, threadID, reconcileRes.RetiredRequests[threadID], unsettledByThread[threadID])
 		unlock()
 		if err != nil {
 			return summary, err
@@ -65,17 +82,44 @@ func (e *Engine) RecoverOnStartup(ctx context.Context) (RecoverySummary, error) 
 	return summary, nil
 }
 
-func (e *Engine) recoverThreadLocked(ctx context.Context, threadID domain.ThreadID, retiredRequests []domain.RuntimeRequestID) (RecoverySummary, error) {
+func unionRecoveryThreadIDs(
+	candidateIDs []domain.ThreadID,
+	retiredRequests map[domain.ThreadID][]domain.RuntimeRequestID,
+) []domain.ThreadID {
+	if len(retiredRequests) == 0 {
+		return candidateIDs
+	}
+	seen := make(map[domain.ThreadID]struct{}, len(candidateIDs))
+	for _, id := range candidateIDs {
+		seen[id] = struct{}{}
+	}
+	var extra []domain.ThreadID
+	for id := range retiredRequests {
+		if _, ok := seen[id]; !ok {
+			extra = append(extra, id)
+		}
+	}
+	if len(extra) == 0 {
+		return candidateIDs
+	}
+	slices.Sort(extra)
+	out := make([]domain.ThreadID, 0, len(candidateIDs)+len(extra))
+	out = append(out, candidateIDs...)
+	out = append(out, extra...)
+	return out
+}
+
+func (e *Engine) recoverThreadLocked(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	retiredRequests []domain.RuntimeRequestID,
+	unsettledEffects []domain.OutboxEffect,
+) (RecoverySummary, error) {
 	var summary RecoverySummary
 	e.evictCachedProjections(threadID)
 	proj, ok, err := e.store.Projections().Get(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return summary, err
-	}
-
-	unsettledEffects, err := e.store.Outbox().ListByThread(ctx, threadID, true)
-	if err != nil {
-		return summary, fmt.Errorf("recovery: list thread outbox (%s): %w", threadID, err)
 	}
 
 	pendingCheckpointByRun := make(map[domain.RunID]bool)

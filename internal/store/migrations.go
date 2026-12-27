@@ -503,6 +503,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_peer_links_environment_id
 	WHERE environment_id != '';
 `,
 	},
+	{
+		version: 20,
+		name:    "thread_projections_needs_recovery_index",
+		run:     migrateProjectionNeedsRecovery,
+	},
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
@@ -715,6 +720,83 @@ CREATE TABLE IF NOT EXISTS tool_payload_prune_state (
 `
 	if _, err := tx.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("create tool payload pruning objects: %w", err)
+	}
+	return nil
+}
+
+func migrateProjectionNeedsRecovery(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect thread_projections columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(thread_projections)",
+	)
+	if err != nil {
+		return err
+	}
+	hasNeedsRecovery := false
+	for _, col := range cols {
+		if col == "needs_recovery" {
+			hasNeedsRecovery = true
+			break
+		}
+	}
+	if !hasNeedsRecovery {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_projections ADD COLUMN needs_recovery INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add needs_recovery column: %w", err)
+		}
+	}
+
+	const ddl = `
+CREATE INDEX IF NOT EXISTS idx_projections_needs_recovery
+	ON thread_projections (updated_at DESC, thread_id ASC)
+	WHERE deleted_at IS NULL AND needs_recovery = 1;
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create idx_projections_needs_recovery: %w", err)
+	}
+
+	type projectionRow struct {
+		threadID      string
+		needsRecovery int
+		raw           string
+	}
+	rows, err := queryRows(
+		ctx, tx, "list live projections for needs_recovery backfill",
+		func(r rowScanner) (projectionRow, error) {
+			var row projectionRow
+			return row, r.Scan(&row.threadID, &row.needsRecovery, &row.raw)
+		},
+		"SELECT thread_id, needs_recovery, projection_json FROM thread_projections WHERE deleted_at IS NULL",
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var proj domain.ThreadProjection
+		if err := json.Unmarshal([]byte(row.raw), &proj); err != nil {
+			return fmt.Errorf("decode projection %s for needs_recovery backfill: %w", row.threadID, err)
+		}
+		desired := 0
+		if domain.ProjectionNeedsRecovery(proj) {
+			desired = 1
+		}
+		if row.needsRecovery == desired {
+			continue
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			"UPDATE thread_projections SET needs_recovery = ? WHERE thread_id = ?",
+			desired, row.threadID,
+		); err != nil {
+			return fmt.Errorf("update thread %s needs_recovery: %w", row.threadID, err)
+		}
 	}
 	return nil
 }

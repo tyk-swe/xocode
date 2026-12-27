@@ -144,6 +144,37 @@ func (s *OutboxStore) ListByThread(
 	return queryRows(ctx, s.exec, "outbox list by thread", scanOutboxRow, query, args...)
 }
 
+func (s *OutboxStore) ListUnsettledByTypes(
+	ctx context.Context,
+	types []domain.OutboxEffectType,
+) (map[domain.ThreadID][]domain.OutboxEffect, error) {
+	if len(types) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(types))
+	for _, t := range types {
+		args = append(args, string(t))
+	}
+	rows, err := queryRows(
+		ctx, s.exec, "outbox list unsettled by types", scanOutboxRow,
+		"SELECT "+outboxColumns+` FROM outbox_effects
+		WHERE status IN ('pending', 'running') AND effect_type IN (`+placeholders(len(types))+`)
+		ORDER BY seq ASC`,
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	grouped := make(map[domain.ThreadID][]domain.OutboxEffect)
+	for _, eff := range rows {
+		grouped[eff.ThreadID] = append(grouped[eff.ThreadID], eff)
+	}
+	return grouped, nil
+}
+
 func (s *OutboxStore) HasUnsettled(ctx context.Context, threadID *domain.ThreadID) (bool, error) {
 	query := `SELECT 1 FROM outbox_effects WHERE status IN ('pending', 'running')`
 	var args []any
