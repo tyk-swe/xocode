@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-func initTestGitRepo(t *testing.T, dir string, files map[string]string) string {
+func initTestGitRepo(t testing.TB, dir string, files map[string]string) string {
 	t.Helper()
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", dir, err)
@@ -38,7 +39,7 @@ func initTestGitRepo(t *testing.T, dir string, files map[string]string) string {
 	return canon
 }
 
-func runGitTest(t *testing.T, dir string, args ...string) string {
+func runGitTest(t testing.TB, dir string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
@@ -724,5 +725,95 @@ func TestIsWorktreeDirtySubmodulesNestedReposAndSymlinkBoundary(t *testing.T) {
 	}
 	if status.Dirty() {
 		t.Fatalf("expected symlink pointing outside worktree not to be followed, got %+v", status)
+	}
+}
+
+func TestIsWorktreeDirtyPrunesLargeIgnoredDirAndNegatedRules(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo := initTestGitRepo(t, filepath.Join(t.TempDir(), "large-ignored-repo"), map[string]string{
+		".gitignore": "node_modules/\nbuild/*\n!build/keep/\n",
+		"main.go":    "package main\n",
+	})
+
+	for dirIdx := range 100 {
+		pkgDir := filepath.Join(repo, "node_modules", fmt.Sprintf("pkg-%03d", dirIdx))
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", pkgDir, err)
+		}
+		for fileIdx := range 1005 {
+			f, err := os.Create(filepath.Join(pkgDir, fmt.Sprintf("f_%04d.js", fileIdx)))
+			if err != nil {
+				t.Fatalf("create ignored file: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close ignored file: %v", err)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Join(repo, "build", "ignored-out"), 0o755); err != nil {
+		t.Fatalf("mkdir build/ignored-out: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "build", "ignored-out", "artifact.bin"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write build/ignored-out/artifact.bin: %v", err)
+	}
+
+	status, err := IsWorktreeDirty(ctx, repo)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty with >%d ignored files: %v", maxNestedRepoWalkEntries, err)
+	}
+	if status.Dirty() {
+		t.Fatalf("expected clean worktree with only ignored files, got %+v", status)
+	}
+
+	nestedRepo := initTestGitRepo(t, filepath.Join(repo, "build", "keep", "nested-repo"), map[string]string{
+		"nested.txt": "hello\n",
+	})
+	status, err = IsWorktreeDirty(ctx, repo)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty with unignored nested repo: %v", err)
+	}
+	if !status.Dirty() || len(status.NestedRepos) != 1 || status.NestedRepos[0] != "build/keep/nested-repo" {
+		t.Fatalf("expected unignored nested repo under negated gitignore rule, got %+v", status)
+	}
+	if err := os.RemoveAll(nestedRepo); err != nil {
+		t.Fatalf("remove nested repo: %v", err)
+	}
+}
+
+func BenchmarkIsWorktreeDirty(b *testing.B) {
+	ctx := context.Background()
+	files := make(map[string]string, 2001)
+	files[".gitignore"] = "node_modules/\n"
+	for i := range 2000 {
+		files[fmt.Sprintf("pkg/p%02d/file_%04d.go", i%20, i)] = "package p\n"
+	}
+	repo := initTestGitRepo(b, filepath.Join(b.TempDir(), "bench-repo"), files)
+
+	for dirIdx := range 40 {
+		pkgDir := filepath.Join(repo, "node_modules", fmt.Sprintf("dep-%02d", dirIdx))
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			b.Fatalf("mkdir ignored dir: %v", err)
+		}
+		for fileIdx := range 500 {
+			f, err := os.Create(filepath.Join(pkgDir, fmt.Sprintf("f_%03d.js", fileIdx)))
+			if err != nil {
+				b.Fatalf("create ignored file: %v", err)
+			}
+			_ = f.Close()
+		}
+	}
+
+	b.ResetTimer()
+	for b.Loop() {
+		status, err := IsWorktreeDirty(ctx, repo)
+		if err != nil {
+			b.Fatalf("IsWorktreeDirty: %v", err)
+		}
+		if status.Dirty() {
+			b.Fatalf("expected clean benchmark worktree, got %+v", status)
+		}
 	}
 }
