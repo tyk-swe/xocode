@@ -187,9 +187,10 @@ func newProviderLoginCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "login <id>",
-		Short: "Sign in interactively to a Claude, Codex, or ACP provider instance",
-		Args:  cobra.ExactArgs(1),
+		Use:               "login <id>",
+		Short:             "Sign in interactively to a Claude, Codex, or ACP provider instance",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
 			if id == "" {
@@ -328,9 +329,10 @@ func newProviderLoginCmd(st *rootState) *cobra.Command {
 
 func newProviderLogoutCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "logout <id>",
-		Short: "Sign out of a configured Claude, Codex, or ACP provider instance",
-		Args:  cobra.ExactArgs(1),
+		Use:               "logout <id>",
+		Short:             "Sign out of a configured Claude, Codex, or ACP provider instance",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
 			if id == "" {

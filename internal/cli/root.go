@@ -355,6 +355,12 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 			}
 			return cobra.MaximumNArgs(1)(cmd, args)
 		},
+		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+			if cmd.Flags().Changed("resume") && resumeValue == resumePickerSentinel && len(args) == 0 {
+				return st.completeThreadIDValues(cmd, toComplete)
+			}
+			return nil, cobra.ShellCompDirectiveFilterDirs
+		},
 		SilenceUsage:               true,
 		SilenceErrors:              true,
 		SuggestionsMinimumDistance: 2,
@@ -425,11 +431,14 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.Flags().BoolVarP(&continueLatest, "continue", "c", false, "Resume the most recent thread")
 	root.Flags().StringVarP(&resumeValue, "resume", "r", "", "Resume a thread by ID, or open the thread picker when omitted")
 	root.Flags().Lookup("resume").NoOptDefVal = resumePickerSentinel
+	_ = root.RegisterFlagCompletionFunc("resume", st.completeThreadIDFlag)
 
 	root.PersistentFlags().StringVar(&st.homeDir, "home", "", "Override xocode home directory (default $XOCODE_HOME or ~/.xocode)")
 	root.PersistentFlags().StringVar(&st.envName, "env", "", "Connect to a linked remote peer environment instead of the local server")
 	root.PersistentFlags().BoolVar(&st.asJSON, "json", false, "Emit machine-readable JSON output")
 	root.PersistentFlags().Bool("debug", false, "Include raw technical details in error output")
+	_ = root.RegisterFlagCompletionFunc("home", completeDirectoryFlag)
+	_ = root.RegisterFlagCompletionFunc("env", st.completeEnvironmentFlag)
 
 	const (
 		groupCore       = "core"
@@ -488,6 +497,14 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		newMCPBridgeCmd(),
 		newACPMCPCallCmd(),
 	)
+
+	root.InitDefaultCompletionCmd()
+	for _, c := range root.Commands() {
+		if c.Name() == "completion" {
+			c.GroupID = groupSettings
+			break
+		}
+	}
 
 	return root
 }

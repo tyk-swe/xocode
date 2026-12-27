@@ -51,6 +51,24 @@ xocode checkpoint list <thread-id>
 xocode checkpoint diff <thread-id>
 ```
 
+## Shell completion
+
+Generate and load shell completion scripts for Bash, Zsh, Fish, or PowerShell. Completions support subcommands, flags, thread IDs, projects, providers, models, configuration keys, and linked environments.
+
+```bash
+# Bash (add to ~/.bashrc)
+source <(xocode completion bash)
+
+# Zsh (ensure compinit is enabled in ~/.zshrc)
+xocode completion zsh > "${fpath[1]}/_xocode"
+
+# Fish
+xocode completion fish > ~/.config/fish/completions/xocode.fish
+
+# PowerShell (add to $PROFILE)
+xocode completion powershell | Out-String | Invoke-Expression
+```
+
 ## Upgrading
 
 Close older xocode processes before upgrading and use matching client and server versions. The first start of a newer server upgrades the local SQLite database and retires the old terminal relay. If you run into problems, see [Local server and diagnostics](./server.md).

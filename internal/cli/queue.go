@@ -54,9 +54,10 @@ func queuedEntries(proj domain.ThreadProjection) []queuedEntry {
 
 func newQueueListCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "list <thread-id>",
-		Short: "List queued messages in the order they will run",
-		Args:  cobra.ExactArgs(1),
+		Use:               "list <thread-id>",
+		Short:             "List queued messages in the order they will run",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
 				return writeList(st, cmd, queuedEntries(proj), "No queued messages.", "RUN\tSTATE\tMESSAGE",
@@ -90,9 +91,10 @@ func addQueueWaitFlags(cmd *cobra.Command, flags *queueWaitFlags) {
 func newQueueResumeCmd(st *rootState) *cobra.Command {
 	var flags queueWaitFlags
 	cmd := &cobra.Command{
-		Use:   "resume <thread-id>",
-		Short: "Release held messages and run them",
-		Args:  cobra.ExactArgs(1),
+		Use:               "resume <thread-id>",
+		Short:             "Release held messages and run them",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.runQueued(cmd, args[0], flags, func(before domain.ThreadProjection) (string, domain.Command, error) {
 				tid := before.Thread.ID
@@ -109,9 +111,10 @@ func newQueueResumeCmd(st *rootState) *cobra.Command {
 func newQueueStartCmd(st *rootState) *cobra.Command {
 	var flags queueWaitFlags
 	cmd := &cobra.Command{
-		Use:   "start <thread-id> <run-id>",
-		Short: "Start this message now and resume the rest of the queue",
-		Args:  cobra.ExactArgs(2),
+		Use:               "start <thread-id> <run-id>",
+		Short:             "Start this message now and resume the rest of the queue",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.runQueued(cmd, args[0], flags, func(before domain.ThreadProjection) (string, domain.Command, error) {
 				tid := before.Thread.ID
@@ -132,9 +135,10 @@ func newQueueStartCmd(st *rootState) *cobra.Command {
 func newQueueMoveCmd(st *rootState) *cobra.Command {
 	var before string
 	cmd := &cobra.Command{
-		Use:   "move <thread-id> <run-id>",
-		Short: "Move a queued message before another one, or to the end",
-		Args:  cobra.ExactArgs(2),
+		Use:               "move <thread-id> <run-id>",
+		Short:             "Move a queued message before another one, or to the end",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.editQueue(cmd, args[0], func(proj domain.ThreadProjection) (string, domain.Command, error) {
 				tid := proj.Thread.ID
@@ -162,9 +166,10 @@ func newQueueMoveCmd(st *rootState) *cobra.Command {
 
 func newQueueCancelCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:   "cancel <thread-id> <run-id>",
-		Short: "Remove a queued message",
-		Args:  cobra.ExactArgs(2),
+		Use:               "cancel <thread-id> <run-id>",
+		Short:             "Remove a queued message",
+		Args:              cobra.ExactArgs(2),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return st.editQueue(cmd, args[0], func(proj domain.ThreadProjection) (string, domain.Command, error) {
 				tid := proj.Thread.ID

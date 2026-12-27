@@ -154,9 +154,10 @@ func (s *rootState) runFailure(proj domain.ThreadProjection, run domain.Run) err
 func newThreadRetryCmd(st *rootState) *cobra.Command {
 	var outputOnly, quiet bool
 	cmd := &cobra.Command{
-		Use:   "retry <thread-id>",
-		Short: "Retry the worktree creation or setup scripts that failed a thread's first run",
-		Args:  cobra.ExactArgs(1),
+		Use:               "retry <thread-id>",
+		Short:             "Retry the worktree creation or setup scripts that failed a thread's first run",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if err := validateWaitOutputFlags(st.asJSON, true, outputOnly); err != nil {
 				return err
