@@ -23,6 +23,7 @@ type OrchestratorAgentRunner struct {
 	registry *provider.Registry
 	cfg      func() config.Config
 	prober   adapterProber
+	quotas   quotaLookup
 }
 
 var _ workflow.AgentRunner = (*OrchestratorAgentRunner)(nil)
@@ -75,7 +76,11 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		cfg = r.cfg()
 	}
 
-	modelSel, fallback, err := resolveModelSelection(ctx, cfg, r.registry, r.prober, project, domain.ModelSelection{InstanceID: req.Provider, Model: req.Model})
+	explicit := domain.ModelSelection{InstanceID: req.Provider, Model: req.Model}
+	modelSel, fallback, err := resolveModelSelectionWithOptions(ctx, cfg, r.registry, r.prober, r.quotas, project, explicit, modelResolveOptions{
+		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
+		replaceHidden:      true,
+	})
 	if err != nil {
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}

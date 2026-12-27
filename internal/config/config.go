@@ -344,6 +344,8 @@ type ProviderInstanceConfig struct {
 	ShadowHome      string                      `toml:"shadow_home,omitempty" json:"shadowHome,omitempty"`
 	DefaultModel    string                      `toml:"default_model,omitempty" json:"defaultModel,omitempty"`
 	Models          []string                    `toml:"models,omitempty" json:"models,omitempty"`
+	HiddenModels    []string                    `toml:"hidden_models,omitempty" json:"hiddenModels,omitempty"`
+	ModelOrder      []string                    `toml:"model_order,omitempty" json:"modelOrder,omitempty"`
 	Workdir         string                      `toml:"workdir,omitempty" json:"workdir,omitempty"`
 	AuthMethod      string                      `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
 	RegistryVersion string                      `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
@@ -404,6 +406,8 @@ func (w WorktreeCleanupConfig) EffectiveProtectDirty() bool {
 type DefaultsConfig struct {
 	Provider         domain.ProviderInstanceID `toml:"provider,omitempty" json:"provider"`
 	Model            string                    `toml:"model,omitempty" json:"model"`
+	FallbackProvider domain.ProviderInstanceID `toml:"fallback_provider,omitempty" json:"fallbackProvider,omitempty"`
+	FallbackModel    string                    `toml:"fallback_model,omitempty" json:"fallbackModel,omitempty"`
 	Effort           string                    `toml:"effort,omitempty" json:"effort,omitempty"`
 	FastMode         bool                      `toml:"fast_mode,omitempty" json:"fastMode,omitempty"`
 	FollowUpBehavior string                    `toml:"follow_up_behavior,omitempty" json:"followUpBehavior,omitempty"`
@@ -1039,6 +1043,8 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 	cfg.Defaults.Provider = cmp.Or(parsed.Defaults.Provider, cfg.Defaults.Provider)
 	explicitDefaultModel := strings.TrimSpace(parsed.Defaults.Model)
 	cfg.Defaults.Model = cmp.Or(explicitDefaultModel, cfg.Defaults.Model)
+	cfg.Defaults.FallbackProvider = domain.ProviderInstanceID(strings.TrimSpace(string(parsed.Defaults.FallbackProvider)))
+	cfg.Defaults.FallbackModel = strings.TrimSpace(parsed.Defaults.FallbackModel)
 
 	effort, err := domain.NormalizeEffort(parsed.Defaults.Effort)
 	if err != nil {
@@ -1089,6 +1095,8 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 		}
 	}
 	for id, inst := range parsed.Providers {
+		inst.HiddenModels = normalizeStringList(inst.HiddenModels)
+		inst.ModelOrder = normalizeStringList(inst.ModelOrder)
 		if existing, ok := cfg.Providers[id]; ok {
 			merged := mergeProviderConfig(existing, inst)
 			if err := validateProviderInstance(id, merged); err != nil {
@@ -1149,6 +1157,29 @@ func FallbackEnabledProvider(providers map[domain.ProviderInstanceID]ProviderIns
 	return ""
 }
 
+func normalizeStringList(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstanceConfig {
 	merged := ProviderInstanceConfig{
 		Driver:          cmp.Or(override.Driver, base.Driver),
@@ -1162,6 +1193,8 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 		ShadowHome:      cmp.Or(strings.TrimSpace(override.ShadowHome), strings.TrimSpace(base.ShadowHome)),
 		DefaultModel:    cmp.Or(override.DefaultModel, base.DefaultModel),
 		Models:          base.Models,
+		HiddenModels:    base.HiddenModels,
+		ModelOrder:      base.ModelOrder,
 		Workdir:         cmp.Or(override.Workdir, base.Workdir),
 		AuthMethod:      cmp.Or(override.AuthMethod, base.AuthMethod),
 		RegistryVersion: cmp.Or(override.RegistryVersion, base.RegistryVersion),
@@ -1171,6 +1204,12 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 	}
 	if len(override.Models) > 0 {
 		merged.Models = override.Models
+	}
+	if len(override.HiddenModels) > 0 {
+		merged.HiddenModels = override.HiddenModels
+	}
+	if len(override.ModelOrder) > 0 {
+		merged.ModelOrder = override.ModelOrder
 	}
 	if len(override.Env) > 0 {
 		merged.Env = maps.Clone(base.Env)
@@ -1584,6 +1623,8 @@ func (c Config) HasExplicitStartFromOrigin() bool {
 type TOMLDefaultsConfig struct {
 	Provider         domain.ProviderInstanceID `toml:"provider,omitempty"`
 	Model            string                    `toml:"model,omitempty"`
+	FallbackProvider domain.ProviderInstanceID `toml:"fallback_provider,omitempty"`
+	FallbackModel    string                    `toml:"fallback_model,omitempty"`
 	Effort           string                    `toml:"effort,omitempty"`
 	FastMode         bool                      `toml:"fast_mode,omitempty"`
 	FollowUpBehavior string                    `toml:"follow_up_behavior,omitempty"`
@@ -1657,6 +1698,8 @@ func (c Config) ForTOMLEncode() TOMLConfig {
 		Defaults: TOMLDefaultsConfig{
 			Provider:         out.Defaults.Provider,
 			Model:            out.Defaults.Model,
+			FallbackProvider: out.Defaults.FallbackProvider,
+			FallbackModel:    out.Defaults.FallbackModel,
 			Effort:           out.Defaults.Effort,
 			FastMode:         out.Defaults.FastMode,
 			FollowUpBehavior: out.Defaults.FollowUpBehavior,
@@ -1962,6 +2005,8 @@ func (c Config) Clone() Config {
 			p.Enabled = clonePtr(p.Enabled)
 			p.Args = slices.Clone(p.Args)
 			p.Models = slices.Clone(p.Models)
+			p.HiddenModels = slices.Clone(p.HiddenModels)
+			p.ModelOrder = slices.Clone(p.ModelOrder)
 			p.Env = maps.Clone(p.Env)
 			p.SecretEnv = maps.Clone(p.SecretEnv)
 			out.Providers[id] = p

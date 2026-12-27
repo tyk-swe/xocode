@@ -13,17 +13,34 @@ import (
 )
 
 type ProviderFallback struct {
-	Requested domain.ProviderInstanceID `json:"requested"`
-	Selected  domain.ProviderInstanceID `json:"selected"`
-	Reason    string                    `json:"reason,omitempty"`
+	Requested      domain.ProviderInstanceID `json:"requested"`
+	RequestedModel string                    `json:"requestedModel,omitempty"`
+	Selected       domain.ProviderInstanceID `json:"selected"`
+	SelectedModel  string                    `json:"selectedModel,omitempty"`
+	Reason         string                    `json:"reason,omitempty"`
 }
 
 func (f *ProviderFallback) Notice() string {
-	if f == nil || f.Requested == "" || f.Selected == "" || f.Requested == f.Selected {
+	if f == nil || f.Requested == "" || f.Selected == "" {
+		return ""
+	}
+	sameProvider := f.Requested == f.Selected
+	sameModel := f.RequestedModel == "" || f.SelectedModel == "" || f.RequestedModel == f.SelectedModel
+	if sameProvider && sameModel {
 		return ""
 	}
 	reason := cmp.Or(strings.TrimSpace(f.Reason), "unavailable")
+	if f.RequestedModel != "" || f.SelectedModel != "" {
+		return fmt.Sprintf("Model %s is %s; fell back to %s.", formatProviderModel(f.Requested, f.RequestedModel), reason, formatProviderModel(f.Selected, f.SelectedModel))
+	}
 	return fmt.Sprintf("Default provider %s is %s; fell back to %s.", f.Requested, reason, f.Selected)
+}
+
+func formatProviderModel(id domain.ProviderInstanceID, model string) string {
+	if m := strings.TrimSpace(model); m != "" {
+		return fmt.Sprintf("%s/%s", id, m)
+	}
+	return string(id)
 }
 
 func DefaultModel(cfg config.Config, project *domain.Project, providers []domain.ProviderInstanceID) domain.ModelSelection {

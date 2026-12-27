@@ -2141,3 +2141,117 @@ func TestFailedIdleCompactionRecordsSingleWarningNotice(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated idle compaction failure notice, got %d (items=%+v)", notices, after.TurnItems)
 	}
 }
+
+func TestUsageLimitedRunFailsOverImmediatelyWhenFallbackVerified(t *testing.T) {
+	t.Parallel()
+	primaryMock := mock.New(mock.WithInstanceID("mock"))
+	fallbackMock := mock.New(mock.WithInstanceID("fallback"))
+	fallbackMock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"resumed on fallback"}})
+
+	h := testkit.NewScenarioHarness(t,
+		testkit.WithDisableCheckpoints(true),
+		testkit.WithAdapters(primaryMock, fallbackMock),
+	)
+	resetAt := time.Now().UTC().Add(time.Hour)
+	primaryMock.EnqueueScript(mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+
+	proj, err := h.Engine.Threads.CreateThread(t.Context(), orchestrator.CreateThreadInput{
+		CommandID:       domain.NewCommandID(),
+		ProjectID:       h.Project.ID,
+		Title:           "Failover usage-limited thread",
+		ModelSelection:  domain.ModelSelection{InstanceID: primaryMock.InstanceID(), Model: "mock-model-1"},
+		RuntimeMode:     usageLimitedCeiling.RuntimeMode,
+		InteractionMode: usageLimitedCeiling.InteractionMode,
+		InitialMessage:  &domain.InitialMessageInput{Text: "start", OutputSchema: usageLimitedSchema},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread: %v", err)
+	}
+	threadID := proj.Thread.ID
+	h.WaitFor(threadID, "initial usage-limit failure", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusFailed
+	})
+
+	unavailable := schedulerAt(h, resetAt.Add(-30*time.Minute),
+		WithUsageLimitRetry(true),
+		WithUsageLimitFailover(func(context.Context, domain.ProjectID, domain.ModelSelection, time.Time) (domain.ModelSelection, string, bool) {
+			return domain.ModelSelection{}, "", false
+		}),
+	)
+	unavailable.tick(t.Context())
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("dispatched before reset when fallback was unavailable: %d runs", runs)
+	}
+
+	failoverNotice := "Model mock/mock-model-1 is usage limit reached; fell back to fallback/mock-model-2."
+	withFallback := schedulerAt(h, resetAt.Add(-29*time.Minute),
+		WithUsageLimitRetry(true),
+		WithUsageLimitFailover(func(_ context.Context, _ domain.ProjectID, primary domain.ModelSelection, _ time.Time) (domain.ModelSelection, string, bool) {
+			if primary.InstanceID != primaryMock.InstanceID() {
+				return domain.ModelSelection{}, "", false
+			}
+			return domain.ModelSelection{InstanceID: "fallback", Model: "mock-model-2"}, failoverNotice, true
+		}),
+	)
+	withFallback.tick(t.Context())
+
+	after := h.WaitFor(threadID, "fallback continuation completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+	})
+	if after.Runs[1].ModelSelection.InstanceID != "fallback" || after.Runs[1].ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("continuation ran on %+v, want fallback/mock-model-2", after.Runs[1].ModelSelection)
+	}
+	if len(fallbackMock.StartCalls()) != 1 {
+		t.Fatalf("expected 1 start call on fallback adapter, got %d", len(fallbackMock.StartCalls()))
+	}
+	hasNotice := slices.ContainsFunc(after.TurnItems, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemSystemNotice && item.NoticeLevel == "warning" && item.Text == failoverNotice
+	})
+	if !hasNotice {
+		t.Fatalf("expected warning failover notice on thread, got items: %+v", after.TurnItems)
+	}
+}
+
+func TestScheduledTaskDispatchRoutesThroughModelResolverAndRecordsNotice(t *testing.T) {
+	t.Parallel()
+	primaryMock := mock.New(mock.WithInstanceID("mock"))
+	fallbackMock := mock.New(mock.WithInstanceID("fallback"))
+	h := testkit.NewScenarioHarness(t,
+		testkit.WithDisableCheckpoints(true),
+		testkit.WithAdapters(primaryMock, fallbackMock),
+	)
+	now := time.Now().UTC()
+	noticeText := "Model mock/mock-model-1 is usage limit reached; fell back to fallback/mock-model-2."
+	s := schedulerAt(h, now,
+		WithModelResolver(func(_ context.Context, _ domain.ProjectID, _ domain.ModelSelection) (domain.ModelSelection, string, error) {
+			return domain.ModelSelection{InstanceID: "fallback", Model: "mock-model-2"}, noticeText, nil
+		}),
+	)
+	task := domain.ScheduledTask{
+		ID:              domain.NewScheduledTaskID(),
+		ProjectID:       h.Project.ID,
+		Title:           "Scheduled failover task",
+		Prompt:          "check status",
+		ModelSelection:  domain.ModelSelection{InstanceID: primaryMock.InstanceID(), Model: "mock-model-1"},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 3600000},
+		Enabled:         true,
+	}
+	threadID, _, err := s.dispatch(t.Context(), task)
+	if err != nil || threadID == nil {
+		t.Fatalf("dispatch: threadID=%v err=%v", threadID, err)
+	}
+	proj := h.WaitFor(*threadID, "scheduled fallback run completed", func(p domain.ThreadProjection) bool {
+		return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusCompleted
+	})
+	if proj.Thread.ModelSelection.InstanceID != "fallback" || proj.Thread.ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("scheduled task thread model = %+v, want fallback/mock-model-2", proj.Thread.ModelSelection)
+	}
+	hasNotice := slices.ContainsFunc(proj.TurnItems, func(item domain.TurnItem) bool {
+		return item.Type == domain.TurnItemSystemNotice && item.NoticeLevel == "warning" && item.Text == noticeText
+	})
+	if !hasNotice {
+		t.Fatalf("expected warning failover notice on scheduled task thread, got %+v", proj.TurnItems)
+	}
+}

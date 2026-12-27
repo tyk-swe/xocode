@@ -53,6 +53,7 @@ func newConfigCmd(st *rootState) *cobra.Command {
 	cmd.AddCommand(
 		newConfigShowCmd(st),
 		newConfigInitCmd(st),
+		newConfigGetCmd(st),
 		newConfigSetCmd(st),
 	)
 	return cmd
@@ -170,6 +171,10 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintln(out, "Defaults:")
 			fmt.Fprintf(out, "  Provider:           %s\n", valueOrDash(string(cfg.Defaults.Provider)))
 			fmt.Fprintf(out, "  Model:              %s\n", valueOrDash(outPayload.EffectiveSelection.Model))
+			if cfg.Defaults.FallbackProvider != "" || cfg.Defaults.FallbackModel != "" {
+				fmt.Fprintf(out, "  Fallback Provider:  %s\n", valueOrDash(string(cfg.Defaults.FallbackProvider)))
+				fmt.Fprintf(out, "  Fallback Model:     %s\n", valueOrDash(cfg.Defaults.FallbackModel))
+			}
 			fmt.Fprintf(out, "  Effort:             %s\n", valueOrDash(cfg.Defaults.Effort))
 			fmt.Fprintf(out, "  Fast Mode:          %t\n", cfg.Defaults.FastMode)
 			fmt.Fprintf(out, "  Follow-Up Behavior: %s\n", valueOrDash(cfg.Defaults.FollowUpBehavior))
@@ -316,6 +321,145 @@ func newConfigInitCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+func newConfigGetCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:   "get <key>",
+		Short: "Get a configuration value from config.toml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			homeDir, err := st.localHomeDir()
+			if err != nil {
+				return err
+			}
+			cfg, err := effectiveConfig(cmd.Context(), homeDir)
+			if err != nil {
+				return err
+			}
+			key := strings.TrimSpace(args[0])
+			val, err := lookupConfigGet(cfg, key)
+			if err != nil {
+				return err
+			}
+			return st.writeResult(cmd, map[string]any{
+				"key":   key,
+				"value": val,
+			}, "%s\n", formatConfigGetValue(val))
+		},
+	}
+}
+
+func formatConfigGetValue(val any) string {
+	switch v := val.(type) {
+	case []string:
+		return strings.Join(v, ",")
+	case string:
+		return v
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func parseCommaSeparatedList(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]struct{}{}
+	for _, raw := range strings.Split(value, ",") {
+		item := strings.TrimSpace(raw)
+		if item == "" {
+			continue
+		}
+		if _, dup := seen[item]; dup {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func lookupConfigGet(cfg config.Config, key string) (any, error) {
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	switch normalized {
+	case "defaults.provider", "provider":
+		return string(cfg.Defaults.Provider), nil
+	case "defaults.model", "model":
+		return cfg.Defaults.Model, nil
+	case "defaults.fallback_provider", "fallback_provider":
+		return string(cfg.Defaults.FallbackProvider), nil
+	case "defaults.fallback_model", "fallback_model":
+		return cfg.Defaults.FallbackModel, nil
+	case "defaults.effort", "effort":
+		return cfg.Defaults.Effort, nil
+	case "defaults.fast_mode", "fast_mode":
+		return cfg.Defaults.FastMode, nil
+	case "defaults.follow_up_behavior", "follow_up_behavior":
+		return cfg.Defaults.FollowUpBehavior, nil
+	case "defaults.runtime_mode", "runtime_mode":
+		return string(cfg.Defaults.RuntimeMode), nil
+	case "defaults.interaction_mode", "interaction_mode":
+		return string(cfg.Defaults.InteractionMode), nil
+	case "defaults.use_worktree", "use_worktree":
+		return cfg.Defaults.UseWorktree, nil
+	case "defaults.auto_checkpoint", "auto_checkpoint":
+		return cfg.Defaults.AutoCheckpointEnabled(), nil
+	case "defaults.usage_limit_retry", "usage_limit_retry":
+		return cfg.Defaults.UsageLimitRetryEnabled(), nil
+	case "defaults.theme", "theme":
+		return cfg.Defaults.EffectiveTheme(), nil
+	case "new_worktrees_start_from_origin":
+		return cfg.NewWorktreesStartFromOrigin, nil
+	case "tui.leader_key":
+		return cfg.TUI.EffectiveLeaderKey(), nil
+	case "tui.send_shortcut":
+		return cfg.TUI.EffectiveSendShortcut(), nil
+	case "tui.tool_call_visibility":
+		return cfg.TUI.EffectiveToolCallVisibility(), nil
+	case "db_path":
+		return cfg.EffectiveDBPath(), nil
+	case "custom_instructions":
+		return cfg.CustomInstructions, nil
+	}
+	if rest, ok := strings.CutPrefix(key, "providers."); ok {
+		parts := strings.SplitN(rest, ".", 2)
+		if len(parts) == 2 && strings.TrimSpace(parts[0]) != "" {
+			id := domain.ProviderInstanceID(strings.TrimSpace(parts[0]))
+			field := strings.ToLower(strings.TrimSpace(parts[1]))
+			p, exists := cfg.Providers[id]
+			if !exists {
+				return nil, fmt.Errorf("provider %q is not configured", id)
+			}
+			switch field {
+			case "default_model":
+				return p.DefaultModel, nil
+			case "models":
+				return p.Models, nil
+			case "hidden_models":
+				return p.HiddenModels, nil
+			case "model_order":
+				return p.ModelOrder, nil
+			case "command":
+				return p.Command, nil
+			case "display_name":
+				return p.DisplayName, nil
+			case "enabled":
+				return p.IsEnabled(), nil
+			case "workdir":
+				return p.Workdir, nil
+			case "auth_method":
+				return p.AuthMethod, nil
+			default:
+				return nil, fmt.Errorf("unsupported provider config field %q", field)
+			}
+		}
+	}
+	return nil, fmt.Errorf("unknown config key %q (supported: %s)", key, strings.Join(supportedConfigKeys(), ", "))
+}
+
 func newConfigSetCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "set <key> <value>",
@@ -390,6 +534,36 @@ func configSetSpecs() []configSetSpec {
 			apply: func(cfg *config.Config, _, value string) error {
 				cfg.Defaults.Model = value
 				cfg.Explicit.Model = strings.TrimSpace(value) != ""
+				return nil
+			},
+		},
+		{
+			key:     "defaults.fallback_provider",
+			aliases: []string{"fallback_provider"},
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" || strings.EqualFold(value, "none") {
+					cfg.Defaults.FallbackProvider = ""
+					return nil
+				}
+				id := domain.ProviderInstanceID(value)
+				target, ok := cfg.ProviderForEdit(id)
+				if !ok {
+					return fmt.Errorf("provider %q is not configured", value)
+				}
+				cfg.Providers[id] = target
+				cfg.Defaults.FallbackProvider = id
+				return nil
+			},
+		},
+		{
+			key:     "defaults.fallback_model",
+			aliases: []string{"fallback_model"},
+			apply: func(cfg *config.Config, _, value string) error {
+				if value == "" || strings.EqualFold(value, "none") {
+					cfg.Defaults.FallbackModel = ""
+					return nil
+				}
+				cfg.Defaults.FallbackModel = strings.TrimSpace(value)
 				return nil
 			},
 		},
@@ -948,6 +1122,20 @@ func providerConfigFieldSpecs() []providerConfigFieldSpec {
 			field: "default_model",
 			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
 				p.DefaultModel = value
+				return nil
+			},
+		},
+		{
+			field: "hidden_models",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
+				p.HiddenModels = parseCommaSeparatedList(value)
+				return nil
+			},
+		},
+		{
+			field: "model_order",
+			apply: func(_ *config.Config, _ domain.ProviderInstanceID, p *config.ProviderInstanceConfig, _, value string) error {
+				p.ModelOrder = parseCommaSeparatedList(value)
 				return nil
 			},
 		},

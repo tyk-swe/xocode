@@ -1,6 +1,10 @@
 package provider
 
-import "strings"
+import (
+	"cmp"
+	"slices"
+	"strings"
+)
 
 func NormalizeModelSlug(model string) string {
 	trimmed := strings.TrimSpace(model)
@@ -151,4 +155,120 @@ func LiveCatalog(discovered []ModelInfo, configured []string, configuredDefault,
 		DefaultModel: defModel,
 		Source:       "live",
 	}
+}
+
+func IsModelHidden(model string, hiddenModels []string) bool {
+	slug := NormalizeModelSlug(model)
+	if slug == "" || len(hiddenModels) == 0 {
+		return false
+	}
+	for _, raw := range hiddenModels {
+		if NormalizeModelSlug(raw) == slug {
+			return true
+		}
+	}
+	return false
+}
+
+func FilterAndOrderModels(models []ModelInfo, hiddenModels, modelOrder []string) []ModelInfo {
+	if len(models) == 0 {
+		return nil
+	}
+	hidden := make(map[string]struct{}, len(hiddenModels))
+	for _, raw := range hiddenModels {
+		if slug := NormalizeModelSlug(raw); slug != "" {
+			hidden[slug] = struct{}{}
+		}
+	}
+	filtered := make([]ModelInfo, 0, len(models))
+	for _, m := range models {
+		id := NormalizeModelSlug(m.ID)
+		if id == "" {
+			continue
+		}
+		if _, isHidden := hidden[id]; isHidden {
+			continue
+		}
+		filtered = append(filtered, CloneModelInfo(m))
+	}
+	if len(filtered) == 0 {
+		return nil
+	}
+	if len(modelOrder) > 0 {
+		orderRank := make(map[string]int, len(modelOrder))
+		for _, raw := range modelOrder {
+			if slug := NormalizeModelSlug(raw); slug != "" {
+				if _, exists := orderRank[slug]; !exists {
+					orderRank[slug] = len(orderRank)
+				}
+			}
+		}
+		if len(orderRank) > 0 {
+			unranked := len(orderRank)
+			rankOf := func(m ModelInfo) int {
+				if r, ok := orderRank[NormalizeModelSlug(m.ID)]; ok {
+					return r
+				}
+				return unranked
+			}
+			slices.SortStableFunc(filtered, func(a, b ModelInfo) int {
+				return cmp.Compare(rankOf(a), rankOf(b))
+			})
+		}
+	}
+	return filtered
+}
+
+func FirstListedModel(models []ModelInfo) string {
+	for _, m := range models {
+		if !m.IsLegacy {
+			if id := NormalizeModelSlug(m.ID); id != "" {
+				return id
+			}
+		}
+	}
+	for _, m := range models {
+		if id := NormalizeModelSlug(m.ID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+func ReplaceHiddenModel(model string, models []ModelInfo, hiddenModels []string) string {
+	slug := NormalizeModelSlug(model)
+	if slug == "" || !IsModelHidden(slug, hiddenModels) {
+		return slug
+	}
+	return FirstListedModel(models)
+}
+
+func ApplyModelVisibility(models []ModelInfo, defaultModel string, hiddenModels, modelOrder []string) ([]ModelInfo, string) {
+	visible := FilterAndOrderModels(models, hiddenModels, modelOrder)
+	resolvedDefault := ReplaceHiddenModel(defaultModel, visible, hiddenModels)
+	if resolvedDefault == "" {
+		resolvedDefault = ResolveDefaultModel(visible, "")
+	}
+	if len(visible) == 0 {
+		return nil, resolvedDefault
+	}
+	hasDefault := false
+	for i := range visible {
+		isDef := resolvedDefault != "" && NormalizeModelSlug(visible[i].ID) == resolvedDefault
+		visible[i].IsDefault = isDef
+		if isDef {
+			hasDefault = true
+		}
+	}
+	if !hasDefault && resolvedDefault == "" {
+		first := FirstListedModel(visible)
+		for i := range visible {
+			if NormalizeModelSlug(visible[i].ID) == first {
+				visible[i].IsDefault = true
+				resolvedDefault = visible[i].ID
+				break
+			}
+		}
+	}
+	return visible, resolvedDefault
 }

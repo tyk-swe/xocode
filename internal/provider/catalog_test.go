@@ -117,6 +117,63 @@ func TestNormalizeModelSlugStripsDefaultSentinel(t *testing.T) {
 	}
 }
 
+func TestModelVisibilityFilteringOrderingAndHiddenDefaultReplacement(t *testing.T) {
+	t.Parallel()
+
+	catalog := []provider.ModelInfo{
+		{ID: "legacy-model", DisplayName: "Legacy", IsLegacy: true},
+		{ID: "model-alpha", DisplayName: "Alpha", IsDefault: true},
+		{ID: "model-beta", DisplayName: "Beta"},
+		{ID: "model-gamma", DisplayName: "Gamma"},
+	}
+
+	visible, defModel := provider.ApplyModelVisibility(
+		catalog,
+		"model-alpha",
+		[]string{"model-alpha"},
+		[]string{"model-gamma", "model-beta"},
+	)
+	if len(visible) != 3 {
+		t.Fatalf("expected 3 visible models after hiding model-alpha, got %d: %+v", len(visible), visible)
+	}
+	wantOrder := []string{"model-gamma", "model-beta", "legacy-model"}
+	for i, want := range wantOrder {
+		if visible[i].ID != want {
+			t.Fatalf("visible[%d].ID = %q, want %q (full=%+v)", i, visible[i].ID, want, visible)
+		}
+	}
+	if defModel != "model-gamma" {
+		t.Fatalf("default model = %q, want model-gamma after hiding model-alpha", defModel)
+	}
+	if !visible[0].IsDefault || visible[1].IsDefault || visible[2].IsDefault {
+		t.Fatalf("expected only model-gamma marked IsDefault: %+v", visible)
+	}
+
+	onlyLegacyFirst := []provider.ModelInfo{
+		{ID: "old-1", IsLegacy: true},
+		{ID: "current-1"},
+	}
+	if got := provider.FirstListedModel(onlyLegacyFirst); got != "current-1" {
+		t.Fatalf("FirstListedModel = %q, want current-1", got)
+	}
+	if got := provider.ReplaceHiddenModel("old-1", onlyLegacyFirst[1:], []string{"old-1"}); got != "current-1" {
+		t.Fatalf("ReplaceHiddenModel = %q, want current-1", got)
+	}
+	if got := provider.ReplaceHiddenModel("current-1", onlyLegacyFirst, []string{"old-1"}); got != "current-1" {
+		t.Fatalf("ReplaceHiddenModel on visible model = %q, want current-1", got)
+	}
+
+	allHidden, emptyDefault := provider.ApplyModelVisibility(
+		[]provider.ModelInfo{{ID: "only-model", IsDefault: true}},
+		"only-model",
+		[]string{"only-model"},
+		nil,
+	)
+	if len(allHidden) != 0 || emptyDefault != "" {
+		t.Fatalf("hiding all models should yield empty catalog and default, got models=%+v default=%q", allHidden, emptyDefault)
+	}
+}
+
 func TestTextDeltaCoalescerBatchesAndFlushes(t *testing.T) {
 	t.Parallel()
 	var updates []provider.TextDeltaUpdate
