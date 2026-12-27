@@ -24,6 +24,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/gofrs/flock"
+	"modernc.org/sqlite"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
@@ -3449,4 +3450,256 @@ steps:
 	if proj.Thread.RuntimeMode != domain.RuntimeModeFullAccess {
 		t.Fatalf("workflow thread RuntimeMode = %q, want %q", proj.Thread.RuntimeMode, domain.RuntimeModeFullAccess)
 	}
+}
+
+func registerWorkflowQueryCounter(tb testing.TB, st *store.Store, onAction func(sqlite.AuthorizerActionCode, string, string)) {
+	tb.Helper()
+	ctx := context.Background()
+	conn, err := st.DB().Conn(ctx)
+	if err != nil {
+		tb.Fatalf("borrow sqlite conn: %v", err)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("driver does not implement AuthorizerRegisterer")
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, arg2, _, _ string) sqlite.AuthorizerReturnCode {
+			onAction(action, arg1, arg2)
+			return sqlite.AuthorizerOK
+		})
+	}); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("register sqlite authorizer: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		tb.Fatalf("return sqlite conn: %v", err)
+	}
+	tb.Cleanup(func() {
+		c, err := st.DB().Conn(context.Background())
+		if err != nil {
+			return
+		}
+		_ = c.Raw(func(driverConn any) error {
+			if reg, ok := driverConn.(sqlite.AuthorizerRegisterer); ok {
+				return reg.RegisterAuthorizer(nil)
+			}
+			return nil
+		})
+		_ = c.Close()
+	})
+}
+
+func seedWorkflowRuns(tb testing.TB, ctx context.Context, st *store.Store, projectID domain.ProjectID, runCount, stepsPerRun int, withPendingAsk bool) {
+	tb.Helper()
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := st.WithTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		for i := range runCount {
+			runID := domain.NewWorkflowRunID()
+			ts := baseTime.Add(time.Duration(i) * time.Second)
+			status := domain.WorkflowRunCompleted
+			if withPendingAsk && i%10 == 0 {
+				status = domain.WorkflowRunWaiting
+			}
+			if err := ws.UpsertRun(ctx, domain.WorkflowRun{
+				ID:           runID,
+				ProjectID:    projectID,
+				WorkflowName: "bench-workflow",
+				Title:        fmt.Sprintf("run-%03d", i),
+				Status:       status,
+				StartedAt:    ts,
+				UpdatedAt:    ts,
+			}); err != nil {
+				return err
+			}
+			var askStepID domain.WorkflowStepID
+			for j := range stepsPerRun {
+				stepID := domain.NewWorkflowStepID()
+				if j == stepsPerRun-1 {
+					askStepID = stepID
+				}
+				if err := ws.UpsertStep(ctx, domain.WorkflowStep{
+					ID:            stepID,
+					WorkflowRunID: runID,
+					Ordinal:       j,
+					Name:          fmt.Sprintf("step-%d", j),
+					Kind:          domain.WorkflowStepShell,
+					Status:        domain.WorkflowStepCompleted,
+					Output:        "ok",
+					Result:        map[string]any{"code": 0, "attempt": j + 1},
+					UpdatedAt:     ts,
+				}); err != nil {
+					return err
+				}
+			}
+			if withPendingAsk && i%10 == 0 {
+				if err := ws.UpsertAsk(ctx, domain.WorkflowAsk{
+					ID:            domain.NewWorkflowAskID(),
+					WorkflowRunID: runID,
+					StepID:        askStepID,
+					StepName:      fmt.Sprintf("step-%d", stepsPerRun-1),
+					Question:      "Proceed?",
+					Status:        domain.WorkflowAskPending,
+					AskedAt:       ts,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		tb.Fatalf("seed workflow runs: %v", err)
+	}
+}
+
+func TestWorkflowDetailsBatchedAndProjectScoped(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	opened := openTestApp(t, ctx, app.WithHomeDir(t.TempDir()), app.WithWorkerPollInterval(time.Hour))
+	projectA := domain.NewProjectID()
+	projectB := domain.NewProjectID()
+
+	var workflowQueries atomic.Int64
+	var scopedAskReads atomic.Int64
+	registerWorkflowQueryCounter(t, opened.Store(), func(action sqlite.AuthorizerActionCode, arg1, arg2 string) {
+		if action != sqlite.AuthRead {
+			return
+		}
+		if (arg1 == "workflow_runs" || arg1 == "workflow_steps" || arg1 == "workflow_asks") && arg2 == "payload_json" {
+			workflowQueries.Add(1)
+		}
+		if arg1 == "workflow_asks" && arg2 == "workflow_run_id" {
+			scopedAskReads.Add(1)
+		}
+	})
+
+	emptyDetails, err := opened.WorkflowDetails(ctx, projectA)
+	check.NoError(t, err, "WorkflowDetails empty")
+	if emptyDetails == nil || len(emptyDetails) != 0 {
+		t.Fatalf("WorkflowDetails empty = %#v, want non-nil empty slice", emptyDetails)
+	}
+
+	seedWorkflowRuns(t, ctx, opened.Store(), projectA, 1, 3, true)
+	seedWorkflowRuns(t, ctx, opened.Store(), projectB, 5, 2, true)
+
+	singleDetails, err := opened.WorkflowDetails(ctx, projectA)
+	check.NoError(t, err, "WorkflowDetails single")
+	if len(singleDetails) != 1 || len(singleDetails[0].Steps) != 3 || len(singleDetails[0].Asks) != 1 {
+		t.Fatalf("unexpected single WorkflowDetails: %+v", singleDetails)
+	}
+	resMap, ok := singleDetails[0].Steps[0].Result.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map[string]any in step Result, got %T", singleDetails[0].Steps[0].Result)
+	}
+	if _, ok := resMap["attempt"].(json.Number); !ok {
+		t.Fatalf("expected json.Number in step Result, got %T", resMap["attempt"])
+	}
+
+	seedWorkflowRuns(t, ctx, opened.Store(), projectA, 9, 4, true)
+	workflowQueries.Store(0)
+	scopedAskReads.Store(0)
+	details10, err := opened.WorkflowDetails(ctx, projectA)
+	check.NoError(t, err, "WorkflowDetails 10 runs")
+	if got := workflowQueries.Load(); got != 3 {
+		t.Fatalf("WorkflowDetails(10 runs) executed %d workflow queries, want 3", got)
+	}
+	if got := scopedAskReads.Load(); got != 1 {
+		t.Fatalf("WorkflowDetails(10 runs) scoped ask join reads = %d, want 1", got)
+	}
+	if len(details10) != 10 {
+		t.Fatalf("WorkflowDetails(10 runs) len = %d, want 10", len(details10))
+	}
+	expectedRuns, err := opened.Store().Workflows().ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectA})
+	check.NoError(t, err, "ListRuns projectA")
+	for i, detail := range details10 {
+		if detail.Run.ID != expectedRuns[i].ID {
+			t.Fatalf("details10[%d].Run.ID = %s, want %s", i, detail.Run.ID, expectedRuns[i].ID)
+		}
+		if detail.Run.ProjectID != projectA {
+			t.Fatalf("details10[%d].Run.ProjectID = %s, want %s", i, detail.Run.ProjectID, projectA)
+		}
+		expectedSteps, err := opened.Store().Workflows().ListSteps(ctx, detail.Run.ID)
+		check.NoError(t, err, "ListSteps")
+		if len(detail.Steps) != len(expectedSteps) {
+			t.Fatalf("run %s steps len = %d, want %d", detail.Run.ID, len(detail.Steps), len(expectedSteps))
+		}
+		for j := range expectedSteps {
+			if detail.Steps[j].ID != expectedSteps[j].ID {
+				t.Fatalf("run %s step[%d] = %s, want %s", detail.Run.ID, j, detail.Steps[j].ID, expectedSteps[j].ID)
+			}
+		}
+		for _, ask := range detail.Asks {
+			if ask.WorkflowRunID != detail.Run.ID {
+				t.Fatalf("ask %s run = %s, want %s", ask.ID, ask.WorkflowRunID, detail.Run.ID)
+			}
+		}
+	}
+
+	seedWorkflowRuns(t, ctx, opened.Store(), projectA, 90, 4, true)
+	workflowQueries.Store(0)
+	scopedAskReads.Store(0)
+	details100, err := opened.WorkflowDetails(ctx, projectA)
+	check.NoError(t, err, "WorkflowDetails 100 runs")
+	if got := workflowQueries.Load(); got != 3 {
+		t.Fatalf("WorkflowDetails(100 runs) executed %d workflow queries, want 3", got)
+	}
+	if got := scopedAskReads.Load(); got != 1 {
+		t.Fatalf("WorkflowDetails(100 runs) scoped ask join reads = %d, want 1", got)
+	}
+	if len(details100) != 100 {
+		t.Fatalf("WorkflowDetails(100 runs) len = %d, want 100", len(details100))
+	}
+
+	workflowQueries.Store(0)
+	scopedAskReads.Store(0)
+	allDetails, err := opened.WorkflowDetails(ctx, "")
+	check.NoError(t, err, "WorkflowDetails all projects")
+	if got := workflowQueries.Load(); got != 3 {
+		t.Fatalf("WorkflowDetails(all projects) executed %d workflow queries, want 3", got)
+	}
+	if got := scopedAskReads.Load(); got != 0 {
+		t.Fatalf("WorkflowDetails(all projects) scoped ask join reads = %d, want 0", got)
+	}
+	if len(allDetails) != 105 {
+		t.Fatalf("WorkflowDetails(all projects) len = %d, want 105", len(allDetails))
+	}
+}
+
+func BenchmarkWorkflowDetails(b *testing.B) {
+	ctx := b.Context()
+	opened, err := app.Open(ctx, app.WithHomeDir(b.TempDir()), app.WithWorkerPollInterval(time.Hour))
+	if err != nil {
+		b.Fatalf("open app: %v", err)
+	}
+	b.Cleanup(func() { _ = opened.Close(context.Background()) })
+
+	projectID := domain.NewProjectID()
+	otherProjectID := domain.NewProjectID()
+	seedWorkflowRuns(b, ctx, opened.Store(), projectID, 200, 5, true)
+	seedWorkflowRuns(b, ctx, opened.Store(), otherProjectID, 50, 5, true)
+
+	var queries atomic.Int64
+	registerWorkflowQueryCounter(b, opened.Store(), func(action sqlite.AuthorizerActionCode, arg1, arg2 string) {
+		if action == sqlite.AuthRead && (arg1 == "workflow_runs" || arg1 == "workflow_steps" || arg1 == "workflow_asks") && arg2 == "payload_json" {
+			queries.Add(1)
+		}
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	queries.Store(0)
+	for b.Loop() {
+		details, err := opened.WorkflowDetails(ctx, projectID)
+		if err != nil {
+			b.Fatalf("WorkflowDetails: %v", err)
+		}
+		if len(details) != 200 {
+			b.Fatalf("WorkflowDetails len = %d, want 200", len(details))
+		}
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(queries.Load())/float64(b.N), "queries/op")
 }
