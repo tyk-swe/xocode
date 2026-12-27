@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usererr"
@@ -34,6 +36,17 @@ func main() {
 		if req.Version != "" {
 			opts = append(opts, tui.WithVersion(req.Version))
 		}
+		opts = append(opts, tui.WithOfflineTriageBuilder(func(ctx context.Context, homeDir string, startupErr error) (tui.TriageBundle, error) {
+			bundle, err := app.BuildOfflineTriageBundle(ctx, cmp.Or(homeDir, req.HomeDir), app.TriageBundleInput{
+				BuildInfo: app.TriageBuildInfo{
+					Version: req.Version,
+				},
+			}, startupErr)
+			if err != nil {
+				return tui.TriageBundle{}, err
+			}
+			return app.TriageBundleForTUI(bundle), nil
+		}))
 		return tui.Run(ctx, req.Backend, opts...)
 	}
 

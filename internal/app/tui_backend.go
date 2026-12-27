@@ -61,7 +61,7 @@ func (b *TUIBackend) CreateThread(ctx context.Context, input tui.CreateThreadInp
 		Scratch:   input.Scratch,
 		ProjectID: input.ProjectID, Title: input.Title, GenerateTitle: input.GenerateTitle, ModelSelection: input.ModelSelection,
 		RuntimeMode: input.RuntimeMode, InteractionMode: input.InteractionMode, Worktree: worktree, Branch: input.Branch, BaseRef: input.BaseRef,
-		InitialMessage: input.InitialMessage, AttachmentPaths: input.AttachmentPaths, Source: domain.CreationSourceTUI,
+		AdditionalDirs: input.AdditionalDirs, InitialMessage: input.InitialMessage, AttachmentPaths: input.AttachmentPaths, Source: domain.CreationSourceTUI,
 	})
 }
 

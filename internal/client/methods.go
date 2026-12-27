@@ -371,6 +371,7 @@ func (c *UI) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.Th
 func (c *UI) CreateThread(ctx context.Context, input tui.CreateThreadInput) (domain.ThreadProjection, error) {
 	request := input
 	request.AttachmentPaths = absolutePaths(input.AttachmentPaths)
+	request.AdditionalDirs = absolutePaths(input.AdditionalDirs)
 	return rpc.UICreateThread.Invoke(ctx, c, request)
 }
 

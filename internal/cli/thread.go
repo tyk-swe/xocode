@@ -687,8 +687,10 @@ func newThreadOpenCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				homeDir, _ := st.effectiveHomeDir()
 				return st.cfg.tuiRunner(ctx, TUIRequest{
 					Backend:        backend,
+					HomeDir:        homeDir,
 					InitialProject: proj.Thread.ProjectID,
 					InitialThread:  proj.Thread.ID,
 					Version:        currentBuildInfo().Version,

@@ -29,6 +29,7 @@ type Option func(*cliConfig)
 
 type TUIRequest struct {
 	Backend          *client.UI
+	HomeDir          string
 	InitialProject   domain.ProjectID
 	InitialThread    domain.ThreadID
 	OpenThreadPicker bool
@@ -367,8 +368,10 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				if err != nil {
 					return err
 				}
+				homeDir, _ := st.effectiveHomeDir()
 				req := TUIRequest{
 					Backend:          backend,
+					HomeDir:          homeDir,
 					OpenThreadPicker: openPicker,
 					Version:          currentBuildInfo().Version,
 				}

@@ -28,6 +28,7 @@ type draftState struct {
 	UseWorktree     bool
 	Branch          string
 	BaseRef         string
+	AdditionalDirs  []string
 }
 
 func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
@@ -203,6 +204,7 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 		InteractionMode: m.draft.InteractionMode,
 		UseWorktree:     m.draft.UseWorktree,
 		WorktreeSet:     true,
+		AdditionalDirs:  slices.Clone(m.draft.AdditionalDirs),
 		InitialMessage:  text,
 		AttachmentPaths: draft.Files(),
 	}
@@ -214,6 +216,7 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 		m.drafts++
 		m.draft.Title = ""
 		m.draft.Branch = ""
+		m.draft.AdditionalDirs = nil
 		m.recalculateLayout()
 	}
 	origin := m.origin()

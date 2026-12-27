@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -596,6 +598,102 @@ func TestDoctorDialogTriageActionAndSlashCommand(t *testing.T) {
 		if got := m.composer.Value(); got != expectedPrompt {
 			t.Fatalf("expected composer prefilled with triage prompt %q, got %q", expectedPrompt, got)
 		}
+		if !slices.Equal(m.draft.AdditionalDirs, []string{"/tmp/xocode-triage-456"}) {
+			t.Fatalf("expected draft AdditionalDirs [/tmp/xocode-triage-456], got %v", m.draft.AdditionalDirs)
+		}
+		if !slices.Equal(m.activeAdditionalDirs(), []string{"/tmp/xocode-triage-456"}) {
+			t.Fatalf("expected activeAdditionalDirs [/tmp/xocode-triage-456], got %v", m.activeAdditionalDirs())
+		}
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		fb.mu.Lock()
+		created := append([]CreateThreadInput(nil), fb.createdInputs...)
+		fb.mu.Unlock()
+		if len(created) != 1 {
+			t.Fatalf("expected 1 CreateThread call, got %d", len(created))
+		}
+		if !created[0].Scratch || !slices.Equal(created[0].AdditionalDirs, []string{"/tmp/xocode-triage-456"}) {
+			t.Fatalf("expected scratch CreateThread with triage AdditionalDirs, got %+v", created[0])
+		}
+	})
+
+	t.Run("triage stashes active composer draft and notes it in toast", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.triageBundle = TriageBundle{
+			Dir:    "/tmp/xocode-triage-789",
+			Prompt: expectedPrompt,
+		}
+
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		const originalDraft = "in-progress work I do not want to lose"
+		m = m.withComposer(m.composer.SetValue(originalDraft))
+		m, _ = m.applyTriagePrepared(triagePreparedMsg{bundle: fb.triageBundle})
+
+		if got := m.composer.Value(); got != expectedPrompt {
+			t.Fatalf("expected triage prompt in composer, got %q", got)
+		}
+		if !strings.Contains(m.toastText, "stashed") {
+			t.Fatalf("expected toast to note stashed draft, got %q", m.toastText)
+		}
+
+		m = m.withComposer(m.composer.Reset())
+		restored, notice := m.composer.Stash()
+		if restored.Value() != originalDraft {
+			t.Fatalf("expected stashed draft %q to restore, got %q (notice=%q)", originalDraft, restored.Value(), notice)
+		}
+	})
+
+	t.Run("falls back to offline triage bundle when backend is nil or PrepareTriage fails", func(t *testing.T) {
+		t.Parallel()
+
+		offlineBundle := TriageBundle{
+			Dir:          "/tmp/xocode-triage-offline",
+			ContextPath:  "/tmp/xocode-triage-offline/diagnostic-context.md",
+			SummaryPath:  "/tmp/xocode-triage-offline/diagnostic-summary.json",
+			PlaybookPath: "/tmp/xocode-triage-offline/TRIAGE_PLAYBOOK.md",
+			PromptPath:   "/tmp/xocode-triage-offline/triage-prompt.txt",
+			Offline:      true,
+		}
+
+		var offlineCalls int
+		mNil := NewModel(nil, WithOfflineTriageBuilder(func(_ context.Context, _ string, _ error) (TriageBundle, error) {
+			offlineCalls++
+			return offlineBundle, nil
+		}))
+		defer mNil.Close()
+		mNil.after = func(time.Duration, tea.Msg) tea.Cmd { return nil }
+		mNil, _ = updateModel(t, mNil, tea.WindowSizeMsg{Width: 120, Height: 36})
+		var cmd tea.Cmd
+		mNil, cmd = mNil.startTriage()
+		mNil = drainCmds(t, mNil, cmd)
+
+		if offlineCalls != 1 {
+			t.Fatalf("expected 1 offline triage builder call for nil backend, got %d", offlineCalls)
+		}
+		assertScreen(t, mNil, []string{"Offline triage bundle", "/tmp/xocode-triage-offline", "xocode triage"}, nil)
+		if !strings.Contains(mNil.toastText, "/tmp/xocode-triage-offline") {
+			t.Fatalf("expected offline bundle dir in toast, got %q", mNil.toastText)
+		}
+
+		fb := newFakeBackend()
+		fb.triageErr = errors.New("connection refused")
+		var fallbackErr error
+		mErr := bootModel(t, fb, 120, 36)
+		defer mErr.Close()
+		mErr.offlineTriage = func(_ context.Context, _ string, startupErr error) (TriageBundle, error) {
+			fallbackErr = startupErr
+			return offlineBundle, nil
+		}
+
+		mErr = typeText(t, mErr, "/triage")
+		mErr = sendKey(t, mErr, press(tea.KeyEnter))
+		if fallbackErr == nil || !strings.Contains(fallbackErr.Error(), "connection refused") {
+			t.Fatalf("expected backend error passed to offline builder, got %v", fallbackErr)
+		}
+		assertScreen(t, mErr, []string{"Offline triage bundle", "/tmp/xocode-triage-offline", "diagnostic-context.md"}, nil)
 	})
 }
 
