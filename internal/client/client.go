@@ -41,7 +41,13 @@ const (
 	reconnectMaxBackoff     = 5 * time.Second
 	relaunchMaxAttempts     = 3
 	relaunchCooldown        = 15 * time.Second
+	sshReconnectTimeout     = 30 * time.Second
 )
+
+type sshReconnectCall struct {
+	done chan struct{}
+	err  error
+}
 
 type sshTunnel interface {
 	LocalPort() int
@@ -71,14 +77,17 @@ func currentSSHClientVersion() string {
 }
 
 type Client struct {
-	home       string
-	remote     bool
-	pathPrefix string
-	peer       *config.PeerEnvironment
-	tunnel     sshTunnel
-	http       *http.Client
-	mu         sync.RWMutex
-	endpoint   rpc.Endpoint
+	home          string
+	remote        bool
+	pathPrefix    string
+	peer          *config.PeerEnvironment
+	tunnel        sshTunnel
+	http          *http.Client
+	mu            sync.RWMutex
+	closed        bool
+	endpoint      rpc.Endpoint
+	reconnectMu   sync.Mutex
+	reconnectCall *sshReconnectCall
 
 	ensureFn       func(context.Context, string) (*Client, error)
 	nowFn          func() time.Time
@@ -215,48 +224,118 @@ func dialSSHRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, e
 	return c, nil
 }
 
-func (c *Client) ensureSSHTunnel(ctx context.Context) error {
+func (c *Client) isSSHPeer() bool {
 	c.mu.RLock()
 	peer := c.peer
-	tun := c.tunnel
 	c.mu.RUnlock()
-	if peer == nil || !peer.IsSSH() {
-		return nil
-	}
-	if tun != nil && tun.Alive() {
-		return nil
-	}
-	next, err := openSSHTunnel(ctx, ssh.TunnelOptions{
-		Target:           strings.TrimSpace(peer.SSHTarget),
-		RemoteHome:       strings.TrimSpace(peer.RemoteHome),
-		BinaryURL:        strings.TrimSpace(peer.BinaryURL),
-		ExpectedVersion:  currentSSHClientVersion(),
-		ExpectedProtocol: rpc.Version,
-	})
-	if err != nil {
+	return peer != nil && peer.IsSSH()
+}
+
+func (c *Client) ensureSSHTunnel(ctx context.Context) error {
+	return c.ensureSSHTunnelReplacing(ctx, nil)
+}
+
+func (c *Client) ensureSSHTunnelReplacing(ctx context.Context, failed sshTunnel) error {
+	for {
+		c.mu.RLock()
+		peer := c.peer
+		tun := c.tunnel
+		closed := c.closed
+		c.mu.RUnlock()
+		if closed {
+			return ErrStopped
+		}
+		if peer == nil || !peer.IsSSH() {
+			return nil
+		}
+		if tun != nil && tun.Alive() && (failed == nil || tun != failed) {
+			return nil
+		}
+
+		c.reconnectMu.Lock()
+		c.mu.RLock()
+		peer = c.peer
+		tun = c.tunnel
+		closed = c.closed
+		c.mu.RUnlock()
+		if closed {
+			c.reconnectMu.Unlock()
+			return ErrStopped
+		}
+		if peer == nil || !peer.IsSSH() {
+			c.reconnectMu.Unlock()
+			return nil
+		}
+		if tun != nil && tun.Alive() && (failed == nil || tun != failed) {
+			c.reconnectMu.Unlock()
+			return nil
+		}
+		if call := c.reconnectCall; call != nil {
+			c.reconnectMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-call.done:
+				if call.err != nil && errors.Is(call.err, context.Canceled) && ctx.Err() == nil {
+					continue
+				}
+				return call.err
+			}
+		}
+		call := &sshReconnectCall{done: make(chan struct{})}
+		c.reconnectCall = call
+		c.reconnectMu.Unlock()
+
+		reconnCtx, cancel := context.WithTimeout(ctx, sshReconnectTimeout)
+		next, err := openSSHTunnel(reconnCtx, ssh.TunnelOptions{
+			Target:           strings.TrimSpace(peer.SSHTarget),
+			RemoteHome:       strings.TrimSpace(peer.RemoteHome),
+			BinaryURL:        strings.TrimSpace(peer.BinaryURL),
+			ExpectedVersion:  currentSSHClientVersion(),
+			ExpectedProtocol: rpc.Version,
+		})
+		cancel()
+
+		if err == nil {
+			remote := next.Remote()
+			ep := rpc.Endpoint{
+				Host:    "127.0.0.1",
+				Scheme:  "http",
+				Port:    next.LocalPort(),
+				Token:   remote.Token,
+				PID:     remote.PID,
+				Version: remote.Version,
+			}
+			if ep.Version == 0 {
+				ep.Version = rpc.Version
+			}
+			c.mu.Lock()
+			if c.closed {
+				c.mu.Unlock()
+				_ = next.Close()
+				err = ErrStopped
+			} else {
+				old := c.tunnel
+				hc := c.http
+				c.tunnel = next
+				c.endpoint = ep
+				c.mu.Unlock()
+				if hc != nil {
+					hc.CloseIdleConnections()
+				}
+				if old != nil {
+					_ = old.Close()
+				}
+			}
+		}
+
+		c.reconnectMu.Lock()
+		call.err = err
+		close(call.done)
+		c.reconnectCall = nil
+		c.reconnectMu.Unlock()
 		return err
 	}
-	remote := next.Remote()
-	ep := rpc.Endpoint{
-		Host:    "127.0.0.1",
-		Scheme:  "http",
-		Port:    next.LocalPort(),
-		Token:   remote.Token,
-		PID:     remote.PID,
-		Version: remote.Version,
-	}
-	if ep.Version == 0 {
-		ep.Version = rpc.Version
-	}
-	c.mu.Lock()
-	old := c.tunnel
-	c.tunnel = next
-	c.endpoint = ep
-	c.mu.Unlock()
-	if old != nil {
-		_ = old.Close()
-	}
-	return nil
 }
 
 func (c *Client) DialPeerProxy(ctx context.Context, peerIdentifier string) (*Client, error) {
@@ -341,6 +420,7 @@ func (c *Client) connect(ctx context.Context) error {
 
 func (c *Client) Close() {
 	c.mu.Lock()
+	c.closed = true
 	hc := c.http
 	tun := c.tunnel
 	c.tunnel = nil
@@ -364,10 +444,32 @@ func (c *Client) serverToken() string {
 }
 
 func (c *Client) Request(ctx context.Context, path string, data []byte) (io.ReadCloser, error) {
+	if c.isSSHPeer() {
+		if err := c.ensureSSHTunnel(ctx); err != nil {
+			return nil, err
+		}
+	}
 	c.mu.RLock()
 	e := c.endpoint
+	tun := c.tunnel
 	c.mu.RUnlock()
-	return c.request(ctx, e, path, data)
+	body, err := c.request(ctx, e, path, data)
+	if err == nil || !c.isSSHPeer() || ctx.Err() != nil || !isSSHReconnectableError(err) {
+		return body, err
+	}
+	if reconnErr := c.ensureSSHTunnelReplacing(ctx, tun); reconnErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	if !domain.IsIdempotentPeerRead(path) && !isDialError(err) {
+		return nil, err
+	}
+	c.mu.RLock()
+	refreshed := c.endpoint
+	c.mu.RUnlock()
+	return c.request(ctx, refreshed, path, data)
 }
 
 func (c *Client) request(ctx context.Context, e rpc.Endpoint, path string, data []byte) (io.ReadCloser, error) {
@@ -426,11 +528,36 @@ func formatTransportError(err error) error {
 	return &transportError{msg: "Unable to reach the xocode server", err: err}
 }
 
+func isDialError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+func isSSHReconnectableError(err error) bool {
+	return isDialError(err) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (c *Client) openEventStream(ctx context.Context, path string) (io.ReadCloser, int64, error) {
+	if c.isSSHPeer() {
+		if err := c.ensureSSHTunnel(ctx); err != nil {
+			return nil, 0, err
+		}
+	}
 	c.mu.RLock()
 	e := c.endpoint
+	tun := c.tunnel
 	c.mu.RUnlock()
 	res, err := c.requestResponse(ctx, e, path, nil)
+	if err != nil && c.isSSHPeer() && ctx.Err() == nil && isSSHReconnectableError(err) {
+		if reconnErr := c.ensureSSHTunnelReplacing(ctx, tun); reconnErr == nil {
+			c.mu.RLock()
+			refreshed := c.endpoint
+			c.mu.RUnlock()
+			res, err = c.requestResponse(ctx, refreshed, path, nil)
+		} else if ctx.Err() != nil {
+			return nil, 0, ctx.Err()
+		}
+	}
 	if err != nil {
 		return nil, 0, err
 	}

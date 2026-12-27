@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -24,9 +25,135 @@ import (
 )
 
 const (
-	peerProbeTimeout  = 5 * time.Second
-	peerRevokeTimeout = 5 * time.Second
+	peerLoopbackProbeTimeout      = 3 * time.Second
+	peerRemoteProbeTimeout        = 10 * time.Second
+	peerProbeRetryDelay           = 500 * time.Millisecond
+	peerRevokeTimeout             = 5 * time.Second
+	singleURLPeerRetryMaxAttempts = 3
+	singleURLPeerRetryBaseBackoff = 200 * time.Millisecond
+	singleURLPeerRetryMaxBackoff  = 1 * time.Second
+
+	PeerStreamErrorTrailer          = "X-Xocode-Stream-Error"
+	PeerStreamDisconnectedEventType = "peer.disconnected"
 )
+
+var (
+	peerProbeRetryBackoff = peerProbeRetryDelay
+	peerSingleURLBackoff  = singleURLPeerRetryBaseBackoff
+)
+
+type peerStreamDisconnectEvent struct {
+	Type  string `json:"type"`
+	Error string `json:"error"`
+}
+
+func isLoopbackPeerURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func peerProbeTimeoutForURL(rawURL string) time.Duration {
+	if isLoopbackPeerURL(rawURL) {
+		return peerLoopbackProbeTimeout
+	}
+	return peerRemoteProbeTimeout
+}
+
+func isDialTransportError(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+func isTLSError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	var recordErr tls.RecordHeaderError
+	if errors.As(err, &unknownAuth) || errors.As(err, &hostErr) || errors.As(err, &certInvalid) || errors.As(err, &recordErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "TLS fingerprint mismatch") || strings.Contains(err.Error(), "no TLS certificate")
+}
+
+func isTransientPeerTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || isTLSError(err) {
+		return false
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if errors.Is(urlErr.Err, context.Canceled) || isTLSError(urlErr.Err) {
+			return false
+		}
+	}
+	var op *net.OpError
+	if errors.As(err, &op) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func waitWithContext(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func nextPeerRetryBackoff(current, limit time.Duration) time.Duration {
+	if current <= 0 {
+		return limit
+	}
+	next := current * 2
+	if limit > 0 && next > limit {
+		return limit
+	}
+	return next
+}
+
+func isIdempotentPeerTool(req domain.PeerMCPCallInput) bool {
+	name := strings.ToLower(strings.TrimSpace(req.ToolName))
+	for _, suffix := range []string{"_list", "_read", "_get", "_status", "_diff", "_search", "_inspect", "_summary"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	if len(req.Arguments) == 0 {
+		return false
+	}
+	var args map[string]any
+	if err := json.Unmarshal(req.Arguments, &args); err != nil {
+		return false
+	}
+	if v, ok := args["clientRequestId"].(string); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	if v, ok := args["idempotencyKey"].(string); ok && strings.TrimSpace(v) != "" {
+		return true
+	}
+	return false
+}
 
 type peerRPCResponse[T any] struct {
 	Code  string `json:"Code,omitempty"`
@@ -152,7 +279,7 @@ func probeCandidateURLs(
 	if len(candidates) == 0 {
 		return "", PeerInfo{}, fmt.Errorf("no candidate peer URLs configured")
 	}
-	probeCtx, cancel := context.WithTimeout(ctx, peerProbeTimeout)
+	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	hc := newPeerHTTPClient(tlsFingerprint, insecureSkipVerify)
@@ -164,7 +291,9 @@ func probeCandidateURLs(
 		wg.Add(1)
 		go func(idx int, target string) {
 			defer wg.Done()
-			info, _, err := callPeerRPC[struct{}, PeerInfo](probeCtx, hc, target, token, "PeerInfo", struct{}{})
+			candidateCtx, candidateCancel := context.WithTimeout(probeCtx, peerProbeTimeoutForURL(target))
+			defer candidateCancel()
+			info, _, err := callPeerRPC[struct{}, PeerInfo](candidateCtx, hc, target, token, "PeerInfo", struct{}{})
 			results <- peerProbeAttempt{index: idx, url: target, info: info, err: err}
 		}(i, candidate)
 	}
@@ -340,8 +469,15 @@ func (a *App) probeStoredPeerLink(ctx context.Context, link domain.PeerLink) (do
 		link.UpdatedAt = now
 		return link, nil
 	}
+	urls := orderedProbeURLs(link)
 	now := time.Now().UTC()
-	activeURL, info, probeErr := probeCandidateURLs(ctx, orderedProbeURLs(link), token, link.TLSFingerprint, link.InsecureSkipVerify)
+	activeURL, info, probeErr := probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
+	if probeErr != nil && ctx.Err() == nil {
+		if waitErr := waitWithContext(ctx, peerProbeRetryBackoff); waitErr == nil {
+			now = time.Now().UTC()
+			activeURL, info, probeErr = probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
+		}
+	}
 	if probeErr != nil {
 		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
 		link.Status = domain.PeerLinkStatusUnreachable
@@ -505,9 +641,33 @@ func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (
 
 	remaining := slices.DeleteFunc(orderedProbeURLs(link), func(u string) bool { return u == primaryURL })
 	if len(remaining) == 0 {
-		now := time.Now().UTC()
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, callErr.Error())
+		if ctx.Err() == nil && isTransientPeerTransportError(callErr) && (isDialTransportError(callErr) || isIdempotentPeerTool(req)) {
+			delay := peerSingleURLBackoff
+			for attempt := 1; attempt < singleURLPeerRetryMaxAttempts; attempt++ {
+				if waitErr := waitWithContext(ctx, delay); waitErr != nil {
+					return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, waitErr)
+				}
+				delay = nextPeerRetryBackoff(delay, singleURLPeerRetryMaxBackoff)
+				res, status, callErr = callPeerRPC[domain.PeerMCPCallInput, domain.PeerMCPCallResult](ctx, hc, primaryURL, token, "PeerMCPCall", callInput)
+				if callErr == nil {
+					return res, nil
+				}
+				if status != 0 {
+					return domain.PeerMCPCallResult{}, callErr
+				}
+				if ctx.Err() != nil || !isTransientPeerTransportError(callErr) || (!isDialTransportError(callErr) && !isIdempotentPeerTool(req)) {
+					break
+				}
+			}
+		}
+		if ctx.Err() == nil {
+			now := time.Now().UTC()
+			_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, callErr.Error())
+		}
 		return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, callErr)
+	}
+	if !isDialTransportError(callErr) && !isIdempotentPeerTool(req) {
+		return domain.PeerMCPCallResult{}, callErr
 	}
 	fallbackURL, info, probeErr := probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
 	now := time.Now().UTC()
@@ -581,7 +741,7 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath string, r *
 	resp, err := doProxy(targetURL)
 	if err != nil {
 		remaining := slices.DeleteFunc(orderedProbeURLs(link), func(u string) bool { return u == targetURL })
-		if len(remaining) > 0 {
+		if len(remaining) > 0 && (isDialTransportError(err) || domain.IsIdempotentPeerRead(subPath)) {
 			fallbackURL, info, probeErr := probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
 			if probeErr == nil {
 				now := time.Now().UTC()
@@ -591,6 +751,29 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath string, r *
 				)
 				resp, err = doProxy(fallbackURL)
 			}
+		} else if ctx.Err() == nil && isTransientPeerTransportError(err) && (isDialTransportError(err) || domain.IsIdempotentPeerRead(subPath)) {
+			delay := peerSingleURLBackoff
+			for attempt := 1; attempt < singleURLPeerRetryMaxAttempts; attempt++ {
+				if waitErr := waitWithContext(ctx, delay); waitErr != nil {
+					err = waitErr
+					break
+				}
+				delay = nextPeerRetryBackoff(delay, singleURLPeerRetryMaxBackoff)
+				resp, err = doProxy(targetURL)
+				if err == nil {
+					break
+				}
+				if ctx.Err() != nil || !isTransientPeerTransportError(err) || (!isDialTransportError(err) && !domain.IsIdempotentPeerRead(subPath)) {
+					break
+				}
+			}
+			if err != nil && ctx.Err() == nil {
+				now := time.Now().UTC()
+				_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+			}
+		} else if ctx.Err() == nil {
+			now := time.Now().UTC()
+			_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
 		}
 	}
 	if err != nil {
@@ -604,16 +787,41 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath string, r *
 			w.Header().Add(k, v)
 		}
 	}
+	isNDJSON := strings.Contains(resp.Header.Get("Content-Type"), "ndjson")
+	if isNDJSON {
+		w.Header().Add("Trailer", PeerStreamErrorTrailer)
+	}
 	w.WriteHeader(resp.StatusCode)
-	if flusher, ok := w.(http.Flusher); ok && strings.Contains(resp.Header.Get("Content-Type"), "ndjson") {
+	if flusher, ok := w.(http.Flusher); ok && isNDJSON {
 		buf := make([]byte, 4096)
+		wroteBytes := false
+		endsWithNewline := true
 		for {
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
+				wroteBytes = true
+				endsWithNewline = buf[n-1] == '\n'
 				_, _ = w.Write(buf[:n])
 				flusher.Flush()
 			}
 			if readErr != nil {
+				if ctx.Err() == nil && (!errors.Is(readErr, io.EOF) || (wroteBytes && !endsWithNewline)) {
+					errMsg := readErr.Error()
+					if errors.Is(readErr, io.EOF) {
+						errMsg = "unexpected EOF on upstream NDJSON stream"
+					}
+					if wroteBytes && !endsWithNewline {
+						_, _ = w.Write([]byte("\n"))
+					}
+					if line, marshalErr := json.Marshal(peerStreamDisconnectEvent{
+						Type:  PeerStreamDisconnectedEventType,
+						Error: errMsg,
+					}); marshalErr == nil {
+						_, _ = w.Write(append(line, '\n'))
+						flusher.Flush()
+					}
+					w.Header().Set(PeerStreamErrorTrailer, errMsg)
+				}
 				break
 			}
 		}

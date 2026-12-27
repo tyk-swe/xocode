@@ -2,6 +2,7 @@ package domain
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -65,4 +66,65 @@ type PeerMCPCallResult struct {
 	Content           string          `json:"content,omitempty"`
 	StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
 	IsError           bool            `json:"isError,omitempty"`
+}
+
+func IsIdempotentPeerRead(subPath string) bool {
+	base, _, _ := strings.Cut(strings.TrimPrefix(subPath, "/"), "?")
+	switch base {
+	case "status",
+		"events",
+		"Config",
+		"ConfigForEdit",
+		"PeerInfo",
+		"ListPeerLinks",
+		"ListPairingTokens",
+		"ListExternalMCPTokens",
+		"ExternalMCPURL",
+		"ListProjects",
+		"ListThreads",
+		"GetThread",
+		"LoadSnapshot",
+		"DiffThread",
+		"DiffCheckpoint",
+		"InspectHealth",
+		"UsageLimits",
+		"UsageReport",
+		"ShowProject",
+		"Search",
+		"Suggest",
+		"SlashCommands",
+		"ProbeProvider",
+		"ProbeProviders",
+		"DiscoverAllProviderModels",
+		"DiscoverProviderModelsFor",
+		"ListFavoriteModels",
+		"ListACPRegistryAgents",
+		"ListNativeSessions",
+		"ListPermissionRules",
+		"ListWorkflowRuns",
+		"WorkflowRun",
+		"OpenWorkflowAsks",
+		"FindWorkflowWait",
+		"ResolveProject",
+		"TraceSummary",
+		"ListMCPServers",
+		"GetMCPServer",
+		"GetMCPOAuthStatus",
+		"UIGetThread",
+		"UIDiffThread",
+		"UIDiffCheckpoint",
+		"UIListProviders",
+		"UIDiscoverProviderModels",
+		"UIListWorkflows",
+		"UIListWorkflowDefs",
+		"ListProjectToolApprovals",
+		"ExportThreadHandoff",
+		"PrepareProviderLogin",
+		"WaitEffects",
+		"WaitForSentMessage",
+		"WaitThread":
+		return true
+	default:
+		return false
+	}
 }
