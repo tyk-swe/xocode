@@ -90,6 +90,7 @@ type Model struct {
 	canvas                     *lipgloss.Canvas
 	defaultConfig              config.Config
 	initialProject             domain.ProjectID
+	initialDraft               *DraftOverrides
 	focused                    bool
 	getenv                     func(string) string
 	notifications              notificationState
@@ -247,6 +248,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		canvas:             lipgloss.NewCanvas(120, 36),
 		defaultConfig:      defCfg,
 		initialProject:     cfg.initialProject,
+		initialDraft:       cloneDraftOverrides(cfg.initialDraft),
 		focused:            true,
 		getenv:             cfg.getenv,
 		activeThreadID:     cfg.initialThread,
@@ -1042,6 +1044,7 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 		}
 	}
 	if m.activeThreadID != "" {
+		m.initialDraft = nil
 		var loadCmd tea.Cmd
 		m, loadCmd = m.startThreadLoad(m.activeThreadID)
 		cmds = append(cmds, loadCmd)

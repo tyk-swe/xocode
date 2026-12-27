@@ -113,6 +113,7 @@ func (m *Model) enterDraftMode() tea.Cmd {
 	m.timeline = m.timeline.Clear()
 	*m = m.syncComposerHistory(nil)
 	m.drafts++
+	m.initialDraft = nil
 	m.resetDraftStateForProject(preservedProjectID)
 	scan := m.syncWorkspaceRoot()
 	m.recalculateLayout()
@@ -144,11 +145,56 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 		InteractionMode: intMode,
 		UseWorktree:     choices.Worktree(def.UseWorktree, project != nil && project.DefaultUseWorktree, nil),
 	}
+	if m.initialDraft != nil {
+		m.applyDraftOverrides(*m.initialDraft, project)
+	}
 	m.syncDraftProviderDefaults()
 	m.bumpDomain(domainThreadProj)
 }
 
-func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
+func (m *Model) applyDraftOverrides(ov DraftOverrides, project *domain.Project) {
+	if ov.Scratch {
+		m.draft.Scratch = true
+		m.draft.ProjectID = ""
+		m.draft.UseWorktree = false
+		m.draft.Branch = ""
+		m.draft.BaseRef = ""
+	}
+	if ov.ProviderID != "" || strings.TrimSpace(ov.Model) != "" || len(ov.Options) > 0 {
+		selection := m.draftSelectionWithExplicit(project, domain.ModelSelection{
+			InstanceID: ov.ProviderID,
+			Model:      ov.Model,
+			Options:    ov.Options,
+		})
+		m.draft.ProviderID = selection.InstanceID
+		m.draft.Model = selection.Model
+		m.draft.Options = selection.Options
+	}
+	if domain.ValidRuntimeMode(ov.RuntimeMode) {
+		m.draft.RuntimeMode = ov.RuntimeMode
+	}
+	if domain.ValidInteractionMode(ov.InteractionMode) {
+		m.draft.InteractionMode = ov.InteractionMode
+	}
+	if !m.draft.Scratch {
+		if ov.Worktree != nil {
+			m.draft.UseWorktree = *ov.Worktree
+		} else if strings.TrimSpace(ov.Branch) != "" || strings.TrimSpace(ov.BaseRef) != "" {
+			m.draft.UseWorktree = true
+		}
+		if branch := strings.TrimSpace(ov.Branch); branch != "" {
+			m.draft.Branch = branch
+		}
+		if baseRef := strings.TrimSpace(ov.BaseRef); baseRef != "" {
+			m.draft.BaseRef = baseRef
+		}
+	}
+	if len(ov.AdditionalDirs) > 0 {
+		m.draft.AdditionalDirs = slices.Clone(ov.AdditionalDirs)
+	}
+}
+
+func (m Model) draftSelectionWithExplicit(project *domain.Project, explicit domain.ModelSelection) domain.ModelSelection {
 	ids := make([]domain.ProviderInstanceID, len(m.providers))
 	available := make([]domain.ProviderInstanceID, 0, len(m.providers))
 	for i, p := range m.providers {
@@ -157,7 +203,11 @@ func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
 			available = append(available, p.InstanceID)
 		}
 	}
-	return choices.DefaultModelWithAvailability(m.defaultConfig, project, ids, available)
+	return choices.ModelWithAvailability(m.defaultConfig, project, explicit, ids, available)
+}
+
+func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
+	return m.draftSelectionWithExplicit(project, domain.ModelSelection{})
 }
 
 func (m *Model) syncDraftProviderDefaults() {
@@ -167,7 +217,15 @@ func (m *Model) syncDraftProviderDefaults() {
 	if m.findProvider(m.draft.ProviderID) != nil {
 		return
 	}
-	selection := m.draftDefaults(m.findProject(m.draft.ProjectID))
+	var explicit domain.ModelSelection
+	if m.initialDraft != nil {
+		explicit = domain.ModelSelection{
+			InstanceID: m.initialDraft.ProviderID,
+			Model:      m.initialDraft.Model,
+			Options:    m.initialDraft.Options,
+		}
+	}
+	selection := m.draftSelectionWithExplicit(m.findProject(m.draft.ProjectID), explicit)
 	m.draft.ProviderID, m.draft.Model, m.draft.Options = selection.InstanceID, selection.Model, selection.Options
 	m.bumpDomain(domainThreadProj)
 }
@@ -211,6 +269,7 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
 	}
+	m.initialDraft = nil
 	if background {
 		m.draftMode = true
 		m.drafts++
