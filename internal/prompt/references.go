@@ -1,17 +1,140 @@
 package prompt
 
 import (
+	"bytes"
 	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
+
+const (
+	maxFileLineRangeLines = 500
+	maxDirectoryEntries   = 100
+	binarySampleBytes     = 8192
+)
+
+var SkippedDirs = []string{".git", "node_modules", "vendor", ".xocode", "dist", "build"}
+
+var lineRangeSuffixPattern = regexp.MustCompile(`^[Ll]?(-?\d+)(?:-(?:[Ll]?(-?\d+))?)?$`)
+
+type LineRange struct {
+	Start int
+	End   int
+}
+
+func ParseFileLineRange(raw string) (string, *LineRange, error) {
+	idx := strings.LastIndexByte(raw, '#')
+	if idx <= 0 {
+		return raw, nil, nil
+	}
+	base, suffix := raw[:idx], raw[idx+1:]
+	matches := lineRangeSuffixPattern.FindStringSubmatch(suffix)
+	if matches == nil {
+		return raw, nil, nil
+	}
+	start, err := strconv.Atoi(matches[1])
+	if err != nil || start < 1 {
+		return "", nil, fmt.Errorf("invalid line range %q: start line must be >= 1", suffix)
+	}
+	var end int
+	switch {
+	case matches[2] != "":
+		parsedEnd, err := strconv.Atoi(matches[2])
+		if err != nil || parsedEnd < 1 {
+			return "", nil, fmt.Errorf("invalid line range %q: end line must be >= 1", suffix)
+		}
+		if parsedEnd < start {
+			return "", nil, fmt.Errorf("invalid line range %q: end line %d is before start line %d", suffix, parsedEnd, start)
+		}
+		end = parsedEnd
+	case strings.HasSuffix(suffix, "-"):
+		end = 0
+	default:
+		end = start
+	}
+	return base, &LineRange{Start: start, End: end}, nil
+}
+
+func FormatFileLineRange(absPath string, r LineRange) (string, error) {
+	if r.Start < 1 {
+		return "", fmt.Errorf("invalid line range: start line must be >= 1")
+	}
+	if r.End != 0 && r.End < r.Start {
+		return "", fmt.Errorf("invalid line range: end line %d is before start line %d", r.End, r.Start)
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return "", err
+	}
+	if bytes.IndexByte(data[:min(len(data), binarySampleBytes)], 0) >= 0 {
+		return "", fmt.Errorf("cannot read line range from binary file %s", absPath)
+	}
+	if len(data) == 0 {
+		return "", fmt.Errorf("line %d exceeds file length (0 lines) in %s", r.Start, absPath)
+	}
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	trimmed := strings.TrimSuffix(normalized, "\n")
+	lines := strings.Split(trimmed, "\n")
+	total := len(lines)
+	if r.Start > total {
+		return "", fmt.Errorf("line %d exceeds file length (%d lines) in %s", r.Start, total, absPath)
+	}
+	end := r.End
+	if end == 0 || end > total {
+		end = total
+	}
+	if end-r.Start+1 > maxFileLineRangeLines {
+		end = r.Start + maxFileLineRangeLines - 1
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "File %s (lines %d-%d)", absPath, r.Start, end)
+	for lineNum := r.Start; lineNum <= end; lineNum++ {
+		fmt.Fprintf(&b, "\n%d: %s", lineNum, lines[lineNum-1])
+	}
+	return b.String(), nil
+}
+
+func FormatDirectoryRef(absPath string) (string, error) {
+	entries, err := os.ReadDir(absPath)
+	if err != nil {
+		return "", err
+	}
+	visible := make([]string, 0, min(len(entries), maxDirectoryEntries))
+	total := 0
+	for _, entry := range entries {
+		if entry.IsDir() && slices.Contains(SkippedDirs, entry.Name()) {
+			continue
+		}
+		total++
+		if len(visible) >= maxDirectoryEntries {
+			continue
+		}
+		name := entry.Name()
+		if entry.IsDir() {
+			name += "/"
+		}
+		visible = append(visible, name)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Directory %s", absPath)
+	for _, name := range visible {
+		b.WriteByte('\n')
+		b.WriteString(name)
+	}
+	if total > maxDirectoryEntries {
+		fmt.Fprintf(&b, "\n... (%d more entries)", total-maxDirectoryEntries)
+	}
+	return b.String(), nil
+}
 
 type References struct {
 	Files, Threads, Projects, Models, PRs, Skills, Expand, Quotes, Comments []string

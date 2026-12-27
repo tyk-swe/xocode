@@ -283,11 +283,26 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 		parts = append(parts, text)
 	}
 	for _, name := range refs.Files {
-		file, err := resolveWorkspaceFile(w, name)
+		ref, err := resolveWorkspaceFile(w, name)
 		if err != nil {
 			return "", err
 		}
-		parts = append(parts, "File "+file)
+		switch {
+		case ref.isDir:
+			formatted, err := prompt.FormatDirectoryRef(ref.path)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, formatted)
+		case ref.lineRange != nil:
+			formatted, err := prompt.FormatFileLineRange(ref.path, *ref.lineRange)
+			if err != nil {
+				return "", err
+			}
+			parts = append(parts, formatted)
+		default:
+			parts = append(parts, "File "+ref.path)
+		}
 	}
 	if len(refs.Threads) > 0 {
 		threads, err := a.ListThreads(ctx, ThreadFilter{IncludeArchived: true})
@@ -375,31 +390,79 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 	return strings.Join(parts, "\n\n"), nil
 }
 
-func resolveWorkspaceFile(w workspace, name string) (string, error) {
-	if filepath.IsAbs(name) {
-		if info, err := os.Stat(name); err != nil || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("file %q not found", name)
+type resolvedWorkspaceRef struct {
+	path      string
+	isDir     bool
+	lineRange *prompt.LineRange
+}
+
+func resolveWorkspaceFile(w workspace, name string) (resolvedWorkspaceRef, error) {
+	rawPath, lineRange, err := prompt.ParseFileLineRange(name)
+	if err != nil {
+		return resolvedWorkspaceRef{}, err
+	}
+	cleanName := strings.TrimRight(rawPath, "/")
+	if cleanName == "" && strings.HasPrefix(rawPath, "/") {
+		cleanName = "/"
+	}
+	checkCandidate := func(candidate string) (resolvedWorkspaceRef, bool, error) {
+		info, err := os.Stat(candidate)
+		if err != nil {
+			return resolvedWorkspaceRef{}, false, nil
 		}
-		return name, nil
+		if info.IsDir() {
+			if lineRange != nil {
+				return resolvedWorkspaceRef{}, true, fmt.Errorf("cannot specify a line range for directory %q", name)
+			}
+			return resolvedWorkspaceRef{path: candidate, isDir: true}, true, nil
+		}
+		if info.Mode().IsRegular() {
+			return resolvedWorkspaceRef{path: candidate, lineRange: lineRange}, true, nil
+		}
+		return resolvedWorkspaceRef{}, false, nil
 	}
-	primary := filepath.Join(w.dir, name)
-	if info, err := os.Stat(primary); err == nil && info.Mode().IsRegular() {
-		return primary, nil
+	if filepath.IsAbs(cleanName) {
+		ref, matched, err := checkCandidate(cleanName)
+		if err != nil {
+			return resolvedWorkspaceRef{}, err
+		}
+		if matched {
+			return ref, nil
+		}
+		return resolvedWorkspaceRef{}, fmt.Errorf("file %q not found", name)
 	}
+	primary := filepath.Join(w.dir, filepath.FromSlash(cleanName))
+	if ref, matched, err := checkCandidate(primary); err != nil {
+		return resolvedWorkspaceRef{}, err
+	} else if matched {
+		return ref, nil
+	}
+	slashName := filepath.ToSlash(cleanName)
 	for _, dir := range w.additionalDirs {
-		candidate := filepath.Join(dir, name)
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-			return candidate, nil
+		candidate := filepath.Join(dir, filepath.FromSlash(cleanName))
+		if ref, matched, err := checkCandidate(candidate); err != nil {
+			return resolvedWorkspaceRef{}, err
+		} else if matched {
+			return ref, nil
 		}
-		prefix := filepath.Base(dir) + "/"
-		if rel, ok := strings.CutPrefix(filepath.ToSlash(name), prefix); ok && rel != "" {
+		base := filepath.Base(dir)
+		if slashName == base {
+			if ref, matched, err := checkCandidate(dir); err != nil {
+				return resolvedWorkspaceRef{}, err
+			} else if matched {
+				return ref, nil
+			}
+		}
+		if rel, ok := strings.CutPrefix(slashName, base+"/"); ok && rel != "" {
 			candidate = filepath.Join(dir, filepath.FromSlash(rel))
-			if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
-				return candidate, nil
+			if ref, matched, err := checkCandidate(candidate); err != nil {
+				return resolvedWorkspaceRef{}, err
+			} else if matched {
+				return ref, nil
 			}
 		}
 	}
-	return "", fmt.Errorf("file %q not found", primary)
+	return resolvedWorkspaceRef{}, fmt.Errorf("file %q not found", primary)
 }
 
 func (a *App) prIdentity(ctx context.Context, w workspace, raw string) (forge.PullRequestIdentity, error) {

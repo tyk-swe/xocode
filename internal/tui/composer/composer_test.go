@@ -764,3 +764,104 @@ func TestPendingRedactedPillsResolveFailAndUndoInPlace(t *testing.T) {
 		t.Fatal("expected no more redacted pills to undo")
 	}
 }
+
+func TestMentionCompletesDirectoryAndLineRangesAndKeepsScanFilesRegularOnly(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	for name, content := range map[string]string{
+		"internal/app.go":         "line1\nline2\nline3\nline4\nline5\n",
+		"internal/sub/helper.go":  "package sub\n",
+		"node_modules/ignored.js": "ignored\n",
+	} {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	scanned := composer.ScanFiles(root)
+	for _, entry := range scanned {
+		if strings.HasSuffix(entry, "/") {
+			t.Fatalf("ScanFiles must return regular files only, got directory %q in %v", entry, scanned)
+		}
+	}
+
+	dirModel := typeText(rooted(newModel(), root), "inspect @internal/sub/")
+	dirPopup := ansi.Strip(strings.Join(dirModel.Popup(80, dirModel.PopupHeight(10)), "\n"))
+	if !strings.Contains(dirPopup, "internal/sub/") {
+		t.Fatalf("expected internal/sub/ in popup, got:\n%s", dirPopup)
+	}
+	dirModel, _ = dirModel.Accept()
+	if got := dirModel.Value(); got != "inspect @internal/sub/ " {
+		t.Fatalf("unexpected directory chip display %q", got)
+	}
+	dirExpanded := dirModel.Draft().Text()
+	wantDirHeader := "Directory " + filepath.Join(root, "internal", "sub")
+	if !strings.Contains(dirExpanded, wantDirHeader) || !strings.Contains(dirExpanded, "helper.go") {
+		t.Fatalf("expected formatted directory ref in %q", dirExpanded)
+	}
+
+	for _, tc := range []struct {
+		query  string
+		suffix string
+		want   string
+	}{
+		{query: "check @internal/app.go#L2-L4", suffix: "#L2-L4", want: "File " + filepath.Join(root, "internal", "app.go") + " (lines 2-4)\n2: line2\n3: line3\n4: line4"},
+		{query: "check @internal/app.go#2-3", suffix: "#2-3", want: "File " + filepath.Join(root, "internal", "app.go") + " (lines 2-3)\n2: line2\n3: line3"},
+	} {
+		m := typeText(rooted(newModel(), root), tc.query)
+		popup := ansi.Strip(strings.Join(m.Popup(80, m.PopupHeight(10)), "\n"))
+		if !strings.Contains(popup, "internal/app.go") || strings.Contains(popup, "internal/") && !strings.Contains(popup, "internal/app.go") {
+			t.Fatalf("expected file match for %q, got:\n%s", tc.query, popup)
+		}
+		for _, row := range m.Popup(80, m.PopupHeight(10)) {
+			stripped := strings.TrimSpace(strings.Trim(ansi.Strip(row), "┃"))
+			if strings.HasSuffix(stripped, "/") {
+				t.Fatalf("line-range query %q must exclude directories, got row %q", tc.query, stripped)
+			}
+		}
+		m, _ = m.Accept()
+		wantDisplay := "check @internal/app.go" + tc.suffix + " "
+		if got := m.Value(); got != wantDisplay {
+			t.Fatalf("display for %q = %q, want %q", tc.query, got, wantDisplay)
+		}
+		if got := m.Draft().Text(); got != "check "+tc.want+" " {
+			t.Fatalf("expanded text for %q = %q, want %q", tc.query, got, "check "+tc.want+" ")
+		}
+	}
+}
+
+func TestMentionCompletesDirectoriesFromAdditionalDirsWithPrefix(t *testing.T) {
+	t.Parallel()
+	primary := workspace(t, "main.go")
+	extraParent := t.TempDir()
+	backend := filepath.Join(extraParent, "backend")
+	apiDir := filepath.Join(backend, "api")
+	if err := os.MkdirAll(apiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(apiDir, "handler.go"), []byte("package api\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, scan := newModel().SetRoots(primary, []string{backend})
+	if scan != nil {
+		m, _ = m.Update(scan())
+	}
+	m = typeText(m, "review @backend/api/")
+	popup := ansi.Strip(strings.Join(m.Popup(80, m.PopupHeight(10)), "\n"))
+	if !strings.Contains(popup, "backend/api/") {
+		t.Fatalf("expected prefixed additional-dir directory in popup, got:\n%s", popup)
+	}
+	m, _ = m.Accept()
+	if got := m.Value(); got != "review @backend/api/ " {
+		t.Fatalf("unexpected display %q", got)
+	}
+	expanded := m.Draft().Text()
+	if !strings.Contains(expanded, "Directory "+apiDir) || !strings.Contains(expanded, "handler.go") {
+		t.Fatalf("expected external directory ref for %q, got %q", apiDir, expanded)
+	}
+}

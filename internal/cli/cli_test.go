@@ -3463,6 +3463,37 @@ func TestThreadContextReachesProviderAndKeepsLiteralPrompt(t *testing.T) {
 	if len(sent) != 2 || !strings.Contains(sent[1].Message.Text, created.Thread.ID.Link()) || !strings.Contains(sent[1].Message.Text, "mock/"+model) || sent[1].ModelSelection.Model != calls[0].ModelSelection.Model {
 		t.Fatalf("incorrect reference dispatch %+v", sent)
 	}
+
+	subDir := filepath.Join(repo, "sub")
+	check.NoError(t, os.MkdirAll(subDir, 0o755), "create subdir")
+	check.NoError(t, os.WriteFile(filepath.Join(subDir, "item.go"), []byte("package sub\n"), 0o600), "create subdir file")
+	check.NoError(t, os.WriteFile(filepath.Join(repo, "app.txt"), []byte("alpha\nbeta\ngamma\n"), 0o600), "write multiline app.txt")
+
+	mustRunCLI(t, home, nil, "thread", "send", id, "--ref-file", "sub/", "--ref-file", "app.txt#L1-L2")
+	sent = adapter.StartCalls()
+	if len(sent) != 3 {
+		t.Fatalf("got %d turns, want 3", len(sent))
+	}
+	refText := sent[2].Message.Text
+	for _, want := range []string{
+		"Directory " + subDir,
+		"item.go",
+		"File " + filepath.Join(repo, "app.txt") + " (lines 1-2)\n1: alpha\n2: beta",
+	} {
+		if !strings.Contains(refText, want) {
+			t.Fatalf("missing %q in %q", want, refText)
+		}
+	}
+	if strings.Contains(refText, "3: gamma") {
+		t.Fatalf("line outside requested range reached provider in %q", refText)
+	}
+
+	if _, _, err := runCLI(t, home, nil, "thread", "send", id, "--ref-file", "app.txt#L5-L2"); err == nil {
+		t.Fatal("inverted line range dispatched")
+	}
+	if _, _, err := runCLI(t, home, nil, "thread", "send", id, "--ref-file", "sub/#L1-L2"); err == nil {
+		t.Fatal("directory with line range dispatched")
+	}
 }
 
 func TestScheduleCLIAndSharedStoreSurviveRestart(t *testing.T) {

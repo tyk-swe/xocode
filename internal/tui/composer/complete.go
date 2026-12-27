@@ -5,6 +5,7 @@ import (
 	"context"
 	"io/fs"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,8 +27,6 @@ const (
 	PopupRows       = 10
 )
 
-var skippedDirs = []string{".git", "node_modules", "vendor", ".xocode", "dist", "build"}
-
 type popupKind uint8
 
 const (
@@ -37,12 +36,14 @@ const (
 )
 
 type popup struct {
-	choices  []prompt.Choice
-	kind     popupKind
-	commands []keymap.Command
-	files    []string
-	token    string
-	cursor   int
+	choices     []prompt.Choice
+	kind        popupKind
+	commands    []keymap.Command
+	files       []string
+	token       string
+	lineRange   *prompt.LineRange
+	rangeSuffix string
+	cursor      int
 }
 
 func (p popup) size() int {
@@ -151,12 +152,29 @@ func (m Model) Complete() Model {
 			return m.Reference(choice.Label, choice.Text)
 		}
 		file := m.popup.files[index]
+		lineRange := m.popup.lineRange
+		rangeSuffix := m.popup.rangeSuffix
 		m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
 		absPath, ok := m.filePaths[file]
 		if !ok {
-			absPath = filepath.Join(m.root, file)
+			absPath = filepath.Join(m.root, filepath.FromSlash(strings.TrimSuffix(file, "/")))
 		}
-		m = m.insertPaste(paste{label: "@" + file, text: "File " + absPath})
+		label := "@" + file
+		text := "File " + absPath
+		switch {
+		case strings.HasSuffix(file, "/"):
+			if formatted, err := prompt.FormatDirectoryRef(absPath); err == nil {
+				text = formatted
+			} else {
+				text = "Directory " + absPath
+			}
+		case lineRange != nil:
+			if formatted, err := prompt.FormatFileLineRange(absPath, *lineRange); err == nil {
+				label = "@" + file + rangeSuffix
+				text = formatted
+			}
+		}
+		m = m.insertPaste(paste{label: label, text: text})
 		m.input.InsertString(" ")
 		return m.sync()
 	default:
@@ -185,11 +203,28 @@ func (m Model) sync() Model {
 				choices = append(choices, choice)
 			}
 		}
+		var lineRange *prompt.LineRange
+		var rangeSuffix string
 		if token[0] == '@' {
-			names = append(names, matchFiles(m.files, token[1:])...)
+			query := token[1:]
+			base, parsedRange, err := prompt.ParseFileLineRange(query)
+			if err == nil {
+				lineRange = parsedRange
+				if lineRange != nil {
+					rangeSuffix = query[len(base):]
+				}
+				names = append(names, matchFiles(m.files, base, lineRange != nil)...)
+			}
 		}
 		if len(names) > 0 {
-			m.popup = popup{kind: popupFiles, files: names, choices: choices, token: token}
+			m.popup = popup{
+				kind:        popupFiles,
+				files:       names,
+				choices:     choices,
+				token:       token,
+				lineRange:   lineRange,
+				rangeSuffix: rangeSuffix,
+			}
 		}
 	}
 	if m.popup.kind == previous.kind && previous.cursor < m.popup.size() {
@@ -264,11 +299,21 @@ func matchCommands(input string, catalog []keymap.Command) []keymap.Command {
 	return append(exact, rest...)
 }
 
-func matchFiles(files []string, query string) []string {
-	if query == "" {
-		return files[:min(len(files), PopupRows)]
+func matchFiles(files []string, query string, excludeDirs bool) []string {
+	candidates := files
+	if excludeDirs {
+		filtered := make([]string, 0, len(files))
+		for _, f := range files {
+			if !strings.HasSuffix(f, "/") {
+				filtered = append(filtered, f)
+			}
+		}
+		candidates = filtered
 	}
-	matches := fuzzy.Find(query, files)
+	if query == "" {
+		return candidates[:min(len(candidates), PopupRows)]
+	}
+	matches := fuzzy.Find(query, candidates)
 	found := make([]string, min(len(matches), PopupRows))
 	for i := range found {
 		found[i] = matches[i].Str
@@ -330,37 +375,74 @@ func additionalDirPrefixes(dirs []string) []string {
 	return prefixes
 }
 
-func scanWorkspaceFiles(root string, additionalDirs []string, limit int) ([]string, map[string]string) {
-	if len(additionalDirs) == 0 {
-		if root == "" {
-			return nil, nil
+func parentDirs(files []string) []string {
+	seen := make(map[string]struct{})
+	var dirs []string
+	for _, rel := range files {
+		for dir := path.Dir(rel); dir != "." && dir != "/" && dir != ""; dir = path.Dir(dir) {
+			entry := dir + "/"
+			if _, ok := seen[entry]; ok {
+				break
+			}
+			seen[entry] = struct{}{}
+			dirs = append(dirs, entry)
 		}
-		return scanFiles(root, limit), nil
 	}
-	var files []string
+	slices.Sort(dirs)
+	return dirs
+}
+
+func scanWorkspaceFiles(root string, additionalDirs []string, limit int) ([]string, map[string]string) {
+	if root == "" && len(additionalDirs) == 0 {
+		return nil, nil
+	}
+	var entries []string
 	paths := make(map[string]string)
+	scannedFiles := 0
 	if root != "" {
 		primary := scanFiles(root, limit)
-		files = append(files, primary...)
+		scannedFiles += len(primary)
+		primaryDirs := parentDirs(primary)
+		group := make([]string, 0, len(primary)+len(primaryDirs))
 		for _, rel := range primary {
+			group = append(group, rel)
 			paths[rel] = filepath.Join(root, filepath.FromSlash(rel))
 		}
+		for _, dir := range primaryDirs {
+			group = append(group, dir)
+			paths[dir] = filepath.Join(root, filepath.FromSlash(strings.TrimSuffix(dir, "/")))
+		}
+		slices.Sort(group)
+		entries = append(entries, group...)
 	}
 	prefixes := additionalDirPrefixes(additionalDirs)
 	for i, dir := range additionalDirs {
-		remaining := limit - len(files)
+		remaining := limit - scannedFiles
 		if remaining <= 0 {
 			break
 		}
 		extra := scanFiles(dir, remaining)
+		scannedFiles += len(extra)
 		prefix := prefixes[i]
+		extraDirs := parentDirs(extra)
+		group := make([]string, 0, len(extra)+len(extraDirs)+1)
+		rootEntry := prefix + "/"
+		group = append(group, rootEntry)
+		paths[rootEntry] = dir
 		for _, rel := range extra {
 			display := prefix + "/" + rel
-			files = append(files, display)
+			group = append(group, display)
 			paths[display] = filepath.Join(dir, filepath.FromSlash(rel))
 		}
+		for _, relDir := range extraDirs {
+			display := prefix + "/" + relDir
+			group = append(group, display)
+			paths[display] = filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(relDir, "/")))
+		}
+		slices.Sort(group)
+		entries = append(entries, group...)
 	}
-	return files, paths
+	return entries, paths
 }
 
 func scanFiles(root string, limit int) []string {
@@ -373,7 +455,7 @@ func scanFiles(root string, limit int) []string {
 			return nil
 		}
 		if entry.IsDir() {
-			if path != root && slices.Contains(skippedDirs, entry.Name()) {
+			if path != root && slices.Contains(prompt.SkippedDirs, entry.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
