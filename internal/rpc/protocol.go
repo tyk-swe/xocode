@@ -32,6 +32,7 @@ type Endpoint struct {
 	PID            int
 	Version        int
 	TLSFingerprint string `json:",omitempty"`
+	PublicURL      string `json:",omitempty"`
 }
 
 func RunPath(home, name string) string { return filepath.Join(home, config.RunDirName, name) }

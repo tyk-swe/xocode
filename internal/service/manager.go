@@ -27,29 +27,33 @@ const (
 type Runner func(ctx context.Context, name string, args ...string) ([]byte, error)
 
 type Options struct {
-	Platform      string
-	HomeDir       string
-	BinaryPath    string
-	ServiceDir    string
-	Host          string
-	Port          int
-	Protected     bool
-	OOMScoreAdj   int
-	SkipSystemCtl bool
-	Run           Runner
+	Platform           string
+	HomeDir            string
+	BinaryPath         string
+	ServiceDir         string
+	Host               string
+	Port               int
+	TailscaleServe     bool
+	TailscaleServePort int
+	Protected          bool
+	OOMScoreAdj        int
+	SkipSystemCtl      bool
+	Run                Runner
 }
 
 type Spec struct {
-	Platform    string
-	HomeDir     string
-	BinaryPath  string
-	EnvFile     string
-	LogPath     string
-	Host        string
-	Port        int
-	Protected   bool
-	OOMScoreAdj int
-	EnvVars     map[string]string
+	Platform           string
+	HomeDir            string
+	BinaryPath         string
+	EnvFile            string
+	LogPath            string
+	Host               string
+	Port               int
+	TailscaleServe     bool
+	TailscaleServePort int
+	Protected          bool
+	OOMScoreAdj        int
+	EnvVars            map[string]string
 }
 
 type Info struct {
@@ -130,16 +134,18 @@ func buildSpec(o Options) (Spec, error) {
 		oom = DefaultOOMScoreAdj
 	}
 	return Spec{
-		Platform:    o.effectivePlatform(),
-		HomeDir:     home,
-		BinaryPath:  bin,
-		EnvFile:     EnvPath(home),
-		LogPath:     filepath.Join(home, "run", "server.log"),
-		Host:        strings.TrimSpace(o.Host),
-		Port:        o.Port,
-		Protected:   o.Protected,
-		OOMScoreAdj: oom,
-		EnvVars:     envVars,
+		Platform:           o.effectivePlatform(),
+		HomeDir:            home,
+		BinaryPath:         bin,
+		EnvFile:            EnvPath(home),
+		LogPath:            filepath.Join(home, "run", "server.log"),
+		Host:               strings.TrimSpace(o.Host),
+		Port:               o.Port,
+		TailscaleServe:     o.TailscaleServe,
+		TailscaleServePort: o.TailscaleServePort,
+		Protected:          o.Protected,
+		OOMScoreAdj:        oom,
+		EnvVars:            envVars,
 	}, nil
 }
 
@@ -150,6 +156,12 @@ func serveArgs(spec Spec) []string {
 	}
 	if spec.Port > 0 {
 		args = append(args, "--port", strconv.Itoa(spec.Port))
+	}
+	if spec.TailscaleServe {
+		args = append(args, "--tailscale-serve")
+	}
+	if spec.TailscaleServePort > 0 {
+		args = append(args, "--tailscale-serve-port", strconv.Itoa(spec.TailscaleServePort))
 	}
 	return args
 }

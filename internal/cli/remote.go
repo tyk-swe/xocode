@@ -41,7 +41,11 @@ func newPairCmd(st *rootState) *cobra.Command {
 				ep := a.Endpoint()
 				baseURL := strings.TrimSpace(urlFlag)
 				if baseURL == "" {
-					baseURL = fmt.Sprintf("%s://%s:%d", ep.EffectiveScheme(), ep.DialHost(), ep.Port)
+					if pub := strings.TrimSpace(ep.PublicURL); pub != "" {
+						baseURL = pub
+					} else {
+						baseURL = fmt.Sprintf("%s://%s:%d", ep.EffectiveScheme(), ep.DialHost(), ep.Port)
+					}
 				}
 				linkCmd := fmt.Sprintf("xocode environment link %s --url %s --token %s",
 					cmp.Or(created.EnvLabel, "remote"), baseURL, created.Token)

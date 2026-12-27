@@ -330,6 +330,7 @@ func computePolicyLockedFields(p ManagedPolicyState, providers map[domain.Provid
 	}
 	if !p.AllowsRemoteServer() {
 		locked["server.host"] = struct{}{}
+		locked["server.tailscale_serve"] = struct{}{}
 	}
 	if !p.AllowsPairing() {
 		locked["pairing_tokens"] = struct{}{}
@@ -439,8 +440,11 @@ func (p ManagedPolicyState) Apply(cfg Config) Config {
 		}
 	}
 
-	if !p.AllowsRemoteServer() && !IsLoopbackHost(out.Server.Host) {
-		out.Server.Host = "127.0.0.1"
+	if !p.AllowsRemoteServer() {
+		if !IsLoopbackHost(out.Server.Host) {
+			out.Server.Host = "127.0.0.1"
+		}
+		out.Server.TailscaleServe = false
 	}
 	if !p.AllowsPairing() {
 		out.PairingTokens = nil
@@ -464,6 +468,9 @@ func (p ManagedPolicyState) ValidateConfigWrite(cfg Config) error {
 	}
 	if !p.AllowsRemoteServer() && !IsLoopbackHost(cfg.Server.Host) {
 		return fmt.Errorf("%w: server.host %q is disallowed by managed policy (server.allow_remote = false)", ErrPolicyViolation, cfg.Server.Host)
+	}
+	if !p.AllowsRemoteServer() && cfg.Server.TailscaleServe {
+		return fmt.Errorf("%w: server.tailscale_serve is disallowed by managed policy (server.allow_remote = false)", ErrPolicyViolation)
 	}
 	if !p.AllowsPairing() && len(cfg.PairingTokens) > 0 {
 		return fmt.Errorf("%w: pairing_tokens are disabled by managed policy (server.allow_pairing = false)", ErrPolicyViolation)

@@ -37,11 +37,13 @@ func (s *rootState) localHomeDir() (string, error) {
 
 func newServeCmd(s *rootState) *cobra.Command {
 	var (
-		hostFlag    string
-		portFlag    int
-		tlsCertFlag string
-		tlsKeyFlag  string
-		originsFlag []string
+		hostFlag               string
+		portFlag               int
+		tlsCertFlag            string
+		tlsKeyFlag             string
+		originsFlag            []string
+		tailscaleServeFlag     bool
+		tailscaleServePortFlag int
 	)
 	cmd := &cobra.Command{Use: "serve", Short: "Run the server in the foreground", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		home, err := s.localHomeDir()
@@ -49,17 +51,23 @@ func newServeCmd(s *rootState) *cobra.Command {
 			return err
 		}
 		srv, err := server.StartWithConfig(cmd.Context(), home, server.ListenConfig{
-			Host:           hostFlag,
-			Port:           portFlag,
-			TLSCertFile:    tlsCertFlag,
-			TLSKeyFile:     tlsKeyFlag,
-			AllowedOrigins: originsFlag,
+			Host:               hostFlag,
+			Port:               portFlag,
+			TLSCertFile:        tlsCertFlag,
+			TLSKeyFile:         tlsKeyFlag,
+			AllowedOrigins:     originsFlag,
+			TailscaleServe:     tailscaleServeFlag,
+			TailscaleServePort: tailscaleServePortFlag,
 		})
 		if err != nil {
 			return err
 		}
 		ep := srv.Endpoint()
-		log.Printf("xocode server ready (pid %d, %s://%s:%d)", os.Getpid(), ep.EffectiveScheme(), ep.DialHost(), ep.Port)
+		if ep.PublicURL != "" {
+			log.Printf("xocode server ready (pid %d, local %s://%s:%d, tailscale %s)", os.Getpid(), ep.EffectiveScheme(), ep.DialHost(), ep.Port, ep.PublicURL)
+		} else {
+			log.Printf("xocode server ready (pid %d, %s://%s:%d)", os.Getpid(), ep.EffectiveScheme(), ep.DialHost(), ep.Port)
+		}
 		err = srv.Wait()
 		log.Print("xocode server stopped")
 		return err
@@ -69,16 +77,20 @@ func newServeCmd(s *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&tlsCertFlag, "tls-cert", "", "Path to TLS certificate PEM file")
 	cmd.Flags().StringVar(&tlsKeyFlag, "tls-key", "", "Path to TLS private key PEM file")
 	cmd.Flags().StringSliceVar(&originsFlag, "allow-origin", nil, "Allowed HTTP Origin header values")
+	cmd.Flags().BoolVar(&tailscaleServeFlag, "tailscale-serve", false, "Manage Tailscale Serve HTTPS proxying to the local loopback listener")
+	cmd.Flags().IntVar(&tailscaleServePortFlag, "tailscale-serve-port", 0, "HTTPS port for managed Tailscale Serve (default 443)")
 	return cmd
 }
 
 func newServiceCmd(s *rootState) *cobra.Command {
 	var (
-		platformFlag   string
-		serviceDirFlag string
-		hostFlag       string
-		portFlag       int
-		noActivateFlag bool
+		platformFlag           string
+		serviceDirFlag         string
+		hostFlag               string
+		portFlag               int
+		tailscaleServeFlag     bool
+		tailscaleServePortFlag int
+		noActivateFlag         bool
 	)
 	group := &cobra.Command{
 		Use:   "service",
@@ -94,12 +106,14 @@ func newServiceCmd(s *rootState) *cobra.Command {
 			return service.Options{}, err
 		}
 		return service.Options{
-			Platform:      platformFlag,
-			HomeDir:       home,
-			ServiceDir:    serviceDirFlag,
-			Host:          hostFlag,
-			Port:          portFlag,
-			SkipSystemCtl: noActivateFlag,
+			Platform:           platformFlag,
+			HomeDir:            home,
+			ServiceDir:         serviceDirFlag,
+			Host:               hostFlag,
+			Port:               portFlag,
+			TailscaleServe:     tailscaleServeFlag,
+			TailscaleServePort: tailscaleServePortFlag,
+			SkipSystemCtl:      noActivateFlag,
 		}, nil
 	}
 
@@ -121,6 +135,8 @@ func newServiceCmd(s *rootState) *cobra.Command {
 	}
 	installCmd.Flags().StringVar(&hostFlag, "host", "", "Bind host for the background service (127.0.0.1, lan, tailscale)")
 	installCmd.Flags().IntVar(&portFlag, "port", 0, "Fixed listen port for the background service")
+	installCmd.Flags().BoolVar(&tailscaleServeFlag, "tailscale-serve", false, "Manage Tailscale Serve HTTPS proxying for the background service")
+	installCmd.Flags().IntVar(&tailscaleServePortFlag, "tailscale-serve-port", 0, "HTTPS port for managed Tailscale Serve (default 443)")
 
 	statusCmd := &cobra.Command{
 		Use:   "status",
@@ -192,6 +208,8 @@ func newServiceCmd(s *rootState) *cobra.Command {
 	}
 	protectCmd.Flags().StringVar(&hostFlag, "host", "", "Bind host for the background service")
 	protectCmd.Flags().IntVar(&portFlag, "port", 0, "Fixed listen port for the background service")
+	protectCmd.Flags().BoolVar(&tailscaleServeFlag, "tailscale-serve", false, "Manage Tailscale Serve HTTPS proxying for the background service")
+	protectCmd.Flags().IntVar(&tailscaleServePortFlag, "tailscale-serve-port", 0, "HTTPS port for managed Tailscale Serve (default 443)")
 
 	group.AddCommand(installCmd, statusCmd, restartCmd, uninstallCmd, protectCmd)
 	return group

@@ -22,7 +22,7 @@ xocode serve
 ```
 
 - `server status` and `server logs` do not start a server.
-- `serve` runs the server in the foreground and accepts `--host` (`127.0.0.1`, `lan`, `tailscale`, or an explicit IP/hostname), `--port`, `--tls-cert`, `--tls-key`, and `--allow-origin`.
+- `serve` runs the server in the foreground and accepts `--host` (`127.0.0.1`, `lan`, `tailscale`, or an explicit IP/hostname), `--port`, `--tls-cert`, `--tls-key`, `--allow-origin`, `--tailscale-serve`, and `--tailscale-serve-port`.
 - Automatic startup loads `~/.xocode/service.env` if present, then uses the launching shell's environment. After changing provider configuration or `service.env`, let active work finish and run `xocode server restart` or `xocode service restart`.
 - Stop and restart affect every client of that home.
 
@@ -31,7 +31,7 @@ xocode serve
 Install xocode as a user-level background service on Linux (systemd user unit), macOS (launchd LaunchAgent), or Windows (Task Scheduler):
 
 ```bash
-xocode service install [--host 127.0.0.1|lan|tailscale] [--port 7420]
+xocode service install [--host 127.0.0.1|lan|tailscale] [--port 7420] [--tailscale-serve] [--tailscale-serve-port 443]
 xocode service status
 xocode service restart
 xocode service protect
@@ -45,6 +45,8 @@ While runs or pull request watches are active, the server inhibits OS idle sleep
 ## Remote access, pairing, and linked environments
 
 By default, the server listens on `127.0.0.1` with authenticated HTTP. Non-loopback listeners (`--host lan`, `--host tailscale`, or an explicit non-loopback IP) require TLS and scoped bearer authentication, and reject requests without valid credentials. When an origin allowlist is set, remote requests must also include an allowed `Origin` header. When no certificate is provided, the server generates a self-signed TLS certificate (or fetches a Tailscale certificate) and advertises its SHA-256 fingerprint.
+
+Pass `--tailscale-serve` (and optionally `--tailscale-serve-port`, default `443`) to keep the xocode HTTP listener on `127.0.0.1` while managing a Tailscale Serve HTTPS proxy automatically. xocode verifies Tailscale readiness and HTTPS capability before publishing, refuses to overwrite live routes owned by other local apps, probes the published HTTPS URL for reachability and daemon identity, repairs dropped routes every 30 seconds, and removes only its own route on shutdown.
 
 Create a scoped pairing token on the host server and link it from another machine:
 

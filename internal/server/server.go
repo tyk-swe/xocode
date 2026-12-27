@@ -35,13 +35,19 @@ import (
 const maxEventReplayWindow = 200
 
 type ListenConfig struct {
-	Host              string
-	Port              int
-	TLSCertFile       string
-	TLSKeyFile        string
-	AllowedOrigins    []string
-	RequireTLS        bool
-	TailscaleResolver TailscaleResolver
+	Host                    string
+	Port                    int
+	TLSCertFile             string
+	TLSKeyFile              string
+	AllowedOrigins          []string
+	RequireTLS              bool
+	TailscaleServe          bool
+	TailscaleServePort      int
+	TailscaleResolver       TailscaleResolver
+	TailscaleRunner         TailscaleRunner
+	TailscaleTCPProbe       TailscaleTCPProbe
+	TailscaleHTTPClient     *http.Client
+	TailscaleRepairInterval time.Duration
 }
 
 type Server struct {
@@ -106,20 +112,46 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		allowedOrigins = srvCfg.AllowedOrigins
 	}
 
+	tailscaleServe := listenCfg.TailscaleServe || srvCfg.TailscaleServe
+	tailscaleServePort := listenCfg.TailscaleServePort
+	if tailscaleServePort == 0 {
+		tailscaleServePort = srvCfg.TailscaleServePort
+	}
+	if tailscaleServePort == 0 {
+		tailscaleServePort = defaultTailscaleServePort
+	}
+	if tailscaleServe && (tailscaleServePort < 1 || tailscaleServePort > 65535) {
+		return fmt.Errorf("invalid tailscale serve port %d: expected 1..65535", tailscaleServePort)
+	}
+
 	policy := s.App.Config().ManagedPolicy
-	if !policy.AllowsRemoteServer() && (strings.EqualFold(rawHost, "lan") || strings.EqualFold(rawHost, "tailscale")) {
+	if tailscaleServe && !policy.AllowsRemoteServer() {
+		return fmt.Errorf("%w: managed Tailscale Serve is disallowed by managed policy (server.allow_remote = false)", config.ErrPolicyViolation)
+	}
+	if !tailscaleServe && !policy.AllowsRemoteServer() && (strings.EqualFold(rawHost, "lan") || strings.EqualFold(rawHost, "tailscale")) {
 		return fmt.Errorf("%w: server.host %q is disallowed by managed policy (server.allow_remote = false)", config.ErrPolicyViolation, rawHost)
 	}
 
-	bindHost, advertiseHost, tailscaleDNS, err := resolveBindHost(ctx, rawHost, listenCfg.TailscaleResolver)
-	if err != nil {
-		return err
+	var (
+		bindHost      string
+		advertiseHost string
+		tailscaleDNS  string
+		err           error
+	)
+	if tailscaleServe {
+		bindHost = "127.0.0.1"
+		advertiseHost = "127.0.0.1"
+	} else {
+		bindHost, advertiseHost, tailscaleDNS, err = resolveBindHost(ctx, rawHost, listenCfg.TailscaleResolver)
+		if err != nil {
+			return err
+		}
 	}
-	remoteMode := !isLoopbackHost(bindHost) || tailscaleDNS != ""
+	remoteMode := tailscaleServe || !isLoopbackHost(bindHost) || tailscaleDNS != ""
 	if remoteMode && !policy.AllowsRemoteServer() {
 		return fmt.Errorf("%w: server.host %q resolves to non-loopback address %q which is disallowed by managed policy (server.allow_remote = false)", config.ErrPolicyViolation, rawHost, bindHost)
 	}
-	useTLS := remoteMode || listenCfg.RequireTLS || certFile != "" || keyFile != ""
+	useTLS := !tailscaleServe && (remoteMode || listenCfg.RequireTLS || certFile != "" || keyFile != "")
 
 	network := "tcp"
 	if ip := net.ParseIP(bindHost); ip != nil && ip.To4() != nil {
@@ -196,14 +228,60 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			handler.ServeHTTP(w, r.WithContext(reqCtx))
 		}),
 	}
+	stopped := make(chan error, 1)
+	go func() { stopped <- h.Serve(listener) }()
+
+	var tsManager *tailscaleServeManager
+	if tailscaleServe {
+		tsManager = newTailscaleServeManager(tailscaleServeOptions{
+			Runner:         listenCfg.TailscaleRunner,
+			ProbeTCP:       listenCfg.TailscaleTCPProbe,
+			HTTPClient:     listenCfg.TailscaleHTTPClient,
+			ServePort:      tailscaleServePort,
+			MountPath:      defaultTailscaleServeMountPath,
+			LocalPort:      endpoint.Port,
+			RepairInterval: listenCfg.TailscaleRepairInterval,
+		})
+		publicURL, tsErr := tsManager.Enable(ctx)
+		if tsErr != nil {
+			_ = h.Close()
+			<-stopped
+			return tsErr
+		}
+		if probeErr := tsManager.ProbeHTTPS(ctx, endpoint.Token, s.App.Config().EnvironmentID, allowedOrigins); probeErr != nil {
+			rollbackCtx, rollbackStop := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = tsManager.Teardown(rollbackCtx)
+			rollbackStop()
+			_ = h.Close()
+			<-stopped
+			return probeErr
+		}
+		endpoint.PublicURL = publicURL
+		s.endpoint = endpoint
+	}
+
 	if err := publish(path, endpoint); err != nil {
-		_ = listener.Close()
+		if tsManager != nil {
+			rollbackCtx, rollbackStop := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = tsManager.Teardown(rollbackCtx)
+			rollbackStop()
+		}
+		_ = h.Close()
+		<-stopped
 		return err
 	}
+
+	var repairDone chan struct{}
+	if tsManager != nil {
+		repairDone = make(chan struct{})
+		go func() {
+			defer close(repairDone)
+			tsManager.RunRepairLoop(ctx)
+		}()
+	}
+
 	go func() {
 		defer close(s.done)
-		stopped := make(chan error, 1)
-		go func() { stopped <- h.Serve(listener) }()
 		select {
 		case <-ctx.Done():
 		case err := <-stopped:
@@ -212,6 +290,19 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		}
 		shutdown, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stop()
+		if repairDone != nil {
+			select {
+			case <-repairDone:
+			case <-shutdown.Done():
+			}
+		}
+		if tsManager != nil {
+			teardownCtx, teardownStop := context.WithTimeout(shutdown, 3*time.Second)
+			if err := tsManager.Teardown(teardownCtx); err != nil {
+				log.Printf("tailscale serve teardown warning: %v", err)
+			}
+			teardownStop()
+		}
 		if err := h.Shutdown(shutdown); err != nil {
 			_ = h.Close()
 		}

@@ -238,6 +238,7 @@ enabled = true
 		"providers.claude.env.ANTHROPIC_BASE_URL",
 		"providers.codex.enabled",
 		"server.host",
+		"server.tailscale_serve",
 		"pairing_tokens",
 		"mcp.bind_address",
 		"mcp.port",
