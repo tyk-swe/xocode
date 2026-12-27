@@ -243,13 +243,12 @@ func (s *rootState) isInteractiveTTY() bool {
 }
 
 func looksLikePath(arg string) bool {
-	if strings.ContainsAny(arg, " \t\r\n") {
-		return false
-	}
 	if arg == "." || arg == ".." || strings.HasPrefix(arg, "~") || filepath.IsAbs(arg) {
 		return true
 	}
-	return strings.ContainsAny(arg, `/\`)
+	separator := strings.IndexAny(arg, `/\`)
+	space := strings.IndexAny(arg, " \t\r\n")
+	return separator >= 0 && (space < 0 || separator < space)
 }
 
 func unknownCommandError(cmd *cobra.Command, arg string) error {
@@ -306,7 +305,7 @@ func isSubcommandTypo(cmd *cobra.Command, args []string) bool {
 		return false
 	}
 	if len(args) == 1 {
-		return !strings.ContainsAny(args[0], " \t\r\n") && len(cmd.SuggestionsFor(args[0])) > 0
+		return !strings.ContainsAny(args[0], " \t\r\n")
 	}
 	return hasMatchingSubcommandSuggestion(cmd, args[0], args[1])
 }
@@ -436,7 +435,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 				}
 				return cobra.MaximumNArgs(1)(cmd, args)
 			}
-			if isSubcommandTypo(cmd, args) {
+			if !cmd.Flags().Changed("prompt") && !cmd.Flags().Changed("file") && isSubcommandTypo(cmd, args) {
 				return unknownCommandError(cmd, args[0])
 			}
 			return nil

@@ -269,17 +269,25 @@ func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, 
 	if input.UseWorktree {
 		input.Branch, input.BaseRef = m.draft.Branch, m.draft.BaseRef
 	}
+	var scan tea.Cmd
+	resetOverrides := m.initialDraft != nil
 	m.initialDraft = nil
 	if background {
 		m.draftMode = true
 		m.drafts++
-		m.draft.Title = ""
-		m.draft.Branch = ""
-		m.draft.AdditionalDirs = nil
+		if resetOverrides {
+			m.resetDraftState()
+			scan = m.syncWorkspaceRoot()
+		} else {
+			m.draft.Title = ""
+			m.draft.Branch = ""
+			m.draft.AdditionalDirs = nil
+		}
 		m.recalculateLayout()
 	}
 	origin := m.origin()
-	return m, m.createThreadCmd(input, restore{draft: draft, origin: origin, hasOrigin: true, label: input.Title}, background)
+	create := m.createThreadCmd(input, restore{draft: draft, origin: origin, hasOrigin: true, label: input.Title}, background)
+	return m, tea.Batch(create, scan)
 }
 
 func (m Model) scratchDraft(title string) (Model, tea.Cmd) {

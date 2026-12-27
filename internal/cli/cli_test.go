@@ -5971,7 +5971,7 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 
 	t.Run("path plus -p, -f prompt file, and attachment-only launch auto-start threads", func(t *testing.T) {
 		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"from path+p"}})
-		req, called, err := runRoot(repo, "--provider", "mock", "-p", "Inspect repo")
+		req, called, err := runRoot(repo, "--provider", "mock", "-p", "Inspect")
 		check.NoError(t, err, "path + -p")
 		if !called || req.InitialThread == "" {
 			t.Fatalf("expected auto-started thread for path + -p, got %+v", req)
@@ -6074,11 +6074,14 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 	})
 
 	t.Run("incompatible flag combinations and invalid values fail before TUI launch", func(t *testing.T) {
+		t.Chdir(repo)
 		cases := []struct {
 			name string
 			args []string
 			want string
 		}{
+			{name: "unknown single word", args: []string{"--provider", "mock", "unknown-command"}, want: "unknown command"},
+			{name: "missing path with spaces", args: []string{"--provider", "mock", filepath.Join(repo, "missing folder")}, want: "workspace path"},
 			{name: "continue with worktree", args: []string{"-c", "--worktree"}, want: "--continue"},
 			{name: "resume with scratch", args: []string{"-r", "--scratch"}, want: "--resume"},
 			{name: "continue with prompt", args: []string{"-c", "-p", "hi"}, want: "--continue"},

@@ -11750,6 +11750,32 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 		}
 	})
 
+	t.Run("background submit restores defaults for the next thread", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialProject(fb.projects[0].ID), WithInitialDraft(DraftOverrides{
+			RuntimeMode:     domain.RuntimeModeFullAccess,
+			InteractionMode: domain.InteractionModePlan,
+			Branch:          "isolated",
+			BaseRef:         "main",
+		}))
+		defer m.Close()
+
+		m = sendKey(t, typeText(t, m, "First task"), press('n', tea.ModAlt))
+		m = sendKey(t, typeText(t, m, "Next task"), press(tea.KeyEnter))
+		if len(fb.createdInputs) != 2 {
+			t.Fatalf("got %d threads, want two", len(fb.createdInputs))
+		}
+		first, next := fb.createdInputs[0], fb.createdInputs[1]
+		if first.RuntimeMode != domain.RuntimeModeFullAccess || first.InteractionMode != domain.InteractionModePlan || !first.UseWorktree {
+			t.Fatalf("initial thread ignored overrides: %+v", first)
+		}
+		defaults := fb.DefaultConfig().Defaults
+		if next.RuntimeMode != defaults.RuntimeMode || next.InteractionMode != defaults.InteractionMode || next.UseWorktree != defaults.UseWorktree || next.BaseRef != "" {
+			t.Fatalf("initial overrides carried over to the next thread: %+v", next)
+		}
+	})
+
 	t.Run("model-only override without provider survives provider discovery", func(t *testing.T) {
 		t.Parallel()
 		fb := newFakeBackend()

@@ -22,7 +22,9 @@ xocode -c | --continue [path] [-C <dir>]
 xocode -r [thread-id] | --resume [thread-id] [-C <dir>]
 ```
 
-Pass an initial prompt via positional text, `-p`/`--prompt`, or `-f`/`--file` (or attach files with `--attach`) to create a thread with those session overrides and open the TUI directly on the running thread. Passing session overrides without a prompt or attachment opens the TUI in draft mode with those overrides active for the initial draft only. Use `-C`/`--cd` (or a positional directory path) to target another project directory.
+Pass a prompt like `xocode "Explain the tests"` or use `-f`/`--file` to start a thread and open it in the TUI. Use `-p`/`--prompt` for a single word or text that looks like a command or path. Attaching a file with `--attach` also starts a thread.
+
+Without a prompt or attachment, session overrides apply only to the first draft, even when you send it in the background. Use `-C`/`--cd` or a positional directory path to target another project directory.
 
 Use `-c` or `--continue` to resume the most recently updated thread in the resolved project (falling back to Home draft mode when no threads exist). Use `-r <thread-id>` or `--resume <thread-id>` to jump directly into a specific thread, or bare `-r` / `--resume` (optionally with `[path]` or `-C <dir>`) to open the interactive thread picker on startup.
 
