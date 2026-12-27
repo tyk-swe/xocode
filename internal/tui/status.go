@@ -6,12 +6,37 @@ import (
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 func pill(label string, foreground, background color.Color) string {
 	return lipgloss.NewStyle().Padding(0, 1).Bold(true).Foreground(foreground).Background(background).Render(label)
+}
+
+func toolCallVisibilityLabel(mode string) string {
+	switch mode {
+	case config.ToolCallVisibilityHideSuccessful:
+		return "Failures only"
+	case config.ToolCallVisibilityHideAll:
+		return "Tools hidden"
+	case config.ToolCallVisibilityZen:
+		return "Zen"
+	default:
+		return "All tools"
+	}
+}
+
+func visibilityBadge(palette ui.Palette, mode, shortcut string) string {
+	if mode == "" || mode == config.ToolCallVisibilityShowAll {
+		return ""
+	}
+	badge := pill(toolCallVisibilityLabel(mode), palette.Warning, palette.Element)
+	if shortcut != "" {
+		badge += " " + ui.Fg(palette.Muted).Render(shortcut)
+	}
+	return badge
 }
 
 func goalPill(palette ui.Palette, goal *domain.ThreadGoal) string {

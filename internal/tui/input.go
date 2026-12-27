@@ -190,8 +190,11 @@ func (m Model) statusLine(width int) string {
 }
 
 func (m Model) statusParts(width int) (string, string) {
-	right := m.statusRight()
+	right := m.statusRight(true)
 	reserve := min(lipgloss.Width(m.statusLeft(width)), statusReserve, width/2)
+	if lipgloss.Width(strings.Join(right, "  "))+reserve+3 > width {
+		right = m.statusRight(false)
+	}
 	for len(right) > 1 && lipgloss.Width(strings.Join(right, "  "))+reserve+3 > width {
 		right = right[1:]
 	}
@@ -267,7 +270,7 @@ func (m Model) preparationPhase() string {
 	}
 }
 
-func (m Model) statusRight() []string {
+func (m Model) statusRight(includeVisibilityShortcut bool) []string {
 	palette := m.palette
 	reg := m.registry()
 	var hints []string
@@ -300,6 +303,13 @@ func (m Model) statusRight() []string {
 			label += " " + waitingKey
 		}
 		hints = append(hints, ui.Fg(palette.Warning).Render(label))
+	}
+	shortcut := ""
+	if includeVisibilityShortcut {
+		shortcut = reg.ShortcutFor(keymap.TranscriptVisibility)
+	}
+	if badge := visibilityBadge(palette, m.toolCallVisibility, shortcut); badge != "" {
+		hints = append(hints, badge)
 	}
 	if cmdKey := reg.ShortcutFor(keymap.CommandsOpen); cmdKey != "" {
 		hints = append(hints, keyHint(palette, cmdKey, "commands"))
