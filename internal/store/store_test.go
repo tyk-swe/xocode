@@ -3769,3 +3769,132 @@ func BenchmarkSyncThreadSearchDocs(b *testing.B) {
 		})
 	}
 }
+
+func TestWorkflowListStepsByRunsAndQueryPlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	ws := s.Workflows()
+	now := time.Now().UTC()
+
+	emptySteps, err := ws.ListStepsByRuns(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListStepsByRuns(nil): %v", err)
+	}
+	if len(emptySteps) != 0 {
+		t.Fatalf("ListStepsByRuns(nil) len = %d, want 0", len(emptySteps))
+	}
+
+	projA := domain.NewProjectID()
+	projB := domain.NewProjectID()
+	runA1 := domain.WorkflowRunID("run-a1")
+	runA2 := domain.WorkflowRunID("run-a2")
+	runB1 := domain.WorkflowRunID("run-b1")
+
+	for _, run := range []domain.WorkflowRun{
+		{ID: runA1, ProjectID: projA, WorkflowName: "wf", Status: domain.WorkflowRunCompleted, StartedAt: now, UpdatedAt: now},
+		{ID: runA2, ProjectID: projA, WorkflowName: "wf", Status: domain.WorkflowRunCompleted, StartedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second)},
+		{ID: runB1, ProjectID: projB, WorkflowName: "wf", Status: domain.WorkflowRunCompleted, StartedAt: now.Add(2 * time.Second), UpdatedAt: now.Add(2 * time.Second)},
+	} {
+		if err := ws.UpsertRun(ctx, run); err != nil {
+			t.Fatalf("UpsertRun(%s): %v", run.ID, err)
+		}
+	}
+
+	seedSteps := []domain.WorkflowStep{
+		{ID: "step-b", WorkflowRunID: runA1, Ordinal: 1, Name: "second-b", Kind: domain.WorkflowStepShell, Status: domain.WorkflowStepCompleted, Result: map[string]any{"count": 42}, UpdatedAt: now},
+		{ID: "step-a", WorkflowRunID: runA1, Ordinal: 1, Name: "second-a", Kind: domain.WorkflowStepShell, Status: domain.WorkflowStepCompleted, UpdatedAt: now},
+		{ID: "step-0", WorkflowRunID: runA1, Ordinal: 0, Name: "first", Kind: domain.WorkflowStepShell, Status: domain.WorkflowStepCompleted, UpdatedAt: now},
+		{ID: "step-a2", WorkflowRunID: runA2, Ordinal: 0, Name: "only", Kind: domain.WorkflowStepShell, Status: domain.WorkflowStepCompleted, UpdatedAt: now},
+		{ID: "step-b1", WorkflowRunID: runB1, Ordinal: 0, Name: "other-project", Kind: domain.WorkflowStepShell, Status: domain.WorkflowStepCompleted, UpdatedAt: now},
+	}
+	for _, step := range seedSteps {
+		if err := ws.UpsertStep(ctx, step); err != nil {
+			t.Fatalf("UpsertStep(%s): %v", step.ID, err)
+		}
+	}
+
+	got, err := ws.ListStepsByRuns(ctx, []domain.WorkflowRunID{runA2, runA1})
+	if err != nil {
+		t.Fatalf("ListStepsByRuns: %v", err)
+	}
+	wantIDs := []domain.WorkflowStepID{"step-0", "step-a", "step-b", "step-a2"}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("ListStepsByRuns len = %d, want %d", len(got), len(wantIDs))
+	}
+	for i, wantID := range wantIDs {
+		if got[i].ID != wantID {
+			t.Fatalf("ListStepsByRuns[%d].ID = %s, want %s", i, got[i].ID, wantID)
+		}
+	}
+	resMap, ok := got[2].Result.(map[string]any)
+	if !ok {
+		t.Fatalf("step-b Result = %T(%v), want map[string]any", got[2].Result, got[2].Result)
+	}
+	countVal, ok := resMap["count"].(json.Number)
+	if !ok || countVal.String() != "42" {
+		t.Fatalf("step-b Result[count] = %T(%v), want json.Number(42)", resMap["count"], resMap["count"])
+	}
+
+	const chunkedRuns = workflowStepsBatchSize + 20
+	chunkRunIDs := make([]domain.WorkflowRunID, chunkedRuns)
+	if err := s.WithTx(ctx, func(tx *Tx) error {
+		txWS := tx.Workflows()
+		for i := range chunkedRuns {
+			id := domain.NewWorkflowRunID()
+			chunkRunIDs[i] = id
+			if err := txWS.UpsertRun(ctx, domain.WorkflowRun{
+				ID:           id,
+				ProjectID:    projA,
+				WorkflowName: "wf-chunk",
+				Status:       domain.WorkflowRunCompleted,
+				StartedAt:    now.Add(time.Duration(i) * time.Millisecond),
+				UpdatedAt:    now.Add(time.Duration(i) * time.Millisecond),
+			}); err != nil {
+				return err
+			}
+			if err := txWS.UpsertStep(ctx, domain.WorkflowStep{
+				ID:            domain.NewWorkflowStepID(),
+				WorkflowRunID: id,
+				Ordinal:       0,
+				Name:          "step-0",
+				Kind:          domain.WorkflowStepShell,
+				Status:        domain.WorkflowStepCompleted,
+				UpdatedAt:     now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed chunked runs: %v", err)
+	}
+	chunkedSteps, err := ws.ListStepsByRuns(ctx, chunkRunIDs)
+	if err != nil {
+		t.Fatalf("ListStepsByRuns(%d runs): %v", chunkedRuns, err)
+	}
+	if len(chunkedSteps) != chunkedRuns {
+		t.Fatalf("ListStepsByRuns(%d runs) len = %d, want %d", chunkedRuns, len(chunkedSteps), chunkedRuns)
+	}
+
+	planLines, err := queryRows(
+		ctx, s.DB(), "explain list steps by runs query",
+		func(r rowScanner) (string, error) {
+			var id, parent, notused int
+			var detail string
+			return detail, r.Scan(&id, &parent, &notused, &detail)
+		},
+		"EXPLAIN QUERY PLAN "+listStepsByRunsQuery(2),
+		string(runA1), string(runA2),
+	)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	planText := strings.Join(planLines, "\n")
+	if !strings.Contains(planText, "idx_workflow_steps_run") {
+		t.Fatalf("expected query plan to use idx_workflow_steps_run, got:\n%s", planText)
+	}
+	if strings.Contains(planText, "SCAN ") {
+		t.Fatalf("expected query plan to avoid table scans, got:\n%s", planText)
+	}
+}

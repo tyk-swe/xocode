@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -159,6 +160,36 @@ func (s *WorkflowStore) ListSteps(ctx context.Context, runID domain.WorkflowRunI
 		"SELECT payload_json FROM workflow_steps WHERE workflow_run_id = ? ORDER BY ordinal ASC, step_id ASC",
 		string(runID),
 	)
+}
+
+const workflowStepsBatchSize = 500
+
+func listStepsByRunsQuery(count int) string {
+	return "SELECT payload_json FROM workflow_steps WHERE workflow_run_id IN (" + placeholders(count) + ") ORDER BY workflow_run_id ASC, ordinal ASC, step_id ASC"
+}
+
+func (s *WorkflowStore) ListStepsByRuns(ctx context.Context, runIDs []domain.WorkflowRunID) ([]domain.WorkflowStep, error) {
+	if len(runIDs) == 0 {
+		return nil, nil
+	}
+	var out []domain.WorkflowStep
+	for chunk := range slices.Chunk(runIDs, workflowStepsBatchSize) {
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = string(id)
+		}
+		steps, err := queryRows(
+			ctx, s.exec, "workflow store list steps by runs",
+			scanJSON(domain.DecodeJSONWithNumbers[domain.WorkflowStep]),
+			listStepsByRunsQuery(len(chunk)),
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, steps...)
+	}
+	return out, nil
 }
 
 func (s *WorkflowStore) UpsertAsk(ctx context.Context, ask domain.WorkflowAsk) error {

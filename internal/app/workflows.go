@@ -100,33 +100,57 @@ func (a *App) SubscribeWorkflows(buffer int) (<-chan workflow.Event, func()) {
 }
 
 func (a *App) WorkflowDetails(ctx context.Context, projectID domain.ProjectID) ([]workflow.RunDetail, error) {
-	runs, err := a.ListWorkflowRuns(ctx, projectID, "")
+	var (
+		runs        []domain.WorkflowRun
+		pendingAsks []domain.WorkflowAsk
+		steps       []domain.WorkflowStep
+	)
+	err := a.store.ReadTx(ctx, func(tx *store.Tx) error {
+		ws := tx.Workflows()
+		var err error
+		runs, err = ws.ListRuns(ctx, store.WorkflowRunFilter{ProjectID: projectID})
+		if err != nil {
+			return err
+		}
+		if len(runs) == 0 {
+			return nil
+		}
+		if projectID != "" {
+			pendingAsks, err = ws.ListProjectPendingAsks(ctx, projectID)
+		} else {
+			pendingAsks, err = ws.ListPendingAsks(ctx, "")
+		}
+		if err != nil {
+			return err
+		}
+		runIDs := make([]domain.WorkflowRunID, len(runs))
+		for i, run := range runs {
+			runIDs[i] = run.ID
+		}
+		steps, err = ws.ListStepsByRuns(ctx, runIDs)
+		return err
+	})
 	if err != nil {
 		return nil, err
 	}
 	if len(runs) == 0 {
 		return []workflow.RunDetail{}, nil
 	}
-	pendingAsks, err := a.workflows.ListOpenAsks(ctx, "")
-	if err != nil {
-		return nil, err
-	}
 	asksByRun := make(map[domain.WorkflowRunID][]domain.WorkflowAsk, len(pendingAsks))
 	for _, ask := range pendingAsks {
 		asksByRun[ask.WorkflowRunID] = append(asksByRun[ask.WorkflowRunID], ask)
 	}
-	wfStore := a.store.Workflows()
-	overviews := make([]workflow.RunDetail, 0, len(runs))
-	for _, run := range runs {
-		steps, err := wfStore.ListSteps(ctx, run.ID)
-		if err != nil {
-			return nil, err
-		}
-		overviews = append(overviews, workflow.RunDetail{
+	stepsByRun := make(map[domain.WorkflowRunID][]domain.WorkflowStep, len(runs))
+	for _, step := range steps {
+		stepsByRun[step.WorkflowRunID] = append(stepsByRun[step.WorkflowRunID], step)
+	}
+	overviews := make([]workflow.RunDetail, len(runs))
+	for i, run := range runs {
+		overviews[i] = workflow.RunDetail{
 			Run:   run,
-			Steps: steps,
+			Steps: stepsByRun[run.ID],
 			Asks:  asksByRun[run.ID],
-		})
+		}
 	}
 	return overviews, nil
 }
