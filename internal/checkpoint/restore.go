@@ -22,11 +22,20 @@ type RestoreOption func(*restoreConfig)
 
 type restoreConfig struct {
 	excludePaths []string
+	currentRef   string
 }
 
 func WithRestoreExcludePaths(paths ...string) RestoreOption {
 	return func(c *restoreConfig) {
 		c.excludePaths = append(c.excludePaths, paths...)
+	}
+}
+
+// WithRestoreCurrentRef supplies a ref that already captures the current working tree.
+// Callers must ensure no workspace edits occur between capturing ref and calling RestoreRef.
+func WithRestoreCurrentRef(ref string) RestoreOption {
+	return func(c *restoreConfig) {
+		c.currentRef = ref
 	}
 }
 
@@ -123,6 +132,11 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 	}
 
 	cfg := resolveRestoreConfig(opts)
+	if cfg.currentRef != "" {
+		if err := validateRefArg(cfg.currentRef); err != nil {
+			return err
+		}
+	}
 
 	timeout := s.commandTimeout()
 	dirs, err := resolveRepoDirs(ctx, repoDir, timeout)
@@ -151,7 +165,10 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 		return err
 	}
 	for _, sub := range subTargets {
-		subCfg := restoreConfig{excludePaths: sub.excludes}
+		subCfg := restoreConfig{
+			excludePaths: sub.excludes,
+			currentRef:   cfg.currentRef,
+		}
 		if err := s.restoreRepo(ctx, sub.dir, sub.commonDir, sub.dir, sub.commitOID, subCfg, timeout); err != nil {
 			return err
 		}
@@ -161,7 +178,7 @@ func (s *Store) RestoreRef(ctx context.Context, repoDir, targetRef string, opts 
 
 func (s *Store) restoreRepo(ctx context.Context, repoRoot, commonDir, workspaceDir, commitOID string, cfg restoreConfig, timeout time.Duration) error {
 	allExcludes := normalizeRelativeExcludes(slices.Concat(cfg.excludePaths, s.privateExcludes(repoRoot)))
-	plan, ok, err := s.planTargetedRestore(ctx, repoRoot, commonDir, commitOID, allExcludes, timeout)
+	plan, ok, err := s.planTargetedRestore(ctx, repoRoot, commonDir, commitOID, cfg, allExcludes, timeout)
 	if err != nil {
 		return err
 	}
@@ -174,11 +191,79 @@ func (s *Store) restoreRepo(ctx context.Context, repoRoot, commonDir, workspaceD
 func (s *Store) planTargetedRestore(
 	ctx context.Context,
 	repoRoot, commonDir, commitOID string,
+	cfg restoreConfig,
 	allExcludes []string,
 	timeout time.Duration,
 ) (*targetedRestorePlan, bool, error) {
 	if isSparseCheckout(ctx, repoRoot, timeout) {
 		return nil, false, nil
+	}
+
+	diffRaw, ok, err := s.diffForTargetedRestore(ctx, repoRoot, commonDir, commitOID, cfg, allExcludes, timeout)
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		return nil, false, nil
+	}
+
+	plan, ok := parseDiffTreeForTargetedRestore(diffRaw, allExcludes, maxTargetedRestorePaths)
+	if !ok {
+		return nil, false, nil
+	}
+
+	for _, relPath := range plan.toDelete {
+		fullPath, safe := safeRepoChildPath(repoRoot, relPath)
+		if !safe {
+			return nil, false, nil
+		}
+		info, statErr := os.Lstat(fullPath)
+		if statErr == nil && info.IsDir() {
+			return nil, false, nil
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return nil, false, nil
+		}
+	}
+	for _, relPath := range plan.toRestore {
+		fullPath, safe := safeRepoChildPath(repoRoot, relPath)
+		if !safe {
+			return nil, false, nil
+		}
+		if info, statErr := os.Lstat(fullPath); statErr == nil && info.IsDir() {
+			return nil, false, nil
+		}
+	}
+
+	return plan, true, nil
+}
+
+func (s *Store) diffForTargetedRestore(
+	ctx context.Context,
+	repoRoot, commonDir, commitOID string,
+	cfg restoreConfig,
+	allExcludes []string,
+	timeout time.Duration,
+) ([]byte, bool, error) {
+	if cfg.currentRef != "" && len(cfg.excludePaths) == 0 {
+		currentCommitOID, ok, err := resolveCommitRef(ctx, repoRoot, cfg.currentRef, timeout)
+		if err != nil && isContextError(err) {
+			return nil, false, err
+		}
+		if err == nil && ok {
+			diffRes, diffErr := runGit(ctx, gitExecOptions{
+				op:      "restore.plan.diff-tree",
+				dir:     repoRoot,
+				args:    []string{"--no-optional-locks", "diff-tree", "--raw", "-r", "-z", "--no-renames", currentCommitOID, commitOID},
+				timeout: timeout,
+			})
+			if diffErr == nil {
+				return diffRes.stdout, true, nil
+			}
+			if isContextError(diffErr) {
+				return nil, false, diffErr
+			}
+		}
 	}
 
 	headOID, headExists, err := resolveHeadCommit(ctx, repoRoot, timeout)
@@ -224,36 +309,7 @@ func (s *Store) planTargetedRestore(
 	if err != nil {
 		return nil, false, nil
 	}
-
-	plan, ok := parseDiffTreeForTargetedRestore(diffRes.stdout, allExcludes, maxTargetedRestorePaths)
-	if !ok {
-		return nil, false, nil
-	}
-
-	for _, relPath := range plan.toDelete {
-		fullPath, safe := safeRepoChildPath(repoRoot, relPath)
-		if !safe {
-			return nil, false, nil
-		}
-		info, statErr := os.Lstat(fullPath)
-		if statErr == nil && info.IsDir() {
-			return nil, false, nil
-		}
-		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-			return nil, false, nil
-		}
-	}
-	for _, relPath := range plan.toRestore {
-		fullPath, safe := safeRepoChildPath(repoRoot, relPath)
-		if !safe {
-			return nil, false, nil
-		}
-		if info, statErr := os.Lstat(fullPath); statErr == nil && info.IsDir() {
-			return nil, false, nil
-		}
-	}
-
-	return plan, true, nil
+	return diffRes.stdout, true, nil
 }
 
 func parseDiffTreeForTargetedRestore(raw []byte, excludePaths []string, limit int) (*targetedRestorePlan, bool) {

@@ -712,7 +712,11 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 				if ref, refErr := checkpoint.RedoRefName(string(proj.Thread.ID)); refErr == nil {
 					redoRef = domain.CheckpointRef(ref)
 				}
-				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref)); err != nil {
+				var restoreOpts []checkpoint.RestoreOption
+				if redoRef != "" {
+					restoreOpts = append(restoreOpts, checkpoint.WithRestoreCurrentRef(string(redoRef)))
+				}
+				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref), restoreOpts...); err != nil {
 					return failOrCancel("workspace restore failed", err)
 				}
 			} else {
@@ -721,7 +725,11 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 					return failOrCancel("pre-rollback redo snapshot failed", err)
 				}
 				redoRef = domain.CheckpointRef(captured.Ref)
-				if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref)); err != nil {
+				var restoreOpts []checkpoint.RestoreOption
+				if redoRef != "" {
+					restoreOpts = append(restoreOpts, checkpoint.WithRestoreCurrentRef(string(redoRef)))
+				}
+				if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref), restoreOpts...); err != nil {
 					return failOrCancel("workspace restore failed", err)
 				}
 			}

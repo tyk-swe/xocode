@@ -153,6 +153,11 @@ func (s *Store) RestoreRefMulti(ctx context.Context, repos []RepoTarget, targetR
 	}
 
 	cfg := resolveRestoreConfig(opts)
+	if cfg.currentRef != "" {
+		if err := validateRefArg(cfg.currentRef); err != nil {
+			return err
+		}
+	}
 	timeout := s.commandTimeout()
 	type plannedRepoRestore struct {
 		repo     RepoTarget
@@ -184,7 +189,10 @@ func (s *Store) RestoreRefMulti(ctx context.Context, repos []RepoTarget, targetR
 	for _, item := range planned {
 		var repoOpts []RestoreOption
 		if len(item.excludes) > 0 {
-			repoOpts = []RestoreOption{WithRestoreExcludePaths(item.excludes...)}
+			repoOpts = append(repoOpts, WithRestoreExcludePaths(item.excludes...))
+		}
+		if cfg.currentRef != "" {
+			repoOpts = append(repoOpts, WithRestoreCurrentRef(cfg.currentRef))
 		}
 		if err := s.RestoreRef(ctx, item.repo.Dir, targetRef, repoOpts...); err != nil {
 			return fmt.Errorf("checkpoint restore repo %q: %w", item.repo.Name, err)
