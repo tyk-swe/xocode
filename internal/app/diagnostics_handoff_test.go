@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -314,5 +316,503 @@ func TestPruneNowTraceSummaryAndOTLPExport(t *testing.T) {
 	}
 	if len(tuiReport.HealthIssues) != len(report.HealthIssues) {
 		t.Fatalf("expected DoctorReportForTUI to preserve HealthIssues (%v), got %v", report.HealthIssues, tuiReport.HealthIssues)
+	}
+}
+
+func makeHeavyTraceProjection(
+	projectID domain.ProjectID,
+	threadID domain.ThreadID,
+	baseTime time.Time,
+	msgPayload string,
+	toolOutput string,
+	diffPayload string,
+) domain.ThreadProjection {
+	runID := domain.NewRunID()
+	attemptID := domain.NewRunAttemptID()
+	reqAt := baseTime
+	startAt := baseTime.Add(50 * time.Millisecond)
+	doneAt := baseTime.Add(350 * time.Millisecond)
+	toolStart := baseTime.Add(100 * time.Millisecond)
+	toolDone := baseTime.Add(220 * time.Millisecond)
+
+	return domain.ThreadProjection{
+		UpdatedAt: doneAt,
+		Thread: domain.AppThread{
+			ID:                 threadID,
+			ProjectID:          projectID,
+			Title:              "bench-thread-" + string(threadID),
+			ProviderInstanceID: "mock",
+			ModelSelection: domain.ModelSelection{
+				InstanceID: "mock",
+				Model:      "mock-model",
+			},
+			CreatedAt: reqAt,
+			UpdatedAt: doneAt,
+		},
+		Runs: []domain.Run{{
+			ID:                 runID,
+			ThreadID:           threadID,
+			Ordinal:            1,
+			ProviderInstanceID: "mock",
+			ModelSelection: domain.ModelSelection{
+				InstanceID: "mock",
+				Model:      "mock-model",
+				Options:    map[string]any{"reasoning": "high"},
+			},
+			Status:        domain.RunStatusCompleted,
+			ExecutedModel: "mock-model-v2",
+			RequestedAt:   reqAt,
+			StartedAt:     &startAt,
+			CompletedAt:   &doneAt,
+		}},
+		Attempts: []domain.RunAttempt{{
+			ID:     attemptID,
+			RunID:  runID,
+			Status: domain.RunAttemptStatusCompleted,
+		}},
+		ProviderTurns: []domain.ProviderTurn{{
+			ID:           domain.NewProviderTurnID(),
+			RunAttemptID: &attemptID,
+			Status:       domain.ProviderTurnCompleted,
+			TokenUsage: &domain.TokenUsage{
+				InputTokens:  1200,
+				OutputTokens: 450,
+				UpdatedAt:    doneAt,
+			},
+		}},
+		Messages: []domain.ConversationMessage{
+			{
+				ID:        domain.NewMessageID(),
+				ThreadID:  threadID,
+				RunID:     &runID,
+				Role:      domain.MessageRoleUser,
+				Text:      msgPayload,
+				CreatedAt: reqAt,
+				UpdatedAt: reqAt,
+			},
+			{
+				ID:        domain.NewMessageID(),
+				ThreadID:  threadID,
+				RunID:     &runID,
+				Role:      domain.MessageRoleAssistant,
+				Text:      msgPayload,
+				CreatedAt: doneAt,
+				UpdatedAt: doneAt,
+			},
+		},
+		TurnItems: []domain.TurnItem{
+			{
+				ID:          domain.NewTurnItemID(),
+				ThreadID:    threadID,
+				RunID:       &runID,
+				Type:        domain.TurnItemCommandExecution,
+				Status:      domain.TurnItemStatusCompleted,
+				Command:     "go test ./...",
+				Output:      toolOutput,
+				StartedAt:   &toolStart,
+				CompletedAt: &toolDone,
+				UpdatedAt:   toolDone,
+			},
+			{
+				ID:          domain.NewTurnItemID(),
+				ThreadID:    threadID,
+				RunID:       &runID,
+				Type:        domain.TurnItemFileChange,
+				Status:      domain.TurnItemStatusCompleted,
+				FileName:    "internal/app/trace.go",
+				DiffStr:     diffPayload,
+				StartedAt:   &toolStart,
+				CompletedAt: &toolDone,
+				UpdatedAt:   toolDone,
+			},
+		},
+		Checkpoints: []domain.Checkpoint{{
+			ID:       domain.NewCheckpointID(),
+			ThreadID: threadID,
+		}},
+	}
+}
+
+func BenchmarkTraceSummary(b *testing.B) {
+	ctx := context.Background()
+	home := b.TempDir()
+	a, err := app.Open(ctx,
+		app.WithHomeDir(home),
+		app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))),
+		app.WithDisableCheckpoints(true),
+	)
+	if err != nil {
+		b.Fatalf("app.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = a.Close(context.Background()) })
+
+	st, err := store.Open(ctx, a.Config().EffectiveDBPath())
+	if err != nil {
+		b.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	const (
+		numProjects = 5
+		numThreads  = 200
+	)
+	projectIDs := make([]domain.ProjectID, numProjects)
+	for i := range numProjects {
+		projectIDs[i] = domain.ProjectID(fmt.Sprintf("proj_bench_%d", i))
+	}
+
+	msgPayload := strings.Repeat("conversation message content ", 512)
+	toolOutput := strings.Repeat("command execution output line\n", 1024)
+	diffPayload := strings.Repeat("+added line in unified diff\n", 512)
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	for i := range numThreads {
+		pid := projectIDs[i%numProjects]
+		tid := domain.ThreadID(fmt.Sprintf("thr_bench_%03d", i))
+		ts := anchor.Add(-time.Duration(numThreads-1-i) * time.Hour)
+		proj := makeHeavyTraceProjection(pid, tid, ts, msgPayload, toolOutput, diffPayload)
+		if err := st.Projections().UpsertWithSearchSync(ctx, proj, int64(i+1), store.SearchSyncPlan{Mode: store.SearchSyncSkip}); err != nil {
+			b.Fatalf("upsert projection %d: %v", i, err)
+		}
+	}
+
+	recentSince := anchor.Add(-19 * time.Hour)
+	targetProject := projectIDs[0]
+
+	b.Run("ProjectFiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sum, err := a.TraceSummary(ctx, app.TraceSummaryInput{ProjectID: targetProject})
+			if err != nil {
+				b.Fatalf("TraceSummary: %v", err)
+			}
+			if sum.TotalRuns != numThreads/numProjects {
+				b.Fatalf("TotalRuns = %d, want %d", sum.TotalRuns, numThreads/numProjects)
+			}
+		}
+	})
+
+	b.Run("SinceFiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sum, err := a.TraceSummary(ctx, app.TraceSummaryInput{Since: &recentSince})
+			if err != nil {
+				b.Fatalf("TraceSummary: %v", err)
+			}
+			if sum.TotalRuns != 20 {
+				b.Fatalf("TotalRuns = %d, want 20", sum.TotalRuns)
+			}
+		}
+	})
+
+	b.Run("ProjectAndSinceFiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sum, err := a.TraceSummary(ctx, app.TraceSummaryInput{ProjectID: targetProject, Since: &recentSince})
+			if err != nil {
+				b.Fatalf("TraceSummary: %v", err)
+			}
+			if sum.TotalRuns != 4 {
+				b.Fatalf("TotalRuns = %d, want 4", sum.TotalRuns)
+			}
+		}
+	})
+
+	b.Run("Unfiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			sum, err := a.TraceSummary(ctx, app.TraceSummaryInput{})
+			if err != nil {
+				b.Fatalf("TraceSummary: %v", err)
+			}
+			if sum.TotalRuns != numThreads {
+				b.Fatalf("TotalRuns = %d, want %d", sum.TotalRuns, numThreads)
+			}
+		}
+	})
+}
+
+func TestTraceSummaryAndOTLPExportFilterParityAndRegression(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	a := openMockApp(t, ctx, home, mockAdapter, app.WithDisableCheckpoints(true))
+
+	st, err := store.Open(ctx, a.Config().EffectiveDBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	since := anchor.Add(-1 * time.Hour)
+
+	projA := domain.NewProjectID()
+	projB := domain.NewProjectID()
+	bigMsg := strings.Repeat("large conversation body ", 4096)
+	bigOut := strings.Repeat("large command stdout\n", 4096)
+	bigDiff := strings.Repeat("+large unified diff line\n", 4096)
+
+	thrAMixed := domain.NewThreadID()
+	oldRunID := domain.NewRunID()
+	oldAttemptID := domain.NewRunAttemptID()
+	oldReq := anchor.Add(-3 * time.Hour)
+	oldStart := oldReq.Add(20 * time.Millisecond)
+	oldDone := oldReq.Add(220 * time.Millisecond)
+
+	newRunID := domain.NewRunID()
+	newAttemptID := domain.NewRunAttemptID()
+	newReq := anchor.Add(-20 * time.Minute)
+	newStart := newReq.Add(40 * time.Millisecond)
+	newDone := newReq.Add(340 * time.Millisecond)
+	toolStart := newReq.Add(80 * time.Millisecond)
+	toolDone := newReq.Add(180 * time.Millisecond)
+
+	mixedProj := domain.ThreadProjection{
+		UpdatedAt: newDone,
+		Thread: domain.AppThread{
+			ID:                 thrAMixed,
+			ProjectID:          projA,
+			Title:              "mixed-window-thread",
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "model-a"},
+			CreatedAt:          oldReq,
+			UpdatedAt:          newDone,
+		},
+		Runs: []domain.Run{
+			{
+				ID:                 oldRunID,
+				ThreadID:           thrAMixed,
+				Ordinal:            1,
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "model-a"},
+				Status:             domain.RunStatusFailed,
+				RequestedAt:        oldReq,
+				StartedAt:          &oldStart,
+				CompletedAt:        &oldDone,
+			},
+			{
+				ID:                 newRunID,
+				ThreadID:           thrAMixed,
+				Ordinal:            2,
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "model-a"},
+				ExecutedModel:      "model-a-exec",
+				Status:             domain.RunStatusCompleted,
+				RequestedAt:        newReq,
+				StartedAt:          &newStart,
+				CompletedAt:        &newDone,
+			},
+		},
+		Attempts: []domain.RunAttempt{
+			{ID: oldAttemptID, RunID: oldRunID, Status: domain.RunAttemptStatusFailed},
+			{ID: newAttemptID, RunID: newRunID, Status: domain.RunAttemptStatusCompleted},
+		},
+		ProviderTurns: []domain.ProviderTurn{
+			{
+				ID:           domain.NewProviderTurnID(),
+				RunAttemptID: &oldAttemptID,
+				TokenUsage:   &domain.TokenUsage{InputTokens: 100, OutputTokens: 50},
+			},
+			{
+				ID:           domain.NewProviderTurnID(),
+				RunAttemptID: &newAttemptID,
+				TokenUsage:   &domain.TokenUsage{InputTokens: 500, OutputTokens: 250},
+			},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: domain.NewMessageID(), ThreadID: thrAMixed, RunID: &newRunID, Role: domain.MessageRoleAssistant, Text: bigMsg, CreatedAt: newDone, UpdatedAt: newDone},
+		},
+		TurnItems: []domain.TurnItem{
+			{
+				ID:          domain.NewTurnItemID(),
+				ThreadID:    thrAMixed,
+				RunID:       &oldRunID,
+				Type:        domain.TurnItemCommandExecution,
+				Status:      domain.TurnItemStatusFailed,
+				Output:      bigOut,
+				StartedAt:   &oldStart,
+				CompletedAt: &oldDone,
+				UpdatedAt:   oldDone,
+			},
+			{
+				ID:          domain.NewTurnItemID(),
+				ThreadID:    thrAMixed,
+				RunID:       &newRunID,
+				Type:        domain.TurnItemDynamicTool,
+				ToolName:    "custom_tool",
+				Status:      domain.TurnItemStatusCompleted,
+				Output:      bigOut,
+				DiffStr:     bigDiff,
+				StartedAt:   &toolStart,
+				CompletedAt: &toolDone,
+				UpdatedAt:   toolDone,
+			},
+		},
+		Checkpoints: []domain.Checkpoint{{ID: domain.NewCheckpointID(), ThreadID: thrAMixed}},
+	}
+
+	thrAOld := domain.NewThreadID()
+	oldOnlyProj := makeHeavyTraceProjection(projA, thrAOld, anchor.Add(-5*time.Hour), bigMsg, bigOut, bigDiff)
+
+	thrBNew := domain.NewThreadID()
+	projBRecent := makeHeavyTraceProjection(projB, thrBNew, anchor.Add(-10*time.Minute), bigMsg, bigOut, bigDiff)
+
+	allFull := []domain.ThreadProjection{mixedProj, oldOnlyProj, projBRecent}
+	for i, p := range allFull {
+		if err := st.Projections().UpsertWithSearchSync(ctx, p, int64(i+1), store.SearchSyncPlan{Mode: store.SearchSyncSkip}); err != nil {
+			t.Fatalf("upsert %d: %v", i, err)
+		}
+	}
+
+	compareSummary := func(name string, got, want app.TraceSummary) {
+		t.Helper()
+		got.GeneratedAt = time.Time{}
+		want.GeneratedAt = time.Time{}
+		got.LocalTraces = nil
+		want.LocalTraces = nil
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s TraceSummary mismatch:\ngot:  %+v\nwant: %+v", name, got, want)
+		}
+	}
+
+	cases := []struct {
+		name         string
+		in           app.TraceSummaryInput
+		expectedFull []domain.ThreadProjection
+		wantSpans    int
+	}{
+		{
+			name:         "unfiltered",
+			in:           app.TraceSummaryInput{},
+			expectedFull: allFull,
+			wantSpans:    10,
+		},
+		{
+			name:         "project_A",
+			in:           app.TraceSummaryInput{ProjectID: projA},
+			expectedFull: []domain.ThreadProjection{mixedProj, oldOnlyProj},
+			wantSpans:    7,
+		},
+		{
+			name:         "since",
+			in:           app.TraceSummaryInput{Since: &since},
+			expectedFull: allFull,
+			wantSpans:    5,
+		},
+		{
+			name:         "project_A_and_since",
+			in:           app.TraceSummaryInput{ProjectID: projA, Since: &since},
+			expectedFull: []domain.ThreadProjection{mixedProj},
+			wantSpans:    2,
+		},
+		{
+			name:         "thread_mixed",
+			in:           app.TraceSummaryInput{ThreadID: thrAMixed},
+			expectedFull: []domain.ThreadProjection{mixedProj},
+			wantSpans:    4,
+		},
+		{
+			name:         "thread_mixed_and_since",
+			in:           app.TraceSummaryInput{ThreadID: thrAMixed, Since: &since},
+			expectedFull: []domain.ThreadProjection{mixedProj},
+			wantSpans:    2,
+		},
+	}
+
+	type otlpPayload struct {
+		ResourceSpans []struct {
+			ScopeSpans []struct {
+				Spans []struct {
+					TraceID           string `json:"traceId"`
+					SpanID            string `json:"spanId"`
+					ParentSpanID      string `json:"parentSpanId"`
+					Name              string `json:"name"`
+					StartTimeUnixNano string `json:"startTimeUnixNano"`
+					EndTimeUnixNano   string `json:"endTimeUnixNano"`
+				} `json:"spans"`
+			} `json:"scopeSpans"`
+		} `json:"resourceSpans"`
+	}
+
+	for _, tc := range cases {
+		got, err := a.TraceSummary(ctx, tc.in)
+		if err != nil {
+			t.Fatalf("%s TraceSummary: %v", tc.name, err)
+		}
+		want := app.BuildTraceSummary(tc.expectedFull, tc.in.Since)
+		compareSummary(tc.name, got, want)
+
+		var payload otlpPayload
+		otlpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			b, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(b, &payload)
+			w.WriteHeader(http.StatusOK)
+		}))
+		exportRes, err := a.ExportTracesOTLP(ctx, tc.in, otlpSrv.URL)
+		otlpSrv.Close()
+		if err != nil {
+			t.Fatalf("%s ExportTracesOTLP: %v", tc.name, err)
+		}
+		if exportRes.ExportedSpans != tc.wantSpans {
+			t.Fatalf("%s ExportedSpans = %d, want %d", tc.name, exportRes.ExportedSpans, tc.wantSpans)
+		}
+		if len(payload.ResourceSpans) != 1 || len(payload.ResourceSpans[0].ScopeSpans) != 1 || len(payload.ResourceSpans[0].ScopeSpans[0].Spans) != tc.wantSpans {
+			t.Fatalf("%s unexpected OTLP span count: %+v", tc.name, payload)
+		}
+	}
+
+	corruptUpdatedOld := anchor.Add(-10 * time.Hour).UTC().Format("2006-01-02T15:04:05.000000000Z")
+	corruptUpdatedNew := anchor.Add(-5 * time.Minute).UTC().Format("2006-01-02T15:04:05.000000000Z")
+	if _, err := st.DB().ExecContext(
+		ctx,
+		`INSERT INTO thread_projections (
+			thread_id, project_id, root_thread_id, status, last_sequence,
+			shell_json, projection_json, created_at, updated_at, needs_recovery
+		) VALUES
+			('thr_corrupt_other_proj', ?, 'thr_corrupt_other_proj', 'completed', 1, '{}', '{corrupt json', ?, ?, 0),
+			('thr_corrupt_old_window', ?, 'thr_corrupt_old_window', 'completed', 1, '{}', '{corrupt json', ?, ?, 0)`,
+		string(projB), corruptUpdatedNew, corruptUpdatedNew,
+		string(projA), corruptUpdatedOld, corruptUpdatedOld,
+	); err != nil {
+		t.Fatalf("insert corrupt sentinel rows: %v", err)
+	}
+
+	slimOnlyJSON := fmt.Sprintf(`{
+		"thread": {"id": "thr_slim_only", "projectId": %q},
+		"runs": [{"id": "run_slim", "providerInstanceId": "mock", "modelSelection": {"model": "m1"}, "status": "completed", "requestedAt": %q, "startedAt": %q, "completedAt": %q}],
+		"messages": "non-array-payload-that-fails-full-domain-unmarshal",
+		"checkpoints": 12345
+	}`, string(projA), newReq.Format(time.RFC3339Nano), newStart.Format(time.RFC3339Nano), newDone.Format(time.RFC3339Nano))
+	if _, err := st.DB().ExecContext(
+		ctx,
+		`INSERT INTO thread_projections (
+			thread_id, project_id, root_thread_id, status, last_sequence,
+			shell_json, projection_json, created_at, updated_at, needs_recovery
+		) VALUES ('thr_slim_only', ?, 'thr_slim_only', 'completed', 1, '{}', ?, ?, ?, 0)`,
+		string(projA), slimOnlyJSON, corruptUpdatedNew, corruptUpdatedNew,
+	); err != nil {
+		t.Fatalf("insert slim-only sentinel row: %v", err)
+	}
+
+	regSum, err := a.TraceSummary(ctx, app.TraceSummaryInput{ProjectID: projA, Since: &since})
+	if err != nil {
+		t.Fatalf("regression: TraceSummary scanned out-of-project/out-of-window rows or decoded full domain.ThreadProjection: %v", err)
+	}
+	if regSum.TotalRuns != 2 {
+		t.Fatalf("regression TotalRuns = %d, want 2", regSum.TotalRuns)
+	}
+
+	regSingle, err := a.TraceSummary(ctx, app.TraceSummaryInput{ThreadID: "thr_slim_only"})
+	if err != nil {
+		t.Fatalf("regression: single-thread TraceSummary decoded full domain.ThreadProjection: %v", err)
+	}
+	if regSingle.TotalRuns != 1 {
+		t.Fatalf("regression single TotalRuns = %d, want 1", regSingle.TotalRuns)
 	}
 }

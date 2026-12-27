@@ -577,7 +577,7 @@ func (s *ProjectionStore) ProjectID(
 }
 
 const listRecoveryCandidateThreadIDsQuery = `SELECT thread_id
-FROM thread_projections
+FROM thread_projections INDEXED BY idx_projections_needs_recovery
 WHERE deleted_at IS NULL AND needs_recovery = 1
 ORDER BY updated_at DESC, thread_id ASC`
 
@@ -732,6 +732,120 @@ func (s *ProjectionStore) ListAllProjections(ctx context.Context) ([]domain.Thre
 		ctx, s.exec, "projection store list all",
 		scanJSON[domain.ThreadProjection](nil),
 		"SELECT projection_json FROM thread_projections WHERE deleted_at IS NULL ORDER BY updated_at DESC",
+	)
+}
+
+type TraceProjectionFilter struct {
+	ProjectID domain.ProjectID
+	Since     *time.Time
+}
+
+type TraceThread struct {
+	ID        domain.ThreadID  `json:"id"`
+	ProjectID domain.ProjectID `json:"projectId"`
+}
+
+type TraceModelSelection struct {
+	Model string `json:"model"`
+}
+
+type TraceRun struct {
+	ID                 domain.RunID              `json:"id"`
+	ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId"`
+	ModelSelection     TraceModelSelection       `json:"modelSelection"`
+	Status             domain.RunStatus          `json:"status"`
+	ExecutedModel      string                    `json:"executedModel,omitempty"`
+	RequestedAt        time.Time                 `json:"requestedAt"`
+	StartedAt          *time.Time                `json:"startedAt,omitempty"`
+	CompletedAt        *time.Time                `json:"completedAt,omitempty"`
+}
+
+type TraceRunAttempt struct {
+	ID    domain.RunAttemptID `json:"id"`
+	RunID domain.RunID        `json:"runId"`
+}
+
+type TraceTokenUsage struct {
+	InputTokens  int `json:"inputTokens,omitempty"`
+	OutputTokens int `json:"outputTokens,omitempty"`
+}
+
+type TraceProviderTurn struct {
+	RunAttemptID *domain.RunAttemptID `json:"runAttemptId,omitempty"`
+	TokenUsage   *TraceTokenUsage     `json:"tokenUsage,omitempty"`
+}
+
+type TraceTurnItem struct {
+	ID          domain.TurnItemID     `json:"id"`
+	Type        domain.TurnItemType   `json:"type"`
+	RunID       *domain.RunID         `json:"runId,omitempty"`
+	Status      domain.TurnItemStatus `json:"status"`
+	ToolName    string                `json:"toolName,omitempty"`
+	StartedAt   *time.Time            `json:"startedAt,omitempty"`
+	CompletedAt *time.Time            `json:"completedAt,omitempty"`
+}
+
+type TraceProjection struct {
+	Thread        TraceThread         `json:"thread"`
+	Runs          []TraceRun          `json:"runs,omitempty"`
+	Attempts      []TraceRunAttempt   `json:"attempts,omitempty"`
+	ProviderTurns []TraceProviderTurn `json:"providerTurns,omitempty"`
+	TurnItems     []TraceTurnItem     `json:"turnItems,omitempty"`
+}
+
+func scanTraceProjection(r rowScanner) (TraceProjection, error) {
+	var raw []byte
+	if err := r.Scan(&raw); err != nil {
+		return TraceProjection{}, err
+	}
+	var out TraceProjection
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return TraceProjection{}, err
+	}
+	return out, nil
+}
+
+func (filter TraceProjectionFilter) selectQuery() (string, []any) {
+	where := []string{"deleted_at IS NULL"}
+	var args []any
+	if filter.ProjectID != "" {
+		where = append(where, "project_id = ?")
+		args = append(args, string(filter.ProjectID))
+	}
+	if filter.Since != nil && !filter.Since.IsZero() {
+		where = append(where, "updated_at >= ?")
+		args = append(args, formatTime(*filter.Since))
+	}
+	return buildSelect(
+		"SELECT projection_json FROM thread_projections",
+		where,
+		"updated_at DESC, thread_id ASC",
+		0,
+		args,
+	)
+}
+
+func (s *ProjectionStore) GetTraceProjection(
+	ctx context.Context,
+	threadID domain.ThreadID,
+) (TraceProjection, bool, error) {
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("projection store get trace (%s)", threadID),
+		scanTraceProjection,
+		"SELECT projection_json FROM thread_projections WHERE thread_id = ?",
+		string(threadID),
+	)
+}
+
+func (s *ProjectionStore) ListTraceProjections(
+	ctx context.Context,
+	filter TraceProjectionFilter,
+) ([]TraceProjection, error) {
+	query, args := filter.selectQuery()
+	return queryRows(
+		ctx, s.exec, "projection store list trace",
+		scanTraceProjection,
+		query, args...,
 	)
 }
 

@@ -4916,3 +4916,263 @@ INSERT INTO thread_projections (
 	defer s2.Close()
 	checkCandidates(s2, "after v23 replay")
 }
+
+func makeTraceTestProjection(
+	projectID domain.ProjectID,
+	threadID domain.ThreadID,
+	updatedAt time.Time,
+	runRequestedAt time.Time,
+	msgPayload string,
+	toolOutput string,
+) domain.ThreadProjection {
+	runID := domain.NewRunID()
+	attemptID := domain.NewRunAttemptID()
+	startAt := runRequestedAt.Add(25 * time.Millisecond)
+	doneAt := runRequestedAt.Add(150 * time.Millisecond)
+	toolStart := runRequestedAt.Add(40 * time.Millisecond)
+	toolDone := runRequestedAt.Add(120 * time.Millisecond)
+	return domain.ThreadProjection{
+		UpdatedAt: updatedAt,
+		Thread: domain.AppThread{
+			ID:                 threadID,
+			ProjectID:          projectID,
+			Title:              "trace-" + string(threadID),
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+			CreatedAt:          runRequestedAt,
+			UpdatedAt:          updatedAt,
+		},
+		Runs: []domain.Run{{
+			ID:                 runID,
+			ThreadID:           threadID,
+			Ordinal:            1,
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+			Status:             domain.RunStatusCompleted,
+			ExecutedModel:      "mock-model-v2",
+			RequestedAt:        runRequestedAt,
+			StartedAt:          &startAt,
+			CompletedAt:        &doneAt,
+		}},
+		Attempts: []domain.RunAttempt{{
+			ID:     attemptID,
+			RunID:  runID,
+			Status: domain.RunAttemptStatusCompleted,
+		}},
+		ProviderTurns: []domain.ProviderTurn{{
+			ID:           domain.NewProviderTurnID(),
+			RunAttemptID: &attemptID,
+			Status:       domain.ProviderTurnCompleted,
+			TokenUsage: &domain.TokenUsage{
+				InputTokens:  300,
+				OutputTokens: 120,
+				UpdatedAt:    doneAt,
+			},
+		}},
+		Messages: []domain.ConversationMessage{{
+			ID:        domain.NewMessageID(),
+			ThreadID:  threadID,
+			RunID:     &runID,
+			Role:      domain.MessageRoleAssistant,
+			Text:      msgPayload,
+			CreatedAt: doneAt,
+			UpdatedAt: doneAt,
+		}},
+		TurnItems: []domain.TurnItem{{
+			ID:          domain.NewTurnItemID(),
+			ThreadID:    threadID,
+			RunID:       &runID,
+			Type:        domain.TurnItemCommandExecution,
+			Status:      domain.TurnItemStatusCompleted,
+			ToolName:    "bash",
+			Output:      toolOutput,
+			StartedAt:   &toolStart,
+			CompletedAt: &toolDone,
+			UpdatedAt:   toolDone,
+		}},
+	}
+}
+
+func TestProjectionStoreTraceQueries(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	projA := domain.NewProjectID()
+	projB := domain.NewProjectID()
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	thrAOld := domain.NewThreadID()
+	thrANew := domain.NewThreadID()
+	thrBNew := domain.NewThreadID()
+	thrDel := domain.NewThreadID()
+
+	pAOld := makeTraceTestProjection(projA, thrAOld, anchor.Add(-4*time.Hour), anchor.Add(-4*time.Hour), "old-msg", "old-out")
+	pANew := makeTraceTestProjection(projA, thrANew, anchor.Add(-30*time.Minute), anchor.Add(-30*time.Minute), "new-msg", "new-out")
+	pBNew := makeTraceTestProjection(projB, thrBNew, anchor.Add(-15*time.Minute), anchor.Add(-15*time.Minute), "b-msg", "b-out")
+	pDel := makeTraceTestProjection(projA, thrDel, anchor.Add(-5*time.Minute), anchor.Add(-5*time.Minute), "del-msg", "del-out")
+	delAt := anchor.Add(-1 * time.Minute)
+	pDel.Thread.DeletedAt = &delAt
+
+	for i, p := range []domain.ThreadProjection{pAOld, pANew, pBNew, pDel} {
+		if err := s.Projections().Upsert(ctx, p, int64(i+1)); err != nil {
+			t.Fatalf("upsert %d: %v", i, err)
+		}
+	}
+
+	since := anchor.Add(-1 * time.Hour)
+	all, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{})
+	if err != nil {
+		t.Fatalf("ListTraceProjections unfiltered: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("unfiltered count = %d, want 3", len(all))
+	}
+
+	byProj, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{ProjectID: projA})
+	if err != nil {
+		t.Fatalf("ListTraceProjections project: %v", err)
+	}
+	if len(byProj) != 2 || byProj[0].Thread.ID != thrANew || byProj[1].Thread.ID != thrAOld {
+		t.Fatalf("project-filtered threads = %+v, want [%s, %s]", byProj, thrANew, thrAOld)
+	}
+
+	sinceNonUTC := since.In(time.FixedZone("EST", -5*3600))
+	bySince, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{Since: &sinceNonUTC})
+	if err != nil {
+		t.Fatalf("ListTraceProjections since: %v", err)
+	}
+	if len(bySince) != 2 || bySince[0].Thread.ID != thrBNew || bySince[1].Thread.ID != thrANew {
+		t.Fatalf("since-filtered threads = %+v, want [%s, %s]", bySince, thrBNew, thrANew)
+	}
+
+	byBoth, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{ProjectID: projA, Since: &sinceNonUTC})
+	if err != nil {
+		t.Fatalf("ListTraceProjections project+since: %v", err)
+	}
+	if len(byBoth) != 1 || byBoth[0].Thread.ID != thrANew {
+		t.Fatalf("project+since threads = %+v, want [%s]", byBoth, thrANew)
+	}
+	got := byBoth[0]
+	if got.Thread.ProjectID != projA || len(got.Runs) != 1 || len(got.Attempts) != 1 || len(got.ProviderTurns) != 1 || len(got.TurnItems) != 1 {
+		t.Fatalf("decoded slim projection missing trace fields: %+v", got)
+	}
+	if got.ProviderTurns[0].TokenUsage == nil || got.ProviderTurns[0].TokenUsage.InputTokens != 300 || got.ProviderTurns[0].TokenUsage.OutputTokens != 120 {
+		t.Fatalf("unexpected token usage: %+v", got.ProviderTurns[0].TokenUsage)
+	}
+	if got.Runs[0].ExecutedModel != "mock-model-v2" || got.Runs[0].ModelSelection.Model != "mock-model" {
+		t.Fatalf("unexpected run model fields: %+v", got.Runs[0])
+	}
+
+	single, found, err := s.Projections().GetTraceProjection(ctx, thrANew)
+	if err != nil || !found || single.Thread.ID != thrANew {
+		t.Fatalf("GetTraceProjection(%s) = (%+v, %v, %v)", thrANew, single, found, err)
+	}
+	if _, found, err := s.Projections().GetTraceProjection(ctx, domain.NewThreadID()); err != nil || found {
+		t.Fatalf("GetTraceProjection(missing) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+}
+
+func BenchmarkTraceSummaryStore(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+
+	const (
+		numProjects = 5
+		numThreads  = 200
+	)
+	projectIDs := make([]domain.ProjectID, numProjects)
+	for i := range numProjects {
+		projectIDs[i] = domain.ProjectID(fmt.Sprintf("proj_store_bench_%d", i))
+	}
+	msgPayload := strings.Repeat("conversation message content ", 512)
+	toolOutput := strings.Repeat("command execution output line\n", 1024)
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	for i := range numThreads {
+		pid := projectIDs[i%numProjects]
+		tid := domain.ThreadID(fmt.Sprintf("thr_store_bench_%03d", i))
+		ts := anchor.Add(-time.Duration(numThreads-1-i) * time.Hour)
+		proj := makeTraceTestProjection(pid, tid, ts, ts, msgPayload, toolOutput)
+		if err := s.Projections().UpsertWithSearchSync(ctx, proj, int64(i+1), SearchSyncPlan{Mode: SearchSyncSkip}); err != nil {
+			b.Fatalf("upsert %d: %v", i, err)
+		}
+	}
+
+	recentSince := anchor.Add(-19 * time.Hour)
+	targetProject := projectIDs[0]
+
+	b.Run("ListAllProjections_Baseline", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			all, err := s.Projections().ListAllProjections(ctx)
+			if err != nil {
+				b.Fatalf("ListAllProjections: %v", err)
+			}
+			if len(all) != numThreads {
+				b.Fatalf("len = %d, want %d", len(all), numThreads)
+			}
+		}
+	})
+
+	b.Run("ListTraceProjections_ProjectFiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			rows, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{ProjectID: targetProject})
+			if err != nil {
+				b.Fatalf("ListTraceProjections: %v", err)
+			}
+			if len(rows) != numThreads/numProjects {
+				b.Fatalf("len = %d, want %d", len(rows), numThreads/numProjects)
+			}
+		}
+	})
+
+	b.Run("ListTraceProjections_SinceFiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			rows, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{Since: &recentSince})
+			if err != nil {
+				b.Fatalf("ListTraceProjections: %v", err)
+			}
+			if len(rows) != 20 {
+				b.Fatalf("len = %d, want 20", len(rows))
+			}
+		}
+	})
+
+	b.Run("ListTraceProjections_ProjectAndSinceFiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			rows, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{ProjectID: targetProject, Since: &recentSince})
+			if err != nil {
+				b.Fatalf("ListTraceProjections: %v", err)
+			}
+			if len(rows) != 4 {
+				b.Fatalf("len = %d, want 4", len(rows))
+			}
+		}
+	})
+
+	b.Run("ListTraceProjections_Unfiltered", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			rows, err := s.Projections().ListTraceProjections(ctx, TraceProjectionFilter{})
+			if err != nil {
+				b.Fatalf("ListTraceProjections: %v", err)
+			}
+			if len(rows) != numThreads {
+				b.Fatalf("len = %d, want %d", len(rows), numThreads)
+			}
+		}
+	})
+}
