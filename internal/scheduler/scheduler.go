@@ -51,19 +51,37 @@ func WithTickHook(fn TickHook) Option {
 	}
 }
 
+type ModelResolver func(ctx context.Context, projectID domain.ProjectID, requested domain.ModelSelection) (domain.ModelSelection, string, error)
+
+type UsageLimitFailover func(ctx context.Context, projectID domain.ProjectID, primary domain.ModelSelection, now time.Time) (domain.ModelSelection, string, bool)
+
+func WithModelResolver(fn ModelResolver) Option {
+	return func(s *Scheduler) { s.modelResolver = fn }
+}
+
+func WithUsageLimitFailover(fn UsageLimitFailover) Option {
+	return func(s *Scheduler) { s.usageLimitFailover = fn }
+}
+
+type systemNoticeRecorder interface {
+	RecordSystemNotice(ctx context.Context, threadID domain.ThreadID, runID *domain.RunID, severity, text string) error
+}
+
 type ThreadCreator interface {
 	CreateThread(context.Context, orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
 }
 type Scheduler struct {
-	store            *store.Store
-	threads          ThreadCreator
-	runs             *orchestrator.Runs
-	clock            func() time.Time
-	gateTimeout      time.Duration
-	usageLimitRetry  bool
-	capabilities     CapabilityLookup
-	compactionConfig func() config.CompactionConfig
-	tickHooks        []TickHook
+	store              *store.Store
+	threads            ThreadCreator
+	runs               *orchestrator.Runs
+	clock              func() time.Time
+	gateTimeout        time.Duration
+	usageLimitRetry    bool
+	modelResolver      ModelResolver
+	usageLimitFailover UsageLimitFailover
+	capabilities       CapabilityLookup
+	compactionConfig   func() config.CompactionConfig
+	tickHooks          []TickHook
 
 	mu                sync.Mutex
 	runCtx            context.Context
@@ -701,11 +719,21 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		}
 	}
 	if target == nil {
+		selection := task.ModelSelection
+		var fallbackNotice string
+		if s.modelResolver != nil {
+			resolved, notice, err := s.modelResolver(ctx, task.ProjectID, selection)
+			if err != nil {
+				return nil, nil, err
+			}
+			selection = resolved
+			fallbackNotice = notice
+		}
 		proj, err := s.threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID:       cmdID,
 			ProjectID:       task.ProjectID,
 			Title:           cmp.Or(task.Title, "Scheduled task"),
-			ModelSelection:  task.ModelSelection,
+			ModelSelection:  selection,
 			RuntimeMode:     task.RuntimeMode,
 			InteractionMode: task.InteractionMode,
 			CreateWorktree:  useWorktree,
@@ -721,6 +749,9 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		if err != nil {
 			return nil, nil, err
 		}
+		if fallbackNotice != "" {
+			s.recordSystemNotice(ctx, proj.Thread.ID, nil, "warning", fallbackNotice)
+		}
 		var runID *domain.RunID
 		if len(proj.Runs) > 0 {
 			id := proj.Runs[0].ID
@@ -728,19 +759,42 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 		}
 		return &proj.Thread.ID, runID, nil
 	}
+	var overrideSelection *domain.ModelSelection
+	var allowProviderOverride bool
+	var fallbackNotice string
+	if s.modelResolver != nil {
+		requested := task.ModelSelection
+		var threadProvider domain.ProviderInstanceID
+		if proj, found, err := s.store.Projections().Get(ctx, *target); err == nil && found {
+			threadProvider = proj.Thread.ProviderInstanceID
+			if requested.InstanceID == "" {
+				requested = proj.Thread.ModelSelection
+			}
+		}
+		if resolved, notice, err := s.modelResolver(ctx, task.ProjectID, requested); err == nil {
+			if resolved.InstanceID != requested.InstanceID || resolved.Model != requested.Model {
+				sel := resolved
+				overrideSelection = &sel
+				allowProviderOverride = threadProvider != "" && sel.InstanceID != threadProvider
+				fallbackNotice = notice
+			}
+		}
+	}
 	res, err := s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: cmdID,
 			ThreadID:  *target,
 			Type:      domain.CmdMessageDispatch,
 		},
-		MessageID:       msgID,
-		Text:            task.Prompt,
-		DispatchMode:    domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
-		FreshContext:    task.FreshSession,
-		ScheduledTaskID: task.ID,
-		CreatedBy:       domain.ActorSystem,
-		CreationSource:  domain.CreationSourceSystem,
+		MessageID:             msgID,
+		Text:                  task.Prompt,
+		ModelSelection:        overrideSelection,
+		AllowProviderOverride: allowProviderOverride,
+		DispatchMode:          domain.DispatchMode{Type: domain.DispatchQueueAfterActive},
+		FreshContext:          task.FreshSession,
+		ScheduledTaskID:       task.ID,
+		CreatedBy:             domain.ActorSystem,
+		CreationSource:        domain.CreationSourceSystem,
 		PermissionCeiling: &domain.PermissionCeiling{
 			RuntimeMode:     task.RuntimeMode,
 			InteractionMode: task.InteractionMode,
@@ -748,6 +802,9 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	if fallbackNotice != "" && !res.Duplicate {
+		s.recordSystemNotice(ctx, *target, nil, "warning", fallbackNotice)
 	}
 	return target, res.RunID, nil
 }

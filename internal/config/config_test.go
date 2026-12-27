@@ -1219,3 +1219,57 @@ binary_url = "https://releases.example.com/xocode/v0.1.0"
 		})
 	}
 }
+
+func TestFallbackAndModelVisibilityConfigRoundTripAndClone(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	raw := `
+[defaults]
+provider = "claude"
+model = "mock-second"
+fallback_provider = "codex"
+fallback_model = "mock-backup"
+
+[providers.claude]
+driver = "claude"
+hidden_models = ["legacy-1", "legacy-1", "  legacy-2  ", ""]
+model_order = ["mock-first", "mock-second", "mock-first"]
+`
+	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	cfg, err := LoadFromDir(dir)
+	check.NoError(t, err, "LoadFromDir")
+
+	if cfg.Defaults.FallbackProvider != "codex" || cfg.Defaults.FallbackModel != "mock-backup" {
+		t.Fatalf("unexpected fallback defaults: %+v", cfg.Defaults)
+	}
+	claudeCfg := cfg.Providers["claude"]
+	if !slices.Equal(claudeCfg.HiddenModels, []string{"legacy-1", "legacy-2"}) {
+		t.Fatalf("HiddenModels = %v, want [legacy-1 legacy-2]", claudeCfg.HiddenModels)
+	}
+	if !slices.Equal(claudeCfg.ModelOrder, []string{"mock-first", "mock-second"}) {
+		t.Fatalf("ModelOrder = %v, want [mock-first mock-second]", claudeCfg.ModelOrder)
+	}
+
+	cloned := cfg.Clone()
+	cloned.Providers["claude"].HiddenModels[0] = "mutated"
+	cloned.Providers["claude"].ModelOrder[0] = "mutated"
+	if cfg.Providers["claude"].HiddenModels[0] != "legacy-1" || cfg.Providers["claude"].ModelOrder[0] != "mock-first" {
+		t.Fatal("Clone aliased HiddenModels or ModelOrder slices")
+	}
+
+	roundTripDir := t.TempDir()
+	cfg.HomeDir = roundTripDir
+	check.NoError(t, Save(cfg), "Save")
+	reloaded, err := LoadFromDir(roundTripDir)
+	check.NoError(t, err, "LoadFromDir roundtrip")
+	if reloaded.Defaults.FallbackProvider != "codex" || reloaded.Defaults.FallbackModel != "mock-backup" {
+		t.Fatalf("round-trip lost fallback defaults: %+v", reloaded.Defaults)
+	}
+	if !slices.Equal(reloaded.Providers["claude"].HiddenModels, []string{"legacy-1", "legacy-2"}) {
+		t.Fatalf("round-trip lost HiddenModels: %v", reloaded.Providers["claude"].HiddenModels)
+	}
+	if !slices.Equal(reloaded.Providers["claude"].ModelOrder, []string{"mock-first", "mock-second"}) {
+		t.Fatalf("round-trip lost ModelOrder: %v", reloaded.Providers["claude"].ModelOrder)
+	}
+}

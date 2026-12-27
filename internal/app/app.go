@@ -332,9 +332,12 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 
 	agentRunner := NewOrchestratorAgentRunner(a.engine, a.registry, a.Config)
 	agentRunner.prober = a
+	agentRunner.quotas = st.Usage()
 	a.workflows = workflow.NewRunner(st, agentRunner)
 	a.scheduler = scheduler.New(st, &a.engine.Threads, &a.engine.Runs,
 		scheduler.WithUsageLimitRetry(cfg.Defaults.UsageLimitRetryEnabled()),
+		scheduler.WithModelResolver(a.resolveScheduledModelSelection),
+		scheduler.WithUsageLimitFailover(a.resolveUsageLimitFailover),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
 		scheduler.WithIdleCompactionConfig(func() config.CompactionConfig { return a.Config().Compaction }),
 		scheduler.WithTickHook(a.PollWorkflowScheduleTriggers),
@@ -814,10 +817,10 @@ func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
 		ctx = context.Background()
 	}
 	gen := a.probeCacheGeneration()
-	policy := a.Config().ManagedPolicy
+	cfg := a.Config()
 	results := a.registry.ProbeAll(ctx)
 	for i := range results {
-		results[i] = applyPolicyToProbe(results[i], policy)
+		results[i] = applyConfigAndPolicyToProbe(results[i], cfg)
 	}
 	a.probeCacheMu.Lock()
 	defer a.probeCacheMu.Unlock()
@@ -939,7 +942,7 @@ func (a *App) cachedProbe(ctx context.Context, adapter provider.ProviderAdapter)
 	if ok {
 		return cloneProbeResult(entry.probe)
 	}
-	res := applyPolicyToProbe(adapter.Probe(ctx), a.Config().ManagedPolicy)
+	res := applyConfigAndPolicyToProbe(adapter.Probe(ctx), a.Config())
 	if ctx.Err() != nil {
 		return cloneProbeResult(res)
 	}
@@ -970,12 +973,12 @@ func (a *App) cachedProbeAll(ctx context.Context, adapters []provider.ProviderAd
 	if len(missingIdx) == 0 {
 		return results
 	}
-	policy := a.Config().ManagedPolicy
+	cfg := a.Config()
 	probed := make([]provider.ProbeResult, len(missingIdx))
 	var wg sync.WaitGroup
 	for j, idx := range missingIdx {
 		wg.Go(func() {
-			probed[j] = applyPolicyToProbe(adapters[idx].Probe(ctx), policy)
+			probed[j] = applyConfigAndPolicyToProbe(adapters[idx].Probe(ctx), cfg)
 		})
 	}
 	wg.Wait()
@@ -1006,7 +1009,7 @@ func (a *App) refreshProviderModels(ctx context.Context) []provider.ProbeResult 
 
 func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.ProviderAdapter) (provider.ProbeResult, string) {
 	cfg := a.Config()
-	res := applyPolicyToProbe(adapter.Probe(ctx), cfg.ManagedPolicy)
+	res := applyConfigAndPolicyToProbe(adapter.Probe(ctx), cfg)
 	pcfg, configured := cfg.Providers[adapter.InstanceID()]
 	if (configured && !pcfg.IsEnabled()) || !res.Available {
 		return res, "fallback"
@@ -1024,7 +1027,8 @@ func (a *App) discoverAdapterModels(ctx context.Context, adapter provider.Provid
 	} else if len(pcfg.Models) > 0 {
 		res.Models = provider.MergeModelCatalog(nil, res.Models, pcfg.Models)
 	}
-	res.DefaultModel = cmp.Or(catalog.DefaultModel, res.DefaultModel, provider.ResolveDefaultModel(res.Models, pcfg.DefaultModel))
+	candidateDefault := cmp.Or(catalog.DefaultModel, res.DefaultModel, provider.ResolveDefaultModel(res.Models, pcfg.DefaultModel))
+	res.Models, res.DefaultModel = provider.ApplyModelVisibility(res.Models, candidateDefault, pcfg.HiddenModels, pcfg.ModelOrder)
 	return res, cmp.Or(catalog.Source, "fallback")
 }
 
@@ -1062,6 +1066,24 @@ func (a *App) loadThreadProjection(ctx context.Context, threadID domain.ThreadID
 	return proj, nil
 }
 
+type quotaLookup interface {
+	ListProviderQuotas(ctx context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error)
+}
+
+type modelResolveOptions struct {
+	allowQuotaFailover    bool
+	replaceHidden         bool
+	forcePrimaryExhausted bool
+	now                   time.Time
+}
+
+func (a *App) usageQuotas() quotaLookup {
+	if a == nil || a.store == nil {
+		return nil
+	}
+	return a.store.Usage()
+}
+
 func (a *App) resolveSelection(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
 	selection, _, err := a.resolveSelectionWithFallback(ctx, project, explicit)
 	return selection, err
@@ -1077,12 +1099,73 @@ func (a *App) resolveSelectionWithFallback(ctx context.Context, project *domain.
 			effectiveProject = &cp
 		}
 	}
-	return resolveModelSelection(ctx, a.Config(), a.registry, a, effectiveProject, explicit)
+	opts := modelResolveOptions{
+		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
+		replaceHidden:      true,
+	}
+	return resolveModelSelectionWithOptions(ctx, a.Config(), a.registry, a, a.usageQuotas(), effectiveProject, explicit, opts)
+}
+
+func (a *App) resolveScheduledModelSelection(ctx context.Context, projectID domain.ProjectID, requested domain.ModelSelection) (domain.ModelSelection, string, error) {
+	var project *domain.Project
+	if projectID != "" {
+		if p, ok, err := a.engine.Projects.GetProject(ctx, projectID); err == nil && ok {
+			project = &p
+		}
+	}
+	opts := modelResolveOptions{
+		allowQuotaFailover: true,
+		replaceHidden:      true,
+	}
+	selection, fallback, err := resolveModelSelectionWithOptions(ctx, a.Config(), a.registry, a, a.usageQuotas(), project, requested, opts)
+	if err != nil {
+		return domain.ModelSelection{}, "", err
+	}
+	return selection, fallback.Notice(), nil
+}
+
+func (a *App) resolveUsageLimitFailover(ctx context.Context, projectID domain.ProjectID, primary domain.ModelSelection, now time.Time) (domain.ModelSelection, string, bool) {
+	var project *domain.Project
+	if projectID != "" {
+		if p, ok, err := a.engine.Projects.GetProject(ctx, projectID); err == nil && ok {
+			project = &p
+		}
+	}
+	opts := modelResolveOptions{
+		allowQuotaFailover:    true,
+		replaceHidden:         true,
+		forcePrimaryExhausted: true,
+		now:                   now,
+	}
+	selection, fallback, err := resolveModelSelectionWithOptions(ctx, a.Config(), a.registry, a, a.usageQuotas(), project, primary, opts)
+	if err != nil || fallback == nil {
+		return domain.ModelSelection{}, "", false
+	}
+	if selection.InstanceID == primary.InstanceID && selection.Model == primary.Model {
+		return domain.ModelSelection{}, "", false
+	}
+	return selection, fallback.Notice(), true
 }
 
 const noAvailableProvidersErrMsg = "no enabled coding-agent providers are available; install one with `xocode provider install <agent-id>`, add a custom agent with `xocode provider add-acp <id> --command <cmd>`, or run `xocode doctor` to inspect provider status"
 
 func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
+	return resolveModelSelectionWithOptions(ctx, cfg, reg, prober, nil, project, explicit, modelResolveOptions{
+		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
+		replaceHidden:      true,
+	})
+}
+
+func resolveModelSelectionWithOptions(
+	ctx context.Context,
+	cfg config.Config,
+	reg *provider.Registry,
+	prober adapterProber,
+	quotas quotaLookup,
+	project *domain.Project,
+	explicit domain.ModelSelection,
+	opts modelResolveOptions,
+) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	adapters := reg.List()
 	if len(adapters) == 0 {
 		return domain.ModelSelection{}, nil, errors.New(noAvailableProvidersErrMsg)
@@ -1096,13 +1179,17 @@ func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider
 		if prober != nil {
 			return prober.cachedProbe(ctx, adapter)
 		}
-		return adapter.Probe(ctx)
+		return applyConfigAndPolicyToProbe(adapter.Probe(ctx), cfg)
 	}
 	probeAll := func(list []provider.ProviderAdapter) []provider.ProbeResult {
 		if prober != nil {
 			return prober.cachedProbeAll(ctx, list)
 		}
-		return reg.ProbeAll(ctx)
+		all := reg.ProbeAll(ctx)
+		for i := range all {
+			all[i] = applyConfigAndPolicyToProbe(all[i], cfg)
+		}
+		return all
 	}
 
 	hasProjectDefault := project != nil && project.DefaultModelSelection != nil && project.DefaultModelSelection.InstanceID != ""
@@ -1141,12 +1228,146 @@ func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider
 	if err != nil {
 		return domain.ModelSelection{}, nil, fmt.Errorf("provider %q is not registered", selection.InstanceID)
 	}
-	if selection.Model != "" || adapter.Driver().SpeaksACP() {
-		return selection, fallback, nil
+	var primaryProbe *provider.ProbeResult
+	getPrimaryProbe := func() provider.ProbeResult {
+		if primaryProbe == nil {
+			p := probeOne(adapter)
+			primaryProbe = &p
+		}
+		return *primaryProbe
 	}
-	probe := probeOne(adapter)
-	selection.Model = provider.ResolveDefaultModel(probe.Models, probe.DefaultModel)
+	if selection.Model == "" && !adapter.Driver().SpeaksACP() {
+		probe := getPrimaryProbe()
+		selection.Model = provider.ResolveDefaultModel(probe.Models, probe.DefaultModel)
+	}
+	if opts.replaceHidden {
+		pcfg := cfg.Providers[selection.InstanceID]
+		if provider.IsModelHidden(selection.Model, pcfg.HiddenModels) {
+			probe := getPrimaryProbe()
+			selection.Model = provider.ReplaceHiddenModel(selection.Model, probe.Models, pcfg.HiddenModels)
+		}
+	}
+
+	if opts.allowQuotaFailover {
+		now := opts.now
+		if now.IsZero() {
+			now = time.Now().UTC()
+		}
+		exhausted := opts.forcePrimaryExhausted
+		if !exhausted && quotas != nil {
+			if snaps, qErr := quotas.ListProviderQuotas(ctx, selection.InstanceID); qErr == nil {
+				_, exhausted = exhaustedUsageWindow(snaps, now)
+			}
+		}
+		if exhausted {
+			if fbSel, fbNotice, ok := resolveQuotaFallback(ctx, cfg, reg, probeOne, quotas, selection, now); ok {
+				return fbSel, fbNotice, nil
+			}
+		}
+	}
 	return selection, fallback, nil
+}
+
+func exhaustedUsageWindow(snapshots []domain.RateLimitSnapshot, now time.Time) (*domain.QuotaWindow, bool) {
+	var picked *domain.QuotaWindow
+	for _, snap := range snapshots {
+		for _, w := range snap.Windows {
+			if w.UsedPercent < 100 {
+				continue
+			}
+			if w.ResetsAt != nil && !w.ResetsAt.After(now) {
+				continue
+			}
+			candidate := w
+			if picked == nil {
+				picked = &candidate
+				continue
+			}
+			if candidate.ResetsAt != nil && (picked.ResetsAt == nil || candidate.ResetsAt.After(*picked.ResetsAt)) {
+				picked = &candidate
+			}
+		}
+	}
+	return picked, picked != nil
+}
+
+func resolveQuotaFallback(
+	ctx context.Context,
+	cfg config.Config,
+	reg *provider.Registry,
+	probeOne func(provider.ProviderAdapter) provider.ProbeResult,
+	quotas quotaLookup,
+	primary domain.ModelSelection,
+	now time.Time,
+) (domain.ModelSelection, *choices.ProviderFallback, bool) {
+	fbID := domain.ProviderInstanceID(strings.TrimSpace(string(cfg.Defaults.FallbackProvider)))
+	if fbID == "" {
+		return domain.ModelSelection{}, nil, false
+	}
+	pcfg, configured := cfg.Providers[fbID]
+	if !configured || !pcfg.IsEnabled() {
+		return domain.ModelSelection{}, nil, false
+	}
+	fbAdapter, ok := reg.Get(fbID)
+	if !ok || !cfg.ManagedPolicy.AllowsDriver(fbAdapter.Driver()) {
+		return domain.ModelSelection{}, nil, false
+	}
+	fbProbe := probeOne(fbAdapter)
+	if !fbProbe.Available || fbProbe.AuthRequired {
+		return domain.ModelSelection{}, nil, false
+	}
+	if quotas != nil {
+		if snaps, err := quotas.ListProviderQuotas(ctx, fbID); err == nil {
+			if _, exhausted := exhaustedUsageWindow(snaps, now); exhausted {
+				return domain.ModelSelection{}, nil, false
+			}
+		}
+	}
+	visibleModels, visibleDefault := provider.ApplyModelVisibility(
+		fbProbe.Models,
+		cmp.Or(fbProbe.DefaultModel, pcfg.DefaultModel),
+		pcfg.HiddenModels,
+		pcfg.ModelOrder,
+	)
+	fbModel := cmp.Or(strings.TrimSpace(cfg.Defaults.FallbackModel), visibleDefault, provider.ResolveDefaultModel(visibleModels, pcfg.DefaultModel))
+	fbModel = provider.ReplaceHiddenModel(fbModel, visibleModels, pcfg.HiddenModels)
+	if fbModel == "" && !fbAdapter.Driver().SpeaksACP() {
+		fbModel = provider.FirstListedModel(visibleModels)
+	}
+	if fbID == primary.InstanceID && fbModel == primary.Model {
+		return domain.ModelSelection{}, nil, false
+	}
+	options := map[string]any{}
+	if cfg.Defaults.Effort != "" {
+		options["effort"] = cfg.Defaults.Effort
+	}
+	if cfg.Defaults.FastMode {
+		options["fastMode"] = true
+	}
+	if len(options) == 0 {
+		options = nil
+	}
+	return domain.ModelSelection{
+			InstanceID: fbID,
+			Model:      fbModel,
+			Options:    options,
+		}, &choices.ProviderFallback{
+			Requested:      primary.InstanceID,
+			RequestedModel: primary.Model,
+			Selected:       fbID,
+			SelectedModel:  fbModel,
+			Reason:         "usage limit reached",
+		}, true
+}
+
+func applyConfigAndPolicyToProbe(res provider.ProbeResult, cfg config.Config) provider.ProbeResult {
+	res = applyPolicyToProbe(res, cfg.ManagedPolicy)
+	pcfg, ok := cfg.Providers[res.InstanceID]
+	if !ok || (len(pcfg.HiddenModels) == 0 && len(pcfg.ModelOrder) == 0) {
+		return res
+	}
+	res.Models, res.DefaultModel = provider.ApplyModelVisibility(res.Models, res.DefaultModel, pcfg.HiddenModels, pcfg.ModelOrder)
+	return res
 }
 
 func cloneModelInfos(models []provider.ModelInfo) []provider.ModelInfo {

@@ -5781,3 +5781,52 @@ func TestThreadTagAndListTagFilters(t *testing.T) {
 		t.Fatal("expected error for over-64-char tag")
 	}
 }
+
+func TestCLIConfigGetAndSetFallbackAndModelVisibility(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mustRunCLI(t, homeDir, nil, "config", "set", "defaults.fallback_provider", "codex")
+	mustRunCLI(t, homeDir, nil, "config", "set", "defaults.fallback_model", "mock-backup")
+	mustRunCLI(t, homeDir, nil, "config", "set", "providers.claude.hidden_models", "legacy-1, legacy-2, legacy-1")
+	mustRunCLI(t, homeDir, nil, "config", "set", "providers.claude.model_order", "mock-first,mock-second")
+
+	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "defaults.fallback_provider")); got != "codex" {
+		t.Fatalf("config get defaults.fallback_provider = %q, want codex", got)
+	}
+	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "fallback_model")); got != "mock-backup" {
+		t.Fatalf("config get fallback_model = %q, want mock-backup", got)
+	}
+	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "providers.claude.hidden_models")); got != "legacy-1,legacy-2" {
+		t.Fatalf("config get providers.claude.hidden_models = %q, want legacy-1,legacy-2", got)
+	}
+	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "providers.claude.model_order")); got != "mock-first,mock-second" {
+		t.Fatalf("config get providers.claude.model_order = %q, want mock-first,mock-second", got)
+	}
+
+	jsonOut := mustRunCLI(t, homeDir, nil, "config", "get", "providers.claude.hidden_models", "--json")
+	var payload struct {
+		Key   string   `json:"key"`
+		Value []string `json:"value"`
+	}
+	if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+		t.Fatalf("unmarshal config get --json: %v\n%s", err, jsonOut)
+	}
+	if payload.Key != "providers.claude.hidden_models" || !slices.Equal(payload.Value, []string{"legacy-1", "legacy-2"}) {
+		t.Fatalf("unexpected config get --json payload: %+v", payload)
+	}
+
+	showOut := mustRunCLI(t, homeDir, nil, "config", "show")
+	if !strings.Contains(showOut, "Fallback Provider:  codex") || !strings.Contains(showOut, "Fallback Model:     mock-backup") {
+		t.Fatalf("expected fallback defaults in config show:\n%s", showOut)
+	}
+
+	mustRunCLI(t, homeDir, nil, "config", "set", "defaults.fallback_provider", "")
+	mustRunCLI(t, homeDir, nil, "config", "set", "providers.claude.hidden_models", "")
+	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "defaults.fallback_provider")); got != "" {
+		t.Fatalf("expected cleared fallback_provider, got %q", got)
+	}
+	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "providers.claude.hidden_models")); got != "" {
+		t.Fatalf("expected cleared hidden_models, got %q", got)
+	}
+}
