@@ -320,6 +320,10 @@ const SlashCommands Method[domain.WorkspaceTarget, prompt.SlashCommandCatalog] =
 
 const PullRequest Method[forge.PRRequest, forge.PRResult] = "PullRequest"
 
+const RunStackedGitAction Method[forge.StackedGitRequest, forge.StackedGitResult] = "RunStackedGitAction"
+
+const CheckoutPullRequest Method[forge.PRCheckoutRequest, forge.PRCheckoutResult] = "CheckoutPullRequest"
+
 const GenerateCopy Method[app.CopyRequest, app.CopyResult] = "GenerateCopy"
 
 const Issue Method[forge.IssueRequest, forge.IssueResult] = "Issue"

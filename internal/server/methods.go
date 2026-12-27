@@ -32,6 +32,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	})
 	handle(mux, rpc.Issue, a.Issue)
 	handle(mux, rpc.PullRequest, a.PullRequest)
+	handle(mux, rpc.RunStackedGitAction, a.RunStackedGitAction)
+	handle(mux, rpc.CheckoutPullRequest, a.CheckoutPullRequest)
 	handle(mux, rpc.GenerateCopy, a.GenerateCopy)
 	handle(mux, rpc.Suggest, a.Suggest)
 	handle(mux, rpc.SlashCommands, a.SlashCommands)

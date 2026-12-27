@@ -280,20 +280,21 @@ func (a *App) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (
 }
 
 type CreateThreadInput struct {
-	References      prompt.References
-	Scratch         bool
-	ProjectID       domain.ProjectID
-	Title           string
-	GenerateTitle   bool
-	ModelSelection  domain.ModelSelection
-	RuntimeMode     domain.RuntimeMode
-	InteractionMode domain.InteractionMode
-	Worktree        *bool
-	Branch, BaseRef string
-	AdditionalDirs  []string
-	InitialMessage  string
-	AttachmentPaths []string
-	Source          domain.CreationSource
+	References          prompt.References
+	Scratch             bool
+	ProjectID           domain.ProjectID
+	Title               string
+	GenerateTitle       bool
+	ModelSelection      domain.ModelSelection
+	RuntimeMode         domain.RuntimeMode
+	InteractionMode     domain.InteractionMode
+	Worktree            *bool
+	Branch, BaseRef     string
+	SkipStartFromOrigin bool `json:"-"`
+	AdditionalDirs      []string
+	InitialMessage      string
+	AttachmentPaths     []string
+	Source              domain.CreationSource
 }
 
 func (a *App) creationProject(ctx context.Context, in CreateThreadInput) (domain.Project, bool, error) {
@@ -363,7 +364,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 			worktree = resolved.DefaultUseWorktree.Value
 		}
 	}
-	startFromOrigin := worktree && resolved.DefaultStartFromOrigin.Value
+	startFromOrigin := worktree && resolved.DefaultStartFromOrigin.Value && !in.SkipStartFromOrigin
 	title := strings.TrimSpace(in.Title)
 	id := domain.NewCommandID()
 	proj, err := Attaching(ctx, a, id, in.AttachmentPaths, func(files []domain.ChatAttachment) (domain.ThreadProjection, error) {

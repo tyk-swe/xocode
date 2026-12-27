@@ -583,6 +583,14 @@ func (b *TUIBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forge
 	return b.app.PullRequest(ctx, in)
 }
 
+func (b *TUIBackend) RunStackedGitAction(ctx context.Context, in forge.StackedGitRequest) (forge.StackedGitResult, error) {
+	return b.app.RunStackedGitAction(ctx, in)
+}
+
+func (b *TUIBackend) CheckoutPullRequest(ctx context.Context, in forge.PRCheckoutRequest) (forge.PRCheckoutResult, error) {
+	return b.app.CheckoutPullRequest(ctx, in)
+}
+
 func (b *TUIBackend) Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error) {
 	return b.app.Issue(ctx, in)
 }

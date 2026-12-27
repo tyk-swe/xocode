@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
@@ -33,6 +35,12 @@ func (m Model) openPRs() (Model, tea.Cmd) {
 			})
 		}),
 		option("Create pull request", func(m Model) (Model, tea.Cmd) { return m.editPR(forge.PRRequest{Target: target, Action: "create"}) }),
+		option("Commit, push, and PR...", func(m Model) (Model, tea.Cmd) {
+			return m.stackedGitForm(target)
+		}),
+		option("Check out PR into worktree", func(m Model) (Model, tea.Cmd) {
+			return m.checkoutPRForm(target)
+		}),
 	}
 	if target.ThreadID != "" {
 		items = append(items, option("Linked pull requests and stacks", func(m Model) (Model, tea.Cmd) { return m.readPR(forge.PRRequest{Target: target, Action: "linked"}) }))
@@ -160,6 +168,13 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 		item.Description = spec.description
 		items = append(items, item)
 	}
+
+	checkoutItem := option("checkout worktree", func(m Model) (Model, tea.Cmd) {
+		return m.runPRCheckout(forge.PRCheckoutRequest{Target: base.Target, PR: pr.URL})
+	})
+	checkoutItem.Category = "Actions"
+	checkoutItem.Description = "Check out or refresh this PR in a dedicated thread worktree"
+	items = append(items, checkoutItem)
 
 	writeActions := []struct{ name, action, description string }{
 		{"comment", "comment", "Post a top-level comment on the PR"},
@@ -478,4 +493,125 @@ func readyLabel(ready *bool) string {
 		return "ready"
 	}
 	return "draft"
+}
+
+func (m Model) stackedGitForm(target domain.WorkspaceTarget) (Model, tea.Cmd) {
+	fields := []dialog.Field{
+		{Label: "Action", Value: string(forge.StackedActionCommitPushPR), Choices: []string{string(forge.StackedActionCommitPushPR), string(forge.StackedActionCommitPush), string(forge.StackedActionCommit)}, Required: true},
+		{Label: "Auto-branch", Value: "yes", Choices: []string{"yes", "no"}, Required: true},
+		{Label: "Branch"},
+		{Label: "Base branch"},
+		{Label: "Commit message"},
+		{Label: "PR title"},
+		{Label: "Draft", Value: "no", Choices: []string{"no", "yes"}, Required: true},
+	}
+	return m.form("Stacked Git action", fields, func(v []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			req := forge.StackedGitRequest{
+				Target:        target,
+				Action:        forge.StackedGitAction(strings.TrimSpace(v[0])),
+				AutoBranch:    v[1] == "yes",
+				Branch:        strings.TrimSpace(v[2]),
+				Base:          strings.TrimSpace(v[3]),
+				CommitMessage: strings.TrimSpace(v[4]),
+				PRTitle:       strings.TrimSpace(v[5]),
+				Draft:         v[6] == "yes",
+			}
+			return m.confirmStackedGit(req)
+		}
+	})
+}
+
+func (m Model) confirmStackedGit(req forge.StackedGitRequest) (Model, tea.Cmd) {
+	lines := []string{}
+	if where := strings.TrimSpace(m.activeWorkspaceDir()); where != "" {
+		lines = append(lines, where)
+	}
+	lines = append(lines, "Action: "+string(req.Action))
+	if req.Branch != "" {
+		lines = append(lines, "Branch: "+req.Branch)
+	} else if req.AutoBranch {
+		lines = append(lines, "Branch: auto-create if on base branch")
+	}
+	if req.Base != "" {
+		lines = append(lines, "Base: "+req.Base)
+	}
+	if req.Draft {
+		lines = append(lines, "Draft: yes")
+	}
+	return m.confirm("Run stacked Git action", strings.Join(lines, "\n"), func(m Model) (Model, tea.Cmd) {
+		return m.runStackedGit(req)
+	})
+}
+
+func (m Model) runStackedGit(req forge.StackedGitRequest) (Model, tea.Cmd) {
+	title := "Stacked Git · " + string(req.Action)
+	return startOperationWithSpec(m, operationSpec[forge.StackedGitResult]{
+		title:      title,
+		submitting: true,
+		run: func(ctx context.Context, b Backend) (forge.StackedGitResult, error) {
+			return b.RunStackedGitAction(ctx, req)
+		},
+		onSuccessUI: func(m Model, r forge.StackedGitResult) (Model, tea.Cmd) {
+			return m.details(title, formatStackedGitResult(r)), nil
+		},
+		onFailureUI: func(m Model, r forge.StackedGitResult, err error) (Model, tea.Cmd) {
+			if errors.Is(err, forge.ErrPushHooksApprovalRequired) || len(r.UnapprovedHooks) > 0 {
+				var lines []string
+				lines = append(lines, fmt.Sprintf("Pushing branch %s will run local Git hooks:", cmp.Or(r.Branch, "current branch")))
+				for _, hook := range r.UnapprovedHooks {
+					lines = append(lines, "- "+hook.Describe())
+				}
+				lines = append(lines, "", "Confirm to approve local push hooks and retry.")
+				approved := req
+				approved.AllowPushHooks = true
+				return m.confirm("Approve local push hooks", strings.Join(lines, "\n"), func(m Model) (Model, tea.Cmd) {
+					return m.runStackedGit(approved)
+				})
+			}
+			if len(r.Phases) > 0 {
+				formatted := formatError(err)
+				body := formatStackedGitResult(r) + "\n\nError: " + formatted
+				m = m.details(title, body)
+				toastCmd := m.setToast(toastError, formatted)
+				return m, toastCmd
+			}
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmStackedGit(req) })
+		},
+	})
+}
+
+func (m Model) checkoutPRForm(target domain.WorkspaceTarget) (Model, tea.Cmd) {
+	fields := []dialog.Field{
+		{Label: "Number or URL", Required: true},
+		{Label: "Branch"},
+		{Label: "Thread title"},
+	}
+	return m.form("Check out pull request", fields, func(v []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			return m.runPRCheckout(forge.PRCheckoutRequest{
+				Target: target,
+				PR:     strings.TrimSpace(v[0]),
+				Branch: strings.TrimSpace(v[1]),
+				Title:  strings.TrimSpace(v[2]),
+			})
+		}
+	})
+}
+
+func (m Model) runPRCheckout(req forge.PRCheckoutRequest) (Model, tea.Cmd) {
+	title := "Check out PR · " + req.PR
+	return startOperationWithSpec(m, operationSpec[forge.PRCheckoutResult]{
+		title:      title,
+		submitting: true,
+		run: func(ctx context.Context, b Backend) (forge.PRCheckoutResult, error) {
+			return b.CheckoutPullRequest(ctx, req)
+		},
+		onSuccessUI: func(m Model, r forge.PRCheckoutResult) (Model, tea.Cmd) {
+			return m.details(title, formatPRCheckoutResult(r)), nil
+		},
+		onFailureUI: func(m Model, _ forge.PRCheckoutResult, err error) (Model, tea.Cmd) {
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.checkoutPRForm(req.Target) })
+		},
+	})
 }

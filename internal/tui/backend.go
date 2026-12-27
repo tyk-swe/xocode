@@ -203,6 +203,8 @@ type WorkspaceOperations interface {
 	Schedule(ctx context.Context, in scheduler.Request) (scheduler.Result, error)
 	Issue(ctx context.Context, in forge.IssueRequest) (forge.IssueResult, error)
 	PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResult, error)
+	RunStackedGitAction(ctx context.Context, in forge.StackedGitRequest) (forge.StackedGitResult, error)
+	CheckoutPullRequest(ctx context.Context, in forge.PRCheckoutRequest) (forge.PRCheckoutResult, error)
 	Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choice, error)
 	SlashCommands(ctx context.Context, target domain.WorkspaceTarget) (prompt.SlashCommandCatalog, error)
 	Search(ctx context.Context, in orchestrator.SearchInput) (orchestrator.SearchPage, error)
