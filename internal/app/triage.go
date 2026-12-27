@@ -19,6 +19,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/secrets"
+	"github.com/tyk-swe/xocode/internal/trace"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
@@ -132,18 +133,21 @@ type TriageLocalPaths struct {
 	DBPath          string `json:"dbPath"`
 	ServerLogPath   string `json:"serverLogPath"`
 	ServerLogExists bool   `json:"serverLogExists"`
+	TracesDir       string `json:"tracesDir,omitempty"`
+	TracesExist     bool   `json:"tracesExist,omitempty"`
 	OTLPEndpoint    string `json:"otlpEndpoint,omitempty"`
 }
 
 type TriageDiagnosticSummary struct {
-	GeneratedAt  time.Time            `json:"generatedAt"`
-	Offline      bool                 `json:"offline,omitempty"`
-	StartupError string               `json:"startupError,omitempty"`
-	BuildInfo    TriageBuildInfo      `json:"buildInfo"`
-	Doctor       DoctorReport         `json:"doctor"`
-	Config       SanitizedConfig      `json:"config"`
-	RecentErrors []TriageErrorSummary `json:"recentErrors"`
-	LocalPaths   TriageLocalPaths     `json:"localPaths"`
+	GeneratedAt      time.Time                 `json:"generatedAt"`
+	Offline          bool                      `json:"offline,omitempty"`
+	StartupError     string                    `json:"startupError,omitempty"`
+	BuildInfo        TriageBuildInfo           `json:"buildInfo"`
+	Doctor           DoctorReport              `json:"doctor"`
+	Config           SanitizedConfig           `json:"config"`
+	RecentErrors     []TriageErrorSummary      `json:"recentErrors"`
+	TraceDiagnostics *trace.DiagnosticsSummary `json:"traceDiagnostics,omitempty"`
+	LocalPaths       TriageLocalPaths          `json:"localPaths"`
 }
 
 type TriageBundleFiles struct {
@@ -200,13 +204,26 @@ func (a *App) PrepareTriage(ctx context.Context, in TriageBundleInput) (TriageBu
 		recentErrors = recentErrors[:triageMaxErrorEntries]
 	}
 
+	if a.traceSink != nil {
+		_ = a.traceSink.Flush(ctx)
+	}
+	var droppedSpans int64
+	if a.traceSink != nil {
+		droppedSpans = a.traceSink.Dropped()
+	}
+	traceDiag := trace.AnalyzeDir(trace.TracesDir(cfg.HomeDir), trace.AnalyzeOptions{
+		DroppedSpans: droppedSpans,
+		Redact:       redact,
+	})
+
 	summary := TriageDiagnosticSummary{
-		GeneratedAt:  time.Now().UTC(),
-		BuildInfo:    normalizeTriageBuildInfo(in.BuildInfo),
-		Doctor:       redactDoctorReport(doctorReport, redact),
-		Config:       sanitizeConfigForTriage(cfg, redact),
-		RecentErrors: nonNilErrors(recentErrors),
-		LocalPaths:   buildTriageLocalPaths(cfg, doctorReport.DBPath, redact),
+		GeneratedAt:      time.Now().UTC(),
+		BuildInfo:        normalizeTriageBuildInfo(in.BuildInfo),
+		Doctor:           redactDoctorReport(doctorReport, redact),
+		Config:           sanitizeConfigForTriage(cfg, redact),
+		RecentErrors:     nonNilErrors(recentErrors),
+		TraceDiagnostics: &traceDiag,
+		LocalPaths:       buildTriageLocalPaths(cfg, doctorReport.DBPath, redact),
 	}
 
 	return writeTriageBundle(summary)
@@ -271,15 +288,20 @@ func BuildOfflineTriageBundle(ctx context.Context, homeDir string, in TriageBund
 		startupMsg = redact(startupErr.Error())
 	}
 
+	traceDiag := trace.AnalyzeDir(trace.TracesDir(resolvedHome), trace.AnalyzeOptions{
+		Redact: redact,
+	})
+
 	summary := TriageDiagnosticSummary{
-		GeneratedAt:  time.Now().UTC(),
-		Offline:      true,
-		StartupError: startupMsg,
-		BuildInfo:    normalizeTriageBuildInfo(in.BuildInfo),
-		Doctor:       redactDoctorReport(report, redact),
-		Config:       sanitizeConfigForTriage(cfg, redact),
-		RecentErrors: nonNilErrors(recentErrors),
-		LocalPaths:   buildTriageLocalPaths(cfg, dbPath, redact),
+		GeneratedAt:      time.Now().UTC(),
+		Offline:          true,
+		StartupError:     startupMsg,
+		BuildInfo:        normalizeTriageBuildInfo(in.BuildInfo),
+		Doctor:           redactDoctorReport(report, redact),
+		Config:           sanitizeConfigForTriage(cfg, redact),
+		RecentErrors:     nonNilErrors(recentErrors),
+		TraceDiagnostics: &traceDiag,
+		LocalPaths:       buildTriageLocalPaths(cfg, dbPath, redact),
 	}
 
 	return writeTriageBundle(summary)
@@ -658,10 +680,16 @@ func collectServerLogErrors(homeDir string, redact func(string) string) []Triage
 func buildTriageLocalPaths(cfg config.Config, dbPath string, redact func(string) string) TriageLocalPaths {
 	serverLog := ""
 	logExists := false
+	tracesDir := ""
+	tracesExist := false
 	if strings.TrimSpace(cfg.HomeDir) != "" {
 		serverLog = filepath.Join(cfg.HomeDir, config.RunDirName, "server.log")
 		if _, err := os.Stat(serverLog); err == nil {
 			logExists = true
+		}
+		tracesDir = trace.TracesDir(cfg.HomeDir)
+		if files, err := trace.DiscoverTraceFiles(tracesDir); err == nil && len(files) > 0 {
+			tracesExist = true
 		}
 	}
 	resolvedDB := cmp.Or(strings.TrimSpace(dbPath), cfg.EffectiveDBPath())
@@ -672,6 +700,8 @@ func buildTriageLocalPaths(cfg config.Config, dbPath string, redact func(string)
 		DBPath:          redact(resolvedDB),
 		ServerLogPath:   redact(serverLog),
 		ServerLogExists: logExists,
+		TracesDir:       redact(tracesDir),
+		TracesExist:     tracesExist,
 		OTLPEndpoint:    redact(otlp),
 	}
 }
@@ -867,8 +897,44 @@ func renderTriageContextMarkdown(s TriageDiagnosticSummary) string {
 	fmt.Fprintf(&b, "- Config: %s\n", s.LocalPaths.ConfigPath)
 	fmt.Fprintf(&b, "- Database: %s\n", s.LocalPaths.DBPath)
 	fmt.Fprintf(&b, "- Server Log: %s (exists=%v)\n", s.LocalPaths.ServerLogPath, s.LocalPaths.ServerLogExists)
+	if s.LocalPaths.TracesDir != "" {
+		fmt.Fprintf(&b, "- Local Traces: %s (exists=%v)\n", s.LocalPaths.TracesDir, s.LocalPaths.TracesExist)
+	}
 	if s.LocalPaths.OTLPEndpoint != "" {
 		fmt.Fprintf(&b, "- OTLP Endpoint: %s\n", s.LocalPaths.OTLPEndpoint)
+	}
+
+	if td := s.TraceDiagnostics; td != nil && (td.FilesScanned > 0 || td.PartialFailure != nil) {
+		b.WriteString("\n## Local Trace Diagnostics\n\n")
+		fmt.Fprintf(&b, "- Files Scanned: %d, Total Spans: %d, Errors: %d, Interrupted: %d\n",
+			td.FilesScanned, td.TotalSpans, td.ErrorSpans, td.InterruptedCount)
+		if len(td.LogLevels) > 0 {
+			levels := slices.Sorted(maps.Keys(td.LogLevels))
+			parts := make([]string, 0, len(levels))
+			for _, lvl := range levels {
+				parts = append(parts, fmt.Sprintf("%s=%d", lvl, td.LogLevels[lvl]))
+			}
+			fmt.Fprintf(&b, "- Log Levels: %s\n", strings.Join(parts, ", "))
+		}
+		if len(td.SlowSpans) > 0 {
+			b.WriteString("- Slowest Spans:\n")
+			for _, sp := range td.SlowSpans {
+				fmt.Fprintf(&b, "  - %s (%s): %.1fms status=%s\n", sp.Name, cmp.Or(sp.Kind, "span"), sp.DurationMs, sp.Status)
+			}
+		}
+		if len(td.GroupedFailures) > 0 {
+			b.WriteString("- Grouped Failures:\n")
+			for _, grp := range td.GroupedFailures {
+				fmt.Fprintf(&b, "  - %s (x%d): %s\n", grp.Name, grp.Count, grp.Cause)
+			}
+		}
+		if td.PartialFailure != nil {
+			fmt.Fprintf(&b, "- Partial Failure: unreadableFiles=%d malformedLines=%d\n",
+				td.PartialFailure.UnreadableFiles, td.PartialFailure.MalformedLines)
+			for _, w := range td.PartialFailure.Warnings {
+				fmt.Fprintf(&b, "  - [%s] %s: %s\n", w.Code, w.File, w.Message)
+			}
+		}
 	}
 
 	b.WriteString("\n## Recent Errors\n\n")

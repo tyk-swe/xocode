@@ -13,10 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/tyk-swe/xocode/internal/trace"
 )
 
 const (
@@ -43,6 +46,52 @@ type Store struct {
 	path            string
 	eventStmtMu     sync.Mutex
 	eventInsertStmt *sql.Stmt
+	traceRecorder   atomic.Pointer[trace.Recorder]
+}
+
+func (s *Store) SetTraceRecorder(r trace.Recorder) {
+	if s == nil {
+		return
+	}
+	if r == nil {
+		s.traceRecorder.Store(nil)
+		return
+	}
+	s.traceRecorder.Store(&r)
+}
+
+func (s *Store) recordTxSpan(name string, start time.Time, wait time.Duration, err error) {
+	ptr := s.traceRecorder.Load()
+	if ptr == nil || *ptr == nil {
+		return
+	}
+	dur := time.Since(start)
+	status := trace.StatusOK
+	level := trace.LevelInfo
+	cause := ""
+	errCode := ""
+	if err != nil {
+		status = trace.StatusError
+		level = trace.LevelError
+		cause = err.Error()
+		var sqliteErr *sqlite.Error
+		if errors.As(err, &sqliteErr) {
+			errCode = fmt.Sprintf("sqlite_%d", sqliteErr.Code())
+		}
+	} else if wait >= 50*time.Millisecond {
+		level = trace.LevelWarn
+	}
+	(*ptr).Record(trace.Record{
+		Name:       name,
+		Kind:       "store",
+		StartTime:  start.UTC(),
+		DurationMs: float64(dur) / float64(time.Millisecond),
+		WaitMs:     float64(wait) / float64(time.Millisecond),
+		Status:     status,
+		Level:      level,
+		ErrorCode:  errCode,
+		Cause:      cause,
+	})
 }
 
 type Tx struct {
@@ -243,8 +292,14 @@ func (s *Store) TruncateWAL(ctx context.Context) error {
 	return nil
 }
 
-func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
+func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) (txErr error) {
+	start := time.Now().UTC()
+	var wait time.Duration
+	defer func() {
+		s.recordTxSpan("sqlite.tx", start, wait, txErr)
+	}()
 	sqlTx, err := s.db.BeginTx(ctx, nil)
+	wait = time.Since(start)
 	if err != nil {
 		return fmt.Errorf("store: begin tx: %w", err)
 	}
@@ -264,8 +319,14 @@ func (s *Store) WithTx(ctx context.Context, fn func(tx *Tx) error) error {
 	return nil
 }
 
-func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) error {
+func (s *Store) ReadTx(ctx context.Context, fn func(tx *Tx) error) (txErr error) {
+	start := time.Now().UTC()
+	var wait time.Duration
+	defer func() {
+		s.recordTxSpan("sqlite.read_tx", start, wait, txErr)
+	}()
 	sqlTx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	wait = time.Since(start)
 	if err != nil {
 		return fmt.Errorf("store: begin read tx: %w", err)
 	}

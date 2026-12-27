@@ -42,6 +42,7 @@ type InteractiveCheck func(stdin io.Reader, stdout io.Writer) bool
 
 type cliConfig struct {
 	connect          Connector
+	hasCustomConnect bool
 	stdin            io.Reader
 	stdout           io.Writer
 	stderr           io.Writer
@@ -55,7 +56,10 @@ type cliConfig struct {
 type Connector func(context.Context, string) (*client.Client, func(), error)
 
 func WithConnector(connect Connector) Option {
-	return func(c *cliConfig) { c.connect = connect }
+	return func(c *cliConfig) {
+		c.connect = connect
+		c.hasCustomConnect = true
+	}
 }
 
 func WithStdin(stdin io.Reader) Option {

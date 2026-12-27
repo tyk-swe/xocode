@@ -39,6 +39,7 @@ const (
 
 	SecretsDirName     = "secrets"
 	RunDirName         = "run"
+	TracesDirName      = "traces"
 	AttachmentsDirName = "attachments"
 	AgentsDirName      = "agents"
 	DBGateSuffix       = ".gate"
@@ -146,6 +147,10 @@ type DiagnosticsConfig struct {
 	OTLPEndpoint             string            `toml:"otlp_endpoint,omitempty" json:"otlpEndpoint,omitempty"`
 	OTLPHeaders              map[string]string `toml:"otlp_headers,omitempty" json:"-"`
 	KeepAwake                *bool             `toml:"keep_awake,omitempty" json:"keepAwake,omitempty"`
+	TraceEnabled             *bool             `toml:"trace_enabled,omitempty" json:"traceEnabled,omitempty"`
+	TraceMaxBytes            int64             `toml:"trace_max_bytes,omitempty" json:"traceMaxBytes,omitempty"`
+	TraceMaxFiles            int               `toml:"trace_max_files,omitempty" json:"traceMaxFiles,omitempty"`
+	TraceBatchWindowMs       int               `toml:"trace_batch_window_ms,omitempty" json:"traceBatchWindowMs,omitempty"`
 }
 
 func (d DiagnosticsConfig) EffectivePruneInterval() time.Duration {
@@ -171,6 +176,31 @@ func (d DiagnosticsConfig) EffectiveToolPayloadRetention() time.Duration {
 
 func (d DiagnosticsConfig) KeepAwakeEnabled() bool {
 	return d.KeepAwake == nil || *d.KeepAwake
+}
+
+func (d DiagnosticsConfig) TraceSinkEnabled() bool {
+	return d.TraceEnabled == nil || *d.TraceEnabled
+}
+
+func (d DiagnosticsConfig) EffectiveTraceMaxBytes() int64 {
+	if d.TraceMaxBytes <= 0 {
+		return 10 * 1024 * 1024
+	}
+	return d.TraceMaxBytes
+}
+
+func (d DiagnosticsConfig) EffectiveTraceMaxFiles() int {
+	if d.TraceMaxFiles <= 0 {
+		return 5
+	}
+	return d.TraceMaxFiles
+}
+
+func (d DiagnosticsConfig) EffectiveTraceBatchWindow() time.Duration {
+	if d.TraceBatchWindowMs <= 0 {
+		return 200 * time.Millisecond
+	}
+	return time.Duration(d.TraceBatchWindowMs) * time.Millisecond
 }
 
 func ValidFollowUpBehavior(v string) bool {
@@ -947,6 +977,10 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 		OTLPEndpoint:             strings.TrimSpace(parsed.Diagnostics.OTLPEndpoint),
 		OTLPHeaders:              maps.Clone(parsed.Diagnostics.OTLPHeaders),
 		KeepAwake:                clonePtr(parsed.Diagnostics.KeepAwake),
+		TraceEnabled:             clonePtr(parsed.Diagnostics.TraceEnabled),
+		TraceMaxBytes:            parsed.Diagnostics.TraceMaxBytes,
+		TraceMaxFiles:            parsed.Diagnostics.TraceMaxFiles,
+		TraceBatchWindowMs:       parsed.Diagnostics.TraceBatchWindowMs,
 	}
 	if len(parsed.PairingTokens) > 0 {
 		cfg.PairingTokens = slices.Clone(parsed.PairingTokens)
@@ -1260,6 +1294,15 @@ func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, toke
 	}
 	if diag.ToolPayloadRetentionDays < 0 {
 		return fmt.Errorf("invalid diagnostics.tool_payload_retention_days %d", diag.ToolPayloadRetentionDays)
+	}
+	if diag.TraceMaxBytes < 0 {
+		return fmt.Errorf("invalid diagnostics.trace_max_bytes %d", diag.TraceMaxBytes)
+	}
+	if diag.TraceMaxFiles < 0 {
+		return fmt.Errorf("invalid diagnostics.trace_max_files %d", diag.TraceMaxFiles)
+	}
+	if diag.TraceBatchWindowMs < 0 {
+		return fmt.Errorf("invalid diagnostics.trace_batch_window_ms %d", diag.TraceBatchWindowMs)
 	}
 	for _, tok := range tokens {
 		if strings.TrimSpace(tok.ID) == "" || strings.TrimSpace(tok.TokenHash) == "" {
@@ -1896,6 +1939,7 @@ func (c Config) Clone() Config {
 	out.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
 	out.Diagnostics.OTLPHeaders = maps.Clone(c.Diagnostics.OTLPHeaders)
 	out.Diagnostics.KeepAwake = clonePtr(c.Diagnostics.KeepAwake)
+	out.Diagnostics.TraceEnabled = clonePtr(c.Diagnostics.TraceEnabled)
 	if len(c.PairingTokens) > 0 {
 		out.PairingTokens = make([]PairingToken, len(c.PairingTokens))
 		for i, tok := range c.PairingTokens {

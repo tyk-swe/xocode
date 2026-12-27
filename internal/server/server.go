@@ -29,6 +29,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/trace"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
@@ -194,16 +195,53 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 	mux.HandleFunc("POST /stop", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK); s.cancel() })
 	mux.HandleFunc("POST /events", events(s.App))
 	mux.HandleFunc("POST /peer/{peer}/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now().UTC()
+		peer := r.PathValue("peer")
+		subPath := r.PathValue("path")
+		rec := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			recorder := traceRecorderFromContext(r.Context())
+			if recorder == nil {
+				return
+			}
+			isStream := subPath == "events" || strings.HasSuffix(subPath, "/events") || strings.Contains(rec.Header().Get("Content-Type"), "ndjson")
+			status := trace.StatusOK
+			level := trace.LevelInfo
+			errCode := ""
+			cause := ""
+			if rec.status >= http.StatusBadRequest {
+				status = trace.StatusError
+				level = trace.LevelError
+				errCode = fmt.Sprintf("http_%d", rec.status)
+				cause = strings.TrimSpace(rec.errBody)
+				if cause == "" {
+					cause = http.StatusText(rec.status)
+				}
+			}
+			recorder.Record(trace.Record{
+				Name:       "POST /peer/" + subPath,
+				Kind:       "rpc",
+				StartTime:  start,
+				DurationMs: float64(time.Since(start)) / float64(time.Millisecond),
+				Status:     status,
+				Level:      level,
+				ErrorCode:  errCode,
+				Cause:      cause,
+				Streaming:  isStream,
+				Attributes: map[string]string{
+					"peer": peer,
+				},
+			})
+		}()
 		if authTokenIDFromContext(r.Context()) != "" {
-			http.Error(w, "peer proxy is only available to local clients", http.StatusForbidden)
+			http.Error(rec, "peer proxy is only available to local clients", http.StatusForbidden)
 			return
 		}
-		path := r.PathValue("path")
-		requiredScope := requiredScopeForMethod(path)
-		if path == string(rpc.PeerMCPCall) {
+		requiredScope := requiredScopeForMethod(subPath)
+		if subPath == string(rpc.PeerMCPCall) {
 			requiredScope = config.PairingScopeFullAccess
 		}
-		s.App.ProxyPeerHTTP(r.Context(), r.PathValue("peer"), path, requiredScope, r, w)
+		s.App.ProxyPeerHTTP(r.Context(), peer, subPath, requiredScope, r, rec)
 	})
 	handler := http.StripPrefix(versionPrefix, mux)
 	var active sync.WaitGroup
@@ -224,7 +262,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			}
 			active.Add(1)
 			defer active.Done()
-			reqCtx := withAuthTokenID(withAuthScope(r.Context(), scope), tokenID)
+			reqCtx := withTraceRecorder(withAuthTokenID(withAuthScope(r.Context(), scope), tokenID), s.App.TraceRecorder())
 			handler.ServeHTTP(w, r.WithContext(reqCtx))
 		}),
 	}
@@ -326,10 +364,25 @@ func publish(path string, e rpc.Endpoint) error {
 
 func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(context.Context, I) (O, error)) {
 	mux.HandleFunc("POST /"+string(method), func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now().UTC()
+		recorder := traceRecorderFromContext(r.Context())
+		spanName := "POST /" + string(method)
 		var in I
 		decoder := json.NewDecoder(r.Body)
 		decoder.UseNumber()
 		if err := decoder.Decode(&in); err != nil {
+			if recorder != nil {
+				recorder.Record(trace.Record{
+					Name:       spanName,
+					Kind:       "rpc",
+					StartTime:  start,
+					DurationMs: float64(time.Since(start)) / float64(time.Millisecond),
+					Status:     trace.StatusError,
+					Level:      trace.LevelWarn,
+					ErrorCode:  "bad_request",
+					Cause:      err.Error(),
+				})
+			}
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -356,15 +409,66 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(result); err != nil && r.Context().Err() == nil {
+		encodeErr := json.NewEncoder(w).Encode(result)
+		if encodeErr != nil && r.Context().Err() == nil {
 			log.Print("response interrupted for ", method)
+		}
+		if recorder != nil {
+			rec := trace.Record{
+				Name:       spanName,
+				Kind:       "rpc",
+				StartTime:  start,
+				DurationMs: float64(time.Since(start)) / float64(time.Millisecond),
+				Status:     trace.StatusOK,
+				Level:      trace.LevelInfo,
+			}
+			switch {
+			case encodeErr != nil:
+				rec.Status = trace.StatusInterrupted
+				rec.Level = trace.LevelWarn
+				rec.Interrupted = true
+				rec.ErrorCode = "response_interrupted"
+				rec.Cause = encodeErr.Error()
+			case err != nil:
+				rec.Status = trace.StatusError
+				rec.Level = trace.LevelError
+				rec.ErrorCode = result.Code
+				rec.Cause = err.Error()
+			}
+			recorder.Record(rec)
 		}
 	})
 }
 
 func events(a *app.App) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now().UTC()
+		recorder := traceRecorderFromContext(r.Context())
 		ctx := r.Context()
+		var (
+			spanStatus  = trace.StatusOK
+			spanLevel   = trace.LevelInfo
+			spanCause   = ""
+			spanCode    = ""
+			interrupted bool
+		)
+		defer func() {
+			if recorder == nil {
+				return
+			}
+			recorder.Record(trace.Record{
+				Name:        "POST /events",
+				Kind:        "rpc",
+				StartTime:   start,
+				DurationMs:  float64(time.Since(start)) / float64(time.Millisecond),
+				Status:      spanStatus,
+				Level:       spanLevel,
+				ErrorCode:   spanCode,
+				Cause:       spanCause,
+				Streaming:   true,
+				Interrupted: interrupted,
+			})
+		}()
 		var since int64
 		if raw := r.URL.Query().Get("since"); raw != "" {
 			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
@@ -379,6 +483,10 @@ func events(a *app.App) http.HandlerFunc {
 		}
 		ch, unsubscribe, err := a.TUIBackend().Subscribe(ctx)
 		if err != nil {
+			spanStatus = trace.StatusError
+			spanLevel = trace.LevelError
+			spanCode = "subscribe_failed"
+			spanCause = err.Error()
 			http.Error(w, err.Error(), 500)
 			return
 		}
@@ -397,7 +505,27 @@ func events(a *app.App) http.HandlerFunc {
 				durableSeq = event.DurableSequence
 			}
 			_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
-			return enc.Encode(rpc.Frame{Sequence: sequence, DurableSequence: durableSeq, StateVersion: frameState, Event: event}) == nil && controller.Flush() == nil
+			if err := enc.Encode(rpc.Frame{Sequence: sequence, DurableSequence: durableSeq, StateVersion: frameState, Event: event}); err != nil {
+				if ctx.Err() == nil {
+					spanStatus = trace.StatusInterrupted
+					spanLevel = trace.LevelWarn
+					spanCode = "stream_interrupted"
+					spanCause = err.Error()
+					interrupted = true
+				}
+				return false
+			}
+			if err := controller.Flush(); err != nil {
+				if ctx.Err() == nil {
+					spanStatus = trace.StatusInterrupted
+					spanLevel = trace.LevelWarn
+					spanCode = "stream_interrupted"
+					spanCause = err.Error()
+					interrupted = true
+				}
+				return false
+			}
+			return true
 		}
 		resync := func() bool {
 			return write(tui.Event{Type: tui.EventResync, DurableSequence: latestSeq}, latestSeq, stateVer)
@@ -512,4 +640,53 @@ func diffOptions(stat bool) []checkpoint.DiffOption {
 		return []checkpoint.DiffOption{checkpoint.WithStatOnly(true)}
 	}
 	return nil
+}
+
+type traceRecorderKey struct{}
+
+func withTraceRecorder(ctx context.Context, r trace.Recorder) context.Context {
+	if r == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, traceRecorderKey{}, r)
+}
+
+func traceRecorderFromContext(ctx context.Context) trace.Recorder {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(traceRecorderKey{}).(trace.Recorder)
+	return r
+}
+
+type statusResponseWriter struct {
+	http.ResponseWriter
+	status  int
+	errBody string
+}
+
+func (w *statusResponseWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusResponseWriter) Write(p []byte) (int, error) {
+	if w.status >= http.StatusBadRequest && len(w.errBody) < 512 {
+		rem := 512 - len(w.errBody)
+		if len(p) < rem {
+			rem = len(p)
+		}
+		w.errBody += string(p[:rem])
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusResponseWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
