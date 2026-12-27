@@ -41,6 +41,7 @@ type span struct {
 	open       bool
 	focused    bool
 	drawing
+	shellCache *shellWrapCache
 }
 
 type Model struct {
@@ -143,7 +144,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		stick := m.atBottom()
 		open := m.open(entry.Key)
 		focused := m.focused != "" && m.focused == entry.Key
-		drawn := m.renderer.draw(entry.Block, m.width, open, focused)
+		drawn, shellCache := m.drawBlock(entry.Block, open, focused, nil, false)
 		idx := len(m.entries)
 		start := 0
 		if idx > 0 {
@@ -154,7 +155,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 			}
 		}
 		m.entries = append(m.entries, *entry)
-		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn})
+		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn, shellCache: shellCache})
 		m.cache[entry.Key] = idx
 		m.rows = m.spans[idx].end
 		if stick {
@@ -178,7 +179,11 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		return m, true
 	}
 	stick := m.atBottom()
-	drawn := m.renderer.draw(entry.Block, m.width, open, focused)
+	var prevForDraw *span
+	if prev.entry.Key == entry.Key {
+		prevForDraw = &prev
+	}
+	drawn, shellCache := m.drawBlock(entry.Block, open, focused, prevForDraw, true)
 	start := 0
 	if last > 0 {
 		before := m.spans[last-1]
@@ -194,7 +199,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		m.cache[entry.Key] = last
 	}
 	m.entries[last] = *entry
-	m.spans[last] = span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn}
+	m.spans[last] = span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn, shellCache: shellCache}
 	m.rows = m.spans[last].end
 	if stick {
 		return m.Bottom(), true
@@ -473,6 +478,26 @@ func compact(block Block, lines []string) bool {
 	}
 }
 
+func (m Model) drawBlock(block Block, open, focused bool, prev *span, allowIncremental bool) (drawing, *shellWrapCache) {
+	shell, ok := block.(Shell)
+	if !ok {
+		return m.renderer.draw(block, m.width, open, focused), nil
+	}
+	if prev != nil && prev.shellCache != nil && prev.shellCache.width == m.width {
+		if prevShell, okPrev := prev.entry.Block.(Shell); okPrev {
+			switch {
+			case prevShell.Output == shell.Output:
+				return m.renderer.shellWithCache(shell, m.width, open, focused, prev.shellCache), prev.shellCache
+			case allowIncremental:
+				cache := updateShellWrapCache(prev.shellCache, prevShell.Output, shell.Output, m.width)
+				return m.renderer.shellWithCache(shell, m.width, open, focused, &cache), &cache
+			}
+		}
+	}
+	cache := buildShellWrapCache(shell.Output, m.width)
+	return m.renderer.shellWithCache(shell, m.width, open, focused, &cache), &cache
+}
+
 func (m Model) layout(stick bool) Model {
 	cache := make(map[string]int, len(m.entries))
 	spans := make([]span, len(m.entries))
@@ -482,17 +507,24 @@ func (m Model) layout(stick bool) Model {
 		open := m.open(entry.Key)
 		focused := m.focused != "" && m.focused == entry.Key
 		var drawn drawing
-		if prev, ok := m.cache[entry.Key]; ok && m.spans[prev].open == open && m.spans[prev].focused == focused && blocksEqual(m.spans[prev].entry.Block, entry.Block) {
-			drawn = m.spans[prev].drawing
+		var shellCache *shellWrapCache
+		if prev, ok := m.cache[entry.Key]; ok {
+			prevSpan := &m.spans[prev]
+			if prevSpan.open == open && prevSpan.focused == focused && blocksEqual(prevSpan.entry.Block, entry.Block) {
+				drawn = prevSpan.drawing
+				shellCache = prevSpan.shellCache
+			} else {
+				drawn, shellCache = m.drawBlock(entry.Block, open, focused, prevSpan, false)
+			}
 		} else {
-			drawn = m.renderer.draw(entry.Block, m.width, open, focused)
+			drawn, shellCache = m.drawBlock(entry.Block, open, focused, nil, false)
 		}
 		cache[entry.Key] = i
 		isCompact := compact(entry.Block, drawn.lines)
 		if i > 0 && !(previousCompact && isCompact) {
 			rows++
 		}
-		spans[i] = span{start: rows, end: rows + len(drawn.lines), entry: entry, open: open, focused: focused, drawing: drawn}
+		spans[i] = span{start: rows, end: rows + len(drawn.lines), entry: entry, open: open, focused: focused, drawing: drawn, shellCache: shellCache}
 		rows += len(drawn.lines)
 		previousCompact = isCompact
 	}
