@@ -1089,3 +1089,69 @@ func TestServerACPRegistryAndDoctorRPCs(t *testing.T) {
 		t.Fatalf("expected doctor fix applied and vacuumed, got %+v", fixed.Fix)
 	}
 }
+
+func TestRPCRelocateProjectAndWorkspaceMissingErrorCode(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	oldRoot := t.TempDir()
+	newRoot := t.TempDir()
+	adapter := mock.New(mock.WithInstanceID("mock"))
+
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start server")
+	defer func() { check.NoError(t, srv.Close(), "close server") }()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial server")
+	defer c.Close()
+
+	proj, created, err := c.RegisterProject(ctx, oldRoot, "MovedApp")
+	check.NoError(t, err, "register project")
+	if !created {
+		t.Fatal("expected new project created")
+	}
+
+	check.NoError(t, os.RemoveAll(oldRoot), "remove old root")
+
+	shown, err := c.ShowProject(ctx, proj.ID)
+	check.NoError(t, err, "show project with missing folder")
+	if shown.WorkspaceHealth != app.WorkspaceHealthMissing || shown.MissingWorkspacePath != proj.WorkspaceRoot {
+		t.Fatalf("unexpected workspace health: %+v", shown)
+	}
+
+	_, err = c.RelocateProject(ctx, orchestrator.RelocateProjectInput{
+		ProjectID:        proj.ID,
+		NewWorkspaceRoot: filepath.Join(t.TempDir(), "nonexistent"),
+	})
+	if !errors.Is(err, orchestrator.ErrWorkspaceMissing) {
+		t.Fatalf("relocate to missing dir err = %v, want ErrWorkspaceMissing via workspace_missing RPC code", err)
+	}
+
+	_, err = c.RelocateProject(ctx, orchestrator.RelocateProjectInput{
+		ProjectID:                    proj.ID,
+		NewWorkspaceRoot:             newRoot,
+		ExpectedMissingWorkspaceRoot: filepath.Join(t.TempDir(), "other"),
+	})
+	if !errors.Is(err, orchestrator.ErrProjectRelocateConflict) {
+		t.Fatalf("relocate conflict err = %v, want ErrProjectRelocateConflict via RPC", err)
+	}
+
+	relocated, err := c.RelocateProject(ctx, orchestrator.RelocateProjectInput{
+		ProjectID:                    proj.ID,
+		NewWorkspaceRoot:             newRoot,
+		ExpectedMissingWorkspaceRoot: proj.WorkspaceRoot,
+	})
+	check.NoError(t, err, "relocate project via RPC")
+	if relocated.WorkspaceHealth != app.WorkspaceHealthReachable {
+		t.Fatalf("expected reachable after relocate, got %+v", relocated)
+	}
+	if relocated.Project.WorkspaceRoot != newRoot {
+		canonNew, _ := filepath.EvalSymlinks(newRoot)
+		if relocated.Project.WorkspaceRoot != canonNew {
+			t.Fatalf("relocated WorkspaceRoot = %q, want %q", relocated.Project.WorkspaceRoot, newRoot)
+		}
+	}
+}

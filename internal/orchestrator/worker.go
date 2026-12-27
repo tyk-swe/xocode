@@ -301,7 +301,7 @@ func isRetryableEffectError(eff domain.OutboxEffect, err error) bool {
 		context.Canceled, context.DeadlineExceeded,
 		provider.ErrUnsupported, provider.ErrSteerUnsupported, provider.ErrSteerDeclined,
 		provider.ErrRollbackUnsupported, provider.ErrForkUnsupported,
-		ErrThreadNotFound, ErrThreadDeleted, ErrCapabilityUnsupported, checkpoint.ErrSharedWorkspace,
+		ErrThreadNotFound, ErrThreadDeleted, ErrCapabilityUnsupported, ErrWorkspaceMissing, checkpoint.ErrSharedWorkspace,
 	}
 	for _, target := range nonRetryable {
 		if errors.Is(err, target) {

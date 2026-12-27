@@ -331,6 +331,7 @@ const WorkflowStore Method[workflow.StoreRequest, []workflow.Entry] = "WorkflowS
 const WorkflowHooks Method[workflow.HookRequest, []workflow.Hook] = "WorkflowHooks"
 
 const ShowProject Method[domain.ProjectID, app.ProjectShowResult] = "ShowProject"
+const RelocateProject Method[orchestrator.RelocateProjectInput, app.ProjectShowResult] = "RelocateProject"
 const UpdateProjectSettings Method[app.ProjectSettingsUpdate, app.ProjectShowResult] = "UpdateProjectSettings"
 
 type TrustProjectRepoScriptsInput struct {

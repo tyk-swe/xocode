@@ -25,6 +25,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -250,6 +251,10 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "config_conflict"
 			case errors.Is(err, config.ErrPolicyViolation):
 				result.Code = "policy_violation"
+			case errors.Is(err, orchestrator.ErrWorkspaceMissing):
+				result.Code = "workspace_missing"
+			case errors.Is(err, orchestrator.ErrProjectRelocateConflict):
+				result.Code = "project_relocate_conflict"
 			case errors.Is(err, os.ErrExist):
 				result.Code = "already_exists"
 			}

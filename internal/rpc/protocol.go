@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/tui"
 )
 
@@ -121,6 +122,18 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 				return out.Value, config.ErrPolicyViolation
 			}
 			return out.Value, fmt.Errorf("%w: %s", config.ErrPolicyViolation, msg)
+		case "workspace_missing":
+			msg := strings.TrimPrefix(out.Error, orchestrator.ErrWorkspaceMissing.Error()+": ")
+			if msg == orchestrator.ErrWorkspaceMissing.Error() {
+				return out.Value, orchestrator.ErrWorkspaceMissing
+			}
+			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrWorkspaceMissing, msg)
+		case "project_relocate_conflict":
+			msg := strings.TrimPrefix(out.Error, orchestrator.ErrProjectRelocateConflict.Error()+": ")
+			if msg == orchestrator.ErrProjectRelocateConflict.Error() {
+				return out.Value, orchestrator.ErrProjectRelocateConflict
+			}
+			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrProjectRelocateConflict, msg)
 		case "already_exists":
 			return out.Value, fmt.Errorf("%w: %s", os.ErrExist, out.Error)
 		}

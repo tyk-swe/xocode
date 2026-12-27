@@ -199,6 +199,11 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		res.Project = redactRPCProject(res.Project)
 		return res, err
 	})
+	handle(mux, rpc.RelocateProject, func(ctx context.Context, in orchestrator.RelocateProjectInput) (app.ProjectShowResult, error) {
+		res, err := a.RelocateProject(ctx, in)
+		res.Project = redactRPCProject(res.Project)
+		return res, err
+	})
 	handle(mux, rpc.UpdateProjectSettings, func(ctx context.Context, in app.ProjectSettingsUpdate) (app.ProjectShowResult, error) {
 		res, err := a.UpdateProjectSettings(ctx, in)
 		res.Project = redactRPCProject(res.Project)
