@@ -109,7 +109,7 @@ func (e *Workspaces) HandoffThreadToWorktree(ctx context.Context, in WorktreeHan
 		}
 		baseRef = head
 	}
-	ws, err := provisionThreadWorkspace(ctx, project, in.ThreadID, CreateThreadInput{
+	ws, err := provisionThreadWorkspace(ctx, e.worktreeCache, project, in.ThreadID, CreateThreadInput{
 		CreateWorktree: true,
 		Branch:         in.Branch,
 		BaseBranch:     baseRef,

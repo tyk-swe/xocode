@@ -31,11 +31,12 @@ type threadWorkspace struct {
 	repoDir       string
 	repoWorktrees []domain.ThreadRepoWorktree
 	policy        *domain.WorktreePolicy
+	cache         *checkpoint.WorktreeCheckoutCache
 	created       *checkpoint.WorktreeInfo
 	createdRepos  []createdRepoWorktree
 }
 
-func provisionThreadWorkspace(ctx context.Context, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, error) {
+func provisionThreadWorkspace(ctx context.Context, cache *checkpoint.WorktreeCheckoutCache, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, error) {
 	if !input.CreateWorktree {
 		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil
 	}
@@ -46,11 +47,12 @@ func provisionThreadWorkspace(ctx context.Context, project domain.Project, threa
 	if len(repos) == 0 {
 		return threadWorkspace{}, fmt.Errorf("%w: worktrees require a Git repository. Open a repository inside %s or start without a worktree", ErrCommandRejected, project.WorkspaceRoot)
 	}
-	return plannedWorktreeWithRepos(project, threadID, input, repos).create(ctx, input.BaseBranch)
+	return plannedWorktreeWithRepos(project, threadID, input, repos, cache).create(ctx, input.BaseBranch)
 }
 
 func provisionDerivedWorkspace(
 	ctx context.Context,
+	cache *checkpoint.WorktreeCheckoutCache,
 	project domain.Project,
 	source domain.ThreadProjection,
 	sourceCwd string,
@@ -64,7 +66,7 @@ func provisionDerivedWorkspace(
 	if len(repos) == 0 {
 		return threadWorkspace{}, fmt.Errorf("%w: worktrees require a Git repository. Open a repository inside %s or start without a worktree", ErrCommandRejected, project.WorkspaceRoot)
 	}
-	planned := plannedWorktreeWithRepos(project, targetThreadID, input, repos)
+	planned := plannedWorktreeWithRepos(project, targetThreadID, input, repos, cache)
 	baseRef := strings.TrimSpace(input.BaseBranch)
 	if len(planned.repoWorktrees) == 0 {
 		if baseRef == "" {
@@ -94,7 +96,7 @@ func provisionDerivedWorkspace(
 	return planned.createWithRepoBases(ctx, baseRef, repoBaseRefs)
 }
 
-func launchWorkspace(ctx context.Context, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, *domain.RunPreparation, error) {
+func launchWorkspace(ctx context.Context, cache *checkpoint.WorktreeCheckoutCache, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, *domain.RunPreparation, error) {
 	if !input.CreateWorktree {
 		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil, nil
 	}
@@ -105,11 +107,23 @@ func launchWorkspace(ctx context.Context, project domain.Project, threadID domai
 	if len(repos) == 0 {
 		return threadWorkspace{}, nil, fmt.Errorf("%w: worktrees require a Git repository. Open a repository inside %s or start without a worktree", ErrCommandRejected, project.WorkspaceRoot)
 	}
-	planned := plannedWorktreeWithRepos(project, threadID, input, repos)
+	planned := plannedWorktreeWithRepos(project, threadID, input, repos, cache)
 	base := input.BaseBranch
+	if cache != nil {
+		if len(planned.repoWorktrees) == 0 {
+			cache.Prepare(ctx, planned.repoDir, planned.worktreePath, base)
+		} else {
+			for _, target := range planned.repoWorktrees {
+				cache.Prepare(ctx, target.RepoPath, target.WorktreePath, base)
+			}
+		}
+	}
 	if input.StartFromOrigin && len(planned.repoWorktrees) == 0 {
 		commit, err := checkpoint.FetchWorktreeBase(ctx, planned.repoDir, base)
 		if err != nil {
+			if cache != nil {
+				cache.CancelPrepared(planned.worktreePath)
+			}
 			return threadWorkspace{}, nil, err
 		}
 		base = commit
@@ -225,8 +239,9 @@ func plannedWorktree(project domain.Project, threadID domain.ThreadID, input Cre
 	}
 }
 
-func plannedWorktreeWithRepos(project domain.Project, threadID domain.ThreadID, input CreateThreadInput, repos []checkpoint.DiscoveredRepo) threadWorkspace {
+func plannedWorktreeWithRepos(project domain.Project, threadID domain.ThreadID, input CreateThreadInput, repos []checkpoint.DiscoveredRepo, cache *checkpoint.WorktreeCheckoutCache) threadWorkspace {
 	ws := plannedWorktree(project, threadID, input)
+	ws.cache = cache
 	canonRoot := canonicalDirPath(project.WorkspaceRoot)
 	if len(repos) == 1 && !repos[0].Tracked && checkpoint.PathContains(canonicalDirPath(repos[0].Path), canonRoot) {
 		ws.repoDir = repos[0].Path
@@ -247,13 +262,14 @@ func plannedWorktreeWithRepos(project domain.Project, threadID domain.ThreadID, 
 	return ws
 }
 
-func plannedWorkspaceFromThread(project domain.Project, thread domain.AppThread) threadWorkspace {
+func plannedWorkspaceFromThread(project domain.Project, thread domain.AppThread, cache *checkpoint.WorktreeCheckoutCache) threadWorkspace {
 	return threadWorkspace{
 		branch:        thread.Branch,
 		worktreePath:  thread.WorktreePath,
 		repoDir:       project.WorkspaceRoot,
 		repoWorktrees: slices.Clone(thread.RepoWorktrees),
 		policy:        project.WorktreePolicy,
+		cache:         cache,
 	}
 }
 
@@ -291,6 +307,9 @@ func (w threadWorkspace) createWithRepoBases(ctx context.Context, baseRef string
 		repoFound,
 	)
 	opts := worktreeOptionsFromResolved(w.repoDir, resolved)
+	if w.cache != nil {
+		opts = append(opts, checkpoint.WithWorktreeCache(w.cache))
+	}
 	if len(w.repoWorktrees) == 0 {
 		info, err := checkpoint.CreateWorktree(ctx, w.repoDir, baseRef, w.branch, w.worktreePath, opts...)
 		if err != nil {
