@@ -556,6 +556,9 @@ func (c *vcsCoordinator) maybeAutoPull(ctx context.Context, upd vcs.Update) {
 			c.mu.Unlock()
 			releaseWatcher()
 		}()
+		if err := c.engine.Workspaces.AssertCheckoutIdle(ctx, upd.Workdir, ""); err != nil {
+			return
+		}
 		_ = c.fastForward(ctx, upd.Workdir, st)
 	}()
 }

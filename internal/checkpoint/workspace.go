@@ -615,7 +615,7 @@ func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duratio
 }
 
 func detectBaseBranchFromMetadata(gitDir, commonDir string) (string, bool) {
-	if gitDir == "" || isReftableRepo(gitDir, commonDir) {
+	if reftable, err := isReftableRepo(gitDir, commonDir); gitDir == "" || err != nil || reftable {
 		return "", false
 	}
 	if target, state := readRemoteHeadSymref(gitDir, commonDir); state == refMetadataInvalid {

@@ -2,9 +2,17 @@ package app
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -13,12 +21,26 @@ import (
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
-const worktreeCleanupSweepInterval = 5 * time.Minute
+const (
+	worktreeCleanupSweepInterval = 5 * time.Minute
+	worktreeCleanupSweepTimeout  = 2 * time.Minute
+	maxOrphanScanEntries         = 4096
+	maxOrphanContainerDepth      = 2
+)
+
+type OrphanWorktreeReport struct {
+	Path    string `json:"path"`
+	Cleaned bool   `json:"cleaned"`
+	Reason  string `json:"reason,omitempty"`
+}
 
 type WorktreeCleanupReport struct {
-	Evaluated   int `json:"evaluated"`
-	Enqueued    int `json:"enqueued"`
-	PrunedRepos int `json:"prunedRepos"`
+	Evaluated      int                    `json:"evaluated"`
+	Enqueued       int                    `json:"enqueued"`
+	PrunedRepos    int                    `json:"prunedRepos"`
+	OrphansFound   int                    `json:"orphansFound,omitempty"`
+	OrphansCleaned int                    `json:"orphansCleaned,omitempty"`
+	Orphans        []OrphanWorktreeReport `json:"orphans,omitempty"`
 }
 
 type worktreeCleanupSweeper struct {
@@ -109,6 +131,14 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 	if s == nil || s.store == nil || s.engine == nil {
 		return report
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, worktreeCleanupSweepTimeout)
+		defer cancel()
+	}
 	shells, err := s.store.Projections().ListShells(ctx, store.ThreadListFilter{
 		IncludeArchived:  true,
 		IncludeSubagents: true,
@@ -168,7 +198,9 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 		}
 	}
 
-	if report.Enqueued > 0 {
+	s.sweepOrphanWorktrees(ctx, projects, shells, &report, reposToPrune)
+
+	if report.Enqueued > 0 || report.OrphansCleaned > 0 {
 		for root := range reposToPrune {
 			if ctx.Err() != nil {
 				break
@@ -179,6 +211,265 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 		}
 	}
 	return report
+}
+
+type orphanCandidate struct {
+	path      string
+	container string
+}
+
+func (s *worktreeCleanupSweeper) sweepOrphanWorktrees(
+	ctx context.Context,
+	projects []domain.Project,
+	shells []domain.ThreadShell,
+	report *WorktreeCleanupReport,
+	reposToPrune map[string]struct{},
+) {
+	protectedPaths := collectProtectedWorktreePaths(projects, shells)
+	baseDirs := collectEnabledWorktreeBaseDirs(ctx, s.rules, projects)
+	seenOrphans := make(map[string]struct{})
+	containersToTrim := make(map[string]struct{})
+
+	for baseDir, roots := range baseDirs {
+		if ctx.Err() != nil {
+			return
+		}
+		candidates := discoverOrphanWorktrees(ctx, baseDir, protectedPaths)
+		for _, cand := range candidates {
+			if ctx.Err() != nil {
+				return
+			}
+			if _, dup := seenOrphans[cand.path]; dup {
+				continue
+			}
+			seenOrphans[cand.path] = struct{}{}
+			report.OrphansFound++
+
+			mainRoot, err := checkpoint.MainRepoRoot(ctx, cand.path)
+			if err != nil || mainRoot == cand.path || !slices.Contains(roots, mainRoot) {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{Path: cand.path, Reason: "cannot confirm project ownership"})
+				continue
+			}
+			dirty, err := checkpoint.IsWorktreeDirty(ctx, cand.path)
+			if err != nil {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{
+					Path:    cand.path,
+					Cleaned: false,
+					Reason:  fmt.Sprintf("inspection error: %v", err),
+				})
+				continue
+			}
+			if dirty.Dirty() {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{
+					Path:    cand.path,
+					Cleaned: false,
+					Reason:  dirty.Reason,
+				})
+				continue
+			}
+
+			if ignored, err := checkpoint.HasIgnoredFiles(ctx, cand.path); err != nil || ignored {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{Path: cand.path, Reason: "could not rule out ignored files"})
+				continue
+			}
+
+			if err := checkpoint.RemoveWorktree(ctx, mainRoot, cand.path, false); err != nil {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{
+					Path:    cand.path,
+					Cleaned: false,
+					Reason:  err.Error(),
+				})
+				continue
+			}
+
+			report.OrphansCleaned++
+			report.Orphans = append(report.Orphans, OrphanWorktreeReport{
+				Path:    cand.path,
+				Cleaned: true,
+			})
+			reposToPrune[mainRoot] = struct{}{}
+			if cand.container != "" {
+				containersToTrim[cand.container] = struct{}{}
+			}
+		}
+	}
+
+	for container := range containersToTrim {
+		if !pathOverlapsAny(container, protectedPaths) {
+			_ = removeEmptyDirTree(container)
+		}
+	}
+}
+
+func collectProtectedWorktreePaths(projects []domain.Project, shells []domain.ThreadShell) []string {
+	seen := make(map[string]struct{})
+	var paths []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		canon, err := checkpoint.CanonicalizePath(trimmed)
+		if err != nil {
+			canon = filepath.Clean(trimmed)
+		}
+		if _, dup := seen[canon]; dup {
+			return
+		}
+		seen[canon] = struct{}{}
+		paths = append(paths, canon)
+	}
+	for _, p := range projects {
+		add(p.WorkspaceRoot)
+		for _, repo := range p.Repositories {
+			add(repo.Path)
+		}
+	}
+	for _, sh := range shells {
+		if sh.DeletedAt != nil {
+			continue
+		}
+		add(sh.WorktreePath)
+		for _, rw := range sh.RepoWorktrees {
+			add(rw.WorktreePath)
+		}
+	}
+	return paths
+}
+
+func collectEnabledWorktreeBaseDirs(ctx context.Context, cfg config.WorktreeCleanupConfig, projects []domain.Project) map[string][]string {
+	dirs := make(map[string][]string)
+	for _, p := range projects {
+		if !effectiveWorktreeCleanupRule(cfg, p).Enabled {
+			continue
+		}
+		if strings.TrimSpace(p.WorkspaceRoot) == "" {
+			continue
+		}
+		base := orchestrator.ResolveWorktreeBaseDir(p)
+		info, err := os.Lstat(base)
+		if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		canon, err := checkpoint.CanonicalizePath(base)
+		if err != nil {
+			continue
+		}
+		dirs[canon] = append(dirs[canon], projectRepoRoots(ctx, p)...)
+	}
+	return dirs
+}
+
+func discoverOrphanWorktrees(ctx context.Context, baseDir string, protectedPaths []string) []orphanCandidate {
+	entries, err := os.ReadDir(baseDir)
+	if err != nil {
+		return nil
+	}
+	var found []orphanCandidate
+	scanned := 0
+	for _, entry := range entries {
+		if ctx.Err() != nil || scanned >= maxOrphanScanEntries {
+			break
+		}
+		scanned++
+		if entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		id, managed := strings.CutPrefix(entry.Name(), "thr_")
+		if !managed || uuid.Validate(id) != nil {
+			continue
+		}
+		candidate := filepath.Join(baseDir, entry.Name())
+		if !checkpoint.PathContains(baseDir, candidate) || candidate == baseDir {
+			continue
+		}
+		if pathOverlapsAny(candidate, protectedPaths) {
+			continue
+		}
+		if isLinkedWorktreeMarker(candidate) {
+			found = append(found, orphanCandidate{path: candidate})
+			continue
+		}
+		nested := discoverNestedOrphanWorktrees(ctx, candidate, candidate, protectedPaths, 1, &scanned)
+		found = append(found, nested...)
+	}
+	return found
+}
+
+func discoverNestedOrphanWorktrees(
+	ctx context.Context,
+	container string,
+	dir string,
+	protectedPaths []string,
+	depth int,
+	scanned *int,
+) []orphanCandidate {
+	if depth > maxOrphanContainerDepth || ctx.Err() != nil || *scanned >= maxOrphanScanEntries {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var found []orphanCandidate
+	for _, entry := range entries {
+		if ctx.Err() != nil || *scanned >= maxOrphanScanEntries {
+			break
+		}
+		*scanned++
+		if entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() || entry.Name() == ".git" {
+			continue
+		}
+		child := filepath.Join(dir, entry.Name())
+		if !checkpoint.PathContains(container, child) || child == container {
+			continue
+		}
+		if pathOverlapsAny(child, protectedPaths) {
+			continue
+		}
+		if isLinkedWorktreeMarker(child) {
+			found = append(found, orphanCandidate{path: child, container: container})
+			continue
+		}
+		found = append(found, discoverNestedOrphanWorktrees(ctx, container, child, protectedPaths, depth+1, scanned)...)
+	}
+	return found
+}
+
+func isLinkedWorktreeMarker(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, ".git"))
+	if err != nil {
+		return false
+	}
+	return info.Mode().IsRegular()
+}
+
+func pathOverlapsAny(candidate string, protected []string) bool {
+	for _, p := range protected {
+		if checkpoint.PathContains(p, candidate) || checkpoint.PathContains(candidate, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeEmptyDirTree(root string) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type()&fs.ModeSymlink != 0 {
+			continue
+		}
+		if entry.IsDir() {
+			_ = removeEmptyDirTree(filepath.Join(root, entry.Name()))
+		}
+	}
+	return os.Remove(root)
 }
 
 func projectRepoRoots(ctx context.Context, p domain.Project) []string {

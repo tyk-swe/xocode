@@ -544,18 +544,6 @@ func discoverGitMetadataDirs(dir string) (repoDirs, bool, error) {
 	}
 }
 
-func isReftableRepo(gitDir, commonDir string) bool {
-	if _, err := os.Stat(filepath.Join(gitDir, "reftable", "tables.list")); err == nil {
-		return true
-	}
-	if commonDir != "" && commonDir != gitDir {
-		if _, err := os.Stat(filepath.Join(commonDir, "reftable", "tables.list")); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 func isHexOID(s string) bool {
 	if len(s) != 40 && len(s) != 64 {
 		return false
@@ -571,7 +559,7 @@ func isHexOID(s string) bool {
 }
 
 func readCurrentBranchFromMetadata(gitDir, commonDir string) (string, bool) {
-	if isReftableRepo(gitDir, commonDir) {
+	if reftable, err := isReftableRepo(gitDir, commonDir); err != nil || reftable {
 		return "", false
 	}
 	rawHead, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))

@@ -250,7 +250,22 @@ func (p CommandPolicy) DecideThreadCreate(change *threadChange, input CreateThre
 
 func (e *Threads) updateThreadMetadata(ctx context.Context, cmd domain.ThreadMetadataUpdateCommand) (domain.CommandReceipt, error) {
 	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
-
+		if cmd.Branch != nil {
+			nextBranch := strings.TrimSpace(*cmd.Branch)
+			if nextBranch != "" && nextBranch != change.proj.Thread.Branch {
+				cwd := strings.TrimSpace(change.proj.Thread.WorktreePath)
+				if cwd == "" && change.proj.Thread.ProjectID != "" {
+					if project, found, err := e.store.Projects().Get(ctx, change.proj.Thread.ProjectID, true); err != nil {
+						return err
+					} else if found {
+						cwd = strings.TrimSpace(project.WorkspaceRoot)
+					}
+				}
+				if err := assertCheckoutIdle(ctx, e.store, cwd, cmd.ThreadID); err != nil {
+					return err
+				}
+			}
+		}
 		return e.policy.DecideThreadMetadataUpdate(change, cmd)
 	})
 }

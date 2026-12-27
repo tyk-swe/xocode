@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -479,5 +480,282 @@ func TestMultiRepoForkAndDelegationPreserveAndProvisionRepoWorktrees(t *testing.
 		if _, err := os.Stat(rw.WorktreePath); err != nil {
 			t.Fatalf("isolated child repo worktree %q missing on disk: %v", rw.WorktreePath, err)
 		}
+	}
+}
+
+func TestWorktreeCleanupGuardsPausedNestedAndInspectionError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo := initOrchestratorRepo(t, filepath.Join(t.TempDir(), "repo"), map[string]string{"main.go": "package main\n"})
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	reg := provider.NewRegistry()
+	if err := reg.Register(mock.New(mock.WithInstanceID("mock"))); err != nil {
+		t.Fatalf("register mock: %v", err)
+	}
+	engine, err := NewEngine(EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		Checkpoints:        checkpoint.NewStore(),
+		WorkerCount:        1,
+		WorkerPollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if _, err := engine.Start(ctx); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer func() { _ = engine.Close(context.Background()) }()
+
+	proj, err := engine.Projects.AddProject(ctx, AddProjectInput{
+		Title:         "CleanupSafety",
+		WorkspaceRoot: repo,
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+
+	newWT := func(title string) domain.ThreadProjection {
+		tp, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+			ProjectID:      proj.ID,
+			Title:          title,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			CreateWorktree: true,
+		})
+		if err != nil {
+			t.Fatalf("CreateThread %s: %v", title, err)
+		}
+		return tp
+	}
+
+	pausedThread := newWT("paused")
+	pausedDirs, err := checkpoint.ResolveRepoMetadataDirs(ctx, pausedThread.Thread.WorktreePath)
+	if err != nil {
+		t.Fatalf("ResolveRepoMetadataDirs: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pausedDirs.GitDir, "CHERRY_PICK_HEAD"), []byte("deadbeef\n"), 0o644); err != nil {
+		t.Fatalf("write CHERRY_PICK_HEAD: %v", err)
+	}
+	if err := engine.Workspaces.handleWorktreeCleanup(ctx, domain.OutboxEffect{
+		ID:       domain.NewEffectID(),
+		ThreadID: pausedThread.Thread.ID,
+		Request: domain.OutboxEffectRequest{
+			Type:         domain.EffectWorktreeCleanup,
+			WorktreePath: pausedThread.Thread.WorktreePath,
+			ProtectDirty: true,
+		},
+	}); err != nil {
+		t.Fatalf("handleWorktreeCleanup paused: %v", err)
+	}
+	if _, err := os.Stat(pausedThread.Thread.WorktreePath); err != nil {
+		t.Fatalf("expected paused worktree preserved, stat err=%v", err)
+	}
+
+	nestedThread := newWT("nested")
+	_ = initOrchestratorRepo(t, filepath.Join(nestedThread.Thread.WorktreePath, "sub-nested"), map[string]string{"x.txt": "x\n"})
+	if err := engine.Workspaces.handleWorktreeCleanup(ctx, domain.OutboxEffect{
+		ID:       domain.NewEffectID(),
+		ThreadID: nestedThread.Thread.ID,
+		Request: domain.OutboxEffectRequest{
+			Type:         domain.EffectWorktreeCleanup,
+			WorktreePath: nestedThread.Thread.WorktreePath,
+			ProtectDirty: true,
+		},
+	}); err != nil {
+		t.Fatalf("handleWorktreeCleanup nested: %v", err)
+	}
+	if _, err := os.Stat(nestedThread.Thread.WorktreePath); err != nil {
+		t.Fatalf("expected worktree with nested repo preserved, stat err=%v", err)
+	}
+
+	brokenThread := newWT("broken")
+	if err := os.WriteFile(filepath.Join(brokenThread.Thread.WorktreePath, ".git"), []byte("gitdir: /nonexistent/path\n"), 0o644); err != nil {
+		t.Fatalf("corrupt .git: %v", err)
+	}
+	if err := engine.Workspaces.handleWorktreeCleanup(ctx, domain.OutboxEffect{
+		ID:       domain.NewEffectID(),
+		ThreadID: brokenThread.Thread.ID,
+		Request: domain.OutboxEffectRequest{
+			Type:         domain.EffectWorktreeCleanup,
+			WorktreePath: brokenThread.Thread.WorktreePath,
+			ProtectDirty: true,
+		},
+	}); err == nil {
+		t.Fatal("expected handleWorktreeCleanup to fail closed on corrupted worktree metadata")
+	}
+	if _, err := os.Stat(brokenThread.Thread.WorktreePath); err != nil {
+		t.Fatalf("expected broken worktree preserved on inspection failure, stat err=%v", err)
+	}
+
+	forceThread := newWT("force-delete")
+	if err := os.WriteFile(filepath.Join(forceThread.Thread.WorktreePath, "uncommitted.txt"), []byte("wip\n"), 0o644); err != nil {
+		t.Fatalf("write uncommitted: %v", err)
+	}
+	if err := engine.Workspaces.handleWorktreeCleanup(ctx, domain.OutboxEffect{
+		ID:       domain.NewEffectID(),
+		ThreadID: forceThread.Thread.ID,
+		Request: domain.OutboxEffectRequest{
+			Type:         domain.EffectWorktreeCleanup,
+			WorktreePath: forceThread.Thread.WorktreePath,
+			ProtectDirty: false,
+		},
+	}); err != nil {
+		t.Fatalf("handleWorktreeCleanup force: %v", err)
+	}
+	if _, err := os.Stat(forceThread.Thread.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected force cleanup to remove worktree, stat err=%v", err)
+	}
+}
+
+func TestSharedCheckoutGuardBlocksConcurrentBranchMutation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	repo := initOrchestratorRepo(t, filepath.Join(t.TempDir(), "shared-repo"), map[string]string{"main.go": "package main\n"})
+	cmd := exec.Command("git", "branch", "feature-switch")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git branch: %v\n%s", err, string(out))
+	}
+	initialBranch, err := checkpoint.CurrentBranch(ctx, repo)
+	if err != nil {
+		t.Fatalf("CurrentBranch: %v", err)
+	}
+
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapter.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+	reg := provider.NewRegistry()
+	if err := reg.Register(adapter); err != nil {
+		t.Fatalf("register mock: %v", err)
+	}
+	engine, err := NewEngine(EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		Checkpoints:        checkpoint.NewStore(),
+		WorkerCount:        2,
+		WorkerPollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	if _, err := engine.Start(ctx); err != nil {
+		t.Fatalf("engine.Start: %v", err)
+	}
+	defer func() { _ = engine.Close(context.Background()) }()
+
+	proj, err := engine.Projects.AddProject(ctx, AddProjectInput{
+		Title:         "SharedCheckout",
+		WorkspaceRoot: repo,
+	})
+	if err != nil {
+		t.Fatalf("AddProject: %v", err)
+	}
+
+	activeThread, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Active Agent Thread",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread active: %v", err)
+	}
+	otherThread, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Second Shared Thread",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	if err != nil {
+		t.Fatalf("CreateThread other: %v", err)
+	}
+	isolatedThread, err := engine.Threads.CreateThread(ctx, CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Isolated Worktree Thread",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		CreateWorktree: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateThread isolated: %v", err)
+	}
+
+	if _, err := engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.NewBaseCommand(activeThread.Thread.ID, domain.CmdMessageDispatch),
+		Text:        "hold checkout",
+	}); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p, ok, err := engine.Threads.GetThreadProjection(ctx, activeThread.Thread.ID)
+		if err == nil && ok && engine.policy.ActiveRun(&p) != nil && engine.policy.ActiveRun(&p).Status == domain.RunStatusRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for active thread run to start")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	err = engine.Workspaces.SwitchBranch(ctx, repo, "feature-switch", otherThread.Thread.ID)
+	if !errors.Is(err, ErrSharedCheckoutBusy) || !errors.Is(err, ErrActiveRunInProgress) {
+		t.Fatalf("expected ErrSharedCheckoutBusy on shared checkout switch, got %v", err)
+	}
+	if !strings.Contains(err.Error(), string(activeThread.Thread.ID)) || !strings.Contains(err.Error(), "Active Agent Thread") {
+		t.Fatalf("expected error to identify holding thread, got %q", err.Error())
+	}
+	curBranch, err := checkpoint.CurrentBranch(ctx, repo)
+	if err != nil || curBranch != initialBranch {
+		t.Fatalf("branch mutated despite conflict: got %q, want %q (err=%v)", curBranch, initialBranch, err)
+	}
+
+	targetBranch := "feature-switch"
+	if _, err := engine.Dispatch(ctx, domain.ThreadMetadataUpdateCommand{
+		BaseCommand: domain.NewBaseCommand(otherThread.Thread.ID, domain.CmdThreadMetadataUpdate),
+		Branch:      &targetBranch,
+	}); !errors.Is(err, ErrSharedCheckoutBusy) {
+		t.Fatalf("expected ErrSharedCheckoutBusy on metadata branch mutation, got %v", err)
+	}
+
+	if err := engine.Workspaces.AssertCheckoutIdle(ctx, isolatedThread.Thread.WorktreePath, isolatedThread.Thread.ID); err != nil {
+		t.Fatalf("expected isolated worktree checkout to remain idle, got %v", err)
+	}
+
+	if _, err := engine.Dispatch(ctx, domain.RunInterruptCommand{
+		BaseCommand: domain.NewBaseCommand(activeThread.Thread.ID, domain.CmdRunInterrupt),
+	}); err != nil {
+		t.Fatalf("RunInterrupt: %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		p, ok, err := engine.Threads.GetThreadProjection(ctx, activeThread.Thread.ID)
+		if err == nil && ok && engine.policy.ActiveRun(&p) == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for active thread run to stop")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if err := engine.Workspaces.SwitchBranch(ctx, repo, "feature-switch", otherThread.Thread.ID); err != nil {
+		t.Fatalf("SwitchBranch after active run stopped: %v", err)
+	}
+	curBranch, err = checkpoint.CurrentBranch(ctx, repo)
+	if err != nil || curBranch != "feature-switch" {
+		t.Fatalf("expected branch feature-switch after switch, got %q (err=%v)", curBranch, err)
 	}
 }

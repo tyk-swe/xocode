@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
@@ -148,4 +149,96 @@ func TestWorktreeCleanupSweeperTriggersDirtyProtectionAndDoctor(t *testing.T) {
 	if !docReport.Healthy || !docReport.Fix.Applied {
 		t.Fatalf("expected healthy doctor --fix report, got %+v", docReport)
 	}
+}
+
+func TestWorktreeCleanupSweeperOrphanDiscoveryAndSafety(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	repo := initCleanupTestRepo(t, filepath.Join(t.TempDir(), "repo"))
+	worktreeBase := filepath.Join(t.TempDir(), "worktree-base")
+	check.NoError(t, os.MkdirAll(worktreeBase, 0o755), "mkdir worktree base")
+
+	cfg := config.DefaultConfig(home)
+	cfg.WorktreeCleanup.ProtectDirty = new(true)
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	a := openSettlementTestApp(t, home)
+	defer func() { _ = a.Close(context.Background()) }()
+
+	project, _, err := a.RegisterProject(ctx, repo, "OrphanRepo")
+	check.NoError(t, err, "RegisterProject")
+	_, err = a.ConfigureProject(ctx, project.ID, ProjectConfigPatch{
+		CleanupEnabled:  new(true),
+		WorktreeBaseDir: &worktreeBase,
+	})
+	check.NoError(t, err, "ConfigureProject")
+
+	tracked, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "tracked thread",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		CreateWorktree: true,
+	})
+	check.NoError(t, err, "CreateThread tracked")
+
+	cleanOrphan := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "orphan-clean-branch", cleanOrphan)
+	check.NoError(t, err, "CreateWorktree cleanOrphan")
+
+	dirtyOrphan := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "orphan-dirty-branch", dirtyOrphan)
+	check.NoError(t, err, "CreateWorktree dirtyOrphan")
+	check.NoError(t, os.WriteFile(filepath.Join(dirtyOrphan, "wip.txt"), []byte("dirty\n"), 0o644), "write dirty orphan")
+
+	pausedOrphan := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "orphan-paused-branch", pausedOrphan)
+	check.NoError(t, err, "CreateWorktree pausedOrphan")
+	pausedDirs, err := checkpoint.ResolveRepoMetadataDirs(ctx, pausedOrphan)
+	check.NoError(t, err, "ResolveRepoMetadataDirs pausedOrphan")
+	check.NoError(t, os.MkdirAll(filepath.Join(pausedDirs.GitDir, "rebase-merge"), 0o755), "create paused state")
+
+	nestedOrphan := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "orphan-nested-branch", nestedOrphan)
+	check.NoError(t, err, "CreateWorktree nestedOrphan")
+	_ = initCleanupTestRepo(t, filepath.Join(nestedOrphan, "nested-child"))
+
+	userWorktree := filepath.Join(worktreeBase, "my-work")
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "user-branch", userWorktree)
+	check.NoError(t, err, "create unrelated worktree")
+	unrelated := initCleanupTestRepo(t, filepath.Join(t.TempDir(), "unrelated"))
+	otherWorktree := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, unrelated, "", "other-branch", otherWorktree)
+	check.NoError(t, err, "create other repository worktree")
+	ignored := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "ignored-branch", ignored)
+	check.NoError(t, err, "create worktree with ignored data")
+	check.NoError(t, os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("private.txt\n"), 0o600), "exclude private file")
+	check.NoError(t, os.WriteFile(filepath.Join(ignored, "private.txt"), []byte("private\n"), 0o600), "write private file")
+
+	outsideWT := filepath.Join(t.TempDir(), "outside-wt")
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "outside-branch", outsideWT)
+	check.NoError(t, err, "CreateWorktree outsideWT")
+	check.NoError(t, os.Symlink(outsideWT, filepath.Join(worktreeBase, "symlink-orphan")), "symlink outside worktree")
+
+	report, err := a.SweepWorktreesOnce(ctx)
+	check.NoError(t, err, "SweepWorktreesOnce")
+	if report.OrphansFound != 6 {
+		t.Fatalf("expected 6 orphans found, got %+v", report)
+	}
+	if report.OrphansCleaned != 1 {
+		t.Fatalf("expected 1 orphan cleaned, got %+v", report)
+	}
+
+	waitForWorktreeRemoval(t, cleanOrphan, true)
+	waitForWorktreeRemoval(t, dirtyOrphan, false)
+	waitForWorktreeRemoval(t, pausedOrphan, false)
+	waitForWorktreeRemoval(t, nestedOrphan, false)
+	waitForWorktreeRemoval(t, tracked.Thread.WorktreePath, false)
+	waitForWorktreeRemoval(t, outsideWT, false)
+	waitForWorktreeRemoval(t, userWorktree, false)
+	waitForWorktreeRemoval(t, otherWorktree, false)
+	waitForWorktreeRemoval(t, ignored, false)
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,14 +38,21 @@ func WithWorktreeLayoutHook(hook string) WorktreeOption {
 }
 
 type WorktreeDirtyStatus struct {
-	HasUncommitted bool   `json:"hasUncommitted"`
-	HasUnpushed    bool   `json:"hasUnpushed"`
-	Ahead          int    `json:"ahead,omitempty"`
-	Reason         string `json:"reason,omitempty"`
+	HasUncommitted  bool     `json:"hasUncommitted"`
+	HasUnpushed     bool     `json:"hasUnpushed"`
+	Ahead           int      `json:"ahead,omitempty"`
+	PausedOperation string   `json:"pausedOperation,omitempty"`
+	DirtySubmodules []string `json:"dirtySubmodules,omitempty"`
+	NestedRepos     []string `json:"nestedRepos,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
 }
 
 func (s WorktreeDirtyStatus) Dirty() bool {
-	return s.HasUncommitted || s.HasUnpushed
+	return s.HasUncommitted ||
+		s.HasUnpushed ||
+		s.PausedOperation != "" ||
+		len(s.DirtySubmodules) > 0 ||
+		len(s.NestedRepos) > 0
 }
 
 type WorktreeInfo struct {
@@ -277,6 +285,24 @@ func runWorktreeLayoutHook(ctx context.Context, hook, repoRoot, worktreePath, br
 	return nil
 }
 
+const maxNestedRepoWalkEntries = 100000
+
+type pausedOperationState struct {
+	name  string
+	isRef bool
+}
+
+var pausedOperationStates = []pausedOperationState{
+	{name: "rebase-merge"},
+	{name: "rebase-apply"},
+	{name: "MERGE_HEAD", isRef: true},
+	{name: "MERGE_AUTOSTASH", isRef: true},
+	{name: "CHERRY_PICK_HEAD", isRef: true},
+	{name: "REVERT_HEAD", isRef: true},
+	{name: "sequencer"},
+	{name: "BISECT_LOG"},
+}
+
 func IsWorktreeDirty(ctx context.Context, worktreePath string) (WorktreeDirtyStatus, error) {
 	dirs, err := resolveRepoDirs(ctx, worktreePath, defaultCommandTimeout)
 	if err != nil {
@@ -289,42 +315,318 @@ func IsWorktreeDirty(ctx context.Context, worktreePath string) (WorktreeDirtySta
 	if err != nil {
 		return WorktreeDirtyStatus{}, err
 	}
-	status := WorktreeDirtyStatus{
-		HasUncommitted: porcelain.dirty,
+	hasUnpushed, ahead, err := inspectRepoUnpushed(ctx, dirs.repoRoot, porcelain)
+	if err != nil {
+		return WorktreeDirtyStatus{}, err
 	}
+	pausedOp, err := detectPausedOperation(ctx, dirs.repoRoot, dirs.gitDir, dirs.commonDir)
+	if err != nil {
+		return WorktreeDirtyStatus{}, err
+	}
+	submodulePaths := make(map[string]struct{})
+	dirtySubmodules, err := inspectSubmodules(ctx, dirs.repoRoot, "", submodulePaths)
+	if err != nil {
+		return WorktreeDirtyStatus{}, err
+	}
+	nestedRepos, err := detectNestedGitRepos(ctx, dirs.repoRoot, submodulePaths)
+	if err != nil {
+		return WorktreeDirtyStatus{}, err
+	}
+
+	status := WorktreeDirtyStatus{
+		HasUncommitted:  porcelain.dirty,
+		HasUnpushed:     hasUnpushed,
+		Ahead:           ahead,
+		PausedOperation: pausedOp,
+		DirtySubmodules: dirtySubmodules,
+		NestedRepos:     nestedRepos,
+	}
+	status.Reason = formatWorktreeDirtyReason(status)
+	return status, nil
+}
+
+func HasIgnoredFiles(ctx context.Context, worktreePath string) (bool, error) {
+	result, err := runGitArgs(ctx, worktreePath, "worktree.ignored", defaultCommandTimeout,
+		"--no-optional-locks", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+	return len(result.stdout) != 0, err
+}
+
+func inspectRepoUnpushed(ctx context.Context, repoRoot string, porcelain porcelainStatus) (bool, int, error) {
 	if porcelain.upstream != "" && porcelain.ahead > 0 {
-		status.HasUnpushed = true
-		status.Ahead = porcelain.ahead
-	} else if porcelain.headOID != "" {
-		remotesRes, remErr := runGitArgs(ctx, dirs.repoRoot, "worktree.remotes", defaultCommandTimeout, "remote")
-		hasRemotes := remErr == nil && len(strings.Fields(string(remotesRes.stdout))) > 0
-		if hasRemotes {
-			if revRes, revErr := runGitArgs(ctx, dirs.repoRoot, "worktree.unpushed", defaultCommandTimeout, "rev-list", "--count", "HEAD", "--not", "--remotes"); revErr == nil {
-				if n, convErr := strconv.Atoi(strings.TrimSpace(string(revRes.stdout))); convErr == nil && n > 0 {
-					status.HasUnpushed = true
-					status.Ahead = n
-				}
-			}
-		} else {
-			if base, baseErr := detectBaseBranch(ctx, dirs.repoRoot, defaultCommandTimeout); baseErr == nil && base != "" && base != porcelain.branch {
-				if revRes, revErr := runGitArgs(ctx, dirs.repoRoot, "worktree.ahead-base", defaultCommandTimeout, "rev-list", "--count", base+"..HEAD"); revErr == nil {
-					if n, convErr := strconv.Atoi(strings.TrimSpace(string(revRes.stdout))); convErr == nil && n > 0 {
-						status.HasUnpushed = true
-						status.Ahead = n
-					}
-				}
-			}
+		return true, porcelain.ahead, nil
+	}
+	if porcelain.headOID == "" {
+		return false, 0, nil
+	}
+	remotesRes, err := runGitArgs(ctx, repoRoot, "worktree.remotes", defaultCommandTimeout, "--no-optional-locks", "remote")
+	if err != nil {
+		return false, 0, err
+	}
+	if len(strings.Fields(string(remotesRes.stdout))) > 0 {
+		revRes, err := runGitArgs(ctx, repoRoot, "worktree.unpushed", defaultCommandTimeout, "--no-optional-locks", "rev-list", "--count", "HEAD", "--not", "--remotes")
+		if err != nil {
+			return false, 0, err
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(revRes.stdout)))
+		if err != nil {
+			return false, 0, fmt.Errorf("checkpoint worktree: parse unpushed count: %w", err)
+		}
+		return n > 0, n, nil
+	}
+	base, err := detectBaseBranch(ctx, repoRoot, defaultCommandTimeout)
+	if err != nil {
+		return false, 0, err
+	}
+	if base == "" || base == porcelain.branch {
+		return false, 0, nil
+	}
+	revRes, err := runGitArgs(ctx, repoRoot, "worktree.ahead-base", defaultCommandTimeout, "--no-optional-locks", "rev-list", "--count", base+"..HEAD")
+	if err != nil {
+		return false, 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(revRes.stdout)))
+	if err != nil {
+		return false, 0, fmt.Errorf("checkpoint worktree: parse ahead count: %w", err)
+	}
+	return n > 0, n, nil
+}
+
+func detectPausedOperation(ctx context.Context, repoRoot, gitDir, commonDir string) (string, error) {
+	for _, state := range pausedOperationStates {
+		_, err := os.Lstat(filepath.Join(gitDir, state.name))
+		if err == nil {
+			return state.name, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("checkpoint worktree: inspect paused state %s: %w", state.name, err)
 		}
 	}
-	switch {
-	case status.HasUncommitted && status.HasUnpushed:
-		status.Reason = fmt.Sprintf("uncommitted changes and %d unpushed commit(s)", status.Ahead)
-	case status.HasUncommitted:
-		status.Reason = "uncommitted changes"
-	case status.HasUnpushed:
-		status.Reason = fmt.Sprintf("%d unpushed commit(s)", status.Ahead)
+	reftable, err := isReftableRepo(gitDir, commonDir)
+	if err != nil {
+		return "", err
 	}
-	return status, nil
+	if !reftable {
+		return "", nil
+	}
+	for _, state := range pausedOperationStates {
+		if !state.isRef {
+			continue
+		}
+		exists, err := pausedOperationRefExists(ctx, repoRoot, state.name)
+		if err != nil {
+			return "", err
+		}
+		if exists {
+			return state.name, nil
+		}
+	}
+	return "", nil
+}
+
+func isReftableRepo(gitDir, commonDir string) (bool, error) {
+	for _, dir := range []string{gitDir, commonDir} {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(dir, "reftable"))
+		if err == nil && info.IsDir() {
+			return true, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("checkpoint worktree: inspect reftable dir: %w", err)
+		}
+	}
+	return false, nil
+}
+
+func pausedOperationRefExists(ctx context.Context, repoRoot, ref string) (bool, error) {
+	res, err := runGitArgs(ctx, repoRoot, "worktree.paused-ref", defaultCommandTimeout, "--no-optional-locks", "rev-parse", "--verify", "--quiet", ref)
+	if err == nil {
+		return strings.TrimSpace(string(res.stdout)) != "", nil
+	}
+	if !isContextError(err) && res.exitCode == 1 {
+		return false, nil
+	}
+	return false, err
+}
+
+func inspectSubmodules(ctx context.Context, repoRoot, relPrefix string, registered map[string]struct{}) ([]string, error) {
+	gitlinks, err := listGitlinkPaths(ctx, repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	var dirty []string
+	for _, rel := range gitlinks {
+		fullRel := rel
+		if relPrefix != "" {
+			fullRel = relPrefix + "/" + rel
+		}
+		registered[fullRel] = struct{}{}
+
+		subDir := filepath.Join(repoRoot, filepath.FromSlash(rel))
+		info, err := os.Lstat(subDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("checkpoint worktree: stat submodule %s: %w", fullRel, err)
+		}
+		if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(subDir, ".git")); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("checkpoint worktree: stat submodule git dir %s: %w", fullRel, err)
+		}
+
+		subDirs, err := resolveRepoDirs(ctx, subDir, defaultCommandTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: resolve submodule %s: %w", fullRel, err)
+		}
+		subPorcelain, err := inspectPorcelainV2(ctx, subDirs.repoRoot, defaultCommandTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: status submodule %s: %w", fullRel, err)
+		}
+		subUnpushed, subAhead, err := inspectRepoUnpushed(ctx, subDirs.repoRoot, subPorcelain)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: unpushed submodule %s: %w", fullRel, err)
+		}
+		subPaused, err := detectPausedOperation(ctx, subDirs.repoRoot, subDirs.gitDir, subDirs.commonDir)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint worktree: paused state submodule %s: %w", fullRel, err)
+		}
+
+		var reasons []string
+		if subPorcelain.dirty {
+			reasons = append(reasons, "uncommitted changes")
+		}
+		if subUnpushed {
+			reasons = append(reasons, fmt.Sprintf("%d unpushed commit(s)", subAhead))
+		}
+		if subPaused != "" {
+			reasons = append(reasons, "paused "+subPaused)
+		}
+		if len(reasons) > 0 {
+			dirty = append(dirty, fmt.Sprintf("%s (%s)", fullRel, strings.Join(reasons, ", ")))
+		}
+
+		nestedDirty, err := inspectSubmodules(ctx, subDirs.repoRoot, fullRel, registered)
+		if err != nil {
+			return nil, err
+		}
+		dirty = append(dirty, nestedDirty...)
+	}
+	return dirty, nil
+}
+
+func listGitlinkPaths(ctx context.Context, repoRoot string) ([]string, error) {
+	res, err := runGitArgs(ctx, repoRoot, "worktree.submodules-list", defaultCommandTimeout, "--no-optional-locks", "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{})
+	var paths []string
+	for entry := range bytes.SplitSeq(res.stdout, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		meta, rel, ok := strings.Cut(string(entry), "\t")
+		if !ok || !strings.HasPrefix(meta, "160000 ") {
+			continue
+		}
+		clean := cleanRelativePath(rel)
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
+	}
+	slices.Sort(paths)
+	return paths, nil
+}
+
+func detectNestedGitRepos(ctx context.Context, repoRoot string, submodulePaths map[string]struct{}) ([]string, error) {
+	var nested []string
+	visited := 0
+	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if walkErr != nil {
+			return fmt.Errorf("checkpoint worktree: scan nested repos at %s: %w", path, walkErr)
+		}
+		visited++
+		if visited > maxNestedRepoWalkEntries {
+			return fmt.Errorf("checkpoint worktree: nested repo scan exceeded %d entries", maxNestedRepoWalkEntries)
+		}
+		if path == repoRoot {
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if d.Name() == ".git" {
+			parent := filepath.Dir(path)
+			if parent != repoRoot {
+				rel, err := filepath.Rel(repoRoot, parent)
+				if err != nil {
+					return fmt.Errorf("checkpoint worktree: relative path for nested repo %s: %w", parent, err)
+				}
+				slashRel := filepath.ToSlash(rel)
+				if _, isSubmodule := submodulePaths[slashRel]; !isSubmodule {
+					nested = append(nested, slashRel)
+				}
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.Sort(nested)
+	return nested, nil
+}
+
+func formatWorktreeDirtyReason(status WorktreeDirtyStatus) string {
+	var parts []string
+	if status.HasUncommitted {
+		parts = append(parts, "uncommitted changes")
+	}
+	if status.HasUnpushed {
+		parts = append(parts, fmt.Sprintf("%d unpushed commit(s)", status.Ahead))
+	}
+	if status.PausedOperation != "" {
+		parts = append(parts, fmt.Sprintf("paused git operation (%s)", status.PausedOperation))
+	}
+	if len(status.DirtySubmodules) > 0 {
+		parts = append(parts, fmt.Sprintf("dirty submodule(s): %s", strings.Join(status.DirtySubmodules, ", ")))
+	}
+	if len(status.NestedRepos) > 0 {
+		parts = append(parts, fmt.Sprintf("nested git repository: %s", strings.Join(status.NestedRepos, ", ")))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func SwitchBranch(ctx context.Context, dir, branch string) error {
+	trimmed := strings.TrimSpace(branch)
+	if err := validateRefArg(trimmed); err != nil {
+		return fmt.Errorf("checkpoint worktree: invalid branch: %w", err)
+	}
+	canonical, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
+	if err != nil {
+		return err
+	}
+	_, err = runGitArgs(ctx, canonical, "worktree.switch-branch", defaultCommandTimeout, "checkout", trimmed)
+	return err
 }
 
 func ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
