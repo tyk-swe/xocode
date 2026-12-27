@@ -82,6 +82,20 @@ func (a *App) ListProjectToolApprovals(ctx context.Context, projectID domain.Pro
 	return a.store.ToolApprovals().List(ctx, projectID, providerID)
 }
 
+func (a *App) ListSessionToolApprovals(_ context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.SessionToolApproval, error) {
+	if a.tools == nil {
+		return nil, nil
+	}
+	return a.tools.ListSessionToolApprovals(projectID, providerID), nil
+}
+
+func (a *App) RevokeSessionToolApproval(_ context.Context, sessionID domain.ProviderSessionID, toolName string) (bool, error) {
+	if a.tools == nil {
+		return false, nil
+	}
+	return a.tools.RevokeSessionToolApproval(sessionID, toolName), nil
+}
+
 func (a *App) RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
 	revoked, err := a.store.ToolApprovals().Revoke(ctx, projectID, providerID, toolName)
 	if err != nil {

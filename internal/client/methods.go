@@ -604,11 +604,25 @@ func (c *Client) ListProjectToolApprovals(ctx context.Context, projectID domain.
 	})
 }
 
+func (c *Client) ListSessionToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.SessionToolApproval, error) {
+	return rpc.ListSessionToolApprovals.Invoke(ctx, c, rpc.ProjectToolApprovalFilterInput{
+		ProjectID:          projectID,
+		ProviderInstanceID: providerID,
+	})
+}
+
 func (c *Client) RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
 	return rpc.RevokeProjectToolApproval.Invoke(ctx, c, rpc.RevokeProjectToolApprovalInput{
 		ProjectID:          projectID,
 		ProviderInstanceID: providerID,
 		ToolName:           toolName,
+	})
+}
+
+func (c *Client) RevokeSessionToolApproval(ctx context.Context, sessionID domain.ProviderSessionID, toolName string) (bool, error) {
+	return rpc.RevokeSessionToolApproval.Invoke(ctx, c, rpc.RevokeSessionToolApprovalInput{
+		SessionID: sessionID,
+		ToolName:  toolName,
 	})
 }
 

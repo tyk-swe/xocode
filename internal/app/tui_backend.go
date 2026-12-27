@@ -638,8 +638,16 @@ func (b *TUIBackend) ListProjectToolApprovals(ctx context.Context, projectID dom
 	return b.app.ListProjectToolApprovals(ctx, projectID, providerID)
 }
 
+func (b *TUIBackend) ListSessionToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.SessionToolApproval, error) {
+	return b.app.ListSessionToolApprovals(ctx, projectID, providerID)
+}
+
 func (b *TUIBackend) RevokeProjectToolApproval(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
 	return b.app.RevokeProjectToolApproval(ctx, projectID, providerID, toolName)
+}
+
+func (b *TUIBackend) RevokeSessionToolApproval(ctx context.Context, sessionID domain.ProviderSessionID, toolName string) (bool, error) {
+	return b.app.RevokeSessionToolApproval(ctx, sessionID, toolName)
 }
 
 func (b *TUIBackend) ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error) {

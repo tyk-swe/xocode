@@ -391,8 +391,14 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ListProjectToolApprovals, func(ctx context.Context, in rpc.ProjectToolApprovalFilterInput) ([]domain.ProjectToolApproval, error) {
 		return a.ListProjectToolApprovals(ctx, in.ProjectID, in.ProviderInstanceID)
 	})
+	handle(mux, rpc.ListSessionToolApprovals, func(ctx context.Context, in rpc.ProjectToolApprovalFilterInput) ([]domain.SessionToolApproval, error) {
+		return a.ListSessionToolApprovals(ctx, in.ProjectID, in.ProviderInstanceID)
+	})
 	handle(mux, rpc.RevokeProjectToolApproval, func(ctx context.Context, in rpc.RevokeProjectToolApprovalInput) (bool, error) {
 		return a.RevokeProjectToolApproval(ctx, in.ProjectID, in.ProviderInstanceID, in.ToolName)
+	})
+	handle(mux, rpc.RevokeSessionToolApproval, func(ctx context.Context, in rpc.RevokeSessionToolApprovalInput) (bool, error) {
+		return a.RevokeSessionToolApproval(ctx, in.SessionID, in.ToolName)
 	})
 	handle(mux, rpc.ResetProjectToolApprovals, func(ctx context.Context, in rpc.ProjectToolApprovalFilterInput) (int64, error) {
 		return a.ResetProjectToolApprovals(ctx, in.ProjectID, in.ProviderInstanceID)

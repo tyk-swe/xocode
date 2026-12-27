@@ -58,40 +58,41 @@ type fakeBackend struct {
 	WorkspaceOperations
 	mu sync.Mutex
 
-	projects            []domain.Project
-	threads             map[domain.ThreadID]*domain.ThreadProjection
-	providers           []provider.ProbeResult
-	discoveredProviders map[domain.ProviderInstanceID]provider.ProbeResult
-	workflows           map[domain.ProjectID][]WorkflowOverview
-	workflowDefs        map[domain.ProjectID][]WorkflowDefinition
-	diffs               map[domain.CheckpointID]*checkpoint.DiffResult
-	thrDiffs            map[domain.ThreadID]*checkpoint.DiffResult
-	uncommittedDiff     checkpoint.DiffResult
-	branchDiff          checkpoint.DiffResult
-	recentCommits       []checkpoint.GitCommitSummary
-	commitDiffs         map[string]checkpoint.DiffResult
-	diffFileContents    map[string]checkpoint.DiffFileContents
-	diffFileHits        []string
-	failDiffFileContent error
-	gitStatus           checkpoint.WorkspaceGitStatus
-	usageLimits         []domain.RateLimitSnapshot
-	usageReports        map[usage.Window]usage.Report
-	usageErr            error
-	mcpListResult       domain.MCPServerListResult
-	mcpListErr          error
-	mcpToggleFn         func(domain.MCPServerToggleInput) (domain.MCPServerView, error)
-	mcpTestFn           func(domain.MCPServerTestInput) (domain.MCPHealthStatus, error)
-	mcpOAuthStartFn     func(domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error)
-	mcpOAuthCompleteFn  func(domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error)
-	mcpOAuthCancelFn    func(domain.MCPOAuthCancelInput) (bool, error)
-	mcpOAuthLogoutFn    func(domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error)
-	mcpToggles          []domain.MCPServerToggleInput
-	mcpTests            []domain.MCPServerTestInput
-	mcpOAuthStarts      []domain.MCPOAuthStartInput
-	mcpOAuthCompletes   []domain.MCPOAuthCompleteInput
-	mcpOAuthCancels     []domain.MCPOAuthCancelInput
-	mcpOAuthLogouts     []domain.MCPOAuthLogoutInput
-	toolApprovals       []domain.ProjectToolApproval
+	projects             []domain.Project
+	threads              map[domain.ThreadID]*domain.ThreadProjection
+	providers            []provider.ProbeResult
+	discoveredProviders  map[domain.ProviderInstanceID]provider.ProbeResult
+	workflows            map[domain.ProjectID][]WorkflowOverview
+	workflowDefs         map[domain.ProjectID][]WorkflowDefinition
+	diffs                map[domain.CheckpointID]*checkpoint.DiffResult
+	thrDiffs             map[domain.ThreadID]*checkpoint.DiffResult
+	uncommittedDiff      checkpoint.DiffResult
+	branchDiff           checkpoint.DiffResult
+	recentCommits        []checkpoint.GitCommitSummary
+	commitDiffs          map[string]checkpoint.DiffResult
+	diffFileContents     map[string]checkpoint.DiffFileContents
+	diffFileHits         []string
+	failDiffFileContent  error
+	gitStatus            checkpoint.WorkspaceGitStatus
+	usageLimits          []domain.RateLimitSnapshot
+	usageReports         map[usage.Window]usage.Report
+	usageErr             error
+	mcpListResult        domain.MCPServerListResult
+	mcpListErr           error
+	mcpToggleFn          func(domain.MCPServerToggleInput) (domain.MCPServerView, error)
+	mcpTestFn            func(domain.MCPServerTestInput) (domain.MCPHealthStatus, error)
+	mcpOAuthStartFn      func(domain.MCPOAuthStartInput) (domain.MCPOAuthStartResult, error)
+	mcpOAuthCompleteFn   func(domain.MCPOAuthCompleteInput) (domain.MCPOAuthStatus, error)
+	mcpOAuthCancelFn     func(domain.MCPOAuthCancelInput) (bool, error)
+	mcpOAuthLogoutFn     func(domain.MCPOAuthLogoutInput) (domain.MCPOAuthStatus, error)
+	mcpToggles           []domain.MCPServerToggleInput
+	mcpTests             []domain.MCPServerTestInput
+	mcpOAuthStarts       []domain.MCPOAuthStartInput
+	mcpOAuthCompletes    []domain.MCPOAuthCompleteInput
+	mcpOAuthCancels      []domain.MCPOAuthCancelInput
+	mcpOAuthLogouts      []domain.MCPOAuthLogoutInput
+	toolApprovals        []domain.ProjectToolApproval
+	sessionToolApprovals []domain.SessionToolApproval
 
 	sentMessages               []SendMessageInput
 	interruptedRuns            []domain.RunID
@@ -1401,12 +1402,40 @@ func (f *fakeBackend) ListProjectToolApprovals(_ context.Context, projectID doma
 	return out, nil
 }
 
+func (f *fakeBackend) ListSessionToolApprovals(_ context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) ([]domain.SessionToolApproval, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []domain.SessionToolApproval
+	for _, a := range f.sessionToolApprovals {
+		if projectID != "" && a.ProjectID != projectID {
+			continue
+		}
+		if providerID != "" && a.ProviderInstanceID != providerID {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, nil
+}
+
 func (f *fakeBackend) RevokeProjectToolApproval(_ context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID, toolName string) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i, a := range f.toolApprovals {
 		if a.ProjectID == projectID && a.ProviderInstanceID == providerID && a.ToolName == toolName {
 			f.toolApprovals = slices.Delete(f.toolApprovals, i, i+1)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeBackend) RevokeSessionToolApproval(_ context.Context, sessionID domain.ProviderSessionID, toolName string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, a := range f.sessionToolApprovals {
+		if a.SessionID == sessionID && a.ToolName == toolName {
+			f.sessionToolApprovals = slices.Delete(f.sessionToolApprovals, i, i+1)
 			return true, nil
 		}
 	}
@@ -1428,6 +1457,16 @@ func (f *fakeBackend) ResetProjectToolApprovals(_ context.Context, projectID dom
 		kept = append(kept, a)
 	}
 	f.toolApprovals = kept
+	keptSession := f.sessionToolApprovals[:0]
+	for _, a := range f.sessionToolApprovals {
+		matchProject := projectID == "" || a.ProjectID == projectID
+		matchProvider := providerID == "" || a.ProviderInstanceID == providerID
+		if matchProject && matchProvider {
+			continue
+		}
+		keptSession = append(keptSession, a)
+	}
+	f.sessionToolApprovals = keptSession
 	return removed, nil
 }
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
