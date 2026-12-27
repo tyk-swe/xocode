@@ -9,8 +9,12 @@ import (
 	"slices"
 	"strings"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/tyk-swe/xocode/internal/domain"
 )
+
+const maxIssueQueryConcurrency = 6
 
 var ErrNoIssueTracker = errors.New("this project has no issue tracker and no Git host xocode can reach")
 
@@ -140,40 +144,101 @@ func (r *ProjectIssueResolver) ListIssues(ctx context.Context, cwd, state, query
 }
 
 func (r *ProjectIssueResolver) listFromBindings(ctx context.Context, cwd, state, query string, limit int, bindings []domain.IssueTracker, includeGitHost bool) ([]IssueItem, error) {
+	type openSlot struct {
+		client IssueTracker
+		err    error
+	}
+	type listSlot struct {
+		items []IssueItem
+		err   error
+	}
+
+	openSlots := make([]openSlot, len(bindings))
+	if len(bindings) > 0 {
+		var openGroup errgroup.Group
+		openGroup.SetLimit(maxIssueQueryConcurrency)
+		for i, b := range bindings {
+			openGroup.Go(func() error {
+				client, err := r.openBinding(ctx, b)
+				openSlots[i] = openSlot{client: client, err: err}
+				return nil
+			})
+		}
+		_ = openGroup.Wait()
+
+		opened := 0
+		var firstOpenErr error
+		for _, slot := range openSlots {
+			if slot.err != nil {
+				if firstOpenErr == nil {
+					firstOpenErr = slot.err
+				}
+				continue
+			}
+			opened++
+		}
+		if opened == 0 && firstOpenErr != nil {
+			return nil, firstOpenErr
+		}
+	}
+
+	listSlots := make([]listSlot, len(bindings))
+	var gitSlot listSlot
+	queryGitHost := includeGitHost && r.gitHost != nil
+
+	var listGroup errgroup.Group
+	listGroup.SetLimit(maxIssueQueryConcurrency)
+	for i, slot := range openSlots {
+		if slot.err != nil || slot.client == nil {
+			continue
+		}
+		client := slot.client
+		listGroup.Go(func() error {
+			items, err := client.ListIssues(ctx, cwd, state, query, limit)
+			listSlots[i] = listSlot{items: items, err: err}
+			return nil
+		})
+	}
+	if queryGitHost {
+		listGroup.Go(func() error {
+			items, err := r.gitHost.ListIssues(ctx, cwd, state, query, limit)
+			gitSlot = listSlot{items: items, err: err}
+			return nil
+		})
+	}
+	_ = listGroup.Wait()
+
 	var merged []IssueItem
 	var firstErr error
 	succeeded := 0
 
-	for _, b := range bindings {
-		client, err := r.openBinding(ctx, b)
-		if err != nil {
+	for i := range bindings {
+		if openSlots[i].err != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = openSlots[i].err
 			}
 			continue
 		}
-		items, err := client.ListIssues(ctx, cwd, state, query, limit)
-		if err != nil {
+		if listSlots[i].err != nil {
 			if firstErr == nil {
-				firstErr = err
+				firstErr = listSlots[i].err
 			}
 			continue
 		}
 		succeeded++
-		merged = append(merged, items...)
+		merged = append(merged, listSlots[i].items...)
 	}
 
-	if succeeded == 0 && firstErr != nil {
+	if len(bindings) > 0 && succeeded == 0 && firstErr != nil {
 		return nil, firstErr
 	}
 
-	if includeGitHost && r.gitHost != nil {
-		items, err := r.gitHost.ListIssues(ctx, cwd, state, query, limit)
-		if err == nil {
+	if queryGitHost {
+		if gitSlot.err == nil {
 			succeeded++
-			merged = append(merged, items...)
+			merged = append(merged, gitSlot.items...)
 		} else if succeeded == 0 && firstErr == nil {
-			firstErr = err
+			firstErr = gitSlot.err
 		}
 	}
 
