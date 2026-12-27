@@ -11012,6 +11012,17 @@ func TestHelpBodyMultiBindingShortcutsAndZeroPaneHelpOverlap(t *testing.T) {
 	}
 }
 
+func TestPRDetailsDistinguishApprovalGatesFromFailures(t *testing.T) {
+	t.Parallel()
+	details := formatPRDetails(forge.PullRequestReadResult{
+		ChecksAwaitingApproval: []string{"deploy"},
+		ChecksFailed:           []string{"lint"},
+	})
+	if !strings.Contains(details, "1 awaiting approval (deploy)") || !strings.Contains(details, "1 failed (lint)") {
+		t.Fatalf("expected separate approval and failure counts in %q", details)
+	}
+}
+
 func TestModalBackstackBreadcrumbsAndDismissAcrossFlows(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()

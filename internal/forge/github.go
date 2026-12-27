@@ -361,6 +361,36 @@ type ghCheck struct {
 	Context    string `json:"context"`
 	State      string `json:"state"`
 	TargetURL  string `json:"targetUrl"`
+	CheckSuite *struct {
+		WorkflowRun *struct {
+			PendingDeploymentRequests *struct {
+				Nodes []struct {
+					Reviewers *struct {
+						TotalCount int `json:"totalCount"`
+					} `json:"reviewers"`
+				} `json:"nodes"`
+			} `json:"pendingDeploymentRequests"`
+		} `json:"workflowRun"`
+	} `json:"checkSuite"`
+}
+
+func (c ghCheck) hasPendingDeploymentReviewers() bool {
+	if c.CheckSuite == nil || c.CheckSuite.WorkflowRun == nil || c.CheckSuite.WorkflowRun.PendingDeploymentRequests == nil {
+		return false
+	}
+	for _, req := range c.CheckSuite.WorkflowRun.PendingDeploymentRequests.Nodes {
+		if req.Reviewers != nil && req.Reviewers.TotalCount > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c ghCheck) isAwaitingApproval(run PullRequestCheck) bool {
+	if run.Conclusion == "action_required" {
+		return true
+	}
+	return run.Status == "waiting" && c.hasPendingDeploymentReviewers()
 }
 
 func (c ghCheck) run() PullRequestCheck {
@@ -376,12 +406,14 @@ func (c ghCheck) run() PullRequestCheck {
 	}
 }
 
-func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, runs []PullRequestCheck) {
+func summarizeChecks(checks []ghCheck) (passed, pending int, failed, awaitingApproval []string, runs []PullRequestCheck) {
 	failed = []string{}
 	for _, c := range checks {
 		run := c.run()
 		runs = append(runs, run)
 		switch {
+		case c.isAwaitingApproval(run):
+			awaitingApproval = append(awaitingApproval, run.Name)
 		case run.Conclusion == "success" || run.Conclusion == "neutral" || run.Conclusion == "skipped":
 			passed++
 		case run.Conclusion == "" || run.Status != "completed":
@@ -390,7 +422,7 @@ func summarizeChecks(checks []ghCheck) (passed, pending int, failed []string, ru
 			failed = append(failed, run.Name)
 		}
 	}
-	return passed, pending, failed, runs
+	return passed, pending, failed, awaitingApproval, runs
 }
 
 func (g *GitHubClient) ReadPR(ctx context.Context, cwd string, target PullRequestIdentity, include []string) (PullRequestReadResult, error) {
@@ -636,7 +668,7 @@ const pullRequestFragment = `fragment pr on PullRequest {
 	reviews(last: 50) { totalCount nodes { id updatedAt submittedAt state author { login } } }
 	reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { id updatedAt createdAt author { login } } } } }
 	commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { pageInfo { hasNextPage } nodes {
-		... on CheckRun { name status conclusion detailsUrl }
+		... on CheckRun { name status conclusion detailsUrl checkSuite { workflowRun { pendingDeploymentRequests(first: 10) { nodes { reviewers(first: 1) { totalCount } } } } } }
 		... on StatusContext { context state targetUrl }
 	} } } } } }
 }`
@@ -745,27 +777,28 @@ func (p ghPRFields) result(fallback PullRequestIdentity, checks []ghCheck, comme
 		id.Number = p.Number
 		id.URL = p.URL
 	}
-	passed, pending, failed, runs := summarizeChecks(checks)
+	passed, pending, failed, awaitingApproval, runs := summarizeChecks(checks)
 	return PullRequestReadResult{
-		PullRequestIdentity: id,
-		Title:               p.Title,
-		State:               domain.PullRequestState(strings.ToLower(p.State)),
-		IsDraft:             p.IsDraft,
-		Author:              p.Author.Login,
-		HeadBranch:          p.HeadRefName,
-		BaseBranch:          p.BaseRefName,
-		HeadSHA:             p.HeadRefOid,
-		IsCrossRepository:   p.IsCrossRepository,
-		Mergeability:        strings.ToLower(p.Mergeable),
-		ChecksPassed:        passed,
-		ChecksPending:       pending,
-		ChecksFailed:        failed,
-		CheckRuns:           runs,
-		CommentCount:        comments,
-		ReviewCount:         reviews,
-		ReviewDecision:      p.ReviewDecision,
-		ClosedAt:            parseGitHubTime(p.ClosedAt),
-		MergedAt:            parseGitHubTime(p.MergedAt),
+		PullRequestIdentity:    id,
+		Title:                  p.Title,
+		State:                  domain.PullRequestState(strings.ToLower(p.State)),
+		IsDraft:                p.IsDraft,
+		Author:                 p.Author.Login,
+		HeadBranch:             p.HeadRefName,
+		BaseBranch:             p.BaseRefName,
+		HeadSHA:                p.HeadRefOid,
+		IsCrossRepository:      p.IsCrossRepository,
+		Mergeability:           strings.ToLower(p.Mergeable),
+		ChecksPassed:           passed,
+		ChecksPending:          pending,
+		ChecksFailed:           failed,
+		ChecksAwaitingApproval: awaitingApproval,
+		CheckRuns:              runs,
+		CommentCount:           comments,
+		ReviewCount:            reviews,
+		ReviewDecision:         p.ReviewDecision,
+		ClosedAt:               parseGitHubTime(p.ClosedAt),
+		MergedAt:               parseGitHubTime(p.MergedAt),
 	}
 }
 
@@ -1298,7 +1331,7 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 	}
 	isFailedState := func(state string) bool {
 		switch strings.ToUpper(strings.TrimSpace(state)) {
-		case "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "FAIL":
+		case "FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "FAIL":
 			return true
 		default:
 			return false
