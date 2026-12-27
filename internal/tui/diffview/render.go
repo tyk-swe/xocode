@@ -41,6 +41,7 @@ type bodyRowKind uint8
 
 const (
 	rowRaw bodyRowKind = iota
+	rowFileHeader
 	rowUnified
 	rowSplit
 )
@@ -53,12 +54,13 @@ type rowCell struct {
 	numberWidth  int
 	gutterWidth  int
 	contentWidth int
-	activeMatch  bool
+	key          lineKey
 }
 
 type bodyRow struct {
 	kind       bodyRowKind
 	raw        string
+	fileIndex  int
 	cell       rowCell
 	left       *rowCell
 	right      *rowCell
@@ -67,10 +69,8 @@ type bodyRow struct {
 }
 
 type renderOptions struct {
-	split      bool
-	activeHunk int
-	activeLine int
-	hasActive  bool
+	split     bool
+	fileIndex int
 }
 
 type rowRecorder struct {
@@ -83,7 +83,7 @@ func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []i
 	rows, starts := buildHunkRows(palette, file, width, renderOptions{}, rowRecorder{})
 	lines = make([]string, len(rows))
 	for i, row := range rows {
-		lines[i] = renderBodyRow(palette, row, "", rowNormal)
+		lines[i] = renderBodyRow(palette, row, "", lineKey{}, false, rowNormal)
 	}
 	return lines, starts
 }
@@ -113,10 +113,6 @@ func buildHunkRows(palette ui.Palette, file File, width int, opts renderOptions,
 			rows = append(rows, bodyRow{kind: rowRaw, raw: band.Render(ui.Truncate(" "+strings.TrimSpace(hunk.Header), width))})
 		}
 		baseRow := len(rows)
-		activeLine := -1
-		if opts.hasActive && opts.activeHunk == hunkIdx {
-			activeLine = opts.activeLine
-		}
 		markLoc := func(i, lineIdx int, line Line) {
 			if rec.markLocation != nil {
 				rec.markLocation(baseRow+i, hunkIdx, lineIdx, line)
@@ -128,9 +124,9 @@ func buildHunkRows(palette ui.Palette, file File, width int, opts renderOptions,
 			}
 		}
 		if useSplit {
-			rows = append(rows, splitHunkRows(palette, path.Base(file.Path), hunk, numberWidth, width, activeLine, markLoc, markLine)...)
+			rows = append(rows, splitHunkRows(palette, path.Base(file.Path), hunk, numberWidth, width, opts.fileIndex, hunkIdx, markLoc, markLine)...)
 		} else {
-			rows = append(rows, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width, activeLine, markLoc, markLine)...)
+			rows = append(rows, hunkRows(palette, path.Base(file.Path), hunk, numberWidth, width, opts.fileIndex, hunkIdx, markLoc, markLine)...)
 		}
 	}
 	if file.Truncated {
@@ -161,7 +157,7 @@ func colorsForOp(palette ui.Palette, op Op) rowColors {
 	}
 }
 
-func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, activeLine int, mark func(int, int, Line), markLine func(int, int)) []bodyRow {
+func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, fileIdx, hunkIdx int, mark func(int, int, Line), markLine func(int, int)) []bodyRow {
 	before := highlightSide(palette, language, hunk, Added)
 	after := highlightSide(palette, language, hunk, Removed)
 	gutterWidth := 0
@@ -177,7 +173,7 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 		}
 		colors := colorsForOp(palette, line.Op)
 		number, sign := strconv.Itoa(line.Number), colors.sign
-		active := i == activeLine
+		key := lineKey{file: fileIdx, hunk: hunkIdx, line: i}
 		for wrapIdx, wrapped := range ui.Wrap(spans, contentWidth) {
 			if wrapIdx == 0 && markLine != nil {
 				markLine(i, len(rows))
@@ -193,7 +189,7 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 					numberWidth:  numberWidth,
 					gutterWidth:  gutterWidth,
 					contentWidth: contentWidth,
-					activeMatch:  active,
+					key:          key,
 				},
 			})
 			number, sign = "", " "
@@ -202,7 +198,7 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 	return rows
 }
 
-func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, activeLine int, mark func(int, int, Line), markLine func(int, int)) []bodyRow {
+func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width int, fileIdx, hunkIdx int, mark func(int, int, Line), markLine func(int, int)) []bodyRow {
 	before := highlightSide(palette, language, hunk, Added)
 	after := highlightSide(palette, language, hunk, Removed)
 	leftWidth := (width - 1) / 2
@@ -250,7 +246,7 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 					numberWidth:  numberWidth,
 					gutterWidth:  gutterWidth,
 					contentWidth: leftContent,
-					activeMatch:  leftIdx == activeLine,
+					key:          lineKey{file: fileIdx, hunk: hunkIdx, line: leftIdx},
 				}
 				leftCell = &cell
 			}
@@ -270,7 +266,7 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 					numberWidth:  numberWidth,
 					gutterWidth:  gutterWidth,
 					contentWidth: rightContent,
-					activeMatch:  rightIdx == activeLine,
+					key:          lineKey{file: fileIdx, hunk: hunkIdx, line: rightIdx},
 				}
 				rightCell = &cell
 			}
@@ -321,18 +317,18 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 	return rows
 }
 
-func renderBodyRow(palette ui.Palette, row bodyRow, query string, state rowState) string {
+func renderBodyRow(palette ui.Palette, row bodyRow, query string, activeKey lineKey, hasActive bool, state rowState) string {
 	switch row.kind {
 	case rowUnified:
-		return renderRowCell(palette, row.cell, query, state)
+		return renderRowCell(palette, row.cell, query, activeKey, hasActive, state)
 	case rowSplit:
 		left := renderBlankSplitCell(palette, row.leftWidth, state)
 		if row.left != nil {
-			left = renderRowCell(palette, *row.left, query, state)
+			left = renderRowCell(palette, *row.left, query, activeKey, hasActive, state)
 		}
 		right := renderBlankSplitCell(palette, row.rightWidth, state)
 		if row.right != nil {
-			right = renderRowCell(palette, *row.right, query, state)
+			right = renderRowCell(palette, *row.right, query, activeKey, hasActive, state)
 		}
 		dividerBg := palette.Panel
 		if state == rowSelected || state == rowSelectedCursor {
@@ -360,7 +356,7 @@ func renderBlankSplitCell(palette ui.Palette, width int, state rowState) string 
 	return style.Render(strings.Repeat(" ", width))
 }
 
-func renderRowCell(palette ui.Palette, cell rowCell, query string, state rowState) string {
+func renderRowCell(palette ui.Palette, cell rowCell, query string, activeKey lineKey, hasActive bool, state rowState) string {
 	colors := colorsForOp(palette, cell.op)
 	gutterBg := colors.gutter
 	bodyBg := colors.body
@@ -374,7 +370,7 @@ func renderRowCell(palette ui.Palette, cell rowCell, query string, state rowStat
 		gutter = gutter.Bold(true).Underline(true)
 		body = body.Underline(true)
 	}
-	text := renderSpansWithSearch(cell.spans, body, palette, query, cell.activeMatch)
+	text := renderSpansWithSearch(cell.spans, body, palette, query, hasActive && cell.key == activeKey)
 	padding := strings.Repeat(" ", max(cell.contentWidth-ansi.StringWidth(text), 0)+1)
 	margin := ""
 	if cell.gutterWidth > 0 {

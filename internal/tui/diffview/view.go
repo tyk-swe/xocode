@@ -344,7 +344,6 @@ func (v View) layoutRows() View {
 	var rows []bodyRow
 	var fileStarts, hunkStarts []int
 	width := v.bodyWidth()
-	activeKey, hasActive := v.activeMatchKey()
 	for i, file := range v.files {
 		if v.single && i != v.selected {
 			fileStarts = append(fileStarts, 0)
@@ -356,13 +355,10 @@ func (v View) layoutRows() View {
 		start := len(rows)
 		fileStarts = append(fileStarts, start)
 		v.lineRows[lineKey{file: i, hunk: -1, line: -1}] = start
-		activeHeader := hasActive && activeKey.file == i && activeKey.hunk == -1
-		rows = append(rows, bodyRow{kind: rowRaw, raw: v.fileHeader(file, width, activeHeader)})
+		rows = append(rows, bodyRow{kind: rowFileHeader, fileIndex: i})
 		opts := renderOptions{
-			split:      v.split,
-			activeHunk: activeKey.hunk,
-			activeLine: activeKey.line,
-			hasActive:  hasActive && activeKey.file == i && activeKey.hunk >= 0,
+			split:     v.split,
+			fileIndex: i,
 		}
 		rec := rowRecorder{
 			markLocation: func(row, hunkIdx, lineIdx int, line Line) {
@@ -855,10 +851,17 @@ func (v View) rowStateAt(i int) rowState {
 func (v View) Render() string {
 	rows := make([]string, max(v.height, 0))
 	width := v.bodyWidth()
+	activeKey, hasActive := v.activeMatchKey()
 	for y := range rows {
 		line := ""
 		if i := v.offset + y; i < len(v.rows) {
-			line = renderBodyRow(v.palette, v.rows[i], v.searchQuery, v.rowStateAt(i))
+			row := v.rows[i]
+			if row.kind == rowFileHeader && row.fileIndex >= 0 && row.fileIndex < len(v.files) {
+				activeHeader := hasActive && activeKey.file == row.fileIndex && activeKey.hunk == -1
+				line = v.fileHeader(v.files[row.fileIndex], width, activeHeader)
+			} else {
+				line = renderBodyRow(v.palette, row, v.searchQuery, activeKey, hasActive, v.rowStateAt(i))
+			}
 		}
 		if v.listColumns() > 0 {
 			line = v.listRow(v.listStart()+y) + strings.Repeat(" ", listGap) + ansi.Truncate(line, width, "")

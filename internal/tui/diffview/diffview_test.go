@@ -766,3 +766,132 @@ func TestSplitAutoCollapseRestoreAndWidthGuard(t *testing.T) {
 		t.Fatalf("returning to unified must not restore a file list that was hidden manually")
 	}
 }
+
+func TestSearchHighlightsFileHeadersAndActiveMatchesAtRenderTime(t *testing.T) {
+	t.Parallel()
+	palette := ui.Dark()
+	activeBg := bgRGB(palette.Warning)
+	inactiveBg := bgRGB(palette.Selected)
+
+	diff := checkpoint.DiffResult{
+		Patch: patch("alpha_needle.go", "@@ -1,3 +1,3 @@\n keep\n-removedNeedle\n+addedNeedle\n tail\n") +
+			patch("beta_needle.go", "@@ -1,2 +1,2 @@\n intro\n-old\n+betaNeedle\n"),
+	}
+
+	v := view(t, diff, 90, 20)
+	v = v.Search("needle")
+	first := v
+	rendered := strings.Split(v.Render(), "\n")
+	if !strings.Contains(rendered[0], activeBg) {
+		t.Fatalf("expected active highlight on alpha_needle.go header, got %q", rendered[0])
+	}
+	if !strings.Contains(rendered[7], inactiveBg) || strings.Contains(rendered[7], activeBg) {
+		t.Fatalf("expected inactive highlight on beta_needle.go header, got %q", rendered[7])
+	}
+
+	v = v.NextMatch()
+	if first.Render() != strings.Join(rendered, "\n") {
+		t.Fatal("stepping a copy changed the original search highlight")
+	}
+	rendered = strings.Split(v.Render(), "\n")
+	if !strings.Contains(rendered[0], inactiveBg) || strings.Contains(rendered[0], activeBg) {
+		t.Fatalf("expected alpha_needle.go header to become inactive after stepping to body match, got %q", rendered[0])
+	}
+	if !strings.Contains(rendered[3], activeBg) {
+		t.Fatalf("expected active highlight on removedNeedle body row, got %q", rendered[3])
+	}
+
+	v = v.NextMatch()
+	v = v.NextMatch()
+	rendered = strings.Split(v.Render(), "\n")
+	if !strings.Contains(rendered[7], activeBg) {
+		t.Fatalf("expected active highlight on beta_needle.go header, got %q", rendered[7])
+	}
+	if !strings.Contains(rendered[0], inactiveBg) || strings.Contains(rendered[0], activeBg) {
+		t.Fatalf("expected alpha_needle.go header to remain inactive, got %q", rendered[0])
+	}
+
+	cleared := v.ClearSearch()
+	clearedRows := strings.Split(cleared.Render(), "\n")
+	for _, idx := range []int{0, 3, 4, 7} {
+		if strings.Contains(clearedRows[idx], activeBg) || strings.Contains(clearedRows[idx], inactiveBg) {
+			t.Fatalf("expected ClearSearch to remove highlights on row %d, got %q", idx, clearedRows[idx])
+		}
+	}
+
+	split, _ := view(t, diff, 90, 20).Key("S")
+	split = split.Search("needle").NextMatch()
+	splitPaired := strings.Split(split.Render(), "\n")[3]
+	leftHalf, rightHalf, ok := strings.Cut(splitPaired, "│")
+	if !ok {
+		t.Fatalf("expected split divider in row %q", splitPaired)
+	}
+	if !strings.Contains(leftHalf, activeBg) || strings.Contains(rightHalf, activeBg) || !strings.Contains(rightHalf, inactiveBg) {
+		t.Fatalf("expected active highlight on left removed cell and inactive on right added cell:\nleft=%q\nright=%q", leftHalf, rightHalf)
+	}
+
+	split = split.NextMatch()
+	splitPaired = strings.Split(split.Render(), "\n")[3]
+	leftHalf, rightHalf, ok = strings.Cut(splitPaired, "│")
+	if !ok {
+		t.Fatalf("expected split divider in row %q", splitPaired)
+	}
+	if strings.Contains(leftHalf, activeBg) || !strings.Contains(leftHalf, inactiveBg) || !strings.Contains(rightHalf, activeBg) {
+		t.Fatalf("expected active highlight on right added cell and inactive on left removed cell:\nleft=%q\nright=%q", leftHalf, rightHalf)
+	}
+}
+
+func benchmarkDiffView(b *testing.B) View {
+	b.Helper()
+	var patchBuilder strings.Builder
+	for fileIdx := range 20 {
+		var hunks strings.Builder
+		hunks.WriteString("@@ -1,36 +1,36 @@\n")
+		for lineIdx := range 40 {
+			switch {
+			case lineIdx%10 == 3:
+				fmt.Fprintf(&hunks, "-func oldHandler%d_%d(ctx context.Context, target string) error { return fmt.Errorf(\"needle_%d\") }\n", fileIdx, lineIdx, lineIdx)
+			case lineIdx%10 == 4:
+				fmt.Fprintf(&hunks, "+func newHandler%d_%d(ctx context.Context, target string) error { return fmt.Errorf(\"needle_%d\") }\n", fileIdx, lineIdx, lineIdx)
+			default:
+				fmt.Fprintf(&hunks, " var value%d_%d = fmt.Sprintf(\"item-%%d\", %d)\n", fileIdx, lineIdx, lineIdx)
+			}
+		}
+		patchBuilder.WriteString(patch(fmt.Sprintf("internal/pkg%02d/handler_%02d.go", fileIdx, fileIdx), hunks.String()))
+	}
+	files, err := Files(checkpoint.DiffResult{Patch: patchBuilder.String()})
+	if err != nil {
+		b.Fatal(err)
+	}
+	return New(ui.Dark()).Resize(140, 40).WithFiles(files)
+}
+
+func BenchmarkDiffViewSearch(b *testing.B) {
+	base := benchmarkDiffView(b)
+
+	b.Run("Search", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			v := base.Search("needle")
+			_ = v.Render()
+		}
+	})
+
+	b.Run("NextMatch", func(b *testing.B) {
+		v := base.Search("needle")
+		b.ReportAllocs()
+		for b.Loop() {
+			v = v.NextMatch()
+			_ = v.Render()
+		}
+	})
+
+	b.Run("ClearSearch", func(b *testing.B) {
+		searched := base.Search("needle")
+		b.ReportAllocs()
+		for b.Loop() {
+			v := searched.ClearSearch()
+			_ = v.Render()
+		}
+	})
+}
