@@ -11813,30 +11813,31 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 		}
 	})
 
-	t.Run("scratch override seeds scratch draft without worktree", func(t *testing.T) {
+	t.Run("scratch draft can mention files in additional directories", func(t *testing.T) {
 		t.Parallel()
 		fb := newFakeBackend()
-		fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
-		m := NewModel(
-			fb,
-			WithInitialDraft(DraftOverrides{
-				Scratch:    true,
-				ProviderID: "codex",
-			}),
-		)
+		dir := t.TempDir()
+		file := filepath.Join(dir, "notes.txt")
+		if err := os.WriteFile(file, []byte("sample"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m := bootWithOptions(t, fb, 120, 36, WithInitialDraft(DraftOverrides{
+			Scratch: true, ProviderID: "codex", AdditionalDirs: []string{dir},
+		}))
 		defer m.Close()
 
-		snap, err := fb.LoadSnapshot(context.Background())
-		if err != nil {
-			t.Fatalf("LoadSnapshot: %v", err)
+		m = typeText(t, m, "Review @notes.txt")
+		m = sendKey(t, m, press(tea.KeyTab))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.createdInputs) != 1 {
+			t.Fatalf("got %d threads, want one", len(fb.createdInputs))
 		}
-		m = applyMsg(t, m, snapshotLoadedMsg{snapshot: snap})
-
-		if !m.draftMode || !m.draft.Scratch || m.draft.UseWorktree || m.draft.ProjectID != "" {
-			t.Fatalf("unexpected scratch draft state: %+v", m.draft)
+		input := fb.createdInputs[0]
+		if !input.Scratch || input.UseWorktree || input.ProjectID != "" || input.ModelSelection.InstanceID != "codex" {
+			t.Fatalf("unexpected scratch thread: %+v", input)
 		}
-		if m.draft.ProviderID != "codex" {
-			t.Fatalf("expected codex provider in scratch draft, got %q", m.draft.ProviderID)
+		if !strings.Contains(input.InitialMessage, "File "+file) {
+			t.Fatalf("missing file reference in %q", input.InitialMessage)
 		}
 	})
 }

@@ -1066,8 +1066,9 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	if pid := m.activeProjectID(); pid != "" {
 		cmds = append(cmds, m.loadWorkflowsCmd(pid))
 	}
+	cmds = append(cmds, m.syncWorkspaceRoot())
 	if wd := m.activeWorkspaceDir(); wd != "" {
-		cmds = append(cmds, m.syncWorkspaceRoot(), m.loadGitStatusCmd(wd))
+		cmds = append(cmds, m.loadGitStatusCmd(wd))
 	}
 	return m, tea.Batch(cmds...)
 }
