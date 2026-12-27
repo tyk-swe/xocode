@@ -178,6 +178,43 @@ func (a *App) workflowDirCache() *workflowDirCache {
 	return a.workflowCache
 }
 
+type scheduleSlotKey struct {
+	projectID    domain.ProjectID
+	workflowName string
+	triggerIndex int
+}
+
+type scheduleSlotCache struct {
+	mu      sync.Mutex
+	entries map[scheduleSlotKey]string
+}
+
+func (c *scheduleSlotCache) has(key scheduleSlotKey, dedupeKey string) bool {
+	c.mu.Lock()
+	got, ok := c.entries[key]
+	c.mu.Unlock()
+	return ok && got == dedupeKey
+}
+
+func (c *scheduleSlotCache) record(key scheduleSlotKey, dedupeKey string) {
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = make(map[scheduleSlotKey]string)
+	}
+	c.entries[key] = dedupeKey
+	c.mu.Unlock()
+}
+
+func (c *scheduleSlotCache) prune(active map[scheduleSlotKey]struct{}) {
+	c.mu.Lock()
+	for key := range c.entries {
+		if _, ok := active[key]; !ok {
+			delete(c.entries, key)
+		}
+	}
+	c.mu.Unlock()
+}
+
 func mergeTrustedTriggerWorkflows(globalDefs, projectDefs []cachedWorkflowDef, trusted []string) []workflow.Definition {
 	byName := make(map[string]cachedWorkflowDef, len(globalDefs)+len(projectDefs))
 	for _, item := range globalDefs {
@@ -235,10 +272,12 @@ func (a *App) PollWorkflowScheduleTriggers(ctx context.Context, now time.Time) {
 		return
 	}
 	cache := a.workflowDirCache()
+	slotCache := &a.scheduleSlots
 	globalDir := resolveGlobalWorkflowsDir(a.Config().HomeDir)
 	var globalDefs []cachedWorkflowDef
 	var globalErr error
 	globalLoaded := false
+	activeSlots := make(map[scheduleSlotKey]struct{})
 	for _, project := range projects {
 		if ctx.Err() != nil {
 			return
@@ -248,18 +287,33 @@ func (a *App) PollWorkflowScheduleTriggers(ctx context.Context, now time.Time) {
 				if trigger.Type != workflow.TriggerTypeSchedule {
 					continue
 				}
+				slotKey := scheduleSlotKey{
+					projectID:    project.ID,
+					workflowName: def.Name,
+					triggerIndex: idx,
+				}
+				activeSlots[slotKey] = struct{}{}
 				slot, due := scheduleTriggerSlot(trigger, now)
 				if !due {
 					continue
 				}
-				dedupeKey := fmt.Sprintf("trigger:schedule:%s:%d:%s", def.Name, idx, slot.UTC().Format(time.RFC3339))
+				scheduledAt := slot.UTC().Format(time.RFC3339)
+				dedupeKey := fmt.Sprintf("trigger:schedule:%s:%d:%s", def.Name, idx, scheduledAt)
+				if slotCache.has(slotKey, dedupeKey) {
+					continue
+				}
 				inputs := mergeTriggerInputs(trigger.Inputs, map[string]any{
 					"type":        string(workflow.TriggerTypeSchedule),
-					"scheduledAt": slot.UTC().Format(time.RFC3339),
+					"scheduledAt": scheduledAt,
 				})
-				_, _ = a.workflows.StartInBackground(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey)
+				if _, err := a.workflows.StartInBackground(ctx, def, project.ID, project.WorkspaceRoot, inputs, dedupeKey); err == nil {
+					slotCache.record(slotKey, dedupeKey)
+				}
 			}
 		}
+	}
+	if globalErr == nil {
+		slotCache.prune(activeSlots)
 	}
 }
 
