@@ -547,6 +547,53 @@ type WorktreeCleanupRule struct {
 	ProtectDirty      bool
 }
 
+func hasMergedPullRequest(prs []domain.ThreadLinkedPullRequest) bool {
+	return slices.ContainsFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool {
+		return pr.State != nil && *pr.State == domain.PullRequestStateMerged
+	})
+}
+
+func MayBeEligibleForWorktreeCleanup(
+	shell domain.ThreadShell,
+	prs []domain.ThreadLinkedPullRequest,
+	rule WorktreeCleanupRule,
+	now time.Time,
+) bool {
+	if !rule.Enabled {
+		return false
+	}
+	if shell.DeletedAt != nil || shell.PinnedAt != nil || !shell.WorktreeOwned || shell.WorktreeCleanedAt != nil {
+		return false
+	}
+	if strings.TrimSpace(shell.WorktreePath) == "" && len(shell.RepoWorktrees) == 0 {
+		return false
+	}
+	if shell.Goal.IsActive() ||
+		shell.ActiveRunID != nil ||
+		shell.RunningTaskCount > 0 ||
+		shell.RunningNativeCount > 0 ||
+		shell.QueuedRunCount > 0 ||
+		shell.PendingRuntimeRequest != nil ||
+		shell.ActiveBackgroundWaitCount > 0 {
+		return false
+	}
+	if rule.CleanMergedPR && len(prs) > 0 {
+		if _, ok := pullRequestsTerminalAt(prs); ok && hasMergedPullRequest(prs) {
+			return true
+		}
+	}
+	if rule.CleanSettled && shell.SettledAt != nil {
+		return true
+	}
+	if rule.InactiveAfterDays > 0 {
+		inactiveAfter := time.Duration(rule.InactiveAfterDays * float64(24*time.Hour))
+		if shell.ActivityAt.Add(inactiveAfter).Before(now) {
+			return true
+		}
+	}
+	return false
+}
+
 func EvaluateWorktreeCleanup(
 	proj domain.ThreadProjection,
 	prs []domain.ThreadLinkedPullRequest,
@@ -570,13 +617,8 @@ func EvaluateWorktreeCleanup(
 		return "", false
 	}
 	if rule.CleanMergedPR && len(prs) > 0 {
-		if terminalAt, ok := pullRequestsTerminalAt(prs); ok && !terminalAt.Before(proj.UserActivityAt()) {
-			hasMerged := slices.ContainsFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool {
-				return pr.State != nil && *pr.State == domain.PullRequestStateMerged
-			})
-			if hasMerged {
-				return "merged_pr", true
-			}
+		if terminalAt, ok := pullRequestsTerminalAt(prs); ok && !terminalAt.Before(proj.UserActivityAt()) && hasMergedPullRequest(prs) {
+			return "merged_pr", true
 		}
 	}
 	if rule.CleanSettled && thread.SettledAt != nil {
