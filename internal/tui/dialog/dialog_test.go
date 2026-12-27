@@ -319,3 +319,30 @@ func TestSelectRoutesReservedReadlineKeysToInputBeforeActions(t *testing.T) {
 		t.Fatalf("non-readline action alt+x should still fire, got %+v", res)
 	}
 }
+
+func TestFormSecretFieldMasksRenderedValueAndSubmitsRaw(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+	secret := "sk-live-super-secret-value"
+	form, _ := NewForm(ui.Dark(), "API Key", "save", []Field{
+		{Label: "MY_API_KEY", Placeholder: "Enter secret", Required: true, Secret: true},
+	}, func(values []string) []string { return values })
+
+	var cur Dialog[[]string] = form
+	for _, r := range secret {
+		cur, _, _ = cur.Update(tea.KeyPressMsg{Code: r, Text: string(r)}, screen)
+	}
+
+	plain := ansi.Strip(cur.Panel(screen).Content)
+	if strings.Contains(plain, secret) || strings.Contains(plain, "super-secret") {
+		t.Fatalf("secret form must mask rendered input, got:\n%s", plain)
+	}
+
+	_, _, res := cur.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !res.Close || !res.Chosen {
+		t.Fatalf("expected secret form submit to succeed, got %+v", res)
+	}
+	if len(res.Intent) != 1 || res.Intent[0] != secret {
+		t.Fatalf("submitted secret = %v, want [%q]", res.Intent, secret)
+	}
+}

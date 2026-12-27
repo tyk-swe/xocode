@@ -308,6 +308,16 @@ func (b *TUIBackend) AuthenticateProvider(ctx context.Context, id domain.Provide
 	return res.Auth, res.Probe, err
 }
 
+func (b *TUIBackend) SetProviderSecretEnv(ctx context.Context, id domain.ProviderInstanceID, envVar, value, methodID string, saveMethod bool) (provider.ProbeResult, error) {
+	return b.app.SetProviderSecretEnv(ctx, SetProviderSecretEnvInput{
+		InstanceID: id,
+		EnvVar:     envVar,
+		Value:      value,
+		MethodID:   methodID,
+		SaveMethod: saveMethod,
+	})
+}
+
 func (b *TUIBackend) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
 	return b.app.LogoutProvider(ctx, id)
 }
