@@ -1,9 +1,11 @@
 package prompt
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,7 +24,13 @@ const (
 	binarySampleBytes     = 8192
 )
 
-var SkippedDirs = []string{".git", "node_modules", "vendor", ".xocode", "dist", "build"}
+func SkipDirectory(name string) bool {
+	switch name {
+	case ".git", "node_modules", "vendor", ".xocode", "dist", "build":
+		return true
+	}
+	return false
+}
 
 var lineRangeSuffixPattern = regexp.MustCompile(`^[Ll]?(-?\d+)(?:-(?:[Ll]?(-?\d+))?)?$`)
 
@@ -71,36 +79,50 @@ func FormatFileLineRange(absPath string, r LineRange) (string, error) {
 	if r.End != 0 && r.End < r.Start {
 		return "", fmt.Errorf("invalid line range: end line %d is before start line %d", r.End, r.Start)
 	}
-	data, err := os.ReadFile(absPath)
+	info, err := os.Stat(absPath)
 	if err != nil {
 		return "", err
 	}
-	if bytes.IndexByte(data[:min(len(data), binarySampleBytes)], 0) >= 0 {
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("cannot read line range from %s", absPath)
+	}
+	file, err := os.Open(absPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, binarySampleBytes)
+	sample, err := reader.Peek(binarySampleBytes)
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	if bytes.IndexByte(sample, 0) >= 0 {
 		return "", fmt.Errorf("cannot read line range from binary file %s", absPath)
 	}
-	if len(data) == 0 {
-		return "", fmt.Errorf("line %d exceeds file length (0 lines) in %s", r.Start, absPath)
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(nil, domain.MaxFileAttachmentBytes)
+	var body strings.Builder
+	var line int
+	for scanner.Scan() {
+		line++
+		if line < r.Start {
+			continue
+		}
+		if bytes.IndexByte(scanner.Bytes(), 0) >= 0 {
+			return "", fmt.Errorf("cannot read line range from binary file %s", absPath)
+		}
+		fmt.Fprintf(&body, "\n%d: %s", line, scanner.Bytes())
+		if line == r.End || line-r.Start+1 == maxFileLineRangeLines {
+			break
+		}
 	}
-	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
-	trimmed := strings.TrimSuffix(normalized, "\n")
-	lines := strings.Split(trimmed, "\n")
-	total := len(lines)
-	if r.Start > total {
-		return "", fmt.Errorf("line %d exceeds file length (%d lines) in %s", r.Start, total, absPath)
+	if err := scanner.Err(); err != nil {
+		return "", err
 	}
-	end := r.End
-	if end == 0 || end > total {
-		end = total
+	if line < r.Start {
+		return "", fmt.Errorf("line %d exceeds file length (%d lines) in %s", r.Start, line, absPath)
 	}
-	if end-r.Start+1 > maxFileLineRangeLines {
-		end = r.Start + maxFileLineRangeLines - 1
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "File %s (lines %d-%d)", absPath, r.Start, end)
-	for lineNum := r.Start; lineNum <= end; lineNum++ {
-		fmt.Fprintf(&b, "\n%d: %s", lineNum, lines[lineNum-1])
-	}
-	return b.String(), nil
+	return fmt.Sprintf("File %s (lines %d-%d)%s", absPath, r.Start, line, body.String()), nil
 }
 
 func FormatDirectoryRef(absPath string) (string, error) {
@@ -111,7 +133,7 @@ func FormatDirectoryRef(absPath string) (string, error) {
 	visible := make([]string, 0, min(len(entries), maxDirectoryEntries))
 	total := 0
 	for _, entry := range entries {
-		if entry.IsDir() && slices.Contains(SkippedDirs, entry.Name()) {
+		if entry.IsDir() && SkipDirectory(entry.Name()) {
 			continue
 		}
 		total++

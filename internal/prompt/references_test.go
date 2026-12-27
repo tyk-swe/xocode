@@ -144,6 +144,12 @@ func TestFormatFileLineRangeBoundsCappingAndErrors(t *testing.T) {
 	if _, err := prompt.FormatFileLineRange(binFile, prompt.LineRange{Start: 1, End: 1}); err == nil {
 		t.Fatal("expected error for binary file")
 	}
+	if err := os.WriteFile(binFile, []byte(strings.Repeat("a", 16<<10)+"\ncontent\x00"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prompt.FormatFileLineRange(binFile, prompt.LineRange{Start: 2}); err == nil {
+		t.Fatal("included a line containing a NUL after a long text header")
+	}
 	if _, err := prompt.FormatFileLineRange(filepath.Join(dir, "missing.txt"), prompt.LineRange{Start: 1, End: 1}); err == nil {
 		t.Fatal("expected error for unreadable/missing file")
 	}

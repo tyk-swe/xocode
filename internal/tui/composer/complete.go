@@ -43,6 +43,7 @@ type popup struct {
 	token       string
 	lineRange   *prompt.LineRange
 	rangeSuffix string
+	err         error
 	cursor      int
 }
 
@@ -98,6 +99,7 @@ func (m Model) Completing() bool {
 
 func (m Model) Move(delta int) Model {
 	if size := m.popup.size(); size > 0 {
+		m.popup.err = nil
 		m.popup.cursor = (m.popup.cursor + delta + size) % size
 	}
 	return m
@@ -152,28 +154,24 @@ func (m Model) Complete() Model {
 			return m.Reference(choice.Label, choice.Text)
 		}
 		file := m.popup.files[index]
-		lineRange := m.popup.lineRange
-		rangeSuffix := m.popup.rangeSuffix
-		m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
 		absPath, ok := m.filePaths[file]
 		if !ok {
-			absPath = filepath.Join(m.root, filepath.FromSlash(strings.TrimSuffix(file, "/")))
+			absPath = filepath.Join(m.root, filepath.FromSlash(file))
 		}
-		label := "@" + file
+		var err error
 		text := "File " + absPath
 		switch {
 		case strings.HasSuffix(file, "/"):
-			if formatted, err := prompt.FormatDirectoryRef(absPath); err == nil {
-				text = formatted
-			} else {
-				text = "Directory " + absPath
-			}
-		case lineRange != nil:
-			if formatted, err := prompt.FormatFileLineRange(absPath, *lineRange); err == nil {
-				label = "@" + file + rangeSuffix
-				text = formatted
-			}
+			text, err = prompt.FormatDirectoryRef(absPath)
+		case m.popup.lineRange != nil:
+			text, err = prompt.FormatFileLineRange(absPath, *m.popup.lineRange)
 		}
+		if err != nil {
+			m.popup.err = err
+			return m
+		}
+		label := "@" + file + m.popup.rangeSuffix
+		m = m.erase(tea.KeyBackspace, utf8.RuneCountInString(m.popup.token))
 		m = m.insertPaste(paste{label: label, text: text})
 		m.input.InsertString(" ")
 		return m.sync()
@@ -208,7 +206,7 @@ func (m Model) sync() Model {
 		if token[0] == '@' {
 			query := token[1:]
 			base, parsedRange, err := prompt.ParseFileLineRange(query)
-			if err == nil {
+			if err == nil && (parsedRange == nil || !strings.HasSuffix(base, "/")) {
 				lineRange = parsedRange
 				if lineRange != nil {
 					rangeSuffix = query[len(base):]
@@ -229,6 +227,9 @@ func (m Model) sync() Model {
 	}
 	if m.popup.kind == previous.kind && previous.cursor < m.popup.size() {
 		m.popup.cursor = previous.cursor
+		if previous.err != nil && previous.token == m.popup.token && previous.files[previous.cursor] == m.popup.files[m.popup.cursor] {
+			m.popup.err = previous.err
+		}
 	}
 	return m
 }
@@ -455,7 +456,7 @@ func scanFiles(root string, limit int) []string {
 			return nil
 		}
 		if entry.IsDir() {
-			if path != root && slices.Contains(prompt.SkippedDirs, entry.Name()) {
+			if path != root && prompt.SkipDirectory(entry.Name()) {
 				return filepath.SkipDir
 			}
 			return nil

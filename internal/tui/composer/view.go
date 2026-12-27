@@ -189,6 +189,10 @@ func (m Model) Popup(width, height int) []string {
 			marker = m.palette.Build
 		}
 		name := names[i]
+		if i == m.popup.cursor && m.popup.err != nil {
+			name = m.popup.err.Error()
+			marker = m.palette.Warning
+		}
 		if notes[i] != "" {
 			name += strings.Repeat(" ", max(column-ansi.StringWidth(name), 1))
 		}

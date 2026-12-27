@@ -3488,6 +3488,9 @@ func TestThreadContextReachesProviderAndKeepsLiteralPrompt(t *testing.T) {
 		t.Fatalf("line outside requested range reached provider in %q", refText)
 	}
 
+	if _, _, err := runCLI(t, home, nil, "thread", "send", id, "--ref-file", ""); err == nil {
+		t.Fatal("empty file reference dispatched a workspace listing")
+	}
 	if _, _, err := runCLI(t, home, nil, "thread", "send", id, "--ref-file", "app.txt#L5-L2"); err == nil {
 		t.Fatal("inverted line range dispatched")
 	}

@@ -814,7 +814,7 @@ func TestMentionCompletesDirectoryAndLineRangesAndKeepsScanFilesRegularOnly(t *t
 	} {
 		m := typeText(rooted(newModel(), root), tc.query)
 		popup := ansi.Strip(strings.Join(m.Popup(80, m.PopupHeight(10)), "\n"))
-		if !strings.Contains(popup, "internal/app.go") || strings.Contains(popup, "internal/") && !strings.Contains(popup, "internal/app.go") {
+		if !strings.Contains(popup, "internal/app.go") {
 			t.Fatalf("expected file match for %q, got:\n%s", tc.query, popup)
 		}
 		for _, row := range m.Popup(80, m.PopupHeight(10)) {
@@ -831,6 +831,25 @@ func TestMentionCompletesDirectoryAndLineRangesAndKeepsScanFilesRegularOnly(t *t
 		if got := m.Draft().Text(); got != "check "+tc.want+" " {
 			t.Fatalf("expanded text for %q = %q, want %q", tc.query, got, "check "+tc.want+" ")
 		}
+	}
+}
+
+func TestInvalidRangeDoesNotChangeTheReferencedFile(t *testing.T) {
+	t.Parallel()
+	root := workspace(t, "pkg/main.go")
+	m := rooted(newModel(), root)
+	query := "review @pkg/main.go#L99"
+	accepted, _ := typeText(m, query).Accept()
+	if got := accepted.Draft().Text(); got != query {
+		t.Fatalf("failed range changed the prompt to %q", got)
+	}
+	accepted = accepted.WithChoices(nil)
+	popup := ansi.Strip(strings.Join(accepted.Popup(100, accepted.PopupHeight(10)), "\n"))
+	if !strings.Contains(popup, "line 99") {
+		t.Fatalf("missing range error in %q", popup)
+	}
+	if typeText(rooted(newModel(), root), "@pkg/#L1").Completing() {
+		t.Fatal("a directory range suggested a file inside the directory")
 	}
 }
 
