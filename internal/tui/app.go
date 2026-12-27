@@ -122,6 +122,7 @@ type Model struct {
 	editingAttachmentIDs []string
 	threadDrafts         map[domain.ThreadID]restore
 	questionDrafts       map[domain.RuntimeRequestID]dock.Question
+	savedQuestionDrafts  map[domain.RuntimeRequestID]dock.QuestionSnapshot
 	undo                 *threadUndo
 	unread               map[domain.ThreadID]bool
 	showArchived         bool
@@ -180,6 +181,8 @@ type Model struct {
 	composer      composer.Model
 	keys          *keymap.Registry
 	historyStore  *historyStore
+	draftStore    *draftStore
+	draftSaveSeq  uint64
 	promptHistory []historyEntry
 	diff          *diffScreen
 	commits       []checkpoint.GitCommitSummary
@@ -217,6 +220,10 @@ func NewModel(backend Backend, opts ...Option) Model {
 	if historyPath == "" && defCfg.HomeDir != "" {
 		historyPath = config.HistoryPath(defCfg.HomeDir)
 	}
+	draftsPath := cfg.draftsPath
+	if draftsPath == "" && defCfg.HomeDir != "" {
+		draftsPath = config.DraftsPath(defCfg.HomeDir)
+	}
 	reg, keyWarnings := keymap.NewRegistry(keymapOptionsFromConfig(defCfg.TUI))
 	m := Model{
 		version:            cfg.version,
@@ -248,6 +255,7 @@ func NewModel(backend Backend, opts ...Option) Model {
 		composer:           composer.New(palette),
 		historyStore:       newHistoryStore(historyPath, promptHistoryLimit),
 		sideChatThreads:    make(map[domain.ThreadID]domain.ThreadID),
+		draftStore:         newDraftStore(draftsPath),
 		keys:               reg,
 		after:              afterDelay,
 		history:            newThreadHistory(),
@@ -308,10 +316,17 @@ func Run(ctx context.Context, backend Backend, opts ...Option) error {
 		if path := defaultHistoryPath(); path != "" {
 			baseOpts = append(baseOpts, WithHistoryPath(path))
 		}
+		if path := defaultDraftsPath(); path != "" {
+			baseOpts = append(baseOpts, WithDraftsPath(path))
+		}
 	}
 	m := NewModel(backend, append(baseOpts, opts...)...)
-	defer m.Close()
-	_, err := tea.NewProgram(m, programOptions(ctx, os.Environ())...).Run()
+	finalModel, err := tea.NewProgram(m, programOptions(ctx, os.Environ())...).Run()
+	if fm, ok := finalModel.(Model); ok {
+		fm.Close()
+	} else {
+		m.Close()
+	}
 	return err
 }
 
@@ -344,6 +359,7 @@ func (m Model) Close() {
 	if m.sub != nil {
 		m.sub.close()
 	}
+	m.flushDraftsNow()
 	if m.clipboard != nil {
 		m.clipboard.close()
 	}
@@ -360,6 +376,9 @@ func (m Model) Init() tea.Cmd {
 		cmds = append(cmds, tea.RequestBackgroundColor)
 	}
 	if cmd := m.loadPromptHistoryCmd(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if cmd := m.loadDraftsCmd(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
 	if m.toastText != "" && m.toastID > 0 {
@@ -428,6 +447,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseMotionMsg, tea.MouseReleaseMsg:
 		return m, nil
 	}
+	var prevDraft draftTrackingState
+	if m.draftStore != nil {
+		prevDraft = m.captureDraftTracking()
+	}
 	next, cmd := m.dispatch(msg)
 	updated, ok := next.(Model)
 	if !ok {
@@ -437,12 +460,20 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		updated.composer = updated.composer.DismissCommands()
 	}
 	updated, prompt := updated.syncPrompt()
+	var draftCmd tea.Cmd
+	if updated.draftStore != nil {
+		switch msg.(type) {
+		case draftsLoadedMsg, draftsSavedMsg, draftSaveTickMsg:
+		default:
+			updated, draftCmd = updated.syncDraftPersistence(prevDraft)
+		}
+	}
 	updated, search := updated.syncSearch()
 	updated, refs := updated.syncReferences()
 	updated, customCmds := updated.syncCustomCommands()
 	updated = updated.syncCommands()
 	updated, scan := updated.refreshDialogs().syncScanner()
-	return updated, tea.Batch(cmd, prompt, scan, search, refs, customCmds)
+	return updated, tea.Batch(cmd, prompt, draftCmd, scan, search, refs, customCmds)
 }
 
 func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -475,6 +506,15 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m.applyPromptHistoryLoaded(msg.entries), nil
 	case promptHistorySavedMsg:
+		return m, nil
+	case draftsLoadedMsg:
+		return m.applyDraftsLoaded(msg)
+	case draftSaveTickMsg:
+		if msg.seq != m.draftSaveSeq {
+			return m, nil
+		}
+		return m, m.saveDraftsCmd()
+	case draftsSavedMsg:
 		return m, nil
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
@@ -608,12 +648,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var outcome recoveryOutcome
 			m, outcome = m.recover(lost, msg.err)
+			m.draftStore.Unpin(msg.lost.draft.Files())
 			prefix := "Create thread failed"
 			if label := oneLine(lost.label); label != "" {
 				prefix += " (" + label + ")"
 			}
 			return m, m.setToast(toastError, formatErrorWithContext(prefix, msg.err)+recoverySuffix(outcome))
 		}
+		m.draftStore.Unpin(msg.lost.draft.Files())
 		if msg.background || msg.origin != m.origin() {
 			m.upsertThread(domain.BuildThreadShell(msg.projection), false)
 			notice := "Created thread: " + msg.projection.Thread.Title
@@ -678,12 +720,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var outcome recoveryOutcome
 			m, outcome = m.recover(lost, msg.err)
+			m.draftStore.Unpin(msg.lost.draft.Files())
 			toastText := formatError(msg.err)
 			if outcome == recoveryQueued {
 				toastText += recoverySuffix(outcome)
 			}
 			return m, m.setToast(toastError, toastText)
 		}
+		m.draftStore.Unpin(msg.lost.draft.Files())
 		var cmds []tea.Cmd
 		if msg.notice != "" {
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
@@ -845,6 +889,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case msg.notice != "":
 			cmds = append(cmds, m.setToast(toastSuccess, msg.notice))
 		}
+		m.draftStore.Unpin(msg.lost.draft.Files())
+		m.draftStore.Unpin(msg.pinnedFiles)
 		if msg.reload {
 			cmds = append(cmds, m.loadSnapshotCmd())
 			if m.activeThreadID != "" {
@@ -1071,6 +1117,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		m = m.syncTranscriptWithHint(hint)
 	}
 	var discardedDraftSecrets []string
+	var droppedDraftToast tea.Cmd
 	if threadChanged {
 		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
@@ -1078,7 +1125,11 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		if saved, ok := m.threadDrafts[proj.Thread.ID]; ok {
 			m = m.withoutThreadDraft(proj.Thread.ID)
 			if m.composer.Empty() {
-				m = m.withComposer(m.composer.Restore(saved.draft))
+				cleanDraft, skipped := saved.draft.WithoutUnreadableFiles()
+				if len(skipped) > 0 {
+					droppedDraftToast = m.setToast(toastWarn, missingDraftAttachmentsNotice(skipped))
+				}
+				m = m.withComposer(m.composer.Restore(cleanDraft))
 				m.freshContext = saved.freshContext
 				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
 			} else {
@@ -1086,7 +1137,7 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets)}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets), droppedDraftToast}
 	m.recalculateLayout()
 
 	if m.jump != "" {
@@ -1571,6 +1622,7 @@ func (m Model) submitComposer() (Model, tea.Cmd) {
 			AttachmentPaths: paths,
 		}
 		m.editingQueuedRunID = ""
+		m.draftStore.Pin(paths)
 		revision := m.nextRevision()
 		return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 			proj, err := b.EditQueuedRun(ctx, input)
@@ -1924,6 +1976,7 @@ func (m Model) sendDraft(draft composer.Draft, text string, explicitMode domain.
 		AttachmentPaths: draft.Files(),
 		DispatchMode:    explicitMode,
 	}
+	m.draftStore.Pin(input.AttachmentPaths)
 	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		return actionResultMsg{err: b.SendMessage(ctx, input), lost: restore{draft: draft, origin: origin, hasOrigin: true, label: label, freshContext: fresh}}
 	})

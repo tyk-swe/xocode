@@ -3,6 +3,7 @@ package dock
 import (
 	"cmp"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -56,6 +57,213 @@ func NewQuestion(palette ui.Palette, request domain.RuntimeRequest, root string)
 		}
 	}
 	return Question{palette: palette, request: request, root: root, answers: answers, input: input}.enter(0)
+}
+
+type QuestionAnswerSnapshot struct {
+	Cursor      int      `json:"cursor,omitempty"`
+	Picked      []int    `json:"picked,omitempty"`
+	Custom      string   `json:"custom,omitempty"`
+	Attachments []string `json:"attachments,omitempty"`
+}
+
+type QuestionSnapshot struct {
+	ThreadID     domain.ThreadID          `json:"thread_id"`
+	RequestID    domain.RuntimeRequestID  `json:"request_id"`
+	Step         int                      `json:"step,omitempty"`
+	ReviewCursor int                      `json:"review_cursor,omitempty"`
+	Editing      bool                     `json:"editing,omitempty"`
+	InputValue   string                   `json:"input_value,omitempty"`
+	Answers      []QuestionAnswerSnapshot `json:"answers,omitempty"`
+}
+
+func (q Question) HasDraft() bool {
+	if q.step > 0 || q.reviewCursor > 0 {
+		return true
+	}
+	if q.editing && strings.TrimSpace(q.input.Value()) != "" {
+		return true
+	}
+	for _, a := range q.answers {
+		if a.custom != "" || len(a.picked) > 0 || len(a.attachments) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (q Question) Snapshot() QuestionSnapshot {
+	answers := make([]QuestionAnswerSnapshot, len(q.answers))
+	for i, a := range q.answers {
+		answers[i] = QuestionAnswerSnapshot{
+			Cursor:      a.cursor,
+			Picked:      slices.Clone(a.picked),
+			Custom:      a.custom,
+			Attachments: slices.Clone(a.attachments),
+		}
+	}
+	inputVal := ""
+	if q.editing {
+		inputVal = q.input.Value()
+	}
+	return QuestionSnapshot{
+		ThreadID:     q.request.ThreadID,
+		RequestID:    q.request.ID,
+		Step:         q.step,
+		ReviewCursor: q.reviewCursor,
+		Editing:      q.editing,
+		InputValue:   inputVal,
+		Answers:      answers,
+	}
+}
+
+func (s QuestionSnapshot) Equal(other QuestionSnapshot) bool {
+	if s.ThreadID != other.ThreadID ||
+		s.RequestID != other.RequestID ||
+		s.Step != other.Step ||
+		s.ReviewCursor != other.ReviewCursor ||
+		s.Editing != other.Editing ||
+		s.InputValue != other.InputValue ||
+		len(s.Answers) != len(other.Answers) {
+		return false
+	}
+	for i := range s.Answers {
+		a, b := s.Answers[i], other.Answers[i]
+		if a.Cursor != b.Cursor ||
+			a.Custom != b.Custom ||
+			!slices.Equal(a.Picked, b.Picked) ||
+			!slices.Equal(a.Attachments, b.Attachments) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s QuestionSnapshot) Validate() error {
+	if strings.TrimSpace(string(s.RequestID)) == "" {
+		return fmt.Errorf("missing question request_id")
+	}
+	if s.Step < 0 || s.ReviewCursor < 0 {
+		return fmt.Errorf("negative question step or review cursor")
+	}
+	for i, a := range s.Answers {
+		if a.Cursor < 0 {
+			return fmt.Errorf("negative answer cursor at index %d", i)
+		}
+		for _, p := range a.Picked {
+			if p < 0 {
+				return fmt.Errorf("negative picked option at index %d", i)
+			}
+		}
+	}
+	return nil
+}
+
+func (s QuestionSnapshot) RemapAttachments(fn func(string) string) QuestionSnapshot {
+	if fn == nil || len(s.Answers) == 0 {
+		return s
+	}
+	answers := make([]QuestionAnswerSnapshot, len(s.Answers))
+	for i, a := range s.Answers {
+		copied := a
+		if len(a.Attachments) > 0 {
+			files := make([]string, len(a.Attachments))
+			for j, path := range a.Attachments {
+				files[j] = fn(path)
+			}
+			copied.Attachments = files
+		}
+		answers[i] = copied
+	}
+	s.Answers = answers
+	return s
+}
+
+func (s QuestionSnapshot) Attachments() []string {
+	var files []string
+	for _, a := range s.Answers {
+		files = append(files, a.Attachments...)
+	}
+	return files
+}
+
+func (s QuestionSnapshot) WithoutUnreadableFiles() (QuestionSnapshot, []string) {
+	if len(s.Answers) == 0 {
+		return s, nil
+	}
+	var skipped []string
+	answers := make([]QuestionAnswerSnapshot, len(s.Answers))
+	for i, a := range s.Answers {
+		copied := a
+		if len(a.Attachments) > 0 {
+			kept := make([]string, 0, len(a.Attachments))
+			for _, path := range a.Attachments {
+				if isReadableRegularFile(path) {
+					kept = append(kept, path)
+				} else {
+					skipped = append(skipped, path)
+				}
+			}
+			copied.Attachments = kept
+		}
+		answers[i] = copied
+	}
+	if len(skipped) == 0 {
+		return s, nil
+	}
+	s.Answers = answers
+	return s, skipped
+}
+
+func isReadableRegularFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	return err == nil && info.Mode().IsRegular()
+}
+
+func RestoreQuestion(palette ui.Palette, request domain.RuntimeRequest, root string, snap QuestionSnapshot) (Question, tea.Cmd) {
+	q, cmd := NewQuestion(palette, request, root)
+	if len(request.Questions) == 0 {
+		return q, cmd
+	}
+	answers := make([]answer, len(request.Questions))
+	for i, question := range request.Questions {
+		if i >= len(snap.Answers) {
+			answers[i] = q.answers[i]
+			continue
+		}
+		src := snap.Answers[i]
+		maxRow := rowCount(question) - 1
+		cursor := min(max(src.Cursor, 0), max(maxRow, 0))
+		var picked []int
+		for _, p := range src.Picked {
+			if p >= 0 && p < len(question.Options) && !slices.Contains(picked, p) {
+				picked = append(picked, p)
+			}
+		}
+		slices.Sort(picked)
+		answers[i] = answer{
+			cursor:      cursor,
+			picked:      picked,
+			custom:      src.Custom,
+			attachments: slices.Clone(src.Attachments),
+		}
+	}
+	q.answers = answers
+	maxStep := max(q.steps()-1, 0)
+	step := min(max(snap.Step, 0), maxStep)
+	q, cmd = q.enter(step)
+	q.reviewCursor = min(max(snap.ReviewCursor, 0), max(len(request.Questions)-1, 0))
+	if snap.Editing && !q.reviewing() && (q.current().AllowCustomAnswer || len(q.current().Options) == 0) {
+		q.editing = true
+		q.input.SetValue(snap.InputValue)
+		q.input.CursorEnd()
+		cmd = q.input.Focus()
+	}
+	return q, cmd
 }
 
 func (q Question) Refresh(request domain.RuntimeRequest) Question {

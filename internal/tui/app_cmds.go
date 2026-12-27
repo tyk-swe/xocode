@@ -195,10 +195,11 @@ type (
 		err       error
 	}
 	actionResultMsg struct {
-		notice string
-		err    error
-		reload bool
-		lost   restore
+		notice      string
+		err         error
+		reload      bool
+		lost        restore
+		pinnedFiles []string
 	}
 	subscribedMsg struct {
 		ch           <-chan Event
@@ -445,6 +446,7 @@ func (m Model) createThreadCmd(input CreateThreadInput, lost restore, background
 	if !lost.hasOrigin {
 		lost.origin, lost.hasOrigin = origin, true
 	}
+	m.draftStore.Pin(input.AttachmentPaths)
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.CreateThread(ctx, input)
 		return threadCreatedMsg{projection: proj, revision: revision, origin: origin, background: background, err: err, lost: lost}
@@ -532,8 +534,10 @@ func (m Model) respondRuntimeRequestCmd(cmd domain.RuntimeRequestRespondCommand)
 }
 
 func (m Model) respondQuestionCmd(input RespondRuntimeRequestInput) tea.Cmd {
-	return m.actionCmd("", true, func(ctx context.Context, b Backend) error {
-		return b.RespondRuntimeRequest(ctx, input)
+	pinned := flattenAttachmentMap(input.AnswerAttachmentPaths)
+	m.draftStore.Pin(pinned)
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		return actionResultMsg{err: b.RespondRuntimeRequest(ctx, input), reload: true, pinnedFiles: pinned}
 	})
 }
 

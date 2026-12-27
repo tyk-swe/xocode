@@ -27,13 +27,15 @@ import (
 var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
 
 const (
-	EnvHomeDir         = "XOCODE_HOME"
-	DefaultDirName     = ".xocode"
-	ConfigFileName     = "config.toml"
-	HistoryFileName    = "history.jsonl"
-	ServiceEnvFileName = "service.env"
-	DefaultDBFileName  = "state.db"
-	WorkflowsDirName   = "workflows"
+	EnvHomeDir              = "XOCODE_HOME"
+	DefaultDirName          = ".xocode"
+	ConfigFileName          = "config.toml"
+	HistoryFileName         = "history.jsonl"
+	DraftsFileName          = "drafts.json"
+	DraftAttachmentsDirName = "draft-attachments"
+	ServiceEnvFileName      = "service.env"
+	DefaultDBFileName       = "state.db"
+	WorkflowsDirName        = "workflows"
 
 	SecretsDirName     = "secrets"
 	RunDirName         = "run"
@@ -748,6 +750,14 @@ func ConfigPath(homeDir string) string {
 
 func HistoryPath(homeDir string) string {
 	return filepath.Join(homeDir, HistoryFileName)
+}
+
+func DraftsPath(homeDir string) string {
+	return filepath.Join(homeDir, DraftsFileName)
+}
+
+func DraftAttachmentsDir(homeDir string) string {
+	return filepath.Join(homeDir, DraftAttachmentsDirName)
 }
 
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
@@ -1819,6 +1829,8 @@ func (c Config) PrivatePaths() []string {
 	return []string{
 		c.HomeDir,
 		ConfigPath(c.HomeDir),
+		DraftsPath(c.HomeDir),
+		DraftAttachmentsDir(c.HomeDir),
 		filepath.Join(c.HomeDir, ServiceEnvFileName),
 		filepath.Join(c.HomeDir, SecretsDirName),
 		filepath.Join(c.HomeDir, RunDirName),

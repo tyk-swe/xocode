@@ -175,6 +175,127 @@ func (d Draft) Text() string {
 	return text.String()
 }
 
+type PasteSnapshot struct {
+	At       int    `json:"at"`
+	Label    string `json:"label"`
+	Text     string `json:"text,omitempty"`
+	File     string `json:"file,omitempty"`
+	StoredID string `json:"stored_id,omitempty"`
+}
+
+type DraftSnapshot struct {
+	Value  string          `json:"value"`
+	Pastes []PasteSnapshot `json:"pastes,omitempty"`
+}
+
+func (d Draft) WithoutRedacted() Draft {
+	if !slices.ContainsFunc(d.pastes, func(p paste) bool { return p.redacted }) {
+		return d
+	}
+	out := make([]byte, 0, len(d.value))
+	kept := make([]paste, 0, len(d.pastes))
+	pos := 0
+	for _, p := range d.pastes {
+		end := p.at + len(p.label)
+		if p.at < pos || end > len(d.value) {
+			continue
+		}
+		out = append(out, d.value[pos:p.at]...)
+		if p.redacted {
+			next := end
+			switch {
+			case len(out) > 0 && out[len(out)-1] == ' ' && next < len(d.value) && d.value[next] == ' ':
+				next++
+			case (len(out) == 0 || out[len(out)-1] == '\n') && next < len(d.value) && d.value[next] == ' ':
+				next++
+			case (next == len(d.value) || d.value[next] == '\n') && len(out) > 0 && out[len(out)-1] == ' ':
+				out = out[:len(out)-1]
+			}
+			pos = next
+			continue
+		}
+		kept = append(kept, paste{
+			at:       len(out),
+			label:    p.label,
+			text:     p.text,
+			file:     p.file,
+			storedID: p.storedID,
+		})
+		out = append(out, d.value[p.at:end]...)
+		pos = end
+	}
+	out = append(out, d.value[pos:]...)
+	return Draft{value: string(out), pastes: kept}
+}
+
+func (d Draft) Snapshot() DraftSnapshot {
+	clean := d.WithoutRedacted()
+	if len(clean.pastes) == 0 {
+		return DraftSnapshot{Value: clean.value}
+	}
+	pastes := make([]PasteSnapshot, len(clean.pastes))
+	for i, p := range clean.pastes {
+		pastes[i] = PasteSnapshot{
+			At:       p.at,
+			Label:    p.label,
+			Text:     p.text,
+			File:     p.file,
+			StoredID: p.storedID,
+		}
+	}
+	return DraftSnapshot{Value: clean.value, Pastes: pastes}
+}
+
+func FromSnapshot(snap DraftSnapshot) (Draft, error) {
+	if len(snap.Pastes) == 0 {
+		return Draft{value: snap.Value}, nil
+	}
+	pastes := make([]paste, 0, len(snap.Pastes))
+	for _, ps := range snap.Pastes {
+		if ps.At < 0 || ps.Label == "" || ps.At+len(ps.Label) > len(snap.Value) {
+			return Draft{}, fmt.Errorf("invalid paste span at %d (len %d) in draft of length %d", ps.At, len(ps.Label), len(snap.Value))
+		}
+		if snap.Value[ps.At:ps.At+len(ps.Label)] != ps.Label {
+			return Draft{}, fmt.Errorf("paste label mismatch at %d", ps.At)
+		}
+		pastes = append(pastes, paste{
+			at:       ps.At,
+			label:    ps.Label,
+			text:     ps.Text,
+			file:     ps.File,
+			storedID: ps.StoredID,
+		})
+	}
+	slices.SortFunc(pastes, func(a, b paste) int { return cmp.Compare(a.at, b.at) })
+	for i := 1; i < len(pastes); i++ {
+		if pastes[i].at < pastes[i-1].at+len(pastes[i-1].label) {
+			return Draft{}, fmt.Errorf("overlapping paste spans at %d and %d", pastes[i-1].at, pastes[i].at)
+		}
+	}
+	return Draft{value: snap.Value, pastes: pastes}, nil
+}
+
+func (d Draft) RemapFiles(fn func(string) string) Draft {
+	if len(d.pastes) == 0 || fn == nil {
+		return d
+	}
+	changed := false
+	remapped := make([]paste, len(d.pastes))
+	for i, p := range d.pastes {
+		if p.file != "" {
+			if next := fn(p.file); next != p.file {
+				p.file = next
+				changed = true
+			}
+		}
+		remapped[i] = p
+	}
+	if !changed {
+		return d
+	}
+	return Draft{value: d.value, pastes: remapped}
+}
+
 func (d Draft) Files() []string {
 	var files []string
 	for _, p := range d.pastes {
