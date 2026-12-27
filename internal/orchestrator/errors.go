@@ -26,6 +26,7 @@ var (
 	ErrStalled                 = errors.New("orchestrator: nothing can finish the remaining work")
 	ErrWorkspaceMissing        = errors.New("orchestrator: workspace folder is unreachable")
 	ErrProjectRelocateConflict = errors.New("orchestrator: project relocation conflict")
+	ErrSharedCheckoutBusy      = errors.New("orchestrator: shared checkout has an active run")
 )
 
 type WorkspaceMissingError struct {

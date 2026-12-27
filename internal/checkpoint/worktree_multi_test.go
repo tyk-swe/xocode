@@ -489,3 +489,240 @@ func TestMultiRepoDiffFilePathsAndRestorePreconditions(t *testing.T) {
 		t.Fatalf("expected excluded nested submodule preserved at deep-v2, got %q", string(got))
 	}
 }
+
+func TestIsWorktreeDirtyPausedStatesLooseAndReftable(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	allStates := []struct {
+		name           string
+		isDir          bool
+		updateRefInRef bool
+	}{
+		{name: "rebase-merge", isDir: true},
+		{name: "rebase-apply", isDir: true},
+		{name: "MERGE_HEAD"},
+		{name: "MERGE_AUTOSTASH", updateRefInRef: true},
+		{name: "CHERRY_PICK_HEAD", updateRefInRef: true},
+		{name: "REVERT_HEAD", updateRefInRef: true},
+		{name: "sequencer", isDir: true},
+		{name: "BISECT_LOG"},
+	}
+
+	for _, refFormat := range []string{"files", "reftable"} {
+		t.Run(refFormat, func(t *testing.T) {
+			t.Parallel()
+			bareRemote := filepath.Join(t.TempDir(), "origin.git")
+			if err := os.MkdirAll(bareRemote, 0o755); err != nil {
+				t.Fatalf("mkdir bare: %v", err)
+			}
+			runGitTest(t, bareRemote, "init", "--bare")
+
+			repo := filepath.Join(t.TempDir(), "repo")
+			if err := os.MkdirAll(repo, 0o755); err != nil {
+				t.Fatalf("mkdir repo: %v", err)
+			}
+			runGitTest(t, repo, "init", "--ref-format="+refFormat)
+			runGitTest(t, repo, "config", "user.name", "Test User")
+			runGitTest(t, repo, "config", "user.email", "test@example.com")
+			if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("v1\n"), 0o644); err != nil {
+				t.Fatalf("write a.txt: %v", err)
+			}
+			runGitTest(t, repo, "add", ".")
+			runGitTest(t, repo, "commit", "-m", "initial")
+			runGitTest(t, repo, "remote", "add", "origin", bareRemote)
+			defaultBranch := runGitTest(t, repo, "rev-parse", "--abbrev-ref", "HEAD")
+			runGitTest(t, repo, "push", "-u", "origin", defaultBranch)
+
+			wt := filepath.Join(t.TempDir(), "wt")
+			if _, err := CreateWorktree(ctx, repo, "", "feat-"+refFormat, wt); err != nil {
+				t.Fatalf("CreateWorktree: %v", err)
+			}
+			dirs, err := ResolveRepoMetadataDirs(ctx, wt)
+			if err != nil {
+				t.Fatalf("ResolveRepoMetadataDirs: %v", err)
+			}
+			headOID := runGitTest(t, wt, "rev-parse", "HEAD")
+
+			for _, st := range allStates {
+				t.Run(st.name, func(t *testing.T) {
+					status, err := IsWorktreeDirty(ctx, wt)
+					if err != nil {
+						t.Fatalf("IsWorktreeDirty clean before %s: %v", st.name, err)
+					}
+					if status.Dirty() {
+						t.Fatalf("expected clean before %s, got %+v", st.name, status)
+					}
+
+					statePath := filepath.Join(dirs.GitDir, st.name)
+					usedReftableRef := refFormat == "reftable" && st.updateRefInRef
+					switch {
+					case usedReftableRef:
+						runGitTest(t, wt, "update-ref", st.name, headOID)
+						if _, statErr := os.Lstat(statePath); !os.IsNotExist(statErr) {
+							t.Fatalf("expected %s to live in reftable rather than loose file, stat err=%v", st.name, statErr)
+						}
+					case st.isDir:
+						if err := os.MkdirAll(statePath, 0o755); err != nil {
+							t.Fatalf("mkdir %s: %v", statePath, err)
+						}
+					default:
+						if err := os.WriteFile(statePath, []byte(headOID+"\n"), 0o644); err != nil {
+							t.Fatalf("write %s: %v", statePath, err)
+						}
+					}
+
+					status, err = IsWorktreeDirty(ctx, wt)
+					if err != nil {
+						t.Fatalf("IsWorktreeDirty with %s: %v", st.name, err)
+					}
+					if !status.Dirty() || status.PausedOperation != st.name {
+						t.Fatalf("expected paused state %s to block cleanup, got %+v", st.name, status)
+					}
+
+					if usedReftableRef {
+						runGitTest(t, wt, "update-ref", "-d", st.name)
+					} else if err := os.RemoveAll(statePath); err != nil {
+						t.Fatalf("remove %s: %v", statePath, err)
+					}
+
+					status, err = IsWorktreeDirty(ctx, wt)
+					if err != nil {
+						t.Fatalf("IsWorktreeDirty after clearing %s: %v", st.name, err)
+					}
+					if status.Dirty() {
+						t.Fatalf("expected clean after clearing %s, got %+v", st.name, status)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestIsWorktreeDirtySubmodulesNestedReposAndSymlinkBoundary(t *testing.T) {
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+	t.Setenv("GIT_CONFIG_VALUE_0", "always")
+	ctx := context.Background()
+
+	subBare := filepath.Join(t.TempDir(), "sub-origin.git")
+	if err := os.MkdirAll(subBare, 0o755); err != nil {
+		t.Fatalf("mkdir subBare: %v", err)
+	}
+	runGitTest(t, subBare, "init", "--bare")
+
+	subSeed := initTestGitRepo(t, filepath.Join(t.TempDir(), "sub-seed"), map[string]string{"sub.txt": "v1\n"})
+	runGitTest(t, subSeed, "remote", "add", "origin", subBare)
+	subBranch := runGitTest(t, subSeed, "rev-parse", "--abbrev-ref", "HEAD")
+	runGitTest(t, subSeed, "push", "-u", "origin", subBranch)
+
+	mainBare := filepath.Join(t.TempDir(), "main-origin.git")
+	if err := os.MkdirAll(mainBare, 0o755); err != nil {
+		t.Fatalf("mkdir mainBare: %v", err)
+	}
+	runGitTest(t, mainBare, "init", "--bare")
+
+	mainRepo := initTestGitRepo(t, filepath.Join(t.TempDir(), "main-repo"), map[string]string{
+		"app.txt":    "v1\n",
+		".gitignore": "ext-link\n",
+	})
+	runGitTest(t, mainRepo, "-c", "protocol.file.allow=always", "submodule", "add", subBare, "deps/sub")
+	runGitTest(t, mainRepo, "commit", "-m", "add submodule")
+	runGitTest(t, mainRepo, "remote", "add", "origin", mainBare)
+	mainBranch := runGitTest(t, mainRepo, "rev-parse", "--abbrev-ref", "HEAD")
+	runGitTest(t, mainRepo, "push", "-u", "origin", mainBranch)
+
+	wt := filepath.Join(t.TempDir(), "wt-sub")
+	if _, err := CreateWorktree(ctx, mainRepo, "", "feat-sub", wt,
+		WithWorktreeSubmodules(string(domain.WorktreeSubmodulesRecursive)),
+	); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+
+	status, err := IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty clean submodule: %v", err)
+	}
+	if status.Dirty() {
+		t.Fatalf("expected clean worktree with clean submodule, got %+v", status)
+	}
+
+	subDir := filepath.Join(wt, "deps", "sub")
+	if err := os.WriteFile(filepath.Join(subDir, "wip.txt"), []byte("dirty\n"), 0o644); err != nil {
+		t.Fatalf("write submodule wip: %v", err)
+	}
+	status, err = IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty dirty submodule: %v", err)
+	}
+	if !status.Dirty() || len(status.DirtySubmodules) == 0 {
+		t.Fatalf("expected dirty submodule to block cleanup, got %+v", status)
+	}
+
+	runGitTest(t, subDir, "config", "user.name", "Test User")
+	runGitTest(t, subDir, "config", "user.email", "test@example.com")
+	runGitTest(t, subDir, "add", "wip.txt")
+	runGitTest(t, subDir, "commit", "-m", "unpushed submodule commit")
+	runGitTest(t, wt, "add", "deps/sub")
+	runGitTest(t, wt, "commit", "-m", "bump submodule")
+	runGitTest(t, wt, "push", "-u", "origin", "feat-sub")
+	status, err = IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty unpushed submodule: %v", err)
+	}
+	if !status.Dirty() || len(status.DirtySubmodules) == 0 {
+		t.Fatalf("expected unpushed submodule commit to block cleanup even after parent push, got %+v", status)
+	}
+
+	runGitTest(t, subDir, "push", "origin", "HEAD:refs/heads/sub-feat")
+	status, err = IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty pushed submodule: %v", err)
+	}
+	if status.Dirty() {
+		t.Fatalf("expected clean after pushing submodule, got %+v", status)
+	}
+
+	subMeta, err := ResolveRepoMetadataDirs(ctx, subDir)
+	if err != nil {
+		t.Fatalf("ResolveRepoMetadataDirs submodule: %v", err)
+	}
+	subPaused := filepath.Join(subMeta.GitDir, "rebase-merge")
+	if err := os.MkdirAll(subPaused, 0o755); err != nil {
+		t.Fatalf("mkdir submodule paused: %v", err)
+	}
+	status, err = IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty paused submodule: %v", err)
+	}
+	if !status.Dirty() || len(status.DirtySubmodules) == 0 {
+		t.Fatalf("expected paused submodule to block cleanup, got %+v", status)
+	}
+	if err := os.RemoveAll(subPaused); err != nil {
+		t.Fatalf("remove submodule paused: %v", err)
+	}
+
+	nestedRepo := initTestGitRepo(t, filepath.Join(wt, "tools", "nested-repo"), map[string]string{"n.txt": "nested\n"})
+	status, err = IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty nested repo: %v", err)
+	}
+	if !status.Dirty() || len(status.NestedRepos) == 0 {
+		t.Fatalf("expected nested repo to block cleanup, got %+v", status)
+	}
+	if err := os.RemoveAll(nestedRepo); err != nil {
+		t.Fatalf("remove nested repo: %v", err)
+	}
+
+	outsideRepo := initTestGitRepo(t, filepath.Join(t.TempDir(), "outside-repo"), map[string]string{"o.txt": "outside\n"})
+	if err := os.Symlink(outsideRepo, filepath.Join(wt, "ext-link")); err != nil {
+		t.Fatalf("symlink outside repo: %v", err)
+	}
+	status, err = IsWorktreeDirty(ctx, wt)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty symlink outside: %v", err)
+	}
+	if status.Dirty() {
+		t.Fatalf("expected symlink pointing outside worktree not to be followed, got %+v", status)
+	}
+}

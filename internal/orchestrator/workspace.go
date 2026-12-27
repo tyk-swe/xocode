@@ -128,7 +128,7 @@ func startsRun(initial *domain.InitialMessageInput) bool {
 	return initial != nil && (strings.TrimSpace(initial.Text) != "" || len(initial.Attachments) > 0)
 }
 
-func resolveWorktreeBaseDir(project domain.Project) string {
+func ResolveWorktreeBaseDir(project domain.Project) string {
 	if project.WorktreePolicy != nil && strings.TrimSpace(project.WorktreePolicy.BaseDir) != "" {
 		base := strings.TrimSpace(project.WorktreePolicy.BaseDir)
 		if base == "~" || strings.HasPrefix(base, "~/") || strings.HasPrefix(base, "~\\") {
@@ -219,7 +219,7 @@ func slugifyBranchSegment(raw string) string {
 func plannedWorktree(project domain.Project, threadID domain.ThreadID, input CreateThreadInput) threadWorkspace {
 	return threadWorkspace{
 		branch:       resolveWorktreeBranch(project, threadID, input, ""),
-		worktreePath: cmp.Or(input.WorktreePath, filepath.Join(resolveWorktreeBaseDir(project), string(threadID))),
+		worktreePath: cmp.Or(input.WorktreePath, filepath.Join(ResolveWorktreeBaseDir(project), string(threadID))),
 		repoDir:      project.WorkspaceRoot,
 		policy:       project.WorktreePolicy,
 	}
@@ -708,7 +708,7 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 		if eff.Request.ProtectDirty {
 			dirty, err := checkpoint.IsWorktreeDirty(ctx, t.worktreePath)
 			if err != nil {
-				if errors.Is(err, checkpoint.ErrNotGitRepo) || errors.Is(err, os.ErrNotExist) {
+				if errors.Is(err, os.ErrNotExist) {
 					continue
 				}
 				return err
