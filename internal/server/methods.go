@@ -166,6 +166,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ProbeProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.ProbeResult, error) {
 		return a.ProbeProvider(ctx, in)
 	})
+	handle(mux, rpc.ProviderCatalog, func(context.Context, rpc.Empty) ([]provider.ProbeResult, error) {
+		return a.ProviderCatalog(), nil
+	})
 	handle(mux, rpc.ProbeProviders, func(ctx context.Context, in rpc.Empty) ([]provider.ProbeResult, error) {
 		return a.ProbeProviders(ctx), nil
 	})

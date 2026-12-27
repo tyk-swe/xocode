@@ -812,6 +812,22 @@ func (a *App) probeCacheGeneration() uint64 {
 	return gen
 }
 
+func (a *App) ProviderCatalog() []provider.ProbeResult {
+	adapters := a.registry.List()
+	catalog := make([]provider.ProbeResult, 0, len(adapters))
+	a.probeCacheMu.RLock()
+	defer a.probeCacheMu.RUnlock()
+	for _, adapter := range adapters {
+		id := adapter.InstanceID()
+		cached := a.probeCache[id].probe
+		catalog = append(catalog, provider.ProbeResult{
+			InstanceID: id, DisplayName: adapter.DisplayName(), Driver: adapter.Driver(),
+			Models: cloneModelInfos(cached.Models), DefaultModel: cached.DefaultModel,
+		})
+	}
+	return catalog
+}
+
 func (a *App) ProbeProviders(ctx context.Context) []provider.ProbeResult {
 	if ctx == nil {
 		ctx = context.Background()

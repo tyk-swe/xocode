@@ -7,14 +7,17 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
@@ -57,16 +60,26 @@ func completionValues(items []string) []string {
 	return vals
 }
 
+type completionAdapter struct {
+	*mock.Adapter
+	probes atomic.Int32
+}
+
+func (a *completionAdapter) Probe(ctx context.Context) provider.ProbeResult {
+	a.probes.Add(1)
+	return a.Adapter.Probe(ctx)
+}
+
 func TestCompletionWithRunningServer(t *testing.T) {
 	t.Parallel()
 
 	home := t.TempDir()
 	repo := newCLIRepo(t, "comp-repo")
-	adapter := mock.New(
+	adapter := &completionAdapter{Adapter: mock.New(
 		mock.WithInstanceID("mock"),
 		mock.WithDisplayName("Mock Agent"),
 		mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"ok"}}),
-	)
+	)}
 	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
 	ctx := t.Context()
 
@@ -79,6 +92,7 @@ func TestCompletionWithRunningServer(t *testing.T) {
 			Command:      "/bin/true",
 			DefaultModel: "acp-model-1",
 			Models:       []string{"acp-model-1", "acp-model-2"},
+			HiddenModels: []string{"acp-model-2"},
 		}
 		cfg.Defaults.Provider = "custom-acp"
 		cfg.Defaults.Model = "acp-model-1"
@@ -145,25 +159,37 @@ func TestCompletionWithRunningServer(t *testing.T) {
 	})
 
 	t.Run("root --env completes linked peer environments", func(t *testing.T) {
+		peer, linkErr := srv.App.AddPeerLink(ctx, domain.PeerLinkAddInput{Name: "devbox", Transport: domain.PeerLinkTransportSSH, SSHTarget: "dev.example.test", SkipVerify: true})
+		check.NoError(t, linkErr, "link peer")
 		items, directive, _ := runComplete(t, home, "--env", "")
 		if directive != ":4" {
 			t.Fatalf("directive = %q, want :4", directive)
 		}
 		vals := completionValues(items)
-		if !slices.Contains(vals, "staging") || !slices.Contains(vals, "prod-ssh") {
-			t.Fatalf("expected staging and prod-ssh in %v", items)
+		if !slices.Contains(vals, "staging") || !slices.Contains(vals, "prod-ssh") || !slices.Contains(vals, peer.Name) {
+			t.Fatalf("missing configured or linked environment in %v", items)
 		}
 	})
 
 	t.Run("thread start flags complete provider, model, effort, permissions, interaction, project", func(t *testing.T) {
+		cached, probeErr := srv.App.ProbeProvider(ctx, adapter.InstanceID())
+		check.NoError(t, probeErr, "populate model cache")
+		before := adapter.probes.Load()
 		items, directive, _ := runComplete(t, home, "thread", "start", "--provider", "")
 		vals := completionValues(items)
 		if directive != ":4" || !slices.Contains(vals, "mock") || !slices.Contains(vals, "custom-acp") {
 			t.Fatalf("--provider items=%v directive=%q", items, directive)
 		}
 
+		models, _, _ := runComplete(t, home, "thread", "start", "--provider", string(adapter.InstanceID()), "--model", "")
+		if !slices.Contains(completionValues(models), cached.DefaultModel) {
+			t.Fatalf("missing cached default %q in %v", cached.DefaultModel, models)
+		}
 		items, directive, _ = runComplete(t, home, "thread", "start", "--provider", "custom-acp", "--model", "")
-		if directive != ":4" || !slices.Contains(completionValues(items), "acp-model-1") {
+		if adapter.probes.Load() != before {
+			t.Error("completion probed a provider")
+		}
+		if directive != ":4" || !slices.Contains(completionValues(items), "acp-model-1") || slices.Contains(completionValues(items), "acp-model-2") {
 			t.Fatalf("--model items=%v directive=%q", items, directive)
 		}
 
@@ -224,6 +250,15 @@ func TestCompletionWithRunningServer(t *testing.T) {
 			t.Fatalf("config set providers.custom-acp.enabled items=%v directive=%q", items, directive)
 		}
 	})
+
+	t.Run("unarchive suggests archived threads", func(t *testing.T) {
+		_, archiveErr := srv.App.Submit(ctx, choices.SetArchived(created.Thread.ID, true))
+		check.NoError(t, archiveErr, "archive thread")
+		items, _, _ := runComplete(t, home, "thread", "unarchive", "")
+		if !slices.Contains(completionValues(items), threadID) {
+			t.Fatalf("missing archived thread %q in %v", threadID, items)
+		}
+	})
 }
 
 func TestCompletionWithStoppedDaemonDoesNotAutoStart(t *testing.T) {
@@ -281,6 +316,15 @@ func TestCompletionWithStoppedDaemonDoesNotAutoStart(t *testing.T) {
 		t.Fatalf("offline config set keys: items=%v directive=%q", items, directive)
 	}
 
+	keys, _, _ := runComplete(t, home, "config", "get", "")
+	if !slices.Contains(completionValues(keys), "defaults.provider") {
+		t.Fatalf("missing defaults.provider in %v", keys)
+	}
+	for _, key := range completionValues(keys) {
+		if _, _, err := runCLI(t, home, nil, "config", "get", key); err != nil {
+			t.Fatalf("suggested unreadable key %q: %v", key, err)
+		}
+	}
 	if _, err := client.Dial(t.Context(), home); err == nil {
 		t.Fatalf("expected daemon to remain stopped after tab completion")
 	}

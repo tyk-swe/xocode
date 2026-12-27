@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 const completionDialTimeout = 300 * time.Millisecond
@@ -133,13 +134,17 @@ func (s *rootState) completeThreadIDValues(cmd *cobra.Command, toComplete string
 	}
 	defer cleanup()
 
-	shells, err := c.ListThreads(ctx, app.ThreadFilter{})
+	unarchive := cmd.Name() == "unarchive"
+	shells, err := c.ListThreads(ctx, app.ThreadFilter{IncludeArchived: unarchive})
 	if err != nil {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 	sorted := domain.SortThreadShells(shells)
 	candidates := make([]completionCandidate, 0, len(sorted))
 	for _, sh := range sorted {
+		if unarchive && sh.ArchivedAt == nil {
+			continue
+		}
 		title := truncateText(strings.TrimSpace(sh.Title), 60)
 		desc := string(sh.Status)
 		if title != "" {
@@ -221,12 +226,16 @@ func (s *rootState) completeProjectFlag(cmd *cobra.Command, _ []string, toComple
 }
 
 func (s *rootState) completeEnvironmentValues(cmd *cobra.Command, toComplete string) ([]string, cobra.ShellCompDirective) {
-	cfg, ok := s.completionConfig(cmd)
-	if !ok || len(cfg.Peers) == 0 {
-		return nil, cobra.ShellCompDirectiveNoFileComp
+	var candidates []completionCandidate
+	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
+		defer cleanup()
+		links, _ := c.ListPeerLinks(ctx, false)
+		for _, link := range links {
+			candidates = append(candidates, completionCandidate{value: link.Name, desc: link.DisplayTarget()})
+		}
 	}
+	cfg, _ := s.completionConfig(cmd)
 	names := slices.Sorted(maps.Keys(cfg.Peers))
-	candidates := make([]completionCandidate, 0, len(names))
 	for _, name := range names {
 		peer := cfg.Peers[name]
 		desc := cmp.Or(strings.TrimSpace(peer.URL), strings.TrimSpace(peer.SSHTarget), "linked peer environment")
@@ -280,7 +289,7 @@ func (s *rootState) providerCandidates(cmd *cobra.Command) []completionCandidate
 	}
 	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
 		defer cleanup()
-		if probes, err := c.ProbeProviders(ctx); err == nil {
+		if probes, err := c.ProviderCatalog(ctx); err == nil {
 			for _, probe := range probes {
 				if _, exists := byID[probe.InstanceID]; !exists {
 					byID[probe.InstanceID] = cmp.Or(strings.TrimSpace(probe.DisplayName), string(probe.Driver))
@@ -311,67 +320,33 @@ func (s *rootState) completeProviderFlag(cmd *cobra.Command, _ []string, toCompl
 }
 
 func (s *rootState) modelCandidates(cmd *cobra.Command, providerID domain.ProviderInstanceID) []completionCandidate {
-	byID := make(map[string]string)
-	addModel := func(id, desc string) {
-		trimmed := strings.TrimSpace(id)
-		if trimmed == "" {
+	cfg, _ := s.completionConfig(cmd)
+	var candidates []completionCandidate
+	add := func(id domain.ProviderInstanceID, model, desc string) {
+		pcfg := cfg.Providers[id]
+		if providerID != "" && id != providerID || !pcfg.IsEnabled() || provider.IsModelHidden(model, pcfg.HiddenModels) {
 			return
 		}
-		if existing, ok := byID[trimmed]; !ok || existing == "" {
-			byID[trimmed] = strings.TrimSpace(desc)
-		}
+		candidates = append(candidates, completionCandidate{value: model, desc: cmp.Or(desc, string(id))})
 	}
-
 	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
 		defer cleanup()
-		if providerID != "" {
-			if probe, err := c.ProbeProvider(ctx, providerID); err == nil {
-				for _, m := range probe.Models {
-					addModel(m.ID, cmp.Or(m.DisplayName, string(probe.InstanceID)))
-				}
-				addModel(probe.DefaultModel, string(probe.InstanceID)+" default")
+		catalog, _ := c.ProviderCatalog(ctx)
+		for _, entry := range catalog {
+			for _, m := range entry.Models {
+				add(entry.InstanceID, m.ID, m.DisplayName)
 			}
-		} else if probes, err := c.ProbeProviders(ctx); err == nil {
-			for _, probe := range probes {
-				for _, m := range probe.Models {
-					addModel(m.ID, cmp.Or(m.DisplayName, string(probe.InstanceID)))
-				}
-				addModel(probe.DefaultModel, string(probe.InstanceID)+" default")
-			}
+			add(entry.InstanceID, entry.DefaultModel, string(entry.InstanceID)+" default")
 		}
 	}
-
-	if cfg, ok := s.completionConfig(cmd); ok {
-		if providerID != "" {
-			if pcfg, exists := cfg.Providers[providerID]; exists {
-				addModel(pcfg.DefaultModel, string(providerID)+" default")
-				for _, m := range pcfg.Models {
-					addModel(m, string(providerID))
-				}
-			}
-		} else {
-			ids := slices.Sorted(maps.Keys(cfg.Providers))
-			for _, id := range ids {
-				pcfg := cfg.Providers[id]
-				if !pcfg.IsEnabled() {
-					continue
-				}
-				addModel(pcfg.DefaultModel, string(id)+" default")
-				for _, m := range pcfg.Models {
-					addModel(m, string(id))
-				}
-			}
+	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		pcfg := cfg.Providers[id]
+		add(id, pcfg.DefaultModel, string(id)+" default")
+		for _, m := range pcfg.Models {
+			add(id, m, string(id))
 		}
 	}
-
-	ids := slices.Sorted(maps.Keys(byID))
-	candidates := make([]completionCandidate, 0, len(ids))
-	for _, id := range ids {
-		candidates = append(candidates, completionCandidate{
-			value: id,
-			desc:  byID[id],
-		})
-	}
+	slices.SortStableFunc(candidates, func(a, b completionCandidate) int { return cmp.Compare(a.value, b.value) })
 	return candidates
 }
 
@@ -424,16 +399,22 @@ func completeDirectoryFlag(_ *cobra.Command, _ []string, _ string) ([]string, co
 }
 
 func (s *rootState) configKeyCandidates(cmd *cobra.Command) []completionCandidate {
+	cfg, _ := s.completionConfig(cmd)
 	specs := configSetSpecs()
 	candidates := make([]completionCandidate, 0, len(specs)+16)
 	for _, spec := range specs {
+		if cmd.Name() == "get" {
+			if _, err := lookupConfigGet(cfg, spec.key); err != nil {
+				continue
+			}
+		}
 		candidates = append(candidates, completionCandidate{
 			value: spec.key,
 			desc:  configKeyDescription(spec.key),
 		})
 	}
 
-	if cfg, ok := s.completionConfig(cmd); ok && len(cfg.Providers) > 0 {
+	if len(cfg.Providers) > 0 {
 		providerIDs := slices.Sorted(maps.Keys(cfg.Providers))
 		provFields := providerConfigFieldSpecs()
 		for _, id := range providerIDs {
