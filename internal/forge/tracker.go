@@ -118,6 +118,14 @@ func jiraSiteURL(site string) string {
 	}
 }
 
+func NormalizeJiraSite(raw string) (string, error) {
+	origin, err := jiraSite(raw)
+	if err != nil {
+		return "", err
+	}
+	return origin.String(), nil
+}
+
 func jiraSite(raw string) (*url.URL, error) {
 	u, err := url.Parse(jiraSiteURL(strings.TrimSpace(raw)))
 	if err != nil || u.Scheme != "https" || !strings.Contains(u.Hostname(), ".") || u.User != nil {

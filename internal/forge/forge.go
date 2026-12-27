@@ -276,17 +276,18 @@ type RerunCheckEntry struct {
 }
 
 type IssueItem struct {
-	Host      string   `json:"host"`
-	Scope     string   `json:"scope"`
-	Key       string   `json:"key"`
-	URL       string   `json:"url"`
-	Title     string   `json:"title"`
-	Body      string   `json:"body,omitempty"`
-	State     string   `json:"state"`
-	States    []string `json:"states,omitempty"`
-	Labels    []string `json:"labels,omitempty"`
-	Assignees []string `json:"assignees,omitempty"`
-	UpdatedAt string   `json:"updatedAt,omitempty"`
+	Host                  string   `json:"host"`
+	Scope                 string   `json:"scope"`
+	Key                   string   `json:"key"`
+	URL                   string   `json:"url"`
+	Title                 string   `json:"title"`
+	Body                  string   `json:"body,omitempty"`
+	State                 string   `json:"state"`
+	States                []string `json:"states,omitempty"`
+	Labels                []string `json:"labels,omitempty"`
+	Assignees             []string `json:"assignees,omitempty"`
+	UpdatedAt             string   `json:"updatedAt,omitempty"`
+	SupportsInternalNotes bool     `json:"supportsInternalNotes,omitempty"`
 }
 
 type Client interface {

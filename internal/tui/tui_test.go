@@ -50,6 +50,7 @@ type fakeBackend struct {
 	prs              []forge.PRRequest
 	prErr            error
 	prFn             func(forge.PRRequest) (forge.PRResult, error)
+	issueFn          func(forge.IssueRequest) (forge.IssueResult, error)
 	issues           []forge.IssueRequest
 	issueErr         error
 	signalErr        error
@@ -6397,6 +6398,9 @@ func (f *fakeBackend) PullRequest(ctx context.Context, in forge.PRRequest) (forg
 
 func (f *fakeBackend) Issue(_ context.Context, in forge.IssueRequest) (forge.IssueResult, error) {
 	f.issues = append(f.issues, in)
+	if f.issueFn != nil {
+		return f.issueFn(in)
+	}
 	return forge.IssueResult{}, f.issueErr
 }
 

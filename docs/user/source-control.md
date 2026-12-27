@@ -65,13 +65,19 @@ Actions a host cannot perform return `capability_denied` and explain why:
 A project can keep its issues in a Linear team or a Jira Cloud project instead of its Git host:
 
 ```bash
+# List configured trackers and scopes
+xocode project tracker list <project>
+
 # Linear (reads a personal API key or op:// reference from stdin)
 xocode project tracker linear <project> --team ENG
 
 # Jira Cloud (reads an API token or op:// reference from stdin)
 xocode project tracker jira <project> --site your-team.atlassian.net --project WEB --email you@example.com
 
-# Switch back to the Git host and delete the stored token
+# Remove one tracker binding or a single scope without affecting other trackers
+xocode project tracker remove <project> --kind jira --site your-team.atlassian.net
+
+# Remove all configured trackers and delete all stored tokens
 xocode project tracker clear <project>
 ```
 

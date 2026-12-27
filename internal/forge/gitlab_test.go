@@ -245,6 +245,69 @@ func TestSelfHostedGitLabMergeRequestsWorkThroughItsAPI(t *testing.T) {
 	}
 }
 
+func TestGitLabReadIssueReportsSupportsInternalNotesCapability(t *testing.T) {
+	t.Parallel()
+	var accessLevel atomic.Int32
+	accessLevel.Store(10)
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/api/v4/version":
+			w.Header().Set("X-Gitlab-Meta", `{"version":"1"}`)
+			w.WriteHeader(http.StatusUnauthorized)
+		case "/api/v4/projects/team%2Fapps%2Fweb/issues/5":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"iid":         5,
+				"web_url":     srv.URL + "/team/apps/web/-/issues/5",
+				"title":       "Check internal note capability",
+				"description": "Body",
+				"state":       "opened",
+				"labels":      []string{"bug"},
+				"assignees":   []map[string]any{},
+				"updated_at":  "2026-01-02T03:04:05Z",
+			})
+		case "/api/v4/projects/team%2Fapps%2Fweb":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"permissions": map[string]any{
+					"project_access": map[string]any{"access_level": accessLevel.Load()},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	repo := repoWithOrigin(t, srv.URL+"/team/apps/web.git")
+	router := NewRouter(&GitHubClient{Binary: "gh-is-not-used"}, srv.Client(), gitLabToken)
+	ctx := context.Background()
+
+	guestIssue, err := router.ReadIssue(ctx, repo, "5")
+	if err != nil {
+		t.Fatalf("ReadIssue (guest): %v", err)
+	}
+	if guestIssue.SupportsInternalNotes {
+		t.Fatalf("expected SupportsInternalNotes=false for access_level 10, got true")
+	}
+	raw, err := json.Marshal(guestIssue)
+	if err != nil {
+		t.Fatalf("marshal IssueItem: %v", err)
+	}
+	if strings.Contains(string(raw), "supportsInternalNotes") {
+		t.Fatalf("expected supportsInternalNotes omitted when false, got %s", raw)
+	}
+
+	accessLevel.Store(15)
+	plannerIssue, err := router.ReadIssue(ctx, repo, "5")
+	if err != nil {
+		t.Fatalf("ReadIssue (planner): %v", err)
+	}
+	if !plannerIssue.SupportsInternalNotes {
+		t.Fatalf("expected SupportsInternalNotes=true for access_level 15, got false")
+	}
+}
+
 type stubGitHub struct {
 	Client
 	read    []PullRequestIdentity

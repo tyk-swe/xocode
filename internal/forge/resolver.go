@@ -16,7 +16,11 @@ import (
 
 const maxIssueQueryConcurrency = 6
 
-var ErrNoIssueTracker = errors.New("this project has no issue tracker and no Git host xocode can reach")
+var (
+	ErrNoIssueTracker        = errors.New("this project has no issue tracker and no Git host xocode can reach")
+	ErrAmbiguousIssueTracker = errors.New("multiple configured issue trackers own scope")
+	ErrUnmatchedIssueScope   = errors.New("no configured issue tracker owns scope")
+)
 
 type TrackerOpener func(ctx context.Context, tracker domain.IssueTracker) (IssueTracker, error)
 
@@ -297,10 +301,10 @@ func (r *ProjectIssueResolver) ResolveForIssue(ctx context.Context, keyOrURL, tr
 				return r.openBinding(ctx, r.bindings[0])
 			}
 			if len(r.bindings) > 1 {
-				return nil, fmt.Errorf("no configured issue tracker owns scope %s, specify tracker or full URL", keyScope)
+				return nil, fmt.Errorf("%w %s, specify tracker or full URL", ErrUnmatchedIssueScope, keyScope)
 			}
 		default:
-			return nil, fmt.Errorf("multiple configured issue trackers own scope %s, specify tracker or full URL", keyScope)
+			return nil, fmt.Errorf("%w %s, specify tracker or full URL", ErrAmbiguousIssueTracker, keyScope)
 		}
 	}
 	if r.gitHost != nil {
