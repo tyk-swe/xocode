@@ -30,6 +30,20 @@ func main() {
 		if req.InitialThread != "" {
 			opts = append(opts, tui.WithInitialThread(req.InitialThread))
 		}
+		if req.InitialDraft != nil {
+			opts = append(opts, tui.WithInitialDraft(tui.DraftOverrides{
+				Scratch:         req.InitialDraft.Scratch,
+				ProviderID:      req.InitialDraft.ProviderID,
+				Model:           req.InitialDraft.Model,
+				Options:         req.InitialDraft.Options,
+				RuntimeMode:     req.InitialDraft.RuntimeMode,
+				InteractionMode: req.InitialDraft.InteractionMode,
+				Worktree:        req.InitialDraft.Worktree,
+				Branch:          req.InitialDraft.Branch,
+				BaseRef:         req.InitialDraft.BaseRef,
+				AdditionalDirs:  req.InitialDraft.AdditionalDirs,
+			}))
+		}
 		if req.OpenThreadPicker {
 			opts = append(opts, tui.WithOpenThreadPicker(true))
 		}

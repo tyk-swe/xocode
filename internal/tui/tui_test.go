@@ -11649,3 +11649,195 @@ func TestThreadSwitcherTagEditingAndHiddenTagFilter(t *testing.T) {
 	}
 	assertScreen(t, m, []string{"#auto #ci"}, []string{"1 thread hidden by tag"})
 }
+
+func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
+	t.Parallel()
+
+	applyMsg := func(t *testing.T, m Model, msg tea.Msg) Model {
+		t.Helper()
+		next, _ := m.Update(msg)
+		return next.(Model)
+	}
+
+	t.Run("full draft overrides survive snapshot and provider load, forward on submit, and reset on /new", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+		extraDir := t.TempDir()
+		useWT := true
+		m := NewModel(
+			fb,
+			WithInitialProject(fb.projects[0].ID),
+			WithInitialDraft(DraftOverrides{
+				ProviderID:      "codex",
+				Model:           "gpt-5-codex",
+				Options:         map[string]any{"effort": "high", "fastMode": true},
+				RuntimeMode:     domain.RuntimeModeFullAccess,
+				InteractionMode: domain.InteractionModePlan,
+				Worktree:        &useWT,
+				Branch:          "feat/seeded",
+				BaseRef:         "main",
+				AdditionalDirs:  []string{extraDir},
+			}),
+		)
+		defer m.Close()
+
+		m = applyMsg(t, m, tea.WindowSizeMsg{Width: 140, Height: 40})
+		snap, err := fb.LoadSnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("LoadSnapshot: %v", err)
+		}
+		m = applyMsg(t, m, snapshotLoadedMsg{snapshot: snap})
+		providers, err := fb.ListProviders(context.Background())
+		if err != nil {
+			t.Fatalf("ListProviders: %v", err)
+		}
+		m = applyMsg(t, m, providersLoadedMsg{providers: providers})
+
+		if !m.draftMode {
+			t.Fatalf("expected model to start in draft mode")
+		}
+		if m.draft.ProviderID != "codex" || m.draft.Model != "gpt-5-codex" {
+			t.Fatalf("unexpected draft provider/model: %+v", m.draft)
+		}
+		if m.draft.Options["effort"] != "high" || m.draft.Options["fastMode"] != true {
+			t.Fatalf("unexpected draft options: %+v", m.draft.Options)
+		}
+		if m.draft.RuntimeMode != domain.RuntimeModeFullAccess || m.draft.InteractionMode != domain.InteractionModePlan {
+			t.Fatalf("unexpected draft modes: %+v", m.draft)
+		}
+		if !m.draft.UseWorktree || m.draft.Branch != "feat/seeded" || m.draft.BaseRef != "main" {
+			t.Fatalf("unexpected draft worktree: %+v", m.draft)
+		}
+		if !slices.Equal(m.draft.AdditionalDirs, []string{extraDir}) {
+			t.Fatalf("unexpected draft AdditionalDirs: %v", m.draft.AdditionalDirs)
+		}
+
+		m = typeText(t, m, "Start task")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		fb.mu.Lock()
+		createdInputs := append([]CreateThreadInput(nil), fb.createdInputs...)
+		fb.mu.Unlock()
+		if len(createdInputs) != 1 {
+			t.Fatalf("expected 1 created thread, got %d", len(createdInputs))
+		}
+		created := createdInputs[0]
+		if created.ModelSelection.InstanceID != "codex" || created.ModelSelection.Model != "gpt-5-codex" {
+			t.Fatalf("unexpected CreateThreadInput model selection: %+v", created.ModelSelection)
+		}
+		if created.ModelSelection.Options["effort"] != "high" || created.ModelSelection.Options["fastMode"] != true {
+			t.Fatalf("unexpected CreateThreadInput options: %+v", created.ModelSelection.Options)
+		}
+		if created.RuntimeMode != domain.RuntimeModeFullAccess || created.InteractionMode != domain.InteractionModePlan {
+			t.Fatalf("unexpected CreateThreadInput modes: %+v", created)
+		}
+		if !created.UseWorktree || created.Branch != "feat/seeded" || created.BaseRef != "main" {
+			t.Fatalf("unexpected CreateThreadInput worktree: %+v", created)
+		}
+		if !slices.Equal(created.AdditionalDirs, []string{extraDir}) {
+			t.Fatalf("unexpected CreateThreadInput AdditionalDirs: %v", created.AdditionalDirs)
+		}
+
+		m, _ = m.newThread("")
+		if m.draft.RuntimeMode == domain.RuntimeModeFullAccess && m.defaultConfig.Defaults.RuntimeMode != domain.RuntimeModeFullAccess {
+			t.Fatalf("CLI runtime mode override leaked into /new draft: %+v", m.draft)
+		}
+		if m.draft.InteractionMode == domain.InteractionModePlan {
+			t.Fatalf("CLI interaction mode override leaked into /new draft: %+v", m.draft)
+		}
+		if m.draft.Branch != "" || m.draft.BaseRef != "" || len(m.draft.AdditionalDirs) != 0 {
+			t.Fatalf("CLI worktree/add-dir overrides leaked into /new draft: %+v", m.draft)
+		}
+	})
+
+	t.Run("background submit restores defaults for the next thread", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialProject(fb.projects[0].ID), WithInitialDraft(DraftOverrides{
+			RuntimeMode:     domain.RuntimeModeFullAccess,
+			InteractionMode: domain.InteractionModePlan,
+			Branch:          "isolated",
+			BaseRef:         "main",
+		}))
+		defer m.Close()
+
+		m = sendKey(t, typeText(t, m, "First task"), press('n', tea.ModAlt))
+		m = sendKey(t, typeText(t, m, "Next task"), press(tea.KeyEnter))
+		if len(fb.createdInputs) != 2 {
+			t.Fatalf("got %d threads, want two", len(fb.createdInputs))
+		}
+		first, next := fb.createdInputs[0], fb.createdInputs[1]
+		if first.RuntimeMode != domain.RuntimeModeFullAccess || first.InteractionMode != domain.InteractionModePlan || !first.UseWorktree {
+			t.Fatalf("initial thread ignored overrides: %+v", first)
+		}
+		defaults := fb.DefaultConfig().Defaults
+		if next.RuntimeMode != defaults.RuntimeMode || next.InteractionMode != defaults.InteractionMode || next.UseWorktree != defaults.UseWorktree || next.BaseRef != "" {
+			t.Fatalf("initial overrides carried over to the next thread: %+v", next)
+		}
+	})
+
+	t.Run("model-only override without provider survives provider discovery", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+		m := NewModel(
+			fb,
+			WithInitialProject(fb.projects[0].ID),
+			WithInitialDraft(DraftOverrides{
+				Model:   "claude-sonnet-4-5",
+				Options: map[string]any{"effort": "high"},
+			}),
+		)
+		defer m.Close()
+
+		m.draft.ProviderID = ""
+		snap, err := fb.LoadSnapshot(context.Background())
+		if err != nil {
+			t.Fatalf("LoadSnapshot: %v", err)
+		}
+		m = applyMsg(t, m, snapshotLoadedMsg{snapshot: snap})
+		providers, err := fb.ListProviders(context.Background())
+		if err != nil {
+			t.Fatalf("ListProviders: %v", err)
+		}
+		m = applyMsg(t, m, providersLoadedMsg{providers: providers})
+
+		if m.draft.ProviderID == "" {
+			t.Fatalf("expected default provider to be resolved after provider load")
+		}
+		if m.draft.Model != "claude-sonnet-4-5" {
+			t.Fatalf("expected model override claude-sonnet-4-5 to survive provider load, got %q", m.draft.Model)
+		}
+		if m.draft.Options["effort"] != "high" {
+			t.Fatalf("expected effort override to survive provider load, got %+v", m.draft.Options)
+		}
+	})
+
+	t.Run("scratch draft can mention files in additional directories", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		dir := t.TempDir()
+		file := filepath.Join(dir, "notes.txt")
+		if err := os.WriteFile(file, []byte("sample"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		m := bootWithOptions(t, fb, 120, 36, WithInitialDraft(DraftOverrides{
+			Scratch: true, ProviderID: "codex", AdditionalDirs: []string{dir},
+		}))
+		defer m.Close()
+
+		m = typeText(t, m, "Review @notes.txt")
+		m = sendKey(t, m, press(tea.KeyTab))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(fb.createdInputs) != 1 {
+			t.Fatalf("got %d threads, want one", len(fb.createdInputs))
+		}
+		input := fb.createdInputs[0]
+		if !input.Scratch || input.UseWorktree || input.ProjectID != "" || input.ModelSelection.InstanceID != "codex" {
+			t.Fatalf("unexpected scratch thread: %+v", input)
+		}
+		if !strings.Contains(input.InitialMessage, "File "+file) {
+			t.Fatalf("missing file reference in %q", input.InitialMessage)
+		}
+	})
+}

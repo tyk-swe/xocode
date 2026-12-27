@@ -5864,3 +5864,267 @@ func TestCLIConfigGetAndSetFallbackAndModelVisibility(t *testing.T) {
 		t.Fatalf("expected cleared hidden_models, got %q", got)
 	}
 }
+
+func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
+	home := t.TempDir()
+	repo := newCLIRepo(t, "launch-repo")
+	extraDir := filepath.Join(t.TempDir(), "shared-lib")
+	check.NoError(t, os.MkdirAll(extraDir, 0o755), "mkdir extraDir")
+	canonExtra, err := filepath.EvalSymlinks(extraDir)
+	check.NoError(t, err, "eval symlinks extraDir")
+	attachFile := filepath.Join(t.TempDir(), "notes.txt")
+	check.NoError(t, os.WriteFile(attachFile, []byte("context notes\n"), 0o644), "write attachFile")
+	promptFile := filepath.Join(t.TempDir(), "prompt.txt")
+	check.NoError(t, os.WriteFile(promptFile, []byte("Summarize repo from file\n"), 0o644), "write promptFile")
+
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	srv := serveTest(t, home, app.WithExtraAdapters(adapter))
+	defer srv.Close()
+
+	runRoot := func(args ...string) (cli.TUIRequest, bool, error) {
+		var got cli.TUIRequest
+		called := false
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+			cli.WithTUIRunner(func(_ context.Context, req cli.TUIRequest) error {
+				called = true
+				got = req
+				return nil
+			}),
+		)
+		root.SetArgs(append([]string{"--home", home}, args...))
+		err := root.ExecuteContext(context.Background())
+		return got, called, err
+	}
+
+	t.Run("flag prompt with session overrides creates thread and opens TUI on it", func(t *testing.T) {
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"summary ready"}})
+		req, called, err := runRoot(
+			"-C", repo,
+			"-p", "Summarize repo",
+			"--provider", "mock",
+			"-m", "mock-fast",
+			"--effort", "high",
+			"--fast",
+			"--permissions", "full-access",
+			"--interaction", "plan",
+			"--worktree",
+			"--branch", "feat/autostart",
+			"--add-dir", extraDir,
+		)
+		check.NoError(t, err, "root prompted launch")
+		if !called {
+			t.Fatalf("expected TUI runner to be called")
+		}
+		if req.InitialThread == "" || req.InitialProject == "" {
+			t.Fatalf("expected InitialThread and InitialProject, got %+v", req)
+		}
+		if req.InitialDraft != nil {
+			t.Fatalf("expected nil InitialDraft when thread auto-started, got %+v", req.InitialDraft)
+		}
+
+		backend := remoteBackend(t, context.Background(), home)
+		proj, err := backend.GetThread(context.Background(), req.InitialThread)
+		check.NoError(t, err, "get created thread")
+		if proj.Thread.ProviderInstanceID != "mock" || proj.Thread.ModelSelection.Model != "mock-fast" {
+			t.Fatalf("unexpected model selection: provider=%q model=%q", proj.Thread.ProviderInstanceID, proj.Thread.ModelSelection.Model)
+		}
+		if proj.Thread.ModelSelection.Options["effort"] != "high" || proj.Thread.ModelSelection.Options["fastMode"] != true {
+			t.Fatalf("unexpected model options: %+v", proj.Thread.ModelSelection.Options)
+		}
+		if proj.Thread.RuntimeMode != domain.RuntimeModeFullAccess || proj.Thread.InteractionMode != domain.InteractionModePlan {
+			t.Fatalf("unexpected modes: runtime=%q interaction=%q", proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
+		}
+		if proj.Thread.WorktreePath == "" || proj.Thread.Branch != "feat/autostart" {
+			t.Fatalf("expected worktree on branch feat/autostart, got path=%q branch=%q", proj.Thread.WorktreePath, proj.Thread.Branch)
+		}
+		if !slices.Contains(proj.Thread.AdditionalDirs, canonExtra) {
+			t.Fatalf("expected AdditionalDirs to contain %q, got %v", canonExtra, proj.Thread.AdditionalDirs)
+		}
+		if len(proj.Messages) == 0 || proj.Messages[0].Text != "Summarize repo" {
+			t.Fatalf("expected initial user message, got %+v", proj.Messages)
+		}
+	})
+
+	t.Run("positional prompt in cwd and prompt with slashes auto-start threads", func(t *testing.T) {
+		t.Chdir(repo)
+		for _, promptText := range []string{
+			"Fix the failing unit test",
+			"Fix internal/cli/root.go tests",
+		} {
+			adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+			req, called, err := runRoot("--provider", "mock", promptText)
+			check.NoError(t, err, "positional prompt "+promptText)
+			if !called || req.InitialThread == "" {
+				t.Fatalf("expected auto-started thread for %q, got called=%v req=%+v", promptText, called, req)
+			}
+			backend := remoteBackend(t, context.Background(), home)
+			proj, err := backend.GetThread(context.Background(), req.InitialThread)
+			check.NoError(t, err, "get thread for positional prompt")
+			if len(proj.Messages) == 0 || proj.Messages[0].Text != promptText {
+				t.Fatalf("expected message %q, got %+v", promptText, proj.Messages)
+			}
+		}
+	})
+
+	t.Run("path plus -p, -f prompt file, and attachment-only launch auto-start threads", func(t *testing.T) {
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"from path+p"}})
+		req, called, err := runRoot(repo, "--provider", "mock", "-p", "Inspect")
+		check.NoError(t, err, "path + -p")
+		if !called || req.InitialThread == "" {
+			t.Fatalf("expected auto-started thread for path + -p, got %+v", req)
+		}
+
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"from file"}})
+		reqFile, called, err := runRoot("-C", repo, "--provider", "mock", "-f", promptFile)
+		check.NoError(t, err, "-f prompt file")
+		if !called || reqFile.InitialThread == "" {
+			t.Fatalf("expected auto-started thread for -f, got %+v", reqFile)
+		}
+		backend := remoteBackend(t, context.Background(), home)
+		projFile, err := backend.GetThread(context.Background(), reqFile.InitialThread)
+		check.NoError(t, err, "get -f thread")
+		if len(projFile.Messages) == 0 || projFile.Messages[0].Text != "Summarize repo from file" {
+			t.Fatalf("expected prompt from file, got %+v", projFile.Messages)
+		}
+
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"from attachment"}})
+		reqAttach, called, err := runRoot("-C", repo, "--provider", "mock", "--attach", attachFile)
+		check.NoError(t, err, "attachment-only launch")
+		if !called || reqAttach.InitialThread == "" {
+			t.Fatalf("expected auto-started thread for --attach, got %+v", reqAttach)
+		}
+	})
+
+	t.Run("unprompted session overrides seed InitialDraft without creating a thread", func(t *testing.T) {
+		req, called, err := runRoot(
+			repo,
+			"--provider", "mock",
+			"-m", "mock-1",
+			"--effort", "medium",
+			"--fast",
+			"--permissions", "full-access",
+			"--interaction", "plan",
+			"--worktree",
+			"--branch", "feat/draft",
+			"--base", "main",
+			"--add-dir", extraDir,
+		)
+		check.NoError(t, err, "unprompted draft overrides")
+		if !called {
+			t.Fatalf("expected TUI runner to be called")
+		}
+		if req.InitialThread != "" {
+			t.Fatalf("expected empty InitialThread for draft mode, got %q", req.InitialThread)
+		}
+		if req.InitialProject == "" {
+			t.Fatalf("expected InitialProject to be resolved")
+		}
+		if req.InitialDraft == nil {
+			t.Fatalf("expected InitialDraft to be populated")
+		}
+		d := req.InitialDraft
+		if d.ProviderID != "mock" || d.Model != "mock-1" {
+			t.Fatalf("unexpected draft provider/model: %+v", d)
+		}
+		if d.Options["effort"] != "medium" || d.Options["fastMode"] != true {
+			t.Fatalf("unexpected draft options: %+v", d.Options)
+		}
+		if d.RuntimeMode != domain.RuntimeModeFullAccess || d.InteractionMode != domain.InteractionModePlan {
+			t.Fatalf("unexpected draft modes: %+v", d)
+		}
+		if d.Worktree == nil || !*d.Worktree || d.Branch != "feat/draft" || d.BaseRef != "main" {
+			t.Fatalf("unexpected draft worktree fields: %+v", d)
+		}
+		if !slices.Equal(d.AdditionalDirs, []string{extraDir}) {
+			t.Fatalf("unexpected draft AdditionalDirs: %v", d.AdditionalDirs)
+		}
+	})
+
+	t.Run("scratch unprompted draft leaves InitialProject empty and sets Scratch", func(t *testing.T) {
+		req, called, err := runRoot("--scratch", "--provider", "mock")
+		check.NoError(t, err, "scratch draft")
+		if !called || req.InitialThread != "" || req.InitialProject != "" {
+			t.Fatalf("expected empty InitialThread and InitialProject for scratch draft, got %+v", req)
+		}
+		if req.InitialDraft == nil || !req.InitialDraft.Scratch || req.InitialDraft.ProviderID != "mock" {
+			t.Fatalf("unexpected scratch InitialDraft: %+v", req.InitialDraft)
+		}
+	})
+
+	t.Run("single-word subcommand typos still return unknown command suggestion", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"thred"},
+			{"threads"},
+			{"threads", "list"},
+		} {
+			_, called, err := runRoot(args...)
+			if err == nil {
+				t.Fatalf("expected typo error for %v", args)
+			}
+			if called {
+				t.Fatalf("expected TUI runner not to be called for typo %v", args)
+			}
+			if !strings.Contains(err.Error(), "Did you mean this?\n\tthread") {
+				t.Fatalf("expected thread suggestion for %v, got: %v", args, err)
+			}
+		}
+	})
+
+	t.Run("incompatible flag combinations and invalid values fail before TUI launch", func(t *testing.T) {
+		t.Chdir(repo)
+		cases := []struct {
+			name string
+			args []string
+			want string
+		}{
+			{name: "unknown single word", args: []string{"--provider", "mock", "unknown-command"}, want: "unknown command"},
+			{name: "missing path with spaces", args: []string{"--provider", "mock", filepath.Join(repo, "missing folder")}, want: "workspace path"},
+			{name: "continue with worktree", args: []string{"-c", "--worktree"}, want: "--continue"},
+			{name: "resume with scratch", args: []string{"-r", "--scratch"}, want: "--resume"},
+			{name: "continue with prompt", args: []string{"-c", "-p", "hi"}, want: "--continue"},
+			{name: "resume with model", args: []string{"-r", "-m", "mock-1"}, want: "--resume"},
+			{name: "worktree false with branch", args: []string{"--worktree=false", "--branch", "feat"}, want: "--worktree=false"},
+			{name: "worktree false with base", args: []string{"--worktree=false", "--base", "main"}, want: "--worktree=false"},
+			{name: "scratch with path", args: []string{"--scratch", repo}, want: "--scratch"},
+			{name: "scratch with cd", args: []string{"--scratch", "-C", repo}, want: "--scratch"},
+			{name: "scratch with worktree", args: []string{"--scratch", "--worktree"}, want: "--scratch"},
+			{name: "cd with positional path", args: []string{"-C", repo, repo}, want: "--cd"},
+			{name: "prompt with file", args: []string{"-p", "hi", "-f", promptFile}, want: "--prompt"},
+			{name: "prompt with positional", args: []string{"-p", "hi", "extra"}, want: "--prompt"},
+			{name: "file stdin on root", args: []string{"-f", "-"}, want: "thread start -f -"},
+			{name: "empty prompt flag", args: []string{"-p", "   "}, want: "must not be empty"},
+			{name: "invalid effort", args: []string{"--effort", "bogus"}, want: "effort"},
+			{name: "invalid permissions", args: []string{"--permissions", "bogus"}, want: "runtime mode"},
+			{name: "invalid interaction", args: []string{"--interaction", "bogus"}, want: "interaction mode"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				_, called, err := runRoot(tc.args...)
+				if err == nil {
+					t.Fatalf("expected error for %v", tc.args)
+				}
+				if called {
+					t.Fatalf("expected TUI runner not to be called for %v", tc.args)
+				}
+				if !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
+					t.Fatalf("expected error containing %q for %v, got: %v", tc.want, tc.args, err)
+				}
+			})
+		}
+	})
+
+	t.Run("thread start accepts shared -m shorthand", func(t *testing.T) {
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"ok"}})
+		out := mustRunCLI(t, home, nil, "thread", "start", "hello", "--project", repo, "--provider", "mock", "-m", "mock-short", "--json")
+		var res struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(out), &res), "parse thread start json")
+		if res.Thread.ModelSelection.Model != "mock-short" {
+			t.Fatalf("expected model mock-short via -m, got %q", res.Thread.ModelSelection.Model)
+		}
+	})
+}

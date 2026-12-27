@@ -32,6 +32,7 @@ type TUIRequest struct {
 	HomeDir          string
 	InitialProject   domain.ProjectID
 	InitialThread    domain.ThreadID
+	InitialDraft     *DraftOverrides
 	OpenThreadPicker bool
 	Version          string
 }
@@ -245,7 +246,9 @@ func looksLikePath(arg string) bool {
 	if arg == "." || arg == ".." || strings.HasPrefix(arg, "~") || filepath.IsAbs(arg) {
 		return true
 	}
-	return strings.ContainsAny(arg, `/\`)
+	separator := strings.IndexAny(arg, `/\`)
+	space := strings.IndexAny(arg, " \t\r\n")
+	return separator >= 0 && (space < 0 || separator < space)
 }
 
 func unknownCommandError(cmd *cobra.Command, arg string) error {
@@ -272,6 +275,80 @@ func isExistingOrPathLike(arg string) bool {
 	}
 	_, err := os.Stat(arg)
 	return err == nil
+}
+
+func hasMatchingSubcommandSuggestion(cmd *cobra.Command, first, second string) bool {
+	if strings.ContainsAny(first, " \t\r\n") {
+		return false
+	}
+	suggestions := cmd.SuggestionsFor(first)
+	if len(suggestions) == 0 {
+		return false
+	}
+	for _, name := range suggestions {
+		for _, child := range cmd.Commands() {
+			if child.Name() != name {
+				continue
+			}
+			for _, sub := range child.Commands() {
+				if sub.Name() == second || slices.Contains(sub.Aliases, second) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isSubcommandTypo(cmd *cobra.Command, args []string) bool {
+	if len(args) == 0 || isExistingOrPathLike(args[0]) {
+		return false
+	}
+	if len(args) == 1 {
+		return !strings.ContainsAny(args[0], " \t\r\n")
+	}
+	return hasMatchingSubcommandSuggestion(cmd, args[0], args[1])
+}
+
+func splitRootPathAndPrompt(args []string) (pathArg string, promptArgs []string) {
+	if len(args) == 0 {
+		return "", nil
+	}
+	if isExistingOrPathLike(args[0]) {
+		return args[0], args[1:]
+	}
+	return "", args
+}
+
+func resolveRootPromptInput(cmd *cobra.Command, promptFlag, fileFlag string, promptArgs []string) (string, bool, error) {
+	promptChanged := cmd.Flags().Changed("prompt")
+	file := strings.TrimSpace(fileFlag)
+	if promptChanged && file != "" {
+		return "", false, fmt.Errorf("cannot combine --prompt (-p) and --file (-f)")
+	}
+	if promptChanged && len(promptArgs) > 0 {
+		return "", false, fmt.Errorf("cannot combine --prompt (-p) with positional prompt arguments")
+	}
+	if file != "" {
+		if len(promptArgs) > 0 {
+			return "", false, fmt.Errorf("cannot combine --file (-f) with positional prompt arguments")
+		}
+		if file == "-" {
+			return "", false, fmt.Errorf("--file - is not supported for interactive TUI launch (use `xocode thread start -f -` instead)")
+		}
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return "", false, fmt.Errorf("read prompt file %q: %w", file, err)
+		}
+		return strings.TrimSpace(string(data)), true, nil
+	}
+	if promptChanged {
+		return strings.TrimSpace(promptFlag), true, nil
+	}
+	if len(promptArgs) > 0 {
+		return strings.TrimSpace(strings.Join(promptArgs, " ")), true, nil
+	}
+	return "", false, nil
 }
 
 const resumePickerSentinel = " "
@@ -337,10 +414,14 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 	var (
 		continueLatest bool
 		resumeValue    string
+		promptFlag     string
+		fileFlag       string
+		cdFlag         string
+		session        sessionLaunchFlags
 	)
 
 	root := &cobra.Command{
-		Use:   "xocode [path]",
+		Use:   "xocode [path|prompt]",
 		Short: "Single-binary Go CLI & TUI coding-agent orchestrator",
 		Long: `xocode automatically starts a local server shared by CLI and TUI clients.
 Closing a terminal leaves accepted work running. Use xocode server status
@@ -348,12 +429,16 @@ to check the server and xocode server stop to shut it down. Supports
 Claude Code, Codex, and custom ACP agents with hidden-ref Git checkpoints,
 worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 		Args: func(cmd *cobra.Command, args []string) error {
-			if len(args) >= 1 && !isExistingOrPathLike(args[0]) {
-				if !cmd.Flags().Changed("resume") || resumeValue != resumePickerSentinel {
+			if cmd.Flags().Changed("resume") {
+				if len(args) >= 1 && !isExistingOrPathLike(args[0]) && resumeValue != resumePickerSentinel {
 					return unknownCommandError(cmd, args[0])
 				}
+				return cobra.MaximumNArgs(1)(cmd, args)
 			}
-			return cobra.MaximumNArgs(1)(cmd, args)
+			if !cmd.Flags().Changed("prompt") && !cmd.Flags().Changed("file") && isSubcommandTypo(cmd, args) {
+				return unknownCommandError(cmd, args[0])
+			}
+			return nil
 		},
 		ValidArgsFunction: func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 			if cmd.Flags().Changed("resume") && resumeValue == resumePickerSentinel && len(args) == 0 {
@@ -369,10 +454,53 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 			if continueLatest && resumeChanged {
 				return fmt.Errorf("cannot combine --continue (-c) and --resume (-r)")
 			}
+
+			var (
+				resumeID   string
+				openPicker bool
+				pathArg    string
+				promptArgs []string
+			)
+			if resumeChanged {
+				resumeID, openPicker, pathArg = resolveResumeTarget(resumeChanged, resumeValue, args)
+			} else {
+				pathArg, promptArgs = splitRootPathAndPrompt(args)
+			}
+
+			hasNewThreadFlags := session.anyChanged(cmd) || cmd.Flags().Changed("prompt") || cmd.Flags().Changed("file") || len(promptArgs) > 0
+			if continueLatest && hasNewThreadFlags {
+				return fmt.Errorf("cannot combine --continue (-c) with new-thread flags or an initial prompt")
+			}
+			if resumeChanged && hasNewThreadFlags {
+				return fmt.Errorf("cannot combine --resume (-r) with new-thread flags or an initial prompt")
+			}
+
+			cdPath := strings.TrimSpace(cdFlag)
+			if cdPath != "" && pathArg != "" {
+				return fmt.Errorf("cannot combine --cd (-C) with a positional path argument")
+			}
+			explicitPath := cmp.Or(cdPath, pathArg)
+
+			launch, err := session.resolve(cmd)
+			if err != nil {
+				return err
+			}
+			if launch.Scratch && explicitPath != "" {
+				return fmt.Errorf("--scratch cannot be combined with a path or --cd (-C)")
+			}
+
+			promptText, hasPrompt, err := resolveRootPromptInput(cmd, promptFlag, fileFlag, promptArgs)
+			if err != nil {
+				return err
+			}
+			if hasPrompt && promptText == "" && len(launch.Attach) == 0 {
+				return fmt.Errorf("prompt must not be empty without attachments")
+			}
+
 			if err := st.ensureInteractiveTUI(); err != nil {
 				return err
 			}
-			resumeID, openPicker, pathArg := resolveResumeTarget(resumeChanged, resumeValue, args)
+
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				backend, err := a.TUIBackend(ctx)
 				if err != nil {
@@ -394,13 +522,13 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 					req.InitialProject = proj.Thread.ProjectID
 					return st.cfg.tuiRunner(ctx, req)
 				}
-				targetPath := pathArg
-				if targetPath == "" && strings.TrimSpace(st.envName) == "" {
+				targetPath := explicitPath
+				if !launch.Scratch && targetPath == "" && strings.TrimSpace(st.envName) == "" {
 					if cwd, err := os.Getwd(); err == nil {
 						targetPath = cwd
 					}
 				}
-				if targetPath != "" {
+				if !launch.Scratch && targetPath != "" {
 					proj, _, err := a.EnsureProject(ctx, targetPath)
 					if err != nil {
 						return err
@@ -418,6 +546,32 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 							req.InitialProject = latest.ProjectID
 						}
 					}
+					return st.cfg.tuiRunner(ctx, req)
+				}
+				if hasPrompt || len(launch.Attach) > 0 {
+					created, err := a.CreateThread(ctx, app.CreateThreadInput{
+						Scratch:         launch.Scratch,
+						ProjectID:       req.InitialProject,
+						ModelSelection:  launch.ModelSelection,
+						RuntimeMode:     launch.RuntimeMode,
+						InteractionMode: launch.InteractionMode,
+						Worktree:        launch.Worktree,
+						Branch:          launch.Branch,
+						BaseRef:         launch.BaseRef,
+						AdditionalDirs:  launch.AddDirs,
+						InitialMessage:  promptText,
+						AttachmentPaths: launch.Attach,
+						Source:          domain.CreationSourceTUI,
+					})
+					if err != nil {
+						return err
+					}
+					req.InitialThread = created.Thread.ID
+					req.InitialProject = created.Thread.ProjectID
+					return st.cfg.tuiRunner(ctx, req)
+				}
+				if session.anyChanged(cmd) {
+					req.InitialDraft = launch.draftOverrides()
 				}
 				return st.cfg.tuiRunner(ctx, req)
 			})
@@ -432,6 +586,11 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	root.Flags().StringVarP(&resumeValue, "resume", "r", "", "Resume a thread by ID, or open the thread picker when omitted")
 	root.Flags().Lookup("resume").NoOptDefVal = resumePickerSentinel
 	_ = root.RegisterFlagCompletionFunc("resume", st.completeThreadIDFlag)
+	root.Flags().StringVarP(&promptFlag, "prompt", "p", "", "Start a new thread immediately with an initial prompt")
+	root.Flags().StringVarP(&fileFlag, "file", "f", "", "Read initial prompt from file")
+	root.Flags().StringVarP(&cdFlag, "cd", "C", "", "Target project directory")
+	_ = root.RegisterFlagCompletionFunc("cd", completeDirectoryFlag)
+	session.bind(root, st)
 
 	root.PersistentFlags().StringVar(&st.homeDir, "home", "", "Override xocode home directory (default $XOCODE_HOME or ~/.xocode)")
 	root.PersistentFlags().StringVar(&st.envName, "env", "", "Connect to a linked remote peer environment instead of the local server")

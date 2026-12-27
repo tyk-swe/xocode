@@ -108,25 +108,14 @@ func validateWaitOutputFlags(asJSON, waitFlag, outputOnly bool) error {
 
 func newThreadStartCmd(st *rootState) *cobra.Command {
 	var refs prompt.References
-	var scratch bool
+	var session sessionLaunchFlags
 	var (
-		projectFlag     string
-		providerFlag    string
-		modelFlag       string
-		effortFlag      string
-		fastFlag        bool
-		modeFlag        string
-		interactionFlag string
-		useWorktree     bool
-		branchFlag      string
-		baseBranchFlag  string
-		titleFlag       string
-		fileFlag        string
-		waitFlag        bool
-		outputOnlyFlag  bool
-		quietFlag       bool
-		attachFlags     []string
-		addDirFlags     []string
+		projectFlag    string
+		titleFlag      string
+		fileFlag       string
+		waitFlag       bool
+		outputOnlyFlag bool
+		quietFlag      bool
 	)
 
 	cmd := &cobra.Command{
@@ -136,31 +125,24 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if err := validateWaitOutputFlags(st.asJSON, waitFlag, outputOnlyFlag); err != nil {
 				return err
 			}
-			effort, err := domain.NormalizeEffort(effortFlag)
+			launch, err := session.resolve(cmd)
 			if err != nil {
 				return err
-			}
-
-			branch := strings.TrimSpace(branchFlag)
-			baseBranch := strings.TrimSpace(baseBranchFlag)
-			worktreeChanged := cmd.Flags().Changed("worktree")
-			if worktreeChanged && !useWorktree && (branch != "" || baseBranch != "") {
-				return fmt.Errorf("--branch and --base cannot be used with --worktree=false")
 			}
 
 			prompt, fromInput, err := readPromptInput(cmd, args, fileFlag)
 			if err != nil {
 				return err
 			}
-			if fromInput && prompt == "" && len(attachFlags) == 0 && refs.Empty() {
+			if fromInput && prompt == "" && len(launch.Attach) == 0 && refs.Empty() {
 				return fmt.Errorf("prompt must not be empty without attachments")
+			}
+			if launch.Scratch && strings.TrimSpace(projectFlag) != "" {
+				return fmt.Errorf("--scratch picks its own project")
 			}
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				var project domain.Project
-				if scratch && projectFlag != "" {
-					return fmt.Errorf("--scratch picks its own project")
-				}
-				if !scratch {
+				if !launch.Scratch {
 					selected, err := resolveProjectForFlag(ctx, a, projectFlag, true)
 					if err != nil {
 						return err
@@ -168,32 +150,21 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					project = selected
 				}
 
-				var worktree *bool
-				if worktreeChanged {
-					worktree = &useWorktree
-				}
-				var runtimeMode domain.RuntimeMode
-				if strings.TrimSpace(modeFlag) != "" {
-					parsed, err := domain.ParseRuntimeMode(modeFlag)
-					if err != nil {
-						return err
-					}
-					runtimeMode = parsed
-				}
-
-				var interactionMode domain.InteractionMode
-				if strings.TrimSpace(interactionFlag) != "" {
-					parsed, err := domain.ParseInteractionMode(interactionFlag)
-					if err != nil {
-						return err
-					}
-					interactionMode = parsed
-				}
-				proj, err := a.CreateThread(ctx, app.CreateThreadInput{References: refs,
-					Scratch:   scratch,
-					ProjectID: project.ID, Title: titleFlag, ModelSelection: domain.ModelSelection{InstanceID: domain.ProviderInstanceID(strings.TrimSpace(providerFlag)), Model: modelFlag, Options: modelFlags(cmd, effort, fastFlag)},
-					RuntimeMode: runtimeMode, InteractionMode: interactionMode, Worktree: worktree, Branch: branch, BaseRef: baseBranch, AdditionalDirs: addDirFlags,
-					InitialMessage: prompt, AttachmentPaths: attachFlags, Source: domain.CreationSourceCLI,
+				proj, err := a.CreateThread(ctx, app.CreateThreadInput{
+					References:      refs,
+					Scratch:         launch.Scratch,
+					ProjectID:       project.ID,
+					Title:           titleFlag,
+					ModelSelection:  launch.ModelSelection,
+					RuntimeMode:     launch.RuntimeMode,
+					InteractionMode: launch.InteractionMode,
+					Worktree:        launch.Worktree,
+					Branch:          launch.Branch,
+					BaseRef:         launch.BaseRef,
+					AdditionalDirs:  launch.AddDirs,
+					InitialMessage:  prompt,
+					AttachmentPaths: launch.Attach,
+					Source:          domain.CreationSourceCLI,
 				})
 				if err != nil {
 					return err
@@ -249,34 +220,15 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&scratch, "scratch", false, "Start in a private scratch directory")
+	session.bind(cmd, st)
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, workspace path, or title (default: current directory)")
-	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID (e.g. claude, codex, or custom ACP ID)")
-	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID to use for the thread")
-	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
-	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
-	cmd.Flags().StringVar(&modeFlag, "permissions", "", "Permissions / runtime_mode ("+domain.ValidRuntimeModesDescription()+")")
-	cmd.Flags().StringVar(&modeFlag, "mode", "", "Alias for --permissions (runtime_mode: "+domain.ValidRuntimeModesDescription()+")")
-	cmd.MarkFlagsMutuallyExclusive("permissions", "mode")
-	cmd.Flags().StringVar(&interactionFlag, "interaction", "", "Interaction mode / interaction_mode ("+domain.ValidInteractionModesDescription()+")")
-	cmd.Flags().BoolVar(&useWorktree, "worktree", false, "Isolate thread in a dedicated Git worktree")
-	cmd.Flags().StringVar(&branchFlag, "branch", "", "Branch name when creating a worktree")
-	cmd.Flags().StringVar(&baseBranchFlag, "base", "", "Base Git ref when creating a worktree")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "Read initial prompt from file (use - for stdin)")
 	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the initial turn to finish (pass --wait=false to return immediately)")
 	cmd.Flags().BoolVar(&outputOnlyFlag, "output-only", false, "Print only the final assistant reply to stdout")
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates and status banners")
 	contextFlags(cmd, &refs)
-	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the initial prompt (repeatable)")
-	cmd.Flags().StringArrayVar(&addDirFlags, "add-dir", nil, "Grant the thread access to an additional directory (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("project", st.completeProjectFlag)
-	_ = cmd.RegisterFlagCompletionFunc("provider", st.completeProviderFlag)
-	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
-	_ = cmd.RegisterFlagCompletionFunc("effort", completeEffortFlag)
-	_ = cmd.RegisterFlagCompletionFunc("permissions", completeRuntimeModeFlag)
-	_ = cmd.RegisterFlagCompletionFunc("mode", completeRuntimeModeFlag)
-	_ = cmd.RegisterFlagCompletionFunc("interaction", completeInteractionModeFlag)
 	return cmd
 }
 

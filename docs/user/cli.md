@@ -12,12 +12,21 @@ Run `xocode --help` or `xocode <command> --help` for full flags.
 ## Interactive TUI
 
 ```text
-xocode [path]
-xocode -c | --continue [path]
-xocode -r [thread-id] | --resume [thread-id]
+xocode [path|prompt] [-p <prompt> | -f <file>] [-C <dir>]
+                     [--provider <id>] [-m|--model <id>]
+                     [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
+                     [--permissions|--mode <runtime-mode>] [--interaction <default|plan>]
+                     [--worktree] [--branch <name>] [--base <ref>] [--scratch]
+                     [--attach <path>]... [--add-dir <dir>]...
+xocode -c | --continue [path] [-C <dir>]
+xocode -r [thread-id] | --resume [thread-id] [-C <dir>]
 ```
 
-Use `-c` or `--continue` to resume the most recently updated thread in the resolved project (falling back to Home draft mode when no threads exist). Use `-r <thread-id>` or `--resume <thread-id>` to jump directly into a specific thread, or bare `-r` / `--resume` (optionally with `[path]`) to open the interactive thread picker on startup.
+Pass a prompt like `xocode "Explain the tests"` or use `-f`/`--file` to start a thread and open it in the TUI. Use `-p`/`--prompt` for a single word or text that looks like a command or path. Attaching a file with `--attach` also starts a thread.
+
+Without a prompt or attachment, session overrides apply only to the first draft, even when you send it in the background. Use `-C`/`--cd` or a positional directory path to target another project directory.
+
+Use `-c` or `--continue` to resume the most recently updated thread in the resolved project (falling back to Home draft mode when no threads exist). Use `-r <thread-id>` or `--resume <thread-id>` to jump directly into a specific thread, or bare `-r` / `--resume` (optionally with `[path]` or `-C <dir>`) to open the interactive thread picker on startup.
 
 See [Interactive TUI](./tui.md) for layout, keybindings, and slash commands.
 

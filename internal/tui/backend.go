@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
@@ -397,12 +399,44 @@ type Backend interface {
 	Subscribe(ctx context.Context) (<-chan Event, func(), error)
 }
 
+type DraftOverrides struct {
+	Scratch         bool
+	ProviderID      domain.ProviderInstanceID
+	Model           string
+	Options         map[string]any
+	RuntimeMode     domain.RuntimeMode
+	InteractionMode domain.InteractionMode
+	Worktree        *bool
+	Branch          string
+	BaseRef         string
+	AdditionalDirs  []string
+}
+
+func cloneDraftOverrides(in *DraftOverrides) *DraftOverrides {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	if in.Worktree != nil {
+		v := *in.Worktree
+		out.Worktree = &v
+	}
+	if len(in.Options) > 0 {
+		out.Options = maps.Clone(in.Options)
+	}
+	if len(in.AdditionalDirs) > 0 {
+		out.AdditionalDirs = slices.Clone(in.AdditionalDirs)
+	}
+	return &out
+}
+
 type Option func(*modelConfig)
 
 type modelConfig struct {
 	ctx              context.Context
 	initialProject   domain.ProjectID
 	initialThread    domain.ThreadID
+	initialDraft     *DraftOverrides
 	openThreadPicker bool
 	version          string
 	workspaceGit     WorkspaceGit
@@ -462,6 +496,12 @@ func WithInitialProject(projectID domain.ProjectID) Option {
 func WithInitialThread(threadID domain.ThreadID) Option {
 	return func(c *modelConfig) {
 		c.initialThread = threadID
+	}
+}
+
+func WithInitialDraft(overrides DraftOverrides) Option {
+	return func(c *modelConfig) {
+		c.initialDraft = cloneDraftOverrides(&overrides)
 	}
 }
 
