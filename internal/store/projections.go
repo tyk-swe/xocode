@@ -42,8 +42,10 @@ const (
 )
 
 type SearchSyncPlan struct {
-	Mode       SearchSyncMode
-	MessageIDs []domain.MessageID
+	Mode            SearchSyncMode
+	MessageIDs      []domain.MessageID
+	SkipWorktrees   bool
+	SkipAttachments bool
 }
 
 func (s *ProjectionStore) Upsert(
@@ -143,10 +145,17 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
 			}
 		}
-		if err := syncThreadWorktrees(ctx, exec, proj.Thread); err != nil {
-			return err
+		if !searchSync.SkipWorktrees {
+			if err := syncThreadWorktrees(ctx, exec, proj.Thread); err != nil {
+				return err
+			}
 		}
-		return syncThreadAttachments(ctx, exec, proj)
+		if !searchSync.SkipAttachments {
+			if err := syncThreadAttachments(ctx, exec, proj); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

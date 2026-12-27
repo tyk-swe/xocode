@@ -320,7 +320,10 @@ func (e *Projects) RelocateProject(ctx context.Context, input RelocateProjectInp
 			if err != nil {
 				return err
 			}
-			if err := tx.Projections().UpsertWithSearchSync(ctx, proj, events[0].Sequence, store.SearchSyncPlan{Mode: store.SearchSyncSkip}); err != nil {
+			if err := tx.Projections().UpsertWithSearchSync(ctx, proj, events[0].Sequence, store.SearchSyncPlan{
+				Mode:            store.SearchSyncSkip,
+				SkipAttachments: true,
+			}); err != nil {
 				return err
 			}
 			stored = append(stored, events...)
