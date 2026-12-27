@@ -719,6 +719,82 @@ func BenchmarkTailSync(b *testing.B) {
 	}
 }
 
+func BenchmarkTailSyncStreamingShell(b *testing.B) {
+	ansiLine := func(i int) string {
+		return fmt.Sprintf("\x1b[32mPASS\x1b[0m\tpkg/service/%04d\t0.%03ds\toutput line %d with details\n", i, i%1000, i)
+	}
+	makeShellSource := func(output string, hint transcript.SyncHint) transcript.Source {
+		id := domain.RunID("run-shell")
+		att := domain.RunAttemptID("att-shell")
+		p := domain.ThreadProjection{
+			Thread:   domain.AppThread{ID: "thr_shell_bench"},
+			Runs:     []domain.Run{{ID: id, Ordinal: 1, ActiveAttemptID: &att, Status: domain.RunStatusRunning}},
+			Attempts: []domain.RunAttempt{{ID: att, RunID: id}},
+			TurnItems: []domain.TurnItem{
+				{ID: "u1", RunID: &id, Type: domain.TurnItemUserMessage, Text: "Run the test suite"},
+				{ID: "sh1", RunID: &id, Type: domain.TurnItemCommandExecution, Command: "go test -v ./...", Output: output, Status: domain.TurnItemStatusRunning},
+			},
+		}
+		src := sourceOf(p)
+		src.Hint = hint
+		return src
+	}
+
+	b.Run("stream_2400_lines", func(b *testing.B) {
+		const totalLines = 2400
+		const chunkSize = 4
+		sources := make([]transcript.Source, 0, totalLines/chunkSize)
+		var out strings.Builder
+		for i := range totalLines {
+			out.WriteString(ansiLine(i))
+			if (i+1)%chunkSize == 0 {
+				hint := transcript.SyncHintTailMutate
+				if len(sources) == 0 {
+					hint = transcript.SyncHintFull
+				}
+				sources = append(sources, makeShellSource(out.String(), hint))
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			m := transcript.New(ui.Dark()).SetSize(100, 30)
+			for _, src := range sources {
+				m = m.Sync(src)
+			}
+		}
+	})
+
+	for _, baseLines := range []int{100, 1000, 2500} {
+		b.Run(fmt.Sprintf("delta_at_%d_lines", baseLines), func(b *testing.B) {
+			const batchSize = 64
+			var out strings.Builder
+			for i := range baseLines {
+				out.WriteString(ansiLine(i))
+			}
+			baseSrc := makeShellSource(out.String(), transcript.SyncHintFull)
+			deltas := make([]transcript.Source, batchSize)
+			for i := range batchSize {
+				out.WriteString(ansiLine(baseLines + i))
+				deltas[i] = makeShellSource(out.String(), transcript.SyncHintTailMutate)
+			}
+
+			var m transcript.Model
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				slot := i % batchSize
+				if slot == 0 {
+					b.StopTimer()
+					m = transcript.New(ui.Dark()).SetSize(100, 30).Sync(baseSrc)
+					b.StartTimer()
+				}
+				m = m.Sync(deltas[slot])
+			}
+		})
+	}
+}
+
 func TestSetPaletteRerendersCachedEntries(t *testing.T) {
 	t.Parallel()
 	p := domain.ThreadProjection{
@@ -1272,4 +1348,265 @@ func TestOverflowRolloverHandoffTitleIncludesTokenCap(t *testing.T) {
 	assertShows(t, view, []string{
 		"Context overflow rollover (summarized to 4,000-token cap)",
 	}, []string{"Context handed off"})
+}
+
+func TestStreamingShellIncrementalWrapParity(t *testing.T) {
+	t.Parallel()
+
+	makeProj := func(output string, status domain.TurnItemStatus, exitCode *int) domain.ThreadProjection {
+		id := domain.RunID("run-sh")
+		att := domain.RunAttemptID("att-sh")
+		return domain.ThreadProjection{
+			Thread:   domain.AppThread{ID: "thr-sh"},
+			Runs:     []domain.Run{{ID: id, Ordinal: 1, ActiveAttemptID: &att, Status: domain.RunStatusRunning}},
+			Attempts: []domain.RunAttempt{{ID: att, RunID: id}},
+			TurnItems: []domain.TurnItem{
+				{ID: "u1", RunID: &id, Type: domain.TurnItemUserMessage, Text: "Run tests"},
+				{
+					ID:       "sh1",
+					RunID:    &id,
+					Type:     domain.TurnItemCommandExecution,
+					Command:  "go test -v ./...",
+					Output:   output,
+					Status:   status,
+					ExitCode: exitCode,
+				},
+			},
+		}
+	}
+
+	assertMatchesFresh := func(t *testing.T, label string, m transcript.Model, p domain.ThreadProjection, width, height int, open bool, palette ui.Palette) {
+		t.Helper()
+		fresh := transcript.New(palette).SetSize(width, height).Show(p.Thread.ID, build(p))
+		if open {
+			fresh = fresh.FocusExpandable(1).ToggleFocused()
+		}
+		if m.View(0) != fresh.View(0) {
+			t.Fatalf("%s: incremental view diverged from fresh Show:\n--- incremental ---\n%s\n--- fresh ---\n%s", label, plain(m), plain(fresh))
+		}
+	}
+
+	chunks := []struct {
+		name     string
+		output   string
+		status   domain.TurnItemStatus
+		exitCode *int
+	}{
+		{name: "ansi_only_start", output: "\x1b[32m", status: domain.TurnItemStatusRunning},
+		{name: "ansi_completed_plain", output: "\x1b[32mstarting\x1b[0m", status: domain.TurnItemStatusRunning},
+		{name: "trailing_newline_trim", output: "\x1b[32mstarting\x1b[0m\n", status: domain.TurnItemStatusRunning},
+		{name: "double_trailing_newline", output: "\x1b[32mstarting\x1b[0m\n\n", status: domain.TurnItemStatusRunning},
+		{name: "crlf_partial_cr", output: "\x1b[32mstarting\x1b[0m\n\nline with \ttab\r", status: domain.TurnItemStatusRunning},
+		{name: "crlf_completed", output: "\x1b[32mstarting\x1b[0m\n\nline with \ttab\r\nsecond\r\n", status: domain.TurnItemStatusRunning},
+		{name: "split_ansi_start", output: "\x1b[32mstarting\x1b[0m\n\nline with \ttab\r\nsecond\r\n\x1b[3", status: domain.TurnItemStatusRunning},
+		{name: "split_ansi_end", output: "\x1b[32mstarting\x1b[0m\n\nline with \ttab\r\nsecond\r\n\x1b[31mred error\x1b[0m\n", status: domain.TurnItemStatusRunning},
+		{
+			name:   "long_wrapped_line_part1",
+			output: "\x1b[32mstarting\x1b[0m\n\nline with \ttab\r\nsecond\r\n\x1b[31mred error\x1b[0m\n    " + strings.Repeat("alpha ", 12),
+			status: domain.TurnItemStatusRunning,
+		},
+		{
+			name:   "long_wrapped_line_part2",
+			output: "\x1b[32mstarting\x1b[0m\n\nline with \ttab\r\nsecond\r\n\x1b[31mred error\x1b[0m\n    " + strings.Repeat("alpha ", 24) + "\n",
+			status: domain.TurnItemStatusRunning,
+		},
+	}
+
+	var bulk strings.Builder
+	bulk.WriteString(chunks[len(chunks)-1].output)
+	for i := range 430 {
+		fmt.Fprintf(&bulk, "\x1b[36m[%03d]\x1b[0m\t%s\r\n", i, strings.Repeat("word ", (i%5)+1))
+		if i == 15 || i == 429 {
+			chunks = append(chunks, struct {
+				name     string
+				output   string
+				status   domain.TurnItemStatus
+				exitCode *int
+			}{
+				name:   fmt.Sprintf("stream_%d_lines", i+1),
+				output: bulk.String(),
+				status: domain.TurnItemStatusRunning,
+			})
+		}
+	}
+
+	exitFail := 2
+	chunks = append(chunks,
+		struct {
+			name     string
+			output   string
+			status   domain.TurnItemStatus
+			exitCode *int
+		}{
+			name:     "non_prefix_rewrite",
+			output:   "\x1b[33mrewritten output\x1b[0m\nline 2\nline 3\n",
+			status:   domain.TurnItemStatusRunning,
+			exitCode: nil,
+		},
+		struct {
+			name     string
+			output   string
+			status   domain.TurnItemStatus
+			exitCode *int
+		}{
+			name:     "append_after_rewrite_and_exit",
+			output:   "\x1b[33mrewritten output\x1b[0m\nline 2\nline 3\nfinal line\n",
+			status:   domain.TurnItemStatusCompleted,
+			exitCode: &exitFail,
+		},
+	)
+
+	width, height := 64, 24
+	palette := ui.Dark()
+	firstProj := makeProj("", domain.TurnItemStatusRunning, nil)
+	m := transcript.New(palette).SetSize(width, height).Sync(sourceOf(firstProj))
+
+	for _, step := range chunks {
+		p := makeProj(step.output, step.status, step.exitCode)
+		src := sourceOf(p)
+		src.Hint = transcript.SyncHintTailMutate
+		m = m.Sync(src)
+		assertMatchesFresh(t, step.name, m, p, width, height, false, palette)
+	}
+
+	last := chunks[len(chunks)-1]
+	lastProj := makeProj(last.output, last.status, last.exitCode)
+
+	resizedWidth := 48
+	m = m.SetSize(resizedWidth, height)
+	assertMatchesFresh(t, "after_resize", m, lastProj, resizedWidth, height, false, palette)
+
+	light := ui.Light()
+	m = m.SetPalette(light)
+	assertMatchesFresh(t, "after_palette", m, lastProj, resizedWidth, height, false, light)
+}
+
+func TestStreamingShellToggleAndOpenBlockFullOutput(t *testing.T) {
+	t.Parallel()
+
+	id := domain.RunID("run-toggle")
+	att := domain.RunAttemptID("att-toggle")
+	makeProj := func(output string) domain.ThreadProjection {
+		return domain.ThreadProjection{
+			Thread:   domain.AppThread{ID: "thr-toggle"},
+			Runs:     []domain.Run{{ID: id, Ordinal: 1, ActiveAttemptID: &att, Status: domain.RunStatusRunning}},
+			Attempts: []domain.RunAttempt{{ID: att, RunID: id}},
+			TurnItems: []domain.TurnItem{
+				{ID: "sh1", RunID: &id, Type: domain.TurnItemCommandExecution, Command: "make test", Output: output, Status: domain.TurnItemStatusRunning},
+			},
+		}
+	}
+
+	var out strings.Builder
+	for i := range 5 {
+		fmt.Fprintf(&out, "\x1b[32mline %03d\x1b[0m\n", i)
+	}
+	m := transcript.New(ui.Dark()).SetSize(90, 24).Sync(sourceOf(makeProj(out.String())))
+
+	for i := 5; i < 450; i++ {
+		fmt.Fprintf(&out, "\x1b[32mline %03d\x1b[0m\n", i)
+		if (i+1)%25 == 0 {
+			src := sourceOf(makeProj(out.String()))
+			src.Hint = transcript.SyncHintTailMutate
+			m = m.Sync(src)
+		}
+	}
+
+	assertShows(t, plain(m), []string{"(440 earlier lines)", "line 449"}, []string{"line 000", "click or alt+i to view"})
+
+	m = m.FocusExpandable(1).ToggleFocused()
+	openView := plain(m)
+	assertShows(t, openView, []string{"(50 earlier lines · click or alt+i to view)"}, []string{"line 000"})
+
+	freshOpen := transcript.New(ui.Dark()).SetSize(90, 24).Show("thr-toggle", build(makeProj(out.String()))).FocusExpandable(1).ToggleFocused()
+	if m.View(0) != freshOpen.View(0) {
+		t.Fatalf("toggled open view diverged from fresh Show:\n--- streamed ---\n%s\n--- fresh ---\n%s", openView, plain(freshOpen))
+	}
+
+	_, action := m.Click(rowOf(t, m, "earlier lines"))
+	openBlock, ok := action.(transcript.OpenBlock)
+	if !ok || openBlock.Entry.Key != "sh1" {
+		t.Fatalf("expected OpenBlock for sh1, got %#v", action)
+	}
+	_, _, fullText, ok := transcript.BlockText(openBlock.Entry.Block)
+	if !ok || !strings.Contains(fullText, "line 000") || !strings.Contains(fullText, "line 449") {
+		t.Fatalf("expected full unsliced output from BlockText, got ok=%v len=%d", ok, len(fullText))
+	}
+
+	for i := 450; i < 460; i++ {
+		fmt.Fprintf(&out, "\x1b[32mline %03d\x1b[0m\n", i)
+	}
+	src := sourceOf(makeProj(out.String()))
+	src.Hint = transcript.SyncHintTailMutate
+	m = m.Sync(src)
+	m = m.Top()
+	assertShows(t, plain(m), []string{"(60 earlier lines · click or alt+i to view)"}, []string{"line 000"})
+
+	collapsed, action := m.Click(rowOf(t, m, "$ make test"))
+	if action != nil {
+		t.Fatalf("clicking header should collapse without emitting action, got %#v", action)
+	}
+	assertShows(t, plain(collapsed), []string{"+ $ make test", "(450 earlier lines)"}, []string{"click or alt+i to view"})
+}
+
+func TestStreamingShellIncrementalDoesNotRewrapPrefix(t *testing.T) {
+	ansiLine := func(i int) string {
+		return fmt.Sprintf("\x1b[32mPASS\x1b[0m\tpkg/service/%04d\t0.%03ds\toutput line %d\n", i, i%1000, i)
+	}
+	makeSrc := func(output string, hint transcript.SyncHint) transcript.Source {
+		id := domain.RunID("run-reg")
+		att := domain.RunAttemptID("att-reg")
+		p := domain.ThreadProjection{
+			Thread:   domain.AppThread{ID: "thr-reg"},
+			Runs:     []domain.Run{{ID: id, Ordinal: 1, ActiveAttemptID: &att, Status: domain.RunStatusRunning}},
+			Attempts: []domain.RunAttempt{{ID: att, RunID: id}},
+			TurnItems: []domain.TurnItem{
+				{ID: "sh1", RunID: &id, Type: domain.TurnItemCommandExecution, Command: "go test ./...", Output: output, Status: domain.TurnItemStatusRunning},
+			},
+		}
+		src := sourceOf(p)
+		src.Hint = hint
+		return src
+	}
+
+	measureDeltaAllocs := func(baseLines int) float64 {
+		var out strings.Builder
+		for i := range baseLines {
+			out.WriteString(ansiLine(i))
+		}
+		m := transcript.New(ui.Dark()).SetSize(100, 30).Sync(makeSrc(out.String(), transcript.SyncHintFull))
+		deltas := make([]transcript.Source, 16)
+		for i := range deltas {
+			out.WriteString(ansiLine(baseLines + i))
+			deltas[i] = makeSrc(out.String(), transcript.SyncHintTailMutate)
+		}
+		idx := 0
+		return testing.AllocsPerRun(5, func() {
+			m = m.Sync(deltas[idx])
+			idx++
+		})
+	}
+
+	allocsSmall := measureDeltaAllocs(100)
+	allocsLarge := measureDeltaAllocs(2500)
+	if allocsLarge > allocsSmall*2 {
+		t.Fatalf("incremental tail update appears to re-wrap full prefix: allocs at 100 lines = %.0f, at 2500 lines = %.0f", allocsSmall, allocsLarge)
+	}
+
+	measureToggleAllocs := func(baseLines int) float64 {
+		var out strings.Builder
+		for i := range baseLines {
+			out.WriteString(ansiLine(i))
+		}
+		m := transcript.New(ui.Dark()).SetSize(100, 30).Sync(makeSrc(out.String(), transcript.SyncHintFull)).FocusExpandable(1)
+		return testing.AllocsPerRun(4, func() {
+			m = m.ToggleFocused()
+		})
+	}
+
+	toggleSmall := measureToggleAllocs(500)
+	toggleLarge := measureToggleAllocs(3000)
+	if toggleLarge > toggleSmall*2 {
+		t.Fatalf("toggling shell block appears to re-wrap full output: allocs at 500 lines = %.0f, at 3000 lines = %.0f", toggleSmall, toggleLarge)
+	}
 }

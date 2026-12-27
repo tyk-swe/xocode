@@ -380,7 +380,140 @@ func (r renderer) edit(edit Edit, width int, open, focused bool) drawing {
 	return drawing{lines: r.panel(bar, content, width), expandable: expandable, truncatedRows: truncatedRows}
 }
 
+type shellWrapCache struct {
+	width           int
+	rawLen          int
+	lastLineStart   int
+	lastLineWrapped int
+	totalLines      int
+	tail            []string
+}
+
+func wrapShellOutputLines(text string, wrapWidth int) []string {
+	return wrap(ui.SanitizeText(text), wrapWidth)
+}
+
+func boundedTail(lines []string, limit int) []string {
+	if len(lines) == 0 || limit <= 0 {
+		return nil
+	}
+	if len(lines) > limit {
+		lines = lines[len(lines)-limit:]
+	}
+	out := make([]string, len(lines))
+	copy(out, lines)
+	return out
+}
+
+func appendBoundedTail(base, extra []string, limit int) []string {
+	if len(base)+len(extra) == 0 || limit <= 0 {
+		return nil
+	}
+	if len(extra) >= limit {
+		out := make([]string, limit)
+		copy(out, extra[len(extra)-limit:])
+		return out
+	}
+	keepBase := min(len(base), limit-len(extra))
+	out := make([]string, keepBase+len(extra))
+	copy(out, base[len(base)-keepBase:])
+	copy(out[keepBase:], extra)
+	return out
+}
+
+func buildShellWrapCache(output string, width int) shellWrapCache {
+	cache := shellWrapCache{
+		width:  width,
+		rawLen: len(output),
+	}
+	if output == "" {
+		return cache
+	}
+	wrapWidth := width - panelChrome
+	lastNL := strings.LastIndexByte(output, '\n')
+	if lastNL < 0 {
+		body := ui.SanitizeText(output)
+		if body == "" {
+			return cache
+		}
+		wrapped := wrap(body, wrapWidth)
+		cache.lastLineWrapped = len(wrapped)
+		cache.totalLines = len(wrapped)
+		cache.tail = boundedTail(wrapped, maxOpenRows)
+		return cache
+	}
+	prefixWrapped := wrapShellOutputLines(output[:lastNL], wrapWidth)
+	trailingWrapped := wrapShellOutputLines(output[lastNL+1:], wrapWidth)
+	cache.lastLineStart = lastNL + 1
+	cache.lastLineWrapped = len(trailingWrapped)
+	cache.totalLines = len(prefixWrapped) + len(trailingWrapped)
+	cache.tail = appendBoundedTail(prefixWrapped, trailingWrapped, maxOpenRows)
+	return cache
+}
+
+func updateShellWrapCache(prev *shellWrapCache, prevOutput, nextOutput string, width int) shellWrapCache {
+	if prev == nil || prev.width != width || prev.rawLen != len(prevOutput) || !strings.HasPrefix(nextOutput, prevOutput) {
+		return buildShellWrapCache(nextOutput, width)
+	}
+	if len(nextOutput) == len(prevOutput) {
+		return *prev
+	}
+	start := prev.lastLineStart
+	if start < 0 || start > len(nextOutput) {
+		return buildShellWrapCache(nextOutput, width)
+	}
+	prefixTotal := prev.totalLines - prev.lastLineWrapped
+	if prefixTotal < 0 {
+		return buildShellWrapCache(nextOutput, width)
+	}
+	var remaining []string
+	if prev.lastLineWrapped < len(prev.tail) {
+		remaining = prev.tail[:len(prev.tail)-prev.lastLineWrapped]
+	}
+
+	delta := nextOutput[start:]
+	wrapWidth := width - panelChrome
+	lastNL := strings.LastIndexByte(delta, '\n')
+
+	var deltaWrapped []string
+	var newLastLineStart int
+	var newLastLineWrapped int
+	if lastNL < 0 {
+		body := ui.SanitizeText(delta)
+		if body == "" && start == 0 {
+			return shellWrapCache{width: width, rawLen: len(nextOutput)}
+		}
+		deltaWrapped = wrap(body, wrapWidth)
+		newLastLineStart = start
+		newLastLineWrapped = len(deltaWrapped)
+	} else {
+		prefixWrapped := wrapShellOutputLines(delta[:lastNL], wrapWidth)
+		trailingWrapped := wrapShellOutputLines(delta[lastNL+1:], wrapWidth)
+		newLastLineStart = start + lastNL + 1
+		newLastLineWrapped = len(trailingWrapped)
+		deltaWrapped = append(prefixWrapped, trailingWrapped...)
+	}
+
+	newTotal := prefixTotal + len(deltaWrapped)
+	if len(remaining)+len(deltaWrapped) < min(newTotal, maxOpenRows) {
+		return buildShellWrapCache(nextOutput, width)
+	}
+	return shellWrapCache{
+		width:           width,
+		rawLen:          len(nextOutput),
+		lastLineStart:   newLastLineStart,
+		lastLineWrapped: newLastLineWrapped,
+		totalLines:      newTotal,
+		tail:            appendBoundedTail(remaining, deltaWrapped, maxOpenRows),
+	}
+}
+
 func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
+	cache := buildShellWrapCache(shell.Output, width)
+	return r.shellWithCache(shell, width, open, focused, &cache)
+}
+
+func (r renderer) shellWithCache(shell Shell, width int, open, focused bool, cache *shellWrapCache) drawing {
 	text, muted := r.fg(r.palette.Text), r.fg(r.palette.Muted)
 	command := wrap("$ "+shell.Command, width-panelChrome-2)
 	clipped := len(command) > shellCommandRows
@@ -392,16 +525,14 @@ func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
 	}
 	content := r.appendFilled(nil, command, text)
 	overflowed := false
-	body := ui.SanitizeText(shell.Output)
 	var truncatedRows []int
-	if body != "" {
-		output := wrap(body, width-panelChrome)
-		overflowed = len(output) > shellPreviewRows
+	if cache != nil && cache.totalLines > 0 {
+		overflowed = cache.totalLines > shellPreviewRows
 		limit := shellPreviewRows
 		if open {
 			limit = maxOpenRows
 		}
-		hidden := max(len(output)-limit, 0)
+		hidden := max(cache.totalLines-limit, 0)
 		content = append(content, "")
 		if hidden > 0 {
 			label := fmt.Sprintf("(%d earlier lines)", hidden)
@@ -411,7 +542,11 @@ func (r renderer) shell(shell Shell, width int, open, focused bool) drawing {
 			}
 			content = append(content, r.filled(label, muted))
 		}
-		content = r.appendFilled(content, output[hidden:], muted)
+		visible := cache.tail
+		if len(visible) > limit {
+			visible = visible[len(visible)-limit:]
+		}
+		content = r.appendFilled(content, visible, muted)
 	}
 	if shell.ExitCode != 0 {
 		content = append(content, "", r.filled(fmt.Sprintf("exit %d", shell.ExitCode), r.fg(r.palette.Error)))
