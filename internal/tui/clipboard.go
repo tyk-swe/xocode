@@ -91,6 +91,23 @@ func (s *clipboardStore) stageImage(ctx context.Context) (string, error) {
 	return path, nil
 }
 
+func (s *clipboardStore) ownsPath(path string) bool {
+	if s == nil || path == "" {
+		return false
+	}
+	s.mu.Lock()
+	dir := s.dir
+	s.mu.Unlock()
+	if dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
 func (s *clipboardStore) close() {
 	s.mu.Lock()
 	dir := s.dir

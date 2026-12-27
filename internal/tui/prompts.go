@@ -92,6 +92,9 @@ func (m Model) currentPrompt() (dock.Prompt, tea.Cmd) {
 			if saved, ok := m.questionDrafts[request.ID]; ok {
 				return saved.Refresh(request), nil
 			}
+			if snap, ok := m.savedQuestionDrafts[request.ID]; ok {
+				return dock.RestoreQuestion(m.palette, request, m.activeWorkspaceDir(), snap)
+			}
 			return dock.NewQuestion(m.palette, request, m.activeWorkspaceDir())
 		}
 		if request.Kind == domain.RequestKindSecret {
@@ -129,9 +132,16 @@ func (m Model) syncPrompt() (Model, tea.Cmd) {
 	if q, ok := m.prompt.(dock.Question); ok && (next == nil || appeared) {
 		m = m.saveQuestion(q)
 	}
-	if q, ok := next.(dock.Question); ok && appeared && len(m.questionDrafts) > 0 {
-		m.questionDrafts = maps.Clone(m.questionDrafts)
-		delete(m.questionDrafts, domain.RuntimeRequestID(q.Key()))
+	if q, ok := next.(dock.Question); ok && appeared {
+		id := domain.RuntimeRequestID(q.Key())
+		if len(m.questionDrafts) > 0 {
+			m.questionDrafts = maps.Clone(m.questionDrafts)
+			delete(m.questionDrafts, id)
+		}
+		if len(m.savedQuestionDrafts) > 0 {
+			m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
+			delete(m.savedQuestionDrafts, id)
+		}
 	}
 	m.prompt = next
 	var notifyCmd tea.Cmd
@@ -249,6 +259,7 @@ func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
 		}))
 	case dock.Answered:
 		m.promptShownAt = m.now()
+		m = m.withoutQuestionDraft(outcome.RequestID)
 		return m, tea.Batch(result.Cmd, m.respondQuestionCmd(RespondRuntimeRequestInput{
 			ThreadID:              outcome.ThreadID,
 			RequestID:             outcome.RequestID,
@@ -257,6 +268,7 @@ func (m Model) applyPromptResult(result dock.Result) (Model, tea.Cmd) {
 		}))
 	case dock.Dismissed:
 		m.promptShownAt = m.now()
+		m = m.withoutQuestionDraft(outcome.RequestID)
 		cancel := domain.ApprovalCancel
 		return m, tea.Batch(result.Cmd, m.respondRuntimeRequestCmd(domain.RuntimeRequestRespondCommand{
 			BaseCommand: domain.NewBaseCommand(outcome.ThreadID, domain.CmdRuntimeRequestRespond),
@@ -319,9 +331,27 @@ func (m Model) saveQuestion(q dock.Question) Model {
 	}) {
 		return m
 	}
+	if len(m.savedQuestionDrafts) > 0 {
+		if _, ok := m.savedQuestionDrafts[id]; ok {
+			m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
+			delete(m.savedQuestionDrafts, id)
+		}
+	}
 	drafts := map[domain.RuntimeRequestID]dock.Question{id: q}
 	maps.Copy(drafts, m.questionDrafts)
 	m.questionDrafts = drafts
+	return m
+}
+
+func (m Model) withoutQuestionDraft(id domain.RuntimeRequestID) Model {
+	if _, ok := m.questionDrafts[id]; ok {
+		m.questionDrafts = maps.Clone(m.questionDrafts)
+		delete(m.questionDrafts, id)
+	}
+	if _, ok := m.savedQuestionDrafts[id]; ok {
+		m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
+		delete(m.savedQuestionDrafts, id)
+	}
 	return m
 }
 
@@ -335,6 +365,8 @@ func (m Model) leaveThread() Model {
 	}
 	if !saved.draft.Empty() || saved.freshContext || saved.editingRun != "" {
 		m = m.withThreadDraft(m.activeThreadID, saved)
+	} else if m.activeProj != nil {
+		m = m.withoutThreadDraft(m.activeThreadID)
 	}
 	m.prompt = nil
 	m.editingQueuedRunID, m.editingAttachmentIDs = "", nil

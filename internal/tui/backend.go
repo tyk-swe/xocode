@@ -402,6 +402,7 @@ type modelConfig struct {
 	clipboardWriter  func(context.Context, string) error
 	browserOpener    func(string) error
 	historyPath      string
+	draftsPath       string
 }
 
 func WithClipboardImageReader(reader ClipboardImageReader) Option {
@@ -479,5 +480,11 @@ func WithEnv(getenv func(string) string) Option {
 func WithHistoryPath(path string) Option {
 	return func(c *modelConfig) {
 		c.historyPath = path
+	}
+}
+
+func WithDraftsPath(path string) Option {
+	return func(c *modelConfig) {
+		c.draftsPath = path
 	}
 }

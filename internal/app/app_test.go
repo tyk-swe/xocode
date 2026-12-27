@@ -1433,6 +1433,11 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 				return path
 			}
 			installAgent("1.0.0")
+			draftFiles := []string{config.DraftsPath(cfg.HomeDir), filepath.Join(config.DraftAttachmentsDir(cfg.HomeDir), "clipboard.png")}
+			check.NoError(t, os.MkdirAll(config.DraftAttachmentsDir(cfg.HomeDir), 0o700))
+			for _, path := range draftFiles {
+				check.NoError(t, os.WriteFile(path, []byte("private draft"), 0o600))
+			}
 			project := ensureProject(t, ctx, a, repoDir)
 			engine := a.Engine()
 			thread, err := engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
@@ -1466,6 +1471,9 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 					if strings.HasPrefix(filepath.Base(path), database) {
 						t.Fatalf("checkpoint %d copied xocode's database file %s into Git", cp.OrdinalWithinScope, path)
 					}
+					if slices.Contains(draftFiles, filepath.Join(repoDir, path)) {
+						t.Fatalf("checkpoint %d copied a private draft into Git: %s", cp.OrdinalWithinScope, path)
+					}
 					if filepath.Base(path) == "agent" {
 						t.Fatalf("checkpoint %d copied an agent installed in the home into Git: %s", cp.OrdinalWithinScope, path)
 					}
@@ -1475,6 +1483,9 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			later, err := vault.Put(ctx, "saved-after-the-snapshot")
 			check.NoError(t, err, "Put")
 			laterAgent := installAgent("2.0.0")
+			for _, path := range draftFiles {
+				check.NoError(t, os.WriteFile(path, []byte("updated draft"), 0o600))
+			}
 			if _, err := engine.Checkpoints.RollbackToCheckpoint(ctx, domain.CheckpointRollbackCommand{
 				BaseCommand:  domain.BaseCommand{ThreadID: tid, Type: domain.CmdCheckpointRollback},
 				CheckpointID: baseline.ID,
@@ -1488,6 +1499,11 @@ func TestCheckpointsLeaveAnXocodeHomeInsideTheWorkspaceAlone(t *testing.T) {
 			}
 			if value, ok, err := vault.Get(ctx, later); err != nil || !ok || value != "saved-after-the-snapshot" {
 				t.Fatalf("rollback removed a secret xocode saved: value=%q ok=%v err=%v", value, ok, err)
+			}
+			for _, path := range draftFiles {
+				if data, err := os.ReadFile(path); err != nil || string(data) != "updated draft" {
+					t.Fatalf("rollback changed draft %s: contents=%q err=%v", path, data, err)
+				}
 			}
 			if _, err := os.Stat(laterAgent); err != nil {
 				t.Fatalf("rollback removed an agent installed in the home: %v", err)
