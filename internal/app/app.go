@@ -313,7 +313,11 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,
 		forge.WithPollHook(a.pollWorkflowForgeTriggers),
 	)
-	a.vcs = newVCSCoordinator(st, a.engine)
+	a.vcs = newVCSCoordinator(
+		st,
+		a.engine,
+		withVCSFetchInterval(cfg.VCS.EffectiveFetchInterval()),
+	)
 	a.checkpoints.SetRepoMutationHook(a.vcs.Pause)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)

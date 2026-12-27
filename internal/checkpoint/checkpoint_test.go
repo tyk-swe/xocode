@@ -2395,3 +2395,102 @@ func BenchmarkInspectWorkspaceGitDirty(b *testing.B) {
 		}
 	}
 }
+
+func TestCurrentBranchDirectMetadataWithoutGit(t *testing.T) {
+	ctx := context.Background()
+
+	looseRepo := initTestRepo(t)
+	runTestGit(t, looseRepo, "checkout", "-b", "feat/direct-read")
+
+	packedRepo := initTestRepo(t)
+	runTestGit(t, packedRepo, "pack-refs", "--all", "--prune")
+	if _, err := os.Stat(filepath.Join(packedRepo, ".git", "refs", "heads", "main")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected loose ref to be pruned after pack-refs, stat err = %v", err)
+	}
+
+	unbornRepo := t.TempDir()
+	runTestGit(t, unbornRepo, "init", "-b", "trunk")
+
+	wtBase := initTestRepo(t)
+	wtPath := filepath.Join(t.TempDir(), "linked-wt")
+	runTestGit(t, wtBase, "worktree", "add", "-b", "wt/direct", wtPath)
+
+	detachedRepo := initTestRepo(t)
+	runTestGit(t, detachedRepo, "checkout", "--detach", "HEAD")
+
+	nonGit := t.TempDir()
+
+	t.Setenv("PATH", t.TempDir())
+
+	if got, err := CurrentBranch(ctx, looseRepo); err != nil || got != "feat/direct-read" {
+		t.Fatalf("loose CurrentBranch = (%q, %v), want (\"feat/direct-read\", nil)", got, err)
+	}
+	if got, err := CurrentBranch(ctx, packedRepo); err != nil || got != "main" {
+		t.Fatalf("packed CurrentBranch = (%q, %v), want (\"main\", nil)", got, err)
+	}
+	if got, err := CurrentBranch(ctx, unbornRepo); err != nil || got != "trunk" {
+		t.Fatalf("unborn CurrentBranch = (%q, %v), want (\"trunk\", nil)", got, err)
+	}
+	if got, err := CurrentBranch(ctx, wtPath); err != nil || got != "wt/direct" {
+		t.Fatalf("worktree CurrentBranch = (%q, %v), want (\"wt/direct\", nil)", got, err)
+	}
+	if got, err := CurrentBranch(ctx, detachedRepo); err != nil || got != "" {
+		t.Fatalf("detached CurrentBranch = (%q, %v), want (\"\", nil)", got, err)
+	}
+	if _, err := CurrentBranch(ctx, nonGit); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("non-git CurrentBranch err = %v, want ErrNotGitRepo", err)
+	}
+
+	meta, err := ResolveRepoMetadataDirs(ctx, wtPath)
+	if err != nil {
+		t.Fatalf("ResolveRepoMetadataDirs without git: %v", err)
+	}
+	if !meta.IsWorktree || meta.GitDir == meta.CommonDir {
+		t.Fatalf("expected worktree metadata dirs without git, got %+v", meta)
+	}
+	mainRoot, err := MainRepoRoot(ctx, wtPath)
+	if err != nil {
+		t.Fatalf("MainRepoRoot without git: %v", err)
+	}
+	if mainRoot != wtBase {
+		t.Fatalf("MainRepoRoot = %q, want %q", mainRoot, wtBase)
+	}
+}
+
+func TestCurrentBranchReftableFallback(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	dir := t.TempDir()
+	cmd := exec.Command("git", "init", "--ref-format=reftable", "-b", "main")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Skipf("git does not support --ref-format=reftable: %v (%s)", err, string(out))
+	}
+	writeTestFile(t, filepath.Join(dir, "README.md"), "reftable\n")
+	runTestGit(t, dir, "add", "README.md")
+	runTestGit(t, dir, "commit", "-m", "initial")
+
+	if _, err := os.Stat(filepath.Join(dir, ".git", "reftable", "tables.list")); err != nil {
+		t.Fatalf("expected reftable tables.list to exist: %v", err)
+	}
+
+	if got, err := CurrentBranch(ctx, dir); err != nil || got != "main" {
+		t.Fatalf("reftable CurrentBranch = (%q, %v), want (\"main\", nil)", got, err)
+	}
+	runTestGit(t, dir, "checkout", "-b", "feat/reftable")
+	if got, err := CurrentBranch(ctx, dir); err != nil || got != "feat/reftable" {
+		t.Fatalf("reftable switched CurrentBranch = (%q, %v), want (\"feat/reftable\", nil)", got, err)
+	}
+	status, err := InspectWorkspaceGit(ctx, dir)
+	if err != nil {
+		t.Fatalf("InspectWorkspaceGit on reftable repo: %v", err)
+	}
+	if status.Branch != "feat/reftable" || status.BaseBranch != "main" {
+		t.Fatalf("unexpected reftable workspace status: %+v", status)
+	}
+	runTestGit(t, dir, "checkout", "--detach", "HEAD")
+	if got, err := CurrentBranch(ctx, dir); err != nil || got != "" {
+		t.Fatalf("reftable detached CurrentBranch = (%q, %v), want (\"\", nil)", got, err)
+	}
+}

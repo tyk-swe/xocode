@@ -27,6 +27,8 @@ type ProjectSettingsUpdate struct {
 	ClearUseWorktree     bool                       `json:"clearUseWorktree,omitempty"`
 	StartFromOrigin      *bool                      `json:"startFromOrigin,omitempty"`
 	ClearStartFromOrigin bool                       `json:"clearStartFromOrigin,omitempty"`
+	AutoPull             *bool                      `json:"autoPull,omitempty"`
+	ClearAutoPull        bool                       `json:"clearAutoPull,omitempty"`
 }
 
 type ProjectTrustResult struct {
@@ -118,6 +120,13 @@ func (a *App) UpdateProjectSettings(ctx context.Context, in ProjectSettingsUpdat
 		case in.StartFromOrigin != nil:
 			v := *in.StartFromOrigin
 			p.DefaultStartFromOrigin = &v
+		}
+		switch {
+		case in.ClearAutoPull:
+			p.DefaultAutoPull = nil
+		case in.AutoPull != nil:
+			v := *in.AutoPull
+			p.DefaultAutoPull = &v
 		}
 		return nil
 	})

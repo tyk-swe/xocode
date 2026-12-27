@@ -1210,3 +1210,44 @@ func TestSaveLoadRoundTripPreservesImplicitAndExplicitWorktreeDefaults(t *testin
 		}
 	})
 }
+
+func TestDefaultAutoPullAndVCSConfig(t *testing.T) {
+	t.Parallel()
+
+	globalCfg := config.DefaultConfig(t.TempDir())
+	if got := globalCfg.VCS.EffectiveFetchInterval(); got != 60*time.Second {
+		t.Fatalf("default EffectiveFetchInterval = %v, want 60s", got)
+	}
+
+	proj := domain.Project{ID: "p1", WorkspaceRoot: t.TempDir()}
+	rDefault := config.ResolveProjectSettings(globalCfg, proj, config.RepoConfig{}, "", false)
+	if rDefault.DefaultAutoPull.Value || rDefault.DefaultAutoPull.Source != config.TierDefault {
+		t.Fatalf("expected defaultAutoPull=false from default tier, got %+v", rDefault.DefaultAutoPull)
+	}
+
+	proj.DefaultAutoPull = new(true)
+	rProj := config.ResolveProjectSettings(globalCfg, proj, config.RepoConfig{}, "", false)
+	if !rProj.DefaultAutoPull.Value || rProj.DefaultAutoPull.Source != config.TierProject {
+		t.Fatalf("expected defaultAutoPull=true from project tier, got %+v", rProj.DefaultAutoPull)
+	}
+
+	parsed, err := config.Parse(t.TempDir(), []byte("[vcs]\nfetch_interval_seconds = 15\n"))
+	if err != nil {
+		t.Fatalf("Parse valid vcs config: %v", err)
+	}
+	if got := parsed.VCS.EffectiveFetchInterval(); got != 15*time.Second {
+		t.Fatalf("parsed EffectiveFetchInterval = %v, want 15s", got)
+	}
+
+	disabled, err := config.Parse(t.TempDir(), []byte("[vcs]\nfetch_interval_seconds = 0\n"))
+	if err != nil {
+		t.Fatalf("Parse disabled vcs config: %v", err)
+	}
+	if got := disabled.VCS.EffectiveFetchInterval(); got != 0 {
+		t.Fatalf("disabled EffectiveFetchInterval = %v, want 0", got)
+	}
+
+	if _, err := config.Parse(t.TempDir(), []byte("[vcs]\nfetch_interval_seconds = -5\n")); err == nil {
+		t.Fatalf("expected error for negative vcs.fetch_interval_seconds")
+	}
+}

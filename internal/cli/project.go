@@ -565,6 +565,7 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(tw, "default_model\t%s\t%s\n", formatModelSelection(res.Settings.DefaultModelSelection.Value), res.Settings.DefaultModelSelection.Source)
 				fmt.Fprintf(tw, "default_use_worktree\t%t\t%s\n", res.Settings.DefaultUseWorktree.Value, res.Settings.DefaultUseWorktree.Source)
 				fmt.Fprintf(tw, "default_start_from_origin\t%t\t%s\n", res.Settings.DefaultStartFromOrigin.Value, res.Settings.DefaultStartFromOrigin.Source)
+				fmt.Fprintf(tw, "default_auto_pull\t%t\t%s\n", res.Settings.DefaultAutoPull.Value, res.Settings.DefaultAutoPull.Source)
 				fmt.Fprintf(tw, "worktree_base_dir\t%s\t%s\n", valueOrDash(res.Settings.WorktreeBaseDir.Value), res.Settings.WorktreeBaseDir.Source)
 				fmt.Fprintf(tw, "worktree_branch_template\t%s\t%s\n", valueOrDash(res.Settings.WorktreeBranchTemplate.Value), res.Settings.WorktreeBranchTemplate.Source)
 				fmt.Fprintf(tw, "worktree_submodules\t%s\t%s\n", res.Settings.WorktreeSubmodules.Value, res.Settings.WorktreeSubmodules.Source)
@@ -659,6 +660,8 @@ func newProjectSetCmd(st *rootState) *cobra.Command {
 		clearUseWorktree     bool
 		startFromOrigin      bool
 		clearStartFromOrigin bool
+		autoPull             bool
+		clearAutoPull        bool
 	)
 
 	cmd := &cobra.Command{
@@ -684,8 +687,9 @@ func newProjectSetCmd(st *rootState) *cobra.Command {
 				ClearModel:           clearModel,
 				ClearUseWorktree:     clearUseWorktree,
 				ClearStartFromOrigin: clearStartFromOrigin,
+				ClearAutoPull:        clearAutoPull,
 			}
-			hasSettingsChanges := clearModel || clearUseWorktree || clearStartFromOrigin
+			hasSettingsChanges := clearModel || clearUseWorktree || clearStartFromOrigin || clearAutoPull
 			if cmd.Flags().Changed("provider") {
 				id := domain.ProviderInstanceID(strings.TrimSpace(providerID))
 				update.Provider = &id
@@ -701,6 +705,10 @@ func newProjectSetCmd(st *rootState) *cobra.Command {
 			}
 			if cmd.Flags().Changed("start-from-origin") {
 				update.StartFromOrigin = &startFromOrigin
+				hasSettingsChanges = true
+			}
+			if cmd.Flags().Changed("auto-pull") {
+				update.AutoPull = &autoPull
 				hasSettingsChanges = true
 			}
 
@@ -751,6 +759,8 @@ func newProjectSetCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&clearUseWorktree, "clear-use-worktree", false, "Clear local default_use_worktree override")
 	cmd.Flags().BoolVar(&startFromOrigin, "start-from-origin", false, "Set local default_start_from_origin override")
 	cmd.Flags().BoolVar(&clearStartFromOrigin, "clear-start-from-origin", false, "Clear local default_start_from_origin override")
+	cmd.Flags().BoolVar(&autoPull, "auto-pull", false, "Set local default_auto_pull override")
+	cmd.Flags().BoolVar(&clearAutoPull, "clear-auto-pull", false, "Clear local default_auto_pull override")
 	return cmd
 }
 

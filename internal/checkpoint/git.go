@@ -369,9 +369,15 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (re
 }
 
 func ResolveRepoMetadataDirs(ctx context.Context, dir string) (RepoMetadataDirs, error) {
-	dirs, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+	dirs, ok, err := discoverGitMetadataDirs(dir)
 	if err != nil {
 		return RepoMetadataDirs{}, err
+	}
+	if !ok {
+		dirs, err = resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+		if err != nil {
+			return RepoMetadataDirs{}, err
+		}
 	}
 	return RepoMetadataDirs{
 		WorkspaceDir: dirs.workspaceDir,
@@ -403,9 +409,15 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 }
 
 func MainRepoRoot(ctx context.Context, dir string) (string, error) {
-	dirs, err := resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+	dirs, ok, err := discoverGitMetadataDirs(dir)
 	if err != nil {
 		return "", err
+	}
+	if !ok {
+		dirs, err = resolveRepoDirs(ctx, dir, defaultCommandTimeout)
+		if err != nil {
+			return "", err
+		}
 	}
 	if dirs.isWorktree && filepath.Base(dirs.commonDir) == ".git" {
 		return CanonicalizePath(filepath.Dir(dirs.commonDir))
@@ -414,6 +426,15 @@ func MainRepoRoot(ctx context.Context, dir string) (string, error) {
 }
 
 func CurrentBranch(ctx context.Context, dir string) (string, error) {
+	dirs, ok, err := discoverGitMetadataDirs(dir)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		if branch, resolved := readCurrentBranchFromMetadata(dirs.gitDir, dirs.commonDir); resolved {
+			return branch, nil
+		}
+	}
 	canonical, err := resolveWorkingDir(ctx, dir, defaultCommandTimeout)
 	if err != nil {
 		return "", err
@@ -426,6 +447,219 @@ func CurrentBranch(ctx context.Context, dir string) (string, error) {
 		return "", nil
 	}
 	return "", err
+}
+
+func discoverGitMetadataDirs(dir string) (repoDirs, bool, error) {
+	canonical, err := CanonicalizePath(dir)
+	if err != nil {
+		return repoDirs{}, false, err
+	}
+	info, err := os.Stat(canonical)
+	if err != nil {
+		return repoDirs{}, false, err
+	}
+	if !info.IsDir() {
+		return repoDirs{}, false, fmt.Errorf("%w: %s is not a directory", ErrNotGitRepo, canonical)
+	}
+
+	cur := canonical
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		gitInfo, statErr := os.Stat(dotGit)
+		if statErr == nil {
+			if canonical == dotGit || strings.HasPrefix(canonical, dotGit+string(filepath.Separator)) {
+				return repoDirs{}, false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+			}
+			if gitInfo.IsDir() {
+				if _, headErr := os.Stat(filepath.Join(dotGit, "HEAD")); headErr != nil {
+					return repoDirs{}, false, nil
+				}
+				gitDir, cerr := CanonicalizePath(dotGit)
+				if cerr != nil {
+					return repoDirs{}, false, nil
+				}
+				return repoDirs{
+					workspaceDir: canonical,
+					repoRoot:     cur,
+					gitDir:       gitDir,
+					commonDir:    gitDir,
+					isWorktree:   false,
+				}, true, nil
+			}
+			raw, readErr := os.ReadFile(dotGit)
+			if readErr != nil {
+				return repoDirs{}, false, nil
+			}
+			line := strings.TrimSpace(string(raw))
+			rawGitDir, hasPrefix := strings.CutPrefix(line, "gitdir:")
+			if !hasPrefix {
+				return repoDirs{}, false, nil
+			}
+			rawGitDir = strings.TrimSpace(rawGitDir)
+			if rawGitDir == "" {
+				return repoDirs{}, false, nil
+			}
+			if !filepath.IsAbs(rawGitDir) {
+				rawGitDir = filepath.Join(cur, rawGitDir)
+			}
+			gitDir, cerr := CanonicalizePath(rawGitDir)
+			if cerr != nil {
+				return repoDirs{}, false, nil
+			}
+			if _, headErr := os.Stat(filepath.Join(gitDir, "HEAD")); headErr != nil {
+				return repoDirs{}, false, nil
+			}
+			commonDir := gitDir
+			if commonRaw, commonErr := os.ReadFile(filepath.Join(gitDir, "commondir")); commonErr == nil {
+				commonPath := strings.TrimSpace(string(commonRaw))
+				if commonPath != "" {
+					if !filepath.IsAbs(commonPath) {
+						commonPath = filepath.Join(gitDir, commonPath)
+					}
+					if resolvedCommon, rcErr := CanonicalizePath(commonPath); rcErr == nil {
+						commonDir = resolvedCommon
+					} else {
+						return repoDirs{}, false, nil
+					}
+				}
+			} else if !errors.Is(commonErr, os.ErrNotExist) {
+				return repoDirs{}, false, nil
+			}
+			return repoDirs{
+				workspaceDir: canonical,
+				repoRoot:     cur,
+				gitDir:       gitDir,
+				commonDir:    commonDir,
+				isWorktree:   gitDir != commonDir,
+			}, true, nil
+		}
+		if !errors.Is(statErr, os.ErrNotExist) {
+			return repoDirs{}, false, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return repoDirs{}, false, fmt.Errorf("%w: %s", ErrNotGitRepo, canonical)
+		}
+		cur = parent
+	}
+}
+
+func isReftableRepo(gitDir, commonDir string) bool {
+	if _, err := os.Stat(filepath.Join(gitDir, "reftable", "tables.list")); err == nil {
+		return true
+	}
+	if commonDir != "" && commonDir != gitDir {
+		if _, err := os.Stat(filepath.Join(commonDir, "reftable", "tables.list")); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func readCurrentBranchFromMetadata(gitDir, commonDir string) (string, bool) {
+	if isReftableRepo(gitDir, commonDir) {
+		return "", false
+	}
+	rawHead, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", false
+	}
+	headLine := strings.TrimSpace(string(rawHead))
+	if headLine == "" {
+		return "", false
+	}
+	if !strings.HasPrefix(headLine, "ref:") {
+		if isHexOID(headLine) {
+			return "", true
+		}
+		return "", false
+	}
+	refName := strings.TrimSpace(strings.TrimPrefix(headLine, "ref:"))
+	if refName == "" || refName == "refs/heads/.invalid" || strings.Contains(refName, "..") {
+		return "", false
+	}
+	branch, ok := strings.CutPrefix(refName, "refs/heads/")
+	if !ok || branch == "" {
+		return "", false
+	}
+	state := checkRefInMetadata(gitDir, commonDir, refName)
+	if state == refMetadataInvalid {
+		return "", false
+	}
+	return branch, true
+}
+
+type refMetadataState int
+
+const (
+	refMetadataMissing refMetadataState = iota
+	refMetadataResolved
+	refMetadataInvalid
+)
+
+func checkRefInMetadata(gitDir, commonDir, refName string) refMetadataState {
+	relRef := filepath.FromSlash(refName)
+	candidates := []string{filepath.Join(gitDir, relRef)}
+	if commonDir != "" && commonDir != gitDir {
+		candidates = append(candidates, filepath.Join(commonDir, relRef))
+	}
+	for _, refPath := range candidates {
+		raw, err := os.ReadFile(refPath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return refMetadataInvalid
+		}
+		content := strings.TrimSpace(string(raw))
+		if isHexOID(content) {
+			return refMetadataResolved
+		}
+		return refMetadataInvalid
+	}
+
+	packedDir := commonDir
+	if packedDir == "" {
+		packedDir = gitDir
+	}
+	rawPacked, err := os.ReadFile(filepath.Join(packedDir, "packed-refs"))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return refMetadataMissing
+		}
+		return refMetadataInvalid
+	}
+	for line := range strings.Lines(string(rawPacked)) {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "^") {
+			continue
+		}
+		oid, name, found := strings.Cut(trimmed, " ")
+		if !found {
+			continue
+		}
+		if strings.TrimSpace(name) == refName {
+			if isHexOID(oid) {
+				return refMetadataResolved
+			}
+			return refMetadataInvalid
+		}
+	}
+	return refMetadataMissing
 }
 
 func RefContains(ctx context.Context, dir, ref, commit string) bool {

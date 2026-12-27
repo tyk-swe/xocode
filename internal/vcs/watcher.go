@@ -477,11 +477,6 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 			newlyCreatedDirs = walkExistingDirs(evPath)
 		}
 	}
-	var refHeadsDirs []string
-	if base == "refs" {
-		refHeadsDirs = walkExistingDirs(filepath.Join(evPath, "heads"))
-	}
-
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -510,7 +505,7 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 				continue
 			}
 			if base == "refs" {
-				for _, d := range refHeadsDirs {
+				for _, d := range newlyCreatedDirs {
 					w.addDirLocked(wsKey, ws, d)
 				}
 				continue
@@ -525,11 +520,25 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 			continue
 		}
 
+		gitRefs := filepath.Join(ws.gitDir, "refs")
+		commonRefs := filepath.Join(ws.commonDir, "refs")
+		if parent == gitRefs || (ws.commonDir != "" && parent == commonRefs) {
+			if base == "heads" || base == "remotes" {
+				for _, d := range newlyCreatedDirs {
+					w.addDirLocked(wsKey, ws, d)
+				}
+				w.scheduleWorkspaceLocked(wsKey)
+			}
+			continue
+		}
+
 		gitHeads := filepath.Join(ws.gitDir, "refs", "heads")
 		commonHeads := filepath.Join(ws.commonDir, "refs", "heads")
 		inGitHeads := isSameOrSubdir(parent, gitHeads)
 		inCommonHeads := ws.commonDir != "" && isSameOrSubdir(parent, commonHeads)
-		if inGitHeads || inCommonHeads {
+		inRemotes := isSameOrSubdir(parent, filepath.Join(gitRefs, "remotes")) ||
+			(ws.commonDir != "" && isSameOrSubdir(parent, filepath.Join(commonRefs, "remotes")))
+		if inGitHeads || inCommonHeads || inRemotes {
 			for _, d := range newlyCreatedDirs {
 				w.addDirLocked(wsKey, ws, d)
 			}
@@ -537,7 +546,7 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 			if inGitHeads {
 				headsRoot = gitHeads
 			}
-			if shouldScheduleForBranchRef(ws, headsRoot, evPath, len(newlyCreatedDirs) > 0) {
+			if inRemotes || shouldScheduleForBranchRef(ws, headsRoot, evPath, len(newlyCreatedDirs) > 0) {
 				w.scheduleWorkspaceLocked(wsKey)
 			}
 			continue
@@ -759,7 +768,11 @@ func collectGitMetadataDirs(gitDir, commonDir string) []string {
 			return
 		}
 		add(root)
+		add(filepath.Join(root, "refs"))
 		for _, d := range walkExistingDirs(filepath.Join(root, "refs", "heads")) {
+			add(d)
+		}
+		for _, d := range walkExistingDirs(filepath.Join(root, "refs", "remotes")) {
 			add(d)
 		}
 		for _, d := range walkExistingDirs(filepath.Join(root, "reftable")) {
