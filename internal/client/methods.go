@@ -116,7 +116,7 @@ func (c *Client) AuthenticateProvider(ctx context.Context, id domain.ProviderIns
 	return res.Auth, res.Probe, err
 }
 
-func (c *Client) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+func (c *Client) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	return rpc.LogoutProvider.Invoke(ctx, c, id)
 }
 

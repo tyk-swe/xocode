@@ -321,6 +321,97 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 		}
 		assertScreen(t, m, []string{"Finished sign-in for acp-local"}, nil)
 	})
+
+	t.Run("pi login shows guidance before launching interactive cli and refreshes models on exit", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.providers = append(fb.providers, provider.ProbeResult{
+			InstanceID:  "pi",
+			Driver:      domain.DriverPi,
+			DisplayName: "Pi",
+			Installed:   true,
+			Available:   false,
+		})
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID:  id,
+				Driver:      domain.DriverPi,
+				DisplayName: "Pi",
+				Mode:        "cli",
+				Command:     "pi",
+				Env:         []string{"PI_SAFE_VAR=1"},
+				Guidance:    "Opening Pi interactively. Complete sign-in inside Pi, then exit to return to xocode.",
+			}, nil
+		}
+		var capturedCmd string
+		var capturedEnv []string
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		m.execProcess = func(c *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			capturedCmd = strings.Join(c.Args, " ")
+			capturedEnv = c.Env
+			return func() tea.Msg { return cb(nil) }
+		}
+
+		m = typeText(t, m, "/login pi")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if capturedCmd != "" {
+			t.Fatalf("expected guidance dialog before launching pi, already ran %q", capturedCmd)
+		}
+		assertScreen(t, m, []string{"Sign in to Pi", "Opening Pi interactively", "Continue", "Cancel"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if capturedCmd != "pi" {
+			t.Fatalf("expected exec command 'pi', got %q", capturedCmd)
+		}
+		foundEnv := false
+		for _, entry := range capturedEnv {
+			if entry == "PI_SAFE_VAR=1" {
+				foundEnv = true
+				break
+			}
+		}
+		if !foundEnv {
+			t.Fatalf("expected sanitized PI_SAFE_VAR in exec env")
+		}
+		assertScreen(t, m, []string{"Finished sign-in for pi"}, nil)
+	})
+
+	t.Run("pi logout shows actionable guidance instead of an error", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.providers = []provider.ProbeResult{
+			{
+				InstanceID:  "pi",
+				Driver:      domain.DriverPi,
+				DisplayName: "Pi",
+				Installed:   true,
+				Available:   true,
+			},
+		}
+		fb.logoutFn = func(id domain.ProviderInstanceID) (provider.LogoutResult, error) {
+			return provider.LogoutResult{
+				LoggedOut: false,
+				Guidance:  `Pi manages credentials inside its own CLI or via configured secret_env values. Run "pi" to sign out or switch accounts, or update secret_env in config.toml.`,
+				Probe: provider.ProbeResult{
+					InstanceID:  id,
+					Driver:      domain.DriverPi,
+					DisplayName: "Pi",
+					Installed:   true,
+					Available:   true,
+				},
+			}, nil
+		}
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/login")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Sign in to provider", "Pi"}, nil)
+
+		m = sendKey(t, m, press('l', tea.ModCtrl))
+		assertScreen(t, m, []string{"secret_env"}, []string{"Sign out failed"})
+	})
 }
 
 func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {

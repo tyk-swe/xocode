@@ -308,7 +308,7 @@ func (b *TUIBackend) AuthenticateProvider(ctx context.Context, id domain.Provide
 	return res.Auth, res.Probe, err
 }
 
-func (b *TUIBackend) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+func (b *TUIBackend) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	return b.app.LogoutProvider(ctx, id)
 }
 

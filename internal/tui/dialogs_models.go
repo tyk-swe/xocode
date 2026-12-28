@@ -609,9 +609,6 @@ func (m Model) permissionDialogNote() string {
 		}
 	}
 	if activeProbe != nil {
-		if activeProbe.Driver == domain.DriverPi && !activeProbe.Capabilities.Approvals.SupportsCommandApproval {
-			return "Note: Pi runs tools without approval prompts; xocode permission rules only apply to intercepted prompts."
-		}
 		name := strings.ToLower(string(activeProbe.InstanceID) + " " + activeProbe.DisplayName)
 		if strings.Contains(name, "kiro") || activeProbe.Capabilities.RuntimePolicy.Enforcement == domain.RuntimePolicyClientBoundary {
 			return "Note: this provider may enforce its own permissions; xocode rules only apply to intercepted prompts."

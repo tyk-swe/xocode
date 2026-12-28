@@ -153,7 +153,26 @@ type LoginPlan struct {
 	Args        []string                  `json:"args,omitempty"`
 	Env         []string                  `json:"env,omitempty"`
 	Dir         string                    `json:"dir,omitempty"`
+	Guidance    string                    `json:"guidance,omitempty"`
 	AuthMethods []AuthMethodInfo          `json:"authMethods,omitempty"`
+}
+
+type LogoutPlan struct {
+	InstanceID  domain.ProviderInstanceID `json:"instanceId"`
+	Driver      domain.ProviderDriverKind `json:"driver"`
+	DisplayName string                    `json:"displayName"`
+	Mode        string                    `json:"mode"`
+	Command     string                    `json:"command,omitempty"`
+	Args        []string                  `json:"args,omitempty"`
+	Env         []string                  `json:"env,omitempty"`
+	Dir         string                    `json:"dir,omitempty"`
+	Guidance    string                    `json:"guidance,omitempty"`
+}
+
+type LogoutResult struct {
+	LoggedOut bool        `json:"loggedOut"`
+	Guidance  string      `json:"guidance,omitempty"`
+	Probe     ProbeResult `json:"probe"`
 }
 type ProbeResult struct {
 	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`

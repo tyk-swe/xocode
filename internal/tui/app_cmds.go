@@ -86,7 +86,7 @@ type (
 	}
 	providerLogoutFinishedMsg struct {
 		instanceID domain.ProviderInstanceID
-		probe      provider.ProbeResult
+		result     provider.LogoutResult
 		err        error
 	}
 	doctorLoadedMsg struct {
@@ -400,8 +400,8 @@ func (m Model) authenticateProviderCmd(instanceID domain.ProviderInstanceID, met
 
 func (m Model) logoutProviderCmd(instanceID domain.ProviderInstanceID) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		probe, err := b.LogoutProvider(ctx, instanceID)
-		return providerLogoutFinishedMsg{instanceID: instanceID, probe: probe, err: err}
+		result, err := b.LogoutProvider(ctx, instanceID)
+		return providerLogoutFinishedMsg{instanceID: instanceID, result: result, err: err}
 	})
 }
 

@@ -24,7 +24,7 @@ Claude Code and Codex are built in. At startup the server also looks for these c
 | `kiro` | `kiro-cli` |
 | `muse-code` | `muse` |
 | `opencode` | `opencode` |
-| `pi-acp` | `pi` and `pi-acp` |
+| `pi` | `pi` |
 
 Discovery checks for executables without installing anything or writing to `config.toml`. A saved provider with the same ID or an ACP command pointing to the same executable takes precedence, even when disabled. Removing a custom entry can reveal the local provider again. Use `xocode provider disable opencode` to opt out or `xocode config set defaults.provider opencode` to make it your default.
 
@@ -63,12 +63,12 @@ A provider `command` must be a command name found on `PATH` or an absolute path.
 
 ## Agent notes and permissions
 
-The generic `acp` driver leaves the agent in whatever mode it starts in (switchable through its mode model option) and answers `session/request_permission` requests according to the thread's permission mode: Supervised prompts in the UI, Auto-accept edits approves workspace file changes and asks for the rest, and Auto and Full access approve automatically while reads and searches never wait. The `fx`, `antigravity`, and `pi` drivers know their agent's modes and offer only those. `fx` and `antigravity` also put the agent in the mode that matches the thread before its first turn, and the agent's mode setting is then no longer shown as a model option.
+The generic `acp` driver leaves the agent in whatever mode it starts in (switchable through its mode model option) and answers `session/request_permission` requests according to the thread's permission mode: Supervised prompts in the UI, Auto-accept edits approves workspace file changes and asks for the rest, and Auto and Full access approve automatically while reads and searches never wait. The `fx` and `antigravity` drivers know their agent's modes and offer only those, put the agent in the mode that matches the thread before its first turn, and hide the agent's mode setting as a model option.
 
 ACP has no conversation rollback, so xocode refuses to roll back threads on these agents, though it still captures their checkpoints and diffs.
 
 - **OpenCode**: Installs with `xocode provider install opencode` and lists its models and its build and plan modes without signing in. Models from providers you set up in OpenCode need its own login.
-- **Pi**: Runs through the `pi-acp` bridge. `xocode provider install pi-acp` starts it with `npx` and saves it with the `pi` driver, and the bridge starts the `pi` coding agent, which must be on `PATH` (`npm install -g @earendil-works/pi-coding-agent`). Pi runs tools without asking for approval, so the `pi` driver offers only Full access, and a thread can move to Pi only from a provider that can run it in Full access first. `pi-acp` does not pass tool servers on to Pi, so Pi threads cannot use xocode's delegation tools.
+- **Pi**: Discovered automatically when `pi` is on `PATH` and driven directly over Pi's native RPC protocol (no `pi-acp` bridge is required). You can also register custom Pi instances with `xocode provider add <id> --driver pi`. Native Pi supports all four permission modes (Supervised, Auto-accept edits, Auto, and Full access), Plan mode, command and file approval prompts, xocode's MCP delegation tools, conversation rollback, and thread forking. Sign in interactively with `xocode provider login pi` or TUI `/login`, which opens `pi` so you can authenticate and then refreshes Pi's status and models when you exit. To sign out or switch accounts, run `xocode provider logout pi` (or logout in `/login`) for instructions on signing out inside `pi` or updating `secret_env` values in `config.toml`.
 - **Muse Code**: Installs with `xocode provider install muse-code`, which also sets `MUSE_EXPERIMENTAL_ACP = "on"`. Sign in with `muse login` first, or it refuses to start a session.
 - **Kiro**: Installs with `xocode provider install kiro`. Sign in with `kiro-cli login` first, or it refuses to start a session. Kiro decides on its own which tools it runs without asking, and xocode cannot see or change that setting over ACP, so check it in Kiro before you rely on Supervised.
 - **Cursor**: Installs with `xocode provider install cursor`. Sign in with its `login` subcommand, then run `xocode config set providers.cursor.auth_method cursor_login` so xocode asks Cursor to use that login.

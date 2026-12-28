@@ -192,7 +192,7 @@ type fakeBackend struct {
 	installedAgents            []string
 	prepareLoginFn             func(instanceID domain.ProviderInstanceID) (provider.LoginPlan, error)
 	authenticateFn             func(instanceID domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
-	logoutFn                   func(instanceID domain.ProviderInstanceID) (provider.ProbeResult, error)
+	logoutFn                   func(instanceID domain.ProviderInstanceID) (provider.LogoutResult, error)
 	listProvidersCalls         int
 	discoverModelCalls         int
 	mutationOrder              []string
@@ -1856,18 +1856,21 @@ func (f *fakeBackend) AuthenticateProvider(_ context.Context, instanceID domain.
 	}, probe, nil
 }
 
-func (f *fakeBackend) LogoutProvider(_ context.Context, instanceID domain.ProviderInstanceID) (provider.ProbeResult, error) {
+func (f *fakeBackend) LogoutProvider(_ context.Context, instanceID domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	f.mu.Lock()
 	fn := f.logoutFn
 	f.mu.Unlock()
 	if fn != nil {
 		return fn(instanceID)
 	}
-	return provider.ProbeResult{
-		InstanceID:   instanceID,
-		Installed:    true,
-		Available:    false,
-		AuthRequired: true,
+	return provider.LogoutResult{
+		LoggedOut: true,
+		Probe: provider.ProbeResult{
+			InstanceID:   instanceID,
+			Installed:    true,
+			Available:    false,
+			AuthRequired: true,
+		},
 	}, nil
 }
 

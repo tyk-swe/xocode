@@ -348,3 +348,128 @@ func TestLogoutProviderRunsCLIForClaudeWithIsolatedConfigDir(t *testing.T) {
 		t.Fatalf("expected claude logout invoked with CLAUDE_CONFIG_DIR=%s, got %q", claudeDir, string(data))
 	}
 }
+
+func TestBuildProviderLoginPlanAndLogoutForPi(t *testing.T) {
+	t.Setenv("XOCODE_PI_SENTINEL", "daemon-only-pi-secret")
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	secretStore, err := secrets.New(tmp, nil)
+	if err != nil {
+		t.Fatalf("secrets.New: %v", err)
+	}
+	secretVal := "pi-secret-token-must-not-leak"
+	ref, err := secretStore.Put(ctx, secretVal)
+	if err != nil {
+		t.Fatalf("secretStore.Put: %v", err)
+	}
+
+	piCfg := config.ProviderInstanceConfig{
+		Driver:      domain.DriverPi,
+		DisplayName: "Pi",
+		Command:     "pi-acp",
+		Workdir:     tmp,
+		Env: map[string]string{
+			"PI_BASE_URL":     "https://pi.example.test",
+			"LEAKY_API_TOKEN": "raw-pi-token-must-not-leak",
+			"REF_IN_ENV":      "op://vault/item/field",
+		},
+		SecretEnv: map[string]domain.SecretRef{
+			"PI_API_KEY": ref,
+		},
+	}
+
+	plan, err := BuildProviderLoginPlan(ctx, "pi", piCfg, secretStore)
+	if err != nil {
+		t.Fatalf("BuildProviderLoginPlan(pi): %v", err)
+	}
+	if plan.Mode != "cli" {
+		t.Fatalf("expected mode=cli, got %q", plan.Mode)
+	}
+	if plan.Command != "pi" {
+		t.Fatalf("expected legacy pi-acp to resolve to pi, got %q", plan.Command)
+	}
+	if len(plan.Args) != 0 {
+		t.Fatalf("expected no hardcoded pi login subcommand args, got %v", plan.Args)
+	}
+	if strings.TrimSpace(plan.Guidance) == "" {
+		t.Fatalf("expected non-empty guidance for Pi login plan")
+	}
+	if !slices.Contains(plan.Env, "PI_BASE_URL=https://pi.example.test") {
+		t.Fatalf("expected safe PI_BASE_URL in LoginPlan.Env, got %v", plan.Env)
+	}
+	joined := strings.Join(plan.Env, "\n")
+	for _, forbidden := range []string{
+		"XOCODE_PI_SENTINEL",
+		"daemon-only-pi-secret",
+		"PI_API_KEY",
+		secretVal,
+		"LEAKY_API_TOKEN",
+		"raw-pi-token-must-not-leak",
+		"REF_IN_ENV",
+		"op://vault/item/field",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Fatalf("Pi LoginPlan.Env must not leak %q, got %v", forbidden, plan.Env)
+		}
+	}
+
+	legacyWithArgs := piCfg
+	legacyWithArgs.Args = []string{"--legacy-flag"}
+	if _, err := BuildProviderLoginPlan(ctx, "pi-legacy", legacyWithArgs, secretStore); err == nil || !strings.Contains(err.Error(), "pi-acp") {
+		t.Fatalf("expected legacy pi-acp args migration error from BuildProviderLoginPlan, got %v", err)
+	}
+	if _, err := BuildProviderLogoutPlan("pi-legacy", legacyWithArgs); err == nil || !strings.Contains(err.Error(), "pi-acp") {
+		t.Fatalf("expected legacy pi-acp args migration error from BuildProviderLogoutPlan, got %v", err)
+	}
+
+	logoutPlan, err := BuildProviderLogoutPlan("pi", piCfg)
+	if err != nil {
+		t.Fatalf("BuildProviderLogoutPlan(pi): %v", err)
+	}
+	if logoutPlan.Mode != "guidance" {
+		t.Fatalf("expected mode=guidance for Pi logout, got %q", logoutPlan.Mode)
+	}
+	if logoutPlan.Command != "pi" {
+		t.Fatalf("expected legacy pi-acp to resolve to pi in logout plan, got %q", logoutPlan.Command)
+	}
+	if !strings.Contains(logoutPlan.Guidance, "secret_env") {
+		t.Fatalf("expected actionable secret_env guidance for Pi logout, got %q", logoutPlan.Guidance)
+	}
+
+	if runtime.GOOS != "windows" {
+		fakePi := filepath.Join(tmp, "fake-pi")
+		if err := os.WriteFile(fakePi, []byte("#!/bin/sh\necho 'pi 1.0.0'\nexit 0\n"), 0o755); err != nil {
+			t.Fatalf("write fake-pi: %v", err)
+		}
+		enabled := true
+		cfg := config.DefaultConfig(tmp)
+		cfg.Defaults.Provider = "pi-work"
+		cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+			"pi-work": {
+				Driver:  domain.DriverPi,
+				Enabled: &enabled,
+				Command: fakePi,
+			},
+		}
+		if err := config.Save(cfg); err != nil {
+			t.Fatalf("config.Save: %v", err)
+		}
+		a, err := Open(ctx, WithHomeDir(tmp), WithDisableCheckpoints(true))
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		defer func() { _ = a.Close(context.Background()) }()
+
+		res, err := a.LogoutProvider(ctx, "pi-work")
+		if err != nil {
+			t.Fatalf("LogoutProvider(pi-work): %v", err)
+		}
+		if res.LoggedOut {
+			t.Fatalf("expected LoggedOut=false for Pi guidance logout, got %+v", res)
+		}
+		if strings.TrimSpace(res.Guidance) == "" {
+			t.Fatalf("expected non-empty guidance from LogoutProvider(pi-work)")
+		}
+	}
+}

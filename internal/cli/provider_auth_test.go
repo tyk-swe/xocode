@@ -241,3 +241,68 @@ func TestCLIProviderLoginTerminalAuthRequiresConfirmationAndOmitsSecrets(t *test
 		t.Fatalf("expected terminal-auth invoked with arg and without OTHER_SECRET, got %q", string(logged))
 	}
 }
+
+func TestCLIProviderAddHelpValidationAndPiLoginLogout(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+
+	helpOut := mustRunCLI(t, homeDir, nil, "provider", "add", "--help")
+	for _, want := range []string{"claude", "codex", "pi", "acp"} {
+		if !strings.Contains(strings.ToLower(helpOut), want) {
+			t.Fatalf("expected provider add --help to mention %q, got:\n%s", want, helpOut)
+		}
+	}
+
+	_, _, err := runCLI(t, homeDir, nil, "provider", "add", "bad-prov", "--driver", "unknown")
+	if err == nil {
+		t.Fatalf("expected error for invalid --driver")
+	}
+	for _, want := range []string{"claude", "codex", "pi", "acp"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected invalid --driver error to list %q, got %q", want, err.Error())
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	markerPath := filepath.Join(homeDir, "pi-login.log")
+	fakePi := filepath.Join(homeDir, "fake-pi")
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'pi 1.0.0'; exit 0; fi\necho \"args=$*|safe=$PI_SAFE_VAR|secret=$PI_API_KEY\" >> " + markerPath + "\nexit 0\n"
+	if err := os.WriteFile(fakePi, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-pi: %v", err)
+	}
+
+	mustRunCLI(t, homeDir, nil,
+		"provider", "add", "pi-work",
+		"--driver", "pi",
+		"--command", fakePi,
+		"--env", "PI_SAFE_VAR=ok",
+		"--secret-env", "PI_API_KEY=pi-secret-must-not-leak",
+	)
+
+	loginOut, _, err := runCLI(t, homeDir, nil, "provider", "login", "pi-work")
+	if err != nil {
+		t.Fatalf("provider login pi-work: %v", err)
+	}
+	if !strings.Contains(loginOut, "Opening Pi interactively") {
+		t.Fatalf("expected Pi login guidance in output, got:\n%s", loginOut)
+	}
+	loggedBytes, err := os.ReadFile(markerPath)
+	if err != nil {
+		t.Fatalf("read pi-login.log: %v", err)
+	}
+	if strings.TrimSpace(string(loggedBytes)) != "args=|safe=ok|secret=" {
+		t.Fatalf("expected fake-pi invoked with no args, PI_SAFE_VAR=ok, and without PI_API_KEY, got %q", string(loggedBytes))
+	}
+
+	logoutOut, _, err := runCLI(t, homeDir, nil, "provider", "logout", "pi-work")
+	if err != nil {
+		t.Fatalf("provider logout pi-work: %v", err)
+	}
+	if !strings.Contains(logoutOut, "secret_env") {
+		t.Fatalf("expected actionable Pi sign-out guidance, got:\n%s", logoutOut)
+	}
+}

@@ -82,28 +82,29 @@ func isLegacyPiACPBinary(binary string) bool {
 	return base == "pi-acp"
 }
 
-// resolveBinary maps legacy `pi-acp` configs to native `pi` when no legacy
-// pi-acp arguments are configured, or returns a clear migration error if legacy
-// pi-acp arguments exist.
-func (a *Adapter) resolveBinary() (string, error) {
-	bin := strings.TrimSpace(a.cfg.Binary)
+func ResolveBinary(binary string, extraArgs []string) (string, error) {
+	bin := strings.TrimSpace(binary)
 	if bin == "" {
 		return "pi", nil
 	}
 	if isLegacyPiACPBinary(bin) {
-		if len(a.cfg.ExtraArgs) > 0 {
+		if len(extraArgs) > 0 {
 			return "", &provider.AdapterError{
 				Driver: domain.DriverPi,
 				Class:  domain.FailureClassValidationError,
 				Message: fmt.Sprintf(
 					"legacy pi-acp arguments (%s) are not supported by the native Pi RPC driver; update your provider config to use command = \"pi\" without pi-acp arguments",
-					strings.Join(a.cfg.ExtraArgs, " "),
+					strings.Join(extraArgs, " "),
 				),
 			}
 		}
 		return "pi", nil
 	}
 	return bin, nil
+}
+
+func (a *Adapter) resolveBinary() (string, error) {
+	return ResolveBinary(a.cfg.Binary, a.cfg.ExtraArgs)
 }
 
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
