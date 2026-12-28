@@ -177,7 +177,7 @@ Use `--project <id-or-path>` or `--thread <id>` to select the workspace. The def
 xocode pr search [query] [--state <state>] [--limit <n>] [--cursor <n>]
 xocode pr show <pr> [--include body,comments,threads,diff] [--cursor <n>]
 xocode pr diff <pr>
-xocode pr checkout <number-or-url> [--branch <branch>] [--title <title>]
+xocode pr checkout <number-or-url> [--branch <branch>] [--title <title>] [--force-sync]
 xocode pr create --title <title> [--body <text>] [--head <branch>] [--base <branch>] [--draft] [--label <name>]
 xocode pr update <pr> [--title <title>] [--body <text>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
 xocode pr comment <pr> --body <text> [--review-thread <id>]
@@ -207,7 +207,7 @@ xocode git pr-copy [--base <branch>] [--head <ref>] [--project <id-or-path> | --
 
 By default, `xocode git run` stages all changes, commits them, pushes the branch, and opens a pull request. Choose `commit` or `commit_push` to stop earlier. Review local push hooks before retrying with `--allow-push-hooks`.
 
-Use `xocode pr checkout` to open a pull request in a dedicated thread worktree. Run the command again to fast-forward a clean checkout. Both actions are available in the TUI under `/prs`.
+Use `xocode pr checkout` to open a pull request in a dedicated thread worktree. Run the command again to fast-forward a clean checkout or sync after a remote force-push, and pass `--force-sync` to reset a clean worktree that has local commits. Both actions are available in the TUI under `/prs`.
 
 See [Pull requests, checks and issues](./source-control.md).
 

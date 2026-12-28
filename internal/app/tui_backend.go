@@ -588,6 +588,9 @@ func (b *TUIBackend) RunStackedGitAction(ctx context.Context, in forge.StackedGi
 }
 
 func (b *TUIBackend) CheckoutPullRequest(ctx context.Context, in forge.PRCheckoutRequest) (forge.PRCheckoutResult, error) {
+	if in.Source == "" {
+		in.Source = domain.CreationSourceTUI
+	}
 	return b.app.CheckoutPullRequest(ctx, in)
 }
 

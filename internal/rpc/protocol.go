@@ -144,6 +144,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 				return out.Value, forge.ErrPushHooksApprovalRequired
 			}
 			return out.Value, fmt.Errorf("%w: %s", forge.ErrPushHooksApprovalRequired, msg)
+		case "pr_force_sync_required":
+			msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPRForceSyncRequired.Error()), ": ")
+			if msg == "" {
+				return out.Value, forge.ErrPRForceSyncRequired
+			}
+			return out.Value, fmt.Errorf("%w: %s", forge.ErrPRForceSyncRequired, msg)
 		}
 		return out.Value, errors.New(out.Error)
 	}

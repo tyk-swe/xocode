@@ -409,6 +409,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "already_exists"
 			case errors.Is(err, forge.ErrPushHooksApprovalRequired):
 				result.Code = "push_hooks_approval_required"
+			case errors.Is(err, forge.ErrPRForceSyncRequired):
+				result.Code = "pr_force_sync_required"
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")

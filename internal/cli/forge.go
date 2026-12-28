@@ -212,6 +212,7 @@ func newPRCmd(st *rootState) *cobra.Command {
 
 func newPRCheckoutCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
 	var title, branch string
+	var forceSync bool
 	cmd := &cobra.Command{
 		Use:   "checkout <number-or-url>",
 		Short: prSubcommandShort["checkout"],
@@ -223,10 +224,11 @@ func newPRCheckoutCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
 					return err
 				}
 				res, err := a.CheckoutPullRequest(ctx, forge.PRCheckoutRequest{
-					Target: target,
-					PR:     args[0],
-					Title:  title,
-					Branch: branch,
+					Target:    target,
+					PR:        args[0],
+					Title:     title,
+					Branch:    branch,
+					ForceSync: forceSync,
 				})
 				if err != nil {
 					return err
@@ -252,6 +254,7 @@ func newPRCheckoutCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&title, "title", "", "Custom title for the created thread")
 	cmd.Flags().StringVar(&branch, "branch", "", "Local branch name to check out")
+	cmd.Flags().BoolVar(&forceSync, "force-sync", false, "Reset a clean PR worktree to the fetched remote head even if local commits exist")
 	return cmd
 }
 
