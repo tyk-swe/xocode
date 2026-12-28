@@ -61,19 +61,36 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					if p.Enabled && p.Available {
 						hasAvailableProvider = true
 					}
-					detail := ""
+					var meta []string
 					if p.Version != "" {
-						detail = " (" + p.Version + ")"
-					} else if p.Error != "" {
-						detail = " (" + strings.ReplaceAll(strings.TrimSpace(p.Error), "\n", " ") + ")"
+						meta = append(meta, p.Version)
+					}
+					if p.Compatibility != "" {
+						meta = append(meta, "compatibility="+string(p.Compatibility))
+					}
+					if len(meta) == 0 && p.Error != "" {
+						meta = append(meta, strings.ReplaceAll(strings.TrimSpace(p.Error), "\n", " "))
+					}
+					detail := ""
+					if len(meta) > 0 {
+						detail = " (" + strings.Join(meta, ", ") + ")"
 					}
 					fmt.Fprintf(out, "  - %s [%s]: %s%s\n", p.InstanceID, p.Driver, providerProbeStatus(p.Enabled, p.Installed, p.Available), detail)
+					if p.PolicyDetail != "" && (p.Compatibility != "" && p.Compatibility != "supported") {
+						fmt.Fprintf(out, "      policy: %s\n", p.PolicyDetail)
+					}
+					if p.Remediation != "" {
+						fmt.Fprintf(out, "      remediation: %s\n", p.Remediation)
+					}
+					if p.PackageManagerHint != "" && !strings.Contains(p.Remediation, p.PackageManagerHint) {
+						fmt.Fprintf(out, "      hint: %s\n", p.PackageManagerHint)
+					}
 				}
 				if !hasAvailableProvider {
 					fmt.Fprintln(out, "  No enabled providers are currently available. Next steps:")
+					fmt.Fprintln(out, "    - Install a vendor CLI:    xocode provider install claude|codex|pi")
 					fmt.Fprintln(out, "    - Install an ACP agent:    xocode provider install <agent-id> (list with `xocode provider registry`)")
 					fmt.Fprintln(out, "    - Add a custom ACP agent:  xocode provider add-acp <id> --command <cmd>")
-					fmt.Fprintln(out, "    - Or install Claude Code (`claude`) or Codex (`codex`) on your PATH")
 				}
 
 				fmt.Fprintf(out, "Unused Checkpoints: %d\n", len(report.OrphanCheckpointRefs))

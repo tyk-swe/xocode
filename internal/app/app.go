@@ -51,6 +51,7 @@ type openConfig struct {
 	httpClient         *http.Client
 	forgeClient        forge.Client
 	acpRegistry        *acpregistry.Client
+	vendorUpgrader     *provider.UpgradeCoordinator
 	onePassword        secrets.OnePassword
 	sshTunnelOpener    SSHTunnelOpener
 }
@@ -165,6 +166,7 @@ type App struct {
 	keepAwake       *service.KeepAwake
 	monitor         *hostMonitor
 	acpRegistry     acpregistry.Client
+	autoUpdater     *providerAutoUpdater
 	sshTunnels      *sshTunnelPool
 	peerHTTPClients *peerHTTPClientPool
 
@@ -360,6 +362,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.notices = newNoticeHub()
 	a.keepAwake = service.NewKeepAwake(cfg.Diagnostics.KeepAwakeEnabled(), nil)
 	a.monitor = newHostMonitor(cfg.HomeDir, st, a.keepAwake, a.notices)
+	a.autoUpdater = newProviderAutoUpdater(a, oc.vendorUpgrader)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, a.serveTools)
 	if err != nil {
@@ -375,6 +378,9 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.worktreeCleanup.Start(context.Background())
 	if cfg.Diagnostics.PruneIntervalHours > 0 {
 		a.pruner.Start(context.Background())
+	}
+	if cfg.ProviderUpdates.AutoUpdate {
+		a.autoUpdater.Start(context.Background())
 	}
 	a.monitor.Start(context.Background())
 	a.secrets.StartSweeper(context.Background(), 0)
@@ -405,6 +411,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.pruner != nil {
 			a.pruner.Close()
+		}
+		if a.autoUpdater != nil {
+			a.autoUpdater.Close()
 		}
 		if a.monitor != nil {
 			a.monitor.Close()

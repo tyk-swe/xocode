@@ -381,10 +381,21 @@ func doctorProvidersSection(report DoctorReport) statusSection {
 		if p.Version != "" {
 			parts = append(parts, p.Version)
 		}
+		if p.Compatibility != "" {
+			parts = append(parts, string(p.Compatibility))
+		}
 		if p.ExecutablePath != "" {
 			parts = append(parts, p.ExecutablePath)
 		}
-		if p.Error != "" {
+		if p.PolicyDetail != "" && p.Compatibility != "" && p.Compatibility != "supported" {
+			parts = append(parts, p.PolicyDetail)
+		}
+		if p.Remediation != "" {
+			parts = append(parts, p.Remediation)
+		} else if p.PackageManagerHint != "" {
+			parts = append(parts, p.PackageManagerHint)
+		}
+		if p.Error != "" && p.Remediation == "" {
 			parts = append(parts, p.Error)
 		}
 		rows = append(rows, statusRow{

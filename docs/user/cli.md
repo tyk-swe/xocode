@@ -271,6 +271,8 @@ xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <
                                              [--agent-env K=V ...] [--workdir <dir>]
 xocode provider registry
 xocode provider install <agent-id> [-q]
+xocode provider updates
+xocode provider upgrade [agent-id] [--all] [-q]
 xocode provider remove <id>                  (aliases: rm, delete)
 xocode provider enable <id>
 xocode provider disable <id>

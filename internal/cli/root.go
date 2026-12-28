@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type Option func(*cliConfig)
@@ -50,6 +51,7 @@ type cliConfig struct {
 	tuiRunner        TUIRunner
 	interactiveCheck InteractiveCheck
 	acpRegistry      acpregistry.Client
+	vendorUpgrader   *provider.UpgradeCoordinator
 	triageLookPath   TriageLookPath
 	triageLauncher   TriageLauncher
 }
@@ -85,6 +87,12 @@ func WithTUIRunner(fn TUIRunner) Option {
 func WithACPRegistry(client acpregistry.Client) Option {
 	return func(c *cliConfig) {
 		c.acpRegistry = client
+	}
+}
+
+func WithVendorUpgrader(coord *provider.UpgradeCoordinator) Option {
+	return func(c *cliConfig) {
+		c.vendorUpgrader = coord
 	}
 }
 

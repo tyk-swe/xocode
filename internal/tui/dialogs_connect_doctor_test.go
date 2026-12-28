@@ -796,3 +796,34 @@ func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {
 	m = sendKey(t, m, press('c', tea.ModAlt))
 	assertScreen(t, m, []string{"Connect provider", "Demo Agent"}, nil)
 }
+
+func TestDoctorDialogDisplaysProviderCompatibilityAndRemediation(t *testing.T) {
+	t.Parallel()
+
+	section := doctorProvidersSection(DoctorReport{
+		Providers: []DoctorProviderSummary{
+			{
+				InstanceID:         "claude",
+				Driver:             domain.DriverClaude,
+				DisplayName:        "Claude Code",
+				Enabled:            true,
+				Installed:          true,
+				Available:          false,
+				Version:            "0.5.0 (Claude Code)",
+				Compatibility:      provider.CompatibilityUnsupported,
+				PolicyDetail:       "Claude CLI 0.5.0 is unsupported",
+				Remediation:        "Run `xocode provider upgrade claude` to upgrade.",
+				PackageManagerHint: "Homebrew install detected; run `brew update && brew upgrade claude-code`.",
+			},
+		},
+	})
+	if len(section.rows) == 0 {
+		t.Fatal("expected provider rows in doctor section")
+	}
+	got := section.rows[0].value
+	for _, want := range []string{"unsupported", "Claude CLI 0.5.0 is unsupported", "xocode provider upgrade claude"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in TUI doctor provider row %q", want, got)
+		}
+	}
+}

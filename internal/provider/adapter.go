@@ -156,20 +156,24 @@ type LoginPlan struct {
 	AuthMethods []AuthMethodInfo          `json:"authMethods,omitempty"`
 }
 type ProbeResult struct {
-	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`
-	Driver         domain.ProviderDriverKind   `json:"driver"`
-	DisplayName    string                      `json:"displayName"`
-	Installed      bool                        `json:"installed"`
-	Available      bool                        `json:"available"`
-	AuthRequired   bool                        `json:"authRequired,omitempty"`
-	AuthMethods    []AuthMethodInfo            `json:"authMethods,omitempty"`
-	ExecutablePath string                      `json:"executablePath,omitempty"`
-	Version        string                      `json:"version,omitempty"`
-	DefaultModel   string                      `json:"defaultModel,omitempty"`
-	Models         []ModelInfo                 `json:"models,omitempty"`
-	Capabilities   domain.ProviderCapabilities `json:"capabilities"`
-	Detail         string                      `json:"detail,omitempty"`
-	Error          string                      `json:"error,omitempty"`
+	InstanceID         domain.ProviderInstanceID   `json:"instanceId"`
+	Driver             domain.ProviderDriverKind   `json:"driver"`
+	DisplayName        string                      `json:"displayName"`
+	Installed          bool                        `json:"installed"`
+	Available          bool                        `json:"available"`
+	AuthRequired       bool                        `json:"authRequired,omitempty"`
+	AuthMethods        []AuthMethodInfo            `json:"authMethods,omitempty"`
+	ExecutablePath     string                      `json:"executablePath,omitempty"`
+	Version            string                      `json:"version,omitempty"`
+	Compatibility      CompatibilityStatus         `json:"compatibility,omitempty"`
+	PolicyDetail       string                      `json:"policyDetail,omitempty"`
+	Remediation        string                      `json:"remediation,omitempty"`
+	PackageManagerHint string                      `json:"packageManagerHint,omitempty"`
+	DefaultModel       string                      `json:"defaultModel,omitempty"`
+	Models             []ModelInfo                 `json:"models,omitempty"`
+	Capabilities       domain.ProviderCapabilities `json:"capabilities"`
+	Detail             string                      `json:"detail,omitempty"`
+	Error              string                      `json:"error,omitempty"`
 }
 
 type RuntimePolicy struct {

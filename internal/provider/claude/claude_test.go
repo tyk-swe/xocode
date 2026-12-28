@@ -45,6 +45,10 @@ func TestHelperProcess(t *testing.T) {
 			fmt.Fprintln(os.Stderr, "broken claude binary")
 			os.Exit(1)
 		}
+		if v := os.Getenv("XOCODE_CLAUDE_FAKE_VERSION"); v != "" {
+			fmt.Println(v)
+			return
+		}
 		fmt.Println("2.1.305 (Claude Code)")
 		return
 	}
@@ -3559,4 +3563,57 @@ func TestStartTurnResolvesEnvWithoutHoldingSessionLockAndHonorsCancel(t *testing
 			t.Fatal("StartTurn did not return after RevealSecret unblocked")
 		}
 	})
+}
+
+func TestClaudeOpenSessionGatesIncompatibleCLIVersions(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		wantErr bool
+	}{
+		{name: "unsupported version fails fast", version: "0.5.0 (Claude Code)", wantErr: true},
+		{name: "broken version fails fast", version: "2.0.0 (Claude Code)", wantErr: true},
+		{name: "graceful version allowed", version: "1.5.0 (Claude Code)", wantErr: false},
+		{name: "supported version allowed", version: "2.1.305 (Claude Code)", wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := NewAdapter(Config{
+				Binary:    exe,
+				ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+				Env:       append(os.Environ(), "GO_WANT_CLAUDE_HELPER=1", "XOCODE_CLAUDE_FAKE_VERSION="+tc.version),
+			})
+			sess, openErr := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+				ThreadID: domain.NewThreadID(),
+				RuntimePolicy: provider.RuntimePolicy{
+					Cwd: t.TempDir(),
+				},
+			})
+			if tc.wantErr {
+				if openErr == nil {
+					_ = sess.Close(context.Background())
+					t.Fatalf("expected OpenSession error for version %q", tc.version)
+				}
+				var adapterErr *provider.AdapterError
+				if !errors.As(openErr, &adapterErr) || adapterErr.Code != provider.FailureIncompatibleCLIVersion || !adapterErr.RefusedBeforePrompt {
+					t.Fatalf("expected incompatible_cli_version AdapterError with RefusedBeforePrompt, got %#v", openErr)
+				}
+				if !strings.Contains(openErr.Error(), "xocode provider upgrade claude") {
+					t.Fatalf("expected upgrade guidance in error, got %q", openErr.Error())
+				}
+				return
+			}
+			if openErr != nil {
+				t.Fatalf("expected OpenSession to succeed for %q, got %v", tc.version, openErr)
+			}
+			_ = sess.Close(context.Background())
+		})
+	}
 }

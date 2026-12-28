@@ -164,90 +164,8 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
-func isDigitsOnly(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-func isSemverIdentChar(b byte) bool {
-	return (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-'
-}
-
-func isValidSemverIdent(s string, rejectNumericLeadingZero bool) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		if !isSemverIdentChar(s[i]) {
-			return false
-		}
-	}
-	if rejectNumericLeadingZero && isDigitsOnly(s) && len(s) > 1 && s[0] == '0' {
-		return false
-	}
-	return true
-}
-
-func isStrictSemverToken(token string) bool {
-	tok := strings.TrimPrefix(strings.TrimSpace(token), "v")
-	if tok == "" {
-		return false
-	}
-	coreAndPre := tok
-	if beforeBuild, build, hasBuild := strings.Cut(tok, "+"); hasBuild {
-		if build == "" || strings.Contains(build, "+") {
-			return false
-		}
-		for _, ident := range strings.Split(build, ".") {
-			if !isValidSemverIdent(ident, false) {
-				return false
-			}
-		}
-		coreAndPre = beforeBuild
-	}
-	core := coreAndPre
-	if beforePre, pre, hasPre := strings.Cut(coreAndPre, "-"); hasPre {
-		if pre == "" {
-			return false
-		}
-		for _, ident := range strings.Split(pre, ".") {
-			if !isValidSemverIdent(ident, true) {
-				return false
-			}
-		}
-		core = beforePre
-	}
-	parts := strings.Split(core, ".")
-	if len(parts) != 3 {
-		return false
-	}
-	for _, part := range parts {
-		if !isDigitsOnly(part) || (len(part) > 1 && part[0] == '0') {
-			return false
-		}
-	}
-	return true
-}
-
-func hasValidCodexSemver(version string) bool {
-	for _, field := range strings.Fields(version) {
-		cleaned := strings.Trim(field, "(),;[]")
-		if isStrictSemverToken(cleaned) {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
-	res := provider.ProbeCLI(ctx, provider.ProbeCLISpec{
+func (a *Adapter) probeSpec() provider.ProbeCLISpec {
+	return provider.ProbeCLISpec{
 		InstanceID:   a.cfg.InstanceID,
 		Driver:       domain.DriverCodex,
 		DisplayName:  a.cfg.DisplayName,
@@ -259,14 +177,12 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 		Models:       a.cfg.Models,
 		Curated:      CuratedModels(),
 		Capabilities: a.Capabilities(),
-	})
-	if !res.Available {
-		return res
 	}
-	if !hasValidCodexSemver(res.Version) {
-		res.Available = false
-		res.Detail = "Codex CLI version output is unrecognized"
-		res.Error = fmt.Sprintf("unrecognized codex --version output: %q", res.Version)
+}
+
+func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
+	res := provider.ProbeCLI(ctx, a.probeSpec())
+	if !res.Available {
 		return res
 	}
 	helpArgs := append(buildAppServerArgs(a.cfg.Args, a.cfg.ExtraArgs), "--help")
@@ -280,6 +196,9 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 }
 
 func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	if err := provider.ValidateSessionCompatibility(ctx, a.probeSpec()); err != nil {
+		return nil, err
+	}
 	sessionID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)

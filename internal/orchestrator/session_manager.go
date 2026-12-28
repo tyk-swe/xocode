@@ -78,6 +78,23 @@ func (m *SessionManager) GetByThread(threadID domain.ThreadID) (provider.Session
 	return ms.handle, true
 }
 
+func (m *SessionManager) HasActiveProvider(id domain.ProviderInstanceID, driver domain.ProviderDriverKind) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, ms := range m.bySession {
+		if ms == nil || ms.closed {
+			continue
+		}
+		if id != "" && ms.instanceID == id {
+			return true
+		}
+		if driver != "" && ms.handle != nil && ms.handle.Driver() == driver {
+			return true
+		}
+	}
+	return false
+}
+
 func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provider.RuntimePolicy, model string) bool {
 	if ms.closed || ms.instanceID != adapter.InstanceID() || ms.policy.Cwd != policy.Cwd || !slices.Equal(ms.policy.AdditionalDirs, policy.AdditionalDirs) {
 		return false

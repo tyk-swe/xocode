@@ -14,6 +14,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usererr"
@@ -34,15 +35,19 @@ type DoctorGitStatus struct {
 }
 
 type DoctorProviderSummary struct {
-	InstanceID     domain.ProviderInstanceID `json:"instanceId"`
-	Driver         domain.ProviderDriverKind `json:"driver"`
-	DisplayName    string                    `json:"displayName"`
-	Enabled        bool                      `json:"enabled"`
-	Installed      bool                      `json:"installed"`
-	Available      bool                      `json:"available"`
-	Version        string                    `json:"version,omitempty"`
-	ExecutablePath string                    `json:"executablePath,omitempty"`
-	Error          string                    `json:"error,omitempty"`
+	InstanceID         domain.ProviderInstanceID    `json:"instanceId"`
+	Driver             domain.ProviderDriverKind    `json:"driver"`
+	DisplayName        string                       `json:"displayName"`
+	Enabled            bool                         `json:"enabled"`
+	Installed          bool                         `json:"installed"`
+	Available          bool                         `json:"available"`
+	Version            string                       `json:"version,omitempty"`
+	Compatibility      provider.CompatibilityStatus `json:"compatibility,omitempty"`
+	PolicyDetail       string                       `json:"policyDetail,omitempty"`
+	Remediation        string                       `json:"remediation,omitempty"`
+	PackageManagerHint string                       `json:"packageManagerHint,omitempty"`
+	ExecutablePath     string                       `json:"executablePath,omitempty"`
+	Error              string                       `json:"error,omitempty"`
 }
 
 type DoctorFixSummary struct {
@@ -269,15 +274,19 @@ func (a *App) doctorProviderSummaries(ctx context.Context, configured map[domain
 	for _, p := range probes {
 		seen[p.InstanceID] = struct{}{}
 		summaries = append(summaries, DoctorProviderSummary{
-			InstanceID:     p.InstanceID,
-			Driver:         p.Driver,
-			DisplayName:    cmp.Or(strings.TrimSpace(p.DisplayName), string(p.InstanceID)),
-			Enabled:        true,
-			Installed:      p.Installed,
-			Available:      p.Available,
-			Version:        p.Version,
-			ExecutablePath: p.ExecutablePath,
-			Error:          p.Error,
+			InstanceID:         p.InstanceID,
+			Driver:             p.Driver,
+			DisplayName:        cmp.Or(strings.TrimSpace(p.DisplayName), string(p.InstanceID)),
+			Enabled:            true,
+			Installed:          p.Installed,
+			Available:          p.Available,
+			Version:            p.Version,
+			Compatibility:      p.Compatibility,
+			PolicyDetail:       p.PolicyDetail,
+			Remediation:        p.Remediation,
+			PackageManagerHint: p.PackageManagerHint,
+			ExecutablePath:     p.ExecutablePath,
+			Error:              p.Error,
 		})
 	}
 	for id, cfgProv := range configured {
@@ -313,15 +322,19 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 	providers := make([]tui.DoctorProviderSummary, len(report.Providers))
 	for i, p := range report.Providers {
 		providers[i] = tui.DoctorProviderSummary{
-			InstanceID:     p.InstanceID,
-			Driver:         p.Driver,
-			DisplayName:    p.DisplayName,
-			Enabled:        p.Enabled,
-			Installed:      p.Installed,
-			Available:      p.Available,
-			Version:        p.Version,
-			ExecutablePath: p.ExecutablePath,
-			Error:          p.Error,
+			InstanceID:         p.InstanceID,
+			Driver:             p.Driver,
+			DisplayName:        p.DisplayName,
+			Enabled:            p.Enabled,
+			Installed:          p.Installed,
+			Available:          p.Available,
+			Version:            p.Version,
+			Compatibility:      p.Compatibility,
+			PolicyDetail:       p.PolicyDetail,
+			Remediation:        p.Remediation,
+			PackageManagerHint: p.PackageManagerHint,
+			ExecutablePath:     p.ExecutablePath,
+			Error:              p.Error,
 		}
 	}
 	orphans := make([]tui.OrphanCheckpointRef, len(report.OrphanCheckpointRefs))

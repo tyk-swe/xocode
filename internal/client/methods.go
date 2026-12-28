@@ -191,6 +191,13 @@ func (c *Client) ProbeProviders(ctx context.Context) ([]provider.ProbeResult, er
 	return rpc.ProbeProviders.Invoke(ctx, c, rpc.Empty{})
 }
 
+func (c *Client) ProviderHasActiveTurns(ctx context.Context, id domain.ProviderInstanceID, driver domain.ProviderDriverKind) (bool, error) {
+	return rpc.ProviderHasActiveTurns.Invoke(ctx, c, rpc.ProviderActiveTurnsInput{
+		InstanceID: id,
+		Driver:     driver,
+	})
+}
+
 func (c *Client) RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	return rpc.RegenerateThreadTitle.Invoke(ctx, c, threadID)
 }

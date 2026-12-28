@@ -112,6 +112,13 @@ const OpenWorkflowAsks Method[domain.WorkflowRunID, []domain.WorkflowAsk] = "Ope
 const ProbeProvider Method[domain.ProviderInstanceID, provider.ProbeResult] = "ProbeProvider"
 const ProviderCatalog Method[Empty, []provider.ProbeResult] = "ProviderCatalog"
 const ProbeProviders Method[Empty, []provider.ProbeResult] = "ProbeProviders"
+
+type ProviderActiveTurnsInput struct {
+	InstanceID domain.ProviderInstanceID `json:"instanceId,omitempty"`
+	Driver     domain.ProviderDriverKind `json:"driver,omitempty"`
+}
+
+const ProviderHasActiveTurns Method[ProviderActiveTurnsInput, bool] = "ProviderHasActiveTurns"
 const RegenerateThreadTitle Method[domain.ThreadID, domain.ThreadProjection] = "RegenerateThreadTitle"
 
 type RegisterProjectInput struct {

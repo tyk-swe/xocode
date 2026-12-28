@@ -155,8 +155,8 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
-func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
-	return provider.ProbeCLI(ctx, provider.ProbeCLISpec{
+func (a *Adapter) probeSpec() provider.ProbeCLISpec {
+	return provider.ProbeCLISpec{
 		InstanceID:   a.cfg.InstanceID,
 		Driver:       domain.DriverClaude,
 		DisplayName:  a.cfg.DisplayName,
@@ -168,10 +168,17 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 		Models:       a.cfg.Models,
 		Curated:      CuratedModels(),
 		Capabilities: a.Capabilities(),
-	})
+	}
 }
 
-func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
+	return provider.ProbeCLI(ctx, a.probeSpec())
+}
+
+func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+	if err := provider.ValidateSessionCompatibility(ctx, a.probeSpec()); err != nil {
+		return nil, err
+	}
 	sessionID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
 	now := time.Now().UTC()
 	cwd := provider.CanonicalizeCWD(input.RuntimePolicy.Cwd)

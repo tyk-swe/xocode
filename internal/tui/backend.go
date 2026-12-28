@@ -250,15 +250,19 @@ type DoctorGitStatus struct {
 }
 
 type DoctorProviderSummary struct {
-	InstanceID     domain.ProviderInstanceID `json:"instanceId"`
-	Driver         domain.ProviderDriverKind `json:"driver"`
-	DisplayName    string                    `json:"displayName"`
-	Enabled        bool                      `json:"enabled"`
-	Installed      bool                      `json:"installed"`
-	Available      bool                      `json:"available"`
-	Version        string                    `json:"version,omitempty"`
-	ExecutablePath string                    `json:"executablePath,omitempty"`
-	Error          string                    `json:"error,omitempty"`
+	InstanceID         domain.ProviderInstanceID    `json:"instanceId"`
+	Driver             domain.ProviderDriverKind    `json:"driver"`
+	DisplayName        string                       `json:"displayName"`
+	Enabled            bool                         `json:"enabled"`
+	Installed          bool                         `json:"installed"`
+	Available          bool                         `json:"available"`
+	Version            string                       `json:"version,omitempty"`
+	Compatibility      provider.CompatibilityStatus `json:"compatibility,omitempty"`
+	PolicyDetail       string                       `json:"policyDetail,omitempty"`
+	Remediation        string                       `json:"remediation,omitempty"`
+	PackageManagerHint string                       `json:"packageManagerHint,omitempty"`
+	ExecutablePath     string                       `json:"executablePath,omitempty"`
+	Error              string                       `json:"error,omitempty"`
 }
 
 type DoctorFixSummary struct {

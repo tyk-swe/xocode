@@ -172,6 +172,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ProbeProviders, func(ctx context.Context, in rpc.Empty) ([]provider.ProbeResult, error) {
 		return a.ProbeProviders(ctx), nil
 	})
+	handle(mux, rpc.ProviderHasActiveTurns, func(ctx context.Context, in rpc.ProviderActiveTurnsInput) (bool, error) {
+		return a.HasActiveProviderTurns(ctx, in.InstanceID, in.Driver), nil
+	})
 	handle(mux, rpc.RegenerateThreadTitle, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
 		return a.RegenerateThreadTitle(ctx, in)
 	})

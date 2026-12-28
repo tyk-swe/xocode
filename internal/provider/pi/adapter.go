@@ -191,6 +191,21 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
+func (a *Adapter) probeSpec(binary string) provider.ProbeCLISpec {
+	return provider.ProbeCLISpec{
+		InstanceID:   a.cfg.InstanceID,
+		Driver:       domain.DriverPi,
+		DisplayName:  a.cfg.DisplayName,
+		CLIName:      "Pi",
+		Binary:       binary,
+		ExtraArgs:    a.cfg.ExtraArgs,
+		Env:          a.cfg.Env,
+		DefaultModel: a.cfg.DefaultModel,
+		Models:       a.cfg.Models,
+		Capabilities: a.Capabilities(),
+	}
+}
+
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	binary, err := a.resolveBinary()
 	if err != nil {
@@ -202,19 +217,8 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 			Error:        err.Error(),
 		}
 	}
-	res := provider.ProbeCLI(ctx, provider.ProbeCLISpec{
-		InstanceID:   a.cfg.InstanceID,
-		Driver:       domain.DriverPi,
-		DisplayName:  a.cfg.DisplayName,
-		CLIName:      "Pi",
-		Binary:       binary,
-		ExtraArgs:    a.cfg.ExtraArgs,
-		Env:          a.cfg.Env,
-		DefaultModel: a.cfg.DefaultModel,
-		Models:       a.cfg.Models,
-		Capabilities: a.Capabilities(),
-	})
-	if isLegacyPiACPBinary(a.cfg.Binary) && res.Installed {
+	res := provider.ProbeCLI(ctx, a.probeSpec(binary))
+	if isLegacyPiACPBinary(a.cfg.Binary) && res.Installed && res.Available {
 		res.Detail = "Using native Pi RPC mode (migrated from legacy pi-acp config)"
 	}
 	return res
@@ -284,9 +288,12 @@ func splitPiModelID(model string) (string, string) {
 	return "", model
 }
 
-func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
 	binary, err := a.resolveBinary()
 	if err != nil {
+		return nil, err
+	}
+	if err := provider.ValidateSessionCompatibility(ctx, a.probeSpec(binary)); err != nil {
 		return nil, err
 	}
 	sessionID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())

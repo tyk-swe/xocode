@@ -2,18 +2,22 @@ package cli
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"io"
 	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
+	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type registryAgentEntry struct {
@@ -22,6 +26,21 @@ type registryAgentEntry struct {
 	Version     string           `json:"version"`
 	Description string           `json:"description,omitempty"`
 	InstallsAs  acpregistry.Kind `json:"installsAs,omitempty"`
+}
+
+type providerUpdateEntry struct {
+	ID                  string                       `json:"id"`
+	Name                string                       `json:"name"`
+	Driver              domain.ProviderDriverKind    `json:"driver,omitempty"`
+	InstalledVersion    string                       `json:"installedVersion,omitempty"`
+	LatestVersion       string                       `json:"latestVersion"`
+	UpdateAvailable     bool                         `json:"updateAvailable"`
+	Kind                acpregistry.Kind             `json:"kind,omitempty"`
+	Compatibility       provider.CompatibilityStatus `json:"compatibility,omitempty"`
+	LatestCompatibility provider.CompatibilityStatus `json:"latestCompatibility,omitempty"`
+	BlockedReason       string                       `json:"blockedReason,omitempty"`
+	PackageManagerHint  string                       `json:"packageManagerHint,omitempty"`
+	CheckError          string                       `json:"checkError,omitempty"`
 }
 
 func newProviderRegistryCmd(st *rootState) *cobra.Command {
@@ -55,12 +74,84 @@ func newProviderRegistryCmd(st *rootState) *cobra.Command {
 	}
 }
 
+func (st *rootState) vendorUpgradeCoordinator(homeDir string) *provider.UpgradeCoordinator {
+	if st.cfg.vendorUpgrader != nil {
+		if strings.TrimSpace(st.cfg.vendorUpgrader.HomeDir) == "" {
+			st.cfg.vendorUpgrader.HomeDir = homeDir
+		}
+		if st.cfg.vendorUpgrader.ActiveTurns == nil {
+			st.cfg.vendorUpgrader.ActiveTurns = st.vendorActiveTurnChecker(homeDir)
+		}
+		return st.cfg.vendorUpgrader
+	}
+	coord := provider.NewUpgradeCoordinator(homeDir, st.cfg.acpRegistry.HTTP)
+	coord.ActiveTurns = st.vendorActiveTurnChecker(homeDir)
+	return coord
+}
+
+func (st *rootState) vendorActiveTurnChecker(homeDir string) provider.ActiveTurnChecker {
+	return func(ctx context.Context, id domain.ProviderInstanceID, driver domain.ProviderDriverKind) (bool, error) {
+		if st.cfg.hasCustomConnect && st.cfg.connect != nil {
+			c, cleanup, err := st.cfg.connect(ctx, homeDir)
+			if err != nil {
+				return false, nil
+			}
+			if cleanup != nil {
+				defer cleanup()
+			}
+			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			busy, checkErr := c.ProviderHasActiveTurns(checkCtx, id, driver)
+			if checkErr != nil {
+				return false, nil
+			}
+			return busy, nil
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		c, err := client.Dial(checkCtx, homeDir)
+		if err != nil || c == nil {
+			return false, nil
+		}
+		defer c.Close()
+		busy, checkErr := c.ProviderHasActiveTurns(checkCtx, id, driver)
+		if checkErr != nil {
+			return false, nil
+		}
+		return busy, nil
+	}
+}
+
+func vendorLifecycleRequestFor(id domain.ProviderInstanceID, pcfg config.ProviderInstanceConfig, spec provider.VendorCLISpec) provider.VendorLifecycleRequest {
+	return provider.VendorLifecycleRequest{
+		InstanceID:     cmp.Or(id, spec.InstanceID),
+		Spec:           spec,
+		Binary:         cmp.Or(strings.TrimSpace(pcfg.Command), spec.Binary),
+		ExtraArgs:      slices.Clone(pcfg.Args),
+		UpgradeCommand: slices.Clone(pcfg.UpgradeCommand),
+	}
+}
+
+func resolveVendorTarget(cfg config.Config, targetID string) (domain.ProviderInstanceID, config.ProviderInstanceConfig, provider.VendorCLISpec, bool) {
+	id := domain.ProviderInstanceID(strings.TrimSpace(targetID))
+	if existing, ok := cfg.Providers[id]; ok {
+		if spec, isVendor := provider.VendorCLISpecByDriver(existing.Driver); isVendor {
+			return id, existing, spec, true
+		}
+	}
+	if spec, ok := provider.VendorCLISpecByID(targetID); ok {
+		existing := cfg.Providers[spec.InstanceID]
+		return spec.InstanceID, existing, spec, true
+	}
+	return "", config.ProviderInstanceConfig{}, provider.VendorCLISpec{}, false
+}
+
 func newProviderInstallCmd(st *rootState) *cobra.Command {
 	var quietFlag bool
 
 	cmd := &cobra.Command{
 		Use:   "install <agent-id>",
-		Short: "Install an agent from the ACP registry and add it as an ACP provider in config.toml",
+		Short: "Install a vendor CLI (claude, codex, pi) or an ACP registry agent and configure it in config.toml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
@@ -72,14 +163,20 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
+
+			rawTarget := strings.TrimSpace(args[0])
+			if spec, isVendor := provider.VendorCLISpecByID(rawTarget); isVendor {
+				return runVendorInstall(ctx, st, cmd, homeDir, spec, quietFlag)
+			}
+
 			st.writeStatus(cmd, quietFlag, "Fetching ACP registry index...")
 			idx, err := st.cfg.acpRegistry.Index(ctx)
 			if err != nil {
 				return err
 			}
-			agent, ok := idx.Agent(strings.TrimSpace(args[0]))
+			agent, ok := idx.Agent(rawTarget)
 			if !ok {
-				return fmt.Errorf("the ACP registry has no agent %q (run `xocode provider registry` to list them)", args[0])
+				return fmt.Errorf("the ACP registry has no agent %q (run `xocode provider registry` to list them, or install a vendor CLI: claude, codex, pi)", args[0])
 			}
 			platform := acpregistry.HostPlatform()
 			if kind, _ := agent.Kind(platform); kind == acpregistry.KindBinary {
@@ -130,6 +227,51 @@ func newProviderInstallCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+func runVendorInstall(ctx context.Context, st *rootState, cmd *cobra.Command, homeDir string, spec provider.VendorCLISpec, quietFlag bool) error {
+	cfg, err := config.LoadFromDir(homeDir)
+	if err != nil {
+		return err
+	}
+	existing := cfg.Providers[spec.InstanceID]
+	st.writeStatus(cmd, quietFlag, "Installing %s CLI...", spec.DisplayName)
+	coord := st.vendorUpgradeCoordinator(homeDir)
+	res, err := coord.Install(ctx, vendorLifecycleRequestFor(spec.InstanceID, existing, spec))
+	if err != nil {
+		return err
+	}
+
+	var entry config.ProviderInstanceConfig
+	savedCfg, err := mutateConfig(cmd, homeDir, func(next *config.Config) error {
+		if next.Providers == nil {
+			next.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+		}
+		cur := next.Providers[spec.InstanceID]
+		enabled := true
+		cur.Driver = spec.Driver
+		cur.DisplayName = cmp.Or(cur.DisplayName, spec.DisplayName)
+		cur.Enabled = &enabled
+		cur.Command = cmp.Or(cur.Command, spec.Binary)
+		next.Providers[spec.InstanceID] = cur
+		entry = cur
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	path := config.ConfigPath(savedCfg.HomeDir)
+	return st.writeResult(cmd, map[string]any{
+		"id":            res.InstanceID,
+		"configPath":    path,
+		"version":       res.Version,
+		"compatibility": res.Compatibility,
+		"executable":    res.ExecutablePath,
+		"installsAs":    "vendor",
+		"provider":      entry,
+	}, "Installed %s %s (%s)\nSaved provider %q with the %s driver to %s\n",
+		spec.DisplayName, res.Version, cmp.Or(string(res.Compatibility), "verified"), res.InstanceID, entry.Driver, path)
+}
+
 func installedRegistryAgents(cfg config.Config, agentsDir string) []acpregistry.InstalledAgent {
 	installed := make([]acpregistry.InstalledAgent, 0, len(cfg.Providers))
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
@@ -150,12 +292,38 @@ func installedRegistryAgents(cfg config.Config, agentsDir string) []acpregistry.
 	return installed
 }
 
+func configuredVendorInstances(cfg config.Config) []struct {
+	id   domain.ProviderInstanceID
+	cfg  config.ProviderInstanceConfig
+	spec provider.VendorCLISpec
+} {
+	var items []struct {
+		id   domain.ProviderInstanceID
+		cfg  config.ProviderInstanceConfig
+		spec provider.VendorCLISpec
+	}
+	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
+		p := cfg.Providers[id]
+		spec, ok := provider.VendorCLISpecByDriver(p.Driver)
+		if !ok {
+			continue
+		}
+		items = append(items, struct {
+			id   domain.ProviderInstanceID
+			cfg  config.ProviderInstanceConfig
+			spec provider.VendorCLISpec
+		}{id: id, cfg: p, spec: spec})
+	}
+	return items
+}
+
 func newProviderUpdatesCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "updates",
-		Short: "Check installed ACP registry agents for available updates",
+		Short: "Check installed vendor CLIs and ACP registry agents for available updates",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx := cmd.Context()
 			resolvedHome, err := st.localHomeDir()
 			if err != nil {
 				return err
@@ -168,22 +336,69 @@ func newProviderUpdatesCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			idx, err := st.cfg.acpRegistry.Index(cmd.Context())
-			if err != nil {
-				return err
-			}
-			platform := acpregistry.HostPlatform()
+
 			agentsDir := filepath.Join(homeDir, config.AgentsDirName)
-			statuses := acpregistry.CheckUpdates(idx, installedRegistryAgents(cfg, agentsDir), platform, agentsDir)
-			return writeList(st, cmd, statuses, "No installed ACP registry agents found.",
+			acpInstalled := installedRegistryAgents(cfg, agentsDir)
+			var statuses []providerUpdateEntry
+
+			if len(acpInstalled) > 0 {
+				idx, idxErr := st.cfg.acpRegistry.Index(ctx)
+				if idxErr != nil {
+					return idxErr
+				}
+				platform := acpregistry.HostPlatform()
+				for _, s := range acpregistry.CheckUpdates(idx, acpInstalled, platform, agentsDir) {
+					statuses = append(statuses, providerUpdateEntry{
+						ID:               s.ID,
+						Name:             s.Name,
+						InstalledVersion: s.InstalledVersion,
+						LatestVersion:    s.LatestVersion,
+						UpdateAvailable:  s.UpdateAvailable,
+						Kind:             s.Kind,
+					})
+				}
+			}
+
+			coord := st.vendorUpgradeCoordinator(homeDir)
+			for _, item := range configuredVendorInstances(cfg) {
+				req := vendorLifecycleRequestFor(item.id, item.cfg, item.spec)
+				if _, resolveErr := provider.ResolveExecutable(req.Binary); resolveErr != nil {
+					continue
+				}
+				vs := coord.CheckUpdate(ctx, req)
+				if !vs.Installed {
+					continue
+				}
+				statuses = append(statuses, providerUpdateEntry{
+					ID:                  string(vs.InstanceID),
+					Name:                vs.Name,
+					Driver:              vs.Driver,
+					InstalledVersion:    vs.InstalledVersion,
+					LatestVersion:       vs.LatestVersion,
+					UpdateAvailable:     vs.UpdateAvailable,
+					Kind:                acpregistry.Kind("vendor"),
+					Compatibility:       vs.InstalledCompatibility,
+					LatestCompatibility: vs.LatestCompatibility,
+					BlockedReason:       vs.BlockedReason,
+					PackageManagerHint:  vs.PackageManagerHint,
+					CheckError:          vs.CheckError,
+				})
+			}
+
+			return writeList(st, cmd, statuses, "No installed vendor CLIs or ACP registry agents found.",
 				"ID\tNAME\tINSTALLED\tLATEST\tSTATUS\tINSTALLS AS",
-				func(w io.Writer, s acpregistry.UpdateStatus) {
+				func(w io.Writer, s providerUpdateEntry) {
 					status := "up-to-date"
-					if s.UpdateAvailable {
+					switch {
+					case s.CheckError != "":
+						status = "check-failed"
+					case s.BlockedReason != "":
+						status = "blocked (" + string(s.LatestCompatibility) + ")"
+					case s.UpdateAvailable:
 						status = "update-available"
 					}
 					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-						s.ID, s.Name, cmp.Or(s.InstalledVersion, "-"), s.LatestVersion, status, cmp.Or(string(s.Kind), "unavailable"))
+						s.ID, s.Name, cmp.Or(s.InstalledVersion, "-"), cmp.Or(s.LatestVersion, "-"), status, cmp.Or(string(s.Kind), "unavailable"))
 				})
 		},
 	}
@@ -194,6 +409,7 @@ type providerUpgradeEntry struct {
 	Name            string                        `json:"name"`
 	PreviousVersion string                        `json:"previousVersion,omitempty"`
 	Version         string                        `json:"version"`
+	Compatibility   provider.CompatibilityStatus  `json:"compatibility,omitempty"`
 	InstallsAs      acpregistry.Kind              `json:"installsAs"`
 	InstallDir      string                        `json:"installDir,omitempty"`
 	Upgraded        bool                          `json:"upgraded"`
@@ -208,12 +424,12 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "upgrade [agent-id]",
-		Short: "Upgrade one or all installed ACP registry agents while preserving user config overrides",
+		Short: "Upgrade one or all installed vendor CLIs and ACP registry agents while preserving user config overrides",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
 			if len(args) == 0 && !allFlag {
-				return fmt.Errorf("specify an agent id or pass --all to upgrade all outdated ACP registry agents")
+				return fmt.Errorf("specify an agent id or pass --all to upgrade all outdated providers")
 			}
 			if len(args) == 1 && allFlag {
 				return fmt.Errorf("cannot combine an agent id with --all")
@@ -230,55 +446,66 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			st.writeStatus(cmd, quietFlag, "Fetching ACP registry index...")
-			idx, err := st.cfg.acpRegistry.Index(ctx)
-			if err != nil {
-				return err
-			}
-			platform := acpregistry.HostPlatform()
-			agentsDir := filepath.Join(homeDir, config.AgentsDirName)
 
-			var targets []acpregistry.UpdateStatus
 			if len(args) == 1 {
 				targetID := strings.TrimSpace(args[0])
-				existing, exists := cfg.Providers[domain.ProviderInstanceID(targetID)]
-				if !exists {
-					return fmt.Errorf("provider %q is not installed in config.toml (run `xocode provider install %s` first)", targetID, targetID)
+				if id, pcfg, spec, isVendor := resolveVendorTarget(cfg, targetID); isVendor {
+					return runSingleVendorUpgrade(ctx, st, cmd, homeDir, id, pcfg, spec, quietFlag)
 				}
-				if !existing.Driver.SpeaksACP() {
-					return fmt.Errorf("provider %q uses the %s driver, which is not an ACP registry agent", targetID, existing.Driver)
+			}
+
+			agentsDir := filepath.Join(homeDir, config.AgentsDirName)
+			results := make([]providerUpgradeEntry, 0)
+
+			var acpTargets []acpregistry.UpdateStatus
+			var idx acpregistry.Index
+			acpInstalled := installedRegistryAgents(cfg, agentsDir)
+			needACP := len(args) == 1 || len(acpInstalled) > 0
+			if needACP {
+				st.writeStatus(cmd, quietFlag, "Fetching ACP registry index...")
+				var idxErr error
+				idx, idxErr = st.cfg.acpRegistry.Index(ctx)
+				if idxErr != nil {
+					return idxErr
 				}
-				if !acpregistry.IsManagedInstall(targetID, existing.RegistryVersion, existing.Command, agentsDir) {
-					return fmt.Errorf("provider %q is not managed by the ACP registry (run `xocode provider install %s` to switch it to the registry package)", targetID, targetID)
-				}
-				agent, ok := idx.Agent(targetID)
-				if !ok {
-					return fmt.Errorf("the ACP registry has no agent %q", targetID)
-				}
-				kind, _ := agent.Kind(platform)
-				cur := acpregistry.InferInstalledVersion(targetID, existing.RegistryVersion, existing.Command, existing.Args, agentsDir)
-				targets = []acpregistry.UpdateStatus{{
-					ID:               agent.ID,
-					Name:             agent.Name,
-					InstalledVersion: cur,
-					LatestVersion:    agent.Version,
-					UpdateAvailable:  acpregistry.IsNewerVersion(agent.Version, cur),
-					Kind:             kind,
-				}}
-			} else {
-				for _, s := range acpregistry.CheckUpdates(idx, installedRegistryAgents(cfg, agentsDir), platform, agentsDir) {
-					if s.UpdateAvailable {
-						targets = append(targets, s)
+				platform := acpregistry.HostPlatform()
+				if len(args) == 1 {
+					targetID := strings.TrimSpace(args[0])
+					existing, exists := cfg.Providers[domain.ProviderInstanceID(targetID)]
+					if !exists {
+						return fmt.Errorf("provider %q is not installed in config.toml (run `xocode provider install %s` first)", targetID, targetID)
+					}
+					if !existing.Driver.SpeaksACP() {
+						return fmt.Errorf("provider %q uses the %s driver, which does not support managed upgrades", targetID, existing.Driver)
+					}
+					if !acpregistry.IsManagedInstall(targetID, existing.RegistryVersion, existing.Command, agentsDir) {
+						return fmt.Errorf("provider %q is not managed by the ACP registry (run `xocode provider install %s` to switch it to the registry package)", targetID, targetID)
+					}
+					agent, ok := idx.Agent(targetID)
+					if !ok {
+						return fmt.Errorf("the ACP registry has no agent %q", targetID)
+					}
+					kind, _ := agent.Kind(platform)
+					cur := acpregistry.InferInstalledVersion(targetID, existing.RegistryVersion, existing.Command, existing.Args, agentsDir)
+					acpTargets = []acpregistry.UpdateStatus{{
+						ID:               agent.ID,
+						Name:             agent.Name,
+						InstalledVersion: cur,
+						LatestVersion:    agent.Version,
+						UpdateAvailable:  acpregistry.IsNewerVersion(agent.Version, cur),
+						Kind:             kind,
+					}}
+				} else {
+					for _, s := range acpregistry.CheckUpdates(idx, acpInstalled, platform, agentsDir) {
+						if s.UpdateAvailable {
+							acpTargets = append(acpTargets, s)
+						}
 					}
 				}
 			}
 
-			if len(targets) == 0 {
-				return st.writeResult(cmd, map[string]any{"upgraded": []providerUpgradeEntry{}}, "All installed ACP registry agents are up to date.\n")
-			}
-
-			results := make([]providerUpgradeEntry, 0, len(targets))
-			for _, target := range targets {
+			platform := acpregistry.HostPlatform()
+			for _, target := range acpTargets {
 				agent, ok := idx.Agent(target.ID)
 				if !ok {
 					continue
@@ -334,24 +561,92 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 				})
 			}
 
-			if st.asJSON {
-				return st.writeJSON(cmd, map[string]any{"upgraded": results})
-			}
-			out := cmd.OutOrStdout()
-			for _, r := range results {
-				if !r.Upgraded {
-					fmt.Fprintf(out, "%s is already at %s\n", r.ID, r.Version)
-					continue
+			if allFlag {
+				coord := st.vendorUpgradeCoordinator(homeDir)
+				for _, item := range configuredVendorInstances(cfg) {
+					req := vendorLifecycleRequestFor(item.id, item.cfg, item.spec)
+					if _, resolveErr := provider.ResolveExecutable(req.Binary); resolveErr != nil {
+						continue
+					}
+					status := coord.CheckUpdate(ctx, req)
+					if !status.Installed || !status.UpdateAvailable {
+						continue
+					}
+					st.writeStatus(cmd, quietFlag, "Upgrading %s (%s -> %s)...", item.spec.DisplayName, cmp.Or(status.InstalledVersion, "unknown"), status.LatestVersion)
+					req.TargetVersion = status.LatestVersion
+					up, upErr := coord.Upgrade(ctx, req)
+					if upErr != nil {
+						return upErr
+					}
+					results = append(results, providerUpgradeEntry{
+						ID:              up.InstanceID,
+						Name:            up.Name,
+						PreviousVersion: up.PreviousVersion,
+						Version:         up.Version,
+						Compatibility:   up.Compatibility,
+						InstallsAs:      acpregistry.Kind("vendor"),
+						Upgraded:        up.Upgraded,
+						Provider:        item.cfg,
+					})
 				}
-				fmt.Fprintf(out, "Upgraded %s from %s to %s (%s)\n", r.ID, cmp.Or(r.PreviousVersion, "unknown"), r.Version, r.InstallsAs)
 			}
-			return nil
+
+			if len(results) == 0 {
+				return st.writeResult(cmd, map[string]any{"upgraded": []providerUpgradeEntry{}}, "All installed providers are up to date.\n")
+			}
+
+			return writeUpgradeResults(st, cmd, results)
 		},
 	}
 
-	cmd.Flags().BoolVar(&allFlag, "all", false, "Upgrade all outdated ACP registry agents")
+	cmd.Flags().BoolVar(&allFlag, "all", false, "Upgrade all outdated vendor CLIs and ACP registry agents")
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
+}
+
+func runSingleVendorUpgrade(
+	ctx context.Context,
+	st *rootState,
+	cmd *cobra.Command,
+	homeDir string,
+	id domain.ProviderInstanceID,
+	pcfg config.ProviderInstanceConfig,
+	spec provider.VendorCLISpec,
+	quietFlag bool,
+) error {
+	coord := st.vendorUpgradeCoordinator(homeDir)
+	req := vendorLifecycleRequestFor(id, pcfg, spec)
+	st.writeStatus(cmd, quietFlag, "Checking and upgrading %s CLI...", spec.DisplayName)
+	up, err := coord.Upgrade(ctx, req)
+	if err != nil {
+		return err
+	}
+	entry := providerUpgradeEntry{
+		ID:              up.InstanceID,
+		Name:            up.Name,
+		PreviousVersion: up.PreviousVersion,
+		Version:         up.Version,
+		Compatibility:   up.Compatibility,
+		InstallsAs:      acpregistry.Kind("vendor"),
+		Upgraded:        up.Upgraded,
+		Provider:        pcfg,
+	}
+	return writeUpgradeResults(st, cmd, []providerUpgradeEntry{entry})
+}
+
+func writeUpgradeResults(st *rootState, cmd *cobra.Command, results []providerUpgradeEntry) error {
+	if st.asJSON {
+		return st.writeJSON(cmd, map[string]any{"upgraded": results})
+	}
+	out := cmd.OutOrStdout()
+	for _, r := range results {
+		if !r.Upgraded {
+			fmt.Fprintf(out, "%s is already at %s\n", r.ID, r.Version)
+			continue
+		}
+		fmt.Fprintf(out, "Upgraded %s from %s to %s (%s)\n", r.ID, cmp.Or(r.PreviousVersion, "unknown"), r.Version, r.InstallsAs)
+	}
+	return nil
 }
 
 func registryProvider(existing config.ProviderInstanceConfig, agent acpregistry.Agent, driver domain.ProviderDriverKind, launch acpregistry.Launch) config.ProviderInstanceConfig {

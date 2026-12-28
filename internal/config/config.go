@@ -349,6 +349,7 @@ type ProviderInstanceConfig struct {
 	Workdir         string                      `toml:"workdir,omitempty" json:"workdir,omitempty"`
 	AuthMethod      string                      `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
 	RegistryVersion string                      `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
+	UpgradeCommand  []string                    `toml:"upgrade_command,omitempty" json:"upgradeCommand,omitempty"`
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
@@ -700,6 +701,41 @@ type VCSConfig struct {
 	FetchIntervalSeconds *int `toml:"fetch_interval_seconds,omitempty" json:"fetchIntervalSeconds,omitempty"`
 }
 
+const (
+	DefaultProviderUpdateCheckIntervalHours = 6
+	DefaultProviderUpdateSoakWindowHours    = 24
+)
+
+type ProviderUpdatesConfig struct {
+	AutoUpdate         bool `toml:"auto_update,omitempty" json:"autoUpdate,omitempty"`
+	CheckIntervalHours int  `toml:"check_interval_hours,omitempty" json:"checkIntervalHours,omitempty"`
+	SoakWindowHours    int  `toml:"soak_window_hours,omitempty" json:"soakWindowHours,omitempty"`
+}
+
+func (p ProviderUpdatesConfig) EffectiveCheckInterval() time.Duration {
+	if p.CheckIntervalHours <= 0 {
+		return DefaultProviderUpdateCheckIntervalHours * time.Hour
+	}
+	return time.Duration(p.CheckIntervalHours) * time.Hour
+}
+
+func (p ProviderUpdatesConfig) EffectiveSoakWindow() time.Duration {
+	if p.SoakWindowHours <= 0 {
+		return DefaultProviderUpdateSoakWindowHours * time.Hour
+	}
+	return time.Duration(p.SoakWindowHours) * time.Hour
+}
+
+func validateProviderUpdates(p ProviderUpdatesConfig) error {
+	if p.CheckIntervalHours < 0 {
+		return fmt.Errorf("invalid provider_updates.check_interval_hours %d: expected >= 0", p.CheckIntervalHours)
+	}
+	if p.SoakWindowHours < 0 {
+		return fmt.Errorf("invalid provider_updates.soak_window_hours %d: expected >= 0", p.SoakWindowHours)
+	}
+	return nil
+}
+
 func (v VCSConfig) EffectiveFetchInterval() time.Duration {
 	if v.FetchIntervalSeconds == nil {
 		return DefaultVCSFetchIntervalSeconds * time.Second
@@ -733,6 +769,7 @@ type Config struct {
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
 	GitHub                      GitHubConfig                                         `toml:"github,omitempty" json:"github,omitempty"`
 	VCS                         VCSConfig                                            `toml:"vcs,omitempty" json:"vcs,omitempty"`
+	ProviderUpdates             ProviderUpdatesConfig                                `toml:"provider_updates,omitempty" json:"providerUpdates,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
@@ -963,6 +1000,10 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 		FetchIntervalSeconds: clonePtr(parsed.VCS.FetchIntervalSeconds),
 	}
 	if err := validateVCS(cfg.VCS); err != nil {
+		return Config{}, err
+	}
+	cfg.ProviderUpdates = parsed.ProviderUpdates
+	if err := validateProviderUpdates(cfg.ProviderUpdates); err != nil {
 		return Config{}, err
 	}
 	cfg.Server = ServerConfig{
@@ -1198,6 +1239,10 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 		Workdir:         cmp.Or(override.Workdir, base.Workdir),
 		AuthMethod:      cmp.Or(override.AuthMethod, base.AuthMethod),
 		RegistryVersion: cmp.Or(override.RegistryVersion, base.RegistryVersion),
+		UpgradeCommand:  slices.Clone(base.UpgradeCommand),
+	}
+	if len(override.UpgradeCommand) > 0 {
+		merged.UpgradeCommand = slices.Clone(override.UpgradeCommand)
 	}
 	if len(override.Args) > 0 {
 		merged.Args = override.Args

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -412,6 +413,14 @@ func TestPiHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_PI_HELPER") != "1" {
 		return
 	}
+	if idx := slices.Index(os.Args, "--"); idx >= 0 && slices.Contains(os.Args[idx+1:], "--version") {
+		if v := os.Getenv("XOCODE_PI_FAKE_VERSION"); v != "" {
+			fmt.Println(v)
+		} else {
+			fmt.Println("pi 0.55.0")
+		}
+		os.Exit(0)
+	}
 	if pidFile := os.Getenv("PI_HELPER_PID_FILE"); pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
@@ -653,4 +662,47 @@ func callHelperMCP(url, token, toolName string) string {
 		return decoded.Result.Content[0].Text
 	}
 	return "empty"
+}
+
+func TestPiOpenSessionGatesIncompatibleCLIVersions(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		wantErr bool
+	}{
+		{name: "unsupported version fails fast", version: "pi 0.10.0", wantErr: true},
+		{name: "broken version fails fast", version: "pi 0.49.0", wantErr: true},
+		{name: "supported version allowed", version: "pi 0.55.0", wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := newFakePiAdapter(t, "XOCODE_PI_FAKE_VERSION="+tc.version)
+			sess, openErr := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+				ThreadID: domain.NewThreadID(),
+				RuntimePolicy: provider.RuntimePolicy{
+					Cwd: t.TempDir(),
+				},
+			})
+			if tc.wantErr {
+				if openErr == nil {
+					_ = sess.Close(context.Background())
+					t.Fatalf("expected OpenSession error for version %q", tc.version)
+				}
+				var adapterErr *provider.AdapterError
+				if !errors.As(openErr, &adapterErr) || adapterErr.Code != provider.FailureIncompatibleCLIVersion || !adapterErr.RefusedBeforePrompt {
+					t.Fatalf("expected incompatible_cli_version AdapterError with RefusedBeforePrompt, got %#v", openErr)
+				}
+				if !strings.Contains(openErr.Error(), "xocode provider upgrade pi") {
+					t.Fatalf("expected upgrade guidance in error, got %q", openErr.Error())
+				}
+				return
+			}
+			if openErr != nil {
+				t.Fatalf("expected OpenSession to succeed for %q, got %v", tc.version, openErr)
+			}
+			_ = sess.Close(context.Background())
+		})
+	}
 }

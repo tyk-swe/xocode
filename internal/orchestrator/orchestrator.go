@@ -219,6 +219,13 @@ func (e *Engine) recoveredAtTime() time.Time {
 	return e.recoveredAt
 }
 
+func (e *Engine) HasActiveProvider(id domain.ProviderInstanceID, driver domain.ProviderDriverKind) bool {
+	if e == nil || e.sessions == nil {
+		return false
+	}
+	return e.sessions.HasActiveProvider(id, driver)
+}
+
 func (e *Engine) Start(ctx context.Context) (RecoverySummary, error) {
 	e.lifecycleMu.Lock()
 	if e.closed {
