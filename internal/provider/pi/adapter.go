@@ -111,7 +111,7 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 		Sessions: domain.SessionCapabilities{
 			SupportsModelSwitchInSession:        true,
 			SupportsProviderSwitchingViaHandoff: true,
-			SupportsRuntimeModeSwitchInSession:  true,
+			SupportsRuntimeModeSwitchInSession:  false,
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:  true,
@@ -385,16 +385,18 @@ type Session struct {
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
 
-	mu           sync.Mutex
-	closed       bool
-	tools        *provider.ToolServer
-	ext          *materializedExtension
-	client       *rpcClient
-	nativeSessID string
-	sessionFile  string
-	providerSess domain.ProviderSession
-	activeTurn   *activeTurnState
-	appliedModel string
+	mu                     sync.Mutex
+	closed                 bool
+	tools                  *provider.ToolServer
+	ext                    *materializedExtension
+	client                 *rpcClient
+	nativeSessID           string
+	sessionFile            string
+	providerSess           domain.ProviderSession
+	activeTurn             *activeTurnState
+	appliedModel           string
+	appliedRuntimeMode     domain.RuntimeMode
+	appliedInteractionMode domain.InteractionMode
 }
 
 func (s *Session) SessionID() domain.ProviderSessionID { return s.sessionID }
@@ -451,15 +453,30 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 		s.mu.Unlock()
 		return nil, provider.ErrSessionStopped
 	}
+	wantRuntime, wantInteraction := effectivePiModes(s.runtimePolicy)
+	var staleClient *rpcClient
 	if s.client != nil {
-		c := s.client
-		s.mu.Unlock()
-		return c, nil
+		if s.appliedRuntimeMode == wantRuntime && s.appliedInteractionMode == wantInteraction {
+			c := s.client
+			s.mu.Unlock()
+			return c, nil
+		}
+		if s.activeTurn != nil {
+			s.mu.Unlock()
+			return nil, provider.ErrThreadInUse
+		}
+		staleClient = s.client
+		staleClient.superseded.Store(true)
+		s.client = nil
+		s.appliedModel = ""
 	}
 	if s.ext == nil {
 		ext, err := materializePiExtension(s.sessionID, s.tools)
 		if err != nil {
 			s.mu.Unlock()
+			if staleClient != nil {
+				_ = staleClient.Close()
+			}
 			return nil, &provider.AdapterError{
 				Driver:  domain.DriverPi,
 				Class:   domain.FailureClassProviderError,
@@ -477,6 +494,10 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 	nativeSessID := s.nativeSessID
 	sessionEnv := maps.Clone(s.sessionEnv)
 	s.mu.Unlock()
+
+	if staleClient != nil {
+		_ = staleClient.Close()
+	}
 
 	baseEnv, err := s.adapter.resolvedEnv(ctx)
 	if err != nil {
@@ -523,6 +544,7 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 	}
 	s.client = client
 	s.appliedModel = model
+	s.appliedRuntimeMode, s.appliedInteractionMode = effectivePiModes(policy)
 	s.mu.Unlock()
 	return client, nil
 }
@@ -698,20 +720,22 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if err := s.ensureOpen(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if s.activeTurn != nil {
+		s.mu.Unlock()
+		return provider.ErrThreadInUse
+	}
+	if input.RuntimePolicy.RuntimeMode != "" {
+		s.runtimePolicy.RuntimeMode = input.RuntimePolicy.RuntimeMode
+	}
+	if input.RuntimePolicy.InteractionMode != "" {
+		s.runtimePolicy.InteractionMode = input.RuntimePolicy.InteractionMode
+	}
+	s.mu.Unlock()
+
 	client, err := s.ensureClient(ctx)
 	if err != nil {
 		return err
-	}
-
-	if input.RuntimePolicy.RuntimeMode != "" || input.RuntimePolicy.InteractionMode != "" {
-		s.mu.Lock()
-		if input.RuntimePolicy.RuntimeMode != "" {
-			s.runtimePolicy.RuntimeMode = input.RuntimePolicy.RuntimeMode
-		}
-		if input.RuntimePolicy.InteractionMode != "" {
-			s.runtimePolicy.InteractionMode = input.RuntimePolicy.InteractionMode
-		}
-		s.mu.Unlock()
 	}
 
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
@@ -862,23 +886,37 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 	return nil
 }
 
-func (s *Session) ApplyRuntimePolicy(_ context.Context, policy provider.RuntimePolicy) error {
+func (s *Session) ApplyRuntimePolicy(ctx context.Context, policy provider.RuntimePolicy) error {
 	if err := s.ensureOpen(); err != nil {
 		return err
 	}
 	s.mu.Lock()
+	next := s.runtimePolicy
 	if policy.RuntimeMode != "" {
-		s.runtimePolicy.RuntimeMode = policy.RuntimeMode
+		next.RuntimeMode = policy.RuntimeMode
 	}
 	if policy.InteractionMode != "" {
-		s.runtimePolicy.InteractionMode = policy.InteractionMode
+		next.InteractionMode = policy.InteractionMode
 	}
 	if policy.Cwd != "" {
-		s.runtimePolicy.Cwd = provider.CanonicalizeCWD(policy.Cwd)
-		s.cwd = s.runtimePolicy.Cwd
+		next.Cwd = provider.CanonicalizeCWD(policy.Cwd)
+	}
+	wantRuntime, wantInteraction := effectivePiModes(next)
+	needsRestart := s.client != nil && (s.appliedRuntimeMode != wantRuntime || s.appliedInteractionMode != wantInteraction)
+	if needsRestart && s.activeTurn != nil {
+		s.mu.Unlock()
+		return provider.ErrUnsupported
+	}
+	s.runtimePolicy = next
+	if policy.Cwd != "" {
+		s.cwd = next.Cwd
 	}
 	s.mu.Unlock()
-	return nil
+	if !needsRestart {
+		return nil
+	}
+	_, err := s.ensureClient(ctx)
+	return err
 }
 
 func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.RespondToRequestInput) error {
@@ -1075,8 +1113,15 @@ func (s *Session) Close(_ context.Context) error {
 	return nil
 }
 
-func (s *Session) handleProcessExit(exitErr error) {
+func (s *Session) handleProcessExit(exited *rpcClient, exitErr error) {
+	if exited != nil && exited.superseded.Load() {
+		return
+	}
 	s.mu.Lock()
+	if s.client != nil && s.client != exited {
+		s.mu.Unlock()
+		return
+	}
 	closed := s.closed
 	turn := s.activeTurn
 	s.activeTurn = nil
@@ -1490,6 +1535,17 @@ func (s *Session) handleUIRequest(env rpcEnvelope) {
 	policy := s.runtimePolicy
 	s.mu.Unlock()
 	if client == nil {
+		return
+	}
+
+	if method == "confirm" && policy.InteractionMode == domain.InteractionModePlan {
+		confirmed := false
+		_ = client.Send(s.sessionCtx, rpcUIResponse{
+			Type:      "extension_ui_response",
+			ID:        env.ID,
+			Confirmed: &confirmed,
+			Cancelled: true,
+		})
 		return
 	}
 
