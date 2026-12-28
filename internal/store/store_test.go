@@ -1386,6 +1386,228 @@ func TestThreadSearchIncrementalSyncAndDelete(t *testing.T) {
 		t.Fatalf("expected 0 search docs after Delete, got %d", remaining)
 	}
 }
+
+func TestThreadSearchMigration25BackfillsNormalizedTextAndCJKBigrams(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "pre_m25.db")
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := time.Now().UTC()
+	for _, m := range migrations {
+		if m.version >= 25 {
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d sql: %v", m.version, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d run: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d: %v", m.version, err)
+		}
+	}
+
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProjectID: pid, Title: "Legacy", CreatedAt: now, UpdatedAt: now},
+		Messages: []domain.ConversationMessage{
+			{
+				ID:        "m1",
+				ThreadID:  tid,
+				Role:      domain.MessageRoleUser,
+				Text:      `See [Retry Guide](https://example.com/path) for Café résumé, foo\_bar, don’t, and 東京タワー 検索エンジン`,
+				CreatedAt: now,
+			},
+		},
+		UpdatedAt: now,
+	}
+	shellBytes, err := json.Marshal(domain.BuildThreadShell(proj))
+	if err != nil {
+		t.Fatalf("marshal shell: %v", err)
+	}
+	projBytes, err := json.Marshal(proj)
+	if err != nil {
+		t.Fatalf("marshal proj: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at,
+	needs_recovery, side_chat, usage_limit_retry_candidate
+) VALUES (?, ?, ?, NULL, NULL, 0, 'idle', NULL, 1, ?, ?, ?, ?, NULL, NULL, 0, 0, 0)`,
+		string(tid), string(pid), string(tid), string(shellBytes), string(projBytes), formatTime(now), formatTime(now),
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert pre-m25 projection: %v", err)
+	}
+	rawText := proj.Messages[0].Text
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_search_docs (
+	thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+) VALUES (?, 'm1', ?, 'user', 0, ?, ?, ?)`,
+		string(tid), string(pid), rawText, strings.ToLower(rawText), formatTime(now),
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert pre-m25 search doc: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	verify := func(s *Store) {
+		t.Helper()
+		for _, needle := range []string{"cafe resume", "retry guide", "foo_bar", "don't", "東京", "検索", "retry 検索"} {
+			got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+				ThreadListFilter: ThreadListFilter{ProjectID: pid},
+				Needle:           needle,
+				Limit:            10,
+			})
+			if err != nil {
+				t.Fatalf("SearchMessages(%q): %v", needle, err)
+			}
+			if len(got) != 1 || got[0].MessageID != "m1" {
+				t.Fatalf("SearchMessages(%q) = %+v, want m1", needle, got)
+			}
+		}
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrating db to v25: %v", err)
+	}
+	verify(s)
+
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 25"); err != nil {
+		_ = s.Close()
+		t.Fatalf("delete schema_migrations >= 25: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open idempotent migration 25 replay: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	verify(reopened)
+}
+
+func TestThreadSearchTwoCharCJKUsesBigramIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProjectID: pid, Title: "CJK", CreatedAt: now, UpdatedAt: now},
+		Messages: []domain.ConversationMessage{
+			{ID: "m_cjk", ThreadID: tid, Role: domain.MessageRoleUser, Text: "billing 検索エンジン integration", CreatedAt: now},
+			{ID: "m_other", ThreadID: tid, Role: domain.MessageRoleUser, Text: "unrelated english text", CreatedAt: now},
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	filter := MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid},
+		Tokens:           []string{"検索"},
+		Limit:            10,
+	}
+	query, args, ok := buildMessageSearchSQL(filter)
+	if !ok {
+		t.Fatal("buildMessageSearchSQL returned ok=false")
+	}
+
+	rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		planLines = append(planLines, detail)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "thread_search_cjk_fts") {
+		t.Fatalf("expected 2-char CJK query to use thread_search_cjk_fts, plan:\n%s", plan)
+	}
+	if strings.Contains(plan, "SCAN d") {
+		t.Fatalf("expected 2-char CJK query not to full-scan thread_search_docs, plan:\n%s", plan)
+	}
+
+	got, err := s.ThreadSearch().SearchMessages(ctx, filter)
+	if err != nil {
+		t.Fatalf("SearchMessages 2-char CJK: %v", err)
+	}
+	if len(got) != 1 || got[0].MessageID != "m_cjk" {
+		t.Fatalf("SearchMessages 2-char CJK = %+v", got)
+	}
+
+	mixed, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid},
+		Tokens:           []string{"billing", "検索"},
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages mixed ASCII+CJK: %v", err)
+	}
+	if len(mixed) != 1 || mixed[0].MessageID != "m_cjk" {
+		t.Fatalf("SearchMessages mixed ASCII+CJK = %+v", mixed)
+	}
+}
 func TestCloseWaitsForTheLastDatabaseConnection(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

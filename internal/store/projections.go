@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/searchtext"
 )
 
 type ProjectionStore struct {
@@ -174,17 +175,20 @@ type searchDocRow struct {
 	msgOrdinal int
 	text       string
 	textLower  string
+	cjkBigrams string
 	createdAt  string
 }
 
 func searchDocForMessage(projectID string, ordinal int, msg domain.ConversationMessage) searchDocRow {
+	normalized := searchtext.NormalizeMarkdown(msg.Text)
 	return searchDocRow{
 		itemID:     string(msg.ID),
 		projectID:  projectID,
 		source:     string(msg.Role),
 		msgOrdinal: ordinal,
 		text:       msg.Text,
-		textLower:  strings.ToLower(msg.Text),
+		textLower:  normalized,
+		cjkBigrams: searchtext.CJKBigrams(normalized),
 		createdAt:  formatTime(msg.CreatedAt),
 	}
 }
@@ -261,14 +265,15 @@ func syncThreadSearchDocMessages(
 		if _, err := exec.ExecContext(
 			ctx,
 			`INSERT INTO thread_search_docs (
-				thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, cjk_bigrams, created_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(thread_id, item_id) DO UPDATE SET
 				project_id = excluded.project_id,
 				source = excluded.source,
 				msg_ordinal = excluded.msg_ordinal,
 				text = excluded.text,
 				text_lower = excluded.text_lower,
+				cjk_bigrams = excluded.cjk_bigrams,
 				created_at = excluded.created_at
 			WHERE
 				thread_search_docs.project_id != excluded.project_id OR
@@ -276,8 +281,9 @@ func syncThreadSearchDocMessages(
 				thread_search_docs.msg_ordinal != excluded.msg_ordinal OR
 				thread_search_docs.text != excluded.text OR
 				thread_search_docs.text_lower != excluded.text_lower OR
+				thread_search_docs.cjk_bigrams != excluded.cjk_bigrams OR
 				thread_search_docs.created_at != excluded.created_at`,
-			threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
+			threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.cjkBigrams, doc.createdAt,
 		); err != nil {
 			return err
 		}
@@ -293,10 +299,10 @@ func syncThreadSearchDocs(ctx context.Context, exec dbExecutor, proj domain.Thre
 		ctx, exec, "list thread search docs",
 		func(r rowScanner) (searchDocRow, error) {
 			var row searchDocRow
-			err := r.Scan(&row.itemID, &row.projectID, &row.source, &row.msgOrdinal, &row.text, &row.textLower, &row.createdAt)
+			err := r.Scan(&row.itemID, &row.projectID, &row.source, &row.msgOrdinal, &row.text, &row.textLower, &row.cjkBigrams, &row.createdAt)
 			return row, err
 		},
-		`SELECT item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+		`SELECT item_id, project_id, source, msg_ordinal, text, text_lower, cjk_bigrams, created_at
 		FROM thread_search_docs
 		WHERE thread_id = ?`,
 		threadID,
@@ -333,9 +339,9 @@ func syncThreadSearchDocs(ctx context.Context, exec dbExecutor, proj domain.Thre
 			if _, err := exec.ExecContext(
 				ctx,
 				`INSERT INTO thread_search_docs (
-					thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
+					thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, cjk_bigrams, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.cjkBigrams, doc.createdAt,
 			); err != nil {
 				return err
 			}
@@ -347,9 +353,9 @@ func syncThreadSearchDocs(ctx context.Context, exec dbExecutor, proj domain.Thre
 		if _, err := exec.ExecContext(
 			ctx,
 			`UPDATE thread_search_docs
-			SET project_id = ?, source = ?, msg_ordinal = ?, text = ?, text_lower = ?, created_at = ?
+			SET project_id = ?, source = ?, msg_ordinal = ?, text = ?, text_lower = ?, cjk_bigrams = ?, created_at = ?
 			WHERE thread_id = ? AND item_id = ?`,
-			doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt, threadID, doc.itemID,
+			doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.cjkBigrams, doc.createdAt, threadID, doc.itemID,
 		); err != nil {
 			return err
 		}

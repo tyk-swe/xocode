@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/searchtext"
 )
 
 var ErrSchemaOutdated = errors.New("database schema is outdated")
@@ -544,6 +545,11 @@ CREATE INDEX IF NOT EXISTS idx_projections_trace_project_updated
 	WHERE deleted_at IS NULL;
 `,
 	},
+	{
+		version: 25,
+		name:    "thread_search_normalized_and_cjk_bigrams",
+		run:     migrateThreadSearchNormalizedAndCJKBigrams,
+	},
 }
 
 func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
@@ -707,9 +713,123 @@ func backfillThreadSearchDocs(ctx context.Context, tx *sql.Tx) error {
 		if err := json.Unmarshal([]byte(raw), &proj); err != nil {
 			return fmt.Errorf("decode projection for search backfill: %w", err)
 		}
-		if err := syncThreadSearchDocs(ctx, tx, proj); err != nil {
-			return err
+		threadID := string(proj.Thread.ID)
+		for _, doc := range visibleSearchDocs(proj) {
+			if _, err := tx.ExecContext(
+				ctx,
+				`INSERT INTO thread_search_docs (
+					thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
+			); err != nil {
+				return err
+			}
 		}
+	}
+	return nil
+}
+
+func migrateThreadSearchNormalizedAndCJKBigrams(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect thread_search_docs columns for cjk",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(thread_search_docs)",
+	)
+	if err != nil {
+		return err
+	}
+	hasCJK := false
+	for _, col := range cols {
+		if col == "cjk_bigrams" {
+			hasCJK = true
+			break
+		}
+	}
+	if !hasCJK {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_search_docs ADD COLUMN cjk_bigrams TEXT NOT NULL DEFAULT ''"); err != nil {
+			return fmt.Errorf("add cjk_bigrams column: %w", err)
+		}
+	}
+
+	const dropCJKTriggers = `
+DROP TRIGGER IF EXISTS thread_search_docs_cjk_ai;
+DROP TRIGGER IF EXISTS thread_search_docs_cjk_ad;
+DROP TRIGGER IF EXISTS thread_search_docs_cjk_au;
+`
+	if _, err := tx.ExecContext(ctx, dropCJKTriggers); err != nil {
+		return fmt.Errorf("drop thread_search_cjk_fts triggers: %w", err)
+	}
+
+	type docRow struct {
+		rowID      int64
+		text       string
+		textLower  string
+		cjkBigrams string
+	}
+	rows, err := queryRows(
+		ctx, tx, "list search docs for normalization backfill",
+		func(r rowScanner) (docRow, error) {
+			var row docRow
+			err := r.Scan(&row.rowID, &row.text, &row.textLower, &row.cjkBigrams)
+			return row, err
+		},
+		"SELECT rowid, text, text_lower, cjk_bigrams FROM thread_search_docs",
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		normalized := searchtext.NormalizeMarkdown(row.text)
+		bigrams := searchtext.CJKBigrams(normalized)
+		if row.textLower == normalized && row.cjkBigrams == bigrams {
+			continue
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			"UPDATE thread_search_docs SET text_lower = ?, cjk_bigrams = ? WHERE rowid = ?",
+			normalized, bigrams, row.rowID,
+		); err != nil {
+			return fmt.Errorf("backfill normalized search doc (%d): %w", row.rowID, err)
+		}
+	}
+
+	const ddl = `
+CREATE VIRTUAL TABLE IF NOT EXISTS thread_search_cjk_fts USING fts5(
+	cjk_bigrams,
+	content='thread_search_docs',
+	content_rowid='rowid',
+	tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS thread_search_docs_cjk_ai AFTER INSERT ON thread_search_docs BEGIN
+	INSERT INTO thread_search_cjk_fts(rowid, cjk_bigrams) VALUES (new.rowid, new.cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS thread_search_docs_cjk_ad AFTER DELETE ON thread_search_docs BEGIN
+	INSERT INTO thread_search_cjk_fts(thread_search_cjk_fts, rowid, cjk_bigrams) VALUES ('delete', old.rowid, old.cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS thread_search_docs_cjk_au AFTER UPDATE OF cjk_bigrams ON thread_search_docs BEGIN
+	INSERT INTO thread_search_cjk_fts(thread_search_cjk_fts, rowid, cjk_bigrams) VALUES ('delete', old.rowid, old.cjk_bigrams);
+	INSERT INTO thread_search_cjk_fts(rowid, cjk_bigrams) VALUES (new.rowid, new.cjk_bigrams);
+END;
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create thread_search_cjk_fts objects: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, "INSERT INTO thread_search_fts(thread_search_fts) VALUES('rebuild')"); err != nil {
+		return fmt.Errorf("rebuild thread_search_fts: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO thread_search_cjk_fts(thread_search_cjk_fts) VALUES('rebuild')"); err != nil {
+		return fmt.Errorf("rebuild thread_search_cjk_fts: %w", err)
 	}
 	return nil
 }

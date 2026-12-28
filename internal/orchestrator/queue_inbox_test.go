@@ -2179,6 +2179,133 @@ func TestThreadSearchShortQueriesUnicodeSpecialCharsHiddenRunsAndDelete(t *testi
 	}
 }
 
+func TestThreadSearchCrossFieldUnicodeMarkdownCJKAndRanking(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+
+	billingProj, err := env.engine.Projects.AddProject(ctx, AddProjectInput{
+		Title:         "Billing Platform",
+		WorkspaceRoot: t.TempDir(),
+	})
+	check.NoError(t, err, "create billing project")
+
+	baseTime := time.Now().UTC().Add(-time.Hour)
+	createWithMessages := func(pid domain.ProjectID, title, branch string, updatedAt time.Time, msgs ...string) domain.ThreadID {
+		t.Helper()
+		res, err := env.engine.Threads.CreateThread(ctx, CreateThreadInput{
+			ProjectID:      pid,
+			Title:          title,
+			ModelSelection: domain.ModelSelection{InstanceID: env.mockAdapter.InstanceID()},
+		})
+		check.NoError(t, err, "create thread "+title)
+		if branch != "" {
+			check.NoError(t, env.engine.Threads.SyncThreadBranch(ctx, res.Thread.ID, res.Thread.WorktreePath, res.Thread.Branch, branch), "sync branch")
+		}
+		proj, found, err := env.engine.store.Projections().Get(ctx, res.Thread.ID)
+		check.NoError(t, err, "get projection")
+		if !found {
+			t.Fatalf("projection %s not found", res.Thread.ID)
+		}
+		proj.UpdatedAt = updatedAt
+		for i, text := range msgs {
+			proj.Messages = append(proj.Messages, domain.ConversationMessage{
+				ID:        domain.MessageID(fmt.Sprintf("msg_%d", i)),
+				ThreadID:  res.Thread.ID,
+				Role:      domain.MessageRoleUser,
+				Text:      text,
+				CreatedAt: updatedAt.Add(time.Duration(i) * time.Second),
+			})
+		}
+		check.NoError(t, env.engine.store.Projections().Upsert(ctx, proj, 100), "upsert projection")
+		return res.Thread.ID
+	}
+
+	exactTitleOld := createWithMessages(billingProj.ID, "retry", "main", baseTime.Add(1*time.Minute))
+	branchCross := createWithMessages(billingProj.ID, "Invoices", "fix/retry-queue", baseTime.Add(2*time.Minute))
+	msgCross := createWithMessages(billingProj.ID, "Webhooks", "main", baseTime.Add(3*time.Minute), "Added exponential backoff handler")
+	subTitleNew := createWithMessages(env.project.ID, "autoretry", "main", baseTime.Add(4*time.Minute))
+	bodyHitNewest := createWithMessages(env.project.ID, "Notes", "main", baseTime.Add(5*time.Minute),
+		strings.Repeat("界", 260)+"See [Retry Guide](https://example.com/docs/retry) and résumé don’t Łódź 東京タワー",
+	)
+
+	crossBranch, err := env.engine.Threads.Search(ctx, SearchInput{Query: "billing retry", ProjectID: billingProj.ID, Limit: 10})
+	check.NoError(t, err, "cross-field project+branch")
+	if len(crossBranch.Matches) != 2 || crossBranch.Matches[0].ThreadID != exactTitleOld || crossBranch.Matches[1].ThreadID != branchCross {
+		t.Fatalf("cross-field billing retry = %+v, want [%s, %s]", crossBranch.Matches, exactTitleOld, branchCross)
+	}
+	if crossBranch.Matches[1].Source != "branch" || !strings.Contains(crossBranch.Matches[1].Snippet, "retry") {
+		t.Fatalf("expected branch match with snippet, got %+v", crossBranch.Matches[1])
+	}
+
+	quotedNoCross, err := env.engine.Threads.Search(ctx, SearchInput{Query: `"billing retry"`, ProjectID: billingProj.ID, Limit: 10})
+	check.NoError(t, err, "quoted literal phrase")
+	if len(quotedNoCross.Matches) != 0 {
+		t.Fatalf("quoted literal phrase should not match across fields, got %+v", quotedNoCross.Matches)
+	}
+
+	crossMsg, err := env.engine.Threads.Search(ctx, SearchInput{Query: "billing backoff", ProjectID: billingProj.ID, Limit: 10})
+	check.NoError(t, err, "cross-field project+message")
+	if len(crossMsg.Matches) != 1 || crossMsg.Matches[0].ThreadID != msgCross || crossMsg.Matches[0].MessageID != "msg_0" {
+		t.Fatalf("cross-field project+message = %+v", crossMsg.Matches)
+	}
+
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{"resume", "résumé"},
+		{"don't", "don’t"},
+		{"lodz", "Łódź"},
+		{"retry guide", "Retry Guide"},
+		{"東京", "東京"},
+	} {
+		got, err := env.engine.Threads.Search(ctx, SearchInput{Query: tc.query, ProjectID: env.project.ID, Limit: 10})
+		check.NoError(t, err, "search "+tc.query)
+		if len(got.Matches) != 1 || got.Matches[0].ThreadID != bodyHitNewest {
+			t.Fatalf("query %q = %+v, want %s", tc.query, got.Matches, bodyHitNewest)
+		}
+		if !strings.Contains(got.Matches[0].Snippet, tc.want) {
+			t.Fatalf("query %q snippet %q missing %q", tc.query, got.Matches[0].Snippet, tc.want)
+		}
+	}
+
+	ranked, err := env.engine.Threads.Search(ctx, SearchInput{Query: "retry", Limit: 10})
+	check.NoError(t, err, "ranked retry search")
+	wantOrder := []domain.ThreadID{exactTitleOld, subTitleNew, branchCross, bodyHitNewest}
+	if len(ranked.Matches) != len(wantOrder) {
+		t.Fatalf("ranked matches = %+v, want %d threads", ranked.Matches, len(wantOrder))
+	}
+	for i, wantID := range wantOrder {
+		if ranked.Matches[i].ThreadID != wantID {
+			t.Fatalf("rank %d = %s, want %s (full: %+v)", i, ranked.Matches[i].ThreadID, wantID, ranked.Matches)
+		}
+	}
+
+	seen := make(map[domain.ThreadID]bool)
+	var paged []domain.ThreadID
+	for offset := 0; ; {
+		page, err := env.engine.Threads.Search(ctx, SearchInput{Query: "retry", Limit: 1, Offset: offset})
+		check.NoError(t, err, "paged retry")
+		if len(page.Matches) != 1 {
+			t.Fatalf("offset %d returned %d matches", offset, len(page.Matches))
+		}
+		tid := page.Matches[0].ThreadID
+		if seen[tid] {
+			t.Fatalf("duplicate thread %s in pagination", tid)
+		}
+		seen[tid] = true
+		paged = append(paged, tid)
+		if page.Next == 0 {
+			break
+		}
+		offset = page.Next
+	}
+	if !reflect.DeepEqual(paged, wantOrder) {
+		t.Fatalf("paginated order = %v, want %v", paged, wantOrder)
+	}
+}
+
 func BenchmarkSearchLongHistory(b *testing.B) {
 	ctx := b.Context()
 	st, err := store.Open(ctx, filepath.Join(b.TempDir(), "search.db"))
