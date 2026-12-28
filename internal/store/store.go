@@ -129,13 +129,14 @@ func open(ctx context.Context, dbPath string, prepareSchema func(*Store, context
 	if dbPath == "" {
 		return nil, fmt.Errorf("store: dbPath must not be empty")
 	}
+	newDB := isNewDatabasePath(dbPath)
 	if dbPath != ":memory:" {
 		if err := createPrivateDatabase(dbPath); err != nil {
 			return nil, err
 		}
 	}
 
-	dsn, err := dataSourceName(dbPath)
+	dsn, err := dataSourceNameForOpen(dbPath, newDB)
 	if err != nil {
 		return nil, err
 	}
@@ -219,12 +220,29 @@ func connectRetryingBusy(ctx context.Context, db *sql.DB) error {
 	}
 }
 
+func isNewDatabasePath(dbPath string) bool {
+	if dbPath == ":memory:" {
+		return true
+	}
+	info, err := os.Stat(dbPath)
+	return errors.Is(err, fs.ErrNotExist) || (err == nil && info.Size() == 0)
+}
+
 func dataSourceName(dbPath string) (string, error) {
+	return dataSourceNameForOpen(dbPath, isNewDatabasePath(dbPath))
+}
+
+func dataSourceNameForOpen(dbPath string, newDB bool) (string, error) {
+	// auto_vacuum must run before journal_mode(WAL) initializes page 1 on a new database.
+	pragmas := make([]string, 0, 4)
+	if newDB {
+		pragmas = append(pragmas, "auto_vacuum(INCREMENTAL)")
+	}
+	pragmas = append(pragmas, "journal_mode(WAL)", "secure_delete(ON)", "temp_store(MEMORY)")
 	query := url.Values{
 		"_busy_timeout": {strconv.FormatInt(busyTimeout.Milliseconds(), 10)},
 		"_foreign_keys": {"1"},
-		"_journal_mode": {"WAL"},
-		"_pragma":       {"secure_delete(ON)", "temp_store(MEMORY)"},
+		"_pragma":       pragmas,
 		"_synchronous":  {"NORMAL"},
 		"_txlock":       {"immediate"},
 	}.Encode()

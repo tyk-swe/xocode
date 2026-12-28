@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
@@ -814,5 +816,149 @@ func TestTraceSummaryAndOTLPExportFilterParityAndRegression(t *testing.T) {
 	}
 	if regSingle.TotalRuns != 1 {
 		t.Fatalf("regression single TotalRuns = %d, want 1", regSingle.TotalRuns)
+	}
+}
+
+func TestPruneNowReclaimsFreelistPagesAndReportsStorageMetrics(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+
+	mockAdapter := mock.New(mock.WithInstanceID("mock"))
+	a := openMockApp(t, ctx, home, mockAdapter)
+
+	proj, _, err := a.EnsureProject(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+
+	st, err := store.Open(ctx, a.Config().EffectiveDBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	oldTime := time.Now().UTC().Add(-30 * 24 * time.Hour)
+	bigOutput := strings.Repeat("z", 64*1024)
+	for i := range 6 {
+		tid := domain.NewThreadID()
+		oldProj := domain.ThreadProjection{
+			UpdatedAt: oldTime,
+			Thread: domain.AppThread{
+				ID:        tid,
+				ProjectID: proj.ID,
+				Title:     fmt.Sprintf("old-settled-%d", i),
+				CreatedAt: oldTime,
+				UpdatedAt: oldTime,
+				SettledAt: &oldTime,
+			},
+			TurnItems: []domain.TurnItem{
+				{
+					ID:        domain.NewTurnItemID(),
+					ThreadID:  tid,
+					Type:      domain.TurnItemCommandExecution,
+					Command:   "cat huge.log",
+					Output:    bigOutput,
+					Status:    domain.TurnItemStatusCompleted,
+					StartedAt: &oldTime,
+				},
+			},
+		}
+		if err := st.Projections().Upsert(ctx, oldProj, 1); err != nil {
+			t.Fatalf("Projections.Upsert: %v", err)
+		}
+	}
+
+	pruneRes, err := a.PruneNow(ctx)
+	if err != nil {
+		t.Fatalf("PruneNow: %v", err)
+	}
+	if pruneRes.AutoVacuum != "incremental" {
+		t.Fatalf("PruneResult.AutoVacuum = %q, want incremental", pruneRes.AutoVacuum)
+	}
+	if pruneRes.PagesReclaimed <= 0 {
+		t.Fatalf("expected PagesReclaimed > 0 after pruning large tool payloads, got %+v", pruneRes)
+	}
+
+	report, err := a.Doctor(ctx, false)
+	if err != nil {
+		t.Fatalf("Doctor: %v", err)
+	}
+	if report.AutoVacuum != "incremental" || report.OfflineCompactionNeeded {
+		t.Fatalf("unexpected Doctor storage stats: %+v", report)
+	}
+	if report.LastPrune == nil || report.LastPrune.PagesReclaimed != pruneRes.PagesReclaimed {
+		t.Fatalf("expected LastPrune to include PagesReclaimed=%d, got %+v", pruneRes.PagesReclaimed, report.LastPrune)
+	}
+}
+
+func TestDoctorLegacyDatabaseRefusesOnlineFullVacuumAndOfflineCompactConvertsIt(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	dbPath := config.DefaultConfig(home).EffectiveDBPath()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; CREATE TABLE legacy_bloat (id INTEGER PRIMARY KEY, body TEXT);"); err != nil {
+		_ = raw.Close()
+		t.Fatalf("init legacy db: %v", err)
+	}
+	payload := strings.Repeat("b", 4096)
+	for range 120 {
+		if _, err := raw.ExecContext(ctx, "INSERT INTO legacy_bloat (body) VALUES (?)", payload); err != nil {
+			_ = raw.Close()
+			t.Fatalf("insert legacy bloat: %v", err)
+		}
+	}
+	if _, err := raw.ExecContext(ctx, "DELETE FROM legacy_bloat"); err != nil {
+		_ = raw.Close()
+		t.Fatalf("delete legacy bloat: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw legacy db: %v", err)
+	}
+
+	a, err := app.Open(ctx, app.WithHomeDir(home), app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("app.Open legacy: %v", err)
+	}
+
+	fixed, err := a.Doctor(ctx, true)
+	if err != nil {
+		_ = a.Close(ctx)
+		t.Fatalf("Doctor --fix on legacy DB: %v", err)
+	}
+	if fixed.AutoVacuum != "none" || !fixed.OfflineCompactionNeeded {
+		_ = a.Close(ctx)
+		t.Fatalf("expected legacy DB to report autoVacuum=none and offlineCompactionNeeded=true, got %+v", fixed)
+	}
+	if fixed.Fix.Vacuumed || !fixed.Fix.OfflineCompactionNeeded {
+		_ = a.Close(ctx)
+		t.Fatalf("expected online Doctor --fix to refuse full VACUUM on legacy DB, got %+v", fixed.Fix)
+	}
+
+	// Offline compaction must fail fast while App holds the database lock.
+	if _, err := app.CompactDatabaseOffline(ctx, dbPath, store.CompactOptions{}); !errors.Is(err, app.ErrHomeInUse) {
+		_ = a.Close(ctx)
+		t.Fatalf("expected ErrHomeInUse while App is open, got %v", err)
+	}
+
+	if err := a.Close(ctx); err != nil {
+		t.Fatalf("app.Close: %v", err)
+	}
+
+	compactRes, err := app.CompactDatabaseOffline(ctx, dbPath, store.CompactOptions{})
+	if err != nil {
+		t.Fatalf("CompactDatabaseOffline: %v", err)
+	}
+	if compactRes.AutoVacuumBefore != "none" || compactRes.AutoVacuumAfter != "incremental" {
+		t.Fatalf("unexpected compaction result: %+v", compactRes)
+	}
+	if compactRes.PagesReclaimed <= 0 {
+		t.Fatalf("expected PagesReclaimed > 0, got %+v", compactRes)
 	}
 }

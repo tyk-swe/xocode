@@ -141,16 +141,19 @@ func (p PeerEnvironment) IsSSH() bool {
 }
 
 type DiagnosticsConfig struct {
-	PruneIntervalHours       int               `toml:"prune_interval_hours,omitempty" json:"pruneIntervalHours,omitempty"`
-	OutboxRetentionHours     int               `toml:"outbox_retention_hours,omitempty" json:"outboxRetentionHours,omitempty"`
-	ToolPayloadRetentionDays int               `toml:"tool_payload_retention_days,omitempty" json:"toolPayloadRetentionDays,omitempty"`
-	OTLPEndpoint             string            `toml:"otlp_endpoint,omitempty" json:"otlpEndpoint,omitempty"`
-	OTLPHeaders              map[string]string `toml:"otlp_headers,omitempty" json:"-"`
-	KeepAwake                *bool             `toml:"keep_awake,omitempty" json:"keepAwake,omitempty"`
-	TraceEnabled             *bool             `toml:"trace_enabled,omitempty" json:"traceEnabled,omitempty"`
-	TraceMaxBytes            int64             `toml:"trace_max_bytes,omitempty" json:"traceMaxBytes,omitempty"`
-	TraceMaxFiles            int               `toml:"trace_max_files,omitempty" json:"traceMaxFiles,omitempty"`
-	TraceBatchWindowMs       int               `toml:"trace_batch_window_ms,omitempty" json:"traceBatchWindowMs,omitempty"`
+	PruneIntervalHours           int               `toml:"prune_interval_hours,omitempty" json:"pruneIntervalHours,omitempty"`
+	OutboxRetentionHours         int               `toml:"outbox_retention_hours,omitempty" json:"outboxRetentionHours,omitempty"`
+	ToolPayloadRetentionDays     int               `toml:"tool_payload_retention_days,omitempty" json:"toolPayloadRetentionDays,omitempty"`
+	OTLPEndpoint                 string            `toml:"otlp_endpoint,omitempty" json:"otlpEndpoint,omitempty"`
+	OTLPHeaders                  map[string]string `toml:"otlp_headers,omitempty" json:"-"`
+	KeepAwake                    *bool             `toml:"keep_awake,omitempty" json:"keepAwake,omitempty"`
+	TraceEnabled                 *bool             `toml:"trace_enabled,omitempty" json:"traceEnabled,omitempty"`
+	TraceMaxBytes                int64             `toml:"trace_max_bytes,omitempty" json:"traceMaxBytes,omitempty"`
+	TraceMaxFiles                int               `toml:"trace_max_files,omitempty" json:"traceMaxFiles,omitempty"`
+	TraceBatchWindowMs           int               `toml:"trace_batch_window_ms,omitempty" json:"traceBatchWindowMs,omitempty"`
+	IncrementalVacuumBatchPages  int               `toml:"incremental_vacuum_batch_pages,omitempty" json:"incrementalVacuumBatchPages,omitempty"`
+	IncrementalVacuumMaxWALBytes int64             `toml:"incremental_vacuum_max_wal_bytes,omitempty" json:"incrementalVacuumMaxWalBytes,omitempty"`
+	IncrementalVacuumRestMs      int               `toml:"incremental_vacuum_rest_ms,omitempty" json:"incrementalVacuumRestMs,omitempty"`
 }
 
 func (d DiagnosticsConfig) EffectivePruneInterval() time.Duration {
@@ -201,6 +204,27 @@ func (d DiagnosticsConfig) EffectiveTraceBatchWindow() time.Duration {
 		return 200 * time.Millisecond
 	}
 	return time.Duration(d.TraceBatchWindowMs) * time.Millisecond
+}
+
+func (d DiagnosticsConfig) EffectiveIncrementalVacuumBatchPages() int {
+	if d.IncrementalVacuumBatchPages <= 0 {
+		return 128
+	}
+	return d.IncrementalVacuumBatchPages
+}
+
+func (d DiagnosticsConfig) EffectiveIncrementalVacuumMaxWALBytes() int64 {
+	if d.IncrementalVacuumMaxWALBytes <= 0 {
+		return 32 * 1024 * 1024
+	}
+	return d.IncrementalVacuumMaxWALBytes
+}
+
+func (d DiagnosticsConfig) EffectiveIncrementalVacuumRestInterval() time.Duration {
+	if d.IncrementalVacuumRestMs <= 0 {
+		return 25 * time.Millisecond
+	}
+	return time.Duration(d.IncrementalVacuumRestMs) * time.Millisecond
 }
 
 func ValidFollowUpBehavior(v string) bool {
@@ -975,16 +999,19 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 		TailscaleServePort: parsed.Server.TailscaleServePort,
 	}
 	cfg.Diagnostics = DiagnosticsConfig{
-		PruneIntervalHours:       parsed.Diagnostics.PruneIntervalHours,
-		OutboxRetentionHours:     parsed.Diagnostics.OutboxRetentionHours,
-		ToolPayloadRetentionDays: parsed.Diagnostics.ToolPayloadRetentionDays,
-		OTLPEndpoint:             strings.TrimSpace(parsed.Diagnostics.OTLPEndpoint),
-		OTLPHeaders:              maps.Clone(parsed.Diagnostics.OTLPHeaders),
-		KeepAwake:                clonePtr(parsed.Diagnostics.KeepAwake),
-		TraceEnabled:             clonePtr(parsed.Diagnostics.TraceEnabled),
-		TraceMaxBytes:            parsed.Diagnostics.TraceMaxBytes,
-		TraceMaxFiles:            parsed.Diagnostics.TraceMaxFiles,
-		TraceBatchWindowMs:       parsed.Diagnostics.TraceBatchWindowMs,
+		PruneIntervalHours:           parsed.Diagnostics.PruneIntervalHours,
+		OutboxRetentionHours:         parsed.Diagnostics.OutboxRetentionHours,
+		ToolPayloadRetentionDays:     parsed.Diagnostics.ToolPayloadRetentionDays,
+		OTLPEndpoint:                 strings.TrimSpace(parsed.Diagnostics.OTLPEndpoint),
+		OTLPHeaders:                  maps.Clone(parsed.Diagnostics.OTLPHeaders),
+		KeepAwake:                    clonePtr(parsed.Diagnostics.KeepAwake),
+		TraceEnabled:                 clonePtr(parsed.Diagnostics.TraceEnabled),
+		TraceMaxBytes:                parsed.Diagnostics.TraceMaxBytes,
+		TraceMaxFiles:                parsed.Diagnostics.TraceMaxFiles,
+		TraceBatchWindowMs:           parsed.Diagnostics.TraceBatchWindowMs,
+		IncrementalVacuumBatchPages:  parsed.Diagnostics.IncrementalVacuumBatchPages,
+		IncrementalVacuumMaxWALBytes: parsed.Diagnostics.IncrementalVacuumMaxWALBytes,
+		IncrementalVacuumRestMs:      parsed.Diagnostics.IncrementalVacuumRestMs,
 	}
 	if len(parsed.PairingTokens) > 0 {
 		cfg.PairingTokens = slices.Clone(parsed.PairingTokens)
@@ -1342,6 +1369,15 @@ func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, toke
 	}
 	if diag.TraceBatchWindowMs < 0 {
 		return fmt.Errorf("invalid diagnostics.trace_batch_window_ms %d", diag.TraceBatchWindowMs)
+	}
+	if diag.IncrementalVacuumBatchPages < 0 {
+		return fmt.Errorf("invalid diagnostics.incremental_vacuum_batch_pages %d", diag.IncrementalVacuumBatchPages)
+	}
+	if diag.IncrementalVacuumMaxWALBytes < 0 {
+		return fmt.Errorf("invalid diagnostics.incremental_vacuum_max_wal_bytes %d", diag.IncrementalVacuumMaxWALBytes)
+	}
+	if diag.IncrementalVacuumRestMs < 0 {
+		return fmt.Errorf("invalid diagnostics.incremental_vacuum_rest_ms %d", diag.IncrementalVacuumRestMs)
 	}
 	for _, tok := range tokens {
 		if strings.TrimSpace(tok.ID) == "" || strings.TrimSpace(tok.TokenHash) == "" {

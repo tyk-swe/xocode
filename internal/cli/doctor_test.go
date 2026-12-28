@@ -1,9 +1,12 @@
 package cli_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -12,10 +15,13 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
@@ -107,5 +113,81 @@ func TestCLIDoctorIncludesProcessDiagnosticsAndGuardedSignal(t *testing.T) {
 	case <-mp.Done():
 	case <-time.After(3 * time.Second):
 		t.Fatalf("signaled child pid %d did not terminate", target.PID)
+	}
+}
+
+func TestCLIDoctorCompactAndLegacyDetection(t *testing.T) {
+	ctx := context.Background()
+	homeDir := t.TempDir()
+	dbPath := config.DefaultConfig(homeDir).EffectiveDBPath()
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatalf("mkdir home: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open legacy: %v", err)
+	}
+	if _, err := raw.ExecContext(ctx, "PRAGMA auto_vacuum = NONE; PRAGMA journal_mode = WAL; CREATE TABLE legacy_cli_bloat (id INTEGER PRIMARY KEY, body TEXT);"); err != nil {
+		_ = raw.Close()
+		t.Fatalf("init legacy db: %v", err)
+	}
+	payload := strings.Repeat("c", 4096)
+	for range 300 {
+		if _, err := raw.ExecContext(ctx, "INSERT INTO legacy_cli_bloat (body) VALUES (?)", payload); err != nil {
+			_ = raw.Close()
+			t.Fatalf("insert legacy bloat: %v", err)
+		}
+	}
+	if _, err := raw.ExecContext(ctx, "DELETE FROM legacy_cli_bloat"); err != nil {
+		_ = raw.Close()
+		t.Fatalf("delete legacy bloat: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw legacy db: %v", err)
+	}
+
+	adapters := []provider.ProviderAdapter{mock.New()}
+	fixOut := mustRunCLI(t, homeDir, adapters, "doctor", "--fix")
+	for _, want := range []string{
+		"SQLite Storage:    auto_vacuum=none",
+		"xocode doctor compact",
+		"Database Compacted:      false",
+	} {
+		if !strings.Contains(fixOut, want) {
+			t.Fatalf("expected %q in doctor --fix output:\n%s", want, fixOut)
+		}
+	}
+
+	// While a live server owns the DB, offline compaction must fail fast.
+	srv, err := server.Start(ctx, homeDir, app.WithExtraAdapters(mock.New()), app.WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	if _, _, err := runCLI(t, homeDir, nil, "doctor", "compact"); err == nil || !strings.Contains(err.Error(), "locked") {
+		_ = srv.Close()
+		t.Fatalf("expected locked error from doctor compact while server runs, got %v", err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatalf("server.Close: %v", err)
+	}
+
+	compactJSON := mustRunCLI(t, homeDir, nil, "doctor", "compact", "--json")
+	var compactRes store.CompactResult
+	if err := json.Unmarshal([]byte(compactJSON), &compactRes); err != nil {
+		t.Fatalf("unmarshal doctor compact --json: %v\n%s", err, compactJSON)
+	}
+	if compactRes.AutoVacuumBefore != "none" || compactRes.AutoVacuumAfter != "incremental" || compactRes.PagesReclaimed <= 0 {
+		t.Fatalf("unexpected doctor compact result: %+v", compactRes)
+	}
+
+	afterOut := mustRunCLI(t, homeDir, adapters, "doctor", "--fix")
+	for _, want := range []string{
+		"SQLite Storage:    auto_vacuum=incremental",
+		"Database Compacted:      true",
+	} {
+		if !strings.Contains(afterOut, want) {
+			t.Fatalf("expected %q in post-compaction doctor --fix output:\n%s", want, afterOut)
+		}
 	}
 }

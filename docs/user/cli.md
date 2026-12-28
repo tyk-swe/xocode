@@ -283,6 +283,7 @@ xocode config set <key> <value>
 xocode policy status
 xocode policy validate <path>
 xocode doctor [--fix]
+xocode doctor compact [--temp-dir <path>]
 xocode doctor signal --pid <pid> --start-time-ms <ms> [--signal <SIGTERM|SIGKILL>]
 xocode triage [--agent <cli>] [--bundle-only]
 xocode completion <bash|zsh|fish|powershell>

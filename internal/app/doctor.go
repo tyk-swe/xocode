@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/tui"
 	"github.com/tyk-swe/xocode/internal/usererr"
 )
@@ -46,39 +47,46 @@ type DoctorProviderSummary struct {
 }
 
 type DoctorFixSummary struct {
-	Applied              bool  `json:"applied"`
-	Vacuumed             bool  `json:"vacuumed"`
-	PrunedOutboxRows     int64 `json:"prunedOutboxRows"`
-	PrunedCheckpointRefs int   `json:"prunedCheckpointRefs"`
-	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
-	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
+	Applied                 bool  `json:"applied"`
+	Vacuumed                bool  `json:"vacuumed"`
+	PagesReclaimed          int64 `json:"pagesReclaimed,omitempty"`
+	DeferredByWAL           bool  `json:"deferredByWal,omitempty"`
+	OfflineCompactionNeeded bool  `json:"offlineCompactionNeeded,omitempty"`
+	PrunedOutboxRows        int64 `json:"prunedOutboxRows"`
+	PrunedCheckpointRefs    int   `json:"prunedCheckpointRefs"`
+	PrunedWorktreeRepos     int   `json:"prunedWorktreeRepos"`
+	PrunedAttachments       int   `json:"prunedAttachments,omitempty"`
 }
 
 type DoctorReport struct {
-	HomeDir              string                     `json:"homeDir"`
-	ConfigPath           string                     `json:"configPath"`
-	DBPath               string                     `json:"dbPath"`
-	DBSizeBytes          int64                      `json:"dbSizeBytes"`
-	IntegrityCheck       string                     `json:"integrityCheck"`
-	Healthy              bool                       `json:"healthy"`
-	HealthIssues         []string                   `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus            `json:"git"`
-	Providers            []DoctorProviderSummary    `json:"providers"`
-	ProjectCount         int                        `json:"projectCount"`
-	ThreadCount          int                        `json:"threadCount"`
-	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
-	DeletedThreadCount   int                        `json:"deletedThreadCount"`
-	EventCount           int64                      `json:"eventCount"`
-	ReceiptCount         int64                      `json:"receiptCount"`
-	OutboxCounts         map[string]int64           `json:"outboxCounts"`
-	WorkflowRunCount     int64                      `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
-	Host                 service.HostHealth         `json:"host"`
-	Processes            service.ProcessDiagnostics `json:"processes"`
-	LastPrune            *PruneResult               `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary           `json:"fix"`
+	HomeDir                 string                     `json:"homeDir"`
+	ConfigPath              string                     `json:"configPath"`
+	DBPath                  string                     `json:"dbPath"`
+	DBSizeBytes             int64                      `json:"dbSizeBytes"`
+	AutoVacuum              string                     `json:"autoVacuum,omitempty"`
+	FreelistBytes           int64                      `json:"freelistBytes,omitempty"`
+	WALSizeBytes            int64                      `json:"walSizeBytes,omitempty"`
+	OfflineCompactionNeeded bool                       `json:"offlineCompactionNeeded,omitempty"`
+	IntegrityCheck          string                     `json:"integrityCheck"`
+	Healthy                 bool                       `json:"healthy"`
+	HealthIssues            []string                   `json:"healthIssues,omitempty"`
+	Git                     DoctorGitStatus            `json:"git"`
+	Providers               []DoctorProviderSummary    `json:"providers"`
+	ProjectCount            int                        `json:"projectCount"`
+	ThreadCount             int                        `json:"threadCount"`
+	ArchivedThreadCount     int                        `json:"archivedThreadCount"`
+	DeletedThreadCount      int                        `json:"deletedThreadCount"`
+	EventCount              int64                      `json:"eventCount"`
+	ReceiptCount            int64                      `json:"receiptCount"`
+	OutboxCounts            map[string]int64           `json:"outboxCounts"`
+	WorkflowRunCount        int64                      `json:"workflowRunCount"`
+	PendingWorkflowAsks     int64                      `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs    []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
+	OrphanAttachments       []string                   `json:"orphanAttachments,omitempty"`
+	Host                    service.HostHealth         `json:"host"`
+	Processes               service.ProcessDiagnostics `json:"processes"`
+	LastPrune               *PruneResult               `json:"lastPrune,omitempty"`
+	Fix                     DoctorFixSummary           `json:"fix"`
 }
 
 func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
@@ -105,6 +113,13 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 
 	if fi, err := os.Stat(dbPath); err == nil {
 		report.DBSizeBytes = fi.Size()
+	}
+	storageStats, statsErr := a.store.StorageStats(ctx)
+	if statsErr == nil {
+		report.AutoVacuum = storageStats.AutoVacuum.String()
+		report.FreelistBytes = storageStats.FreelistBytes
+		report.WALSizeBytes = storageStats.WALSizeBytes
+		report.OfflineCompactionNeeded = storageStats.AutoVacuum != store.AutoVacuumIncremental
 	}
 
 	integrity, err := a.store.IntegrityCheck(ctx)
@@ -221,10 +236,29 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	if pruned, err := a.store.Outbox().PruneSettled(ctx, time.Now().UTC().Add(time.Second)); err == nil {
 		report.Fix.PrunedOutboxRows = pruned
 	}
-	if _, err := db.ExecContext(ctx, "VACUUM;"); err != nil {
-		return report, fmt.Errorf("doctor vacuum: %w", err)
+	if statsErr == nil && storageStats.AutoVacuum == store.AutoVacuumIncremental {
+		diag := cfg.Diagnostics
+		vacRes, err := a.store.ReclaimIncremental(ctx, store.IncrementalVacuumOptions{
+			BatchPages:      diag.EffectiveIncrementalVacuumBatchPages(),
+			MaxBatches:      store.DefaultIncrementalVacuumMaxBatches,
+			RestInterval:    diag.EffectiveIncrementalVacuumRestInterval(),
+			MaxWALSizeBytes: diag.EffectiveIncrementalVacuumMaxWALBytes(),
+		})
+		if err != nil {
+			return report, fmt.Errorf("doctor incremental vacuum: %w", err)
+		}
+		report.Fix.Vacuumed = true
+		report.Fix.PagesReclaimed = vacRes.PagesReclaimed
+		report.Fix.DeferredByWAL = vacRes.DeferredByWAL
+		report.AutoVacuum = vacRes.AutoVacuum.String()
+		report.FreelistBytes = vacRes.FreelistBytes
+		report.WALSizeBytes = vacRes.WALSizeBytes
+		report.OfflineCompactionNeeded = false
+	} else {
+		report.Fix.Vacuumed = false
+		report.Fix.OfflineCompactionNeeded = true
+		report.OfflineCompactionNeeded = true
 	}
-	report.Fix.Vacuumed = true
 	if fi, err := os.Stat(dbPath); err == nil {
 		report.DBSizeBytes = fi.Size()
 	}
@@ -354,16 +388,25 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			PrunedToolItems:  report.LastPrune.PrunedToolItems,
 			PrunedEvents:     report.LastPrune.PrunedEvents,
 			BytesSaved:       report.LastPrune.BytesSaved,
+			AutoVacuum:       report.LastPrune.AutoVacuum,
+			FreelistBytes:    report.LastPrune.FreelistBytes,
+			WALSizeBytes:     report.LastPrune.WALSizeBytes,
+			PagesReclaimed:   report.LastPrune.PagesReclaimed,
+			DeferredByWAL:    report.LastPrune.DeferredByWAL,
 		}
 	}
 	return tui.DoctorReport{
-		HomeDir:        report.HomeDir,
-		ConfigPath:     report.ConfigPath,
-		DBPath:         report.DBPath,
-		DBSizeBytes:    report.DBSizeBytes,
-		IntegrityCheck: report.IntegrityCheck,
-		Healthy:        report.Healthy,
-		HealthIssues:   slices.Clone(report.HealthIssues),
+		HomeDir:                 report.HomeDir,
+		ConfigPath:              report.ConfigPath,
+		DBPath:                  report.DBPath,
+		DBSizeBytes:             report.DBSizeBytes,
+		AutoVacuum:              report.AutoVacuum,
+		FreelistBytes:           report.FreelistBytes,
+		WALSizeBytes:            report.WALSizeBytes,
+		OfflineCompactionNeeded: report.OfflineCompactionNeeded,
+		IntegrityCheck:          report.IntegrityCheck,
+		Healthy:                 report.Healthy,
+		HealthIssues:            slices.Clone(report.HealthIssues),
 		Git: tui.DoctorGitStatus{
 			Available: report.Git.Available,
 			Version:   report.Git.Version,
@@ -403,12 +446,15 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 		},
 		LastPrune: lastPrune,
 		Fix: tui.DoctorFixSummary{
-			Applied:              report.Fix.Applied,
-			Vacuumed:             report.Fix.Vacuumed,
-			PrunedOutboxRows:     report.Fix.PrunedOutboxRows,
-			PrunedCheckpointRefs: report.Fix.PrunedCheckpointRefs,
-			PrunedWorktreeRepos:  report.Fix.PrunedWorktreeRepos,
-			PrunedAttachments:    report.Fix.PrunedAttachments,
+			Applied:                 report.Fix.Applied,
+			Vacuumed:                report.Fix.Vacuumed,
+			PagesReclaimed:          report.Fix.PagesReclaimed,
+			DeferredByWAL:           report.Fix.DeferredByWAL,
+			OfflineCompactionNeeded: report.Fix.OfflineCompactionNeeded,
+			PrunedOutboxRows:        report.Fix.PrunedOutboxRows,
+			PrunedCheckpointRefs:    report.Fix.PrunedCheckpointRefs,
+			PrunedWorktreeRepos:     report.Fix.PrunedWorktreeRepos,
+			PrunedAttachments:       report.Fix.PrunedAttachments,
 		},
 	}
 }

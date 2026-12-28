@@ -347,6 +347,17 @@ func doctorEnvironmentSection(report DoctorReport) statusSection {
 		statusRow{"Config", report.ConfigPath},
 		statusRow{"Database", report.DBPath},
 	)
+	if report.AutoVacuum != "" {
+		storageVal := fmt.Sprintf("auto_vacuum=%s · freelist %s · wal %s",
+			report.AutoVacuum,
+			humanize.Bytes(uint64(max(int64(0), report.FreelistBytes))),
+			humanize.Bytes(uint64(max(int64(0), report.WALSizeBytes))),
+		)
+		if report.OfflineCompactionNeeded {
+			storageVal += " · run `xocode doctor compact` offline"
+		}
+		rows = append(rows, statusRow{"Storage", storageVal})
+	}
 	return statusSection{
 		title: "Environment",
 		rows:  rows,
@@ -447,6 +458,15 @@ func doctorFixSection(fix DoctorFixSummary) statusSection {
 		{"Cleaned queue items", fmt.Sprintf("%d", fix.PrunedOutboxRows)},
 		{"Cleaned checkpoints", fmt.Sprintf("%d", fix.PrunedCheckpointRefs)},
 		{"Cleaned worktrees", fmt.Sprintf("%d", fix.PrunedWorktreeRepos)},
+	}
+	if fix.PagesReclaimed > 0 {
+		rows = append(rows, statusRow{"Pages reclaimed", fmt.Sprintf("%d", fix.PagesReclaimed)})
+	}
+	if fix.DeferredByWAL {
+		rows = append(rows, statusRow{"Incremental vacuum", "paused (WAL limit reached)"})
+	}
+	if fix.OfflineCompactionNeeded {
+		rows = append(rows, statusRow{"Offline compaction", "needed (stop server, run `xocode doctor compact`)"})
 	}
 	if fix.PrunedAttachments > 0 {
 		rows = append(rows, statusRow{"Cleaned files", fmt.Sprintf("%d", fix.PrunedAttachments)})

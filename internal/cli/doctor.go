@@ -13,8 +13,10 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
@@ -42,6 +44,13 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "Home Dir:          %s\n", report.HomeDir)
 				fmt.Fprintf(out, "Config Path:       %s\n", report.ConfigPath)
 				fmt.Fprintf(out, "Database:          %s (%d bytes)\n", report.DBPath, report.DBSizeBytes)
+				if report.AutoVacuum != "" {
+					fmt.Fprintf(out, "SQLite Storage:    auto_vacuum=%s, freelist=%d bytes, wal=%d bytes\n",
+						report.AutoVacuum, report.FreelistBytes, report.WALSizeBytes)
+				}
+				if report.OfflineCompactionNeeded {
+					fmt.Fprintln(out, "  Offline compaction needed to enable incremental auto_vacuum: stop the server and run `xocode doctor compact`")
+				}
 				fmt.Fprintf(out, "Integrity Check:   %s\n", report.IntegrityCheck)
 				if report.Git.Available {
 					fmt.Fprintf(out, "Git:               available (%s, %s)\n", report.Git.Version, report.Git.Path)
@@ -101,19 +110,33 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				}
 				writeDoctorProcesses(out, report.Processes)
 				if report.LastPrune != nil {
-					fmt.Fprintf(out, "Last Cleanup:      %s\n",
-						usererr.FormatDoctorLastPrune(
-							report.LastPrune.RanAt,
-							report.LastPrune.PrunedOutboxRows,
-							report.LastPrune.PrunedToolItems,
-							report.LastPrune.BytesSaved,
-						),
+					pruneSummary := usererr.FormatDoctorLastPrune(
+						report.LastPrune.RanAt,
+						report.LastPrune.PrunedOutboxRows,
+						report.LastPrune.PrunedToolItems,
+						report.LastPrune.BytesSaved,
 					)
+					if report.LastPrune.PagesReclaimed > 0 {
+						pruneSummary += fmt.Sprintf(", %d pages reclaimed", report.LastPrune.PagesReclaimed)
+					}
+					if report.LastPrune.DeferredByWAL {
+						pruneSummary += " (vacuum paused at WAL limit)"
+					}
+					fmt.Fprintf(out, "Last Cleanup:      %s\n", pruneSummary)
 				}
 
 				if report.Fix.Applied {
 					fmt.Fprintf(out, "\nMaintenance Applied:\n")
 					fmt.Fprintf(out, "  Database Compacted:      %v\n", report.Fix.Vacuumed)
+					if report.Fix.PagesReclaimed > 0 {
+						fmt.Fprintf(out, "  Pages Reclaimed:         %d\n", report.Fix.PagesReclaimed)
+					}
+					if report.Fix.DeferredByWAL {
+						fmt.Fprintln(out, "  Incremental Vacuum:      paused (WAL size limit reached)")
+					}
+					if report.Fix.OfflineCompactionNeeded {
+						fmt.Fprintln(out, "  Offline Compaction:      needed (stop the server and run `xocode doctor compact`)")
+					}
 					fmt.Fprintf(out, "  Cleaned Queue Items:     %d\n", report.Fix.PrunedOutboxRows)
 					fmt.Fprintf(out, "  Cleaned Checkpoints:     %d\n", report.Fix.PrunedCheckpointRefs)
 					fmt.Fprintf(out, "  Cleaned Worktrees:       %d\n", report.Fix.PrunedWorktreeRepos)
@@ -124,8 +147,53 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Compact the database and clean up stale queue items, unused checkpoints, and stale worktrees")
+	cmd.Flags().BoolVar(&fixFlag, "fix", false, "Run bounded incremental vacuum and clean up stale queue items, unused checkpoints, and stale worktrees")
+	cmd.AddCommand(newDoctorCompactCmd(st))
 	cmd.AddCommand(newDoctorSignalCmd(st))
+	return cmd
+}
+
+func newDoctorCompactCmd(st *rootState) *cobra.Command {
+	var tempDir string
+
+	cmd := &cobra.Command{
+		Use:   "compact",
+		Short: "Run guarded offline SQLite compaction with exclusive-lock and free-space checks",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.TrimSpace(st.envName) != "" {
+				return fmt.Errorf("offline compaction only runs on a local database; omit --env")
+			}
+			homeDir, err := st.effectiveHomeDir()
+			if err != nil {
+				return err
+			}
+			cfg, err := config.LoadFromDir(homeDir)
+			if err != nil {
+				return err
+			}
+			res, err := app.CompactDatabaseOffline(cmd.Context(), cfg.EffectiveDBPath(), store.CompactOptions{
+				TempDir: tempDir,
+			})
+			if err != nil {
+				return err
+			}
+			if st.asJSON {
+				return st.writeJSON(cmd, res)
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Database:          %s\n", res.DBPath)
+			fmt.Fprintf(out, "Auto Vacuum:       %s -> %s\n", res.AutoVacuumBefore, res.AutoVacuumAfter)
+			fmt.Fprintf(out, "Database Size:     %d bytes -> %d bytes\n", res.DBSizeBeforeBytes, res.DBSizeAfterBytes)
+			fmt.Fprintf(out, "Freelist Size:     %d bytes -> %d bytes\n", res.FreelistBeforeBytes, res.FreelistAfterBytes)
+			fmt.Fprintf(out, "WAL Size:          %d bytes -> %d bytes\n", res.WALSizeBeforeBytes, res.WALSizeAfterBytes)
+			fmt.Fprintf(out, "Pages Reclaimed:   %d\n", res.PagesReclaimed)
+			fmt.Fprintf(out, "Bytes Saved:       %d\n", res.BytesSaved)
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "Override the SQLite temp directory used for free-space verification")
 	return cmd
 }
 
