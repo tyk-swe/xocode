@@ -96,6 +96,12 @@ type fakeBackend struct {
 	sessionToolApprovals []domain.SessionToolApproval
 	peerLinks            []domain.PeerLink
 	peerLinksErr         error
+	terminals            map[domain.ThreadID][]domain.TerminalSnapshot
+	terminalOpens        []domain.TerminalOpenInput
+	terminalWrites       []domain.TerminalWriteInput
+	terminalResizes      []domain.TerminalResizeInput
+	terminalCloses       []domain.TerminalCloseInput
+	terminalSeq          int
 	stackedGitFn         func(forge.StackedGitRequest) (forge.StackedGitResult, error)
 	prCheckoutFn         func(forge.PRCheckoutRequest) (forge.PRCheckoutResult, error)
 	stackedGitCalls      []forge.StackedGitRequest
@@ -1502,6 +1508,87 @@ func (f *fakeBackend) ListPeerLinks(_ context.Context, _ bool) ([]domain.PeerLin
 		return nil, f.peerLinksErr
 	}
 	return slices.Clone(f.peerLinks), nil
+}
+
+func (f *fakeBackend) ListTerminals(_ context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	snaps := f.terminals[threadID]
+	out := make([]domain.TerminalSession, len(snaps))
+	for i, s := range snaps {
+		out[i] = s.Session
+	}
+	return out, nil
+}
+
+func (f *fakeBackend) OpenTerminal(_ context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.terminalOpens = append(f.terminalOpens, in)
+	if f.terminals == nil {
+		f.terminals = make(map[domain.ThreadID][]domain.TerminalSnapshot)
+	}
+	snaps := f.terminals[in.ThreadID]
+	if in.TerminalID != "" {
+		for _, s := range snaps {
+			if s.Session.ID == in.TerminalID {
+				return s, nil
+			}
+		}
+		return domain.TerminalSnapshot{}, fmt.Errorf("terminal %s not found", in.TerminalID)
+	}
+	if !in.CreateNew {
+		for _, s := range snaps {
+			if s.Session.Status == domain.TerminalStatusRunning {
+				return s, nil
+			}
+		}
+	}
+	f.terminalSeq++
+	id := domain.TerminalID(fmt.Sprintf("term_%d", f.terminalSeq))
+	now := time.Now().UTC()
+	snap := domain.TerminalSnapshot{
+		Session: domain.TerminalSession{
+			ID:        id,
+			ThreadID:  in.ThreadID,
+			Label:     fmt.Sprintf("Terminal #%d", f.terminalSeq),
+			Workdir:   in.Workdir,
+			Shell:     in.Shell,
+			PID:       10000 + f.terminalSeq,
+			Status:    domain.TerminalStatusRunning,
+			Cols:      in.Cols,
+			Rows:      in.Rows,
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+	}
+	f.terminals[in.ThreadID] = append(snaps, snap)
+	return snap, nil
+}
+
+func (f *fakeBackend) WriteTerminal(_ context.Context, in domain.TerminalWriteInput) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.terminalWrites = append(f.terminalWrites, in)
+	return nil
+}
+
+func (f *fakeBackend) ResizeTerminal(_ context.Context, in domain.TerminalResizeInput) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.terminalResizes = append(f.terminalResizes, in)
+	return nil
+}
+
+func (f *fakeBackend) CloseTerminal(_ context.Context, in domain.TerminalCloseInput) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.terminalCloses = append(f.terminalCloses, in)
+	snaps := f.terminals[in.ThreadID]
+	f.terminals[in.ThreadID] = slices.DeleteFunc(snaps, func(s domain.TerminalSnapshot) bool {
+		return s.Session.ID == in.TerminalID
+	})
+	return nil
 }
 func (f *fakeBackend) DiscoverProviderModels(context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	f.mu.Lock()

@@ -666,7 +666,11 @@ func (a *App) DeleteThread(ctx context.Context, id domain.ThreadID, force bool, 
 	}
 	cmd := choices.DeleteThread(id)
 	cmd.OnlyIfUnused = cfg.onlyIfUnused
-	return a.Submit(ctx, cmd)
+	receipt, err := a.Submit(ctx, cmd)
+	if err == nil && a.terminals != nil {
+		_ = a.terminals.CloseThread(id)
+	}
+	return receipt, err
 }
 
 func (a *App) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error) {

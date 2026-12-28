@@ -776,7 +776,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.WorkflowsOpen:
 		return m.showWorkflows(sc.Args)
 	case keymap.ShellOpen:
-		return m.openShell()
+		return m.handleShellCommand(sc.Args)
 	case keymap.EditorOpen:
 		return m.openEditor(sc.Raw)
 	case keymap.ComposerEditor:

@@ -265,14 +265,7 @@ func resolveEditPath(workdir, raw string) (string, error) {
 }
 
 func (m Model) openShell() (Model, tea.Cmd) {
-	workdir, toastCmd, ok := m.requireWorkspaceDir()
-	if !ok {
-		return m, toastCmd
-	}
-	cmd := buildShellCmd(m.envLookup(), workdir, m.activeThreadID)
-	return m, m.execRunner()(cmd, func(err error) tea.Msg {
-		return externalProcessFinishedMsg{kind: "shell", workdir: workdir, err: err}
-	})
+	return m.openPersistentTerminal("", false)
 }
 
 func (m Model) openEditor(rawPath string) (Model, tea.Cmd) {

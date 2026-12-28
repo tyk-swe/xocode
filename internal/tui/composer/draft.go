@@ -28,11 +28,20 @@ type paste struct {
 	text        string
 	file        string
 	storedID    string
+	terminal    *domain.TerminalReference
 	redacted    bool
 	redactionID string
 	pending     bool
 	failed      bool
 	tempPath    string
+}
+
+func cloneTerminalRef(ref *domain.TerminalReference) *domain.TerminalReference {
+	if ref == nil {
+		return nil
+	}
+	cp := *ref
+	return &cp
 }
 
 type RedactedSegment struct {
@@ -176,11 +185,12 @@ func (d Draft) Text() string {
 }
 
 type PasteSnapshot struct {
-	At       int    `json:"at"`
-	Label    string `json:"label"`
-	Text     string `json:"text,omitempty"`
-	File     string `json:"file,omitempty"`
-	StoredID string `json:"stored_id,omitempty"`
+	At       int                       `json:"at"`
+	Label    string                    `json:"label"`
+	Text     string                    `json:"text,omitempty"`
+	File     string                    `json:"file,omitempty"`
+	StoredID string                    `json:"stored_id,omitempty"`
+	Terminal *domain.TerminalReference `json:"terminal,omitempty"`
 }
 
 type DraftSnapshot struct {
@@ -220,6 +230,7 @@ func (d Draft) WithoutRedacted() Draft {
 			text:     p.text,
 			file:     p.file,
 			storedID: p.storedID,
+			terminal: cloneTerminalRef(p.terminal),
 		})
 		out = append(out, d.value[p.at:end]...)
 		pos = end
@@ -241,6 +252,7 @@ func (d Draft) Snapshot() DraftSnapshot {
 			Text:     p.text,
 			File:     p.file,
 			StoredID: p.storedID,
+			Terminal: cloneTerminalRef(p.terminal),
 		}
 	}
 	return DraftSnapshot{Value: clean.value, Pastes: pastes}
@@ -264,6 +276,7 @@ func FromSnapshot(snap DraftSnapshot) (Draft, error) {
 			text:     ps.Text,
 			file:     ps.File,
 			storedID: ps.StoredID,
+			terminal: cloneTerminalRef(ps.Terminal),
 		})
 	}
 	slices.SortFunc(pastes, func(a, b paste) int { return cmp.Compare(a.at, b.at) })
@@ -340,6 +353,7 @@ func (d Draft) WithoutUnreadableFiles() (Draft, []string) {
 			text:        p.text,
 			file:        p.file,
 			storedID:    p.storedID,
+			terminal:    cloneTerminalRef(p.terminal),
 			redacted:    p.redacted,
 			redactionID: p.redactionID,
 			pending:     p.pending,
@@ -711,6 +725,7 @@ func (m Model) insertPaste(added paste) Model {
 		label:       inserted,
 		text:        added.text,
 		file:        added.file,
+		terminal:    cloneTerminalRef(added.terminal),
 		redacted:    added.redacted,
 		redactionID: added.redactionID,
 		pending:     added.pending,

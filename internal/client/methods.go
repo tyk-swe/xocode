@@ -680,6 +680,29 @@ func (c *Client) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLi
 	return rpc.ListPeerLinks.Invoke(ctx, c, probe)
 }
 
+func (c *Client) ListTerminals(ctx context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error) {
+	return rpc.ListTerminals.Invoke(ctx, c, threadID)
+}
+
+func (c *Client) OpenTerminal(ctx context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error) {
+	return rpc.OpenTerminal.Invoke(ctx, c, in)
+}
+
+func (c *Client) WriteTerminal(ctx context.Context, in domain.TerminalWriteInput) error {
+	_, err := rpc.WriteTerminal.Invoke(ctx, c, in)
+	return err
+}
+
+func (c *Client) ResizeTerminal(ctx context.Context, in domain.TerminalResizeInput) error {
+	_, err := rpc.ResizeTerminal.Invoke(ctx, c, in)
+	return err
+}
+
+func (c *Client) CloseTerminal(ctx context.Context, in domain.TerminalCloseInput) error {
+	_, err := rpc.CloseTerminal.Invoke(ctx, c, in)
+	return err
+}
+
 func (c *Client) AddPeerLink(ctx context.Context, in domain.PeerLinkAddInput) (domain.PeerLink, error) {
 	return rpc.AddPeerLink.Invoke(ctx, c, in)
 }

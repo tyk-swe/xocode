@@ -33,6 +33,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/terminal"
 	"github.com/tyk-swe/xocode/internal/textgen"
 	"github.com/tyk-swe/xocode/internal/trace"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -167,6 +168,8 @@ type App struct {
 	acpRegistry     acpregistry.Client
 	sshTunnels      *sshTunnelPool
 	peerHTTPClients *peerHTTPClientPool
+	terminals       *terminal.Manager
+	stopTermCleanup func()
 
 	probeCacheMu      sync.RWMutex
 	probeCache        map[domain.ProviderInstanceID]cachedProbeEntry
@@ -360,6 +363,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.notices = newNoticeHub()
 	a.keepAwake = service.NewKeepAwake(cfg.Diagnostics.KeepAwakeEnabled(), nil)
 	a.monitor = newHostMonitor(cfg.HomeDir, st, a.keepAwake, a.notices)
+	a.terminals = terminal.NewManager(config.TerminalsDir(cfg.HomeDir))
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, a.serveTools)
 	if err != nil {
@@ -382,6 +386,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.scheduler.Start(context.Background())
 	a.prWatcher.Start(context.Background())
 	a.vcs.Start(context.Background())
+	a.stopTermCleanup = startTerminalThreadCleanup(a.engine, a.terminals)
 	ready = true
 	return a, nil
 }
@@ -414,6 +419,12 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.vcs != nil {
 			a.vcs.Close()
+		}
+		if a.stopTermCleanup != nil {
+			a.stopTermCleanup()
+		}
+		if a.terminals != nil {
+			errs = append(errs, a.terminals.Close())
 		}
 		if a.scheduler != nil {
 			a.scheduler.Close()

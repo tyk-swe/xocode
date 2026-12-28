@@ -198,6 +198,8 @@ type Model struct {
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
 	execRun     execState
+	terminal    *terminalScreen
+	terminals   map[domain.ThreadID][]domain.TerminalSession
 
 	lastCommandFingerprint commandFingerprint
 	customCommands         customCommandCache
@@ -530,7 +532,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.handleResize(msg.Width, msg.Height)
-		return m, nil
+		return m, m.resizeActiveTerminalCmd()
 	case tea.FocusMsg:
 		m.focused = true
 		return m, nil
@@ -875,6 +877,24 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case execFinishedMsg:
 		return m.finishExecCommand(msg)
 
+	case terminalsLoadedMsg:
+		if msg.err == nil {
+			m.setThreadTerminals(msg.threadID, msg.sessions)
+		}
+		return m, nil
+
+	case terminalOpenedMsg:
+		return m.applyTerminalOpened(msg)
+
+	case terminalWriteErrMsg:
+		return m, m.setToast(toastError, formatErrorWithContext("Terminal write failed", msg.err))
+
+	case terminalClosedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to close terminal", msg.err))
+		}
+		return m, m.loadTerminalsCmd(msg.threadID)
+
 	case threadDeletedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatError(msg.err))
@@ -1047,7 +1067,7 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 		m.initialDraft = nil
 		var loadCmd tea.Cmd
 		m, loadCmd = m.startThreadLoad(m.activeThreadID)
-		cmds = append(cmds, loadCmd)
+		cmds = append(cmds, loadCmd, m.loadTerminalsCmd(m.activeThreadID))
 	} else if !m.draftMode {
 		m.draftMode = true
 		m.resetDraftState()
@@ -1365,6 +1385,10 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.DurableSequence > m.lastEventSeq {
 			m.lastEventSeq = ev.DurableSequence
 		}
+		m.setThreadTerminals(ev.ThreadID, nil)
+		if m.terminal != nil && m.terminal.threadID == ev.ThreadID {
+			m.terminal = nil
+		}
 		m.removeThread(ev.ThreadID)
 		var discardCmd tea.Cmd
 		m, discardCmd = m.discardThreadDraft(ev.ThreadID)
@@ -1405,6 +1429,8 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		m.bumpDomain(domainStatus)
 		m, diffCmd := m.refreshDiff(false)
 		return m, diffCmd
+	case EventTerminalUpdated:
+		return m.applyTerminalEvent(ev.Terminal)
 	case EventNotice:
 		if ev.Err != nil {
 			return m, m.setToast(toastError, formatError(ev.Err))
@@ -1452,7 +1478,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if m.activeThreadID != "" {
 			var loadCmd tea.Cmd
 			m, loadCmd = m.startThreadLoad(m.activeThreadID)
-			cmds = append(cmds, loadCmd)
+			cmds = append(cmds, loadCmd, m.loadTerminalsCmd(m.activeThreadID))
 		}
 		if m.diff != nil && m.diff.failure != "" {
 			var diffCmd tea.Cmd
@@ -1496,6 +1522,9 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.clearToast()
 			return m, nil
 		}
+	}
+	if m.terminal != nil {
+		return m.handleTerminalMouse(msg)
 	}
 	if m.diff != nil {
 		return m.handleDiffMouse(msg)
@@ -1666,6 +1695,8 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
+	case m.terminal != nil:
+		return m.handleTerminalPaste(msg)
 	case m.diff != nil:
 		return m.handleDiffPaste(msg)
 	case m.sideChatVisible():
@@ -1730,6 +1761,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 	m.jump = ""
 	var closeSideCmd tea.Cmd
 	if id != m.activeThreadID {
+		m.terminal = nil
 		if m.sideChat != nil {
 			m, closeSideCmd = m.closeSideChat()
 		}
@@ -1749,7 +1781,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 	scan := m.syncWorkspaceRoot()
 	var loadCmd tea.Cmd
 	m, loadCmd = m.startThreadLoad(id)
-	return m, tea.Batch(closeSideCmd, scan, loadCmd, m.dispatchCmd("", domain.ThreadReadMarkCommand{
+	return m, tea.Batch(closeSideCmd, scan, loadCmd, m.loadTerminalsCmd(id), m.dispatchCmd("", domain.ThreadReadMarkCommand{
 		BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadReadMark),
 	}))
 }

@@ -30,6 +30,7 @@ const (
 	EventShellUpdated     EventType = "shell.updated"
 	EventWorkflowUpdated  EventType = "workflow.updated"
 	EventVCSUpdated       EventType = "vcs.updated"
+	EventTerminalUpdated  EventType = "terminal.updated"
 	EventNotice           EventType = "notice"
 	EventResync           EventType = "resync"
 	EventConnectionStatus EventType = "connection.status"
@@ -79,6 +80,7 @@ type Event struct {
 	Workflow        *WorkflowOverview              `json:",omitempty"`
 	Workdir         string                         `json:",omitempty"`
 	GitStatus       *checkpoint.WorkspaceGitStatus `json:",omitempty"`
+	Terminal        *domain.TerminalEvent          `json:",omitempty"`
 	DomainEvents    []domain.DomainEvent           `json:",omitempty"`
 	Message         string                         `json:",omitempty"`
 	Err             error                          `json:",omitempty"`
@@ -394,6 +396,12 @@ type Backend interface {
 	ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error)
 
 	ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error)
+
+	ListTerminals(ctx context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error)
+	OpenTerminal(ctx context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error)
+	WriteTerminal(ctx context.Context, in domain.TerminalWriteInput) error
+	ResizeTerminal(ctx context.Context, in domain.TerminalResizeInput) error
+	CloseTerminal(ctx context.Context, in domain.TerminalCloseInput) error
 
 	// The returned unsubscribe function must be safe to call multiple times.
 	Subscribe(ctx context.Context) (<-chan Event, func(), error)

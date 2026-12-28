@@ -16,6 +16,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/sahilm/fuzzy"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
@@ -511,11 +512,24 @@ func (m Model) Token() string {
 func (m Model) WithChoices(choices []prompt.Choice) Model { m.choices = choices; return m.sync() }
 
 func (m Model) Reference(label, text string) Model {
+	return m.insertReference(label, text, nil)
+}
+
+func (m Model) TerminalReference(ref domain.TerminalReference, label, text string) (Model, bool) {
+	if slices.ContainsFunc(m.pastes, func(p paste) bool {
+		return p.terminal != nil && *p.terminal == ref
+	}) {
+		return m, false
+	}
+	return m.insertReference(label, text, &ref), true
+}
+
+func (m Model) insertReference(label, text string, termRef *domain.TerminalReference) Model {
 	if offset := m.cursorOffset(); offset > 0 && !strings.HasSuffix(m.input.Value()[:offset], " ") {
 		m.input.InsertString(" ")
 		m = m.sync()
 	}
-	m = m.insertPaste(paste{label: uniqueLabel("["+label, m.pastes), text: text})
+	m = m.insertPaste(paste{label: uniqueLabel("["+label, m.pastes), text: text, terminal: cloneTerminalRef(termRef)})
 	m.input.InsertString(" ")
 	return m.sync()
 }

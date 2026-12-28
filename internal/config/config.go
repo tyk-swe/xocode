@@ -41,6 +41,7 @@ const (
 	RunDirName         = "run"
 	TracesDirName      = "traces"
 	AttachmentsDirName = "attachments"
+	TerminalsDirName   = "terminals"
 	AgentsDirName      = "agents"
 	DBGateSuffix       = ".gate"
 	DBLockSuffix       = ".lock"
@@ -795,6 +796,10 @@ func DraftsPath(homeDir string) string {
 
 func DraftAttachmentsDir(homeDir string) string {
 	return filepath.Join(homeDir, DraftAttachmentsDirName)
+}
+
+func TerminalsDir(homeDir string) string {
+	return filepath.Join(homeDir, TerminalsDirName)
 }
 
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)

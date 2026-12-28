@@ -442,6 +442,17 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.PeerMCPCall, func(ctx context.Context, in domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
 		return a.HandlePeerMCPCall(ctx, authScopeFromContext(ctx), in)
 	})
+	handle(mux, rpc.ListTerminals, a.ListTerminals)
+	handle(mux, rpc.OpenTerminal, a.OpenTerminal)
+	handle(mux, rpc.WriteTerminal, func(ctx context.Context, in domain.TerminalWriteInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.WriteTerminal(ctx, in)
+	})
+	handle(mux, rpc.ResizeTerminal, func(ctx context.Context, in domain.TerminalResizeInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.ResizeTerminal(ctx, in)
+	})
+	handle(mux, rpc.CloseTerminal, func(ctx context.Context, in domain.TerminalCloseInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.CloseTerminal(ctx, in)
+	})
 	handle(mux, rpc.ExportThreadHandoff, a.ExportThreadHandoff)
 	handle(mux, rpc.ImportThreadHandoff, a.ImportThreadHandoff)
 	handle(mux, rpc.TraceSummary, a.TraceSummary)

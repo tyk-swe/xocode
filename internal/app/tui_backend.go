@@ -407,6 +407,7 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 	if b.app.vcs != nil {
 		vcsCh, unsubVCS = b.app.SubscribeVCS()
 	}
+	termCh, unsubTerm := b.app.SubscribeTerminals()
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {
 		bufSize = tuiSubscribeBuffer
@@ -425,6 +426,9 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 			}
 			if unsubVCS != nil {
 				unsubVCS()
+			}
+			if unsubTerm != nil {
+				unsubTerm()
 			}
 			<-done
 		})
@@ -503,6 +507,17 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 					Type:      tui.EventVCSUpdated,
 					Workdir:   upd.Workdir,
 					GitStatus: &status,
+				})
+			case termEv, ok := <-termCh:
+				if !ok {
+					termCh = nil
+					continue
+				}
+				evCopy := termEv
+				enqueue(tui.Event{
+					Type:     tui.EventTerminalUpdated,
+					ThreadID: termEv.ThreadID,
+					Terminal: &evCopy,
 				})
 			}
 		}
@@ -684,4 +699,24 @@ func (b *TUIBackend) ResetProjectToolApprovals(ctx context.Context, projectID do
 
 func (b *TUIBackend) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error) {
 	return b.app.ListPeerLinks(ctx, probe)
+}
+
+func (b *TUIBackend) ListTerminals(ctx context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error) {
+	return b.app.ListTerminals(ctx, threadID)
+}
+
+func (b *TUIBackend) OpenTerminal(ctx context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error) {
+	return b.app.OpenTerminal(ctx, in)
+}
+
+func (b *TUIBackend) WriteTerminal(ctx context.Context, in domain.TerminalWriteInput) error {
+	return b.app.WriteTerminal(ctx, in)
+}
+
+func (b *TUIBackend) ResizeTerminal(ctx context.Context, in domain.TerminalResizeInput) error {
+	return b.app.ResizeTerminal(ctx, in)
+}
+
+func (b *TUIBackend) CloseTerminal(ctx context.Context, in domain.TerminalCloseInput) error {
+	return b.app.CloseTerminal(ctx, in)
 }

@@ -183,6 +183,9 @@ func (m Model) threadHeader(width int) string {
 	if badge := goalPill(m.palette, m.activeGoal()); badge != "" {
 		left += " " + badge
 	}
+	if badge := terminalPill(m.palette, m.threadTerminals(m.activeThreadID)); badge != "" {
+		left += " " + badge
+	}
 	var rightParts []string
 	if branch != "" {
 		tag := "⎇ " + oneLine(branch)

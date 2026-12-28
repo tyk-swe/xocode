@@ -82,7 +82,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+X` `Z` | Cycle tool-call visibility (`show_all`, `hide_successful`, `hide_all`, `zen`) |
 | `Ctrl+X` `O` or `Alt+O` | Toggle the focused transcript block |
 | `Alt+I` | Inspect the focused transcript block in a full-output viewer |
-| `Ctrl+X` `T` | Suspend the TUI and open `$SHELL` in the active workspace |
+| `Ctrl+X` `T` | Attach to or open a persistent `$SHELL` terminal in the active thread workspace (`Ctrl+\` detaches while keeping processes running, `Alt+V` selects lines to attach to the prompt, `Alt+T` switches sessions) |
 | `Ctrl+X` `V` or `Alt+E` | Edit the composer prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+X` `U` | Undo the last turn |
 | `Ctrl+X` `Q` | Quit |
@@ -198,7 +198,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/usage`, `/usage-limits`, `/limits` | View usage and limits |
 | `/errors` | View recent errors |
 | `/recover` | Inspect and recover failed background work |
-| `/shell` | Suspend the TUI and open `$SHELL` in the active thread worktree or project directory |
+| `/shell [new\|list]` | Attach to or create a persistent workspace terminal for the active thread, start a new one, or switch between running and exited sessions |
 | `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |
 | `/edit [path]` | Open a fuzzy workspace file picker, or edit a specific file in `$VISUAL` or `$EDITOR` |
 | `/exec <command>`, `!<command>` | Run a command in the active workspace, view bounded stdout, stderr, and exit code inline, and press `a` to attach output to the composer (escape a literal `!` with `\!`) |

@@ -44,6 +44,8 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleCtrlC(msg)
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
+	case m.terminal != nil:
+		return m.handleTerminalKey(msg)
 	case m.chord == chordLeader:
 		return m.handleLeaderKey(key)
 	case key == reg.LeaderKey():
@@ -110,6 +112,8 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
+	case m.terminal != nil:
+		return m.handleTerminalCtrlC()
 	case m.diff != nil:
 		return m.closeDiff(), nil
 	case m.sideChatVisible():

@@ -267,7 +267,7 @@ var commands = []Command{
 	{ID: Redo, Category: CategoryView, Title: "Redo the last rollback", Leader: "r", Hint: "redo", Slash: "redo", SearchOnly: true},
 	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents", SearchOnly: true},
 	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list|tools]", SearchOnly: true},
-	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell", SearchOnly: true},
+	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell", Args: "[new|list]", SearchOnly: true},
 	{ID: EditorOpen, Category: CategoryView, Title: "Edit workspace file", Slash: "edit", Args: "[path]", SearchOnly: true},
 	{ID: ExecCommand, Category: CategoryView, Title: "Run command in workspace", Slash: "exec", Args: "<command>", NeedsArgs: true, SearchOnly: true},
 	{ID: ScrollPageUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a page", Keys: []string{"pgup"}, Hidden: true},

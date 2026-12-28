@@ -108,7 +108,7 @@ func (m *Model) enterDraftMode() tea.Cmd {
 	m.resetThreadViewState()
 	m.toastText, m.editingQueuedRunID = "", ""
 	m.draftMode, m.activeThreadID, m.activeProj, m.activeProjShell = true, "", nil, nil
-	m.diff, m.commits = nil, nil
+	m.diff, m.commits, m.terminal = nil, nil, nil
 	m.bumpDomain(domainThreadProj | domainThreads | domainDiff)
 	m.timeline = m.timeline.Clear()
 	*m = m.syncComposerHistory(nil)

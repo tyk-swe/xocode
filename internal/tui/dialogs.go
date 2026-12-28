@@ -87,6 +87,7 @@ const (
 	domainLogin
 	domainHistory
 	domainRecovery
+	domainTerminals
 )
 
 type dialogVersions struct {
@@ -109,6 +110,7 @@ type dialogVersions struct {
 	login          uint64
 	history        uint64
 	recovery       uint64
+	terminals      uint64
 }
 
 func (m *Model) bumpDomain(domains dialogDomain) {
@@ -168,6 +170,9 @@ func (m *Model) bumpDomain(domains dialogDomain) {
 	}
 	if domains&domainRecovery != 0 {
 		m.dialogVer.recovery++
+	}
+	if domains&domainTerminals != 0 {
+		m.dialogVer.terminals++
 	}
 }
 
@@ -229,6 +234,9 @@ func (m Model) domainSnapshot(domains dialogDomain) dialogVersions {
 	}
 	if domains&domainRecovery != 0 {
 		snap.recovery = m.dialogVer.recovery
+	}
+	if domains&domainTerminals != 0 {
+		snap.terminals = m.dialogVer.terminals
 	}
 	return snap
 }

@@ -424,6 +424,12 @@ const ProbePeerLink Method[string, domain.PeerLink] = "ProbePeerLink"
 const RemovePeerLink Method[string, domain.PeerLinkRemoveResult] = "RemovePeerLink"
 const PeerMCPCall Method[domain.PeerMCPCallInput, domain.PeerMCPCallResult] = "PeerMCPCall"
 
+const ListTerminals Method[domain.ThreadID, []domain.TerminalSession] = "ListTerminals"
+const OpenTerminal Method[domain.TerminalOpenInput, domain.TerminalSnapshot] = "OpenTerminal"
+const WriteTerminal Method[domain.TerminalWriteInput, Empty] = "WriteTerminal"
+const ResizeTerminal Method[domain.TerminalResizeInput, Empty] = "ResizeTerminal"
+const CloseTerminal Method[domain.TerminalCloseInput, Empty] = "CloseTerminal"
+
 const ExportThreadHandoff Method[domain.ThreadID, app.ThreadHandoffBundle] = "ExportThreadHandoff"
 
 const ImportThreadHandoff Method[app.ImportThreadHandoffInput, domain.ThreadProjection] = "ImportThreadHandoff"
