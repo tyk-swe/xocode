@@ -39,6 +39,15 @@ func (e *Transfers) ImportPortableThread(ctx context.Context, in ImportPortableT
 	}
 
 	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.ThreadProjection, error) {
+		adapter, err := e.registry.MustGet(in.ModelSelection.InstanceID)
+		if err != nil {
+			return domain.ThreadProjection{}, err
+		}
+		runtimeMode := cmp.Or(in.RuntimeMode, domain.RuntimeModeApprovalRequired)
+		interactionMode := cmp.Or(in.InteractionMode, domain.DefaultInteractionMode)
+		if err := e.policy.ValidateModes(runtimeMode, interactionMode, in.ModelSelection.InstanceID, adapter.Capabilities()); err != nil {
+			return domain.ThreadProjection{}, err
+		}
 		now := state.target.now
 		targetThread := domain.AppThread{
 			ID:                 targetID,
@@ -46,8 +55,8 @@ func (e *Transfers) ImportPortableThread(ctx context.Context, in ImportPortableT
 			Title:              cmp.Or(strings.TrimSpace(in.Title), "Imported Thread"),
 			ProviderInstanceID: in.ModelSelection.InstanceID,
 			ModelSelection:     in.ModelSelection,
-			RuntimeMode:        cmp.Or(in.RuntimeMode, domain.RuntimeModeApprovalRequired),
-			InteractionMode:    cmp.Or(in.InteractionMode, domain.DefaultInteractionMode),
+			RuntimeMode:        runtimeMode,
+			InteractionMode:    interactionMode,
 			Branch:             in.Branch,
 			WorktreePath:       in.WorktreePath,
 			WorktreeOwned:      in.WorktreeOwned,

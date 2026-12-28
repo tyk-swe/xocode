@@ -263,7 +263,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			}
 			active.Add(1)
 			defer active.Done()
-			reqCtx := withTraceRecorder(withAuthTokenID(withAuthScope(r.Context(), scope), tokenID), s.App.TraceRecorder())
+			reqCtx := withTraceRecorder(withAuthTokenID(withAuthScope(app.WithPairingScope(r.Context(), scope), scope), tokenID), s.App.TraceRecorder())
 			handler.ServeHTTP(w, r.WithContext(reqCtx))
 		}),
 	}
@@ -401,6 +401,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "config_conflict"
 			case errors.Is(err, config.ErrPolicyViolation):
 				result.Code = "policy_violation"
+			case errors.Is(err, config.ErrInsufficientScope):
+				result.Code = "insufficient_scope"
 			case errors.Is(err, orchestrator.ErrWorkspaceMissing):
 				result.Code = "workspace_missing"
 			case errors.Is(err, orchestrator.ErrProjectRelocateConflict):

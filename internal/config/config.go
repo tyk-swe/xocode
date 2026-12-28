@@ -24,7 +24,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
+var (
+	ErrConfigConflict    = errors.New("configuration changed concurrently, retry the update")
+	ErrInsufficientScope = errors.New("insufficient token scope")
+)
 
 const (
 	EnvHomeDir              = "XOCODE_HOME"
@@ -89,6 +92,17 @@ func PairingScopeAllows(granted, required string) bool {
 		}
 	}
 	return rank(granted) >= rank(required) && rank(required) > 0
+}
+
+func PairingScopeModeCeiling(scope string) (domain.RuntimeMode, domain.InteractionMode) {
+	switch scope {
+	case PairingScopeFullAccess:
+		return domain.RuntimeModeFullAccess, domain.InteractionModeDefault
+	case PairingScopeOperate:
+		return domain.RuntimeModeAuto, domain.InteractionModeDefault
+	default:
+		return domain.RuntimeModeApprovalRequired, domain.InteractionModePlan
+	}
 }
 
 func HashPairingToken(raw string) string {

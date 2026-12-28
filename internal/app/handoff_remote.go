@@ -199,6 +199,9 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 	if in.Bundle.Version <= 0 {
 		return domain.ThreadProjection{}, fmt.Errorf("invalid thread handoff bundle version %d", in.Bundle.Version)
 	}
+	if err := checkPairingScopeRuntimeMode(ctx, cmp.Or(in.Bundle.RuntimeMode, domain.RuntimeModeApprovalRequired)); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	project, err := a.resolveHandoffTargetProject(ctx, in.Project, in.Bundle.ProjectTitle)
 	if err != nil {
 		return domain.ThreadProjection{}, err
@@ -256,7 +259,7 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 		}
 	}
 
-	return a.engine.Transfers.ImportPortableThread(ctx, orchestrator.ImportPortableThreadInput{
+	proj, err := a.engine.Transfers.ImportPortableThread(ctx, orchestrator.ImportPortableThreadInput{
 		ProjectID:       project.ID,
 		Title:           in.Bundle.Title,
 		ModelSelection:  selection,
@@ -270,6 +273,13 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 		CreatedBy:       domain.ActorUser,
 		CreationSource:  domain.CreationSourceCLI,
 	})
+	if err != nil {
+		if worktreeOwned && worktreePath != "" {
+			_, _ = gitRun(ctx, project.WorkspaceRoot, "worktree", "remove", "--force", worktreePath)
+		}
+		return domain.ThreadProjection{}, err
+	}
+	return proj, nil
 }
 
 func (a *App) resolveHandoffTargetProject(ctx context.Context, explicit, fallbackTitle string) (domain.Project, error) {

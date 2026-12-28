@@ -309,6 +309,12 @@ func (a *App) creationProject(ctx context.Context, in CreateThreadInput) (domain
 }
 
 func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.ThreadProjection, error) {
+	if err := checkPairingScopeAdditionalDirs(ctx, in.AdditionalDirs); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if err := checkPairingScopeRuntimeMode(ctx, in.RuntimeMode); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	project, ok, err := a.creationProject(ctx, in)
 	if err != nil {
 		return domain.ThreadProjection{}, err
@@ -353,6 +359,10 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		return domain.ThreadProjection{}, err
 	}
 	defaults := a.Config().Defaults
+	effectiveRuntimeMode := cmp.Or(runtimeMode, defaults.RuntimeMode, domain.DefaultRuntimeMode)
+	if err := checkPairingScopeRuntimeMode(ctx, effectiveRuntimeMode); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	var worktree bool
 	if !project.Scratch {
 		switch {
@@ -410,6 +420,9 @@ func (a *App) RespondRuntimeRequest(
 	cmd domain.RuntimeRequestRespondCommand,
 	answerAttachmentPaths map[string][]string,
 ) (domain.CommandReceipt, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, cmd.ThreadID); err != nil {
+		return domain.CommandReceipt{}, err
+	}
 	if cmd.CommandID == "" {
 		cmd.BaseCommand = domain.NewBaseCommand(cmd.ThreadID, domain.CmdRuntimeRequestRespond)
 	}
@@ -443,6 +456,9 @@ func (a *App) RespondRuntimeRequest(
 }
 
 func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.SendMessageResult, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, in.ThreadID); err != nil {
+		return orchestrator.SendMessageResult{}, err
+	}
 	rawText := in.Text
 	var slashResolved resolvedSlashCommand
 	if _, _, isSlash := prompt.ParseSlashInvocation(rawText); isSlash {
@@ -471,6 +487,11 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 		)
 		if err != nil {
 			return orchestrator.SendMessageResult{}, err
+		}
+		if slashResolved.runtimeMode != nil {
+			if err := checkPairingScopeRuntimeMode(ctx, *slashResolved.runtimeMode); err != nil {
+				return orchestrator.SendMessageResult{}, err
+			}
 		}
 		rawText = slashResolved.text
 	}
@@ -527,6 +548,9 @@ func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit 
 }
 
 func (a *App) SwitchProvider(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (orchestrator.SwitchProviderResult, domain.ModelSelection, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, id); err != nil {
+		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, err
+	}
 	selection, err := a.threadSelection(ctx, id, explicit)
 	if err != nil {
 		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, err
@@ -546,6 +570,9 @@ type ForkInput struct {
 }
 
 func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.ForkThreadResult, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, input.SourceThreadID); err != nil {
+		return orchestrator.ForkThreadResult{}, err
+	}
 	point := input.SourcePoint
 	point.Type = cmp.Or(point.Type, "latest_stable")
 	cmd := domain.ThreadForkCommand{
@@ -617,6 +644,9 @@ type QueueEdit struct {
 }
 
 func (a *App) EditQueuedRun(ctx context.Context, input QueueEdit) (domain.ThreadProjection, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, input.ThreadID); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	base := domain.NewBaseCommand(input.ThreadID, domain.CmdQueuedRunEdit)
 	return Attaching(ctx, a, base.CommandID, input.AttachmentPaths, func(added []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		return a.Apply(ctx, domain.QueuedRunEditCommand{

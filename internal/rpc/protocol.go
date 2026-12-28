@@ -124,6 +124,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 				return out.Value, config.ErrPolicyViolation
 			}
 			return out.Value, fmt.Errorf("%w: %s", config.ErrPolicyViolation, msg)
+		case "insufficient_scope":
+			msg := strings.TrimPrefix(out.Error, config.ErrInsufficientScope.Error()+": ")
+			if msg == config.ErrInsufficientScope.Error() {
+				return out.Value, config.ErrInsufficientScope
+			}
+			return out.Value, fmt.Errorf("%w: %s", config.ErrInsufficientScope, msg)
 		case "workspace_missing":
 			msg := strings.TrimPrefix(out.Error, orchestrator.ErrWorkspaceMissing.Error()+": ")
 			if msg == orchestrator.ErrWorkspaceMissing.Error() {
