@@ -61,6 +61,29 @@ func autoSettlementBlocked(proj domain.ThreadProjection, prs []domain.ThreadLink
 		slices.ContainsFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool { return pr.Watching })
 }
 
+func autoSettlementShellBlocked(shell domain.ThreadShell, prs []domain.ThreadLinkedPullRequest) bool {
+	if shell.Settled || shell.SettledAt != nil || shell.ArchivedAt != nil || shell.DeletedAt != nil ||
+		shell.Pinned || shell.PinnedAt != nil || shell.AutoSettleDisabled || shell.AutoSettleDisabledAt != nil ||
+		shell.Goal.IsActive() || shell.ActiveRunID != nil || shell.QueuedRunCount > 0 ||
+		shell.RunningTaskCount > 0 || shell.RunningNativeCount > 0 ||
+		shell.PendingRuntimeRequest != nil || shell.ActiveBackgroundWaitCount > 0 {
+		return true
+	}
+	return slices.ContainsFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool { return pr.Watching })
+}
+
+func EvaluateAutoSettlementShell(shell domain.ThreadShell, cmd domain.ThreadAutoSettleCommand, now time.Time) bool {
+	if autoSettlementShellBlocked(shell, cmd.PullRequests) || cmd.KeepThreadsWithPullRequests && len(cmd.PullRequests) > 0 {
+		return false
+	}
+	if cmd.SettleOnPullRequestTerminal && len(cmd.PullRequests) > 0 {
+		if _, ok := pullRequestsTerminalAt(cmd.PullRequests); ok {
+			return true
+		}
+	}
+	return shell.ActivityAt.Add(time.Duration(cmd.InactivityDays * float64(24*time.Hour))).Before(now)
+}
+
 func EvaluateAutoSettlement(proj domain.ThreadProjection, cmd domain.ThreadAutoSettleCommand, now time.Time) bool {
 	if autoSettlementBlocked(proj, cmd.PullRequests) || cmd.KeepThreadsWithPullRequests && len(cmd.PullRequests) > 0 {
 		return false
