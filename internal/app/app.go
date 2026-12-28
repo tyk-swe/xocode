@@ -343,6 +343,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		scheduler.WithUsageLimitFailover(a.resolveUsageLimitFailover),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
 		scheduler.WithIdleCompactionConfig(func() config.CompactionConfig { return a.Config().Compaction }),
+		scheduler.WithSecretStore(a.secrets),
 		scheduler.WithTickHook(a.PollWorkflowScheduleTriggers),
 	)
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,

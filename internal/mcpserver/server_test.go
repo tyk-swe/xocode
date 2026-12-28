@@ -5495,3 +5495,61 @@ func TestGrantEmitsDeduplicatedStartupNotices(t *testing.T) {
 		t.Fatalf("expected 1 deduplicated MCP notice and 1 instruction warning notice, got mcp=%d instr=%d items=%+v", mcpNotices, instrNotices, proj.TurnItems)
 	}
 }
+
+func TestMCPWebhookScheduleCreationAndDeliveryLogs(t *testing.T) {
+	t.Parallel()
+	var sched *scheduler.Scheduler
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		sched = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+		sched.SetWebhookBaseURL("http://127.0.0.1:43210")
+		b.Scheduler = sched
+	})
+	_, tools := runningThread(t, h, "Webhook Manager")
+	session := agent(t, overHTTP(tools))
+
+	type webhookTaskResp struct {
+		domain.ScheduledTask
+		WebhookURL string `json:"webhookUrl"`
+	}
+	created := reply[webhookTaskResp](t, session, "schedule_task", map[string]any{
+		"title":  "Build hook",
+		"prompt": "Check build {{payload.buildId}}",
+		"schedule": map[string]any{
+			"type": "webhook",
+			"webhook": map[string]any{
+				"allowedMethods": []string{"POST"},
+			},
+		},
+	})
+	if created.ID == "" || created.Schedule.Type != domain.ScheduleTypeWebhook {
+		t.Fatalf("unexpected webhook task response: %+v", created)
+	}
+	if !strings.HasPrefix(created.WebhookURL, "http://127.0.0.1:43210/api/hooks/") {
+		t.Fatalf("expected one-time local webhookUrl, got %q", created.WebhookURL)
+	}
+
+	parts := strings.Split(strings.TrimPrefix(created.WebhookURL, "http://127.0.0.1:43210/api/hooks/"), "/")
+	if len(parts) != 2 {
+		t.Fatalf("unexpected webhook URL parts: %q", created.WebhookURL)
+	}
+	badOut := sched.HandleWebhook(t.Context(), scheduler.WebhookInput{
+		HookID: parts[0],
+		Token:  "invalid-token",
+		Method: "POST",
+	})
+	if badOut.HTTPStatus != 401 {
+		t.Fatalf("expected 401 for bad token, got %+v", badOut)
+	}
+
+	type deliveriesResp struct {
+		ScheduledTaskID domain.ScheduledTaskID   `json:"scheduledTaskId"`
+		Deliveries      []domain.WebhookDelivery `json:"deliveries"`
+	}
+	deliv := reply[deliveriesResp](t, session, "list_webhook_deliveries", map[string]any{
+		"scheduledTaskId": created.ID,
+		"limit":           10,
+	})
+	if len(deliv.Deliveries) != 1 || deliv.Deliveries[0].Status != domain.WebhookDeliveryRejected || deliv.Deliveries[0].HTTPStatus != 401 {
+		t.Fatalf("unexpected deliveries from MCP: %+v", deliv)
+	}
+}

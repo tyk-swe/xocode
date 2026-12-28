@@ -160,9 +160,12 @@ See [Checkpoints and worktrees](./checkpoints.md).
 ```text
 xocode schedule list [--project <id-or-path> | --thread <id>]
 xocode schedule show <id>
+xocode schedule deliveries <id> [--limit <n>]
 xocode schedule create --prompt <text> [--title <title>] [--project <id-or-path> | --thread <id>]
-                       (--schedule <duration-or-time-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
+                       (--schedule <duration-or-time-or-webhook-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
                        [--fresh-session] [--enabled=false] [--bind=false]
+                       [--webhook-methods <GET,POST,PUT,PATCH>] [--webhook-secret <secret>] [--webhook-hmac-header <name>]
+                       [--webhook-rate-limit <n>] [--webhook-rate-window <sec>] [--webhook-dedupe-window <sec>] [--webhook-prompt-template <tmpl>]
 xocode schedule edit <id> [--prompt <text>] [--title <title>] [--schedule <value>] [--thread <id> | --bind=false] [--fresh-session=false]
 xocode schedule enable|disable|run|delete <id>
 ```

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -28,6 +29,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/rpc"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/trace"
@@ -188,8 +190,14 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		TLSFingerprint: tlsFingerprint,
 	}
 	s.endpoint = endpoint
+	s.App.SetWebhookBaseURL(webhookBaseURL(endpoint))
 
 	versionPrefix := fmt.Sprintf("/v%d", rpc.Version)
+	webhookMux := http.NewServeMux()
+	webhookHandler := s.handleWebhook(ctx)
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch} {
+		webhookMux.HandleFunc(method+" /api/hooks/{hookId}/{token}", webhookHandler)
+	}
 	mux := http.NewServeMux()
 	routes(mux, s.App, ctx)
 	mux.HandleFunc("POST /status", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -251,6 +259,13 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		IdleTimeout:       time.Minute,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/hooks/") {
+				active.Add(1)
+				defer active.Done()
+				r.Header.Del("Cookie")
+				webhookMux.ServeHTTP(w, r)
+				return
+			}
 			cfg := s.App.Config()
 			origins := allowedOrigins
 			if len(origins) == 0 {
@@ -297,6 +312,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		}
 		endpoint.PublicURL = publicURL
 		s.endpoint = endpoint
+		s.App.SetWebhookBaseURL(webhookBaseURL(endpoint))
 	}
 
 	if err := publish(path, endpoint); err != nil {
@@ -361,6 +377,64 @@ func publish(path string, e rpc.Endpoint) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
+}
+
+func webhookBaseURL(ep rpc.Endpoint) string {
+	if ep.PublicURL != "" {
+		return strings.TrimRight(ep.PublicURL, "/")
+	}
+	return fmt.Sprintf("%s://%s", ep.Scheme, net.JoinHostPort(ep.Host, strconv.Itoa(ep.Port)))
+}
+
+func (s *Server) handleWebhook(lifetime context.Context) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("Cookie")
+		hookID := r.PathValue("hookId")
+		token := r.PathValue("token")
+
+		var body []byte
+		bodyTooLarge := false
+		if r.Body != nil {
+			if r.ContentLength > scheduler.MaxWebhookBodyBytes {
+				bodyTooLarge = true
+			} else {
+				limited := io.LimitReader(r.Body, scheduler.MaxWebhookBodyBytes+1)
+				readBytes, err := io.ReadAll(limited)
+				if err != nil {
+					writeWebhookJSON(w, http.StatusBadRequest, scheduler.WebhookOutcome{
+						Status: domain.WebhookDeliveryRejected,
+						Error:  "failed to read request body",
+					})
+					return
+				}
+				if len(readBytes) > scheduler.MaxWebhookBodyBytes {
+					bodyTooLarge = true
+				} else {
+					body = readBytes
+				}
+			}
+		}
+
+		outcome := s.App.HandleWebhook(lifetime, scheduler.WebhookInput{
+			HookID:       hookID,
+			Token:        token,
+			Method:       r.Method,
+			Headers:      r.Header,
+			Query:        r.URL.Query(),
+			Body:         body,
+			BodyTooLarge: bodyTooLarge,
+		})
+		if outcome.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(outcome.RetryAfter))
+		}
+		writeWebhookJSON(w, outcome.HTTPStatus, outcome)
+	}
+}
+
+func writeWebhookJSON(w http.ResponseWriter, status int, outcome scheduler.WebhookOutcome) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(outcome)
 }
 
 func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(context.Context, I) (O, error)) {

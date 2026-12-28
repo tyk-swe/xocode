@@ -18,7 +18,7 @@ xocode schedule create --prompt "Morning triage" --project . \
 
 Timing flags also work on `xocode schedule edit <id>`. Inspect the next occurrence and last result with `xocode schedule show <id>`. You can also manage schedules inside the TUI with `/schedules`.
 
-The server must be running when a schedule fires. Webhook schedules are unavailable (use workflow [HTTP hooks](./workflows.md#http-hooks) for event-driven runs).
+The server must be running when a schedule fires. Local webhook schedules listen on `/api/hooks/{hookId}/{token}` on the running server (supporting `GET`, `POST`, `PUT`, and `PATCH`, optional HMAC verification, payload filters, sliding-window rate limits, deduplication, and prompt templating). Create one with `--schedule webhook` to receive its one-time URL, and inspect recent deliveries with `xocode schedule deliveries <id>`.
 
 ## Bound and unbound tasks
 

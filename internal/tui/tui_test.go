@@ -8263,6 +8263,33 @@ func TestStructuredPRIssueAndScheduleDialogsAvoidRawJSONAndJargon(t *testing.T) 
 	assertScreen(t, m, []string{"Nightly audit", "Status: Enabled", "Schedule: Every 1h0m0s", "Gate script: test -f .ready", "Check open PRs"}, []string{`"scheduledTaskId"`, `"everyMs"`})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
+	webhookTask := domain.ScheduledTask{
+		ID:      "sch_wh_1",
+		Title:   "CI webhook",
+		Prompt:  "Inspect failure",
+		Enabled: true,
+		Schedule: domain.ScheduledTaskSchedule{
+			Type: domain.ScheduleTypeWebhook,
+			Webhook: &domain.WebhookScheduleConfig{
+				HookID:          "whk_demo",
+				AllowedMethods:  []string{"POST", "PUT"},
+				HMAC:            &domain.WebhookHMACConfig{SecretRef: "sec_123", Algorithm: "sha256"},
+				RateLimit:       &domain.WebhookRateLimit{MaxRequests: 10, WindowSec: 60},
+				DedupeWindowSec: 30,
+			},
+		},
+	}
+	m = m.details(webhookTask.Title, formatScheduleTask(webhookTask))
+	assertScreen(t, m, []string{"CI webhook", "Webhook (POST, PUT; HMAC)", "Hook ID: whk_demo", "Rate limit: 10 req / 60s", "Dedupe window: 30s"}, []string{"sec_123"})
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	delivText := formatWebhookDeliveries([]domain.WebhookDelivery{
+		{ID: "whd_1", Method: "POST", Status: domain.WebhookDeliveryRejected, HTTPStatus: 401, Error: "invalid HMAC signature", ReceivedAt: time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)},
+	})
+	if !strings.Contains(delivText, "POST") || !strings.Contains(delivText, "rejected (401)") || !strings.Contains(delivText, "invalid HMAC signature") {
+		t.Fatalf("unexpected formatted webhook deliveries: %q", delivText)
+	}
+
 	m, _ = m.scheduleForm(task)
 	assertScreen(t, m, []string{"Schedule", "1h0m0s", "Gate script", "test -f .ready", "yes", "no"}, []string{"RFC3339", "fixed_time JSON"})
 	m = sendKey(t, m, press(tea.KeyEscape))

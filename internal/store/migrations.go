@@ -544,6 +544,11 @@ CREATE INDEX IF NOT EXISTS idx_projections_trace_project_updated
 	WHERE deleted_at IS NULL;
 `,
 	},
+	{
+		version: 25,
+		name:    "webhook_schedules_and_deliveries",
+		run:     migrateWebhookSchedulesAndDeliveries,
+	},
 }
 
 func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
@@ -1014,6 +1019,61 @@ CREATE INDEX IF NOT EXISTS idx_projections_prompt_cache_expires
 		); err != nil {
 			return fmt.Errorf("update thread %s maintenance columns: %w", row.threadID, err)
 		}
+	}
+	return nil
+}
+
+func migrateWebhookSchedulesAndDeliveries(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect scheduled_tasks columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(scheduled_tasks)",
+	)
+	if err != nil {
+		return err
+	}
+	hasHookID := false
+	for _, col := range cols {
+		if col == "hook_id" {
+			hasHookID = true
+			break
+		}
+	}
+	if !hasHookID {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE scheduled_tasks ADD COLUMN hook_id TEXT"); err != nil {
+			return fmt.Errorf("add scheduled_tasks.hook_id column: %w", err)
+		}
+	}
+
+	const ddl = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_scheduled_tasks_hook_id
+	ON scheduled_tasks (hook_id)
+	WHERE hook_id IS NOT NULL AND hook_id != '';
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+	delivery_id TEXT PRIMARY KEY,
+	task_id TEXT NOT NULL,
+	hook_id TEXT NOT NULL,
+	method TEXT NOT NULL,
+	status TEXT NOT NULL,
+	http_status INTEGER NOT NULL,
+	payload_json TEXT NOT NULL,
+	received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_task_received
+	ON webhook_deliveries (task_id, received_at DESC, delivery_id DESC);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_hook_received
+	ON webhook_deliveries (hook_id, received_at DESC, delivery_id DESC);
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create webhook delivery tables and indexes: %w", err)
 	}
 	return nil
 }

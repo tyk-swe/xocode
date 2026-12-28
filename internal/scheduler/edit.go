@@ -16,6 +16,7 @@ type Request struct {
 	Target domain.WorkspaceTarget
 	Action string
 	ID     domain.ScheduledTaskID
+	Limit  int
 	Edit
 }
 
@@ -27,21 +28,27 @@ type Edit struct {
 }
 
 type Result struct {
-	Tasks   []domain.ScheduledTask `json:"tasks,omitempty"`
-	Task    *domain.ScheduledTask  `json:"task,omitempty"`
-	Deleted bool                   `json:"deleted,omitempty"`
+	Tasks      []domain.ScheduledTask   `json:"tasks,omitempty"`
+	Task       *domain.ScheduledTask    `json:"task,omitempty"`
+	WebhookURL string                   `json:"webhookUrl,omitempty"`
+	Deliveries []domain.WebhookDelivery `json:"deliveries,omitempty"`
+	Deleted    bool                     `json:"deleted,omitempty"`
 }
 
 func ParseSchedule(raw string) (domain.ScheduledTaskSchedule, error) {
-	if d, err := time.ParseDuration(raw); err == nil {
+	trimmed := strings.TrimSpace(raw)
+	if strings.EqualFold(trimmed, "webhook") {
+		return domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeWebhook}, nil
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil {
 		return domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: d.Milliseconds()}, nil
 	}
-	if at, err := time.Parse(time.RFC3339, raw); err == nil {
+	if at, err := time.Parse(time.RFC3339, trimmed); err == nil {
 		return domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &at}, nil
 	}
 	var sched domain.ScheduledTaskSchedule
-	if err := json.Unmarshal([]byte(raw), &sched); err != nil {
-		return sched, fmt.Errorf("use an interval like 1h, RFC3339 time or fixed_time schedule JSON")
+	if err := json.Unmarshal([]byte(trimmed), &sched); err != nil {
+		return sched, fmt.Errorf("use an interval like 1h, RFC3339 time, webhook, or schedule JSON")
 	}
 	return sched, nil
 }

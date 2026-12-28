@@ -156,6 +156,66 @@ const (
 	ScheduleTypeWebhook   ScheduledTaskScheduleType = "webhook"
 )
 
+type WebhookFilterRule struct {
+	Path     string `json:"path"`
+	Operator string `json:"operator,omitempty"`
+	Value    string `json:"value,omitempty"`
+}
+
+type WebhookRateLimit struct {
+	MaxRequests int `json:"maxRequests,omitempty"`
+	WindowSec   int `json:"windowSec,omitempty"`
+}
+
+type WebhookHMACConfig struct {
+	SecretRef       SecretRef `json:"secretRef,omitempty"`
+	Secret          string    `json:"secret,omitempty"`
+	Header          string    `json:"header,omitempty"`
+	Algorithm       string    `json:"algorithm,omitempty"`
+	Prefix          string    `json:"prefix,omitempty"`
+	TimestampHeader string    `json:"timestampHeader,omitempty"`
+	MaxAgeSec       int       `json:"maxAgeSec,omitempty"`
+}
+
+type WebhookScheduleConfig struct {
+	HookID          string              `json:"hookId,omitempty"`
+	TokenHash       string              `json:"tokenHash,omitempty"`
+	HMAC            *WebhookHMACConfig  `json:"hmac,omitempty"`
+	AllowedMethods  []string            `json:"allowedMethods,omitempty"`
+	Filters         []WebhookFilterRule `json:"filters,omitempty"`
+	RateLimit       *WebhookRateLimit   `json:"rateLimit,omitempty"`
+	DedupeWindowSec int                 `json:"dedupeWindowSec,omitempty"`
+	DedupeKeyPath   string              `json:"dedupeKeyPath,omitempty"`
+	PromptTemplate  string              `json:"promptTemplate,omitempty"`
+}
+
+type WebhookDeliveryStatus string
+
+const (
+	WebhookDeliverySucceeded    WebhookDeliveryStatus = "succeeded"
+	WebhookDeliveryRejected     WebhookDeliveryStatus = "rejected"
+	WebhookDeliveryFiltered     WebhookDeliveryStatus = "filtered"
+	WebhookDeliveryDeduplicated WebhookDeliveryStatus = "deduplicated"
+	WebhookDeliveryRateLimited  WebhookDeliveryStatus = "rate_limited"
+	WebhookDeliverySkipped      WebhookDeliveryStatus = "skipped"
+	WebhookDeliveryFailed       WebhookDeliveryStatus = "failed"
+)
+
+type WebhookDelivery struct {
+	ID            WebhookDeliveryID     `json:"deliveryId"`
+	TaskID        ScheduledTaskID       `json:"scheduledTaskId,omitempty"`
+	HookID        string                `json:"hookId"`
+	Method        string                `json:"method"`
+	Status        WebhookDeliveryStatus `json:"status"`
+	HTTPStatus    int                   `json:"httpStatus"`
+	FilterMatched *bool                 `json:"filterMatched,omitempty"`
+	DedupeKey     string                `json:"dedupeKey,omitempty"`
+	Error         string                `json:"error,omitempty"`
+	ThreadID      *ThreadID             `json:"threadId,omitempty"`
+	RunID         *RunID                `json:"runId,omitempty"`
+	ReceivedAt    time.Time             `json:"receivedAt"`
+}
+
 type ScheduledTaskSchedule struct {
 	Type      ScheduledTaskScheduleType `json:"type"`
 	EveryMs   int64                     `json:"everyMs,omitempty"`
@@ -163,6 +223,7 @@ type ScheduledTaskSchedule struct {
 	Weekdays  []int                     `json:"weekdays,omitempty"`
 	TimeZone  string                    `json:"timeZone,omitempty"`
 	RunAt     *time.Time                `json:"runAt,omitempty"`
+	Webhook   *WebhookScheduleConfig    `json:"webhook,omitempty"`
 }
 
 type ScheduledTaskRunStatus string

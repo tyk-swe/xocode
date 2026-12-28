@@ -8,6 +8,23 @@ import (
 	"github.com/tyk-swe/xocode/internal/scheduler"
 )
 
+func (a *App) SetWebhookBaseURL(baseURL string) {
+	if a.scheduler != nil {
+		a.scheduler.SetWebhookBaseURL(baseURL)
+	}
+}
+
+func (a *App) HandleWebhook(ctx context.Context, in scheduler.WebhookInput) scheduler.WebhookOutcome {
+	if a.scheduler == nil {
+		return scheduler.WebhookOutcome{
+			HTTPStatus: 503,
+			Status:     domain.WebhookDeliveryFailed,
+			Error:      "scheduler is unavailable",
+		}
+	}
+	return a.scheduler.HandleWebhook(ctx, in)
+}
+
 func (a *App) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Result, error) {
 	var task domain.ScheduledTask
 	target := in.Target
@@ -33,6 +50,9 @@ func (a *App) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Res
 		return scheduler.Result{Tasks: tasks}, err
 	case "show":
 		return scheduler.Result{Task: &task}, nil
+	case "deliveries":
+		deliveries, err := a.scheduler.ListWebhookDeliveries(ctx, in.ID, in.Limit)
+		return scheduler.Result{Task: &task, Deliveries: deliveries}, err
 	case "delete":
 		deleted, err := a.scheduler.DeleteTask(ctx, in.ID)
 		return scheduler.Result{Deleted: deleted}, err
@@ -60,6 +80,12 @@ func (a *App) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Res
 	if err != nil {
 		return scheduler.Result{}, err
 	}
-	saved, err := a.scheduler.SaveTask(ctx, prepared)
-	return scheduler.Result{Task: &saved}, err
+	saved, err := a.scheduler.SaveTaskWithResult(ctx, prepared, "")
+	if err != nil {
+		return scheduler.Result{}, err
+	}
+	return scheduler.Result{
+		Task:       &saved.Task,
+		WebhookURL: scheduler.WebhookURLForPath(a.scheduler.WebhookBaseURL(), saved.WebhookPath),
+	}, nil
 }

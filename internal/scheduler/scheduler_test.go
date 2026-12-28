@@ -68,13 +68,23 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	sched := New(st, nil, nil)
-	if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+	whRes, err := sched.SaveTaskWithResult(ctx, domain.ScheduledTask{
 		ProjectID: "prj_1",
 		Prompt:    "check",
 		Enabled:   true,
 		Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeWebhook},
-	}); err == nil {
-		t.Fatalf("expected webhook schedule to be rejected")
+	}, "")
+	if err != nil {
+		t.Fatalf("expected webhook schedule to be accepted: %v", err)
+	}
+	if whRes.Task.NextRunAt != nil || whRes.Task.Schedule.Webhook == nil || whRes.Task.Schedule.Webhook.HookID == "" || whRes.Task.Schedule.Webhook.TokenHash == "" {
+		t.Fatalf("unexpected webhook task saved: %+v", whRes.Task)
+	}
+	if !strings.HasPrefix(whRes.WebhookPath, "/api/hooks/"+whRes.Task.Schedule.Webhook.HookID+"/") {
+		t.Fatalf("unexpected webhook path %q", whRes.WebhookPath)
+	}
+	if _, err := sched.DeleteTask(ctx, whRes.Task.ID); err != nil {
+		t.Fatalf("DeleteTask(webhook): %v", err)
 	}
 
 	saved, err := sched.SaveTask(ctx, domain.ScheduledTask{

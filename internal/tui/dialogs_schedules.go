@@ -38,15 +38,26 @@ func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
 			}
 		}
 	}
-	submitting := req.Action != "list"
+	submitting := req.Action != "list" && req.Action != "deliveries"
 	return startOperationWithSpec(m, operationSpec[scheduler.Result]{
 		title:      "Schedules",
 		submitting: submitting,
 		run:        func(ctx context.Context, b Backend) (scheduler.Result, error) { return b.Schedule(ctx, req) },
 		onSuccessUI: func(m Model, res scheduler.Result) (Model, tea.Cmd) {
+			if req.Action == "deliveries" {
+				title := "Webhook deliveries"
+				if res.Task != nil && res.Task.Title != "" {
+					title = res.Task.Title + " deliveries"
+				}
+				return m.details(title, formatWebhookDeliveries(res.Deliveries)), nil
+			}
 			if req.Action != "list" {
 				if res.Task != nil {
-					return m.details(res.Task.Title, formatScheduleTask(*res.Task)), nil
+					body := formatScheduleTask(*res.Task)
+					if res.WebhookURL != "" {
+						body = "Webhook URL (shown once): " + res.WebhookURL + "\n\n" + body
+					}
+					return m.details(res.Task.Title, body), nil
 				}
 				return m.closeDialogs(), m.setToast(toastSuccess, "Schedule deleted")
 			}
@@ -58,6 +69,8 @@ func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
 				item.Description = "Disabled"
 				if task.NextRunAt != nil {
 					item.Description = "Next " + task.NextRunAt.Local().Format(time.RFC1123)
+				} else if task.Schedule.Type == domain.ScheduleTypeWebhook && task.Enabled {
+					item.Description = "Webhook (listening)"
 				}
 				items = append(items, item)
 			}
@@ -72,6 +85,11 @@ func (m Model) taskActions(task domain.ScheduledTask) (Model, tea.Cmd) {
 	items := []dialog.Item[intent]{
 		option("Inspect", func(m Model) (Model, tea.Cmd) { return m.details(task.Title, formatScheduleTask(task)), nil }),
 		option("Edit", func(m Model) (Model, tea.Cmd) { return m.scheduleForm(task) }),
+	}
+	if task.Schedule.Type == domain.ScheduleTypeWebhook {
+		items = append(items, option("Deliveries", func(m Model) (Model, tea.Cmd) {
+			return m.schedule(scheduler.Request{Action: "deliveries", ID: task.ID, Limit: 20})
+		}))
 	}
 	toggle := "enable"
 	if task.Enabled {
