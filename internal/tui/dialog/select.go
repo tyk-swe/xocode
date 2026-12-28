@@ -65,6 +65,7 @@ type Select[I any] struct {
 	note            string
 	empty           string
 	base            []Item[I]
+	search          []searchEntry
 	typed           func(query string) []Item[I]
 	items           []Item[I]
 	actions         []Action[I]
@@ -83,6 +84,14 @@ type row struct {
 	header   string
 	item     int
 	disabled bool
+}
+
+type searchEntry struct {
+	index       int
+	title       string
+	lowerTitle  string
+	titlePhrase string
+	lowerText   string
 }
 
 func (r row) selectable() bool { return r.item >= 0 && !r.disabled }
@@ -118,6 +127,7 @@ func NewSelectWithConfig[I any](cfg SelectConfig[I]) (Select[I], tea.Cmd) {
 		title:   cfg.Title,
 		width:   cfg.Width,
 		base:    cfg.Items,
+		search:  buildSearchIndex(cfg.Items),
 		tabs:    cfg.Tabs,
 		note:    cfg.Note,
 		empty:   cfg.Empty,
@@ -156,6 +166,7 @@ func (s Select[I]) WithEmpty(message string) Select[I] {
 func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	selected, previous := s.selectedKey(), s.cursor
 	s.base = items
+	s.search = buildSearchIndex(items)
 	s.tab = s.resolveTab("")
 	s = s.rebuild()
 	if selected != "" {
@@ -296,52 +307,81 @@ func (s Select[I]) appendGroup(rows []row, title string, indexes []int) []row {
 	return rows
 }
 
-func (s Select[I]) matchRows(query string) []row {
-	words := strings.Fields(strings.ToLower(query))
-	phrase := strings.Join(words, " ")
-	var searchable, exact, inTitle, elsewhere []int
-	for i, item := range s.items {
+func buildSearchIndex[I any](items []Item[I]) []searchEntry {
+	index := make([]searchEntry, 0, len(items))
+	for i, item := range items {
 		if item.BrowseOnly {
 			continue
 		}
-		searchable = append(searchable, i)
-		switch {
-		case strings.Join(strings.Fields(strings.ToLower(item.Title)), " ") == phrase:
-			exact = append(exact, i)
-		case containsAll(item.Title, words):
-			inTitle = append(inTitle, i)
-		case containsAll(strings.Join([]string{item.Title, item.Description, item.Category, item.Keywords}, " "), words):
-			elsewhere = append(elsewhere, i)
-		}
+		lowerTitle := strings.ToLower(item.Title)
+		index = append(index, searchEntry{
+			index:       i,
+			title:       item.Title,
+			lowerTitle:  lowerTitle,
+			titlePhrase: strings.Join(strings.Fields(lowerTitle), " "),
+			lowerText:   strings.ToLower(strings.Join([]string{item.Title, item.Description, item.Category, item.Keywords}, " ")),
+		})
 	}
-	matched := slices.Concat(exact, inTitle, elsewhere)
-	titles := make([]string, len(searchable))
-	for j, i := range searchable {
-		titles[j] = s.items[i].Title
+	return index
+}
+
+func (s Select[I]) matchRows(query string) []row {
+	words := strings.Fields(strings.ToLower(query))
+	phrase := strings.Join(words, " ")
+	var exact, inTitle, elsewhere, unmatched []int
+	var unmatchedTitles []string
+	for _, entry := range s.search {
+		switch {
+		case entry.titlePhrase == phrase:
+			exact = append(exact, entry.index)
+		case containsAllLower(entry.lowerTitle, words):
+			inTitle = append(inTitle, entry.index)
+		case containsAllLower(entry.lowerText, words):
+			elsewhere = append(elsewhere, entry.index)
+		default:
+			unmatched = append(unmatched, entry.index)
+			unmatchedTitles = append(unmatchedTitles, entry.title)
+		}
 	}
 	var fuzzyOnly []int
-	for _, match := range fuzzy.Find(query, titles) {
-		if i := searchable[match.Index]; !slices.Contains(matched, i) {
-			fuzzyOnly = append(fuzzyOnly, i)
+	if len(unmatchedTitles) > 0 {
+		matches := fuzzy.Find(query, unmatchedTitles)
+		if len(matches) > 0 {
+			fuzzyOnly = make([]int, len(matches))
+			for j, match := range matches {
+				fuzzyOnly[j] = unmatched[match.Index]
+			}
 		}
 	}
-	ranked := slices.Concat(s.starredFirst(exact), s.starredFirst(inTitle), s.starredFirst(elsewhere), s.starredFirst(fuzzyOnly))
-	rows := make([]row, len(ranked))
-	for position, i := range ranked {
-		rows[position] = row{item: i, disabled: s.items[i].Disabled}
+	rows := make([]row, 0, len(exact)+len(inTitle)+len(elsewhere)+len(fuzzyOnly))
+	rows = s.appendStarredFirst(rows, exact)
+	rows = s.appendStarredFirst(rows, inTitle)
+	rows = s.appendStarredFirst(rows, elsewhere)
+	rows = s.appendStarredFirst(rows, fuzzyOnly)
+	return rows
+}
+
+func (s Select[I]) appendStarredFirst(rows []row, indexes []int) []row {
+	for _, i := range indexes {
+		if s.items[i].Starred {
+			rows = append(rows, row{item: i, disabled: s.items[i].Disabled})
+		}
+	}
+	for _, i := range indexes {
+		if !s.items[i].Starred {
+			rows = append(rows, row{item: i, disabled: s.items[i].Disabled})
+		}
 	}
 	return rows
 }
 
-func (s Select[I]) starredFirst(indexes []int) []int {
-	starred := func(i int) bool { return s.items[i].Starred }
-	unstarred := func(i int) bool { return !s.items[i].Starred }
-	return slices.Concat(slices.DeleteFunc(slices.Clone(indexes), unstarred), slices.DeleteFunc(slices.Clone(indexes), starred))
-}
-
-func containsAll(text string, words []string) bool {
-	lower := strings.ToLower(text)
-	return !slices.ContainsFunc(words, func(word string) bool { return !strings.Contains(lower, word) })
+func containsAllLower(lower string, words []string) bool {
+	for _, word := range words {
+		if !strings.Contains(lower, word) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s Select[I]) nextSelectable(from, step int) int {
