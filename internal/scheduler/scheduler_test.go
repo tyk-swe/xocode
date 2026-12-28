@@ -2255,3 +2255,460 @@ func TestScheduledTaskDispatchRoutesThroughModelResolverAndRecordsNotice(t *test
 		t.Fatalf("expected warning failover notice on scheduled task thread, got %+v", proj.TurnItems)
 	}
 }
+
+type stubThreadCreator struct {
+	inFlight    atomic.Int64
+	maxInFlight atomic.Int64
+	onCreate    func(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error)
+}
+
+func (c *stubThreadCreator) CreateThread(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+	cur := c.inFlight.Add(1)
+	for {
+		prev := c.maxInFlight.Load()
+		if cur <= prev || c.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	defer c.inFlight.Add(-1)
+	if c.onCreate != nil {
+		return c.onCreate(ctx, input)
+	}
+	return domain.ThreadProjection{
+		Thread: domain.AppThread{ID: domain.NewThreadID(), ProjectID: input.ProjectID, Title: input.Title},
+	}, nil
+}
+
+func waitForMatchingFiles(t testing.TB, dir, pattern string, want int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		matches, err := filepath.Glob(filepath.Join(dir, pattern))
+		if err != nil {
+			t.Fatalf("Glob(%q): %v", pattern, err)
+		}
+		if len(matches) >= want {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	matches, _ := filepath.Glob(filepath.Join(dir, pattern))
+	t.Fatalf("timed out waiting for %d files matching %q in %s (got %d)", want, pattern, dir, len(matches))
+}
+
+func TestSlowGateScriptsDoNotStarveUngatedTasks(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script tests require POSIX sh")
+	}
+
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	gateDir := t.TempDir()
+	releaseFile := filepath.Join(gateDir, "release")
+
+	ungatedDispatched := make(chan struct{}, 1)
+	creator := &stubThreadCreator{
+		onCreate: func(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+			if input.Title == "Ungated fast task" {
+				select {
+				case ungatedDispatched <- struct{}{}:
+				default:
+				}
+			}
+			return h.Engine.Threads.CreateThread(ctx, input)
+		},
+	}
+
+	sched := New(h.Store, creator, &h.Engine.Runs)
+	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gateDue := baseTime.Add(time.Minute)
+	ungatedDue := baseTime.Add(2 * time.Minute)
+	sched.clock = func() time.Time { return baseTime }
+
+	for i := range maxConcurrentTasks {
+		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
+		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID:  h.Project.ID,
+			Title:      fmt.Sprintf("Slow gated %d", i),
+			Prompt:     "gated",
+			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
+			Enabled:    true,
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
+		}); err != nil {
+			t.Fatalf("SaveTask gated %d: %v", i, err)
+		}
+	}
+	if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID: h.Project.ID,
+		Title:     "Ungated fast task",
+		Prompt:    "run immediately",
+		Enabled:   true,
+		Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &ungatedDue},
+	}); err != nil {
+		t.Fatalf("SaveTask ungated: %v", err)
+	}
+
+	sched.clock = func() time.Time { return ungatedDue.Add(time.Second) }
+	sched.Start(ctx)
+	defer func() {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		sched.Close()
+	}()
+
+	waitForMatchingFiles(t, gateDir, "started-*", maxConcurrentTasks, 3*time.Second)
+
+	select {
+	case <-ungatedDispatched:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ungated task was starved while slow gate scripts were running")
+	}
+
+	if _, err := os.Stat(releaseFile); !os.IsNotExist(err) {
+		t.Fatalf("expected gate scripts to still be blocked when ungated task dispatched")
+	}
+}
+
+func TestGatedTaskBurstBoundsConcurrencyAndWakesDeferred(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script tests require POSIX sh")
+	}
+
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	gateDir := t.TempDir()
+	releaseFile := filepath.Join(gateDir, "release")
+
+	totalTasks := maxConcurrentGates + 4
+	dispatched := make(chan struct{}, totalTasks)
+	creator := &stubThreadCreator{
+		onCreate: func(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+			time.Sleep(15 * time.Millisecond)
+			proj, err := h.Engine.Threads.CreateThread(ctx, input)
+			if err == nil {
+				dispatched <- struct{}{}
+			}
+			return proj, err
+		},
+	}
+
+	sched := New(h.Store, creator, &h.Engine.Runs)
+	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dueAt := baseTime.Add(time.Minute)
+	sched.clock = func() time.Time { return baseTime }
+
+	for i := range totalTasks {
+		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%02d", i))
+		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID:  h.Project.ID,
+			Title:      fmt.Sprintf("Burst gated %d", i),
+			Prompt:     "run",
+			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 0", startedFile, releaseFile),
+			Enabled:    true,
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+		}); err != nil {
+			t.Fatalf("SaveTask %d: %v", i, err)
+		}
+	}
+
+	sched.clock = func() time.Time { return dueAt.Add(time.Second) }
+	sched.Start(ctx)
+	defer func() {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		sched.Close()
+	}()
+
+	waitForMatchingFiles(t, gateDir, "started-*", maxConcurrentGates, 3*time.Second)
+	time.Sleep(150 * time.Millisecond)
+
+	matches, err := filepath.Glob(filepath.Join(gateDir, "started-*"))
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(matches) != maxConcurrentGates {
+		t.Fatalf("concurrent gate subprocesses = %d, want %d", len(matches), maxConcurrentGates)
+	}
+
+	releaseAt := time.Now()
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write release file: %v", err)
+	}
+
+	for i := range totalTasks {
+		select {
+		case <-dispatched:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for deferred gated task %d/%d to dispatch", i+1, totalTasks)
+		}
+	}
+	if elapsed := time.Since(releaseAt); elapsed >= tickInterval {
+		t.Fatalf("deferred gated tasks took %s (expected wake before %s tick interval)", elapsed, tickInterval)
+	}
+	if maxSeen := creator.maxInFlight.Load(); maxSeen > maxConcurrentTasks {
+		t.Fatalf("max concurrent dispatches = %d, want <= %d", maxSeen, maxConcurrentTasks)
+	}
+}
+
+func TestCloseCancelsGatePassedTaskWaitingForTaskSem(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script tests require POSIX sh")
+	}
+
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	creator := &boundedConcurrencyCreator{
+		ThreadCreator: &h.Engine.Threads,
+		started:       make(chan struct{}, maxConcurrentTasks+4),
+		release:       make(chan struct{}),
+	}
+
+	sched := New(h.Store, creator, &h.Engine.Runs)
+	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dueAt := baseTime.Add(time.Minute)
+	sched.clock = func() time.Time { return baseTime }
+
+	for i := range maxConcurrentTasks {
+		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID: h.Project.ID,
+			Title:     fmt.Sprintf("Blocker %d", i),
+			Prompt:    "block taskSem",
+			Enabled:   true,
+			Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+		}); err != nil {
+			t.Fatalf("SaveTask blocker %d: %v", i, err)
+		}
+	}
+
+	sched.clock = func() time.Time { return dueAt.Add(time.Second) }
+	sched.Start(ctx)
+
+	for range maxConcurrentTasks {
+		select {
+		case <-creator.started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for taskSem slots to fill")
+		}
+	}
+
+	gateDoneFile := filepath.Join(t.TempDir(), "gate-done")
+	gatedTask, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID:  h.Project.ID,
+		Title:      "Waiting after gate",
+		Prompt:     "wait for taskSem",
+		GateScript: fmt.Sprintf("touch %q && exit 0", gateDoneFile),
+		Enabled:    true,
+		Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+	})
+	if err != nil {
+		t.Fatalf("SaveTask gated: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(gateDoneFile); err == nil {
+			stored, ok, getErr := h.Store.ScheduledTasks().Get(ctx, gatedTask.ID)
+			if getErr == nil && ok && stored.LastRunStatus == domain.ScheduledTaskStatusRunning {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := os.Stat(gateDoneFile); err != nil {
+		t.Fatalf("gate script did not complete before Close: %v", err)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	closed := make(chan struct{})
+	go func() {
+		sched.Close()
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		close(creator.release)
+		t.Fatal("Close deadlocked while gate-passed task waited for taskSem")
+	}
+
+	stored, ok, err := h.Store.ScheduledTasks().Get(ctx, gatedTask.ID)
+	if err != nil || !ok {
+		t.Fatalf("Get gated task: ok=%v err=%v", ok, err)
+	}
+	if stored.LastRunStatus != domain.ScheduledTaskStatusFailed {
+		t.Fatalf("gated task status after Close = %q, want %q (err=%q)", stored.LastRunStatus, domain.ScheduledTaskStatusFailed, stored.LastRunError)
+	}
+	if stored.PendingCommandID != "" || stored.ActiveCommandID != "" {
+		t.Fatalf("expected pending/active command IDs cleared, got pending=%q active=%q", stored.PendingCommandID, stored.ActiveCommandID)
+	}
+	if !strings.Contains(stored.LastRunError, context.Canceled.Error()) {
+		t.Fatalf("gated task error = %q, want cancellation error", stored.LastRunError)
+	}
+}
+
+func TestUngatedTaskGainingGateReleasesTaskSemBeforeEvaluation(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script tests require POSIX sh")
+	}
+
+	ctx := t.Context()
+	h := testkit.NewScenarioHarness(t, testkit.WithDisableCheckpoints(true))
+	gateDir := t.TempDir()
+	releaseFile := filepath.Join(gateDir, "release")
+
+	ungatedDispatched := make(chan struct{}, 1)
+	creator := &stubThreadCreator{
+		onCreate: func(ctx context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+			if input.Title == "Still ungated" {
+				select {
+				case ungatedDispatched <- struct{}{}:
+				default:
+				}
+			}
+			return h.Engine.Threads.CreateThread(ctx, input)
+		},
+	}
+
+	sched := New(h.Store, creator, &h.Engine.Runs)
+	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	dueAt := baseTime.Add(time.Minute)
+	sched.clock = func() time.Time { return baseTime }
+
+	gatedIDs := make([]domain.ScheduledTaskID, 0, maxConcurrentTasks)
+	for i := range maxConcurrentTasks {
+		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
+		task, err := sched.SaveTask(ctx, domain.ScheduledTask{
+			ProjectID:  h.Project.ID,
+			Title:      fmt.Sprintf("Gained gate %d", i),
+			Prompt:     "gated",
+			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
+			Enabled:    true,
+			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+		})
+		if err != nil {
+			t.Fatalf("SaveTask %d: %v", i, err)
+		}
+		gatedIDs = append(gatedIDs, task.ID)
+	}
+	ungatedTask, err := sched.SaveTask(ctx, domain.ScheduledTask{
+		ProjectID: h.Project.ID,
+		Title:     "Still ungated",
+		Prompt:    "run",
+		Enabled:   true,
+		Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+	})
+	if err != nil {
+		t.Fatalf("SaveTask ungated: %v", err)
+	}
+
+	sched.clock = func() time.Time { return dueAt.Add(time.Second) }
+	defer func() {
+		_ = os.WriteFile(releaseFile, []byte("go"), 0o600)
+		sched.waitWorkers()
+	}()
+
+	for _, id := range gatedIDs {
+		sched.dispatchTaskAsync(ctx, domain.ScheduledTask{ID: id})
+	}
+	waitForMatchingFiles(t, gateDir, "started-*", maxConcurrentTasks, 3*time.Second)
+
+	sched.dispatchTaskAsync(ctx, domain.ScheduledTask{ID: ungatedTask.ID})
+	select {
+	case <-ungatedDispatched:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ungated task blocked because tasks that gained a gate kept holding taskSem")
+	}
+}
+
+func BenchmarkUngatedDispatchDuringSlowGates(b *testing.B) {
+	if runtime.GOOS == "windows" {
+		b.Skip("shell gate script benchmarks require POSIX sh")
+	}
+
+	baseTime := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	gateDue := baseTime.Add(time.Minute)
+	ungatedDue := baseTime.Add(2 * time.Minute)
+	pid := domain.NewProjectID()
+
+	var totalLatency time.Duration
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		iterCtx, iterCancel := context.WithCancel(b.Context())
+		st, err := store.Open(iterCtx, ":memory:")
+		if err != nil {
+			iterCancel()
+			b.Fatalf("Open: %v", err)
+		}
+
+		ungatedDispatched := make(chan struct{}, 1)
+		creator := &stubThreadCreator{
+			onCreate: func(_ context.Context, input orchestrator.CreateThreadInput) (domain.ThreadProjection, error) {
+				if input.Title == "Ungated benchmark task" {
+					select {
+					case ungatedDispatched <- struct{}{}:
+					default:
+					}
+				}
+				return domain.ThreadProjection{
+					Thread: domain.AppThread{ID: domain.NewThreadID(), ProjectID: input.ProjectID, Title: input.Title},
+				}, nil
+			},
+		}
+
+		sched := New(st, creator, nil)
+		sched.clock = func() time.Time { return baseTime }
+
+		for g := range maxConcurrentTasks {
+			if _, err := sched.SaveTask(iterCtx, domain.ScheduledTask{
+				ProjectID:  pid,
+				Title:      fmt.Sprintf("Slow gate %d", g),
+				Prompt:     "gated",
+				GateScript: "sleep 0.25; exit 1",
+				Enabled:    true,
+				Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
+			}); err != nil {
+				iterCancel()
+				_ = st.Close()
+				b.Fatalf("SaveTask gate %d: %v", g, err)
+			}
+		}
+		if _, err := sched.SaveTask(iterCtx, domain.ScheduledTask{
+			ProjectID: pid,
+			Title:     "Ungated benchmark task",
+			Prompt:    "run",
+			Enabled:   true,
+			Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &ungatedDue},
+		}); err != nil {
+			iterCancel()
+			_ = st.Close()
+			b.Fatalf("SaveTask ungated: %v", err)
+		}
+
+		sched.clock = func() time.Time { return ungatedDue.Add(time.Second) }
+
+		start := time.Now()
+		b.StartTimer()
+		sched.Start(iterCtx)
+		select {
+		case <-ungatedDispatched:
+		case <-time.After(5 * time.Second):
+			b.StopTimer()
+			iterCancel()
+			sched.Close()
+			_ = st.Close()
+			b.Fatal("timed out waiting for ungated benchmark task to dispatch")
+		}
+		elapsed := time.Since(start)
+		b.StopTimer()
+		totalLatency += elapsed
+
+		iterCancel()
+		sched.Close()
+		_ = st.Close()
+	}
+
+	b.ReportMetric(float64(totalLatency)/float64(time.Millisecond)/float64(max(b.N, 1)), "dispatch-ms/op")
+}
