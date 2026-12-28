@@ -48,13 +48,14 @@ func (m Model) composerMeta() composer.Meta {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
 	spec := domain.RuntimeModeInfoFor(runtime)
 	meta := composer.Meta{
-		Mode:       interactionLabel(interaction),
-		Accent:     m.modeColor(interaction),
-		Model:      cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
-		Provider:   m.providerDisplayName(instance),
-		Fast:       isFastModeEnabled(selection.Options),
-		Permission: spec.Label,
-		Dangerous:  spec.Dangerous,
+		Mode:           interactionLabel(interaction),
+		Accent:         m.modeColor(interaction),
+		Model:          cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
+		Provider:       m.providerDisplayName(instance),
+		Fast:           isFastModeEnabled(selection.Options),
+		Permission:     spec.Label,
+		Dangerous:      spec.Dangerous,
+		AdditionalDirs: len(m.activeAdditionalDirs()),
 	}
 	if effort := extractEffortFromOptions(selection.Options); effort != "default" {
 		meta.Effort = effort

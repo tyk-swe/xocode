@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -21,10 +23,11 @@ import (
 )
 
 const (
-	fileLimit       = 5000
-	fileRefreshTTL  = 5 * time.Second
-	gitFilesTimeout = 2 * time.Second
-	PopupRows       = 10
+	fileLimit              = 5000
+	additionalDirFileLimit = 1000
+	fileRefreshTTL         = 5 * time.Second
+	gitFilesTimeout        = 2 * time.Second
+	PopupRows              = 10
 )
 
 type popupKind uint8
@@ -354,24 +357,60 @@ func cleanAdditionalDirs(root string, dirs []string) []string {
 	return out
 }
 
-func additionalDirPrefixes(dirs []string) []string {
+func primaryDirNames(root string, primaryDirs []string) map[string]struct{} {
+	reserved := make(map[string]struct{}, len(primaryDirs))
+	for _, dir := range primaryDirs {
+		trimmed := strings.TrimSuffix(dir, "/")
+		if trimmed == "" {
+			continue
+		}
+		reserved[trimmed] = struct{}{}
+		top, _, _ := strings.Cut(trimmed, "/")
+		if top != "" {
+			reserved[top] = struct{}{}
+		}
+	}
+	if root != "" {
+		if entries, err := os.ReadDir(root); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() {
+					reserved[entry.Name()] = struct{}{}
+				}
+			}
+		}
+	}
+	return reserved
+}
+
+func additionalDirPrefixes(dirs []string, reserved map[string]struct{}) []string {
 	baseCount := make(map[string]int, len(dirs))
 	for _, dir := range dirs {
 		baseCount[filepath.Base(dir)]++
 	}
+	used := make(map[string]struct{}, len(reserved)+len(dirs))
+	for name := range reserved {
+		used[name] = struct{}{}
+	}
 	prefixes := make([]string, len(dirs))
 	for i, dir := range dirs {
 		base := filepath.Base(dir)
-		if baseCount[base] == 1 {
-			prefixes[i] = base
-			continue
+		candidate := base
+		_, collidesPrimary := reserved[base]
+		if baseCount[base] > 1 || collidesPrimary {
+			parent := filepath.Base(filepath.Dir(dir))
+			if parent != "" && parent != "." && parent != string(filepath.Separator) {
+				candidate = parent + "/" + base
+			}
 		}
-		parent := filepath.Base(filepath.Dir(dir))
-		if parent != "" && parent != "." && parent != string(filepath.Separator) {
-			prefixes[i] = parent + "/" + base
-		} else {
-			prefixes[i] = base
+		unique := candidate
+		for n := 2; ; n++ {
+			if _, exists := used[unique]; !exists {
+				break
+			}
+			unique = candidate + "-" + strconv.Itoa(n)
 		}
+		used[unique] = struct{}{}
+		prefixes[i] = unique
 	}
 	return prefixes
 }
@@ -399,46 +438,52 @@ func scanWorkspaceFiles(root string, additionalDirs []string, limit int) ([]stri
 	}
 	var entries []string
 	paths := make(map[string]string)
-	scannedFiles := 0
+	var primaryDirs []string
 	if root != "" {
 		primary := scanFiles(root, limit)
-		scannedFiles += len(primary)
-		primaryDirs := parentDirs(primary)
+		primaryDirs = parentDirs(primary)
 		group := make([]string, 0, len(primary)+len(primaryDirs))
 		for _, rel := range primary {
+			if _, exists := paths[rel]; exists {
+				continue
+			}
 			group = append(group, rel)
 			paths[rel] = filepath.Join(root, filepath.FromSlash(rel))
 		}
 		for _, dir := range primaryDirs {
+			if _, exists := paths[dir]; exists {
+				continue
+			}
 			group = append(group, dir)
 			paths[dir] = filepath.Join(root, filepath.FromSlash(strings.TrimSuffix(dir, "/")))
 		}
 		slices.Sort(group)
 		entries = append(entries, group...)
 	}
-	prefixes := additionalDirPrefixes(additionalDirs)
+	reserved := primaryDirNames(root, primaryDirs)
+	prefixes := additionalDirPrefixes(additionalDirs, reserved)
+	extraLimit := min(limit, additionalDirFileLimit)
 	for i, dir := range additionalDirs {
-		remaining := limit - scannedFiles
-		if remaining <= 0 {
-			break
+		var extra []string
+		if extraLimit > 0 {
+			extra = scanFiles(dir, extraLimit)
 		}
-		extra := scanFiles(dir, remaining)
-		scannedFiles += len(extra)
 		prefix := prefixes[i]
 		extraDirs := parentDirs(extra)
 		group := make([]string, 0, len(extra)+len(extraDirs)+1)
-		rootEntry := prefix + "/"
-		group = append(group, rootEntry)
-		paths[rootEntry] = dir
+		add := func(key, absPath string) {
+			if _, exists := paths[key]; exists {
+				return
+			}
+			paths[key] = absPath
+			group = append(group, key)
+		}
+		add(prefix+"/", dir)
 		for _, rel := range extra {
-			display := prefix + "/" + rel
-			group = append(group, display)
-			paths[display] = filepath.Join(dir, filepath.FromSlash(rel))
+			add(prefix+"/"+rel, filepath.Join(dir, filepath.FromSlash(rel)))
 		}
 		for _, relDir := range extraDirs {
-			display := prefix + "/" + relDir
-			group = append(group, display)
-			paths[display] = filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(relDir, "/")))
+			add(prefix+"/"+relDir, filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(relDir, "/"))))
 		}
 		slices.Sort(group)
 		entries = append(entries, group...)

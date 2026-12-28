@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
 type DraftOverrides struct {
@@ -136,6 +137,11 @@ func (f *sessionLaunchFlags) resolve(cmd *cobra.Command) (resolvedSessionLaunch,
 		interactionMode = parsed
 	}
 
+	addDirs, err := orchestrator.NormalizeAdditionalDirs(f.addDirs, "")
+	if err != nil {
+		return resolvedSessionLaunch{}, err
+	}
+
 	var worktree *bool
 	if worktreeChanged {
 		v := f.useWorktree
@@ -155,7 +161,7 @@ func (f *sessionLaunchFlags) resolve(cmd *cobra.Command) (resolvedSessionLaunch,
 		Branch:          branch,
 		BaseRef:         baseBranch,
 		Attach:          slices.Clone(f.attach),
-		AddDirs:         slices.Clone(f.addDirs),
+		AddDirs:         addDirs,
 	}, nil
 }
 

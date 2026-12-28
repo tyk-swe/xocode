@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"fmt"
 	"image/color"
 	"strings"
 
@@ -153,6 +154,17 @@ func (m Model) homeRecentThreads(width int) string {
 	return ui.Truncate(line, width)
 }
 
+func additionalDirBadge(count int) string {
+	switch {
+	case count <= 0:
+		return ""
+	case count == 1:
+		return "+1 dir"
+	default:
+		return fmt.Sprintf("+%d dirs", count)
+	}
+}
+
 func (m Model) threadHeader(width int) string {
 	title := ui.SpinnerFrame(m.scanFrame/2) + " Loading thread…"
 	var branch string
@@ -193,6 +205,9 @@ func (m Model) threadHeader(width int) string {
 	} else if worktree {
 		rightParts = append(rightParts, "worktree")
 	}
+	if badge := additionalDirBadge(len(m.activeAdditionalDirs())); badge != "" {
+		rightParts = append(rightParts, badge)
+	}
 	right := ""
 	if len(rightParts) > 0 {
 		right = ui.Fg(m.palette.Muted).Render(strings.Join(rightParts, " · "))
@@ -201,22 +216,34 @@ func (m Model) threadHeader(width int) string {
 }
 
 func (m Model) draftLocation(width int) string {
+	badge := additionalDirBadge(len(m.activeAdditionalDirs()))
 	if m.draft.Scratch {
+		if badge != "" {
+			return ui.Truncate("Private scratch directory · "+badge, width)
+		}
 		return ui.Truncate("Private scratch directory", width)
 	}
-	if !m.draft.UseWorktree {
+	var suffixParts []string
+	if m.draft.UseWorktree {
+		worktree := "new worktree"
+		if m.draft.Branch != "" {
+			worktree += " " + oneLine(m.draft.Branch)
+		}
+		if m.draft.BaseRef != "" {
+			worktree += " from " + oneLine(m.draft.BaseRef)
+		}
+		suffixParts = append(suffixParts, worktree)
+	}
+	if badge != "" {
+		suffixParts = append(suffixParts, badge)
+	}
+	if len(suffixParts) == 0 {
 		return truncateStart(m.location(), width)
 	}
-	worktree := "new worktree"
-	if m.draft.Branch != "" {
-		worktree += " " + oneLine(m.draft.Branch)
-	}
-	if m.draft.BaseRef != "" {
-		worktree += " from " + oneLine(m.draft.BaseRef)
-	}
+	suffix := strings.Join(suffixParts, " · ")
 	if location := m.location(); location != "" {
-		room := max(width-lipgloss.Width(worktree)-lipgloss.Width(" · "), minLocationWidth)
-		return ui.Truncate(truncateStart(location, room)+" · "+worktree, width)
+		room := max(width-lipgloss.Width(suffix)-lipgloss.Width(" · "), minLocationWidth)
+		return ui.Truncate(truncateStart(location, room)+" · "+suffix, width)
 	}
-	return ui.Truncate(worktree, width)
+	return ui.Truncate(suffix, width)
 }

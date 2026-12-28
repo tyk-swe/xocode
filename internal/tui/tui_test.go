@@ -687,6 +687,7 @@ func (f *fakeBackend) CreateThread(_ context.Context, input CreateThreadInput) (
 			InteractionMode:    input.InteractionMode,
 			Branch:             branch,
 			WorktreePath:       wtPath,
+			AdditionalDirs:     slices.Clone(input.AdditionalDirs),
 			Lineage:            domain.ThreadLineage{RootThreadID: id},
 			CreatedAt:          now,
 			UpdatedAt:          now,
