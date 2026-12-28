@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -309,7 +310,19 @@ func (w *Runs) prepareTurnSession(
 	} else if fresh || ((current == nil || returning) && pendingContext(proj) != nil) {
 		existing = nil
 	}
+	if fresh || userMsg.IsCompactCommand() {
+		w.bgCompaction.Invalidate(proj.Thread.ID)
+	}
 	rolledOver := countAttemptsForRun(proj, run.ID) > 1
+	if existing != nil && !rolledOver && !restarted && !fresh && !run.IsScheduledSession() && !userMsg.IsSlashCommand() && pendingContext(proj) == nil && w.bgCompaction != nil {
+		prevRunID := previousStartedNonScheduledRunID(proj, run.ID)
+		expected := buildCompactionRevision(proj, *existing, prevRunID, run.ID)
+		if prepared, ok := w.bgCompaction.TakeReady(proj.Thread.ID, expected); ok {
+			if adoptedHandle, adoptedPT, adopted := w.adoptPreparedCompaction(ctx, providerCtx, proj, run, adapter, modelSel, runtimePolicy, *existing, prepared); adopted {
+				return adoptedHandle, adoptedPT, nil, rolledOver, nil
+			}
+		}
+	}
 	if existing != nil && !rolledOver && !run.IsScheduledSession() && !userMsg.IsSlashCommand() &&
 		exceedsRemainingContext(existing.ContextUsage, userMsg) {
 		if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
@@ -440,6 +453,117 @@ func (w *Runs) prepareTurnSession(
 		}
 	}
 	return handle, pt, deliveries, rolledOver, nil
+}
+
+func (w *Runs) adoptPreparedCompaction(
+	ctx context.Context,
+	providerCtx context.Context,
+	proj *domain.ThreadProjection,
+	run domain.Run,
+	adapter provider.ProviderAdapter,
+	modelSel domain.ModelSelection,
+	runtimePolicy provider.RuntimePolicy,
+	existing domain.ProviderThread,
+	prepared provider.PreparedCompaction,
+) (provider.SessionHandle, domain.ProviderThread, bool) {
+	if prepared.ProviderThread.NativeThreadRef == nil {
+		return nil, domain.ProviderThread{}, false
+	}
+	compactedNativeID := strings.TrimSpace(prepared.ProviderThread.NativeThreadRef.NativeID)
+	existingNativeID := ""
+	if existing.NativeThreadRef != nil {
+		existingNativeID = strings.TrimSpace(existing.NativeThreadRef.NativeID)
+	}
+	if compactedNativeID == "" || compactedNativeID == existingNativeID {
+		return nil, domain.ProviderThread{}, false
+	}
+
+	_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+	thread := proj.Thread
+	handle, isNewSession, err := w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+		AppThread:           &thread,
+		ThreadID:            proj.Thread.ID,
+		ModelSelection:      modelSel,
+		RuntimePolicy:       runtimePolicy,
+		InitialNativeThread: compactedNativeID,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "failed to open session for prepared background compaction; falling back to live session",
+			"thread_id", proj.Thread.ID,
+			"provider_thread_id", existing.ID,
+			"error", err,
+		)
+		return nil, domain.ProviderThread{}, false
+	}
+
+	tools := w.sessions.ToolsFor(handle, proj.Thread)
+	resumedPT, err := handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
+		ProviderThread: prepared.ProviderThread,
+		ThreadID:       proj.Thread.ID,
+		ModelSelection: &modelSel,
+		RuntimePolicy:  &runtimePolicy,
+		Tools:          tools,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "failed to resume prepared background compaction; falling back to live session",
+			"thread_id", proj.Thread.ID,
+			"provider_thread_id", existing.ID,
+			"compacted_provider_thread_id", prepared.ProviderThread.ID,
+			"error", err,
+		)
+		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		return nil, domain.ProviderThread{}, false
+	}
+
+	if isNewSession {
+		if err := w.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
+			slog.WarnContext(ctx, "failed to record session for prepared background compaction; falling back to live session",
+				"thread_id", proj.Thread.ID,
+				"error", err,
+			)
+			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+			return nil, domain.ProviderThread{}, false
+		}
+	}
+
+	if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+		if prev := findProviderThread(change.proj, existing.ID); prev != nil && !isRetired(*prev) {
+			archived := *prev
+			archived.Status = domain.ProviderThreadArchived
+			archived.UpdatedAt = change.now
+			if err := change.emit(domain.EventProviderThreadUpdated, archived, &run.ID, nil); err != nil {
+				return err
+			}
+		}
+		if resumedPT.AppThreadID == nil {
+			tid := proj.Thread.ID
+			resumedPT.AppThreadID = &tid
+		}
+		if err := change.emit(domain.EventProviderThreadUpdated, resumedPT, &run.ID, nil); err != nil {
+			return err
+		}
+		return change.emitItem(domain.TurnItem{
+			ID:               domain.NewTurnItemID(),
+			Type:             domain.TurnItemCompaction,
+			ThreadID:         proj.Thread.ID,
+			RunID:            &run.ID,
+			ProviderThreadID: &resumedPT.ID,
+			Status:           domain.TurnItemStatusCompleted,
+			Text:             "Context compacted in background",
+			CreatedBy:        domain.ActorSystem,
+			CompletedAt:      &change.now,
+			UpdatedAt:        change.now,
+		})
+	}); err != nil {
+		slog.WarnContext(ctx, "failed to persist prepared background compaction handoff; falling back to live session",
+			"thread_id", proj.Thread.ID,
+			"error", err,
+		)
+		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		return nil, domain.ProviderThread{}, false
+	}
+
+	return handle, resumedPT, true
 }
 
 func (w *Runs) rolloverConversation(

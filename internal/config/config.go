@@ -627,13 +627,14 @@ const (
 	IdleCompactionOnReturn          IdleCompactionMode = "on_return"
 	IdleCompactionNever             IdleCompactionMode = "never"
 
-	MinAutoCompactTokens     = 100_000
-	MaxAutoCompactTokens     = 1_000_000
-	DefaultAutoCompactTokens = 100_000
-	DefaultIdleLeadSeconds   = 120
-	MinHandoffTokenCap       = 1024
-	MaxHandoffTokenCap       = 64000
-	DefaultHandoffTokenCap   = 4000
+	MinAutoCompactTokens          = 100_000
+	MaxAutoCompactTokens          = 1_000_000
+	DefaultAutoCompactTokens      = 100_000
+	DefaultBackgroundCompactRatio = 0.65
+	DefaultIdleLeadSeconds        = 120
+	MinHandoffTokenCap            = 1024
+	MaxHandoffTokenCap            = 64000
+	DefaultHandoffTokenCap        = 4000
 )
 
 func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
@@ -646,10 +647,11 @@ func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
 }
 
 type CompactionConfig struct {
-	AutoCompactTokens int                `toml:"auto_compact_tokens,omitempty" json:"autoCompactTokens,omitempty"`
-	IdleMode          IdleCompactionMode `toml:"idle_mode,omitempty" json:"idleMode,omitempty"`
-	IdleLeadSeconds   *int               `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
-	HandoffTokenCap   int                `toml:"handoff_token_cap,omitempty" json:"handoffTokenCap,omitempty"`
+	AutoCompactTokens      int                `toml:"auto_compact_tokens,omitempty" json:"autoCompactTokens,omitempty"`
+	BackgroundCompactRatio *float64           `toml:"background_compact_ratio,omitempty" json:"backgroundCompactRatio,omitempty"`
+	IdleMode               IdleCompactionMode `toml:"idle_mode,omitempty" json:"idleMode,omitempty"`
+	IdleLeadSeconds        *int               `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
+	HandoffTokenCap        int                `toml:"handoff_token_cap,omitempty" json:"handoffTokenCap,omitempty"`
 }
 
 func (c CompactionConfig) EffectiveAutoCompactTokens() int {
@@ -657,6 +659,17 @@ func (c CompactionConfig) EffectiveAutoCompactTokens() int {
 		return DefaultAutoCompactTokens
 	}
 	return c.AutoCompactTokens
+}
+
+func (c CompactionConfig) EffectiveBackgroundCompactRatio() float64 {
+	if c.BackgroundCompactRatio == nil || math.IsNaN(*c.BackgroundCompactRatio) || math.IsInf(*c.BackgroundCompactRatio, 0) || *c.BackgroundCompactRatio <= 0 || *c.BackgroundCompactRatio > 1 {
+		return DefaultBackgroundCompactRatio
+	}
+	return *c.BackgroundCompactRatio
+}
+
+func (c CompactionConfig) EffectiveBackgroundCompactTokens() int {
+	return int(math.Round(float64(c.EffectiveAutoCompactTokens()) * c.EffectiveBackgroundCompactRatio()))
 }
 
 func (c CompactionConfig) EffectiveIdleMode() IdleCompactionMode {
@@ -818,9 +831,10 @@ func DefaultConfig(homeDir string) Config {
 			ProtectDirty:      new(true),
 		},
 		Compaction: CompactionConfig{
-			AutoCompactTokens: DefaultAutoCompactTokens,
-			IdleMode:          IdleCompactionBeforeCacheExpiry,
-			IdleLeadSeconds:   new(DefaultIdleLeadSeconds),
+			AutoCompactTokens:      DefaultAutoCompactTokens,
+			BackgroundCompactRatio: new(DefaultBackgroundCompactRatio),
+			IdleMode:               IdleCompactionBeforeCacheExpiry,
+			IdleLeadSeconds:        new(DefaultIdleLeadSeconds),
 		},
 		Notifications: NotificationsConfig{
 			Enabled:           new(true),
@@ -933,6 +947,7 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 	if parsed.Compaction.AutoCompactTokens != 0 {
 		cfg.Compaction.AutoCompactTokens = parsed.Compaction.AutoCompactTokens
 	}
+	cfg.Compaction.BackgroundCompactRatio = cmp.Or(parsed.Compaction.BackgroundCompactRatio, cfg.Compaction.BackgroundCompactRatio)
 	if mode := IdleCompactionMode(strings.ToLower(strings.TrimSpace(string(parsed.Compaction.IdleMode)))); mode != "" {
 		cfg.Compaction.IdleMode = mode
 	}
@@ -1386,6 +1401,9 @@ func validateNotifications(n NotificationsConfig) error {
 func validateCompaction(c CompactionConfig) error {
 	if c.AutoCompactTokens != 0 && (c.AutoCompactTokens < MinAutoCompactTokens || c.AutoCompactTokens > MaxAutoCompactTokens) {
 		return fmt.Errorf("invalid compaction.auto_compact_tokens %d: expected %d..%d", c.AutoCompactTokens, MinAutoCompactTokens, MaxAutoCompactTokens)
+	}
+	if c.BackgroundCompactRatio != nil && (math.IsNaN(*c.BackgroundCompactRatio) || math.IsInf(*c.BackgroundCompactRatio, 0) || *c.BackgroundCompactRatio <= 0 || *c.BackgroundCompactRatio > 1) {
+		return fmt.Errorf("invalid compaction.background_compact_ratio %v: expected (0, 1]", *c.BackgroundCompactRatio)
 	}
 	if c.IdleMode != "" && !ValidIdleCompactionMode(c.IdleMode) {
 		return fmt.Errorf("invalid compaction.idle_mode %q: expected before_cache_expiry, on_return, or never", c.IdleMode)
@@ -1978,6 +1996,7 @@ func (c Config) Clone() Config {
 	out.WorktreeCleanup.CleanSettled = clonePtr(c.WorktreeCleanup.CleanSettled)
 	out.WorktreeCleanup.CleanMergedPR = clonePtr(c.WorktreeCleanup.CleanMergedPR)
 	out.WorktreeCleanup.ProtectDirty = clonePtr(c.WorktreeCleanup.ProtectDirty)
+	out.Compaction.BackgroundCompactRatio = clonePtr(c.Compaction.BackgroundCompactRatio)
 	out.Compaction.IdleLeadSeconds = clonePtr(c.Compaction.IdleLeadSeconds)
 	out.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
 	out.Diagnostics.OTLPHeaders = maps.Clone(c.Diagnostics.OTLPHeaders)

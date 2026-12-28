@@ -3560,3 +3560,57 @@ func TestStartTurnResolvesEnvWithoutHoldingSessionLockAndHonorsCancel(t *testing
 		}
 	})
 }
+
+func TestPrepareCompactionForksAndCompactsOffTurn(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeClaudeAdapter(t, "echo_args")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	srcPT := domain.ProviderThread{
+		ID:                 domain.NewProviderThreadID(),
+		Driver:             domain.DriverClaude,
+		ProviderInstanceID: adapter.InstanceID(),
+		NativeThreadRef: &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: "sess_live_source",
+			Strength: domain.NativeRefStrong,
+		},
+	}
+
+	prepared, err := adapter.PrepareCompaction(ctx, provider.PrepareCompactionInput{
+		ThreadID:             threadID,
+		SourceProviderThread: srcPT,
+		ModelSelection:       domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		RuntimePolicy:        policy,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCompaction: %v", err)
+	}
+	if !strings.Contains(prepared.Summary, "--resume sess_live_source") || !strings.Contains(prepared.Summary, "--fork-session") {
+		t.Fatalf("expected --resume sess_live_source --fork-session, got %q", prepared.Summary)
+	}
+	if prepared.ProviderThread.NativeThreadRef == nil || prepared.ProviderThread.NativeThreadRef.NativeID != "sess_args" {
+		t.Fatalf("expected distinct forked native session ID sess_args, got %+v", prepared.ProviderThread.NativeThreadRef)
+	}
+	if prepared.ProviderThread.ForkedFrom == nil || prepared.ProviderThread.ForkedFrom.ProviderThreadID != srcPT.ID {
+		t.Fatalf("expected ForkedFrom=%s, got %+v", srcPT.ID, prepared.ProviderThread.ForkedFrom)
+	}
+
+	sameIDSource := srcPT
+	sameIDSource.NativeThreadRef = &domain.ProviderRef{
+		Driver:   domain.DriverClaude,
+		NativeID: "sess_args",
+		Strength: domain.NativeRefStrong,
+	}
+	if _, err := adapter.PrepareCompaction(ctx, provider.PrepareCompactionInput{
+		ThreadID:             threadID,
+		SourceProviderThread: sameIDSource,
+		ModelSelection:       domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		RuntimePolicy:        policy,
+	}); err == nil {
+		t.Fatal("expected PrepareCompaction to fail when forked session ID matches source session ID")
+	}
+}

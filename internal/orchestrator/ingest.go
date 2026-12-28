@@ -38,6 +38,18 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 		_, err := e.sink.Commit(ctx, CommitInput{ProviderQuotas: quotas})
 		return err
 	}
+	var (
+		bgCandidate  *backgroundCompactionCandidate
+		invalidateBG bool
+	)
+	defer func() {
+		if invalidateBG && e.invalidateCompaction != nil {
+			e.invalidateCompaction(threadID)
+		}
+		if bgCandidate != nil && e.bgCompaction != nil {
+			e.bgCompaction.MaybeStart(*bgCandidate)
+		}
+	}()
 	defer e.lockThread(threadID)()
 
 	proj, ok := e.takeCachedProjection(threadID)
@@ -54,9 +66,17 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 
 	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj}
 	terminalOrExit := false
+	var (
+		liveUsageTokens int
+		liveUsagePTID   *domain.ProviderThreadID
+	)
 	for _, ev := range events {
 		if ev.Type == provider.EventTurnTerminal || ev.Type == provider.EventSessionExited {
 			terminalOrExit = true
+		}
+		if tokens, ptID := liveEventTokenUsage(ev); tokens >= liveUsageTokens && tokens > 0 {
+			liveUsageTokens = tokens
+			liveUsagePTID = ptID
 		}
 		change.now, change.driver = ev.Timestamp, ev.Driver
 		if change.now.IsZero() {
@@ -77,10 +97,46 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 	if _, err := e.sink.Commit(ctx, input); err != nil {
 		return err
 	}
+	invalidateBG = change.invalidateCompaction
+	if !terminalOrExit && !invalidateBG && liveUsageTokens > 0 && e.bgCompaction != nil {
+		if cand, ok := e.bgCompaction.candidateForUsage(change.proj, liveUsageTokens, liveUsagePTID); ok {
+			bgCandidate = &cand
+		}
+	}
 	if !terminalOrExit && e.shouldCacheStreamingProjection(change.proj) {
 		e.putCachedProjection(threadID, *change.proj)
 	}
 	return nil
+}
+
+func liveEventTokenUsage(ev provider.ProviderEvent) (int, *domain.ProviderThreadID) {
+	switch ev.Type {
+	case provider.EventTurnUpdated:
+		if ev.ProviderTurn == nil || ev.ProviderTurn.TokenUsage == nil {
+			return 0, nil
+		}
+		tokens := ev.ProviderTurn.TokenUsage.UsedTokens
+		if tokens <= 0 {
+			tokens = ev.ProviderTurn.TokenUsage.InputTokens + ev.ProviderTurn.TokenUsage.OutputTokens
+		}
+		ptID := ev.ProviderThreadID
+		if ptID == nil && ev.ProviderTurn.ProviderThreadID != "" {
+			id := ev.ProviderTurn.ProviderThreadID
+			ptID = &id
+		}
+		return tokens, ptID
+	case provider.EventTokenUsageUpdated:
+		if ev.TokenUsage == nil {
+			return 0, nil
+		}
+		tokens := ev.TokenUsage.UsedTokens
+		if tokens <= 0 {
+			tokens = ev.TokenUsage.InputTokens + ev.TokenUsage.OutputTokens
+		}
+		return tokens, ev.ProviderThreadID
+	default:
+		return 0, nil
+	}
 }
 
 func (e *Runtime) shouldCacheStreamingProjection(proj *domain.ThreadProjection) bool {

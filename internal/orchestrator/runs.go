@@ -27,6 +27,7 @@ type Runs struct {
 	recordPersistenceFailure func(error)
 	registry                 *provider.Registry
 	sessions                 *SessionManager
+	bgCompaction             *backgroundCompactionCoordinator
 	setupTimeout             time.Duration
 	worker                   *EffectWorker
 }
@@ -249,6 +250,9 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		ceiling:           cmd.PermissionCeiling,
 		resumesUsageLimit: cmd.UsageLimitRetryOf != "",
 		scheduledTaskID:   cmd.ScheduledTaskID,
+	}
+	if incoming.message.IsCompactCommand() || (incoming.freshContext && incoming.scheduledTaskID == "") {
+		change.invalidateCompaction = true
 	}
 
 	var runID *domain.RunID

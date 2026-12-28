@@ -351,6 +351,7 @@ func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.C
 	if !cmd.ShouldRestoreConversation() {
 		effectType = domain.EffectCheckpointRollbackFinish
 	}
+	change.invalidateCompaction = true
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 		Type:                effectType,
 		CheckpointID:        &cpID,

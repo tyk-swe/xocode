@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -227,14 +228,15 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Tool Payload Retention Days: %d\n", int(cfg.Diagnostics.EffectiveToolPayloadRetention().Hours()/24))
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Compaction:")
-			fmt.Fprintf(out, "  Auto-Compact Tokens: %d\n", cfg.Compaction.EffectiveAutoCompactTokens())
-			fmt.Fprintf(out, "  Idle Mode:           %s\n", cfg.Compaction.EffectiveIdleMode())
-			fmt.Fprintf(out, "  Idle Lead Seconds:   %d\n", int(cfg.Compaction.EffectiveIdleLead().Seconds()))
+			fmt.Fprintf(out, "  Auto-Compact Tokens:      %d\n", cfg.Compaction.EffectiveAutoCompactTokens())
+			fmt.Fprintf(out, "  Background Compact Ratio: %.2f\n", cfg.Compaction.EffectiveBackgroundCompactRatio())
+			fmt.Fprintf(out, "  Idle Mode:                %s\n", cfg.Compaction.EffectiveIdleMode())
+			fmt.Fprintf(out, "  Idle Lead Seconds:        %d\n", int(cfg.Compaction.EffectiveIdleLead().Seconds()))
 			handoffTokenCap := cfg.Compaction.EffectiveHandoffTokenCap()
 			if resolved := handoff.ResolveTokenCap(cfg.Compaction.HandoffTokenCap, os.Getenv); resolved > 0 {
 				handoffTokenCap = resolved
 			}
-			fmt.Fprintf(out, "  Handoff Token Cap:   %d\n", handoffTokenCap)
+			fmt.Fprintf(out, "  Handoff Token Cap:        %d\n", handoffTokenCap)
 			if cfg.TextGeneration.IsConfigured() || cfg.TextGeneration.Model != "" || cfg.TextGeneration.Models != (config.TextGenerationModelsConfig{}) {
 				fmt.Fprintln(out)
 				fmt.Fprintln(out, "Text Generation:")
@@ -767,6 +769,17 @@ func configSetSpecs() []configSetSpec {
 					return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinAutoCompactTokens, config.MaxAutoCompactTokens)
 				}
 				cfg.Compaction.AutoCompactTokens = tokens
+				return nil
+			},
+		},
+		{
+			key: "compaction.background_compact_ratio",
+			apply: func(cfg *config.Config, key, value string) error {
+				ratio, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				if err != nil || ratio <= 0 || ratio > 1 || math.IsNaN(ratio) || math.IsInf(ratio, 0) {
+					return fmt.Errorf("invalid value for %s: %q (expected (0, 1])", key, value)
+				}
+				cfg.Compaction.BackgroundCompactRatio = &ratio
 				return nil
 			},
 		},

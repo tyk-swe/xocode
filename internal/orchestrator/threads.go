@@ -369,6 +369,7 @@ func (p CommandPolicy) DecideThreadArchive(change *threadChange, cmd domain.Thre
 	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: change.now}, nil, nil); err != nil {
 		return err
 	}
+	change.invalidateCompaction = true
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach})
 	return nil
 }
@@ -427,6 +428,7 @@ func (p CommandPolicy) DecideThreadDelete(change *threadChange, cmd domain.Threa
 	if err := change.emit(domain.EventThreadDeleted, ThreadDeletedPayload{DeletedAt: change.now}, nil, nil); err != nil {
 		return err
 	}
+	change.invalidateCompaction = true
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: "Parent thread deleted"})
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread deleted"})
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge})

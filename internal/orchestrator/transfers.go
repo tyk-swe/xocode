@@ -538,6 +538,7 @@ func (p CommandPolicy) DecideProviderSwitchWithEndpoints(change *threadChange, c
 		})
 	}
 
+	change.invalidateCompaction = true
 	return SwitchProviderResult{
 		Strategy: resolution.Strategy,
 		Transfer: transfer,

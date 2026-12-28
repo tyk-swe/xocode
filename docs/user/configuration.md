@@ -54,6 +54,7 @@ protect_dirty = true
 
 [compaction]
 auto_compact_tokens = 100000
+background_compact_ratio = 0.65
 idle_mode = "before_cache_expiry" # before_cache_expiry, on_return, or never
 idle_lead_seconds = 120
 handoff_token_cap = 4000
@@ -164,7 +165,7 @@ See [Interactive TUI](./tui.md#customizing-keybindings) for `[tui]` keybindings,
 
 ## Compaction, text generation, external MCP, and hooks
 
-- `[compaction]`: Controls automatic context compaction and handoff sizing. `auto_compact_tokens` sets the token threshold (100000 to 1000000, default `100000`). `idle_mode` chooses when idle compaction runs (`before_cache_expiry`, `on_return`, or `never`), `idle_lead_seconds` sets how many seconds before cache expiry to compact (default `120`), and `handoff_token_cap` bounds portable provider handoff summaries (1024 to 64000, default `4000`).
+- `[compaction]`: Controls automatic context compaction and handoff sizing. `auto_compact_tokens` sets the token threshold (100000 to 1000000, default `100000`). `background_compact_ratio` sets the fraction of `auto_compact_tokens` at which active sessions start background compaction (greater than `0` up to `1`, default `0.65`). `idle_mode` chooses when idle compaction runs (`before_cache_expiry`, `on_return`, or `never`), `idle_lead_seconds` sets how many seconds before cache expiry to compact (default `120`), and `handoff_token_cap` bounds portable provider handoff summaries (1024 to 64000, default `4000`).
 - `[text_generation]`: Configures an auxiliary model provider (`openai`, `anthropic`, `openrouter`, `ollama`, or `openai-compatible`) for generating thread titles, PR review guides, commit messages, branch names, and PR copy. Set `api_key_env` or `api_key_ref` for authentication, `base_url` for custom endpoints, and override per-feature models under `[text_generation.models]` (`default`, `thread_title`, `pr_guide`, `commit`, `branch`, `pr_copy`).
 - `[mcp]`: Configures the optional external MCP HTTP listener (`bind_address`, `port`, and `allow_local_webhooks`). Manage bearer tokens and inspect the endpoint URL with `xocode mcp url` and `xocode mcp token`. Client MCP servers live under `[mcp_servers]` and can be managed with `xocode mcp add`.
 - `[[hooks]]`: Defines global lifecycle hooks (up to 50) that run shell commands on `PreToolUse`, `PostToolUse`, `PermissionRequest`, or `Stop`. Each entry takes `name`, `event`, `command`, optional glob `matcher`, `timeout_seconds` (default `30`, max `300`), and `blocking` (whether a non-zero exit blocks the action).
@@ -184,7 +185,7 @@ Supported `config set` keys (also listed by `xocode config set --help`):
 - `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
 - `tui.leader_key`, `tui.send_shortcut`, `tui.tool_call_visibility`
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
-- `compaction.auto_compact_tokens`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
+- `compaction.auto_compact_tokens`, `compaction.background_compact_ratio`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
 - `notifications.enabled`, `notifications.method`, `notifications.only_when_unfocused`, `notifications.tmux_passthrough`, `notifications.on_complete`, `notifications.on_failure`, `notifications.on_prompt`
 - `server.host`, `server.port`, `server.tls_cert_file`, `server.tls_key_file`, `server.tailscale_serve`, `server.tailscale_serve_port`
 - `diagnostics.otlp_endpoint`, `diagnostics.keep_awake`, `diagnostics.prune_interval_hours`, `diagnostics.outbox_retention_hours`, `diagnostics.tool_payload_retention_days`

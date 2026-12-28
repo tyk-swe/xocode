@@ -320,6 +320,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		WorkerPollInterval: oc.workerPollInterval,
 		DisableCheckpoints: oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled(),
 		HandoffTokenCap:    func() int { return a.Config().Compaction.HandoffTokenCap },
+		CompactionConfig:   func() config.CompactionConfig { return a.Config().Compaction },
 		Attachments:        a.attachments,
 		Tools:              a.tools,
 		TextGen:            a.textGen,

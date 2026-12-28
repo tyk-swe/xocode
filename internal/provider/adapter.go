@@ -439,6 +439,25 @@ type BackgroundTaskSource interface {
 	BackgroundTaskIDs() []string
 }
 
+type PrepareCompactionInput struct {
+	ThreadID             domain.ThreadID       `json:"threadId"`
+	AppThread            domain.AppThread      `json:"appThread"`
+	SourceProviderThread domain.ProviderThread `json:"sourceProviderThread"`
+	ModelSelection       domain.ModelSelection `json:"modelSelection"`
+	RuntimePolicy        RuntimePolicy         `json:"runtimePolicy"`
+	Env                  map[string]string     `json:"-"`
+}
+
+type PreparedCompaction struct {
+	ProviderThread domain.ProviderThread `json:"providerThread"`
+	Summary        string                `json:"summary,omitempty"`
+	Metadata       map[string]any        `json:"metadata,omitempty"`
+}
+
+type PreparedCompactionAdapter interface {
+	PrepareCompaction(ctx context.Context, input PrepareCompactionInput) (PreparedCompaction, error)
+}
+
 type ProviderAdapter interface {
 	InstanceID() domain.ProviderInstanceID
 	Driver() domain.ProviderDriverKind

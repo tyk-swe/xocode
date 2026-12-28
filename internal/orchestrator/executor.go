@@ -15,19 +15,20 @@ import (
 )
 
 type commandExecutor struct {
-	cancelStart     func(domain.ThreadID, domain.RunID)
-	respondSecret   func(domain.RuntimeRequestID, SecretResponse) bool
-	respondApproval func(domain.RuntimeRequestID, ToolApprovalResponse) bool
-	loadProjection  func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
-	store           *store.Store
-	sink            *EventSink
-	clock           func() time.Time
-	policy          CommandPolicy
-	worktreeCache   *checkpoint.WorktreeCheckoutCache
-	locksMu         sync.Mutex
-	threadLocks     map[domain.ThreadID]*sync.Mutex
-	cacheMu         sync.Mutex
-	streamCache     map[domain.ThreadID]domain.ThreadProjection
+	cancelStart          func(domain.ThreadID, domain.RunID)
+	respondSecret        func(domain.RuntimeRequestID, SecretResponse) bool
+	respondApproval      func(domain.RuntimeRequestID, ToolApprovalResponse) bool
+	invalidateCompaction func(domain.ThreadID)
+	loadProjection       func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
+	store                *store.Store
+	sink                 *EventSink
+	clock                func() time.Time
+	policy               CommandPolicy
+	worktreeCache        *checkpoint.WorktreeCheckoutCache
+	locksMu              sync.Mutex
+	threadLocks          map[domain.ThreadID]*sync.Mutex
+	cacheMu              sync.Mutex
+	streamCache          map[domain.ThreadID]domain.ThreadProjection
 }
 
 type commandScope struct {
@@ -152,6 +153,9 @@ func execute[T any](ctx context.Context, e *commandExecutor, scope commandScope,
 	}
 	if response := state.target.approval; response != nil && e.respondApproval != nil {
 		e.respondApproval(response.RequestID, toolApprovalResponseFromCommand(*response))
+	}
+	if state.target.invalidateCompaction && e.invalidateCompaction != nil {
+		e.invalidateCompaction(base.ThreadID)
 	}
 	return execution[T]{value: value, receipt: *res.Receipt}, nil
 }
@@ -371,6 +375,9 @@ func (e *commandExecutor) updateThread(ctx context.Context, threadID domain.Thre
 	input.include(change)
 	e.evictCachedProjections(threadID)
 	_, err = e.sink.Commit(ctx, input)
+	if err == nil && change.invalidateCompaction && e.invalidateCompaction != nil {
+		e.invalidateCompaction(threadID)
+	}
 	return err
 }
 

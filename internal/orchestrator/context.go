@@ -185,6 +185,7 @@ func (p CommandPolicy) rebuildConversation(change *threadChange, instanceID doma
 }
 
 func (p CommandPolicy) rebuildConversationWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int, reason string) error {
+	change.invalidateCompaction = true
 	if err := retireConversation(change, instanceID); err != nil {
 		return err
 	}
