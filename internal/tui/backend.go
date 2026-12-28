@@ -310,31 +310,44 @@ type DoctorPruneSummary struct {
 	BytesSaved       int64     `json:"bytesSaved"`
 }
 
+type DoctorTailscaleServeStatus struct {
+	Enabled       bool      `json:"enabled"`
+	Status        string    `json:"status,omitempty"`
+	PublicURL     string    `json:"publicUrl,omitempty"`
+	ServePort     int       `json:"servePort,omitempty"`
+	RouteHolder   string    `json:"routeHolder,omitempty"`
+	LastCheckAt   time.Time `json:"lastCheckAt,omitzero"`
+	LastHealthyAt time.Time `json:"lastHealthyAt,omitzero"`
+	LastError     string    `json:"lastError,omitempty"`
+	LastErrorCode string    `json:"lastErrorCode,omitempty"`
+}
+
 type DoctorReport struct {
-	HomeDir              string                     `json:"homeDir"`
-	ConfigPath           string                     `json:"configPath"`
-	DBPath               string                     `json:"dbPath"`
-	DBSizeBytes          int64                      `json:"dbSizeBytes"`
-	IntegrityCheck       string                     `json:"integrityCheck"`
-	Healthy              bool                       `json:"healthy"`
-	HealthIssues         []string                   `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus            `json:"git"`
-	Providers            []DoctorProviderSummary    `json:"providers"`
-	ProjectCount         int                        `json:"projectCount"`
-	ThreadCount          int                        `json:"threadCount"`
-	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
-	DeletedThreadCount   int                        `json:"deletedThreadCount"`
-	EventCount           int64                      `json:"eventCount"`
-	ReceiptCount         int64                      `json:"receiptCount"`
-	OutboxCounts         map[string]int64           `json:"outboxCounts"`
-	WorkflowRunCount     int64                      `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
-	Host                 DoctorHostHealth           `json:"host"`
-	Processes            service.ProcessDiagnostics `json:"processes"`
-	LastPrune            *DoctorPruneSummary        `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary           `json:"fix"`
+	HomeDir              string                      `json:"homeDir"`
+	ConfigPath           string                      `json:"configPath"`
+	DBPath               string                      `json:"dbPath"`
+	DBSizeBytes          int64                       `json:"dbSizeBytes"`
+	IntegrityCheck       string                      `json:"integrityCheck"`
+	Healthy              bool                        `json:"healthy"`
+	HealthIssues         []string                    `json:"healthIssues,omitempty"`
+	Git                  DoctorGitStatus             `json:"git"`
+	TailscaleServe       *DoctorTailscaleServeStatus `json:"tailscaleServe,omitempty"`
+	Providers            []DoctorProviderSummary     `json:"providers"`
+	ProjectCount         int                         `json:"projectCount"`
+	ThreadCount          int                         `json:"threadCount"`
+	ArchivedThreadCount  int                         `json:"archivedThreadCount"`
+	DeletedThreadCount   int                         `json:"deletedThreadCount"`
+	EventCount           int64                       `json:"eventCount"`
+	ReceiptCount         int64                       `json:"receiptCount"`
+	OutboxCounts         map[string]int64            `json:"outboxCounts"`
+	WorkflowRunCount     int64                       `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                       `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef       `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                    `json:"orphanAttachments,omitempty"`
+	Host                 DoctorHostHealth            `json:"host"`
+	Processes            service.ProcessDiagnostics  `json:"processes"`
+	LastPrune            *DoctorPruneSummary         `json:"lastPrune,omitempty"`
+	Fix                  DoctorFixSummary            `json:"fix"`
 }
 
 type Backend interface {

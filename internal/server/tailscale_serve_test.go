@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,11 +16,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/rpc"
 )
@@ -165,6 +169,42 @@ func TestClassifyTailscaleCLIErrorRedactsSecrets(t *testing.T) {
 			wantCode: TailscaleDiagHTTPSDisabled,
 		},
 		{
+			name:     "magicdns disabled",
+			err:      errors.New("exit status 1"),
+			stderr:   "MagicDNS is disabled on " + secrets[3],
+			wantCode: TailscaleDiagDNSUnavailable,
+		},
+		{
+			name:     "stopped tailnet",
+			err:      errors.New("exit status 1"),
+			stderr:   "Tailscale is stopped for " + secrets[0],
+			wantCode: TailscaleDiagStopped,
+		},
+		{
+			name:     "port conflict",
+			err:      errors.New("exit status 1"),
+			stderr:   "listen tcp :443: address already in use on " + secrets[3],
+			wantCode: TailscaleDiagPortConflict,
+		},
+		{
+			name:     "unsupported cli flag",
+			err:      errors.New("exit status 2"),
+			stderr:   "flag provided but not defined: --set-path with " + secrets[2],
+			wantCode: TailscaleDiagUnsupportedCLI,
+		},
+		{
+			name:     "cert provisioning failure",
+			err:      errors.New("exit status 1"),
+			stderr:   "acme rate limit exceeded for " + secrets[3],
+			wantCode: TailscaleDiagCertFailed,
+		},
+		{
+			name:     "network unreachable",
+			err:      errors.New("exit status 1"),
+			stderr:   "network is unreachable connecting with " + secrets[1],
+			wantCode: TailscaleDiagNetworkError,
+		},
+		{
 			name:     "generic failure",
 			err:      errors.New("exit status 1"),
 			stderr:   "unexpected error with " + secrets[2] + " and " + secrets[0],
@@ -183,6 +223,92 @@ func TestClassifyTailscaleCLIErrorRedactsSecrets(t *testing.T) {
 			for _, secret := range secrets {
 				if strings.Contains(msg, secret) {
 					t.Fatalf("diagnostic error leaked sensitive output %q: %s", secret, msg)
+				}
+			}
+			if strings.Contains(msg, string(diagErr.Code)) {
+				t.Fatalf("user-facing error must not expose raw snake_case code %q: %s", diagErr.Code, msg)
+			}
+			if strings.TrimSpace(diagErr.Hint) == "" {
+				t.Fatalf("expected non-empty recovery hint for %s", tc.name)
+			}
+			if tc.wantCode == TailscaleDiagCommandFailed && !strings.Contains(msg, "status 1") {
+				t.Fatalf("expected unrecognized CLI error to include exit status, got %q", msg)
+			}
+		})
+	}
+
+	probeCases := []struct {
+		name         string
+		err          error
+		wantCategory TailscaleProbeCategory
+		wantSubstr   string
+	}{
+		{
+			name:         "timeout",
+			err:          fmt.Errorf("Post https://%s/v1/peer: %w (%s)", secrets[3], context.DeadlineExceeded, secrets[2]),
+			wantCategory: TailscaleProbeCategoryTimeout,
+			wantSubstr:   "timed out",
+		},
+		{
+			name:         "dns lookup failure",
+			err:          &net.DNSError{Err: "no such host", Name: secrets[3]},
+			wantCategory: TailscaleProbeCategoryDNS,
+			wantSubstr:   "DNS lookup",
+		},
+		{
+			name:         "tls handshake failure",
+			err:          fmt.Errorf("tls: handshake failure for %s (%s): %w", secrets[3], secrets[2], tls.AlertError(40)),
+			wantCategory: TailscaleProbeCategoryTLS,
+			wantSubstr:   "TLS handshake",
+		},
+		{
+			name:         "tls x509 unknown authority",
+			err:          x509.UnknownAuthorityError{},
+			wantCategory: TailscaleProbeCategoryTLS,
+			wantSubstr:   "TLS handshake",
+		},
+		{
+			name:         "connection refused",
+			err:          fmt.Errorf("dial tcp %s:443: %w (%s)", secrets[3], syscall.ECONNREFUSED, secrets[2]),
+			wantCategory: TailscaleProbeCategoryConnectionRefused,
+			wantSubstr:   "connection refused",
+		},
+	}
+
+	for _, tc := range probeCases {
+		t.Run("probe_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			mgr := newTailscaleServeManager(tailscaleServeOptions{
+				HTTPClient: &http.Client{
+					Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+						return nil, tc.err
+					}),
+				},
+			})
+			err := mgr.probeHTTPSOnce(context.Background(), "https://"+secrets[3]+"/v1/peer", secrets[2], domain.EnvironmentID("env-1"), nil)
+			var diagErr *TailscaleDiagnosticError
+			if !errors.As(err, &diagErr) {
+				t.Fatalf("expected TailscaleDiagnosticError, got %v", err)
+			}
+			if diagErr.Code != TailscaleDiagProbeFailed {
+				t.Fatalf("code = %q, want %q", diagErr.Code, TailscaleDiagProbeFailed)
+			}
+			if diagErr.Category != tc.wantCategory {
+				t.Fatalf("category = %q, want %q", diagErr.Category, tc.wantCategory)
+			}
+			msg := diagErr.Error()
+			if !strings.Contains(msg, tc.wantSubstr) {
+				t.Fatalf("error %q does not contain %q", msg, tc.wantSubstr)
+			}
+			if strings.Contains(msg, string(diagErr.Code)) {
+				t.Fatalf("user-facing probe error must not expose raw code %q: %s", diagErr.Code, msg)
+			}
+			if strings.TrimSpace(diagErr.Hint) == "" {
+				t.Fatalf("expected recovery hint for probe %s", tc.name)
+			}
+			for _, secret := range secrets {
+				if strings.Contains(msg, secret) {
+					t.Fatalf("probe diagnostic leaked secret %q: %s", secret, msg)
 				}
 			}
 		})
@@ -742,5 +868,141 @@ func TestManagedPolicyBlocksManagedTailscaleServe(t *testing.T) {
 	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
 	if !errors.Is(err, config.ErrPolicyViolation) {
 		t.Fatalf("expected ErrPolicyViolation, got %v", err)
+	}
+}
+
+func TestTailscaleServeManagerHealthSnapshotAndDoctorIntegration(t *testing.T) {
+	t.Parallel()
+
+	harness := newFakeTailscaleHarness("devbox.tailnet.ts.net")
+	var (
+		failStatus  bool
+		failApply   bool
+		harnessLock sync.Mutex
+	)
+	wrappedRunner := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		harnessLock.Lock()
+		fs := failStatus
+		fa := failApply
+		harnessLock.Unlock()
+		if fs && len(args) >= 2 && args[0] == "status" {
+			return nil, []byte("failed to connect to local tailscaled"), errors.New("exit status 1")
+		}
+		if fa && len(args) >= 2 && args[0] == "serve" && args[1] == "--bg" {
+			return nil, []byte("permission denied: must be run as root"), errors.New("exit status 1")
+		}
+		return harness.runner(ctx, args...)
+	}
+
+	home := t.TempDir()
+	srv, err := StartWithConfig(context.Background(), home, ListenConfig{
+		TailscaleServe:          true,
+		TailscaleServePort:      8443,
+		TailscaleRunner:         wrappedRunner,
+		TailscaleHTTPClient:     harness.proxyHTTPClient(),
+		TailscaleRepairInterval: 40 * time.Millisecond,
+	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("StartWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	report, err := srv.App.Doctor(context.Background(), false)
+	if err != nil {
+		t.Fatalf("Doctor healthy: %v", err)
+	}
+	if !report.Healthy {
+		t.Fatalf("expected healthy doctor report, got issues=%v", report.HealthIssues)
+	}
+	if report.TailscaleServe == nil || !report.TailscaleServe.Enabled {
+		t.Fatalf("expected TailscaleServe status in doctor report")
+	}
+	if report.TailscaleServe.PublicURL != "https://devbox.tailnet.ts.net:8443" ||
+		report.TailscaleServe.ServePort != 8443 ||
+		report.TailscaleServe.RouteHolder != string(TailscaleRouteHolderOurs) ||
+		report.TailscaleServe.Status != string(TailscaleHealthHealthy) ||
+		report.TailscaleServe.LastCheckAt.IsZero() ||
+		report.TailscaleServe.LastHealthyAt.IsZero() {
+		t.Fatalf("unexpected healthy TailscaleServe snapshot: %+v", report.TailscaleServe)
+	}
+
+	otherListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen other app: %v", err)
+	}
+	defer otherListener.Close()
+	harness.setRoute(8443, "/", fmt.Sprintf("http://127.0.0.1:%d", otherListener.Addr().(*net.TCPAddr).Port))
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		report, err = srv.App.Doctor(context.Background(), false)
+		if err == nil && report.TailscaleServe != nil && report.TailscaleServe.Status == string(TailscaleHealthDegraded) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if report.Healthy {
+		t.Fatalf("expected doctor report to be unhealthy on route conflict")
+	}
+	if report.TailscaleServe.RouteHolder != string(TailscaleRouteHolderOther) ||
+		report.TailscaleServe.LastErrorCode != string(TailscaleDiagPortConflict) ||
+		!strings.Contains(report.TailscaleServe.LastError, "--tailscale-serve-port") {
+		t.Fatalf("unexpected conflict snapshot: %+v", report.TailscaleServe)
+	}
+	if !slices.ContainsFunc(report.HealthIssues, func(s string) bool {
+		return strings.Contains(s, "Tailscale Serve degraded") && strings.Contains(s, "--tailscale-serve-port")
+	}) {
+		t.Fatalf("expected recovery hint in HealthIssues, got %v", report.HealthIssues)
+	}
+
+	harnessLock.Lock()
+	failApply = true
+	harnessLock.Unlock()
+	harness.clearRoute(8443, "/")
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		report, err = srv.App.Doctor(context.Background(), false)
+		if err == nil && report.TailscaleServe != nil && report.TailscaleServe.LastErrorCode == string(TailscaleDiagPermissionDenied) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if report.Healthy || report.TailscaleServe.LastErrorCode != string(TailscaleDiagPermissionDenied) {
+		t.Fatalf("expected applyRoute permission denied degradation, got healthy=%v ts=%+v", report.Healthy, report.TailscaleServe)
+	}
+
+	harnessLock.Lock()
+	failApply = false
+	failStatus = true
+	harnessLock.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		report, err = srv.App.Doctor(context.Background(), false)
+		if err == nil && report.TailscaleServe != nil && report.TailscaleServe.LastErrorCode == string(TailscaleDiagDaemonUnavailable) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if report.Healthy || report.TailscaleServe.LastErrorCode != string(TailscaleDiagDaemonUnavailable) {
+		t.Fatalf("expected daemon outage degradation, got healthy=%v ts=%+v", report.Healthy, report.TailscaleServe)
+	}
+
+	harnessLock.Lock()
+	failStatus = false
+	harnessLock.Unlock()
+
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		report, err = srv.App.Doctor(context.Background(), false)
+		if err == nil && report.Healthy && report.TailscaleServe != nil &&
+			(report.TailscaleServe.Status == string(TailscaleHealthRepaired) || report.TailscaleServe.Status == string(TailscaleHealthHealthy)) {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !report.Healthy || report.TailscaleServe.LastError != "" {
+		t.Fatalf("expected recovery after tailscaled returns, got healthy=%v ts=%+v", report.Healthy, report.TailscaleServe)
 	}
 }

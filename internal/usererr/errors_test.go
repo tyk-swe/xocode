@@ -196,9 +196,23 @@ func TestFormatTransportACPConfigAndInternalErrors(t *testing.T) {
 func TestDoctorPresentationHelpers(t *testing.T) {
 	t.Parallel()
 
-	issues := DoctorHealthIssues("corrupt", false, false)
+	issues := DoctorHealthIssues("corrupt", false, false, TailscaleServeHealth{})
 	if len(issues) != 3 {
 		t.Fatalf("expected 3 health issues, got %v", issues)
+	}
+
+	tsHealthy := DoctorHealthIssues("ok", true, true, TailscaleServeHealth{Enabled: true, Degraded: false})
+	if len(tsHealthy) != 0 {
+		t.Fatalf("expected no health issues for healthy Tailscale Serve, got %v", tsHealthy)
+	}
+
+	tsDegraded := DoctorHealthIssues("ok", true, true, TailscaleServeHealth{
+		Enabled:   true,
+		Degraded:  true,
+		LastError: "Tailscale Serve: unable to connect to local tailscaled daemon. Start the tailscaled service and retry",
+	})
+	if len(tsDegraded) != 1 || !strings.Contains(tsDegraded[0], "Tailscale Serve degraded") || !strings.Contains(tsDegraded[0], "Start the tailscaled service") {
+		t.Fatalf("unexpected degraded Tailscale Serve issues: %v", tsDegraded)
 	}
 
 	tuiQueue := FormatDoctorQueueHealth(TUI, map[string]int64{"failed": 2})

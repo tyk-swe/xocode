@@ -54,31 +54,62 @@ type DoctorFixSummary struct {
 	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
 }
 
+type DoctorTailscaleServeStatus struct {
+	Enabled       bool      `json:"enabled"`
+	Status        string    `json:"status,omitempty"`
+	PublicURL     string    `json:"publicUrl,omitempty"`
+	ServePort     int       `json:"servePort,omitempty"`
+	RouteHolder   string    `json:"routeHolder,omitempty"`
+	LastCheckAt   time.Time `json:"lastCheckAt,omitzero"`
+	LastHealthyAt time.Time `json:"lastHealthyAt,omitzero"`
+	LastError     string    `json:"lastError,omitempty"`
+	LastErrorCode string    `json:"lastErrorCode,omitempty"`
+}
+
+type TailscaleServeStatusProvider func() *DoctorTailscaleServeStatus
+
+func (a *App) SetTailscaleServeStatusProvider(provider TailscaleServeStatusProvider) {
+	a.tsStatusMu.Lock()
+	a.tsStatusProvider = provider
+	a.tsStatusMu.Unlock()
+}
+
+func (a *App) tailscaleServeStatus() *DoctorTailscaleServeStatus {
+	a.tsStatusMu.RLock()
+	provider := a.tsStatusProvider
+	a.tsStatusMu.RUnlock()
+	if provider == nil {
+		return nil
+	}
+	return provider()
+}
+
 type DoctorReport struct {
-	HomeDir              string                     `json:"homeDir"`
-	ConfigPath           string                     `json:"configPath"`
-	DBPath               string                     `json:"dbPath"`
-	DBSizeBytes          int64                      `json:"dbSizeBytes"`
-	IntegrityCheck       string                     `json:"integrityCheck"`
-	Healthy              bool                       `json:"healthy"`
-	HealthIssues         []string                   `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus            `json:"git"`
-	Providers            []DoctorProviderSummary    `json:"providers"`
-	ProjectCount         int                        `json:"projectCount"`
-	ThreadCount          int                        `json:"threadCount"`
-	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
-	DeletedThreadCount   int                        `json:"deletedThreadCount"`
-	EventCount           int64                      `json:"eventCount"`
-	ReceiptCount         int64                      `json:"receiptCount"`
-	OutboxCounts         map[string]int64           `json:"outboxCounts"`
-	WorkflowRunCount     int64                      `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
-	Host                 service.HostHealth         `json:"host"`
-	Processes            service.ProcessDiagnostics `json:"processes"`
-	LastPrune            *PruneResult               `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary           `json:"fix"`
+	HomeDir              string                      `json:"homeDir"`
+	ConfigPath           string                      `json:"configPath"`
+	DBPath               string                      `json:"dbPath"`
+	DBSizeBytes          int64                       `json:"dbSizeBytes"`
+	IntegrityCheck       string                      `json:"integrityCheck"`
+	Healthy              bool                        `json:"healthy"`
+	HealthIssues         []string                    `json:"healthIssues,omitempty"`
+	Git                  DoctorGitStatus             `json:"git"`
+	TailscaleServe       *DoctorTailscaleServeStatus `json:"tailscaleServe,omitempty"`
+	Providers            []DoctorProviderSummary     `json:"providers"`
+	ProjectCount         int                         `json:"projectCount"`
+	ThreadCount          int                         `json:"threadCount"`
+	ArchivedThreadCount  int                         `json:"archivedThreadCount"`
+	DeletedThreadCount   int                         `json:"deletedThreadCount"`
+	EventCount           int64                       `json:"eventCount"`
+	ReceiptCount         int64                       `json:"receiptCount"`
+	OutboxCounts         map[string]int64            `json:"outboxCounts"`
+	WorkflowRunCount     int64                       `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                       `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef       `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                    `json:"orphanAttachments,omitempty"`
+	Host                 service.HostHealth          `json:"host"`
+	Processes            service.ProcessDiagnostics  `json:"processes"`
+	LastPrune            *PruneResult                `json:"lastPrune,omitempty"`
+	Fix                  DoctorFixSummary            `json:"fix"`
 }
 
 func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
@@ -93,6 +124,7 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		ConfigPath:           config.ConfigPath(cfg.HomeDir),
 		DBPath:               dbPath,
 		Git:                  probeGitStatus(ctx),
+		TailscaleServe:       a.tailscaleServeStatus(),
 		Providers:            a.doctorProviderSummaries(ctx, cfg.Providers),
 		OutboxCounts:         map[string]int64{},
 		OrphanCheckpointRefs: []OrphanCheckpointRef{},
@@ -115,7 +147,15 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p DoctorProviderSummary) bool {
 		return p.Enabled && p.Available
 	})
-	report.HealthIssues = usererr.DoctorHealthIssues(integrity, report.Git.Available, hasAvailableProvider)
+	var tsHealth usererr.TailscaleServeHealth
+	if report.TailscaleServe != nil {
+		tsHealth = usererr.TailscaleServeHealth{
+			Enabled:   report.TailscaleServe.Enabled,
+			Degraded:  strings.EqualFold(report.TailscaleServe.Status, "degraded"),
+			LastError: report.TailscaleServe.LastError,
+		}
+	}
+	report.HealthIssues = usererr.DoctorHealthIssues(integrity, report.Git.Available, hasAvailableProvider, tsHealth)
 	report.Healthy = len(report.HealthIssues) == 0
 
 	db := a.store.DB()
@@ -356,6 +396,20 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			BytesSaved:       report.LastPrune.BytesSaved,
 		}
 	}
+	var tailscaleServe *tui.DoctorTailscaleServeStatus
+	if report.TailscaleServe != nil {
+		tailscaleServe = &tui.DoctorTailscaleServeStatus{
+			Enabled:       report.TailscaleServe.Enabled,
+			Status:        report.TailscaleServe.Status,
+			PublicURL:     report.TailscaleServe.PublicURL,
+			ServePort:     report.TailscaleServe.ServePort,
+			RouteHolder:   report.TailscaleServe.RouteHolder,
+			LastCheckAt:   report.TailscaleServe.LastCheckAt,
+			LastHealthyAt: report.TailscaleServe.LastHealthyAt,
+			LastError:     report.TailscaleServe.LastError,
+			LastErrorCode: report.TailscaleServe.LastErrorCode,
+		}
+	}
 	return tui.DoctorReport{
 		HomeDir:        report.HomeDir,
 		ConfigPath:     report.ConfigPath,
@@ -370,6 +424,7 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			Path:      report.Git.Path,
 			Error:     report.Git.Error,
 		},
+		TailscaleServe:       tailscaleServe,
 		Providers:            providers,
 		ProjectCount:         report.ProjectCount,
 		ThreadCount:          report.ThreadCount,

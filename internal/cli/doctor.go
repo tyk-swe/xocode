@@ -48,6 +48,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				} else {
 					fmt.Fprintf(out, "Git:               unavailable (%s)\n", report.Git.Error)
 				}
+				writeDoctorTailscaleServe(out, report.TailscaleServe)
 				fmt.Fprintf(out, "Projects:          %d\n", report.ProjectCount)
 				fmt.Fprintf(out, "Threads:           %d active, %d archived, %d deleted\n",
 					report.ThreadCount, report.ArchivedThreadCount, report.DeletedThreadCount)
@@ -203,6 +204,35 @@ func writeDoctorProcesses(out io.Writer, diag service.ProcessDiagnostics) {
 	fmt.Fprintln(out, "  Stop a child process: xocode doctor signal --pid <PID> --start-time-ms <START_MS> [--signal SIGTERM|SIGKILL]")
 }
 
+func writeDoctorTailscaleServe(out io.Writer, ts *app.DoctorTailscaleServeStatus) {
+	if ts == nil || !ts.Enabled {
+		return
+	}
+	status := strings.TrimSpace(ts.Status)
+	if status == "" {
+		status = "unknown"
+	}
+	fmt.Fprintf(out, "Tailscale Serve:   %s\n", status)
+	if ts.PublicURL != "" {
+		fmt.Fprintf(out, "  URL:             %s\n", ts.PublicURL)
+	}
+	if ts.ServePort > 0 {
+		fmt.Fprintf(out, "  HTTPS Port:      %d\n", ts.ServePort)
+	}
+	if ts.RouteHolder != "" {
+		fmt.Fprintf(out, "  Route Holder:    %s\n", ts.RouteHolder)
+	}
+	if !ts.LastCheckAt.IsZero() {
+		fmt.Fprintf(out, "  Last Check:      %s\n", ts.LastCheckAt.UTC().Format("2006-01-02T15:04:05Z"))
+	}
+	if !ts.LastHealthyAt.IsZero() {
+		fmt.Fprintf(out, "  Last Healthy:    %s\n", ts.LastHealthyAt.UTC().Format("2006-01-02T15:04:05Z"))
+	}
+	if ts.LastError != "" {
+		fmt.Fprintf(out, "  Last Error:      %s\n", ts.LastError)
+	}
+}
+
 func doctorHealthError(report app.DoctorReport) error {
 	if report.Healthy {
 		return nil
@@ -210,7 +240,15 @@ func doctorHealthError(report app.DoctorReport) error {
 	reasons := report.HealthIssues
 	if len(reasons) == 0 {
 		hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p app.DoctorProviderSummary) bool { return p.Enabled && p.Available })
-		reasons = usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider)
+		var tsHealth usererr.TailscaleServeHealth
+		if report.TailscaleServe != nil {
+			tsHealth = usererr.TailscaleServeHealth{
+				Enabled:   report.TailscaleServe.Enabled,
+				Degraded:  strings.EqualFold(report.TailscaleServe.Status, "degraded"),
+				LastError: report.TailscaleServe.LastError,
+			}
+		}
+		reasons = usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider, tsHealth)
 	}
 	if len(reasons) == 0 {
 		return fmt.Errorf("doctor checks failed")

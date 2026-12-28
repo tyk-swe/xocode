@@ -8,7 +8,13 @@ import (
 	"time"
 )
 
-func DoctorHealthIssues(integrityCheck string, gitAvailable bool, hasAvailableProvider bool) []string {
+type TailscaleServeHealth struct {
+	Enabled   bool
+	Degraded  bool
+	LastError string
+}
+
+func DoctorHealthIssues(integrityCheck string, gitAvailable bool, hasAvailableProvider bool, tailscaleServe TailscaleServeHealth) []string {
 	var reasons []string
 	if !strings.EqualFold(strings.TrimSpace(integrityCheck), "ok") {
 		reasons = append(reasons, fmt.Sprintf("database integrity check %q", integrityCheck))
@@ -18,6 +24,13 @@ func DoctorHealthIssues(integrityCheck string, gitAvailable bool, hasAvailablePr
 	}
 	if !hasAvailableProvider {
 		reasons = append(reasons, "no enabled providers are available")
+	}
+	if tailscaleServe.Enabled && tailscaleServe.Degraded {
+		if msg := strings.TrimSpace(tailscaleServe.LastError); msg != "" {
+			reasons = append(reasons, fmt.Sprintf("Tailscale Serve degraded: %s", msg))
+		} else {
+			reasons = append(reasons, "Tailscale Serve is degraded; run 'tailscale status' and 'tailscale serve status' to inspect")
+		}
 	}
 	return reasons
 }

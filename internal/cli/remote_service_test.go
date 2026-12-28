@@ -3,10 +3,15 @@ package cli_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
+	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
@@ -14,6 +19,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
+	"github.com/tyk-swe/xocode/internal/service"
 )
 
 func TestCLIServiceLifecycleAndDoctorHostHealth(t *testing.T) {
@@ -379,5 +385,167 @@ func TestCLIEnvironmentSSHPeerMigrationProbeAndUnlinkByEnvID(t *testing.T) {
 	}
 	if strings.Contains(afterOut, "legacy-ssh") {
 		t.Fatalf("expected legacy-ssh to be removed after unlink:\n%s", afterOut)
+	}
+}
+
+type cliRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn cliRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func TestCLITailscaleServeStatusServiceAndDoctor(t *testing.T) {
+	home := t.TempDir()
+	svcDir := t.TempDir()
+
+	var (
+		mu         sync.Mutex
+		routeProxy string
+	)
+	runner := func(_ context.Context, args ...string) ([]byte, []byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case len(args) >= 2 && args[0] == "status" && args[1] == "--json":
+			return []byte(`{"BackendState":"Running","Self":{"DNSName":"devbox.tailnet.ts.net.","CapMap":{"https":[]}}}`), nil, nil
+		case len(args) >= 3 && args[0] == "serve" && args[1] == "status" && args[2] == "--json":
+			if routeProxy == "" {
+				return []byte(`{}`), nil, nil
+			}
+			raw, _ := json.Marshal(map[string]any{
+				"TCP": map[string]any{"443": map[string]any{"HTTPS": true}},
+				"Web": map[string]any{
+					"devbox.tailnet.ts.net:443": map[string]any{
+						"Handlers": map[string]any{"/": map[string]any{"Proxy": routeProxy}},
+					},
+				},
+			})
+			return raw, nil, nil
+		case len(args) >= 5 && args[0] == "serve" && args[1] == "--bg":
+			routeProxy = args[len(args)-1]
+			return nil, nil, nil
+		case len(args) >= 4 && args[0] == "serve" && args[len(args)-1] == "off":
+			routeProxy = ""
+			return nil, nil, nil
+		default:
+			return nil, []byte("unexpected command"), fmt.Errorf("unexpected tailscale command: %v", args)
+		}
+	}
+	httpClient := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: cliRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			mu.Lock()
+			target := routeProxy
+			mu.Unlock()
+			if target == "" {
+				return nil, fmt.Errorf("no route")
+			}
+			proxied, err := http.NewRequestWithContext(req.Context(), req.Method, target+req.URL.RequestURI(), req.Body)
+			if err != nil {
+				return nil, err
+			}
+			proxied.Header = req.Header.Clone()
+			return http.DefaultTransport.RoundTrip(proxied)
+		}),
+	}
+
+	srv, err := server.StartWithConfig(context.Background(), home, server.ListenConfig{
+		TailscaleServe:          true,
+		TailscaleRunner:         runner,
+		TailscaleHTTPClient:     httpClient,
+		TailscaleRepairInterval: 40 * time.Millisecond,
+	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.StartWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	statusText, stderr, err := runCLI(t, home, nil, "server", "status")
+	if err != nil {
+		t.Fatalf("server status: %v (stderr=%s)", err, stderr)
+	}
+	for _, want := range []string{"Server running (pid", "https://devbox.tailnet.ts.net", "Tailscale Serve:", "healthy", "port 443", "holder ours"} {
+		if !strings.Contains(statusText, want) {
+			t.Fatalf("expected %q in server status output:\n%s", want, statusText)
+		}
+	}
+
+	statusJSON, stderr, err := runCLI(t, home, nil, "server", "status", "--json")
+	if err != nil {
+		t.Fatalf("server status --json: %v (stderr=%s)", err, stderr)
+	}
+	var srvStatus struct {
+		Running        bool                            `json:"running"`
+		PID            int                             `json:"pid"`
+		PublicURL      string                          `json:"publicUrl"`
+		TailscaleServe *app.DoctorTailscaleServeStatus `json:"tailscaleServe"`
+	}
+	if err := json.Unmarshal([]byte(statusJSON), &srvStatus); err != nil {
+		t.Fatalf("unmarshal server status --json: %v\n%s", err, statusJSON)
+	}
+	if !srvStatus.Running || srvStatus.PublicURL != "https://devbox.tailnet.ts.net" || srvStatus.TailscaleServe == nil || srvStatus.TailscaleServe.Status != "healthy" {
+		t.Fatalf("unexpected server status --json payload: %+v", srvStatus)
+	}
+
+	svcOut, stderr, err := runCLI(t, home, nil, "service", "status", "--no-activate", "--service-dir", svcDir)
+	if err != nil {
+		t.Fatalf("service status: %v (stderr=%s)", err, stderr)
+	}
+	if !strings.Contains(svcOut, "https://devbox.tailnet.ts.net") {
+		t.Fatalf("expected PublicURL in service status output:\n%s", svcOut)
+	}
+
+	svcJSON, stderr, err := runCLI(t, home, nil, "service", "status", "--no-activate", "--service-dir", svcDir, "--json")
+	if err != nil {
+		t.Fatalf("service status --json: %v (stderr=%s)", err, stderr)
+	}
+	var svcInfo service.Info
+	if err := json.Unmarshal([]byte(svcJSON), &svcInfo); err != nil {
+		t.Fatalf("unmarshal service status --json: %v\n%s", err, svcJSON)
+	}
+	if svcInfo.PublicURL != "https://devbox.tailnet.ts.net" {
+		t.Fatalf("service.Info.PublicURL = %q, want https://devbox.tailnet.ts.net", svcInfo.PublicURL)
+	}
+
+	docOut, stderr, err := runCLI(t, home, nil, "doctor")
+	if err != nil {
+		t.Fatalf("doctor: %v (stderr=%s)", err, stderr)
+	}
+	for _, want := range []string{"Tailscale Serve:", "healthy", "https://devbox.tailnet.ts.net", "HTTPS Port:", "443", "Route Holder:", "ours", "Last Check:"} {
+		if !strings.Contains(docOut, want) {
+			t.Fatalf("expected %q in doctor output:\n%s", want, docOut)
+		}
+	}
+
+	otherListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen other service: %v", err)
+	}
+	defer otherListener.Close()
+	otherPort := otherListener.Addr().(*net.TCPAddr).Port
+	mu.Lock()
+	routeProxy = "http://127.0.0.1:" + strconv.Itoa(otherPort)
+	mu.Unlock()
+
+	var degradedReport app.DoctorReport
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		docJSON, _, docErr := runCLI(t, home, nil, "doctor", "--json")
+		if json.Unmarshal([]byte(docJSON), &degradedReport) == nil &&
+			degradedReport.TailscaleServe != nil &&
+			degradedReport.TailscaleServe.Status == "degraded" &&
+			docErr != nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if degradedReport.Healthy || degradedReport.TailscaleServe == nil || degradedReport.TailscaleServe.Status != "degraded" {
+		t.Fatalf("expected degraded doctor report after route takeover, got %+v", degradedReport)
+	}
+
+	degradedStatus, _, err := runCLI(t, home, nil, "server", "status")
+	if err != nil {
+		t.Fatalf("server status while degraded: %v", err)
+	}
+	if !strings.Contains(degradedStatus, "degraded") || !strings.Contains(degradedStatus, "Last Error:") {
+		t.Fatalf("expected degraded status and Last Error in server status:\n%s", degradedStatus)
 	}
 }

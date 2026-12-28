@@ -285,6 +285,7 @@ func doctorBody(m Model, width int) []string {
 	report := *m.doctor.report
 	sections := []statusSection{
 		doctorEnvironmentSection(report),
+		doctorTailscaleServeSection(report.TailscaleServe),
 		doctorHostSection(report.Host),
 		doctorProcessesSection(report.Processes),
 		doctorProvidersSection(report),
@@ -360,7 +361,41 @@ func doctorReportIssues(report DoctorReport) []string {
 	hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p DoctorProviderSummary) bool {
 		return p.Enabled && p.Available
 	})
-	return usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider)
+	var tsHealth usererr.TailscaleServeHealth
+	if report.TailscaleServe != nil {
+		tsHealth = usererr.TailscaleServeHealth{
+			Enabled:   report.TailscaleServe.Enabled,
+			Degraded:  strings.EqualFold(report.TailscaleServe.Status, "degraded"),
+			LastError: report.TailscaleServe.LastError,
+		}
+	}
+	return usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider, tsHealth)
+}
+
+func doctorTailscaleServeSection(ts *DoctorTailscaleServeStatus) statusSection {
+	if ts == nil || !ts.Enabled {
+		return statusSection{title: "Tailscale Serve"}
+	}
+	rows := []statusRow{
+		{"Status", cmp.Or(strings.TrimSpace(ts.Status), "unknown")},
+		{"URL", ts.PublicURL},
+	}
+	if ts.ServePort > 0 {
+		rows = append(rows, statusRow{"HTTPS port", strconv.Itoa(ts.ServePort)})
+	}
+	if ts.RouteHolder != "" {
+		rows = append(rows, statusRow{"Route holder", ts.RouteHolder})
+	}
+	if !ts.LastCheckAt.IsZero() {
+		rows = append(rows, statusRow{"Last check", ts.LastCheckAt.UTC().Format("2006-01-02T15:04:05Z")})
+	}
+	if !ts.LastHealthyAt.IsZero() {
+		rows = append(rows, statusRow{"Last healthy", ts.LastHealthyAt.UTC().Format("2006-01-02T15:04:05Z")})
+	}
+	if ts.LastError != "" {
+		rows = append(rows, statusRow{"Last error", ts.LastError})
+	}
+	return statusSection{title: "Tailscale Serve", rows: rows}
 }
 
 func doctorProvidersSection(report DoctorReport) statusSection {

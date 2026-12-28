@@ -768,6 +768,63 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 	}, []string{"Maintenance fixes applied", "VACUUM"})
 }
 
+func TestDoctorDialogRendersTailscaleServeSection(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.doctorReport = DoctorReport{
+		ConfigPath:     "/home/user/.xocode/config.toml",
+		DBPath:         "/home/user/.xocode/xocode.db",
+		DBSizeBytes:    16384,
+		IntegrityCheck: "ok",
+		Healthy:        false,
+		HealthIssues: []string{
+			"Tailscale Serve degraded: Tailscale Serve: HTTPS port 443 is now owned by another live service. Restart xocode with --tailscale-serve-port <port> or free the conflicting route",
+		},
+		Git: DoctorGitStatus{
+			Available: true,
+			Version:   "2.45.0",
+			Path:      "/usr/bin/git",
+		},
+		TailscaleServe: &DoctorTailscaleServeStatus{
+			Enabled:       true,
+			Status:        "degraded",
+			PublicURL:     "https://devbox.tailnet.ts.net",
+			ServePort:     443,
+			RouteHolder:   "other",
+			LastCheckAt:   time.Date(2026, 4, 2, 15, 4, 5, 0, time.UTC),
+			LastHealthyAt: time.Date(2026, 4, 2, 14, 0, 0, 0, time.UTC),
+			LastError:     "Tailscale Serve: HTTPS port 443 is now owned by another live service. Restart xocode with --tailscale-serve-port <port> or free the conflicting route",
+			LastErrorCode: "tailscale_serve_port_conflict",
+		},
+		Providers: []DoctorProviderSummary{
+			{
+				InstanceID:  "claude",
+				Driver:      domain.DriverClaude,
+				DisplayName: "Claude",
+				Enabled:     true,
+				Installed:   true,
+				Available:   true,
+			},
+		},
+	}
+
+	m := bootModel(t, fb, 120, 44)
+	defer m.Close()
+
+	m = typeText(t, m, "/doctor")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{
+		"Tailscale Serve",
+		"degraded",
+		"https://devbox.tailnet.ts.net",
+		"443",
+		"other",
+		"2026-04-02T15:04:05Z",
+		"--tailscale-serve-port",
+	}, nil)
+}
+
 func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {
 	t.Parallel()
 

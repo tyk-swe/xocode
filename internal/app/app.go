@@ -175,6 +175,9 @@ type App struct {
 	workflowCache     *workflowDirCache
 	scheduleSlots     scheduleSlotCache
 
+	tsStatusMu       sync.RWMutex
+	tsStatusProvider TailscaleServeStatusProvider
+
 	closeOnce sync.Once
 	closeErr  error
 }

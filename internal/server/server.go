@@ -297,6 +297,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 		}
 		endpoint.PublicURL = publicURL
 		s.endpoint = endpoint
+		s.App.SetTailscaleServeStatusProvider(tsManager.StatusSnapshot)
 	}
 
 	if err := publish(path, endpoint); err != nil {
