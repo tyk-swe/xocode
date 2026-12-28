@@ -2,9 +2,11 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,8 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
@@ -241,4 +245,216 @@ func TestWorktreeCleanupSweeperOrphanDiscoveryAndSafety(t *testing.T) {
 	waitForWorktreeRemoval(t, userWorktree, false)
 	waitForWorktreeRemoval(t, otherWorktree, false)
 	waitForWorktreeRemoval(t, ignored, false)
+}
+
+func setupWorktreeCleanupSweepFixture(
+	tb testing.TB,
+	ineligibleCount int,
+	eligibleCount int,
+	messagesPerThread int,
+	turnItemsPerThread int,
+) *worktreeCleanupSweeper {
+	tb.Helper()
+	ctx := context.Background()
+
+	st, err := store.Open(ctx, filepath.Join(tb.TempDir(), "state.db"))
+	if err != nil {
+		tb.Fatalf("store.Open: %v", err)
+	}
+	tb.Cleanup(func() { _ = st.Close() })
+
+	engine, err := orchestrator.NewEngine(orchestrator.EngineConfig{
+		Store:    st,
+		Registry: provider.NewRegistry(),
+	})
+	if err != nil {
+		tb.Fatalf("orchestrator.NewEngine: %v", err)
+	}
+
+	now := time.Now().UTC()
+	project := domain.Project{
+		ID:            domain.NewProjectID(),
+		Title:         "SweepFixture",
+		WorkspaceRoot: tb.TempDir(),
+		CreatedAt:     now.Add(-48 * time.Hour),
+		UpdatedAt:     now.Add(-48 * time.Hour),
+		WorktreeCleanup: &domain.WorktreeCleanupPolicy{
+			Enabled: new(true),
+		},
+	}
+	if err := st.Projects().Upsert(ctx, project); err != nil {
+		tb.Fatalf("Projects.Upsert: %v", err)
+	}
+
+	msgPayload := strings.Repeat("assistant message payload line with realistic coding context\n", 16)
+	itemOutput := strings.Repeat("diff --git a/internal/app/worktree_cleanup.go b/internal/app/worktree_cleanup.go\n", 24)
+
+	buildPayload := func(threadID domain.ThreadID, ts time.Time) ([]domain.ConversationMessage, []domain.TurnItem) {
+		messages := make([]domain.ConversationMessage, messagesPerThread)
+		for i := range messages {
+			role := domain.MessageRoleAssistant
+			if i%2 == 0 {
+				role = domain.MessageRoleUser
+			}
+			messages[i] = domain.ConversationMessage{
+				ID:             domain.NewMessageID(),
+				ThreadID:       threadID,
+				Role:           role,
+				Text:           fmt.Sprintf("turn %d: %s", i, msgPayload),
+				CreatedBy:      domain.ActorUser,
+				CreationSource: domain.CreationSourceTUI,
+				CreatedAt:      ts,
+				UpdatedAt:      ts,
+			}
+		}
+		items := make([]domain.TurnItem, turnItemsPerThread)
+		for i := range items {
+			items[i] = domain.TurnItem{
+				ID:        domain.TurnItemID(fmt.Sprintf("itm_%s_%d", threadID, i)),
+				Type:      domain.TurnItemCommandExecution,
+				ThreadID:  threadID,
+				Ordinal:   i + 1,
+				Status:    domain.TurnItemStatusCompleted,
+				Command:   fmt.Sprintf("go test ./internal/pkg%d", i),
+				Output:    itemOutput,
+				DiffStr:   itemOutput,
+				UpdatedAt: ts,
+			}
+		}
+		return messages, items
+	}
+
+	worktreeRoot := tb.TempDir()
+	for i := range ineligibleCount {
+		tid := domain.NewThreadID()
+		ts := now.Add(-time.Hour)
+		messages, items := buildPayload(tid, ts)
+		thread := domain.AppThread{
+			ID:                 tid,
+			ProjectID:          project.ID,
+			Title:              fmt.Sprintf("ineligible-%d", i),
+			ProviderInstanceID: "mock",
+			ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			WorktreePath:       filepath.Join(worktreeRoot, string(tid)),
+			WorktreeOwned:      true,
+			CreatedAt:          ts,
+			UpdatedAt:          ts,
+		}
+		var runs []domain.Run
+		switch i % 5 {
+		case 0:
+			pinnedAt := ts
+			thread.PinnedAt = &pinnedAt
+			settledAt := ts
+			thread.SettledAt = &settledAt
+		case 1:
+			thread.WorktreeOwned = false
+			settledAt := ts
+			thread.SettledAt = &settledAt
+		case 2:
+			settledAt := ts
+			thread.SettledAt = &settledAt
+			runs = []domain.Run{{
+				ID:          domain.NewRunID(),
+				ThreadID:    tid,
+				Ordinal:     1,
+				Status:      domain.RunStatusRunning,
+				RequestedAt: ts,
+			}}
+		case 3:
+			settledAt := ts
+			thread.SettledAt = &settledAt
+			runs = []domain.Run{{
+				ID:          domain.NewRunID(),
+				ThreadID:    tid,
+				Ordinal:     1,
+				Status:      domain.RunStatusQueued,
+				RequestedAt: ts,
+			}}
+		case 4:
+		}
+		proj := domain.ThreadProjection{
+			Thread:    thread,
+			Runs:      runs,
+			Messages:  messages,
+			TurnItems: items,
+			UpdatedAt: ts,
+		}
+		if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+			tb.Fatalf("Projections.Upsert ineligible %d: %v", i, err)
+		}
+	}
+
+	for i := range eligibleCount {
+		tid := domain.NewThreadID()
+		ts := now.Add(-2 * time.Hour)
+		settledAt := ts
+		messages, items := buildPayload(tid, ts)
+		proj := domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 tid,
+				ProjectID:          project.ID,
+				Title:              fmt.Sprintf("eligible-%d", i),
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+				WorktreePath:       filepath.Join(worktreeRoot, string(tid)),
+				WorktreeOwned:      true,
+				SettledAt:          &settledAt,
+				CreatedAt:          ts,
+				UpdatedAt:          ts,
+			},
+			Messages:  messages,
+			TurnItems: items,
+			UpdatedAt: ts,
+		}
+		if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+			tb.Fatalf("Projections.Upsert eligible %d: %v", i, err)
+		}
+	}
+
+	rules := config.WorktreeCleanupConfig{
+		Enabled:       new(true),
+		CleanSettled:  new(true),
+		CleanMergedPR: new(true),
+		ProtectDirty:  new(true),
+	}
+	return newWorktreeCleanupSweeper(st, engine, rules)
+}
+
+func TestWorktreeCleanupSweeperSkipsProjectionDecodeForIneligibleThreads(t *testing.T) {
+	ctx := context.Background()
+	const (
+		ineligibleCount = 5
+		eligibleCount   = 2
+	)
+	sweeper := setupWorktreeCleanupSweepFixture(t, ineligibleCount, eligibleCount, 0, 0)
+	load := sweeper.loadProjection
+	var loads int
+	sweeper.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
+		loads++
+		return load(ctx, id)
+	}
+
+	report := sweeper.sweepOnce(ctx)
+	if report.Evaluated != ineligibleCount+eligibleCount {
+		t.Fatalf("report.Evaluated = %d, want %d", report.Evaluated, ineligibleCount+eligibleCount)
+	}
+	if report.Enqueued != eligibleCount {
+		t.Fatalf("report.Enqueued = %d, want %d", report.Enqueued, eligibleCount)
+	}
+	if loads != eligibleCount {
+		t.Fatalf("loaded %d full projections for %d eligible threads", loads, eligibleCount)
+	}
+}
+
+func BenchmarkWorktreeCleanupSweep(b *testing.B) {
+	ctx := context.Background()
+	sweeper := setupWorktreeCleanupSweepFixture(b, 95, 5, 16, 32)
+	b.ReportAllocs()
+	for b.Loop() {
+		report := sweeper.sweepOnce(ctx)
+		if report.Evaluated != 100 {
+			b.Fatalf("report.Evaluated = %d, want 100", report.Evaluated)
+		}
+	}
 }

@@ -44,9 +44,10 @@ type WorktreeCleanupReport struct {
 }
 
 type worktreeCleanupSweeper struct {
-	store  *store.Store
-	engine *orchestrator.Engine
-	rules  config.WorktreeCleanupConfig
+	store          *store.Store
+	loadProjection func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
+	engine         *orchestrator.Engine
+	rules          config.WorktreeCleanupConfig
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -55,9 +56,10 @@ type worktreeCleanupSweeper struct {
 
 func newWorktreeCleanupSweeper(st *store.Store, engine *orchestrator.Engine, rules config.WorktreeCleanupConfig) *worktreeCleanupSweeper {
 	return &worktreeCleanupSweeper{
-		store:  st,
-		engine: engine,
-		rules:  rules,
+		store:          st,
+		loadProjection: st.Projections().Get,
+		engine:         engine,
+		rules:          rules,
 	}
 }
 
@@ -181,11 +183,15 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 			continue
 		}
 		report.Evaluated++
-		proj, found, err := s.store.Projections().Get(ctx, shell.ID)
+		prs := prsByThread[shell.ID]
+		if !orchestrator.MayBeEligibleForWorktreeCleanup(shell, prs, rule, now) {
+			continue
+		}
+		proj, found, err := s.loadProjection(ctx, shell.ID)
 		if err != nil || !found {
 			continue
 		}
-		reason, eligible := orchestrator.EvaluateWorktreeCleanup(proj, prsByThread[shell.ID], rule, now)
+		reason, eligible := orchestrator.EvaluateWorktreeCleanup(proj, prs, rule, now)
 		if !eligible {
 			continue
 		}
