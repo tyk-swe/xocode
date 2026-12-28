@@ -355,7 +355,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	)
 	a.checkpoints.SetRepoMutationHook(a.vcs.Pause)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
-	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
+	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, a.worktreeCache, cfg.WorktreeCleanup)
 	a.pruner = newDBPruner(st, func() config.DiagnosticsConfig { return a.Config().Diagnostics })
 	a.notices = newNoticeHub()
 	a.keepAwake = service.NewKeepAwake(cfg.Diagnostics.KeepAwakeEnabled(), nil)

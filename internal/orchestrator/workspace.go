@@ -758,6 +758,7 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 		}), nil
 	}
 
+	hasDirty := false
 	for _, t := range targets {
 		inUse, err := isInUse(t.worktreePath)
 		if err != nil {
@@ -775,9 +776,20 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 				return err
 			}
 			if dirty.Dirty() {
-				return nil
+				hasDirty = true
 			}
 		}
+	}
+	if hasDirty {
+		for _, t := range targets {
+			release, ok := w.TryAcquireCacheReclaimLease(t.worktreePath)
+			if !ok {
+				continue
+			}
+			_, _ = checkpoint.ReclaimRebuildableWorktreeCaches(ctx, t.worktreePath, 0)
+			release()
+		}
+		return nil
 	}
 
 	w.stopBackgroundProcesses(eff.ThreadID, false)

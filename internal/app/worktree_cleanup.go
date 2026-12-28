@@ -35,18 +35,21 @@ type OrphanWorktreeReport struct {
 }
 
 type WorktreeCleanupReport struct {
-	Evaluated      int                    `json:"evaluated"`
-	Enqueued       int                    `json:"enqueued"`
-	PrunedRepos    int                    `json:"prunedRepos"`
-	OrphansFound   int                    `json:"orphansFound,omitempty"`
-	OrphansCleaned int                    `json:"orphansCleaned,omitempty"`
-	Orphans        []OrphanWorktreeReport `json:"orphans,omitempty"`
+	Evaluated           int                    `json:"evaluated"`
+	Enqueued            int                    `json:"enqueued"`
+	PrunedRepos         int                    `json:"prunedRepos"`
+	ReclaimedCacheDirs  int                    `json:"reclaimedCacheDirs,omitempty"`
+	ReclaimedCacheBytes int64                  `json:"reclaimedCacheBytes,omitempty"`
+	OrphansFound        int                    `json:"orphansFound,omitempty"`
+	OrphansCleaned      int                    `json:"orphansCleaned,omitempty"`
+	Orphans             []OrphanWorktreeReport `json:"orphans,omitempty"`
 }
 
 type worktreeCleanupSweeper struct {
 	store          *store.Store
 	loadProjection func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
 	engine         *orchestrator.Engine
+	worktreeCache  *checkpoint.WorktreeCheckoutCache
 	rules          config.WorktreeCleanupConfig
 
 	mu     sync.Mutex
@@ -54,11 +57,17 @@ type worktreeCleanupSweeper struct {
 	wg     sync.WaitGroup
 }
 
-func newWorktreeCleanupSweeper(st *store.Store, engine *orchestrator.Engine, rules config.WorktreeCleanupConfig) *worktreeCleanupSweeper {
+func newWorktreeCleanupSweeper(
+	st *store.Store,
+	engine *orchestrator.Engine,
+	worktreeCache *checkpoint.WorktreeCheckoutCache,
+	rules config.WorktreeCleanupConfig,
+) *worktreeCleanupSweeper {
 	return &worktreeCleanupSweeper{
 		store:          st,
 		loadProjection: st.Projections().Get,
 		engine:         engine,
+		worktreeCache:  worktreeCache,
 		rules:          rules,
 	}
 }
@@ -167,6 +176,7 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 
 	now := time.Now().UTC()
 	reposToPrune := make(map[string]struct{})
+	var keptIdleShells []domain.ThreadShell
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return report
@@ -185,6 +195,9 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 		report.Evaluated++
 		prs := prsByThread[shell.ID]
 		if !orchestrator.MayBeEligibleForWorktreeCleanup(shell, prs, rule, now) {
+			if isKeptIdleWorktreeForCacheReclaim(shell, prs, rule, now) {
+				keptIdleShells = append(keptIdleShells, shell)
+			}
 			continue
 		}
 		proj, found, err := s.loadProjection(ctx, shell.ID)
@@ -193,6 +206,9 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 		}
 		reason, eligible := orchestrator.EvaluateWorktreeCleanup(proj, prs, rule, now)
 		if !eligible {
+			if isKeptIdleWorktreeForCacheReclaim(shell, prs, rule, now) {
+				keptIdleShells = append(keptIdleShells, shell)
+			}
 			continue
 		}
 		if err := s.engine.Workspaces.EnqueueWorktreeCleanup(ctx, shell.ID, rule.ProtectDirty, reason); err != nil {
@@ -204,6 +220,7 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 		}
 	}
 
+	s.reclaimKeptIdleWorktreeCaches(ctx, projects, shells, keptIdleShells, &report)
 	s.sweepOrphanWorktrees(ctx, projects, shells, &report, reposToPrune)
 
 	if report.Enqueued > 0 || report.OrphansCleaned > 0 {
@@ -216,7 +233,168 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 			}
 		}
 	}
+	if s.worktreeCache != nil && ctx.Err() == nil {
+		_ = s.worktreeCache.Prune(ctx)
+	}
 	return report
+}
+
+func isThreadShellBusy(shell domain.ThreadShell) bool {
+	return shell.Goal.IsActive() ||
+		shell.ActiveRunID != nil ||
+		shell.RunningTaskCount > 0 ||
+		shell.RunningNativeCount > 0 ||
+		shell.QueuedRunCount > 0 ||
+		shell.PendingRuntimeRequest != nil ||
+		shell.ActiveBackgroundWaitCount > 0
+}
+
+func isKeptIdleWorktreeForCacheReclaim(
+	shell domain.ThreadShell,
+	prs []domain.ThreadLinkedPullRequest,
+	rule orchestrator.WorktreeCleanupRule,
+	now time.Time,
+) bool {
+	if !rule.Enabled || shell.DeletedAt != nil || !shell.WorktreeOwned || shell.WorktreeCleanedAt != nil {
+		return false
+	}
+	if strings.TrimSpace(shell.WorktreePath) == "" && len(shell.RepoWorktrees) == 0 {
+		return false
+	}
+	if isThreadShellBusy(shell) {
+		return false
+	}
+	if rule.CleanSettled && shell.SettledAt != nil {
+		return true
+	}
+	if rule.CleanMergedPR && slices.ContainsFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool {
+		return pr.State != nil && *pr.State == domain.PullRequestStateMerged
+	}) {
+		return true
+	}
+	if rule.InactiveAfterDays > 0 {
+		inactiveAfter := time.Duration(rule.InactiveAfterDays * float64(24*time.Hour))
+		if shell.ActivityAt.Add(inactiveAfter).Before(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *worktreeCleanupSweeper) reclaimKeptIdleWorktreeCaches(
+	ctx context.Context,
+	projects []domain.Project,
+	allShells []domain.ThreadShell,
+	keptIdleShells []domain.ThreadShell,
+	report *WorktreeCleanupReport,
+) {
+	if len(keptIdleShells) == 0 || ctx.Err() != nil {
+		return
+	}
+	protectedRoots := collectProjectRootPaths(projects)
+	activePaths := collectBusyThreadWorktreePaths(allShells)
+	seen := make(map[string]struct{})
+
+	for _, shell := range keptIdleShells {
+		if ctx.Err() != nil {
+			return
+		}
+		for _, rawPath := range threadWorktreePaths(shell) {
+			if ctx.Err() != nil {
+				return
+			}
+			if _, err := os.Stat(rawPath); err != nil {
+				continue
+			}
+			canon, err := checkpoint.CanonicalizePath(rawPath)
+			if err != nil {
+				continue
+			}
+			if _, dup := seen[canon]; dup {
+				continue
+			}
+			seen[canon] = struct{}{}
+			if pathOverlapsAny(canon, protectedRoots) || pathOverlapsAny(canon, activePaths) {
+				continue
+			}
+			release, ok := s.engine.Workspaces.TryAcquireCacheReclaimLease(canon)
+			if !ok {
+				continue
+			}
+			res, err := checkpoint.ReclaimRebuildableWorktreeCaches(ctx, canon, 0)
+			release()
+			if err != nil {
+				continue
+			}
+			report.ReclaimedCacheDirs += res.RemovedDirs
+			report.ReclaimedCacheBytes += res.ReclaimedBytes
+		}
+	}
+}
+
+func collectProjectRootPaths(projects []domain.Project) []string {
+	seen := make(map[string]struct{})
+	var paths []string
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		canon, err := checkpoint.CanonicalizePath(trimmed)
+		if err != nil {
+			canon = filepath.Clean(trimmed)
+		}
+		if _, dup := seen[canon]; dup {
+			return
+		}
+		seen[canon] = struct{}{}
+		paths = append(paths, canon)
+	}
+	for _, p := range projects {
+		add(p.WorkspaceRoot)
+		for _, repo := range p.Repositories {
+			add(repo.Path)
+		}
+	}
+	return paths
+}
+
+func collectBusyThreadWorktreePaths(shells []domain.ThreadShell) []string {
+	seen := make(map[string]struct{})
+	var paths []string
+	for _, sh := range shells {
+		if sh.DeletedAt != nil || !isThreadShellBusy(sh) {
+			continue
+		}
+		for _, raw := range threadWorktreePaths(sh) {
+			canon, err := checkpoint.CanonicalizePath(raw)
+			if err != nil {
+				canon = filepath.Clean(raw)
+			}
+			if _, dup := seen[canon]; dup {
+				continue
+			}
+			seen[canon] = struct{}{}
+			paths = append(paths, canon)
+		}
+	}
+	return paths
+}
+
+func threadWorktreePaths(shell domain.ThreadShell) []string {
+	if len(shell.RepoWorktrees) > 0 {
+		paths := make([]string, 0, len(shell.RepoWorktrees))
+		for _, rw := range shell.RepoWorktrees {
+			if p := strings.TrimSpace(rw.WorktreePath); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		return paths
+	}
+	if p := strings.TrimSpace(shell.WorktreePath); p != "" {
+		return []string{p}
+	}
+	return nil
 }
 
 type orphanCandidate struct {

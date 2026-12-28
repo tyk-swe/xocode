@@ -35,6 +35,13 @@ type Workspaces struct {
 	worker         *EffectWorker
 }
 
+func (w *Workspaces) TryAcquireCacheReclaimLease(dir string) (func(), bool) {
+	if w == nil || w.runsService == nil || w.runsService.leases == nil {
+		return func() {}, true
+	}
+	return w.runsService.leases.TryAcquireExclusive("", dir)
+}
+
 type WorktreeHandoffInput struct {
 	ThreadID           domain.ThreadID
 	Branch             string
