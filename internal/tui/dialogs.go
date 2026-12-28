@@ -422,7 +422,7 @@ func (m Model) openTextWithKey(title string, width int, domains dialogDomain, ke
 }
 
 func (m Model) openTextWithClose(title string, width int, body func(Model, int) []string, onClose func(Model) Model, actions ...dialog.Action[intent]) Model {
-	return m.openTextFull(title, width, domainNone, nil, body, onClose, actions...)
+	return m.openTextFull(title, width, domainTheme, nil, body, onClose, actions...)
 }
 
 func (m Model) openTextWithCloseDomains(title string, width int, domains dialogDomain, body func(Model, int) []string, onClose func(Model) Model, actions ...dialog.Action[intent]) Model {
