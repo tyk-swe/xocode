@@ -31,7 +31,7 @@ const (
 
 	threadsTab           = "threads"
 	projectsTab          = "projects"
-	switcherWidth        = 104
+	switcherWidth        = 110
 	workingThreadsKey    = "working-threads:"
 	threadGroupKeyPrefix = "thread-group:"
 )
@@ -118,9 +118,9 @@ func (m Model) threadActions() []dialog.Action[intent] {
 	})
 	project.Tabs = tab
 
-	tagsLabel := "tags"
+	tagsLabel := "hide tags"
 	if len(m.hiddenTags) > 0 {
-		tagsLabel = fmt.Sprintf("tags:%d", len(m.hiddenTags))
+		tagsLabel = fmt.Sprintf("hidden:%d", len(m.hiddenTags))
 	}
 	tags := modelAction(keymap.DialogFilterTags, tagsLabel, Model.openHiddenTagsFilter)
 	tags.Tabs = tab
@@ -349,6 +349,7 @@ func (m Model) allKnownTags() []string {
 }
 
 func (m Model) setHiddenTags(tags []string) (Model, tea.Cmd) {
+	previous := slices.Clone(m.hiddenTags)
 	clean := domain.SanitizeStoredThreadTags(tags)
 	m.hiddenTags = clean
 	m.defaultConfig.TUI.HiddenTags = slices.Clone(clean)
@@ -356,7 +357,8 @@ func (m Model) setHiddenTags(tags []string) (Model, tea.Cmd) {
 	if m.backend == nil {
 		return m, nil
 	}
-	return m, m.saveHiddenTagsCmd(clean)
+	m.hiddenTagsSaveSeq++
+	return m, m.saveHiddenTagsCmd(m.hiddenTagsSaveSeq, clean, previous)
 }
 
 func (m Model) toggleHiddenTag(tag string) (Model, tea.Cmd) {
@@ -412,15 +414,24 @@ func (m Model) openHiddenTagsFilter() (Model, tea.Cmd) {
 					Intent:      func(m Model) (Model, tea.Cmd) { return m.setHiddenTags(nil) },
 				})
 			}
+			allShells := make([]domain.ThreadShell, 0, len(m.threads)+len(m.archivedThreads))
+			allShells = append(allShells, m.threads...)
+			allShells = append(allShells, m.archivedThreads...)
 			for _, tag := range known {
 				tagName := tag
 				hidden := slices.Contains(m.hiddenTags, tagName)
+				affected := len(domain.HiddenThreadIDs(allShells, []string{tagName}))
+				countDesc := fmt.Sprintf("%d threads", affected)
+				if affected == 1 {
+					countDesc = "1 thread"
+				}
 				item := dialog.Item[intent]{
-					Key:      "tag:" + tagName,
-					Title:    "#" + tagName,
-					Hint:     "visible",
-					KeepOpen: true,
-					Intent:   func(m Model) (Model, tea.Cmd) { return m.toggleHiddenTag(tagName) },
+					Key:         "tag:" + tagName,
+					Title:       "#" + tagName,
+					Description: countDesc,
+					Hint:        "visible",
+					KeepOpen:    true,
+					Intent:      func(m Model) (Model, tea.Cmd) { return m.toggleHiddenTag(tagName) },
 				}
 				if hidden {
 					item.Hint = "hidden"

@@ -119,10 +119,26 @@ func (m Model) searchNotice() string {
 	if m.searchProject {
 		scope = m.projectTitle(m.activeProjectID())
 	}
-	if len(m.search.page.Matches) == 1 {
-		return "1 match · " + scope
+	var hidden map[domain.ThreadID]struct{}
+	if m.search.input.ThreadID == "" {
+		hidden = m.hiddenThreadIDs()
 	}
-	return fmt.Sprintf("%d matches · %s", len(m.search.page.Matches), scope)
+	visibleCount, hiddenCount := 0, 0
+	for _, hit := range m.search.page.Matches {
+		if _, isHidden := hidden[hit.ThreadID]; isHidden {
+			hiddenCount++
+			continue
+		}
+		visibleCount++
+	}
+	matchLabel := fmt.Sprintf("%d matches", visibleCount)
+	if visibleCount == 1 {
+		matchLabel = "1 match"
+	}
+	if hiddenCount > 0 {
+		return fmt.Sprintf("%s (%d hidden by tag) · %s", matchLabel, hiddenCount, scope)
+	}
+	return matchLabel + " · " + scope
 }
 
 func (m Model) searchThreads() []dialog.Item[intent] {

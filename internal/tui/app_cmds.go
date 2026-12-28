@@ -54,8 +54,10 @@ type (
 		err        error
 	}
 	hiddenTagsSavedMsg struct {
-		tags []string
-		err  error
+		seq      uint64
+		tags     []string
+		previous []string
+		err      error
 	}
 	modelsDiscoveredMsg struct {
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
@@ -357,10 +359,11 @@ func (m Model) saveToolCallVisibilityCmd(visibility string) tea.Cmd {
 	})
 }
 
-func (m Model) saveHiddenTagsCmd(tags []string) tea.Cmd {
+func (m Model) saveHiddenTagsCmd(seq uint64, tags, previous []string) tea.Cmd {
 	cloned := slices.Clone(tags)
+	prev := slices.Clone(previous)
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		return hiddenTagsSavedMsg{tags: cloned, err: b.SetHiddenTags(ctx, cloned)}
+		return hiddenTagsSavedMsg{seq: seq, tags: cloned, previous: prev, err: b.SetHiddenTags(ctx, cloned)}
 	})
 }
 

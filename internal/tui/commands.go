@@ -128,7 +128,7 @@ func (m Model) commandFingerprint() commandFingerprint {
 
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
-	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
+	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadTags, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
 		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.ThreadAddDir, keymap.ThreadDirs, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.MessageCopy, keymap.TranscriptCopy, keymap.ThreadExport:
@@ -659,6 +659,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, tea.Batch(m.setToast(toastInfo, "Generating a title..."), m.mutateCmd("Generated a new title", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
 			return b.RegenerateThreadTitle(ctx, threadID)
 		}))
+	case keymap.ThreadTags:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to tag")
+		}
+		if sc.Raw != "" {
+			tags, err := parseTagInput(sc.Raw)
+			if err != nil {
+				return m, m.setToast(toastError, formatError(err))
+			}
+			return m, m.updateThreadTagsCmd(m.activeThreadID, tags)
+		}
+		return m.openEditTags(m.activeThreadID)
 	case keymap.ThreadPin:
 		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
 	case keymap.ThreadSettle:

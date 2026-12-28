@@ -31,6 +31,7 @@ const (
 	ThreadWorktree         ID = "thread.new_worktree"
 	ThreadRename           ID = "thread.rename"
 	ThreadRetitle          ID = "thread.retitle"
+	ThreadTags             ID = "thread.tags"
 	ThreadPin              ID = "thread.pin"
 	ThreadSettle           ID = "thread.settle"
 	ThreadAutoSettle       ID = "thread.auto-settle"
@@ -199,6 +200,7 @@ var commands = []Command{
 	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project instructions", Slash: "init", Args: "[--force]", SearchOnly: true},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "R", Hint: "rename", Slash: "rename", Args: "[title]", SearchOnly: true},
 	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle", SearchOnly: true},
+	{ID: ThreadTags, Category: CategoryThread, Title: "Edit thread tags", Slash: "tags", Aliases: []string{"tag"}, Args: "[tag,...]", SearchOnly: true},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin", SearchOnly: true},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle", SearchOnly: true},
 	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle", SearchOnly: true},

@@ -166,6 +166,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/init [--force]` | Initialize `AGENTS.md` project rules |
 | `/rename [title]` | Rename the thread |
 | `/retitle` | Regenerate thread title |
+| `/tags [tag,...]`, `/tag` | Edit or set comma-separated tags on the active thread |
 | `/history [query]` | Search saved prompt history |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
 | `/auto-settle` | Toggle whether the thread can settle automatically |

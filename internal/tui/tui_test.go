@@ -11700,6 +11700,184 @@ func TestThreadSwitcherTagEditingAndHiddenTagFilter(t *testing.T) {
 	assertScreen(t, m, []string{"#auto #ci"}, []string{"1 thread hidden by tag"})
 }
 
+func TestActiveThreadTagsCommandAndHeaderBadges(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.tuiConfig.HiddenTags = []string{"auto"}
+	fb.threads["thr_1"].Thread.Tags = []string{"auto"}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	if header := ansi.Strip(m.threadHeader(120)); !strings.Contains(header, "#auto") {
+		t.Fatalf("expected active thread header to display #auto, got %q", header)
+	}
+	narrowHeader := ansi.Strip(m.threadHeader(28))
+	if strings.Contains(narrowHeader, "\n") {
+		t.Fatalf("expected narrow thread header to stay single-line, got %q", narrowHeader)
+	}
+	if w := ansi.StringWidth(narrowHeader); w > 28 {
+		t.Fatalf("expected narrow thread header width <= 28, got %d (%q)", w, narrowHeader)
+	}
+
+	m = typeText(t, m, "/tags")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Edit tags", "Tags", "auto"}, nil)
+	if !slices.Equal(m.hiddenTags, []string{"auto"}) {
+		t.Fatalf("expected /tags on hidden active thread to keep hiddenTags intact, got %+v", m.hiddenTags)
+	}
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	m = typeText(t, m, "/tags release, ci")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.updatedTags["thr_1"], []string{"release", "ci"}) {
+		t.Fatalf("expected /tags inline update to persist [release ci], got %+v", fb.updatedTags)
+	}
+	if !slices.Equal(m.hiddenTags, []string{"auto"}) {
+		t.Fatalf("expected inline /tags update to keep hiddenTags intact, got %+v", m.hiddenTags)
+	}
+	if header := ansi.Strip(m.threadHeader(120)); !strings.Contains(header, "#release #ci") {
+		t.Fatalf("expected active thread header to display updated tags #release #ci, got %q", header)
+	}
+
+	m = typeText(t, m, "/tag solo")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.updatedTags["thr_1"], []string{"solo"}) {
+		t.Fatalf("expected /tag alias to persist [solo], got %+v", fb.updatedTags)
+	}
+
+	fb.threads["thr_1"].Thread.Tags = nil
+	m.activeProj.Thread.Tags = nil
+	if header := ansi.Strip(m.threadHeader(120)); strings.Contains(header, "#") {
+		t.Fatalf("expected empty tags to omit # badges from header, got %q", header)
+	}
+}
+
+func TestSearchNoticeCountsVisibleAndHiddenMatches(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	fb.threads["thr_1"].Thread.Tags = []string{"auto"}
+	fb.threads["thr_2"] = &domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 "thr_2",
+			ProjectID:          "proj_1",
+			Title:              "Visible Thread",
+			ProviderInstanceID: "claude",
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		},
+		UpdatedAt: now,
+	}
+	fb.tuiConfig.HiddenTags = []string{"auto"}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m.search = searchState{
+		input: orchestrator.SearchInput{Query: "needle"},
+		page: orchestrator.SearchPage{
+			Matches: []orchestrator.ThreadSearchMatch{
+				{ThreadID: "thr_1", Title: "Hidden Thread", Snippet: "needle in hidden"},
+			},
+		},
+	}
+	if got := m.searchNotice(); got != "0 matches (1 hidden by tag) · all projects" {
+		t.Fatalf("searchNotice() for hidden-only match = %q, want %q", got, "0 matches (1 hidden by tag) · all projects")
+	}
+	if hits := m.searchHits("needle"); len(hits) != 0 {
+		t.Fatalf("expected 0 visible searchHits, got %d", len(hits))
+	}
+
+	m.search.page.Matches = append(m.search.page.Matches, orchestrator.ThreadSearchMatch{
+		ThreadID: "thr_2", Title: "Visible Thread", Snippet: "needle in visible",
+	})
+	if got := m.searchNotice(); got != "1 match (1 hidden by tag) · all projects" {
+		t.Fatalf("searchNotice() for mixed matches = %q, want %q", got, "1 match (1 hidden by tag) · all projects")
+	}
+	if hits := m.searchHits("needle"); len(hits) != 1 {
+		t.Fatalf("expected 1 visible searchHit, got %d", len(hits))
+	}
+
+	m.search.input.ThreadID = "thr_1"
+	m.search.page.Matches = []orchestrator.ThreadSearchMatch{
+		{ThreadID: "thr_1", MessageID: "msg_1", Title: "Hidden Thread", Snippet: "needle"},
+	}
+	if got := m.searchNotice(); got != "1 match · all projects" {
+		t.Fatalf("searchNotice() for in-thread matches = %q, want %q", got, "1 match · all projects")
+	}
+}
+
+func TestHiddenTagsFooterLabelCountsAndRollbackOnSaveError(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	parentID := domain.ThreadID("thr_1")
+	fb.threads[parentID].Thread.Tags = []string{"auto"}
+	subRel := domain.ThreadRelationshipSubagent
+	subID := domain.ThreadID("thr_sub")
+	fb.threads[subID] = &domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 subID,
+			ProjectID:          "proj_1",
+			Title:              "Delegated Worker",
+			ProviderInstanceID: "claude",
+			Lineage: domain.ThreadLineage{
+				ParentThreadID:       &parentID,
+				RelationshipToParent: &subRel,
+				RootThreadID:         parentID,
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		UpdatedAt: now,
+	}
+
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m = leader(t, m, 'l')
+	assertScreen(t, m, []string{"hide tags"}, nil)
+
+	m = sendKey(t, m, press('t', tea.ModAlt))
+	assertScreen(t, m, []string{"Hidden tags", "#auto", "3 threads"}, nil)
+
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"hidden:1", "1 thread hidden by tag"}, nil)
+
+	fb.mu.Lock()
+	fb.failSaveHiddenTags = errors.New("disk full")
+	fb.mu.Unlock()
+
+	m = sendKey(t, m, press('t', tea.ModAlt))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(m.hiddenTags, []string{"auto"}) {
+		t.Fatalf("expected failed save to roll back m.hiddenTags to [auto], got %+v", m.hiddenTags)
+	}
+	if !slices.Equal(m.defaultConfig.TUI.HiddenTags, []string{"auto"}) {
+		t.Fatalf("expected failed save to roll back defaultConfig.TUI.HiddenTags to [auto], got %+v", m.defaultConfig.TUI.HiddenTags)
+	}
+	assertScreen(t, m, []string{"Failed to save hidden tags"}, nil)
+
+	m, _ = m.setHiddenTags([]string{"auto", "ci"})
+	staleSeq := m.hiddenTagsSaveSeq
+	m, _ = m.setHiddenTags([]string{"auto", "ci", "nightly"})
+	nextModel, _ := m.Update(hiddenTagsSavedMsg{
+		seq:      staleSeq,
+		tags:     []string{"auto", "ci"},
+		previous: []string{"auto"},
+		err:      errors.New("stale failure"),
+	})
+	m = nextModel.(Model)
+	if !slices.Equal(m.hiddenTags, []string{"auto", "ci", "nightly"}) {
+		t.Fatalf("expected stale save failure not to roll back newer hiddenTags, got %+v", m.hiddenTags)
+	}
+}
+
 func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 	t.Parallel()
 

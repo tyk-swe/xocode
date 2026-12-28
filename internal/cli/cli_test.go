@@ -5780,6 +5780,17 @@ func TestThreadTagAndListTagFilters(t *testing.T) {
 	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(manualID), "--add", "manual")
 	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "--remove", "ci", "--add", "nightly")
 
+	onlyAutoTable := mustRunCLI(t, homeDir, adapters, "thread", "list", "--tag", "auto")
+	if !strings.Contains(onlyAutoTable, "TAGS") || !strings.Contains(onlyAutoTable, "auto, nightly") {
+		t.Fatalf("expected TAGS column with 'auto, nightly' in thread list table, got:\n%s", onlyAutoTable)
+	}
+
+	untaggedID := startThread("Untagged Thread")
+	allTable := mustRunCLI(t, homeDir, adapters, "thread", "list")
+	if !strings.Contains(allTable, "TAGS") || !strings.Contains(allTable, "auto, nightly") || !strings.Contains(allTable, string(untaggedID)) {
+		t.Fatalf("expected TAGS column and untagged thread in thread list table, got:\n%s", allTable)
+	}
+
 	onlyAutoJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--tag", "auto")
 	var onlyAuto []domain.ThreadShell
 	if err := json.Unmarshal([]byte(onlyAutoJSON), &onlyAuto); err != nil {
@@ -5794,8 +5805,58 @@ func TestThreadTagAndListTagFilters(t *testing.T) {
 	if err := json.Unmarshal([]byte(hideAutoJSON), &hideAuto); err != nil {
 		t.Fatalf("unmarshal thread list --hide-tag: %v\n%s", err, hideAutoJSON)
 	}
-	if len(hideAuto) != 1 || hideAuto[0].ID != manualID {
-		t.Fatalf("thread list --hide-tag auto = %+v, want only %s", hideAuto, manualID)
+	if len(hideAuto) != 2 {
+		t.Fatalf("thread list --hide-tag auto = %+v, want 2 visible threads (%s and %s)", hideAuto, manualID, untaggedID)
+	}
+
+	archivedOtherID := startThread("Archived Other Thread")
+	mustRunCLI(t, homeDir, adapters, "thread", "archive", string(archivedOtherID))
+
+	ctx := context.Background()
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	projects, err := a.ListProjects(ctx)
+	if err != nil || len(projects) == 0 {
+		_ = a.Close(ctx)
+		t.Fatalf("ListProjects: %v (%d)", err, len(projects))
+	}
+	childID := domain.NewThreadID()
+	subRel := domain.ThreadRelationshipSubagent
+	if _, err := a.Apply(ctx, domain.ThreadCreateCommand{
+		BaseCommand:     domain.NewBaseCommand(childID, domain.CmdThreadCreate),
+		ProjectID:       projects[0].ID,
+		Title:           "Active Child Of Archived Auto Parent",
+		ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		Lineage: &domain.ThreadLineage{
+			ParentThreadID:       &autoID,
+			RelationshipToParent: &subRel,
+			RootThreadID:         autoID,
+		},
+		CreationSource: domain.CreationSourceCLI,
+	}); err != nil {
+		_ = a.Close(ctx)
+		t.Fatalf("apply child thread create: %v", err)
+	}
+	_ = a.Close(ctx)
+
+	mustRunCLI(t, homeDir, adapters, "thread", "archive", string(autoID))
+
+	hideArchivedParentJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--hide-tag", "auto")
+	var hideArchivedParent []domain.ThreadShell
+	if err := json.Unmarshal([]byte(hideArchivedParentJSON), &hideArchivedParent); err != nil {
+		t.Fatalf("unmarshal thread list --hide-tag with archived parent: %v\n%s", err, hideArchivedParentJSON)
+	}
+	for _, s := range hideArchivedParent {
+		if s.ID == autoID || s.ID == childID || s.ID == archivedOtherID {
+			t.Fatalf("thread list --hide-tag auto unexpectedly included %s (%s): %+v", s.ID, s.Title, hideArchivedParent)
+		}
+	}
+	if len(hideArchivedParent) != 2 {
+		t.Fatalf("thread list --hide-tag auto after archiving parent = %+v, want only %s and %s", hideArchivedParent, manualID, untaggedID)
 	}
 
 	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "--clear")

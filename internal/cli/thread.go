@@ -487,14 +487,20 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 				return fmt.Errorf("invalid --hide-tag: %w", err)
 			}
 			return withResolved(cmd, st.withClient, projectFlag, resolveOptionalProjectID, func(ctx context.Context, a *client.Client, projectID domain.ProjectID) error {
+				includeArchivedRequested := includeAll || includeArchived
 				shells, err := a.ListThreads(ctx, app.ThreadFilter{
 					ProjectID:       projectID,
-					IncludeArchived: includeAll || includeArchived,
+					IncludeArchived: includeArchivedRequested || len(hiddenTags) > 0,
 				})
 				if err != nil {
 					return err
 				}
 				shells = filterThreadShellsByTags(shells, wantedTags, hiddenTags)
+				if !includeArchivedRequested && len(hiddenTags) > 0 {
+					shells = slices.DeleteFunc(shells, func(s domain.ThreadShell) bool {
+						return s.ArchivedAt != nil
+					})
+				}
 				projectNames := make(map[domain.ProjectID]string)
 				if !st.asJSON {
 					if projects, perr := a.ListProjects(ctx); perr == nil {
@@ -505,10 +511,10 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 				}
 				now := time.Now()
 				return writeList(st, cmd, domain.SortThreadShells(shells), "No threads found.",
-					"ID\tPROJECT\tSTATUS\tBRANCH\tPROVIDER\tMODEL\tCHECKPOINTS\tUPDATED\tTITLE",
+					"ID\tPROJECT\tSTATUS\tBRANCH\tPROVIDER\tMODEL\tCHECKPOINTS\tUPDATED\tTAGS\tTITLE",
 					func(w io.Writer, s domain.ThreadShell) {
 						projName := cmp.Or(projectNames[s.ProjectID], string(s.ProjectID))
-						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
 							s.ID,
 							truncateText(projName, 24),
 							formatThreadListStatus(s),
@@ -517,6 +523,7 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 							valueOrDash(s.ModelSelection.Model),
 							s.CheckpointCount,
 							formatRelativeTime(now, s.UpdatedAt),
+							formatThreadListTags(s.Tags),
 							truncateText(s.Title, 50))
 					})
 			})
@@ -530,6 +537,14 @@ func newThreadListCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringArrayVar(&hideTagFlags, "hide-tag", nil, "Hide threads with the given tag and their child threads (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("project", st.completeProjectFlag)
 	return cmd
+}
+
+func formatThreadListTags(tags []string) string {
+	clean := domain.SanitizeStoredThreadTags(tags)
+	if len(clean) == 0 {
+		return "-"
+	}
+	return truncateText(strings.Join(clean, ", "), 30)
 }
 
 func filterThreadShellsByTags(shells []domain.ThreadShell, wantedTags, hiddenTags []string) []domain.ThreadShell {

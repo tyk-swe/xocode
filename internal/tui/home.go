@@ -156,15 +156,18 @@ func (m Model) homeRecentThreads(width int) string {
 func (m Model) threadHeader(width int) string {
 	title := ui.SpinnerFrame(m.scanFrame/2) + " Loading thread…"
 	var branch string
+	var tags []string
 	var archived, worktree bool
 	if m.activeProj != nil {
 		title = cmp.Or(m.activeProj.Thread.Title, string(m.activeProj.Thread.ID))
 		branch = m.activeProj.Thread.Branch
+		tags = m.activeProj.Thread.Tags
 		archived = m.activeProj.Thread.ArchivedAt != nil
 		worktree = strings.TrimSpace(m.activeProj.Thread.WorktreePath) != ""
 	} else if shell, ok := m.findThread(m.activeThreadID); ok {
 		title = cmp.Or(shell.Title, string(shell.ID))
 		branch = shell.Branch
+		tags = shell.Tags
 		archived = shell.ArchivedAt != nil
 		worktree = shell.IsIsolatedWorktree()
 	} else if m.threadLoadErr != "" {
@@ -182,6 +185,9 @@ func (m Model) threadHeader(width int) string {
 	}
 	if badge := goalPill(m.palette, m.activeGoal()); badge != "" {
 		left += " " + badge
+	}
+	if tagBadges := formatThreadTags(tags); tagBadges != "" {
+		left += " " + ui.Fg(m.palette.Muted).Render(tagBadges)
 	}
 	var rightParts []string
 	if branch != "" {

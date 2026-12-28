@@ -129,6 +129,7 @@ type Model struct {
 	unread               map[domain.ThreadID]bool
 	showArchived         bool
 	hiddenTags           []string
+	hiddenTagsSaveSeq    uint64
 	expandLegacyModels   bool
 	expandWorkingThreads bool
 	favoriteModels       []domain.ModelRef
@@ -556,6 +557,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case hiddenTagsSavedMsg:
 		if msg.err != nil {
+			if msg.seq == m.hiddenTagsSaveSeq {
+				restored := domain.SanitizeStoredThreadTags(msg.previous)
+				m.hiddenTags = restored
+				m.defaultConfig.TUI.HiddenTags = slices.Clone(restored)
+				m.bumpDomain(domainThreads | domainSearch)
+			}
 			return m, m.setToast(toastError, formatErrorWithContext("Failed to save hidden tags", msg.err))
 		}
 		return m, nil
