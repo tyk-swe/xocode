@@ -210,6 +210,7 @@ func (a *App) InvalidateProbeCache(id domain.ProviderInstanceID) {
 	}
 	a.probeCacheGen++
 	a.probeCacheMu.Unlock()
+	a.invalidateUsageLimitFailoverCache()
 }
 
 func (a *App) PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error) {

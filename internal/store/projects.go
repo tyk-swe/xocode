@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 type ProjectStore struct {
-	exec dbExecutor
+	exec           dbExecutor
+	projectVersion *atomic.Uint64
 }
 
 func (s *ProjectStore) Upsert(ctx context.Context, p domain.Project) error {
@@ -48,7 +50,13 @@ func (s *ProjectStore) Upsert(ctx context.Context, p domain.Project) error {
 	if err != nil {
 		return fmt.Errorf("project store upsert (%s): %w", p.ID, err)
 	}
-	return s.syncRepositories(ctx, p.ID, p.Repositories)
+	if err := s.syncRepositories(ctx, p.ID, p.Repositories); err != nil {
+		return err
+	}
+	if s.projectVersion != nil {
+		s.projectVersion.Add(1)
+	}
+	return nil
 }
 
 func (s *ProjectStore) UpdateActive(ctx context.Context, p domain.Project) (bool, error) {
@@ -74,7 +82,13 @@ func (s *ProjectStore) UpdateActive(ctx context.Context, p domain.Project) (bool
 	if err != nil || !updated {
 		return updated, err
 	}
-	return true, s.syncRepositories(ctx, p.ID, p.Repositories)
+	if err := s.syncRepositories(ctx, p.ID, p.Repositories); err != nil {
+		return true, err
+	}
+	if s.projectVersion != nil {
+		s.projectVersion.Add(1)
+	}
+	return true, nil
 }
 
 func (s *ProjectStore) syncRepositories(ctx context.Context, projectID domain.ProjectID, repos []domain.ProjectRepository) error {

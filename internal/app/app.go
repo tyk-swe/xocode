@@ -547,6 +547,7 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 	a.cfg = saved.Clone()
 	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
 	a.cfgMu.Unlock()
+	a.invalidateUsageLimitFailoverCache()
 
 	restartRequired := configChangeRequiresRestart(prev, saved)
 	return effective, restartRequired, nil
@@ -613,8 +614,15 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 	a.cfg = saved.Clone()
 	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
 	a.cfgMu.Unlock()
+	a.invalidateUsageLimitFailoverCache()
 
 	return effective, nil
+}
+
+func (a *App) invalidateUsageLimitFailoverCache() {
+	if a != nil && a.scheduler != nil {
+		a.scheduler.InvalidateUsageLimitFailoverCache()
+	}
 }
 
 func (a *App) prepareAndSaveConfig(prev, next config.Config) (config.Config, *preparedProviderReload, error) {

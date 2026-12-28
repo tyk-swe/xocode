@@ -8,13 +8,15 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
 type UsageStore struct {
-	exec dbExecutor
+	exec         dbExecutor
+	quotaVersion *atomic.Uint64
 }
 
 type UsageFilter struct {
@@ -173,6 +175,9 @@ func (s *UsageStore) UpsertProviderQuota(ctx context.Context, snap domain.RateLi
 	)
 	if err != nil {
 		return fmt.Errorf("usage store upsert provider quota (%s): %w", snap.ProviderInstanceID, err)
+	}
+	if s.quotaVersion != nil {
+		s.quotaVersion.Add(1)
 	}
 	return nil
 }

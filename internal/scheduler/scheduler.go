@@ -90,6 +90,8 @@ type Scheduler struct {
 	running           map[domain.ScheduledTaskID]bool
 	runningHooks      map[int]bool
 	failedCompactions map[domain.RunID]struct{}
+	usageLimitWaits   map[domain.ThreadID]usageLimitWaitEntry
+	failoverEpoch     atomic.Uint64
 	taskSem           chan struct{}
 	gateSem           chan struct{}
 	hookSem           chan struct{}
@@ -110,6 +112,7 @@ func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts .
 		running:           map[domain.ScheduledTaskID]bool{},
 		runningHooks:      map[int]bool{},
 		failedCompactions: map[domain.RunID]struct{}{},
+		usageLimitWaits:   map[domain.ThreadID]usageLimitWaitEntry{},
 		taskSem:           make(chan struct{}, maxConcurrentTasks),
 		gateSem:           make(chan struct{}, maxConcurrentGates),
 		hookSem:           make(chan struct{}, maxConcurrentHooks),

@@ -1857,68 +1857,72 @@ func TestSchedulerBoundsConcurrentWorkersAndWaitsOnClose(t *testing.T) {
 }
 
 func BenchmarkSchedulerIdleTick(b *testing.B) {
-	ctx := b.Context()
-	st, err := store.Open(ctx, ":memory:")
-	if err != nil {
-		b.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
+	for _, threadCount := range []int{200, 2000} {
+		b.Run(fmt.Sprintf("%d_threads", threadCount), func(b *testing.B) {
+			ctx := b.Context()
+			st, err := store.Open(ctx, ":memory:")
+			if err != nil {
+				b.Fatalf("Open: %v", err)
+			}
+			defer st.Close()
 
-	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
-	pid := domain.NewProjectID()
-	completedAt := now.Add(-time.Hour)
-	expiredAt := now.Add(-30 * time.Minute)
-	for i := range 200 {
-		ptID := domain.ProviderThreadID(fmt.Sprintf("pt_bench_%03d", i))
-		proj := domain.ThreadProjection{
-			Thread: domain.AppThread{
-				ID:                     domain.ThreadID(fmt.Sprintf("thr_bench_%03d", i)),
-				ProjectID:              pid,
-				Title:                  fmt.Sprintf("Historical thread %d", i),
-				ActiveProviderThreadID: &ptID,
-				CreatedAt:              now.Add(-2 * time.Hour),
-			},
-			Runs: []domain.Run{{
-				ID:          domain.RunID(fmt.Sprintf("run_bench_%03d", i)),
-				Ordinal:     1,
-				Status:      domain.RunStatusCompleted,
-				CompletedAt: &completedAt,
-			}},
-			ProviderThreads: []domain.ProviderThread{{
-				ID: ptID,
-				ContextUsage: &domain.TokenUsage{
-					UsedTokens:           120_000,
-					PromptCacheExpiresAt: &expiredAt,
-					UpdatedAt:            completedAt,
-				},
-			}},
-			UpdatedAt: completedAt,
-		}
-		if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
-			b.Fatalf("Upsert %d: %v", i, err)
-		}
-	}
+			now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+			pid := domain.NewProjectID()
+			completedAt := now.Add(-time.Hour)
+			expiredAt := now.Add(-30 * time.Minute)
+			for i := range threadCount {
+				ptID := domain.ProviderThreadID(fmt.Sprintf("pt_bench_%04d", i))
+				proj := domain.ThreadProjection{
+					Thread: domain.AppThread{
+						ID:                     domain.ThreadID(fmt.Sprintf("thr_bench_%04d", i)),
+						ProjectID:              pid,
+						Title:                  fmt.Sprintf("Historical thread %d", i),
+						ActiveProviderThreadID: &ptID,
+						CreatedAt:              now.Add(-2 * time.Hour),
+					},
+					Runs: []domain.Run{{
+						ID:          domain.RunID(fmt.Sprintf("run_bench_%04d", i)),
+						Ordinal:     1,
+						Status:      domain.RunStatusCompleted,
+						CompletedAt: &completedAt,
+					}},
+					ProviderThreads: []domain.ProviderThread{{
+						ID: ptID,
+						ContextUsage: &domain.TokenUsage{
+							UsedTokens:           120_000,
+							PromptCacheExpiresAt: &expiredAt,
+							UpdatedAt:            completedAt,
+						},
+					}},
+					UpdatedAt: completedAt,
+				}
+				if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+					b.Fatalf("Upsert %d: %v", i, err)
+				}
+			}
 
-	sched := New(st, nil, nil, WithUsageLimitRetry(true), WithIdleCompaction(compactable))
-	sched.clock = func() time.Time { return now }
+			sched := New(st, nil, nil, WithUsageLimitRetry(true), WithIdleCompaction(compactable))
+			sched.clock = func() time.Time { return now }
 
-	after := now.Add(-time.Second).UTC()
-	before := now.Add(idleCompactionLead + time.Second).UTC()
-	candidates, err := st.Projections().ListShells(ctx, store.ThreadListFilter{
-		UsageLimitRetryCandidates: true,
-		PromptCacheCandidates:     true,
-		PromptCacheAfter:          &after,
-		PromptCacheBefore:         &before,
-	})
-	if err != nil {
-		b.Fatalf("ListShells filtered: %v", err)
-	}
+			after := now.Add(-time.Second).UTC()
+			before := now.Add(idleCompactionLead + time.Second).UTC()
+			candidates, err := st.Projections().ListShells(ctx, store.ThreadListFilter{
+				UsageLimitRetryCandidates: true,
+				PromptCacheCandidates:     true,
+				PromptCacheAfter:          &after,
+				PromptCacheBefore:         &before,
+			})
+			if err != nil {
+				b.Fatalf("ListShells filtered: %v", err)
+			}
 
-	b.ResetTimer()
-	for b.Loop() {
-		sched.tick(ctx)
+			b.ResetTimer()
+			for b.Loop() {
+				sched.tick(ctx)
+			}
+			b.ReportMetric(float64(len(candidates)), "candidate-rows/tick")
+		})
 	}
-	b.ReportMetric(float64(len(candidates)), "candidate-rows/tick")
 }
 
 func TestScheduledTaskGateScript(t *testing.T) {
@@ -2711,4 +2715,112 @@ func BenchmarkUngatedDispatchDuringSlowGates(b *testing.B) {
 	}
 
 	b.ReportMetric(float64(totalLatency)/float64(time.Millisecond)/float64(max(b.N, 1)), "dispatch-ms/op")
+}
+
+func TestUsageLimitFailoverThrottlingDeduplicationAndResetDispatch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	primaryMock := mock.New(mock.WithInstanceID("mock"))
+	h := testkit.NewScenarioHarness(t,
+		testkit.WithDisableCheckpoints(true),
+		testkit.WithAdapters(primaryMock),
+	)
+
+	resetAt := time.Now().UTC().Add(time.Hour)
+	createWaitingThread := func(title string) domain.ThreadID {
+		t.Helper()
+		primaryMock.EnqueueScript(mock.TurnScript{FailWith: usageLimitFailure(resetAt)})
+		proj, err := h.Engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			CommandID:       domain.NewCommandID(),
+			ProjectID:       h.Project.ID,
+			Title:           title,
+			ModelSelection:  domain.ModelSelection{InstanceID: primaryMock.InstanceID(), Model: "mock-model-1"},
+			RuntimeMode:     usageLimitedCeiling.RuntimeMode,
+			InteractionMode: usageLimitedCeiling.InteractionMode,
+			InitialMessage:  &domain.InitialMessageInput{Text: "start"},
+		})
+		if err != nil {
+			t.Fatalf("CreateThread (%s): %v", title, err)
+		}
+		h.WaitFor(proj.Thread.ID, "usage-limit failure", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusFailed
+		})
+		return proj.Thread.ID
+	}
+
+	threadA := createWaitingThread("Waiting thread A")
+	threadB := createWaitingThread("Waiting thread B")
+
+	var failoverCalls atomic.Int32
+	now := resetAt.Add(-30 * time.Minute)
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs,
+		WithUsageLimitRetry(true),
+		WithUsageLimitFailover(func(context.Context, domain.ProjectID, domain.ModelSelection, time.Time) (domain.ModelSelection, string, bool) {
+			failoverCalls.Add(1)
+			return domain.ModelSelection{}, "", false
+		}),
+	)
+	sched.clock = func() time.Time { return now }
+
+	sched.tick(ctx)
+	if got := failoverCalls.Load(); got != 1 {
+		t.Fatalf("initial tick deduplicated usageLimitFailover calls = %d, want 1", got)
+	}
+
+	for step := 1; step <= 5; step++ {
+		now = now.Add(5 * time.Second)
+		sched.tick(ctx)
+	}
+	if got := failoverCalls.Load(); got != 1 {
+		t.Fatalf("during cooldown usageLimitFailover calls = %d, want 1", got)
+	}
+
+	now = now.Add(usageLimitFailoverCooldown)
+	sched.tick(ctx)
+	if got := failoverCalls.Load(); got != 2 {
+		t.Fatalf("after cooldown usageLimitFailover calls = %d, want 2", got)
+	}
+
+	sched.InvalidateUsageLimitFailoverCache()
+	now = now.Add(5 * time.Second)
+	sched.tick(ctx)
+	if got := failoverCalls.Load(); got != 3 {
+		t.Fatalf("after explicit invalidation failover calls = %d, want 3", got)
+	}
+
+	if err := h.Store.Usage().UpsertProviderQuota(ctx, domain.RateLimitSnapshot{
+		ProviderInstanceID: primaryMock.InstanceID(),
+		Driver:             domain.DriverMock,
+		Status:             "allowed",
+		UpdatedAt:          now,
+	}); err != nil {
+		t.Fatalf("UpsertProviderQuota: %v", err)
+	}
+	now = now.Add(5 * time.Second)
+	sched.tick(ctx)
+	if got := failoverCalls.Load(); got != 4 {
+		t.Fatalf("after quota update failover calls = %d, want 4", got)
+	}
+
+	updatedProj := h.Project
+	updatedProj.UpdatedAt = now
+	if err := h.Store.Projects().Upsert(ctx, updatedProj); err != nil {
+		t.Fatalf("Projects().Upsert: %v", err)
+	}
+	now = now.Add(5 * time.Second)
+	sched.tick(ctx)
+	if got := failoverCalls.Load(); got != 5 {
+		t.Fatalf("after project update failover calls = %d, want 5", got)
+	}
+
+	now = resetAt
+	sched.tick(ctx)
+	for _, tid := range []domain.ThreadID{threadA, threadB} {
+		h.WaitFor(tid, "immediate retry at resetAt", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+		})
+	}
+	if got := failoverCalls.Load(); got != 5 {
+		t.Fatalf("reaching resetAt should not call usageLimitFailover again, got %d calls", got)
+	}
 }
