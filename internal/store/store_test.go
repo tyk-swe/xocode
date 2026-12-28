@@ -3620,6 +3620,105 @@ func TestProjectionUpsertSearchSyncModes(t *testing.T) {
 	}
 }
 
+func TestProjectionUpsertSyncPlanGating(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	attInitial := domain.NewAttachmentID()
+	attAdded := domain.NewAttachmentID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:        tid,
+			ProjectID: pid,
+			Title:     "SyncPlanGating",
+			RepoWorktrees: []domain.ThreadRepoWorktree{
+				{Name: "api", RepoPath: "/repos/api", WorktreePath: "/wt/api-1", Branch: "feat/a", Owned: true},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		Messages: []domain.ConversationMessage{
+			{
+				ID:       "m1",
+				ThreadID: tid,
+				Role:     domain.MessageRoleUser,
+				Text:     "Initial prompt",
+				Attachments: []domain.ChatAttachment{{
+					ID:   attInitial,
+					Kind: domain.AttachmentKindFile,
+					Name: "initial.txt",
+				}},
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+			{
+				ID:        "m2",
+				ThreadID:  tid,
+				Role:      domain.MessageRoleAssistant,
+				Text:      "Streaming chunk 1",
+				Streaming: true,
+				CreatedAt: now,
+				UpdatedAt: now,
+			},
+		},
+		UpdatedAt: now,
+	}
+
+	if err := s.Projections().UpsertWithSearchSync(ctx, proj, 1, SearchSyncPlan{}); err != nil {
+		t.Fatalf("zero-value UpsertWithSearchSync: %v", err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, attInitial); err != nil || !ref {
+		t.Fatalf("expected attInitial referenced after zero-value sync, ref=%v err=%v", ref, err)
+	}
+	var wtPath string
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT worktree_path FROM thread_worktrees WHERE thread_id = ? AND repo_path = '/repos/api'", string(tid),
+	).Scan(&wtPath); err != nil || wtPath != "/wt/api-1" {
+		t.Fatalf("initial thread_worktrees lookup = (%q, %v), want /wt/api-1", wtPath, err)
+	}
+
+	proj.Thread.RepoWorktrees[0].WorktreePath = "/wt/api-2"
+	proj.Messages[0].Attachments = append(proj.Messages[0].Attachments, domain.ChatAttachment{
+		ID:   attAdded,
+		Kind: domain.AttachmentKindFile,
+		Name: "added.txt",
+	})
+	if err := s.Projections().UpsertWithSearchSync(ctx, proj, 3, SearchSyncPlan{
+		Mode:            SearchSyncSkip,
+		SkipAttachments: true,
+	}); err != nil {
+		t.Fatalf("worktree-only UpsertWithSearchSync: %v", err)
+	}
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT worktree_path FROM thread_worktrees WHERE thread_id = ? AND repo_path = '/repos/api'", string(tid),
+	).Scan(&wtPath); err != nil || wtPath != "/wt/api-2" {
+		t.Fatalf("relocated thread_worktrees lookup = (%q, %v), want /wt/api-2", wtPath, err)
+	}
+
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, attAdded); err != nil || ref {
+		t.Fatalf("unexpected attachment in worktree-only sync, ref=%v err=%v", ref, err)
+	}
+	proj.Thread.RepoWorktrees[0].WorktreePath = "/wt/api-3"
+	if err := s.Projections().UpsertWithSearchSync(ctx, proj, 4, SearchSyncPlan{
+		Mode:          SearchSyncSkip,
+		SkipWorktrees: true,
+	}); err != nil {
+		t.Fatalf("attachment-only UpsertWithSearchSync: %v", err)
+	}
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT worktree_path FROM thread_worktrees WHERE thread_id = ? AND repo_path = '/repos/api'", string(tid),
+	).Scan(&wtPath); err != nil || wtPath != "/wt/api-2" {
+		t.Fatalf("worktree after attachment-only sync = (%q, %v), want /wt/api-2", wtPath, err)
+	}
+	if ref, err := s.Projections().ReferencedByLiveThread(ctx, attAdded); err != nil || !ref {
+		t.Fatalf("expected attAdded referenced after attachment-only sync, ref=%v err=%v", ref, err)
+	}
+}
+
 func makeBenchmarkProjection(msgCount int) domain.ThreadProjection {
 	now := time.Now().UTC()
 	pid := domain.NewProjectID()
@@ -3628,20 +3727,37 @@ func makeBenchmarkProjection(msgCount int) domain.ThreadProjection {
 	msgs := make([]domain.ConversationMessage, 0, msgCount)
 	for i := range msgCount {
 		role := domain.MessageRoleAssistant
+		var attachments []domain.ChatAttachment
 		if i%2 == 0 {
 			role = domain.MessageRoleUser
+			attachments = []domain.ChatAttachment{{
+				ID:   fmt.Sprintf("atch_00000000-0000-0000-0000-%012d", i),
+				Kind: domain.AttachmentKindFile,
+				Name: fmt.Sprintf("file-%d.txt", i),
+			}}
 		}
 		msgs = append(msgs, domain.ConversationMessage{
-			ID:        domain.MessageID(fmt.Sprintf("msg_%04d", i)),
-			ThreadID:  tid,
-			Role:      role,
-			Text:      fmt.Sprintf("Message %d: %s", i, payload),
-			CreatedAt: now.Add(time.Duration(i) * time.Second),
-			UpdatedAt: now.Add(time.Duration(i) * time.Second),
+			ID:          domain.MessageID(fmt.Sprintf("msg_%04d", i)),
+			ThreadID:    tid,
+			Role:        role,
+			Text:        fmt.Sprintf("Message %d: %s", i, payload),
+			Attachments: attachments,
+			CreatedAt:   now.Add(time.Duration(i) * time.Second),
+			UpdatedAt:   now.Add(time.Duration(i) * time.Second),
 		})
 	}
 	return domain.ThreadProjection{
-		Thread:    domain.AppThread{ID: tid, ProjectID: pid, Title: "Bench", CreatedAt: now, UpdatedAt: now},
+		Thread: domain.AppThread{
+			ID:        tid,
+			ProjectID: pid,
+			Title:     "Bench",
+			RepoWorktrees: []domain.ThreadRepoWorktree{
+				{Name: "api", RepoPath: "/repos/api", WorktreePath: "/worktrees/api", Branch: "feat/bench", Owned: true},
+				{Name: "web", RepoPath: "/repos/web", WorktreePath: "/worktrees/web", Branch: "feat/bench", Owned: true},
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
 		Messages:  msgs,
 		UpdatedAt: now,
 	}
@@ -3686,7 +3802,11 @@ func BenchmarkProjectionUpsertSearchSync(b *testing.B) {
 			b.ResetTimer()
 			var seq int64 = 2
 			for b.Loop() {
-				if err := s.Projections().UpsertWithSearchSync(ctx, proj, seq, SearchSyncPlan{Mode: SearchSyncSkip}); err != nil {
+				if err := s.Projections().UpsertWithSearchSync(ctx, proj, seq, SearchSyncPlan{
+					Mode:            SearchSyncSkip,
+					SkipWorktrees:   true,
+					SkipAttachments: true,
+				}); err != nil {
 					b.Fatal(err)
 				}
 				seq++

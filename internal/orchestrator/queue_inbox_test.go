@@ -2502,6 +2502,117 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	}
 }
 
+func TestEventSinkCommitSyncPlanBehavior(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newOrchestratorTestEnv(t, false)
+	thread := env.createThread("Sync Plan Commit Behavior", false).Thread
+	tid := thread.ID
+	now := time.Now().UTC()
+	runID := domain.NewRunID()
+	attInitial := domain.NewAttachmentID()
+	attNoEvents := domain.NewAttachmentID()
+
+	proj, ok, err := env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "get projection")
+	if !ok {
+		t.Fatal("projection not found")
+	}
+	proj.Thread.RepoWorktrees = []domain.ThreadRepoWorktree{
+		{Name: "api", RepoPath: "/repos/api", WorktreePath: "/wt/api-initial", Branch: "main", Owned: true},
+	}
+	proj.Runs = []domain.Run{{ID: runID, ThreadID: tid, Status: domain.RunStatusRunning, RequestedAt: now, StartedAt: &now}}
+	proj.Messages = []domain.ConversationMessage{{
+		ID:       "m_init",
+		ThreadID: tid,
+		Role:     domain.MessageRoleUser,
+		Text:     "prompt",
+		Attachments: []domain.ChatAttachment{{
+			ID:   attInitial,
+			Kind: domain.AttachmentKindFile,
+			Name: "init.txt",
+		}},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}}
+	check.NoError(t, env.engine.store.Projections().Upsert(ctx, proj, 1), "seed projection")
+	env.engine.evictCachedProjections(tid)
+
+	const auditDDL = `
+CREATE TEMP TRIGGER _orch_wt_ad BEFORE DELETE ON thread_worktrees BEGIN SELECT RAISE(ABORT, 'unexpected worktree rewrite'); END;
+CREATE TEMP TRIGGER _orch_att_ad BEFORE DELETE ON thread_attachments BEGIN SELECT RAISE(ABORT, 'unexpected attachment rewrite'); END;`
+	if _, err := env.engine.store.DB().ExecContext(ctx, auditDDL); err != nil {
+		t.Fatalf("install sync audit triggers: %v", err)
+	}
+
+	streamMsgID := domain.MessageID("stream_1")
+	check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:      provider.EventTextDelta,
+		ThreadID:  tid,
+		RunID:     &runID,
+		MessageID: &streamMsgID,
+		Delta:     "streaming delta",
+		Timestamp: now.Add(time.Second),
+	}), "ingest streaming delta")
+
+	if _, err := env.engine.store.DB().ExecContext(ctx, "DROP TRIGGER _orch_wt_ad; DROP TRIGGER _orch_att_ad"); err != nil {
+		t.Fatalf("remove sync audit triggers: %v", err)
+	}
+
+	proj, _, err = env.engine.store.Projections().Get(ctx, tid)
+	check.NoError(t, err, "reload projection")
+	proj.Thread.RepoWorktrees[0].WorktreePath = "/wt/api-no-events"
+	proj.Messages[0].Attachments = append(proj.Messages[0].Attachments, domain.ChatAttachment{
+		ID:   attNoEvents,
+		Kind: domain.AttachmentKindFile,
+		Name: "no-events.txt",
+	})
+	_, err = env.engine.sink.Commit(ctx, CommitInput{
+		Projections: []domain.ThreadProjection{proj},
+	})
+	check.NoError(t, err, "commit projection without matching events")
+
+	var wtPath string
+	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
+		"SELECT worktree_path FROM thread_worktrees WHERE thread_id = ? AND repo_path = '/repos/api'", string(tid),
+	).Scan(&wtPath), "query relocated worktree")
+	if wtPath != "/wt/api-no-events" {
+		t.Fatalf("worktree_path after eventless commit = %q, want /wt/api-no-events", wtPath)
+	}
+	if ref, err := env.engine.store.Projections().ReferencedByLiveThread(ctx, attNoEvents); err != nil || !ref {
+		t.Fatalf("expected attNoEvents referenced after eventless commit, ref=%v err=%v", ref, err)
+	}
+
+	metadata, err := domain.NewDomainEvent(domain.EventThreadMetadataUpdated, tid, ThreadMetadataUpdatedPayload{ClearWorktree: true}, now)
+	check.NoError(t, err, "clear worktree")
+	answerID := domain.NewAttachmentID()
+	delta, err := domain.NewDomainEvent(domain.EventTurnItemUpdated, tid, TurnItemUpdatedPayload{
+		Item: domain.TurnItem{
+			ID:                domain.NewTurnItemID(),
+			ThreadID:          tid,
+			AnswerAttachments: map[string][]string{"question": {answerID}},
+		},
+		AppendOutputDelta: true,
+	}, now)
+	check.NoError(t, err, "attach answer to delta")
+	events := []domain.DomainEvent{metadata, delta}
+	for _, event := range events {
+		check.NoError(t, ApplyEvent(&proj, event), "apply mixed batch")
+	}
+	_, err = env.engine.sink.Commit(ctx, CommitInput{Events: events, Projections: []domain.ThreadProjection{proj}})
+	check.NoError(t, err, "commit mixed batch")
+	var worktrees int
+	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
+		"SELECT count(*) FROM thread_worktrees WHERE thread_id = ?", string(tid),
+	).Scan(&worktrees), "query cleared worktrees")
+	if worktrees != 0 {
+		t.Fatalf("found %d worktrees after clearing", worktrees)
+	}
+	if ref, err := env.engine.store.Projections().ReferencedByLiveThread(ctx, answerID); err != nil || !ref {
+		t.Fatalf("answer attachment after mixed batch, ref=%v err=%v", ref, err)
+	}
+}
+
 func BenchmarkIngestStreamingDeltasSearchSync(b *testing.B) {
 	deltaText := strings.Repeat("a", 132)
 	histText := strings.Repeat("Historical conversation message payload for benchmark indexing. ", 8)
