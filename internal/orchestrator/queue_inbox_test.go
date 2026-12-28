@@ -2412,8 +2412,8 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	}
 	_, err = env.engine.RecoverOnStartup(ctx)
 	check.NoError(t, err, "RecoverOnStartup")
-	if ins, upd, del := readAudit(); ins != 1 || upd != 0 || del != 0 {
-		t.Fatalf("expected 1 insert on crash recovery settlement, got ins=%d upd=%d del=%d", ins, upd, del)
+	if ins, upd, del := readAudit(); ins != 2 || upd != 0 || del != 0 {
+		t.Fatalf("expected 2 inserts on crash recovery settlement (settled message + auto-continuation prompt), got ins=%d upd=%d del=%d", ins, upd, del)
 	}
 	recovered, err := env.engine.Threads.Search(ctx, SearchInput{Query: "crash recovery indexed", ThreadID: tid, Limit: 5})
 	check.NoError(t, err, "search after recovery")
@@ -2455,8 +2455,8 @@ func TestEventSinkIncrementalSearchSyncAndDeferredStreaming(t *testing.T) {
 	check.NoError(t, env.engine.store.DB().QueryRowContext(ctx,
 		"SELECT COUNT(*) FROM thread_search_docs WHERE thread_id = ? AND project_id = ?", string(tid), string(movedProjectID),
 	).Scan(&movedDocs), "count moved search docs")
-	if movedDocs != 3 {
-		t.Fatalf("expected all 3 search docs updated to moved project, got %d", movedDocs)
+	if movedDocs != 4 {
+		t.Fatalf("expected all 4 search docs updated to moved project, got %d", movedDocs)
 	}
 	readAudit()
 

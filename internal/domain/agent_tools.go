@@ -121,6 +121,13 @@ type BackgroundWaitTask struct {
 	ChildThreadID *ThreadID         `json:"childThreadId,omitempty"`
 }
 
+type CancelledBackgroundWork struct {
+	Kind        string    `json:"kind"`
+	TaskID      string    `json:"taskId,omitempty"`
+	Label       string    `json:"label"`
+	CancelledAt time.Time `json:"cancelledAt"`
+}
+
 type SubagentDeliveryState string
 
 const (

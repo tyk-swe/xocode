@@ -765,7 +765,20 @@ func supersedeAttemptForRecovery(change *threadChange, run domain.Run) (domain.R
 }
 
 func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
+	onSession := func(sub domain.Subagent) bool {
+		return sub.RunID != nil && slices.ContainsFunc(change.proj.Runs, func(run domain.Run) bool {
+			return run.ID == *sub.RunID && runsOnSession(change.proj, run, ev.ProviderSessionID)
+		})
+	}
+	cancelledWork := collectCancelledBackgroundWaits(change.proj.Thread.BackgroundWaits, func(t domain.BackgroundWaitTask) bool {
+		return t.SessionID == ev.ProviderSessionID
+	}, change.now)
+	cancelledWork = append(cancelledWork, collectCancelledNativeSubagents(change.proj, onSession, change.now)...)
+
 	if err := e.policy.clearBackgroundWaits(change, ev.ProviderSessionID, nil, false); err != nil {
+		return err
+	}
+	if err := mergeCancelledBackgroundWork(change, cancelledWork); err != nil {
 		return err
 	}
 	det := domain.ProviderSessionDetached{
@@ -787,6 +800,8 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 	if err := cancelQueuedRuns(change, domain.NewCommandID(), continuesSession); err != nil {
 		return err
 	}
+	var crashedRun *domain.Run
+	var hadPendingRequest bool
 	if active := e.policy.ActiveRun(change.proj); active != nil && active.Status != domain.RunStatusWaiting &&
 		(runsOnSession(change.proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
 		if e.sessions.isShuttingDown() {
@@ -805,6 +820,9 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 				return err
 			}
 		} else {
+			r := *active
+			crashedRun = &r
+			hadPendingRequest = hasPendingPermissionOrRuntimeRequest(change.proj, &r.ID)
 			failure := sessionExitFailure(ev)
 			if err := e.policy.concludeRun(change, active.ID, runOutcome{
 				status:       domain.RunStatusFailed,
@@ -816,15 +834,16 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 			}
 		}
 	}
-	onSession := func(sub domain.Subagent) bool {
-		return sub.RunID != nil && slices.ContainsFunc(change.proj.Runs, func(run domain.Run) bool {
-			return run.ID == *sub.RunID && runsOnSession(change.proj, run, ev.ProviderSessionID)
-		})
-	}
 	if err := endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted); err != nil {
 		return err
 	}
 	if !e.sessions.isShuttingDown() {
+		if crashedRun != nil {
+			continued, err := e.policy.maybeScheduleRestartContinuation(change, *crashedRun, hadPendingRequest)
+			if err != nil || continued {
+				return err
+			}
+		}
 		return e.policy.maybeStartGoalContinuation(change)
 	}
 	return nil

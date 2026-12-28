@@ -104,21 +104,22 @@ func (p CommandPolicy) promoteQueue(change *threadChange) error {
 }
 
 type queuedMessage struct {
-	notification      bool
-	goalContinuation  bool
-	taskID            *domain.NodeID
-	message           domain.ConversationMessage
-	model             domain.ModelSelection
-	runtimeMode       *domain.RuntimeMode
-	interactionMode   *domain.InteractionMode
-	explicitQueue     bool
-	freshContext      bool
-	scheduledTaskID   domain.ScheduledTaskID
-	hold              bool
-	outputSchema      map[string]any
-	ceiling           *domain.PermissionCeiling
-	resumesUsageLimit bool
-	preparation       *domain.RunPreparation
+	notification               bool
+	goalContinuation           bool
+	restartContinuationOfRunID *domain.RunID
+	taskID                     *domain.NodeID
+	message                    domain.ConversationMessage
+	model                      domain.ModelSelection
+	runtimeMode                *domain.RuntimeMode
+	interactionMode            *domain.InteractionMode
+	explicitQueue              bool
+	freshContext               bool
+	scheduledTaskID            domain.ScheduledTaskID
+	hold                       bool
+	outputSchema               map[string]any
+	ceiling                    *domain.PermissionCeiling
+	resumesUsageLimit          bool
+	preparation                *domain.RunPreparation
 }
 
 func (p CommandPolicy) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {

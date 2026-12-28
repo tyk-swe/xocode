@@ -212,6 +212,9 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 
 func (p CommandPolicy) afterRunCompleted(change *threadChange) error {
 	queueFirstTitle(change)
+	if err := clearContinuationChain(change); err != nil {
+		return err
+	}
 	if err := p.advanceActiveGoal(change); err != nil {
 		return err
 	}

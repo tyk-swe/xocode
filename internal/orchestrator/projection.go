@@ -109,6 +109,14 @@ type ThreadBackgroundWaitsUpdatedPayload struct {
 	BackgroundWaits []domain.BackgroundWaitTask `json:"backgroundWaits,omitempty"`
 }
 
+type ThreadCancelledBackgroundWorkUpdatedPayload struct {
+	Items []domain.CancelledBackgroundWork `json:"items,omitempty"`
+}
+
+type ThreadContinuationChainUpdatedPayload struct {
+	Chain *domain.ContinuationChain `json:"chain,omitempty"`
+}
+
 type ThreadPullRequestsUpdatedPayload struct {
 	PullRequests []domain.ThreadLinkedPullRequest `json:"pullRequests,omitempty"`
 }
@@ -424,6 +432,18 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	case domain.EventThreadBackgroundWaitsUpdated:
 		err = applyPayload(ev, func(p ThreadBackgroundWaitsUpdatedPayload) {
 			proj.Thread.BackgroundWaits = slices.Clone(p.BackgroundWaits)
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventThreadCancelledBackgroundWorkUpdated:
+		err = applyPayload(ev, func(p ThreadCancelledBackgroundWorkUpdatedPayload) {
+			proj.Thread.CancelledBackgroundWork = slices.Clone(p.Items)
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventThreadContinuationChainUpdated:
+		err = applyPayload(ev, func(p ThreadContinuationChainUpdatedPayload) {
+			proj.Thread.ContinuationChain = cloneContinuationChain(p.Chain)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
@@ -854,6 +874,15 @@ func cloneRedoSnapshot(in *domain.RollbackRedoSnapshot) *domain.RollbackRedoSnap
 	return &out
 }
 
+func cloneContinuationChain(in *domain.ContinuationChain) *domain.ContinuationChain {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Timestamps = slices.Clone(in.Timestamps)
+	return &out
+}
+
 func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.ModelSelection = cloneModelSelection(t.ModelSelection)
 	t.RepoWorktrees = slices.Clone(t.RepoWorktrees)
@@ -868,6 +897,9 @@ func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.RollbackFailure = clonePtr(t.RollbackFailure)
 	t.RollbackRedo = cloneRedoSnapshot(t.RollbackRedo)
 	t.Goal = clonePtr(t.Goal)
+	t.BackgroundWaits = slices.Clone(t.BackgroundWaits)
+	t.CancelledBackgroundWork = slices.Clone(t.CancelledBackgroundWork)
+	t.ContinuationChain = cloneContinuationChain(t.ContinuationChain)
 	t.PinnedAt = clonePtr(t.PinnedAt)
 	t.SettledAt = clonePtr(t.SettledAt)
 	t.LastReadAt = clonePtr(t.LastReadAt)

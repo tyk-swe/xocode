@@ -615,6 +615,9 @@ func collectTurnContext(
 		for _, merged := range pendingMergeBacks(prepared) {
 			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, outcome: domain.ContextTransferSuperseded})
 		}
+		if len(prepared.Thread.CancelledBackgroundWork) > 0 {
+			deliveries = append(deliveries, contextDelivery{clearCancelledBackgroundWork: true})
+		}
 	} else if !message.IsSlashCommand() {
 		for _, merged := range pendingMergeBacks(prepared) {
 			history := transferHandoff(prepared, merged)
@@ -623,6 +626,10 @@ func collectTurnContext(
 			}
 			appContext = append(appContext, handoff.FormatAppContextNote(history))
 			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed})
+		}
+		if note, ok := formatCancelledBackgroundWorkNote(prepared.Thread.CancelledBackgroundWork); ok {
+			appContext = append(appContext, note)
+			deliveries = append(deliveries, contextDelivery{clearCancelledBackgroundWork: true})
 		}
 	}
 	return appContext, deliveries

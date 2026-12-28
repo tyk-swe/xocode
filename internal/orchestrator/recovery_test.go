@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
@@ -953,6 +954,610 @@ func BenchmarkRecoverOnStartup(b *testing.B) {
 				if summary.SettledThreads != tc.dirtyCount {
 					b.Fatalf("SettledThreads = %d, want %d", summary.SettledThreads, tc.dirtyCount)
 				}
+			}
+		})
+	}
+}
+
+func TestFormatCancelledBackgroundWorkNoteBounds(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	if _, ok := formatCancelledBackgroundWorkNote(nil); ok {
+		t.Fatal("expected empty items to produce no note")
+	}
+
+	longLabel := strings.Repeat("é", 120) + " \n\t " + strings.Repeat("x", 100)
+	items := make([]domain.CancelledBackgroundWork, 0, 13)
+	items = append(items, domain.CancelledBackgroundWork{
+		Kind:        "command",
+		TaskID:      "cmd-0",
+		Label:       longLabel,
+		CancelledAt: now,
+	})
+	for i := 1; i < 13; i++ {
+		items = append(items, domain.CancelledBackgroundWork{
+			Kind:        "subagent",
+			TaskID:      fmt.Sprintf("sub-%d", i),
+			Label:       fmt.Sprintf("worker task %d", i),
+			CancelledAt: now,
+		})
+	}
+
+	note, ok := formatCancelledBackgroundWorkNote(items)
+	if !ok {
+		t.Fatal("expected recovery note to be generated")
+	}
+	if note.Key != cancelledBackgroundWorkNoteKey {
+		t.Fatalf("note.Key = %q, want %q", note.Key, cancelledBackgroundWorkNoteKey)
+	}
+
+	lines := strings.Split(note.Text, "\n")
+	var bulletLines []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "- ") {
+			bulletLines = append(bulletLines, line)
+		}
+	}
+	if len(bulletLines) != maxCancelledBackgroundWorkNoteItems {
+		t.Fatalf("bullet count = %d, want %d", len(bulletLines), maxCancelledBackgroundWorkNoteItems)
+	}
+	firstLabel := strings.TrimPrefix(bulletLines[0], "- [command] ")
+	if got := utf8.RuneCountInString(firstLabel); got > maxCancelledBackgroundWorkLabelRunes {
+		t.Fatalf("truncated label rune count = %d, want <= %d", got, maxCancelledBackgroundWorkLabelRunes)
+	}
+	if !strings.HasSuffix(firstLabel, "...") {
+		t.Fatalf("truncated label = %q, want ellipsis suffix", firstLabel)
+	}
+	if strings.Contains(firstLabel, "\n") || strings.Contains(firstLabel, "\t") {
+		t.Fatalf("label was not whitespace-sanitized: %q", firstLabel)
+	}
+	if !strings.Contains(note.Text, "...and 3 more cancelled background items.") {
+		t.Fatalf("missing overflow count in note:\n%s", note.Text)
+	}
+	if strings.Contains(note.Text, "worker task 10") {
+		t.Fatalf("item past cap leaked into note:\n%s", note.Text)
+	}
+}
+
+func TestRecoverOnStartupRecordsCancelledWorkAutoContinuesAndConsumesNoteOnce(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mockAdapter := mock.New()
+	reg := provider.NewRegistry()
+	if err := reg.Register(mockAdapter); err != nil {
+		t.Fatalf("reg.Register: %v", err)
+	}
+
+	now := time.Now().UTC()
+	engine, err := NewEngine(EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		DisableCheckpoints: true,
+		WorkerCount:        1,
+		WorkerPollInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer engine.Close(context.Background())
+
+	projectID := domain.NewProjectID()
+	if err := st.Projects().Upsert(ctx, domain.Project{
+		ID:            projectID,
+		Title:         "Recovery Auto-Continue Project",
+		WorkspaceRoot: t.TempDir(),
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}); err != nil {
+		t.Fatalf("Projects.Upsert: %v", err)
+	}
+
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+	nodeID := domain.NewNodeID()
+	sessID := domain.NewProviderSessionID()
+	ptID := domain.NewProviderThreadID()
+	attID := domain.NewRunAttemptID()
+	subID := domain.NewNodeID()
+
+	proj := makeCleanRecoveryBase(projectID, tid, now)
+	proj.Thread.ModelSelection = domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"}
+	proj.Thread.BackgroundWaits = []domain.BackgroundWaitTask{
+		{
+			SessionID:   sessID,
+			RunID:       runID,
+			TaskID:      "bg-build",
+			Kind:        "command",
+			Description: "go test ./...",
+			Awaited:     true,
+		},
+	}
+	proj.ProviderSessions = []domain.ProviderSession{{
+		ID:                 sessID,
+		Driver:             domain.DriverMock,
+		ProviderInstanceID: "mock",
+		Status:             domain.ProviderSessionRunning,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}}
+	proj.ProviderThreads = []domain.ProviderThread{{
+		ID:                 ptID,
+		Driver:             domain.DriverMock,
+		ProviderInstanceID: "mock",
+		ProviderSessionID:  &sessID,
+		AppThreadID:        &tid,
+		Status:             domain.ProviderThreadActive,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}}
+	proj.Runs = []domain.Run{{
+		ID:                 runID,
+		ThreadID:           tid,
+		Ordinal:            1,
+		ProviderInstanceID: "mock",
+		ModelSelection:     proj.Thread.ModelSelection,
+		ProviderThreadID:   &ptID,
+		RootNodeID:         &nodeID,
+		ActiveAttemptID:    &attID,
+		Status:             domain.RunStatusRunning,
+		RequestedAt:        now,
+		StartedAt:          &now,
+	}}
+	proj.Attempts = []domain.RunAttempt{{
+		ID:                 attID,
+		RunID:              runID,
+		AttemptOrdinal:     1,
+		RootNodeID:         nodeID,
+		ProviderInstanceID: "mock",
+		ProviderThreadID:   ptID,
+		ProviderSessionID:  &sessID,
+		Status:             domain.RunAttemptStatusRunning,
+		StartedAt:          &now,
+	}}
+	proj.Subagents = []domain.Subagent{{
+		ID:                 subID,
+		ThreadID:           tid,
+		RunID:              &runID,
+		ParentNodeID:       nodeID,
+		Origin:             domain.SubagentOriginProviderNative,
+		Driver:             domain.DriverMock,
+		ProviderInstanceID: "mock",
+		Title:              "inspect failing package",
+		Status:             domain.SubagentStatusRunning,
+		UpdatedAt:          now,
+	}}
+	if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Projections.Upsert: %v", err)
+	}
+
+	summary, err := engine.RecoverOnStartup(ctx)
+	if err != nil {
+		t.Fatalf("RecoverOnStartup: %v", err)
+	}
+	if summary.InterruptedRuns != 1 || summary.SettledSubagents != 1 {
+		t.Fatalf("unexpected recovery summary: %+v", summary)
+	}
+
+	recovered, ok, err := st.Projections().Get(ctx, tid)
+	if err != nil || !ok {
+		t.Fatalf("Get after recovery: ok=%v err=%v", ok, err)
+	}
+	if len(recovered.Thread.BackgroundWaits) != 0 {
+		t.Fatalf("expected BackgroundWaits cleared, got %+v", recovered.Thread.BackgroundWaits)
+	}
+	if len(recovered.Thread.CancelledBackgroundWork) != 2 {
+		t.Fatalf("CancelledBackgroundWork = %+v, want 2 items (command + subagent)", recovered.Thread.CancelledBackgroundWork)
+	}
+	if recovered.Thread.ContinuationChain == nil || recovered.Thread.ContinuationChain.Count != 1 {
+		t.Fatalf("ContinuationChain = %+v, want count=1", recovered.Thread.ContinuationChain)
+	}
+	if len(recovered.Runs) != 2 {
+		t.Fatalf("runs count = %d, want 2 (interrupted + auto-continuation)", len(recovered.Runs))
+	}
+	contRun := recovered.Runs[1]
+	if contRun.RestartContinuationOfRunID == nil || *contRun.RestartContinuationOfRunID != runID {
+		t.Fatalf("RestartContinuationOfRunID = %v, want %s", contRun.RestartContinuationOfRunID, runID)
+	}
+
+	mockAdapter.EnqueueScript(
+		mock.TurnScript{TextDeltas: []string{"resumed cleanly"}},
+		mock.TurnScript{TextDeltas: []string{"follow-up reply"}},
+	)
+	engine.worker.Start(ctx)
+	completed, err := engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		r := findRun(&p, contRun.ID)
+		return r != nil && r.Status == domain.RunStatusCompleted && len(p.Thread.CancelledBackgroundWork) == 0
+	})
+	if err != nil {
+		latest, _, _ := st.Projections().Get(context.Background(), tid)
+		t.Fatalf("WaitForCondition continuation completed: %v (runs=%+v cancelled=%+v items=%+v)", err, latest.Runs, latest.Thread.CancelledBackgroundWork, latest.TurnItems)
+	}
+	if completed.Thread.ContinuationChain != nil {
+		t.Fatalf("expected ContinuationChain cleared after normal completion, got %+v", completed.Thread.ContinuationChain)
+	}
+
+	calls := mockAdapter.StartCalls()
+	if len(calls) != 1 {
+		t.Fatalf("StartCalls = %d, want 1", len(calls))
+	}
+	hasRecoveryNote := func(notes []provider.AppContextNote) (string, bool) {
+		for _, n := range notes {
+			if n.Key == cancelledBackgroundWorkNoteKey {
+				return n.Text, true
+			}
+		}
+		return "", false
+	}
+	noteText, found := hasRecoveryNote(calls[0].AppContext)
+	if !found {
+		t.Fatalf("expected cancelled_background_work note in continuation turn, got %+v", calls[0].AppContext)
+	}
+	if !strings.Contains(noteText, "go test ./...") || !strings.Contains(noteText, "inspect failing package") {
+		t.Fatalf("recovery note missing cancelled items:\n%s", noteText)
+	}
+
+	res, err := engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: tid},
+		Text:        "normal follow-up",
+	})
+	if err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if _, _, err := engine.WaitForSentMessage(ctx, tid, res.MessageID); err != nil {
+		t.Fatalf("WaitForSentMessage: %v", err)
+	}
+	calls = mockAdapter.StartCalls()
+	if len(calls) != 2 {
+		t.Fatalf("StartCalls after follow-up = %d, want 2", len(calls))
+	}
+	if _, found := hasRecoveryNote(calls[1].AppContext); found {
+		t.Fatalf("recovery note was injected a second time on follow-up turn: %+v", calls[1].AppContext)
+	}
+}
+
+func TestIngestSessionExitedRecordsCancelledWorkAndGuardsLoop(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var currentTime time.Time
+	baseTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	currentTime = baseTime
+
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	mockAdapter := mock.New()
+	reg := provider.NewRegistry()
+	if err := reg.Register(mockAdapter); err != nil {
+		t.Fatalf("reg.Register: %v", err)
+	}
+	engine, err := NewEngine(EngineConfig{
+		Store:              st,
+		Registry:           reg,
+		DisableCheckpoints: true,
+		WorkerCount:        1,
+		WorkerPollInterval: time.Hour,
+		Clock:              func() time.Time { return currentTime },
+	})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer engine.Close(context.Background())
+
+	projectID := domain.NewProjectID()
+	if err := st.Projects().Upsert(ctx, domain.Project{
+		ID:            projectID,
+		Title:         "Loop Guard Project",
+		WorkspaceRoot: t.TempDir(),
+		CreatedAt:     baseTime,
+		UpdatedAt:     baseTime,
+	}); err != nil {
+		t.Fatalf("Projects.Upsert: %v", err)
+	}
+
+	tid := domain.NewThreadID()
+	proj := makeCleanRecoveryBase(projectID, tid, baseTime)
+	proj.Thread.ModelSelection = domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"}
+	if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Projections.Upsert: %v", err)
+	}
+
+	seedCrashableRun := func(step int) (domain.RunID, domain.ProviderSessionID) {
+		runID := domain.NewRunID()
+		nodeID := domain.NewNodeID()
+		attID := domain.NewRunAttemptID()
+		sessID := domain.NewProviderSessionID()
+		ptID := domain.NewProviderThreadID()
+		subID := domain.NewNodeID()
+		if err := engine.updateThread(ctx, tid, func(change *threadChange) error {
+			if err := change.emit(domain.EventProviderSessionAttached, domain.ProviderSession{
+				ID:                 sessID,
+				Driver:             domain.DriverMock,
+				ProviderInstanceID: "mock",
+				Status:             domain.ProviderSessionRunning,
+				CreatedAt:          currentTime,
+				UpdatedAt:          currentTime,
+			}, nil, nil); err != nil {
+				return err
+			}
+			if err := change.emit(domain.EventRunCreated, domain.Run{
+				ID:                 runID,
+				ThreadID:           tid,
+				Ordinal:            nextRunOrdinal(change.proj),
+				ProviderInstanceID: "mock",
+				ModelSelection:     change.proj.Thread.ModelSelection,
+				ProviderThreadID:   &ptID,
+				RootNodeID:         &nodeID,
+				ActiveAttemptID:    &attID,
+				Status:             domain.RunStatusRunning,
+				RequestedAt:        currentTime,
+				StartedAt:          &currentTime,
+			}, &runID, &nodeID); err != nil {
+				return err
+			}
+			if err := change.emit(domain.EventRunAttemptCreated, domain.RunAttempt{
+				ID:                 attID,
+				RunID:              runID,
+				AttemptOrdinal:     1,
+				RootNodeID:         nodeID,
+				ProviderInstanceID: "mock",
+				ProviderThreadID:   ptID,
+				ProviderSessionID:  &sessID,
+				Status:             domain.RunAttemptStatusRunning,
+				StartedAt:          &currentTime,
+			}, &runID, &nodeID); err != nil {
+				return err
+			}
+			if step == 1 {
+				if err := storeBackgroundWaits(change, []domain.BackgroundWaitTask{{
+					SessionID:   sessID,
+					RunID:       runID,
+					TaskID:      "bg-watch",
+					Kind:        "monitor",
+					Description: "watch build logs",
+					Awaited:     true,
+				}}); err != nil {
+					return err
+				}
+				if err := recordNativeSubagent(change, domain.Subagent{
+					ID:                 subID,
+					ThreadID:           tid,
+					RunID:              &runID,
+					ParentNodeID:       nodeID,
+					Driver:             domain.DriverMock,
+					ProviderInstanceID: "mock",
+					Title:              "grep references",
+					Status:             domain.SubagentStatusRunning,
+				}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seedCrashableRun %d: %v", step, err)
+		}
+		return runID, sessID
+	}
+
+	// Crashes 1..3 within 5 minutes should auto-continue.
+	for i := 1; i <= maxContinuationChain; i++ {
+		currentTime = baseTime.Add(time.Duration(i) * 30 * time.Second)
+		crashedID, sessID := seedCrashableRun(i)
+		if err := engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+			Type:              provider.EventSessionExited,
+			ThreadID:          tid,
+			ProviderSessionID: sessID,
+			Reason:            "process crashed",
+			Timestamp:         currentTime,
+		}); err != nil {
+			t.Fatalf("IngestProviderEvent crash %d: %v", i, err)
+		}
+		after, _, err := st.Projections().Get(ctx, tid)
+		if err != nil {
+			t.Fatalf("Get after crash %d: %v", i, err)
+		}
+		if i == 1 {
+			if len(after.Thread.CancelledBackgroundWork) != 2 {
+				t.Fatalf("CancelledBackgroundWork after crash 1 = %+v, want 2 items", after.Thread.CancelledBackgroundWork)
+			}
+		}
+		if after.Thread.ContinuationChain == nil || after.Thread.ContinuationChain.Count != i {
+			t.Fatalf("ContinuationChain after crash %d = %+v, want count=%d", i, after.Thread.ContinuationChain, i)
+		}
+		active := engine.policy.ActiveRun(&after)
+		if active == nil || active.RestartContinuationOfRunID == nil || *active.RestartContinuationOfRunID != crashedID {
+			t.Fatalf("expected auto-continuation run after crash %d, got active=%+v", i, active)
+		}
+		// Mark the auto-continuation as failed on the next iteration by simulating it crashing on a new session.
+		if err := engine.updateThread(ctx, tid, func(change *threadChange) error {
+			r := *findRun(change.proj, active.ID)
+			r.Status = domain.RunStatusFailed
+			r.CompletedAt = &currentTime
+			return change.emit(domain.EventRunUpdated, r, &r.ID, r.RootNodeID)
+		}); err != nil {
+			t.Fatalf("fail continuation run %d: %v", i, err)
+		}
+	}
+
+	// Queue a user run to verify holdQueue is called when loop guard trips on crash 4.
+	queuedRunID := domain.NewRunID()
+	if err := engine.updateThread(ctx, tid, func(change *threadChange) error {
+		pos := 1
+		return change.emit(domain.EventRunCreated, domain.Run{
+			ID:                 queuedRunID,
+			ThreadID:           tid,
+			Ordinal:            nextRunOrdinal(change.proj),
+			ProviderInstanceID: "mock",
+			ModelSelection:     change.proj.Thread.ModelSelection,
+			Status:             domain.RunStatusQueued,
+			QueuePosition:      &pos,
+			QueueHeld:          false,
+			RequestedAt:        currentTime,
+		}, &queuedRunID, nil)
+	}); err != nil {
+		t.Fatalf("seed queued run: %v", err)
+	}
+
+	// 4th crash within 5 minutes must trip loop guard, hold queue, and emit warning notice.
+	currentTime = baseTime.Add(2 * time.Minute)
+	_, sess4 := seedCrashableRun(4)
+	if err := engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:              provider.EventSessionExited,
+		ThreadID:          tid,
+		ProviderSessionID: sess4,
+		Reason:            "process crashed again",
+		Timestamp:         currentTime,
+	}); err != nil {
+		t.Fatalf("IngestProviderEvent crash 4: %v", err)
+	}
+
+	after4, _, err := st.Projections().Get(ctx, tid)
+	if err != nil {
+		t.Fatalf("Get after crash 4: %v", err)
+	}
+	if active := engine.policy.ActiveRun(&after4); active != nil {
+		t.Fatalf("expected loop guard to halt auto-continuation, got active run %+v", active)
+	}
+	qRun := findRun(&after4, queuedRunID)
+	if qRun == nil || !qRun.QueueHeld {
+		t.Fatalf("expected queued run to be held after loop guard exhaustion, got %+v", qRun)
+	}
+	hasWarning := slices.ContainsFunc(after4.TurnItems, func(it domain.TurnItem) bool {
+		return it.Type == domain.TurnItemSystemNotice && it.NoticeLevel == "warning" && strings.Contains(it.Text, "Auto-continuation paused")
+	})
+	if !hasWarning {
+		t.Fatalf("expected warning system notice when loop guard trips, got items=%+v", after4.TurnItems)
+	}
+
+	// After the 5-minute window elapses, auto-continuation is allowed again.
+	currentTime = baseTime.Add(7 * time.Minute)
+	crashed5, sess5 := seedCrashableRun(5)
+	if err := engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
+		Type:              provider.EventSessionExited,
+		ThreadID:          tid,
+		ProviderSessionID: sess5,
+		Reason:            "late crash",
+		Timestamp:         currentTime,
+	}); err != nil {
+		t.Fatalf("IngestProviderEvent crash 5: %v", err)
+	}
+	after5, _, err := st.Projections().Get(ctx, tid)
+	if err != nil {
+		t.Fatalf("Get after crash 5: %v", err)
+	}
+	active5 := engine.policy.ActiveRun(&after5)
+	if active5 == nil || active5.RestartContinuationOfRunID == nil || *active5.RestartContinuationOfRunID != crashed5 {
+		t.Fatalf("expected auto-continuation after 5-minute window expired, got %+v", active5)
+	}
+	if after5.Thread.ContinuationChain == nil || after5.Thread.ContinuationChain.Count != 1 {
+		t.Fatalf("ContinuationChain after window expiry = %+v, want count=1", after5.Thread.ContinuationChain)
+	}
+}
+
+func TestRestartContinuationGuardrails(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name  string
+		setup func(p *domain.ThreadProjection, run *domain.Run)
+	}{
+		{
+			name: "manually_interrupted",
+			setup: func(p *domain.ThreadProjection, run *domain.Run) {
+				p.TurnItems = append(p.TurnItems, domain.TurnItem{
+					ID:        domain.NewTurnItemID(),
+					Type:      domain.TurnItemRunInterruptRequest,
+					ThreadID:  p.Thread.ID,
+					RunID:     &run.ID,
+					Status:    domain.TurnItemStatusPending,
+					UpdatedAt: now,
+				})
+			},
+		},
+		{
+			name: "scheduled_session",
+			setup: func(p *domain.ThreadProjection, run *domain.Run) {
+				run.FreshContext = true
+				run.ScheduledTaskID = "sched_1"
+			},
+		},
+		{
+			name: "pending_permission_request",
+			setup: func(p *domain.ThreadProjection, run *domain.Run) {
+				p.RuntimeRequests = append(p.RuntimeRequests, domain.RuntimeRequest{
+					ID:        domain.NewRuntimeRequestID(),
+					ThreadID:  p.Thread.ID,
+					RunID:     &run.ID,
+					NodeID:    domain.NewNodeID(),
+					Kind:      domain.RequestKindCommand,
+					Status:    domain.RuntimeRequestPending,
+					Prompt:    "Allow rm -rf?",
+					CreatedAt: now,
+				})
+			},
+		},
+		{
+			name: "archived_thread",
+			setup: func(p *domain.ThreadProjection, _ *domain.Run) {
+				ts := now
+				p.Thread.ArchivedAt = &ts
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			engine, st, projectID := newRecoveryTestEngine(t, filepath.Join(t.TempDir(), "state.db"))
+			tid := domain.NewThreadID()
+			runID := domain.NewRunID()
+			proj := makeCleanRecoveryBase(projectID, tid, now)
+			proj.Thread.ModelSelection = domain.ModelSelection{InstanceID: "mock", Model: "mock-model-1"}
+			run := domain.Run{
+				ID:                 runID,
+				ThreadID:           tid,
+				Ordinal:            1,
+				ProviderInstanceID: "mock",
+				ModelSelection:     proj.Thread.ModelSelection,
+				Status:             domain.RunStatusRunning,
+				RequestedAt:        now,
+				StartedAt:          &now,
+			}
+			tc.setup(&proj, &run)
+			proj.Runs = []domain.Run{run}
+
+			if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+				t.Fatalf("Upsert: %v", err)
+			}
+			if _, err := engine.RecoverOnStartup(ctx); err != nil {
+				t.Fatalf("RecoverOnStartup: %v", err)
+			}
+			after, _, err := st.Projections().Get(ctx, tid)
+			if err != nil {
+				t.Fatalf("Get: %v", err)
+			}
+			if len(after.Runs) != 1 {
+				t.Fatalf("expected no auto-continuation for %s, got %d runs: %+v", tc.name, len(after.Runs), after.Runs)
+			}
+			if after.Runs[0].Status != domain.RunStatusInterrupted {
+				t.Fatalf("original run status = %s, want interrupted", after.Runs[0].Status)
 			}
 		})
 	}
