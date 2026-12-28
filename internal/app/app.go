@@ -172,6 +172,7 @@ type App struct {
 	probeCacheGen     uint64
 	workflowCacheOnce sync.Once
 	workflowCache     *workflowDirCache
+	scheduleSlots     scheduleSlotCache
 
 	closeOnce sync.Once
 	closeErr  error
