@@ -11891,3 +11891,99 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 		}
 	})
 }
+
+func TestInlineTranscriptFindAndGlobalSearchHandoff(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	run1 := domain.RunID("run_1")
+	run2 := domain.RunID("run_2")
+	fb.threads["thr_1"].Runs = []domain.Run{{ID: run1, ThreadID: "thr_1", Status: domain.RunStatusCompleted, RequestedAt: now}}
+	fb.threads["thr_1"].TurnItems = []domain.TurnItem{
+		{ID: "r1", Type: domain.TurnItemAssistantMessage, ThreadID: "thr_1", RunID: &run1, Status: domain.TurnItemStatusCompleted, Text: "Active thread alpha_match line"},
+		{ID: "t1", Type: domain.TurnItemDynamicTool, ThreadID: "thr_1", RunID: &run1, Status: domain.TurnItemStatusCompleted, ToolName: "check", Output: "Hidden tool alpha_match output"},
+	}
+
+	var longShell []string
+	longShell = append(longShell, "deep_handoff_needle in early shell output")
+	for i := range 16 {
+		longShell = append(longShell, fmt.Sprintf("output line %02d", i))
+	}
+	longShell = append(longShell, "second deep_handoff_needle near end")
+
+	fb.threads["thr_2"] = &domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_2", ProjectID: "proj_1", Title: "Target Thread", CreatedAt: now, UpdatedAt: now},
+		Runs:   []domain.Run{{ID: run2, ThreadID: "thr_2", Status: domain.RunStatusCompleted, RequestedAt: now}},
+		TurnItems: []domain.TurnItem{
+			{ID: "r2", Type: domain.TurnItemAssistantMessage, ThreadID: "thr_2", RunID: &run2, Status: domain.TurnItemStatusCompleted, Text: "Intro message before shell"},
+			{ID: "cmd_2", Type: domain.TurnItemCommandExecution, ThreadID: "thr_2", RunID: &run2, Status: domain.TurnItemStatusCompleted, Command: "go test ./...", Output: strings.Join(longShell, "\n")},
+		},
+		UpdatedAt: now,
+	}
+
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	// Opening in-thread find via ctrl+f opens the inline find bar without opening the cross-thread switcher modal.
+	m = sendKey(t, m, tea.KeyPressMsg{Code: 'f', Mod: tea.ModCtrl})
+	if len(m.dialogs) != 0 {
+		t.Fatalf("expected ctrl+f not to open a modal dialog, got %d dialogs", len(m.dialogs))
+	}
+	if !m.timeline.FindOpen() {
+		t.Fatal("expected ctrl+f to open inline transcript find bar")
+	}
+	m = typeText(t, m, "alpha_match")
+	if q, cur, total := m.timeline.FindStatus(); q != "alpha_match" || cur != 1 || total != 2 {
+		t.Fatalf("FindStatus() = (%q, %d, %d), want (alpha_match, 1, 2)", q, cur, total)
+	}
+	// Stepping onto the second match auto-expands the collapsed tool block.
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if _, cur, total := m.timeline.FindStatus(); cur != 2 || total != 2 {
+		t.Fatalf("after Enter FindStatus() = (%d, %d), want (2, 2)", cur, total)
+	}
+	assertScreen(t, m, []string{"2/2", "Hidden tool alpha_match output"}, nil)
+
+	// Closing inline find bar returns to normal thread view.
+	m = sendKey(t, m, press(tea.KeyEscape))
+	if m.timeline.FindOpen() {
+		t.Fatal("expected Esc to close inline find bar")
+	}
+
+	// Cross-thread switcher shortcut (ctrl+o) still works and hands off selected hit into thr_2's inline find bar.
+	m = sendKey(t, m, tea.KeyPressMsg{Code: 'o', Mod: tea.ModCtrl})
+	if len(m.dialogs) == 0 {
+		t.Fatal("expected ctrl+o to open cross-thread switcher")
+	}
+	m = typeText(t, m, "deep_handoff_needle")
+	m = drainMsg(t, m, searchResult{
+		revision: m.search.revision,
+		page: orchestrator.SearchPage{
+			Matches: []orchestrator.ThreadSearchMatch{{
+				ThreadID:  "thr_2",
+				ProjectID: "proj_1",
+				Title:     "Target Thread",
+				Source:    "shell",
+				MessageID: "cmd_2",
+				Snippet:   "deep_handoff_needle in early shell output",
+			}},
+		},
+	})
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if m.activeThreadID != "thr_2" {
+		t.Fatalf("activeThreadID = %q, want thr_2", m.activeThreadID)
+	}
+	if !m.timeline.FindOpen() {
+		t.Fatal("expected global search hit handoff to open inline find bar on thr_2")
+	}
+	if q, cur, total := m.timeline.FindStatus(); q != "deep_handoff_needle" || cur != 1 || total != 2 {
+		t.Fatalf("handoff FindStatus() = (%q, %d, %d), want (deep_handoff_needle, 1, 2)", q, cur, total)
+	}
+	assertScreen(t, m, []string{"deep_handoff_needle", "1/2", "deep_handoff_needle in early shell output"}, nil)
+
+	// Stepping with 'n' immediately advances to the second match in navigate mode.
+	m = sendKey(t, m, tea.KeyPressMsg{Code: 'n', Text: "n"})
+	if _, cur, total := m.timeline.FindStatus(); cur != 2 || total != 2 {
+		t.Fatalf("after 'n' FindStatus() = (%d, %d), want (2, 2)", cur, total)
+	}
+}

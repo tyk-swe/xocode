@@ -29,8 +29,33 @@ type searchResult struct {
 	err      error
 }
 
+type pendingThreadFind struct {
+	threadID   domain.ThreadID
+	query      string
+	targetID   string
+	occurrence int
+}
+
 func (m Model) openSearch(query string) (Model, tea.Cmd) {
 	return m.openSwitcher(threadsTab, query)
+}
+
+func (m Model) openFind(query string) (Model, tea.Cmd) {
+	if m.activeThreadID == "" || m.activeProj == nil {
+		return m.openSearch(query)
+	}
+	m.timeline = m.timeline.OpenFind(query)
+	return m, nil
+}
+
+func (m Model) applyPendingFind() Model {
+	if m.pendingFind == nil || m.activeProj == nil || m.activeProj.Thread.ID != m.pendingFind.threadID {
+		return m
+	}
+	pf := *m.pendingFind
+	m.pendingFind = nil
+	m.timeline = m.timeline.OpenFindAt(pf.query, pf.targetID, pf.occurrence)
+	return m
 }
 
 func (m Model) syncSearch() (Model, tea.Cmd) {
@@ -157,7 +182,15 @@ func (m Model) searchHits(query string) []dialog.Item[intent] {
 				m = m.popDialog()
 			}
 			next, cmd := m.selectThread(hit.ThreadID)
-			next.jump = hit.MessageID
+			next.pendingFind = &pendingThreadFind{
+				threadID:   hit.ThreadID,
+				query:      query,
+				targetID:   string(hit.MessageID),
+				occurrence: 0,
+			}
+			if next.activeThreadID == hit.ThreadID && next.activeProj != nil {
+				next = next.applyPendingFind()
+			}
 			return next, cmd
 		}
 		items = append(items, item)

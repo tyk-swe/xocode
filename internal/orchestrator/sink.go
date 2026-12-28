@@ -328,15 +328,37 @@ type searchSyncMessagePayload struct {
 
 type searchSyncTurnItemPayload struct {
 	Item struct {
-		ID                domain.TurnItemID   `json:"id"`
-		Attachments       []json.RawMessage   `json:"attachments"`
-		AnswerAttachments map[string][]string `json:"answerAttachments"`
+		ID                domain.TurnItemID     `json:"id"`
+		Type              domain.TurnItemType   `json:"type"`
+		Status            domain.TurnItemStatus `json:"status"`
+		Streaming         bool                  `json:"streaming"`
+		Attachments       []json.RawMessage     `json:"attachments"`
+		AnswerAttachments map[string][]string   `json:"answerAttachments"`
 	} `json:"item"`
-	AppendTextDelta   bool                `json:"appendTextDelta"`
-	AppendOutputDelta bool                `json:"appendOutputDelta"`
-	ID                domain.TurnItemID   `json:"id"`
-	Attachments       []json.RawMessage   `json:"attachments"`
-	AnswerAttachments map[string][]string `json:"answerAttachments"`
+	AppendTextDelta   bool                  `json:"appendTextDelta"`
+	AppendOutputDelta bool                  `json:"appendOutputDelta"`
+	ID                domain.TurnItemID     `json:"id"`
+	Type              domain.TurnItemType   `json:"type"`
+	Status            domain.TurnItemStatus `json:"status"`
+	Streaming         bool                  `json:"streaming"`
+	Attachments       []json.RawMessage     `json:"attachments"`
+	AnswerAttachments map[string][]string   `json:"answerAttachments"`
+}
+
+func isSearchableTurnItemType(kind domain.TurnItemType) bool {
+	switch kind {
+	case domain.TurnItemFileRead,
+		domain.TurnItemFileSearch,
+		domain.TurnItemWebSearch,
+		domain.TurnItemDynamicTool,
+		domain.TurnItemCommandExecution,
+		domain.TurnItemProposedPlan,
+		domain.TurnItemTodoList,
+		domain.TurnItemSubagent:
+		return true
+	default:
+		return false
+	}
 }
 
 func classifySearchSync(events []domain.DomainEvent) map[domain.ThreadID]store.SearchSyncPlan {
@@ -428,8 +450,14 @@ func classifySearchSync(events []domain.DomainEvent) map[domain.ThreadID]store.S
 				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
 			} else {
 				itemID := p.Item.ID
+				itemType := p.Item.Type
+				itemStatus := p.Item.Status
+				streaming := p.Item.Streaming
 				if itemID == "" {
 					itemID = p.ID
+					itemType = p.Type
+					itemStatus = p.Status
+					streaming = p.Streaming
 				}
 				isDelta := p.AppendTextDelta || p.AppendOutputDelta
 				hasAttachments := len(p.Item.Attachments) > 0 ||
@@ -438,6 +466,20 @@ func classifySearchSync(events []domain.DomainEvent) map[domain.ThreadID]store.S
 					len(p.AnswerAttachments) > 0
 				if !isDelta || hasAttachments || itemID == "" {
 					plan.SkipAttachments = false
+				}
+				finalized := !isDelta && !streaming &&
+					itemStatus != domain.TurnItemStatusPending &&
+					itemStatus != domain.TurnItemStatusRunning &&
+					itemStatus != domain.TurnItemStatusWaiting
+				if itemID == "" {
+					plan.Mode = store.SearchSyncFull
+					plan.MessageIDs = nil
+					plan.TurnItemIDs = nil
+				} else if finalized && isSearchableTurnItemType(itemType) && plan.Mode != store.SearchSyncFull {
+					plan.Mode = store.SearchSyncMessages
+					if !slices.Contains(plan.TurnItemIDs, itemID) {
+						plan.TurnItemIDs = append(plan.TurnItemIDs, itemID)
+					}
 				}
 			}
 		}

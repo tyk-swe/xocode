@@ -544,6 +544,11 @@ CREATE INDEX IF NOT EXISTS idx_projections_trace_project_updated
 	WHERE deleted_at IS NULL;
 `,
 	},
+	{
+		version: 25,
+		name:    "thread_search_docs_full_blocks",
+		run:     backfillThreadSearchDocs,
+	},
 }
 
 func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {

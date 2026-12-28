@@ -73,6 +73,7 @@ type Model struct {
 	search                     searchState
 	searchProject              bool
 	jump                       domain.MessageID
+	pendingFind                *pendingThreadFind
 	backend                    Backend
 	workspaceGit               WorkspaceGit
 	clipboardWriter            func(context.Context, string) error
@@ -1158,7 +1159,9 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets), droppedDraftToast}
 	m.recalculateLayout()
 
-	if m.jump != "" {
+	if m.pendingFind != nil && m.pendingFind.threadID == proj.Thread.ID {
+		m = m.applyPendingFind()
+	} else if m.jump != "" {
 		m.timeline = m.timeline.Jump(m.jump)
 		m.jump = ""
 	}
@@ -1548,7 +1551,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case m.statusRect.contains(mouse.X, mouse.Y):
 		return m.clickStatus(mouse.X)
 	case m.timelineRect.contains(mouse.X, mouse.Y):
-		return m.clickTranscript(mouse.Y - m.timelineRect.y)
+		return m.clickTranscript(mouse.X-m.timelineRect.x, mouse.Y-m.timelineRect.y)
 	}
 	return m, nil
 }
@@ -1670,6 +1673,10 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m.handleDiffPaste(msg)
 	case m.sideChatVisible():
 		return m.handleSideChatPaste(msg)
+	case m.timeline.FindEditing():
+		timeline, cmd, _ := m.timeline.HandleFindPaste(msg)
+		m.timeline = timeline
+		return m, cmd
 	case m.prompt == nil:
 		return m.pasteToComposer(msg)
 	}
@@ -1728,6 +1735,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 		m = m.finishFeedback()
 	}
 	m.jump = ""
+	m.pendingFind = nil
 	var closeSideCmd tea.Cmd
 	if id != m.activeThreadID {
 		if m.sideChat != nil {

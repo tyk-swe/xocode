@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -44,6 +45,7 @@ const (
 type SearchSyncPlan struct {
 	Mode            SearchSyncMode
 	MessageIDs      []domain.MessageID
+	TurnItemIDs     []domain.TurnItemID
 	SkipWorktrees   bool
 	SkipAttachments bool
 }
@@ -145,7 +147,7 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 		switch searchSync.Mode {
 		case SearchSyncSkip:
 		case SearchSyncMessages:
-			if err := syncThreadSearchDocMessages(ctx, exec, proj, searchSync.MessageIDs); err != nil {
+			if err := syncThreadSearchDocItems(ctx, exec, proj, searchSync.MessageIDs, searchSync.TurnItemIDs); err != nil {
 				return fmt.Errorf("projection store sync search docs (%s): %w", proj.Thread.ID, err)
 			}
 		default:
@@ -198,12 +200,141 @@ func findMessageIndexFromEnd(messages []domain.ConversationMessage, messageID do
 	return -1
 }
 
+const maxSearchDocBlockBytes = 16 * 1024
+
+func truncateSearchDocText(text string, maxBytes int) string {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return text
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end]
+}
+
+func joinNonEmptyLines(parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func turnItemSearchFinalized(item domain.TurnItem) bool {
+	if item.Streaming {
+		return false
+	}
+	switch item.Status {
+	case domain.TurnItemStatusPending, domain.TurnItemStatusRunning, domain.TurnItemStatusWaiting:
+		return false
+	default:
+		return true
+	}
+}
+
+func turnItemSearchTimestamp(item domain.TurnItem, fallback time.Time) time.Time {
+	switch {
+	case !item.UpdatedAt.IsZero():
+		return item.UpdatedAt
+	case item.CompletedAt != nil && !item.CompletedAt.IsZero():
+		return *item.CompletedAt
+	case item.StartedAt != nil && !item.StartedAt.IsZero():
+		return *item.StartedAt
+	default:
+		return fallback
+	}
+}
+
+func searchDocForTurnItem(projectID string, ordinal int, item domain.TurnItem, fallbackTime time.Time) (searchDocRow, bool) {
+	if item.ID == "" || !turnItemSearchFinalized(item) {
+		return searchDocRow{}, false
+	}
+	var source string
+	var text string
+	switch item.Type {
+	case domain.TurnItemFileRead:
+		source = "explored"
+		text = joinNonEmptyLines(item.FileName, item.Command, item.Title, truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+	case domain.TurnItemFileSearch:
+		source = "explored"
+		var resultLines []string
+		for _, r := range item.FileResults {
+			resultLines = append(resultLines, strings.TrimSpace(fmt.Sprintf("%s:%d %s", r.FileName, r.Line, r.Preview)))
+		}
+		text = joinNonEmptyLines(item.ToolName, item.Pattern, item.Command, item.Title, truncateSearchDocText(strings.Join(resultLines, "\n"), maxSearchDocBlockBytes), truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+	case domain.TurnItemWebSearch:
+		source = "tool"
+		var resultLines []string
+		for _, r := range item.WebResults {
+			resultLines = append(resultLines, strings.TrimSpace(r.Title+" "+r.URL))
+		}
+		text = joinNonEmptyLines(item.ToolName, item.Pattern, item.Command, item.Title, truncateSearchDocText(strings.Join(resultLines, "\n"), maxSearchDocBlockBytes), truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+	case domain.TurnItemDynamicTool:
+		source = "tool"
+		text = joinNonEmptyLines(item.ToolName, item.Title, truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+	case domain.TurnItemCommandExecution:
+		source = "shell"
+		text = joinNonEmptyLines(item.Command, item.Title, truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+	case domain.TurnItemProposedPlan:
+		if item.Status == domain.TurnItemStatusCancelled {
+			return searchDocRow{}, false
+		}
+		source = "plan"
+		var stepLines []string
+		for _, st := range item.Steps {
+			if s := strings.TrimSpace(st.Text); s != "" {
+				stepLines = append(stepLines, s)
+			}
+		}
+		text = joinNonEmptyLines(item.Title, item.Markdown, item.Explanation, strings.Join(stepLines, "\n"))
+	case domain.TurnItemTodoList:
+		source = "todos"
+		var stepLines []string
+		for _, st := range item.Steps {
+			if s := strings.TrimSpace(st.Text); s != "" {
+				stepLines = append(stepLines, s)
+			}
+		}
+		text = strings.Join(stepLines, "\n")
+	case domain.TurnItemSubagent:
+		source = "subagent"
+		text = joinNonEmptyLines(item.Title, item.Progress, item.Prompt, truncateSearchDocText(item.Result, maxSearchDocBlockBytes))
+	default:
+		return searchDocRow{}, false
+	}
+	text = truncateSearchDocText(text, maxSearchDocBlockBytes)
+	if text == "" {
+		return searchDocRow{}, false
+	}
+	return searchDocRow{
+		itemID:     string(item.ID),
+		projectID:  projectID,
+		source:     source,
+		msgOrdinal: ordinal,
+		text:       text,
+		textLower:  strings.ToLower(text),
+		createdAt:  formatTime(turnItemSearchTimestamp(item, fallbackTime)),
+	}, true
+}
+
+func findTurnItemIndexFromEnd(items []domain.TurnItem, itemID domain.TurnItemID) int {
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].ID == itemID {
+			return i
+		}
+	}
+	return -1
+}
+
 func visibleSearchDocs(proj domain.ThreadProjection) map[string]searchDocRow {
-	if proj.Thread.DeletedAt != nil || len(proj.Messages) == 0 {
+	if proj.Thread.DeletedAt != nil {
 		return nil
 	}
 	hidden := domain.HiddenRuns(proj.Runs)
-	desired := make(map[string]searchDocRow, len(proj.Messages))
+	desired := make(map[string]searchDocRow, len(proj.Messages)+len(proj.TurnItems))
 	projectID := string(proj.Thread.ProjectID)
 	for i, msg := range proj.Messages {
 		if msg.Streaming || hidden(msg.RunID) || msg.Text == "" {
@@ -212,7 +343,48 @@ func visibleSearchDocs(proj domain.ThreadProjection) map[string]searchDocRow {
 		doc := searchDocForMessage(projectID, i, msg)
 		desired[doc.itemID] = doc
 	}
+	baseOrdinal := len(proj.Messages)
+	for i, item := range proj.TurnItems {
+		if hidden(item.RunID) {
+			continue
+		}
+		ordinal := baseOrdinal + i
+		if item.Ordinal > 0 {
+			ordinal = baseOrdinal + item.Ordinal
+		}
+		if doc, ok := searchDocForTurnItem(projectID, ordinal, item, proj.UpdatedAt); ok {
+			desired[doc.itemID] = doc
+		}
+	}
+	if len(desired) == 0 {
+		return nil
+	}
 	return desired
+}
+
+func upsertSearchDocRow(ctx context.Context, exec dbExecutor, threadID string, doc searchDocRow) error {
+	_, err := exec.ExecContext(
+		ctx,
+		`INSERT INTO thread_search_docs (
+			thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(thread_id, item_id) DO UPDATE SET
+			project_id = excluded.project_id,
+			source = excluded.source,
+			msg_ordinal = excluded.msg_ordinal,
+			text = excluded.text,
+			text_lower = excluded.text_lower,
+			created_at = excluded.created_at
+		WHERE
+			thread_search_docs.project_id != excluded.project_id OR
+			thread_search_docs.source != excluded.source OR
+			thread_search_docs.msg_ordinal != excluded.msg_ordinal OR
+			thread_search_docs.text != excluded.text OR
+			thread_search_docs.text_lower != excluded.text_lower OR
+			thread_search_docs.created_at != excluded.created_at`,
+		threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
+	)
+	return err
 }
 
 func syncThreadSearchDocMessages(
@@ -221,10 +393,20 @@ func syncThreadSearchDocMessages(
 	proj domain.ThreadProjection,
 	messageIDs []domain.MessageID,
 ) error {
+	return syncThreadSearchDocItems(ctx, exec, proj, messageIDs, nil)
+}
+
+func syncThreadSearchDocItems(
+	ctx context.Context,
+	exec dbExecutor,
+	proj domain.ThreadProjection,
+	messageIDs []domain.MessageID,
+	turnItemIDs []domain.TurnItemID,
+) error {
 	if proj.Thread.DeletedAt != nil {
 		return syncThreadSearchDocs(ctx, exec, proj)
 	}
-	if len(messageIDs) == 0 {
+	if len(messageIDs) == 0 && len(turnItemIDs) == 0 {
 		return nil
 	}
 	threadID := string(proj.Thread.ID)
@@ -258,27 +440,44 @@ func syncThreadSearchDocMessages(
 			continue
 		}
 		doc := searchDocForMessage(projectID, idx, msg)
-		if _, err := exec.ExecContext(
-			ctx,
-			`INSERT INTO thread_search_docs (
-				thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(thread_id, item_id) DO UPDATE SET
-				project_id = excluded.project_id,
-				source = excluded.source,
-				msg_ordinal = excluded.msg_ordinal,
-				text = excluded.text,
-				text_lower = excluded.text_lower,
-				created_at = excluded.created_at
-			WHERE
-				thread_search_docs.project_id != excluded.project_id OR
-				thread_search_docs.source != excluded.source OR
-				thread_search_docs.msg_ordinal != excluded.msg_ordinal OR
-				thread_search_docs.text != excluded.text OR
-				thread_search_docs.text_lower != excluded.text_lower OR
-				thread_search_docs.created_at != excluded.created_at`,
-			threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.createdAt,
-		); err != nil {
+		if err := upsertSearchDocRow(ctx, exec, threadID, doc); err != nil {
+			return err
+		}
+	}
+
+	baseOrdinal := len(proj.Messages)
+	for _, itemID := range turnItemIDs {
+		idx := findTurnItemIndexFromEnd(proj.TurnItems, itemID)
+		if idx < 0 {
+			if _, err := exec.ExecContext(
+				ctx,
+				"DELETE FROM thread_search_docs WHERE thread_id = ? AND item_id = ?",
+				threadID, string(itemID),
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		item := proj.TurnItems[idx]
+		if !turnItemSearchFinalized(item) {
+			continue
+		}
+		ordinal := baseOrdinal + idx
+		if item.Ordinal > 0 {
+			ordinal = baseOrdinal + item.Ordinal
+		}
+		doc, ok := searchDocForTurnItem(projectID, ordinal, item, proj.UpdatedAt)
+		if hidden(item.RunID) || !ok {
+			if _, err := exec.ExecContext(
+				ctx,
+				"DELETE FROM thread_search_docs WHERE thread_id = ? AND item_id = ?",
+				threadID, string(item.ID),
+			); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := upsertSearchDocRow(ctx, exec, threadID, doc); err != nil {
 			return err
 		}
 	}

@@ -80,6 +80,13 @@ func (m Model) handleKeyMsg(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.prompt != nil {
 		return m.handlePromptKey(msg)
 	}
+	if m.timeline.FindOpen() {
+		timeline, cmd, handled := m.timeline.HandleFindKey(msg)
+		if handled {
+			m.timeline = timeline
+			return m, cmd
+		}
+	}
 	if id, ok := m.binding(keymap.Global, key); ok {
 		return m.run(id, SlashCommand{})
 	}
@@ -126,6 +133,9 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.closeSideChat()
 	case m.sidebarOverlaid():
 		return m.closeSidebarOverlay(), nil
+	case m.timeline.FindOpen():
+		m.timeline = m.timeline.CloseFind()
+		return m, nil
 	case m.prompt != nil && m.prompt.Editing():
 		next, cmd, _ := m.updatePrompt(tea.KeyPressMsg{Code: tea.KeyEscape})
 		return next, cmd

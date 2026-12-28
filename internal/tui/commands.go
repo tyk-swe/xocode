@@ -163,7 +163,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SidebarScrollUp, keymap.SidebarScrollDown:
 		return m.sidebarVisible()
-	case keymap.TranscriptToggleBlock, keymap.TranscriptInspectBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock:
+	case keymap.TranscriptToggleBlock, keymap.TranscriptInspectBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock, keymap.TranscriptFind:
 		return m.activeThreadID != "" && m.activeProj != nil && m.diff == nil
 	case keymap.SubagentsOpen:
 		return m.hasVisibleSubagents()
@@ -498,6 +498,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openHelp()
 	case keymap.Search:
 		return m.openSearch(sc.Raw)
+	case keymap.TranscriptFind:
+		return m.openFind(sc.Raw)
 	case keymap.Scratch:
 		return m.scratchDraft(sc.Raw)
 	case keymap.Snooze:

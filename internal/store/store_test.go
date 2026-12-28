@@ -5176,3 +5176,123 @@ func BenchmarkTraceSummaryStore(b *testing.B) {
 		}
 	})
 }
+
+func TestSearchDocsIndexesAllBlockTypesCapsPayloadAndBackfills(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := t.TempDir() + "/xocode.db"
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+
+	hugeTail := strings.Repeat("A", maxSearchDocBlockBytes+2048) + "BEYOND_CAP_TOKEN"
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:        tid,
+			ProjectID: pid,
+			Title:     "Full Block FTS5",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		Runs: []domain.Run{
+			{ID: runID, ThreadID: tid, Status: domain.RunStatusCompleted, RequestedAt: now, StartedAt: &now},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: "msg_user", ThreadID: tid, RunID: &runID, Role: domain.MessageRoleUser, Text: "Please inspect the logs", CreatedAt: now},
+			{ID: "msg_streaming", ThreadID: tid, RunID: &runID, Role: domain.MessageRoleAssistant, Text: "PARTIAL_STREAM_SECRET", Streaming: true, CreatedAt: now},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: "item_tool", Type: domain.TurnItemDynamicTool, ThreadID: tid, RunID: &runID, Ordinal: 1, Status: domain.TurnItemStatusCompleted, ToolName: "fetch_metrics", Output: "tool_unique_token_91", UpdatedAt: now},
+			{ID: "item_explored", Type: domain.TurnItemFileSearch, ThreadID: tid, RunID: &runID, Ordinal: 2, Status: domain.TurnItemStatusCompleted, ToolName: "Grep", Pattern: "find_me_pattern", FileResults: []domain.FileSearchResult{{FileName: "pkg/a.go", Line: 12, Preview: "explored_preview_token_92"}}, UpdatedAt: now},
+			{ID: "item_shell", Type: domain.TurnItemCommandExecution, ThreadID: tid, RunID: &runID, Ordinal: 3, Status: domain.TurnItemStatusCompleted, Command: "go test ./...", Output: "shell_output_token_93\n" + hugeTail, UpdatedAt: now},
+			{ID: "item_plan", Type: domain.TurnItemProposedPlan, ThreadID: tid, RunID: &runID, Ordinal: 4, Status: domain.TurnItemStatusCompleted, Title: "Migration Plan", Markdown: "plan_markdown_token_94", UpdatedAt: now},
+			{ID: "item_todos", Type: domain.TurnItemTodoList, ThreadID: tid, RunID: &runID, Ordinal: 5, Status: domain.TurnItemStatusCompleted, Steps: []domain.PlanStep{{Text: "todos_step_token_95", Status: "pending"}}, UpdatedAt: now},
+			{ID: "item_subagent", Type: domain.TurnItemSubagent, ThreadID: tid, RunID: &runID, Ordinal: 6, Status: domain.TurnItemStatusCompleted, Title: "Investigator", Prompt: "Check DB", Result: "subagent_result_token_96", UpdatedAt: now},
+			{ID: "item_running_shell", Type: domain.TurnItemCommandExecution, ThreadID: tid, RunID: &runID, Ordinal: 7, Status: domain.TurnItemStatusRunning, Command: "tail -f", Output: "RUNNING_UNFINALIZED_TOKEN", UpdatedAt: now},
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	assertFound := func(storeRef *Store, needle, wantID, wantSource string) {
+		t.Helper()
+		rows, err := storeRef.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+			ThreadListFilter: ThreadListFilter{ThreadID: tid},
+			Needle:           strings.ToLower(needle),
+			Limit:            10,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", needle, err)
+		}
+		if len(rows) != 1 || string(rows[0].MessageID) != wantID || rows[0].Source != wantSource {
+			t.Fatalf("SearchMessages(%q) = %+v, want item=%s source=%s", needle, rows, wantID, wantSource)
+		}
+	}
+	assertAbsent := func(storeRef *Store, needle string) {
+		t.Helper()
+		rows, err := storeRef.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+			ThreadListFilter: ThreadListFilter{ThreadID: tid},
+			Needle:           strings.ToLower(needle),
+			Limit:            10,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", needle, err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("expected %q to be absent from FTS5 index, got %+v", needle, rows)
+		}
+	}
+
+	assertFound(s, "tool_unique_token_91", "item_tool", "tool")
+	assertFound(s, "explored_preview_token_92", "item_explored", "explored")
+	assertFound(s, "shell_output_token_93", "item_shell", "shell")
+	assertFound(s, "plan_markdown_token_94", "item_plan", "plan")
+	assertFound(s, "todos_step_token_95", "item_todos", "todos")
+	assertFound(s, "subagent_result_token_96", "item_subagent", "subagent")
+	assertAbsent(s, "partial_stream_secret")
+	assertAbsent(s, "running_unfinalized_token")
+	assertAbsent(s, "beyond_cap_token")
+
+	var shellDocBytes int
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT LENGTH(CAST(text AS BLOB)) FROM thread_search_docs WHERE thread_id = ? AND item_id = 'item_shell'",
+		string(tid),
+	).Scan(&shellDocBytes); err != nil {
+		t.Fatalf("query shell doc bytes: %v", err)
+	}
+	if shellDocBytes > maxSearchDocBlockBytes {
+		t.Fatalf("shell doc byte length = %d, exceeds cap %d", shellDocBytes, maxSearchDocBlockBytes)
+	}
+
+	// Simulate a pre-v25 database: clear thread_search_docs and roll back schema_migrations to v24,
+	// then reopen to verify forward migration v25 backfills all block types without losing data.
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM thread_search_docs"); err != nil {
+		t.Fatalf("clear thread_search_docs: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 25"); err != nil {
+		t.Fatalf("delete schema_migrations >= 25: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen after simulated v24: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	assertFound(reopened, "tool_unique_token_91", "item_tool", "tool")
+	assertFound(reopened, "explored_preview_token_92", "item_explored", "explored")
+	assertFound(reopened, "shell_output_token_93", "item_shell", "shell")
+	assertFound(reopened, "plan_markdown_token_94", "item_plan", "plan")
+	assertFound(reopened, "todos_step_token_95", "item_todos", "todos")
+	assertFound(reopened, "subagent_result_token_96", "item_subagent", "subagent")
+}
