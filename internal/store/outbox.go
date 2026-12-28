@@ -307,6 +307,24 @@ func (s *OutboxStore) Retry(
 	)
 }
 
+func (s *OutboxStore) Expedite(
+	ctx context.Context,
+	threadID domain.ThreadID,
+	now time.Time,
+) error {
+	nowStr := formatTime(nowOrUTC(now))
+	if _, err := s.exec.ExecContext(
+		ctx,
+		`UPDATE outbox_effects
+		SET available_at = ?, updated_at = ?
+		WHERE thread_id = ? AND status = 'pending' AND available_at > ?`,
+		nowStr, nowStr, string(threadID), nowStr,
+	); err != nil {
+		return fmt.Errorf("outbox expedite (%s): %w", threadID, err)
+	}
+	return nil
+}
+
 func (s *OutboxStore) Fail(
 	ctx context.Context,
 	effectID domain.EffectID,

@@ -628,6 +628,20 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 
 	termStatus := cmp.Or(ev.TerminalStatus, domain.RunStatusCompleted)
 	rid := targetRun.ID
+	instanceID := cmp.Or(targetRun.ModelSelection.InstanceID, targetRun.ProviderInstanceID, change.proj.Thread.ProviderInstanceID)
+	recordPacerTerminal := func() {
+		if e.pacer == nil {
+			return
+		}
+		if termStatus == domain.RunStatusCompleted {
+			e.pacer.RecordRunCompleted(instanceID, rid, true, change.now)
+			return
+		}
+		if sig, ok := classifyProviderFailure(ev.Failure, change.now); ok {
+			e.pacer.RecordPressure(instanceID, sig, change.now)
+		}
+		e.pacer.RecordRunCompleted(instanceID, rid, false, change.now)
+	}
 	if termStatus == domain.RunStatusCompleted && e.hasHooksForEvent(ctx, change.proj, domain.HookEventStop) {
 		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
 			return err
@@ -644,6 +658,7 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 			Reason:                 ev.Reason,
 			HookContinueCheckpoint: !e.disableCheckpoints && e.checkpoints != nil,
 		})
+		recordPacerTerminal()
 		return nil
 	}
 	if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
@@ -659,6 +674,7 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 			Type:  domain.EffectCheckpointCapture,
 			RunID: &rid,
 		})
+		recordPacerTerminal()
 		return nil
 	}
 
@@ -674,12 +690,14 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		if err := e.transfersService.rebuildConversation(change, targetRun.ProviderInstanceID, historyWithout(*change.proj, rid)); err != nil {
 			return err
 		}
+		e.pacer.ReleaseRun(rid)
 		return scheduleOverflowRetry(change, *targetRun)
 	}
 
 	if err := e.policy.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
 		return err
 	}
+	recordPacerTerminal()
 	if lostConversation(ev.Failure) {
 		if err := restoreMergeBacks(change, []domain.RunID{rid}); err != nil {
 			return err
@@ -789,6 +807,7 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 	}
 	if active := e.policy.ActiveRun(change.proj); active != nil && active.Status != domain.RunStatusWaiting &&
 		(runsOnSession(change.proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
+		e.pacer.ReleaseRun(active.ID)
 		if e.sessions.isShuttingDown() {
 			reason := cmp.Or(ev.Reason, recoveryReason)
 			if err := settleRun(change, active.ID, runOutcome{

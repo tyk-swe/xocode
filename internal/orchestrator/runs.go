@@ -24,6 +24,7 @@ type Runs struct {
 	workspacesService        *Workspaces
 	interruptTimeout         time.Duration
 	leases                   *workspaceLeases
+	pacer                    *delegationPacer
 	recordPersistenceFailure func(error)
 	registry                 *provider.Registry
 	sessions                 *SessionManager

@@ -151,10 +151,27 @@ func (e *Runs) RecordEffectOutcome(ctx context.Context, outcome EffectOutcome) e
 }
 
 func (e *Runs) handleProviderTurnFailedCmd(ctx context.Context, cmd domain.ProviderTurnFailedCommand) (domain.CommandReceipt, error) {
-	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdProviderTurnFailed, func(change *threadChange) error {
-
+	var instanceID domain.ProviderInstanceID
+	receipt, err := e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdProviderTurnFailed, func(change *threadChange) error {
+		if run := findRun(change.proj, cmd.RunID); run != nil {
+			instanceID = run.ModelSelection.InstanceID
+			if instanceID == "" {
+				instanceID = run.ProviderInstanceID
+			}
+		}
+		if instanceID == "" {
+			instanceID = change.proj.Thread.ProviderInstanceID
+		}
 		return e.policy.DecideProviderTurnFailed(change, cmd)
 	})
+	if err == nil && e.pacer != nil {
+		now := e.now()
+		if sig, ok := classifyProviderFailure(&cmd.Failure, now); ok {
+			e.pacer.RecordPressure(instanceID, sig, now)
+		}
+		e.pacer.RecordRunCompleted(instanceID, cmd.RunID, false, now)
+	}
+	return receipt, err
 }
 
 func (p CommandPolicy) DecideProviderTurnFailed(change *threadChange, cmd domain.ProviderTurnFailedCommand) error {

@@ -18,6 +18,7 @@ type Threads struct {
 	health   context.Context
 	registry *provider.Registry
 	sessions *SessionManager
+	pacer    *delegationPacer
 	textGen  TitleTextGenerator
 }
 
@@ -385,10 +386,13 @@ func (p CommandPolicy) DecideThreadUnarchive(change *threadChange, cmd domain.Th
 }
 
 func (e *Threads) deleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
-
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
 		return e.policy.DecideThreadDelete(change, cmd)
 	})
+	if err == nil {
+		e.pacer.ReleaseThread(cmd.ThreadID)
+	}
+	return receipt, err
 }
 
 func (p CommandPolicy) DecideThreadDelete(change *threadChange, cmd domain.ThreadDeleteCommand) error {

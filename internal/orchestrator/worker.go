@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -61,6 +62,7 @@ type EffectWorker struct {
 	effectSettled               func(domain.ThreadID, domain.CommandID)
 	reportTerminalEffectFailure func(context.Context, domain.OutboxEffect, error) error
 	traceRecorder               trace.Recorder
+	pacer                       *delegationPacer
 	workerCount                 int
 	pollInterval                time.Duration
 
@@ -150,17 +152,31 @@ func (w *EffectWorker) registerStartCancel(threadID domain.ThreadID, runID domai
 	}
 }
 
+func (w *EffectWorker) ExpediteThread(threadID domain.ThreadID) {
+	if w == nil || threadID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = w.store.Outbox().Expedite(ctx, threadID, w.now())
+	w.Wake()
+}
+
 func (w *EffectWorker) CancelInFlightStart(threadID domain.ThreadID, runID domain.RunID) {
 	w.startMu.Lock()
 	entry := w.startCancels[threadID]
 	w.startMu.Unlock()
-	if entry == nil || entry.cancel == nil {
-		return
+	if entry != nil && entry.cancel != nil && (runID == "" || entry.runID == runID) {
+		entry.cancel()
 	}
-	if runID != "" && entry.runID != runID {
-		return
+	if w.pacer != nil {
+		if runID != "" {
+			w.pacer.RemoveWaiter(runID)
+		} else {
+			w.pacer.ReleaseThread(threadID)
+		}
 	}
-	entry.cancel()
+	w.ExpediteThread(threadID)
 }
 
 func (w *EffectWorker) Start(parentCtx context.Context) {
@@ -279,6 +295,13 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 		w.notePersistence(ctx, eff, err)
 		return true, nil
 	}
+	var pacerErr *pacerDeferError
+	if errors.As(execErr, &pacerErr) && ctx.Err() == nil {
+		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelWarn, execErr)
+		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, pacerErr.Error(), pacerErr.Delay, now)
+		w.notePersistence(ctx, eff, err)
+		return true, nil
+	}
 	if isRetryableEffectError(eff, execErr) && eff.AttemptCount < maxEffectRetryAttempts && ctx.Err() == nil {
 		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelWarn, execErr)
 		backoff := time.Duration(eff.AttemptCount) * 50 * time.Millisecond
@@ -302,13 +325,27 @@ func (w *EffectWorker) recordEffectSpan(eff domain.OutboxEffect, workerID string
 	}
 	cause := ""
 	errCode := ""
+	waitMs := 0.0
+	attrs := map[string]string{
+		"worker": workerID,
+	}
 	if err != nil {
 		cause = err.Error()
-		if errors.Is(err, errWorkspaceLeaseBusy) {
+		var pacerErr *pacerDeferError
+		switch {
+		case errors.As(err, &pacerErr):
+			errCode = string(pacerErr.Reason)
+			waitMs = float64(pacerErr.Delay) / float64(time.Millisecond)
+			attrs["pacer_reason"] = string(pacerErr.Reason)
+			attrs["pacer_state"] = string(pacerErr.State)
+			attrs["pacer_account"] = pacerErr.AccountKey
+			attrs["pacer_delay_ms"] = strconv.FormatInt(pacerErr.Delay.Milliseconds(), 10)
+			attrs["pacer_limit"] = strconv.Itoa(pacerErr.DelegatedLimit)
+		case errors.Is(err, errWorkspaceLeaseBusy):
 			errCode = "workspace_lease_busy"
-		} else if errors.Is(err, context.DeadlineExceeded) {
+		case errors.Is(err, context.DeadlineExceeded):
 			errCode = "deadline_exceeded"
-		} else if errors.Is(err, context.Canceled) {
+		case errors.Is(err, context.Canceled):
 			errCode = "canceled"
 		}
 	}
@@ -317,13 +354,12 @@ func (w *EffectWorker) recordEffectSpan(eff domain.OutboxEffect, workerID string
 		Kind:       "worker",
 		StartTime:  start,
 		DurationMs: float64(dur) / float64(time.Millisecond),
+		WaitMs:     waitMs,
 		Status:     status,
 		Level:      level,
 		ErrorCode:  errCode,
 		Cause:      cause,
-		Attributes: map[string]string{
-			"worker": workerID,
-		},
+		Attributes: attrs,
 	})
 }
 

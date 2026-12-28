@@ -54,6 +54,7 @@ type Engine struct {
 
 	sessions     *SessionManager
 	worker       *EffectWorker
+	pacer        *delegationPacer
 	stallTimeout time.Duration
 
 	health context.Context
@@ -109,6 +110,8 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	}
 	e.sessions = newSessionManager(e, cfg.Tools, cfg.SessionEnv)
 	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval, cfg.TraceRecorder)
+	e.pacer = newDelegationPacer(cfg.Registry, defaultPacerConfig(), e.worker.ExpediteThread)
+	e.worker.pacer = e.pacer
 	leases := newWorkspaceLeases(e.worker.Wake)
 	e.Projects = Projects{
 		commandExecutor: e.commandExecutor,
@@ -118,6 +121,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		health:          e.health,
 		registry:        cfg.Registry,
 		sessions:        e.sessions,
+		pacer:           e.pacer,
 		textGen:         cfg.TextGen,
 	}
 	e.Runs = Runs{
@@ -130,6 +134,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		workspacesService:        &e.Workspaces,
 		interruptTimeout:         interruptTimeout,
 		leases:                   leases,
+		pacer:                    e.pacer,
 		recordPersistenceFailure: e.recordPersistenceFailure,
 		registry:                 cfg.Registry,
 		sessions:                 e.sessions,
@@ -197,6 +202,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),
 		approvalWaiters:    make(map[domain.RuntimeRequestID]chan ToolApprovalResponse),
 		sessions:           e.sessions,
+		pacer:              e.pacer,
 		setupTimeout:       setupTimeout,
 		permissionRules:    cfg.PermissionRules,
 	}
