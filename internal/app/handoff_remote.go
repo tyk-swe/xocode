@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
@@ -248,15 +249,25 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 		}
 	}
 
-	selection, err := a.resolveSelection(ctx, &project, in.Bundle.ModelSelection)
+	selection, fallback, err := a.resolveSelectionWithFallback(ctx, &project, in.Bundle.ModelSelection)
 	if err != nil {
-		selection, err = a.resolveSelection(ctx, &project, domain.ModelSelection{})
+		requested := in.Bundle.ModelSelection
+		selection, fallback, err = a.resolveSelectionWithFallback(ctx, &project, domain.ModelSelection{})
 		if err != nil {
 			return domain.ThreadProjection{}, err
 		}
+		if fallback == nil && requested.InstanceID != "" && (requested.InstanceID != selection.InstanceID || requested.Model != selection.Model) {
+			fallback = &choices.ProviderFallback{
+				Requested:      requested.InstanceID,
+				RequestedModel: requested.Model,
+				Selected:       selection.InstanceID,
+				SelectedModel:  selection.Model,
+				Reason:         "unavailable on target server",
+			}
+		}
 	}
 
-	return a.engine.Transfers.ImportPortableThread(ctx, orchestrator.ImportPortableThreadInput{
+	proj, err := a.engine.Transfers.ImportPortableThread(ctx, orchestrator.ImportPortableThreadInput{
 		ProjectID:       project.ID,
 		Title:           in.Bundle.Title,
 		ModelSelection:  selection,
@@ -270,6 +281,17 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 		CreatedBy:       domain.ActorUser,
 		CreationSource:  domain.CreationSourceCLI,
 	})
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if notice := fallback.Notice(); notice != "" {
+		if recErr := a.engine.Threads.RecordSystemNotice(ctx, proj.Thread.ID, nil, "warning", notice); recErr == nil {
+			if updated, ok, getErr := a.engine.Threads.GetThreadProjection(ctx, proj.Thread.ID); getErr == nil && ok {
+				proj = updated
+			}
+		}
+	}
+	return proj, nil
 }
 
 func (a *App) resolveHandoffTargetProject(ctx context.Context, explicit, fallbackTitle string) (domain.Project, error) {

@@ -5854,6 +5854,9 @@ func TestCLIConfigGetAndSetFallbackAndModelVisibility(t *testing.T) {
 	if !strings.Contains(showOut, "Fallback Provider:  codex") || !strings.Contains(showOut, "Fallback Model:     mock-backup") {
 		t.Fatalf("expected fallback defaults in config show:\n%s", showOut)
 	}
+	if !strings.Contains(showOut, "claude visibility:") || !strings.Contains(showOut, "hidden_models=legacy-1,legacy-2") || !strings.Contains(showOut, "model_order=mock-first,mock-second") {
+		t.Fatalf("expected provider visibility rules in config show:\n%s", showOut)
+	}
 
 	mustRunCLI(t, homeDir, nil, "config", "set", "defaults.fallback_provider", "")
 	mustRunCLI(t, homeDir, nil, "config", "set", "providers.claude.hidden_models", "")
@@ -5862,6 +5865,167 @@ func TestCLIConfigGetAndSetFallbackAndModelVisibility(t *testing.T) {
 	}
 	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "providers.claude.hidden_models")); got != "" {
 		t.Fatalf("expected cleared hidden_models, got %q", got)
+	}
+}
+
+func TestCLIConfigGetParityWithSupportedKeysAndCompletion(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mustRunCLI(t, homeDir, nil, "config", "init")
+
+	items, _, _ := runComplete(t, homeDir, "config", "get", "")
+	getCandidates := completionValues(items)
+	if len(getCandidates) == 0 {
+		t.Fatal("expected non-empty config get completion candidates")
+	}
+
+	// Verify previously rejected key families and read-only keys are present and readable.
+	requiredKeys := []string{
+		"settlement.after_days",
+		"settlement.settle_on_pull_request_terminal",
+		"settlement.keep_threads_with_pull_requests",
+		"compaction.auto_compact_tokens",
+		"compaction.idle_mode",
+		"compaction.idle_lead_seconds",
+		"compaction.handoff_token_cap",
+		"notifications.enabled",
+		"notifications.method",
+		"notifications.only_when_unfocused",
+		"notifications.tmux_passthrough",
+		"notifications.on_complete",
+		"notifications.on_failure",
+		"notifications.on_prompt",
+		"server.host",
+		"server.port",
+		"server.tls_cert_file",
+		"server.tls_key_file",
+		"server.tailscale_serve",
+		"server.tailscale_serve_port",
+		"diagnostics.otlp_endpoint",
+		"diagnostics.keep_awake",
+		"diagnostics.prune_interval_hours",
+		"diagnostics.outbox_retention_hours",
+		"diagnostics.tool_payload_retention_days",
+		"text_generation.provider",
+		"text_generation.base_url",
+		"text_generation.api_key_env",
+		"text_generation.api_key_ref",
+		"text_generation.model",
+		"text_generation.models.default",
+		"text_generation.models.thread_title",
+		"text_generation.models.pr_guide",
+		"text_generation.models.commit",
+		"text_generation.models.branch",
+		"text_generation.models.pr_copy",
+		"mcp.bind_address",
+		"mcp.port",
+		"mcp.allow_local_webhooks",
+		"new_worktrees_start_from_origin",
+		"providers.claude.models",
+	}
+	for _, key := range requiredKeys {
+		if !slices.Contains(getCandidates, key) {
+			t.Fatalf("expected %q in config get completion candidates", key)
+		}
+	}
+
+	for _, key := range getCandidates {
+		if _, stderr, err := runCLI(t, homeDir, nil, "config", "get", key); err != nil {
+			t.Fatalf("config get %s failed: %v (stderr: %s)", key, err, stderr)
+		}
+		jsonOut, stderr, err := runCLI(t, homeDir, nil, "config", "get", key, "--json")
+		if err != nil {
+			t.Fatalf("config get %s --json failed: %v (stderr: %s)", key, err, stderr)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+			t.Fatalf("config get %s --json invalid JSON: %v\n%s", key, err, jsonOut)
+		}
+		if payload["key"] != key {
+			t.Fatalf("config get %s --json key = %v, want %s", key, payload["key"], key)
+		}
+	}
+
+	// Read-only keys must not be accepted by config set.
+	if _, _, err := runCLI(t, homeDir, nil, "config", "set", "new_worktrees_start_from_origin", "true"); err == nil {
+		t.Fatal("expected config set new_worktrees_start_from_origin to fail")
+	}
+	if _, _, err := runCLI(t, homeDir, nil, "config", "set", "providers.claude.models", "m1"); err == nil {
+		t.Fatal("expected config set providers.claude.models to fail")
+	}
+}
+
+func TestCLIFailoverWarningsForScheduleAndCopy(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newCLIRepo(t, "failover-cli")
+
+	primary := mock.New(mock.WithInstanceID("claude"))
+	fallback := mock.New(mock.WithInstanceID("codex"), mock.WithDefaultScript(mock.TurnScript{
+		TextDeltas: []string{"feat/failover-cli"},
+	}))
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Provider = "claude"
+	cfg.Defaults.Model = "mock-model-1"
+	cfg.Defaults.FallbackProvider = "codex"
+	cfg.Defaults.FallbackModel = "mock-model-2"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude": {Driver: domain.DriverClaude, DefaultModel: "mock-model-1"},
+		"codex":  {Driver: domain.DriverCodex, DefaultModel: "mock-model-1"},
+	}
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(primary, fallback))
+	ctx := t.Context()
+	proj, _, err := srv.App.EnsureProject(ctx, repo)
+	check.NoError(t, err, "ensure project")
+
+	future := time.Now().UTC().Add(time.Hour)
+	check.NoError(t, srv.App.Store().Usage().UpsertProviderQuota(ctx, domain.RateLimitSnapshot{
+		ProviderInstanceID: "claude",
+		Driver:             domain.DriverClaude,
+		LimitID:            "five_hour",
+		Windows:            []domain.QuotaWindow{{Name: "five_hour", UsedPercent: 100, ResetsAt: &future}},
+		UpdatedAt:          time.Now().UTC(),
+	}), "seed exhausted primary quota")
+
+	schedOut, schedErr, err := runCLI(t, homeDir, nil, "schedule", "create", "--project", string(proj.ID), "--title", "Warn check", "--prompt", "run", "--schedule", "1h")
+	check.NoError(t, err, "schedule create text")
+	if !strings.Contains(schedOut, "Created schedule") {
+		t.Fatalf("expected Created schedule in stdout, got:\n%s", schedOut)
+	}
+	if !strings.Contains(schedErr, "Warning:") || !strings.Contains(schedErr, "codex/mock-model-2") {
+		t.Fatalf("expected failover warning on stderr for schedule create, got:\n%s", schedErr)
+	}
+
+	schedJSON, _, err := runCLI(t, homeDir, nil, "schedule", "create", "--project", string(proj.ID), "--title", "Warn check json", "--prompt", "run", "--schedule", "1h", "--json")
+	check.NoError(t, err, "schedule create json")
+	var schedPayload struct {
+		ID             string `json:"scheduledTaskId"`
+		FallbackNotice string `json:"fallbackNotice"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(schedJSON), &schedPayload), "unmarshal schedule json")
+	if schedPayload.ID == "" || !strings.Contains(schedPayload.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected id and fallbackNotice in schedule create --json, got %+v", schedPayload)
+	}
+
+	copyOut, copyErr, err := runCLI(t, homeDir, nil, "git", "branch-name", "--project", string(proj.ID), "add failover warnings")
+	check.NoError(t, err, "git branch-name text")
+	if strings.TrimSpace(copyOut) == "" {
+		t.Fatal("expected generated branch name on stdout")
+	}
+	if !strings.Contains(copyErr, "Warning:") || !strings.Contains(copyErr, "codex/mock-model-2") {
+		t.Fatalf("expected failover warning on stderr for git branch-name, got:\n%s", copyErr)
+	}
+
+	copyJSON, _, err := runCLI(t, homeDir, nil, "git", "branch-name", "--project", string(proj.ID), "add failover warnings", "--json")
+	check.NoError(t, err, "git branch-name json")
+	var copyPayload app.CopyResult
+	check.NoError(t, json.Unmarshal([]byte(copyJSON), &copyPayload), "unmarshal copy json")
+	if !strings.Contains(copyPayload.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected fallbackNotice in git branch-name --json, got %+v", copyPayload)
 	}
 }
 

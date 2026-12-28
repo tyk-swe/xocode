@@ -173,15 +173,16 @@ See [Interactive TUI](./tui.md#customizing-keybindings) for `[tui]` keybindings,
 
 ```bash
 xocode config show
+xocode config get <key>
 xocode config init [--force]
 xocode config set <key> <value>
 ```
 
-`xocode config show` uses the running server's settings. When the server is stopped, it previews the settings and providers for your current shell. Provider configuration edits made through `xocode provider` or `xocode config set` reload the running server's provider registry live without restarting the server. If you change shell environment variables (such as `PATH` or API keys) that the background server inherits, let active work finish and run `xocode server restart` from the desired shell.
+`xocode config show` uses the running server's settings, including configured fallback defaults and per-provider model visibility rules (`hidden_models` and `model_order`). `xocode config get <key>` prints the effective value of any supported configuration key (add `--json` for structured output). When the server is stopped, both commands preview the settings and providers for your current shell. Provider configuration edits made through `xocode provider` or `xocode config set` reload the running server's provider registry live without restarting the server. If you change shell environment variables (such as `PATH` or API keys) that the background server inherits, let active work finish and run `xocode server restart` from the desired shell.
 
-Supported `config set` keys (also listed by `xocode config set --help`):
+Supported `config get` and `config set` keys (also listed by `xocode config set --help`):
 
-- `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
+- `defaults.provider`, `defaults.model`, `defaults.fallback_provider`, `defaults.fallback_model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
 - `tui.leader_key`, `tui.send_shortcut`, `tui.tool_call_visibility`
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
 - `compaction.auto_compact_tokens`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
@@ -191,7 +192,7 @@ Supported `config set` keys (also listed by `xocode config set --help`):
 - `text_generation.provider`, `text_generation.base_url`, `text_generation.api_key_env`, `text_generation.api_key_ref`, `text_generation.model`, `text_generation.models.<feature>`
 - `mcp.bind_address`, `mcp.port`, `mcp.allow_local_webhooks`
 - `db_path`, `custom_instructions`
-- `providers.<id>.default_model`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
+- `providers.<id>.default_model`, `providers.<id>.hidden_models`, `providers.<id>.model_order`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
 
 ## Project instructions
 

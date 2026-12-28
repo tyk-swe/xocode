@@ -399,6 +399,9 @@ func writePRResult(st *rootState, cmd *cobra.Command, action string, result forg
 		fmt.Fprintf(out, "Stopped watching pull request: %s\n", result.URL)
 		return nil
 	case "generate":
+		if strings.TrimSpace(result.FallbackNotice) != "" {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", result.FallbackNotice)
+		}
 		fmt.Fprintf(out, "Review guide for %s: %s\n", result.URL, cmp.Or(result.Outcome, "started"))
 		return nil
 	default:

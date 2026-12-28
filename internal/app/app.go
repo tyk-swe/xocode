@@ -816,7 +816,8 @@ func (a *App) ResolveModelSelection(
 	providerOverride domain.ProviderInstanceID,
 	modelOverride string,
 ) (domain.ModelSelection, error) {
-	return a.resolveSelection(context.Background(), project, domain.ModelSelection{InstanceID: providerOverride, Model: modelOverride})
+	selection, _, err := a.resolveSelectionWithFallback(context.Background(), project, domain.ModelSelection{InstanceID: providerOverride, Model: modelOverride})
+	return selection, err
 }
 
 func (a *App) probeCacheGeneration() uint64 {
@@ -1114,11 +1115,6 @@ func (a *App) usageQuotas() quotaLookup {
 	return a.store.Usage()
 }
 
-func (a *App) resolveSelection(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
-	selection, _, err := a.resolveSelectionWithFallback(ctx, project, explicit)
-	return selection, err
-}
-
 func (a *App) resolveSelectionWithFallback(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	effectiveProject := project
 	if project != nil && project.DefaultModelSelection == nil {
@@ -1131,7 +1127,7 @@ func (a *App) resolveSelectionWithFallback(ctx context.Context, project *domain.
 	}
 	opts := modelResolveOptions{
 		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
-		replaceHidden:      true,
+		replaceHidden:      strings.TrimSpace(explicit.Model) == "",
 	}
 	return resolveModelSelectionWithOptions(ctx, a.Config(), a.registry, a, a.usageQuotas(), effectiveProject, explicit, opts)
 }
@@ -1182,7 +1178,7 @@ const noAvailableProvidersErrMsg = "no enabled coding-agent providers are availa
 func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	return resolveModelSelectionWithOptions(ctx, cfg, reg, prober, nil, project, explicit, modelResolveOptions{
 		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
-		replaceHidden:      true,
+		replaceHidden:      strings.TrimSpace(explicit.Model) == "",
 	})
 }
 
@@ -1273,8 +1269,27 @@ func resolveModelSelectionWithOptions(
 	if opts.replaceHidden {
 		pcfg := cfg.Providers[selection.InstanceID]
 		if provider.IsModelHidden(selection.Model, pcfg.HiddenModels) {
+			requestedModel := selection.Model
 			probe := getPrimaryProbe()
-			selection.Model = provider.ReplaceHiddenModel(selection.Model, probe.Models, pcfg.HiddenModels)
+			replaced := provider.ReplaceHiddenModel(requestedModel, probe.Models, pcfg.HiddenModels)
+			if replaced == "" && !adapter.Driver().SpeaksACP() {
+				return domain.ModelSelection{}, nil, fmt.Errorf(
+					"all models for provider %q are hidden by providers.%s.hidden_models; unhide a model or specify one explicitly",
+					selection.InstanceID, selection.InstanceID,
+				)
+			}
+			selection.Model = replaced
+			if fallback == nil {
+				fallback = &choices.ProviderFallback{
+					Requested:      selection.InstanceID,
+					RequestedModel: requestedModel,
+					Selected:       selection.InstanceID,
+					SelectedModel:  replaced,
+					Reason:         "hidden by provider configuration",
+				}
+			} else {
+				fallback.SelectedModel = replaced
+			}
 		}
 	}
 

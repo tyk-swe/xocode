@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/textgen"
@@ -33,10 +34,11 @@ type CopyRequest struct {
 }
 
 type CopyResult struct {
-	Kind  CopyKind `json:"kind"`
-	Text  string   `json:"text,omitempty"`
-	Title string   `json:"title,omitempty"`
-	Body  string   `json:"body,omitempty"`
+	Kind           CopyKind `json:"kind"`
+	Text           string   `json:"text,omitempty"`
+	Title          string   `json:"title,omitempty"`
+	Body           string   `json:"body,omitempty"`
+	FallbackNotice string   `json:"fallbackNotice,omitempty"`
 }
 
 func (a *App) GenerateCopy(ctx context.Context, req CopyRequest) (CopyResult, error) {
@@ -44,10 +46,11 @@ func (a *App) GenerateCopy(ctx context.Context, req CopyRequest) (CopyResult, er
 	if err != nil {
 		return CopyResult{}, err
 	}
-	selection, err := a.fallbackSelectionForWorkspace(ctx, w)
+	selection, fallback, err := a.fallbackSelectionForWorkspace(ctx, w)
 	if err != nil {
 		return CopyResult{}, err
 	}
+	fallbackNotice := fallback.Notice()
 
 	switch req.Kind {
 	case CopyKindCommit:
@@ -59,7 +62,7 @@ func (a *App) GenerateCopy(ctx context.Context, req CopyRequest) (CopyResult, er
 		if err != nil {
 			return CopyResult{}, err
 		}
-		return CopyResult{Kind: CopyKindCommit, Text: msg}, nil
+		return CopyResult{Kind: CopyKindCommit, Text: msg, FallbackNotice: fallbackNotice}, nil
 	case CopyKindBranch:
 		source := strings.TrimSpace(req.Context)
 		if source == "" {
@@ -73,30 +76,34 @@ func (a *App) GenerateCopy(ctx context.Context, req CopyRequest) (CopyResult, er
 		if err != nil {
 			return CopyResult{}, err
 		}
-		return CopyResult{Kind: CopyKindBranch, Text: name}, nil
+		return CopyResult{Kind: CopyKindBranch, Text: name, FallbackNotice: fallbackNotice}, nil
 	case CopyKindPR:
-		prCopy, err := a.generatePRCopyForWorkspace(ctx, w, req.Base, req.Head)
+		diffContext, err := collectPRDiffContext(ctx, w.dir, req.Base, req.Head)
 		if err != nil {
 			return CopyResult{}, err
 		}
-		return CopyResult{Kind: CopyKindPR, Title: prCopy.Title, Body: prCopy.Body}, nil
+		prCopy, err := a.textGen.GeneratePRCopy(ctx, diffContext, selection)
+		if err != nil {
+			return CopyResult{}, err
+		}
+		return CopyResult{Kind: CopyKindPR, Title: prCopy.Title, Body: prCopy.Body, FallbackNotice: fallbackNotice}, nil
 	default:
 		return CopyResult{}, fmt.Errorf("unknown copy kind %q", req.Kind)
 	}
 }
 
-func (a *App) fallbackSelectionForWorkspace(ctx context.Context, w workspace) (domain.ModelSelection, error) {
+func (a *App) fallbackSelectionForWorkspace(ctx context.Context, w workspace) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	if w.thread.ID != "" {
-		return w.thread.ModelSelection, nil
+		return w.thread.ModelSelection, nil, nil
 	}
 	if a.Config().TextGeneration.IsConfigured() {
-		return domain.ModelSelection{}, nil
+		return domain.ModelSelection{}, nil, nil
 	}
-	return a.resolveSelection(ctx, &w.project, domain.ModelSelection{})
+	return a.resolveSelectionWithFallback(ctx, &w.project, domain.ModelSelection{})
 }
 
 func (a *App) generatePRCopyForWorkspace(ctx context.Context, w workspace, base, head string) (textgen.PRCopy, error) {
-	selection, err := a.fallbackSelectionForWorkspace(ctx, w)
+	selection, _, err := a.fallbackSelectionForWorkspace(ctx, w)
 	if err != nil {
 		return textgen.PRCopy{}, err
 	}

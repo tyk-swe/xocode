@@ -27,9 +27,10 @@ type Edit struct {
 }
 
 type Result struct {
-	Tasks   []domain.ScheduledTask `json:"tasks,omitempty"`
-	Task    *domain.ScheduledTask  `json:"task,omitempty"`
-	Deleted bool                   `json:"deleted,omitempty"`
+	Tasks          []domain.ScheduledTask `json:"tasks,omitempty"`
+	Task           *domain.ScheduledTask  `json:"task,omitempty"`
+	Deleted        bool                   `json:"deleted,omitempty"`
+	FallbackNotice string                 `json:"fallbackNotice,omitempty"`
 }
 
 func ParseSchedule(raw string) (domain.ScheduledTaskSchedule, error) {

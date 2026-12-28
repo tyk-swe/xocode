@@ -401,12 +401,11 @@ func completeDirectoryFlag(_ *cobra.Command, _ []string, _ string) ([]string, co
 func (s *rootState) configKeyCandidates(cmd *cobra.Command) []completionCandidate {
 	cfg, _ := s.completionConfig(cmd)
 	specs := configSetSpecs()
+	includeReadOnly := cmd.Name() == "get"
 	candidates := make([]completionCandidate, 0, len(specs)+16)
 	for _, spec := range specs {
-		if cmd.Name() == "get" {
-			if _, err := lookupConfigGet(cfg, spec.key); err != nil {
-				continue
-			}
+		if spec.readOnly && !includeReadOnly {
+			continue
 		}
 		candidates = append(candidates, completionCandidate{
 			value: spec.key,
@@ -419,6 +418,9 @@ func (s *rootState) configKeyCandidates(cmd *cobra.Command) []completionCandidat
 		provFields := providerConfigFieldSpecs()
 		for _, id := range providerIDs {
 			for _, pf := range provFields {
+				if pf.readOnly && !includeReadOnly {
+					continue
+				}
 				candidates = append(candidates, completionCandidate{
 					value: fmt.Sprintf("providers.%s.%s", id, pf.field),
 					desc:  fmt.Sprintf("Provider %s %s", id, strings.ReplaceAll(pf.field, "_", " ")),

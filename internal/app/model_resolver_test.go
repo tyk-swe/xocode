@@ -9,10 +9,13 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/scheduler"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
@@ -348,5 +351,337 @@ func TestWorkflowAgentLaunchFailsOverOnExhaustedQuota(t *testing.T) {
 	})
 	if !hasNotice {
 		t.Fatalf("expected fallback warning notice on workflow thread, got %+v", proj.TurnItems)
+	}
+}
+
+func TestProviderFallbackNoticeCoversSameProviderSubstitutions(t *testing.T) {
+	t.Parallel()
+
+	sameModel := (&choices.ProviderFallback{
+		Requested:      "claude",
+		RequestedModel: "mock-model-1",
+		Selected:       "claude",
+		SelectedModel:  "mock-model-1",
+		Reason:         "hidden by provider configuration",
+	}).Notice()
+	if sameModel != "" {
+		t.Fatalf("expected empty notice for identical provider and model, got %q", sameModel)
+	}
+
+	replaced := (&choices.ProviderFallback{
+		Requested:      "claude",
+		RequestedModel: "mock-model-1",
+		Selected:       "claude",
+		SelectedModel:  "mock-model-2",
+		Reason:         "hidden by provider configuration",
+	}).Notice()
+	if !strings.Contains(replaced, "claude/mock-model-1") || !strings.Contains(replaced, "hidden by provider configuration") || !strings.Contains(replaced, "claude/mock-model-2") {
+		t.Fatalf("unexpected same-provider model notice: %q", replaced)
+	}
+
+	acpSessionDefault := (&choices.ProviderFallback{
+		Requested:      "acp-agent",
+		RequestedModel: "hidden-model",
+		Selected:       "acp-agent",
+		SelectedModel:  "",
+		Reason:         "hidden by provider configuration",
+	}).Notice()
+	if !strings.Contains(acpSessionDefault, "acp-agent/hidden-model") || !strings.Contains(acpSessionDefault, "acp-agent") {
+		t.Fatalf("expected notice when ACP falls back to session default, got %q", acpSessionDefault)
+	}
+}
+
+func TestHiddenModelExplicitPreservedImplicitNotifiedAndAllHiddenErrors(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "hidden-notices")
+	initTestGitRepo(t, repoDir)
+
+	claude := mock.New(mock.WithInstanceID("claude"))
+	codex := mock.New(mock.WithInstanceID("codex"))
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Provider = "claude"
+	cfg.Defaults.Model = "mock-model-1"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude": {
+			Driver:       domain.DriverClaude,
+			DefaultModel: "mock-model-1",
+			HiddenModels: []string{"mock-model-1"},
+		},
+		"codex": {
+			Driver:       domain.DriverCodex,
+			DefaultModel: "mock-model-1",
+			HiddenModels: []string{"mock-model-1"},
+		},
+	}
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(claude, codex))
+	project := ensureProject(t, ctx, a, repoDir)
+
+	warningNotices := func(items []domain.TurnItem) []string {
+		var out []string
+		for _, item := range items {
+			if item.Type == domain.TurnItemSystemNotice && item.NoticeLevel == "warning" {
+				out = append(out, item.Text)
+			}
+		}
+		return out
+	}
+
+	implicitThread, err := a.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID: project.ID,
+		Title:     "Implicit hidden default",
+	})
+	check.NoError(t, err, "CreateThread implicit")
+	if implicitThread.Thread.ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("implicit thread model = %q, want mock-model-2", implicitThread.Thread.ModelSelection.Model)
+	}
+	if notices := warningNotices(implicitThread.TurnItems); len(notices) != 1 || !strings.Contains(notices[0], "hidden by provider configuration") {
+		t.Fatalf("expected 1 hidden-model warning on implicit CreateThread, got %v", notices)
+	}
+
+	explicitThread, err := a.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      project.ID,
+		Title:          "Explicit hidden model",
+		ModelSelection: domain.ModelSelection{InstanceID: "claude", Model: "mock-model-1"},
+	})
+	check.NoError(t, err, "CreateThread explicit")
+	if explicitThread.Thread.ModelSelection.Model != "mock-model-1" {
+		t.Fatalf("explicit thread model = %q, want mock-model-1 preserved", explicitThread.Thread.ModelSelection.Model)
+	}
+	if notices := warningNotices(explicitThread.TurnItems); len(notices) != 0 {
+		t.Fatalf("expected no warning for explicit hidden model, got %v", notices)
+	}
+
+	_, explicitSwitched, err := a.SwitchProvider(ctx, explicitThread.Thread.ID, domain.ModelSelection{
+		InstanceID: "codex",
+		Model:      "mock-model-1",
+	})
+	check.NoError(t, err, "SwitchProvider explicit hidden")
+	if explicitSwitched.InstanceID != "codex" || explicitSwitched.Model != "mock-model-1" {
+		t.Fatalf("explicit SwitchProvider = %+v, want codex/mock-model-1", explicitSwitched)
+	}
+
+	_, implicitSwitched, err := a.SwitchProvider(ctx, explicitThread.Thread.ID, domain.ModelSelection{
+		InstanceID: "claude",
+	})
+	check.NoError(t, err, "SwitchProvider implicit hidden")
+	if implicitSwitched.InstanceID != "claude" || implicitSwitched.Model != "mock-model-2" {
+		t.Fatalf("implicit SwitchProvider = %+v, want claude/mock-model-2", implicitSwitched)
+	}
+	switchedProj, found, err := a.GetThread(ctx, explicitThread.Thread.ID)
+	check.NoError(t, err, "GetThread after SwitchProvider")
+	if !found {
+		t.Fatal("expected thread after SwitchProvider")
+	}
+	if notices := warningNotices(switchedProj.TurnItems); len(notices) != 1 || !strings.Contains(notices[0], "hidden by provider configuration") {
+		t.Fatalf("expected 1 hidden-model warning after SwitchProvider, got %v", notices)
+	}
+
+	explicitFork, err := a.ForkThread(ctx, app.ForkInput{
+		SourceThreadID: explicitThread.Thread.ID,
+		Title:          "Explicit hidden fork",
+		ModelSelection: &domain.ModelSelection{InstanceID: "codex", Model: "mock-model-1"},
+	})
+	check.NoError(t, err, "ForkThread explicit hidden")
+	if explicitFork.Projection.Thread.ModelSelection.Model != "mock-model-1" {
+		t.Fatalf("explicit ForkThread model = %q, want mock-model-1", explicitFork.Projection.Thread.ModelSelection.Model)
+	}
+
+	implicitFork, err := a.ForkThread(ctx, app.ForkInput{
+		SourceThreadID: explicitThread.Thread.ID,
+		Title:          "Implicit hidden fork",
+		ModelSelection: &domain.ModelSelection{InstanceID: "codex"},
+	})
+	check.NoError(t, err, "ForkThread implicit hidden")
+	if implicitFork.Projection.Thread.ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("implicit ForkThread model = %q, want mock-model-2", implicitFork.Projection.Thread.ModelSelection.Model)
+	}
+	if notices := warningNotices(implicitFork.Projection.TurnItems); !slices.ContainsFunc(notices, func(s string) bool {
+		return strings.Contains(s, "codex/mock-model-1") && strings.Contains(s, "codex/mock-model-2")
+	}) {
+		t.Fatalf("expected hidden-model warning on forked thread, got %v", notices)
+	}
+
+	imported, err := a.ImportThreadHandoff(ctx, app.ImportThreadHandoffInput{
+		Project: string(project.ID),
+		Bundle: app.ThreadHandoffBundle{
+			Version:         1,
+			Title:           "Imported handoff",
+			ModelSelection:  domain.ModelSelection{InstanceID: "codex"},
+			RuntimeMode:     domain.RuntimeModeApprovalRequired,
+			InteractionMode: domain.InteractionModeDefault,
+		},
+	})
+	check.NoError(t, err, "ImportThreadHandoff")
+	if imported.Thread.ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("imported thread model = %q, want mock-model-2", imported.Thread.ModelSelection.Model)
+	}
+	if notices := warningNotices(imported.TurnItems); len(notices) != 1 || !strings.Contains(notices[0], "codex/mock-model-2") {
+		t.Fatalf("expected hidden-model warning on imported thread, got %v", notices)
+	}
+
+	allHiddenHome := t.TempDir()
+	allHiddenCfg := config.DefaultConfig(allHiddenHome)
+	allHiddenCfg.Defaults.Provider = "claude"
+	allHiddenCfg.Defaults.Model = "mock-model-1"
+	allHiddenCfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude": {
+			Driver:       domain.DriverClaude,
+			DefaultModel: "mock-model-1",
+			HiddenModels: []string{"mock-model-1", "mock-model-2"},
+		},
+	}
+	check.NoError(t, config.Save(allHiddenCfg), "Save all-hidden config")
+	allHiddenApp := openTestApp(t, ctx, app.WithHomeDir(allHiddenHome), app.WithExtraAdapters(mock.New(mock.WithInstanceID("claude"))))
+	allHiddenProj := ensureProject(t, ctx, allHiddenApp, repoDir)
+	if _, err := allHiddenApp.CreateThread(ctx, app.CreateThreadInput{ProjectID: allHiddenProj.ID, Title: "All hidden"}); err == nil || !strings.Contains(err.Error(), "hidden_models") {
+		t.Fatalf("expected actionable all-models-hidden error, got %v", err)
+	}
+}
+
+func TestSingleNoticeWhenProviderFallbackAndHiddenModelBothOccur(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "combined-fallback")
+	initTestGitRepo(t, repoDir)
+
+	unavailableClaude := &probeOverrideAdapter{
+		Adapter: mock.New(mock.WithInstanceID("claude")),
+		override: func(res provider.ProbeResult) provider.ProbeResult {
+			res.Available = false
+			res.Error = "binary missing"
+			return res
+		},
+	}
+	codex := mock.New(mock.WithInstanceID("codex"))
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude": {Driver: domain.DriverClaude, DefaultModel: "mock-model-1"},
+		"codex": {
+			Driver:       domain.DriverCodex,
+			DefaultModel: "mock-model-1",
+			HiddenModels: []string{"mock-model-1"},
+		},
+	}
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(unavailableClaude, codex))
+	project := ensureProject(t, ctx, a, repoDir)
+
+	created, err := a.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID: project.ID,
+		Title:     "Combined fallback",
+	})
+	check.NoError(t, err, "CreateThread combined")
+	if created.Thread.ModelSelection.InstanceID != "codex" || created.Thread.ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("combined selection = %+v, want codex/mock-model-2", created.Thread.ModelSelection)
+	}
+	var notices []string
+	for _, item := range created.TurnItems {
+		if item.Type == domain.TurnItemSystemNotice && item.NoticeLevel == "warning" {
+			notices = append(notices, item.Text)
+		}
+	}
+	if len(notices) != 1 || !strings.Contains(notices[0], "codex/mock-model-2") {
+		t.Fatalf("expected exactly 1 combined warning notice naming codex/mock-model-2, got %v", notices)
+	}
+}
+
+func TestNonThreadWorkflowsPropagateFallbackNotice(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "non-thread-failover")
+	initTestGitRepo(t, repoDir)
+
+	primary := mock.New(mock.WithInstanceID("claude"))
+	fallback := mock.New(mock.WithInstanceID("codex"), mock.WithDefaultScript(mock.TurnScript{
+		TextDeltas: []string{"feat/failover-branch"},
+	}))
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Provider = "claude"
+	cfg.Defaults.Model = "mock-model-1"
+	cfg.Defaults.FallbackProvider = "codex"
+	cfg.Defaults.FallbackModel = "mock-model-2"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude": {Driver: domain.DriverClaude, DefaultModel: "mock-model-1"},
+		"codex":  {Driver: domain.DriverCodex, DefaultModel: "mock-model-1"},
+	}
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	fakeForge := &fakeForgeClient{
+		prs: map[int]forge.PullRequestReadResult{
+			42: {
+				PullRequestIdentity: forge.PullRequestIdentity{
+					Host:       "github.com",
+					Repository: "acme/repo",
+					Number:     42,
+					URL:        "https://github.com/acme/repo/pull/42",
+				},
+				Title:     "Add failover notices",
+				State:     domain.PullRequestStateOpen,
+				HeadSHA:   "abc123",
+				DiffPatch: "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+			},
+		},
+	}
+
+	a := openTestApp(t, ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(primary, fallback), app.WithForgeClient(fakeForge))
+	project := ensureProject(t, ctx, a, repoDir)
+
+	future := time.Now().UTC().Add(time.Hour)
+	check.NoError(t, a.Store().Usage().UpsertProviderQuota(ctx, domain.RateLimitSnapshot{
+		ProviderInstanceID: "claude",
+		Driver:             domain.DriverClaude,
+		LimitID:            "five_hour",
+		Windows:            []domain.QuotaWindow{{Name: "five_hour", UsedPercent: 100, ResetsAt: &future}},
+		UpdatedAt:          time.Now().UTC(),
+	}), "seed exhausted primary quota")
+
+	schedRes, err := a.Schedule(ctx, scheduler.Request{
+		Action: "create",
+		Target: domain.WorkspaceTarget{ProjectID: project.ID},
+		Edit: scheduler.Edit{
+			Title:    "Failover schedule",
+			Prompt:   "check status",
+			Schedule: &domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: int64(time.Hour / time.Millisecond)},
+		},
+	})
+	check.NoError(t, err, "Schedule create")
+	if schedRes.Task == nil || schedRes.Task.ModelSelection.InstanceID != "codex" || schedRes.Task.ModelSelection.Model != "mock-model-2" {
+		t.Fatalf("unexpected scheduled task selection: %+v", schedRes.Task)
+	}
+	if !strings.Contains(schedRes.FallbackNotice, "usage limit reached") || !strings.Contains(schedRes.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected FallbackNotice on schedule create, got %q", schedRes.FallbackNotice)
+	}
+
+	copyRes, err := a.GenerateCopy(ctx, app.CopyRequest{
+		Target:  domain.WorkspaceTarget{ProjectID: project.ID},
+		Kind:    app.CopyKindBranch,
+		Context: "add failover notices",
+	})
+	check.NoError(t, err, "GenerateCopy")
+	if !strings.Contains(copyRes.FallbackNotice, "usage limit reached") || !strings.Contains(copyRes.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected FallbackNotice on GenerateCopy, got %q", copyRes.FallbackNotice)
+	}
+
+	prRes, err := a.PullRequest(ctx, forge.PRRequest{
+		Action: "generate",
+		Target: domain.WorkspaceTarget{ProjectID: project.ID},
+		PR:     "https://github.com/acme/repo/pull/42",
+	})
+	check.NoError(t, err, "PullRequest generate")
+	if !strings.Contains(prRes.FallbackNotice, "usage limit reached") || !strings.Contains(prRes.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected FallbackNotice on PullRequest generate, got %q", prRes.FallbackNotice)
 	}
 }

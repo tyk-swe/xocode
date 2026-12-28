@@ -26,6 +26,7 @@ func (a *App) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Res
 	if err != nil {
 		return scheduler.Result{}, err
 	}
+	var fallbackNotice string
 	edit := in.Edit
 	switch in.Action {
 	case "list":
@@ -47,10 +48,12 @@ func (a *App) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Res
 		if w.thread.ID != "" {
 			task.ModelSelection, task.RuntimeMode, task.InteractionMode = w.thread.ModelSelection, w.thread.RuntimeMode, w.thread.InteractionMode
 		} else {
-			task.ModelSelection, err = a.resolveSelection(ctx, &w.project, domain.ModelSelection{})
-			if err != nil {
-				return scheduler.Result{}, err
+			sel, fallback, selErr := a.resolveSelectionWithFallback(ctx, &w.project, domain.ModelSelection{})
+			if selErr != nil {
+				return scheduler.Result{}, selErr
 			}
+			task.ModelSelection = sel
+			fallbackNotice = fallback.Notice()
 		}
 	case "edit":
 	default:
@@ -61,5 +64,5 @@ func (a *App) Schedule(ctx context.Context, in scheduler.Request) (scheduler.Res
 		return scheduler.Result{}, err
 	}
 	saved, err := a.scheduler.SaveTask(ctx, prepared)
-	return scheduler.Result{Task: &saved}, err
+	return scheduler.Result{Task: &saved, FallbackNotice: fallbackNotice}, err
 }

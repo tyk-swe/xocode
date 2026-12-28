@@ -136,6 +136,9 @@ func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
 	if r.Stale {
 		writeField(&b, "Note", "Pull request updated since this view was opened")
 	}
+	if strings.TrimSpace(r.FallbackNotice) != "" {
+		writeField(&b, "Warning", r.FallbackNotice)
+	}
 	if len(r.Reruns) > 0 {
 		fmt.Fprintf(&b, "\nRerun checks\n")
 		for _, item := range r.Reruns {

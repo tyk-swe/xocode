@@ -46,7 +46,13 @@ func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
 		onSuccessUI: func(m Model, res scheduler.Result) (Model, tea.Cmd) {
 			if req.Action != "list" {
 				if res.Task != nil {
-					return m.details(res.Task.Title, formatScheduleTask(*res.Task)), nil
+					body := formatScheduleTask(*res.Task)
+					var toastCmd tea.Cmd
+					if res.FallbackNotice != "" {
+						body = "Warning: " + res.FallbackNotice + "\n\n" + body
+						toastCmd = m.setToast(toastInfo, res.FallbackNotice)
+					}
+					return m.details(res.Task.Title, body), toastCmd
 				}
 				return m.closeDialogs(), m.setToast(toastSuccess, "Schedule deleted")
 			}

@@ -513,26 +513,32 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 	})
 }
 
-func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	proj, err := a.loadThreadProjection(ctx, id)
 	if err != nil {
-		return domain.ModelSelection{}, err
+		return domain.ModelSelection{}, nil, err
 	}
 	project, _, err := a.engine.Projects.GetProject(ctx, proj.Thread.ProjectID)
 	if err != nil {
-		return domain.ModelSelection{}, err
+		return domain.ModelSelection{}, nil, err
 	}
 	explicit.InstanceID = cmp.Or(explicit.InstanceID, proj.Thread.ProviderInstanceID)
-	return a.resolveSelection(ctx, &project, explicit)
+	return a.resolveSelectionWithFallback(ctx, &project, explicit)
 }
 
 func (a *App) SwitchProvider(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (orchestrator.SwitchProviderResult, domain.ModelSelection, error) {
-	selection, err := a.threadSelection(ctx, id, explicit)
+	selection, fallback, err := a.threadSelection(ctx, id, explicit)
 	if err != nil {
 		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, err
 	}
 	res, err := a.engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdProviderSwitch), ModelSelection: selection})
-	return res, selection, err
+	if err != nil {
+		return res, selection, err
+	}
+	if notice := fallback.Notice(); notice != "" {
+		_ = a.engine.Threads.RecordSystemNotice(ctx, id, nil, "warning", notice)
+	}
+	return res, selection, nil
 }
 
 type ForkInput struct {
@@ -558,14 +564,30 @@ func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.For
 		CreatedBy:      domain.ActorUser,
 		CreationSource: input.Source,
 	}
+	var fallback *choices.ProviderFallback
 	if input.ModelSelection != nil {
-		selected, err := a.threadSelection(ctx, input.SourceThreadID, *input.ModelSelection)
+		selected, fb, err := a.threadSelection(ctx, input.SourceThreadID, *input.ModelSelection)
 		if err != nil {
 			return orchestrator.ForkThreadResult{}, err
 		}
 		cmd.ModelSelection = &selected
+		fallback = fb
 	}
-	return a.engine.Transfers.ForkThread(ctx, cmd)
+	res, err := a.engine.Transfers.ForkThread(ctx, cmd)
+	if err != nil {
+		return res, err
+	}
+	if notice := fallback.Notice(); notice != "" {
+		targetID := cmp.Or(res.TargetThreadID, res.Projection.Thread.ID)
+		if targetID != "" {
+			if recErr := a.engine.Threads.RecordSystemNotice(ctx, targetID, nil, "warning", notice); recErr == nil {
+				if updated, ok, getErr := a.engine.Threads.GetThreadProjection(ctx, targetID); getErr == nil && ok {
+					res.Projection = updated
+				}
+			}
+		}
+	}
+	return res, nil
 }
 
 func (a *App) MergeBackThread(ctx context.Context, id domain.ThreadID, runID *domain.RunID) (orchestrator.MergeBackResult, error) {

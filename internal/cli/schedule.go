@@ -116,7 +116,19 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 					return st.writeResult(cmd, res, "Deleted %s (%t)\n", req.ID, res.Deleted)
 				}
 				if st.asJSON {
+					if res.Task != nil && strings.TrimSpace(res.FallbackNotice) != "" {
+						return st.writeJSON(cmd, struct {
+							*domain.ScheduledTask
+							FallbackNotice string `json:"fallbackNotice,omitempty"`
+						}{
+							ScheduledTask:  res.Task,
+							FallbackNotice: res.FallbackNotice,
+						})
+					}
 					return st.writeJSON(cmd, res.Task)
+				}
+				if strings.TrimSpace(res.FallbackNotice) != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", res.FallbackNotice)
 				}
 				return writeScheduledTaskResult(cmd.OutOrStdout(), name, res.Task)
 			})
