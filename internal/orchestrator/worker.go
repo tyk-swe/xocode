@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -377,9 +378,36 @@ func classifyFailure(err error) domain.ProviderFailure {
 	retryable := false
 	return domain.ProviderFailure{
 		Class:     domain.FailureClassProviderError,
-		Message:   err.Error(),
+		Message:   formatWorkerFailureMessage(err),
 		Retryable: &retryable,
 	}
+}
+
+func formatWorkerFailureMessage(err error) string {
+	var missingErr *WorkspaceMissingError
+	if errors.As(err, &missingErr) {
+		if missingErr.Kind == WorkspaceTargetWorktree {
+			if missingErr.Path != "" {
+				return fmt.Sprintf("Thread worktree %q is missing or unreachable. Restore the worktree or start a new thread.", missingErr.Path)
+			}
+			return "Thread worktree is missing or unreachable. Restore the worktree or start a new thread."
+		}
+		if missingErr.ProjectID != "" {
+			if missingErr.Path != "" {
+				return fmt.Sprintf("Workspace folder %q is missing or unreachable. Reconnect the drive or run `xocode project relocate %s <new-path>`.", missingErr.Path, missingErr.ProjectID)
+			}
+			return fmt.Sprintf("Workspace folder is missing or unreachable. Reconnect the drive or run `xocode project relocate %s <new-path>`.", missingErr.ProjectID)
+		}
+		if missingErr.Path != "" {
+			return fmt.Sprintf("Workspace folder %q is missing or unreachable. Reconnect the drive or relocate the project.", missingErr.Path)
+		}
+		return "Workspace folder is missing or unreachable. Reconnect the drive or relocate the project."
+	}
+	var targetErr *InvalidRelocateTargetError
+	if errors.As(err, &targetErr) {
+		return targetErr.Detail()
+	}
+	return strings.TrimPrefix(strings.TrimSpace(err.Error()), "orchestrator: ")
 }
 
 func (w *EffectWorker) executeEffect(ctx context.Context, eff domain.OutboxEffect) error {

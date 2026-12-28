@@ -136,6 +136,10 @@ type fakeBackend struct {
 	startedWorkflows           []string
 	cancelledWorkflows         []domain.WorkflowRunID
 	addedProjects              []string
+	missingProjects            map[domain.ProjectID]bool
+	showProjectErr             error
+	relocateProjectErr         error
+	relocateProjectFn          func(orchestrator.RelocateProjectInput) (ProjectShowResult, error)
 	listWorkflowsCalls         int
 	archivedThreads            []domain.ThreadID
 	deletedThreads             []domain.ThreadID
@@ -643,6 +647,61 @@ func (f *fakeBackend) AddProject(_ context.Context, path string) (domain.Project
 	}
 	f.projects = append(f.projects, proj)
 	return proj, nil
+}
+
+func (f *fakeBackend) ShowProject(_ context.Context, projectID domain.ProjectID) (ProjectShowResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.showProjectErr != nil {
+		return ProjectShowResult{}, f.showProjectErr
+	}
+	for _, p := range f.projects {
+		if p.ID != projectID {
+			continue
+		}
+		if f.missingProjects[projectID] {
+			return ProjectShowResult{
+				Project:              p,
+				WorkspaceHealth:      WorkspaceHealthMissing,
+				MissingWorkspacePath: p.WorkspaceRoot,
+			}, nil
+		}
+		return ProjectShowResult{
+			Project:         p,
+			WorkspaceHealth: WorkspaceHealthReachable,
+		}, nil
+	}
+	return ProjectShowResult{}, orchestrator.ErrProjectNotFound
+}
+
+func (f *fakeBackend) RelocateProject(_ context.Context, input orchestrator.RelocateProjectInput) (ProjectShowResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.relocateProjectErr != nil {
+		return ProjectShowResult{}, f.relocateProjectErr
+	}
+	if f.relocateProjectFn != nil {
+		return f.relocateProjectFn(input)
+	}
+	newRoot := strings.TrimSpace(input.NewWorkspaceRoot)
+	if err := orchestrator.CheckRelocateTarget(newRoot); err != nil {
+		return ProjectShowResult{}, err
+	}
+	clean := filepath.Clean(newRoot)
+	for i := range f.projects {
+		if f.projects[i].ID != input.ProjectID {
+			continue
+		}
+		f.projects[i].WorkspaceRoot = clean
+		f.projects[i].TrustedRepoScripts = nil
+		f.projects[i].TrustedWorkflowTriggers = nil
+		delete(f.missingProjects, input.ProjectID)
+		return ProjectShowResult{
+			Project:         f.projects[i],
+			WorkspaceHealth: WorkspaceHealthReachable,
+		}, nil
+	}
+	return ProjectShowResult{}, orchestrator.ErrProjectNotFound
 }
 
 func (f *fakeBackend) GetThread(_ context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
@@ -11889,5 +11948,78 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 		if !strings.Contains(input.InitialMessage, "File "+file) {
 			t.Fatalf("missing file reference in %q", input.InitialMessage)
 		}
+	})
+}
+
+func TestMissingWorkspaceIndicatorsBannerAndInAppRelocate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("switcher marks missing project, home banner warns, and relocate form updates health and warns on trust reset", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.threads = map[domain.ThreadID]*domain.ThreadProjection{}
+		fb.projects[0].Title = "MovedApp"
+		fb.projects[0].WorkspaceRoot = "/missing/moved-app"
+		fb.projects[0].TrustedRepoScripts = &domain.RepoScriptTrust{ScriptsHash: "hash1", TrustedAt: time.Now().UTC()}
+		fb.projects[0].TrustedWorkflowTriggers = []string{"wf1"}
+		fb.missingProjects = map[domain.ProjectID]bool{fb.projects[0].ID: true}
+
+		m := bootWithOptions(t, fb, 120, 36)
+		defer m.Close()
+
+		assertScreen(t, m, []string{"Workspace missing", "/project relocate"}, nil)
+
+		m = sendKey(t, m, press('o', tea.ModCtrl))
+		assertScreen(t, m, []string{"MovedApp", "missing", "Relocate MovedApp"}, nil)
+
+		m = sendKey(t, m, press('r', tea.ModAlt))
+		if len(m.dialogs) == 0 || !strings.Contains(m.dialogs[len(m.dialogs)-1].Title(), "Relocate MovedApp") {
+			t.Fatalf("expected relocate form dialog open, got dialogs=%d", len(m.dialogs))
+		}
+
+		badDir := filepath.Join(t.TempDir(), "does-not-exist")
+		m = sendKey(t, m, press('u', tea.ModCtrl))
+		m = typeText(t, m, badDir)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if m.toastLevel != toastError || !strings.Contains(strings.ToLower(m.toastText), "does not exist") {
+			t.Fatalf("expected invalid destination error toast, got level=%v text=%q", m.toastLevel, m.toastText)
+		}
+		if strings.Contains(m.toastText, "xocode project relocate") || strings.Contains(m.toastText, "orchestrator:") {
+			t.Fatalf("invalid destination toast must not contain circular advice or raw prefix: %q", m.toastText)
+		}
+
+		newDir := t.TempDir()
+		m = sendKey(t, m, press(tea.KeyEscape))
+		m = typeText(t, m, "/project relocate "+newDir)
+		m = sendKey(t, m, press(tea.KeyEnter))
+
+		if m.toastLevel != toastWarn {
+			t.Fatalf("expected warning toast when trust cleared, got level=%v text=%q", m.toastLevel, m.toastText)
+		}
+		for _, want := range []string{"repo script", "workflow trigger", "xocode project trust " + string(fb.projects[0].ID)} {
+			if !strings.Contains(m.toastText, want) {
+				t.Fatalf("expected %q in relocation trust toast, got %q", want, m.toastText)
+			}
+		}
+		if got := m.findProject(fb.projects[0].ID).WorkspaceRoot; got != filepath.Clean(newDir) {
+			t.Fatalf("WorkspaceRoot after relocate = %q, want %q", got, filepath.Clean(newDir))
+		}
+		if m.isProjectWorkspaceMissing(*m.findProject(fb.projects[0].ID)) {
+			t.Fatalf("expected project health updated to reachable after relocate")
+		}
+		assertScreen(t, m, nil, []string{"Workspace missing"})
+	})
+
+	t.Run("opening a thread in a missing workspace project shows warning in thread header", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.projects[0].WorkspaceRoot = "/missing/thread-root"
+		fb.missingProjects = map[domain.ProjectID]bool{fb.projects[0].ID: true}
+
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = showThread(t, fb, m, func(*domain.ThreadProjection) {})
+		assertScreen(t, m, []string{"workspace missing", "/project relocate"}, nil)
 	})
 }

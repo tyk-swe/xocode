@@ -33,6 +33,7 @@ const (
 	DialogToggleGroup    = "alt+g"
 	DialogUndo           = "ctrl+z"
 	DialogRetry          = "alt+r"
+	DialogRelocate       = "alt+r"
 	DialogInspect        = "alt+i"
 )
 

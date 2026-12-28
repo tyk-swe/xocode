@@ -403,6 +403,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "policy_violation"
 			case errors.Is(err, orchestrator.ErrWorkspaceMissing):
 				result.Code = "workspace_missing"
+			case errors.Is(err, orchestrator.ErrInvalidRelocateTarget):
+				result.Code = "invalid_relocate_target"
 			case errors.Is(err, orchestrator.ErrProjectRelocateConflict):
 				result.Code = "project_relocate_conflict"
 			case errors.Is(err, os.ErrExist):

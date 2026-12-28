@@ -44,6 +44,9 @@ func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
 	m.resetDraftStateForProject(projectID)
 	m.recalculateLayout()
 	cmds := []tea.Cmd{closeSideCmd, scan, m.syncWorkspaceRoot(), m.loadWorkflowsCmd(projectID)}
+	if healthCmd := m.ensureProjectHealthCmd(projectID); healthCmd != nil {
+		cmds = append(cmds, healthCmd)
+	}
 	if wd := m.activeWorkspaceDir(); wd != "" {
 		cmds = append(cmds, m.loadGitStatusCmd(wd))
 	}

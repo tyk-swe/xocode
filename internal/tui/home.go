@@ -88,6 +88,9 @@ func (m Model) homeBanner(width int) string {
 		openKey := cmp.Or(m.registry().ShortcutFor(keymap.OpenProject), "/open")
 		return ui.Truncate(warning.Render("△ No project registered · /project add or "+openKey), width)
 	}
+	if project, missing := m.activeMissingProject(); missing {
+		return ui.Truncate(warning.Render("△ Workspace missing · /project relocate ("+oneLine(project.WorkspaceRoot)+")"), width)
+	}
 	active := m.activeProvider()
 	if active == nil {
 		if m.providersLoaded && len(m.providers) == 0 {
@@ -179,6 +182,9 @@ func (m Model) threadHeader(width int) string {
 	}
 	if archived {
 		left += " " + ui.Fg(m.palette.Warning).Render("[archived]")
+	}
+	if _, missing := m.activeMissingProject(); missing {
+		left += " " + ui.Fg(m.palette.Warning).Render("[workspace missing · /project relocate]")
 	}
 	if badge := goalPill(m.palette, m.activeGoal()); badge != "" {
 		left += " " + badge

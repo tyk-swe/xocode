@@ -130,6 +130,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 				return out.Value, orchestrator.ErrWorkspaceMissing
 			}
 			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrWorkspaceMissing, msg)
+		case "invalid_relocate_target":
+			msg := strings.TrimPrefix(out.Error, orchestrator.ErrInvalidRelocateTarget.Error()+": ")
+			if msg == orchestrator.ErrInvalidRelocateTarget.Error() {
+				return out.Value, orchestrator.ErrInvalidRelocateTarget
+			}
+			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrInvalidRelocateTarget, msg)
 		case "project_relocate_conflict":
 			msg := strings.TrimPrefix(out.Error, orchestrator.ErrProjectRelocateConflict.Error()+": ")
 			if msg == orchestrator.ErrProjectRelocateConflict.Error() {

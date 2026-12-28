@@ -195,7 +195,7 @@ var commands = []Command{
 	{ID: NavBack, Category: CategoryThread, Title: "Navigate back", Keys: []string{"alt+-", "ctrl+alt+left"}, SearchOnly: true},
 	{ID: NavForward, Category: CategoryThread, Title: "Navigate forward", Keys: []string{"alt+=", "ctrl+alt+right"}, SearchOnly: true},
 	{ID: ThreadWaiting, Category: CategoryThread, Title: "Next waiting thread", Leader: "w", Hint: "waiting", Keys: []string{"alt+w"}},
-	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]", SearchOnly: true},
+	{ID: ProjectAdd, Category: CategoryThread, Title: "Add or relocate a project directory", Slash: "project", Args: "add [path] | relocate [path]", SearchOnly: true},
 	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project instructions", Slash: "init", Args: "[--force]", SearchOnly: true},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "R", Hint: "rename", Slash: "rename", Args: "[title]", SearchOnly: true},
 	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle", SearchOnly: true},

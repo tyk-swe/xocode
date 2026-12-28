@@ -1126,8 +1126,8 @@ func TestRPCRelocateProjectAndWorkspaceMissingErrorCode(t *testing.T) {
 		ProjectID:        proj.ID,
 		NewWorkspaceRoot: filepath.Join(t.TempDir(), "nonexistent"),
 	})
-	if !errors.Is(err, orchestrator.ErrWorkspaceMissing) {
-		t.Fatalf("relocate to missing dir err = %v, want ErrWorkspaceMissing via workspace_missing RPC code", err)
+	if !errors.Is(err, orchestrator.ErrInvalidRelocateTarget) {
+		t.Fatalf("relocate to missing dir err = %v, want ErrInvalidRelocateTarget via invalid_relocate_target RPC code", err)
 	}
 
 	_, err = c.RelocateProject(ctx, orchestrator.RelocateProjectInput{

@@ -149,6 +149,7 @@ type Model struct {
 	statusRect   paneRect
 
 	projects         []domain.Project
+	projectHealth    map[domain.ProjectID]ProjectShowResult
 	threads          []domain.ThreadShell
 	archivedThreads  []domain.ThreadShell
 	providers        []provider.ProbeResult
@@ -759,9 +760,62 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, formatErrorWithContext("Add project failed", msg.err))
 		}
 		m.upsertProject(msg.project)
+		m.recordProjectHealth(ProjectShowResult{
+			Project:         msg.project,
+			WorkspaceHealth: WorkspaceHealthReachable,
+		})
 		m.initialProject = msg.project.ID
 		m, draftCmd := m.startDraft(msg.project.ID)
 		return m, tea.Batch(draftCmd, m.setToast(toastSuccess, "Added project "+cmp.Or(msg.project.Title, msg.project.WorkspaceRoot)))
+
+	case projectHealthLoadedMsg:
+		if msg.err != nil || msg.result.Project.ID == "" {
+			return m, nil
+		}
+		m.recordProjectHealth(msg.result)
+		m.bumpDomain(domainThreads | domainThreadProj)
+		m.recalculateLayout()
+		return m, nil
+
+	case projectsHealthLoadedMsg:
+		if len(msg.results) == 0 {
+			return m, nil
+		}
+		for _, res := range msg.results {
+			if res.Project.ID != "" {
+				m.recordProjectHealth(res)
+			}
+		}
+		m.bumpDomain(domainThreads | domainThreadProj)
+		m.recalculateLayout()
+		return m, nil
+
+	case projectRelocatedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Relocate project failed", msg.err))
+		}
+		m.upsertProject(msg.result.Project)
+		m.recordProjectHealth(msg.result)
+		m.bumpDomain(domainThreads | domainThreadProj)
+		m.recalculateLayout()
+		var cmds []tea.Cmd
+		cmds = append(cmds, m.syncWorkspaceRoot())
+		if msg.result.Project.ID == m.activeProjectID() {
+			cmds = append(cmds, m.loadWorkflowsCmd(msg.result.Project.ID))
+			if wd := m.activeWorkspaceDir(); wd != "" {
+				cmds = append(cmds, m.loadGitStatusCmd(wd))
+			}
+		}
+		name := cmp.Or(msg.result.Project.Title, string(msg.result.Project.ID))
+		moved := msg.oldRoot != msg.result.Project.WorkspaceRoot
+		repoTrustCleared := moved && msg.hadRepoTrust && msg.result.Project.TrustedRepoScripts == nil
+		workflowTrustCleared := moved && msg.hadWorkflowTrust && len(msg.result.Project.TrustedWorkflowTriggers) == 0
+		if repoTrustCleared || workflowTrustCleared {
+			cmds = append(cmds, m.setToast(toastWarn, formatRelocateTrustClearedToast(name, msg.result.Project.ID, repoTrustCleared, workflowTrustCleared)))
+		} else {
+			cmds = append(cmds, m.setToast(toastSuccess, "Relocated project "+name+" to "+msg.result.Project.WorkspaceRoot))
+		}
+		return m, tea.Batch(cmds...)
 
 	case workflowsLoadedMsg:
 		if msg.err != nil {
@@ -1065,6 +1119,9 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	}
 	if pid := m.activeProjectID(); pid != "" {
 		cmds = append(cmds, m.loadWorkflowsCmd(pid))
+	}
+	if healthCmd := m.loadAllProjectsHealthCmd(m.projects); healthCmd != nil {
+		cmds = append(cmds, healthCmd)
 	}
 	cmds = append(cmds, m.syncWorkspaceRoot())
 	if wd := m.activeWorkspaceDir(); wd != "" {
@@ -2222,6 +2279,69 @@ func (m *Model) upsertProject(project domain.Project) {
 		return
 	}
 	m.projects = append(slices.Clip(m.projects), project)
+}
+
+func (m *Model) recordProjectHealth(res ProjectShowResult) {
+	if res.Project.ID == "" {
+		return
+	}
+	next := make(map[domain.ProjectID]ProjectShowResult, len(m.projectHealth)+1)
+	for k, v := range m.projectHealth {
+		next[k] = v
+	}
+	next[res.Project.ID] = res
+	m.projectHealth = next
+}
+
+func (m Model) isProjectWorkspaceMissing(project domain.Project) bool {
+	if project.Scratch || project.ID == "" {
+		return false
+	}
+	res, ok := m.projectHealth[project.ID]
+	if !ok || res.WorkspaceHealth != WorkspaceHealthMissing {
+		return false
+	}
+	if res.Project.WorkspaceRoot != "" && project.WorkspaceRoot != "" && res.Project.WorkspaceRoot != project.WorkspaceRoot {
+		return false
+	}
+	return true
+}
+
+func (m Model) activeMissingProject() (domain.Project, bool) {
+	id := m.activeProjectID()
+	if id == "" {
+		return domain.Project{}, false
+	}
+	project := m.findProject(id)
+	if project == nil || !m.isProjectWorkspaceMissing(*project) {
+		return domain.Project{}, false
+	}
+	return *project, true
+}
+
+func (m Model) ensureProjectHealthCmd(projectID domain.ProjectID) tea.Cmd {
+	if projectID == "" {
+		return nil
+	}
+	project := m.findProject(projectID)
+	if project == nil || project.Scratch {
+		return nil
+	}
+	if cached, ok := m.projectHealth[projectID]; ok && cached.Project.WorkspaceRoot == project.WorkspaceRoot && cached.WorkspaceHealth != WorkspaceHealthUnknown {
+		return nil
+	}
+	return m.loadProjectHealthCmd(projectID)
+}
+
+func formatRelocateTrustClearedToast(name string, projectID domain.ProjectID, repoCleared, workflowCleared bool) string {
+	switch {
+	case repoCleared && workflowCleared:
+		return fmt.Sprintf("Relocated %s; repo script and workflow trigger trust cleared (run `xocode project trust %s`)", name, projectID)
+	case repoCleared:
+		return fmt.Sprintf("Relocated %s; repo script trust cleared (run `xocode project trust %s`)", name, projectID)
+	default:
+		return fmt.Sprintf("Relocated %s; workflow trigger trust cleared (run `xocode project trust %s`)", name, projectID)
+	}
 }
 
 func (m *Model) upsertWorkflow(workflow WorkflowOverview) {

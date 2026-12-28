@@ -12,6 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/service"
@@ -165,6 +166,21 @@ type (
 		project domain.Project
 		err     error
 	}
+	projectHealthLoadedMsg struct {
+		projectID domain.ProjectID
+		result    ProjectShowResult
+		err       error
+	}
+	projectsHealthLoadedMsg struct {
+		results []ProjectShowResult
+	}
+	projectRelocatedMsg struct {
+		oldRoot          string
+		hadRepoTrust     bool
+		hadWorkflowTrust bool
+		result           ProjectShowResult
+		err              error
+	}
 	diffLoadedMsg struct {
 		threadID  domain.ThreadID
 		source    diffSource
@@ -292,6 +308,86 @@ func (m Model) addProjectCmd(path string) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		proj, err := b.AddProject(ctx, path)
 		return projectAddedMsg{project: proj, err: err}
+	})
+}
+
+func (m Model) loadProjectHealthCmd(projectID domain.ProjectID) tea.Cmd {
+	if projectID == "" {
+		return nil
+	}
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.ShowProject(ctx, projectID)
+		return projectHealthLoadedMsg{projectID: projectID, result: res, err: err}
+	})
+}
+
+func (m Model) loadAllProjectsHealthCmd(projects []domain.Project) tea.Cmd {
+	ids := make([]domain.ProjectID, 0, len(projects))
+	for _, p := range projects {
+		if p.Scratch || p.ArchivedAt != nil || p.DeletedAt != nil || p.ID == "" {
+			continue
+		}
+		ids = append(ids, p.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		results := make([]ProjectShowResult, 0, len(ids))
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				break
+			}
+			res, err := b.ShowProject(ctx, id)
+			if err != nil {
+				continue
+			}
+			results = append(results, res)
+		}
+		return projectsHealthLoadedMsg{results: results}
+	})
+}
+
+func (m Model) relocateProjectToPathCmd(projectID domain.ProjectID, newPath string) tea.Cmd {
+	project := m.findProject(projectID)
+	if project == nil {
+		return m.setToast(toastError, "No active project to relocate")
+	}
+	expectedMissing := ""
+	if m.isProjectWorkspaceMissing(*project) {
+		expectedMissing = project.WorkspaceRoot
+	}
+	return m.relocateProjectCmd(
+		project.ID,
+		project.WorkspaceRoot,
+		newPath,
+		expectedMissing,
+		project.TrustedRepoScripts != nil,
+		len(project.TrustedWorkflowTriggers) > 0,
+	)
+}
+
+func (m Model) relocateProjectCmd(
+	projectID domain.ProjectID,
+	oldRoot string,
+	newPath string,
+	expectedMissing string,
+	hadRepoTrust bool,
+	hadWorkflowTrust bool,
+) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.RelocateProject(ctx, orchestrator.RelocateProjectInput{
+			ProjectID:                    projectID,
+			NewWorkspaceRoot:             newPath,
+			ExpectedMissingWorkspaceRoot: expectedMissing,
+		})
+		return projectRelocatedMsg{
+			oldRoot:          oldRoot,
+			hadRepoTrust:     hadRepoTrust,
+			hadWorkflowTrust: hadWorkflowTrust,
+			result:           res,
+			err:              err,
+		}
 	})
 }
 

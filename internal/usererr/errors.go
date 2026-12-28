@@ -123,14 +123,27 @@ func Format(surface Surface, err error) string {
 	}
 
 	var missingErr *orchestrator.WorkspaceMissingError
-	if errors.As(err, &missingErr) && strings.TrimSpace(missingErr.Path) != "" {
-		return fmt.Sprintf("Workspace folder %q is missing or unreachable. Reconnect the drive or run `xocode project relocate <project> <new-path>`.", missingErr.Path)
+	if errors.As(err, &missingErr) {
+		return formatWorkspaceMissingError(surface, missingErr)
 	}
 	if errors.Is(err, orchestrator.ErrWorkspaceMissing) {
-		if detail := stripInternalPrefixes(strings.TrimSpace(err.Error())); detail != "" {
+		if detail := stripWorkspaceMissingPrefix(strings.TrimSpace(err.Error())); detail != "" {
 			return detail
 		}
-		return "Workspace folder is missing or unreachable. Reconnect the drive or run `xocode project relocate <project> <new-path>`."
+		if surface == TUI {
+			return "Workspace folder is missing or unreachable. Reconnect the drive or run /project relocate."
+		}
+		return "Workspace folder is missing or unreachable. Reconnect the drive or relocate the project with `xocode project relocate`."
+	}
+	var targetErr *orchestrator.InvalidRelocateTargetError
+	if errors.As(err, &targetErr) {
+		return formatInvalidRelocateTargetError(targetErr)
+	}
+	if errors.Is(err, orchestrator.ErrInvalidRelocateTarget) {
+		if detail := stripInvalidRelocateTargetPrefix(strings.TrimSpace(err.Error())); detail != "" {
+			return detail
+		}
+		return "Target directory does not exist or is not a directory. Provide an existing directory and try again."
 	}
 	if errors.Is(err, orchestrator.ErrProjectRelocateConflict) {
 		if detail := stripInternalPrefixes(strings.TrimSpace(err.Error())); detail != "" {
@@ -314,6 +327,54 @@ func formatDoctorInternalError(surface Surface, raw string) (string, bool) {
 		return "Could not compact the database (" + detail + "). Check disk space and permissions, then press f to retry.", true
 	}
 	return "", false
+}
+
+func formatWorkspaceMissingError(surface Surface, missingErr *orchestrator.WorkspaceMissingError) string {
+	path := strings.TrimSpace(missingErr.Path)
+	if missingErr.Kind == orchestrator.WorkspaceTargetWorktree {
+		if path != "" {
+			return fmt.Sprintf("Thread worktree %q is missing or unreachable. Restore the worktree or start a new thread.", path)
+		}
+		return "Thread worktree is missing or unreachable. Restore the worktree or start a new thread."
+	}
+	var guidance string
+	switch {
+	case surface == TUI && missingErr.ProjectID != "":
+		guidance = fmt.Sprintf("Reconnect the drive, run /project relocate, or run `xocode project relocate %s <new-path>`.", missingErr.ProjectID)
+	case surface == TUI:
+		guidance = "Reconnect the drive or run /project relocate."
+	case missingErr.ProjectID != "":
+		guidance = fmt.Sprintf("Reconnect the drive or run `xocode project relocate %s <new-path>`.", missingErr.ProjectID)
+	default:
+		guidance = "Reconnect the drive or relocate the project with `xocode project relocate`."
+	}
+	if path != "" {
+		return fmt.Sprintf("Workspace folder %q is missing or unreachable. %s", path, guidance)
+	}
+	return "Workspace folder is missing or unreachable. " + guidance
+}
+
+func formatInvalidRelocateTargetError(targetErr *orchestrator.InvalidRelocateTargetError) string {
+	path := strings.TrimSpace(targetErr.Path)
+	if targetErr.NotDir {
+		return fmt.Sprintf("Target path %q is not a directory. Provide an existing directory and try again.", path)
+	}
+	if path != "" {
+		return fmt.Sprintf("Target directory %q does not exist or is unreachable. Check the path and provide an existing directory.", path)
+	}
+	return "Target directory does not exist. Provide an existing directory and try again."
+}
+
+func stripWorkspaceMissingPrefix(s string) string {
+	cleaned := strings.TrimPrefix(s, orchestrator.ErrWorkspaceMissing.Error()+": ")
+	cleaned = strings.TrimPrefix(cleaned, orchestrator.ErrWorkspaceMissing.Error())
+	return stripInternalPrefixes(cleaned)
+}
+
+func stripInvalidRelocateTargetPrefix(s string) string {
+	cleaned := strings.TrimPrefix(s, orchestrator.ErrInvalidRelocateTarget.Error()+": ")
+	cleaned = strings.TrimPrefix(cleaned, orchestrator.ErrInvalidRelocateTarget.Error())
+	return stripInternalPrefixes(cleaned)
 }
 
 func stripInternalPrefixes(s string) string {

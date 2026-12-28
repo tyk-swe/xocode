@@ -337,10 +337,27 @@ type DoctorReport struct {
 	Fix                  DoctorFixSummary           `json:"fix"`
 }
 
+type WorkspaceHealthStatus string
+
+const (
+	WorkspaceHealthUnknown   WorkspaceHealthStatus = ""
+	WorkspaceHealthReachable WorkspaceHealthStatus = "reachable"
+	WorkspaceHealthMissing   WorkspaceHealthStatus = "missing"
+)
+
+type ProjectShowResult struct {
+	Project              domain.Project
+	WorkspaceHealth      WorkspaceHealthStatus
+	MissingWorkspacePath string
+	WorkspaceHealthError string
+}
+
 type Backend interface {
 	WorkspaceOperations
 	LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error)
 	AddProject(ctx context.Context, path string) (domain.Project, error)
+	ShowProject(ctx context.Context, projectID domain.ProjectID) (ProjectShowResult, error)
+	RelocateProject(ctx context.Context, input orchestrator.RelocateProjectInput) (ProjectShowResult, error)
 	GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 	CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error)
 	MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error

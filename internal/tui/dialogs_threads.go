@@ -79,6 +79,9 @@ func (m Model) openSwitcher(preferredTab, query string) (Model, tea.Cmd) {
 	l := next.dialogs[top].(listDialog)
 	l.Select = l.WithQuery(query)
 	next.dialogs[top] = l
+	if healthCmd := next.loadAllProjectsHealthCmd(next.projects); healthCmd != nil {
+		return next, tea.Batch(cmd, healthCmd)
+	}
 	return next, cmd
 }
 
@@ -143,6 +146,15 @@ func (m Model) threadActions() []dialog.Action[intent] {
 	undo.Hidden = !m.canUndo()
 	undo.Tabs = tab
 
+	relocate := keyAction(keymap.DialogRelocate, "relocate", false, func(m Model, selected string) (Model, tea.Cmd) {
+		id := domain.ProjectID(strings.TrimPrefix(selected, "relocate:"))
+		if m.findProject(id) == nil {
+			return m, nil
+		}
+		return m.openRelocateProject(id)
+	})
+	relocate.Tabs = []string{projectsTab}
+
 	return []dialog.Action[intent]{
 		onThread(keymap.DialogActions, "actions", Model.openThreadActions),
 		matches,
@@ -153,6 +165,7 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		archived,
 		group,
 		undo,
+		relocate,
 	}
 }
 
@@ -214,6 +227,40 @@ func (m Model) openAddProject() (Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, m.addProjectCmd(path)
+		}
+	})
+	return m.pushDialog(form), cmd
+}
+
+func (m Model) openRelocateProject(projectID domain.ProjectID) (Model, tea.Cmd) {
+	project := m.findProject(projectID)
+	if project == nil {
+		return m, m.setToast(toastError, "No active project to relocate")
+	}
+	initial := project.WorkspaceRoot
+	if initial == "" {
+		initial, _ = os.Getwd()
+	}
+	expectedMissing := ""
+	if m.isProjectWorkspaceMissing(*project) {
+		expectedMissing = project.WorkspaceRoot
+	}
+	hadRepoTrust := project.TrustedRepoScripts != nil
+	hadWorkflowTrust := len(project.TrustedWorkflowTriggers) > 0
+	oldRoot := project.WorkspaceRoot
+	title := "Relocate project"
+	if project.Title != "" {
+		title = "Relocate " + oneLine(project.Title)
+	}
+	form, cmd := dialog.NewForm(m.palette, title, "relocate", []dialog.Field{
+		{Label: "New directory", Value: initial, Placeholder: "/path/to/project"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			path := strings.TrimSpace(values[0])
+			if path == "" {
+				return m, nil
+			}
+			return m, m.relocateProjectCmd(project.ID, oldRoot, path, expectedMissing, hadRepoTrust, hadWorkflowTrust)
 		}
 	})
 	return m.pushDialog(form), cmd
@@ -732,7 +779,8 @@ func (m Model) projectItems() []dialog.Item[intent] {
 		if project.ArchivedAt != nil || project.DeletedAt != nil {
 			continue
 		}
-		items = append(items, dialog.Item[intent]{
+		missing := m.isProjectWorkspaceMissing(project)
+		item := dialog.Item[intent]{
 			Key:         string(project.ID),
 			Tabs:        tab,
 			Title:       cmp.Or(project.Title, string(project.ID)),
@@ -741,7 +789,31 @@ func (m Model) projectItems() []dialog.Item[intent] {
 			Hint:        "new thread",
 			Current:     m.draftMode && project.ID == m.activeProjectID(),
 			Intent:      func(m Model) (Model, tea.Cmd) { return m.startDraft(project.ID) },
-		})
+		}
+		if missing {
+			item.Marker = "△"
+			item.MarkerColor = m.palette.Warning
+			item.Description = "missing · " + project.WorkspaceRoot
+			item.Keywords = "project missing unreachable relocate " + project.WorkspaceRoot
+			item.Hint = "missing · " + keymap.DialogRelocate + " relocate"
+		}
+		items = append(items, item)
+		if missing {
+			projectID := project.ID
+			projectName := cmp.Or(project.Title, string(project.ID))
+			items = append(items, dialog.Item[intent]{
+				Key:         "relocate:" + string(projectID),
+				Tabs:        tab,
+				Title:       "Relocate " + projectName + "…",
+				Description: "Update moved directory for " + project.WorkspaceRoot,
+				Keywords:    "project relocate missing " + projectName + " " + project.WorkspaceRoot,
+				Hint:        "/project relocate",
+				Marker:      "↳",
+				MarkerColor: m.palette.Warning,
+				KeepOpen:    true,
+				Intent:      func(m Model) (Model, tea.Cmd) { return m.openRelocateProject(projectID) },
+			})
+		}
 	}
 	if cwd, err := os.Getwd(); err == nil && cwd != "" {
 		cleanCwd := filepath.Clean(cwd)

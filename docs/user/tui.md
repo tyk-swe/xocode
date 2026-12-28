@@ -162,7 +162,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/new [title]` | Start a new thread, optionally with a title |
 | `/worktree [branch] [base]` | Start a new thread in an isolated Git worktree |
 | `/threads [query]`, `/sessions`, `/open`, `/search [query]` | Switch thread or project, or search conversations |
-| `/project add [path]` | Add a project directory |
+| `/project add [path]`, `/project relocate [path]` | Add a project directory or relocate the active project to a new path |
 | `/init [--force]` | Initialize `AGENTS.md` project rules |
 | `/rename [title]` | Rename the thread |
 | `/retitle` | Regenerate thread title |

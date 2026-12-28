@@ -368,6 +368,32 @@ func (c *UI) AddProject(ctx context.Context, path string) (domain.Project, error
 	return rpc.UIAddProject.Invoke(ctx, c, absolute(path))
 }
 
+func (c *UI) ShowProject(ctx context.Context, projectID domain.ProjectID) (tui.ProjectShowResult, error) {
+	res, err := c.Client.ShowProject(ctx, projectID)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tui.ProjectShowResult{
+		Project:              res.Project,
+		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
+		MissingWorkspacePath: res.MissingWorkspacePath,
+		WorkspaceHealthError: res.WorkspaceHealthError,
+	}, nil
+}
+
+func (c *UI) RelocateProject(ctx context.Context, input orchestrator.RelocateProjectInput) (tui.ProjectShowResult, error) {
+	res, err := c.Client.RelocateProject(ctx, input)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tui.ProjectShowResult{
+		Project:              res.Project,
+		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
+		MissingWorkspacePath: res.MissingWorkspacePath,
+		WorkspaceHealthError: res.WorkspaceHealthError,
+	}, nil
+}
+
 func (c *UI) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	return rpc.UIGetThread.Invoke(ctx, c, threadID)
 }

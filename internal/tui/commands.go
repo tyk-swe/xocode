@@ -1184,6 +1184,17 @@ func (m Model) handleProjectCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if len(sc.Args) == 0 {
 		return m.openAddProject()
 	}
+	if strings.EqualFold(sc.Args[0], "relocate") {
+		projectID := m.activeProjectID()
+		if projectID == "" {
+			return m, m.setToast(toastError, "No active project to relocate")
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sc.Raw), sc.Args[0]))
+		if target == "" {
+			return m.openRelocateProject(projectID)
+		}
+		return m, m.relocateProjectToPathCmd(projectID, target)
+	}
 	target := strings.TrimSpace(sc.Raw)
 	if strings.EqualFold(sc.Args[0], "add") {
 		target = strings.TrimSpace(strings.TrimPrefix(target, sc.Args[0]))

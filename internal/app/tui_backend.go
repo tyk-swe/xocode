@@ -48,6 +48,31 @@ func (b *TUIBackend) AddProject(ctx context.Context, path string) (domain.Projec
 	return proj, err
 }
 
+func (b *TUIBackend) ShowProject(ctx context.Context, projectID domain.ProjectID) (tui.ProjectShowResult, error) {
+	res, err := b.app.ShowProject(ctx, projectID)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tuiProjectShowResult(res), nil
+}
+
+func (b *TUIBackend) RelocateProject(ctx context.Context, input orchestrator.RelocateProjectInput) (tui.ProjectShowResult, error) {
+	res, err := b.app.RelocateProject(ctx, input)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tuiProjectShowResult(res), nil
+}
+
+func tuiProjectShowResult(res ProjectShowResult) tui.ProjectShowResult {
+	return tui.ProjectShowResult{
+		Project:              res.Project,
+		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
+		MissingWorkspacePath: res.MissingWorkspacePath,
+		WorkspaceHealthError: res.WorkspaceHealthError,
+	}
+}
+
 func (b *TUIBackend) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	return b.app.loadThreadProjection(ctx, threadID)
 }

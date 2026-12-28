@@ -38,7 +38,11 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if err != nil {
 		return err
 	}
-	if err := CheckWorkspaceReachable(cwd); err != nil {
+	targetKind := WorkspaceTargetProjectRoot
+	if strings.TrimSpace(proj.Thread.WorktreePath) != "" {
+		targetKind = WorkspaceTargetWorktree
+	}
+	if err := CheckWorkspaceReachableFor(cwd, proj.Thread.ProjectID, targetKind); err != nil {
 		return err
 	}
 	releaseLease, acquired := w.leases.TryAcquireShared(cwd)

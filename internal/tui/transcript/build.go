@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 const awaited = "…"
@@ -433,7 +435,8 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:
-		return Failure{Message: ui.SanitizeText(cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error"))}, true
+		raw := cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error")
+		return Failure{Message: ui.SanitizeText(usererr.Format(usererr.TUI, errors.New(raw)))}, true
 	case domain.TurnItemRunInterruptRequest:
 		return Notice{Text: "The provider did not confirm the stop"}, item.UnresponsiveAt != nil
 	case domain.TurnItemCheckpoint, domain.TurnItemRunInterruptResult:

@@ -1687,3 +1687,19 @@ func TestStreamingShellIncrementalDoesNotRewrapPrefix(t *testing.T) {
 		t.Fatalf("toggling shell block appears to re-wrap full output: allocs at 500 lines = %.0f, at 3000 lines = %.0f", toggleSmall, toggleLarge)
 	}
 }
+
+func TestTurnItemErrorStripsInternalOrchestratorPrefix(t *testing.T) {
+	t.Parallel()
+	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
+		item("err_1", domain.TurnItemError, func(it *domain.TurnItem) {
+			it.Status = domain.TurnItemStatusFailed
+			it.Failure = &domain.ProviderFailure{
+				Class:   domain.FailureClassProviderError,
+				Message: `orchestrator: workspace folder is unreachable: "/moved/app" is missing`,
+			}
+		}),
+	}}, 100, 20)
+
+	view := plain(m)
+	assertShows(t, view, []string{`"/moved/app" is missing`}, []string{"orchestrator:"})
+}
