@@ -18,6 +18,7 @@ var (
 	ErrForkUnsupported         = errors.New("provider does not support native thread fork")
 	ErrSessionStopped          = errors.New("provider session stopped")
 	ErrNativeThreadUnavailable = errors.New("provider conversation is no longer available")
+	ErrNativeSessionNotFound   = errors.New("provider native session not found")
 	ErrContextLengthExceeded   = errors.New("provider context length exceeded")
 	ErrThreadInUse             = errors.New("provider native thread is in use")
 	ErrInterruptTimeout        = errors.New("provider did not confirm turn interrupt in time")
@@ -115,14 +116,43 @@ type ModelCatalog struct {
 }
 
 type NativeSessionInfo struct {
-	SessionID string `json:"sessionId"`
-	Cwd       string `json:"cwd,omitempty"`
-	Title     string `json:"title,omitempty"`
-	UpdatedAt string `json:"updatedAt,omitempty"`
+	ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId,omitempty"`
+	Driver             domain.ProviderDriverKind `json:"driver,omitempty"`
+	SessionID          string                    `json:"sessionId"`
+	Cwd                string                    `json:"cwd,omitempty"`
+	GitRoot            string                    `json:"gitRoot,omitempty"`
+	ProjectID          domain.ProjectID          `json:"projectId,omitempty"`
+	ProjectTitle       string                    `json:"projectTitle,omitempty"`
+	Title              string                    `json:"title,omitempty"`
+	UpdatedAt          string                    `json:"updatedAt,omitempty"`
+	TranscriptPath     string                    `json:"transcriptPath,omitempty"`
 }
 
 type NativeSessionLister interface {
 	ListNativeSessions(ctx context.Context, cwd string) ([]NativeSessionInfo, error)
+}
+
+type ImportedMessage struct {
+	ExternalID string             `json:"externalId,omitempty"`
+	Role       domain.MessageRole `json:"role"`
+	Text       string             `json:"text"`
+	Timestamp  time.Time          `json:"timestamp,omitempty"`
+}
+
+type NativeSessionTranscript struct {
+	SessionID      string            `json:"sessionId"`
+	Cwd            string            `json:"cwd,omitempty"`
+	GitRoot        string            `json:"gitRoot,omitempty"`
+	Title          string            `json:"title,omitempty"`
+	Model          string            `json:"model,omitempty"`
+	UpdatedAt      string            `json:"updatedAt,omitempty"`
+	TranscriptPath string            `json:"transcriptPath,omitempty"`
+	Fingerprint    string            `json:"fingerprint,omitempty"`
+	Messages       []ImportedMessage `json:"messages,omitempty"`
+}
+
+type NativeSessionTranscriptReader interface {
+	ReadNativeSessionTranscript(ctx context.Context, sessionID string) (NativeSessionTranscript, error)
 }
 
 type AuthMethodInfo struct {

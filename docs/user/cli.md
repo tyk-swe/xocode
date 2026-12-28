@@ -106,7 +106,7 @@ xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--attach <path>]... [-f <file>]
                                            [--wait=false | --output-only] [-q]
 xocode thread list [--project <id|path>] [--all | --archived] [--tag <name>]... [--hide-tag <name>]...
-xocode thread sessions --provider <id> [--project <id|path>] [--cwd <dir>]
+xocode thread sessions [--provider <id>] [--project <id|path>] [--cwd <dir>]
 xocode thread import <native-session-id> --provider <id> [--project <id|path>] [--cwd <dir>] [--title <title>] [--model <id>] [--mode <runtime-mode>] [--interaction <default|plan>]
 xocode thread open <thread-id>
 xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived | --all] [--limit <n>] [--offset <n>]

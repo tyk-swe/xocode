@@ -140,6 +140,9 @@ func (c *Client) ImportNativeSession(ctx context.Context, in app.ImportNativeSes
 	if req.Project != "" {
 		req.Project = projectQuery(req.Project)
 	}
+	if req.FallbackProject != "" {
+		req.FallbackProject = projectQuery(req.FallbackProject)
+	}
 	if req.Cwd != "" {
 		req.Cwd = absolute(req.Cwd)
 	}

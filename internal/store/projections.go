@@ -735,6 +735,42 @@ func (s *ProjectionStore) ListAllProjections(ctx context.Context) ([]domain.Thre
 	)
 }
 
+func (s *ProjectionStore) FindByNativeSession(
+	ctx context.Context,
+	instanceID domain.ProviderInstanceID,
+	driver domain.ProviderDriverKind,
+	nativeSessionID string,
+) (domain.ThreadProjection, bool, error) {
+	needle := strings.TrimSpace(nativeSessionID)
+	if needle == "" {
+		return domain.ThreadProjection{}, false, nil
+	}
+	candidates, err := queryRows(
+		ctx, s.exec, "projection store find by native session",
+		scanJSON[domain.ThreadProjection](nil),
+		"SELECT projection_json FROM thread_projections WHERE deleted_at IS NULL AND instr(projection_json, ?) > 0 ORDER BY updated_at DESC",
+		needle,
+	)
+	if err != nil {
+		return domain.ThreadProjection{}, false, err
+	}
+	for _, proj := range candidates {
+		for _, pt := range proj.ProviderThreads {
+			if pt.NativeThreadRef == nil || pt.NativeThreadRef.NativeID != needle {
+				continue
+			}
+			if driver != "" && pt.Driver != driver {
+				continue
+			}
+			if instanceID != "" && pt.ProviderInstanceID != instanceID {
+				continue
+			}
+			return proj, true, nil
+		}
+	}
+	return domain.ThreadProjection{}, false, nil
+}
+
 type TraceProjectionFilter struct {
 	ProjectID domain.ProjectID
 	Since     *time.Time

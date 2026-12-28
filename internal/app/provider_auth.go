@@ -91,6 +91,11 @@ func applyProviderIsolationEnv(p config.ProviderInstanceConfig, envMap map[strin
 			}
 			sessionStoreKey = provider.ResolveCodexSessionStoreKey(p.ConfigDir, "", envMap)
 		}
+	case domain.DriverPi:
+		if dir := provider.ExpandPath(p.ConfigDir); dir != "" {
+			envMap["PI_CODING_AGENT_DIR"] = dir
+		}
+		sessionStoreKey = provider.ResolvePiSessionStoreKey(p.ConfigDir, envMap)
 	}
 	return envMap, sessionStoreKey, nil
 }

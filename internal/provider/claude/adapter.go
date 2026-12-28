@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/transcript"
 )
 
 type Config struct {
@@ -55,12 +57,42 @@ func NewAdapter(cfg Config) *Adapter {
 	return &Adapter{cfg: cfg}
 }
 
-var _ provider.ProviderAdapter = (*Adapter)(nil)
+var (
+	_ provider.ProviderAdapter               = (*Adapter)(nil)
+	_ provider.NativeSessionLister           = (*Adapter)(nil)
+	_ provider.NativeSessionTranscriptReader = (*Adapter)(nil)
+)
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverClaude }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 func (a *Adapter) NativeSessionStoreKey() string         { return a.cfg.SessionStoreKey }
+
+func (a *Adapter) transcriptRoot() string {
+	dir := provider.ExpandPath(provider.LookupEnvSlice(a.cfg.Env, "CLAUDE_CONFIG_DIR"))
+	if dir == "" {
+		dir = strings.TrimSpace(a.cfg.SessionStoreKey)
+	}
+	if dir == "" {
+		dir = provider.DefaultClaudeConfigDir()
+	}
+	return filepath.Join(dir, "projects")
+}
+
+func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provider.NativeSessionInfo, error) {
+	sessions, err := transcript.Scan(ctx, domain.DriverClaude, a.transcriptRoot(), cwd, transcript.DefaultBudget())
+	if err != nil {
+		return nil, err
+	}
+	for i := range sessions {
+		sessions[i].ProviderInstanceID = a.cfg.InstanceID
+	}
+	return sessions, nil
+}
+
+func (a *Adapter) ReadNativeSessionTranscript(ctx context.Context, sessionID string) (provider.NativeSessionTranscript, error) {
+	return transcript.ReadTranscript(ctx, domain.DriverClaude, a.transcriptRoot(), sessionID, transcript.DefaultBudget())
+}
 
 func (a *Adapter) resolvedEnv(ctx context.Context) ([]string, error) {
 	if a.cfg.EnvResolver != nil {
