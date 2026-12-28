@@ -17,6 +17,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/trace"
 )
 
@@ -68,7 +69,7 @@ func (a *App) TraceSummary(ctx context.Context, in TraceSummaryInput) (TraceSumm
 	if err != nil {
 		return TraceSummary{}, err
 	}
-	summary := BuildTraceSummary(projections, in.Since)
+	summary := buildTraceSummary(projections, in.Since)
 	if a.traceSink != nil {
 		_ = a.traceSink.Flush(ctx)
 	}
@@ -118,31 +119,88 @@ func BuildOfflineTraceSummary(homeDir string, since *time.Time) TraceSummary {
 	}
 }
 
-func (a *App) loadTraceProjections(ctx context.Context, in TraceSummaryInput) ([]domain.ThreadProjection, error) {
+func (a *App) loadTraceProjections(ctx context.Context, in TraceSummaryInput) ([]store.TraceProjection, error) {
 	if in.ThreadID != "" {
-		proj, found, err := a.store.Projections().Get(ctx, in.ThreadID)
+		proj, found, err := a.store.Projections().GetTraceProjection(ctx, in.ThreadID)
 		if err != nil || !found {
 			return nil, err
 		}
-		return []domain.ThreadProjection{proj}, nil
+		return []store.TraceProjection{proj}, nil
 	}
-	all, err := a.store.Projections().ListAllProjections(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if in.ProjectID == "" {
-		return all, nil
-	}
-	var filtered []domain.ThreadProjection
-	for _, p := range all {
-		if p.Thread.ProjectID == in.ProjectID {
-			filtered = append(filtered, p)
+	return a.store.Projections().ListTraceProjections(ctx, store.TraceProjectionFilter{
+		ProjectID: in.ProjectID,
+		Since:     in.Since,
+	})
+}
+
+func traceProjectionFromDomain(proj domain.ThreadProjection) store.TraceProjection {
+	runs := make([]store.TraceRun, len(proj.Runs))
+	for i, run := range proj.Runs {
+		runs[i] = store.TraceRun{
+			ID:                 run.ID,
+			ProviderInstanceID: run.ProviderInstanceID,
+			ModelSelection:     store.TraceModelSelection{Model: run.ModelSelection.Model},
+			Status:             run.Status,
+			ExecutedModel:      run.ExecutedModel,
+			RequestedAt:        run.RequestedAt,
+			StartedAt:          run.StartedAt,
+			CompletedAt:        run.CompletedAt,
 		}
 	}
-	return filtered, nil
+	attempts := make([]store.TraceRunAttempt, len(proj.Attempts))
+	for i, att := range proj.Attempts {
+		attempts[i] = store.TraceRunAttempt{
+			ID:    att.ID,
+			RunID: att.RunID,
+		}
+	}
+	turns := make([]store.TraceProviderTurn, len(proj.ProviderTurns))
+	for i, pt := range proj.ProviderTurns {
+		var usage *store.TraceTokenUsage
+		if pt.TokenUsage != nil {
+			usage = &store.TraceTokenUsage{
+				InputTokens:  pt.TokenUsage.InputTokens,
+				OutputTokens: pt.TokenUsage.OutputTokens,
+			}
+		}
+		turns[i] = store.TraceProviderTurn{
+			RunAttemptID: pt.RunAttemptID,
+			TokenUsage:   usage,
+		}
+	}
+	items := make([]store.TraceTurnItem, len(proj.TurnItems))
+	for i, item := range proj.TurnItems {
+		items[i] = store.TraceTurnItem{
+			ID:          item.ID,
+			Type:        item.Type,
+			RunID:       item.RunID,
+			Status:      item.Status,
+			ToolName:    item.ToolName,
+			StartedAt:   item.StartedAt,
+			CompletedAt: item.CompletedAt,
+		}
+	}
+	return store.TraceProjection{
+		Thread: store.TraceThread{
+			ID:        proj.Thread.ID,
+			ProjectID: proj.Thread.ProjectID,
+		},
+		Runs:          runs,
+		Attempts:      attempts,
+		ProviderTurns: turns,
+		TurnItems:     items,
+	}
 }
 
 func BuildTraceSummary(projections []domain.ThreadProjection, since *time.Time) TraceSummary {
+	slim := make([]store.TraceProjection, len(projections))
+	for i, proj := range projections {
+		slim[i] = traceProjectionFromDomain(proj)
+	}
+	return buildTraceSummary(slim, since)
+}
+
+func buildTraceSummary(projections []store.TraceProjection, since *time.Time) TraceSummary {
 	summary := TraceSummary{
 		GeneratedAt: time.Now().UTC(),
 		ByProvider:  []ProviderLatencySummary{},
@@ -231,7 +289,7 @@ func BuildTraceSummary(projections []domain.ThreadProjection, since *time.Time) 
 			if item.RunID != nil && !includedRuns[*item.RunID] {
 				continue
 			}
-			name := toolSummaryName(item)
+			name := toolSummaryName(item.Type, item.ToolName)
 			if name == "" {
 				continue
 			}
@@ -291,8 +349,8 @@ func BuildTraceSummary(projections []domain.ThreadProjection, since *time.Time) 
 	return summary
 }
 
-func toolSummaryName(item domain.TurnItem) string {
-	switch item.Type {
+func toolSummaryName(itemType domain.TurnItemType, toolName string) string {
+	switch itemType {
 	case domain.TurnItemCommandExecution:
 		return "command"
 	case domain.TurnItemFileRead:
@@ -304,7 +362,7 @@ func toolSummaryName(item domain.TurnItem) string {
 	case domain.TurnItemFileChange:
 		return "file_change"
 	case domain.TurnItemDynamicTool:
-		return cmp.Or(strings.TrimSpace(item.ToolName), "dynamic_tool")
+		return cmp.Or(strings.TrimSpace(toolName), "dynamic_tool")
 	default:
 		return ""
 	}
@@ -453,7 +511,7 @@ func (a *App) ExportTracesOTLP(ctx context.Context, in TraceSummaryInput, endpoi
 	return TraceExportResult{Endpoint: endpoint, ExportedSpans: len(spans)}, nil
 }
 
-func buildOTLPSpans(projections []domain.ThreadProjection, since *time.Time) []otlpSpan {
+func buildOTLPSpans(projections []store.TraceProjection, since *time.Time) []otlpSpan {
 	var spans []otlpSpan
 	for _, proj := range projections {
 		traceID := deterministicHexID(string(proj.Thread.ID), 16)
@@ -496,7 +554,7 @@ func buildOTLPSpans(projections []domain.ThreadProjection, since *time.Time) []o
 			if !ok {
 				continue
 			}
-			name := toolSummaryName(item)
+			name := toolSummaryName(item.Type, item.ToolName)
 			if name == "" {
 				continue
 			}

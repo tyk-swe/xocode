@@ -532,6 +532,18 @@ CREATE INDEX IF NOT EXISTS idx_thread_attachments_thread
 		name:    "thread_projections_maintenance_indexes",
 		run:     migrateProjectionMaintenanceIndexes,
 	},
+	{
+		version: 24,
+		name:    "thread_projections_trace_indexes",
+		sql: `
+CREATE INDEX IF NOT EXISTS idx_projections_trace_updated
+	ON thread_projections (updated_at DESC, thread_id ASC)
+	WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_projections_trace_project_updated
+	ON thread_projections (project_id, updated_at DESC, thread_id ASC)
+	WHERE deleted_at IS NULL;
+`,
+	},
 }
 
 func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
