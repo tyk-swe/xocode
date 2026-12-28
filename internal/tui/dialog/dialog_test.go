@@ -690,3 +690,134 @@ func BenchmarkSelectMatchRows(b *testing.B) {
 		}
 	}
 }
+
+func TestSelectMultiSelectStateTransitionsAndRendering(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 100, Height: 30}
+
+	var singleChosen string
+	var multiChosen []string
+	items := []Item[string]{
+		{Key: "t1", Category: "Active", Title: "Alpha thread", Tabs: []string{"threads"}, Intent: "open:t1"},
+		{Key: "toggle", Category: "Active", Title: "Group toggle", Tabs: []string{"threads"}, NoMultiSelect: true, Intent: "toggle"},
+		{Key: "t2", Category: "Active", Title: "Beta thread", Tabs: []string{"threads"}, Intent: "open:t2"},
+		{Key: "disabled", Category: "Active", Title: "Disabled thread", Tabs: []string{"threads"}, Disabled: true, Intent: "disabled"},
+		{Key: "t3", Category: "Settled", Title: "Alpha settled", Tabs: []string{"threads"}, Intent: "open:t3"},
+		{Key: "p1", Title: "Project one", Tabs: []string{"projects"}, Intent: "open:p1"},
+	}
+
+	sel, _ := NewSelectWithConfig(SelectConfig[string]{
+		Palette:         ui.Dark(),
+		Title:           "Switch",
+		Width:           Large,
+		Items:           items,
+		Tabs:            []Tab{{Key: "threads", Label: "Threads"}, {Key: "projects", Label: "Projects"}},
+		Tab:             "threads",
+		MultiSelect:     true,
+		MultiSelectTabs: []string{"threads"},
+		Actions: []Action[string]{
+			{
+				Key:   "alt+m",
+				Label: "actions",
+				Tabs:  []string{"threads"},
+				Intent: func(selected string) string {
+					singleChosen = selected
+					return "single:" + selected
+				},
+				MultiIntent: func(selected []string) string {
+					multiChosen = slices.Clone(selected)
+					return "multi:" + strings.Join(selected, ",")
+				},
+			},
+		},
+	})
+
+	var cur Dialog[string] = sel
+
+	_, _, res := cur.Update(tea.KeyPressMsg{Code: 'm', Mod: tea.ModAlt}, screen)
+	if !res.Chosen || res.Intent != "single:t1" || singleChosen != "t1" {
+		t.Fatalf("with zero selected, expected single action on cursor t1, got res=%+v single=%q", res, singleChosen)
+	}
+	if plain := ansi.Strip(cur.Panel(screen).Content); strings.Contains(plain, "[✓]") || strings.Contains(plain, "selected)") {
+		t.Fatalf("zero selection should not render selection markers or count:\n%s", plain)
+	}
+
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModAlt}, screen)
+	curSel := cur.(Select[string])
+	if !slices.Equal(curSel.SelectedKeys(), []string{"t1"}) {
+		t.Fatalf("after alt+s toggle, selected = %v, want [t1]", curSel.SelectedKeys())
+	}
+
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModAlt}, screen)
+	curSel = cur.(Select[string])
+	if !slices.Equal(curSel.SelectedKeys(), []string{"t1"}) {
+		t.Fatalf("NoMultiSelect row must not be selected, got %v", curSel.SelectedKeys())
+	}
+
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModAlt}, screen)
+	curSel = cur.(Select[string])
+	if !slices.Equal(curSel.SelectedKeys(), []string{"t1", "t2", "t3"}) {
+		t.Fatalf("range select should select t1, t2, t3 while skipping toggle/disabled/headers, got %v", curSel.SelectedKeys())
+	}
+
+	plain := ansi.Strip(cur.Panel(screen).Content)
+	if !strings.Contains(plain, "Switch (3 selected)") {
+		t.Fatalf("expected header to show selected count:\n%s", plain)
+	}
+	if !strings.Contains(plain, "[✓]") {
+		t.Fatalf("expected rendered rows to show [✓] marker:\n%s", plain)
+	}
+
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: 'm', Mod: tea.ModAlt}, screen)
+	if !res.Chosen || res.Intent != "multi:t1,t2,t3" || !slices.Equal(multiChosen, []string{"t1", "t2", "t3"}) {
+		t.Fatalf("expected MultiIntent with [t1 t2 t3], got res=%+v multi=%v", res, multiChosen)
+	}
+
+	cur, _, res = cur.Update(tea.KeyPressMsg{Code: tea.KeyEscape}, screen)
+	if res.Close {
+		t.Fatalf("first esc with non-empty selection should clear selection instead of closing")
+	}
+	if cur.(Select[string]).SelectedCount() != 0 {
+		t.Fatalf("expected esc to clear selection, got %d", cur.(Select[string]).SelectedCount())
+	}
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: tea.KeyEscape}, screen)
+	if !res.Close {
+		t.Fatalf("second esc with empty selection should close dialog")
+	}
+
+	for _, r := range "Alpha" {
+		cur, _, _ = cur.Update(tea.KeyPressMsg{Code: r, Text: string(r)}, screen)
+	}
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 'l', Mod: tea.ModAlt}, screen)
+	curSel = cur.(Select[string])
+	if !slices.Equal(curSel.SelectedKeys(), []string{"t1", "t3"}) {
+		t.Fatalf("select-all on filtered rows should select [t1 t3], got %v", curSel.SelectedKeys())
+	}
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 'l', Mod: tea.ModAlt}, screen)
+	if cur.(Select[string]).SelectedCount() != 0 {
+		t.Fatalf("second alt+l should deselect visible rows, got %v", cur.(Select[string]).SelectedKeys())
+	}
+
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 'l', Mod: tea.ModAlt}, screen)
+	cur, _, _ = cur.Update(tea.KeyPressMsg{Code: 'c', Mod: tea.ModAlt}, screen)
+	if cur.(Select[string]).SelectedCount() != 0 {
+		t.Fatalf("alt+c should clear selection, got %v", cur.(Select[string]).SelectedKeys())
+	}
+
+	curSel = sel
+	curSel = curSel.toggleCurrentSelection()
+	curSel = curSel.WithItems(items[1:])
+	if curSel.SelectedCount() != 0 {
+		t.Fatalf("WithItems should prune removed keys from selection, got %v", curSel.SelectedKeys())
+	}
+
+	var tabCur Dialog[string] = sel
+	tabCur, _, _ = tabCur.Update(tea.KeyPressMsg{Code: tea.KeyTab}, screen)
+	tabCur, _, _ = tabCur.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModAlt}, screen)
+	if tabCur.(Select[string]).SelectedCount() != 0 {
+		t.Fatalf("projects tab must not allow multi-selection, got %v", tabCur.(Select[string]).SelectedKeys())
+	}
+}

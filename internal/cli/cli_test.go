@@ -6128,3 +6128,128 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		}
 	})
 }
+
+func TestCLIThreadTriageVariadicCommands(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "variadic-triage")
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+	serveTest(t, home, app.WithExtraAdapters(adapter))
+
+	createThread := func(title string) string {
+		t.Helper()
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+		out := mustRunCLI(t, home, adapters, "thread", "start", "hi", "--project", repo, "--provider", "mock", "--title", title, "--json")
+		var res struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(out), &res), "parse created thread")
+		return string(res.Thread.ID)
+	}
+
+	id1 := createThread("Batch one")
+	id2 := createThread("Batch two")
+	id3 := createThread("Batch three")
+
+	singleArchiveJSON := mustRunCLI(t, home, adapters, "thread", "archive", id1, "--json")
+	var singleArchive map[string]any
+	check.NoError(t, json.Unmarshal([]byte(singleArchiveJSON), &singleArchive), "parse single archive json")
+	if singleArchive["archived"] != true || singleArchive["threadId"] != id1 {
+		t.Fatalf("single-ID archive JSON contract changed: %+v", singleArchive)
+	}
+
+	singleUnarchiveOut := mustRunCLI(t, home, adapters, "thread", "unarchive", id1)
+	if !strings.Contains(singleUnarchiveOut, "Unarchived thread "+id1) {
+		t.Fatalf("single-ID unarchive stdout changed: %q", singleUnarchiveOut)
+	}
+
+	type batchResp struct {
+		Action    string `json:"action"`
+		Succeeded int    `json:"succeeded"`
+		Failed    int    `json:"failed"`
+		Results   []struct {
+			Input    string `json:"input"`
+			ThreadID string `json:"threadId"`
+			OK       bool   `json:"ok"`
+			Error    string `json:"error"`
+		} `json:"results"`
+	}
+
+	archiveBatchOut := mustRunCLI(t, home, adapters, "thread", "archive", id1, id2)
+	if !strings.Contains(archiveBatchOut, "Archived thread "+id1) || !strings.Contains(archiveBatchOut, "Archived thread "+id2) || !strings.Contains(archiveBatchOut, "Summary: 2 succeeded, 0 failed") {
+		t.Fatalf("unexpected batch archive stdout:\n%s", archiveBatchOut)
+	}
+
+	unarchiveJSON := mustRunCLI(t, home, adapters, "thread", "unarchive", id1, id2, "--json")
+	var unarchiveRes batchResp
+	check.NoError(t, json.Unmarshal([]byte(unarchiveJSON), &unarchiveRes), "parse batch unarchive json")
+	if unarchiveRes.Action != "unarchive" || unarchiveRes.Succeeded != 2 || unarchiveRes.Failed != 0 || len(unarchiveRes.Results) != 2 {
+		t.Fatalf("unexpected batch unarchive json: %+v", unarchiveRes)
+	}
+
+	settleJSON := mustRunCLI(t, home, adapters, "thread", "settle", id1, id2, "--json")
+	var settleRes batchResp
+	check.NoError(t, json.Unmarshal([]byte(settleJSON), &settleRes), "parse batch settle json")
+	if settleRes.Action != "settle" || settleRes.Succeeded != 2 || settleRes.Failed != 0 {
+		t.Fatalf("unexpected batch settle json: %+v", settleRes)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "snooze", args: []string{"thread", "snooze", id1, id2, "--until", "2h", "--json"}},
+		{name: "unsnooze", args: []string{"thread", "unsnooze", id1, id2, "--json"}},
+		{name: "unread", args: []string{"thread", "unread", id1, id2, "--json"}},
+		{name: "read", args: []string{"thread", "read", id1, id2, "--json"}},
+	} {
+		out := mustRunCLI(t, home, adapters, tc.args...)
+		var res batchResp
+		check.NoError(t, json.Unmarshal([]byte(out), &res), "parse batch "+tc.name+" json")
+		if res.Action != tc.name || res.Succeeded != 2 || res.Failed != 0 {
+			t.Fatalf("unexpected batch %s json: %+v", tc.name, res)
+		}
+	}
+
+	singleReadJSON := mustRunCLI(t, home, adapters, "thread", "read", id1, "--json")
+	var receipt domain.CommandReceipt
+	check.NoError(t, json.Unmarshal([]byte(singleReadJSON), &receipt), "parse single read receipt")
+	if receipt.CommandID == "" {
+		t.Fatalf("single-ID inbox JSON contract changed: %+v", receipt)
+	}
+
+	stdout, stderr, err := runCLI(t, home, adapters, "thread", "archive", id1, "thr_does_not_exist")
+	if err == nil {
+		t.Fatalf("expected non-zero error on partial failure")
+	}
+	if !strings.Contains(stdout, "Archived thread "+id1) || !strings.Contains(stdout, "Summary: 1 succeeded, 1 failed") {
+		t.Fatalf("expected partial failure summary on stdout, got:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "Failed thr_does_not_exist:") {
+		t.Fatalf("expected failed ID on stderr, got:\n%s", stderr)
+	}
+
+	stdout, _, err = runCLI(t, home, adapters, "thread", "archive", id2, "thr_does_not_exist", "--json")
+	if err == nil {
+		t.Fatalf("expected non-zero error on partial failure with --json")
+	}
+	var partial batchResp
+	check.NoError(t, json.Unmarshal([]byte(stdout), &partial), "parse partial failure json")
+	if partial.Succeeded != 1 || partial.Failed != 1 || len(partial.Results) != 2 || !partial.Results[0].OK || partial.Results[1].OK || partial.Results[1].Error == "" {
+		t.Fatalf("unexpected partial failure json: %+v", partial)
+	}
+
+	delJSON := mustRunCLI(t, home, adapters, "thread", "delete", id1, id2, "--force", "--json")
+	var delRes batchResp
+	check.NoError(t, json.Unmarshal([]byte(delJSON), &delRes), "parse batch delete json")
+	if delRes.Action != "delete" || delRes.Succeeded != 2 || delRes.Failed != 0 {
+		t.Fatalf("unexpected batch delete json: %+v", delRes)
+	}
+
+	singleDelJSON := mustRunCLI(t, home, adapters, "thread", "delete", id3, "--json")
+	var singleDel map[string]any
+	check.NoError(t, json.Unmarshal([]byte(singleDelJSON), &singleDel), "parse single delete json")
+	if singleDel["deleted"] != true || singleDel["threadId"] != id3 {
+		t.Fatalf("single-ID delete JSON contract changed: %+v", singleDel)
+	}
+}

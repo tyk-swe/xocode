@@ -886,6 +886,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(draft, m.setToast(toastSuccess, "Thread deleted"), m.loadSnapshotCmd())
 
+	case bulkThreadActionMsg:
+		return m.finishBulkThreadAction(msg)
+
 	case actionResultMsg:
 		var cmds []tea.Cmd
 		switch {

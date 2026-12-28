@@ -234,18 +234,20 @@ func (m Model) domainSnapshot(domains dialogDomain) dialogVersions {
 }
 
 type listSource struct {
-	search  bool
-	connect bool
-	login   bool
-	matches domain.ThreadID
-	domains dialogDomain
-	key     func(Model) any
-	items   func(Model) []dialog.Item[intent]
-	typed   func(Model, string) []dialog.Item[intent]
-	note    func(Model) string
-	empty   string
-	tabs    func(Model) ([]dialog.Tab, string)
-	actions func(Model) []dialog.Action[intent]
+	search          bool
+	connect         bool
+	login           bool
+	multiSelect     bool
+	multiSelectTabs []string
+	matches         domain.ThreadID
+	domains         dialogDomain
+	key             func(Model) any
+	items           func(Model) []dialog.Item[intent]
+	typed           func(Model, string) []dialog.Item[intent]
+	note            func(Model) string
+	empty           string
+	tabs            func(Model) ([]dialog.Tab, string)
+	actions         func(Model) []dialog.Action[intent]
 }
 
 func (s listSource) gated() bool {
@@ -324,12 +326,14 @@ func (m Model) openListWithItems(title string, width int, source listSource, ite
 	snap := m
 	snap.dialogs = nil
 	cfg := dialog.SelectConfig[intent]{
-		Palette: m.palette,
-		Title:   title,
-		Width:   width,
-		Items:   items,
-		Empty:   source.empty,
-		Actions: actions,
+		Palette:         m.palette,
+		Title:           title,
+		Width:           width,
+		Items:           items,
+		Empty:           source.empty,
+		Actions:         actions,
+		MultiSelect:     source.multiSelect,
+		MultiSelectTabs: source.multiSelectTabs,
 	}
 	if source.typed != nil {
 		typed := source.typed

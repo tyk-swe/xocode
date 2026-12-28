@@ -34,6 +34,10 @@ const (
 	DialogUndo           = "ctrl+z"
 	DialogRetry          = "alt+r"
 	DialogInspect        = "alt+i"
+	DialogSelect         = "alt+s"
+	DialogSelectRange    = "alt+r"
+	DialogSelectAll      = "alt+l"
+	DialogSelectClear    = "alt+c"
 )
 
 var reservedReadlineKeys = []string{

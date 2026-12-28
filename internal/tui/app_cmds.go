@@ -121,6 +121,16 @@ type (
 		threadID domain.ThreadID
 		err      error
 	}
+	bulkThreadFailure struct {
+		threadID domain.ThreadID
+		err      error
+	}
+	bulkThreadActionMsg struct {
+		verb      string
+		deleted   bool
+		succeeded []domain.ThreadID
+		failed    []bulkThreadFailure
+	}
 	threadForkedMsg struct {
 		prompt     string
 		projection domain.ThreadProjection

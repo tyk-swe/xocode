@@ -11891,3 +11891,150 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveBulkThreadActionsEligibilityAndCounts(t *testing.T) {
+	t.Parallel()
+	now := time.Now().UTC()
+
+	mixed := []domain.ThreadShell{
+		{ID: "thr_1", Pinned: true, Settled: false},
+		{ID: "thr_2", Pinned: false, Settled: true},
+		{ID: "thr_3", Pinned: false, Settled: false, ArchivedAt: &now},
+	}
+	unread := map[domain.ThreadID]bool{"thr_1": true}
+	plan := resolveBulkThreadActions(mixed, unread)
+
+	if plan.pin == nil || !plan.pin.setValue || !slices.Equal(plan.pin.threadIDs, []domain.ThreadID{"thr_2", "thr_3"}) || plan.pin.title != "Pin 2 threads" {
+		t.Fatalf("unexpected mixed pin plan: %+v", plan.pin)
+	}
+	if plan.settle == nil || !plan.settle.setValue || !slices.Equal(plan.settle.threadIDs, []domain.ThreadID{"thr_1", "thr_3"}) || plan.settle.title != "Settle 2 threads" {
+		t.Fatalf("unexpected mixed settle plan: %+v", plan.settle)
+	}
+	if plan.archive == nil || !plan.archive.setValue || !slices.Equal(plan.archive.threadIDs, []domain.ThreadID{"thr_1", "thr_2"}) || plan.archive.title != "Archive 2 threads" {
+		t.Fatalf("unexpected mixed archive plan: %+v", plan.archive)
+	}
+	if plan.read == nil || plan.read.inboxAction != domain.CmdThreadReadMark || !slices.Equal(plan.read.threadIDs, []domain.ThreadID{"thr_1"}) || plan.read.title != "Mark 1 thread read" {
+		t.Fatalf("unexpected mixed read plan: %+v", plan.read)
+	}
+	if plan.delete == nil || !plan.delete.isDelete || !slices.Equal(plan.delete.threadIDs, []domain.ThreadID{"thr_1", "thr_2", "thr_3"}) || plan.delete.title != "Delete 3 threads" {
+		t.Fatalf("unexpected mixed delete plan: %+v", plan.delete)
+	}
+
+	uniform := []domain.ThreadShell{
+		{ID: "thr_a", Pinned: true, Settled: true, ArchivedAt: &now},
+		{ID: "thr_b", Pinned: true, Settled: true, ArchivedAt: &now},
+	}
+	uplan := resolveBulkThreadActions(uniform, nil)
+	if uplan.pin == nil || uplan.pin.setValue || uplan.pin.title != "Unpin 2 threads" {
+		t.Fatalf("unexpected uniform pin plan: %+v", uplan.pin)
+	}
+	if uplan.settle == nil || uplan.settle.setValue || uplan.settle.title != "Reactivate 2 threads" {
+		t.Fatalf("unexpected uniform settle plan: %+v", uplan.settle)
+	}
+	if uplan.archive == nil || uplan.archive.setValue || uplan.archive.title != "Unarchive 2 threads" {
+		t.Fatalf("unexpected uniform archive plan: %+v", uplan.archive)
+	}
+	if uplan.read == nil || uplan.read.inboxAction != domain.CmdThreadMarkUnread || uplan.read.title != "Mark 2 threads unread" {
+		t.Fatalf("unexpected uniform read plan: %+v", uplan.read)
+	}
+	for _, act := range uplan.list() {
+		if act.key == "rename" || act.key == "tags" {
+			t.Fatalf("bulk actions must not include %q", act.key)
+		}
+	}
+}
+
+func TestThreadSwitcherMultiSelectBulkActionsAndDeleteConfirm(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	now := time.Now().UTC()
+	fb.threads["thr_2"] = &domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 "thr_2",
+			ProjectID:          "prj_1",
+			Title:              "Second thread",
+			ProviderInstanceID: "claude",
+			Lineage:            domain.ThreadLineage{RootThreadID: "thr_2"},
+			CreatedAt:          now.Add(-2 * time.Hour),
+			UpdatedAt:          now.Add(-2 * time.Minute),
+		},
+	}
+	fb.threads["thr_3"] = &domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:                 "thr_3",
+			ProjectID:          "prj_1",
+			Title:              "Third thread",
+			ProviderInstanceID: "claude",
+			Lineage:            domain.ThreadLineage{RootThreadID: "thr_3"},
+			CreatedAt:          now.Add(-3 * time.Hour),
+			UpdatedAt:          now.Add(-3 * time.Minute),
+		},
+	}
+
+	m := bootModel(t, fb, 140, 40)
+	defer m.Close()
+
+	m, _ = m.openThreads()
+	m = sendKey(t, m, press('s', tea.ModAlt))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press('s', tea.ModAlt))
+
+	switcher := m.dialogs[len(m.dialogs)-1].(listDialog)
+	if switcher.SelectedCount() != 2 {
+		t.Fatalf("expected 2 selected threads, got %d", switcher.SelectedCount())
+	}
+
+	m = sendKey(t, m, press('m', tea.ModAlt))
+	if len(m.dialogs) < 2 || m.dialogs[len(m.dialogs)-1].Title() != "Thread actions" {
+		t.Fatalf("expected Thread actions dialog to open, trail=%v", m.dialogTrail())
+	}
+	actionsPlain := ansi.Strip(m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()).Content)
+	for _, forbidden := range []string{"Rename thread", "Edit tags"} {
+		if strings.Contains(actionsPlain, forbidden) {
+			t.Fatalf("bulk actions menu must not include %q:\n%s", forbidden, actionsPlain)
+		}
+	}
+	for _, want := range []string{"Pin 2 threads", "Settle 2 threads", "Archive 2 threads", "Delete 2 threads"} {
+		if !strings.Contains(actionsPlain, want) {
+			t.Fatalf("bulk actions menu missing %q:\n%s", want, actionsPlain)
+		}
+	}
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(m.dialogs) < 3 || m.dialogs[len(m.dialogs)-1].Title() != "Delete 2 threads?" {
+		t.Fatalf("expected bulk delete confirmation dialog, trail=%v", m.dialogTrail())
+	}
+	confirmPlain := strings.Join(strings.Fields(ansi.Strip(m.dialogs[len(m.dialogs)-1].Panel(m.screenSize()).Content)), " ")
+	if !strings.Contains(confirmPlain, "2 selected threads") || !strings.Contains(confirmPlain, "cannot be undone") {
+		t.Fatalf("bulk delete confirm must state exact count and irreversibility:\n%s", confirmPlain)
+	}
+
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if switcherAfter, ok := m.dialogs[0].(listDialog); ok && switcherAfter.SelectedCount() != 0 {
+		t.Fatalf("expected switcher selection to clear after bulk delete, got %d", switcherAfter.SelectedCount())
+	}
+	if _, exists := fb.threads["thr_1"]; exists {
+		t.Fatalf("expected thr_1 to be deleted")
+	}
+	if _, exists := fb.threads["thr_2"]; exists {
+		t.Fatalf("expected thr_2 to be deleted")
+	}
+	if _, exists := fb.threads["thr_3"]; !exists {
+		t.Fatalf("expected unselected thr_3 to remain")
+	}
+
+	m, _ = m.finishBulkThreadAction(bulkThreadActionMsg{
+		verb:      "Archived",
+		succeeded: []domain.ThreadID{"thr_3"},
+		failed:    []bulkThreadFailure{{threadID: "thr_missing", err: errors.New("not found")}},
+	})
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, "thr_3") || !strings.Contains(m.toastText, "thr_missing") {
+		t.Fatalf("partial failure toast must report succeeded and failed thread IDs, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+}

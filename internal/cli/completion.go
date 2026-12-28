@@ -165,6 +165,29 @@ func (s *rootState) completeThreadIDArg(cmd *cobra.Command, args []string, toCom
 	return s.completeThreadIDValues(cmd, toComplete)
 }
 
+func (s *rootState) completeThreadIDArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	items, directive := s.completeThreadIDValues(cmd, toComplete)
+	if len(args) == 0 || len(items) == 0 {
+		return items, directive
+	}
+	used := make(map[string]struct{}, len(args))
+	for _, arg := range args {
+		used[strings.TrimSpace(arg)] = struct{}{}
+	}
+	filtered := make([]string, 0, len(items))
+	for _, item := range items {
+		val := item
+		if idx := strings.IndexByte(item, '\t'); idx >= 0 {
+			val = item[:idx]
+		}
+		if _, dup := used[val]; dup {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered, directive
+}
+
 func (s *rootState) completeThreadIDFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 	return s.completeThreadIDValues(cmd, toComplete)
 }

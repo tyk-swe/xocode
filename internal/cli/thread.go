@@ -1131,13 +1131,101 @@ func newThreadAutoSettleCmd(st *rootState) *cobra.Command {
 	}
 }
 
+type batchThreadItem struct {
+	Input    string                 `json:"input"`
+	ThreadID domain.ThreadID        `json:"threadId,omitempty"`
+	OK       bool                   `json:"ok"`
+	Receipt  *domain.CommandReceipt `json:"receipt,omitempty"`
+	Error    string                 `json:"error,omitempty"`
+}
+
+type batchThreadResult struct {
+	Action    string            `json:"action"`
+	Succeeded int               `json:"succeeded"`
+	Failed    int               `json:"failed"`
+	Results   []batchThreadItem `json:"results"`
+}
+
+func (st *rootState) runBatchThreadAction(
+	cmd *cobra.Command,
+	actionName string,
+	args []string,
+	act func(context.Context, *client.Client, domain.ThreadID) (domain.CommandReceipt, error),
+	successLine func(domain.ThreadID) string,
+) error {
+	return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+		results := make([]batchThreadItem, 0, len(args))
+		succeeded, failed := 0, 0
+		for _, raw := range args {
+			tid, err := resolveThreadID(ctx, a, raw)
+			if err != nil {
+				failed++
+				results = append(results, batchThreadItem{
+					Input: raw,
+					OK:    false,
+					Error: err.Error(),
+				})
+				continue
+			}
+			receipt, err := act(ctx, a, tid)
+			if err != nil {
+				failed++
+				results = append(results, batchThreadItem{
+					Input:    raw,
+					ThreadID: tid,
+					OK:       false,
+					Error:    err.Error(),
+				})
+				continue
+			}
+			succeeded++
+			r := receipt
+			results = append(results, batchThreadItem{
+				Input:    raw,
+				ThreadID: tid,
+				OK:       true,
+				Receipt:  &r,
+			})
+		}
+
+		if st.asJSON {
+			if err := st.writeJSON(cmd, batchThreadResult{
+				Action:    actionName,
+				Succeeded: succeeded,
+				Failed:    failed,
+				Results:   results,
+			}); err != nil {
+				return err
+			}
+		} else {
+			for _, item := range results {
+				if item.OK {
+					fmt.Fprintln(cmd.OutOrStdout(), successLine(item.ThreadID))
+					continue
+				}
+				target := item.Input
+				if item.ThreadID != "" {
+					target = string(item.ThreadID)
+				}
+				fmt.Fprintf(cmd.ErrOrStderr(), "Failed %s: %s\n", target, item.Error)
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Summary: %d succeeded, %d failed\n", succeeded, failed)
+		}
+
+		if failed > 0 {
+			return fmt.Errorf("%d of %d threads failed", failed, len(args))
+		}
+		return nil
+	})
+}
+
 func (st *rootState) changeThreadState(
-	field string, value bool, verb string,
+	actionName, field string, value bool, verb string,
 	waitStatus string, quiet *bool,
 	command func(domain.ThreadID) domain.Command,
 ) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
-		return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
+		runOne := func(ctx context.Context, a *client.Client, tid domain.ThreadID) (domain.CommandReceipt, error) {
 			receipt, err := a.Submit(ctx, command(tid))
 			if err == nil {
 				if waitStatus != "" {
@@ -1145,6 +1233,15 @@ func (st *rootState) changeThreadState(
 				}
 				err = a.WaitEffects(ctx, receipt.CommandID)
 			}
+			return receipt, err
+		}
+		if len(args) > 1 {
+			return st.runBatchThreadAction(cmd, actionName, args, runOne, func(tid domain.ThreadID) string {
+				return fmt.Sprintf("%s thread %s", verb, tid)
+			})
+		}
+		return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
+			receipt, err := runOne(ctx, a, tid)
 			if err != nil {
 				return err
 			}
@@ -1159,11 +1256,11 @@ func (st *rootState) changeThreadState(
 
 func newThreadArchiveCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:               "archive <thread-id>",
-		Short:             "Archive a thread",
-		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: st.completeThreadIDArg,
-		RunE: st.changeThreadState("archived", true, "Archived", "", nil, func(tid domain.ThreadID) domain.Command {
+		Use:               "archive <thread-id>...",
+		Short:             "Archive one or more threads",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: st.completeThreadIDArgs,
+		RunE: st.changeThreadState("archive", "archived", true, "Archived", "", nil, func(tid domain.ThreadID) domain.Command {
 			return choices.SetArchived(tid, true)
 		}),
 	}
@@ -1173,11 +1270,11 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 	var quietFlag bool
 
 	cmd := &cobra.Command{
-		Use:               "settle <thread-id>",
-		Short:             "Settle a thread and run its project's settle scripts",
-		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: st.completeThreadIDArg,
-		RunE: st.changeThreadState("settled", true, "Settled", "Running settle scripts for thread %s...", &quietFlag, func(tid domain.ThreadID) domain.Command {
+		Use:               "settle <thread-id>...",
+		Short:             "Settle one or more threads and run their project's settle scripts",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: st.completeThreadIDArgs,
+		RunE: st.changeThreadState("settle", "settled", true, "Settled", "Running settle scripts for thread %s...", &quietFlag, func(tid domain.ThreadID) domain.Command {
 			return choices.SetSettled(tid, true)
 		}),
 	}
@@ -1188,11 +1285,11 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 
 func newThreadUnarchiveCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
-		Use:               "unarchive <thread-id>",
-		Short:             "Unarchive a thread",
-		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: st.completeThreadIDArg,
-		RunE: st.changeThreadState("archived", false, "Unarchived", "", nil, func(tid domain.ThreadID) domain.Command {
+		Use:               "unarchive <thread-id>...",
+		Short:             "Unarchive one or more threads",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: st.completeThreadIDArgs,
+		RunE: st.changeThreadState("unarchive", "archived", false, "Unarchived", "", nil, func(tid domain.ThreadID) domain.Command {
 			return choices.SetArchived(tid, false)
 		}),
 	}
@@ -1581,17 +1678,26 @@ func newThreadDeleteCmd(st *rootState) *cobra.Command {
 	var force bool
 
 	cmd := &cobra.Command{
-		Use:               "delete <thread-id>",
+		Use:               "delete <thread-id>...",
 		Aliases:           []string{"rm"},
-		Short:             "Delete a thread (and clean up its hidden checkpoint refs & worktree)",
-		Args:              cobra.ExactArgs(1),
-		ValidArgsFunction: st.completeThreadIDArg,
+		Short:             "Delete one or more threads (and clean up hidden checkpoint refs & worktrees)",
+		Args:              cobra.MinimumNArgs(1),
+		ValidArgsFunction: st.completeThreadIDArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
+			runOne := func(ctx context.Context, a *client.Client, tid domain.ThreadID) (domain.CommandReceipt, error) {
 				receipt, err := a.DeleteThread(ctx, tid, force)
 				if err == nil {
 					err = a.WaitEffects(ctx, receipt.CommandID)
 				}
+				return receipt, err
+			}
+			if len(args) > 1 {
+				return st.runBatchThreadAction(cmd, "delete", args, runOne, func(tid domain.ThreadID) string {
+					return fmt.Sprintf("Deleted thread %s", tid)
+				})
+			}
+			return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
+				receipt, err := runOne(ctx, a, tid)
 				if err != nil {
 					return err
 				}
@@ -1675,12 +1781,20 @@ var inboxSubcommandShort = map[string]string{
 
 func newInboxCmd(st *rootState, name string, action domain.CommandType) *cobra.Command {
 	var until string
-	cmd := &cobra.Command{Use: name + " <id>", Short: inboxSubcommandShort[name], Args: cobra.ExactArgs(1), ValidArgsFunction: st.completeThreadIDArg, RunE: func(cmd *cobra.Command, args []string) error {
+	cmd := &cobra.Command{Use: name + " <id>...", Short: inboxSubcommandShort[name], Args: cobra.MinimumNArgs(1), ValidArgsFunction: st.completeThreadIDArgs, RunE: func(cmd *cobra.Command, args []string) error {
 		if name == "snooze" && until == "" {
 			return fmt.Errorf("provide --until with a time or duration")
 		}
+		runOne := func(ctx context.Context, a *client.Client, id domain.ThreadID) (domain.CommandReceipt, error) {
+			return a.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until})
+		}
+		if len(args) > 1 {
+			return st.runBatchThreadAction(cmd, name, args, runOne, func(id domain.ThreadID) string {
+				return fmt.Sprintf("Updated thread %s (%s)", id, name)
+			})
+		}
 		return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, id domain.ThreadID) error {
-			receipt, err := a.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until})
+			receipt, err := runOne(ctx, a, id)
 			if err != nil {
 				return err
 			}
