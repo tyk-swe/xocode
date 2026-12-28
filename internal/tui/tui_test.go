@@ -73,6 +73,7 @@ type fakeBackend struct {
 	commitDiffs          map[string]checkpoint.DiffResult
 	diffFileContents     map[string]checkpoint.DiffFileContents
 	diffFileHits         []string
+	diffFileWorkdirs     []string
 	failDiffFileContent  error
 	gitStatus            checkpoint.WorkspaceGitStatus
 	usageLimits          []domain.RateLimitSnapshot
@@ -1666,12 +1667,16 @@ func (f *fakeBackend) CommitDiff(_ context.Context, _, sha string, ignoreWhitesp
 	return checkpoint.DiffResult{ToRef: sha}, nil
 }
 
-func (f *fakeBackend) ReadDiffFileContents(_ context.Context, _, ref, path string) (checkpoint.DiffFileContents, error) {
+func (f *fakeBackend) ReadDiffFileContents(_ context.Context, workdir, ref, path string) (checkpoint.DiffFileContents, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.diffFileHits = append(f.diffFileHits, ref+":"+path)
+	f.diffFileWorkdirs = append(f.diffFileWorkdirs, workdir)
 	if f.failDiffFileContent != nil {
 		return checkpoint.DiffFileContents{}, f.failDiffFileContent
+	}
+	if c, ok := f.diffFileContents[workdir+":"+ref+":"+path]; ok {
+		return c, nil
 	}
 	if c, ok := f.diffFileContents[ref+":"+path]; ok {
 		return c, nil
@@ -7563,6 +7568,172 @@ func TestDiffContextExpansionLazilyLoadsActiveFileAndCaches(t *testing.T) {
 	if len(fb.diffFileHits) != 1 {
 		t.Fatalf("expected cached file contents on repeat x, got %v", fb.diffFileHits)
 	}
+}
+
+func TestDiffContextExpansionMultiRepoCheckpointAndUncommitted(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
+		FromRef: "refs/xocode/checkpoints/thr_1/0",
+		ToRef:   "refs/xocode/checkpoints/thr_1/1",
+		Patch:   onePatch("api/handler.go", "@@ -10,3 +10,3 @@\n line10\n-old11\n+new11\n line12\n"),
+		Files: []checkpoint.FileDiffStat{
+			{
+				Path:       "api/handler.go",
+				RepoDir:    "/workspace/worktrees/api",
+				RepoPath:   "handler.go",
+				ContentRef: "api_commit_oid",
+				Status:     checkpoint.FileModified,
+				Insertions: 1,
+				Deletions:  1,
+			},
+		},
+	}
+	apiLines := make([]string, 25)
+	for i := range apiLines {
+		apiLines[i] = fmt.Sprintf("api_ctx_%02d", i+1)
+	}
+	apiLines[10] = "new11"
+	fb.diffFileContents = map[string]checkpoint.DiffFileContents{
+		"/workspace/worktrees/api:api_commit_oid:handler.go": {Path: "handler.go", Lines: apiLines},
+	}
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = typeText(t, m, "/diff")
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	if footer := ansi.Strip(m.diffHints(200)); !strings.Contains(footer, "x expand") {
+		t.Fatalf("expected x expand hint for multi-repo checkpoint diff with per-file metadata, got %q", footer)
+	}
+
+	m = sendKey(t, m, typed('x'))
+	if len(fb.diffFileHits) != 1 || fb.diffFileHits[0] != "api_commit_oid:handler.go" || fb.diffFileWorkdirs[0] != "/workspace/worktrees/api" {
+		t.Fatalf("expected per-file repoDir/ref/repoPath lookup, got workdirs=%v hits=%v", fb.diffFileWorkdirs, fb.diffFileHits)
+	}
+	assertScreen(t, m, []string{"api_ctx_01", "api_ctx_20"}, nil)
+
+	m = sendKey(t, m, typed('X'))
+	assertScreen(t, m, []string{"api_ctx_25"}, nil)
+
+	m = sendKey(t, m, typed('?'))
+	assertScreen(t, m, []string{"x/X", "Expand hunk or full file context"}, nil)
+	m = sendKey(t, m, press(tea.KeyEscape))
+
+	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
+		Patch: onePatch("orphan.go", "@@ -1,2 +1,2 @@\n-old\n+new\n keep\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "orphan.go", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+		},
+	}
+	m, cmd := m.refreshDiff(true)
+	m = drainCmds(t, m, cmd)
+	if footer := ansi.Strip(m.diffHints(200)); strings.Contains(footer, "x expand") {
+		t.Fatalf("expected x expand hint hidden when focused file lacks valid expansion metadata, got %q", footer)
+	}
+}
+
+func TestDiffContextExpansionSurvivesConcurrentRefreshAndShowsLoading(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	v1Lines := make([]string, 30)
+	v2Lines := make([]string, 30)
+	for i := range v1Lines {
+		v1Lines[i] = fmt.Sprintf("ctx_v1_%02d", i+1)
+		v2Lines[i] = fmt.Sprintf("ctx_v2_%02d", i+1)
+	}
+	v1Lines[10] = "new11"
+	v2Lines[10] = "new11"
+	v2Lines[24] = "added25"
+
+	fb.uncommittedDiff = checkpoint.DiffResult{
+		ToRef: "WORKING",
+		Patch: onePatch("api/app.go", "@@ -10,3 +10,3 @@\n ctx_v1_10\n-old11\n+new11\n ctx_v1_12\n"),
+		Files: []checkpoint.FileDiffStat{
+			{
+				Path:       "api/app.go",
+				RepoDir:    "/multi/api",
+				RepoPath:   "app.go",
+				ContentRef: "WORKING",
+				Status:     checkpoint.FileModified,
+				Insertions: 1,
+				Deletions:  1,
+			},
+		},
+	}
+	fb.diffFileContents = map[string]checkpoint.DiffFileContents{
+		"/multi/api:WORKING:app.go": {Path: "app.go", Lines: v1Lines},
+	}
+
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m, openCmd := m.showDiff(diffSource{kind: diffUncommitted})
+	m = drainCmds(t, m, openCmd)
+
+	reqBefore := m.diff.requestID
+	nextModel, expandCmd := m.Update(typed('x'))
+	m = nextModel.(Model)
+	assertScreen(t, m, []string{"expanding…"}, nil)
+
+	m, vcsCmd := m.handleBackendEvent(Event{
+		Type:      EventVCSUpdated,
+		Workdir:   m.activeWorkspaceDir(),
+		GitStatus: &checkpoint.WorkspaceGitStatus{RepoRoot: m.activeWorkspaceDir(), Branch: "main", BaseBranch: "main"},
+	})
+	if m.diff.requestID == reqBefore {
+		t.Fatal("expected EventVCSUpdated to rotate diff requestID while expansion is in flight")
+	}
+	m = drainCmds(t, m, vcsCmd)
+
+	m = drainCmds(t, m, expandCmd)
+	assertScreen(t, m, []string{"ctx_v1_01", "ctx_v1_20"}, []string{"expanding…"})
+
+	fb.mu.Lock()
+	fb.uncommittedDiff = checkpoint.DiffResult{
+		ToRef: "WORKING",
+		Patch: onePatch("api/app.go",
+			"@@ -10,3 +10,3 @@\n ctx_v2_10\n-old11\n+new11\n ctx_v2_12\n"+
+				"@@ -24,3 +24,3 @@\n ctx_v2_24\n-old25\n+added25\n ctx_v2_26\n"),
+		Files: []checkpoint.FileDiffStat{
+			{
+				Path:       "api/app.go",
+				RepoDir:    "/multi/api",
+				RepoPath:   "app.go",
+				ContentRef: "WORKING",
+				Status:     checkpoint.FileModified,
+				Insertions: 2,
+				Deletions:  2,
+			},
+		},
+	}
+	fb.diffFileContents["/multi/api:WORKING:app.go"] = checkpoint.DiffFileContents{Path: "app.go", Lines: v2Lines}
+	fb.mu.Unlock()
+
+	m, refreshCmd := m.handleBackendEvent(Event{
+		Type:      EventVCSUpdated,
+		Workdir:   m.activeWorkspaceDir(),
+		GitStatus: &checkpoint.WorkspaceGitStatus{RepoRoot: m.activeWorkspaceDir(), Branch: "main", BaseBranch: "main"},
+	})
+	m = drainCmds(t, m, refreshCmd)
+	assertScreen(t, m, []string{"ctx_v2_01", "ctx_v2_20", "added25"}, []string{"ctx_v1_01", "expanding…"})
+
+	fb.mu.Lock()
+	fb.uncommittedDiff = checkpoint.DiffResult{
+		ToRef: "WORKING",
+		Patch: onePatch("api/fail.go", "@@ -10,3 +10,3 @@\n a\n-b\n+c\n d\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "api/fail.go", RepoDir: "/multi/api", RepoPath: "fail.go", ContentRef: "WORKING", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+		},
+	}
+	fb.failDiffFileContent = errors.New("disk read error")
+	fb.mu.Unlock()
+
+	m, refreshCmd = m.refreshDiff(true)
+	m = drainCmds(t, m, refreshCmd)
+	m = sendKey(t, m, typed('x'))
+	assertScreen(t, m, []string{"Context expansion failed"}, []string{"expanding…"})
 }
 
 func TestDiffSearchCommitActionSplitAutoCollapseAndShortcutOverlay(t *testing.T) {

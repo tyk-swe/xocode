@@ -69,7 +69,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			m.diff = &diffScreen{source: src, view: diffview.New(m.palette)}
 			m.bumpDomain(domainDiff)
 			m.recalculateLayout()
-			return m.applyDiff(diffLoadedMsg{threadID: m.activeThreadID, source: src, diff: &checkpoint.DiffResult{Patch: r.PR.DiffPatch}}), nil
+			return m.applyDiff(diffLoadedMsg{threadID: m.activeThreadID, source: src, diff: &checkpoint.DiffResult{Patch: r.PR.DiffPatch}})
 		}
 		var items []dialog.Item[intent]
 		if r.Next != nil {

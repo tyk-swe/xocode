@@ -40,6 +40,9 @@ type FileDiffStat struct {
 	Insertions   int              `json:"insertions"`
 	Deletions    int              `json:"deletions"`
 	Binary       bool             `json:"binary,omitempty"`
+	RepoDir      string           `json:"repo_dir,omitempty"`
+	RepoPath     string           `json:"repo_path,omitempty"`
+	ContentRef   string           `json:"content_ref,omitempty"`
 }
 
 type DiffResult struct {
@@ -513,9 +516,13 @@ func executeGitDiff(
 	}
 
 	result.Files = mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout))
-	for _, f := range result.Files {
-		result.TotalInsertions += f.Insertions
-		result.TotalDeletions += f.Deletions
+	contentRef := diffResultContentRef(result)
+	for i := range result.Files {
+		result.Files[i].RepoDir = repoRoot
+		result.Files[i].RepoPath = result.Files[i].Path
+		result.Files[i].ContentRef = contentRef
+		result.TotalInsertions += result.Files[i].Insertions
+		result.TotalDeletions += result.Files[i].Deletions
 	}
 
 	if !cfg.skipPatch && len(result.Files) > 0 {
@@ -543,6 +550,16 @@ func executeGitDiff(
 		}
 	}
 	return result, nil
+}
+
+func diffResultContentRef(result DiffResult) string {
+	if result.ToCommit != "" {
+		return result.ToCommit
+	}
+	if result.ToRef == "WORKING" {
+		return "WORKING"
+	}
+	return ""
 }
 
 func buildBaseDiffArgs(ignoreWhitespace bool) []string {

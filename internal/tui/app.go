@@ -809,7 +809,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case diffLoadedMsg:
-		return m.applyDiff(msg), nil
+		return m.applyDiff(msg)
 
 	case diffFileContentsMsg:
 		return m.applyDiffFileContents(msg)

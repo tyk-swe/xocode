@@ -173,15 +173,17 @@ type (
 		err       error
 	}
 	diffFileContentsMsg struct {
-		threadID  domain.ThreadID
-		requestID uint64
-		fileIdx   int
-		filePath  string
-		hunkIdx   int
-		dir       diffview.ExpandDirection
-		count     int
-		contents  checkpoint.DiffFileContents
-		err       error
+		threadID   domain.ThreadID
+		source     diffSource
+		expandID   uint64
+		filePath   string
+		contentRef string
+		hunkIdx    int
+		dir        diffview.ExpandDirection
+		count      int
+		background bool
+		contents   checkpoint.DiffFileContents
+		err        error
 	}
 	commitsLoadedMsg struct {
 		threadID domain.ThreadID

@@ -390,7 +390,7 @@ func (m Model) animating() bool {
 		return ok
 	})
 	loadingThread := m.threadLoading || (m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr == "")
-	loadingDiff := m.diff != nil && !m.diff.loaded
+	loadingDiff := m.diff != nil && (!m.diff.loaded || len(m.diff.pendingExpands) > 0)
 	sideChatActive := m.sideChatVisible() && (m.sideChat.loading || m.sideChatRunInProgress())
 	reconnecting := m.connState == ConnectionReconnecting
 	return m.activeRunInProgress() || len(m.backgroundOps) > 0 ||
