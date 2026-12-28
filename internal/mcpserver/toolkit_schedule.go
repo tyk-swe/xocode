@@ -27,7 +27,7 @@ type scheduleTaskInput struct {
 	ScheduledTaskID     string                        `json:"scheduledTaskId,omitempty"`
 	ProjectID           string                        `json:"projectId,omitempty"`
 	Prompt              string                        `json:"prompt,omitempty"`
-	GateScript          *string                       `json:"gateScript,omitempty" jsonschema:"Optional shell command run before each scheduled run; non-zero exit skips dispatch. Pass an empty string on edit to clear."`
+	GateScript          *string                       `json:"gateScript,omitempty" jsonschema:"Optional shell command run before each scheduled run; non-zero exit skips dispatch. Requires a full-access caller outside plan mode. Pass an empty string on edit to clear."`
 	Schedule            *domain.ScheduledTaskSchedule `json:"schedule,omitempty" jsonschema:"Use everyMs for an interval, timeOfDay (HH:mm) and optional weekdays for fixed_time, or runAt in RFC3339 for once."`
 	Title               string                        `json:"title,omitempty"`
 	Enabled             *bool                         `json:"enabled,omitempty"`
@@ -76,6 +76,15 @@ func (b *toolkitBuilder) handleScheduleTask(ctx context.Context, input scheduleT
 			ModelSelection:  caller.Thread.ModelSelection,
 			RuntimeMode:     caller.Thread.RuntimeMode,
 			InteractionMode: caller.Thread.InteractionMode,
+		}
+	}
+	effectiveGateScript := strings.TrimSpace(task.GateScript)
+	if input.GateScript != nil {
+		effectiveGateScript = strings.TrimSpace(*input.GateScript)
+	}
+	if effectiveGateScript != "" {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "schedule_task with gateScript"); err != nil {
+			return domain.ScheduledTask{}, err
 		}
 	}
 	project, err := b.project(ctx, string(task.ProjectID))
@@ -199,7 +208,13 @@ func (b *toolkitBuilder) handleRunScheduledTaskNow(ctx context.Context, input ru
 		return nil, fail(ErrCodeCapabilityDenied, "scheduler is unavailable")
 	}
 	task, err := b.backend.Scheduler.RunNow(ctx, domain.ScheduledTaskID(input.TaskID), func(task domain.ScheduledTask) error {
-		return assertModeCeiling(caller.Thread, task.RuntimeMode, task.InteractionMode)
+		if err := assertModeCeiling(caller.Thread, task.RuntimeMode, task.InteractionMode); err != nil {
+			return err
+		}
+		if strings.TrimSpace(task.GateScript) != "" {
+			return assertHostAccess(caller.Thread, "run_scheduled_task_now with gateScript")
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, mapOrchestratorError(err)

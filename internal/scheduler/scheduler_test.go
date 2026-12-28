@@ -1935,9 +1935,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "gate-cwd.txt")
 		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "Run when ready",
-			GateScript: fmt.Sprintf(`pwd > %q && exit 0`, marker),
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			Prompt:      "Run when ready",
+			GateScript:  fmt.Sprintf(`pwd > %q && exit 0`, marker),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		sched.tick(t.Context())
 		if threads := liveThreads(t, h); len(threads) != 1 {
@@ -1983,6 +1984,7 @@ func TestScheduledTaskGateScript(t *testing.T) {
 			BoundThreadID: &bound.Thread.ID,
 			Prompt:        "Check worktree",
 			GateScript:    fmt.Sprintf(`pwd > %q && exit 0`, marker),
+			RuntimeMode:   domain.RuntimeModeFullAccess,
 			Enabled:       true,
 			Schedule:      domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
@@ -2009,9 +2011,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 	t.Run("non-zero exit skips recurring task and advances next run", func(t *testing.T) {
 		t.Parallel()
 		h, sched, task, due := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "Should not dispatch",
-			GateScript: `echo "nothing new" >&2; exit 3`,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			Prompt:      "Should not dispatch",
+			GateScript:  `echo "nothing new" >&2; exit 3`,
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		sched.tick(t.Context())
 		if threads := liveThreads(t, h); len(threads) != 0 {
@@ -2039,9 +2042,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		t.Parallel()
 		runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
 		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "One-shot gated",
-			GateScript: "exit 1",
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+			Prompt:      "One-shot gated",
+			GateScript:  "exit 1",
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
 		})
 		sched.tick(t.Context())
 		if threads := liveThreads(t, h); len(threads) != 0 {
@@ -2060,9 +2064,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		t.Parallel()
 		pidFile := filepath.Join(t.TempDir(), "child.pid")
 		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "Should time out in gate",
-			GateScript: fmt.Sprintf(`sleep 30 & echo $! > %q; wait`, pidFile),
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			Prompt:      "Should time out in gate",
+			GateScript:  fmt.Sprintf(`sleep 30 & echo $! > %q; wait`, pidFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		sched.gateTimeout = 150 * time.Millisecond
 		sched.tick(t.Context())
@@ -2105,6 +2110,59 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
 		if err != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded {
 			t.Fatalf("expected succeeded run, got %+v err=%v", stored, err)
+		}
+	})
+
+	t.Run("refuses non-full-access and plan-mode tasks without running shell", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			runtime     domain.RuntimeMode
+			interaction domain.InteractionMode
+		}{
+			{name: "empty runtime mode", runtime: "", interaction: domain.InteractionModeDefault},
+			{name: "approval-required", runtime: domain.RuntimeModeApprovalRequired, interaction: domain.InteractionModeDefault},
+			{name: "auto", runtime: domain.RuntimeModeAuto, interaction: domain.InteractionModeDefault},
+			{name: "auto-accept-edits", runtime: domain.RuntimeModeAutoAcceptEdits, interaction: domain.InteractionModeDefault},
+			{name: "full-access plan mode", runtime: domain.RuntimeModeFullAccess, interaction: domain.InteractionModePlan},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				canary := filepath.Join(t.TempDir(), "canary.txt")
+				h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+					Prompt:          "Should never run gate",
+					GateScript:      fmt.Sprintf(`printf executed > %q && exit 0`, canary),
+					RuntimeMode:     tc.runtime,
+					InteractionMode: tc.interaction,
+					Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+				})
+				sched.tick(t.Context())
+				if _, err := os.Stat(canary); !os.IsNotExist(err) {
+					t.Fatalf("expected canary %q not to exist after tick, stat err=%v", canary, err)
+				}
+				if threads := liveThreads(t, h); len(threads) != 0 {
+					t.Fatalf("expected 0 threads after refused gate, got %d", len(threads))
+				}
+				stored, ok, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+				if err != nil || !ok {
+					t.Fatalf("Get: ok=%v err=%v", ok, err)
+				}
+				if stored.LastRunStatus != domain.ScheduledTaskStatusSkipped || !strings.Contains(stored.LastRunError, "full-access") {
+					t.Fatalf("expected skipped full-access refusal, got status=%s err=%q", stored.LastRunStatus, stored.LastRunError)
+				}
+
+				ran, err := sched.RunNow(t.Context(), task.ID, allowAny)
+				if err != nil {
+					t.Fatalf("RunNow: %v", err)
+				}
+				if _, err := os.Stat(canary); !os.IsNotExist(err) {
+					t.Fatalf("expected canary %q not to exist after RunNow, stat err=%v", canary, err)
+				}
+				if ran.LastRunStatus != domain.ScheduledTaskStatusSkipped || !strings.Contains(ran.LastRunError, "full-access") {
+					t.Fatalf("expected RunNow skipped full-access refusal, got status=%s err=%q", ran.LastRunStatus, ran.LastRunError)
+				}
+			})
 		}
 	})
 }
@@ -2333,12 +2391,13 @@ func TestSlowGateScriptsDoNotStarveUngatedTasks(t *testing.T) {
 	for i := range maxConcurrentTasks {
 		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
 		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
-			ProjectID:  h.Project.ID,
-			Title:      fmt.Sprintf("Slow gated %d", i),
-			Prompt:     "gated",
-			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
-			Enabled:    true,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
+			ProjectID:   h.Project.ID,
+			Title:       fmt.Sprintf("Slow gated %d", i),
+			Prompt:      "gated",
+			GateScript:  fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Enabled:     true,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
 		}); err != nil {
 			t.Fatalf("SaveTask gated %d: %v", i, err)
 		}
@@ -2405,12 +2464,13 @@ func TestGatedTaskBurstBoundsConcurrencyAndWakesDeferred(t *testing.T) {
 	for i := range totalTasks {
 		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%02d", i))
 		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
-			ProjectID:  h.Project.ID,
-			Title:      fmt.Sprintf("Burst gated %d", i),
-			Prompt:     "run",
-			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 0", startedFile, releaseFile),
-			Enabled:    true,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+			ProjectID:   h.Project.ID,
+			Title:       fmt.Sprintf("Burst gated %d", i),
+			Prompt:      "run",
+			GateScript:  fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 0", startedFile, releaseFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Enabled:     true,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
 		}); err != nil {
 			t.Fatalf("SaveTask %d: %v", i, err)
 		}
@@ -2498,12 +2558,13 @@ func TestCloseCancelsGatePassedTaskWaitingForTaskSem(t *testing.T) {
 
 	gateDoneFile := filepath.Join(t.TempDir(), "gate-done")
 	gatedTask, err := sched.SaveTask(ctx, domain.ScheduledTask{
-		ProjectID:  h.Project.ID,
-		Title:      "Waiting after gate",
-		Prompt:     "wait for taskSem",
-		GateScript: fmt.Sprintf("touch %q && exit 0", gateDoneFile),
-		Enabled:    true,
-		Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+		ProjectID:   h.Project.ID,
+		Title:       "Waiting after gate",
+		Prompt:      "wait for taskSem",
+		GateScript:  fmt.Sprintf("touch %q && exit 0", gateDoneFile),
+		RuntimeMode: domain.RuntimeModeFullAccess,
+		Enabled:     true,
+		Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
 	})
 	if err != nil {
 		t.Fatalf("SaveTask gated: %v", err)
@@ -2585,12 +2646,13 @@ func TestUngatedTaskGainingGateReleasesTaskSemBeforeEvaluation(t *testing.T) {
 	for i := range maxConcurrentTasks {
 		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
 		task, err := sched.SaveTask(ctx, domain.ScheduledTask{
-			ProjectID:  h.Project.ID,
-			Title:      fmt.Sprintf("Gained gate %d", i),
-			Prompt:     "gated",
-			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
-			Enabled:    true,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+			ProjectID:   h.Project.ID,
+			Title:       fmt.Sprintf("Gained gate %d", i),
+			Prompt:      "gated",
+			GateScript:  fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Enabled:     true,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
 		})
 		if err != nil {
 			t.Fatalf("SaveTask %d: %v", i, err)
@@ -2667,12 +2729,13 @@ func BenchmarkUngatedDispatchDuringSlowGates(b *testing.B) {
 
 		for g := range maxConcurrentTasks {
 			if _, err := sched.SaveTask(iterCtx, domain.ScheduledTask{
-				ProjectID:  pid,
-				Title:      fmt.Sprintf("Slow gate %d", g),
-				Prompt:     "gated",
-				GateScript: "sleep 0.25; exit 1",
-				Enabled:    true,
-				Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
+				ProjectID:   pid,
+				Title:       fmt.Sprintf("Slow gate %d", g),
+				Prompt:      "gated",
+				GateScript:  "sleep 0.25; exit 1",
+				RuntimeMode: domain.RuntimeModeFullAccess,
+				Enabled:     true,
+				Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
 			}); err != nil {
 				iterCancel()
 				_ = st.Close()

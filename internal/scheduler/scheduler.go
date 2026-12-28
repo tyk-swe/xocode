@@ -950,7 +950,14 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 	return target, res.RunID, nil
 }
 
+func canRunGateScript(task domain.ScheduledTask) bool {
+	return task.RuntimeMode == domain.RuntimeModeFullAccess && task.InteractionMode != domain.InteractionModePlan
+}
+
 func (s *Scheduler) evaluateGate(ctx context.Context, task domain.ScheduledTask, script string) (string, bool) {
+	if !canRunGateScript(task) {
+		return "gate script requires a full-access scheduled task outside plan mode", false
+	}
 	dir, err := s.resolveGateDir(ctx, task)
 	if err != nil {
 		return fmt.Sprintf("gate script directory lookup failed: %v", err), false
