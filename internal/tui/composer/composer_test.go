@@ -884,3 +884,39 @@ func TestMentionCompletesDirectoriesFromAdditionalDirsWithPrefix(t *testing.T) {
 		t.Fatalf("expected external directory ref for %q, got %q", apiDir, expanded)
 	}
 }
+
+func TestSetRootsResolvesRelativeAdditionalDirsAgainstWorkspaceRoot(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	primary := filepath.Join(parent, "repo")
+	shared := filepath.Join(parent, "shared")
+	if err := os.MkdirAll(primary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(primary, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	helperPath := filepath.Join(shared, "helper.go")
+	if err := os.WriteFile(helperPath, []byte("package shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, scan := newModel().SetRoots(primary, []string{"../shared"})
+	if scan == nil {
+		t.Fatal("expected file scan cmd")
+	}
+	m, _ = m.Update(scan())
+	m = typeText(m, "check @shared/helper")
+	popup := ansi.Strip(strings.Join(m.Popup(80, m.PopupHeight(10)), "\n"))
+	if !strings.Contains(popup, "shared/helper.go") {
+		t.Fatalf("expected relative ../shared file in popup, got:\n%s", popup)
+	}
+	m, _ = m.Accept()
+	expanded := m.Draft().Text()
+	if !strings.Contains(expanded, helperPath) {
+		t.Fatalf("expected expanded ref for %q, got %q", helperPath, expanded)
+	}
+}

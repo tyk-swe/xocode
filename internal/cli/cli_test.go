@@ -5953,6 +5953,7 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		for _, promptText := range []string{
 			"Fix the failing unit test",
 			"Fix internal/cli/root.go tests",
+			"CI/CD pipeline is failing",
 		} {
 			adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
 			req, called, err := runRoot("--provider", "mock", promptText)
@@ -6038,8 +6039,43 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		if d.Worktree == nil || !*d.Worktree || d.Branch != "feat/draft" || d.BaseRef != "main" {
 			t.Fatalf("unexpected draft worktree fields: %+v", d)
 		}
-		if !slices.Equal(d.AdditionalDirs, []string{extraDir}) {
+		if !slices.Equal(d.AdditionalDirs, []string{canonExtra}) {
 			t.Fatalf("unexpected draft AdditionalDirs: %v", d.AdditionalDirs)
+		}
+	})
+
+	t.Run("relative --add-dir resolves against -C workspace root in draft mode", func(t *testing.T) {
+		parent := t.TempDir()
+		targetRepo := filepath.Join(parent, "repo")
+		siblingShared := filepath.Join(parent, "shared")
+		check.NoError(t, os.MkdirAll(targetRepo, 0o755), "mkdir targetRepo")
+		check.NoError(t, os.MkdirAll(siblingShared, 0o755), "mkdir siblingShared")
+		canonShared, err := filepath.EvalSymlinks(siblingShared)
+		check.NoError(t, err, "eval symlinks siblingShared")
+		t.Chdir(t.TempDir())
+
+		req, called, err := runRoot("-C", targetRepo, "--provider", "mock", "--add-dir", "../shared")
+		check.NoError(t, err, "relative add-dir with -C")
+		if !called || req.InitialDraft == nil {
+			t.Fatalf("expected draft TUI launch, got called=%v req=%+v", called, req)
+		}
+		if !slices.Equal(req.InitialDraft.AdditionalDirs, []string{canonShared}) {
+			t.Fatalf("expected canonical AdditionalDirs [%q], got %v", canonShared, req.InitialDraft.AdditionalDirs)
+		}
+	})
+
+	t.Run("existing directory with spaces classifies as path", func(t *testing.T) {
+		parent := t.TempDir()
+		spacedDir := filepath.Join(parent, "dir with spaces")
+		check.NoError(t, os.MkdirAll(spacedDir, 0o755), "mkdir spacedDir")
+		t.Chdir(parent)
+
+		for _, arg := range []string{spacedDir, "./dir with spaces", "dir with spaces"} {
+			req, called, err := runRoot(arg)
+			check.NoError(t, err, "launch with spaced dir "+arg)
+			if !called || req.InitialThread != "" || req.InitialProject == "" {
+				t.Fatalf("expected project draft launch for %q, got called=%v req=%+v", arg, called, req)
+			}
 		}
 	})
 
@@ -6082,6 +6118,9 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		}{
 			{name: "unknown single word", args: []string{"--provider", "mock", "unknown-command"}, want: "unknown command"},
 			{name: "missing path with spaces", args: []string{"--provider", "mock", filepath.Join(repo, "missing folder")}, want: "workspace path"},
+			{name: "missing explicit relative path with spaces", args: []string{"--provider", "mock", "./dir with spaces"}, want: "workspace path"},
+			{name: "unknown provider", args: []string{"--provider", "nonexistent"}, want: "mock"},
+			{name: "nonexistent local add-dir", args: []string{"--add-dir", filepath.Join(t.TempDir(), "does-not-exist")}, want: "does not exist"},
 			{name: "continue with worktree", args: []string{"-c", "--worktree"}, want: "--continue"},
 			{name: "resume with scratch", args: []string{"-r", "--scratch"}, want: "--resume"},
 			{name: "continue with prompt", args: []string{"-c", "-p", "hi"}, want: "--continue"},

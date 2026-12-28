@@ -1,14 +1,17 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"strings"
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -163,6 +166,57 @@ func TestCLIPairAndEnvironmentLink(t *testing.T) {
 	if !strings.Contains(probeOut, "status=connected") {
 		t.Fatalf("unexpected probe output:\n%s", probeOut)
 	}
+
+	t.Run("remote env prompt without -C or --scratch fails before CreateThread", func(t *testing.T) {
+		called := false
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			withTestServer(app.WithWorkerCount(2)),
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+			cli.WithTUIRunner(func(context.Context, cli.TUIRequest) error {
+				called = true
+				return nil
+			}),
+		)
+		root.SetArgs([]string{"--home", localHome, "--env", "workstation", "fix tests"})
+		err := root.ExecuteContext(context.Background())
+		if err == nil {
+			t.Fatalf("expected error for remote --env prompt without -C or --scratch")
+		}
+		if called {
+			t.Fatalf("expected TUI runner not to be called")
+		}
+		if !strings.Contains(err.Error(), "-C") || !strings.Contains(err.Error(), "--scratch") {
+			t.Fatalf("expected error instructing user to pass -C or --scratch, got: %v", err)
+		}
+	})
+
+	t.Run("remote env skips local os.Stat on --add-dir", func(t *testing.T) {
+		var gotReq cli.TUIRequest
+		called := false
+		var stdout, stderr bytes.Buffer
+		root := cli.NewRootCommand(
+			withTestServer(app.WithWorkerCount(2)),
+			cli.WithStreams(&stdout, &stderr),
+			cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+			cli.WithTUIRunner(func(_ context.Context, req cli.TUIRequest) error {
+				called = true
+				gotReq = req
+				return nil
+			}),
+		)
+		root.SetArgs([]string{"--home", localHome, "--env", "workstation", "--add-dir", "/remote-only-nonexistent"})
+		if err := root.ExecuteContext(context.Background()); err != nil {
+			t.Fatalf("expected remote --add-dir to skip local stat, got: %v", err)
+		}
+		if !called || gotReq.InitialDraft == nil {
+			t.Fatalf("expected draft TUI launch, got called=%v req=%+v", called, gotReq)
+		}
+		if len(gotReq.InitialDraft.AdditionalDirs) != 1 || gotReq.InitialDraft.AdditionalDirs[0] != "/remote-only-nonexistent" {
+			t.Fatalf("unexpected remote draft AdditionalDirs: %v", gotReq.InitialDraft.AdditionalDirs)
+		}
+	})
 
 	unlinkOut, stderr, err := runCLI(t, localHome, nil, "environment", "unlink", "workstation")
 	if err != nil {

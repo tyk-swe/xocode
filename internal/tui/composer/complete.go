@@ -331,7 +331,7 @@ func cleanAdditionalDirs(root string, dirs []string) []string {
 		return nil
 	}
 	cleanRoot := ""
-	if root != "" {
+	if strings.TrimSpace(root) != "" {
 		cleanRoot = filepath.Clean(root)
 	}
 	seen := make(map[string]struct{}, len(dirs))
@@ -341,7 +341,11 @@ func cleanAdditionalDirs(root string, dirs []string) []string {
 		if trimmed == "" {
 			continue
 		}
-		cleaned := filepath.Clean(trimmed)
+		candidate := trimmed
+		if !filepath.IsAbs(candidate) && cleanRoot != "" {
+			candidate = filepath.Join(cleanRoot, candidate)
+		}
+		cleaned := filepath.Clean(candidate)
 		if cleanRoot != "" && cleaned == cleanRoot {
 			continue
 		}

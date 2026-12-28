@@ -129,8 +129,10 @@ func (m Model) commandFingerprint() commandFingerprint {
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
-		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.ThreadAddDir, keymap.ThreadDirs, keymap.RunStop, keymap.DiffOpen:
+		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
+	case keymap.ThreadAddDir, keymap.ThreadDirs:
+		return m.activeThreadID != "" || m.draftMode
 	case keymap.MessageCopy, keymap.TranscriptCopy, keymap.ThreadExport:
 		return m.activeThreadID != "" && m.activeProj != nil
 	case keymap.ThreadMergeBack:
@@ -939,7 +941,7 @@ func trimMatchingQuotes(raw string) string {
 }
 
 func (m Model) handleAddDirCommand(raw string) (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
+	if m.activeThreadID == "" && !m.draftMode {
 		return m, m.setToast(toastError, "No active thread for /add-dir")
 	}
 	path := trimMatchingQuotes(raw)
@@ -955,6 +957,12 @@ func (m Model) handleAddDirCommand(raw string) (Model, tea.Cmd) {
 		return m, m.setToast(toastInfo, "Directory already attached: "+canon)
 	}
 	updated := append(slices.Clone(current), canon)
+	if m.draftMode && m.activeThreadID == "" {
+		m.draft.AdditionalDirs = updated
+		m.bumpDomain(domainThreadProj)
+		scan := m.syncWorkspaceRoot()
+		return m, tea.Batch(scan, m.setToast(toastSuccess, "Added directory: "+canon))
+	}
 	return m, m.dispatchCmd("Added directory: "+canon, domain.ThreadAdditionalDirsSetCommand{
 		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadAdditionalDirsSet),
 		AdditionalDirs: updated,
@@ -962,7 +970,7 @@ func (m Model) handleAddDirCommand(raw string) (Model, tea.Cmd) {
 }
 
 func (m Model) handleDirsCommand(raw string) (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
+	if m.activeThreadID == "" && !m.draftMode {
 		return m, m.setToast(toastError, "No active thread for /dirs")
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -1002,6 +1010,12 @@ func (m Model) handleDirsCommand(raw string) (Model, tea.Cmd) {
 	}
 	removed := current[idx]
 	updated := slices.Delete(slices.Clone(current), idx, idx+1)
+	if m.draftMode && m.activeThreadID == "" {
+		m.draft.AdditionalDirs = updated
+		m.bumpDomain(domainThreadProj)
+		scan := m.syncWorkspaceRoot()
+		return m, tea.Batch(scan, m.setToast(toastSuccess, "Removed directory: "+removed))
+	}
 	return m, m.dispatchCmd("Removed directory: "+removed, domain.ThreadAdditionalDirsSetCommand{
 		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadAdditionalDirsSet),
 		AdditionalDirs: updated,
