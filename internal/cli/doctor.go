@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"io"
@@ -110,6 +111,25 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 						),
 					)
 				}
+				if report.LastWorktreeCleanup != nil {
+					skipped := skippedWorktreeOrphans(report.LastWorktreeCleanup.Orphans)
+					fmt.Fprintf(out, "Worktree Cleanup:  %s\n",
+						usererr.FormatDoctorLastWorktreeCleanup(
+							report.LastWorktreeCleanup.RanAt,
+							report.LastWorktreeCleanup.Evaluated,
+							report.LastWorktreeCleanup.Enqueued,
+							report.LastWorktreeCleanup.OrphansCleaned,
+							len(skipped),
+						),
+					)
+					if len(skipped) > 0 {
+						fmt.Fprintf(out, "Skipped Orphan Worktrees: %d\n", len(skipped))
+						for _, orphan := range skipped {
+							fmt.Fprintf(out, "  - %s (%s)\n", orphan.Path, cmp.Or(strings.TrimSpace(orphan.Reason), "skipped"))
+						}
+						fmt.Fprintln(out, "  Inspect these paths manually or run `xocode doctor --fix` after cleaning up.")
+					}
+				}
 
 				if report.Fix.Applied {
 					fmt.Fprintf(out, "\nMaintenance Applied:\n")
@@ -117,6 +137,8 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					fmt.Fprintf(out, "  Cleaned Queue Items:     %d\n", report.Fix.PrunedOutboxRows)
 					fmt.Fprintf(out, "  Cleaned Checkpoints:     %d\n", report.Fix.PrunedCheckpointRefs)
 					fmt.Fprintf(out, "  Cleaned Worktrees:       %d\n", report.Fix.PrunedWorktreeRepos)
+					fmt.Fprintf(out, "  Cleaned Orphan Worktrees: %d\n", report.Fix.CleanedOrphanWorktrees)
+					fmt.Fprintf(out, "  Skipped Orphan Worktrees: %d\n", report.Fix.SkippedOrphanWorktrees)
 					fmt.Fprintf(out, "  Cleaned Attachments:     %d\n", report.Fix.PrunedAttachments)
 				}
 				return doctorHealthError(report)
@@ -220,4 +242,14 @@ func doctorHealthError(report app.DoctorReport) error {
 
 func formatDoctorQueueHealth(counts map[string]int64) string {
 	return usererr.FormatDoctorQueueHealth(usererr.CLI, counts)
+}
+
+func skippedWorktreeOrphans(orphans []app.OrphanWorktreeReport) []app.OrphanWorktreeReport {
+	var skipped []app.OrphanWorktreeReport
+	for _, orphan := range orphans {
+		if !orphan.Cleaned {
+			skipped = append(skipped, orphan)
+		}
+	}
+	return skipped
 }

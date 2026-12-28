@@ -744,6 +744,21 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 			PrunedToolItems:  3,
 			BytesSaved:       1024,
 		},
+		LastWorktreeCleanup: &DoctorWorktreeCleanupSummary{
+			RanAt:          time.Date(2026, 4, 1, 12, 5, 0, 0, time.UTC),
+			Evaluated:      3,
+			Enqueued:       1,
+			OrphansFound:   2,
+			OrphansCleaned: 1,
+			Orphans: []DoctorOrphanWorktree{
+				{Path: "/tmp/wt/thr_clean", Cleaned: true},
+				{Path: "/tmp/wt/thr_ignored", Cleaned: false, Reason: "contains gitignored files"},
+			},
+		},
+		Fix: DoctorFixSummary{
+			CleanedOrphanWorktrees: 1,
+			SkippedOrphanWorktrees: 1,
+		},
 	}
 
 	m := bootModel(t, fb, 120, 44)
@@ -759,6 +774,9 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 		"attention needed",
 		"4 queue items, 3 tool outputs",
 		"bytes saved",
+		"Worktree cleanup",
+		"/tmp/wt/thr_ignored",
+		"contains gitignored files",
 	}, []string{"VACUUM", "Orphan refs", "Pruned outbox", "Pruned refs", "outbox=", "toolItems="})
 
 	m = sendKey(t, m, press('f'))
@@ -766,6 +784,12 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 		"Maintenance finished, but health issues remain",
 		"Database compacted",
 	}, []string{"Maintenance fixes applied", "VACUUM"})
+
+	m = sendKey(t, m, press(tea.KeyPgDown))
+	assertScreen(t, m, []string{
+		"Cleaned orphans",
+		"Skipped orphans",
+	}, nil)
 }
 
 func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {

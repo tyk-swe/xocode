@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ type OrphanWorktreeReport struct {
 }
 
 type WorktreeCleanupReport struct {
+	RanAt          time.Time              `json:"ranAt,omitempty"`
 	Evaluated      int                    `json:"evaluated"`
 	Enqueued       int                    `json:"enqueued"`
 	PrunedRepos    int                    `json:"prunedRepos"`
@@ -52,6 +54,7 @@ type worktreeCleanupSweeper struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+	last   *WorktreeCleanupReport
 }
 
 func newWorktreeCleanupSweeper(st *store.Store, engine *orchestrator.Engine, rules config.WorktreeCleanupConfig) *worktreeCleanupSweeper {
@@ -84,6 +87,17 @@ func (s *worktreeCleanupSweeper) Close() {
 		cancel()
 	}
 	s.wg.Wait()
+}
+
+func (s *worktreeCleanupSweeper) LastReport() *WorktreeCleanupReport {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.last == nil {
+		return nil
+	}
+	cp := *s.last
+	cp.Orphans = slices.Clone(s.last.Orphans)
+	return &cp
 }
 
 func (s *worktreeCleanupSweeper) loop(ctx context.Context) {
@@ -166,6 +180,7 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 	}
 
 	now := time.Now().UTC()
+	report.RanAt = now
 	reposToPrune := make(map[string]struct{})
 	for _, shell := range shells {
 		if ctx.Err() != nil {
@@ -216,6 +231,14 @@ func (s *worktreeCleanupSweeper) sweepOnce(ctx context.Context) WorktreeCleanupR
 			}
 		}
 	}
+	slices.SortFunc(report.Orphans, func(a, b OrphanWorktreeReport) int {
+		return cmp.Compare(a.Path, b.Path)
+	})
+	stored := report
+	stored.Orphans = slices.Clone(report.Orphans)
+	s.mu.Lock()
+	s.last = &stored
+	s.mu.Unlock()
 	return report
 }
 
@@ -261,7 +284,7 @@ func (s *worktreeCleanupSweeper) sweepOrphanWorktrees(
 				report.Orphans = append(report.Orphans, OrphanWorktreeReport{
 					Path:    cand.path,
 					Cleaned: false,
-					Reason:  fmt.Sprintf("inspection error: %v", err),
+					Reason:  fmt.Sprintf("dirty-state scan error: %v", err),
 				})
 				continue
 			}
@@ -274,8 +297,21 @@ func (s *worktreeCleanupSweeper) sweepOrphanWorktrees(
 				continue
 			}
 
-			if ignored, err := checkpoint.HasIgnoredFiles(ctx, cand.path); err != nil || ignored {
-				report.Orphans = append(report.Orphans, OrphanWorktreeReport{Path: cand.path, Reason: "could not rule out ignored files"})
+			ignored, err := checkpoint.HasIgnoredFiles(ctx, cand.path)
+			if err != nil {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{
+					Path:    cand.path,
+					Cleaned: false,
+					Reason:  fmt.Sprintf("ignored-file scan error: %v", err),
+				})
+				continue
+			}
+			if ignored {
+				report.Orphans = append(report.Orphans, OrphanWorktreeReport{
+					Path:    cand.path,
+					Cleaned: false,
+					Reason:  "contains gitignored files",
+				})
 				continue
 			}
 

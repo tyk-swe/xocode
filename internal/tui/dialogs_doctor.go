@@ -438,6 +438,36 @@ func doctorStateSection(report DoctorReport) statusSection {
 			),
 		})
 	}
+	if report.LastWorktreeCleanup != nil {
+		var skipped []DoctorOrphanWorktree
+		for _, o := range report.LastWorktreeCleanup.Orphans {
+			if !o.Cleaned {
+				skipped = append(skipped, o)
+			}
+		}
+		rows = append(rows, statusRow{
+			"Worktree cleanup",
+			usererr.FormatDoctorLastWorktreeCleanup(
+				report.LastWorktreeCleanup.RanAt,
+				report.LastWorktreeCleanup.Evaluated,
+				report.LastWorktreeCleanup.Enqueued,
+				report.LastWorktreeCleanup.OrphansCleaned,
+				len(skipped),
+			),
+		})
+		if len(skipped) > 0 {
+			rows = append(rows, statusRow{
+				"Skipped orphans",
+				fmt.Sprintf("%d · inspect paths manually or press f to retry", len(skipped)),
+			})
+			for _, o := range skipped {
+				rows = append(rows, statusRow{
+					"Skipped orphan",
+					fmt.Sprintf("%s (%s)", o.Path, cmp.Or(strings.TrimSpace(o.Reason), "skipped")),
+				})
+			}
+		}
+	}
 	return statusSection{title: "State", rows: rows}
 }
 
@@ -447,6 +477,8 @@ func doctorFixSection(fix DoctorFixSummary) statusSection {
 		{"Cleaned queue items", fmt.Sprintf("%d", fix.PrunedOutboxRows)},
 		{"Cleaned checkpoints", fmt.Sprintf("%d", fix.PrunedCheckpointRefs)},
 		{"Cleaned worktrees", fmt.Sprintf("%d", fix.PrunedWorktreeRepos)},
+		{"Cleaned orphans", fmt.Sprintf("%d", fix.CleanedOrphanWorktrees)},
+		{"Skipped orphans", fmt.Sprintf("%d", fix.SkippedOrphanWorktrees)},
 	}
 	if fix.PrunedAttachments > 0 {
 		rows = append(rows, statusRow{"Cleaned files", fmt.Sprintf("%d", fix.PrunedAttachments)})

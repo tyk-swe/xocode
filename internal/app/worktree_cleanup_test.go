@@ -245,6 +245,49 @@ func TestWorktreeCleanupSweeperOrphanDiscoveryAndSafety(t *testing.T) {
 	waitForWorktreeRemoval(t, userWorktree, false)
 	waitForWorktreeRemoval(t, otherWorktree, false)
 	waitForWorktreeRemoval(t, ignored, false)
+
+	last := a.worktreeCleanup.LastReport()
+	if last == nil || last.RanAt.IsZero() {
+		t.Fatalf("expected LastReport with RanAt after sweep, got %+v", last)
+	}
+	if last.OrphansFound != 6 || last.OrphansCleaned != 1 {
+		t.Fatalf("unexpected LastReport orphan counts: %+v", last)
+	}
+	ignoredCanon, err := checkpoint.CanonicalizePath(ignored)
+	check.NoError(t, err, "canonicalize ignored orphan")
+	foundIgnoredReason := false
+	for _, orphan := range last.Orphans {
+		if orphan.Path == ignoredCanon {
+			if orphan.Cleaned || orphan.Reason != "contains gitignored files" {
+				t.Fatalf("expected ignored orphan reason %q, got %+v", "contains gitignored files", orphan)
+			}
+			foundIgnoredReason = true
+		}
+	}
+	if !foundIgnoredReason {
+		t.Fatalf("expected ignored orphan %s in LastReport: %+v", ignoredCanon, last.Orphans)
+	}
+
+	docReport, err := a.Doctor(ctx, false)
+	check.NoError(t, err, "Doctor(false)")
+	if docReport.LastWorktreeCleanup == nil || docReport.LastWorktreeCleanup.OrphansFound != 6 {
+		t.Fatalf("expected DoctorReport.LastWorktreeCleanup populated, got %+v", docReport.LastWorktreeCleanup)
+	}
+	tuiReport := DoctorReportForTUI(docReport)
+	if tuiReport.LastWorktreeCleanup == nil || len(tuiReport.LastWorktreeCleanup.Orphans) != len(docReport.LastWorktreeCleanup.Orphans) {
+		t.Fatalf("expected DoctorReportForTUI to preserve LastWorktreeCleanup, got %+v", tuiReport.LastWorktreeCleanup)
+	}
+
+	secondCleanOrphan := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "orphan-clean-branch-2", secondCleanOrphan)
+	check.NoError(t, err, "CreateWorktree secondCleanOrphan")
+
+	fixReport, err := a.Doctor(ctx, true)
+	check.NoError(t, err, "Doctor(true)")
+	if fixReport.Fix.CleanedOrphanWorktrees != 1 || fixReport.Fix.SkippedOrphanWorktrees != 5 {
+		t.Fatalf("expected Doctor --fix to clean 1 and skip 5 orphans, got %+v", fixReport.Fix)
+	}
+	waitForWorktreeRemoval(t, secondCleanOrphan, true)
 }
 
 func setupWorktreeCleanupSweepFixture(

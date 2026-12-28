@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -724,5 +725,60 @@ func TestIsWorktreeDirtySubmodulesNestedReposAndSymlinkBoundary(t *testing.T) {
 	}
 	if status.Dirty() {
 		t.Fatalf("expected symlink pointing outside worktree not to be followed, got %+v", status)
+	}
+}
+
+func TestIsWorktreeDirtyPrunesLargeIgnoredDirAndNegatedRules(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo := initTestGitRepo(t, filepath.Join(t.TempDir(), "large-ignored-repo"), map[string]string{
+		".gitignore": "node_modules/\nbuild/*\n!build/keep/\n",
+		"main.go":    "package main\n",
+	})
+
+	for dirIdx := range 100 {
+		pkgDir := filepath.Join(repo, "node_modules", fmt.Sprintf("pkg-%03d", dirIdx))
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", pkgDir, err)
+		}
+		for fileIdx := range 1005 {
+			f, err := os.Create(filepath.Join(pkgDir, fmt.Sprintf("f_%04d.js", fileIdx)))
+			if err != nil {
+				t.Fatalf("create ignored file: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close ignored file: %v", err)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Join(repo, "build", "ignored-out"), 0o755); err != nil {
+		t.Fatalf("mkdir build/ignored-out: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "build", "ignored-out", "artifact.bin"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write build/ignored-out/artifact.bin: %v", err)
+	}
+
+	status, err := IsWorktreeDirty(ctx, repo)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty with >%d ignored files: %v", maxNestedRepoWalkEntries, err)
+	}
+	if status.Dirty() {
+		t.Fatalf("expected clean worktree with only ignored files, got %+v", status)
+	}
+
+	nestedRepo := initTestGitRepo(t, filepath.Join(repo, "build", "keep", "nested-repo"), map[string]string{
+		"nested.txt": "hello\n",
+	})
+	status, err = IsWorktreeDirty(ctx, repo)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty with unignored nested repo: %v", err)
+	}
+	if !status.Dirty() || len(status.NestedRepos) != 1 || status.NestedRepos[0] != "build/keep/nested-repo" {
+		t.Fatalf("expected unignored nested repo under negated gitignore rule, got %+v", status)
+	}
+	if err := os.RemoveAll(nestedRepo); err != nil {
+		t.Fatalf("remove nested repo: %v", err)
 	}
 }

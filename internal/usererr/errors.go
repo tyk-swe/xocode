@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -138,6 +139,9 @@ func Format(surface Surface, err error) string {
 		}
 		return "Project relocation conflicted with current workspace state. Run `xocode project show` and retry."
 	}
+	if msg, ok := formatSharedCheckoutBusyError(surface, err); ok {
+		return msg
+	}
 
 	var policyErr *orchestrator.PolicyError
 	if errors.As(err, &policyErr) {
@@ -202,6 +206,125 @@ func mapOrchestratorSentinel(surface Surface, err error) string {
 		return "Action could not be applied right now."
 	}
 	return stripInternalPrefixes(strings.TrimSpace(err.Error()))
+}
+
+func formatSharedCheckoutBusyError(surface Surface, err error) (string, bool) {
+	var busyErr *orchestrator.SharedCheckoutBusyError
+	if errors.As(err, &busyErr) {
+		holders := make([]string, 0, len(busyErr.Conflicts))
+		seen := make(map[string]struct{}, len(busyErr.Conflicts))
+		for _, c := range busyErr.Conflicts {
+			label := strings.TrimSpace(string(c.ThreadID))
+			if title := strings.TrimSpace(c.ThreadTitle); title != "" {
+				label = fmt.Sprintf("%q", title)
+			}
+			if label == "" {
+				continue
+			}
+			if _, dup := seen[label]; dup {
+				continue
+			}
+			seen[label] = struct{}{}
+			holders = append(holders, label)
+		}
+		return buildSharedCheckoutBusyMessage(surface, holders), true
+	}
+	raw := strings.TrimSpace(err.Error())
+	if errors.Is(err, orchestrator.ErrSharedCheckoutBusy) || strings.Contains(raw, orchestrator.ErrSharedCheckoutBusy.Error()) {
+		holders := extractSharedCheckoutHolders(raw)
+		return buildSharedCheckoutBusyMessage(surface, holders), true
+	}
+	return "", false
+}
+
+func buildSharedCheckoutBusyMessage(surface Surface, holders []string) string {
+	action := "stop it with /stop"
+	if surface == CLI {
+		action = "stop it with `xocode thread stop`"
+	}
+	if len(holders) == 0 {
+		stopAction := "stop the active thread with /stop"
+		if surface == CLI {
+			stopAction = "stop the active thread with `xocode thread stop`"
+		}
+		return fmt.Sprintf("This shared checkout is busy with an active run. Wait for it to finish, %s, or use an isolated worktree.", stopAction)
+	}
+	if len(holders) == 1 {
+		return fmt.Sprintf("This shared checkout is busy because active thread %s is running. Wait for it to finish, %s, or use an isolated worktree.", holders[0], action)
+	}
+	stopPlural := "stop them with /stop"
+	if surface == CLI {
+		stopPlural = "stop them with `xocode thread stop`"
+	}
+	return fmt.Sprintf("This shared checkout is busy because active threads %s are running. Wait for them to finish, %s, or use an isolated worktree.", strings.Join(holders, ", "), stopPlural)
+}
+
+func extractSharedCheckoutHolders(raw string) []string {
+	_, rest, ok := strings.Cut(raw, " is held by active thread(s) ")
+	if !ok {
+		return nil
+	}
+	rest = strings.TrimSpace(rest)
+	var holders []string
+	seen := make(map[string]struct{})
+	add := func(label string) {
+		if label == "" {
+			return
+		}
+		if _, dup := seen[label]; dup {
+			return
+		}
+		seen[label] = struct{}{}
+		holders = append(holders, label)
+	}
+	for rest != "" {
+		rest = strings.TrimLeft(rest, ", ")
+		if rest == "" {
+			break
+		}
+		if rest[0] == '"' {
+			quoted, tail, ok := cutGoQuotedPrefix(rest)
+			if ok {
+				add(quoted)
+				rest = strings.TrimSpace(tail)
+				if strings.HasPrefix(rest, "(") {
+					if end := strings.IndexByte(rest, ')'); end >= 0 {
+						rest = strings.TrimSpace(rest[end+1:])
+					}
+				}
+				continue
+			}
+		}
+		token, tail, _ := strings.Cut(rest, ",")
+		add(strings.TrimSpace(token))
+		rest = strings.TrimSpace(tail)
+	}
+	return holders
+}
+
+func cutGoQuotedPrefix(s string) (string, string, bool) {
+	if len(s) < 2 || s[0] != '"' {
+		return "", s, false
+	}
+	escaped := false
+	for i := 1; i < len(s); i++ {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == '"' {
+			candidate := s[:i+1]
+			if _, err := strconv.Unquote(candidate); err != nil {
+				return "", s, false
+			}
+			return candidate, s[i+1:], true
+		}
+	}
+	return "", s, false
 }
 
 func formatClientError(surface Surface, raw string) (string, bool) {

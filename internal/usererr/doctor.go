@@ -52,6 +52,19 @@ func FormatDoctorLastPrune(ranAt time.Time, prunedQueueItems int64, prunedToolIt
 	)
 }
 
+func FormatDoctorLastWorktreeCleanup(ranAt time.Time, evaluated, enqueued, orphansCleaned, orphansSkipped int) string {
+	counts := fmt.Sprintf("%d evaluated, %d enqueued, %d orphan(s) cleaned, %d skipped",
+		evaluated,
+		enqueued,
+		orphansCleaned,
+		orphansSkipped,
+	)
+	if ranAt.IsZero() {
+		return counts
+	}
+	return fmt.Sprintf("%s (%s)", ranAt.UTC().Format("2006-01-02T15:04:05Z"), counts)
+}
+
 func FormatDoctorProcessStart(startTimeMs int64) string {
 	if startTimeMs <= 0 {
 		return "unknown"

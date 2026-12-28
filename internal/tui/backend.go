@@ -262,12 +262,14 @@ type DoctorProviderSummary struct {
 }
 
 type DoctorFixSummary struct {
-	Applied              bool  `json:"applied"`
-	Vacuumed             bool  `json:"vacuumed"`
-	PrunedOutboxRows     int64 `json:"prunedOutboxRows"`
-	PrunedCheckpointRefs int   `json:"prunedCheckpointRefs"`
-	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
-	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
+	Applied                bool  `json:"applied"`
+	Vacuumed               bool  `json:"vacuumed"`
+	PrunedOutboxRows       int64 `json:"prunedOutboxRows"`
+	PrunedCheckpointRefs   int   `json:"prunedCheckpointRefs"`
+	PrunedWorktreeRepos    int   `json:"prunedWorktreeRepos"`
+	PrunedAttachments      int   `json:"prunedAttachments,omitempty"`
+	CleanedOrphanWorktrees int   `json:"cleanedOrphanWorktrees,omitempty"`
+	SkippedOrphanWorktrees int   `json:"skippedOrphanWorktrees,omitempty"`
 }
 
 type TriageBundle struct {
@@ -310,31 +312,48 @@ type DoctorPruneSummary struct {
 	BytesSaved       int64     `json:"bytesSaved"`
 }
 
+type DoctorOrphanWorktree struct {
+	Path    string `json:"path"`
+	Cleaned bool   `json:"cleaned"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+type DoctorWorktreeCleanupSummary struct {
+	RanAt          time.Time              `json:"ranAt,omitempty"`
+	Evaluated      int                    `json:"evaluated"`
+	Enqueued       int                    `json:"enqueued"`
+	PrunedRepos    int                    `json:"prunedRepos"`
+	OrphansFound   int                    `json:"orphansFound,omitempty"`
+	OrphansCleaned int                    `json:"orphansCleaned,omitempty"`
+	Orphans        []DoctorOrphanWorktree `json:"orphans,omitempty"`
+}
+
 type DoctorReport struct {
-	HomeDir              string                     `json:"homeDir"`
-	ConfigPath           string                     `json:"configPath"`
-	DBPath               string                     `json:"dbPath"`
-	DBSizeBytes          int64                      `json:"dbSizeBytes"`
-	IntegrityCheck       string                     `json:"integrityCheck"`
-	Healthy              bool                       `json:"healthy"`
-	HealthIssues         []string                   `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus            `json:"git"`
-	Providers            []DoctorProviderSummary    `json:"providers"`
-	ProjectCount         int                        `json:"projectCount"`
-	ThreadCount          int                        `json:"threadCount"`
-	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
-	DeletedThreadCount   int                        `json:"deletedThreadCount"`
-	EventCount           int64                      `json:"eventCount"`
-	ReceiptCount         int64                      `json:"receiptCount"`
-	OutboxCounts         map[string]int64           `json:"outboxCounts"`
-	WorkflowRunCount     int64                      `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
-	Host                 DoctorHostHealth           `json:"host"`
-	Processes            service.ProcessDiagnostics `json:"processes"`
-	LastPrune            *DoctorPruneSummary        `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary           `json:"fix"`
+	HomeDir              string                        `json:"homeDir"`
+	ConfigPath           string                        `json:"configPath"`
+	DBPath               string                        `json:"dbPath"`
+	DBSizeBytes          int64                         `json:"dbSizeBytes"`
+	IntegrityCheck       string                        `json:"integrityCheck"`
+	Healthy              bool                          `json:"healthy"`
+	HealthIssues         []string                      `json:"healthIssues,omitempty"`
+	Git                  DoctorGitStatus               `json:"git"`
+	Providers            []DoctorProviderSummary       `json:"providers"`
+	ProjectCount         int                           `json:"projectCount"`
+	ThreadCount          int                           `json:"threadCount"`
+	ArchivedThreadCount  int                           `json:"archivedThreadCount"`
+	DeletedThreadCount   int                           `json:"deletedThreadCount"`
+	EventCount           int64                         `json:"eventCount"`
+	ReceiptCount         int64                         `json:"receiptCount"`
+	OutboxCounts         map[string]int64              `json:"outboxCounts"`
+	WorkflowRunCount     int64                         `json:"workflowRunCount"`
+	PendingWorkflowAsks  int64                         `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs []OrphanCheckpointRef         `json:"orphanCheckpointRefs"`
+	OrphanAttachments    []string                      `json:"orphanAttachments,omitempty"`
+	Host                 DoctorHostHealth              `json:"host"`
+	Processes            service.ProcessDiagnostics    `json:"processes"`
+	LastPrune            *DoctorPruneSummary           `json:"lastPrune,omitempty"`
+	LastWorktreeCleanup  *DoctorWorktreeCleanupSummary `json:"lastWorktreeCleanup,omitempty"`
+	Fix                  DoctorFixSummary              `json:"fix"`
 }
 
 type Backend interface {

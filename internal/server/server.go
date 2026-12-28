@@ -405,6 +405,8 @@ func handle[I, O any](mux *http.ServeMux, method rpc.Method[I, O], fn func(conte
 				result.Code = "workspace_missing"
 			case errors.Is(err, orchestrator.ErrProjectRelocateConflict):
 				result.Code = "project_relocate_conflict"
+			case errors.Is(err, orchestrator.ErrSharedCheckoutBusy):
+				result.Code = "shared_checkout_busy"
 			case errors.Is(err, os.ErrExist):
 				result.Code = "already_exists"
 			case errors.Is(err, forge.ErrPushHooksApprovalRequired):

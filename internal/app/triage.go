@@ -573,6 +573,18 @@ func redactDoctorReport(report DoctorReport, redact func(string) string) DoctorR
 		}
 		out.Processes.Processes = procs
 	}
+	if report.LastWorktreeCleanup != nil {
+		cp := *report.LastWorktreeCleanup
+		if len(cp.Orphans) > 0 {
+			wtOrphans := slices.Clone(cp.Orphans)
+			for i := range wtOrphans {
+				wtOrphans[i].Path = redact(wtOrphans[i].Path)
+				wtOrphans[i].Reason = redact(wtOrphans[i].Reason)
+			}
+			cp.Orphans = wtOrphans
+		}
+		out.LastWorktreeCleanup = &cp
+	}
 	return out
 }
 

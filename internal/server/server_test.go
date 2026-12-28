@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -32,6 +33,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
@@ -39,6 +41,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -1153,5 +1156,86 @@ func TestRPCRelocateProjectAndWorkspaceMissingErrorCode(t *testing.T) {
 		if relocated.Project.WorkspaceRoot != canonNew {
 			t.Fatalf("relocated WorkspaceRoot = %q, want %q", relocated.Project.WorkspaceRoot, newRoot)
 		}
+	}
+}
+
+func TestServerRPCMapsSharedCheckoutBusyError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	repo := filepath.Join(t.TempDir(), "shared-repo")
+	check.NoError(t, os.MkdirAll(repo, 0o755), "mkdir repo")
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init")
+	git("config", "user.name", "Server Test")
+	git("config", "user.email", "server@test.local")
+	check.NoError(t, os.WriteFile(filepath.Join(repo, "main.txt"), []byte("v1\n"), 0o644), "write main.txt")
+	git("add", ".")
+	git("commit", "-m", "initial")
+	git("branch", "feature-branch")
+
+	adapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}),
+	)
+
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start server")
+	defer func() { check.NoError(t, srv.Close(), "close server") }()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial server")
+	defer c.Close()
+
+	proj, _, err := c.RegisterProject(ctx, repo, "SharedRepo")
+	check.NoError(t, err, "register project")
+
+	holder, err := c.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Build API",
+		InitialMessage: "keep running",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	check.NoError(t, err, "create holder thread")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tp, found, err := c.GetThread(ctx, holder.Thread.ID)
+		check.NoError(t, err, "get holder thread")
+		if found && len(tp.ProviderTurns) > 0 && tp.ProviderTurns[0].Status == domain.ProviderTurnRunning {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	_, err = c.RunStackedGitAction(ctx, forge.StackedGitRequest{
+		Target: domain.WorkspaceTarget{ProjectID: proj.ID},
+		Action: forge.StackedActionCommit,
+	})
+	if err == nil {
+		t.Fatal("expected RunStackedGitAction to fail with shared checkout busy error")
+	}
+	if !errors.Is(err, orchestrator.ErrSharedCheckoutBusy) {
+		t.Fatalf("RunStackedGitAction err = %v, want errors.Is(_, ErrSharedCheckoutBusy)", err)
+	}
+	if !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("RunStackedGitAction err = %v, want errors.Is(_, ErrActiveRunInProgress)", err)
+	}
+
+	cliMsg := usererr.Format(usererr.CLI, err)
+	if !strings.Contains(cliMsg, `"Build API"`) || !strings.Contains(cliMsg, "xocode thread stop") || strings.Contains(cliMsg, "orchestrator:") {
+		t.Fatalf("unexpected CLI formatted error: %q", cliMsg)
+	}
+	tuiMsg := usererr.Format(usererr.TUI, err)
+	if !strings.Contains(tuiMsg, `"Build API"`) || !strings.Contains(tuiMsg, "/stop") || strings.Contains(tuiMsg, "orchestrator:") {
+		t.Fatalf("unexpected TUI formatted error: %q", tuiMsg)
 	}
 }

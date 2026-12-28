@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
@@ -235,5 +236,66 @@ func TestDoctorPresentationHelpers(t *testing.T) {
 	}
 	if got := FormatDoctorProcessElapsed(95_000); got != "1m35s" {
 		t.Fatalf("FormatDoctorProcessElapsed(95_000) = %q, want %q", got, "1m35s")
+	}
+
+	wt := FormatDoctorLastWorktreeCleanup(time.Date(2026, 4, 1, 12, 5, 0, 0, time.UTC), 3, 1, 2, 1)
+	if !strings.Contains(wt, "2026-04-01T12:05:00Z") || !strings.Contains(wt, "3 evaluated, 1 enqueued, 2 orphan(s) cleaned, 1 skipped") {
+		t.Fatalf("unexpected FormatDoctorLastWorktreeCleanup: %q", wt)
+	}
+}
+
+func TestFormatSharedCheckoutBusyErrorInProcessAndRPC(t *testing.T) {
+	t.Parallel()
+
+	inProcess := &orchestrator.SharedCheckoutBusyError{
+		CheckoutRoot: "/workspace/my-repo",
+		Conflicts: []orchestrator.SharedCheckoutConflict{
+			{
+				CheckoutRoot: "/workspace/my-repo",
+				ThreadID:     domain.ThreadID("thr_abc123"),
+				ThreadTitle:  "Build API, v2",
+			},
+		},
+	}
+	rpcWrapped := fmt.Errorf("%w: checkout /workspace/my-repo is held by active thread(s) \"Build API, v2\" (thr_abc123)", orchestrator.ErrSharedCheckoutBusy)
+	multiRPC := fmt.Errorf("%w: checkout /workspace/my-repo is held by active thread(s) \"Build API\" (thr_1), \"Fix tests\" (thr_2)", orchestrator.ErrSharedCheckoutBusy)
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantNames []string
+	}{
+		{name: "in-process typed error", err: inProcess, wantNames: []string{`"Build API, v2"`}},
+		{name: "rpc wrapped single holder", err: rpcWrapped, wantNames: []string{`"Build API, v2"`}},
+		{name: "rpc wrapped multi holder", err: multiRPC, wantNames: []string{`"Build API"`, `"Fix tests"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cliMsg := Format(CLI, tc.err)
+			tuiMsg := Format(TUI, tc.err)
+
+			for _, name := range tc.wantNames {
+				if !strings.Contains(cliMsg, name) {
+					t.Fatalf("Format(CLI) = %q, want thread title %s", cliMsg, name)
+				}
+				if !strings.Contains(tuiMsg, name) {
+					t.Fatalf("Format(TUI) = %q, want thread title %s", tuiMsg, name)
+				}
+			}
+			for _, forbid := range []string{"orchestrator:", "/workspace/my-repo", "thr_abc123", "thr_1", "thr_2"} {
+				if strings.Contains(cliMsg, forbid) {
+					t.Fatalf("Format(CLI) = %q, must not leak %q", cliMsg, forbid)
+				}
+				if strings.Contains(tuiMsg, forbid) {
+					t.Fatalf("Format(TUI) = %q, must not leak %q", tuiMsg, forbid)
+				}
+			}
+			if !strings.Contains(cliMsg, "xocode thread stop") || !strings.Contains(cliMsg, "isolated worktree") || strings.Contains(cliMsg, "/stop") {
+				t.Fatalf("unexpected Format(CLI) recovery guidance: %q", cliMsg)
+			}
+			if !strings.Contains(tuiMsg, "/stop") || !strings.Contains(tuiMsg, "isolated worktree") || strings.Contains(tuiMsg, "xocode thread stop") {
+				t.Fatalf("unexpected Format(TUI) recovery guidance: %q", tuiMsg)
+			}
+		})
 	}
 }

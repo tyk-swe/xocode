@@ -46,12 +46,14 @@ type DoctorProviderSummary struct {
 }
 
 type DoctorFixSummary struct {
-	Applied              bool  `json:"applied"`
-	Vacuumed             bool  `json:"vacuumed"`
-	PrunedOutboxRows     int64 `json:"prunedOutboxRows"`
-	PrunedCheckpointRefs int   `json:"prunedCheckpointRefs"`
-	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
-	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
+	Applied                bool  `json:"applied"`
+	Vacuumed               bool  `json:"vacuumed"`
+	PrunedOutboxRows       int64 `json:"prunedOutboxRows"`
+	PrunedCheckpointRefs   int   `json:"prunedCheckpointRefs"`
+	PrunedWorktreeRepos    int   `json:"prunedWorktreeRepos"`
+	PrunedAttachments      int   `json:"prunedAttachments,omitempty"`
+	CleanedOrphanWorktrees int   `json:"cleanedOrphanWorktrees,omitempty"`
+	SkippedOrphanWorktrees int   `json:"skippedOrphanWorktrees,omitempty"`
 }
 
 type DoctorReport struct {
@@ -78,6 +80,7 @@ type DoctorReport struct {
 	Host                 service.HostHealth         `json:"host"`
 	Processes            service.ProcessDiagnostics `json:"processes"`
 	LastPrune            *PruneResult               `json:"lastPrune,omitempty"`
+	LastWorktreeCleanup  *WorktreeCleanupReport     `json:"lastWorktreeCleanup,omitempty"`
 	Fix                  DoctorFixSummary           `json:"fix"`
 }
 
@@ -101,6 +104,9 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 	}
 	if a.pruner != nil {
 		report.LastPrune = a.pruner.LastResult()
+	}
+	if a.worktreeCleanup != nil {
+		report.LastWorktreeCleanup = a.worktreeCleanup.LastReport()
 	}
 
 	if fi, err := os.Stat(dbPath); err == nil {
@@ -212,6 +218,12 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 		if err := a.attachments.Remove(id); err == nil {
 			report.Fix.PrunedAttachments++
 		}
+	}
+	if a.worktreeCleanup != nil {
+		sweepReport, _ := a.SweepWorktreesOnce(ctx)
+		report.Fix.CleanedOrphanWorktrees = sweepReport.OrphansCleaned
+		report.Fix.SkippedOrphanWorktrees = countSkippedOrphans(sweepReport.Orphans)
+		report.LastWorktreeCleanup = a.worktreeCleanup.LastReport()
 	}
 	for root := range seenRepos {
 		if err := checkpoint.PruneWorktrees(ctx, root); err == nil {
@@ -356,6 +368,26 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			BytesSaved:       report.LastPrune.BytesSaved,
 		}
 	}
+	var lastWorktreeCleanup *tui.DoctorWorktreeCleanupSummary
+	if report.LastWorktreeCleanup != nil {
+		wtOrphans := make([]tui.DoctorOrphanWorktree, len(report.LastWorktreeCleanup.Orphans))
+		for i, o := range report.LastWorktreeCleanup.Orphans {
+			wtOrphans[i] = tui.DoctorOrphanWorktree{
+				Path:    o.Path,
+				Cleaned: o.Cleaned,
+				Reason:  o.Reason,
+			}
+		}
+		lastWorktreeCleanup = &tui.DoctorWorktreeCleanupSummary{
+			RanAt:          report.LastWorktreeCleanup.RanAt,
+			Evaluated:      report.LastWorktreeCleanup.Evaluated,
+			Enqueued:       report.LastWorktreeCleanup.Enqueued,
+			PrunedRepos:    report.LastWorktreeCleanup.PrunedRepos,
+			OrphansFound:   report.LastWorktreeCleanup.OrphansFound,
+			OrphansCleaned: report.LastWorktreeCleanup.OrphansCleaned,
+			Orphans:        wtOrphans,
+		}
+	}
 	return tui.DoctorReport{
 		HomeDir:        report.HomeDir,
 		ConfigPath:     report.ConfigPath,
@@ -401,14 +433,27 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			Error:     report.Processes.Error,
 			Processes: slices.Clone(report.Processes.Processes),
 		},
-		LastPrune: lastPrune,
+		LastPrune:           lastPrune,
+		LastWorktreeCleanup: lastWorktreeCleanup,
 		Fix: tui.DoctorFixSummary{
-			Applied:              report.Fix.Applied,
-			Vacuumed:             report.Fix.Vacuumed,
-			PrunedOutboxRows:     report.Fix.PrunedOutboxRows,
-			PrunedCheckpointRefs: report.Fix.PrunedCheckpointRefs,
-			PrunedWorktreeRepos:  report.Fix.PrunedWorktreeRepos,
-			PrunedAttachments:    report.Fix.PrunedAttachments,
+			Applied:                report.Fix.Applied,
+			Vacuumed:               report.Fix.Vacuumed,
+			PrunedOutboxRows:       report.Fix.PrunedOutboxRows,
+			PrunedCheckpointRefs:   report.Fix.PrunedCheckpointRefs,
+			PrunedWorktreeRepos:    report.Fix.PrunedWorktreeRepos,
+			PrunedAttachments:      report.Fix.PrunedAttachments,
+			CleanedOrphanWorktrees: report.Fix.CleanedOrphanWorktrees,
+			SkippedOrphanWorktrees: report.Fix.SkippedOrphanWorktrees,
 		},
 	}
+}
+
+func countSkippedOrphans(orphans []OrphanWorktreeReport) int {
+	skipped := 0
+	for _, o := range orphans {
+		if !o.Cleaned {
+			skipped++
+		}
+	}
+	return skipped
 }
