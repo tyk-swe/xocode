@@ -76,6 +76,10 @@ type QuestionSnapshot struct {
 	Answers      []QuestionAnswerSnapshot `json:"answers,omitempty"`
 }
 
+func (q Question) ThreadID() domain.ThreadID {
+	return q.request.ThreadID
+}
+
 func (q Question) HasDraft() bool {
 	if q.step > 0 || q.reviewCursor > 0 {
 		return true

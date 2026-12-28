@@ -363,6 +363,9 @@ func (m Model) withoutQuestionDraft(id domain.RuntimeRequestID) Model {
 
 func (m Model) leaveThread() Model {
 	if m.activeThreadID == "" {
+		if m.draftMode {
+			m.savedNewThreadDraft = m.currentNewThreadDraft()
+		}
 		return m.withComposer(m.composer.StashDraft())
 	}
 	saved := restore{draft: m.composer.Draft(), freshContext: m.freshContext, editingRun: m.editingQueuedRunID, editingAttachmentIDs: m.editingAttachmentIDs}

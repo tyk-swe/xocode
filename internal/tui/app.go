@@ -119,12 +119,14 @@ type Model struct {
 
 	draftMode            bool
 	draft                draftState
+	savedNewThreadDraft  *newThreadDraft
 	freshContext         bool
 	editingQueuedRunID   domain.RunID
 	editingAttachmentIDs []string
 	threadDrafts         map[domain.ThreadID]restore
 	questionDrafts       map[domain.RuntimeRequestID]dock.Question
 	savedQuestionDrafts  map[domain.RuntimeRequestID]dock.QuestionSnapshot
+	lastDraftSaveErr     string
 	undo                 *threadUndo
 	unread               map[domain.ThreadID]bool
 	showArchived         bool
@@ -522,6 +524,18 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.saveDraftsCmd()
 	case draftsSavedMsg:
+		if msg.err != nil {
+			text := formatErrorWithContext("Could not save drafts", msg.err)
+			if text == m.lastDraftSaveErr {
+				return m, nil
+			}
+			m.lastDraftSaveErr = text
+			return m, m.warnAndLog(text)
+		}
+		m.lastDraftSaveErr = ""
+		if msg.quarantined != "" {
+			return m, m.warnAndLog(corruptDraftsNotice(msg.quarantined))
+		}
 		return m, nil
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
@@ -727,8 +741,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			lost := msg.lost
 			if lost.editingRun != "" && !m.canRestoreQueuedEdit(lost, msg.err) {
-				lost.draft = composer.Draft{}
 				lost.editingRun = ""
+				lost.editingAttachmentIDs = nil
 			}
 			var outcome recoveryOutcome
 			m, outcome = m.recover(lost, msg.err)
@@ -1051,6 +1065,7 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	} else if !m.draftMode {
 		m.draftMode = true
 		m.resetDraftState()
+		m = m.restoreSavedNewThreadDraft("")
 		m.recalculateLayout()
 	}
 	if m.openThreadPicker {
@@ -1136,9 +1151,11 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	}
 	var discardedDraftSecrets []string
 	var droppedDraftToast tea.Cmd
+	var staleEditToast tea.Cmd
 	if threadChanged {
 		m.resetThreadViewState()
 		m.editingQueuedRunID = ""
+		m.editingAttachmentIDs = nil
 		m = m.syncComposerHistory(extractUserPrompts(&pCopy))
 		if saved, ok := m.threadDrafts[proj.Thread.ID]; ok {
 			m = m.withoutThreadDraft(proj.Thread.ID)
@@ -1149,13 +1166,19 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 				}
 				m = m.withComposer(m.composer.Restore(cleanDraft))
 				m.freshContext = saved.freshContext
-				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
+				if saved.editingRun != "" && !hasQueuedRun(m.activeProj, saved.editingRun) {
+					m.editingQueuedRunID = ""
+					m.editingAttachmentIDs = nil
+					staleEditToast = m.setToast(toastWarn, staleQueuedEditNotice)
+				} else {
+					m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, slices.Clone(saved.editingAttachmentIDs)
+				}
 			} else {
 				discardedDraftSecrets = saved.draft.TempSecretPaths()
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets), droppedDraftToast}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets), droppedDraftToast, staleEditToast}
 	m.recalculateLayout()
 
 	if m.jump != "" {

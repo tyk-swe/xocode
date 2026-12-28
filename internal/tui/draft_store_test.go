@@ -3,9 +3,11 @@ package tui
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +87,12 @@ func TestDraftStoreRestartRestoresThreadAndQuestionDrafts(t *testing.T) {
 	}
 
 	fb2 := newFakeBackend()
+	fb2.threads["thr_1"].Runs = append(fb2.threads["thr_1"].Runs, domain.Run{
+		ID:       "run_edit_1",
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusQueued,
+	})
 	fb2.threads["thr_2"].RuntimeRequests = []domain.RuntimeRequest{pendingQuestion}
 	m2 := bootWithOptions(t, fb2, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
 	defer m2.Close()
@@ -442,5 +450,406 @@ func TestDraftStoreDebouncesTypingAndClearsImmediately(t *testing.T) {
 	m = sendKey(t, m, press('c', tea.ModCtrl))
 	if _, err := os.Stat(draftsPath); !os.IsNotExist(err) {
 		t.Fatalf("expected clearing composer via ctrl+c to remove drafts.json immediately, err=%v", err)
+	}
+}
+
+func TestDraftStoreQuarantinesCorruptFileOnLoadAndAllowsSaves(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	corruptPayload := `{"version": 1, "threads": {"thr_1": `
+	if err := os.WriteFile(draftsPath, []byte(corruptPayload), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "Corrupt drafts.json moved to") {
+		t.Fatalf("expected corrupt drafts warning toast, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	if !slices.ContainsFunc(m.errorLog, func(e errorLogEntry) bool { return strings.Contains(e.message, "Corrupt drafts.json moved to") }) {
+		t.Fatalf("expected corrupt drafts warning recorded in errorLog, got %+v", m.errorLog)
+	}
+
+	corruptFiles, err := filepath.Glob(draftsPath + ".*.corrupt")
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(corruptFiles) != 1 {
+		t.Fatalf("expected 1 quarantined .corrupt file, got %v", corruptFiles)
+	}
+	backupBytes, err := os.ReadFile(corruptFiles[0])
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", corruptFiles[0], err)
+	}
+	if string(backupBytes) != corruptPayload {
+		t.Fatalf("quarantined backup contents = %q, want %q", string(backupBytes), corruptPayload)
+	}
+
+	m = typeText(t, m, "fresh draft after recovery")
+	m.Close()
+
+	raw, err := os.ReadFile(draftsPath)
+	if err != nil {
+		t.Fatalf("expected subsequent save to succeed, ReadFile: %v", err)
+	}
+	if !strings.Contains(string(raw), "fresh draft after recovery") {
+		t.Fatalf("expected new draft saved to drafts.json, got:\n%s", string(raw))
+	}
+}
+
+func TestDraftStoreQuarantinesCorruptFileOnSaveAndSurfacesWarning(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	corruptPayload := `not-json-at-all`
+	if err := os.WriteFile(draftsPath, []byte(corruptPayload), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	m = typeText(t, m, "saved after save-time quarantine")
+	m = runCmd(t, m, m.saveDraftsCmd())
+
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "Corrupt drafts.json moved to") {
+		t.Fatalf("expected save-time quarantine warning toast, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	if !slices.ContainsFunc(m.errorLog, func(e errorLogEntry) bool { return strings.Contains(e.message, "Corrupt drafts.json moved to") }) {
+		t.Fatalf("expected save-time quarantine warning in errorLog, got %+v", m.errorLog)
+	}
+
+	corruptFiles, err := filepath.Glob(draftsPath + ".*.corrupt")
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(corruptFiles) != 1 {
+		t.Fatalf("expected 1 quarantined .corrupt file, got %v", corruptFiles)
+	}
+	backupBytes, err := os.ReadFile(corruptFiles[0])
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", corruptFiles[0], err)
+	}
+	if string(backupBytes) != corruptPayload {
+		t.Fatalf("quarantined backup contents = %q, want %q", string(backupBytes), corruptPayload)
+	}
+
+	raw, err := os.ReadFile(draftsPath)
+	if err != nil {
+		t.Fatalf("ReadFile drafts.json: %v", err)
+	}
+	if !strings.Contains(string(raw), "saved after save-time quarantine") {
+		t.Fatalf("expected saved draft in drafts.json, got:\n%s", string(raw))
+	}
+}
+
+func TestDraftStoreDoesNotQuarantineNonCorruptReadErrors(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	if err := os.Mkdir(draftsPath, 0o700); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "Could not load drafts") {
+		t.Fatalf("expected load error warning toast, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	if !slices.ContainsFunc(m.errorLog, func(e errorLogEntry) bool { return strings.Contains(e.message, "Could not load drafts") }) {
+		t.Fatalf("expected load error recorded in errorLog, got %+v", m.errorLog)
+	}
+	if info, err := os.Stat(draftsPath); err != nil || !info.IsDir() {
+		t.Fatalf("expected non-corrupt draftsPath untouched, err=%v", err)
+	}
+	corruptFiles, err := filepath.Glob(draftsPath + ".*.corrupt")
+	if err != nil {
+		t.Fatalf("Glob: %v", err)
+	}
+	if len(corruptFiles) != 0 {
+		t.Fatalf("expected no .corrupt files created on read error, got %v", corruptFiles)
+	}
+}
+
+func TestDraftsSavedMsgWarnsAndSuppressesDuplicateErrors(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	saveErr := errors.New("disk full")
+	next, _ := m.Update(draftsSavedMsg{err: saveErr})
+	m = next.(Model)
+	if m.toastLevel != toastWarn || !strings.Contains(m.toastText, "Could not save drafts") {
+		t.Fatalf("expected warning toast on draftsSavedMsg error, got level=%v text=%q", m.toastLevel, m.toastText)
+	}
+	firstToastID := m.toastID
+	firstLogCount := len(m.errorLog)
+	if firstLogCount == 0 || !strings.Contains(m.errorLog[firstLogCount-1].message, "Could not save drafts") {
+		t.Fatalf("expected save error logged to errorLog, got %+v", m.errorLog)
+	}
+
+	next, _ = m.Update(draftsSavedMsg{err: errors.New("disk full")})
+	m = next.(Model)
+	if m.toastID != firstToastID || len(m.errorLog) != firstLogCount {
+		t.Fatalf("expected duplicate save error suppressed, toastID=%d (want %d) logCount=%d (want %d)", m.toastID, firstToastID, len(m.errorLog), firstLogCount)
+	}
+
+	next, _ = m.Update(draftsSavedMsg{})
+	m = next.(Model)
+	next, _ = m.Update(draftsSavedMsg{err: saveErr})
+	m = next.(Model)
+	if m.toastID == firstToastID || len(m.errorLog) != firstLogCount+1 {
+		t.Fatalf("expected save error to warn again after a successful save, toastID=%d logCount=%d", m.toastID, len(m.errorLog))
+	}
+}
+
+func TestDraftStoreStaleEditingRunRestoresAsNormalDraftWithWarning(t *testing.T) {
+	t.Parallel()
+	draftsPath := filepath.Join(t.TempDir(), config.DraftsFileName)
+
+	fb1 := newFakeBackend()
+	m1 := bootWithOptions(t, fb1, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	m1 = typeText(t, m1, "edited prompt for thr_1")
+	m1.editingQueuedRunID = "run_stale_1"
+	m1.editingAttachmentIDs = []string{"att_1"}
+
+	var selectCmd tea.Cmd
+	m1, selectCmd = m1.selectThread("thr_2")
+	m1 = runCmd(t, m1, selectCmd)
+	m1 = typeText(t, m1, "edited prompt for thr_2")
+	m1.editingQueuedRunID = "run_stale_2"
+	m1.editingAttachmentIDs = []string{"att_2"}
+	m1.Close()
+
+	fb2 := newFakeBackend()
+	fb2.threads["thr_1"].Runs = append(fb2.threads["thr_1"].Runs, domain.Run{
+		ID:       "run_stale_1",
+		ThreadID: "thr_1",
+		Ordinal:  2,
+		Status:   domain.RunStatusCompleted,
+	})
+	m2 := bootWithOptions(t, fb2, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m2.Close()
+
+	if got := m2.composer.Value(); got != "edited prompt for thr_1" {
+		t.Fatalf("restored thr_1 composer = %q, want %q", got, "edited prompt for thr_1")
+	}
+	if m2.editingQueuedRunID != "" || len(m2.editingAttachmentIDs) != 0 {
+		t.Fatalf("expected stale editingQueuedRunID cleared on load, got run=%q atts=%v", m2.editingQueuedRunID, m2.editingAttachmentIDs)
+	}
+	if m2.toastLevel != toastWarn || !strings.Contains(m2.toastText, "no longer queued") {
+		t.Fatalf("expected stale queued-edit warning toast on load, got level=%v text=%q", m2.toastLevel, m2.toastText)
+	}
+
+	m2.clearToast()
+	m2, selectCmd = m2.selectThread("thr_2")
+	m2 = runCmd(t, m2, selectCmd)
+	if got := m2.composer.Value(); got != "edited prompt for thr_2" {
+		t.Fatalf("restored thr_2 composer = %q, want %q", got, "edited prompt for thr_2")
+	}
+	if m2.editingQueuedRunID != "" || len(m2.editingAttachmentIDs) != 0 {
+		t.Fatalf("expected stale editingQueuedRunID cleared on thread switch, got run=%q atts=%v", m2.editingQueuedRunID, m2.editingAttachmentIDs)
+	}
+	if m2.toastLevel != toastWarn || !strings.Contains(m2.toastText, "no longer queued") {
+		t.Fatalf("expected stale queued-edit warning toast on thread switch, got level=%v text=%q", m2.toastLevel, m2.toastText)
+	}
+}
+
+func TestThreadMutatedMsgPreservesDraftWhenQueuedEditCannotRestore(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.threads["thr_1"].Runs = append(fb.threads["thr_1"].Runs,
+		domain.Run{ID: "run_active", ThreadID: "thr_1", Ordinal: 2, Status: domain.RunStatusRunning},
+		domain.Run{ID: "run_q", ThreadID: "thr_1", Ordinal: 3, Status: domain.RunStatusQueued, UserMessageID: "msg_q"},
+	)
+	fb.threads["thr_1"].Messages = append(fb.threads["thr_1"].Messages,
+		domain.ConversationMessage{ID: "msg_q", Role: domain.MessageRoleUser, Text: "original queued"},
+	)
+	m := bootModel(t, fb, 140, 36)
+	defer m.Close()
+
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
+	m = typeText(t, m, " refined")
+	fb.failEditQueued = errors.New("run run_q is not queued")
+	next, editCmd := m.Update(press(tea.KeyEnter))
+	m = next.(Model)
+
+	var selectCmd tea.Cmd
+	m, selectCmd = m.selectThread("thr_2")
+	m = runCmd(t, m, selectCmd)
+	m = runCmd(t, m, editCmd)
+
+	stashed, ok := m.threadDrafts["thr_1"]
+	if !ok {
+		t.Fatalf("expected edited prompt stashed on thr_1 when switched away, got threadDrafts=%+v", m.threadDrafts)
+	}
+	if got := stashed.draft.Text(); got != "original queued refined" {
+		t.Fatalf("stashed draft text = %q, want %q", got, "original queued refined")
+	}
+	if stashed.editingRun != "" || len(stashed.editingAttachmentIDs) != 0 {
+		t.Fatalf("expected stashed draft editingRun cleared, got run=%q atts=%v", stashed.editingRun, stashed.editingAttachmentIDs)
+	}
+}
+
+func TestDraftStorePersistsAndClearsNewThreadDraftAcrossRestart(t *testing.T) {
+	t.Parallel()
+	draftsPath := filepath.Join(t.TempDir(), config.DraftsFileName)
+
+	fb1 := newFakeBackend()
+	fb1.projects = append(fb1.projects, domain.Project{ID: "prj_2", Title: "second", WorkspaceRoot: "/repo/second"})
+	m1 := bootWithOptions(t, fb1, 120, 36, WithDraftsPath(draftsPath))
+	if !m1.draftMode {
+		t.Fatal("expected initial model to start in draftMode")
+	}
+
+	m1.draft.ProjectID = "prj_2"
+	m1.draft.Title = "Harden drafts"
+	m1.draft.UseWorktree = true
+	m1.draft.Branch = "feat/drafts"
+	m1.draft.BaseRef = "main"
+	m1 = typeText(t, m1, "persist this new thread prompt")
+	m1.Close()
+
+	raw, err := os.ReadFile(draftsPath)
+	if err != nil {
+		t.Fatalf("ReadFile drafts.json: %v", err)
+	}
+	var disk persistedDraftFile
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		t.Fatalf("Unmarshal drafts.json: %v", err)
+	}
+	if disk.Version != draftFileVersion {
+		t.Fatalf("drafts.json version = %d, want %d", disk.Version, draftFileVersion)
+	}
+	if len(disk.NewThread) == 0 {
+		t.Fatalf("expected new_thread persisted in drafts.json, got:\n%s", string(raw))
+	}
+
+	fb2 := newFakeBackend()
+	fb2.projects = append(fb2.projects, domain.Project{ID: "prj_2", Title: "second", WorkspaceRoot: "/repo/second"})
+	m2 := bootWithOptions(t, fb2, 120, 36, WithDraftsPath(draftsPath))
+	defer m2.Close()
+
+	if !m2.draftMode {
+		t.Fatal("expected restarted model in draftMode")
+	}
+	if got := m2.composer.Value(); got != "persist this new thread prompt" {
+		t.Fatalf("restored new-thread prompt = %q, want %q", got, "persist this new thread prompt")
+	}
+	if m2.draft.ProjectID != "prj_2" || m2.draft.Title != "Harden drafts" || !m2.draft.UseWorktree || m2.draft.Branch != "feat/drafts" || m2.draft.BaseRef != "main" {
+		t.Fatalf("restored draft metadata mismatch: %+v", m2.draft)
+	}
+
+	m2 = sendKey(t, m2, press(tea.KeyEnter))
+	if len(fb2.createdInputs) != 1 {
+		t.Fatalf("expected 1 created thread, got %d", len(fb2.createdInputs))
+	}
+	if _, err := os.Stat(draftsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected drafts.json removed after submitting new thread, err=%v", err)
+	}
+}
+
+func TestDraftStoreNewThreadLoadDoesNotOverwriteTypedComposer(t *testing.T) {
+	t.Parallel()
+	draftsPath := filepath.Join(t.TempDir(), config.DraftsFileName)
+
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	m = typeText(t, m, "already typed by user")
+	savedDraft := m.composer.Reset().SetValue("old disk draft").Draft()
+	next, _ := m.Update(draftsLoadedMsg{
+		newThread: &newThreadDraft{
+			draft: savedDraft,
+			meta:  newThreadDraftMeta{title: "Old title"},
+		},
+	})
+	m = next.(Model)
+
+	if got := m.composer.Value(); got != "already typed by user" {
+		t.Fatalf("composer overwritten by late draftsLoadedMsg: got %q, want %q", got, "already typed by user")
+	}
+	if m.draft.Title == "Old title" {
+		t.Fatalf("draft metadata overwritten by late draftsLoadedMsg: %+v", m.draft)
+	}
+}
+
+func TestThreadItemShowsDraftBadgeAndKeyword(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	pendingQ := domain.RuntimeRequest{
+		ID:       "req_q_badge",
+		ThreadID: "thr_3",
+		Kind:     domain.RequestKindUserInput,
+		Status:   domain.RuntimeRequestPending,
+		Questions: []domain.UserInputQuestion{
+			{
+				ID:                "q1",
+				Header:            "Q1",
+				Question:          "Pick one",
+				AllowCustomAnswer: true,
+				Options: []domain.UserInputQuestionOption{
+					{Label: "A", Value: "a"},
+				},
+			},
+		},
+	}
+
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"))
+	defer m.Close()
+
+	m = typeText(t, m, "active composer draft")
+	m = m.withThreadDraft("thr_2", restore{draft: m.composer.Reset().SetValue("stashed composer draft").Draft()})
+	qModel, _ := dock.RestoreQuestion(m.palette, pendingQ, "", dock.QuestionSnapshot{
+		ThreadID:  "thr_3",
+		RequestID: pendingQ.ID,
+		Answers:   []dock.QuestionAnswerSnapshot{{Picked: []int{0}}},
+	})
+	m.questionDrafts = map[domain.RuntimeRequestID]dock.Question{pendingQ.ID: qModel}
+	m.savedQuestionDrafts = map[domain.RuntimeRequestID]dock.QuestionSnapshot{
+		"req_saved_4": {ThreadID: "thr_4", RequestID: "req_saved_4", Step: 1},
+	}
+
+	shells := []domain.ThreadShell{
+		{ID: "thr_1", ProjectID: "prj_1", Title: "First thread"},
+		{ID: "thr_2", ProjectID: "prj_1", Title: "Second thread"},
+		{
+			ID:        "thr_3",
+			ProjectID: "prj_1",
+			Title:     "Third thread",
+			PendingRuntimeRequest: &domain.PendingRuntimeRequestSummary{
+				ID:   pendingQ.ID,
+				Kind: domain.RequestKindUserInput,
+			},
+		},
+		{ID: "thr_4", ProjectID: "prj_1", Title: "Fourth thread"},
+	}
+
+	for _, shell := range shells {
+		item := m.threadItem(shell, "Active", "")
+		if !strings.Contains(item.Description, "draft") {
+			t.Fatalf("thread %s description = %q, want draft badge", shell.ID, item.Description)
+		}
+		if !strings.Contains(item.Keywords, "draft") {
+			t.Fatalf("thread %s keywords = %q, want draft keyword", shell.ID, item.Keywords)
+		}
+	}
+
+	plainShell := domain.ThreadShell{ID: "thr_clean", ProjectID: "prj_1", Title: "Clean thread"}
+	cleanItem := m.threadItem(plainShell, "Active", "")
+	if strings.Contains(cleanItem.Description, "draft") {
+		t.Fatalf("clean thread description = %q, should not include draft badge", cleanItem.Description)
+	}
+	if strings.Contains(cleanItem.Keywords, "draft") {
+		t.Fatalf("clean thread keywords = %q, should not include draft keyword", cleanItem.Keywords)
 	}
 }

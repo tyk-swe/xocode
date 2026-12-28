@@ -6517,8 +6517,8 @@ func TestFailedQueuedEditRestoresEditStateOrBlocksDuplicateSend(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
 	fb.failEditQueued = errors.New("run run_q has status running and is not queued")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	if m.editingQueuedRunID != "" || m.composer.Value() != "" {
-		t.Fatalf("expected stale queued-edit failure to clear edit state and draft, got run=%q value=%q", m.editingQueuedRunID, m.composer.Value())
+	if m.editingQueuedRunID != "" || m.composer.Value() != "queued prompt" {
+		t.Fatalf("expected stale queued-edit failure to clear edit state and preserve draft, got run=%q value=%q", m.editingQueuedRunID, m.composer.Value())
 	}
 }
 

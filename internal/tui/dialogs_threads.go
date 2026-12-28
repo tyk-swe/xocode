@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/dock"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -624,8 +625,41 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 	)
 }
 
+func (m Model) threadHasDraft(thread domain.ThreadShell) bool {
+	if thread.ID == m.activeThreadID {
+		if !m.composer.Empty() || m.freshContext || m.editingQueuedRunID != "" {
+			return true
+		}
+		if q, ok := m.prompt.(dock.Question); ok && q.HasDraft() {
+			return true
+		}
+	}
+	if saved, ok := m.threadDrafts[thread.ID]; ok && (!saved.draft.Empty() || saved.freshContext || saved.editingRun != "") {
+		return true
+	}
+	if thread.PendingRuntimeRequest != nil {
+		if q, ok := m.questionDrafts[thread.PendingRuntimeRequest.ID]; ok && q.HasDraft() {
+			return true
+		}
+		if _, ok := m.savedQuestionDrafts[thread.PendingRuntimeRequest.ID]; ok {
+			return true
+		}
+	}
+	for _, q := range m.questionDrafts {
+		if q.ThreadID() == thread.ID && q.HasDraft() {
+			return true
+		}
+	}
+	for _, snap := range m.savedQuestionDrafts {
+		if snap.ThreadID == thread.ID {
+			return true
+		}
+	}
+	return false
+}
+
 func (m Model) threadItem(thread domain.ThreadShell, category, detail string) dialog.Item[intent] {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 	if thread.IsSnoozed(m.now()) {
 		parts = append(parts, "snoozed until "+thread.SnoozedUntil.Local().Format("Jan 2 15:04"))
 	}
@@ -647,19 +681,27 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 	if tagBadges := formatThreadTags(thread.Tags); tagBadges != "" {
 		parts = append(parts, tagBadges)
 	}
+	hasDraft := m.threadHasDraft(thread)
+	if hasDraft {
+		parts = append(parts, "draft")
+	}
+	keywords := []string{
+		string(thread.ID), m.projectTitle(thread.ProjectID), thread.Branch,
+		string(thread.ProviderInstanceID), thread.ModelSelection.Model,
+		strings.Join(domain.SanitizeStoredThreadTags(thread.Tags), " "),
+	}
+	if hasDraft {
+		keywords = append(keywords, "draft")
+	}
 	item := dialog.Item[intent]{
 		Key:         string(thread.ID),
 		Category:    category,
 		Title:       cmp.Or(thread.Title, string(thread.ID)),
 		Description: strings.Join(parts, " · "),
-		Keywords: strings.Join([]string{
-			string(thread.ID), m.projectTitle(thread.ProjectID), thread.Branch,
-			string(thread.ProviderInstanceID), thread.ModelSelection.Model,
-			strings.Join(domain.SanitizeStoredThreadTags(thread.Tags), " "),
-		}, " "),
-		Hint:    m.threadHint(thread),
-		Current: thread.ID == m.activeThreadID,
-		Intent:  func(m Model) (Model, tea.Cmd) { return m.selectThread(thread.ID) },
+		Keywords:    strings.Join(keywords, " "),
+		Hint:        m.threadHint(thread),
+		Current:     thread.ID == m.activeThreadID,
+		Intent:      func(m Model) (Model, tea.Cmd) { return m.selectThread(thread.ID) },
 	}
 	switch {
 	case thread.PendingRuntimeRequest != nil && thread.PendingRuntimeRequest.Kind == domain.RequestKindUserInput:

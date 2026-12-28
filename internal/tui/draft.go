@@ -42,6 +42,7 @@ func (m Model) startDraft(projectID domain.ProjectID) (Model, tea.Cmd) {
 	}
 	scan := m.enterDraftMode()
 	m.resetDraftStateForProject(projectID)
+	m = m.restoreSavedNewThreadDraft(projectID)
 	m.recalculateLayout()
 	cmds := []tea.Cmd{closeSideCmd, scan, m.syncWorkspaceRoot(), m.loadWorkflowsCmd(projectID)}
 	if wd := m.activeWorkspaceDir(); wd != "" {
@@ -240,7 +241,67 @@ func (m Model) toggleDraftWorktree() (Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m Model) currentNewThreadDraftMeta() newThreadDraftMeta {
+	return newThreadDraftMeta{
+		projectID:   m.draft.ProjectID,
+		scratch:     m.draft.Scratch,
+		title:       m.draft.Title,
+		useWorktree: m.draft.UseWorktree,
+		branch:      m.draft.Branch,
+		baseRef:     m.draft.BaseRef,
+	}
+}
+
+func (m Model) currentNewThreadDraft() *newThreadDraft {
+	active := m.composer.Draft()
+	if active.Empty() {
+		return nil
+	}
+	return &newThreadDraft{
+		draft: active,
+		meta:  m.currentNewThreadDraftMeta(),
+	}
+}
+
+func (m Model) restoreSavedNewThreadDraft(explicitProjectID domain.ProjectID) Model {
+	if m.savedNewThreadDraft == nil || !m.composer.Empty() {
+		return m
+	}
+	saved := m.savedNewThreadDraft
+	m.savedNewThreadDraft = nil
+	cleanDraft, _ := saved.draft.WithoutUnreadableFiles()
+	if cleanDraft.Empty() {
+		return m
+	}
+	m = m.withComposer(m.composer.Restore(cleanDraft))
+	if saved.meta.scratch && explicitProjectID == "" {
+		m.resetDraftStateForProject("")
+		m.draft.Scratch = true
+		m.draft.ProjectID = ""
+		m.draft.UseWorktree = false
+		m.draft.Branch = ""
+		m.draft.BaseRef = ""
+	} else {
+		if explicitProjectID == "" && saved.meta.projectID != "" && m.findProject(saved.meta.projectID) != nil {
+			m.resetDraftStateForProject(saved.meta.projectID)
+		}
+		m.draft.Scratch = false
+		m.draft.UseWorktree = saved.meta.useWorktree
+		m.draft.Branch = saved.meta.branch
+		m.draft.BaseRef = saved.meta.baseRef
+	}
+	if saved.meta.title != "" {
+		m.draft.Title = saved.meta.title
+	}
+	if m.initialDraft != nil {
+		m.applyDraftOverrides(*m.initialDraft, m.findProject(m.draft.ProjectID))
+	}
+	m.bumpDomain(domainThreadProj)
+	return m
+}
+
 func (m Model) submitDraftThread(draft composer.Draft, background bool) (Model, tea.Cmd) {
+	m.savedNewThreadDraft = nil
 	projectID := cmp.Or(m.draft.ProjectID, m.activeProjectID())
 	if projectID == "" && !m.draft.Scratch {
 		m, _ = m.recover(restore{draft: draft}, nil)
