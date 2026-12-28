@@ -190,8 +190,7 @@ func (a *App) WaitPeerTurn(ctx context.Context, req PeerTurnWaitInput) (RemoteTu
 	if err != nil {
 		return RemoteTurnWaitResult{}, err
 	}
-	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
 
 	activeURL := strings.TrimSpace(link.ActiveURL)
 	if activeURL == "" {
@@ -238,7 +237,7 @@ func (a *App) WaitPeerTurn(ctx context.Context, req PeerTurnWaitInput) (RemoteTu
 		if status == 0 && callCtx.Err() == nil {
 			remaining := slices.DeleteFunc(orderedProbeURLs(link), func(u string) bool { return u == target })
 			if len(remaining) > 0 {
-				if fallbackURL, info, probeErr := probeCandidateURLs(callCtx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify); probeErr == nil {
+				if fallbackURL, info, probeErr := a.probeCandidateURLs(callCtx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify); probeErr == nil {
 					activeURL = fallbackURL
 					now := time.Now().UTC()
 					_ = a.store.PeerLinks().UpdateProbeState(

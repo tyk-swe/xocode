@@ -34,10 +34,13 @@ const (
 	singleURLPeerRetryBaseBackoff = 200 * time.Millisecond
 	singleURLPeerRetryMaxBackoff  = 1 * time.Second
 
-	PeerStreamErrorTrailer          = "X-Xocode-Stream-Error"
-	PeerStreamDisconnectedEventType = "peer.disconnected"
-	defaultSSHTunnelIdleTTL         = 10 * time.Minute
-	defaultSSHTunnelReapInterval    = time.Minute
+	PeerStreamErrorTrailer              = "X-Xocode-Stream-Error"
+	PeerStreamDisconnectedEventType     = "peer.disconnected"
+	defaultSSHTunnelIdleTTL             = 10 * time.Minute
+	defaultSSHTunnelReapInterval        = time.Minute
+	peerHTTPIdleConnTimeout             = 30 * time.Second
+	peerHTTPMaxIdleConnsPerHost         = 16
+	defaultPeerHTTPClientPoolMaxEntries = 32
 )
 
 var (
@@ -532,10 +535,128 @@ func normalizeCandidateURLs(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func newPeerHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
-	transport := &http.Transport{IdleConnTimeout: 30 * time.Second}
+type peerHTTPClientKey struct {
+	tlsFingerprint     string
+	insecureSkipVerify bool
+}
+
+func normalizePeerHTTPClientKey(tlsFingerprint string, insecureSkipVerify bool) peerHTTPClientKey {
 	fp := strings.ToLower(strings.TrimSpace(tlsFingerprint))
 	if fp != "" {
+		return peerHTTPClientKey{tlsFingerprint: fp}
+	}
+	return peerHTTPClientKey{insecureSkipVerify: insecureSkipVerify}
+}
+
+type pooledPeerHTTPClient struct {
+	client   *http.Client
+	lastUsed uint64
+}
+
+type peerHTTPClientPool struct {
+	mu         sync.Mutex
+	entries    map[peerHTTPClientKey]*pooledPeerHTTPClient
+	maxEntries int
+	seq        uint64
+	closed     bool
+	newClient  func(peerHTTPClientKey) *http.Client
+}
+
+func newPeerHTTPClientPool(maxEntries int) *peerHTTPClientPool {
+	if maxEntries <= 0 {
+		maxEntries = defaultPeerHTTPClientPoolMaxEntries
+	}
+	return &peerHTTPClientPool{
+		entries:    make(map[peerHTTPClientKey]*pooledPeerHTTPClient),
+		maxEntries: maxEntries,
+		newClient: func(key peerHTTPClientKey) *http.Client {
+			return newPeerHTTPClient(key.tlsFingerprint, key.insecureSkipVerify)
+		},
+	}
+}
+
+func (p *peerHTTPClientPool) Get(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
+	key := normalizePeerHTTPClientKey(tlsFingerprint, insecureSkipVerify)
+	if p == nil {
+		return newPeerHTTPClient(key.tlsFingerprint, key.insecureSkipVerify)
+	}
+
+	var evicted *http.Client
+	p.mu.Lock()
+	if p.closed {
+		build := p.newClient
+		p.mu.Unlock()
+		return build(key)
+	}
+	if entry, ok := p.entries[key]; ok {
+		p.seq++
+		entry.lastUsed = p.seq
+		client := entry.client
+		p.mu.Unlock()
+		return client
+	}
+	if len(p.entries) >= p.maxEntries {
+		var oldestKey peerHTTPClientKey
+		var oldestSeq uint64
+		first := true
+		for k, entry := range p.entries {
+			if first || entry.lastUsed < oldestSeq {
+				oldestKey = k
+				oldestSeq = entry.lastUsed
+				first = false
+			}
+		}
+		if !first {
+			evicted = p.entries[oldestKey].client
+			delete(p.entries, oldestKey)
+		}
+	}
+	p.seq++
+	client := p.newClient(key)
+	p.entries[key] = &pooledPeerHTTPClient{
+		client:   client,
+		lastUsed: p.seq,
+	}
+	p.mu.Unlock()
+
+	if evicted != nil {
+		evicted.CloseIdleConnections()
+	}
+	return client
+}
+
+func (p *peerHTTPClientPool) Close() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.closed = true
+	clients := make([]*http.Client, 0, len(p.entries))
+	for key, entry := range p.entries {
+		delete(p.entries, key)
+		clients = append(clients, entry.client)
+	}
+	p.mu.Unlock()
+
+	for _, client := range clients {
+		client.CloseIdleConnections()
+	}
+}
+
+func (a *App) peerHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
+	if a == nil || a.peerHTTPClients == nil {
+		return newPeerHTTPClient(tlsFingerprint, insecureSkipVerify)
+	}
+	return a.peerHTTPClients.Get(tlsFingerprint, insecureSkipVerify)
+}
+
+func newPeerHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Client {
+	key := normalizePeerHTTPClientKey(tlsFingerprint, insecureSkipVerify)
+	transport := &http.Transport{}
+	transport.IdleConnTimeout = peerHTTPIdleConnTimeout
+	transport.MaxIdleConnsPerHost = peerHTTPMaxIdleConnsPerHost
+	if key.tlsFingerprint != "" {
+		fp := key.tlsFingerprint
 		transport.TLSClientConfig = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true,
@@ -551,7 +672,7 @@ func newPeerHTTPClient(tlsFingerprint string, insecureSkipVerify bool) *http.Cli
 				return nil
 			},
 		}
-	} else if insecureSkipVerify {
+	} else if key.insecureSkipVerify {
 		transport.TLSClientConfig = &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: true,
@@ -611,7 +732,7 @@ type peerProbeAttempt struct {
 	err   error
 }
 
-func probeCandidateURLs(
+func (a *App) probeCandidateURLs(
 	ctx context.Context,
 	candidates []string,
 	token string,
@@ -624,8 +745,7 @@ func probeCandidateURLs(
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	hc := newPeerHTTPClient(tlsFingerprint, insecureSkipVerify)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient(tlsFingerprint, insecureSkipVerify)
 
 	results := make(chan peerProbeAttempt, len(candidates))
 	var wg sync.WaitGroup
@@ -719,7 +839,7 @@ func (a *App) AddPeerLink(ctx context.Context, in domain.PeerLinkAddInput) (doma
 	}
 
 	if !in.SkipVerify {
-		activeURL, info, probeErr := probeCandidateURLs(ctx, candidates, rawToken, link.TLSFingerprint, link.InsecureSkipVerify)
+		activeURL, info, probeErr := a.probeCandidateURLs(ctx, candidates, rawToken, link.TLSFingerprint, link.InsecureSkipVerify)
 		if probeErr != nil {
 			return domain.PeerLink{}, fmt.Errorf("verify peer %q: %w", name, probeErr)
 		}
@@ -842,8 +962,7 @@ func (a *App) addSSHPeerLink(ctx context.Context, name, requestedScope string, i
 }
 
 func (a *App) probeSSHPeerInfo(ctx context.Context, link domain.PeerLink) (PeerInfo, error) {
-	hc := newPeerHTTPClient("", false)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient("", false)
 
 	baseURL, token, release, err := a.sshTunnels.Acquire(ctx, link)
 	if err != nil {
@@ -932,11 +1051,11 @@ func (a *App) probeStoredPeerLink(ctx context.Context, link domain.PeerLink) (do
 	}
 	urls := orderedProbeURLs(link)
 	now := time.Now().UTC()
-	activeURL, info, probeErr := probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
+	activeURL, info, probeErr := a.probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
 	if probeErr != nil && ctx.Err() == nil {
 		if waitErr := waitWithContext(ctx, peerProbeRetryBackoff); waitErr == nil {
 			now = time.Now().UTC()
-			activeURL, info, probeErr = probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
+			activeURL, info, probeErr = a.probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
 		}
 	}
 	if probeErr != nil {
@@ -1022,7 +1141,7 @@ func (a *App) RemovePeerLink(ctx context.Context, identifier string) (domain.Pee
 	} else {
 		if token, tokenErr := a.loadPeerToken(ctx, link); tokenErr == nil && token != "" {
 			revokeCtx, cancel := context.WithTimeout(ctx, peerRevokeTimeout)
-			revoked, revokeErr := revokeRemotePeerToken(revokeCtx, link, token)
+			revoked, revokeErr := a.revokeRemotePeerToken(revokeCtx, link, token)
 			cancel()
 			res.RemoteRevoked = revoked
 			if revokeErr != nil {
@@ -1070,9 +1189,8 @@ func (a *App) removeLegacyPeerFromConfig(link domain.PeerLink) {
 	})
 }
 
-func revokeRemotePeerToken(ctx context.Context, link domain.PeerLink, token string) (bool, error) {
-	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
-	defer hc.CloseIdleConnections()
+func (a *App) revokeRemotePeerToken(ctx context.Context, link domain.PeerLink, token string) (bool, error) {
+	hc := a.peerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
 
 	var errs []string
 	for _, target := range orderedProbeURLs(link) {
@@ -1113,7 +1231,7 @@ func (a *App) resolveReachablePeerURL(ctx context.Context, link domain.PeerLink,
 	if link.ActiveURL != "" && link.Status == domain.PeerLinkStatusConnected {
 		return link.ActiveURL, nil
 	}
-	activeURL, info, err := probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
+	activeURL, info, err := a.probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
 	now := time.Now().UTC()
 	if err != nil {
 		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
@@ -1145,8 +1263,7 @@ func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (
 	if err != nil {
 		return domain.PeerMCPCallResult{}, err
 	}
-	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
 
 	primaryURL, err := a.resolveReachablePeerURL(ctx, link, token)
 	if err != nil {
@@ -1193,7 +1310,7 @@ func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (
 	if !isDialTransportError(callErr) && !isIdempotentPeerTool(req) {
 		return domain.PeerMCPCallResult{}, callErr
 	}
-	fallbackURL, info, probeErr := probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
+	fallbackURL, info, probeErr := a.probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
 	now := time.Now().UTC()
 	if probeErr != nil {
 		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
@@ -1211,8 +1328,7 @@ func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (
 }
 
 func (a *App) forwardMCPToolSSH(ctx context.Context, link domain.PeerLink, req domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
-	hc := newPeerHTTPClient("", false)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient("", false)
 
 	baseURL, token, release, err := a.sshTunnels.Acquire(ctx, link)
 	if err != nil {
@@ -1284,8 +1400,7 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath, requiredSc
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
-	hc := newPeerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient(link.TLSFingerprint, link.InsecureSkipVerify)
 
 	targetURL, err := a.resolveReachablePeerURL(ctx, link, token)
 	if err != nil {
@@ -1313,7 +1428,7 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath, requiredSc
 	if err != nil {
 		remaining := slices.DeleteFunc(orderedProbeURLs(link), func(u string) bool { return u == targetURL })
 		if len(remaining) > 0 && (isDialTransportError(err) || domain.IsIdempotentPeerRead(subPath)) {
-			fallbackURL, info, probeErr := probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
+			fallbackURL, info, probeErr := a.probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
 			if probeErr == nil {
 				now := time.Now().UTC()
 				_ = a.store.PeerLinks().UpdateProbeState(
@@ -1357,8 +1472,7 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath, requiredSc
 }
 
 func (a *App) proxySSHPeerHTTP(ctx context.Context, link domain.PeerLink, subPath string, r *http.Request, bodyBytes []byte, w http.ResponseWriter) {
-	hc := newPeerHTTPClient("", false)
-	defer hc.CloseIdleConnections()
+	hc := a.peerHTTPClient("", false)
 
 	doProxy := func(baseURL, token string) (*http.Response, error) {
 		endpoint := peerEndpointURL(baseURL, subPath)

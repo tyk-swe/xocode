@@ -166,6 +166,7 @@ type App struct {
 	monitor         *hostMonitor
 	acpRegistry     acpregistry.Client
 	sshTunnels      *sshTunnelPool
+	peerHTTPClients *peerHTTPClientPool
 
 	probeCacheMu      sync.RWMutex
 	probeCache        map[domain.ProviderInstanceID]cachedProbeEntry
@@ -234,20 +235,21 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		acpReg.IndexURL = cmp.Or(acpReg.IndexURL, acpregistry.DefaultIndexURL)
 	}
 	a := &App{
-		discovered:    locals,
-		extraAdapters: slices.Clone(oc.extraAdapters),
-		cfg:           saved,
-		store:         st,
-		home:          access,
-		checkpoints:   checkpoint.NewStore(cfg.PrivatePaths()...),
-		worktreeCache: checkpoint.NewWorktreeCheckoutCache(filepath.Join(cfg.HomeDir, "cache", "worktrees")),
-		probeCache:    make(map[domain.ProviderInstanceID]cachedProbeEntry),
-		workflowCache: newWorkflowDirCache(),
-		traceHTTP:     cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
-		http:          cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
-		mcpHTTP:       cmp.Or(oc.httpClient, newMCPHTTPClient()),
-		acpRegistry:   acpReg,
-		sshTunnels:    newSSHTunnelPool(oc.sshTunnelOpener, defaultSSHTunnelIdleTTL, defaultSSHTunnelReapInterval),
+		discovered:      locals,
+		extraAdapters:   slices.Clone(oc.extraAdapters),
+		cfg:             saved,
+		store:           st,
+		home:            access,
+		checkpoints:     checkpoint.NewStore(cfg.PrivatePaths()...),
+		worktreeCache:   checkpoint.NewWorktreeCheckoutCache(filepath.Join(cfg.HomeDir, "cache", "worktrees")),
+		probeCache:      make(map[domain.ProviderInstanceID]cachedProbeEntry),
+		workflowCache:   newWorkflowDirCache(),
+		traceHTTP:       cmp.Or(oc.httpClient, &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}),
+		http:            cmp.Or(oc.httpClient, forge.NewHTTPClient(forge.ConfiguredForgeOrigins(os.Getenv)...)),
+		mcpHTTP:         cmp.Or(oc.httpClient, newMCPHTTPClient()),
+		acpRegistry:     acpReg,
+		sshTunnels:      newSSHTunnelPool(oc.sshTunnelOpener, defaultSSHTunnelIdleTTL, defaultSSHTunnelReapInterval),
+		peerHTTPClients: newPeerHTTPClientPool(defaultPeerHTTPClientPoolMaxEntries),
 	}
 	ready := false
 	defer func() {
@@ -424,6 +426,9 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.sshTunnels != nil {
 			a.sshTunnels.Close()
+		}
+		if a.peerHTTPClients != nil {
+			a.peerHTTPClients.Close()
 		}
 		if a.tools != nil {
 			toolsCtx, toolsCancel := context.WithTimeout(ctx, 2*time.Second)
