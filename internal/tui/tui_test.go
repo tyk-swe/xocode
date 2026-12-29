@@ -10967,6 +10967,33 @@ func TestLiveVCSUpdateRefreshesStatusAndOpenWorkingDiff(t *testing.T) {
 	}
 	m = runCmd(t, m, refreshCmd)
 	assertScreen(t, m, []string{"+ v2"}, nil)
+
+	m.projects[0].DefaultAutoPull = new(true)
+	m, _ = m.handleBackendEvent(Event{
+		Type:         EventVCSUpdated,
+		Workdir:      m.activeWorkspaceDir(),
+		VCSSyncError: "fetch: remote origin unreachable",
+	})
+	if m.git.syncErr != "fetch: remote origin unreachable" {
+		t.Fatalf("expected health-only EventVCSUpdated to set git.syncErr, got %q", m.git.syncErr)
+	}
+	gitSec := m.gitStatusSection()
+	rendered := strings.Join(renderStatusSections(m, 120, []statusSection{gitSec}), "\n")
+	if !strings.Contains(rendered, "Auto-pull") || !strings.Contains(rendered, "Enabled") {
+		t.Fatalf("expected Auto-pull Enabled in TUI Status dialog Git section:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "Sync error") || !strings.Contains(rendered, "remote origin unreachable") {
+		t.Fatalf("expected Sync error in TUI Status dialog Git section:\n%s", rendered)
+	}
+
+	m, _ = m.handleBackendEvent(Event{
+		Type:         EventVCSUpdated,
+		Workdir:      m.activeWorkspaceDir(),
+		VCSSyncError: "",
+	})
+	if m.git.syncErr != "" {
+		t.Fatalf("expected recovery EventVCSUpdated to clear git.syncErr, got %q", m.git.syncErr)
+	}
 }
 
 func TestSelectDialogActionsRespectKeymapInvariants(t *testing.T) {

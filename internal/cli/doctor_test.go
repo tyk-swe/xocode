@@ -109,3 +109,75 @@ func TestCLIDoctorIncludesProcessDiagnosticsAndGuardedSignal(t *testing.T) {
 		t.Fatalf("signaled child pid %d did not terminate", target.PID)
 	}
 }
+
+func TestCLIVCSConfigCompletionsProjectListAndDoctor(t *testing.T) {
+	homeDir := t.TempDir()
+	adapters := []provider.ProviderAdapter{mock.New()}
+	repo := t.TempDir()
+	initCLITestRepo(t, repo)
+
+	out := mustRunCLI(t, homeDir, adapters, "config", "show")
+	if !strings.Contains(out, "VCS:") || !strings.Contains(out, "Fetch Interval Seconds: 60") {
+		t.Fatalf("expected VCS section in config show:\n%s", out)
+	}
+
+	jsonShow := mustRunCLI(t, homeDir, adapters, "config", "show", "--json")
+	var showPayload map[string]any
+	if err := json.Unmarshal([]byte(jsonShow), &showPayload); err != nil {
+		t.Fatalf("unmarshal config show --json: %v", err)
+	}
+	if _, ok := showPayload["vcs"]; !ok {
+		t.Fatalf("expected vcs key in config show --json: %s", jsonShow)
+	}
+
+	if _, _, err := runCLI(t, homeDir, adapters, "config", "set", "vcs.fetch_interval_seconds", "-5"); err == nil {
+		t.Fatalf("expected negative vcs.fetch_interval_seconds to fail validation")
+	}
+
+	setOut, setErr, err := runCLI(t, homeDir, adapters, "config", "set", "vcs.fetch_interval_seconds", "15")
+	if err != nil {
+		t.Fatalf("config set vcs.fetch_interval_seconds: %v\nstdout=%s\nstderr=%s", err, setOut, setErr)
+	}
+	if strings.Contains(setErr, "restart") {
+		t.Fatalf("expected live reload without restart warning, got stderr=%q", setErr)
+	}
+
+	getOut := strings.TrimSpace(mustRunCLI(t, homeDir, adapters, "config", "get", "vcs.fetch_interval_seconds"))
+	if getOut != "15" {
+		t.Fatalf("config get vcs.fetch_interval_seconds = %q, want 15", getOut)
+	}
+
+	keyComp := mustRunCLI(t, homeDir, adapters, "__complete", "config", "set", "vcs.")
+	if !strings.Contains(keyComp, "vcs.fetch_interval_seconds") {
+		t.Fatalf("expected vcs.fetch_interval_seconds in config set key completions:\n%s", keyComp)
+	}
+	valComp := mustRunCLI(t, homeDir, adapters, "__complete", "config", "set", "vcs.fetch_interval_seconds", "")
+	if !strings.Contains(valComp, "60") || !strings.Contains(valComp, "0") {
+		t.Fatalf("expected numeric suggestions in vcs.fetch_interval_seconds value completions:\n%s", valComp)
+	}
+
+	mustRunCLI(t, homeDir, adapters, "project", "add", repo, "--title", "vcs-cli-demo")
+	listOff := mustRunCLI(t, homeDir, adapters, "project", "list")
+	if !strings.Contains(listOff, "AUTO-PULL") || !strings.Contains(listOff, "off") {
+		t.Fatalf("expected AUTO-PULL off in project list:\n%s", listOff)
+	}
+	mustRunCLI(t, homeDir, adapters, "project", "set", "vcs-cli-demo", "--auto-pull")
+	listOn := mustRunCLI(t, homeDir, adapters, "project", "list")
+	if !strings.Contains(listOn, "on") {
+		t.Fatalf("expected AUTO-PULL on in project list:\n%s", listOn)
+	}
+
+	docJSON := mustRunCLI(t, homeDir, adapters, "doctor", "--json")
+	var report app.DoctorReport
+	if err := json.Unmarshal([]byte(docJSON), &report); err != nil {
+		t.Fatalf("unmarshal doctor --json: %v", err)
+	}
+	if !report.VCS.Enabled || report.VCS.FetchIntervalSeconds != 15 || report.VCS.TrackedRepos != 1 {
+		t.Fatalf("unexpected doctor --json VCS status: %+v", report.VCS)
+	}
+
+	docText := mustRunCLI(t, homeDir, adapters, "doctor")
+	if !strings.Contains(docText, "VCS Sync:") || !strings.Contains(docText, "enabled (15s interval), 1 repos tracked") {
+		t.Fatalf("expected VCS Sync summary in doctor output:\n%s", docText)
+	}
+}

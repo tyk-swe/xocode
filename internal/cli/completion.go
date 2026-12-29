@@ -469,6 +469,8 @@ func configKeyDescription(key string) string {
 		return "Terminal notification transport"
 	case "text_generation.provider":
 		return "Provider for auxiliary text generation"
+	case "vcs.fetch_interval_seconds":
+		return "Background Git fetch interval in seconds (0 disables)"
 	case "db_path":
 		return "SQLite database file path"
 	default:
@@ -567,6 +569,13 @@ func (s *rootState) completeConfigValue(cmd *cobra.Command, key, toComplete stri
 		"diagnostics.keep_awake",
 		"mcp.allow_local_webhooks":
 		return formatCompletionCandidates(boolCompletions, toComplete), cobra.ShellCompDirectiveNoFileComp
+	case "vcs.fetch_interval_seconds":
+		return formatCompletionCandidates([]completionCandidate{
+			{value: "0", desc: "Disable background remote fetch"},
+			{value: "30", desc: "Fetch every 30 seconds"},
+			{value: "60", desc: "Default (fetch every 60 seconds)"},
+			{value: "300", desc: "Fetch every 5 minutes"},
+		}, toComplete), cobra.ShellCompDirectiveNoFileComp
 	case "db_path", "server.tls_cert_file", "server.tls_key_file":
 		return nil, cobra.ShellCompDirectiveDefault
 	}

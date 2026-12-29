@@ -348,16 +348,17 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,
 		forge.WithPollHook(a.pollWorkflowForgeTriggers),
 	)
+	a.notices = newNoticeHub()
 	a.vcs = newVCSCoordinator(
 		st,
 		a.engine,
 		withVCSFetchInterval(cfg.VCS.EffectiveFetchInterval()),
+		withVCSNotices(a.notices),
 	)
 	a.checkpoints.SetRepoMutationHook(a.vcs.Pause)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
 	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
 	a.pruner = newDBPruner(st, func() config.DiagnosticsConfig { return a.Config().Diagnostics })
-	a.notices = newNoticeHub()
 	a.keepAwake = service.NewKeepAwake(cfg.Diagnostics.KeepAwakeEnabled(), nil)
 	a.monitor = newHostMonitor(cfg.HomeDir, st, a.keepAwake, a.notices)
 
@@ -548,6 +549,9 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
 	a.cfgMu.Unlock()
 	a.invalidateUsageLimitFailoverCache()
+	if a.vcs != nil && prev.VCS.EffectiveFetchInterval() != saved.VCS.EffectiveFetchInterval() {
+		a.vcs.SetFetchInterval(saved.VCS.EffectiveFetchInterval())
+	}
 
 	restartRequired := configChangeRequiresRestart(prev, saved)
 	return effective, restartRequired, nil
@@ -615,6 +619,9 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
 	a.cfgMu.Unlock()
 	a.invalidateUsageLimitFailoverCache()
+	if a.vcs != nil && prev.VCS.EffectiveFetchInterval() != saved.VCS.EffectiveFetchInterval() {
+		a.vcs.SetFetchInterval(saved.VCS.EffectiveFetchInterval())
+	}
 
 	return effective, nil
 }

@@ -54,6 +54,27 @@ type DoctorFixSummary struct {
 	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
 }
 
+type DoctorVCSRepoHealth struct {
+	RepoRoot           string    `json:"repoRoot"`
+	Workdirs           []string  `json:"workdirs,omitempty"`
+	LastFetchAttemptAt time.Time `json:"lastFetchAttemptAt,omitzero"`
+	LastFetchSuccessAt time.Time `json:"lastFetchSuccessAt,omitzero"`
+	FailureStreak      int       `json:"failureStreak"`
+	LastFetchError     string    `json:"lastFetchError,omitempty"`
+	LastAutoPullAt     time.Time `json:"lastAutoPullAt,omitzero"`
+	LastAutoPullError  string    `json:"lastAutoPullError,omitempty"`
+	LastAutoPullSkip   string    `json:"lastAutoPullSkip,omitempty"`
+}
+
+type DoctorVCSStatus struct {
+	FetchIntervalSeconds int                   `json:"fetchIntervalSeconds"`
+	Enabled              bool                  `json:"enabled"`
+	WatchedWorkspaces    int                   `json:"watchedWorkspaces"`
+	TrackedRepos         int                   `json:"trackedRepos"`
+	FailingRepos         int                   `json:"failingRepos"`
+	Repos                []DoctorVCSRepoHealth `json:"repos"`
+}
+
 type DoctorReport struct {
 	HomeDir              string                     `json:"homeDir"`
 	ConfigPath           string                     `json:"configPath"`
@@ -63,6 +84,7 @@ type DoctorReport struct {
 	Healthy              bool                       `json:"healthy"`
 	HealthIssues         []string                   `json:"healthIssues,omitempty"`
 	Git                  DoctorGitStatus            `json:"git"`
+	VCS                  DoctorVCSStatus            `json:"vcs"`
 	Providers            []DoctorProviderSummary    `json:"providers"`
 	ProjectCount         int                        `json:"projectCount"`
 	ThreadCount          int                        `json:"threadCount"`
@@ -88,11 +110,15 @@ func (a *App) Doctor(ctx context.Context, fix bool) (DoctorReport, error) {
 
 	cfg := a.Config()
 	dbPath := a.store.Path()
+	if a.vcs != nil {
+		a.vcs.syncWorkspaces(ctx)
+	}
 	report := DoctorReport{
 		HomeDir:              cfg.HomeDir,
 		ConfigPath:           config.ConfigPath(cfg.HomeDir),
 		DBPath:               dbPath,
 		Git:                  probeGitStatus(ctx),
+		VCS:                  a.vcsHealthSnapshot(cfg.VCS.EffectiveFetchInterval()),
 		Providers:            a.doctorProviderSummaries(ctx, cfg.Providers),
 		OutboxCounts:         map[string]int64{},
 		OrphanCheckpointRefs: []OrphanCheckpointRef{},
@@ -356,6 +382,20 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			BytesSaved:       report.LastPrune.BytesSaved,
 		}
 	}
+	vcsRepos := make([]tui.DoctorVCSRepoHealth, len(report.VCS.Repos))
+	for i, r := range report.VCS.Repos {
+		vcsRepos[i] = tui.DoctorVCSRepoHealth{
+			RepoRoot:           r.RepoRoot,
+			Workdirs:           slices.Clone(r.Workdirs),
+			LastFetchAttemptAt: r.LastFetchAttemptAt,
+			LastFetchSuccessAt: r.LastFetchSuccessAt,
+			FailureStreak:      r.FailureStreak,
+			LastFetchError:     r.LastFetchError,
+			LastAutoPullAt:     r.LastAutoPullAt,
+			LastAutoPullError:  r.LastAutoPullError,
+			LastAutoPullSkip:   r.LastAutoPullSkip,
+		}
+	}
 	return tui.DoctorReport{
 		HomeDir:        report.HomeDir,
 		ConfigPath:     report.ConfigPath,
@@ -369,6 +409,14 @@ func DoctorReportForTUI(report DoctorReport) tui.DoctorReport {
 			Version:   report.Git.Version,
 			Path:      report.Git.Path,
 			Error:     report.Git.Error,
+		},
+		VCS: tui.DoctorVCSStatus{
+			FetchIntervalSeconds: report.VCS.FetchIntervalSeconds,
+			Enabled:              report.VCS.Enabled,
+			WatchedWorkspaces:    report.VCS.WatchedWorkspaces,
+			TrackedRepos:         report.VCS.TrackedRepos,
+			FailingRepos:         report.VCS.FailingRepos,
+			Repos:                vcsRepos,
 		},
 		Providers:            providers,
 		ProjectCount:         report.ProjectCount,

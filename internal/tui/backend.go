@@ -79,6 +79,7 @@ type Event struct {
 	Workflow        *WorkflowOverview              `json:",omitempty"`
 	Workdir         string                         `json:",omitempty"`
 	GitStatus       *checkpoint.WorkspaceGitStatus `json:",omitempty"`
+	VCSSyncError    string                         `json:",omitempty"`
 	DomainEvents    []domain.DomainEvent           `json:",omitempty"`
 	Message         string                         `json:",omitempty"`
 	Err             error                          `json:",omitempty"`
@@ -310,6 +311,27 @@ type DoctorPruneSummary struct {
 	BytesSaved       int64     `json:"bytesSaved"`
 }
 
+type DoctorVCSRepoHealth struct {
+	RepoRoot           string    `json:"repoRoot"`
+	Workdirs           []string  `json:"workdirs,omitempty"`
+	LastFetchAttemptAt time.Time `json:"lastFetchAttemptAt,omitzero"`
+	LastFetchSuccessAt time.Time `json:"lastFetchSuccessAt,omitzero"`
+	FailureStreak      int       `json:"failureStreak"`
+	LastFetchError     string    `json:"lastFetchError,omitempty"`
+	LastAutoPullAt     time.Time `json:"lastAutoPullAt,omitzero"`
+	LastAutoPullError  string    `json:"lastAutoPullError,omitempty"`
+	LastAutoPullSkip   string    `json:"lastAutoPullSkip,omitempty"`
+}
+
+type DoctorVCSStatus struct {
+	FetchIntervalSeconds int                   `json:"fetchIntervalSeconds"`
+	Enabled              bool                  `json:"enabled"`
+	WatchedWorkspaces    int                   `json:"watchedWorkspaces"`
+	TrackedRepos         int                   `json:"trackedRepos"`
+	FailingRepos         int                   `json:"failingRepos"`
+	Repos                []DoctorVCSRepoHealth `json:"repos"`
+}
+
 type DoctorReport struct {
 	HomeDir              string                     `json:"homeDir"`
 	ConfigPath           string                     `json:"configPath"`
@@ -319,6 +341,7 @@ type DoctorReport struct {
 	Healthy              bool                       `json:"healthy"`
 	HealthIssues         []string                   `json:"healthIssues,omitempty"`
 	Git                  DoctorGitStatus            `json:"git"`
+	VCS                  DoctorVCSStatus            `json:"vcs"`
 	Providers            []DoctorProviderSummary    `json:"providers"`
 	ProjectCount         int                        `json:"projectCount"`
 	ThreadCount          int                        `json:"threadCount"`

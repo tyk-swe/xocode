@@ -542,6 +542,25 @@ func redactDoctorReport(report DoctorReport, redact func(string) string) DoctorR
 	out.Git.Path = redact(report.Git.Path)
 	out.Git.Error = redact(report.Git.Error)
 
+	if len(report.VCS.Repos) > 0 {
+		repos := make([]DoctorVCSRepoHealth, len(report.VCS.Repos))
+		for i, r := range report.VCS.Repos {
+			r.RepoRoot = redact(r.RepoRoot)
+			if len(r.Workdirs) > 0 {
+				wds := make([]string, len(r.Workdirs))
+				for j, wd := range r.Workdirs {
+					wds[j] = redact(wd)
+				}
+				r.Workdirs = wds
+			}
+			r.LastFetchError = redact(r.LastFetchError)
+			r.LastAutoPullError = redact(r.LastAutoPullError)
+			r.LastAutoPullSkip = redact(r.LastAutoPullSkip)
+			repos[i] = r
+		}
+		out.VCS.Repos = repos
+	}
+
 	providers := make([]DoctorProviderSummary, len(report.Providers))
 	for i, p := range report.Providers {
 		p.ExecutablePath = redact(p.ExecutablePath)
@@ -604,6 +623,20 @@ func collectDoctorErrors(report DoctorReport, redact func(string) string) []Tria
 			errs = append(errs, TriageErrorSummary{
 				Source:  "provider:" + string(p.InstanceID),
 				Message: redact(p.Error),
+			})
+		}
+	}
+	for _, r := range report.VCS.Repos {
+		if strings.TrimSpace(r.LastFetchError) != "" {
+			errs = append(errs, TriageErrorSummary{
+				Source:  "vcs-fetch:" + redact(r.RepoRoot),
+				Message: redact(r.LastFetchError),
+			})
+		}
+		if strings.TrimSpace(r.LastAutoPullError) != "" {
+			errs = append(errs, TriageErrorSummary{
+				Source:  "vcs-autopull:" + redact(r.RepoRoot),
+				Message: redact(r.LastAutoPullError),
 			})
 		}
 	}

@@ -404,8 +404,11 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 	}
 	var vcsCh <-chan vcs.Update
 	var unsubVCS func()
+	var vcsHealthCh <-chan vcsHealthEvent
+	var unsubVCSHealth func()
 	if b.app.vcs != nil {
 		vcsCh, unsubVCS = b.app.SubscribeVCS()
+		vcsHealthCh, unsubVCSHealth = b.app.subscribeVCSHealth()
 	}
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {
@@ -425,6 +428,9 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 			}
 			if unsubVCS != nil {
 				unsubVCS()
+			}
+			if unsubVCSHealth != nil {
+				unsubVCSHealth()
 			}
 			<-done
 		})
@@ -500,10 +506,23 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 				}
 				status := upd.Status
 				enqueue(tui.Event{
-					Type:      tui.EventVCSUpdated,
-					Workdir:   upd.Workdir,
-					GitStatus: &status,
+					Type:         tui.EventVCSUpdated,
+					Workdir:      upd.Workdir,
+					GitStatus:    &status,
+					VCSSyncError: b.app.vcsSyncError(upd.Workdir),
 				})
+			case hev, ok := <-vcsHealthCh:
+				if !ok {
+					vcsHealthCh = nil
+					continue
+				}
+				for _, wd := range hev.workdirs {
+					enqueue(tui.Event{
+						Type:         tui.EventVCSUpdated,
+						Workdir:      wd,
+						VCSSyncError: hev.syncError,
+					})
+				}
 			}
 		}
 	}()

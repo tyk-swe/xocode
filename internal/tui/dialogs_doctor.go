@@ -288,6 +288,7 @@ func doctorBody(m Model, width int) []string {
 		doctorHostSection(report.Host),
 		doctorProcessesSection(report.Processes),
 		doctorProvidersSection(report),
+		doctorVCSSection(report.VCS),
 		doctorStateSection(report),
 	}
 	if report.Fix.Applied {
@@ -412,6 +413,47 @@ func doctorProviderStatus(p DoctorProviderSummary) string {
 	default:
 		return "not installed"
 	}
+}
+
+func doctorVCSSection(vcs DoctorVCSStatus) statusSection {
+	if !vcs.Enabled && vcs.TrackedRepos == 0 && len(vcs.Repos) == 0 {
+		return statusSection{}
+	}
+	mode := "disabled"
+	if vcs.Enabled {
+		mode = fmt.Sprintf("enabled (%ds interval)", vcs.FetchIntervalSeconds)
+	}
+	rows := []statusRow{
+		{"Background fetch", mode},
+		{"Tracked repos", fmt.Sprintf("%d (%d failing)", vcs.TrackedRepos, vcs.FailingRepos)},
+	}
+	for _, r := range vcs.Repos {
+		var parts []string
+		switch {
+		case r.LastFetchError != "":
+			parts = append(parts, fmt.Sprintf("fetch failing (streak %d): %s", r.FailureStreak, r.LastFetchError))
+		case !r.LastFetchSuccessAt.IsZero():
+			parts = append(parts, "fetch ok")
+		case vcs.Enabled:
+			parts = append(parts, "fetch pending")
+		default:
+			parts = append(parts, "fetch disabled")
+		}
+		if r.LastAutoPullError != "" {
+			parts = append(parts, "auto-pull error: "+r.LastAutoPullError)
+		} else if r.LastAutoPullSkip != "" {
+			parts = append(parts, "auto-pull skipped: "+r.LastAutoPullSkip)
+		}
+		label := r.RepoRoot
+		if idx := strings.LastIndex(label, "/"); idx >= 0 && idx+1 < len(label) {
+			label = label[idx+1:]
+		}
+		rows = append(rows, statusRow{
+			label: cmp.Or(label, r.RepoRoot),
+			value: strings.Join(parts, " · "),
+		})
+	}
+	return statusSection{title: "VCS sync", rows: rows}
 }
 
 func doctorStateSection(report DoctorReport) statusSection {

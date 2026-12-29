@@ -37,6 +37,7 @@ type configShowOutput struct {
 	Compaction                  config.CompactionConfig                                     `json:"compaction"`
 	Server                      config.ServerConfig                                         `json:"server"`
 	Diagnostics                 config.DiagnosticsConfig                                    `json:"diagnostics"`
+	VCS                         config.VCSConfig                                            `json:"vcs"`
 	TextGeneration              config.TextGenerationConfig                                 `json:"textGeneration,omitempty"`
 	MCP                         config.ExternalMCPConfig                                    `json:"mcp"`
 	Notifications               config.NotificationsConfig                                  `json:"notifications"`
@@ -111,6 +112,7 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 				Compaction:                  cfg.Compaction,
 				Server:                      cfg.Server,
 				Diagnostics:                 cfg.Diagnostics,
+				VCS:                         cfg.VCS,
 				TextGeneration:              cfg.TextGeneration,
 				MCP:                         cfg.MCP,
 				Notifications:               cfg.Notifications,
@@ -225,6 +227,13 @@ func newConfigShowCmd(st *rootState) *cobra.Command {
 			fmt.Fprintf(out, "  Prune Interval Hours:        %d\n", int(cfg.Diagnostics.EffectivePruneInterval().Hours()))
 			fmt.Fprintf(out, "  Outbox Retention Hours:      %d\n", int(cfg.Diagnostics.EffectiveOutboxRetention().Hours()))
 			fmt.Fprintf(out, "  Tool Payload Retention Days: %d\n", int(cfg.Diagnostics.EffectiveToolPayloadRetention().Hours()/24))
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "VCS:")
+			if fetchSecs := int(cfg.VCS.EffectiveFetchInterval().Seconds()); fetchSecs <= 0 {
+				fmt.Fprintln(out, "  Fetch Interval Seconds: 0 (disabled)")
+			} else {
+				fmt.Fprintf(out, "  Fetch Interval Seconds: %d\n", fetchSecs)
+			}
 			fmt.Fprintln(out)
 			fmt.Fprintln(out, "Compaction:")
 			fmt.Fprintf(out, "  Auto-Compact Tokens: %d\n", cfg.Compaction.EffectiveAutoCompactTokens())
@@ -420,6 +429,8 @@ func lookupConfigGet(cfg config.Config, key string) (any, error) {
 		return cfg.TUI.EffectiveSendShortcut(), nil
 	case "tui.tool_call_visibility":
 		return cfg.TUI.EffectiveToolCallVisibility(), nil
+	case "vcs.fetch_interval_seconds":
+		return int(cfg.VCS.EffectiveFetchInterval().Seconds()), nil
 	case "db_path":
 		return cfg.EffectiveDBPath(), nil
 	case "custom_instructions":
@@ -1091,6 +1102,17 @@ func configSetSpecs() []configSetSpec {
 					return err
 				}
 				cfg.MCP.AllowLocalWebhooks = v
+				return nil
+			},
+		},
+		{
+			key: "vcs.fetch_interval_seconds",
+			apply: func(cfg *config.Config, key, value string) error {
+				secs, err := strconv.Atoi(strings.TrimSpace(value))
+				if err != nil || secs < 0 {
+					return fmt.Errorf("invalid %s: %q (expected integer >= 0)", key, value)
+				}
+				cfg.VCS.FetchIntervalSeconds = &secs
 				return nil
 			},
 		},

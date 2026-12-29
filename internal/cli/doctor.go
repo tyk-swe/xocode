@@ -54,6 +54,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 				fmt.Fprintf(out, "History Records:   %d events, %d command records\n", report.EventCount, report.ReceiptCount)
 				fmt.Fprintf(out, "Workflows:         %d runs, %d pending asks\n", report.WorkflowRunCount, report.PendingWorkflowAsks)
 				fmt.Fprintf(out, "Background Queue:  %s\n", formatDoctorQueueHealth(report.OutboxCounts))
+				writeDoctorVCS(out, report.VCS)
 
 				fmt.Fprintf(out, "Providers:         %d\n", len(report.Providers))
 				hasAvailableProvider := false
@@ -168,6 +169,33 @@ func newDoctorSignalCmd(st *rootState) *cobra.Command {
 	_ = cmd.MarkFlagRequired("pid")
 	_ = cmd.MarkFlagRequired("start-time-ms")
 	return cmd
+}
+
+func writeDoctorVCS(out io.Writer, status app.DoctorVCSStatus) {
+	mode := "disabled"
+	if status.Enabled {
+		mode = fmt.Sprintf("enabled (%ds interval)", status.FetchIntervalSeconds)
+	}
+	fmt.Fprintf(out, "VCS Sync:          %s, %d repos tracked, %d failing\n", mode, status.TrackedRepos, status.FailingRepos)
+	for _, r := range status.Repos {
+		var details []string
+		switch {
+		case r.LastFetchError != "":
+			details = append(details, fmt.Sprintf("fetch failing (streak %d): %s", r.FailureStreak, r.LastFetchError))
+		case !r.LastFetchSuccessAt.IsZero():
+			details = append(details, "fetch ok")
+		case status.Enabled:
+			details = append(details, "fetch pending")
+		default:
+			details = append(details, "fetch disabled")
+		}
+		if r.LastAutoPullError != "" {
+			details = append(details, "auto-pull error: "+r.LastAutoPullError)
+		} else if r.LastAutoPullSkip != "" {
+			details = append(details, "auto-pull skipped: "+r.LastAutoPullSkip)
+		}
+		fmt.Fprintf(out, "  - %s: %s\n", r.RepoRoot, strings.Join(details, "; "))
+	}
 }
 
 func writeDoctorProcesses(out io.Writer, diag service.ProcessDiagnostics) {

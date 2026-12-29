@@ -235,9 +235,13 @@ func newProjectListCmd(st *rootState) *cobra.Command {
 				}
 				return writeList(st, cmd, projects,
 					"No projects registered. Run `xocode project add <path>` to add one.",
-					"ID\tTITLE\tWORKSPACE",
+					"ID\tTITLE\tAUTO-PULL\tWORKSPACE",
 					func(w io.Writer, p domain.Project) {
-						fmt.Fprintf(w, "%s\t%s\t%s\n", p.ID, p.Title, p.WorkspaceRoot)
+						autoPull := "off"
+						if p.DefaultAutoPull != nil && *p.DefaultAutoPull {
+							autoPull = "on"
+						}
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", p.ID, p.Title, autoPull, p.WorkspaceRoot)
 					})
 			})
 		},

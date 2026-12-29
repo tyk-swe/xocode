@@ -796,3 +796,54 @@ func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {
 	m = sendKey(t, m, press('c', tea.ModAlt))
 	assertScreen(t, m, []string{"Connect provider", "Demo Agent"}, nil)
 }
+
+func TestDoctorDialogRendersVCSSyncHealth(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.doctorReport = DoctorReport{
+		ConfigPath:     "/home/user/.xocode/config.toml",
+		DBPath:         "/home/user/.xocode/xocode.db",
+		IntegrityCheck: "ok",
+		Healthy:        true,
+		Git:            DoctorGitStatus{Available: true, Version: "2.45.0", Path: "/usr/bin/git"},
+		VCS: DoctorVCSStatus{
+			FetchIntervalSeconds: 60,
+			Enabled:              true,
+			TrackedRepos:         2,
+			FailingRepos:         1,
+			Repos: []DoctorVCSRepoHealth{
+				{
+					RepoRoot:           "/workspace/repo-ok",
+					LastFetchSuccessAt: time.Now().UTC(),
+				},
+				{
+					RepoRoot:          "/workspace/repo-broken",
+					FailureStreak:     3,
+					LastFetchError:    "remote origin unreachable",
+					LastAutoPullError: "fast-forward refused",
+				},
+			},
+		},
+		Providers: []DoctorProviderSummary{
+			{InstanceID: "claude", Driver: domain.DriverClaude, DisplayName: "Claude", Enabled: true, Installed: true, Available: true},
+		},
+	}
+
+	m := bootModel(t, fb, 120, 44)
+	defer m.Close()
+
+	m = typeText(t, m, "/doctor")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{
+		"VCS sync",
+		"enabled (60s interval)",
+		"2 (1 failing)",
+		"repo-ok",
+		"fetch ok",
+		"repo-broken",
+		"fetch failing (streak 3)",
+		"remote origin unreachable",
+		"fast-forward refused",
+	}, nil)
+}

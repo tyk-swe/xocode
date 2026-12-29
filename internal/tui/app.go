@@ -826,7 +826,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case gitStatusLoadedMsg:
 		if msg.workdir == m.activeWorkspaceDir() || m.activeWorkspaceDir() == "" {
+			prevSyncErr := m.git.syncErr
 			m.git = newGitState(msg.status, msg.err)
+			m.git.syncErr = prevSyncErr
 			m.bumpDomain(domainStatus)
 		}
 		return m, nil
@@ -1397,14 +1399,22 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			return m, m.loadWorkflowsCmd(pid)
 		}
 	case EventVCSUpdated:
-		if ev.GitStatus == nil || !sameWorkspaceDir(ev.Workdir, m.activeWorkspaceDir()) {
+		if !sameWorkspaceDir(ev.Workdir, m.activeWorkspaceDir()) {
 			return m, nil
 		}
-		m.git = newGitState(*ev.GitStatus, nil)
-		m.vcsGen++
-		m.bumpDomain(domainStatus)
-		m, diffCmd := m.refreshDiff(false)
-		return m, diffCmd
+		if ev.GitStatus != nil {
+			m.git = newGitState(*ev.GitStatus, nil)
+			m.git.syncErr = ev.VCSSyncError
+			m.vcsGen++
+			m.bumpDomain(domainStatus)
+			m, diffCmd := m.refreshDiff(false)
+			return m, diffCmd
+		}
+		if m.git.syncErr != ev.VCSSyncError {
+			m.git.syncErr = ev.VCSSyncError
+			m.bumpDomain(domainStatus)
+		}
+		return m, nil
 	case EventNotice:
 		if ev.Err != nil {
 			return m, m.setToast(toastError, formatError(ev.Err))
