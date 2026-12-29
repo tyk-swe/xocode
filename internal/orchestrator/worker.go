@@ -16,7 +16,7 @@ import (
 
 const (
 	defaultWorkerCount          = 4
-	defaultWorkerPollInterval   = time.Second
+	defaultWorkerErrorBackoff   = 100 * time.Millisecond
 	defaultProviderSetupTimeout = 2 * time.Minute
 	maxEffectRetryAttempts      = 3
 )
@@ -52,6 +52,11 @@ type inFlightStart struct {
 	cancel context.CancelFunc
 }
 
+type workerSlot struct {
+	id   string
+	jobs chan domain.OutboxEffect
+}
+
 type effectHandler func(context.Context, domain.OutboxEffect) error
 type EffectWorker struct {
 	store                       *store.Store
@@ -64,8 +69,7 @@ type EffectWorker struct {
 	workerCount                 int
 	pollInterval                time.Duration
 
-	wakeCh        chan struct{}
-	controlWakeCh chan struct{}
+	wakeCh chan struct{}
 
 	startMu      sync.Mutex
 	startCancels map[domain.ThreadID]*inFlightStart
@@ -79,9 +83,6 @@ type EffectWorker struct {
 func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration, recorder trace.Recorder) *EffectWorker {
 	if workerCount <= 0 {
 		workerCount = defaultWorkerCount
-	}
-	if pollInterval <= 0 {
-		pollInterval = defaultWorkerPollInterval
 	}
 	return &EffectWorker{
 		store: engine.store, now: engine.now, recordPersistenceFailure: engine.recordPersistenceFailure,
@@ -116,21 +117,16 @@ func newEffectWorker(engine *Engine, workerCount int, pollInterval time.Duration
 			domain.EffectThreadTitleGenerate:  engine.Threads.handleThreadTitleGenerate,
 			domain.EffectLifecycleHookRun:     engine.Runtime.handleLifecycleHookRun,
 		},
-		workerCount:   workerCount,
-		pollInterval:  pollInterval,
-		wakeCh:        make(chan struct{}, workerCount),
-		controlWakeCh: make(chan struct{}, 1),
-		startCancels:  make(map[domain.ThreadID]*inFlightStart),
+		workerCount:  workerCount,
+		pollInterval: pollInterval,
+		wakeCh:       make(chan struct{}, 1),
+		startCancels: make(map[domain.ThreadID]*inFlightStart),
 	}
 }
 
 func (w *EffectWorker) Wake() {
 	select {
 	case w.wakeCh <- struct{}{}:
-	default:
-	}
-	select {
-	case w.controlWakeCh <- struct{}{}:
 	default:
 	}
 }
@@ -174,14 +170,33 @@ func (w *EffectWorker) Start(parentCtx context.Context) {
 	w.started = true
 	w.mu.Unlock()
 
+	generalDoneCh := make(chan int, w.workerCount)
+	generalWorkers := make([]workerSlot, w.workerCount)
 	for i := range w.workerCount {
-		workerID := fmt.Sprintf("worker-%d", i+1)
+		slot := workerSlot{
+			id:   fmt.Sprintf("worker-%d", i+1),
+			jobs: make(chan domain.OutboxEffect, 1),
+		}
+		generalWorkers[i] = slot
+		idx := i
 		w.wg.Add(1)
-		go w.loop(ctx, workerID, nil, w.wakeCh)
+		go w.runWorker(ctx, slot.id, slot.jobs, func() {
+			generalDoneCh <- idx
+		})
+	}
+
+	controlDoneCh := make(chan struct{}, 1)
+	controlWorker := workerSlot{
+		id:   "worker-control",
+		jobs: make(chan domain.OutboxEffect, 1),
 	}
 	w.wg.Add(1)
-	go w.loop(ctx, "worker-control", controlEffectTypes, w.controlWakeCh)
-	w.Wake()
+	go w.runWorker(ctx, controlWorker.id, controlWorker.jobs, func() {
+		controlDoneCh <- struct{}{}
+	})
+
+	w.wg.Add(1)
+	go w.coordinate(ctx, generalWorkers, controlWorker, generalDoneCh, controlDoneCh)
 }
 
 func (w *EffectWorker) Stop() {
@@ -200,65 +215,196 @@ func (w *EffectWorker) Stop() {
 	w.wg.Wait()
 }
 
-func (w *EffectWorker) loop(ctx context.Context, workerID string, filterTypes []domain.OutboxEffectType, wakeCh <-chan struct{}) {
+func (w *EffectWorker) runWorker(
+	ctx context.Context,
+	workerID string,
+	jobs <-chan domain.OutboxEffect,
+	onDone func(),
+) {
+	defer w.wg.Done()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case eff := <-jobs:
+			w.executeAndSettle(ctx, workerID, eff)
+			onDone()
+		}
+	}
+}
+
+func (w *EffectWorker) coordinate(
+	ctx context.Context,
+	generalWorkers []workerSlot,
+	controlWorker workerSlot,
+	generalDoneCh <-chan int,
+	controlDoneCh <-chan struct{},
+) {
 	defer w.wg.Done()
 
+	freeGeneral := make([]int, len(generalWorkers))
+	for i := range generalWorkers {
+		freeGeneral[i] = i
+	}
+	controlFree := true
+
+	drainCompletions := func() bool {
+		drained := false
+		for {
+			select {
+			case idx := <-generalDoneCh:
+				freeGeneral = append(freeGeneral, idx)
+				drained = true
+			case <-controlDoneCh:
+				controlFree = true
+				drained = true
+			default:
+				return drained
+			}
+		}
+	}
+
 	for {
-		claimed, err := w.claimAndExecuteOnce(ctx, workerID, filterTypes)
-		if err != nil && ctx.Err() != nil {
+		drainCompletions()
+		if ctx.Err() != nil {
 			return
 		}
-		if claimed {
+
+		if len(freeGeneral) == 0 && !controlFree {
+			select {
+			case <-ctx.Done():
+				return
+			case idx := <-generalDoneCh:
+				freeGeneral = append(freeGeneral, idx)
+			case <-controlDoneCh:
+				controlFree = true
+			}
 			continue
 		}
 
-		waitDur := w.pollInterval
-		if err == nil {
-			waitDur = w.nextWaitDuration(ctx, filterTypes)
+		select {
+		case <-w.wakeCh:
+		default:
 		}
-		if waitDur <= 0 {
+
+		var claimErr error
+		if controlFree {
+			eff, ok, err := w.store.Outbox().ClaimNextOfTypes(ctx, controlWorker.id, w.now(), controlEffectTypes)
+			if err != nil {
+				claimErr = err
+			} else if ok {
+				controlFree = false
+				controlWorker.jobs <- eff
+			}
+		}
+
+		if claimErr == nil {
+			for len(freeGeneral) > 0 {
+				idx := freeGeneral[len(freeGeneral)-1]
+				eff, ok, err := w.store.Outbox().ClaimNext(ctx, generalWorkers[idx].id, w.now())
+				if err != nil {
+					claimErr = err
+					break
+				}
+				if !ok {
+					break
+				}
+				freeGeneral = freeGeneral[:len(freeGeneral)-1]
+				generalWorkers[idx].jobs <- eff
+			}
+		}
+
+		if claimErr != nil && ctx.Err() != nil {
+			return
+		}
+		if drainCompletions() {
 			continue
 		}
+		if len(freeGeneral) == 0 && !controlFree {
+			continue
+		}
+
+		var (
+			waitDur     time.Duration
+			waitForever bool
+		)
+		if claimErr != nil {
+			waitDur = w.errorBackoff()
+		} else {
+			var filterTypes []domain.OutboxEffectType
+			if len(freeGeneral) == 0 {
+				filterTypes = controlEffectTypes
+			}
+			waitDur, waitForever = w.nextWait(ctx, filterTypes)
+			if ctx.Err() != nil {
+				return
+			}
+		}
+
+		if !waitForever && waitDur <= 0 {
+			continue
+		}
+
+		if waitForever {
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.wakeCh:
+			case idx := <-generalDoneCh:
+				freeGeneral = append(freeGeneral, idx)
+			case <-controlDoneCh:
+				controlFree = true
+			}
+			continue
+		}
+
 		timer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
-		case <-wakeCh:
+		case <-w.wakeCh:
 			timer.Stop()
+		case idx := <-generalDoneCh:
+			timer.Stop()
+			freeGeneral = append(freeGeneral, idx)
+		case <-controlDoneCh:
+			timer.Stop()
+			controlFree = true
 		case <-timer.C:
 		}
 	}
 }
 
-func (w *EffectWorker) nextWaitDuration(ctx context.Context, filterTypes []domain.OutboxEffectType) time.Duration {
-	nextAt, err := w.store.Outbox().NextClaimableAtOfTypes(ctx, filterTypes)
-	if err != nil || nextAt == nil {
+func (w *EffectWorker) errorBackoff() time.Duration {
+	if w.pollInterval > 0 {
 		return w.pollInterval
+	}
+	return defaultWorkerErrorBackoff
+}
+
+func (w *EffectWorker) nextWait(ctx context.Context, filterTypes []domain.OutboxEffectType) (time.Duration, bool) {
+	nextAt, err := w.store.Outbox().NextClaimableAtOfTypes(ctx, filterTypes)
+	if err != nil {
+		return w.errorBackoff(), false
+	}
+	if nextAt == nil {
+		if w.pollInterval > 0 {
+			return w.pollInterval, false
+		}
+		return 0, true
 	}
 	delay := nextAt.Sub(w.now())
 	if delay <= 0 {
-		return 0
+		return 0, false
 	}
-	return min(delay, w.pollInterval)
+	if w.pollInterval > 0 && w.pollInterval < delay {
+		return w.pollInterval, false
+	}
+	return delay, false
 }
 
-func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string, filterTypes []domain.OutboxEffectType) (bool, error) {
-	var (
-		eff domain.OutboxEffect
-		ok  bool
-		err error
-	)
-	if len(filterTypes) > 0 {
-		eff, ok, err = w.store.Outbox().ClaimNextOfTypes(ctx, workerID, w.now(), filterTypes)
-	} else {
-		eff, ok, err = w.store.Outbox().ClaimNext(ctx, workerID, w.now())
-	}
-	if err != nil || !ok {
-		return false, err
-	}
-	w.Wake()
-
+func (w *EffectWorker) executeAndSettle(ctx context.Context, workerID string, eff domain.OutboxEffect) {
 	execStart := time.Now().UTC()
 	execErr := w.executeEffect(ctx, eff)
 	execDur := time.Since(execStart)
@@ -269,31 +415,28 @@ func (w *EffectWorker) claimAndExecuteOnce(ctx context.Context, workerID string,
 		_, err := w.store.Outbox().Succeed(persistCtx, eff.ID, workerID, now)
 		w.notePersistence(ctx, eff, err)
 		w.effectSettled(eff.ThreadID, eff.CommandID)
-		w.Wake()
-		return true, nil
+		return
 	}
 
 	if errors.Is(execErr, errWorkspaceLeaseBusy) && ctx.Err() == nil {
 		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelWarn, execErr)
 		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), 25*time.Millisecond, now)
 		w.notePersistence(ctx, eff, err)
-		return true, nil
+		return
 	}
 	if isRetryableEffectError(eff, execErr) && eff.AttemptCount < maxEffectRetryAttempts && ctx.Err() == nil {
 		w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelWarn, execErr)
 		backoff := time.Duration(eff.AttemptCount) * 50 * time.Millisecond
 		_, err := w.store.Outbox().Retry(ctx, eff.ID, workerID, execErr.Error(), backoff, now)
 		w.notePersistence(ctx, eff, err)
-		return true, nil
+		return
 	}
 
 	w.recordEffectSpan(eff, workerID, execStart, execDur, trace.StatusError, trace.LevelError, execErr)
 	w.notePersistence(ctx, eff, w.reportTerminalEffectFailure(ctx, eff, execErr))
-	_, err = w.store.Outbox().Fail(ctx, eff.ID, workerID, execErr.Error(), now)
+	_, err := w.store.Outbox().Fail(ctx, eff.ID, workerID, execErr.Error(), now)
 	w.notePersistence(ctx, eff, err)
 	w.effectSettled(eff.ThreadID, eff.CommandID)
-	w.Wake()
-	return true, nil
 }
 
 func (w *EffectWorker) recordEffectSpan(eff domain.OutboxEffect, workerID string, start time.Time, dur time.Duration, status trace.Status, level trace.Level, err error) {

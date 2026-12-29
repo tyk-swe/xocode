@@ -216,15 +216,39 @@ func (s *OutboxStore) claimNextFiltered(
 	types []domain.OutboxEffectType,
 ) (domain.OutboxEffect, bool, error) {
 	nowStr := formatTime(nowOrUTC(now))
-	args := make([]any, 0, 3+len(types))
-	args = append(args, workerID, nowStr, nowStr)
 	typeFilter := ""
+	var typeArgs []any
 	if len(types) > 0 {
 		typeFilter = " AND candidate.effect_type IN (" + placeholders(len(types)) + ")"
+		typeArgs = make([]any, 0, len(types))
 		for _, t := range types {
-			args = append(args, string(t))
+			typeArgs = append(typeArgs, string(t))
 		}
 	}
+
+	checkArgs := make([]any, 0, 1+len(typeArgs))
+	checkArgs = append(checkArgs, nowStr)
+	checkArgs = append(checkArgs, typeArgs...)
+	checkRow, err := s.poll(ctx, `SELECT 1
+		FROM outbox_effects AS candidate
+		WHERE candidate.status = 'pending'
+			AND candidate.available_at <= ?`+typeFilter+`
+			AND `+outboxLaneUnblockedSQL+`
+		LIMIT 1`, checkArgs...)
+	if err != nil {
+		return domain.OutboxEffect{}, false, fmt.Errorf("outbox claim next: %w", err)
+	}
+	var due int
+	if err := checkRow.Scan(&due); err != nil {
+		if err == sql.ErrNoRows {
+			return domain.OutboxEffect{}, false, nil
+		}
+		return domain.OutboxEffect{}, false, fmt.Errorf("outbox claim next: %w", err)
+	}
+
+	args := make([]any, 0, 3+len(typeArgs))
+	args = append(args, workerID, nowStr, nowStr)
+	args = append(args, typeArgs...)
 	row, err := s.poll(ctx, `UPDATE outbox_effects
 		SET
 			status = 'running',

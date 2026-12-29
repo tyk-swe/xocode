@@ -520,6 +520,7 @@ func (e *Workspaces) enqueueLeftoverPurges(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	enqueued := false
 	for _, threadID := range threadIDs {
 		pending, err := e.store.Outbox().HasUnsettled(ctx, &threadID)
 		if err != nil {
@@ -535,6 +536,10 @@ func (e *Workspaces) enqueueLeftoverPurges(ctx context.Context) error {
 		}}); err != nil {
 			return err
 		}
+		enqueued = true
+	}
+	if enqueued && e.worker != nil {
+		e.worker.Wake()
 	}
 	return nil
 }

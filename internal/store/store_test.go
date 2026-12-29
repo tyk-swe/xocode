@@ -11,9 +11,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -875,6 +879,73 @@ func TestOutboxTitleGenerationRunsBesideTheThreadsOtherEffects(t *testing.T) {
 	}
 	if claimed, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || ok {
 		t.Fatalf("a second thread's title request took another worker: id=%s ok=%v err=%v", claimed.ID, ok, err)
+	}
+}
+
+func TestOutboxClaimNextSkipsWriteUpdateWhenNoRowDue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	var outboxUpdates atomic.Int64
+	conn, err := s.DB().Conn(ctx)
+	if err != nil {
+		t.Fatalf("DB().Conn: %v", err)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("driverConn %T does not implement AuthorizerRegisterer", driverConn)
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, _, _, _ string) sqlite.AuthorizerReturnCode {
+			if action == sqlite3.SQLITE_UPDATE && arg1 == "outbox_effects" {
+				outboxUpdates.Add(1)
+			}
+			return sqlite3.SQLITE_OK
+		})
+	}); err != nil {
+		_ = conn.Close()
+		t.Fatalf("RegisterAuthorizer: %v", err)
+	}
+	_ = conn.Close()
+
+	now := time.Now().UTC()
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || ok {
+		t.Fatalf("empty ClaimNext: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := s.Outbox().ClaimNextOfTypes(ctx, "worker-control", now, []domain.OutboxEffectType{domain.EffectProviderTurnInterrupt}); err != nil || ok {
+		t.Fatalf("empty ClaimNextOfTypes: ok=%v err=%v", ok, err)
+	}
+	if got := outboxUpdates.Load(); got != 0 {
+		t.Fatalf("expected 0 UPDATE statements on empty outbox, got %d", got)
+	}
+
+	future := now.Add(time.Minute)
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
+		ID:          domain.NewEffectID(),
+		CommandID:   domain.NewCommandID(),
+		ThreadID:    domain.NewThreadID(),
+		AvailableAt: &future,
+		Request:     domain.OutboxEffectRequest{Type: domain.EffectAttachmentCleanup},
+	}}); err != nil {
+		t.Fatalf("Enqueue future: %v", err)
+	}
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || ok {
+		t.Fatalf("future ClaimNext: ok=%v err=%v", ok, err)
+	}
+	if got := outboxUpdates.Load(); got != 0 {
+		t.Fatalf("expected 0 UPDATE statements when only future row exists, got %d", got)
+	}
+
+	claimed, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", future)
+	if err != nil || !ok {
+		t.Fatalf("due ClaimNext: ok=%v err=%v", ok, err)
+	}
+	if claimed.Status != domain.OutboxStatusRunning {
+		t.Fatalf("claimed status = %s, want running", claimed.Status)
+	}
+	if got := outboxUpdates.Load(); got == 0 {
+		t.Fatal("expected UPDATE statement when claiming due row")
 	}
 }
 
