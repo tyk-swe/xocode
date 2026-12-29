@@ -609,6 +609,19 @@ func replayMissedEvents(
 	slices.SortFunc(ordered, func(a, b threadReplay) int {
 		return cmp.Compare(a.seq, b.seq)
 	})
+	threadIDs := make([]domain.ThreadID, 0, len(ordered))
+	for _, item := range ordered {
+		if !item.deleted {
+			threadIDs = append(threadIDs, item.threadID)
+		}
+	}
+	var projections map[domain.ThreadID]domain.ThreadProjection
+	if len(threadIDs) > 0 {
+		projections, err = a.GetThreads(ctx, threadIDs)
+		if err != nil {
+			return false, true
+		}
+	}
 	for i, item := range ordered {
 		seq := item.seq
 		if i == len(ordered)-1 && latestSeq > seq {
@@ -620,10 +633,7 @@ func replayMissedEvents(
 			}
 			continue
 		}
-		proj, found, err := a.GetThread(ctx, item.threadID)
-		if err != nil {
-			return false, true
-		}
+		proj, found := projections[item.threadID]
 		if !found {
 			if !write(tui.Event{Type: tui.EventThreadDeleted, ThreadID: item.threadID, DurableSequence: seq}, seq) {
 				return false, false

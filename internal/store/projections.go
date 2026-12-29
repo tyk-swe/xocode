@@ -414,6 +414,7 @@ func syncThreadWorktrees(ctx context.Context, exec dbExecutor, thread domain.App
 const (
 	referencedByLiveThreadQuery = "SELECT EXISTS (SELECT 1 FROM thread_attachments WHERE attachment_id = ?)"
 	attachmentLookupChunkSize   = 500
+	projectionLookupChunkSize   = 500
 )
 
 func syncThreadAttachments(ctx context.Context, exec dbExecutor, proj domain.ThreadProjection) error {
@@ -562,6 +563,70 @@ func (s *ProjectionStore) Get(
 		"SELECT projection_json FROM thread_projections WHERE thread_id = ?",
 		string(threadID),
 	)
+}
+
+func projectionsByThreadIDsQuery(n int) string {
+	return "SELECT thread_id, projection_json FROM thread_projections WHERE thread_id IN (" + placeholders(n) + ")"
+}
+
+func (s *ProjectionStore) GetMany(
+	ctx context.Context,
+	threadIDs []domain.ThreadID,
+) (map[domain.ThreadID]domain.ThreadProjection, error) {
+	if len(threadIDs) == 0 {
+		return map[domain.ThreadID]domain.ThreadProjection{}, nil
+	}
+	unique := make([]domain.ThreadID, 0, len(threadIDs))
+	for _, id := range threadIDs {
+		if id != "" {
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return map[domain.ThreadID]domain.ThreadProjection{}, nil
+	}
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+
+	out := make(map[domain.ThreadID]domain.ThreadProjection, len(unique))
+	for start := 0; start < len(unique); start += projectionLookupChunkSize {
+		end := min(start+projectionLookupChunkSize, len(unique))
+		if err := s.getManyChunk(ctx, unique[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (s *ProjectionStore) getManyChunk(
+	ctx context.Context,
+	chunk []domain.ThreadID,
+	out map[domain.ThreadID]domain.ThreadProjection,
+) error {
+	args := make([]any, len(chunk))
+	for i, id := range chunk {
+		args[i] = string(id)
+	}
+	rows, err := s.exec.QueryContext(ctx, projectionsByThreadIDsQuery(len(chunk)), args...)
+	if err != nil {
+		return fmt.Errorf("projection store get many: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return fmt.Errorf("projection store get many: %w", err)
+		}
+		var proj domain.ThreadProjection
+		if err := json.Unmarshal([]byte(raw), &proj); err != nil {
+			return fmt.Errorf("projection store get many (%s): %w", id, err)
+		}
+		out[domain.ThreadID(id)] = proj
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("projection store get many: %w", err)
+	}
+	return nil
 }
 
 func (s *ProjectionStore) ProjectID(

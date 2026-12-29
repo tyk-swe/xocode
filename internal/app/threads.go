@@ -248,6 +248,10 @@ func (a *App) GetThread(ctx context.Context, id domain.ThreadID) (domain.ThreadP
 	return a.engine.Threads.GetThreadProjection(ctx, id)
 }
 
+func (a *App) GetThreads(ctx context.Context, ids []domain.ThreadID) (map[domain.ThreadID]domain.ThreadProjection, error) {
+	return a.engine.Threads.GetThreadProjections(ctx, ids)
+}
+
 func (a *App) SubscribeAll() *orchestrator.Subscription { return a.engine.SubscribeAll() }
 
 func (a *App) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {

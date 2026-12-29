@@ -107,6 +107,10 @@ func (e *Threads) GetThreadProjection(ctx context.Context, threadID domain.Threa
 	return e.store.Projections().Get(ctx, threadID)
 }
 
+func (e *Threads) GetThreadProjections(ctx context.Context, threadIDs []domain.ThreadID) (map[domain.ThreadID]domain.ThreadProjection, error) {
+	return e.store.Projections().GetMany(ctx, threadIDs)
+}
+
 func (e *Threads) RebuildThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error) {
 	events, err := e.store.Events().Read(ctx, store.EventQuery{ThreadID: threadID})
 	if err != nil {

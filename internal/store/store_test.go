@@ -5176,3 +5176,119 @@ func BenchmarkTraceSummaryStore(b *testing.B) {
 		}
 	})
 }
+
+func TestProjectionStoreGetMany(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	empty, err := s.Projections().GetMany(ctx, nil)
+	if err != nil {
+		t.Fatalf("GetMany(nil): %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("GetMany(nil) len = %d, want 0", len(empty))
+	}
+
+	blankOnly, err := s.Projections().GetMany(ctx, []domain.ThreadID{"", ""})
+	if err != nil {
+		t.Fatalf("GetMany(blank): %v", err)
+	}
+	if len(blankOnly) != 0 {
+		t.Fatalf("GetMany(blank) len = %d, want 0", len(blankOnly))
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	pid := domain.NewProjectID()
+	makeProj := func(id domain.ThreadID, title string) domain.ThreadProjection {
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 id,
+				ProjectID:          pid,
+				Title:              title,
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+				RuntimeMode:        domain.RuntimeModeApprovalRequired,
+				InteractionMode:    domain.InteractionModeDefault,
+				Lineage:            domain.ThreadLineage{RootThreadID: id},
+				CreatedAt:          now,
+				UpdatedAt:          now,
+			},
+			UpdatedAt: now,
+		}
+	}
+
+	storedIDs := make([]domain.ThreadID, 0, 5)
+	for i := range 5 {
+		id := domain.NewThreadID()
+		storedIDs = append(storedIDs, id)
+		if err := s.Projections().Upsert(ctx, makeProj(id, fmt.Sprintf("Thread %d", i)), int64(i+1)); err != nil {
+			t.Fatalf("Upsert %d: %v", i, err)
+		}
+	}
+
+	missingID := domain.NewThreadID()
+	input := []domain.ThreadID{storedIDs[2], missingID, storedIDs[0], "", storedIDs[2]}
+	origInput := append([]domain.ThreadID(nil), input...)
+
+	got, err := s.Projections().GetMany(ctx, input)
+	if err != nil {
+		t.Fatalf("GetMany: %v", err)
+	}
+	if !reflect.DeepEqual(input, origInput) {
+		t.Fatalf("GetMany mutated input slice: got %v, want %v", input, origInput)
+	}
+	if len(got) != 2 {
+		t.Fatalf("GetMany len = %d, want 2", len(got))
+	}
+	if got[storedIDs[0]].Thread.Title != "Thread 0" || got[storedIDs[2]].Thread.Title != "Thread 2" {
+		t.Fatalf("unexpected projections returned: %+v", got)
+	}
+	if _, ok := got[missingID]; ok {
+		t.Fatalf("GetMany unexpectedly returned missing id %s", missingID)
+	}
+
+	largeIDs := make([]domain.ThreadID, 0, projectionLookupChunkSize+150)
+	largeIDs = append(largeIDs, storedIDs[0], storedIDs[1])
+	for range projectionLookupChunkSize + 100 {
+		largeIDs = append(largeIDs, domain.NewThreadID())
+	}
+	largeIDs = append(largeIDs, storedIDs[3], storedIDs[4], "")
+
+	gotLarge, err := s.Projections().GetMany(ctx, largeIDs)
+	if err != nil {
+		t.Fatalf("GetMany large: %v", err)
+	}
+	if len(gotLarge) != 4 {
+		t.Fatalf("GetMany large len = %d, want 4", len(gotLarge))
+	}
+	for _, idx := range []int{0, 1, 3, 4} {
+		proj, ok := gotLarge[storedIDs[idx]]
+		if !ok {
+			t.Fatalf("GetMany large missing %s", storedIDs[idx])
+		}
+		wantTitle := fmt.Sprintf("Thread %d", idx)
+		if proj.Thread.Title != wantTitle {
+			t.Fatalf("GetMany large[%s].Title = %q, want %q", storedIDs[idx], proj.Thread.Title, wantTitle)
+		}
+	}
+
+	planLines, err := queryRows(
+		ctx, s.DB(), "explain projection get many",
+		func(r rowScanner) (string, error) {
+			var id, parent, notused int
+			var detail string
+			return detail, r.Scan(&id, &parent, &notused, &detail)
+		},
+		"EXPLAIN QUERY PLAN "+projectionsByThreadIDsQuery(3),
+		string(storedIDs[0]), string(storedIDs[1]), string(storedIDs[2]),
+	)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "SEARCH thread_projections USING INDEX sqlite_autoindex_thread_projections_1") ||
+		strings.Contains(plan, "SCAN ") {
+		t.Fatalf("unexpected query plan for GetMany:\n%s", plan)
+	}
+}
