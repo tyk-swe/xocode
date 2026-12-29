@@ -88,7 +88,7 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 	if domain.ProjectionNeedsRecovery(proj) {
 		needsRecovery = 1
 	}
-	sideChat, usageLimitCandidate, promptCacheExpiresAt := shellMaintenanceColumns(shell)
+	sideChat, usageLimitCandidate, promptCacheExpiresAt, isBusy := shellMaintenanceColumns(shell)
 	return withExecTx(ctx, s.exec, func(exec dbExecutor) error {
 		_, err = exec.ExecContext(
 			ctx,
@@ -98,8 +98,9 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				last_sequence, shell_json, projection_json,
 				created_at, updated_at, archived_at, deleted_at,
 				tool_payloads_pruned_at, needs_recovery,
-				side_chat, usage_limit_retry_candidate, prompt_cache_expires_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
+				side_chat, usage_limit_retry_candidate, prompt_cache_expires_at,
+				is_busy
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)
 			ON CONFLICT(thread_id) DO UPDATE SET
 				project_id = excluded.project_id,
 				root_thread_id = excluded.root_thread_id,
@@ -118,7 +119,8 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 				needs_recovery = excluded.needs_recovery,
 				side_chat = excluded.side_chat,
 				usage_limit_retry_candidate = excluded.usage_limit_retry_candidate,
-				prompt_cache_expires_at = excluded.prompt_cache_expires_at`,
+				prompt_cache_expires_at = excluded.prompt_cache_expires_at,
+				is_busy = excluded.is_busy`,
 			string(proj.Thread.ID),
 			string(proj.Thread.ProjectID),
 			string(proj.Thread.Lineage.RootThreadID),
@@ -138,6 +140,7 @@ func (s *ProjectionStore) UpsertWithSearchSync(
 			sideChat,
 			usageLimitCandidate,
 			promptCacheExpiresAt,
+			isBusy,
 		)
 		if err != nil {
 			return fmt.Errorf("projection store upsert (%s): %w", proj.Thread.ID, err)
@@ -622,7 +625,17 @@ func (s *ProjectionStore) ListShells(
 	return queryRows(ctx, s.exec, "projection store list shells", scanJSON[domain.ThreadShell](nil), query, args...)
 }
 
-func shellMaintenanceColumns(shell domain.ThreadShell) (int, int, sql.NullString) {
+func shellIsBusy(shell domain.ThreadShell) int {
+	if shell.ActiveRunID != nil ||
+		shell.QueuedRunCount > shell.HeldQueuedRunCount ||
+		shell.RunningTaskCount > 0 ||
+		shell.RunningNativeCount > 0 {
+		return 1
+	}
+	return 0
+}
+
+func shellMaintenanceColumns(shell domain.ThreadShell) (int, int, sql.NullString, int) {
 	sideChat := 0
 	if shell.Lineage.SideChat {
 		sideChat = 1
@@ -633,7 +646,7 @@ func shellMaintenanceColumns(shell domain.ThreadShell) (int, int, sql.NullString
 			(shell.Status == domain.ShellStatusQueued && shell.HeldQueuedRunCount > 0)) {
 		usageLimitCandidate = 1
 	}
-	return sideChat, usageLimitCandidate, formatNullTime(shell.PromptCacheExpiresAt)
+	return sideChat, usageLimitCandidate, formatNullTime(shell.PromptCacheExpiresAt), shellIsBusy(shell)
 }
 
 func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
@@ -666,10 +679,7 @@ func (filter ThreadListFilter) whereClauses(prefix string) ([]string, []any) {
 		where, args = append(where, prefix+"thread_id = ?"), append(args, string(filter.ThreadID))
 	}
 	if filter.Busy {
-		where = append(where, "(json_extract("+prefix+"shell_json, '$.activeRunId') IS NOT NULL OR "+
-			"json_extract("+prefix+"shell_json, '$.queuedRunCount') > COALESCE(json_extract("+prefix+"shell_json, '$.heldQueuedRunCount'), 0) OR "+
-			"COALESCE(json_extract("+prefix+"shell_json, '$.runningTaskCount'), 0) > 0 OR "+
-			"COALESCE(json_extract("+prefix+"shell_json, '$.runningNativeCount'), 0) > 0)")
+		where = append(where, prefix+"is_busy = 1")
 	}
 	if filter.UsageLimitRetryCandidates || filter.PromptCacheCandidates {
 		var candidateClauses []string

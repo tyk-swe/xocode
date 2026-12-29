@@ -544,6 +544,11 @@ CREATE INDEX IF NOT EXISTS idx_projections_trace_project_updated
 	WHERE deleted_at IS NULL;
 `,
 	},
+	{
+		version: 25,
+		name:    "thread_projections_busy_index",
+		run:     migrateProjectionBusyIndex,
+	},
 }
 
 func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
@@ -1001,7 +1006,7 @@ CREATE INDEX IF NOT EXISTS idx_projections_prompt_cache_expires
 		if err := json.Unmarshal([]byte(row.shellJSON), &shell); err != nil {
 			return fmt.Errorf("decode shell %s for maintenance backfill: %w", row.threadID, err)
 		}
-		sideChat, usageLimitCandidate, promptCacheExpiresAt := shellMaintenanceColumns(shell)
+		sideChat, usageLimitCandidate, promptCacheExpiresAt, _ := shellMaintenanceColumns(shell)
 		if row.sideChat == sideChat &&
 			row.usageLimitCandidate == usageLimitCandidate &&
 			row.promptCacheExpiresAt == promptCacheExpiresAt {
@@ -1013,6 +1018,80 @@ CREATE INDEX IF NOT EXISTS idx_projections_prompt_cache_expires
 			sideChat, usageLimitCandidate, promptCacheExpiresAt, row.threadID,
 		); err != nil {
 			return fmt.Errorf("update thread %s maintenance columns: %w", row.threadID, err)
+		}
+	}
+	return nil
+}
+
+func migrateProjectionBusyIndex(ctx context.Context, tx *sql.Tx) error {
+	cols, err := queryRows(
+		ctx, tx, "inspect thread_projections columns",
+		func(r rowScanner) (string, error) {
+			var cid int
+			var name, colType string
+			var notNull, pk int
+			var dflt sql.NullString
+			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
+			return name, err
+		},
+		"PRAGMA table_info(thread_projections)",
+	)
+	if err != nil {
+		return err
+	}
+	hasIsBusy := false
+	for _, col := range cols {
+		if col == "is_busy" {
+			hasIsBusy = true
+			break
+		}
+	}
+	if !hasIsBusy {
+		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_projections ADD COLUMN is_busy INTEGER NOT NULL DEFAULT 0"); err != nil {
+			return fmt.Errorf("add is_busy column: %w", err)
+		}
+	}
+
+	const ddl = `
+CREATE INDEX IF NOT EXISTS idx_projections_busy
+	ON thread_projections (updated_at DESC, thread_id ASC)
+	WHERE deleted_at IS NULL AND is_busy = 1;
+`
+	if _, err := tx.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("create idx_projections_busy: %w", err)
+	}
+
+	type busyRow struct {
+		threadID  string
+		isBusy    int
+		shellJSON string
+	}
+	rows, err := queryRows(
+		ctx, tx, "list projections for is_busy backfill",
+		func(r rowScanner) (busyRow, error) {
+			var row busyRow
+			return row, r.Scan(&row.threadID, &row.isBusy, &row.shellJSON)
+		},
+		"SELECT thread_id, is_busy, shell_json FROM thread_projections",
+	)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		var shell domain.ThreadShell
+		if err := json.Unmarshal([]byte(row.shellJSON), &shell); err != nil {
+			return fmt.Errorf("decode shell %s for is_busy backfill: %w", row.threadID, err)
+		}
+		desired := shellIsBusy(shell)
+		if row.isBusy == desired {
+			continue
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			"UPDATE thread_projections SET is_busy = ? WHERE thread_id = ?",
+			desired, row.threadID,
+		); err != nil {
+			return fmt.Errorf("update thread %s is_busy: %w", row.threadID, err)
 		}
 	}
 	return nil

@@ -4917,6 +4917,425 @@ INSERT INTO thread_projections (
 	checkCandidates(s2, "after v23 replay")
 }
 
+func TestMigrateProjectionBusyIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "v24.db")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	foundTarget := false
+	for _, m := range migrations {
+		if m.version >= 25 {
+			foundTarget = true
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
+		}
+	}
+	if !foundTarget {
+		_ = rawDB.Close()
+		t.Fatal("migration 25 not found")
+	}
+
+	pid := domain.NewProjectID()
+	archivedAt := now.Add(-5 * time.Minute)
+	deletedAt := now.Add(-2 * time.Minute)
+
+	insertV24Row := func(proj domain.ThreadProjection, updatedAt time.Time) domain.ThreadID {
+		t.Helper()
+		proj.Thread.ProjectID = pid
+		proj.Thread.CreatedAt = now.Add(-time.Hour)
+		if proj.Thread.Lineage.RootThreadID == "" {
+			proj.Thread.Lineage.RootThreadID = proj.Thread.ID
+		}
+		proj.UpdatedAt = updatedAt
+		shell := domain.BuildThreadShell(proj)
+		shellBytes, err := json.Marshal(shell)
+		if err != nil {
+			t.Fatalf("marshal shell: %v", err)
+		}
+		projBytes, err := json.Marshal(proj)
+		if err != nil {
+			t.Fatalf("marshal proj: %v", err)
+		}
+		sideChat, usageLimitCandidate, promptCacheExpiresAt, _ := shellMaintenanceColumns(shell)
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at,
+	tool_payloads_pruned_at, needs_recovery,
+	side_chat, usage_limit_retry_candidate, prompt_cache_expires_at
+) VALUES (?, ?, ?, NULL, NULL, 0, ?, NULL, 1, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)`,
+			string(proj.Thread.ID), string(proj.Thread.ProjectID), string(proj.Thread.Lineage.RootThreadID),
+			string(shell.Status), string(shellBytes), string(projBytes),
+			formatTime(proj.Thread.CreatedAt), formatTime(proj.UpdatedAt),
+			formatNullTime(proj.Thread.ArchivedAt), formatNullTime(proj.Thread.DeletedAt),
+			sideChat, usageLimitCandidate, promptCacheExpiresAt,
+		); err != nil {
+			t.Fatalf("insert v24 row %s: %v", proj.Thread.ID, err)
+		}
+		return proj.Thread.ID
+	}
+
+	insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_idle", Title: "idle"},
+		Runs:   []domain.Run{{ID: "run_v24_idle", Ordinal: 1, Status: domain.RunStatusCompleted}},
+	}, now.Add(1*time.Second))
+
+	insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_held_only", Title: "held only"},
+		Runs:   []domain.Run{{ID: "run_v24_held", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true}},
+	}, now.Add(2*time.Second))
+
+	activeID := insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_active", Title: "active"},
+		Runs:   []domain.Run{{ID: "run_v24_active", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(3*time.Second))
+
+	queuedID := insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_queued", Title: "queued"},
+		Runs: []domain.Run{
+			{ID: "run_v24_q1", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true},
+			{ID: "run_v24_q2", Ordinal: 2, Status: domain.RunStatusQueued, QueueHeld: false},
+		},
+	}, now.Add(4*time.Second))
+
+	taskID := insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_task", Title: "running task"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_v24_task",
+			Origin: domain.SubagentOriginAppOwned,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(5*time.Second))
+
+	nativeID := insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_native", Title: "running native"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_v24_native",
+			Origin: domain.SubagentOriginProviderNative,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(6*time.Second))
+
+	archivedBusyID := insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_archived_busy", Title: "archived busy", ArchivedAt: &archivedAt},
+		Runs:   []domain.Run{{ID: "run_v24_archived", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(7*time.Second))
+
+	deletedBusyID := insertV24Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v24_deleted_busy", Title: "deleted busy", DeletedAt: &deletedAt},
+		Runs:   []domain.Run{{ID: "run_v24_deleted", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(8*time.Second))
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	if _, err := OpenCurrent(ctx, dbPath); !errors.Is(err, ErrSchemaOutdated) {
+		t.Fatalf("OpenCurrent on v24 db = %v, want ErrSchemaOutdated", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open (migrate v24 -> v25): %v", err)
+	}
+	defer s.Close()
+
+	wantLive := []domain.ThreadID{archivedBusyID, nativeID, taskID, queuedID, activeID}
+	wantWithDeleted := []domain.ThreadID{deletedBusyID, archivedBusyID, nativeID, taskID, queuedID, activeID}
+
+	checkBusy := func(st *Store, label string) {
+		t.Helper()
+		live, err := st.Projections().ListShells(ctx, ThreadListFilter{
+			IncludeArchived:  true,
+			IncludeSubagents: true,
+			Busy:             true,
+		})
+		if err != nil {
+			t.Fatalf("ListShells live (%s): %v", label, err)
+		}
+		gotLive := make([]domain.ThreadID, len(live))
+		for i, sh := range live {
+			gotLive[i] = sh.ID
+		}
+		if !reflect.DeepEqual(gotLive, wantLive) {
+			t.Fatalf("ListShells live (%s) = %v, want %v", label, gotLive, wantLive)
+		}
+
+		all, err := st.Projections().ListShells(ctx, ThreadListFilter{
+			IncludeArchived:  true,
+			IncludeDeleted:   true,
+			IncludeSubagents: true,
+			Busy:             true,
+		})
+		if err != nil {
+			t.Fatalf("ListShells with deleted (%s): %v", label, err)
+		}
+		gotAll := make([]domain.ThreadID, len(all))
+		for i, sh := range all {
+			gotAll[i] = sh.ID
+		}
+		if !reflect.DeepEqual(gotAll, wantWithDeleted) {
+			t.Fatalf("ListShells with deleted (%s) = %v, want %v", label, gotAll, wantWithDeleted)
+		}
+	}
+
+	checkBusy(s, "after v25 migration")
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	sCurrent, err := OpenCurrent(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenCurrent after v25 migration: %v", err)
+	}
+	checkBusy(sCurrent, "via OpenCurrent")
+
+	if _, err := sCurrent.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 25"); err != nil {
+		_ = sCurrent.Close()
+		t.Fatalf("delete schema_migrations >= 25: %v", err)
+	}
+	if err := sCurrent.Close(); err != nil {
+		t.Fatalf("close sCurrent: %v", err)
+	}
+
+	sReplay, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-Open after clearing migration 25: %v", err)
+	}
+	defer sReplay.Close()
+	checkBusy(sReplay, "after v25 replay")
+}
+
+func TestListShellsBusyAndQueryPlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	pid := domain.NewProjectID()
+	archivedAt := now.Add(-10 * time.Minute)
+	deletedAt := now.Add(-5 * time.Minute)
+	relSubagent := domain.ThreadRelationshipSubagent
+
+	upsert := func(proj domain.ThreadProjection, updatedAt time.Time) domain.ThreadID {
+		t.Helper()
+		proj.Thread.ProjectID = pid
+		proj.Thread.ProviderInstanceID = "mock"
+		proj.Thread.CreatedAt = now.Add(-time.Hour)
+		if proj.Thread.Lineage.RootThreadID == "" {
+			proj.Thread.Lineage.RootThreadID = proj.Thread.ID
+		}
+		proj.UpdatedAt = updatedAt
+		if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+			t.Fatalf("Upsert(%s): %v", proj.Thread.ID, err)
+		}
+		return proj.Thread.ID
+	}
+
+	idleID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_idle", Title: "idle"},
+		Runs:   []domain.Run{{ID: "run_idle", Ordinal: 1, Status: domain.RunStatusCompleted}},
+	}, now.Add(1*time.Second))
+
+	heldOnlyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_held_only", Title: "held only"},
+		Runs:   []domain.Run{{ID: "run_held", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true}},
+	}, now.Add(2*time.Second))
+
+	activeProj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_active", Title: "active"},
+		Runs:   []domain.Run{{ID: "run_active", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}
+	activeID := upsert(activeProj, now.Add(3*time.Second))
+
+	queuedID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_queued", Title: "queued"},
+		Runs: []domain.Run{
+			{ID: "run_q1", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true},
+			{ID: "run_q2", Ordinal: 2, Status: domain.RunStatusQueued, QueueHeld: false},
+		},
+	}, now.Add(4*time.Second))
+
+	taskID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_task", Title: "task"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_task",
+			Origin: domain.SubagentOriginAppOwned,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(5*time.Second))
+
+	nativeID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_native", Title: "native"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_native",
+			Origin: domain.SubagentOriginProviderNative,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(6*time.Second))
+
+	subagentBusyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:    "thr_subagent_busy",
+			Title: "subagent busy",
+			Lineage: domain.ThreadLineage{
+				RootThreadID:         activeID,
+				ParentThreadID:       &activeID,
+				RelationshipToParent: &relSubagent,
+			},
+		},
+		Runs: []domain.Run{{ID: "run_sub", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(7*time.Second))
+
+	archivedBusyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_archived_busy", Title: "archived busy", ArchivedAt: &archivedAt},
+		Runs:   []domain.Run{{ID: "run_arch", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(8*time.Second))
+
+	deletedBusyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_deleted_busy", Title: "deleted busy", DeletedAt: &deletedAt},
+		Runs:   []domain.Run{{ID: "run_del", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(9*time.Second))
+
+	listIDs := func(filter ThreadListFilter) []domain.ThreadID {
+		t.Helper()
+		shells, err := s.Projections().ListShells(ctx, filter)
+		if err != nil {
+			t.Fatalf("ListShells(%+v): %v", filter, err)
+		}
+		ids := make([]domain.ThreadID, len(shells))
+		for i, sh := range shells {
+			ids[i] = sh.ID
+		}
+		return ids
+	}
+
+	if got, want := listIDs(ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true}),
+		[]domain.ThreadID{archivedBusyID, subagentBusyID, nativeID, taskID, queuedID, activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("drain busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{Busy: true, IncludeSubagents: true, Limit: 1}),
+		[]domain.ThreadID{subagentBusyID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("keep-awake busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{Busy: true}),
+		[]domain.ThreadID{nativeID, taskID, queuedID, activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("default busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{IncludeArchived: true, IncludeDeleted: true, IncludeSubagents: true, Busy: true}),
+		[]domain.ThreadID{deletedBusyID, archivedBusyID, subagentBusyID, nativeID, taskID, queuedID, activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("include-deleted busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{ThreadID: activeID, Busy: true}), []domain.ThreadID{activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("busy + ThreadID(active) = %v, want %v", got, want)
+	}
+	if got := listIDs(ThreadListFilter{ThreadID: idleID, Busy: true}); len(got) != 0 {
+		t.Fatalf("busy + ThreadID(idle) = %v, want empty", got)
+	}
+	if got := listIDs(ThreadListFilter{ThreadID: heldOnlyID, Busy: true}); len(got) != 0 {
+		t.Fatalf("busy + ThreadID(heldOnly) = %v, want empty", got)
+	}
+
+	activeProj.Runs[0].Status = domain.RunStatusCompleted
+	upsert(activeProj, now.Add(10*time.Second))
+	if got := listIDs(ThreadListFilter{ThreadID: activeID, Busy: true}); len(got) != 0 {
+		t.Fatalf("busy after transition to idle = %v, want empty", got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		filter ThreadListFilter
+	}{
+		{
+			name:   "drain_pending_work",
+			filter: ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true},
+		},
+		{
+			name:   "sync_keep_awake",
+			filter: ThreadListFilter{Busy: true, IncludeSubagents: true, Limit: 1},
+		},
+	} {
+		query, args := tc.filter.selectThreads("shell_json")
+		planLines, err := queryRows(
+			ctx, s.DB(), "explain busy shells query "+tc.name,
+			func(r rowScanner) (string, error) {
+				var id, parent, notused int
+				var detail string
+				return detail, r.Scan(&id, &parent, &notused, &detail)
+			},
+			"EXPLAIN QUERY PLAN "+query,
+			args...,
+		)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN (%s): %v", tc.name, err)
+		}
+		planText := strings.Join(planLines, "\n")
+		if !strings.Contains(planText, "USING INDEX idx_projections_busy") {
+			t.Fatalf("%s: expected query plan to use idx_projections_busy, got:\n%s", tc.name, planText)
+		}
+		if strings.Contains(planText, "SCAN thread_projections\n") || planText == "SCAN thread_projections" {
+			t.Fatalf("%s: expected query plan to avoid full table scan, got:\n%s", tc.name, planText)
+		}
+		if strings.Contains(planText, "TEMP B-TREE") {
+			t.Fatalf("%s: expected query plan to avoid temporary B-tree, got:\n%s", tc.name, planText)
+		}
+	}
+}
+
 func makeTraceTestProjection(
 	projectID domain.ProjectID,
 	threadID domain.ThreadID,
@@ -5172,6 +5591,120 @@ func BenchmarkTraceSummaryStore(b *testing.B) {
 			}
 			if len(rows) != numThreads {
 				b.Fatalf("len = %d, want %d", len(rows), numThreads)
+			}
+		}
+	})
+}
+
+func BenchmarkListShellsBusy(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+
+	const (
+		idleCount = 10_000
+		busyCount = 5
+	)
+	pid := domain.ProjectID("proj_busy_bench")
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	err = s.WithTx(ctx, func(tx *Tx) error {
+		ps := tx.Projections()
+		for i := range idleCount {
+			tid := domain.ThreadID(fmt.Sprintf("thr_idle_%05d", i))
+			ts := anchor.Add(-time.Duration(idleCount-i) * time.Second)
+			proj := domain.ThreadProjection{
+				Thread: domain.AppThread{
+					ID:                 tid,
+					ProjectID:          pid,
+					Title:              "idle",
+					ProviderInstanceID: "mock",
+					Lineage:            domain.ThreadLineage{RootThreadID: tid},
+					CreatedAt:          ts,
+					UpdatedAt:          ts,
+				},
+				Runs: []domain.Run{{
+					ID:          domain.RunID(fmt.Sprintf("run_idle_%05d", i)),
+					ThreadID:    tid,
+					Ordinal:     1,
+					Status:      domain.RunStatusCompleted,
+					RequestedAt: ts,
+				}},
+				UpdatedAt: ts,
+			}
+			if err := ps.UpsertWithSearchSync(ctx, proj, 1, SearchSyncPlan{
+				Mode:            SearchSyncSkip,
+				SkipWorktrees:   true,
+				SkipAttachments: true,
+			}); err != nil {
+				return err
+			}
+		}
+		for i := range busyCount {
+			tid := domain.ThreadID(fmt.Sprintf("thr_busy_%02d", i))
+			ts := anchor.Add(time.Duration(i+1) * time.Second)
+			proj := domain.ThreadProjection{
+				Thread: domain.AppThread{
+					ID:                 tid,
+					ProjectID:          pid,
+					Title:              "busy",
+					ProviderInstanceID: "mock",
+					Lineage:            domain.ThreadLineage{RootThreadID: tid},
+					CreatedAt:          ts,
+					UpdatedAt:          ts,
+				},
+				Runs: []domain.Run{{
+					ID:          domain.RunID(fmt.Sprintf("run_busy_%02d", i)),
+					ThreadID:    tid,
+					Ordinal:     1,
+					Status:      domain.RunStatusRunning,
+					RequestedAt: ts,
+				}},
+				UpdatedAt: ts,
+			}
+			if err := ps.UpsertWithSearchSync(ctx, proj, 1, SearchSyncPlan{
+				Mode:            SearchSyncSkip,
+				SkipWorktrees:   true,
+				SkipAttachments: true,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatalf("seed projections: %v", err)
+	}
+
+	b.Run("DrainPendingWork", func(b *testing.B) {
+		filter := ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			shells, err := s.Projections().ListShells(ctx, filter)
+			if err != nil {
+				b.Fatalf("ListShells: %v", err)
+			}
+			if len(shells) != busyCount {
+				b.Fatalf("len = %d, want %d", len(shells), busyCount)
+			}
+		}
+	})
+
+	b.Run("SyncKeepAwake", func(b *testing.B) {
+		filter := ThreadListFilter{Busy: true, IncludeSubagents: true, Limit: 1}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			shells, err := s.Projections().ListShells(ctx, filter)
+			if err != nil {
+				b.Fatalf("ListShells: %v", err)
+			}
+			if len(shells) != 1 {
+				b.Fatalf("len = %d, want 1", len(shells))
 			}
 		}
 	})
