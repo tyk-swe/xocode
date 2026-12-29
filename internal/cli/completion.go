@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -109,30 +110,73 @@ func (s *rootState) dialCompletionClient(cmd *cobra.Command) (context.Context, *
 	}, true
 }
 
-func (s *rootState) completionConfig(cmd *cobra.Command) (config.Config, bool) {
-	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
-		defer cleanup()
-		if cfg, err := c.Config(ctx); err == nil {
-			return cfg, true
+type completionSession struct {
+	state *rootState
+	cmd   *cobra.Command
+
+	dialOnce sync.Once
+	ctx      context.Context
+	cli      *client.Client
+	cleanup  func()
+
+	configOnce sync.Once
+	cfg        config.Config
+	cfgOK      bool
+}
+
+func (s *rootState) newCompletionSession(cmd *cobra.Command) *completionSession {
+	return &completionSession{state: s, cmd: cmd}
+}
+
+func (s *completionSession) client() (context.Context, *client.Client, bool) {
+	s.dialOnce.Do(func() {
+		s.ctx, s.cli, s.cleanup, _ = s.state.dialCompletionClient(s.cmd)
+	})
+	if s.cli == nil {
+		return nil, nil, false
+	}
+	return s.ctx, s.cli, true
+}
+
+func (s *completionSession) config() (config.Config, bool) {
+	s.configOnce.Do(func() {
+		if ctx, c, ok := s.client(); ok {
+			if cfg, err := c.Config(ctx); err == nil {
+				s.cfg = cfg
+				s.cfgOK = true
+				return
+			}
 		}
+		homeDir, err := s.state.effectiveHomeDir()
+		if err != nil {
+			return
+		}
+		cfg, err := config.LoadFromDir(homeDir)
+		if err != nil {
+			return
+		}
+		s.cfg = cfg.WithLocalProviders(cfg.DiscoverLocalProviders())
+		s.cfgOK = true
+	})
+	return s.cfg, s.cfgOK
+}
+
+func (s *completionSession) close() {
+	if s.cleanup != nil {
+		s.cleanup()
+		s.cleanup = nil
+		s.cli = nil
 	}
-	homeDir, err := s.effectiveHomeDir()
-	if err != nil {
-		return config.Config{}, false
-	}
-	cfg, err := config.LoadFromDir(homeDir)
-	if err != nil {
-		return config.Config{}, false
-	}
-	return cfg.WithLocalProviders(cfg.DiscoverLocalProviders()), true
 }
 
 func (s *rootState) completeThreadIDValues(cmd *cobra.Command, toComplete string) ([]string, cobra.ShellCompDirective) {
-	ctx, c, cleanup, ok := s.dialCompletionClient(cmd)
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+
+	ctx, c, ok := sess.client()
 	if !ok {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	defer cleanup()
 
 	unarchive := cmd.Name() == "unarchive"
 	shells, err := c.ListThreads(ctx, app.ThreadFilter{IncludeArchived: unarchive})
@@ -176,11 +220,13 @@ func (s *rootState) completeCheckpointRollbackArgs(cmd *cobra.Command, args []st
 	if len(args) != 1 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	ctx, c, cleanup, ok := s.dialCompletionClient(cmd)
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+
+	ctx, c, ok := sess.client()
 	if !ok {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	defer cleanup()
 
 	proj, err := resolveThreadProjection(ctx, c, args[0])
 	if err != nil {
@@ -198,11 +244,13 @@ func (s *rootState) completeCheckpointRollbackArgs(cmd *cobra.Command, args []st
 }
 
 func (s *rootState) completeProjectFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	ctx, c, cleanup, ok := s.dialCompletionClient(cmd)
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+
+	ctx, c, ok := sess.client()
 	if !ok {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	defer cleanup()
 
 	projects, err := c.ListProjects(ctx)
 	if err != nil {
@@ -225,16 +273,25 @@ func (s *rootState) completeProjectFlag(cmd *cobra.Command, _ []string, toComple
 	return formatCompletionCandidates(candidates, toComplete), cobra.ShellCompDirectiveNoFileComp
 }
 
-func (s *rootState) completeEnvironmentValues(cmd *cobra.Command, toComplete string) ([]string, cobra.ShellCompDirective) {
-	var candidates []completionCandidate
-	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
-		defer cleanup()
-		links, _ := c.ListPeerLinks(ctx, false)
-		for _, link := range links {
-			candidates = append(candidates, completionCandidate{value: link.Name, desc: link.DisplayTarget()})
-		}
+func completeEnvironmentValues(sess *completionSession, toComplete string) ([]string, cobra.ShellCompDirective) {
+	var (
+		links []domain.PeerLink
+		cfg   config.Config
+	)
+	if ctx, c, ok := sess.client(); ok {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			cfg, _ = sess.config()
+		})
+		links, _ = c.ListPeerLinks(ctx, false)
+		wg.Wait()
+	} else {
+		cfg, _ = sess.config()
 	}
-	cfg, _ := s.completionConfig(cmd)
+	var candidates []completionCandidate
+	for _, link := range links {
+		candidates = append(candidates, completionCandidate{value: link.Name, desc: link.DisplayTarget()})
+	}
 	names := slices.Sorted(maps.Keys(cfg.Peers))
 	for _, name := range names {
 		peer := cfg.Peers[name]
@@ -248,7 +305,9 @@ func (s *rootState) completeEnvironmentValues(cmd *cobra.Command, toComplete str
 }
 
 func (s *rootState) completeEnvironmentFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	return s.completeEnvironmentValues(cmd, toComplete)
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+	return completeEnvironmentValues(sess, toComplete)
 }
 
 func (s *rootState) completeThreadHandoffArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -256,7 +315,9 @@ func (s *rootState) completeThreadHandoffArgs(cmd *cobra.Command, args []string,
 	case 0:
 		return s.completeThreadIDValues(cmd, toComplete)
 	case 1:
-		return s.completeEnvironmentValues(cmd, toComplete)
+		sess := s.newCompletionSession(cmd)
+		defer sess.close()
+		return completeEnvironmentValues(sess, toComplete)
 	default:
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
@@ -276,9 +337,24 @@ func (s *rootState) completeThreadAutoSettleArgs(cmd *cobra.Command, args []stri
 	}
 }
 
-func (s *rootState) providerCandidates(cmd *cobra.Command) []completionCandidate {
+func providerCandidates(sess *completionSession) []completionCandidate {
+	var (
+		cfg    config.Config
+		cfgOK  bool
+		probes []provider.ProbeResult
+	)
+	if ctx, c, ok := sess.client(); ok {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			cfg, cfgOK = sess.config()
+		})
+		probes, _ = c.ProviderCatalog(ctx)
+		wg.Wait()
+	} else {
+		cfg, cfgOK = sess.config()
+	}
 	byID := make(map[domain.ProviderInstanceID]string)
-	if cfg, ok := s.completionConfig(cmd); ok {
+	if cfgOK {
 		for id, pcfg := range cfg.Providers {
 			desc := cmp.Or(strings.TrimSpace(pcfg.DisplayName), string(pcfg.Driver))
 			if !pcfg.IsEnabled() {
@@ -287,14 +363,9 @@ func (s *rootState) providerCandidates(cmd *cobra.Command) []completionCandidate
 			byID[id] = desc
 		}
 	}
-	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
-		defer cleanup()
-		if probes, err := c.ProviderCatalog(ctx); err == nil {
-			for _, probe := range probes {
-				if _, exists := byID[probe.InstanceID]; !exists {
-					byID[probe.InstanceID] = cmp.Or(strings.TrimSpace(probe.DisplayName), string(probe.Driver))
-				}
-			}
+	for _, probe := range probes {
+		if _, exists := byID[probe.InstanceID]; !exists {
+			byID[probe.InstanceID] = cmp.Or(strings.TrimSpace(probe.DisplayName), string(probe.Driver))
 		}
 	}
 	ids := slices.Sorted(maps.Keys(byID))
@@ -312,15 +383,32 @@ func (s *rootState) completeProviderArg(cmd *cobra.Command, args []string, toCom
 	if len(args) > 0 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	return formatCompletionCandidates(s.providerCandidates(cmd), toComplete), cobra.ShellCompDirectiveNoFileComp
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+	return formatCompletionCandidates(providerCandidates(sess), toComplete), cobra.ShellCompDirectiveNoFileComp
 }
 
 func (s *rootState) completeProviderFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
-	return formatCompletionCandidates(s.providerCandidates(cmd), toComplete), cobra.ShellCompDirectiveNoFileComp
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+	return formatCompletionCandidates(providerCandidates(sess), toComplete), cobra.ShellCompDirectiveNoFileComp
 }
 
-func (s *rootState) modelCandidates(cmd *cobra.Command, providerID domain.ProviderInstanceID) []completionCandidate {
-	cfg, _ := s.completionConfig(cmd)
+func modelCandidates(sess *completionSession, providerID domain.ProviderInstanceID) []completionCandidate {
+	var (
+		cfg     config.Config
+		catalog []provider.ProbeResult
+	)
+	if ctx, c, ok := sess.client(); ok {
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			cfg, _ = sess.config()
+		})
+		catalog, _ = c.ProviderCatalog(ctx)
+		wg.Wait()
+	} else {
+		cfg, _ = sess.config()
+	}
 	var candidates []completionCandidate
 	add := func(id domain.ProviderInstanceID, model, desc string) {
 		pcfg := cfg.Providers[id]
@@ -329,15 +417,11 @@ func (s *rootState) modelCandidates(cmd *cobra.Command, providerID domain.Provid
 		}
 		candidates = append(candidates, completionCandidate{value: model, desc: cmp.Or(desc, string(id))})
 	}
-	if ctx, c, cleanup, ok := s.dialCompletionClient(cmd); ok {
-		defer cleanup()
-		catalog, _ := c.ProviderCatalog(ctx)
-		for _, entry := range catalog {
-			for _, m := range entry.Models {
-				add(entry.InstanceID, m.ID, m.DisplayName)
-			}
-			add(entry.InstanceID, entry.DefaultModel, string(entry.InstanceID)+" default")
+	for _, entry := range catalog {
+		for _, m := range entry.Models {
+			add(entry.InstanceID, m.ID, m.DisplayName)
 		}
+		add(entry.InstanceID, entry.DefaultModel, string(entry.InstanceID)+" default")
 	}
 	for _, id := range slices.Sorted(maps.Keys(cfg.Providers)) {
 		pcfg := cfg.Providers[id]
@@ -355,7 +439,9 @@ func (s *rootState) completeModelFlag(cmd *cobra.Command, _ []string, toComplete
 	if flag := cmd.Flags().Lookup("provider"); flag != nil {
 		providerID = domain.ProviderInstanceID(strings.TrimSpace(flag.Value.String()))
 	}
-	return formatCompletionCandidates(s.modelCandidates(cmd, providerID), toComplete), cobra.ShellCompDirectiveNoFileComp
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+	return formatCompletionCandidates(modelCandidates(sess, providerID), toComplete), cobra.ShellCompDirectiveNoFileComp
 }
 
 func completeEffortFlag(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -398,12 +484,12 @@ func completeDirectoryFlag(_ *cobra.Command, _ []string, _ string) ([]string, co
 	return nil, cobra.ShellCompDirectiveFilterDirs
 }
 
-func (s *rootState) configKeyCandidates(cmd *cobra.Command) []completionCandidate {
-	cfg, _ := s.completionConfig(cmd)
+func configKeyCandidates(sess *completionSession) []completionCandidate {
+	cfg, _ := sess.config()
 	specs := configSetSpecs()
 	candidates := make([]completionCandidate, 0, len(specs)+16)
 	for _, spec := range specs {
-		if cmd.Name() == "get" {
+		if sess.cmd.Name() == "get" {
 			if _, err := lookupConfigGet(cfg, spec.key); err != nil {
 				continue
 			}
@@ -476,34 +562,34 @@ func configKeyDescription(key string) string {
 	}
 }
 
-func (s *rootState) completeConfigValue(cmd *cobra.Command, key, toComplete string) ([]string, cobra.ShellCompDirective) {
+func completeConfigValue(sess *completionSession, key, toComplete string) ([]string, cobra.ShellCompDirective) {
 	normalized := strings.ToLower(strings.TrimSpace(key))
 	switch normalized {
 	case "defaults.provider", "provider":
-		return formatCompletionCandidates(s.providerCandidates(cmd), toComplete), cobra.ShellCompDirectiveNoFileComp
+		return formatCompletionCandidates(providerCandidates(sess), toComplete), cobra.ShellCompDirectiveNoFileComp
 	case "defaults.fallback_provider", "fallback_provider":
-		cands := append(s.providerCandidates(cmd), completionCandidate{value: "none", desc: "Clear fallback provider"})
+		cands := append(providerCandidates(sess), completionCandidate{value: "none", desc: "Clear fallback provider"})
 		return formatCompletionCandidates(cands, toComplete), cobra.ShellCompDirectiveNoFileComp
 	case "defaults.model", "model":
 		var defaultProvider domain.ProviderInstanceID
-		if cfg, ok := s.completionConfig(cmd); ok {
+		if cfg, ok := sess.config(); ok {
 			defaultProvider = cfg.Defaults.Provider
 		}
-		return formatCompletionCandidates(s.modelCandidates(cmd, defaultProvider), toComplete), cobra.ShellCompDirectiveNoFileComp
+		return formatCompletionCandidates(modelCandidates(sess, defaultProvider), toComplete), cobra.ShellCompDirectiveNoFileComp
 	case "defaults.fallback_model", "fallback_model":
 		var fallbackProvider domain.ProviderInstanceID
-		if cfg, ok := s.completionConfig(cmd); ok {
+		if cfg, ok := sess.config(); ok {
 			fallbackProvider = cfg.Defaults.FallbackProvider
 		}
-		cands := append(s.modelCandidates(cmd, fallbackProvider), completionCandidate{value: "none", desc: "Clear fallback model"})
+		cands := append(modelCandidates(sess, fallbackProvider), completionCandidate{value: "none", desc: "Clear fallback model"})
 		return formatCompletionCandidates(cands, toComplete), cobra.ShellCompDirectiveNoFileComp
 	case "defaults.effort", "effort":
 		cands := append(slices.Clone(effortCompletions), completionCandidate{value: "default", desc: "Use provider default effort"})
 		return formatCompletionCandidates(cands, toComplete), cobra.ShellCompDirectiveNoFileComp
 	case "defaults.runtime_mode", "runtime_mode":
-		return completeRuntimeModeFlag(cmd, nil, toComplete)
+		return completeRuntimeModeFlag(sess.cmd, nil, toComplete)
 	case "defaults.interaction_mode", "interaction_mode":
-		return completeInteractionModeFlag(cmd, nil, toComplete)
+		return completeInteractionModeFlag(sess.cmd, nil, toComplete)
 	case "defaults.follow_up_behavior", "follow_up_behavior":
 		return formatCompletionCandidates([]completionCandidate{
 			{value: "steer", desc: "Steer the active turn with follow-up messages"},
@@ -580,7 +666,7 @@ func (s *rootState) completeConfigValue(cmd *cobra.Command, key, toComplete stri
 			case "enabled":
 				return formatCompletionCandidates(boolCompletions, toComplete), cobra.ShellCompDirectiveNoFileComp
 			case "default_model":
-				return formatCompletionCandidates(s.modelCandidates(cmd, id), toComplete), cobra.ShellCompDirectiveNoFileComp
+				return formatCompletionCandidates(modelCandidates(sess, id), toComplete), cobra.ShellCompDirectiveNoFileComp
 			case "workdir":
 				return nil, cobra.ShellCompDirectiveFilterDirs
 			}
@@ -594,15 +680,19 @@ func (s *rootState) completeConfigGetArgs(cmd *cobra.Command, args []string, toC
 	if len(args) > 0 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	return formatCompletionCandidates(s.configKeyCandidates(cmd), toComplete), cobra.ShellCompDirectiveNoFileComp
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
+	return formatCompletionCandidates(configKeyCandidates(sess), toComplete), cobra.ShellCompDirectiveNoFileComp
 }
 
 func (s *rootState) completeConfigSetArgs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	sess := s.newCompletionSession(cmd)
+	defer sess.close()
 	switch len(args) {
 	case 0:
-		return formatCompletionCandidates(s.configKeyCandidates(cmd), toComplete), cobra.ShellCompDirectiveNoFileComp
+		return formatCompletionCandidates(configKeyCandidates(sess), toComplete), cobra.ShellCompDirectiveNoFileComp
 	case 1:
-		return s.completeConfigValue(cmd, args[0], toComplete)
+		return completeConfigValue(sess, args[0], toComplete)
 	default:
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
