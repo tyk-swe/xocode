@@ -73,13 +73,14 @@ func (s *Subscription) Close() {
 }
 
 type CommitInput struct {
-	CommandID      *domain.CommandID
-	Receipt        *domain.CommandReceipt
-	Events         []domain.DomainEvent
-	Projections    []domain.ThreadProjection
-	Effects        []domain.PendingOutboxEffect
-	UsageRecords   []domain.UsageRecord
-	ProviderQuotas []domain.RateLimitSnapshot
+	CommandID       *domain.CommandID
+	Receipt         *domain.CommandReceipt
+	Events          []domain.DomainEvent
+	Projections     []domain.ThreadProjection
+	SearchSyncPlans map[domain.ThreadID]store.SearchSyncPlan
+	Effects         []domain.PendingOutboxEffect
+	UsageRecords    []domain.UsageRecord
+	ProviderQuotas  []domain.RateLimitSnapshot
 }
 
 type CommitResult struct {
@@ -198,8 +199,8 @@ func (s *EventSink) Commit(ctx context.Context, input CommitInput) (CommitResult
 		return res, err
 	}
 	effects := slices.Concat(input.Effects, deliveries)
-	var searchSyncPlans map[domain.ThreadID]store.SearchSyncPlan
-	if len(input.Projections) > 0 {
+	searchSyncPlans := input.SearchSyncPlans
+	if len(input.Projections) > 0 && !hasAllSearchSyncPlans(input.Projections, searchSyncPlans) {
 		searchSyncPlans = classifySearchSync(input.Events)
 	}
 
@@ -339,6 +340,248 @@ type searchSyncTurnItemPayload struct {
 	AnswerAttachments map[string][]string `json:"answerAttachments"`
 }
 
+func initialSearchSyncPlan() store.SearchSyncPlan {
+	return store.SearchSyncPlan{
+		Mode:            store.SearchSyncSkip,
+		SkipWorktrees:   true,
+		SkipAttachments: true,
+	}
+}
+
+func hasAllSearchSyncPlans(projections []domain.ThreadProjection, plans map[domain.ThreadID]store.SearchSyncPlan) bool {
+	if len(plans) == 0 {
+		return false
+	}
+	for _, proj := range projections {
+		if _, ok := plans[proj.Thread.ID]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func mergeSearchSyncPlan(a, b store.SearchSyncPlan) store.SearchSyncPlan {
+	out := store.SearchSyncPlan{
+		SkipWorktrees:   a.SkipWorktrees && b.SkipWorktrees,
+		SkipAttachments: a.SkipAttachments && b.SkipAttachments,
+	}
+	switch {
+	case a.Mode == store.SearchSyncFull || b.Mode == store.SearchSyncFull:
+		out.Mode = store.SearchSyncFull
+	case a.Mode == store.SearchSyncMessages || b.Mode == store.SearchSyncMessages:
+		out.Mode = store.SearchSyncMessages
+		out.MessageIDs = slices.Clone(a.MessageIDs)
+		for _, id := range b.MessageIDs {
+			if !slices.Contains(out.MessageIDs, id) {
+				out.MessageIDs = append(out.MessageIDs, id)
+			}
+		}
+	default:
+		out.Mode = store.SearchSyncSkip
+	}
+	return out
+}
+
+func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payload any) store.SearchSyncPlan {
+	if plan.Mode == store.SearchSyncFull && !plan.SkipWorktrees && !plan.SkipAttachments {
+		return plan
+	}
+
+	switch ev.Type {
+	case domain.EventThreadCreated:
+		plan.SkipWorktrees = false
+
+	case domain.EventThreadDeleted:
+		plan.Mode = store.SearchSyncFull
+		plan.MessageIDs = nil
+		plan.SkipAttachments = false
+
+	case domain.EventCheckpointRollbackCompleted:
+		plan.Mode = store.SearchSyncFull
+		plan.MessageIDs = nil
+
+	case domain.EventContextHandoffUpdated, domain.EventRuntimeRequestUpdated:
+		plan.SkipAttachments = false
+
+	case domain.EventThreadMetadataUpdated:
+		switch p := payload.(type) {
+		case ThreadMetadataUpdatedPayload:
+			if p.ProjectID != nil {
+				plan.Mode = store.SearchSyncFull
+				plan.MessageIDs = nil
+			}
+			if p.ClearWorktree || p.RepoWorktrees != nil {
+				plan.SkipWorktrees = false
+			}
+		case *ThreadMetadataUpdatedPayload:
+			if p != nil {
+				if p.ProjectID != nil {
+					plan.Mode = store.SearchSyncFull
+					plan.MessageIDs = nil
+				}
+				if p.ClearWorktree || p.RepoWorktrees != nil {
+					plan.SkipWorktrees = false
+				}
+			} else {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			}
+		default:
+			var raw searchSyncMetadataPayload
+			if err := json.Unmarshal(ev.Payload, &raw); err != nil {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			} else {
+				if raw.ProjectID != nil {
+					plan.Mode = store.SearchSyncFull
+					plan.MessageIDs = nil
+				}
+				if raw.ClearWorktree || raw.RepoWorktrees != nil {
+					plan.SkipWorktrees = false
+				}
+			}
+		}
+
+	case domain.EventRunCreated, domain.EventRunUpdated:
+		switch run := payload.(type) {
+		case domain.Run:
+			if run.Hidden() {
+				plan.Mode = store.SearchSyncFull
+				plan.MessageIDs = nil
+			}
+		case *domain.Run:
+			if run == nil {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			} else if run.Hidden() {
+				plan.Mode = store.SearchSyncFull
+				plan.MessageIDs = nil
+			}
+		default:
+			var p searchSyncRunPayload
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			} else if (domain.Run{Status: p.Status, StartedAt: p.StartedAt}).Hidden() {
+				plan.Mode = store.SearchSyncFull
+				plan.MessageIDs = nil
+			}
+		}
+
+	case domain.EventMessageUpdated:
+		var (
+			msgID          domain.MessageID
+			streaming      bool
+			hasAttachments bool
+			appendDelta    bool
+			handled        bool
+		)
+		switch p := payload.(type) {
+		case MessageUpdatedPayload:
+			msgID = p.Message.ID
+			streaming = p.Message.Streaming
+			hasAttachments = len(p.Message.Attachments) > 0
+			appendDelta = p.AppendDelta
+			handled = true
+		case *MessageUpdatedPayload:
+			if p != nil {
+				msgID = p.Message.ID
+				streaming = p.Message.Streaming
+				hasAttachments = len(p.Message.Attachments) > 0
+				appendDelta = p.AppendDelta
+				handled = true
+			}
+		case domain.ConversationMessage:
+			msgID = p.ID
+			streaming = p.Streaming
+			hasAttachments = len(p.Attachments) > 0
+			handled = true
+		case *domain.ConversationMessage:
+			if p != nil {
+				msgID = p.ID
+				streaming = p.Streaming
+				hasAttachments = len(p.Attachments) > 0
+				handled = true
+			}
+		}
+		if !handled {
+			var p searchSyncMessagePayload
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				return store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			}
+			msgID = p.Message.ID
+			streaming = p.Message.Streaming
+			hasAttachments = len(p.Message.Attachments) > 0
+			appendDelta = p.AppendDelta
+			if msgID == "" {
+				msgID = p.ID
+				streaming = p.Streaming
+				hasAttachments = len(p.Attachments) > 0
+			}
+		}
+		if !appendDelta || hasAttachments || msgID == "" {
+			plan.SkipAttachments = false
+		}
+		if msgID == "" {
+			plan.Mode = store.SearchSyncFull
+			plan.MessageIDs = nil
+		} else if !streaming && plan.Mode != store.SearchSyncFull {
+			plan.Mode = store.SearchSyncMessages
+			if !slices.Contains(plan.MessageIDs, msgID) {
+				plan.MessageIDs = append(plan.MessageIDs, msgID)
+			}
+		}
+
+	case domain.EventTurnItemUpdated:
+		var (
+			itemID         domain.TurnItemID
+			isDelta        bool
+			hasAttachments bool
+			handled        bool
+		)
+		switch p := payload.(type) {
+		case TurnItemUpdatedPayload:
+			itemID = p.Item.ID
+			isDelta = p.AppendTextDelta || p.AppendOutputDelta
+			hasAttachments = len(p.Item.Attachments) > 0 || len(p.Item.AnswerAttachments) > 0
+			handled = true
+		case *TurnItemUpdatedPayload:
+			if p != nil {
+				itemID = p.Item.ID
+				isDelta = p.AppendTextDelta || p.AppendOutputDelta
+				hasAttachments = len(p.Item.Attachments) > 0 || len(p.Item.AnswerAttachments) > 0
+				handled = true
+			}
+		case domain.TurnItem:
+			itemID = p.ID
+			hasAttachments = len(p.Attachments) > 0 || len(p.AnswerAttachments) > 0
+			handled = true
+		case *domain.TurnItem:
+			if p != nil {
+				itemID = p.ID
+				hasAttachments = len(p.Attachments) > 0 || len(p.AnswerAttachments) > 0
+				handled = true
+			}
+		}
+		if !handled {
+			var p searchSyncTurnItemPayload
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				return store.SearchSyncPlan{Mode: store.SearchSyncFull}
+			}
+			itemID = p.Item.ID
+			if itemID == "" {
+				itemID = p.ID
+			}
+			isDelta = p.AppendTextDelta || p.AppendOutputDelta
+			hasAttachments = len(p.Item.Attachments) > 0 ||
+				len(p.Item.AnswerAttachments) > 0 ||
+				len(p.Attachments) > 0 ||
+				len(p.AnswerAttachments) > 0
+		}
+		if !isDelta || hasAttachments || itemID == "" {
+			plan.SkipAttachments = false
+		}
+	}
+
+	return plan
+}
+
 func classifySearchSync(events []domain.DomainEvent) map[domain.ThreadID]store.SearchSyncPlan {
 	if len(events) == 0 {
 		return nil
@@ -347,102 +590,9 @@ func classifySearchSync(events []domain.DomainEvent) map[domain.ThreadID]store.S
 	for _, ev := range events {
 		plan, exists := plans[ev.ThreadID]
 		if !exists {
-			plan = store.SearchSyncPlan{
-				Mode:            store.SearchSyncSkip,
-				SkipWorktrees:   true,
-				SkipAttachments: true,
-			}
-		} else if plan.Mode == store.SearchSyncFull && !plan.SkipWorktrees && !plan.SkipAttachments {
-			continue
+			plan = initialSearchSyncPlan()
 		}
-
-		switch ev.Type {
-		case domain.EventThreadCreated:
-			plan.SkipWorktrees = false
-
-		case domain.EventThreadDeleted:
-			plan.Mode = store.SearchSyncFull
-			plan.MessageIDs = nil
-			plan.SkipAttachments = false
-
-		case domain.EventCheckpointRollbackCompleted:
-			plan.Mode = store.SearchSyncFull
-			plan.MessageIDs = nil
-
-		case domain.EventContextHandoffUpdated, domain.EventRuntimeRequestUpdated:
-			plan.SkipAttachments = false
-
-		case domain.EventThreadMetadataUpdated:
-			var p searchSyncMetadataPayload
-			if err := json.Unmarshal(ev.Payload, &p); err != nil {
-				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
-			} else {
-				if p.ProjectID != nil {
-					plan.Mode = store.SearchSyncFull
-					plan.MessageIDs = nil
-				}
-				if p.ClearWorktree || p.RepoWorktrees != nil {
-					plan.SkipWorktrees = false
-				}
-			}
-
-		case domain.EventRunCreated, domain.EventRunUpdated:
-			var p searchSyncRunPayload
-			if err := json.Unmarshal(ev.Payload, &p); err != nil {
-				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
-			} else if (domain.Run{Status: p.Status, StartedAt: p.StartedAt}).Hidden() {
-				plan.Mode = store.SearchSyncFull
-				plan.MessageIDs = nil
-			}
-
-		case domain.EventMessageUpdated:
-			var p searchSyncMessagePayload
-			if err := json.Unmarshal(ev.Payload, &p); err != nil {
-				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
-			} else {
-				msgID := p.Message.ID
-				streaming := p.Message.Streaming
-				hasAttachments := len(p.Message.Attachments) > 0
-				if msgID == "" {
-					msgID = p.ID
-					streaming = p.Streaming
-					hasAttachments = len(p.Attachments) > 0
-				}
-				if !p.AppendDelta || hasAttachments || msgID == "" {
-					plan.SkipAttachments = false
-				}
-				if msgID == "" {
-					plan.Mode = store.SearchSyncFull
-					plan.MessageIDs = nil
-				} else if !streaming && plan.Mode != store.SearchSyncFull {
-					plan.Mode = store.SearchSyncMessages
-					if !slices.Contains(plan.MessageIDs, msgID) {
-						plan.MessageIDs = append(plan.MessageIDs, msgID)
-					}
-				}
-			}
-
-		case domain.EventTurnItemUpdated:
-			var p searchSyncTurnItemPayload
-			if err := json.Unmarshal(ev.Payload, &p); err != nil {
-				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
-			} else {
-				itemID := p.Item.ID
-				if itemID == "" {
-					itemID = p.ID
-				}
-				isDelta := p.AppendTextDelta || p.AppendOutputDelta
-				hasAttachments := len(p.Item.Attachments) > 0 ||
-					len(p.Item.AnswerAttachments) > 0 ||
-					len(p.Attachments) > 0 ||
-					len(p.AnswerAttachments) > 0
-				if !isDelta || hasAttachments || itemID == "" {
-					plan.SkipAttachments = false
-				}
-			}
-		}
-
-		plans[ev.ThreadID] = plan
+		plans[ev.ThreadID] = updateSearchSyncPlan(plan, ev, nil)
 	}
 	return plans
 }

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/store"
 )
 
 func deterministicPrefixedID(prefix string, cmdID domain.CommandID, threadID domain.ThreadID, slot string) string {
@@ -54,6 +55,8 @@ type threadChange struct {
 	effects        []domain.PendingOutboxEffect
 	usageRecords   []domain.UsageRecord
 	providerQuotas []domain.RateLimitSnapshot
+	searchSync     store.SearchSyncPlan
+	hasSearchSync  bool
 }
 
 func newThreadChange(proj domain.ThreadProjection, cmdID domain.CommandID, now time.Time) *threadChange {
@@ -70,11 +73,36 @@ func (b *threadChange) emitAt(slot string, evType domain.EventType, payload any,
 	ev.ProviderInstanceID = b.proj.Thread.ProviderInstanceID
 	ev.RunID = runID
 	ev.NodeID = nodeID
-	if err := ApplyEvent(b.proj, ev); err != nil {
+	if err := applyEvent(b.proj, ev, payload); err != nil {
 		return err
 	}
+	b.recordSearchSync(ev, payload)
 	b.events = append(b.events, ev)
 	return nil
+}
+
+func (b *threadChange) recordSearchSync(ev domain.DomainEvent, payload any) {
+	if !b.hasSearchSync {
+		b.searchSync = initialSearchSyncPlan()
+		b.hasSearchSync = true
+	}
+	b.searchSync = updateSearchSyncPlan(b.searchSync, ev, payload)
+}
+
+func (b *threadChange) absorb(sub *threadChange) {
+	if sub == nil {
+		return
+	}
+	b.events = append(b.events, sub.events...)
+	b.effects = append(b.effects, sub.effects...)
+	if sub.hasSearchSync {
+		if !b.hasSearchSync {
+			b.searchSync = sub.searchSync
+			b.hasSearchSync = true
+		} else {
+			b.searchSync = mergeSearchSyncPlan(b.searchSync, sub.searchSync)
+		}
+	}
 }
 
 func (c *threadChange) id(prefix string) string {
@@ -366,12 +394,11 @@ func (p CommandPolicy) DecideQueuedRunPromoteToSteer(
 		modelSel = &ms
 	}
 	if restart {
-		restartEvents, effect, err := decideRestartAttempt(b.proj, cmd.CommandID, targetID, mid, modelSel, now)
+		sub, err := decideRestartAttempt(b.proj, cmd.CommandID, targetID, mid, modelSel, now)
 		if err != nil {
 			return CommandDecision{}, err
 		}
-		b.events = append(b.events, restartEvents...)
-		b.effects = append(b.effects, effect)
+		b.absorb(sub)
 		return b.result(), nil
 	}
 	b.addEffect(b.cmdID, domain.OutboxEffectRequest{

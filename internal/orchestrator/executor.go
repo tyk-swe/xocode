@@ -163,6 +163,17 @@ func (input *CommitInput) include(change *threadChange) {
 	input.ProviderQuotas = append(input.ProviderQuotas, change.providerQuotas...)
 	if len(change.events) > 0 {
 		input.Projections = append(input.Projections, *change.proj)
+		if change.hasSearchSync {
+			if input.SearchSyncPlans == nil {
+				input.SearchSyncPlans = make(map[domain.ThreadID]store.SearchSyncPlan, 1)
+			}
+			tid := change.proj.Thread.ID
+			if prev, ok := input.SearchSyncPlans[tid]; ok {
+				input.SearchSyncPlans[tid] = mergeSearchSyncPlan(prev, change.searchSync)
+			} else {
+				input.SearchSyncPlans[tid] = change.searchSync
+			}
+		}
 	}
 }
 

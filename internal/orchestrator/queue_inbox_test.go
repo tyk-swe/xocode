@@ -1000,7 +1000,7 @@ func TestRebuildThreadProjectionMatchesStoredProjection(t *testing.T) {
 			deltas = append(deltas, update.Message.Text)
 		}
 	}
-	if !slices.Equal(deltas, chunks) {
+	if len(deltas) == 0 || strings.Join(deltas, "") != strings.Join(chunks, "") {
 		t.Fatalf("persisted reply chunks out of order or missing: %q", deltas)
 	}
 

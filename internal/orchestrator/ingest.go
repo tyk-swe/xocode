@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -54,17 +55,31 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 
 	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj}
 	terminalOrExit := false
+	var coalescer deltaCoalescer
 	for _, ev := range events {
 		if ev.Type == provider.EventTurnTerminal || ev.Type == provider.EventSessionExited {
 			terminalOrExit = true
 		}
-		change.now, change.driver = ev.Timestamp, ev.Driver
-		if change.now.IsZero() {
-			change.now = e.now()
+		now := ev.Timestamp
+		if now.IsZero() {
+			now = e.now()
 		}
+		if coalescer.tryAdd(ev, now) {
+			continue
+		}
+		if err := coalescer.flush(ctx, e, change); err != nil {
+			return err
+		}
+		if coalescer.start(ev, now) {
+			continue
+		}
+		change.now, change.driver = now, ev.Driver
 		if err := e.applyProviderEvent(ctx, change, ev); err != nil {
 			return err
 		}
+	}
+	if err := coalescer.flush(ctx, e, change); err != nil {
+		return err
 	}
 	if len(change.events) == 0 && len(change.effects) == 0 && len(change.usageRecords) == 0 && len(change.providerQuotas) == 0 {
 		if !terminalOrExit && e.shouldCacheStreamingProjection(change.proj) {
@@ -85,6 +100,81 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 
 func (e *Runtime) shouldCacheStreamingProjection(proj *domain.ThreadProjection) bool {
 	return proj.Thread.DeletedAt == nil && e.policy.ActiveRun(proj) != nil
+}
+
+type deltaCoalescer struct {
+	count int
+	base  provider.ProviderEvent
+	now   time.Time
+	buf   strings.Builder
+}
+
+func canCoalesceDelta(ev provider.ProviderEvent) bool {
+	switch ev.Type {
+	case provider.EventTextDelta:
+		return ev.MessageID != nil && *ev.MessageID != ""
+	case provider.EventReasoningDelta, provider.EventCommandOutputDelta:
+		return ev.ItemID != nil && *ev.ItemID != ""
+	default:
+		return false
+	}
+}
+
+func sameOptID[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (c *deltaCoalescer) matches(ev provider.ProviderEvent) bool {
+	return c.base.Type == ev.Type &&
+		c.base.ThreadID == ev.ThreadID &&
+		c.base.Driver == ev.Driver &&
+		sameOptID(c.base.RunID, ev.RunID) &&
+		sameOptID(c.base.ProviderThreadID, ev.ProviderThreadID) &&
+		sameOptID(c.base.ProviderTurnID, ev.ProviderTurnID) &&
+		sameOptID(c.base.MessageID, ev.MessageID) &&
+		sameOptID(c.base.ItemID, ev.ItemID)
+}
+
+func (c *deltaCoalescer) start(ev provider.ProviderEvent, now time.Time) bool {
+	if !canCoalesceDelta(ev) {
+		return false
+	}
+	c.count = 1
+	c.base = ev
+	c.now = now
+	return true
+}
+
+func (c *deltaCoalescer) tryAdd(ev provider.ProviderEvent, now time.Time) bool {
+	if c.count == 0 || !canCoalesceDelta(ev) || !c.matches(ev) {
+		return false
+	}
+	if c.count == 1 {
+		c.buf.Reset()
+		c.buf.WriteString(c.base.Delta)
+	}
+	c.buf.WriteString(ev.Delta)
+	c.now = now
+	c.count++
+	return true
+}
+
+func (c *deltaCoalescer) flush(ctx context.Context, e *Runtime, change *threadChange) error {
+	if c.count == 0 {
+		return nil
+	}
+	ev := c.base
+	if c.count > 1 {
+		ev.Delta = c.buf.String()
+		c.buf.Reset()
+	}
+	now := c.now
+	c.count = 0
+	change.now, change.driver = now, ev.Driver
+	return e.applyProviderEvent(ctx, change, ev)
 }
 
 func (e *Runtime) applyProviderEvent(ctx context.Context, change *threadChange, ev provider.ProviderEvent) error {

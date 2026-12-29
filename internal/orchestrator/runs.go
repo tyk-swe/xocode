@@ -317,12 +317,11 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 			return SendMessageResult{}, err
 		}
 		if resolvedMode.Type == domain.DispatchRestartActive {
-			restartEvents, restart, err := decideRestartAttempt(proj, change.cmdID, *targetRunID, mid, cmd.ModelSelection, now)
+			sub, err := decideRestartAttempt(proj, change.cmdID, *targetRunID, mid, cmd.ModelSelection, now)
 			if err != nil {
 				return SendMessageResult{}, err
 			}
-			change.events = append(change.events, restartEvents...)
-			change.effects = append(change.effects, restart)
+			change.absorb(sub)
 		} else {
 			change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 				Type:           domain.EffectProviderTurnSteer,
