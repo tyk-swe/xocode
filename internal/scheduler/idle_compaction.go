@@ -19,6 +19,11 @@ const (
 
 type CapabilityLookup func(domain.ProviderInstanceID) (domain.ProviderCapabilities, error)
 
+type idleCompactionSkipEntry struct {
+	updatedAt time.Time
+	minTokens int
+}
+
 func WithIdleCompaction(capabilities CapabilityLookup) Option {
 	return func(s *Scheduler) { s.capabilities = capabilities }
 }
@@ -38,20 +43,69 @@ func (s *Scheduler) effectiveCompactionConfig() config.CompactionConfig {
 	}
 }
 
+func shellDisqualifiedForIdleCompaction(shell domain.ThreadShell) bool {
+	return shell.SettledAt != nil ||
+		shell.ArchivedAt != nil ||
+		shell.DeletedAt != nil ||
+		shell.ActiveRunID != nil ||
+		shell.QueuedRunCount > 0 ||
+		shell.PendingRuntimeRequest != nil ||
+		shell.ActiveBackgroundWaitCount > 0 ||
+		shell.RunningTaskCount > 0 ||
+		shell.RunningNativeCount > 0
+}
+
+func (s *Scheduler) shouldSkipIdleCompaction(threadID domain.ThreadID, updatedAt time.Time, minTokens int) bool {
+	s.mu.Lock()
+	entry, ok := s.idleCompactionSkips[threadID]
+	s.mu.Unlock()
+	return ok && entry.updatedAt.Equal(updatedAt) && minTokens >= entry.minTokens
+}
+
+func (s *Scheduler) setIdleCompactionSkip(threadID domain.ThreadID, entry idleCompactionSkipEntry) {
+	s.mu.Lock()
+	if s.idleCompactionSkips == nil {
+		s.idleCompactionSkips = map[domain.ThreadID]idleCompactionSkipEntry{}
+	}
+	s.idleCompactionSkips[threadID] = entry
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) clearIdleCompactionSkip(threadID domain.ThreadID) {
+	s.mu.Lock()
+	delete(s.idleCompactionSkips, threadID)
+	s.mu.Unlock()
+}
+
+func (s *Scheduler) pruneIdleCompactionSkips(seen map[domain.ThreadID]struct{}) {
+	s.mu.Lock()
+	for id := range s.idleCompactionSkips {
+		if _, ok := seen[id]; !ok {
+			delete(s.idleCompactionSkips, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.ThreadShell, now time.Time, cfg config.CompactionConfig) {
 	if cfg.EffectiveIdleMode() != config.IdleCompactionBeforeCacheExpiry {
 		return
 	}
 	minTokens := cfg.EffectiveAutoCompactTokens()
 	lead := cfg.EffectiveIdleLead()
+	seen := make(map[domain.ThreadID]struct{}, len(shells))
 	for _, shell := range shells {
 		if ctx.Err() != nil {
 			return
 		}
-		if shell.IsSnoozed(now) {
+		if shell.IsSnoozed(now) || shellDisqualifiedForIdleCompaction(shell) {
 			continue
 		}
 		if shell.PromptCacheExpiresAt == nil || !inCompactionWindow(*shell.PromptCacheExpiresAt, now, lead) || !s.canCompact(shell.ProviderInstanceID) {
+			continue
+		}
+		seen[shell.ID] = struct{}{}
+		if s.shouldSkipIdleCompaction(shell.ID, shell.UpdatedAt, minTokens) {
 			continue
 		}
 		proj, found, err := s.store.Projections().Get(ctx, shell.ID)
@@ -60,12 +114,24 @@ func (s *Scheduler) compactIdleShells(ctx context.Context, shells []domain.Threa
 		}
 		run, ok := idleCompactionDueWith(proj, now, minTokens, lead)
 		if !ok {
+			s.setIdleCompactionSkip(shell.ID, idleCompactionSkipEntry{
+				updatedAt: shell.UpdatedAt,
+				minTokens: minTokens,
+			})
 			continue
 		}
 		if !s.dispatchCompaction(ctx, proj.Thread.ID, run) {
+			if ctx.Err() == nil {
+				s.setIdleCompactionSkip(shell.ID, idleCompactionSkipEntry{
+					updatedAt: shell.UpdatedAt,
+					minTokens: minTokens,
+				})
+			}
 			continue
 		}
+		s.clearIdleCompactionSkip(shell.ID)
 	}
+	s.pruneIdleCompactionSkips(seen)
 }
 
 func (s *Scheduler) TriggerReturnCompaction(threadID domain.ThreadID) {

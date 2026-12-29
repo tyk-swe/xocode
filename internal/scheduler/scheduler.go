@@ -84,39 +84,41 @@ type Scheduler struct {
 	compactionConfig   func() config.CompactionConfig
 	tickHooks          []TickHook
 
-	mu                sync.Mutex
-	runCtx            context.Context
-	cancel            context.CancelFunc
-	running           map[domain.ScheduledTaskID]bool
-	runningHooks      map[int]bool
-	failedCompactions map[domain.RunID]struct{}
-	usageLimitWaits   map[domain.ThreadID]usageLimitWaitEntry
-	failoverEpoch     atomic.Uint64
-	taskSem           chan struct{}
-	gateSem           chan struct{}
-	hookSem           chan struct{}
-	deferredTasks     atomic.Bool
-	deferredGates     atomic.Bool
-	wakeCh            chan struct{}
-	wg                sync.WaitGroup
-	workerWg          sync.WaitGroup
+	mu                  sync.Mutex
+	runCtx              context.Context
+	cancel              context.CancelFunc
+	running             map[domain.ScheduledTaskID]bool
+	runningHooks        map[int]bool
+	failedCompactions   map[domain.RunID]struct{}
+	idleCompactionSkips map[domain.ThreadID]idleCompactionSkipEntry
+	usageLimitWaits     map[domain.ThreadID]usageLimitWaitEntry
+	failoverEpoch       atomic.Uint64
+	taskSem             chan struct{}
+	gateSem             chan struct{}
+	hookSem             chan struct{}
+	deferredTasks       atomic.Bool
+	deferredGates       atomic.Bool
+	wakeCh              chan struct{}
+	wg                  sync.WaitGroup
+	workerWg            sync.WaitGroup
 }
 
 func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts ...Option) *Scheduler {
 	s := &Scheduler{
-		store:             st,
-		threads:           threads,
-		runs:              runs,
-		clock:             func() time.Time { return time.Now().UTC() },
-		gateTimeout:       defaultGateTimeout,
-		running:           map[domain.ScheduledTaskID]bool{},
-		runningHooks:      map[int]bool{},
-		failedCompactions: map[domain.RunID]struct{}{},
-		usageLimitWaits:   map[domain.ThreadID]usageLimitWaitEntry{},
-		taskSem:           make(chan struct{}, maxConcurrentTasks),
-		gateSem:           make(chan struct{}, maxConcurrentGates),
-		hookSem:           make(chan struct{}, maxConcurrentHooks),
-		wakeCh:            make(chan struct{}, 1),
+		store:               st,
+		threads:             threads,
+		runs:                runs,
+		clock:               func() time.Time { return time.Now().UTC() },
+		gateTimeout:         defaultGateTimeout,
+		running:             map[domain.ScheduledTaskID]bool{},
+		runningHooks:        map[int]bool{},
+		failedCompactions:   map[domain.RunID]struct{}{},
+		idleCompactionSkips: map[domain.ThreadID]idleCompactionSkipEntry{},
+		usageLimitWaits:     map[domain.ThreadID]usageLimitWaitEntry{},
+		taskSem:             make(chan struct{}, maxConcurrentTasks),
+		gateSem:             make(chan struct{}, maxConcurrentGates),
+		hookSem:             make(chan struct{}, maxConcurrentHooks),
+		wakeCh:              make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(s)
