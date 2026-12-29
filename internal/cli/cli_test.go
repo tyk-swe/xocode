@@ -5557,6 +5557,9 @@ case "$1 $2" in
   *) echo "unknown pr $3" >&2; exit 1 ;;
   esac
   ;;
+"api graphql")
+  printf '{"data":{"viewer":{"login":"tester"},"repository":{"n0":{"number":1,"title":"Layer 1","url":"https://github.com/example/repo/pull/1","headRefName":"feat-1","baseRefName":"main","headRefOid":"%s","state":"OPEN"}}}}\n' "$SHA1"
+  ;;
 "pr edit") exit 0 ;;
 "pr merge") exit 0 ;;
 *) echo "unexpected command $*" >&2; exit 1 ;;

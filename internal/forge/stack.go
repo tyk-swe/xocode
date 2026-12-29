@@ -266,12 +266,38 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 	slices.Reverse(openRev)
 	slices.Reverse(mergedRev)
 
+	unhydrated := make([]int, 0, len(openRev))
+	for _, node := range openRev {
+		if node.live == nil {
+			unhydrated = append(unhydrated, node.id.Number)
+		}
+	}
+	hydrated := make(map[int]PullRequestReadResult, len(unhydrated))
+	if len(unhydrated) > 0 {
+		batchPRs, err := client.ReadPRs(ctx, cwd, PullRequestBatch{
+			PullRequestIdentity: PullRequestIdentity{
+				Host:       targetPR.Host,
+				Repository: targetPR.Repository,
+			},
+			Numbers: unhydrated,
+		})
+		if err != nil {
+			return ResolvedStack{}, err
+		}
+		for _, pr := range batchPRs {
+			hydrated[pr.Number] = pr
+		}
+	}
+
 	openLayers := make([]PullRequestReadResult, 0, len(openRev))
 	for _, node := range openRev {
 		var live PullRequestReadResult
-		if node.live != nil {
+		switch {
+		case node.live != nil:
 			live = *node.live
-		} else {
+		case hydrated[node.id.Number].Number != 0:
+			live = hydrated[node.id.Number]
+		default:
 			read, err := client.ReadPR(ctx, cwd, node.id, nil)
 			if err != nil {
 				return ResolvedStack{}, err
@@ -347,30 +373,21 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 			OldHeadSHA: layer.HeadSHA,
 		}
 
-		current, err := client.ReadPR(ctx, in.Cwd, layer.PullRequestIdentity, nil)
-		if err != nil {
-			step.Status = StackStepFailed
-			step.Detail = err.Error()
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("read PR #%d (%s): %w", layer.Number, layer.HeadBranch, err)
-		}
-		if current.State == domain.PullRequestStateMerged {
+		if layer.State == domain.PullRequestStateMerged {
 			step.Status = StackStepSkipped
 			step.Detail = "already merged"
 			res.Steps = append(res.Steps, step)
 			continue
 		}
-		if current.State != domain.PullRequestStateOpen {
+		if layer.State != domain.PullRequestStateOpen {
 			step.Status = StackStepFailed
-			step.Detail = fmt.Sprintf("pull request is %s", current.State)
+			step.Detail = fmt.Sprintf("pull request is %s", layer.State)
 			res.Steps = append(res.Steps, step)
 			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
 			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("PR #%d (%s) is %s", layer.Number, layer.HeadBranch, current.State)
+			return res, fmt.Errorf("PR #%d (%s) is %s", layer.Number, layer.HeadBranch, layer.State)
 		}
-		if current.HeadSHA == "" {
+		if layer.HeadSHA == "" {
 			step.Status = StackStepFailed
 			step.Detail = "missing head commit SHA"
 			res.Steps = append(res.Steps, step)
@@ -378,16 +395,8 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 			res.Outcome = stackOutcome(completedOpen, true)
 			return res, fmt.Errorf("PR #%d (%s) has no head commit SHA", layer.Number, layer.HeadBranch)
 		}
-		if layer.HeadSHA != "" && current.HeadSHA != layer.HeadSHA {
-			step.Status = StackStepFailed
-			step.Detail = fmt.Sprintf("head moved from %s to %s", layer.HeadSHA, current.HeadSHA)
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("PR #%d (%s) head moved from %s to %s", layer.Number, layer.HeadBranch, layer.HeadSHA, current.HeadSHA)
-		}
 
-		if resolved.StackBase != "" && current.BaseBranch != resolved.StackBase {
+		if resolved.StackBase != "" && layer.BaseBranch != resolved.StackBase {
 			base := resolved.StackBase
 			if _, err := client.UpdatePR(ctx, UpdatePRInput{
 				Cwd:    in.Cwd,
@@ -408,7 +417,7 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 		_, state, err := client.MergePR(ctx, MergePRInput{
 			Cwd:             in.Cwd,
 			Target:          layer.PullRequestIdentity,
-			ExpectedHeadSHA: current.HeadSHA,
+			ExpectedHeadSHA: layer.HeadSHA,
 			Method:          in.Method,
 			Auto:            in.Auto,
 		})

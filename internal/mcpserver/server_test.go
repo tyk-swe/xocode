@@ -1422,6 +1422,10 @@ func (f *recordingForge) ReadPR(context.Context, string, forge.PullRequestIdenti
 	}, nil
 }
 
+func (f *recordingForge) ReadPRs(context.Context, string, forge.PullRequestBatch) ([]forge.PullRequestReadResult, error) {
+	return nil, nil
+}
+
 func (f *recordingForge) ListPRs(context.Context, string, string, string, int) ([]forge.PullRequestSummary, error) {
 	return nil, nil
 }
@@ -5172,6 +5176,16 @@ func (f *stackMCPForge) ReadPR(_ context.Context, _ string, target forge.PullReq
 		return forge.PullRequestReadResult{}, fmt.Errorf("PR #%d not found", target.Number)
 	}
 	return pr, nil
+}
+
+func (f *stackMCPForge) ReadPRs(_ context.Context, _ string, batch forge.PullRequestBatch) ([]forge.PullRequestReadResult, error) {
+	out := make([]forge.PullRequestReadResult, 0, len(batch.Numbers))
+	for _, num := range batch.Numbers {
+		if pr, ok := f.prs[num]; ok {
+			out = append(out, pr)
+		}
+	}
+	return out, nil
 }
 
 func (f *stackMCPForge) ListPRs(context.Context, string, string, string, int) ([]forge.PullRequestSummary, error) {
