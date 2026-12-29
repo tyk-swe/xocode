@@ -716,3 +716,336 @@ func TestWatcherDynamicallyRegistersNewRemoteSubdirs(t *testing.T) {
 		return u.Workdir == repo && u.Status.Behind > second.Status.Behind
 	})
 }
+
+func TestShouldScheduleForRemoteRef(t *testing.T) {
+	remotesRoot := filepath.Join(t.TempDir(), "refs", "remotes")
+
+	cases := []struct {
+		name        string
+		ws          *watchedWorkspace
+		evPath      string
+		isDirCreate bool
+		want        bool
+	}{
+		{
+			name:   "no cached status falls back to scheduling",
+			ws:     &watchedWorkspace{hasStatus: false},
+			evPath: filepath.Join(remotesRoot, "origin", "unrelated"),
+			want:   true,
+		},
+		{
+			name: "path outside remotes root falls back to scheduling",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-a", BaseBranch: "main"},
+			},
+			evPath: filepath.Dir(remotesRoot),
+			want:   true,
+		},
+		{
+			name: "remotes root itself falls back to scheduling",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-a", BaseBranch: "main"},
+			},
+			evPath: remotesRoot,
+			want:   true,
+		},
+		{
+			name: "matches tracked upstream ref and strips lock suffix",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-a", BaseBranch: "main"},
+			},
+			evPath: filepath.Join(remotesRoot, "origin", "feature-a.lock"),
+			want:   true,
+		},
+		{
+			name: "skips unrelated remote ref",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-b", BaseBranch: "main"},
+			},
+			evPath: filepath.Join(remotesRoot, "origin", "feature-a"),
+			want:   false,
+		},
+		{
+			name: "matches unqualified base branch under origin",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-b", BaseBranch: "main"},
+			},
+			evPath: filepath.Join(remotesRoot, "origin", "main"),
+			want:   true,
+		},
+		{
+			name: "matches remote-qualified base branch exactly",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "upstream/feature-b", BaseBranch: "upstream/release"},
+			},
+			evPath: filepath.Join(remotesRoot, "upstream", "release"),
+			want:   true,
+		},
+		{
+			name: "skips origin ref when base branch is qualified on another remote",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "upstream/feature-b", BaseBranch: "upstream/release"},
+			},
+			evPath: filepath.Join(remotesRoot, "origin", "main"),
+			want:   false,
+		},
+		{
+			name: "schedules on remote HEAD symbolic ref",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-b", BaseBranch: "main"},
+			},
+			evPath: filepath.Join(remotesRoot, "origin", "HEAD.lock"),
+			want:   true,
+		},
+		{
+			name: "dir creation matches tracked upstream prefix",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feat/topic", BaseBranch: "main"},
+			},
+			evPath:      filepath.Join(remotesRoot, "origin", "feat"),
+			isDirCreate: true,
+			want:        true,
+		},
+		{
+			name: "dir creation skips unrelated directory prefix",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "origin/feature-b", BaseBranch: "main"},
+			},
+			evPath:      filepath.Join(remotesRoot, "origin", "feat"),
+			isDirCreate: true,
+			want:        false,
+		},
+		{
+			name: "dir creation matches remote-qualified base branch prefix",
+			ws: &watchedWorkspace{
+				hasStatus:  true,
+				lastStatus: checkpoint.WorkspaceGitStatus{Upstream: "", BaseBranch: "main"},
+			},
+			evPath:      filepath.Join(remotesRoot, "origin"),
+			isDirCreate: true,
+			want:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldScheduleForRemoteRef(tc.ws, remotesRoot, tc.evPath, tc.isDirCreate); got != tc.want {
+				t.Fatalf("shouldScheduleForRemoteRef(%q, isDirCreate=%v) = %v, want %v", tc.evPath, tc.isDirCreate, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestWatcherFiltersRemoteRefEventsByUpstreamAndBaseBranch(t *testing.T) {
+	repo := initTestRepo(t)
+	wtFeatureA := addLinkedWorktree(t, repo, "feature-a")
+	wtFeatureB := addLinkedWorktree(t, repo, "feature-b")
+	wtRemoteBase := addLinkedWorktree(t, repo, "release-work")
+	wtFresh := addLinkedWorktree(t, repo, "fresh-work")
+
+	originDir := filepath.Join(repo, ".git", "refs", "remotes", "origin")
+	upstreamDir := filepath.Join(repo, ".git", "refs", "remotes", "upstream")
+	if err := os.MkdirAll(originDir, 0o755); err != nil {
+		t.Fatalf("mkdir origin remotes: %v", err)
+	}
+	if err := os.MkdirAll(upstreamDir, 0o755); err != nil {
+		t.Fatalf("mkdir upstream remotes: %v", err)
+	}
+
+	statuses := map[string]checkpoint.WorkspaceGitStatus{
+		repo: {
+			RepoRoot:   repo,
+			Branch:     "main",
+			BaseBranch: "main",
+			Upstream:   "origin/main",
+		},
+		wtFeatureA: {
+			RepoRoot:   wtFeatureA,
+			Branch:     "feature-a",
+			BaseBranch: "main",
+			Upstream:   "origin/feature-a",
+		},
+		wtFeatureB: {
+			RepoRoot:   wtFeatureB,
+			Branch:     "feature-b",
+			BaseBranch: "main",
+			Upstream:   "origin/feature-b",
+		},
+		wtRemoteBase: {
+			RepoRoot:   wtRemoteBase,
+			Branch:     "release-work",
+			BaseBranch: "upstream/release",
+			Upstream:   "upstream/release-work",
+		},
+		wtFresh: {
+			RepoRoot:   wtFresh,
+			Branch:     "fresh-work",
+			BaseBranch: "main",
+			Upstream:   "origin/fresh-work",
+		},
+	}
+
+	var (
+		mu     sync.Mutex
+		counts = make(map[string]int)
+		seq    atomic.Int64
+	)
+
+	w := NewWatcher(
+		WithDebounce(25*time.Millisecond),
+		WithInspectFunc(func(_ context.Context, dir string) (checkpoint.WorkspaceGitStatus, error) {
+			n := seq.Add(1)
+			mu.Lock()
+			counts[dir]++
+			mu.Unlock()
+			st := statuses[dir]
+			st.HeadCommit = fmt.Sprintf("rev-%d", n)
+			return st, nil
+		}),
+	)
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer w.Close()
+
+	initialWorktrees := []string{repo, wtFeatureA, wtFeatureB, wtRemoteBase}
+	for _, dir := range initialWorktrees {
+		if err := w.Watch(context.Background(), dir); err != nil {
+			t.Fatalf("Watch %s: %v", dir, err)
+		}
+	}
+
+	waitForCount := func(dir string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			got := counts[dir]
+			mu.Unlock()
+			if got >= want {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		mu.Lock()
+		got := counts[dir]
+		mu.Unlock()
+		t.Fatalf("timed out waiting for %s inspect count >= %d, got %d", dir, want, got)
+	}
+
+	resetCounts := func() {
+		mu.Lock()
+		clear(counts)
+		mu.Unlock()
+	}
+
+	countFor := func(dir string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[dir]
+	}
+
+	packedRefs := filepath.Join(repo, ".git", "packed-refs")
+	if err := os.WriteFile(packedRefs, []byte("# warmup\n"), 0o644); err != nil {
+		t.Fatalf("write packed-refs warmup: %v", err)
+	}
+	for _, dir := range initialWorktrees {
+		waitForCount(dir, 1)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	resetCounts()
+	featureARef := filepath.Join(originDir, "feature-a")
+	if err := os.WriteFile(featureARef, []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatalf("write origin/feature-a: %v", err)
+	}
+	waitForCount(wtFeatureA, 1)
+	time.Sleep(150 * time.Millisecond)
+
+	if got := countFor(repo); got != 0 {
+		t.Fatalf("expected repo not to be inspected on origin/feature-a update, got %d", got)
+	}
+	if got := countFor(wtFeatureB); got != 0 {
+		t.Fatalf("expected wtFeatureB not to be inspected on origin/feature-a update, got %d", got)
+	}
+	if got := countFor(wtRemoteBase); got != 0 {
+		t.Fatalf("expected wtRemoteBase not to be inspected on origin/feature-a update, got %d", got)
+	}
+
+	resetCounts()
+	originMainRef := filepath.Join(originDir, "main")
+	if err := os.WriteFile(originMainRef, []byte("1111111111111111111111111111111111111111\n"), 0o644); err != nil {
+		t.Fatalf("write origin/main: %v", err)
+	}
+	waitForCount(repo, 1)
+	waitForCount(wtFeatureA, 1)
+	waitForCount(wtFeatureB, 1)
+	time.Sleep(150 * time.Millisecond)
+
+	if got := countFor(wtRemoteBase); got != 0 {
+		t.Fatalf("expected wtRemoteBase not to be inspected on origin/main update, got %d", got)
+	}
+
+	resetCounts()
+	upstreamReleaseRef := filepath.Join(upstreamDir, "release")
+	if err := os.WriteFile(upstreamReleaseRef, []byte("2222222222222222222222222222222222222222\n"), 0o644); err != nil {
+		t.Fatalf("write upstream/release: %v", err)
+	}
+	waitForCount(wtRemoteBase, 1)
+	time.Sleep(150 * time.Millisecond)
+
+	if got := countFor(repo); got != 0 {
+		t.Fatalf("expected repo not to be inspected on upstream/release update, got %d", got)
+	}
+	if got := countFor(wtFeatureA); got != 0 {
+		t.Fatalf("expected wtFeatureA not to be inspected on upstream/release update, got %d", got)
+	}
+	if got := countFor(wtFeatureB); got != 0 {
+		t.Fatalf("expected wtFeatureB not to be inspected on upstream/release update, got %d", got)
+	}
+
+	resetCounts()
+	originHeadRef := filepath.Join(originDir, "HEAD")
+	if err := os.WriteFile(originHeadRef, []byte("ref: refs/remotes/origin/main\n"), 0o644); err != nil {
+		t.Fatalf("write origin/HEAD: %v", err)
+	}
+	for _, dir := range initialWorktrees {
+		waitForCount(dir, 1)
+	}
+	time.Sleep(80 * time.Millisecond)
+
+	if err := w.Watch(context.Background(), wtFresh); err != nil {
+		t.Fatalf("Watch wtFresh: %v", err)
+	}
+	resetCounts()
+	unrelatedRef := filepath.Join(originDir, "unrelated")
+	if err := os.WriteFile(unrelatedRef, []byte("3333333333333333333333333333333333333333\n"), 0o644); err != nil {
+		t.Fatalf("write origin/unrelated: %v", err)
+	}
+	waitForCount(wtFresh, 1)
+	time.Sleep(150 * time.Millisecond)
+
+	for _, dir := range initialWorktrees {
+		if got := countFor(dir); got != 0 {
+			t.Fatalf("expected %s not to be inspected on origin/unrelated update, got %d", dir, got)
+		}
+	}
+
+	resetCounts()
+	if err := os.WriteFile(packedRefs, []byte("# packed-refs update\n"), 0o644); err != nil {
+		t.Fatalf("write packed-refs update: %v", err)
+	}
+	for _, dir := range append(initialWorktrees, wtFresh) {
+		waitForCount(dir, 1)
+	}
+}
