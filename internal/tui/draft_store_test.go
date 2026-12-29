@@ -16,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dock"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 func TestDraftStoreRestartRestoresThreadAndQuestionDrafts(t *testing.T) {
@@ -442,5 +443,574 @@ func TestDraftStoreDebouncesTypingAndClearsImmediately(t *testing.T) {
 	m = sendKey(t, m, press('c', tea.ModCtrl))
 	if _, err := os.Stat(draftsPath); !os.IsNotExist(err) {
 		t.Fatalf("expected clearing composer via ctrl+c to remove drafts.json immediately, err=%v", err)
+	}
+}
+
+func TestDraftTrackingStreamingZeroSnapshotAllocs(t *testing.T) {
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	attachPath := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(attachPath, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	pendingQuestion := domain.RuntimeRequest{
+		ID:       "req_stream_q",
+		ThreadID: "thr_1",
+		Kind:     domain.RequestKindUserInput,
+		Status:   domain.RuntimeRequestPending,
+		Questions: []domain.UserInputQuestion{
+			{
+				ID:                "scope",
+				Header:            "Scope",
+				Question:          "Which scope?",
+				MultiSelect:       true,
+				AllowCustomAnswer: true,
+				Options: []domain.UserInputQuestionOption{
+					{Label: "Backend", Value: "backend"},
+					{Label: "Frontend", Value: "frontend"},
+				},
+			},
+		},
+	}
+
+	fb := newFakeBackend()
+	fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{pendingQuestion}
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	c := m.composer
+	c = c.SetValue("line 1\nline 2\nline 3")
+	var err error
+	c, err = c.AttachFile(attachPath)
+	if err != nil {
+		t.Fatalf("AttachFile: %v", err)
+	}
+	c, _ = c.Update(tea.PasteMsg{Content: "p1\np2\np3\np4"})
+	m.composer = c
+
+	q, ok := m.prompt.(dock.Question)
+	if !ok {
+		t.Fatalf("expected active Question prompt, got %T", m.prompt)
+	}
+	nextPrompt, _ := q.Update(press('1'), dock.Size{Width: 80, Height: 20}, true)
+	q = nextPrompt.(dock.Question)
+	q, err = q.AttachFile(attachPath)
+	if err != nil {
+		t.Fatalf("question AttachFile: %v", err)
+	}
+	m.prompt = q
+	m.dirtyThreadDrafts = nil
+	m.dirtyQuestionDrafts = nil
+
+	var scheduled int
+	m.after = func(_ time.Duration, msg tea.Msg) tea.Cmd {
+		if _, ok := msg.(draftSaveTickMsg); ok {
+			scheduled++
+		}
+		return nil
+	}
+
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = m.captureDraftTracking()
+	})
+	if allocs != 0 {
+		t.Fatalf("captureDraftTracking allocs = %.1f, want 0", allocs)
+	}
+
+	compRevBefore := m.composer.Revision()
+	qRevBefore := m.prompt.(dock.Question).Revision()
+
+	ev := Event{
+		DurableSequence: 42,
+		ThreadID:        "thr_1",
+		Type:            EventThreadUpdated,
+		Projection:      fb.threads["thr_1"],
+	}
+	next, _ := m.Update(backendEventMsg{event: ev, ok: true})
+	m = next.(Model)
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 130, Height: 40})
+	m = next.(Model)
+	next, _ = m.Update(draftsSavedMsg{})
+	m = next.(Model)
+
+	if m.composer.Revision() != compRevBefore {
+		t.Fatalf("composer revision changed on non-draft updates: %d -> %d", compRevBefore, m.composer.Revision())
+	}
+	if m.prompt.(dock.Question).Revision() != qRevBefore {
+		t.Fatalf("question revision changed on non-draft updates: %d -> %d", qRevBefore, m.prompt.(dock.Question).Revision())
+	}
+	if scheduled != 0 {
+		t.Fatalf("expected 0 scheduled draft saves on streaming/resize/lifecycle events, got %d", scheduled)
+	}
+	if !m.dirtyDrafts().empty() {
+		t.Fatalf("expected no dirty drafts after non-draft updates, got %+v", m.dirtyDrafts())
+	}
+}
+
+func BenchmarkModelUpdateStreamingWithActiveDrafts(b *testing.B) {
+	dir := b.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	attachPath := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(attachPath, []byte("hello"), 0o600); err != nil {
+		b.Fatalf("WriteFile: %v", err)
+	}
+
+	pendingQuestion := domain.RuntimeRequest{
+		ID:       "req_bench_q",
+		ThreadID: "thr_1",
+		Kind:     domain.RequestKindUserInput,
+		Status:   domain.RuntimeRequestPending,
+		Questions: []domain.UserInputQuestion{
+			{
+				ID:                "scope",
+				Header:            "Scope",
+				Question:          "Which scope?",
+				MultiSelect:       true,
+				AllowCustomAnswer: true,
+				Options: []domain.UserInputQuestionOption{
+					{Label: "Backend", Value: "backend"},
+					{Label: "Frontend", Value: "frontend"},
+				},
+			},
+		},
+	}
+
+	fb := newFakeBackend()
+	fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{pendingQuestion}
+	m := NewModel(fb, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	m.after = func(time.Duration, tea.Msg) tea.Cmd { return nil }
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+	m = next.(Model)
+	m, _ = m.applyThreadProjection(*fb.threads["thr_1"], 0)
+	m, _ = m.syncPrompt()
+
+	c := m.composer.SetValue("line 1\nline 2\nline 3")
+	var err error
+	c, err = c.AttachFile(attachPath)
+	if err != nil {
+		b.Fatalf("AttachFile: %v", err)
+	}
+	c, _ = c.Update(tea.PasteMsg{Content: "p1\np2\np3\np4"})
+	m.composer = c
+
+	msg := backendEventMsg{
+		event: Event{
+			DurableSequence: 100,
+			ThreadID:        "thr_1",
+			Type:            EventThreadUpdated,
+			Projection:      fb.threads["thr_1"],
+		},
+		ok: true,
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = m.captureDraftTracking()
+		updated, _ := m.Update(msg)
+		m = updated.(Model)
+	}
+}
+
+func TestDraftTrackingComposerMutationsIncrementRevisionAndPersist(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	attachPath := filepath.Join(dir, "sample.txt")
+	if err := os.WriteFile(attachPath, []byte("sample"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	fb := newFakeBackend()
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	var ticks []draftSaveTickMsg
+	m.after = func(_ time.Duration, msg tea.Msg) tea.Cmd {
+		if tick, ok := msg.(draftSaveTickMsg); ok {
+			ticks = append(ticks, tick)
+		}
+		return nil
+	}
+
+	rev := m.composer.Revision()
+	m = typeText(t, m, "a")
+	if m.composer.Revision() <= rev {
+		t.Fatalf("typing did not increment revision: %d", m.composer.Revision())
+	}
+	if len(ticks) != 1 {
+		t.Fatalf("expected 1 debounce tick after typing, got %d", len(ticks))
+	}
+
+	rev = m.composer.Revision()
+	next, _ := m.Update(tea.PasteMsg{Content: "l1\nl2\nl3\nl4"})
+	m = next.(Model)
+	if m.composer.Revision() <= rev {
+		t.Fatalf("paste did not increment revision: %d", m.composer.Revision())
+	}
+	if len(ticks) != 2 {
+		t.Fatalf("expected 2 debounce ticks after paste, got %d", len(ticks))
+	}
+
+	rev = m.composer.Revision()
+	filesBefore := m.composer.FileCount()
+	next, _ = m.Update(clipboardImageMsg{path: attachPath})
+	m = next.(Model)
+	if m.composer.Revision() <= rev {
+		t.Fatalf("file attach did not increment revision: %d", m.composer.Revision())
+	}
+	if m.composer.FileCount() != filesBefore+1 {
+		t.Fatalf("FileCount = %d, want %d", m.composer.FileCount(), filesBefore+1)
+	}
+	if len(ticks) != 3 {
+		t.Fatalf("expected 3 debounce ticks after file attach, got %d", len(ticks))
+	}
+
+	m = m.withComposer(m.composer.InsertRedacted([]composer.RedactedSegment{
+		{Text: "[Redacting secret…]", Redacted: true, RedactionID: "red_1", Pending: true},
+	}))
+	rev = m.composer.Revision()
+	next, _ = m.Update(secretPasteRedactedMsg{
+		threadID: "thr_1",
+		resolved: []resolvedSecretWrite{{redactionID: "red_1", label: "[Redacted API Key -> /tmp/s]", tempPath: "/tmp/s"}},
+	})
+	m = next.(Model)
+	if m.composer.Revision() <= rev {
+		t.Fatalf("redact resolution did not increment revision: %d", m.composer.Revision())
+	}
+	if len(ticks) != 4 {
+		t.Fatalf("expected 4 debounce ticks after redact resolution, got %d", len(ticks))
+	}
+
+	savedModel, saveCmd := m.Update(ticks[len(ticks)-1])
+	m = runCmd(t, savedModel.(Model), saveCmd)
+	if !m.dirtyDrafts().empty() {
+		t.Fatalf("expected dirty drafts cleared after save, got %+v", m.dirtyDrafts())
+	}
+
+	rev = m.composer.Revision()
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	if m.composer.Revision() <= rev {
+		t.Fatalf("reset did not increment revision: %d", m.composer.Revision())
+	}
+	if _, err := os.Stat(draftsPath); !os.IsNotExist(err) {
+		t.Fatalf("expected drafts.json removed on reset, err=%v", err)
+	}
+
+	rev = m.composer.Revision()
+	prevTicks := len(ticks)
+	next, _ = m.Update(press('s', tea.ModCtrl))
+	m = next.(Model)
+	if m.composer.Revision() <= rev {
+		t.Fatalf("restore did not increment revision: %d", m.composer.Revision())
+	}
+	if len(ticks) <= prevTicks {
+		t.Fatalf("expected debounce tick scheduled on restore, ticks=%d prev=%d", len(ticks), prevTicks)
+	}
+}
+
+func TestDraftTrackingQuestionMutationsIncrementRevisionAndPersist(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	attachPath := filepath.Join(dir, "spec.png")
+	if err := os.WriteFile(attachPath, testPNGBytes(t), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	pendingQuestion := domain.RuntimeRequest{
+		ID:       "req_mut_q",
+		ThreadID: "thr_1",
+		Kind:     domain.RequestKindUserInput,
+		Status:   domain.RuntimeRequestPending,
+		Questions: []domain.UserInputQuestion{
+			{
+				ID:                "scope",
+				Header:            "Scope",
+				Question:          "Which scope?",
+				MultiSelect:       true,
+				AllowCustomAnswer: true,
+				Options: []domain.UserInputQuestionOption{
+					{Label: "Backend", Value: "backend"},
+					{Label: "Frontend", Value: "frontend"},
+				},
+			},
+			{
+				ID:                "notes",
+				Header:            "Notes",
+				Question:          "Extra notes?",
+				AllowCustomAnswer: true,
+			},
+		},
+	}
+
+	fb := newFakeBackend()
+	fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{pendingQuestion}
+	m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), WithDraftsPath(draftsPath))
+	defer m.Close()
+
+	now := time.Now().Add(time.Second)
+	m.now = func() time.Time { return now }
+
+	var ticks []draftSaveTickMsg
+	m.after = func(_ time.Duration, msg tea.Msg) tea.Cmd {
+		if tick, ok := msg.(draftSaveTickMsg); ok {
+			ticks = append(ticks, tick)
+		}
+		return nil
+	}
+
+	qRev := func() uint64 { return m.prompt.(dock.Question).Revision() }
+
+	rev := qRev()
+	prevTicks := len(ticks)
+	next, _ := m.Update(press('1'))
+	m = next.(Model)
+	if qRev() <= rev {
+		t.Fatalf("option pick did not increment question revision: %d", qRev())
+	}
+	if len(ticks) <= prevTicks {
+		t.Fatalf("expected debounce tick on option pick")
+	}
+
+	rev = qRev()
+	prevTicks = len(ticks)
+	next, _ = m.Update(press(tea.KeyTab))
+	m = next.(Model)
+	if qRev() <= rev {
+		t.Fatalf("step change did not increment question revision: %d", qRev())
+	}
+	if len(ticks) <= prevTicks {
+		t.Fatalf("expected debounce tick on step change")
+	}
+
+	rev = qRev()
+	prevTicks = len(ticks)
+	m = typeText(t, m, "x")
+	if qRev() <= rev {
+		t.Fatalf("custom input did not increment question revision: %d", qRev())
+	}
+	if len(ticks) <= prevTicks {
+		t.Fatalf("expected debounce tick on custom input")
+	}
+
+	rev = qRev()
+	prevTicks = len(ticks)
+	next, _ = m.Update(clipboardImageMsg{path: attachPath, questionRequestID: "req_mut_q"})
+	m = next.(Model)
+	if qRev() <= rev {
+		t.Fatalf("attachment add did not increment question revision: %d", qRev())
+	}
+	if len(ticks) <= prevTicks {
+		t.Fatalf("expected debounce tick on attachment add")
+	}
+
+	next, _ = m.Update(press(tea.KeyBackspace))
+	m = next.(Model)
+	rev = qRev()
+	prevTicks = len(ticks)
+	next, _ = m.Update(press(tea.KeyBackspace))
+	m = next.(Model)
+	if qRev() <= rev {
+		t.Fatalf("attachment remove did not increment question revision: %d", qRev())
+	}
+	if len(ticks) <= prevTicks {
+		t.Fatalf("expected debounce tick on attachment remove")
+	}
+
+	savedModel, saveCmd := m.Update(ticks[len(ticks)-1])
+	m = runCmd(t, savedModel.(Model), saveCmd)
+	raw, err := os.ReadFile(draftsPath)
+	if err != nil {
+		t.Fatalf("ReadFile drafts.json: %v", err)
+	}
+	if !strings.Contains(string(raw), "req_mut_q") {
+		t.Fatalf("expected saved question draft in drafts.json, got:\n%s", string(raw))
+	}
+}
+
+func TestDraftStoreSaveSkipsLockWhenCleanAndEncodesOnlyDirtyEntries(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	store := newDraftStore(draftsPath)
+	clip := newClipboardStore(fakeClipboardReader{data: testPNGBytes(t)})
+	defer clip.close()
+
+	stagedImg, err := clip.stageImage(t.Context())
+	if err != nil {
+		t.Fatalf("stageImage: %v", err)
+	}
+	cleanDraft := composer.New(ui.Dark())
+	cleanDraft, err = cleanDraft.AttachFile(stagedImg)
+	if err != nil {
+		t.Fatalf("AttachFile: %v", err)
+	}
+
+	initialState := draftSnapshotState{
+		threads: map[domain.ThreadID]restore{
+			"thr_clean": {draft: cleanDraft.Draft()},
+			"thr_dirty": {draft: composer.Plain("before")},
+		},
+		questions: map[domain.RuntimeRequestID]dock.QuestionSnapshot{
+			"req_clean": {
+				ThreadID:  "thr_clean",
+				RequestID: "req_clean",
+				Step:      1,
+			},
+		},
+	}
+	if err := store.Save(initialState, draftDirtySet{all: true}, clip); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+
+	lockErr := config.WithLock(dir, func(string) error {
+		done := make(chan error, 1)
+		go func() {
+			done <- store.Save(initialState, draftDirtySet{}, clip)
+		}()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(2 * time.Second):
+			t.Fatal("draftStore.Save blocked on config.WithLock when no entries were dirty")
+			return nil
+		}
+	})
+	if lockErr != nil {
+		t.Fatalf("clean Save returned error: %v", lockErr)
+	}
+
+	promotedPath := store.promoted[stagedImg]
+	if promotedPath == "" {
+		t.Fatal("expected stagedImg to be promoted")
+	}
+	if err := os.Remove(promotedPath); err != nil {
+		t.Fatalf("Remove promotedPath: %v", err)
+	}
+
+	dirtyOnlyState := draftSnapshotState{
+		threads: map[domain.ThreadID]restore{
+			"thr_dirty": {draft: composer.Plain("after")},
+		},
+	}
+	dirtySet := draftDirtySet{
+		threads: map[domain.ThreadID]uint64{"thr_dirty": 1},
+	}
+	if err := store.Save(dirtyOnlyState, dirtySet, clip); err != nil {
+		t.Fatalf("dirty Save: %v", err)
+	}
+
+	if store.promoted[stagedImg] != promotedPath {
+		t.Fatalf("expected clean entry promotion cache untouched (no re-stat), got %q want %q", store.promoted[stagedImg], promotedPath)
+	}
+	raw, err := os.ReadFile(draftsPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var saved persistedDraftFile
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if _, ok := saved.Threads["thr_clean"]; !ok {
+		t.Fatal("expected clean thread thr_clean preserved")
+	}
+	if !strings.Contains(string(saved.Threads["thr_dirty"]), "after") {
+		t.Fatalf("expected thr_dirty updated, got %s", string(saved.Threads["thr_dirty"]))
+	}
+	if _, ok := saved.Questions["req_clean"]; !ok {
+		t.Fatal("expected clean question req_clean preserved")
+	}
+	attName, ok := store.attachmentName(promotedPath)
+	if !ok {
+		t.Fatalf("attachmentName(%q) failed", promotedPath)
+	}
+	if _, kept := store.previous.attachments[attName]; !kept {
+		t.Fatalf("expected clean thread attachment %q retained in previous.attachments", attName)
+	}
+}
+
+func TestDraftStoreGCAttachmentsUsesInMemoryPayloadAndPreservesOtherProcess(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	runDir := filepath.Join(dir, config.RunDirName)
+
+	store := newDraftStore(draftsPath)
+	if err := os.MkdirAll(store.attachmentsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	attA := "aaa111.png"
+	attB := "bbb222.png"
+	pathA := filepath.Join(store.attachmentsDir, attA)
+	pathB := filepath.Join(store.attachmentsDir, attB)
+	if err := os.WriteFile(pathA, testPNGBytes(t), 0o600); err != nil {
+		t.Fatalf("WriteFile A: %v", err)
+	}
+	if err := os.WriteFile(pathB, testPNGBytes(t), 0o600); err != nil {
+		t.Fatalf("WriteFile B: %v", err)
+	}
+
+	otherRaw, err := json.Marshal(persistedThreadDraft{
+		Draft: composer.DraftSnapshot{
+			Value:  "[Attached a.png]",
+			Pastes: []composer.PasteSnapshot{{At: 0, Label: "[Attached a.png]", File: pathA}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	payload, err := store.writeLocked(persistedDraftFile{
+		Version: draftFileVersion,
+		Threads: map[string]json.RawMessage{"thr_other": otherRaw},
+	}, runDir)
+	if err != nil {
+		t.Fatalf("writeLocked: %v", err)
+	}
+
+	if err := os.WriteFile(draftsPath, []byte(`{"version":1}`), 0o600); err != nil {
+		t.Fatalf("overwrite drafts.json: %v", err)
+	}
+
+	store.gcAttachmentsLocked(map[string]struct{}{attA: {}, attB: {}}, payload)
+
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("expected attA preserved via in-memory payload, err=%v", err)
+	}
+	if _, err := os.Stat(pathB); !os.IsNotExist(err) {
+		t.Fatalf("expected unreferenced attB deleted, err=%v", err)
+	}
+
+	clip := newClipboardStore(fakeClipboardReader{data: testPNGBytes(t)})
+	defer clip.close()
+	stagedImg, err := clip.stageImage(t.Context())
+	if err != nil {
+		t.Fatalf("stageImage: %v", err)
+	}
+	comp := composer.New(ui.Dark())
+	comp, err = comp.AttachFile(stagedImg)
+	if err != nil {
+		t.Fatalf("AttachFile: %v", err)
+	}
+
+	storeA := newDraftStore(draftsPath)
+	storeB := newDraftStore(draftsPath)
+	if err := storeA.Save(draftSnapshotState{
+		threads: map[domain.ThreadID]restore{"thr_other": {draft: comp.Draft()}},
+	}, draftDirtySet{threads: map[domain.ThreadID]uint64{"thr_other": 1}}, clip); err != nil {
+		t.Fatalf("storeA Save: %v", err)
+	}
+	if err := storeB.Save(draftSnapshotState{
+		threads: map[domain.ThreadID]restore{"thr_local": {draft: comp.Draft()}},
+	}, draftDirtySet{threads: map[domain.ThreadID]uint64{"thr_local": 1}}, clip); err != nil {
+		t.Fatalf("storeB Save: %v", err)
+	}
+	promoted := storeB.promoted[stagedImg]
+	if err := storeB.Save(draftSnapshotState{}, draftDirtySet{threads: map[domain.ThreadID]uint64{"thr_local": 2}}, clip); err != nil {
+		t.Fatalf("storeB clear Save: %v", err)
+	}
+	if _, err := os.Stat(promoted); err != nil {
+		t.Fatalf("expected attachment referenced by other process preserved, err=%v", err)
 	}
 }

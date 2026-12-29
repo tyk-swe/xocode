@@ -181,19 +181,22 @@ type Model struct {
 	version          string
 	homeDir          string
 
-	timeline      transcript.Model
-	composer      composer.Model
-	keys          *keymap.Registry
-	historyStore  *historyStore
-	draftStore    *draftStore
-	draftSaveSeq  uint64
-	promptHistory []historyEntry
-	diff          *diffScreen
-	commits       []checkpoint.GitCommitSummary
-	dialogs       []dialog.Dialog[intent]
-	chord         chord
-	chordID       int
-	after         func(time.Duration, tea.Msg) tea.Cmd
+	timeline            transcript.Model
+	composer            composer.Model
+	keys                *keymap.Registry
+	historyStore        *historyStore
+	draftStore          *draftStore
+	draftSaveSeq        uint64
+	draftDirtySeq       uint64
+	dirtyThreadDrafts   map[domain.ThreadID]uint64
+	dirtyQuestionDrafts map[domain.RuntimeRequestID]uint64
+	promptHistory       []historyEntry
+	diff                *diffScreen
+	commits             []checkpoint.GitCommitSummary
+	dialogs             []dialog.Dialog[intent]
+	chord               chord
+	chordID             int
+	after               func(time.Duration, tea.Msg) tea.Cmd
 
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
@@ -455,7 +458,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	var prevDraft draftTrackingState
-	if m.draftStore != nil {
+	trackDraft := m.draftStore != nil && !isDraftLifecycleMsg(msg)
+	if trackDraft {
 		prevDraft = m.captureDraftTracking()
 	}
 	next, cmd := m.dispatch(msg)
@@ -468,12 +472,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	updated, prompt := updated.syncPrompt()
 	var draftCmd tea.Cmd
-	if updated.draftStore != nil {
-		switch msg.(type) {
-		case draftsLoadedMsg, draftsSavedMsg, draftSaveTickMsg:
-		default:
-			updated, draftCmd = updated.syncDraftPersistence(prevDraft)
-		}
+	if updated.draftStore != nil && trackDraft {
+		updated, draftCmd = updated.syncDraftPersistence(prevDraft)
 	}
 	updated, search := updated.syncSearch()
 	updated, refs := updated.syncReferences()
@@ -520,8 +520,11 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.draftSaveSeq {
 			return m, nil
 		}
-		return m, m.saveDraftsCmd()
+		return m.saveDraftsCmd()
 	case draftsSavedMsg:
+		if msg.err == nil {
+			m = m.clearSavedDirtyDrafts(msg)
+		}
 		return m, nil
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
@@ -1147,7 +1150,11 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 				if len(skipped) > 0 {
 					droppedDraftToast = m.setToast(toastWarn, missingDraftAttachmentsNotice(skipped))
 				}
-				m = m.withComposer(m.composer.Restore(cleanDraft))
+				m.composer = m.composer.Restore(cleanDraft)
+				m.recalculateLayout()
+				if len(skipped) > 0 {
+					m = m.markThreadDraftDirty(proj.Thread.ID)
+				}
 				m.freshContext = saved.freshContext
 				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
 			} else {

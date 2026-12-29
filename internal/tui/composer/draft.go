@@ -686,6 +686,7 @@ func adjustCursorForReplacement(cursor, start, oldEnd, newLen int) int {
 }
 
 func (m Model) replaceWithCursor(value string, pastes []paste, cursor int) Model {
+	changed := m.synced != value || !slices.Equal(m.pastes, pastes)
 	m.input.SetValue(value)
 	m.input.MoveToEnd()
 	if cursor >= 0 && cursor < len(value) {
@@ -694,6 +695,10 @@ func (m Model) replaceWithCursor(value string, pastes []paste, cursor int) Model
 		}
 	}
 	m.pastes, m.synced, m.syncedCursor = pastes, value, cursor
+	m.nonEmpty = strings.TrimSpace(value) != ""
+	if changed {
+		m.revision++
+	}
 	return m.sync()
 }
 
@@ -717,6 +722,7 @@ func (m Model) insertPaste(added paste) Model {
 		failed:      added.failed,
 		tempPath:    added.tempPath,
 	})
+	m.revision++
 	return m
 }
 

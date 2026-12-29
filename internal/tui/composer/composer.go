@@ -42,6 +42,8 @@ type Model struct {
 	recallDraft    Draft
 	recallQuery    string
 	stashes        []Draft
+	revision       uint64
+	nonEmpty       bool
 }
 
 func New(palette ui.Palette) Model {
@@ -134,7 +136,21 @@ func (m Model) Value() string {
 }
 
 func (m Model) Empty() bool {
-	return strings.TrimSpace(m.input.Value()) == ""
+	return !m.nonEmpty
+}
+
+func (m Model) Revision() uint64 {
+	return m.revision
+}
+
+func (m Model) FileCount() int {
+	count := 0
+	for _, p := range m.pastes {
+		if p.file != "" {
+			count++
+		}
+	}
+	return count
 }
 
 func (m Model) SetValue(value string) Model {
@@ -146,9 +162,14 @@ func (m Model) Reset() Model {
 }
 
 func (m Model) replace(draft Draft) Model {
+	changed := m.synced != draft.value || !slices.Equal(m.pastes, draft.pastes)
 	m.input.SetValue(draft.value)
 	m.input.MoveToEnd()
 	m.pastes, m.synced, m.syncedCursor = draft.pastes, draft.value, len(draft.value)
+	m.nonEmpty = strings.TrimSpace(draft.value) != ""
+	if changed {
+		m.revision++
+	}
 	return m.sync()
 }
 

@@ -142,6 +142,9 @@ func (m Model) updateComposer(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 func (m Model) withComposer(next composer.Model) Model {
+	if next.Revision() != m.composer.Revision() && m.activeThreadID != "" {
+		m = m.markThreadDraftDirty(m.activeThreadID)
+	}
 	m.composer = next
 	m.recalculateLayout()
 	return m

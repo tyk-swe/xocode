@@ -335,6 +335,9 @@ func (m Model) saveQuestion(q dock.Question) Model {
 	if m.activeProj == nil || !slices.ContainsFunc(m.activeProj.RuntimeRequests, func(req domain.RuntimeRequest) bool {
 		return req.ID == id && req.Status == domain.RuntimeRequestPending
 	}) {
+		if q.HasDraft() {
+			m = m.markQuestionDraftDirty(id)
+		}
 		return m
 	}
 	if len(m.savedQuestionDrafts) > 0 {
@@ -358,7 +361,7 @@ func (m Model) withoutQuestionDraft(id domain.RuntimeRequestID) Model {
 		m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
 		delete(m.savedQuestionDrafts, id)
 	}
-	return m
+	return m.markQuestionDraftDirty(id)
 }
 
 func (m Model) leaveThread() Model {
@@ -370,13 +373,15 @@ func (m Model) leaveThread() Model {
 		m = m.saveQuestion(q)
 	}
 	if !saved.draft.Empty() || saved.freshContext || saved.editingRun != "" {
-		m = m.withThreadDraft(m.activeThreadID, saved)
+		m = m.setThreadDraft(m.activeThreadID, saved)
 	} else if m.activeProj != nil {
 		m = m.withoutThreadDraft(m.activeThreadID)
 	}
 	m.prompt = nil
 	m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
-	return m.withComposer(m.composer.Reset())
+	m.composer = m.composer.Reset()
+	m.recalculateLayout()
+	return m
 }
 
 func (m Model) discardThreadDraft(threadID domain.ThreadID) (Model, tea.Cmd) {
@@ -384,11 +389,11 @@ func (m Model) discardThreadDraft(threadID domain.ThreadID) (Model, tea.Cmd) {
 	if !ok {
 		return m, nil
 	}
-	m = m.withoutThreadDraft(threadID)
+	m = m.withoutThreadDraft(threadID).markThreadDraftDirty(threadID)
 	return m, m.deleteTempSecretsCmd(saved.draft.TempSecretPaths())
 }
 
-func (m Model) withThreadDraft(threadID domain.ThreadID, draft restore) Model {
+func (m Model) setThreadDraft(threadID domain.ThreadID, draft restore) Model {
 	next := make(map[domain.ThreadID]restore, len(m.threadDrafts)+1)
 	for k, v := range m.threadDrafts {
 		next[k] = v
@@ -396,6 +401,10 @@ func (m Model) withThreadDraft(threadID domain.ThreadID, draft restore) Model {
 	next[threadID] = draft
 	m.threadDrafts = next
 	return m
+}
+
+func (m Model) withThreadDraft(threadID domain.ThreadID, draft restore) Model {
+	return m.setThreadDraft(threadID, draft).markThreadDraftDirty(threadID)
 }
 
 func (m Model) withoutThreadDraft(threadID domain.ThreadID) Model {

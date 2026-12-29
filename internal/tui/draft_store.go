@@ -57,14 +57,44 @@ type draftSaveTickMsg struct {
 	seq uint64
 }
 
+type draftDirtySet struct {
+	threads   map[domain.ThreadID]uint64
+	questions map[domain.RuntimeRequestID]uint64
+	all       bool
+}
+
+func (d draftDirtySet) empty() bool {
+	return !d.all && len(d.threads) == 0 && len(d.questions) == 0
+}
+
+func (d draftDirtySet) hasThread(id domain.ThreadID) bool {
+	if d.all {
+		return true
+	}
+	_, ok := d.threads[id]
+	return ok
+}
+
+func (d draftDirtySet) hasQuestion(id domain.RuntimeRequestID) bool {
+	if d.all {
+		return true
+	}
+	_, ok := d.questions[id]
+	return ok
+}
+
 type draftsSavedMsg struct {
-	err error
+	threads   map[domain.ThreadID]uint64
+	questions map[domain.RuntimeRequestID]uint64
+	err       error
 }
 
 type localDrafts struct {
-	threads     map[string]json.RawMessage
-	questions   map[string]json.RawMessage
-	attachments map[string]struct{}
+	threads             map[string]json.RawMessage
+	questions           map[string]json.RawMessage
+	threadAttachments   map[string][]string
+	questionAttachments map[string][]string
+	attachments         map[string]struct{}
 }
 
 type draftStore struct {
@@ -146,7 +176,7 @@ func (s *draftStore) Load() (map[domain.ThreadID]restore, map[domain.RuntimeRequ
 		dropped = append(dropped, skipped...)
 		questions[domain.RuntimeRequestID(id)] = cleanSnap
 	}
-	previous, err := s.encodeLocked(draftSnapshotState{threads: threads, questions: questions}, nil)
+	previous, err := s.encodeLocked(draftSnapshotState{threads: threads, questions: questions}, draftDirtySet{all: true}, nil)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -197,23 +227,53 @@ func decodeQuestionDraftEntry(id string, raw json.RawMessage) (dock.QuestionSnap
 	return snap, true
 }
 
-func (s *draftStore) encodeLocked(state draftSnapshotState, clipboard *clipboardStore) (localDrafts, error) {
+func (s *draftStore) encodeLocked(state draftSnapshotState, dirty draftDirtySet, clipboard *clipboardStore) (localDrafts, error) {
 	file := localDrafts{
-		attachments: make(map[string]struct{}),
-		threads:     make(map[string]json.RawMessage, len(state.threads)),
-		questions:   make(map[string]json.RawMessage, len(state.questions)),
+		attachments:         make(map[string]struct{}),
+		threads:             make(map[string]json.RawMessage, len(s.previous.threads)+len(state.threads)),
+		questions:           make(map[string]json.RawMessage, len(s.previous.questions)+len(state.questions)),
+		threadAttachments:   make(map[string][]string, len(s.previous.threadAttachments)),
+		questionAttachments: make(map[string][]string, len(s.previous.questionAttachments)),
 	}
-	promote := func(path string) string {
-		promoted := s.promoteAttachmentLocked(path, clipboard)
-		if name, ok := s.attachmentName(promoted); ok {
+	addAttachmentRefs := func(dst map[string][]string, id string, names []string) {
+		if len(names) == 0 {
+			return
+		}
+		dst[id] = names
+		for _, name := range names {
 			file.attachments[name] = struct{}{}
 		}
-		return promoted
 	}
-	for threadID, r := range state.threads {
+	if !dirty.all {
+		for id, raw := range s.previous.threads {
+			if dirty.hasThread(domain.ThreadID(id)) {
+				continue
+			}
+			file.threads[id] = raw
+			addAttachmentRefs(file.threadAttachments, id, s.previous.threadAttachments[id])
+		}
+		for id, raw := range s.previous.questions {
+			if dirty.hasQuestion(domain.RuntimeRequestID(id)) {
+				continue
+			}
+			file.questions[id] = raw
+			addAttachmentRefs(file.questionAttachments, id, s.previous.questionAttachments[id])
+		}
+	}
+
+	encodeThread := func(threadID domain.ThreadID, r restore) error {
 		clean := r.draft.WithoutRedacted()
 		if threadID == "" || (clean.Empty() && !r.freshContext && r.editingRun == "") {
-			continue
+			return nil
+		}
+		var refs []string
+		promote := func(path string) string {
+			promoted := s.promoteAttachmentLocked(path, clipboard)
+			if name, ok := s.attachmentName(promoted); ok {
+				refs = append(refs, name)
+				file.attachments[name] = struct{}{}
+			}
+			return promoted
 		}
 		encoded, err := json.Marshal(persistedThreadDraft{
 			Draft:                clean.RemapFiles(promote).Snapshot(),
@@ -222,19 +282,72 @@ func (s *draftStore) encodeLocked(state draftSnapshotState, clipboard *clipboard
 			EditingAttachmentIDs: r.editingAttachmentIDs,
 		})
 		if err != nil {
-			return localDrafts{}, err
+			return err
 		}
-		file.threads[string(threadID)] = encoded
+		id := string(threadID)
+		file.threads[id] = encoded
+		if len(refs) > 0 {
+			file.threadAttachments[id] = refs
+		}
+		return nil
 	}
-	for reqID, snap := range state.questions {
+
+	encodeQuestion := func(reqID domain.RuntimeRequestID, snap dock.QuestionSnapshot) error {
 		if reqID == "" {
-			continue
+			return nil
+		}
+		var refs []string
+		promote := func(path string) string {
+			promoted := s.promoteAttachmentLocked(path, clipboard)
+			if name, ok := s.attachmentName(promoted); ok {
+				refs = append(refs, name)
+				file.attachments[name] = struct{}{}
+			}
+			return promoted
 		}
 		encoded, err := json.Marshal(snap.RemapAttachments(promote))
 		if err != nil {
+			return err
+		}
+		id := string(reqID)
+		file.questions[id] = encoded
+		if len(refs) > 0 {
+			file.questionAttachments[id] = refs
+		}
+		return nil
+	}
+
+	if dirty.all {
+		for threadID, r := range state.threads {
+			if err := encodeThread(threadID, r); err != nil {
+				return localDrafts{}, err
+			}
+		}
+		for reqID, snap := range state.questions {
+			if err := encodeQuestion(reqID, snap); err != nil {
+				return localDrafts{}, err
+			}
+		}
+		return file, nil
+	}
+
+	for threadID := range dirty.threads {
+		r, exists := state.threads[threadID]
+		if !exists {
+			continue
+		}
+		if err := encodeThread(threadID, r); err != nil {
 			return localDrafts{}, err
 		}
-		file.questions[string(reqID)] = encoded
+	}
+	for reqID := range dirty.questions {
+		snap, exists := state.questions[reqID]
+		if !exists {
+			continue
+		}
+		if err := encodeQuestion(reqID, snap); err != nil {
+			return localDrafts{}, err
+		}
 	}
 	return file, nil
 }
@@ -255,12 +368,15 @@ func mergeDraftEntries(disk, previous, local map[string]json.RawMessage) map[str
 	return merged
 }
 
-func (s *draftStore) Save(state draftSnapshotState, clipboard *clipboardStore) error {
+func (s *draftStore) Save(state draftSnapshotState, dirty draftDirtySet, clipboard *clipboardStore) error {
+	if dirty.empty() {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return config.WithLock(filepath.Dir(s.path), func(home string) error {
-		local, err := s.encodeLocked(state, clipboard)
+		local, err := s.encodeLocked(state, dirty, clipboard)
 		if err != nil {
 			return err
 		}
@@ -277,28 +393,33 @@ func (s *draftStore) Save(state draftSnapshotState, clipboard *clipboardStore) e
 			Threads:   mergeDraftEntries(disk.Threads, s.previous.threads, local.threads),
 			Questions: mergeDraftEntries(disk.Questions, s.previous.questions, local.questions),
 		}
-		if err := s.writeLocked(merged, filepath.Join(home, config.RunDirName)); err != nil {
+		payload, err := s.writeLocked(merged, filepath.Join(home, config.RunDirName))
+		if err != nil {
 			return err
 		}
 		candidates := s.previous.attachments
 		s.previous = local
-		s.gcAttachmentsLocked(candidates)
+		s.gcAttachmentsLocked(candidates, payload)
 		return nil
 	})
 }
 
-func (s *draftStore) writeLocked(file persistedDraftFile, tempDir string) error {
+func (s *draftStore) writeLocked(file persistedDraftFile, tempDir string) ([]byte, error) {
 	if len(file.Threads) == 0 && len(file.Questions) == 0 {
 		if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return nil, err
 		}
-		return nil
+		return []byte{}, nil
 	}
 	payload, err := json.MarshalIndent(file, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return writeFileAtomically(s.path, append(payload, '\n'), tempDir)
+	payload = append(payload, '\n')
+	if err := writeFileAtomically(s.path, payload, tempDir); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 func (s *draftStore) Pin(paths []string) {
@@ -341,7 +462,7 @@ func (s *draftStore) Unpin(paths []string) {
 		return
 	}
 	_ = config.WithLock(filepath.Dir(s.path), func(string) error {
-		s.gcAttachmentsLocked(released)
+		s.gcAttachmentsLocked(released, nil)
 		return nil
 	})
 }
@@ -396,13 +517,17 @@ func (s *draftStore) attachmentName(path string) (string, bool) {
 	return rel, true
 }
 
-func (s *draftStore) gcAttachmentsLocked(candidates map[string]struct{}) {
+func (s *draftStore) gcAttachmentsLocked(candidates map[string]struct{}, payload []byte) {
 	if len(candidates) == 0 {
 		return
 	}
-	data, err := os.ReadFile(s.path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return
+	data := payload
+	if data == nil {
+		var err error
+		data, err = os.ReadFile(s.path)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return
+		}
 	}
 	for name := range candidates {
 		if _, kept := s.previous.attachments[name]; kept || s.pinned[name] > 0 || bytes.Contains(data, []byte(name)) {
@@ -458,36 +583,133 @@ func isRegularReadableFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func (m Model) draftSnapshot() draftSnapshotState {
-	threads := make(map[domain.ThreadID]restore, len(m.threadDrafts)+1)
-	maps.Copy(threads, m.threadDrafts)
-	if m.activeThreadID != "" {
-		active := restore{
-			draft:                m.composer.Draft(),
-			freshContext:         m.freshContext,
-			editingRun:           m.editingQueuedRunID,
-			editingAttachmentIDs: slices.Clone(m.editingAttachmentIDs),
+func isDraftLifecycleMsg(msg tea.Msg) bool {
+	switch msg.(type) {
+	case draftsLoadedMsg, draftsSavedMsg, draftSaveTickMsg:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m Model) markThreadDraftDirty(id domain.ThreadID) Model {
+	if id == "" {
+		return m
+	}
+	m.draftDirtySeq++
+	next := make(map[domain.ThreadID]uint64, len(m.dirtyThreadDrafts)+1)
+	maps.Copy(next, m.dirtyThreadDrafts)
+	next[id] = m.draftDirtySeq
+	m.dirtyThreadDrafts = next
+	return m
+}
+
+func (m Model) markQuestionDraftDirty(id domain.RuntimeRequestID) Model {
+	if id == "" {
+		return m
+	}
+	m.draftDirtySeq++
+	next := make(map[domain.RuntimeRequestID]uint64, len(m.dirtyQuestionDrafts)+1)
+	maps.Copy(next, m.dirtyQuestionDrafts)
+	next[id] = m.draftDirtySeq
+	m.dirtyQuestionDrafts = next
+	return m
+}
+
+func (m Model) clearSavedDirtyDrafts(msg draftsSavedMsg) Model {
+	if len(msg.threads) > 0 && len(m.dirtyThreadDrafts) > 0 {
+		next := make(map[domain.ThreadID]uint64, len(m.dirtyThreadDrafts))
+		for id, seq := range m.dirtyThreadDrafts {
+			if savedSeq, ok := msg.threads[id]; !ok || savedSeq != seq {
+				next[id] = seq
+			}
 		}
-		if !active.draft.Empty() || active.freshContext || active.editingRun != "" {
-			threads[m.activeThreadID] = active
-		} else if m.activeProj != nil {
-			delete(threads, m.activeThreadID)
+		if len(next) == 0 {
+			m.dirtyThreadDrafts = nil
+		} else {
+			m.dirtyThreadDrafts = next
+		}
+	}
+	if len(msg.questions) > 0 && len(m.dirtyQuestionDrafts) > 0 {
+		next := make(map[domain.RuntimeRequestID]uint64, len(m.dirtyQuestionDrafts))
+		for id, seq := range m.dirtyQuestionDrafts {
+			if savedSeq, ok := msg.questions[id]; !ok || savedSeq != seq {
+				next[id] = seq
+			}
+		}
+		if len(next) == 0 {
+			m.dirtyQuestionDrafts = nil
+		} else {
+			m.dirtyQuestionDrafts = next
+		}
+	}
+	return m
+}
+
+func (m Model) dirtyDrafts() draftDirtySet {
+	return draftDirtySet{
+		threads:   maps.Clone(m.dirtyThreadDrafts),
+		questions: maps.Clone(m.dirtyQuestionDrafts),
+	}
+}
+
+func (m Model) draftSnapshot(dirty draftDirtySet) draftSnapshotState {
+	var threads map[domain.ThreadID]restore
+	if len(dirty.threads) > 0 {
+		threads = make(map[domain.ThreadID]restore, len(dirty.threads))
+		for id := range dirty.threads {
+			if id == "" {
+				continue
+			}
+			if id == m.activeThreadID {
+				active := restore{
+					draft:                m.composer.Draft(),
+					freshContext:         m.freshContext,
+					editingRun:           m.editingQueuedRunID,
+					editingAttachmentIDs: slices.Clone(m.editingAttachmentIDs),
+				}
+				if !active.draft.Empty() || active.freshContext || active.editingRun != "" {
+					threads[id] = active
+				} else if m.activeProj == nil {
+					if saved, ok := m.threadDrafts[id]; ok {
+						threads[id] = saved
+					}
+				}
+				continue
+			}
+			if saved, ok := m.threadDrafts[id]; ok {
+				threads[id] = saved
+			}
 		}
 	}
 
-	questions := make(map[domain.RuntimeRequestID]dock.QuestionSnapshot, len(m.savedQuestionDrafts)+len(m.questionDrafts)+1)
-	maps.Copy(questions, m.savedQuestionDrafts)
-	for id, q := range m.questionDrafts {
-		if q.HasDraft() {
-			questions[id] = q.Snapshot()
+	var questions map[domain.RuntimeRequestID]dock.QuestionSnapshot
+	if len(dirty.questions) > 0 {
+		questions = make(map[domain.RuntimeRequestID]dock.QuestionSnapshot, len(dirty.questions))
+		activeQ, hasActiveQ := m.prompt.(dock.Question)
+		var activeQID domain.RuntimeRequestID
+		if hasActiveQ {
+			activeQID = domain.RuntimeRequestID(activeQ.Key())
 		}
-	}
-	if q, ok := m.prompt.(dock.Question); ok {
-		id := domain.RuntimeRequestID(q.Key())
-		if q.HasDraft() {
-			questions[id] = q.Snapshot()
-		} else {
-			delete(questions, id)
+		for id := range dirty.questions {
+			if id == "" {
+				continue
+			}
+			if hasActiveQ && id == activeQID {
+				if activeQ.HasDraft() {
+					questions[id] = activeQ.Snapshot()
+				}
+				continue
+			}
+			if q, ok := m.questionDrafts[id]; ok {
+				if q.HasDraft() {
+					questions[id] = q.Snapshot()
+				}
+				continue
+			}
+			if snap, ok := m.savedQuestionDrafts[id]; ok {
+				questions[id] = snap
+			}
 		}
 	}
 
@@ -510,15 +732,23 @@ func (m Model) loadDraftsCmd() tea.Cmd {
 	}
 }
 
-func (m Model) saveDraftsCmd() tea.Cmd {
+func (m Model) saveDraftsCmd() (Model, tea.Cmd) {
 	if m.draftStore == nil {
-		return nil
+		return m, nil
+	}
+	dirty := m.dirtyDrafts()
+	if dirty.empty() {
+		return m, nil
 	}
 	store := m.draftStore
 	clipboard := m.clipboard
-	snap := m.draftSnapshot()
-	return func() tea.Msg {
-		return draftsSavedMsg{err: store.Save(snap, clipboard)}
+	snap := m.draftSnapshot(dirty)
+	return m, func() tea.Msg {
+		return draftsSavedMsg{
+			threads:   dirty.threads,
+			questions: dirty.questions,
+			err:       store.Save(snap, dirty, clipboard),
+		}
 	}
 }
 
@@ -534,7 +764,11 @@ func (m Model) flushDraftsNow() {
 	if m.draftStore == nil {
 		return
 	}
-	_ = m.draftStore.Save(m.draftSnapshot(), m.clipboard)
+	dirty := m.dirtyDrafts()
+	if dirty.empty() {
+		return
+	}
+	_ = m.draftStore.Save(m.draftSnapshot(dirty), dirty, m.clipboard)
 }
 
 func (m Model) applyDraftsLoaded(msg draftsLoadedMsg) (Model, tea.Cmd) {
@@ -560,7 +794,8 @@ func (m Model) applyDraftsLoaded(msg draftsLoadedMsg) (Model, tea.Cmd) {
 		if saved, ok := m.threadDrafts[m.activeThreadID]; ok {
 			if m.composer.Empty() && !m.freshContext && m.editingQueuedRunID == "" {
 				m = m.withoutThreadDraft(m.activeThreadID)
-				m = m.withComposer(m.composer.Restore(saved.draft))
+				m.composer = m.composer.Restore(saved.draft)
+				m.recalculateLayout()
 				m.freshContext = saved.freshContext
 				m.editingQueuedRunID = saved.editingRun
 				m.editingAttachmentIDs = slices.Clone(saved.editingAttachmentIDs)
@@ -606,7 +841,7 @@ func flattenAttachmentMap(attachments map[string][]string) []string {
 
 type draftTrackingState struct {
 	threadID      domain.ThreadID
-	composerVal   string
+	composerRev   uint64
 	composerFiles int
 	composerEmpty bool
 	freshContext  bool
@@ -614,14 +849,14 @@ type draftTrackingState struct {
 	threadCount   int
 	hasActiveQ    bool
 	activeQKey    string
-	activeQSnap   dock.QuestionSnapshot
+	activeQRev    uint64
 }
 
 func (m Model) captureDraftTracking() draftTrackingState {
 	state := draftTrackingState{
 		threadID:      m.activeThreadID,
-		composerVal:   m.composer.Value(),
-		composerFiles: len(m.composer.Draft().Files()),
+		composerRev:   m.composer.Revision(),
+		composerFiles: m.composer.FileCount(),
 		composerEmpty: m.composer.Empty(),
 		freshContext:  m.freshContext,
 		editingRunID:  m.editingQueuedRunID,
@@ -630,7 +865,7 @@ func (m Model) captureDraftTracking() draftTrackingState {
 	if q, ok := m.prompt.(dock.Question); ok {
 		state.hasActiveQ = true
 		state.activeQKey = q.Key()
-		state.activeQSnap = q.Snapshot()
+		state.activeQRev = q.Revision()
 	}
 	return state
 }
@@ -638,25 +873,33 @@ func (m Model) captureDraftTracking() draftTrackingState {
 func (m Model) syncDraftPersistence(prev draftTrackingState) (Model, tea.Cmd) {
 	next := m.captureDraftTracking()
 
+	sameThread := prev.threadID == next.threadID && next.threadID != ""
 	leftThread := prev.threadID != "" && prev.threadID != next.threadID
-	clearedActive := prev.threadID == next.threadID && next.threadID != "" &&
+	clearedActive := sameThread &&
 		((!prev.composerEmpty && next.composerEmpty) ||
 			(prev.freshContext && !next.freshContext) ||
 			(prev.editingRunID != "" && next.editingRunID == ""))
 	leftQuestion := prev.hasActiveQ && (!next.hasActiveQ || prev.activeQKey != next.activeQKey)
 	stashedThread := prev.threadCount < next.threadCount && prev.threadID == next.threadID
 
-	if leftThread || clearedActive || leftQuestion || stashedThread {
-		m.draftSaveSeq++
-		return m, m.saveDraftsCmd()
-	}
-
-	editedComposer := next.threadID != "" &&
-		(prev.composerVal != next.composerVal ||
+	editedComposer := sameThread &&
+		(prev.composerRev != next.composerRev ||
 			prev.composerFiles != next.composerFiles ||
 			prev.freshContext != next.freshContext ||
 			prev.editingRunID != next.editingRunID)
-	editedQuestion := next.hasActiveQ && prev.hasActiveQ && prev.activeQKey == next.activeQKey && !prev.activeQSnap.Equal(next.activeQSnap)
+	editedQuestion := next.hasActiveQ && prev.hasActiveQ && prev.activeQKey == next.activeQKey && prev.activeQRev != next.activeQRev
+
+	if clearedActive || editedComposer {
+		m = m.markThreadDraftDirty(next.threadID)
+	}
+	if editedQuestion {
+		m = m.markQuestionDraftDirty(domain.RuntimeRequestID(next.activeQKey))
+	}
+
+	if leftThread || clearedActive || leftQuestion || stashedThread {
+		m.draftSaveSeq++
+		return m.saveDraftsCmd()
+	}
 
 	if editedComposer || editedQuestion {
 		return m.scheduleDraftSave()

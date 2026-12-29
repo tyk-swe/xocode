@@ -182,6 +182,10 @@ func (m Model) Complete() Model {
 
 func (m Model) sync() Model {
 	value, cursor := m.input.Value(), m.cursorOffset()
+	if value != m.synced {
+		m.revision++
+		m.nonEmpty = strings.TrimSpace(value) != ""
+	}
 	m.pastes = trackPastes(m.pastes, m.synced, value, min(m.syncedCursor, cursor))
 	m.synced, m.syncedCursor = value, cursor
 	previous := m.popup
