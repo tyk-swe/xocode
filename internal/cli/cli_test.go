@@ -3980,7 +3980,7 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 		printedCommand(t, ctx, &errOut, done, string(req1)+" --decision accept")
 
 		withReq2 := orchestrator.CloneProjection(waiting)
-		withReq2.RuntimeRequests = append(withReq2.RuntimeRequests, domain.RuntimeRequest{
+		withReq2.RuntimeRequests = append([]domain.RuntimeRequest{{
 			ID:        req2,
 			ThreadID:  threadID,
 			RunID:     waiting.RuntimeRequests[0].RunID,
@@ -3988,7 +3988,7 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 			Status:    domain.RuntimeRequestPending,
 			Prompt:    "Missed approval?",
 			CreatedAt: time.Now().UTC(),
-		})
+		}}, withReq2.RuntimeRequests...)
 		check.NoError(t, owner.Store().Projections().Upsert(ctx, withReq2, 999), "Upsert req2")
 
 		streamCh <- tui.Event{Type: tui.EventResync}
@@ -4098,6 +4098,379 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 
 		watchCancel()
 		<-done
+	})
+}
+
+func startFakeRPCServer(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
+	home := t.TempDir()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	parsed, err := url.Parse(srv.URL)
+	check.NoError(t, err, "parse fake rpc url")
+	port, err := strconv.Atoi(parsed.Port())
+	check.NoError(t, err, "parse fake rpc port")
+
+	ep := rpc.Endpoint{
+		Host:    "127.0.0.1",
+		Scheme:  "http",
+		Port:    port,
+		Token:   "test-token",
+		Version: rpc.Version,
+	}
+	epPath := rpc.RunPath(home, "server.json")
+	check.NoError(t, os.MkdirAll(filepath.Dir(epPath), 0o700), "mkdir fake rpc run dir")
+	encoded, err := json.Marshal(ep)
+	check.NoError(t, err, "marshal fake rpc server.json")
+	check.NoError(t, os.WriteFile(epPath, encoded, 0o600), "write fake rpc server.json")
+	return home
+}
+
+func writeRPCValue[T any](w http.ResponseWriter, value T) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rpc.Response[T]{Value: value})
+}
+
+func recordMaxAtomic(maxVal *atomic.Int64, current int64) {
+	for {
+		prev := maxVal.Load()
+		if current <= prev || maxVal.CompareAndSwap(prev, current) {
+			return
+		}
+	}
+}
+
+func TestWorkflowWatchAndPendingRequestsGetThreadOptimization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("watchWorkflowExec skips terminal steps, deduplicates active threads, and fetches concurrently within cap", func(t *testing.T) {
+		t.Parallel()
+
+		runID := domain.WorkflowRunID("wfr_opt_steps")
+		termCompleted := domain.ThreadID("thr-term-completed")
+		termFailed := domain.ThreadID("thr-term-failed")
+		termSkipped := domain.ThreadID("thr-term-skipped")
+		termCancelled := domain.ThreadID("thr-term-cancelled")
+		sharedActive := domain.ThreadID("thr-shared-active")
+		dupActive := domain.ThreadID("thr-dup-active")
+
+		steps := []domain.WorkflowStep{
+			{ID: "s-term-completed", WorkflowRunID: runID, Name: "completed", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepCompleted, ThreadID: &termCompleted},
+			{ID: "s-term-failed", WorkflowRunID: runID, Name: "failed", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepFailed, ThreadID: &termFailed},
+			{ID: "s-term-skipped", WorkflowRunID: runID, Name: "skipped", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepSkipped, ThreadID: &termSkipped},
+			{ID: "s-term-cancelled", WorkflowRunID: runID, Name: "cancelled", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepCancelled, ThreadID: &termCancelled},
+			{ID: "s-shared-term", WorkflowRunID: runID, Name: "shared-term", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepCompleted, ThreadID: &sharedActive},
+			{ID: "s-shared-active", WorkflowRunID: runID, Name: "shared-active", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepRunning, ThreadID: &sharedActive},
+			{ID: "s-dup-1", WorkflowRunID: runID, Name: "dup-1", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepRunning, ThreadID: &dupActive},
+			{ID: "s-dup-2", WorkflowRunID: runID, Name: "dup-2", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepWaiting, ThreadID: &dupActive},
+		}
+		activeIDs := []domain.ThreadID{sharedActive, dupActive}
+		for i := range 10 {
+			id := domain.ThreadID(fmt.Sprintf("thr-active-%d", i))
+			activeIDs = append(activeIDs, id)
+			steps = append(steps, domain.WorkflowStep{
+				ID:            domain.WorkflowStepID(fmt.Sprintf("s-active-%d", i)),
+				WorkflowRunID: runID,
+				Name:          fmt.Sprintf("active-%d", i),
+				Kind:          domain.WorkflowStepAgent,
+				Status:        domain.WorkflowStepRunning,
+				ThreadID:      &id,
+			})
+		}
+
+		detail := workflow.RunDetail{
+			Run:   domain.WorkflowRun{ID: runID, WorkflowName: "multi-step", Status: domain.WorkflowRunRunning},
+			Steps: steps,
+		}
+
+		var mu sync.Mutex
+		getCounts := map[domain.ThreadID]int{}
+		var inFlight, maxInFlight atomic.Int64
+
+		statusPath := fmt.Sprintf("/v%d/status", rpc.Version)
+		eventsPath := fmt.Sprintf("/v%d/events", rpc.Version)
+		workflowRunPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.WorkflowRun)
+		resumePath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ResumeWorkflow)
+		getThreadPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.GetThread)
+		listThreadsPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ListThreads)
+
+		fakeHome := startFakeRPCServer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case statusPath:
+				writeRPCValue(w, rpc.Empty{})
+			case eventsPath:
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.WriteHeader(http.StatusOK)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+			case workflowRunPath:
+				writeRPCValue(w, rpc.Pair[workflow.RunDetail, bool]{First: detail, Second: true})
+			case listThreadsPath:
+				writeRPCValue(w, []domain.ThreadShell{})
+			case getThreadPath:
+				var id domain.ThreadID
+				_ = json.NewDecoder(r.Body).Decode(&id)
+				cur := inFlight.Add(1)
+				recordMaxAtomic(&maxInFlight, cur)
+				time.Sleep(40 * time.Millisecond)
+				inFlight.Add(-1)
+
+				mu.Lock()
+				getCounts[id]++
+				mu.Unlock()
+
+				proj := domain.ThreadProjection{
+					Thread: domain.AppThread{ID: id},
+					TurnItems: []domain.TurnItem{{
+						ID:      domain.TurnItemID("item-" + string(id)),
+						Type:    domain.TurnItemCommandExecution,
+						Status:  domain.TurnItemStatusCompleted,
+						Command: "echo hi",
+					}},
+				}
+				writeRPCValue(w, rpc.Pair[domain.ThreadProjection, bool]{First: proj, Second: true})
+			case resumePath:
+				writeRPCValue(w, domain.WorkflowRun{ID: runID, WorkflowName: "multi-step", Status: domain.WorkflowRunCompleted})
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		var out, errOut bytes.Buffer
+		check.NoError(t, executeCLI(ctx, fakeHome, nil, &out, &errOut, "workflow", "resume", string(runID)), "workflow resume")
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, skipped := range []domain.ThreadID{termCompleted, termFailed, termSkipped, termCancelled} {
+			if got := getCounts[skipped]; got != 0 {
+				t.Fatalf("expected 0 GetThread calls for terminal thread %s, got %d", skipped, got)
+			}
+		}
+		for _, active := range activeIDs {
+			if got := getCounts[active]; got != 1 {
+				t.Fatalf("expected 1 GetThread call for active thread %s, got %d", active, got)
+			}
+		}
+		if len(getCounts) != len(activeIDs) {
+			t.Fatalf("expected %d unique GetThread calls, got %d (%v)", len(activeIDs), len(getCounts), getCounts)
+		}
+		if got := maxInFlight.Load(); got < 2 || got > 8 {
+			t.Fatalf("expected bounded concurrent GetThread fan-out in [2, 8], got maxInFlight=%d", got)
+		}
+	})
+
+	t.Run("pendingRequests skips announced requests on fallback polling and resync and preserves order under concurrency", func(t *testing.T) {
+		t.Parallel()
+
+		runID := domain.WorkflowRunID("wfr_opt_pending")
+		detail := workflow.RunDetail{
+			Run: domain.WorkflowRun{ID: runID, WorkflowName: "pending-watch", Status: domain.WorkflowRunRunning},
+		}
+
+		makeShellAndProj := func(idx int) (domain.ThreadShell, domain.ThreadProjection) {
+			tid := domain.ThreadID(fmt.Sprintf("thr-pending-%02d", idx))
+			rid := domain.RuntimeRequestID(fmt.Sprintf("req-pending-%02d", idx))
+			now := time.Now().UTC()
+			req := domain.RuntimeRequest{
+				ID:        rid,
+				ThreadID:  tid,
+				Kind:      domain.RequestKindCommand,
+				Status:    domain.RuntimeRequestPending,
+				Prompt:    fmt.Sprintf("Approve %02d?", idx),
+				CreatedAt: now,
+			}
+			proj := domain.ThreadProjection{
+				Thread:          domain.AppThread{ID: tid},
+				RuntimeRequests: []domain.RuntimeRequest{req},
+			}
+			shell := domain.BuildThreadShell(proj)
+			return shell, proj
+		}
+
+		var stateMu sync.Mutex
+		var shells []domain.ThreadShell
+		projections := map[domain.ThreadID]domain.ThreadProjection{}
+		delays := map[domain.ThreadID]time.Duration{}
+		for i := range 10 {
+			sh, pr := makeShellAndProj(i)
+			shells = append(shells, sh)
+			projections[sh.ID] = pr
+			delays[sh.ID] = time.Duration(10-i) * 6 * time.Millisecond
+		}
+
+		var listCalls, getCalls, inFlight, maxInFlight atomic.Int64
+		releaseResume := make(chan struct{})
+
+		statusPath := fmt.Sprintf("/v%d/status", rpc.Version)
+		eventsPath := fmt.Sprintf("/v%d/events", rpc.Version)
+		workflowRunPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.WorkflowRun)
+		resumePath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ResumeWorkflow)
+		getThreadPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.GetThread)
+		listThreadsPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ListThreads)
+
+		runWatcherCase := func(t *testing.T, useEventResync bool) {
+			t.Helper()
+			listCalls.Store(0)
+			getCalls.Store(0)
+			inFlight.Store(0)
+			maxInFlight.Store(0)
+			releaseResume = make(chan struct{})
+
+			stateMu.Lock()
+			shells = shells[:10]
+			stateMu.Unlock()
+
+			resyncCh := make(chan struct{}, 8)
+			fakeHome := startFakeRPCServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case statusPath:
+					writeRPCValue(w, rpc.Empty{})
+				case eventsPath:
+					if !useEventResync {
+						http.Error(w, "events unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.WriteHeader(http.StatusOK)
+					enc := json.NewEncoder(w)
+					flusher, _ := w.(http.Flusher)
+					var seq uint64
+					sendResync := func() bool {
+						seq++
+						if enc.Encode(rpc.Frame{Sequence: seq, Event: tui.Event{Type: tui.EventResync}}) != nil {
+							return false
+						}
+						if flusher != nil {
+							flusher.Flush()
+						}
+						return true
+					}
+					if !sendResync() {
+						return
+					}
+					for {
+						select {
+						case <-r.Context().Done():
+							return
+						case <-resyncCh:
+							if !sendResync() {
+								return
+							}
+						}
+					}
+				case workflowRunPath:
+					writeRPCValue(w, rpc.Pair[workflow.RunDetail, bool]{First: detail, Second: true})
+				case listThreadsPath:
+					listCalls.Add(1)
+					stateMu.Lock()
+					outShells := slices.Clone(shells)
+					stateMu.Unlock()
+					writeRPCValue(w, outShells)
+				case getThreadPath:
+					var id domain.ThreadID
+					_ = json.NewDecoder(r.Body).Decode(&id)
+					getCalls.Add(1)
+					cur := inFlight.Add(1)
+					recordMaxAtomic(&maxInFlight, cur)
+
+					stateMu.Lock()
+					proj, ok := projections[id]
+					delay := delays[id]
+					stateMu.Unlock()
+
+					if delay > 0 {
+						time.Sleep(delay)
+					}
+					inFlight.Add(-1)
+					writeRPCValue(w, rpc.Pair[domain.ThreadProjection, bool]{First: proj, Second: ok})
+				case resumePath:
+					select {
+					case <-r.Context().Done():
+						return
+					case <-releaseResume:
+						writeRPCValue(w, domain.WorkflowRun{ID: runID, WorkflowName: "pending-watch", Status: domain.WorkflowRunCompleted})
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var out, errOut lockedBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- executeCLI(ctx, fakeHome, nil, &out, &errOut, "workflow", "resume", string(runID))
+			}()
+
+			printedCommand(t, ctx, &errOut, done, "req-pending-09 --decision accept")
+
+			if got := getCalls.Load(); got != 10 {
+				t.Fatalf("expected 10 initial GetThread calls, got %d", got)
+			}
+			if got := maxInFlight.Load(); got < 2 || got > 8 {
+				t.Fatalf("expected bounded concurrent GetThread fan-out in [2, 8], got maxInFlight=%d", got)
+			}
+
+			stderrText := errOut.String()
+			lastPos := -1
+			for i := range 10 {
+				needle := fmt.Sprintf("req-pending-%02d --decision accept", i)
+				pos := strings.Index(stderrText, needle)
+				if pos < 0 {
+					t.Fatalf("missing request %s in stderr:\n%s", needle, stderrText)
+				}
+				if pos <= lastPos {
+					t.Fatalf("expected deterministic request ordering; %s appeared at %d after %d:\n%s", needle, pos, lastPos, stderrText)
+				}
+				lastPos = pos
+			}
+
+			if useEventResync {
+				resyncCh <- struct{}{}
+				resyncCh <- struct{}{}
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for listCalls.Load() < 3 && time.Now().Before(deadline) {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if listCalls.Load() < 3 {
+				t.Fatalf("expected at least 3 ListThreads reconciliations, got %d", listCalls.Load())
+			}
+			if got := getCalls.Load(); got != 10 {
+				t.Fatalf("expected 0 additional GetThread calls for already-announced requests, got %d total", got)
+			}
+
+			newShell, newProj := makeShellAndProj(10)
+			stateMu.Lock()
+			shells = append(shells, newShell)
+			projections[newShell.ID] = newProj
+			delays[newShell.ID] = 0
+			stateMu.Unlock()
+			if useEventResync {
+				resyncCh <- struct{}{}
+			}
+
+			printedCommand(t, ctx, &errOut, done, "req-pending-10 --decision accept")
+			if got := getCalls.Load(); got != 11 {
+				t.Fatalf("expected exactly 1 additional GetThread call for newly added unannounced request, got %d total", got)
+			}
+
+			close(releaseResume)
+			check.NoError(t, <-done, "workflow resume completion")
+		}
+
+		t.Run("fallback polling", func(t *testing.T) {
+			runWatcherCase(t, false)
+		})
+		t.Run("event resync", func(t *testing.T) {
+			runWatcherCase(t, true)
+		})
 	})
 }
 
