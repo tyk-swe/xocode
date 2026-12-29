@@ -409,7 +409,9 @@ type tailscaleServeManager struct {
 	localPort      int
 	repairInterval time.Duration
 
-	mu        sync.Mutex
+	opSem chan struct{}
+
+	stateMu   sync.Mutex
 	dnsName   string
 	publicURL string
 }
@@ -459,7 +461,24 @@ func newTailscaleServeManager(opts tailscaleServeOptions) *tailscaleServeManager
 		mountPath:      mountPath,
 		localPort:      opts.LocalPort,
 		repairInterval: repairInterval,
+		opSem:          make(chan struct{}, 1),
 	}
+}
+
+func (m *tailscaleServeManager) acquireOp(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.opSem <- struct{}{}:
+		return nil
+	}
+}
+
+func (m *tailscaleServeManager) releaseOp() {
+	<-m.opSem
 }
 
 func (m *tailscaleServeManager) readVerifiedStatus(ctx context.Context) (TailscaleStatus, error) {
@@ -524,8 +543,10 @@ func (m *tailscaleServeManager) disableRoute(ctx context.Context) error {
 }
 
 func (m *tailscaleServeManager) Enable(ctx context.Context) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if err := m.acquireOp(ctx); err != nil {
+		return "", err
+	}
+	defer m.releaseOp()
 
 	st, err := m.readVerifiedStatus(ctx)
 	if err != nil {
@@ -547,9 +568,12 @@ func (m *tailscaleServeManager) Enable(ctx context.Context) (string, error) {
 		}
 	case TailscaleRouteHolderOurs:
 	}
+	publicURL := formatTailscalePublicURL(st.DNSName, m.servePort)
+	m.stateMu.Lock()
 	m.dnsName = st.DNSName
-	m.publicURL = formatTailscalePublicURL(st.DNSName, m.servePort)
-	return m.publicURL, nil
+	m.publicURL = publicURL
+	m.stateMu.Unlock()
+	return publicURL, nil
 }
 
 func (m *tailscaleServeManager) ProbeHTTPS(
@@ -558,9 +582,9 @@ func (m *tailscaleServeManager) ProbeHTTPS(
 	expectedEnvID domain.EnvironmentID,
 	allowedOrigins []string,
 ) error {
-	m.mu.Lock()
+	m.stateMu.Lock()
 	publicURL := m.publicURL
-	m.mu.Unlock()
+	m.stateMu.Unlock()
 	if publicURL == "" {
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagProbeFailed,
@@ -662,12 +686,11 @@ func (m *tailscaleServeManager) RunRepairLoop(ctx context.Context) {
 }
 
 func (m *tailscaleServeManager) repairOnce(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if ctx.Err() != nil {
+	if err := m.acquireOp(ctx); err != nil {
 		return
 	}
+	defer m.releaseOp()
+
 	st, err := m.readVerifiedStatus(ctx)
 	if err != nil {
 		log.Printf("tailscale serve repair skipped: %v", err)
@@ -680,7 +703,9 @@ func (m *tailscaleServeManager) repairOnce(ctx context.Context) {
 	}
 	switch holder {
 	case TailscaleRouteHolderOurs:
+		m.stateMu.Lock()
 		m.dnsName = st.DNSName
+		m.stateMu.Unlock()
 		return
 	case TailscaleRouteHolderOther:
 		log.Printf("tailscale serve repair skipped: HTTPS port %d is now owned by another live service", m.servePort)
@@ -690,16 +715,22 @@ func (m *tailscaleServeManager) repairOnce(ctx context.Context) {
 			log.Printf("tailscale serve repair failed: %v", err)
 			return
 		}
+		m.stateMu.Lock()
 		m.dnsName = st.DNSName
+		m.stateMu.Unlock()
 		log.Printf("tailscale serve repaired HTTPS route on port %d", m.servePort)
 	}
 }
 
 func (m *tailscaleServeManager) Teardown(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if err := m.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer m.releaseOp()
 
+	m.stateMu.Lock()
 	dnsName := m.dnsName
+	m.stateMu.Unlock()
 	if dnsName == "" {
 		return nil
 	}

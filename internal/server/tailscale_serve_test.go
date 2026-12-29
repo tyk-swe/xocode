@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -14,11 +15,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/rpc"
 )
@@ -742,5 +745,220 @@ func TestManagedPolicyBlocksManagedTailscaleServe(t *testing.T) {
 	}, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
 	if !errors.Is(err, config.ErrPolicyViolation) {
 		t.Fatalf("expected ErrPolicyViolation, got %v", err)
+	}
+}
+
+func TestTailscaleServeManagerTeardownRespectsContextDuringBlockedRepair(t *testing.T) {
+	t.Parallel()
+
+	harness := newFakeTailscaleHarness("devbox.tailnet.ts.net")
+	var blockRepair atomic.Bool
+	repairEntered := make(chan struct{})
+	releaseRepair := make(chan struct{})
+	var enteredOnce sync.Once
+
+	runner := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		if blockRepair.Load() {
+			enteredOnce.Do(func() { close(repairEntered) })
+			<-releaseRepair
+			return nil, []byte("context canceled"), context.Canceled
+		}
+		return harness.runner(ctx, args...)
+	}
+
+	mgr := newTailscaleServeManager(tailscaleServeOptions{
+		Runner:    runner,
+		LocalPort: 7420,
+	})
+	if _, err := mgr.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	blockRepair.Store(true)
+	repairDone := make(chan struct{})
+	go func() {
+		defer close(repairDone)
+		mgr.repairOnce(context.Background())
+	}()
+	t.Cleanup(func() {
+		close(releaseRepair)
+		<-repairDone
+	})
+
+	select {
+	case <-repairEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("repairOnce did not enter runner")
+	}
+
+	teardownCtx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	teardownErr := make(chan error, 1)
+	go func() {
+		teardownErr <- mgr.Teardown(teardownCtx)
+	}()
+
+	select {
+	case err := <-teardownErr:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Teardown error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("Teardown stalled past its context timeout while repairOnce was blocked")
+	}
+
+	canceledCtx, cancelNow := context.WithCancel(context.Background())
+	cancelNow()
+	if err := mgr.Teardown(canceledCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Teardown with canceled context = %v, want context.Canceled", err)
+	}
+}
+
+func TestTailscaleServeManagerProbeHTTPSDoesNotBlockOnRepair(t *testing.T) {
+	t.Parallel()
+
+	harness := newFakeTailscaleHarness("devbox.tailnet.ts.net")
+	var blockRepair atomic.Bool
+	repairEntered := make(chan struct{})
+	releaseRepair := make(chan struct{})
+	var enteredOnce sync.Once
+
+	runner := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		if blockRepair.Load() {
+			enteredOnce.Do(func() { close(repairEntered) })
+			<-releaseRepair
+			return nil, []byte("context canceled"), context.Canceled
+		}
+		return harness.runner(ctx, args...)
+	}
+
+	envID := domain.EnvironmentID("env-test-123")
+	var probedURL atomic.Value
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			probedURL.Store(req.URL.String())
+			body, err := json.Marshal(rpc.Response[app.PeerInfo]{
+				Value: app.PeerInfo{EnvironmentID: envID},
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(string(body))),
+			}, nil
+		}),
+	}
+
+	mgr := newTailscaleServeManager(tailscaleServeOptions{
+		Runner:     runner,
+		HTTPClient: httpClient,
+		LocalPort:  7420,
+	})
+	if _, err := mgr.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	blockRepair.Store(true)
+	repairDone := make(chan struct{})
+	go func() {
+		defer close(repairDone)
+		mgr.repairOnce(context.Background())
+	}()
+	t.Cleanup(func() {
+		close(releaseRepair)
+		<-repairDone
+	})
+
+	select {
+	case <-repairEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("repairOnce did not enter runner")
+	}
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	probeErr := make(chan error, 1)
+	go func() {
+		probeErr <- mgr.ProbeHTTPS(probeCtx, "local-token", envID, nil)
+	}()
+
+	select {
+	case err := <-probeErr:
+		if err != nil {
+			t.Fatalf("ProbeHTTPS failed while repairOnce was blocked: %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("ProbeHTTPS blocked behind repairOnce CLI subprocess")
+	}
+
+	gotURL, _ := probedURL.Load().(string)
+	if !strings.HasPrefix(gotURL, "https://devbox.tailnet.ts.net/") {
+		t.Fatalf("ProbeHTTPS requested %q, want prefix https://devbox.tailnet.ts.net/", gotURL)
+	}
+}
+
+func TestTailscaleServeManagerSerializesCLIOperations(t *testing.T) {
+	t.Parallel()
+
+	harness := newFakeTailscaleHarness("devbox.tailnet.ts.net")
+	var inFlight atomic.Int32
+	var maxConcurrent atomic.Int32
+	var totalCalls atomic.Int32
+
+	runner := func(ctx context.Context, args ...string) ([]byte, []byte, error) {
+		current := inFlight.Add(1)
+		totalCalls.Add(1)
+		for {
+			prev := maxConcurrent.Load()
+			if current <= prev || maxConcurrent.CompareAndSwap(prev, current) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		defer inFlight.Add(-1)
+		return harness.runner(ctx, args...)
+	}
+
+	mgr := newTailscaleServeManager(tailscaleServeOptions{
+		Runner:    runner,
+		LocalPort: 7420,
+	})
+	if _, err := mgr.Enable(context.Background()); err != nil {
+		t.Fatalf("Enable: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			if _, err := mgr.Enable(context.Background()); err != nil {
+				t.Errorf("Enable: %v", err)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			mgr.repairOnce(context.Background())
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 4 {
+			if err := mgr.Teardown(context.Background()); err != nil {
+				t.Errorf("Teardown: %v", err)
+			}
+		}
+	}()
+	wg.Wait()
+
+	if totalCalls.Load() == 0 {
+		t.Fatalf("expected CLI runner invocations")
+	}
+	if got := maxConcurrent.Load(); got != 1 {
+		t.Fatalf("max concurrent CLI operations = %d, want 1", got)
 	}
 }
