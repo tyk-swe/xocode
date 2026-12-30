@@ -676,7 +676,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.setToast(toastSuccess, notice)
 		}
-		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
 		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadForkedMsg:
@@ -693,7 +692,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m, closeSideCmd = m.closeSideChat()
 		}
 		m = m.leaveThread()
-		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
 		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
 			m = m.stashAndSetComposer(msg.prompt)
@@ -725,13 +723,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMutatedMsg:
 		if msg.err != nil {
-			lost := msg.lost
-			if lost.editingRun != "" && !m.canRestoreQueuedEdit(lost, msg.err) {
-				lost.draft = composer.Draft{}
-				lost.editingRun = ""
-			}
-			var outcome recoveryOutcome
-			m, outcome = m.recover(lost, msg.err)
+			m, outcome := m.recover(msg.lost, msg.err)
 			m.draftStore.Unpin(msg.lost.draft.Files())
 			toastText := formatError(msg.err)
 			if outcome == recoveryQueued {
@@ -1108,6 +1100,8 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		}
 	}
 	if m.activeThreadID != proj.Thread.ID {
+		m.resetThreadViewState()
+		m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
 		m.diff, m.commits = nil, nil
 		m.bumpDomain(domainDiff)
 	}
@@ -1134,11 +1128,8 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	if !metadataOnly || threadChanged || !m.timeline.CanSkipMetadata(proj.Thread.ID, m.activeWorkspaceDir(), proj.Thread.ForkedFrom != nil) {
 		m = m.syncTranscriptWithHint(hint)
 	}
-	var discardedDraftSecrets []string
 	var droppedDraftToast tea.Cmd
 	if threadChanged {
-		m.resetThreadViewState()
-		m.editingQueuedRunID = ""
 		m = m.syncComposerHistory(extractUserPrompts(&pCopy))
 		if saved, ok := m.threadDrafts[proj.Thread.ID]; ok {
 			m = m.withoutThreadDraft(proj.Thread.ID)
@@ -1151,11 +1142,11 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 				m.freshContext = saved.freshContext
 				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
 			} else {
-				discardedDraftSecrets = saved.draft.TempSecretPaths()
+				m = m.keepDisplacedDraft(saved)
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets), droppedDraftToast}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, droppedDraftToast}
 	m.recalculateLayout()
 
 	if m.jump != "" {
@@ -1670,6 +1661,8 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 		return m.handleDiffPaste(msg)
 	case m.sideChatVisible():
 		return m.handleSideChatPaste(msg)
+	case m.sidebarOverlaid():
+		return m, nil
 	case m.prompt == nil:
 		return m.pasteToComposer(msg)
 	}

@@ -186,6 +186,7 @@ func TestHistorySearchPickerViaCtrlRAndSlashHistory(t *testing.T) {
 	m := bootWithOptions(t, fb, 120, 36, WithHistoryPath(historyPath))
 	defer m.Close()
 
+	m = typeText(t, m, "unfinished draft")
 	m = sendKey(t, m, press('r', tea.ModCtrl))
 	if !strings.Contains(screen(m), "Prompt history") {
 		t.Fatalf("expected Ctrl+R to open Prompt history dialog, got:\n%s", screen(m))
@@ -194,6 +195,11 @@ func TestHistorySearchPickerViaCtrlRAndSlashHistory(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.composer.Value() != "investigate sqlite wal lock" {
 		t.Fatalf("expected selected prompt inserted into composer, got %q", m.composer.Value())
+	}
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "unfinished draft" {
+		t.Fatalf("history selection lost the original draft, got %q", m.composer.Value())
 	}
 
 	m = m.withComposer(m.composer.Reset())

@@ -281,6 +281,7 @@ func (s Select[I]) groupedRows() []row {
 		}
 		if item.Suggested {
 			suggested = append(suggested, i)
+			continue
 		}
 		byCategory[item.Category] = append(byCategory[item.Category], i)
 	}
@@ -545,6 +546,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s, nil, s.choose(s.cursor)
 		}
 	case tea.MouseWheelMsg:
+		s.armed = confirmation{}
 		if step := scrollStep(msg); step != 0 {
 			return s.move(step).scrolled(screen), nil, Result[I]{}
 		}
@@ -579,6 +581,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 	input, cmd := s.input.Update(msg)
 	s.input = input
 	if input.Value() != before {
+		s.armed = confirmation{}
 		s = s.rebuild()
 		s.cursor, s.offset = s.nextSelectable(-1, 1), 0
 	}
@@ -655,7 +658,7 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 		marker = "▪"
 	}
 	if selected && s.armed.item == item.Key && s.armed.action != "" {
-		item.Title, item.Description, item.Hint = "Press "+s.armed.action+" again to confirm", "", ""
+		item.Title, item.Description, item.Hint = s.armed.action+" again · "+item.Title, "", ""
 		text = text.Foreground(s.palette.Error)
 	}
 

@@ -8,13 +8,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -138,6 +138,26 @@ func TestSlashCompletionRunsCommandsThatNeedNoArguments(t *testing.T) {
 	}
 }
 
+func TestSlashSuggestionsLeadWithCommonActionsAndFollowTheQuery(t *testing.T) {
+	t.Parallel()
+	commands := []keymap.Command{
+		{Slash: "new-project", Args: strings.Repeat("optional ", 8), SearchOnly: true},
+		{Slash: "models", Title: "Switch model"},
+		{Slash: "new", Title: "New thread", Suggested: true},
+	}
+	m := typeText(newModel().WithCommands(commands), "/")
+	rows := m.Popup(44, 3)
+	if len(rows) < 2 || !strings.Contains(ansi.Strip(rows[0]), "New thread") || !strings.Contains(ansi.Strip(rows[1]), "Switch model") {
+		t.Fatalf("expected suggested and common actions with descriptions, got %q", rows)
+	}
+	if _, cmd := typeText(m.Move(1), "new").Accept(); cmd != "/new" {
+		t.Fatalf("the exact match should replace the previous selection, got %q", cmd)
+	}
+	if _, cmd := typeText(newModel().WithCommands(commands), "/new-p").Accept(); cmd != "/new-project" {
+		t.Fatalf("expected the less common command by prefix, got %q", cmd)
+	}
+}
+
 func TestSlashCompletionMatchesAliasesWithoutDuplicates(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -242,6 +262,18 @@ func TestLargePastesAreSummarizedAndExpandedWhenSent(t *testing.T) {
 	}
 }
 
+func TestMovingAcrossPasteLabelsKeepsTheirContentsWhenTyping(t *testing.T) {
+	t.Parallel()
+	m := paste(typeText(newModel(), "考慮 "), "alpha\nbeta\ngamma")
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyLeft})
+	m = typeText(m, "these lines ")
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
+	m = typeText(m, " please")
+	if got := m.Draft().Text(); got != "考慮 these lines alpha\nbeta\ngamma please" {
+		t.Fatalf("editing around the summary lost the paste: %q", got)
+	}
+}
+
 func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
 	t.Parallel()
 	pasted := func() composer.Model { return paste(typeText(newModel(), "see "), "a\nb\nc") }
@@ -257,7 +289,7 @@ func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
 	}{
 		"backspace":       {press(pasted(), tea.KeyPressMsg{Code: tea.KeyBackspace}), "see "},
 		"word backward":   {press(typeText(pasted(), "  "), tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl}), "see "},
-		"delete forward":  {press(left(typeText(pasted(), "!"), len("[Pasted ~3 lines]!")), tea.KeyPressMsg{Code: tea.KeyDelete}), "see !"},
+		"delete forward":  {press(left(typeText(pasted(), "!"), 2), tea.KeyPressMsg{Code: tea.KeyDelete}), "see !"},
 		"plain backspace": {press(typeText(pasted(), "ok"), tea.KeyPressMsg{Code: tea.KeyBackspace}), "see [Pasted ~3 lines]o"},
 	}
 	for name, tc := range cases {
@@ -706,12 +738,12 @@ func TestPendingRedactedPillsResolveFailAndUndoInPlace(t *testing.T) {
 
 	// Type after pending pill, move cursor before it, and type prefix.
 	m = typeText(m, " suffix")
-	for range utf8.RuneCountInString("[Redacting OPENAI_API_KEY…] suffix") {
+	for range len(" suffix") + 1 {
 		m = press(m, tea.KeyPressMsg{Code: tea.KeyLeft})
 	}
 	m = typeText(m, "prefix ")
 	// Move cursor to between "suf" and "fix".
-	for range utf8.RuneCountInString("[Redacting OPENAI_API_KEY…] suf") {
+	for range len(" suf") + 1 {
 		m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
 	}
 

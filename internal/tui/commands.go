@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/config"
@@ -208,6 +207,18 @@ func (m Model) diffBinding(key string) (keymap.ID, bool) {
 	return command.ID, true
 }
 
+func (m Model) rejectCommand(sc SlashCommand, message string) (Model, tea.Cmd) {
+	if sc.draft.Empty() && sc.Raw != "" {
+		if cmd, ok := m.registry().ForSlash(sc.Name); ok && cmd.NeedsArgs {
+			return m.commandArgument(cmd, sc.Raw, message)
+		}
+	}
+	if !sc.draft.Empty() && m.composer.Empty() {
+		m = m.withComposer(m.composer.Restore(sc.draft))
+	}
+	return m, m.setToast(toastError, message)
+}
+
 func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if sc.Name == "" {
 		return m.run(keymap.HelpOpen, sc)
@@ -230,8 +241,7 @@ func (m Model) executeSlashCommand(sc SlashCommand) (Model, tea.Cmd) {
 			}
 			return m.dispatchUserMessage(draft, "")
 		}
-		m = m.withComposer(m.composer.Restore(sc.draft))
-		return m, m.setToast(toastError, fmt.Sprintf("Unknown or unavailable command /%s (type /help)", sc.Name))
+		return m.rejectCommand(sc, fmt.Sprintf("Unknown or unavailable command /%s (type /help)", sc.Name))
 	}
 	return m.run(command.ID, sc)
 }
@@ -340,6 +350,17 @@ func commandTabKey(category string) string {
 	}
 }
 
+func (m Model) commandArgument(cmd keymap.Command, value, problem string) (Model, tea.Cmd) {
+	form, focus := dialog.NewForm(m.palette, cmd.Title, cmd.Slash, []dialog.Field{
+		{Label: cmd.Usage(), Value: value, Required: true},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			return m.run(cmd.ID, SlashCommand{Name: cmd.Slash, Raw: values[0], Args: strings.Fields(values[0])})
+		}
+	})
+	return m.pushDialog(form.WithNote(problem)), focus
+}
+
 func (m Model) openCommands() (Model, tea.Cmd) {
 	commands := m.availableCommands()
 	items := make([]dialog.Item[intent], 0, len(commands))
@@ -378,11 +399,14 @@ func (m Model) openCommands() (Model, tea.Cmd) {
 			Suggested:  cmd.Suggested,
 			SearchOnly: cmd.SearchOnly,
 			Intent: func(m Model) (Model, tea.Cmd) {
+				if cmd.NeedsArgs && cmd.ID != "" {
+					return m.commandArgument(cmd, "", "")
+				}
 				if cmd.ID != "" {
 					return m.run(cmd.ID, SlashCommand{})
 				}
 				if cmd.NeedsArgs {
-					return m.withComposer(m.composer.SetValue("/" + cmd.Slash + " ")), nil
+					return m.replacePrompt(composer.Plain("/" + cmd.Slash + " "))
 				}
 				return m.executeSlashCommand(SlashCommand{Name: cmd.Slash, draft: composer.Plain("/" + cmd.Slash)})
 			},
@@ -413,16 +437,23 @@ func (m Model) openHelp() (Model, tea.Cmd) {
 func (m Model) helpBody(width int) []string {
 	reg := m.registry()
 	heading := ui.Fg(m.palette.Muted).Bold(true)
-	keys, description := ui.Fg(m.palette.Text), ui.Fg(m.palette.Muted)
-	row := func(left, right string) string {
-		left = fmt.Sprintf("%-*s ", helpKeyColumn, left)
-		return keys.Render(ui.Truncate(left, width)) + description.Render(ui.Truncate(right, width-lipgloss.Width(left)))
-	}
-	intro := "Use /help or command palette to search every command"
+	row := shortcutRows(m.palette, width, helpKeyColumn)
+	intro := "Type / to find commands"
 	if cmdKey := reg.ShortcutFor(keymap.CommandsOpen); cmdKey != "" {
 		intro = fmt.Sprintf("Press %s to search every command", cmdKey)
 	}
-	lines := []string{description.Render(ui.Truncate(intro, width))}
+	lines := styledLines(ui.Fg(m.palette.Muted), wrapPlain(intro, width))
+	lines = append(lines, "", heading.Render("Composer"))
+	lines = append(lines, row(m.sendShortcut(), "Send prompt")...)
+	newline, _ := reg.Command(keymap.InputNewline)
+	if m.sendShortcut() == config.SendShortcutCtrlEnter {
+		lines = append(lines, row("enter", "Insert a newline")...)
+	} else if len(newline.Keys) > 0 {
+		lines = append(lines, row(strings.Join(newline.Keys, ", "), newline.Title)...)
+	}
+	lines = append(lines, row("up, down", "Recall prompts by prefix")...)
+	lines = append(lines, row("esc esc", "Interrupt the active run")...)
+	lines = append(lines, row(cmp.Or(reg.ShortcutFor(keymap.AppInterrupt), "ctrl+c"), "Stash the draft, interrupt, or quit")...)
 	commands := m.availableCommands()
 	categories := []string{keymap.CategoryThread, keymap.CategoryPrompt, keymap.CategoryModel, keymap.CategoryView, keymap.CategoryApp, categoryCustom, categoryProvider}
 	for _, category := range categories {
@@ -440,7 +471,7 @@ func (m Model) helpBody(width int) []string {
 				right += "  " + command.Usage()
 			}
 			if left != "" {
-				rows = append(rows, row(left, right))
+				rows = append(rows, row(left, right)...)
 			}
 		}
 		if len(rows) > 0 {
@@ -451,7 +482,7 @@ func (m Model) helpBody(width int) []string {
 	for _, section := range paneHelp {
 		lines = append(lines, "", heading.Render(section.title))
 		for _, entry := range section.rows {
-			lines = append(lines, row(entry.key, entry.description))
+			lines = append(lines, row(entry.key, entry.description)...)
 		}
 	}
 	return lines
@@ -668,9 +699,9 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.ThreadAutoSettle:
 		return m.toggleThreadFlag(flagAutoSettleDisabled, m.activeThreadID)
 	case keymap.ThreadGoal:
-		return m.handleGoalCommand(sc.Raw)
+		return m.handleGoalCommand(sc)
 	case keymap.ThreadAddDir:
-		return m.handleAddDirCommand(sc.Raw)
+		return m.handleAddDirCommand(sc)
 	case keymap.ThreadDirs:
 		return m.handleDirsCommand(sc.Raw)
 	case keymap.ThreadArchive:
@@ -690,7 +721,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			Title:          sc.Raw,
 		}, "")
 	case keymap.ThreadSideChat:
-		return m.openSideChat(sc.Raw)
+		return m.openSideChat(sc)
 	case keymap.ThreadMergeBack:
 		if m.activeThreadID == "" {
 			return m, m.setToast(toastError, "No active thread to merge back")
@@ -798,25 +829,23 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		}
 		reason := cmp.Or(sc.Raw, "Stopped by user")
 		return m, m.interruptActiveRunCmd(reason)
-	case keymap.RunSteer:
+	case keymap.RunSteer, keymap.RunQueue:
 		if m.activeThreadID == "" {
-			return m, m.setToast(toastError, "No active thread")
+			return m.rejectCommand(sc, "No active thread · open one with /threads")
+		}
+		if id == keymap.RunQueue {
+			if sc.Raw == "" {
+				return m.rejectCommand(sc, "Usage: /queue <message>")
+			}
+			return m.sendDraft(sc.draft, sc.Raw, domain.DispatchQueueAfterActive)
 		}
 		if sc.Raw == "" {
-			return m, m.setToast(toastError, "Usage: /steer <instruction>")
+			return m.rejectCommand(sc, "Usage: /steer <instruction>")
 		}
 		if caps := m.activeCapabilities(); caps != nil && !caps.Turns.CanSteer() {
-			return m, m.setToast(toastError, "Active provider does not support steering")
+			return m.rejectCommand(sc, "Active provider does not support steering")
 		}
 		return m.sendDraft(sc.draft, sc.Raw, domain.DispatchSteerActive)
-	case keymap.RunQueue:
-		if m.activeThreadID == "" {
-			return m, m.setToast(toastError, "No active thread")
-		}
-		if sc.Raw == "" {
-			return m, m.setToast(toastError, "Usage: /queue <message>")
-		}
-		return m.sendDraft(sc.draft, sc.Raw, domain.DispatchQueueAfterActive)
 	case keymap.QueuePromote:
 		return m.promoteOldestQueuedRun()
 	case keymap.QueueEdit:
@@ -841,9 +870,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 			BaseCommand: domain.NewBaseCommand(m.activeThreadID, domain.CmdPreparedRunRetry),
 		})
 	case keymap.InputStash:
-		next, notice := m.composer.Stash()
-		m = m.withComposer(next)
-		return m, m.setToast(toastInfo, notice)
+		return m.toggleStash()
 	case keymap.InputHistory:
 		return m.openHistory(sc.Raw)
 	case keymap.InputAttach:
@@ -852,7 +879,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		}
 		next, err := m.composer.AttachFile(sc.Raw)
 		if err != nil {
-			return m, m.setToast(toastError, formatError(err))
+			return m.rejectCommand(sc, formatError(err))
 		}
 		m = m.withComposer(next)
 		toastCmd := m.setToast(toastSuccess, "Attached file")
@@ -885,11 +912,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) handleGoalCommand(raw string) (Model, tea.Cmd) {
+func (m Model) handleGoalCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if m.activeThreadID == "" {
-		return m, m.setToast(toastError, "No active thread for /goal")
+		return m.rejectCommand(sc, "No active thread for /goal · open one with /threads")
 	}
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(sc.Raw)
 	if trimmed == "" {
 		goal := m.activeGoal()
 		if goal == nil {
@@ -940,17 +967,17 @@ func trimMatchingQuotes(raw string) string {
 	return s
 }
 
-func (m Model) handleAddDirCommand(raw string) (Model, tea.Cmd) {
+func (m Model) handleAddDirCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if m.activeThreadID == "" && !m.draftMode {
-		return m, m.setToast(toastError, "No active thread for /add-dir")
+		return m.rejectCommand(sc, "No active thread for /add-dir")
 	}
-	path := trimMatchingQuotes(raw)
+	path := trimMatchingQuotes(sc.Raw)
 	if path == "" {
-		return m, m.setToast(toastError, "Usage: /add-dir <path>")
+		return m.rejectCommand(sc, "Usage: /add-dir <path>")
 	}
 	canon, err := orchestrator.NormalizeAdditionalDir(path, m.activeWorkspaceDir())
 	if err != nil {
-		return m, m.setToast(toastError, formatError(err))
+		return m.rejectCommand(sc, formatError(err))
 	}
 	current := m.activeAdditionalDirs()
 	if slices.Contains(current, canon) {
@@ -1144,6 +1171,7 @@ func (m Model) updateModelOptions(notice string, change func(map[string]any)) (M
 	change(options)
 	selection.Options = options
 	if m.draftMode || m.activeProj == nil {
+		m.draft.pendingProbe = false
 		m.draft.Options = options
 		m.bumpDomain(domainThreadProj)
 

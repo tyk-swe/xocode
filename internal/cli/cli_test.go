@@ -1335,8 +1335,10 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", t.TempDir())
 	repoDir := newCLIRepo(t, "headless")
+	command := "go test " + strings.Repeat("./package/... ", 6) + "\\\n\t./integration/..."
+	reason := "Include the integration suite"
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
-		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: command, Reason: reason},
 		TextDeltas: []string{"Tests passed."},
 	}))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -1352,6 +1354,12 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	printed := printedCommand(t, ctx, &stderr, done, "--decision accept")
 	if printed[1] != "--home" || printed[2] != homeDir {
 		t.Fatalf("the printed command must name the home in use, got %v", printed)
+	}
+	shown := mustRunCLI(t, homeDir, adapters, "thread", "show", printed[5])
+	for _, want := range []string{"\t./integration/...", reason, strings.Join(printed[3:], " "), "--decision decline"} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("thread show omitted %q from the pending approval:\n%s", want, shown)
+		}
 	}
 	for _, blank := range []string{"--decision= ", "--option="} {
 		args := slices.Concat(printed[3:len(printed)-2], []string{blank})
@@ -2271,6 +2279,26 @@ steps:
 		watchCancel()
 		<-queuedDone
 	})
+}
+
+func TestSubcommandErrorsPointToTheRelevantHelp(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	for _, tc := range []struct{ args, help, hint string }{
+		{"thread queue lst", "thread queue", "list"},
+		{"completion bsh", "completion", "bash"},
+		{"project lst", "project", "list"},
+		{"thread approve example", "thread approve", "<request-id>"},
+		{"thread list --bad-flag", "thread list", "--bad-flag"},
+	} {
+		_, _, err := runCLI(t, home, nil, strings.Fields(tc.args)...)
+		if err == nil || !strings.Contains(err.Error(), "xocode "+tc.help+" --help") || !strings.Contains(err.Error(), tc.hint) {
+			t.Errorf("xocode %s should explain %q and point to help for %s, got %v", tc.args, tc.hint, tc.help, err)
+		}
+	}
+	if help := mustRunCLI(t, home, nil, "thread", "queue"); !strings.Contains(help, "list") {
+		t.Fatalf("bare queue command should still show its subcommands, got %q", help)
+	}
 }
 
 func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {

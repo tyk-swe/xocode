@@ -35,6 +35,13 @@
       "source": "t3dotgg/tstack",
       "sourceType": "github"
     },
+    "stitch-loop": {
+      "commit": "5f0a59a4b58fd4e1eac60b95447bfb8005412902",
+      "computedHash": "890b43e5f874b119dfb6f485f6eddac3b1884468700ba9850d2769ed0ca0d92f",
+      "skillPath": "plugins/stitch-utilities/skills/stitch-loop/SKILL.md",
+      "source": "google-labs-code/stitch-skills",
+      "sourceType": "github"
+    },
     "takeover": {
       "commit": "11e37a74d0a6868c121cd0910ab2b3bd9873b92a",
       "computedHash": "3cd3b50b50005459839f9c77614a3e707121f3aad20b7b23c203813b6cf7b4fc",
