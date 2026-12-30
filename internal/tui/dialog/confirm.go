@@ -25,6 +25,7 @@ type Confirm[I any] struct {
 	width   int
 	options []ConfirmOption[I]
 	cursor  int
+	offset  int
 }
 
 func NewConfirm[I any](palette ui.Palette, title, message string, width int, options []ConfirmOption[I]) Confirm[I] {
@@ -53,18 +54,24 @@ func (c Confirm[I]) Title() string {
 	return c.title
 }
 
-func (c Confirm[I]) messageLines(screen Size) []string {
+func (c Confirm[I]) messageWindow(screen Size) (lines []string, from, height int) {
 	if strings.TrimSpace(c.message) == "" {
-		return nil
+		return nil, 0, 0
 	}
 	width := max(place(screen, c.width, 1).Dx()-2*inset, 1)
-	text := ui.Fg(c.palette.Text)
-	var lines []string
-	for line := range strings.SplitSeq(ansi.Wrap(c.message, width, ""), "\n") {
-		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
+	lines = strings.Split(ansi.Wrap(c.message, width, ""), "\n")
+	height = min(len(lines), max(screen.Height-headerLines-len(c.options)-2, 1))
+	return lines, min(c.offset, len(lines)-height), height
+}
+
+func (c Confirm[I]) scroll(screen Size, step int, page bool) Confirm[I] {
+	lines, from, height := c.messageWindow(screen)
+	delta := step
+	if page {
+		delta *= height
 	}
-	limit := max(screen.Height/3, 1)
-	return append(lines[max(len(lines)-limit, 0):], "")
+	c.offset = max(0, min(from+delta, len(lines)-height))
+	return c
 }
 
 func (c Confirm[I]) move(step int) Confirm[I] {
@@ -94,9 +101,15 @@ func (c Confirm[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result
 			return c.move(-1), nil, Result[I]{}
 		case "down", "j", "right", "tab", "ctrl+n":
 			return c.move(1), nil, Result[I]{}
+		case "pgup":
+			return c.scroll(screen, -1, true), nil, Result[I]{}
+		case "pgdown":
+			return c.scroll(screen, 1, true), nil, Result[I]{}
 		case "enter":
 			return c, nil, c.choose(c.cursor)
 		}
+	case tea.MouseWheelMsg:
+		return c.scroll(screen, scrollStep(msg), false), nil, Result[I]{}
 	case tea.MouseClickMsg:
 		area := c.Panel(screen).Area
 		if transition, ok := mouseDismiss(msg, area); ok {
@@ -105,7 +118,7 @@ func (c Confirm[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result
 		if msg.Button != tea.MouseLeft {
 			return c, nil, Result[I]{}
 		}
-		line := msg.Y - area.Min.Y - headerLines - len(c.messageLines(screen))
+		line := msg.Y - (area.Max.Y - len(c.options) - 1)
 		if line >= 0 && line < len(c.options) {
 			return c, nil, c.choose(line)
 		}
@@ -114,10 +127,17 @@ func (c Confirm[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result
 }
 
 func (c Confirm[I]) Panel(screen Size) Panel {
-	message := c.messageLines(screen)
-	area := place(screen, c.width, headerLines+len(message)+max(len(c.options), 1)+1)
+	message, from, height := c.messageWindow(screen)
+	area := place(screen, c.width, headerLines+height+min(height, 1)+max(len(c.options), 1)+1)
 	width := area.Dx()
-	lines := append(header(c.palette, c.title, width), message...)
+	lines := header(c.palette, c.title, width)
+	if height > 0 {
+		lines[headerLines-1] = scrollHint(c.palette, width, from, height, len(message))
+		for _, line := range message[from : from+height] {
+			lines = append(lines, strings.Repeat(" ", inset)+ui.Fg(c.palette.Text).Render(line))
+		}
+		lines = append(lines, "")
+	}
 	for i, opt := range c.options {
 		lines = append(lines, c.renderOption(opt, i == c.cursor, width))
 	}

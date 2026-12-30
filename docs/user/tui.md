@@ -8,11 +8,11 @@ The layout is adapted from [OpenCode](https://github.com/anomalyco/opencode), wi
 
 The transcript folds file reads and searches into one row, shows file edits as syntax-highlighted diffs and commands with the end of their output, and keeps a single todo list. Click a row to expand it, a turn footer to open its diff, or one of your prompts to revert or fork from it.
 
-A sidebar shows context usage, cost, todos, modified files, subagents, and workflows. It docks beside the transcript on terminals wider than 120 columns and opens over it on narrower ones.
+A sidebar shows context usage, cost, todos, modified files, subagents, and workflows. It docks beside the transcript on terminals wider than 120 columns. On narrower screens it opens over the transcript. Press `Esc` to close it before typing or pasting into the composer.
 
-Approvals, agent questions, and ready plans take the place of the composer until you answer them. Switching threads keeps each thread’s unsent prompt and unfinished question answer in this terminal until you quit. Ctrl+S uses a separate stash shared across threads. Large inline pastes show their byte count and send the complete text.
+Approvals, agent questions, and ready plans take the place of the composer until you answer them. Switching threads keeps each thread’s unsent prompt and unfinished question answer in this terminal until you quit. The stash is shared across threads in this terminal. Press `Ctrl+S` to stash a prompt or, with an empty composer, to restore the last one. Picking a prompt from history stashes any draft it replaces.
 
-The composer completes `/` commands and `@` file paths, summarizes large pastes, keeps prompt history and a stash, and manages queued follow-ups.
+Type `/` to see common commands first, then keep typing to narrow the list. From `Ctrl+P`, choose Attach to enter a file path without clearing your prompt. Use the arrow keys to move past a file or paste label in one step. Sending expands the label to the full content or attaches the file.
 
 A full-screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits. Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
 
@@ -88,14 +88,14 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+X` `Q` | Quit |
 | `Shift+Tab` | Toggle between Build and Plan mode |
 | `Ctrl+T` | Cycle reasoning effort |
-| `Ctrl+R` | Search prompt history |
+| `Ctrl+R` | Search prompt history and load a previous prompt |
 | `Ctrl+Z` | With an empty prompt, undo the last pin, settle, or archive change |
 | `Enter` | Send the prompt |
 | `Ctrl+Enter` or `Alt+N` | In a draft, start the thread in the background and stay in draft mode; in an existing thread, send and jump to the next actionable thread |
 | `Ctrl+X` `Enter` | While a run is active, use the other follow-up action (steer or queue) |
 | `Ctrl+J`, `Alt+Enter`, `Shift+Enter` | Insert a newline (`Shift+Enter` needs a terminal with extended keys) |
 | `Esc` `Esc` | Interrupt the active run |
-| `Ctrl+C` | Clear the prompt, then interrupt the run, then quit once idle |
+| `Ctrl+C` | Stash the prompt, then interrupt the run, then quit once idle |
 | `Up` / `Down` | Recall earlier prompts (filtered by typed prefix when non-empty) |
 | `Ctrl+S` | Stash or restore the prompt |
 | `Ctrl+V` / `Alt+V` | Paste an image from the clipboard (`Ctrl+V` falls back to text paste) |
@@ -134,17 +134,19 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 
 | Where | Keys |
 | --- | --- |
-| Search | Type to search conversations and thread names, `Ctrl+F` browse messages in a thread, `Enter` jump to a match, `Alt+O` filter to the current project, `Ctrl+L` include archived threads |
-| Threads | `Alt+U` mark unread, `Alt+R` mark read, `Alt+P` pin, `Shift+Up` / `Shift+Down` move, `Ctrl+R` rename, `Ctrl+D` twice to delete, `Ctrl+S` settle, `Alt+A` archive, `Ctrl+L` show archived, `Ctrl+G` group by project, `Ctrl+Z` undo |
-| Models | `Tab` / `Shift+Tab` switch provider, `Ctrl+F` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
-| Queued prompts | `Enter` edit, `Ctrl+S` steer now, `Ctrl+G` start now, `Ctrl+R` resume, `Shift+Up` / `Shift+Down` move, `Ctrl+D` twice to cancel |
-| Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. `Enter` is ignored for half a second after the request appears |
+| Search | Type to search conversations and thread names, `Alt+V` browse matching messages, `Enter` jump to a match, `Alt+P` filter to the current project, `Alt+A` show archived threads |
+| Threads | `Alt+M` open actions to rename, edit tags, pin, settle, archive, mark read or unread, or delete. `Shift+Up` / `Shift+Down` move when ungrouped with no search, `Alt+T` filter tags, `Alt+G` group by project, `Ctrl+Z` undo |
+| Models | `Tab` / `Shift+Tab` switch provider, `Alt+S` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
+| Queued prompts | `Enter` edit, `Alt+S` steer now, `Alt+R` start now, `Alt+G` resume, `Shift+Up` / `Shift+Down` move, `Alt+X` twice to cancel |
+| Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. If the request appears while you type, pause for half a second before choosing a number or confirming |
 | Composer references | `@` files, directories, threads, projects and models, `#` pull requests, `$` skill paths, `:` editable skill instructions. Choose with the arrow keys and `Tab` or `Enter` |
+| Help and long confirmations | `PgUp` / `PgDn` scroll through details without changing the selected action |
+| Provider sign-in | In `/login`, `Ctrl+L` asks before signing out of the selected provider. This can also sign you out of its CLI |
 | Multiline dialogs | `Enter` newline, `Ctrl+S` continue, `Esc` cancel |
-| Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. Press `c` to comment, `e` to edit or remove comments. Close the diff to return private feedback to the composer |
+| Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. In split view, click or search the removed or added text to target that side. Press `c` to comment, `e` to edit or remove comments. Closing the diff, including with `Ctrl+C`, returns private feedback to the composer |
 | PR reviews | Open a public review draft from PR details, add comments and press `P` to publish. Confirm the target and SHA. Leaving the viewer keeps public comments separate from the agent draft |
-| Workflows | `Ctrl+T` store, hooks, filters, signals and withdrawals, `Ctrl+R` resume, `Alt+X` twice to cancel |
-| Diff viewer | `/` / `Ctrl+F` search (`Enter` commits search then steps to next match, `Shift+Enter` previous match, `Esc` clears highlights), `S` split view, `w` hide whitespace, `j` / `k` move, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `o` open file in `$VISUAL` or `$EDITOR`, `d` source, `r` roll back a turn, `?` shortcuts, `q` or `Esc` close |
+| Workflows | `Alt+T` store, hooks, filters, signals and withdrawals, `Alt+G` resume, `Alt+X` twice to cancel |
+| Diff viewer | `/` / `Ctrl+F` search (`Enter` commits search then steps to next match, `Shift+Enter` previous match, `Esc` clears highlights), `S` split view, `w` hide whitespace, `j` / `k` move, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `o` open file in `$VISUAL` or `$EDITOR`, `d` source, `x` expand context, `X` expand all, `r` roll back a single-turn diff, `R` retry loading, `?` shortcuts, `q` or `Esc` close |
 
 ## Composer slash commands
 

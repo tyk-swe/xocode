@@ -1,6 +1,7 @@
 package dialog
 
 import (
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
@@ -140,6 +141,14 @@ func ApplyBreadcrumbs(panel Panel, p ui.Palette, trail []string) Panel {
 
 func header(p ui.Palette, title string, width int) []string {
 	return []string{"", Header(p, []string{title}, width), ""}
+}
+
+func scrollHint(p ui.Palette, width, from, height, total int) string {
+	if height >= total {
+		return ""
+	}
+	label := fmt.Sprintf("pgup/pgdn  %d-%d of %d", from+1, from+height, total)
+	return strings.Repeat(" ", inset) + ui.Fg(p.Muted).Render(ui.Truncate(label, width-2*inset))
 }
 
 func ClickedHeaderClose(msg tea.MouseClickMsg, area uv.Rectangle, nested bool) bool {

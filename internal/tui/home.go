@@ -79,36 +79,50 @@ func (m Model) draftTitle(width int) string {
 	return ui.Truncate(line, width)
 }
 
+func (m Model) needsProject() bool {
+	return !m.draft.Scratch && m.activeProjectID() == ""
+}
+
 func (m Model) homeBanner(width int) string {
 	if width <= 0 {
 		return ""
 	}
 	warning := ui.Fg(m.palette.Warning)
-	if m.activeProjectID() == "" && !m.draft.Scratch {
+	if m.needsProject() {
 		openKey := cmp.Or(m.registry().ShortcutFor(keymap.OpenProject), "/open")
 		return ui.Truncate(warning.Render("△ No project registered · /project add or "+openKey), width)
 	}
 	if project, missing := m.activeMissingProject(); missing {
 		return ui.Truncate(warning.Render("△ Workspace missing · /project relocate ("+oneLine(project.WorkspaceRoot)+")"), width)
 	}
+	status, action := m.providerGuidance()
+	if status == "" {
+		return ""
+	}
+	if active := m.activeProvider(); active != nil {
+		status = oneLine(providerName(*active)) + " " + status
+	}
+	room := width - lipgloss.Width("△  · "+action)
+	if room < 7 {
+		return warning.Render(ui.Truncate("△ "+action, width))
+	}
+	return warning.Render("△ " + ui.Truncate(status, room) + " · " + action)
+}
+
+func (m Model) providerGuidance() (status, action string) {
 	active := m.activeProvider()
-	if active == nil {
-		if m.providersLoaded && len(m.providers) == 0 {
-			return ui.Truncate(warning.Render("△ No provider available · run /connect or /doctor"), width)
-		}
-		return ""
+	switch {
+	case m.providersLoaded && len(m.providers) == 0:
+		return "No provider available", "/connect or /doctor"
+	case active == nil || active.Available:
+		return "", ""
+	case active.AuthRequired || len(active.AuthMethods) > 0:
+		return "needs sign-in", "/login"
+	case m.hasAvailableProvider():
+		return "unavailable", cmp.Or(m.registry().ShortcutFor(keymap.ModelsOpen), "/models") + " to switch"
+	default:
+		return "unavailable", "/connect or /doctor"
 	}
-	if active.Available {
-		return ""
-	}
-	msg := "△ " + providerName(*active) + " unavailable · "
-	for _, other := range m.providers {
-		if other.Available {
-			shortcut := cmp.Or(m.registry().ShortcutFor(keymap.ModelsOpen), "/models")
-			return ui.Truncate(warning.Render(msg+shortcut+" to choose another provider"), width)
-		}
-	}
-	return ui.Truncate(warning.Render(msg+"run /connect or /doctor"), width)
 }
 
 func (m Model) homeRecentThreads(width int) string {
@@ -144,16 +158,21 @@ func (m Model) homeRecentThreads(width int) string {
 		}
 		return ui.Truncate(keyHint(m.palette, openKey, "open")+"  "+keyHint(m.palette, helpKey, "help"), width)
 	}
-	name := func(th *domain.ThreadShell) string {
-		return ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), 28)
+	hints := keyHint(m.palette, threadsKey, "threads") + "  " + keyHint(m.palette, helpKey, "help")
+	const prefix, minTitle = "Recent: ", 12
+	room := width - lipgloss.Width(hints) - len(prefix) - 2
+	if room < minTitle {
+		return ui.Truncate(hints, width)
 	}
-	names := name(first)
-	if second != nil {
-		names += " · " + name(second)
+	name := func(th *domain.ThreadShell, limit int) string {
+		return ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), limit)
 	}
-	line := muted.Render("Recent: ") + text.Render(names) +
-		muted.Render("  ("+threadsKey+" · "+helpKey+" help)")
-	return ui.Truncate(line, width)
+	names := name(first, room)
+	if second != nil && room >= 2*minTitle+3 {
+		left := name(first, (room-3)/2)
+		names = left + " · " + name(second, room-3-lipgloss.Width(left))
+	}
+	return alignLeftRight(muted.Render(prefix)+text.Render(names), hints, width)
 }
 
 func (m Model) threadHeader(width int) string {
