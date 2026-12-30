@@ -36,9 +36,10 @@ func newDeterministicEvent(
 }
 
 type CommandDecision struct {
-	Events     []domain.DomainEvent
-	Projection domain.ThreadProjection
-	Effects    []domain.PendingOutboxEffect
+	Events      []domain.DomainEvent
+	Projection  domain.ThreadProjection
+	Effects     []domain.PendingOutboxEffect
+	cancelStart *domain.RunID
 }
 
 type threadChange struct {
@@ -97,9 +98,10 @@ func (b *threadChange) addEffect(cmdID domain.CommandID, req domain.OutboxEffect
 
 func (b *threadChange) result() CommandDecision {
 	return CommandDecision{
-		Events:     b.events,
-		Projection: *b.proj,
-		Effects:    b.effects,
+		Events:      b.events,
+		Projection:  *b.proj,
+		Effects:     b.effects,
+		cancelStart: b.cancelStart,
 	}
 }
 

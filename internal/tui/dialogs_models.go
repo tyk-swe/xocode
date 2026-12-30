@@ -370,6 +370,7 @@ func (m Model) applySelection(change selectionChange) (Model, tea.Cmd) {
 	selection := domain.ModelSelection{InstanceID: change.instance, Model: change.model, Options: cloneOptionMap(change.options)}
 
 	if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
+		m.draft.pendingProbe = false
 		m.draft.ProviderID, m.draft.Model = change.instance, change.model
 		m.draft.Options, m.draft.RuntimeMode = cloneOptionMap(change.options), mode
 		m.bumpDomain(domainThreadProj)
@@ -403,6 +404,7 @@ func (m Model) confirmModeAdjustedSwitch(
 	notice := cmp.Or(change.notice, fmt.Sprintf("Switched to %s (%s)", name, adjustedModesDescription(adjRuntime, adjInteraction)))
 	return m.confirm("switch provider", note, func(m Model) (Model, tea.Cmd) {
 		if m.draftMode || m.activeThreadID == "" || m.activeProj == nil {
+			m.draft.pendingProbe = false
 			m.draft.ProviderID, m.draft.Model = selection.InstanceID, selection.Model
 			m.draft.Options = cloneOptionMap(selection.Options)
 			if adjRuntime != nil {

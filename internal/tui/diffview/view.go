@@ -55,6 +55,8 @@ type View struct {
 	rowHunks       map[int]hunkRef
 	anchor, cursor int
 	selecting      bool
+	leftSide       bool
+	splitRange     bool
 	palette        ui.Palette
 	files          []File
 	width          int
@@ -102,7 +104,7 @@ func (v View) ToggleSplit() (View, SplitToggleResult) {
 			v.listHidden = false
 			v.listAutoHidden = false
 		}
-		return v.layout(), SplitToggled
+		return v.reflow(), SplitToggled
 	}
 	if !v.CanSplit() {
 		v.split = false
@@ -115,12 +117,12 @@ func (v View) ToggleSplit() (View, SplitToggleResult) {
 		v.listAutoHidden = true
 		result = SplitAutoHidList
 	}
-	return v.layout(), result
+	return v.reflow(), result
 }
 
 func (v View) SetPalette(palette ui.Palette) View {
 	v.palette = palette
-	return v.layout()
+	return v.reflow()
 }
 
 func (v View) WithFiles(files []File) View {
@@ -143,7 +145,7 @@ func (v View) Resize(width, height int) View {
 		return v
 	}
 	v.width, v.height = width, height
-	return v.layout()
+	return v.reflow()
 }
 
 func (v View) Totals() (files, added, removed int) {
@@ -187,14 +189,14 @@ func (v View) Key(key string) (View, bool) {
 		return v.previousHunk(), true
 	case "s":
 		v.single = !v.single
-		return v.layout(), true
+		return v.reflow(), true
 	case "S":
 		next, _ := v.ToggleSplit()
 		return next, true
 	case "b":
 		v.listHidden = !v.listHidden
 		v.listAutoHidden = false
-		return v.layout(), true
+		return v.reflow(), true
 	case "x":
 		target := v.ExpandTarget()
 		if !target.CanExpand || !target.HasLines {
@@ -217,6 +219,7 @@ func (v View) Key(key string) (View, bool) {
 func (v View) Scroll(delta int) View {
 	if !v.selecting {
 		v.cursor = -1
+		v.leftSide = false
 	}
 	v.offset = v.clampOffset(v.offset + delta)
 	if !v.single {
@@ -257,7 +260,20 @@ func (v View) ScrollList(delta int) View {
 
 func (v View) Click(x, y int) View {
 	if x >= v.listColumns() && y >= 0 && y < v.height {
-		return v.selectRow(v.offset + y)
+		index := v.offset + y
+		if index < len(v.rows) && v.rows[index].kind == rowSplit {
+			row := v.rows[index]
+			col := x - (v.width - v.bodyWidth())
+			left := col < row.leftWidth
+			if col < 0 || col == row.leftWidth || !row.hasCell(left) {
+				return v
+			}
+			if left != v.leftSide {
+				v.selecting = false
+			}
+			v.leftSide = left
+		}
+		return v.selectRow(index)
 	}
 	if x >= v.listColumns() || y < 0 || y >= v.height {
 		return v
@@ -278,6 +294,7 @@ func (v View) selectedPath() string {
 func (v View) selectFile(i int) View {
 	v.cursor = -1
 	v.selecting = false
+	v.leftSide = false
 	if len(v.files) == 0 {
 		return v
 	}
@@ -331,9 +348,43 @@ func (v View) bodyWidth() int {
 	return max(v.width, 1)
 }
 
+func (v View) reflow() View {
+	next := v.layout()
+	if v.cursor < 0 {
+		return next
+	}
+	key := func(row int) lineKey {
+		if left := v.rows[row].left; v.leftSide && left != nil {
+			return left.key
+		}
+		at := v.locations[row]
+		return lineKey{file: at.file, hunk: at.hunk, line: at.lineIdx}
+	}
+	cursor, ok := next.lineRows[key(v.cursor)]
+	if !ok {
+		return next
+	}
+	next.cursor = cursor
+	next.offset = next.clampOffset(cursor - min(v.cursor-v.offset, max(next.height-1, 0)))
+	next.leftSide = v.leftSide || v.locations[v.cursor].line.Op == Removed
+	if v.selecting {
+		next.anchor, next.selecting = next.lineRows[key(v.anchor)]
+		if next.rows[cursor].kind == rowSplit && !v.splitRange {
+			selection, err := v.Selection()
+			if err != nil {
+				return next.ClearSelection()
+			}
+			next.leftSide = selection.Side == "old"
+			next.splitRange = true
+		}
+	}
+	return next
+}
+
 func (v View) layout() View {
 	v.cursor = -1
 	v.selecting = false
+	v.leftSide = false
 	return v.layoutRows()
 }
 
@@ -490,6 +541,7 @@ func (v View) ExpandContext(fileIdx, hunkIdx int, dir ExpandDirection, count int
 	cursorLoc, hasCursor := v.locations[v.cursor]
 	anchorLoc, hasAnchor := v.locations[v.anchor]
 	wasSelecting := v.selecting
+	wasLeft := v.leftSide
 	oldCursor := v.cursor
 	oldOffset := v.offset
 
@@ -525,6 +577,7 @@ func (v View) ExpandContext(fileIdx, hunkIdx int, dir ExpandDirection, count int
 		v.cursor = newCursor
 	}
 	if newCursor >= 0 && oldCursor >= 0 {
+		v.leftSide = wasLeft
 		v.offset = v.clampOffset(oldOffset + (newCursor - oldCursor))
 	} else {
 		v.offset = v.clampOffset(oldOffset)
@@ -837,6 +890,9 @@ func (v View) listRow(i int) string {
 
 func (v View) rowStateAt(i int) rowState {
 	if v.selecting && i >= min(v.anchor, v.cursor) && i <= max(v.anchor, v.cursor) {
+		if !v.rangeIncludes(i) {
+			return rowNormal
+		}
 		if i == v.cursor {
 			return rowSelectedCursor
 		}
@@ -860,7 +916,7 @@ func (v View) Render() string {
 				activeHeader := hasActive && activeKey.file == row.fileIndex && activeKey.hunk == -1
 				line = v.fileHeader(v.files[row.fileIndex], width, activeHeader)
 			} else {
-				line = renderBodyRow(v.palette, row, v.searchQuery, activeKey, hasActive, v.rowStateAt(i))
+				line = renderBodyRow(v.palette, row, v.searchQuery, activeKey, hasActive, v.rowStateAt(i), v.leftSide)
 			}
 		}
 		if v.listColumns() > 0 {

@@ -50,10 +50,50 @@ func TestConfirmDialogNoSearchKeyboardAndMouse(t *testing.T) {
 		t.Fatalf("expected outside click to dismiss without choosing, got %+v", res)
 	}
 
-	optionY := panel.Area.Min.Y + headerLines + len(confirm.messageLines(screen)) + 1
+	optionY := panel.Area.Min.Y + slices.IndexFunc(strings.Split(plain, "\n"), func(line string) bool { return strings.Contains(line, "cannot undo") })
 	_, _, res = confirm.Update(tea.MouseClickMsg{X: panel.Area.Min.X + inset, Y: optionY, Button: tea.MouseLeft}, screen)
 	if !res.Close || !res.Chosen || res.Intent != "delete" {
 		t.Fatalf("expected clicking second option to choose delete, got %+v", res)
+	}
+}
+
+func TestLongConfirmationCanBeReadWithoutMovingTheChoice(t *testing.T) {
+	t.Parallel()
+	screen := Size{Width: 38, Height: 12}
+	body := "Remove worktree\n" + strings.Repeat("File to remove\n", 7) + "Cannot undo"
+	var panel Dialog[string] = NewConfirm(ui.Dark(), "Delete?", body, Medium, []ConfirmOption[string]{
+		{Label: "Cancel", Intent: "cancel"},
+		{Label: "Delete", Intent: "delete", Destructive: true},
+	})
+	start := ansi.Strip(panel.Panel(screen).Content)
+	if !strings.Contains(start, "Remove worktree") || !strings.Contains(start, "pgdn") {
+		t.Fatalf("expected the beginning of the warning and scrolling hint:\n%s", start)
+	}
+	for range 3 {
+		panel, _, _ = panel.Update(tea.KeyPressMsg{Code: tea.KeyPgDown}, screen)
+	}
+	view := panel.Panel(screen)
+	end := ansi.Strip(view.Content)
+	if !strings.Contains(end, "Cannot undo") || !strings.Contains(end, "Delete") || strings.Count(end, "\n")+1 > view.Area.Dy() {
+		t.Fatalf("expected final warning and choices to remain visible:\n%s", end)
+	}
+	_, _, result := panel.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if !result.Chosen || result.Intent != "cancel" {
+		t.Fatalf("scrolling changed the default action: %+v", result)
+	}
+}
+
+func TestSuggestedActionsOnlyAppearOnceWhenBrowsing(t *testing.T) {
+	t.Parallel()
+	list, _ := NewSelect(ui.Dark(), "Commands", Medium, []Item[string]{
+		{Title: "Switch thread", Suggested: true, Category: "Thread", Intent: "switch"},
+		{Title: "Rename thread", Category: "Thread", Intent: "rename"},
+	})
+	screen := Size{Width: 80, Height: 32}
+	next, _, _ := list.Update(tea.KeyPressMsg{Code: tea.KeyDown}, screen)
+	_, _, result := next.Update(tea.KeyPressMsg{Code: tea.KeyEnter}, screen)
+	if result.Intent != "rename" {
+		t.Fatalf("moving past the suggested command selected %q", result.Intent)
 	}
 }
 

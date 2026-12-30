@@ -168,6 +168,28 @@ func TestPersistentPromptHistorySurvivesRestartDraftModeAndThreadSwitch(t *testi
 	}
 }
 
+func TestStashPickerRestoresAnOlderPromptWithItsPastedText(t *testing.T) {
+	t.Parallel()
+	m := bootModel(t, newFakeBackend(), 110, 34)
+	defer m.Close()
+	stash := press('s', tea.ModCtrl)
+	m = typeText(t, m, "Review these lines ")
+	m = drainMsg(t, m, tea.PasteMsg{Content: "first\nsecond\nthird"})
+	m = sendKey(t, m, stash)
+	m = sendKey(t, typeText(t, m, "Another task"), stash)
+	m = sendKey(t, m, stash)
+	assertScreen(t, m, []string{"Review these lines", "Another task"}, nil)
+	m = sendKey(t, typeText(t, m, "review"), press(tea.KeyEnter))
+	if got := m.composer.Draft().Text(); got != "Review these lines first\nsecond\nthird" {
+		t.Fatalf("expected the earlier prompt with its paste, got %q", got)
+	}
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, stash)
+	if got := m.composer.Value(); got != "Another task" {
+		t.Fatalf("the one remaining stash should restore directly, got %q", got)
+	}
+}
+
 func TestHistorySearchPickerViaCtrlRAndSlashHistory(t *testing.T) {
 	t.Parallel()
 	historyPath := filepath.Join(t.TempDir(), config.HistoryFileName)
@@ -186,6 +208,7 @@ func TestHistorySearchPickerViaCtrlRAndSlashHistory(t *testing.T) {
 	m := bootWithOptions(t, fb, 120, 36, WithHistoryPath(historyPath))
 	defer m.Close()
 
+	m = typeText(t, m, "unfinished draft")
 	m = sendKey(t, m, press('r', tea.ModCtrl))
 	if !strings.Contains(screen(m), "Prompt history") {
 		t.Fatalf("expected Ctrl+R to open Prompt history dialog, got:\n%s", screen(m))
@@ -194,6 +217,11 @@ func TestHistorySearchPickerViaCtrlRAndSlashHistory(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.composer.Value() != "investigate sqlite wal lock" {
 		t.Fatalf("expected selected prompt inserted into composer, got %q", m.composer.Value())
+	}
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "unfinished draft" {
+		t.Fatalf("history selection lost the original draft, got %q", m.composer.Value())
 	}
 
 	m = m.withComposer(m.composer.Reset())

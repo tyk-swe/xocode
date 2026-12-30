@@ -1335,8 +1335,10 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("XOCODE_HOME", t.TempDir())
 	repoDir := newCLIRepo(t, "headless")
+	command := "go test " + strings.Repeat("./package/... ", 6) + "\\\n\t./integration/..."
+	reason := "Include the integration suite"
 	mockAdapter := mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{
-		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: "go test ./..."},
+		Approval:   &mock.ApprovalScript{Kind: domain.RequestKindCommand, Prompt: command, Reason: reason},
 		TextDeltas: []string{"Tests passed."},
 	}))
 	adapters := []provider.ProviderAdapter{mockAdapter}
@@ -1352,6 +1354,12 @@ func TestAWaitingCommandPrintsHowToAnswerFromAnotherTerminal(t *testing.T) {
 	printed := printedCommand(t, ctx, &stderr, done, "--decision accept")
 	if printed[1] != "--home" || printed[2] != homeDir {
 		t.Fatalf("the printed command must name the home in use, got %v", printed)
+	}
+	shown := mustRunCLI(t, homeDir, adapters, "thread", "show", printed[5])
+	for _, want := range []string{"\t./integration/...", reason, strings.Join(printed[3:], " "), "--decision decline"} {
+		if !strings.Contains(shown, want) {
+			t.Errorf("thread show omitted %q from the pending approval:\n%s", want, shown)
+		}
 	}
 	for _, blank := range []string{"--decision= ", "--option="} {
 		args := slices.Concat(printed[3:len(printed)-2], []string{blank})
@@ -2273,6 +2281,26 @@ steps:
 	})
 }
 
+func TestSubcommandErrorsPointToTheRelevantHelp(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	for _, tc := range []struct{ args, help, hint string }{
+		{"thread queue lst", "thread queue", "list"},
+		{"completion bsh", "completion", "bash"},
+		{"project lst", "project", "list"},
+		{"thread approve example", "thread approve", "<request-id>"},
+		{"thread list --bad-flag", "thread list", "--bad-flag"},
+	} {
+		_, _, err := runCLI(t, home, nil, strings.Fields(tc.args)...)
+		if err == nil || !strings.Contains(err.Error(), "xocode "+tc.help+" --help") || !strings.Contains(err.Error(), tc.hint) {
+			t.Errorf("xocode %s should explain %q and point to help for %s, got %v", tc.args, tc.hint, tc.help, err)
+		}
+	}
+	if help := mustRunCLI(t, home, nil, "thread", "queue"); !strings.Contains(help, "list") {
+		t.Fatalf("bare queue command should still show its subcommands, got %q", help)
+	}
+}
+
 func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 	t.Run("non-TTY stdin and stdout reject interactive TUI cleanly", func(t *testing.T) {
 		t.Parallel()
@@ -2369,6 +2397,40 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 			t.Fatalf("expected InitialProject to be auto-registered for non-git cwd")
 		}
 	})
+}
+
+func TestThreadScriptCanResumeWorkAndStartFreshWithoutLosingHistory(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	repo := newCLIRepo(t, "script")
+	adapter := mock.New()
+	srv, err := server.Start(t.Context(), home, app.WithExtraAdapters(adapter))
+	check.NoError(t, err, "server")
+	defer srv.Close()
+
+	id := strings.TrimSpace(mustRunCLI(t, home, nil, "thread", "start", "--project", repo, "--provider", string(adapter.InstanceID()), "--wait=false", "-q"))
+	if id == "" {
+		t.Fatal("quiet background start should return a usable thread ID")
+	}
+	mustRunCLI(t, home, nil, "thread", "send", id, "original context")
+	mustRunCLI(t, home, nil, "thread", "settle", id)
+	mustRunCLI(t, home, nil, "thread", "unsettle", id)
+	if proj := showThread(t, home, nil, id); proj.Thread.SettledAt != nil || len(proj.Runs) != 1 {
+		t.Fatalf("unsettle should restore the thread without another turn, got %v and %d runs", proj.Thread.SettledAt, len(proj.Runs))
+	}
+	mustRunCLI(t, home, nil, "thread", "send", id, "--fresh", "new context")
+	calls := adapter.StartCalls()
+	if len(calls) != 2 || calls[0].ProviderThread.ID == calls[1].ProviderThread.ID || calls[1].Message.Text != "new context" {
+		t.Fatalf("expected a new provider conversation, got %+v", calls)
+	}
+	for _, note := range calls[1].AppContext {
+		if strings.Contains(note.Text, "original context") {
+			t.Fatal("fresh send included the previous conversation")
+		}
+	}
+	if shown := mustRunCLI(t, home, nil, "thread", "show", id); !strings.Contains(shown, "original context") || !strings.Contains(shown, "new context") {
+		t.Fatalf("fresh send lost conversation history:\n%s", shown)
+	}
 }
 
 func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
@@ -3635,6 +3697,9 @@ func TestJSONWaitReturnsThePendingRequestWithoutStoppingWork(t *testing.T) {
 	check.NoError(t, json.Unmarshal(stdout.Bytes(), &out), "pending JSON")
 	if out.Status != "needs_input" || out.ThreadID == "" || out.Request.ThreadID != out.ThreadID || len(out.Request.Questions) != 1 || out.Request.Questions[0].ID != "format" {
 		t.Fatalf("pending response = %s", stdout.String())
+	}
+	if _, _, err := runCLI(t, home, nil, "thread", "send", string(out.ThreadID), "--fresh", "new message", "--wait=false"); err == nil || !strings.Contains(err.Error(), "thread answer") {
+		t.Fatalf("fresh send should point to the pending question, got %v", err)
 	}
 	mustRunCLI(t, home, nil, "thread", "answer", string(out.Request.ThreadID), string(out.Request.ID), "--answer", "format=JSON")
 }

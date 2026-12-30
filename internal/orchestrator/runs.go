@@ -521,17 +521,26 @@ func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunIn
 	if err := p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the run was interrupted: %s", reason)); err != nil {
 		return err
 	}
-	if err := requestInterrupt(change, *targetRun, cmd.Reason); err != nil {
+	if err := holdQueue(change); err != nil {
 		return err
 	}
-	rid := targetRun.ID
-	change.cancelStart = &rid
+	if err := interruptProviderTurn(change, *targetRun, cmd.Reason, false); err != nil {
+		return err
+	}
+	return requestTaskStops(change, change.cmdID, "", cmd.Reason)
+}
+
+func interruptProviderTurn(change *threadChange, run domain.Run, reason string, goalOnly bool) error {
+	if err := requestInterrupt(change, run, reason, goalOnly); err != nil {
+		return err
+	}
+	change.cancelStart = &run.ID
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 		Type:   domain.EffectProviderTurnInterrupt,
-		RunID:  &rid,
-		Reason: cmd.Reason,
+		RunID:  &run.ID,
+		Reason: reason,
 	})
-	return requestTaskStops(change, change.cmdID, "", cmd.Reason)
+	return nil
 }
 
 func (e *Runs) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (domain.CommandReceipt, error) {
@@ -555,20 +564,13 @@ func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadS
 	if err := p.pauseGoalOnDisruption(change, reason, fmt.Sprintf("Goal paused because the thread was stopped: %s", reason)); err != nil {
 		return err
 	}
-	if active := p.ActiveRun(change.proj); active != nil {
-		if err := requestInterrupt(change, *active, cmd.Reason); err != nil {
-			return err
-		}
-		rid := active.ID
-		change.cancelStart = &rid
-		change.addEffect(change.cmdID, domain.OutboxEffectRequest{
-			Type:   domain.EffectProviderTurnInterrupt,
-			RunID:  &rid,
-			Reason: cmd.Reason,
-		})
-	}
 	if err := holdQueue(change); err != nil {
 		return err
+	}
+	if active := p.ActiveRun(change.proj); active != nil {
+		if err := interruptProviderTurn(change, *active, cmd.Reason, false); err != nil {
+			return err
+		}
 	}
 	if err := cancelQueuedRuns(change, change.cmdID, domain.Run.IsContinuation); err != nil {
 		return err

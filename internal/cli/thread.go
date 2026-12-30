@@ -53,6 +53,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadArchiveCmd(st),
 		newThreadUnarchiveCmd(st),
 		newThreadSettleCmd(st),
+		newThreadUnsettleCmd(st),
 		newThreadModeCmd(st),
 		newThreadForkCmd(st),
 		newThreadMergeBackCmd(st),
@@ -181,6 +182,10 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					if st.asJSON {
 						return st.writeJSON(cmd, map[string]any{"thread": proj.Thread, "projection": proj})
 					}
+					if quietFlag {
+						_, err := fmt.Fprintln(cmd.OutOrStdout(), proj.Thread.ID)
+						return err
+					}
 					return nil
 				}
 				if len(proj.Runs) == 0 {
@@ -288,6 +293,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 		fastFlag       bool
 		steerFlag      bool
 		queueFlag      bool
+		freshFlag      bool
 		fileFlag       string
 		waitFlag       bool
 		outputOnlyFlag bool
@@ -323,6 +329,13 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				threadID := existingProj.Thread.ID
+				if freshFlag {
+					for _, req := range existingProj.RuntimeRequests {
+						if req.Status == domain.RuntimeRequestPending && req.Kind == domain.RequestKindUserInput {
+							return fmt.Errorf("answer the pending question before starting fresh\n%s", strings.TrimSpace(describeRequest(st.invocation(), req)))
+						}
+					}
+				}
 				initialSeen := snapshotSeenItems(existingProj)
 
 				var modelSelOverride *domain.ModelSelection
@@ -336,7 +349,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 				} else if queueFlag {
 					mode = domain.DispatchQueueAfterActive
 				}
-				res, err := a.SendPrompt(ctx, app.MessageInput{References: refs, ThreadID: threadID, Text: text, AttachmentPaths: attachFlags, ModelSelection: modelSelOverride, DispatchMode: mode, Source: domain.CreationSourceCLI})
+				res, err := a.SendPrompt(ctx, app.MessageInput{References: refs, ThreadID: threadID, Text: text, AttachmentPaths: attachFlags, ModelSelection: modelSelOverride, DispatchMode: mode, FreshContext: freshFlag, Source: domain.CreationSourceCLI})
 				if err != nil {
 					return err
 				}
@@ -395,6 +408,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported")
 	cmd.Flags().BoolVar(&steerFlag, "steer", false, "Steer the running turn instead of queuing, restarting it when the provider cannot steer live")
 	cmd.Flags().BoolVar(&queueFlag, "queue", false, "Explicitly queue message after active run")
+	cmd.Flags().BoolVar(&freshFlag, "fresh", false, "Start a fresh provider session in this thread without removing earlier messages")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "Read message text from file (use - for stdin)")
 	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the resulting run to finish (pass --wait=false to return immediately)")
 	cmd.Flags().BoolVar(&outputOnlyFlag, "output-only", false, "Print only the final assistant reply to stdout")
@@ -402,6 +416,7 @@ func newThreadSendCmd(st *rootState) *cobra.Command {
 	contextFlags(cmd, &refs)
 	cmd.Flags().StringArrayVar(&attachFlags, "attach", nil, "Attach an image or file to the message (repeatable)")
 	cmd.MarkFlagsMutuallyExclusive("steer", "queue")
+	cmd.MarkFlagsMutuallyExclusive("steer", "fresh")
 	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
 	_ = cmd.RegisterFlagCompletionFunc("effort", completeEffortFlag)
 	return cmd
@@ -804,7 +819,7 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				if len(proj.RuntimeRequests) > 0 {
 					fmt.Fprintf(out, "\nRuntime Requests (%d):\n", len(proj.RuntimeRequests))
 					for _, req := range proj.RuntimeRequests {
-						if req.Status == domain.RuntimeRequestPending && req.Kind == domain.RequestKindUserInput {
+						if req.Status == domain.RuntimeRequestPending {
 							fmt.Fprint(out, describeRequest(st.invocation(), req))
 							continue
 						}
@@ -1281,6 +1296,18 @@ func newThreadSettleCmd(st *rootState) *cobra.Command {
 
 	cmd.Flags().BoolVarP(&quietFlag, "quiet", "q", false, "Suppress progress updates")
 	return cmd
+}
+
+func newThreadUnsettleCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:               "unsettle <thread-id>",
+		Short:             "Return a settled thread to the active list without sending a message",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
+		RunE: st.changeThreadState("unsettle", "settled", false, "Reactivated", "", nil, func(tid domain.ThreadID) domain.Command {
+			return choices.SetSettled(tid, false)
+		}),
+	}
 }
 
 func newThreadUnarchiveCmd(st *rootState) *cobra.Command {

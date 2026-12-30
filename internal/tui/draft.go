@@ -21,6 +21,7 @@ type draftState struct {
 	ProjectID       domain.ProjectID
 	Title           string
 	ProviderID      domain.ProviderInstanceID
+	pendingProbe    bool
 	Model           string
 	Options         map[string]any
 	RuntimeMode     domain.RuntimeMode
@@ -101,7 +102,7 @@ func (m Model) useWorktree(branch, base string) (Model, tea.Cmd) {
 
 func (m *Model) enterDraftMode() tea.Cmd {
 	if m.diff != nil {
-		*m = m.finishFeedback()
+		*m = m.closeDiff()
 	}
 	preservedProjectID := m.activeProjectID()
 	*m = m.leaveThread()
@@ -139,6 +140,7 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 	m.draft = draftState{
 		ProjectID:       projectID,
 		ProviderID:      selection.InstanceID,
+		pendingProbe:    !m.providersLoaded,
 		Model:           selection.Model,
 		Options:         selection.Options,
 		RuntimeMode:     rtMode,
@@ -214,9 +216,10 @@ func (m *Model) syncDraftProviderDefaults() {
 	if len(m.providers) == 0 {
 		return
 	}
-	if m.findProvider(m.draft.ProviderID) != nil {
+	if !m.draft.pendingProbe && m.findProvider(m.draft.ProviderID) != nil {
 		return
 	}
+	m.draft.pendingProbe = !m.providersLoaded
 	var explicit domain.ModelSelection
 	if m.initialDraft != nil {
 		explicit = domain.ModelSelection{

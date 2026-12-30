@@ -121,9 +121,7 @@ const (
 )
 
 type threadUndo struct {
-	flag      threadFlag
-	threadID  domain.ThreadID
-	value     bool
+	revert    func(Model) tea.Cmd
 	expiresAt time.Time
 }
 
@@ -183,9 +181,28 @@ func (m Model) toggleThreadFlag(flag threadFlag, id domain.ThreadID) (Model, tea
 		return m, m.setToast(toastError, "No active thread")
 	}
 	was := flag.of(thread)
-	m.undo = &threadUndo{flag: flag, threadID: id, value: was, expiresAt: m.now().Add(undoWindow)}
+	cancelsQueue := flag == flagArchived && !was && thread.QueuedRunCount > 0
+	apply := func(m Model) (Model, tea.Cmd) {
+		m = m.withThreadUndo(func(m Model) tea.Cmd {
+			return m.setThreadFlagCmd(flag, id, was, "Undone")
+		})
+		hint := " · ctrl+z to undo"
+		if cancelsQueue {
+			hint = " · ctrl+z to unarchive only"
+		}
+		return m, m.setThreadFlagCmd(flag, id, !was, flag.notice(!was)+hint)
+	}
+	if cancelsQueue {
+		message := "Archiving \"" + oneLine(m.threadTitle(id)) + "\" cancels its queued work. Unarchiving won't restore the queue."
+		return m.confirmDestructive("Archive thread?", message, "Archive and cancel queue", apply)
+	}
+	return apply(m)
+}
+
+func (m Model) withThreadUndo(revert func(Model) tea.Cmd) Model {
+	m.undo = &threadUndo{revert: revert, expiresAt: m.now().Add(undoWindow)}
 	m.bumpDomain(domainThreads)
-	return m, m.setThreadFlagCmd(flag, id, !was, flag.notice(!was)+" · ctrl+z to undo")
+	return m
 }
 
 func (m Model) canUndo() bool {
@@ -200,7 +217,7 @@ func (m Model) undoThreadChange() (Model, tea.Cmd) {
 	undo := *m.undo
 	m.undo = nil
 	m.bumpDomain(domainThreads)
-	return m, m.setThreadFlagCmd(undo.flag, undo.threadID, undo.value, "Undone")
+	return m, undo.revert(m)
 }
 
 func (m Model) findThread(id domain.ThreadID) (domain.ThreadShell, bool) {
@@ -430,8 +447,19 @@ func groupTriageEntries(threads []domain.ThreadShell) []threadListEntry {
 	return entries
 }
 
+func deferredThread(t domain.ThreadShell, now time.Time) bool {
+	return t.ArchivedAt == nil && t.PendingRuntimeRequest == nil && t.IsSnoozed(now)
+}
+
+func (m Model) navigationThreads() []domain.ThreadShell {
+	now := m.now()
+	return slices.DeleteFunc(m.triageOrderedThreads(false), func(t domain.ThreadShell) bool {
+		return deferredThread(t, now)
+	})
+}
+
 func (m Model) cycleThread(step int) (Model, tea.Cmd) {
-	entries := groupTriageEntries(m.triageOrderedThreads(false))
+	entries := groupTriageEntries(m.navigationThreads())
 	threads := make([]domain.ThreadShell, 0, len(entries))
 	for _, entry := range entries {
 		threads = append(threads, entry.threads...)
@@ -528,7 +556,7 @@ func (m Model) nextActionableThread(exclude domain.ThreadID) (domain.ThreadID, b
 			}
 		}
 	}
-	ordered := m.triageOrderedThreads(false)
+	ordered := m.navigationThreads()
 	if len(ordered) == 0 {
 		return "", false
 	}

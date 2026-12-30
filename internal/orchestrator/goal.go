@@ -15,6 +15,17 @@ func isGoalContinuationRun(run domain.Run) bool {
 	return run.GoalContinuation
 }
 
+func (p CommandPolicy) stopGoalTurns(change *threadChange, reason string) error {
+	if err := cancelQueuedRuns(change, change.cmdID, isGoalContinuationRun); err != nil {
+		return err
+	}
+	run := p.ActiveRun(change.proj)
+	if run == nil || !run.GoalContinuation || run.Status == domain.RunStatusWaiting || interruptRequested(change.proj, run.ID) {
+		return nil
+	}
+	return interruptProviderTurn(change, *run, reason, true)
+}
+
 func (p CommandPolicy) DecideThreadGoalUpdate(
 	proj domain.ThreadProjection,
 	cmd domain.ThreadGoalUpdateCommand,
@@ -71,7 +82,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if b.proj.Thread.Goal.Status != domain.ThreadGoalActive {
 			return CommandDecision{}, policyErr(ErrCommandRejected, cmd.CommandID, proj.Thread.ID, "", "", fmt.Sprintf("cannot pause a %s goal", b.proj.Thread.Goal.Status))
 		}
-		if err := cancelQueuedRuns(b, cmd.CommandID, isGoalContinuationRun); err != nil {
+		if err := p.stopGoalTurns(b, "Goal paused by user."); err != nil {
 			return CommandDecision{}, err
 		}
 		updated := *b.proj.Thread.Goal
@@ -133,7 +144,7 @@ func (p CommandPolicy) DecideThreadGoalUpdate(
 		if b.proj.Thread.Goal == nil {
 			return b.result(), nil
 		}
-		if err := cancelQueuedRuns(b, cmd.CommandID, isGoalContinuationRun); err != nil {
+		if err := p.stopGoalTurns(b, "Goal cleared by user."); err != nil {
 			return CommandDecision{}, err
 		}
 		if err := b.emit(domain.EventThreadGoalUpdated, ThreadGoalUpdatedPayload{Goal: nil}, nil, nil); err != nil {

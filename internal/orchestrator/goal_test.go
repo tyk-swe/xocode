@@ -407,6 +407,14 @@ func TestThreadGoalYieldsToUserQueuedMessagesAndPendingRequests(t *testing.T) {
 		if nextActive == nil || nextActive.ID != userRunID || nextActive.GoalContinuation {
 			t.Fatalf("expected user queued run %s to start before goal continuation, got %+v", userRunID, nextActive)
 		}
+		paused, err := policy.DecideThreadGoalUpdate(*changeC.proj, domain.ThreadGoalUpdateCommand{
+			BaseCommand: domain.NewBaseCommand(proj.Thread.ID, domain.CmdThreadGoalUpdate),
+			Action:      domain.ThreadGoalActionPause,
+		}, now.Add(time.Minute))
+		check.NoError(t, err, "pause during a user turn")
+		if _, stopping := paused.Projection.StopRequest(userRunID); stopping {
+			t.Fatal("pausing the goal should leave the user's own turn running")
+		}
 	})
 
 	t.Run("pending runtime request blocks then resumes goal on resolution", func(t *testing.T) {
