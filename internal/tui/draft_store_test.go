@@ -687,15 +687,19 @@ func TestThreadMutatedMsgPreservesDraftWhenQueuedEditCannotRestore(t *testing.T)
 	m = runCmd(t, m, selectCmd)
 	m = runCmd(t, m, editCmd)
 
-	stashed, ok := m.threadDrafts["thr_1"]
-	if !ok {
-		t.Fatalf("expected edited prompt stashed on thr_1 when switched away, got threadDrafts=%+v", m.threadDrafts)
+	if len(m.recoveryQueue) != 1 {
+		t.Fatalf("expected edited prompt queued for recovery when switched away, got recoveryQueue=%+v threadDrafts=%+v", m.recoveryQueue, m.threadDrafts)
 	}
-	if got := stashed.draft.Text(); got != "original queued refined" {
-		t.Fatalf("stashed draft text = %q, want %q", got, "original queued refined")
+	m = sendKey(t, typeText(t, m, "/recover"), press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("expected recovery to switch back to thr_1, got %q", m.ActiveThreadID())
 	}
-	if stashed.editingRun != "" || len(stashed.editingAttachmentIDs) != 0 {
-		t.Fatalf("expected stashed draft editingRun cleared, got run=%q atts=%v", stashed.editingRun, stashed.editingAttachmentIDs)
+	if got := m.composer.Draft().Text(); got != "original queued refined" {
+		t.Fatalf("recovered draft text = %q, want %q", got, "original queued refined")
+	}
+	if m.editingQueuedRunID != "" || len(m.editingAttachmentIDs) != 0 {
+		t.Fatalf("expected recovered draft editingRun cleared, got run=%q atts=%v", m.editingQueuedRunID, m.editingAttachmentIDs)
 	}
 }
 

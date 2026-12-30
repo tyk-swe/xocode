@@ -804,7 +804,7 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				if len(proj.RuntimeRequests) > 0 {
 					fmt.Fprintf(out, "\nRuntime Requests (%d):\n", len(proj.RuntimeRequests))
 					for _, req := range proj.RuntimeRequests {
-						if req.Status == domain.RuntimeRequestPending && req.Kind == domain.RequestKindUserInput {
+						if req.Status == domain.RuntimeRequestPending {
 							fmt.Fprint(out, describeRequest(st.invocation(), req))
 							continue
 						}
