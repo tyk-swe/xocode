@@ -91,6 +91,9 @@ func (v View) selectRow(row int) View {
 	}
 	if !v.selecting {
 		v.anchor = row
+		if v.rows[row].kind == rowSplit && v.rows[row].right == nil {
+			v.leftSide = true
+		}
 	}
 	v.selecting, v.cursor, v.selected = true, row, v.locations[row].file
 	if row < v.offset {
@@ -124,6 +127,12 @@ func (v View) moveCursor(step int) View {
 		if !ok || v.selecting && at.file != v.locations[v.anchor].file {
 			continue
 		}
+		if v.selecting && v.rows[i].kind == rowSplit && !v.rows[i].hasCell(v.leftSide) {
+			continue
+		}
+		if !v.selecting {
+			v.leftSide = false
+		}
 		next := v.selectRow(i)
 		next.selecting = v.selecting
 		next.selected = at.file
@@ -146,6 +155,12 @@ func (v View) Selection() (Selection, error) {
 	first, last := v.locations[a], v.locations[b]
 	if first.file != last.file {
 		return Selection{}, fmt.Errorf("select a range in one file")
+	}
+	if v.leftSide {
+		return Capture(v.files, v.files[first.file].Path, "old", v.rows[a].oldNumber, v.rows[b].oldNumber)
+	}
+	if v.rows[a].kind == rowSplit {
+		return Capture(v.files, v.files[first.file].Path, "new", first.line.Number, last.line.Number)
 	}
 	old, newSide := false, false
 	for i := a; i <= b; i++ {

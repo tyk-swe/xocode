@@ -185,6 +185,21 @@ func (m Model) Complete() Model {
 
 func (m Model) sync() Model {
 	value, cursor := m.input.Value(), m.cursorOffset()
+	if value == m.synced && cursor != m.syncedCursor {
+		for _, p := range m.pastes {
+			end := p.at + len(p.label)
+			if cursor <= p.at || cursor >= end {
+				continue
+			}
+			if cursor < m.syncedCursor {
+				m.input.SetCursorColumn(m.input.Column() - utf8.RuneCountInString(value[p.at:cursor]))
+			} else {
+				m.input.SetCursorColumn(m.input.Column() + utf8.RuneCountInString(value[cursor:end]))
+			}
+			cursor = m.cursorOffset()
+			break
+		}
+	}
 	m.pastes = trackPastes(m.pastes, m.synced, value, min(m.syncedCursor, cursor))
 	m.synced, m.syncedCursor = value, cursor
 	previous := m.popup
@@ -194,7 +209,7 @@ func (m Model) sync() Model {
 	}
 	m.dismissed = ""
 	if commands := matchCommands(value, m.commandCatalog()); len(commands) > 0 {
-		m.popup = popup{kind: popupCommands, commands: commands}
+		m.popup = popup{kind: popupCommands, commands: commands, token: value}
 	} else if token, ok := mentionToken(value[:cursor]); ok {
 		var names []string
 		var choices []prompt.Choice
@@ -228,9 +243,9 @@ func (m Model) sync() Model {
 			}
 		}
 	}
-	if m.popup.kind == previous.kind && previous.cursor < m.popup.size() {
+	if m.popup.kind == previous.kind && m.popup.token == previous.token && previous.cursor < m.popup.size() {
 		m.popup.cursor = previous.cursor
-		if previous.err != nil && previous.token == m.popup.token && previous.files[previous.cursor] == m.popup.files[m.popup.cursor] {
+		if previous.err != nil && previous.files[previous.cursor] == m.popup.files[m.popup.cursor] {
 			m.popup.err = previous.err
 		}
 	}
@@ -268,7 +283,8 @@ func (m Model) commandCatalog() []keymap.Command {
 func commandsEqual(a, b []keymap.Command) bool {
 	return slices.EqualFunc(a, b, func(x, y keymap.Command) bool {
 		return x.ID == y.ID && x.Slash == y.Slash && x.Title == y.Title && x.Args == y.Args &&
-			x.NeedsArgs == y.NeedsArgs && x.Category == y.Category && slices.Equal(x.Aliases, y.Aliases)
+			x.NeedsArgs == y.NeedsArgs && x.Category == y.Category && slices.Equal(x.Aliases, y.Aliases) &&
+			x.Suggested == y.Suggested && x.SearchOnly == y.SearchOnly
 	})
 }
 
@@ -286,21 +302,23 @@ func matchCommands(input string, catalog []keymap.Command) []keymap.Command {
 		return nil
 	}
 	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-	var exact, rest []keymap.Command
+	var first, matches, more []keymap.Command
 	for _, command := range catalog {
 		if command.Slash == "" {
 			continue
 		}
 		switch {
-		case command.Slash == prefix || slices.Contains(command.Aliases, prefix):
-			exact = append(exact, command)
+		case prefix == "" && command.SearchOnly:
+			more = append(more, command)
+		case prefix == "" && command.Suggested, command.Slash == prefix, slices.Contains(command.Aliases, prefix):
+			first = append(first, command)
 		case strings.HasPrefix(command.Slash, prefix) || slices.ContainsFunc(command.Aliases, func(alias string) bool {
 			return strings.HasPrefix(alias, prefix)
 		}):
-			rest = append(rest, command)
+			matches = append(matches, command)
 		}
 	}
-	return append(exact, rest...)
+	return append(append(first, matches...), more...)
 }
 
 func matchFiles(files []string, query string, excludeDirs bool) []string {

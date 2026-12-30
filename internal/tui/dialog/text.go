@@ -141,6 +141,7 @@ func (t Text[I]) Panel(screen Size) Panel {
 	lines, height, area := t.layout(screen)
 	from := max(min(t.offset, len(lines)-height), 0)
 	out := header(t.palette, t.title, area.Dx())
+	out[headerLines-1] = scrollHint(t.palette, area.Dx(), from, height, len(lines))
 	for _, line := range lines[from:min(from+height, len(lines))] {
 		out = append(out, strings.Repeat(" ", inset)+line)
 	}

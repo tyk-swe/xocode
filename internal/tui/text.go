@@ -14,6 +14,23 @@ func firstLinePreview(s string, maxLen int) string {
 	return ui.Truncate(line, maxLen)
 }
 
+func shortcutRows(p ui.Palette, width, keyWidth int) func(string, string) []string {
+	keys, description := ui.Fg(p.Text), ui.Fg(p.Muted)
+	return func(left, right string) []string {
+		size := ansi.StringWidth(left)
+		column := max(keyWidth, size) + 1
+		if width-column >= keyWidth {
+			gap := strings.Repeat(" ", column-size)
+			return []string{keys.Render(left) + gap + description.Render(ui.Truncate(right, width-column))}
+		}
+		lines := styledLines(keys, wrapPlain(left, width))
+		for _, line := range wrapPlain(right, width-2) {
+			lines = append(lines, "  "+description.Render(line))
+		}
+		return lines
+	}
+}
+
 func alignLeftRight(left, right string, width int) string {
 	if width <= 0 {
 		return ""

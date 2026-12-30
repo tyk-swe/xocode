@@ -22,6 +22,8 @@ While a turn is running, `follow_up_behavior = "queue"` queues ordinary follow-u
 
 Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message (which joins the end), resume the queue, or start one of its messages yourself. Starting a selected message runs it first and releases the remaining queue. Automatic notices keep their place by request time as you reorder your own messages. You can cancel a notice or resume the queue, but you cannot edit, move, steer, or start a notice on its own.
 
+If a queued message starts or is canceled while you edit it, use `/recover` in the same terminal to retrieve your changes as an unsent prompt. Review it before sending to avoid repeating work.
+
 ### Steering by restart
 
 A provider that cannot steer a running turn, such as generic ACP, is steered by restarting it. `/steer`, the other follow-up action, promoting a queued prompt, and `thread send --steer` interrupt the turn and start it again within the same run with your message, ending the provider process if it does not stop within 10 seconds. Ordinary follow-ups are still queued, and so is a steer sent before the turn has started.
@@ -68,7 +70,7 @@ When Claude Code or Codex fails a run on a usage limit and reports when the limi
 
 ## Archive and settlement
 
-Both archiving and settling require a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the thread's provider session, and an archived thread accepts no new work until you unarchive it.
+Both archiving and settling require a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the provider session. The TUI asks for confirmation if work is queued. Unarchiving lets you send new work, but it cannot restore a canceled queue.
 
 A background sweep runs every minute while the server is running and settles inactive finished threads, or threads whose pull request has merged or closed, using the last known state of linked pull requests:
 
