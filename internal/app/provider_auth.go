@@ -167,7 +167,7 @@ func BuildProviderLoginPlan(ctx context.Context, id domain.ProviderInstanceID, p
 		}
 		plan.Mode = "cli"
 		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "claude")
-		plan.Args = []string{"login"}
+		plan.Args = []string{"auth", "login"}
 		plan.Env = FormatEnvOverrides(overrides)
 		return plan, nil
 	case domain.DriverCodex:
@@ -288,20 +288,24 @@ func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) 
 	return a.ProbeProvider(ctx, id)
 }
 
+func CLIProviderLogoutCommand(p config.ProviderInstanceConfig) (string, []string) {
+	bin := cmp.Or(strings.TrimSpace(p.Command), string(p.Driver))
+	if p.Driver == domain.DriverClaude {
+		return bin, []string{"auth", "logout"}
+	}
+	return bin, []string{"logout"}
+}
+
 func runCLIProviderLogout(ctx context.Context, id domain.ProviderInstanceID, p config.ProviderInstanceConfig) error {
 	overrides, _, err := ProviderIsolationEnvOverrides(p)
 	if err != nil {
 		return err
 	}
-	defaultBin := "claude"
-	if p.Driver == domain.DriverCodex {
-		defaultBin = "codex"
-	}
-	bin := cmp.Or(strings.TrimSpace(p.Command), defaultBin)
+	bin, args := CLIProviderLogoutCommand(p)
 	logoutCtx, cancel := provider.WithDefaultTimeout(ctx, providerLogoutTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(logoutCtx, bin, "logout")
+	cmd := exec.CommandContext(logoutCtx, bin, args...)
 	proc.KillGroupOnCancel(cmd)
 	if dir := strings.TrimSpace(p.Workdir); dir != "" {
 		cmd.Dir = dir
