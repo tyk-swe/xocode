@@ -278,7 +278,7 @@ func matchesRecallPrefix(entry Draft, query string) bool {
 
 func (m Model) Stash() (Model, string) {
 	if !m.Empty() {
-		return m.StashDraft(), "Draft stashed (ctrl+s to restore)"
+		return m.StashDraft(), "Draft stashed"
 	}
 	if len(m.stashes) == 0 {
 		return m, "No stashed drafts"
@@ -292,8 +292,12 @@ func (m Model) StashDraft() Model {
 	if m.Empty() {
 		return m
 	}
-	m.stashes = tail(append(slices.Clip(m.stashes), m.Draft()), stashLimit)
-	return m.Reset()
+	return m.WithStashed(m.Draft()).Reset()
+}
+
+func (m Model) WithStashed(draft Draft) Model {
+	m.stashes = tail(append(slices.Clip(m.stashes), draft), stashLimit)
+	return m
 }
 
 func tail(values []Draft, limit int) []Draft {

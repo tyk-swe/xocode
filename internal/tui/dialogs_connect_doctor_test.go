@@ -136,6 +136,33 @@ func TestConnectSlashAliasesOpenConnectDialog(t *testing.T) {
 	}
 }
 
+func TestLogoutNeedsConfirmationForTheChosenProvider(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var signedOut []domain.ProviderInstanceID
+	fb.logoutFn = func(id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+		signedOut = append(signedOut, id)
+		return provider.ProbeResult{}, nil
+	}
+	m := bootModel(t, fb, 40, 16)
+	defer m.Close()
+	m = sendKey(t, typeText(t, m, "/login"), press(tea.KeyEnter))
+	m = typeText(t, m, "acp-local")
+	logout := press('l', tea.ModCtrl)
+	m = sendKey(t, m, logout)
+	assertScreen(t, m, []string{"Sign out", "acp-local", "Cancel"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(signedOut) != 0 {
+		t.Fatalf("default action signed out of %v", signedOut)
+	}
+	m = sendKey(t, m, logout)
+	m = sendKey(t, m, press(tea.KeyDown))
+	sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(signedOut, []domain.ProviderInstanceID{"acp-local"}) {
+		t.Fatalf("expected only the confirmed account to sign out, got %v", signedOut)
+	}
+}
+
 func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T) {
 	t.Parallel()
 

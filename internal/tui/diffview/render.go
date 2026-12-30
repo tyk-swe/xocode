@@ -64,8 +64,16 @@ type bodyRow struct {
 	cell       rowCell
 	left       *rowCell
 	right      *rowCell
+	oldNumber  int
 	leftWidth  int
 	rightWidth int
+}
+
+func (r bodyRow) hasCell(left bool) bool {
+	if left {
+		return r.left != nil
+	}
+	return r.right != nil
 }
 
 type renderOptions struct {
@@ -83,7 +91,7 @@ func Hunks(palette ui.Palette, file File, width int) (lines []string, starts []i
 	rows, starts := buildHunkRows(palette, file, width, renderOptions{}, rowRecorder{})
 	lines = make([]string, len(rows))
 	for i, row := range rows {
-		lines[i] = renderBodyRow(palette, row, "", lineKey{}, false, rowNormal)
+		lines[i] = renderBodyRow(palette, row, "", lineKey{}, false, rowNormal, false)
 	}
 	return lines, starts
 }
@@ -213,7 +221,9 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 	var rows []bodyRow
 	emitPair := func(leftIdx, rightIdx int) {
 		var leftWrapped, rightWrapped [][]ui.Span
+		var oldNumber int
 		if leftIdx >= 0 {
+			oldNumber = hunk.Lines[leftIdx].Old
 			leftWrapped = ui.Wrap(before[leftIdx], leftContent)
 		}
 		if rightIdx >= 0 {
@@ -279,6 +289,7 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 				kind:       rowSplit,
 				left:       leftCell,
 				right:      rightCell,
+				oldNumber:  oldNumber,
 				leftWidth:  leftWidth,
 				rightWidth: rightWidth,
 			})
@@ -317,43 +328,26 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 	return rows
 }
 
-func renderBodyRow(palette ui.Palette, row bodyRow, query string, activeKey lineKey, hasActive bool, state rowState) string {
+func renderBodyRow(palette ui.Palette, row bodyRow, query string, activeKey lineKey, hasActive bool, state rowState, leftSide bool) string {
 	switch row.kind {
 	case rowUnified:
 		return renderRowCell(palette, row.cell, query, activeKey, hasActive, state)
 	case rowSplit:
-		left := renderBlankSplitCell(palette, row.leftWidth, state)
-		if row.left != nil {
-			left = renderRowCell(palette, *row.left, query, activeKey, hasActive, state)
+		cell := func(content *rowCell, width int, active bool) string {
+			if content == nil {
+				return lipgloss.NewStyle().Background(palette.Panel).Render(strings.Repeat(" ", width))
+			}
+			style := rowNormal
+			if active {
+				style = state
+			}
+			return renderRowCell(palette, *content, query, activeKey, hasActive, style)
 		}
-		right := renderBlankSplitCell(palette, row.rightWidth, state)
-		if row.right != nil {
-			right = renderRowCell(palette, *row.right, query, activeKey, hasActive, state)
-		}
-		dividerBg := palette.Panel
-		if state == rowSelected || state == rowSelectedCursor {
-			dividerBg = ui.Blend(palette.Selected, palette.Panel, selectionBodyAlpha)
-		}
-		dividerStyle := lipgloss.NewStyle().Foreground(palette.Border).Background(dividerBg)
-		if state == rowCursor || state == rowSelectedCursor {
-			dividerStyle = dividerStyle.Underline(true)
-		}
-		return left + dividerStyle.Render("│") + right
+		divider := lipgloss.NewStyle().Foreground(palette.Border).Background(palette.Panel).Render("│")
+		return cell(row.left, row.leftWidth, leftSide) + divider + cell(row.right, row.rightWidth, !leftSide)
 	default:
 		return row.raw
 	}
-}
-
-func renderBlankSplitCell(palette ui.Palette, width int, state rowState) string {
-	bg := palette.Panel
-	if state == rowSelected || state == rowSelectedCursor {
-		bg = ui.Blend(palette.Selected, palette.Panel, selectionBodyAlpha)
-	}
-	style := lipgloss.NewStyle().Background(bg)
-	if state == rowCursor || state == rowSelectedCursor {
-		style = style.Underline(true)
-	}
-	return style.Render(strings.Repeat(" ", width))
 }
 
 func renderRowCell(palette ui.Palette, cell rowCell, query string, activeKey lineKey, hasActive bool, state rowState) string {

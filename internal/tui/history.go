@@ -19,6 +19,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 const promptHistoryLimit = 1000
@@ -294,6 +295,23 @@ func (m Model) syncComposerHistory(threadPrompts []string) Model {
 	return m
 }
 
+func (m Model) toggleStash() (Model, tea.Cmd) {
+	next, notice := m.composer.Stash()
+	if key := m.registry().ShortcutFor(keymap.InputStash); key != "" && !m.composer.Empty() {
+		notice += " · restore with " + key + " on an empty prompt"
+	}
+	m = m.withComposer(next)
+	return m, m.setToast(toastInfo, notice)
+}
+
+func (m Model) replacePrompt(draft composer.Draft) (Model, tea.Cmd) {
+	var notice tea.Cmd
+	if !m.composer.Empty() {
+		m, notice = m.toggleStash()
+	}
+	return m.withComposer(m.composer.Restore(draft)), notice
+}
+
 func (m Model) openHistory(query string) (Model, tea.Cmd) {
 	source := listSource{domains: domainHistory, items: Model.historyDialogItems}
 	domains := m.domainSnapshot(source.domains)
@@ -334,7 +352,7 @@ func (m Model) historyDialogItems() []dialog.Item[intent] {
 			Keywords: text,
 			Hint:     hint,
 			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.withComposer(m.composer.Restore(selected)), nil
+				return m.replacePrompt(selected)
 			},
 		})
 	}

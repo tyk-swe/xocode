@@ -160,26 +160,26 @@ func (m Model) activeThreadLineage() (domain.ThreadLineage, bool) {
 	return domain.ThreadLineage{}, false
 }
 
-func (m Model) openSideChat(raw string) (Model, tea.Cmd) {
-	fresh, prompt := parseSideChatArgs(raw)
+func (m Model) openSideChat(sc SlashCommand) (Model, tea.Cmd) {
+	if m.diff != nil {
+		return m.rejectCommand(sc, "Close diff view before opening side chat")
+	}
+	if m.activeThreadID == "" {
+		return m.rejectCommand(sc, "No active thread for side chat")
+	}
+	if lineage, ok := m.activeThreadLineage(); ok {
+		if lineage.SideChat {
+			return m.rejectCommand(sc, "Cannot open a side chat from another side chat")
+		}
+		if lineage.IsDelegatedTask() {
+			return m.rejectCommand(sc, "Cannot open a side chat from a subagent thread")
+		}
+	}
+	fresh, prompt := parseSideChatArgs(sc.Raw)
 	return m.openSideChatWithMode(prompt, fresh)
 }
 
 func (m Model) openSideChatWithMode(prompt string, fresh bool) (Model, tea.Cmd) {
-	if m.diff != nil {
-		return m, m.setToast(toastError, "Close diff view before opening side chat")
-	}
-	if m.activeThreadID == "" {
-		return m, m.setToast(toastError, "No active thread for side chat")
-	}
-	if lineage, ok := m.activeThreadLineage(); ok {
-		if lineage.SideChat {
-			return m, m.setToast(toastError, "Cannot open a side chat from another side chat")
-		}
-		if lineage.IsDelegatedTask() {
-			return m, m.setToast(toastError, "Cannot open a side chat from a subagent thread")
-		}
-	}
 	trimmed := strings.TrimSpace(prompt)
 	if !fresh && m.sideChat != nil && m.sideChat.contextThreadID == m.activeThreadID {
 		if m.sideChat.loading {

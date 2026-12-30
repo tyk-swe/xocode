@@ -106,6 +106,7 @@ func (v View) revealMatch() View {
 	fileChanged := match.file != v.selected
 	v.selected = match.file
 	v.selecting = false
+	v.leftSide = false
 	if v.selected < v.listOffset {
 		v.listOffset = v.selected
 	} else if v.height > 0 && v.selected >= v.listOffset+v.height {
@@ -120,8 +121,9 @@ func (v View) revealMatch() View {
 			v.offset = v.clampOffset(row - v.height/3)
 		}
 		if match.hunk >= 0 {
-			if _, isCode := v.locations[row]; isCode {
+			if at, isCode := v.locations[row]; isCode {
 				v.cursor = row
+				v.leftSide = v.rows[row].kind == rowSplit && (at.lineIdx != match.line || at.line.Op == Removed)
 			} else {
 				v.cursor = -1
 			}
