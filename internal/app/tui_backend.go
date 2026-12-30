@@ -179,6 +179,10 @@ func (b *TUIBackend) ListProviders(ctx context.Context) ([]provider.ProbeResult,
 	return b.app.ProbeProviders(ctx), nil
 }
 
+func (b *TUIBackend) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	return b.app.ProbeProvider(ctx, id)
+}
+
 func (b *TUIBackend) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	return b.app.DiscoverProviderModels(ctx)
 }

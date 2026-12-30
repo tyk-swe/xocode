@@ -533,7 +533,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.scratchDraft(sc.Raw)
 	case keymap.Snooze:
 		if sc.Raw == "" {
-			return m.openSnooze()
+			return m.openSnooze(m.activeThreadID)
 		}
 		return m.changeInbox(m.activeThreadID, domain.CmdThreadSnoozeSet, sc.Raw)
 	case keymap.Unsnooze:

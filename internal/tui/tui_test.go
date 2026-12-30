@@ -1268,6 +1268,34 @@ func (f *fakeBackend) ListProviders(context.Context) ([]provider.ProbeResult, er
 	return append([]provider.ProbeResult(nil), f.providers...), nil
 }
 
+func (f *fakeBackend) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	probes, _ := f.ListProviders(ctx)
+	for _, probe := range probes {
+		if probe.InstanceID == id {
+			return probe, nil
+		}
+	}
+	return provider.ProbeResult{}, fmt.Errorf("provider %s not found", id)
+}
+
+func (f *fakeBackend) ChangeInbox(_ context.Context, in domain.ThreadInboxInput) (domain.CommandReceipt, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if in.Action != domain.CmdThreadSnoozeSet {
+		return domain.CommandReceipt{}, fmt.Errorf("unexpected inbox action %s", in.Action)
+	}
+	var until *time.Time
+	if in.Until != "" {
+		parsed, err := time.Parse(time.RFC3339, in.Until)
+		if err != nil {
+			return domain.CommandReceipt{}, err
+		}
+		until = &parsed
+	}
+	f.threads[in.ThreadID].Thread.SnoozedUntil = until
+	return domain.CommandReceipt{}, nil
+}
+
 func (f *fakeBackend) UsageLimits(_ context.Context, providerInstanceID domain.ProviderInstanceID) ([]domain.RateLimitSnapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -4261,6 +4289,12 @@ func TestComposerPopupsHeightInvarianceRecallStashAndPlanToggle(t *testing.T) {
 		t.Fatalf("expected Alt+Up to load latest queued run into composer, got %q", m.composer.Value())
 	}
 	m = typeText(t, m, " edited")
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	assertScreen(t, m, []string{"/recover"}, nil)
+	m = sendKey(t, typeText(t, m, "/recover"), press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.editedQueuedRuns) != 1 || fb.editedQueuedRuns[0].RunID != "run_q_2" || fb.editedQueuedRuns[0].Text != "second queued edited" {
 		t.Fatalf("expected EditQueuedRun submitted, got %+v", fb.editedQueuedRuns)
@@ -5923,6 +5957,7 @@ func TestRollbackRestoresPromptAndStashesDraftForBothModes(t *testing.T) {
 
 	m = sendKey(t, m, press('c', tea.ModCtrl))
 	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.composer.Value() != "Build the Bubble Tea TUI layout." {
 		t.Fatalf("expected ctrl+c cleared prompt stashed and restorable first, got %q", m.composer.Value())
 	}
@@ -6097,6 +6132,29 @@ func TestNilActiveProjGuardsPreventPanics(t *testing.T) {
 	got := nextAny.(Model)
 	if got.activeProj != nil {
 		t.Fatal("expected activeProj cleared after EventThreadDeleted")
+	}
+}
+
+func TestHomeRechecksMissingProviderBeforeCreatingAThread(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.providers = fb.providers[:1]
+	fb.providers[0].Installed, fb.providers[0].Available = false, false
+	m := bootWithOptions(t, fb, 100, 30)
+	defer m.Close()
+	m = typeText(t, m, "Review the changes")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !m.IsDraftMode() || m.composer.Value() != "Review the changes" || len(fb.createdInputs) != 0 {
+		t.Fatal("a missing provider should leave the first prompt in place without creating a failed thread")
+	}
+	fb.providers[0].Installed, fb.providers[0].AuthRequired = true, true
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"/login", "Review the changes"}, nil)
+	fb.providers[0].AuthRequired, fb.providers[0].Available = false, true
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, nil, []string{"Create thread failed", "sign in with /login"})
+	if len(fb.createdInputs) != 1 || fb.createdInputs[0].InitialMessage != "Review the changes" {
+		t.Fatalf("expected a single submission after setup, got %+v", fb.createdInputs)
 	}
 }
 
@@ -6858,6 +6916,33 @@ func TestSearchDiscardsObsoleteResultsAndKeepsExplicitUnread(t *testing.T) {
 	assertScreen(t, current, []string{"No results found"}, []string{"latest result", "archived match"})
 }
 
+func TestSnoozeFromSwitcherSkipsTheThreadUntilUndo(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 132, 42)
+	defer m.Close()
+	m = sendKey(t, m, press('o', tea.ModCtrl))
+	m = typeText(t, m, "Fix SQLite WAL lock")
+	m = sendKey(t, m, press('m', tea.ModAlt))
+	m = sendKey(t, typeText(t, m, "snooze"), press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Snooze thread", "Until"}, nil)
+	wake := m.now().Add(time.Hour).UTC().Truncate(time.Second)
+	m = sendKey(t, typeText(t, m, wake.Format(time.RFC3339)), press(tea.KeyEnter))
+	if got := fb.threads["thr_2"].Thread.SnoozedUntil; got == nil || !got.Equal(wake) || m.ActiveThreadID() != "thr_1" {
+		t.Fatalf("snooze should target the selected thread without opening it, got %v on %s", got, m.ActiveThreadID())
+	}
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	m = sendKey(t, m, press('.', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_1" {
+		t.Fatal("cycling should skip snoozed work")
+	}
+	m = sendKey(t, m, press('z', tea.ModCtrl))
+	m = sendKey(t, m, press('.', tea.ModAlt))
+	if m.ActiveThreadID() != "thr_2" || fb.threads["thr_2"].Thread.SnoozedUntil != nil {
+		t.Fatal("undo should return the snoozed thread to navigation")
+	}
+}
+
 func TestExpiredSnoozeDisappearsWithoutClearingExplicitUnread(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -6868,7 +6953,7 @@ func TestExpiredSnoozeDisappearsWithoutClearingExplicitUnread(t *testing.T) {
 	defer m.Close()
 	m.now = func() time.Time { return until.Add(-time.Minute) }
 	m = leader(t, m, 'l')
-	assertScreen(t, m, []string{"snoozed until", "● Fix SQLite WAL lock"}, nil)
+	assertScreen(t, m, []string{"Snoozed", "snoozed until", "● Fix SQLite WAL lock"}, nil)
 	m.now = func() time.Time { return until }
 	m = drainMsg(t, m, m.loadSnapshotCmd()())
 	assertScreen(t, m, []string{"● Fix SQLite WAL lock"}, []string{"snoozed until"})
@@ -8413,7 +8498,7 @@ func TestStructuredPRIssueAndScheduleDialogsAvoidRawJSONAndJargon(t *testing.T) 
 	assertScreen(t, m, []string{"Delete thread?", "saved checkpoints and worktree"}, []string{"Search", "hidden checkpoint refs"})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m, _ = m.openSnooze()
+	m, _ = m.openSnooze(m.activeThreadID)
 	assertScreen(t, m, []string{"Snooze thread"}, []string{"RFC3339"})
 	m = sendKey(t, m, press(tea.KeyEscape))
 
@@ -8738,6 +8823,27 @@ func TestRuntimeCommandCatalogAlignsComposerPaletteAndHelp(t *testing.T) {
 	m = typeText(t, m, "/del")
 	if m.composer.Completing() {
 		t.Fatalf("thread-only /delete must not appear in draft mode autocomplete")
+	}
+}
+
+func TestCancellingAnEditedQueueItemCannotResendIt(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	thread := fb.threads["thr_1"]
+	thread.Runs = append(thread.Runs, domain.Run{ID: "queued", ThreadID: thread.Thread.ID, Status: domain.RunStatusQueued, UserMessageID: "followup"})
+	thread.Messages = append(thread.Messages, domain.ConversationMessage{ID: "followup", Role: domain.MessageRoleUser, Text: "review the change"})
+	m := bootModel(t, fb, 100, 28)
+	defer m.Close()
+	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
+	m = typeText(t, m, " tomorrow")
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.cancelledQueuedRuns, []domain.RunID{"queued"}) || len(fb.sentMessages) != 0 || len(fb.editedQueuedRuns) != 0 {
+		t.Fatalf("cancelled %v, sent %v, edited %v", fb.cancelledQueuedRuns, fb.sentMessages, fb.editedQueuedRuns)
+	}
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "review the change tomorrow" {
+		t.Fatalf("lost unsaved edit %q", m.composer.Value())
 	}
 }
 

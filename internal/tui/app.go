@@ -366,7 +366,7 @@ func (m Model) Close() {
 	if m.sub != nil {
 		m.sub.close()
 	}
-	m.flushDraftsNow()
+	m.collectPrivateFeedback().flushDraftsNow()
 	if m.clipboard != nil {
 		m.clipboard.close()
 	}
@@ -653,6 +653,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadCreatedMsg:
+		if msg.probe != nil {
+			m.upsertProvider(*msg.probe)
+			m.recalculateLayout()
+			if msg.err == nil && msg.origin == m.origin() {
+				m.clearToast()
+			}
+		}
 		if msg.err != nil {
 			lost := msg.lost
 			if !lost.hasOrigin {
@@ -691,7 +698,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.sideChat != nil {
 			m, closeSideCmd = m.closeSideChat()
 		}
-		m = m.leaveThread()
+		m = m.collectPrivateFeedback().leaveThread()
 		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
 			m = m.stashAndSetComposer(msg.prompt)
@@ -880,6 +887,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case actionResultMsg:
 		var cmds []tea.Cmd
+		if msg.err == nil && msg.undo != nil {
+			m = m.withThreadUndo(msg.undo)
+		}
 		switch {
 		case msg.err != nil:
 			var outcome recoveryOutcome
@@ -1718,7 +1728,7 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 
 func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (Model, tea.Cmd) {
 	if m.diff != nil {
-		m = m.finishFeedback()
+		m = m.closeDiff()
 	}
 	m.jump = ""
 	var closeSideCmd tea.Cmd

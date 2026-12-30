@@ -504,14 +504,23 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	m.editingAttachmentIDs = domain.AttachmentIDsOf(queued[i].attachments)
 	draft := composer.FromMessage(queued[i].text, queued[i].attachments)
 	m = m.withComposer(m.composer.StashDraft().Restore(draft).Dismiss())
+	return m.queuedEditNotice()
+}
+
+func (m Model) queuedEditNotice() (Model, tea.Cmd) {
 	return m, m.setToast(toastInfo, fmt.Sprintf("Editing queued prompt · %s saves, esc cancels", m.sendShortcut()))
 }
 
 func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
+	notice := "Cancelled queued message"
 	if m.editingQueuedRunID == id {
-		m.editingQueuedRunID = ""
+		m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
+		if !m.composer.Empty() {
+			m = m.withComposer(m.composer.StashDraft())
+			notice += " · edit stashed"
+		}
 	}
-	return m, m.dispatchCmd("Cancelled queued message", choices.CancelQueuedRun(m.activeThreadID, id))
+	return m, m.dispatchCmd(notice, choices.CancelQueuedRun(m.activeThreadID, id))
 }
 
 func (m Model) withQueuedRun(queued []queuedRun, first bool, emptyMsg string, act func(Model, domain.RunID) (Model, tea.Cmd)) (Model, tea.Cmd) {

@@ -262,9 +262,17 @@ func (m Model) Stash() (Model, string) {
 	if len(m.stashes) == 0 {
 		return m, "No stashed drafts"
 	}
-	last := m.stashes[len(m.stashes)-1]
-	m.stashes = m.stashes[:len(m.stashes)-1]
-	return m.Restore(last), "Draft restored"
+	return m.RestoreStash(len(m.stashes) - 1), "Draft restored"
+}
+
+func (m Model) Stashes() []Draft {
+	return slices.Clone(m.stashes)
+}
+
+func (m Model) RestoreStash(index int) Model {
+	draft := m.stashes[index]
+	m.stashes = slices.Delete(slices.Clone(m.stashes), index, index+1)
+	return m.Restore(draft)
 }
 
 func (m Model) StashDraft() Model {

@@ -23,6 +23,7 @@ const (
 	categoryPinned   = "Pinned"
 	categoryActive   = "Active"
 	categoryWorking  = "Working"
+	categorySnoozed  = "Snoozed"
 	categoryToday    = "Today"
 	categorySettled  = "Settled"
 	categoryArchived = "Archived"
@@ -186,6 +187,13 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 			if m.unread[id] {
 				readTitle, readCmd = "Mark read", domain.CmdThreadReadMark
 			}
+			snooze := dialog.Item[intent]{Key: "snooze", Title: "Snooze thread", Intent: func(m Model) (Model, tea.Cmd) {
+				return m.openSnooze(id)
+			}}
+			if current.IsSnoozed(m.now()) {
+				snooze.Title = "Wake thread"
+				snooze.Intent = func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, domain.CmdThreadSnoozeSet, "") }
+			}
 			tagsDesc := "Add or remove thread tags"
 			if len(current.Tags) > 0 {
 				tagsDesc = formatThreadTags(current.Tags)
@@ -197,6 +205,7 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 				{Key: "settle", Title: settleTitle, Description: "Move between active and settled", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagSettled, id) }},
 				{Key: "archive", Title: archiveTitle, Description: "Hide or restore from the main list", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagArchived, id) }},
 				{Key: "read", Title: readTitle, Description: "Update inbox unread indicator", Intent: func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, readCmd, "") }},
+				snooze,
 				{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }},
 			}
 		},
@@ -542,6 +551,22 @@ func (m Model) threadItems() []dialog.Item[intent] {
 			return t.ProjectID != activeProject
 		})
 	}
+	var snoozed []dialog.Item[intent]
+	now := m.now()
+	for _, thread := range threads {
+		if deferredThread(thread, now) {
+			snoozed = append(snoozed, m.threadItem(thread, categorySnoozed, m.projectTitle(thread.ProjectID)))
+		}
+	}
+	if len(snoozed) > 0 {
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			return deferredThread(t, now)
+		})
+	}
+	return append(m.visibleThreadItems(threads), snoozed...)
+}
+
+func (m Model) visibleThreadItems(threads []domain.ThreadShell) []dialog.Item[intent] {
 	if m.groupThreads {
 		return m.groupedThreadItems(threads)
 	}
@@ -773,14 +798,37 @@ func (m Model) projectItems() []dialog.Item[intent] {
 }
 
 func (m Model) changeInbox(id domain.ThreadID, action domain.CommandType, until string) (Model, tea.Cmd) {
-	return m, m.actionCmd("Thread updated", true, func(ctx context.Context, b Backend) error {
-		_, err := b.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until})
-		return err
+	input := domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until}
+	var undo func(Model) tea.Cmd
+	notice := "Thread updated"
+	if action == domain.CmdThreadSnoozeSet {
+		thread, ok := m.findThread(id)
+		if !ok {
+			return m, m.setToast(toastError, "No active thread")
+		}
+		notice = "Thread snoozed"
+		if until == "" {
+			notice = "Thread awake"
+		}
+		notice += " · ctrl+z to undo"
+		undo = func(m Model) tea.Cmd {
+			previous := domain.ThreadInboxInput{ThreadID: id, Action: action}
+			if thread.IsSnoozed(m.now()) {
+				previous.Until = thread.SnoozedUntil.Format(time.RFC3339Nano)
+			}
+			return m.actionCmd("Undone", true, func(ctx context.Context, b Backend) error {
+				_, err := b.ChangeInbox(ctx, previous)
+				return err
+			})
+		}
+	}
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		_, err := b.ChangeInbox(ctx, input)
+		return actionResultMsg{notice: notice, err: err, reload: true, undo: undo}
 	})
 }
 
-func (m Model) openSnooze() (Model, tea.Cmd) {
-	id := m.activeThreadID
+func (m Model) openSnooze(id domain.ThreadID) (Model, tea.Cmd) {
 	f, cmd := dialog.NewForm(m.palette, "Snooze thread", "snooze", []dialog.Field{{Label: "Until", Placeholder: "e.g. 30m, 2h, or 2026-01-15T09:00:00Z", Required: true}}, func(v []string) intent {
 		return func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, domain.CmdThreadSnoozeSet, v[0]) }
 	})

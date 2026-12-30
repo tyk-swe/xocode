@@ -295,7 +295,31 @@ func (m Model) syncComposerHistory(threadPrompts []string) Model {
 	return m
 }
 
+func (m Model) openStash(drafts []composer.Draft) (Model, tea.Cmd) {
+	items := make([]dialog.Item[intent], 0, len(drafts))
+	for i, draft := range slices.Backward(drafts) {
+		items = append(items, dialog.Item[intent]{
+			Key:   strconv.Itoa(i),
+			Title: historyItemTitle(draft.Value()),
+			Intent: func(m Model) (Model, tea.Cmd) {
+				m = m.withComposer(m.composer.RestoreStash(i))
+				return m, m.setToast(toastInfo, "Draft restored")
+			},
+		})
+	}
+	m.clearToast()
+	return m.menu("Stashed prompts", "Select a prompt to restore in this session", items)
+}
+
 func (m Model) toggleStash() (Model, tea.Cmd) {
+	if m.editingQueuedRunID != "" {
+		return m.queuedEditNotice()
+	}
+	if m.composer.Empty() {
+		if drafts := m.composer.Stashes(); len(drafts) > 1 {
+			return m.openStash(drafts)
+		}
+	}
 	next, notice := m.composer.Stash()
 	if key := m.registry().ShortcutFor(keymap.InputStash); key != "" && !m.composer.Empty() {
 		notice += " · restore with " + key + " on an empty prompt"
@@ -305,6 +329,9 @@ func (m Model) toggleStash() (Model, tea.Cmd) {
 }
 
 func (m Model) replacePrompt(draft composer.Draft) (Model, tea.Cmd) {
+	if m.editingQueuedRunID != "" {
+		return m.queuedEditNotice()
+	}
 	var notice tea.Cmd
 	if !m.composer.Empty() {
 		m, notice = m.toggleStash()
