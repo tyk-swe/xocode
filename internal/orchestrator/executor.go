@@ -348,6 +348,7 @@ func (e *commandExecutor) decideThread(ctx context.Context, cmd domain.Command, 
 			return err
 		}
 		change.events, change.effects, change.proj = decision.Events, decision.Effects, &decision.Projection
+		change.cancelStart = decision.cancelStart
 		return nil
 	})
 }

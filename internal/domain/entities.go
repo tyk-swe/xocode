@@ -1242,6 +1242,7 @@ type TurnItem struct {
 	Progress           string             `json:"progress,omitempty"`
 	Result             string             `json:"result,omitempty"`
 
+	GoalOnly       bool       `json:"goalOnly,omitempty"`
 	UnresponsiveAt *time.Time `json:"unresponsiveAt,omitempty"`
 	StartedAt      *time.Time `json:"startedAt,omitempty"`
 	CompletedAt    *time.Time `json:"completedAt,omitempty"`
