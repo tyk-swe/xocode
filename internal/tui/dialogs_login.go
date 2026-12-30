@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -41,10 +42,13 @@ func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
 			if key == "" {
 				return m, nil
 			}
-			return m, tea.Batch(
-				m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
-				m.logoutProviderCmd(domain.ProviderInstanceID(key)),
-			)
+			message := "Sign out of " + key + "? This may also sign you out of the provider's CLI."
+			return m.confirmDestructive("Sign out", message, "Sign out", func(m Model) (Model, tea.Cmd) {
+				return m, tea.Batch(
+					m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
+					m.logoutProviderCmd(domain.ProviderInstanceID(key)),
+				)
+			})
 		}),
 		modelAction(keymap.DialogConnect, "connect", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openConnect()
@@ -333,13 +337,14 @@ func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) 
 			m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Sign in exited with error (%s)", msg.instanceID), msg.err)),
 		)
 	}
-	m.discoveringModels = true
-	m.bumpDomain(domainProviders)
-	return m, tea.Batch(
-		m.loadProvidersCmd(),
-		m.discoverModelsCmd(),
-		m.setToast(toastSuccess, fmt.Sprintf("Finished sign-in for %s", msg.instanceID)),
-	)
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		probe, err := b.ProbeProvider(ctx, msg.instanceID)
+		result := provider.AuthResult{}
+		if probe.Available {
+			result.Message = fmt.Sprintf("Finished sign-in for %s", msg.instanceID)
+		}
+		return providerAuthFinishedMsg{instanceID: msg.instanceID, result: result, probe: probe, err: err}
+	})
 }
 
 func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, tea.Cmd) {

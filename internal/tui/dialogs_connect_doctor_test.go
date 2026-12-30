@@ -136,8 +136,57 @@ func TestConnectSlashAliasesOpenConnectDialog(t *testing.T) {
 	}
 }
 
+func TestLogoutNeedsConfirmationForTheChosenProvider(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var signedOut []domain.ProviderInstanceID
+	fb.logoutFn = func(id domain.ProviderInstanceID) (provider.LogoutResult, error) {
+		signedOut = append(signedOut, id)
+		return provider.LogoutResult{LoggedOut: true}, nil
+	}
+	m := bootModel(t, fb, 40, 16)
+	defer m.Close()
+	m = sendKey(t, typeText(t, m, "/login"), press(tea.KeyEnter))
+	m = typeText(t, m, "acp-local")
+	logout := press('l', tea.ModCtrl)
+	m = sendKey(t, m, logout)
+	assertScreen(t, m, []string{"Sign out", "acp-local", "Cancel"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(signedOut) != 0 {
+		t.Fatalf("default action signed out of %v", signedOut)
+	}
+	m = sendKey(t, m, logout)
+	m = sendKey(t, m, press(tea.KeyDown))
+	sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(signedOut, []domain.ProviderInstanceID{"acp-local"}) {
+		t.Fatalf("expected only the confirmed account to sign out, got %v", signedOut)
+	}
+}
+
 func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T) {
 	t.Parallel()
+
+	t.Run("a successful CLI login makes the first draft usable", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		for i := range fb.providers {
+			fb.providers[i].Available = false
+		}
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{InstanceID: id, Mode: "cli", Command: "codex", Args: []string{"login"}}, nil
+		}
+		m := bootWithOptions(t, fb, 100, 30)
+		defer m.Close()
+		m.execProcess = func(_ *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			fb.providers[1].Available = true
+			return func() tea.Msg { return cb(nil) }
+		}
+		m = sendKey(t, typeText(t, m, "/login codex"), press(tea.KeyEnter))
+		sendKey(t, typeText(t, m, "Review the build"), press(tea.KeyEnter))
+		if len(fb.createdInputs) != 1 || fb.createdInputs[0].ModelSelection.InstanceID != "codex" {
+			t.Fatalf("expected first prompt to use the newly available provider, got %+v", fb.createdInputs)
+		}
+	})
 
 	t.Run("cli login runs via execProcess with isolated env", func(t *testing.T) {
 		t.Parallel()
@@ -350,6 +399,7 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 		m.execProcess = func(c *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
 			capturedCmd = strings.Join(c.Args, " ")
 			capturedEnv = c.Env
+			fb.providers[len(fb.providers)-1].Available = true
 			return func() tea.Msg { return cb(nil) }
 		}
 
@@ -410,6 +460,9 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 		assertScreen(t, m, []string{"Sign in to provider", "Pi"}, nil)
 
 		m = sendKey(t, m, press('l', tea.ModCtrl))
+		assertScreen(t, m, []string{"Sign out", "pi", "Cancel"}, nil)
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
 		assertScreen(t, m, []string{"secret_env"}, []string{"Sign out failed"})
 	})
 }

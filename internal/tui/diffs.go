@@ -116,6 +116,7 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 }
 
 func (m Model) closeDiff() Model {
+	m = m.collectPrivateFeedback()
 	m.diff = nil
 	m.bumpDomain(domainDiff)
 	m.recalculateLayout()
@@ -380,12 +381,12 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.diff.view.HasSearch() {
 			return m.withDiffView(m.diff.view.ClearSearch()), nil
 		}
-		return m.finishFeedback(), nil
+		return m.closeDiff(), nil
 	case "q":
 		if m.diff.view.Selecting() {
 			return m.withDiffView(m.diff.view.ClearSelection()), nil
 		}
-		return m.finishFeedback(), nil
+		return m.closeDiff(), nil
 	case "S":
 		view, res := m.diff.view.ToggleSplit()
 		m = m.withDiffView(view)
@@ -851,6 +852,7 @@ var diffShortcutSections = []diffShortcutSection{
 			{"s", "Toggle single-file / all-files"},
 			{"b", "Toggle file list or file picker"},
 			{"w", "Toggle ignoring whitespace"},
+			{"x/X", "Expand context or show all lines"},
 			{"d", "Switch diff source"},
 			{"o", "Open file and line in editor"},
 			{"R", "Retry loading diff"},
@@ -873,11 +875,7 @@ var diffShortcutSections = []diffShortcutSection{
 func (m Model) diffShortcutsBody(width int) []string {
 	const keyCol = 16
 	heading := ui.Fg(m.palette.Muted).Bold(true)
-	keys, description := ui.Fg(m.palette.Text), ui.Fg(m.palette.Muted)
-	row := func(left, right string) string {
-		padded := fmt.Sprintf("%-*s ", keyCol, left)
-		return keys.Render(ui.Truncate(padded, width)) + description.Render(ui.Truncate(right, max(width-lipgloss.Width(padded), 0)))
-	}
+	row := shortcutRows(m.palette, width, keyCol)
 	var lines []string
 	for i, section := range diffShortcutSections {
 		if i > 0 {
@@ -885,7 +883,7 @@ func (m Model) diffShortcutsBody(width int) []string {
 		}
 		lines = append(lines, heading.Render(section.title))
 		for _, entry := range section.rows {
-			lines = append(lines, row(entry[0], entry[1]))
+			lines = append(lines, row(entry[0], entry[1])...)
 		}
 	}
 	return lines

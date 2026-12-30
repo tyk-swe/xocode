@@ -102,7 +102,7 @@ func TestCLIProviderLoginAndLogoutCLIWrapper(t *testing.T) {
 	markerPath := filepath.Join(homeDir, "invocations.log")
 	fakeBin := filepath.Join(homeDir, "fake-claude")
 
-	script := "#!/bin/sh\necho \"$1|$CLAUDE_CONFIG_DIR\" >> " + markerPath + "\nexit 0\n"
+	script := "#!/bin/sh\necho \"$*|$CLAUDE_CONFIG_DIR\" >> " + markerPath + "\nexit 0\n"
 	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake-claude: %v", err)
 	}
@@ -129,7 +129,7 @@ func TestCLIProviderLoginAndLogoutCLIWrapper(t *testing.T) {
 		t.Fatalf("read invocations.log: %v", err)
 	}
 	logText := string(logBytes)
-	if !strings.Contains(logText, "login|"+claudeDir) || !strings.Contains(logText, "logout|"+claudeDir) {
+	if !strings.Contains(logText, "auth login|"+claudeDir) || !strings.Contains(logText, "auth logout|"+claudeDir) {
 		t.Fatalf("expected fake-claude login and logout invoked with CLAUDE_CONFIG_DIR=%s, got:\n%s", claudeDir, logText)
 	}
 }

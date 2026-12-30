@@ -111,6 +111,7 @@ type (
 	}
 	threadCreatedMsg struct {
 		projection domain.ThreadProjection
+		probe      *provider.ProbeResult
 		revision   uint64
 		origin     viewOrigin
 		background bool
@@ -201,6 +202,7 @@ type (
 	}
 	actionResultMsg struct {
 		notice      string
+		undo        func(Model) tea.Cmd
 		err         error
 		reload      bool
 		lost        restore
@@ -480,9 +482,28 @@ func (m Model) createThreadCmd(input CreateThreadInput, lost restore, background
 		lost.origin, lost.hasOrigin = origin, true
 	}
 	m.draftStore.Pin(input.AttachmentPaths)
+	id := input.ModelSelection.InstanceID
+	current := m.findProvider(id)
+	recheck := current != nil && !current.Available && (!current.Installed || current.AuthRequired)
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		proj, err := b.CreateThread(ctx, input)
-		return threadCreatedMsg{projection: proj, revision: revision, origin: origin, background: background, err: err, lost: lost}
+		result := threadCreatedMsg{revision: revision, origin: origin, background: background, lost: lost}
+		if recheck {
+			probe, err := b.ProbeProvider(ctx, id)
+			if err != nil {
+				result.err = err
+				return result
+			}
+			result.probe = &probe
+			if !probe.Available {
+				result.err = fmt.Errorf("%s is unavailable. Choose another provider with /models or run /doctor", providerName(probe))
+				if probe.AuthRequired {
+					result.err = fmt.Errorf("sign in with /login %s before sending", id)
+				}
+				return result
+			}
+		}
+		result.projection, result.err = b.CreateThread(ctx, input)
+		return result
 	})
 }
 

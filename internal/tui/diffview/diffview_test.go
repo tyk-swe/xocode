@@ -282,6 +282,39 @@ func TestSplitLayoutPairsChangesAndFallsBackWhenNarrow(t *testing.T) {
 	}
 }
 
+func TestSplitFeedbackUsesTheClickedOrSearchedSide(t *testing.T) {
+	t.Parallel()
+	diff := checkpoint.DiffResult{Patch: patch("m.go", "@@ -9,4 +19,4 @@\n keep\n-old_one\n-old_two\n+new_one\n+new_two\n tail\n")}
+	split, _ := view(t, diff, 130, 20).Key("S")
+	expect := func(v View, side, code string, start int) {
+		t.Helper()
+		sel, err := v.Selection()
+		if err != nil || sel.Side != side || sel.Code != code || sel.Start != start {
+			t.Fatalf("wanted %s line %d with %q, got %+v, err=%v", side, start, code, sel, err)
+		}
+	}
+	left := split.Click(50, 3)
+	expect(left, "old", "old_one", 10)
+	expect(left.Click(50, 4), "old", "old_one\nold_two", 10)
+	narrow := left.Click(50, 4).Resize(72, 6)
+	expect(narrow, "old", "old_one\nold_two", 10)
+	expect(narrow.Resize(130, 20), "old", "old_one\nold_two", 10)
+	expect(split.Click(104, 4).Resize(72, 6), "new", "new_two", 21)
+	expect(split.Click(50, 2).Resize(72, 6), "old", "keep", 9)
+	expect(split.Click(104, 2).Click(104, 4).Resize(72, 6), "new", "keep\nnew_one\nnew_two", 19)
+	expect(left.Click(104, 3), "new", "new_one", 20)
+	removed, _ := split.Search("old_two").Key("v")
+	expect(removed, "old", "old_two", 11)
+	added, _ := split.Search("new_two").Key("v")
+	expect(added, "new", "new_two", 21)
+
+	long := strings.Repeat("removed ", 12) + "end"
+	wrapped, _ := view(t, checkpoint.DiffResult{Patch: patch("m.go", "@@ -1 +1 @@\n-"+long+"\n+short\n")}, 90, 12).Key("S")
+	continued, _ := wrapped.Key("j")
+	selected, _ := continued.Key("v")
+	expect(selected, "old", long, 1)
+}
+
 func TestCrossFileSearchHighlightsAndRevealsMatchesInSingleMode(t *testing.T) {
 	t.Parallel()
 	diff := checkpoint.DiffResult{

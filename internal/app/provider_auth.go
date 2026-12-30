@@ -168,7 +168,7 @@ func BuildProviderLoginPlan(ctx context.Context, id domain.ProviderInstanceID, p
 		}
 		plan.Mode = "cli"
 		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "claude")
-		plan.Args = []string{"login"}
+		plan.Args = []string{"auth", "login"}
 		plan.Env = FormatEnvOverrides(overrides)
 		return plan, nil
 	case domain.DriverCodex:
@@ -284,24 +284,13 @@ func BuildProviderLogoutPlan(id domain.ProviderInstanceID, p config.ProviderInst
 		Dir:         strings.TrimSpace(p.Workdir),
 	}
 	switch p.Driver {
-	case domain.DriverClaude:
+	case domain.DriverClaude, domain.DriverCodex:
 		overrides, _, err := ProviderIsolationEnvOverrides(p)
 		if err != nil {
 			return provider.LogoutPlan{}, err
 		}
 		plan.Mode = "cli"
-		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "claude")
-		plan.Args = []string{"logout"}
-		plan.Env = FormatEnvOverrides(overrides)
-		return plan, nil
-	case domain.DriverCodex:
-		overrides, _, err := ProviderIsolationEnvOverrides(p)
-		if err != nil {
-			return provider.LogoutPlan{}, err
-		}
-		plan.Mode = "cli"
-		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "codex")
-		plan.Args = []string{"logout"}
+		plan.Command, plan.Args = CLIProviderLogoutCommand(p)
 		plan.Env = FormatEnvOverrides(overrides)
 		return plan, nil
 	case domain.DriverPi:
@@ -377,6 +366,14 @@ func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) 
 		return provider.LogoutResult{}, err
 	}
 	return provider.LogoutResult{LoggedOut: true, Probe: probe}, nil
+}
+
+func CLIProviderLogoutCommand(p config.ProviderInstanceConfig) (string, []string) {
+	bin := cmp.Or(strings.TrimSpace(p.Command), string(p.Driver))
+	if p.Driver == domain.DriverClaude {
+		return bin, []string{"auth", "logout"}
+	}
+	return bin, []string{"logout"}
 }
 
 func runCLIProviderLogoutPlan(ctx context.Context, id domain.ProviderInstanceID, plan provider.LogoutPlan) error {

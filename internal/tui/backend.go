@@ -361,6 +361,7 @@ type Backend interface {
 	RedoCheckpoint(ctx context.Context, input RedoCheckpointInput) error
 
 	ListProviders(ctx context.Context) ([]provider.ProbeResult, error)
+	ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error)
 	DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult
 	DefaultConfig() config.Config
 	SetTheme(ctx context.Context, theme string) error

@@ -189,6 +189,10 @@ func (m Model) hidePlan(key string, hidden bool) Model {
 }
 
 func (m Model) handlePromptKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
+	if p, ok := m.prompt.(dock.Permission); ok && !p.Editing() && msg.Text != "" && !m.promptArmed() {
+		m.promptShownAt = m.now()
+		return m, nil
+	}
 	if m.prompt.Editing() && msg.Text == "" {
 		if id, ok := m.binding(keymap.Global, msg.String()); ok {
 			return m.run(id, SlashCommand{})
@@ -361,11 +365,15 @@ func (m Model) withoutQuestionDraft(id domain.RuntimeRequestID) Model {
 	return m
 }
 
+func (m Model) currentDraft() restore {
+	return restore{draft: m.composer.Draft(), freshContext: m.freshContext, editingRun: m.editingQueuedRunID, editingAttachmentIDs: m.editingAttachmentIDs}
+}
+
 func (m Model) leaveThread() Model {
 	if m.activeThreadID == "" {
 		return m.withComposer(m.composer.StashDraft())
 	}
-	saved := restore{draft: m.composer.Draft(), freshContext: m.freshContext, editingRun: m.editingQueuedRunID, editingAttachmentIDs: m.editingAttachmentIDs}
+	saved := m.currentDraft()
 	if q, ok := m.prompt.(dock.Question); ok {
 		m = m.saveQuestion(q)
 	}
@@ -436,6 +444,10 @@ func (m Model) recover(lost restore, err error) (Model, recoveryOutcome) {
 	}
 	if lost.draft.Empty() {
 		return m, recoveryNone
+	}
+	if lost.editingRun != "" && !m.canRestoreQueuedEdit(lost, err) {
+		draft := restore{draft: lost.draft, origin: lost.origin, hasOrigin: lost.hasOrigin}
+		return m.enqueueDraftRecovery(draft, err), recoveryQueued
 	}
 	if lost.hasOrigin && lost.origin != m.origin() {
 		if lost.origin.thread != "" && lost.editingRun == "" {
