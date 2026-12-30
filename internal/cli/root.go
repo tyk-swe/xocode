@@ -259,6 +259,33 @@ func unknownCommandError(cmd *cobra.Command, arg string) error {
 	return fmt.Errorf("unknown command %q for %q (run '%s --help' for usage)", arg, cmd.CommandPath(), cmd.CommandPath())
 }
 
+func usageError(cmd *cobra.Command, err error) error {
+	return fmt.Errorf("%w\nUsage: %s\nRun '%s --help' for details", err, cmd.UseLine(), cmd.CommandPath())
+}
+
+func configureSubcommands(parent *cobra.Command) {
+	for _, cmd := range parent.Commands() {
+		if !cmd.Runnable() && cmd.HasSubCommands() {
+			cmd.Args = nil
+			cmd.SuggestionsMinimumDistance = parent.SuggestionsMinimumDistance
+			cmd.RunE = func(cmd *cobra.Command, args []string) error {
+				if len(args) > 0 {
+					return unknownCommandError(cmd, args[0])
+				}
+				return cmd.Help()
+			}
+		} else if validate := cmd.Args; validate != nil {
+			cmd.Args = func(cmd *cobra.Command, args []string) error {
+				if err := validate(cmd, args); err != nil {
+					return usageError(cmd, err)
+				}
+				return nil
+			}
+		}
+		configureSubcommands(cmd)
+	}
+}
+
 func (s *rootState) ensureInteractiveTUI() error {
 	if s.cfg.tuiRunner == nil {
 		return fmt.Errorf("interactive TUI runner is not configured")
@@ -658,6 +685,8 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	)
 
 	root.InitDefaultCompletionCmd()
+	root.SetFlagErrorFunc(usageError)
+	configureSubcommands(root)
 	for _, c := range root.Commands() {
 		if c.Name() == "completion" {
 			c.GroupID = groupSettings

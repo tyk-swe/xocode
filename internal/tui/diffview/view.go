@@ -61,6 +61,7 @@ type View struct {
 	rowHunks       map[int]hunkRef
 	anchor, cursor int
 	selecting      bool
+	leftSide       bool
 	palette        ui.Palette
 	files          []File
 	width          int
@@ -281,6 +282,7 @@ func (v View) Key(key string) (View, bool) {
 func (v View) Scroll(delta int) View {
 	if !v.selecting {
 		v.cursor = -1
+		v.leftSide = false
 	}
 	v.offset = v.clampOffset(v.offset + delta)
 	if !v.single {
@@ -321,7 +323,20 @@ func (v View) ScrollList(delta int) View {
 
 func (v View) Click(x, y int) View {
 	if x >= v.listColumns() && y >= 0 && y < v.height {
-		return v.selectRow(v.offset + y)
+		index := v.offset + y
+		if index < len(v.rows) && v.rows[index].kind == rowSplit {
+			row := v.rows[index]
+			col := x - (v.width - v.bodyWidth())
+			left := col < row.leftWidth
+			if col < 0 || col == row.leftWidth || !row.hasCell(left) {
+				return v
+			}
+			if left != v.leftSide {
+				v.selecting = false
+			}
+			v.leftSide = left
+		}
+		return v.selectRow(index)
 	}
 	if x >= v.listColumns() || y < 0 || y >= v.height {
 		return v
@@ -342,6 +357,7 @@ func (v View) selectedPath() string {
 func (v View) selectFile(i int) View {
 	v.cursor = -1
 	v.selecting = false
+	v.leftSide = false
 	if len(v.files) == 0 {
 		return v
 	}
@@ -398,6 +414,7 @@ func (v View) bodyWidth() int {
 func (v View) layout() View {
 	v.cursor = -1
 	v.selecting = false
+	v.leftSide = false
 	return v.layoutRows()
 }
 
@@ -608,6 +625,7 @@ func (v View) applyExpandedFileHunks(fileIdx int, file File, nextHunks []Hunk) V
 	cursorLoc, hasCursor := v.locations[v.cursor]
 	anchorLoc, hasAnchor := v.locations[v.anchor]
 	wasSelecting := v.selecting
+	wasLeft := v.leftSide
 	oldCursor := v.cursor
 	oldOffset := v.offset
 
@@ -643,6 +661,7 @@ func (v View) applyExpandedFileHunks(fileIdx int, file File, nextHunks []Hunk) V
 		v.cursor = newCursor
 	}
 	if newCursor >= 0 && oldCursor >= 0 {
+		v.leftSide = wasLeft
 		v.offset = v.clampOffset(oldOffset + (newCursor - oldCursor))
 	} else {
 		v.offset = v.clampOffset(oldOffset)
@@ -1130,7 +1149,7 @@ func (v View) Render() string {
 				activeHeader := hasActive && activeKey.file == row.fileIndex && activeKey.hunk == -1
 				line = v.fileHeader(v.files[row.fileIndex], width, activeHeader)
 			} else {
-				line = renderBodyRow(v.palette, row, v.searchQuery, activeKey, hasActive, v.rowStateAt(i))
+				line = renderBodyRow(v.palette, row, v.searchQuery, activeKey, hasActive, v.rowStateAt(i), v.leftSide)
 			}
 		}
 		if v.listColumns() > 0 {

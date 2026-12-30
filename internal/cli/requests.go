@@ -494,11 +494,11 @@ func describeRequest(invocation string, request domain.RuntimeRequest) string {
 
 func printable(text string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || unicode.IsPrint(r) {
+		if r == '\n' || r == '\t' || unicode.IsPrint(r) {
 			return r
 		}
 		return unicode.ReplacementChar
-	}, text)
+	}, strings.ReplaceAll(text, "\r\n", "\n"))
 }
 
 func shellQuote(value string) string {

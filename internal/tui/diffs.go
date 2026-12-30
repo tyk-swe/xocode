@@ -926,7 +926,7 @@ var diffShortcutSections = []diffShortcutSection{
 			{"s", "Toggle single-file / all-files"},
 			{"b", "Toggle file list or file picker"},
 			{"w", "Toggle ignoring whitespace"},
-			{"x/X", "Expand hunk or full file context"},
+			{"x/X", "Expand context or show all lines"},
 			{"d", "Switch diff source"},
 			{"o", "Open file and line in editor"},
 			{"R", "Retry loading diff"},
@@ -949,11 +949,7 @@ var diffShortcutSections = []diffShortcutSection{
 func (m Model) diffShortcutsBody(width int) []string {
 	const keyCol = 16
 	heading := ui.Fg(m.palette.Muted).Bold(true)
-	keys, description := ui.Fg(m.palette.Text), ui.Fg(m.palette.Muted)
-	row := func(left, right string) string {
-		padded := fmt.Sprintf("%-*s ", keyCol, left)
-		return keys.Render(ui.Truncate(padded, width)) + description.Render(ui.Truncate(right, max(width-lipgloss.Width(padded), 0)))
-	}
+	row := shortcutRows(m.palette, width, keyCol)
 	var lines []string
 	for i, section := range diffShortcutSections {
 		if i > 0 {
@@ -961,7 +957,7 @@ func (m Model) diffShortcutsBody(width int) []string {
 		}
 		lines = append(lines, heading.Render(section.title))
 		for _, entry := range section.rows {
-			lines = append(lines, row(entry[0], entry[1]))
+			lines = append(lines, row(entry[0], entry[1])...)
 		}
 	}
 	return lines

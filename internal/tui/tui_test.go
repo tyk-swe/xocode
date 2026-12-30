@@ -2020,6 +2020,48 @@ func bootWithOptions(t *testing.T, fb *fakeBackend, width, height int, opts ...O
 	return m
 }
 
+func TestHomeResolvesTheDefaultAfterProviderDiscovery(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+		manual   bool
+	}{
+		{name: "implicit default"},
+		{name: "launch override", explicit: true},
+		{name: "manual selection", manual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fb := newFakeBackend()
+			fb.providers = fb.providers[:2]
+			fb.providers[0].Available = false
+			want := fb.providers[1].InstanceID
+			opts := []Option{WithWorkspaceGit(fb)}
+			if tc.explicit {
+				want = fb.providers[0].InstanceID
+				opts = append(opts, WithInitialDraft(DraftOverrides{ProviderID: want}))
+			}
+			m := NewModel(fb, opts...)
+			defer m.Close()
+			m = drainMsg(t, m, snapshotLoadedMsg{snapshot: fb.readSnapshot()})
+			if tc.manual {
+				want = fb.providers[0].InstanceID
+				m = typeText(t, m, "/models custom")
+				m = sendKey(t, m, press(tea.KeyEnter))
+			}
+			m = typeText(t, m, "Check configuration")
+			m = runCmd(t, m, m.loadProvidersCmd())
+			sendKey(t, m, press(tea.KeyEnter))
+			if len(fb.createdInputs) != 1 {
+				t.Fatalf("expected one submitted draft, got %+v", fb.createdInputs)
+			}
+			if got := fb.createdInputs[0].ModelSelection; got.InstanceID != want || tc.manual && got.Model != "custom" {
+				t.Fatalf("got %+v, expected provider %s and any explicit selection preserved", got, want)
+			}
+		})
+	}
+}
+
 func TestStartupLoadThreadSelectionAndResponsiveResize(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
@@ -3470,6 +3512,26 @@ func TestPasteFillsFocusedTextFieldOnly(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(fb.sentMessages) != 1 || fb.sentMessages[0].Text != "first line\nsecond line" {
 		t.Fatalf("expected the pasted draft to be sent unchanged, got %+v", fb.sentMessages)
+	}
+}
+
+func TestAttachFromCommandsKeepsTheUnsentPrompt(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "notes.txt")
+	if err := os.WriteFile(path, []byte("review notes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 100, 30)
+	defer m.Close()
+	m = typeText(t, m, "Check these notes")
+	m = sendKey(t, m, press('p', tea.ModCtrl))
+	m = sendKey(t, typeText(t, m, "/attach"), press(tea.KeyEnter))
+	m = sendKey(t, typeText(t, m, path+"x"), press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyBackspace))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if draft := m.composer.Draft(); !strings.Contains(draft.Text(), "Check these notes") || !slices.Equal(draft.Files(), []string{path}) || len(fb.sentMessages) > 0 {
+		t.Fatalf("expected an unsent draft with the original text and file, got %q and %v", draft.Text(), draft.Files())
 	}
 }
 
@@ -5131,7 +5193,10 @@ func TestEscForceStopsARunWhoseProviderIgnoredTheStop(t *testing.T) {
 		t.Fatalf("expected the ignored stop to be shown with a force stop:\n%s", view)
 	}
 
+	m.handleResize(40, 12)
+	assertScreen(t, m, []string{"esc force stop"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
+	assertScreen(t, m, []string{"esc again to force stop"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
 	if !slices.Equal(fb.forceStoppedRuns, []domain.RunID{runID}) || len(fb.interruptedRuns) != 0 {
 		t.Fatalf("expected the second esc to force stop, got force=%v interrupt=%v", fb.forceStoppedRuns, fb.interruptedRuns)
@@ -5156,11 +5221,9 @@ func TestCtrlCClearsDraftThenInterruptsAndQuitsOnlyWhenIdle(t *testing.T) {
 	idle := bootModel(t, newFakeBackend(), 140, 40)
 	defer idle.Close()
 	idle = typeText(t, idle, "half written")
-	next, cmd := idle.Update(ctrlC)
-	if idle = next.(Model); cmd != nil || idle.composer.Value() != "" {
-		t.Fatalf("expected the first ctrl+c to clear without quitting, got %q", idle.composer.Value())
-	}
-	_, cmd = idle.Update(ctrlC)
+	idle = sendKey(t, idle, ctrlC)
+	assertScreen(t, idle, []string{"Draft stashed", "ctrl+s"}, []string{"half written"})
+	_, cmd := idle.Update(ctrlC)
 	if cmd == nil {
 		t.Fatal("expected ctrl+c on an idle empty draft to quit")
 	}
@@ -6055,6 +6118,9 @@ func TestUnavailableProviderWarningAndDisabledModels(t *testing.T) {
 	m = runCmd(t, next.(Model), m.Init())
 
 	assertScreen(t, m, []string{"unavailable", "/connect", "/doctor"}, nil)
+	if strings.Count(screen(m), "/connect") != 1 {
+		t.Fatalf("home should show setup guidance once:\n%s", screen(m))
+	}
 
 	m = leader(t, m, 'm')
 	assertScreen(t, m, []string{"unavailable"}, nil)
@@ -6232,7 +6298,9 @@ func TestDockEscGuardPermissionHotkeysAndScrollableQuestionReview(t *testing.T) 
 	fb := newFakeBackend()
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
-	m, tick := fakeClock(m)
+	now := time.Now()
+	m.now = func() time.Time { return now }
+	tick := func() { now = now.Add(time.Second) }
 
 	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
 		p.RuntimeRequests = []domain.RuntimeRequest{{
@@ -6247,6 +6315,14 @@ func TestDockEscGuardPermissionHotkeysAndScrollableQuestionReview(t *testing.T) 
 	m = sendKey(t, m, press(tea.KeyEscape))
 	if len(fb.dismissedRequests) != 0 {
 		t.Fatalf("unarmed esc must not dismiss permission prompt, got %v", fb.dismissedRequests)
+	}
+	for _, r := range "step 1" {
+		now = now.Add(150 * time.Millisecond)
+		m = sendKey(t, m, typed(r))
+	}
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.requestResponses) != 0 {
+		t.Fatal("continuing to type through the arrival of an approval must not confirm it")
 	}
 	tick()
 	m = sendKey(t, m, typed('2'))
@@ -6286,6 +6362,29 @@ func TestDockEscGuardPermissionHotkeysAndScrollableQuestionReview(t *testing.T) 
 		m = sendKey(t, m, press(tea.KeyDown))
 	}
 	assertScreen(t, m, []string{"Review your answers", "Field 6"}, nil)
+}
+
+func TestArchiveWarnsBeforeCancellingHeldWork(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	thread := fb.threads["thr_1"]
+	thread.Runs = append(thread.Runs, domain.Run{ID: "held", ThreadID: thread.Thread.ID, Status: domain.RunStatusQueued, QueueHeld: true})
+	m := bootModel(t, fb, 100, 30)
+	defer m.Close()
+	archive := func(m Model) Model {
+		return sendKey(t, typeText(t, m, "/archive"), press(tea.KeyEnter))
+	}
+	m = archive(m)
+	assertScreen(t, m, []string{thread.Thread.Title, "queued", "Cancel"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(fb.archivedThreads) != 0 {
+		t.Fatal("pressing Enter on the default action discarded the queue")
+	}
+	m = sendKey(t, archive(m), press(tea.KeyDown))
+	sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(fb.archivedThreads, []domain.ThreadID{thread.Thread.ID}) {
+		t.Fatalf("expected a single confirmed archive, got %v", fb.archivedThreads)
+	}
 }
 
 func TestThreadsReadlineSafetySlashArchiveDeleteAndCompactHeader(t *testing.T) {
@@ -6521,9 +6620,17 @@ func TestFailedQueuedEditRestoresEditStateOrBlocksDuplicateSend(t *testing.T) {
 
 	m = sendKey(t, m, press(tea.KeyUp, tea.ModAlt))
 	fb.failEditQueued = errors.New("run run_q has status running and is not queued")
+	m = typeText(t, m, " with unsaved changes")
+	edited := m.composer.Value()
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.editingQueuedRunID != "" || m.composer.Value() != "" {
 		t.Fatalf("expected stale queued-edit failure to clear edit state and draft, got run=%q value=%q", m.editingQueuedRunID, m.composer.Value())
+	}
+	assertScreen(t, m, []string{"/recover"}, nil)
+	m = sendKey(t, typeText(t, m, "/recover"), press(tea.KeyEnter))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.composer.Value() != edited || len(fb.sentMessages) > 0 {
+		t.Fatalf("expected to recover the edit without resending, got %q and %v", m.composer.Value(), fb.sentMessages)
 	}
 }
 
@@ -6645,6 +6752,23 @@ func (f *fakeBackend) SignalWorkflow(_ context.Context, wait workflow.OpenWait, 
 		return domain.WorkflowRun{}, f.signalErr
 	}
 	return domain.WorkflowRun{ID: wait.Run.ID, ProjectID: wait.Run.ProjectID, Status: domain.WorkflowRunRunning}, nil
+}
+
+func TestInterruptClosesDiffWithPrivateFeedbackInDraft(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+	m = typeText(t, m, "Original prompt")
+	m = leader(t, m, 'd')
+	m = typeText(t, m, "vc")
+	m = typeText(t, m, "Keep this line")
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	m = sendKey(t, m, press('c', tea.ModCtrl))
+	text := m.composer.Draft().Text()
+	if !strings.Contains(text, "Original prompt") || !strings.Contains(text, "Keep this line") || len(fb.sentMessages) != 0 {
+		t.Fatalf("expected both the prompt and unsent feedback, got %q", text)
+	}
 }
 
 func TestInlineReviewStaysPrivateUntilConfirmationAndSurvivesFailure(t *testing.T) {
@@ -6851,6 +6975,21 @@ func TestFailedScheduleRestoresPromptAndOptions(t *testing.T) {
 	submit(m)
 	if len(fb.scheduleRequests) != 2 || !reflect.DeepEqual(fb.scheduleRequests[0], fb.scheduleRequests[1]) || fb.scheduleRequests[1].Prompt != "check branch\nreport back" {
 		t.Fatalf("schedule draft lost on retry %+v", fb.scheduleRequests)
+	}
+}
+
+func TestRejectedPromptCommandsKeepTheirArgumentsForCorrection(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 100, 30)
+	defer m.Close()
+	m = leader(t, m, 'n')
+	for _, command := range []string{"/queue", "/steer", "/goal", "/side", "/add-dir"} {
+		draft := command + " check the parser before changing the API"
+		m = typeText(t, m, draft)
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"No active thread", draft}, nil)
+		m = sendKey(t, m, press('c', tea.ModCtrl))
 	}
 }
 
@@ -7618,7 +7757,7 @@ func TestDiffContextExpansionMultiRepoCheckpointAndUncommitted(t *testing.T) {
 	assertScreen(t, m, []string{"api_ctx_25"}, nil)
 
 	m = sendKey(t, m, typed('?'))
-	assertScreen(t, m, []string{"x/X", "Expand hunk or full file context"}, nil)
+	assertScreen(t, m, []string{"x/X", "Expand context or show all lines"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	fb.thrDiffs["thr_1"] = &checkpoint.DiffResult{
@@ -8210,6 +8349,9 @@ func TestConnectionLifecycleRetryAndPersistentIndicators(t *testing.T) {
 		t.Fatalf("expected toast dismissed, got %q", m.toastText)
 	}
 	assertScreen(t, m, []string{"Reconnecting…", "/reconnect", "reconnecting"}, nil)
+	m.handleResize(40, 12)
+	assertScreen(t, m, []string{"/reconnect"}, nil)
+	m.handleResize(140, 36)
 
 	var retryTick reconnectTickMsg
 	for _, msg := range scheduled {
@@ -8759,8 +8901,7 @@ func TestRuntimeCommandCatalogAlignsComposerPaletteAndHelp(t *testing.T) {
 
 	m = typeText(t, m, "/help")
 	m = sendKey(t, m, press(tea.KeyEnter))
-	m = sendKey(t, m, press(tea.KeyPgDown))
-	m = sendKey(t, m, press(tea.KeyPgDown))
+	m = sendKey(t, m, press(tea.KeyEnd))
 	assertScreen(t, m, []string{"ctrl+s in editor", "/pr"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
 
@@ -8788,6 +8929,8 @@ func TestQueuedPromptsOpensFromKeyboardWithoutMouse(t *testing.T) {
 	assertScreen(t, m, []string{"/queued", "Manage queued prompts"}, nil)
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Queued prompts", "follow up task", "steer now alt+s", "resume alt+g"}, nil)
+	m = sendKey(t, m, press('x', tea.ModAlt))
+	assertScreen(t, m, []string{"alt+x again", "follow up task"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
 
 	m = sendKey(t, m, press('p', tea.ModCtrl))
@@ -8799,6 +8942,8 @@ func TestQueuedPromptsOpensFromKeyboardWithoutMouse(t *testing.T) {
 func TestHomeHidesHelpHintWhileTyping(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
+	fb.threads["thr_1"].Thread.Title = strings.Repeat("feature ", 8)
+	fb.threads["thr_2"].Thread.Title = strings.Repeat("review ", 8)
 	m := bootModel(t, fb, 120, 36)
 	defer m.Close()
 
@@ -11008,6 +11153,7 @@ func TestFailedBackgroundPromptsToastsAndRecoverDialogFlows(t *testing.T) {
 		t.Fatalf("expected alt+x to dismiss newest recovery item, got %d", len(m.recoveryQueue))
 	}
 
+	fb.failGetThread = errors.New("Lost connection to the server")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if m.ActiveThreadID() != "thr_1" {
 		t.Fatalf("expected restoring thr_1 draft to switch to thr_1, got %q", m.ActiveThreadID())
@@ -11015,10 +11161,21 @@ func TestFailedBackgroundPromptsToastsAndRecoverDialogFlows(t *testing.T) {
 	if m.composer.Value() != "Colliding prompt for thr_1" {
 		t.Fatalf("expected restored colliding prompt in composer, got %q", m.composer.Value())
 	}
+	m = typeText(t, m, " edited offline")
+	fb.failGetThread = nil
+	m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventConnectionStatus, ConnectionState: ConnectionConnected}})
+	if m.composer.Value() != "Colliding prompt for thr_1 edited offline" {
+		t.Fatalf("reconnecting displaced the recovered prompt, got %q", m.composer.Value())
+	}
 	if len(m.recoveryQueue) != 0 {
 		t.Fatalf("expected recoveryQueue empty after restore, got %d", len(m.recoveryQueue))
 	}
 	assertScreen(t, m, nil, []string{"to recover /recover"})
+	m = sendKey(t, m, press(tea.KeyEnter))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "Stashed prompt for thr_1" {
+		t.Fatalf("recovery displaced the other thread draft, got %q", m.composer.Value())
+	}
 
 	for i := range maxRecoveryEntries + 10 {
 		m = m.enqueueRecovery(recoveryItem{title: fmt.Sprintf("item-%d", i), errText: "boom"})
@@ -11260,6 +11417,8 @@ func TestSidebarOverlayTrapsUnrecognizedKeysAndDismissesCleanly(t *testing.T) {
 	if !m.sidebarOverlaid() {
 		t.Fatal("expected overlaid sidebar at width 120")
 	}
+	assertScreen(t, m, []string{"esc close"}, nil)
+	m = drainMsg(t, m, tea.PasteMsg{Content: "hidden input"})
 
 	for _, key := range []tea.KeyPressMsg{
 		typed('a'),
@@ -11545,6 +11704,22 @@ func TestPermissionsSlashCommandValidatesRuntimeModesOnly(t *testing.T) {
 	}
 	if m.activeProj.Thread.RuntimeMode != domain.RuntimeModeFullAccess {
 		t.Fatalf("RuntimeMode = %q, want %q", m.activeProj.Thread.RuntimeMode, domain.RuntimeModeFullAccess)
+	}
+}
+
+func TestNarrowHelpShowsPromptKeysAndCommandDescriptions(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	fb.tuiConfig.SendShortcut = config.SendShortcutCtrlEnter
+	m := bootModel(t, fb, 34, 24)
+	defer m.Close()
+	m = sendKey(t, m, typed('?'))
+	assertScreen(t, m, []string{"ctrl+enter", "Send", "newline"}, nil)
+	body := ansi.Strip(strings.Join(m.helpBody(24), "\n"))
+	for _, want := range []string{"New thread", "Switch model", "ctrl+x m"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in narrow help:\n%s", want, body)
+		}
 	}
 }
 
