@@ -183,9 +183,21 @@ func (m Model) toggleThreadFlag(flag threadFlag, id domain.ThreadID) (Model, tea
 		return m, m.setToast(toastError, "No active thread")
 	}
 	was := flag.of(thread)
-	m.undo = &threadUndo{flag: flag, threadID: id, value: was, expiresAt: m.now().Add(undoWindow)}
-	m.bumpDomain(domainThreads)
-	return m, m.setThreadFlagCmd(flag, id, !was, flag.notice(!was)+" · ctrl+z to undo")
+	cancelsQueue := flag == flagArchived && !was && thread.QueuedRunCount > 0
+	apply := func(m Model) (Model, tea.Cmd) {
+		m.undo = &threadUndo{flag: flag, threadID: id, value: was, expiresAt: m.now().Add(undoWindow)}
+		m.bumpDomain(domainThreads)
+		hint := " · ctrl+z to undo"
+		if cancelsQueue {
+			hint = " · ctrl+z to unarchive only"
+		}
+		return m, m.setThreadFlagCmd(flag, id, !was, flag.notice(!was)+hint)
+	}
+	if cancelsQueue {
+		message := "Archiving \"" + oneLine(m.threadTitle(id)) + "\" cancels its queued work. Unarchiving won't restore the queue."
+		return m.confirmDestructive("Archive thread?", message, "Archive and cancel queue", apply)
+	}
+	return apply(m)
 }
 
 func (m Model) canUndo() bool {

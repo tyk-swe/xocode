@@ -226,6 +226,14 @@ func (m Model) confirm(title, target string, submit intent) (Model, tea.Cmd) {
 	return m.pushDialog(c), nil
 }
 
+func (m Model) confirmDestructive(title, message, action string, submit intent) (Model, tea.Cmd) {
+	c := dialog.NewConfirm(m.palette, ui.Sanitize(title), ui.SanitizeText(message), dialog.Medium, []dialog.ConfirmOption[intent]{
+		{Label: "Cancel", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
+		{Label: action, Destructive: true, Intent: submit},
+	})
+	return m.pushDialog(c), nil
+}
+
 func (m Model) details(title, body string) Model {
 	return m.openTextWithDomains(ui.Sanitize(title), dialog.Large, domainTheme, func(_ Model, width int) []string {
 		return strings.Split(ansi.Wrap(ui.SanitizeText(body), width, ""), "\n")
