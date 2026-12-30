@@ -111,7 +111,7 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
 	case m.diff != nil:
-		return m.closeDiff(), nil
+		return m.finishFeedback(), nil
 	case m.sideChatVisible():
 		if m.sideChat.composer.Value() != "" {
 			sc := *m.sideChat
@@ -131,7 +131,10 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return next, cmd
 	case m.prompt == nil && m.composer.Value() != "":
 		m.editingQueuedRunID = ""
-		return m.withComposer(m.composer.StashDraft()), nil
+		if m.composer.Empty() {
+			return m.withComposer(m.composer.Reset()), nil
+		}
+		return m.toggleStash()
 	case m.activeRunInProgress():
 		return m, m.interruptActiveRunCmd("Interrupted by user (Ctrl+C)")
 	case m.hasBusyThreads() && !confirmQuit:
