@@ -75,20 +75,28 @@ func TestCustomSlashCommandsAutocompletePaletteAndExecution(t *testing.T) {
 		t.Fatalf("expected /git:commit without expected args to dispatch immediately, got %+v", fb.sentMessages)
 	}
 
+	m = typeText(t, m, "save this thought")
 	m = sendKey(t, m, press('p', tea.ModCtrl))
 	m = typeText(t, m, "Review a pull")
 	paletteView := ansi.Strip(m.View().Content)
 	if !strings.Contains(paletteView, "Custom") || !strings.Contains(paletteView, "Review a pull request") {
 		t.Fatalf("expected Custom category and command in Ctrl+P palette, got:\n%s", paletteView)
 	}
-	m = sendKey(t, m, press(tea.KeyEscape))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{"Draft stashed", "ctrl+s"}, nil)
+	m = sendKey(t, typeText(t, m, "43"), press(tea.KeyEnter))
+	m = sendKey(t, m, press('s', tea.ModCtrl))
+	if m.composer.Value() != "save this thought" || len(fb.sentMessages) != 3 || fb.sentMessages[2].Text != "/review 43" {
+		t.Fatalf("custom command lost the prompt or sent the wrong message: %q, %+v", m.composer.Value(), fb.sentMessages)
+	}
+	m = sendKey(t, m, press('c', tea.ModCtrl))
 
 	m = typeText(t, m, "/help")
 	m = sendKey(t, m, press(tea.KeyEnter))
 	if len(m.dialogs) == 0 || !strings.Contains(ansi.Strip(m.View().Content), "Help") {
 		t.Fatalf("expected /help to open built-in help dialog")
 	}
-	if len(fb.sentMessages) != 2 {
+	if len(fb.sentMessages) != 3 {
 		t.Fatalf("expected /help not to dispatch as a user message, got %+v", fb.sentMessages)
 	}
 }

@@ -180,6 +180,7 @@ func (m Model) Popup(width, height int) []string {
 		column = max(column, ansi.StringWidth(name)+nameGap)
 	}
 	inner := max(width-2*barWidth-1, 0)
+	column = min(column, inner/2)
 	start := m.popupStart(height)
 	rows := make([]string, 0, height)
 	for i := start; i < min(start+height, len(names)); i++ {

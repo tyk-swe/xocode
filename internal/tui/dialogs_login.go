@@ -41,10 +41,13 @@ func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
 			if key == "" {
 				return m, nil
 			}
-			return m, tea.Batch(
-				m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
-				m.logoutProviderCmd(domain.ProviderInstanceID(key)),
-			)
+			message := "Sign out of " + key + "? This may also sign you out of the provider's CLI."
+			return m.confirmDestructive("Sign out", message, "Sign out", func(m Model) (Model, tea.Cmd) {
+				return m, tea.Batch(
+					m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
+					m.logoutProviderCmd(domain.ProviderInstanceID(key)),
+				)
+			})
 		}),
 		modelAction(keymap.DialogConnect, "connect", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openConnect()
