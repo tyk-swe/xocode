@@ -118,6 +118,33 @@ func TestDraftStoreRestartRestoresThreadAndQuestionDrafts(t *testing.T) {
 	}
 }
 
+func TestDraftStoreKeepsPrivateDiffCommentsOnToggleAndQuit(t *testing.T) {
+	t.Parallel()
+	for _, toggle := range []bool{true, false} {
+		path := WithDraftsPath(filepath.Join(t.TempDir(), config.DraftsFileName))
+		fb := newFakeBackend()
+		m := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), path)
+		m = typeText(t, m, "Pending review")
+		m = leader(t, m, 'd')
+		m = typeText(t, m, "vc")
+		m = typeText(t, m, "Please keep the old behavior")
+		m = sendKey(t, m, press('s', tea.ModCtrl))
+		if toggle {
+			m = leader(t, m, 'd')
+			if !strings.Contains(m.composer.Draft().Text(), "Please keep the old behavior") {
+				t.Error("toggling the diff closed left feedback outside the composer")
+			}
+		}
+		m.Close()
+		reopened := bootWithOptions(t, fb, 120, 36, WithInitialThread("thr_1"), path)
+		text := reopened.composer.Draft().Text()
+		reopened.Close()
+		if !strings.Contains(text, "Pending review") || strings.Count(text, "Please keep the old behavior") != 1 || len(fb.sentMessages) != 0 {
+			t.Errorf("expected the unsent draft and one private comment after restart, got %q", text)
+		}
+	}
+}
+
 func TestDraftStorePromotesClipboardImageAcrossRestartAndCleansUpOnSend(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

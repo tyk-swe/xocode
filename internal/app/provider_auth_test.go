@@ -311,7 +311,7 @@ func TestLogoutProviderRunsCLIForClaudeWithIsolatedConfigDir(t *testing.T) {
 	claudeDir := filepath.Join(tmp, "claude-iso")
 	marker := filepath.Join(tmp, "logout.log")
 	fakeClaude := filepath.Join(tmp, "fake-claude")
-	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0 (Claude Code)'; exit 0; fi\necho \"$1|$CLAUDE_CONFIG_DIR\" >> " + marker + "\nexit 0\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.0.0 (Claude Code)'; exit 0; fi\necho \"$*|$CLAUDE_CONFIG_DIR\" >> " + marker + "\nexit 0\n"
 	if err := os.WriteFile(fakeClaude, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake-claude: %v", err)
 	}
@@ -344,7 +344,7 @@ func TestLogoutProviderRunsCLIForClaudeWithIsolatedConfigDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read logout marker: %v", err)
 	}
-	if !strings.Contains(string(data), "logout|"+claudeDir) {
+	if !strings.Contains(string(data), "auth logout|"+claudeDir) {
 		t.Fatalf("expected claude logout invoked with CLAUDE_CONFIG_DIR=%s, got %q", claudeDir, string(data))
 	}
 }

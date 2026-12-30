@@ -347,22 +347,13 @@ func newProviderLogoutCmd(st *rootState) *cobra.Command {
 				return err
 			}
 			switch pcfg.Driver {
-			case domain.DriverClaude:
+			case domain.DriverClaude, domain.DriverCodex:
 				overrides, _, err := app.ProviderIsolationEnvOverrides(pcfg)
 				if err != nil {
 					return err
 				}
-				bin := cmp.Or(strings.TrimSpace(pcfg.Command), "claude")
-				if err := runInteractiveCommand(cmd, bin, []string{"logout"}, app.FormatEnvOverrides(overrides), strings.TrimSpace(pcfg.Workdir)); err != nil {
-					return fmt.Errorf("%s logout failed: %w", id, err)
-				}
-			case domain.DriverCodex:
-				overrides, _, err := app.ProviderIsolationEnvOverrides(pcfg)
-				if err != nil {
-					return err
-				}
-				bin := cmp.Or(strings.TrimSpace(pcfg.Command), "codex")
-				if err := runInteractiveCommand(cmd, bin, []string{"logout"}, app.FormatEnvOverrides(overrides), strings.TrimSpace(pcfg.Workdir)); err != nil {
+				bin, args := app.CLIProviderLogoutCommand(pcfg)
+				if err := runInteractiveCommand(cmd, bin, args, app.FormatEnvOverrides(overrides), strings.TrimSpace(pcfg.Workdir)); err != nil {
 					return fmt.Errorf("%s logout failed: %w", id, err)
 				}
 			default:

@@ -102,7 +102,7 @@ func (m Model) useWorktree(branch, base string) (Model, tea.Cmd) {
 
 func (m *Model) enterDraftMode() tea.Cmd {
 	if m.diff != nil {
-		*m = m.finishFeedback()
+		*m = m.closeDiff()
 	}
 	preservedProjectID := m.activeProjectID()
 	*m = m.leaveThread()

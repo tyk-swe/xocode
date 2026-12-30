@@ -20,9 +20,9 @@ While a turn is running, `follow_up_behavior = "queue"` queues ordinary follow-u
 
 ### Queued follow-ups
 
-Only a completed run starts the next queued message. An interrupt, a failure, a restart, or a rollback holds the queue until you send another message (which joins the end), resume the queue, or start one of its messages yourself. Starting a selected message runs it first and releases the remaining queue. Automatic notices keep their place by request time as you reorder your own messages. You can cancel a notice or resume the queue, but you cannot edit, move, steer, or start a notice on its own.
+A completed run starts the next queued message. Pausing or clearing an autonomous goal interrupts only its own turn and lets queued user messages proceed. Stopping a turn directly, a failure, a restart, or a rollback holds the queue until you send another message (which joins the end), resume the queue, or start one of its messages yourself. Starting a selected message runs it first and releases the remaining queue. Automatic notices keep their place by request time as you reorder your own messages. You can cancel a notice or resume the queue, but you cannot edit, move, steer, or start a notice on its own.
 
-If a queued message starts or is canceled while you edit it, use `/recover` in the same terminal to retrieve your changes as an unsent prompt. Review it before sending to avoid repeating work.
+Canceling a queued message while editing it in the same terminal stashes the edit. Press `Ctrl+S` on an empty prompt to retrieve it. If the message starts or another client cancels it before you save, use `/recover` in the editing terminal to retrieve the failed edit as an unsent prompt. Review it before sending to avoid repeating work.
 
 ### Steering by restart
 
@@ -66,9 +66,11 @@ When Claude Code or Codex fails a run on a usage limit and reports when the limi
 
 `xocode thread search <query>` matches titles, branches, linked PRs, projects, and message text in that order. Use `--thread` for individual message IDs and excerpts, newest first. Pass the returned `next` offset to read another page. Search ignores case, deleted threads, rolled back messages, subagents, and workflow steps. Include the double quotes in the query for an exact phrase, as in `xocode thread search '"release notes"'`.
 
-`xocode thread snooze <thread-id> --until <time-or-duration>` accepts an RFC3339 timestamp with a time zone or a duration such as `45m` or `2h30m`. A new approval request, question, failure, or direct message wakes the thread early. Routine background updates and successful completions leave the timer running. Marking a thread unread with `thread unread` persists until you open it or mark it read.
+`xocode thread snooze <thread-id> --until <time-or-duration>` accepts an RFC3339 timestamp with a time zone or a duration such as `45m` or `2h30m`. A new approval request, question, failure, or direct message wakes the thread early. Routine background updates and successful completions leave the timer running. In the TUI, use `Alt+M` in the thread switcher to snooze or wake the highlighted thread. Snoozed threads appear under **Snoozed** and stay out of thread cycling and send-and-next until they wake. Marking a thread unread with `thread unread` persists until you open it or mark it read.
 
 ## Archive and settlement
+
+Run `xocode thread unsettle <thread-id>` to reactivate a settled thread without starting a turn.
 
 Both archiving and settling require a thread with no active run, rollback, or delegated task. Archiving cancels queued messages and closes the provider session. The TUI asks for confirmation if work is queued. Unarchiving lets you send new work, but it cannot restore a canceled queue.
 

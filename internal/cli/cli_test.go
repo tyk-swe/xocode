@@ -2399,6 +2399,40 @@ func TestRootNonTTYNonGitAndTypoSuggestions(t *testing.T) {
 	})
 }
 
+func TestThreadScriptCanResumeWorkAndStartFreshWithoutLosingHistory(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	repo := newCLIRepo(t, "script")
+	adapter := mock.New()
+	srv, err := server.Start(t.Context(), home, app.WithExtraAdapters(adapter))
+	check.NoError(t, err, "server")
+	defer srv.Close()
+
+	id := strings.TrimSpace(mustRunCLI(t, home, nil, "thread", "start", "--project", repo, "--provider", string(adapter.InstanceID()), "--wait=false", "-q"))
+	if id == "" {
+		t.Fatal("quiet background start should return a usable thread ID")
+	}
+	mustRunCLI(t, home, nil, "thread", "send", id, "original context")
+	mustRunCLI(t, home, nil, "thread", "settle", id)
+	mustRunCLI(t, home, nil, "thread", "unsettle", id)
+	if proj := showThread(t, home, nil, id); proj.Thread.SettledAt != nil || len(proj.Runs) != 1 {
+		t.Fatalf("unsettle should restore the thread without another turn, got %v and %d runs", proj.Thread.SettledAt, len(proj.Runs))
+	}
+	mustRunCLI(t, home, nil, "thread", "send", id, "--fresh", "new context")
+	calls := adapter.StartCalls()
+	if len(calls) != 2 || calls[0].ProviderThread.ID == calls[1].ProviderThread.ID || calls[1].Message.Text != "new context" {
+		t.Fatalf("expected a new provider conversation, got %+v", calls)
+	}
+	for _, note := range calls[1].AppContext {
+		if strings.Contains(note.Text, "original context") {
+			t.Fatal("fresh send included the previous conversation")
+		}
+	}
+	if shown := mustRunCLI(t, home, nil, "thread", "show", id); !strings.Contains(shown, "original context") || !strings.Contains(shown, "new context") {
+		t.Fatalf("fresh send lost conversation history:\n%s", shown)
+	}
+}
+
 func TestThreadPromptSourcesWaitFalseOutputModesAndProgress(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()
@@ -3663,6 +3697,9 @@ func TestJSONWaitReturnsThePendingRequestWithoutStoppingWork(t *testing.T) {
 	check.NoError(t, json.Unmarshal(stdout.Bytes(), &out), "pending JSON")
 	if out.Status != "needs_input" || out.ThreadID == "" || out.Request.ThreadID != out.ThreadID || len(out.Request.Questions) != 1 || out.Request.Questions[0].ID != "format" {
 		t.Fatalf("pending response = %s", stdout.String())
+	}
+	if _, _, err := runCLI(t, home, nil, "thread", "send", string(out.ThreadID), "--fresh", "new message", "--wait=false"); err == nil || !strings.Contains(err.Error(), "thread answer") {
+		t.Fatalf("fresh send should point to the pending question, got %v", err)
 	}
 	mustRunCLI(t, home, nil, "thread", "answer", string(out.Request.ThreadID), string(out.Request.ID), "--answer", "format=JSON")
 }

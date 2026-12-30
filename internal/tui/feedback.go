@@ -129,14 +129,12 @@ func (m Model) editFeedback() (Model, tea.Cmd) {
 	return m.menuWithEmpty("Pending feedback", "", "No pending feedback", items)
 }
 
-func (m Model) finishFeedback() Model {
-	if !m.diff.source.public {
-		for _, f := range m.privateFeedback {
-			m = m.withComposer(m.composer.Reference("Diff "+f.selection.Label(), f.selection.Feedback(f.source, f.text)))
-		}
-		m.privateFeedback = nil
+func (m Model) collectPrivateFeedback() Model {
+	for _, f := range m.privateFeedback {
+		m.composer = m.composer.Reference("Diff "+f.selection.Label(), f.selection.Feedback(f.source, f.text))
 	}
-	return m.closeDiff()
+	m.privateFeedback = nil
+	return m
 }
 
 func (m Model) publishReview() (Model, tea.Cmd) {

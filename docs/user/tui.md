@@ -10,7 +10,7 @@ The transcript folds file reads and searches into one row, shows file edits as s
 
 A sidebar shows context usage, cost, todos, modified files, subagents, and workflows. It docks beside the transcript on terminals wider than 120 columns. On narrower screens it opens over the transcript. Press `Esc` to close it before typing or pasting into the composer.
 
-Approvals, agent questions, and ready plans take the place of the composer until you answer them. Switching threads keeps each thread’s unsent prompt and unfinished question answer in this terminal until you quit. The stash is shared across threads in this terminal. Press `Ctrl+S` to stash a prompt or, with an empty composer, to restore the last one. Picking a prompt from history stashes any draft it replaces.
+Approvals, agent questions, and ready plans take the place of the composer until you answer them. Switching threads keeps each thread’s unsent prompt and unfinished question answer in this terminal until you quit. Picking a prompt from history stashes the draft it replaces. The stash is shared across threads in this terminal until you quit. Press `Ctrl+S` to stash a prompt. With an empty composer, the same shortcut restores a single stash or lets you search and choose among several, newest first.
 
 Type `/` to see common commands first, then keep typing to narrow the list. From `Ctrl+P`, choose Attach to enter a file path without clearing your prompt. Use the arrow keys to move past a file or paste label in one step. Sending expands the label to the full content or attaches the file.
 
@@ -89,7 +89,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Shift+Tab` | Toggle between Build and Plan mode |
 | `Ctrl+T` | Cycle reasoning effort |
 | `Ctrl+R` | Search prompt history and load a previous prompt |
-| `Ctrl+Z` | With an empty prompt, undo the last pin, settle, or archive change |
+| `Ctrl+Z` | With an empty prompt, undo the last pin, settle, archive, snooze, or wake action within five seconds |
 | `Enter` | Send the prompt |
 | `Ctrl+Enter` or `Alt+N` | In a draft, start the thread in the background and stay in draft mode; in an existing thread, send and jump to the next actionable thread |
 | `Ctrl+X` `Enter` | While a run is active, use the other follow-up action (steer or queue) |
@@ -135,7 +135,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | Where | Keys |
 | --- | --- |
 | Search | Type to search conversations and thread names, `Alt+V` browse matching messages, `Enter` jump to a match, `Alt+P` filter to the current project, `Alt+A` show archived threads |
-| Threads | `Alt+M` open actions to rename, edit tags, pin, settle, archive, mark read or unread, or delete. `Shift+Up` / `Shift+Down` move when ungrouped with no search, `Alt+T` filter tags, `Alt+G` group by project, `Ctrl+Z` undo |
+| Threads | `Alt+M` open actions to rename, edit tags, pin, settle, snooze, wake, archive, mark read or unread, or delete. `Shift+Up` / `Shift+Down` move when ungrouped with no search, `Alt+T` filter tags, `Alt+G` group by project, `Ctrl+Z` undo |
 | Models | `Tab` / `Shift+Tab` switch provider, `Alt+S` favorite, `Ctrl+T` effort, `Ctrl+R` refresh. Opens on Favorites when you have any. Older models fold into a row at the end of each provider |
 | Queued prompts | `Enter` edit, `Alt+S` steer now, `Alt+R` start now, `Alt+G` resume, `Shift+Up` / `Shift+Down` move, `Alt+X` twice to cancel |
 | Permission request | `Left` / `Right` choose, `Enter` confirm, `Ctrl+F` full screen, `Esc` dismiss. If the request appears while you type, pause for half a second before choosing a number or confirming |
@@ -143,7 +143,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | Help and long confirmations | `PgUp` / `PgDn` scroll through details without changing the selected action |
 | Provider sign-in | In `/login`, `Ctrl+L` asks before signing out of the selected provider. This can also sign you out of its CLI |
 | Multiline dialogs | `Enter` newline, `Ctrl+S` continue, `Esc` cancel |
-| Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. In split view, click or search the removed or added text to target that side. Press `c` to comment, `e` to edit or remove comments. Closing the diff, including with `Ctrl+C`, returns private feedback to the composer |
+| Diff feedback | Move with `j` or `k`, press `v` then move to extend, or click the first and last line. In split view, click or search the removed or added text to target that side. Press `c` to comment, `e` to edit or remove comments. Resizing the terminal keeps your selection in the same diff. Closing the diff with `Esc`, `q`, `Ctrl+C`, or `Ctrl+X` then `D` returns private comments to the composer. Quitting with a private diff open saves those comments with its thread draft |
 | PR reviews | Open a public review draft from PR details, add comments and press `P` to publish. Confirm the target and SHA. Leaving the viewer keeps public comments separate from the agent draft |
 | Workflows | `Alt+T` store, hooks, filters, signals and withdrawals, `Alt+G` resume, `Alt+X` twice to cancel |
 | Diff viewer | `/` / `Ctrl+F` search (`Enter` commits search then steps to next match, `Shift+Enter` previous match, `Esc` clears highlights), `S` split view, `w` hide whitespace, `j` / `k` move, `Ctrl+D` / `Ctrl+U` half a page, `g` / `G` top or bottom, `n` / `p` file, `]` / `[` hunk, `s` single file, `b` file list, `o` open file in `$VISUAL` or `$EDITOR`, `d` source, `x` expand context, `X` expand all, `r` roll back a single-turn diff, `R` retry loading, `?` shortcuts, `q` or `Esc` close |
@@ -171,7 +171,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/history [query]` | Search saved prompt history |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
 | `/auto-settle` | Toggle whether the thread can settle automatically |
-| `/goal [criteria\|pause\|resume\|clear]` | Manage autonomous thread goal |
+| `/goal [criteria\|pause\|resume\|clear]` | Set or manage an autonomous goal. Pausing or clearing interrupts an active goal turn and leaves a user-initiated turn running |
 | `/add-dir <path>` | Add an external directory to this thread |
 | `/dirs [remove <path>]` | List or remove attached thread directories |
 | `/delete` | Delete the thread |
@@ -219,4 +219,6 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/help` | Show shortcuts and commands |
 | `/quit`, `/exit` | Quit xocode |
 
-The TUI also accepts slash commands advertised by the active provider. Unknown commands stay in the composer for correction. During a turn, provider commands wait in the queue even when you choose steer. Promoting a queued command moves it to the front. When editing a queued prompt, `Enter` saves the text even if it starts with a slash.
+The TUI also accepts slash commands advertised by the active provider. Unknown commands stay in the composer for correction. During a turn, provider commands wait in the queue even when you choose steer. Promoting a queued command moves it to the front.
+
+When editing a queued prompt, use your send shortcut to save the text even if it starts with a slash. Finish or cancel the edit before loading a different prompt from history or the stash. `Esc` discards the edit. `Ctrl+C` saves a nonempty edit to `/recover` so you can finish it later. Both leave the original message queued.

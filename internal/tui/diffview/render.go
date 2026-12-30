@@ -188,7 +188,8 @@ func hunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, width
 			}
 			mark(len(rows), i, line)
 			rows = append(rows, bodyRow{
-				kind: rowUnified,
+				kind:      rowUnified,
+				oldNumber: line.Old,
 				cell: rowCell{
 					spans:        wrapped,
 					op:           line.Op,

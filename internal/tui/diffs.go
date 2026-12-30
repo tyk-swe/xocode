@@ -116,6 +116,7 @@ func (m Model) showDiff(source diffSource) (Model, tea.Cmd) {
 }
 
 func (m Model) closeDiff() Model {
+	m = m.collectPrivateFeedback()
 	m.diff = nil
 	m.bumpDomain(domainDiff)
 	m.recalculateLayout()
@@ -380,12 +381,12 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if m.diff.view.HasSearch() {
 			return m.withDiffView(m.diff.view.ClearSearch()), nil
 		}
-		return m.finishFeedback(), nil
+		return m.closeDiff(), nil
 	case "q":
 		if m.diff.view.Selecting() {
 			return m.withDiffView(m.diff.view.ClearSelection()), nil
 		}
-		return m.finishFeedback(), nil
+		return m.closeDiff(), nil
 	case "S":
 		view, res := m.diff.view.ToggleSplit()
 		m = m.withDiffView(view)

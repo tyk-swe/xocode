@@ -111,7 +111,7 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
 	case m.diff != nil:
-		return m.finishFeedback(), nil
+		return m.closeDiff(), nil
 	case m.sideChatVisible():
 		if m.sideChat.composer.Value() != "" {
 			sc := *m.sideChat
@@ -129,8 +129,15 @@ func (m Model) handleCtrlC(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case m.prompt != nil && m.prompt.Editing():
 		next, cmd, _ := m.updatePrompt(tea.KeyPressMsg{Code: tea.KeyEscape})
 		return next, cmd
+	case m.prompt == nil && m.editingQueuedRunID != "":
+		if m.composer.Empty() {
+			return m.handleComposerEscape()
+		}
+		m = m.keepDisplacedDraft(m.currentDraft())
+		m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
+		m = m.withComposer(m.composer.Reset())
+		return m, m.setToast(toastInfo, "Queued edit saved to /recover")
 	case m.prompt == nil && m.composer.Value() != "":
-		m.editingQueuedRunID = ""
 		if m.composer.Empty() {
 			return m.withComposer(m.composer.Reset()), nil
 		}
@@ -169,7 +176,7 @@ func (m Model) handleLeaderKey(key string) (Model, tea.Cmd) {
 func (m Model) handleComposerEscape() (Model, tea.Cmd) {
 	switch {
 	case m.editingQueuedRunID != "":
-		m.editingQueuedRunID = ""
+		m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
 		removed := m.composer.Draft().TempSecretPaths()
 		m = m.withComposer(m.composer.Reset())
 		return m, tea.Batch(m.deleteTempSecretsCmd(removed), m.setToast(toastInfo, "Cancelled editing queued message"))

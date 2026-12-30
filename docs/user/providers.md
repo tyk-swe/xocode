@@ -9,6 +9,8 @@ xocode drives coding-agent CLIs through capability-driven adapters. It never fak
 
 Both built-in providers support live model discovery (`xocode provider models` and background discovery in the TUI) with curated fallback catalogs, reasoning effort descriptors, fast mode / service tier options, and custom configured models. Pass `--live=false` to inspect the fallback catalog without querying provider CLIs.
 
+If the TUI reports a missing agent or a required sign-in, use `/models` to pick another agent, `/connect` to install one, or `/login` to sign in. Sending the draft checks the selected agent again. If setup is still required, the prompt remains available for correction without creating a failed thread.
+
 ## Local coding agents
 
 Claude Code and Codex are built in. At startup the server also looks for these commands on its `PATH`. If you already have OpenCode, for example, run `xocode thread start --provider opencode` or press `Ctrl+X` then `M` and use `Tab` to select OpenCode. If an agent lists no models, choose **Use provider default** to let it pick one.

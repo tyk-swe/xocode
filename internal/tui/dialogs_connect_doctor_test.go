@@ -166,6 +166,28 @@ func TestLogoutNeedsConfirmationForTheChosenProvider(t *testing.T) {
 func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T) {
 	t.Parallel()
 
+	t.Run("a successful CLI login makes the first draft usable", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		for i := range fb.providers {
+			fb.providers[i].Available = false
+		}
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{InstanceID: id, Mode: "cli", Command: "codex", Args: []string{"login"}}, nil
+		}
+		m := bootWithOptions(t, fb, 100, 30)
+		defer m.Close()
+		m.execProcess = func(_ *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			fb.providers[1].Available = true
+			return func() tea.Msg { return cb(nil) }
+		}
+		m = sendKey(t, typeText(t, m, "/login codex"), press(tea.KeyEnter))
+		sendKey(t, typeText(t, m, "Review the build"), press(tea.KeyEnter))
+		if len(fb.createdInputs) != 1 || fb.createdInputs[0].ModelSelection.InstanceID != "codex" {
+			t.Fatalf("expected first prompt to use the newly available provider, got %+v", fb.createdInputs)
+		}
+	})
+
 	t.Run("cli login runs via execProcess with isolated env", func(t *testing.T) {
 		t.Parallel()
 		fb := newFakeBackend()

@@ -10,6 +10,54 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 )
 
+func TestScenario_PausingOrClearingAGoalStopsItsActiveTurn(t *testing.T) {
+	t.Parallel()
+	for _, action := range []domain.ThreadGoalAction{domain.ThreadGoalActionPause, domain.ThreadGoalActionClear} {
+		t.Run(string(action), func(t *testing.T) {
+			t.Parallel()
+			h := NewScenarioHarness(t)
+			id := h.CreateThread("Goal control").Thread.ID
+			h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+			_, err := h.Engine.Dispatch(t.Context(), domain.ThreadGoalUpdateCommand{
+				BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadGoalUpdate),
+				Action:      domain.ThreadGoalActionSet,
+				Criteria:    "Check the build",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := h.WaitFor(id, "autonomous turn running", func(p domain.ThreadProjection) bool {
+				return len(p.Runs) == 1 && p.Runs[0].Status == domain.RunStatusRunning
+			})
+			var followUp domain.RunID
+			if action == domain.ThreadGoalActionPause {
+				followUp = *h.Send(id, "Review the result", func(c *domain.MessageDispatchCommand) {
+					c.ExplicitQueue = true
+					c.CreatedBy = domain.ActorUser
+				}).RunID
+			}
+			_, err = h.Engine.Dispatch(t.Context(), domain.ThreadGoalUpdateCommand{
+				BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadGoalUpdate),
+				Action:      action,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if run := h.WaitForRun(id, started.Runs[0].ID); run.Status != domain.RunStatusInterrupted || len(h.Mock.InterruptCalls()) != 1 {
+				t.Fatalf("goal turn ended as %s with %d provider interrupts", run.Status, len(h.Mock.InterruptCalls()))
+			}
+			if action == domain.ThreadGoalActionClear {
+				followUp = *h.Send(id, "Result from a delegated task", func(c *domain.MessageDispatchCommand) {
+					c.CreatedBy = domain.ActorAgent
+				}).RunID
+			}
+			if run := h.WaitForRun(id, followUp); run.Status != domain.RunStatusCompleted {
+				t.Fatalf("follow-up ended as %s", run.Status)
+			}
+		})
+	}
+}
+
 func TestScenario_ThreadGoalAutonomousLoopAndRestartPersistence(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t)
