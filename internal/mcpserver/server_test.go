@@ -3584,6 +3584,133 @@ func TestConcurrentScratchLaunchRetriesRegisterOneFolder(t *testing.T) {
 	}
 }
 
+func TestThreadSearchTellsAgentsItReturnsUpToFiftyResults(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Planner")
+	session := agent(t, overHTTP(tools))
+	listed, err := session.ListTools(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var schema struct {
+		Properties struct {
+			Limit struct {
+				Maximum     float64
+				Description string
+			}
+		}
+	}
+	description := ""
+	for _, tool := range listed.Tools {
+		if tool.Name != "xo_thread_search" {
+			continue
+		}
+		description = tool.Description
+		wire, err := json.Marshal(tool.InputSchema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(wire, &schema); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if schema.Properties.Limit.Maximum != 50 || !strings.Contains(description+" "+schema.Properties.Limit.Description, "50") {
+		t.Fatalf("the agent cannot see the 50 result cap: %q %+v", description, schema)
+	}
+	if !refused(session, "xo_thread_search", map[string]any{"query": "plan the work", "limit": 51}) {
+		t.Fatal("accepted a limit above 50")
+	}
+	reply[struct{}](t, session, "xo_thread_search", map[string]any{"query": "plan the work", "limit": 50})
+}
+
+func TestAMissedThreadIDSuggestsTheDelegatedChildThread(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Parent")
+	session := agent(t, overHTTP(tools))
+	h.Mock.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+	task := reply[taskReply](t, session, "delegate_task", map[string]any{"task": "check", "mode": "wait"})
+	for _, id := range []string{string(task.TaskID), strings.TrimPrefix(string(task.ChildThreadID), "thr_")} {
+		text, failed := call(t, session, "xo_thread_read", map[string]any{"threadId": id})
+		if !failed || !strings.Contains(text, string(mcpserver.ErrCodeThreadNotFound)) || !strings.Contains(text, "Did you mean "+string(task.ChildThreadID)+"?") {
+			t.Errorf("reading %s did not point at the child thread: %s", id, text)
+		}
+	}
+	if text, _ := call(t, session, "xo_thread_read", map[string]any{"threadId": "thr_missing"}); strings.Contains(text, "Did you mean") {
+		t.Errorf("suggested a thread for an unrelated miss: %s", text)
+	}
+}
+
+func TestAgentsCanListArchivedThreads(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, tools := runningThread(t, h, "Planner")
+	archived := h.CreateThread("Old work").Thread.ID
+	if _, err := h.Engine.Dispatch(t.Context(), domain.ThreadArchiveCommand{BaseCommand: domain.NewBaseCommand(archived, domain.CmdThreadArchive)}); err != nil {
+		t.Fatal(err)
+	}
+	session := agent(t, overHTTP(tools))
+	type listed struct {
+		Threads []struct {
+			ThreadID   domain.ThreadID
+			ArchivedAt *time.Time
+		}
+	}
+	only := reply[listed](t, session, "xo_thread_list", map[string]any{"archived": true})
+	if len(only.Threads) != 1 || only.Threads[0].ThreadID != archived || only.Threads[0].ArchivedAt == nil {
+		t.Fatalf("archived list = %+v", only)
+	}
+	active := reply[listed](t, session, "xo_thread_list", map[string]any{})
+	if slices.ContainsFunc(active.Threads, func(item struct {
+		ThreadID   domain.ThreadID
+		ArchivedAt *time.Time
+	}) bool {
+		return item.ThreadID == archived
+	}) {
+		t.Fatalf("the default list included an archived thread: %+v", active)
+	}
+}
+
+func TestALaunchCanBeFoundByItsRequestIDWithoutRetrying(t *testing.T) {
+	t.Parallel()
+	h, _ := serveHarness(t, t.TempDir())
+	_, laptopTools := runningThread(t, h, "Laptop")
+	_, deskTools := runningThread(t, h, "Desk")
+	laptop := agent(t, overHTTP(laptopTools))
+	desk := agent(t, overHTTP(deskTools))
+	lookup := func(session *mcp.ClientSession) []domain.ThreadID {
+		out := reply[struct {
+			Threads []struct{ ThreadID domain.ThreadID }
+		}](t, session, "xo_thread_list", map[string]any{"clientRequestId": "lost-reply"})
+		ids := make([]domain.ThreadID, 0, len(out.Threads))
+		for _, item := range out.Threads {
+			ids = append(ids, item.ThreadID)
+		}
+		return ids
+	}
+	count := func() int {
+		shells, err := h.Store.Projections().ListShells(t.Context(), store.ThreadListFilter{IncludeSubagents: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(shells)
+	}
+	before := count()
+	if got := lookup(laptop); len(got) != 0 || count() != before {
+		t.Fatalf("lookup before launch = %v, threads %d -> %d", got, before, count())
+	}
+	launched := reply[struct{ ThreadID domain.ThreadID }](t, laptop, "xo_thread_launch", map[string]any{"title": "Lost reply", "clientRequestId": "lost-reply"})
+	reply[struct{}](t, laptop, "xo_thread_launch", map[string]any{"title": "Lost reply", "clientRequestId": "another"})
+	accepted := count()
+	if got := lookup(desk); len(got) != 0 {
+		t.Fatalf("another thread found the launch: %v", got)
+	}
+	if got := lookup(laptop); !slices.Equal(got, []domain.ThreadID{launched.ThreadID}) || count() != accepted {
+		t.Fatalf("lookup = %v, want %s, threads %d -> %d", got, launched.ThreadID, accepted, count())
+	}
+}
+
 func TestDisconnectingFromAMaskedPromptAllowsRetry(t *testing.T) {
 	t.Parallel()
 	vault, err := secrets.New(t.TempDir(), nil)
