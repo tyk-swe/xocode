@@ -83,7 +83,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 		}
 		if req.Action == "search" || req.Action == "linked" {
 			add := func(url, title string, number int) {
-				item := option(fmt.Sprintf("#%d %s", number, title), func(m Model) (Model, tea.Cmd) {
+				item := option(forge.PullRequestRef(url, number)+" "+title, func(m Model) (Model, tea.Cmd) {
 					return m.readPR(forge.PRRequest{Target: req.Target, Action: "show", PR: url})
 				})
 				item.Description = url
@@ -245,7 +245,7 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 		}
 		note += strings.Join(meta, " · ")
 	}
-	return m.menu(fmt.Sprintf("#%d %s", pr.Number, pr.Title), note, items)
+	return m.menu(forge.PullRequestRef(pr.URL, pr.Number)+" "+pr.Title, note, items)
 }
 
 func textValue(v *string) string {
