@@ -26,7 +26,7 @@ type DraftOverrides struct {
 
 type sessionLaunchFlags struct {
 	provider    string
-	model       string
+	models      []string
 	effort      string
 	fast        bool
 	mode        string
@@ -59,7 +59,7 @@ func (f *sessionLaunchFlags) bind(cmd *cobra.Command, st *rootState) {
 	flags := cmd.Flags()
 	flags.BoolVar(&f.scratch, "scratch", false, "Start in a private scratch directory")
 	flags.StringVar(&f.provider, "provider", "", "Provider instance ID (e.g. claude, codex, or custom ACP ID)")
-	flags.StringVarP(&f.model, "model", "m", "", "Model ID to use for the thread")
+	flags.StringArrayVarP(&f.models, "model", "m", nil, "Model ID to use for the thread (on thread start, repeat as [provider/]model for one worktree thread per model)")
 	flags.StringVar(&f.effort, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
 	flags.BoolVar(&f.fast, "fast", false, "Enable fast mode / priority service tier when supported")
 	flags.StringVar(&f.mode, "permissions", "", "Permissions / runtime_mode ("+domain.ValidRuntimeModesDescription()+")")
@@ -92,6 +92,7 @@ func (f *sessionLaunchFlags) anyChanged(cmd *cobra.Command) bool {
 
 type resolvedSessionLaunch struct {
 	Scratch         bool
+	Models          []string
 	ModelSelection  domain.ModelSelection
 	RuntimeMode     domain.RuntimeMode
 	InteractionMode domain.InteractionMode
@@ -142,11 +143,21 @@ func (f *sessionLaunchFlags) resolve(cmd *cobra.Command) (resolvedSessionLaunch,
 		worktree = &v
 	}
 
+	var model string
+	var models []string
+	for _, raw := range f.models {
+		model = strings.TrimSpace(raw)
+		if model != "" && !slices.Contains(models, model) {
+			models = append(models, model)
+		}
+	}
+
 	return resolvedSessionLaunch{
 		Scratch: f.scratch,
+		Models:  models,
 		ModelSelection: domain.ModelSelection{
 			InstanceID: domain.ProviderInstanceID(strings.TrimSpace(f.provider)),
-			Model:      strings.TrimSpace(f.model),
+			Model:      model,
 			Options:    modelFlags(cmd, effort, f.fast),
 		},
 		RuntimeMode:     runtimeMode,

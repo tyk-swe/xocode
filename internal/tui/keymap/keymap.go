@@ -35,6 +35,7 @@ const (
 	ThreadPin              ID = "thread.pin"
 	ThreadSettle           ID = "thread.settle"
 	ThreadAutoSettle       ID = "thread.auto-settle"
+	ThreadRestartSession   ID = "thread.restart-session"
 	ThreadGoal             ID = "thread.goal"
 	ThreadAddDir           ID = "thread.add-dir"
 	ThreadDirs             ID = "thread.dirs"
@@ -55,6 +56,7 @@ const (
 	ProjectInit            ID = "project.init"
 	ThreadUndo             ID = "thread.undo"
 	RunStop                ID = "run.stop"
+	RunCancelResume        ID = "run.cancel-resume"
 	RunSteer               ID = "run.steer"
 	RunQueue               ID = "run.queue"
 	RunRetry               ID = "run.retry"
@@ -106,6 +108,7 @@ const (
 	EditorOpen             ID = "editor.open"
 	ComposerEditor         ID = "composer.editor"
 	ExecCommand            ID = "exec.run"
+	ScriptRun              ID = "script.run"
 	Reconnect              ID = "connection.reconnect"
 	InputStash             ID = "input.stash"
 	InputHistory           ID = "input.history"
@@ -179,10 +182,10 @@ func (c Command) Shortcut() string {
 
 var commands = []Command{
 	{ID: Scratch, Category: CategoryThread, Title: "New scratch thread", Slash: "scratch", Args: "[title]", SearchOnly: true},
-	{ID: Snooze, Category: CategoryThread, Title: "Snooze thread", Slash: "snooze", Args: "[time or duration]", SearchOnly: true},
+	{ID: Snooze, Category: CategoryThread, Title: "Snooze thread", Slash: "snooze", Args: "[time, duration, or reset]", SearchOnly: true},
 	{ID: Unsnooze, Category: CategoryThread, Title: "Unsnooze thread", Slash: "unsnooze", Args: "", SearchOnly: true},
 	{ID: Quote, Category: CategoryThread, Title: "Quote reply or plan", Slash: "quote", SearchOnly: true},
-	{ID: MessageCopy, Category: CategoryThread, Title: "Copy reply", Slash: "copy", Args: "[all|pick]", SearchOnly: true},
+	{ID: MessageCopy, Category: CategoryThread, Title: "Copy reply", Slash: "copy", Args: "[all|pick|id|pr|ref]", SearchOnly: true},
 	{ID: TranscriptCopy, Category: CategoryThread, Title: "Copy transcript", SearchOnly: true},
 	{ID: ThreadExport, Category: CategoryThread, Title: "Export thread", Slash: "export", Args: "[path]", SearchOnly: true},
 	{ID: PRsOpen, Category: CategoryView, Title: "Pull requests", Slash: "prs", SearchOnly: true},
@@ -205,6 +208,7 @@ var commands = []Command{
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin", SearchOnly: true},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle", SearchOnly: true},
 	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle", SearchOnly: true},
+	{ID: ThreadRestartSession, Category: CategoryThread, Title: "Restart agent session", Slash: "restart-session", SearchOnly: true},
 	{ID: ThreadGoal, Category: CategoryThread, Title: "Manage autonomous thread goal", Slash: "goal", Args: "[criteria|pause|resume|clear]", SearchOnly: true},
 	{ID: ThreadAddDir, Category: CategoryThread, Title: "Add an external directory to this thread", Slash: "add-dir", Args: "<path>", NeedsArgs: true, SearchOnly: true},
 	{ID: ThreadDirs, Category: CategoryThread, Title: "List or remove attached thread directories", Slash: "dirs", Args: "[remove <path>]", SearchOnly: true},
@@ -216,6 +220,7 @@ var commands = []Command{
 	{ID: ThreadUndo, Category: CategoryThread, Title: "Undo the last thread change", Keys: []string{"ctrl+z"}, Hidden: true},
 
 	{ID: RunStop, Category: CategoryPrompt, Title: "Stop run", Slash: "stop", Args: "[reason]"},
+	{ID: RunCancelResume, Category: CategoryPrompt, Title: "Cancel usage limit auto-resume", Slash: "cancel-resume", SearchOnly: true},
 	{ID: RunSteer, Category: CategoryPrompt, Title: "Steer the running turn", Slash: "steer", Args: "<instruction>", NeedsArgs: true, Hidden: true},
 	{ID: RunQueue, Category: CategoryPrompt, Title: "Queue a follow-up", Slash: "queue", Args: "<message>", NeedsArgs: true, Hidden: true},
 	{ID: InputAlternate, Scope: Composer, Category: CategoryPrompt, Title: "Send as the other follow-up, steer or queue", Leader: "enter", Hint: "other follow-up", SearchOnly: true},
@@ -274,6 +279,7 @@ var commands = []Command{
 	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell", Args: "[new|list]", SearchOnly: true},
 	{ID: EditorOpen, Category: CategoryView, Title: "Edit workspace file", Slash: "edit", Args: "[path]", SearchOnly: true},
 	{ID: ExecCommand, Category: CategoryView, Title: "Run command in workspace", Slash: "exec", Args: "<command>", NeedsArgs: true, SearchOnly: true},
+	{ID: ScriptRun, Category: CategoryView, Title: "Run project script", Slash: "run", Args: "[name]", SearchOnly: true},
 	{ID: ScrollPageUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a page", Keys: []string{"pgup"}, Hidden: true},
 	{ID: ScrollPageDown, Scope: Composer, Category: CategoryView, Title: "Scroll down a page", Keys: []string{"pgdown"}, Hidden: true},
 	{ID: ScrollHalfUp, Scope: Composer, Category: CategoryView, Title: "Scroll up half a page", Keys: []string{"ctrl+u"}, Hidden: true},

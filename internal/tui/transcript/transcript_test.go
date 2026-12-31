@@ -1705,6 +1705,28 @@ func TestTurnItemErrorStripsInternalOrchestratorPrefix(t *testing.T) {
 	assertShows(t, view, []string{`"/moved/app" is missing`}, []string{"orchestrator:"})
 }
 
+func TestUsageLimitFailureShowsWhenTheThreadResumes(t *testing.T) {
+	t.Parallel()
+	completed := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	resetAt := completed.Add(time.Hour)
+	p := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr"},
+		Runs:   []domain.Run{{ID: runID, Ordinal: 1, Status: domain.RunStatusFailed, CompletedAt: &completed}},
+		TurnItems: []domain.TurnItem{item("err_1", domain.TurnItemError, func(it *domain.TurnItem) {
+			it.Failure = &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, Message: "usage limit reached", ResetAt: &resetAt}
+		})},
+	}
+	source := sourceOf(p)
+	source.Now = completed
+	m := transcript.New(ui.Dark()).SetSize(100, 20).Sync(source)
+	when := resetAt.Local().Format("Jan 2 15:04")
+	assertShows(t, plain(m), []string{"Auto-resumes at " + when}, []string{"Resets at"})
+
+	source.Projection.Runs = []domain.Run{p.Runs[0]}
+	source.Projection.Runs[0].UsageLimitRetryCancelled = true
+	assertShows(t, plain(m.Sync(source)), []string{"Resets at " + when}, []string{"Auto-resumes at"})
+}
+
 func TestInlineFindHighlightsStepsWrapsAndAutoExpandsCollapsedBlocks(t *testing.T) {
 	t.Parallel()
 	var shellLines []string

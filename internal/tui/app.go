@@ -496,6 +496,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.finishOperation(msg)
 	case clipboardCopiedMsg:
 		return m.finishCopy(msg)
+	case linkedPullRequestMsg:
+		return msg.apply(m)
 	case threadExportedMsg:
 		return m.finishExport(msg)
 	case threadExportOverwriteMsg:
@@ -963,6 +965,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case terminalOpenedMsg:
 		return m.applyTerminalOpened(msg)
+
+	case projectScriptsLoadedMsg:
+		return m.applyProjectScripts(msg)
 
 	case terminalWriteErrMsg:
 		return m, m.setToast(toastError, formatErrorWithContext("Terminal write failed", msg.err))

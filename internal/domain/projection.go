@@ -308,9 +308,31 @@ func (p ThreadProjection) LatestStartedRun() (Run, bool) {
 	return latest, found
 }
 
+const usageLimitMaxOverdue = 24 * time.Hour
+
+func (p ThreadProjection) AutoResume(now time.Time) (Run, time.Time, bool) {
+	if p.Thread.ArchivedAt != nil || p.Thread.SettledAt != nil || !IsListedThreadLineage(p.Thread.Lineage) ||
+		slices.ContainsFunc(p.RuntimeRequests, func(req RuntimeRequest) bool { return req.Status == RuntimeRequestPending }) {
+		return Run{}, time.Time{}, false
+	}
+	run, resetAt, ok := p.UsageLimitRetry()
+	if !ok || now.Sub(resetAt) > usageLimitMaxOverdue {
+		return Run{}, time.Time{}, false
+	}
+	return run, resetAt, true
+}
+
 func (p ThreadProjection) UsageLimitRetry() (Run, time.Time, bool) {
+	run, resetAt, ok := p.UsageLimitReset()
+	if !ok || run.UsageLimitRetryCancelled || run.IsScheduledSession() || p.CompactsContext(run) {
+		return Run{}, time.Time{}, false
+	}
+	return run, resetAt, true
+}
+
+func (p ThreadProjection) UsageLimitReset() (Run, time.Time, bool) {
 	run, ok := p.LatestStartedRun()
-	if !ok || run.Status != RunStatusFailed || run.UsageLimitRetryCancelled || run.CompletedAt == nil || run.IsScheduledSession() || p.CompactsContext(run) {
+	if !ok || run.Status != RunStatusFailed || run.CompletedAt == nil {
 		return Run{}, time.Time{}, false
 	}
 	for _, item := range slices.Backward(p.TurnItems) {

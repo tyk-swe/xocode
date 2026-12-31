@@ -389,6 +389,10 @@ func (e *Engine) Dispatch(ctx context.Context, cmd domain.Command) (domain.Comma
 		return e.Runtime.updateRuntimePolicy(ctx, runtimePolicyUpdate{CommandID: c.CommandID, ThreadID: c.ThreadID, ModelSelection: &c.ModelSelection})
 	case domain.ThreadStopCommand:
 		return e.Runs.stopThread(ctx, c)
+	case domain.ThreadSessionRestartCommand:
+		return e.Threads.restartThreadSession(ctx, c)
+	case domain.ThreadResumeCancelCommand:
+		return e.Runs.cancelResume(ctx, c)
 	case domain.ThreadMergeBackCommand:
 		res, err := e.Transfers.MergeBackThread(ctx, c)
 		return res.Receipt, err

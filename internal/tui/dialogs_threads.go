@@ -584,7 +584,8 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 		return m, nil
 	}
 	title := oneLine(cmp.Or(thread.Title, string(id)))
-	return m.openList("Thread actions", dialog.Medium, listSource{
+	var prURL string
+	next, cmd := m.openList("Thread actions", dialog.Medium, listSource{
 		domains: domainThreads | domainThreadProj,
 		note:    func(Model) string { return title },
 		items: func(m Model) []dialog.Item[intent] {
@@ -619,7 +620,7 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 			if len(current.Tags) > 0 {
 				tagsDesc = formatThreadTags(current.Tags)
 			}
-			return []dialog.Item[intent]{
+			items := []dialog.Item[intent]{
 				{Key: "rename", Title: "Rename thread", Description: "Edit the thread title", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openRename(id) }},
 				{Key: "tags", Title: "Edit tags", Description: tagsDesc, KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openEditTags(id) }},
 				{Key: "pin", Title: pinTitle, Description: "Keep this thread at the top", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagPinned, id) }},
@@ -627,10 +628,21 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 				{Key: "archive", Title: archiveTitle, Description: "Hide or restore from the main list", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagArchived, id) }},
 				{Key: "read", Title: readTitle, Description: "Update inbox unread indicator", Intent: func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, readCmd, "") }},
 				snooze,
-				{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }},
+				{Key: "copy-id", Title: "Copy thread ID", Description: string(id), Intent: func(m Model) (Model, tea.Cmd) { return m, m.copyToClipboard("thread ID", string(id)) }},
 			}
+			if url := prURL; url != "" {
+				items = append(items, dialog.Item[intent]{Key: "copy-pr", Title: "Copy pull request link", Description: url, Intent: func(m Model) (Model, tea.Cmd) { return m, m.copyToClipboard("pull request link", url) }})
+			}
+			return append(items, dialog.Item[intent]{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }})
 		},
 	})
+	return next, tea.Batch(cmd, next.linkedPullRequestCmd(id, func(m Model, url string, _ error) (Model, tea.Cmd) {
+		if url != "" {
+			prURL = url
+			m.bumpDomain(domainThreads)
+		}
+		return m, nil
+	}))
 }
 
 func (m Model) openAddProject() (Model, tea.Cmd) {
@@ -1360,6 +1372,15 @@ func (m Model) changeInbox(id domain.ThreadID, action domain.CommandType, until 
 		_, err := b.ChangeInbox(ctx, input)
 		return actionResultMsg{notice: notice, err: err, reload: true, undo: undo}
 	})
+}
+
+func (m Model) snoozeUntilReset() (Model, tea.Cmd) {
+	if m.activeProj != nil && m.activeProj.Thread.ID == m.activeThreadID {
+		if _, resetAt, ok := m.activeProj.UsageLimitReset(); ok && resetAt.After(m.now()) {
+			return m.changeInbox(m.activeThreadID, domain.CmdThreadSnoozeSet, resetAt.Format(time.RFC3339Nano))
+		}
+	}
+	return m, m.setToast(toastError, "No upcoming usage limit reset for this thread")
 }
 
 func (m Model) openSnooze(id domain.ThreadID) (Model, tea.Cmd) {

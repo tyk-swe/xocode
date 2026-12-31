@@ -89,6 +89,9 @@ func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (s
 		}
 	}()
 
+	if err := a.profile().applyTextGenerationMode(ctx, client, sessResp.SessionID); err != nil {
+		return "", fmt.Errorf("acp text generation: %w", err)
+	}
 	if model := strings.TrimSpace(req.Model); model != "" {
 		_, _ = client.SetModel(ctx, sessResp.SessionID, model)
 	}

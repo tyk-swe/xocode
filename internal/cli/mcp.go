@@ -64,6 +64,7 @@ func newMCPCmd(st *rootState) *cobra.Command {
 	}
 	cmd.AddCommand(
 		newMCPAddCmd(st),
+		newMCPImportCmd(st),
 		newMCPListCmd(st),
 		newMCPGetCmd(st),
 		newMCPRemoveCmd(st),
@@ -76,6 +77,93 @@ func newMCPCmd(st *rootState) *cobra.Command {
 		newMCPApprovalCmd(st),
 	)
 	return cmd
+}
+
+func newMCPImportCmd(st *rootState) *cobra.Command {
+	var (
+		scope  mcpScopeFlags
+		from   string
+		dryRun bool
+	)
+	cmd := &cobra.Command{
+		Use:   "import",
+		Short: "Import MCP servers configured in Claude Code and Codex",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			switch from {
+			case mcpImportClaude, mcpImportCodex, mcpImportAll:
+			default:
+				return fmt.Errorf("invalid --from %q (expected claude, codex, or all)", from)
+			}
+			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+				var target domain.MCPServerTarget
+				var projectRoot string
+				if strings.TrimSpace(scope.project) != "" {
+					proj, err := resolveProjectForFlag(ctx, a, scope.project, false)
+					if err != nil {
+						return err
+					}
+					target.ProjectID, projectRoot = proj.ID, proj.WorkspaceRoot
+				}
+				cfg, err := a.Config(ctx)
+				if err != nil {
+					return err
+				}
+				candidates, err := readMCPImportSources(mcpImportSources(from, projectRoot, cfg.Providers))
+				if err != nil {
+					return err
+				}
+				existing, err := a.ListMCPServers(ctx, target)
+				if err != nil {
+					return err
+				}
+				res := planMCPImport(candidates, existing.Servers)
+				res.DryRun = dryRun
+				for i := range res.Imported {
+					srv := &res.Imported[i]
+					if !dryRun {
+						if _, err := a.UpsertMCPServer(ctx, domain.MCPServerUpsertInput{
+							Name:      srv.Name,
+							ProjectID: target.ProjectID,
+							Enabled:   srv.Enabled,
+							Transport: &srv.Transport,
+						}); err != nil {
+							return fmt.Errorf("import MCP server %q: %w", srv.Name, err)
+						}
+					}
+					srv.Transport = domain.RedactMCPServerTransport(srv.Transport)
+				}
+				if st.asJSON {
+					return st.writeJSON(cmd, res)
+				}
+				writeMCPImportResult(cmd.OutOrStdout(), res)
+				return nil
+			})
+		},
+	}
+	scope.bind(cmd, false)
+	cmd.Flags().StringVar(&from, "from", mcpImportAll, "Agent to import from: claude, codex, or all")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show what would be imported without changing anything")
+	return cmd
+}
+
+func writeMCPImportResult(w io.Writer, res mcpImportResult) {
+	verb := "Imported"
+	if res.DryRun {
+		verb = "Would import"
+	}
+	for _, srv := range res.Imported {
+		fmt.Fprintf(w, "%s %s (%s) from %s\n", verb, srv.Name, formatMCPTransportShort(srv.Transport), srv.Source)
+	}
+	manual := false
+	for _, skip := range res.Skipped {
+		manual = manual || skip.Manual
+		fmt.Fprintf(w, "Skipped %s from %s: %s\n", skip.Name, skip.Source, skip.Reason)
+	}
+	fmt.Fprintf(w, "%s %d, skipped %d.\n", verb, len(res.Imported), len(res.Skipped))
+	if manual {
+		fmt.Fprintln(w, "Add servers that could not be imported with `xocode mcp add <name>`, passing credentials through --env-secret or --header-secret.")
+	}
 }
 
 func newMCPURLCmd(st *rootState) *cobra.Command {

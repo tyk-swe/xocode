@@ -3,6 +3,7 @@ package app
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -290,6 +291,7 @@ type CreateThreadInput struct {
 	Title               string
 	GenerateTitle       bool
 	ModelSelection      domain.ModelSelection
+	ModelRef            string
 	RuntimeMode         domain.RuntimeMode
 	InteractionMode     domain.InteractionMode
 	Worktree            *bool
@@ -299,13 +301,44 @@ type CreateThreadInput struct {
 	InitialMessage      string
 	AttachmentPaths     []string
 	Source              domain.CreationSource
+	WorktreeFromThread  domain.ThreadID
+}
+
+var ErrSourceWorktree = errors.New("cannot share the source thread's worktree")
+
+func (a *App) sharedWorktree(ctx context.Context, in CreateThreadInput, projectID domain.ProjectID) (domain.AppThread, error) {
+	if in.WorktreeFromThread == "" {
+		return domain.AppThread{}, nil
+	}
+	if in.Branch != "" || in.BaseRef != "" || in.Worktree != nil && *in.Worktree {
+		return domain.AppThread{}, fmt.Errorf("%w: it cannot be combined with a new worktree, branch, or base ref", ErrSourceWorktree)
+	}
+	if err := a.checkPairingScopeThreadAccess(ctx, in.WorktreeFromThread); err != nil {
+		return domain.AppThread{}, err
+	}
+	source, err := a.loadThreadProjection(ctx, in.WorktreeFromThread)
+	if err != nil {
+		return domain.AppThread{}, err
+	}
+	thread := source.Thread
+	if thread.DeletedAt != nil || thread.ProjectID != projectID {
+		return domain.AppThread{}, fmt.Errorf("%w: thread %s is not in this project", ErrSourceWorktree, thread.ID)
+	}
+	if info, err := os.Stat(thread.WorktreePath); err != nil || !info.IsDir() {
+		return domain.AppThread{}, fmt.Errorf("%w: thread %s has no worktree on disk", ErrSourceWorktree, thread.ID)
+	}
+	thread.RepoWorktrees = slices.Clone(thread.RepoWorktrees)
+	for i := range thread.RepoWorktrees {
+		thread.RepoWorktrees[i].Owned = false
+	}
+	return thread, nil
 }
 
 func (a *App) creationProject(ctx context.Context, in CreateThreadInput) (domain.Project, bool, error) {
 	if !in.Scratch {
 		return a.engine.Projects.GetProject(ctx, in.ProjectID)
 	}
-	if in.ProjectID != "" || in.Branch != "" || in.BaseRef != "" || in.Worktree != nil && *in.Worktree {
+	if in.ProjectID != "" || in.WorktreeFromThread != "" || in.Branch != "" || in.BaseRef != "" || in.Worktree != nil && *in.Worktree {
 		return domain.Project{}, false, fmt.Errorf("scratch threads cannot specify a project or worktree")
 	}
 	p, err := a.engine.Projects.Scratch(ctx, a.Config().HomeDir, in.Title)
@@ -326,9 +359,18 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	if !ok {
 		return domain.ThreadProjection{}, fmt.Errorf("%w: %s", orchestrator.ErrProjectNotFound, in.ProjectID)
 	}
+	source, err := a.sharedWorktree(ctx, in, project.ID)
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	resolved, err := a.ResolveProjectSettings(project)
 	if err != nil {
 		return domain.ThreadProjection{}, err
+	}
+	if in.ModelRef != "" {
+		if in.ModelSelection, err = a.selectModelRef(ctx, in.ModelRef, in.ModelSelection); err != nil {
+			return domain.ThreadProjection{}, err
+		}
 	}
 	selection, fallback, err := a.resolveSelectionWithFallback(ctx, &project, in.ModelSelection)
 	if err != nil {
@@ -336,7 +378,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	}
 	slashResolved, err := a.resolveSlashCommand(
 		ctx,
-		project.WorkspaceRoot,
+		cmp.Or(source.WorktreePath, project.WorkspaceRoot),
 		selection,
 		in.ModelSelection.InstanceID != "",
 		in.ModelSelection.Model != "",
@@ -358,7 +400,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 	if slashResolved.interactionMode != nil {
 		interactionMode = *slashResolved.interactionMode
 	}
-	message, err := a.expand(ctx, domain.WorkspaceTarget{ProjectID: project.ID}, slashResolved.text, in.References)
+	message, err := a.expand(ctx, domain.WorkspaceTarget{ProjectID: project.ID, ThreadID: in.WorktreeFromThread}, slashResolved.text, in.References)
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
@@ -368,7 +410,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		return domain.ThreadProjection{}, err
 	}
 	var worktree bool
-	if !project.Scratch {
+	if !project.Scratch && in.WorktreeFromThread == "" {
 		switch {
 		case in.Worktree != nil:
 			worktree = *in.Worktree
@@ -389,7 +431,7 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		return a.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 			CommandID: id, ProjectID: project.ID, Title: cmp.Or(title, choices.Title(in.InitialMessage, in.AttachmentPaths)), GenerateTitle: title == "" || in.GenerateTitle,
 			ModelSelection: selection, RuntimeMode: cmp.Or(runtimeMode, defaults.RuntimeMode), InteractionMode: cmp.Or(interactionMode, defaults.InteractionMode),
-			Branch: in.Branch, BaseBranch: in.BaseRef, AdditionalDirs: in.AdditionalDirs, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
+			Branch: cmp.Or(source.Branch, in.Branch), WorktreePath: source.WorktreePath, RepoWorktrees: source.RepoWorktrees, BaseBranch: in.BaseRef, AdditionalDirs: in.AdditionalDirs, CreateWorktree: worktree, StartFromOrigin: startFromOrigin, RunSetupScripts: true, InitialMessage: initial, CreatedBy: domain.ActorUser, CreationSource: in.Source,
 		})
 	})
 	if err != nil {

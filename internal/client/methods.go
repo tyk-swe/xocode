@@ -385,6 +385,7 @@ func (c *UI) ShowProject(ctx context.Context, projectID domain.ProjectID) (tui.P
 	}
 	return tui.ProjectShowResult{
 		Project:              res.Project,
+		Settings:             res.Settings,
 		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
 		MissingWorkspacePath: res.MissingWorkspacePath,
 		WorkspaceHealthError: res.WorkspaceHealthError,
@@ -398,6 +399,7 @@ func (c *UI) RelocateProject(ctx context.Context, input orchestrator.RelocatePro
 	}
 	return tui.ProjectShowResult{
 		Project:              res.Project,
+		Settings:             res.Settings,
 		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
 		MissingWorkspacePath: res.MissingWorkspacePath,
 		WorkspaceHealthError: res.WorkspaceHealthError,

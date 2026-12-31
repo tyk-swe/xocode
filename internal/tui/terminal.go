@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/terminal"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -32,7 +33,15 @@ type terminalsLoadedMsg struct {
 type terminalOpenedMsg struct {
 	requestID uint64
 	snapshot  domain.TerminalSnapshot
+	input     string
 	err       error
+}
+
+type projectScriptsLoadedMsg struct {
+	origin viewOrigin
+	name   string
+	result ProjectShowResult
+	err    error
 }
 
 type terminalWriteErrMsg struct {
@@ -140,6 +149,10 @@ func (m Model) loadTerminalsCmd(threadID domain.ThreadID) tea.Cmd {
 }
 
 func (m Model) openPersistentTerminal(terminalID domain.TerminalID, createNew bool) (Model, tea.Cmd) {
+	return m.openTerminal(domain.TerminalOpenInput{TerminalID: terminalID, CreateNew: createNew}, "")
+}
+
+func (m Model) openTerminal(in domain.TerminalOpenInput, input string) (Model, tea.Cmd) {
 	workdir, toastCmd, ok := m.requireWorkspaceDir()
 	if !ok {
 		return m, toastCmd
@@ -159,21 +172,79 @@ func (m Model) openPersistentTerminal(terminalID domain.TerminalID, createNew bo
 		loading:    true,
 		requestID:  reqID,
 	}
-	shell := resolveShell(m.envLookup())
+	in.ThreadID, in.Workdir, in.Shell = threadID, workdir, resolveShell(m.envLookup())
+	in.Cols, in.Rows = cols, rows
 	backend := m.backend
 	ctx := m.terminalContext()
 	return m, func() tea.Msg {
-		snap, err := backend.OpenTerminal(ctx, domain.TerminalOpenInput{
-			ThreadID:   threadID,
-			TerminalID: terminalID,
-			CreateNew:  createNew,
-			Workdir:    workdir,
-			Shell:      shell,
-			Cols:       cols,
-			Rows:       rows,
-		})
-		return terminalOpenedMsg{requestID: reqID, snapshot: snap, err: err}
+		snap, err := backend.OpenTerminal(ctx, in)
+		return terminalOpenedMsg{requestID: reqID, snapshot: snap, input: input, err: err}
 	}
+}
+
+func (m Model) handleRunCommand(name string) (Model, tea.Cmd) {
+	if m.activeThreadID == "" {
+		return m, m.setToast(toastError, "Open or create a thread before running a project script")
+	}
+	projectID := m.activeProjectID()
+	if projectID == "" {
+		return m, m.setToast(toastError, "No active project")
+	}
+	origin := m.origin()
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.ShowProject(ctx, projectID)
+		return projectScriptsLoadedMsg{origin: origin, name: name, result: res, err: err}
+	})
+}
+
+func (m Model) applyProjectScripts(msg projectScriptsLoadedMsg) (Model, tea.Cmd) {
+	if msg.origin != m.origin() {
+		return m, nil
+	}
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("Failed to load project scripts", msg.err))
+	}
+	scripts := msg.result.Settings.RunnableScripts()
+	match := func(s config.ResolvedProjectScript) bool {
+		return msg.name == "" || strings.TrimSpace(s.Name) == msg.name
+	}
+	i := slices.IndexFunc(scripts, match)
+	switch {
+	case i >= 0 && msg.name == "":
+		return m.openScriptPicker(scripts)
+	case i >= 0:
+		return m.startProjectScript(scripts[i])
+	case slices.ContainsFunc(msg.result.Settings.Scripts, match):
+		return m, m.setToast(toastError, fmt.Sprintf("Repository scripts are not trusted · review xocode.toml and run `xocode project trust %s`", msg.result.Project.ID))
+	case len(scripts) == 0:
+		return m, m.setToast(toastError, "No scripts configured for this project")
+	}
+	names := make([]string, len(scripts))
+	for i, s := range scripts {
+		names[i] = s.Name
+	}
+	return m, m.setToast(toastError, ui.Sanitize(fmt.Sprintf("Unknown script %q (available: %s)", msg.name, strings.Join(names, ", "))))
+}
+
+func (m Model) openScriptPicker(scripts []config.ResolvedProjectScript) (Model, tea.Cmd) {
+	items := make([]dialog.Item[intent], len(scripts))
+	for i, script := range scripts {
+		items[i] = dialog.Item[intent]{
+			Key:         script.Name,
+			Title:       ui.Sanitize(script.Name),
+			Description: ui.Sanitize(script.Command),
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.popDialog().startProjectScript(script)
+			},
+		}
+	}
+	return m.openList("Run script", dialog.Medium, listSource{
+		items: func(Model) []dialog.Item[intent] { return items },
+	})
+}
+
+func (m Model) startProjectScript(script config.ResolvedProjectScript) (Model, tea.Cmd) {
+	return m.openTerminal(domain.TerminalOpenInput{CreateNew: true, Label: script.Name}, script.Command+"\n")
 }
 
 func (m Model) handleShellCommand(args []string) (Model, tea.Cmd) {
@@ -189,8 +260,12 @@ func (m Model) handleShellCommand(args []string) (Model, tea.Cmd) {
 }
 
 func (m Model) applyTerminalOpened(msg terminalOpenedMsg) (Model, tea.Cmd) {
+	var run tea.Cmd
+	if msg.err == nil && msg.input != "" {
+		run = m.terminalInputCmd(msg.snapshot.Session.ThreadID, msg.snapshot.Session.ID, msg.input)
+	}
 	if m.terminal == nil || m.terminal.requestID != msg.requestID {
-		return m, nil
+		return m, run
 	}
 	if msg.err != nil {
 		m.terminal = nil
@@ -214,7 +289,7 @@ func (m Model) applyTerminalOpened(msg terminalOpenedMsg) (Model, tea.Cmd) {
 		requestID:  msg.requestID,
 	}
 	m.upsertTerminalSession(msg.snapshot.Session, false)
-	return m, m.loadTerminalsCmd(msg.snapshot.Session.ThreadID)
+	return m, tea.Batch(run, m.loadTerminalsCmd(msg.snapshot.Session.ThreadID))
 }
 
 func (m Model) applyTerminalEvent(ev *domain.TerminalEvent) (Model, tea.Cmd) {
@@ -283,10 +358,12 @@ func (m Model) writeTerminalCmd(data string) tea.Cmd {
 	if m.backend == nil || m.terminal == nil || data == "" || m.terminal.session.Status != domain.TerminalStatusRunning {
 		return nil
 	}
+	return m.terminalInputCmd(m.terminal.threadID, m.terminal.session.ID, data)
+}
+
+func (m Model) terminalInputCmd(threadID domain.ThreadID, termID domain.TerminalID, data string) tea.Cmd {
 	backend := m.backend
 	ctx := m.terminalContext()
-	threadID := m.terminal.threadID
-	termID := m.terminal.session.ID
 	return func() tea.Msg {
 		err := backend.WriteTerminal(ctx, domain.TerminalWriteInput{
 			ThreadID:   threadID,

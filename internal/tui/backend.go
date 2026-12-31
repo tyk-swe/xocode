@@ -420,6 +420,7 @@ const (
 
 type ProjectShowResult struct {
 	Project              domain.Project
+	Settings             config.ResolvedProjectSettings
 	WorkspaceHealth      WorkspaceHealthStatus
 	MissingWorkspacePath string
 	WorkspaceHealthError string

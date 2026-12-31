@@ -33,6 +33,7 @@ type CreateThreadInput struct {
 	InteractionMode domain.InteractionMode
 	Branch          string
 	WorktreePath    string
+	RepoWorktrees   []domain.ThreadRepoWorktree
 	AdditionalDirs  []string
 	CreateWorktree  bool
 	BaseBranch      string
@@ -376,6 +377,34 @@ func (p CommandPolicy) DecideThreadArchive(change *threadChange, cmd domain.Thre
 	}
 	change.invalidateCompaction = true
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach})
+	return nil
+}
+
+func (e *Threads) restartThreadSession(ctx context.Context, cmd domain.ThreadSessionRestartCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadSessionRestart, func(change *threadChange) error {
+		_, live := e.sessions.GetByThread(cmd.ThreadID)
+		if err := e.policy.DecideThreadSessionRestart(change, cmd, live); err != nil {
+			return err
+		}
+		e.sessions.InvalidateTools(cmd.ThreadID)
+		return nil
+	})
+}
+
+func (p CommandPolicy) DecideThreadSessionRestart(change *threadChange, cmd domain.ThreadSessionRestartCommand, live bool) error {
+	if change.proj.Thread.ArchivedAt != nil {
+		return ErrThreadArchived
+	}
+	busy := busyReason(change.proj)
+	if busy == "" && slices.ContainsFunc(change.proj.RuntimeRequests, func(req domain.RuntimeRequest) bool { return req.Status == domain.RuntimeRequestPending }) {
+		busy = "a request is waiting for a response"
+	}
+	if busy != "" {
+		return policyErr(ErrActiveRunInProgress, change.cmdID, cmd.ThreadID, "", "", "cannot restart the agent session while "+busy)
+	}
+	if live {
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Restarted by user"})
+	}
 	return nil
 }
 

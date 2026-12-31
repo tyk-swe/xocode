@@ -40,6 +40,8 @@ const (
 	CmdThreadInteractionModeSet CommandType = "thread.interaction-mode.set"
 	CmdThreadModelSelectionSet  CommandType = "thread.model-selection.set"
 	CmdThreadStop               CommandType = "thread.stop"
+	CmdThreadSessionRestart     CommandType = "thread.session.restart"
+	CmdThreadResumeCancel       CommandType = "thread.resume.cancel"
 	CmdThreadFork               CommandType = "thread.fork"
 	CmdThreadMergeBack          CommandType = "thread.merge_back"
 	CmdProviderSwitch           CommandType = "provider.switch"
@@ -152,6 +154,10 @@ type ThreadArchiveCommand struct {
 }
 
 type ThreadUnarchiveCommand struct {
+	BaseCommand
+}
+
+type ThreadSessionRestartCommand struct {
 	BaseCommand
 }
 
@@ -278,6 +284,10 @@ type ThreadStopCommand struct {
 	BaseCommand
 	Reason             string `json:"reason,omitempty"`
 	StopDelegatedTasks bool   `json:"stopDelegatedTasks,omitempty"`
+}
+
+type ThreadResumeCancelCommand struct {
+	BaseCommand
 }
 
 type ThreadForkCommand struct {

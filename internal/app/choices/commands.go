@@ -80,6 +80,14 @@ func SetArchived(id domain.ThreadID, archived bool) domain.Command {
 	return domain.ThreadUnarchiveCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadUnarchive)}
 }
 
+func CancelResume(id domain.ThreadID) domain.ThreadResumeCancelCommand {
+	return domain.ThreadResumeCancelCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadResumeCancel)}
+}
+
+func RestartSession(id domain.ThreadID) domain.Command {
+	return domain.ThreadSessionRestartCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadSessionRestart)}
+}
+
 func StopCommand(shell domain.ThreadShell, reason string, force bool) (domain.Command, string, error) {
 	switch {
 	case force && shell.ActiveRunID == nil:

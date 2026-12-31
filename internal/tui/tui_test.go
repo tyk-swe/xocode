@@ -145,6 +145,7 @@ type fakeBackend struct {
 	addedProjects              []string
 	missingProjects            map[domain.ProjectID]bool
 	showProjectErr             error
+	projectSettings            config.ResolvedProjectSettings
 	relocateProjectErr         error
 	relocateProjectFn          func(orchestrator.RelocateProjectInput) (ProjectShowResult, error)
 	listWorkflowsCalls         int
@@ -675,6 +676,7 @@ func (f *fakeBackend) ShowProject(_ context.Context, projectID domain.ProjectID)
 		}
 		return ProjectShowResult{
 			Project:         p,
+			Settings:        f.projectSettings,
 			WorkspaceHealth: WorkspaceHealthReachable,
 		}, nil
 	}
@@ -2111,6 +2113,42 @@ func runCmd(t *testing.T, m Model, cmd tea.Cmd) Model {
 		return m
 	}
 	return drainMsg(t, m, cmd())
+}
+
+func TestRunCommandStartsTrustedProjectScriptInNewTerminal(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.projectSettings = config.ResolvedProjectSettings{Scripts: []config.ResolvedProjectScript{
+		{ProjectScript: domain.ProjectScript{Name: "test", Command: "go test ./..."}, Source: config.TierProject},
+		{ProjectScript: domain.ProjectScript{Name: "deploy", Command: "make deploy"}, Source: config.TierRepo},
+	}}
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	run := func(name string) {
+		next, cmd := m.executeSlashCommand(SlashCommand{Name: "run", Args: []string{name}, Raw: name})
+		m = runCmd(t, next, cmd)
+	}
+
+	run("missing")
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, `Unknown script "missing"`) {
+		t.Fatalf("unknown script toast = %q", m.toastText)
+	}
+	run("deploy")
+	if m.toastLevel != toastError || !strings.Contains(m.toastText, "not trusted") {
+		t.Fatalf("untrusted script toast = %q", m.toastText)
+	}
+	run("test")
+
+	fb.mu.Lock()
+	defer fb.mu.Unlock()
+	if len(fb.terminalOpens) != 1 || !fb.terminalOpens[0].CreateNew || fb.terminalOpens[0].Label != "test" {
+		t.Fatalf("terminal opens = %+v", fb.terminalOpens)
+	}
+	if len(fb.terminalWrites) != 1 || fb.terminalWrites[0].Data != "go test ./...\n" || m.terminal == nil || fb.terminalWrites[0].TerminalID != m.terminal.session.ID {
+		t.Fatalf("terminal writes = %+v", fb.terminalWrites)
+	}
 }
 
 func drainMsg(t *testing.T, m Model, msg tea.Msg) Model {
@@ -11014,6 +11052,33 @@ func TestRefreshDialogsSkipsUnchangedAndPreservesSelectionOnDomainChange(t *test
 	m = sendKey(t, m, press(tea.KeyDown))
 	if fallbackBuilds != 2 {
 		t.Fatalf("expected ungated dialog without domains or key to sync on update, got %d", fallbackBuilds)
+	}
+}
+
+func TestSlashCopyThreadIDAndPullRequestLink(t *testing.T) {
+	t.Parallel()
+	var copied []string
+	m, fb := testCopyExportModel(t, t.TempDir(), func(_ context.Context, text string) error {
+		copied = append(copied, text)
+		return nil
+	})
+
+	m = runSlash(t, m, "/copy pr")
+	if len(copied) != 0 || m.toastLevel != toastError || !strings.Contains(m.toastText, "No pull request is linked") {
+		t.Fatalf("copied = %q, toast = (%v, %q), want an unlinked error", copied, m.toastLevel, m.toastText)
+	}
+
+	fb.prFn = func(forge.PRRequest) (forge.PRResult, error) {
+		return forge.PRResult{Linked: []domain.ThreadLinkedPullRequest{
+			{URL: "https://github.com/o/r/pull/3", Source: domain.PRLinkAgent},
+			{URL: "https://github.com/o/r/pull/7", Source: domain.PRLinkCreated},
+		}}, nil
+	}
+	m = runSlash(t, m, "/copy id")
+	m = runSlash(t, m, "/copy pr")
+	want := []string{"thr_1", "https://github.com/o/r/pull/7"}
+	if !slices.Equal(copied, want) {
+		t.Fatalf("copied = %q, want %q", copied, want)
 	}
 }
 

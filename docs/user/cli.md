@@ -30,6 +30,8 @@ Use `-c` or `--continue` to resume the most recently updated thread in the resol
 
 See [Interactive TUI](./tui.md) for layout, keybindings, and slash commands.
 
+To compare models, repeat `--model` on `thread start` as `[provider/]model`, for example `xocode thread start "Fix the flaky test" --model claude/<model> --model codex/<model>`. Each model gets its own thread and Git worktree. See [Working with threads](./threads.md#compare-models).
+
 ## Local server, services, and remote environments
 
 ```text
@@ -98,6 +100,7 @@ xocode thread start [prompt|-] [--project <id|path> | --scratch] [--provider <id
                                [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                                [--permissions <runtime-mode>] [--interaction <default|plan>]
                                [--worktree] [--branch <name>] [--base <ref>]
+                               [--in-worktree <thread-id>]
                                [--title <title>] [--attach <path>]... [-f <file>]
                                [--wait=false | --output-only] [-q]
 xocode thread send <thread-id> [message|-] [--model <id>]
@@ -129,6 +132,8 @@ xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
 xocode thread merge-back <fork-thread-id> [--run <run-id>]
 xocode thread switch-provider <thread-id> --provider <id> [--model <id>]
 xocode thread stop <thread-id> [--reason <text>]
+xocode thread cancel-resume <thread-id>
+xocode thread restart-session <thread-id>
 xocode thread retry <thread-id> [--output-only] [-q]
 xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel> | --option <index|label>]
                                                [--feedback <text>]
@@ -140,6 +145,8 @@ xocode thread queue start <thread-id> <run-id> [--wait=false | --output-only] [-
 xocode thread queue move <thread-id> <run-id> [--before <run-id>]
 xocode thread queue cancel <thread-id> <run-id>
 ```
+
+Pass `--in-worktree <thread-id>` to `thread start` to work in that thread's [worktree](./threads.md#sharing-a-worktree). The new thread joins the source thread's project, and the flag cannot be combined with `--worktree`, `--branch`, `--base`, `--scratch`, or several `--model` values.
 
 To capture the new thread ID in a script, use `id=$(xocode thread start --project . --wait=false -q)`. With `--json`, the command still returns the thread and projection.
 
@@ -253,6 +260,7 @@ xocode mcp add <name> [--transport <stdio|http>] [--command <cmd>] [--arg <arg>]
                       [--header K=V]... [--header-secret K=V]... [--header-secret-ref K=REF]... [--header-prefix K=PREFIX]...
                       [--oauth] [--oauth-client-id <id>] [--oauth-client-secret <secret> | --oauth-client-secret-ref <ref>]
                       [--disabled] [-- <command-args>...]
+xocode mcp import [--from <claude|codex|all>] [--project <id-or-path>] [--dry-run]
 xocode mcp list [--project <id-or-path> | --thread <id>]
 xocode mcp get <name> [--project <id-or-path> | --thread <id>]
 xocode mcp remove <name> [--project <id-or-path> | --thread <id>]           (alias: rm)
@@ -269,6 +277,10 @@ xocode mcp approval list [--project <id-or-path>] [--provider <id>]         (ali
 xocode mcp approval revoke <tool-name> --provider <id> [--project <id-or-path>]
 xocode mcp approval reset [--project <id-or-path>] [--provider <id>]
 ```
+
+`xocode mcp import` copies MCP servers you already set up in Claude Code and Codex. It reads `.claude.json` from `$CLAUDE_CONFIG_DIR`, your home directory and any configured Claude `config_dir`, and `config.toml` from `$CODEX_HOME` or `~/.codex`, on the machine where you run the command. With `--project`, the servers are added to that project only, and Claude servers come from the project's `.mcp.json` instead of your user configuration. Use `--dry-run` to preview the result.
+
+Environment variable and header values are saved in the xocode secret store, never as plain text in `config.toml`. Names that already exist are left unchanged. A server is also skipped, with the reason shown, when it relies on `${VAR}` expansion, host environment variables or a working directory, or when its command, arguments or URL appear to contain a credential. Add those by hand with `xocode mcp add`.
 
 ## Providers, usage, configuration, and diagnostics
 

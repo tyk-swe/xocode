@@ -156,9 +156,10 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/clear` | Start a fresh provider session with your next prompt in this thread. `Esc` cancels before sending. Earlier messages and checkpoints stay visible |
 | `/compact` | Compact the conversation when the provider supports it |
 | `/scratch [title]` | Start a private scratch draft without a worktree |
-| `/snooze [time]`, `/unsnooze` | Set or clear a thread snooze |
+| `/snooze [time]`, `/unsnooze` | Set or clear a thread snooze. `/snooze reset` snoozes until the usage limit resets |
+| `/cancel-resume` | Cancel a pending usage-limit auto-resume without stopping the thread |
 | `/quote` | Choose an assistant reply or plan and edit the quoted excerpt |
-| `/copy [all\|pick]` | Copy the latest assistant reply, pick a reply or plan, or copy the full Markdown transcript |
+| `/copy [all\|pick\|id\|pr\|ref]` | Copy the latest assistant reply, pick a reply or plan, or copy the full Markdown transcript. `id` copies the thread ID, `pr` the linked pull request URL, and `ref` the pull request URL or, without one, the thread ID. Thread actions also offer **Copy thread ID** and **Copy pull request link** |
 | `/export [path]` | Export the active thread to Markdown, or open the export options dialog |
 | `/schedules` | Inspect, create, edit, run or delete scheduled tasks. Enter `webhook` in the Schedule field for a webhook task. Its URL is shown only once, and the task's Deliveries menu lists received calls |
 | `/prs`, `/issues` | Search or manage pull requests, checks and issues in the active workspace |
@@ -174,6 +175,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/history [query]` | Search saved prompt history |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
 | `/auto-settle` | Toggle whether the thread can settle automatically |
+| `/restart-session` | Restart the idle thread's agent session so the next turn reloads its tools |
 | `/goal [criteria\|pause\|resume\|clear]` | Set or manage an autonomous goal. Pausing or clearing interrupts an active goal turn and leaves a user-initiated turn running |
 | `/add-dir <path>` | Add an external directory to this thread |
 | `/dirs [remove <path>]` | List or remove attached thread directories |
@@ -207,6 +209,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |
 | `/edit [path]` | Open a fuzzy workspace file picker, or edit a specific file in `$VISUAL` or `$EDITOR` |
 | `/exec <command>`, `!<command>` | Run a command in the active workspace, view bounded stdout, stderr, and exit code inline, and press `a` to attach output to the composer (escape a literal `!` with `\!`) |
+| `/run [name]` | Run a project script in a new persistent terminal named after it, or pick one from a list. Scripts from an untrusted `xocode.toml` are not offered |
 | `/workflows [resume\|list\|tools]`, `/workflow` | Open workflows or resume one |
 | `/stop [reason]` | Interrupt the run or stop the thread |
 | `/steer <instruction>` | Steer the running turn |

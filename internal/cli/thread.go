@@ -59,6 +59,8 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadMergeBackCmd(st),
 		newThreadSwitchProviderCmd(st),
 		newThreadStopCmd(st),
+		newThreadRestartSessionCmd(st),
+		newThreadCancelResumeCmd(st),
 		newThreadRetryCmd(st),
 		newThreadQueueCmd(st),
 		newThreadApproveCmd(st),
@@ -117,6 +119,7 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 		waitFlag       bool
 		outputOnlyFlag bool
 		quietFlag      bool
+		inWorktreeFlag string
 	)
 
 	cmd := &cobra.Command{
@@ -141,9 +144,27 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 			if launch.Scratch && strings.TrimSpace(projectFlag) != "" {
 				return fmt.Errorf("--scratch picks its own project")
 			}
+			sharesWorktree := cmd.Flags().Changed("in-worktree")
+			if sharesWorktree && (launch.Scratch || launch.Worktree != nil || launch.Branch != "" || launch.BaseRef != "" || len(launch.Models) > 1) {
+				return fmt.Errorf("--in-worktree cannot be used with --worktree, --branch, --base, --scratch, or multiple --model values")
+			}
+			if len(launch.Models) > 1 {
+				if err := validateModelThreads(launch); err != nil {
+					return err
+				}
+			}
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 				var project domain.Project
-				if !launch.Scratch {
+				var source domain.ThreadProjection
+				if sharesWorktree {
+					found, err := resolveThreadProjection(ctx, a, inWorktreeFlag)
+					if err != nil {
+						return err
+					}
+					source = found
+					project.ID = source.Thread.ProjectID
+				}
+				if !launch.Scratch && (!sharesWorktree || strings.TrimSpace(projectFlag) != "") {
 					selected, err := resolveProjectForFlag(ctx, a, projectFlag, true)
 					if err != nil {
 						return err
@@ -151,31 +172,38 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 					project = selected
 				}
 
-				proj, err := a.CreateThread(ctx, app.CreateThreadInput{
-					References:      refs,
-					Scratch:         launch.Scratch,
-					ProjectID:       project.ID,
-					Title:           titleFlag,
-					ModelSelection:  launch.ModelSelection,
-					RuntimeMode:     launch.RuntimeMode,
-					InteractionMode: launch.InteractionMode,
-					Worktree:        launch.Worktree,
-					Branch:          launch.Branch,
-					BaseRef:         launch.BaseRef,
-					AdditionalDirs:  launch.AddDirs,
-					InitialMessage:  prompt,
-					AttachmentPaths: launch.Attach,
-					Source:          domain.CreationSourceCLI,
-				})
+				input := app.CreateThreadInput{
+					WorktreeFromThread: source.Thread.ID,
+					References:         refs,
+					Scratch:            launch.Scratch,
+					ProjectID:          project.ID,
+					Title:              titleFlag,
+					ModelSelection:     launch.ModelSelection,
+					RuntimeMode:        launch.RuntimeMode,
+					InteractionMode:    launch.InteractionMode,
+					Worktree:           launch.Worktree,
+					Branch:             launch.Branch,
+					BaseRef:            launch.BaseRef,
+					AdditionalDirs:     launch.AddDirs,
+					InitialMessage:     prompt,
+					AttachmentPaths:    launch.Attach,
+					Source:             domain.CreationSourceCLI,
+				}
+				if len(launch.Models) > 1 {
+					if project.Scratch {
+						return fmt.Errorf("multiple --model values need a Git project, not a scratch project")
+					}
+					return st.startModelThreads(ctx, cmd, a, launch.Models, input, waitFlag, waitOutputOptions{
+						quiet:      quietFlag,
+						outputOnly: outputOnlyFlag,
+					})
+				}
+				proj, err := a.CreateThread(ctx, input)
 				if err != nil {
 					return err
 				}
 				if !st.asJSON && !quietFlag && !outputOnlyFlag {
-					for _, item := range proj.TurnItems {
-						if item.Type == domain.TurnItemSystemNotice && (item.NoticeLevel == "warning" || item.NoticeLevel == "error") && strings.TrimSpace(item.Text) != "" {
-							fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", item.Text)
-						}
-					}
+					printCreationWarnings(cmd.ErrOrStderr(), proj)
 					printThreadCreated(cmd.OutOrStdout(), proj)
 				}
 				if !waitFlag {
@@ -227,6 +255,10 @@ func newThreadStartCmd(st *rootState) *cobra.Command {
 
 	session.bind(cmd, st)
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Project ID, workspace path, or title (default: current directory)")
+	cmd.Flags().StringVar(&inWorktreeFlag, "in-worktree", "", "Start in the worktree of an existing thread")
+	_ = cmd.RegisterFlagCompletionFunc("in-worktree", func(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return st.completeThreadIDValues(cmd, toComplete)
+	})
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")
 	cmd.Flags().StringVarP(&fileFlag, "file", "f", "", "Read initial prompt from file (use - for stdin)")
 	cmd.Flags().BoolVar(&waitFlag, "wait", true, "Wait for the initial turn to finish (pass --wait=false to return immediately)")
@@ -1586,6 +1618,38 @@ func newThreadStopCmd(st *rootState) *cobra.Command {
 	cmd.Flags().StringVar(&reason, "reason", "", "Optional stop/interrupt reason")
 	cmd.Flags().BoolVar(&force, "force", false, "End the provider process when it does not stop the running turn")
 	return cmd
+}
+
+func newThreadCancelResumeCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:               "cancel-resume <thread-id>",
+		Short:             "Cancel a pending usage-limit auto-resume",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
+				tid := proj.Thread.ID
+				receipt, err := a.Submit(ctx, choices.CancelResume(tid))
+				if err != nil {
+					return err
+				}
+				return st.writeResult(cmd, map[string]any{
+					"threadId": tid,
+					"receipt":  receipt,
+				}, "Thread %s auto-resume cancelled\n", tid)
+			})
+		},
+	}
+}
+
+func newThreadRestartSessionCmd(st *rootState) *cobra.Command {
+	return &cobra.Command{
+		Use:               "restart-session <thread-id>",
+		Short:             "Restart an idle thread's agent session so the next turn reloads its tools",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
+		RunE:              st.changeThreadState("restart-session", "restarted", true, "Restarted the agent session for", "", nil, choices.RestartSession),
+	}
 }
 
 func newThreadApproveCmd(st *rootState) *cobra.Command {
