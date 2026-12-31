@@ -116,6 +116,16 @@ func (c *Client) AuthenticateProvider(ctx context.Context, id domain.ProviderIns
 	return res.Auth, res.Probe, err
 }
 
+func (c *Client) SetProviderSecretEnv(ctx context.Context, id domain.ProviderInstanceID, envVar, value, methodID string, saveMethod bool) (provider.ProbeResult, error) {
+	return rpc.SetProviderSecretEnv.Invoke(ctx, c, app.SetProviderSecretEnvInput{
+		InstanceID: id,
+		EnvVar:     envVar,
+		Value:      value,
+		MethodID:   methodID,
+		SaveMethod: saveMethod,
+	})
+}
+
 func (c *Client) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	return rpc.LogoutProvider.Invoke(ctx, c, id)
 }

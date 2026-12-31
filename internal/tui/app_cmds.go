@@ -87,6 +87,21 @@ type (
 		probe      provider.ProbeResult
 		err        error
 	}
+	providerSecretSavedMsg struct {
+		instanceID domain.ProviderInstanceID
+		envVar     string
+		probe      provider.ProbeResult
+		err        error
+	}
+	providerAuthBrowserOpenedMsg struct {
+		instanceID domain.ProviderInstanceID
+		err        error
+	}
+	providerAuthStatusCheckedMsg struct {
+		instanceID domain.ProviderInstanceID
+		probe      provider.ProbeResult
+		err        error
+	}
 	providerLogoutFinishedMsg struct {
 		instanceID domain.ProviderInstanceID
 		result     provider.LogoutResult
@@ -508,6 +523,20 @@ func (m Model) authenticateProviderCmd(instanceID domain.ProviderInstanceID, met
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		res, probe, err := b.AuthenticateProvider(ctx, instanceID, methodID, saveMethod)
 		return providerAuthFinishedMsg{instanceID: instanceID, result: res, probe: probe, err: err}
+	})
+}
+
+func (m Model) setProviderSecretEnvCmd(instanceID domain.ProviderInstanceID, envVar, value, methodID string) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		probe, err := b.SetProviderSecretEnv(ctx, instanceID, envVar, value, methodID, true)
+		return providerSecretSavedMsg{instanceID: instanceID, envVar: envVar, probe: probe, err: err}
+	})
+}
+
+func (m Model) checkProviderAuthStatusCmd(instanceID domain.ProviderInstanceID) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		probe, err := b.ProbeProvider(ctx, instanceID)
+		return providerAuthStatusCheckedMsg{instanceID: instanceID, probe: probe, err: err}
 	})
 }
 

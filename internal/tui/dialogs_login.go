@@ -12,11 +12,31 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/tyk-swe/xocode/internal/browser"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
+
+type providerAuthModal struct {
+	dialog.Select[intent]
+	instanceID domain.ProviderInstanceID
+}
+
+func (d providerAuthModal) SetPalette(palette ui.Palette) dialog.Dialog[intent] {
+	d.Select = d.WithPalette(palette)
+	return d
+}
+
+func (d providerAuthModal) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[intent], tea.Cmd, dialog.Result[intent]) {
+	next, cmd, result := d.Select.Update(msg, screen)
+	if updated, ok := next.(dialog.Select[intent]); ok {
+		d.Select = updated
+	}
+	return d, cmd, result
+}
 
 type loginState struct {
 	loading        bool
@@ -194,6 +214,14 @@ func (m Model) openAuthMethodPicker(instanceID domain.ProviderInstanceID, plan p
 					hint = chosen.ID
 				}
 				desc := chosen.Description
+				if envVar := strings.TrimSpace(chosen.EnvVar); envVar != "" {
+					envLabel := "Env: " + envVar
+					if desc != "" {
+						desc = desc + " · " + envLabel
+					} else {
+						desc = envLabel
+					}
+				}
 				if strings.TrimSpace(chosen.Command) != "" {
 					cmdLabel := "Runs: " + formatAuthCommand(chosen.Command, chosen.Args)
 					if desc != "" {
@@ -229,6 +257,9 @@ func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method pro
 	if strings.TrimSpace(method.Command) != "" {
 		return m.confirmTerminalAuth(instanceID, method), nil
 	}
+	if envVar := strings.TrimSpace(method.EnvVar); envVar != "" {
+		return m.openProviderSecretForm(instanceID, method.ID, envVar)
+	}
 	m.login.authenticating = true
 	m.login.err = ""
 	m.bumpDomain(domainLogin)
@@ -236,6 +267,28 @@ func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method pro
 		m.setToast(toastInfo, fmt.Sprintf("Authenticating %s via %s…", instanceID, cmp.Or(method.Name, method.ID))),
 		m.authenticateProviderCmd(instanceID, method.ID, true),
 	)
+}
+
+func (m Model) openProviderSecretForm(instanceID domain.ProviderInstanceID, methodID, envVar string) (Model, tea.Cmd) {
+	note := fmt.Sprintf("Enter a raw secret or secret reference (op://... or sec_...) for %s. Raw secrets are saved in the secret store and never written to config.", envVar)
+	form, cmd := dialog.NewForm(m.palette, ui.Sanitize(fmt.Sprintf("Set %s for %s", envVar, instanceID)), "save", []dialog.Field{{
+		Label:       envVar,
+		Placeholder: "Paste secret value, op://..., or sec_...",
+		Required:    true,
+		Secret:      true,
+	}}, func(values []string) intent {
+		value := values[0]
+		return func(m Model) (Model, tea.Cmd) {
+			m.login.authenticating = true
+			m.login.err = ""
+			m.bumpDomain(domainLogin)
+			return m, tea.Batch(
+				m.setToast(toastInfo, fmt.Sprintf("Saving %s for %s…", envVar, instanceID)),
+				m.setProviderSecretEnvCmd(instanceID, envVar, value, methodID),
+			)
+		}
+	})
+	return m.pushDialog(form.WithWidth(dialog.Large).WithNote(ui.SanitizeText(note))), cmd
 }
 
 func (m Model) confirmInteractiveLoginGuidance(instanceID domain.ProviderInstanceID, plan provider.LoginPlan) Model {
@@ -360,35 +413,170 @@ func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, te
 	}
 	if msg.probe.InstanceID != "" {
 		m.upsertProvider(msg.probe)
-		if (m.draftMode || m.activeThreadID == "") && msg.probe.Available {
-			if active := m.activeProvider(); active == nil || !active.Available {
-				m.draft.ProviderID = msg.probe.InstanceID
-				m.draft.Model = msg.probe.DefaultModel
-				m.draft.Options = nil
-				m.bumpDomain(domainThreadProj)
-			}
-		}
+		m.adoptSignedInProvider(msg.probe)
 	}
-	m.discoveringModels = true
 	m.bumpDomain(domainProviders)
 	m.recalculateLayout()
 
-	level := toastSuccess
-	notice := fmt.Sprintf("Signed in to %s", cmp.Or(providerName(msg.probe), string(msg.instanceID)))
-	if msg.result.URL != "" {
-		level = toastInfo
-		if msg.result.UserCode != "" {
-			notice = fmt.Sprintf("Open %s and enter code %s", msg.result.URL, msg.result.UserCode)
-		} else {
-			notice = fmt.Sprintf("Open %s to finish sign-in", msg.result.URL)
-		}
-	} else if msg.result.Message != "" {
-		notice = msg.result.Message
-	} else if msg.probe.InstanceID != "" && !msg.probe.Available {
-		level = toastInfo
-		notice = fmt.Sprintf("Updated %s · %s", cmp.Or(providerName(msg.probe), string(msg.instanceID)), cmp.Or(msg.probe.Error, "check /doctor"))
+	label := cmp.Or(providerName(msg.probe), string(msg.instanceID))
+	if msg.result.URL != "" || msg.result.VerificationURI != "" || msg.result.UserCode != "" {
+		next, modalCmd := m.openProviderAuthModal(msg.instanceID, label, msg.result)
+		return next.syncTranscript(), tea.Batch(next.loadProvidersCmd(), modalCmd)
 	}
-	toastCmd := m.setToast(level, notice)
+	if !msg.probe.Available {
+		toastCmd := m.setToast(toastInfo, cmp.Or(msg.result.Message, fmt.Sprintf("Updated %s · %s", label, cmp.Or(msg.probe.Error, "check /doctor"))))
+		return m.syncTranscript(), tea.Batch(m.loadProvidersCmd(), toastCmd)
+	}
+	m.discoveringModels = true
+	toastCmd := m.setToast(toastSuccess, cmp.Or(msg.result.Message, fmt.Sprintf("Signed in to %s", label)))
+	return m.syncTranscript(), tea.Batch(
+		m.loadProvidersCmd(),
+		m.discoverModelsCmd(),
+		toastCmd,
+	)
+}
+
+func (m Model) applyProviderSecretSaved(msg providerSecretSavedMsg) (Model, tea.Cmd) {
+	m.login.loading = false
+	m.login.authenticating = false
+	m.bumpDomain(domainLogin)
+	if msg.err != nil {
+		m.login.err = formatError(msg.err)
+		return m, m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Saving %s failed (%s)", msg.envVar, msg.instanceID), msg.err))
+	}
+	if m.topDialogIsLogin() {
+		m = m.popDialog()
+	}
+	if msg.probe.InstanceID != "" {
+		m.upsertProvider(msg.probe)
+		m.adoptSignedInProvider(msg.probe)
+	}
+	m.bumpDomain(domainProviders)
+	m.recalculateLayout()
+
+	label := cmp.Or(providerName(msg.probe), string(msg.instanceID))
+	if !msg.probe.Available {
+		toastCmd := m.setToast(toastInfo, fmt.Sprintf("Saved %s for %s · %s", msg.envVar, label, cmp.Or(msg.probe.Error, "check /doctor")))
+		return m.syncTranscript(), tea.Batch(m.loadProvidersCmd(), toastCmd)
+	}
+	m.discoveringModels = true
+	toastCmd := m.setToast(toastSuccess, fmt.Sprintf("Saved %s and signed in to %s", msg.envVar, label))
+	return m.syncTranscript(), tea.Batch(
+		m.loadProvidersCmd(),
+		m.discoverModelsCmd(),
+		toastCmd,
+	)
+}
+
+func (m *Model) adoptSignedInProvider(probe provider.ProbeResult) {
+	if !probe.Available || (!m.draftMode && m.activeThreadID != "") {
+		return
+	}
+	if active := m.activeProvider(); active != nil && active.Available {
+		return
+	}
+	m.draft.ProviderID = probe.InstanceID
+	m.draft.Model = probe.DefaultModel
+	m.draft.Options = nil
+	m.bumpDomain(domainThreadProj)
+}
+
+func (m Model) withoutProviderAuthModal(instanceID domain.ProviderInstanceID) Model {
+	m.dialogs = slices.DeleteFunc(slices.Clone(m.dialogs), func(d dialog.Dialog[intent]) bool {
+		modal, ok := d.(providerAuthModal)
+		return ok && modal.instanceID == instanceID
+	})
+	return m
+}
+
+func (m Model) openProviderAuthModal(instanceID domain.ProviderInstanceID, label string, res provider.AuthResult) (Model, tea.Cmd) {
+	m = m.withoutProviderAuthModal(instanceID)
+	authURL := strings.TrimSpace(res.URL)
+	verifyURI := strings.TrimSpace(res.VerificationURI)
+	userCode := strings.TrimSpace(res.UserCode)
+	primaryURL := cmp.Or(verifyURI, authURL)
+
+	var noteParts []string
+	if verifyURI != "" {
+		noteParts = append(noteParts, "Verification URL:\n"+verifyURI)
+	}
+	if authURL != "" && authURL != verifyURI {
+		noteParts = append(noteParts, "Sign-in URL:\n"+authURL)
+	}
+	if userCode != "" {
+		noteParts = append(noteParts, "User code: "+userCode)
+	}
+	if message := strings.TrimSpace(res.Message); message != "" {
+		noteParts = append(noteParts, message)
+	}
+
+	items := make([]dialog.Item[intent], 0, 5)
+	if primaryURL != "" {
+		items = append(items,
+			option("Open in browser", func(m Model) (Model, tea.Cmd) {
+				return m, m.openProviderAuthBrowserCmd(instanceID, primaryURL)
+			}),
+			option("Copy sign-in URL", func(m Model) (Model, tea.Cmd) {
+				return m, m.copyToClipboard("sign-in URL", primaryURL)
+			}),
+		)
+	}
+	if userCode != "" {
+		items = append(items, option("Copy user code", func(m Model) (Model, tea.Cmd) {
+			return m, m.copyToClipboard("user code", userCode)
+		}))
+	}
+	closeItem := option("Close", func(m Model) (Model, tea.Cmd) { return m, nil })
+	closeItem.Transition = dialog.TransitionPop
+	items = append(items,
+		option("Check sign-in status", func(m Model) (Model, tea.Cmd) {
+			return m, tea.Batch(
+				m.setToast(toastInfo, fmt.Sprintf("Checking sign-in status for %s…", label)),
+				m.checkProviderAuthStatusCmd(instanceID),
+			)
+		}),
+		closeItem,
+	)
+
+	list, cmd := dialog.NewSelect(m.palette, ui.Sanitize("Complete sign-in: "+label), dialog.Large, items)
+	return m.pushDialog(providerAuthModal{
+		Select:     list.WithNote(ui.SanitizeText(strings.Join(noteParts, "\n\n"))),
+		instanceID: instanceID,
+	}), cmd
+}
+
+func (m Model) openProviderAuthBrowserCmd(instanceID domain.ProviderInstanceID, rawURL string) tea.Cmd {
+	opener := m.browserOpener
+	if opener == nil {
+		opener = browser.OpenURL
+	}
+	return func() tea.Msg {
+		return providerAuthBrowserOpenedMsg{instanceID: instanceID, err: opener(rawURL)}
+	}
+}
+
+func (m Model) applyProviderAuthBrowserOpened(msg providerAuthBrowserOpenedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("Could not open browser", msg.err))
+	}
+	return m, m.setToast(toastInfo, fmt.Sprintf("Opened browser for %s sign-in", msg.instanceID))
+}
+
+func (m Model) applyProviderAuthStatusChecked(msg providerAuthStatusCheckedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Status check failed (%s)", msg.instanceID), msg.err))
+	}
+	m.upsertProvider(msg.probe)
+	m.recalculateLayout()
+	label := cmp.Or(providerName(msg.probe), string(msg.instanceID))
+	if !msg.probe.Available {
+		toastCmd := m.setToast(toastInfo, fmt.Sprintf("%s: %s", label, cmp.Or(strings.TrimSpace(msg.probe.Error), "still awaiting sign-in")))
+		return m.syncTranscript(), toastCmd
+	}
+	m = m.withoutProviderAuthModal(msg.instanceID)
+	m.adoptSignedInProvider(msg.probe)
+	m.discoveringModels = true
+	toastCmd := m.setToast(toastSuccess, fmt.Sprintf("Signed in to %s", label))
 	return m.syncTranscript(), tea.Batch(
 		m.loadProvidersCmd(),
 		m.discoverModelsCmd(),

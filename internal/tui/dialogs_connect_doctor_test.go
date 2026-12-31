@@ -465,6 +465,202 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 		m = sendKey(t, m, press(tea.KeyEnter))
 		assertScreen(t, m, []string{"secret_env"}, []string{"Sign out failed"})
 	})
+
+	t.Run("device verification modal stays open with browser, copy, and status refresh actions", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		verifyURI := "https://auth.example.test/device/verify?client_id=xocode-acp-client-0123456789&scope=openid+profile+offline_access"
+		userCode := "WDJB-MJHT"
+		fb.providers = []provider.ProbeResult{
+			{
+				InstanceID:   "acp-device",
+				Driver:       domain.DriverACP,
+				DisplayName:  "ACP Device",
+				Installed:    true,
+				Available:    false,
+				AuthRequired: true,
+			},
+		}
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{ID: "device-code", Name: "Device Code", Type: "device"},
+				},
+			}, nil
+		}
+		fb.authenticateFn = func(id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error) {
+			auth := provider.AuthResult{
+				MethodID:        methodID,
+				VerificationURI: verifyURI,
+				UserCode:        userCode,
+				Message:         "Enter the code in your browser to finish signing in.",
+			}
+			probe := provider.ProbeResult{
+				InstanceID:   id,
+				Driver:       domain.DriverACP,
+				DisplayName:  "ACP Device",
+				Installed:    true,
+				Available:    false,
+				AuthRequired: true,
+			}
+			return auth, probe, nil
+		}
+
+		var openedURLs []string
+		var copied []string
+		m := bootWithOptions(t, fb, 120, 36,
+			WithInitialThread("thr_1"),
+			WithBrowserOpener(func(rawURL string) error {
+				openedURLs = append(openedURLs, rawURL)
+				return nil
+			}),
+			WithClipboardWriter(func(_ context.Context, text string) error {
+				copied = append(copied, text)
+				return nil
+			}),
+		)
+		defer m.Close()
+
+		m = typeText(t, m, "/login acp-device")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{
+			"Complete sign-in: ACP Device",
+			"https://auth.example.test/device/verify",
+			userCode,
+			"Open in browser",
+			"Copy sign-in URL",
+			"Copy user code",
+			"Check sign-in status",
+		}, []string{"Signed in to ACP Device"})
+
+		next, _ := m.Update(tea.WindowSizeMsg{Width: 64, Height: 30})
+		m = next.(Model)
+		assertScreen(t, m, []string{"Complete sign-in: ACP Device", userCode, "Open in browser"}, nil)
+		next, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 36})
+		m = next.(Model)
+
+		next, _ = m.Update(toastDismissMsg{id: m.toastID})
+		m = next.(Model)
+		assertScreen(t, m, []string{"Complete sign-in: ACP Device", userCode}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(openedURLs) != 1 || openedURLs[0] != verifyURI {
+			t.Fatalf("expected browser opener called with %q, got %+v", verifyURI, openedURLs)
+		}
+		assertScreen(t, m, []string{"Complete sign-in: ACP Device"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(copied) != 1 || copied[0] != verifyURI {
+			t.Fatalf("expected sign-in URL copied, got %+v", copied)
+		}
+
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if len(copied) != 2 || copied[1] != userCode {
+			t.Fatalf("expected user code copied, got %+v", copied)
+		}
+
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Complete sign-in: ACP Device"}, []string{"Signed in to ACP Device"})
+
+		fb.mu.Lock()
+		fb.providers[0].Available = true
+		fb.providers[0].AuthRequired = false
+		fb.mu.Unlock()
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Signed in to ACP Device"}, []string{"Complete sign-in: ACP Device"})
+	})
+
+	t.Run("unavailable auth result without verification details does not show signed-in toast", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{ID: "oauth", Name: "OAuth", Type: "oauth"},
+				},
+			}, nil
+		}
+		fb.authenticateFn = func(id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error) {
+			return provider.AuthResult{MethodID: methodID}, provider.ProbeResult{
+				InstanceID:   id,
+				Driver:       domain.DriverACP,
+				DisplayName:  "ACP Pending",
+				Installed:    true,
+				Available:    false,
+				AuthRequired: true,
+				Error:        "credentials still missing",
+			}, nil
+		}
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/login acp-pending")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Updated ACP Pending", "credentials still missing"}, []string{"Signed in to ACP Pending"})
+	})
+
+	t.Run("acp env_var method shows env var, masks secret input, and stores secret without leaking", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID: id,
+				Mode:       "acp",
+				AuthMethods: []provider.AuthMethodInfo{
+					{ID: "oauth-browser", Name: "Browser OAuth", Type: "oauth", Description: "Sign in with browser"},
+					{ID: "api-key", Name: "API Key", Type: "env_var", EnvVar: "MY_ACP_API_KEY", Description: "Use API token"},
+				},
+			}, nil
+		}
+		var savedEnvVar, savedValue, savedMethodID string
+		var savedMethodFlag bool
+		fb.setProviderSecretEnvFn = func(id domain.ProviderInstanceID, envVar, value, methodID string, saveMethod bool) (provider.ProbeResult, error) {
+			savedEnvVar = envVar
+			savedValue = value
+			savedMethodID = methodID
+			savedMethodFlag = saveMethod
+			return provider.ProbeResult{
+				InstanceID:  id,
+				Driver:      domain.DriverACP,
+				DisplayName: "ACP Env",
+				Installed:   true,
+				Available:   true,
+			}, nil
+		}
+
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/login acp-env")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Sign in to acp-env", "API Key", "MY_ACP_API_KEY"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Set MY_ACP_API_KEY for acp-env"}, nil)
+
+		rawSecret := "sk-live-do-not-render-or-log-4242"
+		m = typeText(t, m, rawSecret)
+		assertScreen(t, m, []string{"Set MY_ACP_API_KEY for acp-env"}, []string{rawSecret, "do-not-render"})
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if savedEnvVar != "MY_ACP_API_KEY" || savedValue != rawSecret || savedMethodID != "api-key" || !savedMethodFlag {
+			t.Fatalf("unexpected SetProviderSecretEnv args: envVar=%q value=%q methodID=%q save=%v", savedEnvVar, savedValue, savedMethodID, savedMethodFlag)
+		}
+		assertScreen(t, m, []string{"Saved MY_ACP_API_KEY and signed in to ACP Env"}, []string{rawSecret})
+		for _, entry := range m.errorLog {
+			if strings.Contains(entry.message, rawSecret) {
+				t.Fatalf("errorLog must never contain raw secret: %q", entry.message)
+			}
+		}
+	})
 }
 
 func TestDoctorDialogRenderingRefreshFixAndConnect(t *testing.T) {

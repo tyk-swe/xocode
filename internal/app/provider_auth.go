@@ -36,6 +36,14 @@ type AuthenticateProviderResult struct {
 	Probe provider.ProbeResult `json:"probe"`
 }
 
+type SetProviderSecretEnvInput struct {
+	InstanceID domain.ProviderInstanceID `json:"instanceId"`
+	EnvVar     string                    `json:"envVar"`
+	Value      string                    `json:"value"`
+	MethodID   string                    `json:"methodId,omitempty"`
+	SaveMethod bool                      `json:"saveMethod,omitempty"`
+}
+
 func isSensitiveEnvEntry(key, val string) bool {
 	trimmedVal := strings.TrimSpace(val)
 	if strings.HasPrefix(trimmedVal, "op://") || strings.HasPrefix(trimmedVal, "sec_") {
@@ -279,6 +287,61 @@ func (a *App) AuthenticateProvider(ctx context.Context, input AuthenticateProvid
 		return AuthenticateProviderResult{Auth: authRes}, err
 	}
 	return AuthenticateProviderResult{Auth: authRes, Probe: probe}, nil
+}
+
+func (a *App) SetProviderSecretEnv(ctx context.Context, input SetProviderSecretEnvInput) (provider.ProbeResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if input.InstanceID == "" {
+		return provider.ProbeResult{}, fmt.Errorf("provider ID is required")
+	}
+	envVar := strings.TrimSpace(input.EnvVar)
+	if envVar == "" {
+		return provider.ProbeResult{}, fmt.Errorf("environment variable name is required")
+	}
+	value := strings.TrimSpace(input.Value)
+	if value == "" {
+		return provider.ProbeResult{}, fmt.Errorf("secret value for %s is required", envVar)
+	}
+	if _, ok := a.Config().ProviderForEdit(input.InstanceID); !ok {
+		return provider.ProbeResult{}, fmt.Errorf("provider %q is not configured", input.InstanceID)
+	}
+	ref, isRef, err := secrets.ParseSecretRef(value)
+	if err != nil {
+		return provider.ProbeResult{}, fmt.Errorf("invalid secret reference for %s: expected op:// or sec_... reference", envVar)
+	}
+	if !isRef {
+		if a.secrets == nil {
+			return provider.ProbeResult{}, fmt.Errorf("secret store is unavailable for %s", envVar)
+		}
+		ref, err = a.secrets.Put(ctx, value)
+		if err != nil {
+			return provider.ProbeResult{}, fmt.Errorf("store secret for %s: %w", envVar, err)
+		}
+	}
+	methodID := strings.TrimSpace(input.MethodID)
+	if _, err := a.UpdateConfig(func(cfg *config.Config) error {
+		p, ok := cfg.ProviderForEdit(input.InstanceID)
+		if !ok {
+			return fmt.Errorf("provider %q is not configured", input.InstanceID)
+		}
+		secretEnv := maps.Clone(p.SecretEnv)
+		if secretEnv == nil {
+			secretEnv = make(map[string]domain.SecretRef, 1)
+		}
+		secretEnv[envVar] = ref
+		p.SecretEnv = secretEnv
+		if input.SaveMethod && methodID != "" {
+			p.AuthMethod = methodID
+		}
+		cfg.Providers[input.InstanceID] = p
+		return nil
+	}); err != nil {
+		return provider.ProbeResult{}, err
+	}
+	a.InvalidateProbeCache(input.InstanceID)
+	return a.ProbeProvider(ctx, input.InstanceID)
 }
 
 func BuildProviderLogoutPlan(id domain.ProviderInstanceID, p config.ProviderInstanceConfig) (provider.LogoutPlan, error) {
