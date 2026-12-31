@@ -2494,3 +2494,427 @@ func TestCurrentBranchReftableFallback(t *testing.T) {
 		t.Fatalf("reftable detached CurrentBranch = (%q, %v), want (\"\", nil)", got, err)
 	}
 }
+
+func TestRestoreRefWithCurrentRefMatchesUnhintedAndSkipsStaging(t *testing.T) {
+	t.Parallel()
+
+	setupFixture := func(t *testing.T, threadID string) (repo string, store *Store, cp0 *Checkpoint, indexBefore []byte) {
+		t.Helper()
+		ctx := context.Background()
+		subRemote := initTestRepo(t)
+		repo = initTestRepo(t)
+		runTestGit(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", subRemote, "sub")
+		writeTestFile(t, filepath.Join(repo, "keep.txt"), "baseline keep\n")
+		writeTestFile(t, filepath.Join(repo, "deleted_later.txt"), "restore me\n")
+		runTestGit(t, repo, "add", "keep.txt", "deleted_later.txt")
+		runTestGit(t, repo, "commit", "-m", "add tracked files and submodule")
+
+		writeTestFile(t, filepath.Join(repo, "sub", "README.md"), "sub baseline\n")
+		store = NewStore()
+		cp0 = mustCaptureBaseline(t, ctx, store, repo, threadID)
+
+		writeTestFile(t, filepath.Join(repo, "keep.txt"), "modified tracked\n")
+		if err := os.Remove(filepath.Join(repo, "deleted_later.txt")); err != nil {
+			t.Fatalf("remove deleted_later.txt: %v", err)
+		}
+		writeTestFile(t, filepath.Join(repo, "nested", "untracked.txt"), "remove on rollback\n")
+		writeTestFile(t, filepath.Join(repo, "sub", "README.md"), "sub modified\n")
+		writeTestFile(t, filepath.Join(repo, "sub", "sub_untracked.txt"), "sub untracked\n")
+
+		writeTestFile(t, filepath.Join(repo, "README.md"), "staged user edit\n")
+		runTestGit(t, repo, "add", "README.md")
+		writeTestFile(t, filepath.Join(repo, "README.md"), "unstaged user edit\n")
+
+		var err error
+		indexBefore, err = os.ReadFile(filepath.Join(repo, ".git", "index"))
+		if err != nil {
+			t.Fatalf("read .git/index: %v", err)
+		}
+		return repo, store, cp0, indexBefore
+	}
+
+	recordOps := func(ctx context.Context) (context.Context, func() map[string]int) {
+		var mu sync.Mutex
+		counts := make(map[string]int)
+		obsCtx := withGitOpObserver(ctx, func(op string) {
+			mu.Lock()
+			counts[op]++
+			mu.Unlock()
+		})
+		return obsCtx, func() map[string]int {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make(map[string]int, len(counts))
+			for k, v := range counts {
+				out[k] = v
+			}
+			return out
+		}
+	}
+
+	repoUnhinted, storeUnhinted, cp0Unhinted, idxBeforeUnhinted := setupFixture(t, "parity-unhinted")
+	repoHinted, storeHinted, cp0Hinted, idxBeforeHinted := setupFixture(t, "parity-hinted")
+
+	ctx := context.Background()
+	if _, err := storeUnhinted.CaptureRedo(ctx, repoUnhinted, "parity-unhinted"); err != nil {
+		t.Fatalf("CaptureRedo unhinted: %v", err)
+	}
+	unhintedCtx, getUnhintedOps := recordOps(ctx)
+	if err := storeUnhinted.RestoreRef(unhintedCtx, repoUnhinted, cp0Unhinted.Ref); err != nil {
+		t.Fatalf("RestoreRef unhinted: %v", err)
+	}
+
+	redoSnap, err := storeHinted.CaptureRedo(ctx, repoHinted, "parity-hinted")
+	if err != nil {
+		t.Fatalf("CaptureRedo hinted: %v", err)
+	}
+	hintedCtx, getHintedOps := recordOps(ctx)
+	if err := storeHinted.RestoreRef(hintedCtx, repoHinted, cp0Hinted.Ref, WithRestoreCurrentRef(redoSnap.Ref)); err != nil {
+		t.Fatalf("RestoreRef hinted: %v", err)
+	}
+
+	unhintedOps := getUnhintedOps()
+	if unhintedOps["restore.plan.add"] == 0 || unhintedOps["restore.plan.write-tree"] == 0 {
+		t.Fatalf("expected unhinted RestoreRef to stage working tree, ops = %v", unhintedOps)
+	}
+
+	hintedOps := getHintedOps()
+	for _, forbidden := range []string{"restore.plan.read-tree", "restore.plan.add", "restore.plan.write-tree"} {
+		if hintedOps[forbidden] != 0 {
+			t.Fatalf("expected zero %s calls with WithRestoreCurrentRef, got %d (ops=%v)", forbidden, hintedOps[forbidden], hintedOps)
+		}
+	}
+	if hintedOps["restore.plan.diff-tree"] != 2 {
+		t.Fatalf("expected 2 restore.plan.diff-tree calls (root + submodule), got %d (ops=%v)", hintedOps["restore.plan.diff-tree"], hintedOps)
+	}
+
+	for _, rel := range []string{"README.md", "keep.txt", "deleted_later.txt", filepath.Join("sub", "README.md")} {
+		want := readTestFile(t, filepath.Join(repoUnhinted, rel))
+		got := readTestFile(t, filepath.Join(repoHinted, rel))
+		if got != want {
+			t.Fatalf("file %s mismatch: hinted=%q unhinted=%q", rel, got, want)
+		}
+	}
+	for _, removed := range []string{filepath.Join("nested", "untracked.txt"), filepath.Join("sub", "sub_untracked.txt")} {
+		if _, err := os.Stat(filepath.Join(repoUnhinted, removed)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected unhinted %s deleted, stat err = %v", removed, err)
+		}
+		if _, err := os.Stat(filepath.Join(repoHinted, removed)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected hinted %s deleted, stat err = %v", removed, err)
+		}
+	}
+	idxAfterUnhinted, err := os.ReadFile(filepath.Join(repoUnhinted, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read unhinted .git/index: %v", err)
+	}
+	idxAfterHinted, err := os.ReadFile(filepath.Join(repoHinted, ".git", "index"))
+	if err != nil {
+		t.Fatalf("read hinted .git/index: %v", err)
+	}
+	if !bytes.Equal(idxBeforeUnhinted, idxAfterUnhinted) {
+		t.Fatal("unhinted RestoreRef mutated .git/index")
+	}
+	if !bytes.Equal(idxBeforeHinted, idxAfterHinted) {
+		t.Fatal("hinted RestoreRef mutated .git/index")
+	}
+
+	t.Run("multi-repo forwards WithRestoreCurrentRef and skips staging for every repo", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		store := NewStore()
+		repoA := initTestRepo(t)
+		repoB := initTestRepo(t)
+		repos := []RepoTarget{{Name: "a", Dir: repoA}, {Name: "b", Dir: repoB}}
+
+		multi0, err := store.CaptureMulti(ctx, repos, "multi-hinted", 0, "", false)
+		if err != nil {
+			t.Fatalf("CaptureMulti: %v", err)
+		}
+		writeTestFile(t, filepath.Join(repoA, "README.md"), "repoA changed\n")
+		writeTestFile(t, filepath.Join(repoA, "extra_a.txt"), "untracked a\n")
+		writeTestFile(t, filepath.Join(repoB, "README.md"), "repoB changed\n")
+		writeTestFile(t, filepath.Join(repoB, "extra_b.txt"), "untracked b\n")
+
+		multiRedo, err := store.CaptureRedoMulti(ctx, repos, "multi-hinted")
+		if err != nil {
+			t.Fatalf("CaptureRedoMulti: %v", err)
+		}
+		obsCtx, getOps := recordOps(ctx)
+		if err := store.RestoreRefMulti(obsCtx, repos, multi0["a"].Ref, WithRestoreCurrentRef(multiRedo["a"].Ref)); err != nil {
+			t.Fatalf("RestoreRefMulti hinted: %v", err)
+		}
+		ops := getOps()
+		for _, forbidden := range []string{"restore.plan.read-tree", "restore.plan.add", "restore.plan.write-tree"} {
+			if ops[forbidden] != 0 {
+				t.Fatalf("expected zero %s calls in multi-repo hinted restore, got %d (ops=%v)", forbidden, ops[forbidden], ops)
+			}
+		}
+		if ops["restore.plan.diff-tree"] != 2 {
+			t.Fatalf("expected 2 restore.plan.diff-tree calls across repos, got %d (ops=%v)", ops["restore.plan.diff-tree"], ops)
+		}
+		if got := readTestFile(t, filepath.Join(repoA, "README.md")); got != "hello\nline2\n" {
+			t.Fatalf("repoA README.md = %q, want baseline", got)
+		}
+		if got := readTestFile(t, filepath.Join(repoB, "README.md")); got != "hello\nline2\n" {
+			t.Fatalf("repoB README.md = %q, want baseline", got)
+		}
+		if _, err := os.Stat(filepath.Join(repoA, "extra_a.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected repoA extra_a.txt removed, stat err = %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(repoB, "extra_b.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected repoB extra_b.txt removed, stat err = %v", err)
+		}
+	})
+}
+
+func TestRestoreRefWithCurrentRefFallbacksAndValidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("invalid currentRef rejected by RestoreRef and RestoreRefMulti", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		repo := initTestRepo(t)
+		store := NewStore()
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "invalid-current-ref")
+
+		if err := store.RestoreRef(ctx, repo, cp0.Ref, WithRestoreCurrentRef("-bad-ref")); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("RestoreRef invalid currentRef err = %v, want ErrInvalidRef", err)
+		}
+		repos := []RepoTarget{{Name: "main", Dir: repo}}
+		if err := store.RestoreRefMulti(ctx, repos, cp0.Ref, WithRestoreCurrentRef("-bad-ref")); !errors.Is(err, ErrInvalidRef) {
+			t.Fatalf("RestoreRefMulti invalid currentRef err = %v, want ErrInvalidRef", err)
+		}
+	})
+
+	t.Run("unresolvable currentRef falls back to staging without error", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		repo := initTestRepo(t)
+		store := NewStore()
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "missing-current-ref")
+
+		writeTestFile(t, filepath.Join(repo, "README.md"), "edited\n")
+		writeTestFile(t, filepath.Join(repo, "temp.txt"), "untracked\n")
+
+		var mu sync.Mutex
+		ops := make(map[string]int)
+		obsCtx := withGitOpObserver(ctx, func(op string) {
+			mu.Lock()
+			ops[op]++
+			mu.Unlock()
+		})
+		if err := store.RestoreRef(obsCtx, repo, cp0.Ref, WithRestoreCurrentRef("refs/xocode/checkpoints/does-not-exist/redo")); err != nil {
+			t.Fatalf("RestoreRef with missing currentRef: %v", err)
+		}
+		if ops["restore.plan.add"] == 0 || ops["restore.plan.write-tree"] == 0 {
+			t.Fatalf("expected fallback to staging when currentRef is missing, ops = %v", ops)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+			t.Fatalf("README.md = %q, want baseline", got)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "temp.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected temp.txt deleted, stat err = %v", err)
+		}
+	})
+
+	t.Run("sparse checkout falls back safely when currentRef is provided", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		repo := initTestRepo(t)
+		writeTestFile(t, filepath.Join(repo, "in", "a.txt"), "in v1\n")
+		writeTestFile(t, filepath.Join(repo, "out", "b.txt"), "out v1\n")
+		runTestGit(t, repo, "add", ".")
+		runTestGit(t, repo, "commit", "-m", "add in and out")
+
+		store := NewStore()
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "sparse-current-ref")
+		runTestGit(t, repo, "sparse-checkout", "set", "--cone", "in")
+		writeTestFile(t, filepath.Join(repo, "in", "a.txt"), "in v2\n")
+		redo, err := store.CaptureRedo(ctx, repo, "sparse-current-ref")
+		if err != nil {
+			t.Fatalf("CaptureRedo sparse: %v", err)
+		}
+		if err := store.RestoreRef(ctx, repo, cp0.Ref, WithRestoreCurrentRef(redo.Ref)); err != nil {
+			t.Fatalf("RestoreRef sparse with currentRef: %v", err)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "in", "a.txt")); got != "in v1\n" {
+			t.Fatalf("in/a.txt = %q, want in v1", got)
+		}
+		if _, err := os.Stat(filepath.Join(repo, "out", "b.txt")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sparse-excluded out/b.txt materialized on restore, stat err = %v", err)
+		}
+	})
+
+	t.Run("caller excludePaths falls back to staging when currentRef is provided", func(t *testing.T) {
+		t.Parallel()
+		ctx := context.Background()
+		repo := initTestRepo(t)
+		store := NewStore()
+		writeTestFile(t, filepath.Join(repo, "excluded_dir", "keep.txt"), "v1\n")
+		cp0 := mustCaptureBaseline(t, ctx, store, repo, "exclude-current-ref", "excluded_dir")
+
+		writeTestFile(t, filepath.Join(repo, "README.md"), "edited\n")
+		writeTestFile(t, filepath.Join(repo, "excluded_dir", "keep.txt"), "v2\n")
+		redo, err := store.CaptureRedo(ctx, repo, "exclude-current-ref")
+		if err != nil {
+			t.Fatalf("CaptureRedo: %v", err)
+		}
+
+		var mu sync.Mutex
+		ops := make(map[string]int)
+		obsCtx := withGitOpObserver(ctx, func(op string) {
+			mu.Lock()
+			ops[op]++
+			mu.Unlock()
+		})
+		if err := store.RestoreRef(obsCtx, repo, cp0.Ref, WithRestoreCurrentRef(redo.Ref), WithRestoreExcludePaths("excluded_dir")); err != nil {
+			t.Fatalf("RestoreRef with excludes and currentRef: %v", err)
+		}
+		if ops["restore.plan.add"] == 0 {
+			t.Fatalf("expected fallback to staging when caller excludePaths is non-empty, ops = %v", ops)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "README.md")); got != "hello\nline2\n" {
+			t.Fatalf("README.md = %q, want baseline", got)
+		}
+		if got := readTestFile(t, filepath.Join(repo, "excluded_dir", "keep.txt")); got != "v2\n" {
+			t.Fatalf("excluded_dir/keep.txt = %q, want v2", got)
+		}
+	})
+}
+
+func initLargeBenchRepo(b *testing.B, fileCount int) string {
+	b.Helper()
+	repo := b.TempDir()
+	runBenchGit := func(args ...string) {
+		b.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = buildGitEnv(map[string]string{
+			"GIT_AUTHOR_NAME":     "Bench User",
+			"GIT_AUTHOR_EMAIL":    "bench@example.com",
+			"GIT_COMMITTER_NAME":  "Bench User",
+			"GIT_COMMITTER_EMAIL": "bench@example.com",
+		})
+		if out, err := cmd.CombinedOutput(); err != nil {
+			b.Fatalf("git %s failed: %v\n%s", strings.Join(args, " "), err, string(out))
+		}
+	}
+	runBenchGit("init", "-b", "main")
+	runBenchGit("config", "user.name", "Bench User")
+	runBenchGit("config", "user.email", "bench@example.com")
+	runBenchGit("config", "gc.auto", "0")
+	runBenchGit("config", "maintenance.auto", "false")
+
+	for i := range fileCount {
+		dir := filepath.Join(repo, fmt.Sprintf("pkg%02d", i%50))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			b.Fatalf("mkdir %s: %v", dir, err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("file_%05d.txt", i))
+		content := fmt.Sprintf("file %d baseline content\n", i)
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			b.Fatalf("write %s: %v", path, err)
+		}
+	}
+	runBenchGit("add", ".")
+	runBenchGit("commit", "-m", fmt.Sprintf("initial %d files", fileCount))
+	canon, err := CanonicalizePath(repo)
+	if err != nil {
+		b.Fatalf("canonicalize bench repo: %v", err)
+	}
+	return canon
+}
+
+func BenchmarkRollbackSingleRepo5000Files(b *testing.B) {
+	ctx := context.Background()
+	repo := initLargeBenchRepo(b, 5000)
+	store := NewStore()
+	cp0, err := store.CaptureBaseline(ctx, repo, "bench-single")
+	if err != nil {
+		b.Fatalf("CaptureBaseline: %v", err)
+	}
+	targetFile := filepath.Join(repo, "pkg00", "file_00000.txt")
+	untrackedFile := filepath.Join(repo, "bench_untracked.txt")
+
+	for _, tc := range []struct {
+		name     string
+		passHint bool
+	}{
+		{name: "unhinted", passHint: false},
+		{name: "with_current_ref", passHint: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				if err := os.WriteFile(targetFile, []byte(fmt.Sprintf("edited iter %d\n", i)), 0o644); err != nil {
+					b.Fatalf("write targetFile: %v", err)
+				}
+				if err := os.WriteFile(untrackedFile, []byte("temp\n"), 0o644); err != nil {
+					b.Fatalf("write untrackedFile: %v", err)
+				}
+				b.StartTimer()
+
+				redo, err := store.CaptureRedo(ctx, repo, "bench-single")
+				if err != nil {
+					b.Fatalf("CaptureRedo: %v", err)
+				}
+				var opts []RestoreOption
+				if tc.passHint {
+					opts = append(opts, WithRestoreCurrentRef(redo.Ref))
+				}
+				if err := store.RestoreRef(ctx, repo, cp0.Ref, opts...); err != nil {
+					b.Fatalf("RestoreRef: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkRollbackMultiRepo5000Files(b *testing.B) {
+	ctx := context.Background()
+	repoA := initLargeBenchRepo(b, 2500)
+	repoB := initLargeBenchRepo(b, 2500)
+	repos := []RepoTarget{{Name: "a", Dir: repoA}, {Name: "b", Dir: repoB}}
+	store := NewStore()
+	multi0, err := store.CaptureMulti(ctx, repos, "bench-multi", 0, "", false)
+	if err != nil {
+		b.Fatalf("CaptureMulti: %v", err)
+	}
+	fileA := filepath.Join(repoA, "pkg00", "file_00000.txt")
+	fileB := filepath.Join(repoB, "pkg00", "file_00000.txt")
+
+	for _, tc := range []struct {
+		name     string
+		passHint bool
+	}{
+		{name: "unhinted", passHint: false},
+		{name: "with_current_ref", passHint: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				if err := os.WriteFile(fileA, []byte(fmt.Sprintf("edited A %d\n", i)), 0o644); err != nil {
+					b.Fatalf("write fileA: %v", err)
+				}
+				if err := os.WriteFile(fileB, []byte(fmt.Sprintf("edited B %d\n", i)), 0o644); err != nil {
+					b.Fatalf("write fileB: %v", err)
+				}
+				b.StartTimer()
+
+				redo, err := store.CaptureRedoMulti(ctx, repos, "bench-multi")
+				if err != nil {
+					b.Fatalf("CaptureRedoMulti: %v", err)
+				}
+				var opts []RestoreOption
+				if tc.passHint {
+					opts = append(opts, WithRestoreCurrentRef(redo["a"].Ref))
+				}
+				if err := store.RestoreRefMulti(ctx, repos, multi0["a"].Ref, opts...); err != nil {
+					b.Fatalf("RestoreRefMulti: %v", err)
+				}
+			}
+		})
+	}
+}
