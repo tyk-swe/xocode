@@ -6,15 +6,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
-	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
@@ -138,6 +139,26 @@ func TestSlashCompletionRunsCommandsThatNeedNoArguments(t *testing.T) {
 	}
 }
 
+func TestSlashSuggestionsLeadWithCommonActionsAndFollowTheQuery(t *testing.T) {
+	t.Parallel()
+	commands := []keymap.Command{
+		{Slash: "new-project", Args: strings.Repeat("optional ", 8), SearchOnly: true},
+		{Slash: "models", Title: "Switch model"},
+		{Slash: "new", Title: "New thread", Suggested: true},
+	}
+	m := typeText(newModel().WithCommands(commands), "/")
+	rows := m.Popup(44, 3)
+	if len(rows) < 2 || !strings.Contains(ansi.Strip(rows[0]), "New thread") || !strings.Contains(ansi.Strip(rows[1]), "Switch model") {
+		t.Fatalf("expected suggested and common actions with descriptions, got %q", rows)
+	}
+	if _, cmd := typeText(m.Move(1), "new").Accept(); cmd != "/new" {
+		t.Fatalf("the exact match should replace the previous selection, got %q", cmd)
+	}
+	if _, cmd := typeText(newModel().WithCommands(commands), "/new-p").Accept(); cmd != "/new-project" {
+		t.Fatalf("expected the less common command by prefix, got %q", cmd)
+	}
+}
+
 func TestSlashCompletionMatchesAliasesWithoutDuplicates(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -242,6 +263,18 @@ func TestLargePastesAreSummarizedAndExpandedWhenSent(t *testing.T) {
 	}
 }
 
+func TestMovingAcrossPasteLabelsKeepsTheirContentsWhenTyping(t *testing.T) {
+	t.Parallel()
+	m := paste(typeText(newModel(), "考慮 "), "alpha\nbeta\ngamma")
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyLeft})
+	m = typeText(m, "these lines ")
+	m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
+	m = typeText(m, " please")
+	if got := m.Draft().Text(); got != "考慮 these lines alpha\nbeta\ngamma please" {
+		t.Fatalf("editing around the summary lost the paste: %q", got)
+	}
+}
+
 func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
 	t.Parallel()
 	pasted := func() composer.Model { return paste(typeText(newModel(), "see "), "a\nb\nc") }
@@ -257,7 +290,7 @@ func TestDeletingIntoAPasteSummaryRemovesAllOfIt(t *testing.T) {
 	}{
 		"backspace":       {press(pasted(), tea.KeyPressMsg{Code: tea.KeyBackspace}), "see "},
 		"word backward":   {press(typeText(pasted(), "  "), tea.KeyPressMsg{Code: 'w', Mod: tea.ModCtrl}), "see "},
-		"delete forward":  {press(left(typeText(pasted(), "!"), len("[Pasted ~3 lines]!")), tea.KeyPressMsg{Code: tea.KeyDelete}), "see !"},
+		"delete forward":  {press(left(typeText(pasted(), "!"), 2), tea.KeyPressMsg{Code: tea.KeyDelete}), "see !"},
 		"plain backspace": {press(typeText(pasted(), "ok"), tea.KeyPressMsg{Code: tea.KeyBackspace}), "see [Pasted ~3 lines]o"},
 	}
 	for name, tc := range cases {
@@ -706,12 +739,12 @@ func TestPendingRedactedPillsResolveFailAndUndoInPlace(t *testing.T) {
 
 	// Type after pending pill, move cursor before it, and type prefix.
 	m = typeText(m, " suffix")
-	for range utf8.RuneCountInString("[Redacting OPENAI_API_KEY…] suffix") {
+	for range len(" suffix") + 1 {
 		m = press(m, tea.KeyPressMsg{Code: tea.KeyLeft})
 	}
 	m = typeText(m, "prefix ")
 	// Move cursor to between "suf" and "fix".
-	for range utf8.RuneCountInString("[Redacting OPENAI_API_KEY…] suf") {
+	for range len(" suf") + 1 {
 		m = press(m, tea.KeyPressMsg{Code: tea.KeyRight})
 	}
 
@@ -882,5 +915,179 @@ func TestMentionCompletesDirectoriesFromAdditionalDirsWithPrefix(t *testing.T) {
 	expanded := m.Draft().Text()
 	if !strings.Contains(expanded, "Directory "+apiDir) || !strings.Contains(expanded, "handler.go") {
 		t.Fatalf("expected external directory ref for %q, got %q", apiDir, expanded)
+	}
+}
+
+func TestComposerDetailsShowsAdditionalDirBadgeAndPreservesOnNarrowWidth(t *testing.T) {
+	t.Parallel()
+	m := newModel()
+	base := composer.Meta{
+		Mode:       "Build",
+		Accent:     ui.Dark().Build,
+		Model:      "claude-opus-4-6-very-long-model-name",
+		Provider:   "Anthropic",
+		Permission: "full access",
+	}
+
+	zeroLine := ansi.Strip(m.Box(100, false, base).Lines[3])
+	if strings.Contains(zeroLine, "dir") {
+		t.Fatalf("expected no directory badge when AdditionalDirs is 0, got %q", zeroLine)
+	}
+
+	one := base
+	one.AdditionalDirs = 1
+	oneLine := ansi.Strip(m.Box(100, false, one).Lines[3])
+	if !strings.Contains(oneLine, "full access · +1 dir") {
+		t.Fatalf("expected '+1 dir' badge alongside permission, got %q", oneLine)
+	}
+
+	two := base
+	two.AdditionalDirs = 2
+	twoLine := ansi.Strip(m.Box(100, false, two).Lines[3])
+	if !strings.Contains(twoLine, "full access · +2 dirs") {
+		t.Fatalf("expected '+2 dirs' badge alongside permission, got %q", twoLine)
+	}
+
+	narrowLine := ansi.Strip(m.Box(48, false, two).Lines[3])
+	if strings.Contains(narrowLine, "Anthropic") {
+		t.Fatalf("expected provider dropped on narrow width, got %q", narrowLine)
+	}
+	if !strings.Contains(narrowLine, "full access") || !strings.Contains(narrowLine, "+2 dirs") {
+		t.Fatalf("expected permission and dir badge preserved on narrow width, got %q", narrowLine)
+	}
+}
+
+func TestMentionIndexesAdditionalDirsPastPrimaryFileLimit(t *testing.T) {
+	t.Parallel()
+	primary := t.TempDir()
+	for i := range 5005 {
+		name := filepath.Join(primary, "f"+strings.Repeat("0", 4-len(strconv.Itoa(i)))+strconv.Itoa(i)+".txt")
+		if err := os.WriteFile(name, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	extraParent := t.TempDir()
+	extra := filepath.Join(extraParent, "shared-lib")
+	if err := os.MkdirAll(extra, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	extraFile := filepath.Join(extra, "helper.go")
+	if err := os.WriteFile(extraFile, []byte("package shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, scan := newModel().SetRoots(primary, []string{extra})
+	if scan == nil {
+		t.Fatal("expected scan command from SetRoots")
+	}
+	m, _ = m.Update(scan())
+
+	rootMention := typeText(m, "@shared-lib/")
+	rootPopup := ansi.Strip(strings.Join(rootMention.Popup(80, rootMention.PopupHeight(10)), "\n"))
+	if !strings.Contains(rootPopup, "shared-lib/") {
+		t.Fatalf("expected attached dir root entry after 5000+ primary files, got:\n%s", rootPopup)
+	}
+
+	fileMention := typeText(rootMention.Reset(), "@shared-lib/helper")
+	filePopup := ansi.Strip(strings.Join(fileMention.Popup(80, fileMention.PopupHeight(10)), "\n"))
+	if !strings.Contains(filePopup, "shared-lib/helper.go") {
+		t.Fatalf("expected attached dir file entry after 5000+ primary files, got:\n%s", filePopup)
+	}
+	fileMention, _ = fileMention.Accept()
+	if got := fileMention.Draft().Text(); got != "File "+extraFile+" " {
+		t.Fatalf("expected attached file path %q, got %q", extraFile, got)
+	}
+}
+
+func TestMentionDisambiguatesAdditionalDirCollidingWithPrimaryFolder(t *testing.T) {
+	t.Parallel()
+	primary := workspace(t, "api/server.go")
+
+	firstOuter := t.TempDir()
+	firstExtra := filepath.Join(firstOuter, "shared", "api")
+	if err := os.MkdirAll(firstExtra, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	firstFile := filepath.Join(firstExtra, "server.go")
+	if err := os.WriteFile(firstFile, []byte("package ext1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	secondOuter := t.TempDir()
+	secondExtra := filepath.Join(secondOuter, "shared", "api")
+	if err := os.MkdirAll(secondExtra, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secondFile := filepath.Join(secondExtra, "client.go")
+	if err := os.WriteFile(secondFile, []byte("package ext2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, scan := newModel().SetRoots(primary, []string{firstExtra, secondExtra})
+	if scan == nil {
+		t.Fatal("expected scan command from SetRoots")
+	}
+	m, _ = m.Update(scan())
+
+	m = typeText(m, "@api/server.go")
+	m, _ = m.Accept()
+	wantPrimaryFile := filepath.Join(primary, "api", "server.go")
+	if got := m.Draft().Text(); got != "File "+wantPrimaryFile+" " {
+		t.Fatalf("primary file was overwritten: got %q, want %q", got, "File "+wantPrimaryFile+" ")
+	}
+
+	m = typeText(m.Reset(), "@api/")
+	m, _ = m.Accept()
+	wantPrimaryDir := "Directory " + filepath.Join(primary, "api")
+	if got := m.Draft().Text(); !strings.Contains(got, wantPrimaryDir) {
+		t.Fatalf("primary directory was overwritten: got %q, want prefix %q", got, wantPrimaryDir)
+	}
+
+	m = typeText(m.Reset(), "@shared/api/server.go")
+	m, _ = m.Accept()
+	if got := m.Draft().Text(); got != "File "+firstFile+" " {
+		t.Fatalf("expected disambiguated first attached file %q, got %q", firstFile, got)
+	}
+
+	m = typeText(m.Reset(), "@shared/api-2/client.go")
+	m, _ = m.Accept()
+	if got := m.Draft().Text(); got != "File "+secondFile+" " {
+		t.Fatalf("expected disambiguated second attached file %q, got %q", secondFile, got)
+	}
+}
+
+func TestSetRootsResolvesRelativeAdditionalDirsAgainstWorkspaceRoot(t *testing.T) {
+	t.Parallel()
+	parent := t.TempDir()
+	primary := filepath.Join(parent, "repo")
+	shared := filepath.Join(parent, "shared")
+	if err := os.MkdirAll(primary, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(primary, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	helperPath := filepath.Join(shared, "helper.go")
+	if err := os.WriteFile(helperPath, []byte("package shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	m, scan := newModel().SetRoots(primary, []string{"../shared"})
+	if scan == nil {
+		t.Fatal("expected file scan cmd")
+	}
+	m, _ = m.Update(scan())
+	m = typeText(m, "check @shared/helper")
+	popup := ansi.Strip(strings.Join(m.Popup(80, m.PopupHeight(10)), "\n"))
+	if !strings.Contains(popup, "shared/helper.go") {
+		t.Fatalf("expected relative ../shared file in popup, got:\n%s", popup)
+	}
+	m, _ = m.Accept()
+	expanded := m.Draft().Text()
+	if !strings.Contains(expanded, helperPath) {
+		t.Fatalf("expected expanded ref for %q, got %q", helperPath, expanded)
 	}
 }

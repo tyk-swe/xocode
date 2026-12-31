@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"fmt"
 	"image/color"
 	"strings"
 
@@ -79,33 +80,50 @@ func (m Model) draftTitle(width int) string {
 	return ui.Truncate(line, width)
 }
 
+func (m Model) needsProject() bool {
+	return !m.draft.Scratch && m.activeProjectID() == ""
+}
+
 func (m Model) homeBanner(width int) string {
 	if width <= 0 {
 		return ""
 	}
 	warning := ui.Fg(m.palette.Warning)
-	if m.activeProjectID() == "" && !m.draft.Scratch {
+	if m.needsProject() {
 		openKey := cmp.Or(m.registry().ShortcutFor(keymap.OpenProject), "/open")
 		return ui.Truncate(warning.Render("△ No project registered · /project add or "+openKey), width)
 	}
+	if project, missing := m.activeMissingProject(); missing {
+		return ui.Truncate(warning.Render("△ Workspace missing · /project relocate ("+oneLine(project.WorkspaceRoot)+")"), width)
+	}
+	status, action := m.providerGuidance()
+	if status == "" {
+		return ""
+	}
+	if active := m.activeProvider(); active != nil {
+		status = oneLine(providerName(*active)) + " " + status
+	}
+	room := width - lipgloss.Width("△  · "+action)
+	if room < 7 {
+		return warning.Render(ui.Truncate("△ "+action, width))
+	}
+	return warning.Render("△ " + ui.Truncate(status, room) + " · " + action)
+}
+
+func (m Model) providerGuidance() (status, action string) {
 	active := m.activeProvider()
-	if active == nil {
-		if m.providersLoaded && len(m.providers) == 0 {
-			return ui.Truncate(warning.Render("△ No provider available · run /connect or /doctor"), width)
-		}
-		return ""
+	switch {
+	case m.providersLoaded && len(m.providers) == 0:
+		return "No provider available", "/connect or /doctor"
+	case active == nil || active.Available:
+		return "", ""
+	case active.AuthRequired || len(active.AuthMethods) > 0:
+		return "needs sign-in", "/login"
+	case m.hasAvailableProvider():
+		return "unavailable", cmp.Or(m.registry().ShortcutFor(keymap.ModelsOpen), "/models") + " to switch"
+	default:
+		return "unavailable", "/connect or /doctor"
 	}
-	if active.Available {
-		return ""
-	}
-	msg := "△ " + providerName(*active) + " unavailable · "
-	for _, other := range m.providers {
-		if other.Available {
-			shortcut := cmp.Or(m.registry().ShortcutFor(keymap.ModelsOpen), "/models")
-			return ui.Truncate(warning.Render(msg+shortcut+" to choose another provider"), width)
-		}
-	}
-	return ui.Truncate(warning.Render(msg+"run /connect or /doctor"), width)
 }
 
 func (m Model) homeRecentThreads(width int) string {
@@ -141,30 +159,49 @@ func (m Model) homeRecentThreads(width int) string {
 		}
 		return ui.Truncate(keyHint(m.palette, openKey, "open")+"  "+keyHint(m.palette, helpKey, "help"), width)
 	}
-	name := func(th *domain.ThreadShell) string {
-		return ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), 28)
+	hints := keyHint(m.palette, threadsKey, "threads") + "  " + keyHint(m.palette, helpKey, "help")
+	const prefix, minTitle = "Recent: ", 12
+	room := width - lipgloss.Width(hints) - len(prefix) - 2
+	if room < minTitle {
+		return ui.Truncate(hints, width)
 	}
-	names := name(first)
-	if second != nil {
-		names += " · " + name(second)
+	name := func(th *domain.ThreadShell, limit int) string {
+		return ui.Truncate(oneLine(cmp.Or(th.Title, string(th.ID))), limit)
 	}
-	line := muted.Render("Recent: ") + text.Render(names) +
-		muted.Render("  ("+threadsKey+" · "+helpKey+" help)")
-	return ui.Truncate(line, width)
+	names := name(first, room)
+	if second != nil && room >= 2*minTitle+3 {
+		left := name(first, (room-3)/2)
+		names = left + " · " + name(second, room-3-lipgloss.Width(left))
+	}
+	return alignLeftRight(muted.Render(prefix)+text.Render(names), hints, width)
+}
+
+func additionalDirBadge(count int) string {
+	switch {
+	case count <= 0:
+		return ""
+	case count == 1:
+		return "+1 dir"
+	default:
+		return fmt.Sprintf("+%d dirs", count)
+	}
 }
 
 func (m Model) threadHeader(width int) string {
 	title := ui.SpinnerFrame(m.scanFrame/2) + " Loading thread…"
 	var branch string
+	var tags []string
 	var archived, worktree bool
 	if m.activeProj != nil {
 		title = cmp.Or(m.activeProj.Thread.Title, string(m.activeProj.Thread.ID))
 		branch = m.activeProj.Thread.Branch
+		tags = m.activeProj.Thread.Tags
 		archived = m.activeProj.Thread.ArchivedAt != nil
 		worktree = strings.TrimSpace(m.activeProj.Thread.WorktreePath) != ""
 	} else if shell, ok := m.findThread(m.activeThreadID); ok {
 		title = cmp.Or(shell.Title, string(shell.ID))
 		branch = shell.Branch
+		tags = shell.Tags
 		archived = shell.ArchivedAt != nil
 		worktree = shell.IsIsolatedWorktree()
 	} else if m.threadLoadErr != "" {
@@ -180,7 +217,16 @@ func (m Model) threadHeader(width int) string {
 	if archived {
 		left += " " + ui.Fg(m.palette.Warning).Render("[archived]")
 	}
+	if _, missing := m.activeMissingProject(); missing {
+		left += " " + ui.Fg(m.palette.Warning).Render("[workspace missing · /project relocate]")
+	}
 	if badge := goalPill(m.palette, m.activeGoal()); badge != "" {
+		left += " " + badge
+	}
+	if tagBadges := formatThreadTags(tags); tagBadges != "" {
+		left += " " + ui.Fg(m.palette.Muted).Render(tagBadges)
+	}
+	if badge := terminalPill(m.palette, m.threadTerminals(m.activeThreadID)); badge != "" {
 		left += " " + badge
 	}
 	var rightParts []string
@@ -193,6 +239,9 @@ func (m Model) threadHeader(width int) string {
 	} else if worktree {
 		rightParts = append(rightParts, "worktree")
 	}
+	if badge := additionalDirBadge(len(m.activeAdditionalDirs())); badge != "" {
+		rightParts = append(rightParts, badge)
+	}
 	right := ""
 	if len(rightParts) > 0 {
 		right = ui.Fg(m.palette.Muted).Render(strings.Join(rightParts, " · "))
@@ -201,22 +250,34 @@ func (m Model) threadHeader(width int) string {
 }
 
 func (m Model) draftLocation(width int) string {
+	badge := additionalDirBadge(len(m.activeAdditionalDirs()))
 	if m.draft.Scratch {
+		if badge != "" {
+			return ui.Truncate("Private scratch directory · "+badge, width)
+		}
 		return ui.Truncate("Private scratch directory", width)
 	}
-	if !m.draft.UseWorktree {
+	var suffixParts []string
+	if m.draft.UseWorktree {
+		worktree := "new worktree"
+		if m.draft.Branch != "" {
+			worktree += " " + oneLine(m.draft.Branch)
+		}
+		if m.draft.BaseRef != "" {
+			worktree += " from " + oneLine(m.draft.BaseRef)
+		}
+		suffixParts = append(suffixParts, worktree)
+	}
+	if badge != "" {
+		suffixParts = append(suffixParts, badge)
+	}
+	if len(suffixParts) == 0 {
 		return truncateStart(m.location(), width)
 	}
-	worktree := "new worktree"
-	if m.draft.Branch != "" {
-		worktree += " " + oneLine(m.draft.Branch)
-	}
-	if m.draft.BaseRef != "" {
-		worktree += " from " + oneLine(m.draft.BaseRef)
-	}
+	suffix := strings.Join(suffixParts, " · ")
 	if location := m.location(); location != "" {
-		room := max(width-lipgloss.Width(worktree)-lipgloss.Width(" · "), minLocationWidth)
-		return ui.Truncate(truncateStart(location, room)+" · "+worktree, width)
+		room := max(width-lipgloss.Width(suffix)-lipgloss.Width(" · "), minLocationWidth)
+		return ui.Truncate(truncateStart(location, room)+" · "+suffix, width)
 	}
-	return ui.Truncate(worktree, width)
+	return ui.Truncate(suffix, width)
 }

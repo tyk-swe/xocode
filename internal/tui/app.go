@@ -73,6 +73,7 @@ type Model struct {
 	search                     searchState
 	searchProject              bool
 	jump                       domain.MessageID
+	pendingFind                *pendingThreadFind
 	backend                    Backend
 	workspaceGit               WorkspaceGit
 	clipboardWriter            func(context.Context, string) error
@@ -119,16 +120,19 @@ type Model struct {
 
 	draftMode            bool
 	draft                draftState
+	savedNewThreadDraft  *newThreadDraft
 	freshContext         bool
 	editingQueuedRunID   domain.RunID
 	editingAttachmentIDs []string
 	threadDrafts         map[domain.ThreadID]restore
 	questionDrafts       map[domain.RuntimeRequestID]dock.Question
 	savedQuestionDrafts  map[domain.RuntimeRequestID]dock.QuestionSnapshot
+	lastDraftSaveErr     string
 	undo                 *threadUndo
 	unread               map[domain.ThreadID]bool
 	showArchived         bool
 	hiddenTags           []string
+	hiddenTagsSaveSeq    uint64
 	expandLegacyModels   bool
 	expandWorkingThreads bool
 	favoriteModels       []domain.ModelRef
@@ -149,6 +153,7 @@ type Model struct {
 	statusRect   paneRect
 
 	projects         []domain.Project
+	projectHealth    map[domain.ProjectID]ProjectShowResult
 	threads          []domain.ThreadShell
 	archivedThreads  []domain.ThreadShell
 	providers        []provider.ProbeResult
@@ -181,23 +186,28 @@ type Model struct {
 	version          string
 	homeDir          string
 
-	timeline      transcript.Model
-	composer      composer.Model
-	keys          *keymap.Registry
-	historyStore  *historyStore
-	draftStore    *draftStore
-	draftSaveSeq  uint64
-	promptHistory []historyEntry
-	diff          *diffScreen
-	commits       []checkpoint.GitCommitSummary
-	dialogs       []dialog.Dialog[intent]
-	chord         chord
-	chordID       int
-	after         func(time.Duration, tea.Msg) tea.Cmd
+	timeline            transcript.Model
+	composer            composer.Model
+	keys                *keymap.Registry
+	historyStore        *historyStore
+	draftStore          *draftStore
+	draftSaveSeq        uint64
+	draftDirtySeq       uint64
+	dirtyThreadDrafts   map[domain.ThreadID]uint64
+	dirtyQuestionDrafts map[domain.RuntimeRequestID]uint64
+	promptHistory       []historyEntry
+	diff                *diffScreen
+	commits             []checkpoint.GitCommitSummary
+	dialogs             []dialog.Dialog[intent]
+	chord               chord
+	chordID             int
+	after               func(time.Duration, tea.Msg) tea.Cmd
 
 	execProcess func(*exec.Cmd, tea.ExecCallback) tea.Cmd
 	filePicker  filePickerState
 	execRun     execState
+	terminal    *terminalScreen
+	terminals   map[domain.ThreadID][]domain.TerminalSession
 
 	lastCommandFingerprint commandFingerprint
 	customCommands         customCommandCache
@@ -366,7 +376,7 @@ func (m Model) Close() {
 	if m.sub != nil {
 		m.sub.close()
 	}
-	m.flushDraftsNow()
+	m.collectPrivateFeedback().flushDraftsNow()
 	if m.clipboard != nil {
 		m.clipboard.close()
 	}
@@ -455,7 +465,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	var prevDraft draftTrackingState
-	if m.draftStore != nil {
+	trackDraft := m.draftStore != nil && !isDraftLifecycleMsg(msg)
+	if trackDraft {
 		prevDraft = m.captureDraftTracking()
 	}
 	next, cmd := m.dispatch(msg)
@@ -468,12 +479,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 	updated, prompt := updated.syncPrompt()
 	var draftCmd tea.Cmd
-	if updated.draftStore != nil {
-		switch msg.(type) {
-		case draftsLoadedMsg, draftsSavedMsg, draftSaveTickMsg:
-		default:
-			updated, draftCmd = updated.syncDraftPersistence(prevDraft)
-		}
+	if updated.draftStore != nil && trackDraft {
+		updated, draftCmd = updated.syncDraftPersistence(prevDraft)
 	}
 	updated, search := updated.syncSearch()
 	updated, refs := updated.syncReferences()
@@ -520,8 +527,21 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.draftSaveSeq {
 			return m, nil
 		}
-		return m, m.saveDraftsCmd()
+		return m.saveDraftsCmd()
 	case draftsSavedMsg:
+		if msg.err != nil {
+			text := formatErrorWithContext("Could not save drafts", msg.err)
+			if text == m.lastDraftSaveErr {
+				return m, nil
+			}
+			m.lastDraftSaveErr = text
+			return m, m.warnAndLog(text)
+		}
+		m.lastDraftSaveErr = ""
+		m = m.clearSavedDirtyDrafts(msg)
+		if msg.quarantined != "" {
+			return m, m.warnAndLog(corruptDraftsNotice(msg.quarantined))
+		}
 		return m, nil
 	case chordExpiredMsg:
 		if msg.id == m.chordID {
@@ -530,7 +550,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.handleResize(msg.Width, msg.Height)
-		return m, nil
+		return m, m.resizeActiveTerminalCmd()
 	case tea.FocusMsg:
 		m.focused = true
 		return m, nil
@@ -556,6 +576,12 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case hiddenTagsSavedMsg:
 		if msg.err != nil {
+			if msg.seq == m.hiddenTagsSaveSeq {
+				restored := domain.SanitizeStoredThreadTags(msg.previous)
+				m.hiddenTags = restored
+				m.defaultConfig.TUI.HiddenTags = slices.Clone(restored)
+				m.bumpDomain(domainThreads | domainSearch)
+			}
 			return m, m.setToast(toastError, formatErrorWithContext("Failed to save hidden tags", msg.err))
 		}
 		return m, nil
@@ -653,6 +679,13 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadCreatedMsg:
+		if msg.probe != nil {
+			m.upsertProvider(*msg.probe)
+			m.recalculateLayout()
+			if msg.err == nil && msg.origin == m.origin() {
+				m.clearToast()
+			}
+		}
 		if msg.err != nil {
 			lost := msg.lost
 			if !lost.hasOrigin {
@@ -676,7 +709,6 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, m.setToast(toastSuccess, notice)
 		}
-		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
 		return m.applyThreadProjection(msg.projection, msg.revision)
 
 	case threadForkedMsg:
@@ -692,8 +724,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.sideChat != nil {
 			m, closeSideCmd = m.closeSideChat()
 		}
-		m = m.leaveThread()
-		m.draftMode, m.activeThreadID = false, msg.projection.Thread.ID
+		m = m.collectPrivateFeedback().leaveThread()
 		m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
 		if msg.prompt != "" {
 			m = m.stashAndSetComposer(msg.prompt)
@@ -725,13 +756,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case threadMutatedMsg:
 		if msg.err != nil {
-			lost := msg.lost
-			if lost.editingRun != "" && !m.canRestoreQueuedEdit(lost, msg.err) {
-				lost.draft = composer.Draft{}
-				lost.editingRun = ""
-			}
-			var outcome recoveryOutcome
-			m, outcome = m.recover(lost, msg.err)
+			m, outcome := m.recover(msg.lost, msg.err)
 			m.draftStore.Unpin(msg.lost.draft.Files())
 			toastText := formatError(msg.err)
 			if outcome == recoveryQueued {
@@ -759,9 +784,62 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.setToast(toastError, formatErrorWithContext("Add project failed", msg.err))
 		}
 		m.upsertProject(msg.project)
+		m.recordProjectHealth(ProjectShowResult{
+			Project:         msg.project,
+			WorkspaceHealth: WorkspaceHealthReachable,
+		})
 		m.initialProject = msg.project.ID
 		m, draftCmd := m.startDraft(msg.project.ID)
 		return m, tea.Batch(draftCmd, m.setToast(toastSuccess, "Added project "+cmp.Or(msg.project.Title, msg.project.WorkspaceRoot)))
+
+	case projectHealthLoadedMsg:
+		if msg.err != nil || msg.result.Project.ID == "" {
+			return m, nil
+		}
+		m.recordProjectHealth(msg.result)
+		m.bumpDomain(domainThreads | domainThreadProj)
+		m.recalculateLayout()
+		return m, nil
+
+	case projectsHealthLoadedMsg:
+		if len(msg.results) == 0 {
+			return m, nil
+		}
+		for _, res := range msg.results {
+			if res.Project.ID != "" {
+				m.recordProjectHealth(res)
+			}
+		}
+		m.bumpDomain(domainThreads | domainThreadProj)
+		m.recalculateLayout()
+		return m, nil
+
+	case projectRelocatedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Relocate project failed", msg.err))
+		}
+		m.upsertProject(msg.result.Project)
+		m.recordProjectHealth(msg.result)
+		m.bumpDomain(domainThreads | domainThreadProj)
+		m.recalculateLayout()
+		var cmds []tea.Cmd
+		cmds = append(cmds, m.syncWorkspaceRoot())
+		if msg.result.Project.ID == m.activeProjectID() {
+			cmds = append(cmds, m.loadWorkflowsCmd(msg.result.Project.ID))
+			if wd := m.activeWorkspaceDir(); wd != "" {
+				cmds = append(cmds, m.loadGitStatusCmd(wd))
+			}
+		}
+		name := cmp.Or(msg.result.Project.Title, string(msg.result.Project.ID))
+		moved := msg.oldRoot != msg.result.Project.WorkspaceRoot
+		repoTrustCleared := moved && msg.hadRepoTrust && msg.result.Project.TrustedRepoScripts == nil
+		workflowTrustCleared := moved && msg.hadWorkflowTrust && len(msg.result.Project.TrustedWorkflowTriggers) == 0
+		if repoTrustCleared || workflowTrustCleared {
+			cmds = append(cmds, m.setToast(toastWarn, formatRelocateTrustClearedToast(name, msg.result.Project.ID, repoTrustCleared, workflowTrustCleared)))
+		} else {
+			cmds = append(cmds, m.setToast(toastSuccess, "Relocated project "+name+" to "+msg.result.Project.WorkspaceRoot))
+		}
+		return m, tea.Batch(cmds...)
 
 	case workflowsLoadedMsg:
 		if msg.err != nil {
@@ -809,7 +887,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case diffLoadedMsg:
-		return m.applyDiff(msg), nil
+		return m.applyDiff(msg)
 
 	case diffFileContentsMsg:
 		return m.applyDiffFileContents(msg)
@@ -826,7 +904,9 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case gitStatusLoadedMsg:
 		if msg.workdir == m.activeWorkspaceDir() || m.activeWorkspaceDir() == "" {
+			prevSyncErr := m.git.syncErr
 			m.git = newGitState(msg.status, msg.err)
+			m.git.syncErr = prevSyncErr
 			m.bumpDomain(domainStatus)
 		}
 		return m, nil
@@ -875,6 +955,24 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case execFinishedMsg:
 		return m.finishExecCommand(msg)
 
+	case terminalsLoadedMsg:
+		if msg.err == nil {
+			m.setThreadTerminals(msg.threadID, msg.sessions)
+		}
+		return m, nil
+
+	case terminalOpenedMsg:
+		return m.applyTerminalOpened(msg)
+
+	case terminalWriteErrMsg:
+		return m, m.setToast(toastError, formatErrorWithContext("Terminal write failed", msg.err))
+
+	case terminalClosedMsg:
+		if msg.err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Failed to close terminal", msg.err))
+		}
+		return m, m.loadTerminalsCmd(msg.threadID)
+
 	case threadDeletedMsg:
 		if msg.err != nil {
 			return m, m.setToast(toastError, formatError(msg.err))
@@ -886,8 +984,14 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(draft, m.setToast(toastSuccess, "Thread deleted"), m.loadSnapshotCmd())
 
+	case bulkThreadActionMsg:
+		return m.finishBulkThreadAction(msg)
+
 	case actionResultMsg:
 		var cmds []tea.Cmd
+		if msg.err == nil && msg.undo != nil {
+			m = m.withThreadUndo(msg.undo)
+		}
 		switch {
 		case msg.err != nil:
 			var outcome recoveryOutcome
@@ -1047,10 +1151,11 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 		m.initialDraft = nil
 		var loadCmd tea.Cmd
 		m, loadCmd = m.startThreadLoad(m.activeThreadID)
-		cmds = append(cmds, loadCmd)
+		cmds = append(cmds, loadCmd, m.loadTerminalsCmd(m.activeThreadID))
 	} else if !m.draftMode {
 		m.draftMode = true
 		m.resetDraftState()
+		m = m.restoreSavedNewThreadDraft("")
 		m.recalculateLayout()
 	}
 	if m.openThreadPicker {
@@ -1065,6 +1170,9 @@ func (m Model) applySnapshot(msg snapshotLoadedMsg) (Model, tea.Cmd) {
 	}
 	if pid := m.activeProjectID(); pid != "" {
 		cmds = append(cmds, m.loadWorkflowsCmd(pid))
+	}
+	if healthCmd := m.loadAllProjectsHealthCmd(m.projects); healthCmd != nil {
+		cmds = append(cmds, healthCmd)
 	}
 	cmds = append(cmds, m.syncWorkspaceRoot())
 	if wd := m.activeWorkspaceDir(); wd != "" {
@@ -1108,6 +1216,8 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 		}
 	}
 	if m.activeThreadID != proj.Thread.ID {
+		m.resetThreadViewState()
+		m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
 		m.diff, m.commits = nil, nil
 		m.bumpDomain(domainDiff)
 	}
@@ -1134,11 +1244,9 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 	if !metadataOnly || threadChanged || !m.timeline.CanSkipMetadata(proj.Thread.ID, m.activeWorkspaceDir(), proj.Thread.ForkedFrom != nil) {
 		m = m.syncTranscriptWithHint(hint)
 	}
-	var discardedDraftSecrets []string
 	var droppedDraftToast tea.Cmd
+	var staleEditToast tea.Cmd
 	if threadChanged {
-		m.resetThreadViewState()
-		m.editingQueuedRunID = ""
 		m = m.syncComposerHistory(extractUserPrompts(&pCopy))
 		if saved, ok := m.threadDrafts[proj.Thread.ID]; ok {
 			m = m.withoutThreadDraft(proj.Thread.ID)
@@ -1147,18 +1255,31 @@ func (m Model) applyThreadProjectionWithShell(proj domain.ThreadProjection, shel
 				if len(skipped) > 0 {
 					droppedDraftToast = m.setToast(toastWarn, missingDraftAttachmentsNotice(skipped))
 				}
-				m = m.withComposer(m.composer.Restore(cleanDraft))
+				m.composer = m.composer.Restore(cleanDraft)
+				m.recalculateLayout()
 				m.freshContext = saved.freshContext
-				m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, saved.editingAttachmentIDs
+				staleEdit := saved.editingRun != "" && !hasQueuedRun(m.activeProj, saved.editingRun)
+				if staleEdit {
+					m.editingQueuedRunID = ""
+					m.editingAttachmentIDs = nil
+					staleEditToast = m.setToast(toastWarn, staleQueuedEditNotice)
+				} else {
+					m.editingQueuedRunID, m.editingAttachmentIDs = saved.editingRun, slices.Clone(saved.editingAttachmentIDs)
+				}
+				if len(skipped) > 0 || staleEdit {
+					m = m.markThreadDraftDirty(proj.Thread.ID)
+				}
 			} else {
-				discardedDraftSecrets = saved.draft.TempSecretPaths()
+				m = m.keepDisplacedDraft(saved)
 			}
 		}
 	}
-	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, m.deleteTempSecretsCmd(discardedDraftSecrets), droppedDraftToast}
+	cmds := []tea.Cmd{m.syncWorkspaceRoot(), failedRevert, notifyCmd, droppedDraftToast, staleEditToast}
 	m.recalculateLayout()
 
-	if m.jump != "" {
+	if m.pendingFind != nil && m.pendingFind.threadID == proj.Thread.ID {
+		m = m.applyPendingFind()
+	} else if m.jump != "" {
 		m.timeline = m.timeline.Jump(m.jump)
 		m.jump = ""
 	}
@@ -1365,6 +1486,10 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if ev.DurableSequence > m.lastEventSeq {
 			m.lastEventSeq = ev.DurableSequence
 		}
+		m.setThreadTerminals(ev.ThreadID, nil)
+		if m.terminal != nil && m.terminal.threadID == ev.ThreadID {
+			m.terminal = nil
+		}
 		m.removeThread(ev.ThreadID)
 		var discardCmd tea.Cmd
 		m, discardCmd = m.discardThreadDraft(ev.ThreadID)
@@ -1397,14 +1522,24 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			return m, m.loadWorkflowsCmd(pid)
 		}
 	case EventVCSUpdated:
-		if ev.GitStatus == nil || !sameWorkspaceDir(ev.Workdir, m.activeWorkspaceDir()) {
+		if !sameWorkspaceDir(ev.Workdir, m.activeWorkspaceDir()) {
 			return m, nil
 		}
-		m.git = newGitState(*ev.GitStatus, nil)
-		m.vcsGen++
-		m.bumpDomain(domainStatus)
-		m, diffCmd := m.refreshDiff(false)
-		return m, diffCmd
+		if ev.GitStatus != nil {
+			m.git = newGitState(*ev.GitStatus, nil)
+			m.git.syncErr = ev.VCSSyncError
+			m.vcsGen++
+			m.bumpDomain(domainStatus)
+			m, diffCmd := m.refreshDiff(false)
+			return m, diffCmd
+		}
+		if m.git.syncErr != ev.VCSSyncError {
+			m.git.syncErr = ev.VCSSyncError
+			m.bumpDomain(domainStatus)
+		}
+		return m, nil
+	case EventTerminalUpdated:
+		return m.applyTerminalEvent(ev.Terminal)
 	case EventNotice:
 		if ev.Err != nil {
 			return m, m.setToast(toastError, formatError(ev.Err))
@@ -1452,7 +1587,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 		if m.activeThreadID != "" {
 			var loadCmd tea.Cmd
 			m, loadCmd = m.startThreadLoad(m.activeThreadID)
-			cmds = append(cmds, loadCmd)
+			cmds = append(cmds, loadCmd, m.loadTerminalsCmd(m.activeThreadID))
 		}
 		if m.diff != nil && m.diff.failure != "" {
 			var diffCmd tea.Cmd
@@ -1496,6 +1631,9 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.clearToast()
 			return m, nil
 		}
+	}
+	if m.terminal != nil {
+		return m.handleTerminalMouse(msg)
 	}
 	if m.diff != nil {
 		return m.handleDiffMouse(msg)
@@ -1548,7 +1686,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	case m.statusRect.contains(mouse.X, mouse.Y):
 		return m.clickStatus(mouse.X)
 	case m.timelineRect.contains(mouse.X, mouse.Y):
-		return m.clickTranscript(mouse.Y - m.timelineRect.y)
+		return m.clickTranscript(mouse.X-m.timelineRect.x, mouse.Y-m.timelineRect.y)
 	}
 	return m, nil
 }
@@ -1666,10 +1804,18 @@ func (m Model) handlePaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case len(m.dialogs) > 0:
 		return m.updateDialog(msg)
+	case m.terminal != nil:
+		return m.handleTerminalPaste(msg)
 	case m.diff != nil:
 		return m.handleDiffPaste(msg)
 	case m.sideChatVisible():
 		return m.handleSideChatPaste(msg)
+	case m.sidebarOverlaid():
+		return m, nil
+	case m.timeline.FindEditing():
+		timeline, cmd, _ := m.timeline.HandleFindPaste(msg)
+		m.timeline = timeline
+		return m, cmd
 	case m.prompt == nil:
 		return m.pasteToComposer(msg)
 	}
@@ -1725,11 +1871,13 @@ func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 
 func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (Model, tea.Cmd) {
 	if m.diff != nil {
-		m = m.finishFeedback()
+		m = m.closeDiff()
 	}
 	m.jump = ""
+	m.pendingFind = nil
 	var closeSideCmd tea.Cmd
 	if id != m.activeThreadID {
+		m.terminal = nil
 		if m.sideChat != nil {
 			m, closeSideCmd = m.closeSideChat()
 		}
@@ -1749,7 +1897,7 @@ func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (
 	scan := m.syncWorkspaceRoot()
 	var loadCmd tea.Cmd
 	m, loadCmd = m.startThreadLoad(id)
-	return m, tea.Batch(closeSideCmd, scan, loadCmd, m.dispatchCmd("", domain.ThreadReadMarkCommand{
+	return m, tea.Batch(closeSideCmd, scan, loadCmd, m.loadTerminalsCmd(id), m.dispatchCmd("", domain.ThreadReadMarkCommand{
 		BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadReadMark),
 	}))
 }
@@ -2222,6 +2370,69 @@ func (m *Model) upsertProject(project domain.Project) {
 		return
 	}
 	m.projects = append(slices.Clip(m.projects), project)
+}
+
+func (m *Model) recordProjectHealth(res ProjectShowResult) {
+	if res.Project.ID == "" {
+		return
+	}
+	next := make(map[domain.ProjectID]ProjectShowResult, len(m.projectHealth)+1)
+	for k, v := range m.projectHealth {
+		next[k] = v
+	}
+	next[res.Project.ID] = res
+	m.projectHealth = next
+}
+
+func (m Model) isProjectWorkspaceMissing(project domain.Project) bool {
+	if project.Scratch || project.ID == "" {
+		return false
+	}
+	res, ok := m.projectHealth[project.ID]
+	if !ok || res.WorkspaceHealth != WorkspaceHealthMissing {
+		return false
+	}
+	if res.Project.WorkspaceRoot != "" && project.WorkspaceRoot != "" && res.Project.WorkspaceRoot != project.WorkspaceRoot {
+		return false
+	}
+	return true
+}
+
+func (m Model) activeMissingProject() (domain.Project, bool) {
+	id := m.activeProjectID()
+	if id == "" {
+		return domain.Project{}, false
+	}
+	project := m.findProject(id)
+	if project == nil || !m.isProjectWorkspaceMissing(*project) {
+		return domain.Project{}, false
+	}
+	return *project, true
+}
+
+func (m Model) ensureProjectHealthCmd(projectID domain.ProjectID) tea.Cmd {
+	if projectID == "" {
+		return nil
+	}
+	project := m.findProject(projectID)
+	if project == nil || project.Scratch {
+		return nil
+	}
+	if cached, ok := m.projectHealth[projectID]; ok && cached.Project.WorkspaceRoot == project.WorkspaceRoot && cached.WorkspaceHealth != WorkspaceHealthUnknown {
+		return nil
+	}
+	return m.loadProjectHealthCmd(projectID)
+}
+
+func formatRelocateTrustClearedToast(name string, projectID domain.ProjectID, repoCleared, workflowCleared bool) string {
+	switch {
+	case repoCleared && workflowCleared:
+		return fmt.Sprintf("Relocated %s; repo script and workflow trigger trust cleared (run `xocode project trust %s`)", name, projectID)
+	case repoCleared:
+		return fmt.Sprintf("Relocated %s; repo script trust cleared (run `xocode project trust %s`)", name, projectID)
+	default:
+		return fmt.Sprintf("Relocated %s; workflow trigger trust cleared (run `xocode project trust %s`)", name, projectID)
+	}
 }
 
 func (m *Model) upsertWorkflow(workflow WorkflowOverview) {

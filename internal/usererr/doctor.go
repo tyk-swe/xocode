@@ -8,7 +8,13 @@ import (
 	"time"
 )
 
-func DoctorHealthIssues(integrityCheck string, gitAvailable bool, hasAvailableProvider bool) []string {
+type TailscaleServeHealth struct {
+	Enabled   bool
+	Degraded  bool
+	LastError string
+}
+
+func DoctorHealthIssues(integrityCheck string, gitAvailable bool, hasAvailableProvider bool, tailscaleServe TailscaleServeHealth) []string {
 	var reasons []string
 	if !strings.EqualFold(strings.TrimSpace(integrityCheck), "ok") {
 		reasons = append(reasons, fmt.Sprintf("database integrity check %q", integrityCheck))
@@ -18,6 +24,13 @@ func DoctorHealthIssues(integrityCheck string, gitAvailable bool, hasAvailablePr
 	}
 	if !hasAvailableProvider {
 		reasons = append(reasons, "no enabled providers are available")
+	}
+	if tailscaleServe.Enabled && tailscaleServe.Degraded {
+		if msg := strings.TrimSpace(tailscaleServe.LastError); msg != "" {
+			reasons = append(reasons, fmt.Sprintf("Tailscale Serve degraded: %s", msg))
+		} else {
+			reasons = append(reasons, "Tailscale Serve is degraded; run 'tailscale status' and 'tailscale serve status' to inspect")
+		}
 	}
 	return reasons
 }
@@ -50,6 +63,19 @@ func FormatDoctorLastPrune(ranAt time.Time, prunedQueueItems int64, prunedToolIt
 		prunedToolItems,
 		bytesSaved,
 	)
+}
+
+func FormatDoctorLastWorktreeCleanup(ranAt time.Time, evaluated, enqueued, orphansCleaned, orphansSkipped int) string {
+	counts := fmt.Sprintf("%d evaluated, %d enqueued, %d orphan(s) cleaned, %d skipped",
+		evaluated,
+		enqueued,
+		orphansCleaned,
+		orphansSkipped,
+	)
+	if ranAt.IsZero() {
+		return counts
+	}
+	return fmt.Sprintf("%s (%s)", ranAt.UTC().Format("2006-01-02T15:04:05Z"), counts)
 }
 
 func FormatDoctorProcessStart(startTimeMs int64) string {

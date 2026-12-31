@@ -154,6 +154,18 @@ func (m Model) enqueueDraftRecovery(lost restore, err error) Model {
 	})
 }
 
+func (m Model) keepDisplacedDraft(saved restore) Model {
+	if saved.draft.Empty() {
+		return m
+	}
+	if saved.editingRun != "" || saved.freshContext {
+		saved.origin, saved.hasOrigin = m.origin(), true
+		return m.enqueueDraftRecovery(saved, nil)
+	}
+	m.composer = m.composer.WithStashed(saved.draft)
+	return m
+}
+
 func (m Model) restoreRecoveredDraft(lost restore) (Model, tea.Cmd) {
 	if lost.draft.Empty() {
 		return m, nil
@@ -162,17 +174,14 @@ func (m Model) restoreRecoveredDraft(lost restore) (Model, tea.Cmd) {
 		var switchCmd tea.Cmd
 		if m.activeThreadID != lost.origin.thread {
 			m, switchCmd = m.selectThread(lost.origin.thread)
-			m = m.withComposer(m.composer.Restore(lost.draft))
-		} else {
-			m = m.withComposer(m.composer.StashDraft().Restore(lost.draft))
 		}
-		if lost.freshContext {
-			m.freshContext = true
+		if parked, ok := m.threadDrafts[lost.origin.thread]; ok {
+			m = m.withoutThreadDraft(lost.origin.thread).keepDisplacedDraft(parked)
 		}
-		if lost.editingRun != "" {
-			m.editingQueuedRunID = lost.editingRun
-			m.editingAttachmentIDs = lost.editingAttachmentIDs
-		}
+		m = m.keepDisplacedDraft(m.currentDraft())
+		m.freshContext = lost.freshContext
+		m.editingQueuedRunID, m.editingAttachmentIDs = lost.editingRun, lost.editingAttachmentIDs
+		m = m.withComposer(m.composer.Restore(lost.draft))
 		label := cmp.Or(m.threadTitle(lost.origin.thread), lost.label)
 		notice := "Restored draft"
 		if label != "" {

@@ -247,10 +247,12 @@ func (a *App) PullRequest(ctx context.Context, in forge.PRRequest) (forge.PRResu
 		var generate forge.GuideGenerator
 		selection := w.thread.ModelSelection
 		if tid == "" {
-			selection, err = a.resolveSelection(ctx, &w.project, domain.ModelSelection{})
-			if err != nil {
-				return result, err
+			resolved, fallback, selErr := a.resolveSelectionWithFallback(ctx, &w.project, domain.ModelSelection{})
+			if selErr != nil {
+				return result, selErr
 			}
+			selection = resolved
+			result.FallbackNotice = fallback.Notice()
 		}
 		if a.textGen.CanGenerate(selection.InstanceID) {
 			generate = func(ctx context.Context, text string) (string, error) {

@@ -16,6 +16,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/acp"
+	"github.com/tyk-swe/xocode/internal/provider/pi"
 	"github.com/tyk-swe/xocode/internal/secrets"
 )
 
@@ -91,6 +92,11 @@ func applyProviderIsolationEnv(p config.ProviderInstanceConfig, envMap map[strin
 			}
 			sessionStoreKey = provider.ResolveCodexSessionStoreKey(p.ConfigDir, "", envMap)
 		}
+	case domain.DriverPi:
+		if dir := provider.ExpandPath(p.ConfigDir); dir != "" {
+			envMap["PI_CODING_AGENT_DIR"] = dir
+		}
+		sessionStoreKey = provider.ResolvePiSessionStoreKey(p.ConfigDir, envMap)
 	}
 	return envMap, sessionStoreKey, nil
 }
@@ -167,7 +173,7 @@ func BuildProviderLoginPlan(ctx context.Context, id domain.ProviderInstanceID, p
 		}
 		plan.Mode = "cli"
 		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "claude")
-		plan.Args = []string{"login"}
+		plan.Args = []string{"auth", "login"}
 		plan.Env = FormatEnvOverrides(overrides)
 		return plan, nil
 	case domain.DriverCodex:
@@ -179,6 +185,20 @@ func BuildProviderLoginPlan(ctx context.Context, id domain.ProviderInstanceID, p
 		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "codex")
 		plan.Args = []string{"login"}
 		plan.Env = FormatEnvOverrides(overrides)
+		return plan, nil
+	case domain.DriverPi:
+		bin, err := pi.ResolveBinary(p.Command, p.Args)
+		if err != nil {
+			return provider.LoginPlan{}, err
+		}
+		overrides, _, err := ProviderIsolationEnvOverrides(p)
+		if err != nil {
+			return provider.LoginPlan{}, err
+		}
+		plan.Mode = "cli"
+		plan.Command = bin
+		plan.Env = FormatEnvOverrides(overrides)
+		plan.Guidance = "Opening Pi interactively. Complete sign-in inside Pi, then exit to return to xocode."
 		return plan, nil
 	default:
 		if !p.Driver.SpeaksACP() {
@@ -261,52 +281,122 @@ func (a *App) AuthenticateProvider(ctx context.Context, input AuthenticateProvid
 	return AuthenticateProviderResult{Auth: authRes, Probe: probe}, nil
 }
 
-func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+func BuildProviderLogoutPlan(id domain.ProviderInstanceID, p config.ProviderInstanceConfig) (provider.LogoutPlan, error) {
+	plan := provider.LogoutPlan{
+		InstanceID:  id,
+		Driver:      p.Driver,
+		DisplayName: cmp.Or(strings.TrimSpace(p.DisplayName), string(id)),
+		Dir:         strings.TrimSpace(p.Workdir),
+	}
+	switch p.Driver {
+	case domain.DriverClaude, domain.DriverCodex:
+		overrides, _, err := ProviderIsolationEnvOverrides(p)
+		if err != nil {
+			return provider.LogoutPlan{}, err
+		}
+		plan.Mode = "cli"
+		plan.Command, plan.Args = CLIProviderLogoutCommand(p)
+		plan.Env = FormatEnvOverrides(overrides)
+		return plan, nil
+	case domain.DriverPi:
+		bin, err := pi.ResolveBinary(p.Command, p.Args)
+		if err != nil {
+			return provider.LogoutPlan{}, err
+		}
+		overrides, _, err := ProviderIsolationEnvOverrides(p)
+		if err != nil {
+			return provider.LogoutPlan{}, err
+		}
+		plan.Mode = "guidance"
+		plan.Command = bin
+		plan.Env = FormatEnvOverrides(overrides)
+		plan.Guidance = fmt.Sprintf("Pi manages credentials inside its own CLI or via configured secret_env values. Run %q to sign out or switch accounts, or update secret_env in config.toml.", bin)
+		return plan, nil
+	default:
+		if !p.Driver.SpeaksACP() {
+			return provider.LogoutPlan{}, fmt.Errorf("provider %q (driver %q) does not support logout", id, p.Driver)
+		}
+		plan.Mode = "acp"
+		return plan, nil
+	}
+}
+
+func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	cfg := a.Config()
-	if p, ok := cfg.Providers[id]; ok && (p.Driver == domain.DriverClaude || p.Driver == domain.DriverCodex) {
-		if err := runCLIProviderLogout(ctx, id, p); err != nil {
-			return provider.ProbeResult{}, err
+	if p, ok := cfg.Providers[id]; ok {
+		plan, err := BuildProviderLogoutPlan(id, p)
+		if err != nil {
+			return provider.LogoutResult{}, err
 		}
-		a.InvalidateProbeCache(id)
-		return a.ProbeProvider(ctx, id)
+		switch plan.Mode {
+		case "cli":
+			if err := runCLIProviderLogoutPlan(ctx, id, plan); err != nil {
+				return provider.LogoutResult{}, err
+			}
+			a.InvalidateProbeCache(id)
+			probe, err := a.ProbeProvider(ctx, id)
+			if err != nil {
+				return provider.LogoutResult{}, err
+			}
+			return provider.LogoutResult{LoggedOut: true, Probe: probe}, nil
+		case "guidance":
+			a.InvalidateProbeCache(id)
+			probe, err := a.ProbeProvider(ctx, id)
+			if err != nil {
+				return provider.LogoutResult{}, err
+			}
+			return provider.LogoutResult{LoggedOut: false, Guidance: plan.Guidance, Probe: probe}, nil
+		case "acp":
+		default:
+			return provider.LogoutResult{}, fmt.Errorf("unsupported logout mode %q for provider %q", plan.Mode, id)
+		}
 	}
 	adapter, err := a.registry.MustGet(id)
 	if err != nil {
-		return provider.ProbeResult{}, err
+		return provider.LogoutResult{}, err
 	}
 	acpAdapter, ok := adapter.(*acp.Adapter)
 	if !ok {
-		return provider.ProbeResult{}, fmt.Errorf("provider %q does not support logout", id)
+		return provider.LogoutResult{}, fmt.Errorf("provider %q does not support logout", id)
 	}
 	if err := acpAdapter.Logout(ctx); err != nil {
-		return provider.ProbeResult{}, err
+		return provider.LogoutResult{}, err
 	}
 	a.InvalidateProbeCache(id)
-	return a.ProbeProvider(ctx, id)
+	probe, err := a.ProbeProvider(ctx, id)
+	if err != nil {
+		return provider.LogoutResult{}, err
+	}
+	return provider.LogoutResult{LoggedOut: true, Probe: probe}, nil
 }
 
-func runCLIProviderLogout(ctx context.Context, id domain.ProviderInstanceID, p config.ProviderInstanceConfig) error {
-	overrides, _, err := ProviderIsolationEnvOverrides(p)
-	if err != nil {
-		return err
+func CLIProviderLogoutCommand(p config.ProviderInstanceConfig) (string, []string) {
+	bin := cmp.Or(strings.TrimSpace(p.Command), string(p.Driver))
+	if p.Driver == domain.DriverClaude {
+		return bin, []string{"auth", "logout"}
 	}
-	defaultBin := "claude"
-	if p.Driver == domain.DriverCodex {
-		defaultBin = "codex"
-	}
-	bin := cmp.Or(strings.TrimSpace(p.Command), defaultBin)
+	return bin, []string{"logout"}
+}
+
+func runCLIProviderLogoutPlan(ctx context.Context, id domain.ProviderInstanceID, plan provider.LogoutPlan) error {
 	logoutCtx, cancel := provider.WithDefaultTimeout(ctx, providerLogoutTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(logoutCtx, bin, "logout")
+	cmd := exec.CommandContext(logoutCtx, plan.Command, plan.Args...)
 	proc.KillGroupOnCancel(cmd)
-	if dir := strings.TrimSpace(p.Workdir); dir != "" {
-		cmd.Dir = dir
+	if plan.Dir != "" {
+		cmd.Dir = plan.Dir
 	}
-	if len(overrides) > 0 {
+	if len(plan.Env) > 0 {
+		overrides := make(map[string]string, len(plan.Env))
+		for _, entry := range plan.Env {
+			if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
+				overrides[k] = v
+			}
+		}
 		cmd.Env = provider.MergeEnv(os.Environ(), overrides)
 	}
 	out := &proc.CappedBuffer{Limit: 4 << 10}

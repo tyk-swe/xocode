@@ -2,7 +2,9 @@ package dialog
 
 import (
 	"cmp"
+	"fmt"
 	"image/color"
+	"maps"
 	"slices"
 	"strings"
 
@@ -24,24 +26,25 @@ const (
 )
 
 type Item[I any] struct {
-	Key         string
-	Category    string
-	Title       string
-	Description string
-	Keywords    string
-	Hint        string
-	Marker      string
-	MarkerColor color.Color
-	Tabs        []string
-	Suggested   bool
-	Starred     bool
-	Current     bool
-	Disabled    bool
-	SearchOnly  bool
-	BrowseOnly  bool
-	KeepOpen    bool
-	Transition  Transition
-	Intent      I
+	Key           string
+	Category      string
+	Title         string
+	Description   string
+	Keywords      string
+	Hint          string
+	Marker        string
+	MarkerColor   color.Color
+	Tabs          []string
+	Suggested     bool
+	Starred       bool
+	Current       bool
+	Disabled      bool
+	SearchOnly    bool
+	BrowseOnly    bool
+	KeepOpen      bool
+	NoMultiSelect bool
+	Transition    Transition
+	Intent        I
 }
 
 type Action[I any] struct {
@@ -55,6 +58,7 @@ type Action[I any] struct {
 	Active       bool
 	Tabs         []string
 	Intent       func(selected string) I
+	MultiIntent  func(selected []string) I
 }
 
 type Select[I any] struct {
@@ -76,6 +80,10 @@ type Select[I any] struct {
 	rows            []row
 	cursor          int
 	offset          int
+	multiSelect     bool
+	multiSelectTabs []string
+	selected        map[string]struct{}
+	anchor          string
 }
 
 type confirmation struct{ action, item string }
@@ -97,16 +105,18 @@ type searchEntry struct {
 func (r row) selectable() bool { return r.item >= 0 && !r.disabled }
 
 type SelectConfig[I any] struct {
-	Palette ui.Palette
-	Title   string
-	Width   int
-	Items   []Item[I]
-	Tabs    []Tab
-	Tab     string
-	Note    string
-	Empty   string
-	Query   func(string) []Item[I]
-	Actions []Action[I]
+	Palette         ui.Palette
+	Title           string
+	Width           int
+	Items           []Item[I]
+	Tabs            []Tab
+	Tab             string
+	Note            string
+	Empty           string
+	Query           func(string) []Item[I]
+	Actions         []Action[I]
+	MultiSelect     bool
+	MultiSelectTabs []string
 }
 
 func NewSelect[I any](palette ui.Palette, title string, width int, items []Item[I], actions ...Action[I]) (Select[I], tea.Cmd) {
@@ -123,17 +133,19 @@ func NewSelectWithConfig[I any](cfg SelectConfig[I]) (Select[I], tea.Cmd) {
 	input := ui.NewInput(cfg.Palette, "Search")
 	cmd := input.Focus()
 	s := Select[I]{
-		palette: cfg.Palette,
-		title:   cfg.Title,
-		width:   cfg.Width,
-		base:    cfg.Items,
-		search:  buildSearchIndex(cfg.Items),
-		tabs:    cfg.Tabs,
-		note:    cfg.Note,
-		empty:   cfg.Empty,
-		typed:   cfg.Query,
-		actions: cfg.Actions,
-		input:   input,
+		palette:         cfg.Palette,
+		title:           cfg.Title,
+		width:           cfg.Width,
+		base:            cfg.Items,
+		search:          buildSearchIndex(cfg.Items),
+		tabs:            cfg.Tabs,
+		note:            cfg.Note,
+		empty:           cfg.Empty,
+		typed:           cfg.Query,
+		actions:         cfg.Actions,
+		input:           input,
+		multiSelect:     cfg.MultiSelect,
+		multiSelectTabs: slices.Clone(cfg.MultiSelectTabs),
 	}
 	s.tab = s.resolveTab(cfg.Tab)
 	s = s.rebuild()
@@ -167,6 +179,7 @@ func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 	selected, previous := s.selectedKey(), s.cursor
 	s.base = items
 	s.search = buildSearchIndex(items)
+	s = s.pruneSelected()
 	s.tab = s.resolveTab("")
 	s = s.rebuild()
 	if selected != "" {
@@ -178,6 +191,249 @@ func (s Select[I]) WithItems(items []Item[I]) Select[I] {
 		s.cursor = s.nextSelectable(len(s.rows), -1)
 	}
 	return s
+}
+
+func (s Select[I]) SelectedCount() int {
+	return len(s.selected)
+}
+
+func (s Select[I]) SelectedKeys() []string {
+	if len(s.selected) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(s.selected))
+	seen := make(map[string]struct{}, len(s.selected))
+	for _, r := range s.rows {
+		if !s.rowMultiSelectable(r) {
+			continue
+		}
+		key := s.items[r.item].Key
+		if _, ok := s.selected[key]; !ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	for _, item := range s.base {
+		if !s.itemMultiSelectable(item) {
+			continue
+		}
+		if _, ok := s.selected[item.Key]; !ok {
+			continue
+		}
+		if _, dup := seen[item.Key]; dup {
+			continue
+		}
+		seen[item.Key] = struct{}{}
+		keys = append(keys, item.Key)
+	}
+	return keys
+}
+
+func (s Select[I]) ClearSelection() Select[I] {
+	s.selected = nil
+	s.anchor = ""
+	return s
+}
+
+func (s Select[I]) multiSelectActive() bool {
+	if !s.multiSelect {
+		return false
+	}
+	if len(s.multiSelectTabs) > 0 && s.browsingTabs() && !slices.Contains(s.multiSelectTabs, s.tab) {
+		return false
+	}
+	return true
+}
+
+func (s Select[I]) itemMultiSelectable(item Item[I]) bool {
+	if !s.multiSelect || item.Disabled || item.NoMultiSelect || item.Key == "" {
+		return false
+	}
+	if len(s.multiSelectTabs) > 0 && len(item.Tabs) > 0 {
+		matched := false
+		for _, tab := range item.Tabs {
+			if slices.Contains(s.multiSelectTabs, tab) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+func (s Select[I]) rowMultiSelectable(r row) bool {
+	if !r.selectable() || r.item >= len(s.items) {
+		return false
+	}
+	return s.itemMultiSelectable(s.items[r.item])
+}
+
+func (s Select[I]) isSelected(key string) bool {
+	if key == "" || len(s.selected) == 0 {
+		return false
+	}
+	_, ok := s.selected[key]
+	return ok
+}
+
+func (s Select[I]) pruneSelected() Select[I] {
+	if len(s.selected) == 0 && s.anchor == "" {
+		return s
+	}
+	valid := make(map[string]struct{}, len(s.base))
+	for _, item := range s.base {
+		if s.itemMultiSelectable(item) {
+			valid[item.Key] = struct{}{}
+		}
+	}
+	if len(s.selected) > 0 {
+		next := make(map[string]struct{}, len(s.selected))
+		for key := range s.selected {
+			if _, ok := valid[key]; ok {
+				next[key] = struct{}{}
+			}
+		}
+		if len(next) == 0 {
+			s.selected = nil
+		} else {
+			s.selected = next
+		}
+	}
+	if s.anchor != "" {
+		if _, ok := valid[s.anchor]; !ok {
+			s.anchor = ""
+		}
+	}
+	return s
+}
+
+func (s Select[I]) toggleCurrentSelection() Select[I] {
+	if !s.multiSelectActive() || s.cursor < 0 || s.cursor >= len(s.rows) || !s.rowMultiSelectable(s.rows[s.cursor]) {
+		return s
+	}
+	key := s.items[s.rows[s.cursor].item].Key
+	next := maps.Clone(s.selected)
+	if next == nil {
+		next = make(map[string]struct{}, 1)
+	}
+	if _, exists := next[key]; exists {
+		delete(next, key)
+	} else {
+		next[key] = struct{}{}
+	}
+	if len(next) == 0 {
+		s.selected = nil
+	} else {
+		s.selected = next
+	}
+	s.anchor = key
+	return s
+}
+
+func (s Select[I]) selectRangeToCursor() Select[I] {
+	if !s.multiSelectActive() || s.cursor < 0 || s.cursor >= len(s.rows) || !s.rowMultiSelectable(s.rows[s.cursor]) {
+		return s
+	}
+	targetKey := s.items[s.rows[s.cursor].item].Key
+	anchorRow := -1
+	if s.anchor != "" {
+		anchorRow = slices.IndexFunc(s.rows, func(r row) bool {
+			return s.rowMultiSelectable(r) && s.items[r.item].Key == s.anchor
+		})
+	}
+	if anchorRow < 0 {
+		anchorRow = s.cursor
+	}
+	from, to := min(anchorRow, s.cursor), max(anchorRow, s.cursor)
+	next := maps.Clone(s.selected)
+	if next == nil {
+		next = make(map[string]struct{}, to-from+1)
+	}
+	for i := from; i <= to; i++ {
+		if !s.rowMultiSelectable(s.rows[i]) {
+			continue
+		}
+		next[s.items[s.rows[i].item].Key] = struct{}{}
+	}
+	s.selected = next
+	s.anchor = targetKey
+	return s
+}
+
+func (s Select[I]) toggleSelectAllVisible() Select[I] {
+	if !s.multiSelectActive() {
+		return s
+	}
+	var visible []string
+	seen := make(map[string]struct{})
+	for _, r := range s.rows {
+		if !s.rowMultiSelectable(r) {
+			continue
+		}
+		key := s.items[r.item].Key
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		visible = append(visible, key)
+	}
+	if len(visible) == 0 {
+		return s
+	}
+	allSelected := true
+	for _, key := range visible {
+		if !s.isSelected(key) {
+			allSelected = false
+			break
+		}
+	}
+	next := maps.Clone(s.selected)
+	if next == nil {
+		next = make(map[string]struct{}, len(visible))
+	}
+	if allSelected {
+		for _, key := range visible {
+			delete(next, key)
+		}
+	} else {
+		for _, key := range visible {
+			next[key] = struct{}{}
+		}
+	}
+	if len(next) == 0 {
+		s.selected = nil
+	} else {
+		s.selected = next
+	}
+	return s
+}
+
+func (s Select[I]) handleMultiSelectKey(key string) (Select[I], bool) {
+	if !s.multiSelectActive() {
+		return s, false
+	}
+	switch key {
+	case keymap.DialogSelect:
+		return s.toggleCurrentSelection(), true
+	case keymap.DialogSelectRange:
+		return s.selectRangeToCursor(), true
+	case keymap.DialogSelectAll:
+		return s.toggleSelectAllVisible(), true
+	case keymap.DialogSelectClear:
+		if len(s.selected) == 0 {
+			return s, true
+		}
+		return s.ClearSelection(), true
+	default:
+		return s, false
+	}
 }
 
 func (s Select[I]) reseat(selected string) Select[I] {
@@ -281,6 +537,7 @@ func (s Select[I]) groupedRows() []row {
 		}
 		if item.Suggested {
 			suggested = append(suggested, i)
+			continue
 		}
 		byCategory[item.Category] = append(byCategory[item.Category], i)
 	}
@@ -465,21 +722,42 @@ func actionWidth[I any](action Action[I]) int {
 	return lipgloss.Width(action.Label + " " + key)
 }
 
+func (s Select[I]) footerActions() []Action[I] {
+	if !s.multiSelectActive() {
+		return s.actions
+	}
+	out := make([]Action[I], 0, len(s.actions)+4)
+	out = append(out, s.actions...)
+	out = append(out,
+		Action[I]{Key: keymap.DialogSelect, Label: "select"},
+		Action[I]{Key: keymap.DialogSelectRange, Label: "range"},
+		Action[I]{Key: keymap.DialogSelectAll, Label: "all"},
+	)
+	if len(s.selected) > 0 {
+		out = append(out, Action[I]{Key: keymap.DialogSelectClear, Label: "clear"})
+	}
+	return out
+}
+
 func (s Select[I]) footerSlots(width int) []footerSlot {
-	return actionFooterSlots(s.actions, width, s.actionAvailable)
+	return actionFooterSlots(s.footerActions(), width, s.actionAvailable)
 }
 
 func (s Select[I]) footerHeight(screen Size) int {
-	return actionFooterHeight(s.actions, place(screen, s.width, 1).Dx(), s.actionAvailable)
+	return actionFooterHeight(s.footerActions(), place(screen, s.width, 1).Dx(), s.actionAvailable)
 }
 
 func (s Select[I]) footerLines(width int) []string {
-	return actionFooterLines(s.palette, s.actions, width, s.actionAvailable)
+	return actionFooterLines(s.palette, s.footerActions(), width, s.actionAvailable)
 }
 
 func (s Select[I]) perform(action Action[I]) (Select[I], Result[I]) {
 	if !s.actionAvailable(action) {
 		return s, Result[I]{}
+	}
+	if action.MultiIntent != nil && s.multiSelectActive() && len(s.selected) > 0 {
+		s.armed = confirmation{}
+		return s, Result[I]{Chosen: true, Intent: action.MultiIntent(s.SelectedKeys())}
 	}
 	selected := s.selectedKey()
 	if action.Confirm {
@@ -519,9 +797,16 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			next, result := s.perform(s.actions[i])
 			return next, nil, result
 		}
+		if next, handled := s.handleMultiSelectKey(msg.String()); handled {
+			next.armed = confirmation{}
+			return next, nil, Result[I]{}
+		}
 		s.armed = confirmation{}
 		switch msg.String() {
 		case "esc":
+			if s.multiSelectActive() && len(s.selected) > 0 {
+				return s.ClearSelection(), nil, Result[I]{}
+			}
 			return s, nil, Result[I]{Close: true, Transition: TransitionPop}
 		case "ctrl+c":
 			return s, nil, Result[I]{Close: true, Transition: TransitionCloseAll}
@@ -545,6 +830,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s, nil, s.choose(s.cursor)
 		}
 	case tea.MouseWheelMsg:
+		s.armed = confirmation{}
 		if step := scrollStep(msg); step != 0 {
 			return s.move(step).scrolled(screen), nil, Result[I]{}
 		}
@@ -567,10 +853,16 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 			return s, nil, s.choose(s.visibleFrom(height) + line)
 		}
 		column := msg.X - area.Min.X - inset
+		actions := s.footerActions()
 		for _, slot := range s.footerSlots(area.Dx()) {
 			if slot.line == line-height-1 && column >= slot.from && column < slot.to {
-				next, result := s.perform(s.actions[slot.action])
-				return next, nil, result
+				if slot.action < len(s.actions) {
+					next, result := s.perform(s.actions[slot.action])
+					return next, nil, result
+				}
+				if next, handled := s.handleMultiSelectKey(actions[slot.action].Key); handled {
+					return next, nil, Result[I]{}
+				}
 			}
 		}
 		return s, nil, Result[I]{}
@@ -579,6 +871,7 @@ func (s Select[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[
 	input, cmd := s.input.Update(msg)
 	s.input = input
 	if input.Value() != before {
+		s.armed = confirmation{}
 		s = s.rebuild()
 		s.cursor, s.offset = s.nextSelectable(-1, 1), 0
 	}
@@ -610,7 +903,11 @@ func (s Select[I]) Panel(screen Size) Panel {
 	input := s.input
 	input.SetWidth(max(width-2*inset-1, 1))
 
-	lines := append(header(s.palette, s.title, width), note...)
+	title := s.title
+	if s.multiSelectActive() && len(s.selected) > 0 {
+		title = fmt.Sprintf("%s (%d selected)", s.title, len(s.selected))
+	}
+	lines := append(header(s.palette, title, width), note...)
 	if s.browsingTabs() {
 		lines = append(lines, s.tabRow(width))
 	}
@@ -655,11 +952,25 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 		marker = "▪"
 	}
 	if selected && s.armed.item == item.Key && s.armed.action != "" {
-		item.Title, item.Description, item.Hint = "Press "+s.armed.action+" again to confirm", "", ""
+		item.Title, item.Description, item.Hint = s.armed.action+" again · "+item.Title, "", ""
 		text = text.Foreground(s.palette.Error)
 	}
 
-	room := max(width-2*inset, 0)
+	selectPrefix := ""
+	selectPrefixWidth := 0
+	if s.multiSelectActive() && len(s.selected) > 0 {
+		selectPrefixWidth = 4
+		switch {
+		case !s.rowMultiSelectable(r):
+			selectPrefix = text.Render("    ")
+		case s.isSelected(item.Key):
+			selectPrefix = text.Foreground(s.palette.Build).Bold(true).Render("[✓] ")
+		default:
+			selectPrefix = muted.Render("[ ] ")
+		}
+	}
+
+	room := max(width-2*inset-selectPrefixWidth, 0)
 	hint := ui.Truncate(item.Hint, room/2)
 	star := ""
 	if item.Starred {
@@ -677,8 +988,8 @@ func (s Select[I]) renderRow(r row, selected bool, width int) string {
 	if left := room - lipgloss.Width(title) - 1; item.Description != "" && left > 1 {
 		description = " " + ui.Truncate(item.Description, left)
 	}
-	gap := max(width-2*inset-lipgloss.Width(title)-lipgloss.Width(description)-tail, 0)
-	body := markerStyle.Render(marker) + text.Render(" "+title) + muted.Render(description+strings.Repeat(" ", gap)) +
+	gap := max(width-2*inset-selectPrefixWidth-lipgloss.Width(title)-lipgloss.Width(description)-tail, 0)
+	body := markerStyle.Render(marker) + text.Render(" ") + selectPrefix + text.Render(title) + muted.Render(description+strings.Repeat(" ", gap)) +
 		muted.Foreground(s.palette.Warning).Render(star) + muted.Render(hint) + text.Render(strings.Repeat(" ", inset-1))
 	return " " + bar + body
 }

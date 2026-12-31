@@ -77,19 +77,21 @@ type Adapter struct {
 	scripts       []TurnScript
 	defaultScript TurnScript
 
-	sessions   []*Session
-	startCalls []provider.StartTurnInput
-	steerCalls []provider.SteerTurnInput
-	interrupts []provider.InterruptTurnInput
-	responses  []RecordedResponse
-	forks      []provider.ForkThreadInput
-	rollbacks  []provider.RollbackThreadInput
+	sessions           []*Session
+	startCalls         []provider.StartTurnInput
+	steerCalls         []provider.SteerTurnInput
+	interrupts         []provider.InterruptTurnInput
+	responses          []RecordedResponse
+	forks              []provider.ForkThreadInput
+	rollbacks          []provider.RollbackThreadInput
+	prepareCompactions []provider.PrepareCompactionInput
 
-	respondErr    error
-	interruptHook func(context.Context) error
-	openHook      func(context.Context) error
-	rollbackHook  func(context.Context) error
-	resumeHook    func(context.Context) error
+	respondErr            error
+	interruptHook         func(context.Context) error
+	openHook              func(context.Context) error
+	rollbackHook          func(context.Context) error
+	resumeHook            func(context.Context) error
+	prepareCompactionHook func(context.Context, provider.PrepareCompactionInput) (provider.PreparedCompaction, error)
 
 	livePermissions bool
 	permissionErr   error
@@ -266,6 +268,14 @@ func WithRollbackHook(hook func(context.Context) error) Option {
 func WithResumeHook(hook func(context.Context) error) Option {
 	return func(a *Adapter) { a.resumeHook = hook }
 }
+func WithPrepareCompactionHook(hook func(context.Context, provider.PrepareCompactionInput) (provider.PreparedCompaction, error)) Option {
+	return func(a *Adapter) { a.prepareCompactionHook = hook }
+}
+func (a *Adapter) SetPrepareCompactionHook(hook func(context.Context, provider.PrepareCompactionInput) (provider.PreparedCompaction, error)) {
+	a.mu.Lock()
+	a.prepareCompactionHook = hook
+	a.mu.Unlock()
+}
 func WithLivePermissions(err error) Option {
 	return func(a *Adapter) { a.livePermissions, a.permissionErr = true, err }
 }
@@ -288,6 +298,53 @@ func (a *Adapter) Responses() []RecordedResponse         { return lockedClone(&a
 func (a *Adapter) ForkCalls() []provider.ForkThreadInput { return lockedClone(&a.mu, &a.forks) }
 func (a *Adapter) RollbackCalls() []provider.RollbackThreadInput {
 	return lockedClone(&a.mu, &a.rollbacks)
+}
+func (a *Adapter) PrepareCompactionCalls() []provider.PrepareCompactionInput {
+	return lockedClone(&a.mu, &a.prepareCompactions)
+}
+
+func (a *Adapter) PrepareCompaction(ctx context.Context, input provider.PrepareCompactionInput) (provider.PreparedCompaction, error) {
+	if !a.capabilities.Context.CanCompactContext {
+		return provider.PreparedCompaction{}, provider.ErrUnsupported
+	}
+	if !a.capabilities.Threads.CanForkThread {
+		return provider.PreparedCompaction{}, provider.ErrForkUnsupported
+	}
+	a.mu.Lock()
+	a.prepareCompactions = append(a.prepareCompactions, input)
+	hook := a.prepareCompactionHook
+	a.mu.Unlock()
+
+	if hook != nil {
+		return hook(ctx, input)
+	}
+	if err := ctx.Err(); err != nil {
+		return provider.PreparedCompaction{}, err
+	}
+	now := time.Now().UTC()
+	ptID := domain.NewProviderThreadID()
+	tid := input.ThreadID
+	pt := domain.ProviderThread{
+		ID:                 ptID,
+		Driver:             a.driver,
+		ProviderInstanceID: a.instanceID,
+		AppThreadID:        &tid,
+		Status:             domain.ProviderThreadIdle,
+		NativeThreadRef: &domain.ProviderRef{
+			Driver:   a.driver,
+			NativeID: "native-compacted-" + string(ptID),
+			Strength: domain.NativeRefStrong,
+		},
+		ForkedFrom: &domain.ProviderThreadForkOrigin{
+			ProviderThreadID: input.SourceProviderThread.ID,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	return provider.PreparedCompaction{
+		ProviderThread: pt,
+		Summary:        "mock background compaction",
+	}, nil
 }
 
 func New(opts ...Option) *Adapter {

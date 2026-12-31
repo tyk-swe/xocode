@@ -87,6 +87,7 @@ const (
 	domainLogin
 	domainHistory
 	domainRecovery
+	domainTerminals
 )
 
 type dialogVersions struct {
@@ -109,6 +110,7 @@ type dialogVersions struct {
 	login          uint64
 	history        uint64
 	recovery       uint64
+	terminals      uint64
 }
 
 func (m *Model) bumpDomain(domains dialogDomain) {
@@ -168,6 +170,9 @@ func (m *Model) bumpDomain(domains dialogDomain) {
 	}
 	if domains&domainRecovery != 0 {
 		m.dialogVer.recovery++
+	}
+	if domains&domainTerminals != 0 {
+		m.dialogVer.terminals++
 	}
 }
 
@@ -230,22 +235,27 @@ func (m Model) domainSnapshot(domains dialogDomain) dialogVersions {
 	if domains&domainRecovery != 0 {
 		snap.recovery = m.dialogVer.recovery
 	}
+	if domains&domainTerminals != 0 {
+		snap.terminals = m.dialogVer.terminals
+	}
 	return snap
 }
 
 type listSource struct {
-	search  bool
-	connect bool
-	login   bool
-	matches domain.ThreadID
-	domains dialogDomain
-	key     func(Model) any
-	items   func(Model) []dialog.Item[intent]
-	typed   func(Model, string) []dialog.Item[intent]
-	note    func(Model) string
-	empty   string
-	tabs    func(Model) ([]dialog.Tab, string)
-	actions func(Model) []dialog.Action[intent]
+	search          bool
+	connect         bool
+	login           bool
+	multiSelect     bool
+	multiSelectTabs []string
+	matches         domain.ThreadID
+	domains         dialogDomain
+	key             func(Model) any
+	items           func(Model) []dialog.Item[intent]
+	typed           func(Model, string) []dialog.Item[intent]
+	note            func(Model) string
+	empty           string
+	tabs            func(Model) ([]dialog.Tab, string)
+	actions         func(Model) []dialog.Action[intent]
 }
 
 func (s listSource) gated() bool {
@@ -324,12 +334,14 @@ func (m Model) openListWithItems(title string, width int, source listSource, ite
 	snap := m
 	snap.dialogs = nil
 	cfg := dialog.SelectConfig[intent]{
-		Palette: m.palette,
-		Title:   title,
-		Width:   width,
-		Items:   items,
-		Empty:   source.empty,
-		Actions: actions,
+		Palette:         m.palette,
+		Title:           title,
+		Width:           width,
+		Items:           items,
+		Empty:           source.empty,
+		Actions:         actions,
+		MultiSelect:     source.multiSelect,
+		MultiSelectTabs: source.multiSelectTabs,
 	}
 	if source.typed != nil {
 		typed := source.typed

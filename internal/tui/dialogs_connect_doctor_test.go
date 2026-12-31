@@ -136,8 +136,57 @@ func TestConnectSlashAliasesOpenConnectDialog(t *testing.T) {
 	}
 }
 
+func TestLogoutNeedsConfirmationForTheChosenProvider(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	var signedOut []domain.ProviderInstanceID
+	fb.logoutFn = func(id domain.ProviderInstanceID) (provider.LogoutResult, error) {
+		signedOut = append(signedOut, id)
+		return provider.LogoutResult{LoggedOut: true}, nil
+	}
+	m := bootModel(t, fb, 40, 16)
+	defer m.Close()
+	m = sendKey(t, typeText(t, m, "/login"), press(tea.KeyEnter))
+	m = typeText(t, m, "acp-local")
+	logout := press('l', tea.ModCtrl)
+	m = sendKey(t, m, logout)
+	assertScreen(t, m, []string{"Sign out", "acp-local", "Cancel"}, nil)
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if len(signedOut) != 0 {
+		t.Fatalf("default action signed out of %v", signedOut)
+	}
+	m = sendKey(t, m, logout)
+	m = sendKey(t, m, press(tea.KeyDown))
+	sendKey(t, m, press(tea.KeyEnter))
+	if !slices.Equal(signedOut, []domain.ProviderInstanceID{"acp-local"}) {
+		t.Fatalf("expected only the confirmed account to sign out, got %v", signedOut)
+	}
+}
+
 func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T) {
 	t.Parallel()
+
+	t.Run("a successful CLI login makes the first draft usable", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		for i := range fb.providers {
+			fb.providers[i].Available = false
+		}
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{InstanceID: id, Mode: "cli", Command: "codex", Args: []string{"login"}}, nil
+		}
+		m := bootWithOptions(t, fb, 100, 30)
+		defer m.Close()
+		m.execProcess = func(_ *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			fb.providers[1].Available = true
+			return func() tea.Msg { return cb(nil) }
+		}
+		m = sendKey(t, typeText(t, m, "/login codex"), press(tea.KeyEnter))
+		sendKey(t, typeText(t, m, "Review the build"), press(tea.KeyEnter))
+		if len(fb.createdInputs) != 1 || fb.createdInputs[0].ModelSelection.InstanceID != "codex" {
+			t.Fatalf("expected first prompt to use the newly available provider, got %+v", fb.createdInputs)
+		}
+	})
 
 	t.Run("cli login runs via execProcess with isolated env", func(t *testing.T) {
 		t.Parallel()
@@ -320,6 +369,101 @@ func TestLoginDialogCLIFlowACPMultiMethodPickerAndPostInstallSignIn(t *testing.T
 			t.Fatalf("expected confirmed terminal-auth command 'gh auth login --web', got %q", executedCmd)
 		}
 		assertScreen(t, m, []string{"Finished sign-in for acp-local"}, nil)
+	})
+
+	t.Run("pi login shows guidance before launching interactive cli and refreshes models on exit", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.providers = append(fb.providers, provider.ProbeResult{
+			InstanceID:  "pi",
+			Driver:      domain.DriverPi,
+			DisplayName: "Pi",
+			Installed:   true,
+			Available:   false,
+		})
+		fb.prepareLoginFn = func(id domain.ProviderInstanceID) (provider.LoginPlan, error) {
+			return provider.LoginPlan{
+				InstanceID:  id,
+				Driver:      domain.DriverPi,
+				DisplayName: "Pi",
+				Mode:        "cli",
+				Command:     "pi",
+				Env:         []string{"PI_SAFE_VAR=1"},
+				Guidance:    "Opening Pi interactively. Complete sign-in inside Pi, then exit to return to xocode.",
+			}, nil
+		}
+		var capturedCmd string
+		var capturedEnv []string
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+		m.execProcess = func(c *exec.Cmd, cb tea.ExecCallback) tea.Cmd {
+			capturedCmd = strings.Join(c.Args, " ")
+			capturedEnv = c.Env
+			fb.providers[len(fb.providers)-1].Available = true
+			return func() tea.Msg { return cb(nil) }
+		}
+
+		m = typeText(t, m, "/login pi")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if capturedCmd != "" {
+			t.Fatalf("expected guidance dialog before launching pi, already ran %q", capturedCmd)
+		}
+		assertScreen(t, m, []string{"Sign in to Pi", "Opening Pi interactively", "Continue", "Cancel"}, nil)
+
+		m = sendKey(t, m, press(tea.KeyEnter))
+		if capturedCmd != "pi" {
+			t.Fatalf("expected exec command 'pi', got %q", capturedCmd)
+		}
+		foundEnv := false
+		for _, entry := range capturedEnv {
+			if entry == "PI_SAFE_VAR=1" {
+				foundEnv = true
+				break
+			}
+		}
+		if !foundEnv {
+			t.Fatalf("expected sanitized PI_SAFE_VAR in exec env")
+		}
+		assertScreen(t, m, []string{"Finished sign-in for pi"}, nil)
+	})
+
+	t.Run("pi logout shows actionable guidance instead of an error", func(t *testing.T) {
+		t.Parallel()
+		fb := newFakeBackend()
+		fb.providers = []provider.ProbeResult{
+			{
+				InstanceID:  "pi",
+				Driver:      domain.DriverPi,
+				DisplayName: "Pi",
+				Installed:   true,
+				Available:   true,
+			},
+		}
+		fb.logoutFn = func(id domain.ProviderInstanceID) (provider.LogoutResult, error) {
+			return provider.LogoutResult{
+				LoggedOut: false,
+				Guidance:  `Pi manages credentials inside its own CLI or via configured secret_env values. Run "pi" to sign out or switch accounts, or update secret_env in config.toml.`,
+				Probe: provider.ProbeResult{
+					InstanceID:  id,
+					Driver:      domain.DriverPi,
+					DisplayName: "Pi",
+					Installed:   true,
+					Available:   true,
+				},
+			}, nil
+		}
+		m := bootModel(t, fb, 120, 36)
+		defer m.Close()
+
+		m = typeText(t, m, "/login")
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"Sign in to provider", "Pi"}, nil)
+
+		m = sendKey(t, m, press('l', tea.ModCtrl))
+		assertScreen(t, m, []string{"Sign out", "pi", "Cancel"}, nil)
+		m = sendKey(t, m, press(tea.KeyDown))
+		m = sendKey(t, m, press(tea.KeyEnter))
+		assertScreen(t, m, []string{"secret_env"}, []string{"Sign out failed"})
 	})
 }
 
@@ -744,6 +888,21 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 			PrunedToolItems:  3,
 			BytesSaved:       1024,
 		},
+		LastWorktreeCleanup: &DoctorWorktreeCleanupSummary{
+			RanAt:          time.Date(2026, 4, 1, 12, 5, 0, 0, time.UTC),
+			Evaluated:      3,
+			Enqueued:       1,
+			OrphansFound:   2,
+			OrphansCleaned: 1,
+			Orphans: []DoctorOrphanWorktree{
+				{Path: "/tmp/wt/thr_clean", Cleaned: true},
+				{Path: "/tmp/wt/thr_ignored", Cleaned: false, Reason: "contains gitignored files"},
+			},
+		},
+		Fix: DoctorFixSummary{
+			CleanedOrphanWorktrees: 1,
+			SkippedOrphanWorktrees: 1,
+		},
 	}
 
 	m := bootModel(t, fb, 120, 44)
@@ -759,6 +918,9 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 		"attention needed",
 		"4 queue items, 3 tool outputs",
 		"bytes saved",
+		"Worktree cleanup",
+		"/tmp/wt/thr_ignored",
+		"contains gitignored files",
 	}, []string{"VACUUM", "Orphan refs", "Pruned outbox", "Pruned refs", "outbox=", "toolItems="})
 
 	m = sendKey(t, m, press('f'))
@@ -766,6 +928,69 @@ func TestDoctorDialogUnhealthyFirstRunHostWarningsAndPostFixToast(t *testing.T) 
 		"Maintenance finished, but health issues remain",
 		"Database compacted",
 	}, []string{"Maintenance fixes applied", "VACUUM"})
+
+	m = sendKey(t, m, press(tea.KeyPgDown))
+	assertScreen(t, m, []string{
+		"Cleaned orphans",
+		"Skipped orphans",
+	}, nil)
+}
+
+func TestDoctorDialogRendersTailscaleServeSection(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.doctorReport = DoctorReport{
+		ConfigPath:     "/home/user/.xocode/config.toml",
+		DBPath:         "/home/user/.xocode/xocode.db",
+		DBSizeBytes:    16384,
+		IntegrityCheck: "ok",
+		Healthy:        false,
+		HealthIssues: []string{
+			"Tailscale Serve degraded: Tailscale Serve: HTTPS port 443 is now owned by another live service. Restart xocode with --tailscale-serve-port <port> or free the conflicting route",
+		},
+		Git: DoctorGitStatus{
+			Available: true,
+			Version:   "2.45.0",
+			Path:      "/usr/bin/git",
+		},
+		TailscaleServe: &DoctorTailscaleServeStatus{
+			Enabled:       true,
+			Status:        "degraded",
+			PublicURL:     "https://devbox.tailnet.ts.net",
+			ServePort:     443,
+			RouteHolder:   "other",
+			LastCheckAt:   time.Date(2026, 4, 2, 15, 4, 5, 0, time.UTC),
+			LastHealthyAt: time.Date(2026, 4, 2, 14, 0, 0, 0, time.UTC),
+			LastError:     "Tailscale Serve: HTTPS port 443 is now owned by another live service. Restart xocode with --tailscale-serve-port <port> or free the conflicting route",
+			LastErrorCode: "tailscale_serve_port_conflict",
+		},
+		Providers: []DoctorProviderSummary{
+			{
+				InstanceID:  "claude",
+				Driver:      domain.DriverClaude,
+				DisplayName: "Claude",
+				Enabled:     true,
+				Installed:   true,
+				Available:   true,
+			},
+		},
+	}
+
+	m := bootModel(t, fb, 120, 44)
+	defer m.Close()
+
+	m = typeText(t, m, "/doctor")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{
+		"Tailscale Serve",
+		"degraded",
+		"https://devbox.tailnet.ts.net",
+		"443",
+		"other",
+		"2026-04-02T15:04:05Z",
+		"--tailscale-serve-port",
+	}, nil)
 }
 
 func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {
@@ -795,4 +1020,86 @@ func TestModelPickerRecoveryActionsForUnavailableProvider(t *testing.T) {
 
 	m = sendKey(t, m, press('c', tea.ModAlt))
 	assertScreen(t, m, []string{"Connect provider", "Demo Agent"}, nil)
+}
+
+func TestDoctorDialogDisplaysProviderCompatibilityAndRemediation(t *testing.T) {
+	t.Parallel()
+
+	section := doctorProvidersSection(DoctorReport{
+		Providers: []DoctorProviderSummary{
+			{
+				InstanceID:         "claude",
+				Driver:             domain.DriverClaude,
+				DisplayName:        "Claude Code",
+				Enabled:            true,
+				Installed:          true,
+				Available:          false,
+				Version:            "0.5.0 (Claude Code)",
+				Compatibility:      provider.CompatibilityUnsupported,
+				PolicyDetail:       "Claude CLI 0.5.0 is unsupported",
+				Remediation:        "Run `xocode provider upgrade claude` to upgrade.",
+				PackageManagerHint: "Homebrew install detected; run `brew update && brew upgrade claude-code`.",
+			},
+		},
+	})
+	if len(section.rows) == 0 {
+		t.Fatal("expected provider rows in doctor section")
+	}
+	got := section.rows[0].value
+	for _, want := range []string{"unsupported", "Claude CLI 0.5.0 is unsupported", "xocode provider upgrade claude"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected %q in TUI doctor provider row %q", want, got)
+		}
+	}
+}
+
+func TestDoctorDialogRendersVCSSyncHealth(t *testing.T) {
+	t.Parallel()
+
+	fb := newFakeBackend()
+	fb.doctorReport = DoctorReport{
+		ConfigPath:     "/home/user/.xocode/config.toml",
+		DBPath:         "/home/user/.xocode/xocode.db",
+		IntegrityCheck: "ok",
+		Healthy:        true,
+		Git:            DoctorGitStatus{Available: true, Version: "2.45.0", Path: "/usr/bin/git"},
+		VCS: DoctorVCSStatus{
+			FetchIntervalSeconds: 60,
+			Enabled:              true,
+			TrackedRepos:         2,
+			FailingRepos:         1,
+			Repos: []DoctorVCSRepoHealth{
+				{
+					RepoRoot:           "/workspace/repo-ok",
+					LastFetchSuccessAt: time.Now().UTC(),
+				},
+				{
+					RepoRoot:          "/workspace/repo-broken",
+					FailureStreak:     3,
+					LastFetchError:    "remote origin unreachable",
+					LastAutoPullError: "fast-forward refused",
+				},
+			},
+		},
+		Providers: []DoctorProviderSummary{
+			{InstanceID: "claude", Driver: domain.DriverClaude, DisplayName: "Claude", Enabled: true, Installed: true, Available: true},
+		},
+	}
+
+	m := bootModel(t, fb, 120, 44)
+	defer m.Close()
+
+	m = typeText(t, m, "/doctor")
+	m = sendKey(t, m, press(tea.KeyEnter))
+	assertScreen(t, m, []string{
+		"VCS sync",
+		"enabled (60s interval)",
+		"2 (1 failing)",
+		"repo-ok",
+		"fetch ok",
+		"repo-broken",
+		"fetch failing (streak 3)",
+		"remote origin unreachable",
+		"fast-forward refused",
+	}, nil)
 }

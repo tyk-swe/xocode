@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,16 @@ func (a *App) StartLabeledWorkflow(ctx context.Context, projectID domain.Project
 	}
 	if !found {
 		return domain.WorkflowRun{}, fmt.Errorf("workflow definition %q not found (searched %s/workflows and %s/.xocode/workflows)", name, home, project.WorkspaceRoot)
+	}
+	defaultRuntimeMode := a.Config().Defaults.RuntimeMode
+	for _, step := range def.Steps {
+		if step.Type != workflow.StepTypeAgent {
+			continue
+		}
+		effectiveRuntimeMode := cmp.Or(step.RuntimeMode, defaultRuntimeMode, domain.DefaultRuntimeMode)
+		if err := checkPairingScopeRuntimeMode(ctx, effectiveRuntimeMode); err != nil {
+			return domain.WorkflowRun{}, err
+		}
 	}
 	return a.workflows.Start(ctx, labels.Apply(def), project.ID, project.WorkspaceRoot, inputs, dedupeKey)
 }

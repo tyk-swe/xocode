@@ -2,6 +2,8 @@ package checkpoint
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -724,5 +726,157 @@ func TestIsWorktreeDirtySubmodulesNestedReposAndSymlinkBoundary(t *testing.T) {
 	}
 	if status.Dirty() {
 		t.Fatalf("expected symlink pointing outside worktree not to be followed, got %+v", status)
+	}
+}
+
+func TestMultiRepoDiffPopulatesPerFileExpansionMetadata(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	container := t.TempDir()
+	apiRepo := initTestGitRepo(t, filepath.Join(container, "api"), map[string]string{
+		"handler.go": "line1\nline2\nline3\nline4\nline5\n",
+	})
+	webRepo := initTestGitRepo(t, filepath.Join(container, "web"), map[string]string{
+		"app.ts": "w1\nw2\nw3\nw4\nw5\n",
+	})
+
+	wtRoot := filepath.Join(t.TempDir(), "wt")
+	apiWT := filepath.Join(wtRoot, "api")
+	webWT := filepath.Join(wtRoot, "web")
+	if _, err := CreateWorktree(ctx, apiRepo, "", "wt-api-expand", apiWT); err != nil {
+		t.Fatalf("CreateWorktree api: %v", err)
+	}
+	if _, err := CreateWorktree(ctx, webRepo, "", "wt-web-expand", webWT); err != nil {
+		t.Fatalf("CreateWorktree web: %v", err)
+	}
+
+	targets := []RepoTarget{
+		{Name: "api", Dir: apiWT},
+		{Name: "web", Dir: webWT},
+	}
+	store := NewStore()
+	baseRef, err := RefName("thr_multi_expand", 0)
+	if err != nil {
+		t.Fatalf("RefName base: %v", err)
+	}
+	if _, err := store.CaptureMulti(ctx, targets, "thr_multi_expand", 0, "", false); err != nil {
+		t.Fatalf("CaptureMulti baseline: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(apiWT, "handler.go"), []byte("line1\nline2\nline3_cp1\nline4\nline5\n"), 0o644); err != nil {
+		t.Fatalf("write api handler.go: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(webWT, "app.ts"), []byte("w1\nw2\nw3_cp1\nw4\nw5\n"), 0o644); err != nil {
+		t.Fatalf("write web app.ts: %v", err)
+	}
+
+	turnRef, err := RefName("thr_multi_expand", 1)
+	if err != nil {
+		t.Fatalf("RefName turn: %v", err)
+	}
+	if _, err := store.CaptureMulti(ctx, targets, "thr_multi_expand", 1, baseRef, false); err != nil {
+		t.Fatalf("CaptureMulti turn 1: %v", err)
+	}
+
+	cpDiff, err := store.DiffRefsMulti(ctx, targets, baseRef, turnRef)
+	if err != nil {
+		t.Fatalf("DiffRefsMulti: %v", err)
+	}
+	if len(cpDiff.Files) != 2 {
+		t.Fatalf("DiffRefsMulti files = %+v, want 2 files", cpDiff.Files)
+	}
+	for _, f := range cpDiff.Files {
+		if f.RepoDir == "" || f.RepoPath == "" || f.ContentRef == "" {
+			t.Fatalf("DiffRefsMulti missing expansion metadata on %+v", f)
+		}
+		contents, err := ReadDiffFileContents(ctx, f.RepoDir, f.ContentRef, f.RepoPath)
+		if err != nil {
+			t.Fatalf("ReadDiffFileContents(%s) failed: %v", f.Path, err)
+		}
+		if len(contents.Lines) != 5 {
+			t.Fatalf("ReadDiffFileContents(%s) lines = %v, want 5 lines", f.Path, contents.Lines)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(apiWT, "handler.go"), []byte("line1\nline2\nline3_working\nline4\nline5\n"), 0o644); err != nil {
+		t.Fatalf("write working api handler.go: %v", err)
+	}
+	uncDiff, err := UncommittedDiffMulti(ctx, targets)
+	if err != nil {
+		t.Fatalf("UncommittedDiffMulti: %v", err)
+	}
+	if len(uncDiff.Files) != 2 {
+		t.Fatalf("UncommittedDiffMulti files = %+v, want 2 files", uncDiff.Files)
+	}
+	if _, err := ReadDiffFileContents(ctx, container, "WORKING", uncDiff.Files[0].Path); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("expected non-git container path to fail with ErrNotGitRepo, got %v", err)
+	}
+	for _, f := range uncDiff.Files {
+		if f.RepoDir == "" || f.RepoPath == "" || f.ContentRef != "WORKING" {
+			t.Fatalf("UncommittedDiffMulti unexpected expansion metadata on %+v", f)
+		}
+		contents, err := ReadDiffFileContents(ctx, f.RepoDir, f.ContentRef, f.RepoPath)
+		if err != nil {
+			t.Fatalf("ReadDiffFileContents(WORKING, %s) failed: %v", f.Path, err)
+		}
+		if f.Path == "api/handler.go" && (len(contents.Lines) < 3 || contents.Lines[2] != "line3_working") {
+			t.Fatalf("expected working-tree content for api/handler.go, got %v", contents.Lines)
+		}
+	}
+}
+
+func TestIsWorktreeDirtyPrunesLargeIgnoredDirAndNegatedRules(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	repo := initTestGitRepo(t, filepath.Join(t.TempDir(), "large-ignored-repo"), map[string]string{
+		".gitignore": "node_modules/\nbuild/*\n!build/keep/\n",
+		"main.go":    "package main\n",
+	})
+
+	for dirIdx := range 100 {
+		pkgDir := filepath.Join(repo, "node_modules", fmt.Sprintf("pkg-%03d", dirIdx))
+		if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", pkgDir, err)
+		}
+		for fileIdx := range 1005 {
+			f, err := os.Create(filepath.Join(pkgDir, fmt.Sprintf("f_%04d.js", fileIdx)))
+			if err != nil {
+				t.Fatalf("create ignored file: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatalf("close ignored file: %v", err)
+			}
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Join(repo, "build", "ignored-out"), 0o755); err != nil {
+		t.Fatalf("mkdir build/ignored-out: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "build", "ignored-out", "artifact.bin"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write build/ignored-out/artifact.bin: %v", err)
+	}
+
+	status, err := IsWorktreeDirty(ctx, repo)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty with >%d ignored files: %v", maxNestedRepoWalkEntries, err)
+	}
+	if status.Dirty() {
+		t.Fatalf("expected clean worktree with only ignored files, got %+v", status)
+	}
+
+	nestedRepo := initTestGitRepo(t, filepath.Join(repo, "build", "keep", "nested-repo"), map[string]string{
+		"nested.txt": "hello\n",
+	})
+	status, err = IsWorktreeDirty(ctx, repo)
+	if err != nil {
+		t.Fatalf("IsWorktreeDirty with unignored nested repo: %v", err)
+	}
+	if !status.Dirty() || len(status.NestedRepos) != 1 || status.NestedRepos[0] != "build/keep/nested-repo" {
+		t.Fatalf("expected unignored nested repo under negated gitignore rule, got %+v", status)
+	}
+	if err := os.RemoveAll(nestedRepo); err != nil {
+		t.Fatalf("remove nested repo: %v", err)
 	}
 }

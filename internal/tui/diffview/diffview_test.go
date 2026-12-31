@@ -282,6 +282,39 @@ func TestSplitLayoutPairsChangesAndFallsBackWhenNarrow(t *testing.T) {
 	}
 }
 
+func TestSplitFeedbackUsesTheClickedOrSearchedSide(t *testing.T) {
+	t.Parallel()
+	diff := checkpoint.DiffResult{Patch: patch("m.go", "@@ -9,4 +19,4 @@\n keep\n-old_one\n-old_two\n+new_one\n+new_two\n tail\n")}
+	split, _ := view(t, diff, 130, 20).Key("S")
+	expect := func(v View, side, code string, start int) {
+		t.Helper()
+		sel, err := v.Selection()
+		if err != nil || sel.Side != side || sel.Code != code || sel.Start != start {
+			t.Fatalf("wanted %s line %d with %q, got %+v, err=%v", side, start, code, sel, err)
+		}
+	}
+	left := split.Click(50, 3)
+	expect(left, "old", "old_one", 10)
+	expect(left.Click(50, 4), "old", "old_one\nold_two", 10)
+	narrow := left.Click(50, 4).Resize(72, 6)
+	expect(narrow, "old", "old_one\nold_two", 10)
+	expect(narrow.Resize(130, 20), "old", "old_one\nold_two", 10)
+	expect(split.Click(104, 4).Resize(72, 6), "new", "new_two", 21)
+	expect(split.Click(50, 2).Resize(72, 6), "old", "keep", 9)
+	expect(split.Click(104, 2).Click(104, 4).Resize(72, 6), "new", "keep\nnew_one\nnew_two", 19)
+	expect(left.Click(104, 3), "new", "new_one", 20)
+	removed, _ := split.Search("old_two").Key("v")
+	expect(removed, "old", "old_two", 11)
+	added, _ := split.Search("new_two").Key("v")
+	expect(added, "new", "new_two", 21)
+
+	long := strings.Repeat("removed ", 12) + "end"
+	wrapped, _ := view(t, checkpoint.DiffResult{Patch: patch("m.go", "@@ -1 +1 @@\n-"+long+"\n+short\n")}, 90, 12).Key("S")
+	continued, _ := wrapped.Key("j")
+	selected, _ := continued.Key("v")
+	expect(selected, "old", long, 1)
+}
+
 func TestCrossFileSearchHighlightsAndRevealsMatchesInSingleMode(t *testing.T) {
 	t.Parallel()
 	diff := checkpoint.DiffResult{
@@ -658,6 +691,138 @@ func TestContextExpansionDisabledForBinaryTruncatedDeletedAndSnippets(t *testing
 		if target := v.ExpandTarget(); target.CanExpand {
 			t.Errorf("%s: expected CanExpand=false, got %+v", tc.name, target)
 		}
+	}
+}
+
+func TestWithFilesPreservesExpansionsCursorAndScrollOnUnchangedFiles(t *testing.T) {
+	t.Parallel()
+	fullLines := make([]string, 30)
+	for i := range fullLines {
+		fullLines[i] = fmt.Sprintf("second_ctx_%02d", i+1)
+	}
+	fullLines[9] = "changed_ten_new"
+
+	baseDiff := checkpoint.DiffResult{
+		ToCommit: "commit_1",
+		Patch: patch("first.go", "@@ -1,3 +1,3 @@\n a1\n-a2\n+A2\n a3\n") +
+			patch("second.go", "@@ -9,3 +9,3 @@\n second_ctx_09\n-changed_ten_old\n+changed_ten_new\n second_ctx_11\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "first.go", RepoDir: "/repo", RepoPath: "first.go", ContentRef: "commit_1", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+			{Path: "second.go", RepoDir: "/repo", RepoPath: "second.go", ContentRef: "commit_1", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+		},
+	}
+
+	v := view(t, baseDiff, 100, 14)
+	v = v.SelectFile(1)
+	v = v.WithFileLines(1, fullLines)
+	v, _ = v.Key("j")
+	v, _ = v.Key("j")
+	v, ok := v.Key("x")
+	if !ok {
+		t.Fatal("expected x to expand second.go")
+	}
+	beforePath, beforeLine, beforeOK := v.Target()
+	if !beforeOK || beforePath != "second.go" {
+		t.Fatalf("Target before refresh = (%q, %d, %v), want second.go", beforePath, beforeLine, beforeOK)
+	}
+	beforeOffset := v.offset
+
+	refreshedDiff := checkpoint.DiffResult{
+		ToCommit: "commit_1",
+		Patch: patch("aaa.go", "@@ -1,2 +1,2 @@\n-old\n+new\n tail\n") +
+			baseDiff.Patch,
+		Files: []checkpoint.FileDiffStat{
+			{Path: "aaa.go", RepoDir: "/repo", RepoPath: "aaa.go", ContentRef: "commit_1", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+			baseDiff.Files[0],
+			baseDiff.Files[1],
+		},
+	}
+	refreshedFiles, err := Files(refreshedDiff)
+	if err != nil {
+		t.Fatalf("Files(refreshedDiff): %v", err)
+	}
+	v = v.WithFiles(refreshedFiles)
+
+	if reloads := v.FilesNeedingReload(); len(reloads) != 0 {
+		t.Fatalf("expected no reloads for unchanged expanded file, got %+v", reloads)
+	}
+	target := v.ExpandTarget()
+	if !target.HasLines || target.FilePath != "second.go" || target.RepoDir != "/repo" || target.RepoPath != "second.go" || target.ContentRef != "commit_1" {
+		t.Fatalf("ExpandTarget after refresh = %+v, want preserved lines and metadata for second.go", target)
+	}
+	afterPath, afterLine, afterOK := v.Target()
+	if !afterOK || afterPath != beforePath || afterLine != beforeLine {
+		t.Fatalf("Target after refresh = (%q, %d, %v), want (%q, %d, true)", afterPath, afterLine, afterOK, beforePath, beforeLine)
+	}
+	if v.offset < beforeOffset {
+		t.Fatalf("expected scroll offset to track shifted row (>= %d), got %d", beforeOffset, v.offset)
+	}
+	plain := strings.Join(rows(v), "\n")
+	if !strings.Contains(plain, "second_ctx_01") {
+		t.Fatalf("expected expanded context to remain visible after WithFiles:\n%s", plain)
+	}
+}
+
+func TestWithFilesInvalidatesStaleLinesAndReappliesOnReload(t *testing.T) {
+	t.Parallel()
+	v1Lines := make([]string, 35)
+	v2Lines := make([]string, 35)
+	for i := range v1Lines {
+		v1Lines[i] = fmt.Sprintf("v1_line_%02d", i+1)
+		v2Lines[i] = fmt.Sprintf("v2_line_%02d", i+1)
+	}
+	v1Lines[9] = "changed_ten_new"
+	v2Lines[9] = "changed_ten_new"
+	v2Lines[29] = "added_thirty_new"
+
+	diffV1 := checkpoint.DiffResult{
+		ToRef: "WORKING",
+		Patch: patch("api/sample.go", "@@ -9,3 +9,3 @@\n v1_line_09\n-changed_ten_old\n+changed_ten_new\n v1_line_11\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "api/sample.go", RepoDir: "/repos/api", RepoPath: "sample.go", ContentRef: "WORKING", Status: checkpoint.FileModified, Insertions: 1, Deletions: 1},
+		},
+	}
+	v := view(t, diffV1, 100, 40)
+	v = v.WithFileLines(0, v1Lines)
+	v, ok := v.Key("x")
+	if !ok {
+		t.Fatal("expected x to expand api/sample.go")
+	}
+
+	diffV2 := checkpoint.DiffResult{
+		ToRef: "WORKING",
+		Patch: patch("api/sample.go",
+			"@@ -9,3 +9,3 @@\n v2_line_09\n-changed_ten_old\n+changed_ten_new\n v2_line_11\n"+
+				"@@ -29,3 +29,3 @@\n v2_line_29\n-added_thirty_old\n+added_thirty_new\n v2_line_31\n"),
+		Files: []checkpoint.FileDiffStat{
+			{Path: "api/sample.go", RepoDir: "/repos/api", RepoPath: "sample.go", ContentRef: "WORKING", Status: checkpoint.FileModified, Insertions: 2, Deletions: 2},
+		},
+	}
+	filesV2, err := Files(diffV2)
+	if err != nil {
+		t.Fatalf("Files(diffV2): %v", err)
+	}
+	v = v.WithFiles(filesV2)
+	if v.ExpandTarget().HasLines {
+		t.Fatal("expected stale FullLines to be invalidated when patch changes")
+	}
+	reloads := v.FilesNeedingReload()
+	if len(reloads) != 1 || reloads[0].FilePath != "api/sample.go" || reloads[0].RepoDir != "/repos/api" || reloads[0].RepoPath != "sample.go" || reloads[0].ContentRef != "WORKING" {
+		t.Fatalf("FilesNeedingReload = %+v, want api/sample.go", reloads)
+	}
+
+	v = v.WithReloadedFileLines(0, v2Lines)
+	if len(v.FilesNeedingReload()) != 0 {
+		t.Fatal("expected FilesNeedingReload to clear after WithReloadedFileLines")
+	}
+	plain := strings.Join(rows(v), "\n")
+	for _, want := range []string{"v2_line_01", "v2_line_20", "added_thirty_new"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected %q after reloading expanded file:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "v1_line_01") {
+		t.Fatalf("stale v1 lines leaked after reload:\n%s", plain)
 	}
 }
 

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -41,10 +42,13 @@ func (m Model) openLogin(rawArg string) (Model, tea.Cmd) {
 			if key == "" {
 				return m, nil
 			}
-			return m, tea.Batch(
-				m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
-				m.logoutProviderCmd(domain.ProviderInstanceID(key)),
-			)
+			message := "Sign out of " + key + "? This may also sign you out of the provider's CLI."
+			return m.confirmDestructive("Sign out", message, "Sign out", func(m Model) (Model, tea.Cmd) {
+				return m, tea.Batch(
+					m.setToast(toastInfo, fmt.Sprintf("Signing out of %s…", key)),
+					m.logoutProviderCmd(domain.ProviderInstanceID(key)),
+				)
+			})
 		}),
 		modelAction(keymap.DialogConnect, "connect", func(m Model) (Model, tea.Cmd) {
 			return m.popDialog().openConnect()
@@ -148,6 +152,9 @@ func (m Model) applyProviderLoginPlan(msg providerLoginPlanMsg) (Model, tea.Cmd)
 
 	switch msg.plan.Mode {
 	case "cli":
+		if strings.TrimSpace(msg.plan.Guidance) != "" {
+			return m.confirmInteractiveLoginGuidance(msg.instanceID, msg.plan), nil
+		}
 		return m.runProviderLoginExec(msg.instanceID, msg.plan.Command, msg.plan.Args, msg.plan.Env, msg.plan.Dir)
 	case "acp":
 		if len(msg.plan.AuthMethods) > 1 {
@@ -229,6 +236,23 @@ func (m Model) selectAuthMethod(instanceID domain.ProviderInstanceID, method pro
 		m.setToast(toastInfo, fmt.Sprintf("Authenticating %s via %s…", instanceID, cmp.Or(method.Name, method.ID))),
 		m.authenticateProviderCmd(instanceID, method.ID, true),
 	)
+}
+
+func (m Model) confirmInteractiveLoginGuidance(instanceID domain.ProviderInstanceID, plan provider.LoginPlan) Model {
+	title := fmt.Sprintf("Sign in to %s", cmp.Or(strings.TrimSpace(plan.DisplayName), string(instanceID)))
+	commandDisplay := formatAuthCommand(plan.Command, plan.Args)
+	body := fmt.Sprintf("%s\n\nCommand:\n  %s", strings.TrimSpace(plan.Guidance), commandDisplay)
+	confirm := dialog.NewConfirm(m.palette, title, body, dialog.Medium, []dialog.ConfirmOption[intent]{
+		{
+			Label: "Continue",
+			Hint:  "enter",
+			Intent: func(m Model) (Model, tea.Cmd) {
+				return m.runProviderLoginExec(instanceID, plan.Command, plan.Args, plan.Env, plan.Dir)
+			},
+		},
+		{Label: "Cancel", Hint: "esc", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
+	})
+	return m.pushDialog(confirm)
 }
 
 func (m Model) confirmTerminalAuth(instanceID domain.ProviderInstanceID, method provider.AuthMethodInfo) Model {
@@ -313,13 +337,14 @@ func (m Model) applyProviderLoginExecFinished(msg providerLoginExecFinishedMsg) 
 			m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Sign in exited with error (%s)", msg.instanceID), msg.err)),
 		)
 	}
-	m.discoveringModels = true
-	m.bumpDomain(domainProviders)
-	return m, tea.Batch(
-		m.loadProvidersCmd(),
-		m.discoverModelsCmd(),
-		m.setToast(toastSuccess, fmt.Sprintf("Finished sign-in for %s", msg.instanceID)),
-	)
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		probe, err := b.ProbeProvider(ctx, msg.instanceID)
+		result := provider.AuthResult{}
+		if probe.Available {
+			result.Message = fmt.Sprintf("Finished sign-in for %s", msg.instanceID)
+		}
+		return providerAuthFinishedMsg{instanceID: msg.instanceID, result: result, probe: probe, err: err}
+	})
 }
 
 func (m Model) applyProviderAuthFinished(msg providerAuthFinishedMsg) (Model, tea.Cmd) {
@@ -375,8 +400,16 @@ func (m Model) applyProviderLogoutFinished(msg providerLogoutFinishedMsg) (Model
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext(fmt.Sprintf("Sign out failed (%s)", msg.instanceID), msg.err))
 	}
-	if msg.probe.InstanceID != "" {
-		m.upsertProvider(msg.probe)
+	if msg.result.Probe.InstanceID != "" {
+		m.upsertProvider(msg.result.Probe)
+	}
+	if guidance := strings.TrimSpace(msg.result.Guidance); guidance != "" {
+		m.login.err = guidance
+		m.bumpDomain(domainLogin)
+		return m, tea.Batch(
+			m.loadProvidersCmd(),
+			m.setToast(toastInfo, guidance),
+		)
 	}
 	return m, tea.Batch(
 		m.loadProvidersCmd(),

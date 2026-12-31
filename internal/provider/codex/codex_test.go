@@ -3572,3 +3572,47 @@ func TestCodexRequirementsCapPreventsTurnSandboxEscalation(t *testing.T) {
 		}
 	})
 }
+
+func TestCodexOpenSessionGatesIncompatibleCLIVersions(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		version string
+	}{
+		{name: "unsupported version fails fast", version: "codex-cli 0.10.0"},
+		{name: "broken version fails fast", version: "codex-cli 0.98.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := NewAdapter(Config{
+				Binary:    exe,
+				Args:      []string{"-test.run=TestHelperProcess", "--", "app-server"},
+				ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+				Env:       append(os.Environ(), "GO_WANT_CODEX_HELPER=1", "XOCODE_CODEX_FAKE_VERSION="+tc.version),
+			})
+			sess, openErr := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+				ThreadID: domain.NewThreadID(),
+				RuntimePolicy: provider.RuntimePolicy{
+					Cwd: t.TempDir(),
+				},
+			})
+			if openErr == nil {
+				_ = sess.Close(context.Background())
+				t.Fatalf("expected OpenSession error for version %q", tc.version)
+			}
+			var adapterErr *provider.AdapterError
+			if !errors.As(openErr, &adapterErr) || adapterErr.Code != provider.FailureIncompatibleCLIVersion || !adapterErr.RefusedBeforePrompt {
+				t.Fatalf("expected incompatible_cli_version AdapterError with RefusedBeforePrompt, got %#v", openErr)
+			}
+			if !strings.Contains(openErr.Error(), "xocode provider upgrade codex") {
+				t.Fatalf("expected upgrade guidance in error, got %q", openErr.Error())
+			}
+		})
+	}
+}

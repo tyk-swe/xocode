@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -453,5 +454,99 @@ done
 	}
 	if relProj.Thread.WorktreePath != wantSubDir {
 		t.Fatalf("relative --cwd WorktreePath = %q, want %q", relProj.Thread.WorktreePath, wantSubDir)
+	}
+}
+
+func TestCLIMultiProviderSessionsAndImport(t *testing.T) {
+	home := t.TempDir()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_SYSTEM=/dev/null",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	claudeDir := t.TempDir()
+	claudeSlug := filepath.Join(claudeDir, "projects", "-cli-demo")
+	if err := os.MkdirAll(claudeSlug, 0o755); err != nil {
+		t.Fatalf("mkdir claude slug: %v", err)
+	}
+	repoJSON, _ := json.Marshal(repoDir)
+	claudeBody := `{"type":"summary","summary":"Claude CLI Refactor","sessionId":"claude-cli-1","cwd":` + string(repoJSON) + `,"timestamp":"2026-05-01T10:00:00Z"}` + "\n" +
+		`{"type":"user","sessionId":"claude-cli-1","cwd":` + string(repoJSON) + `,"timestamp":"2026-05-01T10:00:01Z","message":{"role":"user","content":"Refactor CLI"}}` + "\n" +
+		`{"type":"assistant","sessionId":"claude-cli-1","cwd":` + string(repoJSON) + `,"timestamp":"2026-05-01T10:00:05Z","message":{"role":"assistant","content":[{"type":"text","text":"Done refactoring CLI."}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(claudeSlug, "claude-cli-1.jsonl"), []byte(claudeBody), 0o600); err != nil {
+		t.Fatalf("write claude transcript: %v", err)
+	}
+
+	codexDir := t.TempDir()
+	codexDay := filepath.Join(codexDir, "sessions", "2026", "05", "02")
+	if err := os.MkdirAll(codexDay, 0o755); err != nil {
+		t.Fatalf("mkdir codex day: %v", err)
+	}
+	codexBody := `{"timestamp":"2026-05-02T11:00:00Z","type":"session_meta","payload":{"id":"codex-cli-1","cwd":` + string(repoJSON) + `}}` + "\n" +
+		`{"timestamp":"2026-05-02T11:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex CLI Check"}]}}` + "\n"
+	if err := os.WriteFile(filepath.Join(codexDay, "rollout-codex-cli-1.jsonl"), []byte(codexBody), 0o600); err != nil {
+		t.Fatalf("write codex transcript: %v", err)
+	}
+
+	cfg := config.DefaultConfig(home)
+	cc := cfg.Providers["claude"]
+	cc.ConfigDir = claudeDir
+	cfg.Providers["claude"] = cc
+	xc := cfg.Providers["codex"]
+	xc.ConfigDir = codexDir
+	cfg.Providers["codex"] = xc
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+
+	mustRunCLI(t, home, nil, "project", "add", repoDir, "--title", "MultiRepo")
+
+	tableOut := mustRunCLI(t, home, nil, "thread", "sessions")
+	if !strings.Contains(tableOut, "PROVIDER") || !strings.Contains(tableOut, "MultiRepo") ||
+		!strings.Contains(tableOut, "claude-cli-1") || !strings.Contains(tableOut, "codex-cli-1") {
+		t.Fatalf("unexpected cross-provider sessions table:\n%s", tableOut)
+	}
+
+	importOut := mustRunCLI(t, home, nil, "thread", "import", "claude-cli-1", "--provider", "claude", "--json")
+	var imported struct {
+		ThreadID     domain.ThreadID `json:"threadId"`
+		MessageCount int             `json:"messageCount"`
+		Title        string          `json:"title"`
+	}
+	if err := json.Unmarshal([]byte(importOut), &imported); err != nil {
+		t.Fatalf("unmarshal import output: %v\n%s", err, importOut)
+	}
+	if imported.ThreadID == "" || imported.MessageCount != 2 || imported.Title != "Claude CLI Refactor" {
+		t.Fatalf("unexpected imported result: %+v", imported)
+	}
+
+	reimportOut := mustRunCLI(t, home, nil, "thread", "import", "claude-cli-1", "--provider", "claude", "--json")
+	var reimported struct {
+		ThreadID     domain.ThreadID `json:"threadId"`
+		MessageCount int             `json:"messageCount"`
+	}
+	if err := json.Unmarshal([]byte(reimportOut), &reimported); err != nil {
+		t.Fatalf("unmarshal reimport output: %v\n%s", err, reimportOut)
+	}
+	if reimported.ThreadID != imported.ThreadID || reimported.MessageCount != 2 {
+		t.Fatalf("expected idempotent reimport of thread %s, got %+v", imported.ThreadID, reimported)
 	}
 }

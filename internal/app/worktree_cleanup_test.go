@@ -245,6 +245,49 @@ func TestWorktreeCleanupSweeperOrphanDiscoveryAndSafety(t *testing.T) {
 	waitForWorktreeRemoval(t, userWorktree, false)
 	waitForWorktreeRemoval(t, otherWorktree, false)
 	waitForWorktreeRemoval(t, ignored, false)
+
+	last := a.worktreeCleanup.LastReport()
+	if last == nil || last.RanAt.IsZero() {
+		t.Fatalf("expected LastReport with RanAt after sweep, got %+v", last)
+	}
+	if last.OrphansFound != 6 || last.OrphansCleaned != 1 {
+		t.Fatalf("unexpected LastReport orphan counts: %+v", last)
+	}
+	ignoredCanon, err := checkpoint.CanonicalizePath(ignored)
+	check.NoError(t, err, "canonicalize ignored orphan")
+	foundIgnoredReason := false
+	for _, orphan := range last.Orphans {
+		if orphan.Path == ignoredCanon {
+			if orphan.Cleaned || orphan.Reason != "contains gitignored files" {
+				t.Fatalf("expected ignored orphan reason %q, got %+v", "contains gitignored files", orphan)
+			}
+			foundIgnoredReason = true
+		}
+	}
+	if !foundIgnoredReason {
+		t.Fatalf("expected ignored orphan %s in LastReport: %+v", ignoredCanon, last.Orphans)
+	}
+
+	docReport, err := a.Doctor(ctx, false)
+	check.NoError(t, err, "Doctor(false)")
+	if docReport.LastWorktreeCleanup == nil || docReport.LastWorktreeCleanup.OrphansFound != 6 {
+		t.Fatalf("expected DoctorReport.LastWorktreeCleanup populated, got %+v", docReport.LastWorktreeCleanup)
+	}
+	tuiReport := DoctorReportForTUI(docReport)
+	if tuiReport.LastWorktreeCleanup == nil || len(tuiReport.LastWorktreeCleanup.Orphans) != len(docReport.LastWorktreeCleanup.Orphans) {
+		t.Fatalf("expected DoctorReportForTUI to preserve LastWorktreeCleanup, got %+v", tuiReport.LastWorktreeCleanup)
+	}
+
+	secondCleanOrphan := filepath.Join(worktreeBase, string(domain.NewThreadID()))
+	_, err = checkpoint.CreateWorktree(ctx, repo, "", "orphan-clean-branch-2", secondCleanOrphan)
+	check.NoError(t, err, "CreateWorktree secondCleanOrphan")
+
+	fixReport, err := a.Doctor(ctx, true)
+	check.NoError(t, err, "Doctor(true)")
+	if fixReport.Fix.CleanedOrphanWorktrees != 1 || fixReport.Fix.SkippedOrphanWorktrees != 5 {
+		t.Fatalf("expected Doctor --fix to clean 1 and skip 5 orphans, got %+v", fixReport.Fix)
+	}
+	waitForWorktreeRemoval(t, secondCleanOrphan, true)
 }
 
 func setupWorktreeCleanupSweepFixture(
@@ -418,7 +461,7 @@ func setupWorktreeCleanupSweepFixture(
 		CleanMergedPR: new(true),
 		ProtectDirty:  new(true),
 	}
-	return newWorktreeCleanupSweeper(st, engine, rules)
+	return newWorktreeCleanupSweeper(st, engine, nil, rules)
 }
 
 func TestWorktreeCleanupSweeperSkipsProjectionDecodeForIneligibleThreads(t *testing.T) {
@@ -445,6 +488,160 @@ func TestWorktreeCleanupSweeperSkipsProjectionDecodeForIneligibleThreads(t *test
 	if loads != eligibleCount {
 		t.Fatalf("loaded %d full projections for %d eligible threads", loads, eligibleCount)
 	}
+}
+
+func writeSparseFile(t *testing.T, path string, size int64) {
+	t.Helper()
+	check.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755), "mkdir "+path)
+	f, err := os.Create(path)
+	check.NoError(t, err, "create "+path)
+	check.NoError(t, f.Truncate(size), "truncate "+path)
+	check.NoError(t, f.Close(), "close "+path)
+}
+
+func TestWorktreeCleanupReclaimsRebuildableCachesAndPrunesCoWCache(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	repo := initCleanupTestRepo(t, filepath.Join(t.TempDir(), "repo"))
+	check.NoError(t, os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("node_modules/\n"), 0o644), "write .gitignore")
+	cmd := exec.Command("git", "add", ".gitignore")
+	cmd.Dir = repo
+	check.NoError(t, cmd.Run(), "git add .gitignore")
+	cmd = exec.Command("git", "commit", "-m", "ignore node_modules")
+	cmd.Dir = repo
+	check.NoError(t, cmd.Run(), "git commit .gitignore")
+
+	cfg := config.DefaultConfig(home)
+	cfg.WorktreeCleanup.CleanSettled = new(true)
+	cfg.WorktreeCleanup.ProtectDirty = new(true)
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	a := openSettlementTestApp(t, home)
+	defer func() { _ = a.Close(context.Background()) }()
+
+	project, _, err := a.RegisterProject(ctx, repo, "CacheReclaimRepo")
+	check.NoError(t, err, "RegisterProject")
+	_, err = a.ConfigureProject(ctx, project.ID, ProjectConfigPatch{CleanupEnabled: new(true)})
+	check.NoError(t, err, "ConfigureProject")
+
+	newWTThread := func(title string) domain.ThreadProjection {
+		tp, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+			ProjectID:      project.ID,
+			Title:          title,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+			CreateWorktree: true,
+		})
+		check.NoError(t, err, "CreateThread "+title)
+		return tp
+	}
+
+	const (
+		overThreshold  = checkpoint.RebuildableCacheMinBytes + 1024*1024
+		underThreshold = checkpoint.RebuildableCacheMinBytes - 1024*1024
+	)
+
+	// 1. Kept pinned worktree with a merged PR (kept because pinned) and various cache candidates.
+	keptIdle := newWTThread("kept pinned merged-pr")
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadPinSetCommand{
+		BaseCommand: domain.NewBaseCommand(keptIdle.Thread.ID, domain.CmdThreadPinSet),
+		Pinned:      true,
+	})
+	check.NoError(t, err, "pin keptIdle")
+	merged := domain.PullRequestStateMerged
+	mergedAt := time.Now().UTC().Add(time.Second)
+	check.NoError(t, a.Store().ThreadLinks().UpsertPullRequest(ctx, keptIdle.Thread.ID, domain.ThreadLinkedPullRequest{
+		Host: "github.com", Repository: "owner/repo", Number: 101, State: &merged, MergedAt: &mergedAt,
+	}), "UpsertPullRequest keptIdle")
+
+	largeNodeModules := filepath.Join(keptIdle.Thread.WorktreePath, "node_modules")
+	writeSparseFile(t, filepath.Join(largeNodeModules, "pkg.bin"), overThreshold)
+
+	largeTaggedCache := filepath.Join(keptIdle.Thread.WorktreePath, ".cache-large")
+	check.NoError(t, os.MkdirAll(largeTaggedCache, 0o755), "mkdir largeTaggedCache")
+	check.NoError(t, os.WriteFile(filepath.Join(largeTaggedCache, checkpoint.CacheDirTagFileName), []byte(checkpoint.CacheDirTagSignature+"\n# test cache\n"), 0o644), "write CACHEDIR.TAG")
+	writeSparseFile(t, filepath.Join(largeTaggedCache, "data.bin"), overThreshold)
+
+	smallTaggedCache := filepath.Join(keptIdle.Thread.WorktreePath, ".cache-small")
+	check.NoError(t, os.MkdirAll(smallTaggedCache, 0o755), "mkdir smallTaggedCache")
+	check.NoError(t, os.WriteFile(filepath.Join(smallTaggedCache, checkpoint.CacheDirTagFileName), []byte(checkpoint.CacheDirTagSignature+"\n"), 0o644), "write small CACHEDIR.TAG")
+	writeSparseFile(t, filepath.Join(smallTaggedCache, "data.bin"), underThreshold)
+
+	trackedTaggedCache := filepath.Join(keptIdle.Thread.WorktreePath, ".cache-tracked")
+	check.NoError(t, os.MkdirAll(trackedTaggedCache, 0o755), "mkdir trackedTaggedCache")
+	check.NoError(t, os.WriteFile(filepath.Join(trackedTaggedCache, checkpoint.CacheDirTagFileName), []byte(checkpoint.CacheDirTagSignature+"\n"), 0o644), "write tracked CACHEDIR.TAG")
+	check.NoError(t, os.WriteFile(filepath.Join(trackedTaggedCache, "tracked.txt"), []byte("keep me\n"), 0o644), "write tracked.txt")
+	cmd = exec.Command("git", "add", ".cache-tracked/tracked.txt")
+	cmd.Dir = keptIdle.Thread.WorktreePath
+	check.NoError(t, cmd.Run(), "git add tracked.txt")
+	writeSparseFile(t, filepath.Join(trackedTaggedCache, "big.bin"), overThreshold)
+
+	outsideDir := filepath.Join(t.TempDir(), "outside-target")
+	writeSparseFile(t, filepath.Join(outsideDir, "big.bin"), overThreshold)
+	check.NoError(t, os.WriteFile(filepath.Join(outsideDir, checkpoint.CacheDirTagFileName), []byte(checkpoint.CacheDirTagSignature+"\n"), 0o644), "write outside CACHEDIR.TAG")
+	symlinkCache := filepath.Join(keptIdle.Thread.WorktreePath, "linked-cache")
+	check.NoError(t, os.Symlink(outsideDir, symlinkCache), "symlink outside cache")
+
+	// 2. Dirty settled worktree skipped by ProtectDirty should still have its large node_modules reclaimed.
+	dirtySettled := newWTThread("dirty settled")
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{
+		BaseCommand: domain.NewBaseCommand(dirtySettled.Thread.ID, domain.CmdThreadSettleSet),
+		Settled:     true,
+	})
+	check.NoError(t, err, "settle dirtySettled")
+	check.NoError(t, os.WriteFile(filepath.Join(dirtySettled.Thread.WorktreePath, "wip.txt"), []byte("dirty\n"), 0o644), "write wip.txt")
+	dirtyNodeModules := filepath.Join(dirtySettled.Thread.WorktreePath, "node_modules")
+	writeSparseFile(t, filepath.Join(dirtyNodeModules, "dep.bin"), overThreshold)
+
+	// 3. Kept pinned worktree with an active workspace lease must be skipped.
+	leasedIdle := newWTThread("leased idle")
+	_, err = a.Engine().Dispatch(ctx, domain.ThreadPinSetCommand{
+		BaseCommand: domain.NewBaseCommand(leasedIdle.Thread.ID, domain.CmdThreadPinSet),
+		Pinned:      true,
+	})
+	check.NoError(t, err, "pin leasedIdle")
+	check.NoError(t, a.Store().ThreadLinks().UpsertPullRequest(ctx, leasedIdle.Thread.ID, domain.ThreadLinkedPullRequest{
+		Host: "github.com", Repository: "owner/repo", Number: 102, State: &merged, MergedAt: &mergedAt,
+	}), "UpsertPullRequest leasedIdle")
+	leasedNodeModules := filepath.Join(leasedIdle.Thread.WorktreePath, "node_modules")
+	writeSparseFile(t, filepath.Join(leasedNodeModules, "dep.bin"), overThreshold)
+	releaseLease, acquired := a.Engine().Workspaces.TryAcquireCacheReclaimLease(leasedIdle.Thread.WorktreePath)
+	if !acquired {
+		t.Fatalf("expected to acquire test lease on leasedIdle")
+	}
+	defer releaseLease()
+
+	// 4. Seed a stale CoW staging folder (>24h old) to verify sweepOnce invokes worktreeCache.Prune.
+	staleCoWStage := filepath.Join(a.worktreeCache.RootDir(), "staging", "abandoned-stage")
+	check.NoError(t, os.MkdirAll(staleCoWStage, 0o755), "mkdir staleCoWStage")
+	staleTime := time.Now().Add(-25 * time.Hour)
+	check.NoError(t, os.Chtimes(staleCoWStage, staleTime, staleTime), "chtimes staleCoWStage")
+
+	report, err := a.SweepWorktreesOnce(ctx)
+	check.NoError(t, err, "SweepWorktreesOnce")
+	if report.ReclaimedCacheDirs != 2 {
+		t.Fatalf("report.ReclaimedCacheDirs = %d, want 2 (report=%+v)", report.ReclaimedCacheDirs, report)
+	}
+	if report.ReclaimedCacheBytes < 2*overThreshold {
+		t.Fatalf("report.ReclaimedCacheBytes = %d, want >= %d", report.ReclaimedCacheBytes, 2*overThreshold)
+	}
+
+	waitForWorktreeRemoval(t, largeNodeModules, true)
+	waitForWorktreeRemoval(t, largeTaggedCache, true)
+	waitForWorktreeRemoval(t, smallTaggedCache, false)
+	waitForWorktreeRemoval(t, trackedTaggedCache, false)
+	waitForWorktreeRemoval(t, outsideDir, false)
+	waitForWorktreeRemoval(t, leasedNodeModules, false)
+
+	// Dirty worktree itself stays on disk, while its >50 MiB node_modules is reclaimed asynchronously by ProtectDirty handler.
+	waitForWorktreeRemoval(t, dirtyNodeModules, true)
+	waitForWorktreeRemoval(t, dirtySettled.Thread.WorktreePath, false)
+	waitForWorktreeRemoval(t, filepath.Join(dirtySettled.Thread.WorktreePath, "wip.txt"), false)
+
+	// Stale CoW staging dir was pruned during sweepOnce.
+	waitForWorktreeRemoval(t, staleCoWStage, true)
 }
 
 func BenchmarkWorktreeCleanupSweep(b *testing.B) {

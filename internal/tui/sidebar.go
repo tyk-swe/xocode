@@ -40,8 +40,9 @@ type sidebarSection struct {
 }
 
 type gitState struct {
-	status *checkpoint.WorkspaceGitStatus
-	err    string
+	status  *checkpoint.WorkspaceGitStatus
+	err     string
+	syncErr string
 }
 
 func newGitState(status checkpoint.WorkspaceGitStatus, err error) gitState {
@@ -138,7 +139,11 @@ func (m Model) sidebarView() string {
 		}
 		visible[i] = clamped + pad + " " + glyph
 	}
-	lines := slices.Concat([]string{""}, visible, []string{""}, m.sidebarFooter(width), []string{""})
+	header := ""
+	if m.sidebarOverlaid() {
+		header = keyHint(m.palette, "esc", "close")
+	}
+	lines := slices.Concat([]string{header}, visible, []string{""}, m.sidebarFooter(width), []string{""})
 	indent := strings.Repeat(" ", sidebarInset)
 	return indent + strings.Join(lines, "\n"+indent)
 }

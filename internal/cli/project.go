@@ -222,6 +222,11 @@ func newProjectInitCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
+type projectListItem struct {
+	domain.Project
+	WorkspaceHealth app.WorkspaceHealthStatus `json:"workspaceHealth"`
+}
+
 func newProjectListCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
@@ -233,11 +238,26 @@ func newProjectListCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return writeList(st, cmd, projects,
+				items := make([]projectListItem, 0, len(projects))
+				for _, p := range projects {
+					health := app.WorkspaceHealthReachable
+					if shown, showErr := a.ShowProject(ctx, p.ID); showErr == nil && shown.WorkspaceHealth != "" {
+						health = shown.WorkspaceHealth
+					}
+					items = append(items, projectListItem{
+						Project:         p,
+						WorkspaceHealth: health,
+					})
+				}
+				return writeList(st, cmd, items,
 					"No projects registered. Run `xocode project add <path>` to add one.",
-					"ID\tTITLE\tWORKSPACE",
-					func(w io.Writer, p domain.Project) {
-						fmt.Fprintf(w, "%s\t%s\t%s\n", p.ID, p.Title, p.WorkspaceRoot)
+					"ID\tTITLE\tSTATUS\tAUTO-PULL\tWORKSPACE",
+					func(w io.Writer, p projectListItem) {
+						autoPull := "off"
+						if p.DefaultAutoPull != nil && *p.DefaultAutoPull {
+							autoPull = "on"
+						}
+						fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", p.ID, p.Title, p.WorkspaceHealth, autoPull, p.WorkspaceRoot)
 					})
 			})
 		},
@@ -658,6 +678,12 @@ func newProjectShowCmd(st *rootState) *cobra.Command {
 	}
 }
 
+type projectRelocateOutput struct {
+	app.ProjectShowResult
+	RepoScriptsTrustCleared      bool `json:"repoScriptsTrustCleared,omitempty"`
+	WorkflowTriggersTrustCleared bool `json:"workflowTriggersTrustCleared,omitempty"`
+}
+
 func newProjectRelocateCmd(st *rootState) *cobra.Command {
 	var expectMissingRoot string
 
@@ -672,6 +698,8 @@ func newProjectRelocateCmd(st *rootState) *cobra.Command {
 					return err
 				}
 				oldRoot := proj.WorkspaceRoot
+				hadRepoTrust := proj.TrustedRepoScripts != nil
+				hadWorkflowTrust := len(proj.TrustedWorkflowTriggers) > 0
 				res, err := a.RelocateProject(ctx, orchestrator.RelocateProjectInput{
 					ProjectID:                    proj.ID,
 					NewWorkspaceRoot:             args[1],
@@ -680,14 +708,41 @@ func newProjectRelocateCmd(st *rootState) *cobra.Command {
 				if err != nil {
 					return err
 				}
-				return st.writeResult(cmd, res, "Relocated project %s (%s) from %s to %s\n",
+				moved := res.Project.WorkspaceRoot != oldRoot
+				repoTrustCleared := moved && hadRepoTrust && res.Project.TrustedRepoScripts == nil
+				workflowTrustCleared := moved && hadWorkflowTrust && len(res.Project.TrustedWorkflowTriggers) == 0
+				payload := projectRelocateOutput{
+					ProjectShowResult:            res,
+					RepoScriptsTrustCleared:      repoTrustCleared,
+					WorkflowTriggersTrustCleared: workflowTrustCleared,
+				}
+				if st.asJSON {
+					return st.writeJSON(cmd, payload)
+				}
+				out := cmd.OutOrStdout()
+				fmt.Fprintf(out, "Relocated project %s (%s) from %s to %s\n",
 					res.Project.Title, res.Project.ID, oldRoot, res.Project.WorkspaceRoot)
+				if repoTrustCleared || workflowTrustCleared {
+					fmt.Fprintf(out, "%s\n", formatCLIRelocateTrustNotice(res.Project.ID, repoTrustCleared, workflowTrustCleared))
+				}
+				return nil
 			})
 		},
 	}
 
 	cmd.Flags().StringVar(&expectMissingRoot, "expect-missing-root", "", "Require the project's current workspace root to match this missing path before relocating")
 	return cmd
+}
+
+func formatCLIRelocateTrustNotice(projectID domain.ProjectID, repoCleared, workflowCleared bool) string {
+	switch {
+	case repoCleared && workflowCleared:
+		return fmt.Sprintf("Notice: repo script trust and workflow trigger trust were cleared. Run `xocode project trust %s` to re-enable repo script trust.", projectID)
+	case repoCleared:
+		return fmt.Sprintf("Notice: repo script trust was cleared. Run `xocode project trust %s` to re-enable trust.", projectID)
+	default:
+		return fmt.Sprintf("Notice: workflow trigger trust was cleared. Run `xocode project trust %s` or re-approve workflow triggers on next run.", projectID)
+	}
 }
 
 func newProjectSetCmd(st *rootState) *cobra.Command {

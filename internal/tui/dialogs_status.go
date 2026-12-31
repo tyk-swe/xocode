@@ -295,12 +295,27 @@ func tokenCount(tokens int) string {
 }
 
 func (m Model) gitStatusSection() statusSection {
+	var extraRows []statusRow
+	if p := m.findProject(m.activeProjectID()); p != nil && !p.Scratch {
+		autoPull := "Disabled"
+		if p.DefaultAutoPull != nil && *p.DefaultAutoPull {
+			autoPull = "Enabled"
+		}
+		extraRows = append(extraRows, statusRow{"Auto-pull", autoPull})
+	}
+	if m.git.syncErr != "" {
+		extraRows = append(extraRows, statusRow{"Sync error", m.git.syncErr})
+	}
 	if m.git.err != "" {
-		return statusSection{title: "Git", rows: []statusRow{{"Unavailable", m.git.err}}}
+		rows := append([]statusRow{{"Unavailable", m.git.err}}, extraRows...)
+		return statusSection{title: "Git", rows: rows}
 	}
 	status := m.git.status
 	if status == nil {
-		return statusSection{}
+		if len(extraRows) == 0 {
+			return statusSection{}
+		}
+		return statusSection{title: "Git", rows: extraRows}
 	}
 	branch := status.Branch
 	if status.DetachedHEAD {
@@ -318,13 +333,15 @@ func (m Model) gitStatusSection() statusSection {
 	if status.IsWorktree {
 		checkout = "Isolated worktree"
 	}
-	return statusSection{title: "Git", rows: []statusRow{
+	rows := []statusRow{
 		{"Branch", cmp.Or(branch, "(none)")},
 		{"Base", status.BaseBranch},
 		{"Upstream", upstream},
 		{"Changes", changes},
 		{"Checkout", checkout},
-	}}
+	}
+	rows = append(rows, extraRows...)
+	return statusSection{title: "Git", rows: rows}
 }
 
 func (m Model) capabilityStatus() statusSection {

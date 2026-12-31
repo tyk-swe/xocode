@@ -48,6 +48,31 @@ func (b *TUIBackend) AddProject(ctx context.Context, path string) (domain.Projec
 	return proj, err
 }
 
+func (b *TUIBackend) ShowProject(ctx context.Context, projectID domain.ProjectID) (tui.ProjectShowResult, error) {
+	res, err := b.app.ShowProject(ctx, projectID)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tuiProjectShowResult(res), nil
+}
+
+func (b *TUIBackend) RelocateProject(ctx context.Context, input orchestrator.RelocateProjectInput) (tui.ProjectShowResult, error) {
+	res, err := b.app.RelocateProject(ctx, input)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tuiProjectShowResult(res), nil
+}
+
+func tuiProjectShowResult(res ProjectShowResult) tui.ProjectShowResult {
+	return tui.ProjectShowResult{
+		Project:              res.Project,
+		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
+		MissingWorkspacePath: res.MissingWorkspacePath,
+		WorkspaceHealthError: res.WorkspaceHealthError,
+	}
+}
+
 func (b *TUIBackend) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
 	return b.app.loadThreadProjection(ctx, threadID)
 }
@@ -179,6 +204,10 @@ func (b *TUIBackend) ListProviders(ctx context.Context) ([]provider.ProbeResult,
 	return b.app.ProbeProviders(ctx), nil
 }
 
+func (b *TUIBackend) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	return b.app.ProbeProvider(ctx, id)
+}
+
 func (b *TUIBackend) DiscoverProviderModels(ctx context.Context) map[domain.ProviderInstanceID]provider.ProbeResult {
 	return b.app.DiscoverProviderModels(ctx)
 }
@@ -308,7 +337,7 @@ func (b *TUIBackend) AuthenticateProvider(ctx context.Context, id domain.Provide
 	return res.Auth, res.Probe, err
 }
 
-func (b *TUIBackend) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+func (b *TUIBackend) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	return b.app.LogoutProvider(ctx, id)
 }
 
@@ -404,9 +433,13 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 	}
 	var vcsCh <-chan vcs.Update
 	var unsubVCS func()
+	var vcsHealthCh <-chan vcsHealthEvent
+	var unsubVCSHealth func()
 	if b.app.vcs != nil {
 		vcsCh, unsubVCS = b.app.SubscribeVCS()
+		vcsHealthCh, unsubVCSHealth = b.app.subscribeVCSHealth()
 	}
+	termCh, unsubTerm := b.app.SubscribeTerminals()
 	bufSize := b.subscribeSize
 	if bufSize <= 0 {
 		bufSize = tuiSubscribeBuffer
@@ -425,6 +458,12 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 			}
 			if unsubVCS != nil {
 				unsubVCS()
+			}
+			if unsubTerm != nil {
+				unsubTerm()
+			}
+			if unsubVCSHealth != nil {
+				unsubVCSHealth()
 			}
 			<-done
 		})
@@ -500,10 +539,34 @@ func (b *TUIBackend) Subscribe(ctx context.Context) (<-chan tui.Event, func(), e
 				}
 				status := upd.Status
 				enqueue(tui.Event{
-					Type:      tui.EventVCSUpdated,
-					Workdir:   upd.Workdir,
-					GitStatus: &status,
+					Type:         tui.EventVCSUpdated,
+					Workdir:      upd.Workdir,
+					GitStatus:    &status,
+					VCSSyncError: b.app.vcsSyncError(upd.Workdir),
 				})
+			case termEv, ok := <-termCh:
+				if !ok {
+					termCh = nil
+					continue
+				}
+				evCopy := termEv
+				enqueue(tui.Event{
+					Type:     tui.EventTerminalUpdated,
+					ThreadID: termEv.ThreadID,
+					Terminal: &evCopy,
+				})
+			case hev, ok := <-vcsHealthCh:
+				if !ok {
+					vcsHealthCh = nil
+					continue
+				}
+				for _, wd := range hev.workdirs {
+					enqueue(tui.Event{
+						Type:         tui.EventVCSUpdated,
+						Workdir:      wd,
+						VCSSyncError: hev.syncError,
+					})
+				}
 			}
 		}
 	}()
@@ -588,6 +651,9 @@ func (b *TUIBackend) RunStackedGitAction(ctx context.Context, in forge.StackedGi
 }
 
 func (b *TUIBackend) CheckoutPullRequest(ctx context.Context, in forge.PRCheckoutRequest) (forge.PRCheckoutResult, error) {
+	if in.Source == "" {
+		in.Source = domain.CreationSourceTUI
+	}
 	return b.app.CheckoutPullRequest(ctx, in)
 }
 
@@ -684,4 +750,24 @@ func (b *TUIBackend) ResetProjectToolApprovals(ctx context.Context, projectID do
 
 func (b *TUIBackend) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error) {
 	return b.app.ListPeerLinks(ctx, probe)
+}
+
+func (b *TUIBackend) ListTerminals(ctx context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error) {
+	return b.app.ListTerminals(ctx, threadID)
+}
+
+func (b *TUIBackend) OpenTerminal(ctx context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error) {
+	return b.app.OpenTerminal(ctx, in)
+}
+
+func (b *TUIBackend) WriteTerminal(ctx context.Context, in domain.TerminalWriteInput) error {
+	return b.app.WriteTerminal(ctx, in)
+}
+
+func (b *TUIBackend) ResizeTerminal(ctx context.Context, in domain.TerminalResizeInput) error {
+	return b.app.ResizeTerminal(ctx, in)
+}
+
+func (b *TUIBackend) CloseTerminal(ctx context.Context, in domain.TerminalCloseInput) error {
+	return b.app.CloseTerminal(ctx, in)
 }

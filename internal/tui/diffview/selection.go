@@ -89,8 +89,12 @@ func (v View) selectRow(row int) View {
 	if _, ok := v.locations[row]; !ok {
 		return v
 	}
-	if !v.selecting {
+	if !v.selecting || !v.rangeIncludes(row) {
 		v.anchor = row
+		v.splitRange = v.rows[row].kind == rowSplit
+		if v.splitRange && v.rows[row].right == nil {
+			v.leftSide = true
+		}
 	}
 	v.selecting, v.cursor, v.selected = true, row, v.locations[row].file
 	if row < v.offset {
@@ -114,6 +118,23 @@ func (v View) currentLine() int {
 	return -1
 }
 
+func (v View) rangeIncludes(i int) bool {
+	if !v.splitRange {
+		return true
+	}
+	r := v.rows[i]
+	if r.kind == rowSplit {
+		return r.hasCell(v.leftSide)
+	}
+	if r.kind != rowUnified {
+		return false
+	}
+	if v.leftSide {
+		return r.cell.op != Added
+	}
+	return r.cell.op != Removed
+}
+
 func (v View) moveCursor(step int) View {
 	row := v.currentLine()
 	if row < 0 {
@@ -123,6 +144,12 @@ func (v View) moveCursor(step int) View {
 		at, ok := v.locations[i]
 		if !ok || v.selecting && at.file != v.locations[v.anchor].file {
 			continue
+		}
+		if v.selecting && !v.rangeIncludes(i) {
+			continue
+		}
+		if !v.selecting {
+			v.leftSide = false
 		}
 		next := v.selectRow(i)
 		next.selecting = v.selecting
@@ -146,6 +173,12 @@ func (v View) Selection() (Selection, error) {
 	first, last := v.locations[a], v.locations[b]
 	if first.file != last.file {
 		return Selection{}, fmt.Errorf("select a range in one file")
+	}
+	if v.splitRange {
+		if v.leftSide {
+			return Capture(v.files, v.files[first.file].Path, "old", v.rows[a].oldNumber, v.rows[b].oldNumber)
+		}
+		return Capture(v.files, v.files[first.file].Path, "new", first.line.Number, last.line.Number)
 	}
 	old, newSide := false, false
 	for i := a; i <= b; i++ {

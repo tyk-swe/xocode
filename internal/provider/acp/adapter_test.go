@@ -960,6 +960,15 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 	fx := newFakeAgentAdapter("fx_modes", domain.DriverFx, "", fxSavedMode)
 	antigravity := newFakeAgentAdapter("antigravity_modes", domain.DriverAntigravity, "", "")
 	cursor := newFakeAgentAdapter("cursor_modes", domain.DriverCursor, "", "")
+	kiroStartsOff := filepath.Join(t.TempDir(), "kiro-saved-mode")
+	if err := os.WriteFile(kiroStartsOff, []byte("off"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kiro := newFakeAgentAdapter("kiro_modes", domain.DriverKiro, "", "")
+	supervisedKiro := newFakeAgentAdapter("kiro_modes", domain.DriverKiro, "", kiroStartsOff)
+	if got, want := kiro.Capabilities().RuntimePolicy.SupportedRuntimeModes, []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeFullAccess}; !slices.Equal(got, want) {
+		t.Fatalf("kiro runtime modes = %v, want %v", got, want)
+	}
 	if got, want := fx.Capabilities().RuntimePolicy.SupportedRuntimeModes, []domain.RuntimeMode{domain.RuntimeModeApprovalRequired, domain.RuntimeModeAuto, domain.RuntimeModeFullAccess}; !slices.Equal(got, want) {
 		t.Fatalf("fx runtime modes = %v, want %v", got, want)
 	}
@@ -991,6 +1000,8 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 		{cursor, domain.RuntimeModeApprovalRequired, "plan", "mode=ask"},
 		{cursor, domain.RuntimeModeAuto, "plan", "mode=agent"},
 		{cursor, domain.RuntimeModeFullAccess, "plan", "force mode=agent"},
+		{kiro, domain.RuntimeModeApprovalRequired, "plan", "mode=off"},
+		{supervisedKiro, domain.RuntimeModeFullAccess, "plan", "mode=on"},
 	} {
 		got, err := run(tc.agent, tc.mode, tc.modeOption)
 		if err != nil || got != tc.want {
@@ -1021,6 +1032,8 @@ func TestAgentDriversRunTheAgentInTheThreadsRuntimeMode(t *testing.T) {
 		{"an agent that rejects the mode", newFakeAgentAdapter("fx_modes", domain.DriverAntigravity, "", ""), domain.RuntimeModeFullAccess},
 		{"an fx that ignores the launch mode", newFakeAgentAdapter("fx_modes_no_flag", domain.DriverFx, "", fxSavedMode), domain.RuntimeModeFullAccess},
 		{"a thread in a mode the agent lacks", newFakeAgentAdapter("cursor_modes", domain.DriverCursor, "", ""), domain.RuntimeModeAutoAcceptEdits},
+		{"a Kiro thread in Auto", kiro, domain.RuntimeModeAuto},
+		{"a Kiro without the autopilot option", newFakeAgentAdapter("standard", domain.DriverKiro, "", ""), domain.RuntimeModeApprovalRequired},
 	} {
 		var refused *provider.AdapterError
 		if _, err := run(tc.agent, tc.mode, ""); !errors.As(err, &refused) || !refused.RefusedBeforePrompt {
@@ -2494,6 +2507,21 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 			"toolCall": map[string]any{"toolCallId": "tc-plan-sup-exec", "kind": "execute"},
 			"options":  stdOptions,
 		}, domain.RequestKindCommand)
+	})
+
+	t.Run("kiro permission requests still follow the thread's mode", func(t *testing.T) {
+		kiro := newFakeAgentAdapter("kiro_modes", domain.DriverKiro, "", "")
+		req := map[string]any{
+			"toolCall": map[string]any{"toolCallId": "tc-kiro-exec", "kind": "execute"},
+			"options":  stdOptions,
+		}
+		full := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeFullAccess, Cwd: workspace}
+		resp := runAuto(t, kiro, full, nil, req)
+		if resp.Outcome.Outcome != "selected" || resp.Outcome.OptionID != "once_opt" {
+			t.Fatalf("expected a Full access Kiro request approved with allow_once, got %+v", resp)
+		}
+		supervised := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: workspace}
+		runExpectAsk(t, kiro, supervised, nil, req, domain.RequestKindCommand)
 	})
 
 	t.Run("native mode profiles keep prompting without client-boundary auto-approval", func(t *testing.T) {

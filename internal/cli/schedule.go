@@ -17,25 +17,30 @@ import (
 )
 
 var scheduleSubcommandShort = map[string]string{
-	"list":    "List scheduled tasks",
-	"show":    "Show details for a scheduled task",
-	"create":  "Create a scheduled task",
-	"edit":    "Update a scheduled task",
-	"enable":  "Enable a scheduled task",
-	"disable": "Disable a scheduled task",
-	"run":     "Run a scheduled task immediately",
-	"delete":  "Delete a scheduled task",
+	"list":       "List scheduled tasks",
+	"show":       "Show details for a scheduled task",
+	"deliveries": "List webhook delivery logs for a scheduled task",
+	"create":     "Create a scheduled task",
+	"edit":       "Update a scheduled task",
+	"enable":     "Enable a scheduled task",
+	"disable":    "Disable a scheduled task",
+	"run":        "Run a scheduled task immediately",
+	"delete":     "Delete a scheduled task",
 }
 
 func newScheduleCmd(st *rootState) *cobra.Command {
 	root := &cobra.Command{Use: "schedule", Short: "Manage scheduled tasks"}
 	var flags workspaceFlags
 	flags.bind(root)
-	for _, name := range []string{"list", "show", "create", "edit", "enable", "disable", "run", "delete"} {
+	for _, name := range []string{"list", "show", "deliveries", "create", "edit", "enable", "disable", "run", "delete"} {
 		var edit scheduler.Edit
 		var when, at, zone, gateScript string
 		var days []int
 		var fresh, bind, enabled bool
+		var limit int
+		var webhookMethods []string
+		var webhookSecret, webhookHMACHeader, webhookPromptTemplate string
+		var webhookRateLimit, webhookRateWindow, webhookDedupeWindow int
 		c := &cobra.Command{Use: name + " <id>", Short: scheduleSubcommandShort[name], Args: cobra.ExactArgs(1)}
 		if name == "create" || name == "list" {
 			c.Use, c.Args = name, cobra.NoArgs
@@ -47,22 +52,32 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 			c.Aliases = []string{"run-now"}
 		}
 		f := c.Flags()
+		if name == "deliveries" {
+			f.IntVar(&limit, "limit", 20, "Maximum delivery records to return")
+		}
 		if name == "create" || name == "edit" {
 			f.StringVar(&edit.Title, "title", "", "Display title")
 			f.StringVar(&edit.Prompt, "prompt", "", "Message to send")
 			f.StringVar(&gateScript, "gate-script", "", "Optional shell command that must exit 0 before dispatching")
-			f.StringVar(&when, "schedule", "", "Duration, RFC3339 timestamp or schedule JSON")
+			f.StringVar(&when, "schedule", "", "Duration, RFC3339 timestamp, webhook, or schedule JSON")
 			f.StringVar(&at, "at", "", "Fixed time of day (HH:MM)")
 			f.StringVar(&zone, "timezone", "", "Time zone for --at")
 			f.IntSliceVar(&days, "weekdays", nil, "Days for --at (0 Sunday through 6 Saturday)")
 			f.BoolVar(&fresh, "fresh-session", false, "Start with fresh provider context")
 			f.BoolVar(&bind, "bind", false, "Bind to --thread, or detach with --bind=false")
 			f.BoolVar(&enabled, "enabled", true, "Enable this schedule")
+			f.StringSliceVar(&webhookMethods, "webhook-methods", nil, "Allowed HTTP methods for webhook schedules (GET, POST, PUT, PATCH)")
+			f.StringVar(&webhookSecret, "webhook-secret", "", "Optional HMAC secret for webhook signature verification")
+			f.StringVar(&webhookHMACHeader, "webhook-hmac-header", "", "HMAC signature header name (default X-Hub-Signature-256)")
+			f.IntVar(&webhookRateLimit, "webhook-rate-limit", 0, "Maximum webhook requests per sliding window")
+			f.IntVar(&webhookRateWindow, "webhook-rate-window", 0, "Sliding rate-limit window in seconds")
+			f.IntVar(&webhookDedupeWindow, "webhook-dedupe-window", 0, "Deduplication window in seconds")
+			f.StringVar(&webhookPromptTemplate, "webhook-prompt-template", "", "Prompt template rendered with webhook headers, query, and payload")
 			c.MarkFlagsMutuallyExclusive("schedule", "at")
 		}
 		c.RunE = func(cmd *cobra.Command, args []string) error {
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				req := scheduler.Request{Action: name, Edit: edit}
+				req := scheduler.Request{Action: name, Limit: limit, Edit: edit}
 				if len(args) > 0 {
 					req.ID = domain.ScheduledTaskID(args[0])
 				}
@@ -84,6 +99,53 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 					req.Schedule = &domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeFixedTime, TimeOfDay: at, TimeZone: zone, Weekdays: days}
 				} else if zone != "" || len(days) > 0 {
 					return fmt.Errorf("supply --at with --timezone or --weekdays")
+				}
+				hasWebhookFlags := f.Changed("webhook-methods") || f.Changed("webhook-secret") ||
+					f.Changed("webhook-hmac-header") || f.Changed("webhook-rate-limit") ||
+					f.Changed("webhook-rate-window") || f.Changed("webhook-dedupe-window") ||
+					f.Changed("webhook-prompt-template")
+				if hasWebhookFlags {
+					if req.Schedule == nil {
+						req.Schedule = &domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeWebhook}
+					}
+					if req.Schedule.Type != domain.ScheduleTypeWebhook {
+						return fmt.Errorf("webhook flags require --schedule webhook")
+					}
+					if req.Schedule.Webhook == nil {
+						req.Schedule.Webhook = &domain.WebhookScheduleConfig{}
+					}
+					wh := req.Schedule.Webhook
+					if f.Changed("webhook-methods") {
+						wh.AllowedMethods = webhookMethods
+					}
+					if f.Changed("webhook-secret") || f.Changed("webhook-hmac-header") {
+						if wh.HMAC == nil {
+							wh.HMAC = &domain.WebhookHMACConfig{}
+						}
+						if f.Changed("webhook-secret") {
+							wh.HMAC.Secret = webhookSecret
+						}
+						if f.Changed("webhook-hmac-header") {
+							wh.HMAC.Header = webhookHMACHeader
+						}
+					}
+					if f.Changed("webhook-rate-limit") || f.Changed("webhook-rate-window") {
+						if wh.RateLimit == nil {
+							wh.RateLimit = &domain.WebhookRateLimit{}
+						}
+						if f.Changed("webhook-rate-limit") {
+							wh.RateLimit.MaxRequests = webhookRateLimit
+						}
+						if f.Changed("webhook-rate-window") {
+							wh.RateLimit.WindowSec = webhookRateWindow
+						}
+					}
+					if f.Changed("webhook-dedupe-window") {
+						wh.DedupeWindowSec = webhookDedupeWindow
+					}
+					if f.Changed("webhook-prompt-template") {
+						wh.PromptTemplate = webhookPromptTemplate
+					}
 				}
 				if f.Changed("bind") {
 					req.Bind = &bind
@@ -108,17 +170,39 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 						next := "-"
 						if task.NextRunAt != nil {
 							next = task.NextRunAt.Format(time.RFC3339)
+						} else if task.Schedule.Type == domain.ScheduleTypeWebhook && task.Enabled {
+							next = "webhook"
 						}
 						fmt.Fprintf(out, "%s\t%s\t%t\t%s\t%s\n", task.ID, task.Title, task.Enabled, next, task.LastRunStatus)
+					})
+				}
+				if name == "deliveries" {
+					return writeList(st, cmd, res.Deliveries, "No webhook deliveries", "ID\tTIME\tMETHOD\tSTATUS\tHTTP\tERROR", func(out io.Writer, d domain.WebhookDelivery) {
+						errText := cmp.Or(strings.TrimSpace(d.Error), "-")
+						fmt.Fprintf(out, "%s\t%s\t%s\t%s\t%d\t%s\n", d.ID, d.ReceivedAt.Format(time.RFC3339), d.Method, d.Status, d.HTTPStatus, errText)
 					})
 				}
 				if name == "delete" {
 					return st.writeResult(cmd, res, "Deleted %s (%t)\n", req.ID, res.Deleted)
 				}
 				if st.asJSON {
+					if res.Task != nil && (strings.TrimSpace(res.FallbackNotice) != "" || res.WebhookURL != "") {
+						return st.writeJSON(cmd, struct {
+							*domain.ScheduledTask
+							FallbackNotice string `json:"fallbackNotice,omitempty"`
+							WebhookURL     string `json:"webhookUrl,omitempty"`
+						}{
+							ScheduledTask:  res.Task,
+							FallbackNotice: res.FallbackNotice,
+							WebhookURL:     res.WebhookURL,
+						})
+					}
 					return st.writeJSON(cmd, res.Task)
 				}
-				return writeScheduledTaskResult(cmd.OutOrStdout(), name, res.Task)
+				if strings.TrimSpace(res.FallbackNotice) != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", res.FallbackNotice)
+				}
+				return writeScheduledTaskResult(cmd.OutOrStdout(), name, res.Task, res.WebhookURL)
 			})
 		}
 		root.AddCommand(c)
@@ -126,7 +210,7 @@ func newScheduleCmd(st *rootState) *cobra.Command {
 	return root
 }
 
-func writeScheduledTaskResult(out io.Writer, action string, task *domain.ScheduledTask) error {
+func writeScheduledTaskResult(out io.Writer, action string, task *domain.ScheduledTask, webhookURL string) error {
 	if task == nil {
 		fmt.Fprintln(out, "No scheduled task returned.")
 		return nil
@@ -156,6 +240,9 @@ func writeScheduledTaskResult(out io.Writer, action string, task *domain.Schedul
 			state = "enabled"
 		}
 		fmt.Fprintf(out, "%s schedule %s (%s, %s, next=%s)\n", verb, task.ID, label, state, next)
+		if webhookURL != "" {
+			fmt.Fprintf(out, "Webhook:   %s\n", webhookURL)
+		}
 		return nil
 	}
 
@@ -170,6 +257,30 @@ func writeScheduledTaskResult(out io.Writer, action string, task *domain.Schedul
 	fmt.Fprintf(out, "Status:    %s (last result: %s, runs: %d)\n", state, cmp.Or(string(task.LastRunStatus), "idle"), task.RunCount)
 	fmt.Fprintf(out, "Schedule:  %s\n", formatScheduledTaskSchedule(task.Schedule))
 	fmt.Fprintf(out, "Next Run:  %s\n", next)
+	if task.Schedule.Type == domain.ScheduleTypeWebhook && task.Schedule.Webhook != nil {
+		wh := task.Schedule.Webhook
+		if wh.HookID != "" {
+			fmt.Fprintf(out, "Hook ID:   %s\n", wh.HookID)
+		}
+		if len(wh.AllowedMethods) > 0 {
+			fmt.Fprintf(out, "Methods:   %s\n", strings.Join(wh.AllowedMethods, ", "))
+		}
+		if wh.HMAC != nil && wh.HMAC.SecretRef != "" {
+			fmt.Fprintf(out, "HMAC:      %s (%s)\n", cmp.Or(wh.HMAC.Algorithm, "sha256"), cmp.Or(wh.HMAC.Header, scheduler.DefaultWebhookHMACHeader))
+		}
+		if wh.RateLimit != nil && wh.RateLimit.MaxRequests > 0 {
+			fmt.Fprintf(out, "Rate:      %d req / %ds\n", wh.RateLimit.MaxRequests, wh.RateLimit.WindowSec)
+		}
+		if wh.DedupeWindowSec > 0 {
+			fmt.Fprintf(out, "Dedupe:    %ds\n", wh.DedupeWindowSec)
+		}
+		if len(wh.Filters) > 0 {
+			fmt.Fprintf(out, "Filters:   %d rule(s)\n", len(wh.Filters))
+		}
+		if strings.TrimSpace(wh.PromptTemplate) != "" {
+			fmt.Fprintf(out, "Template:  %s\n", wh.PromptTemplate)
+		}
+	}
 	if task.LastRunAt != nil {
 		fmt.Fprintf(out, "Last Run:  %s\n", task.LastRunAt.Format(time.RFC3339))
 	}
@@ -219,6 +330,9 @@ func formatScheduledTaskSchedule(s domain.ScheduledTaskSchedule) string {
 		}
 		return "once"
 	case domain.ScheduleTypeWebhook:
+		if s.Webhook != nil && len(s.Webhook.AllowedMethods) > 0 {
+			return "webhook (" + strings.Join(s.Webhook.AllowedMethods, ", ") + ")"
+		}
 		return "webhook"
 	default:
 		return cmp.Or(string(s.Type), "-")

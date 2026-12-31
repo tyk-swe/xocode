@@ -19,6 +19,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 const promptHistoryLimit = 1000
@@ -294,6 +295,50 @@ func (m Model) syncComposerHistory(threadPrompts []string) Model {
 	return m
 }
 
+func (m Model) openStash(drafts []composer.Draft) (Model, tea.Cmd) {
+	items := make([]dialog.Item[intent], 0, len(drafts))
+	for i, draft := range slices.Backward(drafts) {
+		items = append(items, dialog.Item[intent]{
+			Key:   strconv.Itoa(i),
+			Title: historyItemTitle(draft.Value()),
+			Intent: func(m Model) (Model, tea.Cmd) {
+				m = m.withComposer(m.composer.RestoreStash(i))
+				return m, m.setToast(toastInfo, "Draft restored")
+			},
+		})
+	}
+	m.clearToast()
+	return m.menu("Stashed prompts", "Select a prompt to restore in this session", items)
+}
+
+func (m Model) toggleStash() (Model, tea.Cmd) {
+	if m.editingQueuedRunID != "" {
+		return m.queuedEditNotice()
+	}
+	if m.composer.Empty() {
+		if drafts := m.composer.Stashes(); len(drafts) > 1 {
+			return m.openStash(drafts)
+		}
+	}
+	next, notice := m.composer.Stash()
+	if key := m.registry().ShortcutFor(keymap.InputStash); key != "" && !m.composer.Empty() {
+		notice += " · restore with " + key + " on an empty prompt"
+	}
+	m = m.withComposer(next)
+	return m, m.setToast(toastInfo, notice)
+}
+
+func (m Model) replacePrompt(draft composer.Draft) (Model, tea.Cmd) {
+	if m.editingQueuedRunID != "" {
+		return m.queuedEditNotice()
+	}
+	var notice tea.Cmd
+	if !m.composer.Empty() {
+		m, notice = m.toggleStash()
+	}
+	return m.withComposer(m.composer.Restore(draft)), notice
+}
+
 func (m Model) openHistory(query string) (Model, tea.Cmd) {
 	source := listSource{domains: domainHistory, items: Model.historyDialogItems}
 	domains := m.domainSnapshot(source.domains)
@@ -334,7 +379,7 @@ func (m Model) historyDialogItems() []dialog.Item[intent] {
 			Keywords: text,
 			Hint:     hint,
 			Intent: func(m Model) (Model, tea.Cmd) {
-				return m.withComposer(m.composer.Restore(selected)), nil
+				return m.replacePrompt(selected)
 			},
 		})
 	}

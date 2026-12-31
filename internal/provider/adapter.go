@@ -18,6 +18,7 @@ var (
 	ErrForkUnsupported         = errors.New("provider does not support native thread fork")
 	ErrSessionStopped          = errors.New("provider session stopped")
 	ErrNativeThreadUnavailable = errors.New("provider conversation is no longer available")
+	ErrNativeSessionNotFound   = errors.New("provider native session not found")
 	ErrContextLengthExceeded   = errors.New("provider context length exceeded")
 	ErrThreadInUse             = errors.New("provider native thread is in use")
 	ErrInterruptTimeout        = errors.New("provider did not confirm turn interrupt in time")
@@ -115,14 +116,43 @@ type ModelCatalog struct {
 }
 
 type NativeSessionInfo struct {
-	SessionID string `json:"sessionId"`
-	Cwd       string `json:"cwd,omitempty"`
-	Title     string `json:"title,omitempty"`
-	UpdatedAt string `json:"updatedAt,omitempty"`
+	ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId,omitempty"`
+	Driver             domain.ProviderDriverKind `json:"driver,omitempty"`
+	SessionID          string                    `json:"sessionId"`
+	Cwd                string                    `json:"cwd,omitempty"`
+	GitRoot            string                    `json:"gitRoot,omitempty"`
+	ProjectID          domain.ProjectID          `json:"projectId,omitempty"`
+	ProjectTitle       string                    `json:"projectTitle,omitempty"`
+	Title              string                    `json:"title,omitempty"`
+	UpdatedAt          string                    `json:"updatedAt,omitempty"`
+	TranscriptPath     string                    `json:"transcriptPath,omitempty"`
 }
 
 type NativeSessionLister interface {
 	ListNativeSessions(ctx context.Context, cwd string) ([]NativeSessionInfo, error)
+}
+
+type ImportedMessage struct {
+	ExternalID string             `json:"externalId,omitempty"`
+	Role       domain.MessageRole `json:"role"`
+	Text       string             `json:"text"`
+	Timestamp  time.Time          `json:"timestamp,omitempty"`
+}
+
+type NativeSessionTranscript struct {
+	SessionID      string            `json:"sessionId"`
+	Cwd            string            `json:"cwd,omitempty"`
+	GitRoot        string            `json:"gitRoot,omitempty"`
+	Title          string            `json:"title,omitempty"`
+	Model          string            `json:"model,omitempty"`
+	UpdatedAt      string            `json:"updatedAt,omitempty"`
+	TranscriptPath string            `json:"transcriptPath,omitempty"`
+	Fingerprint    string            `json:"fingerprint,omitempty"`
+	Messages       []ImportedMessage `json:"messages,omitempty"`
+}
+
+type NativeSessionTranscriptReader interface {
+	ReadNativeSessionTranscript(ctx context.Context, sessionID string) (NativeSessionTranscript, error)
 }
 
 type AuthMethodInfo struct {
@@ -153,23 +183,46 @@ type LoginPlan struct {
 	Args        []string                  `json:"args,omitempty"`
 	Env         []string                  `json:"env,omitempty"`
 	Dir         string                    `json:"dir,omitempty"`
+	Guidance    string                    `json:"guidance,omitempty"`
 	AuthMethods []AuthMethodInfo          `json:"authMethods,omitempty"`
 }
+
+type LogoutPlan struct {
+	InstanceID  domain.ProviderInstanceID `json:"instanceId"`
+	Driver      domain.ProviderDriverKind `json:"driver"`
+	DisplayName string                    `json:"displayName"`
+	Mode        string                    `json:"mode"`
+	Command     string                    `json:"command,omitempty"`
+	Args        []string                  `json:"args,omitempty"`
+	Env         []string                  `json:"env,omitempty"`
+	Dir         string                    `json:"dir,omitempty"`
+	Guidance    string                    `json:"guidance,omitempty"`
+}
+
+type LogoutResult struct {
+	LoggedOut bool        `json:"loggedOut"`
+	Guidance  string      `json:"guidance,omitempty"`
+	Probe     ProbeResult `json:"probe"`
+}
 type ProbeResult struct {
-	InstanceID     domain.ProviderInstanceID   `json:"instanceId"`
-	Driver         domain.ProviderDriverKind   `json:"driver"`
-	DisplayName    string                      `json:"displayName"`
-	Installed      bool                        `json:"installed"`
-	Available      bool                        `json:"available"`
-	AuthRequired   bool                        `json:"authRequired,omitempty"`
-	AuthMethods    []AuthMethodInfo            `json:"authMethods,omitempty"`
-	ExecutablePath string                      `json:"executablePath,omitempty"`
-	Version        string                      `json:"version,omitempty"`
-	DefaultModel   string                      `json:"defaultModel,omitempty"`
-	Models         []ModelInfo                 `json:"models,omitempty"`
-	Capabilities   domain.ProviderCapabilities `json:"capabilities"`
-	Detail         string                      `json:"detail,omitempty"`
-	Error          string                      `json:"error,omitempty"`
+	InstanceID         domain.ProviderInstanceID   `json:"instanceId"`
+	Driver             domain.ProviderDriverKind   `json:"driver"`
+	DisplayName        string                      `json:"displayName"`
+	Installed          bool                        `json:"installed"`
+	Available          bool                        `json:"available"`
+	AuthRequired       bool                        `json:"authRequired,omitempty"`
+	AuthMethods        []AuthMethodInfo            `json:"authMethods,omitempty"`
+	ExecutablePath     string                      `json:"executablePath,omitempty"`
+	Version            string                      `json:"version,omitempty"`
+	Compatibility      CompatibilityStatus         `json:"compatibility,omitempty"`
+	PolicyDetail       string                      `json:"policyDetail,omitempty"`
+	Remediation        string                      `json:"remediation,omitempty"`
+	PackageManagerHint string                      `json:"packageManagerHint,omitempty"`
+	DefaultModel       string                      `json:"defaultModel,omitempty"`
+	Models             []ModelInfo                 `json:"models,omitempty"`
+	Capabilities       domain.ProviderCapabilities `json:"capabilities"`
+	Detail             string                      `json:"detail,omitempty"`
+	Error              string                      `json:"error,omitempty"`
 }
 
 type RuntimePolicy struct {
@@ -437,6 +490,25 @@ type SessionHandle interface {
 
 type BackgroundTaskSource interface {
 	BackgroundTaskIDs() []string
+}
+
+type PrepareCompactionInput struct {
+	ThreadID             domain.ThreadID       `json:"threadId"`
+	AppThread            domain.AppThread      `json:"appThread"`
+	SourceProviderThread domain.ProviderThread `json:"sourceProviderThread"`
+	ModelSelection       domain.ModelSelection `json:"modelSelection"`
+	RuntimePolicy        RuntimePolicy         `json:"runtimePolicy"`
+	Env                  map[string]string     `json:"-"`
+}
+
+type PreparedCompaction struct {
+	ProviderThread domain.ProviderThread `json:"providerThread"`
+	Summary        string                `json:"summary,omitempty"`
+	Metadata       map[string]any        `json:"metadata,omitempty"`
+}
+
+type PreparedCompactionAdapter interface {
+	PrepareCompaction(ctx context.Context, input PrepareCompactionInput) (PreparedCompaction, error)
 }
 
 type ProviderAdapter interface {

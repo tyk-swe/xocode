@@ -17,9 +17,11 @@ func queueIsHeld(proj *domain.ThreadProjection) bool {
 	if slices.ContainsFunc(proj.Runs, isHeld) {
 		return true
 	}
-	if active := (CommandPolicy{}).ActiveRun(proj); active != nil &&
-		(!active.IsContinuation() || interruptRequested(proj, active.ID)) {
-		return interruptRequested(proj, active.ID)
+	if active := (CommandPolicy{}).ActiveRun(proj); active != nil {
+		stop, requested := proj.StopRequest(active.ID)
+		if !active.IsContinuation() || requested {
+			return requested && !stop.GoalOnly
+		}
 	}
 	for _, run := range slices.Backward(proj.Runs) {
 		if run.IsContinuation() && run.Status != domain.RunStatusInterrupted {
@@ -28,8 +30,11 @@ func queueIsHeld(proj *domain.ThreadProjection) bool {
 		switch run.Status {
 		case domain.RunStatusQueued, domain.RunStatusCancelled, domain.RunStatusRolledBack:
 			continue
+		case domain.RunStatusInterrupted:
+			stop, _ := proj.StopRequest(run.ID)
+			return !stop.GoalOnly
 		}
-		return run.Status == domain.RunStatusInterrupted || run.Status == domain.RunStatusFailed
+		return run.Status == domain.RunStatusFailed
 	}
 	return false
 }
@@ -60,11 +65,15 @@ func setQueueHeld(change *threadChange, held bool) error {
 	return nil
 }
 
-func requestInterrupt(change *threadChange, run domain.Run, reason string) error {
-	if err := holdQueue(change); err != nil {
-		return err
+func requestInterrupt(change *threadChange, run domain.Run, reason string, goalOnly bool) error {
+	if run.Status == domain.RunStatusWaiting {
+		return nil
 	}
-	if run.Status == domain.RunStatusWaiting || interruptRequested(change.proj, run.ID) {
+	if stop, found := change.proj.StopRequest(run.ID); found {
+		if stop.GoalOnly && !goalOnly {
+			stop.GoalOnly, stop.Reason, stop.UpdatedAt = false, reason, change.now
+			return change.emitItem(stop)
+		}
 		return nil
 	}
 	return change.emitItem(domain.TurnItem{
@@ -74,6 +83,7 @@ func requestInterrupt(change *threadChange, run domain.Run, reason string) error
 		RunID:     &run.ID,
 		Status:    domain.TurnItemStatusPending,
 		Reason:    reason,
+		GoalOnly:  goalOnly,
 		UpdatedAt: change.now,
 	})
 }
@@ -104,21 +114,22 @@ func (p CommandPolicy) promoteQueue(change *threadChange) error {
 }
 
 type queuedMessage struct {
-	notification      bool
-	goalContinuation  bool
-	taskID            *domain.NodeID
-	message           domain.ConversationMessage
-	model             domain.ModelSelection
-	runtimeMode       *domain.RuntimeMode
-	interactionMode   *domain.InteractionMode
-	explicitQueue     bool
-	freshContext      bool
-	scheduledTaskID   domain.ScheduledTaskID
-	hold              bool
-	outputSchema      map[string]any
-	ceiling           *domain.PermissionCeiling
-	resumesUsageLimit bool
-	preparation       *domain.RunPreparation
+	notification               bool
+	goalContinuation           bool
+	restartContinuationOfRunID *domain.RunID
+	taskID                     *domain.NodeID
+	message                    domain.ConversationMessage
+	model                      domain.ModelSelection
+	runtimeMode                *domain.RuntimeMode
+	interactionMode            *domain.InteractionMode
+	explicitQueue              bool
+	freshContext               bool
+	scheduledTaskID            domain.ScheduledTaskID
+	hold                       bool
+	outputSchema               map[string]any
+	ceiling                    *domain.PermissionCeiling
+	resumesUsageLimit          bool
+	preparation                *domain.RunPreparation
 }
 
 func (p CommandPolicy) enqueueMessage(change *threadChange, queued queuedMessage) (domain.RunID, error) {

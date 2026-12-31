@@ -33,15 +33,16 @@ const (
 )
 
 type Meta struct {
-	Mode       string
-	Accent     color.Color
-	Model      string
-	Provider   string
-	Effort     string
-	Fast       bool
-	Permission string
-	Dangerous  bool
-	Notice     string
+	Mode           string
+	Accent         color.Color
+	Model          string
+	Provider       string
+	Effort         string
+	Fast           bool
+	Permission     string
+	Dangerous      bool
+	AdditionalDirs int
+	Notice         string
 }
 
 type span struct {
@@ -100,6 +101,17 @@ type detail struct {
 	separator string
 }
 
+func additionalDirBadge(count int) string {
+	switch {
+	case count <= 0:
+		return ""
+	case count == 1:
+		return "+1 dir"
+	default:
+		return "+" + strconv.Itoa(count) + " dirs"
+	}
+}
+
 func (m Model) details(width int, meta Meta) (string, []span) {
 	text := lipgloss.NewStyle().Foreground(m.palette.Text)
 	muted := lipgloss.NewStyle().Foreground(m.palette.Muted)
@@ -108,6 +120,7 @@ func (m Model) details(width int, meta Meta) (string, []span) {
 	if meta.Dangerous {
 		permission = warning
 	}
+	dirBadge := additionalDirBadge(meta.AdditionalDirs)
 	build := func(model, provider string) []detail {
 		parts := []detail{
 			{text: meta.Mode, style: lipgloss.NewStyle().Foreground(meta.Accent), target: TargetMode},
@@ -116,6 +129,7 @@ func (m Model) details(width int, meta Meta) (string, []span) {
 			{text: meta.Effort, style: warning.Bold(true), target: TargetEffort, separator: " · "},
 			{style: warning, target: TargetSpeed, separator: " · "},
 			{text: meta.Permission, style: permission, target: TargetPermission, separator: " · "},
+			{text: dirBadge, style: muted, separator: " · "},
 			{text: meta.Notice, style: warning, separator: " · "},
 		}
 		if meta.Fast {
@@ -180,6 +194,7 @@ func (m Model) Popup(width, height int) []string {
 		column = max(column, ansi.StringWidth(name)+nameGap)
 	}
 	inner := max(width-2*barWidth-1, 0)
+	column = min(column, inner/2)
 	start := m.popupStart(height)
 	rows := make([]string, 0, height)
 	for i := start; i < min(start+height, len(names)); i++ {

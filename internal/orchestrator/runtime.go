@@ -35,6 +35,8 @@ type Runtime struct {
 	approvalMu         sync.Mutex
 	approvalWaiters    map[domain.RuntimeRequestID]chan ToolApprovalResponse
 	sessions           *SessionManager
+	pacer              *delegationPacer
+	bgCompaction       *backgroundCompactionCoordinator
 	setupTimeout       time.Duration
 	permissionRules    PermissionRuleManager
 }

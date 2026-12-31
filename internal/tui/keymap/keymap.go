@@ -31,6 +31,7 @@ const (
 	ThreadWorktree         ID = "thread.new_worktree"
 	ThreadRename           ID = "thread.rename"
 	ThreadRetitle          ID = "thread.retitle"
+	ThreadTags             ID = "thread.tags"
 	ThreadPin              ID = "thread.pin"
 	ThreadSettle           ID = "thread.settle"
 	ThreadAutoSettle       ID = "thread.auto-settle"
@@ -87,6 +88,7 @@ const (
 	TranscriptInspectBlock ID = "transcript.inspect_block"
 	TranscriptPrevBlock    ID = "transcript.prev_block"
 	TranscriptNextBlock    ID = "transcript.next_block"
+	TranscriptFind         ID = "transcript.find"
 	SidebarToggle          ID = "sidebar.toggle"
 	SidebarScrollUp        ID = "sidebar.scroll_up"
 	SidebarScrollDown      ID = "sidebar.scroll_down"
@@ -195,10 +197,11 @@ var commands = []Command{
 	{ID: NavBack, Category: CategoryThread, Title: "Navigate back", Keys: []string{"alt+-", "ctrl+alt+left"}, SearchOnly: true},
 	{ID: NavForward, Category: CategoryThread, Title: "Navigate forward", Keys: []string{"alt+=", "ctrl+alt+right"}, SearchOnly: true},
 	{ID: ThreadWaiting, Category: CategoryThread, Title: "Next waiting thread", Leader: "w", Hint: "waiting", Keys: []string{"alt+w"}},
-	{ID: ProjectAdd, Category: CategoryThread, Title: "Add a project directory", Slash: "project", Args: "add [path]", SearchOnly: true},
+	{ID: ProjectAdd, Category: CategoryThread, Title: "Add or relocate a project directory", Slash: "project", Args: "add [path] | relocate [path]", SearchOnly: true},
 	{ID: ProjectInit, Category: CategoryThread, Title: "Initialize AGENTS.md project instructions", Slash: "init", Args: "[--force]", SearchOnly: true},
 	{ID: ThreadRename, Category: CategoryThread, Title: "Rename thread", Leader: "R", Hint: "rename", Slash: "rename", Args: "[title]", SearchOnly: true},
 	{ID: ThreadRetitle, Category: CategoryThread, Title: "Regenerate thread title", Slash: "retitle", SearchOnly: true},
+	{ID: ThreadTags, Category: CategoryThread, Title: "Edit thread tags", Slash: "tags", Aliases: []string{"tag"}, Args: "[tag,...]", SearchOnly: true},
 	{ID: ThreadPin, Category: CategoryThread, Title: "Pin or unpin thread", Slash: "pin", SearchOnly: true},
 	{ID: ThreadSettle, Category: CategoryThread, Title: "Settle or reactivate thread", Slash: "settle", SearchOnly: true},
 	{ID: ThreadAutoSettle, Category: CategoryThread, Title: "Toggle automatic settlement", Slash: "auto-settle", SearchOnly: true},
@@ -263,11 +266,12 @@ var commands = []Command{
 	{ID: TranscriptInspectBlock, Category: CategoryView, Title: "Inspect focused transcript block", Keys: []string{"alt+i"}, SearchOnly: true},
 	{ID: TranscriptPrevBlock, Category: CategoryView, Title: "Target previous transcript block", Keys: []string{"alt+["}, Hidden: true},
 	{ID: TranscriptNextBlock, Category: CategoryView, Title: "Target next transcript block", Keys: []string{"alt+]"}, Hidden: true},
+	{ID: TranscriptFind, Category: CategoryView, Title: "Find in thread", Keys: []string{"ctrl+f"}, Leader: "f", Hint: "find", Slash: "find", Args: "[query]"},
 	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]", SearchOnly: true},
 	{ID: Redo, Category: CategoryView, Title: "Redo the last rollback", Leader: "r", Hint: "redo", Slash: "redo", SearchOnly: true},
 	{ID: SubagentsOpen, Category: CategoryView, Title: "Show subagents", SearchOnly: true},
 	{ID: WorkflowsOpen, Category: CategoryView, Title: "Show workflows", Slash: "workflows", Aliases: []string{"workflow"}, Args: "[resume|list|tools]", SearchOnly: true},
-	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell", SearchOnly: true},
+	{ID: ShellOpen, Category: CategoryView, Title: "Open workspace shell", Leader: "t", Hint: "shell", Slash: "shell", Args: "[new|list]", SearchOnly: true},
 	{ID: EditorOpen, Category: CategoryView, Title: "Edit workspace file", Slash: "edit", Args: "[path]", SearchOnly: true},
 	{ID: ExecCommand, Category: CategoryView, Title: "Run command in workspace", Slash: "exec", Args: "<command>", NeedsArgs: true, SearchOnly: true},
 	{ID: ScrollPageUp, Scope: Composer, Category: CategoryView, Title: "Scroll up a page", Keys: []string{"pgup"}, Hidden: true},

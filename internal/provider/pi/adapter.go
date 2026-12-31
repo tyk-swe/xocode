@@ -15,6 +15,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
+	"github.com/tyk-swe/xocode/internal/provider/transcript"
 )
 
 const (
@@ -56,14 +57,41 @@ func NewAdapter(cfg Config) *Adapter {
 }
 
 var (
-	_ provider.ProviderAdapter = (*Adapter)(nil)
-	_ provider.SessionHandle   = (*Session)(nil)
+	_ provider.ProviderAdapter               = (*Adapter)(nil)
+	_ provider.NativeSessionLister           = (*Adapter)(nil)
+	_ provider.NativeSessionTranscriptReader = (*Adapter)(nil)
+	_ provider.SessionHandle                 = (*Session)(nil)
 )
 
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return domain.DriverPi }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
 func (a *Adapter) NativeSessionStoreKey() string         { return a.cfg.SessionStoreKey }
+
+func (a *Adapter) transcriptRoot() string {
+	if envDir := provider.ExpandPath(provider.LookupEnvSlice(a.cfg.Env, "PI_CODING_AGENT_DIR")); envDir != "" {
+		return filepath.Join(envDir, "sessions")
+	}
+	if key := strings.TrimSpace(a.cfg.SessionStoreKey); key != "" {
+		return key
+	}
+	return filepath.Join(provider.DefaultPiAgentDir(), "sessions")
+}
+
+func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provider.NativeSessionInfo, error) {
+	sessions, err := transcript.Scan(ctx, domain.DriverPi, a.transcriptRoot(), cwd, transcript.DefaultBudget())
+	if err != nil {
+		return nil, err
+	}
+	for i := range sessions {
+		sessions[i].ProviderInstanceID = a.cfg.InstanceID
+	}
+	return sessions, nil
+}
+
+func (a *Adapter) ReadNativeSessionTranscript(ctx context.Context, sessionID string) (provider.NativeSessionTranscript, error) {
+	return transcript.ReadTranscript(ctx, domain.DriverPi, a.transcriptRoot(), sessionID, transcript.DefaultBudget())
+}
 
 func (a *Adapter) resolvedEnv(ctx context.Context) ([]string, error) {
 	if a.cfg.EnvResolver != nil {
@@ -82,22 +110,19 @@ func isLegacyPiACPBinary(binary string) bool {
 	return base == "pi-acp"
 }
 
-// resolveBinary maps legacy `pi-acp` configs to native `pi` when no legacy
-// pi-acp arguments are configured, or returns a clear migration error if legacy
-// pi-acp arguments exist.
-func (a *Adapter) resolveBinary() (string, error) {
-	bin := strings.TrimSpace(a.cfg.Binary)
+func ResolveBinary(binary string, extraArgs []string) (string, error) {
+	bin := strings.TrimSpace(binary)
 	if bin == "" {
 		return "pi", nil
 	}
 	if isLegacyPiACPBinary(bin) {
-		if len(a.cfg.ExtraArgs) > 0 {
+		if len(extraArgs) > 0 {
 			return "", &provider.AdapterError{
 				Driver: domain.DriverPi,
 				Class:  domain.FailureClassValidationError,
 				Message: fmt.Sprintf(
 					"legacy pi-acp arguments (%s) are not supported by the native Pi RPC driver; update your provider config to use command = \"pi\" without pi-acp arguments",
-					strings.Join(a.cfg.ExtraArgs, " "),
+					strings.Join(extraArgs, " "),
 				),
 			}
 		}
@@ -106,12 +131,16 @@ func (a *Adapter) resolveBinary() (string, error) {
 	return bin, nil
 }
 
+func (a *Adapter) resolveBinary() (string, error) {
+	return ResolveBinary(a.cfg.Binary, a.cfg.ExtraArgs)
+}
+
 func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	return domain.ProviderCapabilities{
 		Sessions: domain.SessionCapabilities{
 			SupportsModelSwitchInSession:        true,
 			SupportsProviderSwitchingViaHandoff: true,
-			SupportsRuntimeModeSwitchInSession:  true,
+			SupportsRuntimeModeSwitchInSession:  false,
 		},
 		Threads: domain.ThreadCapabilities{
 			CanCreateEmptyThread:  true,
@@ -191,6 +220,21 @@ func (a *Adapter) Capabilities() domain.ProviderCapabilities {
 	}
 }
 
+func (a *Adapter) probeSpec(binary string) provider.ProbeCLISpec {
+	return provider.ProbeCLISpec{
+		InstanceID:   a.cfg.InstanceID,
+		Driver:       domain.DriverPi,
+		DisplayName:  a.cfg.DisplayName,
+		CLIName:      "Pi",
+		Binary:       binary,
+		ExtraArgs:    a.cfg.ExtraArgs,
+		Env:          a.cfg.Env,
+		DefaultModel: a.cfg.DefaultModel,
+		Models:       a.cfg.Models,
+		Capabilities: a.Capabilities(),
+	}
+}
+
 func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 	binary, err := a.resolveBinary()
 	if err != nil {
@@ -202,19 +246,8 @@ func (a *Adapter) Probe(ctx context.Context) provider.ProbeResult {
 			Error:        err.Error(),
 		}
 	}
-	res := provider.ProbeCLI(ctx, provider.ProbeCLISpec{
-		InstanceID:   a.cfg.InstanceID,
-		Driver:       domain.DriverPi,
-		DisplayName:  a.cfg.DisplayName,
-		CLIName:      "Pi",
-		Binary:       binary,
-		ExtraArgs:    a.cfg.ExtraArgs,
-		Env:          a.cfg.Env,
-		DefaultModel: a.cfg.DefaultModel,
-		Models:       a.cfg.Models,
-		Capabilities: a.Capabilities(),
-	})
-	if isLegacyPiACPBinary(a.cfg.Binary) && res.Installed {
+	res := provider.ProbeCLI(ctx, a.probeSpec(binary))
+	if isLegacyPiACPBinary(a.cfg.Binary) && res.Installed && res.Available {
 		res.Detail = "Using native Pi RPC mode (migrated from legacy pi-acp config)"
 	}
 	return res
@@ -284,9 +317,12 @@ func splitPiModelID(model string) (string, string) {
 	return "", model
 }
 
-func (a *Adapter) OpenSession(_ context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
+func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInput) (provider.SessionHandle, error) {
 	binary, err := a.resolveBinary()
 	if err != nil {
+		return nil, err
+	}
+	if err := provider.ValidateSessionCompatibility(ctx, a.probeSpec(binary)); err != nil {
 		return nil, err
 	}
 	sessionID := cmp.Or(input.ProviderSessionID, domain.NewProviderSessionID())
@@ -385,16 +421,18 @@ type Session struct {
 	sessionCtx    context.Context
 	sessionCancel context.CancelFunc
 
-	mu           sync.Mutex
-	closed       bool
-	tools        *provider.ToolServer
-	ext          *materializedExtension
-	client       *rpcClient
-	nativeSessID string
-	sessionFile  string
-	providerSess domain.ProviderSession
-	activeTurn   *activeTurnState
-	appliedModel string
+	mu                     sync.Mutex
+	closed                 bool
+	tools                  *provider.ToolServer
+	ext                    *materializedExtension
+	client                 *rpcClient
+	nativeSessID           string
+	sessionFile            string
+	providerSess           domain.ProviderSession
+	activeTurn             *activeTurnState
+	appliedModel           string
+	appliedRuntimeMode     domain.RuntimeMode
+	appliedInteractionMode domain.InteractionMode
 }
 
 func (s *Session) SessionID() domain.ProviderSessionID { return s.sessionID }
@@ -451,15 +489,30 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 		s.mu.Unlock()
 		return nil, provider.ErrSessionStopped
 	}
+	wantRuntime, wantInteraction := effectivePiModes(s.runtimePolicy)
+	var staleClient *rpcClient
 	if s.client != nil {
-		c := s.client
-		s.mu.Unlock()
-		return c, nil
+		if s.appliedRuntimeMode == wantRuntime && s.appliedInteractionMode == wantInteraction {
+			c := s.client
+			s.mu.Unlock()
+			return c, nil
+		}
+		if s.activeTurn != nil {
+			s.mu.Unlock()
+			return nil, provider.ErrThreadInUse
+		}
+		staleClient = s.client
+		staleClient.superseded.Store(true)
+		s.client = nil
+		s.appliedModel = ""
 	}
 	if s.ext == nil {
 		ext, err := materializePiExtension(s.sessionID, s.tools)
 		if err != nil {
 			s.mu.Unlock()
+			if staleClient != nil {
+				_ = staleClient.Close()
+			}
 			return nil, &provider.AdapterError{
 				Driver:  domain.DriverPi,
 				Class:   domain.FailureClassProviderError,
@@ -477,6 +530,10 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 	nativeSessID := s.nativeSessID
 	sessionEnv := maps.Clone(s.sessionEnv)
 	s.mu.Unlock()
+
+	if staleClient != nil {
+		_ = staleClient.Close()
+	}
 
 	baseEnv, err := s.adapter.resolvedEnv(ctx)
 	if err != nil {
@@ -523,6 +580,7 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 	}
 	s.client = client
 	s.appliedModel = model
+	s.appliedRuntimeMode, s.appliedInteractionMode = effectivePiModes(policy)
 	s.mu.Unlock()
 	return client, nil
 }
@@ -698,20 +756,22 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	if err := s.ensureOpen(); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	if s.activeTurn != nil {
+		s.mu.Unlock()
+		return provider.ErrThreadInUse
+	}
+	if input.RuntimePolicy.RuntimeMode != "" {
+		s.runtimePolicy.RuntimeMode = input.RuntimePolicy.RuntimeMode
+	}
+	if input.RuntimePolicy.InteractionMode != "" {
+		s.runtimePolicy.InteractionMode = input.RuntimePolicy.InteractionMode
+	}
+	s.mu.Unlock()
+
 	client, err := s.ensureClient(ctx)
 	if err != nil {
 		return err
-	}
-
-	if input.RuntimePolicy.RuntimeMode != "" || input.RuntimePolicy.InteractionMode != "" {
-		s.mu.Lock()
-		if input.RuntimePolicy.RuntimeMode != "" {
-			s.runtimePolicy.RuntimeMode = input.RuntimePolicy.RuntimeMode
-		}
-		if input.RuntimePolicy.InteractionMode != "" {
-			s.runtimePolicy.InteractionMode = input.RuntimePolicy.InteractionMode
-		}
-		s.mu.Unlock()
 	}
 
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
@@ -862,23 +922,37 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 	return nil
 }
 
-func (s *Session) ApplyRuntimePolicy(_ context.Context, policy provider.RuntimePolicy) error {
+func (s *Session) ApplyRuntimePolicy(ctx context.Context, policy provider.RuntimePolicy) error {
 	if err := s.ensureOpen(); err != nil {
 		return err
 	}
 	s.mu.Lock()
+	next := s.runtimePolicy
 	if policy.RuntimeMode != "" {
-		s.runtimePolicy.RuntimeMode = policy.RuntimeMode
+		next.RuntimeMode = policy.RuntimeMode
 	}
 	if policy.InteractionMode != "" {
-		s.runtimePolicy.InteractionMode = policy.InteractionMode
+		next.InteractionMode = policy.InteractionMode
 	}
 	if policy.Cwd != "" {
-		s.runtimePolicy.Cwd = provider.CanonicalizeCWD(policy.Cwd)
-		s.cwd = s.runtimePolicy.Cwd
+		next.Cwd = provider.CanonicalizeCWD(policy.Cwd)
+	}
+	wantRuntime, wantInteraction := effectivePiModes(next)
+	needsRestart := s.client != nil && (s.appliedRuntimeMode != wantRuntime || s.appliedInteractionMode != wantInteraction)
+	if needsRestart && s.activeTurn != nil {
+		s.mu.Unlock()
+		return provider.ErrUnsupported
+	}
+	s.runtimePolicy = next
+	if policy.Cwd != "" {
+		s.cwd = next.Cwd
 	}
 	s.mu.Unlock()
-	return nil
+	if !needsRestart {
+		return nil
+	}
+	_, err := s.ensureClient(ctx)
+	return err
 }
 
 func (s *Session) RespondToRuntimeRequest(_ context.Context, input provider.RespondToRequestInput) error {
@@ -1075,8 +1149,15 @@ func (s *Session) Close(_ context.Context) error {
 	return nil
 }
 
-func (s *Session) handleProcessExit(exitErr error) {
+func (s *Session) handleProcessExit(exited *rpcClient, exitErr error) {
+	if exited != nil && exited.superseded.Load() {
+		return
+	}
 	s.mu.Lock()
+	if s.client != nil && s.client != exited {
+		s.mu.Unlock()
+		return
+	}
 	closed := s.closed
 	turn := s.activeTurn
 	s.activeTurn = nil
@@ -1490,6 +1571,17 @@ func (s *Session) handleUIRequest(env rpcEnvelope) {
 	policy := s.runtimePolicy
 	s.mu.Unlock()
 	if client == nil {
+		return
+	}
+
+	if method == "confirm" && policy.InteractionMode == domain.InteractionModePlan {
+		confirmed := false
+		_ = client.Send(s.sessionCtx, rpcUIResponse{
+			Type:      "extension_ui_response",
+			ID:        env.ID,
+			Confirmed: &confirmed,
+			Cancelled: true,
+		})
 		return
 	}
 

@@ -23,6 +23,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 type Option func(*cliConfig)
@@ -50,6 +51,7 @@ type cliConfig struct {
 	tuiRunner        TUIRunner
 	interactiveCheck InteractiveCheck
 	acpRegistry      acpregistry.Client
+	vendorUpgrader   *provider.UpgradeCoordinator
 	triageLookPath   TriageLookPath
 	triageLauncher   TriageLauncher
 }
@@ -85,6 +87,12 @@ func WithTUIRunner(fn TUIRunner) Option {
 func WithACPRegistry(client acpregistry.Client) Option {
 	return func(c *cliConfig) {
 		c.acpRegistry = client
+	}
+}
+
+func WithVendorUpgrader(coord *provider.UpgradeCoordinator) Option {
+	return func(c *cliConfig) {
+		c.vendorUpgrader = coord
 	}
 }
 
@@ -242,13 +250,48 @@ func (s *rootState) isInteractiveTTY() bool {
 	return true
 }
 
-func looksLikePath(arg string) bool {
-	if arg == "." || arg == ".." || strings.HasPrefix(arg, "~") || filepath.IsAbs(arg) {
+func hasExplicitPathPrefix(arg string) bool {
+	if arg == "." || arg == ".." || arg == "~" || filepath.IsAbs(arg) {
 		return true
 	}
-	separator := strings.IndexAny(arg, `/\`)
-	space := strings.IndexAny(arg, " \t\r\n")
-	return separator >= 0 && (space < 0 || separator < space)
+	for _, prefix := range []string{"./", `.\`, "../", `..\`, "~/", `~\`} {
+		if strings.HasPrefix(arg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksLikePath(arg string) bool {
+	if hasExplicitPathPrefix(arg) {
+		return true
+	}
+	if strings.ContainsAny(arg, " \t\r\n") {
+		return false
+	}
+	return strings.ContainsAny(arg, `/\`)
+}
+
+func validateLaunchProvider(ctx context.Context, backend *client.UI, providerID domain.ProviderInstanceID) error {
+	if providerID == "" {
+		return nil
+	}
+	providers, err := backend.ListProviders(ctx)
+	if err != nil {
+		return err
+	}
+	configured := make([]string, 0, len(providers))
+	for _, p := range providers {
+		if p.InstanceID == providerID {
+			return nil
+		}
+		configured = append(configured, string(p.InstanceID))
+	}
+	slices.Sort(configured)
+	if len(configured) == 0 {
+		return fmt.Errorf("unknown provider %q (no providers configured)", providerID)
+	}
+	return fmt.Errorf("unknown provider %q (available providers: %s)", providerID, strings.Join(configured, ", "))
 }
 
 func unknownCommandError(cmd *cobra.Command, arg string) error {
@@ -257,6 +300,33 @@ func unknownCommandError(cmd *cobra.Command, arg string) error {
 			arg, cmd.CommandPath(), strings.Join(suggestions, "\n\t"), cmd.CommandPath())
 	}
 	return fmt.Errorf("unknown command %q for %q (run '%s --help' for usage)", arg, cmd.CommandPath(), cmd.CommandPath())
+}
+
+func usageError(cmd *cobra.Command, err error) error {
+	return fmt.Errorf("%w\nUsage: %s\nRun '%s --help' for details", err, cmd.UseLine(), cmd.CommandPath())
+}
+
+func configureSubcommands(parent *cobra.Command) {
+	for _, cmd := range parent.Commands() {
+		if !cmd.Runnable() && cmd.HasSubCommands() {
+			cmd.Args = nil
+			cmd.SuggestionsMinimumDistance = parent.SuggestionsMinimumDistance
+			cmd.RunE = func(cmd *cobra.Command, args []string) error {
+				if len(args) > 0 {
+					return unknownCommandError(cmd, args[0])
+				}
+				return cmd.Help()
+			}
+		} else if validate := cmd.Args; validate != nil {
+			cmd.Args = func(cmd *cobra.Command, args []string) error {
+				if err := validate(cmd, args); err != nil {
+					return usageError(cmd, err)
+				}
+				return nil
+			}
+		}
+		configureSubcommands(cmd)
+	}
 }
 
 func (s *rootState) ensureInteractiveTUI() error {
@@ -528,12 +598,14 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 						targetPath = cwd
 					}
 				}
+				var workspaceRoot string
 				if !launch.Scratch && targetPath != "" {
 					proj, _, err := a.EnsureProject(ctx, targetPath)
 					if err != nil {
 						return err
 					}
 					req.InitialProject = proj.ID
+					workspaceRoot = proj.WorkspaceRoot
 				}
 				if continueLatest {
 					shells, err := a.ListThreads(ctx, app.ThreadFilter{ProjectID: req.InitialProject})
@@ -547,6 +619,22 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 						}
 					}
 					return st.cfg.tuiRunner(ctx, req)
+				}
+				if (hasPrompt || len(launch.Attach) > 0) && !launch.Scratch && req.InitialProject == "" {
+					if env := strings.TrimSpace(st.envName); env != "" {
+						return fmt.Errorf("starting a thread on remote environment %q requires a target project (pass -C <remote-path> or --scratch)", env)
+					}
+					return fmt.Errorf("starting a thread requires a target project (pass -C <path> or --scratch)")
+				}
+				if err := validateLaunchProvider(ctx, backend, launch.ModelSelection.InstanceID); err != nil {
+					return err
+				}
+				if strings.TrimSpace(st.envName) == "" && len(launch.AddDirs) > 0 {
+					normalizedDirs, err := orchestrator.NormalizeAdditionalDirs(launch.AddDirs, workspaceRoot)
+					if err != nil {
+						return err
+					}
+					launch.AddDirs = normalizedDirs
 				}
 				if hasPrompt || len(launch.Attach) > 0 {
 					created, err := a.CreateThread(ctx, app.CreateThreadInput{
@@ -658,6 +746,8 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 	)
 
 	root.InitDefaultCompletionCmd()
+	root.SetFlagErrorFunc(usageError)
+	configureSubcommands(root)
 	for _, c := range root.Commands() {
 		if c.Name() == "completion" {
 			c.GroupID = groupSettings

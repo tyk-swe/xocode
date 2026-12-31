@@ -19,6 +19,7 @@ const (
 type Entry struct {
 	MessageID *domain.MessageID
 	Key       string
+	ItemIDs   []string
 	Block     Block
 }
 

@@ -23,15 +23,14 @@ func decideRestartAttempt(
 	messageID domain.MessageID,
 	model *domain.ModelSelection,
 	now time.Time,
-) ([]domain.DomainEvent, domain.PendingOutboxEffect, error) {
-	var none domain.PendingOutboxEffect
+) (*threadChange, error) {
 	run := findRun(proj, runID)
 	if run == nil || run.ActiveAttemptID == nil {
-		return nil, none, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
+		return nil, fmt.Errorf("%w: %s", ErrRunNotFound, runID)
 	}
 	previous := findByID(proj.Attempts, *run.ActiveAttemptID, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID })
 	if previous == nil {
-		return nil, none, fmt.Errorf("%w: attempt %s", ErrRunNotFound, *run.ActiveAttemptID)
+		return nil, fmt.Errorf("%w: attempt %s", ErrRunNotFound, *run.ActiveAttemptID)
 	}
 
 	b := &threadChange{cmdID: cmdID, now: now, proj: proj}
@@ -48,7 +47,7 @@ func decideRestartAttempt(
 		request.Reason = restartReason
 		request.ResponseCapability = domain.RuntimeRequestResponseCapability{Type: "not_resumable", Reason: restartReason}
 		if err := b.emitAt(fmt.Sprintf("restart.request.%d", i), domain.EventRuntimeRequestUpdated, request, &runID, nil); err != nil {
-			return nil, none, err
+			return nil, err
 		}
 	}
 
@@ -56,7 +55,7 @@ func decideRestartAttempt(
 	superseded.Status = domain.RunAttemptStatusSuperseded
 	superseded.CompletedAt = &now
 	if err := b.emitAt("restart.superseded", domain.EventRunAttemptUpdated, superseded, &runID, nil); err != nil {
-		return nil, none, err
+		return nil, err
 	}
 	if err := b.emitAt("restart.attempt", domain.EventRunAttemptCreated, domain.RunAttempt{
 		ID:                 attemptID,
@@ -73,7 +72,7 @@ func decideRestartAttempt(
 		},
 		StartedAt: &now,
 	}, &runID, nil); err != nil {
-		return nil, none, err
+		return nil, err
 	}
 	if err := b.emitAt("restart.node", domain.EventNodeUpdated, domain.ExecutionNode{
 		ID:           nodeID,
@@ -85,7 +84,7 @@ func decideRestartAttempt(
 		CountsForRun: true,
 		StartedAt:    &now,
 	}, &runID, nil); err != nil {
-		return nil, none, err
+		return nil, err
 	}
 
 	restarted := *run
@@ -96,7 +95,7 @@ func decideRestartAttempt(
 		restarted.ModelSelection = *model
 	}
 	if err := b.emitAt("restart.run", domain.EventRunUpdated, restarted, &runID, nil); err != nil {
-		return nil, none, err
+		return nil, err
 	}
 
 	b.addEffect(b.cmdID, domain.OutboxEffectRequest{
@@ -105,7 +104,7 @@ func decideRestartAttempt(
 		MessageID:            &messageID,
 		InterruptedAttemptID: &previous.ID,
 	})
-	return b.events, b.effects[0], nil
+	return b, nil
 }
 
 func (w *Runs) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxEffect) error {

@@ -218,7 +218,9 @@ func (m Model) render() string {
 		}
 		buf.Clear()
 	}
-	if m.diff != nil {
+	if m.terminal != nil {
+		m.drawTerminal(buf)
+	} else if m.diff != nil {
 		m.drawDiff(buf)
 	} else {
 		m.drawThread(buf)

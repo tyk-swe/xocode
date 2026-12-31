@@ -54,6 +54,7 @@ protect_dirty = true
 
 [compaction]
 auto_compact_tokens = 100000
+background_compact_ratio = 0.65
 idle_mode = "before_cache_expiry" # before_cache_expiry, on_return, or never
 idle_lead_seconds = 120
 handoff_token_cap = 4000
@@ -164,7 +165,8 @@ See [Interactive TUI](./tui.md#customizing-keybindings) for `[tui]` keybindings,
 
 ## Compaction, text generation, external MCP, and hooks
 
-- `[compaction]`: Controls automatic context compaction and handoff sizing. `auto_compact_tokens` sets the token threshold (100000 to 1000000, default `100000`). `idle_mode` chooses when idle compaction runs (`before_cache_expiry`, `on_return`, or `never`), `idle_lead_seconds` sets how many seconds before cache expiry to compact (default `120`), and `handoff_token_cap` bounds portable provider handoff summaries (1024 to 64000, default `4000`).
+- `[compaction]`: Controls automatic context compaction and handoff sizing. `auto_compact_tokens` sets the token threshold (100000 to 1000000, default `100000`). `background_compact_ratio` sets the fraction of `auto_compact_tokens` at which active sessions start background compaction (greater than `0` up to `1`, default `0.65`). `idle_mode` chooses when idle compaction runs (`before_cache_expiry`, `on_return`, or `never`), `idle_lead_seconds` sets how many seconds before cache expiry to compact (default `120`), and `handoff_token_cap` bounds portable provider handoff summaries (1024 to 64000, default `4000`).
+- `[provider_updates]`: Configures optional background auto-updates for idle vendor CLIs (`claude`, `codex`, `pi`). Set `auto_update = true` to opt in (default `false`), `check_interval_hours` to control polling cadence (default `6`), and `soak_window_hours` to set the minimum release age before auto-upgrading (default `24`). Releases rated `broken` or `unsupported` are always skipped, and individual providers can override their upgrade command via `upgrade_command = [...]` under `[providers.<id>]`.
 - `[text_generation]`: Configures an auxiliary model provider (`openai`, `anthropic`, `openrouter`, `ollama`, or `openai-compatible`) for generating thread titles, PR review guides, commit messages, branch names, and PR copy. Set `api_key_env` or `api_key_ref` for authentication, `base_url` for custom endpoints, and override per-feature models under `[text_generation.models]` (`default`, `thread_title`, `pr_guide`, `commit`, `branch`, `pr_copy`).
 - `[mcp]`: Configures the optional external MCP HTTP listener (`bind_address`, `port`, and `allow_local_webhooks`). Manage bearer tokens and inspect the endpoint URL with `xocode mcp url` and `xocode mcp token`. Client MCP servers live under `[mcp_servers]` and can be managed with `xocode mcp add`.
 - `[[hooks]]`: Defines global lifecycle hooks (up to 50) that run shell commands on `PreToolUse`, `PostToolUse`, `PermissionRequest`, or `Stop`. Each entry takes `name`, `event`, `command`, optional glob `matcher`, `timeout_seconds` (default `30`, max `300`), and `blocking` (whether a non-zero exit blocks the action).
@@ -173,25 +175,29 @@ See [Interactive TUI](./tui.md#customizing-keybindings) for `[tui]` keybindings,
 
 ```bash
 xocode config show
+xocode config get <key>
 xocode config init [--force]
 xocode config set <key> <value>
 ```
 
-`xocode config show` uses the running server's settings. When the server is stopped, it previews the settings and providers for your current shell. Provider configuration edits made through `xocode provider` or `xocode config set` reload the running server's provider registry live without restarting the server. If you change shell environment variables (such as `PATH` or API keys) that the background server inherits, let active work finish and run `xocode server restart` from the desired shell.
+`xocode config show` uses the running server's settings, including configured fallback defaults and per-provider model visibility rules (`hidden_models` and `model_order`). `xocode config get <key>` prints the effective value of any supported configuration key (add `--json` for structured output). When the server is stopped, both commands preview the settings and providers for your current shell. Provider configuration edits made through `xocode provider` or `xocode config set` reload the running server's provider registry live without restarting the server. If you change shell environment variables (such as `PATH` or API keys) that the background server inherits, let active work finish and run `xocode server restart` from the desired shell.
 
-Supported `config set` keys (also listed by `xocode config set --help`):
+Supported `config get` and `config set` keys (also listed by `xocode config set --help`):
 
-- `defaults.provider`, `defaults.model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
+- `defaults.provider`, `defaults.model`, `defaults.fallback_provider`, `defaults.fallback_model`, `defaults.effort`, `defaults.fast_mode`, `defaults.follow_up_behavior`, `defaults.runtime_mode`, `defaults.interaction_mode`, `defaults.use_worktree`, `defaults.auto_checkpoint`, `defaults.usage_limit_retry`, `defaults.theme` (`auto`, `dark`, or `light`)
 - `tui.leader_key`, `tui.send_shortcut`, `tui.tool_call_visibility`
 - `settlement.after_days`, `settlement.settle_on_pull_request_terminal`, `settlement.keep_threads_with_pull_requests`
-- `compaction.auto_compact_tokens`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
+- `compaction.auto_compact_tokens`, `compaction.background_compact_ratio`, `compaction.idle_mode`, `compaction.idle_lead_seconds`, `compaction.handoff_token_cap`
 - `notifications.enabled`, `notifications.method`, `notifications.only_when_unfocused`, `notifications.tmux_passthrough`, `notifications.on_complete`, `notifications.on_failure`, `notifications.on_prompt`
 - `server.host`, `server.port`, `server.tls_cert_file`, `server.tls_key_file`, `server.tailscale_serve`, `server.tailscale_serve_port`
 - `diagnostics.otlp_endpoint`, `diagnostics.keep_awake`, `diagnostics.prune_interval_hours`, `diagnostics.outbox_retention_hours`, `diagnostics.tool_payload_retention_days`
 - `text_generation.provider`, `text_generation.base_url`, `text_generation.api_key_env`, `text_generation.api_key_ref`, `text_generation.model`, `text_generation.models.<feature>`
 - `mcp.bind_address`, `mcp.port`, `mcp.allow_local_webhooks`
+- `vcs.fetch_interval_seconds` (`0` disables background remote fetch, and a running server applies changes without a restart)
 - `db_path`, `custom_instructions`
-- `providers.<id>.default_model`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
+- `providers.<id>.default_model`, `providers.<id>.hidden_models`, `providers.<id>.model_order`, `providers.<id>.command`, `providers.<id>.display_name`, `providers.<id>.enabled`, `providers.<id>.workdir`, `providers.<id>.auth_method`
+
+`xocode config get` also reads `new_worktrees_start_from_origin` and `providers.<id>.models`, which `config set` cannot change.
 
 ## Project instructions
 

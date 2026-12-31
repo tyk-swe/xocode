@@ -29,10 +29,13 @@ func (e *Runs) markStopUnresponsive(ctx context.Context, eff domain.OutboxEffect
 }
 
 func (e *Runs) forceStopRun(ctx context.Context, cmd domain.RunForceStopCommand) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunForceStop, func(change *threadChange) error {
-
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdRunForceStop, func(change *threadChange) error {
 		return e.policy.DecideRunForceStop(change, cmd)
 	})
+	if err == nil {
+		e.pacer.ReleaseRun(cmd.RunID)
+	}
+	return receipt, err
 }
 
 func (p CommandPolicy) DecideRunForceStop(change *threadChange, cmd domain.RunForceStopCommand) error {
@@ -74,10 +77,13 @@ func (p CommandPolicy) DecideRunForceStop(change *threadChange, cmd domain.RunFo
 }
 
 func requestStopOnce(change *threadChange, run domain.Run, reason string) error {
-	if interruptRequested(change.proj, run.ID) {
+	if stop, found := change.proj.StopRequest(run.ID); found && !stop.GoalOnly {
 		return nil
 	}
-	return requestInterrupt(change, run, reason)
+	if err := holdQueue(change); err != nil {
+		return err
+	}
+	return requestInterrupt(change, run, reason, false)
 }
 
 func dropBackgroundWaits(change *threadChange) error {

@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
+	"github.com/tyk-swe/xocode/internal/tui/dock"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -23,6 +24,7 @@ const (
 	categoryPinned   = "Pinned"
 	categoryActive   = "Active"
 	categoryWorking  = "Working"
+	categorySnoozed  = "Snoozed"
 	categoryToday    = "Today"
 	categorySettled  = "Settled"
 	categoryArchived = "Archived"
@@ -31,7 +33,7 @@ const (
 
 	threadsTab           = "threads"
 	projectsTab          = "projects"
-	switcherWidth        = 104
+	switcherWidth        = 110
 	workingThreadsKey    = "working-threads:"
 	threadGroupKeyPrefix = "thread-group:"
 )
@@ -65,20 +67,25 @@ func (m Model) openSwitcher(preferredTab, query string) (Model, tea.Cmd) {
 		}, preferredTab
 	}
 	next, cmd := m.openList("Switch", switcherWidth, listSource{
-		search:  true,
-		domains: domainThreads | domainThreadProj | domainSearch | domainTheme,
-		key:     func(m Model) any { return m.canUndo() },
-		items:   Model.switcherItems,
-		typed:   Model.searchHits,
-		note:    Model.searchNotice,
-		empty:   "No threads or projects",
-		tabs:    tabs,
-		actions: Model.threadActions,
+		search:          true,
+		multiSelect:     true,
+		multiSelectTabs: []string{threadsTab},
+		domains:         domainThreads | domainThreadProj | domainSearch | domainTheme,
+		key:             func(m Model) any { return m.canUndo() },
+		items:           Model.switcherItems,
+		typed:           Model.searchHits,
+		note:            Model.searchNotice,
+		empty:           "No threads or projects",
+		tabs:            tabs,
+		actions:         Model.threadActions,
 	})
 	top := len(next.dialogs) - 1
 	l := next.dialogs[top].(listDialog)
 	l.Select = l.WithQuery(query)
 	next.dialogs[top] = l
+	if healthCmd := next.loadAllProjectsHealthCmd(next.projects); healthCmd != nil {
+		return next, tea.Batch(cmd, healthCmd)
+	}
 	return next, cmd
 }
 
@@ -118,9 +125,9 @@ func (m Model) threadActions() []dialog.Action[intent] {
 	})
 	project.Tabs = tab
 
-	tagsLabel := "tags"
+	tagsLabel := "hide tags"
 	if len(m.hiddenTags) > 0 {
-		tagsLabel = fmt.Sprintf("tags:%d", len(m.hiddenTags))
+		tagsLabel = fmt.Sprintf("hidden:%d", len(m.hiddenTags))
 	}
 	tags := modelAction(keymap.DialogFilterTags, tagsLabel, Model.openHiddenTagsFilter)
 	tags.Tabs = tab
@@ -143,8 +150,25 @@ func (m Model) threadActions() []dialog.Action[intent] {
 	undo.Hidden = !m.canUndo()
 	undo.Tabs = tab
 
+	relocate := keyAction(keymap.DialogRelocate, "relocate", false, func(m Model, selected string) (Model, tea.Cmd) {
+		id := domain.ProjectID(strings.TrimPrefix(selected, "relocate:"))
+		if m.findProject(id) == nil {
+			return m, nil
+		}
+		return m.openRelocateProject(id)
+	})
+	relocate.Tabs = []string{projectsTab}
+
+	actions := onThread(keymap.DialogActions, "actions", Model.openThreadActions)
+	actions.MultiIntent = func(selected []string) intent {
+		keys := slices.Clone(selected)
+		return func(m Model) (Model, tea.Cmd) {
+			return m.openSelectedThreadActions(keys)
+		}
+	}
+
 	return []dialog.Action[intent]{
-		onThread(keymap.DialogActions, "actions", Model.openThreadActions),
+		actions,
 		matches,
 		move(keymap.DialogMoveUp, "move", domain.ThreadMoveUp),
 		move(keymap.DialogMoveDown, "", domain.ThreadMoveDown),
@@ -153,7 +177,405 @@ func (m Model) threadActions() []dialog.Action[intent] {
 		archived,
 		group,
 		undo,
+		relocate,
 	}
+}
+
+type bulkThreadAction struct {
+	key         string
+	title       string
+	description string
+	verb        string
+	threadIDs   []domain.ThreadID
+	setValue    bool
+	inboxAction domain.CommandType
+	flag        threadFlag
+	isInbox     bool
+	isDelete    bool
+}
+
+type bulkThreadActions struct {
+	selected []domain.ThreadID
+	pin      *bulkThreadAction
+	settle   *bulkThreadAction
+	archive  *bulkThreadAction
+	read     *bulkThreadAction
+	delete   *bulkThreadAction
+}
+
+func (b bulkThreadActions) list() []bulkThreadAction {
+	var out []bulkThreadAction
+	for _, act := range []*bulkThreadAction{b.pin, b.settle, b.archive, b.read, b.delete} {
+		if act != nil && len(act.threadIDs) > 0 {
+			out = append(out, *act)
+		}
+	}
+	return out
+}
+
+func threadCountLabel(n int) string {
+	if n == 1 {
+		return "1 thread"
+	}
+	return fmt.Sprintf("%d threads", n)
+}
+
+func resolveBulkThreadActions(threads []domain.ThreadShell, unread map[domain.ThreadID]bool) bulkThreadActions {
+	if len(threads) == 0 {
+		return bulkThreadActions{}
+	}
+	allIDs := make([]domain.ThreadID, 0, len(threads))
+	var unpinnedIDs, pinnedIDs []domain.ThreadID
+	var unsettledIDs, settledIDs []domain.ThreadID
+	var unarchivedIDs, archivedIDs []domain.ThreadID
+	var unreadIDs, readIDs []domain.ThreadID
+
+	for _, t := range threads {
+		allIDs = append(allIDs, t.ID)
+		if t.Pinned {
+			pinnedIDs = append(pinnedIDs, t.ID)
+		} else {
+			unpinnedIDs = append(unpinnedIDs, t.ID)
+		}
+		if t.Settled {
+			settledIDs = append(settledIDs, t.ID)
+		} else {
+			unsettledIDs = append(unsettledIDs, t.ID)
+		}
+		if t.ArchivedAt != nil {
+			archivedIDs = append(archivedIDs, t.ID)
+		} else {
+			unarchivedIDs = append(unarchivedIDs, t.ID)
+		}
+		if unread[t.ID] {
+			unreadIDs = append(unreadIDs, t.ID)
+		} else {
+			readIDs = append(readIDs, t.ID)
+		}
+	}
+
+	plan := bulkThreadActions{selected: allIDs}
+
+	if len(unpinnedIDs) > 0 {
+		plan.pin = &bulkThreadAction{
+			key:         "pin",
+			title:       fmt.Sprintf("Pin %s", threadCountLabel(len(unpinnedIDs))),
+			description: "Keep selected threads at the top",
+			verb:        "Pinned",
+			threadIDs:   unpinnedIDs,
+			flag:        flagPinned,
+			setValue:    true,
+		}
+	} else if len(pinnedIDs) > 0 {
+		plan.pin = &bulkThreadAction{
+			key:         "pin",
+			title:       fmt.Sprintf("Unpin %s", threadCountLabel(len(pinnedIDs))),
+			description: "Remove selected threads from pinned",
+			verb:        "Unpinned",
+			threadIDs:   pinnedIDs,
+			flag:        flagPinned,
+			setValue:    false,
+		}
+	}
+
+	if len(unsettledIDs) > 0 {
+		plan.settle = &bulkThreadAction{
+			key:         "settle",
+			title:       fmt.Sprintf("Settle %s", threadCountLabel(len(unsettledIDs))),
+			description: "Move selected threads to settled",
+			verb:        "Settled",
+			threadIDs:   unsettledIDs,
+			flag:        flagSettled,
+			setValue:    true,
+		}
+	} else if len(settledIDs) > 0 {
+		plan.settle = &bulkThreadAction{
+			key:         "settle",
+			title:       fmt.Sprintf("Reactivate %s", threadCountLabel(len(settledIDs))),
+			description: "Move selected threads back to active",
+			verb:        "Reactivated",
+			threadIDs:   settledIDs,
+			flag:        flagSettled,
+			setValue:    false,
+		}
+	}
+
+	if len(unarchivedIDs) > 0 {
+		plan.archive = &bulkThreadAction{
+			key:         "archive",
+			title:       fmt.Sprintf("Archive %s", threadCountLabel(len(unarchivedIDs))),
+			description: "Hide selected threads from the main list",
+			verb:        "Archived",
+			threadIDs:   unarchivedIDs,
+			flag:        flagArchived,
+			setValue:    true,
+		}
+	} else if len(archivedIDs) > 0 {
+		plan.archive = &bulkThreadAction{
+			key:         "archive",
+			title:       fmt.Sprintf("Unarchive %s", threadCountLabel(len(archivedIDs))),
+			description: "Restore selected threads to the main list",
+			verb:        "Unarchived",
+			threadIDs:   archivedIDs,
+			flag:        flagArchived,
+			setValue:    false,
+		}
+	}
+
+	if len(unreadIDs) > 0 {
+		plan.read = &bulkThreadAction{
+			key:         "read",
+			title:       fmt.Sprintf("Mark %s read", threadCountLabel(len(unreadIDs))),
+			description: "Clear inbox unread indicator",
+			verb:        "Marked read",
+			threadIDs:   unreadIDs,
+			isInbox:     true,
+			inboxAction: domain.CmdThreadReadMark,
+		}
+	} else if len(readIDs) > 0 {
+		plan.read = &bulkThreadAction{
+			key:         "read",
+			title:       fmt.Sprintf("Mark %s unread", threadCountLabel(len(readIDs))),
+			description: "Mark selected threads as unread",
+			verb:        "Marked unread",
+			threadIDs:   readIDs,
+			isInbox:     true,
+			inboxAction: domain.CmdThreadMarkUnread,
+		}
+	}
+
+	plan.delete = &bulkThreadAction{
+		key:         "delete",
+		title:       fmt.Sprintf("Delete %s", threadCountLabel(len(allIDs))),
+		description: "Remove threads, checkpoints and worktrees",
+		verb:        "Deleted",
+		threadIDs:   allIDs,
+		isDelete:    true,
+	}
+
+	return plan
+}
+
+func (m Model) openSelectedThreadActions(selectedKeys []string) (Model, tea.Cmd) {
+	ids := make([]domain.ThreadID, 0, len(selectedKeys))
+	seen := make(map[domain.ThreadID]struct{}, len(selectedKeys))
+	for _, key := range selectedKeys {
+		id := domain.ThreadID(key)
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		if _, ok := m.findThread(id); !ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return m, nil
+	}
+	if len(ids) == 1 {
+		return m.openThreadActions(ids[0])
+	}
+	return m.openBulkThreadActions(ids)
+}
+
+func (m Model) resolveSelectedThreads(ids []domain.ThreadID) []domain.ThreadShell {
+	threads := make([]domain.ThreadShell, 0, len(ids))
+	for _, id := range ids {
+		if thread, ok := m.findThread(id); ok {
+			threads = append(threads, thread)
+		}
+	}
+	return threads
+}
+
+func (m Model) openBulkThreadActions(ids []domain.ThreadID) (Model, tea.Cmd) {
+	targetIDs := slices.Clone(ids)
+	if len(m.resolveSelectedThreads(targetIDs)) == 0 {
+		return m, nil
+	}
+	return m.openList("Thread actions", dialog.Medium, listSource{
+		domains: domainThreads | domainThreadProj,
+		note: func(m Model) string {
+			count := len(m.resolveSelectedThreads(targetIDs))
+			return fmt.Sprintf("%s selected", threadCountLabel(count))
+		},
+		items: func(m Model) []dialog.Item[intent] {
+			threads := m.resolveSelectedThreads(targetIDs)
+			if len(threads) == 0 {
+				return nil
+			}
+			plan := resolveBulkThreadActions(threads, m.unread)
+			actions := plan.list()
+			items := make([]dialog.Item[intent], 0, len(actions))
+			for _, act := range actions {
+				action := act
+				item := dialog.Item[intent]{
+					Key:         action.key,
+					Title:       action.title,
+					Description: action.description,
+					Hint:        threadCountLabel(len(action.threadIDs)),
+				}
+				if action.isDelete {
+					item.KeepOpen = true
+					item.Intent = func(m Model) (Model, tea.Cmd) {
+						return m.openBulkDeleteThreads(action.threadIDs)
+					}
+				} else {
+					item.Intent = func(m Model) (Model, tea.Cmd) {
+						return m.runBulkThreadAction(action)
+					}
+				}
+				items = append(items, item)
+			}
+			return items
+		},
+	})
+}
+
+func (m Model) openBulkDeleteThreads(ids []domain.ThreadID) (Model, tea.Cmd) {
+	targets := slices.Clone(ids)
+	count := len(targets)
+	if count == 0 {
+		return m, nil
+	}
+	confirm := dialog.NewConfirm(
+		m.palette,
+		fmt.Sprintf("Delete %s?", threadCountLabel(count)),
+		fmt.Sprintf("Permanently delete %d selected threads and remove their saved checkpoints and worktrees? This cannot be undone.", count),
+		dialog.Medium,
+		[]dialog.ConfirmOption[intent]{
+			{Label: "Keep threads", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }},
+			{
+				Label:       fmt.Sprintf("Delete %s", threadCountLabel(count)),
+				Hint:        "cannot undo",
+				Destructive: true,
+				Intent: func(m Model) (Model, tea.Cmd) {
+					if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
+						m = m.popDialog()
+					}
+					return m.runBulkThreadAction(bulkThreadAction{
+						verb:      "Deleted",
+						threadIDs: targets,
+						isDelete:  true,
+					})
+				},
+			},
+		},
+	)
+	return m.pushDialog(confirm), nil
+}
+
+func (m Model) clearSwitcherSelection() Model {
+	if len(m.dialogs) == 0 {
+		return m
+	}
+	var updated []dialog.Dialog[intent]
+	for i, d := range m.dialogs {
+		list, ok := d.(listDialog)
+		if !ok || !list.source.multiSelect || list.SelectedCount() == 0 {
+			continue
+		}
+		if updated == nil {
+			updated = slices.Clone(m.dialogs)
+		}
+		list.Select = list.ClearSelection()
+		updated[i] = list
+	}
+	if updated != nil {
+		m.dialogs = updated
+	}
+	return m
+}
+
+func (m Model) runBulkThreadAction(action bulkThreadAction) (Model, tea.Cmd) {
+	m = m.clearSwitcherSelection()
+	targets := slices.Clone(action.threadIDs)
+	if len(targets) == 0 {
+		return m, nil
+	}
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		succeeded := make([]domain.ThreadID, 0, len(targets))
+		var failed []bulkThreadFailure
+		for _, id := range targets {
+			var err error
+			switch {
+			case action.isDelete:
+				_, err = b.Dispatch(ctx, choices.DeleteThread(id))
+			case action.isInbox:
+				_, err = b.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action.inboxAction})
+			case action.flag == flagPinned:
+				_, err = b.Dispatch(ctx, domain.ThreadPinSetCommand{
+					BaseCommand: domain.NewBaseCommand(id, domain.CmdThreadPinSet),
+					Pinned:      action.setValue,
+				})
+			case action.flag == flagSettled:
+				_, err = b.Dispatch(ctx, choices.SetSettled(id, action.setValue))
+			case action.flag == flagArchived:
+				_, err = b.Dispatch(ctx, choices.SetArchived(id, action.setValue))
+			}
+			if err != nil {
+				failed = append(failed, bulkThreadFailure{threadID: id, err: err})
+				continue
+			}
+			succeeded = append(succeeded, id)
+		}
+		return bulkThreadActionMsg{
+			verb:      action.verb,
+			deleted:   action.isDelete,
+			succeeded: succeeded,
+			failed:    failed,
+		}
+	})
+}
+
+func (m Model) finishBulkThreadAction(msg bulkThreadActionMsg) (Model, tea.Cmd) {
+	var cmds []tea.Cmd
+	if msg.deleted {
+		activeDeleted := false
+		for _, id := range msg.succeeded {
+			m.removeThread(id)
+			if m.activeThreadID == id {
+				activeDeleted = true
+			}
+		}
+		if activeDeleted {
+			var draft tea.Cmd
+			m, draft = m.startDraft(m.activeProjectID())
+			if draft != nil {
+				cmds = append(cmds, draft)
+			}
+		}
+	}
+
+	total := len(msg.succeeded) + len(msg.failed)
+	if len(msg.failed) == 0 {
+		cmds = append(cmds, m.setToast(toastSuccess, fmt.Sprintf("%s %s", msg.verb, threadCountLabel(len(msg.succeeded)))))
+	} else {
+		failedParts := make([]string, 0, len(msg.failed))
+		for _, f := range msg.failed {
+			failedParts = append(failedParts, fmt.Sprintf("%s (%s)", f.threadID, formatError(f.err)))
+		}
+		var text string
+		if len(msg.succeeded) > 0 {
+			succeededIDs := make([]string, len(msg.succeeded))
+			for i, id := range msg.succeeded {
+				succeededIDs[i] = string(id)
+			}
+			text = fmt.Sprintf("%s %d of %d threads (%s); failed: %s",
+				msg.verb, len(msg.succeeded), total, strings.Join(succeededIDs, ", "), strings.Join(failedParts, ", "))
+		} else {
+			text = fmt.Sprintf("%s failed for %s: %s",
+				msg.verb, threadCountLabel(len(msg.failed)), strings.Join(failedParts, ", "))
+		}
+		cmds = append(cmds, m.setToast(toastError, text))
+	}
+
+	cmds = append(cmds, m.loadSnapshotCmd())
+	if m.activeThreadID != "" {
+		cmds = append(cmds, m.loadThreadCmd(m.activeThreadID))
+	}
+	return m, tea.Batch(cmds...)
 }
 
 func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
@@ -186,6 +608,13 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 			if m.unread[id] {
 				readTitle, readCmd = "Mark read", domain.CmdThreadReadMark
 			}
+			snooze := dialog.Item[intent]{Key: "snooze", Title: "Snooze thread", Intent: func(m Model) (Model, tea.Cmd) {
+				return m.openSnooze(id)
+			}}
+			if current.IsSnoozed(m.now()) {
+				snooze.Title = "Wake thread"
+				snooze.Intent = func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, domain.CmdThreadSnoozeSet, "") }
+			}
 			tagsDesc := "Add or remove thread tags"
 			if len(current.Tags) > 0 {
 				tagsDesc = formatThreadTags(current.Tags)
@@ -197,6 +626,7 @@ func (m Model) openThreadActions(id domain.ThreadID) (Model, tea.Cmd) {
 				{Key: "settle", Title: settleTitle, Description: "Move between active and settled", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagSettled, id) }},
 				{Key: "archive", Title: archiveTitle, Description: "Hide or restore from the main list", Intent: func(m Model) (Model, tea.Cmd) { return m.toggleThreadFlag(flagArchived, id) }},
 				{Key: "read", Title: readTitle, Description: "Update inbox unread indicator", Intent: func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, readCmd, "") }},
+				snooze,
 				{Key: "delete", Title: "Delete thread", Description: "Remove thread, checkpoints and worktree", KeepOpen: true, Intent: func(m Model) (Model, tea.Cmd) { return m.openDeleteThread(id) }},
 			}
 		},
@@ -214,6 +644,40 @@ func (m Model) openAddProject() (Model, tea.Cmd) {
 				return m, nil
 			}
 			return m, m.addProjectCmd(path)
+		}
+	})
+	return m.pushDialog(form), cmd
+}
+
+func (m Model) openRelocateProject(projectID domain.ProjectID) (Model, tea.Cmd) {
+	project := m.findProject(projectID)
+	if project == nil {
+		return m, m.setToast(toastError, "No active project to relocate")
+	}
+	initial := project.WorkspaceRoot
+	if initial == "" {
+		initial, _ = os.Getwd()
+	}
+	expectedMissing := ""
+	if m.isProjectWorkspaceMissing(*project) {
+		expectedMissing = project.WorkspaceRoot
+	}
+	hadRepoTrust := project.TrustedRepoScripts != nil
+	hadWorkflowTrust := len(project.TrustedWorkflowTriggers) > 0
+	oldRoot := project.WorkspaceRoot
+	title := "Relocate project"
+	if project.Title != "" {
+		title = "Relocate " + oneLine(project.Title)
+	}
+	form, cmd := dialog.NewForm(m.palette, title, "relocate", []dialog.Field{
+		{Label: "New directory", Value: initial, Placeholder: "/path/to/project"},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			path := strings.TrimSpace(values[0])
+			if path == "" {
+				return m, nil
+			}
+			return m, m.relocateProjectCmd(project.ID, oldRoot, path, expectedMissing, hadRepoTrust, hadWorkflowTrust)
 		}
 	})
 	return m.pushDialog(form), cmd
@@ -349,6 +813,7 @@ func (m Model) allKnownTags() []string {
 }
 
 func (m Model) setHiddenTags(tags []string) (Model, tea.Cmd) {
+	previous := slices.Clone(m.hiddenTags)
 	clean := domain.SanitizeStoredThreadTags(tags)
 	m.hiddenTags = clean
 	m.defaultConfig.TUI.HiddenTags = slices.Clone(clean)
@@ -356,7 +821,8 @@ func (m Model) setHiddenTags(tags []string) (Model, tea.Cmd) {
 	if m.backend == nil {
 		return m, nil
 	}
-	return m, m.saveHiddenTagsCmd(clean)
+	m.hiddenTagsSaveSeq++
+	return m, m.saveHiddenTagsCmd(m.hiddenTagsSaveSeq, clean, previous)
 }
 
 func (m Model) toggleHiddenTag(tag string) (Model, tea.Cmd) {
@@ -412,15 +878,24 @@ func (m Model) openHiddenTagsFilter() (Model, tea.Cmd) {
 					Intent:      func(m Model) (Model, tea.Cmd) { return m.setHiddenTags(nil) },
 				})
 			}
+			allShells := make([]domain.ThreadShell, 0, len(m.threads)+len(m.archivedThreads))
+			allShells = append(allShells, m.threads...)
+			allShells = append(allShells, m.archivedThreads...)
 			for _, tag := range known {
 				tagName := tag
 				hidden := slices.Contains(m.hiddenTags, tagName)
+				affected := len(domain.HiddenThreadIDs(allShells, []string{tagName}))
+				countDesc := fmt.Sprintf("%d threads", affected)
+				if affected == 1 {
+					countDesc = "1 thread"
+				}
 				item := dialog.Item[intent]{
-					Key:      "tag:" + tagName,
-					Title:    "#" + tagName,
-					Hint:     "visible",
-					KeepOpen: true,
-					Intent:   func(m Model) (Model, tea.Cmd) { return m.toggleHiddenTag(tagName) },
+					Key:         "tag:" + tagName,
+					Title:       "#" + tagName,
+					Description: countDesc,
+					Hint:        "visible",
+					KeepOpen:    true,
+					Intent:      func(m Model) (Model, tea.Cmd) { return m.toggleHiddenTag(tagName) },
 				}
 				if hidden {
 					item.Hint = "hidden"
@@ -465,12 +940,13 @@ func (m Model) workingThreadsToggleItem(count int) dialog.Item[intent] {
 		hint = "▾"
 	}
 	return dialog.Item[intent]{
-		Key:        workingThreadsKey,
-		Category:   categoryWorking,
-		Title:      fmt.Sprintf("Working (%d)", count),
-		Hint:       hint,
-		BrowseOnly: true,
-		KeepOpen:   true,
+		Key:           workingThreadsKey,
+		Category:      categoryWorking,
+		Title:         fmt.Sprintf("Working (%d)", count),
+		Hint:          hint,
+		BrowseOnly:    true,
+		KeepOpen:      true,
+		NoMultiSelect: true,
 		Intent: func(m Model) (Model, tea.Cmd) {
 			m.expandWorkingThreads = !m.expandWorkingThreads
 			m.bumpDomain(domainThreads)
@@ -487,12 +963,13 @@ func (m Model) threadGroupToggleItem(group domain.ThreadGroup, category string, 
 	}
 	groupID := group.ID
 	return dialog.Item[intent]{
-		Key:        threadGroupKeyPrefix + groupID,
-		Category:   category,
-		Title:      fmt.Sprintf("%s (%d)", oneLine(domain.NormalizeThreadGroupTitle(group.Title)), count),
-		Hint:       hint,
-		BrowseOnly: true,
-		KeepOpen:   true,
+		Key:           threadGroupKeyPrefix + groupID,
+		Category:      category,
+		Title:         fmt.Sprintf("%s (%d)", oneLine(domain.NormalizeThreadGroupTitle(group.Title)), count),
+		Hint:          hint,
+		BrowseOnly:    true,
+		KeepOpen:      true,
+		NoMultiSelect: true,
 		Intent: func(m Model) (Model, tea.Cmd) {
 			m.toggleThreadGroup(groupID)
 			return m, nil
@@ -542,6 +1019,22 @@ func (m Model) threadItems() []dialog.Item[intent] {
 			return t.ProjectID != activeProject
 		})
 	}
+	var snoozed []dialog.Item[intent]
+	now := m.now()
+	for _, thread := range threads {
+		if deferredThread(thread, now) {
+			snoozed = append(snoozed, m.threadItem(thread, categorySnoozed, m.projectTitle(thread.ProjectID)))
+		}
+	}
+	if len(snoozed) > 0 {
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			return deferredThread(t, now)
+		})
+	}
+	return append(m.visibleThreadItems(threads), snoozed...)
+}
+
+func (m Model) visibleThreadItems(threads []domain.ThreadShell) []dialog.Item[intent] {
 	if m.groupThreads {
 		return m.groupedThreadItems(threads)
 	}
@@ -624,8 +1117,41 @@ func (m Model) groupedThreadItems(threads []domain.ThreadShell) []dialog.Item[in
 	)
 }
 
+func (m Model) threadHasDraft(thread domain.ThreadShell) bool {
+	if thread.ID == m.activeThreadID {
+		if !m.composer.Empty() || m.freshContext || m.editingQueuedRunID != "" {
+			return true
+		}
+		if q, ok := m.prompt.(dock.Question); ok && q.HasDraft() {
+			return true
+		}
+	}
+	if saved, ok := m.threadDrafts[thread.ID]; ok && (!saved.draft.Empty() || saved.freshContext || saved.editingRun != "") {
+		return true
+	}
+	if thread.PendingRuntimeRequest != nil {
+		if q, ok := m.questionDrafts[thread.PendingRuntimeRequest.ID]; ok && q.HasDraft() {
+			return true
+		}
+		if _, ok := m.savedQuestionDrafts[thread.PendingRuntimeRequest.ID]; ok {
+			return true
+		}
+	}
+	for _, q := range m.questionDrafts {
+		if q.ThreadID() == thread.ID && q.HasDraft() {
+			return true
+		}
+	}
+	for _, snap := range m.savedQuestionDrafts {
+		if snap.ThreadID == thread.ID {
+			return true
+		}
+	}
+	return false
+}
+
 func (m Model) threadItem(thread domain.ThreadShell, category, detail string) dialog.Item[intent] {
-	parts := make([]string, 0, 3)
+	parts := make([]string, 0, 4)
 	if thread.IsSnoozed(m.now()) {
 		parts = append(parts, "snoozed until "+thread.SnoozedUntil.Local().Format("Jan 2 15:04"))
 	}
@@ -647,19 +1173,27 @@ func (m Model) threadItem(thread domain.ThreadShell, category, detail string) di
 	if tagBadges := formatThreadTags(thread.Tags); tagBadges != "" {
 		parts = append(parts, tagBadges)
 	}
+	hasDraft := m.threadHasDraft(thread)
+	if hasDraft {
+		parts = append(parts, "draft")
+	}
+	keywords := []string{
+		string(thread.ID), m.projectTitle(thread.ProjectID), thread.Branch,
+		string(thread.ProviderInstanceID), thread.ModelSelection.Model,
+		strings.Join(domain.SanitizeStoredThreadTags(thread.Tags), " "),
+	}
+	if hasDraft {
+		keywords = append(keywords, "draft")
+	}
 	item := dialog.Item[intent]{
 		Key:         string(thread.ID),
 		Category:    category,
 		Title:       cmp.Or(thread.Title, string(thread.ID)),
 		Description: strings.Join(parts, " · "),
-		Keywords: strings.Join([]string{
-			string(thread.ID), m.projectTitle(thread.ProjectID), thread.Branch,
-			string(thread.ProviderInstanceID), thread.ModelSelection.Model,
-			strings.Join(domain.SanitizeStoredThreadTags(thread.Tags), " "),
-		}, " "),
-		Hint:    m.threadHint(thread),
-		Current: thread.ID == m.activeThreadID,
-		Intent:  func(m Model) (Model, tea.Cmd) { return m.selectThread(thread.ID) },
+		Keywords:    strings.Join(keywords, " "),
+		Hint:        m.threadHint(thread),
+		Current:     thread.ID == m.activeThreadID,
+		Intent:      func(m Model) (Model, tea.Cmd) { return m.selectThread(thread.ID) },
 	}
 	switch {
 	case thread.PendingRuntimeRequest != nil && thread.PendingRuntimeRequest.Kind == domain.RequestKindUserInput:
@@ -732,7 +1266,8 @@ func (m Model) projectItems() []dialog.Item[intent] {
 		if project.ArchivedAt != nil || project.DeletedAt != nil {
 			continue
 		}
-		items = append(items, dialog.Item[intent]{
+		missing := m.isProjectWorkspaceMissing(project)
+		item := dialog.Item[intent]{
 			Key:         string(project.ID),
 			Tabs:        tab,
 			Title:       cmp.Or(project.Title, string(project.ID)),
@@ -741,7 +1276,31 @@ func (m Model) projectItems() []dialog.Item[intent] {
 			Hint:        "new thread",
 			Current:     m.draftMode && project.ID == m.activeProjectID(),
 			Intent:      func(m Model) (Model, tea.Cmd) { return m.startDraft(project.ID) },
-		})
+		}
+		if missing {
+			item.Marker = "△"
+			item.MarkerColor = m.palette.Warning
+			item.Description = "missing · " + project.WorkspaceRoot
+			item.Keywords = "project missing unreachable relocate " + project.WorkspaceRoot
+			item.Hint = "missing · " + keymap.DialogRelocate + " relocate"
+		}
+		items = append(items, item)
+		if missing {
+			projectID := project.ID
+			projectName := cmp.Or(project.Title, string(project.ID))
+			items = append(items, dialog.Item[intent]{
+				Key:         "relocate:" + string(projectID),
+				Tabs:        tab,
+				Title:       "Relocate " + projectName + "…",
+				Description: "Update moved directory for " + project.WorkspaceRoot,
+				Keywords:    "project relocate missing " + projectName + " " + project.WorkspaceRoot,
+				Hint:        "/project relocate",
+				Marker:      "↳",
+				MarkerColor: m.palette.Warning,
+				KeepOpen:    true,
+				Intent:      func(m Model) (Model, tea.Cmd) { return m.openRelocateProject(projectID) },
+			})
+		}
 	}
 	if cwd, err := os.Getwd(); err == nil && cwd != "" {
 		cleanCwd := filepath.Clean(cwd)
@@ -773,14 +1332,37 @@ func (m Model) projectItems() []dialog.Item[intent] {
 }
 
 func (m Model) changeInbox(id domain.ThreadID, action domain.CommandType, until string) (Model, tea.Cmd) {
-	return m, m.actionCmd("Thread updated", true, func(ctx context.Context, b Backend) error {
-		_, err := b.ChangeInbox(ctx, domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until})
-		return err
+	input := domain.ThreadInboxInput{ThreadID: id, Action: action, Until: until}
+	var undo func(Model) tea.Cmd
+	notice := "Thread updated"
+	if action == domain.CmdThreadSnoozeSet {
+		thread, ok := m.findThread(id)
+		if !ok {
+			return m, m.setToast(toastError, "No active thread")
+		}
+		notice = "Thread snoozed"
+		if until == "" {
+			notice = "Thread awake"
+		}
+		notice += " · ctrl+z to undo"
+		undo = func(m Model) tea.Cmd {
+			previous := domain.ThreadInboxInput{ThreadID: id, Action: action}
+			if thread.IsSnoozed(m.now()) {
+				previous.Until = thread.SnoozedUntil.Format(time.RFC3339Nano)
+			}
+			return m.actionCmd("Undone", true, func(ctx context.Context, b Backend) error {
+				_, err := b.ChangeInbox(ctx, previous)
+				return err
+			})
+		}
+	}
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		_, err := b.ChangeInbox(ctx, input)
+		return actionResultMsg{notice: notice, err: err, reload: true, undo: undo}
 	})
 }
 
-func (m Model) openSnooze() (Model, tea.Cmd) {
-	id := m.activeThreadID
+func (m Model) openSnooze(id domain.ThreadID) (Model, tea.Cmd) {
 	f, cmd := dialog.NewForm(m.palette, "Snooze thread", "snooze", []dialog.Field{{Label: "Until", Placeholder: "e.g. 30m, 2h, or 2026-01-15T09:00:00Z", Required: true}}, func(v []string) intent {
 		return func(m Model) (Model, tea.Cmd) { return m.changeInbox(id, domain.CmdThreadSnoozeSet, v[0]) }
 	})

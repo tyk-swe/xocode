@@ -124,18 +124,36 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 				return out.Value, config.ErrPolicyViolation
 			}
 			return out.Value, fmt.Errorf("%w: %s", config.ErrPolicyViolation, msg)
+		case "insufficient_scope":
+			msg := strings.TrimPrefix(out.Error, config.ErrInsufficientScope.Error()+": ")
+			if msg == config.ErrInsufficientScope.Error() {
+				return out.Value, config.ErrInsufficientScope
+			}
+			return out.Value, fmt.Errorf("%w: %s", config.ErrInsufficientScope, msg)
 		case "workspace_missing":
 			msg := strings.TrimPrefix(out.Error, orchestrator.ErrWorkspaceMissing.Error()+": ")
 			if msg == orchestrator.ErrWorkspaceMissing.Error() {
 				return out.Value, orchestrator.ErrWorkspaceMissing
 			}
 			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrWorkspaceMissing, msg)
+		case "invalid_relocate_target":
+			msg := strings.TrimPrefix(out.Error, orchestrator.ErrInvalidRelocateTarget.Error()+": ")
+			if msg == orchestrator.ErrInvalidRelocateTarget.Error() {
+				return out.Value, orchestrator.ErrInvalidRelocateTarget
+			}
+			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrInvalidRelocateTarget, msg)
 		case "project_relocate_conflict":
 			msg := strings.TrimPrefix(out.Error, orchestrator.ErrProjectRelocateConflict.Error()+": ")
 			if msg == orchestrator.ErrProjectRelocateConflict.Error() {
 				return out.Value, orchestrator.ErrProjectRelocateConflict
 			}
 			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrProjectRelocateConflict, msg)
+		case "shared_checkout_busy":
+			msg := strings.TrimPrefix(out.Error, orchestrator.ErrSharedCheckoutBusy.Error()+": ")
+			if msg == orchestrator.ErrSharedCheckoutBusy.Error() {
+				msg = ""
+			}
+			return out.Value, &sharedCheckoutBusyRPCError{detail: msg}
 		case "already_exists":
 			return out.Value, fmt.Errorf("%w: %s", os.ErrExist, out.Error)
 		case "push_hooks_approval_required":
@@ -144,6 +162,12 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 				return out.Value, forge.ErrPushHooksApprovalRequired
 			}
 			return out.Value, fmt.Errorf("%w: %s", forge.ErrPushHooksApprovalRequired, msg)
+		case "pr_force_sync_required":
+			msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPRForceSyncRequired.Error()), ": ")
+			if msg == "" {
+				return out.Value, forge.ErrPRForceSyncRequired
+			}
+			return out.Value, fmt.Errorf("%w: %s", forge.ErrPRForceSyncRequired, msg)
 		}
 		return out.Value, errors.New(out.Error)
 	}
@@ -228,4 +252,19 @@ func decode[T domain.Command](c *Command, data []byte) error {
 	}
 	c.Command = value
 	return nil
+}
+
+type sharedCheckoutBusyRPCError struct {
+	detail string
+}
+
+func (e *sharedCheckoutBusyRPCError) Error() string {
+	if e.detail == "" {
+		return orchestrator.ErrSharedCheckoutBusy.Error()
+	}
+	return fmt.Sprintf("%s: %s", orchestrator.ErrSharedCheckoutBusy.Error(), e.detail)
+}
+
+func (e *sharedCheckoutBusyRPCError) Unwrap() []error {
+	return []error{orchestrator.ErrSharedCheckoutBusy, orchestrator.ErrActiveRunInProgress}
 }

@@ -45,6 +45,10 @@ func TestHelperProcess(t *testing.T) {
 			fmt.Fprintln(os.Stderr, "broken claude binary")
 			os.Exit(1)
 		}
+		if v := os.Getenv("XOCODE_CLAUDE_FAKE_VERSION"); v != "" {
+			fmt.Println(v)
+			return
+		}
 		fmt.Println("2.1.305 (Claude Code)")
 		return
 	}
@@ -3559,4 +3563,111 @@ func TestStartTurnResolvesEnvWithoutHoldingSessionLockAndHonorsCancel(t *testing
 			t.Fatal("StartTurn did not return after RevealSecret unblocked")
 		}
 	})
+}
+
+func TestPrepareCompactionForksAndCompactsOffTurn(t *testing.T) {
+	t.Parallel()
+	adapter := newFakeClaudeAdapter(t, "echo_args")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{RuntimeMode: domain.RuntimeModeApprovalRequired, Cwd: t.TempDir()}
+	srcPT := domain.ProviderThread{
+		ID:                 domain.NewProviderThreadID(),
+		Driver:             domain.DriverClaude,
+		ProviderInstanceID: adapter.InstanceID(),
+		NativeThreadRef: &domain.ProviderRef{
+			Driver:   domain.DriverClaude,
+			NativeID: "sess_live_source",
+			Strength: domain.NativeRefStrong,
+		},
+	}
+
+	prepared, err := adapter.PrepareCompaction(ctx, provider.PrepareCompactionInput{
+		ThreadID:             threadID,
+		SourceProviderThread: srcPT,
+		ModelSelection:       domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		RuntimePolicy:        policy,
+	})
+	if err != nil {
+		t.Fatalf("PrepareCompaction: %v", err)
+	}
+	if !strings.Contains(prepared.Summary, "--resume sess_live_source") || !strings.Contains(prepared.Summary, "--fork-session") {
+		t.Fatalf("expected --resume sess_live_source --fork-session, got %q", prepared.Summary)
+	}
+	if prepared.ProviderThread.NativeThreadRef == nil || prepared.ProviderThread.NativeThreadRef.NativeID != "sess_args" {
+		t.Fatalf("expected distinct forked native session ID sess_args, got %+v", prepared.ProviderThread.NativeThreadRef)
+	}
+	if prepared.ProviderThread.ForkedFrom == nil || prepared.ProviderThread.ForkedFrom.ProviderThreadID != srcPT.ID {
+		t.Fatalf("expected ForkedFrom=%s, got %+v", srcPT.ID, prepared.ProviderThread.ForkedFrom)
+	}
+
+	sameIDSource := srcPT
+	sameIDSource.NativeThreadRef = &domain.ProviderRef{
+		Driver:   domain.DriverClaude,
+		NativeID: "sess_args",
+		Strength: domain.NativeRefStrong,
+	}
+	if _, err := adapter.PrepareCompaction(ctx, provider.PrepareCompactionInput{
+		ThreadID:             threadID,
+		SourceProviderThread: sameIDSource,
+		ModelSelection:       domain.ModelSelection{InstanceID: adapter.InstanceID()},
+		RuntimePolicy:        policy,
+	}); err == nil {
+		t.Fatal("expected PrepareCompaction to fail when forked session ID matches source session ID")
+	}
+}
+
+func TestClaudeOpenSessionGatesIncompatibleCLIVersions(t *testing.T) {
+	t.Parallel()
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		wantErr bool
+	}{
+		{name: "unsupported version fails fast", version: "0.5.0 (Claude Code)", wantErr: true},
+		{name: "broken version fails fast", version: "2.0.0 (Claude Code)", wantErr: true},
+		{name: "graceful version allowed", version: "1.5.0 (Claude Code)", wantErr: false},
+		{name: "supported version allowed", version: "2.1.305 (Claude Code)", wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := NewAdapter(Config{
+				Binary:    exe,
+				ExtraArgs: []string{"-test.run=TestHelperProcess", "--"},
+				Env:       append(os.Environ(), "GO_WANT_CLAUDE_HELPER=1", "XOCODE_CLAUDE_FAKE_VERSION="+tc.version),
+			})
+			sess, openErr := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+				ThreadID: domain.NewThreadID(),
+				RuntimePolicy: provider.RuntimePolicy{
+					Cwd: t.TempDir(),
+				},
+			})
+			if tc.wantErr {
+				if openErr == nil {
+					_ = sess.Close(context.Background())
+					t.Fatalf("expected OpenSession error for version %q", tc.version)
+				}
+				var adapterErr *provider.AdapterError
+				if !errors.As(openErr, &adapterErr) || adapterErr.Code != provider.FailureIncompatibleCLIVersion || !adapterErr.RefusedBeforePrompt {
+					t.Fatalf("expected incompatible_cli_version AdapterError with RefusedBeforePrompt, got %#v", openErr)
+				}
+				if !strings.Contains(openErr.Error(), "xocode provider upgrade claude") {
+					t.Fatalf("expected upgrade guidance in error, got %q", openErr.Error())
+				}
+				return
+			}
+			if openErr != nil {
+				t.Fatalf("expected OpenSession to succeed for %q, got %v", tc.version, openErr)
+			}
+			_ = sess.Close(context.Background())
+		})
+	}
 }

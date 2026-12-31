@@ -290,49 +290,56 @@ func (g *ThreadGoal) EffectiveMaxTurns() int {
 	return g.MaxTurns
 }
 
+type ContinuationChain struct {
+	Count      int         `json:"count,omitempty"`
+	Timestamps []time.Time `json:"timestamps,omitempty"`
+}
+
 type AppThread struct {
-	ID                     ThreadID                  `json:"id"`
-	ProjectID              ProjectID                 `json:"projectId"`
-	Title                  string                    `json:"title"`
-	GenerateTitle          bool                      `json:"generateTitle,omitempty"`
-	ProviderInstanceID     ProviderInstanceID        `json:"providerInstanceId"`
-	ModelSelection         ModelSelection            `json:"modelSelection"`
-	RuntimeMode            RuntimeMode               `json:"runtimeMode"`
-	InteractionMode        InteractionMode           `json:"interactionMode"`
-	Branch                 string                    `json:"branch,omitempty"`
-	WorktreePath           string                    `json:"worktreePath,omitempty"`
-	WorktreeOwned          bool                      `json:"worktreeOwned,omitempty"`
-	RepoWorktrees          []ThreadRepoWorktree      `json:"repoWorktrees,omitempty"`
-	WorktreeCleanedAt      *time.Time                `json:"worktreeCleanedAt,omitempty"`
-	AdditionalDirs         []string                  `json:"additionalDirs,omitempty"`
-	ActiveProviderThreadID *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
-	Lineage                ThreadLineage             `json:"lineage"`
-	Group                  *ThreadGroup              `json:"group,omitempty"`
-	ForkedFrom             *ThreadForkOrigin         `json:"forkedFrom,omitempty"`
-	WorkflowOrigin         *ThreadWorkflowOrigin     `json:"workflowOrigin,omitempty"`
-	CreatedBy              Actor                     `json:"createdBy"`
-	CreationSource         CreationSource            `json:"creationSource"`
-	RollbackRequestID      *CommandID                `json:"rollbackRequestId,omitempty"`
-	RollbackFailure        *RollbackFailure          `json:"rollbackFailure,omitempty"`
-	RollbackRedo           *RollbackRedoSnapshot     `json:"rollbackRedo,omitempty"`
-	CreatedAt              time.Time                 `json:"createdAt"`
-	UpdatedAt              time.Time                 `json:"updatedAt"`
-	PinnedAt               *time.Time                `json:"pinnedAt,omitempty"`
-	ManualOrder            int64                     `json:"manualOrder,omitempty"`
-	SettledAt              *time.Time                `json:"settledAt,omitempty"`
-	AutoSettleDisabledAt   *time.Time                `json:"autoSettleDisabledAt,omitempty"`
-	PendingSettle          bool                      `json:"pendingSettle,omitempty"`
-	SnoozedUntil           *time.Time                `json:"snoozedUntil,omitempty"`
-	Tags                   []string                  `json:"tags,omitempty"`
-	ToolOverrides          *ThreadToolOverrides      `json:"toolOverrides,omitempty"`
-	Goal                   *ThreadGoal               `json:"goal,omitempty"`
-	BackgroundWaits        []BackgroundWaitTask      `json:"backgroundWaits,omitempty"`
-	LinkedPullRequests     []ThreadLinkedPullRequest `json:"linkedPullRequests,omitempty"`
-	LinkedIssues           []ThreadLinkedIssue       `json:"linkedIssues,omitempty"`
-	ExplicitUnread         bool                      `json:"explicitUnread,omitempty"`
-	LastReadAt             *time.Time                `json:"lastReadAt,omitempty"`
-	ArchivedAt             *time.Time                `json:"archivedAt,omitempty"`
-	DeletedAt              *time.Time                `json:"deletedAt,omitempty"`
+	ID                      ThreadID                  `json:"id"`
+	ProjectID               ProjectID                 `json:"projectId"`
+	Title                   string                    `json:"title"`
+	GenerateTitle           bool                      `json:"generateTitle,omitempty"`
+	ProviderInstanceID      ProviderInstanceID        `json:"providerInstanceId"`
+	ModelSelection          ModelSelection            `json:"modelSelection"`
+	RuntimeMode             RuntimeMode               `json:"runtimeMode"`
+	InteractionMode         InteractionMode           `json:"interactionMode"`
+	Branch                  string                    `json:"branch,omitempty"`
+	WorktreePath            string                    `json:"worktreePath,omitempty"`
+	WorktreeOwned           bool                      `json:"worktreeOwned,omitempty"`
+	RepoWorktrees           []ThreadRepoWorktree      `json:"repoWorktrees,omitempty"`
+	WorktreeCleanedAt       *time.Time                `json:"worktreeCleanedAt,omitempty"`
+	AdditionalDirs          []string                  `json:"additionalDirs,omitempty"`
+	ActiveProviderThreadID  *ProviderThreadID         `json:"activeProviderThreadId,omitempty"`
+	Lineage                 ThreadLineage             `json:"lineage"`
+	Group                   *ThreadGroup              `json:"group,omitempty"`
+	ForkedFrom              *ThreadForkOrigin         `json:"forkedFrom,omitempty"`
+	WorkflowOrigin          *ThreadWorkflowOrigin     `json:"workflowOrigin,omitempty"`
+	CreatedBy               Actor                     `json:"createdBy"`
+	CreationSource          CreationSource            `json:"creationSource"`
+	RollbackRequestID       *CommandID                `json:"rollbackRequestId,omitempty"`
+	RollbackFailure         *RollbackFailure          `json:"rollbackFailure,omitempty"`
+	RollbackRedo            *RollbackRedoSnapshot     `json:"rollbackRedo,omitempty"`
+	CreatedAt               time.Time                 `json:"createdAt"`
+	UpdatedAt               time.Time                 `json:"updatedAt"`
+	PinnedAt                *time.Time                `json:"pinnedAt,omitempty"`
+	ManualOrder             int64                     `json:"manualOrder,omitempty"`
+	SettledAt               *time.Time                `json:"settledAt,omitempty"`
+	AutoSettleDisabledAt    *time.Time                `json:"autoSettleDisabledAt,omitempty"`
+	PendingSettle           bool                      `json:"pendingSettle,omitempty"`
+	SnoozedUntil            *time.Time                `json:"snoozedUntil,omitempty"`
+	Tags                    []string                  `json:"tags,omitempty"`
+	ToolOverrides           *ThreadToolOverrides      `json:"toolOverrides,omitempty"`
+	Goal                    *ThreadGoal               `json:"goal,omitempty"`
+	BackgroundWaits         []BackgroundWaitTask      `json:"backgroundWaits,omitempty"`
+	CancelledBackgroundWork []CancelledBackgroundWork `json:"cancelledBackgroundWork,omitempty"`
+	ContinuationChain       *ContinuationChain        `json:"continuationChain,omitempty"`
+	LinkedPullRequests      []ThreadLinkedPullRequest `json:"linkedPullRequests,omitempty"`
+	LinkedIssues            []ThreadLinkedIssue       `json:"linkedIssues,omitempty"`
+	ExplicitUnread          bool                      `json:"explicitUnread,omitempty"`
+	LastReadAt              *time.Time                `json:"lastReadAt,omitempty"`
+	ArchivedAt              *time.Time                `json:"archivedAt,omitempty"`
+	DeletedAt               *time.Time                `json:"deletedAt,omitempty"`
 }
 
 func (t AppThread) IsIsolatedWorktree() bool {
@@ -1051,7 +1058,7 @@ func (s Subagent) IsRunning() bool {
 }
 
 func (r Run) IsAutomatic() bool {
-	return r.Notification || r.DelegatedTaskID != nil || r.IsContinuation() || r.GoalContinuation
+	return r.Notification || r.DelegatedTaskID != nil || r.IsContinuation() || r.GoalContinuation || r.RestartContinuationOfRunID != nil
 }
 
 func (r Run) IsContinuation() bool {
@@ -1242,6 +1249,7 @@ type TurnItem struct {
 	Progress           string             `json:"progress,omitempty"`
 	Result             string             `json:"result,omitempty"`
 
+	GoalOnly       bool       `json:"goalOnly,omitempty"`
 	UnresponsiveAt *time.Time `json:"unresponsiveAt,omitempty"`
 	StartedAt      *time.Time `json:"startedAt,omitempty"`
 	CompletedAt    *time.Time `json:"completedAt,omitempty"`

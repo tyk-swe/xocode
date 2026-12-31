@@ -27,11 +27,31 @@ type sideChatPane struct {
 	contextThreadID domain.ThreadID
 	contextTitle    string
 	proj            *domain.ThreadProjection
+	activeRunProj   *domain.ThreadProjection
+	activeRunID     domain.RunID
 	timeline        transcript.Model
 	composer        composer.Model
 	hasSent         bool
 	loading         bool
 	openSeq         uint64
+}
+
+func activeRunIDFromProjection(proj *domain.ThreadProjection) domain.RunID {
+	if proj == nil {
+		return ""
+	}
+	for i := len(proj.Runs) - 1; i >= 0; i-- {
+		if domain.IsRunActive(proj.Runs[i].Status) {
+			return proj.Runs[i].ID
+		}
+	}
+	return ""
+}
+
+func (sc *sideChatPane) setProjection(proj *domain.ThreadProjection) {
+	sc.proj = proj
+	sc.activeRunProj = proj
+	sc.activeRunID = activeRunIDFromProjection(proj)
 }
 
 type sideChatOpenedMsg struct {
@@ -101,11 +121,10 @@ func (m Model) sideChatActiveRunID() domain.RunID {
 	if m.sideChat == nil || m.sideChat.loading || m.sideChat.proj == nil {
 		return ""
 	}
-	shell := domain.BuildThreadShell(*m.sideChat.proj)
-	if shell.ActiveRunID != nil {
-		return *shell.ActiveRunID
+	if m.sideChat.activeRunProj == m.sideChat.proj {
+		return m.sideChat.activeRunID
 	}
-	return ""
+	return activeRunIDFromProjection(m.sideChat.proj)
 }
 
 func (m Model) sideChatRunInProgress() bool {
@@ -160,26 +179,26 @@ func (m Model) activeThreadLineage() (domain.ThreadLineage, bool) {
 	return domain.ThreadLineage{}, false
 }
 
-func (m Model) openSideChat(raw string) (Model, tea.Cmd) {
-	fresh, prompt := parseSideChatArgs(raw)
+func (m Model) openSideChat(sc SlashCommand) (Model, tea.Cmd) {
+	if m.diff != nil {
+		return m.rejectCommand(sc, "Close diff view before opening side chat")
+	}
+	if m.activeThreadID == "" {
+		return m.rejectCommand(sc, "No active thread for side chat")
+	}
+	if lineage, ok := m.activeThreadLineage(); ok {
+		if lineage.SideChat {
+			return m.rejectCommand(sc, "Cannot open a side chat from another side chat")
+		}
+		if lineage.IsDelegatedTask() {
+			return m.rejectCommand(sc, "Cannot open a side chat from a subagent thread")
+		}
+	}
+	fresh, prompt := parseSideChatArgs(sc.Raw)
 	return m.openSideChatWithMode(prompt, fresh)
 }
 
 func (m Model) openSideChatWithMode(prompt string, fresh bool) (Model, tea.Cmd) {
-	if m.diff != nil {
-		return m, m.setToast(toastError, "Close diff view before opening side chat")
-	}
-	if m.activeThreadID == "" {
-		return m, m.setToast(toastError, "No active thread for side chat")
-	}
-	if lineage, ok := m.activeThreadLineage(); ok {
-		if lineage.SideChat {
-			return m, m.setToast(toastError, "Cannot open a side chat from another side chat")
-		}
-		if lineage.IsDelegatedTask() {
-			return m, m.setToast(toastError, "Cannot open a side chat from a subagent thread")
-		}
-	}
 	trimmed := strings.TrimSpace(prompt)
 	if !fresh && m.sideChat != nil && m.sideChat.contextThreadID == m.activeThreadID {
 		if m.sideChat.loading {
@@ -265,16 +284,17 @@ func (m Model) handleSideChatOpened(msg sideChatOpenedMsg) (Model, tea.Cmd) {
 	proj := msg.projection
 	comp := composer.New(m.palette).SetPlaceholder("Ask a side question…")
 	tl := transcript.New(m.palette)
-	m.sideChat = &sideChatPane{
+	sc := sideChatPane{
 		threadID:        proj.Thread.ID,
 		contextThreadID: msg.contextThreadID,
 		contextTitle:    m.sideChatContextTitle(msg.contextThreadID),
-		proj:            &proj,
 		timeline:        tl,
 		composer:        comp,
 		hasSent:         msg.resumed || len(proj.Runs) > 0,
 		openSeq:         msg.openSeq,
 	}
+	sc.setProjection(&proj)
+	m.sideChat = &sc
 	m.recalculateLayout()
 	m.sideChat.timeline = m.sideChat.timeline.Sync(m.transcriptSourceFor(proj, transcript.SyncHintFull))
 	if msg.prompt != "" {
@@ -469,7 +489,7 @@ func (m Model) applySideChatEvent(ev Event) (Model, tea.Cmd) {
 	switch {
 	case ev.Projection != nil:
 		proj := *ev.Projection
-		sc.proj = &proj
+		sc.setProjection(&proj)
 		if len(proj.Runs) > 0 {
 			sc.hasSent = true
 		}
@@ -480,7 +500,7 @@ func (m Model) applySideChatEvent(ev Event) (Model, tea.Cmd) {
 		proj := *sc.proj
 		proj.Thread = *ev.Metadata
 		proj.UpdatedAt = ev.Metadata.UpdatedAt
-		sc.proj = &proj
+		sc.setProjection(&proj)
 		sc.timeline = sc.timeline.Sync(m.transcriptSourceFor(proj, transcript.SyncHintFull))
 		m.sideChat = &sc
 		return m, nil
@@ -488,7 +508,7 @@ func (m Model) applySideChatEvent(ev Event) (Model, tea.Cmd) {
 		proj := *sc.proj
 		hint, err := applyDomainEvents(&proj, ev.DomainEvents)
 		if err == nil {
-			sc.proj = &proj
+			sc.setProjection(&proj)
 			if len(proj.Runs) > 0 {
 				sc.hasSent = true
 			}
@@ -516,7 +536,7 @@ func (m Model) handleSideChatLoaded(msg sideChatLoadedMsg) (Model, tea.Cmd) {
 	}
 	sc := *m.sideChat
 	proj := msg.projection
-	sc.proj = &proj
+	sc.setProjection(&proj)
 	if len(proj.Runs) > 0 {
 		sc.hasSent = true
 	}
@@ -558,10 +578,11 @@ func (m Model) sideChatView() string {
 	heading := ui.Fg(m.palette.Text).Bold(true)
 	muted := ui.Fg(m.palette.Muted)
 
+	runInProgress := m.sideChatRunInProgress()
 	headerHint := "esc close"
 	if sc.loading {
 		headerHint = "esc cancel"
-	} else if m.sideChatRunInProgress() {
+	} else if runInProgress {
 		headerHint = "ctrl+c stop"
 	}
 	header := alignLeftRight(heading.Render("Side chat"), muted.Render(headerHint), width)
@@ -608,9 +629,9 @@ func (m Model) sideChatView() string {
 	switch {
 	case sc.loading:
 		hintText = "esc cancel"
-	case m.sideChatRunInProgress() && m.chord == chordInterrupt:
+	case runInProgress && m.chord == chordInterrupt:
 		hintText = "esc again to interrupt"
-	case m.sideChatRunInProgress():
+	case runInProgress:
 		hintText = "ctrl+c stop · esc×2 interrupt"
 	case !sc.hasSent && (sc.proj == nil || len(sc.proj.Runs) == 0):
 		hintText = sendLabel + " send · esc discard"

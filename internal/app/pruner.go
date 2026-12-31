@@ -16,6 +16,11 @@ type PruneResult struct {
 	PrunedToolItems  int       `json:"prunedToolItems"`
 	PrunedEvents     int       `json:"prunedEvents"`
 	BytesSaved       int64     `json:"bytesSaved"`
+	AutoVacuum       string    `json:"autoVacuum,omitempty"`
+	FreelistBytes    int64     `json:"freelistBytes,omitempty"`
+	WALSizeBytes     int64     `json:"walSizeBytes,omitempty"`
+	PagesReclaimed   int64     `json:"pagesReclaimed,omitempty"`
+	DeferredByWAL    bool      `json:"deferredByWal,omitempty"`
 }
 
 type dbPruner struct {
@@ -94,6 +99,15 @@ func (p *dbPruner) PruneNow(ctx context.Context) (PruneResult, error) {
 	if err != nil {
 		return PruneResult{}, err
 	}
+	vacRes, err := p.store.ReclaimIncremental(ctx, store.IncrementalVacuumOptions{
+		BatchPages:      diag.EffectiveIncrementalVacuumBatchPages(),
+		MaxBatches:      store.DefaultIncrementalVacuumMaxBatches,
+		RestInterval:    diag.EffectiveIncrementalVacuumRestInterval(),
+		MaxWALSizeBytes: diag.EffectiveIncrementalVacuumMaxWALBytes(),
+	})
+	if err != nil {
+		return PruneResult{}, err
+	}
 
 	res := PruneResult{
 		RanAt:            now,
@@ -101,7 +115,12 @@ func (p *dbPruner) PruneNow(ctx context.Context) (PruneResult, error) {
 		PrunedThreads:    toolRes.PrunedThreads,
 		PrunedToolItems:  toolRes.PrunedItems,
 		PrunedEvents:     toolRes.PrunedEvents,
-		BytesSaved:       toolRes.BytesSaved,
+		BytesSaved:       toolRes.BytesSaved + vacRes.BytesReclaimed,
+		AutoVacuum:       vacRes.AutoVacuum.String(),
+		FreelistBytes:    vacRes.FreelistBytes,
+		WALSizeBytes:     vacRes.WALSizeBytes,
+		PagesReclaimed:   vacRes.PagesReclaimed,
+		DeferredByWAL:    vacRes.DeferredByWAL,
 	}
 	p.mu.Lock()
 	p.last = &res

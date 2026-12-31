@@ -48,13 +48,14 @@ func (m Model) composerMeta() composer.Meta {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
 	spec := domain.RuntimeModeInfoFor(runtime)
 	meta := composer.Meta{
-		Mode:       interactionLabel(interaction),
-		Accent:     m.modeColor(interaction),
-		Model:      cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
-		Provider:   m.providerDisplayName(instance),
-		Fast:       isFastModeEnabled(selection.Options),
-		Permission: spec.Label,
-		Dangerous:  spec.Dangerous,
+		Mode:           interactionLabel(interaction),
+		Accent:         m.modeColor(interaction),
+		Model:          cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
+		Provider:       m.providerDisplayName(instance),
+		Fast:           isFastModeEnabled(selection.Options),
+		Permission:     spec.Label,
+		Dangerous:      spec.Dangerous,
+		AdditionalDirs: len(m.activeAdditionalDirs()),
 	}
 	if effort := extractEffortFromOptions(selection.Options); effort != "default" {
 		meta.Effort = effort
@@ -69,12 +70,12 @@ func (m Model) composerMeta() composer.Meta {
 		meta.Notice = "secret redaction failed · alt+u paste raw"
 	} else if m.composer.HasRedactedPills() {
 		meta.Notice = "secret redacted · alt+u paste raw"
-	} else if p := m.activeProvider(); p != nil && !p.Available {
-		meta.Notice = "unavailable · /connect or /doctor"
-	} else if m.providersLoaded && len(m.providers) == 0 {
-		meta.Notice = "no provider · /connect or /doctor"
 	} else if m.looserModePendingNextTurn() {
 		meta.Notice = "looser mode next turn"
+	} else if m.activeThreadID != "" || m.draft.Title != "" || m.needsProject() {
+		if status, action := m.providerGuidance(); status != "" {
+			meta.Notice = status + " · " + action
+		}
 	}
 	return meta
 }
@@ -142,6 +143,9 @@ func (m Model) updateComposer(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 func (m Model) withComposer(next composer.Model) Model {
+	if next.Revision() != m.composer.Revision() && m.activeThreadID != "" {
+		m = m.markThreadDraftDirty(m.activeThreadID)
+	}
 	m.composer = next
 	m.recalculateLayout()
 	return m
@@ -188,7 +192,12 @@ func (m Model) statusLine(width int) string {
 
 func (m Model) statusParts(width int) (string, string) {
 	right := m.statusRight(true)
-	reserve := min(lipgloss.Width(m.statusLeft(width)), statusReserve, width/2)
+	left := m.statusLeft(width - 1)
+	reserve := lipgloss.Width(left)
+	keepAction := m.connectionDegraded() || m.prompt == nil && m.activeRunInProgress()
+	if !keepAction {
+		reserve = min(reserve, statusReserve, width/2)
+	}
 	if lipgloss.Width(strings.Join(right, "  "))+reserve+3 > width {
 		right = m.statusRight(false)
 	}
@@ -196,6 +205,12 @@ func (m Model) statusParts(width int) (string, string) {
 		right = right[1:]
 	}
 	hints := strings.Join(right, "  ")
+	if keepAction {
+		if lipgloss.Width(hints)+reserve+3 > width {
+			return left, ""
+		}
+		return left, hints
+	}
 	return m.statusLeft(max(width-lipgloss.Width(hints)-3, 0)), hints
 }
 
@@ -207,11 +222,12 @@ func (m Model) statusLeft(room int) string {
 	}
 	switch {
 	case m.prompt == nil && m.activeRunInProgress():
-		hint := m.stopHint()
+		scanner := palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode())) + " "
+		hint := m.stopHint(room - lipgloss.Width(scanner))
 		if phase := m.preparationPhase(); phase != "" {
 			hint = muted.Render(phase) + "  " + hint
 		}
-		return ui.Truncate(palette.Scanner(m.scanFrame, m.modeColor(m.interactionMode()))+" "+hint, room)
+		return ui.Truncate(scanner+hint, room)
 	case m.sidebarVisible():
 		return ""
 	case m.activeThreadID == "":
@@ -235,13 +251,18 @@ func (m Model) connectionBadge() string {
 	}
 }
 
-func (m Model) stopHint() string {
+func (m Model) stopHint(room int) string {
 	warning := ui.Fg(m.palette.Warning)
 	switch unresponsive := m.stopUnresponsive(); {
 	case unresponsive && m.chord == chordInterrupt:
 		return warning.Render("esc again to force stop")
 	case unresponsive:
-		return warning.Render("provider not responding") + "  " + keyHint(m.palette, "esc", "force stop")
+		action := keyHint(m.palette, "esc", "force stop")
+		full := action + "  " + warning.Render("provider not responding")
+		if lipgloss.Width(full) > room {
+			return action
+		}
+		return full
 	case m.chord == chordInterrupt:
 		return warning.Render("esc again to interrupt")
 	default:
@@ -390,7 +411,7 @@ func (m Model) animating() bool {
 		return ok
 	})
 	loadingThread := m.threadLoading || (m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr == "")
-	loadingDiff := m.diff != nil && !m.diff.loaded
+	loadingDiff := m.diff != nil && (!m.diff.loaded || len(m.diff.pendingExpands) > 0)
 	sideChatActive := m.sideChatVisible() && (m.sideChat.loading || m.sideChatRunInProgress())
 	reconnecting := m.connState == ConnectionReconnecting
 	return m.activeRunInProgress() || len(m.backgroundOps) > 0 ||
@@ -487,14 +508,23 @@ func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 	m.editingAttachmentIDs = domain.AttachmentIDsOf(queued[i].attachments)
 	draft := composer.FromMessage(queued[i].text, queued[i].attachments)
 	m = m.withComposer(m.composer.StashDraft().Restore(draft).Dismiss())
+	return m.queuedEditNotice()
+}
+
+func (m Model) queuedEditNotice() (Model, tea.Cmd) {
 	return m, m.setToast(toastInfo, fmt.Sprintf("Editing queued prompt · %s saves, esc cancels", m.sendShortcut()))
 }
 
 func (m Model) cancelQueuedRun(id domain.RunID) (Model, tea.Cmd) {
+	notice := "Cancelled queued message"
 	if m.editingQueuedRunID == id {
-		m.editingQueuedRunID = ""
+		m.editingQueuedRunID, m.editingAttachmentIDs = "", nil
+		if !m.composer.Empty() {
+			m = m.withComposer(m.composer.StashDraft())
+			notice += " · edit stashed"
+		}
 	}
-	return m, m.dispatchCmd("Cancelled queued message", choices.CancelQueuedRun(m.activeThreadID, id))
+	return m, m.dispatchCmd(notice, choices.CancelQueuedRun(m.activeThreadID, id))
 }
 
 func (m Model) withQueuedRun(queued []queuedRun, first bool, emptyMsg string, act func(Model, domain.RunID) (Model, tea.Cmd)) (Model, tea.Cmd) {

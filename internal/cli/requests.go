@@ -20,7 +20,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
-const requestPollInterval = 250 * time.Millisecond
+const (
+	requestPollInterval    = 250 * time.Millisecond
+	maxConcurrentGetThread = 8
+)
 
 func everyThread(domain.ThreadShell) bool { return true }
 
@@ -164,7 +167,11 @@ func (s *rootState) watchActivity(
 					progress = &proj
 				}
 			}
-			if announcePending(pendingRequests(watchCtx, a, opts.relevant, progress)) {
+			var skipAnnounced map[domain.RuntimeRequestID]bool
+			if opts.onInput == nil {
+				skipAnnounced = announced
+			}
+			if announcePending(pendingRequests(watchCtx, a, opts.relevant, progress, skipAnnounced)) {
 				return true
 			}
 			if opts.showProgress && opts.watchWorkflow && opts.workflowRunID != "" {
@@ -378,28 +385,81 @@ func describeProgressItem(item domain.TurnItem) string {
 	}
 }
 
+func fetchThreadsConcurrently(
+	ctx context.Context,
+	a *client.Client,
+	threadIDs []domain.ThreadID,
+) []*domain.ThreadProjection {
+	if len(threadIDs) == 0 || ctx.Err() != nil {
+		return nil
+	}
+	results := make([]*domain.ThreadProjection, len(threadIDs))
+	if len(threadIDs) == 1 {
+		if proj, ok, err := a.GetThread(ctx, threadIDs[0]); err == nil && ok {
+			results[0] = &proj
+		}
+		return results
+	}
+	workers := min(maxConcurrentGetThread, len(threadIDs))
+	jobs := make(chan int, len(threadIDs))
+	for i := range threadIDs {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for idx := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if proj, ok, err := a.GetThread(ctx, threadIDs[idx]); err == nil && ok {
+					results[idx] = &proj
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return results
+}
+
 func pendingRequests(
 	ctx context.Context,
 	a *client.Client,
 	relevant func(domain.ThreadShell) bool,
 	progress *domain.ThreadProjection,
+	announced map[domain.RuntimeRequestID]bool,
 ) []domain.RuntimeRequest {
 	shells, err := a.ListThreads(ctx, app.ThreadFilter{IncludeSubagents: true})
 	if err != nil {
 		return nil
 	}
-	var pending []domain.RuntimeRequest
-	for _, shell := range shells {
+	perShell := make([][]domain.RuntimeRequest, len(shells))
+	var fetchSlots []int
+	var fetchIDs []domain.ThreadID
+	for i, shell := range shells {
 		if shell.PendingRuntimeRequest == nil || !relevant(shell) {
 			continue
 		}
 		if progress != nil && shell.ID == progress.Thread.ID {
-			pending = append(pending, progress.RuntimeRequests...)
+			perShell[i] = progress.RuntimeRequests
 			continue
 		}
-		if proj, ok, err := a.GetThread(ctx, shell.ID); err == nil && ok {
-			pending = append(pending, proj.RuntimeRequests...)
+		if announced != nil && announced[shell.PendingRuntimeRequest.ID] {
+			continue
 		}
+		fetchSlots = append(fetchSlots, i)
+		fetchIDs = append(fetchIDs, shell.ID)
+	}
+	for i, proj := range fetchThreadsConcurrently(ctx, a, fetchIDs) {
+		if proj != nil {
+			perShell[fetchSlots[i]] = proj.RuntimeRequests
+		}
+	}
+	var pending []domain.RuntimeRequest
+	for _, requests := range perShell {
+		pending = append(pending, requests...)
 	}
 	return pending
 }
@@ -494,11 +554,11 @@ func describeRequest(invocation string, request domain.RuntimeRequest) string {
 
 func printable(text string) string {
 	return strings.Map(func(r rune) rune {
-		if r == '\n' || unicode.IsPrint(r) {
+		if r == '\n' || r == '\t' || unicode.IsPrint(r) {
 			return r
 		}
 		return unicode.ReplacementChar
-	}, text)
+	}, strings.ReplaceAll(text, "\r\n", "\n"))
 }
 
 func shellQuote(value string) string {

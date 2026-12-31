@@ -361,7 +361,7 @@ func cancelQueuedRuns(change *threadChange, cmdID domain.CommandID, covers func(
 			return err
 		}
 		*change.proj = *sub.proj
-		change.events = append(change.events, sub.events...)
+		change.absorb(sub)
 	}
 	return nil
 }

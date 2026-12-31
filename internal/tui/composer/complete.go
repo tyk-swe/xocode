@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -16,15 +18,17 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/sahilm/fuzzy"
 
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/prompt"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
 
 const (
-	fileLimit       = 5000
-	fileRefreshTTL  = 5 * time.Second
-	gitFilesTimeout = 2 * time.Second
-	PopupRows       = 10
+	fileLimit              = 5000
+	additionalDirFileLimit = 1000
+	fileRefreshTTL         = 5 * time.Second
+	gitFilesTimeout        = 2 * time.Second
+	PopupRows              = 10
 )
 
 type popupKind uint8
@@ -182,6 +186,24 @@ func (m Model) Complete() Model {
 
 func (m Model) sync() Model {
 	value, cursor := m.input.Value(), m.cursorOffset()
+	if value != m.synced {
+		m.revision++
+		m.nonEmpty = strings.TrimSpace(value) != ""
+	} else if cursor != m.syncedCursor {
+		for _, p := range m.pastes {
+			end := p.at + len(p.label)
+			if cursor <= p.at || cursor >= end {
+				continue
+			}
+			if cursor < m.syncedCursor {
+				m.input.SetCursorColumn(m.input.Column() - utf8.RuneCountInString(value[p.at:cursor]))
+			} else {
+				m.input.SetCursorColumn(m.input.Column() + utf8.RuneCountInString(value[cursor:end]))
+			}
+			cursor = m.cursorOffset()
+			break
+		}
+	}
 	m.pastes = trackPastes(m.pastes, m.synced, value, min(m.syncedCursor, cursor))
 	m.synced, m.syncedCursor = value, cursor
 	previous := m.popup
@@ -191,7 +213,7 @@ func (m Model) sync() Model {
 	}
 	m.dismissed = ""
 	if commands := matchCommands(value, m.commandCatalog()); len(commands) > 0 {
-		m.popup = popup{kind: popupCommands, commands: commands}
+		m.popup = popup{kind: popupCommands, commands: commands, token: value}
 	} else if token, ok := mentionToken(value[:cursor]); ok {
 		var names []string
 		var choices []prompt.Choice
@@ -225,9 +247,9 @@ func (m Model) sync() Model {
 			}
 		}
 	}
-	if m.popup.kind == previous.kind && previous.cursor < m.popup.size() {
+	if m.popup.kind == previous.kind && m.popup.token == previous.token && previous.cursor < m.popup.size() {
 		m.popup.cursor = previous.cursor
-		if previous.err != nil && previous.token == m.popup.token && previous.files[previous.cursor] == m.popup.files[m.popup.cursor] {
+		if previous.err != nil && previous.files[previous.cursor] == m.popup.files[m.popup.cursor] {
 			m.popup.err = previous.err
 		}
 	}
@@ -265,7 +287,8 @@ func (m Model) commandCatalog() []keymap.Command {
 func commandsEqual(a, b []keymap.Command) bool {
 	return slices.EqualFunc(a, b, func(x, y keymap.Command) bool {
 		return x.ID == y.ID && x.Slash == y.Slash && x.Title == y.Title && x.Args == y.Args &&
-			x.NeedsArgs == y.NeedsArgs && x.Category == y.Category && slices.Equal(x.Aliases, y.Aliases)
+			x.NeedsArgs == y.NeedsArgs && x.Category == y.Category && slices.Equal(x.Aliases, y.Aliases) &&
+			x.Suggested == y.Suggested && x.SearchOnly == y.SearchOnly
 	})
 }
 
@@ -283,21 +306,23 @@ func matchCommands(input string, catalog []keymap.Command) []keymap.Command {
 		return nil
 	}
 	prefix := strings.ToLower(strings.TrimPrefix(trimmed, "/"))
-	var exact, rest []keymap.Command
+	var first, matches, more []keymap.Command
 	for _, command := range catalog {
 		if command.Slash == "" {
 			continue
 		}
 		switch {
-		case command.Slash == prefix || slices.Contains(command.Aliases, prefix):
-			exact = append(exact, command)
+		case prefix == "" && command.SearchOnly:
+			more = append(more, command)
+		case prefix == "" && command.Suggested, command.Slash == prefix, slices.Contains(command.Aliases, prefix):
+			first = append(first, command)
 		case strings.HasPrefix(command.Slash, prefix) || slices.ContainsFunc(command.Aliases, func(alias string) bool {
 			return strings.HasPrefix(alias, prefix)
 		}):
-			rest = append(rest, command)
+			matches = append(matches, command)
 		}
 	}
-	return append(exact, rest...)
+	return append(append(first, matches...), more...)
 }
 
 func matchFiles(files []string, query string, excludeDirs bool) []string {
@@ -331,7 +356,7 @@ func cleanAdditionalDirs(root string, dirs []string) []string {
 		return nil
 	}
 	cleanRoot := ""
-	if root != "" {
+	if strings.TrimSpace(root) != "" {
 		cleanRoot = filepath.Clean(root)
 	}
 	seen := make(map[string]struct{}, len(dirs))
@@ -341,7 +366,11 @@ func cleanAdditionalDirs(root string, dirs []string) []string {
 		if trimmed == "" {
 			continue
 		}
-		cleaned := filepath.Clean(trimmed)
+		candidate := trimmed
+		if !filepath.IsAbs(candidate) && cleanRoot != "" {
+			candidate = filepath.Join(cleanRoot, candidate)
+		}
+		cleaned := filepath.Clean(candidate)
 		if cleanRoot != "" && cleaned == cleanRoot {
 			continue
 		}
@@ -354,24 +383,60 @@ func cleanAdditionalDirs(root string, dirs []string) []string {
 	return out
 }
 
-func additionalDirPrefixes(dirs []string) []string {
+func primaryDirNames(root string, primaryDirs []string) map[string]struct{} {
+	reserved := make(map[string]struct{}, len(primaryDirs))
+	for _, dir := range primaryDirs {
+		trimmed := strings.TrimSuffix(dir, "/")
+		if trimmed == "" {
+			continue
+		}
+		reserved[trimmed] = struct{}{}
+		top, _, _ := strings.Cut(trimmed, "/")
+		if top != "" {
+			reserved[top] = struct{}{}
+		}
+	}
+	if root != "" {
+		if entries, err := os.ReadDir(root); err == nil {
+			for _, entry := range entries {
+				if entry.IsDir() {
+					reserved[entry.Name()] = struct{}{}
+				}
+			}
+		}
+	}
+	return reserved
+}
+
+func additionalDirPrefixes(dirs []string, reserved map[string]struct{}) []string {
 	baseCount := make(map[string]int, len(dirs))
 	for _, dir := range dirs {
 		baseCount[filepath.Base(dir)]++
 	}
+	used := make(map[string]struct{}, len(reserved)+len(dirs))
+	for name := range reserved {
+		used[name] = struct{}{}
+	}
 	prefixes := make([]string, len(dirs))
 	for i, dir := range dirs {
 		base := filepath.Base(dir)
-		if baseCount[base] == 1 {
-			prefixes[i] = base
-			continue
+		candidate := base
+		_, collidesPrimary := reserved[base]
+		if baseCount[base] > 1 || collidesPrimary {
+			parent := filepath.Base(filepath.Dir(dir))
+			if parent != "" && parent != "." && parent != string(filepath.Separator) {
+				candidate = parent + "/" + base
+			}
 		}
-		parent := filepath.Base(filepath.Dir(dir))
-		if parent != "" && parent != "." && parent != string(filepath.Separator) {
-			prefixes[i] = parent + "/" + base
-		} else {
-			prefixes[i] = base
+		unique := candidate
+		for n := 2; ; n++ {
+			if _, exists := used[unique]; !exists {
+				break
+			}
+			unique = candidate + "-" + strconv.Itoa(n)
 		}
+		used[unique] = struct{}{}
+		prefixes[i] = unique
 	}
 	return prefixes
 }
@@ -399,46 +464,52 @@ func scanWorkspaceFiles(root string, additionalDirs []string, limit int) ([]stri
 	}
 	var entries []string
 	paths := make(map[string]string)
-	scannedFiles := 0
+	var primaryDirs []string
 	if root != "" {
 		primary := scanFiles(root, limit)
-		scannedFiles += len(primary)
-		primaryDirs := parentDirs(primary)
+		primaryDirs = parentDirs(primary)
 		group := make([]string, 0, len(primary)+len(primaryDirs))
 		for _, rel := range primary {
+			if _, exists := paths[rel]; exists {
+				continue
+			}
 			group = append(group, rel)
 			paths[rel] = filepath.Join(root, filepath.FromSlash(rel))
 		}
 		for _, dir := range primaryDirs {
+			if _, exists := paths[dir]; exists {
+				continue
+			}
 			group = append(group, dir)
 			paths[dir] = filepath.Join(root, filepath.FromSlash(strings.TrimSuffix(dir, "/")))
 		}
 		slices.Sort(group)
 		entries = append(entries, group...)
 	}
-	prefixes := additionalDirPrefixes(additionalDirs)
+	reserved := primaryDirNames(root, primaryDirs)
+	prefixes := additionalDirPrefixes(additionalDirs, reserved)
+	extraLimit := min(limit, additionalDirFileLimit)
 	for i, dir := range additionalDirs {
-		remaining := limit - scannedFiles
-		if remaining <= 0 {
-			break
+		var extra []string
+		if extraLimit > 0 {
+			extra = scanFiles(dir, extraLimit)
 		}
-		extra := scanFiles(dir, remaining)
-		scannedFiles += len(extra)
 		prefix := prefixes[i]
 		extraDirs := parentDirs(extra)
 		group := make([]string, 0, len(extra)+len(extraDirs)+1)
-		rootEntry := prefix + "/"
-		group = append(group, rootEntry)
-		paths[rootEntry] = dir
+		add := func(key, absPath string) {
+			if _, exists := paths[key]; exists {
+				return
+			}
+			paths[key] = absPath
+			group = append(group, key)
+		}
+		add(prefix+"/", dir)
 		for _, rel := range extra {
-			display := prefix + "/" + rel
-			group = append(group, display)
-			paths[display] = filepath.Join(dir, filepath.FromSlash(rel))
+			add(prefix+"/"+rel, filepath.Join(dir, filepath.FromSlash(rel)))
 		}
 		for _, relDir := range extraDirs {
-			display := prefix + "/" + relDir
-			group = append(group, display)
-			paths[display] = filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(relDir, "/")))
+			add(prefix+"/"+relDir, filepath.Join(dir, filepath.FromSlash(strings.TrimSuffix(relDir, "/"))))
 		}
 		slices.Sort(group)
 		entries = append(entries, group...)
@@ -511,11 +582,24 @@ func (m Model) Token() string {
 func (m Model) WithChoices(choices []prompt.Choice) Model { m.choices = choices; return m.sync() }
 
 func (m Model) Reference(label, text string) Model {
+	return m.insertReference(label, text, nil)
+}
+
+func (m Model) TerminalReference(ref domain.TerminalReference, label, text string) (Model, bool) {
+	if slices.ContainsFunc(m.pastes, func(p paste) bool {
+		return p.terminal != nil && *p.terminal == ref
+	}) {
+		return m, false
+	}
+	return m.insertReference(label, text, &ref), true
+}
+
+func (m Model) insertReference(label, text string, termRef *domain.TerminalReference) Model {
 	if offset := m.cursorOffset(); offset > 0 && !strings.HasSuffix(m.input.Value()[:offset], " ") {
 		m.input.InsertString(" ")
 		m = m.sync()
 	}
-	m = m.insertPaste(paste{label: uniqueLabel("["+label, m.pastes), text: text})
+	m = m.insertPaste(paste{label: uniqueLabel("["+label, m.pastes), text: text, terminal: cloneTerminalRef(termRef)})
 	m.input.InsertString(" ")
 	return m.sync()
 }

@@ -5348,6 +5348,90 @@ func TestScheduleTaskGateScriptSetPreserveClearAndSkip(t *testing.T) {
 	}
 }
 
+func TestScheduleTaskGateScriptRequiresHostAccess(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell gate script test requires POSIX sh")
+	}
+	var sched *scheduler.Scheduler
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		sched = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+		b.Scheduler = sched
+	})
+	approveToolsForTest(t, h, "schedule_task", "run_scheduled_task_now")
+	canary := filepath.Join(t.TempDir(), "gate-canary.txt")
+	canaryScript := fmt.Sprintf("printf 'CANARY_GATE_EXECUTED' > %q && echo CANARY_GATE_EXECUTED >&2 && exit 2", canary)
+
+	cases := []struct {
+		name        string
+		runtime     domain.RuntimeMode
+		interaction domain.InteractionMode
+		wantCode    mcpserver.FailureCode
+	}{
+		{name: "plan mode with approval-required", runtime: domain.RuntimeModeApprovalRequired, interaction: domain.InteractionModePlan, wantCode: mcpserver.ErrCodeCapabilityDenied},
+		{name: "plan mode with full-access", runtime: domain.RuntimeModeFullAccess, interaction: domain.InteractionModePlan, wantCode: mcpserver.ErrCodeCapabilityDenied},
+		{name: "approval-required default", runtime: domain.RuntimeModeApprovalRequired, interaction: domain.InteractionModeDefault, wantCode: mcpserver.ErrCodeRuntimeModeEscalation},
+		{name: "auto default", runtime: domain.RuntimeModeAuto, interaction: domain.InteractionModeDefault, wantCode: mcpserver.ErrCodeRuntimeModeEscalation},
+		{name: "auto-accept-edits default", runtime: domain.RuntimeModeAutoAcceptEdits, interaction: domain.InteractionModeDefault, wantCode: mcpserver.ErrCodeRuntimeModeEscalation},
+	}
+
+	for _, tc := range cases {
+		_, granted := runningThread(t, h, tc.name, withModes(tc.runtime, tc.interaction))
+		session := agent(t, overHTTP(granted))
+		text, isErr := call(t, session, "schedule_task", map[string]any{
+			"prompt":              "noop",
+			"gateScript":          canaryScript,
+			"bindToCurrentThread": false,
+			"schedule":            map[string]any{"type": "once", "runAt": "2020-01-01T00:00:00Z"},
+		})
+		if !isErr || !strings.Contains(text, string(tc.wantCode)) {
+			t.Fatalf("%s: expected error containing %q, got isErr=%v text=%q", tc.name, tc.wantCode, isErr, text)
+		}
+	}
+
+	_, restrictedGranted := runningThread(t, h, "Restricted editor", withModes(domain.RuntimeModeAuto, domain.InteractionModeDefault))
+	restrictedSession := agent(t, overHTTP(restrictedGranted))
+
+	ungated := reply[domain.ScheduledTask](t, restrictedSession, "schedule_task", map[string]any{
+		"prompt":              "normal scheduled task",
+		"bindToCurrentThread": false,
+		"schedule":            map[string]any{"type": "interval", "everyMs": 60_000},
+	})
+	if text, isErr := call(t, restrictedSession, "schedule_task", map[string]any{
+		"scheduledTaskId": string(ungated.ID),
+		"gateScript":      canaryScript,
+	}); !isErr || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("expected editing ungated task to add gateScript to fail with %q, got isErr=%v text=%q", mcpserver.ErrCodeRuntimeModeEscalation, isErr, text)
+	}
+
+	legacyGated, err := sched.SaveTask(t.Context(), domain.ScheduledTask{
+		ProjectID:       h.Project.ID,
+		Prompt:          "legacy gated task",
+		GateScript:      canaryScript,
+		RuntimeMode:     domain.RuntimeModeAuto,
+		InteractionMode: domain.InteractionModeDefault,
+		Enabled:         false,
+		Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+	})
+	if err != nil {
+		t.Fatalf("SaveTask legacy gated: %v", err)
+	}
+	if text, isErr := call(t, restrictedSession, "schedule_task", map[string]any{
+		"scheduledTaskId": string(legacyGated.ID),
+		"enabled":         true,
+	}); !isErr || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("expected re-enabling existing gated task to fail with %q, got isErr=%v text=%q", mcpserver.ErrCodeRuntimeModeEscalation, isErr, text)
+	}
+	if text, isErr := call(t, restrictedSession, "run_scheduled_task_now", map[string]any{
+		"taskId": string(legacyGated.ID),
+	}); !isErr || !strings.Contains(text, string(mcpserver.ErrCodeRuntimeModeEscalation)) {
+		t.Fatalf("expected run_scheduled_task_now on existing gated task to fail with %q, got isErr=%v text=%q", mcpserver.ErrCodeRuntimeModeEscalation, isErr, text)
+	}
+	if _, err := os.Stat(canary); !os.IsNotExist(err) {
+		t.Fatalf("expected canary %q not to exist, stat err=%v", canary, err)
+	}
+}
+
 func TestAdditiveTrackersMultiScopeAndUpdateIssue(t *testing.T) {
 	t.Parallel()
 	gitForge := &recordingForge{}
@@ -5507,5 +5591,63 @@ func TestGrantEmitsDeduplicatedStartupNotices(t *testing.T) {
 	}
 	if mcpNotices != 1 || instrNotices != 1 {
 		t.Fatalf("expected 1 deduplicated MCP notice and 1 instruction warning notice, got mcp=%d instr=%d items=%+v", mcpNotices, instrNotices, proj.TurnItems)
+	}
+}
+
+func TestMCPWebhookScheduleCreationAndDeliveryLogs(t *testing.T) {
+	t.Parallel()
+	var sched *scheduler.Scheduler
+	h, _ := serveHarness(t, t.TempDir(), func(h *testkit.ScenarioHarness, b *mcpserver.Backend) {
+		sched = scheduler.New(h.Store, &h.Engine.Threads, &h.Engine.Runs)
+		sched.SetWebhookBaseURL("http://127.0.0.1:43210")
+		b.Scheduler = sched
+	})
+	_, tools := runningThread(t, h, "Webhook Manager")
+	session := agent(t, overHTTP(tools))
+
+	type webhookTaskResp struct {
+		domain.ScheduledTask
+		WebhookURL string `json:"webhookUrl"`
+	}
+	created := reply[webhookTaskResp](t, session, "schedule_task", map[string]any{
+		"title":  "Build hook",
+		"prompt": "Check build {{payload.buildId}}",
+		"schedule": map[string]any{
+			"type": "webhook",
+			"webhook": map[string]any{
+				"allowedMethods": []string{"POST"},
+			},
+		},
+	})
+	if created.ID == "" || created.Schedule.Type != domain.ScheduleTypeWebhook {
+		t.Fatalf("unexpected webhook task response: %+v", created)
+	}
+	if !strings.HasPrefix(created.WebhookURL, "http://127.0.0.1:43210/api/hooks/") {
+		t.Fatalf("expected one-time local webhookUrl, got %q", created.WebhookURL)
+	}
+
+	parts := strings.Split(strings.TrimPrefix(created.WebhookURL, "http://127.0.0.1:43210/api/hooks/"), "/")
+	if len(parts) != 2 {
+		t.Fatalf("unexpected webhook URL parts: %q", created.WebhookURL)
+	}
+	badOut := sched.HandleWebhook(t.Context(), scheduler.WebhookInput{
+		HookID: parts[0],
+		Token:  "invalid-token",
+		Method: "POST",
+	})
+	if badOut.HTTPStatus != 401 {
+		t.Fatalf("expected 401 for bad token, got %+v", badOut)
+	}
+
+	type deliveriesResp struct {
+		ScheduledTaskID domain.ScheduledTaskID   `json:"scheduledTaskId"`
+		Deliveries      []domain.WebhookDelivery `json:"deliveries"`
+	}
+	deliv := reply[deliveriesResp](t, session, "list_webhook_deliveries", map[string]any{
+		"scheduledTaskId": created.ID,
+		"limit":           10,
+	})
+	if len(deliv.Deliveries) != 1 || deliv.Deliveries[0].Status != domain.WebhookDeliveryRejected || deliv.Deliveries[0].HTTPStatus != 401 {
+		t.Fatalf("unexpected deliveries from MCP: %+v", deliv)
 	}
 }

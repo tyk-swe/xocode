@@ -445,6 +445,9 @@ func ProbeCLI(ctx context.Context, spec ProbeCLISpec) ProbeResult {
 	if err != nil {
 		res.Detail = fmt.Sprintf("%s CLI (%s) unavailable", spec.CLIName, spec.Binary)
 		res.Error = err.Error()
+		if policy, ok := CompatibilityPolicyFor(spec.Driver); ok {
+			res.Remediation = fmt.Sprintf("Run `xocode provider install %s` to install %s CLI.", policy.InstanceID, spec.CLIName)
+		}
 		return res
 	}
 	res.ExecutablePath = execPath
@@ -457,6 +460,27 @@ func ProbeCLI(ctx context.Context, spec ProbeCLISpec) ProbeResult {
 		return res
 	}
 	res.Version = version
+
+	if compat, hasPolicy := EvaluateCompatibility(spec.Driver, version, execPath); hasPolicy {
+		res.Compatibility = compat.Status
+		res.PolicyDetail = compat.PolicyDetail
+		res.Remediation = compat.Remediation
+		res.PackageManagerHint = compat.PackageManagerHint
+		if compat.Status.BlocksExecution() {
+			res.Available = false
+			res.Detail = compat.PolicyDetail
+			res.Error = fmt.Sprintf("%s. %s", strings.TrimSuffix(compat.PolicyDetail, "."), compat.Remediation)
+			return res
+		}
+		res.Available = true
+		if compat.Status == CompatibilityGraceful {
+			res.Detail = fmt.Sprintf("%s CLI %s ready (%s)", spec.CLIName, version, compat.PolicyDetail)
+			return res
+		}
+		res.Detail = fmt.Sprintf("%s CLI %s ready", spec.CLIName, version)
+		return res
+	}
+
 	res.Available = true
 	res.Detail = fmt.Sprintf("%s CLI %s ready", spec.CLIName, version)
 	return res

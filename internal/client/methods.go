@@ -116,7 +116,7 @@ func (c *Client) AuthenticateProvider(ctx context.Context, id domain.ProviderIns
 	return res.Auth, res.Probe, err
 }
 
-func (c *Client) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
+func (c *Client) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error) {
 	return rpc.LogoutProvider.Invoke(ctx, c, id)
 }
 
@@ -139,6 +139,9 @@ func (c *Client) ImportNativeSession(ctx context.Context, in app.ImportNativeSes
 	req := in
 	if req.Project != "" {
 		req.Project = projectQuery(req.Project)
+	}
+	if req.FallbackProject != "" {
+		req.FallbackProject = projectQuery(req.FallbackProject)
 	}
 	if req.Cwd != "" {
 		req.Cwd = absolute(req.Cwd)
@@ -189,6 +192,13 @@ func (c *Client) ProviderCatalog(ctx context.Context) ([]provider.ProbeResult, e
 
 func (c *Client) ProbeProviders(ctx context.Context) ([]provider.ProbeResult, error) {
 	return rpc.ProbeProviders.Invoke(ctx, c, rpc.Empty{})
+}
+
+func (c *Client) ProviderHasActiveTurns(ctx context.Context, id domain.ProviderInstanceID, driver domain.ProviderDriverKind) (bool, error) {
+	return rpc.ProviderHasActiveTurns.Invoke(ctx, c, rpc.ProviderActiveTurnsInput{
+		InstanceID: id,
+		Driver:     driver,
+	})
 }
 
 func (c *Client) RegenerateThreadTitle(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
@@ -366,6 +376,32 @@ func (c *Client) WorkflowRun(ctx context.Context, id domain.WorkflowRunID) (work
 
 func (c *UI) AddProject(ctx context.Context, path string) (domain.Project, error) {
 	return rpc.UIAddProject.Invoke(ctx, c, absolute(path))
+}
+
+func (c *UI) ShowProject(ctx context.Context, projectID domain.ProjectID) (tui.ProjectShowResult, error) {
+	res, err := c.Client.ShowProject(ctx, projectID)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tui.ProjectShowResult{
+		Project:              res.Project,
+		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
+		MissingWorkspacePath: res.MissingWorkspacePath,
+		WorkspaceHealthError: res.WorkspaceHealthError,
+	}, nil
+}
+
+func (c *UI) RelocateProject(ctx context.Context, input orchestrator.RelocateProjectInput) (tui.ProjectShowResult, error) {
+	res, err := c.Client.RelocateProject(ctx, input)
+	if err != nil {
+		return tui.ProjectShowResult{}, err
+	}
+	return tui.ProjectShowResult{
+		Project:              res.Project,
+		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
+		MissingWorkspacePath: res.MissingWorkspacePath,
+		WorkspaceHealthError: res.WorkspaceHealthError,
+	}, nil
 }
 
 func (c *UI) GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error) {
@@ -678,6 +714,29 @@ func (c *Client) RevokePairingToken(ctx context.Context, id string) (bool, error
 
 func (c *Client) ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error) {
 	return rpc.ListPeerLinks.Invoke(ctx, c, probe)
+}
+
+func (c *Client) ListTerminals(ctx context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error) {
+	return rpc.ListTerminals.Invoke(ctx, c, threadID)
+}
+
+func (c *Client) OpenTerminal(ctx context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error) {
+	return rpc.OpenTerminal.Invoke(ctx, c, in)
+}
+
+func (c *Client) WriteTerminal(ctx context.Context, in domain.TerminalWriteInput) error {
+	_, err := rpc.WriteTerminal.Invoke(ctx, c, in)
+	return err
+}
+
+func (c *Client) ResizeTerminal(ctx context.Context, in domain.TerminalResizeInput) error {
+	_, err := rpc.ResizeTerminal.Invoke(ctx, c, in)
+	return err
+}
+
+func (c *Client) CloseTerminal(ctx context.Context, in domain.TerminalCloseInput) error {
+	_, err := rpc.CloseTerminal.Invoke(ctx, c, in)
+	return err
 }
 
 func (c *Client) AddPeerLink(ctx context.Context, in domain.PeerLinkAddInput) (domain.PeerLink, error) {

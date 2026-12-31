@@ -534,19 +534,36 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 
 		gitHeads := filepath.Join(ws.gitDir, "refs", "heads")
 		commonHeads := filepath.Join(ws.commonDir, "refs", "heads")
+		gitRemotes := filepath.Join(gitRefs, "remotes")
+		commonRemotes := filepath.Join(commonRefs, "remotes")
 		inGitHeads := isSameOrSubdir(parent, gitHeads)
 		inCommonHeads := ws.commonDir != "" && isSameOrSubdir(parent, commonHeads)
-		inRemotes := isSameOrSubdir(parent, filepath.Join(gitRefs, "remotes")) ||
-			(ws.commonDir != "" && isSameOrSubdir(parent, filepath.Join(commonRefs, "remotes")))
-		if inGitHeads || inCommonHeads || inRemotes {
+		inGitRemotes := isSameOrSubdir(parent, gitRemotes)
+		inCommonRemotes := ws.commonDir != "" && isSameOrSubdir(parent, commonRemotes)
+		if inGitHeads || inCommonHeads || inGitRemotes || inCommonRemotes {
 			for _, d := range newlyCreatedDirs {
 				w.addDirLocked(wsKey, ws, d)
 			}
-			headsRoot := commonHeads
+			isDirCreate := len(newlyCreatedDirs) > 0
 			if inGitHeads {
-				headsRoot = gitHeads
+				if shouldScheduleForBranchRef(ws, gitHeads, evPath, isDirCreate) {
+					w.scheduleWorkspaceLocked(wsKey)
+				}
+				continue
 			}
-			if inRemotes || shouldScheduleForBranchRef(ws, headsRoot, evPath, len(newlyCreatedDirs) > 0) {
+			if inCommonHeads {
+				if shouldScheduleForBranchRef(ws, commonHeads, evPath, isDirCreate) {
+					w.scheduleWorkspaceLocked(wsKey)
+				}
+				continue
+			}
+			if inGitRemotes {
+				if shouldScheduleForRemoteRef(ws, gitRemotes, evPath, isDirCreate) {
+					w.scheduleWorkspaceLocked(wsKey)
+				}
+				continue
+			}
+			if shouldScheduleForRemoteRef(ws, commonRemotes, evPath, isDirCreate) {
 				w.scheduleWorkspaceLocked(wsKey)
 			}
 			continue
@@ -741,6 +758,40 @@ func shouldScheduleForBranchRef(ws *watchedWorkspace, headsRoot, evPath string, 
 	if isDirCreate {
 		prefix := refName + "/"
 		return strings.HasPrefix(ws.lastStatus.Branch, prefix) || strings.HasPrefix(ws.lastStatus.BaseBranch, prefix)
+	}
+	return false
+}
+
+func remoteQualifiedBaseBranch(baseBranch string) string {
+	if baseBranch == "" || strings.Contains(baseBranch, "/") {
+		return baseBranch
+	}
+	return "origin/" + baseBranch
+}
+
+func shouldScheduleForRemoteRef(ws *watchedWorkspace, remotesRoot, evPath string, isDirCreate bool) bool {
+	if !ws.hasStatus {
+		return true
+	}
+	rel, err := filepath.Rel(remotesRoot, evPath)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return true
+	}
+	refName := strings.TrimSuffix(filepath.ToSlash(rel), ".lock")
+	if refName == "" || strings.HasSuffix(refName, "/HEAD") {
+		return true
+	}
+	upstream := ws.lastStatus.Upstream
+	remoteBase := remoteQualifiedBaseBranch(ws.lastStatus.BaseBranch)
+	if upstream == "" && remoteBase == "" {
+		return true
+	}
+	if refName == upstream || (remoteBase != "" && refName == remoteBase) {
+		return true
+	}
+	if isDirCreate {
+		prefix := refName + "/"
+		return strings.HasPrefix(upstream, prefix) || (remoteBase != "" && strings.HasPrefix(remoteBase, prefix))
 	}
 	return false
 }

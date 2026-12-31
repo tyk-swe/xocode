@@ -135,7 +135,14 @@ func (e *Engine) recoverThreadLocked(
 
 	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj, now: e.now()}
 
+	cancelledWork := collectCancelledBackgroundWaits(change.proj.Thread.BackgroundWaits, nil, change.now)
+	cancelledWork = append(cancelledWork, collectCancelledNativeSubagents(change.proj, nil, change.now)...)
+	hadPendingRequest := hasPendingPermissionOrRuntimeRequest(change.proj, nil)
+
 	if err := dropBackgroundWaits(change); err != nil {
+		return summary, err
+	}
+	if err := mergeCancelledBackgroundWork(change, cancelledWork); err != nil {
 		return summary, err
 	}
 
@@ -158,6 +165,7 @@ func (e *Engine) recoverThreadLocked(
 		return summary, err
 	}
 
+	var interruptedRun *domain.Run
 	for _, run := range proj.Runs {
 		if !domain.IsRunActive(run.Status) {
 			continue
@@ -171,6 +179,8 @@ func (e *Engine) recoverThreadLocked(
 		if err := change.emit(domain.EventRunUpdated, run, &run.ID, run.RootNodeID); err != nil {
 			return summary, err
 		}
+		r := run
+		interruptedRun = &r
 		summary.InterruptedRuns++
 	}
 
@@ -243,6 +253,11 @@ func (e *Engine) recoverThreadLocked(
 	}
 	if summary.InterruptedRuns > 0 {
 		if err := e.policy.applyPendingSettle(change, domain.RunStatusInterrupted); err != nil {
+			return summary, err
+		}
+	}
+	if interruptedRun != nil && !hasPendingRollback {
+		if _, err := e.policy.maybeScheduleRestartContinuation(change, *interruptedRun, hadPendingRequest); err != nil {
 			return summary, err
 		}
 	}

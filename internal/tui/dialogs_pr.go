@@ -15,6 +15,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/diffview"
+	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
 
 func (m Model) openPRs() (Model, tea.Cmd) {
@@ -39,7 +40,7 @@ func (m Model) openPRs() (Model, tea.Cmd) {
 			return m.stackedGitForm(target)
 		}),
 		option("Check out PR into worktree", func(m Model) (Model, tea.Cmd) {
-			return m.checkoutPRForm(target)
+			return m.checkoutPRForm(forge.PRCheckoutRequest{Target: target})
 		}),
 	}
 	if target.ThreadID != "" {
@@ -69,7 +70,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			m.diff = &diffScreen{source: src, view: diffview.New(m.palette)}
 			m.bumpDomain(domainDiff)
 			m.recalculateLayout()
-			return m.applyDiff(diffLoadedMsg{threadID: m.activeThreadID, source: src, diff: &checkpoint.DiffResult{Patch: r.PR.DiffPatch}}), nil
+			return m.applyDiff(diffLoadedMsg{threadID: m.activeThreadID, source: src, diff: &checkpoint.DiffResult{Patch: r.PR.DiffPatch}})
 		}
 		var items []dialog.Item[intent]
 		if r.Next != nil {
@@ -495,57 +496,170 @@ func readyLabel(ready *bool) string {
 	return "draft"
 }
 
-func (m Model) stackedGitForm(target domain.WorkspaceTarget) (Model, tea.Cmd) {
-	fields := []dialog.Field{
-		{Label: "Action", Value: string(forge.StackedActionCommitPushPR), Choices: []string{string(forge.StackedActionCommitPushPR), string(forge.StackedActionCommitPush), string(forge.StackedActionCommit)}, Required: true},
-		{Label: "Auto-branch", Value: "yes", Choices: []string{"yes", "no"}, Required: true},
-		{Label: "Branch"},
-		{Label: "Base branch"},
-		{Label: "Commit message"},
-		{Label: "PR title"},
-		{Label: "Draft", Value: "no", Choices: []string{"no", "yes"}, Required: true},
+func stackedGitActionLabel(action forge.StackedGitAction) string {
+	switch cmp.Or(action, forge.StackedActionCommitPushPR) {
+	case forge.StackedActionCommitPushPR:
+		return "Commit, push, and open PR"
+	case forge.StackedActionCommitPush:
+		return "Commit and push"
+	case forge.StackedActionCommit:
+		return "Commit only"
+	default:
+		return string(action)
 	}
-	return m.form("Stacked Git action", fields, func(v []string) intent {
-		return func(m Model) (Model, tea.Cmd) {
-			req := forge.StackedGitRequest{
-				Target:        target,
-				Action:        forge.StackedGitAction(strings.TrimSpace(v[0])),
-				AutoBranch:    v[1] == "yes",
-				Branch:        strings.TrimSpace(v[2]),
-				Base:          strings.TrimSpace(v[3]),
-				CommitMessage: strings.TrimSpace(v[4]),
-				PRTitle:       strings.TrimSpace(v[5]),
-				Draft:         v[6] == "yes",
+}
+
+func isProtectedBaseBranchName(branch, baseBranch string) bool {
+	if branch == "" {
+		return false
+	}
+	base := strings.TrimPrefix(strings.TrimSpace(baseBranch), "origin/")
+	if base != "" && branch == base {
+		return true
+	}
+	return branch == "main" || branch == "master"
+}
+
+func (m Model) stackedGitForm(target domain.WorkspaceTarget) (Model, tea.Cmd) {
+	specs := []struct {
+		action      forge.StackedGitAction
+		description string
+	}{
+		{forge.StackedActionCommitPushPR, "Stage all changes, commit, push, and open or reuse a PR"},
+		{forge.StackedActionCommitPush, "Stage all changes, commit, and push the branch"},
+		{forge.StackedActionCommit, "Stage all changes and create a local commit"},
+	}
+	items := make([]dialog.Item[intent], 0, len(specs))
+	for _, spec := range specs {
+		action := spec.action
+		item := option(stackedGitActionLabel(action), func(m Model) (Model, tea.Cmd) {
+			return m.stackedGitFormForAction(forge.StackedGitRequest{
+				Target:     target,
+				Action:     action,
+				AutoBranch: true,
+			})
+		})
+		item.Description = spec.description
+		items = append(items, item)
+	}
+	return m.menu("Stacked Git action", m.activeWorkspaceDir(), items)
+}
+
+func (m Model) stackedGitFormForAction(req forge.StackedGitRequest) (Model, tea.Cmd) {
+	action := cmp.Or(req.Action, forge.StackedActionCommitPushPR)
+	req.Action = action
+	title := "Stacked Git · " + stackedGitActionLabel(action)
+	if action == forge.StackedActionCommitPushPR {
+		fields := []dialog.Field{
+			{Label: "Auto-branch", Value: yesNo(req.AutoBranch), Choices: []string{"yes", "no"}, Required: true},
+			{Label: "Branch", Value: req.Branch},
+			{Label: "Base branch", Value: req.Base},
+			{Label: "Commit message", Value: req.CommitMessage},
+			{Label: "PR title", Value: req.PRTitle},
+			{Label: "Draft", Value: yesNo(req.Draft), Choices: []string{"no", "yes"}, Required: true},
+		}
+		return m.form(title, fields, func(v []string) intent {
+			return func(m Model) (Model, tea.Cmd) {
+				next := req
+				next.AutoBranch = v[0] == "yes"
+				next.Branch = strings.TrimSpace(v[1])
+				next.Base = strings.TrimSpace(v[2])
+				next.CommitMessage = strings.TrimSpace(v[3])
+				next.PRTitle = strings.TrimSpace(v[4])
+				next.Draft = v[5] == "yes"
+				return m.confirmStackedGit(next)
 			}
-			return m.confirmStackedGit(req)
+		})
+	}
+	fields := []dialog.Field{
+		{Label: "Auto-branch", Value: yesNo(req.AutoBranch), Choices: []string{"yes", "no"}, Required: true},
+		{Label: "Branch", Value: req.Branch},
+		{Label: "Commit message", Value: req.CommitMessage},
+	}
+	return m.form(title, fields, func(v []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			next := req
+			next.AutoBranch = v[0] == "yes"
+			next.Branch = strings.TrimSpace(v[1])
+			next.CommitMessage = strings.TrimSpace(v[2])
+			next.Base = ""
+			next.PRTitle = ""
+			next.Draft = false
+			return m.confirmStackedGit(next)
 		}
 	})
 }
 
 func (m Model) confirmStackedGit(req forge.StackedGitRequest) (Model, tea.Cmd) {
+	action := cmp.Or(req.Action, forge.StackedActionCommitPushPR)
+	req.Action = action
 	lines := []string{}
 	if where := strings.TrimSpace(m.activeWorkspaceDir()); where != "" {
 		lines = append(lines, where)
 	}
-	lines = append(lines, "Action: "+string(req.Action))
+	lines = append(lines, "Action: "+stackedGitActionLabel(action))
+
+	status := m.git.status
+	var currentBranch, baseBranch string
+	var detached bool
+	if status != nil {
+		currentBranch = status.Branch
+		baseBranch = status.BaseBranch
+		detached = status.DetachedHEAD
+	}
+	onBaseBranch := !detached && isProtectedBaseBranchName(currentBranch, cmp.Or(req.Base, baseBranch))
+
 	if req.Branch != "" {
 		lines = append(lines, "Branch: "+req.Branch)
+	} else if action == forge.StackedActionCommitPushPR && (detached || onBaseBranch) {
+		switch {
+		case detached && !req.AutoBranch:
+			lines = append(lines, "Branch: will auto-create a new branch (HEAD is detached; required for opening a PR even with Auto-branch: no)")
+		case onBaseBranch && !req.AutoBranch:
+			lines = append(lines, fmt.Sprintf("Branch: will auto-create a new branch from %s (required for opening a PR even with Auto-branch: no)", currentBranch))
+		case detached:
+			lines = append(lines, "Branch: will auto-create a new branch (HEAD is detached)")
+		default:
+			lines = append(lines, fmt.Sprintf("Branch: will auto-create a new branch from %s", currentBranch))
+		}
 	} else if req.AutoBranch {
 		lines = append(lines, "Branch: auto-create if on base branch")
+	} else if currentBranch != "" {
+		lines = append(lines, "Branch: "+currentBranch)
 	}
+
 	if req.Base != "" {
 		lines = append(lines, "Base: "+req.Base)
+	}
+	if req.CommitMessage != "" {
+		lines = append(lines, "Commit message: "+req.CommitMessage)
+	}
+	if req.PRTitle != "" {
+		lines = append(lines, "PR title: "+req.PRTitle)
 	}
 	if req.Draft {
 		lines = append(lines, "Draft: yes")
 	}
+	if status != nil {
+		if status.UncommittedFiles > 0 {
+			lines = append(lines, fmt.Sprintf("Staging: %s will be staged via git add -A", pluralize(status.UncommittedFiles, "uncommitted file")))
+		} else {
+			lines = append(lines, "Staging: 0 uncommitted files (git add -A stages all workspace changes)")
+		}
+	} else {
+		lines = append(lines, "Staging: all workspace changes will be staged via git add -A")
+	}
+
 	return m.confirm("Run stacked Git action", strings.Join(lines, "\n"), func(m Model) (Model, tea.Cmd) {
 		return m.runStackedGit(req)
 	})
 }
 
 func (m Model) runStackedGit(req forge.StackedGitRequest) (Model, tea.Cmd) {
-	title := "Stacked Git · " + string(req.Action)
+	action := cmp.Or(req.Action, forge.StackedActionCommitPushPR)
+	req.Action = action
+	title := "Stacked Git · " + stackedGitActionLabel(action)
+	targetLabel := strings.TrimSpace(m.activeWorkspaceDir())
 	return startOperationWithSpec(m, operationSpec[forge.StackedGitResult]{
 		title:      title,
 		submitting: true,
@@ -576,31 +690,107 @@ func (m Model) runStackedGit(req forge.StackedGitRequest) (Model, tea.Cmd) {
 				toastCmd := m.setToast(toastError, formatted)
 				return m, toastCmd
 			}
-			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.confirmStackedGit(req) })
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.stackedGitFormForAction(req) })
+		},
+		onFailureRecover: func(_ Model, r forge.StackedGitResult, err error) *recoveryItem {
+			errText := formatError(err)
+			if errors.Is(err, forge.ErrPushHooksApprovalRequired) || len(r.UnapprovedHooks) > 0 {
+				approved := req
+				approved.AllowPushHooks = true
+				return &recoveryItem{
+					kind:        recoveryKindOperation,
+					title:       title,
+					target:      cmp.Or(r.Branch, req.Branch, targetLabel),
+					errText:     errText,
+					detail:      errText,
+					actionLabel: "retry",
+					restore:     func(m Model) (Model, tea.Cmd) { return m.confirmStackedGit(approved) },
+					retry:       func(m Model) (Model, tea.Cmd) { return m.runStackedGit(approved) },
+				}
+			}
+			if len(r.Phases) > 0 {
+				body := formatStackedGitResult(r) + "\n\nError: " + errText
+				return &recoveryItem{
+					kind:        recoveryKindOperation,
+					title:       title,
+					target:      cmp.Or(r.Branch, req.Branch, targetLabel),
+					errText:     errText,
+					detail:      body,
+					actionLabel: "inspect",
+					restore:     func(m Model) (Model, tea.Cmd) { return m.details(title, body), nil },
+				}
+			}
+			detailLines := []string{errText}
+			if req.Branch != "" {
+				detailLines = append(detailLines, "", "Branch: "+req.Branch)
+			}
+			if req.CommitMessage != "" {
+				detailLines = append(detailLines, "", "Commit message: "+req.CommitMessage)
+			}
+			if req.PRTitle != "" {
+				detailLines = append(detailLines, "", "PR title: "+req.PRTitle)
+			}
+			return &recoveryItem{
+				kind:        recoveryKindOperation,
+				title:       title,
+				target:      cmp.Or(req.Branch, req.PRTitle, targetLabel),
+				errText:     errText,
+				detail:      strings.Join(detailLines, "\n"),
+				actionLabel: "restore",
+				restore:     func(m Model) (Model, tea.Cmd) { return m.stackedGitFormForAction(req) },
+				retry:       func(m Model) (Model, tea.Cmd) { return m.confirmStackedGit(req) },
+			}
 		},
 	})
 }
 
-func (m Model) checkoutPRForm(target domain.WorkspaceTarget) (Model, tea.Cmd) {
+func (m Model) checkoutPRForm(req forge.PRCheckoutRequest) (Model, tea.Cmd) {
 	fields := []dialog.Field{
-		{Label: "Number or URL", Required: true},
-		{Label: "Branch"},
-		{Label: "Thread title"},
+		{Label: "Number or URL", Value: req.PR, Required: true},
+		{Label: "Branch", Value: req.Branch},
+		{Label: "Thread title", Value: req.Title},
 	}
 	return m.form("Check out pull request", fields, func(v []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			return m.runPRCheckout(forge.PRCheckoutRequest{
-				Target: target,
-				PR:     strings.TrimSpace(v[0]),
-				Branch: strings.TrimSpace(v[1]),
-				Title:  strings.TrimSpace(v[2]),
-			})
+			next := req
+			next.PR = strings.TrimSpace(v[0])
+			next.Branch = strings.TrimSpace(v[1])
+			next.Title = strings.TrimSpace(v[2])
+			next.Source = domain.CreationSourceTUI
+			next.ForceSync = false
+			return m.runPRCheckout(next)
 		}
 	})
 }
 
+func (m Model) confirmPRForceSync(req forge.PRCheckoutRequest, err error) (Model, tea.Cmd) {
+	forced := req
+	forced.ForceSync = true
+	lines := []string{
+		formatError(err),
+		"",
+		"Force-sync will reset the clean PR worktree to the fetched remote head and discard local-only commits.",
+	}
+	c := dialog.NewConfirm(m.palette, "Force-sync PR worktree", ui.SanitizeText(strings.Join(lines, "\n")), dialog.Large, []dialog.ConfirmOption[intent]{
+		{
+			Label:  "Cancel",
+			Intent: func(m Model) (Model, tea.Cmd) { return m, nil },
+		},
+		{
+			Label:       "Force-sync worktree",
+			Destructive: true,
+			Intent:      func(m Model) (Model, tea.Cmd) { return m.runPRCheckout(forced) },
+		},
+	})
+	return m.pushDialog(c), nil
+}
+
 func (m Model) runPRCheckout(req forge.PRCheckoutRequest) (Model, tea.Cmd) {
+	if req.Source == "" {
+		req.Source = domain.CreationSourceTUI
+	}
 	title := "Check out PR · " + req.PR
+	targetLabel := strings.TrimSpace(m.activeWorkspaceDir())
 	return startOperationWithSpec(m, operationSpec[forge.PRCheckoutResult]{
 		title:      title,
 		submitting: true,
@@ -608,10 +798,61 @@ func (m Model) runPRCheckout(req forge.PRCheckoutRequest) (Model, tea.Cmd) {
 			return b.CheckoutPullRequest(ctx, req)
 		},
 		onSuccessUI: func(m Model, r forge.PRCheckoutResult) (Model, tea.Cmd) {
-			return m.details(title, formatPRCheckoutResult(r)), nil
+			if r.ThreadID == "" {
+				return m.details(title, formatPRCheckoutResult(r)), nil
+			}
+			c := dialog.NewConfirm(m.palette, ui.Sanitize(title), ui.SanitizeText(formatPRCheckoutResult(r)), dialog.Large, []dialog.ConfirmOption[intent]{
+				{
+					Label: "Open PR thread",
+					Intent: func(m Model) (Model, tea.Cmd) {
+						m = m.closeDialogs()
+						return m.selectThread(r.ThreadID)
+					},
+				},
+				{
+					Label:  "Stay here",
+					Intent: func(m Model) (Model, tea.Cmd) { return m, nil },
+				},
+			})
+			return m.pushDialog(c), nil
 		},
 		onFailureUI: func(m Model, _ forge.PRCheckoutResult, err error) (Model, tea.Cmd) {
-			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.checkoutPRForm(req.Target) })
+			if errors.Is(err, forge.ErrPRForceSyncRequired) {
+				return m.confirmPRForceSync(req, err)
+			}
+			return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.checkoutPRForm(req) })
+		},
+		onFailureRecover: func(_ Model, _ forge.PRCheckoutResult, err error) *recoveryItem {
+			errText := formatError(err)
+			if errors.Is(err, forge.ErrPRForceSyncRequired) {
+				return &recoveryItem{
+					kind:        recoveryKindOperation,
+					title:       title,
+					target:      cmp.Or(req.PR, req.Branch, targetLabel),
+					errText:     errText,
+					detail:      errText,
+					actionLabel: "restore",
+					restore:     func(m Model) (Model, tea.Cmd) { return m.checkoutPRForm(req) },
+					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmPRForceSync(req, err) },
+				}
+			}
+			detailLines := []string{errText}
+			if req.Branch != "" {
+				detailLines = append(detailLines, "", "Branch: "+req.Branch)
+			}
+			if req.Title != "" {
+				detailLines = append(detailLines, "", "Title: "+req.Title)
+			}
+			return &recoveryItem{
+				kind:        recoveryKindOperation,
+				title:       title,
+				target:      cmp.Or(req.PR, req.Branch, targetLabel),
+				errText:     errText,
+				detail:      strings.Join(detailLines, "\n"),
+				actionLabel: "restore",
+				restore:     func(m Model) (Model, tea.Cmd) { return m.checkoutPRForm(req) },
+				retry:       func(m Model) (Model, tea.Cmd) { return m.runPRCheckout(req) },
+			}
 		},
 	})
 }
