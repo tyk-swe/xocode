@@ -123,6 +123,8 @@ xocode thread tag <thread-id> [tag...] [--add <tag>]... [--remove <tag>]... [--c
 xocode thread move <thread-id> --project <id|path> [--directory <path>]
 xocode thread handoff <thread-id> <peer-env> [--project <id|title>] [--worktree] [--branch <name>]
 xocode thread mode <thread-id> [--permissions <runtime-mode>] [--interaction <default|plan>]
+xocode thread configure <thread-id> [--provider <id>] [--model <id>]
+                                    [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
 xocode thread auto-settle <thread-id> <never|default>
 xocode thread archive <thread-id>...
 xocode thread unarchive <thread-id>...
@@ -154,6 +156,10 @@ To capture the new thread ID in a script, use `id=$(xocode thread start --projec
 Use `xocode thread send "$id" --fresh "Start a new review"` to begin a new provider conversation in the same thread. Earlier messages stay visible. A fresh prompt waits for an active turn to finish. Answer pending questions first and omit `--steer`.
 
 Run `xocode thread show <thread-id>` to review a pending request from another terminal. It prints the full prompt, the reason when available, and the commands you can use to respond.
+
+`xocode thread show` also says who sent each message, for example `[user] (user via cli)` or `[user] (agent via provider from <thread-id>)` for a message another thread sent. With `--json`, each message has `createdBy` (`user`, `agent`, or `system`), `creationSource` (`tui`, `cli`, `provider`, `workflow`, or `system`), and `senderThreadId` when another thread sent it. Schedules, goals, and other automatic follow-ups use `system`.
+
+`xocode thread configure <thread-id>` prints the thread's provider, model, and model options. With `--model`, `--effort`, or `--fast`, it saves them right away for the thread's next turn, and a running turn keeps its model. `--provider` with a different provider switches the thread like `thread switch-provider`, which a running turn blocks.
 
 When `thread start`, `thread send`, `thread retry`, `thread queue resume`, `thread queue start`, `workflow run`, `workflow resume`, `workflow signal`, `workflow withdraw`, or `workflow answer --resume` waits with `--json` and work blocks on an approval or question, the command exits with status 2 and prints JSON with `status` set to `needs_input` and the pending `request`. Use `request.threadId` and `request.id` to respond, including when a child thread or workflow step needs input. The server keeps the work alive. Without `--json`, the command streams progress to stderr, prints approval or answer instructions, and keeps waiting.
 

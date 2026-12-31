@@ -58,6 +58,9 @@ func TestParseFileLineRange(t *testing.T) {
 		{raw: "main.go#10-25", wantBase: "main.go", wantRng: &prompt.LineRange{Start: 10, End: 25}},
 		{raw: "main.go#L10-", wantBase: "main.go", wantRng: &prompt.LineRange{Start: 10, End: 0}},
 		{raw: "main.go#10-", wantBase: "main.go", wantRng: &prompt.LineRange{Start: 10, End: 0}},
+		{raw: "main.go#L10–L25", wantBase: "main.go", wantRng: &prompt.LineRange{Start: 10, End: 25}},
+		{raw: "main.go#10–20", wantBase: "main.go", wantRng: &prompt.LineRange{Start: 10, End: 20}},
+		{raw: "main.go#L10–", wantBase: "main.go", wantRng: &prompt.LineRange{Start: 10, End: 0}},
 		{raw: "#L10", wantBase: "#L10", wantRng: nil},
 	}
 	for _, tc := range valid {
@@ -84,6 +87,7 @@ func TestParseFileLineRange(t *testing.T) {
 		"main.go#10-0",
 		"main.go#L10-L0",
 		"main.go#10--5",
+		"main.go#L10–L5",
 	}
 	for _, raw := range invalid {
 		if base, rng, err := prompt.ParseFileLineRange(raw); err == nil {

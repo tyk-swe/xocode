@@ -70,6 +70,13 @@ func parsePullRequestURL(rawURL string) (PullRequestIdentity, Kind, error) {
 	return PullRequestIdentity{}, "", fmt.Errorf("URL %q is not a pull request", rawURL)
 }
 
+func PullRequestRef(rawURL string, number int) string {
+	if _, kind, err := parsePullRequestURL(rawURL); err == nil && kind == KindGitLab {
+		return "!" + strconv.Itoa(number)
+	}
+	return "#" + strconv.Itoa(number)
+}
+
 func pullRequestPath(kind Kind, number int) string {
 	switch kind {
 	case KindGitLab:

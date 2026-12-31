@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
@@ -108,7 +109,7 @@ func (s *Store) oauthLock(ref domain.SecretRef) *sync.Mutex {
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".mcp-oauth-*.tmp")
+	f, err := os.CreateTemp(filepath.Dir(path), config.MCPOAuthTempPattern)
 	if err != nil {
 		return err
 	}

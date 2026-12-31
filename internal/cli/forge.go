@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strconv"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -241,7 +241,7 @@ func newPRCheckoutCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
 					verb = "Refreshed"
 				}
 				out := cmd.OutOrStdout()
-				fmt.Fprintf(out, "%s PR #%d (%s)\n", verb, res.PRNumber, res.PRURL)
+				fmt.Fprintf(out, "%s PR %s (%s)\n", verb, forge.PullRequestRef(res.PRURL, res.PRNumber), res.PRURL)
 				fmt.Fprintf(out, "Thread: %s\n", res.ThreadID)
 				fmt.Fprintf(out, "Worktree: %s\n", res.WorktreePath)
 				fmt.Fprintf(out, "Branch: %s\n", res.Branch)
@@ -320,7 +320,7 @@ func writePRResult(st *rootState, cmd *cobra.Command, action string, result forg
 			if p.HeadBranch != "" || p.BaseBranch != "" {
 				branches = p.HeadBranch + "->" + p.BaseBranch
 			}
-			fmt.Fprintf(w, "#%d\t%s\t%s\t%s\t%s\t%s\n", p.Number, state, watching, branches, valueOrDash(p.Title), valueOrDash(p.URL))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", forge.PullRequestRef(p.URL, p.Number), state, watching, branches, valueOrDash(p.Title), valueOrDash(p.URL))
 		}); err != nil {
 			return err
 		}
@@ -329,7 +329,14 @@ func writePRResult(st *rootState, cmd *cobra.Command, action string, result forg
 			for _, chain := range result.Chains {
 				nums := make([]string, len(chain.Numbers))
 				for i, n := range chain.Numbers {
-					nums[i] = "#" + strconv.Itoa(n)
+					at := slices.IndexFunc(result.Linked, func(p domain.ThreadLinkedPullRequest) bool {
+						return p.Number == n && p.Repository == chain.Repository && p.Host == chain.Host
+					})
+					url := ""
+					if at >= 0 {
+						url = result.Linked[at].URL
+					}
+					nums[i] = forge.PullRequestRef(url, n)
 				}
 				fmt.Fprintf(out, "  %s: %s\n", chain.Repository, strings.Join(nums, " -> "))
 			}
@@ -375,7 +382,7 @@ func writePRResult(st *rootState, cmd *cobra.Command, action string, result forg
 				}
 				detail += "retargeted to " + s.Retargeted
 			}
-			fmt.Fprintf(w, "#%d\t%s\t%s\t%s\n", s.Number, branches, s.Status, valueOrDash(detail))
+			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", forge.PullRequestRef(s.URL, s.Number), branches, s.Status, valueOrDash(detail))
 		})
 	case "link":
 		if result.Outcome == "already linked" {
@@ -422,7 +429,7 @@ func writePRDetails(out io.Writer, pr *forge.PullRequestReadResult) error {
 	if pr.IsDraft {
 		state += " (draft)"
 	}
-	fmt.Fprintf(out, "#%d %s [%s]\n", pr.Number, pr.Title, cmp.Or(state, "-"))
+	fmt.Fprintf(out, "%s %s [%s]\n", forge.PullRequestRef(pr.URL, pr.Number), pr.Title, cmp.Or(state, "-"))
 	if pr.URL != "" {
 		fmt.Fprintf(out, "URL:           %s\n", pr.URL)
 	}

@@ -32,7 +32,7 @@ func SkipDirectory(name string) bool {
 	return false
 }
 
-var lineRangeSuffixPattern = regexp.MustCompile(`^[Ll]?(-?\d+)(?:-(?:[Ll]?(-?\d+))?)?$`)
+var lineRangeSuffixPattern = regexp.MustCompile(`^[Ll]?(-?\d+)(?:([-\x{2013}])(?:[Ll]?(-?\d+))?)?$`)
 
 type LineRange struct {
 	Start int
@@ -55,8 +55,8 @@ func ParseFileLineRange(raw string) (string, *LineRange, error) {
 	}
 	var end int
 	switch {
-	case matches[2] != "":
-		parsedEnd, err := strconv.Atoi(matches[2])
+	case matches[3] != "":
+		parsedEnd, err := strconv.Atoi(matches[3])
 		if err != nil || parsedEnd < 1 {
 			return "", nil, fmt.Errorf("invalid line range %q: end line must be >= 1", suffix)
 		}
@@ -64,7 +64,7 @@ func ParseFileLineRange(raw string) (string, *LineRange, error) {
 			return "", nil, fmt.Errorf("invalid line range %q: end line %d is before start line %d", suffix, parsedEnd, start)
 		}
 		end = parsedEnd
-	case strings.HasSuffix(suffix, "-"):
+	case matches[2] != "":
 		end = 0
 	default:
 		end = start

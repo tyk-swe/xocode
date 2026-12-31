@@ -91,6 +91,8 @@ const (
 	TranscriptInspectBlock ID = "transcript.inspect_block"
 	TranscriptPrevBlock    ID = "transcript.prev_block"
 	TranscriptNextBlock    ID = "transcript.next_block"
+	TranscriptPrevTurn     ID = "transcript.prev_turn"
+	TranscriptNextTurn     ID = "transcript.next_turn"
 	TranscriptFind         ID = "transcript.find"
 	SidebarToggle          ID = "sidebar.toggle"
 	SidebarScrollUp        ID = "sidebar.scroll_up"
@@ -273,6 +275,8 @@ var commands = []Command{
 	{ID: TranscriptInspectBlock, Category: CategoryView, Title: "Inspect focused transcript block", Keys: []string{"alt+i"}, SearchOnly: true},
 	{ID: TranscriptPrevBlock, Category: CategoryView, Title: "Target previous transcript block", Keys: []string{"alt+["}, Hidden: true},
 	{ID: TranscriptNextBlock, Category: CategoryView, Title: "Target next transcript block", Keys: []string{"alt+]"}, Hidden: true},
+	{ID: TranscriptPrevTurn, Category: CategoryView, Title: "Jump to the previous prompt", Keys: []string{"ctrl+alt+up"}, SearchOnly: true},
+	{ID: TranscriptNextTurn, Category: CategoryView, Title: "Jump to the next prompt", Keys: []string{"ctrl+alt+down"}, SearchOnly: true},
 	{ID: TranscriptFind, Category: CategoryView, Title: "Find in thread", Keys: []string{"ctrl+f"}, Leader: "f", Hint: "find", Slash: "find", Args: "[query]"},
 	{ID: Rollback, Category: CategoryView, Title: "Undo the last turn", Leader: "u", Hint: "undo", Slash: "undo", Aliases: []string{"rollback"}, Args: "[checkpoint]", SearchOnly: true},
 	{ID: Redo, Category: CategoryView, Title: "Redo the last rollback", Leader: "r", Hint: "redo", Slash: "redo", SearchOnly: true},

@@ -2907,6 +2907,61 @@ func TestCLIManagementCommandsConfigProviderAndThread(t *testing.T) {
 	}
 }
 
+func TestCLIThreadConfigureChangesModelAndProvider(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "repo")
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock")), mock.New(mock.WithInstanceID("mock2"))}
+
+	out := mustRunCLI(t, homeDir, adapters,
+		"thread", "start", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree=false", "--json")
+	var started struct {
+		Thread domain.AppThread `json:"thread"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(out), &started), "unmarshal started")
+	id := string(started.Thread.ID)
+
+	if shown := mustRunCLI(t, homeDir, adapters, "thread", "configure", id); strings.TrimSpace(shown) != "mock/mock-1" {
+		t.Fatalf("thread configure without flags should print the current provider and model, got %q", shown)
+	}
+
+	type configured struct {
+		ProviderInstanceID domain.ProviderInstanceID `json:"providerInstanceId"`
+		ModelSelection     domain.ModelSelection     `json:"modelSelection"`
+	}
+	var changed configured
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, homeDir, adapters, "thread", "configure", id, "--model", "mock-2", "--effort", "high", "--json")), &changed), "unmarshal configure")
+	if changed.ProviderInstanceID != "mock" || changed.ModelSelection.Model != "mock-2" || changed.ModelSelection.Options["effort"] != "high" {
+		t.Fatalf("thread configure should save the model and effort, got %+v", changed)
+	}
+	if saved := showThread(t, homeDir, adapters, id).Thread.ModelSelection; saved.Model != "mock-2" || saved.Options["effort"] != "high" {
+		t.Fatalf("thread should keep the configured model for its next turn, got %+v", saved)
+	}
+
+	var switched configured
+	check.NoError(t, json.Unmarshal([]byte(mustRunCLI(t, homeDir, adapters, "thread", "configure", id, "--provider", "mock2", "--json")), &switched), "unmarshal provider configure")
+	if switched.ProviderInstanceID != "mock2" || showThread(t, homeDir, adapters, id).Thread.ProviderInstanceID != "mock2" {
+		t.Fatalf("thread configure --provider should switch the provider, got %+v", switched)
+	}
+}
+
+func TestCLIThreadShowNamesMessageSenders(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "repo")
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"), mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}}))}
+
+	started := mustRunCLI(t, homeDir, adapters, "thread", "start", "hello there", "--project", repoDir, "--provider", "mock", "--model", "mock-1", "--worktree=false")
+	threadID := strings.Fields(started)[1]
+
+	_, messages, _ := strings.Cut(mustRunCLI(t, homeDir, adapters, "thread", "show", threadID), "Messages (")
+	for _, want := range []string{"[user] (user via cli) hello there", "[assistant] (agent via provider) Done."} {
+		if !strings.Contains(messages, want) {
+			t.Fatalf("thread show should name who sent each message with %q, got:\n%s", want, messages)
+		}
+	}
+}
+
 func TestCLIThreadAutoSettle(t *testing.T) {
 	homeDir := t.TempDir()
 	repoDir := newCLIRepo(t, "repo")

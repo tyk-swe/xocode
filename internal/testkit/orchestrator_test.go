@@ -2060,6 +2060,61 @@ func TestScenario8_LateEventsOfAReplacedSessionLeaveTheNewRunAlone(t *testing.T)
 	}
 }
 
+func TestScenario8_ProviderCancelledTurnSaysTheProviderStoppedIt(t *testing.T) {
+	t.Parallel()
+	h := NewScenarioHarness(t, WithDisableCheckpoints(true))
+	cancelTurn := func(title string, refused bool) domain.ThreadProjection {
+		t.Helper()
+		tid := h.CreateThread(title).Thread.ID
+		h.Mock.EnqueueScript(mock.TurnScript{WaitForInterrupt: true})
+		runID := *h.Send(tid, "Keep working").RunID
+		attempt := activeAttempt(waitForRunningRun(h, tid, runID), runID)
+		turnID := domain.NewProviderTurnID()
+		if refused {
+			cancel := domain.ApprovalCancel
+			now := time.Now().UTC()
+			if err := h.Engine.Runtime.IngestProviderEvent(t.Context(), provider.ProviderEvent{
+				Type: provider.EventRuntimeRequestUpdate, ThreadID: tid, RunID: &runID,
+				RuntimeRequest: &domain.RuntimeRequest{
+					ID: domain.NewRuntimeRequestID(), ThreadID: tid, RunID: &runID, NodeID: domain.NewNodeID(),
+					ProviderTurnID: &turnID, Kind: domain.RequestKindCommand, Status: domain.RuntimeRequestCancelled,
+					Decision: &cancel, ResolvedAt: &now,
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := h.Engine.Runtime.IngestProviderEvent(t.Context(), provider.ProviderEvent{
+			Type: provider.EventTurnTerminal, ThreadID: tid, RunID: &runID, ProviderTurnID: &turnID,
+			TerminalStatus: domain.RunStatusCancelled, ThreadDisposition: provider.ThreadDispositionReusable,
+			ProviderTurn: &domain.ProviderTurn{
+				ID: turnID, ProviderThreadID: attempt.ProviderThreadID, NodeID: attempt.RootNodeID,
+				RunAttemptID: &attempt.ID, Status: domain.ProviderTurnCancelled,
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return h.WaitFor(tid, "run cancelled", func(p domain.ThreadProjection) bool {
+			return runByID(p, runID).Status == domain.RunStatusCancelled
+		})
+	}
+	notices := func(p domain.ThreadProjection) []string {
+		var texts []string
+		for _, item := range p.TurnItems {
+			if item.Type == domain.TurnItemSystemNotice {
+				texts = append(texts, item.Text)
+			}
+		}
+		return texts
+	}
+	if got := notices(cancelTurn("Provider stop", false)); !slices.Equal(got, []string{domain.RunStoppedByProviderReason}) {
+		t.Fatalf("a cancel nobody asked for must say the provider stopped the turn, notices = %q", got)
+	}
+	if got := notices(cancelTurn("Approval cancelled", true)); len(got) != 0 {
+		t.Fatalf("cancelling an approval must not blame the provider, notices = %q", got)
+	}
+}
+
 func TestScenario8_SharedSessionExitFailsEveryRunOnIt(t *testing.T) {
 	t.Parallel()
 	h := NewScenarioHarness(t, WithDisableCheckpoints(true))

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -55,6 +56,7 @@ func newThreadCmd(st *rootState) *cobra.Command {
 		newThreadSettleCmd(st),
 		newThreadUnsettleCmd(st),
 		newThreadModeCmd(st),
+		newThreadConfigureCmd(st),
 		newThreadForkCmd(st),
 		newThreadMergeBackCmd(st),
 		newThreadSwitchProviderCmd(st),
@@ -884,7 +886,7 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 				if len(proj.Messages) > 0 {
 					fmt.Fprintf(out, "\nMessages (%d):\n", len(proj.Messages))
 					for _, m := range proj.Messages {
-						fmt.Fprintf(out, "  [%s] %s\n", m.Role, m.Text)
+						fmt.Fprintf(out, "  [%s]%s %s\n", m.Role, messageSender(m), m.Text)
 						for _, attachment := range m.Attachments {
 							fmt.Fprintf(out, "    attached %s %q at %s\n", attachment.Kind, attachment.Name, attachment.Path)
 						}
@@ -894,6 +896,20 @@ func newThreadShowCmd(st *rootState) *cobra.Command {
 			})
 		},
 	}
+}
+
+func messageSender(m domain.ConversationMessage) string {
+	if m.CreatedBy == "" && m.CreationSource == "" && m.SenderThreadID == nil {
+		return ""
+	}
+	sender := cmp.Or(string(m.CreatedBy), "unknown")
+	if m.CreationSource != "" {
+		sender += " via " + string(m.CreationSource)
+	}
+	if m.SenderThreadID != nil {
+		sender += " from " + string(*m.SenderThreadID)
+	}
+	return " (" + sender + ")"
 }
 
 func newThreadExportCmd(st *rootState) *cobra.Command {
@@ -1434,6 +1450,74 @@ func newThreadModeCmd(st *rootState) *cobra.Command {
 	_ = cmd.RegisterFlagCompletionFunc("mode", completeRuntimeModeFlag)
 	_ = cmd.RegisterFlagCompletionFunc("interaction", completeInteractionModeFlag)
 	return cmd
+}
+
+func newThreadConfigureCmd(st *rootState) *cobra.Command {
+	var (
+		providerFlag string
+		modelFlag    string
+		effortFlag   string
+		fastFlag     bool
+	)
+
+	cmd := &cobra.Command{
+		Use:               "configure <thread-id>",
+		Short:             "Show a thread's provider, model, and options, or change them for its next turn",
+		Args:              cobra.ExactArgs(1),
+		ValidArgsFunction: st.completeThreadIDArg,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			effort, err := domain.NormalizeEffort(effortFlag)
+			if err != nil {
+				return err
+			}
+			providerID := domain.ProviderInstanceID(strings.TrimSpace(providerFlag))
+			model := strings.TrimSpace(modelFlag)
+			options := modelFlags(cmd, effort, fastFlag)
+			return withResolved(cmd, st.withClient, args[0], resolveThreadProjection, func(ctx context.Context, a *client.Client, proj domain.ThreadProjection) error {
+				thread := proj.Thread
+				switch {
+				case providerID != "" && providerID != thread.ProviderInstanceID:
+					if _, _, err := a.SwitchProvider(ctx, thread.ID, domain.ModelSelection{InstanceID: providerID, Model: model, Options: choices.MergeOptions(nil, options)}); err != nil {
+						return err
+					}
+				case model != "" || len(options) > 0:
+					current := thread.ModelSelection
+					selection := domain.ModelSelection{InstanceID: thread.ProviderInstanceID, Model: cmp.Or(model, current.Model), Options: choices.MergeOptions(current.Options, options)}
+					if _, err := a.Submit(ctx, choices.SelectModel(thread.ID, selection)); err != nil {
+						return err
+					}
+				default:
+					return writeThreadConfiguration(cmd, st, thread)
+				}
+				updated, err := loadProjection(ctx, a, thread.ID)
+				if err != nil {
+					return err
+				}
+				return writeThreadConfiguration(cmd, st, updated.Thread)
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&providerFlag, "provider", "", "Switch the thread to this provider instance ID")
+	cmd.Flags().StringVar(&modelFlag, "model", "", "Model ID for the thread's next turn")
+	cmd.Flags().StringVar(&effortFlag, "effort", "", "Reasoning effort level (none, minimal, low, medium, high, xhigh, max, ultra, ultrathink)")
+	cmd.Flags().BoolVar(&fastFlag, "fast", false, "Enable fast mode / priority service tier when supported (pass --fast=false to turn it off)")
+	_ = cmd.RegisterFlagCompletionFunc("provider", st.completeProviderFlag)
+	_ = cmd.RegisterFlagCompletionFunc("model", st.completeModelFlag)
+	_ = cmd.RegisterFlagCompletionFunc("effort", completeEffortFlag)
+	return cmd
+}
+
+func writeThreadConfiguration(cmd *cobra.Command, st *rootState, thread domain.AppThread) error {
+	parts := []string{string(thread.ProviderInstanceID) + "/" + thread.ModelSelection.Model}
+	for _, key := range slices.Sorted(maps.Keys(thread.ModelSelection.Options)) {
+		parts = append(parts, fmt.Sprintf("%s=%v", key, thread.ModelSelection.Options[key]))
+	}
+	return st.writeResult(cmd, map[string]any{
+		"threadId":           thread.ID,
+		"providerInstanceId": thread.ProviderInstanceID,
+		"modelSelection":     thread.ModelSelection,
+	}, "%s\n", strings.Join(parts, "  "))
 }
 
 func newThreadForkCmd(st *rootState) *cobra.Command {

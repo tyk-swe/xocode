@@ -402,6 +402,58 @@ command = "my-acp"
 	})
 }
 
+func TestSweepAbandonedTempFilesRemovesOnlyStaleAtomicWriteTemps(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	now := time.Now()
+	stale := now.Add(-2 * AbandonedTempFileAge)
+	write := func(rel string, mtime time.Time) string {
+		t.Helper()
+		path := filepath.Join(home, rel)
+		check.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700), "mkdir")
+		check.NoError(t, os.WriteFile(path, []byte("x"), 0o600), "write")
+		check.NoError(t, os.Chtimes(path, mtime, mtime), "chtimes")
+		return path
+	}
+	removedPaths := []string{
+		write("config.toml.123.tmp", stale),
+		write("history.jsonl.4.tmp", stale),
+		write(filepath.Join(RunDirName, "server-77.tmp"), stale),
+		write(filepath.Join(RunDirName, "drafts.json.9.tmp"), stale),
+		write(filepath.Join(SecretsDirName, ".mcp-oauth-5.tmp"), stale),
+		write(filepath.Join(DraftAttachmentsDirName, "abc.png.8.tmp"), stale),
+		write(filepath.Join(TerminalsDirName, "thread-1", "term.log.6.tmp"), stale),
+		write(filepath.Join(TerminalsDirName, "thread-1", "term.json.2.tmp"), stale),
+	}
+	keptPaths := []string{
+		write("config.toml.999.tmp", now),
+		write(filepath.Join(RunDirName, "server-88.tmp"), now),
+		write("config.toml", stale),
+		write("notes.tmp", stale),
+		write(filepath.Join(RunDirName, "server.json"), stale),
+		write(filepath.Join(SecretsDirName, "token.secret"), stale),
+		write(filepath.Join(TerminalsDirName, "thread-1", "term.log"), stale),
+	}
+	staleDir := filepath.Join(home, "config.toml.dir.tmp")
+	check.NoError(t, os.Mkdir(staleDir, 0o700), "mkdir dir")
+	check.NoError(t, os.Chtimes(staleDir, stale, stale), "chtimes dir")
+	keptPaths = append(keptPaths, staleDir)
+
+	if got := SweepAbandonedTempFiles(home, now.Add(-AbandonedTempFileAge)); got != len(removedPaths) {
+		t.Fatalf("SweepAbandonedTempFiles removed %d files, want %d", got, len(removedPaths))
+	}
+	for _, path := range removedPaths {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("stale temp %s survived the sweep: %v", path, err)
+		}
+	}
+	for _, path := range keptPaths {
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("sweep removed %s: %v", path, err)
+		}
+	}
+}
+
 func TestResolveHomeDirTrimsAndExpandsTilde(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {

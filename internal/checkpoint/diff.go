@@ -12,7 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/aymanbagabas/go-udiff"
 )
 
 const (
@@ -20,6 +24,7 @@ const (
 	DefaultMaxDiffFileBytes = 2 * 1024 * 1024
 	diffTruncatedMarker     = "\n... (diff truncated)\n"
 	binaryCheckBytes        = 8000
+	maxUTF16DiffCandidates  = 32
 )
 
 type FileChangeStatus string
@@ -122,6 +127,9 @@ func buildDiffFileContents(relPath string, data []byte, truncated bool) DiffFile
 	if truncated {
 		return DiffFileContents{Path: relPath, Truncated: true}
 	}
+	if text, ok := decodeUTF16Text(data); ok {
+		return DiffFileContents{Path: relPath, Lines: splitDiffFileLines(text)}
+	}
 	sample := data[:min(len(data), binaryCheckBytes)]
 	if bytes.IndexByte(sample, 0) >= 0 {
 		return DiffFileContents{Path: relPath, Binary: true}
@@ -130,6 +138,47 @@ func buildDiffFileContents(relPath string, data []byte, truncated bool) DiffFile
 		Path:  relPath,
 		Lines: splitDiffFileLines(data),
 	}
+}
+
+func decodeUTF16Text(data []byte) ([]byte, bool) {
+	var bigEndian bool
+	switch {
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe}):
+	case bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		bigEndian = true
+	default:
+		return nil, false
+	}
+	body := data[2:]
+	if len(body)%2 != 0 {
+		return nil, false
+	}
+	unit := func(i int) rune {
+		if bigEndian {
+			return rune(body[2*i])<<8 | rune(body[2*i+1])
+		}
+		return rune(body[2*i+1])<<8 | rune(body[2*i])
+	}
+	count := len(body) / 2
+	out := make([]byte, 0, count)
+	for i := 0; i < count; i++ {
+		r := unit(i)
+		if r == 0 {
+			return nil, false
+		}
+		if utf16.IsSurrogate(r) {
+			if i+1 >= count {
+				return nil, false
+			}
+			r = utf16.DecodeRune(r, unit(i+1))
+			if r == unicode.ReplacementChar {
+				return nil, false
+			}
+			i++
+		}
+		out = utf8.AppendRune(out, r)
+	}
+	return out, true
 }
 
 func splitDiffFileLines(data []byte) []string {
@@ -515,7 +564,14 @@ func executeGitDiff(
 		return DiffResult{}, err
 	}
 
-	result.Files = mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout))
+	files, utf16Sections, err := convertUTF16BinaryFiles(
+		ctx, repoRoot, opPrefix, env, diffArgs("--raw", "-z", "-M", "--no-abbrev"),
+		mergeNumstatAndStatus(parseNumstatZ(numstatRes.stdout), parseNameStatusZ(statusRes.stdout)), timeout,
+	)
+	if err != nil {
+		return DiffResult{}, err
+	}
+	result.Files = files
 	contentRef := diffResultContentRef(result)
 	for i := range result.Files {
 		result.Files[i].RepoDir = repoRoot
@@ -546,10 +602,209 @@ func executeGitDiff(
 			result.Patch = truncateUTF8WithMarker(patchRes.stdout, maxBytes, diffTruncatedMarker)
 			result.Truncated = true
 		} else {
-			result.Patch = string(patchRes.stdout)
+			result.Patch = spliceUTF16Sections(string(patchRes.stdout), utf16Sections)
 		}
 	}
 	return result, nil
+}
+
+type rawDiffEntry struct {
+	oldMode string
+	newMode string
+	oldOID  string
+	newOID  string
+}
+
+func convertUTF16BinaryFiles(
+	ctx context.Context,
+	repoRoot, opPrefix string,
+	env map[string]string,
+	rawArgs []string,
+	files []FileDiffStat,
+	timeout time.Duration,
+) ([]FileDiffStat, map[string]string, error) {
+	if !slices.ContainsFunc(files, func(f FileDiffStat) bool { return f.Binary }) {
+		return files, nil, nil
+	}
+	rawRes, err := runGit(ctx, gitExecOptions{op: opPrefix + ".raw", dir: repoRoot, args: rawArgs, env: env, timeout: timeout})
+	if err != nil {
+		return nil, nil, err
+	}
+	entries := parseRawZ(rawRes.stdout)
+	readSide := func(oid string) (string, bool, error) {
+		return readUTF16Blob(ctx, repoRoot, opPrefix, env, oid, timeout)
+	}
+	out := slices.Clone(files)
+	sections := make(map[string]string)
+	candidates := 0
+	for i, file := range out {
+		entry, ok := entries[file.Path]
+		if !file.Binary || !ok || !isRegularBlobMode(entry.oldMode) || !isRegularBlobMode(entry.newMode) {
+			continue
+		}
+		if candidates == maxUTF16DiffCandidates {
+			break
+		}
+		candidates++
+		before, ok, err := readSide(entry.oldOID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		after, ok, err := readSide(entry.newOID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			continue
+		}
+		unified, err := udiff.ToUnified("", "", before, udiff.Lines(before, after), udiff.DefaultContextLines)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, afterHeaders, _ := strings.Cut(unified, "\n+++ \n")
+		if afterHeaders == "" {
+			continue
+		}
+		insertions, deletions := 0, 0
+		for line := range strings.Lines(afterHeaders) {
+			switch line[0] {
+			case '+':
+				insertions++
+			case '-':
+				deletions++
+			}
+		}
+		out[i].Binary = false
+		out[i].Insertions = insertions
+		out[i].Deletions = deletions
+		oldLabel, newLabel := "a/"+cmp.Or(file.PreviousPath, file.Path), "b/"+file.Path
+		if isZeroOID(entry.oldOID) {
+			oldLabel = "/dev/null"
+		}
+		if isZeroOID(entry.newOID) {
+			newLabel = "/dev/null"
+		}
+		for _, labels := range [][2]string{{oldLabel, newLabel}, {gitQuotePath(oldLabel), gitQuotePath(newLabel)}} {
+			sections["Binary files "+labels[0]+" and "+labels[1]+" differ\n"] = "--- " + labels[0] + "\n+++ " + labels[1] + "\n" + afterHeaders
+		}
+	}
+	return out, sections, nil
+}
+
+func readUTF16Blob(ctx context.Context, repoRoot, opPrefix string, env map[string]string, oid string, timeout time.Duration) (string, bool, error) {
+	if isZeroOID(oid) {
+		return "", true, nil
+	}
+	res, err := runGit(ctx, gitExecOptions{
+		op:             opPrefix + ".utf16-blob",
+		dir:            repoRoot,
+		args:           []string{"--no-optional-locks", "cat-file", "blob", oid},
+		env:            env,
+		timeout:        timeout,
+		maxStdoutBytes: DefaultMaxDiffFileBytes + 1,
+		truncateStdout: true,
+	})
+	if err != nil {
+		if isContextError(err) {
+			return "", false, err
+		}
+		return "", false, nil
+	}
+	if res.stdoutTruncated || len(res.stdout) > DefaultMaxDiffFileBytes {
+		return "", false, nil
+	}
+	if len(res.stdout) == 0 {
+		return "", true, nil
+	}
+	text, ok := decodeUTF16Text(res.stdout)
+	return string(text), ok, nil
+}
+
+func parseRawZ(data []byte) map[string]rawDiffEntry {
+	fields := bytes.Split(data, []byte{0})
+	entries := make(map[string]rawDiffEntry, len(fields)/2)
+	for i := 0; i < len(fields); {
+		meta := strings.Fields(strings.TrimPrefix(string(fields[i]), ":"))
+		if len(meta) != 5 || meta[4] == "" {
+			i++
+			continue
+		}
+		pathIdx := i + 1
+		if meta[4][0] == 'R' || meta[4][0] == 'C' {
+			pathIdx = i + 2
+		}
+		if pathIdx >= len(fields) {
+			break
+		}
+		entries[string(fields[pathIdx])] = rawDiffEntry{oldMode: meta[0], newMode: meta[1], oldOID: meta[2], newOID: meta[3]}
+		i = pathIdx + 1
+	}
+	return entries
+}
+
+func isRegularBlobMode(mode string) bool {
+	return mode == "000000" || strings.HasPrefix(mode, "100")
+}
+
+func isZeroOID(oid string) bool {
+	return strings.Trim(oid, "0") == ""
+}
+
+func gitQuotePath(name string) string {
+	if !strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r == '"' || r == '\\' || r >= 0x7f }) {
+		return name
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := range len(name) {
+		c := name[i]
+		switch c {
+		case '"', '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\v':
+			b.WriteString(`\v`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if c < 0x20 || c >= 0x7f {
+				fmt.Fprintf(&b, `\%03o`, c)
+				continue
+			}
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+func spliceUTF16Sections(patch string, sections map[string]string) string {
+	if len(sections) == 0 {
+		return patch
+	}
+	var b strings.Builder
+	b.Grow(len(patch))
+	for line := range strings.Lines(patch) {
+		if section, ok := sections[line]; ok {
+			b.WriteString(section)
+			continue
+		}
+		b.WriteString(line)
+	}
+	return b.String()
 }
 
 func diffResultContentRef(result DiffResult) string {

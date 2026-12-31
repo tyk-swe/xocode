@@ -49,6 +49,10 @@ const (
 	DBGateSuffix       = ".gate"
 	DBLockSuffix       = ".lock"
 
+	ServerTempPattern    = "server-*.tmp"
+	MCPOAuthTempPattern  = ".mcp-oauth-*.tmp"
+	AbandonedTempFileAge = time.Hour
+
 	FollowUpBehaviorSteer = "steer"
 	FollowUpBehaviorQueue = "queue"
 
@@ -888,6 +892,55 @@ func DraftAttachmentsDir(homeDir string) string {
 
 func TerminalsDir(homeDir string) string {
 	return filepath.Join(homeDir, TerminalsDirName)
+}
+
+func atomicTempPattern(fileName string) string {
+	return fileName + ".*.tmp"
+}
+
+func SweepAbandonedTempFiles(homeDir string, cutoff time.Time) int {
+	runDir := filepath.Join(homeDir, RunDirName)
+	removed := removeStaleTempFiles(homeDir, cutoff, atomicTempPattern(ConfigFileName), atomicTempPattern(HistoryFileName)) +
+		removeStaleTempFiles(runDir, cutoff, ServerTempPattern, atomicTempPattern(DraftsFileName)) +
+		removeStaleTempFiles(filepath.Join(homeDir, SecretsDirName), cutoff, MCPOAuthTempPattern) +
+		removeStaleTempFiles(DraftAttachmentsDir(homeDir), cutoff, "*.*.tmp")
+	terminalsDir := TerminalsDir(homeDir)
+	threads, err := os.ReadDir(terminalsDir)
+	if err != nil {
+		return removed
+	}
+	for _, thread := range threads {
+		if thread.IsDir() {
+			removed += removeStaleTempFiles(filepath.Join(terminalsDir, thread.Name()), cutoff, "*.json.*.tmp", "*.log.*.tmp")
+		}
+	}
+	return removed
+}
+
+func removeStaleTempFiles(dir string, cutoff time.Time, patterns ...string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		matches := func(pattern string) bool {
+			ok, _ := filepath.Match(pattern, name)
+			return ok
+		}
+		if !entry.Type().IsRegular() || !slices.ContainsFunc(patterns, matches) {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, name)) == nil {
+			removed++
+		}
+	}
+	return removed
 }
 
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
@@ -1875,7 +1928,7 @@ func Save(cfg Config) (retErr error) {
 		return fmt.Errorf("create config dir %s: %w", cfg.HomeDir, err)
 	}
 	path := ConfigPath(cfg.HomeDir)
-	f, err := os.CreateTemp(cfg.HomeDir, "config.toml.*.tmp")
+	f, err := os.CreateTemp(cfg.HomeDir, atomicTempPattern(ConfigFileName))
 	if err != nil {
 		return fmt.Errorf("open temp config in %s: %w", cfg.HomeDir, err)
 	}

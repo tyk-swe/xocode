@@ -24,7 +24,7 @@ func (b *toolkitBuilder) registerThreadTools() {
 	addTool(b, "xo_thread_transfer", (*toolkitBuilder).handleThreadTransfer, alwaysEnabled, writeAnnotations(true),
 		"Fork from a stable point, merge a fork’s findings back into its original parent, or read transfer status. For merge_back, targetThreadId checks the intended parent.")
 	addTool(b, "xo_thread_search", (*toolkitBuilder).handleThreadSearch, notSubagent, readOnlyAnnotations(),
-		"Search active threads by title, branch, PR, project, then message text. Skips subagent threads.")
+		"Search active non-subagent threads by title, branch, PR, project, then messages. projectId default: yours; all outside a thread. limit: 1-50. Not exhaustive.")
 	addThreadTool(b, "xo_submit_output", (*toolkitBuilder).handleSubmitOutput, alwaysEnabled, readOnlyAnnotations(),
 		"Return JSON text matching this turn's outputSchema. Correct a rejected value and retry. Once accepted, the result cannot be replaced.")
 	addThreadTool(b, "xo_goal", (*toolkitBuilder).handleGoal, alwaysEnabled, writeAnnotations(true),
@@ -443,6 +443,8 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 	}
 }
 
+const maxThreadSearchResults = 50
+
 type threadSearchInput struct {
 	Query     string `json:"query"`
 	ProjectID string `json:"projectId,omitempty"`
@@ -454,7 +456,7 @@ func (b *toolkitBuilder) handleThreadSearch(ctx context.Context, input threadSea
 	if pid == "" {
 		pid = b.scope.ProjectID
 	}
-	matches, err := b.backend.Engine.Threads.SearchThreads(ctx, input.Query, pid, clampPositiveInt(input.Limit, 20, 100))
+	matches, err := b.backend.Engine.Threads.SearchThreads(ctx, input.Query, pid, clampPositiveInt(input.Limit, 20, maxThreadSearchResults))
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}

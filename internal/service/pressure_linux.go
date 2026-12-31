@@ -3,6 +3,7 @@
 package service
 
 import (
+	"cmp"
 	"os"
 	"strconv"
 	"strings"
@@ -47,7 +48,7 @@ func samplePlatformHealth(path string, out *HostHealth) {
 	if path != "" {
 		var st unix.Statfs_t
 		if err := unix.Statfs(path, &st); err == nil && st.Blocks > 0 {
-			bsize := uint64(st.Bsize)
+			bsize := uint64(cmp.Or(st.Frsize, st.Bsize))
 			total := st.Blocks * bsize
 			avail := st.Bavail * bsize
 			out.DiskTotalBytes = total
