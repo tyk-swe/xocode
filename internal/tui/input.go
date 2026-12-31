@@ -496,6 +496,12 @@ func (m Model) steerQueuedRun(id domain.RunID) (Model, tea.Cmd) {
 }
 
 func (m Model) editQueuedRun(id domain.RunID) (Model, tea.Cmd) {
+	if m.editingQueuedRunID == id {
+		return m.queuedEditNotice()
+	}
+	if m.editingQueuedRunID != "" {
+		return m, m.setToast(toastInfo, "Save or cancel the current edit to edit another queued prompt")
+	}
 	queued := m.queuedRuns()
 	i := slices.IndexFunc(queued, func(run queuedRun) bool { return run.id == id })
 	if i < 0 {

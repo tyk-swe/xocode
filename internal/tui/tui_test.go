@@ -6324,6 +6324,42 @@ func TestMutationErrorAndEditQueuedPromptPreserveToast(t *testing.T) {
 	}
 }
 
+func TestEditingAnotherQueuedPromptKeepsTheOpenEdit(t *testing.T) {
+	t.Parallel()
+	fb := newFakeBackend()
+	m := bootModel(t, fb, 120, 36)
+	defer m.Close()
+
+	m = showThread(t, fb, m, func(p *domain.ThreadProjection) {
+		for _, id := range []string{"q1", "q2"} {
+			p.Messages = append(p.Messages, domain.ConversationMessage{
+				ID:        domain.MessageID("msg_" + id),
+				Role:      domain.MessageRoleUser,
+				Text:      "queued " + id,
+				CreatedAt: time.Now().UTC(),
+			})
+			p.Runs = append(p.Runs, domain.Run{
+				ID:            domain.RunID("run_" + id),
+				ThreadID:      "thr_1",
+				Status:        domain.RunStatusQueued,
+				UserMessageID: domain.MessageID("msg_" + id),
+			})
+		}
+	})
+
+	editing, _ := m.editQueuedRun("run_q1")
+	editing = editing.withComposer(editing.composer.Reset())
+	editing = typeText(t, editing, "half-typed edit")
+
+	got, _ := editing.editQueuedRun("run_q2")
+	if got.editingQueuedRunID != "run_q1" {
+		t.Fatalf("editing another queued prompt must keep the open edit, now editing %q", got.editingQueuedRunID)
+	}
+	if got.composer.Value() != "half-typed edit" {
+		t.Fatalf("open edit text must survive, got %q", got.composer.Value())
+	}
+}
+
 func TestFirstRunNoProjectOnboardingAndAddProject(t *testing.T) {
 	t.Parallel()
 	fb := newFakeBackend()
