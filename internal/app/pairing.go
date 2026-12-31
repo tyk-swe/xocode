@@ -13,6 +13,76 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+type pairingScopeContextKey struct{}
+
+func WithPairingScope(ctx context.Context, scope string) context.Context {
+	trimmed := strings.TrimSpace(scope)
+	if trimmed == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, pairingScopeContextKey{}, trimmed)
+}
+
+func PairingScopeFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	scope, ok := ctx.Value(pairingScopeContextKey{}).(string)
+	return scope, ok && scope != ""
+}
+
+func pairingScopeRestriction(ctx context.Context) (string, domain.RuntimeMode, bool) {
+	scope, ok := PairingScopeFromContext(ctx)
+	if !ok || config.PairingScopeAllows(scope, config.PairingScopeFullAccess) {
+		return "", "", false
+	}
+	ceiling, _ := config.PairingScopeModeCeiling(scope)
+	return scope, ceiling, true
+}
+
+func checkPairingScopeRuntimeMode(ctx context.Context, mode domain.RuntimeMode) error {
+	scope, ceiling, restricted := pairingScopeRestriction(ctx)
+	if !restricted || mode == "" {
+		return nil
+	}
+	if domain.IsRuntimeModeAbove(mode, ceiling) {
+		return fmt.Errorf(
+			"%w: runtime mode %q exceeds %q pairing scope ceiling %q (%q pairing scope is required)",
+			config.ErrInsufficientScope, mode, scope, ceiling, config.PairingScopeFullAccess,
+		)
+	}
+	return nil
+}
+
+func checkPairingScopeAdditionalDirs(ctx context.Context, dirs []string) error {
+	scope, _, restricted := pairingScopeRestriction(ctx)
+	if !restricted || len(dirs) == 0 {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: attaching additional directories requires %q pairing scope (granted: %q)",
+		config.ErrInsufficientScope, config.PairingScopeFullAccess, scope,
+	)
+}
+
+func (a *App) checkPairingScopeThreadAccess(ctx context.Context, threadID domain.ThreadID) error {
+	scope, ceiling, restricted := pairingScopeRestriction(ctx)
+	if !restricted {
+		return nil
+	}
+	proj, err := a.loadThreadProjection(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	if domain.IsRuntimeModeAbove(proj.Thread.RuntimeMode, ceiling) {
+		return fmt.Errorf(
+			"%w: thread %s uses runtime mode %q which exceeds %q pairing scope ceiling %q (%q pairing scope is required)",
+			config.ErrInsufficientScope, threadID, proj.Thread.RuntimeMode, scope, ceiling, config.PairingScopeFullAccess,
+		)
+	}
+	return nil
+}
+
 type CreatePairingTokenInput struct {
 	Scope string        `json:"scope"`
 	Label string        `json:"label,omitempty"`

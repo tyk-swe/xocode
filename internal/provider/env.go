@@ -73,6 +73,24 @@ func DefaultCodexHome() string {
 	return ExpandPath("~/.codex")
 }
 
+func DefaultPiAgentDir() string {
+	if envDir := strings.TrimSpace(os.Getenv("PI_CODING_AGENT_DIR")); envDir != "" {
+		return ExpandPath(envDir)
+	}
+	return ExpandPath("~/.pi/agent")
+}
+
+func LookupEnvSlice(env []string, key string) string {
+	prefix := key + "="
+	val := ""
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			val = strings.TrimSpace(strings.TrimPrefix(entry, prefix))
+		}
+	}
+	return val
+}
+
 func ResolveClaudeSessionStoreKey(configDir string, env map[string]string) string {
 	dir := strings.TrimSpace(configDir)
 	if dir == "" {
@@ -82,6 +100,17 @@ func ResolveClaudeSessionStoreKey(configDir string, env map[string]string) strin
 		dir = DefaultClaudeConfigDir()
 	}
 	return canonicalPath(dir)
+}
+
+func ResolvePiSessionStoreKey(configDir string, env map[string]string) string {
+	dir := strings.TrimSpace(configDir)
+	if dir == "" {
+		dir = strings.TrimSpace(env["PI_CODING_AGENT_DIR"])
+	}
+	if dir == "" {
+		dir = DefaultPiAgentDir()
+	}
+	return canonicalPath(filepath.Join(dir, "sessions"))
 }
 
 func ResolveCodexBaseHome(configDir string, env map[string]string) string {

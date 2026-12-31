@@ -64,6 +64,7 @@ type Info struct {
 	UnitPath     string `json:"unitPath"`
 	EnvFile      string `json:"envFile"`
 	EnvFileFound bool   `json:"envFileFound"`
+	PublicURL    string `json:"publicUrl,omitempty"`
 	Detail       string `json:"detail,omitempty"`
 }
 

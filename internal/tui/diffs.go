@@ -1,10 +1,12 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"image/color"
+	"maps"
 	"slices"
 	"strings"
 
@@ -42,6 +44,12 @@ type diffSource struct {
 	commit     string
 }
 
+type diffExpandKey struct {
+	source     diffSource
+	filePath   string
+	contentRef string
+}
+
 type diffScreen struct {
 	source           diffSource
 	view             diffview.View
@@ -50,10 +58,10 @@ type diffScreen struct {
 	failure          string
 	revision         string
 	requestID        uint64
-	contentRef       string
 	ignoreWhitespace bool
 	searching        bool
 	searchInput      textinput.Model
+	pendingExpands   map[diffExpandKey]uint64
 }
 
 const (
@@ -177,36 +185,84 @@ func fetchDiff(ctx context.Context, backend Backend, git WorkspaceGit, threadID 
 	return &result, err
 }
 
-func (m Model) applyDiff(msg diffLoadedMsg) Model {
+func (m Model) applyDiff(msg diffLoadedMsg) (Model, tea.Cmd) {
 	if m.diff == nil || msg.threadID != m.activeThreadID || msg.source != m.diff.source || msg.requestID != m.diff.requestID {
-		return m
+		return m, nil
 	}
 	next := *m.diff
-	next.loaded, next.failure, next.truncated, next.contentRef = true, "", false, ""
+	next.loaded, next.failure, next.truncated = true, "", false
 	var files []diffview.File
 	err := msg.err
 	if err == nil && msg.diff != nil {
 		files, err = diffview.Files(*msg.diff)
 		next.truncated = msg.diff.Truncated
-		next.contentRef = diffContentRef(*msg.diff)
 	}
 	if err != nil {
 		next.failure = formatError(err)
 	}
 	next.view = next.view.WithFiles(files)
 	m.diff = &next
+	var cmds []tea.Cmd
+	if err == nil {
+		for _, target := range next.view.FilesNeedingReload() {
+			repoDir, repoPath, contentRef, ok := m.resolveExpandMeta(target)
+			if !ok {
+				continue
+			}
+			var cmd tea.Cmd
+			m, cmd = m.dispatchDiffExpand(target.FilePath, repoDir, repoPath, contentRef, 0, diffview.ExpandAround, 0, true)
+			cmds = append(cmds, cmd)
+		}
+	}
 	m.bumpDomain(domainDiff)
-	return m
+	return m, tea.Batch(cmds...)
 }
 
-func diffContentRef(result checkpoint.DiffResult) string {
-	if result.ToCommit != "" {
-		return result.ToCommit
+func (m Model) resolveExpandMeta(target diffview.ExpandTarget) (repoDir, repoPath, contentRef string, ok bool) {
+	if m.diff == nil || m.diff.source.kind == diffPR || !target.CanExpand {
+		return "", "", "", false
 	}
-	if result.ToRef == "WORKING" {
-		return "WORKING"
+	repoDir = cmp.Or(target.RepoDir, m.activeWorkspaceDir())
+	repoPath = cmp.Or(target.RepoPath, target.FilePath)
+	contentRef = target.ContentRef
+	if repoDir == "" || repoPath == "" || contentRef == "" {
+		return "", "", "", false
 	}
-	return ""
+	return repoDir, repoPath, contentRef, true
+}
+
+func (m Model) dispatchDiffExpand(filePath, repoDir, repoPath, contentRef string, hunkIdx int, dir diffview.ExpandDirection, count int, background bool) (Model, tea.Cmd) {
+	next := *m.diff
+	pending := maps.Clone(next.pendingExpands)
+	if pending == nil {
+		pending = make(map[diffExpandKey]uint64, 1)
+	}
+	expandID := m.nextRevision()
+	key := diffExpandKey{source: next.source, filePath: filePath, contentRef: contentRef}
+	pending[key] = expandID
+	next.pendingExpands = pending
+	m.diff = &next
+	m.bumpDomain(domainDiff)
+
+	threadID := m.activeThreadID
+	source := next.source
+	git := m.workspaceGit
+	return m, m.backendCmd(func(ctx context.Context, _ Backend) tea.Msg {
+		contents, err := git.ReadDiffFileContents(ctx, repoDir, contentRef, repoPath)
+		return diffFileContentsMsg{
+			threadID:   threadID,
+			source:     source,
+			expandID:   expandID,
+			filePath:   filePath,
+			contentRef: contentRef,
+			hunkIdx:    hunkIdx,
+			dir:        dir,
+			count:      count,
+			background: background,
+			contents:   contents,
+			err:        err,
+		}
+	})
 }
 
 func (m Model) expandDiffContext(expandAll bool) (Model, tea.Cmd) {
@@ -232,44 +288,59 @@ func (m Model) expandDiffContext(expandAll bool) (Model, tea.Cmd) {
 		m.bumpDomain(domainDiff)
 		return m, nil
 	}
-	workdir := m.activeWorkspaceDir()
-	contentRef := m.diff.contentRef
-	if workdir == "" || contentRef == "" {
+	repoDir, repoPath, contentRef, ok := m.resolveExpandMeta(target)
+	if !ok {
 		return m, m.setToast(toastInfo, "Context expansion is unavailable for this diff")
 	}
-	threadID := m.activeThreadID
-	requestID := m.diff.requestID
-	git := m.workspaceGit
-	return m, m.backendCmd(func(ctx context.Context, _ Backend) tea.Msg {
-		contents, err := git.ReadDiffFileContents(ctx, workdir, contentRef, target.FilePath)
-		return diffFileContentsMsg{
-			threadID:  threadID,
-			requestID: requestID,
-			fileIdx:   target.FileIndex,
-			filePath:  target.FilePath,
-			hunkIdx:   target.HunkIndex,
-			dir:       dir,
-			count:     count,
-			contents:  contents,
-			err:       err,
-		}
-	})
+	return m.dispatchDiffExpand(target.FilePath, repoDir, repoPath, contentRef, target.HunkIndex, dir, count, false)
 }
 
 func (m Model) applyDiffFileContents(msg diffFileContentsMsg) (Model, tea.Cmd) {
-	if m.diff == nil || msg.threadID != m.activeThreadID || msg.requestID != m.diff.requestID {
+	if m.diff == nil || msg.threadID != m.activeThreadID || msg.source != m.diff.source {
 		return m, nil
 	}
+	key := diffExpandKey{source: msg.source, filePath: msg.filePath, contentRef: msg.contentRef}
+	expectedID, ok := m.diff.pendingExpands[key]
+	if !ok || expectedID != msg.expandID {
+		return m, nil
+	}
+	next := *m.diff
+	pending := maps.Clone(next.pendingExpands)
+	delete(pending, key)
+	next.pendingExpands = pending
+	m.diff = &next
+
 	if msg.err != nil {
+		m.bumpDomain(domainDiff)
+		if msg.background {
+			return m, nil
+		}
 		return m, m.setToast(toastError, formatErrorWithContext("Context expansion failed", msg.err))
 	}
-	if msg.contents.Binary || msg.contents.Truncated {
-		m = m.withDiffView(m.diff.view.DisableFileExpand(msg.fileIdx))
+	fileIdx := next.view.FindFile(msg.filePath, msg.contentRef)
+	if fileIdx < 0 {
 		m.bumpDomain(domainDiff)
+		return m, nil
+	}
+	if msg.contents.Binary || msg.contents.Truncated {
+		m = m.withDiffView(next.view.DisableFileExpand(fileIdx))
+		m.bumpDomain(domainDiff)
+		if msg.background {
+			return m, nil
+		}
 		return m, m.setToast(toastInfo, "Context expansion is unavailable for binary or large files")
 	}
-	view := m.diff.view.WithFileLines(msg.fileIdx, msg.contents.Lines)
-	if expanded, ok := view.ExpandContext(msg.fileIdx, msg.hunkIdx, msg.dir, msg.count); ok {
+	if msg.background {
+		m = m.withDiffView(next.view.WithReloadedFileLines(fileIdx, msg.contents.Lines))
+		m.bumpDomain(domainDiff)
+		return m, nil
+	}
+	view := next.view.WithFileLines(fileIdx, msg.contents.Lines)
+	hunkIdx := msg.hunkIdx
+	if files := view.Files(); fileIdx < len(files) && len(files[fileIdx].Hunks) > 0 {
+		hunkIdx = min(max(hunkIdx, 0), len(files[fileIdx].Hunks)-1)
+	}
+	if expanded, ok := view.ExpandContext(fileIdx, hunkIdx, msg.dir, msg.count); ok {
 		view = expanded
 	}
 	m = m.withDiffView(view)
@@ -327,6 +398,7 @@ func (m Model) retryDiff() (Model, tea.Cmd) {
 	next := *m.diff
 	next.loaded = false
 	next.failure = ""
+	next.pendingExpands = nil
 	next.requestID = m.nextRevision()
 	m.diff = &next
 	return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
@@ -672,6 +744,9 @@ func (m Model) drawDiff(canvas *lipgloss.Canvas) {
 	if screen.truncated {
 		totals = ui.Fg(palette.Warning).Render("truncated") + "  " + totals
 	}
+	if len(screen.pendingExpands) > 0 {
+		totals = ui.Fg(palette.Build).Render(ui.SpinnerFrame(m.scanFrame/2)+" expanding…") + "  " + totals
+	}
 	inner := max(m.width-2, 1)
 	title := ui.Truncate(strong.Render("Diff")+muted.Render("  "+ui.Sanitize(m.diffTitle(screen.source))), inner)
 	paneRect{x: 1, w: inner, h: 1}.draw(canvas, alignLeftRight(title, totals, inner), nil)
@@ -779,7 +854,7 @@ func (m Model) diffHints(width int) string {
 		}
 		hints = append(hints, [2]string{"w", wsLabel})
 	}
-	if m.diff.contentRef != "" && m.diff.view.ExpandTarget().CanExpand {
+	if _, _, _, ok := m.resolveExpandMeta(m.diff.view.ExpandTarget()); ok {
 		hints = append(hints, [2]string{"x", "expand"})
 	}
 	hints = append(hints, [2]string{"n/p", "file"}, [2]string{"]/[", "hunk"}, [2]string{"s", "single file"})

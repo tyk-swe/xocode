@@ -126,7 +126,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.AuthenticateProvider, func(ctx context.Context, in app.AuthenticateProviderInput) (app.AuthenticateProviderResult, error) {
 		return a.AuthenticateProvider(ctx, in)
 	})
-	handle(mux, rpc.LogoutProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.ProbeResult, error) {
+	handle(mux, rpc.LogoutProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.LogoutResult, error) {
 		return a.LogoutProvider(ctx, in)
 	})
 	handle(mux, rpc.ListACPRegistryAgents, func(ctx context.Context, _ rpc.Empty) ([]tui.ACPRegistryAgent, error) {
@@ -171,6 +171,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	})
 	handle(mux, rpc.ProbeProviders, func(ctx context.Context, in rpc.Empty) ([]provider.ProbeResult, error) {
 		return a.ProbeProviders(ctx), nil
+	})
+	handle(mux, rpc.ProviderHasActiveTurns, func(ctx context.Context, in rpc.ProviderActiveTurnsInput) (bool, error) {
+		return a.HasActiveProviderTurns(ctx, in.InstanceID, in.Driver), nil
 	})
 	handle(mux, rpc.RegenerateThreadTitle, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
 		return a.RegenerateThreadTitle(ctx, in)
@@ -230,7 +233,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return res, err
 	})
 	handle(mux, rpc.ResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (domain.WorkflowRun, error) {
-		return a.ResumeWorkflow(lifetime, in)
+		return a.ResumeWorkflow(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in)
 	})
 	handle(mux, rpc.RollbackCheckpoint, func(ctx context.Context, in rpc.RollbackCheckpointInput) (domain.CommandReceipt, error) {
 		return a.RollbackCheckpoint(ctx, in.ID, in.Scope, in.Checkpoint, in.Restore, in.ShouldRestoreConversation(), in.Force)
@@ -262,13 +265,13 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return redactRPCProject(p), err
 	})
 	handle(mux, rpc.SignalWorkflow, func(ctx context.Context, in rpc.SignalWorkflowInput) (domain.WorkflowRun, error) {
-		return a.SignalWorkflow(lifetime, in.Wait, in.Value)
+		return a.SignalWorkflow(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in.Wait, in.Value)
 	})
 	handle(mux, rpc.SendWorkflowSignal, func(ctx context.Context, in rpc.SendWorkflowSignalInput) (workflow.SignalResult, error) {
 		return a.SendWorkflowSignal(lifetime, in.ProjectID, in.Address, in.Value)
 	})
 	handle(mux, rpc.StartWorkflow, func(ctx context.Context, in rpc.StartWorkflowInput) (domain.WorkflowRun, error) {
-		return a.StartLabeledWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs, in.DedupeKey, in.Labels)
+		return a.StartLabeledWorkflow(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in.ProjectID, in.Name, in.Inputs, in.DedupeKey, in.Labels)
 	})
 	handle(mux, rpc.Submit, func(ctx context.Context, in rpc.Command) (domain.CommandReceipt, error) {
 		return a.Submit(ctx, in.Command)
@@ -288,7 +291,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return rpc.Empty{}, a.WaitThread(ctx, in)
 	})
 	handle(mux, rpc.WithdrawWorkflowAsk, func(ctx context.Context, in rpc.WithdrawWorkflowAskInput) (domain.WorkflowRun, error) {
-		return a.WithdrawWorkflowAsk(lifetime, in.Wait, in.Reason)
+		return a.WithdrawWorkflowAsk(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in.Wait, in.Reason)
 	})
 	handle(mux, rpc.WorkflowRun, func(ctx context.Context, in domain.WorkflowRunID) (rpc.Pair[workflow.RunDetail, bool], error) {
 		first, second, err := a.WorkflowRun(ctx, in)
@@ -356,7 +359,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return backend.ListWorkflowDefs(ctx, in)
 	})
 	handle(mux, rpc.UIStartWorkflow, func(ctx context.Context, in rpc.UIStartWorkflowInput) (tui.WorkflowOverview, error) {
-		return backend.StartWorkflow(lifetime, in.ProjectID, in.Name, in.Inputs)
+		return backend.StartWorkflow(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in.ProjectID, in.Name, in.Inputs)
 	})
 	handle(mux, rpc.UICancelWorkflow, func(ctx context.Context, in rpc.UICancelWorkflowInput) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.CancelWorkflow(ctx, in.RunID, in.Reason)
@@ -365,7 +368,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		return rpc.Empty{}, backend.AnswerWorkflowAsk(ctx, in)
 	})
 	handle(mux, rpc.UIResumeWorkflow, func(ctx context.Context, in domain.WorkflowRunID) (rpc.Empty, error) {
-		return rpc.Empty{}, backend.ResumeWorkflow(lifetime, in)
+		return rpc.Empty{}, backend.ResumeWorkflow(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in)
 	})
 	handle(mux, rpc.ExternalMCPURL, func(ctx context.Context, _ rpc.Empty) (string, error) {
 		return a.ExternalMCPURL(), nil
@@ -441,6 +444,17 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.RemovePeerLink, a.RemovePeerLink)
 	handle(mux, rpc.PeerMCPCall, func(ctx context.Context, in domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
 		return a.HandlePeerMCPCall(ctx, authScopeFromContext(ctx), in)
+	})
+	handle(mux, rpc.ListTerminals, a.ListTerminals)
+	handle(mux, rpc.OpenTerminal, a.OpenTerminal)
+	handle(mux, rpc.WriteTerminal, func(ctx context.Context, in domain.TerminalWriteInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.WriteTerminal(ctx, in)
+	})
+	handle(mux, rpc.ResizeTerminal, func(ctx context.Context, in domain.TerminalResizeInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.ResizeTerminal(ctx, in)
+	})
+	handle(mux, rpc.CloseTerminal, func(ctx context.Context, in domain.TerminalCloseInput) (rpc.Empty, error) {
+		return rpc.Empty{}, a.CloseTerminal(ctx, in)
 	})
 	handle(mux, rpc.ExportThreadHandoff, a.ExportThreadHandoff)
 	handle(mux, rpc.ImportThreadHandoff, a.ImportThreadHandoff)

@@ -90,11 +90,64 @@ func TestHandleProviderTurnStartAbortsOnMissingWorkspaceBeforeLease(t *testing.T
 			errMsg = item.Failure.Message
 		}
 	}
-	if !strings.Contains(errMsg, ErrWorkspaceMissing.Error()) || !strings.Contains(errMsg, missingRoot) {
-		t.Fatalf("error item message = %q, want ErrWorkspaceMissing naming %q", errMsg, missingRoot)
+	if strings.Contains(errMsg, "orchestrator:") {
+		t.Fatalf("error item message = %q, must not expose raw orchestrator: prefix", errMsg)
+	}
+	if !strings.Contains(errMsg, missingRoot) || !strings.Contains(errMsg, string(env.project.ID)) {
+		t.Fatalf("error item message = %q, want missing path %q and project ID %q", errMsg, missingRoot, env.project.ID)
+	}
+	if strings.Contains(errMsg, "<project>") {
+		t.Fatalf("error item message = %q, must not contain literal <project> placeholder", errMsg)
 	}
 	if calls := env.mockAdapter.StartCalls(); len(calls) != 0 {
 		t.Fatalf("expected 0 provider start calls on missing workspace, got %d", len(calls))
+	}
+}
+
+func TestHandleProviderTurnStartMissingWorktreeGivesWorktreeGuidance(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	missingWorktree := filepath.Join(t.TempDir(), "deleted-worktree")
+	thread := createWorkspaceThread(t, env, "Missing worktree", "feat/gone", missingWorktree)
+	threadID := thread.Thread.ID
+
+	env.mockAdapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"should not run"}})
+	res, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+		BaseCommand: domain.BaseCommand{ThreadID: threadID, Type: domain.CmdMessageDispatch},
+		Text:        "hello on deleted worktree",
+	})
+	check.NoError(t, err, "send message")
+	if res.RunID == nil {
+		t.Fatal("expected run id")
+	}
+
+	run, err := env.engine.Runs.WaitForRun(ctx, threadID, *res.RunID)
+	check.NoError(t, err, "wait for failed run")
+	if run.Status != domain.RunStatusFailed {
+		t.Fatalf("run status = %s, want failed", run.Status)
+	}
+	proj, ok, err := env.engine.Threads.GetThreadProjection(ctx, threadID)
+	check.NoError(t, err, "get thread projection")
+	if !ok {
+		t.Fatal("thread projection missing")
+	}
+	var errMsg string
+	for _, item := range proj.TurnItems {
+		if item.Type == domain.TurnItemError && item.Failure != nil {
+			errMsg = item.Failure.Message
+		}
+	}
+	if !strings.Contains(strings.ToLower(errMsg), "worktree") || !strings.Contains(errMsg, missingWorktree) {
+		t.Fatalf("error item message = %q, want worktree-specific error naming %q", errMsg, missingWorktree)
+	}
+	if strings.Contains(errMsg, "xocode project relocate") {
+		t.Fatalf("error item message = %q, must not suggest relocating the project for a missing worktree", errMsg)
+	}
+	if strings.Contains(errMsg, "orchestrator:") {
+		t.Fatalf("error item message = %q, must not contain raw orchestrator: prefix", errMsg)
 	}
 }
 
@@ -263,8 +316,19 @@ func TestRelocateProjectConflictGuards(t *testing.T) {
 	if _, err := env.engine.Projects.RelocateProject(ctx, RelocateProjectInput{
 		ProjectID:        env.project.ID,
 		NewWorkspaceRoot: missingTarget,
-	}); !errors.Is(err, ErrWorkspaceMissing) {
-		t.Fatalf("missing target error = %v, want ErrWorkspaceMissing", err)
+	}); !errors.Is(err, ErrInvalidRelocateTarget) {
+		t.Fatalf("missing target error = %v, want ErrInvalidRelocateTarget", err)
+	} else if strings.Contains(err.Error(), "xocode project relocate") {
+		t.Fatalf("missing target error = %q, must not contain circular relocation hint", err.Error())
+	}
+
+	fileTarget := filepath.Join(t.TempDir(), "not-a-dir.txt")
+	check.NoError(t, os.WriteFile(fileTarget, []byte("file"), 0o644), "write non-dir file")
+	if _, err := env.engine.Projects.RelocateProject(ctx, RelocateProjectInput{
+		ProjectID:        env.project.ID,
+		NewWorkspaceRoot: fileTarget,
+	}); !errors.Is(err, ErrInvalidRelocateTarget) {
+		t.Fatalf("file target error = %v, want ErrInvalidRelocateTarget", err)
 	}
 
 	if _, err := env.engine.Projects.RelocateProject(ctx, RelocateProjectInput{

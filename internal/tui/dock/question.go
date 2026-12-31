@@ -40,6 +40,7 @@ type Question struct {
 	editing      bool
 	warning      string
 	input        textinput.Model
+	revision     uint64
 }
 
 func NewQuestion(palette ui.Palette, request domain.RuntimeRequest, root string) (Question, tea.Cmd) {
@@ -74,6 +75,10 @@ type QuestionSnapshot struct {
 	Editing      bool                     `json:"editing,omitempty"`
 	InputValue   string                   `json:"input_value,omitempty"`
 	Answers      []QuestionAnswerSnapshot `json:"answers,omitempty"`
+}
+
+func (q Question) ThreadID() domain.ThreadID {
+	return q.request.ThreadID
 }
 
 func (q Question) HasDraft() bool {
@@ -263,6 +268,7 @@ func RestoreQuestion(palette ui.Palette, request domain.RuntimeRequest, root str
 		q.input.CursorEnd()
 		cmd = q.input.Focus()
 	}
+	q.revision++
 	return q, cmd
 }
 
@@ -274,6 +280,7 @@ func (q Question) Refresh(request domain.RuntimeRequest) Question {
 }
 
 func (q Question) Key() string      { return string(q.request.ID) }
+func (q Question) Revision() uint64 { return q.revision }
 func (q Question) Editing() bool    { return q.editing }
 func (q Question) Fullscreen() bool { return false }
 
@@ -306,12 +313,23 @@ func rowCount(question domain.UserInputQuestion) int {
 }
 
 func (q Question) with(change answer) Question {
+	prev := q.answers[q.step]
+	if prev.cursor == change.cursor &&
+		prev.custom == change.custom &&
+		slices.Equal(prev.picked, change.picked) &&
+		slices.Equal(prev.attachments, change.attachments) {
+		return q
+	}
 	q.answers = slices.Clone(q.answers)
 	q.answers[q.step] = change
+	q.revision++
 	return q
 }
 
 func (q Question) enter(step int) (Question, tea.Cmd) {
+	if q.step != step || q.reviewCursor != 0 || q.editing {
+		q.revision++
+	}
 	q.step, q.reviewCursor, q.editing, q.warning = step, 0, false, ""
 	q.input.Blur()
 	if step >= len(q.request.Questions) || len(q.current().Options) > 0 {
@@ -321,8 +339,12 @@ func (q Question) enter(step int) (Question, tea.Cmd) {
 }
 
 func (q Question) edit() (Question, tea.Cmd) {
+	target := q.answers[q.step].custom
+	if !q.editing || q.input.Value() != target {
+		q.revision++
+	}
 	q.editing = true
-	q.input.SetValue(q.answers[q.step].custom)
+	q.input.SetValue(target)
 	q.input.CursorEnd()
 	return q, q.input.Focus()
 }
@@ -333,8 +355,12 @@ func (q Question) commit() Question {
 	if (change.custom != "" || len(change.attachments) > 0) && !q.current().MultiSelect {
 		change.picked = nil
 	}
+	wasEditing := q.editing
 	q = q.with(change)
 	q.editing = false
+	if wasEditing {
+		q.revision++
+	}
 	q.input.Blur()
 	return q
 }
@@ -435,10 +461,16 @@ func (q Question) Update(msg tea.Msg, _ Size, armed bool) (Prompt, Result) {
 	if q.reviewing() {
 		switch name {
 		case "up", "k":
-			q.reviewCursor = max(q.reviewCursor-1, 0)
+			if next := max(q.reviewCursor-1, 0); next != q.reviewCursor {
+				q.reviewCursor = next
+				q.revision++
+			}
 			return q, Result{Handled: true}
 		case "down", "j":
-			q.reviewCursor = min(q.reviewCursor+1, max(len(q.request.Questions)-1, 0))
+			if next := min(q.reviewCursor+1, max(len(q.request.Questions)-1, 0)); next != q.reviewCursor {
+				q.reviewCursor = next
+				q.revision++
+			}
 			return q, Result{Handled: true}
 		}
 		return q, Result{}
@@ -498,7 +530,10 @@ func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Resu
 		if len(q.current().Options) == 0 {
 			return q.commit(), Result{Handled: true}
 		}
-		q.editing = false
+		if q.editing {
+			q.editing = false
+			q.revision++
+		}
 		q.input.Blur()
 		return q, Result{Handled: true}
 	case "backspace":
@@ -557,8 +592,12 @@ func (q Question) updateInput(msg tea.Msg, key string, armed bool) (Prompt, Resu
 	case "shift+tab":
 		return q.commit().move(-1)
 	}
+	before := q.input.Value()
 	var cmd tea.Cmd
 	q.input, cmd = q.input.Update(msg)
+	if q.input.Value() != before {
+		q.revision++
+	}
 	return handled(q, cmd)
 }
 
@@ -661,7 +700,10 @@ func (q Question) Scroll(delta int, _ Size) Prompt {
 		return q
 	}
 	if q.reviewing() {
-		q.reviewCursor = min(max(q.reviewCursor+delta, 0), len(q.request.Questions)-1)
+		if next := min(max(q.reviewCursor+delta, 0), len(q.request.Questions)-1); next != q.reviewCursor {
+			q.reviewCursor = next
+			q.revision++
+		}
 		return q
 	}
 	change := q.answers[q.step]

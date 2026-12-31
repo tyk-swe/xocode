@@ -1,13 +1,15 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/searchtext"
 	"github.com/tyk-swe/xocode/internal/store"
 )
 
@@ -42,12 +44,48 @@ type SearchPage struct {
 	Next    int                 `json:"next,omitempty"`
 }
 
+const (
+	weightTitle   = 500
+	weightBranch  = 400
+	weightPR      = 300
+	weightProject = 200
+	weightMessage = 100
+
+	multiTokenSameFieldBonus = 50
+	contiguousPhraseBonus    = 100
+	prefixPhraseBonus        = 150
+	exactPhraseBonus         = 200
+	searchCandidateFloor     = 250
+	threadIDFilterChunk      = 500
+)
+
+type rankedCandidate struct {
+	match      ThreadSearchMatch
+	score      int
+	updatedAt  time.Time
+	msgOrdinal int
+}
+
+type metadataField struct {
+	source     string
+	weight     int
+	raw        string
+	normalized string
+}
+
+type partialMetaMatch struct {
+	thread    store.SearchableThread
+	metaScore int
+}
+
+type partialMetaGroup struct {
+	tokens  []string
+	threads []partialMetaMatch
+}
+
 func (e *Threads) Search(ctx context.Context, in SearchInput) (SearchPage, error) {
-	needle := strings.ToLower(strings.TrimSpace(in.Query))
-	if len(needle) >= 2 && needle[0] == '"' && needle[len(needle)-1] == '"' {
-		needle = needle[1 : len(needle)-1]
-	}
-	if needle == "" || in.Offset < 0 {
+	q := searchtext.ParseQuery(in.Query)
+	if len(q.Tokens) == 0 || in.Offset < 0 {
 		return SearchPage{}, fmt.Errorf("enter a search query and a nonnegative offset")
 	}
 	limit := in.Limit
@@ -56,114 +94,379 @@ func (e *Threads) Search(ctx context.Context, in SearchInput) (SearchPage, error
 	}
 	search := e.store.ThreadSearch()
 	filter := store.ThreadListFilter{ProjectID: in.ProjectID, ThreadID: in.ThreadID, IncludeArchived: in.IncludeArchived}
-	page := SearchPage{Matches: make([]ThreadSearchMatch, 0, limit)}
-	size := utf8.RuneCountInString(needle)
 
-	appendMessages := func(exclude []domain.ThreadID, remainingLimit, remainingOffset int) error {
-		rows, err := search.SearchMessages(ctx, store.MessageSearchFilter{
-			ThreadListFilter: filter,
-			Needle:           needle,
-			ExcludeThreadIDs: exclude,
-			Limit:            remainingLimit + 1,
-			Offset:           remainingOffset,
-		})
-		if err != nil {
-			return err
+	if in.ThreadID != "" {
+		return searchSingleThread(ctx, search, filter, q, in.Offset, limit)
+	}
+	return searchCrossThreads(ctx, search, filter, q, in.Offset, limit)
+}
+
+func searchSingleThread(
+	ctx context.Context,
+	search *store.ThreadSearchStore,
+	filter store.ThreadListFilter,
+	q searchtext.Query,
+	offset, limit int,
+) (SearchPage, error) {
+	candidateLimit := max(searchCandidateFloor, (offset+limit)*4+1)
+	rows, err := search.SearchMessages(ctx, store.MessageSearchFilter{
+		ThreadListFilter: filter,
+		Tokens:           q.Tokens,
+		Limit:            candidateLimit,
+	})
+	if err != nil {
+		return SearchPage{}, err
+	}
+
+	candidates := make([]rankedCandidate, 0, len(rows))
+	for _, row := range rows {
+		score, ok := scoreMessageText(row.TextLower, q)
+		if !ok {
+			continue
 		}
-		if len(rows) > remainingLimit {
-			page.Next = in.Offset + limit
-			rows = rows[:remainingLimit]
-		}
-		for _, row := range rows {
-			pos := strings.Index(row.TextLower, needle)
-			if pos < 0 {
-				continue
-			}
-			at := row.CreatedAt
-			page.Matches = append(page.Matches, ThreadSearchMatch{
+		at := row.CreatedAt
+		candidates = append(candidates, rankedCandidate{
+			match: ThreadSearchMatch{
 				ThreadID:         row.ThreadID,
 				ProjectID:        row.ProjectID,
 				Title:            row.ThreadTitle,
 				Source:           row.Source,
 				MessageID:        row.MessageID,
 				MessageCreatedAt: &at,
-				Snippet:          searchSnippet(row.Text, utf8.RuneCountInString(row.TextLower[:pos]), size),
-			})
-		}
-		return nil
+				Snippet:          snippetFor(row.Text, true, q),
+			},
+			score:      score,
+			msgOrdinal: row.MsgOrdinal,
+		})
 	}
 
-	if in.ThreadID != "" {
-		if err := appendMessages(nil, limit, in.Offset); err != nil {
-			return SearchPage{}, err
+	slices.SortFunc(candidates, func(a, b rankedCandidate) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
 		}
-		return page, nil
-	}
+		if c := cmp.Compare(b.msgOrdinal, a.msgOrdinal); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.match.MessageID, b.match.MessageID)
+	})
 
+	return paginateCandidates(candidates, offset, limit), nil
+}
+
+func searchCrossThreads(
+	ctx context.Context,
+	search *store.ThreadSearchStore,
+	filter store.ThreadListFilter,
+	q searchtext.Query,
+	offset, limit int,
+) (SearchPage, error) {
 	threads, err := search.List(ctx, filter)
 	if err != nil {
 		return SearchPage{}, err
 	}
-	seen := make(map[domain.ThreadID]bool)
-	var exclude []domain.ThreadID
-	skipped := 0
-	matchMetadata := func(sh store.SearchableThread, source, text string) bool {
-		if seen[sh.ID] {
-			return false
-		}
-		lower := strings.ToLower(text)
-		pos := strings.Index(lower, needle)
-		if pos < 0 {
-			return false
-		}
-		seen[sh.ID] = true
-		exclude = append(exclude, sh.ID)
-		if skipped < in.Offset {
-			skipped++
-			return false
-		}
-		if len(page.Matches) == limit {
-			page.Next = in.Offset + limit
-			return true
-		}
-		page.Matches = append(page.Matches, ThreadSearchMatch{
-			ThreadID:  sh.ID,
-			ProjectID: sh.ProjectID,
-			Title:     sh.Title,
-			Source:    source,
-			Snippet:   searchSnippet(text, utf8.RuneCountInString(lower[:pos]), size),
-		})
-		return false
-	}
+
+	byThread := make(map[domain.ThreadID]rankedCandidate)
+	var metadataMatchedIDs []domain.ThreadID
+	partialGroups := make(map[string]*partialMetaGroup)
 
 	for _, sh := range threads {
-		if matchMetadata(sh, "title", sh.Title) {
-			return page, nil
+		fields := threadMetadataFields(sh)
+
+		bestSingleIdx := -1
+		bestSingleScore := -1
+		for fi, f := range fields {
+			score, ok := scoreTokensInField(f.normalized, q.Tokens, f.weight)
+			if !ok {
+				continue
+			}
+			score += multiTokenFieldBonus(f.normalized, q)
+			if score > bestSingleScore {
+				bestSingleScore = score
+				bestSingleIdx = fi
+			}
+		}
+
+		splitScore := 0
+		matchedCount := 0
+		var missingTokens []string
+		bestSplitFieldIdx := -1
+		bestSplitFieldScore := -1
+
+		for _, tok := range q.Tokens {
+			tokBestScore := -1
+			tokBestField := -1
+			for fi, f := range fields {
+				qual, ok := searchtext.ScoreField(f.normalized, tok)
+				if !ok {
+					continue
+				}
+				candScore := f.weight + qual
+				if candScore > tokBestScore {
+					tokBestScore = candScore
+					tokBestField = fi
+				}
+			}
+			if tokBestField < 0 {
+				missingTokens = append(missingTokens, tok)
+				continue
+			}
+			matchedCount++
+			splitScore += tokBestScore
+			if tokBestScore > bestSplitFieldScore {
+				bestSplitFieldScore = tokBestScore
+				bestSplitFieldIdx = tokBestField
+			}
+		}
+
+		if len(missingTokens) == 0 && (bestSingleIdx >= 0 || bestSplitFieldIdx >= 0) {
+			chosenIdx := bestSplitFieldIdx
+			chosenScore := splitScore
+			if bestSingleIdx >= 0 && bestSingleScore >= chosenScore {
+				chosenIdx = bestSingleIdx
+				chosenScore = bestSingleScore
+			}
+			bestField := fields[chosenIdx]
+			byThread[sh.ID] = rankedCandidate{
+				match: ThreadSearchMatch{
+					ThreadID:  sh.ID,
+					ProjectID: sh.ProjectID,
+					Title:     sh.Title,
+					Source:    bestField.source,
+					Snippet:   snippetFor(bestField.raw, false, q),
+				},
+				score:     chosenScore,
+				updatedAt: sh.UpdatedAt,
+			}
+			metadataMatchedIDs = append(metadataMatchedIDs, sh.ID)
+			continue
+		}
+
+		if matchedCount > 0 && len(missingTokens) > 0 {
+			key := strings.Join(missingTokens, "\x00")
+			grp := partialGroups[key]
+			if grp == nil {
+				grp = &partialMetaGroup{tokens: missingTokens}
+				partialGroups[key] = grp
+			}
+			grp.threads = append(grp.threads, partialMetaMatch{thread: sh, metaScore: splitScore})
 		}
 	}
-	for _, sh := range threads {
-		if matchMetadata(sh, "branch", sh.Branch) {
-			return page, nil
+
+	for _, grp := range partialGroups {
+		partialByID := make(map[domain.ThreadID]partialMetaMatch, len(grp.threads))
+		ids := make([]domain.ThreadID, 0, len(grp.threads))
+		for _, pt := range grp.threads {
+			partialByID[pt.thread.ID] = pt
+			ids = append(ids, pt.thread.ID)
 		}
-	}
-	for _, sh := range threads {
-		for _, pr := range sh.PullRequests {
-			text := fmt.Sprintf("%s#%d %s %s", pr.Repository, pr.Number, pr.Title, pr.URL)
-			if matchMetadata(sh, "pr", strings.TrimSpace(text)) {
-				return page, nil
+		subQuery := searchtext.Query{
+			Normalized: q.Normalized,
+			Tokens:     grp.tokens,
+		}
+		for start := 0; start < len(ids); start += threadIDFilterChunk {
+			chunk := ids[start:min(start+threadIDFilterChunk, len(ids))]
+			rows, err := search.SearchMessages(ctx, store.MessageSearchFilter{
+				ThreadListFilter: filter,
+				Tokens:           grp.tokens,
+				IncludeThreadIDs: chunk,
+				Limit:            len(chunk),
+			})
+			if err != nil {
+				return SearchPage{}, err
+			}
+			for _, row := range rows {
+				pt, ok := partialByID[row.ThreadID]
+				if !ok {
+					continue
+				}
+				msgScore, matched := scoreTokensInField(row.TextLower, grp.tokens, weightMessage)
+				if !matched {
+					continue
+				}
+				totalScore := pt.metaScore + msgScore
+				if len(q.Tokens) > 1 && strings.Contains(row.TextLower, q.Normalized) {
+					totalScore += contiguousPhraseBonus
+				}
+				at := row.CreatedAt
+				cand := rankedCandidate{
+					match: ThreadSearchMatch{
+						ThreadID:         row.ThreadID,
+						ProjectID:        row.ProjectID,
+						Title:            row.ThreadTitle,
+						Source:           row.Source,
+						MessageID:        row.MessageID,
+						MessageCreatedAt: &at,
+						Snippet:          snippetFor(row.Text, true, subQuery),
+					},
+					score:     totalScore,
+					updatedAt: pt.thread.UpdatedAt,
+				}
+				mergeCandidate(byThread, cand)
 			}
 		}
 	}
-	for _, sh := range threads {
-		if matchMetadata(sh, "project", sh.ProjectTitle) {
-			return page, nil
-		}
-	}
 
-	if err := appendMessages(exclude, limit-len(page.Matches), in.Offset-skipped); err != nil {
+	var excludeIDs []domain.ThreadID
+	if len(metadataMatchedIDs) <= threadIDFilterChunk {
+		excludeIDs = metadataMatchedIDs
+	}
+	candidateLimit := max(searchCandidateFloor, (offset+limit)*4+1)
+	rows, err := search.SearchMessages(ctx, store.MessageSearchFilter{
+		ThreadListFilter: filter,
+		Tokens:           q.Tokens,
+		ExcludeThreadIDs: excludeIDs,
+		Limit:            candidateLimit,
+	})
+	if err != nil {
 		return SearchPage{}, err
 	}
-	return page, nil
+	for _, row := range rows {
+		score, ok := scoreMessageText(row.TextLower, q)
+		if !ok {
+			continue
+		}
+		at := row.CreatedAt
+		cand := rankedCandidate{
+			match: ThreadSearchMatch{
+				ThreadID:         row.ThreadID,
+				ProjectID:        row.ProjectID,
+				Title:            row.ThreadTitle,
+				Source:           row.Source,
+				MessageID:        row.MessageID,
+				MessageCreatedAt: &at,
+				Snippet:          snippetFor(row.Text, true, q),
+			},
+			score:     score,
+			updatedAt: row.ThreadUpdatedAt,
+		}
+		mergeCandidate(byThread, cand)
+	}
+
+	candidates := make([]rankedCandidate, 0, len(byThread))
+	for _, cand := range byThread {
+		candidates = append(candidates, cand)
+	}
+	slices.SortFunc(candidates, func(a, b rankedCandidate) int {
+		if c := cmp.Compare(b.score, a.score); c != 0 {
+			return c
+		}
+		if !a.updatedAt.Equal(b.updatedAt) {
+			if b.updatedAt.After(a.updatedAt) {
+				return 1
+			}
+			return -1
+		}
+		return cmp.Compare(a.match.ThreadID, b.match.ThreadID)
+	})
+
+	return paginateCandidates(candidates, offset, limit), nil
+}
+
+func mergeCandidate(byThread map[domain.ThreadID]rankedCandidate, cand rankedCandidate) {
+	if existing, ok := byThread[cand.match.ThreadID]; ok && existing.score >= cand.score {
+		return
+	}
+	byThread[cand.match.ThreadID] = cand
+}
+
+func paginateCandidates(candidates []rankedCandidate, offset, limit int) SearchPage {
+	page := SearchPage{Matches: make([]ThreadSearchMatch, 0, limit)}
+	if offset >= len(candidates) {
+		return page
+	}
+	end := min(offset+limit, len(candidates))
+	for _, cand := range candidates[offset:end] {
+		page.Matches = append(page.Matches, cand.match)
+	}
+	if end < len(candidates) {
+		page.Next = offset + limit
+	}
+	return page
+}
+
+func threadMetadataFields(sh store.SearchableThread) []metadataField {
+	fields := make([]metadataField, 0, 3+len(sh.PullRequests))
+	if sh.Title != "" {
+		fields = append(fields, metadataField{
+			source:     "title",
+			weight:     weightTitle,
+			raw:        sh.Title,
+			normalized: searchtext.Normalize(sh.Title),
+		})
+	}
+	if sh.Branch != "" {
+		fields = append(fields, metadataField{
+			source:     "branch",
+			weight:     weightBranch,
+			raw:        sh.Branch,
+			normalized: searchtext.Normalize(sh.Branch),
+		})
+	}
+	for _, pr := range sh.PullRequests {
+		text := strings.TrimSpace(fmt.Sprintf("%s#%d %s %s", pr.Repository, pr.Number, pr.Title, pr.URL))
+		if text != "" {
+			fields = append(fields, metadataField{
+				source:     "pr",
+				weight:     weightPR,
+				raw:        text,
+				normalized: searchtext.Normalize(text),
+			})
+		}
+	}
+	if sh.ProjectTitle != "" {
+		fields = append(fields, metadataField{
+			source:     "project",
+			weight:     weightProject,
+			raw:        sh.ProjectTitle,
+			normalized: searchtext.Normalize(sh.ProjectTitle),
+		})
+	}
+	return fields
+}
+
+func multiTokenFieldBonus(normalized string, q searchtext.Query) int {
+	if len(q.Tokens) <= 1 || q.Normalized == "" {
+		return 0
+	}
+	if normalized == q.Normalized {
+		return exactPhraseBonus
+	}
+	if strings.HasPrefix(normalized, q.Normalized) {
+		return prefixPhraseBonus
+	}
+	if strings.Contains(normalized, q.Normalized) {
+		return contiguousPhraseBonus
+	}
+	return multiTokenSameFieldBonus
+}
+
+func scoreTokensInField(normalized string, tokens []string, baseWeight int) (int, bool) {
+	total := 0
+	for _, tok := range tokens {
+		qual, ok := searchtext.ScoreField(normalized, tok)
+		if !ok {
+			return 0, false
+		}
+		total += baseWeight + qual
+	}
+	return total, true
+}
+
+func scoreMessageText(normalized string, q searchtext.Query) (int, bool) {
+	total, ok := scoreTokensInField(normalized, q.Tokens, weightMessage)
+	if !ok {
+		return 0, false
+	}
+	total += multiTokenFieldBonus(normalized, q)
+	return total, true
+}
+
+func snippetFor(original string, markdown bool, q searchtext.Query) string {
+	pos, size, ok := searchtext.FindMatchRange(original, markdown, q)
+	if !ok {
+		return searchSnippet(original, 0, 0)
+	}
+	return searchSnippet(original, pos, size)
 }
 
 func searchSnippet(text string, pos, size int) string {
@@ -175,6 +478,8 @@ func searchSnippet(text string, pos, size int) string {
 	if len(runes) <= width {
 		return text
 	}
+	pos = min(max(0, pos), len(runes)-1)
+	size = min(max(0, size), len(runes)-pos)
 	padding := max(0, width-size) / 2
 	start := min(max(0, pos-padding), len(runes)-width)
 	return string(runes[start : start+width])

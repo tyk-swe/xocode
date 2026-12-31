@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -471,5 +472,83 @@ func TestProjectShowMissingHealthAndRelocateCLI(t *testing.T) {
 	}
 	if len(threads) != 1 || threads[0].Title != "Preserved thread" {
 		t.Fatalf("expected preserved thread after relocate, got %+v", threads)
+	}
+}
+
+func TestCLIProjectListStatusAndRelocateTrustNotice(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("XOCODE_HOME", homeDir)
+
+	oldDir := filepath.Join(t.TempDir(), "trust-old")
+	newDir := filepath.Join(t.TempDir(), "trust-new")
+	for _, dir := range []string{oldDir, newDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	repoCfg := "[[scripts]]\nname = \"setup\"\ncommand = \"echo hi\"\n"
+	if err := os.WriteFile(filepath.Join(oldDir, "xocode.toml"), []byte(repoCfg), 0o644); err != nil {
+		t.Fatalf("write xocode.toml: %v", err)
+	}
+
+	adapters := []provider.ProviderAdapter{mock.New(mock.WithInstanceID("mock"))}
+	addOut := mustRunCLI(t, homeDir, adapters, "--json", "project", "add", oldDir, "--title", "TrustedProject")
+	var added struct {
+		Project domain.Project `json:"project"`
+	}
+	if err := json.Unmarshal([]byte(addOut), &added); err != nil {
+		t.Fatalf("unmarshal project add: %v\n%s", err, addOut)
+	}
+
+	mustRunCLI(t, homeDir, adapters, "project", "trust", string(added.Project.ID))
+
+	listReachable := mustRunCLI(t, homeDir, adapters, "project", "list")
+	for _, want := range []string{"STATUS", "TrustedProject", "reachable"} {
+		if !strings.Contains(listReachable, want) {
+			t.Fatalf("expected %q in reachable project list:\n%s", want, listReachable)
+		}
+	}
+
+	if err := os.RemoveAll(oldDir); err != nil {
+		t.Fatalf("remove old dir: %v", err)
+	}
+
+	listMissing := mustRunCLI(t, homeDir, adapters, "project", "list")
+	if !strings.Contains(listMissing, "missing") {
+		t.Fatalf("expected missing status in project list:\n%s", listMissing)
+	}
+	listMissingJSON := mustRunCLI(t, homeDir, adapters, "--json", "project", "list")
+	var listed []domain.Project
+	var listedHealth []struct {
+		WorkspaceHealth app.WorkspaceHealthStatus `json:"workspaceHealth"`
+	}
+	if err := errors.Join(json.Unmarshal([]byte(listMissingJSON), &listed), json.Unmarshal([]byte(listMissingJSON), &listedHealth)); err != nil {
+		t.Fatalf("unmarshal project list json: %v\n%s", err, listMissingJSON)
+	}
+	if len(listed) != 1 || listed[0].ID != added.Project.ID || listedHealth[0].WorkspaceHealth != app.WorkspaceHealthMissing {
+		t.Fatalf("unexpected project list json: %s", listMissingJSON)
+	}
+
+	_, badErrOut, badErr := runCLI(t, homeDir, adapters, "project", "relocate", string(added.Project.ID), filepath.Join(t.TempDir(), "typo-dir"))
+	if badErr == nil {
+		t.Fatal("expected error when relocating to nonexistent directory")
+	}
+	combinedBad := badErrOut + " " + badErr.Error()
+	if !strings.Contains(strings.ToLower(combinedBad), "does not exist") {
+		t.Fatalf("expected invalid destination message, got: %q", combinedBad)
+	}
+	if strings.Contains(combinedBad, "xocode project relocate") {
+		t.Fatalf("invalid destination error must not give circular relocate hint: %q", combinedBad)
+	}
+
+	relocOut := mustRunCLI(t, homeDir, adapters, "project", "relocate", string(added.Project.ID), newDir)
+	for _, want := range []string{
+		"Relocated project TrustedProject",
+		"repo script trust was cleared",
+		"xocode project trust " + string(added.Project.ID),
+	} {
+		if !strings.Contains(relocOut, want) {
+			t.Fatalf("expected %q in project relocate output:\n%s", want, relocOut)
+		}
 	}
 }

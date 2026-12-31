@@ -85,13 +85,18 @@ func (r *OrchestratorAgentRunner) RunAgentStep(ctx context.Context, req workflow
 		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
 	}
 
+	effectiveRuntimeMode := cmp.Or(req.RuntimeMode, cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode)
+	if err := checkPairingScopeRuntimeMode(ctx, effectiveRuntimeMode); err != nil {
+		return workflow.AgentStepResult{}, fmt.Errorf("workflow agent step %q: %w", req.StepID, err)
+	}
+
 	proj, err := r.engine.Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
 		CommandID:       domain.NewCommandID(),
 		ThreadID:        req.ThreadID,
 		ProjectID:       projectID,
 		Title:           fmt.Sprintf("[%s] %s", req.WorkflowName, cmp.Or(strings.TrimSpace(req.StepName), req.StepID)),
 		ModelSelection:  modelSel,
-		RuntimeMode:     cmp.Or(req.RuntimeMode, cfg.Defaults.RuntimeMode, domain.DefaultRuntimeMode),
+		RuntimeMode:     effectiveRuntimeMode,
 		InteractionMode: cmp.Or(req.InteractionMode, cfg.Defaults.InteractionMode, domain.DefaultInteractionMode),
 		CreateWorktree:  req.UseWorktree,
 		Lineage: &domain.ThreadLineage{

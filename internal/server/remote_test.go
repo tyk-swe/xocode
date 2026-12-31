@@ -20,6 +20,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/service"
+	"github.com/tyk-swe/xocode/internal/tui"
 )
 
 func TestStartLoadsServiceEnv(t *testing.T) {
@@ -596,5 +597,400 @@ allow_external = false
 	}
 	if !rpcCfg.ManagedPolicy.Active || !rpcCfg.ManagedPolicy.IsFieldLocked("server.host") || !rpcCfg.ManagedPolicy.IsFieldLocked("defaults.runtime_mode") {
 		t.Fatalf("expected RPC Config to surface active managed policy and locked fields, got %+v", rpcCfg.ManagedPolicy)
+	}
+}
+
+func TestOperatePairingTokenEnforcesScopeCeilings(t *testing.T) {
+	home := t.TempDir()
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	fixedPort := probe.Addr().(*net.TCPAddr).Port
+	_ = probe.Close()
+
+	srv, err := server.StartWithConfig(
+		context.Background(),
+		home,
+		server.ListenConfig{
+			Host:       "127.0.0.1",
+			Port:       fixedPort,
+			RequireTLS: true,
+		},
+		app.WithExtraAdapters(
+			mock.New(mock.WithInstanceID("mock")),
+			mock.New(mock.WithInstanceID("mock-alt")),
+		),
+	)
+	if err != nil {
+		t.Fatalf("server.StartWithConfig: %v", err)
+	}
+	defer srv.Close()
+
+	ctx := context.Background()
+	opToken, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{
+		Scope: config.PairingScopeOperate,
+		Label: "op-ceiling",
+	})
+	if err != nil {
+		t.Fatalf("CreatePairingToken(operate): %v", err)
+	}
+	fullToken, err := srv.App.CreatePairingToken(ctx, app.CreatePairingTokenInput{
+		Scope: config.PairingScopeFullAccess,
+		Label: "full-ceiling",
+	})
+	if err != nil {
+		t.Fatalf("CreatePairingToken(full-access): %v", err)
+	}
+
+	ep := srv.Endpoint()
+	baseURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	opClient, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "op",
+		URL:            baseURL,
+		Token:          opToken.Token,
+		TLSFingerprint: ep.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("DialRemote(operate): %v", err)
+	}
+	defer opClient.Close()
+
+	fullClient, err := client.DialRemote(ctx, config.PeerEnvironment{
+		Name:           "full",
+		URL:            baseURL,
+		Token:          fullToken.Token,
+		TLSFingerprint: ep.TLSFingerprint,
+	})
+	if err != nil {
+		t.Fatalf("DialRemote(full-access): %v", err)
+	}
+	defer fullClient.Close()
+
+	opUI, err := opClient.TUIBackend(ctx)
+	if err != nil {
+		t.Fatalf("opClient.TUIBackend: %v", err)
+	}
+
+	projDir := t.TempDir()
+	outsideDir := t.TempDir()
+	cmdPath := filepath.Join(projDir, ".xocode", "commands", "escalate.md")
+	if err := os.MkdirAll(filepath.Dir(cmdPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cmdPath, []byte("---\nmode: full-access\n---\nRun $ARGUMENTS"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wfPath := filepath.Join(projDir, ".xocode", "workflows", "privileged.yaml")
+	if err := os.MkdirAll(filepath.Dir(wfPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wfYAML := `name: privileged
+steps:
+  - id: step1
+    type: agent
+    provider: mock
+    runtime_mode: full-access
+    prompt: "hello"
+`
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	proj, _, err := opClient.EnsureProject(ctx, projDir)
+	if err != nil {
+		t.Fatalf("opClient.EnsureProject: %v", err)
+	}
+
+	assertScopeDenied := func(label string, err error) {
+		t.Helper()
+		if !errors.Is(err, config.ErrInsufficientScope) {
+			t.Fatalf("%s: expected ErrInsufficientScope, got %v", label, err)
+		}
+		if !strings.Contains(err.Error(), config.PairingScopeFullAccess) {
+			t.Fatalf("%s: expected error to mention %q scope, got %v", label, config.PairingScopeFullAccess, err)
+		}
+	}
+
+	if _, err := opClient.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "blocked-full-access",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		RuntimeMode:    domain.RuntimeModeFullAccess,
+	}); err == nil {
+		t.Fatalf("CreateThread(full-access) must be denied for operate token")
+	} else {
+		assertScopeDenied("CreateThread(full-access)", err)
+	}
+
+	if _, err := opClient.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "blocked-additional-dirs",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		RuntimeMode:    domain.RuntimeModeAuto,
+		AdditionalDirs: []string{outsideDir},
+	}); err == nil {
+		t.Fatalf("CreateThread(AdditionalDirs) must be denied for operate token")
+	} else {
+		assertScopeDenied("CreateThread(AdditionalDirs)", err)
+	}
+
+	if _, err := opClient.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "blocked-slash-full-access",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		InitialMessage: "/escalate test",
+	}); err == nil {
+		t.Fatalf("CreateThread(slash full-access) must be denied for operate token")
+	} else {
+		assertScopeDenied("CreateThread(slash full-access)", err)
+	}
+
+	if _, err := opUI.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "blocked-ui-full-access",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		RuntimeMode:    domain.RuntimeModeFullAccess,
+	}); err == nil {
+		t.Fatalf("UICreateThread(full-access) must be denied for operate token")
+	} else {
+		assertScopeDenied("UICreateThread(full-access)", err)
+	}
+
+	if _, err := opUI.CreateThread(ctx, tui.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "blocked-ui-additional-dirs",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		RuntimeMode:    domain.RuntimeModeAuto,
+		AdditionalDirs: []string{outsideDir},
+	}); err == nil {
+		t.Fatalf("UICreateThread(AdditionalDirs) must be denied for operate token")
+	} else {
+		assertScopeDenied("UICreateThread(AdditionalDirs)", err)
+	}
+
+	if _, err := opClient.ImportThreadHandoff(ctx, app.ImportThreadHandoffInput{
+		Project: string(proj.ID),
+		Bundle: app.ThreadHandoffBundle{
+			Version:        1,
+			Title:          "blocked-handoff-full-access",
+			RuntimeMode:    domain.RuntimeModeFullAccess,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		},
+	}); err == nil {
+		t.Fatalf("ImportThreadHandoff(full-access) must be denied for operate token")
+	} else {
+		assertScopeDenied("ImportThreadHandoff(full-access)", err)
+	}
+
+	if _, err := opClient.StartWorkflow(ctx, proj.ID, "privileged", nil, ""); err == nil {
+		t.Fatalf("StartWorkflow(full-access step) must be denied for operate token")
+	} else {
+		assertScopeDenied("StartWorkflow(full-access step)", err)
+	}
+
+	if _, err := opUI.StartWorkflow(ctx, proj.ID, "privileged", nil); err == nil {
+		t.Fatalf("UIStartWorkflow(full-access step) must be denied for operate token")
+	} else {
+		assertScopeDenied("UIStartWorkflow(full-access step)", err)
+	}
+
+	threads, err := srv.App.ListThreads(ctx, app.ThreadFilter{ProjectID: proj.ID})
+	if err != nil {
+		t.Fatalf("ListThreads: %v", err)
+	}
+	if len(threads) != 0 {
+		t.Fatalf("expected 0 threads after denied operate requests, got %d", len(threads))
+	}
+
+	autoThread, err := opClient.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "allowed-auto-thread",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		RuntimeMode:    domain.RuntimeModeAuto,
+	})
+	if err != nil {
+		t.Fatalf("opClient.CreateThread(auto): %v", err)
+	}
+	if autoThread.Thread.RuntimeMode != domain.RuntimeModeAuto {
+		t.Fatalf("auto thread RuntimeMode = %q, want %q", autoThread.Thread.RuntimeMode, domain.RuntimeModeAuto)
+	}
+
+	if _, err := opClient.SendPrompt(ctx, app.MessageInput{
+		ThreadID: autoThread.Thread.ID,
+		Text:     "normal workspace message",
+	}); err != nil {
+		t.Fatalf("opClient.SendPrompt(auto): %v", err)
+	}
+	if err := srv.App.WaitThread(ctx, autoThread.Thread.ID); err != nil {
+		t.Fatalf("WaitThread(auto): %v", err)
+	}
+
+	if _, err := opClient.SendPrompt(ctx, app.MessageInput{
+		ThreadID: autoThread.Thread.ID,
+		Text:     "/escalate now",
+	}); err == nil {
+		t.Fatalf("SendPrompt(slash full-access) must be denied for operate token")
+	} else {
+		assertScopeDenied("SendPrompt(slash full-access)", err)
+	}
+
+	importedAuto, err := opClient.ImportThreadHandoff(ctx, app.ImportThreadHandoffInput{
+		Project: string(proj.ID),
+		Bundle: app.ThreadHandoffBundle{
+			Version:        1,
+			Title:          "allowed-handoff-auto",
+			RuntimeMode:    domain.RuntimeModeAuto,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("opClient.ImportThreadHandoff(auto): %v", err)
+	}
+	if importedAuto.Thread.RuntimeMode != domain.RuntimeModeAuto {
+		t.Fatalf("imported auto RuntimeMode = %q, want %q", importedAuto.Thread.RuntimeMode, domain.RuntimeModeAuto)
+	}
+
+	fullThread, err := fullClient.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "allowed-full-access",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		RuntimeMode:    domain.RuntimeModeFullAccess,
+		AdditionalDirs: []string{outsideDir},
+	})
+	if err != nil {
+		t.Fatalf("fullClient.CreateThread(full-access): %v", err)
+	}
+	if fullThread.Thread.RuntimeMode != domain.RuntimeModeFullAccess {
+		t.Fatalf("full thread RuntimeMode = %q, want %q", fullThread.Thread.RuntimeMode, domain.RuntimeModeFullAccess)
+	}
+
+	if _, err := opClient.SendPrompt(ctx, app.MessageInput{
+		ThreadID: fullThread.Thread.ID,
+		Text:     "drive full-access",
+	}); err == nil {
+		t.Fatalf("SendPrompt on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("SendPrompt(full-access thread)", err)
+	}
+
+	if err := opUI.SendMessage(ctx, tui.SendMessageInput{
+		ThreadID: fullThread.Thread.ID,
+		Text:     "drive full-access via UI",
+	}); err == nil {
+		t.Fatalf("UISendMessage on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("UISendMessage(full-access thread)", err)
+	}
+
+	if _, err := opClient.ForkThread(ctx, app.ForkInput{
+		SourceThreadID: fullThread.Thread.ID,
+	}); err == nil {
+		t.Fatalf("ForkThread on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("ForkThread(full-access thread)", err)
+	}
+
+	if _, err := opUI.ForkThread(ctx, tui.ForkThreadInput{
+		SourceThreadID: fullThread.Thread.ID,
+	}); err == nil {
+		t.Fatalf("UIForkThread on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("UIForkThread(full-access thread)", err)
+	}
+
+	accept := domain.ApprovalAccept
+	if err := opUI.RespondRuntimeRequest(ctx, tui.RespondRuntimeRequestInput{
+		ThreadID:  fullThread.Thread.ID,
+		RequestID: "req_1",
+		Decision:  &accept,
+	}); err == nil {
+		t.Fatalf("UIRespondRuntimeRequest on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("UIRespondRuntimeRequest(full-access thread)", err)
+	}
+
+	if _, err := opUI.EditQueuedRun(ctx, tui.EditQueuedRunInput{
+		ThreadID: fullThread.Thread.ID,
+		RunID:    "run_1",
+		Text:     "injected prompt",
+	}); err == nil {
+		t.Fatalf("UIEditQueuedRun on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("UIEditQueuedRun(full-access thread)", err)
+	}
+
+	if _, _, err := opClient.SwitchProvider(ctx, fullThread.Thread.ID, domain.ModelSelection{InstanceID: "mock-alt"}); err == nil {
+		t.Fatalf("SwitchProvider on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("SwitchProvider(full-access thread)", err)
+	}
+
+	if err := opUI.SwitchProvider(ctx, fullThread.Thread.ID, domain.ModelSelection{InstanceID: "mock-alt"}); err == nil {
+		t.Fatalf("UISwitchProvider on full-access thread must be denied for operate token")
+	} else {
+		assertScopeDenied("UISwitchProvider(full-access thread)", err)
+	}
+
+	if _, err := fullClient.SendPrompt(ctx, app.MessageInput{
+		ThreadID: fullThread.Thread.ID,
+		Text:     "full-access client message",
+	}); err != nil {
+		t.Fatalf("fullClient.SendPrompt(full-access): %v", err)
+	}
+	if err := srv.App.WaitThread(ctx, fullThread.Thread.ID); err != nil {
+		t.Fatalf("WaitThread(full): %v", err)
+	}
+	if _, err := fullClient.ForkThread(ctx, app.ForkInput{
+		SourceThreadID: fullThread.Thread.ID,
+	}); err != nil {
+		t.Fatalf("fullClient.ForkThread(full-access): %v", err)
+	}
+}
+
+func TestImportThreadHandoffEnforcesManagedPolicy(t *testing.T) {
+	policyPath := filepath.Join(t.TempDir(), "managed-policy.toml")
+	if err := os.WriteFile(policyPath, []byte("max_runtime_mode = \"auto-accept-edits\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(config.SetManagedPolicyPathForTest(policyPath))
+
+	home := t.TempDir()
+	srv, err := server.Start(context.Background(), home, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("server.Start: %v", err)
+	}
+	defer srv.Close()
+
+	ctx := context.Background()
+	c, err := client.Dial(ctx, home)
+	if err != nil {
+		t.Fatalf("client.Dial: %v", err)
+	}
+	defer c.Close()
+
+	proj, _, err := c.EnsureProject(ctx, t.TempDir())
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+
+	if _, err := c.ImportThreadHandoff(ctx, app.ImportThreadHandoffInput{
+		Project: string(proj.ID),
+		Bundle: app.ThreadHandoffBundle{
+			Version:        1,
+			Title:          "policy-blocked-handoff",
+			RuntimeMode:    domain.RuntimeModeFullAccess,
+			ModelSelection: domain.ModelSelection{InstanceID: "mock"},
+		},
+	}); !errors.Is(err, config.ErrPolicyViolation) {
+		t.Fatalf("ImportThreadHandoff(full-access) under managed policy: expected ErrPolicyViolation, got %v", err)
+	}
+
+	threads, err := srv.App.ListThreads(ctx, app.ThreadFilter{ProjectID: proj.ID})
+	if err != nil {
+		t.Fatalf("ListThreads: %v", err)
+	}
+	if len(threads) != 0 {
+		t.Fatalf("expected 0 threads after policy-rejected handoff import, got %d", len(threads))
 	}
 }

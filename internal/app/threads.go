@@ -248,6 +248,10 @@ func (a *App) GetThread(ctx context.Context, id domain.ThreadID) (domain.ThreadP
 	return a.engine.Threads.GetThreadProjection(ctx, id)
 }
 
+func (a *App) GetThreads(ctx context.Context, ids []domain.ThreadID) (map[domain.ThreadID]domain.ThreadProjection, error) {
+	return a.engine.Threads.GetThreadProjections(ctx, ids)
+}
+
 func (a *App) SubscribeAll() *orchestrator.Subscription { return a.engine.SubscribeAll() }
 
 func (a *App) ProbeProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error) {
@@ -309,6 +313,12 @@ func (a *App) creationProject(ctx context.Context, in CreateThreadInput) (domain
 }
 
 func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.ThreadProjection, error) {
+	if err := checkPairingScopeAdditionalDirs(ctx, in.AdditionalDirs); err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	if err := checkPairingScopeRuntimeMode(ctx, in.RuntimeMode); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	project, ok, err := a.creationProject(ctx, in)
 	if err != nil {
 		return domain.ThreadProjection{}, err
@@ -353,6 +363,10 @@ func (a *App) CreateThread(ctx context.Context, in CreateThreadInput) (domain.Th
 		return domain.ThreadProjection{}, err
 	}
 	defaults := a.Config().Defaults
+	effectiveRuntimeMode := cmp.Or(runtimeMode, defaults.RuntimeMode, domain.DefaultRuntimeMode)
+	if err := checkPairingScopeRuntimeMode(ctx, effectiveRuntimeMode); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	var worktree bool
 	if !project.Scratch {
 		switch {
@@ -410,6 +424,9 @@ func (a *App) RespondRuntimeRequest(
 	cmd domain.RuntimeRequestRespondCommand,
 	answerAttachmentPaths map[string][]string,
 ) (domain.CommandReceipt, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, cmd.ThreadID); err != nil {
+		return domain.CommandReceipt{}, err
+	}
 	if cmd.CommandID == "" {
 		cmd.BaseCommand = domain.NewBaseCommand(cmd.ThreadID, domain.CmdRuntimeRequestRespond)
 	}
@@ -443,6 +460,9 @@ func (a *App) RespondRuntimeRequest(
 }
 
 func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.SendMessageResult, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, in.ThreadID); err != nil {
+		return orchestrator.SendMessageResult{}, err
+	}
 	rawText := in.Text
 	var slashResolved resolvedSlashCommand
 	if _, _, isSlash := prompt.ParseSlashInvocation(rawText); isSlash {
@@ -471,6 +491,11 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 		)
 		if err != nil {
 			return orchestrator.SendMessageResult{}, err
+		}
+		if slashResolved.runtimeMode != nil {
+			if err := checkPairingScopeRuntimeMode(ctx, *slashResolved.runtimeMode); err != nil {
+				return orchestrator.SendMessageResult{}, err
+			}
 		}
 		rawText = slashResolved.text
 	}
@@ -513,26 +538,35 @@ func (a *App) SendPrompt(ctx context.Context, in MessageInput) (orchestrator.Sen
 	})
 }
 
-func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (domain.ModelSelection, error) {
+func (a *App) threadSelection(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	proj, err := a.loadThreadProjection(ctx, id)
 	if err != nil {
-		return domain.ModelSelection{}, err
+		return domain.ModelSelection{}, nil, err
 	}
 	project, _, err := a.engine.Projects.GetProject(ctx, proj.Thread.ProjectID)
 	if err != nil {
-		return domain.ModelSelection{}, err
+		return domain.ModelSelection{}, nil, err
 	}
 	explicit.InstanceID = cmp.Or(explicit.InstanceID, proj.Thread.ProviderInstanceID)
-	return a.resolveSelection(ctx, &project, explicit)
+	return a.resolveSelectionWithFallback(ctx, &project, explicit)
 }
 
 func (a *App) SwitchProvider(ctx context.Context, id domain.ThreadID, explicit domain.ModelSelection) (orchestrator.SwitchProviderResult, domain.ModelSelection, error) {
-	selection, err := a.threadSelection(ctx, id, explicit)
+	if err := a.checkPairingScopeThreadAccess(ctx, id); err != nil {
+		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, err
+	}
+	selection, fallback, err := a.threadSelection(ctx, id, explicit)
 	if err != nil {
 		return orchestrator.SwitchProviderResult{}, domain.ModelSelection{}, err
 	}
 	res, err := a.engine.Transfers.SwitchProvider(ctx, domain.ProviderSwitchCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdProviderSwitch), ModelSelection: selection})
-	return res, selection, err
+	if err != nil {
+		return res, selection, err
+	}
+	if notice := fallback.Notice(); notice != "" {
+		_ = a.engine.Threads.RecordSystemNotice(ctx, id, nil, "warning", notice)
+	}
+	return res, selection, nil
 }
 
 type ForkInput struct {
@@ -546,6 +580,9 @@ type ForkInput struct {
 }
 
 func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.ForkThreadResult, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, input.SourceThreadID); err != nil {
+		return orchestrator.ForkThreadResult{}, err
+	}
 	point := input.SourcePoint
 	point.Type = cmp.Or(point.Type, "latest_stable")
 	cmd := domain.ThreadForkCommand{
@@ -558,14 +595,30 @@ func (a *App) ForkThread(ctx context.Context, input ForkInput) (orchestrator.For
 		CreatedBy:      domain.ActorUser,
 		CreationSource: input.Source,
 	}
+	var fallback *choices.ProviderFallback
 	if input.ModelSelection != nil {
-		selected, err := a.threadSelection(ctx, input.SourceThreadID, *input.ModelSelection)
+		selected, fb, err := a.threadSelection(ctx, input.SourceThreadID, *input.ModelSelection)
 		if err != nil {
 			return orchestrator.ForkThreadResult{}, err
 		}
 		cmd.ModelSelection = &selected
+		fallback = fb
 	}
-	return a.engine.Transfers.ForkThread(ctx, cmd)
+	res, err := a.engine.Transfers.ForkThread(ctx, cmd)
+	if err != nil {
+		return res, err
+	}
+	if notice := fallback.Notice(); notice != "" {
+		targetID := cmp.Or(res.TargetThreadID, res.Projection.Thread.ID)
+		if targetID != "" {
+			if recErr := a.engine.Threads.RecordSystemNotice(ctx, targetID, nil, "warning", notice); recErr == nil {
+				if updated, ok, getErr := a.engine.Threads.GetThreadProjection(ctx, targetID); getErr == nil && ok {
+					res.Projection = updated
+				}
+			}
+		}
+	}
+	return res, nil
 }
 
 func (a *App) MergeBackThread(ctx context.Context, id domain.ThreadID, runID *domain.RunID) (orchestrator.MergeBackResult, error) {
@@ -617,6 +670,9 @@ type QueueEdit struct {
 }
 
 func (a *App) EditQueuedRun(ctx context.Context, input QueueEdit) (domain.ThreadProjection, error) {
+	if err := a.checkPairingScopeThreadAccess(ctx, input.ThreadID); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	base := domain.NewBaseCommand(input.ThreadID, domain.CmdQueuedRunEdit)
 	return Attaching(ctx, a, base.CommandID, input.AttachmentPaths, func(added []domain.ChatAttachment) (domain.ThreadProjection, error) {
 		return a.Apply(ctx, domain.QueuedRunEditCommand{
@@ -666,7 +722,11 @@ func (a *App) DeleteThread(ctx context.Context, id domain.ThreadID, force bool, 
 	}
 	cmd := choices.DeleteThread(id)
 	cmd.OnlyIfUnused = cfg.onlyIfUnused
-	return a.Submit(ctx, cmd)
+	receipt, err := a.Submit(ctx, cmd)
+	if err == nil && a.terminals != nil {
+		_ = a.terminals.CloseThread(id)
+	}
+	return receipt, err
 }
 
 func (a *App) LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error) {

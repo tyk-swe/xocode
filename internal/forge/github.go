@@ -1261,15 +1261,6 @@ func (g *GitHubClient) ReviewPR(ctx context.Context, in ReviewPRInput) (PullRequ
 
 func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullRequestIdentity, *domain.PullRequestState, error) {
 	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(in.Target))
-	if in.ExpectedHeadSHA != "" {
-		cur, err := g.ReadPR(ghCtx, in.Cwd, in.Target, nil)
-		if err != nil {
-			return PullRequestIdentity{}, nil, err
-		}
-		if cur.HeadSHA != "" && cur.HeadSHA != in.ExpectedHeadSHA {
-			return PullRequestIdentity{}, nil, fmt.Errorf("PR head moved from %s to %s", in.ExpectedHeadSHA, cur.HeadSHA)
-		}
-	}
 	args := []string{"pr", "merge"}
 	ref, err := prRefArg(in.Target)
 	if err != nil {
@@ -1293,13 +1284,33 @@ func (g *GitHubClient) MergePR(ctx context.Context, in MergePRInput) (PullReques
 		args = append(args, "--auto")
 	}
 	if _, err := g.runGH(ghCtx, in.Cwd, args...); err != nil {
-		return PullRequestIdentity{}, nil, err
+		return PullRequestIdentity{}, nil, mapGitHubMergeError(args, in.ExpectedHeadSHA, err)
 	}
 	state := domain.PullRequestStateMerged
 	if in.Auto {
 		state = domain.PullRequestStateOpen
 	}
 	return in.Target, &state, nil
+}
+
+func mapGitHubMergeError(args []string, expectedHeadSHA string, err error) error {
+	if err == nil || expectedHeadSHA == "" {
+		return err
+	}
+	msg := strings.TrimPrefix(err.Error(), "gh "+strings.Join(args, " ")+": ")
+	if isGitHubHeadMismatchMessage(msg) {
+		return fmt.Errorf("PR head moved from %s: %w", expectedHeadSHA, err)
+	}
+	return err
+}
+
+func isGitHubHeadMismatchMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "head branch was modified") ||
+		strings.Contains(lower, "expected head") ||
+		strings.Contains(lower, "expectedheadoid") ||
+		strings.Contains(lower, "head commit does not match") ||
+		strings.Contains(lower, "match head commit")
 }
 
 type ghCheckLink struct{ Name, State, Link string }

@@ -724,17 +724,46 @@ func TestPermissionsDialogRuleViewerAddDeleteAndProviderNote(t *testing.T) {
 			Installed:   true,
 			Available:   true,
 			Capabilities: domain.ProviderCapabilities{
+				Approvals: domain.ApprovalCapabilities{
+					SupportsCommandApproval: true,
+				},
 				RuntimePolicy: domain.RuntimePolicyCapabilities{
-					Enforcement:           domain.RuntimePolicyNative,
-					SupportedRuntimeModes: []domain.RuntimeMode{domain.RuntimeModeFullAccess},
+					Enforcement: domain.RuntimePolicyNative,
+					SupportedRuntimeModes: []domain.RuntimeMode{
+						domain.RuntimeModeApprovalRequired,
+						domain.RuntimeModeAutoAcceptEdits,
+						domain.RuntimeModeAuto,
+						domain.RuntimeModeFullAccess,
+					},
 				},
 			},
 			Models: []provider.ModelInfo{{ID: "pi-1", DisplayName: "Pi 1"}},
 		})
 	})
 	mPi = leader(t, mPi, 'p')
-	if !strings.Contains(screen(mPi), "intercepted prompts") {
-		t.Fatalf("expected Pi provider note in /permissions, got:\n%s", screen(mPi))
+	if strings.Contains(screen(mPi), "intercepted prompts") {
+		t.Fatalf("expected native Pi not to show legacy intercepted-prompts note in /permissions, got:\n%s", screen(mPi))
+	}
+
+	_, mKiro := bootWithSelection(t, domain.ModelSelection{InstanceID: "kiro", Model: "kiro-1"}, func(fb *fakeBackend) {
+		fb.providers = append(fb.providers, provider.ProbeResult{
+			InstanceID:  "kiro",
+			Driver:      domain.DriverKiro,
+			DisplayName: "Kiro CLI",
+			Installed:   true,
+			Available:   true,
+			Capabilities: domain.ProviderCapabilities{
+				RuntimePolicy: domain.RuntimePolicyCapabilities{
+					Enforcement:           domain.RuntimePolicyClientBoundary,
+					SupportedRuntimeModes: []domain.RuntimeMode{domain.RuntimeModeApprovalRequired},
+				},
+			},
+			Models: []provider.ModelInfo{{ID: "kiro-1", DisplayName: "Kiro 1"}},
+		})
+	})
+	mKiro = leader(t, mKiro, 'p')
+	if !strings.Contains(screen(mKiro), "intercepted prompts") {
+		t.Fatalf("expected client-boundary provider note in /permissions, got:\n%s", screen(mKiro))
 	}
 }
 

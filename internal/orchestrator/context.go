@@ -10,9 +10,10 @@ import (
 )
 
 type contextDelivery struct {
-	transfer domain.ContextTransferID
-	handoff  *domain.ContextHandoffID
-	outcome  domain.ContextTransferStatus
+	transfer                     domain.ContextTransferID
+	handoff                      *domain.ContextHandoffID
+	outcome                      domain.ContextTransferStatus
+	clearCancelledBackgroundWork bool
 }
 
 func pendingContext(proj *domain.ThreadProjection) *domain.ContextTransfer {
@@ -185,6 +186,7 @@ func (p CommandPolicy) rebuildConversation(change *threadChange, instanceID doma
 }
 
 func (p CommandPolicy) rebuildConversationWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int, reason string) error {
+	change.invalidateCompaction = true
 	if err := retireConversation(change, instanceID); err != nil {
 		return err
 	}
@@ -264,6 +266,14 @@ func fallBackToPortable(change *threadChange, transferID domain.ContextTransferI
 }
 
 func (d contextDelivery) record(change *threadChange, runID domain.RunID, conversation domain.ProviderThread) error {
+	if d.clearCancelledBackgroundWork {
+		if err := clearCancelledBackgroundWork(change); err != nil {
+			return err
+		}
+		if d.transfer == "" && d.handoff == nil {
+			return nil
+		}
+	}
 	for _, transfer := range slices.Clone(change.proj.ContextTransfers) {
 		if transfer.ID != d.transfer || !awaitsDelivery(transfer) {
 			continue

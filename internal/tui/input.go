@@ -48,13 +48,14 @@ func (m Model) composerMeta() composer.Meta {
 	instance, selection, runtime, interaction := m.currentSelectionSnapshot()
 	spec := domain.RuntimeModeInfoFor(runtime)
 	meta := composer.Meta{
-		Mode:       interactionLabel(interaction),
-		Accent:     m.modeColor(interaction),
-		Model:      cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
-		Provider:   m.providerDisplayName(instance),
-		Fast:       isFastModeEnabled(selection.Options),
-		Permission: spec.Label,
-		Dangerous:  spec.Dangerous,
+		Mode:           interactionLabel(interaction),
+		Accent:         m.modeColor(interaction),
+		Model:          cmp.Or(m.modelDisplayName(instance, selection.Model), "default"),
+		Provider:       m.providerDisplayName(instance),
+		Fast:           isFastModeEnabled(selection.Options),
+		Permission:     spec.Label,
+		Dangerous:      spec.Dangerous,
+		AdditionalDirs: len(m.activeAdditionalDirs()),
 	}
 	if effort := extractEffortFromOptions(selection.Options); effort != "default" {
 		meta.Effort = effort
@@ -142,6 +143,9 @@ func (m Model) updateComposer(msg tea.Msg) (Model, tea.Cmd) {
 }
 
 func (m Model) withComposer(next composer.Model) Model {
+	if next.Revision() != m.composer.Revision() && m.activeThreadID != "" {
+		m = m.markThreadDraftDirty(m.activeThreadID)
+	}
 	m.composer = next
 	m.recalculateLayout()
 	return m
@@ -407,7 +411,7 @@ func (m Model) animating() bool {
 		return ok
 	})
 	loadingThread := m.threadLoading || (m.activeThreadID != "" && m.activeProj == nil && m.threadLoadErr == "")
-	loadingDiff := m.diff != nil && !m.diff.loaded
+	loadingDiff := m.diff != nil && (!m.diff.loaded || len(m.diff.pendingExpands) > 0)
 	sideChatActive := m.sideChatVisible() && (m.sideChat.loading || m.sideChatRunInProgress())
 	reconnecting := m.connState == ConnectionReconnecting
 	return m.activeRunInProgress() || len(m.backgroundOps) > 0 ||

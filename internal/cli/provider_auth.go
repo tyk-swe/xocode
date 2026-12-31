@@ -45,7 +45,7 @@ func newProviderAddCmd(st *rootState) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "add <id>",
-		Short: "Register a Claude, Codex, or ACP provider instance in config.toml",
+		Short: "Register a Claude, Codex, Pi, or ACP provider instance in config.toml",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			id := domain.ProviderInstanceID(strings.TrimSpace(args[0]))
@@ -54,7 +54,7 @@ func newProviderAddCmd(st *rootState) *cobra.Command {
 			}
 			driver := domain.ProviderDriverKind(strings.ToLower(strings.TrimSpace(driverFlag)))
 			if !config.ValidDriver(driver) {
-				return fmt.Errorf("unsupported --driver %q (expected claude, codex, or acp)", driverFlag)
+				return fmt.Errorf("unsupported --driver %q (expected claude, codex, pi, or acp)", driverFlag)
 			}
 			var command string
 			if strings.TrimSpace(commandFlag) != "" {
@@ -164,8 +164,8 @@ func newProviderAddCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&driverFlag, "driver", "", "Provider driver: claude, codex, or acp (required)")
-	cmd.Flags().StringVar(&commandFlag, "command", "", "Executable command (required for acp; optional override for claude/codex)")
+	cmd.Flags().StringVar(&driverFlag, "driver", "", "Provider driver: claude, codex, pi, or acp (required)")
+	cmd.Flags().StringVar(&commandFlag, "command", "", "Executable command (required for acp; optional override for claude/codex/pi)")
 	cmd.Flags().StringArrayVar(&argsFlag, "arg", nil, "Command-line argument (repeatable)")
 	cmd.Flags().StringVar(&displayNameFlag, "display-name", "", "Human-friendly display name")
 	cmd.Flags().StringVar(&defaultModelFlag, "default-model", "", "Default model ID")
@@ -188,7 +188,7 @@ func newProviderLoginCmd(st *rootState) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:               "login <id>",
-		Short:             "Sign in interactively to a Claude, Codex, or ACP provider instance",
+		Short:             "Sign in interactively to a Claude, Codex, Pi, or ACP provider instance",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -212,6 +212,9 @@ func newProviderLoginCmd(st *rootState) *cobra.Command {
 			var authRes provider.AuthResult
 			switch plan.Mode {
 			case "cli":
+				if guidance := strings.TrimSpace(plan.Guidance); guidance != "" && !st.asJSON {
+					fmt.Fprintln(cmd.OutOrStdout(), guidance)
+				}
 				if err := runInteractiveCommand(cmd, plan.Command, plan.Args, plan.Env, plan.Dir); err != nil {
 					return fmt.Errorf("%s login failed: %w", id, err)
 				}
@@ -330,7 +333,7 @@ func newProviderLoginCmd(st *rootState) *cobra.Command {
 func newProviderLogoutCmd(st *rootState) *cobra.Command {
 	return &cobra.Command{
 		Use:               "logout <id>",
-		Short:             "Sign out of a configured Claude, Codex, or ACP provider instance",
+		Short:             "Sign out of a configured Claude, Codex, Pi, or ACP provider instance",
 		Args:              cobra.ExactArgs(1),
 		ValidArgsFunction: st.completeProviderArg,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -346,20 +349,16 @@ func newProviderLogoutCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			switch pcfg.Driver {
-			case domain.DriverClaude, domain.DriverCodex:
-				overrides, _, err := app.ProviderIsolationEnvOverrides(pcfg)
-				if err != nil {
-					return err
-				}
-				bin, args := app.CLIProviderLogoutCommand(pcfg)
-				if err := runInteractiveCommand(cmd, bin, args, app.FormatEnvOverrides(overrides), strings.TrimSpace(pcfg.Workdir)); err != nil {
+			plan, err := app.BuildProviderLogoutPlan(id, pcfg)
+			if err != nil {
+				return err
+			}
+			switch plan.Mode {
+			case "cli":
+				if err := runInteractiveCommand(cmd, plan.Command, plan.Args, plan.Env, plan.Dir); err != nil {
 					return fmt.Errorf("%s logout failed: %w", id, err)
 				}
-			default:
-				if !pcfg.Driver.SpeaksACP() {
-					return fmt.Errorf("provider %q (driver %q) does not support logout", id, pcfg.Driver)
-				}
+			case "acp":
 				envMap, _, err := app.ResolveProviderEnv(cmd.Context(), pcfg, secretStore)
 				if err != nil {
 					return err
@@ -370,6 +369,16 @@ func newProviderLogoutCmd(st *rootState) *cobra.Command {
 				if err := adapter.Logout(cmd.Context()); err != nil {
 					return err
 				}
+			case "guidance":
+				probe := probeProviderAfterAuth(cmd.Context(), st, cmd, id, pcfg, secretStore)
+				return st.writeResult(cmd, map[string]any{
+					"id":        id,
+					"loggedOut": false,
+					"guidance":  plan.Guidance,
+					"probe":     probe,
+				}, "%s\n", plan.Guidance)
+			default:
+				return fmt.Errorf("unsupported logout mode %q for provider %q", plan.Mode, id)
 			}
 
 			probe := probeProviderAfterAuth(cmd.Context(), st, cmd, id, pcfg, secretStore)

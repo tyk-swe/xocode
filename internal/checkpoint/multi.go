@@ -96,7 +96,7 @@ func (s *Store) DiffRefsMulti(
 			}
 			return nil, fmt.Errorf("checkpoint diff repo %q: %w", repo.Name, err)
 		}
-		appendRepoDiffResult(combined, repo.Name, res, &patchBuilder, maxBytes, cfg.skipPatch)
+		appendRepoDiffResult(combined, repo.Name, repo.Dir, res, &patchBuilder, maxBytes, cfg.skipPatch)
 	}
 
 	slices.SortFunc(combined.Files, func(a, b FileDiffStat) int { return cmp.Compare(a.Path, b.Path) })
@@ -134,7 +134,7 @@ func UncommittedDiffMulti(ctx context.Context, repos []RepoTarget, opts ...DiffO
 			}
 			return DiffResult{}, fmt.Errorf("uncommitted diff repo %q: %w", repo.Name, err)
 		}
-		appendRepoDiffResult(&combined, repo.Name, &res, &patchBuilder, maxBytes, cfg.skipPatch)
+		appendRepoDiffResult(&combined, repo.Name, repo.Dir, &res, &patchBuilder, maxBytes, cfg.skipPatch)
 	}
 
 	slices.SortFunc(combined.Files, func(a, b FileDiffStat) int { return cmp.Compare(a.Path, b.Path) })
@@ -268,6 +268,7 @@ func filterDiffOptsForRepo(repoName string, opts []DiffOption, cfg diffConfig) (
 func appendRepoDiffResult(
 	combined *DiffResult,
 	repoName string,
+	repoDir string,
 	res *DiffResult,
 	patchBuilder *strings.Builder,
 	maxBytes int,
@@ -277,8 +278,18 @@ func appendRepoDiffResult(
 		return
 	}
 	prefix := strings.Trim(filepath.ToSlash(repoName), "/") + "/"
+	fallbackRef := diffResultContentRef(*res)
 	for _, f := range res.Files {
 		prefixed := f
+		if prefixed.RepoDir == "" {
+			prefixed.RepoDir = repoDir
+		}
+		if prefixed.RepoPath == "" {
+			prefixed.RepoPath = f.Path
+		}
+		if prefixed.ContentRef == "" {
+			prefixed.ContentRef = fallbackRef
+		}
 		prefixed.Path = prefix + f.Path
 		if prefixed.PreviousPath != "" {
 			prefixed.PreviousPath = prefix + f.PreviousPath

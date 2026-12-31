@@ -26,6 +26,9 @@ import (
 const (
 	maxCachedCheckoutsPerRepo = 3
 	preparedStageTTL          = 60 * time.Second
+	unusedRepoBucketMaxAge    = 30 * 24 * time.Hour
+	abandonedStagingMaxAge    = 24 * time.Hour
+	abandonedTrashMaxAge      = 10 * time.Minute
 	minGitMajorForWarmCache   = 2
 	minGitMinorForWarmCache   = 20
 )
@@ -140,7 +143,15 @@ type WorktreeCheckoutCache struct {
 	cloneDirFn     func(ctx context.Context, src, dst string) error
 	rewriteIndexFn func(srcIndexPath, dstIndexPath, worktreeDir string, hashLen int) error
 	readTreeFn     func(ctx context.Context, worktreeDir, oldTreeOID, newTreeOID string) error
+	nowFn          func() time.Time
 	populateSync   bool
+}
+
+func (c *WorktreeCheckoutCache) now() time.Time {
+	if c != nil && c.nowFn != nil {
+		return c.nowFn().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func NewWorktreeCheckoutCache(rootDir string) *WorktreeCheckoutCache {
@@ -209,20 +220,12 @@ func (c *WorktreeCheckoutCache) Prune(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	stagingRoot := filepath.Join(c.rootDir, "staging")
-	if entries, err := os.ReadDir(stagingRoot); err == nil {
-		for _, entry := range entries {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			full := filepath.Join(stagingRoot, entry.Name())
-			c.mu.Lock()
-			_, active := c.activeStaging[full]
-			c.mu.Unlock()
-			if !active {
-				_ = os.RemoveAll(full)
-			}
-		}
+	now := c.now()
+	if err := c.sweepAbandonedStaging(ctx, now, 0); err != nil {
+		return err
+	}
+	if err := c.sweepAbandonedTrash(ctx, now); err != nil {
+		return err
 	}
 
 	reposRoot := filepath.Join(c.rootDir, "repos")
@@ -243,6 +246,86 @@ func (c *WorktreeCheckoutCache) Prune(ctx context.Context) error {
 		c.pruneRepoEntries(repoDir.Name())
 	}
 	return nil
+}
+
+func (c *WorktreeCheckoutCache) sweepAbandonedStaging(ctx context.Context, now time.Time, minAge time.Duration) error {
+	stagingRoot := filepath.Join(c.rootDir, "staging")
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return nil
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		full := filepath.Join(stagingRoot, entry.Name())
+		c.mu.Lock()
+		_, active := c.activeStaging[full]
+		c.mu.Unlock()
+		if active {
+			continue
+		}
+		if minAge > 0 {
+			info, err := os.Lstat(full)
+			if err != nil || now.Sub(info.ModTime()) < minAge {
+				continue
+			}
+		}
+		_ = os.RemoveAll(full)
+	}
+	return nil
+}
+
+func (c *WorktreeCheckoutCache) sweepAbandonedTrash(ctx context.Context, now time.Time) error {
+	trashRoot := filepath.Join(c.rootDir, "trash")
+	entries, err := os.ReadDir(trashRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return nil
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		full := filepath.Join(trashRoot, entry.Name())
+		info, err := os.Lstat(full)
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) >= abandonedTrashMaxAge {
+			_ = os.RemoveAll(full)
+		}
+	}
+	return nil
+}
+
+func (c *WorktreeCheckoutCache) pruneDuringBuild(ctx context.Context, activeRepoHash string) {
+	if ctx.Err() != nil {
+		return
+	}
+	now := c.now()
+	_ = c.sweepAbandonedStaging(ctx, now, abandonedStagingMaxAge)
+	_ = c.sweepAbandonedTrash(ctx, now)
+
+	reposRoot := filepath.Join(c.rootDir, "repos")
+	repoDirs, err := os.ReadDir(reposRoot)
+	if err != nil {
+		return
+	}
+	for _, repoDir := range repoDirs {
+		if ctx.Err() != nil {
+			return
+		}
+		if !repoDir.IsDir() || repoDir.Name() == activeRepoHash {
+			continue
+		}
+		c.pruneRepoEntries(repoDir.Name())
+	}
 }
 
 func (c *WorktreeCheckoutCache) Prepare(ctx context.Context, repoDir, worktreePath, baseRefHint string) {
@@ -710,7 +793,7 @@ func (c *WorktreeCheckoutCache) populateEntry(ctx context.Context, repoHash stri
 		return nil
 	})
 
-	now := time.Now().UTC()
+	now := c.now()
 	meta := cacheEntryMeta{
 		RepoCommonDir: outcome.commonDir,
 		Fingerprint:   outcome.fingerprint,
@@ -744,6 +827,7 @@ func (c *WorktreeCheckoutCache) populateEntry(ctx context.Context, repoHash stri
 	released = true
 
 	c.pruneRepoEntries(repoHash)
+	c.pruneDuringBuild(ctx, repoHash)
 	return nil
 }
 
@@ -877,7 +961,7 @@ func (c *WorktreeCheckoutCache) acquireBestEntry(repoHash, fingerprint, targetTr
 	}
 
 	c.inUse[best.dir]++
-	best.meta.LastUsedAt = time.Now().UTC()
+	best.meta.LastUsedAt = c.now()
 	if raw, err := json.Marshal(best.meta); err == nil {
 		_ = os.WriteFile(filepath.Join(best.dir, "meta.json"), raw, 0o644)
 	}
@@ -903,16 +987,25 @@ func (c *WorktreeCheckoutCache) acquireBestEntry(repoHash, fingerprint, targetTr
 }
 
 func (c *WorktreeCheckoutCache) pruneRepoEntries(repoHash string) {
-	entriesRoot := filepath.Join(c.rootDir, "repos", repoHash, "entries")
+	bucketDir := filepath.Join(c.rootDir, "repos", repoHash)
+	entriesRoot := filepath.Join(bucketDir, "entries")
 	dirEntries, err := os.ReadDir(entriesRoot)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			c.maybeRemoveStaleEmptyBucket(repoHash, bucketDir)
+		}
 		return
 	}
 
 	var valid []cacheEntryRecord
 	var toDelete []string
+	var removeBucket bool
+	now := c.now()
 
 	c.mu.Lock()
+	bucketPopulating := c.isRepoPopulatingLocked(repoHash)
+	bucketInUse := false
+
 	for _, de := range dirEntries {
 		entryDir := filepath.Join(entriesRoot, de.Name())
 		if !de.IsDir() {
@@ -922,11 +1015,15 @@ func (c *WorktreeCheckoutCache) pruneRepoEntries(repoHash string) {
 		meta, ok := readValidEntryMeta(entryDir)
 		if !ok {
 			if c.inUse[entryDir] > 0 {
+				bucketInUse = true
 				c.pendingDelete[entryDir] = true
 			} else {
 				toDelete = append(toDelete, entryDir)
 			}
 			continue
+		}
+		if c.inUse[entryDir] > 0 {
+			bucketInUse = true
 		}
 		valid = append(valid, cacheEntryRecord{dir: entryDir, meta: meta})
 	}
@@ -941,7 +1038,26 @@ func (c *WorktreeCheckoutCache) pruneRepoEntries(repoHash string) {
 		return strings.Compare(b.dir, a.dir)
 	})
 
-	if len(valid) > maxCachedCheckoutsPerRepo {
+	switch {
+	case len(valid) == 0:
+		if !bucketInUse && !bucketPopulating {
+			if info, statErr := os.Lstat(bucketDir); statErr == nil && now.Sub(info.ModTime()) >= unusedRepoBucketMaxAge {
+				removeBucket = true
+			}
+		}
+	case isBucketExpired(valid[0].meta, now):
+		if !bucketInUse && !bucketPopulating {
+			removeBucket = true
+		} else {
+			for _, evicted := range valid {
+				if c.inUse[evicted.dir] > 0 {
+					c.pendingDelete[evicted.dir] = true
+				} else {
+					toDelete = append(toDelete, evicted.dir)
+				}
+			}
+		}
+	case len(valid) > maxCachedCheckoutsPerRepo:
 		for _, evicted := range valid[maxCachedCheckoutsPerRepo:] {
 			if c.inUse[evicted.dir] > 0 {
 				c.pendingDelete[evicted.dir] = true
@@ -952,9 +1068,47 @@ func (c *WorktreeCheckoutCache) pruneRepoEntries(repoHash string) {
 	}
 	c.mu.Unlock()
 
+	if removeBucket {
+		_ = os.RemoveAll(bucketDir)
+		return
+	}
 	for _, dir := range toDelete {
 		_ = os.RemoveAll(dir)
 	}
+}
+
+func (c *WorktreeCheckoutCache) maybeRemoveStaleEmptyBucket(repoHash, bucketDir string) {
+	now := c.now()
+	c.mu.Lock()
+	populating := c.isRepoPopulatingLocked(repoHash)
+	c.mu.Unlock()
+	if populating {
+		return
+	}
+	if info, err := os.Lstat(bucketDir); err == nil && now.Sub(info.ModTime()) >= unusedRepoBucketMaxAge {
+		_ = os.RemoveAll(bucketDir)
+	}
+}
+
+func (c *WorktreeCheckoutCache) isRepoPopulatingLocked(repoHash string) bool {
+	prefix := repoHash + ":"
+	for key := range c.populating {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBucketExpired(newest cacheEntryMeta, now time.Time) bool {
+	lastUsed := newest.LastUsedAt
+	if lastUsed.IsZero() {
+		lastUsed = newest.CreatedAt
+	}
+	if lastUsed.IsZero() {
+		return false
+	}
+	return now.Sub(lastUsed) >= unusedRepoBucketMaxAge
 }
 
 func readValidEntryMeta(entryDir string) (cacheEntryMeta, bool) {

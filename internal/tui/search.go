@@ -29,8 +29,33 @@ type searchResult struct {
 	err      error
 }
 
+type pendingThreadFind struct {
+	threadID   domain.ThreadID
+	query      string
+	targetID   string
+	occurrence int
+}
+
 func (m Model) openSearch(query string) (Model, tea.Cmd) {
 	return m.openSwitcher(threadsTab, query)
+}
+
+func (m Model) openFind(query string) (Model, tea.Cmd) {
+	if m.activeThreadID == "" || m.activeProj == nil {
+		return m.openSearch(query)
+	}
+	m.timeline = m.timeline.OpenFind(query)
+	return m, nil
+}
+
+func (m Model) applyPendingFind() Model {
+	if m.pendingFind == nil || m.activeProj == nil || m.activeProj.Thread.ID != m.pendingFind.threadID {
+		return m
+	}
+	pf := *m.pendingFind
+	m.pendingFind = nil
+	m.timeline = m.timeline.OpenFindAt(pf.query, pf.targetID, pf.occurrence)
+	return m
 }
 
 func (m Model) syncSearch() (Model, tea.Cmd) {
@@ -119,10 +144,26 @@ func (m Model) searchNotice() string {
 	if m.searchProject {
 		scope = m.projectTitle(m.activeProjectID())
 	}
-	if len(m.search.page.Matches) == 1 {
-		return "1 match · " + scope
+	var hidden map[domain.ThreadID]struct{}
+	if m.search.input.ThreadID == "" {
+		hidden = m.hiddenThreadIDs()
 	}
-	return fmt.Sprintf("%d matches · %s", len(m.search.page.Matches), scope)
+	visibleCount, hiddenCount := 0, 0
+	for _, hit := range m.search.page.Matches {
+		if _, isHidden := hidden[hit.ThreadID]; isHidden {
+			hiddenCount++
+			continue
+		}
+		visibleCount++
+	}
+	matchLabel := fmt.Sprintf("%d matches", visibleCount)
+	if visibleCount == 1 {
+		matchLabel = "1 match"
+	}
+	if hiddenCount > 0 {
+		return fmt.Sprintf("%s (%d hidden by tag) · %s", matchLabel, hiddenCount, scope)
+	}
+	return matchLabel + " · " + scope
 }
 
 func (m Model) searchThreads() []dialog.Item[intent] {
@@ -157,7 +198,15 @@ func (m Model) searchHits(query string) []dialog.Item[intent] {
 				m = m.popDialog()
 			}
 			next, cmd := m.selectThread(hit.ThreadID)
-			next.jump = hit.MessageID
+			next.pendingFind = &pendingThreadFind{
+				threadID:   hit.ThreadID,
+				query:      query,
+				targetID:   string(hit.MessageID),
+				occurrence: 0,
+			}
+			if next.activeThreadID == hit.ThreadID && next.activeProj != nil {
+				next = next.applyPendingFind()
+			}
 			return next, cmd
 		}
 		items = append(items, item)

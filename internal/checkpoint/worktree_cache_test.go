@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func copyDirForTest(ctx context.Context, src, dst string) error {
@@ -483,6 +484,143 @@ func TestWorktreeCacheRetentionAndPruning(t *testing.T) {
 	}
 	if _, err := os.Stat(staleDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected stale staging dir to be pruned, err=%v", err)
+	}
+}
+
+func TestWorktreeCacheAgeEvictionStagingTrashAndInUseProtection(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	staleRepo := initTestRepo(t)
+	staleDirs, err := resolveRepoDirs(ctx, staleRepo, defaultCommandTimeout)
+	if err != nil {
+		t.Fatalf("resolveRepoDirs(staleRepo): %v", err)
+	}
+	staleHead := strings.TrimSpace(runTestGit(t, staleRepo, "rev-parse", "HEAD"))
+
+	freshRepo := initTestRepo(t)
+	freshDirs, err := resolveRepoDirs(ctx, freshRepo, defaultCommandTimeout)
+	if err != nil {
+		t.Fatalf("resolveRepoDirs(freshRepo): %v", err)
+	}
+	freshHead := strings.TrimSpace(runTestGit(t, freshRepo, "rev-parse", "HEAD"))
+
+	baseNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var currentNow atomic.Int64
+	currentNow.Store(baseNow.UnixNano())
+
+	cache := newTestWorktreeCache(t)
+	cache.nowFn = func() time.Time { return time.Unix(0, currentNow.Load()).UTC() }
+
+	if _, err := CreateWorktree(ctx, staleRepo, staleHead, "feat/stale-seed", filepath.Join(t.TempDir(), "stale-seed"), WithWorktreeCache(cache)); err != nil {
+		t.Fatalf("CreateWorktree(staleRepo): %v", err)
+	}
+	staleBucket := filepath.Join(cache.RootDir(), "repos", repoCacheKey(staleDirs.commonDir))
+	if _, err := os.Stat(staleBucket); err != nil {
+		t.Fatalf("expected staleBucket to exist after seed: %v", err)
+	}
+
+	// Advance clock by 31 days so staleRepo bucket is expired, while freshRepo is brand new.
+	nowAfter31Days := baseNow.Add(31 * 24 * time.Hour)
+	currentNow.Store(nowAfter31Days.UnixNano())
+
+	// Seed staging (24h threshold), trash (10m threshold), and activeStaging before cache build.
+	abandonedStage := filepath.Join(cache.RootDir(), "staging", "abandoned-stage")
+	recentStage := filepath.Join(cache.RootDir(), "staging", "recent-stage")
+	abandonedTrash := filepath.Join(cache.RootDir(), "trash", "abandoned-trash")
+	recentTrash := filepath.Join(cache.RootDir(), "trash", "recent-trash")
+	for _, dir := range []string{abandonedStage, recentStage, abandonedTrash, recentTrash} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	oldStageAt := nowAfter31Days.Add(-(abandonedStagingMaxAge + time.Minute))
+	recentStageAt := nowAfter31Days.Add(-(abandonedStagingMaxAge - time.Hour))
+	oldTrashAt := nowAfter31Days.Add(-(abandonedTrashMaxAge + time.Minute))
+	recentTrashAt := nowAfter31Days.Add(-(abandonedTrashMaxAge - time.Minute))
+	if err := os.Chtimes(abandonedStage, oldStageAt, oldStageAt); err != nil {
+		t.Fatalf("chtimes abandonedStage: %v", err)
+	}
+	if err := os.Chtimes(recentStage, recentStageAt, recentStageAt); err != nil {
+		t.Fatalf("chtimes recentStage: %v", err)
+	}
+	if err := os.Chtimes(abandonedTrash, oldTrashAt, oldTrashAt); err != nil {
+		t.Fatalf("chtimes abandonedTrash: %v", err)
+	}
+	if err := os.Chtimes(recentTrash, recentTrashAt, recentTrashAt); err != nil {
+		t.Fatalf("chtimes recentTrash: %v", err)
+	}
+
+	activeStage, err := cache.allocateStagingDir("active")
+	if err != nil {
+		t.Fatalf("allocateStagingDir: %v", err)
+	}
+	defer cache.releaseStagingDir(activeStage)
+	if err := os.Chtimes(activeStage, oldStageAt, oldStageAt); err != nil {
+		t.Fatalf("chtimes activeStage: %v", err)
+	}
+
+	if _, err := CreateWorktree(ctx, freshRepo, freshHead, "feat/fresh-seed", filepath.Join(t.TempDir(), "fresh-seed"), WithWorktreeCache(cache)); err != nil {
+		t.Fatalf("CreateWorktree(freshRepo): %v", err)
+	}
+	// Cache build for freshRepo should have evicted the 31-day-old staleRepo bucket, >24h staging, and >10m trash without an explicit Prune call.
+	if _, err := os.Stat(staleBucket); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected 31-day idle repo bucket to be evicted during cache build, err=%v", err)
+	}
+	freshBucket := filepath.Join(cache.RootDir(), "repos", repoCacheKey(freshDirs.commonDir))
+	if _, err := os.Stat(freshBucket); err != nil {
+		t.Fatalf("expected freshBucket to remain after build maintenance: %v", err)
+	}
+	if _, err := os.Stat(abandonedStage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected abandoned staging dir (>24h) to be removed during build, err=%v", err)
+	}
+	if _, err := os.Stat(recentStage); err != nil {
+		t.Fatalf("expected recent staging dir (<24h) to be preserved during build, err=%v", err)
+	}
+	if _, err := os.Stat(activeStage); err != nil {
+		t.Fatalf("expected active staging dir to be preserved even when old, err=%v", err)
+	}
+	if _, err := os.Stat(abandonedTrash); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected abandoned trash dir (>10m) to be removed during build, err=%v", err)
+	}
+	if _, err := os.Stat(recentTrash); err != nil {
+		t.Fatalf("expected recent trash dir (<10m) to be preserved during build, err=%v", err)
+	}
+
+	if err := cache.Prune(ctx); err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if _, err := os.Stat(activeStage); err != nil {
+		t.Fatalf("expected active staging dir to be preserved during Prune, err=%v", err)
+	}
+	if _, err := os.Stat(recentTrash); err != nil {
+		t.Fatalf("expected recent trash dir (<10m) to be preserved during Prune, err=%v", err)
+	}
+
+	// Verify in-use entry is preserved during 30-day bucket eviction until released.
+	freshTree, err := resolveTreeOID(ctx, freshRepo, freshHead)
+	if err != nil {
+		t.Fatalf("resolveTreeOID: %v", err)
+	}
+	fp, _, safe, err := computeCheckoutFingerprint(ctx, freshRepo, freshDirs.commonDir, freshTree)
+	if err != nil || !safe {
+		t.Fatalf("computeCheckoutFingerprint: safe=%v err=%v", safe, err)
+	}
+	entry, release, ok := cache.acquireBestEntry(repoCacheKey(freshDirs.commonDir), fp, freshTree)
+	if !ok {
+		t.Fatalf("expected to acquire cached entry for freshRepo")
+	}
+
+	currentNow.Store(nowAfter31Days.Add(31 * 24 * time.Hour).UnixNano())
+	if err := cache.Prune(ctx); err != nil {
+		t.Fatalf("Prune while inUse: %v", err)
+	}
+	if _, err := os.Stat(entry.dir); err != nil {
+		t.Fatalf("expected in-use cache entry to be preserved during prune, err=%v", err)
+	}
+	release()
+	if _, err := os.Stat(entry.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected pendingDelete entry to be removed on release, err=%v", err)
 	}
 }
 

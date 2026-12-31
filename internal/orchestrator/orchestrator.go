@@ -17,27 +17,30 @@ import (
 )
 
 type EngineConfig struct {
-	Store                *store.Store
-	Registry             *provider.Registry
-	Checkpoints          *checkpoint.Store
-	WorktreeCache        *checkpoint.WorktreeCheckoutCache
-	WorkerCount          int
-	WorkerPollInterval   time.Duration
-	DisableCheckpoints   bool
-	MaxHandoffChars      int
-	HandoffTokenCap      func() int
-	Clock                func() time.Time
-	StallTimeout         time.Duration
-	ProviderSetupTimeout time.Duration
-	InterruptTimeout     time.Duration
-	Attachments          AttachmentRemover
-	Tools                ToolGateway
-	TextGen              TitleTextGenerator
-	GlobalHooks          func() []config.HookConfig
-	SessionEnv           SessionEnvResolver
-	PermissionRules      PermissionRuleManager
-	MaxRuntimeMode       domain.RuntimeMode
-	TraceRecorder        trace.Recorder
+	Store                       *store.Store
+	Registry                    *provider.Registry
+	Checkpoints                 *checkpoint.Store
+	WorktreeCache               *checkpoint.WorktreeCheckoutCache
+	WorkerCount                 int
+	WorkerPollInterval          time.Duration
+	DisableCheckpoints          bool
+	MaxHandoffChars             int
+	HandoffTokenCap             func() int
+	CompactionConfig            func() config.CompactionConfig
+	MaxBackgroundCompactions    int
+	BackgroundCompactionTimeout time.Duration
+	Clock                       func() time.Time
+	StallTimeout                time.Duration
+	ProviderSetupTimeout        time.Duration
+	InterruptTimeout            time.Duration
+	Attachments                 AttachmentRemover
+	Tools                       ToolGateway
+	TextGen                     TitleTextGenerator
+	GlobalHooks                 func() []config.HookConfig
+	SessionEnv                  SessionEnvResolver
+	PermissionRules             PermissionRuleManager
+	MaxRuntimeMode              domain.RuntimeMode
+	TraceRecorder               trace.Recorder
 }
 
 type Engine struct {
@@ -54,6 +57,8 @@ type Engine struct {
 
 	sessions     *SessionManager
 	worker       *EffectWorker
+	pacer        *delegationPacer
+	bgCompaction *backgroundCompactionCoordinator
 	stallTimeout time.Duration
 
 	health context.Context
@@ -109,6 +114,20 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 	}
 	e.sessions = newSessionManager(e, cfg.Tools, cfg.SessionEnv)
 	e.worker = newEffectWorker(e, cfg.WorkerCount, cfg.WorkerPollInterval, cfg.TraceRecorder)
+	e.pacer = newDelegationPacer(cfg.Registry, defaultPacerConfig(), e.worker.ExpediteThread)
+	e.worker.pacer = e.pacer
+	e.bgCompaction = newBackgroundCompactionCoordinator(
+		cfg.Registry,
+		func(ctx context.Context, proj domain.ThreadProjection) (string, error) {
+			return e.Workspaces.resolveThreadCwd(ctx, proj)
+		},
+		cfg.SessionEnv,
+		cfg.CompactionConfig,
+		e.engineContext,
+		clock,
+		cfg.MaxBackgroundCompactions,
+		cfg.BackgroundCompactionTimeout,
+	)
 	leases := newWorkspaceLeases(e.worker.Wake)
 	e.Projects = Projects{
 		commandExecutor: e.commandExecutor,
@@ -118,6 +137,7 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		health:          e.health,
 		registry:        cfg.Registry,
 		sessions:        e.sessions,
+		pacer:           e.pacer,
 		textGen:         cfg.TextGen,
 	}
 	e.Runs = Runs{
@@ -130,9 +150,11 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		workspacesService:        &e.Workspaces,
 		interruptTimeout:         interruptTimeout,
 		leases:                   leases,
+		pacer:                    e.pacer,
 		recordPersistenceFailure: e.recordPersistenceFailure,
 		registry:                 cfg.Registry,
 		sessions:                 e.sessions,
+		bgCompaction:             e.bgCompaction,
 		setupTimeout:             setupTimeout,
 		worker:                   e.worker,
 	}
@@ -197,12 +219,15 @@ func NewEngine(cfg EngineConfig) (*Engine, error) {
 		secretWaiters:      make(map[domain.RuntimeRequestID]chan SecretResponse),
 		approvalWaiters:    make(map[domain.RuntimeRequestID]chan ToolApprovalResponse),
 		sessions:           e.sessions,
+		pacer:              e.pacer,
+		bgCompaction:       e.bgCompaction,
 		setupTimeout:       setupTimeout,
 		permissionRules:    cfg.PermissionRules,
 	}
 	e.commandExecutor.cancelStart = e.worker.CancelInFlightStart
 	e.commandExecutor.respondSecret = e.Runtime.RespondSecretRequest
 	e.commandExecutor.respondApproval = e.Runtime.RespondToolApproval
+	e.commandExecutor.invalidateCompaction = e.bgCompaction.Invalidate
 	e.sink.SetWakeCallback(e.worker.Wake)
 	return e, nil
 }
@@ -217,6 +242,13 @@ func (e *Engine) recoveredAtTime() time.Time {
 	e.lifecycleMu.RLock()
 	defer e.lifecycleMu.RUnlock()
 	return e.recoveredAt
+}
+
+func (e *Engine) HasActiveProvider(id domain.ProviderInstanceID, driver domain.ProviderDriverKind) bool {
+	if e == nil || e.sessions == nil {
+		return false
+	}
+	return e.sessions.HasActiveProvider(id, driver)
 }
 
 func (e *Engine) Start(ctx context.Context) (RecoverySummary, error) {
@@ -258,6 +290,7 @@ func (e *Engine) Close(ctx context.Context) error {
 	e.lifecycleMu.Unlock()
 
 	e.worker.Stop()
+	e.bgCompaction.Close()
 	e.Workspaces.stopAllBackgroundProcesses()
 	e.sessions.CloseAll(ctx)
 	if cancel != nil {

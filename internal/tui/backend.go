@@ -30,6 +30,7 @@ const (
 	EventShellUpdated     EventType = "shell.updated"
 	EventWorkflowUpdated  EventType = "workflow.updated"
 	EventVCSUpdated       EventType = "vcs.updated"
+	EventTerminalUpdated  EventType = "terminal.updated"
 	EventNotice           EventType = "notice"
 	EventResync           EventType = "resync"
 	EventConnectionStatus EventType = "connection.status"
@@ -79,6 +80,8 @@ type Event struct {
 	Workflow        *WorkflowOverview              `json:",omitempty"`
 	Workdir         string                         `json:",omitempty"`
 	GitStatus       *checkpoint.WorkspaceGitStatus `json:",omitempty"`
+	Terminal        *domain.TerminalEvent          `json:",omitempty"`
+	VCSSyncError    string                         `json:",omitempty"`
 	DomainEvents    []domain.DomainEvent           `json:",omitempty"`
 	Message         string                         `json:",omitempty"`
 	Err             error                          `json:",omitempty"`
@@ -250,24 +253,33 @@ type DoctorGitStatus struct {
 }
 
 type DoctorProviderSummary struct {
-	InstanceID     domain.ProviderInstanceID `json:"instanceId"`
-	Driver         domain.ProviderDriverKind `json:"driver"`
-	DisplayName    string                    `json:"displayName"`
-	Enabled        bool                      `json:"enabled"`
-	Installed      bool                      `json:"installed"`
-	Available      bool                      `json:"available"`
-	Version        string                    `json:"version,omitempty"`
-	ExecutablePath string                    `json:"executablePath,omitempty"`
-	Error          string                    `json:"error,omitempty"`
+	InstanceID         domain.ProviderInstanceID    `json:"instanceId"`
+	Driver             domain.ProviderDriverKind    `json:"driver"`
+	DisplayName        string                       `json:"displayName"`
+	Enabled            bool                         `json:"enabled"`
+	Installed          bool                         `json:"installed"`
+	Available          bool                         `json:"available"`
+	Version            string                       `json:"version,omitempty"`
+	Compatibility      provider.CompatibilityStatus `json:"compatibility,omitempty"`
+	PolicyDetail       string                       `json:"policyDetail,omitempty"`
+	Remediation        string                       `json:"remediation,omitempty"`
+	PackageManagerHint string                       `json:"packageManagerHint,omitempty"`
+	ExecutablePath     string                       `json:"executablePath,omitempty"`
+	Error              string                       `json:"error,omitempty"`
 }
 
 type DoctorFixSummary struct {
-	Applied              bool  `json:"applied"`
-	Vacuumed             bool  `json:"vacuumed"`
-	PrunedOutboxRows     int64 `json:"prunedOutboxRows"`
-	PrunedCheckpointRefs int   `json:"prunedCheckpointRefs"`
-	PrunedWorktreeRepos  int   `json:"prunedWorktreeRepos"`
-	PrunedAttachments    int   `json:"prunedAttachments,omitempty"`
+	Applied                 bool  `json:"applied"`
+	Vacuumed                bool  `json:"vacuumed"`
+	PagesReclaimed          int64 `json:"pagesReclaimed,omitempty"`
+	DeferredByWAL           bool  `json:"deferredByWal,omitempty"`
+	OfflineCompactionNeeded bool  `json:"offlineCompactionNeeded,omitempty"`
+	PrunedOutboxRows        int64 `json:"prunedOutboxRows"`
+	PrunedCheckpointRefs    int   `json:"prunedCheckpointRefs"`
+	PrunedWorktreeRepos     int   `json:"prunedWorktreeRepos"`
+	PrunedAttachments       int   `json:"prunedAttachments,omitempty"`
+	CleanedOrphanWorktrees  int   `json:"cleanedOrphanWorktrees,omitempty"`
+	SkippedOrphanWorktrees  int   `json:"skippedOrphanWorktrees,omitempty"`
 }
 
 type TriageBundle struct {
@@ -308,39 +320,117 @@ type DoctorPruneSummary struct {
 	PrunedToolItems  int       `json:"prunedToolItems"`
 	PrunedEvents     int       `json:"prunedEvents"`
 	BytesSaved       int64     `json:"bytesSaved"`
+	AutoVacuum       string    `json:"autoVacuum,omitempty"`
+	FreelistBytes    int64     `json:"freelistBytes,omitempty"`
+	WALSizeBytes     int64     `json:"walSizeBytes,omitempty"`
+	PagesReclaimed   int64     `json:"pagesReclaimed,omitempty"`
+	DeferredByWAL    bool      `json:"deferredByWal,omitempty"`
+}
+
+type DoctorTailscaleServeStatus struct {
+	Enabled       bool      `json:"enabled"`
+	Status        string    `json:"status,omitempty"`
+	PublicURL     string    `json:"publicUrl,omitempty"`
+	ServePort     int       `json:"servePort,omitempty"`
+	RouteHolder   string    `json:"routeHolder,omitempty"`
+	LastCheckAt   time.Time `json:"lastCheckAt,omitzero"`
+	LastHealthyAt time.Time `json:"lastHealthyAt,omitzero"`
+	LastError     string    `json:"lastError,omitempty"`
+	LastErrorCode string    `json:"lastErrorCode,omitempty"`
+}
+
+type DoctorOrphanWorktree struct {
+	Path    string `json:"path"`
+	Cleaned bool   `json:"cleaned"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+type DoctorWorktreeCleanupSummary struct {
+	RanAt          time.Time              `json:"ranAt,omitempty"`
+	Evaluated      int                    `json:"evaluated"`
+	Enqueued       int                    `json:"enqueued"`
+	PrunedRepos    int                    `json:"prunedRepos"`
+	OrphansFound   int                    `json:"orphansFound,omitempty"`
+	OrphansCleaned int                    `json:"orphansCleaned,omitempty"`
+	Orphans        []DoctorOrphanWorktree `json:"orphans,omitempty"`
+}
+
+type DoctorVCSRepoHealth struct {
+	RepoRoot           string    `json:"repoRoot"`
+	Workdirs           []string  `json:"workdirs,omitempty"`
+	LastFetchAttemptAt time.Time `json:"lastFetchAttemptAt,omitzero"`
+	LastFetchSuccessAt time.Time `json:"lastFetchSuccessAt,omitzero"`
+	FailureStreak      int       `json:"failureStreak"`
+	LastFetchError     string    `json:"lastFetchError,omitempty"`
+	LastAutoPullAt     time.Time `json:"lastAutoPullAt,omitzero"`
+	LastAutoPullError  string    `json:"lastAutoPullError,omitempty"`
+	LastAutoPullSkip   string    `json:"lastAutoPullSkip,omitempty"`
+}
+
+type DoctorVCSStatus struct {
+	FetchIntervalSeconds int                   `json:"fetchIntervalSeconds"`
+	Enabled              bool                  `json:"enabled"`
+	WatchedWorkspaces    int                   `json:"watchedWorkspaces"`
+	TrackedRepos         int                   `json:"trackedRepos"`
+	FailingRepos         int                   `json:"failingRepos"`
+	Repos                []DoctorVCSRepoHealth `json:"repos"`
 }
 
 type DoctorReport struct {
-	HomeDir              string                     `json:"homeDir"`
-	ConfigPath           string                     `json:"configPath"`
-	DBPath               string                     `json:"dbPath"`
-	DBSizeBytes          int64                      `json:"dbSizeBytes"`
-	IntegrityCheck       string                     `json:"integrityCheck"`
-	Healthy              bool                       `json:"healthy"`
-	HealthIssues         []string                   `json:"healthIssues,omitempty"`
-	Git                  DoctorGitStatus            `json:"git"`
-	Providers            []DoctorProviderSummary    `json:"providers"`
-	ProjectCount         int                        `json:"projectCount"`
-	ThreadCount          int                        `json:"threadCount"`
-	ArchivedThreadCount  int                        `json:"archivedThreadCount"`
-	DeletedThreadCount   int                        `json:"deletedThreadCount"`
-	EventCount           int64                      `json:"eventCount"`
-	ReceiptCount         int64                      `json:"receiptCount"`
-	OutboxCounts         map[string]int64           `json:"outboxCounts"`
-	WorkflowRunCount     int64                      `json:"workflowRunCount"`
-	PendingWorkflowAsks  int64                      `json:"pendingWorkflowAsks"`
-	OrphanCheckpointRefs []OrphanCheckpointRef      `json:"orphanCheckpointRefs"`
-	OrphanAttachments    []string                   `json:"orphanAttachments,omitempty"`
-	Host                 DoctorHostHealth           `json:"host"`
-	Processes            service.ProcessDiagnostics `json:"processes"`
-	LastPrune            *DoctorPruneSummary        `json:"lastPrune,omitempty"`
-	Fix                  DoctorFixSummary           `json:"fix"`
+	HomeDir                 string                        `json:"homeDir"`
+	ConfigPath              string                        `json:"configPath"`
+	DBPath                  string                        `json:"dbPath"`
+	DBSizeBytes             int64                         `json:"dbSizeBytes"`
+	AutoVacuum              string                        `json:"autoVacuum,omitempty"`
+	FreelistBytes           int64                         `json:"freelistBytes,omitempty"`
+	WALSizeBytes            int64                         `json:"walSizeBytes,omitempty"`
+	OfflineCompactionNeeded bool                          `json:"offlineCompactionNeeded,omitempty"`
+	IntegrityCheck          string                        `json:"integrityCheck"`
+	Healthy                 bool                          `json:"healthy"`
+	HealthIssues            []string                      `json:"healthIssues,omitempty"`
+	Git                     DoctorGitStatus               `json:"git"`
+	TailscaleServe          *DoctorTailscaleServeStatus   `json:"tailscaleServe,omitempty"`
+	VCS                     DoctorVCSStatus               `json:"vcs"`
+	Providers               []DoctorProviderSummary       `json:"providers"`
+	ProjectCount            int                           `json:"projectCount"`
+	ThreadCount             int                           `json:"threadCount"`
+	ArchivedThreadCount     int                           `json:"archivedThreadCount"`
+	DeletedThreadCount      int                           `json:"deletedThreadCount"`
+	EventCount              int64                         `json:"eventCount"`
+	ReceiptCount            int64                         `json:"receiptCount"`
+	OutboxCounts            map[string]int64              `json:"outboxCounts"`
+	WorkflowRunCount        int64                         `json:"workflowRunCount"`
+	PendingWorkflowAsks     int64                         `json:"pendingWorkflowAsks"`
+	OrphanCheckpointRefs    []OrphanCheckpointRef         `json:"orphanCheckpointRefs"`
+	OrphanAttachments       []string                      `json:"orphanAttachments,omitempty"`
+	Host                    DoctorHostHealth              `json:"host"`
+	Processes               service.ProcessDiagnostics    `json:"processes"`
+	LastPrune               *DoctorPruneSummary           `json:"lastPrune,omitempty"`
+	LastWorktreeCleanup     *DoctorWorktreeCleanupSummary `json:"lastWorktreeCleanup,omitempty"`
+	Fix                     DoctorFixSummary              `json:"fix"`
+}
+
+type WorkspaceHealthStatus string
+
+const (
+	WorkspaceHealthUnknown   WorkspaceHealthStatus = ""
+	WorkspaceHealthReachable WorkspaceHealthStatus = "reachable"
+	WorkspaceHealthMissing   WorkspaceHealthStatus = "missing"
+)
+
+type ProjectShowResult struct {
+	Project              domain.Project
+	WorkspaceHealth      WorkspaceHealthStatus
+	MissingWorkspacePath string
+	WorkspaceHealthError string
 }
 
 type Backend interface {
 	WorkspaceOperations
 	LoadSnapshot(ctx context.Context) (domain.ShellSnapshot, error)
 	AddProject(ctx context.Context, path string) (domain.Project, error)
+	ShowProject(ctx context.Context, projectID domain.ProjectID) (ProjectShowResult, error)
+	RelocateProject(ctx context.Context, input orchestrator.RelocateProjectInput) (ProjectShowResult, error)
 	GetThread(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, error)
 	CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error)
 	MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error
@@ -379,7 +469,7 @@ type Backend interface {
 	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)
 	PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error)
 	AuthenticateProvider(ctx context.Context, id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
-	LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.ProbeResult, error)
+	LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error)
 
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)
 	ListWorkflowDefs(ctx context.Context, projectID domain.ProjectID) ([]WorkflowDefinition, error)
@@ -395,6 +485,12 @@ type Backend interface {
 	ResetProjectToolApprovals(ctx context.Context, projectID domain.ProjectID, providerID domain.ProviderInstanceID) (int64, error)
 
 	ListPeerLinks(ctx context.Context, probe bool) ([]domain.PeerLink, error)
+
+	ListTerminals(ctx context.Context, threadID domain.ThreadID) ([]domain.TerminalSession, error)
+	OpenTerminal(ctx context.Context, in domain.TerminalOpenInput) (domain.TerminalSnapshot, error)
+	WriteTerminal(ctx context.Context, in domain.TerminalWriteInput) error
+	ResizeTerminal(ctx context.Context, in domain.TerminalResizeInput) error
+	CloseTerminal(ctx context.Context, in domain.TerminalCloseInput) error
 
 	// The returned unsubscribe function must be safe to call multiple times.
 	Subscribe(ctx context.Context) (<-chan Event, func(), error)

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -25,13 +26,14 @@ type clientSpec struct {
 }
 
 type rpcClient struct {
-	proc    *provider.LineProcess
-	pending provider.PendingCalls[rpcResponse]
-	onEvent func(rpcEnvelope)
-	onExit  func(error)
+	proc       *provider.LineProcess
+	pending    provider.PendingCalls[rpcResponse]
+	onEvent    func(rpcEnvelope)
+	onExit     func(*rpcClient, error)
+	superseded atomic.Bool
 }
 
-func spawnClient(ctx context.Context, spec clientSpec, onEvent func(rpcEnvelope), onExit func(error)) (*rpcClient, error) {
+func spawnClient(ctx context.Context, spec clientSpec, onEvent func(rpcEnvelope), onExit func(*rpcClient, error)) (*rpcClient, error) {
 	c := &rpcClient{
 		onEvent: onEvent,
 		onExit:  onExit,
@@ -59,7 +61,7 @@ func spawnClient(ctx context.Context, spec clientSpec, onEvent func(rpcEnvelope)
 		},
 		OnFinishAfter: func(exitErr error) {
 			if c.onExit != nil {
-				c.onExit(exitErr)
+				c.onExit(c, exitErr)
 			}
 		},
 	})

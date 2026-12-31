@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -18,6 +20,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/provider"
 )
 
 func buildTestTarGz(t *testing.T, name, body string) []byte {
@@ -381,10 +384,10 @@ done
 
 	if _, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
 		ProviderInstanceID: "claude",
-		NativeSessionID:    "native-1",
+		NativeSessionID:    "nonexistent-claude-sess",
 		Project:            string(proj.ID),
-	}); err == nil || !strings.Contains(err.Error(), "not an ACP provider") {
-		t.Fatalf("expected non-ACP provider rejection, got %v", err)
+	}); err == nil || !errors.Is(err, provider.ErrNativeSessionNotFound) {
+		t.Fatalf("expected ErrNativeSessionNotFound for missing claude transcript, got %v", err)
 	}
 
 	if _, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
@@ -432,4 +435,178 @@ done
 	if replayed.Thread.ID != imported.Thread.ID {
 		t.Fatalf("expected idempotent replay to return thread %s, got %s", imported.Thread.ID, replayed.Thread.ID)
 	}
+}
+
+func TestListAndImportNativeSessionsMultiProvider(t *testing.T) {
+	gitPath, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("find git: %v", err)
+	}
+	binDir := t.TempDir()
+	if err := os.Symlink(gitPath, filepath.Join(binDir, filepath.Base(gitPath))); err != nil {
+		t.Fatalf("symlink git: %v", err)
+	}
+	t.Setenv("PATH", binDir)
+
+	home := t.TempDir()
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+			"GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_CONFIG_SYSTEM=/dev/null",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	subDir := filepath.Join(repoDir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir sub: %v", err)
+	}
+
+	claudeDir := t.TempDir()
+	claudeSlug := filepath.Join(claudeDir, "projects", "-demo")
+	if err := os.MkdirAll(claudeSlug, 0o755); err != nil {
+		t.Fatalf("mkdir claude slug: %v", err)
+	}
+	claudeFile := filepath.Join(claudeSlug, "claude-s1.jsonl")
+	claudeInitial := `{"type":"user","sessionId":"claude-s1","cwd":` + jsonQuote(subDir) + `,"timestamp":"2026-05-01T10:00:00Z","message":{"role":"user","content":"Audit auth flow"}}` + "\n" +
+		`{"type":"assistant","sessionId":"claude-s1","cwd":` + jsonQuote(subDir) + `,"timestamp":"2026-05-01T10:00:10Z","message":{"role":"assistant","content":[{"type":"text","text":"Auth flow looks clean."}]}}` + "\n"
+	if err := os.WriteFile(claudeFile, []byte(claudeInitial), 0o600); err != nil {
+		t.Fatalf("write claude file: %v", err)
+	}
+
+	codexDir := t.TempDir()
+	codexDay := filepath.Join(codexDir, "sessions", "2026", "05", "02")
+	if err := os.MkdirAll(codexDay, 0o755); err != nil {
+		t.Fatalf("mkdir codex day: %v", err)
+	}
+	codexFile := filepath.Join(codexDay, "rollout-codex-s1.jsonl")
+	codexBody := `{"timestamp":"2026-05-02T11:00:00Z","type":"session_meta","payload":{"id":"codex-s1","cwd":` + jsonQuote(repoDir) + `}}` + "\n" +
+		`{"timestamp":"2026-05-02T11:00:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Add codex tests"}]}}` + "\n" +
+		`{"timestamp":"2026-05-02T11:00:15Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Added codex tests."}]}}` + "\n"
+	if err := os.WriteFile(codexFile, []byte(codexBody), 0o600); err != nil {
+		t.Fatalf("write codex file: %v", err)
+	}
+
+	piDir := t.TempDir()
+	piSub := filepath.Join(piDir, "sessions", "demo")
+	if err := os.MkdirAll(piSub, 0o755); err != nil {
+		t.Fatalf("mkdir pi sessions: %v", err)
+	}
+	piFile := filepath.Join(piSub, "2026-05-03_pi-s1.jsonl")
+	piBody := `{"type":"session","version":3,"id":"pi-s1","timestamp":"2026-05-03T12:00:00Z","cwd":` + jsonQuote(repoDir) + `}` + "\n" +
+		`{"type":"message","id":"m1","timestamp":"2026-05-03T12:00:05Z","message":{"role":"user","content":"Review pi parser"}}` + "\n" +
+		`{"type":"message","id":"m2","parentId":"m1","timestamp":"2026-05-03T12:00:15Z","message":{"role":"assistant","content":"Pi parser reviewed."}}` + "\n"
+	if err := os.WriteFile(piFile, []byte(piBody), 0o600); err != nil {
+		t.Fatalf("write pi file: %v", err)
+	}
+
+	cfg := config.DefaultConfig(home)
+	claudeCfg := cfg.Providers["claude"]
+	claudeCfg.ConfigDir = claudeDir
+	cfg.Providers["claude"] = claudeCfg
+	codexCfg := cfg.Providers["codex"]
+	codexCfg.ConfigDir = codexDir
+	cfg.Providers["codex"] = codexCfg
+	cfg.Providers["pi"] = config.ProviderInstanceConfig{
+		Driver:      domain.DriverPi,
+		DisplayName: "Pi",
+		Command:     "pi",
+		ConfigDir:   piDir,
+	}
+
+	a, err := Open(t.Context(), WithHomeDir(home), WithConfig(cfg), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = a.Close(t.Context()) })
+
+	proj, _, err := a.EnsureProject(t.Context(), repoDir)
+	if err != nil {
+		t.Fatalf("EnsureProject: %v", err)
+	}
+
+	listed, err := a.ListNativeSessions(t.Context(), ListNativeSessionsInput{})
+	if err != nil {
+		t.Fatalf("ListNativeSessions (cross-provider): %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 sessions across claude/codex/pi, got %d: %+v", len(listed), listed)
+	}
+	for _, s := range listed {
+		if s.ProjectID != proj.ID {
+			t.Fatalf("session %s (%s) ProjectID = %q, want %q", s.SessionID, s.ProviderInstanceID, s.ProjectID, proj.ID)
+		}
+		if s.GitRoot != proj.WorkspaceRoot {
+			t.Fatalf("session %s GitRoot = %q, want %q", s.SessionID, s.GitRoot, proj.WorkspaceRoot)
+		}
+	}
+
+	importedClaude, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "claude",
+		NativeSessionID:    "claude-s1",
+	})
+	if err != nil {
+		t.Fatalf("ImportNativeSession(claude): %v", err)
+	}
+	if importedClaude.Thread.ProjectID != proj.ID || len(importedClaude.Messages) != 2 {
+		t.Fatalf("unexpected imported claude thread: project=%s msgs=%d", importedClaude.Thread.ProjectID, len(importedClaude.Messages))
+	}
+
+	claudeUpdated := claudeInitial +
+		`{"type":"user","sessionId":"claude-s1","cwd":` + jsonQuote(subDir) + `,"timestamp":"2026-05-01T10:05:00Z","message":{"role":"user","content":"Follow up in CLI"}}` + "\n"
+	if err := os.WriteFile(claudeFile, []byte(claudeUpdated), 0o600); err != nil {
+		t.Fatalf("append claude turn: %v", err)
+	}
+	reimportedClaude, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "claude",
+		NativeSessionID:    "claude-s1",
+	})
+	if err != nil {
+		t.Fatalf("re-import claude: %v", err)
+	}
+	if reimportedClaude.Thread.ID != importedClaude.Thread.ID || len(reimportedClaude.Messages) != 3 {
+		t.Fatalf("expected incremental append on thread %s with 3 messages, got id=%s msgs=%d", importedClaude.Thread.ID, reimportedClaude.Thread.ID, len(reimportedClaude.Messages))
+	}
+
+	importedCodex, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "codex",
+		NativeSessionID:    "codex-s1",
+	})
+	if err != nil {
+		t.Fatalf("ImportNativeSession(codex): %v", err)
+	}
+	if importedCodex.Thread.ProjectID != proj.ID || len(importedCodex.Messages) != 2 {
+		t.Fatalf("unexpected imported codex thread: project=%s msgs=%d", importedCodex.Thread.ProjectID, len(importedCodex.Messages))
+	}
+
+	importedPi, err := a.ImportNativeSession(t.Context(), ImportNativeSessionInput{
+		ProviderInstanceID: "pi",
+		NativeSessionID:    "pi-s1",
+	})
+	if err != nil {
+		t.Fatalf("ImportNativeSession(pi): %v", err)
+	}
+	if importedPi.Thread.ProjectID != proj.ID || len(importedPi.Messages) != 2 {
+		t.Fatalf("unexpected imported pi thread: project=%s msgs=%d", importedPi.Thread.ProjectID, len(importedPi.Messages))
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

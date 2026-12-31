@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -22,6 +23,9 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 
 	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
+		if startRunID != "" {
+			w.pacer.RemoveWaiter(startRunID)
+		}
 		return err
 	}
 	if eff.Request.RunID == nil {
@@ -29,16 +33,22 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	}
 	run := findRun(&proj, *eff.Request.RunID)
 	if run == nil || domain.IsRunTerminal(run.Status) {
+		w.pacer.RemoveWaiter(*eff.Request.RunID)
 		return nil
 	}
 	if interruptRequested(&proj, run.ID) {
+		w.pacer.RemoveWaiter(run.ID)
 		return w.settleCancelledStart(ctx, eff, run.ID)
 	}
 	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return err
 	}
-	if err := CheckWorkspaceReachable(cwd); err != nil {
+	targetKind := WorkspaceTargetProjectRoot
+	if strings.TrimSpace(proj.Thread.WorktreePath) != "" {
+		targetKind = WorkspaceTargetWorktree
+	}
+	if err := CheckWorkspaceReachableFor(cwd, proj.Thread.ProjectID, targetKind); err != nil {
 		return err
 	}
 	releaseLease, acquired := w.leases.TryAcquireShared(cwd)
@@ -76,6 +86,42 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if err != nil {
 		return err
 	}
+	isDelegated := proj.Thread.Lineage.IsDelegatedTask()
+	var launchReq delegatedLaunchRequest
+	if isDelegated {
+		var parentID domain.ThreadID
+		if proj.Thread.Lineage.ParentThreadID != nil {
+			parentID = *proj.Thread.Lineage.ParentThreadID
+		}
+		launchReq = delegatedLaunchRequest{
+			RunID:          run.ID,
+			ThreadID:       proj.Thread.ID,
+			ParentThreadID: parentID,
+		}
+		if err := w.pacer.TryAcquireDelegated(modelSel.InstanceID, launchReq, w.now()); err != nil {
+			return err
+		}
+	} else {
+		w.pacer.AcquireForeground(modelSel.InstanceID, run.ID, w.now())
+	}
+	slotHeld := true
+	defer func() {
+		if slotHeld {
+			w.pacer.ReleaseRun(run.ID)
+		}
+	}()
+	handleStartPressure := func(startErr error) error {
+		sig, ok := classifyProviderError(startErr, w.now())
+		if !ok {
+			return startErr
+		}
+		if isDelegated {
+			slotHeld = false
+			return w.pacer.DeferAfterStartPressure(modelSel.InstanceID, launchReq, sig, startErr, w.now())
+		}
+		w.pacer.RecordPressure(modelSel.InstanceID, sig, w.now())
+		return startErr
+	}
 	effectiveRuntime := effectiveRunRuntimeMode(proj.Thread.RuntimeMode, run.RuntimeMode)
 	effectiveInteraction := effectiveRunInteractionMode(proj.Thread.InteractionMode, run.InteractionMode)
 	if run.RuntimeMode == nil {
@@ -111,7 +157,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			return settleErr
 		}
-		return err
+		return handleStartPressure(err)
 	}
 
 	prepared, found, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
@@ -183,7 +229,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 			return settleErr
 		}
 		if rolledOver || run.IsScheduledSession() || userMsg.IsSlashCommand() || !provider.IsContextOverflowError(err) {
-			return err
+			return handleStartPressure(err)
 		}
 		rolledOver = true
 		nextAttemptID, nextNodeID, rbErr := w.rolloverConversationForRetry(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID)
@@ -215,7 +261,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 				_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 				return settleErr
 			}
-			return prepErr
+			return handleStartPressure(prepErr)
 		}
 		prepared, ok, getErr = w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 		if getErr != nil {
@@ -254,9 +300,10 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 				_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 				return settleErr
 			}
-			return retryErr
+			return handleStartPressure(retryErr)
 		}
 	}
+	slotHeld = false
 	if len(deliveries) == 0 && !restarted {
 		return nil
 	}
@@ -309,7 +356,19 @@ func (w *Runs) prepareTurnSession(
 	} else if fresh || ((current == nil || returning) && pendingContext(proj) != nil) {
 		existing = nil
 	}
+	if fresh || userMsg.IsCompactCommand() {
+		w.bgCompaction.Invalidate(proj.Thread.ID)
+	}
 	rolledOver := countAttemptsForRun(proj, run.ID) > 1
+	if existing != nil && !rolledOver && !restarted && !fresh && !run.IsScheduledSession() && !userMsg.IsSlashCommand() && pendingContext(proj) == nil && w.bgCompaction != nil {
+		prevRunID := previousStartedNonScheduledRunID(proj, run.ID)
+		expected := buildCompactionRevision(proj, *existing, prevRunID, run.ID)
+		if prepared, ok := w.bgCompaction.TakeReady(proj.Thread.ID, expected); ok {
+			if adoptedHandle, adoptedPT, adopted := w.adoptPreparedCompaction(ctx, providerCtx, proj, run, adapter, modelSel, runtimePolicy, *existing, prepared); adopted {
+				return adoptedHandle, adoptedPT, nil, rolledOver, nil
+			}
+		}
+	}
 	if existing != nil && !rolledOver && !run.IsScheduledSession() && !userMsg.IsSlashCommand() &&
 		exceedsRemainingContext(existing.ContextUsage, userMsg) {
 		if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
@@ -440,6 +499,117 @@ func (w *Runs) prepareTurnSession(
 		}
 	}
 	return handle, pt, deliveries, rolledOver, nil
+}
+
+func (w *Runs) adoptPreparedCompaction(
+	ctx context.Context,
+	providerCtx context.Context,
+	proj *domain.ThreadProjection,
+	run domain.Run,
+	adapter provider.ProviderAdapter,
+	modelSel domain.ModelSelection,
+	runtimePolicy provider.RuntimePolicy,
+	existing domain.ProviderThread,
+	prepared provider.PreparedCompaction,
+) (provider.SessionHandle, domain.ProviderThread, bool) {
+	if prepared.ProviderThread.NativeThreadRef == nil {
+		return nil, domain.ProviderThread{}, false
+	}
+	compactedNativeID := strings.TrimSpace(prepared.ProviderThread.NativeThreadRef.NativeID)
+	existingNativeID := ""
+	if existing.NativeThreadRef != nil {
+		existingNativeID = strings.TrimSpace(existing.NativeThreadRef.NativeID)
+	}
+	if compactedNativeID == "" || compactedNativeID == existingNativeID {
+		return nil, domain.ProviderThread{}, false
+	}
+
+	_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+	thread := proj.Thread
+	handle, isNewSession, err := w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+		AppThread:           &thread,
+		ThreadID:            proj.Thread.ID,
+		ModelSelection:      modelSel,
+		RuntimePolicy:       runtimePolicy,
+		InitialNativeThread: compactedNativeID,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "failed to open session for prepared background compaction; falling back to live session",
+			"thread_id", proj.Thread.ID,
+			"provider_thread_id", existing.ID,
+			"error", err,
+		)
+		return nil, domain.ProviderThread{}, false
+	}
+
+	tools := w.sessions.ToolsFor(handle, proj.Thread)
+	resumedPT, err := handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
+		ProviderThread: prepared.ProviderThread,
+		ThreadID:       proj.Thread.ID,
+		ModelSelection: &modelSel,
+		RuntimePolicy:  &runtimePolicy,
+		Tools:          tools,
+	})
+	if err != nil {
+		slog.WarnContext(ctx, "failed to resume prepared background compaction; falling back to live session",
+			"thread_id", proj.Thread.ID,
+			"provider_thread_id", existing.ID,
+			"compacted_provider_thread_id", prepared.ProviderThread.ID,
+			"error", err,
+		)
+		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		return nil, domain.ProviderThread{}, false
+	}
+
+	if isNewSession {
+		if err := w.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
+			slog.WarnContext(ctx, "failed to record session for prepared background compaction; falling back to live session",
+				"thread_id", proj.Thread.ID,
+				"error", err,
+			)
+			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+			return nil, domain.ProviderThread{}, false
+		}
+	}
+
+	if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+		if prev := findProviderThread(change.proj, existing.ID); prev != nil && !isRetired(*prev) {
+			archived := *prev
+			archived.Status = domain.ProviderThreadArchived
+			archived.UpdatedAt = change.now
+			if err := change.emit(domain.EventProviderThreadUpdated, archived, &run.ID, nil); err != nil {
+				return err
+			}
+		}
+		if resumedPT.AppThreadID == nil {
+			tid := proj.Thread.ID
+			resumedPT.AppThreadID = &tid
+		}
+		if err := change.emit(domain.EventProviderThreadUpdated, resumedPT, &run.ID, nil); err != nil {
+			return err
+		}
+		return change.emitItem(domain.TurnItem{
+			ID:               domain.NewTurnItemID(),
+			Type:             domain.TurnItemCompaction,
+			ThreadID:         proj.Thread.ID,
+			RunID:            &run.ID,
+			ProviderThreadID: &resumedPT.ID,
+			Status:           domain.TurnItemStatusCompleted,
+			Text:             "Context compacted in background",
+			CreatedBy:        domain.ActorSystem,
+			CompletedAt:      &change.now,
+			UpdatedAt:        change.now,
+		})
+	}); err != nil {
+		slog.WarnContext(ctx, "failed to persist prepared background compaction handoff; falling back to live session",
+			"thread_id", proj.Thread.ID,
+			"error", err,
+		)
+		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		return nil, domain.ProviderThread{}, false
+	}
+
+	return handle, resumedPT, true
 }
 
 func (w *Runs) rolloverConversation(
@@ -615,6 +785,9 @@ func collectTurnContext(
 		for _, merged := range pendingMergeBacks(prepared) {
 			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, outcome: domain.ContextTransferSuperseded})
 		}
+		if len(prepared.Thread.CancelledBackgroundWork) > 0 {
+			deliveries = append(deliveries, contextDelivery{clearCancelledBackgroundWork: true})
+		}
 	} else if !message.IsSlashCommand() {
 		for _, merged := range pendingMergeBacks(prepared) {
 			history := transferHandoff(prepared, merged)
@@ -623,6 +796,10 @@ func collectTurnContext(
 			}
 			appContext = append(appContext, handoff.FormatAppContextNote(history))
 			deliveries = append(deliveries, contextDelivery{transfer: merged.ID, handoff: &history.ID, outcome: domain.ContextTransferConsumed})
+		}
+		if note, ok := formatCancelledBackgroundWorkNote(prepared.Thread.CancelledBackgroundWork); ok {
+			appContext = append(appContext, note)
+			deliveries = append(deliveries, contextDelivery{clearCancelledBackgroundWork: true})
 		}
 	}
 	return appContext, deliveries

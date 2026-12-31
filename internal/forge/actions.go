@@ -90,6 +90,7 @@ type PRResult struct {
 	Stale             bool                             `json:"stale,omitempty"`
 	URL               string                           `json:"url,omitempty"`
 	Outcome           string                           `json:"outcome,omitempty"`
+	FallbackNotice    string                           `json:"fallbackNotice,omitempty"`
 }
 
 type IssueRequest struct {

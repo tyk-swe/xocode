@@ -127,9 +127,11 @@ func (m Model) commandFingerprint() commandFingerprint {
 
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
-	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
-		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.ThreadAddDir, keymap.ThreadDirs, keymap.RunStop, keymap.DiffOpen:
+	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadTags, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
+		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.RunStop, keymap.DiffOpen:
 		return m.activeThreadID != ""
+	case keymap.ThreadAddDir, keymap.ThreadDirs:
+		return m.activeThreadID != "" || m.draftMode
 	case keymap.MessageCopy, keymap.TranscriptCopy, keymap.ThreadExport:
 		return m.activeThreadID != "" && m.activeProj != nil
 	case keymap.ThreadMergeBack:
@@ -162,7 +164,7 @@ func (m Model) enabled(id keymap.ID) bool {
 		return m.activeThreadID != "" && m.diff == nil
 	case keymap.SidebarScrollUp, keymap.SidebarScrollDown:
 		return m.sidebarVisible()
-	case keymap.TranscriptToggleBlock, keymap.TranscriptInspectBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock:
+	case keymap.TranscriptToggleBlock, keymap.TranscriptInspectBlock, keymap.TranscriptPrevBlock, keymap.TranscriptNextBlock, keymap.TranscriptFind:
 		return m.activeThreadID != "" && m.activeProj != nil && m.diff == nil
 	case keymap.SubagentsOpen:
 		return m.hasVisibleSubagents()
@@ -529,6 +531,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.openHelp()
 	case keymap.Search:
 		return m.openSearch(sc.Raw)
+	case keymap.TranscriptFind:
+		return m.openFind(sc.Raw)
 	case keymap.Scratch:
 		return m.scratchDraft(sc.Raw)
 	case keymap.Snooze:
@@ -690,6 +694,18 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m, tea.Batch(m.setToast(toastInfo, "Generating a title..."), m.mutateCmd("Generated a new title", func(ctx context.Context, b Backend) (domain.ThreadProjection, error) {
 			return b.RegenerateThreadTitle(ctx, threadID)
 		}))
+	case keymap.ThreadTags:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to tag")
+		}
+		if sc.Raw != "" {
+			tags, err := parseTagInput(sc.Raw)
+			if err != nil {
+				return m, m.setToast(toastError, formatError(err))
+			}
+			return m, m.updateThreadTagsCmd(m.activeThreadID, tags)
+		}
+		return m.openEditTags(m.activeThreadID)
 	case keymap.ThreadPin:
 		return m.toggleThreadFlag(flagPinned, m.activeThreadID)
 	case keymap.ThreadSettle:
@@ -807,7 +823,7 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.WorkflowsOpen:
 		return m.showWorkflows(sc.Args)
 	case keymap.ShellOpen:
-		return m.openShell()
+		return m.handleShellCommand(sc.Args)
 	case keymap.EditorOpen:
 		return m.openEditor(sc.Raw)
 	case keymap.ComposerEditor:
@@ -966,7 +982,7 @@ func trimMatchingQuotes(raw string) string {
 }
 
 func (m Model) handleAddDirCommand(sc SlashCommand) (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
+	if m.activeThreadID == "" && !m.draftMode {
 		return m.rejectCommand(sc, "No active thread for /add-dir")
 	}
 	path := trimMatchingQuotes(sc.Raw)
@@ -982,6 +998,12 @@ func (m Model) handleAddDirCommand(sc SlashCommand) (Model, tea.Cmd) {
 		return m, m.setToast(toastInfo, "Directory already attached: "+canon)
 	}
 	updated := append(slices.Clone(current), canon)
+	if m.draftMode {
+		m.draft.AdditionalDirs = updated
+		scan := m.syncWorkspaceRoot()
+		m.bumpDomain(domainThreadProj)
+		return m, tea.Batch(scan, m.setToast(toastSuccess, "Added directory: "+canon))
+	}
 	return m, m.dispatchCmd("Added directory: "+canon, domain.ThreadAdditionalDirsSetCommand{
 		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadAdditionalDirsSet),
 		AdditionalDirs: updated,
@@ -989,7 +1011,7 @@ func (m Model) handleAddDirCommand(sc SlashCommand) (Model, tea.Cmd) {
 }
 
 func (m Model) handleDirsCommand(raw string) (Model, tea.Cmd) {
-	if m.activeThreadID == "" {
+	if m.activeThreadID == "" && !m.draftMode {
 		return m, m.setToast(toastError, "No active thread for /dirs")
 	}
 	trimmed := strings.TrimSpace(raw)
@@ -1029,6 +1051,12 @@ func (m Model) handleDirsCommand(raw string) (Model, tea.Cmd) {
 	}
 	removed := current[idx]
 	updated := slices.Delete(slices.Clone(current), idx, idx+1)
+	if m.draftMode {
+		m.draft.AdditionalDirs = updated
+		scan := m.syncWorkspaceRoot()
+		m.bumpDomain(domainThreadProj)
+		return m, tea.Batch(scan, m.setToast(toastSuccess, "Removed directory: "+removed))
+	}
 	return m, m.dispatchCmd("Removed directory: "+removed, domain.ThreadAdditionalDirsSetCommand{
 		BaseCommand:    domain.NewBaseCommand(m.activeThreadID, domain.CmdThreadAdditionalDirsSet),
 		AdditionalDirs: updated,
@@ -1211,6 +1239,17 @@ func (m Model) setInteraction(mode domain.InteractionMode) (Model, tea.Cmd) {
 func (m Model) handleProjectCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if len(sc.Args) == 0 {
 		return m.openAddProject()
+	}
+	if strings.EqualFold(sc.Args[0], "relocate") {
+		projectID := m.activeProjectID()
+		if projectID == "" {
+			return m, m.setToast(toastError, "No active project to relocate")
+		}
+		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(sc.Raw), sc.Args[0]))
+		if target == "" {
+			return m.openRelocateProject(projectID)
+		}
+		return m, m.relocateProjectToPathCmd(projectID, target)
 	}
 	target := strings.TrimSpace(sc.Raw)
 	if strings.EqualFold(sc.Args[0], "add") {

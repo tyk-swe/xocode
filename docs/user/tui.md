@@ -65,6 +65,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+P` | Search every command |
 | `Ctrl+O` or `Ctrl+X` `L` | Switch thread or project, or search conversations (busy runs collapse under `Working`, waiting threads stay in `Active`) |
 | `Ctrl+X` `N` | Start a new thread |
+| `Ctrl+F` or `Ctrl+X` `F` | Find in the thread (`Enter` / `Shift+Enter` step through matches, `Esc` closes) |
 | `Ctrl+X` `R` | Redo the last rollback |
 | `Ctrl+X` `Shift+R` | Rename the thread |
 | `Ctrl+Tab` or `Alt+.` | Switch to the next thread |
@@ -82,7 +83,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Ctrl+X` `Z` | Cycle tool-call visibility (`show_all`, `hide_successful`, `hide_all`, `zen`) |
 | `Ctrl+X` `O` or `Alt+O` | Toggle the focused transcript block |
 | `Alt+I` | Inspect the focused transcript block in a full-output viewer |
-| `Ctrl+X` `T` | Suspend the TUI and open `$SHELL` in the active workspace |
+| `Ctrl+X` `T` | Attach to or open a persistent `$SHELL` terminal in the active thread workspace (`Ctrl+\` detaches while keeping processes running, `Alt+V` selects lines to attach to the prompt, `Alt+T` switches sessions) |
 | `Ctrl+X` `V` or `Alt+E` | Edit the composer prompt in `$VISUAL` or `$EDITOR` |
 | `Ctrl+X` `U` | Undo the last turn |
 | `Ctrl+X` `Q` | Quit |
@@ -159,15 +160,17 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/quote` | Choose an assistant reply or plan and edit the quoted excerpt |
 | `/copy [all\|pick]` | Copy the latest assistant reply, pick a reply or plan, or copy the full Markdown transcript |
 | `/export [path]` | Export the active thread to Markdown, or open the export options dialog |
-| `/schedules` | Inspect, create, edit, run or delete scheduled tasks |
+| `/schedules` | Inspect, create, edit, run or delete scheduled tasks. Enter `webhook` in the Schedule field for a webhook task. Its URL is shown only once, and the task's Deliveries menu lists received calls |
 | `/prs`, `/issues` | Search or manage pull requests, checks and issues in the active workspace |
 | `/new [title]` | Start a new thread, optionally with a title |
 | `/worktree [branch] [base]` | Start a new thread in an isolated Git worktree |
 | `/threads [query]`, `/sessions`, `/open`, `/search [query]` | Switch thread or project, or search conversations |
-| `/project add [path]` | Add a project directory |
+| `/find [query]` | Find text inside the active thread transcript |
+| `/project add [path]`, `/project relocate [path]` | Add a project directory or relocate the active project to a new path |
 | `/init [--force]` | Initialize `AGENTS.md` project rules |
 | `/rename [title]` | Rename the thread |
 | `/retitle` | Regenerate thread title |
+| `/tags [tag,...]`, `/tag` | Edit or set comma-separated tags on the active thread |
 | `/history [query]` | Search saved prompt history |
 | `/pin`, `/settle`, `/archive` | Pin, settle, or archive the thread |
 | `/auto-settle` | Toggle whether the thread can settle automatically |
@@ -200,7 +203,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/usage`, `/usage-limits`, `/limits` | View usage and limits |
 | `/errors` | View recent errors |
 | `/recover` | Inspect and recover failed background work |
-| `/shell` | Suspend the TUI and open `$SHELL` in the active thread worktree or project directory |
+| `/shell [new\|list]` | Attach to or create a persistent workspace terminal for the active thread, start a new one, or switch between running and exited sessions |
 | `/editor [text]` | Edit a prompt in an external editor. Keep attachment labels to keep those files |
 | `/edit [path]` | Open a fuzzy workspace file picker, or edit a specific file in `$VISUAL` or `$EDITOR` |
 | `/exec <command>`, `!<command>` | Run a command in the active workspace, view bounded stdout, stderr, and exit code inline, and press `a` to attach output to the composer (escape a literal `!` with `\!`) |

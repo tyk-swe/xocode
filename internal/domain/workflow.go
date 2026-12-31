@@ -54,6 +54,15 @@ const (
 	WorkflowStepCancelled WorkflowStepStatus = "cancelled"
 )
 
+func IsWorkflowStepTerminal(s WorkflowStepStatus) bool {
+	switch s {
+	case WorkflowStepCompleted, WorkflowStepFailed, WorkflowStepSkipped, WorkflowStepCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
 type WorkflowAskStatus string
 
 const (

@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -39,6 +41,9 @@ func TestPiCapabilities(t *testing.T) {
 	t.Parallel()
 	caps := NewAdapter(Config{}).Capabilities()
 
+	if caps.Sessions.SupportsRuntimeModeSwitchInSession {
+		t.Fatal("expected SupportsRuntimeModeSwitchInSession to be false")
+	}
 	if !caps.Tools.SupportsMCPTools {
 		t.Fatal("expected SupportsMCPTools to be true")
 	}
@@ -407,10 +412,283 @@ func TestPiDiscoverModels(t *testing.T) {
 	}
 }
 
+func TestPiModeChangeRecyclesSubprocessAndPreservesNativeSession(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	adapter := newFakePiAdapter(t)
+	threadID := domain.NewThreadID()
+	initialPolicy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             t.TempDir(),
+	}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, initialPolicy)
+	nativeID := pt.NativeThreadRef.NativeID
+
+	parseReport := func(reply string) map[string]string {
+		fields := make(map[string]string)
+		for _, tok := range strings.Fields(reply) {
+			if k, v, ok := strings.Cut(tok, "="); ok {
+				fields[k] = v
+			}
+		}
+		return fields
+	}
+
+	reply1 := providertest.TurnReply(t, ctx, sess, providertest.TurnInput(threadID, pt, "report_env", initialPolicy, domain.ModelSelection{InstanceID: "pi"}))
+	r1 := parseReport(reply1)
+	if r1["pid"] == "" || r1["mode"] != string(domain.RuntimeModeFullAccess) || r1["interaction"] != string(domain.InteractionModeDefault) {
+		t.Fatalf("unexpected initial env report: %q", reply1)
+	}
+
+	// Same mode must keep reusing the existing Pi subprocess.
+	reply2 := providertest.TurnReply(t, ctx, sess, providertest.TurnInput(threadID, pt, "report_env", initialPolicy, domain.ModelSelection{InstanceID: "pi"}))
+	r2 := parseReport(reply2)
+	if r2["pid"] != r1["pid"] {
+		t.Fatalf("expected same PID when mode is unchanged: pid1=%s pid2=%s", r1["pid"], r2["pid"])
+	}
+
+	// Changing mode in StartTurn must recycle the subprocess and preserve --session.
+	tightPolicy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeApprovalRequired,
+		InteractionMode: domain.InteractionModePlan,
+		Cwd:             initialPolicy.Cwd,
+	}
+	reply3 := providertest.TurnReply(t, ctx, sess, providertest.TurnInput(threadID, pt, "report_env", tightPolicy, domain.ModelSelection{InstanceID: "pi"}))
+	r3 := parseReport(reply3)
+	if r3["pid"] == "" || r3["pid"] == r1["pid"] {
+		t.Fatalf("expected new PID after StartTurn mode switch: pid1=%s pid3=%s (%q)", r1["pid"], r3["pid"], reply3)
+	}
+	if r3["mode"] != string(domain.RuntimeModeApprovalRequired) || r3["interaction"] != string(domain.InteractionModePlan) {
+		t.Fatalf("expected updated env vars after StartTurn mode switch, got %q", reply3)
+	}
+	if r3["session"] != nativeID {
+		t.Fatalf("expected --session=%q on recycled subprocess, got %q", nativeID, r3["session"])
+	}
+
+	// Changing mode via ApplyRuntimePolicy while idle must also recycle the subprocess.
+	editsPolicy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeAutoAcceptEdits,
+		InteractionMode: domain.InteractionModeDefault,
+		Cwd:             initialPolicy.Cwd,
+	}
+	if err := sess.ApplyRuntimePolicy(ctx, editsPolicy); err != nil {
+		t.Fatalf("ApplyRuntimePolicy: %v", err)
+	}
+	reply4 := providertest.TurnReply(t, ctx, sess, providertest.TurnInput(threadID, pt, "report_env", editsPolicy, domain.ModelSelection{InstanceID: "pi"}))
+	r4 := parseReport(reply4)
+	if r4["pid"] == "" || r4["pid"] == r3["pid"] {
+		t.Fatalf("expected new PID after ApplyRuntimePolicy mode switch: pid3=%s pid4=%s (%q)", r3["pid"], r4["pid"], reply4)
+	}
+	if r4["mode"] != string(domain.RuntimeModeAutoAcceptEdits) || r4["interaction"] != string(domain.InteractionModeDefault) {
+		t.Fatalf("expected updated env vars after ApplyRuntimePolicy, got %q", reply4)
+	}
+	if r4["session"] != nativeID {
+		t.Fatalf("expected --session=%q after ApplyRuntimePolicy recycle, got %q", nativeID, r4["session"])
+	}
+}
+
+func TestPiHandleUIRequestRejectsConfirmInPlanMode(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	adapter := newFakePiAdapter(t)
+	threadID := domain.NewThreadID()
+	policy := provider.RuntimePolicy{
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModePlan,
+		Cwd:             t.TempDir(),
+	}
+	sess, pt := providertest.OpenThread(t, ctx, adapter, threadID, policy)
+
+	reply := providertest.TurnReply(t, ctx, sess, providertest.TurnInput(threadID, pt, "confirm_probe", policy, domain.ModelSelection{InstanceID: "pi"}))
+	if !strings.Contains(reply, "cancelled=true") || !strings.Contains(reply, "confirmed=false") {
+		t.Fatalf("expected plan mode to reject confirm with cancelled=true confirmed=false, got %q", reply)
+	}
+}
+
+func TestPiExtensionToolCallPolicyAndFailClosed(t *testing.T) {
+	t.Parallel()
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available on PATH")
+	}
+
+	ext, err := materializePiExtension("sess-ext-test", &provider.ToolServer{ConfigDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("materializePiExtension: %v", err)
+	}
+	defer ext.Cleanup()
+
+	type evalCase struct {
+		name            string
+		runtimeMode     string
+		interactionMode string
+		toolName        string
+		hasConfirm      bool
+		confirmResult   bool
+		wantBlocked     bool
+		wantReason      string
+		wantConfirmed   bool
+	}
+
+	cases := []evalCase{
+		{
+			name:            "approval_required_bash_missing_ui_fails_closed",
+			runtimeMode:     "approval-required",
+			interactionMode: "default",
+			toolName:        "bash",
+			hasConfirm:      false,
+			wantBlocked:     true,
+			wantReason:      "Approval UI unavailable",
+		},
+		{
+			name:            "approval_required_write_missing_ui_fails_closed",
+			runtimeMode:     "approval-required",
+			interactionMode: "default",
+			toolName:        "write",
+			hasConfirm:      false,
+			wantBlocked:     true,
+			wantReason:      "Approval UI unavailable",
+		},
+		{
+			name:            "approval_required_read_allowed_without_ui",
+			runtimeMode:     "approval-required",
+			interactionMode: "default",
+			toolName:        "read",
+			hasConfirm:      false,
+			wantBlocked:     false,
+		},
+		{
+			name:            "auto_accept_edits_allows_write_without_ui",
+			runtimeMode:     "auto-accept-edits",
+			interactionMode: "default",
+			toolName:        "write",
+			hasConfirm:      false,
+			wantBlocked:     false,
+		},
+		{
+			name:            "auto_accept_edits_blocks_bash_without_ui",
+			runtimeMode:     "auto-accept-edits",
+			interactionMode: "default",
+			toolName:        "bash",
+			hasConfirm:      false,
+			wantBlocked:     true,
+			wantReason:      "Approval UI unavailable",
+		},
+		{
+			name:            "auto_accept_edits_confirms_bash_with_ui",
+			runtimeMode:     "auto-accept-edits",
+			interactionMode: "default",
+			toolName:        "bash",
+			hasConfirm:      true,
+			confirmResult:   true,
+			wantBlocked:     false,
+			wantConfirmed:   true,
+		},
+		{
+			name:            "plan_mode_blocks_even_under_full_access",
+			runtimeMode:     "full-access",
+			interactionMode: "plan",
+			toolName:        "bash",
+			hasConfirm:      true,
+			confirmResult:   true,
+			wantBlocked:     true,
+			wantReason:      "Blocked in plan interaction mode",
+		},
+		{
+			name:            "full_access_default_allows_bash_without_ui",
+			runtimeMode:     "full-access",
+			interactionMode: "default",
+			toolName:        "bash",
+			hasConfirm:      false,
+			wantBlocked:     false,
+		},
+	}
+
+	const runnerScript = `
+import { pathToFileURL } from "node:url";
+const extPath = process.env.TEST_EXT_PATH;
+const mod = await import(pathToFileURL(extPath).href);
+let handler = null;
+const pi = {
+  on(event, fn) { if (event === "tool_call") handler = fn; },
+  registerTool() {},
+};
+await mod.default(pi);
+let confirmCalled = false;
+const ctx = process.env.TEST_HAS_CONFIRM === "1"
+  ? { ui: { confirm: async () => { confirmCalled = true; return process.env.TEST_CONFIRM_RESULT === "1"; } } }
+  : {};
+const res = await handler({ toolName: process.env.TEST_TOOL_NAME, input: { command: "echo hi" } }, ctx);
+console.log(JSON.stringify({ res: res ?? null, confirmCalled }));
+`
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(nodeBin, "--input-type=module", "-e", runnerScript)
+			hasConfirm := "0"
+			if tc.hasConfirm {
+				hasConfirm = "1"
+			}
+			confirmResult := "0"
+			if tc.confirmResult {
+				confirmResult = "1"
+			}
+			cmd.Env = append(os.Environ(),
+				"TEST_EXT_PATH="+ext.Path(),
+				"TEST_TOOL_NAME="+tc.toolName,
+				"TEST_HAS_CONFIRM="+hasConfirm,
+				"TEST_CONFIRM_RESULT="+confirmResult,
+				envPiRuntimeMode+"="+tc.runtimeMode,
+				envPiInteractionMode+"="+tc.interactionMode,
+			)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("node runner failed: %v\noutput: %s", err, string(out))
+			}
+			var decoded struct {
+				Res *struct {
+					Block  bool   `json:"block"`
+					Reason string `json:"reason"`
+				} `json:"res"`
+				ConfirmCalled bool `json:"confirmCalled"`
+			}
+			if err := json.Unmarshal(bytes.TrimSpace(out), &decoded); err != nil {
+				t.Fatalf("decode node output %q: %v", string(out), err)
+			}
+			if tc.wantBlocked {
+				if decoded.Res == nil || !decoded.Res.Block {
+					t.Fatalf("expected tool_call to block, got %+v", decoded)
+				}
+				if tc.wantReason != "" && decoded.Res.Reason != tc.wantReason {
+					t.Fatalf("block reason = %q, want %q", decoded.Res.Reason, tc.wantReason)
+				}
+			} else if decoded.Res != nil && decoded.Res.Block {
+				t.Fatalf("expected tool_call to be allowed, got blocked: %+v", decoded.Res)
+			}
+			if decoded.ConfirmCalled != tc.wantConfirmed {
+				t.Fatalf("confirmCalled = %v, want %v", decoded.ConfirmCalled, tc.wantConfirmed)
+			}
+		})
+	}
+}
+
 // TestPiHelperProcess emulates `pi --mode rpc` for integration tests.
 func TestPiHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_PI_HELPER") != "1" {
 		return
+	}
+	if idx := slices.Index(os.Args, "--"); idx >= 0 && slices.Contains(os.Args[idx+1:], "--version") {
+		if v := os.Getenv("XOCODE_PI_FAKE_VERSION"); v != "" {
+			fmt.Println(v)
+		} else {
+			fmt.Println("pi 0.55.0")
+		}
+		os.Exit(0)
 	}
 	if pidFile := os.Getenv("PI_HELPER_PID_FILE"); pidFile != "" {
 		_ = os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o600)
@@ -592,6 +870,30 @@ func TestPiHelperProcess(t *testing.T) {
 						"options": []string{"go", "ts"},
 					})
 					reply = "answered:" + uiResp.Value
+				case "report_env":
+					sessionArg := ""
+					if idx := slices.Index(os.Args, "--session"); idx >= 0 && idx+1 < len(os.Args) {
+						sessionArg = os.Args[idx+1]
+					}
+					reply = fmt.Sprintf(
+						"pid=%d mode=%s interaction=%s session=%s",
+						os.Getpid(),
+						os.Getenv(envPiRuntimeMode),
+						os.Getenv(envPiInteractionMode),
+						sessionArg,
+					)
+				case "confirm_probe":
+					uiResp := waitUI("ui-probe-1", map[string]any{
+						"type":     "extension_ui_request",
+						"id":       "ui-probe-1",
+						"method":   "confirm",
+						"kind":     "command",
+						"toolName": "bash",
+						"title":    "Approve command execution",
+						"body":     "bash: echo hi",
+					})
+					confirmed := uiResp.Confirmed != nil && *uiResp.Confirmed
+					reply = fmt.Sprintf("confirmed=%v cancelled=%v", confirmed, uiResp.Cancelled)
 				}
 
 				emit(map[string]any{
@@ -653,4 +955,47 @@ func callHelperMCP(url, token, toolName string) string {
 		return decoded.Result.Content[0].Text
 	}
 	return "empty"
+}
+
+func TestPiOpenSessionGatesIncompatibleCLIVersions(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		version string
+		wantErr bool
+	}{
+		{name: "unsupported version fails fast", version: "pi 0.10.0", wantErr: true},
+		{name: "broken version fails fast", version: "pi 0.49.0", wantErr: true},
+		{name: "supported version allowed", version: "pi 0.55.0", wantErr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			adapter := newFakePiAdapter(t, "XOCODE_PI_FAKE_VERSION="+tc.version)
+			sess, openErr := adapter.OpenSession(context.Background(), provider.OpenSessionInput{
+				ThreadID: domain.NewThreadID(),
+				RuntimePolicy: provider.RuntimePolicy{
+					Cwd: t.TempDir(),
+				},
+			})
+			if tc.wantErr {
+				if openErr == nil {
+					_ = sess.Close(context.Background())
+					t.Fatalf("expected OpenSession error for version %q", tc.version)
+				}
+				var adapterErr *provider.AdapterError
+				if !errors.As(openErr, &adapterErr) || adapterErr.Code != provider.FailureIncompatibleCLIVersion || !adapterErr.RefusedBeforePrompt {
+					t.Fatalf("expected incompatible_cli_version AdapterError with RefusedBeforePrompt, got %#v", openErr)
+				}
+				if !strings.Contains(openErr.Error(), "xocode provider upgrade pi") {
+					t.Fatalf("expected upgrade guidance in error, got %q", openErr.Error())
+				}
+				return
+			}
+			if openErr != nil {
+				t.Fatalf("expected OpenSession to succeed for %q, got %v", tc.version, openErr)
+			}
+			_ = sess.Close(context.Background())
+		})
+	}
 }

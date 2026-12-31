@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/tui/ui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 )
 
 const awaited = "…"
@@ -282,6 +284,7 @@ func (b builder) hideThoughts() bool {
 
 func (b builder) explored(items []*domain.TurnItem) (Entry, bool) {
 	calls := make([]Call, 0, len(items))
+	itemIDs := make([]string, 0, len(items))
 	for _, item := range items {
 		call := b.call(item)
 		if b.shouldHideTool(call.State) {
@@ -289,11 +292,12 @@ func (b builder) explored(items []*domain.TurnItem) (Entry, bool) {
 			continue
 		}
 		calls = append(calls, call)
+		itemIDs = append(itemIDs, string(item.ID))
 	}
 	if len(calls) == 0 {
 		return Entry{}, false
 	}
-	return Entry{Key: "explored-" + string(items[0].ID), Block: Explored{Calls: calls}}, true
+	return Entry{Key: "explored-" + string(items[0].ID), ItemIDs: itemIDs, Block: Explored{Calls: calls}}, true
 }
 
 func (b builder) path(p string) string { return ui.RelativePath(b.source.Root, p) }
@@ -433,7 +437,8 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 	case domain.TurnItemFork, domain.TurnItemCompaction, domain.TurnItemSystemNotice:
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:
-		return Failure{Message: ui.SanitizeText(cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error"))}, true
+		raw := cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error")
+		return Failure{Message: ui.SanitizeText(usererr.Format(usererr.TUI, errors.New(raw)))}, true
 	case domain.TurnItemRunInterruptRequest:
 		return Notice{Text: "The provider did not confirm the stop"}, item.UnresponsiveAt != nil
 	case domain.TurnItemCheckpoint, domain.TurnItemRunInterruptResult:

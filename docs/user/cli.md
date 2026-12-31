@@ -106,12 +106,12 @@ xocode thread send <thread-id> [message|-] [--model <id>]
                                            [--attach <path>]... [-f <file>]
                                            [--wait=false | --output-only] [-q]
 xocode thread list [--project <id|path>] [--all | --archived] [--tag <name>]... [--hide-tag <name>]...
-xocode thread sessions --provider <id> [--project <id|path>] [--cwd <dir>]
+xocode thread sessions [--provider <id>] [--project <id|path>] [--cwd <dir>]
 xocode thread import <native-session-id> --provider <id> [--project <id|path>] [--cwd <dir>] [--title <title>] [--model <id>] [--mode <runtime-mode>] [--interaction <default|plan>]
 xocode thread open <thread-id>
 xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived | --all] [--limit <n>] [--offset <n>]
-xocode thread snooze <thread-id> --until <time-or-duration>
-xocode thread unsnooze|read|unread <thread-id>
+xocode thread snooze <thread-id>... --until <time-or-duration>
+xocode thread unsnooze|read|unread <thread-id>...
 xocode thread show <thread-id>
 xocode thread export <thread-id> [--format <markdown|md|json>] [--output <path>] [--include-tools] [--include-thoughts]
 xocode thread rename <thread-id> <title>
@@ -120,9 +120,9 @@ xocode thread move <thread-id> --project <id|path> [--directory <path>]
 xocode thread handoff <thread-id> <peer-env> [--project <id|title>] [--worktree] [--branch <name>]
 xocode thread mode <thread-id> [--permissions <runtime-mode>] [--interaction <default|plan>]
 xocode thread auto-settle <thread-id> <never|default>
-xocode thread archive <thread-id>
-xocode thread unarchive <thread-id>
-xocode thread settle <thread-id> [-q]
+xocode thread archive <thread-id>...
+xocode thread unarchive <thread-id>...
+xocode thread settle <thread-id>... [-q]
 xocode thread unsettle <thread-id>
 xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
@@ -133,7 +133,7 @@ xocode thread retry <thread-id> [--output-only] [-q]
 xocode thread approve <thread-id> <request-id> [--decision <accept|acceptForSession|acceptAlways|decline|cancel> | --option <index|label>]
                                                [--feedback <text>]
 xocode thread answer <thread-id> <request-id> [--answers-json <json> | --answer k=v ...]
-xocode thread delete <thread-id> [--force]  (alias: rm)
+xocode thread delete <thread-id>... [--force]  (alias: rm)
 xocode thread queue list <thread-id>
 xocode thread queue resume <thread-id> [--wait=false | --output-only] [-q]
 xocode thread queue start <thread-id> <run-id> [--wait=false | --output-only] [-q]
@@ -167,9 +167,12 @@ See [Checkpoints and worktrees](./checkpoints.md).
 ```text
 xocode schedule list [--project <id-or-path> | --thread <id>]
 xocode schedule show <id>
+xocode schedule deliveries <id> [--limit <n>]
 xocode schedule create --prompt <text> [--title <title>] [--project <id-or-path> | --thread <id>]
-                       (--schedule <duration-or-time-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
+                       (--schedule <duration-or-time-or-webhook-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
                        [--fresh-session] [--enabled=false] [--bind=false]
+                       [--webhook-methods <GET,POST,PUT,PATCH>] [--webhook-secret <secret>] [--webhook-hmac-header <name>]
+                       [--webhook-rate-limit <n>] [--webhook-rate-window <sec>] [--webhook-dedupe-window <sec>] [--webhook-prompt-template <tmpl>]
 xocode schedule edit <id> [--prompt <text>] [--title <title>] [--schedule <value>] [--thread <id> | --bind=false] [--fresh-session=false]
 xocode schedule enable|disable|run|delete <id>
 ```
@@ -184,7 +187,7 @@ Use `--project <id-or-path>` or `--thread <id>` to select the workspace. The def
 xocode pr search [query] [--state <state>] [--limit <n>] [--cursor <n>]
 xocode pr show <pr> [--include body,comments,threads,diff] [--cursor <n>]
 xocode pr diff <pr>
-xocode pr checkout <number-or-url> [--branch <branch>] [--title <title>]
+xocode pr checkout <number-or-url> [--branch <branch>] [--title <title>] [--force-sync]
 xocode pr create --title <title> [--body <text>] [--head <branch>] [--base <branch>] [--draft] [--label <name>]
 xocode pr update <pr> [--title <title>] [--body <text>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
 xocode pr comment <pr> --body <text> [--review-thread <id>]
@@ -214,7 +217,7 @@ xocode git pr-copy [--base <branch>] [--head <ref>] [--project <id-or-path> | --
 
 By default, `xocode git run` stages all changes, commits them, pushes the branch, and opens a pull request. Choose `commit` or `commit_push` to stop earlier. Review local push hooks before retrying with `--allow-push-hooks`.
 
-Use `xocode pr checkout` to open a pull request in a dedicated thread worktree. Run the command again to fast-forward a clean checkout. Both actions are available in the TUI under `/prs`.
+Use `xocode pr checkout` to open a pull request in a dedicated thread worktree. Run the command again to fast-forward a clean checkout or sync after a remote force-push, and pass `--force-sync` to reset a clean worktree that has local commits. Both actions are available in the TUI under `/prs`.
 
 See [Pull requests, checks and issues](./source-control.md).
 
@@ -278,6 +281,8 @@ xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <
                                              [--agent-env K=V ...] [--workdir <dir>]
 xocode provider registry
 xocode provider install <agent-id> [-q]
+xocode provider updates
+xocode provider upgrade [agent-id] [--all] [-q]
 xocode provider remove <id>                  (aliases: rm, delete)
 xocode provider enable <id>
 xocode provider disable <id>
@@ -290,6 +295,7 @@ xocode config set <key> <value>
 xocode policy status
 xocode policy validate <path>
 xocode doctor [--fix]
+xocode doctor compact [--temp-dir <path>]
 xocode doctor signal --pid <pid> --start-time-ms <ms> [--signal <SIGTERM|SIGKILL>]
 xocode triage [--agent <cli>] [--bundle-only]
 xocode completion <bash|zsh|fish|powershell>

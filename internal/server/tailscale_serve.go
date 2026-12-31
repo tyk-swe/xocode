@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/app"
@@ -54,16 +57,50 @@ const (
 	TailscaleDiagProbeFailed       TailscaleDiagnosticCode = "tailscale_https_probe_failed"
 	TailscaleDiagTimeout           TailscaleDiagnosticCode = "tailscale_command_timeout"
 	TailscaleDiagInvalidOutput     TailscaleDiagnosticCode = "tailscale_invalid_output"
+	TailscaleDiagUnsupportedCLI    TailscaleDiagnosticCode = "tailscale_unsupported_cli"
+	TailscaleDiagCertFailed        TailscaleDiagnosticCode = "tailscale_cert_failed"
+	TailscaleDiagNetworkError      TailscaleDiagnosticCode = "tailscale_network_error"
 	TailscaleDiagCommandFailed     TailscaleDiagnosticCode = "tailscale_command_failed"
 )
 
+type TailscaleProbeCategory string
+
+const (
+	TailscaleProbeCategoryTimeout           TailscaleProbeCategory = "timeout"
+	TailscaleProbeCategoryDNS               TailscaleProbeCategory = "dns"
+	TailscaleProbeCategoryTLS               TailscaleProbeCategory = "tls"
+	TailscaleProbeCategoryConnectionRefused TailscaleProbeCategory = "connection_refused"
+	TailscaleProbeCategoryNetwork           TailscaleProbeCategory = "network"
+)
+
+type TailscaleHealthStatus string
+
+const (
+	TailscaleHealthHealthy  TailscaleHealthStatus = "healthy"
+	TailscaleHealthDegraded TailscaleHealthStatus = "degraded"
+	TailscaleHealthRepaired TailscaleHealthStatus = "repaired"
+)
+
 type TailscaleDiagnosticError struct {
-	Code    TailscaleDiagnosticCode
-	Message string
+	Code     TailscaleDiagnosticCode `json:"code"`
+	Category TailscaleProbeCategory  `json:"category,omitempty"`
+	Message  string                  `json:"message"`
+	Hint     string                  `json:"hint,omitempty"`
 }
 
 func (e *TailscaleDiagnosticError) Error() string {
-	return fmt.Sprintf("tailscale serve (%s): %s", e.Code, e.Message)
+	msg := strings.TrimSpace(e.Message)
+	hint := strings.TrimSpace(e.Hint)
+	switch {
+	case msg != "" && hint != "":
+		return fmt.Sprintf("Tailscale Serve: %s. %s", strings.TrimSuffix(msg, "."), hint)
+	case msg != "":
+		return fmt.Sprintf("Tailscale Serve: %s", msg)
+	case hint != "":
+		return fmt.Sprintf("Tailscale Serve: %s", hint)
+	default:
+		return "Tailscale Serve failed"
+	}
 }
 
 type TailscaleRouteHolder string
@@ -109,19 +146,23 @@ func classifyTailscaleCLIError(err error, stderr []byte) *TailscaleDiagnosticErr
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagBinaryNotFound,
 			Message: "tailscale CLI was not found in PATH",
+			Hint:    "Install Tailscale and ensure the tailscale binary is on your PATH",
 		}
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagTimeout,
 			Message: "tailscale CLI command timed out",
+			Hint:    "Check that tailscaled is responsive by running 'tailscale status'",
 		}
 	}
 	lower := strings.ToLower(string(stderr))
 	switch {
 	case containsAny(lower,
 		"failed to connect to local tailscaled",
+		"failed to connect to tailscaled",
 		"is tailscaled running",
+		"tailscaled is not running",
 		"tailscaled.sock",
 		"connect: no such file",
 		"connect: connection refused",
@@ -129,6 +170,7 @@ func classifyTailscaleCLIError(err error, stderr []byte) *TailscaleDiagnosticErr
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagDaemonUnavailable,
 			Message: "unable to connect to local tailscaled daemon",
+			Hint:    "Start the tailscaled service and retry",
 		}
 	case containsAny(lower,
 		"access denied",
@@ -139,38 +181,168 @@ func classifyTailscaleCLIError(err error, stderr []byte) *TailscaleDiagnosticErr
 	):
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagPermissionDenied,
-			Message: "permission denied running tailscale command; configure a Tailscale operator or check permissions",
+			Message: "permission denied running tailscale command",
+			Hint:    "Run 'sudo tailscale set --operator=$USER' or check your permissions",
 		}
 	case containsAny(lower,
 		"not logged in",
 		"needs login",
+		"needs machine auth",
 		"logged out",
+		"node key expired",
 		"run 'tailscale up'",
 		"run \"tailscale up\"",
 	):
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagNeedsLogin,
-			Message: "tailscale is not logged in; run tailscale up",
+			Message: "Tailscale is not logged in on this device",
+			Hint:    "Run 'tailscale up' to authenticate",
+		}
+	case containsAny(lower,
+		"tailscale is stopped",
+		"backendstate: stopped",
+		"state: stopped",
+	):
+		return &TailscaleDiagnosticError{
+			Code:    TailscaleDiagStopped,
+			Message: "Tailscale is stopped on this device",
+			Hint:    "Run 'tailscale up' to reconnect to your tailnet",
 		}
 	case containsAny(lower,
 		"serve is not enabled",
 		"not enabled on your tailnet",
 		"serve config is not enabled",
+		"funnel/serve not enabled",
 	):
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagServeDisabled,
 			Message: "Tailscale Serve is not enabled on this tailnet",
+			Hint:    "Enable Tailscale Serve in your tailnet admin console",
+		}
+	case strings.Contains(lower, "magicdns") && containsAny(lower, "not enabled", "disabled", "unavailable"):
+		return &TailscaleDiagnosticError{
+			Code:    TailscaleDiagDNSUnavailable,
+			Message: "MagicDNS is not enabled on this tailnet",
+			Hint:    "Enable MagicDNS in your tailnet admin console",
 		}
 	case strings.Contains(lower, "https") && containsAny(lower, "not enabled", "disabled", "enable https"):
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagHTTPSDisabled,
 			Message: "HTTPS certificates are not enabled on this tailnet",
+			Hint:    "Enable HTTPS certificates in your tailnet admin console",
+		}
+	case containsAny(lower, "address already in use", "already in use", "port conflict", "listener already exists"):
+		return &TailscaleDiagnosticError{
+			Code:    TailscaleDiagPortConflict,
+			Message: "Tailscale Serve HTTPS port is already in use",
+			Hint:    "Retry with --tailscale-serve-port <port> or free the conflicting route",
+		}
+	case containsAny(lower, "unknown flag", "flag provided but not defined", "unknown command", "unrecognized subcommand"):
+		return &TailscaleDiagnosticError{
+			Code:    TailscaleDiagUnsupportedCLI,
+			Message: "installed tailscale CLI does not support the required Serve flags",
+			Hint:    "Upgrade Tailscale to a recent version and retry",
+		}
+	case containsAny(lower, "acme", "too many certificates", "rate limit", "failed to get cert", "certificate error"):
+		return &TailscaleDiagnosticError{
+			Code:    TailscaleDiagCertFailed,
+			Message: "Tailscale failed to provision an HTTPS certificate",
+			Hint:    "Verify HTTPS certificates are enabled in your tailnet admin console and retry shortly",
+		}
+	case containsAny(lower, "network is unreachable", "no route to host", "i/o timeout", "temporary failure in name resolution"):
+		return &TailscaleDiagnosticError{
+			Code:    TailscaleDiagNetworkError,
+			Message: "Tailscale CLI could not reach the tailnet control plane",
+			Hint:    "Check network connectivity and run 'tailscale status'",
 		}
 	default:
+		msg := "tailscale CLI command failed (raw output redacted)"
+		if code, ok := extractExitCode(err); ok {
+			msg = fmt.Sprintf("tailscale CLI exited with status %d (raw output redacted)", code)
+		}
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagCommandFailed,
-			Message: "tailscale CLI command failed (output redacted)",
+			Message: msg,
+			Hint:    "Run 'tailscale status' and 'tailscale serve status' directly to inspect the full error",
 		}
+	}
+}
+
+func extractExitCode(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), true
+	}
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(err.Error()), "exit status "); ok {
+		if code, convErr := strconv.Atoi(strings.TrimSpace(rest)); convErr == nil {
+			return code, true
+		}
+	}
+	return 0, false
+}
+
+func classifyHTTPSProbeError(err error) *TailscaleDiagnosticError {
+	lower := ""
+	if err != nil {
+		lower = strings.ToLower(err.Error())
+	}
+
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) || containsAny(lower, "timeout", "timed out") {
+		return &TailscaleDiagnosticError{
+			Code:     TailscaleDiagProbeFailed,
+			Category: TailscaleProbeCategoryTimeout,
+			Message:  "HTTPS reachability probe timed out",
+			Hint:     "Verify this device is connected to your tailnet and that the configured Tailscale Serve HTTPS port is reachable",
+		}
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) || containsAny(lower, "no such host", "name resolution", "lookup ") {
+		return &TailscaleDiagnosticError{
+			Code:     TailscaleDiagProbeFailed,
+			Category: TailscaleProbeCategoryDNS,
+			Message:  "DNS lookup failed for the Tailscale HTTPS endpoint",
+			Hint:     "Verify MagicDNS is enabled and working on this device, then run 'tailscale status'",
+		}
+	}
+
+	var unknownAuthErr x509.UnknownAuthorityError
+	var hostnameErr x509.HostnameError
+	var certInvalidErr x509.CertificateInvalidError
+	var recordHeaderErr tls.RecordHeaderError
+	var alertErr tls.AlertError
+	if errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &recordHeaderErr) ||
+		errors.As(err, &alertErr) ||
+		containsAny(lower, "tls:", "x509:", "certificate", "handshake") {
+		return &TailscaleDiagnosticError{
+			Code:     TailscaleDiagProbeFailed,
+			Category: TailscaleProbeCategoryTLS,
+			Message:  "TLS handshake failed for the Tailscale HTTPS endpoint",
+			Hint:     "Verify HTTPS certificates are enabled in your tailnet admin console and wait a moment for certificate provisioning",
+		}
+	}
+
+	if errors.Is(err, syscall.ECONNREFUSED) || containsAny(lower, "connection refused") {
+		return &TailscaleDiagnosticError{
+			Code:     TailscaleDiagProbeFailed,
+			Category: TailscaleProbeCategoryConnectionRefused,
+			Message:  "connection refused by the Tailscale HTTPS endpoint",
+			Hint:     "Check that tailscaled is running and 'tailscale serve status' shows the HTTPS route",
+		}
+	}
+
+	return &TailscaleDiagnosticError{
+		Code:     TailscaleDiagProbeFailed,
+		Category: TailscaleProbeCategoryNetwork,
+		Message:  "network error while reaching the Tailscale HTTPS endpoint",
+		Hint:     "Check 'tailscale status' and 'tailscale serve status' to verify tailnet connectivity",
 	}
 }
 
@@ -196,6 +368,7 @@ func parseTailscaleStatus(raw []byte) (TailscaleStatus, error) {
 		return TailscaleStatus{}, &TailscaleDiagnosticError{
 			Code:    TailscaleDiagInvalidOutput,
 			Message: "unable to parse tailscale status JSON",
+			Hint:    "Run 'tailscale status --json' to verify the tailscale CLI output",
 		}
 	}
 	dnsName := normalizeTailscaleDNSName(payload.Self.DNSName)
@@ -222,29 +395,34 @@ func verifyTailscaleStatus(st TailscaleStatus) error {
 	case "Stopped":
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagStopped,
-			Message: "tailnet is stopped; run tailscale up before starting managed Tailscale Serve",
+			Message: "tailnet is stopped on this device",
+			Hint:    "Run 'tailscale up' before starting managed Tailscale Serve",
 		}
 	case "NeedsLogin", "NeedsMachineAuth":
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagNeedsLogin,
-			Message: "tailscale requires authentication; run tailscale up",
+			Message: "Tailscale requires authentication",
+			Hint:    "Run 'tailscale up' to sign in",
 		}
 	default:
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagNotRunning,
-			Message: "tailscale daemon is not in Running state",
+			Message: "Tailscale daemon is not in Running state",
+			Hint:    "Check 'tailscale status' and start Tailscale",
 		}
 	}
 	if st.DNSName == "" {
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagDNSUnavailable,
-			Message: "tailscale MagicDNS hostname is unavailable; enable MagicDNS for this tailnet",
+			Message: "Tailscale MagicDNS hostname is unavailable",
+			Hint:    "Enable MagicDNS for this tailnet",
 		}
 	}
 	if !st.HTTPSEnabled {
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagHTTPSDisabled,
-			Message: "HTTPS certificates are not enabled in Tailscale capabilities; enable HTTPS in your tailnet admin console",
+			Message: "HTTPS certificates are not enabled in Tailscale capabilities",
+			Hint:    "Enable HTTPS in your tailnet admin console",
 		}
 	}
 	return nil
@@ -409,9 +587,18 @@ type tailscaleServeManager struct {
 	localPort      int
 	repairInterval time.Duration
 
-	mu        sync.Mutex
-	dnsName   string
-	publicURL string
+	opSem chan struct{}
+
+	stateMu       sync.Mutex
+	enabled       bool
+	dnsName       string
+	publicURL     string
+	routeHolder   TailscaleRouteHolder
+	status        TailscaleHealthStatus
+	lastCheckAt   time.Time
+	lastHealthyAt time.Time
+	lastErr       string
+	lastErrCode   TailscaleDiagnosticCode
 }
 
 type tailscaleServeOptions struct {
@@ -459,7 +646,100 @@ func newTailscaleServeManager(opts tailscaleServeOptions) *tailscaleServeManager
 		mountPath:      mountPath,
 		localPort:      opts.LocalPort,
 		repairInterval: repairInterval,
+		enabled:        true,
+		opSem:          make(chan struct{}, 1),
 	}
+}
+
+func (m *tailscaleServeManager) StatusSnapshot() *app.DoctorTailscaleServeStatus {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	return &app.DoctorTailscaleServeStatus{
+		Enabled:       m.enabled,
+		Status:        string(m.status),
+		PublicURL:     m.publicURL,
+		ServePort:     m.servePort,
+		RouteHolder:   string(m.routeHolder),
+		LastCheckAt:   m.lastCheckAt,
+		LastHealthyAt: m.lastHealthyAt,
+		LastError:     m.lastErr,
+		LastErrorCode: string(m.lastErrCode),
+	}
+}
+
+func (m *tailscaleServeManager) recordRouteHealthy(dnsName string, status TailscaleHealthStatus) string {
+	publicURL := formatTailscalePublicURL(dnsName, m.servePort)
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	m.dnsName = dnsName
+	m.publicURL = publicURL
+	m.routeHolder = TailscaleRouteHolderOurs
+	m.setHealthyLocked(status)
+	return publicURL
+}
+
+func (m *tailscaleServeManager) recordDegraded(knownHolder TailscaleRouteHolder, err error) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if knownHolder != "" {
+		m.routeHolder = knownHolder
+	}
+	m.setDegradedLocked(err)
+}
+
+func (m *tailscaleServeManager) recordProbe(probedURL string, err error) {
+	m.stateMu.Lock()
+	defer m.stateMu.Unlock()
+	if m.publicURL != probedURL {
+		return
+	}
+	if err != nil {
+		m.setDegradedLocked(err)
+		return
+	}
+	m.setHealthyLocked(TailscaleHealthHealthy)
+}
+
+func (m *tailscaleServeManager) setDegradedLocked(err error) {
+	m.lastCheckAt = time.Now().UTC()
+	m.status = TailscaleHealthDegraded
+	if err == nil {
+		m.lastErr = ""
+		m.lastErrCode = ""
+		return
+	}
+	m.lastErr = err.Error()
+	var diagErr *TailscaleDiagnosticError
+	if errors.As(err, &diagErr) {
+		m.lastErrCode = diagErr.Code
+	} else {
+		m.lastErrCode = ""
+	}
+}
+
+func (m *tailscaleServeManager) setHealthyLocked(status TailscaleHealthStatus) {
+	now := time.Now().UTC()
+	m.lastCheckAt = now
+	m.lastHealthyAt = now
+	m.status = status
+	m.lastErr = ""
+	m.lastErrCode = ""
+}
+
+func (m *tailscaleServeManager) acquireOp(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case m.opSem <- struct{}{}:
+		return nil
+	}
+}
+
+func (m *tailscaleServeManager) releaseOp() {
+	<-m.opSem
 }
 
 func (m *tailscaleServeManager) readVerifiedStatus(ctx context.Context) (TailscaleStatus, error) {
@@ -524,32 +804,38 @@ func (m *tailscaleServeManager) disableRoute(ctx context.Context) error {
 }
 
 func (m *tailscaleServeManager) Enable(ctx context.Context) (string, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if err := m.acquireOp(ctx); err != nil {
+		return "", err
+	}
+	defer m.releaseOp()
 
 	st, err := m.readVerifiedStatus(ctx)
 	if err != nil {
+		m.recordDegraded("", err)
 		return "", err
 	}
 	holder, err := m.readHolder(ctx, st.DNSName)
 	if err != nil {
+		m.recordDegraded("", err)
 		return "", err
 	}
 	switch holder {
 	case TailscaleRouteHolderOther:
-		return "", &TailscaleDiagnosticError{
+		conflictErr := &TailscaleDiagnosticError{
 			Code:    TailscaleDiagPortConflict,
-			Message: fmt.Sprintf("Tailscale Serve HTTPS port %d is already in use by another live service; retry with --tailscale-serve-port <port>", m.servePort),
+			Message: fmt.Sprintf("Tailscale Serve HTTPS port %d is already in use by another live service", m.servePort),
+			Hint:    "Retry with --tailscale-serve-port <port> or free the existing route",
 		}
+		m.recordDegraded(holder, conflictErr)
+		return "", conflictErr
 	case TailscaleRouteHolderNone, TailscaleRouteHolderDead:
 		if err := m.applyRoute(ctx); err != nil {
+			m.recordDegraded(holder, err)
 			return "", err
 		}
 	case TailscaleRouteHolderOurs:
 	}
-	m.dnsName = st.DNSName
-	m.publicURL = formatTailscalePublicURL(st.DNSName, m.servePort)
-	return m.publicURL, nil
+	return m.recordRouteHealthy(st.DNSName, TailscaleHealthHealthy), nil
 }
 
 func (m *tailscaleServeManager) ProbeHTTPS(
@@ -558,14 +844,17 @@ func (m *tailscaleServeManager) ProbeHTTPS(
 	expectedEnvID domain.EnvironmentID,
 	allowedOrigins []string,
 ) error {
-	m.mu.Lock()
+	m.stateMu.Lock()
 	publicURL := m.publicURL
-	m.mu.Unlock()
+	m.stateMu.Unlock()
 	if publicURL == "" {
-		return &TailscaleDiagnosticError{
+		probeErr := &TailscaleDiagnosticError{
 			Code:    TailscaleDiagProbeFailed,
 			Message: "published Tailscale HTTPS URL is not initialized",
+			Hint:    "Restart xocode with --tailscale-serve enabled",
 		}
+		m.recordDegraded("", probeErr)
+		return probeErr
 	}
 	probeURL := fmt.Sprintf("%s/v%d/%s", strings.TrimSuffix(publicURL, "/"), rpc.Version, string(rpc.PeerInfo))
 	var lastErr error
@@ -575,26 +864,33 @@ func (m *tailscaleServeManager) ProbeHTTPS(
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return &TailscaleDiagnosticError{
-					Code:    TailscaleDiagTimeout,
-					Message: "Tailscale HTTPS reachability probe timed out",
+				timeoutErr := &TailscaleDiagnosticError{
+					Code:     TailscaleDiagTimeout,
+					Category: TailscaleProbeCategoryTimeout,
+					Message:  "Tailscale HTTPS reachability probe timed out",
+					Hint:     "Verify this device is connected to your tailnet and retry",
 				}
+				m.recordProbe(publicURL, timeoutErr)
+				return timeoutErr
 			case <-timer.C:
 			}
 		}
 		if err := m.probeHTTPSOnce(ctx, probeURL, localToken, expectedEnvID, allowedOrigins); err == nil {
+			m.recordProbe(publicURL, nil)
 			return nil
 		} else {
 			lastErr = err
 		}
 	}
-	if lastErr != nil {
-		return lastErr
+	if lastErr == nil {
+		lastErr = &TailscaleDiagnosticError{
+			Code:    TailscaleDiagProbeFailed,
+			Message: "published Tailscale HTTPS endpoint failed reachability verification",
+			Hint:    "Run 'tailscale status' and 'tailscale serve status' to verify the HTTPS route",
+		}
 	}
-	return &TailscaleDiagnosticError{
-		Code:    TailscaleDiagProbeFailed,
-		Message: "published Tailscale HTTPS endpoint failed reachability verification",
-	}
+	m.recordProbe(publicURL, lastErr)
+	return lastErr
 }
 
 func (m *tailscaleServeManager) probeHTTPSOnce(
@@ -620,16 +916,14 @@ func (m *tailscaleServeManager) probeHTTPSOnce(
 	}
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
-		return &TailscaleDiagnosticError{
-			Code:    TailscaleDiagProbeFailed,
-			Message: "published Tailscale HTTPS endpoint was not reachable",
-		}
+		return classifyHTTPSProbeError(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagProbeFailed,
 			Message: fmt.Sprintf("published Tailscale HTTPS endpoint returned unexpected HTTP status %d", resp.StatusCode),
+			Hint:    "Check 'tailscale serve status' to confirm the route points to this xocode server",
 		}
 	}
 	var out rpc.Response[app.PeerInfo]
@@ -637,12 +931,14 @@ func (m *tailscaleServeManager) probeHTTPSOnce(
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagProbeFailed,
 			Message: "published Tailscale HTTPS endpoint returned invalid identity payload",
+			Hint:    "Verify no other service is handling the configured Tailscale Serve HTTPS port",
 		}
 	}
 	if out.Error != "" || out.Value.EnvironmentID == "" || out.Value.EnvironmentID != expectedEnvID {
 		return &TailscaleDiagnosticError{
 			Code:    TailscaleDiagProbeFailed,
 			Message: "published Tailscale HTTPS endpoint did not match this xocode daemon identity",
+			Hint:    "Check for another xocode instance or proxy using the same Tailscale Serve port",
 		}
 	}
 	return nil
@@ -662,44 +958,56 @@ func (m *tailscaleServeManager) RunRepairLoop(ctx context.Context) {
 }
 
 func (m *tailscaleServeManager) repairOnce(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if ctx.Err() != nil {
+	if err := m.acquireOp(ctx); err != nil {
 		return
 	}
+	defer m.releaseOp()
+
 	st, err := m.readVerifiedStatus(ctx)
 	if err != nil {
+		m.recordDegraded("", err)
 		log.Printf("tailscale serve repair skipped: %v", err)
 		return
 	}
 	holder, err := m.readHolder(ctx, st.DNSName)
 	if err != nil {
+		m.recordDegraded("", err)
 		log.Printf("tailscale serve repair status check failed: %v", err)
 		return
 	}
 	switch holder {
 	case TailscaleRouteHolderOurs:
-		m.dnsName = st.DNSName
+		m.recordRouteHealthy(st.DNSName, TailscaleHealthHealthy)
 		return
 	case TailscaleRouteHolderOther:
-		log.Printf("tailscale serve repair skipped: HTTPS port %d is now owned by another live service", m.servePort)
+		conflictErr := &TailscaleDiagnosticError{
+			Code:    TailscaleDiagPortConflict,
+			Message: fmt.Sprintf("HTTPS port %d is now owned by another live service", m.servePort),
+			Hint:    "Restart xocode with --tailscale-serve-port <port> or free the conflicting route",
+		}
+		m.recordDegraded(holder, conflictErr)
+		log.Printf("tailscale serve repair skipped: %v", conflictErr)
 		return
 	case TailscaleRouteHolderNone, TailscaleRouteHolderDead:
 		if err := m.applyRoute(ctx); err != nil {
+			m.recordDegraded(holder, err)
 			log.Printf("tailscale serve repair failed: %v", err)
 			return
 		}
-		m.dnsName = st.DNSName
+		m.recordRouteHealthy(st.DNSName, TailscaleHealthRepaired)
 		log.Printf("tailscale serve repaired HTTPS route on port %d", m.servePort)
 	}
 }
 
 func (m *tailscaleServeManager) Teardown(ctx context.Context) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	if err := m.acquireOp(ctx); err != nil {
+		return err
+	}
+	defer m.releaseOp()
 
+	m.stateMu.Lock()
 	dnsName := m.dnsName
+	m.stateMu.Unlock()
 	if dnsName == "" {
 		return nil
 	}

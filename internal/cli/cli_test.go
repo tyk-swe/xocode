@@ -4045,7 +4045,7 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 		printedCommand(t, ctx, &errOut, done, string(req1)+" --decision accept")
 
 		withReq2 := orchestrator.CloneProjection(waiting)
-		withReq2.RuntimeRequests = append(withReq2.RuntimeRequests, domain.RuntimeRequest{
+		withReq2.RuntimeRequests = append([]domain.RuntimeRequest{{
 			ID:        req2,
 			ThreadID:  threadID,
 			RunID:     waiting.RuntimeRequests[0].RunID,
@@ -4053,7 +4053,7 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 			Status:    domain.RuntimeRequestPending,
 			Prompt:    "Missed approval?",
 			CreatedAt: time.Now().UTC(),
-		})
+		}}, withReq2.RuntimeRequests...)
 		check.NoError(t, owner.Store().Projections().Upsert(ctx, withReq2, 999), "Upsert req2")
 
 		streamCh <- tui.Event{Type: tui.EventResync}
@@ -4163,6 +4163,379 @@ func TestCLIEventDrivenWatcher(t *testing.T) {
 
 		watchCancel()
 		<-done
+	})
+}
+
+func startFakeRPCServer(t *testing.T, handler http.HandlerFunc) string {
+	t.Helper()
+	home := t.TempDir()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+
+	parsed, err := url.Parse(srv.URL)
+	check.NoError(t, err, "parse fake rpc url")
+	port, err := strconv.Atoi(parsed.Port())
+	check.NoError(t, err, "parse fake rpc port")
+
+	ep := rpc.Endpoint{
+		Host:    "127.0.0.1",
+		Scheme:  "http",
+		Port:    port,
+		Token:   "test-token",
+		Version: rpc.Version,
+	}
+	epPath := rpc.RunPath(home, "server.json")
+	check.NoError(t, os.MkdirAll(filepath.Dir(epPath), 0o700), "mkdir fake rpc run dir")
+	encoded, err := json.Marshal(ep)
+	check.NoError(t, err, "marshal fake rpc server.json")
+	check.NoError(t, os.WriteFile(epPath, encoded, 0o600), "write fake rpc server.json")
+	return home
+}
+
+func writeRPCValue[T any](w http.ResponseWriter, value T) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(rpc.Response[T]{Value: value})
+}
+
+func recordMaxAtomic(maxVal *atomic.Int64, current int64) {
+	for {
+		prev := maxVal.Load()
+		if current <= prev || maxVal.CompareAndSwap(prev, current) {
+			return
+		}
+	}
+}
+
+func TestWorkflowWatchAndPendingRequestsGetThreadOptimization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("watchWorkflowExec skips terminal steps, deduplicates active threads, and fetches concurrently within cap", func(t *testing.T) {
+		t.Parallel()
+
+		runID := domain.WorkflowRunID("wfr_opt_steps")
+		termCompleted := domain.ThreadID("thr-term-completed")
+		termFailed := domain.ThreadID("thr-term-failed")
+		termSkipped := domain.ThreadID("thr-term-skipped")
+		termCancelled := domain.ThreadID("thr-term-cancelled")
+		sharedActive := domain.ThreadID("thr-shared-active")
+		dupActive := domain.ThreadID("thr-dup-active")
+
+		steps := []domain.WorkflowStep{
+			{ID: "s-term-completed", WorkflowRunID: runID, Name: "completed", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepCompleted, ThreadID: &termCompleted},
+			{ID: "s-term-failed", WorkflowRunID: runID, Name: "failed", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepFailed, ThreadID: &termFailed},
+			{ID: "s-term-skipped", WorkflowRunID: runID, Name: "skipped", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepSkipped, ThreadID: &termSkipped},
+			{ID: "s-term-cancelled", WorkflowRunID: runID, Name: "cancelled", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepCancelled, ThreadID: &termCancelled},
+			{ID: "s-shared-term", WorkflowRunID: runID, Name: "shared-term", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepCompleted, ThreadID: &sharedActive},
+			{ID: "s-shared-active", WorkflowRunID: runID, Name: "shared-active", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepRunning, ThreadID: &sharedActive},
+			{ID: "s-dup-1", WorkflowRunID: runID, Name: "dup-1", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepRunning, ThreadID: &dupActive},
+			{ID: "s-dup-2", WorkflowRunID: runID, Name: "dup-2", Kind: domain.WorkflowStepAgent, Status: domain.WorkflowStepWaiting, ThreadID: &dupActive},
+		}
+		activeIDs := []domain.ThreadID{sharedActive, dupActive}
+		for i := range 10 {
+			id := domain.ThreadID(fmt.Sprintf("thr-active-%d", i))
+			activeIDs = append(activeIDs, id)
+			steps = append(steps, domain.WorkflowStep{
+				ID:            domain.WorkflowStepID(fmt.Sprintf("s-active-%d", i)),
+				WorkflowRunID: runID,
+				Name:          fmt.Sprintf("active-%d", i),
+				Kind:          domain.WorkflowStepAgent,
+				Status:        domain.WorkflowStepRunning,
+				ThreadID:      &id,
+			})
+		}
+
+		detail := workflow.RunDetail{
+			Run:   domain.WorkflowRun{ID: runID, WorkflowName: "multi-step", Status: domain.WorkflowRunRunning},
+			Steps: steps,
+		}
+
+		var mu sync.Mutex
+		getCounts := map[domain.ThreadID]int{}
+		var inFlight, maxInFlight atomic.Int64
+
+		statusPath := fmt.Sprintf("/v%d/status", rpc.Version)
+		eventsPath := fmt.Sprintf("/v%d/events", rpc.Version)
+		workflowRunPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.WorkflowRun)
+		resumePath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ResumeWorkflow)
+		getThreadPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.GetThread)
+		listThreadsPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ListThreads)
+
+		fakeHome := startFakeRPCServer(t, func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case statusPath:
+				writeRPCValue(w, rpc.Empty{})
+			case eventsPath:
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				w.WriteHeader(http.StatusOK)
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+			case workflowRunPath:
+				writeRPCValue(w, rpc.Pair[workflow.RunDetail, bool]{First: detail, Second: true})
+			case listThreadsPath:
+				writeRPCValue(w, []domain.ThreadShell{})
+			case getThreadPath:
+				var id domain.ThreadID
+				_ = json.NewDecoder(r.Body).Decode(&id)
+				cur := inFlight.Add(1)
+				recordMaxAtomic(&maxInFlight, cur)
+				time.Sleep(40 * time.Millisecond)
+				inFlight.Add(-1)
+
+				mu.Lock()
+				getCounts[id]++
+				mu.Unlock()
+
+				proj := domain.ThreadProjection{
+					Thread: domain.AppThread{ID: id},
+					TurnItems: []domain.TurnItem{{
+						ID:      domain.TurnItemID("item-" + string(id)),
+						Type:    domain.TurnItemCommandExecution,
+						Status:  domain.TurnItemStatusCompleted,
+						Command: "echo hi",
+					}},
+				}
+				writeRPCValue(w, rpc.Pair[domain.ThreadProjection, bool]{First: proj, Second: true})
+			case resumePath:
+				writeRPCValue(w, domain.WorkflowRun{ID: runID, WorkflowName: "multi-step", Status: domain.WorkflowRunCompleted})
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+		defer cancel()
+		var out, errOut bytes.Buffer
+		check.NoError(t, executeCLI(ctx, fakeHome, nil, &out, &errOut, "workflow", "resume", string(runID)), "workflow resume")
+
+		mu.Lock()
+		defer mu.Unlock()
+		for _, skipped := range []domain.ThreadID{termCompleted, termFailed, termSkipped, termCancelled} {
+			if got := getCounts[skipped]; got != 0 {
+				t.Fatalf("expected 0 GetThread calls for terminal thread %s, got %d", skipped, got)
+			}
+		}
+		for _, active := range activeIDs {
+			if got := getCounts[active]; got != 1 {
+				t.Fatalf("expected 1 GetThread call for active thread %s, got %d", active, got)
+			}
+		}
+		if len(getCounts) != len(activeIDs) {
+			t.Fatalf("expected %d unique GetThread calls, got %d (%v)", len(activeIDs), len(getCounts), getCounts)
+		}
+		if got := maxInFlight.Load(); got < 2 || got > 8 {
+			t.Fatalf("expected bounded concurrent GetThread fan-out in [2, 8], got maxInFlight=%d", got)
+		}
+	})
+
+	t.Run("pendingRequests skips announced requests on fallback polling and resync and preserves order under concurrency", func(t *testing.T) {
+		t.Parallel()
+
+		runID := domain.WorkflowRunID("wfr_opt_pending")
+		detail := workflow.RunDetail{
+			Run: domain.WorkflowRun{ID: runID, WorkflowName: "pending-watch", Status: domain.WorkflowRunRunning},
+		}
+
+		makeShellAndProj := func(idx int) (domain.ThreadShell, domain.ThreadProjection) {
+			tid := domain.ThreadID(fmt.Sprintf("thr-pending-%02d", idx))
+			rid := domain.RuntimeRequestID(fmt.Sprintf("req-pending-%02d", idx))
+			now := time.Now().UTC()
+			req := domain.RuntimeRequest{
+				ID:        rid,
+				ThreadID:  tid,
+				Kind:      domain.RequestKindCommand,
+				Status:    domain.RuntimeRequestPending,
+				Prompt:    fmt.Sprintf("Approve %02d?", idx),
+				CreatedAt: now,
+			}
+			proj := domain.ThreadProjection{
+				Thread:          domain.AppThread{ID: tid},
+				RuntimeRequests: []domain.RuntimeRequest{req},
+			}
+			shell := domain.BuildThreadShell(proj)
+			return shell, proj
+		}
+
+		var stateMu sync.Mutex
+		var shells []domain.ThreadShell
+		projections := map[domain.ThreadID]domain.ThreadProjection{}
+		delays := map[domain.ThreadID]time.Duration{}
+		for i := range 10 {
+			sh, pr := makeShellAndProj(i)
+			shells = append(shells, sh)
+			projections[sh.ID] = pr
+			delays[sh.ID] = time.Duration(10-i) * 6 * time.Millisecond
+		}
+
+		var listCalls, getCalls, inFlight, maxInFlight atomic.Int64
+		releaseResume := make(chan struct{})
+
+		statusPath := fmt.Sprintf("/v%d/status", rpc.Version)
+		eventsPath := fmt.Sprintf("/v%d/events", rpc.Version)
+		workflowRunPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.WorkflowRun)
+		resumePath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ResumeWorkflow)
+		getThreadPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.GetThread)
+		listThreadsPath := fmt.Sprintf("/v%d/%s", rpc.Version, rpc.ListThreads)
+
+		runWatcherCase := func(t *testing.T, useEventResync bool) {
+			t.Helper()
+			listCalls.Store(0)
+			getCalls.Store(0)
+			inFlight.Store(0)
+			maxInFlight.Store(0)
+			releaseResume = make(chan struct{})
+
+			stateMu.Lock()
+			shells = shells[:10]
+			stateMu.Unlock()
+
+			resyncCh := make(chan struct{}, 8)
+			fakeHome := startFakeRPCServer(t, func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case statusPath:
+					writeRPCValue(w, rpc.Empty{})
+				case eventsPath:
+					if !useEventResync {
+						http.Error(w, "events unavailable", http.StatusServiceUnavailable)
+						return
+					}
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.WriteHeader(http.StatusOK)
+					enc := json.NewEncoder(w)
+					flusher, _ := w.(http.Flusher)
+					var seq uint64
+					sendResync := func() bool {
+						seq++
+						if enc.Encode(rpc.Frame{Sequence: seq, Event: tui.Event{Type: tui.EventResync}}) != nil {
+							return false
+						}
+						if flusher != nil {
+							flusher.Flush()
+						}
+						return true
+					}
+					if !sendResync() {
+						return
+					}
+					for {
+						select {
+						case <-r.Context().Done():
+							return
+						case <-resyncCh:
+							if !sendResync() {
+								return
+							}
+						}
+					}
+				case workflowRunPath:
+					writeRPCValue(w, rpc.Pair[workflow.RunDetail, bool]{First: detail, Second: true})
+				case listThreadsPath:
+					listCalls.Add(1)
+					stateMu.Lock()
+					outShells := slices.Clone(shells)
+					stateMu.Unlock()
+					writeRPCValue(w, outShells)
+				case getThreadPath:
+					var id domain.ThreadID
+					_ = json.NewDecoder(r.Body).Decode(&id)
+					getCalls.Add(1)
+					cur := inFlight.Add(1)
+					recordMaxAtomic(&maxInFlight, cur)
+
+					stateMu.Lock()
+					proj, ok := projections[id]
+					delay := delays[id]
+					stateMu.Unlock()
+
+					if delay > 0 {
+						time.Sleep(delay)
+					}
+					inFlight.Add(-1)
+					writeRPCValue(w, rpc.Pair[domain.ThreadProjection, bool]{First: proj, Second: ok})
+				case resumePath:
+					select {
+					case <-r.Context().Done():
+						return
+					case <-releaseResume:
+						writeRPCValue(w, domain.WorkflowRun{ID: runID, WorkflowName: "pending-watch", Status: domain.WorkflowRunCompleted})
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			var out, errOut lockedBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- executeCLI(ctx, fakeHome, nil, &out, &errOut, "workflow", "resume", string(runID))
+			}()
+
+			printedCommand(t, ctx, &errOut, done, "req-pending-09 --decision accept")
+
+			if got := getCalls.Load(); got != 10 {
+				t.Fatalf("expected 10 initial GetThread calls, got %d", got)
+			}
+			if got := maxInFlight.Load(); got < 2 || got > 8 {
+				t.Fatalf("expected bounded concurrent GetThread fan-out in [2, 8], got maxInFlight=%d", got)
+			}
+
+			stderrText := errOut.String()
+			lastPos := -1
+			for i := range 10 {
+				needle := fmt.Sprintf("req-pending-%02d --decision accept", i)
+				pos := strings.Index(stderrText, needle)
+				if pos < 0 {
+					t.Fatalf("missing request %s in stderr:\n%s", needle, stderrText)
+				}
+				if pos <= lastPos {
+					t.Fatalf("expected deterministic request ordering; %s appeared at %d after %d:\n%s", needle, pos, lastPos, stderrText)
+				}
+				lastPos = pos
+			}
+
+			if useEventResync {
+				resyncCh <- struct{}{}
+				resyncCh <- struct{}{}
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for listCalls.Load() < 3 && time.Now().Before(deadline) {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if listCalls.Load() < 3 {
+				t.Fatalf("expected at least 3 ListThreads reconciliations, got %d", listCalls.Load())
+			}
+			if got := getCalls.Load(); got != 10 {
+				t.Fatalf("expected 0 additional GetThread calls for already-announced requests, got %d total", got)
+			}
+
+			newShell, newProj := makeShellAndProj(10)
+			stateMu.Lock()
+			shells = append(shells, newShell)
+			projections[newShell.ID] = newProj
+			delays[newShell.ID] = 0
+			stateMu.Unlock()
+			if useEventResync {
+				resyncCh <- struct{}{}
+			}
+
+			printedCommand(t, ctx, &errOut, done, "req-pending-10 --decision accept")
+			if got := getCalls.Load(); got != 11 {
+				t.Fatalf("expected exactly 1 additional GetThread call for newly added unannounced request, got %d total", got)
+			}
+
+			close(releaseResume)
+			check.NoError(t, <-done, "workflow resume completion")
+		}
+
+		t.Run("fallback polling", func(t *testing.T) {
+			runWatcherCase(t, false)
+		})
+		t.Run("event resync", func(t *testing.T) {
+			runWatcherCase(t, true)
+		})
 	})
 }
 
@@ -5622,6 +5995,9 @@ case "$1 $2" in
   *) echo "unknown pr $3" >&2; exit 1 ;;
   esac
   ;;
+"api graphql")
+  printf '{"data":{"viewer":{"login":"tester"},"repository":{"n0":{"number":1,"title":"Layer 1","url":"https://github.com/example/repo/pull/1","headRefName":"feat-1","baseRefName":"main","headRefOid":"%s","state":"OPEN"}}}}\n' "$SHA1"
+  ;;
 "pr edit") exit 0 ;;
 "pr merge") exit 0 ;;
 *) echo "unexpected command $*" >&2; exit 1 ;;
@@ -5845,6 +6221,17 @@ func TestThreadTagAndListTagFilters(t *testing.T) {
 	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(manualID), "--add", "manual")
 	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "--remove", "ci", "--add", "nightly")
 
+	onlyAutoTable := mustRunCLI(t, homeDir, adapters, "thread", "list", "--tag", "auto")
+	if !strings.Contains(onlyAutoTable, "TAGS") || !strings.Contains(onlyAutoTable, "auto, nightly") {
+		t.Fatalf("expected TAGS column with 'auto, nightly' in thread list table, got:\n%s", onlyAutoTable)
+	}
+
+	untaggedID := startThread("Untagged Thread")
+	allTable := mustRunCLI(t, homeDir, adapters, "thread", "list")
+	if !strings.Contains(allTable, "TAGS") || !strings.Contains(allTable, "auto, nightly") || !strings.Contains(allTable, string(untaggedID)) {
+		t.Fatalf("expected TAGS column and untagged thread in thread list table, got:\n%s", allTable)
+	}
+
 	onlyAutoJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--tag", "auto")
 	var onlyAuto []domain.ThreadShell
 	if err := json.Unmarshal([]byte(onlyAutoJSON), &onlyAuto); err != nil {
@@ -5859,8 +6246,58 @@ func TestThreadTagAndListTagFilters(t *testing.T) {
 	if err := json.Unmarshal([]byte(hideAutoJSON), &hideAuto); err != nil {
 		t.Fatalf("unmarshal thread list --hide-tag: %v\n%s", err, hideAutoJSON)
 	}
-	if len(hideAuto) != 1 || hideAuto[0].ID != manualID {
-		t.Fatalf("thread list --hide-tag auto = %+v, want only %s", hideAuto, manualID)
+	if len(hideAuto) != 2 {
+		t.Fatalf("thread list --hide-tag auto = %+v, want 2 visible threads (%s and %s)", hideAuto, manualID, untaggedID)
+	}
+
+	archivedOtherID := startThread("Archived Other Thread")
+	mustRunCLI(t, homeDir, adapters, "thread", "archive", string(archivedOtherID))
+
+	ctx := context.Background()
+	a, err := app.Open(ctx, app.WithHomeDir(homeDir), app.WithExtraAdapters(adapters...))
+	if err != nil {
+		t.Fatalf("app.Open: %v", err)
+	}
+	projects, err := a.ListProjects(ctx)
+	if err != nil || len(projects) == 0 {
+		_ = a.Close(ctx)
+		t.Fatalf("ListProjects: %v (%d)", err, len(projects))
+	}
+	childID := domain.NewThreadID()
+	subRel := domain.ThreadRelationshipSubagent
+	if _, err := a.Apply(ctx, domain.ThreadCreateCommand{
+		BaseCommand:     domain.NewBaseCommand(childID, domain.CmdThreadCreate),
+		ProjectID:       projects[0].ID,
+		Title:           "Active Child Of Archived Auto Parent",
+		ModelSelection:  domain.ModelSelection{InstanceID: "mock", Model: "mock-model"},
+		RuntimeMode:     domain.RuntimeModeFullAccess,
+		InteractionMode: domain.InteractionModeDefault,
+		Lineage: &domain.ThreadLineage{
+			ParentThreadID:       &autoID,
+			RelationshipToParent: &subRel,
+			RootThreadID:         autoID,
+		},
+		CreationSource: domain.CreationSourceCLI,
+	}); err != nil {
+		_ = a.Close(ctx)
+		t.Fatalf("apply child thread create: %v", err)
+	}
+	_ = a.Close(ctx)
+
+	mustRunCLI(t, homeDir, adapters, "thread", "archive", string(autoID))
+
+	hideArchivedParentJSON := mustRunCLI(t, homeDir, adapters, "--json", "thread", "list", "--hide-tag", "auto")
+	var hideArchivedParent []domain.ThreadShell
+	if err := json.Unmarshal([]byte(hideArchivedParentJSON), &hideArchivedParent); err != nil {
+		t.Fatalf("unmarshal thread list --hide-tag with archived parent: %v\n%s", err, hideArchivedParentJSON)
+	}
+	for _, s := range hideArchivedParent {
+		if s.ID == autoID || s.ID == childID || s.ID == archivedOtherID {
+			t.Fatalf("thread list --hide-tag auto unexpectedly included %s (%s): %+v", s.ID, s.Title, hideArchivedParent)
+		}
+	}
+	if len(hideArchivedParent) != 2 {
+		t.Fatalf("thread list --hide-tag auto after archiving parent = %+v, want only %s and %s", hideArchivedParent, manualID, untaggedID)
 	}
 
 	mustRunCLI(t, homeDir, adapters, "thread", "tag", string(autoID), "--clear")
@@ -5919,6 +6356,9 @@ func TestCLIConfigGetAndSetFallbackAndModelVisibility(t *testing.T) {
 	if !strings.Contains(showOut, "Fallback Provider:  codex") || !strings.Contains(showOut, "Fallback Model:     mock-backup") {
 		t.Fatalf("expected fallback defaults in config show:\n%s", showOut)
 	}
+	if !strings.Contains(showOut, "claude visibility:") || !strings.Contains(showOut, "hidden_models=legacy-1,legacy-2") || !strings.Contains(showOut, "model_order=mock-first,mock-second") {
+		t.Fatalf("expected provider visibility rules in config show:\n%s", showOut)
+	}
 
 	mustRunCLI(t, homeDir, nil, "config", "set", "defaults.fallback_provider", "")
 	mustRunCLI(t, homeDir, nil, "config", "set", "providers.claude.hidden_models", "")
@@ -5927,6 +6367,167 @@ func TestCLIConfigGetAndSetFallbackAndModelVisibility(t *testing.T) {
 	}
 	if got := strings.TrimSpace(mustRunCLI(t, homeDir, nil, "config", "get", "providers.claude.hidden_models")); got != "" {
 		t.Fatalf("expected cleared hidden_models, got %q", got)
+	}
+}
+
+func TestCLIConfigGetParityWithSupportedKeysAndCompletion(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	mustRunCLI(t, homeDir, nil, "config", "init")
+
+	items, _, _ := runComplete(t, homeDir, "config", "get", "")
+	getCandidates := completionValues(items)
+	if len(getCandidates) == 0 {
+		t.Fatal("expected non-empty config get completion candidates")
+	}
+
+	// Verify previously rejected key families and read-only keys are present and readable.
+	requiredKeys := []string{
+		"settlement.after_days",
+		"settlement.settle_on_pull_request_terminal",
+		"settlement.keep_threads_with_pull_requests",
+		"compaction.auto_compact_tokens",
+		"compaction.idle_mode",
+		"compaction.idle_lead_seconds",
+		"compaction.handoff_token_cap",
+		"notifications.enabled",
+		"notifications.method",
+		"notifications.only_when_unfocused",
+		"notifications.tmux_passthrough",
+		"notifications.on_complete",
+		"notifications.on_failure",
+		"notifications.on_prompt",
+		"server.host",
+		"server.port",
+		"server.tls_cert_file",
+		"server.tls_key_file",
+		"server.tailscale_serve",
+		"server.tailscale_serve_port",
+		"diagnostics.otlp_endpoint",
+		"diagnostics.keep_awake",
+		"diagnostics.prune_interval_hours",
+		"diagnostics.outbox_retention_hours",
+		"diagnostics.tool_payload_retention_days",
+		"text_generation.provider",
+		"text_generation.base_url",
+		"text_generation.api_key_env",
+		"text_generation.api_key_ref",
+		"text_generation.model",
+		"text_generation.models.default",
+		"text_generation.models.thread_title",
+		"text_generation.models.pr_guide",
+		"text_generation.models.commit",
+		"text_generation.models.branch",
+		"text_generation.models.pr_copy",
+		"mcp.bind_address",
+		"mcp.port",
+		"mcp.allow_local_webhooks",
+		"new_worktrees_start_from_origin",
+		"providers.claude.models",
+	}
+	for _, key := range requiredKeys {
+		if !slices.Contains(getCandidates, key) {
+			t.Fatalf("expected %q in config get completion candidates", key)
+		}
+	}
+
+	for _, key := range getCandidates {
+		if _, stderr, err := runCLI(t, homeDir, nil, "config", "get", key); err != nil {
+			t.Fatalf("config get %s failed: %v (stderr: %s)", key, err, stderr)
+		}
+		jsonOut, stderr, err := runCLI(t, homeDir, nil, "config", "get", key, "--json")
+		if err != nil {
+			t.Fatalf("config get %s --json failed: %v (stderr: %s)", key, err, stderr)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &payload); err != nil {
+			t.Fatalf("config get %s --json invalid JSON: %v\n%s", key, err, jsonOut)
+		}
+		if payload["key"] != key {
+			t.Fatalf("config get %s --json key = %v, want %s", key, payload["key"], key)
+		}
+	}
+
+	// Read-only keys must not be accepted by config set.
+	if _, _, err := runCLI(t, homeDir, nil, "config", "set", "new_worktrees_start_from_origin", "true"); err == nil {
+		t.Fatal("expected config set new_worktrees_start_from_origin to fail")
+	}
+	if _, _, err := runCLI(t, homeDir, nil, "config", "set", "providers.claude.models", "m1"); err == nil {
+		t.Fatal("expected config set providers.claude.models to fail")
+	}
+}
+
+func TestCLIFailoverWarningsForScheduleAndCopy(t *testing.T) {
+	t.Parallel()
+
+	homeDir := t.TempDir()
+	repo := newCLIRepo(t, "failover-cli")
+
+	primary := mock.New(mock.WithInstanceID("claude"))
+	fallback := mock.New(mock.WithInstanceID("codex"), mock.WithDefaultScript(mock.TurnScript{
+		TextDeltas: []string{"feat/failover-cli"},
+	}))
+	cfg := config.DefaultConfig(homeDir)
+	cfg.Defaults.Provider = "claude"
+	cfg.Defaults.Model = "mock-model-1"
+	cfg.Defaults.FallbackProvider = "codex"
+	cfg.Defaults.FallbackModel = "mock-model-2"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"claude": {Driver: domain.DriverClaude, DefaultModel: "mock-model-1"},
+		"codex":  {Driver: domain.DriverCodex, DefaultModel: "mock-model-1"},
+	}
+	check.NoError(t, config.Save(cfg), "Save config")
+
+	srv := serveTest(t, homeDir, app.WithExtraAdapters(primary, fallback))
+	ctx := t.Context()
+	proj, _, err := srv.App.EnsureProject(ctx, repo)
+	check.NoError(t, err, "ensure project")
+
+	future := time.Now().UTC().Add(time.Hour)
+	check.NoError(t, srv.App.Store().Usage().UpsertProviderQuota(ctx, domain.RateLimitSnapshot{
+		ProviderInstanceID: "claude",
+		Driver:             domain.DriverClaude,
+		LimitID:            "five_hour",
+		Windows:            []domain.QuotaWindow{{Name: "five_hour", UsedPercent: 100, ResetsAt: &future}},
+		UpdatedAt:          time.Now().UTC(),
+	}), "seed exhausted primary quota")
+
+	schedOut, schedErr, err := runCLI(t, homeDir, nil, "schedule", "create", "--project", string(proj.ID), "--title", "Warn check", "--prompt", "run", "--schedule", "1h")
+	check.NoError(t, err, "schedule create text")
+	if !strings.Contains(schedOut, "Created schedule") {
+		t.Fatalf("expected Created schedule in stdout, got:\n%s", schedOut)
+	}
+	if !strings.Contains(schedErr, "Warning:") || !strings.Contains(schedErr, "codex/mock-model-2") {
+		t.Fatalf("expected failover warning on stderr for schedule create, got:\n%s", schedErr)
+	}
+
+	schedJSON, _, err := runCLI(t, homeDir, nil, "schedule", "create", "--project", string(proj.ID), "--title", "Warn check json", "--prompt", "run", "--schedule", "1h", "--json")
+	check.NoError(t, err, "schedule create json")
+	var schedPayload struct {
+		ID             string `json:"scheduledTaskId"`
+		FallbackNotice string `json:"fallbackNotice"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(schedJSON), &schedPayload), "unmarshal schedule json")
+	if schedPayload.ID == "" || !strings.Contains(schedPayload.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected id and fallbackNotice in schedule create --json, got %+v", schedPayload)
+	}
+
+	copyOut, copyErr, err := runCLI(t, homeDir, nil, "git", "branch-name", "--project", string(proj.ID), "add failover warnings")
+	check.NoError(t, err, "git branch-name text")
+	if strings.TrimSpace(copyOut) == "" {
+		t.Fatal("expected generated branch name on stdout")
+	}
+	if !strings.Contains(copyErr, "Warning:") || !strings.Contains(copyErr, "codex/mock-model-2") {
+		t.Fatalf("expected failover warning on stderr for git branch-name, got:\n%s", copyErr)
+	}
+
+	copyJSON, _, err := runCLI(t, homeDir, nil, "git", "branch-name", "--project", string(proj.ID), "add failover warnings", "--json")
+	check.NoError(t, err, "git branch-name json")
+	var copyPayload app.CopyResult
+	check.NoError(t, json.Unmarshal([]byte(copyJSON), &copyPayload), "unmarshal copy json")
+	if !strings.Contains(copyPayload.FallbackNotice, "codex/mock-model-2") {
+		t.Fatalf("expected fallbackNotice in git branch-name --json, got %+v", copyPayload)
 	}
 }
 
@@ -6018,6 +6619,7 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		for _, promptText := range []string{
 			"Fix the failing unit test",
 			"Fix internal/cli/root.go tests",
+			"CI/CD pipeline is failing",
 		} {
 			adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
 			req, called, err := runRoot("--provider", "mock", promptText)
@@ -6103,8 +6705,43 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		if d.Worktree == nil || !*d.Worktree || d.Branch != "feat/draft" || d.BaseRef != "main" {
 			t.Fatalf("unexpected draft worktree fields: %+v", d)
 		}
-		if !slices.Equal(d.AdditionalDirs, []string{extraDir}) {
+		if !slices.Equal(d.AdditionalDirs, []string{canonExtra}) {
 			t.Fatalf("unexpected draft AdditionalDirs: %v", d.AdditionalDirs)
+		}
+	})
+
+	t.Run("relative --add-dir resolves against -C workspace root in draft mode", func(t *testing.T) {
+		parent := t.TempDir()
+		targetRepo := filepath.Join(parent, "repo")
+		siblingShared := filepath.Join(parent, "shared")
+		check.NoError(t, os.MkdirAll(targetRepo, 0o755), "mkdir targetRepo")
+		check.NoError(t, os.MkdirAll(siblingShared, 0o755), "mkdir siblingShared")
+		canonShared, err := filepath.EvalSymlinks(siblingShared)
+		check.NoError(t, err, "eval symlinks siblingShared")
+		t.Chdir(t.TempDir())
+
+		req, called, err := runRoot("-C", targetRepo, "--provider", "mock", "--add-dir", "../shared")
+		check.NoError(t, err, "relative add-dir with -C")
+		if !called || req.InitialDraft == nil {
+			t.Fatalf("expected draft TUI launch, got called=%v req=%+v", called, req)
+		}
+		if !slices.Equal(req.InitialDraft.AdditionalDirs, []string{canonShared}) {
+			t.Fatalf("expected canonical AdditionalDirs [%q], got %v", canonShared, req.InitialDraft.AdditionalDirs)
+		}
+	})
+
+	t.Run("existing directory with spaces classifies as path", func(t *testing.T) {
+		parent := t.TempDir()
+		spacedDir := filepath.Join(parent, "dir with spaces")
+		check.NoError(t, os.MkdirAll(spacedDir, 0o755), "mkdir spacedDir")
+		t.Chdir(parent)
+
+		for _, arg := range []string{spacedDir, "./dir with spaces", "dir with spaces"} {
+			req, called, err := runRoot(arg)
+			check.NoError(t, err, "launch with spaced dir "+arg)
+			if !called || req.InitialThread != "" || req.InitialProject == "" {
+				t.Fatalf("expected project draft launch for %q, got called=%v req=%+v", arg, called, req)
+			}
 		}
 	})
 
@@ -6147,6 +6784,9 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 		}{
 			{name: "unknown single word", args: []string{"--provider", "mock", "unknown-command"}, want: "unknown command"},
 			{name: "missing path with spaces", args: []string{"--provider", "mock", filepath.Join(repo, "missing folder")}, want: "workspace path"},
+			{name: "missing explicit relative path with spaces", args: []string{"--provider", "mock", "./dir with spaces"}, want: "workspace path"},
+			{name: "unknown provider", args: []string{"--provider", "nonexistent"}, want: "mock"},
+			{name: "nonexistent local add-dir", args: []string{"--add-dir", filepath.Join(t.TempDir(), "does-not-exist")}, want: "does not exist"},
 			{name: "continue with worktree", args: []string{"-c", "--worktree"}, want: "--continue"},
 			{name: "resume with scratch", args: []string{"-r", "--scratch"}, want: "--resume"},
 			{name: "continue with prompt", args: []string{"-c", "-p", "hi"}, want: "--continue"},
@@ -6192,4 +6832,129 @@ func TestRootSessionFlagsPromptAutostartAndDraftOverrides(t *testing.T) {
 			t.Fatalf("expected model mock-short via -m, got %q", res.Thread.ModelSelection.Model)
 		}
 	})
+}
+
+func TestCLIThreadTriageVariadicCommands(t *testing.T) {
+	t.Parallel()
+	home, repo := t.TempDir(), newCLIRepo(t, "variadic-triage")
+	adapter := mock.New(mock.WithInstanceID("mock"))
+	adapters := []provider.ProviderAdapter{adapter}
+	serveTest(t, home, app.WithExtraAdapters(adapter))
+
+	createThread := func(title string) string {
+		t.Helper()
+		adapter.EnqueueScript(mock.TurnScript{TextDeltas: []string{"done"}})
+		out := mustRunCLI(t, home, adapters, "thread", "start", "hi", "--project", repo, "--provider", "mock", "--title", title, "--json")
+		var res struct {
+			Thread domain.AppThread `json:"thread"`
+		}
+		check.NoError(t, json.Unmarshal([]byte(out), &res), "parse created thread")
+		return string(res.Thread.ID)
+	}
+
+	id1 := createThread("Batch one")
+	id2 := createThread("Batch two")
+	id3 := createThread("Batch three")
+
+	singleArchiveJSON := mustRunCLI(t, home, adapters, "thread", "archive", id1, "--json")
+	var singleArchive map[string]any
+	check.NoError(t, json.Unmarshal([]byte(singleArchiveJSON), &singleArchive), "parse single archive json")
+	if singleArchive["archived"] != true || singleArchive["threadId"] != id1 {
+		t.Fatalf("single-ID archive JSON contract changed: %+v", singleArchive)
+	}
+
+	singleUnarchiveOut := mustRunCLI(t, home, adapters, "thread", "unarchive", id1)
+	if !strings.Contains(singleUnarchiveOut, "Unarchived thread "+id1) {
+		t.Fatalf("single-ID unarchive stdout changed: %q", singleUnarchiveOut)
+	}
+
+	type batchResp struct {
+		Action    string `json:"action"`
+		Succeeded int    `json:"succeeded"`
+		Failed    int    `json:"failed"`
+		Results   []struct {
+			Input    string `json:"input"`
+			ThreadID string `json:"threadId"`
+			OK       bool   `json:"ok"`
+			Error    string `json:"error"`
+		} `json:"results"`
+	}
+
+	archiveBatchOut := mustRunCLI(t, home, adapters, "thread", "archive", id1, id2)
+	if !strings.Contains(archiveBatchOut, "Archived thread "+id1) || !strings.Contains(archiveBatchOut, "Archived thread "+id2) || !strings.Contains(archiveBatchOut, "Summary: 2 succeeded, 0 failed") {
+		t.Fatalf("unexpected batch archive stdout:\n%s", archiveBatchOut)
+	}
+
+	unarchiveJSON := mustRunCLI(t, home, adapters, "thread", "unarchive", id1, id2, "--json")
+	var unarchiveRes batchResp
+	check.NoError(t, json.Unmarshal([]byte(unarchiveJSON), &unarchiveRes), "parse batch unarchive json")
+	if unarchiveRes.Action != "unarchive" || unarchiveRes.Succeeded != 2 || unarchiveRes.Failed != 0 || len(unarchiveRes.Results) != 2 {
+		t.Fatalf("unexpected batch unarchive json: %+v", unarchiveRes)
+	}
+
+	settleJSON := mustRunCLI(t, home, adapters, "thread", "settle", id1, id2, "--json")
+	var settleRes batchResp
+	check.NoError(t, json.Unmarshal([]byte(settleJSON), &settleRes), "parse batch settle json")
+	if settleRes.Action != "settle" || settleRes.Succeeded != 2 || settleRes.Failed != 0 {
+		t.Fatalf("unexpected batch settle json: %+v", settleRes)
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{name: "snooze", args: []string{"thread", "snooze", id1, id2, "--until", "2h", "--json"}},
+		{name: "unsnooze", args: []string{"thread", "unsnooze", id1, id2, "--json"}},
+		{name: "unread", args: []string{"thread", "unread", id1, id2, "--json"}},
+		{name: "read", args: []string{"thread", "read", id1, id2, "--json"}},
+	} {
+		out := mustRunCLI(t, home, adapters, tc.args...)
+		var res batchResp
+		check.NoError(t, json.Unmarshal([]byte(out), &res), "parse batch "+tc.name+" json")
+		if res.Action != tc.name || res.Succeeded != 2 || res.Failed != 0 {
+			t.Fatalf("unexpected batch %s json: %+v", tc.name, res)
+		}
+	}
+
+	singleReadJSON := mustRunCLI(t, home, adapters, "thread", "read", id1, "--json")
+	var receipt domain.CommandReceipt
+	check.NoError(t, json.Unmarshal([]byte(singleReadJSON), &receipt), "parse single read receipt")
+	if receipt.CommandID == "" {
+		t.Fatalf("single-ID inbox JSON contract changed: %+v", receipt)
+	}
+
+	stdout, stderr, err := runCLI(t, home, adapters, "thread", "archive", id1, "thr_does_not_exist")
+	if err == nil {
+		t.Fatalf("expected non-zero error on partial failure")
+	}
+	if !strings.Contains(stdout, "Archived thread "+id1) || !strings.Contains(stdout, "Summary: 1 succeeded, 1 failed") {
+		t.Fatalf("expected partial failure summary on stdout, got:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "Failed thr_does_not_exist:") {
+		t.Fatalf("expected failed ID on stderr, got:\n%s", stderr)
+	}
+
+	stdout, _, err = runCLI(t, home, adapters, "thread", "archive", id2, "thr_does_not_exist", "--json")
+	if err == nil {
+		t.Fatalf("expected non-zero error on partial failure with --json")
+	}
+	var partial batchResp
+	check.NoError(t, json.Unmarshal([]byte(stdout), &partial), "parse partial failure json")
+	if partial.Succeeded != 1 || partial.Failed != 1 || len(partial.Results) != 2 || !partial.Results[0].OK || partial.Results[1].OK || partial.Results[1].Error == "" {
+		t.Fatalf("unexpected partial failure json: %+v", partial)
+	}
+
+	delJSON := mustRunCLI(t, home, adapters, "thread", "delete", id1, id2, "--force", "--json")
+	var delRes batchResp
+	check.NoError(t, json.Unmarshal([]byte(delJSON), &delRes), "parse batch delete json")
+	if delRes.Action != "delete" || delRes.Succeeded != 2 || delRes.Failed != 0 {
+		t.Fatalf("unexpected batch delete json: %+v", delRes)
+	}
+
+	singleDelJSON := mustRunCLI(t, home, adapters, "thread", "delete", id3, "--json")
+	var singleDel map[string]any
+	check.NoError(t, json.Unmarshal([]byte(singleDelJSON), &singleDel), "parse single delete json")
+	if singleDel["deleted"] != true || singleDel["threadId"] != id3 {
+		t.Fatalf("single-ID delete JSON contract changed: %+v", singleDel)
+	}
 }

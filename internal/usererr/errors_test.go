@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 )
 
@@ -196,9 +197,23 @@ func TestFormatTransportACPConfigAndInternalErrors(t *testing.T) {
 func TestDoctorPresentationHelpers(t *testing.T) {
 	t.Parallel()
 
-	issues := DoctorHealthIssues("corrupt", false, false)
+	issues := DoctorHealthIssues("corrupt", false, false, TailscaleServeHealth{})
 	if len(issues) != 3 {
 		t.Fatalf("expected 3 health issues, got %v", issues)
+	}
+
+	tsHealthy := DoctorHealthIssues("ok", true, true, TailscaleServeHealth{Enabled: true, Degraded: false})
+	if len(tsHealthy) != 0 {
+		t.Fatalf("expected no health issues for healthy Tailscale Serve, got %v", tsHealthy)
+	}
+
+	tsDegraded := DoctorHealthIssues("ok", true, true, TailscaleServeHealth{
+		Enabled:   true,
+		Degraded:  true,
+		LastError: "Tailscale Serve: unable to connect to local tailscaled daemon. Start the tailscaled service and retry",
+	})
+	if len(tsDegraded) != 1 || !strings.Contains(tsDegraded[0], "Tailscale Serve degraded") || !strings.Contains(tsDegraded[0], "Start the tailscaled service") {
+		t.Fatalf("unexpected degraded Tailscale Serve issues: %v", tsDegraded)
 	}
 
 	tuiQueue := FormatDoctorQueueHealth(TUI, map[string]int64{"failed": 2})
@@ -235,5 +250,121 @@ func TestDoctorPresentationHelpers(t *testing.T) {
 	}
 	if got := FormatDoctorProcessElapsed(95_000); got != "1m35s" {
 		t.Fatalf("FormatDoctorProcessElapsed(95_000) = %q, want %q", got, "1m35s")
+	}
+
+	wt := FormatDoctorLastWorktreeCleanup(time.Date(2026, 4, 1, 12, 5, 0, 0, time.UTC), 3, 1, 2, 1)
+	if !strings.Contains(wt, "2026-04-01T12:05:00Z") || !strings.Contains(wt, "3 evaluated, 1 enqueued, 2 orphan(s) cleaned, 1 skipped") {
+		t.Fatalf("unexpected FormatDoctorLastWorktreeCleanup: %q", wt)
+	}
+}
+
+func TestFormatSharedCheckoutBusyErrorInProcessAndRPC(t *testing.T) {
+	t.Parallel()
+
+	inProcess := &orchestrator.SharedCheckoutBusyError{
+		CheckoutRoot: "/workspace/my-repo",
+		Conflicts: []orchestrator.SharedCheckoutConflict{
+			{
+				CheckoutRoot: "/workspace/my-repo",
+				ThreadID:     domain.ThreadID("thr_abc123"),
+				ThreadTitle:  "Build API, v2",
+			},
+		},
+	}
+	rpcWrapped := fmt.Errorf("%w: checkout /workspace/my-repo is held by active thread(s) \"Build API, v2\" (thr_abc123)", orchestrator.ErrSharedCheckoutBusy)
+	multiRPC := fmt.Errorf("%w: checkout /workspace/my-repo is held by active thread(s) \"Build API\" (thr_1), \"Fix tests\" (thr_2)", orchestrator.ErrSharedCheckoutBusy)
+
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantNames []string
+	}{
+		{name: "in-process typed error", err: inProcess, wantNames: []string{`"Build API, v2"`}},
+		{name: "rpc wrapped single holder", err: rpcWrapped, wantNames: []string{`"Build API, v2"`}},
+		{name: "rpc wrapped multi holder", err: multiRPC, wantNames: []string{`"Build API"`, `"Fix tests"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cliMsg := Format(CLI, tc.err)
+			tuiMsg := Format(TUI, tc.err)
+
+			for _, name := range tc.wantNames {
+				if !strings.Contains(cliMsg, name) {
+					t.Fatalf("Format(CLI) = %q, want thread title %s", cliMsg, name)
+				}
+				if !strings.Contains(tuiMsg, name) {
+					t.Fatalf("Format(TUI) = %q, want thread title %s", tuiMsg, name)
+				}
+			}
+			for _, forbid := range []string{"orchestrator:", "/workspace/my-repo", "thr_abc123", "thr_1", "thr_2"} {
+				if strings.Contains(cliMsg, forbid) {
+					t.Fatalf("Format(CLI) = %q, must not leak %q", cliMsg, forbid)
+				}
+				if strings.Contains(tuiMsg, forbid) {
+					t.Fatalf("Format(TUI) = %q, must not leak %q", tuiMsg, forbid)
+				}
+			}
+			if !strings.Contains(cliMsg, "xocode thread stop") || !strings.Contains(cliMsg, "isolated worktree") || strings.Contains(cliMsg, "/stop") {
+				t.Fatalf("unexpected Format(CLI) recovery guidance: %q", cliMsg)
+			}
+			if !strings.Contains(tuiMsg, "/stop") || !strings.Contains(tuiMsg, "isolated worktree") || strings.Contains(tuiMsg, "xocode thread stop") {
+				t.Fatalf("unexpected Format(TUI) recovery guidance: %q", tuiMsg)
+			}
+		})
+	}
+}
+
+func TestFormatWorkspaceReachabilityAndRelocateTargetErrors(t *testing.T) {
+	t.Parallel()
+
+	rootErr := &orchestrator.WorkspaceMissingError{
+		Path:      "/moved/repo",
+		ProjectID: "prj_123",
+		Kind:      orchestrator.WorkspaceTargetProjectRoot,
+	}
+	gotTUI := Format(TUI, rootErr)
+	if !strings.Contains(gotTUI, "/moved/repo") || !strings.Contains(gotTUI, "prj_123") || !strings.Contains(gotTUI, "/project relocate") {
+		t.Fatalf("Format(TUI, rootErr) = %q, want path, project ID, and /project relocate", gotTUI)
+	}
+	if strings.Contains(gotTUI, "orchestrator:") || strings.Contains(gotTUI, "<project>") {
+		t.Fatalf("Format(TUI, rootErr) = %q, must not leak prefix or placeholder", gotTUI)
+	}
+
+	gotCLI := Format(CLI, rootErr)
+	if !strings.Contains(gotCLI, "xocode project relocate prj_123 <new-path>") {
+		t.Fatalf("Format(CLI, rootErr) = %q, want concrete CLI relocate hint", gotCLI)
+	}
+	if strings.Contains(gotCLI, "/project relocate") || strings.Contains(gotCLI, "orchestrator:") {
+		t.Fatalf("Format(CLI, rootErr) = %q, must not leak TUI slash or internal prefix", gotCLI)
+	}
+
+	worktreeErr := &orchestrator.WorkspaceMissingError{
+		Path:      "/moved/repo/.worktrees/wt1",
+		ProjectID: "prj_123",
+		Kind:      orchestrator.WorkspaceTargetWorktree,
+	}
+	for _, surface := range []Surface{TUI, CLI} {
+		got := Format(surface, worktreeErr)
+		if !strings.Contains(strings.ToLower(got), "worktree") || !strings.Contains(got, "/moved/repo/.worktrees/wt1") {
+			t.Fatalf("Format(%v, worktreeErr) = %q, want worktree-specific error", surface, got)
+		}
+		if strings.Contains(got, "relocate") || strings.Contains(got, "orchestrator:") {
+			t.Fatalf("Format(%v, worktreeErr) = %q, must not suggest project relocation or leak prefix", surface, got)
+		}
+	}
+
+	targetMissing := &orchestrator.InvalidRelocateTargetError{Path: "/typo/path"}
+	gotTarget := Format(TUI, targetMissing)
+	if !strings.Contains(gotTarget, "/typo/path") || !strings.Contains(strings.ToLower(gotTarget), "does not exist") {
+		t.Fatalf("Format(TUI, targetMissing) = %q, want missing destination guidance", gotTarget)
+	}
+	if strings.Contains(gotTarget, "xocode project relocate") || strings.Contains(gotTarget, "orchestrator:") {
+		t.Fatalf("Format(TUI, targetMissing) = %q, must not give circular relocate hint", gotTarget)
+	}
+
+	targetFile := &orchestrator.InvalidRelocateTargetError{Path: "/some/file.txt", NotDir: true}
+	gotFile := Format(CLI, targetFile)
+	if !strings.Contains(gotFile, "not a directory") || strings.Contains(gotFile, "orchestrator:") {
+		t.Fatalf("Format(CLI, targetFile) = %q, want not-a-directory message", gotFile)
 	}
 }

@@ -2,9 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
@@ -529,4 +532,613 @@ func TestIngestProviderEventsConcurrentMutationAndDeletionEviction(t *testing.T)
 			t.Fatalf("expected purged thread to have 0 messages, got %d", len(proj.Messages))
 		}
 	})
+}
+
+func TestIngestProviderEventsCoalescesContiguousDeltas(t *testing.T) {
+	t.Parallel()
+
+	t.Run("collapses_text_reasoning_and_command_output_deltas", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		env := newOrchestratorTestEnv(t, false)
+		tid := env.createThread("Coalesce deltas", false).Thread.ID
+		runID, turnID := seedActiveRunForIngestTest(t, ctx, env, tid)
+		ptID := domain.NewProviderThreadID()
+		msgID := domain.NewMessageID()
+		reasonID := domain.NewTurnItemID()
+		cmdID := domain.NewTurnItemID()
+
+		before, err := env.engine.store.Events().Read(ctx, store.EventQuery{ThreadID: tid})
+		check.NoError(t, err, "read events before batch")
+
+		baseTime := time.Now().UTC().Truncate(time.Millisecond)
+		batch := make([]provider.ProviderEvent, 0, 30)
+		var wantText, wantReason, wantOut strings.Builder
+		for i := range 10 {
+			chunk := fmt.Sprintf("txt-%d ", i)
+			wantText.WriteString(chunk)
+			batch = append(batch, provider.ProviderEvent{
+				Type:             provider.EventTextDelta,
+				Driver:           domain.DriverMock,
+				ThreadID:         tid,
+				RunID:            &runID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				MessageID:        &msgID,
+				Delta:            chunk,
+				Timestamp:        baseTime.Add(time.Duration(i) * time.Millisecond),
+			})
+		}
+		for i := range 10 {
+			chunk := fmt.Sprintf("rsn-%d ", i)
+			wantReason.WriteString(chunk)
+			batch = append(batch, provider.ProviderEvent{
+				Type:             provider.EventReasoningDelta,
+				Driver:           domain.DriverMock,
+				ThreadID:         tid,
+				RunID:            &runID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				ItemID:           &reasonID,
+				Delta:            chunk,
+				Timestamp:        baseTime.Add(time.Duration(10+i) * time.Millisecond),
+			})
+		}
+		for i := range 10 {
+			chunk := fmt.Sprintf("out-%d\n", i)
+			wantOut.WriteString(chunk)
+			batch = append(batch, provider.ProviderEvent{
+				Type:             provider.EventCommandOutputDelta,
+				Driver:           domain.DriverMock,
+				ThreadID:         tid,
+				RunID:            &runID,
+				ProviderThreadID: &ptID,
+				ProviderTurnID:   &turnID,
+				ItemID:           &cmdID,
+				Delta:            chunk,
+				Timestamp:        baseTime.Add(time.Duration(20+i) * time.Millisecond),
+			})
+		}
+
+		check.NoError(t, env.engine.Runtime.ingestProviderEvents(ctx, batch), "ingestProviderEvents")
+
+		after, err := env.engine.store.Events().Read(ctx, store.EventQuery{ThreadID: tid})
+		check.NoError(t, err, "read events after batch")
+		added := after[len(before):]
+		if len(added) != 4 {
+			t.Fatalf("stored %d events for 30 contiguous delta chunks, want 4", len(added))
+		}
+
+		stored, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+		}
+		rebuilt, ok, err := env.engine.Threads.RebuildThreadProjection(ctx, tid)
+		if err != nil || !ok {
+			t.Fatalf("RebuildThreadProjection: ok=%v err=%v", ok, err)
+		}
+		if !reflect.DeepEqual(stored, rebuilt) {
+			t.Fatalf("stored and rebuilt projections diverged:\nstored:  %+v\nrebuilt: %+v", stored, rebuilt)
+		}
+		if len(stored.Messages) != 1 || stored.Messages[0].Text != wantText.String() {
+			t.Fatalf("message text = %+v, want %q", stored.Messages, wantText.String())
+		}
+		if !slices.ContainsFunc(stored.TurnItems, func(it domain.TurnItem) bool {
+			return it.ID == reasonID && it.Text == wantReason.String()
+		}) {
+			t.Fatalf("missing coalesced reasoning text %q", wantReason.String())
+		}
+		if !slices.ContainsFunc(stored.TurnItems, func(it domain.TurnItem) bool {
+			return it.ID == cmdID && it.Output == wantOut.String()
+		}) {
+			t.Fatalf("missing coalesced command output %q", wantOut.String())
+		}
+	})
+
+	t.Run("flushes_on_interleaved_targets_metadata_and_non_delta_events", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		env := newOrchestratorTestEnv(t, false)
+		tid := env.createThread("Interleaved deltas", false).Thread.ID
+		run1, turn1 := seedActiveRunForIngestTest(t, ctx, env, tid)
+		run2 := domain.NewRunID()
+		cmd1 := domain.NewTurnItemID()
+		cmd2 := domain.NewTurnItemID()
+		msg1 := domain.NewMessageID()
+		baseTime := time.Now().UTC().Truncate(time.Millisecond)
+
+		before, err := env.engine.store.Events().Read(ctx, store.EventQuery{ThreadID: tid})
+		check.NoError(t, err, "read events before batch")
+
+		batch := []provider.ProviderEvent{
+			{Type: provider.EventCommandOutputDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, ProviderTurnID: &turn1, ItemID: &cmd1, Delta: "a", Timestamp: baseTime},
+			{Type: provider.EventCommandOutputDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, ProviderTurnID: &turn1, ItemID: &cmd1, Delta: "b", Timestamp: baseTime.Add(time.Millisecond)},
+			{Type: provider.EventCommandOutputDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, ProviderTurnID: &turn1, ItemID: &cmd2, Delta: "x", Timestamp: baseTime.Add(2 * time.Millisecond)},
+			{Type: provider.EventCommandOutputDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, ProviderTurnID: &turn1, ItemID: &cmd2, Delta: "y", Timestamp: baseTime.Add(3 * time.Millisecond)},
+			{Type: provider.EventCommandOutputDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, ProviderTurnID: &turn1, ItemID: &cmd1, Delta: "c", Timestamp: baseTime.Add(4 * time.Millisecond)},
+			{
+				Type:     provider.EventTurnItemUpdated,
+				Driver:   domain.DriverMock,
+				ThreadID: tid,
+				RunID:    &run1,
+				TurnItem: &domain.TurnItem{
+					ID:        cmd1,
+					Type:      domain.TurnItemCommandExecution,
+					ThreadID:  tid,
+					RunID:     &run1,
+					Status:    domain.TurnItemStatusCompleted,
+					Command:   "echo abc",
+					Output:    "abc",
+					UpdatedAt: baseTime.Add(5 * time.Millisecond),
+				},
+				Timestamp: baseTime.Add(5 * time.Millisecond),
+			},
+			{Type: provider.EventTextDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, MessageID: &msg1, Delta: "r1-", Timestamp: baseTime.Add(6 * time.Millisecond)},
+			{Type: provider.EventTextDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, MessageID: &msg1, Delta: "end ", Timestamp: baseTime.Add(7 * time.Millisecond)},
+			{Type: provider.EventTextDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run2, MessageID: &msg1, Delta: "r2-", Timestamp: baseTime.Add(8 * time.Millisecond)},
+			{Type: provider.EventTextDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run2, MessageID: &msg1, Delta: "end", Timestamp: baseTime.Add(9 * time.Millisecond)},
+			{Type: provider.EventReasoningDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, Delta: "anon1", Timestamp: baseTime.Add(10 * time.Millisecond)},
+			{Type: provider.EventReasoningDelta, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, Delta: "anon2", Timestamp: baseTime.Add(11 * time.Millisecond)},
+			{Type: provider.EventTurnTerminal, Driver: domain.DriverMock, ThreadID: tid, RunID: &run1, TerminalStatus: domain.RunStatusCompleted, Timestamp: baseTime.Add(12 * time.Millisecond)},
+		}
+
+		check.NoError(t, env.engine.Runtime.ingestProviderEvents(ctx, batch), "ingest interleaved batch")
+
+		after, err := env.engine.store.Events().Read(ctx, store.EventQuery{ThreadID: tid})
+		check.NoError(t, err, "read events after batch")
+		added := after[len(before):]
+
+		var cmd1Events []TurnItemUpdatedPayload
+		var msgDeltas []string
+		for _, se := range added {
+			switch se.Event.Type {
+			case domain.EventTurnItemUpdated:
+				p, err := decodePayload[TurnItemUpdatedPayload](se.Event)
+				check.NoError(t, err, "decode turn item event")
+				if p.Item.ID == cmd1 {
+					cmd1Events = append(cmd1Events, p)
+				}
+			case domain.EventMessageUpdated:
+				p, err := decodePayload[MessageUpdatedPayload](se.Event)
+				check.NoError(t, err, "decode message event")
+				if p.AppendDelta {
+					msgDeltas = append(msgDeltas, p.Message.Text)
+				}
+			}
+		}
+		if len(cmd1Events) != 3 ||
+			!cmd1Events[0].AppendOutputDelta || cmd1Events[0].Item.Output != "ab" ||
+			!cmd1Events[1].AppendOutputDelta || cmd1Events[1].Item.Output != "c" ||
+			cmd1Events[2].AppendOutputDelta || cmd1Events[2].Item.Status != domain.TurnItemStatusCompleted {
+			t.Fatalf("unexpected cmd1 event sequence: %+v", cmd1Events)
+		}
+		if !slices.Equal(msgDeltas, []string{"r1-end ", "r2-end"}) {
+			t.Fatalf("unexpected message deltas across run boundary: %q", msgDeltas)
+		}
+
+		stored, ok, err := env.engine.Threads.GetThreadProjection(ctx, tid)
+		if err != nil || !ok {
+			t.Fatalf("GetThreadProjection: ok=%v err=%v", ok, err)
+		}
+		rebuilt, ok, err := env.engine.Threads.RebuildThreadProjection(ctx, tid)
+		if err != nil || !ok {
+			t.Fatalf("RebuildThreadProjection: ok=%v err=%v", ok, err)
+		}
+		if !reflect.DeepEqual(stored, rebuilt) {
+			t.Fatalf("stored and rebuilt projections diverged:\nstored:  %+v\nrebuilt: %+v", stored, rebuilt)
+		}
+		var anonCount int
+		for _, it := range stored.TurnItems {
+			if it.Type == domain.TurnItemReasoning {
+				anonCount++
+			}
+		}
+		if anonCount != 2 {
+			t.Fatalf("expected 2 separate reasoning items for nil ItemID deltas, got %d", anonCount)
+		}
+	})
+}
+
+func TestTypedProjectionDispatchParityAndNoRedundantUnmarshal(t *testing.T) {
+	t.Parallel()
+
+	t.Run("typed_emit_matches_apply_event_replay", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		tid := domain.NewThreadID()
+		pid := domain.NewProjectID()
+		runID := domain.NewRunID()
+		attID := domain.NewRunAttemptID()
+		nodeID := domain.NewNodeID()
+		sessID := domain.NewProviderSessionID()
+		ptID := domain.NewProviderThreadID()
+		turnID := domain.NewProviderTurnID()
+		reqID := domain.NewRuntimeRequestID()
+		msgID := domain.NewMessageID()
+		itemID := domain.NewTurnItemID()
+		planID := domain.NewPlanID()
+		scopeID := domain.NewCheckpointScopeID()
+		cpID := domain.NewCheckpointID()
+		handoffID := domain.NewContextHandoffID()
+		transferID := domain.NewContextTransferID()
+
+		change := &threadChange{
+			cmdID:  domain.NewCommandID(),
+			driver: domain.DriverMock,
+			now:    now,
+			proj:   &domain.ThreadProjection{Thread: domain.AppThread{ID: tid}},
+		}
+
+		check.NoError(t, change.emit(domain.EventThreadCreated, domain.AppThread{
+			ID:                 tid,
+			ProjectID:          pid,
+			Title:              "Parity Thread",
+			ProviderInstanceID: "mock",
+			CreatedAt:          now,
+			UpdatedAt:          now,
+		}, nil, nil), "emit ThreadCreated")
+
+		newTitle := "Updated Title"
+		check.NoError(t, change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{Title: &newTitle}, nil, nil), "emit MetadataUpdated")
+		check.NoError(t, change.emit(domain.EventThreadTagsUpdated, ThreadTagsUpdatedPayload{Tags: []string{"perf", "streaming"}}, nil, nil), "emit TagsUpdated")
+		check.NoError(t, change.emit(domain.EventThreadPinnedUpdated, ThreadPinnedUpdatedPayload{Pinned: true, PinnedAt: &now}, nil, nil), "emit PinnedUpdated")
+		check.NoError(t, change.emit(domain.EventRunCreated, domain.Run{
+			ID:        runID,
+			ThreadID:  tid,
+			Ordinal:   1,
+			Status:    domain.RunStatusRunning,
+			StartedAt: &now,
+		}, &runID, &nodeID), "emit RunCreated")
+		check.NoError(t, change.emit(domain.EventRunAttemptCreated, domain.RunAttempt{
+			ID:         attID,
+			RunID:      runID,
+			RootNodeID: nodeID,
+			Status:     domain.RunAttemptStatusRunning,
+		}, &runID, &nodeID), "emit RunAttemptCreated")
+		check.NoError(t, change.emit(domain.EventNodeUpdated, domain.ExecutionNode{
+			ID:         nodeID,
+			ThreadID:   tid,
+			RunID:      &runID,
+			RootNodeID: nodeID,
+			Status:     domain.NodeStatusRunning,
+		}, &runID, &nodeID), "emit NodeUpdated")
+		check.NoError(t, change.emit(domain.EventProviderSessionAttached, domain.ProviderSession{
+			ID:                 sessID,
+			ProviderInstanceID: "mock",
+			Status:             domain.ProviderSessionReady,
+		}, &runID, nil), "emit ProviderSessionAttached")
+		check.NoError(t, change.emit(domain.EventProviderThreadUpdated, domain.ProviderThread{
+			ID:                 ptID,
+			AppThreadID:        &tid,
+			ProviderInstanceID: "mock",
+			Status:             domain.ProviderThreadActive,
+		}, &runID, nil), "emit ProviderThreadUpdated")
+		check.NoError(t, change.emit(domain.EventProviderTurnUpdated, domain.ProviderTurn{
+			ID:     turnID,
+			NodeID: nodeID,
+			Status: domain.ProviderTurnRunning,
+		}, &runID, &nodeID), "emit ProviderTurnUpdated")
+		check.NoError(t, change.emit(domain.EventRuntimeRequestUpdated, domain.RuntimeRequest{
+			ID:       reqID,
+			ThreadID: tid,
+			RunID:    &runID,
+			NodeID:   nodeID,
+			Status:   domain.RuntimeRequestPending,
+		}, &runID, &nodeID), "emit RuntimeRequestUpdated")
+		check.NoError(t, change.emitMessage(domain.ConversationMessage{
+			ID:        msgID,
+			ThreadID:  tid,
+			RunID:     &runID,
+			Role:      domain.MessageRoleAssistant,
+			Text:      "hello ",
+			Streaming: true,
+			CreatedAt: now,
+			UpdatedAt: now,
+		}, true), "emit MessageUpdated delta 1")
+		check.NoError(t, change.emitMessage(domain.ConversationMessage{
+			ID:        msgID,
+			ThreadID:  tid,
+			RunID:     &runID,
+			Role:      domain.MessageRoleAssistant,
+			Text:      "world",
+			Streaming: false,
+			UpdatedAt: now.Add(time.Second),
+		}, true), "emit MessageUpdated delta 2")
+		check.NoError(t, change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:        itemID,
+				Type:      domain.TurnItemCommandExecution,
+				ThreadID:  tid,
+				RunID:     &runID,
+				Status:    domain.TurnItemStatusRunning,
+				Output:    "line1\n",
+				UpdatedAt: now,
+			},
+			AppendOutputDelta: true,
+		}, &runID, nil), "emit TurnItemUpdated delta 1")
+		check.NoError(t, change.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:        itemID,
+				Type:      domain.TurnItemCommandExecution,
+				ThreadID:  tid,
+				RunID:     &runID,
+				Status:    domain.TurnItemStatusRunning,
+				Output:    "line2\n",
+				UpdatedAt: now.Add(time.Second),
+			},
+			AppendOutputDelta: true,
+		}, &runID, nil), "emit TurnItemUpdated delta 2")
+		check.NoError(t, change.emit(domain.EventPlanUpdated, domain.PlanArtifact{
+			ID:       planID,
+			ThreadID: tid,
+			RunID:    &runID,
+			NodeID:   nodeID,
+			Status:   domain.PlanStatusDraft,
+		}, &runID, &nodeID), "emit PlanUpdated")
+		check.NoError(t, change.emit(domain.EventCheckpointScopeCreated, domain.CheckpointScope{
+			ID:       scopeID,
+			ThreadID: tid,
+			RunID:    &runID,
+		}, &runID, nil), "emit CheckpointScopeCreated")
+		check.NoError(t, change.emit(domain.EventCheckpointCaptured, domain.Checkpoint{
+			ID:       cpID,
+			ThreadID: tid,
+			RunID:    &runID,
+			ScopeID:  scopeID,
+			Status:   domain.CheckpointStatusReady,
+		}, &runID, nil), "emit CheckpointCaptured")
+		check.NoError(t, change.emit(domain.EventContextHandoffUpdated, domain.ContextHandoff{
+			ID:       handoffID,
+			ThreadID: tid,
+		}, nil, nil), "emit ContextHandoffUpdated")
+		check.NoError(t, change.emit(domain.EventContextTransferCreated, domain.ContextTransfer{
+			ID:             transferID,
+			SourceThreadID: tid,
+			TargetThreadID: tid,
+		}, nil, nil), "emit ContextTransferCreated")
+
+		var replayed domain.ThreadProjection
+		for _, ev := range change.events {
+			check.NoError(t, ApplyEvent(&replayed, ev), "ApplyEvent replay")
+		}
+		if !reflect.DeepEqual(*change.proj, replayed) {
+			t.Fatalf("typed projection diverged from ApplyEvent replay:\nlive:     %+v\nreplayed: %+v", *change.proj, replayed)
+		}
+	})
+
+	t.Run("typed_apply_and_search_sync_skip_payload_unmarshal", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+		tid := domain.NewThreadID()
+		msgID := domain.NewMessageID()
+		itemID := domain.NewTurnItemID()
+		badJSON := json.RawMessage("{not valid json")
+
+		proj := domain.ThreadProjection{Thread: domain.AppThread{ID: tid}}
+		msgPayload := MessageUpdatedPayload{
+			Message: domain.ConversationMessage{
+				ID:        msgID,
+				ThreadID:  tid,
+				Role:      domain.MessageRoleAssistant,
+				Text:      "typed-delta",
+				Streaming: true,
+				UpdatedAt: now,
+			},
+			AppendDelta: true,
+		}
+		msgEv := domain.DomainEvent{
+			Type:       domain.EventMessageUpdated,
+			ThreadID:   tid,
+			Payload:    badJSON,
+			OccurredAt: now,
+		}
+		check.NoError(t, applyEvent(&proj, msgEv, msgPayload), "applyEvent typed message")
+		if len(proj.Messages) != 1 || proj.Messages[0].Text != "typed-delta" {
+			t.Fatalf("unexpected message after typed apply: %+v", proj.Messages)
+		}
+		plan := updateSearchSyncPlan(initialSearchSyncPlan(), msgEv, msgPayload)
+		if plan.Mode != store.SearchSyncSkip || !plan.SkipAttachments || !plan.SkipWorktrees {
+			t.Fatalf("typed streaming message delta triggered fallback or wrong plan: %+v", plan)
+		}
+
+		itemPayload := TurnItemUpdatedPayload{
+			Item: domain.TurnItem{
+				ID:        itemID,
+				Type:      domain.TurnItemCommandExecution,
+				ThreadID:  tid,
+				Output:    "typed-output",
+				UpdatedAt: now,
+			},
+			AppendOutputDelta: true,
+		}
+		itemEv := domain.DomainEvent{
+			Type:       domain.EventTurnItemUpdated,
+			ThreadID:   tid,
+			Payload:    badJSON,
+			OccurredAt: now,
+		}
+		check.NoError(t, applyEvent(&proj, itemEv, itemPayload), "applyEvent typed turn item")
+		if len(proj.TurnItems) != 1 || proj.TurnItems[0].Output != "typed-output" {
+			t.Fatalf("unexpected turn item after typed apply: %+v", proj.TurnItems)
+		}
+		plan = updateSearchSyncPlan(plan, itemEv, itemPayload)
+		if plan.Mode != store.SearchSyncSkip || !plan.SkipAttachments || !plan.SkipWorktrees {
+			t.Fatalf("typed output delta triggered fallback or wrong plan: %+v", plan)
+		}
+	})
+}
+
+func TestPrecomputedSearchSyncPlanMatchesClassifySearchSync(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	tid := domain.NewThreadID()
+	pid := domain.NewProjectID()
+	runID := domain.NewRunID()
+	msg1 := domain.NewMessageID()
+	msg2 := domain.NewMessageID()
+	itemID := domain.NewTurnItemID()
+	title := "Renamed"
+	worktrees := []domain.ThreadRepoWorktree{{Name: "r1", RepoPath: "/tmp/r1", WorktreePath: "/tmp/wt"}}
+
+	cases := []struct {
+		name string
+		emit func(c *threadChange) error
+	}{
+		{
+			name: "thread_created",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventThreadCreated, domain.AppThread{ID: tid, ProjectID: pid}, nil, nil)
+			},
+		},
+		{
+			name: "thread_deleted",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventThreadDeleted, ThreadDeletedPayload{DeletedAt: now}, nil, nil)
+			},
+		},
+		{
+			name: "checkpoint_rollback_completed",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventCheckpointRollbackCompleted, CheckpointRollbackCompletedPayload{}, nil, nil)
+			},
+		},
+		{
+			name: "context_handoff_updated",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventContextHandoffUpdated, domain.ContextHandoff{ID: domain.NewContextHandoffID(), ThreadID: tid}, nil, nil)
+			},
+		},
+		{
+			name: "runtime_request_updated",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventRuntimeRequestUpdated, domain.RuntimeRequest{ID: domain.NewRuntimeRequestID(), ThreadID: tid}, nil, nil)
+			},
+		},
+		{
+			name: "metadata_title_only",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{Title: &title}, nil, nil)
+			},
+		},
+		{
+			name: "metadata_project_change",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{ProjectID: &pid}, nil, nil)
+			},
+		},
+		{
+			name: "metadata_worktrees",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{RepoWorktrees: &worktrees}, nil, nil)
+			},
+		},
+		{
+			name: "run_running",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventRunCreated, domain.Run{ID: runID, ThreadID: tid, Status: domain.RunStatusRunning, StartedAt: &now}, &runID, nil)
+			},
+		},
+		{
+			name: "run_hidden_cancelled",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventRunUpdated, domain.Run{ID: runID, ThreadID: tid, Status: domain.RunStatusCancelled}, &runID, nil)
+			},
+		},
+		{
+			name: "message_streaming_delta",
+			emit: func(c *threadChange) error {
+				return c.emitMessage(domain.ConversationMessage{ID: msg1, ThreadID: tid, Streaming: true, Text: "hi"}, true)
+			},
+		},
+		{
+			name: "message_streaming_delta_with_attachments",
+			emit: func(c *threadChange) error {
+				return c.emitMessage(domain.ConversationMessage{
+					ID:          msg1,
+					ThreadID:    tid,
+					Streaming:   true,
+					Text:        "hi",
+					Attachments: []domain.ChatAttachment{{ID: "att_1"}},
+				}, true)
+			},
+		},
+		{
+			name: "message_settled_non_delta_deduped",
+			emit: func(c *threadChange) error {
+				if err := c.emitMessage(domain.ConversationMessage{ID: msg1, ThreadID: tid, Streaming: false, Text: "one"}, false); err != nil {
+					return err
+				}
+				if err := c.emitMessage(domain.ConversationMessage{ID: msg1, ThreadID: tid, Streaming: false, Text: "one-updated"}, false); err != nil {
+					return err
+				}
+				return c.emitMessage(domain.ConversationMessage{ID: msg2, ThreadID: tid, Streaming: false, Text: "two"}, false)
+			},
+		},
+		{
+			name: "turn_item_output_delta",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+					Item:              domain.TurnItem{ID: itemID, ThreadID: tid, Output: "ok"},
+					AppendOutputDelta: true,
+				}, nil, nil)
+			},
+		},
+		{
+			name: "turn_item_text_delta_with_attachments",
+			emit: func(c *threadChange) error {
+				return c.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{
+					Item: domain.TurnItem{
+						ID:          itemID,
+						ThreadID:    tid,
+						Text:        "ok",
+						Attachments: []domain.ChatAttachment{{ID: "att_2"}},
+					},
+					AppendTextDelta: true,
+				}, nil, nil)
+			},
+		},
+		{
+			name: "turn_item_non_delta",
+			emit: func(c *threadChange) error {
+				return c.emitItem(domain.TurnItem{ID: itemID, ThreadID: tid, Text: "final"})
+			},
+		},
+		{
+			name: "absorbed_subchange",
+			emit: func(c *threadChange) error {
+				if err := c.emitMessage(domain.ConversationMessage{ID: msg1, ThreadID: tid, Streaming: false, Text: "a"}, false); err != nil {
+					return err
+				}
+				sub := &threadChange{cmdID: domain.NewCommandID(), now: now, proj: c.proj}
+				if err := sub.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{ClearWorktree: true}, nil, nil); err != nil {
+					return err
+				}
+				if err := sub.emitMessage(domain.ConversationMessage{ID: msg2, ThreadID: tid, Streaming: false, Text: "b"}, false); err != nil {
+					return err
+				}
+				c.absorb(sub)
+				return nil
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &threadChange{
+				cmdID: domain.NewCommandID(),
+				now:   now,
+				proj:  &domain.ThreadProjection{Thread: domain.AppThread{ID: tid}},
+			}
+			check.NoError(t, tc.emit(c), "emit events")
+			want := classifySearchSync(c.events)[tid]
+			if !reflect.DeepEqual(c.searchSync, want) {
+				t.Fatalf("precomputed SearchSyncPlan = %+v, want %+v", c.searchSync, want)
+			}
+		})
+	}
 }

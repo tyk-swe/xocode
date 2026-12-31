@@ -33,6 +33,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/secrets"
 	"github.com/tyk-swe/xocode/internal/service"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/terminal"
 	"github.com/tyk-swe/xocode/internal/textgen"
 	"github.com/tyk-swe/xocode/internal/trace"
 	"github.com/tyk-swe/xocode/internal/tui"
@@ -51,6 +52,7 @@ type openConfig struct {
 	httpClient         *http.Client
 	forgeClient        forge.Client
 	acpRegistry        *acpregistry.Client
+	vendorUpgrader     *provider.UpgradeCoordinator
 	onePassword        secrets.OnePassword
 	sshTunnelOpener    SSHTunnelOpener
 }
@@ -165,8 +167,11 @@ type App struct {
 	keepAwake       *service.KeepAwake
 	monitor         *hostMonitor
 	acpRegistry     acpregistry.Client
+	autoUpdater     *providerAutoUpdater
 	sshTunnels      *sshTunnelPool
 	peerHTTPClients *peerHTTPClientPool
+	terminals       *terminal.Manager
+	stopTermCleanup func()
 
 	probeCacheMu      sync.RWMutex
 	probeCache        map[domain.ProviderInstanceID]cachedProbeEntry
@@ -174,6 +179,9 @@ type App struct {
 	workflowCacheOnce sync.Once
 	workflowCache     *workflowDirCache
 	scheduleSlots     scheduleSlotCache
+
+	tsStatusMu       sync.RWMutex
+	tsStatusProvider TailscaleServeStatusProvider
 
 	closeOnce sync.Once
 	closeErr  error
@@ -320,6 +328,7 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		WorkerPollInterval: oc.workerPollInterval,
 		DisableCheckpoints: oc.disableCheckpoints || !cfg.Defaults.AutoCheckpointEnabled(),
 		HandoffTokenCap:    func() int { return a.Config().Compaction.HandoffTokenCap },
+		CompactionConfig:   func() config.CompactionConfig { return a.Config().Compaction },
 		Attachments:        a.attachments,
 		Tools:              a.tools,
 		TextGen:            a.textGen,
@@ -343,23 +352,27 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 		scheduler.WithUsageLimitFailover(a.resolveUsageLimitFailover),
 		scheduler.WithIdleCompaction(a.registry.Capabilities),
 		scheduler.WithIdleCompactionConfig(func() config.CompactionConfig { return a.Config().Compaction }),
+		scheduler.WithSecretStore(a.secrets),
 		scheduler.WithTickHook(a.PollWorkflowScheduleTriggers),
 	)
 	a.prWatcher = forge.NewWatcher(st, &a.engine.Threads, &a.engine.Runs, a.forgeClient,
 		forge.WithPollHook(a.pollWorkflowForgeTriggers),
 	)
+	a.notices = newNoticeHub()
 	a.vcs = newVCSCoordinator(
 		st,
 		a.engine,
 		withVCSFetchInterval(cfg.VCS.EffectiveFetchInterval()),
+		withVCSNotices(a.notices),
 	)
 	a.checkpoints.SetRepoMutationHook(a.vcs.Pause)
 	a.settlement = newSettlementSweeper(st, a.engine, cfg.Settlement)
-	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, cfg.WorktreeCleanup)
+	a.worktreeCleanup = newWorktreeCleanupSweeper(st, a.engine, a.worktreeCache, cfg.WorktreeCleanup)
 	a.pruner = newDBPruner(st, func() config.DiagnosticsConfig { return a.Config().Diagnostics })
-	a.notices = newNoticeHub()
 	a.keepAwake = service.NewKeepAwake(cfg.Diagnostics.KeepAwakeEnabled(), nil)
 	a.monitor = newHostMonitor(cfg.HomeDir, st, a.keepAwake, a.notices)
+	a.terminals = terminal.NewManager(config.TerminalsDir(cfg.HomeDir))
+	a.autoUpdater = newProviderAutoUpdater(a, oc.vendorUpgrader)
 
 	a.recovery, err = startEngine(ctx, a.engine, st, a.workflows, a.serveTools)
 	if err != nil {
@@ -376,12 +389,16 @@ func Open(ctx context.Context, opts ...Option) (*App, error) {
 	if cfg.Diagnostics.PruneIntervalHours > 0 {
 		a.pruner.Start(context.Background())
 	}
+	if cfg.ProviderUpdates.AutoUpdate {
+		a.autoUpdater.Start(context.Background())
+	}
 	a.monitor.Start(context.Background())
 	a.secrets.StartSweeper(context.Background(), 0)
 	a.workflows.StartTimeoutSweeper(context.Background(), 0)
 	a.scheduler.Start(context.Background())
 	a.prWatcher.Start(context.Background())
 	a.vcs.Start(context.Background())
+	a.stopTermCleanup = startTerminalThreadCleanup(a.engine, a.terminals)
 	ready = true
 	return a, nil
 }
@@ -406,6 +423,9 @@ func (a *App) Close(ctx context.Context) error {
 		if a.pruner != nil {
 			a.pruner.Close()
 		}
+		if a.autoUpdater != nil {
+			a.autoUpdater.Close()
+		}
 		if a.monitor != nil {
 			a.monitor.Close()
 		}
@@ -414,6 +434,12 @@ func (a *App) Close(ctx context.Context) error {
 		}
 		if a.vcs != nil {
 			a.vcs.Close()
+		}
+		if a.stopTermCleanup != nil {
+			a.stopTermCleanup()
+		}
+		if a.terminals != nil {
+			errs = append(errs, a.terminals.Close())
 		}
 		if a.scheduler != nil {
 			a.scheduler.Close()
@@ -548,6 +574,9 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
 	a.cfgMu.Unlock()
 	a.invalidateUsageLimitFailoverCache()
+	if a.vcs != nil && prev.VCS.EffectiveFetchInterval() != saved.VCS.EffectiveFetchInterval() {
+		a.vcs.SetFetchInterval(saved.VCS.EffectiveFetchInterval())
+	}
 
 	restartRequired := configChangeRequiresRestart(prev, saved)
 	return effective, restartRequired, nil
@@ -615,6 +644,9 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
 	a.cfgMu.Unlock()
 	a.invalidateUsageLimitFailoverCache()
+	if a.vcs != nil && prev.VCS.EffectiveFetchInterval() != saved.VCS.EffectiveFetchInterval() {
+		a.vcs.SetFetchInterval(saved.VCS.EffectiveFetchInterval())
+	}
 
 	return effective, nil
 }
@@ -816,7 +848,8 @@ func (a *App) ResolveModelSelection(
 	providerOverride domain.ProviderInstanceID,
 	modelOverride string,
 ) (domain.ModelSelection, error) {
-	return a.resolveSelection(context.Background(), project, domain.ModelSelection{InstanceID: providerOverride, Model: modelOverride})
+	selection, _, err := a.resolveSelectionWithFallback(context.Background(), project, domain.ModelSelection{InstanceID: providerOverride, Model: modelOverride})
+	return selection, err
 }
 
 func (a *App) probeCacheGeneration() uint64 {
@@ -1114,11 +1147,6 @@ func (a *App) usageQuotas() quotaLookup {
 	return a.store.Usage()
 }
 
-func (a *App) resolveSelection(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, error) {
-	selection, _, err := a.resolveSelectionWithFallback(ctx, project, explicit)
-	return selection, err
-}
-
 func (a *App) resolveSelectionWithFallback(ctx context.Context, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	effectiveProject := project
 	if project != nil && project.DefaultModelSelection == nil {
@@ -1131,7 +1159,7 @@ func (a *App) resolveSelectionWithFallback(ctx context.Context, project *domain.
 	}
 	opts := modelResolveOptions{
 		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
-		replaceHidden:      true,
+		replaceHidden:      strings.TrimSpace(explicit.Model) == "",
 	}
 	return resolveModelSelectionWithOptions(ctx, a.Config(), a.registry, a, a.usageQuotas(), effectiveProject, explicit, opts)
 }
@@ -1182,7 +1210,7 @@ const noAvailableProvidersErrMsg = "no enabled coding-agent providers are availa
 func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
 	return resolveModelSelectionWithOptions(ctx, cfg, reg, prober, nil, project, explicit, modelResolveOptions{
 		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
-		replaceHidden:      true,
+		replaceHidden:      strings.TrimSpace(explicit.Model) == "",
 	})
 }
 
@@ -1273,8 +1301,27 @@ func resolveModelSelectionWithOptions(
 	if opts.replaceHidden {
 		pcfg := cfg.Providers[selection.InstanceID]
 		if provider.IsModelHidden(selection.Model, pcfg.HiddenModels) {
+			requestedModel := selection.Model
 			probe := getPrimaryProbe()
-			selection.Model = provider.ReplaceHiddenModel(selection.Model, probe.Models, pcfg.HiddenModels)
+			replaced := provider.ReplaceHiddenModel(requestedModel, probe.Models, pcfg.HiddenModels)
+			if replaced == "" && !adapter.Driver().SpeaksACP() {
+				return domain.ModelSelection{}, nil, fmt.Errorf(
+					"all models for provider %q are hidden by providers.%s.hidden_models; unhide a model or specify one explicitly",
+					selection.InstanceID, selection.InstanceID,
+				)
+			}
+			selection.Model = replaced
+			if fallback == nil {
+				fallback = &choices.ProviderFallback{
+					Requested:      selection.InstanceID,
+					RequestedModel: requestedModel,
+					Selected:       selection.InstanceID,
+					SelectedModel:  replaced,
+					Reason:         "hidden by provider configuration",
+				}
+			} else {
+				fallback.SelectedModel = replaced
+			}
 		}
 	}
 
@@ -1378,16 +1425,16 @@ func resolveQuotaFallback(
 		options = nil
 	}
 	return domain.ModelSelection{
-			InstanceID: fbID,
-			Model:      fbModel,
-			Options:    options,
-		}, &choices.ProviderFallback{
-			Requested:      primary.InstanceID,
-			RequestedModel: primary.Model,
-			Selected:       fbID,
-			SelectedModel:  fbModel,
-			Reason:         "usage limit reached",
-		}, true
+		InstanceID: fbID,
+		Model:      fbModel,
+		Options:    options,
+	}, &choices.ProviderFallback{
+		Requested:      primary.InstanceID,
+		RequestedModel: primary.Model,
+		Selected:       fbID,
+		SelectedModel:  fbModel,
+		Reason:         "usage limit reached",
+	}, true
 }
 
 func applyConfigAndPolicyToProbe(res provider.ProbeResult, cfg config.Config) provider.ProbeResult {

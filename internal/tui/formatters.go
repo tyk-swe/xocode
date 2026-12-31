@@ -136,6 +136,9 @@ func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
 	if r.Stale {
 		writeField(&b, "Note", "Pull request updated since this view was opened")
 	}
+	if strings.TrimSpace(r.FallbackNotice) != "" {
+		writeField(&b, "Warning", r.FallbackNotice)
+	}
 	if len(r.Reruns) > 0 {
 		fmt.Fprintf(&b, "\nRerun checks\n")
 		for _, item := range r.Reruns {
@@ -310,6 +313,30 @@ func formatScheduleTask(task domain.ScheduledTask) string {
 	}
 	writeField(&b, "Status", status)
 	writeField(&b, "Schedule", formatSchedule(task.Schedule))
+	if task.Schedule.Type == domain.ScheduleTypeWebhook && task.Schedule.Webhook != nil {
+		wh := task.Schedule.Webhook
+		writeField(&b, "Hook ID", wh.HookID)
+		if len(wh.AllowedMethods) > 0 {
+			writeField(&b, "Methods", strings.Join(wh.AllowedMethods, ", "))
+		}
+		if wh.HMAC != nil && wh.HMAC.SecretRef != "" {
+			alg := wh.HMAC.Algorithm
+			if alg == "" {
+				alg = "sha256"
+			}
+			writeField(&b, "HMAC", fmt.Sprintf("Enabled (%s)", alg))
+		}
+		if wh.RateLimit != nil && wh.RateLimit.MaxRequests > 0 {
+			writeField(&b, "Rate limit", fmt.Sprintf("%d req / %ds", wh.RateLimit.MaxRequests, wh.RateLimit.WindowSec))
+		}
+		if wh.DedupeWindowSec > 0 {
+			writeField(&b, "Dedupe window", fmt.Sprintf("%ds", wh.DedupeWindowSec))
+		}
+		if len(wh.Filters) > 0 {
+			writeField(&b, "Filters", fmt.Sprintf("%d rule(s)", len(wh.Filters)))
+		}
+		writeField(&b, "Prompt template", wh.PromptTemplate)
+	}
 	if task.NextRunAt != nil {
 		writeField(&b, "Next run", task.NextRunAt.Local().Format(time.RFC1123))
 	}
@@ -381,10 +408,39 @@ func formatSchedule(s domain.ScheduledTaskSchedule) string {
 		}
 		return strings.Join(parts, " ")
 	case domain.ScheduleTypeWebhook:
+		if s.Webhook != nil {
+			var parts []string
+			if len(s.Webhook.AllowedMethods) > 0 {
+				parts = append(parts, strings.Join(s.Webhook.AllowedMethods, ", "))
+			}
+			if s.Webhook.HMAC != nil && s.Webhook.HMAC.SecretRef != "" {
+				parts = append(parts, "HMAC")
+			}
+			if len(parts) > 0 {
+				return "Webhook (" + strings.Join(parts, "; ") + ")"
+			}
+		}
 		return "Webhook"
 	default:
 		return string(s.Type)
 	}
+}
+
+func formatWebhookDeliveries(deliveries []domain.WebhookDelivery) string {
+	if len(deliveries) == 0 {
+		return "No webhook deliveries recorded."
+	}
+	var b strings.Builder
+	for i, d := range deliveries {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		fmt.Fprintf(&b, "%s  %s  %s (%d)", d.ReceivedAt.Local().Format("Jan 2 15:04:05"), d.Method, d.Status, d.HTTPStatus)
+		if d.Error != "" {
+			fmt.Fprintf(&b, "  %s", d.Error)
+		}
+	}
+	return b.String()
 }
 
 func formatScheduleInput(s domain.ScheduledTaskSchedule) string {

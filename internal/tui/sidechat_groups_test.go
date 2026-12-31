@@ -674,6 +674,294 @@ func TestSideChatDiffViewGuardAndLoadingState(t *testing.T) {
 	}
 }
 
+func TestSideChatActiveRunIDParityAndProjectionUpdates(t *testing.T) {
+	t.Parallel()
+	m, fb := newSideChatTestModel(t, config.TUIConfig{})
+
+	if got := m.sideChatActiveRunID(); got != "" || m.sideChatRunInProgress() {
+		t.Fatalf("nil sideChat: activeRunID=%q runInProgress=%v, want empty/false", got, m.sideChatRunInProgress())
+	}
+
+	m, cmd := m.run(keymap.ThreadSideChat, SlashCommand{})
+	if m.sideChat == nil || !m.sideChat.loading {
+		t.Fatal("expected side chat to enter loading state")
+	}
+	m.sideChat.proj = &domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_loading"},
+		Runs:   []domain.Run{{ID: "run_loading", ThreadID: "thr_loading", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}
+	if got := m.sideChatActiveRunID(); got != "" || m.sideChatRunInProgress() {
+		t.Fatalf("loading sideChat: activeRunID=%q runInProgress=%v, want empty/false", got, m.sideChatRunInProgress())
+	}
+
+	m = drainCmds(t, m, cmd)
+	sideID := m.sideChat.threadID
+	baseThread := fb.threads[sideID].Thread
+
+	m.sideChat.proj = nil
+	if got := m.sideChatActiveRunID(); got != "" {
+		t.Fatalf("nil proj: activeRunID=%q, want empty", got)
+	}
+
+	cases := []struct {
+		name string
+		runs []domain.Run
+	}{
+		{
+			name: "empty runs",
+			runs: nil,
+		},
+		{
+			name: "terminal and queued runs only",
+			runs: []domain.Run{
+				{ID: "run_1", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusCompleted},
+				{ID: "run_2", ThreadID: sideID, Ordinal: 2, Status: domain.RunStatusFailed},
+				{ID: "run_3", ThreadID: sideID, Ordinal: 3, Status: domain.RunStatusInterrupted},
+				{ID: "run_4", ThreadID: sideID, Ordinal: 4, Status: domain.RunStatusQueued},
+			},
+		},
+		{
+			name: "single preparing run",
+			runs: []domain.Run{
+				{ID: "run_prep", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusPreparing},
+			},
+		},
+		{
+			name: "single starting run",
+			runs: []domain.Run{
+				{ID: "run_start", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusStarting},
+			},
+		},
+		{
+			name: "single running run",
+			runs: []domain.Run{
+				{ID: "run_1", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusCompleted},
+				{ID: "run_2", ThreadID: sideID, Ordinal: 2, Status: domain.RunStatusRunning},
+			},
+		},
+		{
+			name: "single waiting run",
+			runs: []domain.Run{
+				{ID: "run_wait", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusWaiting},
+			},
+		},
+		{
+			name: "multiple active runs selects last active",
+			runs: []domain.Run{
+				{ID: "run_1", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusRunning},
+				{ID: "run_2", ThreadID: sideID, Ordinal: 2, Status: domain.RunStatusWaiting},
+				{ID: "run_3", ThreadID: sideID, Ordinal: 3, Status: domain.RunStatusCompleted},
+				{ID: "run_4", ThreadID: sideID, Ordinal: 4, Status: domain.RunStatusQueued},
+			},
+		},
+	}
+
+	shellActiveRunID := func(proj domain.ThreadProjection) domain.RunID {
+		sh := domain.BuildThreadShell(proj)
+		if sh.ActiveRunID != nil {
+			return *sh.ActiveRunID
+		}
+		return ""
+	}
+
+	for _, tc := range cases {
+		proj := domain.ThreadProjection{
+			Thread: baseThread,
+			Runs:   slices.Clone(tc.runs),
+		}
+		want := shellActiveRunID(proj)
+
+		m, _ = m.applySideChatEvent(Event{Type: EventThreadUpdated, ThreadID: sideID, Projection: &proj})
+		if got := m.sideChatActiveRunID(); got != want {
+			t.Fatalf("%s (cached via applySideChatEvent): sideChatActiveRunID()=%q, want %q", tc.name, got, want)
+		}
+		if got := m.sideChatRunInProgress(); got != (want != "") {
+			t.Fatalf("%s (cached): sideChatRunInProgress()=%v, want %v", tc.name, got, want != "")
+		}
+
+		directProj := domain.ThreadProjection{
+			Thread: baseThread,
+			Runs:   slices.Clone(tc.runs),
+		}
+		m.sideChat.proj = &directProj
+		if got := m.sideChatActiveRunID(); got != want {
+			t.Fatalf("%s (direct proj fallback): sideChatActiveRunID()=%q, want %q", tc.name, got, want)
+		}
+	}
+
+	activeProj := domain.ThreadProjection{
+		Thread: baseThread,
+		Runs:   []domain.Run{{ID: "run_meta", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusRunning}},
+	}
+	m, _ = m.applySideChatEvent(Event{Type: EventThreadUpdated, ThreadID: sideID, Projection: &activeProj})
+	updatedMeta := baseThread
+	updatedMeta.Title = "Updated side chat title"
+	m, _ = m.applySideChatEvent(Event{Type: EventThreadUpdated, ThreadID: sideID, Metadata: &updatedMeta})
+	if got := m.sideChatActiveRunID(); got != "run_meta" {
+		t.Fatalf("after metadata update: activeRunID=%q, want run_meta", got)
+	}
+
+	viewActive := ansi.Strip(m.sideChatView())
+	if !strings.Contains(viewActive, "ctrl+c stop") || !strings.Contains(viewActive, "esc×2 interrupt") {
+		t.Fatalf("expected active run hints in sideChatView:\n%s", viewActive)
+	}
+	m.chord = chordInterrupt
+	viewChord := ansi.Strip(m.sideChatView())
+	if !strings.Contains(viewChord, "esc again to interrupt") {
+		t.Fatalf("expected chordInterrupt footer hint in sideChatView:\n%s", viewChord)
+	}
+	m.chord = chordNone
+
+	completedEv, err := domain.NewDomainEvent(domain.EventRunUpdated, sideID, domain.Run{
+		ID:       "run_meta",
+		ThreadID: sideID,
+		Ordinal:  1,
+		Status:   domain.RunStatusCompleted,
+	}, m.now())
+	if err != nil {
+		t.Fatalf("NewDomainEvent: %v", err)
+	}
+	m, _ = m.applySideChatEvent(Event{Type: EventThreadUpdated, ThreadID: sideID, DomainEvents: []domain.DomainEvent{completedEv}})
+	if got := m.sideChatActiveRunID(); got != "" || m.sideChatRunInProgress() {
+		t.Fatalf("after completion domain event: activeRunID=%q runInProgress=%v, want empty/false", got, m.sideChatRunInProgress())
+	}
+
+	loadedProj := domain.ThreadProjection{
+		Thread: baseThread,
+		Runs: []domain.Run{
+			{ID: "run_meta", ThreadID: sideID, Ordinal: 1, Status: domain.RunStatusCompleted},
+			{ID: "run_loaded", ThreadID: sideID, Ordinal: 2, Status: domain.RunStatusWaiting},
+		},
+	}
+	m, _ = m.handleSideChatLoaded(sideChatLoadedMsg{threadID: sideID, projection: loadedProj})
+	if got := m.sideChatActiveRunID(); got != "run_loaded" {
+		t.Fatalf("after handleSideChatLoaded: activeRunID=%q, want run_loaded", got)
+	}
+
+	m.sideChat.loading = true
+	m.sideChat.openSeq = 42
+	resumedProj := domain.ThreadProjection{
+		Thread: baseThread,
+		Runs:   []domain.Run{{ID: "run_resumed", ThreadID: sideID, Ordinal: 3, Status: domain.RunStatusRunning}},
+	}
+	m, _ = m.handleSideChatOpened(sideChatOpenedMsg{
+		contextThreadID: m.activeThreadID,
+		projection:      resumedProj,
+		openSeq:         42,
+		resumed:         true,
+	})
+	if got := m.sideChatActiveRunID(); got != "run_resumed" {
+		t.Fatalf("after handleSideChatOpened: activeRunID=%q, want run_resumed", got)
+	}
+}
+
+func newSideChatBenchModel(b *testing.B) Model {
+	b.Helper()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	fb := newFakeBackend()
+	fb.projects = []domain.Project{{ID: "prj_1", Title: "app", WorkspaceRoot: "/repo"}}
+	fb.threads = map[domain.ThreadID]*domain.ThreadProjection{
+		"thr_primary": {
+			Thread: domain.AppThread{
+				ID: "thr_primary", ProjectID: "prj_1", Title: "Primary work",
+				ProviderInstanceID: "claude", RuntimeMode: domain.RuntimeModeApprovalRequired,
+				InteractionMode: domain.InteractionModeDefault,
+				Lineage:         domain.ThreadLineage{RootThreadID: "thr_primary"},
+				CreatedAt:       now, UpdatedAt: now,
+			},
+			UpdatedAt: now,
+		},
+	}
+	m := NewModel(fb)
+	m.now = func() time.Time { return now }
+	m.after = func(time.Duration, tea.Msg) tea.Cmd { return nil }
+	m.handleResize(120, 36)
+	snap, err := fb.LoadSnapshot(b.Context())
+	if err != nil {
+		b.Fatalf("LoadSnapshot: %v", err)
+	}
+	m, _ = m.applySnapshot(snapshotLoadedMsg{snapshot: snap})
+	m.activeThreadID = "thr_primary"
+	m.activeProj = fb.threads["thr_primary"]
+	m.recalculateLayout()
+
+	sideID := domain.ThreadID("thr_side_bench")
+	runs := make([]domain.Run, 0, 40)
+	msgs := make([]domain.ConversationMessage, 0, 80)
+	items := make([]domain.TurnItem, 0, 80)
+	for i := range 40 {
+		status := domain.RunStatusCompleted
+		if i == 39 {
+			status = domain.RunStatusRunning
+		}
+		runID := domain.RunID(fmt.Sprintf("run_%d", i))
+		runs = append(runs, domain.Run{ID: runID, ThreadID: sideID, Ordinal: i + 1, Status: status})
+		msgs = append(msgs,
+			domain.ConversationMessage{ID: domain.MessageID(fmt.Sprintf("u_%d", i)), RunID: &runID, Role: domain.MessageRoleUser, Text: fmt.Sprintf("Question %d", i)},
+			domain.ConversationMessage{ID: domain.MessageID(fmt.Sprintf("a_%d", i)), RunID: &runID, Role: domain.MessageRoleAssistant, Text: fmt.Sprintf("Answer %d", i)},
+		)
+		items = append(items, domain.TurnItem{
+			ID:       domain.TurnItemID(fmt.Sprintf("itm_%d", i)),
+			Type:     domain.TurnItemAssistantMessage,
+			ThreadID: sideID,
+			RunID:    &runID,
+			Ordinal:  i + 1,
+			Status:   domain.TurnItemStatusCompleted,
+			Text:     fmt.Sprintf("Answer %d", i),
+		})
+	}
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID: sideID, ProjectID: "prj_1", Title: "Bench side chat",
+			Tags:               []string{"perf", "sidechat"},
+			AdditionalDirs:     []string{"/extra/a", "/extra/b"},
+			ProviderInstanceID: "claude",
+			RuntimeMode:        domain.RuntimeModeApprovalRequired,
+			InteractionMode:    domain.InteractionModeDefault,
+			Lineage:            domain.ThreadLineage{RootThreadID: "thr_primary", SideChat: true},
+			CreatedAt:          now, UpdatedAt: now,
+		},
+		Runs:      runs,
+		Messages:  msgs,
+		TurnItems: items,
+		UpdatedAt: now,
+	}
+	m.sideChat = &sideChatPane{
+		contextThreadID: "thr_primary",
+		loading:         true,
+		openSeq:         1,
+	}
+	m, _ = m.handleSideChatOpened(sideChatOpenedMsg{
+		contextThreadID: "thr_primary",
+		projection:      proj,
+		openSeq:         1,
+		resumed:         true,
+	})
+	return m
+}
+
+func BenchmarkSideChatActiveRunID(b *testing.B) {
+	m := newSideChatBenchModel(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if m.sideChatActiveRunID() == "" {
+			b.Fatal("expected active run ID")
+		}
+	}
+}
+
+func BenchmarkSideChatView(b *testing.B) {
+	m := newSideChatBenchModel(b)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if m.sideChatView() == "" {
+			b.Fatal("expected non-empty sideChatView")
+		}
+	}
+}
+
 func drainCmds(t *testing.T, m Model, cmd tea.Cmd) Model {
 	t.Helper()
 	queue := []tea.Cmd{cmd}

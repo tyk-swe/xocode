@@ -998,8 +998,18 @@ func TestScenario7_AResultTheParentReadWakesItOnlyIfItAskedForAlways(t *testing.
 	}
 	h.WaitForRun(pid, queued[0].ID)
 	check.NoError(t, h.Engine.WaitIdle(ctx), "WaitIdle")
-	if texts := startedTexts(h.Mock); len(texts) != 1 || strings.Contains(texts[0], string(settled.SubagentID)) {
-		t.Fatalf("expected one wake that leaves out the result the parent read, got %q", texts)
+	texts := startedTexts(h.Mock)
+	var wakeTexts []string
+	for _, text := range texts {
+		if strings.Contains(text, string(settled.SubagentID)) {
+			t.Fatalf("expected wake to leave out the result the parent read, got %q", texts)
+		}
+		if strings.Contains(text, string(always.SubagentID)) {
+			wakeTexts = append(wakeTexts, text)
+		}
+	}
+	if len(wakeTexts) != 1 {
+		t.Fatalf("expected one wake for the always task, got %q", texts)
 	}
 }
 

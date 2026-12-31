@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -1686,4 +1687,209 @@ func TestStreamingShellIncrementalDoesNotRewrapPrefix(t *testing.T) {
 	if toggleLarge > toggleSmall*2 {
 		t.Fatalf("toggling shell block appears to re-wrap full output: allocs at 500 lines = %.0f, at 3000 lines = %.0f", toggleSmall, toggleLarge)
 	}
+}
+
+func TestTurnItemErrorStripsInternalOrchestratorPrefix(t *testing.T) {
+	t.Parallel()
+	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
+		item("err_1", domain.TurnItemError, func(it *domain.TurnItem) {
+			it.Status = domain.TurnItemStatusFailed
+			it.Failure = &domain.ProviderFailure{
+				Class:   domain.FailureClassProviderError,
+				Message: `orchestrator: workspace folder is unreachable: "/moved/app" is missing`,
+			}
+		}),
+	}}, 100, 20)
+
+	view := plain(m)
+	assertShows(t, view, []string{`"/moved/app" is missing`}, []string{"orchestrator:"})
+}
+
+func TestInlineFindHighlightsStepsWrapsAndAutoExpandsCollapsedBlocks(t *testing.T) {
+	t.Parallel()
+	var shellLines []string
+	shellLines = append(shellLines, "early_shell_NEEDLE_hidden_in_collapsed_tail")
+	for i := range 18 {
+		shellLines = append(shellLines, fmt.Sprintf("shell log line %02d", i))
+	}
+	var planLines []string
+	for i := range 20 {
+		planLines = append(planLines, fmt.Sprintf("Plan detail line %02d", i))
+	}
+	planLines = append(planLines, "Deep plan NEEDLE marker")
+
+	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
+		item("reply_1", domain.TurnItemAssistantMessage, func(it *domain.TurnItem) {
+			it.Text = "First reply mentions Needle once."
+		}),
+		item("tool_1", domain.TurnItemDynamicTool, func(it *domain.TurnItem) {
+			it.ToolName = "inspect_env"
+			it.Output = "collapsed tool output with NEEDLE inside"
+		}),
+		item("read_1", domain.TurnItemFileRead, func(it *domain.TurnItem) {
+			it.FileName = "/repo/alpha.go"
+		}),
+		item("search_1", domain.TurnItemFileSearch, func(it *domain.TurnItem) {
+			it.ToolName = "Grep"
+			it.Pattern = "needle"
+			it.FileResults = []domain.FileSearchResult{{FileName: "/repo/beta.go", Line: 9, Preview: "explored needle hit"}}
+		}),
+		item("shell_1", domain.TurnItemCommandExecution, func(it *domain.TurnItem) {
+			it.Command = "go test ./..."
+			it.Output = strings.Join(shellLines, "\n")
+		}),
+		item("plan_1", domain.TurnItemProposedPlan, func(it *domain.TurnItem) {
+			it.Title = "Rollout"
+			it.Markdown = strings.Join(planLines, "\n")
+		}),
+		item("sub_1", domain.TurnItemSubagent, func(it *domain.TurnItem) {
+			it.Title = "Worker"
+			it.Result = "subagent hidden needle result"
+		}),
+	}}, 90, 20)
+
+	// Verify collapsed blocks are initially hidden.
+	assertShows(t, plain(m), nil, []string{"collapsed tool output with NEEDLE inside", "early_shell_NEEDLE_hidden_in_collapsed_tail", "subagent hidden needle result"})
+
+	m = m.OpenFind("needle")
+	if !m.FindOpen() {
+		t.Fatal("expected FindOpen() to be true")
+	}
+	q, cur, total := m.FindStatus()
+	if q != "needle" || cur != 1 || total < 6 {
+		t.Fatalf("FindStatus() = (%q, %d, %d), want query=needle, cur=1, total>=6", q, cur, total)
+	}
+	assertShows(t, plain(m), []string{fmt.Sprintf("1/%d", total), "prev", "next", "esc"}, nil)
+
+	// Active match in Reply should be highlighted with ANSI styling distinct from plain text.
+	rawView := m.View(0)
+	if !strings.Contains(rawView, "\x1b[") {
+		t.Fatal("expected ANSI highlight escape sequences in find view")
+	}
+
+	// Step through every match using Enter and verify wrap-around + auto-expand of collapsed blocks.
+	seenTool := false
+	seenShell := false
+	seenPlan := false
+	seenSubagent := false
+	for step := 2; step <= total; step++ {
+		var handled bool
+		m, _, handled = m.HandleFindKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+		if !handled {
+			t.Fatalf("expected Enter to be handled at step %d", step)
+		}
+		_, cur, _ = m.FindStatus()
+		if cur != step {
+			t.Fatalf("after Enter, active = %d, want %d", cur, step)
+		}
+		screen := plain(m)
+		if strings.Contains(screen, "collapsed tool output with NEEDLE inside") {
+			seenTool = true
+		}
+		if strings.Contains(screen, "early_shell_NEEDLE_hidden_in_collapsed_tail") {
+			seenShell = true
+		}
+		if strings.Contains(screen, "Deep plan NEEDLE marker") {
+			seenPlan = true
+		}
+		if strings.Contains(screen, "subagent hidden needle result") {
+			seenSubagent = true
+		}
+	}
+	if !seenTool || !seenShell || !seenPlan || !seenSubagent {
+		t.Fatalf("expected stepping to auto-expand collapsed blocks: tool=%v shell=%v plan=%v subagent=%v", seenTool, seenShell, seenPlan, seenSubagent)
+	}
+
+	// Next Enter wraps from last match back to 1/total.
+	m, _, _ = m.HandleFindKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if _, cur, _ = m.FindStatus(); cur != 1 {
+		t.Fatalf("expected wrap-around to 1, got %d", cur)
+	}
+
+	// Shift+Enter wraps backward from 1 to total.
+	m, _, _ = m.HandleFindKey(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModShift})
+	if _, cur, _ = m.FindStatus(); cur != total {
+		t.Fatalf("expected Shift+Enter wrap-around to %d, got %d", total, cur)
+	}
+
+	// Tab switches to navigate mode where n/N step forward and backward.
+	m, _, _ = m.HandleFindKey(tea.KeyPressMsg{Code: tea.KeyTab})
+	if m.FindEditing() {
+		t.Fatal("expected Tab to switch find bar to navigate mode")
+	}
+	m, _, handled := m.HandleFindKey(tea.KeyPressMsg{Code: 'n', Text: "n"})
+	if !handled {
+		t.Fatal("expected 'n' to be handled in navigate mode")
+	}
+	if _, cur, _ = m.FindStatus(); cur != 1 {
+		t.Fatalf("expected 'n' to wrap to 1, got %d", cur)
+	}
+	m, _, handled = m.HandleFindKey(tea.KeyPressMsg{Code: 'N', Text: "N"})
+	if !handled {
+		t.Fatal("expected 'N' to be handled in navigate mode")
+	}
+	if _, cur, _ = m.FindStatus(); cur != total {
+		t.Fatalf("expected 'N' to wrap back to %d, got %d", total, cur)
+	}
+
+	// Esc closes the find bar.
+	m, _, _ = m.HandleFindKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	if m.FindOpen() {
+		t.Fatal("expected Esc to close find bar")
+	}
+}
+
+func TestInlineFindRecomputesOnStreamingAndClearsOnThreadSwitch(t *testing.T) {
+	t.Parallel()
+	entries := []transcript.Entry{
+		{Key: "r1", Block: transcript.Reply{Text: "initial signal alpha"}},
+	}
+	m := transcript.New(ui.Dark()).SetSize(80, 16).Show("thr_a", entries)
+	m = m.OpenFind("signal")
+	if _, cur, total := m.FindStatus(); cur != 1 || total != 1 {
+		t.Fatalf("initial FindStatus = (%d, %d), want (1, 1)", cur, total)
+	}
+
+	// Streaming tail update adds a second occurrence.
+	updated, ok := m.UpdateTail("thr_a", true, &transcript.Entry{
+		Key:   "r1",
+		Block: transcript.Reply{Text: "initial signal alpha\nstreaming signal beta"},
+	})
+	if !ok {
+		t.Fatal("expected UpdateTail to succeed")
+	}
+	m = updated
+	if _, cur, total := m.FindStatus(); cur != 1 || total != 2 {
+		t.Fatalf("after streaming UpdateTail FindStatus = (%d, %d), want (1, 2)", cur, total)
+	}
+
+	// Switching threads clears the inline find bar.
+	m = m.Show("thr_b", []transcript.Entry{{Key: "r2", Block: transcript.Reply{Text: "other thread signal"}}})
+	if m.FindOpen() {
+		t.Fatal("expected thread switch to close and clear inline find bar")
+	}
+}
+
+func TestInlineFindOpenFindAtTargetsSpecificItemAndExploredGroup(t *testing.T) {
+	t.Parallel()
+	m := show(domain.ThreadProjection{TurnItems: []domain.TurnItem{
+		item("reply_1", domain.TurnItemAssistantMessage, func(it *domain.TurnItem) {
+			it.Text = "First target_hit in reply"
+		}),
+		item("read_1", domain.TurnItemFileRead, func(it *domain.TurnItem) {
+			it.FileName = "/repo/first.go"
+		}),
+		item("search_2", domain.TurnItemFileSearch, func(it *domain.TurnItem) {
+			it.ToolName = "Grep"
+			it.Pattern = "target_hit"
+			it.FileResults = []domain.FileSearchResult{{FileName: "/repo/hit.go", Line: 4, Preview: "second target_hit in explored"}}
+		}),
+	}}, 90, 16)
+
+	m = m.OpenFindAt("target_hit", "search_2", 0)
+	_, cur, total := m.FindStatus()
+	if cur < 2 || total < 2 {
+		t.Fatalf("expected OpenFindAt(search_2) to land on explored match >= 2, got %d/%d", cur, total)
+	}
+	assertShows(t, plain(m), []string{"second target_hit in explored"}, nil)
 }
