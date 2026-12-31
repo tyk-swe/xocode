@@ -502,6 +502,8 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.finishExport(msg)
 	case threadExportOverwriteMsg:
 		return m.openExportOverwriteConfirm(msg.path, msg.content)
+	case threadImportedMsg:
+		return m.finishImport(msg)
 	case suggestionsMsg:
 		if msg.revision != m.suggestRev {
 			return m, nil

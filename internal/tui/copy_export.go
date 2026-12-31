@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -34,6 +35,11 @@ type (
 		content string
 	}
 	linkedPullRequestMsg struct{ apply intent }
+	threadImportedMsg    struct {
+		projection domain.ThreadProjection
+		revision   uint64
+		err        error
+	}
 )
 
 const copyUsage = "Usage: /copy [all|pick|id|pr|ref]"
@@ -216,7 +222,16 @@ func (m Model) exportCommand(sc SlashCommand) (Model, tea.Cmd) {
 		return m.openExportDialog()
 	}
 	dest := m.resolveExportPath(rawPath)
-	content := export.Markdown(*m.activeProj, export.Options{Root: m.activeWorkspaceDir()})
+	if strings.EqualFold(filepath.Ext(dest), ".json") {
+		data, err := export.MarshalPortableJSON(*m.activeProj, export.JSONOptions{
+			HomeDir: m.homeDir,
+		})
+		if err != nil {
+			return m, m.setToast(toastError, formatErrorWithContext("Export failed", err))
+		}
+		return m, m.exportThreadCmd(dest, string(data), true)
+	}
+	content := export.Markdown(*m.activeProj, export.Options{Root: m.activeWorkspaceDir(), HomeDir: m.homeDir})
 	return m, m.exportThreadCmd(dest, content, true)
 }
 
@@ -230,25 +245,105 @@ func (m Model) openExportDialog() (Model, tea.Cmd) {
 	}
 	proj := *m.activeProj
 	root := m.activeWorkspaceDir()
+	homeDir := m.homeDir
 	form, cmd := dialog.NewForm(m.palette, "Export thread", "export", []dialog.Field{
-		{Label: "Path", Value: defaultPath, Placeholder: "thread.md", Required: true},
+		{Label: "Path", Value: defaultPath, Placeholder: "thread.md or thread.json", Required: true},
+		{Label: "Format", Value: "markdown", Choices: []string{"markdown", "json"}, Placeholder: "markdown or json", Required: true},
+		{Label: "Sanitize secrets & paths", Value: "no", Choices: []string{"no", "yes"}, Placeholder: "no or yes", Required: true},
 		{Label: "Include tool outputs", Value: "no", Choices: []string{"yes", "no"}, Placeholder: "yes or no"},
 		{Label: "Include thoughts", Value: "no", Choices: []string{"yes", "no"}, Placeholder: "yes or no"},
 	}, func(values []string) intent {
 		return func(m Model) (Model, tea.Cmd) {
-			dest := m.resolveExportPath(values[0])
+			rawDest := values[0]
+			asJSON := strings.EqualFold(values[1], "json")
+			sanitize := strings.EqualFold(values[2], "yes")
+			if asJSON && rawDest == defaultPath && strings.EqualFold(filepath.Ext(rawDest), ".md") {
+				rawDest = strings.TrimSuffix(rawDest, filepath.Ext(rawDest)) + ".json"
+			}
+			dest := m.resolveExportPath(rawDest)
 			if dest == "" {
 				return m, m.setToast(toastError, "Export path is required")
 			}
+			if asJSON {
+				data, err := export.MarshalPortableJSON(proj, export.JSONOptions{
+					Sanitize: sanitize,
+					HomeDir:  homeDir,
+				})
+				if err != nil {
+					return m, m.setToast(toastError, formatErrorWithContext("Export failed", err))
+				}
+				return m, m.exportThreadCmd(dest, string(data), false)
+			}
 			content := export.Markdown(proj, export.Options{
-				IncludeTools:    strings.EqualFold(values[1], "yes"),
-				IncludeThoughts: strings.EqualFold(values[2], "yes"),
+				IncludeTools:    strings.EqualFold(values[3], "yes"),
+				IncludeThoughts: strings.EqualFold(values[4], "yes"),
 				Root:            root,
+				Sanitize:        sanitize,
+				HomeDir:         homeDir,
 			})
 			return m, m.exportThreadCmd(dest, content, false)
 		}
 	})
 	return m.pushDialog(form), cmd
+}
+
+func (m Model) importCommand(sc SlashCommand) (Model, tea.Cmd) {
+	if rawPath := strings.TrimSpace(sc.Raw); rawPath != "" {
+		return m.importSessionFromPath(rawPath, export.SourceAuto, false)
+	}
+	return m.openImportFileForm()
+}
+
+func (m Model) openImportFileForm() (Model, tea.Cmd) {
+	form, cmd := dialog.NewForm(m.palette, "Import session file", "import", []dialog.Field{
+		{Label: "Path", Placeholder: "session.json or session.jsonl", Required: true},
+		{Label: "Format", Value: string(export.SourceAuto), Choices: []string{string(export.SourceAuto), string(export.SourceXocode), string(export.SourceClaude), string(export.SourceOpenCode)}, Placeholder: "auto, xocode, claude, or opencode", Required: true},
+		{Label: "Force duplicate", Value: "no", Choices: []string{"no", "yes"}, Placeholder: "no or yes", Required: true},
+	}, func(values []string) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			return m.importSessionFromPath(values[0], export.SourceFormat(values[1]), strings.EqualFold(values[2], "yes"))
+		}
+	})
+	return m.pushDialog(form), cmd
+}
+
+func (m Model) importSessionFromPath(rawPath string, format export.SourceFormat, force bool) (Model, tea.Cmd) {
+	path := m.resolveExportPath(rawPath)
+	if path == "" {
+		return m, m.setToast(toastError, "Import path is required")
+	}
+	project := cmp.Or(string(m.activeProjectID()), m.activeWorkspaceDir())
+	if project == "" {
+		return m, m.setToast(toastError, "No active project to import into")
+	}
+	revision := m.nextRevision()
+	return m, m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		payload, err := export.LoadSource(ctx, path, export.LoadOptions{})
+		if err != nil {
+			return threadImportedMsg{err: err}
+		}
+		proj, err := b.ImportPortableSession(ctx, ImportPortableSessionInput{
+			Project:      project,
+			SourceFormat: format,
+			Payload:      payload,
+			Force:        force,
+		})
+		return threadImportedMsg{projection: proj, revision: revision, err: err}
+	})
+}
+
+func (m Model) finishImport(msg threadImportedMsg) (Model, tea.Cmd) {
+	if msg.err != nil {
+		return m, m.setToast(toastError, formatErrorWithContext("Import failed", msg.err))
+	}
+	var closeSideCmd tea.Cmd
+	if m.sideChat != nil {
+		m, closeSideCmd = m.closeSideChat()
+	}
+	m = m.collectPrivateFeedback().leaveThread()
+	m, projCmd := m.applyThreadProjection(msg.projection, msg.revision)
+	toastCmd := m.setToast(toastSuccess, "Imported thread: "+msg.projection.Thread.Title)
+	return m, tea.Batch(closeSideCmd, toastCmd, projCmd)
 }
 
 func (m Model) openExportOverwriteConfirm(path, content string) (Model, tea.Cmd) {

@@ -141,6 +141,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ImportNativeSession, func(ctx context.Context, in app.ImportNativeSessionInput) (domain.ThreadProjection, error) {
 		return a.ImportNativeSession(ctx, in)
 	})
+	handle(mux, rpc.ImportPortableSession, func(ctx context.Context, in app.ImportPortableSessionInput) (domain.ThreadProjection, error) {
+		return a.ImportPortableSession(ctx, in)
+	})
 	handle(mux, rpc.ListFavoriteModels, func(ctx context.Context, in rpc.Empty) ([]domain.ModelRef, error) { return a.ListFavoriteModels(ctx) })
 	handle(mux, rpc.ListProjects, func(ctx context.Context, in rpc.Empty) ([]domain.Project, error) {
 		projects, err := a.ListProjects(ctx)

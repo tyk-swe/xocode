@@ -432,8 +432,17 @@ func readJSONLLines(
 		return 0, err
 	}
 	defer func() { _ = f.Close() }()
+	return scanJSONLLines(ctx, f, maxBytes, maxLineBytes, fn)
+}
 
-	reader := bufio.NewReaderSize(io.LimitReader(f, maxBytes), 32*1024)
+func scanJSONLLines(
+	ctx context.Context,
+	r io.Reader,
+	maxBytes int64,
+	maxLineBytes int,
+	fn func(line []byte) bool,
+) (int64, error) {
+	reader := bufio.NewReaderSize(io.LimitReader(r, maxBytes), 32*1024)
 	var (
 		totalRead int64
 		buf       []byte

@@ -13,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/export"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -66,6 +67,9 @@ func newThreadSessionsCmd(st *rootState) *cobra.Command {
 
 func newThreadImportCmd(st *rootState) *cobra.Command {
 	var (
+		fileFlag        string
+		fromFlag        string
+		forceFlag       bool
 		providerFlag    string
 		projectFlag     string
 		cwdFlag         string
@@ -76,19 +80,10 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "import <native-session-id>",
-		Short: "Import an existing native Claude, Codex, Pi, or ACP session into a resumable xocode thread",
-		Args:  cobra.ExactArgs(1),
+		Use:   "import [<native-session-id>]",
+		Short: "Import a portable JSON, Claude Code, or OpenCode transcript file, or an existing native Claude, Codex, Pi, or ACP session",
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			nativeID := strings.TrimSpace(args[0])
-			providerID := domain.ProviderInstanceID(strings.TrimSpace(providerFlag))
-			if nativeID == "" {
-				return fmt.Errorf("native session ID is required")
-			}
-			if providerID == "" {
-				return fmt.Errorf("--provider is required")
-			}
-
 			var runtimeMode domain.RuntimeMode
 			if strings.TrimSpace(modeFlag) != "" {
 				parsed, err := domain.ParseRuntimeMode(modeFlag)
@@ -115,6 +110,64 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 					return fmt.Errorf("determine working directory: %w", err)
 				}
 				fallbackProject = wd
+			}
+
+			fileSource := strings.TrimSpace(fileFlag)
+			if fileSource != "" {
+				if len(args) > 0 {
+					return fmt.Errorf("cannot pass <native-session-id> together with --file")
+				}
+				sourceFormat, err := export.ParseSourceFormat(fromFlag)
+				if err != nil {
+					return err
+				}
+				payload, err := export.LoadSource(cmd.Context(), fileSource, export.LoadOptions{
+					Stdin: cmd.InOrStdin(),
+				})
+				if err != nil {
+					return err
+				}
+				return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+					proj, err := a.ImportPortableSession(ctx, app.ImportPortableSessionInput{
+						Project:         cmp.Or(project, cwd, fallbackProject),
+						Provider:        domain.ProviderInstanceID(strings.TrimSpace(providerFlag)),
+						Model:           strings.TrimSpace(modelFlag),
+						Title:           strings.TrimSpace(titleFlag),
+						RuntimeMode:     runtimeMode,
+						InteractionMode: interactionMode,
+						SourceFormat:    sourceFormat,
+						Payload:         payload,
+						Force:           forceFlag,
+						CreationSource:  domain.CreationSourceCLI,
+					})
+					if err != nil {
+						return err
+					}
+					payloadOut := map[string]any{
+						"threadId":        proj.Thread.ID,
+						"projectId":       proj.Thread.ProjectID,
+						"title":           proj.Thread.Title,
+						"provider":        proj.Thread.ProviderInstanceID,
+						"runtimeMode":     proj.Thread.RuntimeMode,
+						"interactionMode": proj.Thread.InteractionMode,
+						"source":          fileSource,
+					}
+					return st.writeResult(cmd, payloadOut,
+						"Imported session into thread %s (%s)\n",
+						proj.Thread.ID, proj.Thread.Title)
+				})
+			}
+
+			if len(args) != 1 {
+				return fmt.Errorf("specify either --file <path-or-url> or <native-session-id> --provider <id>")
+			}
+			nativeID := strings.TrimSpace(args[0])
+			providerID := domain.ProviderInstanceID(strings.TrimSpace(providerFlag))
+			if nativeID == "" {
+				return fmt.Errorf("native session ID is required")
+			}
+			if providerID == "" {
+				return fmt.Errorf("--provider is required")
 			}
 
 			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
@@ -158,7 +211,10 @@ func newThreadImportCmd(st *rootState) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID owning the native session (claude, codex, pi, or ACP)")
+	cmd.Flags().StringVar(&fileFlag, "file", "", "Local file path, '-' for stdin, or HTTP(S) URL of a session transcript to import")
+	cmd.Flags().StringVar(&fromFlag, "from", "auto", "Source transcript format (auto, xocode, claude, or opencode)")
+	cmd.Flags().BoolVar(&forceFlag, "force", false, "Import a new thread copy even if this session was already imported into the project")
+	cmd.Flags().StringVar(&providerFlag, "provider", "", "Provider instance ID owning the native session (claude, codex, pi, or ACP), or the provider for a --file import")
 	cmd.Flags().StringVar(&projectFlag, "project", "", "Target project ID or path (defaults to transcript git root or current directory)")
 	cmd.Flags().StringVar(&cwdFlag, "cwd", "", "Working directory of the native session to preserve on resume")
 	cmd.Flags().StringVar(&titleFlag, "title", "", "Optional thread title")

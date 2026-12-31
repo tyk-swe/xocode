@@ -111,12 +111,13 @@ xocode thread send <thread-id> [message|-] [--model <id>]
 xocode thread list [--project <id|path>] [--all | --archived] [--tag <name>]... [--hide-tag <name>]...
 xocode thread sessions [--provider <id>] [--project <id|path>] [--cwd <dir>]
 xocode thread import <native-session-id> --provider <id> [--project <id|path>] [--cwd <dir>] [--title <title>] [--model <id>] [--mode <runtime-mode>] [--interaction <default|plan>]
+xocode thread import --file <path|url|-> [--from <auto|xocode|claude|opencode>] [--force] [--project <id|path>] [--provider <id>] [--title <title>] [--model <id>] [--mode <runtime-mode>] [--interaction <default|plan>]
 xocode thread open <thread-id>
 xocode thread search <query> [--thread <id>] [--project <id|path>] [--archived | --all] [--limit <n>] [--offset <n>]
 xocode thread snooze <thread-id>... --until <time-or-duration>
 xocode thread unsnooze|read|unread <thread-id>...
 xocode thread show <thread-id>
-xocode thread export <thread-id> [--format <markdown|md|json>] [--output <path>] [--include-tools] [--include-thoughts]
+xocode thread export <thread-id> [--format <markdown|md|json>] [--output <path>] [--include-tools] [--include-thoughts] [--sanitize]
 xocode thread rename <thread-id> <title>
 xocode thread tag <thread-id> [tag...] [--add <tag>]... [--remove <tag>]... [--clear]
 xocode thread move <thread-id> --project <id|path> [--directory <path>]

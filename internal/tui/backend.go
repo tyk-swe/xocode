@@ -12,6 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/export"
 	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/prompt"
@@ -128,6 +129,13 @@ type ForkThreadInput struct {
 	SideChat       bool
 	Group          *domain.ThreadGroup
 	ModelSelection *domain.ModelSelection
+}
+
+type ImportPortableSessionInput struct {
+	Project      string
+	SourceFormat export.SourceFormat
+	Payload      []byte
+	Force        bool
 }
 
 type RollbackCheckpointInput struct {
@@ -436,6 +444,7 @@ type Backend interface {
 	CreateThread(ctx context.Context, input CreateThreadInput) (domain.ThreadProjection, error)
 	MoveThread(ctx context.Context, threadID domain.ThreadID, direction domain.ThreadMoveDirection) error
 	ForkThread(ctx context.Context, input ForkThreadInput) (domain.ThreadProjection, error)
+	ImportPortableSession(ctx context.Context, input ImportPortableSessionInput) (domain.ThreadProjection, error)
 	MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error)
 	SwitchProvider(ctx context.Context, threadID domain.ThreadID, selection domain.ModelSelection) error
 	SendMessage(ctx context.Context, input SendMessageInput) error

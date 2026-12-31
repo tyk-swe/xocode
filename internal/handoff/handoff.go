@@ -257,6 +257,80 @@ func BuildMergeBackAt(fork *domain.ThreadProjection, throughRunID domain.RunID, 
 	return buildHandoff(fork, &throughRunID, maxChars, domain.HandoffForkDeltaSummary, "Work from a fork of this conversation, merged back into it.\nFork", false, now)
 }
 
+func BuildImportedHandoff(title, sourceLabel string, messages []domain.HistoricalMessage, maxChars int, now time.Time) *domain.ContextHandoff {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	if maxChars <= 0 {
+		maxChars = DefaultMaxHandoffChars
+	}
+
+	entries := make([]historyEntry, 0, len(messages))
+	for _, msg := range messages {
+		text := strings.TrimSpace(msg.Text)
+		if text == "" {
+			continue
+		}
+		kind := msg.Kind
+		if kind == "" {
+			if msg.Role == domain.MessageRoleAssistant {
+				kind = domain.TurnItemAssistantMessage
+			} else {
+				kind = domain.TurnItemUserMessage
+			}
+		}
+		normalized := msg
+		normalized.Text = text
+		normalized.Kind = kind
+		if normalized.Status == "" {
+			normalized.Status = domain.TurnItemStatusCompleted
+		}
+		entries = append(entries, historyEntry{
+			msg:  normalized,
+			line: historyLine(kind, text),
+		})
+	}
+
+	headerPrefix := "Imported conversation context handoff."
+	if label := strings.TrimSpace(sourceLabel); label != "" {
+		headerPrefix = fmt.Sprintf("Imported conversation context handoff (source: %s).", label)
+	}
+	header := buildHandoffHeader(headerPrefix+"\nThread", domain.AppThread{Title: strings.TrimSpace(title)}, 0, 0)
+	kept, omitted, marker := fitEntriesToBudget(entries, max(0, maxChars-len(header)-1), nil, false)
+	omittedIDs, omittedRefs, totalOmitted := mergeOmittedMetadata(inheritedTruncationState{}, omitted)
+
+	histMessages := make([]domain.HistoricalMessage, len(kept))
+	for i, e := range kept {
+		histMessages[i] = e.msg
+	}
+
+	coverage := "full"
+	switch {
+	case len(entries) == 0:
+		coverage = "empty"
+	case totalOmitted > 0:
+		coverage = "truncated"
+	}
+
+	return &domain.ContextHandoff{
+		ID:          domain.NewContextHandoffID(),
+		Strategy:    domain.HandoffFullThreadSummary,
+		Status:      domain.ContextHandoffReady,
+		SummaryText: renderHandoffSummary(header, marker, kept, maxChars),
+		History: &domain.ContextHandoffHistory{
+			Messages:        histMessages,
+			Coverage:        coverage,
+			OmittedItems:    totalOmitted,
+			OmittedItemIDs:  omittedIDs,
+			OmittedItemRefs: omittedRefs,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+}
+
 type historyEntry struct {
 	msg        domain.HistoricalMessage
 	line       string

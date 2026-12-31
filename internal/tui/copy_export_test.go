@@ -14,6 +14,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/clipboard"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/export"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
 )
@@ -235,6 +236,79 @@ func TestSlashExportDirectAndDialogWithOverwriteGuard(t *testing.T) {
 	m = runSlash(t, m, "/export "+badPath)
 	if m.toastLevel != toastError || !strings.Contains(m.toastText, "Export failed") {
 		t.Fatalf("toast = (%v, %q), want export failure toast", m.toastLevel, m.toastText)
+	}
+}
+
+func TestSlashExportDialogJSONAndSanitizeToggle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, "repo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	m, _ := testCopyExportModel(t, dir, func(context.Context, string) error { return nil })
+	secret := "sk-proj-1234567890abcdefghijklmnop"
+	m.activeProj.TurnItems[0].Text = "Use " + secret + " in " + filepath.Join(home, "repo", "a.go")
+
+	m = runSlash(t, m, "/export")
+	if len(m.dialogs) != 1 {
+		t.Fatalf("expected export form dialog, got %d dialogs", len(m.dialogs))
+	}
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
+
+	jsonPath := filepath.Join(dir, "implement-tui.json")
+	data, err := os.ReadFile(jsonPath)
+	if err != nil {
+		t.Fatalf("read exported json %s: %v", jsonPath, err)
+	}
+	if strings.Contains(string(data), secret) || strings.Contains(string(data), filepath.Join(home, "repo")) {
+		t.Fatalf("expected sanitized JSON export, got:\n%s", string(data))
+	}
+	if !strings.Contains(string(data), `"schemaVersion": 1`) || !strings.Contains(string(data), `"sanitized": true`) {
+		t.Fatalf("expected portable envelope metadata in:\n%s", string(data))
+	}
+}
+
+func TestSlashImportDirectPathAndFileFormSwitchToImportedThread(t *testing.T) {
+	dir := t.TempDir()
+	m, fb := testCopyExportModel(t, dir, func(context.Context, string) error { return nil })
+
+	openCode := `{"info":{"id":"oc-1","title":"Local Import"},"messages":[{"info":{"role":"user"},"parts":[{"type":"text","text":"Hi"}]}]}`
+	if err := os.WriteFile(filepath.Join(dir, "portable.json"), []byte(openCode), 0o644); err != nil {
+		t.Fatalf("write json file: %v", err)
+	}
+	m = runSlash(t, m, "/import portable.json")
+	if m.activeThreadID != "thr_import_1" {
+		t.Fatalf("activeThreadID = %q, want thr_import_1", m.activeThreadID)
+	}
+	if len(fb.importInputs) != 1 || fb.importInputs[0].SourceFormat != export.SourceAuto || string(fb.importInputs[0].Payload) != openCode || fb.importInputs[0].Force {
+		t.Fatalf("unexpected direct import input: %+v", fb.importInputs)
+	}
+
+	claudePath := filepath.Join(dir, "chat.jsonl")
+	if err := os.WriteFile(claudePath, []byte(`{"type":"user","sessionId":"cs-1","message":{"role":"user","content":"Hello"}}`+"\n"), 0o644); err != nil {
+		t.Fatalf("write claude file: %v", err)
+	}
+	m = runSlash(t, m, "/import")
+	if len(m.dialogs) != 1 {
+		t.Fatalf("expected import form dialog, got %d dialogs", len(m.dialogs))
+	}
+	m = typeText(t, m, claudePath)
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyDown))
+	m = sendKey(t, m, press(tea.KeyRight))
+	m = sendKey(t, m, press(tea.KeyEnter))
+	if m.activeThreadID != "thr_import_2" {
+		t.Fatalf("activeThreadID after form import = %q, want thr_import_2", m.activeThreadID)
+	}
+	if len(fb.importInputs) != 2 || fb.importInputs[1].SourceFormat != export.SourceClaude || !fb.importInputs[1].Force {
+		t.Fatalf("expected forced claude import from form, got %+v", fb.importInputs)
 	}
 }
 

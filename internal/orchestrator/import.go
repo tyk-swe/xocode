@@ -23,6 +23,8 @@ const (
 	metaImportTranscriptPath = "importTranscriptPath"
 )
 
+var ErrDuplicateImport = errors.New("session already imported")
+
 type ImportPortableThreadInput struct {
 	CommandID       domain.CommandID
 	ProjectID       domain.ProjectID
@@ -35,6 +37,7 @@ type ImportPortableThreadInput struct {
 	WorktreeOwned   bool
 	SourceThreadID  domain.ThreadID
 	Handoff         *domain.ContextHandoff
+	RejectDuplicate bool
 	CreatedBy       domain.Actor
 	CreationSource  domain.CreationSource
 }
@@ -42,6 +45,9 @@ type ImportPortableThreadInput struct {
 func (e *Transfers) ImportPortableThread(ctx context.Context, in ImportPortableThreadInput) (domain.ThreadProjection, error) {
 	cmdID := cmp.Or(in.CommandID, domain.NewCommandID())
 	targetID := domain.NewThreadID()
+	if in.CommandID != "" {
+		targetID = domain.ThreadID(deterministicPrefixedID("thr", cmdID, "", "import_portable"))
+	}
 	scope := commandScope{
 		BaseCommand: domain.BaseCommand{
 			CommandID: cmdID,
@@ -49,7 +55,7 @@ func (e *Transfers) ImportPortableThread(ctx context.Context, in ImportPortableT
 			ThreadID:  targetID,
 		},
 		create:    targetID,
-		generated: true,
+		generated: in.CommandID == "",
 	}
 
 	res, err := execute(ctx, e.commandExecutor, scope, func(state *commandState) (domain.ThreadProjection, error) {
@@ -120,6 +126,13 @@ func (e *Transfers) ImportPortableThread(ctx context.Context, in ImportPortableT
 	})
 	if err != nil {
 		return domain.ThreadProjection{}, err
+	}
+	if res.duplicate {
+		existingID := domain.ThreadID(res.receipt.AggregateID)
+		if in.RejectDuplicate {
+			return domain.ThreadProjection{}, fmt.Errorf("%w: already imported as thread %s (pass --force to import a new copy)", ErrDuplicateImport, existingID)
+		}
+		return e.requireThread(ctx, existingID)
 	}
 	return res.value, nil
 }

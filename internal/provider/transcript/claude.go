@@ -3,6 +3,9 @@ package transcript
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -36,9 +39,42 @@ type claudeContentBlock struct {
 	Text string `json:"text"`
 }
 
+func ParseClaude(ctx context.Context, r io.Reader, budget Budget) (provider.NativeSessionTranscript, error) {
+	b := budget.normalized()
+	parsed, ok := parseClaudeRecords(ctx, r, "", time.Time{}, b.MaxImportBytes, b.MaxLineBytes, true)
+	if !ok || len(parsed.Messages) == 0 {
+		return provider.NativeSessionTranscript{}, errors.New("claude code transcript contains no user or assistant text messages")
+	}
+	return provider.NativeSessionTranscript{
+		SessionID:   parsed.SessionID,
+		Cwd:         parsed.Cwd,
+		Title:       parsed.Title,
+		Model:       parsed.Model,
+		Fingerprint: computeFingerprint(parsed.SessionID, parsed.Messages),
+		Messages:    parsed.Messages,
+	}, nil
+}
+
 func parseClaudeTranscript(
 	ctx context.Context,
 	path string,
+	modTime time.Time,
+	maxBytes int64,
+	maxLineBytes int,
+	includeMessages bool,
+) (parsedTranscript, bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return parsedTranscript{}, false
+	}
+	defer func() { _ = f.Close() }()
+	return parseClaudeRecords(ctx, f, strings.TrimSuffix(filepath.Base(path), ".jsonl"), modTime, maxBytes, maxLineBytes, includeMessages)
+}
+
+func parseClaudeRecords(
+	ctx context.Context,
+	r io.Reader,
+	fallbackSessionID string,
 	modTime time.Time,
 	maxBytes int64,
 	maxLineBytes int,
@@ -51,7 +87,7 @@ func parseClaudeTranscript(
 		summaryTitle string
 		firstPrompt  string
 	)
-	bytesRead, err := readJSONLLines(ctx, path, maxBytes, maxLineBytes, func(line []byte) bool {
+	bytesRead, err := scanJSONLLines(ctx, r, maxBytes, maxLineBytes, func(line []byte) bool {
 		var rec claudeRecord
 		if uerr := json.Unmarshal(line, &rec); uerr != nil {
 			return true
@@ -105,10 +141,7 @@ func parseClaudeTranscript(
 		return res, false
 	}
 	if res.SessionID == "" {
-		stem := strings.TrimSuffix(filepath.Base(path), ".jsonl")
-		if stem != "" {
-			res.SessionID = stem
-		}
+		res.SessionID = fallbackSessionID
 	}
 	if summaryTitle != "" {
 		res.Title = summaryTitle
