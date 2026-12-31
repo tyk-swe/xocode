@@ -1425,16 +1425,16 @@ func resolveQuotaFallback(
 		options = nil
 	}
 	return domain.ModelSelection{
-		InstanceID: fbID,
-		Model:      fbModel,
-		Options:    options,
-	}, &choices.ProviderFallback{
-		Requested:      primary.InstanceID,
-		RequestedModel: primary.Model,
-		Selected:       fbID,
-		SelectedModel:  fbModel,
-		Reason:         "usage limit reached",
-	}, true
+			InstanceID: fbID,
+			Model:      fbModel,
+			Options:    options,
+		}, &choices.ProviderFallback{
+			Requested:      primary.InstanceID,
+			RequestedModel: primary.Model,
+			Selected:       fbID,
+			SelectedModel:  fbModel,
+			Reason:         "usage limit reached",
+		}, true
 }
 
 func applyConfigAndPolicyToProbe(res provider.ProbeResult, cfg config.Config) provider.ProbeResult {
