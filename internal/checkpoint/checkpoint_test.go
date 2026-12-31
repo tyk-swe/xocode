@@ -2246,6 +2246,88 @@ func TestReadDiffFileContentsAcrossSourcesAndGuardrails(t *testing.T) {
 	}
 }
 
+func TestReadDiffFileContentsDecodesUTF16WithBOM(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+
+	le := []byte{0xff, 0xfe, 'h', 0, 0xe9, 0, '\r', 0, '\n', 0, 0x3d, 0xd8, 0x00, 0xde, '\n', 0}
+	be := []byte{0xfe, 0xff, 0, 'h', 0, 0xe9, 0, '\n', 0xd8, 0x3d, 0xde, 0x00, 0, '\n'}
+	bomBinary := []byte{0xff, 0xfe, 'a', 0, 0, 0, 'b', 0}
+	files := map[string][]byte{"le.txt": le, "be.txt": be, "bom.bin": bomBinary}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(repo, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "utf16 files")
+	headSHA := strings.TrimSpace(runTestGit(t, repo, "rev-parse", "HEAD"))
+
+	want := []string{"hé", "😀"}
+	for _, ref := range []string{"WORKING", headSHA} {
+		for _, name := range []string{"le.txt", "be.txt"} {
+			got, err := ReadDiffFileContents(ctx, repo, ref, name)
+			if err != nil || got.Binary || !slices.Equal(got.Lines, want) {
+				t.Fatalf("%s at %s = (%+v, %v), want lines %q", name, ref, got, err, want)
+			}
+		}
+		bin, err := ReadDiffFileContents(ctx, repo, ref, "bom.bin")
+		if err != nil || !bin.Binary || len(bin.Lines) != 0 {
+			t.Fatalf("bom.bin at %s = (%+v, %v), want Binary=true", ref, bin, err)
+		}
+	}
+}
+
+func TestUncommittedDiffShowsEditedUTF16FileAsText(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	utf16LE := func(s string) []byte {
+		out := []byte{0xff, 0xfe}
+		for _, r := range s {
+			out = append(out, byte(r), byte(r>>8))
+		}
+		return out
+	}
+	path := filepath.Join(repo, "notes.txt")
+	if err := os.WriteFile(path, utf16LE("one\ntwo\nthree\n"), 0o644); err != nil {
+		t.Fatalf("write notes.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "blob.bin"), []byte{0x00, 0x01}, 0o644); err != nil {
+		t.Fatalf("write blob.bin: %v", err)
+	}
+	runTestGit(t, repo, "add", ".")
+	runTestGit(t, repo, "commit", "-m", "utf16 notes")
+	if err := os.WriteFile(path, utf16LE("one\nTWO é\nthree\n"), 0o644); err != nil {
+		t.Fatalf("edit notes.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "blob.bin"), []byte{0x00, 0x02}, 0o644); err != nil {
+		t.Fatalf("edit blob.bin: %v", err)
+	}
+
+	diff, err := UncommittedDiff(ctx, repo)
+	if err != nil {
+		t.Fatalf("UncommittedDiff: %v", err)
+	}
+	byPath := map[string]FileDiffStat{}
+	for _, f := range diff.Files {
+		byPath[f.Path] = f
+	}
+	if st := byPath["notes.txt"]; st.Binary || st.Insertions != 1 || st.Deletions != 1 {
+		t.Fatalf("notes.txt stat = %+v, want text with +1 -1", st)
+	}
+	if st := byPath["blob.bin"]; !st.Binary {
+		t.Fatalf("blob.bin stat = %+v, want Binary=true", st)
+	}
+	if !strings.Contains(diff.Patch, "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO é\n three\n") {
+		t.Fatalf("patch lacks decoded UTF-16 hunk:\n%s", diff.Patch)
+	}
+	if strings.Contains(diff.Patch, "Binary files a/notes.txt") || !strings.Contains(diff.Patch, "Binary files a/blob.bin and b/blob.bin differ") {
+		t.Fatalf("unexpected binary sections:\n%s", diff.Patch)
+	}
+}
+
 func TestRedoSnapshotSingleAndMultiRepoLifecycle(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
