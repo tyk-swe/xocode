@@ -228,4 +228,4 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 
 The TUI also accepts slash commands advertised by the active provider. Unknown commands stay in the composer for correction. During a turn, provider commands wait in the queue even when you choose steer. Promoting a queued command moves it to the front.
 
-When editing a queued prompt, use your send shortcut to save the text even if it starts with a slash. Finish or cancel the edit before loading a different prompt from history or the stash. `Esc` discards the edit. `Ctrl+C` saves a nonempty edit to `/recover` so you can finish it later. Both leave the original message queued.
+When editing a queued prompt, use your send shortcut to save the text even if it starts with a slash. Finish or cancel the edit before editing another queued prompt or loading a different prompt from history or the stash. `Esc` discards the edit. `Ctrl+C` saves a nonempty edit to `/recover` so you can finish it later. Both leave the original message queued.
