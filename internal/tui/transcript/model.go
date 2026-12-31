@@ -701,6 +701,23 @@ func (m Model) View(frame int) string {
 	return strings.Join(rows, "\n")
 }
 
+func (m Model) StepTurn(delta int) Model {
+	if delta < 0 {
+		for i := len(m.spans) - 1; i >= 0; i-- {
+			if _, ok := m.spans[i].entry.Block.(User); ok && m.spans[i].start < m.offset {
+				return m.scrollTo(m.spans[i].start)
+			}
+		}
+		return m
+	}
+	for _, s := range m.spans {
+		if _, ok := s.entry.Block.(User); ok && s.start > m.offset {
+			return m.scrollTo(s.start)
+		}
+	}
+	return m
+}
+
 func (m Model) Jump(id domain.MessageID) Model {
 	for _, s := range m.spans {
 		if s.entry.MessageID != nil && *s.entry.MessageID == id {

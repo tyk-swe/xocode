@@ -103,6 +103,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Alt+S` / `Alt+Up` / `Alt+X` | Steer with, edit, or cancel a queued prompt |
 | `PgUp` / `PgDn` | Scroll the transcript a page (`Ctrl+U` / `Ctrl+D` half a page, `Ctrl+Up` / `Ctrl+Down` a line) |
 | `Ctrl+G` / `Ctrl+Alt+G` | Jump to the first or latest message (`Home` and `End` also work with an empty prompt) |
+| `Ctrl+Alt+Up` / `Ctrl+Alt+Down` | Jump to the previous or next prompt in the thread |
 | `?` | With an empty prompt, show help |
 
 ### Customizing keybindings
