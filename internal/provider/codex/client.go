@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -123,7 +124,7 @@ func (c *Client) Initialize(ctx context.Context) (*InitializeResult, error) {
 		ClientInfo: ClientInfo{
 			Name:    "xocode",
 			Title:   "xocode",
-			Version: "0.1.0",
+			Version: buildinfo.Current().Version,
 		},
 		Capabilities: &InitializeCapabilities{
 			ExperimentalAPI:           true,

@@ -31,16 +31,6 @@ func envMap(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
 }
 
-func envLookup(env []string, key string) (string, bool) {
-	prefix := key + "="
-	for _, entry := range env {
-		if val, ok := strings.CutPrefix(entry, prefix); ok {
-			return val, true
-		}
-	}
-	return "", false
-}
-
 func TestWorkspaceCommandsRegistered(t *testing.T) {
 	if cmd, ok := keymap.ForSlash("shell"); !ok || cmd.ID != keymap.ShellOpen {
 		t.Fatalf("expected /shell to map to ShellOpen, got %+v (ok=%v)", cmd, ok)

@@ -225,13 +225,6 @@ func RedactMCPTransportLiterals(tr MCPServerTransport) MCPServerTransport {
 	return redacted
 }
 
-func RedactMCPServerConfig(cfg MCPServerConfig) MCPServerConfig {
-	return MCPServerConfig{
-		Enabled:   cfg.Enabled,
-		Transport: RedactMCPServerTransport(cfg.Transport),
-	}
-}
-
 func ValidateMCPServerTransport(tr MCPServerTransport) (MCPServerTransport, error) {
 	typ := strings.ToLower(strings.TrimSpace(tr.Type))
 	command := strings.TrimSpace(tr.Command)

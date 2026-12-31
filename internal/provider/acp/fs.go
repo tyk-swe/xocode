@@ -50,10 +50,6 @@ func (f *ClientFS) resolveContainedPath(rawPath string) (string, *RPCError) {
 	return resolveContainedPathInRoots(f.RootDir, f.AdditionalDirs, rawPath)
 }
 
-func resolveContainedPathInRoot(rootDir, rawPath string) (string, *RPCError) {
-	return resolveContainedPathInRoots(rootDir, nil, rawPath)
-}
-
 func resolveContainedPathInRoots(rootDir string, additionalDirs []string, rawPath string) (string, *RPCError) {
 	if strings.TrimSpace(rawPath) == "" || strings.ContainsRune(rawPath, '\x00') {
 		return "", NewRPCError(ErrCodeInvalidParams, "invalid file path")

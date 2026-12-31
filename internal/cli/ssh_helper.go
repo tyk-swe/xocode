@@ -8,13 +8,13 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/rpc"
 )
 
@@ -126,12 +126,12 @@ func newSSHHelperCmd(st *rootState) *cobra.Command {
 		Short: "Print xocode version and RPC protocol information",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			info := currentBuildInfo()
+			info := buildinfo.Current()
 			payload := map[string]any{
 				"version":  info.Version,
 				"protocol": rpc.Version,
-				"os":       runtime.GOOS,
-				"arch":     runtime.GOARCH,
+				"os":       info.OS,
+				"arch":     info.Arch,
 			}
 			return st.writeResult(cmd, payload, "%s\n", info.Version)
 		},

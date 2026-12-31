@@ -193,10 +193,6 @@ func (p CommandPolicy) rebuildConversationWithReason(change *threadChange, insta
 	return p.rebuildPendingContextWithReason(change, instanceID, history, budget, reason)
 }
 
-func (p CommandPolicy) appendHistory(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int) error {
-	return p.appendHistoryWithReason(change, instanceID, history, budget, "")
-}
-
 func (p CommandPolicy) appendHistoryWithReason(change *threadChange, instanceID domain.ProviderInstanceID, history domain.ThreadProjection, budget int, reason string) error {
 	summary := handoff.BuildHandoffAt(&history, nil, budget, change.now)
 	if len(summary.History.Messages) == 0 {

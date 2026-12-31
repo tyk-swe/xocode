@@ -19,6 +19,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -480,7 +481,6 @@ func NewRootCommand(opts ...Option) *cobra.Command {
 	}
 
 	st := &rootState{cfg: cfg}
-	client.SetSSHClientVersion(currentBuildInfo().Version)
 	var (
 		continueLatest bool
 		resumeValue    string
@@ -581,7 +581,7 @@ worktrees, approvals, steering, forking, subagents, and durable workflows.`,
 					Backend:          backend,
 					HomeDir:          homeDir,
 					OpenThreadPicker: openPicker,
-					Version:          currentBuildInfo().Version,
+					Version:          buildinfo.Current().Version,
 				}
 				if resumeID != "" {
 					proj, err := resolveThreadProjection(ctx, a, resumeID)

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/acp"
@@ -93,7 +94,7 @@ func TestPrepareTriageRedactsSecretsAndWritesBundleFiles(t *testing.T) {
 	defer a.Close(context.Background())
 
 	bundle, err := a.PrepareTriage(context.Background(), app.TriageBundleInput{
-		BuildInfo: app.TriageBuildInfo{
+		BuildInfo: buildinfo.Info{
 			Version:   "1.2.3",
 			Commit:    "abc123def456",
 			BuildDate: "2026-01-01T00:00:00Z",

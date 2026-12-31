@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -77,10 +76,6 @@ var vendorCLISpecs = []VendorCLISpec{
 		HomebrewFormula: "pi-coding-agent",
 		Guidance:        "npm install -g @mariozechner/pi-coding-agent",
 	},
-}
-
-func VendorCLISpecs() []VendorCLISpec {
-	return slices.Clone(vendorCLISpecs)
 }
 
 func VendorCLISpecByID(id string) (VendorCLISpec, bool) {

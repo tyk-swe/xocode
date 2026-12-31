@@ -19,6 +19,7 @@ import (
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/app/choices"
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/export"
@@ -721,7 +722,7 @@ func newThreadOpenCmd(st *rootState) *cobra.Command {
 					HomeDir:        homeDir,
 					InitialProject: proj.Thread.ProjectID,
 					InitialThread:  proj.Thread.ID,
-					Version:        currentBuildInfo().Version,
+					Version:        buildinfo.Current().Version,
 				})
 			})
 		},

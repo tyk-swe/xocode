@@ -51,11 +51,7 @@ func main() {
 			opts = append(opts, tui.WithVersion(req.Version))
 		}
 		opts = append(opts, tui.WithOfflineTriageBuilder(func(ctx context.Context, homeDir string, startupErr error) (tui.TriageBundle, error) {
-			bundle, err := app.BuildOfflineTriageBundle(ctx, cmp.Or(homeDir, req.HomeDir), app.TriageBundleInput{
-				BuildInfo: app.TriageBuildInfo{
-					Version: req.Version,
-				},
-			}, startupErr)
+			bundle, err := app.BuildOfflineTriageBundle(ctx, cmp.Or(homeDir, req.HomeDir), app.TriageBundleInput{}, startupErr)
 			if err != nil {
 				return tui.TriageBundle{}, err
 			}

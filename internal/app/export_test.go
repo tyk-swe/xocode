@@ -1,6 +1,10 @@
 package app
 
-import "time"
+import (
+	"time"
+
+	"github.com/tyk-swe/xocode/internal/buildinfo"
+)
 
 func SetMCPOAuthTTLForTest(a *App, d time.Duration) {
 	a.mcpOAuth.mu.Lock()
@@ -14,7 +18,7 @@ func WriteRedactedDoctorBundleForTest(report DoctorReport, homeDir string, secre
 	}
 	summary := TriageDiagnosticSummary{
 		GeneratedAt:  time.Now().UTC(),
-		BuildInfo:    normalizeTriageBuildInfo(TriageBuildInfo{}),
+		BuildInfo:    buildinfo.Current(),
 		Doctor:       redactDoctorReport(report, redact),
 		RecentErrors: []TriageErrorSummary{},
 	}

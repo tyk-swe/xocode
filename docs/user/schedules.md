@@ -16,7 +16,7 @@ xocode schedule create --prompt "Morning triage" --project . \
   --at 09:00 --timezone Europe/Paris --weekdays 1,2,3,4,5
 ```
 
-Timing flags also work on `xocode schedule edit <id>`. Inspect the next occurrence and last result with `xocode schedule show <id>`. You can also manage schedules inside the TUI with `/schedules`.
+Timing flags also work on `xocode schedule edit <id>`. Pass `--gate-script <command>` to run a shell command in the task's workspace before each run. A non-zero exit skips that run and records the reason. Gate scripts need a task saved with Full access outside Plan mode, and an empty value on `edit` removes the gate. Inspect the next occurrence and last result with `xocode schedule show <id>`. You can also manage schedules inside the TUI with `/schedules`.
 
 The server must be running when a schedule fires. Local webhook schedules listen on `/api/hooks/{hookId}/{token}` on the running server (supporting `GET`, `POST`, `PUT`, and `PATCH`, optional HMAC verification, payload filters, sliding-window rate limits, deduplication, and prompt templating). Create one with `--schedule webhook` to receive its one-time URL, and inspect recent deliveries with `xocode schedule deliveries <id>`.
 

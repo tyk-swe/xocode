@@ -6,7 +6,7 @@ Workspace snapshots, diffs, worktrees, and coordinated rollbacks live in [`inter
 
 Snapshots are stored at `refs/xocode/checkpoints/<thread-id>/<ordinal>`. Every capture stages files through an isolated temporary `GIT_INDEX_FILE` so xocode never mutates the user's Git index, stash, or active branches.
 
-Snapshots and rollbacks always exclude xocode's own state (`config.toml`, `secrets/`, `attachments/`, `agents/`, `run/`, and `state.db`), even when those files sit inside the workspace or when the workspace is the xocode home directory itself.
+Snapshots and rollbacks always exclude xocode's own private state, listed by `PrivatePaths` in [`internal/config/config.go`](../../internal/config/config.go), even when those files sit inside the workspace or when the workspace is the xocode home directory itself. A new file under the home that holds secrets or user drafts belongs in that list.
 
 ## Workspace leases
 

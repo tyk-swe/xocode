@@ -41,9 +41,10 @@ xocode server logs
 xocode server stop
 xocode server restart
 xocode serve [--host <host>] [--port <port>] [--tls-cert <path>] [--tls-key <path>] [--allow-origin <origin>]...
-xocode service install [--host <host>] [--port <port>] [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
+             [--tailscale-serve] [--tailscale-serve-port <port>]
+xocode service install|protect [--host <host>] [--port <port>] [--tailscale-serve] [--tailscale-serve-port <port>]
+                               [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
 xocode service status|restart|uninstall [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
-xocode service protect [--host <host>] [--port <port>] [--platform <linux|darwin|windows>] [--service-dir <dir>] [--no-activate]
 xocode pair [--scope <read-only|operate|full-access>] [--label <text>] [--ttl <duration>] [--url <url>]
 xocode pair list
 xocode pair revoke <token-id>
@@ -66,18 +67,19 @@ xocode project add <path> [--title <name>] [--track <path>]... [--ignore-repo <p
                           [--worktree-cleanup-inactive-days <n>] [--worktree-cleanup-settled]
                           [--worktree-cleanup-merged-pr] [--worktree-cleanup-protect-dirty]
 xocode project init [path] [--force]
-xocode project config <id-or-path> [--title <name>] [--track <path>]... [--untrack <path>]...
-                                   [--ignore-repo <pattern>]... [--unignore-repo <pattern>]...
-                                   [--workflow-triggers] [--worktree-base <dir>] [--worktree-branch-template <tmpl>]
-                                   [--worktree-submodules <none|init|recursive>] [--worktree-sparse-patterns <path>]
-                                   [--worktree-layout-hook <cmd>] [--worktree-cleanup-enabled]
-                                   [--worktree-cleanup-inactive-days <n>] [--worktree-cleanup-settled]
-                                   [--worktree-cleanup-merged-pr] [--worktree-cleanup-protect-dirty]
 xocode project list
 xocode project show [id-or-path]
-xocode project set <id-or-path> [--title <name>] [--provider <id>] [--model <id> | --clear-model]
+xocode project set <id-or-path> [--title <name>] [--provider <id>] [--model <id> | --clear-model]  (alias: config)
                                 [--use-worktree | --clear-use-worktree]
                                 [--start-from-origin | --clear-start-from-origin]
+                                [--auto-pull | --clear-auto-pull]
+                                [--track <path>]... [--untrack <path>]...
+                                [--ignore-repo <pattern>]... [--unignore-repo <pattern>]...
+                                [--workflow-triggers] [--worktree-base <dir>] [--worktree-branch-template <tmpl>]
+                                [--worktree-submodules <none|init|recursive>] [--worktree-sparse-patterns <path>]
+                                [--worktree-layout-hook <cmd>] [--worktree-cleanup-enabled]
+                                [--worktree-cleanup-inactive-days <n>] [--worktree-cleanup-settled]
+                                [--worktree-cleanup-merged-pr] [--worktree-cleanup-protect-dirty]
 xocode project relocate <id-or-path> <new-path> [--expect-missing-root <path>]
 xocode project trust [id-or-path] [--revoke]
 xocode project script list [id-or-path]                     (alias: ls)
@@ -100,7 +102,7 @@ xocode thread start [prompt|-] [--project <id|path> | --scratch] [--provider <id
                                [--effort <none|minimal|low|medium|high|xhigh|max|ultra|ultrathink>] [--fast]
                                [--permissions <runtime-mode>] [--interaction <default|plan>]
                                [--worktree] [--branch <name>] [--base <ref>]
-                               [--in-worktree <thread-id>]
+                               [--in-worktree <thread-id>] [--add-dir <dir>]...
                                [--title <title>] [--attach <path>]... [-f <file>]
                                [--wait=false | --output-only] [-q]
 xocode thread send <thread-id> [message|-] [--model <id>]
@@ -134,7 +136,7 @@ xocode thread fork <thread-id> [--run <run-id> | --checkpoint <cp-id>]
                                [--provider <id>] [--model <id>] [--title <title>]
 xocode thread merge-back <fork-thread-id> [--run <run-id>]
 xocode thread switch-provider <thread-id> --provider <id> [--model <id>]
-xocode thread stop <thread-id> [--reason <text>]
+xocode thread stop <thread-id> [--reason <text>] [--force]
 xocode thread cancel-resume <thread-id>
 xocode thread restart-session <thread-id>
 xocode thread retry <thread-id> [--output-only] [-q]
@@ -184,10 +186,12 @@ xocode schedule show <id>
 xocode schedule deliveries <id> [--limit <n>]
 xocode schedule create --prompt <text> [--title <title>] [--project <id-or-path> | --thread <id>]
                        (--schedule <duration-or-time-or-webhook-or-json> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>])
-                       [--fresh-session] [--enabled=false] [--bind=false]
+                       [--fresh-session] [--enabled=false] [--bind=false] [--gate-script <cmd>]
                        [--webhook-methods <GET,POST,PUT,PATCH>] [--webhook-secret <secret>] [--webhook-hmac-header <name>]
                        [--webhook-rate-limit <n>] [--webhook-rate-window <sec>] [--webhook-dedupe-window <sec>] [--webhook-prompt-template <tmpl>]
-xocode schedule edit <id> [--prompt <text>] [--title <title>] [--schedule <value>] [--thread <id> | --bind=false] [--fresh-session=false]
+xocode schedule edit <id> [--prompt <text>] [--title <title>] [--schedule <value> | --at <HH:MM> [--timezone <zone>] [--weekdays <0-6,...>]]
+                          [--thread <id> | --bind=false] [--fresh-session=false] [--enabled=false] [--gate-script <cmd>]
+                          [--webhook-* flags as on create]
 xocode schedule enable|disable|run|delete <id>
 ```
 
@@ -199,20 +203,21 @@ Use `--project <id-or-path>` or `--thread <id>` to select the workspace. The def
 
 ```text
 xocode pr search [query] [--state <state>] [--limit <n>] [--cursor <n>]
-xocode pr show <pr> [--include body,comments,threads,diff] [--cursor <n>]
+xocode pr show <pr> [--include body,comments,threads,diff] [--limit <n>] [--cursor <n>]
 xocode pr diff <pr>
 xocode pr checkout <number-or-url> [--branch <branch>] [--title <title>] [--force-sync]
-xocode pr create --title <title> [--body <text>] [--head <branch>] [--base <branch>] [--draft] [--label <name>]
-xocode pr update <pr> [--title <title>] [--body <text>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
+xocode pr create (--title <title> [--body <text>] | --generate) [--head <branch>] [--base <branch>] [--draft] [--label <name>]
+xocode pr update <pr> [--title <title>] [--body <text>] [--base <branch>] [--ready] [--state <state>] [--label <name>] [--remove-label <name>] [--reviewer <user>]
 xocode pr comment <pr> --body <text> [--review-thread <id>]
 xocode pr resolve|unresolve <pr> --review-thread <id>
 xocode pr review <pr> --verdict <approve|request_changes|comment> [--body <text>] [--head-sha <sha>] [--comment <json>]...
-xocode pr merge <pr> --head-sha <sha> [--method <method>] [--auto]
+xocode pr merge|merge-stack <pr> --head-sha <sha> [--method <method>] [--auto]
+xocode pr rebase-stack <pr> --head-sha <sha>
 xocode pr linked --thread <id>
 xocode pr link|unlink|unwatch <pr> --thread <id>
 xocode pr watch <pr> --thread <id> [--until checks|merged]
 xocode pr generate|guide <pr>
-xocode pr checks list <pr> [--cursor <n>]
+xocode pr checks list <pr> [--limit <n>] [--cursor <n>]
 xocode pr checks logs <pr> [--check <name>] [--tail <lines>]
 xocode pr checks rerun <pr> [--check <name>]
 xocode issue search [query] [--state <state>] [--tracker <name>] [--scope <key>] [--limit <n>] [--cursor <n>]
@@ -222,12 +227,15 @@ xocode issue edit <issue> [--title <title>] [--body <text>] [--label <name>] [--
 xocode issue comment <issue> --body <text> [--internal] [--tracker <name>] [--scope <key>]
 xocode issue transition <issue> --state <state> [--tracker <name>] [--scope <key>]
 xocode issue linked --thread <id>
-xocode issue link|unlink <issue> --thread <id>
-xocode git run [commit|commit_push|commit_push_pr] [--branch <branch>] [--auto-branch] [-m <message>] [--base <base>] [--title <title>] [--body <body>] [--draft] [--allow-push-hooks] [--allow-base-push]
+xocode issue link <issue> --thread <id> [--tracker <name>] [--scope <key>]
+xocode issue unlink <issue> --thread <id>
+xocode git run [commit|commit_push|commit_push_pr] [--branch <branch>] [--auto-branch] [-m <message>] [--base <base>] [--title <title>] [--body <body>] [--draft] [--label <name>] [--allow-push-hooks] [--allow-base-push]
 xocode git commit-message [--staged] [--project <id-or-path> | --thread <id>]       (aliases: commit-msg, commit)
 xocode git branch-name [description] [--project <id-or-path> | --thread <id>]       (alias: branch)
 xocode git pr-copy [--base <branch>] [--head <ref>] [--project <id-or-path> | --thread <id>]
 ```
+
+`xocode pr merge-stack` merges a stack of pull requests from the bottom up, and `xocode pr rebase-stack` rebases the remote stack branches from the bottom up. Like `pr merge`, both require the reviewed `--head-sha`.
 
 By default, `xocode git run` stages all changes, commits them, pushes the branch, and opens a pull request. Choose `commit` or `commit_push` to stop earlier. Review local push hooks before retrying with `--allow-push-hooks`.
 
@@ -274,7 +282,7 @@ xocode mcp remove <name> [--project <id-or-path> | --thread <id>]           (ali
 xocode mcp enable|disable <name> [--project <id-or-path> | --thread <id>]
 xocode mcp test <name> [--project <id-or-path> | --thread <id>] [--timeout <duration>]
 xocode mcp auth login <name> [--project <id-or-path> | --thread <id>] [--scope <scope>]... [--redirect-url <url>]
-                             [--no-browser] [--code <code>] [--timeout <duration>]
+                             [--no-browser] [--code <code>] [--flow <id>] [--state <state>] [--timeout <duration>]
 xocode mcp auth logout|status <name> [--project <id-or-path> | --thread <id>]
 xocode mcp url
 xocode mcp token create [--scope <read-only|workspace-write|full-access>] [--label <text>] [--days <n>]
@@ -295,6 +303,10 @@ Environment variable and header values are saved in the xocode secret store, nev
 xocode provider list
 xocode provider status
 xocode provider models [provider-id] [--live=false] [-q]
+xocode provider add <id> --driver <claude|codex|pi|acp> [--command <cmd>] [--arg <arg> ...] [--display-name <name>]
+                                                       [--default-model <model>] [--model <id> ...] [--workdir <dir>]
+                                                       [--config-dir <dir>] [--shadow-home <dir>] [--auth-method <id>]
+                                                       [--env K=V ...] [--secret-env K=V|K=op://... ...]
 xocode provider add-acp <id> --command <cmd> [--arg <arg> ...] [--display-name <name>]
                                              [--default-model <model>] [--model <id> ...]
                                              [--agent-env K=V ...] [--workdir <dir>]
@@ -302,6 +314,8 @@ xocode provider registry
 xocode provider install <agent-id> [-q]
 xocode provider updates
 xocode provider upgrade [agent-id] [--all] [-q]
+xocode provider login <id> [--method <id>] [--save-method=false]
+xocode provider logout <id>
 xocode provider remove <id>                  (aliases: rm, delete)
 xocode provider enable <id>
 xocode provider disable <id>
@@ -309,6 +323,7 @@ xocode usage limits [--provider <id>]
 xocode usage tokens [--window <24h|7d|30d|90d>] [--project <id-or-path>] [--provider <id>]
 xocode usage cost [--window <24h|7d|30d|90d>] [--project <id-or-path>] [--provider <id>]
 xocode config show
+xocode config get <key>
 xocode config init [--force]
 xocode config set <key> <value>
 xocode policy status

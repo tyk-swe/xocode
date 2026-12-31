@@ -39,3 +39,4 @@ Internal docs preserve architectural decisions, trust boundaries, invariants, an
 ### Runbooks
 
 - [00 · Development](./operations/00_development.md)
+- [01 · Releases](./operations/01_releases.md)

@@ -10,12 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
-	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/secrets"
@@ -63,17 +62,8 @@ When drafting an issue for ` + "`https://github.com/tyk-swe/xocode/issues/new`" 
 - **Redacted Diagnostics**: relevant excerpts from ` + "`diagnostic-context.md`" + ` with all secrets and usernames removed
 `
 
-type TriageBuildInfo struct {
-	Version   string `json:"version"`
-	Commit    string `json:"commit"`
-	BuildDate string `json:"buildDate"`
-	GoVersion string `json:"goVersion"`
-	OS        string `json:"os"`
-	Arch      string `json:"arch"`
-}
-
 type TriageBundleInput struct {
-	BuildInfo TriageBuildInfo `json:"buildInfo,omitempty"`
+	BuildInfo buildinfo.Info `json:"buildInfo,omitzero"`
 }
 
 type SanitizedProvider struct {
@@ -142,7 +132,7 @@ type TriageDiagnosticSummary struct {
 	GeneratedAt      time.Time                 `json:"generatedAt"`
 	Offline          bool                      `json:"offline,omitempty"`
 	StartupError     string                    `json:"startupError,omitempty"`
-	BuildInfo        TriageBuildInfo           `json:"buildInfo"`
+	BuildInfo        buildinfo.Info            `json:"buildInfo"`
 	Doctor           DoctorReport              `json:"doctor"`
 	Config           SanitizedConfig           `json:"config"`
 	RecentErrors     []TriageErrorSummary      `json:"recentErrors"`
@@ -307,10 +297,6 @@ func BuildOfflineTriageBundle(ctx context.Context, homeDir string, in TriageBund
 	return writeTriageBundle(summary)
 }
 
-func RedactTriageText(text, homeDir string) string {
-	return redactTriageTextWithLiterals(text, homeDir, nil)
-}
-
 func TriageBundleForTUI(bundle TriageBundle) tui.TriageBundle {
 	return tui.TriageBundle{
 		Dir:          bundle.Dir,
@@ -323,44 +309,16 @@ func TriageBundleForTUI(bundle TriageBundle) tui.TriageBundle {
 	}
 }
 
-func normalizeTriageBuildInfo(in TriageBuildInfo) TriageBuildInfo {
-	out := in
-	if info, ok := debug.ReadBuildInfo(); ok && info != nil {
-		if out.Version == "" && info.Main.Version != "" && info.Main.Version != "(devel)" {
-			out.Version = strings.TrimPrefix(info.Main.Version, "v")
-		}
-		var rev, vcsTime string
-		var modified bool
-		for _, setting := range info.Settings {
-			switch setting.Key {
-			case "vcs.revision":
-				rev = setting.Value
-			case "vcs.time":
-				vcsTime = setting.Value
-			case "vcs.modified":
-				modified = setting.Value == "true"
-			}
-		}
-		if out.Commit == "" && rev != "" {
-			if len(rev) > 12 {
-				rev = rev[:12]
-			}
-			if modified {
-				rev += "-dirty"
-			}
-			out.Commit = rev
-		}
-		if out.BuildDate == "" && vcsTime != "" {
-			out.BuildDate = vcsTime
-		}
+func normalizeTriageBuildInfo(in buildinfo.Info) buildinfo.Info {
+	current := buildinfo.Current()
+	return buildinfo.Info{
+		Version:   cmp.Or(strings.TrimSpace(in.Version), current.Version),
+		Commit:    cmp.Or(strings.TrimSpace(in.Commit), current.Commit),
+		BuildDate: cmp.Or(strings.TrimSpace(in.BuildDate), current.BuildDate),
+		GoVersion: cmp.Or(strings.TrimSpace(in.GoVersion), current.GoVersion),
+		OS:        cmp.Or(strings.TrimSpace(in.OS), current.OS),
+		Arch:      cmp.Or(strings.TrimSpace(in.Arch), current.Arch),
 	}
-	out.Version = cmp.Or(strings.TrimSpace(out.Version), "0.1.0")
-	out.Commit = cmp.Or(strings.TrimSpace(out.Commit), "dev")
-	out.BuildDate = cmp.Or(strings.TrimSpace(out.BuildDate), "unknown")
-	out.GoVersion = cmp.Or(strings.TrimSpace(out.GoVersion), runtime.Version())
-	out.OS = cmp.Or(strings.TrimSpace(out.OS), runtime.GOOS)
-	out.Arch = cmp.Or(strings.TrimSpace(out.Arch), runtime.GOARCH)
-	return out
 }
 
 func collectConfigSecretLiterals(cfg config.Config) []string {

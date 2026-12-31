@@ -409,12 +409,6 @@ func expandRepoInstructionGlobs(root, canonicalRoot string, patterns []string) (
 	return matches, capped, warnings, nil
 }
 
-func matchGlob(pattern, name string) bool {
-	patSegs := strings.Split(path.Clean(pattern), "/")
-	nameSegs := strings.Split(path.Clean(name), "/")
-	return matchGlobSegments(patSegs, nameSegs)
-}
-
 func matchGlobSegments(pat, name []string) bool {
 	n := len(name)
 	dp := make([]bool, n+1)

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -134,17 +135,7 @@ func newTriageCmd(st *rootState) *cobra.Command {
 }
 
 func prepareTriageBundle(cmd *cobra.Command, st *rootState) (app.TriageBundle, error) {
-	info := currentBuildInfo()
-	input := app.TriageBundleInput{
-		BuildInfo: app.TriageBuildInfo{
-			Version:   info.Version,
-			Commit:    info.Commit,
-			BuildDate: info.BuildDate,
-			GoVersion: info.GoVersion,
-			OS:        info.OS,
-			Arch:      info.Arch,
-		},
-	}
+	input := app.TriageBundleInput{BuildInfo: buildinfo.Current()}
 
 	var bundle app.TriageBundle
 	err := st.withClient(cmd, func(ctx context.Context, a *client.Client) error {

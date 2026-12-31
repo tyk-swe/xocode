@@ -4,7 +4,7 @@ xocode captures workspace snapshots as hidden Git refs so you can inspect diffs 
 
 ## Hidden-ref Git checkpoints
 
-Checkpoints are stored under `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE`. Snapshots and rollbacks leave xocode's settings file, saved secrets, attachments, runtime files, agents directory, and state database alone, even when they sit inside the workspace or the workspace is the xocode home itself.
+Checkpoints are stored under `refs/xocode/checkpoints/<thread-id>/<ordinal>` using an isolated temporary `GIT_INDEX_FILE`. Snapshots and rollbacks leave xocode's own files alone (see [Configuration](./configuration.md#home-directory-layout)).
 
 Inspect checkpoints and diffs from the CLI:
 
