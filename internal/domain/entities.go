@@ -532,6 +532,8 @@ const (
 	RunStatusRolledBack  RunStatus = "rolled_back"
 )
 
+const RunStoppedByProviderReason = "The provider stopped the turn"
+
 func CompareQueueOrder(a, b Run) int {
 	if a.QueuePosition != nil && b.QueuePosition != nil && *a.QueuePosition != *b.QueuePosition {
 		return cmp.Compare(*a.QueuePosition, *b.QueuePosition)

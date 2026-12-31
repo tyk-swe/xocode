@@ -840,7 +840,26 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		return scheduleOverflowRetry(change, *targetRun)
 	}
 
-	if err := e.policy.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
+	reason := ev.Reason
+	if providerStoppedTurn(change.proj, rid, ev) {
+		reason = domain.RunStoppedByProviderReason
+		if err := change.emitItem(domain.TurnItem{
+			ID:          domain.TurnItemID(change.id("itm")),
+			Type:        domain.TurnItemSystemNotice,
+			ThreadID:    change.proj.Thread.ID,
+			RunID:       &rid,
+			NodeID:      targetRun.RootNodeID,
+			Status:      domain.TurnItemStatusCompleted,
+			Text:        reason,
+			NoticeLevel: "warning",
+			CreatedBy:   domain.ActorSystem,
+			CompletedAt: &change.now,
+			UpdatedAt:   change.now,
+		}); err != nil {
+			return err
+		}
+	}
+	if err := e.policy.concludeRun(change, rid, runOutcome{status: termStatus, reason: reason, failure: ev.Failure}); err != nil {
 		return err
 	}
 	recordPacerTerminal()
@@ -851,6 +870,17 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		return e.transfersService.rebuildConversation(change, change.proj.Thread.ProviderInstanceID, historyWithout(*change.proj, rid))
 	}
 	return nil
+}
+
+func providerStoppedTurn(proj *domain.ThreadProjection, runID domain.RunID, ev provider.ProviderEvent) bool {
+	if ev.TerminalStatus != domain.RunStatusCancelled || ev.ThreadDisposition == provider.ThreadDispositionBroken || interruptRequested(proj, runID) {
+		return false
+	}
+	return !slices.ContainsFunc(proj.RuntimeRequests, func(req domain.RuntimeRequest) bool {
+		sameTurn := ev.ProviderTurnID == nil || req.ProviderTurnID == nil || *req.ProviderTurnID == *ev.ProviderTurnID
+		refused := req.Decision == nil || *req.Decision == domain.ApprovalDecline || *req.Decision == domain.ApprovalCancel
+		return req.RunID != nil && *req.RunID == runID && sameTurn && req.Answers == nil && refused
+	})
 }
 
 func runConsumedRollover(proj *domain.ThreadProjection, runID domain.RunID) bool {
