@@ -160,7 +160,8 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/cancel-resume` | Cancel a pending usage-limit auto-resume without stopping the thread |
 | `/quote` | Choose an assistant reply or plan and edit the quoted excerpt |
 | `/copy [all\|pick\|id\|pr\|ref]` | Copy the latest assistant reply, pick a reply or plan, or copy the full Markdown transcript. `id` copies the thread ID, `pr` the linked pull request URL, and `ref` the pull request URL or, without one, the thread ID. Thread actions also offer **Copy thread ID** and **Copy pull request link** |
-| `/export [path]` | Export the active thread to Markdown, or open the export options dialog |
+| `/export [path]` | Export the active thread to Markdown or portable JSON, or open the export dialog with format and sanitization options |
+| `/import [path]` | Import an xocode JSON export, Claude Code JSONL transcript, or OpenCode JSON export into a new thread, or open the import dialog to pick the format and force a duplicate import |
 | `/schedules` | Inspect, create, edit, run or delete scheduled tasks. Enter `webhook` in the Schedule field for a webhook task. Its URL is shown only once, and the task's Deliveries menu lists received calls |
 | `/prs`, `/issues` | Search or manage pull requests, checks and issues in the active workspace |
 | `/new [title]` | Start a new thread, optionally with a title |

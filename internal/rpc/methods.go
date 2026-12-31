@@ -84,6 +84,7 @@ const LogoutProvider Method[domain.ProviderInstanceID, provider.LogoutResult] = 
 const ListACPRegistryAgents Method[Empty, []tui.ACPRegistryAgent] = "ListACPRegistryAgents"
 const ListNativeSessions Method[app.ListNativeSessionsInput, []provider.NativeSessionInfo] = "ListNativeSessions"
 const ImportNativeSession Method[app.ImportNativeSessionInput, domain.ThreadProjection] = "ImportNativeSession"
+const ImportPortableSession Method[app.ImportPortableSessionInput, domain.ThreadProjection] = "ImportPortableSession"
 const ListFavoriteModels Method[Empty, []domain.ModelRef] = "ListFavoriteModels"
 const ListProjects Method[Empty, []domain.Project] = "ListProjects"
 const ListThreads Method[app.ThreadFilter, []domain.ThreadShell] = "ListThreads"

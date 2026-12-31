@@ -116,6 +116,16 @@ func (b *TUIBackend) ForkThread(ctx context.Context, input tui.ForkThreadInput) 
 	return res.Projection, err
 }
 
+func (b *TUIBackend) ImportPortableSession(ctx context.Context, input tui.ImportPortableSessionInput) (domain.ThreadProjection, error) {
+	return b.app.ImportPortableSession(ctx, ImportPortableSessionInput{
+		Project:        input.Project,
+		SourceFormat:   input.SourceFormat,
+		Payload:        input.Payload,
+		Force:          input.Force,
+		CreationSource: domain.CreationSourceTUI,
+	})
+}
+
 func (b *TUIBackend) MergeBackThread(ctx context.Context, forkID domain.ThreadID) (domain.ThreadProjection, error) {
 	res, err := b.app.MergeBackThread(ctx, forkID, nil)
 	return res.Projection, err

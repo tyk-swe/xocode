@@ -499,7 +499,7 @@ func completeExportFormatFlag(_ *cobra.Command, _ []string, toComplete string) (
 	return formatCompletionCandidates([]completionCandidate{
 		{value: "markdown", desc: "Markdown transcript"},
 		{value: "md", desc: "Markdown transcript"},
-		{value: "json", desc: "Structured JSON projection"},
+		{value: "json", desc: "Portable JSON export"},
 	}, toComplete), cobra.ShellCompDirectiveNoFileComp
 }
 
