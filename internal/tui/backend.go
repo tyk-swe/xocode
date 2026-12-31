@@ -470,6 +470,7 @@ type Backend interface {
 	InstallACPRegistryAgent(ctx context.Context, agentID string) (provider.ProbeResult, error)
 	PrepareProviderLogin(ctx context.Context, id domain.ProviderInstanceID) (provider.LoginPlan, error)
 	AuthenticateProvider(ctx context.Context, id domain.ProviderInstanceID, methodID string, saveMethod bool) (provider.AuthResult, provider.ProbeResult, error)
+	SetProviderSecretEnv(ctx context.Context, id domain.ProviderInstanceID, envVar, value, methodID string, saveMethod bool) (provider.ProbeResult, error)
 	LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) (provider.LogoutResult, error)
 
 	ListWorkflows(ctx context.Context, projectID domain.ProjectID) ([]WorkflowOverview, error)

@@ -126,6 +126,9 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.AuthenticateProvider, func(ctx context.Context, in app.AuthenticateProviderInput) (app.AuthenticateProviderResult, error) {
 		return a.AuthenticateProvider(ctx, in)
 	})
+	handle(mux, rpc.SetProviderSecretEnv, func(ctx context.Context, in app.SetProviderSecretEnvInput) (provider.ProbeResult, error) {
+		return a.SetProviderSecretEnv(ctx, in)
+	})
 	handle(mux, rpc.LogoutProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.LogoutResult, error) {
 		return a.LogoutProvider(ctx, in)
 	})

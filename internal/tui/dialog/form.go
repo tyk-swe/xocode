@@ -18,6 +18,7 @@ type Field struct {
 	Value       string
 	Placeholder string
 	Required    bool
+	Secret      bool
 }
 
 type Form[I any] struct {
@@ -37,6 +38,9 @@ func NewForm[I any](palette ui.Palette, title, action string, fields []Field, su
 	inputs := make([]textinput.Model, len(fields))
 	for i, field := range fields {
 		inputs[i] = ui.NewInput(palette, field.Placeholder)
+		if field.Secret {
+			inputs[i].EchoMode = textinput.EchoPassword
+		}
 		value := field.Value
 		if len(field.Choices) > 0 && field.Required && !slices.Contains(field.Choices, value) {
 			value = field.Choices[0]

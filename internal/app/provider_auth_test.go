@@ -473,3 +473,117 @@ func TestBuildProviderLoginPlanAndLogoutForPi(t *testing.T) {
 		}
 	}
 }
+
+func TestSetProviderSecretEnvStoresSecretRefSavesConfigAndReprobes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test runs on unix")
+	}
+	t.Parallel()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	fakeACP := filepath.Join(tmp, "fake-acp-env")
+	script := "#!/bin/sh\nwhile IFS= read -r line; do\n" +
+		"case \"$line\" in\n" +
+		"*'\"method\":\"initialize\"'*)\n" +
+		"  if [ -n \"$TEST_PROVIDER_API_KEY\" ]; then\n" +
+		"    echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentInfo\":{\"name\":\"FakeACP\",\"version\":\"1.0.0\"}}}'\n" +
+		"  else\n" +
+		"    echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"authMethods\":[{\"id\":\"api-key\",\"name\":\"API Key\",\"type\":\"env_var\",\"envVar\":\"TEST_PROVIDER_API_KEY\"}]}}'\n" +
+		"  fi ;;\n" +
+		"*'\"method\":\"authenticate\"'*)\n" +
+		"  if [ -n \"$TEST_PROVIDER_API_KEY\" ]; then\n" +
+		"    echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}'\n" +
+		"  else\n" +
+		"    echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}'\n" +
+		"  fi ;;\n" +
+		"*'\"method\":\"session/new\"'*)\n" +
+		"  if [ -n \"$TEST_PROVIDER_API_KEY\" ]; then\n" +
+		"    echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"sessionId\":\"sess_1\"}}'\n" +
+		"  else\n" +
+		"    echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"Authentication required\"}}'\n" +
+		"  fi ;;\n" +
+		"esac\n" +
+		"done\n"
+	if err := os.WriteFile(fakeACP, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-acp-env: %v", err)
+	}
+
+	enabled := true
+	cfg := config.DefaultConfig(tmp)
+	cfg.Defaults.Provider = "prov-secret"
+	cfg.Providers = map[domain.ProviderInstanceID]config.ProviderInstanceConfig{
+		"prov-secret": {
+			Driver:  domain.DriverACP,
+			Enabled: &enabled,
+			Command: fakeACP,
+		},
+	}
+	if err := config.Save(cfg); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	a, err := Open(ctx, WithHomeDir(tmp), WithDisableCheckpoints(true))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = a.Close(context.Background()) }()
+
+	rawSecret := "sk-live-very-secret-token-98765"
+	probe, err := a.SetProviderSecretEnv(ctx, SetProviderSecretEnvInput{
+		InstanceID: "prov-secret",
+		EnvVar:     "TEST_PROVIDER_API_KEY",
+		Value:      rawSecret,
+		MethodID:   "api-key",
+		SaveMethod: true,
+	})
+	if err != nil {
+		t.Fatalf("SetProviderSecretEnv: %v", err)
+	}
+	if !probe.Available {
+		t.Fatalf("expected provider to become available after storing secret, got %+v", probe)
+	}
+
+	updated := a.Config().Providers["prov-secret"]
+	ref := updated.SecretEnv["TEST_PROVIDER_API_KEY"]
+	if !strings.HasPrefix(string(ref), "sec_") {
+		t.Fatalf("expected stored SecretEnv ref with sec_ prefix, got %q", ref)
+	}
+	if updated.AuthMethod != "api-key" {
+		t.Fatalf("expected AuthMethod=api-key, got %q", updated.AuthMethod)
+	}
+
+	rawConfig, err := os.ReadFile(filepath.Join(tmp, "config.toml"))
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	if strings.Contains(string(rawConfig), rawSecret) {
+		t.Fatalf("config.toml must never contain raw secret value")
+	}
+
+	resolved, ok, err := a.secrets.Get(ctx, ref)
+	if err != nil || !ok || resolved != rawSecret {
+		t.Fatalf("expected secret store to resolve %q, got ok=%v err=%v", ref, ok, err)
+	}
+
+	if _, err := a.SetProviderSecretEnv(ctx, SetProviderSecretEnvInput{
+		InstanceID: "prov-secret",
+		EnvVar:     "TEST_PROVIDER_API_KEY",
+		Value:      "sec_../bad-secret-value",
+	}); err == nil {
+		t.Fatalf("expected invalid secret reference to fail")
+	} else if strings.Contains(err.Error(), "bad-secret-value") {
+		t.Fatalf("error must not echo secret input, got %q", err.Error())
+	}
+
+	if _, err := a.SetProviderSecretEnv(ctx, SetProviderSecretEnvInput{
+		InstanceID: "prov-secret",
+		EnvVar:     "TEST_PROVIDER_API_KEY",
+		Value:      string(ref),
+	}); err != nil {
+		t.Fatalf("SetProviderSecretEnv with existing sec_ ref: %v", err)
+	}
+	if got := a.Config().Providers["prov-secret"].SecretEnv["TEST_PROVIDER_API_KEY"]; got != ref {
+		t.Fatalf("expected existing ref %q preserved, got %q", ref, got)
+	}
+}

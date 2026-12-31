@@ -622,6 +622,15 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case providerAuthFinishedMsg:
 		return m.applyProviderAuthFinished(msg)
 
+	case providerSecretSavedMsg:
+		return m.applyProviderSecretSaved(msg)
+
+	case providerAuthBrowserOpenedMsg:
+		return m.applyProviderAuthBrowserOpened(msg)
+
+	case providerAuthStatusCheckedMsg:
+		return m.applyProviderAuthStatusChecked(msg)
+
 	case providerLogoutFinishedMsg:
 		return m.applyProviderLogoutFinished(msg)
 
