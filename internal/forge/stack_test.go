@@ -16,16 +16,20 @@ import (
 )
 
 type fakeStackClient struct {
-	mu           sync.Mutex
-	prs          map[int]PullRequestReadResult
-	mergeOrder   []int
-	mergeInputs  []MergePRInput
-	updateInputs []UpdatePRInput
-	failMerge    map[int]error
-	onRead       func(number int, count int, pr *PullRequestReadResult)
-	onUpdate     func(UpdatePRInput)
-	readCounts   map[int]int
-	autoRetarget bool
+	mu             sync.Mutex
+	prs            map[int]PullRequestReadResult
+	mergeOrder     []int
+	mergeInputs    []MergePRInput
+	updateInputs   []UpdatePRInput
+	failMerge      map[int]error
+	onRead         func(number int, count int, pr *PullRequestReadResult)
+	onUpdate       func(UpdatePRInput)
+	onMerge        func(MergePRInput, map[int]PullRequestReadResult)
+	readCounts     map[int]int
+	readPRsCalls   int
+	readPRsBatches []PullRequestBatch
+	omitFromBatch  map[int]bool
+	autoRetarget   bool
 }
 
 func newFakeStackClient(prs ...PullRequestReadResult) *fakeStackClient {
@@ -34,10 +38,21 @@ func newFakeStackClient(prs ...PullRequestReadResult) *fakeStackClient {
 		m[pr.Number] = pr
 	}
 	return &fakeStackClient{
-		prs:        m,
-		failMerge:  map[int]error{},
-		readCounts: map[int]int{},
+		prs:           m,
+		failMerge:     map[int]error{},
+		readCounts:    map[int]int{},
+		omitFromBatch: map[int]bool{},
 	}
+}
+
+func (f *fakeStackClient) totalReadPRCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	total := 0
+	for _, c := range f.readCounts {
+		total += c
+	}
+	return total
 }
 
 func (f *fakeStackClient) Available(context.Context, string) bool { return true }
@@ -57,8 +72,21 @@ func (f *fakeStackClient) ReadPR(_ context.Context, _ string, target PullRequest
 	return pr, nil
 }
 
-func (f *fakeStackClient) ReadPRs(context.Context, string, PullRequestBatch) ([]PullRequestReadResult, error) {
-	return nil, nil
+func (f *fakeStackClient) ReadPRs(_ context.Context, _ string, batch PullRequestBatch) ([]PullRequestReadResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.readPRsCalls++
+	f.readPRsBatches = append(f.readPRsBatches, batch)
+	out := make([]PullRequestReadResult, 0, len(batch.Numbers))
+	for _, num := range batch.Numbers {
+		if f.omitFromBatch[num] {
+			continue
+		}
+		if pr, ok := f.prs[num]; ok {
+			out = append(out, pr)
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeStackClient) ListPRs(_ context.Context, _, state, _ string, _ int) ([]PullRequestSummary, error) {
@@ -143,6 +171,9 @@ func (f *fakeStackClient) MergePR(_ context.Context, in MergePRInput) (PullReque
 				f.prs[n] = child
 			}
 		}
+	}
+	if f.onMerge != nil {
+		f.onMerge(in, f.prs)
 	}
 	state := domain.PullRequestStateMerged
 	return pr.PullRequestIdentity, &state, nil
@@ -336,9 +367,11 @@ func TestMergeStackStaleHeadSHAAndMidStackFailure(t *testing.T) {
 			testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateOpen),
 			testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
 		)
-		client.onRead = func(number int, count int, pr *PullRequestReadResult) {
-			if number == 2 && count == 2 {
-				pr.HeadSHA = "sha2-moved"
+		client.onMerge = func(in MergePRInput, prs map[int]PullRequestReadResult) {
+			if in.Target.Number == 1 {
+				pr2 := prs[2]
+				pr2.HeadSHA = "sha2-moved"
+				prs[2] = pr2
 			}
 		}
 
@@ -351,6 +384,12 @@ func TestMergeStackStaleHeadSHAAndMidStackFailure(t *testing.T) {
 		}
 		if res.Outcome != "partial" || len(res.Steps) != 2 || res.Steps[1].Status != StackStepFailed {
 			t.Fatalf("unexpected partial result: %+v", res)
+		}
+		if got := client.totalReadPRCalls(); got != 1 {
+			t.Fatalf("total ReadPR calls = %d, want 1", got)
+		}
+		if client.readPRsCalls != 1 {
+			t.Fatalf("ReadPRs calls = %d, want 1", client.readPRsCalls)
 		}
 	})
 
@@ -375,6 +414,118 @@ func TestMergeStackStaleHeadSHAAndMidStackFailure(t *testing.T) {
 		}
 		if res.Steps[0].Status != StackStepCompleted || res.Steps[1].Status != StackStepSkipped {
 			t.Fatalf("unexpected steps: %+v", res.Steps)
+		}
+		if got := client.totalReadPRCalls(); got != 1 {
+			t.Fatalf("total ReadPR calls = %d, want 1", got)
+		}
+		if client.readPRsCalls != 1 {
+			t.Fatalf("ReadPRs calls = %d, want 1", client.readPRsCalls)
+		}
+	})
+}
+
+func TestStackBatchReadsAndZeroRedundantReads(t *testing.T) {
+	t.Run("5-layer open stack resolves with 1 ReadPR and 1 ReadPRs and merges with zero extra ReadPR calls", func(t *testing.T) {
+		client := newFakeStackClient(
+			testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateOpen),
+			testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
+			testPR(3, "feat-3", "feat-2", "sha3", domain.PullRequestStateOpen),
+			testPR(4, "feat-4", "feat-3", "sha4", domain.PullRequestStateOpen),
+			testPR(5, "feat-5", "feat-4", "sha5", domain.PullRequestStateOpen),
+		)
+
+		res, err := MergeStack(t.Context(), client, MergeStackInput{
+			Cwd:             t.TempDir(),
+			Target:          PullRequestIdentity{Number: 5},
+			ExpectedHeadSHA: "sha5",
+			Method:          "squash",
+		})
+		if err != nil {
+			t.Fatalf("MergeStack failed: %v", err)
+		}
+		if res.Outcome != "merged" {
+			t.Fatalf("outcome = %q, want merged", res.Outcome)
+		}
+		if !slices.Equal(client.mergeOrder, []int{1, 2, 3, 4, 5}) {
+			t.Fatalf("mergeOrder = %v, want [1 2 3 4 5]", client.mergeOrder)
+		}
+		if got := client.totalReadPRCalls(); got != 1 {
+			t.Fatalf("total ReadPR calls = %d (by PR: %v), want 1 (target only)", got, client.readCounts)
+		}
+		if client.readCounts[5] != 1 {
+			t.Fatalf("target PR #5 ReadPR count = %d, want 1", client.readCounts[5])
+		}
+		if client.readPRsCalls != 1 {
+			t.Fatalf("ReadPRs calls = %d, want 1", client.readPRsCalls)
+		}
+		batch := client.readPRsBatches[0]
+		if batch.Host != "github.com" || batch.Repository != "acme/repo" {
+			t.Fatalf("ReadPRs batch identity = %+v, want github.com acme/repo", batch.PullRequestIdentity)
+		}
+		if !slices.Equal(batch.Numbers, []int{1, 2, 3, 4}) {
+			t.Fatalf("ReadPRs batch numbers = %v, want [1 2 3 4]", batch.Numbers)
+		}
+		for i, mi := range client.mergeInputs {
+			wantSHA := fmt.Sprintf("sha%d", i+1)
+			if mi.ExpectedHeadSHA != wantSHA {
+				t.Fatalf("merge input %d ExpectedHeadSHA = %q, want %q", i, mi.ExpectedHeadSHA, wantSHA)
+			}
+		}
+	})
+
+	t.Run("ResolveStack falls back to ReadPR only for PRs absent from ReadPRs response", func(t *testing.T) {
+		client := newFakeStackClient(
+			testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateOpen),
+			testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
+			testPR(3, "feat-3", "feat-2", "sha3", domain.PullRequestStateOpen),
+			testPR(4, "feat-4", "feat-3", "sha4", domain.PullRequestStateOpen),
+		)
+		client.omitFromBatch[2] = true
+
+		resolved, err := ResolveStack(t.Context(), client, t.TempDir(), PullRequestIdentity{Number: 4}, nil)
+		if err != nil {
+			t.Fatalf("ResolveStack failed: %v", err)
+		}
+		if len(resolved.OpenLayers) != 4 {
+			t.Fatalf("len(OpenLayers) = %d, want 4", len(resolved.OpenLayers))
+		}
+		if client.readPRsCalls != 1 {
+			t.Fatalf("ReadPRs calls = %d, want 1", client.readPRsCalls)
+		}
+		if got := client.totalReadPRCalls(); got != 2 {
+			t.Fatalf("total ReadPR calls = %d (by PR: %v), want 2 (target #4 and omitted #2)", got, client.readCounts)
+		}
+		if client.readCounts[4] != 1 || client.readCounts[2] != 1 {
+			t.Fatalf("unexpected ReadPR counts: %v", client.readCounts)
+		}
+	})
+
+	t.Run("already-merged layer skips merge without extra ReadPR calls", func(t *testing.T) {
+		client := newFakeStackClient(
+			testPR(1, "feat-1", "main", "sha1", domain.PullRequestStateMerged),
+			testPR(2, "feat-2", "feat-1", "sha2", domain.PullRequestStateOpen),
+			testPR(3, "feat-3", "feat-2", "sha3", domain.PullRequestStateOpen),
+		)
+
+		res, err := MergeStack(t.Context(), client, MergeStackInput{
+			Cwd:             t.TempDir(),
+			Target:          PullRequestIdentity{Number: 3},
+			ExpectedHeadSHA: "sha3",
+		})
+		if err != nil {
+			t.Fatalf("MergeStack failed: %v", err)
+		}
+		if res.Outcome != "merged" || !slices.Equal(client.mergeOrder, []int{2, 3}) {
+			t.Fatalf("unexpected result: outcome=%q mergeOrder=%v", res.Outcome, client.mergeOrder)
+		}
+		if res.Steps[0].Number != 1 || res.Steps[0].Status != StackStepSkipped {
+			t.Fatalf("step 0 = %+v, want #1 skipped", res.Steps[0])
+		}
+		if client.readPRsCalls != 1 {
+			t.Fatalf("ReadPRs calls = %d, want 1", client.readPRsCalls)
+		}
+		if client.readCounts[2] != 0 || client.readCounts[3] != 1 {
+			t.Fatalf("unexpected open-layer ReadPR counts: %v", client.readCounts)
 		}
 	})
 }

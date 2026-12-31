@@ -1403,14 +1403,14 @@ func (s *Session) applyRuntimeMode(ctx context.Context, nativeSessionID string) 
 		return nil
 	}
 	current, hasOption := s.currentOptionValue(s.profile.modeOption)
-	if current == mode {
-		return nil
-	}
 	if s.profile.modeFlag != "" {
-		if !hasOption {
+		if !hasOption || current == mode {
 			return nil
 		}
 		return fmt.Errorf("%s is in %q mode instead of %q", s.driver, current, mode)
+	}
+	if !hasOption {
+		return fmt.Errorf("%s does not offer the %q option that sets its permission mode", s.driver, s.profile.modeOption)
 	}
 	return s.client.SetConfigOption(ctx, nativeSessionID, s.profile.modeOption, mode)
 }
@@ -2114,7 +2114,7 @@ func (s *Session) handlePermissionRequest(ctx context.Context, req RequestPermis
 	activeNativeID := s.nativeSessionID
 	s.mu.Unlock()
 
-	useClientBoundary := len(s.profile.modes) == 0
+	useClientBoundary := s.profile.answersByPolicy()
 	if useClientBoundary && req.SessionID != "" && activeNativeID != "" && req.SessionID != activeNativeID {
 		return CancelledPermissionResponse(), nil
 	}

@@ -28,6 +28,7 @@ type WorkflowRunID string
 type WorkflowStepID string
 type WorkflowAskID string
 type ScheduledTaskID string
+type WebhookDeliveryID string
 type SecretRef string
 type EnvironmentID string
 type ExternalMCPTokenID string
@@ -82,6 +83,7 @@ func NewWorkflowRunID() WorkflowRunID           { return WorkflowRunID(newPrefix
 func NewWorkflowStepID() WorkflowStepID         { return WorkflowStepID(newPrefixedID("wfs")) }
 func NewWorkflowAskID() WorkflowAskID           { return WorkflowAskID(newPrefixedID("wfa")) }
 func NewScheduledTaskID() ScheduledTaskID       { return ScheduledTaskID(newPrefixedID("stsk")) }
+func NewWebhookDeliveryID() WebhookDeliveryID   { return WebhookDeliveryID(newPrefixedID("whd")) }
 func NewSecretRef() SecretRef                   { return SecretRef(newPrefixedID("sec")) }
 func NewEnvironmentID() EnvironmentID           { return EnvironmentID(newPrefixedID("env")) }
 func NewExternalMCPTokenID() ExternalMCPTokenID { return ExternalMCPTokenID(newPrefixedID("tok")) }
@@ -116,6 +118,7 @@ func (id WorkflowRunID) String() string      { return string(id) }
 func (id WorkflowStepID) String() string     { return string(id) }
 func (id WorkflowAskID) String() string      { return string(id) }
 func (id ScheduledTaskID) String() string    { return string(id) }
+func (id WebhookDeliveryID) String() string  { return string(id) }
 func (id SecretRef) String() string          { return string(id) }
 func (id EnvironmentID) String() string      { return string(id) }
 func (id ExternalMCPTokenID) String() string { return string(id) }

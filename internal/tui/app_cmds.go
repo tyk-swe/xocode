@@ -12,6 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/service"
@@ -54,8 +55,10 @@ type (
 		err        error
 	}
 	hiddenTagsSavedMsg struct {
-		tags []string
-		err  error
+		seq      uint64
+		tags     []string
+		previous []string
+		err      error
 	}
 	modelsDiscoveredMsg struct {
 		discovered map[domain.ProviderInstanceID]provider.ProbeResult
@@ -86,7 +89,7 @@ type (
 	}
 	providerLogoutFinishedMsg struct {
 		instanceID domain.ProviderInstanceID
-		probe      provider.ProbeResult
+		result     provider.LogoutResult
 		err        error
 	}
 	doctorLoadedMsg struct {
@@ -121,6 +124,16 @@ type (
 	threadDeletedMsg struct {
 		threadID domain.ThreadID
 		err      error
+	}
+	bulkThreadFailure struct {
+		threadID domain.ThreadID
+		err      error
+	}
+	bulkThreadActionMsg struct {
+		verb      string
+		deleted   bool
+		succeeded []domain.ThreadID
+		failed    []bulkThreadFailure
 	}
 	threadForkedMsg struct {
 		prompt     string
@@ -166,6 +179,21 @@ type (
 		project domain.Project
 		err     error
 	}
+	projectHealthLoadedMsg struct {
+		projectID domain.ProjectID
+		result    ProjectShowResult
+		err       error
+	}
+	projectsHealthLoadedMsg struct {
+		results []ProjectShowResult
+	}
+	projectRelocatedMsg struct {
+		oldRoot          string
+		hadRepoTrust     bool
+		hadWorkflowTrust bool
+		result           ProjectShowResult
+		err              error
+	}
 	diffLoadedMsg struct {
 		threadID  domain.ThreadID
 		source    diffSource
@@ -174,15 +202,17 @@ type (
 		err       error
 	}
 	diffFileContentsMsg struct {
-		threadID  domain.ThreadID
-		requestID uint64
-		fileIdx   int
-		filePath  string
-		hunkIdx   int
-		dir       diffview.ExpandDirection
-		count     int
-		contents  checkpoint.DiffFileContents
-		err       error
+		threadID   domain.ThreadID
+		source     diffSource
+		expandID   uint64
+		filePath   string
+		contentRef string
+		hunkIdx    int
+		dir        diffview.ExpandDirection
+		count      int
+		background bool
+		contents   checkpoint.DiffFileContents
+		err        error
 	}
 	commitsLoadedMsg struct {
 		threadID domain.ThreadID
@@ -297,6 +327,86 @@ func (m Model) addProjectCmd(path string) tea.Cmd {
 	})
 }
 
+func (m Model) loadProjectHealthCmd(projectID domain.ProjectID) tea.Cmd {
+	if projectID == "" {
+		return nil
+	}
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.ShowProject(ctx, projectID)
+		return projectHealthLoadedMsg{projectID: projectID, result: res, err: err}
+	})
+}
+
+func (m Model) loadAllProjectsHealthCmd(projects []domain.Project) tea.Cmd {
+	ids := make([]domain.ProjectID, 0, len(projects))
+	for _, p := range projects {
+		if p.Scratch || p.ArchivedAt != nil || p.DeletedAt != nil || p.ID == "" {
+			continue
+		}
+		ids = append(ids, p.ID)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		results := make([]ProjectShowResult, 0, len(ids))
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				break
+			}
+			res, err := b.ShowProject(ctx, id)
+			if err != nil {
+				continue
+			}
+			results = append(results, res)
+		}
+		return projectsHealthLoadedMsg{results: results}
+	})
+}
+
+func (m Model) relocateProjectToPathCmd(projectID domain.ProjectID, newPath string) tea.Cmd {
+	project := m.findProject(projectID)
+	if project == nil {
+		return m.setToast(toastError, "No active project to relocate")
+	}
+	expectedMissing := ""
+	if m.isProjectWorkspaceMissing(*project) {
+		expectedMissing = project.WorkspaceRoot
+	}
+	return m.relocateProjectCmd(
+		project.ID,
+		project.WorkspaceRoot,
+		newPath,
+		expectedMissing,
+		project.TrustedRepoScripts != nil,
+		len(project.TrustedWorkflowTriggers) > 0,
+	)
+}
+
+func (m Model) relocateProjectCmd(
+	projectID domain.ProjectID,
+	oldRoot string,
+	newPath string,
+	expectedMissing string,
+	hadRepoTrust bool,
+	hadWorkflowTrust bool,
+) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.RelocateProject(ctx, orchestrator.RelocateProjectInput{
+			ProjectID:                    projectID,
+			NewWorkspaceRoot:             newPath,
+			ExpectedMissingWorkspaceRoot: expectedMissing,
+		})
+		return projectRelocatedMsg{
+			oldRoot:          oldRoot,
+			hadRepoTrust:     hadRepoTrust,
+			hadWorkflowTrust: hadWorkflowTrust,
+			result:           res,
+			err:              err,
+		}
+	})
+}
+
 func (m Model) loadProvidersCmd() tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
 		provs, err := b.ListProviders(ctx)
@@ -359,10 +469,11 @@ func (m Model) saveToolCallVisibilityCmd(visibility string) tea.Cmd {
 	})
 }
 
-func (m Model) saveHiddenTagsCmd(tags []string) tea.Cmd {
+func (m Model) saveHiddenTagsCmd(seq uint64, tags, previous []string) tea.Cmd {
 	cloned := slices.Clone(tags)
+	prev := slices.Clone(previous)
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		return hiddenTagsSavedMsg{tags: cloned, err: b.SetHiddenTags(ctx, cloned)}
+		return hiddenTagsSavedMsg{seq: seq, tags: cloned, previous: prev, err: b.SetHiddenTags(ctx, cloned)}
 	})
 }
 
@@ -402,8 +513,8 @@ func (m Model) authenticateProviderCmd(instanceID domain.ProviderInstanceID, met
 
 func (m Model) logoutProviderCmd(instanceID domain.ProviderInstanceID) tea.Cmd {
 	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
-		probe, err := b.LogoutProvider(ctx, instanceID)
-		return providerLogoutFinishedMsg{instanceID: instanceID, probe: probe, err: err}
+		result, err := b.LogoutProvider(ctx, instanceID)
+		return providerLogoutFinishedMsg{instanceID: instanceID, result: result, err: err}
 	})
 }
 

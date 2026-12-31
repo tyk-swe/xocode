@@ -1,13 +1,16 @@
 package cli_test
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/tyk-swe/xocode/internal/cli"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
@@ -68,5 +71,28 @@ func TestCLIThreadStartAddDir(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "not a directory") {
 		t.Fatalf("expected actionable error for file passed to --add-dir, got %v", err)
+	}
+}
+
+func TestCLIRootAddDirEagerValidation(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	primary := newCLIRepo(t, "frontend")
+	missing := filepath.Join(primary, "does-not-exist")
+
+	tuiCalled := false
+	_, _, err := runCLIWithOpts(t, homeDir, []cli.Option{
+		withTestServer(),
+		cli.WithInteractiveCheck(func(io.Reader, io.Writer) bool { return true }),
+		cli.WithTUIRunner(func(_ context.Context, _ cli.TUIRequest) error {
+			tuiCalled = true
+			return nil
+		}),
+	}, primary, "--add-dir", missing)
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Fatalf("expected eager validation error for nonexistent --add-dir, got %v", err)
+	}
+	if tuiCalled {
+		t.Fatal("TUI must not launch when --add-dir fails validation")
 	}
 }

@@ -69,7 +69,7 @@ func (a *App) ResolveProjectSettings(project domain.Project) (config.ResolvedPro
 }
 
 func (a *App) buildProjectShowResult(project domain.Project) (ProjectShowResult, error) {
-	if reachErr := orchestrator.CheckWorkspaceReachable(project.WorkspaceRoot); reachErr != nil {
+	if reachErr := orchestrator.CheckWorkspaceReachableFor(project.WorkspaceRoot, project.ID, orchestrator.WorkspaceTargetProjectRoot); reachErr != nil {
 		if errors.Is(reachErr, orchestrator.ErrWorkspaceMissing) {
 			settings := config.ResolveProjectSettings(a.Config(), project, config.RepoConfig{}, "", false)
 			return ProjectShowResult{

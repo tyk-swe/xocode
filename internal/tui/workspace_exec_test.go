@@ -127,32 +127,32 @@ func TestShellHandoffUsesWorktreeEnvAndRefreshesGit(t *testing.T) {
 	m := bootTestModel(t, fb)
 	m.getenv = envMap(map[string]string{"SHELL": "/bin/zsh"})
 
-	var launched *exec.Cmd
-	m.execProcess = func(c *exec.Cmd, fn tea.ExecCallback) tea.Cmd {
-		launched = c
-		return func() tea.Msg { return fn(nil) }
-	}
-
 	beforeGitHits := fb.gitStatusHits
 	m = leader(t, m, 't')
 
-	if launched == nil {
-		t.Fatalf("expected ctrl+x t to invoke execProcess")
+	if m.terminal == nil {
+		t.Fatalf("expected ctrl+x t to open persistent terminal screen")
 	}
-	if launched.Args[0] != "/bin/zsh" {
-		t.Fatalf("shell binary = %q, want /bin/zsh", launched.Args[0])
+	if len(fb.terminalOpens) != 1 {
+		t.Fatalf("terminalOpens = %d, want 1", len(fb.terminalOpens))
 	}
-	if launched.Dir != "/repo/.worktrees/tui" {
-		t.Fatalf("shell dir = %q, want /repo/.worktrees/tui", launched.Dir)
+	open := fb.terminalOpens[0]
+	if open.Shell != "/bin/zsh" {
+		t.Fatalf("shell binary = %q, want /bin/zsh", open.Shell)
 	}
-	if ws, ok := envLookup(launched.Env, "XOCODE_WORKSPACE"); !ok || ws != "/repo/.worktrees/tui" {
-		t.Fatalf("XOCODE_WORKSPACE = %q (ok=%v), want /repo/.worktrees/tui", ws, ok)
+	if open.Workdir != "/repo/.worktrees/tui" {
+		t.Fatalf("shell dir = %q, want /repo/.worktrees/tui", open.Workdir)
 	}
-	if tid, ok := envLookup(launched.Env, "XOCODE_THREAD_ID"); !ok || tid != "thr_1" {
-		t.Fatalf("XOCODE_THREAD_ID = %q (ok=%v), want thr_1", tid, ok)
+	if open.ThreadID != "thr_1" {
+		t.Fatalf("thread ID = %q, want thr_1", open.ThreadID)
+	}
+
+	m = sendKey(t, m, tea.KeyPressMsg{Code: '\\', Mod: tea.ModCtrl})
+	if m.terminal != nil {
+		t.Fatalf("expected ctrl+\\ to detach terminal screen")
 	}
 	if fb.gitStatusHits <= beforeGitHits {
-		t.Fatalf("expected git status refresh after shell exit (before=%d after=%d)", beforeGitHits, fb.gitStatusHits)
+		t.Fatalf("expected git status refresh after terminal detach (before=%d after=%d)", beforeGitHits, fb.gitStatusHits)
 	}
 }
 

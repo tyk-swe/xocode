@@ -206,7 +206,7 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		p["fields"].MaxItems = new(8)
 	case *scheduleTaskInput:
 		schedule := p["schedule"].Properties
-		choices(schedule["type"], "interval", "fixed_time", "once")
+		choices(schedule["type"], "interval", "fixed_time", "once", "webhook")
 		schedule["everyMs"].Minimum = new(1000.0)
 		schedule["weekdays"].Items.Minimum = new(0.0)
 		schedule["weekdays"].Items.Maximum = new(6.0)

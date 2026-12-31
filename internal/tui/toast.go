@@ -69,6 +69,11 @@ func (m *Model) setToast(level toastKind, text string) tea.Cmd {
 	return m.after(toastLifetime, toastDismissMsg{id: m.toastID})
 }
 
+func (m *Model) warnAndLog(text string) tea.Cmd {
+	m.recordError(text)
+	return m.setToast(toastWarn, text)
+}
+
 func (m Model) openErrorLog() Model {
 	return m.openTextWithDomains("Recent errors", 88, domainErrors|domainTheme, func(m Model, width int) []string {
 		if len(m.errorLog) == 0 {

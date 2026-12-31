@@ -72,8 +72,8 @@ func (m Model) rebuildTranscript() Model {
 	return m
 }
 
-func (m Model) clickTranscript(row int) (Model, tea.Cmd) {
-	timeline, action := m.timeline.Click(row)
+func (m Model) clickTranscript(col, row int) (Model, tea.Cmd) {
+	timeline, action := m.timeline.ClickAt(col, row)
 	m.timeline = timeline
 	switch action := action.(type) {
 	case transcript.OpenDiff:

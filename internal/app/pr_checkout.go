@@ -69,7 +69,7 @@ func (a *App) CheckoutPullRequest(ctx context.Context, req forge.PRCheckoutReque
 	if existing, found, err := a.findExistingPRThread(ctx, w.project.ID, pr.PullRequestIdentity); err != nil {
 		return forge.PRCheckoutResult{}, err
 	} else if found {
-		return a.refreshExistingPRWorktree(ctx, existing, pr, fetched)
+		return a.refreshExistingPRWorktree(ctx, existing, pr, fetched, req.ForceSync)
 	}
 
 	localBranch, baseRef, err := resolveCheckoutBranch(ctx, repoDir, pr.Number, desiredBranch, fetched.commitSHA)
@@ -87,6 +87,7 @@ func (a *App) CheckoutPullRequest(ctx context.Context, req forge.PRCheckoutReque
 	}
 
 	useWorktree := true
+	source := cmp.Or(req.Source, domain.CreationSourceCLI)
 	proj, err := a.CreateThread(ctx, CreateThreadInput{
 		ProjectID:           w.project.ID,
 		Title:               title,
@@ -94,22 +95,29 @@ func (a *App) CheckoutPullRequest(ctx context.Context, req forge.PRCheckoutReque
 		Branch:              localBranch,
 		BaseRef:             baseRef,
 		SkipStartFromOrigin: true,
-		Source:              domain.CreationSourceCLI,
+		Source:              source,
 	})
 	if err != nil {
 		return forge.PRCheckoutResult{}, err
+	}
+
+	rollback := func(cause error) (forge.PRCheckoutResult, error) {
+		if _, delErr := a.DeleteThread(context.WithoutCancel(ctx), proj.Thread.ID, true); delErr != nil {
+			return forge.PRCheckoutResult{}, errors.Join(cause, fmt.Errorf("rollback PR checkout thread %s: %w", proj.Thread.ID, delErr))
+		}
+		return forge.PRCheckoutResult{}, cause
 	}
 
 	wtPath := proj.Thread.WorktreePath
 	branch := cmp.Or(proj.Thread.Branch, localBranch)
 	if wtPath != "" && branch != "" && fetched.trackingBranch != "" {
 		if _, err := runGitText(ctx, wtPath, "branch", "--set-upstream-to="+fetched.trackingBranch, branch); err != nil {
-			return forge.PRCheckoutResult{}, fmt.Errorf("set upstream tracking %s for %s: %w", fetched.trackingBranch, branch, err)
+			return rollback(fmt.Errorf("set upstream tracking %s for %s: %w", fetched.trackingBranch, branch, err))
 		}
 	}
 
 	if _, err := forge.LinkPR(ctx, a.store, proj.Thread.ID, pr.PullRequestIdentity, domain.PRLinkUser); err != nil {
-		return forge.PRCheckoutResult{}, fmt.Errorf("link PR #%d to thread %s: %w", pr.Number, proj.Thread.ID, err)
+		return rollback(fmt.Errorf("link PR #%d to thread %s: %w", pr.Number, proj.Thread.ID, err))
 	}
 	a.syncVCSWorkspaces(ctx)
 
@@ -128,9 +136,10 @@ func (a *App) CheckoutPullRequest(ctx context.Context, req forge.PRCheckoutReque
 }
 
 type fetchedPRRef struct {
-	trackingRef    string
-	trackingBranch string
-	commitSHA      string
+	trackingRef       string
+	trackingBranch    string
+	commitSHA         string
+	previousCommitSHA string
 }
 
 func fetchPRHeadRef(ctx context.Context, repoDir string, pr forge.PullRequestReadResult) (fetchedPRRef, error) {
@@ -142,19 +151,22 @@ func fetchPRHeadRef(ctx context.Context, repoDir string, pr forge.PullRequestRea
 		head := strings.TrimSpace(pr.HeadBranch)
 		trackingRef := "refs/remotes/origin/" + head
 		trackingBranch := "origin/" + head
+		prevSHA, _ := runGitText(ctx, repoDir, "rev-parse", "--verify", trackingRef)
 		if _, err := runGitText(ctx, repoDir, "fetch", "--no-tags", "--", "origin", "+refs/heads/"+head+":"+trackingRef); err == nil {
 			sha, revErr := runGitText(ctx, repoDir, "rev-parse", "--verify", trackingRef)
 			if revErr != nil {
 				return fetchedPRRef{}, fmt.Errorf("resolve fetched ref %s: %w", trackingRef, revErr)
 			}
 			return fetchedPRRef{
-				trackingRef:    trackingRef,
-				trackingBranch: trackingBranch,
-				commitSHA:      sha,
+				trackingRef:       trackingRef,
+				trackingBranch:    trackingBranch,
+				commitSHA:         sha,
+				previousCommitSHA: prevSHA,
 			}, nil
 		}
 	}
 
+	prevSHA, _ := runGitText(ctx, repoDir, "rev-parse", "--verify", prTrackingRef)
 	if _, err := runGitText(ctx, repoDir, "fetch", "--no-tags", "--", "origin", "+"+prRef+":"+prTrackingRef); err != nil {
 		return fetchedPRRef{}, fmt.Errorf("fetch PR #%d ref %s: %w", pr.Number, prRef, err)
 	}
@@ -163,9 +175,10 @@ func fetchPRHeadRef(ctx context.Context, repoDir string, pr forge.PullRequestRea
 		return fetchedPRRef{}, fmt.Errorf("resolve fetched PR ref %s: %w", prTrackingRef, err)
 	}
 	return fetchedPRRef{
-		trackingRef:    prTrackingRef,
-		trackingBranch: prTrackingBranch,
-		commitSHA:      sha,
+		trackingRef:       prTrackingRef,
+		trackingBranch:    prTrackingBranch,
+		commitSHA:         sha,
+		previousCommitSHA: prevSHA,
 	}, nil
 }
 
@@ -209,6 +222,7 @@ func (a *App) refreshExistingPRWorktree(
 	existing domain.ThreadShell,
 	pr forge.PullRequestReadResult,
 	fetched fetchedPRRef,
+	forceSync bool,
 ) (forge.PRCheckoutResult, error) {
 	if err := a.engine.Workspaces.AssertCheckoutIdle(ctx, existing.WorktreePath, ""); err != nil {
 		return forge.PRCheckoutResult{}, err
@@ -222,12 +236,21 @@ func (a *App) refreshExistingPRWorktree(
 	if err != nil {
 		return forge.PRCheckoutResult{}, fmt.Errorf("check worktree dirty status for %s: %w", existing.WorktreePath, err)
 	}
-	if dirty.Dirty() {
+	if dirty.HasUncommitted || dirty.PausedOperation != "" || len(dirty.DirtySubmodules) > 0 || len(dirty.NestedRepos) > 0 {
 		return forge.PRCheckoutResult{}, fmt.Errorf("cannot refresh PR #%d worktree %s: %s", pr.Number, existing.WorktreePath, cmp.Or(dirty.Reason, "uncommitted changes"))
 	}
 
 	if _, err := runGitText(ctx, existing.WorktreePath, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", fetched.commitSHA); err != nil {
-		return forge.PRCheckoutResult{}, fmt.Errorf("cannot fast-forward PR #%d worktree %s without discarding local commits: %w", pr.Number, existing.WorktreePath, err)
+		if !forceSync && hasLocalOnlyCommits(ctx, existing.WorktreePath, fetched) {
+			return forge.PRCheckoutResult{}, &forge.PRForceSyncRequiredError{
+				PRNumber:     pr.Number,
+				WorktreePath: existing.WorktreePath,
+				Branch:       branch,
+			}
+		}
+		if _, resetErr := runGitText(ctx, existing.WorktreePath, "reset", "--hard", fetched.commitSHA); resetErr != nil {
+			return forge.PRCheckoutResult{}, fmt.Errorf("reset PR #%d worktree %s to %s: %w", pr.Number, existing.WorktreePath, fetched.commitSHA, resetErr)
+		}
 	}
 
 	if _, err := forge.LinkPR(ctx, a.store, existing.ID, pr.PullRequestIdentity, domain.PRLinkUser); err != nil {
@@ -247,6 +270,23 @@ func (a *App) refreshExistingPRWorktree(
 		Refreshed:         true,
 		Linked:            true,
 	}, nil
+}
+
+func hasLocalOnlyCommits(ctx context.Context, wtPath string, fetched fetchedPRRef) bool {
+	if fetched.previousCommitSHA != "" {
+		if _, err := runGitText(ctx, wtPath, "merge-base", "--is-ancestor", "HEAD", fetched.previousCommitSHA); err == nil {
+			return false
+		}
+	}
+	if count, err := runGitText(ctx, wtPath, "rev-list", "--count", "HEAD", "--not", "--remotes=origin"); err == nil && count == "0" {
+		return false
+	}
+	if fetched.trackingRef != "" {
+		if _, err := runGitText(ctx, wtPath, "merge-base", "--is-ancestor", "HEAD", fetched.trackingRef+"@{1}"); err == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveCheckoutBranch(ctx context.Context, repoDir string, prNumber int, desired, fetchedSHA string) (string, string, error) {

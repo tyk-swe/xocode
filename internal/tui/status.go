@@ -104,3 +104,23 @@ func subagentPill(palette ui.Palette, status domain.SubagentStatus) string {
 		return pill(string(status), palette.Muted, palette.Panel)
 	}
 }
+
+func terminalPill(palette ui.Palette, sessions []domain.TerminalSession) string {
+	if len(sessions) == 0 {
+		return ""
+	}
+	running := 0
+	for _, s := range sessions {
+		if s.Status == domain.TerminalStatusRunning {
+			running++
+		}
+	}
+	switch {
+	case running > 0 && running == len(sessions):
+		return pill(fmt.Sprintf("term %d running", running), palette.Success, palette.Element)
+	case running > 0:
+		return pill(fmt.Sprintf("term %d (%d live)", len(sessions), running), palette.Success, palette.Element)
+	default:
+		return pill(fmt.Sprintf("term %d exited", len(sessions)), palette.Muted, palette.Element)
+	}
+}

@@ -101,16 +101,28 @@ func (s *rootState) watchWorkflowExec(
 	if showProgress && runID != "" {
 		if detail, ok, err := a.WorkflowRun(ctx, runID); err == nil && ok {
 			initialSteps = make(map[domain.WorkflowStepID]domain.WorkflowStepStatus, len(detail.Steps))
+			seenThreadIDs := make(map[domain.ThreadID]struct{})
+			var activeThreadIDs []domain.ThreadID
 			for _, step := range detail.Steps {
 				initialSteps[step.ID] = step.Status
-				if step.ThreadID != nil {
-					if proj, found, err := a.GetThread(ctx, *step.ThreadID); err == nil && found {
-						if initialSeen == nil {
-							initialSeen = make(map[domain.TurnItemID]domain.TurnItemStatus)
-						}
-						maps.Copy(initialSeen, snapshotSeenItems(proj))
-					}
+				if step.ThreadID == nil || *step.ThreadID == "" || domain.IsWorkflowStepTerminal(step.Status) {
+					continue
 				}
+				threadID := *step.ThreadID
+				if _, dup := seenThreadIDs[threadID]; dup {
+					continue
+				}
+				seenThreadIDs[threadID] = struct{}{}
+				activeThreadIDs = append(activeThreadIDs, threadID)
+			}
+			for _, proj := range fetchThreadsConcurrently(ctx, a, activeThreadIDs) {
+				if proj == nil {
+					continue
+				}
+				if initialSeen == nil {
+					initialSeen = make(map[domain.TurnItemID]domain.TurnItemStatus)
+				}
+				maps.Copy(initialSeen, snapshotSeenItems(*proj))
 			}
 		}
 	}

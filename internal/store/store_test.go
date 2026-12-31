@@ -11,9 +11,13 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/tyk-swe/xocode/internal/domain"
 )
@@ -878,6 +882,73 @@ func TestOutboxTitleGenerationRunsBesideTheThreadsOtherEffects(t *testing.T) {
 	}
 }
 
+func TestOutboxClaimNextSkipsWriteUpdateWhenNoRowDue(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := openTestStore(t)
+
+	var outboxUpdates atomic.Int64
+	conn, err := s.DB().Conn(ctx)
+	if err != nil {
+		t.Fatalf("DB().Conn: %v", err)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("driverConn %T does not implement AuthorizerRegisterer", driverConn)
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, _, _, _ string) sqlite.AuthorizerReturnCode {
+			if action == sqlite3.SQLITE_UPDATE && arg1 == "outbox_effects" {
+				outboxUpdates.Add(1)
+			}
+			return sqlite3.SQLITE_OK
+		})
+	}); err != nil {
+		_ = conn.Close()
+		t.Fatalf("RegisterAuthorizer: %v", err)
+	}
+	_ = conn.Close()
+
+	now := time.Now().UTC()
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || ok {
+		t.Fatalf("empty ClaimNext: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := s.Outbox().ClaimNextOfTypes(ctx, "worker-control", now, []domain.OutboxEffectType{domain.EffectProviderTurnInterrupt}); err != nil || ok {
+		t.Fatalf("empty ClaimNextOfTypes: ok=%v err=%v", ok, err)
+	}
+	if got := outboxUpdates.Load(); got != 0 {
+		t.Fatalf("expected 0 UPDATE statements on empty outbox, got %d", got)
+	}
+
+	future := now.Add(time.Minute)
+	if err := s.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
+		ID:          domain.NewEffectID(),
+		CommandID:   domain.NewCommandID(),
+		ThreadID:    domain.NewThreadID(),
+		AvailableAt: &future,
+		Request:     domain.OutboxEffectRequest{Type: domain.EffectAttachmentCleanup},
+	}}); err != nil {
+		t.Fatalf("Enqueue future: %v", err)
+	}
+	if _, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", now); err != nil || ok {
+		t.Fatalf("future ClaimNext: ok=%v err=%v", ok, err)
+	}
+	if got := outboxUpdates.Load(); got != 0 {
+		t.Fatalf("expected 0 UPDATE statements when only future row exists, got %d", got)
+	}
+
+	claimed, ok, err := s.Outbox().ClaimNext(ctx, "worker-1", future)
+	if err != nil || !ok {
+		t.Fatalf("due ClaimNext: ok=%v err=%v", ok, err)
+	}
+	if claimed.Status != domain.OutboxStatusRunning {
+		t.Fatalf("claimed status = %s, want running", claimed.Status)
+	}
+	if got := outboxUpdates.Load(); got == 0 {
+		t.Fatal("expected UPDATE statement when claiming due row")
+	}
+}
+
 func TestWorkflowAnswerAskIsConditional(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1384,6 +1455,228 @@ func TestThreadSearchIncrementalSyncAndDelete(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("expected 0 search docs after Delete, got %d", remaining)
+	}
+}
+
+func TestThreadSearchMigration27BackfillsNormalizedTextAndCJKBigrams(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "pre_m27.db")
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	now := time.Now().UTC()
+	for _, m := range migrations {
+		if m.version >= 27 {
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d sql: %v", m.version, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d run: %v", m.version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d: %v", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d: %v", m.version, err)
+		}
+	}
+
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProjectID: pid, Title: "Legacy", CreatedAt: now, UpdatedAt: now},
+		Messages: []domain.ConversationMessage{
+			{
+				ID:        "m1",
+				ThreadID:  tid,
+				Role:      domain.MessageRoleUser,
+				Text:      `See [Retry Guide](https://example.com/path) for Café résumé, foo\_bar, don’t, and 東京タワー 検索エンジン`,
+				CreatedAt: now,
+			},
+		},
+		UpdatedAt: now,
+	}
+	shellBytes, err := json.Marshal(domain.BuildThreadShell(proj))
+	if err != nil {
+		t.Fatalf("marshal shell: %v", err)
+	}
+	projBytes, err := json.Marshal(proj)
+	if err != nil {
+		t.Fatalf("marshal proj: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at,
+	needs_recovery, side_chat, usage_limit_retry_candidate
+) VALUES (?, ?, ?, NULL, NULL, 0, 'idle', NULL, 1, ?, ?, ?, ?, NULL, NULL, 0, 0, 0)`,
+		string(tid), string(pid), string(tid), string(shellBytes), string(projBytes), formatTime(now), formatTime(now),
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert pre-m27 projection: %v", err)
+	}
+	rawText := proj.Messages[0].Text
+	if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_search_docs (
+	thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, created_at
+) VALUES (?, 'm1', ?, 'user', 0, ?, ?, ?)`,
+		string(tid), string(pid), rawText, strings.ToLower(rawText), formatTime(now),
+	); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("insert pre-m27 search doc: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	verify := func(s *Store) {
+		t.Helper()
+		for _, needle := range []string{"cafe resume", "retry guide", "foo_bar", "don't", "東京", "検索", "retry 検索"} {
+			got, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+				ThreadListFilter: ThreadListFilter{ProjectID: pid},
+				Needle:           needle,
+				Limit:            10,
+			})
+			if err != nil {
+				t.Fatalf("SearchMessages(%q): %v", needle, err)
+			}
+			if len(got) != 1 || got[0].MessageID != "m1" {
+				t.Fatalf("SearchMessages(%q) = %+v, want m1", needle, got)
+			}
+		}
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open migrating db to v27: %v", err)
+	}
+	verify(s)
+
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 27"); err != nil {
+		_ = s.Close()
+		t.Fatalf("delete schema_migrations >= 27: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("close migrated store: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open idempotent migration 27 replay: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	verify(reopened)
+}
+
+func TestThreadSearchTwoCharCJKUsesBigramIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: tid, ProjectID: pid, Title: "CJK", CreatedAt: now, UpdatedAt: now},
+		Messages: []domain.ConversationMessage{
+			{ID: "m_cjk", ThreadID: tid, Role: domain.MessageRoleUser, Text: "billing 検索エンジン integration", CreatedAt: now},
+			{ID: "m_other", ThreadID: tid, Role: domain.MessageRoleUser, Text: "unrelated english text", CreatedAt: now},
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	filter := MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid},
+		Tokens:           []string{"検索"},
+		Limit:            10,
+	}
+	query, args, ok := buildMessageSearchSQL(filter)
+	if !ok {
+		t.Fatal("buildMessageSearchSQL returned ok=false")
+	}
+
+	rows, err := s.DB().QueryContext(ctx, "EXPLAIN QUERY PLAN "+query, args...)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	defer rows.Close()
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan plan: %v", err)
+		}
+		planLines = append(planLines, detail)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "thread_search_cjk_fts") {
+		t.Fatalf("expected 2-char CJK query to use thread_search_cjk_fts, plan:\n%s", plan)
+	}
+	if strings.Contains(plan, "SCAN d") {
+		t.Fatalf("expected 2-char CJK query not to full-scan thread_search_docs, plan:\n%s", plan)
+	}
+
+	got, err := s.ThreadSearch().SearchMessages(ctx, filter)
+	if err != nil {
+		t.Fatalf("SearchMessages 2-char CJK: %v", err)
+	}
+	if len(got) != 1 || got[0].MessageID != "m_cjk" {
+		t.Fatalf("SearchMessages 2-char CJK = %+v", got)
+	}
+
+	mixed, err := s.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+		ThreadListFilter: ThreadListFilter{ProjectID: pid},
+		Tokens:           []string{"billing", "検索"},
+		Limit:            10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages mixed ASCII+CJK: %v", err)
+	}
+	if len(mixed) != 1 || mixed[0].MessageID != "m_cjk" {
+		t.Fatalf("SearchMessages mixed ASCII+CJK = %+v", mixed)
 	}
 }
 func TestCloseWaitsForTheLastDatabaseConnection(t *testing.T) {
@@ -4917,6 +5210,425 @@ INSERT INTO thread_projections (
 	checkCandidates(s2, "after v23 replay")
 }
 
+func TestMigrateProjectionBusyIndex(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "v27.db")
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	dsn, err := dataSourceName(dbPath)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	rawDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	foundTarget := false
+	for _, m := range migrations {
+		if m.version >= 28 {
+			foundTarget = true
+			break
+		}
+		tx, err := rawDB.BeginTx(ctx, nil)
+		if err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("begin migration %d: %v", m.version, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = rawDB.Close()
+				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(now),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = rawDB.Close()
+			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = rawDB.Close()
+			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
+		}
+	}
+	if !foundTarget {
+		_ = rawDB.Close()
+		t.Fatal("migration 28 not found")
+	}
+
+	pid := domain.NewProjectID()
+	archivedAt := now.Add(-5 * time.Minute)
+	deletedAt := now.Add(-2 * time.Minute)
+
+	insertV27Row := func(proj domain.ThreadProjection, updatedAt time.Time) domain.ThreadID {
+		t.Helper()
+		proj.Thread.ProjectID = pid
+		proj.Thread.CreatedAt = now.Add(-time.Hour)
+		if proj.Thread.Lineage.RootThreadID == "" {
+			proj.Thread.Lineage.RootThreadID = proj.Thread.ID
+		}
+		proj.UpdatedAt = updatedAt
+		shell := domain.BuildThreadShell(proj)
+		shellBytes, err := json.Marshal(shell)
+		if err != nil {
+			t.Fatalf("marshal shell: %v", err)
+		}
+		projBytes, err := json.Marshal(proj)
+		if err != nil {
+			t.Fatalf("marshal proj: %v", err)
+		}
+		sideChat, usageLimitCandidate, promptCacheExpiresAt, _ := shellMaintenanceColumns(shell)
+		if _, err := rawDB.ExecContext(ctx, `
+INSERT INTO thread_projections (
+	thread_id, project_id, root_thread_id, parent_thread_id,
+	relationship_to_parent, workflow_step, status, worktree_path,
+	last_sequence, shell_json, projection_json,
+	created_at, updated_at, archived_at, deleted_at,
+	tool_payloads_pruned_at, needs_recovery,
+	side_chat, usage_limit_retry_candidate, prompt_cache_expires_at
+) VALUES (?, ?, ?, NULL, NULL, 0, ?, NULL, 1, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)`,
+			string(proj.Thread.ID), string(proj.Thread.ProjectID), string(proj.Thread.Lineage.RootThreadID),
+			string(shell.Status), string(shellBytes), string(projBytes),
+			formatTime(proj.Thread.CreatedAt), formatTime(proj.UpdatedAt),
+			formatNullTime(proj.Thread.ArchivedAt), formatNullTime(proj.Thread.DeletedAt),
+			sideChat, usageLimitCandidate, promptCacheExpiresAt,
+		); err != nil {
+			t.Fatalf("insert v27 row %s: %v", proj.Thread.ID, err)
+		}
+		return proj.Thread.ID
+	}
+
+	insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_idle", Title: "idle"},
+		Runs:   []domain.Run{{ID: "run_v27_idle", Ordinal: 1, Status: domain.RunStatusCompleted}},
+	}, now.Add(1*time.Second))
+
+	insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_held_only", Title: "held only"},
+		Runs:   []domain.Run{{ID: "run_v27_held", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true}},
+	}, now.Add(2*time.Second))
+
+	activeID := insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_active", Title: "active"},
+		Runs:   []domain.Run{{ID: "run_v27_active", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(3*time.Second))
+
+	queuedID := insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_queued", Title: "queued"},
+		Runs: []domain.Run{
+			{ID: "run_v27_q1", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true},
+			{ID: "run_v27_q2", Ordinal: 2, Status: domain.RunStatusQueued, QueueHeld: false},
+		},
+	}, now.Add(4*time.Second))
+
+	taskID := insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_task", Title: "running task"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_v27_task",
+			Origin: domain.SubagentOriginAppOwned,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(5*time.Second))
+
+	nativeID := insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_native", Title: "running native"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_v27_native",
+			Origin: domain.SubagentOriginProviderNative,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(6*time.Second))
+
+	archivedBusyID := insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_archived_busy", Title: "archived busy", ArchivedAt: &archivedAt},
+		Runs:   []domain.Run{{ID: "run_v27_archived", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(7*time.Second))
+
+	deletedBusyID := insertV27Row(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_v27_deleted_busy", Title: "deleted busy", DeletedAt: &deletedAt},
+		Runs:   []domain.Run{{ID: "run_v27_deleted", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(8*time.Second))
+
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	if _, err := OpenCurrent(ctx, dbPath); !errors.Is(err, ErrSchemaOutdated) {
+		t.Fatalf("OpenCurrent on v27 db = %v, want ErrSchemaOutdated", err)
+	}
+
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open (migrate v27 -> v28): %v", err)
+	}
+	defer s.Close()
+
+	wantLive := []domain.ThreadID{archivedBusyID, nativeID, taskID, queuedID, activeID}
+	wantWithDeleted := []domain.ThreadID{deletedBusyID, archivedBusyID, nativeID, taskID, queuedID, activeID}
+
+	checkBusy := func(st *Store, label string) {
+		t.Helper()
+		live, err := st.Projections().ListShells(ctx, ThreadListFilter{
+			IncludeArchived:  true,
+			IncludeSubagents: true,
+			Busy:             true,
+		})
+		if err != nil {
+			t.Fatalf("ListShells live (%s): %v", label, err)
+		}
+		gotLive := make([]domain.ThreadID, len(live))
+		for i, sh := range live {
+			gotLive[i] = sh.ID
+		}
+		if !reflect.DeepEqual(gotLive, wantLive) {
+			t.Fatalf("ListShells live (%s) = %v, want %v", label, gotLive, wantLive)
+		}
+
+		all, err := st.Projections().ListShells(ctx, ThreadListFilter{
+			IncludeArchived:  true,
+			IncludeDeleted:   true,
+			IncludeSubagents: true,
+			Busy:             true,
+		})
+		if err != nil {
+			t.Fatalf("ListShells with deleted (%s): %v", label, err)
+		}
+		gotAll := make([]domain.ThreadID, len(all))
+		for i, sh := range all {
+			gotAll[i] = sh.ID
+		}
+		if !reflect.DeepEqual(gotAll, wantWithDeleted) {
+			t.Fatalf("ListShells with deleted (%s) = %v, want %v", label, gotAll, wantWithDeleted)
+		}
+	}
+
+	checkBusy(s, "after v28 migration")
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+
+	sCurrent, err := OpenCurrent(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenCurrent after v28 migration: %v", err)
+	}
+	checkBusy(sCurrent, "via OpenCurrent")
+
+	if _, err := sCurrent.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 28"); err != nil {
+		_ = sCurrent.Close()
+		t.Fatalf("delete schema_migrations >= 28: %v", err)
+	}
+	if err := sCurrent.Close(); err != nil {
+		t.Fatalf("close sCurrent: %v", err)
+	}
+
+	sReplay, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("re-Open after clearing migration 28: %v", err)
+	}
+	defer sReplay.Close()
+	checkBusy(sReplay, "after v28 replay")
+}
+
+func TestListShellsBusyAndQueryPlan(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	pid := domain.NewProjectID()
+	archivedAt := now.Add(-10 * time.Minute)
+	deletedAt := now.Add(-5 * time.Minute)
+	relSubagent := domain.ThreadRelationshipSubagent
+
+	upsert := func(proj domain.ThreadProjection, updatedAt time.Time) domain.ThreadID {
+		t.Helper()
+		proj.Thread.ProjectID = pid
+		proj.Thread.ProviderInstanceID = "mock"
+		proj.Thread.CreatedAt = now.Add(-time.Hour)
+		if proj.Thread.Lineage.RootThreadID == "" {
+			proj.Thread.Lineage.RootThreadID = proj.Thread.ID
+		}
+		proj.UpdatedAt = updatedAt
+		if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+			t.Fatalf("Upsert(%s): %v", proj.Thread.ID, err)
+		}
+		return proj.Thread.ID
+	}
+
+	idleID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_idle", Title: "idle"},
+		Runs:   []domain.Run{{ID: "run_idle", Ordinal: 1, Status: domain.RunStatusCompleted}},
+	}, now.Add(1*time.Second))
+
+	heldOnlyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_held_only", Title: "held only"},
+		Runs:   []domain.Run{{ID: "run_held", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true}},
+	}, now.Add(2*time.Second))
+
+	activeProj := domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_active", Title: "active"},
+		Runs:   []domain.Run{{ID: "run_active", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}
+	activeID := upsert(activeProj, now.Add(3*time.Second))
+
+	queuedID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_queued", Title: "queued"},
+		Runs: []domain.Run{
+			{ID: "run_q1", Ordinal: 1, Status: domain.RunStatusQueued, QueueHeld: true},
+			{ID: "run_q2", Ordinal: 2, Status: domain.RunStatusQueued, QueueHeld: false},
+		},
+	}, now.Add(4*time.Second))
+
+	taskID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_task", Title: "task"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_task",
+			Origin: domain.SubagentOriginAppOwned,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(5*time.Second))
+
+	nativeID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_native", Title: "native"},
+		Subagents: []domain.Subagent{{
+			ID:     "sub_native",
+			Origin: domain.SubagentOriginProviderNative,
+			Status: domain.SubagentStatusRunning,
+		}},
+	}, now.Add(6*time.Second))
+
+	subagentBusyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:    "thr_subagent_busy",
+			Title: "subagent busy",
+			Lineage: domain.ThreadLineage{
+				RootThreadID:         activeID,
+				ParentThreadID:       &activeID,
+				RelationshipToParent: &relSubagent,
+			},
+		},
+		Runs: []domain.Run{{ID: "run_sub", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(7*time.Second))
+
+	archivedBusyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_archived_busy", Title: "archived busy", ArchivedAt: &archivedAt},
+		Runs:   []domain.Run{{ID: "run_arch", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(8*time.Second))
+
+	deletedBusyID := upsert(domain.ThreadProjection{
+		Thread: domain.AppThread{ID: "thr_deleted_busy", Title: "deleted busy", DeletedAt: &deletedAt},
+		Runs:   []domain.Run{{ID: "run_del", Ordinal: 1, Status: domain.RunStatusRunning}},
+	}, now.Add(9*time.Second))
+
+	listIDs := func(filter ThreadListFilter) []domain.ThreadID {
+		t.Helper()
+		shells, err := s.Projections().ListShells(ctx, filter)
+		if err != nil {
+			t.Fatalf("ListShells(%+v): %v", filter, err)
+		}
+		ids := make([]domain.ThreadID, len(shells))
+		for i, sh := range shells {
+			ids[i] = sh.ID
+		}
+		return ids
+	}
+
+	if got, want := listIDs(ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true}),
+		[]domain.ThreadID{archivedBusyID, subagentBusyID, nativeID, taskID, queuedID, activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("drain busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{Busy: true, IncludeSubagents: true, Limit: 1}),
+		[]domain.ThreadID{subagentBusyID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("keep-awake busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{Busy: true}),
+		[]domain.ThreadID{nativeID, taskID, queuedID, activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("default busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{IncludeArchived: true, IncludeDeleted: true, IncludeSubagents: true, Busy: true}),
+		[]domain.ThreadID{deletedBusyID, archivedBusyID, subagentBusyID, nativeID, taskID, queuedID, activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("include-deleted busy filter = %v, want %v", got, want)
+	}
+
+	if got, want := listIDs(ThreadListFilter{ThreadID: activeID, Busy: true}), []domain.ThreadID{activeID}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("busy + ThreadID(active) = %v, want %v", got, want)
+	}
+	if got := listIDs(ThreadListFilter{ThreadID: idleID, Busy: true}); len(got) != 0 {
+		t.Fatalf("busy + ThreadID(idle) = %v, want empty", got)
+	}
+	if got := listIDs(ThreadListFilter{ThreadID: heldOnlyID, Busy: true}); len(got) != 0 {
+		t.Fatalf("busy + ThreadID(heldOnly) = %v, want empty", got)
+	}
+
+	activeProj.Runs[0].Status = domain.RunStatusCompleted
+	upsert(activeProj, now.Add(10*time.Second))
+	if got := listIDs(ThreadListFilter{ThreadID: activeID, Busy: true}); len(got) != 0 {
+		t.Fatalf("busy after transition to idle = %v, want empty", got)
+	}
+
+	for _, tc := range []struct {
+		name   string
+		filter ThreadListFilter
+	}{
+		{
+			name:   "drain_pending_work",
+			filter: ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true},
+		},
+		{
+			name:   "sync_keep_awake",
+			filter: ThreadListFilter{Busy: true, IncludeSubagents: true, Limit: 1},
+		},
+	} {
+		query, args := tc.filter.selectThreads("shell_json")
+		planLines, err := queryRows(
+			ctx, s.DB(), "explain busy shells query "+tc.name,
+			func(r rowScanner) (string, error) {
+				var id, parent, notused int
+				var detail string
+				return detail, r.Scan(&id, &parent, &notused, &detail)
+			},
+			"EXPLAIN QUERY PLAN "+query,
+			args...,
+		)
+		if err != nil {
+			t.Fatalf("EXPLAIN QUERY PLAN (%s): %v", tc.name, err)
+		}
+		planText := strings.Join(planLines, "\n")
+		if !strings.Contains(planText, "USING INDEX idx_projections_busy") {
+			t.Fatalf("%s: expected query plan to use idx_projections_busy, got:\n%s", tc.name, planText)
+		}
+		if strings.Contains(planText, "SCAN thread_projections\n") || planText == "SCAN thread_projections" {
+			t.Fatalf("%s: expected query plan to avoid full table scan, got:\n%s", tc.name, planText)
+		}
+		if strings.Contains(planText, "TEMP B-TREE") {
+			t.Fatalf("%s: expected query plan to avoid temporary B-tree, got:\n%s", tc.name, planText)
+		}
+	}
+}
+
 func makeTraceTestProjection(
 	projectID domain.ProjectID,
 	threadID domain.ThreadID,
@@ -5172,6 +5884,356 @@ func BenchmarkTraceSummaryStore(b *testing.B) {
 			}
 			if len(rows) != numThreads {
 				b.Fatalf("len = %d, want %d", len(rows), numThreads)
+			}
+		}
+	})
+}
+
+func TestSearchDocsIndexesAllBlockTypesCapsPayloadAndBackfills(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := t.TempDir() + "/xocode.db"
+	s, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	now := time.Now().UTC()
+	pid := domain.NewProjectID()
+	tid := domain.NewThreadID()
+	runID := domain.NewRunID()
+
+	hugeTail := strings.Repeat("A", maxSearchDocBlockBytes+2048) + "BEYOND_CAP_TOKEN"
+	proj := domain.ThreadProjection{
+		Thread: domain.AppThread{
+			ID:        tid,
+			ProjectID: pid,
+			Title:     "Full Block FTS5",
+			CreatedAt: now,
+			UpdatedAt: now,
+		},
+		Runs: []domain.Run{
+			{ID: runID, ThreadID: tid, Status: domain.RunStatusCompleted, RequestedAt: now, StartedAt: &now},
+		},
+		Messages: []domain.ConversationMessage{
+			{ID: "msg_user", ThreadID: tid, RunID: &runID, Role: domain.MessageRoleUser, Text: "Please inspect the logs", CreatedAt: now},
+			{ID: "msg_streaming", ThreadID: tid, RunID: &runID, Role: domain.MessageRoleAssistant, Text: "PARTIAL_STREAM_SECRET", Streaming: true, CreatedAt: now},
+		},
+		TurnItems: []domain.TurnItem{
+			{ID: "item_tool", Type: domain.TurnItemDynamicTool, ThreadID: tid, RunID: &runID, Ordinal: 1, Status: domain.TurnItemStatusCompleted, ToolName: "fetch_metrics", Output: "tool_unique_token_91", UpdatedAt: now},
+			{ID: "item_explored", Type: domain.TurnItemFileSearch, ThreadID: tid, RunID: &runID, Ordinal: 2, Status: domain.TurnItemStatusCompleted, ToolName: "Grep", Pattern: "find_me_pattern", FileResults: []domain.FileSearchResult{{FileName: "pkg/a.go", Line: 12, Preview: "explored_preview_token_92"}}, UpdatedAt: now},
+			{ID: "item_shell", Type: domain.TurnItemCommandExecution, ThreadID: tid, RunID: &runID, Ordinal: 3, Status: domain.TurnItemStatusCompleted, Command: "go test ./...", Output: "shell_output_token_93\n" + hugeTail, UpdatedAt: now},
+			{ID: "item_plan", Type: domain.TurnItemProposedPlan, ThreadID: tid, RunID: &runID, Ordinal: 4, Status: domain.TurnItemStatusCompleted, Title: "Migration Plan", Markdown: "plan_markdown_token_94", UpdatedAt: now},
+			{ID: "item_todos", Type: domain.TurnItemTodoList, ThreadID: tid, RunID: &runID, Ordinal: 5, Status: domain.TurnItemStatusCompleted, Steps: []domain.PlanStep{{Text: "todos_step_token_95", Status: "pending"}}, UpdatedAt: now},
+			{ID: "item_subagent", Type: domain.TurnItemSubagent, ThreadID: tid, RunID: &runID, Ordinal: 6, Status: domain.TurnItemStatusCompleted, Title: "Investigator", Prompt: "Check DB", Result: "subagent_result_token_96", UpdatedAt: now},
+			{ID: "item_running_shell", Type: domain.TurnItemCommandExecution, ThreadID: tid, RunID: &runID, Ordinal: 7, Status: domain.TurnItemStatusRunning, Command: "tail -f", Output: "RUNNING_UNFINALIZED_TOKEN", UpdatedAt: now},
+		},
+		UpdatedAt: now,
+	}
+	if err := s.Projections().Upsert(ctx, proj, 1); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+
+	assertFound := func(storeRef *Store, needle, wantID, wantSource string) {
+		t.Helper()
+		rows, err := storeRef.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+			ThreadListFilter: ThreadListFilter{ThreadID: tid},
+			Needle:           strings.ToLower(needle),
+			Limit:            10,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", needle, err)
+		}
+		if len(rows) != 1 || string(rows[0].MessageID) != wantID || rows[0].Source != wantSource {
+			t.Fatalf("SearchMessages(%q) = %+v, want item=%s source=%s", needle, rows, wantID, wantSource)
+		}
+	}
+	assertAbsent := func(storeRef *Store, needle string) {
+		t.Helper()
+		rows, err := storeRef.ThreadSearch().SearchMessages(ctx, MessageSearchFilter{
+			ThreadListFilter: ThreadListFilter{ThreadID: tid},
+			Needle:           strings.ToLower(needle),
+			Limit:            10,
+		})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", needle, err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("expected %q to be absent from FTS5 index, got %+v", needle, rows)
+		}
+	}
+
+	assertFound(s, "tool_unique_token_91", "item_tool", "tool")
+	assertFound(s, "explored_preview_token_92", "item_explored", "explored")
+	assertFound(s, "shell_output_token_93", "item_shell", "shell")
+	assertFound(s, "plan_markdown_token_94", "item_plan", "plan")
+	assertFound(s, "todos_step_token_95", "item_todos", "todos")
+	assertFound(s, "subagent_result_token_96", "item_subagent", "subagent")
+	assertAbsent(s, "partial_stream_secret")
+	assertAbsent(s, "running_unfinalized_token")
+	assertAbsent(s, "beyond_cap_token")
+
+	var shellDocBytes int
+	if err := s.DB().QueryRowContext(ctx,
+		"SELECT LENGTH(CAST(text AS BLOB)) FROM thread_search_docs WHERE thread_id = ? AND item_id = 'item_shell'",
+		string(tid),
+	).Scan(&shellDocBytes); err != nil {
+		t.Fatalf("query shell doc bytes: %v", err)
+	}
+	if shellDocBytes > maxSearchDocBlockBytes {
+		t.Fatalf("shell doc byte length = %d, exceeds cap %d", shellDocBytes, maxSearchDocBlockBytes)
+	}
+
+	// Simulate a pre-v25 database: clear thread_search_docs and roll back schema_migrations to v24,
+	// then reopen to verify forward migration v25 backfills all block types without losing data.
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM thread_search_docs"); err != nil {
+		t.Fatalf("clear thread_search_docs: %v", err)
+	}
+	if _, err := s.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 25"); err != nil {
+		t.Fatalf("delete schema_migrations >= 25: %v", err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen after simulated v24: %v", err)
+	}
+	defer func() { _ = reopened.Close() }()
+
+	assertFound(reopened, "tool_unique_token_91", "item_tool", "tool")
+	assertFound(reopened, "explored_preview_token_92", "item_explored", "explored")
+	assertFound(reopened, "shell_output_token_93", "item_shell", "shell")
+	assertFound(reopened, "plan_markdown_token_94", "item_plan", "plan")
+	assertFound(reopened, "todos_step_token_95", "item_todos", "todos")
+	assertFound(reopened, "subagent_result_token_96", "item_subagent", "subagent")
+}
+
+func TestProjectionStoreGetMany(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTestStore(t)
+
+	empty, err := s.Projections().GetMany(ctx, nil)
+	if err != nil {
+		t.Fatalf("GetMany(nil): %v", err)
+	}
+	if len(empty) != 0 {
+		t.Fatalf("GetMany(nil) len = %d, want 0", len(empty))
+	}
+
+	blankOnly, err := s.Projections().GetMany(ctx, []domain.ThreadID{"", ""})
+	if err != nil {
+		t.Fatalf("GetMany(blank): %v", err)
+	}
+	if len(blankOnly) != 0 {
+		t.Fatalf("GetMany(blank) len = %d, want 0", len(blankOnly))
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	pid := domain.NewProjectID()
+	makeProj := func(id domain.ThreadID, title string) domain.ThreadProjection {
+		return domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 id,
+				ProjectID:          pid,
+				Title:              title,
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+				RuntimeMode:        domain.RuntimeModeApprovalRequired,
+				InteractionMode:    domain.InteractionModeDefault,
+				Lineage:            domain.ThreadLineage{RootThreadID: id},
+				CreatedAt:          now,
+				UpdatedAt:          now,
+			},
+			UpdatedAt: now,
+		}
+	}
+
+	storedIDs := make([]domain.ThreadID, 0, 5)
+	for i := range 5 {
+		id := domain.NewThreadID()
+		storedIDs = append(storedIDs, id)
+		if err := s.Projections().Upsert(ctx, makeProj(id, fmt.Sprintf("Thread %d", i)), int64(i+1)); err != nil {
+			t.Fatalf("Upsert %d: %v", i, err)
+		}
+	}
+
+	missingID := domain.NewThreadID()
+	input := []domain.ThreadID{storedIDs[2], missingID, storedIDs[0], "", storedIDs[2]}
+	origInput := append([]domain.ThreadID(nil), input...)
+
+	got, err := s.Projections().GetMany(ctx, input)
+	if err != nil {
+		t.Fatalf("GetMany: %v", err)
+	}
+	if !reflect.DeepEqual(input, origInput) {
+		t.Fatalf("GetMany mutated input slice: got %v, want %v", input, origInput)
+	}
+	if len(got) != 2 {
+		t.Fatalf("GetMany len = %d, want 2", len(got))
+	}
+	if got[storedIDs[0]].Thread.Title != "Thread 0" || got[storedIDs[2]].Thread.Title != "Thread 2" {
+		t.Fatalf("unexpected projections returned: %+v", got)
+	}
+	if _, ok := got[missingID]; ok {
+		t.Fatalf("GetMany unexpectedly returned missing id %s", missingID)
+	}
+
+	largeIDs := make([]domain.ThreadID, 0, projectionLookupChunkSize+150)
+	largeIDs = append(largeIDs, storedIDs[0], storedIDs[1])
+	for range projectionLookupChunkSize + 100 {
+		largeIDs = append(largeIDs, domain.NewThreadID())
+	}
+	largeIDs = append(largeIDs, storedIDs[3], storedIDs[4], "")
+
+	gotLarge, err := s.Projections().GetMany(ctx, largeIDs)
+	if err != nil {
+		t.Fatalf("GetMany large: %v", err)
+	}
+	if len(gotLarge) != 4 {
+		t.Fatalf("GetMany large len = %d, want 4", len(gotLarge))
+	}
+	for _, idx := range []int{0, 1, 3, 4} {
+		proj, ok := gotLarge[storedIDs[idx]]
+		if !ok {
+			t.Fatalf("GetMany large missing %s", storedIDs[idx])
+		}
+		wantTitle := fmt.Sprintf("Thread %d", idx)
+		if proj.Thread.Title != wantTitle {
+			t.Fatalf("GetMany large[%s].Title = %q, want %q", storedIDs[idx], proj.Thread.Title, wantTitle)
+		}
+	}
+
+	planLines, err := queryRows(
+		ctx, s.DB(), "explain projection get many",
+		func(r rowScanner) (string, error) {
+			var id, parent, notused int
+			var detail string
+			return detail, r.Scan(&id, &parent, &notused, &detail)
+		},
+		"EXPLAIN QUERY PLAN "+projectionsByThreadIDsQuery(3),
+		string(storedIDs[0]), string(storedIDs[1]), string(storedIDs[2]),
+	)
+	if err != nil {
+		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "SEARCH thread_projections USING INDEX sqlite_autoindex_thread_projections_1") ||
+		strings.Contains(plan, "SCAN ") {
+		t.Fatalf("unexpected query plan for GetMany:\n%s", plan)
+	}
+}
+
+func BenchmarkListShellsBusy(b *testing.B) {
+	ctx := context.Background()
+	s, err := Open(ctx, filepath.Join(b.TempDir(), "bench.db"))
+	if err != nil {
+		b.Fatalf("Open: %v", err)
+	}
+	b.Cleanup(func() { _ = s.Close() })
+
+	const (
+		idleCount = 10_000
+		busyCount = 5
+	)
+	pid := domain.ProjectID("proj_busy_bench")
+	anchor := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	err = s.WithTx(ctx, func(tx *Tx) error {
+		ps := tx.Projections()
+		for i := range idleCount {
+			tid := domain.ThreadID(fmt.Sprintf("thr_idle_%05d", i))
+			ts := anchor.Add(-time.Duration(idleCount-i) * time.Second)
+			proj := domain.ThreadProjection{
+				Thread: domain.AppThread{
+					ID:                 tid,
+					ProjectID:          pid,
+					Title:              "idle",
+					ProviderInstanceID: "mock",
+					Lineage:            domain.ThreadLineage{RootThreadID: tid},
+					CreatedAt:          ts,
+					UpdatedAt:          ts,
+				},
+				Runs: []domain.Run{{
+					ID:          domain.RunID(fmt.Sprintf("run_idle_%05d", i)),
+					ThreadID:    tid,
+					Ordinal:     1,
+					Status:      domain.RunStatusCompleted,
+					RequestedAt: ts,
+				}},
+				UpdatedAt: ts,
+			}
+			if err := ps.UpsertWithSearchSync(ctx, proj, 1, SearchSyncPlan{
+				Mode:            SearchSyncSkip,
+				SkipWorktrees:   true,
+				SkipAttachments: true,
+			}); err != nil {
+				return err
+			}
+		}
+		for i := range busyCount {
+			tid := domain.ThreadID(fmt.Sprintf("thr_busy_%02d", i))
+			ts := anchor.Add(time.Duration(i+1) * time.Second)
+			proj := domain.ThreadProjection{
+				Thread: domain.AppThread{
+					ID:                 tid,
+					ProjectID:          pid,
+					Title:              "busy",
+					ProviderInstanceID: "mock",
+					Lineage:            domain.ThreadLineage{RootThreadID: tid},
+					CreatedAt:          ts,
+					UpdatedAt:          ts,
+				},
+				Runs: []domain.Run{{
+					ID:          domain.RunID(fmt.Sprintf("run_busy_%02d", i)),
+					ThreadID:    tid,
+					Ordinal:     1,
+					Status:      domain.RunStatusRunning,
+					RequestedAt: ts,
+				}},
+				UpdatedAt: ts,
+			}
+			if err := ps.UpsertWithSearchSync(ctx, proj, 1, SearchSyncPlan{
+				Mode:            SearchSyncSkip,
+				SkipWorktrees:   true,
+				SkipAttachments: true,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		b.Fatalf("seed projections: %v", err)
+	}
+
+	b.Run("DrainPendingWork", func(b *testing.B) {
+		filter := ThreadListFilter{IncludeArchived: true, IncludeSubagents: true, Busy: true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			shells, err := s.Projections().ListShells(ctx, filter)
+			if err != nil {
+				b.Fatalf("ListShells: %v", err)
+			}
+			if len(shells) != busyCount {
+				b.Fatalf("len = %d, want %d", len(shells), busyCount)
+			}
+		}
+	})
+
+	b.Run("SyncKeepAwake", func(b *testing.B) {
+		filter := ThreadListFilter{Busy: true, IncludeSubagents: true, Limit: 1}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			shells, err := s.Projections().ListShells(ctx, filter)
+			if err != nil {
+				b.Fatalf("ListShells: %v", err)
+			}
+			if len(shells) != 1 {
+				b.Fatalf("len = %d, want 1", len(shells))
 			}
 		}
 	})

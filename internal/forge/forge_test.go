@@ -1514,3 +1514,120 @@ exit 1
 		t.Fatalf("gh repo view invocations = %d, want 2", got)
 	}
 }
+
+func TestGitHubClientMergePRUsesMatchHeadCommitWithoutPreMergeRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake gh")
+	}
+	t.Parallel()
+
+	target := PullRequestIdentity{
+		Host:       "github.com",
+		Repository: "team/app",
+		Number:     12,
+		URL:        "https://github.com/team/app/pull/12",
+	}
+
+	t.Run("runs only gh pr merge with --match-head-commit and zero pr view calls", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "gh.log")
+		bin := filepath.Join(dir, "gh")
+		script := `#!/bin/sh
+echo "$*" >> "` + logFile + `"
+if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+  echo "unexpected pr view before merge" >&2
+  exit 1
+fi
+if [ "$1" = "pr" ] && [ "$2" = "merge" ]; then
+  exit 0
+fi
+exit 1
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		client := &GitHubClient{Binary: bin}
+		_, state, err := client.MergePR(t.Context(), MergePRInput{
+			Cwd:             dir,
+			Target:          target,
+			ExpectedHeadSHA: "abc123",
+			Method:          "squash",
+		})
+		if err != nil {
+			t.Fatalf("MergePR failed: %v", err)
+		}
+		if state == nil || *state != "merged" {
+			t.Fatalf("state = %v, want merged", state)
+		}
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("expected exactly 1 gh invocation, got %d:\n%s", len(lines), raw)
+		}
+		if !strings.Contains(lines[0], "pr merge https://github.com/team/app/pull/12 --match-head-commit abc123 --squash") {
+			t.Fatalf("unexpected gh invocation: %q", lines[0])
+		}
+	})
+
+	t.Run("maps GitHub head-commit mismatch to clear stale-head error", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "gh.log")
+		bin := filepath.Join(dir, "gh")
+		script := `#!/bin/sh
+echo "$*" >> "` + logFile + `"
+echo "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" >&2
+exit 1
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		client := &GitHubClient{Binary: bin}
+		_, _, err := client.MergePR(t.Context(), MergePRInput{
+			Cwd:             dir,
+			Target:          target,
+			ExpectedHeadSHA: "abc123",
+			Method:          "squash",
+		})
+		if err == nil || !strings.Contains(err.Error(), "PR head moved from abc123") {
+			t.Fatalf("expected mapped stale-head error, got %v", err)
+		}
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "pr view") {
+			t.Fatalf("expected zero pr view calls, got:\n%s", raw)
+		}
+	})
+
+	t.Run("does not misclassify unrelated merge errors as stale head", func(t *testing.T) {
+		t.Parallel()
+		dir := t.TempDir()
+		bin := filepath.Join(dir, "gh")
+		script := `#!/bin/sh
+echo "required status check ci/test failed" >&2
+exit 1
+`
+		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		client := &GitHubClient{Binary: bin}
+		_, _, err := client.MergePR(t.Context(), MergePRInput{
+			Cwd:             dir,
+			Target:          target,
+			ExpectedHeadSHA: "abc123",
+			Method:          "squash",
+		})
+		if err == nil || !strings.Contains(err.Error(), "ci/test") {
+			t.Fatalf("expected ci/test error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "PR head moved") {
+			t.Fatalf("unrelated merge error was misclassified as stale head: %v", err)
+		}
+	})
+}

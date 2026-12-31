@@ -109,6 +109,14 @@ type ThreadBackgroundWaitsUpdatedPayload struct {
 	BackgroundWaits []domain.BackgroundWaitTask `json:"backgroundWaits,omitempty"`
 }
 
+type ThreadCancelledBackgroundWorkUpdatedPayload struct {
+	Items []domain.CancelledBackgroundWork `json:"items,omitempty"`
+}
+
+type ThreadContinuationChainUpdatedPayload struct {
+	Chain *domain.ContinuationChain `json:"chain,omitempty"`
+}
+
 type ThreadPullRequestsUpdatedPayload struct {
 	PullRequests []domain.ThreadLinkedPullRequest `json:"pullRequests,omitempty"`
 }
@@ -209,8 +217,80 @@ func decodePayload[T any](ev domain.DomainEvent) (T, error) {
 	return out, nil
 }
 
-func decodeAndUpsert[T any, ID comparable](ev domain.DomainEvent, items *[]T, id func(T) ID) error {
-	return applyPayload(ev, func(item T) { upsertByID(items, item, id) })
+func resolvePayload[T any](ev domain.DomainEvent, payload any) (T, error) {
+	if payload != nil {
+		switch v := payload.(type) {
+		case T:
+			return v, nil
+		case *T:
+			if v != nil {
+				return *v, nil
+			}
+		}
+	}
+	return decodePayload[T](ev)
+}
+
+func applyAndUpsert[T any, ID comparable](ev domain.DomainEvent, payload any, items *[]T, id func(T) ID) error {
+	return applyEventPayload(ev, payload, func(item T) { upsertByID(items, item, id) })
+}
+
+func resolveMessageUpdatedPayload(ev domain.DomainEvent, payload any) (MessageUpdatedPayload, error) {
+	if payload != nil {
+		switch v := payload.(type) {
+		case MessageUpdatedPayload:
+			return v, nil
+		case *MessageUpdatedPayload:
+			if v != nil {
+				return *v, nil
+			}
+		case domain.ConversationMessage:
+			return MessageUpdatedPayload{Message: v}, nil
+		case *domain.ConversationMessage:
+			if v != nil {
+				return MessageUpdatedPayload{Message: *v}, nil
+			}
+		}
+	}
+	p, err := decodePayload[MessageUpdatedPayload](ev)
+	if err != nil {
+		return MessageUpdatedPayload{}, err
+	}
+	if p.Message.ID == "" {
+		if direct, derr := decodePayload[domain.ConversationMessage](ev); derr == nil && direct.ID != "" {
+			p.Message = direct
+		}
+	}
+	return p, nil
+}
+
+func resolveTurnItemUpdatedPayload(ev domain.DomainEvent, payload any) (TurnItemUpdatedPayload, error) {
+	if payload != nil {
+		switch v := payload.(type) {
+		case TurnItemUpdatedPayload:
+			return v, nil
+		case *TurnItemUpdatedPayload:
+			if v != nil {
+				return *v, nil
+			}
+		case domain.TurnItem:
+			return TurnItemUpdatedPayload{Item: v}, nil
+		case *domain.TurnItem:
+			if v != nil {
+				return TurnItemUpdatedPayload{Item: *v}, nil
+			}
+		}
+	}
+	p, err := decodePayload[TurnItemUpdatedPayload](ev)
+	if err != nil {
+		return TurnItemUpdatedPayload{}, err
+	}
+	if p.Item.ID == "" {
+		if direct, derr := decodePayload[domain.TurnItem](ev); derr == nil && direct.ID != "" {
+			p.Item = direct
+		}
+	}
+	return p, nil
 }
 
 func resolveEventTime(ts, fallback time.Time) time.Time {
@@ -239,15 +319,19 @@ func toSet[T comparable](items []T) map[T]struct{} {
 	return out
 }
 
-func applyPayload[T any](ev domain.DomainEvent, apply func(T)) error {
-	payload, err := decodePayload[T](ev)
+func applyEventPayload[T any](ev domain.DomainEvent, payload any, apply func(T)) error {
+	resolved, err := resolvePayload[T](ev, payload)
 	if err == nil {
-		apply(payload)
+		apply(resolved)
 	}
 	return err
 }
 
 func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
+	return applyEvent(proj, ev, nil)
+}
+
+func applyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent, payload any) error {
 	if proj == nil {
 		return fmt.Errorf("apply event: nil projection")
 	}
@@ -255,13 +339,13 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 	var err error
 	switch ev.Type {
 	case domain.EventThreadCreated:
-		err = applyPayload(ev, func(thread domain.AppThread) {
+		err = applyEventPayload(ev, payload, func(thread domain.AppThread) {
 			thread.Lineage.RootThreadID = cmp.Or(thread.Lineage.RootThreadID, thread.ID)
 			proj.Thread = thread
 		})
 
 	case domain.EventThreadArchived:
-		err = applyPayload(ev, func(p ThreadArchivedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadArchivedPayload) {
 			ts := resolveEventTime(p.ArchivedAt, ev.OccurredAt)
 			proj.Thread.ArchivedAt = &ts
 			proj.Thread.ManualOrder = 0
@@ -273,14 +357,14 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadDeleted:
-		err = applyPayload(ev, func(p ThreadDeletedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadDeletedPayload) {
 			ts := resolveEventTime(p.DeletedAt, ev.OccurredAt)
 			proj.Thread.DeletedAt = &ts
 			proj.Thread.UpdatedAt = ts
 		})
 
 	case domain.EventThreadMetadataUpdated:
-		err = applyPayload(ev, func(p ThreadMetadataUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadMetadataUpdatedPayload) {
 			staleCPs := toSet(p.StaleCheckpointIDs)
 			for i := range proj.Checkpoints {
 				if _, ok := staleCPs[proj.Checkpoints[i].ID]; ok {
@@ -318,7 +402,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventThreadGroupUpdated:
-		err = applyPayload(ev, func(p ThreadGroupUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadGroupUpdatedPayload) {
 			if p.Group == nil {
 				proj.Thread.Group = nil
 			} else {
@@ -329,18 +413,18 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventThreadTitleGenerated:
-		err = applyPayload(ev, func(p ThreadTitleGeneratedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadTitleGeneratedPayload) {
 			proj.Thread.Title = p.Title
 			proj.Thread.GenerateTitle = false
 		})
 
 	case domain.EventThreadBranchSynced:
-		err = applyPayload(ev, func(p ThreadBranchSyncedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadBranchSyncedPayload) {
 			proj.Thread.Branch = p.Branch
 		})
 
 	case domain.EventThreadPinnedUpdated:
-		err = applyPayload(ev, func(p ThreadPinnedUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadPinnedUpdatedPayload) {
 			proj.Thread.PinnedAt = optionalEventTime(p.Pinned, p.PinnedAt, ev.OccurredAt)
 			if p.Pinned {
 				proj.Thread.SettledAt = nil
@@ -352,12 +436,12 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventThreadOrderUpdated:
-		err = applyPayload(ev, func(p ThreadOrderUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadOrderUpdatedPayload) {
 			proj.Thread.ManualOrder = p.Order
 		})
 
 	case domain.EventThreadSettledUpdated:
-		err = applyPayload(ev, func(p ThreadSettledUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadSettledUpdatedPayload) {
 			proj.Thread.SettledAt = optionalEventTime(p.Settled, p.SettledAt, ev.OccurredAt)
 			if p.Settled {
 				proj.Thread.PinnedAt = nil
@@ -368,13 +452,13 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventThreadAutoSettleUpdated:
-		err = applyPayload(ev, func(p ThreadAutoSettleUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadAutoSettleUpdatedPayload) {
 			proj.Thread.AutoSettleDisabledAt = optionalEventTime(p.Disabled, p.DisabledAt, ev.OccurredAt)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadReadMarked:
-		err = applyPayload(ev, func(p ThreadReadMarkedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadReadMarkedPayload) {
 			ts := resolveEventTime(p.ReadAt, ev.OccurredAt)
 			proj.Thread.LastReadAt = &ts
 			proj.Thread.ExplicitUnread = false
@@ -386,73 +470,85 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventThreadPendingSettleUpdated:
-		err = applyPayload(ev, func(p ThreadPendingSettleUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadPendingSettleUpdatedPayload) {
 			proj.Thread.PendingSettle = p.PendingSettle
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadSnoozedUpdated:
-		err = applyPayload(ev, func(p ThreadSnoozedUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadSnoozedUpdatedPayload) {
 			proj.Thread.SnoozedUntil = p.SnoozedUntil
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadTagsUpdated:
-		err = applyPayload(ev, func(p ThreadTagsUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadTagsUpdatedPayload) {
 			proj.Thread.Tags = domain.SanitizeStoredThreadTags(p.Tags)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadToolOverridesUpdated:
-		err = applyPayload(ev, func(p ThreadToolOverridesUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadToolOverridesUpdatedPayload) {
 			proj.Thread.ToolOverrides = p.ToolOverrides
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadGoalUpdated:
-		err = applyPayload(ev, func(p ThreadGoalUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadGoalUpdatedPayload) {
 			proj.Thread.Goal = clonePtr(p.Goal)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadAdditionalDirsUpdated:
-		err = applyPayload(ev, func(p ThreadAdditionalDirsUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadAdditionalDirsUpdatedPayload) {
 			proj.Thread.AdditionalDirs = slices.Clone(p.AdditionalDirs)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadBackgroundWaitsUpdated:
-		err = applyPayload(ev, func(p ThreadBackgroundWaitsUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadBackgroundWaitsUpdatedPayload) {
 			proj.Thread.BackgroundWaits = slices.Clone(p.BackgroundWaits)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
+	case domain.EventThreadCancelledBackgroundWorkUpdated:
+		err = applyEventPayload(ev, payload, func(p ThreadCancelledBackgroundWorkUpdatedPayload) {
+			proj.Thread.CancelledBackgroundWork = slices.Clone(p.Items)
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
+	case domain.EventThreadContinuationChainUpdated:
+		err = applyEventPayload(ev, payload, func(p ThreadContinuationChainUpdatedPayload) {
+			proj.Thread.ContinuationChain = cloneContinuationChain(p.Chain)
+			proj.Thread.UpdatedAt = ev.OccurredAt
+		})
+
 	case domain.EventThreadPullRequestsUpdated:
-		err = applyPayload(ev, func(p ThreadPullRequestsUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadPullRequestsUpdatedPayload) {
 			proj.Thread.LinkedPullRequests = slices.Clone(p.PullRequests)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadIssuesUpdated:
-		err = applyPayload(ev, func(p ThreadIssuesUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadIssuesUpdatedPayload) {
 			proj.Thread.LinkedIssues = slices.Clone(p.Issues)
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadRuntimeModeUpdated:
-		err = applyPayload(ev, func(p ThreadRuntimeModeUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadRuntimeModeUpdatedPayload) {
 			proj.Thread.RuntimeMode = p.RuntimeMode
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadInteractionModeUpdated:
-		err = applyPayload(ev, func(p ThreadInteractionModeUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadInteractionModeUpdatedPayload) {
 			proj.Thread.InteractionMode = p.InteractionMode
 			proj.Thread.UpdatedAt = ev.OccurredAt
 		})
 
 	case domain.EventThreadModelSelectionUpdated:
-		err = applyPayload(ev, func(p ThreadModelSelectionUpdatedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadModelSelectionUpdatedPayload) {
 			proj.Thread.ModelSelection = p.ModelSelection
 			if p.ModelSelection.InstanceID != "" {
 				proj.Thread.ProviderInstanceID = p.ModelSelection.InstanceID
@@ -461,7 +557,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventThreadProviderSwitched:
-		err = applyPayload(ev, func(p ThreadProviderSwitchedPayload) {
+		err = applyEventPayload(ev, payload, func(p ThreadProviderSwitchedPayload) {
 			proj.Thread.ProviderInstanceID = p.ProviderInstanceID
 			proj.Thread.ModelSelection = p.ModelSelection
 			if p.ClearActiveThread {
@@ -473,7 +569,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventRunCreated, domain.EventRunUpdated:
-		err = applyPayload(ev, func(run domain.Run) {
+		err = applyEventPayload(ev, payload, func(run domain.Run) {
 			if proj.Thread.SnoozedUntil != nil && run.Status == domain.RunStatusFailed {
 				if prev := findRun(proj, run.ID); prev == nil || prev.Status != domain.RunStatusFailed {
 					proj.Thread.SnoozedUntil = nil
@@ -487,7 +583,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventRunOutputSubmitted:
-		err = applyPayload(ev, func(p RunOutputSubmittedPayload) {
+		err = applyEventPayload(ev, payload, func(p RunOutputSubmittedPayload) {
 			if i := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == p.RunID }); i >= 0 {
 				out := p.Output
 				proj.Runs[i].Output = &out
@@ -495,19 +591,19 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventRunAttemptCreated, domain.EventRunAttemptUpdated:
-		err = decodeAndUpsert(ev, &proj.Attempts, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID })
+		err = applyAndUpsert(ev, payload, &proj.Attempts, func(a domain.RunAttempt) domain.RunAttemptID { return a.ID })
 
 	case domain.EventNodeUpdated:
-		err = decodeAndUpsert(ev, &proj.Nodes, func(n domain.ExecutionNode) domain.NodeID { return n.ID })
+		err = applyAndUpsert(ev, payload, &proj.Nodes, func(n domain.ExecutionNode) domain.NodeID { return n.ID })
 
 	case domain.EventSubagentUpdated:
-		err = decodeAndUpsert(ev, &proj.Subagents, func(s domain.Subagent) domain.NodeID { return s.ID })
+		err = applyAndUpsert(ev, payload, &proj.Subagents, func(s domain.Subagent) domain.NodeID { return s.ID })
 
 	case domain.EventProviderSessionAttached, domain.EventProviderSessionUpdated:
-		err = decodeAndUpsert(ev, &proj.ProviderSessions, func(s domain.ProviderSession) domain.ProviderSessionID { return s.ID })
+		err = applyAndUpsert(ev, payload, &proj.ProviderSessions, func(s domain.ProviderSession) domain.ProviderSessionID { return s.ID })
 
 	case domain.EventProviderSessionDetached:
-		err = applyPayload(ev, func(det domain.ProviderSessionDetached) {
+		err = applyEventPayload(ev, payload, func(det domain.ProviderSessionDetached) {
 			if i := slices.IndexFunc(proj.ProviderSessions, func(s domain.ProviderSession) bool { return s.ID == det.ProviderSessionID }); i >= 0 {
 				proj.ProviderSessions[i].Status = domain.ProviderSessionStopped
 				proj.ProviderSessions[i].UpdatedAt = det.DetachedAt
@@ -516,7 +612,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventProviderThreadUpdated:
-		err = applyPayload(ev, func(pt domain.ProviderThread) {
+		err = applyEventPayload(ev, payload, func(pt domain.ProviderThread) {
 			if known := findProviderThread(proj, pt.ID); known != nil {
 				pt.ScheduledSession = known.ScheduledSession
 				if known.Status == domain.ProviderThreadClosed {
@@ -540,10 +636,10 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventProviderTurnUpdated:
-		err = decodeAndUpsert(ev, &proj.ProviderTurns, func(t domain.ProviderTurn) domain.ProviderTurnID { return t.ID })
+		err = applyAndUpsert(ev, payload, &proj.ProviderTurns, func(t domain.ProviderTurn) domain.ProviderTurnID { return t.ID })
 
 	case domain.EventRuntimeRequestUpdated:
-		err = applyPayload(ev, func(req domain.RuntimeRequest) {
+		err = applyEventPayload(ev, payload, func(req domain.RuntimeRequest) {
 			if proj.Thread.SnoozedUntil != nil && req.Status == domain.RuntimeRequestPending && !slices.ContainsFunc(proj.RuntimeRequests, func(prev domain.RuntimeRequest) bool {
 				return prev.ID == req.ID && prev.Status == domain.RuntimeRequestPending
 			}) {
@@ -556,39 +652,33 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventMessageUpdated:
-		err = applyPayload(ev, func(p MessageUpdatedPayload) {
-			if p.Message.ID == "" {
-				if direct, derr := decodePayload[domain.ConversationMessage](ev); derr == nil && direct.ID != "" {
-					p.Message = direct
-				}
-			}
+		var p MessageUpdatedPayload
+		p, err = resolveMessageUpdatedPayload(ev, payload)
+		if err == nil {
 			upsertMessage(proj, p.Message, p.AppendDelta)
 			if p.Message.Role == domain.MessageRoleUser {
 				proj.Thread.SettledAt = nil
 			}
-		})
+		}
 
 	case domain.EventTurnItemUpdated:
-		err = applyPayload(ev, func(p TurnItemUpdatedPayload) {
-			if p.Item.ID == "" {
-				if direct, derr := decodePayload[domain.TurnItem](ev); derr == nil && direct.ID != "" {
-					p.Item = direct
-				}
-			}
+		var p TurnItemUpdatedPayload
+		p, err = resolveTurnItemUpdatedPayload(ev, payload)
+		if err == nil {
 			upsertTurnItem(proj, p.Item, p.AppendTextDelta, p.AppendOutputDelta, ev.OccurredAt)
 			if p.Item.Type == domain.TurnItemError {
 				proj.Thread.SettledAt = nil
 			}
-		})
+		}
 
 	case domain.EventPlanUpdated:
-		err = decodeAndUpsert(ev, &proj.Plans, func(p domain.PlanArtifact) domain.PlanID { return p.ID })
+		err = applyAndUpsert(ev, payload, &proj.Plans, func(p domain.PlanArtifact) domain.PlanID { return p.ID })
 
 	case domain.EventCheckpointScopeCreated:
-		err = decodeAndUpsert(ev, &proj.CheckpointScopes, func(s domain.CheckpointScope) domain.CheckpointScopeID { return s.ID })
+		err = applyAndUpsert(ev, payload, &proj.CheckpointScopes, func(s domain.CheckpointScope) domain.CheckpointScopeID { return s.ID })
 
 	case domain.EventCheckpointCaptured:
-		err = applyPayload(ev, func(cp domain.Checkpoint) {
+		err = applyEventPayload(ev, payload, func(cp domain.Checkpoint) {
 			upsertByID(&proj.Checkpoints, cp, func(c domain.Checkpoint) domain.CheckpointID { return c.ID })
 			if cp.RunID != nil && *cp.RunID != "" {
 				if i := slices.IndexFunc(proj.Runs, func(r domain.Run) bool { return r.ID == *cp.RunID }); i >= 0 {
@@ -599,7 +689,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventCheckpointRollbackRequested:
-		err = applyPayload(ev, func(p CheckpointRollbackRequestedPayload) {
+		err = applyEventPayload(ev, payload, func(p CheckpointRollbackRequestedPayload) {
 			reqID := p.RequestID
 			proj.Thread.RollbackRequestID = &reqID
 			proj.Thread.RollbackFailure = nil
@@ -607,7 +697,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventCheckpointRollbackCompleted:
-		err = applyPayload(ev, func(p CheckpointRollbackCompletedPayload) {
+		err = applyEventPayload(ev, payload, func(p CheckpointRollbackCompletedPayload) {
 			proj.Thread.RollbackRequestID = nil
 			proj.Thread.RollbackFailure = nil
 			proj.Thread.RollbackRedo = cloneRedoSnapshot(p.RedoSnapshot)
@@ -650,7 +740,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventCheckpointRollbackFailed:
-		err = applyPayload(ev, func(p CheckpointRollbackFailedPayload) {
+		err = applyEventPayload(ev, payload, func(p CheckpointRollbackFailedPayload) {
 			proj.Thread.RollbackRequestID = nil
 			proj.Thread.RollbackFailure = &domain.RollbackFailure{
 				RequestID: p.RequestID,
@@ -660,7 +750,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventCheckpointRedoRequested:
-		err = applyPayload(ev, func(p CheckpointRedoRequestedPayload) {
+		err = applyEventPayload(ev, payload, func(p CheckpointRedoRequestedPayload) {
 			reqID := p.RequestID
 			proj.Thread.RollbackRequestID = &reqID
 			proj.Thread.RollbackFailure = nil
@@ -668,7 +758,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventCheckpointRedoCompleted:
-		err = applyPayload(ev, func(p CheckpointRedoCompletedPayload) {
+		err = applyEventPayload(ev, payload, func(p CheckpointRedoCompletedPayload) {
 			proj.Thread.RollbackRequestID = nil
 			proj.Thread.RollbackFailure = nil
 			proj.Thread.RollbackRedo = nil
@@ -709,7 +799,7 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		})
 
 	case domain.EventCheckpointRedoFailed:
-		err = applyPayload(ev, func(p CheckpointRedoFailedPayload) {
+		err = applyEventPayload(ev, payload, func(p CheckpointRedoFailedPayload) {
 			proj.Thread.RollbackRequestID = nil
 			proj.Thread.RollbackFailure = &domain.RollbackFailure{
 				RequestID: p.RequestID,
@@ -723,10 +813,10 @@ func ApplyEvent(proj *domain.ThreadProjection, ev domain.DomainEvent) error {
 		proj.Thread.UpdatedAt = ev.OccurredAt
 
 	case domain.EventContextHandoffUpdated:
-		err = decodeAndUpsert(ev, &proj.ContextHandoffs, func(c domain.ContextHandoff) domain.ContextHandoffID { return c.ID })
+		err = applyAndUpsert(ev, payload, &proj.ContextHandoffs, func(c domain.ContextHandoff) domain.ContextHandoffID { return c.ID })
 
 	case domain.EventContextTransferCreated, domain.EventContextTransferUpdated:
-		err = decodeAndUpsert(ev, &proj.ContextTransfers, func(c domain.ContextTransfer) domain.ContextTransferID { return c.ID })
+		err = applyAndUpsert(ev, payload, &proj.ContextTransfers, func(c domain.ContextTransfer) domain.ContextTransferID { return c.ID })
 
 	default:
 		return fmt.Errorf("apply event: unknown event type %q", ev.Type)
@@ -854,6 +944,15 @@ func cloneRedoSnapshot(in *domain.RollbackRedoSnapshot) *domain.RollbackRedoSnap
 	return &out
 }
 
+func cloneContinuationChain(in *domain.ContinuationChain) *domain.ContinuationChain {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Timestamps = slices.Clone(in.Timestamps)
+	return &out
+}
+
 func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.ModelSelection = cloneModelSelection(t.ModelSelection)
 	t.RepoWorktrees = slices.Clone(t.RepoWorktrees)
@@ -868,6 +967,9 @@ func cloneAppThread(t domain.AppThread) domain.AppThread {
 	t.RollbackFailure = clonePtr(t.RollbackFailure)
 	t.RollbackRedo = cloneRedoSnapshot(t.RollbackRedo)
 	t.Goal = clonePtr(t.Goal)
+	t.BackgroundWaits = slices.Clone(t.BackgroundWaits)
+	t.CancelledBackgroundWork = slices.Clone(t.CancelledBackgroundWork)
+	t.ContinuationChain = cloneContinuationChain(t.ContinuationChain)
 	t.PinnedAt = clonePtr(t.PinnedAt)
 	t.SettledAt = clonePtr(t.SettledAt)
 	t.LastReadAt = clonePtr(t.LastReadAt)

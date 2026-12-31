@@ -151,6 +151,9 @@ func newGitCommitMessageCmd(st *rootState, flags *workspaceFlags) *cobra.Command
 				if err != nil {
 					return err
 				}
+				if !st.asJSON && strings.TrimSpace(res.FallbackNotice) != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", res.FallbackNotice)
+				}
 				return st.writeResult(cmd, res, "%s\n", res.Text)
 			})
 		},
@@ -183,6 +186,9 @@ func newGitBranchNameCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
 				if err != nil {
 					return err
 				}
+				if !st.asJSON && strings.TrimSpace(res.FallbackNotice) != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", res.FallbackNotice)
+				}
 				return st.writeResult(cmd, res, "%s\n", res.Text)
 			})
 		},
@@ -213,6 +219,9 @@ func newGitPRCopyCmd(st *rootState, flags *workspaceFlags) *cobra.Command {
 				}
 				if st.asJSON {
 					return st.writeJSON(cmd, res)
+				}
+				if strings.TrimSpace(res.FallbackNotice) != "" {
+					fmt.Fprintf(cmd.ErrOrStderr(), "Warning: %s\n", res.FallbackNotice)
 				}
 				fmt.Fprintln(cmd.OutOrStdout(), res.Title)
 				if res.Body != "" {

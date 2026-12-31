@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/tyk-swe/xocode/internal/app/choices"
 	"github.com/tyk-swe/xocode/internal/checkpoint"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/handoff"
@@ -199,6 +200,9 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 	if in.Bundle.Version <= 0 {
 		return domain.ThreadProjection{}, fmt.Errorf("invalid thread handoff bundle version %d", in.Bundle.Version)
 	}
+	if err := checkPairingScopeRuntimeMode(ctx, cmp.Or(in.Bundle.RuntimeMode, domain.RuntimeModeApprovalRequired)); err != nil {
+		return domain.ThreadProjection{}, err
+	}
 	project, err := a.resolveHandoffTargetProject(ctx, in.Project, in.Bundle.ProjectTitle)
 	if err != nil {
 		return domain.ThreadProjection{}, err
@@ -207,6 +211,7 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 	targetWorkdir := project.WorkspaceRoot
 	var worktreePath string
 	worktreeOwned := false
+	imported := false
 	branch := cmp.Or(strings.TrimSpace(in.Branch), strings.TrimSpace(in.Bundle.Branch))
 
 	isGit := false
@@ -230,6 +235,11 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 			targetWorkdir = wtDir
 			worktreePath = wtDir
 			worktreeOwned = true
+			defer func() {
+				if !imported {
+					_, _ = gitRun(context.WithoutCancel(ctx), project.WorkspaceRoot, "worktree", "remove", "--force", wtDir)
+				}
+			}()
 		} else {
 			statusOut, err := gitOutput(ctx, targetWorkdir, "status", "--porcelain")
 			if err != nil {
@@ -241,22 +251,29 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 		}
 
 		if err := applyGitHandoff(ctx, targetWorkdir, in.Bundle, branch); err != nil {
-			if worktreeOwned && worktreePath != "" {
-				_, _ = gitRun(ctx, project.WorkspaceRoot, "worktree", "remove", "--force", worktreePath)
-			}
 			return domain.ThreadProjection{}, err
 		}
 	}
 
-	selection, err := a.resolveSelection(ctx, &project, in.Bundle.ModelSelection)
+	selection, fallback, err := a.resolveSelectionWithFallback(ctx, &project, in.Bundle.ModelSelection)
 	if err != nil {
-		selection, err = a.resolveSelection(ctx, &project, domain.ModelSelection{})
+		requested := in.Bundle.ModelSelection
+		selection, fallback, err = a.resolveSelectionWithFallback(ctx, &project, domain.ModelSelection{})
 		if err != nil {
 			return domain.ThreadProjection{}, err
 		}
+		if fallback == nil && requested.InstanceID != "" && (requested.InstanceID != selection.InstanceID || requested.Model != selection.Model) {
+			fallback = &choices.ProviderFallback{
+				Requested:      requested.InstanceID,
+				RequestedModel: requested.Model,
+				Selected:       selection.InstanceID,
+				SelectedModel:  selection.Model,
+				Reason:         "unavailable on target server",
+			}
+		}
 	}
 
-	return a.engine.Transfers.ImportPortableThread(ctx, orchestrator.ImportPortableThreadInput{
+	proj, err := a.engine.Transfers.ImportPortableThread(ctx, orchestrator.ImportPortableThreadInput{
 		ProjectID:       project.ID,
 		Title:           in.Bundle.Title,
 		ModelSelection:  selection,
@@ -270,6 +287,18 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 		CreatedBy:       domain.ActorUser,
 		CreationSource:  domain.CreationSourceCLI,
 	})
+	if err != nil {
+		return domain.ThreadProjection{}, err
+	}
+	imported = true
+	if notice := fallback.Notice(); notice != "" {
+		if recErr := a.engine.Threads.RecordSystemNotice(ctx, proj.Thread.ID, nil, "warning", notice); recErr == nil {
+			if updated, ok, getErr := a.engine.Threads.GetThreadProjection(ctx, proj.Thread.ID); getErr == nil && ok {
+				proj = updated
+			}
+		}
+	}
+	return proj, nil
 }
 
 func (a *App) resolveHandoffTargetProject(ctx context.Context, explicit, fallbackTitle string) (domain.Project, error) {

@@ -3,10 +3,17 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +26,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
@@ -344,5 +352,262 @@ func TestCompletionWithInvalidConfigFallsBackToStaticChoices(t *testing.T) {
 	items, directive, _ = runComplete(t, home, "thread", "start", "--effort", "")
 	if directive != ":4" || !slices.Contains(completionValues(items), "high") {
 		t.Fatalf("invalid config --effort completion: items=%v directive=%q", items, directive)
+	}
+}
+
+func writeTestServerEndpoint(t *testing.T, home string, serverURL string) {
+	t.Helper()
+	parsed, err := url.Parse(serverURL)
+	check.NoError(t, err, "parse test server url")
+	port, err := strconv.Atoi(parsed.Port())
+	check.NoError(t, err, "parse test server port")
+	ep := rpc.Endpoint{
+		Host:    parsed.Hostname(),
+		Scheme:  parsed.Scheme,
+		Port:    port,
+		Token:   "test-token",
+		Version: rpc.Version,
+	}
+	runPath := rpc.RunPath(home, "server.json")
+	check.NoError(t, os.MkdirAll(filepath.Dir(runPath), 0o700), "mkdir run dir")
+	data, err := json.Marshal(ep)
+	check.NoError(t, err, "marshal endpoint")
+	check.NoError(t, os.WriteFile(runPath, data, 0o600), "write server.json")
+}
+
+func TestCompletionReusesClientAndConfig(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	enabled := true
+	cfg := config.DefaultConfig(home)
+	cfg.Providers["custom-acp"] = config.ProviderInstanceConfig{
+		Driver:       domain.DriverACP,
+		DisplayName:  "Custom ACP",
+		Enabled:      &enabled,
+		Command:      "/bin/true",
+		DefaultModel: "acp-model-1",
+		Models:       []string{"acp-model-1", "acp-model-2"},
+	}
+	cfg.Defaults.Provider = "custom-acp"
+	cfg.Defaults.FallbackProvider = "custom-acp"
+	cfg.Peers = map[string]config.PeerEnvironment{
+		"staging": {Name: "staging", URL: "https://staging.example.test"},
+	}
+
+	catalog := []provider.ProbeResult{
+		{
+			InstanceID:   "custom-acp",
+			Driver:       domain.DriverACP,
+			DisplayName:  "Custom ACP",
+			DefaultModel: "acp-model-1",
+			Models: []provider.ModelInfo{
+				{ID: "acp-catalog-model", DisplayName: "ACP Catalog Model"},
+			},
+		},
+	}
+	links := []domain.PeerLink{
+		{Name: "devbox", Transport: domain.PeerLinkTransportSSH, SSHTarget: "dev.example.test"},
+	}
+
+	var mu sync.Mutex
+	counts := make(map[string]int)
+	resetCounts := func() {
+		mu.Lock()
+		clear(counts)
+		mu.Unlock()
+	}
+	hitCount := func(path string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[path]
+	}
+
+	prefix := fmt.Sprintf("/v%d/", rpc.Version)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rel := strings.TrimPrefix(r.URL.Path, prefix)
+		mu.Lock()
+		counts[rel]++
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch rel {
+		case "status", "peer/remote-env/status":
+			_, _ = w.Write([]byte(`{}`))
+		case "Config", "peer/remote-env/Config":
+			_ = json.NewEncoder(w).Encode(rpc.Response[config.Config]{Value: cfg})
+		case "ProviderCatalog", "peer/remote-env/ProviderCatalog":
+			_ = json.NewEncoder(w).Encode(rpc.Response[[]provider.ProbeResult]{Value: catalog})
+		case "ListPeerLinks", "peer/remote-env/ListPeerLinks":
+			_ = json.NewEncoder(w).Encode(rpc.Response[[]domain.PeerLink]{Value: links})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	writeTestServerEndpoint(t, home, srv.URL)
+
+	cases := []struct {
+		name      string
+		args      []string
+		wantVals  []string
+		wantHits  map[string]int
+		zeroPaths []string
+	}{
+		{
+			name:     "config set defaults.model",
+			args:     []string{"config", "set", "defaults.model", ""},
+			wantVals: []string{"acp-model-1", "acp-model-2", "acp-catalog-model"},
+			wantHits: map[string]int{"status": 1, "Config": 1, "ProviderCatalog": 1},
+		},
+		{
+			name:     "config set defaults.fallback_model",
+			args:     []string{"config", "set", "defaults.fallback_model", ""},
+			wantVals: []string{"acp-model-1", "acp-catalog-model", "none"},
+			wantHits: map[string]int{"status": 1, "Config": 1, "ProviderCatalog": 1},
+		},
+		{
+			name:     "root --env",
+			args:     []string{"--env", ""},
+			wantVals: []string{"devbox", "staging"},
+			wantHits: map[string]int{"status": 1, "Config": 1, "ListPeerLinks": 1},
+		},
+		{
+			name:     "thread start --provider",
+			args:     []string{"thread", "start", "--provider", ""},
+			wantVals: []string{"custom-acp"},
+			wantHits: map[string]int{"status": 1, "Config": 1, "ProviderCatalog": 1},
+		},
+		{
+			name:     "thread start --model",
+			args:     []string{"thread", "start", "--provider", "custom-acp", "--model", ""},
+			wantVals: []string{"acp-model-1", "acp-model-2", "acp-catalog-model"},
+			wantHits: map[string]int{"status": 1, "Config": 1, "ProviderCatalog": 1},
+		},
+		{
+			name:     "peer proxied --env config set defaults.model",
+			args:     []string{"--env", "remote-env", "config", "set", "defaults.model", ""},
+			wantVals: []string{"acp-model-1", "acp-catalog-model"},
+			wantHits: map[string]int{
+				"status":                          1,
+				"peer/remote-env/status":          1,
+				"peer/remote-env/Config":          1,
+				"peer/remote-env/ProviderCatalog": 1,
+			},
+			zeroPaths: []string{"Config", "ProviderCatalog"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetCounts()
+			items, directive, _ := runComplete(t, home, tc.args...)
+			if directive != ":4" {
+				t.Fatalf("directive = %q, want :4", directive)
+			}
+			vals := completionValues(items)
+			for _, want := range tc.wantVals {
+				if !slices.Contains(vals, want) {
+					t.Fatalf("missing %q in %v", want, items)
+				}
+			}
+			for path, want := range tc.wantHits {
+				if got := hitCount(path); got != want {
+					t.Errorf("%s hit %d times, want %d", path, got, want)
+				}
+			}
+			for _, path := range tc.zeroPaths {
+				if got := hitCount(path); got != 0 {
+					t.Errorf("%s hit %d times, want 0", path, got)
+				}
+			}
+		})
+	}
+}
+
+func TestCompletionUnreachableDaemonDialsOnce(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	enabled := true
+	cfg := config.DefaultConfig(home)
+	cfg.Providers["custom-acp"] = config.ProviderInstanceConfig{
+		Driver:       domain.DriverACP,
+		DisplayName:  "Custom ACP",
+		Enabled:      &enabled,
+		Command:      "/bin/true",
+		DefaultModel: "acp-model-a",
+		Models:       []string{"acp-model-a", "acp-model-b"},
+	}
+	cfg.Defaults.Provider = "custom-acp"
+	cfg.Defaults.FallbackProvider = "custom-acp"
+	cfg.Peers = map[string]config.PeerEnvironment{
+		"remote-box": {Name: "remote-box", URL: "https://remote.example.test"},
+	}
+	check.NoError(t, config.Save(cfg), "save offline config")
+
+	var dialAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		dialAttempts.Add(1)
+		<-r.Context().Done()
+	}))
+	t.Cleanup(srv.Close)
+	writeTestServerEndpoint(t, home, srv.URL)
+
+	cases := []struct {
+		name     string
+		args     []string
+		wantVals []string
+	}{
+		{
+			name:     "config set defaults.model",
+			args:     []string{"config", "set", "defaults.model", ""},
+			wantVals: []string{"acp-model-a", "acp-model-b"},
+		},
+		{
+			name:     "config set defaults.fallback_model",
+			args:     []string{"config", "set", "defaults.fallback_model", ""},
+			wantVals: []string{"acp-model-a", "none"},
+		},
+		{
+			name:     "root --env",
+			args:     []string{"--env", ""},
+			wantVals: []string{"remote-box"},
+		},
+		{
+			name:     "thread start --provider",
+			args:     []string{"thread", "start", "--provider", ""},
+			wantVals: []string{"custom-acp"},
+		},
+		{
+			name:     "thread start --model",
+			args:     []string{"thread", "start", "--provider", "custom-acp", "--model", ""},
+			wantVals: []string{"acp-model-b"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dialAttempts.Store(0)
+			start := time.Now()
+			items, directive, _ := runComplete(t, home, tc.args...)
+			elapsed := time.Since(start)
+
+			if directive != ":4" {
+				t.Fatalf("directive = %q, want :4", directive)
+			}
+			vals := completionValues(items)
+			for _, want := range tc.wantVals {
+				if !slices.Contains(vals, want) {
+					t.Fatalf("missing %q in %v", want, items)
+				}
+			}
+			if got := dialAttempts.Load(); got != 1 {
+				t.Fatalf("dial attempts = %d, want 1", got)
+			}
+			if elapsed >= 550*time.Millisecond {
+				t.Fatalf("elapsed = %v, want < 550ms (single completionDialTimeout)", elapsed)
+			}
+		})
 	}
 }

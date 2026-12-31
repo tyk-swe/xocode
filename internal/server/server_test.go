@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -28,17 +29,22 @@ import (
 	"testing"
 	"time"
 
+	"modernc.org/sqlite"
+
 	"github.com/tyk-swe/xocode/internal/acpregistry"
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
 	"github.com/tyk-swe/xocode/internal/domain"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/server"
+	"github.com/tyk-swe/xocode/internal/store"
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 	"github.com/tyk-swe/xocode/internal/tui"
+	"github.com/tyk-swe/xocode/internal/usererr"
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
@@ -1126,8 +1132,8 @@ func TestRPCRelocateProjectAndWorkspaceMissingErrorCode(t *testing.T) {
 		ProjectID:        proj.ID,
 		NewWorkspaceRoot: filepath.Join(t.TempDir(), "nonexistent"),
 	})
-	if !errors.Is(err, orchestrator.ErrWorkspaceMissing) {
-		t.Fatalf("relocate to missing dir err = %v, want ErrWorkspaceMissing via workspace_missing RPC code", err)
+	if !errors.Is(err, orchestrator.ErrInvalidRelocateTarget) {
+		t.Fatalf("relocate to missing dir err = %v, want ErrInvalidRelocateTarget via invalid_relocate_target RPC code", err)
 	}
 
 	_, err = c.RelocateProject(ctx, orchestrator.RelocateProjectInput{
@@ -1154,4 +1160,352 @@ func TestRPCRelocateProjectAndWorkspaceMissingErrorCode(t *testing.T) {
 			t.Fatalf("relocated WorkspaceRoot = %q, want %q", relocated.Project.WorkspaceRoot, newRoot)
 		}
 	}
+}
+
+func TestServerRPCMapsSharedCheckoutBusyError(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	repo := filepath.Join(t.TempDir(), "shared-repo")
+	check.NoError(t, os.MkdirAll(repo, 0o755), "mkdir repo")
+	git := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	git("init")
+	git("config", "user.name", "Server Test")
+	git("config", "user.email", "server@test.local")
+	check.NoError(t, os.WriteFile(filepath.Join(repo, "main.txt"), []byte("v1\n"), 0o644), "write main.txt")
+	git("add", ".")
+	git("commit", "-m", "initial")
+	git("branch", "feature-branch")
+
+	adapter := mock.New(
+		mock.WithInstanceID("mock"),
+		mock.WithDefaultScript(mock.TurnScript{WaitForInterrupt: true}),
+	)
+
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(adapter), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start server")
+	defer func() { check.NoError(t, srv.Close(), "close server") }()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial server")
+	defer c.Close()
+
+	proj, _, err := c.RegisterProject(ctx, repo, "SharedRepo")
+	check.NoError(t, err, "register project")
+
+	holder, err := c.CreateThread(ctx, app.CreateThreadInput{
+		ProjectID:      proj.ID,
+		Title:          "Build API",
+		InitialMessage: "keep running",
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+	})
+	check.NoError(t, err, "create holder thread")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tp, found, err := c.GetThread(ctx, holder.Thread.ID)
+		check.NoError(t, err, "get holder thread")
+		if found && len(tp.ProviderTurns) > 0 && tp.ProviderTurns[0].Status == domain.ProviderTurnRunning {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	_, err = c.RunStackedGitAction(ctx, forge.StackedGitRequest{
+		Target: domain.WorkspaceTarget{ProjectID: proj.ID},
+		Action: forge.StackedActionCommit,
+	})
+	if err == nil {
+		t.Fatal("expected RunStackedGitAction to fail with shared checkout busy error")
+	}
+	if !errors.Is(err, orchestrator.ErrSharedCheckoutBusy) {
+		t.Fatalf("RunStackedGitAction err = %v, want errors.Is(_, ErrSharedCheckoutBusy)", err)
+	}
+	if !errors.Is(err, orchestrator.ErrActiveRunInProgress) {
+		t.Fatalf("RunStackedGitAction err = %v, want errors.Is(_, ErrActiveRunInProgress)", err)
+	}
+
+	cliMsg := usererr.Format(usererr.CLI, err)
+	if !strings.Contains(cliMsg, `"Build API"`) || !strings.Contains(cliMsg, "xocode thread stop") || strings.Contains(cliMsg, "orchestrator:") {
+		t.Fatalf("unexpected CLI formatted error: %q", cliMsg)
+	}
+	tuiMsg := usererr.Format(usererr.TUI, err)
+	if !strings.Contains(tuiMsg, `"Build API"`) || !strings.Contains(tuiMsg, "/stop") || strings.Contains(tuiMsg, "orchestrator:") {
+		t.Fatalf("unexpected TUI formatted error: %q", tuiMsg)
+	}
+}
+
+func registerServerQueryAuthorizer(tb testing.TB, st *store.Store, onAction func(sqlite.AuthorizerActionCode, string, string) sqlite.AuthorizerReturnCode) {
+	tb.Helper()
+	ctx := context.Background()
+	conn, err := st.DB().Conn(ctx)
+	if err != nil {
+		tb.Fatalf("borrow sqlite conn: %v", err)
+	}
+	if err := conn.Raw(func(driverConn any) error {
+		reg, ok := driverConn.(sqlite.AuthorizerRegisterer)
+		if !ok {
+			return fmt.Errorf("driver does not implement AuthorizerRegisterer")
+		}
+		return reg.RegisterAuthorizer(func(action sqlite.AuthorizerActionCode, arg1, arg2, _, _ string) sqlite.AuthorizerReturnCode {
+			return onAction(action, arg1, arg2)
+		})
+	}); err != nil {
+		_ = conn.Close()
+		tb.Fatalf("register sqlite authorizer: %v", err)
+	}
+	if err := conn.Close(); err != nil {
+		tb.Fatalf("return sqlite conn: %v", err)
+	}
+	tb.Cleanup(func() {
+		c, err := st.DB().Conn(context.Background())
+		if err != nil {
+			return
+		}
+		_ = c.Raw(func(driverConn any) error {
+			if reg, ok := driverConn.(sqlite.AuthorizerRegisterer); ok {
+				return reg.RegisterAuthorizer(nil)
+			}
+			return nil
+		})
+		_ = c.Close()
+	})
+}
+
+func seedReplayThreads(
+	tb testing.TB,
+	ctx context.Context,
+	st *store.Store,
+	projectID domain.ProjectID,
+	count int,
+	deletedIndex int,
+	missingProjectionIndex int,
+) (since int64, orderedIDs []domain.ThreadID, titles map[domain.ThreadID]string) {
+	tb.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	anchorID := domain.NewThreadID()
+	anchorEv, err := domain.NewDomainEvent(domain.EventThreadCreated, anchorID, map[string]string{"title": "anchor"}, now)
+	check.NoError(tb, err, "new anchor event")
+	storedAnchor, err := st.Events().Append(ctx, nil, []domain.DomainEvent{anchorEv})
+	check.NoError(tb, err, "append anchor event")
+	since = storedAnchor[0].Sequence
+
+	orderedIDs = make([]domain.ThreadID, 0, count)
+	titles = make(map[domain.ThreadID]string, count)
+	events := make([]domain.DomainEvent, 0, count)
+	projections := make([]domain.ThreadProjection, 0, count)
+
+	for i := range count {
+		tid := domain.NewThreadID()
+		orderedIDs = append(orderedIDs, tid)
+		title := fmt.Sprintf("Replay Thread %03d", i)
+		titles[tid] = title
+
+		evType := domain.EventThreadMetadataUpdated
+		if i == deletedIndex {
+			evType = domain.EventThreadDeleted
+		}
+		ev, err := domain.NewDomainEvent(evType, tid, map[string]string{"title": title}, now.Add(time.Duration(i+1)*time.Millisecond))
+		check.NoError(tb, err, "new replay event")
+		events = append(events, ev)
+
+		if i == missingProjectionIndex {
+			continue
+		}
+		projections = append(projections, domain.ThreadProjection{
+			Thread: domain.AppThread{
+				ID:                 tid,
+				ProjectID:          projectID,
+				Title:              title,
+				ProviderInstanceID: "mock",
+				ModelSelection:     domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+				RuntimeMode:        domain.RuntimeModeApprovalRequired,
+				InteractionMode:    domain.InteractionModeDefault,
+				Lineage:            domain.ThreadLineage{RootThreadID: tid},
+				CreatedAt:          now,
+				UpdatedAt:          now.Add(time.Duration(i+1) * time.Millisecond),
+			},
+			Messages: []domain.ConversationMessage{
+				{
+					ID:        domain.NewMessageID(),
+					ThreadID:  tid,
+					Role:      domain.MessageRole("user"),
+					Text:      strings.Repeat("message payload ", 32),
+					CreatedAt: now,
+					UpdatedAt: now,
+				},
+			},
+			UpdatedAt: now.Add(time.Duration(i+1) * time.Millisecond),
+		})
+	}
+
+	err = st.WithTx(ctx, func(tx *store.Tx) error {
+		stored, err := tx.Events().Append(ctx, nil, events)
+		if err != nil {
+			return err
+		}
+		seqByID := make(map[domain.ThreadID]int64, len(stored))
+		for _, se := range stored {
+			seqByID[se.Event.ThreadID] = se.Sequence
+		}
+		for _, proj := range projections {
+			if err := tx.Projections().UpsertWithSearchSync(ctx, proj, seqByID[proj.Thread.ID], store.SearchSyncPlan{Mode: store.SearchSyncSkip}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	check.NoError(tb, err, "seed replay threads")
+	return since, orderedIDs, titles
+}
+
+func TestEventReplayBatchesProjectionReads(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	home := t.TempDir()
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(mock.New()), app.WithDisableCheckpoints(true))
+	check.NoError(t, err, "start")
+	defer srv.Close()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(t, err, "dial")
+	defer c.Close()
+
+	project, _, err := c.EnsureProject(ctx, t.TempDir())
+	check.NoError(t, err, "ensure project")
+
+	const (
+		totalThreads   = 150
+		deletedIdx     = 42
+		missingProjIdx = 117
+	)
+	since, orderedIDs, titles := seedReplayThreads(t, ctx, srv.App.Store(), project.ID, totalThreads, deletedIdx, missingProjIdx)
+
+	var projectionReads atomic.Int64
+	var denyProjectionRead atomic.Bool
+	registerServerQueryAuthorizer(t, srv.App.Store(), func(action sqlite.AuthorizerActionCode, arg1, arg2 string) sqlite.AuthorizerReturnCode {
+		if action == sqlite.AuthRead && arg1 == "thread_projections" && arg2 == "projection_json" {
+			projectionReads.Add(1)
+			if denyProjectionRead.Load() {
+				return sqlite.AuthorizerDeny
+			}
+		}
+		return sqlite.AuthorizerOK
+	})
+
+	replayed, unsub, err := c.SubscribeSince(ctx, since)
+	check.NoError(t, err, "subscribe since")
+	defer unsub()
+
+	var prevSeq int64
+	for i, wantID := range orderedIDs {
+		var ev tui.Event
+		select {
+		case ev = <-replayed:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for replayed event %d: %v", i, ctx.Err())
+		}
+		if ev.ThreadID != wantID {
+			t.Fatalf("event %d ThreadID = %s, want %s", i, ev.ThreadID, wantID)
+		}
+		if ev.DurableSequence <= prevSeq {
+			t.Fatalf("event %d DurableSequence = %d, want > %d", i, ev.DurableSequence, prevSeq)
+		}
+		prevSeq = ev.DurableSequence
+		if i == deletedIdx || i == missingProjIdx {
+			if ev.Type != tui.EventThreadDeleted {
+				t.Fatalf("event %d Type = %q, want %q", i, ev.Type, tui.EventThreadDeleted)
+			}
+			continue
+		}
+		if ev.Type != tui.EventThreadUpdated {
+			t.Fatalf("event %d Type = %q, want %q", i, ev.Type, tui.EventThreadUpdated)
+		}
+		if ev.Projection == nil || ev.Projection.Thread.Title != titles[wantID] {
+			t.Fatalf("event %d missing or mismatched projection: %+v", i, ev.Projection)
+		}
+		if ev.Shell == nil || ev.Shell.Title != titles[wantID] {
+			t.Fatalf("event %d missing or mismatched shell: %+v", i, ev.Shell)
+		}
+	}
+	unsub()
+
+	if got := projectionReads.Load(); got != 1 {
+		t.Fatalf("thread_projections.projection_json reads during replay = %d, want 1 batched query", got)
+	}
+
+	denyProjectionRead.Store(true)
+	defer denyProjectionRead.Store(false)
+
+	fallback, unsubFallback, err := c.SubscribeSince(ctx, since)
+	check.NoError(t, err, "subscribe since with store error")
+	defer unsubFallback()
+
+	select {
+	case ev := <-fallback:
+		if ev.Type != tui.EventResync {
+			t.Fatalf("expected EventResync on projection batch read error, got %+v", ev)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func BenchmarkEventReplay200Threads(b *testing.B) {
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
+
+	home := b.TempDir()
+	srv, err := server.Start(ctx, home, app.WithExtraAdapters(mock.New()), app.WithDisableCheckpoints(true))
+	check.NoError(b, err, "start")
+	defer func() { _ = srv.Close() }()
+
+	c, err := client.Dial(ctx, home)
+	check.NoError(b, err, "dial")
+	defer c.Close()
+
+	project, _, err := c.EnsureProject(ctx, b.TempDir())
+	check.NoError(b, err, "ensure project")
+
+	const threadCount = 200
+	since, _, _ := seedReplayThreads(b, ctx, srv.App.Store(), project.ID, threadCount, -1, -1)
+	stateVer := srv.App.StateVersion()
+	path := fmt.Sprintf("events?since=%d&state=%d", since, stateVer)
+
+	var projectionReads atomic.Int64
+	registerServerQueryAuthorizer(b, srv.App.Store(), func(action sqlite.AuthorizerActionCode, arg1, arg2 string) sqlite.AuthorizerReturnCode {
+		if action == sqlite.AuthRead && arg1 == "thread_projections" && arg2 == "projection_json" {
+			projectionReads.Add(1)
+		}
+		return sqlite.AuthorizerOK
+	})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		body, err := c.Request(ctx, path, nil)
+		check.NoError(b, err, "request events")
+		dec := json.NewDecoder(body)
+		for range threadCount {
+			var frame rpc.Frame
+			check.NoError(b, dec.Decode(&frame), "decode frame")
+			if frame.Event.Type != tui.EventThreadUpdated {
+				b.Fatalf("unexpected event type %q", frame.Event.Type)
+			}
+		}
+		_ = body.Close()
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(projectionReads.Load())/float64(b.N), "projection_reads/op")
 }

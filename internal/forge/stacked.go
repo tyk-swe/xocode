@@ -103,11 +103,32 @@ func (e *PushHooksApprovalError) Is(target error) bool {
 	return target == ErrPushHooksApprovalRequired
 }
 
+var ErrPRForceSyncRequired = errors.New("PR worktree has local commits that require force-sync")
+
+type PRForceSyncRequiredError struct {
+	PRNumber     int
+	WorktreePath string
+	Branch       string
+}
+
+func (e *PRForceSyncRequiredError) Error() string {
+	if e.PRNumber > 0 && e.WorktreePath != "" {
+		return fmt.Sprintf("%s: cannot fast-forward PR #%d worktree %s without discarding local commits (pass --force-sync to reset)", ErrPRForceSyncRequired.Error(), e.PRNumber, e.WorktreePath)
+	}
+	return ErrPRForceSyncRequired.Error()
+}
+
+func (e *PRForceSyncRequiredError) Is(target error) bool {
+	return target == ErrPRForceSyncRequired
+}
+
 type PRCheckoutRequest struct {
-	Target domain.WorkspaceTarget `json:"target"`
-	PR     string                 `json:"pr"`
-	Title  string                 `json:"title,omitempty"`
-	Branch string                 `json:"branch,omitempty"`
+	Target    domain.WorkspaceTarget `json:"target"`
+	PR        string                 `json:"pr"`
+	Title     string                 `json:"title,omitempty"`
+	Branch    string                 `json:"branch,omitempty"`
+	Source    domain.CreationSource  `json:"source,omitempty"`
+	ForceSync bool                   `json:"forceSync,omitempty"`
 }
 
 type PRCheckoutResult struct {

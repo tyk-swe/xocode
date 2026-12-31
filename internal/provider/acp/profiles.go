@@ -26,6 +26,7 @@ type profile struct {
 	modes          []agentMode
 	noTools        bool
 	customAgents   customAgentsSource
+	policyAnswers  bool
 }
 
 var profiles = map[domain.ProviderDriverKind]profile{
@@ -50,9 +51,10 @@ var profiles = map[domain.ProviderDriverKind]profile{
 		{domain.RuntimeModeFullAccess, "default"},
 	}},
 	domain.DriverOpenCode: {},
-	domain.DriverKiro: {
-		customAgents: customAgentsKiro,
-	},
+	domain.DriverKiro: {modeOption: "autopilot", policyAnswers: true, customAgents: customAgentsKiro, modes: []agentMode{
+		{domain.RuntimeModeApprovalRequired, "off"},
+		{domain.RuntimeModeFullAccess, "on"},
+	}},
 	domain.DriverCopilot: {
 		customAgents: customAgentsCopilot,
 	},
@@ -72,6 +74,10 @@ func (p profile) runtimeModes() []domain.RuntimeMode {
 		modes[i] = m.runtime
 	}
 	return modes
+}
+
+func (p profile) answersByPolicy() bool {
+	return len(p.modes) == 0 || p.policyAnswers
 }
 
 func (p profile) enforcement() domain.RuntimePolicyEnforcement {

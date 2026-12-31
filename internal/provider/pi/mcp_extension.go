@@ -113,11 +113,7 @@ func sanitizeSessionFileToken(raw string) string {
 	return b.String()
 }
 
-func buildPiRpcEnv(baseEnv []string, sessionEnv map[string]string, tools *provider.ToolServer, policy provider.RuntimePolicy, extPath string) []string {
-	overrides := make(map[string]string, len(sessionEnv)+6)
-	for k, v := range sessionEnv {
-		overrides[k] = v
-	}
+func effectivePiModes(policy provider.RuntimePolicy) (domain.RuntimeMode, domain.InteractionMode) {
 	mode := policy.RuntimeMode
 	if mode == "" {
 		mode = domain.RuntimeModeApprovalRequired
@@ -126,6 +122,15 @@ func buildPiRpcEnv(baseEnv []string, sessionEnv map[string]string, tools *provid
 	if interaction == "" {
 		interaction = domain.InteractionModeDefault
 	}
+	return mode, interaction
+}
+
+func buildPiRpcEnv(baseEnv []string, sessionEnv map[string]string, tools *provider.ToolServer, policy provider.RuntimePolicy, extPath string) []string {
+	overrides := make(map[string]string, len(sessionEnv)+6)
+	for k, v := range sessionEnv {
+		overrides[k] = v
+	}
+	mode, interaction := effectivePiModes(policy)
 	overrides[envPiRuntimeMode] = string(mode)
 	overrides[envPiInteractionMode] = string(interaction)
 	if extPath != "" {
@@ -240,6 +245,8 @@ export default async function xocodePiExtension(pi) {
         if (!ok) {
           return { block: true, reason: "Denied by user approval policy" };
         }
+      } else {
+        return { block: true, reason: "Approval UI unavailable" };
       }
     });
   }

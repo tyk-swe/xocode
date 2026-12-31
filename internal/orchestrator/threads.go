@@ -18,6 +18,7 @@ type Threads struct {
 	health   context.Context
 	registry *provider.Registry
 	sessions *SessionManager
+	pacer    *delegationPacer
 	textGen  TitleTextGenerator
 }
 
@@ -105,6 +106,10 @@ func (e *Threads) ListThreadShells(ctx context.Context, filter store.ThreadListF
 
 func (e *Threads) GetThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error) {
 	return e.store.Projections().Get(ctx, threadID)
+}
+
+func (e *Threads) GetThreadProjections(ctx context.Context, threadIDs []domain.ThreadID) (map[domain.ThreadID]domain.ThreadProjection, error) {
+	return e.store.Projections().GetMany(ctx, threadIDs)
 }
 
 func (e *Threads) RebuildThreadProjection(ctx context.Context, threadID domain.ThreadID) (domain.ThreadProjection, bool, error) {
@@ -369,6 +374,7 @@ func (p CommandPolicy) DecideThreadArchive(change *threadChange, cmd domain.Thre
 	if err := change.emit(domain.EventThreadArchived, ThreadArchivedPayload{ArchivedAt: change.now}, nil, nil); err != nil {
 		return err
 	}
+	change.invalidateCompaction = true
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach})
 	return nil
 }
@@ -385,10 +391,13 @@ func (p CommandPolicy) DecideThreadUnarchive(change *threadChange, cmd domain.Th
 }
 
 func (e *Threads) deleteThread(ctx context.Context, cmd domain.ThreadDeleteCommand) (domain.CommandReceipt, error) {
-	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
-
+	receipt, err := e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadDelete, func(change *threadChange) error {
 		return e.policy.DecideThreadDelete(change, cmd)
 	})
+	if err == nil {
+		e.pacer.ReleaseThread(cmd.ThreadID)
+	}
+	return receipt, err
 }
 
 func (p CommandPolicy) DecideThreadDelete(change *threadChange, cmd domain.ThreadDeleteCommand) error {
@@ -427,6 +436,7 @@ func (p CommandPolicy) DecideThreadDelete(change *threadChange, cmd domain.Threa
 	if err := change.emit(domain.EventThreadDeleted, ThreadDeletedPayload{DeletedAt: change.now}, nil, nil); err != nil {
 		return err
 	}
+	change.invalidateCompaction = true
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: "Parent thread deleted"})
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectProviderSessionDetach, Reason: "Thread deleted"})
 	change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectThreadContentPurge})

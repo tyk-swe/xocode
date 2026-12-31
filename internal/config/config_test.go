@@ -890,6 +890,8 @@ func TestCompactionConfigDefaultsAndValidation(t *testing.T) {
 	cfg, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir missing config")
 	if cfg.Compaction.EffectiveAutoCompactTokens() != DefaultAutoCompactTokens ||
+		cfg.Compaction.EffectiveBackgroundCompactRatio() != DefaultBackgroundCompactRatio ||
+		cfg.Compaction.EffectiveBackgroundCompactTokens() != 65_000 ||
 		cfg.Compaction.EffectiveIdleMode() != IdleCompactionBeforeCacheExpiry ||
 		cfg.Compaction.EffectiveIdleLead() != 2*time.Minute ||
 		cfg.Compaction.EffectiveHandoffTokenCap() != DefaultHandoffTokenCap {
@@ -898,6 +900,7 @@ func TestCompactionConfigDefaultsAndValidation(t *testing.T) {
 
 	validTOML := `[compaction]
 auto_compact_tokens = 250000
+background_compact_ratio = 0.7
 idle_mode = "on_return"
 idle_lead_seconds = 300
 handoff_token_cap = 8192
@@ -906,6 +909,8 @@ handoff_token_cap = 8192
 	cfg, err = LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir valid compaction")
 	if cfg.Compaction.EffectiveAutoCompactTokens() != 250000 ||
+		cfg.Compaction.EffectiveBackgroundCompactRatio() != 0.7 ||
+		cfg.Compaction.EffectiveBackgroundCompactTokens() != 175_000 ||
 		cfg.Compaction.EffectiveIdleMode() != IdleCompactionOnReturn ||
 		cfg.Compaction.EffectiveIdleLead() != 5*time.Minute ||
 		cfg.Compaction.EffectiveHandoffTokenCap() != 8192 {
@@ -914,8 +919,9 @@ handoff_token_cap = 8192
 
 	cloned := cfg.Clone()
 	*cloned.Compaction.IdleLeadSeconds = 999
-	if cfg.Compaction.EffectiveIdleLead() != 5*time.Minute {
-		t.Fatalf("Clone did not isolate Compaction.IdleLeadSeconds: %v", cfg.Compaction.EffectiveIdleLead())
+	*cloned.Compaction.BackgroundCompactRatio = 0.5
+	if cfg.Compaction.EffectiveIdleLead() != 5*time.Minute || cfg.Compaction.EffectiveBackgroundCompactRatio() != 0.7 {
+		t.Fatalf("Clone did not isolate Compaction pointers: %+v", cfg.Compaction)
 	}
 
 	zeroLeadCfg := DefaultConfig(dir)
@@ -931,6 +937,9 @@ handoff_token_cap = 8192
 	}{
 		{"tokens too low", "[compaction]\nauto_compact_tokens = 50000\n", "compaction.auto_compact_tokens"},
 		{"tokens too high", "[compaction]\nauto_compact_tokens = 2000000\n", "compaction.auto_compact_tokens"},
+		{"ratio zero", "[compaction]\nbackground_compact_ratio = 0\n", "compaction.background_compact_ratio"},
+		{"ratio negative", "[compaction]\nbackground_compact_ratio = -0.2\n", "compaction.background_compact_ratio"},
+		{"ratio above one", "[compaction]\nbackground_compact_ratio = 1.2\n", "compaction.background_compact_ratio"},
 		{"invalid mode", "[compaction]\nidle_mode = \"always\"\n", "compaction.idle_mode"},
 		{"zero lead", "[compaction]\nidle_lead_seconds = 0\n", "compaction.idle_lead_seconds"},
 		{"negative lead", "[compaction]\nidle_lead_seconds = -5\n", "compaction.idle_lead_seconds"},

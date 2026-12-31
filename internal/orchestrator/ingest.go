@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -38,6 +39,18 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 		_, err := e.sink.Commit(ctx, CommitInput{ProviderQuotas: quotas})
 		return err
 	}
+	var (
+		bgCandidate  *backgroundCompactionCandidate
+		invalidateBG bool
+	)
+	defer func() {
+		if invalidateBG && e.invalidateCompaction != nil {
+			e.invalidateCompaction(threadID)
+		}
+		if bgCandidate != nil && e.bgCompaction != nil {
+			e.bgCompaction.MaybeStart(*bgCandidate)
+		}
+	}()
 	defer e.lockThread(threadID)()
 
 	proj, ok := e.takeCachedProjection(threadID)
@@ -54,17 +67,39 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 
 	change := &threadChange{cmdID: domain.NewCommandID(), proj: &proj}
 	terminalOrExit := false
+	var (
+		liveUsageTokens int
+		liveUsagePTID   *domain.ProviderThreadID
+		coalescer       deltaCoalescer
+	)
 	for _, ev := range events {
 		if ev.Type == provider.EventTurnTerminal || ev.Type == provider.EventSessionExited {
 			terminalOrExit = true
 		}
-		change.now, change.driver = ev.Timestamp, ev.Driver
-		if change.now.IsZero() {
-			change.now = e.now()
+		if tokens, ptID := liveEventTokenUsage(ev); tokens >= liveUsageTokens && tokens > 0 {
+			liveUsageTokens = tokens
+			liveUsagePTID = ptID
 		}
+		now := ev.Timestamp
+		if now.IsZero() {
+			now = e.now()
+		}
+		if coalescer.tryAdd(ev, now) {
+			continue
+		}
+		if err := coalescer.flush(ctx, e, change); err != nil {
+			return err
+		}
+		if coalescer.start(ev, now) {
+			continue
+		}
+		change.now, change.driver = now, ev.Driver
 		if err := e.applyProviderEvent(ctx, change, ev); err != nil {
 			return err
 		}
+	}
+	if err := coalescer.flush(ctx, e, change); err != nil {
+		return err
 	}
 	if len(change.events) == 0 && len(change.effects) == 0 && len(change.usageRecords) == 0 && len(change.providerQuotas) == 0 {
 		if !terminalOrExit && e.shouldCacheStreamingProjection(change.proj) {
@@ -77,14 +112,125 @@ func (e *Runtime) ingestProviderEvents(ctx context.Context, events []provider.Pr
 	if _, err := e.sink.Commit(ctx, input); err != nil {
 		return err
 	}
+	invalidateBG = change.invalidateCompaction
+	if !terminalOrExit && !invalidateBG && liveUsageTokens > 0 && e.bgCompaction != nil {
+		if cand, ok := e.bgCompaction.candidateForUsage(change.proj, liveUsageTokens, liveUsagePTID); ok {
+			bgCandidate = &cand
+		}
+	}
 	if !terminalOrExit && e.shouldCacheStreamingProjection(change.proj) {
 		e.putCachedProjection(threadID, *change.proj)
 	}
 	return nil
 }
 
+func liveEventTokenUsage(ev provider.ProviderEvent) (int, *domain.ProviderThreadID) {
+	switch ev.Type {
+	case provider.EventTurnUpdated:
+		if ev.ProviderTurn == nil || ev.ProviderTurn.TokenUsage == nil {
+			return 0, nil
+		}
+		tokens := ev.ProviderTurn.TokenUsage.UsedTokens
+		if tokens <= 0 {
+			tokens = ev.ProviderTurn.TokenUsage.InputTokens + ev.ProviderTurn.TokenUsage.OutputTokens
+		}
+		ptID := ev.ProviderThreadID
+		if ptID == nil && ev.ProviderTurn.ProviderThreadID != "" {
+			id := ev.ProviderTurn.ProviderThreadID
+			ptID = &id
+		}
+		return tokens, ptID
+	case provider.EventTokenUsageUpdated:
+		if ev.TokenUsage == nil {
+			return 0, nil
+		}
+		tokens := ev.TokenUsage.UsedTokens
+		if tokens <= 0 {
+			tokens = ev.TokenUsage.InputTokens + ev.TokenUsage.OutputTokens
+		}
+		return tokens, ev.ProviderThreadID
+	default:
+		return 0, nil
+	}
+}
+
 func (e *Runtime) shouldCacheStreamingProjection(proj *domain.ThreadProjection) bool {
 	return proj.Thread.DeletedAt == nil && e.policy.ActiveRun(proj) != nil
+}
+
+type deltaCoalescer struct {
+	count int
+	base  provider.ProviderEvent
+	now   time.Time
+	buf   strings.Builder
+}
+
+func canCoalesceDelta(ev provider.ProviderEvent) bool {
+	switch ev.Type {
+	case provider.EventTextDelta:
+		return ev.MessageID != nil && *ev.MessageID != ""
+	case provider.EventReasoningDelta, provider.EventCommandOutputDelta:
+		return ev.ItemID != nil && *ev.ItemID != ""
+	default:
+		return false
+	}
+}
+
+func sameOptID[T comparable](a, b *T) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (c *deltaCoalescer) matches(ev provider.ProviderEvent) bool {
+	return c.base.Type == ev.Type &&
+		c.base.ThreadID == ev.ThreadID &&
+		c.base.Driver == ev.Driver &&
+		sameOptID(c.base.RunID, ev.RunID) &&
+		sameOptID(c.base.ProviderThreadID, ev.ProviderThreadID) &&
+		sameOptID(c.base.ProviderTurnID, ev.ProviderTurnID) &&
+		sameOptID(c.base.MessageID, ev.MessageID) &&
+		sameOptID(c.base.ItemID, ev.ItemID)
+}
+
+func (c *deltaCoalescer) start(ev provider.ProviderEvent, now time.Time) bool {
+	if !canCoalesceDelta(ev) {
+		return false
+	}
+	c.count = 1
+	c.base = ev
+	c.now = now
+	return true
+}
+
+func (c *deltaCoalescer) tryAdd(ev provider.ProviderEvent, now time.Time) bool {
+	if c.count == 0 || !canCoalesceDelta(ev) || !c.matches(ev) {
+		return false
+	}
+	if c.count == 1 {
+		c.buf.Reset()
+		c.buf.WriteString(c.base.Delta)
+	}
+	c.buf.WriteString(ev.Delta)
+	c.now = now
+	c.count++
+	return true
+}
+
+func (c *deltaCoalescer) flush(ctx context.Context, e *Runtime, change *threadChange) error {
+	if c.count == 0 {
+		return nil
+	}
+	ev := c.base
+	if c.count > 1 {
+		ev.Delta = c.buf.String()
+		c.buf.Reset()
+	}
+	now := c.now
+	c.count = 0
+	change.now, change.driver = now, ev.Driver
+	return e.applyProviderEvent(ctx, change, ev)
 }
 
 func (e *Runtime) applyProviderEvent(ctx context.Context, change *threadChange, ev provider.ProviderEvent) error {
@@ -628,6 +774,20 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 
 	termStatus := cmp.Or(ev.TerminalStatus, domain.RunStatusCompleted)
 	rid := targetRun.ID
+	instanceID := cmp.Or(targetRun.ModelSelection.InstanceID, targetRun.ProviderInstanceID, change.proj.Thread.ProviderInstanceID)
+	recordPacerTerminal := func() {
+		if e.pacer == nil {
+			return
+		}
+		if termStatus == domain.RunStatusCompleted {
+			e.pacer.RecordRunCompleted(instanceID, rid, true, change.now)
+			return
+		}
+		if sig, ok := classifyProviderFailure(ev.Failure, change.now); ok {
+			e.pacer.RecordPressure(instanceID, sig, change.now)
+		}
+		e.pacer.RecordRunCompleted(instanceID, rid, false, change.now)
+	}
 	if termStatus == domain.RunStatusCompleted && e.hasHooksForEvent(ctx, change.proj, domain.HookEventStop) {
 		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
 			return err
@@ -644,6 +804,7 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 			Reason:                 ev.Reason,
 			HookContinueCheckpoint: !e.disableCheckpoints && e.checkpoints != nil,
 		})
+		recordPacerTerminal()
 		return nil
 	}
 	if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
@@ -659,6 +820,7 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 			Type:  domain.EffectCheckpointCapture,
 			RunID: &rid,
 		})
+		recordPacerTerminal()
 		return nil
 	}
 
@@ -674,12 +836,14 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		if err := e.transfersService.rebuildConversation(change, targetRun.ProviderInstanceID, historyWithout(*change.proj, rid)); err != nil {
 			return err
 		}
+		e.pacer.ReleaseRun(rid)
 		return scheduleOverflowRetry(change, *targetRun)
 	}
 
 	if err := e.policy.concludeRun(change, rid, runOutcome{status: termStatus, reason: ev.Reason, failure: ev.Failure}); err != nil {
 		return err
 	}
+	recordPacerTerminal()
 	if lostConversation(ev.Failure) {
 		if err := restoreMergeBacks(change, []domain.RunID{rid}); err != nil {
 			return err
@@ -765,7 +929,20 @@ func supersedeAttemptForRecovery(change *threadChange, run domain.Run) (domain.R
 }
 
 func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.ProviderEvent) error {
+	onSession := func(sub domain.Subagent) bool {
+		return sub.RunID != nil && slices.ContainsFunc(change.proj.Runs, func(run domain.Run) bool {
+			return run.ID == *sub.RunID && runsOnSession(change.proj, run, ev.ProviderSessionID)
+		})
+	}
+	cancelledWork := collectCancelledBackgroundWaits(change.proj.Thread.BackgroundWaits, func(t domain.BackgroundWaitTask) bool {
+		return t.SessionID == ev.ProviderSessionID
+	}, change.now)
+	cancelledWork = append(cancelledWork, collectCancelledNativeSubagents(change.proj, onSession, change.now)...)
+
 	if err := e.policy.clearBackgroundWaits(change, ev.ProviderSessionID, nil, false); err != nil {
+		return err
+	}
+	if err := mergeCancelledBackgroundWork(change, cancelledWork); err != nil {
 		return err
 	}
 	det := domain.ProviderSessionDetached{
@@ -787,8 +964,11 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 	if err := cancelQueuedRuns(change, domain.NewCommandID(), continuesSession); err != nil {
 		return err
 	}
+	var crashedRun *domain.Run
+	var hadPendingRequest bool
 	if active := e.policy.ActiveRun(change.proj); active != nil && active.Status != domain.RunStatusWaiting &&
 		(runsOnSession(change.proj, *active, ev.ProviderSessionID) || continuesSession(*active)) {
+		e.pacer.ReleaseRun(active.ID)
 		if e.sessions.isShuttingDown() {
 			reason := cmp.Or(ev.Reason, recoveryReason)
 			if err := settleRun(change, active.ID, runOutcome{
@@ -805,6 +985,9 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 				return err
 			}
 		} else {
+			r := *active
+			crashedRun = &r
+			hadPendingRequest = hasPendingPermissionOrRuntimeRequest(change.proj, &r.ID)
 			failure := sessionExitFailure(ev)
 			if err := e.policy.concludeRun(change, active.ID, runOutcome{
 				status:       domain.RunStatusFailed,
@@ -816,15 +999,16 @@ func (e *Runtime) ingestSessionExited(change *threadChange, ev provider.Provider
 			}
 		}
 	}
-	onSession := func(sub domain.Subagent) bool {
-		return sub.RunID != nil && slices.ContainsFunc(change.proj.Runs, func(run domain.Run) bool {
-			return run.ID == *sub.RunID && runsOnSession(change.proj, run, ev.ProviderSessionID)
-		})
-	}
 	if err := endNativeSubagents(change, onSession, domain.SubagentStatusInterrupted); err != nil {
 		return err
 	}
 	if !e.sessions.isShuttingDown() {
+		if crashedRun != nil {
+			continued, err := e.policy.maybeScheduleRestartContinuation(change, *crashedRun, hadPendingRequest)
+			if err != nil || continued {
+				return err
+			}
+		}
 		return e.policy.maybeStartGoalContinuation(change)
 	}
 	return nil

@@ -38,9 +38,17 @@ type Hunk struct {
 	Lines    []Line
 }
 
+type expandedRange struct {
+	startNew int
+	endNew   int
+}
+
 type File struct {
 	Path           string
 	PreviousPath   string
+	RepoDir        string
+	RepoPath       string
+	ContentRef     string
 	Status         checkpoint.FileChangeStatus
 	Added          int
 	Removed        int
@@ -50,6 +58,11 @@ type File struct {
 	ExpandDisabled bool
 	FullLines      []string
 	Hunks          []Hunk
+
+	patchHash      [32]byte
+	expandAll      bool
+	expandedRanges []expandedRange
+	needsReload    bool
 }
 
 const (
@@ -68,11 +81,19 @@ func Files(result checkpoint.DiffResult) ([]File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read diff: %w", err)
 	}
+	defaultContentRef := result.ToCommit
+	if defaultContentRef == "" && result.ToRef == "WORKING" {
+		defaultContentRef = "WORKING"
+	}
 	if len(result.Files) == 0 {
 		files := make([]File, len(parsed))
 		for i, source := range parsed {
 			file := fromPatch(source)
 			file.Truncated = partialSingleFile
+			if defaultContentRef != "" {
+				file.RepoPath = file.Path
+				file.ContentRef = defaultContentRef
+			}
 			files[i] = file
 		}
 		return files, nil
@@ -85,9 +106,17 @@ func Files(result checkpoint.DiffResult) ([]File, error) {
 	files := make([]File, len(result.Files))
 	for i, stat := range result.Files {
 		found, ok := patched[stat.Path]
+		contentRef := cmp.Or(stat.ContentRef, defaultContentRef)
+		repoPath := stat.RepoPath
+		if repoPath == "" && contentRef != "" {
+			repoPath = stat.Path
+		}
 		files[i] = File{
 			Path:         stat.Path,
 			PreviousPath: cmp.Or(stat.PreviousPath, found.PreviousPath),
+			RepoDir:      stat.RepoDir,
+			RepoPath:     repoPath,
+			ContentRef:   contentRef,
 			Status:       stat.Status,
 			Added:        stat.Insertions,
 			Removed:      stat.Deletions,

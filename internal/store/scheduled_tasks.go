@@ -13,6 +13,13 @@ type ScheduledTaskStore struct {
 	exec dbExecutor
 }
 
+func taskHookID(task domain.ScheduledTask) any {
+	if task.Schedule.Webhook == nil || task.Schedule.Webhook.HookID == "" {
+		return nil
+	}
+	return task.Schedule.Webhook.HookID
+}
+
 func (s *ScheduledTaskStore) Upsert(ctx context.Context, task domain.ScheduledTask) error {
 	if task.ID == "" {
 		return fmt.Errorf("scheduled task store upsert: empty task id")
@@ -35,17 +42,18 @@ func (s *ScheduledTaskStore) Upsert(ctx context.Context, task domain.ScheduledTa
 	_, err = s.exec.ExecContext(
 		ctx,
 		`INSERT INTO scheduled_tasks (
-			task_id, project_id, bound_thread_id, enabled, next_run_at, payload_json, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			task_id, project_id, bound_thread_id, enabled, next_run_at, hook_id, payload_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(task_id) DO UPDATE SET
 			project_id = excluded.project_id,
 			bound_thread_id = excluded.bound_thread_id,
 			enabled = excluded.enabled,
 			next_run_at = excluded.next_run_at,
+			hook_id = excluded.hook_id,
 			payload_json = excluded.payload_json,
 			updated_at = excluded.updated_at`,
 		string(task.ID), string(task.ProjectID), nullStringPtr(task.BoundThreadID),
-		enabled, formatNullTime(task.NextRunAt), string(raw),
+		enabled, formatNullTime(task.NextRunAt), taskHookID(task), string(raw),
 		formatTime(task.CreatedAt), formatTime(task.UpdatedAt),
 	)
 	if err != nil {
@@ -77,11 +85,12 @@ func (s *ScheduledTaskStore) UpdateExisting(ctx context.Context, task domain.Sch
 			bound_thread_id = ?,
 			enabled = ?,
 			next_run_at = ?,
+			hook_id = ?,
 			payload_json = ?,
 			updated_at = ?
 		WHERE task_id = ?`,
 		string(task.ProjectID), nullStringPtr(task.BoundThreadID),
-		enabled, formatNullTime(task.NextRunAt), string(raw),
+		enabled, formatNullTime(task.NextRunAt), taskHookID(task), string(raw),
 		formatTime(task.UpdatedAt), string(task.ID),
 	)
 }
@@ -92,6 +101,18 @@ func (s *ScheduledTaskStore) Get(ctx context.Context, id domain.ScheduledTaskID)
 		scanJSON[domain.ScheduledTask](nil),
 		"SELECT payload_json FROM scheduled_tasks WHERE task_id = ?",
 		string(id),
+	)
+}
+
+func (s *ScheduledTaskStore) GetByHookID(ctx context.Context, hookID string) (domain.ScheduledTask, bool, error) {
+	if hookID == "" {
+		return domain.ScheduledTask{}, false, nil
+	}
+	return queryOne(
+		ctx, s.exec, fmt.Sprintf("scheduled task store get by hook (%s)", hookID),
+		scanJSON[domain.ScheduledTask](nil),
+		"SELECT payload_json FROM scheduled_tasks WHERE hook_id = ?",
+		hookID,
 	)
 }
 

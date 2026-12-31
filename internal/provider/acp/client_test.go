@@ -580,6 +580,14 @@ var fakeAgentModes = map[string][]string{
 	"fx_modes":          {"auto", "ask", "full-access"},
 	"fx_modes_no_flag":  {"auto", "ask", "full-access"},
 	"antigravity_modes": {"default", "accept-edits", "plan"},
+	"kiro_modes":        {"on", "off"},
+}
+
+func fakeModeOptionID(scenario string) string {
+	if scenario == "kiro_modes" {
+		return "autopilot"
+	}
+	return "mode"
 }
 
 func fakeModelOption(models ...string) map[string]any {
@@ -605,14 +613,15 @@ func fakeEffortOption(current string) map[string]any {
 	}
 }
 
-func fakeModeOptions(modes []string, mode string) []map[string]any {
+func fakeModeOptions(scenario, mode string) []map[string]any {
+	modes := fakeAgentModes[scenario]
 	choices := make([]map[string]any, len(modes))
 	for i, m := range modes {
 		choices[i] = map[string]any{"value": m, "name": m}
 	}
 	return []map[string]any{
 		fakeModelOption("A"),
-		{"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": mode, "options": choices},
+		{"id": fakeModeOptionID(scenario), "name": "Mode", "category": "mode", "type": "select", "currentValue": mode, "options": choices},
 	}
 }
 
@@ -626,7 +635,7 @@ func fakeStartMode(scenario string) string {
 		}
 		return fakeAgentModes[scenario][0]
 	}
-	if !strings.HasPrefix(scenario, "fx_modes") {
+	if !strings.HasPrefix(scenario, "fx_modes") && scenario != "kiro_modes" {
 		return fakeAgentModes[scenario][0]
 	}
 	if i := slices.Index(os.Args, "--permission-mode"); scenario == "fx_modes" && i >= 0 && i+1 < len(os.Args) {
@@ -813,7 +822,7 @@ func runFakeACPAgent(scenario string) {
 			}
 			if len(modes) > 0 {
 				agentMode = fakeStartMode(scenario)
-				payload := map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(modes, agentMode)}
+				payload := map[string]any{"sessionId": "sess-modes-1", "configOptions": fakeModeOptions(scenario, agentMode)}
 				if scenario == "cursor_modes" {
 					payload["modes"] = map[string]any{
 						"currentModeId": agentMode,
@@ -900,7 +909,7 @@ func runFakeACPAgent(scenario string) {
 			_ = json.Unmarshal(msg.Params, &req)
 			if len(modes) > 0 {
 				value, _ := req.Value.(string)
-				if req.ConfigID != "mode" || !slices.Contains(modes, value) {
+				if req.ConfigID != fakeModeOptionID(scenario) || !slices.Contains(modes, value) {
 					send(RPCMessage{JSONRPC: JSONRPCVersion, ID: msg.ID, Error: &RPCError{Code: -32602, Message: "unknown mode " + value}})
 					continue
 				}
@@ -908,7 +917,7 @@ func runFakeACPAgent(scenario string) {
 				if saved := os.Getenv("ACP_HELPER_SAVED_MODE"); strings.HasPrefix(scenario, "fx_modes") && saved != "" {
 					_ = os.WriteFile(saved, []byte(value), 0o600)
 				}
-				sendResult(msg.ID, map[string]any{"configOptions": fakeModeOptions(modes, agentMode)})
+				sendResult(msg.ID, map[string]any{"configOptions": fakeModeOptions(scenario, agentMode)})
 				continue
 			}
 			if scenario == "model_switch_noop" {
@@ -1049,7 +1058,7 @@ func runFakeACPAgent(scenario string) {
 
 				if len(modes) > 0 {
 					if strings.Contains(text, "switch to auto") {
-						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(modes, "auto")})
+						sendUpdate(req.SessionID, map[string]any{"sessionUpdate": "config_option_update", "configOptions": fakeModeOptions(scenario, "auto")})
 					}
 					if scenario == "antigravity_modes" && slices.Contains(os.Args, "--dangerously-skip-permissions") {
 						sendText("skip ")

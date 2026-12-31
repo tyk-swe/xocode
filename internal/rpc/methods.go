@@ -79,7 +79,7 @@ const GetThread Method[domain.ThreadID, Pair[domain.ThreadProjection, bool]] = "
 const InstallACPRegistryAgent Method[string, provider.ProbeResult] = "InstallACPRegistryAgent"
 const PrepareProviderLogin Method[domain.ProviderInstanceID, provider.LoginPlan] = "PrepareProviderLogin"
 const AuthenticateProvider Method[app.AuthenticateProviderInput, app.AuthenticateProviderResult] = "AuthenticateProvider"
-const LogoutProvider Method[domain.ProviderInstanceID, provider.ProbeResult] = "LogoutProvider"
+const LogoutProvider Method[domain.ProviderInstanceID, provider.LogoutResult] = "LogoutProvider"
 const ListACPRegistryAgents Method[Empty, []tui.ACPRegistryAgent] = "ListACPRegistryAgents"
 const ListNativeSessions Method[app.ListNativeSessionsInput, []provider.NativeSessionInfo] = "ListNativeSessions"
 const ImportNativeSession Method[app.ImportNativeSessionInput, domain.ThreadProjection] = "ImportNativeSession"
@@ -112,6 +112,13 @@ const OpenWorkflowAsks Method[domain.WorkflowRunID, []domain.WorkflowAsk] = "Ope
 const ProbeProvider Method[domain.ProviderInstanceID, provider.ProbeResult] = "ProbeProvider"
 const ProviderCatalog Method[Empty, []provider.ProbeResult] = "ProviderCatalog"
 const ProbeProviders Method[Empty, []provider.ProbeResult] = "ProbeProviders"
+
+type ProviderActiveTurnsInput struct {
+	InstanceID domain.ProviderInstanceID `json:"instanceId,omitempty"`
+	Driver     domain.ProviderDriverKind `json:"driver,omitempty"`
+}
+
+const ProviderHasActiveTurns Method[ProviderActiveTurnsInput, bool] = "ProviderHasActiveTurns"
 const RegenerateThreadTitle Method[domain.ThreadID, domain.ThreadProjection] = "RegenerateThreadTitle"
 
 type RegisterProjectInput struct {
@@ -423,6 +430,12 @@ const AddPeerLink Method[domain.PeerLinkAddInput, domain.PeerLink] = "AddPeerLin
 const ProbePeerLink Method[string, domain.PeerLink] = "ProbePeerLink"
 const RemovePeerLink Method[string, domain.PeerLinkRemoveResult] = "RemovePeerLink"
 const PeerMCPCall Method[domain.PeerMCPCallInput, domain.PeerMCPCallResult] = "PeerMCPCall"
+
+const ListTerminals Method[domain.ThreadID, []domain.TerminalSession] = "ListTerminals"
+const OpenTerminal Method[domain.TerminalOpenInput, domain.TerminalSnapshot] = "OpenTerminal"
+const WriteTerminal Method[domain.TerminalWriteInput, Empty] = "WriteTerminal"
+const ResizeTerminal Method[domain.TerminalResizeInput, Empty] = "ResizeTerminal"
+const CloseTerminal Method[domain.TerminalCloseInput, Empty] = "CloseTerminal"
 
 const ExportThreadHandoff Method[domain.ThreadID, app.ThreadHandoffBundle] = "ExportThreadHandoff"
 

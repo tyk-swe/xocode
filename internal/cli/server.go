@@ -151,6 +151,14 @@ func newServiceCmd(s *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if c, dialErr := client.Dial(cmd.Context(), opts.HomeDir); dialErr == nil {
+				info.PublicURL = strings.TrimSpace(c.Endpoint().PublicURL)
+				c.Close()
+			}
+			if info.PublicURL != "" {
+				return s.writeResult(cmd, info, "Service (%s): installed=%t running=%t protected=%t public_url=%s unit=%s env=%s (%s)\n",
+					info.Platform, info.Installed, info.Running, info.Protected, info.PublicURL, info.UnitPath, info.EnvFile, info.Detail)
+			}
 			return s.writeResult(cmd, info, "Service (%s): installed=%t running=%t protected=%t unit=%s env=%s (%s)\n",
 				info.Platform, info.Installed, info.Running, info.Protected, info.UnitPath, info.EnvFile, info.Detail)
 		},
@@ -286,7 +294,44 @@ func (s *rootState) manageServer(cmd *cobra.Command, action string) error {
 		return err
 	}
 	defer c.Close()
-	return s.writeResult(cmd, map[string]any{"running": true, "pid": c.PID(), "protocol": rpc.Version}, "Server running (pid %d)\n", c.PID())
+	ep := c.Endpoint()
+	payload := map[string]any{
+		"running":  true,
+		"pid":      c.PID(),
+		"protocol": rpc.Version,
+	}
+	publicURL := strings.TrimSpace(ep.PublicURL)
+	if publicURL == "" {
+		return s.writeResult(cmd, payload, "Server running (pid %d)\n", c.PID())
+	}
+	payload["publicUrl"] = publicURL
+	var tsLine strings.Builder
+	fmt.Fprintf(&tsLine, "Server running (pid %d)\n", c.PID())
+	fmt.Fprintf(&tsLine, "Public URL:        %s\n", publicURL)
+	if report, docErr := c.Doctor(ctx, false); docErr == nil && report.TailscaleServe != nil && report.TailscaleServe.Enabled {
+		ts := report.TailscaleServe
+		payload["tailscaleServe"] = ts
+		status := strings.TrimSpace(ts.Status)
+		if status == "" {
+			status = "unknown"
+		}
+		var details []string
+		if ts.ServePort > 0 {
+			details = append(details, fmt.Sprintf("port %d", ts.ServePort))
+		}
+		if ts.RouteHolder != "" {
+			details = append(details, fmt.Sprintf("holder %s", ts.RouteHolder))
+		}
+		if len(details) > 0 {
+			fmt.Fprintf(&tsLine, "Tailscale Serve:   %s (%s)\n", status, strings.Join(details, ", "))
+		} else {
+			fmt.Fprintf(&tsLine, "Tailscale Serve:   %s\n", status)
+		}
+		if ts.LastError != "" {
+			fmt.Fprintf(&tsLine, "Last Error:        %s\n", ts.LastError)
+		}
+	}
+	return s.writeResult(cmd, payload, "%s", tsLine.String())
 }
 
 func (s *rootState) withLocalClient(cmd *cobra.Command, run func(context.Context, *client.Client) error) error {

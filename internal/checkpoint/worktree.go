@@ -551,7 +551,50 @@ func inspectSubmodules(ctx context.Context, repoRoot, relPrefix string, register
 }
 
 func listGitlinkPaths(ctx context.Context, repoRoot string) ([]string, error) {
-	res, err := runGitArgs(ctx, repoRoot, "worktree.submodules-list", defaultCommandTimeout, "--no-optional-locks", "ls-files", "--stage", "-z")
+	gitmodules := filepath.Join(repoRoot, ".gitmodules")
+	if _, err := os.Stat(gitmodules); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("checkpoint worktree: stat .gitmodules: %w", err)
+	}
+
+	cfgRes, err := runGitArgs(ctx, repoRoot, "worktree.submodules-config", defaultCommandTimeout,
+		"--no-optional-locks", "config", "--file", gitmodules, "--get-regexp", "--null", `^submodule\..*\.path$`)
+	if err != nil {
+		if !isContextError(err) && cfgRes != nil && cfgRes.exitCode == 1 {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	candidateSeen := make(map[string]struct{})
+	var candidates []string
+	for entry := range bytes.SplitSeq(cfgRes.stdout, []byte{0}) {
+		if len(entry) == 0 {
+			continue
+		}
+		_, val, ok := bytes.Cut(entry, []byte{'\n'})
+		if !ok {
+			continue
+		}
+		clean := cleanRelativePath(string(val))
+		if clean == "" || clean == "." {
+			continue
+		}
+		if _, dup := candidateSeen[clean]; dup {
+			continue
+		}
+		candidateSeen[clean] = struct{}{}
+		candidates = append(candidates, clean)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+
+	args := make([]string, 0, 5+len(candidates))
+	args = append(args, "--no-optional-locks", "ls-files", "--stage", "-z", "--")
+	args = append(args, candidates...)
+	res, err := runGitArgs(ctx, repoRoot, "worktree.submodules-list", defaultCommandTimeout, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -579,10 +622,33 @@ func listGitlinkPaths(ctx context.Context, repoRoot string) ([]string, error) {
 	return paths, nil
 }
 
+func listIgnoredDirPaths(ctx context.Context, repoRoot string) (map[string]struct{}, error) {
+	res, err := runGitArgs(ctx, repoRoot, "worktree.ignored-dirs", defaultCommandTimeout,
+		"--no-optional-locks", "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+	if err != nil {
+		return nil, err
+	}
+	ignoredDirs := make(map[string]struct{})
+	for entry := range bytes.SplitSeq(res.stdout, []byte{0}) {
+		if len(entry) == 0 || entry[len(entry)-1] != '/' {
+			continue
+		}
+		rel := strings.TrimRight(string(entry), "/")
+		if rel != "" {
+			ignoredDirs[rel] = struct{}{}
+		}
+	}
+	return ignoredDirs, nil
+}
+
 func detectNestedGitRepos(ctx context.Context, repoRoot string, submodulePaths map[string]struct{}) ([]string, error) {
+	ignoredDirs, err := listIgnoredDirPaths(ctx, repoRoot)
+	if err != nil {
+		return nil, err
+	}
 	var nested []string
 	visited := 0
-	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -596,25 +662,33 @@ func detectNestedGitRepos(ctx context.Context, repoRoot string, submodulePaths m
 		if path == repoRoot {
 			return nil
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
+		if d.Type()&fs.ModeSymlink != 0 || !d.IsDir() {
 			return nil
 		}
-		if d.Name() == ".git" {
-			parent := filepath.Dir(path)
-			if parent != repoRoot {
-				rel, err := filepath.Rel(repoRoot, parent)
-				if err != nil {
-					return fmt.Errorf("checkpoint worktree: relative path for nested repo %s: %w", parent, err)
-				}
-				slashRel := filepath.ToSlash(rel)
-				if _, isSubmodule := submodulePaths[slashRel]; !isSubmodule {
-					nested = append(nested, slashRel)
-				}
-			}
-			if d.IsDir() {
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return fmt.Errorf("checkpoint worktree: relative path for nested repo %s: %w", path, err)
+		}
+		slashRel := filepath.ToSlash(rel)
+		if slashRel == ".git" {
+			return filepath.SkipDir
+		}
+		if _, ignored := ignoredDirs[slashRel]; ignored {
+			return filepath.SkipDir
+		}
+		if _, isSubmodule := submodulePaths[slashRel]; isSubmodule {
+			return filepath.SkipDir
+		}
+		info, err := os.Lstat(filepath.Join(path, ".git"))
+		if err == nil {
+			if info.Mode()&fs.ModeSymlink == 0 {
+				nested = append(nested, slashRel)
 				return filepath.SkipDir
 			}
 			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("checkpoint worktree: stat nested repo git entry at %s: %w", path, err)
 		}
 		return nil
 	})

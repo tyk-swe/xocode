@@ -24,7 +24,10 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
-var ErrConfigConflict = errors.New("configuration changed concurrently, retry the update")
+var (
+	ErrConfigConflict    = errors.New("configuration changed concurrently, retry the update")
+	ErrInsufficientScope = errors.New("insufficient token scope")
+)
 
 const (
 	EnvHomeDir              = "XOCODE_HOME"
@@ -41,6 +44,7 @@ const (
 	RunDirName         = "run"
 	TracesDirName      = "traces"
 	AttachmentsDirName = "attachments"
+	TerminalsDirName   = "terminals"
 	AgentsDirName      = "agents"
 	DBGateSuffix       = ".gate"
 	DBLockSuffix       = ".lock"
@@ -89,6 +93,17 @@ func PairingScopeAllows(granted, required string) bool {
 		}
 	}
 	return rank(granted) >= rank(required) && rank(required) > 0
+}
+
+func PairingScopeModeCeiling(scope string) (domain.RuntimeMode, domain.InteractionMode) {
+	switch scope {
+	case PairingScopeFullAccess:
+		return domain.RuntimeModeFullAccess, domain.InteractionModeDefault
+	case PairingScopeOperate:
+		return domain.RuntimeModeAuto, domain.InteractionModeDefault
+	default:
+		return domain.RuntimeModeApprovalRequired, domain.InteractionModePlan
+	}
 }
 
 func HashPairingToken(raw string) string {
@@ -141,16 +156,19 @@ func (p PeerEnvironment) IsSSH() bool {
 }
 
 type DiagnosticsConfig struct {
-	PruneIntervalHours       int               `toml:"prune_interval_hours,omitempty" json:"pruneIntervalHours,omitempty"`
-	OutboxRetentionHours     int               `toml:"outbox_retention_hours,omitempty" json:"outboxRetentionHours,omitempty"`
-	ToolPayloadRetentionDays int               `toml:"tool_payload_retention_days,omitempty" json:"toolPayloadRetentionDays,omitempty"`
-	OTLPEndpoint             string            `toml:"otlp_endpoint,omitempty" json:"otlpEndpoint,omitempty"`
-	OTLPHeaders              map[string]string `toml:"otlp_headers,omitempty" json:"-"`
-	KeepAwake                *bool             `toml:"keep_awake,omitempty" json:"keepAwake,omitempty"`
-	TraceEnabled             *bool             `toml:"trace_enabled,omitempty" json:"traceEnabled,omitempty"`
-	TraceMaxBytes            int64             `toml:"trace_max_bytes,omitempty" json:"traceMaxBytes,omitempty"`
-	TraceMaxFiles            int               `toml:"trace_max_files,omitempty" json:"traceMaxFiles,omitempty"`
-	TraceBatchWindowMs       int               `toml:"trace_batch_window_ms,omitempty" json:"traceBatchWindowMs,omitempty"`
+	PruneIntervalHours           int               `toml:"prune_interval_hours,omitempty" json:"pruneIntervalHours,omitempty"`
+	OutboxRetentionHours         int               `toml:"outbox_retention_hours,omitempty" json:"outboxRetentionHours,omitempty"`
+	ToolPayloadRetentionDays     int               `toml:"tool_payload_retention_days,omitempty" json:"toolPayloadRetentionDays,omitempty"`
+	OTLPEndpoint                 string            `toml:"otlp_endpoint,omitempty" json:"otlpEndpoint,omitempty"`
+	OTLPHeaders                  map[string]string `toml:"otlp_headers,omitempty" json:"-"`
+	KeepAwake                    *bool             `toml:"keep_awake,omitempty" json:"keepAwake,omitempty"`
+	TraceEnabled                 *bool             `toml:"trace_enabled,omitempty" json:"traceEnabled,omitempty"`
+	TraceMaxBytes                int64             `toml:"trace_max_bytes,omitempty" json:"traceMaxBytes,omitempty"`
+	TraceMaxFiles                int               `toml:"trace_max_files,omitempty" json:"traceMaxFiles,omitempty"`
+	TraceBatchWindowMs           int               `toml:"trace_batch_window_ms,omitempty" json:"traceBatchWindowMs,omitempty"`
+	IncrementalVacuumBatchPages  int               `toml:"incremental_vacuum_batch_pages,omitempty" json:"incrementalVacuumBatchPages,omitempty"`
+	IncrementalVacuumMaxWALBytes int64             `toml:"incremental_vacuum_max_wal_bytes,omitempty" json:"incrementalVacuumMaxWalBytes,omitempty"`
+	IncrementalVacuumRestMs      int               `toml:"incremental_vacuum_rest_ms,omitempty" json:"incrementalVacuumRestMs,omitempty"`
 }
 
 func (d DiagnosticsConfig) EffectivePruneInterval() time.Duration {
@@ -201,6 +219,27 @@ func (d DiagnosticsConfig) EffectiveTraceBatchWindow() time.Duration {
 		return 200 * time.Millisecond
 	}
 	return time.Duration(d.TraceBatchWindowMs) * time.Millisecond
+}
+
+func (d DiagnosticsConfig) EffectiveIncrementalVacuumBatchPages() int {
+	if d.IncrementalVacuumBatchPages <= 0 {
+		return 128
+	}
+	return d.IncrementalVacuumBatchPages
+}
+
+func (d DiagnosticsConfig) EffectiveIncrementalVacuumMaxWALBytes() int64 {
+	if d.IncrementalVacuumMaxWALBytes <= 0 {
+		return 32 * 1024 * 1024
+	}
+	return d.IncrementalVacuumMaxWALBytes
+}
+
+func (d DiagnosticsConfig) EffectiveIncrementalVacuumRestInterval() time.Duration {
+	if d.IncrementalVacuumRestMs <= 0 {
+		return 25 * time.Millisecond
+	}
+	return time.Duration(d.IncrementalVacuumRestMs) * time.Millisecond
 }
 
 func ValidFollowUpBehavior(v string) bool {
@@ -349,6 +388,7 @@ type ProviderInstanceConfig struct {
 	Workdir         string                      `toml:"workdir,omitempty" json:"workdir,omitempty"`
 	AuthMethod      string                      `toml:"auth_method,omitempty" json:"authMethod,omitempty"`
 	RegistryVersion string                      `toml:"registry_version,omitempty" json:"registryVersion,omitempty"`
+	UpgradeCommand  []string                    `toml:"upgrade_command,omitempty" json:"upgradeCommand,omitempty"`
 }
 
 func (p ProviderInstanceConfig) IsEnabled() bool {
@@ -627,13 +667,14 @@ const (
 	IdleCompactionOnReturn          IdleCompactionMode = "on_return"
 	IdleCompactionNever             IdleCompactionMode = "never"
 
-	MinAutoCompactTokens     = 100_000
-	MaxAutoCompactTokens     = 1_000_000
-	DefaultAutoCompactTokens = 100_000
-	DefaultIdleLeadSeconds   = 120
-	MinHandoffTokenCap       = 1024
-	MaxHandoffTokenCap       = 64000
-	DefaultHandoffTokenCap   = 4000
+	MinAutoCompactTokens          = 100_000
+	MaxAutoCompactTokens          = 1_000_000
+	DefaultAutoCompactTokens      = 100_000
+	DefaultBackgroundCompactRatio = 0.65
+	DefaultIdleLeadSeconds        = 120
+	MinHandoffTokenCap            = 1024
+	MaxHandoffTokenCap            = 64000
+	DefaultHandoffTokenCap        = 4000
 )
 
 func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
@@ -646,10 +687,11 @@ func ValidIdleCompactionMode(mode IdleCompactionMode) bool {
 }
 
 type CompactionConfig struct {
-	AutoCompactTokens int                `toml:"auto_compact_tokens,omitempty" json:"autoCompactTokens,omitempty"`
-	IdleMode          IdleCompactionMode `toml:"idle_mode,omitempty" json:"idleMode,omitempty"`
-	IdleLeadSeconds   *int               `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
-	HandoffTokenCap   int                `toml:"handoff_token_cap,omitempty" json:"handoffTokenCap,omitempty"`
+	AutoCompactTokens      int                `toml:"auto_compact_tokens,omitempty" json:"autoCompactTokens,omitempty"`
+	BackgroundCompactRatio *float64           `toml:"background_compact_ratio,omitempty" json:"backgroundCompactRatio,omitempty"`
+	IdleMode               IdleCompactionMode `toml:"idle_mode,omitempty" json:"idleMode,omitempty"`
+	IdleLeadSeconds        *int               `toml:"idle_lead_seconds,omitempty" json:"idleLeadSeconds,omitempty"`
+	HandoffTokenCap        int                `toml:"handoff_token_cap,omitempty" json:"handoffTokenCap,omitempty"`
 }
 
 func (c CompactionConfig) EffectiveAutoCompactTokens() int {
@@ -657,6 +699,17 @@ func (c CompactionConfig) EffectiveAutoCompactTokens() int {
 		return DefaultAutoCompactTokens
 	}
 	return c.AutoCompactTokens
+}
+
+func (c CompactionConfig) EffectiveBackgroundCompactRatio() float64 {
+	if c.BackgroundCompactRatio == nil || math.IsNaN(*c.BackgroundCompactRatio) || math.IsInf(*c.BackgroundCompactRatio, 0) || *c.BackgroundCompactRatio <= 0 || *c.BackgroundCompactRatio > 1 {
+		return DefaultBackgroundCompactRatio
+	}
+	return *c.BackgroundCompactRatio
+}
+
+func (c CompactionConfig) EffectiveBackgroundCompactTokens() int {
+	return int(math.Round(float64(c.EffectiveAutoCompactTokens()) * c.EffectiveBackgroundCompactRatio()))
 }
 
 func (c CompactionConfig) EffectiveIdleMode() IdleCompactionMode {
@@ -700,6 +753,41 @@ type VCSConfig struct {
 	FetchIntervalSeconds *int `toml:"fetch_interval_seconds,omitempty" json:"fetchIntervalSeconds,omitempty"`
 }
 
+const (
+	DefaultProviderUpdateCheckIntervalHours = 6
+	DefaultProviderUpdateSoakWindowHours    = 24
+)
+
+type ProviderUpdatesConfig struct {
+	AutoUpdate         bool `toml:"auto_update,omitempty" json:"autoUpdate,omitempty"`
+	CheckIntervalHours int  `toml:"check_interval_hours,omitempty" json:"checkIntervalHours,omitempty"`
+	SoakWindowHours    int  `toml:"soak_window_hours,omitempty" json:"soakWindowHours,omitempty"`
+}
+
+func (p ProviderUpdatesConfig) EffectiveCheckInterval() time.Duration {
+	if p.CheckIntervalHours <= 0 {
+		return DefaultProviderUpdateCheckIntervalHours * time.Hour
+	}
+	return time.Duration(p.CheckIntervalHours) * time.Hour
+}
+
+func (p ProviderUpdatesConfig) EffectiveSoakWindow() time.Duration {
+	if p.SoakWindowHours <= 0 {
+		return DefaultProviderUpdateSoakWindowHours * time.Hour
+	}
+	return time.Duration(p.SoakWindowHours) * time.Hour
+}
+
+func validateProviderUpdates(p ProviderUpdatesConfig) error {
+	if p.CheckIntervalHours < 0 {
+		return fmt.Errorf("invalid provider_updates.check_interval_hours %d: expected >= 0", p.CheckIntervalHours)
+	}
+	if p.SoakWindowHours < 0 {
+		return fmt.Errorf("invalid provider_updates.soak_window_hours %d: expected >= 0", p.SoakWindowHours)
+	}
+	return nil
+}
+
 func (v VCSConfig) EffectiveFetchInterval() time.Duration {
 	if v.FetchIntervalSeconds == nil {
 		return DefaultVCSFetchIntervalSeconds * time.Second
@@ -733,6 +821,7 @@ type Config struct {
 	MCP                         ExternalMCPConfig                                    `toml:"mcp,omitempty" json:"mcp,omitempty"`
 	GitHub                      GitHubConfig                                         `toml:"github,omitempty" json:"github,omitempty"`
 	VCS                         VCSConfig                                            `toml:"vcs,omitempty" json:"vcs,omitempty"`
+	ProviderUpdates             ProviderUpdatesConfig                                `toml:"provider_updates,omitempty" json:"providerUpdates,omitempty"`
 	Providers                   map[domain.ProviderInstanceID]ProviderInstanceConfig `toml:"providers" json:"providers"`
 	MCPServers                  map[string]domain.MCPServerConfig                    `toml:"mcp_servers,omitempty" json:"mcpServers,omitempty"`
 	DisabledSkills              []string                                             `toml:"disabled_skills,omitempty" json:"disabledSkills,omitempty"`
@@ -797,6 +886,10 @@ func DraftAttachmentsDir(homeDir string) string {
 	return filepath.Join(homeDir, DraftAttachmentsDirName)
 }
 
+func TerminalsDir(homeDir string) string {
+	return filepath.Join(homeDir, TerminalsDirName)
+}
+
 // Default models verified 2026-11-29 against claude CLI v2.1.332 (Anthropic docs)
 // and codex-cli 0.172.0 app-server model/list.
 func DefaultConfig(homeDir string) Config {
@@ -818,9 +911,10 @@ func DefaultConfig(homeDir string) Config {
 			ProtectDirty:      new(true),
 		},
 		Compaction: CompactionConfig{
-			AutoCompactTokens: DefaultAutoCompactTokens,
-			IdleMode:          IdleCompactionBeforeCacheExpiry,
-			IdleLeadSeconds:   new(DefaultIdleLeadSeconds),
+			AutoCompactTokens:      DefaultAutoCompactTokens,
+			BackgroundCompactRatio: new(DefaultBackgroundCompactRatio),
+			IdleMode:               IdleCompactionBeforeCacheExpiry,
+			IdleLeadSeconds:        new(DefaultIdleLeadSeconds),
 		},
 		Notifications: NotificationsConfig{
 			Enabled:           new(true),
@@ -933,6 +1027,7 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 	if parsed.Compaction.AutoCompactTokens != 0 {
 		cfg.Compaction.AutoCompactTokens = parsed.Compaction.AutoCompactTokens
 	}
+	cfg.Compaction.BackgroundCompactRatio = cmp.Or(parsed.Compaction.BackgroundCompactRatio, cfg.Compaction.BackgroundCompactRatio)
 	if mode := IdleCompactionMode(strings.ToLower(strings.TrimSpace(string(parsed.Compaction.IdleMode)))); mode != "" {
 		cfg.Compaction.IdleMode = mode
 	}
@@ -965,6 +1060,10 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 	if err := validateVCS(cfg.VCS); err != nil {
 		return Config{}, err
 	}
+	cfg.ProviderUpdates = parsed.ProviderUpdates
+	if err := validateProviderUpdates(cfg.ProviderUpdates); err != nil {
+		return Config{}, err
+	}
 	cfg.Server = ServerConfig{
 		Host:               strings.TrimSpace(parsed.Server.Host),
 		Port:               parsed.Server.Port,
@@ -975,16 +1074,19 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 		TailscaleServePort: parsed.Server.TailscaleServePort,
 	}
 	cfg.Diagnostics = DiagnosticsConfig{
-		PruneIntervalHours:       parsed.Diagnostics.PruneIntervalHours,
-		OutboxRetentionHours:     parsed.Diagnostics.OutboxRetentionHours,
-		ToolPayloadRetentionDays: parsed.Diagnostics.ToolPayloadRetentionDays,
-		OTLPEndpoint:             strings.TrimSpace(parsed.Diagnostics.OTLPEndpoint),
-		OTLPHeaders:              maps.Clone(parsed.Diagnostics.OTLPHeaders),
-		KeepAwake:                clonePtr(parsed.Diagnostics.KeepAwake),
-		TraceEnabled:             clonePtr(parsed.Diagnostics.TraceEnabled),
-		TraceMaxBytes:            parsed.Diagnostics.TraceMaxBytes,
-		TraceMaxFiles:            parsed.Diagnostics.TraceMaxFiles,
-		TraceBatchWindowMs:       parsed.Diagnostics.TraceBatchWindowMs,
+		PruneIntervalHours:           parsed.Diagnostics.PruneIntervalHours,
+		OutboxRetentionHours:         parsed.Diagnostics.OutboxRetentionHours,
+		ToolPayloadRetentionDays:     parsed.Diagnostics.ToolPayloadRetentionDays,
+		OTLPEndpoint:                 strings.TrimSpace(parsed.Diagnostics.OTLPEndpoint),
+		OTLPHeaders:                  maps.Clone(parsed.Diagnostics.OTLPHeaders),
+		KeepAwake:                    clonePtr(parsed.Diagnostics.KeepAwake),
+		TraceEnabled:                 clonePtr(parsed.Diagnostics.TraceEnabled),
+		TraceMaxBytes:                parsed.Diagnostics.TraceMaxBytes,
+		TraceMaxFiles:                parsed.Diagnostics.TraceMaxFiles,
+		TraceBatchWindowMs:           parsed.Diagnostics.TraceBatchWindowMs,
+		IncrementalVacuumBatchPages:  parsed.Diagnostics.IncrementalVacuumBatchPages,
+		IncrementalVacuumMaxWALBytes: parsed.Diagnostics.IncrementalVacuumMaxWALBytes,
+		IncrementalVacuumRestMs:      parsed.Diagnostics.IncrementalVacuumRestMs,
 	}
 	if len(parsed.PairingTokens) > 0 {
 		cfg.PairingTokens = slices.Clone(parsed.PairingTokens)
@@ -1198,6 +1300,10 @@ func mergeProviderConfig(base, override ProviderInstanceConfig) ProviderInstance
 		Workdir:         cmp.Or(override.Workdir, base.Workdir),
 		AuthMethod:      cmp.Or(override.AuthMethod, base.AuthMethod),
 		RegistryVersion: cmp.Or(override.RegistryVersion, base.RegistryVersion),
+		UpgradeCommand:  slices.Clone(base.UpgradeCommand),
+	}
+	if len(override.UpgradeCommand) > 0 {
+		merged.UpgradeCommand = slices.Clone(override.UpgradeCommand)
 	}
 	if len(override.Args) > 0 {
 		merged.Args = override.Args
@@ -1343,6 +1449,15 @@ func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, toke
 	if diag.TraceBatchWindowMs < 0 {
 		return fmt.Errorf("invalid diagnostics.trace_batch_window_ms %d", diag.TraceBatchWindowMs)
 	}
+	if diag.IncrementalVacuumBatchPages < 0 {
+		return fmt.Errorf("invalid diagnostics.incremental_vacuum_batch_pages %d", diag.IncrementalVacuumBatchPages)
+	}
+	if diag.IncrementalVacuumMaxWALBytes < 0 {
+		return fmt.Errorf("invalid diagnostics.incremental_vacuum_max_wal_bytes %d", diag.IncrementalVacuumMaxWALBytes)
+	}
+	if diag.IncrementalVacuumRestMs < 0 {
+		return fmt.Errorf("invalid diagnostics.incremental_vacuum_rest_ms %d", diag.IncrementalVacuumRestMs)
+	}
 	for _, tok := range tokens {
 		if strings.TrimSpace(tok.ID) == "" || strings.TrimSpace(tok.TokenHash) == "" {
 			return fmt.Errorf("pairing token requires non-empty id and token_hash")
@@ -1386,6 +1501,9 @@ func validateNotifications(n NotificationsConfig) error {
 func validateCompaction(c CompactionConfig) error {
 	if c.AutoCompactTokens != 0 && (c.AutoCompactTokens < MinAutoCompactTokens || c.AutoCompactTokens > MaxAutoCompactTokens) {
 		return fmt.Errorf("invalid compaction.auto_compact_tokens %d: expected %d..%d", c.AutoCompactTokens, MinAutoCompactTokens, MaxAutoCompactTokens)
+	}
+	if c.BackgroundCompactRatio != nil && (math.IsNaN(*c.BackgroundCompactRatio) || math.IsInf(*c.BackgroundCompactRatio, 0) || *c.BackgroundCompactRatio <= 0 || *c.BackgroundCompactRatio > 1) {
+		return fmt.Errorf("invalid compaction.background_compact_ratio %v: expected (0, 1]", *c.BackgroundCompactRatio)
 	}
 	if c.IdleMode != "" && !ValidIdleCompactionMode(c.IdleMode) {
 		return fmt.Errorf("invalid compaction.idle_mode %q: expected before_cache_expiry, on_return, or never", c.IdleMode)
@@ -1978,6 +2096,7 @@ func (c Config) Clone() Config {
 	out.WorktreeCleanup.CleanSettled = clonePtr(c.WorktreeCleanup.CleanSettled)
 	out.WorktreeCleanup.CleanMergedPR = clonePtr(c.WorktreeCleanup.CleanMergedPR)
 	out.WorktreeCleanup.ProtectDirty = clonePtr(c.WorktreeCleanup.ProtectDirty)
+	out.Compaction.BackgroundCompactRatio = clonePtr(c.Compaction.BackgroundCompactRatio)
 	out.Compaction.IdleLeadSeconds = clonePtr(c.Compaction.IdleLeadSeconds)
 	out.Server.AllowedOrigins = slices.Clone(c.Server.AllowedOrigins)
 	out.Diagnostics.OTLPHeaders = maps.Clone(c.Diagnostics.OTLPHeaders)

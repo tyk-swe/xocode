@@ -40,8 +40,9 @@ type sidebarSection struct {
 }
 
 type gitState struct {
-	status *checkpoint.WorkspaceGitStatus
-	err    string
+	status  *checkpoint.WorkspaceGitStatus
+	err     string
+	syncErr string
 }
 
 func newGitState(status checkpoint.WorkspaceGitStatus, err error) gitState {

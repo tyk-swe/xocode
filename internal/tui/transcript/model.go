@@ -58,6 +58,7 @@ type Model struct {
 	offset   int
 	width    int
 	sync     syncState
+	find     findState
 }
 
 func New(palette ui.Palette) Model {
@@ -68,6 +69,17 @@ func New(palette ui.Palette) Model {
 
 func (m Model) SetPalette(palette ui.Palette) Model {
 	m.renderer = renderer{palette: palette, md: markdown.New(palette)}
+	if m.find.open {
+		editing := m.find.editing
+		q := m.find.query
+		input := ui.NewInput(palette, "Find in thread…")
+		input.SetValue(q)
+		input.CursorEnd()
+		if editing {
+			input.Focus()
+		}
+		m.find.input = input
+	}
 	m.cache = nil
 	if len(m.entries) == 0 {
 		return m
@@ -100,6 +112,7 @@ func (m Model) Show(thread domain.ThreadID, entries []Entry) Model {
 	stick := switched || m.atBottom()
 	if switched {
 		m.cache, m.toggled, m.focused = nil, nil, ""
+		m.find = findState{}
 	}
 	m.thread, m.entries = thread, entries
 	m.sync = syncState{}
@@ -129,6 +142,9 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		m.entries = m.entries[:last]
 		m.spans = m.spans[:last]
 		m.rows = m.spans[last-1].end
+		if m.find.open {
+			m = m.recomputeFindMatches("", 0, false)
+		}
 		if stick {
 			return m.Bottom(), true
 		}
@@ -158,6 +174,9 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn, shellCache: shellCache})
 		m.cache[entry.Key] = idx
 		m.rows = m.spans[idx].end
+		if m.find.open {
+			m = m.recomputeFindMatches("", 0, false)
+		}
 		if stick {
 			return m.Bottom(), true
 		}
@@ -201,6 +220,9 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 	m.entries[last] = *entry
 	m.spans[last] = span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn, shellCache: shellCache}
 	m.rows = m.spans[last].end
+	if m.find.open {
+		m = m.recomputeFindMatches("", 0, false)
+	}
 	if stick {
 		return m.Bottom(), true
 	}
@@ -499,6 +521,18 @@ func (m Model) drawBlock(block Block, open, focused bool, prev *span, allowIncre
 }
 
 func (m Model) layout(stick bool) Model {
+	m = m.layoutSpans(stick)
+	if m.find.open {
+		m = m.recomputeFindMatches("", 0, false)
+	}
+	if stick {
+		return m.Bottom()
+	}
+	return m.scrollTo(m.offset)
+}
+
+func (m Model) layoutSpans(stick bool) Model {
+	_ = stick
 	cache := make(map[string]int, len(m.entries))
 	spans := make([]span, len(m.entries))
 	rows := 0
@@ -529,10 +563,7 @@ func (m Model) layout(stick bool) Model {
 		previousCompact = isCompact
 	}
 	m.cache, m.spans, m.rows = cache, spans, rows
-	if stick {
-		return m.Bottom()
-	}
-	return m.scrollTo(m.offset)
+	return m
 }
 
 func (m Model) firstSpan(line int) int {
@@ -540,10 +571,24 @@ func (m Model) firstSpan(line int) int {
 }
 
 func (m Model) Click(row int) (Model, Action) {
+	return m.ClickAt(-1, row)
+}
+
+func (m Model) ClickAt(col, row int) (Model, Action) {
+	if m.findBarHeight() > 0 && row == 0 {
+		if col >= 0 {
+			return m.handleFindBarClick(col), nil
+		}
+		return m, nil
+	}
 	if row == m.viewport.Height()-1 && !m.atBottom() {
 		return m.Bottom(), nil
 	}
-	line := m.offset + row
+	bodyRow := row - m.findBarHeight()
+	if bodyRow < 0 {
+		return m, nil
+	}
+	line := m.offset + bodyRow
 	i := m.firstSpan(line)
 	if i == len(m.spans) || line < m.spans[i].start {
 		return m, nil
@@ -584,8 +629,12 @@ func (m Model) Scroll(msg tea.Msg) (Model, tea.Cmd) {
 	return m, cmd
 }
 
+func (m Model) bodyHeight() int {
+	return max(m.viewport.Height()-m.findBarHeight(), 0)
+}
+
 func (m Model) contentHeight() int {
-	height := m.viewport.Height()
+	height := m.bodyHeight()
 	if !m.atBottom() {
 		return max(height-1, 0)
 	}
@@ -593,26 +642,41 @@ func (m Model) contentHeight() int {
 }
 
 func (m Model) scrollTo(offset int) Model {
-	height := m.viewport.Height()
-	m.offset = max(0, min(offset, m.rows-height))
+	bodyH := m.bodyHeight()
+	m.offset = max(0, min(offset, m.rows-bodyH))
 	visible := m.contentHeight()
 	lines := make([]string, min(max(m.rows-m.offset, 0), visible))
-	for _, block := range m.spans[m.firstSpan(m.offset):] {
+	first := m.firstSpan(m.offset)
+	for i := first; i < len(m.spans); i++ {
+		block := m.spans[i]
 		if block.start >= m.offset+visible {
 			break
 		}
 		start := max(block.start, m.offset)
-		copy(lines[start-m.offset:], block.lines[start-block.start:])
+		end := min(block.end, m.offset+visible)
+		for r := start; r < end; r++ {
+			lineInSpan := r - block.start
+			line := block.lines[lineInSpan]
+			if m.find.open && len(m.find.matches) > 0 {
+				if ranges := m.lineMatchesFor(i, lineInSpan); len(ranges) > 0 {
+					line = highlightANSILine(line, ranges, m.renderer.palette)
+				}
+			}
+			lines[r-m.offset] = line
+		}
+	}
+	if m.findBarHeight() > 0 {
+		lines = append([]string{""}, lines...)
 	}
 	m.viewport.SetContentLines(lines)
 	return m
 }
 
-func (m Model) atBottom() bool       { return m.offset+m.viewport.Height() >= m.rows }
-func (m Model) PageUp() Model        { return m.LineUp(max(m.viewport.Height()-1, 1)) }
-func (m Model) PageDown() Model      { return m.LineDown(max(m.viewport.Height()-1, 1)) }
-func (m Model) HalfPageUp() Model    { return m.LineUp(m.viewport.Height() / 2) }
-func (m Model) HalfPageDown() Model  { return m.LineDown(m.viewport.Height() / 2) }
+func (m Model) atBottom() bool       { return m.offset+m.bodyHeight() >= m.rows }
+func (m Model) PageUp() Model        { return m.LineUp(max(m.bodyHeight()-1, 1)) }
+func (m Model) PageDown() Model      { return m.LineDown(max(m.bodyHeight()-1, 1)) }
+func (m Model) HalfPageUp() Model    { return m.LineUp(m.bodyHeight() / 2) }
+func (m Model) HalfPageDown() Model  { return m.LineDown(m.bodyHeight() / 2) }
 func (m Model) LineUp(n int) Model   { return m.scrollTo(m.offset - n) }
 func (m Model) LineDown(n int) Model { return m.scrollTo(m.offset + n) }
 func (m Model) Top() Model           { return m.scrollTo(0) }
@@ -623,12 +687,17 @@ func (m Model) View(frame int) string {
 		return ""
 	}
 	view := strings.ReplaceAll(m.viewport.View(), ui.SpinnerSlot, ui.SpinnerFrame(frame))
-	if m.atBottom() {
+	if !m.find.open && m.atBottom() {
 		return view
 	}
 	rows := strings.Split(view, "\n")
-	label := lipgloss.NewStyle().Foreground(m.renderer.palette.Text).Background(m.renderer.palette.Element).Render(ansi.Truncate(jumpLabel, m.width, ""))
-	rows[len(rows)-1] = strings.Repeat(" ", max(m.width-ansi.StringWidth(label), 0)/2) + label
+	if m.find.open && len(rows) > 0 {
+		rows[0] = m.renderFindBar()
+	}
+	if !m.atBottom() && len(rows) > m.findBarHeight() {
+		label := lipgloss.NewStyle().Foreground(m.renderer.palette.Text).Background(m.renderer.palette.Element).Render(ansi.Truncate(jumpLabel, m.width, ""))
+		rows[len(rows)-1] = strings.Repeat(" ", max(m.width-ansi.StringWidth(label), 0)/2) + label
+	}
 	return strings.Join(rows, "\n")
 }
 

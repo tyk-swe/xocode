@@ -25,7 +25,7 @@ func (f *ProviderFallback) Notice() string {
 		return ""
 	}
 	sameProvider := f.Requested == f.Selected
-	sameModel := f.RequestedModel == "" || f.SelectedModel == "" || f.RequestedModel == f.SelectedModel
+	sameModel := strings.TrimSpace(f.RequestedModel) == strings.TrimSpace(f.SelectedModel)
 	if sameProvider && sameModel {
 		return ""
 	}

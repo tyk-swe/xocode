@@ -285,9 +285,11 @@ func doctorBody(m Model, width int) []string {
 	report := *m.doctor.report
 	sections := []statusSection{
 		doctorEnvironmentSection(report),
+		doctorTailscaleServeSection(report.TailscaleServe),
 		doctorHostSection(report.Host),
 		doctorProcessesSection(report.Processes),
 		doctorProvidersSection(report),
+		doctorVCSSection(report.VCS),
 		doctorStateSection(report),
 	}
 	if report.Fix.Applied {
@@ -347,6 +349,17 @@ func doctorEnvironmentSection(report DoctorReport) statusSection {
 		statusRow{"Config", report.ConfigPath},
 		statusRow{"Database", report.DBPath},
 	)
+	if report.AutoVacuum != "" {
+		storageVal := fmt.Sprintf("auto_vacuum=%s · freelist %s · wal %s",
+			report.AutoVacuum,
+			humanize.Bytes(uint64(max(int64(0), report.FreelistBytes))),
+			humanize.Bytes(uint64(max(int64(0), report.WALSizeBytes))),
+		)
+		if report.OfflineCompactionNeeded {
+			storageVal += " · run `xocode doctor compact` offline"
+		}
+		rows = append(rows, statusRow{"Storage", storageVal})
+	}
 	return statusSection{
 		title: "Environment",
 		rows:  rows,
@@ -360,7 +373,41 @@ func doctorReportIssues(report DoctorReport) []string {
 	hasAvailableProvider := slices.ContainsFunc(report.Providers, func(p DoctorProviderSummary) bool {
 		return p.Enabled && p.Available
 	})
-	return usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider)
+	var tsHealth usererr.TailscaleServeHealth
+	if report.TailscaleServe != nil {
+		tsHealth = usererr.TailscaleServeHealth{
+			Enabled:   report.TailscaleServe.Enabled,
+			Degraded:  strings.EqualFold(report.TailscaleServe.Status, "degraded"),
+			LastError: report.TailscaleServe.LastError,
+		}
+	}
+	return usererr.DoctorHealthIssues(report.IntegrityCheck, report.Git.Available, hasAvailableProvider, tsHealth)
+}
+
+func doctorTailscaleServeSection(ts *DoctorTailscaleServeStatus) statusSection {
+	if ts == nil || !ts.Enabled {
+		return statusSection{title: "Tailscale Serve"}
+	}
+	rows := []statusRow{
+		{"Status", cmp.Or(strings.TrimSpace(ts.Status), "unknown")},
+		{"URL", ts.PublicURL},
+	}
+	if ts.ServePort > 0 {
+		rows = append(rows, statusRow{"HTTPS port", strconv.Itoa(ts.ServePort)})
+	}
+	if ts.RouteHolder != "" {
+		rows = append(rows, statusRow{"Route holder", ts.RouteHolder})
+	}
+	if !ts.LastCheckAt.IsZero() {
+		rows = append(rows, statusRow{"Last check", ts.LastCheckAt.UTC().Format("2006-01-02T15:04:05Z")})
+	}
+	if !ts.LastHealthyAt.IsZero() {
+		rows = append(rows, statusRow{"Last healthy", ts.LastHealthyAt.UTC().Format("2006-01-02T15:04:05Z")})
+	}
+	if ts.LastError != "" {
+		rows = append(rows, statusRow{"Last error", ts.LastError})
+	}
+	return statusSection{title: "Tailscale Serve", rows: rows}
 }
 
 func doctorProvidersSection(report DoctorReport) statusSection {
@@ -381,10 +428,21 @@ func doctorProvidersSection(report DoctorReport) statusSection {
 		if p.Version != "" {
 			parts = append(parts, p.Version)
 		}
+		if p.Compatibility != "" {
+			parts = append(parts, string(p.Compatibility))
+		}
 		if p.ExecutablePath != "" {
 			parts = append(parts, p.ExecutablePath)
 		}
-		if p.Error != "" {
+		if p.PolicyDetail != "" && p.Compatibility != "" && p.Compatibility != "supported" {
+			parts = append(parts, p.PolicyDetail)
+		}
+		if p.Remediation != "" {
+			parts = append(parts, p.Remediation)
+		} else if p.PackageManagerHint != "" {
+			parts = append(parts, p.PackageManagerHint)
+		}
+		if p.Error != "" && p.Remediation == "" {
 			parts = append(parts, p.Error)
 		}
 		rows = append(rows, statusRow{
@@ -414,6 +472,47 @@ func doctorProviderStatus(p DoctorProviderSummary) string {
 	}
 }
 
+func doctorVCSSection(vcs DoctorVCSStatus) statusSection {
+	if !vcs.Enabled && vcs.TrackedRepos == 0 && len(vcs.Repos) == 0 {
+		return statusSection{}
+	}
+	mode := "disabled"
+	if vcs.Enabled {
+		mode = fmt.Sprintf("enabled (%ds interval)", vcs.FetchIntervalSeconds)
+	}
+	rows := []statusRow{
+		{"Background fetch", mode},
+		{"Tracked repos", fmt.Sprintf("%d (%d failing)", vcs.TrackedRepos, vcs.FailingRepos)},
+	}
+	for _, r := range vcs.Repos {
+		var parts []string
+		switch {
+		case r.LastFetchError != "":
+			parts = append(parts, fmt.Sprintf("fetch failing (streak %d): %s", r.FailureStreak, r.LastFetchError))
+		case !r.LastFetchSuccessAt.IsZero():
+			parts = append(parts, "fetch ok")
+		case vcs.Enabled:
+			parts = append(parts, "fetch pending")
+		default:
+			parts = append(parts, "fetch disabled")
+		}
+		if r.LastAutoPullError != "" {
+			parts = append(parts, "auto-pull error: "+r.LastAutoPullError)
+		} else if r.LastAutoPullSkip != "" {
+			parts = append(parts, "auto-pull skipped: "+r.LastAutoPullSkip)
+		}
+		label := r.RepoRoot
+		if idx := strings.LastIndex(label, "/"); idx >= 0 && idx+1 < len(label) {
+			label = label[idx+1:]
+		}
+		rows = append(rows, statusRow{
+			label: cmp.Or(label, r.RepoRoot),
+			value: strings.Join(parts, " · "),
+		})
+	}
+	return statusSection{title: "VCS sync", rows: rows}
+}
+
 func doctorStateSection(report DoctorReport) statusSection {
 	threads := fmt.Sprintf("%d active, %d archived, %d deleted", report.ThreadCount, report.ArchivedThreadCount, report.DeletedThreadCount)
 	workflows := fmt.Sprintf("%d runs, %d pending asks", report.WorkflowRunCount, report.PendingWorkflowAsks)
@@ -438,6 +537,36 @@ func doctorStateSection(report DoctorReport) statusSection {
 			),
 		})
 	}
+	if report.LastWorktreeCleanup != nil {
+		var skipped []DoctorOrphanWorktree
+		for _, o := range report.LastWorktreeCleanup.Orphans {
+			if !o.Cleaned {
+				skipped = append(skipped, o)
+			}
+		}
+		rows = append(rows, statusRow{
+			"Worktree cleanup",
+			usererr.FormatDoctorLastWorktreeCleanup(
+				report.LastWorktreeCleanup.RanAt,
+				report.LastWorktreeCleanup.Evaluated,
+				report.LastWorktreeCleanup.Enqueued,
+				report.LastWorktreeCleanup.OrphansCleaned,
+				len(skipped),
+			),
+		})
+		if len(skipped) > 0 {
+			rows = append(rows, statusRow{
+				"Skipped orphans",
+				fmt.Sprintf("%d · inspect paths manually or press f to retry", len(skipped)),
+			})
+			for _, o := range skipped {
+				rows = append(rows, statusRow{
+					"Skipped orphan",
+					fmt.Sprintf("%s (%s)", o.Path, cmp.Or(strings.TrimSpace(o.Reason), "skipped")),
+				})
+			}
+		}
+	}
 	return statusSection{title: "State", rows: rows}
 }
 
@@ -447,6 +576,17 @@ func doctorFixSection(fix DoctorFixSummary) statusSection {
 		{"Cleaned queue items", fmt.Sprintf("%d", fix.PrunedOutboxRows)},
 		{"Cleaned checkpoints", fmt.Sprintf("%d", fix.PrunedCheckpointRefs)},
 		{"Cleaned worktrees", fmt.Sprintf("%d", fix.PrunedWorktreeRepos)},
+		{"Cleaned orphans", fmt.Sprintf("%d", fix.CleanedOrphanWorktrees)},
+		{"Skipped orphans", fmt.Sprintf("%d", fix.SkippedOrphanWorktrees)},
+	}
+	if fix.PagesReclaimed > 0 {
+		rows = append(rows, statusRow{"Pages reclaimed", fmt.Sprintf("%d", fix.PagesReclaimed)})
+	}
+	if fix.DeferredByWAL {
+		rows = append(rows, statusRow{"Incremental vacuum", "paused (WAL limit reached)"})
+	}
+	if fix.OfflineCompactionNeeded {
+		rows = append(rows, statusRow{"Offline compaction", "needed (stop server, run `xocode doctor compact`)"})
 	}
 	if fix.PrunedAttachments > 0 {
 		rows = append(rows, statusRow{"Cleaned files", fmt.Sprintf("%d", fix.PrunedAttachments)})

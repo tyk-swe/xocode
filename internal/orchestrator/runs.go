@@ -24,9 +24,11 @@ type Runs struct {
 	workspacesService        *Workspaces
 	interruptTimeout         time.Duration
 	leases                   *workspaceLeases
+	pacer                    *delegationPacer
 	recordPersistenceFailure func(error)
 	registry                 *provider.Registry
 	sessions                 *SessionManager
+	bgCompaction             *backgroundCompactionCoordinator
 	setupTimeout             time.Duration
 	worker                   *EffectWorker
 }
@@ -250,6 +252,9 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 		resumesUsageLimit: cmd.UsageLimitRetryOf != "",
 		scheduledTaskID:   cmd.ScheduledTaskID,
 	}
+	if incoming.message.IsCompactCommand() || (incoming.freshContext && incoming.scheduledTaskID == "") {
+		change.invalidateCompaction = true
+	}
 
 	var runID *domain.RunID
 	switch resolvedMode.Type {
@@ -317,12 +322,11 @@ func (p CommandPolicy) DecideMessageDispatch(change *threadChange, cmd domain.Me
 			return SendMessageResult{}, err
 		}
 		if resolvedMode.Type == domain.DispatchRestartActive {
-			restartEvents, restart, err := decideRestartAttempt(proj, change.cmdID, *targetRunID, mid, cmd.ModelSelection, now)
+			sub, err := decideRestartAttempt(proj, change.cmdID, *targetRunID, mid, cmd.ModelSelection, now)
 			if err != nil {
 				return SendMessageResult{}, err
 			}
-			change.events = append(change.events, restartEvents...)
-			change.effects = append(change.effects, restart)
+			change.absorb(sub)
 		} else {
 			change.addEffect(change.cmdID, domain.OutboxEffectRequest{
 				Type:           domain.EffectProviderTurnSteer,
@@ -372,28 +376,29 @@ func (p CommandPolicy) startRun(change *threadChange, cmdID domain.CommandID, in
 	status, launch := runLaunch(input.preparation)
 
 	if err := change.emit(domain.EventRunCreated, domain.Run{
-		ID:                   runID,
-		ThreadID:             proj.Thread.ID,
-		Ordinal:              nextRunOrdinal(proj),
-		ProviderInstanceID:   input.model.InstanceID,
-		ModelSelection:       input.model,
-		RuntimeMode:          clonePtr(input.runtimeMode),
-		InteractionMode:      clonePtr(input.interactionMode),
-		ProviderThreadID:     conversation,
-		UserMessageID:        mid,
-		RootNodeID:           &rootNodeID,
-		ActiveAttemptID:      &attemptID,
-		Status:               status,
-		FreshContext:         input.freshContext,
-		ScheduledTaskID:      input.scheduledTaskID,
-		WorkspacePreparation: input.preparation,
-		OutputSchema:         input.outputSchema,
-		DelegatedTaskID:      input.taskID,
-		Notification:         input.notification,
-		GoalContinuation:     input.goalContinuation,
-		PermissionCeiling:    input.ceiling,
-		RequestedAt:          now,
-		StartedAt:            &now,
+		ID:                         runID,
+		ThreadID:                   proj.Thread.ID,
+		Ordinal:                    nextRunOrdinal(proj),
+		ProviderInstanceID:         input.model.InstanceID,
+		ModelSelection:             input.model,
+		RuntimeMode:                clonePtr(input.runtimeMode),
+		InteractionMode:            clonePtr(input.interactionMode),
+		ProviderThreadID:           conversation,
+		UserMessageID:              mid,
+		RootNodeID:                 &rootNodeID,
+		ActiveAttemptID:            &attemptID,
+		Status:                     status,
+		FreshContext:               input.freshContext,
+		ScheduledTaskID:            input.scheduledTaskID,
+		WorkspacePreparation:       input.preparation,
+		OutputSchema:               input.outputSchema,
+		DelegatedTaskID:            input.taskID,
+		Notification:               input.notification,
+		GoalContinuation:           input.goalContinuation,
+		RestartContinuationOfRunID: clonePtr(input.restartContinuationOfRunID),
+		PermissionCeiling:          input.ceiling,
+		RequestedAt:                now,
+		StartedAt:                  &now,
 	}, &runID, &rootNodeID); err != nil {
 		return "", err
 	}

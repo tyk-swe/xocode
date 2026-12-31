@@ -38,15 +38,31 @@ func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
 			}
 		}
 	}
-	submitting := req.Action != "list"
+	submitting := req.Action != "list" && req.Action != "deliveries"
 	return startOperationWithSpec(m, operationSpec[scheduler.Result]{
 		title:      "Schedules",
 		submitting: submitting,
 		run:        func(ctx context.Context, b Backend) (scheduler.Result, error) { return b.Schedule(ctx, req) },
 		onSuccessUI: func(m Model, res scheduler.Result) (Model, tea.Cmd) {
+			if req.Action == "deliveries" {
+				title := "Webhook deliveries"
+				if res.Task != nil && res.Task.Title != "" {
+					title = res.Task.Title + " deliveries"
+				}
+				return m.details(title, formatWebhookDeliveries(res.Deliveries)), nil
+			}
 			if req.Action != "list" {
 				if res.Task != nil {
-					return m.details(res.Task.Title, formatScheduleTask(*res.Task)), nil
+					body := formatScheduleTask(*res.Task)
+					if res.WebhookURL != "" {
+						body = "Webhook URL (shown once): " + res.WebhookURL + "\n\n" + body
+					}
+					var toastCmd tea.Cmd
+					if res.FallbackNotice != "" {
+						body = "Warning: " + res.FallbackNotice + "\n\n" + body
+						toastCmd = m.setToast(toastInfo, res.FallbackNotice)
+					}
+					return m.details(res.Task.Title, body), toastCmd
 				}
 				return m.closeDialogs(), m.setToast(toastSuccess, "Schedule deleted")
 			}
@@ -58,6 +74,8 @@ func (m Model) schedule(req scheduler.Request) (Model, tea.Cmd) {
 				item.Description = "Disabled"
 				if task.NextRunAt != nil {
 					item.Description = "Next " + task.NextRunAt.Local().Format(time.RFC1123)
+				} else if task.Schedule.Type == domain.ScheduleTypeWebhook && task.Enabled {
+					item.Description = "Webhook (listening)"
 				}
 				items = append(items, item)
 			}
@@ -72,6 +90,11 @@ func (m Model) taskActions(task domain.ScheduledTask) (Model, tea.Cmd) {
 	items := []dialog.Item[intent]{
 		option("Inspect", func(m Model) (Model, tea.Cmd) { return m.details(task.Title, formatScheduleTask(task)), nil }),
 		option("Edit", func(m Model) (Model, tea.Cmd) { return m.scheduleForm(task) }),
+	}
+	if task.Schedule.Type == domain.ScheduleTypeWebhook {
+		items = append(items, option("Deliveries", func(m Model) (Model, tea.Cmd) {
+			return m.schedule(scheduler.Request{Action: "deliveries", ID: task.ID, Limit: 20})
+		}))
 	}
 	toggle := "enable"
 	if task.Enabled {
@@ -106,7 +129,7 @@ func (m Model) editSchedule(req scheduler.Request, when string) (Model, tea.Cmd)
 	}
 	return m.form("Schedule", []dialog.Field{
 		{Label: "Title", Value: req.Title},
-		{Label: "Schedule", Value: when, Placeholder: "e.g. 1h, 30m, or 2026-01-15T09:00:00Z", Required: true},
+		{Label: "Schedule", Value: when, Placeholder: "e.g. 1h, 30m, 2026-01-15T09:00:00Z, or webhook", Required: true},
 		{Label: "Bind to active thread", Value: bind, Choices: []string{"yes", "no", "keep"}, Required: true},
 		{Label: "Fresh session", Value: yesNo(*req.FreshSession), Choices: []string{"yes", "no"}, Required: true},
 		{Label: "Enabled", Value: yesNo(*req.Enabled), Choices: []string{"yes", "no"}, Required: true},

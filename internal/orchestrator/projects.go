@@ -200,14 +200,14 @@ func (e *Projects) RelocateProject(ctx context.Context, input RelocateProjectInp
 	if rawNewRoot == "" {
 		return domain.Project{}, errors.New("new workspace root is required")
 	}
-	if err := CheckWorkspaceReachable(rawNewRoot); err != nil {
+	if err := CheckRelocateTarget(rawNewRoot); err != nil {
 		return domain.Project{}, err
 	}
 	canonNewRoot, err := checkpoint.CanonicalizePath(rawNewRoot)
 	if err != nil {
 		return domain.Project{}, err
 	}
-	if err := CheckWorkspaceReachable(canonNewRoot); err != nil {
+	if err := CheckRelocateTarget(canonNewRoot); err != nil {
 		return domain.Project{}, err
 	}
 

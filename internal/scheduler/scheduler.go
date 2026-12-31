@@ -82,41 +82,49 @@ type Scheduler struct {
 	usageLimitFailover UsageLimitFailover
 	capabilities       CapabilityLookup
 	compactionConfig   func() config.CompactionConfig
+	secrets            SecretStore
 	tickHooks          []TickHook
 
-	mu                sync.Mutex
-	runCtx            context.Context
-	cancel            context.CancelFunc
-	running           map[domain.ScheduledTaskID]bool
-	runningHooks      map[int]bool
-	failedCompactions map[domain.RunID]struct{}
-	usageLimitWaits   map[domain.ThreadID]usageLimitWaitEntry
-	failoverEpoch     atomic.Uint64
-	taskSem           chan struct{}
-	gateSem           chan struct{}
-	hookSem           chan struct{}
-	deferredTasks     atomic.Bool
-	deferredGates     atomic.Bool
-	wakeCh            chan struct{}
-	wg                sync.WaitGroup
-	workerWg          sync.WaitGroup
+	mu                  sync.Mutex
+	runCtx              context.Context
+	cancel              context.CancelFunc
+	running             map[domain.ScheduledTaskID]bool
+	runningHooks        map[int]bool
+	failedCompactions   map[domain.RunID]struct{}
+	idleCompactionSkips map[domain.ThreadID]idleCompactionSkipEntry
+	usageLimitWaits     map[domain.ThreadID]usageLimitWaitEntry
+	webhookBaseURL      string
+	webhookRates        map[string][]time.Time
+	webhookDedupe       map[string]map[string]time.Time
+	failoverEpoch       atomic.Uint64
+	taskSem             chan struct{}
+	gateSem             chan struct{}
+	hookSem             chan struct{}
+	deferredTasks       atomic.Bool
+	deferredGates       atomic.Bool
+	wakeCh              chan struct{}
+	wg                  sync.WaitGroup
+	workerWg            sync.WaitGroup
 }
 
 func New(st *store.Store, threads ThreadCreator, runs *orchestrator.Runs, opts ...Option) *Scheduler {
 	s := &Scheduler{
-		store:             st,
-		threads:           threads,
-		runs:              runs,
-		clock:             func() time.Time { return time.Now().UTC() },
-		gateTimeout:       defaultGateTimeout,
-		running:           map[domain.ScheduledTaskID]bool{},
-		runningHooks:      map[int]bool{},
-		failedCompactions: map[domain.RunID]struct{}{},
-		usageLimitWaits:   map[domain.ThreadID]usageLimitWaitEntry{},
-		taskSem:           make(chan struct{}, maxConcurrentTasks),
-		gateSem:           make(chan struct{}, maxConcurrentGates),
-		hookSem:           make(chan struct{}, maxConcurrentHooks),
-		wakeCh:            make(chan struct{}, 1),
+		store:               st,
+		threads:             threads,
+		runs:                runs,
+		clock:               func() time.Time { return time.Now().UTC() },
+		gateTimeout:         defaultGateTimeout,
+		running:             map[domain.ScheduledTaskID]bool{},
+		runningHooks:        map[int]bool{},
+		failedCompactions:   map[domain.RunID]struct{}{},
+		idleCompactionSkips: map[domain.ThreadID]idleCompactionSkipEntry{},
+		usageLimitWaits:     map[domain.ThreadID]usageLimitWaitEntry{},
+		webhookRates:        map[string][]time.Time{},
+		webhookDedupe:       map[string]map[string]time.Time{},
+		taskSem:             make(chan struct{}, maxConcurrentTasks),
+		gateSem:             make(chan struct{}, maxConcurrentGates),
+		hookSem:             make(chan struct{}, maxConcurrentHooks),
+		wakeCh:              make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -516,13 +524,15 @@ func (s *Scheduler) SaveTask(ctx context.Context, task domain.ScheduledTask) (do
 }
 
 func (s *Scheduler) SaveTaskForRequest(ctx context.Context, task domain.ScheduledTask, creationID domain.ScheduledTaskID) (domain.ScheduledTask, error) {
-	if task.Schedule.Type == domain.ScheduleTypeWebhook {
-		return domain.ScheduledTask{}, fmt.Errorf("webhook schedules require an external relay and are not supported in local xocode")
-	}
+	res, err := s.SaveTaskWithResult(ctx, task, creationID)
+	return res.Task, err
+}
+
+func (s *Scheduler) SaveTaskWithResult(ctx context.Context, task domain.ScheduledTask, creationID domain.ScheduledTaskID) (SaveTaskResult, error) {
 	now := s.clock()
 	next, err := ComputeNextRun(task.Schedule, now)
 	if err != nil {
-		return domain.ScheduledTask{}, err
+		return SaveTaskResult{}, err
 	}
 	saved := task
 	if task.ID == "" {
@@ -535,6 +545,42 @@ func (s *Scheduler) SaveTaskForRequest(ctx context.Context, task domain.Schedule
 	if saved.Enabled {
 		saved.NextRunAt = next
 	}
+
+	var existingWebhook *domain.WebhookScheduleConfig
+	if task.ID != "" {
+		if existing, found, getErr := s.store.ScheduledTasks().Get(ctx, task.ID); getErr == nil && found {
+			existingWebhook = existing.Schedule.Webhook
+		}
+	} else if creationID != "" {
+		if existing, found, getErr := s.store.ScheduledTasks().Get(ctx, creationID); getErr == nil && found {
+			return SaveTaskResult{Task: existing}, nil
+		}
+	}
+
+	var webhookPath string
+	if saved.Schedule.Type == domain.ScheduleTypeWebhook {
+		cfg, path, prepErr := s.prepareWebhookConfigForSave(ctx, existingWebhook, saved.Schedule.Webhook)
+		if prepErr != nil {
+			return SaveTaskResult{}, prepErr
+		}
+		saved.Schedule.Webhook = cfg
+		webhookPath = path
+	} else {
+		saved.Schedule.Webhook = nil
+	}
+
+	var replacedSecretRef domain.SecretRef
+	if existingWebhook != nil && existingWebhook.HMAC != nil && existingWebhook.HMAC.SecretRef != "" {
+		newRef := domain.SecretRef("")
+		if saved.Schedule.Webhook != nil && saved.Schedule.Webhook.HMAC != nil {
+			newRef = saved.Schedule.Webhook.HMAC.SecretRef
+		}
+		if newRef != existingWebhook.HMAC.SecretRef {
+			replacedSecretRef = existingWebhook.HMAC.SecretRef
+		}
+	}
+
+	createdNew := false
 	err = s.store.WithTx(ctx, func(tx *store.Tx) error {
 		if task.ID != "" {
 			existing, found, err := tx.ScheduledTasks().Get(ctx, task.ID)
@@ -597,13 +643,20 @@ func (s *Scheduler) SaveTaskForRequest(ctx context.Context, task domain.Schedule
 				return nil
 			}
 		}
+		createdNew = true
 		return tx.ScheduledTasks().Upsert(ctx, saved)
 	})
 	if err != nil {
-		return domain.ScheduledTask{}, err
+		return SaveTaskResult{}, err
+	}
+	if replacedSecretRef != "" && s.secrets != nil {
+		_ = s.secrets.Delete(replacedSecretRef)
+	}
+	if !createdNew && task.ID == "" {
+		webhookPath = ""
 	}
 	s.Wake()
-	return saved, nil
+	return SaveTaskResult{Task: saved, WebhookPath: webhookPath}, nil
 }
 
 func (s *Scheduler) ListTasks(ctx context.Context, projectID domain.ProjectID, taskID domain.ScheduledTaskID) ([]domain.ScheduledTask, error) {
@@ -621,8 +674,16 @@ func (s *Scheduler) ListTasks(ctx context.Context, projectID domain.ProjectID, t
 }
 
 func (s *Scheduler) DeleteTask(ctx context.Context, id domain.ScheduledTaskID) (bool, error) {
+	existing, found, _ := s.store.ScheduledTasks().Get(ctx, id)
 	deleted, err := s.store.ScheduledTasks().Delete(ctx, id)
 	if err == nil && deleted {
+		if found && existing.Schedule.Webhook != nil {
+			s.clearWebhookState(existing.Schedule.Webhook.HookID)
+			if existing.Schedule.Webhook.HMAC != nil && existing.Schedule.Webhook.HMAC.SecretRef != "" && s.secrets != nil {
+				_ = s.secrets.Delete(existing.Schedule.Webhook.HMAC.SecretRef)
+			}
+		}
+		_ = s.store.WebhookDeliveries().DeleteByTask(ctx, id)
 		s.Wake()
 	}
 	return deleted, err
@@ -640,14 +701,18 @@ func isDue(task domain.ScheduledTask, now time.Time) error {
 }
 
 func (s *Scheduler) execute(ctx context.Context, id domain.ScheduledTaskID, admit func(domain.ScheduledTask, time.Time) error, scheduled bool) (domain.ScheduledTask, error) {
+	return s.executeWithPrompt(ctx, id, "", admit, scheduled)
+}
+
+func (s *Scheduler) executeWithPrompt(ctx context.Context, id domain.ScheduledTaskID, promptOverride string, admit func(domain.ScheduledTask, time.Time) error, scheduled bool) (domain.ScheduledTask, error) {
 	if !s.markRunning(id) {
 		return domain.ScheduledTask{}, fmt.Errorf("%w: %s", errTaskRunning, id)
 	}
 	defer s.clearRunning(id)
-	return s.executeMarked(ctx, id, admit, scheduled)
+	return s.executeMarkedWithPrompt(ctx, id, promptOverride, admit, scheduled)
 }
 
-func (s *Scheduler) executeMarked(ctx context.Context, id domain.ScheduledTaskID, admit func(domain.ScheduledTask, time.Time) error, scheduled bool) (domain.ScheduledTask, error) {
+func (s *Scheduler) executeMarkedWithPrompt(ctx context.Context, id domain.ScheduledTaskID, promptOverride string, admit func(domain.ScheduledTask, time.Time) error, scheduled bool) (domain.ScheduledTask, error) {
 	claimed, skipped, err := s.claim(ctx, id, admit, scheduled)
 	if err != nil {
 		return domain.ScheduledTask{}, err
@@ -662,6 +727,9 @@ func (s *Scheduler) executeMarked(ctx context.Context, id domain.ScheduledTaskID
 		if reason, ok := s.evaluateGate(ctx, claimed, gate); !ok {
 			return s.settleSkipped(context.WithoutCancel(ctx), claimed, reason)
 		}
+	}
+	if promptOverride != "" {
+		claimed.Prompt = promptOverride
 	}
 	return s.dispatchAndSettle(ctx, claimed)
 }
@@ -950,7 +1018,14 @@ func (s *Scheduler) dispatch(ctx context.Context, task domain.ScheduledTask) (*d
 	return target, res.RunID, nil
 }
 
+func canRunGateScript(task domain.ScheduledTask) bool {
+	return task.RuntimeMode == domain.RuntimeModeFullAccess && task.InteractionMode != domain.InteractionModePlan
+}
+
 func (s *Scheduler) evaluateGate(ctx context.Context, task domain.ScheduledTask, script string) (string, bool) {
+	if !canRunGateScript(task) {
+		return "gate script requires a full-access scheduled task outside plan mode", false
+	}
 	dir, err := s.resolveGateDir(ctx, task)
 	if err != nil {
 		return fmt.Sprintf("gate script directory lookup failed: %v", err), false
@@ -1180,6 +1255,11 @@ func ComputeNextRunFrom(sched domain.ScheduledTaskSchedule, prevDue *time.Time, 
 			return &utc, nil
 		}
 		return nil, fmt.Errorf("could not compute next fixed_time run")
+	case domain.ScheduleTypeWebhook:
+		if _, err := normalizeAndValidateWebhookConfig(sched.Webhook); err != nil {
+			return nil, err
+		}
+		return nil, nil
 	default:
 		return nil, fmt.Errorf("unsupported schedule type %q", sched.Type)
 	}
@@ -1227,6 +1307,25 @@ func schedulesEqual(a, b domain.ScheduledTaskSchedule) bool {
 	}
 	if a.RunAt != nil && !a.RunAt.Equal(*b.RunAt) {
 		return false
+	}
+	if (a.Webhook == nil) != (b.Webhook == nil) {
+		return false
+	}
+	if a.Webhook != nil {
+		aw, bw := a.Webhook, b.Webhook
+		if aw.HookID != bw.HookID || aw.TokenHash != bw.TokenHash ||
+			aw.DedupeWindowSec != bw.DedupeWindowSec || aw.DedupeKeyPath != bw.DedupeKeyPath ||
+			aw.PromptTemplate != bw.PromptTemplate ||
+			!slices.Equal(aw.AllowedMethods, bw.AllowedMethods) ||
+			!slices.Equal(aw.Filters, bw.Filters) {
+			return false
+		}
+		if (aw.RateLimit == nil) != (bw.RateLimit == nil) || (aw.RateLimit != nil && *aw.RateLimit != *bw.RateLimit) {
+			return false
+		}
+		if (aw.HMAC == nil) != (bw.HMAC == nil) || (aw.HMAC != nil && *aw.HMAC != *bw.HMAC) {
+			return false
+		}
 	}
 	return true
 }

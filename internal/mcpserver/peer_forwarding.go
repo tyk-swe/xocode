@@ -44,17 +44,6 @@ func requiredPairingScopeForTool(t registeredTool) string {
 	return config.PairingScopeOperate
 }
 
-func pairingScopeModeCeiling(scope string) (domain.RuntimeMode, domain.InteractionMode) {
-	switch scope {
-	case config.PairingScopeFullAccess:
-		return domain.RuntimeModeFullAccess, domain.InteractionModeDefault
-	case config.PairingScopeOperate:
-		return domain.RuntimeModeAuto, domain.InteractionModeDefault
-	default:
-		return domain.RuntimeModeApprovalRequired, domain.InteractionModePlan
-	}
-}
-
 func pairingScopeToExternalMCPScope(scope string) domain.ExternalMCPScope {
 	switch scope {
 	case config.PairingScopeFullAccess:
@@ -222,7 +211,7 @@ func (b *toolkitBuilder) forwardToolCall(
 	if err != nil {
 		return errorToolResult(err), nil
 	}
-	linkRuntime, linkInteraction := pairingScopeModeCeiling(link.GrantedScope)
+	linkRuntime, linkInteraction := config.PairingScopeModeCeiling(link.GrantedScope)
 	clampedRuntime := clampRuntimeMode(caller.RuntimeMode, linkRuntime)
 	clampedInteraction := clampInteractionMode(caller.InteractionMode, linkInteraction)
 
@@ -298,7 +287,7 @@ func (s *Server) CallPeerForwarded(ctx context.Context, grantedScope string, in 
 		}
 	}
 
-	scopeRuntime, scopeInteraction := pairingScopeModeCeiling(grantedScope)
+	scopeRuntime, scopeInteraction := config.PairingScopeModeCeiling(grantedScope)
 	clampedRuntime := clampRuntimeMode(in.CallerRuntimeMode, scopeRuntime)
 	clampedInteraction := clampInteractionMode(in.CallerInteractionMode, scopeInteraction)
 

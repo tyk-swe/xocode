@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -68,13 +69,23 @@ func TestSaveAndDeleteScheduledTask(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	sched := New(st, nil, nil)
-	if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
+	whRes, err := sched.SaveTaskWithResult(ctx, domain.ScheduledTask{
 		ProjectID: "prj_1",
 		Prompt:    "check",
 		Enabled:   true,
 		Schedule:  domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeWebhook},
-	}); err == nil {
-		t.Fatalf("expected webhook schedule to be rejected")
+	}, "")
+	if err != nil {
+		t.Fatalf("expected webhook schedule to be accepted: %v", err)
+	}
+	if whRes.Task.NextRunAt != nil || whRes.Task.Schedule.Webhook == nil || whRes.Task.Schedule.Webhook.HookID == "" || whRes.Task.Schedule.Webhook.TokenHash == "" {
+		t.Fatalf("unexpected webhook task saved: %+v", whRes.Task)
+	}
+	if !strings.HasPrefix(whRes.WebhookPath, "/api/hooks/"+whRes.Task.Schedule.Webhook.HookID+"/") {
+		t.Fatalf("unexpected webhook path %q", whRes.WebhookPath)
+	}
+	if _, err := sched.DeleteTask(ctx, whRes.Task.ID); err != nil {
+		t.Fatalf("DeleteTask(webhook): %v", err)
 	}
 
 	saved, err := sched.SaveTask(ctx, domain.ScheduledTask{
@@ -1925,6 +1936,77 @@ func BenchmarkSchedulerIdleTick(b *testing.B) {
 	}
 }
 
+func BenchmarkCompactIdleShellsIneligible(b *testing.B) {
+	for _, threadCount := range []int{10, 50} {
+		b.Run(fmt.Sprintf("%d_ineligible_threads", threadCount), func(b *testing.B) {
+			ctx := b.Context()
+			st, err := store.Open(ctx, ":memory:")
+			if err != nil {
+				b.Fatalf("Open: %v", err)
+			}
+			defer st.Close()
+
+			now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+			pid := domain.NewProjectID()
+			completedAt := now.Add(-10 * time.Minute)
+			expiresAt := now.Add(time.Minute)
+			payload := strings.Repeat("context transcript payload ", 200)
+			for i := range threadCount {
+				ptID := domain.ProviderThreadID(fmt.Sprintf("pt_idle_%04d", i))
+				msgID := domain.MessageID(fmt.Sprintf("msg_idle_%04d", i))
+				runID := domain.RunID(fmt.Sprintf("run_idle_%04d", i))
+				proj := domain.ThreadProjection{
+					Thread: domain.AppThread{
+						ID:                     domain.ThreadID(fmt.Sprintf("thr_idle_%04d", i)),
+						ProjectID:              pid,
+						Title:                  fmt.Sprintf("Ineligible idle thread %d", i),
+						ProviderInstanceID:     "mock",
+						ActiveProviderThreadID: &ptID,
+						CreatedAt:              now.Add(-time.Hour),
+					},
+					Runs: []domain.Run{{
+						ID:                 runID,
+						Ordinal:            1,
+						Status:             domain.RunStatusCompleted,
+						ProviderInstanceID: "mock",
+						ProviderThreadID:   &ptID,
+						UserMessageID:      msgID,
+						StartedAt:          &completedAt,
+						CompletedAt:        &completedAt,
+					}},
+					Messages: []domain.ConversationMessage{{
+						ID:             msgID,
+						Role:           domain.MessageRoleUser,
+						Text:           payload,
+						CreationSource: domain.CreationSourceTUI,
+					}},
+					ProviderThreads: []domain.ProviderThread{{
+						ID: ptID,
+						ContextUsage: &domain.TokenUsage{
+							UsedTokens:           10_000,
+							PromptCacheExpiresAt: &expiresAt,
+							UpdatedAt:            completedAt,
+						},
+					}},
+					UpdatedAt: completedAt,
+				}
+				if err := st.Projections().Upsert(ctx, proj, 1); err != nil {
+					b.Fatalf("Upsert %d: %v", i, err)
+				}
+			}
+
+			sched := New(st, nil, nil, WithIdleCompaction(compactable))
+			sched.clock = func() time.Time { return now }
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				sched.tick(ctx)
+			}
+		})
+	}
+}
+
 func TestScheduledTaskGateScript(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -1935,9 +2017,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		t.Parallel()
 		marker := filepath.Join(t.TempDir(), "gate-cwd.txt")
 		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "Run when ready",
-			GateScript: fmt.Sprintf(`pwd > %q && exit 0`, marker),
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			Prompt:      "Run when ready",
+			GateScript:  fmt.Sprintf(`pwd > %q && exit 0`, marker),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		sched.tick(t.Context())
 		if threads := liveThreads(t, h); len(threads) != 1 {
@@ -1983,6 +2066,7 @@ func TestScheduledTaskGateScript(t *testing.T) {
 			BoundThreadID: &bound.Thread.ID,
 			Prompt:        "Check worktree",
 			GateScript:    fmt.Sprintf(`pwd > %q && exit 0`, marker),
+			RuntimeMode:   domain.RuntimeModeFullAccess,
 			Enabled:       true,
 			Schedule:      domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
@@ -2009,9 +2093,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 	t.Run("non-zero exit skips recurring task and advances next run", func(t *testing.T) {
 		t.Parallel()
 		h, sched, task, due := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "Should not dispatch",
-			GateScript: `echo "nothing new" >&2; exit 3`,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			Prompt:      "Should not dispatch",
+			GateScript:  `echo "nothing new" >&2; exit 3`,
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		sched.tick(t.Context())
 		if threads := liveThreads(t, h); len(threads) != 0 {
@@ -2039,9 +2124,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		t.Parallel()
 		runAt := time.Date(2026, 12, 1, 12, 30, 0, 0, time.UTC)
 		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "One-shot gated",
-			GateScript: "exit 1",
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
+			Prompt:      "One-shot gated",
+			GateScript:  "exit 1",
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &runAt},
 		})
 		sched.tick(t.Context())
 		if threads := liveThreads(t, h); len(threads) != 0 {
@@ -2060,9 +2146,10 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		t.Parallel()
 		pidFile := filepath.Join(t.TempDir(), "child.pid")
 		h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
-			Prompt:     "Should time out in gate",
-			GateScript: fmt.Sprintf(`sleep 30 & echo $! > %q; wait`, pidFile),
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+			Prompt:      "Should time out in gate",
+			GateScript:  fmt.Sprintf(`sleep 30 & echo $! > %q; wait`, pidFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
 		})
 		sched.gateTimeout = 150 * time.Millisecond
 		sched.tick(t.Context())
@@ -2105,6 +2192,59 @@ func TestScheduledTaskGateScript(t *testing.T) {
 		stored, _, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
 		if err != nil || stored.LastRunStatus != domain.ScheduledTaskStatusSucceeded {
 			t.Fatalf("expected succeeded run, got %+v err=%v", stored, err)
+		}
+	})
+
+	t.Run("refuses non-full-access and plan-mode tasks without running shell", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name        string
+			runtime     domain.RuntimeMode
+			interaction domain.InteractionMode
+		}{
+			{name: "empty runtime mode", runtime: "", interaction: domain.InteractionModeDefault},
+			{name: "approval-required", runtime: domain.RuntimeModeApprovalRequired, interaction: domain.InteractionModeDefault},
+			{name: "auto", runtime: domain.RuntimeModeAuto, interaction: domain.InteractionModeDefault},
+			{name: "auto-accept-edits", runtime: domain.RuntimeModeAutoAcceptEdits, interaction: domain.InteractionModeDefault},
+			{name: "full-access plan mode", runtime: domain.RuntimeModeFullAccess, interaction: domain.InteractionModePlan},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				canary := filepath.Join(t.TempDir(), "canary.txt")
+				h, sched, task, _ := dueTaskHarness(t, domain.ScheduledTask{
+					Prompt:          "Should never run gate",
+					GateScript:      fmt.Sprintf(`printf executed > %q && exit 0`, canary),
+					RuntimeMode:     tc.runtime,
+					InteractionMode: tc.interaction,
+					Schedule:        domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeInterval, EveryMs: 60_000},
+				})
+				sched.tick(t.Context())
+				if _, err := os.Stat(canary); !os.IsNotExist(err) {
+					t.Fatalf("expected canary %q not to exist after tick, stat err=%v", canary, err)
+				}
+				if threads := liveThreads(t, h); len(threads) != 0 {
+					t.Fatalf("expected 0 threads after refused gate, got %d", len(threads))
+				}
+				stored, ok, err := h.Store.ScheduledTasks().Get(t.Context(), task.ID)
+				if err != nil || !ok {
+					t.Fatalf("Get: ok=%v err=%v", ok, err)
+				}
+				if stored.LastRunStatus != domain.ScheduledTaskStatusSkipped || !strings.Contains(stored.LastRunError, "full-access") {
+					t.Fatalf("expected skipped full-access refusal, got status=%s err=%q", stored.LastRunStatus, stored.LastRunError)
+				}
+
+				ran, err := sched.RunNow(t.Context(), task.ID, allowAny)
+				if err != nil {
+					t.Fatalf("RunNow: %v", err)
+				}
+				if _, err := os.Stat(canary); !os.IsNotExist(err) {
+					t.Fatalf("expected canary %q not to exist after RunNow, stat err=%v", canary, err)
+				}
+				if ran.LastRunStatus != domain.ScheduledTaskStatusSkipped || !strings.Contains(ran.LastRunError, "full-access") {
+					t.Fatalf("expected RunNow skipped full-access refusal, got status=%s err=%q", ran.LastRunStatus, ran.LastRunError)
+				}
+			})
 		}
 	})
 }
@@ -2333,12 +2473,13 @@ func TestSlowGateScriptsDoNotStarveUngatedTasks(t *testing.T) {
 	for i := range maxConcurrentTasks {
 		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
 		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
-			ProjectID:  h.Project.ID,
-			Title:      fmt.Sprintf("Slow gated %d", i),
-			Prompt:     "gated",
-			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
-			Enabled:    true,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
+			ProjectID:   h.Project.ID,
+			Title:       fmt.Sprintf("Slow gated %d", i),
+			Prompt:      "gated",
+			GateScript:  fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Enabled:     true,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
 		}); err != nil {
 			t.Fatalf("SaveTask gated %d: %v", i, err)
 		}
@@ -2405,12 +2546,13 @@ func TestGatedTaskBurstBoundsConcurrencyAndWakesDeferred(t *testing.T) {
 	for i := range totalTasks {
 		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%02d", i))
 		if _, err := sched.SaveTask(ctx, domain.ScheduledTask{
-			ProjectID:  h.Project.ID,
-			Title:      fmt.Sprintf("Burst gated %d", i),
-			Prompt:     "run",
-			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 0", startedFile, releaseFile),
-			Enabled:    true,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+			ProjectID:   h.Project.ID,
+			Title:       fmt.Sprintf("Burst gated %d", i),
+			Prompt:      "run",
+			GateScript:  fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 0", startedFile, releaseFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Enabled:     true,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
 		}); err != nil {
 			t.Fatalf("SaveTask %d: %v", i, err)
 		}
@@ -2498,12 +2640,13 @@ func TestCloseCancelsGatePassedTaskWaitingForTaskSem(t *testing.T) {
 
 	gateDoneFile := filepath.Join(t.TempDir(), "gate-done")
 	gatedTask, err := sched.SaveTask(ctx, domain.ScheduledTask{
-		ProjectID:  h.Project.ID,
-		Title:      "Waiting after gate",
-		Prompt:     "wait for taskSem",
-		GateScript: fmt.Sprintf("touch %q && exit 0", gateDoneFile),
-		Enabled:    true,
-		Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+		ProjectID:   h.Project.ID,
+		Title:       "Waiting after gate",
+		Prompt:      "wait for taskSem",
+		GateScript:  fmt.Sprintf("touch %q && exit 0", gateDoneFile),
+		RuntimeMode: domain.RuntimeModeFullAccess,
+		Enabled:     true,
+		Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
 	})
 	if err != nil {
 		t.Fatalf("SaveTask gated: %v", err)
@@ -2585,12 +2728,13 @@ func TestUngatedTaskGainingGateReleasesTaskSemBeforeEvaluation(t *testing.T) {
 	for i := range maxConcurrentTasks {
 		startedFile := filepath.Join(gateDir, fmt.Sprintf("started-%d", i))
 		task, err := sched.SaveTask(ctx, domain.ScheduledTask{
-			ProjectID:  h.Project.ID,
-			Title:      fmt.Sprintf("Gained gate %d", i),
-			Prompt:     "gated",
-			GateScript: fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
-			Enabled:    true,
-			Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
+			ProjectID:   h.Project.ID,
+			Title:       fmt.Sprintf("Gained gate %d", i),
+			Prompt:      "gated",
+			GateScript:  fmt.Sprintf("touch %q && while [ ! -f %q ]; do sleep 0.02; done && exit 1", startedFile, releaseFile),
+			RuntimeMode: domain.RuntimeModeFullAccess,
+			Enabled:     true,
+			Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &dueAt},
 		})
 		if err != nil {
 			t.Fatalf("SaveTask %d: %v", i, err)
@@ -2667,12 +2811,13 @@ func BenchmarkUngatedDispatchDuringSlowGates(b *testing.B) {
 
 		for g := range maxConcurrentTasks {
 			if _, err := sched.SaveTask(iterCtx, domain.ScheduledTask{
-				ProjectID:  pid,
-				Title:      fmt.Sprintf("Slow gate %d", g),
-				Prompt:     "gated",
-				GateScript: "sleep 0.25; exit 1",
-				Enabled:    true,
-				Schedule:   domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
+				ProjectID:   pid,
+				Title:       fmt.Sprintf("Slow gate %d", g),
+				Prompt:      "gated",
+				GateScript:  "sleep 0.25; exit 1",
+				RuntimeMode: domain.RuntimeModeFullAccess,
+				Enabled:     true,
+				Schedule:    domain.ScheduledTaskSchedule{Type: domain.ScheduleTypeOnce, RunAt: &gateDue},
 			}); err != nil {
 				iterCancel()
 				_ = st.Close()
@@ -2823,4 +2968,226 @@ func TestUsageLimitFailoverThrottlingDeduplicationAndResetDispatch(t *testing.T)
 	if got := failoverCalls.Load(); got != 5 {
 		t.Fatalf("reaching resetAt should not call usageLimitFailover again, got %d calls", got)
 	}
+}
+
+func TestIdleCompactionSkipsUnchangedIneligibleThreadsAcrossTicks(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	expiresAt := time.Now().UTC().Add(time.Hour)
+	h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 10_000, PromptCacheExpiresAt: &expiresAt})
+
+	now := expiresAt.Add(-time.Minute)
+	sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, WithIdleCompaction(compactable))
+	sched.clock = func() time.Time { return now }
+
+	sched.tick(ctx)
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("ineligible thread compacted on initial tick: %d runs", runs)
+	}
+
+	proj, found, err := h.Store.Projections().Get(ctx, threadID)
+	if err != nil || !found {
+		t.Fatalf("Get projection: found=%v err=%v", found, err)
+	}
+	proj.ProviderThreads[0].ContextUsage.UsedTokens = 200_000
+	raw, err := json.Marshal(proj)
+	if err != nil {
+		t.Fatalf("marshal projection: %v", err)
+	}
+	if _, err := h.Store.DB().ExecContext(ctx, "UPDATE thread_projections SET projection_json = ? WHERE thread_id = ?", string(raw), string(threadID)); err != nil {
+		t.Fatalf("update projection_json: %v", err)
+	}
+
+	for range 5 {
+		now = now.Add(tickInterval)
+		sched.tick(ctx)
+	}
+	if runs := runCount(t, h, threadID); runs != 1 {
+		t.Fatalf("unchanged ineligible thread was reloaded from SQLite and compacted: %d runs", runs)
+	}
+
+	t.Run("non-canceled dispatch failure caches skip until updatedAt changes", func(t *testing.T) {
+		t.Parallel()
+		failExpiresAt := time.Now().UTC().Add(time.Hour)
+		fh, failThreadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &failExpiresAt})
+		fproj, found, err := fh.Store.Projections().Get(ctx, failThreadID)
+		if err != nil || !found {
+			t.Fatalf("Get projection: found=%v err=%v", found, err)
+		}
+		validModel := fproj.Runs[0].ModelSelection
+		fproj.Runs[0].ModelSelection = domain.ModelSelection{InstanceID: "unregistered-provider"}
+		if err := fh.Store.Projections().Upsert(ctx, fproj, 1); err != nil {
+			t.Fatalf("Upsert invalid model projection: %v", err)
+		}
+
+		fnow := failExpiresAt.Add(-time.Minute)
+		fsched := New(fh.Store, &fh.Engine.Threads, &fh.Engine.Runs, WithIdleCompaction(compactable))
+		fsched.clock = func() time.Time { return fnow }
+		fsched.tick(ctx)
+		fnow = fnow.Add(tickInterval)
+		fsched.tick(ctx)
+
+		afterFail, found, err := fh.Store.Projections().Get(ctx, failThreadID)
+		if err != nil || !found {
+			t.Fatalf("Get projection after failure: found=%v err=%v", found, err)
+		}
+		afterFail.Runs[0].ModelSelection = validModel
+		fraw, err := json.Marshal(afterFail)
+		if err != nil {
+			t.Fatalf("marshal projection: %v", err)
+		}
+		if _, err := fh.Store.DB().ExecContext(ctx, "UPDATE thread_projections SET projection_json = ? WHERE thread_id = ?", string(fraw), string(failThreadID)); err != nil {
+			t.Fatalf("update projection_json: %v", err)
+		}
+
+		for range 3 {
+			fnow = fnow.Add(tickInterval)
+			fsched.tick(ctx)
+		}
+		if runs := runCount(t, fh, failThreadID); runs != 1 {
+			t.Fatalf("failed compaction spun and reloaded unchanged thread: %d runs", runs)
+		}
+	})
+}
+
+func TestIdleCompactionInvalidatesSkipOnThreadUpdateOrLoweredThreshold(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("thread update invalidates skip", func(t *testing.T) {
+		t.Parallel()
+		expiresAt := time.Now().UTC().Add(time.Hour)
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 10_000, PromptCacheExpiresAt: &expiresAt})
+
+		now := expiresAt.Add(-time.Minute)
+		sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, WithIdleCompaction(compactable))
+		sched.clock = func() time.Time { return now }
+
+		sched.tick(ctx)
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("ineligible thread compacted: %d runs", runs)
+		}
+
+		h.Mock.EnqueueScript(mock.TurnScript{TokenUsage: &domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt}})
+		if run := h.WaitForRun(threadID, *h.Send(threadID, "load more files").RunID); run.Status != domain.RunStatusCompleted {
+			t.Fatalf("second run status = %s, want completed", run.Status)
+		}
+
+		now = now.Add(tickInterval)
+		sched.tick(ctx)
+		h.WaitFor(threadID, "compaction dispatched after thread update", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 3 && p.Runs[2].Status == domain.RunStatusCompleted
+		})
+	})
+
+	t.Run("lowering AutoCompactTokens invalidates skip", func(t *testing.T) {
+		t.Parallel()
+		expiresAt := time.Now().UTC().Add(time.Hour)
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 150_000, PromptCacheExpiresAt: &expiresAt})
+
+		var threshold atomic.Int64
+		threshold.Store(200_000)
+		cfg := func() config.CompactionConfig {
+			return config.CompactionConfig{
+				IdleMode:          config.IdleCompactionBeforeCacheExpiry,
+				AutoCompactTokens: int(threshold.Load()),
+				IdleLeadSeconds:   new(config.DefaultIdleLeadSeconds),
+			}
+		}
+
+		now := expiresAt.Add(-time.Minute)
+		sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, WithIdleCompaction(compactable), WithIdleCompactionConfig(cfg))
+		sched.clock = func() time.Time { return now }
+
+		sched.tick(ctx)
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("compacted below threshold 200k: %d runs", runs)
+		}
+
+		threshold.Store(250_000)
+		now = now.Add(tickInterval)
+		sched.tick(ctx)
+		if runs := runCount(t, h, threadID); runs != 1 {
+			t.Fatalf("compacted after raising threshold to 250k: %d runs", runs)
+		}
+
+		threshold.Store(100_000)
+		now = now.Add(tickInterval)
+		sched.tick(ctx)
+		h.WaitFor(threadID, "compaction dispatched after lowering AutoCompactTokens", func(p domain.ThreadProjection) bool {
+			return len(p.Runs) == 2 && p.Runs[1].Status == domain.RunStatusCompleted
+		})
+	})
+}
+
+func TestIdleCompactionPreFiltersDisqualifiedShellsAndPrunesSkipCache(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("settled and busy shells do not call Projections().Get", func(t *testing.T) {
+		t.Parallel()
+		now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		expiresAt := now.Add(time.Minute)
+		base := func(id domain.ThreadID) domain.ThreadShell {
+			return domain.ThreadShell{
+				ID:                   id,
+				ProviderInstanceID:   "mock",
+				PromptCacheExpiresAt: &expiresAt,
+				UpdatedAt:            now.Add(-time.Minute),
+			}
+		}
+		activeRunID := domain.RunID("run_active")
+		shells := []domain.ThreadShell{
+			func() domain.ThreadShell { s := base("thr_settled"); s.SettledAt = &now; return s }(),
+			func() domain.ThreadShell { s := base("thr_archived"); s.ArchivedAt = &now; return s }(),
+			func() domain.ThreadShell { s := base("thr_deleted"); s.DeletedAt = &now; return s }(),
+			func() domain.ThreadShell { s := base("thr_active"); s.ActiveRunID = &activeRunID; return s }(),
+			func() domain.ThreadShell { s := base("thr_queued"); s.QueuedRunCount = 1; return s }(),
+			func() domain.ThreadShell {
+				s := base("thr_pending_req")
+				s.PendingRuntimeRequest = &domain.PendingRuntimeRequestSummary{ID: "req_1"}
+				return s
+			}(),
+			func() domain.ThreadShell { s := base("thr_bg_wait"); s.ActiveBackgroundWaitCount = 1; return s }(),
+			func() domain.ThreadShell { s := base("thr_running_task"); s.RunningTaskCount = 1; return s }(),
+			func() domain.ThreadShell { s := base("thr_running_native"); s.RunningNativeCount = 1; return s }(),
+		}
+
+		sched := New(nil, nil, nil, WithIdleCompaction(compactable))
+		sched.compactIdleShells(ctx, shells, now, sched.effectiveCompactionConfig())
+
+		sched.mu.Lock()
+		cached := len(sched.idleCompactionSkips)
+		sched.mu.Unlock()
+		if cached != 0 {
+			t.Fatalf("disqualified shells cached %d skip entries, want 0", cached)
+		}
+	})
+
+	t.Run("prunes skip entries once threads leave the compaction window", func(t *testing.T) {
+		t.Parallel()
+		expiresAt := time.Now().UTC().Add(time.Hour)
+		h, threadID := idleThread(t, domain.TokenUsage{UsedTokens: 10_000, PromptCacheExpiresAt: &expiresAt})
+
+		now := expiresAt.Add(-time.Minute)
+		sched := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, WithIdleCompaction(compactable))
+		sched.clock = func() time.Time { return now }
+
+		sched.tick(ctx)
+		sched.mu.Lock()
+		_, present := sched.idleCompactionSkips[threadID]
+		sched.mu.Unlock()
+		if !present {
+			t.Fatal("expected ineligible thread to be recorded in idleCompactionSkips")
+		}
+
+		now = expiresAt.Add(time.Second)
+		sched.tick(ctx)
+		sched.mu.Lock()
+		remaining := len(sched.idleCompactionSkips)
+		sched.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("expected idleCompactionSkips to be pruned after leaving window, got %d entries", remaining)
+		}
+	})
 }

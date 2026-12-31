@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/checkpoint"
+	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/orchestrator"
 	"github.com/tyk-swe/xocode/internal/provider"
@@ -617,4 +618,311 @@ func TestVCSCoordinatorAutoPullEndToEndAndGuardrails(t *testing.T) {
 			t.Fatalf("expected 1 fast-forward call for clean behind default branch, got %d", got)
 		}
 	})
+}
+
+func initVCSRepoWithRemoteAt(t *testing.T, remotesRoot, localParent, name string) (bare, seed, local string) {
+	t.Helper()
+	bare = filepath.Join(remotesRoot, name+"-remote.git")
+	seed = filepath.Join(remotesRoot, name+"-seed")
+	localDir := filepath.Join(localParent, name)
+
+	runVCSGit(t, remotesRoot, "init", "--bare", "-b", "main", bare)
+	runVCSGit(t, remotesRoot, "clone", bare, seed)
+	runVCSGit(t, seed, "checkout", "-B", "main")
+	if err := os.WriteFile(filepath.Join(seed, "README.md"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runVCSGit(t, seed, "add", "README.md")
+	runVCSGit(t, seed, "commit", "-m", "initial")
+	runVCSGit(t, seed, "push", "-u", "origin", "main")
+
+	runVCSGit(t, localParent, "clone", bare, localDir)
+	canonical, err := checkpoint.CanonicalizePath(localDir)
+	check.NoError(t, err, "CanonicalizePath")
+	return bare, seed, canonical
+}
+
+func TestVCSCoordinatorMultiRepoDiscoveryAutoPullAndIgnoredRepos(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	base := t.TempDir()
+	remotesDir := filepath.Join(base, "remotes")
+	parentDir := filepath.Join(base, "workspace")
+	trackedBase := filepath.Join(base, "tracked-external")
+	check.NoError(t, os.MkdirAll(remotesDir, 0o755), "MkdirAll remotes")
+	check.NoError(t, os.MkdirAll(parentDir, 0o755), "MkdirAll workspace")
+	check.NoError(t, os.MkdirAll(trackedBase, 0o755), "MkdirAll tracked-external")
+
+	_, seedA, repoA := initVCSRepoWithRemoteAt(t, remotesDir, parentDir, "repo-a")
+	_, seedIgnored, repoIgnored := initVCSRepoWithRemoteAt(t, remotesDir, parentDir, "repo-ignored")
+	_, seedB, repoB := initVCSRepoWithRemoteAt(t, remotesDir, trackedBase, "repo-b")
+
+	ignoredInitialHead := runVCSGitOutput(t, repoIgnored, "rev-parse", "HEAD")
+
+	_, engine, coord := openTestCoordinatorHarness(
+		t,
+		withVCSFetchInterval(40*time.Millisecond),
+		withVCSWatcherOptions(vcs.WithDebounce(30*time.Millisecond)),
+	)
+	proj, err := engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:           "multi-repo-parent",
+		WorkspaceRoot:   parentDir,
+		DefaultAutoPull: new(true),
+	})
+	check.NoError(t, err, "AddProject")
+	proj.TrackedFolders = []string{repoB}
+	proj.IgnoredRepos = []string{"repo-ignored"}
+	check.NoError(t, engine.Projects.UpdateProject(ctx, proj), "UpdateProject")
+
+	coord.Start(ctx)
+	defer coord.Close()
+
+	waitForLoops := time.Now().Add(4 * time.Second)
+	for time.Now().Before(waitForLoops) {
+		snap := coord.HealthSnapshot(40 * time.Millisecond)
+		if snap.TrackedRepos == 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	snap := coord.HealthSnapshot(40 * time.Millisecond)
+	if snap.TrackedRepos != 2 {
+		t.Fatalf("expected 2 tracked repos (repo-a and repo-b, skipping repo-ignored), got %d: %+v", snap.TrackedRepos, snap.Repos)
+	}
+	for _, r := range snap.Repos {
+		if sameCanonicalPath(r.RepoRoot, repoIgnored) {
+			t.Fatalf("ignored repo %s should not be tracked", repoIgnored)
+		}
+	}
+
+	headA := pushUpstreamCommit(t, seedA, "main", "a.txt", "from-a\n", "upstream a")
+	headB := pushUpstreamCommit(t, seedB, "main", "b.txt", "from-b\n", "upstream b")
+	_ = pushUpstreamCommit(t, seedIgnored, "main", "ig.txt", "from-ignored\n", "upstream ignored")
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		gotA := runVCSGitOutput(t, repoA, "rev-parse", "HEAD")
+		gotB := runVCSGitOutput(t, repoB, "rev-parse", "HEAD")
+		if gotA == headA && gotB == headB {
+			break
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	if gotA := runVCSGitOutput(t, repoA, "rev-parse", "HEAD"); gotA != headA {
+		t.Fatalf("nested repo-a did not auto-pull: got %s want %s", gotA, headA)
+	}
+	if gotB := runVCSGitOutput(t, repoB, "rev-parse", "HEAD"); gotB != headB {
+		t.Fatalf("tracked repo-b did not auto-pull: got %s want %s", gotB, headB)
+	}
+	if gotIgnored := runVCSGitOutput(t, repoIgnored, "rev-parse", "HEAD"); gotIgnored != ignoredInitialHead {
+		t.Fatalf("ignored repo should not have been auto-pulled: got %s want %s", gotIgnored, ignoredInitialHead)
+	}
+}
+
+func TestVCSCoordinatorSyncHealthNoticesAndLiveReload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	repo := initVCSRepo(t)
+	notices := newNoticeHub()
+	noticeCh, unsubNotices := notices.Subscribe()
+	defer unsubNotices()
+
+	var (
+		failFetch  atomic.Bool
+		fetchCount atomic.Int32
+		failFF     atomic.Bool
+	)
+	failFetch.Store(true)
+
+	_, engine, coord := openTestCoordinatorHarness(
+		t,
+		withVCSFetchInterval(30*time.Millisecond),
+		withVCSMaxFailureBackoff(60*time.Millisecond),
+		withVCSNotices(notices),
+		withVCSFetchFunc(func(_ context.Context, _ string) error {
+			fetchCount.Add(1)
+			if failFetch.Load() {
+				return errors.New("remote origin unreachable")
+			}
+			return nil
+		}),
+		withVCSFastForwardFunc(func(_ context.Context, _ string, _ checkpoint.WorkspaceGitStatus) error {
+			if failFF.Load() {
+				return errors.New("fast-forward refused")
+			}
+			return nil
+		}),
+	)
+
+	_, err := engine.Projects.AddProject(ctx, orchestrator.AddProjectInput{
+		Title:           "health-demo",
+		WorkspaceRoot:   repo,
+		DefaultAutoPull: new(true),
+	})
+	check.NoError(t, err, "AddProject")
+
+	healthCh, unsubHealth := coord.SubscribeHealth()
+	defer unsubHealth()
+
+	coord.Start(ctx)
+	defer coord.Close()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for fetchCount.Load() < 3 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fetchCount.Load() < 3 {
+		t.Fatalf("expected at least 3 failed fetch attempts, got %d", fetchCount.Load())
+	}
+
+	snap := coord.HealthSnapshot(30 * time.Millisecond)
+	if snap.FailingRepos != 1 || len(snap.Repos) != 1 {
+		t.Fatalf("expected 1 failing repo in health snapshot, got %+v", snap)
+	}
+	if snap.Repos[0].FailureStreak < 3 || !strings.Contains(snap.Repos[0].LastFetchError, "remote origin unreachable") {
+		t.Fatalf("unexpected failing repo health: %+v", snap.Repos[0])
+	}
+	if got := coord.SyncErrorForWorkdir(repo); !strings.Contains(got, "remote origin unreachable") {
+		t.Fatalf("expected SyncErrorForWorkdir to report fetch error, got %q", got)
+	}
+
+	var failureNotices []string
+drainFailNotices:
+	for {
+		select {
+		case msg := <-noticeCh:
+			failureNotices = append(failureNotices, msg)
+		default:
+			break drainFailNotices
+		}
+	}
+	if len(failureNotices) != 1 || !strings.Contains(failureNotices[0], "VCS fetch failed") {
+		t.Fatalf("expected exactly 1 deduplicated fetch failure notice across >=3 failures, got %v", failureNotices)
+	}
+
+	var sawErrHealth bool
+drainHealth1:
+	for {
+		select {
+		case ev := <-healthCh:
+			if strings.Contains(ev.syncError, "remote origin unreachable") {
+				sawErrHealth = true
+			}
+		default:
+			break drainHealth1
+		}
+	}
+	if !sawErrHealth {
+		t.Fatalf("expected health event carrying fetch sync error")
+	}
+
+	failFetch.Store(false)
+	recoverDeadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(recoverDeadline) {
+		s := coord.HealthSnapshot(30 * time.Millisecond)
+		if s.FailingRepos == 0 && s.Repos[0].FailureStreak == 0 && !s.Repos[0].LastFetchSuccessAt.IsZero() {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	snap = coord.HealthSnapshot(30 * time.Millisecond)
+	if snap.FailingRepos != 0 || snap.Repos[0].LastFetchError != "" {
+		t.Fatalf("expected recovered fetch health, got %+v", snap)
+	}
+
+	select {
+	case msg := <-noticeCh:
+		if !strings.Contains(msg, "VCS fetch recovered") {
+			t.Fatalf("expected recovery notice, got %q", msg)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for fetch recovery notice")
+	}
+
+	failFF.Store(true)
+	coord.maybeAutoPull(ctx, vcs.Update{
+		Workdir: repo,
+		Status: checkpoint.WorkspaceGitStatus{
+			RepoRoot: repo, Branch: "main", BaseBranch: "origin/main", Upstream: "origin/main",
+			Ahead: 0, Behind: 1,
+		},
+	})
+	ffDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(ffDeadline) {
+		if s := coord.HealthSnapshot(30 * time.Millisecond); len(s.Repos) > 0 && s.Repos[0].LastAutoPullError != "" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	snap = coord.HealthSnapshot(30 * time.Millisecond)
+	if !strings.Contains(snap.Repos[0].LastAutoPullError, "fast-forward refused") {
+		t.Fatalf("expected auto-pull error in health snapshot, got %+v", snap.Repos[0])
+	}
+
+	coord.SetFetchInterval(0)
+	time.Sleep(50 * time.Millisecond)
+	countStopped := fetchCount.Load()
+	time.Sleep(120 * time.Millisecond)
+	if got := fetchCount.Load(); got != countStopped {
+		t.Fatalf("expected SetFetchInterval(0) to stop fetch loops, got %d new fetches", got-countStopped)
+	}
+	if s := coord.HealthSnapshot(0); s.Enabled {
+		t.Fatalf("expected HealthSnapshot.Enabled=false after SetFetchInterval(0)")
+	}
+
+	coord.SetFetchInterval(25 * time.Millisecond)
+	restartDeadline := time.Now().Add(3 * time.Second)
+	for fetchCount.Load() <= countStopped && time.Now().Before(restartDeadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if fetchCount.Load() <= countStopped {
+		t.Fatalf("expected SetFetchInterval(25ms) to restart fetch loops")
+	}
+}
+
+func TestAppConfigReloadUpdatesVCSFetchIntervalWithoutRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	repo := initVCSRepo(t)
+	adapter := mock.New()
+	a, err := Open(ctx, WithHomeDir(t.TempDir()), WithDisableCheckpoints(true), WithExtraAdapters(adapter))
+	check.NoError(t, err, "Open")
+	defer func() { _ = a.Close(context.Background()) }()
+
+	_, _, err = a.RegisterProject(ctx, repo, "reload-vcs")
+	check.NoError(t, err, "RegisterProject")
+
+	cfg := a.Config()
+	zero := 0
+	cfg.VCS.FetchIntervalSeconds = &zero
+	saved, restartRequired, err := a.SaveConfigChecked(cfg, "", false)
+	check.NoError(t, err, "SaveConfigChecked(0)")
+	if restartRequired {
+		t.Fatalf("expected changing vcs.fetch_interval_seconds not to require server restart")
+	}
+	if saved.VCS.EffectiveFetchInterval() != 0 {
+		t.Fatalf("expected saved fetch interval 0, got %v", saved.VCS.EffectiveFetchInterval())
+	}
+
+	report, err := a.Doctor(ctx, false)
+	check.NoError(t, err, "Doctor(0)")
+	if report.VCS.Enabled || report.VCS.FetchIntervalSeconds != 0 || report.VCS.TrackedRepos != 1 {
+		t.Fatalf("unexpected DoctorReport.VCS after disabling fetch: %+v", report.VCS)
+	}
+
+	fifteen := 15
+	_, err = a.UpdateConfig(func(c *config.Config) error {
+		c.VCS.FetchIntervalSeconds = &fifteen
+		return nil
+	})
+	check.NoError(t, err, "UpdateConfig(15)")
+
+	report, err = a.Doctor(ctx, false)
+	check.NoError(t, err, "Doctor(15)")
+	if !report.VCS.Enabled || report.VCS.FetchIntervalSeconds != 15 {
+		t.Fatalf("unexpected DoctorReport.VCS after re-enabling fetch: %+v", report.VCS)
+	}
 }
