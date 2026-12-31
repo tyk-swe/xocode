@@ -63,6 +63,17 @@ func TestOpenWALAndIdempotentMigration(t *testing.T) {
 	_ = s2.Close()
 }
 
+func TestVolumeBytesCountsFragmentsWhenTransferSizeIsLarger(t *testing.T) {
+	t.Parallel()
+	const gib = uint64(1) << 30
+	if got := volumeBytes(gib/4096, 4096, 1<<20); got != gib {
+		t.Fatalf("volumeBytes with 4 KiB fragments and 1 MiB transfer size = %d, want %d", got, gib)
+	}
+	if got := volumeBytes(gib/4096, 0, 4096); got != gib {
+		t.Fatalf("volumeBytes without fragment size = %d, want %d", got, gib)
+	}
+}
+
 func TestWithTxAtomicityAndRollback(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

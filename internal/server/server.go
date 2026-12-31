@@ -88,6 +88,9 @@ func StartWithConfig(parent context.Context, home string, listenCfg ListenConfig
 	if !held {
 		return nil, app.ErrHomeInUse
 	}
+	if removed := config.SweepAbandonedTempFiles(home, time.Now().Add(-config.AbandonedTempFileAge)); removed > 0 {
+		log.Printf("removed %d abandoned temp files from %s", removed, home)
+	}
 	ctx, cancel := context.WithCancel(parent)
 	a, err := app.Open(ctx, append(opts, app.WithHomeDir(home))...)
 	if err != nil {
@@ -369,7 +372,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 }
 
 func publish(path string, e rpc.Endpoint) error {
-	f, err := os.CreateTemp(filepath.Dir(path), "server-*.tmp")
+	f, err := os.CreateTemp(filepath.Dir(path), config.ServerTempPattern)
 	if err != nil {
 		return err
 	}

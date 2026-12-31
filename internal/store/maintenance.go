@@ -84,6 +84,13 @@ type VolumeSpace struct {
 	AvailableBytes uint64
 }
 
+func volumeBytes(blocks uint64, fragmentSize, blockSize int64) uint64 {
+	if fragmentSize > 0 {
+		return blocks * uint64(fragmentSize)
+	}
+	return blocks * uint64(blockSize)
+}
+
 type CompactOptions struct {
 	TempDir           string
 	SafetyMarginBytes int64

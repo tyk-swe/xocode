@@ -20,6 +20,6 @@ func probeVolumeSpace(path string) (VolumeSpace, error) {
 	}
 	return VolumeSpace{
 		DeviceID:       strconv.FormatUint(uint64(st.Dev), 10),
-		AvailableBytes: fsStat.Bavail * uint64(fsStat.Bsize),
+		AvailableBytes: volumeBytes(fsStat.Bavail, statfsFragmentSize(&fsStat), int64(fsStat.Bsize)),
 	}, nil
 }
