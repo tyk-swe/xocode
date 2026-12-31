@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -531,9 +532,52 @@ func (b *toolkitBuilder) projection(ctx context.Context, threadID domain.ThreadI
 		return domain.ThreadProjection{}, mapOrchestratorError(err)
 	}
 	if !found || proj.Thread.DeletedAt != nil {
-		return domain.ThreadProjection{}, failf(ErrCodeThreadNotFound, "thread %s was not found", threadID)
+		return domain.ThreadProjection{}, b.threadNotFound(ctx, threadID)
 	}
 	return proj, nil
+}
+
+func (b *toolkitBuilder) threadNotFound(ctx context.Context, requested domain.ThreadID) error {
+	suggested := b.suggestedThreadID(ctx, requested)
+	if suggested == "" {
+		return failf(ErrCodeThreadNotFound, "thread %s was not found", requested)
+	}
+	return failf(ErrCodeThreadNotFound, "thread %s was not found. Did you mean %s?", requested, suggested)
+}
+
+func (b *toolkitBuilder) suggestedThreadID(ctx context.Context, requested domain.ThreadID) domain.ThreadID {
+	raw := string(requested)
+	var candidate domain.ThreadID
+	switch {
+	case strings.HasPrefix(raw, "nod_"):
+		candidate = b.taskChildThreadID(ctx, domain.NodeID(raw))
+	case raw != "" && !strings.HasPrefix(raw, "thr_"):
+		candidate = domain.ThreadID("thr_" + raw)
+	}
+	if candidate == "" {
+		return ""
+	}
+	proj, found, err := b.backend.Engine.Threads.GetThreadProjection(ctx, candidate)
+	if err != nil || !found || proj.Thread.DeletedAt != nil {
+		return ""
+	}
+	return candidate
+}
+
+func (b *toolkitBuilder) taskChildThreadID(ctx context.Context, task domain.NodeID) domain.ThreadID {
+	if b.scope.ThreadID == "" {
+		return ""
+	}
+	parent, found, err := b.backend.Engine.Threads.GetThreadProjection(ctx, b.scope.ThreadID)
+	if err != nil || !found {
+		return ""
+	}
+	for _, sub := range parent.Subagents {
+		if sub.ID == task && sub.ChildThreadID != nil {
+			return *sub.ChildThreadID
+		}
+	}
+	return ""
 }
 
 func (b *toolkitBuilder) targetProjection(ctx context.Context, requested string) (domain.ThreadProjection, error) {

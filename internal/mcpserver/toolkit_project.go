@@ -32,7 +32,7 @@ func (b *toolkitBuilder) registerProjectTools() {
 	addHostTool(b, "xo_project_clone", (*toolkitBuilder).handleProjectClone, alwaysEnabled, openWorldAnnotations(false, true),
 		"Clone a git repository into a new or empty destinationPath.")
 	addTool(b, "xo_thread_launch", (*toolkitBuilder).handleThreadLaunch, notSubagent, openWorldAnnotations(false, true),
-		"Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode. A new worktree runs the project setup scripts before the first turn only for such a caller.")
+		"Create a top-level thread in its workspace before starting. Supports workspaceStrategy (root, worktree, existing_worktree), scratch, message, and outputSchema. existing_worktree needs a full-access caller outside plan mode. A new worktree runs the project setup scripts before the first turn only for such a caller. Reuse clientRequestId to retry, or pass it to xo_thread_list to check a lost reply.")
 }
 
 type projectListInput struct {
@@ -375,7 +375,6 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 
 func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInput) (any, error) {
 	var callerThread domain.AppThread
-	callerKey := string(b.scope.ThreadID)
 	if b.scope.ThreadID != "" {
 		caller, err := b.projection(ctx, b.scope.ThreadID)
 		if err != nil {
@@ -384,7 +383,6 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 		callerThread = caller.Thread
 	} else {
 		callerThread = b.scope.externalCallerThread()
-		callerKey = string(b.scope.ExternalTokenID)
 		if b.backend.Config != nil {
 			callerThread.ModelSelection = b.backend.Config().DefaultModelSelection()
 			callerThread.ProviderInstanceID = callerThread.ModelSelection.InstanceID
@@ -395,13 +393,13 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 	}
 	cmdID := domain.NewCommandID()
 	if reqID := strings.TrimSpace(input.ClientRequestID); reqID != "" {
-		cmdID = domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", callerKey, reqID))
-		receipt, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, cmdID)
+		cmdID = b.launchCommandID(reqID)
+		launched, found, err := b.launchedThreadID(ctx, reqID)
 		if err != nil {
-			return nil, mapOrchestratorError(err)
+			return nil, err
 		}
-		if found && receipt.Status == domain.ReceiptAccepted {
-			proj, err := b.projection(ctx, domain.ThreadID(receipt.AggregateID))
+		if found {
+			proj, err := b.projection(ctx, launched)
 			if err != nil {
 				return nil, err
 			}
@@ -502,6 +500,25 @@ func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInp
 		return nil, mapOrchestratorError(err)
 	}
 	return launchResult(proj, input), nil
+}
+
+func (b *toolkitBuilder) launchCommandID(requestID string) domain.CommandID {
+	caller := string(b.scope.ThreadID)
+	if caller == "" {
+		caller = string(b.scope.ExternalTokenID)
+	}
+	return domain.CommandID(fmt.Sprintf("cmd_launch_%s_%s", caller, requestID))
+}
+
+func (b *toolkitBuilder) launchedThreadID(ctx context.Context, requestID string) (domain.ThreadID, bool, error) {
+	receipt, found, err := b.backend.Store.Receipts().GetByCommandID(ctx, b.launchCommandID(requestID))
+	if err != nil {
+		return "", false, mapOrchestratorError(err)
+	}
+	if !found || receipt.Status != domain.ReceiptAccepted {
+		return "", false, nil
+	}
+	return domain.ThreadID(receipt.AggregateID), true, nil
 }
 
 func launchResult(proj domain.ThreadProjection, input threadLaunchInput) map[string]any {

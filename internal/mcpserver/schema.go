@@ -178,6 +178,11 @@ func describeInput[In any](p map[string]*jsonschema.Schema) {
 		p["maxCharsPerItem"].Maximum = new(20000.0)
 	case *threadListInput:
 		choices(p["statuses"].Items, "idle", "preparing", "queued", "starting", "running", "waiting", "completed", "interrupted", "failed", "cancelled", "rolled_back")
+		p["archived"].Description = "List only archived threads."
+		p["clientRequestId"].Description = "The clientRequestId of your own xo_thread_launch. Lists only that thread."
+	case *threadSearchInput:
+		p["limit"].Maximum = new(float64(maxThreadSearchResults))
+		p["limit"].Description = "1-50 results. Default 20."
 	case *threadUpdateInput:
 		choices(p["action"], "rename", "regenerate_title")
 		p["tags"].Items.MinLength = new(1)

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -35,7 +36,7 @@ func (b *toolkitBuilder) registerOrchestratorTools() {
 	addThreadTool(b, "create_threads", (*toolkitBuilder).handleCreateThreads, notSubagent, openWorldAnnotations(false, true),
 		"Create 1 to 20 new top-level threads in this project.")
 	addTool(b, "xo_thread_list", (*toolkitBuilder).handleThreadList, notSubagent, readOnlyAnnotations(),
-		"List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents.")
+		"List threads in this project or across all projects, filtered by status, title, settled, snoozed, or includeSubagents. archived=true lists only archived threads. clientRequestId finds only your xo_thread_launch with that ID. A miss may still be in flight.")
 	addTool(b, "xo_thread_read", (*toolkitBuilder).handleThreadRead, alwaysEnabled, readOnlyAnnotations(),
 		"Read the latest messages by default. For older ones pass beforePosition=earlierPosition. Read forward from afterPosition=-1, then nextPosition. Use activity for commands and file changes. To continue cut text pass itemId and textOffset=nextTextOffset.")
 	addTool(b, "xo_thread_update", (*toolkitBuilder).handleThreadUpdate, alwaysEnabled, writeAnnotations(false),
@@ -561,6 +562,8 @@ type threadListInput struct {
 	Settled          *bool    `json:"settled,omitempty"`
 	Snoozed          *bool    `json:"snoozed,omitempty"`
 	IncludeSubagents bool     `json:"includeSubagents,omitempty"`
+	Archived         bool     `json:"archived,omitempty"`
+	ClientRequestID  string   `json:"clientRequestId,omitempty"`
 	Cursor           int      `json:"cursor,omitempty"`
 	Limit            int      `json:"limit,omitempty"`
 }
@@ -585,6 +588,7 @@ type threadListItem struct {
 	Settled            bool                      `json:"settled"`
 	Snoozed            bool                      `json:"snoozed"`
 	Pinned             bool                      `json:"pinned"`
+	ArchivedAt         *time.Time                `json:"archivedAt,omitempty"`
 	CreatedAt          time.Time                 `json:"createdAt"`
 	UpdatedAt          time.Time                 `json:"updatedAt"`
 }
@@ -606,16 +610,31 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 			projectID = b.scope.ProjectID
 		}
 	}
-	shells, err := b.backend.Store.Projections().ListShells(ctx, store.ThreadListFilter{
+	filter := store.ThreadListFilter{
 		ProjectID:        projectID,
 		IncludeSubagents: input.IncludeSubagents,
-	})
+		IncludeArchived:  input.Archived,
+	}
+	if requestID := strings.TrimSpace(input.ClientRequestID); requestID != "" {
+		launched, found, err := b.launchedThreadID(ctx, requestID)
+		if err != nil {
+			return threadListOutput{}, err
+		}
+		if !found {
+			return threadListOutput{ProjectID: optionalString(projectID), CurrentThreadID: optionalString(b.scope.ThreadID), Threads: []threadListItem{}}, nil
+		}
+		filter.ThreadID = launched
+	}
+	shells, err := b.backend.Store.Projections().ListShells(ctx, filter)
 	if err != nil {
 		return threadListOutput{}, mapOrchestratorError(err)
 	}
 	titleNeedle := strings.ToLower(strings.TrimSpace(input.TitleContains))
 	filtered := make([]threadListItem, 0, len(shells))
 	for _, sh := range shells {
+		if input.Archived && sh.ArchivedAt == nil {
+			continue
+		}
 		if titleNeedle != "" && !strings.Contains(strings.ToLower(sh.Title), titleNeedle) {
 			continue
 		}
@@ -644,11 +663,12 @@ func (b *toolkitBuilder) handleThreadList(ctx context.Context, input threadListI
 			InteractionMode:    sh.InteractionMode,
 			Branch:             sh.Branch, WorktreePath: sh.WorktreePath, ActiveRunID: sh.ActiveRunID,
 			ParentThreadID: sh.Lineage.ParentThreadID, NeedsInput: sh.PendingRuntimeRequest != nil, QueuedRunCount: sh.QueuedRunCount,
-			Settled:   settled,
-			Snoozed:   snoozed,
-			Pinned:    sh.PinnedAt != nil,
-			CreatedAt: sh.CreatedAt,
-			UpdatedAt: sh.UpdatedAt,
+			Settled:    settled,
+			Snoozed:    snoozed,
+			Pinned:     sh.PinnedAt != nil,
+			ArchivedAt: sh.ArchivedAt,
+			CreatedAt:  sh.CreatedAt,
+			UpdatedAt:  sh.UpdatedAt,
 		})
 	}
 	total := len(filtered)
@@ -865,6 +885,9 @@ func (b *toolkitBuilder) handleThreadWait(ctx context.Context, input threadWaitI
 		UntilDelegatedWorkSettled: input.UntilDelegatedWorkSettled,
 		UntilOutput:               input.UntilOutput,
 	})
+	if errors.Is(err, orchestrator.ErrThreadNotFound) {
+		return threadWaitOutput{}, b.threadNotFound(ctx, tid)
+	}
 	if err != nil {
 		return threadWaitOutput{}, mapOrchestratorError(err)
 	}
