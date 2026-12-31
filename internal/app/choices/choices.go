@@ -43,23 +43,6 @@ func formatProviderModel(id domain.ProviderInstanceID, model string) string {
 	return string(id)
 }
 
-func DefaultModel(cfg config.Config, project *domain.Project, providers []domain.ProviderInstanceID) domain.ModelSelection {
-	return Model(cfg, project, domain.ModelSelection{}, providers)
-}
-
-func DefaultModelWithAvailability(cfg config.Config, project *domain.Project, providers, available []domain.ProviderInstanceID) domain.ModelSelection {
-	selection, _ := DefaultModelWithAvailabilityResult(cfg, project, providers, available)
-	return selection
-}
-
-func DefaultModelWithAvailabilityResult(cfg config.Config, project *domain.Project, providers, available []domain.ProviderInstanceID) (domain.ModelSelection, *ProviderFallback) {
-	return ModelWithAvailabilityResult(cfg, project, domain.ModelSelection{}, providers, available)
-}
-
-func Model(cfg config.Config, project *domain.Project, explicit domain.ModelSelection, providers []domain.ProviderInstanceID) domain.ModelSelection {
-	return ModelWithAvailability(cfg, project, explicit, providers, nil)
-}
-
 func ModelWithAvailability(cfg config.Config, project *domain.Project, explicit domain.ModelSelection, providers, available []domain.ProviderInstanceID) domain.ModelSelection {
 	selection, _ := ModelWithAvailabilityResult(cfg, project, explicit, providers, available)
 	return selection

@@ -32,25 +32,6 @@ type managerConfig struct {
 	now          func() time.Time
 }
 
-func WithSpawner(spawner Spawner) Option {
-	return func(c *managerConfig) {
-		if spawner != nil {
-			c.spawner = spawner
-		}
-	}
-}
-
-func WithScrollbackLimits(maxLines, maxBytes int) Option {
-	return func(c *managerConfig) {
-		if maxLines > 0 {
-			c.maxLines = maxLines
-		}
-		if maxBytes > 0 {
-			c.maxBytes = maxBytes
-		}
-	}
-}
-
 func WithPersistDelay(d time.Duration) Option {
 	return func(c *managerConfig) {
 		if d > 0 {

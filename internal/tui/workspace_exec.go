@@ -17,7 +17,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/proc"
 	"github.com/tyk-swe/xocode/internal/tui/composer"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
@@ -190,17 +189,6 @@ func formatEditorArgs(bin string, baseArgs []string, path string, line int) []st
 	return append(args, path)
 }
 
-func buildShellCmd(getenv func(string) string, dir string, threadID domain.ThreadID) *exec.Cmd {
-	shell := resolveShell(getenv)
-	cmd := exec.Command(shell)
-	cmd.Dir = dir
-	cmd.Env = withEnvOverrides(os.Environ(), map[string]string{
-		"XOCODE_WORKSPACE": dir,
-		"XOCODE_THREAD_ID": string(threadID),
-	})
-	return cmd
-}
-
 func buildEditorCmd(getenv func(string) string, dir, path string, line int) *exec.Cmd {
 	bin, baseArgs := resolveEditor(getenv)
 	args := formatEditorArgs(bin, baseArgs, path, line)
@@ -222,28 +210,6 @@ func buildExecCmd(ctx context.Context, getenv func(string) string, dir, command 
 	return cmd
 }
 
-func withEnvOverrides(base []string, overrides map[string]string) []string {
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, entry := range base {
-		key, _, ok := strings.Cut(entry, "=")
-		if ok {
-			if _, replaced := overrides[key]; replaced {
-				continue
-			}
-		}
-		out = append(out, entry)
-	}
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		out = append(out, k+"="+overrides[k])
-	}
-	return out
-}
-
 func resolveEditPath(workdir, raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if len(trimmed) >= 2 && ((trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"') || (trimmed[0] == '\'' && trimmed[len(trimmed)-1] == '\'')) {
@@ -262,10 +228,6 @@ func resolveEditPath(workdir, raw string) (string, error) {
 		return "", fmt.Errorf("relative path %q escapes active workspace", trimmed)
 	}
 	return target, nil
-}
-
-func (m Model) openShell() (Model, tea.Cmd) {
-	return m.openPersistentTerminal("", false)
 }
 
 func (m Model) openEditor(rawPath string) (Model, tea.Cmd) {

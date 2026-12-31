@@ -19,7 +19,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -2079,26 +2078,6 @@ func (a *cliFailingDiscoverAdapter) DiscoverModels(context.Context) (provider.Mo
 
 func TestCLIBuildInfoWorktreeDefaultsValidationAndDiagnostics(t *testing.T) {
 	t.Parallel()
-
-	t.Run("ResolveBuildInfo falls back to debug.BuildInfo and respects ldflags", func(t *testing.T) {
-		t.Parallel()
-		info := &debug.BuildInfo{
-			Main: debug.Module{Version: "v0.9.1"},
-			Settings: []debug.BuildSetting{
-				{Key: "vcs.revision", Value: "abcdef0123456789deadbeef"},
-				{Key: "vcs.time", Value: "2026-12-01T12:00:00Z"},
-				{Key: "vcs.modified", Value: "true"},
-			},
-		}
-		got := cli.ResolveBuildInfo("0.1.0", "dev", "unknown", info)
-		if got.Version != "0.9.1" || got.Commit != "abcdef012345-dirty" || got.BuildDate != "2026-12-01T12:00:00Z" {
-			t.Fatalf("unexpected fallback BuildInfo: %+v", got)
-		}
-		overridden := cli.ResolveBuildInfo("1.2.3", "cafebabe", "2026-12-02", info)
-		if overridden.Version != "1.2.3" || overridden.Commit != "cafebabe" || overridden.BuildDate != "2026-12-02" {
-			t.Fatalf("expected explicit ldflags to win, got %+v", overridden)
-		}
-	})
 
 	t.Run("thread start honors defaults.use_worktree and --branch/--base", func(t *testing.T) {
 		t.Parallel()

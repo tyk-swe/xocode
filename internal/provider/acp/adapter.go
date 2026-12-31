@@ -504,7 +504,6 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	s.coalescer = provider.NewTextDeltaCoalescer(a.cfg.FlushInterval, s.onCoalescedDelta)
 
 	opts := ClientOptions{
-		ClientInfo:      Implementation{Name: "xocode", Version: "0.1.0"},
 		OnSessionUpdate: s.handleSessionUpdate,
 		OnPermission:    s.handlePermissionRequest,
 		OnTermination:   s.handleTransportTermination,
@@ -599,9 +598,7 @@ func (a *Adapter) ListNativeSessions(ctx context.Context, cwd string) ([]provide
 		}
 	}
 
-	client := NewClient(tr, ClientOptions{
-		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
-	})
+	client := NewClient(tr, ClientOptions{})
 	client.Start()
 	defer func() { _ = client.Close() }()
 
@@ -662,9 +659,7 @@ func (a *Adapter) openAuthClient(ctx context.Context) (*Client, *InitializeRespo
 	if err != nil {
 		return nil, nil, err
 	}
-	client := NewClient(tr, ClientOptions{
-		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
-	})
+	client := NewClient(tr, ClientOptions{})
 	client.Start()
 	initResp, err := client.Initialize(ctx)
 	if err != nil {

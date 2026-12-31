@@ -1207,13 +1207,6 @@ func (a *App) resolveUsageLimitFailover(ctx context.Context, projectID domain.Pr
 
 const noAvailableProvidersErrMsg = "no enabled coding-agent providers are available; install one with `xocode provider install <agent-id>`, add a custom agent with `xocode provider add-acp <id> --command <cmd>`, or run `xocode doctor` to inspect provider status"
 
-func resolveModelSelection(ctx context.Context, cfg config.Config, reg *provider.Registry, prober adapterProber, project *domain.Project, explicit domain.ModelSelection) (domain.ModelSelection, *choices.ProviderFallback, error) {
-	return resolveModelSelectionWithOptions(ctx, cfg, reg, prober, nil, project, explicit, modelResolveOptions{
-		allowQuotaFailover: explicit.InstanceID == "" && strings.TrimSpace(explicit.Model) == "",
-		replaceHidden:      strings.TrimSpace(explicit.Model) == "",
-	})
-}
-
 func resolveModelSelectionWithOptions(
 	ctx context.Context,
 	cfg config.Config,

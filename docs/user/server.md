@@ -58,11 +58,14 @@ xocode pair revoke <token-id>
 
 # On the client machine
 xocode environment link workstation --url https://host:7420 --token <token> --fingerprint <sha256>
+xocode environment link devbox --ssh devbox
 xocode environment list
 xocode --env workstation thread list
 xocode --env workstation
 xocode environment unlink workstation
 ```
+
+With `--ssh <target>` (a host or an alias from `~/.ssh/config`), no pairing token is needed. xocode connects over SSH, installs a matching xocode release on the remote machine if needed (checking its SHA-256), starts its server, and reaches it through an SSH tunnel. Use `--remote-home` for a different remote home and `--binary-url` to download the release from another location. A client that is not a published release has no matching download, so pass `--binary-url` pointing at your own archive and `checksums.txt` for it.
 
 Supported scopes are `read-only` (inspect state and subscribe to live events), `operate` (run threads, workflows, and handoffs), and `full-access` (manage credentials, configuration, maintenance, and server shutdown).
 
@@ -72,7 +75,7 @@ Server and service management, local configuration, provider installation, and e
 
 Keep the home directory private. Its `run/server.json` contains the local server's access token, and `config.toml` stores hashed pairing tokens and linked peer credentials. Agent MCP sessions use a separate listener and separate credentials.
 
-The first start upgrades the database and retires the old terminal relay. Close older xocode processes before upgrading and use matching client and server versions.
+The first start after an upgrade migrates the database. Close older xocode processes before upgrading and use matching client and server versions.
 
 ## Startup crash recovery
 
@@ -84,7 +87,7 @@ The server also removes temporary files that an interrupted save left behind in 
 
 The server keeps stored tool output by default. To prune settled outbox rows and oversized tool output on a schedule, set `diagnostics.prune_interval_hours` to a positive number and restart the server. The server also monitors host CPU load, memory, and disk usage. High resource pressure emits live server notices and appears in `xocode doctor`.
 
-Run `xocode doctor` to inspect Git availability, configured providers, SQLite integrity, state counts, host resource health, background prune status, and orphan hidden Git checkpoint refs. Pass `--fix` to run SQLite `VACUUM` and prune stale outbox rows, orphan checkpoint refs, and stale worktrees.
+Run `xocode doctor` to inspect Git availability, configured providers, SQLite integrity, state counts, host resource health, background prune status, and orphan hidden Git checkpoint refs. Pass `--fix` to reclaim free database pages in small batches and prune stale outbox rows, orphan checkpoint refs and attachments, and stale worktrees. A database created before incremental vacuum was available needs a one-time `xocode doctor compact` with the server stopped. `xocode doctor signal --pid <pid> --start-time-ms <ms>` stops a stuck process that `xocode doctor` lists under the server, using the start time it printed so a reused PID is never signaled.
 
 Inspect run and tool latency summaries or export OpenTelemetry spans over OTLP HTTP:
 

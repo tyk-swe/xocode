@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for contributing to xocode. See the [development runbook](./docs/operations/00_development.md) for prerequisites, isolated dev setup, and local SQLite migration notes, and see [Architecture](./docs/internals/01_architecture.md) for package boundaries and invariants.
+Thank you for contributing to xocode. See the [development runbook](./docs/operations/00_development.md) for prerequisites, isolated dev setup, and local SQLite migration notes, the [release runbook](./docs/operations/01_releases.md) for how versions ship, and [Architecture](./docs/internals/01_architecture.md) for package boundaries and invariants.
 
 ## Verification commands
 
@@ -12,6 +12,8 @@ Run these checks from the repository root before opening a pull request:
 | `go vet ./...` | Run Go static checks across all packages |
 | `go test -race -count=1 ./...` | Run the full test suite with the race detector and no cache |
 | `go build -o xocode ./cmd/xocode` | Build the local `xocode` binary |
+| `GOOS=darwin GOARCH=arm64 go build ./...` | Cross-compile check for macOS arm64 |
+| `GOOS=windows GOARCH=amd64 go build ./...` | Cross-compile check for Windows amd64 |
 
 ## Tests and pull requests
 

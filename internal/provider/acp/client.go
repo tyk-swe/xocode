@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -62,7 +63,7 @@ type Client struct {
 
 func NewClient(transport *Transport, opts ClientOptions) *Client {
 	if opts.ClientInfo.Name == "" {
-		opts.ClientInfo = Implementation{Name: "xocode", Version: "0.1.0"}
+		opts.ClientInfo = Implementation{Name: "xocode", Version: buildinfo.Current().Version}
 	}
 	c := &Client{
 		transport:         transport,

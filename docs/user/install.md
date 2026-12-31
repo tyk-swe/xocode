@@ -1,16 +1,35 @@
 # Install and setup
 
-xocode requires **Go 1.26+** and `git` on your `PATH`. Normal builds use pure-Go SQLite with zero CGO dependencies.
+xocode needs `git` on your `PATH`. It ships as one self-contained binary for Linux, macOS, and Windows on `amd64` and `arm64`.
 
-## Install from Go or source
+## Download a release
+
+Each [GitHub release](https://github.com/tyk-swe/xocode/releases) has an archive per platform, named `xocode_<os>_<arch>.tar.gz` (`.zip` on Windows), and a `checksums.txt` with their SHA-256 sums.
 
 ```bash
-# Install directly from GitHub into $GOPATH/bin
+os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSLO "https://github.com/tyk-swe/xocode/releases/latest/download/xocode_${os}_${arch}.tar.gz"
+curl -fsSLO "https://github.com/tyk-swe/xocode/releases/latest/download/checksums.txt"
+sha256sum --ignore-missing -c checksums.txt &&
+  tar -xzf "xocode_${os}_${arch}.tar.gz" xocode &&
+  sudo mv xocode /usr/local/bin/
+```
+
+On macOS, replace `sha256sum` with `shasum -a 256`. On Windows, extract `xocode.exe` from the `.zip` and put it in a folder on your `PATH`.
+
+## Install with Go or from source
+
+With **Go 1.26+**:
+
+```bash
+# Install a tagged release into $GOPATH/bin
 go install github.com/tyk-swe/xocode/cmd/xocode@latest
 
 # Or build a local binary from a source checkout
 go build -o xocode ./cmd/xocode
 ```
+
+`xocode version` reports the release version for downloaded archives and `go install` of a tag. A build from an untagged Git commit reports a pseudo-version made from the commit, and a build without Git metadata reports `dev`.
 
 ## Set up and sign in to a provider
 
@@ -71,4 +90,4 @@ xocode completion powershell | Out-String | Invoke-Expression
 
 ## Upgrading
 
-Close older xocode processes before upgrading and use matching client and server versions. The first start of a newer server upgrades the local SQLite database and retires the old terminal relay. If you run into problems, see [Local server and diagnostics](./server.md).
+Download the new release archive or rerun `go install`, then close older xocode processes and use matching client and server versions. The first start of a newer server upgrades the local SQLite database and retires the old terminal relay. If you run into problems, see [Local server and diagnostics](./server.md).

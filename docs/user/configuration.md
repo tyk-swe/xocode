@@ -14,8 +14,12 @@ Configuration is stored in `~/.xocode/config.toml` (overridable via `XOCODE_HOME
 | `run/` | Active server token (`server.json`) and per-session MCP token files. |
 | `scratch/` | Working directories for `--scratch` threads. |
 | `workflows/` | Global YAML workflow definitions. |
+| `terminals/` | Saved output of persistent workspace terminals. |
+| `history.jsonl` | TUI prompt history. |
+| `drafts.json`, `draft-attachments/` | Unsent TUI drafts and their attached files, restored when you reopen the TUI. |
+| `service.env` | Environment variables loaded when the server starts. |
 
-Snapshots and rollbacks leave `config.toml`, `secrets/`, `attachments/`, `agents/`, `run/`, and `state.db` alone, even when they sit inside the workspace or the workspace is the xocode home itself.
+Snapshots and rollbacks leave `config.toml`, `service.env`, `secrets/`, `attachments/`, `agents/`, `run/`, the saved drafts, and `state.db` alone, even when they sit inside the workspace or the workspace is the xocode home itself.
 
 ## Example `config.toml`
 
@@ -76,7 +80,7 @@ port = 0
 # allowed_origins = ["https://example.com"]
 
 [diagnostics]
-prune_interval_hours = 6
+# prune_interval_hours = 6  (pruning runs only when this is set)
 outbox_retention_hours = 24
 tool_payload_retention_days = 7
 # otlp_endpoint = "http://127.0.0.1:4318/v1/traces"
@@ -163,13 +167,12 @@ A provider `command` must be a command name found on `PATH` or an absolute path,
 
 See [Interactive TUI](./tui.md#customizing-keybindings) for `[tui]` keybindings, [Checkpoints and worktrees](./checkpoints.md) for `[worktree_cleanup]`, [Local server and diagnostics](./server.md) for `[server]` and `[diagnostics]`, [Pull requests, checks and issues](./source-control.md) for `[github]`, and [Permission modes](./permission-modes.md) for `[[permission_rules]]`.
 
-## Compaction, text generation, external MCP, and hooks
+## Compaction, provider updates, text generation, and external MCP
 
 - `[compaction]`: Controls automatic context compaction and handoff sizing. `auto_compact_tokens` sets the token threshold (100000 to 1000000, default `100000`). `background_compact_ratio` sets the fraction of `auto_compact_tokens` at which active sessions start background compaction (greater than `0` up to `1`, default `0.65`). `idle_mode` chooses when idle compaction runs (`before_cache_expiry`, `on_return`, or `never`), `idle_lead_seconds` sets how many seconds before cache expiry to compact (default `120`), and `handoff_token_cap` bounds portable provider handoff summaries (1024 to 64000, default `4000`).
 - `[provider_updates]`: Configures optional background auto-updates for idle vendor CLIs (`claude`, `codex`, `pi`). Set `auto_update = true` to opt in (default `false`), `check_interval_hours` to control polling cadence (default `6`), and `soak_window_hours` to set the minimum release age before auto-upgrading (default `24`). Releases rated `broken` or `unsupported` are always skipped, and individual providers can override their upgrade command via `upgrade_command = [...]` under `[providers.<id>]`.
 - `[text_generation]`: Configures an auxiliary model provider (`openai`, `anthropic`, `openrouter`, `ollama`, or `openai-compatible`) for generating thread titles, PR review guides, commit messages, branch names, and PR copy. Set `api_key_env` or `api_key_ref` for authentication, `base_url` for custom endpoints, and override per-feature models under `[text_generation.models]` (`default`, `thread_title`, `pr_guide`, `commit`, `branch`, `pr_copy`).
 - `[mcp]`: Configures the optional external MCP HTTP listener (`bind_address`, `port`, and `allow_local_webhooks`). Manage bearer tokens and inspect the endpoint URL with `xocode mcp url` and `xocode mcp token`. Client MCP servers live under `[mcp_servers]` and can be managed with `xocode mcp add`.
-- `[[hooks]]`: Defines global lifecycle hooks (up to 50) that run shell commands on `PreToolUse`, `PostToolUse`, `PermissionRequest`, or `Stop`. Each entry takes `name`, `event`, `command`, optional glob `matcher`, `timeout_seconds` (default `30`, max `300`), and `blocking` (whether a non-zero exit blocks the action).
 
 ## Inspecting and updating settings
 
@@ -199,6 +202,8 @@ Supported `config get` and `config set` keys (also listed by `xocode config set 
 
 `xocode config get` also reads `new_worktrees_start_from_origin` and `providers.<id>.models`, which `config set` cannot change.
 
+When the default provider has hit its usage limit, new threads, scheduled tasks, and usage-limit retries that did not name a model switch to `defaults.fallback_provider` (with `defaults.fallback_model`, or that provider's default) and show a notice. `providers.<id>.hidden_models` takes comma-separated model IDs to hide from pickers, and a hidden default is replaced by the next visible model. `providers.<id>.model_order` sets the order models are listed in.
+
 ## Project instructions
 
 xocode layers global and repository instructions automatically across Claude Code, Codex, and ACP sessions in deterministic order:
@@ -213,7 +218,7 @@ Scaffold a starter `AGENTS.md` in a repository without overwriting an existing f
 
 ## Lifecycle hooks
 
-Declarative `[[hooks]]` entries run shell commands on agent lifecycle events (`PreToolUse`, `PostToolUse`, `PermissionRequest`, and `Stop`). You can configure global hooks in `~/.xocode/config.toml` and repository hooks in `xocode.toml` at the repository root.
+Declarative `[[hooks]]` entries run shell commands on agent lifecycle events (`PreToolUse`, `PostToolUse`, `PermissionRequest`, and `Stop`). You can configure global hooks in `~/.xocode/config.toml` and repository hooks in `xocode.toml` at the repository root. Each file takes up to 50 hooks.
 
 ```toml
 [[hooks]]

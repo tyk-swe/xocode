@@ -51,14 +51,6 @@ func WithInspectFunc(fn func(context.Context, string) (checkpoint.WorkspaceGitSt
 	}
 }
 
-func WithResolveFunc(fn func(context.Context, string) (checkpoint.RepoMetadataDirs, error)) Option {
-	return func(w *Watcher) {
-		if fn != nil {
-			w.resolve = fn
-		}
-	}
-}
-
 func WithMaxConcurrentInspects(n int) Option {
 	return func(w *Watcher) {
 		if n > 0 {

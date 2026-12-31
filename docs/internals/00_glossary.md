@@ -31,7 +31,7 @@ Shared vocabulary across xocode. Architecture and lifecycle constraints belong i
 | Term | Meaning |
 | --- | --- |
 | Provider | The agent runtime xocode controls, such as Claude Code, Codex, or an ACP agent. |
-| Driver | The integration protocol implementation for a provider kind (`claude`, `codex`, `acp`, `fx`, `antigravity`, `pi`, `mock`). |
+| Driver | The integration protocol implementation for a provider kind, such as `claude`, `codex`, `pi`, or `acp` and its agent-specific profiles. The full list lives in [`internal/domain/ids.go`](../../internal/domain/ids.go). |
 | Provider instance | One configured provider entry with its own settings and lifecycle. Multiple instances can share a driver. |
 | Adapter | The boundary translating a provider's native protocol into xocode operations and events. |
 | Session | The provider runtime attached to a thread. A session can be stopped, replaced, or resumed without deleting the thread. |

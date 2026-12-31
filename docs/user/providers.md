@@ -36,7 +36,7 @@ Discovery checks for executables without installing anything or writing to `conf
 
 `xocode provider registry` lists the agents in the [ACP registry](https://agentclientprotocol.com/get-started/registry) and whether each one installs as a native build, through `npx`, or through `uvx`.
 
-`xocode provider install <agent-id>` adds one as an ACP provider named after its registry ID:
+`xocode provider install claude`, `codex`, or `pi` installs that vendor CLI with `npm install -g` and configures it, and `xocode provider upgrade` upgrades it with Homebrew when Homebrew installed it. Any other ID adds a registry agent as an ACP provider named after its registry ID:
 
 - A native build is downloaded over HTTPS, checked against the SHA-256 the registry lists when it lists one, and unpacked into `agents/<agent-id>/<version>` in the xocode home, which checkpoints and rollbacks leave alone.
 - An npm or PyPI agent runs through `npx` or `uvx`, which must be on `PATH` and downloads the pinned version the first time the agent starts.
@@ -65,7 +65,7 @@ A provider `command` must be a command name found on `PATH` or an absolute path.
 
 ## Agent notes and permissions
 
-The generic `acp` driver leaves the agent in whatever mode it starts in (switchable through its mode model option) and answers `session/request_permission` requests according to the thread's permission mode: Supervised prompts in the UI, Auto-accept edits approves workspace file changes and asks for the rest, and Auto and Full access approve automatically while reads and searches never wait. The `fx`, `antigravity`, and `kiro` drivers know their agent's modes and offer only those, put the agent in the mode that matches the thread before its first turn, and hide the setting that controls it from the model options.
+The generic `acp` driver leaves the agent in whatever mode it starts in (switchable through its mode model option) and answers `session/request_permission` requests according to the thread's permission mode: Supervised prompts in the UI, Auto-accept edits approves workspace file changes and asks for the rest, and Auto and Full access approve automatically while reads and searches never wait. The `cursor`, `fx`, `antigravity`, and `kiro` drivers know their agent's modes and offer only those, put the agent in the mode that matches the thread before its first turn, and hide the setting that controls it from the model options.
 
 ACP has no conversation rollback, so xocode refuses to roll back threads on these agents, though it still captures their checkpoints and diffs.
 

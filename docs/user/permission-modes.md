@@ -52,7 +52,8 @@ xocode only offers modes a provider actually supports and never fakes unsupporte
 - **fx**: Offers `Supervised` (`ask`), `Auto` (`auto`), and `Full access` (`full-access`), passed with `--permission-mode` on startup so a thread's mode does not change fx's own saved default.
 - **Google Antigravity**: Uses the default mode for Supervised, selects `accept-edits` for Auto-accept edits, and starts `agy acp` with `--dangerously-skip-permissions` for Full access.
 - **Pi**: Driven over Pi's native RPC protocol and supports all four permission modes (`Supervised`, `Auto-accept edits`, `Auto`, and `Full access`), Plan mode, and native command and file approval prompts.
-- **Kiro**: Decides on its own which tools it runs without asking, and xocode cannot see or change that setting over ACP. Check Kiro's settings before relying on Supervised.
+- **Kiro**: Offers `Supervised`, which turns Kiro's Autopilot off so it asks before writes and commands, and `Full access`, which turns Autopilot on. See [Providers and ACP](./providers.md#agent-notes-and-permissions).
+- **Cursor**: Offers `Supervised` (`ask`), `Auto` (`agent`), and `Full access` (`agent` started with `--force`).
 
 ## Actions requiring Full access outside Plan mode
 

@@ -39,11 +39,7 @@ type BootstrapOptions struct {
 }
 
 func DefaultReleaseBaseURL(version string) string {
-	v := strings.TrimPrefix(strings.TrimSpace(version), "v")
-	if v == "" {
-		v = "0.1.0"
-	}
-	return fmt.Sprintf(DefaultReleaseBaseFormat, v)
+	return fmt.Sprintf(DefaultReleaseBaseFormat, strings.TrimPrefix(strings.TrimSpace(version), "v"))
 }
 
 func Bootstrap(ctx context.Context, opts BootstrapOptions) (ResolvedConfig, RemoteEndpoint, error) {

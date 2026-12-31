@@ -34,7 +34,6 @@ func (a *Adapter) GenerateText(ctx context.Context, req provider.TextRequest) (s
 	var finalMessage string
 	var activeSessionID string
 	client := NewClient(tr, ClientOptions{
-		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
 		OnSessionUpdate: func(notif SessionNotification, upd *SessionUpdateEnvelope) {
 			if upd == nil {
 				return

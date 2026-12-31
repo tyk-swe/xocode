@@ -2,17 +2,25 @@
 
 Run `xocode [path]` to open Home for `[path]`, or for the current Git repository or registered project. Send a prompt to create a thread, press `Ctrl+X` then `L` to open a saved one, or press `Ctrl+P` to search every command.
 
+![A finished thread with its transcript, context sidebar, and composer](../images/tui-thread.png)
+
 ## Workspace layout
 
 The layout is adapted from [OpenCode](https://github.com/anomalyco/opencode), without tabs. Home is the draft for a new thread, and a searchable dialog switches between threads grouped by date or project, where you can pin, reorder, settle, archive, rename, and delete them. A pinned or active thread you move keeps its place across restarts, and `thread list` shows the same order.
+
+![The thread switcher grouping threads that wait for approval above finished ones](../images/tui-switcher.png)
 
 The transcript folds file reads and searches into one row, shows file edits as syntax-highlighted diffs and commands with the end of their output, and keeps a single todo list. Click a row to expand it, a turn footer to open its diff, or one of your prompts to revert or fork from it.
 
 A sidebar shows context usage, cost, todos, modified files, subagents, and workflows. It docks beside the transcript on terminals wider than 120 columns. On narrower screens it opens over the transcript. Press `Esc` to close it before typing or pasting into the composer.
 
-Approvals, agent questions, and ready plans take the place of the composer until you answer them. Switching threads keeps each thread’s unsent prompt and unfinished question answer in this terminal until you quit. Picking a prompt from history stashes the draft it replaces. The stash is shared across threads in this terminal until you quit. Press `Ctrl+S` to stash a prompt. With an empty composer, the same shortcut restores a single stash or lets you search and choose among several, newest first.
+![A permission request for a shell command in place of the composer](../images/tui-approval.png)
+
+Approvals, agent questions, and ready plans take the place of the composer until you answer them. Each thread’s unsent prompt and unfinished question answer, and the new-thread draft, are saved in the xocode home and restored when you reopen the TUI. Picking a prompt from history stashes the draft it replaces. The stash is shared across threads in this terminal until you quit. Press `Ctrl+S` to stash a prompt. With an empty composer, the same shortcut restores a single stash or lets you search and choose among several, newest first.
 
 Type `/` to see common commands first, then keep typing to narrow the list. From `Ctrl+P`, choose Attach to enter a file path without clearing your prompt. Use the arrow keys to move past a file or paste label in one step. Sending expands the label to the full content or attaches the file.
+
+![The full-screen diff viewer with a file list and syntax-highlighted changes](../images/tui-diff.png)
 
 A full-screen diff viewer covers one turn, all turns, uncommitted changes, branch changes against the base, and recent commits. Models, reasoning effort, speed, permissions (`Supervised`, `Auto-accept edits`, `Auto`, `Full access`), and Build or Plan mode each have a small dialog that only offers what the provider supports.
 
@@ -100,6 +108,7 @@ Choose `old` for deleted lines and `new` for added lines. The range includes bot
 | `Up` / `Down` | Recall earlier prompts (filtered by typed prefix when non-empty) |
 | `Ctrl+S` | Stash or restore the prompt |
 | `Ctrl+V` / `Alt+V` | Paste an image from the clipboard (`Ctrl+V` falls back to text paste) |
+| `Alt+U` | Restore the last redacted secret paste as raw text |
 | `Alt+S` / `Alt+Up` / `Alt+X` | Steer with, edit, or cancel a queued prompt |
 | `PgUp` / `PgDn` | Scroll the transcript a page (`Ctrl+U` / `Ctrl+D` half a page, `Ctrl+Up` / `Ctrl+Down` a line) |
 | `Ctrl+G` / `Ctrl+Alt+G` | Jump to the first or latest message (`Home` and `End` also work with an empty prompt) |
@@ -183,7 +192,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/dirs [remove <path>]` | List or remove attached thread directories |
 | `/delete` | Delete the thread |
 | `/fork [title]` | Fork the thread from its latest stable point |
-| `/side [prompt]`, `/side-chat`, `/sidechat` | Open an ephemeral side chat without modifying the main thread |
+| `/side [new] [prompt]`, `/side-chat`, `/sidechat` | Open or continue an ephemeral side chat without modifying the main thread. `new` starts a fresh one |
 | `/merge-back` | Hand this fork's work to its parent thread |
 | `/models [model-id]`, `/model` | Pick a model, or switch to the one you name |
 | `/provider [instance] [model]` | Switch provider with a native or portable context handoff |
@@ -228,5 +237,7 @@ When `send_shortcut` is `"ctrl+enter"`, plain `Enter` inserts a newline in the c
 | `/quit`, `/exit` | Quit xocode |
 
 The TUI also accepts slash commands advertised by the active provider. Unknown commands stay in the composer for correction. During a turn, provider commands wait in the queue even when you choose steer. Promoting a queued command moves it to the front.
+
+Custom commands are Markdown files in `.xocode/commands/`, `.claude/commands/`, or `.opencode/commands/` in the project, or in `~/.xocode/commands/`, `~/.claude/commands/`, or `~/.config/opencode/commands/`. The file name is the command name, and subfolders add a `folder:` prefix. Project commands win over user commands with the same name, and a file that shadows a built-in command is skipped. The file body is the prompt. `$ARGUMENTS` expands to everything typed after the command and `$1`, `$2`, and so on to single arguments, and without placeholders the arguments are appended. Optional YAML frontmatter takes `description`, `argument-hint`, `provider`, `model`, and `mode` (a Build or Plan mode or a permission mode), which apply unless you set them for that message.
 
 When editing a queued prompt, use your send shortcut to save the text even if it starts with a slash. Finish or cancel the edit before editing another queued prompt or loading a different prompt from history or the stash. `Esc` discards the edit. `Ctrl+C` saves a nonempty edit to `/recover` so you can finish it later. Both leave the original message queued.

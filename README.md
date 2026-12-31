@@ -2,6 +2,8 @@
 
 **xocode** is a single-binary Go CLI and Bubble Tea TUI implementation of **T3 Code's Orchestrator V2**, bringing durable multi-thread coding-agent orchestration, hidden-ref Git checkpoints, Git worktrees, approvals, steering, forking, subagents, and durable YAML workflows directly to your terminal with one local server shared by all your terminals.
 
+![xocode TUI showing a finished Codex turn in an isolated worktree, with the context sidebar listing modified files](./docs/images/tui-thread.png)
+
 ## What you get
 
 - **Shared local server**: Pure command decisions, atomic SQLite WAL commits, per-thread FIFO effect lanes, and honest crash recovery. Closing a terminal leaves accepted work running.
@@ -14,14 +16,16 @@
 
 ## Install
 
-Requires **Go 1.26+** and `git` on your `PATH`.
+xocode needs `git` on your `PATH`. Download a prebuilt binary for Linux, macOS, or Windows from [GitHub Releases](https://github.com/tyk-swe/xocode/releases/latest), or install it with Go 1.26+:
 
 ```bash
-# Install directly from GitHub into $GOPATH/bin
-go install github.com/tyk-swe/xocode/cmd/xocode@latest
+# Linux or macOS: download the latest release and put xocode on your PATH
+os=$(uname -s | tr '[:upper:]' '[:lower:]'); arch=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSL "https://github.com/tyk-swe/xocode/releases/latest/download/xocode_${os}_${arch}.tar.gz" | tar -xz xocode
+sudo mv xocode /usr/local/bin/
 
-# Or build a local binary from a source checkout
-go build -o xocode ./cmd/xocode
+# Or install from source into $GOPATH/bin
+go install github.com/tyk-swe/xocode/cmd/xocode@latest
 ```
 
 Verify installation and check available providers and models:
@@ -50,6 +54,10 @@ xocode thread list
 xocode checkpoint list <thread-id>
 xocode checkpoint diff <thread-id>
 ```
+
+| Review every turn's diff | Approve tool calls inline |
+| --- | --- |
+| ![Full-screen diff viewer with a file list and syntax-highlighted changes](./docs/images/tui-diff.png) | ![Permission request for a shell command with allow and decline choices](./docs/images/tui-approval.png) |
 
 ## Documentation
 

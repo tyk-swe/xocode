@@ -23,6 +23,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/tyk-swe/xocode/internal/buildinfo"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/rpc"
@@ -56,24 +57,8 @@ type sshTunnel interface {
 	Close() error
 }
 
-var (
-	sshClientVersionMu sync.RWMutex
-	sshClientVersion   string
-	openSSHTunnel      = func(ctx context.Context, opts ssh.TunnelOptions) (sshTunnel, error) {
-		return ssh.OpenTunnel(ctx, opts)
-	}
-)
-
-func SetSSHClientVersion(v string) {
-	sshClientVersionMu.Lock()
-	sshClientVersion = strings.TrimSpace(v)
-	sshClientVersionMu.Unlock()
-}
-
-func currentSSHClientVersion() string {
-	sshClientVersionMu.RLock()
-	defer sshClientVersionMu.RUnlock()
-	return sshClientVersion
+var openSSHTunnel = func(ctx context.Context, opts ssh.TunnelOptions) (sshTunnel, error) {
+	return ssh.OpenTunnel(ctx, opts)
 }
 
 type Client struct {
@@ -191,7 +176,7 @@ func dialSSHRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, e
 		Target:           strings.TrimSpace(peer.SSHTarget),
 		RemoteHome:       strings.TrimSpace(peer.RemoteHome),
 		BinaryURL:        strings.TrimSpace(peer.BinaryURL),
-		ExpectedVersion:  currentSSHClientVersion(),
+		ExpectedVersion:  buildinfo.Current().Version,
 		ExpectedProtocol: rpc.Version,
 	})
 	if err != nil {
@@ -291,7 +276,7 @@ func (c *Client) ensureSSHTunnelReplacing(ctx context.Context, failed sshTunnel)
 			Target:           strings.TrimSpace(peer.SSHTarget),
 			RemoteHome:       strings.TrimSpace(peer.RemoteHome),
 			BinaryURL:        strings.TrimSpace(peer.BinaryURL),
-			ExpectedVersion:  currentSSHClientVersion(),
+			ExpectedVersion:  buildinfo.Current().Version,
 			ExpectedProtocol: rpc.Version,
 		})
 		cancel()

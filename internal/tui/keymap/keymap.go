@@ -825,12 +825,6 @@ func (r *Registry) DisplayBindings(c Command) []string {
 
 func Commands() []Command { return defaultRegistry.Commands() }
 
-func All() iter.Seq[Command] { return defaultRegistry.All() }
-
-func ForKey(scope Scope, key string) (Command, bool) {
-	return defaultRegistry.ForKey(scope, key, Context{ComposerEmpty: true})
-}
-
 func ForLeader(key string) (Command, bool) {
 	return defaultRegistry.ForLeader(key, Context{ComposerEmpty: true})
 }

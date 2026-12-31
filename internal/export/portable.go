@@ -2,7 +2,6 @@ package export
 
 import (
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -21,10 +20,6 @@ type JSONOptions struct {
 	Sanitize bool
 	HomeDir  string
 	Now      time.Time
-}
-
-func DefaultJSONFilename(proj domain.ThreadProjection) string {
-	return strings.TrimSuffix(DefaultFilename(proj), ".md") + ".json"
 }
 
 func MarshalPortableJSON(proj domain.ThreadProjection, opts JSONOptions) ([]byte, error) {

@@ -224,9 +224,7 @@ func (a *Adapter) runLiveSessionProbe(ctx context.Context) (liveProbeOutcome, er
 		return liveProbeOutcome{}, err
 	}
 
-	client := NewClient(tr, ClientOptions{
-		ClientInfo: Implementation{Name: "xocode", Version: "0.1.0"},
-	})
+	client := NewClient(tr, ClientOptions{})
 	client.Start()
 	defer func() { _ = client.Close() }()
 
