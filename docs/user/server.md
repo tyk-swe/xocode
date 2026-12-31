@@ -78,6 +78,8 @@ The first start upgrades the database and retires the old terminal relay. Close 
 
 On startup, process-bound outbox effects tied to dead provider child processes are retired rather than blindly re-sending prompts, while replay-safe effects (such as checkpoint capture and cleanup) are requeued and interrupted runs and requests are cleanly settled. Recovery only runs when no other xocode process is using the home.
 
+The server also removes temporary files that an interrupted save left behind in the home, such as half-written copies of `config.toml`, `run/server.json`, drafts, prompt history, terminal logs, and MCP OAuth tokens. Only files at least an hour old are removed, so a save in progress from another process is never touched.
+
 ## Diagnostics, pruning, and tracing
 
 The server keeps stored tool output by default. To prune settled outbox rows and oversized tool output on a schedule, set `diagnostics.prune_interval_hours` to a positive number and restart the server. The server also monitors host CPU load, memory, and disk usage. High resource pressure emits live server notices and appears in `xocode doctor`.
