@@ -222,9 +222,18 @@ func runGitArgs(ctx context.Context, dir, op string, timeout time.Duration, args
 	return runGit(ctx, gitExecOptions{op: op, dir: dir, args: args, timeout: timeout})
 }
 
+type gitOpObserverKey struct{}
+
+func withGitOpObserver(ctx context.Context, observe func(op string)) context.Context {
+	return context.WithValue(ctx, gitOpObserverKey{}, observe)
+}
+
 func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if observe, ok := ctx.Value(gitOpObserverKey{}).(func(string)); ok && observe != nil {
+		observe(opts.op)
 	}
 	timeout := opts.timeout
 	if timeout <= 0 {
