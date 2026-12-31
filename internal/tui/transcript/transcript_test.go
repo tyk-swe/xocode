@@ -1915,3 +1915,34 @@ func TestInlineFindOpenFindAtTargetsSpecificItemAndExploredGroup(t *testing.T) {
 	}
 	assertShows(t, plain(m), []string{"second target_hit in explored"}, nil)
 }
+
+func TestStepTurnJumpsBetweenPromptBoundaries(t *testing.T) {
+	t.Parallel()
+	var entries []transcript.Entry
+	for turn := range 3 {
+		entries = append(entries, transcript.Entry{Key: fmt.Sprintf("user_%d", turn), Block: transcript.User{Text: fmt.Sprintf("prompt %d", turn), Turn: turn + 1}})
+		for i := range 6 {
+			entries = append(entries, transcript.Entry{Key: fmt.Sprintf("reply_%d_%d", turn, i), Block: transcript.Reply{Text: fmt.Sprintf("answer %d line %d", turn, i)}})
+		}
+	}
+	m := transcript.New(ui.Dark()).SetSize(80, 6).Show("thr", entries)
+	assertShows(t, plain(m), []string{"answer 2 line 5"}, []string{"prompt 2"})
+
+	m = m.StepTurn(-1)
+	top := rowOf(t, m, "prompt 2")
+	if top > 1 {
+		t.Fatalf("previous turn should put prompt 2 at the top:\n%s", plain(m))
+	}
+	m = m.StepTurn(-1)
+	if rowOf(t, m, "prompt 1") != top {
+		t.Fatalf("second previous turn should put prompt 1 at the top:\n%s", plain(m))
+	}
+	m = m.StepTurn(-1).StepTurn(-1)
+	if rowOf(t, m, "prompt 0") != top {
+		t.Fatalf("previous turn should stop at the first prompt:\n%s", plain(m))
+	}
+	m = m.StepTurn(1)
+	if rowOf(t, m, "prompt 1") != top {
+		t.Fatalf("next turn should put prompt 1 at the top:\n%s", plain(m))
+	}
+}
