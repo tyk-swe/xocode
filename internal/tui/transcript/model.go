@@ -423,7 +423,7 @@ func BlockText(block Block) (title, label, text string, ok bool) {
 	case Explored:
 		return "Explored", "Explored", exploredBlockText(block), true
 	case Failure:
-		return "Error", "Error", ui.SanitizeText(block.Message), true
+		return "Error", "Error", strings.TrimSpace(ui.SanitizeText(block.Message) + "\n" + block.ResetLine()), true
 	default:
 		return "", "", "", false
 	}

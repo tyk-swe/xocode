@@ -1560,6 +1560,57 @@ func TestMutatingCommandsFinishTheirWorkBeforeExiting(t *testing.T) {
 	}
 }
 
+func TestThreadStartLaunchesOneWorktreeThreadPerModel(t *testing.T) {
+	t.Parallel()
+	homeDir := t.TempDir()
+	repoDir := newCLIRepo(t, "fanout")
+	script := mock.WithDefaultScript(mock.TurnScript{TextDeltas: []string{"Done."}})
+	adapters := []provider.ProviderAdapter{
+		mock.New(mock.WithInstanceID("mock"), script),
+		mock.New(mock.WithInstanceID("mock2"), script),
+	}
+
+	out, _, err := runCLI(t, homeDir, adapters, "thread", "start", "compare", "--project", repoDir,
+		"--model", "mock/mock-model-1", "--model", "mock/missing", "--model", "mock2/mock-model-2", "--json")
+	if err == nil || !strings.Contains(err.Error(), "mock/missing") {
+		t.Fatalf("expected the unknown model to fail the command, got %v\n%s", err, out)
+	}
+	var results []struct {
+		Model  string            `json:"model"`
+		Thread *domain.AppThread `json:"thread"`
+		Error  string            `json:"error"`
+	}
+	check.NoError(t, json.Unmarshal([]byte(out), &results), "decode results")
+	if len(results) != 3 || results[0].Thread == nil || results[1].Thread != nil || results[1].Error == "" || results[2].Thread == nil {
+		t.Fatalf("expected two threads around one failure, got %s", out)
+	}
+	first := showThread(t, homeDir, adapters, string(results[0].Thread.ID))
+	second := showThread(t, homeDir, adapters, string(results[2].Thread.ID))
+	for _, want := range []struct {
+		proj     domain.ThreadProjection
+		provider domain.ProviderInstanceID
+		model    string
+		title    string
+	}{
+		{first, "mock", "mock-model-1", "compare (mock/mock-model-1)"},
+		{second, "mock2", "mock-model-2", "compare (mock2/mock-model-2)"},
+	} {
+		got := want.proj.Thread
+		if got.ModelSelection.InstanceID != want.provider || got.ModelSelection.Model != want.model || got.Title != want.title || got.WorktreePath == "" {
+			t.Fatalf("thread got selection=%+v title=%q worktree=%q, want %s/%s", got.ModelSelection, got.Title, got.WorktreePath, want.provider, want.model)
+		}
+		if len(want.proj.Runs) != 1 || want.proj.Runs[0].Status != domain.RunStatusCompleted {
+			t.Fatalf("expected a completed first run for %s, got %+v", want.title, want.proj.Runs)
+		}
+	}
+	if first.Thread.WorktreePath == second.Thread.WorktreePath {
+		t.Fatalf("expected separate worktrees, both use %s", first.Thread.WorktreePath)
+	}
+	if len(first.Thread.Tags) != 1 || !slices.Equal(first.Thread.Tags, second.Thread.Tags) {
+		t.Fatalf("expected one shared tag, got %v and %v", first.Thread.Tags, second.Thread.Tags)
+	}
+}
+
 func TestCheckpointRollbackPrintsCLIFlagHintsOnMainCheckout(t *testing.T) {
 	t.Parallel()
 	homeDir := t.TempDir()

@@ -25,6 +25,8 @@ func (m Model) transcriptSourceFor(proj domain.ThreadProjection, hint transcript
 		Root:               m.activeWorkspaceDir(),
 		Hint:               hint,
 		ToolCallVisibility: m.toolCallVisibility,
+		RetryDisabled:      !m.defaultConfig.Defaults.UsageLimitRetryEnabled(),
+		Now:                m.now(),
 		ProviderName: func(id domain.ProviderInstanceID) string {
 			for i := range providers {
 				if providers[i].InstanceID == id {

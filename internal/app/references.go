@@ -259,6 +259,34 @@ func (a *App) Suggest(ctx context.Context, in prompt.Suggestions) ([]prompt.Choi
 	return choices, nil
 }
 
+func matchModelRef(models []string, id string) (string, error) {
+	var matches []string
+	for _, model := range models {
+		if id == model {
+			return model, nil
+		}
+		if _, name, _ := strings.Cut(model, "/"); name == id {
+			matches = append(matches, model)
+		}
+	}
+	return uniqueReference("model", id, matches)
+}
+
+func (a *App) selectModelRef(ctx context.Context, id string, selection domain.ModelSelection) (domain.ModelSelection, error) {
+	models := a.models(ctx)
+	if selection.InstanceID != "" {
+		prefix := string(selection.InstanceID) + "/"
+		models = slices.DeleteFunc(models, func(model string) bool { return !strings.HasPrefix(model, prefix) })
+	}
+	match, err := matchModelRef(models, id)
+	if err != nil {
+		return domain.ModelSelection{}, err
+	}
+	instance, model, _ := strings.Cut(match, "/")
+	selection.InstanceID, selection.Model = domain.ProviderInstanceID(instance), model
+	return selection, nil
+}
+
 func uniqueReference(kind, q string, matches []string) (string, error) {
 	switch len(matches) {
 	case 0:
@@ -323,18 +351,7 @@ func (a *App) expand(ctx context.Context, target domain.WorkspaceTarget, text st
 	if len(refs.Models) > 0 {
 		models := a.models(ctx)
 		for _, id := range refs.Models {
-			var matches []string
-			for _, model := range models {
-				_, name, _ := strings.Cut(model, "/")
-				if id == model {
-					matches = []string{model}
-					break
-				}
-				if name == id {
-					matches = append(matches, model)
-				}
-			}
-			ref, err := uniqueReference("model", id, matches)
+			ref, err := matchModelRef(models, id)
 			if err != nil {
 				return "", err
 			}

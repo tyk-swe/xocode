@@ -12,7 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/tyk-swe/xocode/internal/clipboard"
+	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/export"
+	"github.com/tyk-swe/xocode/internal/forge"
 	"github.com/tyk-swe/xocode/internal/tui/dialog"
 	"github.com/tyk-swe/xocode/internal/tui/transcript"
 )
@@ -31,7 +33,10 @@ type (
 		path    string
 		content string
 	}
+	linkedPullRequestMsg struct{ apply intent }
 )
+
+const copyUsage = "Usage: /copy [all|pick|id|pr|ref]"
 
 func (m Model) copyCommand(sc SlashCommand) (Model, tea.Cmd) {
 	if m.activeThreadID == "" || m.activeProj == nil {
@@ -41,16 +46,53 @@ func (m Model) copyCommand(sc SlashCommand) (Model, tea.Cmd) {
 		return m.copyLatestReply()
 	}
 	if len(sc.Args) > 1 {
-		return m, m.setToast(toastError, "Usage: /copy [all|pick]")
+		return m, m.setToast(toastError, copyUsage)
 	}
 	switch strings.ToLower(sc.Args[0]) {
 	case "all":
 		return m.copyTranscript()
 	case "pick":
 		return m.openCopyPicker()
+	case "id":
+		return m, m.copyToClipboard("thread ID", string(m.activeThreadID))
+	case "pr":
+		return m, m.copyPullRequestLink(m.activeThreadID, false)
+	case "ref":
+		return m, m.copyPullRequestLink(m.activeThreadID, true)
 	default:
-		return m, m.setToast(toastError, "Usage: /copy [all|pick]")
+		return m, m.setToast(toastError, copyUsage)
 	}
+}
+
+func (m Model) linkedPullRequestCmd(id domain.ThreadID, then func(Model, string, error) (Model, tea.Cmd)) tea.Cmd {
+	return m.backendCmd(func(ctx context.Context, b Backend) tea.Msg {
+		res, err := b.PullRequest(ctx, forge.PRRequest{Target: domain.WorkspaceTarget{ThreadID: id}, Action: "linked"})
+		url := primaryPullRequestURL(res.Linked)
+		return linkedPullRequestMsg{apply: func(m Model) (Model, tea.Cmd) { return then(m, url, err) }}
+	})
+}
+
+func primaryPullRequestURL(prs []domain.ThreadLinkedPullRequest) string {
+	if len(prs) == 0 {
+		return ""
+	}
+	owned := slices.IndexFunc(prs, func(pr domain.ThreadLinkedPullRequest) bool { return pr.Source != domain.PRLinkAgent })
+	return prs[max(owned, 0)].URL
+}
+
+func (m Model) copyPullRequestLink(id domain.ThreadID, orThreadID bool) tea.Cmd {
+	return m.linkedPullRequestCmd(id, func(m Model, url string, err error) (Model, tea.Cmd) {
+		switch {
+		case err != nil:
+			return m, m.setToast(toastError, formatError(err))
+		case url != "":
+			return m, m.copyToClipboard("pull request link", url)
+		case orThreadID:
+			return m, m.copyToClipboard("thread ID", string(id))
+		default:
+			return m, m.setToast(toastError, "No pull request is linked to this thread")
+		}
+	})
 }
 
 func (m Model) copyLatestReply() (Model, tea.Cmd) {
@@ -101,10 +143,12 @@ func (m Model) copyPickerItems() []dialog.Item[intent] {
 	}
 	var items []dialog.Item[intent]
 	entries := transcript.Build(transcript.Source{
-		Projection:   *m.activeProj,
-		Root:         m.activeWorkspaceDir(),
-		ProviderName: m.providerDisplayName,
-		ModelName:    m.modelDisplayName,
+		Projection:    *m.activeProj,
+		Root:          m.activeWorkspaceDir(),
+		ProviderName:  m.providerDisplayName,
+		ModelName:     m.modelDisplayName,
+		RetryDisabled: !m.defaultConfig.Defaults.UsageLimitRetryEnabled(),
+		Now:           m.now(),
 	})
 	for _, entry := range slices.Backward(entries) {
 		var useBlockTitle bool

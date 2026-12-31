@@ -128,7 +128,7 @@ func (m Model) commandFingerprint() commandFingerprint {
 func (m Model) enabled(id keymap.ID) bool {
 	switch id {
 	case keymap.Snooze, keymap.Unsnooze, keymap.ThreadRename, keymap.ThreadRetitle, keymap.ThreadTags, keymap.ThreadPin, keymap.ThreadSettle, keymap.ThreadArchive, keymap.ThreadDelete,
-		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.RunStop, keymap.DiffOpen:
+		keymap.ThreadFork, keymap.ThreadAutoSettle, keymap.ThreadGoal, keymap.ThreadRestartSession, keymap.RunStop, keymap.RunCancelResume, keymap.DiffOpen:
 		return m.activeThreadID != ""
 	case keymap.ThreadAddDir, keymap.ThreadDirs:
 		return m.activeThreadID != "" || m.draftMode
@@ -536,8 +536,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 	case keymap.Scratch:
 		return m.scratchDraft(sc.Raw)
 	case keymap.Snooze:
-		if sc.Raw == "" {
+		switch sc.Raw {
+		case "":
 			return m.openSnooze(m.activeThreadID)
+		case "reset":
+			return m.snoozeUntilReset()
 		}
 		return m.changeInbox(m.activeThreadID, domain.CmdThreadSnoozeSet, sc.Raw)
 	case keymap.Unsnooze:
@@ -712,6 +715,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.toggleThreadFlag(flagSettled, m.activeThreadID)
 	case keymap.ThreadAutoSettle:
 		return m.toggleThreadFlag(flagAutoSettleDisabled, m.activeThreadID)
+	case keymap.ThreadRestartSession:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread to restart")
+		}
+		return m, m.dispatchCmd("Restarted the agent session", choices.RestartSession(m.activeThreadID))
 	case keymap.ThreadGoal:
 		return m.handleGoalCommand(sc)
 	case keymap.ThreadAddDir:
@@ -824,6 +832,8 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		return m.showWorkflows(sc.Args)
 	case keymap.ShellOpen:
 		return m.handleShellCommand(sc.Args)
+	case keymap.ScriptRun:
+		return m.handleRunCommand(sc.Raw)
 	case keymap.EditorOpen:
 		return m.openEditor(sc.Raw)
 	case keymap.ComposerEditor:
@@ -843,6 +853,11 @@ func (m Model) run(id keymap.ID, sc SlashCommand) (Model, tea.Cmd) {
 		}
 		reason := cmp.Or(sc.Raw, "Stopped by user")
 		return m, m.interruptActiveRunCmd(reason)
+	case keymap.RunCancelResume:
+		if m.activeThreadID == "" {
+			return m, m.setToast(toastError, "No active thread")
+		}
+		return m, m.dispatchActionCmd("Auto-resume cancelled", false, choices.CancelResume(m.activeThreadID))
 	case keymap.RunSteer, keymap.RunQueue:
 		if m.activeThreadID == "" {
 			return m.rejectCommand(sc, "No active thread · open one with /threads")

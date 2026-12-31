@@ -98,7 +98,7 @@ func provisionDerivedWorkspace(
 
 func launchWorkspace(ctx context.Context, cache *checkpoint.WorktreeCheckoutCache, project domain.Project, threadID domain.ThreadID, input CreateThreadInput) (threadWorkspace, *domain.RunPreparation, error) {
 	if !input.CreateWorktree {
-		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath}, nil, nil
+		return threadWorkspace{branch: input.Branch, worktreePath: input.WorktreePath, repoWorktrees: input.RepoWorktrees}, nil, nil
 	}
 	repos, err := checkpoint.DiscoverRepositories(ctx, project.WorkspaceRoot, project.TrackedFolders, project.IgnoredRepos)
 	if err != nil {

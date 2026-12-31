@@ -25,6 +25,16 @@ type Source struct {
 	ModelName          func(domain.ProviderInstanceID, string) string
 	Hint               SyncHint
 	ToolCallVisibility string
+	RetryDisabled      bool
+	Now                time.Time
+}
+
+func (s *Source) autoResumeRun() domain.RunID {
+	if s.RetryDisabled {
+		return ""
+	}
+	run, _, _ := s.Projection.AutoResume(s.Now)
+	return run.ID
 }
 
 func effectiveVisibility(raw string) string {
@@ -438,7 +448,12 @@ func (b builder) block(item *domain.TurnItem) (Block, bool) {
 		return Notice{Text: ui.SanitizeText(cmp.Or(item.Text, item.Summary, item.Title, string(item.Type)))}, true
 	case domain.TurnItemError:
 		raw := cmp.Or(failureMessage(item.Failure), item.Text, "Unknown provider error")
-		return Failure{Message: ui.SanitizeText(usererr.Format(usererr.TUI, errors.New(raw)))}, true
+		block := Failure{Message: ui.SanitizeText(usererr.Format(usererr.TUI, errors.New(raw)))}
+		if f := item.Failure; f != nil && f.Class == domain.FailureClassUsageLimit && f.ResetAt != nil {
+			block.ResetAt = *f.ResetAt
+			block.AutoResume = item.RunID != nil && *item.RunID == b.source.autoResumeRun()
+		}
+		return block, true
 	case domain.TurnItemRunInterruptRequest:
 		return Notice{Text: "The provider did not confirm the stop"}, item.UnresponsiveAt != nil
 	case domain.TurnItemCheckpoint, domain.TurnItemRunInterruptResult:

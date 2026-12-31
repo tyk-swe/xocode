@@ -67,6 +67,7 @@ func (b *TUIBackend) RelocateProject(ctx context.Context, input orchestrator.Rel
 func tuiProjectShowResult(res ProjectShowResult) tui.ProjectShowResult {
 	return tui.ProjectShowResult{
 		Project:              res.Project,
+		Settings:             res.Settings,
 		WorkspaceHealth:      tui.WorkspaceHealthStatus(res.WorkspaceHealth),
 		MissingWorkspacePath: res.MissingWorkspacePath,
 		WorkspaceHealthError: res.WorkspaceHealthError,

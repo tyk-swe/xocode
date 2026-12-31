@@ -10,6 +10,16 @@ Use `--worktree=false` or turn off the worktree toggle in the draft to stay in t
 
 Without a title, the thread starts with the first line of the prompt, up to 60 characters. With only attachments it uses the first filename. An empty thread starts as `New Thread`. A provider that supports title generation can replace this initial title after the first completed turn.
 
+### Compare models
+
+Repeat `--model` on `xocode thread start` to give the same prompt, attachments, and references to several models in a Git project. Each value is `[provider/]model`, and a provider prefix is only needed when more than one provider offers that model. Every model gets its own thread and worktree, titled `<title> (<model>)`, and the threads share a `models-…` tag so you can list them with `xocode thread list --tag <tag>`.
+
+Because each thread needs a separate worktree and branch, you cannot combine several models with `--worktree=false`, `--branch`, or `--scratch`. By default the command waits for every thread and prints each result. With `--json` it prints an array with one entry per model. If one model fails, the others still run, the failure is reported, and the command exits with an error.
+
+### Sharing a worktree
+
+Use `xocode thread start --in-worktree <thread-id>` to start a fresh thread in another thread's Git worktree, for example to review or test its uncommitted changes without carrying over its conversation. The source thread must be in the same project and its worktree must exist. The new thread does not own the worktree, so deleting or settling it leaves the directory in place.
+
 ### Scratch threads
 
 Use `xocode thread start --scratch` (or `/scratch [title]` in the TUI) to give a thread its own private directory under `$XOCODE_HOME/scratch/`. Scratch projects stay out of project lists and pickers and cannot use a worktree. Deleting the thread leaves its files on disk.
@@ -56,11 +66,15 @@ A provider switch (`xocode thread switch-provider <thread-id> --provider <id> [-
 
 If a provider no longer has a conversation, xocode starts a new one and hands it the thread history. Claude Code only reports this after receiving the prompt, so that run fails and your next message carries the history. Other resume errors fail the run and keep the conversation for another try.
 
+If a tool, MCP server, skill, or instruction change has not reached an idle thread, run `/restart-session` or `xocode thread restart-session <thread-id>` so that its next turn opens a new agent session and resumes the conversation when the provider supports it.
+
 ## Idle compaction and usage-limit retries
 
 When a provider supports context compaction and reports prompt cache expiry (such as Claude Code), the server automatically compacts an idle, finished thread once its active context reaches 100,000 tokens and its prompt cache is within 2 minutes of expiring. Threads that are settled, archived, deleted, snoozed, waiting on pending requests or background work, or showing a proposed plan are skipped.
 
-When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model and output schema. The retry cannot use broader permissions than the failed run. Use `/stop` or `xocode thread stop <thread-id>` before reset to cancel that retry, even across a server restart. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Fresh scheduled sessions, archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
+When Claude Code or Codex fails a run on a usage limit and reports when the limit resets, xocode sends "Continue where you left off." to that thread once the reset time passes, with the same model and output schema. The retry cannot use broader permissions than the failed run. The reset time is read from the stored run, so this also happens after a restart, as long as it is less than a day past the reset. Fresh scheduled sessions, archived and settled threads, delegated subagent and workflow step threads, and threads waiting on an approval or a question are skipped, and a reset time that had already passed when the run failed is ignored. Turn it off with `xocode config set defaults.usage_limit_retry false`.
+
+The failed run in the transcript shows "Auto-resumes at" and the reset time while the retry is pending, and "Resets at" once it is cancelled or the thread is not eligible. Use `/cancel-resume` or `xocode thread cancel-resume <thread-id>` to cancel only that retry, which leaves queued messages and the goal as they are. `/stop` and `xocode thread stop <thread-id>` also cancel it, and additionally hold the queue and pause the goal. A cancelled retry stays cancelled across a server restart. `/snooze reset` snoozes the thread until the reset time.
 
 ## Searching, snoozing, and unread state
 

@@ -93,7 +93,22 @@ type TurnEnd struct {
 	HiddenTools int
 }
 
-type Failure struct{ Message string }
+type Failure struct {
+	Message    string
+	ResetAt    time.Time
+	AutoResume bool
+}
+
+func (f Failure) ResetLine() string {
+	if f.ResetAt.IsZero() {
+		return ""
+	}
+	verb := "Resets at "
+	if f.AutoResume {
+		verb = "Auto-resumes at "
+	}
+	return verb + f.ResetAt.Local().Format("Jan 2 15:04")
+}
 
 type Notice struct {
 	Text string

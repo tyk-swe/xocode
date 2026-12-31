@@ -732,6 +732,42 @@ func openMockApp(t *testing.T, ctx context.Context, homeDir string, adapter prov
 	}, opts...)...)
 }
 
+func TestAThreadStartedInAnotherThreadsWorktreeSharesItWithoutOwningIt(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	homeDir := t.TempDir()
+	repoDir := filepath.Join(t.TempDir(), "repo")
+	initTestGitRepo(t, repoDir)
+	check.NoError(t, config.Save(testkit.ConfigWithoutProviderCLIs(homeDir)), "save config")
+	a := openMockApp(t, ctx, homeDir, mock.New(mock.WithInstanceID("mock")))
+	project := ensureProject(t, ctx, a, repoDir)
+	start := func(in app.CreateThreadInput) (domain.ThreadProjection, error) {
+		in.ProjectID, in.ModelSelection = project.ID, domain.ModelSelection{InstanceID: "mock"}
+		return a.CreateThread(ctx, in)
+	}
+	isolated, local := true, false
+
+	owner, err := start(app.CreateThreadInput{Worktree: &isolated})
+	check.NoError(t, err, "create owner")
+	guest, err := start(app.CreateThreadInput{WorktreeFromThread: owner.Thread.ID})
+	check.NoError(t, err, "create guest")
+	if guest.Thread.WorktreePath != owner.Thread.WorktreePath || guest.Thread.Branch != owner.Thread.Branch || guest.Thread.WorktreeOwned {
+		t.Fatalf("guest = path %q branch %q owned %v, want %q %q false", guest.Thread.WorktreePath, guest.Thread.Branch, guest.Thread.WorktreeOwned, owner.Thread.WorktreePath, owner.Thread.Branch)
+	}
+	_, err = a.DeleteThread(ctx, guest.Thread.ID, false)
+	check.NoError(t, err, "delete guest")
+	if _, err := os.Stat(owner.Thread.WorktreePath); err != nil {
+		t.Fatalf("owner worktree after deleting guest: %v", err)
+	}
+
+	rootThread, err := start(app.CreateThreadInput{Worktree: &local})
+	check.NoError(t, err, "create local thread")
+	if _, err := start(app.CreateThreadInput{WorktreeFromThread: rootThread.Thread.ID}); !errors.Is(err, app.ErrSourceWorktree) {
+		t.Fatalf("sharing a thread without a worktree: err = %v", err)
+	}
+}
+
 func ensureProject(t *testing.T, ctx context.Context, a *app.App, repo string) domain.Project {
 	t.Helper()
 	project, _, err := a.EnsureProject(ctx, repo)

@@ -424,7 +424,7 @@ func blockSearchText(block Block) string {
 	case Subagent:
 		return b.Title + "\n" + b.Status + "\n" + b.Body
 	case Failure:
-		return b.Message
+		return b.Message + "\n" + b.ResetLine()
 	case Notice:
 		return b.Text + "\n" + b.Body
 	case TurnEnd:

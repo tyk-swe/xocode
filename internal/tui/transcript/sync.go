@@ -26,6 +26,7 @@ type syncState struct {
 	root                   string
 	forked                 bool
 	toolCallVisibility     string
+	autoResume             domain.RunID
 	usedMessages           bool
 	hasUnlisted            bool
 	hasEmptyNotice         bool
@@ -71,7 +72,7 @@ func (m Model) Sync(source Source) Model {
 	if !m.sync.valid || m.thread != p.Thread.ID || m.sync.threadID != p.Thread.ID || m.cache == nil {
 		return m.rebuildFull(source)
 	}
-	if m.sync.root != source.Root || m.sync.forked != (p.Thread.ForkedFrom != nil) || m.sync.toolCallVisibility != effectiveVisibility(source.ToolCallVisibility) {
+	if m.sync.root != source.Root || m.sync.forked != (p.Thread.ForkedFrom != nil) || m.sync.toolCallVisibility != effectiveVisibility(source.ToolCallVisibility) || m.sync.autoResume != source.autoResumeRun() {
 		return m.rebuildFull(source)
 	}
 	usedMessages := len(p.TurnItems) == 0
@@ -288,6 +289,7 @@ func buildWithMeta(source Source) ([]Entry, syncState) {
 		root:                source.Root,
 		forked:              p.Thread.ForkedFrom != nil,
 		toolCallVisibility:  effectiveVisibility(source.ToolCallVisibility),
+		autoResume:          source.autoResumeRun(),
 		usedMessages:        usedMessages,
 		hasUnlisted:         hasUnlisted,
 		hasEmptyNotice:      len(entries) == 1 && entries[0].Key == "empty",

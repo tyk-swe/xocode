@@ -1,6 +1,8 @@
 package acp
 
 import (
+	"context"
+	"fmt"
 	"slices"
 
 	"github.com/tyk-swe/xocode/internal/domain"
@@ -74,6 +76,21 @@ func (p profile) runtimeModes() []domain.RuntimeMode {
 		modes[i] = m.runtime
 	}
 	return modes
+}
+
+func (p profile) applyTextGenerationMode(ctx context.Context, client *Client, sessionID string) error {
+	if !p.policyAnswers {
+		return nil
+	}
+	mode, ok := p.agentModeFor(domain.RuntimeModeApprovalRequired)
+	if !ok {
+		return nil
+	}
+	opts := client.CurrentConfigOptions()
+	if !slices.ContainsFunc(opts, func(o SessionConfigOption) bool { return o.EffectiveID() == p.modeOption }) {
+		return fmt.Errorf("agent does not offer the %q option that keeps it from running tools", p.modeOption)
+	}
+	return client.SetConfigOption(ctx, sessionID, p.modeOption, mode)
 }
 
 func (p profile) answersByPolicy() bool {

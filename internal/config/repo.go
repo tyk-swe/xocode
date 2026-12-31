@@ -413,6 +413,19 @@ func globalHasExplicitModel(cfg Config) bool {
 	return cfg.HasExplicitDefaultProvider() || cfg.HasExplicitDefaultModel()
 }
 
+func (s ResolvedProjectSettings) RunnableScripts() []ResolvedProjectScript {
+	if s.RepoScriptsTrusted {
+		return s.Scripts
+	}
+	out := make([]ResolvedProjectScript, 0, len(s.Scripts))
+	for _, script := range s.Scripts {
+		if script.Source != TierRepo {
+			out = append(out, script)
+		}
+	}
+	return out
+}
+
 func MergeProjectScripts(repoScripts, localScripts []domain.ProjectScript) []ResolvedProjectScript {
 	localByName := make(map[string]domain.ProjectScript, len(localScripts))
 	for _, s := range localScripts {

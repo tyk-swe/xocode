@@ -67,7 +67,11 @@ func (r renderer) draw(block Block, width int, open, focused bool) drawing {
 	case TurnEnd:
 		return drawing{lines: []string{r.turnEnd(block, width)}}
 	case Failure:
-		return drawing{lines: r.wrapped("Error: "+block.Message, width, r.fg(r.palette.Error))}
+		lines := r.wrapped("Error: "+block.Message, width, r.fg(r.palette.Error))
+		if reset := block.ResetLine(); reset != "" {
+			lines = append(lines, r.wrapped(reset, width, r.fg(r.palette.Muted))...)
+		}
+		return drawing{lines: lines}
 	case Notice:
 		if block.Body != "" {
 			return r.expandable(r.wrappedWithPrefix(r.disclosure(open, focused)+" ", block.Text, width, r.fg(r.palette.Muted)), block.Body, width, open)

@@ -555,12 +555,29 @@ func (e *Runs) stopThread(ctx context.Context, cmd domain.ThreadStopCommand) (do
 	})
 }
 
+func (e *Runs) cancelResume(ctx context.Context, cmd domain.ThreadResumeCancelCommand) (domain.CommandReceipt, error) {
+	return e.amendLiveThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdThreadResumeCancel, e.policy.DecideThreadResumeCancel)
+}
+
+func (CommandPolicy) DecideThreadResumeCancel(change *threadChange) error {
+	if _, _, ok := change.proj.AutoResume(change.now); !ok {
+		return fmt.Errorf("%w: no usage limit auto-resume is pending", ErrCommandRejected)
+	}
+	return cancelUsageLimitRetry(change)
+}
+
+func cancelUsageLimitRetry(change *threadChange) error {
+	latest, _, ok := change.proj.UsageLimitRetry()
+	if !ok {
+		return nil
+	}
+	latest.UsageLimitRetryCancelled = true
+	return change.emit(domain.EventRunUpdated, latest, &latest.ID, latest.RootNodeID)
+}
+
 func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadStopCommand) error {
-	if latest, _, ok := change.proj.UsageLimitRetry(); ok {
-		latest.UsageLimitRetryCancelled = true
-		if err := change.emit(domain.EventRunUpdated, latest, &latest.ID, latest.RootNodeID); err != nil {
-			return err
-		}
+	if err := cancelUsageLimitRetry(change); err != nil {
+		return err
 	}
 	if err := dropBackgroundWaits(change); err != nil {
 		return err

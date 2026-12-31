@@ -2662,6 +2662,21 @@ func TestACPAdapterGenerateTextFallback(t *testing.T) {
 		t.Fatalf("reply = %q, want %q", reply, "First part.Second part.")
 	}
 }
+
+func TestKiroTextGenerationTurnsAutopilotOff(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	reply, err := newFakeAgentAdapter("kiro_modes", domain.DriverKiro, "", "").GenerateText(ctx, provider.TextRequest{Prompt: "title this"})
+	if err != nil {
+		t.Fatalf("GenerateText: %v", err)
+	}
+	if reply != "mode=off" {
+		t.Fatalf("kiro text generation ran with %q, want autopilot off", reply)
+	}
+}
+
 func TestACPCanCompactContextGating(t *testing.T) {
 	t.Parallel()
 

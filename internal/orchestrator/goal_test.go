@@ -34,6 +34,43 @@ func goalTestProjection() domain.ThreadProjection {
 	}
 }
 
+func TestCancelResumeDropsOnlyTheUsageLimitRetry(t *testing.T) {
+	t.Parallel()
+	policy := CommandPolicy{}
+	now := time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC)
+	resetAt := now.Add(time.Hour)
+	failed := domain.RunID("run_failed")
+	proj := goalTestProjection()
+	proj.Thread.Goal = &domain.ThreadGoal{Criteria: "ship", Status: domain.ThreadGoalActive, MaxTurns: 5}
+	proj.Runs = []domain.Run{
+		{ID: failed, ThreadID: proj.Thread.ID, Ordinal: 1, Status: domain.RunStatusFailed, CompletedAt: &now},
+		{ID: "run_queued", ThreadID: proj.Thread.ID, Ordinal: 2, Status: domain.RunStatusQueued},
+	}
+	proj.TurnItems = []domain.TurnItem{{
+		ID: "itm_err", Type: domain.TurnItemError, RunID: &failed,
+		Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, Message: "usage limit reached", ResetAt: &resetAt},
+	}}
+
+	change := newThreadChange(proj, domain.NewCommandID(), now.Add(time.Minute))
+	check.NoError(t, policy.DecideThreadResumeCancel(change), "cancel resume")
+
+	if _, _, pending := change.proj.UsageLimitRetry(); pending {
+		t.Fatal("usage limit retry is still pending")
+	}
+	if queued := findRun(change.proj, "run_queued"); queued.QueueHeld {
+		t.Fatal("cancel-resume held the queue")
+	}
+	if goal := change.proj.Thread.Goal; goal.Status != domain.ThreadGoalActive {
+		t.Fatalf("cancel-resume changed the goal to %s", goal.Status)
+	}
+	if len(change.effects) != 0 {
+		t.Fatalf("cancel-resume requested effects: %+v", change.effects)
+	}
+	if err := policy.DecideThreadResumeCancel(change); !errors.Is(err, ErrCommandRejected) {
+		t.Fatalf("second cancel-resume = %v, want ErrCommandRejected", err)
+	}
+}
+
 func TestThreadGoalLifecycleAndEventReplay(t *testing.T) {
 	t.Parallel()
 	policy := CommandPolicy{}

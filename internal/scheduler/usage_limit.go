@@ -11,7 +11,6 @@ import (
 
 const (
 	usageLimitContinuationPrompt = "Continue where you left off."
-	usageLimitMaxOverdue         = 24 * time.Hour
 	usageLimitFailoverCooldown   = time.Minute
 )
 
@@ -193,9 +192,6 @@ func (s *Scheduler) resumeUsageLimitedShells(ctx context.Context, shells []domai
 			selection = fb.selection
 			allowProviderOverride = fb.selection.InstanceID != proj.Thread.ProviderInstanceID
 			fallbackNotice = fb.notice
-		} else if now.Sub(resetAt) > usageLimitMaxOverdue {
-			s.setUsageLimitWait(shell.ID, usageLimitWaitEntry{updatedAt: shell.UpdatedAt})
-			continue
 		}
 		s.clearUsageLimitWait(shell.ID)
 		res, err := s.runs.SendMessage(ctx, domain.MessageDispatchCommand{
@@ -240,21 +236,13 @@ func retryCeiling(proj domain.ThreadProjection, run domain.Run) *domain.Permissi
 }
 
 func usageLimitPending(proj domain.ThreadProjection, now time.Time) (domain.Run, time.Time, bool) {
-	if proj.Thread.ArchivedAt != nil || proj.Thread.SettledAt != nil ||
-		(proj.Thread.SnoozedUntil != nil && proj.Thread.SnoozedUntil.After(now)) ||
-		hasPendingRuntimeRequest(proj) {
+	if proj.Thread.SnoozedUntil != nil && proj.Thread.SnoozedUntil.After(now) {
 		return domain.Run{}, time.Time{}, false
 	}
-	return proj.UsageLimitRetry()
+	return proj.AutoResume(now)
 }
 
 func usageLimitRetryDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
 	run, resetAt, ok := usageLimitPending(proj, now)
-	return run, ok && !resetAt.After(now) && now.Sub(resetAt) <= usageLimitMaxOverdue
-}
-
-func hasPendingRuntimeRequest(proj domain.ThreadProjection) bool {
-	return slices.ContainsFunc(proj.RuntimeRequests, func(req domain.RuntimeRequest) bool {
-		return req.Status == domain.RuntimeRequestPending
-	})
+	return run, ok && !resetAt.After(now)
 }

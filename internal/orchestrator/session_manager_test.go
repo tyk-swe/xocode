@@ -13,6 +13,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
 	"github.com/tyk-swe/xocode/internal/store"
+	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
 type envCapturingAdapter struct {
@@ -29,6 +30,65 @@ func (a *envCapturingAdapter) OpenSession(ctx context.Context, input provider.Op
 	a.captured[input.ThreadID] = maps.Clone(input.Env)
 	a.mu.Unlock()
 	return a.Adapter.OpenSession(ctx, input)
+}
+
+func TestRestartSessionResumesConversationInFreshSessionAndRejectsBusyThread(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	env := newOrchestratorTestEnv(t, false)
+	tid := env.createThread("Restart", false).Thread.ID
+	send := func(text string) {
+		t.Helper()
+		_, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
+			BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdMessageDispatch},
+			Text:        text,
+		})
+		check.NoError(t, err, "SendMessage")
+	}
+	settle := func() (domain.ProviderSessionID, domain.ProviderThread) {
+		t.Helper()
+		check.NoError(t, env.engine.WaitThreadSettled(ctx, tid), "WaitThreadSettled")
+		handle, live := env.engine.sessions.GetByThread(tid)
+		if !live {
+			t.Fatal("expected a live provider session after the turn")
+		}
+		proj, _, err := env.engine.Threads.GetThreadProjection(ctx, tid)
+		check.NoError(t, err, "GetThreadProjection")
+		return handle.SessionID(), *resolveEffectProviderThread(&proj, nil)
+	}
+	restart := func() (domain.CommandReceipt, error) {
+		return env.engine.Dispatch(ctx, domain.ThreadSessionRestartCommand{
+			BaseCommand: domain.BaseCommand{ThreadID: tid, Type: domain.CmdThreadSessionRestart},
+		})
+	}
+
+	send("first")
+	firstSession, firstThread := settle()
+
+	receipt, err := restart()
+	check.NoError(t, err, "restart idle thread")
+	check.NoError(t, env.engine.WaitForCommandEffects(ctx, receipt.CommandID), "WaitForCommandEffects")
+
+	send("second")
+	secondSession, secondThread := settle()
+	if secondSession == firstSession {
+		t.Fatalf("next turn reused session %s", firstSession)
+	}
+	if secondThread.NativeThreadRef.NativeID != firstThread.NativeThreadRef.NativeID {
+		t.Fatalf("native thread = %s, want resumed %s", secondThread.NativeThreadRef.NativeID, firstThread.NativeThreadRef.NativeID)
+	}
+
+	env.mockAdapter.EnqueueScript(mock.TurnScript{WaitForSteer: true})
+	send("third")
+	_, err = env.engine.Threads.WaitForCondition(ctx, tid, func(p domain.ThreadProjection) bool {
+		return CommandPolicy{}.HasRunningProviderTurn(&p, CommandPolicy{}.ActiveRun(&p))
+	})
+	check.NoError(t, err, "wait for running provider turn")
+	if _, err := restart(); !errors.Is(err, ErrActiveRunInProgress) {
+		t.Fatalf("restart busy thread = %v, want ErrActiveRunInProgress", err)
+	}
 }
 
 func TestSessionManagerInjectsIsolatedSessionEnvPerWorkspace(t *testing.T) {

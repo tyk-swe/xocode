@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -184,6 +187,111 @@ func TestClientMCPCLICommands(t *testing.T) {
 	rmOut := mustRunCLI(t, homeDir, adapters, "mcp", "remove", "my-stdio", "--json")
 	if !strings.Contains(rmOut, `"removed": true`) {
 		t.Fatalf("unexpected mcp remove output: %s", rmOut)
+	}
+}
+
+func TestMCPImportFromInstalledAgents(t *testing.T) {
+	claudeDir, codexDir := t.TempDir(), t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+	t.Setenv("CODEX_HOME", codexDir)
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writeFile(filepath.Join(claudeDir, ".claude.json"), `{"mcpServers":{
+		"files":{"command":"npx","args":["files-mcp"],"env":{"API_TOKEN":"claude-env-value"}},
+		"tracker":{"type":"sse","url":"https://tracker.example.test/mcp","headers":{"Authorization":"Bearer claude-header-value"}},
+		"taken":{"command":"other"},
+		"inline":{"command":"npx","args":["srv","--token","inline-arg-value"]}
+	}}`)
+	writeFile(filepath.Join(codexDir, "config.toml"), `
+[mcp_servers.search]
+command = "search-mcp"
+enabled = false
+[mcp_servers.search.env]
+SEARCH_KEY = "codex-env-value"
+[mcp_servers.bearer]
+url = "https://bearer.example.test/mcp"
+bearer_token_env_var = "BEARER_TOKEN"
+`)
+	secretValues := []string{"claude-env-value", "claude-header-value", "inline-arg-value", "codex-env-value"}
+
+	homeDir := t.TempDir()
+	adapters := []provider.ProviderAdapter{mock.New()}
+	mustRunCLI(t, homeDir, adapters, "mcp", "add", "taken", "--command", "echo")
+
+	type importResult struct {
+		Imported []struct {
+			Name string `json:"name"`
+		} `json:"imported"`
+		Skipped []struct {
+			Name string `json:"name"`
+		} `json:"skipped"`
+	}
+	listServers := func() map[string]domain.MCPServerView {
+		t.Helper()
+		var listed domain.MCPServerListResult
+		if err := json.Unmarshal([]byte(mustRunCLI(t, homeDir, adapters, "mcp", "list", "--json")), &listed); err != nil {
+			t.Fatalf("unmarshal mcp list: %v", err)
+		}
+		out := make(map[string]domain.MCPServerView, len(listed.Servers))
+		for _, srv := range listed.Servers {
+			out[srv.Name] = srv
+		}
+		return out
+	}
+
+	previewOut := mustRunCLI(t, homeDir, adapters, "mcp", "import", "--dry-run", "--json")
+	var preview importResult
+	if err := json.Unmarshal([]byte(previewOut), &preview); err != nil {
+		t.Fatalf("unmarshal import preview: %v\n%s", err, previewOut)
+	}
+	var imported, skipped []string
+	for _, srv := range preview.Imported {
+		imported = append(imported, srv.Name)
+	}
+	for _, srv := range preview.Skipped {
+		skipped = append(skipped, srv.Name)
+	}
+	if !slices.Equal(imported, []string{"files", "tracker", "search"}) || !slices.Equal(skipped, []string{"inline", "taken", "bearer"}) {
+		t.Fatalf("unexpected preview: imported=%v skipped=%v", imported, skipped)
+	}
+	for _, value := range secretValues {
+		if strings.Contains(previewOut, value) {
+			t.Fatalf("preview leaked %q:\n%s", value, previewOut)
+		}
+	}
+	if got := listServers(); len(got) != 1 {
+		t.Fatalf("dry run changed servers: %+v", got)
+	}
+
+	mustRunCLI(t, homeDir, adapters, "mcp", "import")
+	servers := listServers()
+	if len(servers) != 4 || servers["taken"].Transport.Command != "echo" {
+		t.Fatalf("unexpected servers after import: %+v", servers)
+	}
+	files, tracker, search := servers["files"], servers["tracker"], servers["search"]
+	if !files.Enabled || files.Transport.Command != "npx" || !slices.Equal(files.Transport.Args, []string{"files-mcp"}) ||
+		len(files.Transport.Env) != 1 || files.Transport.Env[0].Name != "API_TOKEN" || files.Transport.Env[0].SecretRef == "" {
+		t.Fatalf("unexpected stdio import: %+v", files)
+	}
+	if tracker.Transport.Type != "http" || tracker.Transport.URL != "https://tracker.example.test/mcp" ||
+		len(tracker.Transport.Headers) != 1 || tracker.Transport.Headers[0].Name != "Authorization" || tracker.Transport.Headers[0].SecretRef == "" {
+		t.Fatalf("unexpected http import: %+v", tracker)
+	}
+	if search.Enabled || search.Transport.Command != "search-mcp" || len(search.Transport.Env) != 1 || search.Transport.Env[0].SecretRef == "" {
+		t.Fatalf("unexpected codex import: %+v", search)
+	}
+	saved, err := os.ReadFile(config.ConfigPath(homeDir))
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	for _, value := range secretValues {
+		if strings.Contains(string(saved), value) {
+			t.Fatalf("config.toml contains plaintext %q:\n%s", value, saved)
+		}
 	}
 }
 
