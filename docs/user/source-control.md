@@ -10,6 +10,8 @@ Tools run against the host of the project's `origin` remote, or the URL passed b
 - **GitLab, Bitbucket Cloud, Azure DevOps, and Forgejo (including Codeberg)**: uses their REST APIs directly, so nothing else needs to be installed.
 - **Self-hosted instances**: a self-hosted GitLab or Forgejo instance is recognized by its version endpoint, and any other host stays on `gh`.
 
+GitLab merge requests show as `!5`, the way GitLab writes them. Other hosts show `#5`.
+
 ## Host authentication
 
 xocode never stores a host token. It reads tokens from the environment variables the host's own CLI uses, and only when they name the same host:

@@ -53,6 +53,20 @@ func TestParsePullRequestAndIssueURLs(t *testing.T) {
 	}
 }
 
+func TestPullRequestRefUsesTheHostsOwnSigil(t *testing.T) {
+	for rawURL, want := range map[string]string{
+		"https://gitlab.com/team/apps/web/-/merge_requests/5":            "!5",
+		"http://git.corp.example:8080/team/web/-/merge_requests/5/diffs": "!5",
+		"https://github.com/tyk-swe/xocode/pull/5":                       "#5",
+		"https://codeberg.org/team/web/pulls/5":                          "#5",
+		"":                                                               "#5",
+	} {
+		if got := PullRequestRef(rawURL, 5); got != want {
+			t.Errorf("PullRequestRef(%q, 5) = %q, want %q", rawURL, got, want)
+		}
+	}
+}
+
 func TestParseRemoteFindsTheHostAndRepository(t *testing.T) {
 	for raw, want := range map[string]Remote{
 		"git@gitlab.com:team/apps/web.git":                     {Kind: KindGitLab, Host: "gitlab.com", Repository: "team/apps/web", WebURL: "https://gitlab.com"},

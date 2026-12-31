@@ -16,7 +16,7 @@ func formatPRDetails(pr forge.PullRequestReadResult) string {
 	var b strings.Builder
 	title := strings.TrimSpace(pr.Title)
 	if pr.Number > 0 {
-		fmt.Fprintf(&b, "#%d %s\n", pr.Number, title)
+		fmt.Fprintf(&b, "%s %s\n", forge.PullRequestRef(pr.URL, pr.Number), title)
 	} else if title != "" {
 		fmt.Fprintf(&b, "%s\n", title)
 	}
@@ -156,7 +156,7 @@ func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
 	if len(r.StackSteps) > 0 {
 		fmt.Fprintf(&b, "\nStack steps\n")
 		for _, step := range r.StackSteps {
-			line := fmt.Sprintf("- #%d", step.Number)
+			line := "- " + forge.PullRequestRef(step.URL, step.Number)
 			if step.HeadBranch != "" || step.BaseBranch != "" {
 				line += fmt.Sprintf(" (%s -> %s)", step.HeadBranch, step.BaseBranch)
 			}
@@ -213,7 +213,7 @@ func formatPRCheckoutResult(r forge.PRCheckoutResult) string {
 		status = "Refreshed worktree"
 	}
 	writeField(&b, "Status", status)
-	writeField(&b, "PR", fmt.Sprintf("#%d %s", r.PRNumber, r.PRURL))
+	writeField(&b, "PR", forge.PullRequestRef(r.PRURL, r.PRNumber)+" "+r.PRURL)
 	writeField(&b, "Thread", string(r.ThreadID))
 	writeField(&b, "Title", r.ThreadTitle)
 	writeField(&b, "Worktree", r.WorktreePath)
