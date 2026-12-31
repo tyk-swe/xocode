@@ -34,7 +34,7 @@ A message takes up to 100 attachments, with images up to 10 MiB each and 80 MiB 
 
 In the composer, type `@` for files, directories, threads, projects, and models, `#` for pull requests, `$` for skill paths, and `:` for editable skill instructions. Choose with the arrow keys and `Tab` or `Enter`.
 
-Use `@src/` or `--ref-file src/` to include up to 100 names from the directory, without reading the files inside. A plain file reference includes its path. Add a range before accepting a suggestion, as in `@src/main.go#L2-L5`, or use `--ref-file src/main.go#2-5` to include the numbered lines. Both ends are inclusive. Use `#L2` for one line or `#L2-` to start at line 2 and continue to the end. Each range includes up to 500 lines.
+Use `@src/` or `--ref-file src/` to include up to 100 names from the directory, without reading the files inside. A plain file reference includes its path. Add a range before accepting a suggestion, as in `@src/main.go#L2-L5`, or use `--ref-file src/main.go#2-5` to include the numbered lines. Both ends are inclusive. Use `#L2` for one line or `#L2-` to start at line 2 and continue to the end. An en dash works in place of the hyphen, as in `#L2–L5`. Each range includes up to 500 lines.
 
 From the CLI, both `thread start` and `thread send` accept these repeatable flags. Ordinary prompt text stays literal. Context becomes part of the message sent to the agent and appears in history.
 
