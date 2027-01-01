@@ -17,6 +17,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gofrs/flock"
+
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/rpc"
@@ -117,6 +119,39 @@ func newMockEventServer(t *testing.T, dropFirst <-chan struct{}) (*httptest.Serv
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &streams
+}
+
+func TestEnsureWaitsForSlowServerAfterLauncherDetaches(t *testing.T) {
+	home := t.TempDir()
+	srv, _ := newMockEventServer(t, nil)
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	lock := flock.New(rpc.RunPath(home, "server.lock"))
+	if err := os.MkdirAll(filepath.Dir(lock.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+
+	synctest.Test(t, func(t *testing.T) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			c, err := Ensure(t.Context(), home)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer c.Close()
+			if c.PID() != os.Getpid() {
+				t.Errorf("connected to a different server (pid %d)", c.PID())
+			}
+		}()
+		time.Sleep(time.Minute)
+		writeTestEndpoint(t, home, rpc.Endpoint{Version: rpc.Version, PID: os.Getpid(), Port: port, Token: "tok"})
+		<-done
+	})
 }
 
 func TestSubscribeSinceStopsImmediatelyOnIncompatibleProtocol(t *testing.T) {

@@ -288,6 +288,13 @@ func (s *rootState) manageServer(cmd *cobra.Command, action string) error {
 	}
 	c, err := dial(ctx, home)
 	if errors.Is(err, client.ErrStopped) {
+		busy, lockErr := client.ServerLockHeld(home)
+		if lockErr != nil {
+			return lockErr
+		}
+		if busy {
+			return s.writeResult(cmd, map[string]bool{"running": false, "busy": true}, "Server starting or stopping\n")
+		}
 		return s.writeResult(cmd, map[string]bool{"running": false}, "Server stopped\n")
 	}
 	if err != nil {
