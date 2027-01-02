@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gofrs/flock"
 	"modernc.org/sqlite"
 
 	"github.com/tyk-swe/xocode/internal/acpregistry"
@@ -70,6 +71,28 @@ func TestMain(m *testing.M) {
 	}
 	if err := s.Wait(); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func TestStartOutlastsClientStatusProbe(t *testing.T) {
+	home := t.TempDir()
+	probe := flock.New(rpc.RunPath(home, "server.lock"))
+	if err := os.MkdirAll(filepath.Dir(probe.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := probe.RLock(); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { released <- probe.Unlock() })
+
+	srv, err := server.Start(t.Context(), home, app.WithExtraAdapters(mock.New(mock.WithInstanceID("mock"))))
+	if err != nil {
+		t.Fatalf("start during a status probe: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	if err := <-released; err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -81,12 +81,12 @@ func StartWithConfig(parent context.Context, home string, listenCfg ListenConfig
 		return nil, err
 	}
 	lock := flock.New(rpc.RunPath(home, "server.lock"))
-	held, err := lock.TryLock()
-	if err != nil {
-		return nil, err
-	}
-	if !held {
+	lockWait, stopLockWait := context.WithTimeout(parent, time.Second)
+	defer stopLockWait()
+	if _, err := lock.TryLockContext(lockWait, 25*time.Millisecond); errors.Is(err, context.DeadlineExceeded) {
 		return nil, app.ErrHomeInUse
+	} else if err != nil {
+		return nil, err
 	}
 	if removed := config.SweepAbandonedTempFiles(home, time.Now().Add(-config.AbandonedTempFileAge)); removed > 0 {
 		log.Printf("removed %d abandoned temp files from %s", removed, home)
