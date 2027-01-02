@@ -37,7 +37,6 @@ type providerAutoUpdater struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-	last   *ProviderAutoUpdateResult
 }
 
 func newProviderAutoUpdater(a *App, coord *provider.UpgradeCoordinator) *providerAutoUpdater {
@@ -189,9 +188,6 @@ func (u *providerAutoUpdater) SweepNow(ctx context.Context) ProviderAutoUpdateRe
 		})
 	}
 
-	u.mu.Lock()
-	u.last = &result
-	u.mu.Unlock()
 	return result
 }
 
@@ -205,29 +201,25 @@ func (a *App) HasActiveProviderTurns(ctx context.Context, id domain.ProviderInst
 	if a.store == nil {
 		return false
 	}
-	var count int
-	if id != "" {
+	candidates := []domain.ProviderInstanceID{id}
+	if driver != "" {
+		for provID, pcfg := range a.Config().Providers {
+			if pcfg.Driver == driver && provID != id {
+				candidates = append(candidates, provID)
+			}
+		}
+	}
+	for _, candidate := range candidates {
+		var count int
+		if candidate == "" {
+			continue
+		}
 		if err := a.store.DB().QueryRowContext(
 			ctx,
 			"SELECT COUNT(*) FROM thread_projections WHERE deleted_at IS NULL AND active_run_id IS NOT NULL AND provider_instance_id = ?",
-			string(id),
+			string(candidate),
 		).Scan(&count); err == nil && count > 0 {
 			return true
-		}
-	}
-	if driver != "" {
-		cfg := a.Config()
-		for provID, pcfg := range cfg.Providers {
-			if pcfg.Driver != driver || provID == id {
-				continue
-			}
-			if err := a.store.DB().QueryRowContext(
-				ctx,
-				"SELECT COUNT(*) FROM thread_projections WHERE deleted_at IS NULL AND active_run_id IS NOT NULL AND provider_instance_id = ?",
-				string(provID),
-			).Scan(&count); err == nil && count > 0 {
-				return true
-			}
 		}
 	}
 	return false

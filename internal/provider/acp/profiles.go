@@ -26,7 +26,6 @@ type profile struct {
 	modeFlag       string
 	fullAccessFlag string
 	modes          []agentMode
-	noTools        bool
 	customAgents   customAgentsSource
 	policyAnswers  bool
 }

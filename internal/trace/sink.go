@@ -106,14 +106,7 @@ func (s *Sink) Record(rec Record) {
 		rec.Status = StatusOK
 	}
 	if rec.Level == "" {
-		switch rec.Status {
-		case StatusError:
-			rec.Level = LevelError
-		case StatusInterrupted:
-			rec.Level = LevelWarn
-		default:
-			rec.Level = LevelInfo
-		}
+		rec.Level = defaultLevel(rec.Status)
 	}
 	select {
 	case s.ch <- rec:
@@ -190,6 +183,17 @@ func (w *rotatingWriter) rotatedPath(index int) string {
 	return filepath.Join(w.dir, fmt.Sprintf("%s.%d", ActiveFileName, index))
 }
 
+func (w *rotatingWriter) open(flags int) error {
+	f, err := os.OpenFile(w.activePath(), flags, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = os.Chmod(w.activePath(), 0o600)
+	w.file = f
+	w.currentSize = 0
+	return nil
+}
+
 func (w *rotatingWriter) ensureOpen() error {
 	if w.file != nil {
 		return nil
@@ -197,17 +201,15 @@ func (w *rotatingWriter) ensureOpen() error {
 	if err := os.MkdirAll(w.dir, 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(w.activePath(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := w.open(os.O_CREATE | os.O_APPEND | os.O_WRONLY); err != nil {
 		return err
 	}
-	_ = os.Chmod(w.activePath(), 0o600)
-	info, err := f.Stat()
+	info, err := w.file.Stat()
 	if err != nil {
-		_ = f.Close()
+		_ = w.file.Close()
+		w.file = nil
 		return err
 	}
-	w.file = f
 	w.currentSize = info.Size()
 	return nil
 }
@@ -235,13 +237,9 @@ func (w *rotatingWriter) rotate() error {
 	}
 
 	if w.maxFiles <= 1 {
-		f, err := os.OpenFile(w.activePath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-		if err != nil {
+		if err := w.open(os.O_CREATE | os.O_TRUNC | os.O_WRONLY); err != nil {
 			return err
 		}
-		_ = os.Chmod(w.activePath(), 0o600)
-		w.file = f
-		w.currentSize = 0
 		w.pruneOverflow()
 		return nil
 	}
@@ -270,15 +268,7 @@ func (w *rotatingWriter) rotate() error {
 	}
 
 	w.pruneOverflow()
-
-	f, err := os.OpenFile(active, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	_ = os.Chmod(active, 0o600)
-	w.file = f
-	w.currentSize = 0
-	return nil
+	return w.open(os.O_CREATE | os.O_TRUNC | os.O_WRONLY)
 }
 
 func (w *rotatingWriter) pruneOverflow() {

@@ -13,7 +13,6 @@ import (
 
 type diskStore struct {
 	root     string
-	maxLines int
 	maxBytes int
 }
 
@@ -22,16 +21,12 @@ type loadedSession struct {
 	log  string
 }
 
-func newDiskStore(root string, maxLines, maxBytes int) *diskStore {
+func newDiskStore(root string, maxBytes int) *diskStore {
 	trimmed := strings.TrimSpace(root)
 	if trimmed == "" {
 		return nil
 	}
-	return &diskStore{
-		root:     trimmed,
-		maxLines: maxLines,
-		maxBytes: maxBytes,
-	}
+	return &diskStore{root: trimmed, maxBytes: maxBytes}
 }
 
 func (s *diskStore) threadDir(threadID domain.ThreadID) string {
@@ -171,21 +166,12 @@ func writeAtomically(path string, data []byte, dir string) error {
 		return err
 	}
 	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
+	_, writeErr := tmp.Write(data)
+	err = errors.Join(writeErr, tmp.Chmod(0o600), tmp.Close())
+	if err == nil {
+		err = os.Rename(tmpPath, path)
 	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}

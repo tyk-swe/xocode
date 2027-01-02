@@ -16,12 +16,6 @@ type lineKey struct {
 	line int
 }
 
-type searchMatch struct {
-	file int
-	hunk int
-	line int
-}
-
 func (v View) Search(query string) View {
 	v.searchQuery = query
 	v.matches = v.findMatches(query)
@@ -70,27 +64,26 @@ func (v View) activeMatchKey() (lineKey, bool) {
 	if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
 		return lineKey{}, false
 	}
-	m := v.matches[v.matchIndex]
-	return lineKey{file: m.file, hunk: m.hunk, line: m.line}, true
+	return v.matches[v.matchIndex], true
 }
 
-func (v View) findMatches(query string) []searchMatch {
+func (v View) findMatches(query string) []lineKey {
 	if query == "" {
 		return nil
 	}
-	var matches []searchMatch
+	var matches []lineKey
 	for fileIdx, file := range v.files {
 		title := file.Path
 		if file.PreviousPath != "" {
 			title = file.PreviousPath + " -> " + file.Path
 		}
 		if len(findMatchRanges(ui.Sanitize(title), query)) > 0 {
-			matches = append(matches, searchMatch{file: fileIdx, hunk: -1, line: -1})
+			matches = append(matches, lineKey{file: fileIdx, hunk: -1, line: -1})
 		}
 		for hunkIdx, hunk := range file.Hunks {
 			for lineIdx, line := range hunk.Lines {
 				if len(findMatchRanges(ui.Sanitize(line.Text), query)) > 0 {
-					matches = append(matches, searchMatch{file: fileIdx, hunk: hunkIdx, line: lineIdx})
+					matches = append(matches, lineKey{file: fileIdx, hunk: hunkIdx, line: lineIdx})
 				}
 			}
 		}
@@ -107,16 +100,11 @@ func (v View) revealMatch() View {
 	v.selected = match.file
 	v.selecting = false
 	v.leftSide = false
-	if v.selected < v.listOffset {
-		v.listOffset = v.selected
-	} else if v.height > 0 && v.selected >= v.listOffset+v.height {
-		v.listOffset = v.selected - v.height + 1
-	}
+	v = v.scrollListToSelected()
 	if v.single && fileChanged {
 		v = v.layoutRows()
 	}
-	key := lineKey{file: match.file, hunk: match.hunk, line: match.line}
-	if row, ok := v.lineRows[key]; ok {
+	if row, ok := v.lineRows[match]; ok {
 		if v.height <= 0 || row < v.offset || row >= v.offset+v.height {
 			v.offset = v.clampOffset(row - v.height/3)
 		}

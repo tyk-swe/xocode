@@ -95,7 +95,5 @@ func (w Writer) candidates() []commandSpec {
 func runCommand(ctx context.Context, name string, args []string, input string) error {
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Stdin = strings.NewReader(input)
-	cmd.Stdout = nil
-	cmd.Stderr = nil
 	return cmd.Run()
 }

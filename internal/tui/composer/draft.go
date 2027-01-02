@@ -199,11 +199,14 @@ type DraftSnapshot struct {
 }
 
 func (d Draft) WithoutRedacted() Draft {
-	if !slices.ContainsFunc(d.pastes, func(p paste) bool { return p.redacted }) {
-		return d
-	}
+	clean, _ := d.withoutPastes(func(p paste) bool { return p.redacted })
+	return clean
+}
+
+func (d Draft) withoutPastes(drop func(paste) bool) (Draft, []paste) {
 	out := make([]byte, 0, len(d.value))
 	kept := make([]paste, 0, len(d.pastes))
+	var dropped []paste
 	pos := 0
 	for _, p := range d.pastes {
 		end := p.at + len(p.label)
@@ -211,7 +214,8 @@ func (d Draft) WithoutRedacted() Draft {
 			continue
 		}
 		out = append(out, d.value[pos:p.at]...)
-		if p.redacted {
+		if drop(p) {
+			dropped = append(dropped, p)
 			next := end
 			switch {
 			case len(out) > 0 && out[len(out)-1] == ' ' && next < len(d.value) && d.value[next] == ' ':
@@ -225,18 +229,26 @@ func (d Draft) WithoutRedacted() Draft {
 			continue
 		}
 		kept = append(kept, paste{
-			at:       len(out),
-			label:    p.label,
-			text:     p.text,
-			file:     p.file,
-			storedID: p.storedID,
-			terminal: cloneTerminalRef(p.terminal),
+			at:          len(out),
+			label:       p.label,
+			text:        p.text,
+			file:        p.file,
+			storedID:    p.storedID,
+			terminal:    cloneTerminalRef(p.terminal),
+			redacted:    p.redacted,
+			redactionID: p.redactionID,
+			pending:     p.pending,
+			failed:      p.failed,
+			tempPath:    p.tempPath,
 		})
 		out = append(out, d.value[p.at:end]...)
 		pos = end
 	}
+	if len(dropped) == 0 {
+		return d, nil
+	}
 	out = append(out, d.value[pos:]...)
-	return Draft{value: string(out), pastes: kept}
+	return Draft{value: string(out), pastes: kept}, dropped
 }
 
 func (d Draft) Snapshot() DraftSnapshot {
@@ -320,54 +332,12 @@ func (d Draft) Files() []string {
 }
 
 func (d Draft) WithoutUnreadableFiles() (Draft, []string) {
-	if len(d.pastes) == 0 {
-		return d, nil
-	}
-	out := make([]byte, 0, len(d.value))
-	kept := make([]paste, 0, len(d.pastes))
+	clean, dropped := d.withoutPastes(func(p paste) bool { return p.file != "" && !isReadableRegularFile(p.file) })
 	var skipped []string
-	pos := 0
-	for _, p := range d.pastes {
-		end := p.at + len(p.label)
-		if p.at < pos || end > len(d.value) {
-			continue
-		}
-		out = append(out, d.value[pos:p.at]...)
-		if p.file != "" && !isReadableRegularFile(p.file) {
-			skipped = append(skipped, p.file)
-			next := end
-			switch {
-			case len(out) > 0 && out[len(out)-1] == ' ' && next < len(d.value) && d.value[next] == ' ':
-				next++
-			case (len(out) == 0 || out[len(out)-1] == '\n') && next < len(d.value) && d.value[next] == ' ':
-				next++
-			case (next == len(d.value) || d.value[next] == '\n') && len(out) > 0 && out[len(out)-1] == ' ':
-				out = out[:len(out)-1]
-			}
-			pos = next
-			continue
-		}
-		kept = append(kept, paste{
-			at:          len(out),
-			label:       p.label,
-			text:        p.text,
-			file:        p.file,
-			storedID:    p.storedID,
-			terminal:    cloneTerminalRef(p.terminal),
-			redacted:    p.redacted,
-			redactionID: p.redactionID,
-			pending:     p.pending,
-			failed:      p.failed,
-			tempPath:    p.tempPath,
-		})
-		out = append(out, d.value[p.at:end]...)
-		pos = end
+	for _, p := range dropped {
+		skipped = append(skipped, p.file)
 	}
-	if len(skipped) == 0 {
-		return d, nil
-	}
-	out = append(out, d.value[pos:]...)
-	return Draft{value: string(out), pastes: kept}, skipped
+	return clean, skipped
 }
 
 func isReadableRegularFile(path string) bool {
@@ -425,14 +395,18 @@ func (d Draft) HasRedactedPills() bool {
 	return slices.ContainsFunc(d.pastes, func(p paste) bool { return p.redacted })
 }
 
-func (d Draft) TempSecretPaths() []string {
+func tempSecretPaths(pastes []paste) []string {
 	var paths []string
-	for _, p := range d.pastes {
+	for _, p := range pastes {
 		if p.redacted && p.tempPath != "" {
 			paths = append(paths, p.tempPath)
 		}
 	}
 	return paths
+}
+
+func (d Draft) TempSecretPaths() []string {
+	return tempSecretPaths(d.pastes)
 }
 
 func (d Draft) ResolveRedaction(id, label, tempPath string) (Draft, bool) {
@@ -444,31 +418,43 @@ func (d Draft) FailRedaction(id, label string) (Draft, bool) {
 }
 
 func (d Draft) updateRedaction(id, label string, pending, failed bool, tempPath string) (Draft, bool) {
+	idx, end, ok := findRedactedPaste(d.pastes, d.value, id)
+	if !ok {
+		return d, false
+	}
+	value, pastes := relabelRedactedPaste(d.pastes, idx, end, d.value, label, pending, failed, tempPath)
+	return Draft{value: value, pastes: pastes}, true
+}
+
+func findRedactedPaste(pastes []paste, value, id string) (idx, end int, ok bool) {
 	if id == "" {
-		return d, false
+		return 0, 0, false
 	}
-	idx := slices.IndexFunc(d.pastes, func(p paste) bool { return p.redacted && p.redactionID == id })
+	idx = slices.IndexFunc(pastes, func(p paste) bool { return p.redacted && p.redactionID == id })
 	if idx < 0 {
-		return d, false
+		return 0, 0, false
 	}
-	target := d.pastes[idx]
-	end := target.at + len(target.label)
-	if target.at < 0 || end > len(d.value) {
-		return d, false
+	end = pastes[idx].at + len(pastes[idx].label)
+	if pastes[idx].at < 0 || end > len(value) {
+		return 0, 0, false
 	}
-	value := d.value[:target.at] + label + d.value[end:]
+	return idx, end, true
+}
+
+func relabelRedactedPaste(pastes []paste, idx, end int, value, label string, pending, failed bool, tempPath string) (string, []paste) {
+	target := pastes[idx]
+	updated := slices.Clone(pastes)
+	updated[idx].label = label
+	updated[idx].pending = pending
+	updated[idx].failed = failed
+	updated[idx].tempPath = tempPath
 	delta := len(label) - len(target.label)
-	pastes := slices.Clone(d.pastes)
-	pastes[idx].label = label
-	pastes[idx].pending = pending
-	pastes[idx].failed = failed
-	pastes[idx].tempPath = tempPath
-	for i := range pastes {
-		if i != idx && pastes[i].at >= end {
-			pastes[i] = pastes[i].moved(delta)
+	for i := range updated {
+		if i != idx && updated[i].at >= end {
+			updated[i] = updated[i].moved(delta)
 		}
 	}
-	return Draft{value: value, pastes: pastes}, true
+	return value[:target.at] + label + value[end:], updated
 }
 
 func (m Model) Draft() Draft {
@@ -517,10 +503,6 @@ func (m Model) IsAttachablePaste(content string) bool {
 	return ok
 }
 
-func (m Model) CursorOffset() int {
-	return m.cursorOffset()
-}
-
 func (m Model) HasPendingRedaction() bool {
 	return slices.ContainsFunc(m.pastes, func(p paste) bool { return p.redacted && p.pending })
 }
@@ -534,18 +516,10 @@ func (m Model) HasRedactedPills() bool {
 }
 
 func (m Model) TempSecretPaths() []string {
-	var paths []string
-	appendPastes := func(pastes []paste) {
-		for _, p := range pastes {
-			if p.redacted && p.tempPath != "" {
-				paths = append(paths, p.tempPath)
-			}
-		}
-	}
-	appendPastes(m.pastes)
-	appendPastes(m.recallDraft.pastes)
+	paths := tempSecretPaths(m.pastes)
+	paths = append(paths, tempSecretPaths(m.recallDraft.pastes)...)
 	for _, stashed := range m.stashes {
-		appendPastes(stashed.pastes)
+		paths = append(paths, tempSecretPaths(stashed.pastes)...)
 	}
 	return paths
 }
@@ -581,19 +555,7 @@ func (m Model) ResolveRedaction(id, label, tempPath string) (Model, bool) {
 }
 
 func (m Model) ResolveStashedRedaction(id, label, tempPath string) (Model, bool) {
-	if updated, ok := m.recallDraft.ResolveRedaction(id, label, tempPath); ok {
-		m.recallDraft = updated
-		return m, true
-	}
-	for i := range m.stashes {
-		if updated, ok := m.stashes[i].ResolveRedaction(id, label, tempPath); ok {
-			stashes := slices.Clone(m.stashes)
-			stashes[i] = updated
-			m.stashes = stashes
-			return m, true
-		}
-	}
-	return m, false
+	return m.updateStashedRedaction(func(draft Draft) (Draft, bool) { return draft.ResolveRedaction(id, label, tempPath) })
 }
 
 func (m Model) FailRedaction(id, label string) (Model, bool) {
@@ -604,12 +566,16 @@ func (m Model) FailRedaction(id, label string) (Model, bool) {
 }
 
 func (m Model) FailStashedRedaction(id, label string) (Model, bool) {
-	if updated, ok := m.recallDraft.FailRedaction(id, label); ok {
+	return m.updateStashedRedaction(func(draft Draft) (Draft, bool) { return draft.FailRedaction(id, label) })
+}
+
+func (m Model) updateStashedRedaction(update func(Draft) (Draft, bool)) (Model, bool) {
+	if updated, ok := update(m.recallDraft); ok {
 		m.recallDraft = updated
 		return m, true
 	}
 	for i := range m.stashes {
-		if updated, ok := m.stashes[i].FailRedaction(id, label); ok {
+		if updated, ok := update(m.stashes[i]); ok {
 			stashes := slices.Clone(m.stashes)
 			stashes[i] = updated
 			m.stashes = stashes
@@ -620,33 +586,13 @@ func (m Model) FailStashedRedaction(id, label string) (Model, bool) {
 }
 
 func (m Model) updateActiveRedaction(id, label string, pending, failed bool, tempPath string) (Model, bool) {
-	if id == "" {
-		return m, false
-	}
-	idx := slices.IndexFunc(m.pastes, func(p paste) bool { return p.redacted && p.redactionID == id })
-	if idx < 0 {
-		return m, false
-	}
-	target := m.pastes[idx]
 	value := m.input.Value()
-	end := target.at + len(target.label)
-	if target.at < 0 || end > len(value) {
+	idx, end, ok := findRedactedPaste(m.pastes, value, id)
+	if !ok {
 		return m, false
 	}
-	cursor := m.cursorOffset()
-	newValue := value[:target.at] + label + value[end:]
-	delta := len(label) - len(target.label)
-	newPastes := slices.Clone(m.pastes)
-	newPastes[idx].label = label
-	newPastes[idx].pending = pending
-	newPastes[idx].failed = failed
-	newPastes[idx].tempPath = tempPath
-	for i := range newPastes {
-		if i != idx && newPastes[i].at >= end {
-			newPastes[i] = newPastes[i].moved(delta)
-		}
-	}
-	newCursor := adjustCursorForReplacement(cursor, target.at, end, len(label))
+	newValue, newPastes := relabelRedactedPaste(m.pastes, idx, end, value, label, pending, failed, tempPath)
+	newCursor := adjustCursorForReplacement(m.cursorOffset(), m.pastes[idx].at, end, len(label))
 	return m.replaceWithCursor(newValue, newPastes, newCursor), true
 }
 

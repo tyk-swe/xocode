@@ -74,29 +74,19 @@ func parseCodexTranscript(
 		case "session_meta":
 			var meta codexSessionMeta
 			if json.Unmarshal(env.Payload, &meta) == nil {
-				if meta.ID != "" && res.SessionID == "" {
-					res.SessionID = strings.TrimSpace(meta.ID)
-				}
-				if meta.Cwd != "" && res.Cwd == "" {
-					res.Cwd = strings.TrimSpace(meta.Cwd)
-				}
+				res.fillIdentity(meta.ID, meta.Cwd, "")
 			}
 		case "turn_context":
 			var tc codexTurnContext
 			if json.Unmarshal(env.Payload, &tc) == nil {
-				if tc.Cwd != "" && res.Cwd == "" {
-					res.Cwd = strings.TrimSpace(tc.Cwd)
-				}
-				if tc.Model != "" && res.Model == "" {
-					res.Model = strings.TrimSpace(tc.Model)
-				}
+				res.fillIdentity("", tc.Cwd, tc.Model)
 			}
 		case "response_item":
 			var item codexResponseItem
 			if json.Unmarshal(env.Payload, &item) != nil || item.Type != "message" {
 				return true
 			}
-			role := parseCodexRole(item.Role)
+			role := parseMessageRole(item.Role, "")
 			if role == "" {
 				return true
 			}
@@ -162,17 +152,6 @@ func parseCodexTranscript(
 		return res, false
 	}
 	return res, true
-}
-
-func parseCodexRole(raw string) domain.MessageRole {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "user":
-		return domain.MessageRoleUser
-	case "assistant":
-		return domain.MessageRoleAssistant
-	default:
-		return ""
-	}
 }
 
 func extractCodexContentText(parts []codexContentPart) string {

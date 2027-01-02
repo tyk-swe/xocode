@@ -174,25 +174,19 @@ func BuildProviderLoginPlan(ctx context.Context, id domain.ProviderInstanceID, p
 		Dir:         strings.TrimSpace(p.Workdir),
 	}
 	switch p.Driver {
-	case domain.DriverClaude:
+	case domain.DriverClaude, domain.DriverCodex:
 		overrides, _, err := ProviderIsolationEnvOverrides(p)
 		if err != nil {
 			return provider.LoginPlan{}, err
 		}
 		plan.Mode = "cli"
-		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "claude")
-		plan.Args = []string{"auth", "login"}
+		plan.Command = cmp.Or(strings.TrimSpace(p.Command), string(p.Driver))
 		plan.Env = FormatEnvOverrides(overrides)
-		return plan, nil
-	case domain.DriverCodex:
-		overrides, _, err := ProviderIsolationEnvOverrides(p)
-		if err != nil {
-			return provider.LoginPlan{}, err
+		if p.Driver == domain.DriverClaude {
+			plan.Args = []string{"auth", "login"}
+		} else {
+			plan.Args = []string{"login"}
 		}
-		plan.Mode = "cli"
-		plan.Command = cmp.Or(strings.TrimSpace(p.Command), "codex")
-		plan.Args = []string{"login"}
-		plan.Env = FormatEnvOverrides(overrides)
 		return plan, nil
 	case domain.DriverPi:
 		bin, err := pi.ResolveBinary(p.Command, p.Args)
@@ -389,6 +383,8 @@ func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) 
 		ctx = context.Background()
 	}
 	cfg := a.Config()
+	loggedOut := true
+	guidance := ""
 	if p, ok := cfg.Providers[id]; ok {
 		plan, err := BuildProviderLogoutPlan(id, p)
 		if err != nil {
@@ -399,33 +395,16 @@ func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) 
 			if err := runCLIProviderLogoutPlan(ctx, id, plan); err != nil {
 				return provider.LogoutResult{}, err
 			}
-			a.InvalidateProbeCache(id)
-			probe, err := a.ProbeProvider(ctx, id)
-			if err != nil {
-				return provider.LogoutResult{}, err
-			}
-			return provider.LogoutResult{LoggedOut: true, Probe: probe}, nil
 		case "guidance":
-			a.InvalidateProbeCache(id)
-			probe, err := a.ProbeProvider(ctx, id)
-			if err != nil {
+			loggedOut, guidance = false, plan.Guidance
+		case "acp":
+			if err := a.logoutACPAdapter(ctx, id); err != nil {
 				return provider.LogoutResult{}, err
 			}
-			return provider.LogoutResult{LoggedOut: false, Guidance: plan.Guidance, Probe: probe}, nil
-		case "acp":
 		default:
 			return provider.LogoutResult{}, fmt.Errorf("unsupported logout mode %q for provider %q", plan.Mode, id)
 		}
-	}
-	adapter, err := a.registry.MustGet(id)
-	if err != nil {
-		return provider.LogoutResult{}, err
-	}
-	acpAdapter, ok := adapter.(*acp.Adapter)
-	if !ok {
-		return provider.LogoutResult{}, fmt.Errorf("provider %q does not support logout", id)
-	}
-	if err := acpAdapter.Logout(ctx); err != nil {
+	} else if err := a.logoutACPAdapter(ctx, id); err != nil {
 		return provider.LogoutResult{}, err
 	}
 	a.InvalidateProbeCache(id)
@@ -433,7 +412,19 @@ func (a *App) LogoutProvider(ctx context.Context, id domain.ProviderInstanceID) 
 	if err != nil {
 		return provider.LogoutResult{}, err
 	}
-	return provider.LogoutResult{LoggedOut: true, Probe: probe}, nil
+	return provider.LogoutResult{LoggedOut: loggedOut, Guidance: guidance, Probe: probe}, nil
+}
+
+func (a *App) logoutACPAdapter(ctx context.Context, id domain.ProviderInstanceID) error {
+	adapter, err := a.registry.MustGet(id)
+	if err != nil {
+		return err
+	}
+	acpAdapter, ok := adapter.(*acp.Adapter)
+	if !ok {
+		return fmt.Errorf("provider %q does not support logout", id)
+	}
+	return acpAdapter.Logout(ctx)
 }
 
 func CLIProviderLogoutCommand(p config.ProviderInstanceConfig) (string, []string) {

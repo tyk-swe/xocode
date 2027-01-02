@@ -362,33 +362,27 @@ func (w *EffectWorker) coordinate(
 			continue
 		}
 
-		if waitForever {
-			select {
-			case <-ctx.Done():
-				return
-			case <-w.wakeCh:
-			case idx := <-generalDoneCh:
-				freeGeneral = append(freeGeneral, idx)
-			case <-controlDoneCh:
-				controlFree = true
-			}
-			continue
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		if !waitForever {
+			timer = time.NewTimer(waitDur)
+			timerCh = timer.C
 		}
-
-		timer := time.NewTimer(waitDur)
 		select {
 		case <-ctx.Done():
-			timer.Stop()
+			if timer != nil {
+				timer.Stop()
+			}
 			return
 		case <-w.wakeCh:
-			timer.Stop()
 		case idx := <-generalDoneCh:
-			timer.Stop()
 			freeGeneral = append(freeGeneral, idx)
 		case <-controlDoneCh:
-			timer.Stop()
 			controlFree = true
-		case <-timer.C:
+		case <-timerCh:
+		}
+		if timer != nil {
+			timer.Stop()
 		}
 	}
 }

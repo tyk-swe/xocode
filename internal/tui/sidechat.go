@@ -160,10 +160,7 @@ func parseSideChatArgs(raw string) (bool, string) {
 	if trimmed == "new" {
 		return true, ""
 	}
-	if rest, ok := strings.CutPrefix(trimmed, "new "); ok {
-		return true, strings.TrimSpace(rest)
-	}
-	if rest, ok := strings.CutPrefix(trimmed, "new\t"); ok {
+	if rest, ok := strings.CutPrefix(trimmed, "new"); ok && (strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, "\t")) {
 		return true, strings.TrimSpace(rest)
 	}
 	return false, trimmed
@@ -488,12 +485,7 @@ func (m Model) applySideChatEvent(ev Event) (Model, tea.Cmd) {
 	sc := *m.sideChat
 	switch {
 	case ev.Projection != nil:
-		proj := *ev.Projection
-		sc.setProjection(&proj)
-		if len(proj.Runs) > 0 {
-			sc.hasSent = true
-		}
-		sc.timeline = sc.timeline.Sync(m.transcriptSourceFor(proj, transcript.SyncHintFull))
+		m.applySideChatProjection(&sc, *ev.Projection, transcript.SyncHintFull)
 		m.sideChat = &sc
 		return m, nil
 	case ev.Metadata != nil && sc.proj != nil && len(ev.DomainEvents) == 0:
@@ -508,11 +500,7 @@ func (m Model) applySideChatEvent(ev Event) (Model, tea.Cmd) {
 		proj := *sc.proj
 		hint, err := applyDomainEvents(&proj, ev.DomainEvents)
 		if err == nil {
-			sc.setProjection(&proj)
-			if len(proj.Runs) > 0 {
-				sc.hasSent = true
-			}
-			sc.timeline = sc.timeline.Sync(m.transcriptSourceFor(proj, hint))
+			m.applySideChatProjection(&sc, proj, hint)
 			m.sideChat = &sc
 			return m, nil
 		}
@@ -530,19 +518,22 @@ type sideChatLoadedMsg struct {
 	err        error
 }
 
-func (m Model) handleSideChatLoaded(msg sideChatLoadedMsg) (Model, tea.Cmd) {
+func (m Model) handleSideChatLoaded(msg sideChatLoadedMsg) Model {
 	if msg.err != nil || m.sideChat == nil || m.sideChat.threadID != msg.threadID {
-		return m, nil
+		return m
 	}
 	sc := *m.sideChat
-	proj := msg.projection
+	m.applySideChatProjection(&sc, msg.projection, transcript.SyncHintFull)
+	m.sideChat = &sc
+	return m
+}
+
+func (m Model) applySideChatProjection(sc *sideChatPane, proj domain.ThreadProjection, hint transcript.SyncHint) {
 	sc.setProjection(&proj)
 	if len(proj.Runs) > 0 {
 		sc.hasSent = true
 	}
-	sc.timeline = sc.timeline.Sync(m.transcriptSourceFor(proj, transcript.SyncHintFull))
-	m.sideChat = &sc
-	return m, nil
+	sc.timeline = sc.timeline.Sync(m.transcriptSourceFor(proj, hint))
 }
 
 func (m Model) sideChatPaneWidth() int {

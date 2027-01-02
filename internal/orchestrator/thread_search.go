@@ -124,20 +124,7 @@ func searchSingleThread(
 		if !ok {
 			continue
 		}
-		at := row.CreatedAt
-		candidates = append(candidates, rankedCandidate{
-			match: ThreadSearchMatch{
-				ThreadID:         row.ThreadID,
-				ProjectID:        row.ProjectID,
-				Title:            row.ThreadTitle,
-				Source:           row.Source,
-				MessageID:        row.MessageID,
-				MessageCreatedAt: &at,
-				Snippet:          snippetFor(row.Text, true, q),
-			},
-			score:      score,
-			msgOrdinal: row.MsgOrdinal,
-		})
+		candidates = append(candidates, messageCandidate(row, score, q, time.Time{}, row.MsgOrdinal))
 	}
 
 	slices.SortFunc(candidates, func(a, b rankedCandidate) int {
@@ -287,21 +274,7 @@ func searchCrossThreads(
 				if len(q.Tokens) > 1 && strings.Contains(row.TextLower, q.Normalized) {
 					totalScore += contiguousPhraseBonus
 				}
-				at := row.CreatedAt
-				cand := rankedCandidate{
-					match: ThreadSearchMatch{
-						ThreadID:         row.ThreadID,
-						ProjectID:        row.ProjectID,
-						Title:            row.ThreadTitle,
-						Source:           row.Source,
-						MessageID:        row.MessageID,
-						MessageCreatedAt: &at,
-						Snippet:          snippetFor(row.Text, true, subQuery),
-					},
-					score:     totalScore,
-					updatedAt: pt.thread.UpdatedAt,
-				}
-				mergeCandidate(byThread, cand)
+				mergeCandidate(byThread, messageCandidate(row, totalScore, subQuery, pt.thread.UpdatedAt, 0))
 			}
 		}
 	}
@@ -325,21 +298,7 @@ func searchCrossThreads(
 		if !ok {
 			continue
 		}
-		at := row.CreatedAt
-		cand := rankedCandidate{
-			match: ThreadSearchMatch{
-				ThreadID:         row.ThreadID,
-				ProjectID:        row.ProjectID,
-				Title:            row.ThreadTitle,
-				Source:           row.Source,
-				MessageID:        row.MessageID,
-				MessageCreatedAt: &at,
-				Snippet:          snippetFor(row.Text, true, q),
-			},
-			score:     score,
-			updatedAt: row.ThreadUpdatedAt,
-		}
-		mergeCandidate(byThread, cand)
+		mergeCandidate(byThread, messageCandidate(row, score, q, row.ThreadUpdatedAt, 0))
 	}
 
 	candidates := make([]rankedCandidate, 0, len(byThread))
@@ -360,6 +319,24 @@ func searchCrossThreads(
 	})
 
 	return paginateCandidates(candidates, offset, limit), nil
+}
+
+func messageCandidate(row store.SearchedMessage, score int, q searchtext.Query, updatedAt time.Time, ordinal int) rankedCandidate {
+	at := row.CreatedAt
+	return rankedCandidate{
+		match: ThreadSearchMatch{
+			ThreadID:         row.ThreadID,
+			ProjectID:        row.ProjectID,
+			Title:            row.ThreadTitle,
+			Source:           row.Source,
+			MessageID:        row.MessageID,
+			MessageCreatedAt: &at,
+			Snippet:          snippetFor(row.Text, true, q),
+		},
+		score:      score,
+		updatedAt:  updatedAt,
+		msgOrdinal: ordinal,
+	}
 }
 
 func mergeCandidate(byThread map[domain.ThreadID]rankedCandidate, cand rankedCandidate) {

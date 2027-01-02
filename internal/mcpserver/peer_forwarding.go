@@ -119,6 +119,17 @@ func (b *toolkitBuilder) localEnvironmentID() domain.EnvironmentID {
 	return b.backend.Config().EnvironmentID
 }
 
+func forwardedEnvironment(raw json.RawMessage, local domain.EnvironmentID) (json.RawMessage, string, error) {
+	target, stripped, hasEnvID, err := extractEnvironmentID(raw)
+	if err != nil || !hasEnvID || target == "" {
+		return raw, "", err
+	}
+	if target == string(local) {
+		return stripped, "", nil
+	}
+	return stripped, target, nil
+}
+
 func (b *toolkitBuilder) callerScopeKey() string {
 	return cmp.Or(
 		string(b.scope.ThreadID),
@@ -179,23 +190,23 @@ func (b *toolkitBuilder) forwardToolCall(
 	tool registeredTool,
 	targetEnvID string,
 	strippedArgs json.RawMessage,
-) (*mcp.CallToolResult, error) {
+) *mcp.CallToolResult {
 	if b.scope.PeerForwarded {
-		return errorToolResult(fail(ErrCodeCapabilityDenied, "chained peer forwarding is not allowed: forwarded requests cannot hop to another peer environment")), nil
+		return errorToolResult(fail(ErrCodeCapabilityDenied, "chained peer forwarding is not allowed: forwarded requests cannot hop to another peer environment"))
 	}
 	if !toolSupportsPeerForwarding(tool.Name, tool.threadOnly) {
-		return errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q cannot be forwarded to a peer environment", tool.Name)), nil
+		return errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q cannot be forwarded to a peer environment", tool.Name))
 	}
 	if b.backend.PeerLinks == nil {
-		return errorToolResult(fail(ErrCodeOrchestrationError, "peer links are unavailable")), nil
+		return errorToolResult(fail(ErrCodeOrchestrationError, "peer links are unavailable"))
 	}
 
 	link, found, err := b.backend.PeerLinks.ResolvePeerLink(ctx, targetEnvID)
 	if err != nil {
-		return errorToolResult(mapOrchestratorError(err)), nil
+		return errorToolResult(mapOrchestratorError(err))
 	}
 	if !found {
-		return errorToolResult(failf(ErrCodeInvalidRequest, "peer environment %q is not linked", targetEnvID)), nil
+		return errorToolResult(failf(ErrCodeInvalidRequest, "peer environment %q is not linked", targetEnvID))
 	}
 
 	requiredScope := requiredPairingScopeForTool(tool)
@@ -204,12 +215,12 @@ func (b *toolkitBuilder) forwardToolCall(
 			ErrCodeCapabilityDenied,
 			"tool %q requires %q scope on peer %q (granted: %q)",
 			tool.Name, requiredScope, link.Name, link.GrantedScope,
-		)), nil
+		))
 	}
 
 	caller, err := b.resolveCallerThread(ctx)
 	if err != nil {
-		return errorToolResult(err), nil
+		return errorToolResult(err)
 	}
 	linkRuntime, linkInteraction := config.PairingScopeModeCeiling(link.GrantedScope)
 	clampedRuntime := clampRuntimeMode(caller.RuntimeMode, linkRuntime)
@@ -224,7 +235,7 @@ func (b *toolkitBuilder) forwardToolCall(
 		clampedInteraction,
 	)
 	if err != nil {
-		return errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err)), nil
+		return errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err))
 	}
 
 	target := link.EnvironmentID
@@ -241,7 +252,7 @@ func (b *toolkitBuilder) forwardToolCall(
 		HopCount:              1,
 	})
 	if err != nil {
-		return errorToolResult(fail(ErrCodeOrchestrationError, err.Error())), nil
+		return errorToolResult(fail(ErrCodeOrchestrationError, err.Error()))
 	}
 	res := &mcp.CallToolResult{
 		IsError: forwarded.IsError,
@@ -252,7 +263,7 @@ func (b *toolkitBuilder) forwardToolCall(
 	if len(forwarded.StructuredContent) > 0 {
 		res.StructuredContent = forwarded.StructuredContent
 	}
-	return res, nil
+	return res
 }
 
 func (s *Server) CallPeerForwarded(ctx context.Context, grantedScope string, in domain.PeerMCPCallInput) (domain.PeerMCPCallResult, error) {
@@ -275,16 +286,16 @@ func (s *Server) CallPeerForwarded(ctx context.Context, grantedScope string, in 
 	backend := s.backend
 	s.mu.Unlock()
 
-	if targetEnvID, _, hasEnvID, parseErr := extractEnvironmentID(in.Arguments); parseErr != nil {
+	var localEnvID domain.EnvironmentID
+	if backend.Config != nil {
+		localEnvID = backend.Config().EnvironmentID
+	}
+	_, targetEnvID, parseErr := forwardedEnvironment(in.Arguments, localEnvID)
+	if parseErr != nil {
 		return peerErrorResult(failf(ErrCodeInvalidRequest, "%s: %v", toolName, parseErr)), nil
-	} else if hasEnvID && targetEnvID != "" {
-		var localEnvID domain.EnvironmentID
-		if backend.Config != nil {
-			localEnvID = backend.Config().EnvironmentID
-		}
-		if targetEnvID != string(localEnvID) {
-			return peerErrorResult(fail(ErrCodeCapabilityDenied, "chained peer forwarding is not allowed: forwarded requests cannot hop to another peer environment")), nil
-		}
+	}
+	if targetEnvID != "" {
+		return peerErrorResult(fail(ErrCodeCapabilityDenied, "chained peer forwarding is not allowed: forwarded requests cannot hop to another peer environment")), nil
 	}
 
 	scopeRuntime, scopeInteraction := config.PairingScopeModeCeiling(grantedScope)

@@ -833,7 +833,7 @@ func TestSideChatActiveRunIDParityAndProjectionUpdates(t *testing.T) {
 			{ID: "run_loaded", ThreadID: sideID, Ordinal: 2, Status: domain.RunStatusWaiting},
 		},
 	}
-	m, _ = m.handleSideChatLoaded(sideChatLoadedMsg{threadID: sideID, projection: loadedProj})
+	m = m.handleSideChatLoaded(sideChatLoadedMsg{threadID: sideID, projection: loadedProj})
 	if got := m.sideChatActiveRunID(); got != "run_loaded" {
 		t.Fatalf("after handleSideChatLoaded: activeRunID=%q, want run_loaded", got)
 	}

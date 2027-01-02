@@ -73,7 +73,7 @@ func (p CommandPolicy) DecideRunForceStop(change *threadChange, cmd domain.RunFo
 	if err := dropBackgroundWaits(change); err != nil {
 		return err
 	}
-	return requestTaskStops(change, change.cmdID, "", reason)
+	return requestTaskStops(change, "", reason)
 }
 
 func requestStopOnce(change *threadChange, run domain.Run, reason string) error {

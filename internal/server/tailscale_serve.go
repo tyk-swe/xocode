@@ -803,6 +803,10 @@ func (m *tailscaleServeManager) disableRoute(ctx context.Context) error {
 	return nil
 }
 
+func portConflictError(message, hint string) *TailscaleDiagnosticError {
+	return &TailscaleDiagnosticError{Code: TailscaleDiagPortConflict, Message: message, Hint: hint}
+}
+
 func (m *tailscaleServeManager) Enable(ctx context.Context) (string, error) {
 	if err := m.acquireOp(ctx); err != nil {
 		return "", err
@@ -821,11 +825,7 @@ func (m *tailscaleServeManager) Enable(ctx context.Context) (string, error) {
 	}
 	switch holder {
 	case TailscaleRouteHolderOther:
-		conflictErr := &TailscaleDiagnosticError{
-			Code:    TailscaleDiagPortConflict,
-			Message: fmt.Sprintf("Tailscale Serve HTTPS port %d is already in use by another live service", m.servePort),
-			Hint:    "Retry with --tailscale-serve-port <port> or free the existing route",
-		}
+		conflictErr := portConflictError(fmt.Sprintf("Tailscale Serve HTTPS port %d is already in use by another live service", m.servePort), "Retry with --tailscale-serve-port <port> or free the existing route")
 		m.recordDegraded(holder, conflictErr)
 		return "", conflictErr
 	case TailscaleRouteHolderNone, TailscaleRouteHolderDead:
@@ -980,11 +980,7 @@ func (m *tailscaleServeManager) repairOnce(ctx context.Context) {
 		m.recordRouteHealthy(st.DNSName, TailscaleHealthHealthy)
 		return
 	case TailscaleRouteHolderOther:
-		conflictErr := &TailscaleDiagnosticError{
-			Code:    TailscaleDiagPortConflict,
-			Message: fmt.Sprintf("HTTPS port %d is now owned by another live service", m.servePort),
-			Hint:    "Restart xocode with --tailscale-serve-port <port> or free the conflicting route",
-		}
+		conflictErr := portConflictError(fmt.Sprintf("HTTPS port %d is now owned by another live service", m.servePort), "Restart xocode with --tailscale-serve-port <port> or free the conflicting route")
 		m.recordDegraded(holder, conflictErr)
 		log.Printf("tailscale serve repair skipped: %v", conflictErr)
 		return

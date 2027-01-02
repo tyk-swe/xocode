@@ -171,19 +171,18 @@ func DialRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, erro
 	return c, nil
 }
 
-func dialSSHRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, error) {
-	tun, err := openSSHTunnel(ctx, ssh.TunnelOptions{
+func sshTunnelOptions(peer config.PeerEnvironment) ssh.TunnelOptions {
+	return ssh.TunnelOptions{
 		Target:           strings.TrimSpace(peer.SSHTarget),
 		RemoteHome:       strings.TrimSpace(peer.RemoteHome),
 		BinaryURL:        strings.TrimSpace(peer.BinaryURL),
 		ExpectedVersion:  buildinfo.Current().Version,
 		ExpectedProtocol: rpc.Version,
-	})
-	if err != nil {
-		return nil, err
 	}
+}
+
+func sshEndpoint(tun sshTunnel) rpc.Endpoint {
 	remote := tun.Remote()
-	peerCopy := peer
 	ep := rpc.Endpoint{
 		Host:    "127.0.0.1",
 		Scheme:  "http",
@@ -195,12 +194,21 @@ func dialSSHRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, e
 	if ep.Version == 0 {
 		ep.Version = rpc.Version
 	}
+	return ep
+}
+
+func dialSSHRemote(ctx context.Context, peer config.PeerEnvironment) (*Client, error) {
+	tun, err := openSSHTunnel(ctx, sshTunnelOptions(peer))
+	if err != nil {
+		return nil, err
+	}
+	peerCopy := peer
 	c := &Client{
 		remote:   true,
 		peer:     &peerCopy,
 		tunnel:   tun,
 		http:     newHTTPClient("", false),
-		endpoint: ep,
+		endpoint: sshEndpoint(tun),
 	}
 	if err := c.connect(ctx); err != nil {
 		c.Close()
@@ -272,28 +280,11 @@ func (c *Client) ensureSSHTunnelReplacing(ctx context.Context, failed sshTunnel)
 		c.reconnectMu.Unlock()
 
 		reconnCtx, cancel := context.WithTimeout(ctx, sshReconnectTimeout)
-		next, err := openSSHTunnel(reconnCtx, ssh.TunnelOptions{
-			Target:           strings.TrimSpace(peer.SSHTarget),
-			RemoteHome:       strings.TrimSpace(peer.RemoteHome),
-			BinaryURL:        strings.TrimSpace(peer.BinaryURL),
-			ExpectedVersion:  buildinfo.Current().Version,
-			ExpectedProtocol: rpc.Version,
-		})
+		next, err := openSSHTunnel(reconnCtx, sshTunnelOptions(*peer))
 		cancel()
 
 		if err == nil {
-			remote := next.Remote()
-			ep := rpc.Endpoint{
-				Host:    "127.0.0.1",
-				Scheme:  "http",
-				Port:    next.LocalPort(),
-				Token:   remote.Token,
-				PID:     remote.PID,
-				Version: remote.Version,
-			}
-			if ep.Version == 0 {
-				ep.Version = rpc.Version
-			}
+			ep := sshEndpoint(next)
 			c.mu.Lock()
 			if c.closed {
 				c.mu.Unlock()
@@ -383,8 +374,7 @@ func (c *Client) connect(ctx context.Context) error {
 		dialer := net.Dialer{Timeout: 2 * time.Second}
 		conn, dialErr := dialer.DialContext(ping, "tcp", e.DialAddr())
 		if dialErr != nil {
-			var op *net.OpError
-			if errors.As(dialErr, &op) && op.Op == "dial" {
+			if isDialError(dialErr) {
 				return ErrStopped
 			}
 			return dialErr
@@ -394,8 +384,7 @@ func (c *Client) connect(ctx context.Context) error {
 	}
 	body, err := c.request(ping, e, "status", nil)
 	if err != nil {
-		var op *net.OpError
-		if errors.As(err, &op) && op.Op == "dial" {
+		if isDialError(err) {
 			return ErrStopped
 		}
 		return err
@@ -433,6 +422,14 @@ func (c *Client) serverToken() string {
 }
 
 func (c *Client) Request(ctx context.Context, path string, data []byte) (io.ReadCloser, error) {
+	res, err := c.requestSSHRetry(ctx, path, false, data)
+	if err != nil {
+		return nil, err
+	}
+	return res.Body, nil
+}
+
+func (c *Client) requestSSHRetry(ctx context.Context, path string, eventStream bool, data []byte) (*http.Response, error) {
 	if c.isSSHPeer() {
 		if err := c.ensureSSHTunnel(ctx); err != nil {
 			return nil, err
@@ -442,9 +439,15 @@ func (c *Client) Request(ctx context.Context, path string, data []byte) (io.Read
 	e := c.endpoint
 	tun := c.tunnel
 	c.mu.RUnlock()
-	body, err := c.request(ctx, e, path, data)
+	send := func(e rpc.Endpoint) (*http.Response, error) {
+		if eventStream {
+			return c.requestResponse(ctx, e, path, nil)
+		}
+		return c.requestResponse(ctx, e, path, data)
+	}
+	res, err := send(e)
 	if err == nil || !c.isSSHPeer() || ctx.Err() != nil || !isSSHReconnectableError(err) {
-		return body, err
+		return res, err
 	}
 	if reconnErr := c.ensureSSHTunnelReplacing(ctx, tun); reconnErr != nil {
 		if ctx.Err() != nil {
@@ -452,13 +455,13 @@ func (c *Client) Request(ctx context.Context, path string, data []byte) (io.Read
 		}
 		return nil, err
 	}
-	if !domain.IsIdempotentPeerRead(path) && !isDialError(err) {
+	if !eventStream && !domain.IsIdempotentPeerRead(path) && !isDialError(err) {
 		return nil, err
 	}
 	c.mu.RLock()
 	refreshed := c.endpoint
 	c.mu.RUnlock()
-	return c.request(ctx, refreshed, path, data)
+	return send(refreshed)
 }
 
 func (c *Client) request(ctx context.Context, e rpc.Endpoint, path string, data []byte) (io.ReadCloser, error) {
@@ -527,26 +530,7 @@ func isSSHReconnectableError(err error) bool {
 }
 
 func (c *Client) openEventStream(ctx context.Context, path string) (io.ReadCloser, int64, error) {
-	if c.isSSHPeer() {
-		if err := c.ensureSSHTunnel(ctx); err != nil {
-			return nil, 0, err
-		}
-	}
-	c.mu.RLock()
-	e := c.endpoint
-	tun := c.tunnel
-	c.mu.RUnlock()
-	res, err := c.requestResponse(ctx, e, path, nil)
-	if err != nil && c.isSSHPeer() && ctx.Err() == nil && isSSHReconnectableError(err) {
-		if reconnErr := c.ensureSSHTunnelReplacing(ctx, tun); reconnErr == nil {
-			c.mu.RLock()
-			refreshed := c.endpoint
-			c.mu.RUnlock()
-			res, err = c.requestResponse(ctx, refreshed, path, nil)
-		} else if ctx.Err() != nil {
-			return nil, 0, ctx.Err()
-		}
-	}
+	res, err := c.requestSSHRetry(ctx, path, true, nil)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -579,130 +563,82 @@ func (c *Client) TUIBackend(ctx context.Context) (*UI, error) {
 	return &UI{Client: c, cfg: cfg}, err
 }
 
-func (u *UI) DefaultConfig() config.Config {
-	u.cfgMu.RLock()
-	defer u.cfgMu.RUnlock()
-	return u.cfg.Clone()
+func (c *UI) DefaultConfig() config.Config {
+	c.cfgMu.RLock()
+	defer c.cfgMu.RUnlock()
+	return c.cfg.Clone()
 }
 
-func (u *UI) SetTheme(ctx context.Context, theme string) error {
+func (c *UI) updateConfig(ctx context.Context, apply func(*config.Config)) error {
+	for range 16 {
+		snap, err := rpc.ConfigForEdit.Invoke(ctx, c.Client, rpc.Empty{})
+		if err != nil {
+			return err
+		}
+		var cfg config.Config
+		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
+			return err
+		}
+		if cfg.Providers == nil {
+			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
+		}
+		apply(&cfg)
+		var data strings.Builder
+		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
+			return err
+		}
+		_, err = rpc.SaveConfig.Invoke(ctx, c.Client, rpc.SaveConfigInput{
+			Data:         data.String(),
+			ExpectedHash: snap.Hash,
+		})
+		if errors.Is(err, config.ErrConfigConflict) {
+			continue
+		}
+		return err
+	}
+	return config.ErrConfigConflict
+}
+
+func (c *UI) SetTheme(ctx context.Context, theme string) error {
 	normalized := strings.ToLower(strings.TrimSpace(theme))
 	if !config.ValidTheme(normalized) {
 		return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", theme)
 	}
-	for range 16 {
-		snap, err := rpc.ConfigForEdit.Invoke(ctx, u.Client, rpc.Empty{})
-		if err != nil {
-			return err
-		}
-		var cfg config.Config
-		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
-			return err
-		}
-		if cfg.Providers == nil {
-			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
-		}
-		cfg.Defaults.Theme = normalized
-		var data strings.Builder
-		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
-			return err
-		}
-		_, err = rpc.SaveConfig.Invoke(ctx, u.Client, rpc.SaveConfigInput{
-			Data:         data.String(),
-			ExpectedHash: snap.Hash,
-		})
-		if errors.Is(err, config.ErrConfigConflict) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		u.cfgMu.Lock()
-		u.cfg.Defaults.Theme = normalized
-		u.cfgMu.Unlock()
-		return nil
+	if err := c.updateConfig(ctx, func(cfg *config.Config) { cfg.Defaults.Theme = normalized }); err != nil {
+		return err
 	}
-	return config.ErrConfigConflict
+	c.cfgMu.Lock()
+	c.cfg.Defaults.Theme = normalized
+	c.cfgMu.Unlock()
+	return nil
 }
 
-func (u *UI) SetToolCallVisibility(ctx context.Context, visibility string) error {
+func (c *UI) SetToolCallVisibility(ctx context.Context, visibility string) error {
 	normalized := strings.ToLower(strings.TrimSpace(visibility))
 	if !config.ValidToolCallVisibility(normalized) {
 		return fmt.Errorf("invalid tui.tool_call_visibility %q (expected show_all, hide_successful, hide_all, or zen)", visibility)
 	}
-	for range 16 {
-		snap, err := rpc.ConfigForEdit.Invoke(ctx, u.Client, rpc.Empty{})
-		if err != nil {
-			return err
-		}
-		var cfg config.Config
-		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
-			return err
-		}
-		if cfg.Providers == nil {
-			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
-		}
-		cfg.TUI.ToolCallVisibility = normalized
-		var data strings.Builder
-		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
-			return err
-		}
-		_, err = rpc.SaveConfig.Invoke(ctx, u.Client, rpc.SaveConfigInput{
-			Data:         data.String(),
-			ExpectedHash: snap.Hash,
-		})
-		if errors.Is(err, config.ErrConfigConflict) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		u.cfgMu.Lock()
-		u.cfg.TUI.ToolCallVisibility = normalized
-		u.cfgMu.Unlock()
-		return nil
+	if err := c.updateConfig(ctx, func(cfg *config.Config) { cfg.TUI.ToolCallVisibility = normalized }); err != nil {
+		return err
 	}
-	return config.ErrConfigConflict
+	c.cfgMu.Lock()
+	c.cfg.TUI.ToolCallVisibility = normalized
+	c.cfgMu.Unlock()
+	return nil
 }
 
-func (u *UI) SetHiddenTags(ctx context.Context, tags []string) error {
+func (c *UI) SetHiddenTags(ctx context.Context, tags []string) error {
 	normalized, err := domain.NormalizeThreadTags(tags)
 	if err != nil {
 		return err
 	}
-	for range 16 {
-		snap, err := rpc.ConfigForEdit.Invoke(ctx, u.Client, rpc.Empty{})
-		if err != nil {
-			return err
-		}
-		var cfg config.Config
-		if _, err := toml.Decode(snap.Data, &cfg); err != nil {
-			return err
-		}
-		if cfg.Providers == nil {
-			cfg.Providers = make(map[domain.ProviderInstanceID]config.ProviderInstanceConfig)
-		}
-		cfg.TUI.HiddenTags = normalized
-		var data strings.Builder
-		if err := toml.NewEncoder(&data).Encode(cfg); err != nil {
-			return err
-		}
-		_, err = rpc.SaveConfig.Invoke(ctx, u.Client, rpc.SaveConfigInput{
-			Data:         data.String(),
-			ExpectedHash: snap.Hash,
-		})
-		if errors.Is(err, config.ErrConfigConflict) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		u.cfgMu.Lock()
-		u.cfg.TUI.HiddenTags = normalized
-		u.cfgMu.Unlock()
-		return nil
+	if err := c.updateConfig(ctx, func(cfg *config.Config) { cfg.TUI.HiddenTags = normalized }); err != nil {
+		return err
 	}
-	return config.ErrConfigConflict
+	c.cfgMu.Lock()
+	c.cfg.TUI.HiddenTags = normalized
+	c.cfgMu.Unlock()
+	return nil
 }
 
 func (c *Client) Subscribe(ctx context.Context) (<-chan tui.Event, func(), error) {
@@ -769,6 +705,17 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 	if now == nil {
 		now = time.Now
 	}
+	connectionEvent := func(state tui.ConnectionState, message string, err error) tui.Event {
+		return tui.Event{
+			Type:            tui.EventConnectionStatus,
+			ConnectionState: state,
+			Message:         message,
+			Err:             err,
+		}
+	}
+	emitIncompatible := func(err error) {
+		emit(connectionEvent(tui.ConnectionIncompatible, err.Error(), err))
+	}
 	go func() {
 		defer close(done)
 		defer close(out)
@@ -777,11 +724,7 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 			if watch.Err() != nil {
 				return
 			}
-			if !emit(tui.Event{
-				Type:            tui.EventConnectionStatus,
-				ConnectionState: tui.ConnectionReconnecting,
-				Message:         "Server disconnected, reconnecting",
-			}) {
+			if !emit(connectionEvent(tui.ConnectionReconnecting, "Server disconnected, reconnecting", nil)) {
 				return
 			}
 			delay := initialDelay
@@ -801,12 +744,7 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 
 				err := c.connect(watch)
 				if errors.Is(err, ErrIncompatibleProtocol) {
-					emit(tui.Event{
-						Type:            tui.EventConnectionStatus,
-						ConnectionState: tui.ConnectionIncompatible,
-						Message:         err.Error(),
-						Err:             err,
-					})
+					emitIncompatible(err)
 					return
 				}
 				if !c.remote && errors.Is(err, ErrStopped) {
@@ -822,46 +760,27 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 							launched.Close()
 						}
 						if errors.Is(launchErr, ErrIncompatibleProtocol) {
-							emit(tui.Event{
-								Type:            tui.EventConnectionStatus,
-								ConnectionState: tui.ConnectionIncompatible,
-								Message:         launchErr.Error(),
-								Err:             launchErr,
-							})
+							emitIncompatible(launchErr)
 							return
 						}
 						if launchErr == nil {
 							err = c.connect(watch)
 						} else if relaunchAttempts >= relaunchMaxAttempts && !disconnectedNotified {
 							disconnectedNotified = true
-							if !emit(tui.Event{
-								Type:            tui.EventConnectionStatus,
-								ConnectionState: tui.ConnectionDisconnected,
-								Message:         "Unable to restart the xocode server automatically",
-								Err:             launchErr,
-							}) {
+							if !emit(connectionEvent(tui.ConnectionDisconnected, "Unable to restart the xocode server automatically", launchErr)) {
 								return
 							}
 						}
 					} else if relaunchAttempts >= relaunchMaxAttempts && !disconnectedNotified {
 						disconnectedNotified = true
-						if !emit(tui.Event{
-							Type:            tui.EventConnectionStatus,
-							ConnectionState: tui.ConnectionDisconnected,
-							Message:         "Unable to restart the xocode server automatically",
-						}) {
+						if !emit(connectionEvent(tui.ConnectionDisconnected, "Unable to restart the xocode server automatically", nil)) {
 							return
 						}
 					}
 				}
 				if err != nil {
 					if errors.Is(err, ErrIncompatibleProtocol) {
-						emit(tui.Event{
-							Type:            tui.EventConnectionStatus,
-							ConnectionState: tui.ConnectionIncompatible,
-							Message:         err.Error(),
-							Err:             err,
-						})
+						emitIncompatible(err)
 						return
 					}
 					continue
@@ -885,10 +804,7 @@ func (c *Client) SubscribeSince(ctx context.Context, since int64) (<-chan tui.Ev
 						stateVer = nextStateVer
 					}
 					body = next
-					if !emit(tui.Event{
-						Type:            tui.EventConnectionStatus,
-						ConnectionState: tui.ConnectionConnected,
-					}) {
+					if !emit(connectionEvent(tui.ConnectionConnected, "", nil)) {
 						body.Close()
 						return
 					}

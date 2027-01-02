@@ -1257,6 +1257,16 @@ func (s *Session) finishTurn(turn *activeTurnState, completed TurnObject) {
 	s.emit(turn.scope.TerminalEvent(finished, termStatus, provider.ThreadDispositionReusable, domFailure))
 }
 
+func (s *Session) updateItem(turn *activeTurnState, nativeID string, itemType domain.TurnItemType, completed bool, apply func(*activeItemState)) activeItemState {
+	st := s.getOrCreateItem(turn, nativeID, itemType)
+	s.mu.Lock()
+	apply(st)
+	st.settled = st.settled || completed
+	cp := *st
+	s.mu.Unlock()
+	return cp
+}
+
 func (s *Session) getOrCreateItem(turn *activeTurnState, nativeID string, itemType domain.TurnItemType) *activeItemState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1475,16 +1485,13 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		})
 
 	case "webSearch":
-		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemWebSearch)
 		output := ""
 		if len(item.Results) > 0 && string(item.Results) != "null" {
 			output = string(item.Results)
 		}
-		s.mu.Lock()
-		st.toolName, st.pattern = "webSearch", item.Query
-		st.settled = st.settled || completed
-		stCopy := *st
-		s.mu.Unlock()
+		stCopy := s.updateItem(turn, item.ID, domain.TurnItemWebSearch, completed, func(st *activeItemState) {
+			st.toolName, st.pattern = "webSearch", item.Query
+		})
 
 		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
 			ti.ToolName = "webSearch"
@@ -1493,12 +1500,9 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		})
 
 	case "imageView":
-		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemFileRead)
-		s.mu.Lock()
-		st.toolName, st.fileName = "imageView", item.Path
-		st.settled = st.settled || completed
-		stCopy := *st
-		s.mu.Unlock()
+		stCopy := s.updateItem(turn, item.ID, domain.TurnItemFileRead, completed, func(st *activeItemState) {
+			st.toolName, st.fileName = "imageView", item.Path
+		})
 
 		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
 			ti.ToolName = "imageView"
@@ -1506,16 +1510,13 @@ func (s *Session) projectItem(turn *activeTurnState, item ThreadItem, completed 
 		})
 
 	case "imageGeneration":
-		st := s.getOrCreateItem(turn, item.ID, domain.TurnItemDynamicTool)
 		output := cmp.Or(item.RevisedPrompt, item.SavedPath)
 		if len(item.Failure) > 0 && string(item.Failure) != "null" {
 			output = string(item.Failure)
 		}
-		s.mu.Lock()
-		st.toolName, st.fileName = "imageGeneration", item.SavedPath
-		st.settled = st.settled || completed
-		stCopy := *st
-		s.mu.Unlock()
+		stCopy := s.updateItem(turn, item.ID, domain.TurnItemDynamicTool, completed, func(st *activeItemState) {
+			st.toolName, st.fileName = "imageGeneration", item.SavedPath
+		})
 
 		s.emitTurnItem(turn, stCopy, mapCodexItemStatus(item.Status, completed), now, completedAt, func(ti *domain.TurnItem) {
 			ti.ToolName = "imageGeneration"

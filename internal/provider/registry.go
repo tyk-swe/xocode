@@ -22,13 +22,21 @@ func NewRegistry() *Registry {
 	}
 }
 
-func (r *Registry) Register(adapter ProviderAdapter) error {
+func validateAdapter(adapter ProviderAdapter) (domain.ProviderInstanceID, error) {
 	if adapter == nil {
-		return fmt.Errorf("cannot register nil provider adapter")
+		return "", fmt.Errorf("cannot register nil provider adapter")
 	}
 	id := adapter.InstanceID()
 	if id == "" {
-		return fmt.Errorf("provider adapter must declare a non-empty instance id")
+		return "", fmt.Errorf("provider adapter must declare a non-empty instance id")
+	}
+	return id, nil
+}
+
+func (r *Registry) Register(adapter ProviderAdapter) error {
+	id, err := validateAdapter(adapter)
+	if err != nil {
+		return err
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -45,12 +53,9 @@ func (r *Registry) Unregister(id domain.ProviderInstanceID) {
 func (r *Registry) ReplaceAll(adapters []ProviderAdapter) error {
 	next := make(map[domain.ProviderInstanceID]ProviderAdapter, len(adapters))
 	for _, adapter := range adapters {
-		if adapter == nil {
-			return fmt.Errorf("cannot register nil provider adapter")
-		}
-		id := adapter.InstanceID()
-		if id == "" {
-			return fmt.Errorf("provider adapter must declare a non-empty instance id")
+		id, err := validateAdapter(adapter)
+		if err != nil {
+			return err
 		}
 		next[id] = adapter
 	}

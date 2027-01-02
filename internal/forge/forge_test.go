@@ -22,6 +22,15 @@ import (
 	"time"
 )
 
+func fakeGH(t *testing.T, script string) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "gh")
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
 func TestParsePullRequestAndIssueURLs(t *testing.T) {
 	pr, err := ParsePullRequestURL("https://github.com/tyk-swe/xocode/pull/42")
 	if err != nil {
@@ -171,33 +180,16 @@ func TestCreatePRPublishesOnlyTheNamedLocalBranch(t *testing.T) {
 	}
 	dir := t.TempDir()
 	remote, repo := filepath.Join(dir, "origin.git"), filepath.Join(dir, "repo")
-	git := func(cwd string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = cwd
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=xocode-test", "GIT_AUTHOR_EMAIL=test@xocode.local",
-			"GIT_COMMITTER_NAME=xocode-test", "GIT_COMMITTER_EMAIL=test@xocode.local",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
-	}
+	git := func(cwd string, args ...string) string { return runTestGit(t, cwd, args...) }
 	git(dir, "init", "--bare", "-b", "main", remote)
 	git(dir, "init", "-b", "main", repo)
 	git(repo, "commit", "--allow-empty", "-m", "initial commit")
 	git(repo, "branch", "feature")
 	git(repo, "branch", "private")
 	git(repo, "remote", "add", "origin", remote)
-	ghBin := filepath.Join(dir, "gh")
 	ghArgsFile := filepath.Join(dir, "gh-args.txt")
 	ghScript := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"view\" ]; then\n  echo '{\"headRefName\":\"fork-resolved-branch\"}'\n  exit 0\nfi\necho \"$@\" > %q\necho https://github.com/example/app/pull/7\n", ghArgsFile)
-	if err := os.WriteFile(ghBin, []byte(ghScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: ghBin}
+	client := &GitHubClient{Binary: fakeGH(t, ghScript)}
 	create := func(head string) error {
 		_, _, err := client.CreatePR(context.Background(), CreatePRInput{Cwd: repo, Head: head, Title: "Add the feature", Body: "Adds the feature"})
 		return err
@@ -373,7 +365,6 @@ func TestGitHubPRReadsReturnLaterThreadsAndReportUnavailableSections(t *testing.
 	}
 	t.Parallel()
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "gh")
 	script := `#!/bin/sh
 case "$1 $2" in
   "pr view") echo '{"number":7,"url":"https://github.com/example/repo/pull/7"}' ;;
@@ -385,10 +376,7 @@ case "$1 $2" in
     esac ;;
 esac
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 	result, err := client.ReadPR(t.Context(), dir, PullRequestIdentity{Number: 7}, []string{"threads"})
 	if err != nil || len(result.ReviewThreads) != 2 || result.UnresolvedThreads != 1 || result.ReviewThreads[1].ID != "b" {
 		t.Errorf("missing a review page: %v %v", result.ReviewThreads, err)
@@ -438,7 +426,6 @@ func TestGitHubCommentlessApprovalBindsCommitIDAndThreadsPaginateComments(t *tes
 	}
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "gh.log")
-	bin := filepath.Join(dir, "gh")
 	script := `#!/bin/sh
 echo "ARGS:$*" >> "` + logFile + `"
 case "$1 $2" in
@@ -466,10 +453,7 @@ case "$1 $2" in
     ;;
 esac
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 	if _, err := client.ReviewPR(t.Context(), ReviewPRInput{
 		Cwd:             dir,
 		Target:          PullRequestIdentity{Host: "github.com", Repository: "team/app", Number: 7},
@@ -507,7 +491,6 @@ func TestGitHubClientRejectsFlagInjectionAndPathTraversal(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "gh.log")
-	bin := filepath.Join(dir, "gh")
 	script := `#!/bin/sh
 echo "ARGS:$*" >> "` + logFile + `"
 case "$1 $2" in
@@ -538,10 +521,7 @@ case "$1 $2" in
     ;;
 esac
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 	ctx := t.Context()
 
 	for _, badIssue := range []string{"", "--help", "-R", "0", "#0", "abc", "42 --web", "ftp://github.com/owner/repo/issues/42", "https://github.com/owner/../../evil/issues/42"} {
@@ -1192,7 +1172,6 @@ func TestGitHubClientUpdatePRStateOmitsEmptyRef(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "gh.log")
-	bin := filepath.Join(dir, "gh")
 	script := `#!/bin/sh
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
   echo '{"number":77}'
@@ -1214,10 +1193,7 @@ for arg in "$@"; do
 done
 echo "${line% }" >> "` + logFile + `"
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 
 	if _, err := client.UpdatePR(t.Context(), UpdatePRInput{Cwd: dir, State: "closed"}); err != nil {
 		t.Fatalf("UpdatePR close without ref: %v", err)
@@ -1253,7 +1229,6 @@ func TestGitHubClientUpdateIssue(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	logFile := filepath.Join(dir, "gh.log")
-	bin := filepath.Join(dir, "gh")
 	script := `#!/bin/sh
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
   printf '%s\n' '{"number":42,"title":"Old","body":"Old body","url":"https://github.com/o/r/issues/42","state":"OPEN","labels":[{"name":"bug"},{"name":"stale"}],"assignees":[{"login":"alice"},{"login":"olduser"}]}'
@@ -1265,10 +1240,7 @@ for arg in "$@"; do
 done
 echo "${line% }" >> "` + logFile + `"
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 	title, body := "New title", "New body"
 	labels, assignees := []string{"bug", "urgent"}, []string{"alice", "@bob"}
 	if _, err := client.UpdateIssue(t.Context(), dir, "#42", UpdateIssueInput{
@@ -1345,11 +1317,7 @@ JSON
     ;;
 esac
 `, graphql, prView, prChecks, rerunLog)
-	bin := filepath.Join(dir, "gh")
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 	target := PullRequestIdentity{Host: "github.com", Repository: "owner/repo", Number: 19}
 
 	prs, err := client.ReadPRs(t.Context(), dir, PullRequestBatch{
@@ -1496,7 +1464,6 @@ func TestGitHubClientAvailableDoesNotCacheRepoViewForNonEmptyCwd(t *testing.T) {
 	dir := t.TempDir()
 	stateFile := filepath.Join(dir, "ok")
 	countFile := filepath.Join(dir, "count")
-	bin := filepath.Join(dir, "gh")
 	script := `#!/bin/sh
 echo x >> "` + countFile + `"
 if [ -f "` + stateFile + `" ]; then
@@ -1505,10 +1472,7 @@ if [ -f "` + stateFile + `" ]; then
 fi
 exit 1
 `
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	client := &GitHubClient{Binary: bin}
+	client := &GitHubClient{Binary: fakeGH(t, script)}
 	ctx := t.Context()
 
 	if client.Available(ctx, dir) {

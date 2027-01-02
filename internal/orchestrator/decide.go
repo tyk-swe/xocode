@@ -107,12 +107,12 @@ func (b *threadChange) absorb(sub *threadChange) {
 	}
 }
 
-func (c *threadChange) id(prefix string) string {
-	return deterministicPrefixedID(prefix, c.cmdID, c.proj.Thread.ID, fmt.Sprint(len(c.events)))
+func (b *threadChange) id(prefix string) string {
+	return deterministicPrefixedID(prefix, b.cmdID, b.proj.Thread.ID, fmt.Sprint(len(b.events)))
 }
 
-func (c *threadChange) emit(typ domain.EventType, payload any, run *domain.RunID, node *domain.NodeID) error {
-	return c.emitAt(fmt.Sprint(len(c.events)), typ, payload, run, node)
+func (b *threadChange) emit(typ domain.EventType, payload any, run *domain.RunID, node *domain.NodeID) error {
+	return b.emitAt(fmt.Sprint(len(b.events)), typ, payload, run, node)
 }
 
 func (b *threadChange) addEffect(cmdID domain.CommandID, req domain.OutboxEffectRequest) {
@@ -589,10 +589,10 @@ func (b *threadChange) threadEvent(slot string, typ domain.EventType, payload an
 	return b.result(), nil
 }
 
-func (c *threadChange) emitItem(item domain.TurnItem) error {
-	return c.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, item.RunID, item.NodeID)
+func (b *threadChange) emitItem(item domain.TurnItem) error {
+	return b.emit(domain.EventTurnItemUpdated, TurnItemUpdatedPayload{Item: item}, item.RunID, item.NodeID)
 }
 
-func (c *threadChange) emitMessage(msg domain.ConversationMessage, appendDelta bool) error {
-	return c.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: appendDelta}, msg.RunID, msg.NodeID)
+func (b *threadChange) emitMessage(msg domain.ConversationMessage, appendDelta bool) error {
+	return b.emit(domain.EventMessageUpdated, MessageUpdatedPayload{Message: msg, AppendDelta: appendDelta}, msg.RunID, msg.NodeID)
 }

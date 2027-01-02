@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"math"
 	"net/http"
 	"net/url"
@@ -442,12 +441,10 @@ func (s *Scheduler) verifyWebhookHMAC(ctx context.Context, cfg *domain.WebhookHM
 	if alg == "" {
 		alg = "sha256"
 	}
-	var hashFn func() hash.Hash
+	hashFn := sha256.New
 	defaultPrefix := "sha256="
 	switch alg {
 	case "sha256":
-		hashFn = sha256.New
-		defaultPrefix = "sha256="
 	case "sha1":
 		hashFn = sha1.New
 		defaultPrefix = "sha1="

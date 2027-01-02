@@ -48,18 +48,17 @@ func (m Model) loadPeerLinksCmd() tea.Cmd {
 	}
 }
 
-func (m Model) applyPeerLinksLoaded(msg peerLinksLoadedMsg) (Model, tea.Cmd) {
+func (m Model) applyPeerLinksLoaded(msg peerLinksLoadedMsg) Model {
+	m.bumpDomain(domainStatus)
 	if msg.err != nil {
 		m.peers.err = formatError(msg.err)
-		m.bumpDomain(domainStatus)
-		return m, nil
+		return m
 	}
 	m.peers = peerLinksState{
 		loaded: true,
 		links:  msg.links,
 	}
-	m.bumpDomain(domainStatus)
-	return m, nil
+	return m
 }
 
 func (m Model) openStatus() (Model, tea.Cmd) {

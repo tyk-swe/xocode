@@ -77,7 +77,6 @@ type Adapter struct {
 	scripts       []TurnScript
 	defaultScript TurnScript
 
-	sessions           []*Session
 	startCalls         []provider.StartTurnInput
 	steerCalls         []provider.SteerTurnInput
 	interrupts         []provider.InterruptTurnInput
@@ -270,11 +269,6 @@ func WithResumeHook(hook func(context.Context) error) Option {
 }
 func WithPrepareCompactionHook(hook func(context.Context, provider.PrepareCompactionInput) (provider.PreparedCompaction, error)) Option {
 	return func(a *Adapter) { a.prepareCompactionHook = hook }
-}
-func (a *Adapter) SetPrepareCompactionHook(hook func(context.Context, provider.PrepareCompactionInput) (provider.PreparedCompaction, error)) {
-	a.mu.Lock()
-	a.prepareCompactionHook = hook
-	a.mu.Unlock()
 }
 func WithLivePermissions(err error) Option {
 	return func(a *Adapter) { a.livePermissions, a.permissionErr = true, err }
@@ -475,10 +469,6 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 		threadID:        input.ThreadID,
 	}
 
-	a.mu.Lock()
-	a.sessions = append(a.sessions, s)
-	a.mu.Unlock()
-
 	s.emit(provider.ProviderEvent{
 		Type:            provider.EventSessionUpdated,
 		ThreadID:        input.ThreadID,
@@ -615,6 +605,36 @@ func (s *Session) StartTurn(_ context.Context, input provider.StartTurnInput) er
 
 	go s.runTurn(input, turnID, script, intCh, strCh)
 	return nil
+}
+
+func newRuntimeRequest(input provider.StartTurnInput, runID *domain.RunID, turnID *domain.ProviderTurnID, sessID *domain.ProviderSessionID) domain.RuntimeRequest {
+	return domain.RuntimeRequest{
+		ThreadID:       input.ThreadID,
+		RunID:          runID,
+		NodeID:         input.RootNodeID,
+		ProviderTurnID: turnID,
+		Status:         domain.RuntimeRequestPending,
+		ResponseCapability: domain.RuntimeRequestResponseCapability{
+			Type:              "live",
+			ProviderSessionID: sessID,
+			SupportsFeedback:  true,
+		},
+		CreatedAt: time.Now().UTC(),
+	}
+}
+
+func (s *Session) awaitRequest(
+	scope provider.TurnScope,
+	req domain.RuntimeRequest,
+	intCh <-chan struct{},
+	onInterrupt func(),
+	onResolve func(*domain.RuntimeRequest, provider.RespondToRequestInput),
+) bool {
+	interrupted, stopped := s.awaitScriptedRequest(scope, req, intCh, onResolve)
+	if interrupted {
+		onInterrupt()
+	}
+	return !interrupted && !stopped
 }
 
 func (s *Session) awaitScriptedRequest(
@@ -770,62 +790,28 @@ func (s *Session) runTurn(
 
 	sessID := s.providerSession.ID
 	if script.Approval != nil {
-		req := domain.RuntimeRequest{
-			ID:             cmp.Or(script.Approval.RequestID, domain.NewRuntimeRequestID()),
-			ThreadID:       input.ThreadID,
-			RunID:          &runID,
-			NodeID:         input.RootNodeID,
-			ProviderTurnID: &turnID,
-			ToolItemID:     script.Approval.ToolItemID,
-			Kind:           cmp.Or(script.Approval.Kind, domain.RequestKindCommand),
-			Status:         domain.RuntimeRequestPending,
-			Prompt:         script.Approval.Prompt,
-			Reason:         script.Approval.Reason,
-			Options:        script.Approval.Options,
-			ResponseCapability: domain.RuntimeRequestResponseCapability{
-				Type:              "live",
-				ProviderSessionID: &sessID,
-				SupportsFeedback:  true,
-			},
-			CreatedAt: time.Now().UTC(),
-		}
-		interrupted, stopped := s.awaitScriptedRequest(scope, req, intCh, func(r *domain.RuntimeRequest, resp provider.RespondToRequestInput) {
+		req := newRuntimeRequest(input, &runID, &turnID, &sessID)
+		req.ID = cmp.Or(script.Approval.RequestID, domain.NewRuntimeRequestID())
+		req.ToolItemID = script.Approval.ToolItemID
+		req.Kind = cmp.Or(script.Approval.Kind, domain.RequestKindCommand)
+		req.Prompt = script.Approval.Prompt
+		req.Reason = script.Approval.Reason
+		req.Options = script.Approval.Options
+		if !s.awaitRequest(scope, req, intCh, emitInterrupted, func(r *domain.RuntimeRequest, resp provider.RespondToRequestInput) {
 			r.Decision, r.Feedback = resp.Decision, resp.Feedback
-		})
-		if interrupted {
-			emitInterrupted()
-			return
-		}
-		if stopped {
+		}) {
 			return
 		}
 	}
 
 	if script.Question != nil {
-		req := domain.RuntimeRequest{
-			ID:             cmp.Or(script.Question.RequestID, domain.NewRuntimeRequestID()),
-			ThreadID:       input.ThreadID,
-			RunID:          &runID,
-			NodeID:         input.RootNodeID,
-			ProviderTurnID: &turnID,
-			Kind:           domain.RequestKindUserInput,
-			Status:         domain.RuntimeRequestPending,
-			Questions:      script.Question.Questions,
-			ResponseCapability: domain.RuntimeRequestResponseCapability{
-				Type:              "live",
-				ProviderSessionID: &sessID,
-				SupportsFeedback:  true,
-			},
-			CreatedAt: time.Now().UTC(),
-		}
-		interrupted, stopped := s.awaitScriptedRequest(scope, req, intCh, func(r *domain.RuntimeRequest, resp provider.RespondToRequestInput) {
+		req := newRuntimeRequest(input, &runID, &turnID, &sessID)
+		req.ID = cmp.Or(script.Question.RequestID, domain.NewRuntimeRequestID())
+		req.Kind = domain.RequestKindUserInput
+		req.Questions = script.Question.Questions
+		if !s.awaitRequest(scope, req, intCh, emitInterrupted, func(r *domain.RuntimeRequest, resp provider.RespondToRequestInput) {
 			r.Answers = resp.Answers
-		})
-		if interrupted {
-			emitInterrupted()
-			return
-		}
-		if stopped {
+		}) {
 			return
 		}
 	}
@@ -869,21 +855,22 @@ func (s *Session) runTurn(
 		s.emit(evDone)
 	}
 
-	if script.ProposedPlan != "" {
+	emitPlan := func(plan domain.PlanArtifact) {
 		ev := scope.Event(provider.EventPlanUpdated)
-		ev.Plan = &domain.PlanArtifact{
-			ID: domain.NewPlanID(), ThreadID: input.ThreadID, RunID: &runID, NodeID: input.RootNodeID,
-			Kind: domain.PlanKindProposedPlan, Status: domain.PlanStatusDraft, Markdown: script.ProposedPlan,
-		}
+		ev.Plan = &plan
 		s.emit(ev)
 	}
+	if script.ProposedPlan != "" {
+		emitPlan(domain.PlanArtifact{
+			ID: domain.NewPlanID(), ThreadID: input.ThreadID, RunID: &runID, NodeID: input.RootNodeID,
+			Kind: domain.PlanKindProposedPlan, Status: domain.PlanStatusDraft, Markdown: script.ProposedPlan,
+		})
+	}
 	if len(script.TodoSteps) > 0 {
-		ev := scope.Event(provider.EventPlanUpdated)
-		ev.Plan = &domain.PlanArtifact{
+		emitPlan(domain.PlanArtifact{
 			ID: domain.NewPlanID(), ThreadID: input.ThreadID, RunID: &runID, NodeID: input.RootNodeID,
 			Kind: domain.PlanKindTodoList, Status: domain.PlanStatusActive, Steps: script.TodoSteps,
-		}
-		s.emit(ev)
+		})
 	}
 
 	var steeredText string

@@ -455,20 +455,20 @@ func (p elicitationParams) approvalOptions() []domain.ApprovalOption {
 	}
 
 	var options []domain.ApprovalOption
-	if p.buildResponse(domain.ApprovalAccept).Action == "accept" {
-		options = append(options, domain.ApprovalOption{Decision: domain.ApprovalAccept, Label: "Allow once"})
+	appendOption := func(decision domain.ApprovalDecision, label, fallback string) {
+		if p.buildResponse(decision).Action == "accept" {
+			options = append(options, domain.ApprovalOption{
+				Decision: decision,
+				Label:    cmp.Or(strings.TrimSpace(label), fallback),
+			})
+		}
 	}
-	if label, ok := persistLabels[domain.ApprovalAcceptForSession]; ok && p.buildResponse(domain.ApprovalAcceptForSession).Action == "accept" {
-		options = append(options, domain.ApprovalOption{
-			Decision: domain.ApprovalAcceptForSession,
-			Label:    cmp.Or(strings.TrimSpace(label), "Always allow this session"),
-		})
+	appendOption(domain.ApprovalAccept, "", "Allow once")
+	if label, ok := persistLabels[domain.ApprovalAcceptForSession]; ok {
+		appendOption(domain.ApprovalAcceptForSession, label, "Always allow this session")
 	}
-	if label, ok := persistLabels[domain.ApprovalAcceptAlways]; ok && p.buildResponse(domain.ApprovalAcceptAlways).Action == "accept" {
-		options = append(options, domain.ApprovalOption{
-			Decision: domain.ApprovalAcceptAlways,
-			Label:    cmp.Or(strings.TrimSpace(label), "Always allow"),
-		})
+	if label, ok := persistLabels[domain.ApprovalAcceptAlways]; ok {
+		appendOption(domain.ApprovalAcceptAlways, label, "Always allow")
 	}
 	if len(options) == 0 {
 		return nil

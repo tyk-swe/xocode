@@ -72,69 +72,61 @@ func (s *Store) DiffRefsMulti(
 	if len(repos) == 0 {
 		return nil, fmt.Errorf("%w: no repositories to diff", ErrNotGitRepo)
 	}
-	cfg := resolveDiffConfig(opts)
-	combined := &DiffResult{
-		FromRef: fromRef,
-		ToRef:   toRef,
-		Files:   []FileDiffStat{},
+	combined, err := reduceRepoDiffs(ctx, repos,
+		DiffResult{FromRef: fromRef, ToRef: toRef, Files: []FileDiffStat{}},
+		opts,
+		func(ctx context.Context, dir string, opts ...DiffOption) (*DiffResult, error) {
+			return s.DiffRefs(ctx, dir, fromRef, toRef, opts...)
+		},
+		"checkpoint diff", true)
+	if err != nil {
+		return nil, err
 	}
-	var patchBuilder strings.Builder
-	maxBytes := cfg.maxPatchBytes
-	if maxBytes <= 0 {
-		maxBytes = DefaultMaxPatchBytes
-	}
-
-	for _, repo := range repos {
-		repoOpts, include := filterDiffOptsForRepo(repo.Name, opts, cfg)
-		if !include {
-			continue
-		}
-		res, err := s.DiffRefs(ctx, repo.Dir, fromRef, toRef, repoOpts...)
-		if err != nil {
-			if errors.Is(err, ErrCheckpointNotFound) || errors.Is(err, ErrNotGitRepo) {
-				continue
-			}
-			return nil, fmt.Errorf("checkpoint diff repo %q: %w", repo.Name, err)
-		}
-		appendRepoDiffResult(combined, repo.Name, repo.Dir, res, &patchBuilder, maxBytes, cfg.skipPatch)
-	}
-
-	slices.SortFunc(combined.Files, func(a, b FileDiffStat) int { return cmp.Compare(a.Path, b.Path) })
-	if !cfg.skipPatch {
-		combined.Patch = patchBuilder.String()
-	}
-	return combined, nil
+	return &combined, nil
 }
 
 func UncommittedDiffMulti(ctx context.Context, repos []RepoTarget, opts ...DiffOption) (DiffResult, error) {
 	if len(repos) == 0 {
 		return DiffResult{}, fmt.Errorf("%w: no repositories to diff", ErrNotGitRepo)
 	}
+	return reduceRepoDiffs(ctx, repos,
+		DiffResult{FromRef: "HEAD", ToRef: "WORKING", Files: []FileDiffStat{}},
+		opts,
+		func(ctx context.Context, dir string, opts ...DiffOption) (*DiffResult, error) {
+			res, err := UncommittedDiff(ctx, dir, opts...)
+			return &res, err
+		},
+		"uncommitted diff", false)
+}
+
+func reduceRepoDiffs(
+	ctx context.Context,
+	repos []RepoTarget,
+	combined DiffResult,
+	opts []DiffOption,
+	diff func(context.Context, string, ...DiffOption) (*DiffResult, error),
+	label string,
+	skipNotFound bool,
+) (DiffResult, error) {
 	cfg := resolveDiffConfig(opts)
-	combined := DiffResult{
-		FromRef: "HEAD",
-		ToRef:   "WORKING",
-		Files:   []FileDiffStat{},
-	}
-	var patchBuilder strings.Builder
 	maxBytes := cfg.maxPatchBytes
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxPatchBytes
 	}
-
+	var patchBuilder strings.Builder
 	for _, repo := range repos {
 		repoOpts, include := filterDiffOptsForRepo(repo.Name, opts, cfg)
 		if !include {
 			continue
 		}
-		res, err := UncommittedDiff(ctx, repo.Dir, repoOpts...)
+		res, err := diff(ctx, repo.Dir, repoOpts...)
 		if err != nil {
-			if errors.Is(err, ErrNotGitRepo) {
+			if errors.Is(err, ErrNotGitRepo) || (skipNotFound && errors.Is(err, ErrCheckpointNotFound)) {
 				continue
 			}
-			return DiffResult{}, fmt.Errorf("uncommitted diff repo %q: %w", repo.Name, err)
+			return DiffResult{}, fmt.Errorf("%s repo %q: %w", label, repo.Name, err)
 		}
-		appendRepoDiffResult(&combined, repo.Name, repo.Dir, &res, &patchBuilder, maxBytes, cfg.skipPatch)
+		appendRepoDiffResult(&combined, repo.Name, repo.Dir, res, &patchBuilder, maxBytes, cfg.skipPatch)
 	}
 
 	slices.SortFunc(combined.Files, func(a, b FileDiffStat) int { return cmp.Compare(a.Path, b.Path) })
@@ -214,10 +206,6 @@ func (s *Store) DeleteRefsAfterMulti(ctx context.Context, repos []RepoTarget, th
 		deleted = append(deleted, removed...)
 	}
 	return deleted, nil
-}
-
-func (s *Store) DeleteThreadRefsMulti(ctx context.Context, repos []RepoTarget, threadID string) ([]string, error) {
-	return s.DeleteRefsAfterMulti(ctx, repos, threadID, -1)
 }
 
 func (s *Store) DeleteRedoRefMulti(ctx context.Context, repos []RepoTarget, threadID string) error {

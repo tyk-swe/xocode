@@ -382,10 +382,6 @@ type AttachmentRemover interface {
 	Remove(ids ...string) error
 }
 
-func collectProjectionAttachmentIDs(proj domain.ThreadProjection) []string {
-	return domain.ProjectionAttachmentIDs(proj)
-}
-
 func (e *Workspaces) RemoveUnreferencedAttachments(ctx context.Context, ids ...string) error {
 	if e.attachments == nil || len(ids) == 0 {
 		return nil
@@ -417,25 +413,25 @@ func (e *Workspaces) RemoveUnreferencedAttachments(ctx context.Context, ids ...s
 	return nil
 }
 
-func (w *Workspaces) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
-	if err := w.deleteThreadCheckpointRefs(ctx, eff.ThreadID); err != nil {
+func (e *Workspaces) handleThreadContentPurge(ctx context.Context, eff domain.OutboxEffect) error {
+	if err := e.deleteThreadCheckpointRefs(ctx, eff.ThreadID); err != nil {
 		return err
 	}
-	if err := w.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
+	if err := e.purgeDeletedThread(ctx, eff.ThreadID); err != nil {
 		return err
 	}
-	return w.store.TruncateWAL(ctx)
+	return e.store.TruncateWAL(ctx)
 }
 
-func (w *Workspaces) deleteThreadCheckpointRefs(ctx context.Context, threadID domain.ThreadID) error {
-	if w.checkpoints == nil {
+func (e *Workspaces) deleteThreadCheckpointRefs(ctx context.Context, threadID domain.ThreadID) error {
+	if e.checkpoints == nil {
 		return nil
 	}
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, threadID)
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok {
 		return err
 	}
-	project, _, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	project, _, err := e.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
 		return err
 	}
@@ -467,7 +463,7 @@ func (w *Workspaces) deleteThreadCheckpointRefs(ctx context.Context, threadID do
 			continue
 		}
 		seenRoots[key] = struct{}{}
-		if _, err := w.checkpoints.DeleteThreadRefs(ctx, dir, string(threadID)); err != nil &&
+		if _, err := e.checkpoints.DeleteThreadRefs(ctx, dir, string(threadID)); err != nil &&
 			!errors.Is(err, checkpoint.ErrNotGitRepo) && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -483,7 +479,7 @@ func (e *Workspaces) purgeDeletedThread(ctx context.Context, threadID domain.Thr
 	if err != nil || !ok || proj.Thread.DeletedAt == nil {
 		return err
 	}
-	if err := e.RemoveUnreferencedAttachments(ctx, collectProjectionAttachmentIDs(proj)...); err != nil {
+	if err := e.RemoveUnreferencedAttachments(ctx, domain.ProjectionAttachmentIDs(proj)...); err != nil {
 		return err
 	}
 	thread := domain.AppThread{
@@ -638,19 +634,19 @@ func EvaluateWorktreeCleanup(
 	return "", false
 }
 
-func (w *Workspaces) EnqueueWorktreeCleanup(ctx context.Context, threadID domain.ThreadID, protectDirty bool, reason string) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, threadID)
+func (e *Workspaces) EnqueueWorktreeCleanup(ctx context.Context, threadID domain.ThreadID, protectDirty bool, reason string) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, threadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || !proj.Thread.WorktreeOwned {
 		return err
 	}
 	if strings.TrimSpace(proj.Thread.WorktreePath) == "" && len(proj.Thread.RepoWorktrees) == 0 {
 		return nil
 	}
-	pending, err := w.store.Outbox().HasUnsettled(ctx, &threadID)
+	pending, err := e.store.Outbox().HasUnsettled(ctx, &threadID)
 	if err != nil || pending {
 		return err
 	}
-	if err := w.store.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
+	if err := e.store.Outbox().Enqueue(ctx, []domain.PendingOutboxEffect{{
 		CommandID: domain.NewCommandID(),
 		ThreadID:  threadID,
 		Request: domain.OutboxEffectRequest{
@@ -663,21 +659,21 @@ func (w *Workspaces) EnqueueWorktreeCleanup(ctx context.Context, threadID domain
 	}}); err != nil {
 		return err
 	}
-	if w.worker != nil {
-		w.worker.Wake()
+	if e.worker != nil {
+		e.worker.Wake()
 	}
 	return nil
 }
 
-func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok {
 		return err
 	}
 	if proj.Thread.DeletedAt == nil && busyReason(&proj) != "" {
 		return nil
 	}
-	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	project, found, err := e.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
 		return err
 	}
@@ -708,14 +704,14 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 		return nil
 	}
 
-	shells, err := w.store.Projections().ListShells(ctx, store.ThreadListFilter{
+	shells, err := e.store.Projections().ListShells(ctx, store.ThreadListFilter{
 		IncludeArchived:  true,
 		IncludeSubagents: true,
 	})
 	if err != nil {
 		return err
 	}
-	projects, err := w.store.Projects().List(ctx, false)
+	projects, err := e.store.Projects().List(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -787,7 +783,7 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 	}
 	if hasDirty {
 		for _, t := range targets {
-			release, ok := w.TryAcquireCacheReclaimLease(t.worktreePath)
+			release, ok := e.TryAcquireCacheReclaimLease(t.worktreePath)
 			if !ok {
 				continue
 			}
@@ -797,7 +793,7 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 		return nil
 	}
 
-	w.stopBackgroundProcesses(eff.ThreadID, false)
+	e.stopBackgroundProcesses(eff.ThreadID, false)
 	prunedRepos := make(map[string]struct{}, len(targets))
 	for _, t := range targets {
 		if err := checkpoint.RemoveWorktree(ctx, t.repoPath, t.worktreePath, !eff.Request.ProtectDirty); err != nil {
@@ -816,8 +812,8 @@ func (w *Workspaces) handleWorktreeCleanup(ctx context.Context, eff domain.Outbo
 		}
 	}
 	if proj.Thread.DeletedAt == nil {
-		cleanedAt := w.now()
-		_, err := w.amendLiveThread(ctx, eff.ThreadID, domain.CommandID("cmd_wt_cleaned_"+string(eff.ID)), domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
+		cleanedAt := e.now()
+		_, err := e.amendLiveThread(ctx, eff.ThreadID, domain.CommandID("cmd_wt_cleaned_"+string(eff.ID)), domain.CmdThreadMetadataUpdate, func(change *threadChange) error {
 			return change.emit(domain.EventThreadMetadataUpdated, ThreadMetadataUpdatedPayload{
 				ClearWorktree:     true,
 				WorktreeCleanedAt: &cleanedAt,

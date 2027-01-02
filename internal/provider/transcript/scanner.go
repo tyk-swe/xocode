@@ -93,6 +93,18 @@ type parsedTranscript struct {
 	BytesRead   int64
 }
 
+func (p *parsedTranscript) fillIdentity(sessionID, cwd, model string) {
+	if sessionID != "" && p.SessionID == "" {
+		p.SessionID = strings.TrimSpace(sessionID)
+	}
+	if cwd != "" && p.Cwd == "" {
+		p.Cwd = strings.TrimSpace(cwd)
+	}
+	if model != "" && p.Model == "" {
+		p.Model = strings.TrimSpace(model)
+	}
+}
+
 type candidateFile struct {
 	path    string
 	modTime time.Time

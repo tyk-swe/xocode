@@ -285,12 +285,11 @@ func TestChangesMadeWhileAScheduledTaskDispatchesAreKept(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SaveTask: %v", err)
 		}
-		claimed, skipped, err := sched.claim(ctx, task.ID, isDue, true)
-		if err == nil {
+		if _, _, err := sched.claim(ctx, task.ID, isDue, true); err == nil {
 			t.Fatal("claim before due time should fail")
 		}
 		sched.clock = func() time.Time { return t0.Add(time.Minute) }
-		claimed, skipped, err = sched.claim(ctx, task.ID, isDue, true)
+		claimed, skipped, err := sched.claim(ctx, task.ID, isDue, true)
 		if err != nil || skipped {
 			t.Fatalf("claim due task: skipped=%v err=%v", skipped, err)
 		}
@@ -506,6 +505,13 @@ func runCount(t *testing.T, h *testkit.ScenarioHarness, threadID domain.ThreadID
 	return len(proj.Runs)
 }
 
+func (s *Scheduler) tick(ctx context.Context) {
+	s.tickAsync(ctx)
+	s.workerWg.Wait()
+}
+
+func (s *Scheduler) waitWorkers() { s.workerWg.Wait() }
+
 func schedulerAt(h *testkit.ScenarioHarness, at time.Time, opts ...Option) *Scheduler {
 	s := New(h.Store, &h.Engine.Threads, &h.Engine.Runs, opts...)
 	s.clock = func() time.Time { return at }
@@ -696,7 +702,7 @@ func TestIdleCompactionWaitsForAQuietLargeSessionWithAWarmCache(t *testing.T) {
 		}
 	}
 	due := expiresAt.Add(-time.Minute)
-	if _, ok := idleCompactionDue(idle(), due); !ok {
+	if _, ok := idleCompactionDueWith(idle(), due, idleCompactionMinTokens, idleCompactionLead); !ok {
 		t.Fatal("a quiet large session with a warm cache was not due")
 	}
 
@@ -729,7 +735,7 @@ func TestIdleCompactionWaitsForAQuietLargeSessionWithAWarmCache(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			proj := idle()
 			tc.alter(&proj)
-			if _, ok := idleCompactionDue(proj, tc.now); ok {
+			if _, ok := idleCompactionDueWith(proj, tc.now, idleCompactionMinTokens, idleCompactionLead); ok {
 				t.Fatal("compacted a session that must be left alone")
 			}
 		})
@@ -971,11 +977,15 @@ func TestSnoozedThreadExcludedFromIdleCompactionAndUsageLimitRetry(t *testing.T)
 			Failure: &domain.ProviderFailure{Class: domain.FailureClassUsageLimit, ResetAt: &resetAt},
 		}},
 	}
-	if _, ok := usageLimitRetryDue(usageProj, now); ok {
+	usageLimitDue := func(p domain.ThreadProjection, at time.Time) (domain.Run, bool) {
+		run, resetAt, ok := usageLimitPending(p, at)
+		return run, ok && !resetAt.After(at)
+	}
+	if _, ok := usageLimitDue(usageProj, now); ok {
 		t.Fatal("snoozed thread must not trigger usage-limit continuation")
 	}
 	usageProj.Thread.SnoozedUntil = nil
-	if _, ok := usageLimitRetryDue(usageProj, now); !ok {
+	if _, ok := usageLimitDue(usageProj, now); !ok {
 		t.Fatal("unsnoozed thread should trigger usage-limit continuation")
 	}
 
@@ -1003,11 +1013,11 @@ func TestSnoozedThreadExcludedFromIdleCompactionAndUsageLimitRetry(t *testing.T)
 			CompletedAt:        &completedAt,
 		}},
 	}
-	if _, ok := idleCompactionDue(compactProj, now); ok {
+	if _, ok := idleCompactionDueWith(compactProj, now, idleCompactionMinTokens, idleCompactionLead); ok {
 		t.Fatal("snoozed thread must not trigger idle compaction")
 	}
 	compactProj.Thread.SnoozedUntil = nil
-	if _, ok := idleCompactionDue(compactProj, now); !ok {
+	if _, ok := idleCompactionDueWith(compactProj, now, idleCompactionMinTokens, idleCompactionLead); !ok {
 		t.Fatal("unsnoozed thread should trigger idle compaction")
 	}
 }

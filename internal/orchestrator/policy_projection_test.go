@@ -972,7 +972,7 @@ func TestProviderSwitchReplayPreservesHandoffAndQueuedRun(t *testing.T) {
 	cmd := domain.ProviderSwitchCommand{BaseCommand: domain.NewBaseCommand(id, domain.CmdProviderSwitch), ModelSelection: domain.ModelSelection{InstanceID: "target"}}
 	decide := func() CommandDecision {
 		change := newThreadChange(*staged.proj, cmd.CommandID, now)
-		_, err := p.DecideProviderSwitch(change, cmd, "source", caps, 512)
+		_, err := p.DecideProviderSwitchWithEndpoints(change, cmd, ProviderSwitchEndpoints{SourceInstanceID: "source", TargetCapabilities: caps}, 512)
 		check.NoError(t, err, "switch")
 		return change.result()
 	}
@@ -1537,12 +1537,12 @@ func TestAtomicProviderSwitchAdjustsModesAndRejectsInvalidWithoutMutation(t *tes
 	adjRuntime := domain.RuntimeModeAutoAcceptEdits
 	adjInteraction := domain.InteractionModeDefault
 	okChange := newThreadChange(base, domain.NewCommandID(), now)
-	_, err := p.DecideProviderSwitch(okChange, domain.ProviderSwitchCommand{
+	_, err := p.DecideProviderSwitchWithEndpoints(okChange, domain.ProviderSwitchCommand{
 		BaseCommand:     domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
 		ModelSelection:  domain.ModelSelection{InstanceID: "target", Model: "target-model"},
 		RuntimeMode:     &adjRuntime,
 		InteractionMode: &adjInteraction,
-	}, "source", targetCaps, 512)
+	}, ProviderSwitchEndpoints{SourceInstanceID: "source", TargetCapabilities: targetCaps}, 512)
 	check.NoError(t, err, "atomic mode-adjusted switch")
 	if okChange.proj.Thread.ProviderInstanceID != "target" ||
 		okChange.proj.Thread.RuntimeMode != domain.RuntimeModeAutoAcceptEdits ||
@@ -1552,12 +1552,12 @@ func TestAtomicProviderSwitchAdjustsModesAndRejectsInvalidWithoutMutation(t *tes
 
 	badRuntime := domain.RuntimeModeAuto
 	failChange := newThreadChange(base, domain.NewCommandID(), now)
-	_, err = p.DecideProviderSwitch(failChange, domain.ProviderSwitchCommand{
+	_, err = p.DecideProviderSwitchWithEndpoints(failChange, domain.ProviderSwitchCommand{
 		BaseCommand:     domain.NewBaseCommand(tid, domain.CmdProviderSwitch),
 		ModelSelection:  domain.ModelSelection{InstanceID: "target", Model: "target-model"},
 		RuntimeMode:     &badRuntime,
 		InteractionMode: &adjInteraction,
-	}, "source", targetCaps, 512)
+	}, ProviderSwitchEndpoints{SourceInstanceID: "source", TargetCapabilities: targetCaps}, 512)
 	if err == nil || !strings.Contains(err.Error(), "Auto") {
 		t.Fatalf("expected human-readable validation error for Auto mode, got %v", err)
 	}
@@ -1683,7 +1683,7 @@ func TestRuntimeRequestRespondAttachments(t *testing.T) {
 		if !strings.Contains(change.proj.Messages[0].Text, "screen.png") {
 			t.Fatalf("expected attachment filename in dispatched message text, got %q", change.proj.Messages[0].Text)
 		}
-		retained := collectProjectionAttachmentIDs(*change.proj)
+		retained := domain.ProjectionAttachmentIDs(*change.proj)
 		if !slices.Contains(retained, att1.ID) {
 			t.Fatalf("expected collectProjectionAttachmentIDs to retain %s, got %v", att1.ID, retained)
 		}
@@ -1730,7 +1730,7 @@ func TestRuntimeRequestRespondAttachments(t *testing.T) {
 		if !slices.Equal(change.effects[0].Request.AnswerAttachments["q1"], []string{att2.ID}) {
 			t.Fatalf("expected AnswerAttachments on OutboxEffectRequest, got %+v", change.effects[0].Request.AnswerAttachments)
 		}
-		if retained := collectProjectionAttachmentIDs(*change.proj); !slices.Contains(retained, att2.ID) {
+		if retained := domain.ProjectionAttachmentIDs(*change.proj); !slices.Contains(retained, att2.ID) {
 			t.Fatalf("expected RuntimeRequest attachment retained in projection, got %v", retained)
 		}
 	})

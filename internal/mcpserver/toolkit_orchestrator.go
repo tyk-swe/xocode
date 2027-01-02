@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,20 +179,23 @@ func (b *toolkitBuilder) targetInstance(instance domain.ProviderInstanceID, driv
 	return candidates[0], nil
 }
 
+func commandIDFor(parts ...string) domain.CommandID {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
+}
+
 func (b *toolkitBuilder) commandForRequest(thread domain.ThreadID, kind domain.CommandType, request string) domain.BaseCommand {
 	if request == "" {
 		return domain.NewBaseCommand(thread, kind)
 	}
-	sum := sha256.Sum256([]byte(strings.Join([]string{string(kind), string(b.scope.ThreadID), string(thread), request}, "\x00")))
-	return domain.BaseCommand{ThreadID: thread, Type: kind, CommandID: domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))}
+	return domain.BaseCommand{ThreadID: thread, Type: kind, CommandID: commandIDFor(string(kind), string(b.scope.ThreadID), string(thread), request)}
 }
 
 func delegateCommandID(thread domain.ThreadID, clientRequestID string) domain.CommandID {
 	if clientRequestID == "" {
 		return domain.NewCommandID()
 	}
-	sum := sha256.Sum256([]byte("delegate\x00" + string(thread) + "\x00" + clientRequestID))
-	return domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
+	return commandIDFor("delegate", string(thread), clientRequestID)
 }
 
 func inheritedMode(mode string) string {
@@ -199,6 +203,23 @@ func inheritedMode(mode string) string {
 		return ""
 	}
 	return mode
+}
+
+func clampMilliseconds(value, defaultVal, maxVal int) time.Duration {
+	return time.Duration(clampPositiveInt(value, defaultVal, maxVal)) * time.Millisecond
+}
+
+func (b *toolkitBuilder) assertThreadCeiling(ctx context.Context, tid domain.ThreadID) error {
+	_, err := b.callerCeiling(ctx, tid)
+	return err
+}
+
+func (b *toolkitBuilder) ceilingThread(ctx context.Context, requested string) (domain.ThreadID, error) {
+	tid, err := b.targetThreadID(requested)
+	if err != nil {
+		return "", err
+	}
+	return tid, b.assertThreadCeiling(ctx, tid)
 }
 
 func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateTaskInput) (delegateTaskResult, error) {
@@ -262,8 +283,7 @@ func (b *toolkitBuilder) handleDelegateTask(ctx context.Context, input delegateT
 	}
 	timedOut := false
 	if input.Mode == "wait" {
-		timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 30000, 45000)) * time.Millisecond
-		timedOut, err = b.backend.Engine.Delegation.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, timeout)
+		timedOut, err = b.backend.Engine.Delegation.WaitForDelegatedTask(ctx, b.scope.ThreadID, spawned.SubagentID, clampMilliseconds(input.TimeoutMs, 30000, 45000))
 		if err != nil {
 			return delegateTaskResult{}, mapOrchestratorError(err)
 		}
@@ -509,8 +529,7 @@ func (b *toolkitBuilder) handleCreateThreads(ctx context.Context, input createTh
 		}
 		cmdID := domain.NewCommandID()
 		if input.ClientRequestID != "" {
-			sum := sha256.Sum256([]byte(fmt.Sprintf("create_threads\x00%s\x00%s\x00%d", b.scope.ThreadID, input.ClientRequestID, i)))
-			cmdID = domain.CommandID("cmd_mcp_" + hex.EncodeToString(sum[:16]))
+			cmdID = commandIDFor("create_threads", string(b.scope.ThreadID), input.ClientRequestID, strconv.Itoa(i))
 		}
 		requests[i] = orchestrator.CreateThreadInput{
 			CommandID:       cmdID,
@@ -708,11 +727,8 @@ func (b *toolkitBuilder) handleThreadUpdate(ctx context.Context, input threadUpd
 	if input.Title != nil && regenerateTitle {
 		return threadUpdateOutput{}, fail(ErrCodeInvalidRequest, "set title or regenerateTitle, not both")
 	}
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return threadUpdateOutput{}, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return threadUpdateOutput{}, err
 	}
 	if regenerateTitle {
@@ -881,7 +897,7 @@ func (b *toolkitBuilder) handleThreadWait(ctx context.Context, input threadWaitI
 	res, err := b.backend.Engine.Threads.WaitForThread(ctx, orchestrator.ThreadWaitOptions{
 		ThreadID:                  tid,
 		RunID:                     domain.RunID(input.RunID),
-		Timeout:                   time.Duration(clampPositiveInt(input.TimeoutMs, 30000, 45000)) * time.Millisecond,
+		Timeout:                   clampMilliseconds(input.TimeoutMs, 30000, 45000),
 		UntilDelegatedWorkSettled: input.UntilDelegatedWorkSettled,
 		UntilOutput:               input.UntilOutput,
 	})
@@ -941,7 +957,7 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	if proj.Thread.Lineage.IsDelegatedTask() {
 		return threadInterruptOutput{}, fail(ErrCodeThreadNotInterruptible, "for a delegated child thread, use task_cancel")
 	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
+	if err := b.assertThreadCeiling(ctx, tid); err != nil {
 		return threadInterruptOutput{}, err
 	}
 	if input.Stop && (input.Force || input.RunID != "") {
@@ -983,25 +999,17 @@ func (b *toolkitBuilder) handleThreadInterrupt(ctx context.Context, input thread
 	if active == nil {
 		return threadInterruptOutput{ThreadID: tid, Status: "no_active_run"}, nil
 	}
-	runID := active.ID
+	runID, status := active.ID, "interrupt_requested"
 	if input.Force {
-		if _, err := b.backend.Engine.Dispatch(ctx, domain.RunForceStopCommand{
-			BaseCommand: command,
-			RunID:       runID,
-			Reason:      input.Reason,
-		}); err != nil {
-			return threadInterruptOutput{}, mapOrchestratorError(err)
-		}
-		return threadInterruptOutput{ThreadID: tid, RunID: &runID, Status: "force_stopped"}, nil
+		status = "force_stopped"
+		_, err = b.backend.Engine.Dispatch(ctx, domain.RunForceStopCommand{BaseCommand: command, RunID: runID, Reason: input.Reason})
+	} else {
+		_, err = b.backend.Engine.Dispatch(ctx, domain.RunInterruptCommand{BaseCommand: command, RunID: runID, Reason: input.Reason})
 	}
-	if _, err := b.backend.Engine.Dispatch(ctx, domain.RunInterruptCommand{
-		BaseCommand: command,
-		RunID:       runID,
-		Reason:      input.Reason,
-	}); err != nil {
+	if err != nil {
 		return threadInterruptOutput{}, mapOrchestratorError(err)
 	}
-	return threadInterruptOutput{ThreadID: tid, RunID: &runID, Status: "interrupt_requested"}, nil
+	return threadInterruptOutput{ThreadID: tid, RunID: &runID, Status: status}, nil
 }
 
 type backgroundWaitInput struct {

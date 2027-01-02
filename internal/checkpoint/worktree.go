@@ -340,7 +340,7 @@ func IsWorktreeDirty(ctx context.Context, worktreePath string) (WorktreeDirtySta
 		}
 		return WorktreeDirtyStatus{}, err
 	}
-	porcelain, err := inspectPorcelainV2(ctx, dirs.repoRoot, defaultCommandTimeout)
+	porcelain, err := inspectPorcelainV2(ctx, dirs.repoRoot)
 	if err != nil {
 		return WorktreeDirtyStatus{}, err
 	}
@@ -402,7 +402,7 @@ func inspectRepoUnpushed(ctx context.Context, repoRoot string, porcelain porcela
 		}
 		return n > 0, n, nil
 	}
-	base, err := detectBaseBranch(ctx, repoRoot, defaultCommandTimeout)
+	base, err := detectBaseBranch(ctx, repoRoot)
 	if err != nil {
 		return false, 0, err
 	}
@@ -514,7 +514,7 @@ func inspectSubmodules(ctx context.Context, repoRoot, relPrefix string, register
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint worktree: resolve submodule %s: %w", fullRel, err)
 		}
-		subPorcelain, err := inspectPorcelainV2(ctx, subDirs.repoRoot, defaultCommandTimeout)
+		subPorcelain, err := inspectPorcelainV2(ctx, subDirs.repoRoot)
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint worktree: status submodule %s: %w", fullRel, err)
 		}

@@ -61,6 +61,18 @@ func pullRequest(number int, branch, head string, state domain.PullRequestState)
 	}
 }
 
+func seedWatchedPR(t *testing.T, ctx context.Context, h *testkit.ScenarioHarness, threadID domain.ThreadID, link domain.ThreadLinkedPullRequest) {
+	t.Helper()
+	open := domain.PullRequestStateOpen
+	link.State = &open
+	if link.Watching == false {
+		link.Watching = true
+	}
+	if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, threadID, link); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWatcherLinksTheBranchPullRequestOfAWorktreeThreadAndKeepsItCurrent(t *testing.T) {
 	ctx := context.Background()
 	h := testkit.NewScenarioHarness(t)
@@ -219,13 +231,11 @@ func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t
 
 	t.Run("checks-only watch stays active until pending checks reach zero", func(t *testing.T) {
 		th := h.CreateThread("checks watch").Thread
-		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
-			Host: "github.com", Repository: "owner/repo", Number: 10, State: &open, HeadSHA: "sha1",
+		seedWatchedPR(t, ctx, h, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 10, HeadSHA: "sha1",
 			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 2, LastPolledAt: &now,
-			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
-		}); err != nil {
-			t.Fatal(err)
-		}
+			WatchUntil: domain.PullRequestWatchUntilChecks,
+		})
 		cur := pullRequest(10, "feat", "sha1", open)
 		cur.ChecksPending = 1
 		cur.ChecksFailed = []string{"lint"}
@@ -368,13 +378,11 @@ func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t
 
 	t.Run("repeated CI transitions, restarted watches, and failed-to-passed reruns on same SHA each notify", func(t *testing.T) {
 		th := h.CreateThread("repeated ci").Thread
-		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
-			Host: "github.com", Repository: "owner/repo", Number: 14, State: &open, HeadSHA: "sha1",
+		seedWatchedPR(t, ctx, h, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 14, HeadSHA: "sha1",
 			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
-			Watching: true, WatchUntil: domain.PullRequestWatchUntilMerged,
-		}); err != nil {
-			t.Fatal(err)
-		}
+			WatchUntil: domain.PullRequestWatchUntilMerged,
+		})
 		cur := pullRequest(14, "feat", "sha1", open)
 		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
 			return []PullRequestReadResult{cur}
@@ -470,13 +478,11 @@ func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t
 
 	t.Run("failed SendMessage leaves snapshot intact for retry on next poll", func(t *testing.T) {
 		th := h.CreateThread("retry watch").Thread
-		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
-			Host: "github.com", Repository: "owner/repo", Number: 12, State: &open, HeadSHA: "sha1",
+		seedWatchedPR(t, ctx, h, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 12, HeadSHA: "sha1",
 			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
-			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
-		}); err != nil {
-			t.Fatal(err)
-		}
+			WatchUntil: domain.PullRequestWatchUntilChecks,
+		})
 		if _, err := h.Engine.Dispatch(ctx, domain.ThreadArchiveCommand{
 			BaseCommand: domain.NewBaseCommand(th.ID, domain.CmdThreadArchive),
 		}); err != nil {
@@ -511,13 +517,11 @@ func TestWatcherRetriesFailedDispatchAndTracksRemarksPendingChecksAndRateLimit(t
 	})
 
 	t.Run("rate-limited host respects cooldown and records LastRateLimitedAt", func(t *testing.T) {
-		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, thread.ID, domain.ThreadLinkedPullRequest{
-			Host: "bitbucket.org", Repository: "team/web", Number: 13, State: &open, HeadSHA: "sha1",
+		seedWatchedPR(t, ctx, h, thread.ID, domain.ThreadLinkedPullRequest{
+			Host: "bitbucket.org", Repository: "team/web", Number: 13, HeadSHA: "sha1",
 			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
-			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
-		}); err != nil {
-			t.Fatal(err)
-		}
+			WatchUntil: domain.PullRequestWatchUntilChecks,
+		})
 		polls := 0
 		clockNow := now
 		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequestsWithErr{read: func(batch PullRequestBatch) ([]PullRequestReadResult, error) {
@@ -742,13 +746,11 @@ func TestWatcherTracksAwaitingApprovalSeparatelyFromFailuresAndKeepsChecksWatchA
 
 	t.Run("deduplicates awaiting-approval notices and finishes checks watch only after approval completes", func(t *testing.T) {
 		th := h.CreateThread("approval gate watch").Thread
-		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
-			Host: "github.com", Repository: "owner/repo", Number: 30, State: &open, HeadSHA: "sha30",
+		seedWatchedPR(t, ctx, h, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 30, HeadSHA: "sha30",
 			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 1, LastPolledAt: &now,
-			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
-		}); err != nil {
-			t.Fatal(err)
-		}
+			WatchUntil: domain.PullRequestWatchUntilChecks,
+		})
 		cur := pullRequest(30, "feat-gate", "sha30", open)
 		cur.ChecksAwaitingApproval = []string{"deploy-staging"}
 		watcher := NewWatcher(h.Store, &h.Engine.Threads, &h.Engine.Runs, fakePullRequests{read: func(PullRequestBatch) []PullRequestReadResult {
@@ -809,13 +811,11 @@ func TestWatcherTracksAwaitingApprovalSeparatelyFromFailuresAndKeepsChecksWatchA
 
 	t.Run("mixed failure and awaiting approval prioritizes failed state while keeping checks watch active", func(t *testing.T) {
 		th := h.CreateThread("mixed failure and approval").Thread
-		if err := h.Store.ThreadLinks().UpsertPullRequest(ctx, th.ID, domain.ThreadLinkedPullRequest{
-			Host: "github.com", Repository: "owner/repo", Number: 31, State: &open, HeadSHA: "sha31",
+		seedWatchedPR(t, ctx, h, th.ID, domain.ThreadLinkedPullRequest{
+			Host: "github.com", Repository: "owner/repo", Number: 31, HeadSHA: "sha31",
 			LastChecks: domain.PullRequestChecksPending, LastChecksPending: 2, LastPolledAt: &now,
-			Watching: true, WatchUntil: domain.PullRequestWatchUntilChecks,
-		}); err != nil {
-			t.Fatal(err)
-		}
+			WatchUntil: domain.PullRequestWatchUntilChecks,
+		})
 		cur := pullRequest(31, "feat-mixed", "sha31", open)
 		cur.ChecksFailed = []string{"unit"}
 		cur.ChecksAwaitingApproval = []string{"deploy-prod"}

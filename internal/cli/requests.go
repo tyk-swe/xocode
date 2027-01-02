@@ -394,12 +394,6 @@ func fetchThreadsConcurrently(
 		return nil
 	}
 	results := make([]*domain.ThreadProjection, len(threadIDs))
-	if len(threadIDs) == 1 {
-		if proj, ok, err := a.GetThread(ctx, threadIDs[0]); err == nil && ok {
-			results[0] = &proj
-		}
-		return results
-	}
 	workers := min(maxConcurrentGetThread, len(threadIDs))
 	jobs := make(chan int, len(threadIDs))
 	for i := range threadIDs {

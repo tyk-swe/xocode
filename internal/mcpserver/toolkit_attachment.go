@@ -111,8 +111,7 @@ type discardUploadInput struct {
 }
 
 func (b *toolkitBuilder) handleAttachmentDiscard(_ context.Context, input discardUploadInput) (map[string]any, error) {
-	discarded := b.uploads.discard(b.scope.ThreadID, input.AttachmentID)
-	return map[string]any{"discarded": discarded}, nil
+	return map[string]any{"discarded": b.uploads.discard(b.scope.ThreadID, input.AttachmentID)}, nil
 }
 
 type sendAttachmentsInput struct {
@@ -183,11 +182,11 @@ func withUploads[T any](ctx context.Context, b *toolkitBuilder, commandID domain
 		return dispatch(files)
 	})
 	for _, up := range uploads {
-		if err != nil {
-			b.uploads.restore(up)
-		} else {
+		if err == nil {
 			up.remove()
+			continue
 		}
+		b.uploads.restore(up)
 	}
 	return result, err
 }

@@ -137,43 +137,16 @@ func (c *linearClient) teamDetailFor(ctx context.Context, teamKey string) (linea
 		return linearTeam{}, nil, fmt.Errorf("no Linear team has the key %s, or this API key cannot see it", teamKey)
 	}
 	team := data.Teams.Nodes[0]
-	labels, err := c.drainLinearConnection(ctx, team.Labels, func(after string) (linearNamedConnection, error) {
-		var next struct {
-			Team *struct {
-				Labels linearNamedConnection `json:"labels"`
-			} `json:"team"`
-		}
-		err := c.query(ctx, `query XoTeamLabels($id: String!, $after: String!) { team(id: $id) { labels(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { id name } } } }`,
-			map[string]any{"id": team.ID, "after": after}, &next)
-		if err != nil || next.Team == nil {
-			return linearNamedConnection{}, err
-		}
-		return next.Team.Labels, nil
-	})
+	var err error
+	team.Labels.Nodes, err = c.teamConnection(ctx, team.Labels, team.ID, "labels", `query XoTeamLabels($id: String!, $after: String!) { team(id: $id) { labels(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { id name } } } }`)
 	if err != nil {
 		return linearTeam{}, nil, err
 	}
-	team.Labels.Nodes = labels
-
-	members, err := c.drainLinearConnection(ctx, team.Members, func(after string) (linearNamedConnection, error) {
-		var next struct {
-			Team *struct {
-				Members linearNamedConnection `json:"members"`
-			} `json:"team"`
-		}
-		err := c.query(ctx, `query XoTeamMembers($id: String!, $after: String!) { team(id: $id) { members(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { id name displayName email } } } }`,
-			map[string]any{"id": team.ID, "after": after}, &next)
-		if err != nil || next.Team == nil {
-			return linearNamedConnection{}, err
-		}
-		return next.Team.Members, nil
-	})
+	team.Members.Nodes, err = c.teamConnection(ctx, team.Members, team.ID, "members", `query XoTeamMembers($id: String!, $after: String!) { team(id: $id) { members(first: 250, after: $after) { pageInfo { hasNextPage endCursor } nodes { id name displayName email } } } }`)
 	if err != nil {
 		return linearTeam{}, nil, err
 	}
-	team.Members.Nodes = members
-
-	workspaceLabels, err := c.drainLinearConnection(ctx, data.IssueLabels, func(after string) (linearNamedConnection, error) {
+	workspaceLabels, err := drainLinearConnection(data.IssueLabels, func(after string) (linearNamedConnection, error) {
 		var next struct {
 			IssueLabels linearNamedConnection `json:"issueLabels"`
 		}
@@ -187,7 +160,19 @@ func (c *linearClient) teamDetailFor(ctx context.Context, teamKey string) (linea
 	return team, workspaceLabels, nil
 }
 
-func (c *linearClient) drainLinearConnection(ctx context.Context, first linearNamedConnection, fetch func(after string) (linearNamedConnection, error)) ([]linearNamed, error) {
+func (c *linearClient) teamConnection(ctx context.Context, first linearNamedConnection, teamID, field, gql string) ([]linearNamed, error) {
+	return drainLinearConnection(first, func(after string) (linearNamedConnection, error) {
+		var next struct {
+			Team map[string]linearNamedConnection `json:"team"`
+		}
+		if err := c.query(ctx, gql, map[string]any{"id": teamID, "after": after}, &next); err != nil {
+			return linearNamedConnection{}, err
+		}
+		return next.Team[field], nil
+	})
+}
+
+func drainLinearConnection(first linearNamedConnection, fetch func(after string) (linearNamedConnection, error)) ([]linearNamed, error) {
 	all := slices.Clone(first.Nodes)
 	page := first.PageInfo
 	for cursor := ""; page.HasNextPage; {

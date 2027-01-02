@@ -111,7 +111,6 @@ func ReadDiffFileContents(ctx context.Context, workdir, ref, filePath string) (D
 		args:           []string{"--no-optional-locks", "cat-file", "blob", trimmedRef + ":" + relPath},
 		timeout:        defaultCommandTimeout,
 		maxStdoutBytes: DefaultMaxDiffFileBytes + 1,
-		truncateStdout: true,
 	})
 	if err != nil {
 		if errors.Is(err, ErrTimeout) || errors.Is(err, context.Canceled) {
@@ -593,7 +592,6 @@ func executeGitDiff(
 			env:            env,
 			timeout:        timeout,
 			maxStdoutBytes: maxBytes + 1,
-			truncateStdout: true,
 		})
 		if err != nil {
 			return DiffResult{}, err
@@ -705,7 +703,6 @@ func readUTF16Blob(ctx context.Context, repoRoot, opPrefix string, env map[strin
 		env:            env,
 		timeout:        timeout,
 		maxStdoutBytes: DefaultMaxDiffFileBytes + 1,
-		truncateStdout: true,
 	})
 	if err != nil {
 		if isContextError(err) {

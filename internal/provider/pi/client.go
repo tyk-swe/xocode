@@ -134,10 +134,6 @@ func (c *rpcClient) Send(ctx context.Context, v any) error {
 	return c.proc.WriteJSON(ctx, v)
 }
 
-func (c *rpcClient) Done() <-chan struct{} {
-	return c.proc.Done()
-}
-
 func (c *rpcClient) Close() error {
 	return c.proc.Close()
 }

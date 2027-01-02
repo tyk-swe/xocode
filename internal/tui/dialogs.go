@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"math/bits"
 	"slices"
 
 	tea "charm.land/bubbletea/v2"
@@ -90,153 +91,17 @@ const (
 	domainTerminals
 )
 
-type dialogVersions struct {
-	threadProj     uint64
-	threads        uint64
-	providers      uint64
-	workflows      uint64
-	search         uint64
-	workspaceFiles uint64
-	theme          uint64
-	diff           uint64
-	connect        uint64
-	doctor         uint64
-	usage          uint64
-	status         uint64
-	errors         uint64
-	exec           uint64
-	mcp            uint64
-	permissions    uint64
-	login          uint64
-	history        uint64
-	recovery       uint64
-	terminals      uint64
-}
-
 func (m *Model) bumpDomain(domains dialogDomain) {
-	if domains&domainThreadProj != 0 {
-		m.dialogVer.threadProj++
-	}
-	if domains&domainThreads != 0 {
-		m.dialogVer.threads++
-	}
-	if domains&domainProviders != 0 {
-		m.dialogVer.providers++
-	}
-	if domains&domainWorkflows != 0 {
-		m.dialogVer.workflows++
-	}
-	if domains&domainSearch != 0 {
-		m.dialogVer.search++
-	}
-	if domains&domainWorkspaceFiles != 0 {
-		m.dialogVer.workspaceFiles++
-	}
-	if domains&domainTheme != 0 {
-		m.dialogVer.theme++
-	}
-	if domains&domainDiff != 0 {
-		m.dialogVer.diff++
-	}
-	if domains&domainConnect != 0 {
-		m.dialogVer.connect++
-	}
-	if domains&domainDoctor != 0 {
-		m.dialogVer.doctor++
-	}
-	if domains&domainUsage != 0 {
-		m.dialogVer.usage++
-	}
-	if domains&domainStatus != 0 {
-		m.dialogVer.status++
-	}
-	if domains&domainErrors != 0 {
-		m.dialogVer.errors++
-	}
-	if domains&domainExec != 0 {
-		m.dialogVer.exec++
-	}
-	if domains&domainMCP != 0 {
-		m.dialogVer.mcp++
-	}
-	if domains&domainPermissions != 0 {
-		m.dialogVer.permissions++
-	}
-	if domains&domainLogin != 0 {
-		m.dialogVer.login++
-	}
-	if domains&domainHistory != 0 {
-		m.dialogVer.history++
-	}
-	if domains&domainRecovery != 0 {
-		m.dialogVer.recovery++
-	}
-	if domains&domainTerminals != 0 {
-		m.dialogVer.terminals++
+	for d := domains; d != 0; d &= d - 1 {
+		m.dialogVer[bits.TrailingZeros32(uint32(d))]++
 	}
 }
 
-func (m Model) domainSnapshot(domains dialogDomain) dialogVersions {
-	var snap dialogVersions
-	if domains&domainThreadProj != 0 {
-		snap.threadProj = m.dialogVer.threadProj
-	}
-	if domains&domainThreads != 0 {
-		snap.threads = m.dialogVer.threads
-	}
-	if domains&domainProviders != 0 {
-		snap.providers = m.dialogVer.providers
-	}
-	if domains&domainWorkflows != 0 {
-		snap.workflows = m.dialogVer.workflows
-	}
-	if domains&domainSearch != 0 {
-		snap.search = m.dialogVer.search
-	}
-	if domains&domainWorkspaceFiles != 0 {
-		snap.workspaceFiles = m.dialogVer.workspaceFiles
-	}
-	if domains&domainTheme != 0 {
-		snap.theme = m.dialogVer.theme
-	}
-	if domains&domainDiff != 0 {
-		snap.diff = m.dialogVer.diff
-	}
-	if domains&domainConnect != 0 {
-		snap.connect = m.dialogVer.connect
-	}
-	if domains&domainDoctor != 0 {
-		snap.doctor = m.dialogVer.doctor
-	}
-	if domains&domainUsage != 0 {
-		snap.usage = m.dialogVer.usage
-	}
-	if domains&domainStatus != 0 {
-		snap.status = m.dialogVer.status
-	}
-	if domains&domainErrors != 0 {
-		snap.errors = m.dialogVer.errors
-	}
-	if domains&domainExec != 0 {
-		snap.exec = m.dialogVer.exec
-	}
-	if domains&domainMCP != 0 {
-		snap.mcp = m.dialogVer.mcp
-	}
-	if domains&domainPermissions != 0 {
-		snap.permissions = m.dialogVer.permissions
-	}
-	if domains&domainLogin != 0 {
-		snap.login = m.dialogVer.login
-	}
-	if domains&domainHistory != 0 {
-		snap.history = m.dialogVer.history
-	}
-	if domains&domainRecovery != 0 {
-		snap.recovery = m.dialogVer.recovery
-	}
-	if domains&domainTerminals != 0 {
-		snap.terminals = m.dialogVer.terminals
+func (m Model) domainSnapshot(domains dialogDomain) [32]uint64 {
+	var snap [32]uint64
+	for d := domains; d != 0; d &= d - 1 {
+		bit := bits.TrailingZeros32(uint32(d))
+		snap[bit] = m.dialogVer[bit]
 	}
 	return snap
 }
@@ -251,42 +116,43 @@ type listSource struct {
 	domains         dialogDomain
 	key             func(Model) any
 	items           func(Model) []dialog.Item[intent]
-	typed           func(Model, string) []dialog.Item[intent]
-	note            func(Model) string
-	empty           string
-	tabs            func(Model) ([]dialog.Tab, string)
-	actions         func(Model) []dialog.Action[intent]
+
+	typed   func(Model, string) []dialog.Item[intent]
+	note    func(Model) string
+	empty   string
+	tabs    func(Model) ([]dialog.Tab, string)
+	actions func(Model) []dialog.Action[intent]
 }
 
-func (s listSource) gated() bool {
-	return s.domains != domainNone || s.key != nil
-}
-
-func (s listSource) evalKey(m Model) any {
-	if s.key == nil {
+func evalDialogKey(key func(Model) any, m Model) any {
+	if key == nil {
 		return nil
 	}
-	return s.key(m)
+	return key(m)
+}
+
+func dialogNeedsSync(m Model, domains dialogDomain, key func(Model) any, synced bool, lastDomains [32]uint64, lastKey any) bool {
+	if (domains == domainNone && key == nil) || !synced {
+		return true
+	}
+	return m.domainSnapshot(domains) != lastDomains || evalDialogKey(key, m) != lastKey
 }
 
 type listDialog struct {
 	dialog.Select[intent]
 	source      listSource
 	synced      bool
-	lastDomains dialogVersions
+	lastDomains [32]uint64
 	lastKey     any
 }
 
 func (l listDialog) needsSync(m Model) bool {
-	if !l.source.gated() || !l.synced {
-		return true
-	}
-	return m.domainSnapshot(l.source.domains) != l.lastDomains || l.source.evalKey(m) != l.lastKey
+	return dialogNeedsSync(m, l.source.domains, l.source.key, l.synced, l.lastDomains, l.lastKey)
 }
 
 func (l listDialog) sync(m Model) listDialog {
 	domains := m.domainSnapshot(l.source.domains)
-	key := l.source.evalKey(m)
+	key := evalDialogKey(l.source.key, m)
 	snap := m
 	snap.dialogs = nil
 	if typed := l.source.typed; typed != nil {
@@ -330,7 +196,7 @@ func (m Model) openList(title string, width int, source listSource, actions ...d
 
 func (m Model) openListWithItems(title string, width int, source listSource, items []dialog.Item[intent], actions ...dialog.Action[intent]) (Model, tea.Cmd) {
 	domains := m.domainSnapshot(source.domains)
-	key := source.evalKey(m)
+	key := evalDialogKey(source.key, m)
 	snap := m
 	snap.dialogs = nil
 	cfg := dialog.SelectConfig[intent]{
@@ -373,31 +239,17 @@ type textDialog struct {
 	body        func(Model, int) []string
 	onClose     func(Model) Model
 	synced      bool
-	lastDomains dialogVersions
+	lastDomains [32]uint64
 	lastKey     any
 }
 
-func (t textDialog) gated() bool {
-	return t.domains != domainNone || t.key != nil
-}
-
-func (t textDialog) evalKey(m Model) any {
-	if t.key == nil {
-		return nil
-	}
-	return t.key(m)
-}
-
 func (t textDialog) needsSync(m Model) bool {
-	if !t.gated() || !t.synced {
-		return true
-	}
-	return m.domainSnapshot(t.domains) != t.lastDomains || t.evalKey(m) != t.lastKey
+	return dialogNeedsSync(m, t.domains, t.key, t.synced, t.lastDomains, t.lastKey)
 }
 
 func (t textDialog) sync(m Model) textDialog {
 	domains := m.domainSnapshot(t.domains)
-	key := t.evalKey(m)
+	key := evalDialogKey(t.key, m)
 	snap := m
 	snap.dialogs = nil
 	body := t.body
@@ -422,7 +274,7 @@ func (t textDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[inten
 }
 
 func (m Model) openText(title string, width int, body func(Model, int) []string, actions ...dialog.Action[intent]) Model {
-	return m.openTextWithClose(title, width, body, nil, actions...)
+	return m.openTextFull(title, width, domainTheme, nil, body, nil, actions...)
 }
 
 func (m Model) openTextWithDomains(title string, width int, domains dialogDomain, body func(Model, int) []string, actions ...dialog.Action[intent]) Model {
@@ -431,10 +283,6 @@ func (m Model) openTextWithDomains(title string, width int, domains dialogDomain
 
 func (m Model) openTextWithKey(title string, width int, domains dialogDomain, key func(Model) any, body func(Model, int) []string, actions ...dialog.Action[intent]) Model {
 	return m.openTextFull(title, width, domains, key, body, nil, actions...)
-}
-
-func (m Model) openTextWithClose(title string, width int, body func(Model, int) []string, onClose func(Model) Model, actions ...dialog.Action[intent]) Model {
-	return m.openTextFull(title, width, domainTheme, nil, body, onClose, actions...)
 }
 
 func (m Model) openTextWithCloseDomains(title string, width int, domains dialogDomain, body func(Model, int) []string, onClose func(Model) Model, actions ...dialog.Action[intent]) Model {

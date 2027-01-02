@@ -12,7 +12,7 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-func (w *Checkpoints) resolveThreadRepos(ctx context.Context, proj domain.ThreadProjection) ([]checkpoint.RepoTarget, bool, error) {
+func (e *Checkpoints) resolveThreadRepos(ctx context.Context, proj domain.ThreadProjection) ([]checkpoint.RepoTarget, bool, error) {
 	if len(proj.Thread.RepoWorktrees) > 0 {
 		targets := make([]checkpoint.RepoTarget, 0, len(proj.Thread.RepoWorktrees))
 		for _, rw := range proj.Thread.RepoWorktrees {
@@ -30,7 +30,7 @@ func (w *Checkpoints) resolveThreadRepos(ctx context.Context, proj domain.Thread
 	if proj.Thread.ProjectID == "" {
 		return nil, false, nil
 	}
-	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	project, found, err := e.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil || !found {
 		return nil, false, err
 	}
@@ -51,8 +51,8 @@ func (w *Checkpoints) resolveThreadRepos(ctx context.Context, proj domain.Thread
 	return targets, true, nil
 }
 
-func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.ThreadProjection, cwd string, scope domain.CheckpointScope) (domain.ThreadProjection, error) {
-	if w.disableCheckpoints || w.checkpoints == nil || hasBaselineCheckpoint(&proj, scope.ID) {
+func (e *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.ThreadProjection, cwd string, scope domain.CheckpointScope) (domain.ThreadProjection, error) {
+	if e.disableCheckpoints || e.checkpoints == nil || hasBaselineCheckpoint(&proj, scope.ID) {
 		return proj, nil
 	}
 	hadStaleBaseline := slices.ContainsFunc(proj.Checkpoints, func(cp domain.Checkpoint) bool {
@@ -61,49 +61,17 @@ func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.
 	zero := 0
 	cmdID := domain.CommandID(fmt.Sprintf("cmd_cp_baseline_%s_%s", proj.Thread.ID, scope.ID))
 
-	if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
-		captured, err := w.checkpoints.CaptureMulti(ctx, repos, string(proj.Thread.ID), 0, "", !hadStaleBaseline)
+	if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+		captured, err := e.checkpoints.CaptureMulti(ctx, repos, string(proj.Thread.ID), 0, "", !hadStaleBaseline)
 		if err != nil || len(captured) == 0 {
 			if errors.Is(err, checkpoint.ErrNotGitRepo) {
 				return proj, nil
 			}
-			_, _ = w.dispatch(context.WithoutCancel(ctx), domain.CheckpointCaptureCompleteCommand{
-				BaseCommand: domain.BaseCommand{
-					CommandID: cmdID,
-					ThreadID:  proj.Thread.ID,
-					Type:      domain.CmdCheckpointCaptureComplete,
-				},
-				Checkpoint: domain.Checkpoint{
-					ID:                 domain.NewCheckpointID(),
-					ThreadID:           proj.Thread.ID,
-					ScopeID:            scope.ID,
-					NodeID:             scope.NodeID,
-					OrdinalWithinScope: 0,
-					AppRunOrdinal:      &zero,
-					Status:             domain.CheckpointStatusError,
-					CapturedAt:         w.now(),
-				},
-				Scope: &scope,
-			})
-			if updated, reqErr := w.requireThread(ctx, proj.Thread.ID); reqErr == nil {
-				return updated, nil
-			}
-			return proj, nil
+			return e.recordBaselineCaptureError(ctx, cmdID, proj, scope, zero)
 		}
 		ref, _ := checkpoint.RefName(string(proj.Thread.ID), 0)
-		repoCommits := make(map[string]string, len(captured))
-		var firstOID string
-		capturedAt := w.now()
-		for _, r := range repos {
-			if cp := captured[r.Name]; cp != nil {
-				repoCommits[r.Name] = cp.CommitOID
-				if firstOID == "" {
-					firstOID = cp.CommitOID
-					capturedAt = cp.CapturedAt
-				}
-			}
-		}
-		_, err = w.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
+		repoCommits, firstOID, capturedAt := collectRepoCommits(repos, captured, e.now())
+		_, err = e.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: cmdID,
 				ThreadID:  proj.Thread.ID,
@@ -127,10 +95,10 @@ func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.
 		if err != nil {
 			return domain.ThreadProjection{}, err
 		}
-		return w.requireThread(ctx, proj.Thread.ID)
+		return e.requireThread(ctx, proj.Thread.ID)
 	}
 
-	baseCP, err := w.checkpoints.Capture(ctx, checkpoint.CaptureOptions{
+	baseCP, err := e.checkpoints.Capture(ctx, checkpoint.CaptureOptions{
 		RepoDir:      cwd,
 		ThreadID:     string(proj.Thread.ID),
 		Ordinal:      0,
@@ -140,30 +108,9 @@ func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.
 		if errors.Is(err, checkpoint.ErrNotGitRepo) {
 			return proj, nil
 		}
-		_, _ = w.dispatch(context.WithoutCancel(ctx), domain.CheckpointCaptureCompleteCommand{
-			BaseCommand: domain.BaseCommand{
-				CommandID: cmdID,
-				ThreadID:  proj.Thread.ID,
-				Type:      domain.CmdCheckpointCaptureComplete,
-			},
-			Checkpoint: domain.Checkpoint{
-				ID:                 domain.NewCheckpointID(),
-				ThreadID:           proj.Thread.ID,
-				ScopeID:            scope.ID,
-				NodeID:             scope.NodeID,
-				OrdinalWithinScope: 0,
-				AppRunOrdinal:      &zero,
-				Status:             domain.CheckpointStatusError,
-				CapturedAt:         w.now(),
-			},
-			Scope: &scope,
-		})
-		if updated, reqErr := w.requireThread(ctx, proj.Thread.ID); reqErr == nil {
-			return updated, nil
-		}
-		return proj, nil
+		return e.recordBaselineCaptureError(ctx, cmdID, proj, scope, zero)
 	}
-	_, err = w.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
+	_, err = e.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
 		BaseCommand: domain.BaseCommand{
 			CommandID: cmdID,
 			ThreadID:  proj.Thread.ID,
@@ -186,20 +133,61 @@ func (w *Checkpoints) ensureBaselineCheckpoint(ctx context.Context, proj domain.
 	if err != nil {
 		return domain.ThreadProjection{}, err
 	}
-	return w.requireThread(ctx, proj.Thread.ID)
+	return e.requireThread(ctx, proj.Thread.ID)
 }
 
-func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Checkpoints) recordBaselineCaptureError(ctx context.Context, cmdID domain.CommandID, proj domain.ThreadProjection, scope domain.CheckpointScope, zero int) (domain.ThreadProjection, error) {
+	_, _ = e.dispatch(context.WithoutCancel(ctx), domain.CheckpointCaptureCompleteCommand{
+		BaseCommand: domain.BaseCommand{
+			CommandID: cmdID,
+			ThreadID:  proj.Thread.ID,
+			Type:      domain.CmdCheckpointCaptureComplete,
+		},
+		Checkpoint: domain.Checkpoint{
+			ID:                 domain.NewCheckpointID(),
+			ThreadID:           proj.Thread.ID,
+			ScopeID:            scope.ID,
+			NodeID:             scope.NodeID,
+			OrdinalWithinScope: 0,
+			AppRunOrdinal:      &zero,
+			Status:             domain.CheckpointStatusError,
+			CapturedAt:         e.now(),
+		},
+		Scope: &scope,
+	})
+	if updated, reqErr := e.requireThread(ctx, proj.Thread.ID); reqErr == nil {
+		return updated, nil
+	}
+	return proj, nil
+}
+
+func collectRepoCommits(repos []checkpoint.RepoTarget, captured map[string]*checkpoint.Checkpoint, now time.Time) (map[string]string, string, time.Time) {
+	repoCommits := make(map[string]string, len(captured))
+	var firstOID string
+	capturedAt := now
+	for _, r := range repos {
+		if cp := captured[r.Name]; cp != nil {
+			repoCommits[r.Name] = cp.CommitOID
+			if firstOID == "" {
+				firstOID = cp.CommitOID
+				capturedAt = cp.CapturedAt
+			}
+		}
+	}
+	return repoCommits, firstOID, capturedAt
+}
+
+func (e *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return err
 	}
 
-	scope := ensureDefaultScope(&proj, cwd, w.now())
+	scope := ensureDefaultScope(&proj, cwd, e.now())
 	var run *domain.Run
 	if eff.Request.RunID != nil {
 		run = findRun(&proj, *eff.Request.RunID)
@@ -209,7 +197,7 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 	parentCPID := latestReadyCheckpointID(&proj)
 	cmdID := domain.CommandID(fmt.Sprintf("cmd_cp_complete_%s", eff.ID))
 	complete := func(cp domain.Checkpoint) error {
-		_, err := w.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
+		_, err := e.dispatch(ctx, domain.CheckpointCaptureCompleteCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: cmdID,
 				ThreadID:  proj.Thread.ID,
@@ -221,16 +209,13 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 		return err
 	}
 
-	if w.disableCheckpoints || w.checkpoints == nil {
-		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, domain.CheckpointStatusMissing, w.now()))
+	if e.disableCheckpoints || e.checkpoints == nil {
+		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, domain.CheckpointStatusMissing, e.now()))
 	}
 
-	nodeID := scope.NodeID
-	if run != nil && run.RootNodeID != nil {
-		nodeID = *run.RootNodeID
-	}
+	nodeID := checkpointNodeID(scope, run)
 
-	if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+	if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
 		parentRef := ""
 		if ordinal > 0 {
 			if prev := latestReadyCheckpoint(&proj); prev != nil && prev.Ref != "" {
@@ -239,28 +224,17 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 				parentRef = ref
 			}
 		}
-		captured, capErr := w.checkpoints.CaptureMulti(ctx, repos, string(proj.Thread.ID), ordinal, parentRef, true)
+		captured, capErr := e.checkpoints.CaptureMulti(ctx, repos, string(proj.Thread.ID), ordinal, parentRef, true)
 		if capErr != nil {
 			status := domain.CheckpointStatusError
 			if errors.Is(capErr, checkpoint.ErrNotGitRepo) {
 				status = domain.CheckpointStatusMissing
 			}
-			return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, w.now()))
+			return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, e.now()))
 		}
 		ref, _ := checkpoint.RefName(string(proj.Thread.ID), ordinal)
-		repoCommits := make(map[string]string, len(captured))
-		var firstOID string
-		capturedAt := w.now()
-		for _, r := range repos {
-			if cp := captured[r.Name]; cp != nil {
-				repoCommits[r.Name] = cp.CommitOID
-				if firstOID == "" {
-					firstOID = cp.CommitOID
-					capturedAt = cp.CapturedAt
-				}
-			}
-		}
-		files, totals := w.captureMultiDiffSummary(ctx, &proj, repos, ordinal, ref)
+		repoCommits, firstOID, capturedAt := collectRepoCommits(repos, captured, e.now())
+		files, totals := e.captureMultiDiffSummary(ctx, &proj, repos, ordinal, ref)
 		ord := ordinal
 		return complete(domain.Checkpoint{
 			ID:                 domain.NewCheckpointID(),
@@ -283,7 +257,7 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 
 	var captured *checkpoint.Checkpoint
 	if ordinal == 0 {
-		captured, err = w.checkpoints.CaptureBaseline(ctx, cwd, string(proj.Thread.ID))
+		captured, err = e.checkpoints.CaptureBaseline(ctx, cwd, string(proj.Thread.ID))
 	} else {
 		parentRef := ""
 		if prev := latestReadyCheckpoint(&proj); prev != nil && prev.Ref != "" {
@@ -291,7 +265,7 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 		} else if ref, refErr := checkpoint.RefName(string(proj.Thread.ID), ordinal-1); refErr == nil {
 			parentRef = ref
 		}
-		captured, err = w.checkpoints.Capture(ctx, checkpoint.CaptureOptions{
+		captured, err = e.checkpoints.Capture(ctx, checkpoint.CaptureOptions{
 			RepoDir:      cwd,
 			ThreadID:     string(proj.Thread.ID),
 			Ordinal:      ordinal,
@@ -304,10 +278,10 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 		if errors.Is(err, checkpoint.ErrNotGitRepo) {
 			status = domain.CheckpointStatusMissing
 		}
-		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, w.now()))
+		return complete(uncapturedCheckpoint(&proj, scope, eff.Request.RunID, status, e.now()))
 	}
 
-	files, totals, authoredPaths, authoredFiltered := w.captureDiffSummary(ctx, &proj, cwd, ordinal, captured.Ref)
+	files, totals, authoredPaths, authoredFiltered := e.captureDiffSummary(ctx, &proj, cwd, ordinal, captured.Ref)
 	ord := ordinal
 	return complete(domain.Checkpoint{
 		ID:                    domain.NewCheckpointID(),
@@ -329,22 +303,14 @@ func (w *Checkpoints) handleCheckpointCapture(ctx context.Context, eff domain.Ou
 	})
 }
 
-func (w *Checkpoints) captureDiffSummary(
+func (e *Checkpoints) captureDiffSummary(
 	ctx context.Context,
 	proj *domain.ThreadProjection,
 	cwd string,
 	ordinal int,
 	toRef string,
 ) ([]domain.CheckpointFileSummary, *domain.CheckpointFileTotals, []string, bool) {
-	if ordinal < 1 {
-		return nil, nil, nil, false
-	}
-	var fromRef string
-	if prev := latestReadyCheckpoint(proj); prev != nil && prev.Ref != "" {
-		fromRef = string(prev.Ref)
-	} else if ref, err := checkpoint.RefName(string(proj.Thread.ID), ordinal-1); err == nil {
-		fromRef = ref
-	}
+	fromRef := checkpointDiffFromRef(proj, ordinal)
 	if fromRef == "" {
 		return nil, nil, nil, false
 	}
@@ -352,17 +318,35 @@ func (w *Checkpoints) captureDiffSummary(
 	diffOpts = append(diffOpts, checkpoint.WithStatOnly(true))
 	var authoredPaths []string
 	var authoredFiltered bool
-	if authored, filtered, authErr := w.checkpoints.AuthoredPathsBetween(ctx, cwd, fromRef, toRef); authErr == nil && filtered {
+	if authored, filtered, authErr := e.checkpoints.AuthoredPathsBetween(ctx, cwd, fromRef, toRef); authErr == nil && filtered {
 		authoredPaths, authoredFiltered = authored, true
 		if len(authored) == 0 {
 			return []domain.CheckpointFileSummary{}, &domain.CheckpointFileTotals{}, nil, true
 		}
 		diffOpts = append(diffOpts, checkpoint.WithDiffFilePaths(authored...))
 	}
-	diffRes, err := w.checkpoints.DiffRefs(ctx, cwd, fromRef, toRef, diffOpts...)
+	diffRes, err := e.checkpoints.DiffRefs(ctx, cwd, fromRef, toRef, diffOpts...)
 	if err != nil || diffRes == nil {
 		return nil, nil, authoredPaths, authoredFiltered
 	}
+	files, totals := checkpointFileSummary(diffRes)
+	return files, totals, authoredPaths, authoredFiltered
+}
+
+func checkpointDiffFromRef(proj *domain.ThreadProjection, ordinal int) string {
+	if ordinal < 1 {
+		return ""
+	}
+	if prev := latestReadyCheckpoint(proj); prev != nil && prev.Ref != "" {
+		return string(prev.Ref)
+	}
+	if ref, err := checkpoint.RefName(string(proj.Thread.ID), ordinal-1); err == nil {
+		return ref
+	}
+	return ""
+}
+
+func checkpointFileSummary(diffRes *checkpoint.DiffResult) ([]domain.CheckpointFileSummary, *domain.CheckpointFileTotals) {
 	files := make([]domain.CheckpointFileSummary, len(diffRes.Files))
 	for i, f := range diffRes.Files {
 		files[i] = domain.CheckpointFileSummary{
@@ -376,10 +360,10 @@ func (w *Checkpoints) captureDiffSummary(
 		Count:     len(files),
 		Additions: diffRes.TotalInsertions,
 		Deletions: diffRes.TotalDeletions,
-	}, authoredPaths, authoredFiltered
+	}
 }
 
-func (w *Checkpoints) captureMultiDiffSummary(
+func (e *Checkpoints) captureMultiDiffSummary(
 	ctx context.Context,
 	proj *domain.ThreadProjection,
 	repos []checkpoint.RepoTarget,
@@ -389,33 +373,15 @@ func (w *Checkpoints) captureMultiDiffSummary(
 	if ordinal < 1 {
 		return nil, nil
 	}
-	var fromRef string
-	if prev := latestReadyCheckpoint(proj); prev != nil && prev.Ref != "" {
-		fromRef = string(prev.Ref)
-	} else if ref, err := checkpoint.RefName(string(proj.Thread.ID), ordinal-1); err == nil {
-		fromRef = ref
-	}
+	fromRef := checkpointDiffFromRef(proj, ordinal)
 	if fromRef == "" {
 		return nil, nil
 	}
-	diffRes, err := w.checkpoints.DiffRefsMulti(ctx, repos, fromRef, toRef, checkpoint.WithStatOnly(true))
+	diffRes, err := e.checkpoints.DiffRefsMulti(ctx, repos, fromRef, toRef, checkpoint.WithStatOnly(true))
 	if err != nil || diffRes == nil {
 		return nil, nil
 	}
-	files := make([]domain.CheckpointFileSummary, len(diffRes.Files))
-	for i, f := range diffRes.Files {
-		files[i] = domain.CheckpointFileSummary{
-			Path:      f.Path,
-			Kind:      string(f.Status),
-			Additions: f.Insertions,
-			Deletions: f.Deletions,
-		}
-	}
-	return files, &domain.CheckpointFileTotals{
-		Count:     len(files),
-		Additions: diffRes.TotalInsertions,
-		Deletions: diffRes.TotalDeletions,
-	}
+	return checkpointFileSummary(diffRes)
 }
 
 func latestReadyCheckpointID(proj *domain.ThreadProjection) *domain.CheckpointID {
@@ -424,6 +390,13 @@ func latestReadyCheckpointID(proj *domain.ThreadProjection) *domain.CheckpointID
 		return nil
 	}
 	return &prev.ID
+}
+
+func checkpointNodeID(scope domain.CheckpointScope, run *domain.Run) domain.NodeID {
+	if run != nil && run.RootNodeID != nil {
+		return *run.RootNodeID
+	}
+	return scope.NodeID
 }
 
 func uncapturedCheckpoint(
@@ -437,17 +410,13 @@ func uncapturedCheckpoint(
 	if runID != nil {
 		run = findRun(proj, *runID)
 	}
-	nodeID := scope.NodeID
-	if run != nil && run.RootNodeID != nil {
-		nodeID = *run.RootNodeID
-	}
 	ordinal := nextCheckpointOrdinal(proj, run)
 	return domain.Checkpoint{
 		ID:                 domain.NewCheckpointID(),
 		ThreadID:           proj.Thread.ID,
 		ScopeID:            scope.ID,
 		RunID:              runID,
-		NodeID:             nodeID,
+		NodeID:             checkpointNodeID(scope, run),
 		ParentCheckpointID: latestReadyCheckpointID(proj),
 		OrdinalWithinScope: ordinal,
 		AppRunOrdinal:      &ordinal,
@@ -456,8 +425,8 @@ func uncapturedCheckpoint(
 	}
 }
 
-func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
@@ -468,7 +437,7 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 	}
 	failID := domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID))
 	failRollback := func(msg string) error {
-		_, err := w.dispatch(ctx, domain.CheckpointRollbackFailCommand{
+		_, err := e.dispatch(ctx, domain.CheckpointRollbackFailCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: failID,
 				ThreadID:  eff.ThreadID,
@@ -487,42 +456,35 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 	if targetCP == nil {
 		return failRollback(fmt.Sprintf("checkpoint %s not found", *eff.Request.CheckpointID))
 	}
-	adapter, err := w.registry.MustGet(proj.Thread.ProviderInstanceID)
+	adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)
 	if err != nil {
 		return failRollback(err.Error())
 	}
 	if eff.Request.ShouldRestoreConversation() && !adapter.Capabilities().CanRollbackWithConversation() {
 		return failRollback(fmt.Sprintf("provider %s cannot roll back conversation", proj.Thread.ProviderInstanceID))
 	}
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return failRollback(err.Error())
 	}
 	leaseKey := string(reqID)
 	keepLease := false
 	if eff.Request.RestoreFiles {
-		if _, ok := w.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
+		if _, ok := e.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
 			return errWorkspaceLeaseBusy
 		}
 		defer func() {
 			if !keepLease {
-				w.leases.Release(leaseKey)
+				e.leases.Release(leaseKey)
 			}
 		}()
-	}
-	if eff.Request.RestoreFiles && eff.Request.Detail != "force" {
-		requireWorktree := eff.Request.Detail == "require_worktree"
-		isoRes, isoErr := w.CheckRollbackIsolation(ctx, proj.Thread.ID, requireWorktree)
-		if isoErr != nil {
-			return failRollback(isoErr.Error())
-		}
-		if !isoRes.Isolated {
-			return failRollback(isoRes.Err().Error())
+		if err := e.checkRollbackIsolation(ctx, proj.Thread.ID, eff.Request.Detail, failRollback); err != nil {
+			return err
 		}
 	}
 
 	if !eff.Request.ShouldRestoreConversation() {
-		if err := w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil); err != nil {
+		if err := e.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil); err != nil {
 			return err
 		}
 		keepLease = true
@@ -558,24 +520,24 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 	if pt == nil ||
 		(targetOrd == 0 && proj.Thread.ForkedFrom != nil) ||
 		(targetOrd > 0 && targetPTurn.ProviderThreadID != pt.ID) {
-		if err := w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil); err != nil {
+		if err := e.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, nil); err != nil {
 			return err
 		}
 		keepLease = true
 		return nil
 	}
-	providerCtx, cancelProvider := context.WithTimeout(ctx, w.setupTimeout)
+	providerCtx, cancelProvider := context.WithTimeout(ctx, e.setupTimeout)
 	defer cancelProvider()
 	var existingNative string
 	if pt.NativeThreadRef != nil {
 		existingNative = pt.NativeThreadRef.NativeID
 	}
-	if mode, downgraded, err := w.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, nil); err != nil {
+	if mode, downgraded, err := e.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, nil); err != nil {
 		return failRollback(fmt.Sprintf("failed to validate runtime mode for rollback: %v", err))
 	} else if downgraded {
 		proj.Thread.RuntimeMode = mode
 	}
-	handle, isNewSession, err := w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+	handle, isNewSession, err := e.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 		ThreadID:            proj.Thread.ID,
 		ModelSelection:      proj.Thread.ModelSelection,
 		InitialNativeThread: existingNative,
@@ -589,7 +551,7 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 		return failRollback(fmt.Sprintf("failed to open provider session for rollback: %v", err))
 	}
 	if isNewSession {
-		if err := w.runtimeService.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession()); err != nil {
+		if err := e.runtimeService.recordProviderSessionAttached(context.WithoutCancel(ctx), proj.Thread.ID, handle.ProviderSession()); err != nil {
 			return err
 		}
 	}
@@ -602,22 +564,36 @@ func (w *Checkpoints) handleProviderThreadRollback(ctx context.Context, eff doma
 			ProviderTurn:  targetPTurn,
 		},
 		ProviderThreadTurns: heldTurns(&proj, pt.ID),
-		Tools:               w.sessions.ToolsFor(handle, proj.Thread),
+		Tools:               e.sessions.ToolsFor(handle, proj.Thread),
 	}); rewindErr != nil {
-		_, err := w.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
-			return w.abandonRollback(change, fmt.Sprintf("provider conversation rollback failed: %v", rewindErr))
+		_, err := e.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
+			return e.abandonRollback(change, fmt.Sprintf("provider conversation rollback failed: %v", rewindErr))
 		})
 		return err
 	}
-	if err := w.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, &pt.ID); err != nil {
+	if err := e.queueRollbackFinish(ctx, eff, reqID, targetCP.ID, &pt.ID); err != nil {
 		return err
 	}
 	keepLease = true
 	return nil
 }
 
-func (w *Checkpoints) queueRollbackFinish(ctx context.Context, eff domain.OutboxEffect, requestID domain.CommandID, checkpointID domain.CheckpointID, rewound *domain.ProviderThreadID) error {
-	_, err := w.amendThread(context.WithoutCancel(ctx), eff.ThreadID, domain.CommandID(fmt.Sprintf("cmd_rb_finish_%s", eff.ID)), domain.CmdCheckpointRollback, func(change *threadChange) error {
+func (e *Checkpoints) checkRollbackIsolation(ctx context.Context, threadID domain.ThreadID, detail string, fail func(string) error) error {
+	if detail == "force" {
+		return nil
+	}
+	isoRes, isoErr := e.CheckRollbackIsolation(ctx, threadID, detail == "require_worktree")
+	if isoErr != nil {
+		return fail(isoErr.Error())
+	}
+	if !isoRes.Isolated {
+		return fail(isoRes.Err().Error())
+	}
+	return nil
+}
+
+func (e *Checkpoints) queueRollbackFinish(ctx context.Context, eff domain.OutboxEffect, requestID domain.CommandID, checkpointID domain.CheckpointID, rewound *domain.ProviderThreadID) error {
+	_, err := e.amendThread(context.WithoutCancel(ctx), eff.ThreadID, domain.CommandID(fmt.Sprintf("cmd_rb_finish_%s", eff.ID)), domain.CmdCheckpointRollback, func(change *threadChange) error {
 		change.addEffect(requestID, domain.OutboxEffectRequest{
 			Type:                domain.EffectCheckpointRollbackFinish,
 			CheckpointID:        &checkpointID,
@@ -632,11 +608,11 @@ func (w *Checkpoints) queueRollbackFinish(ctx context.Context, eff domain.Outbox
 	return err
 }
 
-func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff domain.OutboxEffect) error {
 	leaseKey := string(eff.CommandID)
-	defer w.leases.Release(leaseKey)
+	defer e.leases.Release(leaseKey)
 
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || eff.Request.CheckpointID == nil {
 		return err
 	}
@@ -647,12 +623,12 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 	failID := domain.CommandID(fmt.Sprintf("cmd_rb_fail_%s", eff.ID))
 	failRollback := func(msg string) error {
 		if eff.Request.ShouldRestoreConversation() {
-			_, err := w.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
-				return w.abandonRollback(change, msg)
+			_, err := e.amendThread(context.WithoutCancel(ctx), eff.ThreadID, failID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
+				return e.abandonRollback(change, msg)
 			})
 			return err
 		}
-		_, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackFailCommand{
+		_, err := e.dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackFailCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: failID,
 				ThreadID:  eff.ThreadID,
@@ -674,28 +650,23 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 	if targetCP == nil {
 		return fmt.Errorf("checkpoint %s not found", *eff.Request.CheckpointID)
 	}
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return err
 	}
 	if eff.Request.RestoreFiles {
-		if _, ok := w.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
+		if _, ok := e.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
 			return errWorkspaceLeaseBusy
 		}
 	}
-	if !eff.Request.ShouldRestoreConversation() && eff.Request.RestoreFiles && eff.Request.Detail != "force" {
-		requireWorktree := eff.Request.Detail == "require_worktree"
-		isoRes, isoErr := w.CheckRollbackIsolation(ctx, proj.Thread.ID, requireWorktree)
-		if isoErr != nil {
-			return failRollback(isoErr.Error())
-		}
-		if !isoRes.Isolated {
-			return failRollback(isoRes.Err().Error())
+	if !eff.Request.ShouldRestoreConversation() && eff.Request.RestoreFiles {
+		if err := e.checkRollbackIsolation(ctx, proj.Thread.ID, eff.Request.Detail, failRollback); err != nil {
+			return err
 		}
 	}
-	snapshot := w.checkpoints != nil && targetCP.Ref != ""
+	snapshot := e.checkpoints != nil && targetCP.Ref != ""
 	completeID := domain.CommandID(fmt.Sprintf("cmd_rb_done_%s", eff.ID))
-	_, completed, err := w.store.Receipts().GetByCommandID(ctx, completeID)
+	_, completed, err := e.store.Receipts().GetByCommandID(ctx, completeID)
 	if err != nil {
 		return err
 	}
@@ -705,23 +676,23 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 		}
 		var redoRef domain.CheckpointRef
 		if snapshot && eff.Request.RestoreFiles {
-			if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
-				if _, err := w.checkpoints.CaptureRedoMulti(ctx, repos, string(proj.Thread.ID)); err != nil {
+			if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+				if _, err := e.checkpoints.CaptureRedoMulti(ctx, repos, string(proj.Thread.ID)); err != nil {
 					return failOrCancel("pre-rollback redo snapshot failed", err)
 				}
 				if ref, refErr := checkpoint.RedoRefName(string(proj.Thread.ID)); refErr == nil {
 					redoRef = domain.CheckpointRef(ref)
 				}
-				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref), checkpoint.WithRestoreCurrentRef(string(redoRef))); err != nil {
+				if err := e.checkpoints.RestoreRefMulti(ctx, repos, string(targetCP.Ref), checkpoint.WithRestoreCurrentRef(string(redoRef))); err != nil {
 					return failOrCancel("workspace restore failed", err)
 				}
 			} else {
-				captured, err := w.checkpoints.CaptureRedo(ctx, cwd, string(proj.Thread.ID))
+				captured, err := e.checkpoints.CaptureRedo(ctx, cwd, string(proj.Thread.ID))
 				if err != nil {
 					return failOrCancel("pre-rollback redo snapshot failed", err)
 				}
 				redoRef = domain.CheckpointRef(captured.Ref)
-				if err := w.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref), checkpoint.WithRestoreCurrentRef(captured.Ref)); err != nil {
+				if err := e.checkpoints.RestoreRef(ctx, cwd, string(targetCP.Ref), checkpoint.WithRestoreCurrentRef(captured.Ref)); err != nil {
 					return failOrCancel("workspace restore failed", err)
 				}
 			}
@@ -734,7 +705,7 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 		if eff.Request.RestoreFiles {
 			restoredRef = targetCP.Ref
 		}
-		if _, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackCompleteCommand{
+		if _, err := e.dispatch(context.WithoutCancel(ctx), domain.CheckpointRollbackCompleteCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: completeID,
 				ThreadID:  eff.ThreadID,
@@ -755,11 +726,11 @@ func (w *Checkpoints) handleCheckpointRollbackFinish(ctx context.Context, eff do
 	return nil
 }
 
-func (w *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.OutboxEffect) error {
 	leaseKey := string(eff.CommandID)
-	defer w.leases.Release(leaseKey)
+	defer e.leases.Release(leaseKey)
 
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
@@ -769,7 +740,7 @@ func (w *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.Outbo
 	}
 	failID := domain.CommandID(fmt.Sprintf("cmd_redo_fail_%s", eff.ID))
 	failRedo := func(msg string) error {
-		_, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRedoFailCommand{
+		_, err := e.dispatch(context.WithoutCancel(ctx), domain.CheckpointRedoFailCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: failID,
 				ThreadID:  eff.ThreadID,
@@ -781,28 +752,21 @@ func (w *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.Outbo
 		return err
 	}
 
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return failRedo(err.Error())
 	}
 	if eff.Request.RestoreFiles {
-		if _, ok := w.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
+		if _, ok := e.leases.TryAcquireExclusive(leaseKey, cwd); !ok {
 			return errWorkspaceLeaseBusy
 		}
-		if eff.Request.Detail != "force" {
-			requireWorktree := eff.Request.Detail == "require_worktree"
-			isoRes, isoErr := w.CheckRollbackIsolation(ctx, proj.Thread.ID, requireWorktree)
-			if isoErr != nil {
-				return failRedo(isoErr.Error())
-			}
-			if !isoRes.Isolated {
-				return failRedo(isoRes.Err().Error())
-			}
+		if err := e.checkRollbackIsolation(ctx, proj.Thread.ID, eff.Request.Detail, failRedo); err != nil {
+			return err
 		}
 	}
 
 	completeID := domain.CommandID(fmt.Sprintf("cmd_redo_done_%s", eff.ID))
-	_, completed, err := w.store.Receipts().GetByCommandID(ctx, completeID)
+	_, completed, err := e.store.Receipts().GetByCommandID(ctx, completeID)
 	if err != nil {
 		return err
 	}
@@ -814,16 +778,16 @@ func (w *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.Outbo
 		if redo == nil {
 			return failRedo("no rollback available to redo")
 		}
-		if w.checkpoints != nil && redo.RestoredFiles && redo.RedoRef != "" {
-			if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
-				if err := w.checkpoints.RestoreRefMulti(ctx, repos, string(redo.RedoRef)); err != nil {
+		if e.checkpoints != nil && redo.RestoredFiles && redo.RedoRef != "" {
+			if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+				if err := e.checkpoints.RestoreRefMulti(ctx, repos, string(redo.RedoRef)); err != nil {
 					return failRedo(fmt.Sprintf("redo workspace restore failed: %v", err))
 				}
-			} else if err := w.checkpoints.RestoreRef(ctx, cwd, string(redo.RedoRef)); err != nil {
+			} else if err := e.checkpoints.RestoreRef(ctx, cwd, string(redo.RedoRef)); err != nil {
 				return failRedo(fmt.Sprintf("redo workspace restore failed: %v", err))
 			}
 		}
-		if _, err := w.dispatch(context.WithoutCancel(ctx), domain.CheckpointRedoCompleteCommand{
+		if _, err := e.dispatch(context.WithoutCancel(ctx), domain.CheckpointRedoCompleteCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: completeID,
 				ThreadID:  eff.ThreadID,
@@ -834,39 +798,39 @@ func (w *Checkpoints) handleCheckpointRedo(ctx context.Context, eff domain.Outbo
 			return err
 		}
 	}
-	if w.checkpoints != nil {
-		if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
-			_ = w.checkpoints.DeleteRedoRefMulti(ctx, repos, string(proj.Thread.ID))
+	if e.checkpoints != nil {
+		if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+			_ = e.checkpoints.DeleteRedoRefMulti(ctx, repos, string(proj.Thread.ID))
 		} else {
-			_ = w.checkpoints.DeleteRedoRef(ctx, cwd, string(proj.Thread.ID))
+			_ = e.checkpoints.DeleteRedoRef(ctx, cwd, string(proj.Thread.ID))
 		}
 	}
 	return nil
 }
 
-func (w *Checkpoints) handleCheckpointRedoPrune(ctx context.Context, eff domain.OutboxEffect) error {
-	if w.checkpoints == nil {
+func (e *Checkpoints) handleCheckpointRedoPrune(ctx context.Context, eff domain.OutboxEffect) error {
+	if e.checkpoints == nil {
 		return nil
 	}
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return nil
 	}
-	if repos, multi, repoErr := w.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
+	if repos, multi, repoErr := e.resolveThreadRepos(ctx, proj); repoErr == nil && multi {
 		if eff.Request.KeepOrdinal != nil {
-			_, _ = w.checkpoints.DeleteRefsAfterMulti(ctx, repos, string(proj.Thread.ID), *eff.Request.KeepOrdinal)
+			_, _ = e.checkpoints.DeleteRefsAfterMulti(ctx, repos, string(proj.Thread.ID), *eff.Request.KeepOrdinal)
 		}
-		_ = w.checkpoints.DeleteRedoRefMulti(ctx, repos, string(proj.Thread.ID))
+		_ = e.checkpoints.DeleteRedoRefMulti(ctx, repos, string(proj.Thread.ID))
 		return nil
 	}
 	if eff.Request.KeepOrdinal != nil {
-		_, _ = w.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), *eff.Request.KeepOrdinal)
+		_, _ = e.checkpoints.DeleteRefsAfter(ctx, cwd, string(proj.Thread.ID), *eff.Request.KeepOrdinal)
 	}
-	_ = w.checkpoints.DeleteRedoRef(ctx, cwd, string(proj.Thread.ID))
+	_ = e.checkpoints.DeleteRedoRef(ctx, cwd, string(proj.Thread.ID))
 	return nil
 }
 

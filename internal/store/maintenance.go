@@ -111,24 +111,8 @@ type CompactResult struct {
 	BytesSaved          int64  `json:"bytesSaved"`
 }
 
-func (s *Store) AutoVacuum(ctx context.Context) (AutoVacuumMode, error) {
-	v, err := queryPragmaInt64(ctx, s.db, "auto_vacuum")
-	if err != nil {
-		return AutoVacuumNone, err
-	}
-	return AutoVacuumMode(v), nil
-}
-
-func (s *Store) PageCount(ctx context.Context) (int64, error) {
-	return queryPragmaInt64(ctx, s.db, "page_count")
-}
-
 func (s *Store) FreelistCount(ctx context.Context) (int64, error) {
 	return queryPragmaInt64(ctx, s.db, "freelist_count")
-}
-
-func (s *Store) PageSize(ctx context.Context) (int64, error) {
-	return queryPragmaInt64(ctx, s.db, "page_size")
 }
 
 func (s *Store) WALSizeBytes() (int64, error) {
@@ -301,11 +285,7 @@ func CompactOffline(ctx context.Context, dbPath string, opts CompactOptions) (Co
 		return CompactResult{}, err
 	}
 
-	dsn, err := offlineCompactDSN(absPath)
-	if err != nil {
-		return CompactResult{}, err
-	}
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", offlineCompactDSN(absPath))
 	if err != nil {
 		return CompactResult{}, fmt.Errorf("store: open sqlite for compaction %s: %w", absPath, err)
 	}
@@ -335,10 +315,7 @@ func CompactOffline(ctx context.Context, dbPath string, opts CompactOptions) (Co
 		return CompactResult{}, fmt.Errorf("store: set auto_vacuum=INCREMENTAL: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "VACUUM"); err != nil {
-		if isSQLiteBusyOrLocked(err) {
-			return CompactResult{}, fmt.Errorf("%w: %v", ErrDatabaseLocked, err)
-		}
-		return CompactResult{}, fmt.Errorf("store: vacuum %s: %w", absPath, err)
+		return CompactResult{}, lockedOrWrapped(err, "store: vacuum %s: %w", absPath, err)
 	}
 
 	var busy, logFrames, checkpointed int
@@ -386,7 +363,7 @@ func CompactOffline(ctx context.Context, dbPath string, opts CompactOptions) (Co
 	}, nil
 }
 
-func offlineCompactDSN(absPath string) (string, error) {
+func offlineCompactDSN(absPath string) string {
 	query := url.Values{
 		"_busy_timeout": {"0"},
 		"_foreign_keys": {"1"},
@@ -396,22 +373,23 @@ func offlineCompactDSN(absPath string) (string, error) {
 		Path:     "/" + strings.TrimPrefix(filepath.ToSlash(absPath), "/"),
 		RawQuery: query,
 	}
-	return uri.String(), nil
+	return uri.String()
+}
+
+func lockedOrWrapped(err error, format string, args ...any) error {
+	if isSQLiteBusyOrLocked(err) {
+		return fmt.Errorf("%w: %v", ErrDatabaseLocked, err)
+	}
+	return fmt.Errorf(format, args...)
 }
 
 func acquireExclusiveSQLiteLock(ctx context.Context, conn *sql.Conn) error {
 	// locking_mode = EXCLUSIVE does not take the file lock until the first transaction begins.
 	if _, err := conn.ExecContext(ctx, "PRAGMA locking_mode = EXCLUSIVE"); err != nil {
-		if isSQLiteBusyOrLocked(err) {
-			return fmt.Errorf("%w: %v", ErrDatabaseLocked, err)
-		}
-		return fmt.Errorf("store: set locking_mode=EXCLUSIVE: %w", err)
+		return lockedOrWrapped(err, "store: set locking_mode=EXCLUSIVE: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "BEGIN EXCLUSIVE"); err != nil {
-		if isSQLiteBusyOrLocked(err) {
-			return fmt.Errorf("%w: %v", ErrDatabaseLocked, err)
-		}
-		return fmt.Errorf("store: begin exclusive: %w", err)
+		return lockedOrWrapped(err, "store: begin exclusive: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
@@ -419,10 +397,7 @@ func acquireExclusiveSQLiteLock(ctx context.Context, conn *sql.Conn) error {
 	}
 	var busy, logFrames, checkpointed int
 	if err := conn.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &logFrames, &checkpointed); err != nil {
-		if isSQLiteBusyOrLocked(err) {
-			return fmt.Errorf("%w: %v", ErrDatabaseLocked, err)
-		}
-		return fmt.Errorf("store: pre-vacuum wal_checkpoint: %w", err)
+		return lockedOrWrapped(err, "store: pre-vacuum wal_checkpoint: %w", err)
 	}
 	if busy != 0 {
 		return fmt.Errorf("%w: another connection still holds the write-ahead log", ErrDatabaseLocked)

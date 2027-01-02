@@ -566,17 +566,7 @@ func (a *App) SaveConfigChecked(cfg config.Config, expectedHash string, createOn
 		return config.Config{}, false, err
 	}
 
-	a.cfgMu.Lock()
-	if prepared != nil {
-		a.applyProviderReloadLocked(*prepared)
-	}
-	a.cfg = saved.Clone()
-	effective := a.cfg.WithLocalProviders(a.discovered).Clone()
-	a.cfgMu.Unlock()
-	a.invalidateUsageLimitFailoverCache()
-	if a.vcs != nil && prev.VCS.EffectiveFetchInterval() != saved.VCS.EffectiveFetchInterval() {
-		a.vcs.SetFetchInterval(saved.VCS.EffectiveFetchInterval())
-	}
+	effective := a.commitSavedConfig(prev, saved, prepared)
 
 	restartRequired := configChangeRequiresRestart(prev, saved)
 	return effective, restartRequired, nil
@@ -636,6 +626,12 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 		return config.Config{}, err
 	}
 
+	effective := a.commitSavedConfig(prev, saved, prepared)
+
+	return effective, nil
+}
+
+func (a *App) commitSavedConfig(prev, saved config.Config, prepared *preparedProviderReload) config.Config {
 	a.cfgMu.Lock()
 	if prepared != nil {
 		a.applyProviderReloadLocked(*prepared)
@@ -647,8 +643,7 @@ func (a *App) UpdateConfig(fn func(*config.Config) error) (config.Config, error)
 	if a.vcs != nil && prev.VCS.EffectiveFetchInterval() != saved.VCS.EffectiveFetchInterval() {
 		a.vcs.SetFetchInterval(saved.VCS.EffectiveFetchInterval())
 	}
-
-	return effective, nil
+	return effective
 }
 
 func (a *App) invalidateUsageLimitFailoverCache() {
@@ -1326,7 +1321,7 @@ func resolveModelSelectionWithOptions(
 		exhausted := opts.forcePrimaryExhausted
 		if !exhausted && quotas != nil {
 			if snaps, qErr := quotas.ListProviderQuotas(ctx, selection.InstanceID); qErr == nil {
-				_, exhausted = exhaustedUsageWindow(snaps, now)
+				exhausted = exhaustedUsageWindow(snaps, now)
 			}
 		}
 		if exhausted {
@@ -1338,27 +1333,15 @@ func resolveModelSelectionWithOptions(
 	return selection, fallback, nil
 }
 
-func exhaustedUsageWindow(snapshots []domain.RateLimitSnapshot, now time.Time) (*domain.QuotaWindow, bool) {
-	var picked *domain.QuotaWindow
+func exhaustedUsageWindow(snapshots []domain.RateLimitSnapshot, now time.Time) bool {
 	for _, snap := range snapshots {
 		for _, w := range snap.Windows {
-			if w.UsedPercent < 100 {
-				continue
-			}
-			if w.ResetsAt != nil && !w.ResetsAt.After(now) {
-				continue
-			}
-			candidate := w
-			if picked == nil {
-				picked = &candidate
-				continue
-			}
-			if candidate.ResetsAt != nil && (picked.ResetsAt == nil || candidate.ResetsAt.After(*picked.ResetsAt)) {
-				picked = &candidate
+			if w.UsedPercent >= 100 && (w.ResetsAt == nil || w.ResetsAt.After(now)) {
+				return true
 			}
 		}
 	}
-	return picked, picked != nil
+	return false
 }
 
 func resolveQuotaFallback(
@@ -1388,7 +1371,7 @@ func resolveQuotaFallback(
 	}
 	if quotas != nil {
 		if snaps, err := quotas.ListProviderQuotas(ctx, fbID); err == nil {
-			if _, exhausted := exhaustedUsageWindow(snaps, now); exhausted {
+			if exhaustedUsageWindow(snaps, now) {
 				return domain.ModelSelection{}, nil, false
 			}
 		}
@@ -1417,17 +1400,15 @@ func resolveQuotaFallback(
 	if len(options) == 0 {
 		options = nil
 	}
-	return domain.ModelSelection{
-			InstanceID: fbID,
-			Model:      fbModel,
-			Options:    options,
-		}, &choices.ProviderFallback{
-			Requested:      primary.InstanceID,
-			RequestedModel: primary.Model,
-			Selected:       fbID,
-			SelectedModel:  fbModel,
-			Reason:         "usage limit reached",
-		}, true
+	selection := domain.ModelSelection{InstanceID: fbID, Model: fbModel, Options: options}
+	fallback := &choices.ProviderFallback{
+		Requested:      primary.InstanceID,
+		RequestedModel: primary.Model,
+		Selected:       fbID,
+		SelectedModel:  fbModel,
+		Reason:         "usage limit reached",
+	}
+	return selection, fallback, true
 }
 
 func applyConfigAndPolicyToProbe(res provider.ProbeResult, cfg config.Config) provider.ProbeResult {

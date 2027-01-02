@@ -484,8 +484,8 @@ func NewRegistry(opts Options) (*Registry, []string) {
 
 	leaderKey := LeaderKey
 	if raw := strings.TrimSpace(opts.LeaderKey); raw != "" {
-		normalized := normalizeKeyToken(raw)
-		if validKeyToken(normalized) {
+		normalized := config.NormalizeKeyToken(raw)
+		if config.ValidKeyToken(normalized) {
 			leaderKey = normalized
 		} else {
 			warnings = append(warnings, fmt.Sprintf("invalid leader_key %q (using %s)", opts.LeaderKey, LeaderKey))
@@ -545,21 +545,23 @@ func NewRegistry(opts Options) (*Registry, []string) {
 		}
 		cmd := cmds[idx]
 
-		if rule.Unbind {
-			if strings.TrimSpace(rule.Key) == "" {
-				kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
-					return b.command == targetID && (whenExpr.IsZero() || b.when.Equal(whenExpr))
-				})
-				lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
-					return b.command == targetID && (whenExpr.IsZero() || b.when.Equal(whenExpr))
-				})
-				continue
-			}
-			isLeader, parsedKey, ok := parseRuleKey(rule.Key, leaderKey)
-			if !ok {
-				warnings = append(warnings, fmt.Sprintf("invalid key %q for %s", rule.Key, rule.Command))
-				continue
-			}
+		unbind := rule.Unbind
+		isLeader, parsedKey, ok := false, "", true
+		if unbind && strings.TrimSpace(rule.Key) == "" {
+			kbs = slices.DeleteFunc(kbs, func(b keyBinding) bool {
+				return b.command == targetID && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+			})
+			lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
+				return b.command == targetID && (whenExpr.IsZero() || b.when.Equal(whenExpr))
+			})
+			continue
+		}
+		isLeader, parsedKey, ok = parseRuleKey(rule.Key, leaderKey)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("invalid key %q for %s", rule.Key, rule.Command))
+			continue
+		}
+		if unbind {
 			if isLeader {
 				lbs = slices.DeleteFunc(lbs, func(b leaderBinding) bool {
 					return b.command == targetID && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
@@ -569,12 +571,6 @@ func NewRegistry(opts Options) (*Registry, []string) {
 					return b.command == targetID && b.key == parsedKey && (whenExpr.IsZero() || b.when.Equal(whenExpr))
 				})
 			}
-			continue
-		}
-
-		isLeader, parsedKey, ok := parseRuleKey(rule.Key, leaderKey)
-		if !ok {
-			warnings = append(warnings, fmt.Sprintf("invalid key %q for %s", rule.Key, rule.Command))
 			continue
 		}
 		if isLeader {
@@ -663,14 +659,6 @@ func defaultKeyWhen(id ID, key string) WhenExpr {
 	}
 }
 
-func validKeyToken(tok string) bool {
-	return config.ValidKeyToken(tok)
-}
-
-func normalizeKeyToken(s string) string {
-	return config.NormalizeKeyToken(s)
-}
-
 func parseRuleKey(raw, leaderKey string) (bool, string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -679,15 +667,15 @@ func parseRuleKey(raw, leaderKey string) (bool, string, bool) {
 	fields := strings.Fields(trimmed)
 	switch len(fields) {
 	case 1:
-		k := normalizeKeyToken(fields[0])
-		if !validKeyToken(k) {
+		k := config.NormalizeKeyToken(fields[0])
+		if !config.ValidKeyToken(k) {
 			return false, "", false
 		}
 		return false, k, true
 	case 2:
-		prefix := normalizeKeyToken(fields[0])
-		suffix := normalizeKeyToken(fields[1])
-		if (prefix == "leader" || prefix == "<leader>" || prefix == leaderKey) && validKeyToken(suffix) {
+		prefix := config.NormalizeKeyToken(fields[0])
+		suffix := config.NormalizeKeyToken(fields[1])
+		if (prefix == "leader" || prefix == "<leader>" || prefix == leaderKey) && config.ValidKeyToken(suffix) {
 			return true, suffix, true
 		}
 		return false, "", false

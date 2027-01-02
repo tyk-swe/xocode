@@ -29,16 +29,14 @@ type waitOutputOptions struct {
 	initialSeen map[domain.TurnItemID]domain.TurnItemStatus
 }
 
-func (s *rootState) drainWatching(
+func (s *rootState) waitOnThread(
 	ctx context.Context,
 	a *client.Client,
 	out io.Writer,
 	id domain.ThreadID,
 	opts waitOutputOptions,
-) error {
-	showProgress := !s.asJSON && !opts.quiet && !opts.outputOnly
+) (context.Context, func()) {
 	waitCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
 	var onInput context.CancelCauseFunc
 	if s.asJSON {
 		onInput = cancel
@@ -47,11 +45,16 @@ func (s *rootState) drainWatching(
 		relevant:       threadAndSubagents(id),
 		progressThread: id,
 		initialSeen:    opts.initialSeen,
-		showProgress:   showProgress,
+		showProgress:   !s.asJSON && !opts.quiet && !opts.outputOnly,
 		onInput:        onInput,
 	})
-	defer stopWatching()
-	err := a.WaitThread(waitCtx, id)
+	return waitCtx, func() {
+		stopWatching()
+		cancel(nil)
+	}
+}
+
+func waitError(ctx, waitCtx context.Context, id domain.ThreadID, err error) error {
 	if err != nil && ctx.Err() == nil && waitCtx.Err() != nil {
 		return context.Cause(waitCtx)
 	}
@@ -59,6 +62,18 @@ func (s *rootState) drainWatching(
 		return fmt.Errorf("stopped waiting for %s, work continues on the server (use xocode thread stop %s to interrupt): %w", id, id, ctx.Err())
 	}
 	return err
+}
+
+func (s *rootState) drainWatching(
+	ctx context.Context,
+	a *client.Client,
+	out io.Writer,
+	id domain.ThreadID,
+	opts waitOutputOptions,
+) error {
+	waitCtx, stop := s.waitOnThread(ctx, a, out, id, opts)
+	defer stop()
+	return waitError(ctx, waitCtx, id, a.WaitThread(waitCtx, id))
 }
 
 func (s *rootState) awaitMessage(
@@ -69,29 +84,10 @@ func (s *rootState) awaitMessage(
 	messageID domain.MessageID,
 	opts waitOutputOptions,
 ) (domain.Run, domain.ThreadProjection, error) {
-	showProgress := !s.asJSON && !opts.quiet && !opts.outputOnly
-	waitCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	var onInput context.CancelCauseFunc
-	if s.asJSON {
-		onInput = cancel
-	}
-	stopWatching := s.watchActivity(waitCtx, a, out, watchOptions{
-		relevant:       threadAndSubagents(threadID),
-		progressThread: threadID,
-		initialSeen:    opts.initialSeen,
-		showProgress:   showProgress,
-		onInput:        onInput,
-	})
-	defer stopWatching()
+	waitCtx, stop := s.waitOnThread(ctx, a, out, threadID, opts)
+	defer stop()
 	run, proj, err := a.WaitForSentMessage(waitCtx, threadID, messageID)
-	if err != nil && ctx.Err() == nil && waitCtx.Err() != nil {
-		return run, proj, context.Cause(waitCtx)
-	}
-	if ctx.Err() != nil {
-		return run, proj, fmt.Errorf("stopped waiting for %s, work continues on the server (use xocode thread stop %s to interrupt): %w", threadID, threadID, ctx.Err())
-	}
-	return run, proj, err
+	return run, proj, waitError(ctx, waitCtx, threadID, err)
 }
 
 func (s *rootState) finishAwaitedMessage(

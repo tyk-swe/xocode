@@ -55,27 +55,7 @@ func BenchmarkStatelessMCPToolsCall(b *testing.B) {
 	if err != nil {
 		b.Fatalf("marshal: %v", err)
 	}
-	client := &http.Client{}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			b.Fatalf("new request: %v", err)
-		}
-		req.Header.Set("Authorization", auth)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		resp, err := client.Do(req)
-		if err != nil {
-			b.Fatalf("do request: %v", err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			b.Fatalf("status = %d, want 200", resp.StatusCode)
-		}
-	}
+	benchmarkStatelessRequest(b, endpoint, auth, body)
 }
 
 func BenchmarkStatelessMCPToolsList(b *testing.B) {
@@ -89,6 +69,11 @@ func BenchmarkStatelessMCPToolsList(b *testing.B) {
 	if err != nil {
 		b.Fatalf("marshal: %v", err)
 	}
+	benchmarkStatelessRequest(b, endpoint, auth, body)
+}
+
+func benchmarkStatelessRequest(b *testing.B, endpoint, auth string, body []byte) {
+	b.Helper()
 	client := &http.Client{}
 	b.ReportAllocs()
 	b.ResetTimer()

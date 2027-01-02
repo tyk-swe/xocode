@@ -56,22 +56,20 @@ type rpcEnvelope struct {
 	EntryID string `json:"entryId,omitempty"`
 
 	// Extension UI request fields (approvals and structured questions)
-	Method      string          `json:"method,omitempty"`
-	Title       string          `json:"title,omitempty"`
-	Prompt      string          `json:"prompt,omitempty"`
-	Body        string          `json:"body,omitempty"`
-	Kind        string          `json:"kind,omitempty"`
-	Placeholder string          `json:"placeholder,omitempty"`
-	Options     []string        `json:"options,omitempty"`
-	Questions   []rpcUIQuestion `json:"questions,omitempty"`
-	RawMessage  json.RawMessage `json:"-"`
+	Method     string          `json:"method,omitempty"`
+	Title      string          `json:"title,omitempty"`
+	Prompt     string          `json:"prompt,omitempty"`
+	Body       string          `json:"body,omitempty"`
+	Kind       string          `json:"kind,omitempty"`
+	Options    []string        `json:"options,omitempty"`
+	Questions  []rpcUIQuestion `json:"questions,omitempty"`
+	RawMessage json.RawMessage `json:"-"`
 }
 
 type rpcUIQuestion struct {
 	ID          string            `json:"id"`
 	Header      string            `json:"header,omitempty"`
 	Question    string            `json:"question"`
-	Placeholder string            `json:"placeholder,omitempty"`
 	MultiSelect bool              `json:"multiSelect,omitempty"`
 	Options     []rpcUIQuestionOp `json:"options,omitempty"`
 }
@@ -102,7 +100,6 @@ type rpcUsage struct {
 	Input       int64 `json:"input,omitempty"`
 	Output      int64 `json:"output,omitempty"`
 	CacheRead   int64 `json:"cacheRead,omitempty"`
-	CacheWrite  int64 `json:"cacheWrite,omitempty"`
 	TotalTokens int64 `json:"totalTokens,omitempty"`
 }
 
@@ -125,7 +122,6 @@ type rpcToolResult struct {
 type rpcStateData struct {
 	SessionID   string       `json:"sessionId,omitempty"`
 	SessionFile string       `json:"sessionFile,omitempty"`
-	IsStreaming bool         `json:"isStreaming,omitempty"`
 	Model       *rpcModelRef `json:"model,omitempty"`
 }
 

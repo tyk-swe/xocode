@@ -59,16 +59,17 @@ func contextUsage(projection *domain.ThreadProjection) *domain.TokenUsage {
 }
 
 func sessionCost(threads []domain.ProviderThread) *float64 {
-	var total *float64
+	var total float64
+	found := false
 	for _, thread := range threads {
 		if thread.ContextUsage == nil || thread.ContextUsage.TotalCostUSD == nil {
 			continue
 		}
-		sum := *thread.ContextUsage.TotalCostUSD
-		if total != nil {
-			sum += *total
-		}
-		total = &sum
+		total += *thread.ContextUsage.TotalCostUSD
+		found = true
 	}
-	return total
+	if !found {
+		return nil
+	}
+	return &total
 }

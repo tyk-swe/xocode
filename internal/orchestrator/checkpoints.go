@@ -365,7 +365,6 @@ func (CommandPolicy) DecideCheckpointRollback(change *threadChange, cmd domain.C
 
 func (e *Checkpoints) handleCheckpointCaptureComplete(ctx context.Context, cmd domain.CheckpointCaptureCompleteCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointCaptureComplete, func(change *threadChange) error {
-
 		return e.policy.DecideCheckpointCaptureComplete(change, cmd)
 	})
 }
@@ -416,16 +415,11 @@ func (p CommandPolicy) DecideCheckpointCaptureComplete(change *threadChange, cmd
 
 func (e *Checkpoints) handleCheckpointRollbackComplete(ctx context.Context, cmd domain.CheckpointRollbackCompleteCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointRollbackComplete, func(change *threadChange) error {
-		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
+		budget, err := e.handoffBudget(change.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return err
 		}
-
-		tokenCap := 0
-		if e.handoffTokenCap != nil {
-			tokenCap = e.handoffTokenCap()
-		}
-		return e.policy.DecideCheckpointRollbackComplete(change, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities(), tokenCap))
+		return e.policy.DecideCheckpointRollbackComplete(change, cmd, budget)
 	})
 }
 
@@ -588,16 +582,24 @@ func (CommandPolicy) DecideCheckpointRedo(change *threadChange, redo domain.Roll
 
 func (e *Checkpoints) handleCheckpointRedoComplete(ctx context.Context, cmd domain.CheckpointRedoCompleteCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointRedoComplete, func(change *threadChange) error {
-		adapter, err := e.registry.MustGet(change.proj.Thread.ProviderInstanceID)
+		budget, err := e.handoffBudget(change.proj.Thread.ProviderInstanceID)
 		if err != nil {
 			return err
 		}
-		tokenCap := 0
-		if e.handoffTokenCap != nil {
-			tokenCap = e.handoffTokenCap()
-		}
-		return e.policy.DecideCheckpointRedoComplete(change, cmd, handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities(), tokenCap))
+		return e.policy.DecideCheckpointRedoComplete(change, cmd, budget)
 	})
+}
+
+func (e *Checkpoints) handoffBudget(instanceID domain.ProviderInstanceID) (int, error) {
+	adapter, err := e.registry.MustGet(instanceID)
+	if err != nil {
+		return 0, err
+	}
+	tokenCap := 0
+	if e.handoffTokenCap != nil {
+		tokenCap = e.handoffTokenCap()
+	}
+	return handoff.EffectiveBudget(e.maxHandoffChars, adapter.Capabilities(), tokenCap), nil
 }
 
 func (p CommandPolicy) DecideCheckpointRedoComplete(change *threadChange, cmd domain.CheckpointRedoCompleteCommand, budget int) error {
@@ -653,7 +655,6 @@ func (p CommandPolicy) DecideCheckpointRedoFail(change *threadChange, cmd domain
 
 func (e *Checkpoints) handleCheckpointRollbackFail(ctx context.Context, cmd domain.CheckpointRollbackFailCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdCheckpointRollbackFail, func(change *threadChange) error {
-
 		return e.policy.DecideCheckpointRollbackFail(change, cmd)
 	})
 }

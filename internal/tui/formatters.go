@@ -120,7 +120,7 @@ func prThreadLocation(thread forge.PullRequestReviewThread) string {
 	return path
 }
 
-func formatPRResult(req forge.PRRequest, r forge.PRResult) string {
+func formatPRResult(r forge.PRResult) string {
 	if r.Guide != nil {
 		return formatPRGuide(r.Guide, r.Stale)
 	}
@@ -285,7 +285,7 @@ func formatIssueDetails(issue forge.IssueItem) string {
 	return strings.TrimSpace(b.String())
 }
 
-func formatIssueResult(req forge.IssueRequest, r forge.IssueResult) string {
+func formatIssueResult(r forge.IssueResult) string {
 	var b strings.Builder
 	if r.Outcome != "" {
 		writeField(&b, "Result", r.Outcome)

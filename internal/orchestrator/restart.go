@@ -107,8 +107,8 @@ func decideRestartAttempt(
 	return b, nil
 }
 
-func (w *Runs) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Runs) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
@@ -120,20 +120,20 @@ func (w *Runs) handleProviderTurnRestart(ctx context.Context, eff domain.OutboxE
 	if run == nil || domain.IsRunTerminal(run.Status) {
 		return nil
 	}
-	if err := w.stopAttemptTurn(ctx, proj, *target.InterruptedAttemptID); err != nil {
+	if err := e.stopAttemptTurn(ctx, proj, *target.InterruptedAttemptID); err != nil {
 		return err
 	}
-	if err := w.updateThread(ctx, eff.ThreadID, func(change *threadChange) error {
+	if err := e.updateThread(ctx, eff.ThreadID, func(change *threadChange) error {
 		return closeSupersededWork(change, *target.RunID, *target.MessageID)
 	}); err != nil {
 		return err
 	}
-	return w.handleProviderTurnStart(ctx, eff)
+	return e.handleProviderTurnStart(ctx, eff)
 }
 
-func (w *Runs) stopAttemptTurn(ctx context.Context, proj domain.ThreadProjection, attemptID domain.RunAttemptID) error {
+func (e *Runs) stopAttemptTurn(ctx context.Context, proj domain.ThreadProjection, attemptID domain.RunAttemptID) error {
 	index := slices.IndexFunc(proj.ProviderTurns, openTurnOf(attemptID))
-	handle, live := w.sessions.GetByThread(proj.Thread.ID)
+	handle, live := e.sessions.GetByThread(proj.Thread.ID)
 	if index < 0 || !live {
 		return nil
 	}
@@ -143,11 +143,11 @@ func (w *Runs) stopAttemptTurn(ctx context.Context, proj domain.ThreadProjection
 		providerThread = *found
 	}
 
-	stopCtx, cancel := context.WithTimeout(ctx, w.interruptTimeout)
+	stopCtx, cancel := context.WithTimeout(ctx, e.interruptTimeout)
 	defer cancel()
 	err := handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{ProviderThread: providerThread, ProviderTurnID: turn.ID})
 	if err == nil || isNonRetryableInterruptError(err) {
-		_, err = w.threadsService.WaitForCondition(stopCtx, proj.Thread.ID, func(latest domain.ThreadProjection) bool {
+		_, err = e.threadsService.WaitForCondition(stopCtx, proj.Thread.ID, func(latest domain.ThreadProjection) bool {
 			return !slices.ContainsFunc(latest.ProviderTurns, openTurnOf(attemptID))
 		})
 	}
@@ -155,7 +155,7 @@ func (w *Runs) stopAttemptTurn(ctx context.Context, proj domain.ThreadProjection
 		return err
 	}
 	if err != nil {
-		_ = w.sessions.DetachSession(ctx, handle.SessionID())
+		_ = e.sessions.DetachSession(ctx, handle.SessionID())
 	}
 	return nil
 }

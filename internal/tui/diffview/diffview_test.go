@@ -182,6 +182,9 @@ func TestNavigationMovesBetweenFilesAndHunks(t *testing.T) {
 	if got := rows(scrolled)[0]; !strings.Contains(got, "second.go") {
 		t.Fatalf("ScrollList(1) must scroll file list to second.go, got %q", got)
 	}
+	if got := rows(press(shortWide, "n"))[0]; strings.Contains(got, "first.go") {
+		t.Fatalf("n must scroll the file list to keep the selected file visible, got %q", got)
+	}
 }
 
 func TestSelectionCapturesBothSidesOfRenamesAndRetainsCodeAcrossRefresh(t *testing.T) {

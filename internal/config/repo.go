@@ -324,11 +324,7 @@ func LoadRepoConfig(workspaceRoot string) (RepoConfig, string, bool, error) {
 	if err != nil {
 		return RepoConfig{}, "", true, fmt.Errorf("parse %s: %w", path, err)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, len(undecoded))
-		for i, k := range undecoded {
-			keys[i] = k.String()
-		}
+	if keys := undecodedTOMLKeys(md); len(keys) > 0 {
 		return RepoConfig{}, "", true, fmt.Errorf("parse %s: unknown keys: %s", path, strings.Join(keys, ", "))
 	}
 	parsed.DefaultProvider = domain.ProviderInstanceID(strings.TrimSpace(string(parsed.DefaultProvider)))

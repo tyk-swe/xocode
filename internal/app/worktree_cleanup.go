@@ -54,10 +54,9 @@ type worktreeCleanupSweeper struct {
 	worktreeCache  *checkpoint.WorktreeCheckoutCache
 	rules          config.WorktreeCleanupConfig
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	last   *WorktreeCleanupReport
+	mu   sync.Mutex
+	run  backgroundLoop
+	last *WorktreeCleanupReport
 }
 
 func newWorktreeCleanupSweeper(
@@ -76,26 +75,11 @@ func newWorktreeCleanupSweeper(
 }
 
 func (s *worktreeCleanupSweeper) Start(ctx context.Context) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancel != nil {
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.wg.Add(1)
-	go s.loop(runCtx)
+	s.run.start(ctx, s.loop)
 }
 
 func (s *worktreeCleanupSweeper) Close() {
-	s.mu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	s.wg.Wait()
+	s.run.stop()
 }
 
 func (s *worktreeCleanupSweeper) LastReport() *WorktreeCleanupReport {
@@ -110,7 +94,6 @@ func (s *worktreeCleanupSweeper) LastReport() *WorktreeCleanupReport {
 }
 
 func (s *worktreeCleanupSweeper) loop(ctx context.Context) {
-	defer s.wg.Done()
 	ticker := time.NewTicker(worktreeCleanupSweepInterval)
 	defer ticker.Stop()
 	for {

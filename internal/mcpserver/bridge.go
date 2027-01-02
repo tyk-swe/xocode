@@ -186,7 +186,7 @@ func loopbackTransport() http.RoundTripper {
 	return &http.Transport{Proxy: nil}
 }
 
-func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, out io.WriteCloser) error {
+func connectToolServer(ctx context.Context, server provider.ToolServer) (*mcp.ClientSession, error) {
 	client := mcp.NewClient(implementation, nil)
 	upstream, err := client.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: server.URL,
@@ -198,7 +198,15 @@ func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, o
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
-		return fmt.Errorf("reach the xocode tool server: %w", err)
+		return nil, fmt.Errorf("reach the xocode tool server: %w", err)
+	}
+	return upstream, nil
+}
+
+func Bridge(ctx context.Context, server provider.ToolServer, in io.ReadCloser, out io.WriteCloser) error {
+	upstream, err := connectToolServer(ctx, server)
+	if err != nil {
+		return err
 	}
 	defer func() { _ = upstream.Close() }()
 
@@ -255,18 +263,9 @@ func (b *toolBridge) call(ctx context.Context, request *mcp.CallToolRequest) (*m
 }
 
 func CallOnce(ctx context.Context, server provider.ToolServer, toolName, argsJSON string) (string, error) {
-	client := mcp.NewClient(implementation, nil)
-	upstream, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: server.URL,
-		HTTPClient: &http.Client{Transport: authorized{
-			header:   server.Authorization(),
-			exposure: server.ExposureMode,
-			base:     loopbackTransport(),
-		}},
-		DisableStandaloneSSE: true,
-	}, nil)
+	upstream, err := connectToolServer(ctx, server)
 	if err != nil {
-		return "", fmt.Errorf("reach the xocode tool server: %w", err)
+		return "", err
 	}
 	defer func() { _ = upstream.Close() }()
 

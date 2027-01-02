@@ -4104,7 +4104,7 @@ func TestSynchronousPendingSecretPasteHandlesConcurrentEditsThreadsAndCleanup(t 
 		m = runCmd(t, next.(Model), pasteCmd)
 		m, open := m.selectThread("thr_2")
 		m = runCmd(t, m, open)
-		m = drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadDeleted, ThreadID: "thr_1"}})
+		drainMsg(t, m, backendEventMsg{ok: true, event: Event{Type: EventThreadDeleted, ThreadID: "thr_1"}})
 		if len(fb.tempSecrets) != 0 || len(fb.deletedTempSecrets) != 2 {
 			t.Fatalf("expected deleting thread with stashed draft to clean up temp file, remaining=%+v deleted=%v", fb.tempSecrets, fb.deletedTempSecrets)
 		}
@@ -8076,7 +8076,7 @@ func TestDiffContextExpansionLazilyLoadsActiveFileAndCaches(t *testing.T) {
 	}
 	assertScreen(t, m, []string{"first_ctx_01", "first_ctx_20"}, nil)
 
-	m = sendKey(t, m, typed('x'))
+	sendKey(t, m, typed('x'))
 	if len(fb.diffFileHits) != 1 {
 		t.Fatalf("expected cached file contents on repeat x, got %v", fb.diffFileHits)
 	}
@@ -8925,7 +8925,7 @@ func TestStructuredPRIssueAndScheduleDialogsAvoidRawJSONAndJargon(t *testing.T) 
 		States: []string{"Todo", "In Progress", "Done"},
 		Body:   "Make dialogs clearer.",
 	}
-	m, _ = m.editIssue(forge.IssueRequest{Action: "transition", Issue: issue.URL}, issue.States)
+	m, _ = m.editIssueWithBaseline(forge.IssueRequest{Action: "transition", Issue: issue.URL}, issue.States, nil)
 	assertScreen(t, m, []string{"Transition issue", "Todo", "In Progress", "Done"}, nil)
 	m = sendKey(t, m, press(tea.KeyRight))
 	m = sendKey(t, m, press(tea.KeyEnter))
@@ -10490,7 +10490,7 @@ func TestPullRequestStackActionsAndFormatting(t *testing.T) {
 	m, _ = m.editPR(forge.PRRequest{Action: "rebase-stack", PR: pr.URL, ExpectedHeadSHA: pr.HeadSHA})
 	assertScreen(t, m, []string{"rebase-stack", "detached worktree", "--force-with-lease"}, nil)
 
-	formatted := formatPRResult(forge.PRRequest{Action: "merge-stack", PR: pr.URL}, forge.PRResult{
+	formatted := formatPRResult(forge.PRResult{
 		URL:     pr.URL,
 		Outcome: "partial",
 		StackSteps: []forge.StackStep{
@@ -11330,7 +11330,7 @@ func TestBackgroundedIssueModalFailureRecovery(t *testing.T) {
 		Title:  "Fix background modal loss",
 		Body:   "Detailed issue description",
 	}
-	m, _ = m.confirmIssue(req, nil)
+	m, _ = m.confirmIssueWithBaseline(req, nil, nil)
 	m = sendKey(t, m, press(tea.KeyDown))
 	next, opCmd := m.Update(press(tea.KeyEnter))
 	m = next.(Model)
@@ -12437,14 +12437,14 @@ func TestIssueDialogEditAndTrackerSelector(t *testing.T) {
 	assertScreen(t, m, []string{"All trackers", "Git host", "linear / ENG", "linear / INFRA"}, nil)
 	m = sendKey(t, m, press(tea.KeyEscape))
 
-	m, _ = m.editIssue(forge.IssueRequest{
+	m, _ = m.editIssueWithBaseline(forge.IssueRequest{
 		Action:    "edit",
 		Issue:     "https://linear.app/team/issue/INFRA-2",
 		Title:     "Fix DNS",
 		Body:      "Original details",
 		Labels:    []string{"infra"},
 		Assignees: []string{"ana"},
-	}, []string{"Todo", "Done"})
+	}, []string{"Todo", "Done"}, nil)
 	assertScreen(t, m, []string{"Edit issue", "Fix DNS", "infra", "ana"}, nil)
 	m = sendKey(t, m, press(tea.KeyEnter))
 	assertScreen(t, m, []string{"Issue edit", "Original details"}, nil)
@@ -12811,7 +12811,7 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 		defer m.Close()
 
 		m = sendKey(t, typeText(t, m, "First task"), press('n', tea.ModAlt))
-		m = sendKey(t, typeText(t, m, "Next task"), press(tea.KeyEnter))
+		sendKey(t, typeText(t, m, "Next task"), press(tea.KeyEnter))
 		if len(fb.createdInputs) != 2 {
 			t.Fatalf("got %d threads, want two", len(fb.createdInputs))
 		}
@@ -12877,7 +12877,7 @@ func TestInitialDraftOverridesSeedSubmitAndDoNotLeakToNewDraft(t *testing.T) {
 
 		m = typeText(t, m, "Review @notes.txt")
 		m = sendKey(t, m, press(tea.KeyTab))
-		m = sendKey(t, m, press(tea.KeyEnter))
+		sendKey(t, m, press(tea.KeyEnter))
 		if len(fb.createdInputs) != 1 {
 			t.Fatalf("got %d threads, want one", len(fb.createdInputs))
 		}

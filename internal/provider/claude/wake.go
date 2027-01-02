@@ -5,7 +5,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
@@ -85,11 +84,7 @@ func (s *Session) continueTurn(input provider.StartTurnInput) error {
 	}
 	if s.attendedLocked() {
 		s.mu.Unlock()
-		return &provider.AdapterError{
-			Driver:  domain.DriverClaude,
-			Class:   domain.FailureClassValidationError,
-			Message: "another Claude turn is already active on this session",
-		}
+		return errTurnAlreadyActive
 	}
 	turn := s.beginTurnLocked(input)
 	model := s.appliedModel

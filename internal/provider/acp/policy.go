@@ -239,16 +239,6 @@ func canonicalPathForContainment(rawPath string) (string, bool) {
 	}
 }
 
-func pathIsWithinRoot(canonPath, canonRoot string) bool {
-	rel, err := filepath.Rel(canonRoot, canonPath)
-	if err != nil {
-		return false
-	}
-	return rel != ".." &&
-		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
-		!filepath.IsAbs(rel)
-}
-
 func mutationStaysInWorkspace(cwd string, changed changedPaths) bool {
 	if changed.unknown || len(changed.paths) == 0 {
 		return false
@@ -278,7 +268,7 @@ func mutationStaysInWorkspace(cwd string, changed changedPaths) bool {
 			return false
 		}
 		canonPath, ok := canonicalPathForContainment(resolved)
-		if !ok || !pathIsWithinRoot(canonPath, canonRoot) {
+		if !ok || !isPathWithinRoot(canonRoot, canonPath) {
 			return false
 		}
 	}

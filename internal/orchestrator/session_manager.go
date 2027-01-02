@@ -107,6 +107,17 @@ func (ms *managedSession) serves(adapter provider.ProviderAdapter, policy provid
 		(ms.policy.RuntimeMode == policy.RuntimeMode && ms.policy.InteractionMode == policy.InteractionMode)
 }
 
+func (m *SessionManager) releaseSessionLocked(ms *managedSession) provider.SessionHandle {
+	if len(ms.refThreads) > 0 || ms.closed {
+		return nil
+	}
+	ms.closed = true
+	if m.bySession[ms.handle.SessionID()] == ms {
+		delete(m.bySession, ms.handle.SessionID())
+	}
+	return ms.handle
+}
+
 func (ms *managedSession) hasMatchingTools(threadID domain.ThreadID, appThread *domain.AppThread) bool {
 	if !ms.acpPreGranted || appThread == nil {
 		return true
@@ -131,13 +142,7 @@ func (m *SessionManager) ShareSession(
 	}
 	if prev := m.byThread[threadID]; prev != nil && prev != ms {
 		delete(prev.refThreads, threadID)
-		if len(prev.refThreads) == 0 && !prev.closed {
-			prev.closed = true
-			if m.bySession[prev.handle.SessionID()] == prev {
-				delete(m.bySession, prev.handle.SessionID())
-			}
-			toClose = prev.handle
-		}
+		toClose = m.releaseSessionLocked(prev)
 	}
 	ms.refThreads[threadID] = struct{}{}
 	m.byThread[threadID] = ms
@@ -252,13 +257,7 @@ func (m *SessionManager) EnsureSession(
 	}
 	if prev := m.byThread[threadID]; prev != nil && prev != ms {
 		delete(prev.refThreads, threadID)
-		if len(prev.refThreads) == 0 && !prev.closed {
-			prev.closed = true
-			if m.bySession[prev.handle.SessionID()] == prev {
-				delete(m.bySession, prev.handle.SessionID())
-			}
-			replaced = prev.handle
-		}
+		replaced = m.releaseSessionLocked(prev)
 	}
 	m.bySession[handle.SessionID()] = ms
 	m.byThread[threadID] = ms
@@ -400,11 +399,7 @@ func (m *SessionManager) DetachThread(ctx context.Context, threadID domain.Threa
 	if ms := m.byThread[threadID]; ms != nil {
 		delete(m.byThread, threadID)
 		delete(ms.refThreads, threadID)
-		if len(ms.refThreads) == 0 && !ms.closed {
-			ms.closed = true
-			delete(m.bySession, ms.handle.SessionID())
-			toClose = ms.handle
-		}
+		toClose = m.releaseSessionLocked(ms)
 	}
 	m.mu.Unlock()
 

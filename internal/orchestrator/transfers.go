@@ -421,13 +421,6 @@ type ProviderSwitchEndpoints struct {
 	TargetCapabilities          domain.ProviderCapabilities
 }
 
-func (p CommandPolicy) DecideProviderSwitch(change *threadChange, cmd domain.ProviderSwitchCommand, srcInst domain.ProviderInstanceID, caps domain.ProviderCapabilities, maxChars int) (SwitchProviderResult, error) {
-	return p.DecideProviderSwitchWithEndpoints(change, cmd, ProviderSwitchEndpoints{
-		SourceInstanceID:   srcInst,
-		TargetCapabilities: caps,
-	}, maxChars)
-}
-
 func (p CommandPolicy) DecideProviderSwitchWithEndpoints(change *threadChange, cmd domain.ProviderSwitchCommand, endpoints ProviderSwitchEndpoints, maxChars int) (SwitchProviderResult, error) {
 	proj, now := change.proj, change.now
 	srcInst := endpoints.SourceInstanceID

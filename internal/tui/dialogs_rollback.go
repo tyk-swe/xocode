@@ -18,6 +18,13 @@ import (
 
 const rollbackShaLength = 10
 
+func noopIntent(m Model) (Model, tea.Cmd) { return m, nil }
+
+func (m Model) isIsolatedWorktree() bool {
+	shell := m.activeShell()
+	return shell != nil && shell.IsIsolatedWorktree()
+}
+
 func (m Model) revertTurn(ordinal int) (Model, tea.Cmd) {
 	if m.activeProj == nil {
 		return m, m.setToast(toastError, "No active thread")
@@ -60,7 +67,6 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 		draft = composer.FromMessage(message.Text, message.Attachments)
 		_, missing = draft.WithoutUnreadableFiles()
 	}
-	noop := func(m Model) (Model, tea.Cmd) { return m, nil }
 	apply := func(restoreFiles, restoreConversation, force bool) intent {
 		return func(m Model) (Model, tea.Cmd) {
 			rc := restoreConversation
@@ -78,46 +84,9 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 			}, restoreDraft)
 		}
 	}
-	confirmLocal := func(restoreConversation bool) intent {
-		return func(m Model) (Model, tea.Cmd) {
-			var options []dialog.ConfirmOption[intent]
-			if restoreConversation {
-				options = []dialog.ConfirmOption[intent]{
-					{Label: "Revert conversation only", Intent: apply(false, true, false)},
-					{Label: "Revert local files", Hint: "local checkout", Destructive: true, Intent: apply(true, true, true)},
-				}
-			} else {
-				options = []dialog.ConfirmOption[intent]{
-					{Label: "Cancel", Intent: noop},
-					{Label: "Restore local files", Hint: "local checkout", Destructive: true, Intent: apply(true, false, true)},
-				}
-			}
-			confirm := dialog.NewConfirm(m.palette, "Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout.", dialog.Medium, options)
-			return m.pushDialog(confirm), nil
-		}
-	}
-	confirmShared := func(restoreConversation bool) intent {
-		return func(m Model) (Model, tea.Cmd) {
-			var options []dialog.ConfirmOption[intent]
-			if restoreConversation {
-				options = []dialog.ConfirmOption[intent]{
-					{Label: "Revert conversation only", Intent: apply(false, true, false)},
-					{Label: "Force revert files", Hint: "shared checkout", Destructive: true, Intent: apply(true, true, true)},
-				}
-			} else {
-				options = []dialog.ConfirmOption[intent]{
-					{Label: "Cancel", Intent: noop},
-					{Label: "Force restore files", Hint: "shared checkout", Destructive: true, Intent: apply(true, false, true)},
-				}
-			}
-			confirm := dialog.NewConfirm(m.palette, "Shared workspace warning", "Another active thread shares this local checkout. Reverting files may overwrite its uncommitted work.", dialog.Medium, options)
-			return m.pushDialog(confirm), nil
-		}
-	}
-	isolated := false
-	if shell := m.activeShell(); shell != nil {
-		isolated = shell.IsIsolatedWorktree()
-	}
+	confirmLocal := m.fileRevertConfirm("Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Reverting files will overwrite uncommitted changes in your local checkout.", "local checkout", "Revert local files", "Restore local files", apply)
+	confirmShared := m.fileRevertConfirm("Shared workspace warning", "Another active thread shares this local checkout. Reverting files may overwrite its uncommitted work.", "shared checkout", "Force revert files", "Force restore files", apply)
+	isolated := m.isIsolatedWorktree()
 	fileOption := func(label string, restoreConversation bool) dialog.ConfirmOption[intent] {
 		switch {
 		case isolated:
@@ -147,10 +116,25 @@ func (m Model) openRollbackWithTitle(target domain.Checkpoint, title string) (Mo
 		note = fileOnlyRollbackNote(target, !canRollbackConv)
 		options = []dialog.ConfirmOption[intent]{
 			fileOption("Restore files only", false),
-			{Label: "Cancel", Intent: noop},
+			{Label: "Cancel", Intent: noopIntent},
 		}
 	}
 	return m.pushDialog(dialog.NewConfirm(m.palette, title, note, dialog.Medium, options)), nil
+}
+
+func (m Model) fileRevertConfirm(title, body, checkoutHint, revertLabel, restoreLabel string, apply func(restoreFiles, restoreConversation, force bool) intent) func(bool) intent {
+	return func(restoreConversation bool) intent {
+		return func(m Model) (Model, tea.Cmd) {
+			keepFiles := dialog.ConfirmOption[intent]{Label: "Cancel", Intent: func(m Model) (Model, tea.Cmd) { return m, nil }}
+			files := dialog.ConfirmOption[intent]{Label: restoreLabel, Hint: checkoutHint, Destructive: true, Intent: apply(true, false, true)}
+			if restoreConversation {
+				keepFiles = dialog.ConfirmOption[intent]{Label: "Revert conversation only", Intent: apply(false, true, false)}
+				files = dialog.ConfirmOption[intent]{Label: revertLabel, Hint: checkoutHint, Destructive: true, Intent: apply(true, true, true)}
+			}
+			confirm := dialog.NewConfirm(m.palette, title, body, dialog.Medium, []dialog.ConfirmOption[intent]{keepFiles, files})
+			return m.pushDialog(confirm), nil
+		}
+	}
 }
 
 func (m Model) openRedo() (Model, tea.Cmd) {
@@ -165,26 +149,21 @@ func (m Model) openRedo() (Model, tea.Cmd) {
 	if !redo.RestoredFiles {
 		return m.redoRollback(RedoCheckpointInput{ThreadID: threadID})
 	}
-	isolated := false
-	if shell := m.activeShell(); shell != nil {
-		isolated = shell.IsIsolatedWorktree()
-	}
-	if isolated {
+	if m.isIsolatedWorktree() {
 		return m.redoRollback(RedoCheckpointInput{ThreadID: threadID})
 	}
-	noop := func(m Model) (Model, tea.Cmd) { return m, nil }
 	applyForce := func(m Model) (Model, tea.Cmd) {
 		return m.redoRollback(RedoCheckpointInput{ThreadID: threadID, Force: true})
 	}
 	if m.hasSharedWorkspaceConflict() {
 		confirm := dialog.NewConfirm(m.palette, "Shared workspace warning", "Another active thread shares this local checkout. Redoing this rollback will overwrite uncommitted work in your local checkout.", dialog.Medium, []dialog.ConfirmOption[intent]{
-			{Label: "Cancel", Intent: noop},
+			{Label: "Cancel", Intent: noopIntent},
 			{Label: "Force redo files", Hint: "shared checkout", Destructive: true, Intent: applyForce},
 		})
 		return m.pushDialog(confirm), nil
 	}
 	confirm := dialog.NewConfirm(m.palette, "Local checkout warning", "This thread runs in the main working tree without an isolated worktree. Redoing this rollback will overwrite uncommitted changes in your local checkout.", dialog.Medium, []dialog.ConfirmOption[intent]{
-		{Label: "Cancel", Intent: noop},
+		{Label: "Cancel", Intent: noopIntent},
 		{Label: "Redo local files", Hint: "local checkout", Destructive: true, Intent: applyForce},
 	})
 	return m.pushDialog(confirm), nil

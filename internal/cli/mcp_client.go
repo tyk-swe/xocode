@@ -47,6 +47,25 @@ func (f mcpScopeFlags) resolve(ctx context.Context, a *client.Client) (domain.MC
 	return target, nil
 }
 
+func (f mcpScopeFlags) withServer(
+	st *rootState,
+	cmd *cobra.Command,
+	rawName string,
+	fn func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error,
+) error {
+	name, err := domain.ValidateMCPServerName(rawName)
+	if err != nil {
+		return err
+	}
+	return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+		target, err := f.resolve(ctx, a)
+		if err != nil {
+			return err
+		}
+		return fn(ctx, a, name, target)
+	})
+}
+
 func parseKVFlag(raw string) (string, string, error) {
 	k, v, ok := strings.Cut(raw, "=")
 	k = strings.TrimSpace(k)
@@ -280,15 +299,7 @@ func newMCPGetCmd(st *rootState) *cobra.Command {
 		Short: "Inspect a client MCP server configuration",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name, err := domain.ValidateMCPServerName(args[0])
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				target, err := scope.resolve(ctx, a)
-				if err != nil {
-					return err
-				}
+			return scope.withServer(st, cmd, args[0], func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error {
 				view, err := a.GetMCPServer(ctx, domain.MCPServerGetInput{
 					Name:   name,
 					Target: target,
@@ -315,15 +326,7 @@ func newMCPRemoveCmd(st *rootState) *cobra.Command {
 		Short:   "Remove a client MCP server or scope override",
 		Args:    cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name, err := domain.ValidateMCPServerName(args[0])
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				target, err := scope.resolve(ctx, a)
-				if err != nil {
-					return err
-				}
+			return scope.withServer(st, cmd, args[0], func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error {
 				removed, err := a.RemoveMCPServer(ctx, domain.MCPServerRemoveInput{
 					Name:   name,
 					Target: target,
@@ -359,15 +362,7 @@ func newMCPToggleCmd(st *rootState, enable bool) *cobra.Command {
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name, err := domain.ValidateMCPServerName(args[0])
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				target, err := scope.resolve(ctx, a)
-				if err != nil {
-					return err
-				}
+			return scope.withServer(st, cmd, args[0], func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error {
 				view, err := a.ToggleMCPServer(ctx, domain.MCPServerToggleInput{
 					Name:    name,
 					Target:  target,
@@ -402,15 +397,7 @@ func newMCPTestCmd(st *rootState) *cobra.Command {
 		Short: "Probe connectivity and tool discovery for a client MCP server",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name, err := domain.ValidateMCPServerName(args[0])
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				target, err := scope.resolve(ctx, a)
-				if err != nil {
-					return err
-				}
+			return scope.withServer(st, cmd, args[0], func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error {
 				status, err := a.TestMCPServer(ctx, domain.MCPServerTestInput{
 					Name:      name,
 					Target:    target,
@@ -601,15 +588,7 @@ func newMCPAuthLogoutCmd(st *rootState) *cobra.Command {
 		Short: "Revoke and remove stored OAuth credentials for an MCP server",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name, err := domain.ValidateMCPServerName(args[0])
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				target, err := scope.resolve(ctx, a)
-				if err != nil {
-					return err
-				}
+			return scope.withServer(st, cmd, args[0], func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error {
 				status, err := a.LogoutMCPOAuth(ctx, domain.MCPOAuthLogoutInput{
 					Name:   name,
 					Target: target,
@@ -636,15 +615,7 @@ func newMCPAuthStatusCmd(st *rootState) *cobra.Command {
 		Short: "Show OAuth authentication status for an MCP server",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			name, err := domain.ValidateMCPServerName(args[0])
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				target, err := scope.resolve(ctx, a)
-				if err != nil {
-					return err
-				}
+			return scope.withServer(st, cmd, args[0], func(ctx context.Context, a *client.Client, name string, target domain.MCPServerTarget) error {
 				status, err := a.GetMCPOAuthStatus(ctx, domain.MCPOAuthStatusInput{
 					Name:   name,
 					Target: target,

@@ -143,22 +143,10 @@ func (a *Adapter) effectiveRequirements() requirementsState {
 			break
 		}
 		if req.AllowedApprovalPolicies != nil {
-			fileApprovals := make(map[string]struct{}, len(*req.AllowedApprovalPolicies))
-			for _, v := range *req.AllowedApprovalPolicies {
-				if norm := normalizeRequirementApproval(v); norm != "" {
-					fileApprovals[norm] = struct{}{}
-				}
-			}
-			allowedApprovals = intersectRequirementSets(allowedApprovals, fileApprovals)
+			allowedApprovals = intersectRequirementSets(allowedApprovals, requirementSet(*req.AllowedApprovalPolicies, normalizeRequirementApproval))
 		}
 		if req.AllowedSandboxModes != nil {
-			fileSandboxes := make(map[string]struct{}, len(*req.AllowedSandboxModes))
-			for _, v := range *req.AllowedSandboxModes {
-				if norm := normalizeRequirementSandbox(v); norm != "" {
-					fileSandboxes[norm] = struct{}{}
-				}
-			}
-			allowedSandboxes = intersectRequirementSets(allowedSandboxes, fileSandboxes)
+			allowedSandboxes = intersectRequirementSets(allowedSandboxes, requirementSet(*req.AllowedSandboxModes, normalizeRequirementSandbox))
 		}
 	}
 
@@ -182,6 +170,16 @@ func (a *Adapter) effectiveRequirements() requirementsState {
 	a.reqCache.valid = true
 	a.reqCache.mu.Unlock()
 	return state
+}
+
+func requirementSet(values []string, normalize func(string) string) map[string]struct{} {
+	out := make(map[string]struct{}, len(values))
+	for _, v := range values {
+		if norm := normalize(v); norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	return out
 }
 
 func intersectRequirementSets(existing, incoming map[string]struct{}) map[string]struct{} {

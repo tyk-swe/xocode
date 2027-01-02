@@ -256,6 +256,18 @@ func ExitTurnOutcome(interrupted bool, exitErr error, defaultMsg string) (domain
 	}
 }
 
+func (s TurnScope) emitDeltaEvent(emitter *EventEmitter, upd TextDeltaUpdate, typ ProviderEventType, messageID *domain.MessageID, itemID *domain.TurnItemID, now time.Time) {
+	if upd.Delta == "" {
+		return
+	}
+	ev := s.Event(typ)
+	ev.MessageID = messageID
+	ev.ItemID = itemID
+	ev.Delta = upd.Delta
+	ev.Timestamp = now
+	emitter.Emit(ev)
+}
+
 func (s TurnScope) EmitCoalescedReasoning(
 	emitter *EventEmitter,
 	upd TextDeltaUpdate,
@@ -267,13 +279,7 @@ func (s TurnScope) EmitCoalescedReasoning(
 	startedAt *time.Time,
 	now time.Time,
 ) {
-	if upd.Delta != "" {
-		ev := s.Event(EventReasoningDelta)
-		ev.ItemID = &itemID
-		ev.Delta = upd.Delta
-		ev.Timestamp = now
-		emitter.Emit(ev)
-	}
+	s.emitDeltaEvent(emitter, upd, EventReasoningDelta, nil, &itemID, now)
 	if !upd.Completed {
 		return
 	}
@@ -302,14 +308,7 @@ func (s TurnScope) EmitCoalescedAssistant(
 	emitTurnItem bool,
 	now time.Time,
 ) {
-	if upd.Delta != "" {
-		ev := s.Event(EventTextDelta)
-		ev.MessageID = &msgID
-		ev.ItemID = &itemID
-		ev.Delta = upd.Delta
-		ev.Timestamp = now
-		emitter.Emit(ev)
-	}
+	s.emitDeltaEvent(emitter, upd, EventTextDelta, &msgID, &itemID, now)
 	if !upd.Completed {
 		return
 	}

@@ -533,6 +533,15 @@ func envSliceToMap(env []string) map[string]string {
 	return out
 }
 
+func TestWithLocalNoProxyExactFillsEmptyLowercaseNoProxy(t *testing.T) {
+	t.Parallel()
+	got := envSliceToMap(provider.WithLocalNoProxyExact([]string{"HTTP_PROXY=http://proxy:8080", "no_proxy="}))
+	for _, key := range []string{"NO_PROXY", "no_proxy"} {
+		if !strings.Contains(got[key], "127.0.0.1") || !strings.Contains(got[key], "localhost") {
+			t.Fatalf("%s must bypass the proxy for loopback, got %q", key, got[key])
+		}
+	}
+}
 func TestMergeSessionEnvRespectsExplicitProviderGitHubToken(t *testing.T) {
 	t.Setenv("GH_HOST", "ghe.stale.local")
 	t.Setenv("GH_TOKEN", "gho_ambient_gh")

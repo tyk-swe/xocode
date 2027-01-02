@@ -151,6 +151,20 @@ func scrollHint(p ui.Palette, width, from, height, total int) string {
 	return strings.Repeat(" ", inset) + ui.Fg(p.Muted).Render(ui.Truncate(label, width-2*inset))
 }
 
+func noteLines(p ui.Palette, note string, screen Size, width int) []string {
+	if note == "" {
+		return nil
+	}
+	room := max(place(screen, width, 1).Dx()-2*inset, 1)
+	text := ui.Fg(p.Text)
+	var lines []string
+	for line := range strings.SplitSeq(ansi.Wrap(note, room, ""), "\n") {
+		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
+	}
+	limit := max(screen.Height/3, 1)
+	return append(lines[max(len(lines)-limit, 0):], "")
+}
+
 func ClickedHeaderClose(msg tea.MouseClickMsg, area uv.Rectangle, nested bool) bool {
 	if msg.Button != tea.MouseLeft {
 		return false

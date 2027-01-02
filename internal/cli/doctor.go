@@ -64,7 +64,7 @@ func newDoctorCmd(st *rootState) *cobra.Command {
 					report.ThreadCount, report.ArchivedThreadCount, report.DeletedThreadCount)
 				fmt.Fprintf(out, "History Records:   %d events, %d command records\n", report.EventCount, report.ReceiptCount)
 				fmt.Fprintf(out, "Workflows:         %d runs, %d pending asks\n", report.WorkflowRunCount, report.PendingWorkflowAsks)
-				fmt.Fprintf(out, "Background Queue:  %s\n", formatDoctorQueueHealth(report.OutboxCounts))
+				fmt.Fprintf(out, "Background Queue:  %s\n", usererr.FormatDoctorQueueHealth(usererr.CLI, report.OutboxCounts))
 				writeDoctorVCS(out, report.VCS)
 
 				fmt.Fprintf(out, "Providers:         %d\n", len(report.Providers))
@@ -314,11 +314,11 @@ func writeDoctorProcesses(out io.Writer, diag service.ProcessDiagnostics) {
 	case diag.Error != "":
 		fmt.Fprintf(out, "Child Processes:   unavailable (%s)\n", diag.Error)
 		return
-	case len(diag.Processes) == 0:
-		fmt.Fprintf(out, "Child Processes:   0 active (root pid %d)\n", diag.RootPID)
-		return
 	}
 	fmt.Fprintf(out, "Child Processes:   %d active (root pid %d)\n", len(diag.Processes), diag.RootPID)
+	if len(diag.Processes) == 0 {
+		return
+	}
 	tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "  PID\tPPID\tDEPTH\tCATEGORY\tCPU%\tRSS\tELAPSED\tSTARTED\tSTART_MS\tCOMMAND")
 	for _, p := range diag.Processes {
@@ -389,10 +389,6 @@ func doctorHealthError(report app.DoctorReport) error {
 		return fmt.Errorf("doctor checks failed")
 	}
 	return fmt.Errorf("doctor checks failed: %s", strings.Join(reasons, ", "))
-}
-
-func formatDoctorQueueHealth(counts map[string]int64) string {
-	return usererr.FormatDoctorQueueHealth(usererr.CLI, counts)
 }
 
 func skippedWorktreeOrphans(orphans []app.OrphanWorktreeReport) []app.OrphanWorktreeReport {

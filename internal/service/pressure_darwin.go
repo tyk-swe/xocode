@@ -12,11 +12,7 @@ func samplePlatformHealth(path string, out *HostHealth) {
 		var st unix.Statfs_t
 		if err := unix.Statfs(path, &st); err == nil && st.Blocks > 0 {
 			bsize := uint64(st.Bsize)
-			total := st.Blocks * bsize
-			avail := st.Bavail * bsize
-			out.DiskTotalBytes = total
-			out.DiskAvailableBytes = avail
-			out.DiskUsedPercent = float64(total-min(total, avail)) / float64(total) * 100
+			setDiskUsage(out, st.Blocks*bsize, st.Bavail*bsize)
 		}
 	}
 }

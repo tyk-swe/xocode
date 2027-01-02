@@ -158,32 +158,29 @@ func (r *ProjectIssueResolver) listFromBindings(ctx context.Context, cwd, state,
 	}
 
 	openSlots := make([]openSlot, len(bindings))
-	if len(bindings) > 0 {
-		var openGroup errgroup.Group
-		openGroup.SetLimit(maxIssueQueryConcurrency)
-		for i, b := range bindings {
-			openGroup.Go(func() error {
-				client, err := r.openBinding(ctx, b)
-				openSlots[i] = openSlot{client: client, err: err}
-				return nil
-			})
-		}
-		_ = openGroup.Wait()
+	var openGroup errgroup.Group
+	openGroup.SetLimit(maxIssueQueryConcurrency)
+	for i, b := range bindings {
+		openGroup.Go(func() error {
+			client, err := r.openBinding(ctx, b)
+			openSlots[i] = openSlot{client: client, err: err}
+			return nil
+		})
+	}
+	_ = openGroup.Wait()
 
-		opened := 0
-		var firstOpenErr error
-		for _, slot := range openSlots {
-			if slot.err != nil {
-				if firstOpenErr == nil {
-					firstOpenErr = slot.err
-				}
-				continue
+	var firstOpenErr error
+	failedOpens := 0
+	for _, slot := range openSlots {
+		if slot.err != nil {
+			failedOpens++
+			if firstOpenErr == nil {
+				firstOpenErr = slot.err
 			}
-			opened++
 		}
-		if opened == 0 && firstOpenErr != nil {
-			return nil, firstOpenErr
-		}
+	}
+	if failedOpens == len(openSlots) && firstOpenErr != nil {
+		return nil, firstOpenErr
 	}
 
 	listSlots := make([]listSlot, len(bindings))

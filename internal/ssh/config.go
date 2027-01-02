@@ -147,10 +147,9 @@ func BaseArgs(cfg ResolvedConfig, extraOpts ...string) []string {
 		"-o", "ServerAliveInterval=15",
 		"-o", "ServerAliveCountMax=3",
 	}
-	if cfg.ControlMasterAlive {
-		args = append(args, "-o", "ControlMaster=no")
-	} else {
-		args = append(args, "-o", "ControlMaster=no", "-o", "ControlPath=none")
+	args = append(args, "-o", "ControlMaster=no")
+	if !cfg.ControlMasterAlive {
+		args = append(args, "-o", "ControlPath=none")
 	}
 	args = append(args, extraOpts...)
 	return args

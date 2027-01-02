@@ -119,9 +119,7 @@ func newProviderListCmd(st *rootState) *cobra.Command {
 						Command:      pcfg.Command,
 					})
 				}
-				slices.SortFunc(entries, func(a, b providerListEntry) int {
-					return cmp.Compare(a.InstanceID, b.InstanceID)
-				})
+				slices.SortFunc(entries, func(a, b providerListEntry) int { return cmp.Compare(a.InstanceID, b.InstanceID) })
 
 				return writeList(st, cmd, entries, "No providers configured.",
 					"ID\tDRIVER\tNAME\tSTATUS\tDEFAULT MODEL\tMODELS\tCAPABILITIES",
@@ -177,9 +175,7 @@ func newProviderStatusCmd(st *rootState) *cobra.Command {
 						Status:  providerProbeStatus(enabled, false, false),
 					})
 				}
-				slices.SortFunc(entries, func(a, b providerStatusEntry) int {
-					return cmp.Compare(a.InstanceID, b.InstanceID)
-				})
+				slices.SortFunc(entries, func(a, b providerStatusEntry) int { return cmp.Compare(a.InstanceID, b.InstanceID) })
 				return writeList(st, cmd, entries, "No providers registered.",
 					"ID\tDRIVER\tSTATUS\tVERSION\tEXECUTABLE\tDETAIL",
 					func(w io.Writer, e providerStatusEntry) {

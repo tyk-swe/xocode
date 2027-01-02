@@ -95,14 +95,14 @@ type operationSpec[T any] struct {
 }
 
 func operation[T any](m Model, title string, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
-	return startOperation(m, title, failure != nil, run, success, failure)
+	return runOperation(m, title, failure != nil, run, success, failure)
 }
 
 func mutateOperation[T any](m Model, title string, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
-	return startOperation(m, title, true, run, success, failure)
+	return runOperation(m, title, true, run, success, failure)
 }
 
-func startOperation[T any](m Model, title string, submitting bool, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
+func runOperation[T any](m Model, title string, submitting bool, run func(context.Context, Backend) (T, error), success func(Model, T) (Model, tea.Cmd), failure func(Model, T, error) (Model, tea.Cmd)) (Model, tea.Cmd) {
 	return startOperationWithSpec(m, operationSpec[T]{
 		title:       title,
 		submitting:  submitting,
@@ -194,13 +194,7 @@ func (m Model) finishOperation(msg operationResult) (Model, tea.Cmd) {
 	}
 	if idx := slices.IndexFunc(m.backgroundOps, func(op backgroundOp) bool { return op.panel == msg.panel }); idx >= 0 {
 		m.backgroundOps = slices.Delete(slices.Clone(m.backgroundOps), idx, idx+1)
-		if msg.applyBG != nil {
-			return msg.applyBG(m)
-		}
-		if msg.err != nil {
-			return m, m.setToast(toastError, formatErrorWithContext(msg.title+" failed", msg.err))
-		}
-		return m, m.setToast(toastSuccess, msg.title+" completed")
+		return msg.applyBG(m)
 	}
 	return m, nil
 }

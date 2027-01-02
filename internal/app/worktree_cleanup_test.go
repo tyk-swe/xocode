@@ -19,6 +19,18 @@ import (
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
+func newWorktreeThread(t *testing.T, a *App, ctx context.Context, projectID domain.ProjectID, title string) domain.ThreadProjection {
+	t.Helper()
+	tp, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
+		ProjectID:      projectID,
+		Title:          title,
+		ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
+		CreateWorktree: true,
+	})
+	check.NoError(t, err, "CreateThread "+title)
+	return tp
+}
+
 func initCleanupTestRepo(t *testing.T, dir string) string {
 	t.Helper()
 	check.NoError(t, os.MkdirAll(dir, 0o755), "mkdir repo")
@@ -72,22 +84,11 @@ func TestWorktreeCleanupSweeperTriggersDirtyProtectionAndDoctor(t *testing.T) {
 	project, _, err := a.RegisterProject(ctx, repo, "CleanupRepo")
 	check.NoError(t, err, "RegisterProject")
 
-	newWTThread := func(title string) domain.ThreadProjection {
-		tp, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
-			ProjectID:      project.ID,
-			Title:          title,
-			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
-			CreateWorktree: true,
-		})
-		check.NoError(t, err, "CreateThread "+title)
-		return tp
-	}
-
-	cleanSettled := newWTThread("clean settled")
-	cleanMergedPR := newWTThread("clean merged pr")
-	dirtySettled := newWTThread("dirty settled")
-	unpushedSettled := newWTThread("unpushed settled")
-	activeThread := newWTThread("active thread")
+	cleanSettled := newWorktreeThread(t, a, ctx, project.ID, "clean settled")
+	cleanMergedPR := newWorktreeThread(t, a, ctx, project.ID, "clean merged pr")
+	dirtySettled := newWorktreeThread(t, a, ctx, project.ID, "dirty settled")
+	unpushedSettled := newWorktreeThread(t, a, ctx, project.ID, "unpushed settled")
+	activeThread := newWorktreeThread(t, a, ctx, project.ID, "active thread")
 
 	// Settle cleanSettled, dirtySettled, and unpushedSettled.
 	for _, tid := range []domain.ThreadID{cleanSettled.Thread.ID, dirtySettled.Thread.ID, unpushedSettled.Thread.ID} {
@@ -527,24 +528,13 @@ func TestWorktreeCleanupReclaimsRebuildableCachesAndPrunesCoWCache(t *testing.T)
 	_, err = a.ConfigureProject(ctx, project.ID, ProjectConfigPatch{CleanupEnabled: new(true)})
 	check.NoError(t, err, "ConfigureProject")
 
-	newWTThread := func(title string) domain.ThreadProjection {
-		tp, err := a.Engine().Threads.CreateThread(ctx, orchestrator.CreateThreadInput{
-			ProjectID:      project.ID,
-			Title:          title,
-			ModelSelection: domain.ModelSelection{InstanceID: "mock", Model: "mock-1"},
-			CreateWorktree: true,
-		})
-		check.NoError(t, err, "CreateThread "+title)
-		return tp
-	}
-
 	const (
 		overThreshold  = checkpoint.RebuildableCacheMinBytes + 1024*1024
 		underThreshold = checkpoint.RebuildableCacheMinBytes - 1024*1024
 	)
 
 	// 1. Kept pinned worktree with a merged PR (kept because pinned) and various cache candidates.
-	keptIdle := newWTThread("kept pinned merged-pr")
+	keptIdle := newWorktreeThread(t, a, ctx, project.ID, "kept pinned merged-pr")
 	_, err = a.Engine().Dispatch(ctx, domain.ThreadPinSetCommand{
 		BaseCommand: domain.NewBaseCommand(keptIdle.Thread.ID, domain.CmdThreadPinSet),
 		Pinned:      true,
@@ -585,7 +575,7 @@ func TestWorktreeCleanupReclaimsRebuildableCachesAndPrunesCoWCache(t *testing.T)
 	check.NoError(t, os.Symlink(outsideDir, symlinkCache), "symlink outside cache")
 
 	// 2. Dirty settled worktree skipped by ProtectDirty should still have its large node_modules reclaimed.
-	dirtySettled := newWTThread("dirty settled")
+	dirtySettled := newWorktreeThread(t, a, ctx, project.ID, "dirty settled")
 	_, err = a.Engine().Dispatch(ctx, domain.ThreadSettleSetCommand{
 		BaseCommand: domain.NewBaseCommand(dirtySettled.Thread.ID, domain.CmdThreadSettleSet),
 		Settled:     true,
@@ -596,7 +586,7 @@ func TestWorktreeCleanupReclaimsRebuildableCachesAndPrunesCoWCache(t *testing.T)
 	writeSparseFile(t, filepath.Join(dirtyNodeModules, "dep.bin"), overThreshold)
 
 	// 3. Kept pinned worktree with an active workspace lease must be skipped.
-	leasedIdle := newWTThread("leased idle")
+	leasedIdle := newWorktreeThread(t, a, ctx, project.ID, "leased idle")
 	_, err = a.Engine().Dispatch(ctx, domain.ThreadPinSetCommand{
 		BaseCommand: domain.NewBaseCommand(leasedIdle.Thread.ID, domain.CmdThreadPinSet),
 		Pinned:      true,

@@ -135,12 +135,17 @@ func (b *toolkitBuilder) targetIssues(ctx context.Context, input issueTargetInpu
 	return tracker, cwd, nil
 }
 
-func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetInput) (forge.IssueItem, error) {
+func (b *toolkitBuilder) issueTarget(ctx context.Context, input issueTargetInput) (forge.IssueTracker, string, string, error) {
 	ref := cmp.Or(input.URL, input.Key)
 	if ref == "" {
-		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
+		return nil, "", "", fail(ErrCodeInvalidRequest, "url or key is required")
 	}
 	issues, cwd, err := b.targetIssues(ctx, input, ref)
+	return issues, cwd, ref, err
+}
+
+func (b *toolkitBuilder) handleReadIssue(ctx context.Context, input issueTargetInput) (forge.IssueItem, error) {
+	issues, cwd, ref, err := b.issueTarget(ctx, input)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -178,8 +183,7 @@ type updateIssueInput struct {
 }
 
 func (b *toolkitBuilder) handleUpdateIssue(ctx context.Context, input updateIssueInput) (forge.IssueItem, error) {
-	ref := cmp.Or(input.URL, input.Key)
-	if ref == "" {
+	if cmp.Or(input.URL, input.Key) == "" {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
 	}
 	update := forge.UpdateIssueInput{
@@ -191,7 +195,7 @@ func (b *toolkitBuilder) handleUpdateIssue(ctx context.Context, input updateIssu
 	if update.Empty() {
 		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "specify at least one field to update: title, body, labels, or assignees")
 	}
-	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput, ref)
+	issues, cwd, ref, err := b.issueTarget(ctx, input.issueTargetInput)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -205,12 +209,8 @@ type commentIssueInput struct {
 }
 
 func (b *toolkitBuilder) handleCommentOnIssue(ctx context.Context, input commentIssueInput) (forge.IssueItem, error) {
-	ref := cmp.Or(input.URL, input.Key)
-	if ref == "" {
-		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
-	}
 	internal := strings.EqualFold(strings.TrimSpace(input.Audience), string(domain.IssueAudienceInternal))
-	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput, ref)
+	issues, cwd, ref, err := b.issueTarget(ctx, input.issueTargetInput)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -223,11 +223,7 @@ type setIssueStateInput struct {
 }
 
 func (b *toolkitBuilder) handleSetIssueState(ctx context.Context, input setIssueStateInput) (forge.IssueItem, error) {
-	ref := cmp.Or(input.URL, input.Key)
-	if ref == "" {
-		return forge.IssueItem{}, fail(ErrCodeInvalidRequest, "url or key is required")
-	}
-	issues, cwd, err := b.targetIssues(ctx, input.issueTargetInput, ref)
+	issues, cwd, ref, err := b.issueTarget(ctx, input.issueTargetInput)
 	if err != nil {
 		return forge.IssueItem{}, err
 	}
@@ -285,11 +281,8 @@ func (b *toolkitBuilder) storedIssue(ctx context.Context, tid domain.ThreadID, i
 }
 
 func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	issue, err := b.linkedIssue(ctx, tid, input)
@@ -305,11 +298,8 @@ func (b *toolkitBuilder) handleLinkIssue(ctx context.Context, input issueTargetI
 }
 
 func (b *toolkitBuilder) handleUnlinkIssue(ctx context.Context, input issueTargetInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	issue, err := b.storedIssue(ctx, tid, input)

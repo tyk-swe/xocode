@@ -98,9 +98,8 @@ func isExplicitGitHubTokenKey(key string) bool {
 	switch key {
 	case "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN":
 		return true
-	default:
-		return false
 	}
+	return false
 }
 
 func HasExplicitGitHubToken(env []string) bool {
@@ -129,34 +128,40 @@ func isGitHubRoutingEnvKey(key string) bool {
 	return isExplicitGitHubTokenKey(key) || key == "GH_HOST"
 }
 
+func filterSessionEnv(skipGitHub bool, sessionEnv map[string]string) map[string]string {
+	filtered := make(map[string]string, len(sessionEnv))
+	for k, v := range sessionEnv {
+		if skipGitHub && isGitHubRoutingEnvKey(k) {
+			continue
+		}
+		filtered[k] = v
+	}
+	return filtered
+}
+
+func ambientEnvMap(stripGitHub bool) map[string]string {
+	base := os.Environ()
+	out := make(map[string]string, len(base))
+	for _, entry := range base {
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok || (stripGitHub && isGitHubRoutingEnvKey(key)) {
+			continue
+		}
+		out[key] = val
+	}
+	return out
+}
+
 func MergeSessionEnv(providerEnv []string, sessionEnv map[string]string) []string {
 	if len(sessionEnv) == 0 {
 		return EnsureBaseEnv(providerEnv)
 	}
 	skipGitHub := HasExplicitGitHubToken(providerEnv)
-	filteredSession := make(map[string]string, len(sessionEnv))
-	for k, v := range sessionEnv {
-		if skipGitHub && isGitHubRoutingEnvKey(k) {
-			continue
-		}
-		filteredSession[k] = v
-	}
+	filteredSession := filterSessionEnv(skipGitHub, sessionEnv)
 	if len(filteredSession) == 0 {
 		return EnsureBaseEnv(providerEnv)
 	}
-	stripAmbientGitHub := !skipGitHub && HasExplicitGitHubTokenMap(filteredSession)
-	base := os.Environ()
-	merged := make(map[string]string, len(base)+len(filteredSession)+len(providerEnv))
-	for _, entry := range base {
-		key, val, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if stripAmbientGitHub && isGitHubRoutingEnvKey(key) {
-			continue
-		}
-		merged[key] = val
-	}
+	merged := ambientEnvMap(!skipGitHub && HasExplicitGitHubTokenMap(filteredSession))
 	for k, v := range filteredSession {
 		merged[k] = v
 	}
@@ -175,29 +180,11 @@ func MergeSessionEnv(providerEnv []string, sessionEnv map[string]string) []strin
 
 func MergeSessionEnvMap(providerEnv, sessionEnv map[string]string) map[string]string {
 	skipGitHub := HasExplicitGitHubTokenMap(providerEnv)
-	filteredSession := make(map[string]string, len(sessionEnv))
-	for k, v := range sessionEnv {
-		if skipGitHub && isGitHubRoutingEnvKey(k) {
-			continue
-		}
-		filteredSession[k] = v
-	}
+	filteredSession := filterSessionEnv(skipGitHub, sessionEnv)
 	if len(providerEnv) == 0 && len(filteredSession) == 0 {
 		return nil
 	}
-	stripAmbientGitHub := !skipGitHub && HasExplicitGitHubTokenMap(filteredSession)
-	base := os.Environ()
-	out := make(map[string]string, len(base)+len(filteredSession)+len(providerEnv))
-	for _, entry := range base {
-		key, val, ok := strings.Cut(entry, "=")
-		if !ok {
-			continue
-		}
-		if stripAmbientGitHub && isGitHubRoutingEnvKey(key) {
-			continue
-		}
-		out[key] = val
-	}
+	out := ambientEnvMap(!skipGitHub && HasExplicitGitHubTokenMap(filteredSession))
 	for k, v := range filteredSession {
 		out[k] = v
 	}
@@ -283,8 +270,9 @@ func WithLocalNoProxyExact(env []string) []string {
 	if !hasProxy {
 		return base
 	}
+	upper, _ := lookupEnvValue(base, "NO_PROXY")
 	overrides := map[string]string{
-		"NO_PROXY": appendLoopbackNoProxy(envValue(base, "NO_PROXY")),
+		"NO_PROXY": appendLoopbackNoProxy(upper),
 	}
 	if existing, found := lookupEnvValue(base, "no_proxy"); found {
 		overrides["no_proxy"] = appendLoopbackNoProxy(existing)
@@ -299,11 +287,6 @@ func lookupEnvValue(env []string, key string) (string, bool) {
 		}
 	}
 	return "", false
-}
-
-func envValue(env []string, key string) string {
-	v, _ := lookupEnvValue(env, key)
-	return v
 }
 
 func appendLoopbackNoProxy(current string) string {
@@ -383,10 +366,7 @@ func ProbeCommand(ctx context.Context, binary string, extraArgs, probeArgs, env 
 	if len(extraArgs) == 0 {
 		return run(probeArgs)
 	}
-	args := make([]string, 0, len(extraArgs)+len(probeArgs))
-	args = append(args, extraArgs...)
-	args = append(args, probeArgs...)
-	out, err := run(args)
+	out, err := run(append(slices.Clone(extraArgs), probeArgs...))
 	if err == nil || isTestHarnessArgs(extraArgs) {
 		return out, err
 	}

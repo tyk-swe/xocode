@@ -1315,6 +1315,22 @@ func isGitHubHeadMismatchMessage(msg string) bool {
 
 type ghCheckLink struct{ Name, State, Link string }
 
+func (g *GitHubClient) checkLinks(ctx context.Context, cwd string, target PullRequestIdentity) ([]ghCheckLink, error) {
+	args, err := prArgs("checks", target)
+	if err != nil {
+		return nil, err
+	}
+	out, err := g.runGH(ctx, cwd, append(args, "--json", "name,state,link")...)
+	if err != nil {
+		return nil, err
+	}
+	var checks []ghCheckLink
+	if err := json.Unmarshal(out, &checks); err != nil {
+		return nil, err
+	}
+	return checks, nil
+}
+
 func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullRequestIdentity, check string, tailLines int) ([]CheckLogEntry, error) {
 	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(target))
 	limitLines := tailLines
@@ -1324,17 +1340,8 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 	if limitLines > 2000 {
 		limitLines = 2000
 	}
-	args, err := prArgs("checks", target)
+	checks, err := g.checkLinks(ghCtx, cwd, target)
 	if err != nil {
-		return nil, err
-	}
-	args = append(args, "--json", "name,state,link")
-	out, err := g.runGH(ghCtx, cwd, args...)
-	if err != nil {
-		return nil, err
-	}
-	var checks []ghCheckLink
-	if err := json.Unmarshal(out, &checks); err != nil {
 		return nil, err
 	}
 	entries := make([]CheckLogEntry, 0, len(checks))
@@ -1378,17 +1385,8 @@ func (g *GitHubClient) CILogs(ctx context.Context, cwd string, target PullReques
 
 func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullRequestIdentity, check string) ([]RerunCheckEntry, error) {
 	ghCtx := withGitHubRemote(ctx, remoteForPRTarget(target))
-	args, err := prArgs("checks", target)
+	checks, err := g.checkLinks(ghCtx, cwd, target)
 	if err != nil {
-		return nil, err
-	}
-	args = append(args, "--json", "name,state,link")
-	out, err := g.runGH(ghCtx, cwd, args...)
-	if err != nil {
-		return nil, err
-	}
-	var checks []ghCheckLink
-	if err := json.Unmarshal(out, &checks); err != nil {
 		return nil, err
 	}
 	isFailedState := func(state string) bool {
@@ -1410,38 +1408,27 @@ func (g *GitHubClient) CIRerun(ctx context.Context, cwd string, target PullReque
 			continue
 		}
 		runID, jobID := parseActionsRunJob(c.Link)
+		key, args := "", []string{}
 		if check != "" && jobID != "" {
-			if seen["job:"+jobID] {
-				continue
-			}
-			seen["job:"+jobID] = true
-			rerunArgs, err := appendGHRepoArg([]string{"run", "rerun", "--job", jobID}, target)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := g.runGH(ghCtx, cwd, rerunArgs...); err != nil {
-				msg := err.Error()
-				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
-			} else {
-				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: true})
-			}
-			continue
+			key, args = "job:"+jobID, []string{"run", "rerun", "--job", jobID}
+		} else if runID != "" {
+			key, args = "run:"+runID, []string{"run", "rerun", runID, "--failed"}
 		}
-		if runID != "" {
-			if seen["run:"+runID] {
+		if key != "" {
+			if seen[key] {
 				continue
 			}
-			seen["run:"+runID] = true
-			rerunArgs, err := appendGHRepoArg([]string{"run", "rerun", runID, "--failed"}, target)
+			seen[key] = true
+			rerunArgs, err := appendGHRepoArg(args, target)
 			if err != nil {
 				return nil, err
 			}
+			entry := RerunCheckEntry{Name: c.Name, Rerun: true}
 			if _, err := g.runGH(ghCtx, cwd, rerunArgs...); err != nil {
 				msg := err.Error()
-				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: false, Detail: &msg})
-			} else {
-				entries = append(entries, RerunCheckEntry{Name: c.Name, Rerun: true})
+				entry.Rerun, entry.Detail = false, &msg
 			}
+			entries = append(entries, entry)
 			continue
 		}
 		msg := "check link does not reference a GitHub Actions run"

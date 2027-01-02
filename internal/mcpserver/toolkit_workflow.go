@@ -74,15 +74,23 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 	case "store":
 		entries, err := wfStore.ListKV(ctx, input.Key)
 		return map[string]any{"entries": entries}, err
-	case "store_set":
-		if err := forbidSubagent(b.scope, "xo_workflow store_set"); err != nil {
+	case "store_set", "store_delete":
+		op := "xo_workflow " + input.Action
+		if err := forbidSubagent(b.scope, op); err != nil {
 			return nil, err
 		}
-		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_workflow store_set"); err != nil {
+		if err := requireHostAccessCaller(ctx, b.backend, b.scope, op); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(input.Key) == "" {
 			return nil, fail(ErrCodeInvalidRequest, "key is required")
+		}
+		if input.Action == "store_delete" {
+			deleted, err := wfStore.DeleteKV(ctx, input.Key)
+			if err != nil {
+				return nil, mapOrchestratorError(err)
+			}
+			return map[string]any{"deleted": deleted}, nil
 		}
 		if !input.hasValue {
 			return nil, fail(ErrCodeInvalidRequest, "value is required for store_set")
@@ -91,21 +99,6 @@ func (b *toolkitBuilder) handleWorkflow(ctx context.Context, input workflowInput
 			return nil, mapOrchestratorError(err)
 		}
 		return map[string]any{"entries": []store.WorkflowKVEntry{{Key: input.Key, Value: input.Value}}}, nil
-	case "store_delete":
-		if err := forbidSubagent(b.scope, "xo_workflow store_delete"); err != nil {
-			return nil, err
-		}
-		if err := requireHostAccessCaller(ctx, b.backend, b.scope, "xo_workflow store_delete"); err != nil {
-			return nil, err
-		}
-		if strings.TrimSpace(input.Key) == "" {
-			return nil, fail(ErrCodeInvalidRequest, "key is required")
-		}
-		deleted, err := wfStore.DeleteKV(ctx, input.Key)
-		if err != nil {
-			return nil, mapOrchestratorError(err)
-		}
-		return map[string]any{"deleted": deleted}, nil
 	case "signal", "start", "resume", "cancel":
 	default:
 		return nil, failf(ErrCodeInvalidRequest, "unknown workflow action %q", input.Action)

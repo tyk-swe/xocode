@@ -101,14 +101,14 @@ func streamedReply(events []provider.ProviderEvent) string {
 
 func turnEvents(t *testing.T, sess provider.SessionHandle) []provider.ProviderEvent {
 	t.Helper()
-	return collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	return collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		return ev.Type == provider.EventTurnTerminal
 	})
 }
 
-func collectEventsUntil(t *testing.T, ch <-chan provider.ProviderEvent, timeout time.Duration, stop func(provider.ProviderEvent) bool) []provider.ProviderEvent {
+func collectEventsUntil(t *testing.T, ch <-chan provider.ProviderEvent, stop func(provider.ProviderEvent) bool) []provider.ProviderEvent {
 	t.Helper()
-	timer := time.NewTimer(timeout)
+	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	var collected []provider.ProviderEvent
 	for {
@@ -397,7 +397,7 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 
 	var permReq *domain.RuntimeRequest
 	var toolItemID domain.TurnItemID
-	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		if ev.TurnItem != nil && ev.TurnItem.Type == domain.TurnItemCommandExecution {
 			toolItemID = ev.TurnItem.ID
 		}
@@ -432,7 +432,7 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 
 	providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, "ask_permission_no_reject"))
 	var permReq2 *domain.RuntimeRequest
-	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 			permReq2 = ev.RuntimeRequest
 			return true
@@ -464,7 +464,7 @@ func TestAdapterPermissionApprovalAndDecline(t *testing.T) {
 
 	providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, "ask_permission_allow_always"))
 	var permReq3 *domain.RuntimeRequest
-	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 			permReq3 = ev.RuntimeRequest
 			return true
@@ -502,7 +502,7 @@ func TestAdapterDeclineRejectsOnceOrCancels(t *testing.T) {
 	providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, "ask_permission_colliding_ids"))
 
 	decline := domain.ApprovalDecline
-	events := collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	events := collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 			if err := sess.RespondToRuntimeRequest(ctx, provider.RespondToRequestInput{RequestID: ev.RuntimeRequest.ID, Decision: &decline}); err != nil {
 				t.Fatalf("RespondToRuntimeRequest: %v", err)
@@ -555,7 +555,7 @@ func TestAdapterInterruptAndToolSettlement(t *testing.T) {
 	providertest.StartTurn(t, ctx, sess, input)
 
 	// Wait until the slow prompt has started streaming so Cancel is past the prompt-active gate.
-	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		return ev.Type == provider.EventTextDelta
 	})
 
@@ -1154,14 +1154,6 @@ func TestAgentToolsReachACPAgentsThroughTheBridge(t *testing.T) {
 	}
 }
 
-func TestNoToolsProfileDisablesMCPCapability(t *testing.T) {
-	t.Parallel()
-	caps := buildCapabilities(AgentCapabilities{}, profile{noTools: true}, false, false, false, false)
-	if caps.Tools.SupportsMCPTools {
-		t.Fatal("a noTools ACP profile must not report SupportsMCPTools")
-	}
-}
-
 func TestAdapterCloseDoesNotDeadlockWithUnreadEvents(t *testing.T) {
 	t.Parallel()
 	adapter := newTestACPAdapter(t, "full")
@@ -1221,7 +1213,7 @@ func TestAdapterCloseSettlesActiveTurnAsInterrupted(t *testing.T) {
 	}
 
 	providertest.StartTurn(t, ctx, sess, startInput(threadID, pt, "slow_wait_cancel"))
-	collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+	collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 		return ev.Type == provider.EventTextDelta
 	})
 
@@ -2218,7 +2210,7 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 		}
 		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(threadID, pt, "ask_permission_json:"+string(raw), policy, domain.ModelSelection{}))
 		var pending *domain.RuntimeRequest
-		collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+		collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 			if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 				pending = ev.RuntimeRequest
 				return true
@@ -2570,7 +2562,7 @@ func TestACPClientBoundaryPermissionModes(t *testing.T) {
 		providertest.StartTurn(t, ctx, sess, providertest.TurnInput(threadID, pt, "ask_permission_json:"+string(raw), policy, domain.ModelSelection{}))
 		for i := range 2 {
 			var pending *domain.RuntimeRequest
-			collectEventsUntil(t, sess.Events(), 5*time.Second, func(ev provider.ProviderEvent) bool {
+			collectEventsUntil(t, sess.Events(), func(ev provider.ProviderEvent) bool {
 				if ev.Type == provider.EventRuntimeRequestUpdate && ev.RuntimeRequest != nil && ev.RuntimeRequest.Status == domain.RuntimeRequestPending {
 					pending = ev.RuntimeRequest
 					return true

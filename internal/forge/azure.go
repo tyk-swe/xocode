@@ -75,6 +75,10 @@ type azurePR struct {
 	} `json:"repository"`
 }
 
+type azureIteration struct {
+	ID int `json:"id"`
+}
+
 type azureStatus struct {
 	ID          int    `json:"id"`
 	IterationID int    `json:"iterationId"`
@@ -423,10 +427,8 @@ func (c *azureClient) policyCheck(e azurePolicyEvaluation, draft bool, posted ma
 
 func (c *azureClient) checks(ctx context.Context, pr azurePR) ([]azureCheck, error) {
 	var (
-		statuses   []azureStatus
-		iterations []struct {
-			ID int `json:"id"`
-		}
+		statuses    []azureStatus
+		iterations  []azureIteration
 		evaluations []azurePolicyEvaluation
 	)
 	g, gctx := errgroup.WithContext(ctx)
@@ -437,9 +439,7 @@ func (c *azureClient) checks(ctx context.Context, pr azurePR) ([]azureCheck, err
 	})
 	g.Go(func() error {
 		var err error
-		iterations, err = azureList[struct {
-			ID int `json:"id"`
-		}](gctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "iterations")))
+		iterations, err = azureList[azureIteration](gctx, c.api, azureVersioned(c.prResource(pr.PullRequestID, "iterations")))
 		return err
 	})
 	g.Go(func() error {

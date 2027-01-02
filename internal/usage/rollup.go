@@ -143,17 +143,11 @@ func sortedBreakdowns(m map[string]*Totals) []Breakdown {
 		out = append(out, Breakdown{Key: k, Totals: *v})
 	}
 	slices.SortFunc(out, func(a, b Breakdown) int {
-		if a.Totals.EffectiveCostUSD != b.Totals.EffectiveCostUSD {
-			if a.Totals.EffectiveCostUSD > b.Totals.EffectiveCostUSD {
-				return -1
-			}
-			return 1
+		if c := cmp.Compare(b.Totals.EffectiveCostUSD, a.Totals.EffectiveCostUSD); c != 0 {
+			return c
 		}
-		if a.Totals.TotalTokens != b.Totals.TotalTokens {
-			if a.Totals.TotalTokens > b.Totals.TotalTokens {
-				return -1
-			}
-			return 1
+		if c := cmp.Compare(b.Totals.TotalTokens, a.Totals.TotalTokens); c != 0 {
+			return c
 		}
 		return strings.Compare(a.Key, b.Key)
 	})

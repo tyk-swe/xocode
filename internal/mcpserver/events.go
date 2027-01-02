@@ -258,42 +258,12 @@ func (h *eventHub) start() {
 		}
 	}
 	if h.backend.Engine != nil {
-		orchSub := h.backend.Engine.SubscribeAll()
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
-			defer orchSub.Close()
-			for {
-				select {
-				case <-h.stop:
-					return
-				case live, ok := <-orchSub.Events():
-					if !ok {
-						return
-					}
-					h.handleOrchestratorEvent(live)
-				}
-			}
-		}()
+		sub := h.backend.Engine.SubscribeAll()
+		consumeEvents(h, sub.Close, sub.Events(), h.handleOrchestratorEvent)
 	}
 	if h.backend.Workflows != nil {
-		wfSub := h.backend.Workflows.SubscribeTracked(256)
-		h.wg.Add(1)
-		go func() {
-			defer h.wg.Done()
-			defer wfSub.Close()
-			for {
-				select {
-				case <-h.stop:
-					return
-				case ev, ok := <-wfSub.Events():
-					if !ok {
-						return
-					}
-					h.handleWorkflowEvent(ev)
-				}
-			}
-		}()
+		sub := h.backend.Workflows.SubscribeTracked(256)
+		consumeEvents(h, sub.Close, sub.Events(), h.handleWorkflowEvent)
 	}
 	sweepPeriod := min(eventLeaseSweepPeriod, max(h.leaseDuration/2, 50*time.Millisecond))
 	h.wg.Add(1)
@@ -307,6 +277,25 @@ func (h *eventHub) start() {
 				return
 			case <-ticker.C:
 				h.pruneExpired()
+			}
+		}
+	}()
+}
+
+func consumeEvents[T any](h *eventHub, closeSub func(), events <-chan T, handle func(T)) {
+	h.wg.Add(1)
+	go func() {
+		defer h.wg.Done()
+		defer closeSub()
+		for {
+			select {
+			case <-h.stop:
+				return
+			case ev, ok := <-events:
+				if !ok {
+					return
+				}
+				handle(ev)
 			}
 		}
 	}()
@@ -783,20 +772,27 @@ func (h *eventHub) handleDeleteSubscription(w http.ResponseWriter, r *http.Reque
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func parseCursor(raw string) (int64, bool) {
+	if raw == "" {
+		return -1, true
+	}
+	parsed, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || parsed < 0 {
+		return -1, false
+	}
+	return parsed, true
+}
+
 func (h *eventHub) handlePollSubscription(w http.ResponseWriter, r *http.Request) {
 	sub, status, msg := h.lookupOwnedSubscription(r)
 	if sub == nil {
 		writeJSONError(w, status, msg)
 		return
 	}
-	cursor := int64(-1)
-	if raw := strings.TrimSpace(r.URL.Query().Get("cursor")); raw != "" {
-		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed < 0 {
-			writeJSONError(w, http.StatusBadRequest, "invalid cursor")
-			return
-		}
-		cursor = parsed
+	cursor, ok := parseCursor(strings.TrimSpace(r.URL.Query().Get("cursor")))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid cursor")
+		return
 	}
 	limit := defaultPollLimit
 	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
@@ -858,14 +854,10 @@ func (h *eventHub) handleStreamSubscription(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, status, msg)
 		return
 	}
-	cursor := int64(-1)
-	if raw := cmp.Or(strings.TrimSpace(r.URL.Query().Get("cursor")), strings.TrimSpace(r.Header.Get("Last-Event-ID"))); raw != "" {
-		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed < 0 {
-			writeJSONError(w, http.StatusBadRequest, "invalid cursor")
-			return
-		}
-		cursor = parsed
+	cursor, ok := parseCursor(cmp.Or(strings.TrimSpace(r.URL.Query().Get("cursor")), strings.TrimSpace(r.Header.Get("Last-Event-ID"))))
+	if !ok {
+		writeJSONError(w, http.StatusBadRequest, "invalid cursor")
+		return
 	}
 
 	w.Header().Set("Content-Type", "text/event-stream")

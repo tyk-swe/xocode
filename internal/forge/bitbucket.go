@@ -124,10 +124,6 @@ type bitbucketComment struct {
 	} `json:"resolution"`
 }
 
-func newBitbucketClient(httpClient *http.Client, repo Remote, cred Credential) *bitbucketClient {
-	return newBitbucketClientWithLimiter(httpClient, repo, cred, newRateLimiter())
-}
-
 func newBitbucketClientWithLimiter(httpClient *http.Client, repo Remote, cred Credential, limiter *rateLimiter) *bitbucketClient {
 	if limiter == nil {
 		limiter = newRateLimiter()

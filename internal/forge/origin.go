@@ -255,11 +255,6 @@ func validatePublicControl(_ string, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func isOriginInSet(origin string, set map[string]struct{}) bool {
-	_, ok := set[origin]
-	return ok
-}
-
 func originDialAddr(origin string) (string, bool) {
 	u, err := parseWebURL(origin)
 	if err != nil {
@@ -338,7 +333,8 @@ func NewHTTPClient(trustedOrigins ...string) *http.Client {
 			req.Header.Del("Authorization")
 			targetOrigin := canonicalOrigin(targetURL)
 			ctxTrusted := trustedOriginFromContext(req.Context())
-			trusted := isOriginInSet(targetOrigin, staticOrigins) || (ctxTrusted != "" && ctxTrusted == targetOrigin)
+			_, static := staticOrigins[targetOrigin]
+			trusted := static || (ctxTrusted != "" && ctxTrusted == targetOrigin)
 			if !trusted {
 				if targetURL.Scheme != "https" {
 					return fmt.Errorf("%w: refusing redirect to non-HTTPS origin %q", ErrInvalidOrigin, targetOrigin)

@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/tyk-swe/xocode/internal/config"
@@ -19,9 +18,7 @@ type settlementSweeper struct {
 	loadProjection func(context.Context, domain.ThreadID) (domain.ThreadProjection, bool, error)
 	rules          config.SettlementConfig
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	run backgroundLoop
 }
 
 func newSettlementSweeper(st *store.Store, engine *orchestrator.Engine, rules config.SettlementConfig) *settlementSweeper {
@@ -34,30 +31,14 @@ func newSettlementSweeper(st *store.Store, engine *orchestrator.Engine, rules co
 }
 
 func (s *settlementSweeper) Start(ctx context.Context) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.cancel != nil {
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
-	s.wg.Add(1)
-	go s.loop(runCtx)
+	s.run.start(ctx, s.loop)
 }
 
 func (s *settlementSweeper) Close() {
-	s.mu.Lock()
-	cancel := s.cancel
-	s.cancel = nil
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	s.wg.Wait()
+	s.run.stop()
 }
 
 func (s *settlementSweeper) loop(ctx context.Context) {
-	defer s.wg.Done()
 	ticker := time.NewTicker(settlementSweepInterval)
 	defer ticker.Stop()
 	for {

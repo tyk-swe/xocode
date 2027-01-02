@@ -174,31 +174,36 @@ func isLoopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+func validateMCPOAuthEndpoint(name, raw string, required bool) (string, error) {
+	if !required && strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	validated, err := ValidateMCPOAuthURL(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", name, err)
+	}
+	return validated, nil
+}
+
 func validateMCPOAuthMetadata(meta *MCPOAuthMetadata) error {
-	authEndpoint, err := ValidateMCPOAuthURL(meta.AuthorizationEndpoint)
+	authEndpoint, err := validateMCPOAuthEndpoint("authorization_endpoint", meta.AuthorizationEndpoint, true)
 	if err != nil {
-		return fmt.Errorf("invalid authorization_endpoint: %w", err)
+		return err
 	}
-	tokenEndpoint, err := ValidateMCPOAuthURL(meta.TokenEndpoint)
+	tokenEndpoint, err := validateMCPOAuthEndpoint("token_endpoint", meta.TokenEndpoint, true)
 	if err != nil {
-		return fmt.Errorf("invalid token_endpoint: %w", err)
+		return err
 	}
-	meta.AuthorizationEndpoint = authEndpoint
-	meta.TokenEndpoint = tokenEndpoint
-	if strings.TrimSpace(meta.RegistrationEndpoint) != "" {
-		regEndpoint, err := ValidateMCPOAuthURL(meta.RegistrationEndpoint)
-		if err != nil {
-			return fmt.Errorf("invalid registration_endpoint: %w", err)
-		}
-		meta.RegistrationEndpoint = regEndpoint
+	registrationEndpoint, err := validateMCPOAuthEndpoint("registration_endpoint", meta.RegistrationEndpoint, false)
+	if err != nil {
+		return err
 	}
-	if strings.TrimSpace(meta.RevocationEndpoint) != "" {
-		revEndpoint, err := ValidateMCPOAuthURL(meta.RevocationEndpoint)
-		if err != nil {
-			return fmt.Errorf("invalid revocation_endpoint: %w", err)
-		}
-		meta.RevocationEndpoint = revEndpoint
+	revocationEndpoint, err := validateMCPOAuthEndpoint("revocation_endpoint", meta.RevocationEndpoint, false)
+	if err != nil {
+		return err
 	}
+	meta.AuthorizationEndpoint, meta.TokenEndpoint = authEndpoint, tokenEndpoint
+	meta.RegistrationEndpoint, meta.RevocationEndpoint = registrationEndpoint, revocationEndpoint
 	return nil
 }
 
@@ -571,6 +576,22 @@ func (s *Store) ResolveMCPOAuthClientSecret(ctx context.Context, oauth *domain.M
 	return vars[oauth.ClientSecret.Name], nil
 }
 
+func oauthFailure(serverName string, err error) *MCPServerResolutionError {
+	return &MCPServerResolutionError{Server: serverName, Variable: "OAuth", Err: err}
+}
+
+func oauthLoginRequired(serverName string) error {
+	return fmt.Errorf("OAuth login required (run 'xocode mcp auth login %s' or '/mcp')", serverName)
+}
+
+func oauthExpired(serverName string) error {
+	return fmt.Errorf("OAuth token expired (run 'xocode mcp auth login %s' or '/mcp')", serverName)
+}
+
+func needsOAuthRefresh(rec MCPOAuthTokenRecord, now time.Time) bool {
+	return !rec.ExpiresAt.IsZero() && now.Add(mcpOAuthRefreshSkew).After(rec.ExpiresAt)
+}
+
 func resolveMCPOAuthHeader(
 	ctx context.Context,
 	serverName string,
@@ -578,37 +599,20 @@ func resolveMCPOAuthHeader(
 	store *Store,
 ) (string, *MCPServerResolutionError) {
 	if store == nil {
-		return "", &MCPServerResolutionError{
-			Server:   serverName,
-			Variable: "OAuth",
-			Err:      fmt.Errorf("secret store is unavailable for OAuth token"),
-		}
+		return "", oauthFailure(serverName, fmt.Errorf("secret store is unavailable for OAuth token"))
 	}
 	rec, ok, err := store.LoadMCPOAuthToken(serverName, tr.URL)
 	if err != nil {
-		return "", &MCPServerResolutionError{
-			Server:   serverName,
-			Variable: "OAuth",
-			Err:      err,
-		}
+		return "", oauthFailure(serverName, err)
 	}
 	if !ok || strings.TrimSpace(rec.AccessToken) == "" {
-		return "", &MCPServerResolutionError{
-			Server:   serverName,
-			Variable: "OAuth",
-			Err:      fmt.Errorf("OAuth login required (run 'xocode mcp auth login %s' or '/mcp')", serverName),
-		}
+		return "", oauthFailure(serverName, oauthLoginRequired(serverName))
 	}
 	now := time.Now().UTC()
-	needsRefresh := !rec.ExpiresAt.IsZero() && now.Add(mcpOAuthRefreshSkew).After(rec.ExpiresAt)
-	if needsRefresh {
+	if needsOAuthRefresh(rec, now) {
 		if strings.TrimSpace(rec.RefreshToken) == "" {
 			if now.After(rec.ExpiresAt) {
-				return "", &MCPServerResolutionError{
-					Server:   serverName,
-					Variable: "OAuth",
-					Err:      fmt.Errorf("OAuth token expired (run 'xocode mcp auth login %s' or '/mcp')", serverName),
-				}
+				return "", oauthFailure(serverName, oauthExpired(serverName))
 			}
 		} else {
 			lock := store.oauthLock(MCPOAuthTokenRef(serverName, tr.URL))
@@ -617,53 +621,22 @@ func resolveMCPOAuthHeader(
 
 			latest, latestOK, latestErr := store.LoadMCPOAuthToken(serverName, tr.URL)
 			if latestErr != nil {
-				return "", &MCPServerResolutionError{
-					Server:   serverName,
-					Variable: "OAuth",
-					Err:      latestErr,
-				}
+				return "", oauthFailure(serverName, latestErr)
 			}
 			if !latestOK || strings.TrimSpace(latest.AccessToken) == "" {
-				return "", &MCPServerResolutionError{
-					Server:   serverName,
-					Variable: "OAuth",
-					Err:      fmt.Errorf("OAuth login required (run 'xocode mcp auth login %s' or '/mcp')", serverName),
-				}
+				return "", oauthFailure(serverName, oauthLoginRequired(serverName))
 			}
 			rec = latest
 			now = time.Now().UTC()
-			if !rec.ExpiresAt.IsZero() && now.Add(mcpOAuthRefreshSkew).After(rec.ExpiresAt) {
+			if needsOAuthRefresh(rec, now) {
 				if strings.TrimSpace(rec.RefreshToken) == "" {
 					if now.After(rec.ExpiresAt) {
-						return "", &MCPServerResolutionError{
-							Server:   serverName,
-							Variable: "OAuth",
-							Err:      fmt.Errorf("OAuth token expired (run 'xocode mcp auth login %s' or '/mcp')", serverName),
-						}
+						return "", oauthFailure(serverName, oauthExpired(serverName))
 					}
 				} else {
-					clientSecret, secErr := store.ResolveMCPOAuthClientSecret(ctx, tr.OAuth)
-					if secErr != nil {
-						return "", &MCPServerResolutionError{
-							Server:   serverName,
-							Variable: "OAuth",
-							Err:      fmt.Errorf("resolve OAuth client secret: %w", secErr),
-						}
-					}
-					refreshed, refreshErr := RefreshMCPOAuthToken(ctx, store.oauthHTTPClient(), rec, tr.OAuth.ClientID, clientSecret)
+					refreshed, refreshErr := store.refreshOAuth(ctx, serverName, tr, rec)
 					if refreshErr != nil {
-						return "", &MCPServerResolutionError{
-							Server:   serverName,
-							Variable: "OAuth",
-							Err:      fmt.Errorf("refresh OAuth token: %w", refreshErr),
-						}
-					}
-					if saveErr := store.SaveMCPOAuthToken(serverName, tr.URL, refreshed); saveErr != nil {
-						return "", &MCPServerResolutionError{
-							Server:   serverName,
-							Variable: "OAuth",
-							Err:      fmt.Errorf("save refreshed OAuth token: %w", saveErr),
-						}
+						return "", oauthFailure(serverName, refreshErr)
 					}
 					rec = refreshed
 				}
@@ -672,6 +645,21 @@ func resolveMCPOAuthHeader(
 	}
 	tokenType := cmp.Or(strings.TrimSpace(rec.TokenType), "Bearer")
 	return tokenType + " " + rec.AccessToken, nil
+}
+
+func (s *Store) refreshOAuth(ctx context.Context, serverName string, tr domain.MCPServerTransport, rec MCPOAuthTokenRecord) (MCPOAuthTokenRecord, error) {
+	clientSecret, err := s.ResolveMCPOAuthClientSecret(ctx, tr.OAuth)
+	if err != nil {
+		return MCPOAuthTokenRecord{}, fmt.Errorf("resolve OAuth client secret: %w", err)
+	}
+	refreshed, err := RefreshMCPOAuthToken(ctx, s.oauthHTTPClient(), rec, tr.OAuth.ClientID, clientSecret)
+	if err != nil {
+		return MCPOAuthTokenRecord{}, fmt.Errorf("refresh OAuth token: %w", err)
+	}
+	if err := s.SaveMCPOAuthToken(serverName, tr.URL, refreshed); err != nil {
+		return MCPOAuthTokenRecord{}, fmt.Errorf("save refreshed OAuth token: %w", err)
+	}
+	return refreshed, nil
 }
 
 func hasAuthorizationHeader(headers map[string]string) bool {

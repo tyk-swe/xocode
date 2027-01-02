@@ -228,10 +228,6 @@ func isNewDatabasePath(dbPath string) bool {
 	return errors.Is(err, fs.ErrNotExist) || (err == nil && info.Size() == 0)
 }
 
-func dataSourceName(dbPath string) (string, error) {
-	return dataSourceNameForOpen(dbPath, isNewDatabasePath(dbPath))
-}
-
 func dataSourceNameForOpen(dbPath string, newDB bool) (string, error) {
 	// auto_vacuum must run before journal_mode(WAL) initializes page 1 on a new database.
 	pragmas := make([]string, 0, 4)

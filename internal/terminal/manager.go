@@ -61,16 +61,6 @@ type managedSession struct {
 	readDone   chan struct{}
 }
 
-func (s *managedSession) snapshotLocked() domain.TerminalSnapshot {
-	meta := s.meta
-	meta.LineCount = s.scrollback.LineCount()
-	meta.Truncated = s.scrollback.Truncated()
-	return domain.TerminalSnapshot{
-		Session: meta,
-		Lines:   s.scrollback.Lines(),
-	}
-}
-
 func (s *managedSession) metaLocked() domain.TerminalSession {
 	meta := s.meta
 	meta.LineCount = s.scrollback.LineCount()
@@ -122,7 +112,7 @@ func NewManager(storageDir string, opts ...Option) *Manager {
 
 	m := &Manager{
 		spawner:      cfg.spawner,
-		store:        newDiskStore(storageDir, cfg.maxLines, cfg.maxBytes),
+		store:        newDiskStore(storageDir, cfg.maxBytes),
 		maxLines:     cfg.maxLines,
 		maxBytes:     cfg.maxBytes,
 		persistDelay: cfg.persistDelay,
@@ -305,7 +295,7 @@ func (m *Manager) OpenOrAttach(ctx context.Context, in domain.TerminalOpenInput)
 
 	m.markDirty(key)
 	sess.mu.Lock()
-	snap := sess.snapshotLocked()
+	snap := domain.TerminalSnapshot{Session: sess.metaLocked(), Lines: sess.scrollback.Lines()}
 	sess.mu.Unlock()
 
 	m.publish(domain.TerminalEvent{
@@ -348,7 +338,7 @@ func (m *Manager) attachSession(sess *managedSession, cols, rows int) domain.Ter
 		sess.meta.Cols = cols
 		sess.meta.Rows = rows
 	}
-	snap := sess.snapshotLocked()
+	snap := domain.TerminalSnapshot{Session: sess.metaLocked(), Lines: sess.scrollback.Lines()}
 	sess.mu.Unlock()
 
 	if running && cols > 0 && rows > 0 {
@@ -412,18 +402,10 @@ func (m *Manager) CloseSession(threadID domain.ThreadID, id domain.TerminalID) e
 	m.unmarkDirty(key)
 
 	sess.mu.Lock()
-	proc := sess.proc
-	readDone := sess.readDone
 	meta := sess.metaLocked()
 	sess.mu.Unlock()
 
-	var stopErr error
-	if proc != nil {
-		stopErr = proc.Stop(m.stopGrace)
-		if readDone != nil {
-			<-readDone
-		}
-	}
+	stopErr := m.stopSession(sess)
 	removeErr := m.store.RemoveSession(threadID, id)
 
 	meta.Status = domain.TerminalStatusExited
@@ -462,17 +444,8 @@ func (m *Manager) CloseThread(threadID domain.ThreadID) error {
 
 	var firstErr error
 	for _, sess := range removed {
-		sess.mu.Lock()
-		proc := sess.proc
-		readDone := sess.readDone
-		sess.mu.Unlock()
-		if proc != nil {
-			if err := proc.Stop(m.stopGrace); err != nil && firstErr == nil {
-				firstErr = err
-			}
-			if readDone != nil {
-				<-readDone
-			}
+		if err := m.stopSession(sess); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	if err := m.store.RemoveThread(threadID); err != nil && firstErr == nil {
@@ -509,17 +482,8 @@ func (m *Manager) Close() error {
 		m.mu.Unlock()
 
 		for _, sess := range sessions {
-			sess.mu.Lock()
-			proc := sess.proc
-			readDone := sess.readDone
-			sess.mu.Unlock()
-			if proc != nil {
-				if err := proc.Stop(m.stopGrace); err != nil && closeErr == nil {
-					closeErr = err
-				}
-				if readDone != nil {
-					<-readDone
-				}
+			if err := m.stopSession(sess); err != nil && closeErr == nil {
+				closeErr = err
 			}
 		}
 
@@ -538,6 +502,21 @@ func (m *Manager) Close() error {
 		m.subsMu.Unlock()
 	})
 	return closeErr
+}
+
+func (m *Manager) stopSession(sess *managedSession) error {
+	sess.mu.Lock()
+	proc := sess.proc
+	readDone := sess.readDone
+	sess.mu.Unlock()
+	if proc == nil {
+		return nil
+	}
+	err := proc.Stop(m.stopGrace)
+	if readDone != nil {
+		<-readDone
+	}
+	return err
 }
 
 func (m *Manager) Subscribe() (<-chan domain.TerminalEvent, func()) {

@@ -61,7 +61,6 @@ func StartClient(ctx context.Context, opts LaunchOptions, hooks ClientHooks) (*C
 	return c, nil
 }
 
-func (c *Client) StderrTail() string    { return c.proc.StderrTail() }
 func (c *Client) Done() <-chan struct{} { return c.proc.Done() }
 func (c *Client) ExitError() error      { return c.proc.ExitError() }
 func (c *Client) Close() error          { return c.proc.Close() }

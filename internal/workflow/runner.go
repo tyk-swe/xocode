@@ -388,7 +388,7 @@ func (r *Runner) prepareStart(
 	err = r.store.WithTx(ctx, func(tx *store.Tx) error {
 		ws := tx.Workflows()
 		if dedupeKey != "" {
-			foundRun, found, err := findByDedupeKeyTx(ctx, ws, projectID, def.Name, dedupeKey)
+			foundRun, found, err := ws.GetRunByIdempotencyKey(ctx, projectID, def.Name, dedupeKey)
 			if err != nil {
 				return err
 			}
@@ -396,39 +396,6 @@ func (r *Runner) prepareStart(
 				existing = &foundRun
 				return nil
 			}
-		}
-		full, err := r.isConcurrencyFullTx(ctx, ws, def, "")
-		if err != nil {
-			return err
-		}
-		if full {
-			run = domain.WorkflowRun{
-				ID:             runID,
-				ProjectID:      projectID,
-				WorkflowName:   def.Name,
-				Tags:           slices.Clone(def.Tags),
-				Subject:        def.Subject,
-				Version:        def.Version,
-				Title:          title,
-				Status:         domain.WorkflowRunPending,
-				Detail:         fmt.Sprintf("queued behind concurrency limit (%d)", def.Concurrency),
-				SourcePath:     def.SourcePath,
-				DefinitionRaw:  metaRaw,
-				IdempotencyKey: dedupeKey,
-				Inputs:         resolvedInputs,
-				StartedAt:      now,
-				UpdatedAt:      now,
-			}
-			if err := ws.UpsertRun(ctx, run); err != nil {
-				return err
-			}
-			queued = &run
-			return nil
-		}
-		var regErr error
-		runCtx, act, regErr = r.registerActive(ctx, runID, def)
-		if regErr != nil {
-			return regErr
 		}
 		run = domain.WorkflowRun{
 			ID:             runID,
@@ -445,6 +412,24 @@ func (r *Runner) prepareStart(
 			Inputs:         resolvedInputs,
 			StartedAt:      now,
 			UpdatedAt:      now,
+		}
+		full, err := r.isConcurrencyFullTx(ctx, ws, def, "")
+		if err != nil {
+			return err
+		}
+		if full {
+			run.Status = domain.WorkflowRunPending
+			run.Detail = fmt.Sprintf("queued behind concurrency limit (%d)", def.Concurrency)
+			if err := ws.UpsertRun(ctx, run); err != nil {
+				return err
+			}
+			queued = &run
+			return nil
+		}
+		var regErr error
+		runCtx, act, regErr = r.registerActive(ctx, runID, def)
+		if regErr != nil {
+			return regErr
 		}
 		return ws.UpsertRun(ctx, run)
 	})
@@ -1015,9 +1000,6 @@ func (r *Runner) claimNextPending(workflowName string) (*preparedRun, bool, bool
 func (r *Runner) poolNotify(poolName string) <-chan struct{} {
 	r.poolMu.Lock()
 	defer r.poolMu.Unlock()
-	if r.poolWake == nil {
-		r.poolWake = make(map[string]chan struct{})
-	}
 	ch := r.poolWake[poolName]
 	if ch == nil {
 		ch = make(chan struct{})
@@ -1087,19 +1069,6 @@ func (r *Runner) releasePoolLease(ctx context.Context, poolName, leaseID string)
 	r.broadcastPoolWake(poolName)
 }
 
-func findByDedupeKeyTx(
-	ctx context.Context,
-	ws *store.WorkflowStore,
-	projectID domain.ProjectID,
-	workflowName string,
-	dedupeKey string,
-) (domain.WorkflowRun, bool, error) {
-	if dedupeKey == "" {
-		return domain.WorkflowRun{}, false, nil
-	}
-	return ws.GetRunByIdempotencyKey(ctx, projectID, workflowName, dedupeKey)
-}
-
 func (r *Runner) StartTimeoutSweeper(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 5 * time.Second
@@ -1158,7 +1127,7 @@ func (r *Runner) expireRunWaitingSteps(ctx context.Context, runID domain.Workflo
 		return err
 	}
 	hasExpired := slices.ContainsFunc(steps, func(st domain.WorkflowStep) bool {
-		return st.Status == domain.WorkflowStepWaiting && st.WaitDeadline != nil && !st.WaitDeadline.After(now)
+		return st.Status == domain.WorkflowStepWaiting && waitStepExpired(st, now)
 	})
 	if !hasExpired {
 		return nil
@@ -1187,7 +1156,7 @@ func (r *Runner) expireRunWaitingSteps(ctx context.Context, runID domain.Workflo
 			return err
 		}
 		for _, st := range curSteps {
-			if st.Status != domain.WorkflowStepWaiting || st.WaitDeadline == nil || st.WaitDeadline.After(now) {
+			if st.Status != domain.WorkflowStepWaiting || !waitStepExpired(st, now) {
 				continue
 			}
 			detail := fmt.Sprintf("step %q timed out waiting for %s", st.Name, st.Kind)

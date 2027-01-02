@@ -134,14 +134,8 @@ func (m Model) syncPrompt() (Model, tea.Cmd) {
 	}
 	if q, ok := next.(dock.Question); ok && appeared {
 		id := domain.RuntimeRequestID(q.Key())
-		if len(m.questionDrafts) > 0 {
-			m.questionDrafts = maps.Clone(m.questionDrafts)
-			delete(m.questionDrafts, id)
-		}
-		if len(m.savedQuestionDrafts) > 0 {
-			m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
-			delete(m.savedQuestionDrafts, id)
-		}
+		m.questionDrafts = withoutKey(m.questionDrafts, id)
+		m.savedQuestionDrafts = withoutKey(m.savedQuestionDrafts, id)
 	}
 	m.prompt = next
 	var notifyCmd tea.Cmd
@@ -344,12 +338,7 @@ func (m Model) saveQuestion(q dock.Question) Model {
 		}
 		return m
 	}
-	if len(m.savedQuestionDrafts) > 0 {
-		if _, ok := m.savedQuestionDrafts[id]; ok {
-			m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
-			delete(m.savedQuestionDrafts, id)
-		}
-	}
+	m.savedQuestionDrafts = withoutKey(m.savedQuestionDrafts, id)
 	drafts := map[domain.RuntimeRequestID]dock.Question{id: q}
 	maps.Copy(drafts, m.questionDrafts)
 	m.questionDrafts = drafts
@@ -357,15 +346,18 @@ func (m Model) saveQuestion(q dock.Question) Model {
 }
 
 func (m Model) withoutQuestionDraft(id domain.RuntimeRequestID) Model {
-	if _, ok := m.questionDrafts[id]; ok {
-		m.questionDrafts = maps.Clone(m.questionDrafts)
-		delete(m.questionDrafts, id)
-	}
-	if _, ok := m.savedQuestionDrafts[id]; ok {
-		m.savedQuestionDrafts = maps.Clone(m.savedQuestionDrafts)
-		delete(m.savedQuestionDrafts, id)
-	}
+	m.questionDrafts = withoutKey(m.questionDrafts, id)
+	m.savedQuestionDrafts = withoutKey(m.savedQuestionDrafts, id)
 	return m.markQuestionDraftDirty(id)
+}
+
+func withoutKey[K comparable, V any](m map[K]V, key K) map[K]V {
+	if _, ok := m[key]; !ok {
+		return m
+	}
+	next := maps.Clone(m)
+	delete(next, key)
+	return next
 }
 
 func (m Model) currentDraft() restore {

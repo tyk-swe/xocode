@@ -282,35 +282,35 @@ func (s *runState) handleSettledAsk(spec StepSpec, idx int, existing domain.Work
 		return true, 0, true, ErrRunCancelled
 
 	case domain.WorkflowAskAnswered:
-		if existing.Status != domain.WorkflowStepCompleted {
-			completeAskStep(&existing, ask.ID, ask.Choice, ask.Reason, s.runner.now())
-			if err := s.persistStep(spec.ID, existing); err != nil {
-				return true, 0, true, err
-			}
-			s.runner.emit(EventStepCompleted, s.run, &existing, &ask)
-		} else {
-			s.stepsByName[spec.ID] = existing
-			s.tmplCtx.Steps[spec.ID] = stepToTemplateData(existing)
+		if err := s.settleAskStep(spec, &existing, ask, ask.Choice); err != nil {
+			return true, 0, true, err
 		}
 		s.lastOutput = existing.Output
 		nextIdx, done, routeErr := s.applyAskRouting(spec, idx, ask.Choice)
 		return true, nextIdx, done, routeErr
 
 	case domain.WorkflowAskWithdrawn:
-		if existing.Status != domain.WorkflowStepCompleted {
-			completeAskStep(&existing, ask.ID, "", ask.Reason, s.runner.now())
-			if err := s.persistStep(spec.ID, existing); err != nil {
-				return true, 0, true, err
-			}
-			s.runner.emit(EventStepCompleted, s.run, &existing, &ask)
-		} else {
-			s.stepsByName[spec.ID] = existing
-			s.tmplCtx.Steps[spec.ID] = stepToTemplateData(existing)
+		if err := s.settleAskStep(spec, &existing, ask, ""); err != nil {
+			return true, 0, true, err
 		}
 		s.lastOutput = existing.Output
 		return true, idx + 1, false, nil
 	}
 	return false, idx + 1, false, nil
+}
+
+func (s *runState) settleAskStep(spec StepSpec, step *domain.WorkflowStep, ask domain.WorkflowAsk, choice string) error {
+	if step.Status == domain.WorkflowStepCompleted {
+		s.stepsByName[spec.ID] = *step
+		s.tmplCtx.Steps[spec.ID] = stepToTemplateData(*step)
+		return nil
+	}
+	completeAskStep(step, ask.ID, choice, ask.Reason, s.runner.now())
+	if err := s.persistStep(spec.ID, *step); err != nil {
+		return err
+	}
+	s.runner.emit(EventStepCompleted, s.run, step, &ask)
+	return nil
 }
 
 func lookupStepAskTx(ctx context.Context, ws *store.WorkflowStore, runID domain.WorkflowRunID, stepID string, existing domain.WorkflowStep) (domain.WorkflowAsk, bool, error) {
@@ -553,10 +553,7 @@ func (s *runState) handleWaitStep(step domain.WorkflowStep, spec StepSpec, stepI
 	}
 
 	now := s.runner.now()
-	var (
-		claimed    bool
-		claimedSig store.BufferedSignal
-	)
+	claimed := false
 
 	err = s.runner.store.WithTx(s.persistCtx, func(tx *store.Tx) error {
 		ws := tx.Workflows()
@@ -585,7 +582,6 @@ func (s *runState) handleWaitStep(step domain.WorkflowStep, spec StepSpec, stepI
 					return err
 				}
 				claimed = true
-				claimedSig = sig
 				return nil
 			}
 		}
@@ -615,7 +611,6 @@ func (s *runState) handleWaitStep(step domain.WorkflowStep, spec StepSpec, stepI
 	}
 
 	if claimed {
-		_ = claimedSig
 		s.stepsByName[spec.ID] = step
 		s.tmplCtx.Steps[spec.ID] = stepToTemplateData(step)
 		s.lastOutput = step.Output

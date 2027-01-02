@@ -234,7 +234,7 @@ func (b *toolkitBuilder) checkModelOptions(ctx context.Context, caller domain.Ap
 				if option.Role == provider.ModelOptionRoleMode && !hasHostAccess(caller) {
 					return failf(ErrCodeRuntimeModeEscalation, "option %q sets the permission mode of %s, which needs a full-access thread outside plan mode. Ask the user to choose it", option.ID, model.InstanceID)
 				}
-				if matches && !allowedOptionValue(option, value) {
+				if matches && !optionAllowsValue(option, value) {
 					return failf(ErrCodeInvalidRequest, "invalid value for option %q on %s. Check orchestrator_capabilities for the available values", option.ID, candidate.ID)
 				}
 			}
@@ -243,7 +243,7 @@ func (b *toolkitBuilder) checkModelOptions(ctx context.Context, caller domain.Ap
 	return nil
 }
 
-func allowedOptionValue(option provider.ModelOptionDescriptor, value any) bool {
+func optionAllowsValue(option provider.ModelOptionDescriptor, value any) bool {
 	switch option.Kind {
 	case provider.ModelOptionBoolean:
 		_, ok := value.(bool)

@@ -169,11 +169,24 @@ func LoadManagedPolicy() (ManagedPolicyState, error) {
 }
 
 func loadManagedPolicyFromPath(path string) (ManagedPolicyState, error) {
+	state, err := readManagedPolicyFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return ManagedPolicyState{Source: path}, nil
+	}
+	return state, err
+}
+
+func ValidateManagedPolicyFile(path string) (ManagedPolicyState, error) {
+	cleaned := strings.TrimSpace(path)
+	if cleaned == "" {
+		return ManagedPolicyState{}, fmt.Errorf("managed policy path is required")
+	}
+	return readManagedPolicyFile(cleaned)
+}
+
+func readManagedPolicyFile(path string) (ManagedPolicyState, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return ManagedPolicyState{Source: path}, nil
-		}
 		return ManagedPolicyState{}, fmt.Errorf("read managed policy %s: %w", path, err)
 	}
 	if info.IsDir() {
@@ -186,25 +199,6 @@ func loadManagedPolicyFromPath(path string) (ManagedPolicyState, error) {
 	return ParseManagedPolicy(path, data)
 }
 
-func ValidateManagedPolicyFile(path string) (ManagedPolicyState, error) {
-	cleaned := strings.TrimSpace(path)
-	if cleaned == "" {
-		return ManagedPolicyState{}, fmt.Errorf("managed policy path is required")
-	}
-	info, err := os.Stat(cleaned)
-	if err != nil {
-		return ManagedPolicyState{}, fmt.Errorf("read managed policy %s: %w", cleaned, err)
-	}
-	if info.IsDir() {
-		return ManagedPolicyState{}, fmt.Errorf("read managed policy %s: path is a directory", cleaned)
-	}
-	data, err := os.ReadFile(cleaned)
-	if err != nil {
-		return ManagedPolicyState{}, fmt.Errorf("read managed policy %s: %w", cleaned, err)
-	}
-	return ParseManagedPolicy(cleaned, data)
-}
-
 func ParseManagedPolicy(source string, data []byte) (ManagedPolicyState, error) {
 	var doc ManagedPolicyDocument
 	md, err := toml.Decode(string(data), &doc)
@@ -215,11 +209,7 @@ func ParseManagedPolicy(source string, data []byte) (ManagedPolicyState, error) 
 		}
 		return ManagedPolicyState{}, fmt.Errorf("parse managed policy %s: %w", source, err)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, len(undecoded))
-		for i, k := range undecoded {
-			keys[i] = k.String()
-		}
+	if keys := undecodedTOMLKeys(md); len(keys) > 0 {
 		slices.Sort(keys)
 		return ManagedPolicyState{}, fmt.Errorf("parse managed policy %s: unknown policy keys: %s", source, strings.Join(keys, ", "))
 	}

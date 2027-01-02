@@ -239,11 +239,7 @@ func (a *App) WaitPeerTurn(ctx context.Context, req PeerTurnWaitInput) (RemoteTu
 			if len(remaining) > 0 {
 				if fallbackURL, info, probeErr := a.probeCandidateURLs(callCtx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify); probeErr == nil {
 					activeURL = fallbackURL
-					now := time.Now().UTC()
-					_ = a.store.PeerLinks().UpdateProbeState(
-						callCtx, link.Name, info.EnvironmentID, info.EnvironmentLabel, fallbackURL, info.GrantedScope, info.TokenID,
-						domain.PeerLinkStatusConnected, now, "",
-					)
+					a.markPeerProbableConnected(callCtx, link, fallbackURL, info)
 				}
 			}
 		}

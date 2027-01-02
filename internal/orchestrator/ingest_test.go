@@ -21,6 +21,17 @@ import (
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
+func countProjectionLoads(env *orchestratorTestEnv, tid domain.ThreadID) *atomic.Int64 {
+	var loads atomic.Int64
+	env.engine.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
+		if id == tid {
+			loads.Add(1)
+		}
+		return env.engine.store.Projections().Get(ctx, id)
+	}
+	return &loads
+}
+
 func seedActiveRunForIngestTest(t *testing.T, ctx context.Context, env *orchestratorTestEnv, threadID domain.ThreadID) (domain.RunID, domain.ProviderTurnID) {
 	t.Helper()
 	now := time.Now().UTC()
@@ -64,14 +75,7 @@ func TestIngestProviderEventsCachesActiveStreamingProjection(t *testing.T) {
 		tid := thread.Thread.ID
 		runID, _ := seedActiveRunForIngestTest(t, ctx, env, tid)
 
-		var loads atomic.Int64
-		env.engine.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
-			if id == tid {
-				loads.Add(1)
-			}
-			return env.engine.store.Projections().Get(ctx, id)
-		}
-
+		loads := countProjectionLoads(env, tid)
 		msgID := domain.NewMessageID()
 		itemID := domain.NewTurnItemID()
 		const batchCount = 25
@@ -182,14 +186,7 @@ func TestIngestProviderEventsCachesActiveStreamingProjection(t *testing.T) {
 		thread := env.createThread("E2E stream cache", false)
 		tid := thread.Thread.ID
 
-		var loads atomic.Int64
-		env.engine.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
-			if id == tid {
-				loads.Add(1)
-			}
-			return env.engine.store.Projections().Get(ctx, id)
-		}
-
+		loads := countProjectionLoads(env, tid)
 		res, err := env.engine.Runs.SendMessage(ctx, domain.MessageDispatchCommand{
 			BaseCommand: domain.BaseCommand{ThreadID: tid},
 			Text:        "run tests",
@@ -240,14 +237,7 @@ func TestIngestProviderEventsFailureEvictsCachedProjection(t *testing.T) {
 		tid := thread.Thread.ID
 		runID, turnID := seedActiveRunForIngestTest(t, ctx, env, tid)
 
-		var loads atomic.Int64
-		env.engine.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
-			if id == tid {
-				loads.Add(1)
-			}
-			return env.engine.store.Projections().Get(ctx, id)
-		}
-
+		loads := countProjectionLoads(env, tid)
 		msgID := domain.NewMessageID()
 		check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
 			Type:      provider.EventTextDelta,
@@ -310,14 +300,7 @@ func TestIngestProviderEventsFailureEvictsCachedProjection(t *testing.T) {
 		tid := thread.Thread.ID
 		runID, _ := seedActiveRunForIngestTest(t, ctx, env, tid)
 
-		var loads atomic.Int64
-		env.engine.loadProjection = func(ctx context.Context, id domain.ThreadID) (domain.ThreadProjection, bool, error) {
-			if id == tid {
-				loads.Add(1)
-			}
-			return env.engine.store.Projections().Get(ctx, id)
-		}
-
+		loads := countProjectionLoads(env, tid)
 		msgID := domain.NewMessageID()
 		check.NoError(t, env.engine.Runtime.IngestProviderEvent(ctx, provider.ProviderEvent{
 			Type:      provider.EventTextDelta,

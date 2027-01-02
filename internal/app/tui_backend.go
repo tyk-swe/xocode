@@ -227,17 +227,13 @@ func (b *TUIBackend) DefaultConfig() config.Config {
 	return b.app.Config()
 }
 
-func (b *TUIBackend) SetTheme(_ context.Context, theme string) error {
-	normalized := strings.ToLower(strings.TrimSpace(theme))
-	if !config.ValidTheme(normalized) {
-		return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", theme)
-	}
+func (b *TUIBackend) updateConfig(mutate func(*config.Config)) error {
 	for range 16 {
 		cfg, hash, err := b.app.StoredConfigForEdit()
 		if err != nil {
 			return err
 		}
-		cfg.Defaults.Theme = normalized
+		mutate(&cfg)
 		_, _, err = b.app.SaveConfigChecked(cfg, hash, false)
 		if errors.Is(err, config.ErrConfigConflict) {
 			continue
@@ -245,6 +241,16 @@ func (b *TUIBackend) SetTheme(_ context.Context, theme string) error {
 		return err
 	}
 	return config.ErrConfigConflict
+}
+
+func (b *TUIBackend) SetTheme(_ context.Context, theme string) error {
+	normalized := strings.ToLower(strings.TrimSpace(theme))
+	if !config.ValidTheme(normalized) {
+		return fmt.Errorf("invalid theme %q (expected auto, dark, or light)", theme)
+	}
+	return b.updateConfig(func(cfg *config.Config) {
+		cfg.Defaults.Theme = normalized
+	})
 }
 
 func (b *TUIBackend) SetToolCallVisibility(_ context.Context, visibility string) error {
@@ -252,19 +258,9 @@ func (b *TUIBackend) SetToolCallVisibility(_ context.Context, visibility string)
 	if !config.ValidToolCallVisibility(normalized) {
 		return fmt.Errorf("invalid tui.tool_call_visibility %q (expected show_all, hide_successful, hide_all, or zen)", visibility)
 	}
-	for range 16 {
-		cfg, hash, err := b.app.StoredConfigForEdit()
-		if err != nil {
-			return err
-		}
+	return b.updateConfig(func(cfg *config.Config) {
 		cfg.TUI.ToolCallVisibility = normalized
-		_, _, err = b.app.SaveConfigChecked(cfg, hash, false)
-		if errors.Is(err, config.ErrConfigConflict) {
-			continue
-		}
-		return err
-	}
-	return config.ErrConfigConflict
+	})
 }
 
 func (b *TUIBackend) SetHiddenTags(_ context.Context, tags []string) error {
@@ -272,19 +268,9 @@ func (b *TUIBackend) SetHiddenTags(_ context.Context, tags []string) error {
 	if err != nil {
 		return err
 	}
-	for range 16 {
-		cfg, hash, err := b.app.StoredConfigForEdit()
-		if err != nil {
-			return err
-		}
+	return b.updateConfig(func(cfg *config.Config) {
 		cfg.TUI.HiddenTags = normalized
-		_, _, err = b.app.SaveConfigChecked(cfg, hash, false)
-		if errors.Is(err, config.ErrConfigConflict) {
-			continue
-		}
-		return err
-	}
-	return config.ErrConfigConflict
+	})
 }
 
 func (b *TUIBackend) ListFavoriteModels(ctx context.Context) ([]domain.ModelRef, error) {

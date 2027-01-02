@@ -53,7 +53,7 @@ func TestToolApprovalsDialogListRevokeAndReset(t *testing.T) {
 		t.Fatalf("expected reset all confirm dialog:\n%s", resetView)
 	}
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 
 	if len(b.toolApprovals) != 0 {
 		t.Fatalf("expected all approvals to be reset, remaining = %+v", b.toolApprovals)
@@ -104,7 +104,7 @@ func TestToolApprovalsDialogSessionOnlyListRevokeAndReset(t *testing.T) {
 		t.Fatalf("expected reset all confirm dialog:\n%s", resetView)
 	}
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 
 	if len(b.sessionToolApprovals) != 0 {
 		t.Fatalf("expected all session approvals to be reset, remaining = %+v", b.sessionToolApprovals)
@@ -140,7 +140,7 @@ func TestToolApprovalsDialogMixedSessionAndProjectScopes(t *testing.T) {
 	m = sendKey(t, m, press(tea.KeyDown))
 	m = sendKey(t, m, press(tea.KeyEnter))
 	m = sendKey(t, m, press(tea.KeyDown))
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 
 	if len(b.sessionToolApprovals) != 0 {
 		t.Fatalf("expected session grant to be revoked, remaining = %+v", b.sessionToolApprovals)

@@ -81,10 +81,11 @@ func newSSHHelperCmd(st *rootState) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if waitTimeout <= 0 {
-				waitTimeout = 15 * time.Second
+			timeout := waitTimeout
+			if timeout <= 0 {
+				timeout = 15 * time.Second
 			}
-			waitCtx, cancel := context.WithTimeout(cmd.Context(), waitTimeout)
+			waitCtx, cancel := context.WithTimeout(cmd.Context(), timeout)
 			defer cancel()
 
 			ticker := time.NewTicker(50 * time.Millisecond)
@@ -111,7 +112,7 @@ func newSSHHelperCmd(st *rootState) *cobra.Command {
 				lastErr = probeErr
 				select {
 				case <-waitCtx.Done():
-					return fmt.Errorf("loopback server did not become ready within %s: %w", waitTimeout, lastErr)
+					return fmt.Errorf("loopback server did not become ready within %s: %w", timeout, lastErr)
 				case <-ticker.C:
 				}
 			}

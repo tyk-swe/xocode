@@ -3,6 +3,7 @@ package tui
 import (
 	"cmp"
 	"maps"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -313,12 +314,7 @@ func detectNotificationMethod(getenv func(string) string) config.NotificationMet
 }
 
 func isOSC9TerminalName(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "ghostty", "iterm.app", "iterm2", "kitty", "warp", "warpterminal", "wezterm":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains([]string{"ghostty", "iterm.app", "iterm2", "kitty", "warp", "warpterminal", "wezterm"}, strings.ToLower(strings.TrimSpace(name)))
 }
 
 func insideTmux(getenv func(string) string) bool {
@@ -347,11 +343,7 @@ func formatNotificationSequence(method config.NotificationMethod, title, body st
 		if payload == "" {
 			return ""
 		}
-		seq := "\x1b]9;" + payload + "\x07"
-		if wrapTmux {
-			return wrapTmuxDCS(seq)
-		}
-		return seq
+		return maybeWrapTmux("\x1b]9;"+payload+"\x07", wrapTmux)
 	case config.NotificationMethodOSC777:
 		cleanTitle := sanitizeNotificationText(title, maxNotificationTitleRunes)
 		cleanTitle = strings.TrimSpace(strings.ReplaceAll(cleanTitle, ";", ","))
@@ -362,14 +354,17 @@ func formatNotificationSequence(method config.NotificationMethod, title, body st
 		if cleanBody == "" {
 			return ""
 		}
-		seq := "\x1b]777;notify;" + cleanTitle + ";" + cleanBody + "\x07"
-		if wrapTmux {
-			return wrapTmuxDCS(seq)
-		}
-		return seq
+		return maybeWrapTmux("\x1b]777;notify;"+cleanTitle+";"+cleanBody+"\x07", wrapTmux)
 	default:
 		return ""
 	}
+}
+
+func maybeWrapTmux(seq string, wrap bool) string {
+	if !wrap {
+		return seq
+	}
+	return wrapTmuxDCS(seq)
 }
 
 func wrapTmuxDCS(seq string) string {

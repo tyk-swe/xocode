@@ -211,7 +211,11 @@ func (g *gitLabClient) jobs(ctx context.Context, mr gitLabMR) ([]gitLabJob, erro
 	if mr.HeadPipeline == nil {
 		return nil, nil
 	}
-	pipeline := fmt.Sprintf("/projects/%d/pipelines/%d", mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
+	return gitLabPipelineJobs(ctx, g.api, mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
+}
+
+func gitLabPipelineJobs(ctx context.Context, api restAPI, projectID, pipelineID int) ([]gitLabJob, error) {
+	pipeline := fmt.Sprintf("/projects/%d/pipelines/%d", projectID, pipelineID)
 	var (
 		jobs     []gitLabJob
 		triggers []gitLabJob
@@ -219,12 +223,12 @@ func (g *gitLabClient) jobs(ctx context.Context, mr gitLabMR) ([]gitLabJob, erro
 	eg, gctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		var err error
-		jobs, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/jobs")
+		jobs, err = gitLabPages[gitLabJob](gctx, api, pipeline+"/jobs")
 		return err
 	})
 	eg.Go(func() error {
 		var err error
-		triggers, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/bridges")
+		triggers, err = gitLabPages[gitLabJob](gctx, api, pipeline+"/bridges")
 		return err
 	})
 	if err := eg.Wait(); err != nil {
@@ -266,7 +270,6 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	}
 	var (
 		pipelineJobs []gitLabJob
-		triggers     []gitLabJob
 		approvals    struct {
 			Approved   bool                        `json:"approved"`
 			ApprovedBy []struct{ User gitLabUser } `json:"approved_by"`
@@ -275,15 +278,9 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	)
 	eg, gctx := errgroup.WithContext(ctx)
 	if mr.HeadPipeline != nil {
-		pipeline := fmt.Sprintf("/projects/%d/pipelines/%d", mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
 		eg.Go(func() error {
 			var err error
-			pipelineJobs, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/jobs")
-			return err
-		})
-		eg.Go(func() error {
-			var err error
-			triggers, err = gitLabPages[gitLabJob](gctx, g.api, pipeline+"/bridges")
+			pipelineJobs, err = gitLabPipelineJobs(gctx, g.api, mr.HeadPipeline.ProjectID, mr.HeadPipeline.ID)
 			return err
 		})
 	}
@@ -298,7 +295,6 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 	if err := eg.Wait(); err != nil {
 		return PullRequestReadResult{}, err
 	}
-	jobs := append(pipelineJobs, triggers...)
 	res := PullRequestReadResult{
 		PullRequestIdentity: g.identity(mr),
 		Title:               mr.Title,
@@ -314,7 +310,7 @@ func (g *gitLabClient) ReadPR(ctx context.Context, cwd string, target PullReques
 		ClosedAt:            mr.ClosedAt,
 		MergedAt:            mr.MergedAt,
 	}
-	for _, job := range jobs {
+	for _, job := range pipelineJobs {
 		res.CheckRuns = append(res.CheckRuns, gitLabCheck(job))
 	}
 	res.ChecksPassed, res.ChecksPending, res.ChecksFailed = checkTotals(res.CheckRuns)

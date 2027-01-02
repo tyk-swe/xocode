@@ -70,11 +70,7 @@ func (s *historyStore) Load() ([]historyEntry, error) {
 	defer s.mu.Unlock()
 	entries, totalLines, err := readHistoryFile(s.path, s.limit)
 	s.lines = totalLines
-	if len(entries) > 0 {
-		s.lastText = entries[len(entries)-1].Text
-	} else {
-		s.lastText = ""
-	}
+	s.lastText = lastHistoryText(entries)
 	return entries, err
 }
 
@@ -121,47 +117,20 @@ func (s *historyStore) compactLocked() error {
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(s.path)
-	tmp, err := os.CreateTemp(dir, "history.jsonl.*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
 	var buf bytes.Buffer
 	for _, entry := range entries {
-		line, marshalErr := json.Marshal(entry)
-		if marshalErr != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-			return marshalErr
+		line, err := json.Marshal(entry)
+		if err != nil {
+			return err
 		}
 		buf.Write(line)
 		buf.WriteByte('\n')
 	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, s.path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := writeFileAtomically(s.path, buf.Bytes(), filepath.Dir(s.path)); err != nil {
 		return err
 	}
 	s.lines = len(entries)
-	if len(entries) > 0 {
-		s.lastText = entries[len(entries)-1].Text
-	} else {
-		s.lastText = ""
-	}
+	s.lastText = lastHistoryText(entries)
 	return nil
 }
 
@@ -209,6 +178,13 @@ func trimHistoryEntries(entries []historyEntry, limit int) []historyEntry {
 		return entries
 	}
 	return slices.Clone(entries[len(entries)-limit:])
+}
+
+func lastHistoryText(entries []historyEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	return entries[len(entries)-1].Text
 }
 
 func mergeHistoryEntries(base, extra []historyEntry, limit int) []historyEntry {

@@ -160,7 +160,6 @@ type gitExecOptions struct {
 	stdin          []byte
 	timeout        time.Duration
 	maxStdoutBytes int
-	truncateStdout bool
 }
 
 type gitExecResult struct {
@@ -253,7 +252,7 @@ func runGit(ctx context.Context, opts gitExecOptions) (*gitExecResult, error) {
 
 	var stdoutBuf, stderrBuf bytes.Buffer
 	var lw *limitedWriter
-	if opts.maxStdoutBytes > 0 && opts.truncateStdout {
+	if opts.maxStdoutBytes > 0 {
 		lw = &limitedWriter{limit: opts.maxStdoutBytes}
 		cmd.Stdout = lw
 	} else {
@@ -378,15 +377,9 @@ func resolveRepoDirs(ctx context.Context, dir string, timeout time.Duration) (re
 }
 
 func ResolveRepoMetadataDirs(ctx context.Context, dir string) (RepoMetadataDirs, error) {
-	dirs, ok, err := discoverGitMetadataDirs(dir)
+	dirs, err := resolveRepoDirsFast(ctx, dir, defaultCommandTimeout)
 	if err != nil {
 		return RepoMetadataDirs{}, err
-	}
-	if !ok {
-		dirs, err = resolveRepoDirs(ctx, dir, defaultCommandTimeout)
-		if err != nil {
-			return RepoMetadataDirs{}, err
-		}
 	}
 	return RepoMetadataDirs{
 		WorkspaceDir: dirs.workspaceDir,
@@ -395,6 +388,17 @@ func ResolveRepoMetadataDirs(ctx context.Context, dir string) (RepoMetadataDirs,
 		CommonDir:    dirs.commonDir,
 		IsWorktree:   dirs.isWorktree,
 	}, nil
+}
+
+func resolveRepoDirsFast(ctx context.Context, dir string, timeout time.Duration) (repoDirs, error) {
+	dirs, ok, err := discoverGitMetadataDirs(dir)
+	if err != nil {
+		return repoDirs{}, err
+	}
+	if ok {
+		return dirs, nil
+	}
+	return resolveRepoDirs(ctx, dir, timeout)
 }
 
 func resolveWorkingDir(ctx context.Context, dir string, timeout time.Duration) (string, error) {
@@ -418,15 +422,9 @@ func RepoRoot(ctx context.Context, dir string) (string, error) {
 }
 
 func MainRepoRoot(ctx context.Context, dir string) (string, error) {
-	dirs, ok, err := discoverGitMetadataDirs(dir)
+	dirs, err := resolveRepoDirsFast(ctx, dir, defaultCommandTimeout)
 	if err != nil {
 		return "", err
-	}
-	if !ok {
-		dirs, err = resolveRepoDirs(ctx, dir, defaultCommandTimeout)
-		if err != nil {
-			return "", err
-		}
 	}
 	if dirs.isWorktree && filepath.Base(dirs.commonDir) == ".git" {
 		return CanonicalizePath(filepath.Dir(dirs.commonDir))
@@ -884,23 +882,11 @@ func cleanRelativePath(p string) string {
 }
 
 func normalizeExcludePathspecs(excludePaths []string) []string {
-	if len(excludePaths) == 0 {
-		return nil
+	cleaned := normalizeRelativeExcludes(excludePaths)
+	for i, p := range cleaned {
+		cleaned[i] = ":(top,exclude,literal)" + p
 	}
-	seen := make(map[string]struct{}, len(excludePaths))
-	out := make([]string, 0, len(excludePaths))
-	for _, p := range excludePaths {
-		clean := cleanRelativePath(p)
-		if clean == "" || clean == "." {
-			continue
-		}
-		if _, dup := seen[clean]; dup {
-			continue
-		}
-		seen[clean] = struct{}{}
-		out = append(out, ":(top,exclude,literal)"+clean)
-	}
-	return out
+	return cleaned
 }
 
 // Filter out already-ignored exclude paths because `git add` rejects pathspecs targeting ignored directories.

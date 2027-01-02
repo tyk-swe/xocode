@@ -44,25 +44,19 @@ type GitCommitSummary struct {
 }
 
 func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatus, error) {
-	dirs, ok, err := discoverGitMetadataDirs(workdir)
+	dirs, err := resolveRepoDirsFast(ctx, workdir, defaultCommandTimeout)
 	if err != nil {
 		return WorkspaceGitStatus{}, err
 	}
-	if !ok {
-		dirs, err = resolveRepoDirs(ctx, workdir, defaultCommandTimeout)
-		if err != nil {
-			return WorkspaceGitStatus{}, err
-		}
-	}
 	repoRoot := dirs.repoRoot
 
-	porcelain, err := inspectPorcelainV2(ctx, repoRoot, defaultCommandTimeout)
+	porcelain, err := inspectPorcelainV2(ctx, repoRoot)
 	if err != nil {
 		return WorkspaceGitStatus{}, err
 	}
 	baseBranch, baseOK := detectBaseBranchFromMetadata(dirs.gitDir, dirs.commonDir)
 	if !baseOK {
-		baseBranch, err = detectBaseBranch(ctx, repoRoot, defaultCommandTimeout)
+		baseBranch, err = detectBaseBranch(ctx, repoRoot)
 		if err != nil {
 			return WorkspaceGitStatus{}, err
 		}
@@ -81,7 +75,7 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 	}
 
 	if porcelain.dirty {
-		files, additions, deletions, err := inspectDirtySummary(ctx, repoRoot, porcelain, defaultCommandTimeout)
+		files, additions, deletions, err := inspectDirtySummary(ctx, repoRoot, porcelain)
 		if err != nil {
 			return WorkspaceGitStatus{}, err
 		}
@@ -92,7 +86,7 @@ func InspectWorkspaceGit(ctx context.Context, workdir string) (WorkspaceGitStatu
 	return status, nil
 }
 
-func inspectDirtySummary(ctx context.Context, repoRoot string, porcelain porcelainStatus, timeout time.Duration) (int, int, int, error) {
+func inspectDirtySummary(ctx context.Context, repoRoot string, porcelain porcelainStatus) (int, int, int, error) {
 	seen := make(map[string]struct{}, len(porcelain.untrackedPaths))
 	var files, additions, deletions int
 
@@ -112,12 +106,12 @@ func inspectDirtySummary(ctx context.Context, repoRoot string, porcelain porcela
 		baseRef := porcelain.headOID
 		if baseRef == "" {
 			var err error
-			baseRef, err = emptyTreeOID(ctx, repoRoot, timeout)
+			baseRef, err = emptyTreeOID(ctx, repoRoot)
 			if err != nil {
 				return 0, 0, 0, err
 			}
 		}
-		entries, err := runNumstatDiff(ctx, repoRoot, "dirty-numstat", []string{baseRef}, timeout)
+		entries, err := runNumstatDiff(ctx, repoRoot, "dirty-numstat", []string{baseRef})
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -129,7 +123,7 @@ func inspectDirtySummary(ctx context.Context, repoRoot string, porcelain porcela
 		if porcelain.headOID != "" {
 			targetArgs = []string{"--cached", porcelain.headOID}
 		}
-		entries, err := runNumstatDiff(ctx, repoRoot, "staged-numstat", targetArgs, timeout)
+		entries, err := runNumstatDiff(ctx, repoRoot, "staged-numstat", targetArgs)
 		if err != nil {
 			return 0, 0, 0, err
 		}
@@ -179,13 +173,13 @@ func inspectDirtySummary(ctx context.Context, repoRoot string, porcelain porcela
 	return files, additions, deletions, nil
 }
 
-func runNumstatDiff(ctx context.Context, repoRoot, op string, targetArgs []string, timeout time.Duration) ([]numstatEntry, error) {
+func runNumstatDiff(ctx context.Context, repoRoot, op string, targetArgs []string) ([]numstatEntry, error) {
 	args := slices.Concat([]string{"--no-optional-locks"}, buildBaseDiffArgs(false), []string{"--numstat", "-z", "-M"}, targetArgs)
 	res, err := runGit(ctx, gitExecOptions{
 		op:      op,
 		dir:     repoRoot,
 		args:    args,
-		timeout: positiveDuration(timeout, defaultCommandTimeout),
+		timeout: defaultCommandTimeout,
 	})
 	if err != nil {
 		return nil, err
@@ -252,8 +246,8 @@ type porcelainStatus struct {
 	untrackedPaths  []string
 }
 
-func inspectPorcelainV2(ctx context.Context, repoRoot string, timeout time.Duration) (porcelainStatus, error) {
-	res, err := runGitArgs(ctx, repoRoot, "status-porcelain-v2", timeout,
+func inspectPorcelainV2(ctx context.Context, repoRoot string) (porcelainStatus, error) {
+	res, err := runGitArgs(ctx, repoRoot, "status-porcelain-v2", defaultCommandTimeout,
 		"--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-uall", "-z",
 	)
 	if err != nil {
@@ -364,7 +358,7 @@ func BranchDiff(ctx context.Context, workdir, baseRef string, opts ...DiffOption
 
 	resolvedBaseRef := strings.TrimSpace(baseRef)
 	if resolvedBaseRef == "" {
-		detected, err := detectBaseBranch(ctx, repoRoot, defaultCommandTimeout)
+		detected, err := detectBaseBranch(ctx, repoRoot)
 		if err != nil {
 			return DiffResult{}, err
 		}
@@ -393,7 +387,7 @@ func BranchDiff(ctx context.Context, workdir, baseRef string, opts ...DiffOption
 		return DiffResult{FromRef: resolvedBaseRef, ToRef: "HEAD", Files: []FileDiffStat{}}, nil
 	}
 
-	fromOID, err := resolveMergeBase(ctx, repoRoot, baseOID, headOID, defaultCommandTimeout)
+	fromOID, err := resolveMergeBase(ctx, repoRoot, baseOID, headOID)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -466,7 +460,7 @@ func CommitDiff(ctx context.Context, workdir, sha string, opts ...DiffOption) (D
 		return DiffResult{}, fmt.Errorf("%w: %s", ErrInvalidRef, sha)
 	}
 
-	firstParent, err := readCommitFirstParent(ctx, repoRoot, commitOID, defaultCommandTimeout)
+	firstParent, err := readCommitFirstParent(ctx, repoRoot, commitOID)
 	if err != nil {
 		return DiffResult{}, err
 	}
@@ -481,15 +475,15 @@ func CommitDiff(ctx context.Context, workdir, sha string, opts ...DiffOption) (D
 		return diffTreeRefs(ctx, repoRoot, parentOID, commitOID, parentOID, sha, parentOID, commitOID, cfg, defaultCommandTimeout)
 	}
 
-	emptyTree, err := emptyTreeOID(ctx, repoRoot, defaultCommandTimeout)
+	emptyTree, err := emptyTreeOID(ctx, repoRoot)
 	if err != nil {
 		return DiffResult{}, err
 	}
 	return diffTreeRefs(ctx, repoRoot, emptyTree, commitOID, "", sha, "", commitOID, cfg, defaultCommandTimeout)
 }
 
-func readCommitFirstParent(ctx context.Context, repoRoot, commitOID string, timeout time.Duration) (string, error) {
-	res, err := runGitArgs(ctx, repoRoot, "commit-parent", timeout, "--no-optional-locks", "cat-file", "commit", commitOID)
+func readCommitFirstParent(ctx context.Context, repoRoot, commitOID string) (string, error) {
+	res, err := runGitArgs(ctx, repoRoot, "commit-parent", defaultCommandTimeout, "--no-optional-locks", "cat-file", "commit", commitOID)
 	if err != nil {
 		return "", err
 	}
@@ -506,11 +500,21 @@ func readCommitFirstParent(ctx context.Context, repoRoot, commitOID string, time
 }
 
 func ResolveOriginBaseBranch(ctx context.Context, repoRoot string) (string, error) {
-	res, err := runGitArgs(ctx, repoRoot, "resolve-origin-base", defaultCommandTimeout,
-		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)",
-		"refs/remotes/origin/HEAD",
-		"refs/remotes/origin/main",
-		"refs/remotes/origin/master",
+	return resolveBaseBranch(ctx, repoRoot, "resolve-origin-base",
+		"refs/remotes/origin/main", "refs/remotes/origin/master")
+}
+
+func detectBaseBranch(ctx context.Context, repoRoot string) (string, error) {
+	return resolveBaseBranch(ctx, repoRoot, "detect-base-branch",
+		"refs/heads/main", "refs/remotes/origin/main", "refs/heads/master", "refs/remotes/origin/master")
+}
+
+func resolveBaseBranch(ctx context.Context, repoRoot, op string, candidates ...string) (string, error) {
+	res, err := runGitArgs(ctx, repoRoot, op, defaultCommandTimeout,
+		slices.Concat(
+			[]string{"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)", "refs/remotes/origin/HEAD"},
+			candidates,
+		)...,
 	)
 	if err != nil {
 		if isContextError(err) {
@@ -518,6 +522,7 @@ func ResolveOriginBaseBranch(ctx context.Context, repoRoot string) (string, erro
 		}
 		return "", nil
 	}
+
 	present := make(map[string]bool)
 	var originHeadTarget string
 	for line := range strings.Lines(string(res.stdout)) {
@@ -545,70 +550,9 @@ func ResolveOriginBaseBranch(ctx context.Context, repoRoot string) (string, erro
 			return originHeadTarget, nil
 		}
 	}
-	for _, c := range []struct{ ref, name string }{
-		{"refs/remotes/origin/main", "origin/main"},
-		{"refs/remotes/origin/master", "origin/master"},
-	} {
-		if present[c.ref] {
-			return c.name, nil
-		}
-	}
-	return "", nil
-}
-
-func detectBaseBranch(ctx context.Context, repoRoot string, timeout time.Duration) (string, error) {
-	res, err := runGitArgs(ctx, repoRoot, "detect-base-branch", timeout,
-		"--no-optional-locks", "for-each-ref", "--format=%(refname)%00%(symref:short)%00%(objecttype)",
-		"refs/remotes/origin/HEAD",
-		"refs/heads/main",
-		"refs/remotes/origin/main",
-		"refs/heads/master",
-		"refs/remotes/origin/master",
-	)
-	if err != nil {
-		if isContextError(err) {
-			return "", err
-		}
-		return "", nil
-	}
-
-	present := make(map[string]bool)
-	var originHeadTarget string
-	for line := range strings.Lines(string(res.stdout)) {
-		parts := strings.SplitN(strings.TrimRight(line, "\r\n"), "\x00", 3)
-		if len(parts) < 3 {
-			continue
-		}
-		refName, symref, objType := parts[0], parts[1], parts[2]
-		if refName == "refs/remotes/origin/HEAD" && symref != "" {
-			originHeadTarget = symref
-		}
-		if objType == "commit" || objType == "tag" {
-			present[refName] = true
-		}
-	}
-
-	if originHeadTarget != "" {
-		if present["refs/remotes/"+originHeadTarget] {
-			return originHeadTarget, nil
-		}
-		if _, ok, rerr := resolveCommitRef(ctx, repoRoot, originHeadTarget, timeout); rerr != nil {
-			if isContextError(rerr) {
-				return "", rerr
-			}
-		} else if ok {
-			return originHeadTarget, nil
-		}
-	}
-
-	for _, c := range []struct{ ref, name string }{
-		{"refs/heads/main", "main"},
-		{"refs/remotes/origin/main", "origin/main"},
-		{"refs/heads/master", "master"},
-		{"refs/remotes/origin/master", "origin/master"},
-	} {
-		if present[c.ref] {
-			return c.name, nil
+	for _, ref := range candidates {
+		if present[ref] {
+			return strings.TrimPrefix(strings.TrimPrefix(ref, "refs/heads/"), "refs/remotes/"), nil
 		}
 	}
 	return "", nil
@@ -675,20 +619,13 @@ func readRemoteHeadSymref(gitDir, commonDir string) (string, refMetadataState) {
 }
 
 func FetchRemote(ctx context.Context, repoRoot string) error {
-	dirs, ok, err := discoverGitMetadataDirs(repoRoot)
+	dirs, err := resolveRepoDirsFast(ctx, repoRoot, defaultCommandTimeout)
 	if err != nil {
 		return err
 	}
-	target := dirs.repoRoot
-	if !ok {
-		target, err = RepoRoot(ctx, repoRoot)
-		if err != nil {
-			return err
-		}
-	}
 	_, err = runGit(ctx, gitExecOptions{
 		op:      "fetch-remote",
-		dir:     target,
+		dir:     dirs.repoRoot,
 		args:    []string{"--no-optional-locks", "fetch", "--quiet"},
 		env:     map[string]string{"GIT_TERMINAL_PROMPT": "0"},
 		timeout: defaultCommandTimeout,
@@ -701,18 +638,12 @@ func FastForwardToUpstream(ctx context.Context, repoRoot string, expected Worksp
 	if err := validateRefArg(trimmed); err != nil {
 		return err
 	}
-	dirs, ok, err := discoverGitMetadataDirs(repoRoot)
+	dirs, err := resolveRepoDirsFast(ctx, repoRoot, defaultCommandTimeout)
 	if err != nil {
 		return err
 	}
 	target := dirs.repoRoot
-	if !ok {
-		target, err = RepoRoot(ctx, repoRoot)
-		if err != nil {
-			return err
-		}
-	}
-	current, err := inspectPorcelainV2(ctx, target, defaultCommandTimeout)
+	current, err := inspectPorcelainV2(ctx, target)
 	if err != nil {
 		return err
 	}
@@ -729,8 +660,8 @@ func FastForwardToUpstream(ctx context.Context, repoRoot string, expected Worksp
 	return err
 }
 
-func resolveMergeBase(ctx context.Context, repoRoot, baseOID, headOID string, timeout time.Duration) (string, error) {
-	res, err := runGitArgs(ctx, repoRoot, "merge-base", timeout, "--no-optional-locks", "merge-base", baseOID, headOID)
+func resolveMergeBase(ctx context.Context, repoRoot, baseOID, headOID string) (string, error) {
+	res, err := runGitArgs(ctx, repoRoot, "merge-base", defaultCommandTimeout, "--no-optional-locks", "merge-base", baseOID, headOID)
 	if err == nil {
 		if oid := strings.TrimSpace(string(res.stdout)); oid != "" {
 			return oid, nil
@@ -741,13 +672,13 @@ func resolveMergeBase(ctx context.Context, repoRoot, baseOID, headOID string, ti
 	return baseOID, nil
 }
 
-func emptyTreeOID(ctx context.Context, repoRoot string, timeout time.Duration) (string, error) {
+func emptyTreeOID(ctx context.Context, repoRoot string) (string, error) {
 	res, err := runGit(ctx, gitExecOptions{
 		op:      "empty-tree",
 		dir:     repoRoot,
 		args:    []string{"--no-optional-locks", "hash-object", "-t", "tree", "--stdin"},
 		stdin:   []byte{},
-		timeout: timeout,
+		timeout: defaultCommandTimeout,
 	})
 	if err != nil {
 		return "", err

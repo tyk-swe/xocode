@@ -41,12 +41,23 @@ type OpenWait struct {
 	Step domain.WorkflowStep
 }
 
-func (r *Runner) FindOpenWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
-	byRun := addr.RunID != "" || addr.Wait != ""
-	byChannel := addr.Workflow != "" || addr.Channel != ""
+func (a SignalAddress) validate() (byRun bool, err error) {
+	byRun = a.RunID != "" || a.Wait != ""
+	byChannel := a.Workflow != "" || a.Channel != ""
 	switch {
-	case byRun == byChannel, byRun && (addr.RunID == "" || addr.Wait == ""), byChannel && (addr.Workflow == "" || addr.Channel == ""):
-		return OpenWait{}, errors.New("address a signal by run and wait, or by workflow and channel")
+	case byRun == byChannel, byRun && (a.RunID == "" || a.Wait == ""), byChannel && (a.Workflow == "" || a.Channel == ""):
+		return false, errors.New("address a signal by run and wait, or by workflow and channel")
+	default:
+		return byRun, nil
+	}
+}
+
+func (r *Runner) FindOpenWait(ctx context.Context, projectID domain.ProjectID, addr SignalAddress) (OpenWait, error) {
+	byRun, err := addr.validate()
+	if err != nil {
+		return OpenWait{}, err
+	}
+	switch {
 	case byRun:
 		return r.findRunWait(ctx, projectID, addr)
 	default:
@@ -140,10 +151,9 @@ func (r *Runner) findChannelWait(ctx context.Context, projectID domain.ProjectID
 }
 
 func (r *Runner) SendSignal(ctx context.Context, projectID domain.ProjectID, addr SignalAddress, value any, opts ResumeOptions) (SignalResult, error) {
-	byRun := addr.RunID != "" || addr.Wait != ""
-	byChannel := addr.Workflow != "" || addr.Channel != ""
-	if byRun == byChannel || (byRun && (addr.RunID == "" || addr.Wait == "")) || (byChannel && (addr.Workflow == "" || addr.Channel == "")) {
-		return SignalResult{}, errors.New("address a signal by run and wait, or by workflow and channel")
+	byRun, err := addr.validate()
+	if err != nil {
+		return SignalResult{}, err
 	}
 	if byRun {
 		wait, err := r.findRunWait(ctx, projectID, addr)
@@ -207,10 +217,7 @@ func (r *Runner) SendSignal(ctx context.Context, projectID domain.ProjectID, add
 				}
 			}
 			done := wait.Step
-			done.Output = output
-			done.SignalID = opts.SignalID
-			done.Result = map[string]any{"channel": waitChannel(done), "value": value}
-			finishStep(&done, domain.WorkflowStepCompleted, "", now)
+			finishSignalStep(&done, output, opts.SignalID, value, now)
 			if err := ws.UpsertStep(ctx, done); err != nil {
 				return err
 			}
@@ -360,12 +367,16 @@ func (r *Runner) completeWait(ctx context.Context, step domain.WorkflowStep, val
 		if waitStepExpired(done, now) {
 			return fmt.Errorf("%w: step %q timed out waiting for %s", ErrNothingWaiting, done.Name, done.Kind)
 		}
-		done.Output = output
-		done.SignalID = signalID
-		done.Result = map[string]any{"channel": waitChannel(step), "value": value}
-		finishStep(&done, domain.WorkflowStepCompleted, "", now)
+		finishSignalStep(&done, output, signalID, value, now)
 		return ws.UpsertStep(ctx, done)
 	})
+}
+
+func finishSignalStep(st *domain.WorkflowStep, output, signalID string, value any, now time.Time) {
+	st.Output = output
+	st.SignalID = signalID
+	st.Result = map[string]any{"channel": waitChannel(*st), "value": value}
+	finishStep(st, domain.WorkflowStepCompleted, "", now)
 }
 
 func waitChannel(step domain.WorkflowStep) string {

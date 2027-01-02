@@ -251,7 +251,7 @@ func failUndeliveredSteer(change *threadChange, messageID domain.MessageID, fail
 	return nil
 }
 
-func (w *Runs) reportTerminalEffectFailure(ctx context.Context, eff domain.OutboxEffect, execErr error) error {
+func (e *Runs) reportTerminalEffectFailure(ctx context.Context, eff domain.OutboxEffect, execErr error) error {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -259,7 +259,7 @@ func (w *Runs) reportTerminalEffectFailure(ctx context.Context, eff domain.Outbo
 	sessionGone := errors.Is(execErr, provider.ErrSessionStopped)
 	steerDeclined := eff.Request.Type == domain.EffectProviderTurnSteer &&
 		(errors.Is(execErr, provider.ErrSteerDeclined) || sessionGone)
-	err := w.RecordEffectOutcome(ctx, EffectOutcome{
+	err := e.RecordEffectOutcome(ctx, EffectOutcome{
 		EffectID:               eff.ID,
 		ThreadID:               eff.ThreadID,
 		Type:                   eff.Request.Type,
@@ -277,8 +277,8 @@ func (w *Runs) reportTerminalEffectFailure(ctx context.Context, eff domain.Outbo
 		Failure:                &failure,
 	})
 	if eff.Request.Type == domain.EffectProviderTurnInterrupt {
-		if handle, live := w.sessions.GetByThread(eff.ThreadID); live {
-			_ = w.sessions.DetachSession(ctx, handle.SessionID())
+		if handle, live := e.sessions.GetByThread(eff.ThreadID); live {
+			_ = e.sessions.DetachSession(ctx, handle.SessionID())
 		}
 	}
 	return err

@@ -212,7 +212,7 @@ type Model struct {
 	lastCommandFingerprint commandFingerprint
 	customCommands         customCommandCache
 	providerCommands       providerCommandCache
-	dialogVer              dialogVersions
+	dialogVer              [32]uint64
 }
 
 func NewModel(backend Backend, opts ...Option) Model {
@@ -515,7 +515,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case customCommandsMsg:
 		return m.applyCustomCommands(msg)
 	case searchResult:
-		return m.applySearch(msg)
+		return m.applySearch(msg), nil
 	case composer.FilesMsg:
 		return m.updateComposer(msg)
 	case promptHistoryLoadedMsg:
@@ -748,7 +748,7 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleSideChatOpened(msg)
 
 	case sideChatLoadedMsg:
-		return m.handleSideChatLoaded(msg)
+		return m.handleSideChatLoaded(msg), nil
 
 	case sideChatSentMsg:
 		return m.handleSideChatSent(msg)
@@ -930,10 +930,10 @@ func (m Model) dispatch(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case mcpServersLoadedMsg:
-		return m.applyMCPServersLoaded(msg)
+		return m.applyMCPServersLoaded(msg), nil
 
 	case peerLinksLoadedMsg:
-		return m.applyPeerLinksLoaded(msg)
+		return m.applyPeerLinksLoaded(msg), nil
 
 	case mcpServerToggledMsg:
 		return m.applyMCPServerToggled(msg)
@@ -1433,15 +1433,11 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			threadID = ev.Metadata.ID
 		}
 		if m.sideChat != nil && m.sideChat.threadID != "" && threadID == m.sideChat.threadID {
-			if ev.DurableSequence > m.lastEventSeq {
-				m.lastEventSeq = ev.DurableSequence
-			}
+			m.advanceEventSeq(ev.DurableSequence)
 			return m.applySideChatEvent(ev)
 		}
 		if threadID != m.activeThreadID || m.activeThreadID == "" {
-			if ev.DurableSequence > m.lastEventSeq {
-				m.lastEventSeq = ev.DurableSequence
-			}
+			m.advanceEventSeq(ev.DurableSequence)
 			var shell domain.ThreadShell
 			switch {
 			case ev.Shell != nil:
@@ -1457,15 +1453,11 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			return m, notifyCmd
 		}
 		if ev.Projection != nil {
-			if ev.DurableSequence > m.lastEventSeq {
-				m.lastEventSeq = ev.DurableSequence
-			}
+			m.advanceEventSeq(ev.DurableSequence)
 			return m.applyThreadProjectionWithShell(*ev.Projection, ev.Shell, m.nextRevision(), false, transcript.SyncHintFull)
 		}
 		if ev.Metadata != nil && m.activeProj != nil && ev.Metadata.ID == m.activeThreadID && len(ev.DomainEvents) == 0 {
-			if ev.DurableSequence > m.lastEventSeq {
-				m.lastEventSeq = ev.DurableSequence
-			}
+			m.advanceEventSeq(ev.DurableSequence)
 			current := *m.activeProj
 			current.Thread = *ev.Metadata
 			current.UpdatedAt = ev.Metadata.UpdatedAt
@@ -1492,16 +1484,12 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			if err != nil {
 				return m.reloadForDeltas(ev, false)
 			}
-			if ev.DurableSequence > m.lastEventSeq {
-				m.lastEventSeq = ev.DurableSequence
-			}
+			m.advanceEventSeq(ev.DurableSequence)
 			return m.applyThreadProjectionWithShell(current, ev.Shell, m.nextRevision(), false, hint)
 		}
 		return m.reloadForDeltas(ev, true)
 	case EventThreadDeleted:
-		if ev.DurableSequence > m.lastEventSeq {
-			m.lastEventSeq = ev.DurableSequence
-		}
+		m.advanceEventSeq(ev.DurableSequence)
 		m.setThreadTerminals(ev.ThreadID, nil)
 		if m.terminal != nil && m.terminal.threadID == ev.ThreadID {
 			m.terminal = nil
@@ -1519,9 +1507,7 @@ func (m Model) handleBackendEvent(ev Event) (Model, tea.Cmd) {
 			return m, discardCmd
 		}
 	case EventShellUpdated:
-		if ev.DurableSequence > m.lastEventSeq {
-			m.lastEventSeq = ev.DurableSequence
-		}
+		m.advanceEventSeq(ev.DurableSequence)
 		if ev.Shell != nil {
 			m.upsertThread(*ev.Shell, true)
 			var notifyCmd tea.Cmd
@@ -1649,7 +1635,7 @@ func (m Model) handleMouseMsg(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	if m.terminal != nil {
-		return m.handleTerminalMouse(msg)
+		return m.handleTerminalMouse(msg), nil
 	}
 	if m.diff != nil {
 		return m.handleDiffMouse(msg)
@@ -1883,6 +1869,12 @@ func (m Model) applyClipboardImage(msg clipboardImageMsg) (Model, tea.Cmd) {
 
 func (m Model) selectThread(id domain.ThreadID) (Model, tea.Cmd) {
 	return m.selectThreadWithHistory(id, true)
+}
+
+func (m *Model) advanceEventSeq(seq int64) {
+	if seq > m.lastEventSeq {
+		m.lastEventSeq = seq
+	}
 }
 
 func (m Model) selectThreadWithHistory(id domain.ThreadID, recordHistory bool) (Model, tea.Cmd) {

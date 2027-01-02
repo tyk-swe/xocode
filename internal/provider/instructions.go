@@ -90,35 +90,22 @@ func (b InstructionBundle) RenderDetailsForDriver(driver domain.ProviderDriverKi
 	}
 
 	combined := strings.Join(sections, "\n\n")
-	if len(combined) <= maxBytes {
-		return RenderedInstructions{
-			Text:          combined,
-			TotalBytes:    len(combined),
-			IncludedBytes: len(combined),
-			MaxBytes:      maxBytes,
-			Truncated:     anySourceTruncated,
+	rendered, truncated := combined, anySourceTruncated
+	if len(combined) > maxBytes {
+		truncated = true
+		notice := fmt.Sprintf("\n\n[Instructions truncated at %d bytes (%d bytes total across %d sources).]", maxBytes, len(combined), len(sections))
+		if budget := maxBytes - len(notice); budget <= 0 {
+			rendered = truncateUTF8Bytes(strings.TrimLeft(notice, "\n"), maxBytes)
+		} else {
+			rendered = strings.TrimRight(truncateUTF8Bytes(combined, budget), " \t\r\n") + notice
 		}
 	}
-
-	notice := fmt.Sprintf("\n\n[Instructions truncated at %d bytes (%d bytes total across %d sources).]", maxBytes, len(combined), len(sections))
-	budget := maxBytes - len(notice)
-	if budget <= 0 {
-		trimmed := truncateUTF8Bytes(strings.TrimLeft(notice, "\n"), maxBytes)
-		return RenderedInstructions{
-			Text:          trimmed,
-			TotalBytes:    len(combined),
-			IncludedBytes: len(trimmed),
-			MaxBytes:      maxBytes,
-			Truncated:     true,
-		}
-	}
-	rendered := strings.TrimRight(truncateUTF8Bytes(combined, budget), " \t\r\n") + notice
 	return RenderedInstructions{
 		Text:          rendered,
 		TotalBytes:    len(combined),
 		IncludedBytes: len(rendered),
 		MaxBytes:      maxBytes,
-		Truncated:     true,
+		Truncated:     truncated,
 	}
 }
 

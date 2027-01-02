@@ -102,20 +102,24 @@ func defaultTailscaleResolver(ctx context.Context) (TailscaleInfo, error) {
 	}, nil
 }
 
+func tlsConfigWithCert(cert tls.Certificate) (*tls.Config, string, error) {
+	fp, err := certificateFingerprint(cert)
+	if err != nil {
+		return nil, "", err
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}, fp, nil
+}
+
 func loadOrCreateTLSConfig(ctx context.Context, home, certFile, keyFile, bindHost, advertiseHost, tailscaleDNS string) (*tls.Config, string, error) {
 	if certFile != "" || keyFile != "" {
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			return nil, "", fmt.Errorf("load TLS keypair: %w", err)
 		}
-		fp, err := certificateFingerprint(cert)
-		if err != nil {
-			return nil, "", err
-		}
-		return &tls.Config{
-			MinVersion:   tls.VersionTLS12,
-			Certificates: []tls.Certificate{cert},
-		}, fp, nil
+		return tlsConfigWithCert(cert)
 	}
 
 	tlsDir := rpc.RunPath(home, "tls")
@@ -129,11 +133,8 @@ func loadOrCreateTLSConfig(ctx context.Context, home, certFile, keyFile, bindHos
 		if tsPath, err := exec.LookPath("tailscale"); err == nil {
 			if err := exec.CommandContext(ctx, tsPath, "cert", "--cert-file", autoCert, "--key-file", autoKey, tailscaleDNS).Run(); err == nil {
 				if cert, loadErr := tls.LoadX509KeyPair(autoCert, autoKey); loadErr == nil {
-					if fp, fpErr := certificateFingerprint(cert); fpErr == nil {
-						return &tls.Config{
-							MinVersion:   tls.VersionTLS12,
-							Certificates: []tls.Certificate{cert},
-						}, fp, nil
+					if cfg, fp, fpErr := tlsConfigWithCert(cert); fpErr == nil {
+						return cfg, fp, nil
 					}
 				}
 			}
@@ -141,11 +142,8 @@ func loadOrCreateTLSConfig(ctx context.Context, home, certFile, keyFile, bindHos
 	}
 
 	if cert, err := tls.LoadX509KeyPair(autoCert, autoKey); err == nil {
-		if fp, fpErr := certificateFingerprint(cert); fpErr == nil {
-			return &tls.Config{
-				MinVersion:   tls.VersionTLS12,
-				Certificates: []tls.Certificate{cert},
-			}, fp, nil
+		if cfg, fp, fpErr := tlsConfigWithCert(cert); fpErr == nil {
+			return cfg, fp, nil
 		}
 	}
 
@@ -153,14 +151,7 @@ func loadOrCreateTLSConfig(ctx context.Context, home, certFile, keyFile, bindHos
 	if err != nil {
 		return nil, "", err
 	}
-	fp, err := certificateFingerprint(cert)
-	if err != nil {
-		return nil, "", err
-	}
-	return &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{cert},
-	}, fp, nil
+	return tlsConfigWithCert(cert)
 }
 
 func generateSelfSignedCert(certPath, keyPath, bindHost, advertiseHost, tailscaleDNS string) (tls.Certificate, error) {
@@ -200,9 +191,7 @@ func generateSelfSignedCert(certPath, keyPath, bindHost, advertiseHost, tailscal
 	if hostname, err := os.Hostname(); err == nil {
 		addHostSAN(hostname)
 	}
-	for _, ip := range localNonLoopbackIPs() {
-		tmpl.IPAddresses = append(tmpl.IPAddresses, ip)
-	}
+	tmpl.IPAddresses = append(tmpl.IPAddresses, localNonLoopbackIPs()...)
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
 	if err != nil {

@@ -2,7 +2,6 @@ package domain
 
 import (
 	"encoding/json"
-	"slices"
 	"time"
 )
 
@@ -182,14 +181,6 @@ var ReplaySafeEffectTypes = []OutboxEffectType{
 	EffectProjectSettleScripts,
 	EffectWorkspacePrepare,
 	EffectThreadTitleGenerate,
-}
-
-func IsProcessBoundEffect(effectType OutboxEffectType) bool {
-	return slices.Contains(ProcessBoundEffectTypes, effectType)
-}
-
-func IsReplaySafeEffect(effectType OutboxEffectType) bool {
-	return slices.Contains(ReplaySafeEffectTypes, effectType)
 }
 
 type OutboxEffectRequest struct {

@@ -18,9 +18,8 @@ import (
 )
 
 const (
-	bodyRows           = 15
-	feedbackCharLimit  = 500
-	permissionRequired = "△ Permission required"
+	bodyRows          = 15
+	feedbackCharLimit = 500
 )
 
 var permissionScrollSteps = map[string]int{
@@ -227,18 +226,15 @@ func (p Permission) visibleRowsFor(size Size, headRows, tailRows, detailRows int
 }
 
 func (p Permission) head(width int) sheet {
-	s := p.newSheet(width).add("")
-	sign, label, _ := strings.Cut(permissionRequired, " ")
-	return s.add(ui.Fg(p.palette.Warning).Render(sign) + " " + ui.Fg(p.palette.Text).Bold(true).Render(label))
+	return p.newSheet(width).add("").add(ui.Fg(p.palette.Warning).Render("△") + " " + ui.Fg(p.palette.Text).Bold(true).Render("Permission required"))
 }
 
 func unshownText(root, subject, text string) string {
 	lines := strings.Split(ui.RelativeText(root, text), "\n")
 	start, end := shownBlock(root, subject, lines)
-	unshown := slices.DeleteFunc(slices.Concat(lines[:start], lines[end:]), func(line string) bool {
+	return strings.Join(slices.DeleteFunc(slices.Concat(lines[:start], lines[end:]), func(line string) bool {
 		return strings.TrimSpace(line) == "" || line == "cwd "+strings.TrimSuffix(root, "/")
-	})
-	return strings.Join(unshown, "\n")
+	}), "\n")
 }
 
 func shownBlock(root, subject string, lines []string) (int, int) {

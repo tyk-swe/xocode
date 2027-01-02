@@ -226,10 +226,6 @@ func inCompactionWindow(expiresAt, now time.Time, lead time.Duration) bool {
 	return !now.Before(expiresAt.Add(-lead)) && now.Before(expiresAt)
 }
 
-func idleCompactionDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
-	return idleCompactionDueWith(proj, now, idleCompactionMinTokens, idleCompactionLead)
-}
-
 func idleCompactionDueWith(proj domain.ThreadProjection, now time.Time, minTokens int, lead time.Duration) (domain.Run, bool) {
 	run, ok := quietCompactionCandidate(proj, now, minTokens)
 	if !ok {

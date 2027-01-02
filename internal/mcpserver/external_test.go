@@ -31,6 +31,16 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
+func authorizedRequest(t *testing.T, method, url, secret string, body io.Reader) *http.Request {
+	t.Helper()
+	req, err := http.NewRequest(method, url, body)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+secret)
+	return req
+}
+
 func reserveLoopbackAddr(t *testing.T) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -318,11 +328,7 @@ func TestExternalMCPEventsPollingSSEWebhookLeaseAndRevocation(t *testing.T) {
 			}
 			reader = bytes.NewReader(raw)
 		}
-		req, err := http.NewRequest(method, baseURL+path, reader)
-		if err != nil {
-			t.Fatalf("new request: %v", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+secret)
+		req := authorizedRequest(t, method, baseURL+path, secret, reader)
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -371,8 +377,8 @@ func TestExternalMCPEventsPollingSSEWebhookLeaseAndRevocation(t *testing.T) {
 	// Open SSE stream in background.
 	sseCtx, sseCancel := context.WithCancel(context.Background())
 	t.Cleanup(sseCancel)
-	sseReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, baseURL+"/mcp/events/subscriptions/"+pollSub.SubscriptionID+"/stream?cursor=0", nil)
-	sseReq.Header.Set("Authorization", "Bearer "+secret)
+	sseReq := authorizedRequest(t, http.MethodGet, baseURL+"/mcp/events/subscriptions/"+pollSub.SubscriptionID+"/stream?cursor=0", secret, nil)
+	sseReq = sseReq.WithContext(sseCtx)
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	if err != nil {
 		t.Fatalf("open SSE stream: %v", err)
@@ -518,8 +524,7 @@ func TestExternalMCPEventLeaseExpiry(t *testing.T) {
 	baseURL := strings.TrimSuffix(srv.ExternalURL(), "/mcp")
 	_, secret := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "expiry-bot")
 
-	req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp/events/subscriptions", strings.NewReader(`{}`))
-	req.Header.Set("Authorization", "Bearer "+secret)
+	req := authorizedRequest(t, http.MethodPost, baseURL+"/mcp/events/subscriptions", secret, strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -536,9 +541,7 @@ func TestExternalMCPEventLeaseExpiry(t *testing.T) {
 
 	time.Sleep(250 * time.Millisecond)
 
-	pollReq, _ := http.NewRequest(http.MethodGet, baseURL+"/mcp/events/subscriptions/"+sub.SubscriptionID+"/poll", nil)
-	pollReq.Header.Set("Authorization", "Bearer "+secret)
-	pollResp, err := http.DefaultClient.Do(pollReq)
+	pollResp, err := http.DefaultClient.Do(authorizedRequest(t, http.MethodGet, baseURL+"/mcp/events/subscriptions/"+sub.SubscriptionID+"/poll", secret, nil))
 	if err != nil {
 		t.Fatalf("poll expired sub: %v", err)
 	}
@@ -558,11 +561,7 @@ func TestExternalMCPBatchRequestsDeferredExposureAndLargePayloads(t *testing.T) 
 
 	postRPC := func(secret, exposure string, body []byte) (int, []byte) {
 		t.Helper()
-		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("new request: %v", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+secret)
+		req := authorizedRequest(t, http.MethodPost, endpoint, secret, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		if exposure != "" {
@@ -681,11 +680,7 @@ func TestExternalMCPScopeFailClosedAcrossExposureModesAndBatches(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal payload: %v", err)
 		}
-		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("new request: %v", err)
-		}
-		req.Header.Set("Authorization", "Bearer "+secret)
+		req := authorizedRequest(t, http.MethodPost, endpoint, secret, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		if exposure != "" {
@@ -1145,8 +1140,7 @@ func TestExternalMCPPollWakesImmediatelyOnDeleteRevokeAndShutdown(t *testing.T) 
 
 	createSub := func(secret string) string {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, baseURL+"/mcp/events/subscriptions", strings.NewReader(`{}`))
-		req.Header.Set("Authorization", "Bearer "+secret)
+		req := authorizedRequest(t, http.MethodPost, baseURL+"/mcp/events/subscriptions", secret, strings.NewReader(`{}`))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -1166,9 +1160,7 @@ func TestExternalMCPPollWakesImmediatelyOnDeleteRevokeAndShutdown(t *testing.T) 
 	startLongPoll := func(secret, subID string) <-chan int {
 		ch := make(chan int, 1)
 		go func() {
-			req, _ := http.NewRequest(http.MethodGet, baseURL+"/mcp/events/subscriptions/"+subID+"/poll?waitMs=30000", nil)
-			req.Header.Set("Authorization", "Bearer "+secret)
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := http.DefaultClient.Do(authorizedRequest(t, http.MethodGet, baseURL+"/mcp/events/subscriptions/"+subID+"/poll?waitMs=30000", secret, nil))
 			if err != nil {
 				ch <- -1
 				return
@@ -1195,9 +1187,7 @@ func TestExternalMCPPollWakesImmediatelyOnDeleteRevokeAndShutdown(t *testing.T) 
 	tok1, secret1 := issueExternalToken(t, h, domain.ExternalMCPScopeReadOnly, "poll-del-revoke")
 	subDel := createSub(secret1)
 	delCh := startLongPoll(secret1, subDel)
-	delReq, _ := http.NewRequest(http.MethodDelete, baseURL+"/mcp/events/subscriptions/"+subDel, nil)
-	delReq.Header.Set("Authorization", "Bearer "+secret1)
-	delResp, err := http.DefaultClient.Do(delReq)
+	delResp, err := http.DefaultClient.Do(authorizedRequest(t, http.MethodDelete, baseURL+"/mcp/events/subscriptions/"+subDel, secret1, nil))
 	if err != nil {
 		t.Fatalf("delete sub: %v", err)
 	}

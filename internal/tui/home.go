@@ -3,7 +3,6 @@ package tui
 import (
 	"cmp"
 	"fmt"
-	"image/color"
 	"strings"
 
 	"charm.land/lipgloss/v2"
@@ -50,7 +49,7 @@ func (m Model) wordmark() string {
 }
 
 func shaded(art string, letter lipgloss.Style, palette ui.Palette) string {
-	var shadow color.Color = ui.Blend(letter.GetForeground(), palette.Screen, shadowStrength)
+	shadow := ui.Blend(letter.GetForeground(), palette.Screen, shadowStrength)
 	var out strings.Builder
 	for _, cell := range art {
 		switch cell {

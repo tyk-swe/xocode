@@ -301,11 +301,6 @@ func BuildImportedHandoff(title, sourceLabel string, messages []domain.Historica
 	kept, omitted, marker := fitEntriesToBudget(entries, max(0, maxChars-len(header)-1), nil, false)
 	omittedIDs, omittedRefs, totalOmitted := mergeOmittedMetadata(inheritedTruncationState{}, omitted)
 
-	histMessages := make([]domain.HistoricalMessage, len(kept))
-	for i, e := range kept {
-		histMessages[i] = e.msg
-	}
-
 	coverage := "full"
 	switch {
 	case len(entries) == 0:
@@ -320,7 +315,7 @@ func BuildImportedHandoff(title, sourceLabel string, messages []domain.Historica
 		Status:      domain.ContextHandoffReady,
 		SummaryText: renderHandoffSummary(header, marker, kept, maxChars),
 		History: &domain.ContextHandoffHistory{
-			Messages:        histMessages,
+			Messages:        keptMessages(kept),
 			Coverage:        coverage,
 			OmittedItems:    totalOmitted,
 			OmittedItemIDs:  omittedIDs,
@@ -329,6 +324,14 @@ func BuildImportedHandoff(title, sourceLabel string, messages []domain.Historica
 		CreatedAt: now,
 		UpdatedAt: now,
 	}
+}
+
+func keptMessages(kept []historyEntry) []domain.HistoricalMessage {
+	messages := make([]domain.HistoricalMessage, len(kept))
+	for i, e := range kept {
+		messages[i] = e.msg
+	}
+	return messages
 }
 
 type historyEntry struct {
@@ -381,11 +384,6 @@ func buildHandoff(
 
 	allOmittedIDs, allOmittedRefs, totalOmitted := mergeOmittedMetadata(inherited, newlyOmitted)
 
-	histMessages := make([]domain.HistoricalMessage, len(kept))
-	for i, e := range kept {
-		histMessages[i] = e.msg
-	}
-
 	coverage := "full"
 	switch {
 	case len(entries) == 0 && !inherited.truncated && totalOmitted == 0:
@@ -405,7 +403,7 @@ func buildHandoff(
 		SummaryText:           renderHandoffSummary(header, marker, kept, maxChars),
 		Attachments:           carriedAttachments(proj, visibleRuns, carried, kept, len(newlyOmitted) > 0, cleared),
 		History: &domain.ContextHandoffHistory{
-			Messages:        histMessages,
+			Messages:        keptMessages(kept),
 			Coverage:        coverage,
 			OmittedItems:    totalOmitted,
 			OmittedItemIDs:  allOmittedIDs,
@@ -666,23 +664,29 @@ func mergeOmittedMetadata(inherited inheritedTruncationState, newlyOmitted []his
 	var refs []string
 	anonymous := inherited.anonymous
 
-	for _, id := range inherited.ids {
+	addID := func(id domain.TurnItemID) {
 		if id == "" {
-			continue
+			return
 		}
 		if _, ok := seenID[id]; !ok {
 			seenID[id] = struct{}{}
 			ids = append(ids, id)
 		}
 	}
-	for _, ref := range inherited.refs {
+	addRef := func(ref string) {
 		if ref == "" {
-			continue
+			return
 		}
 		if _, ok := seenRef[ref]; !ok {
 			seenRef[ref] = struct{}{}
 			refs = append(refs, ref)
 		}
+	}
+	for _, id := range inherited.ids {
+		addID(id)
+	}
+	for _, ref := range inherited.refs {
+		addRef(ref)
 	}
 	for _, entry := range newlyOmitted {
 		id := entry.msg.ItemID
@@ -690,17 +694,11 @@ func mergeOmittedMetadata(inherited inheritedTruncationState, newlyOmitted []his
 			anonymous++
 			continue
 		}
-		if _, ok := seenID[id]; !ok {
-			seenID[id] = struct{}{}
-			ids = append(ids, id)
-		}
-		ref := string(id)
+		addID(id)
 		if entry.msg.ThreadID != "" {
-			ref = string(entry.msg.ThreadID) + "/" + string(id)
-		}
-		if _, ok := seenRef[ref]; !ok {
-			seenRef[ref] = struct{}{}
-			refs = append(refs, ref)
+			addRef(string(entry.msg.ThreadID) + "/" + string(id))
+		} else {
+			addRef(string(id))
 		}
 	}
 	return ids, refs, len(ids) + anonymous
@@ -709,37 +707,26 @@ func mergeOmittedMetadata(inherited inheritedTruncationState, newlyOmitted []his
 func formatOmittedMarker(reserve int, inheritedRefs []string, omittedEntries []historyEntry) string {
 	const hint = "[Omitted history. Use xo_thread_read with view=activity and threadId/itemId"
 	marker := "[History shortened"
-	canList := reserve >= len(hint)+2
-	if canList {
-		marker = hint
+	if reserve < len(hint)+2 {
+		return marker + "]"
 	}
-	if canList {
-		seen := make(map[string]struct{})
-		for _, ref := range inheritedRefs {
-			if ref == "" {
-				continue
-			}
-			token := " " + ref
-			if _, dup := seen[token]; dup {
-				continue
-			}
-			seen[token] = struct{}{}
-			if len(marker)+len(token)+2 <= reserve {
-				marker += token
-			}
+	marker = hint
+	seen := make(map[string]struct{})
+	add := func(token string) {
+		if _, dup := seen[token]; dup || len(marker)+len(token)+2 > reserve {
+			return
 		}
-		for _, entry := range omittedEntries {
-			if entry.msg.ThreadID == "" || entry.msg.ItemID == "" {
-				continue
-			}
-			pair := " " + string(entry.msg.ThreadID) + "/" + string(entry.msg.ItemID)
-			if _, dup := seen[pair]; dup {
-				continue
-			}
-			seen[pair] = struct{}{}
-			if len(marker)+len(pair)+2 <= reserve {
-				marker += pair
-			}
+		seen[token] = struct{}{}
+		marker += token
+	}
+	for _, ref := range inheritedRefs {
+		if ref != "" {
+			add(" " + ref)
+		}
+	}
+	for _, entry := range omittedEntries {
+		if entry.msg.ThreadID != "" && entry.msg.ItemID != "" {
+			add(" " + string(entry.msg.ThreadID) + "/" + string(entry.msg.ItemID))
 		}
 	}
 	return marker + "]"

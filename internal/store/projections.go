@@ -209,11 +209,11 @@ func findMessageIndexFromEnd(messages []domain.ConversationMessage, messageID do
 
 const maxSearchDocBlockBytes = 16 * 1024
 
-func truncateSearchDocText(text string, maxBytes int) string {
-	if maxBytes <= 0 || len(text) <= maxBytes {
+func truncateSearchDocText(text string) string {
+	if len(text) <= maxSearchDocBlockBytes {
 		return text
 	}
-	end := maxBytes
+	end := maxSearchDocBlockBytes
 	for end > 0 && !utf8.RuneStart(text[end]) {
 		end--
 	}
@@ -264,27 +264,27 @@ func searchDocForTurnItem(projectID string, ordinal int, item domain.TurnItem, f
 	switch item.Type {
 	case domain.TurnItemFileRead:
 		source = "explored"
-		text = joinNonEmptyLines(item.FileName, item.Command, item.Title, truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+		text = joinNonEmptyLines(item.FileName, item.Command, item.Title, truncateSearchDocText(item.Output))
 	case domain.TurnItemFileSearch:
 		source = "explored"
 		var resultLines []string
 		for _, r := range item.FileResults {
 			resultLines = append(resultLines, strings.TrimSpace(fmt.Sprintf("%s:%d %s", r.FileName, r.Line, r.Preview)))
 		}
-		text = joinNonEmptyLines(item.ToolName, item.Pattern, item.Command, item.Title, truncateSearchDocText(strings.Join(resultLines, "\n"), maxSearchDocBlockBytes), truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+		text = joinNonEmptyLines(item.ToolName, item.Pattern, item.Command, item.Title, truncateSearchDocText(strings.Join(resultLines, "\n")), truncateSearchDocText(item.Output))
 	case domain.TurnItemWebSearch:
 		source = "tool"
 		var resultLines []string
 		for _, r := range item.WebResults {
 			resultLines = append(resultLines, strings.TrimSpace(r.Title+" "+r.URL))
 		}
-		text = joinNonEmptyLines(item.ToolName, item.Pattern, item.Command, item.Title, truncateSearchDocText(strings.Join(resultLines, "\n"), maxSearchDocBlockBytes), truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+		text = joinNonEmptyLines(item.ToolName, item.Pattern, item.Command, item.Title, truncateSearchDocText(strings.Join(resultLines, "\n")), truncateSearchDocText(item.Output))
 	case domain.TurnItemDynamicTool:
 		source = "tool"
-		text = joinNonEmptyLines(item.ToolName, item.Title, truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+		text = joinNonEmptyLines(item.ToolName, item.Title, truncateSearchDocText(item.Output))
 	case domain.TurnItemCommandExecution:
 		source = "shell"
-		text = joinNonEmptyLines(item.Command, item.Title, truncateSearchDocText(item.Output, maxSearchDocBlockBytes))
+		text = joinNonEmptyLines(item.Command, item.Title, truncateSearchDocText(item.Output))
 	case domain.TurnItemProposedPlan:
 		if item.Status == domain.TurnItemStatusCancelled {
 			return searchDocRow{}, false
@@ -308,11 +308,11 @@ func searchDocForTurnItem(projectID string, ordinal int, item domain.TurnItem, f
 		text = strings.Join(stepLines, "\n")
 	case domain.TurnItemSubagent:
 		source = "subagent"
-		text = joinNonEmptyLines(item.Title, item.Progress, item.Prompt, truncateSearchDocText(item.Result, maxSearchDocBlockBytes))
+		text = joinNonEmptyLines(item.Title, item.Progress, item.Prompt, truncateSearchDocText(item.Result))
 	default:
 		return searchDocRow{}, false
 	}
-	text = truncateSearchDocText(text, maxSearchDocBlockBytes)
+	text = truncateSearchDocText(text)
 	if text == "" {
 		return searchDocRow{}, false
 	}
@@ -371,40 +371,32 @@ func visibleSearchDocs(proj domain.ThreadProjection) map[string]searchDocRow {
 	return desired
 }
 
+const upsertSearchDocSQL = `INSERT INTO thread_search_docs (
+	thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, cjk_bigrams, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(thread_id, item_id) DO UPDATE SET
+	project_id = excluded.project_id,
+	source = excluded.source,
+	msg_ordinal = excluded.msg_ordinal,
+	text = excluded.text,
+	text_lower = excluded.text_lower,
+	cjk_bigrams = excluded.cjk_bigrams,
+	created_at = excluded.created_at
+WHERE
+	thread_search_docs.project_id != excluded.project_id OR
+	thread_search_docs.source != excluded.source OR
+	thread_search_docs.msg_ordinal != excluded.msg_ordinal OR
+	thread_search_docs.text != excluded.text OR
+	thread_search_docs.text_lower != excluded.text_lower OR
+	thread_search_docs.cjk_bigrams != excluded.cjk_bigrams OR
+	thread_search_docs.created_at != excluded.created_at`
+
 func upsertSearchDocRow(ctx context.Context, exec dbExecutor, threadID string, doc searchDocRow) error {
 	_, err := exec.ExecContext(
-		ctx,
-		`INSERT INTO thread_search_docs (
-			thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, cjk_bigrams, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(thread_id, item_id) DO UPDATE SET
-			project_id = excluded.project_id,
-			source = excluded.source,
-			msg_ordinal = excluded.msg_ordinal,
-			text = excluded.text,
-			text_lower = excluded.text_lower,
-			cjk_bigrams = excluded.cjk_bigrams,
-			created_at = excluded.created_at
-		WHERE
-			thread_search_docs.project_id != excluded.project_id OR
-			thread_search_docs.source != excluded.source OR
-			thread_search_docs.msg_ordinal != excluded.msg_ordinal OR
-			thread_search_docs.text != excluded.text OR
-			thread_search_docs.text_lower != excluded.text_lower OR
-			thread_search_docs.cjk_bigrams != excluded.cjk_bigrams OR
-			thread_search_docs.created_at != excluded.created_at`,
+		ctx, upsertSearchDocSQL,
 		threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.cjkBigrams, doc.createdAt,
 	)
 	return err
-}
-
-func syncThreadSearchDocMessages(
-	ctx context.Context,
-	exec dbExecutor,
-	proj domain.ThreadProjection,
-	messageIDs []domain.MessageID,
-) error {
-	return syncThreadSearchDocItems(ctx, exec, proj, messageIDs, nil)
 }
 
 func syncThreadSearchDocItems(
@@ -538,29 +530,10 @@ func syncThreadSearchDocs(ctx context.Context, exec dbExecutor, proj domain.Thre
 	}
 
 	for _, doc := range desired {
-		prev, ok := existing[doc.itemID]
-		if !ok {
-			if _, err := exec.ExecContext(
-				ctx,
-				`INSERT INTO thread_search_docs (
-					thread_id, item_id, project_id, source, msg_ordinal, text, text_lower, cjk_bigrams, created_at
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				threadID, doc.itemID, doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.cjkBigrams, doc.createdAt,
-			); err != nil {
-				return err
-			}
+		if prev, ok := existing[doc.itemID]; ok && prev == doc {
 			continue
 		}
-		if prev == doc {
-			continue
-		}
-		if _, err := exec.ExecContext(
-			ctx,
-			`UPDATE thread_search_docs
-			SET project_id = ?, source = ?, msg_ordinal = ?, text = ?, text_lower = ?, cjk_bigrams = ?, created_at = ?
-			WHERE thread_id = ? AND item_id = ?`,
-			doc.projectID, doc.source, doc.msgOrdinal, doc.text, doc.textLower, doc.cjkBigrams, doc.createdAt, threadID, doc.itemID,
-		); err != nil {
+		if err := upsertSearchDocRow(ctx, exec, threadID, doc); err != nil {
 			return err
 		}
 	}

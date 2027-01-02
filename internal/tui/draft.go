@@ -132,7 +132,7 @@ func (m *Model) resetDraftState() {
 func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 	def := m.defaultConfig.Defaults
 	project := m.findProject(projectID)
-	selection := m.draftDefaults(project)
+	selection := m.draftSelectionWithExplicit(project, domain.ModelSelection{})
 	rtMode := def.RuntimeMode
 	if !domain.ValidRuntimeMode(rtMode) {
 		rtMode = domain.DefaultRuntimeMode
@@ -160,11 +160,7 @@ func (m *Model) resetDraftStateForProject(projectID domain.ProjectID) {
 
 func (m *Model) applyDraftOverrides(ov DraftOverrides, project *domain.Project) {
 	if ov.Scratch {
-		m.draft.Scratch = true
-		m.draft.ProjectID = ""
-		m.draft.UseWorktree = false
-		m.draft.Branch = ""
-		m.draft.BaseRef = ""
+		m.resetScratchDraft()
 	}
 	if ov.ProviderID != "" || strings.TrimSpace(ov.Model) != "" || len(ov.Options) > 0 {
 		selection := m.draftSelectionWithExplicit(project, domain.ModelSelection{
@@ -212,8 +208,12 @@ func (m Model) draftSelectionWithExplicit(project *domain.Project, explicit doma
 	return choices.ModelWithAvailability(m.defaultConfig, project, explicit, ids, available)
 }
 
-func (m Model) draftDefaults(project *domain.Project) domain.ModelSelection {
-	return m.draftSelectionWithExplicit(project, domain.ModelSelection{})
+func (m *Model) resetScratchDraft() {
+	m.draft.Scratch = true
+	m.draft.ProjectID = ""
+	m.draft.UseWorktree = false
+	m.draft.Branch = ""
+	m.draft.BaseRef = ""
 }
 
 func (m *Model) syncDraftProviderDefaults() {
@@ -282,19 +282,12 @@ func (m Model) restoreSavedNewThreadDraft(explicitProjectID domain.ProjectID) Mo
 	m = m.withComposer(m.composer.Restore(cleanDraft))
 	if saved.meta.scratch && explicitProjectID == "" {
 		m.resetDraftStateForProject("")
-		m.draft.Scratch = true
-		m.draft.ProjectID = ""
-		m.draft.UseWorktree = false
-		m.draft.Branch = ""
-		m.draft.BaseRef = ""
+		m.resetScratchDraft()
 	} else {
 		if explicitProjectID == "" && saved.meta.projectID != "" && m.findProject(saved.meta.projectID) != nil {
 			m.resetDraftStateForProject(saved.meta.projectID)
 		}
-		m.draft.Scratch = false
-		m.draft.UseWorktree = saved.meta.useWorktree
-		m.draft.Branch = saved.meta.branch
-		m.draft.BaseRef = saved.meta.baseRef
+		m.draft.Scratch, m.draft.UseWorktree, m.draft.Branch, m.draft.BaseRef = false, saved.meta.useWorktree, saved.meta.branch, saved.meta.baseRef
 	}
 	if saved.meta.title != "" {
 		m.draft.Title = saved.meta.title

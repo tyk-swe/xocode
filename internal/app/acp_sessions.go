@@ -34,6 +34,18 @@ type ImportNativeSessionInput struct {
 	InteractionMode    domain.InteractionMode    `json:"interactionMode,omitempty"`
 }
 
+func fillNativeSessionAdapter(sessions []provider.NativeSessionInfo, adapter provider.ProviderAdapter) []provider.NativeSessionInfo {
+	for i := range sessions {
+		if sessions[i].ProviderInstanceID == "" {
+			sessions[i].ProviderInstanceID = adapter.InstanceID()
+		}
+		if sessions[i].Driver == "" {
+			sessions[i].Driver = adapter.Driver()
+		}
+	}
+	return sessions
+}
+
 func (a *App) ListNativeSessions(ctx context.Context, in ListNativeSessionsInput) ([]provider.NativeSessionInfo, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -62,15 +74,7 @@ func (a *App) ListNativeSessions(ctx context.Context, in ListNativeSessionsInput
 		if err != nil {
 			return nil, err
 		}
-		for i := range sessions {
-			if sessions[i].ProviderInstanceID == "" {
-				sessions[i].ProviderInstanceID = adapter.InstanceID()
-			}
-			if sessions[i].Driver == "" {
-				sessions[i].Driver = adapter.Driver()
-			}
-		}
-		out = sessions
+		out = fillNativeSessionAdapter(sessions, adapter)
 	} else {
 		for _, adapter := range a.registry.List() {
 			lister, ok := adapter.(provider.NativeSessionLister)
@@ -81,15 +85,7 @@ func (a *App) ListNativeSessions(ctx context.Context, in ListNativeSessionsInput
 			if err != nil {
 				continue
 			}
-			for i := range sessions {
-				if sessions[i].ProviderInstanceID == "" {
-					sessions[i].ProviderInstanceID = adapter.InstanceID()
-				}
-				if sessions[i].Driver == "" {
-					sessions[i].Driver = adapter.Driver()
-				}
-			}
-			out = append(out, sessions...)
+			out = append(out, fillNativeSessionAdapter(sessions, adapter)...)
 		}
 	}
 

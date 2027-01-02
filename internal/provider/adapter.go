@@ -291,8 +291,7 @@ func IsContextOverflowFailure(failure *domain.ProviderFailure) bool {
 }
 
 func looksLikeContextOverflow(msg string) bool {
-	lower := strings.ToLower(msg)
-	for _, needle := range []string{
+	return ContainsAny(strings.ToLower(msg),
 		"context_length_exceeded",
 		"context length exceeded",
 		"prompt is too long",
@@ -302,12 +301,7 @@ func looksLikeContextOverflow(msg string) bool {
 		"input is too long",
 		"too many tokens",
 		"token limit exceeded",
-	} {
-		if strings.Contains(lower, needle) {
-			return true
-		}
-	}
-	return false
+	)
 }
 
 type EnsureThreadInput struct {

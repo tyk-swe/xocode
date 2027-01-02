@@ -520,17 +520,9 @@ func (e *Runtime) RequestSecret(
 
 func (e *Runtime) RespondSecretRequest(reqID domain.RuntimeRequestID, resp SecretResponse) bool {
 	e.secretMu.Lock()
-	ch, ok := e.secretWaiters[reqID]
+	ch := e.secretWaiters[reqID]
 	e.secretMu.Unlock()
-	if !ok {
-		return false
-	}
-	select {
-	case ch <- resp:
-		return true
-	default:
-		return false
-	}
+	return deliverWaiter(ch, resp)
 }
 
 type ToolApprovalSpec struct {
@@ -670,11 +662,12 @@ func (e *Runtime) RequestToolApproval(
 
 func (e *Runtime) RespondToolApproval(reqID domain.RuntimeRequestID, resp ToolApprovalResponse) bool {
 	e.approvalMu.Lock()
-	ch, ok := e.approvalWaiters[reqID]
+	ch := e.approvalWaiters[reqID]
 	e.approvalMu.Unlock()
-	if !ok {
-		return false
-	}
+	return deliverWaiter(ch, resp)
+}
+
+func deliverWaiter[T any](ch chan T, resp T) bool {
 	select {
 	case ch <- resp:
 		return true
@@ -683,10 +676,10 @@ func (e *Runtime) RespondToolApproval(reqID domain.RuntimeRequestID, resp ToolAp
 	}
 }
 
-func (w *Runtime) handleProviderSessionDetach(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Runtime) handleProviderSessionDetach(ctx context.Context, eff domain.OutboxEffect) error {
 	if eff.Request.ProviderSessionID != nil && *eff.Request.ProviderSessionID != "" {
-		_ = w.sessions.DetachSession(ctx, *eff.Request.ProviderSessionID)
-		_, err := w.dispatch(ctx, domain.ProviderSessionDetachCommand{
+		_ = e.sessions.DetachSession(ctx, *eff.Request.ProviderSessionID)
+		_, err := e.dispatch(ctx, domain.ProviderSessionDetachCommand{
 			BaseCommand: domain.BaseCommand{
 				CommandID: domain.CommandID(fmt.Sprintf("cmd_detach_%s", eff.ID)),
 				ThreadID:  eff.ThreadID,
@@ -697,10 +690,10 @@ func (w *Runtime) handleProviderSessionDetach(ctx context.Context, eff domain.Ou
 		})
 		return err
 	}
-	if eff.Request.RunID != nil && w.sessions.IsShared(eff.ThreadID) {
-		if handle, live := w.sessions.GetByThread(eff.ThreadID); live {
+	if eff.Request.RunID != nil && e.sessions.IsShared(eff.ThreadID) {
+		if handle, live := e.sessions.GetByThread(eff.ThreadID); live {
 			var pt domain.ProviderThread
-			if proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID); err == nil && ok {
+			if proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID); err == nil && ok {
 				if eff.Request.ProviderThreadID != nil {
 					if found := findByID(proj.ProviderThreads, *eff.Request.ProviderThreadID, func(p domain.ProviderThread) domain.ProviderThreadID { return p.ID }); found != nil {
 						pt = *found
@@ -715,7 +708,7 @@ func (w *Runtime) handleProviderSessionDetach(ctx context.Context, eff domain.Ou
 			if eff.Request.ProviderTurnID != nil {
 				turnID = *eff.Request.ProviderTurnID
 			}
-			timeout := w.interruptTimeout
+			timeout := e.interruptTimeout
 			if timeout <= 0 {
 				timeout = 5 * time.Second
 			}
@@ -727,37 +720,37 @@ func (w *Runtime) handleProviderSessionDetach(ctx context.Context, eff domain.Ou
 			cancelStop()
 		}
 	}
-	_ = w.sessions.DetachThread(ctx, eff.ThreadID)
+	_ = e.sessions.DetachThread(ctx, eff.ThreadID)
 	return nil
 }
 
-func (w *Runtime) handleApplyModelSelection(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Runtime) handleApplyModelSelection(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok {
 		return err
 	}
-	if w.policy.ActiveRun(&proj) != nil || len(runningNativeSubagents(&proj)) > 0 {
+	if e.policy.ActiveRun(&proj) != nil || len(runningNativeSubagents(&proj)) > 0 {
 		return nil
 	}
-	adapter, err := w.registry.MustGet(proj.Thread.ProviderInstanceID)
+	adapter, err := e.registry.MustGet(proj.Thread.ProviderInstanceID)
 	if err != nil {
 		return nil
 	}
 	if !adapter.Capabilities().Sessions.SupportsModelSwitchInSession {
-		_ = w.sessions.DetachThread(ctx, eff.ThreadID)
+		_ = e.sessions.DetachThread(ctx, eff.ThreadID)
 	}
 	return nil
 }
 
-func (w *Runtime) handleRuntimeRequestRespond(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Runtime) handleRuntimeRequestRespond(ctx context.Context, eff domain.OutboxEffect) error {
 	if eff.Request.RequestID == nil {
 		return fmt.Errorf("runtime-request.respond missing requestId")
 	}
-	handle, live := w.sessions.GetByThread(eff.ThreadID)
+	handle, live := e.sessions.GetByThread(eff.ThreadID)
 	if !live {
 		return provider.ErrSessionStopped
 	}
-	respCtx, cancelResp := context.WithTimeout(ctx, w.setupTimeout)
+	respCtx, cancelResp := context.WithTimeout(ctx, e.setupTimeout)
 	defer cancelResp()
 	return handle.RespondToRuntimeRequest(respCtx, provider.RespondToRequestInput{
 		RequestID:         *eff.Request.RequestID,

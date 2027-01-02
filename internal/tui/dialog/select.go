@@ -11,7 +11,6 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/sahilm/fuzzy"
 
 	"github.com/tyk-swe/xocode/internal/tui/keymap"
@@ -176,21 +175,7 @@ func (s Select[I]) WithEmpty(message string) Select[I] {
 }
 
 func (s Select[I]) WithItems(items []Item[I]) Select[I] {
-	selected, previous := s.selectedKey(), s.cursor
-	s.base = items
-	s.search = buildSearchIndex(items)
-	s = s.pruneSelected()
-	s.tab = s.resolveTab("")
-	s = s.rebuild()
-	if selected != "" {
-		if s.cursor = s.rowWhere(func(item Item[I]) bool { return item.Key == selected }); s.cursor >= 0 {
-			return s
-		}
-	}
-	if s.cursor = s.nextSelectable(max(previous, 0)-1, 1); s.cursor < 0 {
-		s.cursor = s.nextSelectable(len(s.rows), -1)
-	}
-	return s
+	return s.WithTabsAndItems(s.tabs, "", items)
 }
 
 func (s Select[I]) SelectedCount() int {
@@ -253,17 +238,9 @@ func (s Select[I]) itemMultiSelectable(item Item[I]) bool {
 	if !s.multiSelect || item.Disabled || item.NoMultiSelect || item.Key == "" {
 		return false
 	}
-	if len(s.multiSelectTabs) > 0 && len(item.Tabs) > 0 {
-		matched := false
-		for _, tab := range item.Tabs {
-			if slices.Contains(s.multiSelectTabs, tab) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
+	if len(s.multiSelectTabs) > 0 && len(item.Tabs) > 0 &&
+		!slices.ContainsFunc(item.Tabs, func(tab string) bool { return slices.Contains(s.multiSelectTabs, tab) }) {
+		return false
 	}
 	return true
 }
@@ -300,11 +277,7 @@ func (s Select[I]) pruneSelected() Select[I] {
 				next[key] = struct{}{}
 			}
 		}
-		if len(next) == 0 {
-			s.selected = nil
-		} else {
-			s.selected = next
-		}
+		s.selected = nonEmptySelection(next)
 	}
 	if s.anchor != "" {
 		if _, ok := valid[s.anchor]; !ok {
@@ -319,20 +292,13 @@ func (s Select[I]) toggleCurrentSelection() Select[I] {
 		return s
 	}
 	key := s.items[s.rows[s.cursor].item].Key
-	next := maps.Clone(s.selected)
-	if next == nil {
-		next = make(map[string]struct{}, 1)
-	}
+	next := cloneSelected(s.selected, 1)
 	if _, exists := next[key]; exists {
 		delete(next, key)
 	} else {
 		next[key] = struct{}{}
 	}
-	if len(next) == 0 {
-		s.selected = nil
-	} else {
-		s.selected = next
-	}
+	s.selected = nonEmptySelection(next)
 	s.anchor = key
 	return s
 }
@@ -352,10 +318,7 @@ func (s Select[I]) selectRangeToCursor() Select[I] {
 		anchorRow = s.cursor
 	}
 	from, to := min(anchorRow, s.cursor), max(anchorRow, s.cursor)
-	next := maps.Clone(s.selected)
-	if next == nil {
-		next = make(map[string]struct{}, to-from+1)
-	}
+	next := cloneSelected(s.selected, to-from+1)
 	for i := from; i <= to; i++ {
 		if !s.rowMultiSelectable(s.rows[i]) {
 			continue
@@ -387,17 +350,8 @@ func (s Select[I]) toggleSelectAllVisible() Select[I] {
 	if len(visible) == 0 {
 		return s
 	}
-	allSelected := true
-	for _, key := range visible {
-		if !s.isSelected(key) {
-			allSelected = false
-			break
-		}
-	}
-	next := maps.Clone(s.selected)
-	if next == nil {
-		next = make(map[string]struct{}, len(visible))
-	}
+	allSelected := !slices.ContainsFunc(visible, func(key string) bool { return !s.isSelected(key) })
+	next := cloneSelected(s.selected, len(visible))
 	if allSelected {
 		for _, key := range visible {
 			delete(next, key)
@@ -407,12 +361,23 @@ func (s Select[I]) toggleSelectAllVisible() Select[I] {
 			next[key] = struct{}{}
 		}
 	}
-	if len(next) == 0 {
-		s.selected = nil
-	} else {
-		s.selected = next
-	}
+	s.selected = nonEmptySelection(next)
 	return s
+}
+
+func cloneSelected(selected map[string]struct{}, capacity int) map[string]struct{} {
+	next := maps.Clone(selected)
+	if next == nil {
+		next = make(map[string]struct{}, capacity)
+	}
+	return next
+}
+
+func nonEmptySelection(selected map[string]struct{}) map[string]struct{} {
+	if len(selected) == 0 {
+		return nil
+	}
+	return selected
 }
 
 func (s Select[I]) handleMultiSelectKey(key string) (Select[I], bool) {
@@ -474,17 +439,7 @@ func (s Select[I]) WithActions(actions []Action[I]) Select[I] {
 }
 
 func (s Select[I]) noteLines(screen Size) []string {
-	if s.note == "" {
-		return nil
-	}
-	width := max(place(screen, s.width, 1).Dx()-2*inset, 1)
-	text := ui.Fg(s.palette.Text)
-	var lines []string
-	for line := range strings.SplitSeq(ansi.Wrap(s.note, width, ""), "\n") {
-		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
-	}
-	limit := max(screen.Height/3, 1)
-	return append(lines[max(len(lines)-limit, 0):], "")
+	return noteLines(s.palette, s.note, screen, s.width)
 }
 
 func (s Select[I]) rowWhere(match func(Item[I]) bool) int {

@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,11 +11,7 @@ import (
 func TestUsageLedgerPersistsAcrossThreadDeletionAndPrunesOldRows(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := Open(ctx, filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestStore(t)
 
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	threadID := domain.ThreadID("thr_usage_1")
@@ -139,11 +134,7 @@ func TestUsageLedgerPersistsAcrossThreadDeletionAndPrunesOldRows(t *testing.T) {
 func TestProviderQuotaUpsertMergesWindows(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := Open(ctx, filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestStore(t)
 
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	reset5h := now.Add(3 * time.Hour)

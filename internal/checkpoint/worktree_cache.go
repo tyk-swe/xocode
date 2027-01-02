@@ -252,9 +252,6 @@ func (c *WorktreeCheckoutCache) sweepAbandonedStaging(ctx context.Context, now t
 	stagingRoot := filepath.Join(c.rootDir, "staging")
 	entries, err := os.ReadDir(stagingRoot)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return nil
 	}
 	for _, entry := range entries {
@@ -283,9 +280,6 @@ func (c *WorktreeCheckoutCache) sweepAbandonedTrash(ctx context.Context, now tim
 	trashRoot := filepath.Join(c.rootDir, "trash")
 	entries, err := os.ReadDir(trashRoot)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
 		return nil
 	}
 	for _, entry := range entries {
@@ -505,7 +499,6 @@ type warmCreateOutcome struct {
 	commonDir     string
 	fingerprint   string
 	hashLen       int
-	safe          bool
 	shouldRefresh bool
 }
 
@@ -550,7 +543,6 @@ func (c *WorktreeCheckoutCache) createWarmWorktree(
 		commonDir:    dirs.commonDir,
 		fingerprint:  fp,
 		hashLen:      hashLen,
-		safe:         true,
 	}
 
 	var stageDir, cachedTreeOID string
@@ -693,7 +685,7 @@ func resolveWorktreeGitDir(worktreePath string) (string, error) {
 }
 
 func (c *WorktreeCheckoutCache) populate(outcome warmCreateOutcome) {
-	if c == nil || strings.TrimSpace(c.rootDir) == "" || !outcome.safe || !outcome.shouldRefresh {
+	if c == nil || strings.TrimSpace(c.rootDir) == "" || !outcome.shouldRefresh {
 		return
 	}
 	if !c.supportsCoW() {

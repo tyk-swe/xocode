@@ -379,9 +379,7 @@ func (m Model) refreshDiff(force bool) (Model, tea.Cmd) {
 	}
 	next := *m.diff
 	next.revision = revision
-	next.requestID = m.nextRevision()
-	m.diff = &next
-	return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
+	return m.reloadDiff(next)
 }
 
 func (m Model) withDiffView(view diffview.View) Model {
@@ -399,6 +397,10 @@ func (m Model) retryDiff() (Model, tea.Cmd) {
 	next.loaded = false
 	next.failure = ""
 	next.pendingExpands = nil
+	return m.reloadDiff(next)
+}
+
+func (m Model) reloadDiff(next diffScreen) (Model, tea.Cmd) {
 	next.requestID = m.nextRevision()
 	m.diff = &next
 	return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
@@ -437,9 +439,7 @@ func (m Model) handleDiffKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		next := *m.diff
 		next.ignoreWhitespace = !next.ignoreWhitespace
-		next.requestID = m.nextRevision()
-		m.diff = &next
-		return m, m.loadDiffCmd(next.source, next.requestID, next.ignoreWhitespace)
+		return m.reloadDiff(next)
 	case "c":
 		return m.commentSelection()
 	case "e":
@@ -525,21 +525,17 @@ func (m Model) handleDiffSearchKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+f":
 		return m, nil
 	}
-	next := *m.diff
-	prev := next.searchInput.Value()
-	var cmd tea.Cmd
-	next.searchInput, cmd = next.searchInput.Update(msg)
-	if value := next.searchInput.Value(); value != prev {
-		next.view = next.view.Search(value)
-	}
-	m.diff = &next
-	return m, cmd
+	return m.updateDiffSearch(msg)
 }
 
 func (m Model) handleDiffPaste(msg tea.PasteMsg) (tea.Model, tea.Cmd) {
 	if !m.diff.searching {
 		return m, nil
 	}
+	return m.updateDiffSearch(msg)
+}
+
+func (m Model) updateDiffSearch(msg tea.Msg) (Model, tea.Cmd) {
 	next := *m.diff
 	prev := next.searchInput.Value()
 	var cmd tea.Cmd

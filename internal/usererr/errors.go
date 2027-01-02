@@ -203,10 +203,14 @@ func FormatWithContext(surface Surface, prefix string, err error) string {
 }
 
 func (m sentinelMapping) messageFor(surface Surface) string {
+	return pick(surface, m.tui, m.cli)
+}
+
+func pick(surface Surface, tui, cli string) string {
 	if surface == CLI {
-		return m.cli
+		return cli
 	}
-	return m.tui
+	return tui
 }
 
 func mapOrchestratorSentinel(surface Surface, err error) string {
@@ -224,23 +228,15 @@ func mapOrchestratorSentinel(surface Surface, err error) string {
 func formatSharedCheckoutBusyError(surface Surface, err error) (string, bool) {
 	var busyErr *orchestrator.SharedCheckoutBusyError
 	if errors.As(err, &busyErr) {
-		holders := make([]string, 0, len(busyErr.Conflicts))
-		seen := make(map[string]struct{}, len(busyErr.Conflicts))
+		labels := make([]string, 0, len(busyErr.Conflicts))
 		for _, c := range busyErr.Conflicts {
 			label := strings.TrimSpace(string(c.ThreadID))
 			if title := strings.TrimSpace(c.ThreadTitle); title != "" {
 				label = fmt.Sprintf("%q", title)
 			}
-			if label == "" {
-				continue
-			}
-			if _, dup := seen[label]; dup {
-				continue
-			}
-			seen[label] = struct{}{}
-			holders = append(holders, label)
+			labels = append(labels, label)
 		}
-		return buildSharedCheckoutBusyMessage(surface, holders), true
+		return buildSharedCheckoutBusyMessage(surface, labels), true
 	}
 	raw := strings.TrimSpace(err.Error())
 	if errors.Is(err, orchestrator.ErrSharedCheckoutBusy) || strings.Contains(raw, orchestrator.ErrSharedCheckoutBusy.Error()) {
@@ -251,25 +247,17 @@ func formatSharedCheckoutBusyError(surface Surface, err error) (string, bool) {
 }
 
 func buildSharedCheckoutBusyMessage(surface Surface, holders []string) string {
-	action := "stop it with /stop"
-	if surface == CLI {
-		action = "stop it with `xocode thread stop`"
+	holders = uniqueNonEmpty(holders)
+	switch len(holders) {
+	case 0:
+		return fmt.Sprintf("This shared checkout is busy with an active run. Wait for it to finish, %s, or use an isolated worktree.",
+			pick(surface, "stop the active thread with /stop", "stop the active thread with `xocode thread stop`"))
+	case 1:
+		return fmt.Sprintf("This shared checkout is busy because active thread %s is running. Wait for it to finish, %s, or use an isolated worktree.", holders[0],
+			pick(surface, "stop it with /stop", "stop it with `xocode thread stop`"))
 	}
-	if len(holders) == 0 {
-		stopAction := "stop the active thread with /stop"
-		if surface == CLI {
-			stopAction = "stop the active thread with `xocode thread stop`"
-		}
-		return fmt.Sprintf("This shared checkout is busy with an active run. Wait for it to finish, %s, or use an isolated worktree.", stopAction)
-	}
-	if len(holders) == 1 {
-		return fmt.Sprintf("This shared checkout is busy because active thread %s is running. Wait for it to finish, %s, or use an isolated worktree.", holders[0], action)
-	}
-	stopPlural := "stop them with /stop"
-	if surface == CLI {
-		stopPlural = "stop them with `xocode thread stop`"
-	}
-	return fmt.Sprintf("This shared checkout is busy because active threads %s are running. Wait for them to finish, %s, or use an isolated worktree.", strings.Join(holders, ", "), stopPlural)
+	return fmt.Sprintf("This shared checkout is busy because active threads %s are running. Wait for them to finish, %s, or use an isolated worktree.", strings.Join(holders, ", "),
+		pick(surface, "stop them with /stop", "stop them with `xocode thread stop`"))
 }
 
 func extractSharedCheckoutHolders(raw string) []string {
@@ -279,17 +267,6 @@ func extractSharedCheckoutHolders(raw string) []string {
 	}
 	rest = strings.TrimSpace(rest)
 	var holders []string
-	seen := make(map[string]struct{})
-	add := func(label string) {
-		if label == "" {
-			return
-		}
-		if _, dup := seen[label]; dup {
-			return
-		}
-		seen[label] = struct{}{}
-		holders = append(holders, label)
-	}
 	for rest != "" {
 		rest = strings.TrimLeft(rest, ", ")
 		if rest == "" {
@@ -298,7 +275,7 @@ func extractSharedCheckoutHolders(raw string) []string {
 		if rest[0] == '"' {
 			quoted, tail, ok := cutGoQuotedPrefix(rest)
 			if ok {
-				add(quoted)
+				holders = append(holders, quoted)
 				rest = strings.TrimSpace(tail)
 				if strings.HasPrefix(rest, "(") {
 					if end := strings.IndexByte(rest, ')'); end >= 0 {
@@ -309,10 +286,26 @@ func extractSharedCheckoutHolders(raw string) []string {
 			}
 		}
 		token, tail, _ := strings.Cut(rest, ",")
-		add(strings.TrimSpace(token))
+		holders = append(holders, strings.TrimSpace(token))
 		rest = strings.TrimSpace(tail)
 	}
 	return holders
+}
+
+func uniqueNonEmpty(labels []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, len(labels))
+	for _, label := range labels {
+		if label == "" {
+			continue
+		}
+		if _, dup := seen[label]; dup {
+			continue
+		}
+		seen[label] = struct{}{}
+		out = append(out, label)
+	}
+	return out
 }
 
 func cutGoQuotedPrefix(s string) (string, string, bool) {
@@ -343,20 +336,17 @@ func cutGoQuotedPrefix(s string) (string, string, bool) {
 func formatClientError(surface Surface, raw string) (string, bool) {
 	switch {
 	case strings.Contains(raw, "xocode server is not running"):
-		if surface == CLI {
-			return "The xocode server is not running. Run `xocode server status` or retry to start it.", true
-		}
-		return "The xocode server is not running. Restart xocode to reconnect.", true
+		return pick(surface,
+			"The xocode server is not running. Restart xocode to reconnect.",
+			"The xocode server is not running. Run `xocode server status` or retry to start it."), true
 	case strings.Contains(raw, "lost connection to xocode server"):
-		if surface == CLI {
-			return "Lost connection to the xocode server. Run `xocode server status` and try again.", true
-		}
-		return "Lost connection to the xocode server. Check that the server is running and try again.", true
+		return pick(surface,
+			"Lost connection to the xocode server. Check that the server is running and try again.",
+			"Lost connection to the xocode server. Run `xocode server status` and try again."), true
 	case strings.Contains(raw, "incompatible xocode server protocol"):
-		if surface == CLI {
-			return "The running xocode server uses a different version. Run `xocode server restart` with this version of xocode.", true
-		}
-		return "The running xocode server uses a different version. Restart the server with this version of xocode.", true
+		return pick(surface,
+			"The running xocode server uses a different version. Restart the server with this version of xocode.",
+			"The running xocode server uses a different version. Run `xocode server restart` with this version of xocode."), true
 	case strings.Contains(raw, "remote server presented no TLS certificate"):
 		return "The remote xocode server did not present a TLS certificate. Check the remote server configuration.", true
 	case strings.Contains(raw, "remote TLS fingerprint mismatch"):
@@ -372,10 +362,9 @@ func formatClientError(surface Surface, raw string) (string, bool) {
 		}
 		switch {
 		case strings.HasPrefix(status, "401"), strings.HasPrefix(status, "403"):
-			if surface == CLI {
-				return "Authentication with the xocode server failed. Run `xocode server restart` and try again.", true
-			}
-			return "Authentication with the xocode server failed. Restart xocode to reconnect.", true
+			return pick(surface,
+				"Authentication with the xocode server failed. Restart xocode to reconnect.",
+				"Authentication with the xocode server failed. Run `xocode server restart` and try again."), true
 		case strings.HasPrefix(status, "404"):
 			return "The requested resource was not found on the xocode server.", true
 		case strings.HasPrefix(status, "502"), strings.HasPrefix(status, "503"), strings.HasPrefix(status, "504"):
@@ -386,10 +375,9 @@ func formatClientError(surface Surface, raw string) (string, bool) {
 			return "The xocode server rejected the request (" + status + ").", true
 		}
 	case strings.Contains(raw, "connection refused"):
-		if surface == CLI {
-			return "Could not connect to the xocode server. Check `xocode server status` and try again.", true
-		}
-		return "Could not connect to the xocode server. Check that the server is running and try again.", true
+		return pick(surface,
+			"Could not connect to the xocode server. Check that the server is running and try again.",
+			"Could not connect to the xocode server. Check `xocode server status` and try again."), true
 	default:
 		return "", false
 	}
@@ -403,10 +391,9 @@ func formatACPError(surface Surface, raw string) (string, bool) {
 	lower := strings.ToLower(cleaned)
 	switch {
 	case strings.Contains(lower, "has no distribution for"):
-		if surface == CLI {
-			return cleaned + ". Run `xocode provider registry` for other agents or `xocode provider add-acp` to add a custom agent.", true
-		}
-		return cleaned + ". Pick another agent in /connect or configure a custom ACP provider.", true
+		return cleaned + pick(surface,
+			". Pick another agent in /connect or configure a custom ACP provider.",
+			". Run `xocode provider registry` for other agents or `xocode provider add-acp` to add a custom agent."), true
 	case strings.Contains(lower, "which is not on path"):
 		return cleaned + ". Install the required tool, add it to PATH, and try again.", true
 	case strings.Contains(lower, "sha-256"):
@@ -423,10 +410,9 @@ func formatACPError(surface Surface, raw string) (string, bool) {
 func formatConfigOrFSError(surface Surface, err error, raw string) (string, bool) {
 	if strings.HasPrefix(raw, "parse config ") {
 		if _, detail, ok := strings.Cut(raw, ": "); ok {
-			if surface == CLI {
-				return "Invalid configuration file (" + detail + "). Run `xocode config show` or check config.toml.", true
-			}
-			return "Invalid configuration file (" + detail + "). Check your config.toml and try again.", true
+			return "Invalid configuration file (" + detail + ")." + pick(surface,
+				" Check your config.toml and try again.",
+				" Run `xocode config show` or check config.toml."), true
 		}
 		return "Could not parse the configuration file. Check your config.toml syntax.", true
 	}
@@ -444,10 +430,9 @@ func formatDoctorInternalError(surface Surface, raw string) (string, bool) {
 		if detail == "" {
 			return "Could not compact the database. Check disk space and file permissions, then retry.", true
 		}
-		if surface == CLI {
-			return "Could not compact the database (" + detail + "). Check disk space and permissions, then retry `xocode doctor --fix`.", true
-		}
-		return "Could not compact the database (" + detail + "). Check disk space and permissions, then press f to retry.", true
+		return "Could not compact the database (" + detail + ")." + pick(surface,
+			" Check disk space and permissions, then press f to retry.",
+			" Check disk space and permissions, then retry `xocode doctor --fix`."), true
 	}
 	return "", false
 }
@@ -489,15 +474,15 @@ func formatInvalidRelocateTargetError(targetErr *orchestrator.InvalidRelocateTar
 }
 
 func stripWorkspaceMissingPrefix(s string) string {
-	cleaned := strings.TrimPrefix(s, orchestrator.ErrWorkspaceMissing.Error()+": ")
-	cleaned = strings.TrimPrefix(cleaned, orchestrator.ErrWorkspaceMissing.Error())
-	return stripInternalPrefixes(cleaned)
+	return stripSentinelPrefix(s, orchestrator.ErrWorkspaceMissing)
 }
 
 func stripInvalidRelocateTargetPrefix(s string) string {
-	cleaned := strings.TrimPrefix(s, orchestrator.ErrInvalidRelocateTarget.Error()+": ")
-	cleaned = strings.TrimPrefix(cleaned, orchestrator.ErrInvalidRelocateTarget.Error())
-	return stripInternalPrefixes(cleaned)
+	return stripSentinelPrefix(s, orchestrator.ErrInvalidRelocateTarget)
+}
+
+func stripSentinelPrefix(s string, sentinel error) string {
+	return stripInternalPrefixes(strings.TrimPrefix(strings.TrimPrefix(s, sentinel.Error()+": "), sentinel.Error()))
 }
 
 func stripInternalPrefixes(s string) string {

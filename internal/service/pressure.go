@@ -45,6 +45,12 @@ func DefaultPressureThresholds() PressureThresholds {
 	}
 }
 
+func setDiskUsage(out *HostHealth, total, avail uint64) {
+	out.DiskTotalBytes = total
+	out.DiskAvailableBytes = avail
+	out.DiskUsedPercent = float64(total-min(total, avail)) / float64(total) * 100
+}
+
 func SampleHostHealth(path string) HostHealth {
 	health := HostHealth{
 		SampledAt: time.Now().UTC(),

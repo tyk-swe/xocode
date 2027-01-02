@@ -45,15 +45,15 @@ func (e *SharedCheckoutBusyError) Unwrap() []error {
 	return []error{ErrSharedCheckoutBusy, ErrActiveRunInProgress}
 }
 
-func (w *Workspaces) AssertCheckoutIdle(ctx context.Context, cwd string, excludeThreadID domain.ThreadID) error {
-	if w == nil || w.store == nil {
+func (e *Workspaces) AssertCheckoutIdle(ctx context.Context, cwd string, excludeThreadID domain.ThreadID) error {
+	if e == nil || e.store == nil {
 		return nil
 	}
-	return assertCheckoutIdle(ctx, w.store, cwd, excludeThreadID)
+	return assertCheckoutIdle(ctx, e.store, cwd, excludeThreadID)
 }
 
-func (w *Workspaces) SwitchBranch(ctx context.Context, cwd, branch string, excludeThreadID domain.ThreadID) error {
-	if err := w.AssertCheckoutIdle(ctx, cwd, excludeThreadID); err != nil {
+func (e *Workspaces) SwitchBranch(ctx context.Context, cwd, branch string, excludeThreadID domain.ThreadID) error {
+	if err := e.AssertCheckoutIdle(ctx, cwd, excludeThreadID); err != nil {
 		return err
 	}
 	return checkpoint.SwitchBranch(ctx, cwd, branch)

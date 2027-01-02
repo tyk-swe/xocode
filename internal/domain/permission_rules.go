@@ -175,14 +175,6 @@ type ParsedShellCommand struct {
 }
 
 func ParseShellCommand(raw string) (ParsedShellCommand, error) {
-	parsed, err := parseShellCommand(raw)
-	if err != nil {
-		return ParsedShellCommand{}, err
-	}
-	return parsed, nil
-}
-
-func parseShellCommand(raw string) (ParsedShellCommand, error) {
 	var res ParsedShellCommand
 	var curSegment []string
 	var curToken strings.Builder
@@ -245,11 +237,7 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 			case '\\':
 				escaped = true
 			case '`':
-				res.HasSubshell = true
-				inner, closeIdx, closed := extractBacktickSubshell(raw, i)
-				if strings.TrimSpace(inner) != "" {
-					res.NestedCommands = append(res.NestedCommands, inner)
-				}
+				closeIdx, closed := res.recordBacktickSubshell(raw, i)
 				curToken.WriteString(raw[i : closeIdx+1])
 				hasToken = true
 				i = closeIdx
@@ -258,11 +246,7 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 				}
 			case '$':
 				if i+1 < n && raw[i+1] == '(' {
-					res.HasSubshell = true
-					inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
-					if strings.TrimSpace(inner) != "" {
-						res.NestedCommands = append(res.NestedCommands, inner)
-					}
+					closeIdx, closed := res.recordBalancedSubshell(raw, i+1)
 					curToken.WriteString(raw[i : closeIdx+1])
 					hasToken = true
 					i = closeIdx
@@ -333,11 +317,7 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 			res.HasSubshell = true
 			flushToken()
 		case '`':
-			res.HasSubshell = true
-			inner, closeIdx, closed := extractBacktickSubshell(raw, i)
-			if strings.TrimSpace(inner) != "" {
-				res.NestedCommands = append(res.NestedCommands, inner)
-			}
+			closeIdx, closed := res.recordBacktickSubshell(raw, i)
 			curToken.WriteString(raw[i : closeIdx+1])
 			hasToken = true
 			i = closeIdx
@@ -346,11 +326,7 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 			}
 		case '$':
 			if i+1 < n && raw[i+1] == '(' {
-				res.HasSubshell = true
-				inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
-				if strings.TrimSpace(inner) != "" {
-					res.NestedCommands = append(res.NestedCommands, inner)
-				}
+				closeIdx, closed := res.recordBalancedSubshell(raw, i+1)
 				curToken.WriteString(raw[i : closeIdx+1])
 				hasToken = true
 				i = closeIdx
@@ -363,12 +339,8 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 			}
 		case '>', '<':
 			if i+1 < n && raw[i+1] == '(' {
-				res.HasSubshell = true
 				flushToken()
-				inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
-				if strings.TrimSpace(inner) != "" {
-					res.NestedCommands = append(res.NestedCommands, inner)
-				}
+				closeIdx, closed := res.recordBalancedSubshell(raw, i+1)
 				i = closeIdx
 				if !closed {
 					unclosedSubshell = true
@@ -418,6 +390,38 @@ func parseShellCommand(raw string) (ParsedShellCommand, error) {
 		return res, fmt.Errorf("unclosed backtick substitution")
 	}
 	return res, nil
+}
+
+func (p *ParsedShellCommand) recordBacktickSubshell(raw string, openTickIdx int) (int, bool) {
+	return p.recordSubshell(extractBacktickSubshell(raw, openTickIdx))
+}
+
+func (p *ParsedShellCommand) recordBalancedSubshell(raw string, openParenIdx int) (int, bool) {
+	return p.recordSubshell(extractBalancedSubshell(raw, openParenIdx))
+}
+
+func (p *ParsedShellCommand) recordSubshell(inner string, closeIdx int, closed bool) (int, bool) {
+	p.HasSubshell = true
+	if strings.TrimSpace(inner) != "" {
+		p.NestedCommands = append(p.NestedCommands, inner)
+	}
+	return closeIdx, closed
+}
+
+func (p *ParsedShellCommand) scanBacktick(raw string, idx int, unclosed *bool) int {
+	closeIdx, closed := p.recordSubshell(extractBacktickSubshell(raw, idx))
+	if !closed {
+		*unclosed = true
+	}
+	return closeIdx + 1
+}
+
+func (p *ParsedShellCommand) scanBalanced(raw string, idx int, unclosed *bool) int {
+	closeIdx, closed := p.recordSubshell(extractBalancedSubshell(raw, idx))
+	if !closed {
+		*unclosed = true
+	}
+	return closeIdx + 1
 }
 
 func extractBalancedSubshell(raw string, openParenIdx int) (string, int, bool) {
@@ -532,26 +536,10 @@ func scanRedirectTarget(raw string, opEnd int, res *ParsedShellCommand) redirect
 				inDouble = false
 				i++
 			case '`':
-				res.HasSubshell = true
-				inner, closeIdx, closed := extractBacktickSubshell(raw, i)
-				if strings.TrimSpace(inner) != "" {
-					res.NestedCommands = append(res.NestedCommands, inner)
-				}
-				if !closed {
-					out.unclosedBacktick = true
-				}
-				i = closeIdx + 1
+				i = res.scanBacktick(raw, i, &out.unclosedBacktick)
 			case '$':
 				if i+1 < len(raw) && raw[i+1] == '(' {
-					res.HasSubshell = true
-					inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
-					if strings.TrimSpace(inner) != "" {
-						res.NestedCommands = append(res.NestedCommands, inner)
-					}
-					if !closed {
-						out.unclosedSubshell = true
-					}
-					i = closeIdx + 1
+					i = res.scanBalanced(raw, i+1, &out.unclosedSubshell)
 				} else {
 					i++
 				}
@@ -575,26 +563,10 @@ func scanRedirectTarget(raw string, opEnd int, res *ParsedShellCommand) redirect
 				i++
 			}
 		case '`':
-			res.HasSubshell = true
-			inner, closeIdx, closed := extractBacktickSubshell(raw, i)
-			if strings.TrimSpace(inner) != "" {
-				res.NestedCommands = append(res.NestedCommands, inner)
-			}
-			if !closed {
-				out.unclosedBacktick = true
-			}
-			i = closeIdx + 1
+			i = res.scanBacktick(raw, i, &out.unclosedBacktick)
 		case '$':
 			if i+1 < len(raw) && raw[i+1] == '(' {
-				res.HasSubshell = true
-				inner, closeIdx, closed := extractBalancedSubshell(raw, i+1)
-				if strings.TrimSpace(inner) != "" {
-					res.NestedCommands = append(res.NestedCommands, inner)
-				}
-				if !closed {
-					out.unclosedSubshell = true
-				}
-				i = closeIdx + 1
+				i = res.scanBalanced(raw, i+1, &out.unclosedSubshell)
 			} else {
 				i++
 			}
@@ -694,7 +666,7 @@ func EvaluatePermissionRules(input PermissionEvalInput, rules []ResolvedPermissi
 	hasCommand := input.Kind == RequestKindCommand && strings.TrimSpace(input.Command) != ""
 	var inspectCandidates [][]string
 	if hasCommand {
-		parsedCmd, parseErr = parseShellCommand(input.Command)
+		parsedCmd, parseErr = ParseShellCommand(input.Command)
 		inspectCandidates = collectCommandCandidates(parsedCmd, 4)
 	}
 
@@ -769,27 +741,17 @@ func EvaluatePermissionRules(input PermissionEvalInput, rules []ResolvedPermissi
 }
 
 func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, candidates [][]string, hasCommand bool) bool {
+	if !ruleMatchesRequest(rule, input, false) {
+		return false
+	}
 	norm := rule.Normalized()
-	if norm.Kind != "" && norm.Kind != input.Kind {
-		return false
-	}
-	if norm.Tool != "" && !MatchGlob(norm.Tool, input.ToolName) {
-		return false
-	}
-	if norm.Path != "" && !matchesAnyPath(norm.Path, input.FilePaths, input.WorkspaceRoot) {
-		return false
-	}
 	if norm.CommandPrefix == "" {
 		return true
 	}
-	if !hasCommand {
+	prefix, ok := singleCommandPrefix(norm.CommandPrefix)
+	if !ok || !hasCommand {
 		return false
 	}
-	prefixParsed, err := ParseShellCommand(norm.CommandPrefix)
-	if err != nil || len(prefixParsed.Segments) != 1 || len(prefixParsed.Segments[0]) == 0 {
-		return false
-	}
-	prefix := prefixParsed.Segments[0]
 	for _, seg := range candidates {
 		if hasTokenPrefix(seg, prefix) {
 			return true
@@ -799,41 +761,50 @@ func ruleMatchesAnySegment(rule PermissionRule, input PermissionEvalInput, candi
 }
 
 func ruleMatchesSegment(rule PermissionRule, input PermissionEvalInput, segment []string, isCompound bool) bool {
+	if !ruleMatchesRequest(rule, input, true) {
+		return false
+	}
 	norm := rule.Normalized()
-	if norm.Kind != "" && norm.Kind != input.Kind {
-		return false
-	}
-	if norm.Tool != "" && !MatchGlob(norm.Tool, input.ToolName) {
-		return false
-	}
-	if norm.Path != "" && !matchesAllPaths(norm.Path, input.FilePaths, input.WorkspaceRoot) {
-		return false
-	}
 	if norm.CommandPrefix == "" {
 		return !isCompound
 	}
-	prefixParsed, err := ParseShellCommand(norm.CommandPrefix)
-	if err != nil || len(prefixParsed.Segments) != 1 || len(prefixParsed.Segments[0]) == 0 {
+	prefix, ok := singleCommandPrefix(norm.CommandPrefix)
+	if !ok {
 		return false
 	}
-	return hasTokenPrefix(segment, prefixParsed.Segments[0])
+	return hasTokenPrefix(segment, prefix)
 }
 
 func ruleMatchesNonCommand(rule PermissionRule, input PermissionEvalInput) bool {
-	norm := rule.Normalized()
-	if norm.CommandPrefix != "" {
+	if rule.Normalized().CommandPrefix != "" {
 		return false
 	}
+	return ruleMatchesRequest(rule, input, true)
+}
+
+func ruleMatchesRequest(rule PermissionRule, input PermissionEvalInput, allPaths bool) bool {
+	norm := rule.Normalized()
 	if norm.Kind != "" && norm.Kind != input.Kind {
 		return false
 	}
 	if norm.Tool != "" && !MatchGlob(norm.Tool, input.ToolName) {
 		return false
 	}
-	if norm.Path != "" && !matchesAllPaths(norm.Path, input.FilePaths, input.WorkspaceRoot) {
-		return false
+	if norm.Path == "" {
+		return true
 	}
-	return true
+	if allPaths {
+		return matchesAllPaths(norm.Path, input.FilePaths, input.WorkspaceRoot)
+	}
+	return matchesAnyPath(norm.Path, input.FilePaths, input.WorkspaceRoot)
+}
+
+func singleCommandPrefix(raw string) ([]string, bool) {
+	parsed, err := ParseShellCommand(raw)
+	if err != nil || len(parsed.Segments) != 1 || len(parsed.Segments[0]) == 0 {
+		return nil, false
+	}
+	return parsed.Segments[0], true
 }
 
 func collectCommandCandidates(parsed ParsedShellCommand, maxDepth int) [][]string {
@@ -848,7 +819,7 @@ func collectCommandCandidates(parsed ParsedShellCommand, maxDepth int) [][]strin
 			}
 			for _, cand := range expanded {
 				if payload, ok := extractShellExecPayload(cand); ok {
-					nested, _ := parseShellCommand(payload)
+					nested, _ := ParseShellCommand(payload)
 					visit(nested, depth+1)
 				}
 			}
@@ -857,7 +828,7 @@ func collectCommandCandidates(parsed ParsedShellCommand, maxDepth int) [][]strin
 			return
 		}
 		for _, nestedRaw := range cur.NestedCommands {
-			nested, _ := parseShellCommand(nestedRaw)
+			nested, _ := ParseShellCommand(nestedRaw)
 			visit(nested, depth+1)
 		}
 	}

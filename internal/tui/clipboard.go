@@ -181,22 +181,14 @@ func (r platformClipboardReader) readDarwin(ctx context.Context) ([]byte, error)
 	tried := false
 	if path, err := r.lookPath("pngpaste"); err == nil {
 		tried = true
-		data, runErr := r.run(ctx, path, "-")
-		if runErr == nil && len(data) > 0 {
-			return data, nil
-		}
-		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) {
-			return nil, runErr
+		if data, runErr, done := r.attempt(func() ([]byte, error) { return r.run(ctx, path, "-") }); done {
+			return data, runErr
 		}
 	}
 	if path, err := r.lookPath("osascript"); err == nil {
 		tried = true
-		data, runErr := r.readDarwinOSAScript(ctx, path)
-		if runErr == nil && len(data) > 0 {
-			return data, nil
-		}
-		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) {
-			return nil, runErr
+		if data, runErr, done := r.attempt(func() ([]byte, error) { return r.readDarwinOSAScript(ctx, path) }); done {
+			return data, runErr
 		}
 	}
 	if !tried {
@@ -258,24 +250,16 @@ func (r platformClipboardReader) readLinux(ctx context.Context) ([]byte, error) 
 			continue
 		}
 		tried = true
-		data, runErr := r.run(ctx, path, candidate.args...)
-		if runErr == nil && len(data) > 0 {
-			return data, nil
-		}
-		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) {
-			return nil, runErr
+		if data, runErr, done := r.attempt(func() ([]byte, error) { return r.run(ctx, path, candidate.args...) }); done {
+			return data, runErr
 		}
 	}
 
 	if r.isWSL != nil && r.isWSL() {
 		if path, err := r.lookPath("powershell.exe"); err == nil {
 			tried = true
-			data, runErr := r.readPowerShell(ctx, path)
-			if runErr == nil && len(data) > 0 {
-				return data, nil
-			}
-			if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) {
-				return nil, runErr
+			if data, runErr, done := r.attempt(func() ([]byte, error) { return r.readPowerShell(ctx, path) }); done {
+				return data, runErr
 			}
 		}
 	}
@@ -292,12 +276,8 @@ func (r platformClipboardReader) readWindows(ctx context.Context) ([]byte, error
 		if err != nil {
 			continue
 		}
-		data, runErr := r.readPowerShell(ctx, path)
-		if runErr == nil && len(data) > 0 {
-			return data, nil
-		}
-		if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runErr, context.Canceled) {
-			return nil, runErr
+		if data, runErr, done := r.attempt(func() ([]byte, error) { return r.readPowerShell(ctx, path) }); done {
+			return data, runErr
 		}
 		return nil, ErrNoClipboardImage
 	}
@@ -331,6 +311,17 @@ func (r platformClipboardReader) readPowerShell(ctx context.Context, psPath stri
 		return nil, ErrNoClipboardImage
 	}
 	return decoded, nil
+}
+
+func (r platformClipboardReader) attempt(read func() ([]byte, error)) ([]byte, error, bool) {
+	data, err := read()
+	if err == nil && len(data) > 0 {
+		return data, nil, true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return nil, err, true
+	}
+	return nil, nil, false
 }
 
 func (r platformClipboardReader) execCommand(ctx context.Context, name string, args ...string) ([]byte, error) {

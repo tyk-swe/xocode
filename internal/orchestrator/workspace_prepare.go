@@ -18,13 +18,13 @@ func isSetupScript(script domain.ProjectScript) bool {
 	return script.Setup && strings.TrimSpace(script.Command) != ""
 }
 
-func (w *Workspaces) handleWorkspacePrepare(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Workspaces) handleWorkspacePrepare(ctx context.Context, eff domain.OutboxEffect) error {
 	if eff.Request.RunID == nil {
-		proj, project, found, err := w.liveThreadProject(ctx, eff.ThreadID)
+		proj, project, found, err := e.liveThreadProject(ctx, eff.ThreadID)
 		if err != nil || !found {
 			return err
 		}
-		failure, err := w.runSetupScripts(ctx, eff.ThreadID, nil, proj.Thread.WorktreePath, project, string(eff.ID))
+		failure, err := e.runSetupScripts(ctx, eff.ThreadID, nil, proj.Thread.WorktreePath, project, string(eff.ID))
 		if err != nil {
 			return err
 		}
@@ -35,9 +35,9 @@ func (w *Workspaces) handleWorkspacePrepare(ctx context.Context, eff domain.Outb
 	}
 	runID := *eff.Request.RunID
 	prepCtx, cancel := context.WithCancel(ctx)
-	defer w.worker.registerStartCancel(eff.ThreadID, runID, cancel)()
+	defer e.worker.registerStartCancel(eff.ThreadID, runID, cancel)()
 
-	proj, project, found, err := w.liveThreadProject(ctx, eff.ThreadID)
+	proj, project, found, err := e.liveThreadProject(ctx, eff.ThreadID)
 	if err != nil || !found {
 		return err
 	}
@@ -46,20 +46,20 @@ func (w *Workspaces) handleWorkspacePrepare(ctx context.Context, eff domain.Outb
 		return nil
 	}
 	if interruptRequested(&proj, runID) {
-		w.runsService.settleCancelledStart(ctx, eff, runID)
+		e.runsService.settleCancelledStart(ctx, eff, runID)
 		return nil
 	}
-	failure, err := w.prepareWorkspace(prepCtx, eff, proj.Thread, *run, project)
+	failure, err := e.prepareWorkspace(prepCtx, eff, proj.Thread, *run, project)
 	switch {
 	case prepCtx.Err() != nil && ctx.Err() == nil:
-		w.runsService.settleCancelledStart(ctx, eff, runID)
+		e.runsService.settleCancelledStart(ctx, eff, runID)
 		return nil
 	case err != nil:
 		return err
 	case failure != "":
-		return w.failPreparedRun(ctx, eff.ThreadID, domain.CommandID("cmd_prepare_fail_"+string(eff.ID)), runID, failure)
+		return e.failPreparedRun(ctx, eff.ThreadID, domain.CommandID("cmd_prepare_fail_"+string(eff.ID)), runID, failure)
 	default:
-		return w.releasePreparedRun(ctx, eff, runID)
+		return e.releasePreparedRun(ctx, eff, runID)
 	}
 }
 

@@ -887,16 +887,9 @@ func TestThreadItemShowsDraftBadgeAndKeyword(t *testing.T) {
 	}
 }
 
-func TestDraftTrackingStreamingZeroSnapshotAllocs(t *testing.T) {
-	dir := t.TempDir()
-	draftsPath := filepath.Join(dir, config.DraftsFileName)
-	attachPath := filepath.Join(dir, "note.txt")
-	if err := os.WriteFile(attachPath, []byte("hello"), 0o600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-
-	pendingQuestion := domain.RuntimeRequest{
-		ID:       "req_stream_q",
+func streamingQuestionDraft(id domain.RuntimeRequestID) domain.RuntimeRequest {
+	return domain.RuntimeRequest{
+		ID:       id,
 		ThreadID: "thr_1",
 		Kind:     domain.RequestKindUserInput,
 		Status:   domain.RuntimeRequestPending,
@@ -914,6 +907,17 @@ func TestDraftTrackingStreamingZeroSnapshotAllocs(t *testing.T) {
 			},
 		},
 	}
+}
+
+func TestDraftTrackingStreamingZeroSnapshotAllocs(t *testing.T) {
+	dir := t.TempDir()
+	draftsPath := filepath.Join(dir, config.DraftsFileName)
+	attachPath := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(attachPath, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	pendingQuestion := streamingQuestionDraft("req_stream_q")
 
 	fb := newFakeBackend()
 	fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{pendingQuestion}
@@ -997,25 +1001,7 @@ func BenchmarkModelUpdateStreamingWithActiveDrafts(b *testing.B) {
 		b.Fatalf("WriteFile: %v", err)
 	}
 
-	pendingQuestion := domain.RuntimeRequest{
-		ID:       "req_bench_q",
-		ThreadID: "thr_1",
-		Kind:     domain.RequestKindUserInput,
-		Status:   domain.RuntimeRequestPending,
-		Questions: []domain.UserInputQuestion{
-			{
-				ID:                "scope",
-				Header:            "Scope",
-				Question:          "Which scope?",
-				MultiSelect:       true,
-				AllowCustomAnswer: true,
-				Options: []domain.UserInputQuestionOption{
-					{Label: "Backend", Value: "backend"},
-					{Label: "Frontend", Value: "frontend"},
-				},
-			},
-		},
-	}
+	pendingQuestion := streamingQuestionDraft("req_bench_q")
 
 	fb := newFakeBackend()
 	fb.threads["thr_1"].RuntimeRequests = []domain.RuntimeRequest{pendingQuestion}

@@ -49,10 +49,29 @@ type syncState struct {
 	lastItemRunID          domain.RunID
 	lastItemPlanOrSubagent bool
 	lastItemDropped        bool
-	lastItemHasEntry       bool
-	lastItemEntryKey       string
 	lastVisibleHasRun      bool
 	lastVisibleRunID       domain.RunID
+}
+
+func (s *syncState) setLastItem(item *domain.TurnItem) {
+	s.lastItemID = item.ID
+	s.lastItemType = item.Type
+	if item.MessageID != nil {
+		s.lastItemHasMsgID = true
+		s.lastItemMsgID = *item.MessageID
+	} else {
+		s.lastItemHasMsgID = false
+		s.lastItemMsgID = ""
+	}
+	if item.RunID != nil {
+		s.lastItemHasRunID = true
+		s.lastItemRunID = *item.RunID
+	} else {
+		s.lastItemHasRunID = false
+		s.lastItemRunID = ""
+	}
+	s.lastItemPlanOrSubagent = item.PlanID != nil || item.SubagentID != nil
+	s.lastItemDropped = false
 }
 
 func (m Model) CanSkipMetadata(thread domain.ThreadID, root string, forked bool) bool {
@@ -170,6 +189,12 @@ func (m Model) Sync(source Source) Model {
 	return m.rebuildFull(source)
 }
 
+func (m Model) lastItemHasEntry() bool {
+	key := string(m.sync.lastItemID)
+	idx, ok := m.cache[key]
+	return ok && idx < len(m.spans) && m.spans[idx].entry.Key == key
+}
+
 func (m Model) trySyncTailMutate(source Source, item *domain.TurnItem, prefixHash, allHash uint64) (Model, bool) {
 	if m.sync.hasUnlisted || m.sync.hasEmptyNotice || m.sync.lastItemDropped {
 		return m, false
@@ -189,28 +214,20 @@ func (m Model) trySyncTailMutate(source Source, item *domain.TurnItem, prefixHas
 	if !equalRunID(m.sync.lastItemHasRunID, m.sync.lastItemRunID, item.RunID) {
 		return m, false
 	}
+	if !m.lastItemHasEntry() {
+		return m, false
+	}
 	run := findRun(source.Projection.Runs, item.RunID)
 	if run != nil && (run.Hidden() || runProducesTurnEnd(run)) {
 		return m, false
 	}
-	entry, hasEntry := buildSingleTailEntry(source, item, run)
-	var entryPtr *Entry
-	if hasEntry {
-		entryPtr = &entry
-	}
-	updated, ok := m.UpdateTail(source.Projection.Thread.ID, m.sync.lastItemHasEntry, entryPtr)
+	updated, ok := m.UpdateTail(source.Projection.Thread.ID, m.lastItemHasEntry(), buildSingleTailEntry(source, item, run))
 	if !ok {
 		return m, false
 	}
 	updated.sync = m.sync
 	updated.sync.prefixItemsHash = prefixHash
 	updated.sync.allItemsHash = allHash
-	updated.sync.lastItemHasEntry = hasEntry
-	if hasEntry {
-		updated.sync.lastItemEntryKey = entry.Key
-	} else {
-		updated.sync.lastItemEntryKey = ""
-	}
 	return updated, true
 }
 
@@ -233,12 +250,7 @@ func (m Model) trySyncTailAppend(source Source, item *domain.TurnItem, prefixHas
 			return m, false
 		}
 	}
-	entry, hasEntry := buildSingleTailEntry(source, item, run)
-	var entryPtr *Entry
-	if hasEntry {
-		entryPtr = &entry
-	}
-	updated, ok := m.UpdateTail(source.Projection.Thread.ID, false, entryPtr)
+	updated, ok := m.UpdateTail(source.Projection.Thread.ID, false, buildSingleTailEntry(source, item, run))
 	if !ok {
 		return m, false
 	}
@@ -246,28 +258,7 @@ func (m Model) trySyncTailAppend(source Source, item *domain.TurnItem, prefixHas
 	updated.sync.itemCount++
 	updated.sync.prefixItemsHash = prefixHash
 	updated.sync.allItemsHash = allHash
-	updated.sync.lastItemID = item.ID
-	updated.sync.lastItemType = item.Type
-	updated.sync.lastItemHasMsgID = item.MessageID != nil
-	if item.MessageID != nil {
-		updated.sync.lastItemMsgID = *item.MessageID
-	} else {
-		updated.sync.lastItemMsgID = ""
-	}
-	updated.sync.lastItemHasRunID = item.RunID != nil
-	if item.RunID != nil {
-		updated.sync.lastItemRunID = *item.RunID
-	} else {
-		updated.sync.lastItemRunID = ""
-	}
-	updated.sync.lastItemPlanOrSubagent = false
-	updated.sync.lastItemDropped = false
-	updated.sync.lastItemHasEntry = hasEntry
-	if hasEntry {
-		updated.sync.lastItemEntryKey = entry.Key
-	} else {
-		updated.sync.lastItemEntryKey = ""
-	}
+	updated.sync.setLastItem(item)
 	return updated, true
 }
 
@@ -319,25 +310,7 @@ func buildWithMeta(source Source) ([]Entry, syncState) {
 	state.allItemsHash = combineItemHash(prefixHash, hashSingleTurnItem(lastItem))
 	state.lastSyncHashedItems += rawCount
 
-	state.lastItemID = lastItem.ID
-	state.lastItemType = lastItem.Type
-	if lastItem.MessageID != nil {
-		state.lastItemHasMsgID = true
-		state.lastItemMsgID = *lastItem.MessageID
-	}
-	if lastItem.RunID != nil {
-		state.lastItemHasRunID = true
-		state.lastItemRunID = *lastItem.RunID
-	}
-	state.lastItemPlanOrSubagent = lastItem.PlanID != nil || lastItem.SubagentID != nil
-
-	if len(entries) > 0 && !hasUnlisted {
-		lastEntryKey := entries[len(entries)-1].Key
-		if lastEntryKey == string(lastItem.ID) {
-			state.lastItemHasEntry = true
-			state.lastItemEntryKey = lastEntryKey
-		}
-	}
+	state.setLastItem(lastItem)
 
 	hidden := domain.HiddenRuns(p.Runs)
 	if hidden(lastItem.RunID) {
@@ -394,7 +367,7 @@ func runProducesTurnEnd(run *domain.Run) bool {
 	}
 }
 
-func buildSingleTailEntry(source Source, item *domain.TurnItem, run *domain.Run) (Entry, bool) {
+func buildSingleTailEntry(source Source, item *domain.TurnItem, run *domain.Run) *Entry {
 	b := builder{source: &source}
 	if run != nil {
 		b.runs = map[domain.RunID]*domain.Run{run.ID: run}
@@ -406,9 +379,9 @@ func buildSingleTailEntry(source Source, item *domain.TurnItem, run *domain.Run)
 	}
 	block, ok := b.block(item)
 	if !ok {
-		return Entry{}, false
+		return nil
 	}
-	return Entry{Key: string(item.ID), MessageID: item.MessageID, Block: block}, true
+	return &Entry{Key: string(item.ID), MessageID: item.MessageID, Block: block}
 }
 
 func findRun(runs []domain.Run, id *domain.RunID) *domain.Run {

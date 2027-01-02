@@ -83,10 +83,9 @@ func (m Model) openToolApprovals() (Model, tea.Cmd) {
 				})
 			})
 			item.Key = strings.Join([]string{"session", string(approval.SessionID), approval.ToolName}, "\x00")
+			item.Hint = "session"
 			if approval.ProviderInstanceID != "" {
-				item.Hint = fmt.Sprintf("session · %s", approval.ProviderInstanceID)
-			} else {
-				item.Hint = "session"
+				item.Hint += " · " + string(approval.ProviderInstanceID)
 			}
 			if !approval.CreatedAt.IsZero() {
 				item.Description = fmt.Sprintf("%s · session · granted %s", m.projectTitle(approval.ProjectID), approval.CreatedAt.Local().Format(time.RFC1123))
@@ -112,10 +111,9 @@ func (m Model) openToolApprovals() (Model, tea.Cmd) {
 				})
 			})
 			item.Key = strings.Join([]string{"project", string(approval.ProjectID), string(approval.ProviderInstanceID), approval.ToolName}, "\x00")
+			item.Hint = "project"
 			if approval.ProviderInstanceID != "" {
-				item.Hint = fmt.Sprintf("project · %s", approval.ProviderInstanceID)
-			} else {
-				item.Hint = "project"
+				item.Hint += " · " + string(approval.ProviderInstanceID)
 			}
 			item.Description = fmt.Sprintf("%s · project · granted %s", m.projectTitle(approval.ProjectID), approval.CreatedAt.Local().Format(time.RFC1123))
 			items = append(items, item)

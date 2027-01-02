@@ -13,18 +13,18 @@ import (
 	"github.com/tyk-swe/xocode/internal/provider"
 )
 
-func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEffect) error {
 	var startRunID domain.RunID
 	if eff.Request.RunID != nil {
 		startRunID = *eff.Request.RunID
 	}
 	startCtx, cancelStart := context.WithCancel(ctx)
-	defer w.worker.registerStartCancel(eff.ThreadID, startRunID, cancelStart)()
+	defer e.worker.registerStartCancel(eff.ThreadID, startRunID, cancelStart)()
 
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		if startRunID != "" {
-			w.pacer.RemoveWaiter(startRunID)
+			e.pacer.RemoveWaiter(startRunID)
 		}
 		return err
 	}
@@ -33,14 +33,14 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	}
 	run := findRun(&proj, *eff.Request.RunID)
 	if run == nil || domain.IsRunTerminal(run.Status) {
-		w.pacer.RemoveWaiter(*eff.Request.RunID)
+		e.pacer.RemoveWaiter(*eff.Request.RunID)
 		return nil
 	}
 	if interruptRequested(&proj, run.ID) {
-		w.pacer.RemoveWaiter(run.ID)
-		return w.settleCancelledStart(ctx, eff, run.ID)
+		e.pacer.RemoveWaiter(run.ID)
+		return e.settleCancelledStart(ctx, eff, run.ID)
 	}
-	cwd, err := w.workspacesService.resolveThreadCwd(ctx, proj)
+	cwd, err := e.workspacesService.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return err
 	}
@@ -51,13 +51,13 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if err := CheckWorkspaceReachableFor(cwd, proj.Thread.ProjectID, targetKind); err != nil {
 		return err
 	}
-	releaseLease, acquired := w.leases.TryAcquireShared(cwd)
+	releaseLease, acquired := e.leases.TryAcquireShared(cwd)
 	if !acquired {
 		return errWorkspaceLeaseBusy
 	}
 	defer releaseLease()
 	if run.IsContinuation() {
-		return w.continueRun(ctx, proj, *run)
+		return e.continueRun(ctx, proj, *run)
 	}
 
 	restarted := eff.Request.Type == domain.EffectProviderTurnRestart
@@ -71,18 +71,18 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	}
 	fresh := run.FreshContext && !restarted
 
-	if baseline, err := w.checkpointsService.ensureBaselineCheckpoint(startCtx, proj, cwd, ensureDefaultScope(&proj, cwd, w.now())); err == nil {
+	if baseline, err := e.checkpointsService.ensureBaselineCheckpoint(startCtx, proj, cwd, ensureDefaultScope(&proj, cwd, e.now())); err == nil {
 		proj = baseline
 	}
 	if startCtx.Err() != nil && ctx.Err() == nil {
-		return w.settleCancelledStart(ctx, eff, run.ID)
+		return e.settleCancelledStart(ctx, eff, run.ID)
 	}
 
 	modelSel := run.ModelSelection
 	if modelSel.InstanceID == "" {
 		modelSel = proj.Thread.ModelSelection
 	}
-	adapter, err := w.registry.MustGet(modelSel.InstanceID)
+	adapter, err := e.registry.MustGet(modelSel.InstanceID)
 	if err != nil {
 		return err
 	}
@@ -98,34 +98,34 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 			ThreadID:       proj.Thread.ID,
 			ParentThreadID: parentID,
 		}
-		if err := w.pacer.TryAcquireDelegated(modelSel.InstanceID, launchReq, w.now()); err != nil {
+		if err := e.pacer.TryAcquireDelegated(modelSel.InstanceID, launchReq, e.now()); err != nil {
 			return err
 		}
 	} else {
-		w.pacer.AcquireForeground(modelSel.InstanceID, run.ID, w.now())
+		e.pacer.AcquireForeground(modelSel.InstanceID, run.ID, e.now())
 	}
 	slotHeld := true
 	defer func() {
 		if slotHeld {
-			w.pacer.ReleaseRun(run.ID)
+			e.pacer.ReleaseRun(run.ID)
 		}
 	}()
 	handleStartPressure := func(startErr error) error {
-		sig, ok := classifyProviderError(startErr, w.now())
+		sig, ok := classifyProviderError(startErr, e.now())
 		if !ok {
 			return startErr
 		}
 		if isDelegated {
 			slotHeld = false
-			return w.pacer.DeferAfterStartPressure(modelSel.InstanceID, launchReq, sig, startErr, w.now())
+			return e.pacer.DeferAfterStartPressure(modelSel.InstanceID, launchReq, sig, startErr, e.now())
 		}
-		w.pacer.RecordPressure(modelSel.InstanceID, sig, w.now())
+		e.pacer.RecordPressure(modelSel.InstanceID, sig, e.now())
 		return startErr
 	}
 	effectiveRuntime := effectiveRunRuntimeMode(proj.Thread.RuntimeMode, run.RuntimeMode)
 	effectiveInteraction := effectiveRunInteractionMode(proj.Thread.InteractionMode, run.InteractionMode)
 	if run.RuntimeMode == nil {
-		if mode, downgraded, err := w.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, &run.ID); err != nil {
+		if mode, downgraded, err := e.runtimeService.EnforceAllowedRuntimeMode(ctx, proj.Thread.ID, adapter, &run.ID); err != nil {
 			return err
 		} else if downgraded {
 			proj.Thread.RuntimeMode = mode
@@ -147,20 +147,18 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		AdditionalDirs:  slices.Clone(proj.Thread.AdditionalDirs),
 	}
 
-	providerCtx, cancelProvider := context.WithTimeout(startCtx, w.setupTimeout)
+	providerCtx, cancelProvider := context.WithTimeout(startCtx, e.setupTimeout)
 	defer cancelProvider()
 
-	handle, pt, deliveries, rolledOver, err := w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, fresh, adapter, modelSel, runtimePolicy, *userMsg)
+	handle, pt, deliveries, rolledOver, err := e.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, fresh, adapter, modelSel, runtimePolicy, *userMsg)
 	if err != nil {
 		if startCtx.Err() != nil && ctx.Err() == nil {
-			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
-			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-			return settleErr
+			return e.abortStart(ctx, eff, proj.Thread.ID, run.ID)
 		}
 		return handleStartPressure(err)
 	}
 
-	prepared, found, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	prepared, found, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !found {
 		return err
 	}
@@ -170,9 +168,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		domain.IsRunTerminal(preparedRun.Status) ||
 		interruptRequested(&prepared, run.ID) ||
 		(startCtx.Err() != nil && ctx.Err() == nil) {
-		settleErr := w.settleCancelledStart(ctx, eff, run.ID)
-		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-		return settleErr
+		return e.abortStart(ctx, eff, proj.Thread.ID, run.ID)
 	}
 	appContext, deliveries := collectTurnContext(&prepared, *run, deliveries, *userMsg)
 	if note, ok := goalContextNote(&prepared, *run); ok {
@@ -194,7 +190,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 	if run.RootNodeID != nil {
 		rootNodeID = *run.RootNodeID
 	}
-	if err := w.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); err != nil {
+	if err := e.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); err != nil {
 		return err
 	}
 
@@ -224,22 +220,20 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 
 	if err := handle.StartTurn(providerCtx, startInput(pt, appContext)); err != nil {
 		if startCtx.Err() != nil && ctx.Err() == nil {
-			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
-			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-			return settleErr
+			return e.abortStart(ctx, eff, proj.Thread.ID, run.ID)
 		}
 		if rolledOver || run.IsScheduledSession() || userMsg.IsSlashCommand() || !provider.IsContextOverflowError(err) {
 			return handleStartPressure(err)
 		}
 		rolledOver = true
-		nextAttemptID, nextNodeID, rbErr := w.rolloverConversationForRetry(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID)
+		nextAttemptID, nextNodeID, rbErr := e.rolloverConversationForRetry(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID)
 		if rbErr != nil {
 			return rbErr
 		}
 		attemptID = nextAttemptID
 		rootNodeID = nextNodeID
-		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-		refreshed, ok, getErr := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+		_ = e.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		refreshed, ok, getErr := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 		if getErr != nil {
 			return getErr
 		}
@@ -254,16 +248,14 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 			run = updatedRun
 		}
 		var prepErr error
-		handle, pt, deliveries, _, prepErr = w.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, false, adapter, modelSel, runtimePolicy, *userMsg)
+		handle, pt, deliveries, _, prepErr = e.prepareTurnSession(ctx, providerCtx, &proj, *run, promptID, restarted, false, adapter, modelSel, runtimePolicy, *userMsg)
 		if prepErr != nil {
 			if startCtx.Err() != nil && ctx.Err() == nil {
-				settleErr := w.settleCancelledStart(ctx, eff, run.ID)
-				_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-				return settleErr
+				return e.abortStart(ctx, eff, proj.Thread.ID, run.ID)
 			}
 			return handleStartPressure(prepErr)
 		}
-		prepared, ok, getErr = w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+		prepared, ok, getErr = e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 		if getErr != nil {
 			return getErr
 		}
@@ -276,9 +268,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 			domain.IsRunTerminal(retryRun.Status) ||
 			interruptRequested(&prepared, run.ID) ||
 			(startCtx.Err() != nil && ctx.Err() == nil) {
-			settleErr := w.settleCancelledStart(ctx, eff, run.ID)
-			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-			return settleErr
+			return e.abortStart(ctx, eff, proj.Thread.ID, run.ID)
 		}
 		appContext, deliveries = collectTurnContext(&prepared, *run, deliveries, *userMsg)
 		if note, ok := goalContextNote(&prepared, *run); ok {
@@ -291,14 +281,12 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 			}
 			appContext = append(appContext, note)
 		}
-		if bindErr := w.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); bindErr != nil {
+		if bindErr := e.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), pt); bindErr != nil {
 			return bindErr
 		}
 		if retryErr := handle.StartTurn(providerCtx, startInput(pt, appContext)); retryErr != nil {
 			if startCtx.Err() != nil && ctx.Err() == nil {
-				settleErr := w.settleCancelledStart(ctx, eff, run.ID)
-				_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
-				return settleErr
+				return e.abortStart(ctx, eff, proj.Thread.ID, run.ID)
 			}
 			return handleStartPressure(retryErr)
 		}
@@ -308,7 +296,7 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		return nil
 	}
 	persistCtx := context.WithoutCancel(ctx)
-	if err := w.updateThread(persistCtx, proj.Thread.ID, func(change *threadChange) error {
+	if err := e.updateThread(persistCtx, proj.Thread.ID, func(change *threadChange) error {
 		if restarted {
 			if err := markSteerDelivered(change, promptID); err != nil {
 				return err
@@ -321,12 +309,12 @@ func (w *Runs) handleProviderTurnStart(ctx context.Context, eff domain.OutboxEff
 		}
 		return nil
 	}); err != nil {
-		w.recordPersistenceFailure(err)
+		e.recordPersistenceFailure(err)
 	}
 	return nil
 }
 
-func (w *Runs) prepareTurnSession(
+func (e *Runs) prepareTurnSession(
 	ctx context.Context,
 	providerCtx context.Context,
 	proj *domain.ThreadProjection,
@@ -348,7 +336,7 @@ func (w *Runs) prepareTurnSession(
 		err          error
 	)
 
-	existing := activeProviderThreadForAdapter(proj, adapter, w.registry)
+	existing := activeProviderThreadForAdapter(proj, adapter, e.registry)
 	current := resolveEffectProviderThread(proj, nil)
 	returning := current != nil && current.ScheduledSession && !run.IsScheduledSession()
 	if restarted && run.IsScheduledSession() {
@@ -357,33 +345,33 @@ func (w *Runs) prepareTurnSession(
 		existing = nil
 	}
 	if fresh || userMsg.IsCompactCommand() {
-		w.bgCompaction.Invalidate(proj.Thread.ID)
+		e.bgCompaction.Invalidate(proj.Thread.ID)
 	}
 	rolledOver := countAttemptsForRun(proj, run.ID) > 1
-	if existing != nil && !rolledOver && !restarted && !fresh && !run.IsScheduledSession() && !userMsg.IsSlashCommand() && pendingContext(proj) == nil && w.bgCompaction != nil {
+	if existing != nil && !rolledOver && !restarted && !fresh && !run.IsScheduledSession() && !userMsg.IsSlashCommand() && pendingContext(proj) == nil && e.bgCompaction != nil {
 		prevRunID := previousStartedNonScheduledRunID(proj, run.ID)
 		expected := buildCompactionRevision(proj, *existing, prevRunID, run.ID)
-		if prepared, ok := w.bgCompaction.TakeReady(proj.Thread.ID, expected); ok {
-			if adoptedHandle, adoptedPT, adopted := w.adoptPreparedCompaction(ctx, providerCtx, proj, run, adapter, modelSel, runtimePolicy, *existing, prepared); adopted {
+		if prepared, ok := e.bgCompaction.TakeReady(proj.Thread.ID, expected); ok {
+			if adoptedHandle, adoptedPT, adopted := e.adoptPreparedCompaction(ctx, providerCtx, proj, run, adapter, modelSel, runtimePolicy, *existing, prepared); adopted {
 				return adoptedHandle, adoptedPT, nil, rolledOver, nil
 			}
 		}
 	}
 	if existing != nil && !rolledOver && !run.IsScheduledSession() && !userMsg.IsSlashCommand() &&
 		exceedsRemainingContext(existing.ContextUsage, userMsg) {
-		if err := w.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
+		if err := e.rolloverConversation(ctx, proj.Thread.ID, run.ID, promptID, restarted, modelSel.InstanceID); err != nil {
 			return nil, pt, nil, false, err
 		}
-		_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+		_ = e.sessions.DetachThread(providerCtx, proj.Thread.ID)
 		existing = nil
 		rolledOver = true
 	}
 	if fresh || returning || conversationRetired(proj, modelSel.InstanceID) {
-		_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+		_ = e.sessions.DetachThread(providerCtx, proj.Thread.ID)
 	}
 
 	if pending := pendingContext(proj); pending != nil && resolvedNatively(*pending) && !fresh && !run.IsScheduledSession() {
-		fork, err := w.transfersService.forkPendingContext(providerCtx, *pending, forkTarget{
+		fork, err := e.transfersService.forkPendingContext(providerCtx, *pending, forkTarget{
 			thread:  proj.Thread,
 			adapter: adapter,
 			model:   modelSel,
@@ -396,7 +384,7 @@ func (w *Runs) prepareTurnSession(
 		if fork.providerThread != nil {
 			pt, ptResolved = *fork.providerThread, true
 			deliveries = []contextDelivery{{transfer: pending.ID, outcome: domain.ContextTransferConsumed}}
-		} else if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+		} else if err := e.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 			return fallBackToPortable(change, pending.ID, fork.fallback)
 		}); err != nil {
 			return nil, pt, nil, rolledOver, err
@@ -409,7 +397,7 @@ func (w *Runs) prepareTurnSession(
 			existingNative = existing.NativeThreadRef.NativeID
 		}
 		thread := proj.Thread
-		handle, isNewSession, err = w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+		handle, isNewSession, err = e.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 			AppThread:           &thread,
 			ThreadID:            proj.Thread.ID,
 			ModelSelection:      modelSel,
@@ -421,13 +409,13 @@ func (w *Runs) prepareTurnSession(
 		}
 	}
 	if isNewSession {
-		if err := w.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
+		if err := e.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
 			return nil, pt, nil, rolledOver, err
 		}
 	}
 
 	if !ptResolved {
-		tools := w.sessions.ToolsFor(handle, proj.Thread)
+		tools := e.sessions.ToolsFor(handle, proj.Thread)
 		ensure := provider.EnsureThreadInput{
 			Tools:          tools,
 			ThreadID:       proj.Thread.ID,
@@ -449,7 +437,7 @@ func (w *Runs) prepareTurnSession(
 			if shouldFallbackToPortableOnResumeError(err, crossInstanceReattach) || (!rolledOver && provider.IsContextOverflowError(err)) {
 				resumeErr := err
 				overflowResume := !crossInstanceReattach && provider.IsContextOverflowError(resumeErr)
-				if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+				if err := e.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 					history := historyWithout(*change.proj, run.ID)
 					if restarted {
 						history = historyWithoutMessage(*change.proj, promptID)
@@ -458,7 +446,7 @@ func (w *Runs) prepareTurnSession(
 					if overflowResume {
 						reason = domain.HandoffReasonContextOverflow
 					}
-					if err := w.transfersService.rebuildConversationWithReason(change, modelSel.InstanceID, history, reason); err != nil {
+					if err := e.transfersService.rebuildConversationWithReason(change, modelSel.InstanceID, history, reason); err != nil {
 						return err
 					}
 					if crossInstanceReattach {
@@ -501,7 +489,7 @@ func (w *Runs) prepareTurnSession(
 	return handle, pt, deliveries, rolledOver, nil
 }
 
-func (w *Runs) adoptPreparedCompaction(
+func (e *Runs) adoptPreparedCompaction(
 	ctx context.Context,
 	providerCtx context.Context,
 	proj *domain.ThreadProjection,
@@ -524,9 +512,9 @@ func (w *Runs) adoptPreparedCompaction(
 		return nil, domain.ProviderThread{}, false
 	}
 
-	_ = w.sessions.DetachThread(providerCtx, proj.Thread.ID)
+	_ = e.sessions.DetachThread(providerCtx, proj.Thread.ID)
 	thread := proj.Thread
-	handle, isNewSession, err := w.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
+	handle, isNewSession, err := e.sessions.EnsureSession(providerCtx, proj.Thread.ID, adapter, provider.OpenSessionInput{
 		AppThread:           &thread,
 		ThreadID:            proj.Thread.ID,
 		ModelSelection:      modelSel,
@@ -542,7 +530,7 @@ func (w *Runs) adoptPreparedCompaction(
 		return nil, domain.ProviderThread{}, false
 	}
 
-	tools := w.sessions.ToolsFor(handle, proj.Thread)
+	tools := e.sessions.ToolsFor(handle, proj.Thread)
 	resumedPT, err := handle.ResumeThread(providerCtx, provider.ResumeThreadInput{
 		ProviderThread: prepared.ProviderThread,
 		ThreadID:       proj.Thread.ID,
@@ -557,22 +545,22 @@ func (w *Runs) adoptPreparedCompaction(
 			"compacted_provider_thread_id", prepared.ProviderThread.ID,
 			"error", err,
 		)
-		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		_ = e.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		return nil, domain.ProviderThread{}, false
 	}
 
 	if isNewSession {
-		if err := w.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
+		if err := e.runtimeService.recordProviderSessionAttached(ctx, proj.Thread.ID, handle.ProviderSession()); err != nil {
 			slog.WarnContext(ctx, "failed to record session for prepared background compaction; falling back to live session",
 				"thread_id", proj.Thread.ID,
 				"error", err,
 			)
-			_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+			_ = e.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 			return nil, domain.ProviderThread{}, false
 		}
 	}
 
-	if err := w.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
+	if err := e.updateThread(ctx, proj.Thread.ID, func(change *threadChange) error {
 		if prev := findProviderThread(change.proj, existing.ID); prev != nil && !isRetired(*prev) {
 			archived := *prev
 			archived.Status = domain.ProviderThreadArchived
@@ -605,14 +593,14 @@ func (w *Runs) adoptPreparedCompaction(
 			"thread_id", proj.Thread.ID,
 			"error", err,
 		)
-		_ = w.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
+		_ = e.sessions.DetachThread(context.WithoutCancel(ctx), proj.Thread.ID)
 		return nil, domain.ProviderThread{}, false
 	}
 
 	return handle, resumedPT, true
 }
 
-func (w *Runs) rolloverConversation(
+func (e *Runs) rolloverConversation(
 	ctx context.Context,
 	threadID domain.ThreadID,
 	runID domain.RunID,
@@ -620,12 +608,12 @@ func (w *Runs) rolloverConversation(
 	restarted bool,
 	instanceID domain.ProviderInstanceID,
 ) error {
-	return w.updateThread(ctx, threadID, func(change *threadChange) error {
+	return e.updateThread(ctx, threadID, func(change *threadChange) error {
 		history := historyWithout(*change.proj, runID)
 		if restarted {
 			history = historyWithoutMessage(*change.proj, promptID)
 		}
-		if err := w.transfersService.rebuildConversationWithReason(change, instanceID, history, domain.HandoffReasonContextOverflow); err != nil {
+		if err := e.transfersService.rebuildConversationWithReason(change, instanceID, history, domain.HandoffReasonContextOverflow); err != nil {
 			return err
 		}
 		return change.emitItem(domain.TurnItem{
@@ -643,7 +631,7 @@ func (w *Runs) rolloverConversation(
 	})
 }
 
-func (w *Runs) rolloverConversationForRetry(
+func (e *Runs) rolloverConversationForRetry(
 	ctx context.Context,
 	threadID domain.ThreadID,
 	runID domain.RunID,
@@ -655,12 +643,12 @@ func (w *Runs) rolloverConversationForRetry(
 		nextAttemptID domain.RunAttemptID
 		nextNodeID    domain.NodeID
 	)
-	err := w.updateThread(ctx, threadID, func(change *threadChange) error {
+	err := e.updateThread(ctx, threadID, func(change *threadChange) error {
 		history := historyWithout(*change.proj, runID)
 		if restarted {
 			history = historyWithoutMessage(*change.proj, promptID)
 		}
-		if err := w.transfersService.rebuildConversationWithReason(change, instanceID, history, domain.HandoffReasonContextOverflow); err != nil {
+		if err := e.transfersService.rebuildConversationWithReason(change, instanceID, history, domain.HandoffReasonContextOverflow); err != nil {
 			return err
 		}
 		if err := change.emitItem(domain.TurnItem{
@@ -817,12 +805,12 @@ func resolveEffectProviderThread(proj *domain.ThreadProjection, run *domain.Run)
 	return nil
 }
 
-func (w *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil {
 		return err
 	}
-	handle, live := w.sessions.GetByThread(eff.ThreadID)
+	handle, live := e.sessions.GetByThread(eff.ThreadID)
 	if !live {
 		return provider.ErrSessionStopped
 	}
@@ -833,7 +821,7 @@ func (w *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEff
 	if msg == nil {
 		return fmt.Errorf("provider-turn.steer missing message %s", *eff.Request.MessageID)
 	}
-	run := w.resolveTargetRun(&proj, eff.Request.RunID)
+	run := e.resolveTargetRun(&proj, eff.Request.RunID)
 	if run == nil || !domain.IsRunActive(run.Status) || interruptRequested(&proj, run.ID) {
 		return provider.ErrSteerDeclined
 	}
@@ -843,7 +831,7 @@ func (w *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEff
 		return provider.ErrSteerDeclined
 	}
 
-	steerCtx, cancelSteer := context.WithTimeout(ctx, w.setupTimeout)
+	steerCtx, cancelSteer := context.WithTimeout(ctx, e.setupTimeout)
 	defer cancelSteer()
 	return handle.SteerTurn(steerCtx, provider.SteerTurnInput{
 		ThreadID:       eff.ThreadID,
@@ -861,22 +849,22 @@ func (w *Runs) handleProviderTurnSteer(ctx context.Context, eff domain.OutboxEff
 	})
 }
 
-func (w *Runs) handleProviderTurnInterrupt(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Runs) handleProviderTurnInterrupt(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok {
 		return err
 	}
-	run := w.resolveTargetRun(&proj, eff.Request.RunID)
+	run := e.resolveTargetRun(&proj, eff.Request.RunID)
 	if run == nil {
 		return nil
 	}
 	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
-		return w.runtimeService.handleProviderSubagentsStop(ctx, eff)
+		return e.runtimeService.handleProviderSubagentsStop(ctx, eff)
 	}
 	if _, requested := proj.StopRequest(run.ID); !requested {
 		return nil
 	}
-	handle, live := w.sessions.GetByThread(eff.ThreadID)
+	handle, live := e.sessions.GetByThread(eff.ThreadID)
 	if !live {
 		return provider.ErrSessionStopped
 	}
@@ -890,23 +878,23 @@ func (w *Runs) handleProviderTurnInterrupt(ctx context.Context, eff domain.Outbo
 		turnID = *eff.Request.ProviderTurnID
 	}
 
-	stopCtx, cancelStop := context.WithTimeout(ctx, w.interruptTimeout)
+	stopCtx, cancelStop := context.WithTimeout(ctx, e.interruptTimeout)
 	defer cancelStop()
-	stopErr := w.awaitStop(stopCtx, eff.ThreadID, run.ID, handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
+	stopErr := e.awaitStop(stopCtx, eff.ThreadID, run.ID, handle.InterruptTurn(stopCtx, provider.InterruptTurnInput{
 		ProviderThread: pt,
 		ProviderTurnID: turnID,
 	}))
 	if ctx.Err() == nil && (errors.Is(stopErr, provider.ErrInterruptTimeout) || errors.Is(stopErr, context.DeadlineExceeded)) {
-		return w.markStopUnresponsive(ctx, eff, run.ID)
+		return e.markStopUnresponsive(ctx, eff, run.ID)
 	}
 	return stopErr
 }
 
-func (w *Runs) awaitStop(stopCtx context.Context, threadID domain.ThreadID, runID domain.RunID, interruptErr error) error {
+func (e *Runs) awaitStop(stopCtx context.Context, threadID domain.ThreadID, runID domain.RunID, interruptErr error) error {
 	if interruptErr != nil && !isNonRetryableInterruptError(interruptErr) {
 		return interruptErr
 	}
-	_, err := w.threadsService.WaitForCondition(stopCtx, threadID, func(latest domain.ThreadProjection) bool {
+	_, err := e.threadsService.WaitForCondition(stopCtx, threadID, func(latest domain.ThreadProjection) bool {
 		return !stopPending(findRun(&latest, runID))
 	})
 	return err
@@ -922,10 +910,16 @@ func isNonRetryableInterruptError(err error) bool {
 		strings.Contains(lower, "already stopped")
 }
 
-func (w *Runs) settleCancelledStart(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
+func (e *Runs) abortStart(ctx context.Context, eff domain.OutboxEffect, threadID domain.ThreadID, runID domain.RunID) error {
+	settleErr := e.settleCancelledStart(ctx, eff, runID)
+	_ = e.sessions.DetachThread(context.WithoutCancel(ctx), threadID)
+	return settleErr
+}
+
+func (e *Runs) settleCancelledStart(ctx context.Context, eff domain.OutboxEffect, runID domain.RunID) error {
 	persistCtx := context.WithoutCancel(ctx)
 	cmdID := domain.CommandID(fmt.Sprintf("cmd_start_cancel_%s", eff.ID))
-	_, err := w.amendThread(persistCtx, eff.ThreadID, cmdID, domain.CmdRunInterrupt, func(change *threadChange) error {
+	_, err := e.amendThread(persistCtx, eff.ThreadID, cmdID, domain.CmdRunInterrupt, func(change *threadChange) error {
 		if change.proj.Thread.DeletedAt != nil {
 			return nil
 		}
@@ -933,7 +927,7 @@ func (w *Runs) settleCancelledStart(ctx context.Context, eff domain.OutboxEffect
 		if run == nil || domain.IsRunTerminal(run.Status) || !interruptRequested(change.proj, runID) {
 			return nil
 		}
-		return w.policy.concludeRun(change, runID, runOutcome{
+		return e.policy.concludeRun(change, runID, runOutcome{
 			status: domain.RunStatusInterrupted,
 			reason: "Interrupted before provider turn started",
 		})

@@ -95,7 +95,7 @@ func (m Model) connectItems() []dialog.Item[intent] {
 		}
 		chosen := agent
 		marker := ""
-		var markerColor = m.palette.Success
+		markerColor := m.palette.Success
 		if agent.Configured {
 			marker = "✓"
 		}

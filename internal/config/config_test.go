@@ -15,6 +15,13 @@ import (
 	"github.com/tyk-swe/xocode/internal/testkit/check"
 )
 
+func writeConfigFile(t *testing.T, dir, raw string) {
+	t.Helper()
+	if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
 func TestResolveHomeDirUsesEnvOverride(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv(EnvHomeDir, dir)
@@ -90,7 +97,7 @@ enabled = false
 driver = "acp"
 command = "wrapper"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(home), []byte(raw), 0o600))
+	writeConfigFile(t, home, raw)
 	cfg, err := LoadFromDir(home)
 	check.NoError(t, err)
 	got := cfg.WithLocalProviders(cfg.DiscoverLocalProviders())
@@ -137,9 +144,7 @@ model = "custom-model"
 runtime_mode = "approval-required"
 interaction_mode = "default"
 `
-	if err := os.WriteFile(ConfigPath(dir), []byte(legacyTOML), 0o600); err != nil {
-		t.Fatalf("write legacy config: %v", err)
-	}
+	writeConfigFile(t, dir, legacyTOML)
 	legacyLoaded, err := LoadFromDir(dir)
 	if err != nil {
 		t.Fatalf("LoadFromDir(legacy): %v", err)
@@ -304,13 +309,10 @@ func TestLoadFromDirDerivesModelAndNormalizesEffort(t *testing.T) {
 	t.Run("provider override derives that provider default model", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		raw := `[defaults]
+		writeConfigFile(t, dir, `[defaults]
 provider = "codex"
 effort = " HIGH "
-`
-		if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
-			t.Fatalf("write config: %v", err)
-		}
+`)
 		cfg, err := LoadFromDir(dir)
 		if err != nil {
 			t.Fatalf("LoadFromDir: %v", err)
@@ -330,12 +332,9 @@ effort = " HIGH "
 	t.Run("provider default_model update propagates when defaults.model omitted", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		raw := `[providers.claude]
+		writeConfigFile(t, dir, `[providers.claude]
 default_model = "custom-claude-default"
-`
-		if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
-			t.Fatalf("write config: %v", err)
-		}
+`)
 		cfg, err := LoadFromDir(dir)
 		if err != nil {
 			t.Fatalf("LoadFromDir: %v", err)
@@ -348,16 +347,13 @@ default_model = "custom-claude-default"
 	t.Run("custom provider without default_model does not inherit claude model", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		raw := `[defaults]
+		writeConfigFile(t, dir, `[defaults]
 provider = "my-acp"
 
 [providers.my-acp]
 driver = "acp"
 command = "my-acp"
-`
-		if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
-			t.Fatalf("write config: %v", err)
-		}
+`)
 		cfg, err := LoadFromDir(dir)
 		if err != nil {
 			t.Fatalf("LoadFromDir: %v", err)
@@ -483,9 +479,7 @@ func TestLoadDisabledImplicitDefaultProviderFallsBackAndSaves(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	raw := "[providers.claude]\nenabled = false\n"
-	if err := os.WriteFile(ConfigPath(dir), []byte(raw), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
+	writeConfigFile(t, dir, raw)
 	cfg, err := LoadFromDir(dir)
 	if err != nil {
 		t.Fatalf("LoadFromDir: %v", err)
@@ -502,9 +496,7 @@ func TestLoadDisabledImplicitDefaultProviderFallsBackAndSaves(t *testing.T) {
 
 	allDisabledDir := t.TempDir()
 	allDisabled := "[providers.claude]\nenabled = false\n\n[providers.codex]\nenabled = false\n"
-	if err := os.WriteFile(ConfigPath(allDisabledDir), []byte(allDisabled), 0o600); err != nil {
-		t.Fatalf("write all-disabled config: %v", err)
-	}
+	writeConfigFile(t, allDisabledDir, allDisabled)
 	cfgAll, err := LoadFromDir(allDisabledDir)
 	if err != nil {
 		t.Fatalf("LoadFromDir all disabled: %v", err)
@@ -520,14 +512,12 @@ func TestLoadDisabledImplicitDefaultProviderFallsBackAndSaves(t *testing.T) {
 func TestSettlementConfig(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	if err := os.WriteFile(ConfigPath(dir), []byte(`
+	writeConfigFile(t, dir, `
 [settlement]
 after_days = 2.5
 settle_on_pull_request_terminal = false
 keep_threads_with_pull_requests = true
-`), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
+`)
 	loaded, err := LoadFromDir(dir)
 	if err != nil {
 		t.Fatalf("LoadFromDir: %v", err)
@@ -550,12 +540,10 @@ keep_threads_with_pull_requests = true
 func TestSettlementAfterDaysMustBePositive(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	if err := os.WriteFile(ConfigPath(dir), []byte(`
+	writeConfigFile(t, dir, `
 [settlement]
 after_days = 0
-`), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
+`)
 	if _, err := LoadFromDir(dir); err == nil {
 		t.Fatal("expected nonpositive settlement.after_days to be rejected")
 	}
@@ -693,7 +681,7 @@ commit = "openai/gpt-4o-mini"
 branch = "openai/gpt-4o-mini"
 pr_copy = "anthropic/claude-sonnet-4"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	writeConfigFile(t, dir, raw)
 
 	cfg, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir")
@@ -773,7 +761,7 @@ func TestNotificationsConfig(t *testing.T) {
 	t.Run("defaults preserved when omitted", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[defaults]\nprovider = \"claude\"\n"), 0o600))
+		writeConfigFile(t, dir, "[defaults]\nprovider = \"claude\"\n")
 		loaded, err := LoadFromDir(dir)
 		check.NoError(t, err)
 		n := loaded.Notifications
@@ -796,7 +784,7 @@ on_complete = true
 on_failure = false
 on_prompt = true
 `
-		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+		writeConfigFile(t, dir, raw)
 		loaded, err := LoadFromDir(dir)
 		check.NoError(t, err)
 		n := loaded.Notifications
@@ -819,7 +807,7 @@ on_prompt = true
 	t.Run("invalid method rejected on load and validate", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[notifications]\nmethod = \"desktop-sound\"\n"), 0o600))
+		writeConfigFile(t, dir, "[notifications]\nmethod = \"desktop-sound\"\n")
 		if _, err := LoadFromDir(dir); err == nil {
 			t.Fatal("expected invalid notifications.method to be rejected by LoadFromDir")
 		}
@@ -844,7 +832,7 @@ func TestDefaultsThemeParsingAndValidation(t *testing.T) {
 	omittedTOML := `[defaults]
 provider = "claude"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(omittedTOML), 0o600))
+	writeConfigFile(t, dir, omittedTOML)
 	cfg, err = LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir omitted theme")
 	if cfg.Defaults.Theme != ThemeAuto {
@@ -864,7 +852,7 @@ provider = "claude"
 	invalidTOML := `[defaults]
 theme = "solarized"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(invalidTOML), 0o600))
+	writeConfigFile(t, dir, invalidTOML)
 	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "defaults.theme") {
 		t.Fatalf("expected defaults.theme error, got %v", err)
 	}
@@ -920,7 +908,7 @@ func TestMergeProviderConfigPreservesRegistryVersion(t *testing.T) {
 driver = "opencode"
 registry_version = "1.4.2"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	writeConfigFile(t, dir, raw)
 	loaded, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir")
 	got, ok := loaded.Providers["opencode"]
@@ -957,7 +945,7 @@ idle_mode = "on_return"
 idle_lead_seconds = 300
 handoff_token_cap = 8192
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(validTOML), 0o600))
+	writeConfigFile(t, dir, validTOML)
 	cfg, err = LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir valid compaction")
 	if cfg.Compaction.EffectiveAutoCompactTokens() != 250000 ||
@@ -1001,7 +989,7 @@ handoff_token_cap = 8192
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			sub := t.TempDir()
-			check.NoError(t, os.WriteFile(ConfigPath(sub), []byte(tc.toml), 0o600))
+			writeConfigFile(t, sub, tc.toml)
 			if _, err := LoadFromDir(sub); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("expected error containing %q, got %v", tc.want, err)
 			}
@@ -1044,7 +1032,7 @@ key = "alt+d"
 command = "diff.open"
 when = "!diffOpen && composerEmpty"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	writeConfigFile(t, dir, raw)
 	loaded, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir tui")
 	if loaded.TUI.EffectiveLeaderKey() != "ctrl+a" {
@@ -1083,24 +1071,24 @@ when = "!diffOpen && composerEmpty"
 		t.Fatalf("round-trip mismatch: %+v", reloaded.TUI)
 	}
 
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nsend_shortcut = \"alt+enter\"\n"), 0o600))
+	writeConfigFile(t, dir, "[tui]\nsend_shortcut = \"alt+enter\"\n")
 	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.send_shortcut") {
 		t.Fatalf("expected tui.send_shortcut error, got %v", err)
 	}
 
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"ctrl+x y\"\n"), 0o600))
+	writeConfigFile(t, dir, "[tui]\nleader_key = \"ctrl+x y\"\n")
 	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
 		t.Fatalf("expected tui.leader_key error, got %v", err)
 	}
 
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"Shift+Control+A\"\n"), 0o600))
+	writeConfigFile(t, dir, "[tui]\nleader_key = \"Shift+Control+A\"\n")
 	canonical, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir canonical leader_key")
 	if canonical.TUI.LeaderKey != "ctrl+shift+a" || canonical.TUI.EffectiveLeaderKey() != "ctrl+shift+a" {
 		t.Fatalf("canonical leader_key = %q (effective %q), want ctrl+shift+a", canonical.TUI.LeaderKey, canonical.TUI.EffectiveLeaderKey())
 	}
 
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\nleader_key = \"ctrl++a\"\n"), 0o600))
+	writeConfigFile(t, dir, "[tui]\nleader_key = \"ctrl++a\"\n")
 	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.leader_key") {
 		t.Fatalf("expected tui.leader_key error for empty modifier segment, got %v", err)
 	}
@@ -1111,7 +1099,7 @@ when = "!diffOpen && composerEmpty"
 		t.Fatalf("expected Validate error for invalid send_shortcut, got %v", err)
 	}
 
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte("[tui]\ntool_call_visibility = \"quiet\"\n"), 0o600))
+	writeConfigFile(t, dir, "[tui]\ntool_call_visibility = \"quiet\"\n")
 	if _, err := LoadFromDir(dir); err == nil || !strings.Contains(err.Error(), "tui.tool_call_visibility") {
 		t.Fatalf("expected tui.tool_call_visibility error, got %v", err)
 	}
@@ -1140,7 +1128,7 @@ acme-corp = "work-dev"
 "acme-corp/special-fork" = "contractor-dev"
 "github.corp.local/corp-org/service" = "corp-service-dev"
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	writeConfigFile(t, dir, raw)
 	cfg, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir")
 
@@ -1297,7 +1285,7 @@ driver = "claude"
 hidden_models = ["legacy-1", "legacy-1", "  legacy-2  ", ""]
 model_order = ["mock-first", "mock-second", "mock-first"]
 `
-	check.NoError(t, os.WriteFile(ConfigPath(dir), []byte(raw), 0o600))
+	writeConfigFile(t, dir, raw)
 	cfg, err := LoadFromDir(dir)
 	check.NoError(t, err, "LoadFromDir")
 

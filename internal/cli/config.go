@@ -437,7 +437,7 @@ func lookupConfigGet(cfg config.Config, key string) (any, error) {
 			return nil, fmt.Errorf("unsupported provider config field %q", field)
 		}
 	}
-	return nil, fmt.Errorf("unknown config key %q (supported: %s)", key, strings.Join(supportedConfigGetKeys(), ", "))
+	return nil, fmt.Errorf("unknown config key %q (supported: %s)", key, strings.Join(configKeys(true), ", "))
 }
 
 func newConfigSetCmd(st *rootState) *cobra.Command {
@@ -491,6 +491,46 @@ func parseBoolConfigValue(key, value string) (bool, error) {
 		return false, fmt.Errorf("invalid boolean for %s: %q", key, value)
 	}
 	return v, nil
+}
+
+func boolConfigApply(set func(cfg *config.Config, v bool)) func(cfg *config.Config, key, value string) error {
+	return func(cfg *config.Config, key, value string) error {
+		v, err := parseBoolConfigValue(key, value)
+		if err != nil {
+			return err
+		}
+		set(cfg, v)
+		return nil
+	}
+}
+
+func stringConfigApply(set func(cfg *config.Config, value string)) func(cfg *config.Config, key, value string) error {
+	return func(cfg *config.Config, _, value string) error {
+		set(cfg, value)
+		return nil
+	}
+}
+
+func positiveIntConfigApply(unit string, set func(cfg *config.Config, n int)) func(cfg *config.Config, key, value string) error {
+	return func(cfg *config.Config, key, value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("invalid positive %s for %s: %q", unit, key, value)
+		}
+		set(cfg, n)
+		return nil
+	}
+}
+
+func rangedIntConfigApply(lo, hi int, set func(cfg *config.Config, n int)) func(cfg *config.Config, key, value string) error {
+	return func(cfg *config.Config, key, value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < lo || n > hi {
+			return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, lo, hi)
+		}
+		set(cfg, n)
+		return nil
+	}
 }
 
 func configSetSpecs() []configSetSpec {
@@ -577,14 +617,7 @@ func configSetSpecs() []configSetSpec {
 			key:     "defaults.fast_mode",
 			aliases: []string{"fast_mode"},
 			read:    func(cfg config.Config) any { return cfg.Defaults.FastMode },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
-				cfg.Defaults.FastMode = v
-				return nil
-			},
+			apply:   boolConfigApply(func(cfg *config.Config, v bool) { cfg.Defaults.FastMode = v }),
 		},
 		{
 			key:     "defaults.follow_up_behavior",
@@ -628,41 +661,22 @@ func configSetSpecs() []configSetSpec {
 			key:     "defaults.use_worktree",
 			aliases: []string{"use_worktree"},
 			read:    func(cfg config.Config) any { return cfg.Defaults.UseWorktree },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Defaults.UseWorktree = v
 				cfg.Explicit.UseWorktree = true
-				return nil
-			},
+			}),
 		},
 		{
 			key:     "defaults.auto_checkpoint",
 			aliases: []string{"auto_checkpoint"},
 			read:    func(cfg config.Config) any { return cfg.Defaults.AutoCheckpointEnabled() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
-				cfg.Defaults.AutoCheckpoint = &v
-				return nil
-			},
+			apply:   boolConfigApply(func(cfg *config.Config, v bool) { cfg.Defaults.AutoCheckpoint = &v }),
 		},
 		{
 			key:     "defaults.usage_limit_retry",
 			aliases: []string{"usage_limit_retry"},
 			read:    func(cfg config.Config) any { return cfg.Defaults.UsageLimitRetryEnabled() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
-				cfg.Defaults.UsageLimitRetry = &v
-				return nil
-			},
+			apply:   boolConfigApply(func(cfg *config.Config, v bool) { cfg.Defaults.UsageLimitRetry = &v }),
 		},
 		{
 			key:     "defaults.theme",
@@ -745,38 +759,23 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "settlement.settle_on_pull_request_terminal",
 			read: func(cfg config.Config) any { return cfg.Settlement.EffectiveSettleOnPullRequestTerminal() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Settlement.SettleOnPullRequestTerminal = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "settlement.keep_threads_with_pull_requests",
 			read: func(cfg config.Config) any { return cfg.Settlement.KeepThreadsWithPullRequests },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Settlement.KeepThreadsWithPullRequests = v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "compaction.auto_compact_tokens",
 			read: func(cfg config.Config) any { return cfg.Compaction.EffectiveAutoCompactTokens() },
-			apply: func(cfg *config.Config, key, value string) error {
-				tokens, err := strconv.Atoi(value)
-				if err != nil || tokens < config.MinAutoCompactTokens || tokens > config.MaxAutoCompactTokens {
-					return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinAutoCompactTokens, config.MaxAutoCompactTokens)
-				}
-				cfg.Compaction.AutoCompactTokens = tokens
-				return nil
-			},
+			apply: rangedIntConfigApply(config.MinAutoCompactTokens, config.MaxAutoCompactTokens, func(cfg *config.Config, n int) {
+				cfg.Compaction.AutoCompactTokens = n
+			}),
 		},
 		{
 			key:  "compaction.background_compact_ratio",
@@ -805,38 +804,23 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "compaction.idle_lead_seconds",
 			read: func(cfg config.Config) any { return int(cfg.Compaction.EffectiveIdleLead().Seconds()) },
-			apply: func(cfg *config.Config, key, value string) error {
-				secs, err := strconv.Atoi(value)
-				if err != nil || secs <= 0 {
-					return fmt.Errorf("invalid positive integer for %s: %q", key, value)
-				}
-				cfg.Compaction.IdleLeadSeconds = &secs
-				return nil
-			},
+			apply: positiveIntConfigApply("integer", func(cfg *config.Config, n int) {
+				cfg.Compaction.IdleLeadSeconds = &n
+			}),
 		},
 		{
 			key:  "compaction.handoff_token_cap",
 			read: func(cfg config.Config) any { return cfg.Compaction.EffectiveHandoffTokenCap() },
-			apply: func(cfg *config.Config, key, value string) error {
-				tokens, err := strconv.Atoi(value)
-				if err != nil || tokens < config.MinHandoffTokenCap || tokens > config.MaxHandoffTokenCap {
-					return fmt.Errorf("invalid value for %s: %q (expected %d..%d)", key, value, config.MinHandoffTokenCap, config.MaxHandoffTokenCap)
-				}
-				cfg.Compaction.HandoffTokenCap = tokens
-				return nil
-			},
+			apply: rangedIntConfigApply(config.MinHandoffTokenCap, config.MaxHandoffTokenCap, func(cfg *config.Config, n int) {
+				cfg.Compaction.HandoffTokenCap = n
+			}),
 		},
 		{
 			key:  "notifications.enabled",
 			read: func(cfg config.Config) any { return cfg.Notifications.IsEnabled() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Notifications.Enabled = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "notifications.method",
@@ -853,70 +837,44 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "notifications.only_when_unfocused",
 			read: func(cfg config.Config) any { return cfg.Notifications.EffectiveOnlyWhenUnfocused() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Notifications.OnlyWhenUnfocused = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "notifications.tmux_passthrough",
 			read: func(cfg config.Config) any { return cfg.Notifications.EffectiveTmuxPassthrough() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Notifications.TmuxPassthrough = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "notifications.on_complete",
 			read: func(cfg config.Config) any { return cfg.Notifications.EffectiveOnComplete() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Notifications.OnComplete = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "notifications.on_failure",
 			read: func(cfg config.Config) any { return cfg.Notifications.EffectiveOnFailure() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Notifications.OnFailure = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "notifications.on_prompt",
 			read: func(cfg config.Config) any { return cfg.Notifications.EffectiveOnPrompt() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Notifications.OnPrompt = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "server.host",
 			read: func(cfg config.Config) any { return cfg.Server.EffectiveHost() },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.Server.Host = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "server.port",
@@ -933,30 +891,23 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "server.tls_cert_file",
 			read: func(cfg config.Config) any { return cfg.Server.TLSCertFile },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.Server.TLSCertFile = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "server.tls_key_file",
 			read: func(cfg config.Config) any { return cfg.Server.TLSKeyFile },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.Server.TLSKeyFile = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "server.tailscale_serve",
 			read: func(cfg config.Config) any { return cfg.Server.TailscaleServe },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Server.TailscaleServe = v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "server.tailscale_serve_port",
@@ -973,58 +924,37 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "diagnostics.otlp_endpoint",
 			read: func(cfg config.Config) any { return cfg.Diagnostics.OTLPEndpoint },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.Diagnostics.OTLPEndpoint = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "diagnostics.keep_awake",
 			read: func(cfg config.Config) any { return cfg.Diagnostics.KeepAwakeEnabled() },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.Diagnostics.KeepAwake = &v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "diagnostics.prune_interval_hours",
 			read: func(cfg config.Config) any { return int(cfg.Diagnostics.EffectivePruneInterval().Hours()) },
-			apply: func(cfg *config.Config, key, value string) error {
-				hours, err := strconv.Atoi(value)
-				if err != nil || hours <= 0 {
-					return fmt.Errorf("invalid positive hours for %s: %q", key, value)
-				}
-				cfg.Diagnostics.PruneIntervalHours = hours
-				return nil
-			},
+			apply: positiveIntConfigApply("hours", func(cfg *config.Config, n int) {
+				cfg.Diagnostics.PruneIntervalHours = n
+			}),
 		},
 		{
 			key:  "diagnostics.outbox_retention_hours",
 			read: func(cfg config.Config) any { return int(cfg.Diagnostics.EffectiveOutboxRetention().Hours()) },
-			apply: func(cfg *config.Config, key, value string) error {
-				hours, err := strconv.Atoi(value)
-				if err != nil || hours <= 0 {
-					return fmt.Errorf("invalid positive hours for %s: %q", key, value)
-				}
-				cfg.Diagnostics.OutboxRetentionHours = hours
-				return nil
-			},
+			apply: positiveIntConfigApply("hours", func(cfg *config.Config, n int) {
+				cfg.Diagnostics.OutboxRetentionHours = n
+			}),
 		},
 		{
 			key:  "diagnostics.tool_payload_retention_days",
 			read: func(cfg config.Config) any { return int(cfg.Diagnostics.EffectiveToolPayloadRetention().Hours() / 24) },
-			apply: func(cfg *config.Config, key, value string) error {
-				days, err := strconv.Atoi(value)
-				if err != nil || days <= 0 {
-					return fmt.Errorf("invalid positive days for %s: %q", key, value)
-				}
-				cfg.Diagnostics.ToolPayloadRetentionDays = days
-				return nil
-			},
+			apply: positiveIntConfigApply("days", func(cfg *config.Config, n int) {
+				cfg.Diagnostics.ToolPayloadRetentionDays = n
+			}),
 		},
 		{
 			key:  "text_generation.provider",
@@ -1040,18 +970,16 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "text_generation.base_url",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.BaseURL },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.BaseURL = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.api_key_env",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.APIKeyEnv },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.APIKeyEnv = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.api_key_ref",
@@ -1064,58 +992,51 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "text_generation.model",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Model },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Model = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.models.default",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Models.Default },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Models.Default = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.models.thread_title",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Models.ThreadTitle },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Models.ThreadTitle = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.models.pr_guide",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Models.PRGuide },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Models.PRGuide = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.models.commit",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Models.Commit },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Models.Commit = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.models.branch",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Models.Branch },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Models.Branch = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "text_generation.models.pr_copy",
 			read: func(cfg config.Config) any { return cfg.TextGeneration.Models.PRCopy },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.TextGeneration.Models.PRCopy = value
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "mcp.bind_address",
@@ -1140,14 +1061,9 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "mcp.allow_local_webhooks",
 			read: func(cfg config.Config) any { return cfg.MCP.AllowLocalWebhooks },
-			apply: func(cfg *config.Config, key, value string) error {
-				v, err := parseBoolConfigValue(key, value)
-				if err != nil {
-					return err
-				}
+			apply: boolConfigApply(func(cfg *config.Config, v bool) {
 				cfg.MCP.AllowLocalWebhooks = v
-				return nil
-			},
+			}),
 		},
 		{
 			key:  "vcs.fetch_interval_seconds",
@@ -1179,10 +1095,9 @@ func configSetSpecs() []configSetSpec {
 		{
 			key:  "custom_instructions",
 			read: func(cfg config.Config) any { return cfg.CustomInstructions },
-			apply: func(cfg *config.Config, _, value string) error {
+			apply: stringConfigApply(func(cfg *config.Config, value string) {
 				cfg.CustomInstructions = value
-				return nil
-			},
+			}),
 		},
 	}
 }
@@ -1274,40 +1189,27 @@ func providerConfigFieldSpecs() []providerConfigFieldSpec {
 	}
 }
 
-func supportedConfigKeys() []string {
+func configKeys(includeReadOnly bool) []string {
 	specs := configSetSpecs()
 	provFields := providerConfigFieldSpecs()
 	keys := make([]string, 0, len(specs)+len(provFields))
 	for _, spec := range specs {
-		if spec.readOnly {
+		if spec.readOnly && !includeReadOnly {
 			continue
 		}
 		keys = append(keys, spec.key)
 	}
 	for _, pf := range provFields {
-		if pf.readOnly {
+		if pf.readOnly && !includeReadOnly {
 			continue
 		}
-		keys = append(keys, "providers.<id>."+pf.field)
-	}
-	return keys
-}
-
-func supportedConfigGetKeys() []string {
-	specs := configSetSpecs()
-	provFields := providerConfigFieldSpecs()
-	keys := make([]string, 0, len(specs)+len(provFields))
-	for _, spec := range specs {
-		keys = append(keys, spec.key)
-	}
-	for _, pf := range provFields {
 		keys = append(keys, "providers.<id>."+pf.field)
 	}
 	return keys
 }
 
 func formatConfigSetLong() string {
-	keys := supportedConfigKeys()
+	keys := configKeys(false)
 	var b strings.Builder
 	b.WriteString("Set a configuration key in config.toml. Supported keys:\n")
 	lineLen := 0
@@ -1375,7 +1277,7 @@ func applyConfigSet(cfg *config.Config, key, value string) error {
 		}
 	}
 
-	return fmt.Errorf("unknown config key %q (supported: %s)", key, strings.Join(supportedConfigKeys(), ", "))
+	return fmt.Errorf("unknown config key %q (supported: %s)", key, strings.Join(configKeys(false), ", "))
 }
 
 func initConfig(cmd *cobra.Command, homeDir string, force bool) (config.Config, error) {

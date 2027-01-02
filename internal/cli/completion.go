@@ -76,10 +76,10 @@ func sanitizeCompletionDesc(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func (s *rootState) dialCompletionClient(cmd *cobra.Command) (context.Context, *client.Client, func(), bool) {
+func (s *rootState) dialCompletionClient(cmd *cobra.Command) (context.Context, *client.Client, func()) {
 	homeDir, err := s.effectiveHomeDir()
 	if err != nil {
-		return nil, nil, nil, false
+		return nil, nil, nil
 	}
 	baseCtx := context.Background()
 	if cmd != nil && cmd.Context() != nil {
@@ -89,25 +89,25 @@ func (s *rootState) dialCompletionClient(cmd *cobra.Command) (context.Context, *
 	local, err := client.Dial(ctx, homeDir)
 	if err != nil {
 		cancel()
-		return nil, nil, nil, false
+		return nil, nil, nil
 	}
 	if envName := strings.TrimSpace(s.envName); envName != "" {
 		proxied, proxyErr := local.DialPeerProxy(ctx, envName)
 		if proxyErr != nil {
 			local.Close()
 			cancel()
-			return nil, nil, nil, false
+			return nil, nil, nil
 		}
 		return ctx, proxied, func() {
 			proxied.Close()
 			local.Close()
 			cancel()
-		}, true
+		}
 	}
 	return ctx, local, func() {
 		local.Close()
 		cancel()
-	}, true
+	}
 }
 
 type completionSession struct {
@@ -130,7 +130,7 @@ func (s *rootState) newCompletionSession(cmd *cobra.Command) *completionSession 
 
 func (s *completionSession) client() (context.Context, *client.Client, bool) {
 	s.dialOnce.Do(func() {
-		s.ctx, s.cli, s.cleanup, _ = s.state.dialCompletionClient(s.cmd)
+		s.ctx, s.cli, s.cleanup = s.state.dialCompletionClient(s.cmd)
 	})
 	if s.cli == nil {
 		return nil, nil, false
@@ -377,6 +377,9 @@ func providerCandidates(sess *completionSession) []completionCandidate {
 		cfg, cfgOK = sess.config()
 	}
 	byID := make(map[domain.ProviderInstanceID]string)
+	for _, probe := range probes {
+		byID[probe.InstanceID] = cmp.Or(strings.TrimSpace(probe.DisplayName), string(probe.Driver))
+	}
 	if cfgOK {
 		for id, pcfg := range cfg.Providers {
 			desc := cmp.Or(strings.TrimSpace(pcfg.DisplayName), string(pcfg.Driver))
@@ -384,11 +387,6 @@ func providerCandidates(sess *completionSession) []completionCandidate {
 				desc = cmp.Or(desc, string(id)) + " (disabled)"
 			}
 			byID[id] = desc
-		}
-	}
-	for _, probe := range probes {
-		if _, exists := byID[probe.InstanceID]; !exists {
-			byID[probe.InstanceID] = cmp.Or(strings.TrimSpace(probe.DisplayName), string(probe.Driver))
 		}
 	}
 	ids := slices.Sorted(maps.Keys(byID))
@@ -406,9 +404,7 @@ func (s *rootState) completeProviderArg(cmd *cobra.Command, args []string, toCom
 	if len(args) > 0 {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
-	sess := s.newCompletionSession(cmd)
-	defer sess.close()
-	return formatCompletionCandidates(providerCandidates(sess), toComplete), cobra.ShellCompDirectiveNoFileComp
+	return s.completeProviderFlag(cmd, nil, toComplete)
 }
 
 func (s *rootState) completeProviderFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
@@ -475,10 +471,7 @@ func completeRuntimeModeFlag(_ *cobra.Command, _ []string, toComplete string) ([
 	modes := domain.RuntimeModes()
 	candidates := make([]completionCandidate, 0, len(modes))
 	for _, m := range modes {
-		candidates = append(candidates, completionCandidate{
-			value: string(m.Mode),
-			desc:  m.Description,
-		})
+		candidates = append(candidates, completionCandidate{value: string(m.Mode), desc: m.Description})
 	}
 	return formatCompletionCandidates(candidates, toComplete), cobra.ShellCompDirectiveNoFileComp
 }
@@ -487,10 +480,7 @@ func completeInteractionModeFlag(_ *cobra.Command, _ []string, toComplete string
 	modes := domain.InteractionModes()
 	candidates := make([]completionCandidate, 0, len(modes))
 	for _, m := range modes {
-		candidates = append(candidates, completionCandidate{
-			value: string(m.Mode),
-			desc:  m.Description,
-		})
+		candidates = append(candidates, completionCandidate{value: string(m.Mode), desc: m.Description})
 	}
 	return formatCompletionCandidates(candidates, toComplete), cobra.ShellCompDirectiveNoFileComp
 }

@@ -47,8 +47,8 @@ const (
 	DriverMock        ProviderDriverKind = "mock"
 )
 
-func (k ProviderDriverKind) SpeaksACP() bool {
-	switch k {
+func (id ProviderDriverKind) SpeaksACP() bool {
+	switch id {
 	case DriverACP, DriverCursor, DriverFx, DriverAntigravity, DriverOpenCode, DriverKiro, DriverCopilot:
 		return true
 	default:

@@ -184,7 +184,7 @@ func AnalyzeDir(dir string, opts AnalyzeOptions) DiagnosticsSummary {
 	}
 
 	for _, path := range files {
-		if scanErr := scanTraceFile(path, opts.Since, redact, func(rec Record) {
+		if scanErr := scanTraceFile(path, opts.Since, func(rec Record) {
 			summary.TotalSpans++
 
 			lvl := normalizeLevel(rec)
@@ -284,7 +284,6 @@ func AnalyzeDir(dir string, opts AnalyzeOptions) DiagnosticsSummary {
 func scanTraceFile(
 	path string,
 	since *time.Time,
-	redact func(string) string,
 	onRecord func(Record),
 	onMalformed func(lineNum int, code, msg string),
 ) error {
@@ -318,10 +317,8 @@ func scanTraceFile(
 				onMalformed(lineNum, code, unmarshalErr.Error())
 			} else if strings.TrimSpace(rec.Name) == "" {
 				onMalformed(lineNum, "malformed_line", "missing required span name")
-			} else {
-				if since == nil || since.IsZero() || rec.StartTime.IsZero() || !rec.StartTime.Before(*since) {
-					onRecord(rec)
-				}
+			} else if since == nil || since.IsZero() || rec.StartTime.IsZero() || !rec.StartTime.Before(*since) {
+				onRecord(rec)
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
@@ -383,14 +380,7 @@ func normalizeLevel(rec Record) string {
 	if lvl != "" {
 		return lvl
 	}
-	switch rec.Status {
-	case StatusError:
-		return string(LevelError)
-	case StatusInterrupted:
-		return string(LevelWarn)
-	default:
-		return string(LevelInfo)
-	}
+	return string(defaultLevel(rec.Status))
 }
 
 func normalizeFailureCause(cause, errorCode string) string {

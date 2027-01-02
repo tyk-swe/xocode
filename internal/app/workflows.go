@@ -106,10 +106,6 @@ func (a *App) WithdrawWorkflowAsk(ctx context.Context, wait workflow.OpenWait, r
 	return a.workflows.Withdraw(ctx, wait, reason)
 }
 
-func (a *App) SubscribeWorkflows(buffer int) (<-chan workflow.Event, func()) {
-	return a.workflows.Subscribe(buffer)
-}
-
 func (a *App) WorkflowDetails(ctx context.Context, projectID domain.ProjectID) ([]workflow.RunDetail, error) {
 	var (
 		runs        []domain.WorkflowRun

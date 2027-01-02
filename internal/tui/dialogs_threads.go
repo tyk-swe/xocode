@@ -256,71 +256,12 @@ func resolveBulkThreadActions(threads []domain.ThreadShell, unread map[domain.Th
 
 	plan := bulkThreadActions{selected: allIDs}
 
-	if len(unpinnedIDs) > 0 {
-		plan.pin = &bulkThreadAction{
-			key:         "pin",
-			title:       fmt.Sprintf("Pin %s", threadCountLabel(len(unpinnedIDs))),
-			description: "Keep selected threads at the top",
-			verb:        "Pinned",
-			threadIDs:   unpinnedIDs,
-			flag:        flagPinned,
-			setValue:    true,
-		}
-	} else if len(pinnedIDs) > 0 {
-		plan.pin = &bulkThreadAction{
-			key:         "pin",
-			title:       fmt.Sprintf("Unpin %s", threadCountLabel(len(pinnedIDs))),
-			description: "Remove selected threads from pinned",
-			verb:        "Unpinned",
-			threadIDs:   pinnedIDs,
-			flag:        flagPinned,
-			setValue:    false,
-		}
-	}
-
-	if len(unsettledIDs) > 0 {
-		plan.settle = &bulkThreadAction{
-			key:         "settle",
-			title:       fmt.Sprintf("Settle %s", threadCountLabel(len(unsettledIDs))),
-			description: "Move selected threads to settled",
-			verb:        "Settled",
-			threadIDs:   unsettledIDs,
-			flag:        flagSettled,
-			setValue:    true,
-		}
-	} else if len(settledIDs) > 0 {
-		plan.settle = &bulkThreadAction{
-			key:         "settle",
-			title:       fmt.Sprintf("Reactivate %s", threadCountLabel(len(settledIDs))),
-			description: "Move selected threads back to active",
-			verb:        "Reactivated",
-			threadIDs:   settledIDs,
-			flag:        flagSettled,
-			setValue:    false,
-		}
-	}
-
-	if len(unarchivedIDs) > 0 {
-		plan.archive = &bulkThreadAction{
-			key:         "archive",
-			title:       fmt.Sprintf("Archive %s", threadCountLabel(len(unarchivedIDs))),
-			description: "Hide selected threads from the main list",
-			verb:        "Archived",
-			threadIDs:   unarchivedIDs,
-			flag:        flagArchived,
-			setValue:    true,
-		}
-	} else if len(archivedIDs) > 0 {
-		plan.archive = &bulkThreadAction{
-			key:         "archive",
-			title:       fmt.Sprintf("Unarchive %s", threadCountLabel(len(archivedIDs))),
-			description: "Restore selected threads to the main list",
-			verb:        "Unarchived",
-			threadIDs:   archivedIDs,
-			flag:        flagArchived,
-			setValue:    false,
-		}
-	}
+	plan.pin = flagBulkThreadAction("pin", "Pin ", unpinnedIDs, "Keep selected threads at the top", "Pinned", flagPinned, true)
+	plan.pin = cmp.Or(plan.pin, flagBulkThreadAction("pin", "Unpin ", pinnedIDs, "Remove selected threads from pinned", "Unpinned", flagPinned, false))
+	plan.settle = flagBulkThreadAction("settle", "Settle ", unsettledIDs, "Move selected threads to settled", "Settled", flagSettled, true)
+	plan.settle = cmp.Or(plan.settle, flagBulkThreadAction("settle", "Reactivate ", settledIDs, "Move selected threads back to active", "Reactivated", flagSettled, false))
+	plan.archive = flagBulkThreadAction("archive", "Archive ", unarchivedIDs, "Hide selected threads from the main list", "Archived", flagArchived, true)
+	plan.archive = cmp.Or(plan.archive, flagBulkThreadAction("archive", "Unarchive ", archivedIDs, "Restore selected threads to the main list", "Unarchived", flagArchived, false))
 
 	if len(unreadIDs) > 0 {
 		plan.read = &bulkThreadAction{
@@ -354,6 +295,21 @@ func resolveBulkThreadActions(threads []domain.ThreadShell, unread map[domain.Th
 	}
 
 	return plan
+}
+
+func flagBulkThreadAction(key, verbPrefix string, ids []domain.ThreadID, description, verb string, flag threadFlag, value bool) *bulkThreadAction {
+	if len(ids) == 0 {
+		return nil
+	}
+	return &bulkThreadAction{
+		key:         key,
+		title:       verbPrefix + threadCountLabel(len(ids)),
+		description: description,
+		verb:        verb,
+		threadIDs:   ids,
+		flag:        flag,
+		setValue:    value,
+	}
 }
 
 func (m Model) openSelectedThreadActions(selectedKeys []string) (Model, tea.Cmd) {
@@ -451,9 +407,7 @@ func (m Model) openBulkDeleteThreads(ids []domain.ThreadID) (Model, tea.Cmd) {
 				Hint:        "cannot undo",
 				Destructive: true,
 				Intent: func(m Model) (Model, tea.Cmd) {
-					if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
-						m = m.popDialog()
-					}
+					m = m.popThreadActions()
 					return m.runBulkThreadAction(bulkThreadAction{
 						verb:      "Deleted",
 						threadIDs: targets,
@@ -695,6 +649,13 @@ func (m Model) openRelocateProject(projectID domain.ProjectID) (Model, tea.Cmd) 
 	return m.pushDialog(form), cmd
 }
 
+func (m Model) popThreadActions() Model {
+	if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
+		return m.popDialog()
+	}
+	return m
+}
+
 func (m Model) openDeleteThread(id domain.ThreadID) (Model, tea.Cmd) {
 	title := string(id)
 	if thread, ok := m.findThread(id); ok && thread.Title != "" {
@@ -727,10 +688,7 @@ func (m Model) openRename(id domain.ThreadID) (Model, tea.Cmd) {
 			if values[0] == "" {
 				return m, nil
 			}
-			if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
-				m = m.popDialog()
-			}
-			return m, m.renameThreadCmd(id, values[0])
+			return m.popThreadActions(), m.renameThreadCmd(id, values[0])
 		}
 	})
 	return m.pushDialog(form), cmd
@@ -766,15 +724,18 @@ func formatThreadTags(tags []string) string {
 	return strings.Join(badges, " ")
 }
 
+func (m Model) allThreadShells(extra ...domain.ThreadShell) []domain.ThreadShell {
+	shells := make([]domain.ThreadShell, 0, len(m.threads)+len(m.archivedThreads)+len(extra))
+	shells = append(shells, m.threads...)
+	shells = append(shells, m.archivedThreads...)
+	return append(shells, extra...)
+}
+
 func (m Model) hiddenThreadIDs(extra ...domain.ThreadShell) map[domain.ThreadID]struct{} {
 	if len(m.hiddenTags) == 0 {
 		return nil
 	}
-	shells := make([]domain.ThreadShell, 0, len(m.threads)+len(m.archivedThreads)+len(extra))
-	shells = append(shells, m.threads...)
-	shells = append(shells, m.archivedThreads...)
-	shells = append(shells, extra...)
-	return domain.HiddenThreadIDs(shells, m.hiddenTags)
+	return domain.HiddenThreadIDs(m.allThreadShells(extra...), m.hiddenTags)
 }
 
 func (m Model) hiddenListedThreadCount() int {
@@ -782,18 +743,8 @@ func (m Model) hiddenListedThreadCount() int {
 		return 0
 	}
 	hidden := m.hiddenThreadIDs()
-	if len(hidden) == 0 {
-		return 0
-	}
-	threads := m.triageOrderedThreads(m.showArchived)
-	if m.searchProject {
-		activeProject := m.activeProjectID()
-		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
-			return t.ProjectID != activeProject
-		})
-	}
 	count := 0
-	for _, t := range threads {
+	for _, t := range m.triageThreads() {
 		if _, ok := hidden[t.ID]; ok {
 			count++
 		}
@@ -859,10 +810,7 @@ func (m Model) openEditTags(id domain.ThreadID) (Model, tea.Cmd) {
 			if err != nil {
 				return m, m.setToast(toastError, formatError(err))
 			}
-			if len(m.dialogs) > 0 && m.dialogs[len(m.dialogs)-1].Title() == "Thread actions" {
-				m = m.popDialog()
-			}
-			return m, m.updateThreadTagsCmd(id, tags)
+			return m.popThreadActions(), m.updateThreadTagsCmd(id, tags)
 		}
 	})
 	return m.pushDialog(form), cmd
@@ -890,9 +838,7 @@ func (m Model) openHiddenTagsFilter() (Model, tea.Cmd) {
 					Intent:      func(m Model) (Model, tea.Cmd) { return m.setHiddenTags(nil) },
 				})
 			}
-			allShells := make([]domain.ThreadShell, 0, len(m.threads)+len(m.archivedThreads))
-			allShells = append(allShells, m.threads...)
-			allShells = append(allShells, m.archivedThreads...)
+			allShells := m.allThreadShells()
 			for _, tag := range known {
 				tagName := tag
 				hidden := slices.Contains(m.hiddenTags, tagName)
@@ -1017,20 +963,30 @@ func (m Model) appendThreadEntries(items []dialog.Item[intent], entries []thread
 	return items
 }
 
-func (m Model) threadItems() []dialog.Item[intent] {
+func (m Model) triageThreads() []domain.ThreadShell {
 	threads := m.triageOrderedThreads(m.showArchived)
-	if hidden := m.hiddenThreadIDs(); len(hidden) > 0 {
-		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
-			_, ok := hidden[t.ID]
-			return ok
-		})
-	}
 	if m.searchProject {
 		activeProject := m.activeProjectID()
 		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
 			return t.ProjectID != activeProject
 		})
 	}
+	return threads
+}
+
+func (m Model) visibleTriageThreads() []domain.ThreadShell {
+	threads := m.triageThreads()
+	if hidden := m.hiddenThreadIDs(); len(hidden) > 0 {
+		threads = slices.DeleteFunc(threads, func(t domain.ThreadShell) bool {
+			_, ok := hidden[t.ID]
+			return ok
+		})
+	}
+	return threads
+}
+
+func (m Model) threadItems() []dialog.Item[intent] {
+	threads := m.visibleTriageThreads()
 	var snoozed []dialog.Item[intent]
 	now := m.now()
 	for _, thread := range threads {

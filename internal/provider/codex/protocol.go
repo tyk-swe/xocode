@@ -377,7 +377,6 @@ type ThreadItem struct {
 	CWD               string                      `json:"cwd,omitempty"`
 	AggregatedOutput  string                      `json:"aggregatedOutput,omitempty"`
 	ExitCode          *int                        `json:"exitCode,omitempty"`
-	DurationMS        *int64                      `json:"durationMs,omitempty"`
 	Changes           []FileUpdateChange          `json:"changes,omitempty"`
 	Server            string                      `json:"server,omitempty"`
 	Tool              string                      `json:"tool,omitempty"`
@@ -386,7 +385,6 @@ type ThreadItem struct {
 	Result            json.RawMessage             `json:"result,omitempty"`
 	Error             *McpToolCallError           `json:"error,omitempty"`
 	ContentItems      json.RawMessage             `json:"contentItems,omitempty"`
-	Success           *bool                       `json:"success,omitempty"`
 	CommandActions    []CommandAction             `json:"commandActions,omitempty"`
 	Phase             string                      `json:"phase,omitempty"`
 	Kind              string                      `json:"kind,omitempty"`
@@ -397,7 +395,6 @@ type ThreadItem struct {
 	ReceiverThreadIDs []string                    `json:"receiverThreadIds,omitempty"`
 	AgentsStates      map[string]CollabAgentState `json:"agentsStates,omitempty"`
 	Query             string                      `json:"query,omitempty"`
-	Action            json.RawMessage             `json:"action,omitempty"`
 	Results           json.RawMessage             `json:"results,omitempty"`
 	Path              string                      `json:"path,omitempty"`
 	SavedPath         string                      `json:"savedPath,omitempty"`
@@ -423,12 +420,10 @@ type ItemNotification struct {
 }
 
 type TextDeltaNotification struct {
-	ThreadID     string `json:"threadId"`
-	TurnID       string `json:"turnId"`
-	ItemID       string `json:"itemId"`
-	Delta        string `json:"delta"`
-	SummaryIndex int    `json:"summaryIndex,omitempty"`
-	ContentIndex int    `json:"contentIndex,omitempty"`
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
+	ItemID   string `json:"itemId"`
+	Delta    string `json:"delta"`
 }
 
 type TurnPlanStep struct {
@@ -453,7 +448,6 @@ type TokenUsageCounts struct {
 
 type ThreadTokenUsage struct {
 	Last               TokenUsageCounts `json:"last"`
-	Total              TokenUsageCounts `json:"total"`
 	ModelContextWindow *int64           `json:"modelContextWindow,omitempty"`
 }
 

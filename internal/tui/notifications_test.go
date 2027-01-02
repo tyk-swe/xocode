@@ -259,7 +259,7 @@ func TestNotificationsStartupHydrationAndFocusGating(t *testing.T) {
 
 	m, _ = updateModel(t, m, tea.FocusMsg{})
 	run4 := domain.RunID("run_4")
-	m, raw = updateModel(t, m, backendEventMsg{
+	_, raw = updateModel(t, m, backendEventMsg{
 		ok: true,
 		event: Event{
 			Type: EventShellUpdated,

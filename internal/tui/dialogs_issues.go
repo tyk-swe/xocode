@@ -226,10 +226,6 @@ func buildIssueUpdate(in forge.IssueRequest, baseline *forge.IssueItem) forge.Up
 	return update
 }
 
-func (m Model) editIssue(req forge.IssueRequest, states []string) (Model, tea.Cmd) {
-	return m.editIssueWithBaseline(req, states, nil)
-}
-
 func (m Model) editIssueWithBaseline(req forge.IssueRequest, states []string, baseline *forge.IssueItem) (Model, tea.Cmd) {
 	body := func(next forge.IssueRequest) (Model, tea.Cmd) {
 		return m.editBody("Issue "+next.Action, next.Body, func(text string) intent {
@@ -286,10 +282,6 @@ func (m Model) editIssueWithBaseline(req forge.IssueRequest, states []string, ba
 	return m.confirmIssueWithBaseline(req, states, baseline)
 }
 
-func (m Model) confirmIssue(req forge.IssueRequest, states []string) (Model, tea.Cmd) {
-	return m.confirmIssueWithBaseline(req, states, nil)
-}
-
 func (m Model) confirmIssueWithBaseline(req forge.IssueRequest, states []string, baseline *forge.IssueItem) (Model, tea.Cmd) {
 	title := req.Action + " issue"
 	if req.Internal {
@@ -334,7 +326,7 @@ func (m Model) confirmIssueWithBaseline(req forge.IssueRequest, states []string,
 			submitting: true,
 			run:        func(ctx context.Context, b Backend) (forge.IssueResult, error) { return b.Issue(ctx, req) },
 			onSuccessUI: func(m Model, r forge.IssueResult) (Model, tea.Cmd) {
-				return m.details(title, formatIssueResult(req, r)), nil
+				return m.details(title, formatIssueResult(r)), nil
 			},
 			onFailureUI: func(m Model, _ forge.IssueResult, err error) (Model, tea.Cmd) {
 				return m.submissionFailed(err, func(m Model) (Model, tea.Cmd) { return m.editIssueWithBaseline(req, states, baseline) })

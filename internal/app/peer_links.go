@@ -1042,7 +1042,7 @@ func (a *App) probeStoredPeerLink(ctx context.Context, link domain.PeerLink) (do
 	token, err := a.loadPeerToken(ctx, link)
 	if err != nil {
 		now := time.Now().UTC()
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+		a.markPeerUnreachable(ctx, link.Name, err.Error(), now)
 		link.Status = domain.PeerLinkStatusUnreachable
 		link.LastProbedAt = &now
 		link.LastError = err.Error()
@@ -1059,7 +1059,7 @@ func (a *App) probeStoredPeerLink(ctx context.Context, link domain.PeerLink) (do
 		}
 	}
 	if probeErr != nil {
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
+		a.markPeerUnreachable(ctx, link.Name, probeErr.Error(), now)
 		link.Status = domain.PeerLinkStatusUnreachable
 		link.LastProbedAt = &now
 		link.LastError = probeErr.Error()
@@ -1095,7 +1095,7 @@ func (a *App) probeSSHPeerLink(ctx context.Context, link domain.PeerLink) (domai
 	now := time.Now().UTC()
 	info, probeErr := a.probeSSHPeerInfo(ctx, link)
 	if probeErr != nil {
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
+		a.markPeerUnreachable(ctx, link.Name, probeErr.Error(), now)
 		link.Status = domain.PeerLinkStatusUnreachable
 		link.LastProbedAt = &now
 		link.LastError = probeErr.Error()
@@ -1206,6 +1206,17 @@ func (a *App) revokeRemotePeerToken(ctx context.Context, link domain.PeerLink, t
 	return false, fmt.Errorf("revoke remote token failed (%s)", strings.Join(errs, "; "))
 }
 
+func (a *App) markPeerUnreachable(ctx context.Context, name string, msg string, at time.Time) {
+	_ = a.store.PeerLinks().UpdateProbeState(ctx, name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, at, msg)
+}
+
+func (a *App) markPeerProbableConnected(ctx context.Context, link domain.PeerLink, activeURL string, info PeerInfo) {
+	_ = a.store.PeerLinks().UpdateProbeState(
+		ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, activeURL, info.GrantedScope, info.TokenID,
+		domain.PeerLinkStatusConnected, time.Now().UTC(), "",
+	)
+}
+
 func (a *App) loadPeerToken(ctx context.Context, link domain.PeerLink) (string, error) {
 	if a.secrets == nil {
 		return "", fmt.Errorf("secret store is unavailable")
@@ -1232,15 +1243,11 @@ func (a *App) resolveReachablePeerURL(ctx context.Context, link domain.PeerLink,
 		return link.ActiveURL, nil
 	}
 	activeURL, info, err := a.probeCandidateURLs(ctx, urls, token, link.TLSFingerprint, link.InsecureSkipVerify)
-	now := time.Now().UTC()
 	if err != nil {
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+		a.markPeerUnreachable(ctx, link.Name, err.Error(), time.Now().UTC())
 		return "", err
 	}
-	_ = a.store.PeerLinks().UpdateProbeState(
-		ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, activeURL, info.GrantedScope, info.TokenID,
-		domain.PeerLinkStatusConnected, now, "",
-	)
+	a.markPeerProbableConnected(ctx, link, activeURL, info)
 	return activeURL, nil
 }
 
@@ -1302,8 +1309,7 @@ func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (
 			}
 		}
 		if ctx.Err() == nil {
-			now := time.Now().UTC()
-			_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, callErr.Error())
+			a.markPeerUnreachable(ctx, link.Name, callErr.Error(), time.Now().UTC())
 		}
 		return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, callErr)
 	}
@@ -1311,15 +1317,11 @@ func (a *App) ForwardMCPTool(ctx context.Context, req domain.PeerMCPCallInput) (
 		return domain.PeerMCPCallResult{}, callErr
 	}
 	fallbackURL, info, probeErr := a.probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
-	now := time.Now().UTC()
 	if probeErr != nil {
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, probeErr.Error())
+		a.markPeerUnreachable(ctx, link.Name, probeErr.Error(), time.Now().UTC())
 		return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, probeErr)
 	}
-	_ = a.store.PeerLinks().UpdateProbeState(
-		ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, fallbackURL, info.GrantedScope, info.TokenID,
-		domain.PeerLinkStatusConnected, now, "",
-	)
+	a.markPeerProbableConnected(ctx, link, fallbackURL, info)
 	res, _, retryErr := callPeerRPC[domain.PeerMCPCallInput, domain.PeerMCPCallResult](ctx, hc, fallbackURL, token, "PeerMCPCall", callInput)
 	if retryErr != nil {
 		return domain.PeerMCPCallResult{}, retryErr
@@ -1332,8 +1334,7 @@ func (a *App) forwardMCPToolSSH(ctx context.Context, link domain.PeerLink, req d
 
 	baseURL, token, release, err := a.sshTunnels.Acquire(ctx, link)
 	if err != nil {
-		now := time.Now().UTC()
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+		a.markPeerUnreachable(ctx, link.Name, err.Error(), time.Now().UTC())
 		return domain.PeerMCPCallResult{}, fmt.Errorf("connect to peer %q: %w", link.Name, err)
 	}
 	defer release()
@@ -1351,15 +1352,13 @@ func (a *App) forwardMCPToolSSH(ctx context.Context, link domain.PeerLink, req d
 	a.sshTunnels.Invalidate(link.Name)
 	baseURL, token, retryRelease, err := a.sshTunnels.Acquire(ctx, link)
 	if err != nil {
-		now := time.Now().UTC()
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+		a.markPeerUnreachable(ctx, link.Name, err.Error(), time.Now().UTC())
 		return domain.PeerMCPCallResult{}, fmt.Errorf("forward MCP tool %q to peer %q: %w", req.ToolName, link.Name, err)
 	}
 	defer retryRelease()
 	res, _, retryErr := callPeerRPC[domain.PeerMCPCallInput, domain.PeerMCPCallResult](ctx, hc, baseURL, token, "PeerMCPCall", callInput)
 	if retryErr != nil {
-		now := time.Now().UTC()
-		_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, retryErr.Error())
+		a.markPeerUnreachable(ctx, link.Name, retryErr.Error(), time.Now().UTC())
 		return domain.PeerMCPCallResult{}, retryErr
 	}
 	return res, nil
@@ -1430,11 +1429,7 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath, requiredSc
 		if len(remaining) > 0 && (isDialTransportError(err) || domain.IsIdempotentPeerRead(subPath)) {
 			fallbackURL, info, probeErr := a.probeCandidateURLs(ctx, remaining, token, link.TLSFingerprint, link.InsecureSkipVerify)
 			if probeErr == nil {
-				now := time.Now().UTC()
-				_ = a.store.PeerLinks().UpdateProbeState(
-					ctx, link.Name, info.EnvironmentID, info.EnvironmentLabel, fallbackURL, info.GrantedScope, info.TokenID,
-					domain.PeerLinkStatusConnected, now, "",
-				)
+				a.markPeerProbableConnected(ctx, link, fallbackURL, info)
 				resp, err = doProxy(fallbackURL)
 			}
 		} else if ctx.Err() == nil && isTransientPeerTransportError(err) && (isDialTransportError(err) || domain.IsIdempotentPeerRead(subPath)) {
@@ -1454,12 +1449,10 @@ func (a *App) ProxyPeerHTTP(ctx context.Context, identifier, subPath, requiredSc
 				}
 			}
 			if err != nil && ctx.Err() == nil {
-				now := time.Now().UTC()
-				_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+				a.markPeerUnreachable(ctx, link.Name, err.Error(), time.Now().UTC())
 			}
 		} else if ctx.Err() == nil {
-			now := time.Now().UTC()
-			_ = a.store.PeerLinks().UpdateProbeState(ctx, link.Name, "", "", "", "", "", domain.PeerLinkStatusUnreachable, now, err.Error())
+			a.markPeerUnreachable(ctx, link.Name, err.Error(), time.Now().UTC())
 		}
 	}
 	if err != nil {
