@@ -58,6 +58,19 @@ func (p cwdProvider) Probe(ctx context.Context) provider.ProbeResult {
 	return p.Adapter.Probe(ctx)
 }
 
+func reservePort(tb testing.TB) int {
+	tb.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	check.NoError(tb, err, "reserve port")
+	port := ln.Addr().(*net.TCPAddr).Port
+	check.NoError(tb, ln.Close(), "close port probe")
+	return port
+}
+
+func serverBaseURL(ep rpc.Endpoint) string {
+	return ep.EffectiveScheme() + "://" + ep.DialAddr()
+}
+
 func TestMain(m *testing.M) {
 	if len(os.Args) != 4 || os.Args[1] != "--home" || os.Args[3] != "serve" {
 		os.Exit(m.Run())

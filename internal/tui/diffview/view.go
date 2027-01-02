@@ -75,7 +75,7 @@ type View struct {
 	listHidden     bool
 	listAutoHidden bool
 	searchQuery    string
-	matches        []searchMatch
+	matches        []lineKey
 	matchIndex     int
 	lineRows       map[lineKey]int
 	rows           []bodyRow
@@ -92,15 +92,28 @@ func (v View) Split() bool {
 }
 
 func (v View) CanSplit() bool {
-	return v.width >= splitMinWidth
+	return v.width >= SplitMinWidth
 }
 
 func (v View) EffectiveSplit() bool {
-	return v.split && v.bodyWidth() >= splitMinWidth
+	return v.split && v.bodyWidth() >= SplitMinWidth
 }
 
 func (v View) HasSearch() bool {
 	return v.searchQuery != ""
+}
+
+func (v View) refreshMatches() View {
+	if v.searchQuery == "" {
+		return v
+	}
+	v.matches = v.findMatches(v.searchQuery)
+	if len(v.matches) == 0 {
+		v.matchIndex = -1
+	} else if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
+		v.matchIndex = 0
+	}
+	return v
 }
 
 func (v View) ToggleSplit() (View, SplitToggleResult) {
@@ -118,7 +131,7 @@ func (v View) ToggleSplit() (View, SplitToggleResult) {
 	}
 	v.split = true
 	result := SplitToggled
-	if v.bodyWidth() < splitMinWidth && !v.listHidden {
+	if v.bodyWidth() < SplitMinWidth && !v.listHidden {
 		v.listHidden = true
 		v.listAutoHidden = true
 		result = SplitAutoHidList
@@ -177,15 +190,7 @@ func (v View) WithFiles(files []File) View {
 
 	v.files = reconciled
 	v.selected = max(slices.IndexFunc(v.files, func(file File) bool { return file.Path == selectedPath }), 0)
-	if v.searchQuery != "" {
-		v.matches = v.findMatches(v.searchQuery)
-		if len(v.matches) == 0 {
-			v.matchIndex = -1
-		} else if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
-			v.matchIndex = 0
-		}
-	}
-	v = v.layout()
+	v = v.refreshMatches().layout()
 
 	newCursor := -1
 	if hasCursor && oldCursor >= 0 && cursorFilePath != "" {
@@ -348,6 +353,15 @@ func (v View) Click(x, y int) View {
 	return v
 }
 
+func (v View) scrollListToSelected() View {
+	if v.selected < v.listOffset {
+		v.listOffset = v.selected
+	} else if v.height > 0 && v.selected >= v.listOffset+v.height {
+		v.listOffset = v.selected - v.height + 1
+	}
+	return v
+}
+
 func (v View) selectedPath() string {
 	if v.selected >= len(v.files) {
 		return ""
@@ -363,11 +377,7 @@ func (v View) selectFile(i int) View {
 		return v
 	}
 	v.selected = min(max(i, 0), len(v.files)-1)
-	if v.selected < v.listOffset {
-		v.listOffset = v.selected
-	} else if v.height > 0 && v.selected >= v.listOffset+v.height {
-		v.listOffset = v.selected - v.height + 1
-	}
+	v = v.scrollListToSelected()
 	if v.single {
 		v.offset = 0
 		return v.layout()
@@ -668,16 +678,7 @@ func (v View) applyExpandedFileHunks(fileIdx int, file File, nextHunks []Hunk) V
 	nextFiles[fileIdx] = file
 	v.files = nextFiles
 
-	if v.searchQuery != "" {
-		v.matches = v.findMatches(v.searchQuery)
-		if len(v.matches) == 0 {
-			v.matchIndex = -1
-		} else if v.matchIndex < 0 || v.matchIndex >= len(v.matches) {
-			v.matchIndex = 0
-		}
-	}
-
-	v = v.layout()
+	v = v.refreshMatches().layout()
 
 	newCursor := -1
 	if hasCursor && oldCursor >= 0 {

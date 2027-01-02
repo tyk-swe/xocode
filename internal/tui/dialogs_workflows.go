@@ -163,11 +163,8 @@ func (m Model) openWorkflow(id domain.WorkflowRunID) Model {
 
 func (m Model) openWorkflowAsk(id domain.WorkflowRunID) (Model, tea.Cmd) {
 	title := "Workflow question"
-	workflow, ok := m.findWorkflow(id)
-	if ok {
+	if workflow, ok := m.findWorkflow(id); ok {
 		title = oneLine(workflowName(workflow))
-	}
-	if ok {
 		if ask := pendingAsk(workflow); ask != nil && len(ask.Choices) == 0 {
 			return m.openWorkflowAskFreeText(workflow, *ask)
 		}
@@ -298,12 +295,6 @@ func (m Model) openSubagents() (Model, tea.Cmd) {
 func (m Model) hasVisibleSubagents() bool {
 	if m.activeProj == nil || len(m.activeProj.Subagents) == 0 {
 		return false
-	}
-	if !slices.ContainsFunc(m.activeProj.Runs, func(r domain.Run) bool { return r.Hidden() }) {
-		return true
-	}
-	if slices.ContainsFunc(m.activeProj.Subagents, func(agent domain.Subagent) bool { return agent.RunID == nil }) {
-		return true
 	}
 	hidden := domain.HiddenRuns(m.activeProj.Runs)
 	return slices.ContainsFunc(m.activeProj.Subagents, func(agent domain.Subagent) bool { return !hidden(agent.RunID) })

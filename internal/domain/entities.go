@@ -6,8 +6,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 type RepoScriptTrust struct {
@@ -200,13 +198,6 @@ func NormalizeThreadGroupTitle(title string) string {
 		return "Thread group"
 	}
 	return normalized
-}
-
-func NewThreadGroup(title string) ThreadGroup {
-	return ThreadGroup{
-		ID:    uuid.NewString(),
-		Title: NormalizeThreadGroupTitle(title),
-	}
 }
 
 func CanShareThreadGroup(thread AppThread) bool {

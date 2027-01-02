@@ -121,17 +121,6 @@ func (m Model) FocusFindInput() Model {
 	return m.scrollTo(m.offset)
 }
 
-func (m Model) SetFindQuery(query string) Model {
-	if !m.find.open {
-		return m.OpenFind(query)
-	}
-	m.find.query = query
-	m.find.input.SetValue(query)
-	m.find.input.CursorEnd()
-	m = m.recomputeFindMatches("", 0, true)
-	return m.revealActiveMatch()
-}
-
 func (m Model) CloseFind() Model {
 	if !m.find.open {
 		return m
@@ -196,21 +185,17 @@ func (m Model) HandleFindKey(msg tea.KeyPressMsg) (Model, tea.Cmd, bool) {
 		return m.PrevMatch(), nil, true
 	}
 
-	prev := m.find.input.Value()
-	var cmd tea.Cmd
-	m.find.input, cmd = m.find.input.Update(msg)
-	if value := m.find.input.Value(); value != prev {
-		m.find.query = value
-		m = m.recomputeFindMatches("", 0, true)
-		m = m.revealActiveMatch()
-	}
-	return m, cmd, true
+	return m.updateFindInput(msg)
 }
 
 func (m Model) HandleFindPaste(msg tea.PasteMsg) (Model, tea.Cmd, bool) {
 	if !m.find.open || !m.find.editing {
 		return m, nil, false
 	}
+	return m.updateFindInput(msg)
+}
+
+func (m Model) updateFindInput(msg tea.Msg) (Model, tea.Cmd, bool) {
 	prev := m.find.input.Value()
 	var cmd tea.Cmd
 	m.find.input, cmd = m.find.input.Update(msg)
@@ -447,7 +432,7 @@ func (m Model) revealActiveMatch() Model {
 		}
 		toggled[match.entryKey] = true
 		m.toggled = toggled
-		m = m.layoutSpans(false)
+		m = m.layoutSpans()
 		m = m.recomputeFindMatches(anchorKey, anchorOcc, true)
 		if len(m.find.matches) == 0 || m.find.active < 0 || m.find.active >= len(m.find.matches) {
 			return m.scrollTo(m.offset)

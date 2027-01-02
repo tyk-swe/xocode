@@ -347,13 +347,7 @@ func (s *Server) Serve(backend Backend) error {
 	}
 	s.hooks.configure(baseURL, wfStore)
 
-	internalMCP := newSharedToolServer(backend, catalog, s.exposure, s.uploads, s.hooks, s.approvals, false)
-	internalTools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-		if _, ok := r.Context().Value(callerKey{}).(InvocationScope); !ok {
-			return nil
-		}
-		return internalMCP
-	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	internalTools := statelessHandler(newSharedToolServer(backend, catalog, s.exposure, s.uploads, s.hooks, s.approvals, false))
 
 	sameOrigin := http.NewCrossOriginProtection()
 	mux := http.NewServeMux()
@@ -377,13 +371,7 @@ func (s *Server) Serve(backend Backend) error {
 		hub = newEventHub(backend, s.cfg.EventLeaseDuration, s.cfg.AllowLocalWebhooks, s.cfg.WebhookHTTPClient)
 		hub.start()
 
-		externalMCP := newSharedToolServer(backend, catalog, s.exposure, s.uploads, s.hooks, s.approvals, true)
-		externalTools := mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
-			if _, ok := r.Context().Value(callerKey{}).(InvocationScope); !ok {
-				return nil
-			}
-			return externalMCP
-		}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+		externalTools := statelessHandler(newSharedToolServer(backend, catalog, s.exposure, s.uploads, s.hooks, s.approvals, true))
 
 		extMux := http.NewServeMux()
 		extMux.Handle(endpointPath, sameOrigin.Handler(s.authenticatedExternal(externalTools)))
@@ -428,6 +416,15 @@ func (s *Server) Serve(backend Backend) error {
 		go func() { _ = externalServer.Serve(externalListener) }()
 	}
 	return nil
+}
+
+func statelessHandler(server *mcp.Server) http.Handler {
+	return mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		if _, ok := r.Context().Value(callerKey{}).(InvocationScope); !ok {
+			return nil
+		}
+		return server
+	}, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
 }
 
 func formatExternalEndpointURL(addr net.Addr) string {
@@ -763,48 +760,36 @@ func (s *Server) authenticatedExternal(next http.Handler) http.Handler {
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.mu.Lock()
-	server := s.http
-	external := s.external
-	hub := s.events
-	configDir := s.configDir
-	stopSweep := s.stopSweep
-	s.http, s.external, s.events, s.url, s.externalURL, s.configDir, s.stopSweep = nil, nil, nil, "", "", "", nil
-	clear(s.callers)
-	s.mu.Unlock()
-	if stopSweep != nil {
-		close(stopSweep)
-	}
-	if hub != nil {
-		hub.close()
-	}
-	s.uploads.clear()
-	s.hooks.clear()
-	s.approvals.clear()
-	if configDir != "" {
-		_ = os.RemoveAll(configDir)
-	}
+	servers := s.teardown()
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var errs []error
-	if server != nil {
+	for _, server := range servers {
 		if err := server.Shutdown(ctx); err != nil {
 			errs = append(errs, err, server.Close())
-		}
-	}
-	if external != nil {
-		if err := external.Shutdown(ctx); err != nil {
-			errs = append(errs, err, external.Close())
 		}
 	}
 	return errors.Join(errs...)
 }
 
 func (s *Server) Close() error {
+	var errs []error
+	for _, server := range s.teardown() {
+		errs = append(errs, server.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) teardown() []*http.Server {
 	s.mu.Lock()
-	server := s.http
-	external := s.external
+	servers := []*http.Server{}
+	if s.http != nil {
+		servers = append(servers, s.http)
+	}
+	if s.external != nil {
+		servers = append(servers, s.external)
+	}
 	hub := s.events
 	configDir := s.configDir
 	stopSweep := s.stopSweep
@@ -823,12 +808,5 @@ func (s *Server) Close() error {
 	if configDir != "" {
 		_ = os.RemoveAll(configDir)
 	}
-	var errs []error
-	if server != nil {
-		errs = append(errs, server.Close())
-	}
-	if external != nil {
-		errs = append(errs, external.Close())
-	}
-	return errors.Join(errs...)
+	return servers
 }

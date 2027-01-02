@@ -42,6 +42,16 @@ func assertBalancedCSI(t *testing.T, s string) {
 	}
 }
 
+func assertLinesWithinWidth(t *testing.T, out string, maxWidth int) {
+	t.Helper()
+	for i, line := range strings.Split(out, "\n") {
+		if gotW := ansi.StringWidth(line); gotW > maxWidth {
+			t.Fatalf("line %d exceeded width %d (%d): %q", i, maxWidth, gotW, line)
+		}
+		assertBalancedCSI(t, line)
+	}
+}
+
 func TestWrapTextPreserveIndent(t *testing.T) {
 	t.Parallel()
 	input := "    indented paragraph with multiple words that must wrap cleanly across lines\n" +
@@ -149,12 +159,7 @@ func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 				t.Fatalf("expected raw markdown delimiter %q to be stripped; got:\n%s", rawSyntax, plain)
 			}
 		}
-		for i, line := range strings.Split(out, "\n") {
-			if gotW := ansi.StringWidth(line); gotW > 48 {
-				t.Fatalf("line %d exceeded width 48 (%d): %q", i, gotW, line)
-			}
-			assertBalancedCSI(t, line)
-		}
+		assertLinesWithinWidth(t, out, 48)
 	})
 
 	t.Run("fenced code block wraps long lines without truncation", func(t *testing.T) {
@@ -176,12 +181,7 @@ func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 		if rejoinedCode.String() != longCode {
 			t.Fatalf("expected lossless wrapped code %q, got %q\nfull output:\n%s", longCode, rejoinedCode.String(), plain)
 		}
-		for i, line := range strings.Split(out, "\n") {
-			if gotW := ansi.StringWidth(line); gotW > 34 {
-				t.Fatalf("code block line %d exceeded width 34 (%d): %q", i, gotW, line)
-			}
-			assertBalancedCSI(t, line)
-		}
+		assertLinesWithinWidth(t, out, 34)
 	})
 
 	t.Run("tables size to maxWidth and preserve pipes inside inline code", func(t *testing.T) {
@@ -203,12 +203,7 @@ func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 					}
 				}
 			}
-			for i, line := range strings.Split(out, "\n") {
-				if gotW := ansi.StringWidth(line); gotW > maxW {
-					t.Fatalf("width=%d line %d exceeded limit (%d): %q", maxW, i, gotW, line)
-				}
-				assertBalancedCSI(t, line)
-			}
+			assertLinesWithinWidth(t, out, maxW)
 		}
 
 		wrappedNarrow := ansi.Strip(renderer.Render("| File |\n| --- |\n| `render.go` |", 4))
@@ -257,12 +252,7 @@ func TestRenderMarkdownConstructsAndWidthInvariant(t *testing.T) {
 			if strings.TrimSpace(ansi.Strip(out)) == "" {
 				t.Fatalf("width=%d: expected non-empty output", maxW)
 			}
-			for i, line := range strings.Split(out, "\n") {
-				if gotW := ansi.StringWidth(line); gotW > maxW {
-					t.Fatalf("width=%d line %d exceeded limit (%d): %q", maxW, i, gotW, line)
-				}
-				assertBalancedCSI(t, line)
-			}
+			assertLinesWithinWidth(t, out, maxW)
 		}
 
 	})

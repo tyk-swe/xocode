@@ -136,7 +136,7 @@ type toolkitBuilder struct {
 }
 
 func addTool[In, Out any](b *toolkitBuilder, name string, fn func(*toolkitBuilder, context.Context, In) (Out, error), enabled toolEnableFunc, annotations *mcp.ToolAnnotations, description string) {
-	addTypedTool(b, &mcp.Tool{Name: name, Description: description, Annotations: annotations}, enabled, fn)
+	addTypedToolWithApproval(b, &mcp.Tool{Name: name, Description: description, Annotations: annotations}, enabled, false, fn)
 }
 
 func addTypedTool[In, Out any](
@@ -173,43 +173,33 @@ func addTypedToolWithApproval[In, Out any](
 	call := func(b *toolkitBuilder, ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		rawArgs := req.Params.Arguments
 		if tool.Name != "xo_peer_link_remove" {
-			if targetEnvID, strippedArgs, hasEnvID, parseErr := extractEnvironmentID(rawArgs); parseErr != nil {
-				res := errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, parseErr))
-				recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
-				return res, nil
-			} else if hasEnvID && targetEnvID != "" {
-				if targetEnvID != string(b.localEnvironmentID()) {
-					res, err := b.forwardToolCall(ctx, catalog.tools[toolIdx], targetEnvID, strippedArgs)
-					recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
-					return res, err
-				}
-				rawArgs = strippedArgs
+			stripped, targetEnvID, parseErr := forwardedEnvironment(rawArgs, b.localEnvironmentID())
+			if parseErr != nil {
+				return failedToolResult(b.scope.outputs, tool.Name, rawArgs, failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, parseErr)), nil
 			}
+			if targetEnvID != "" {
+				res := b.forwardToolCall(ctx, catalog.tools[toolIdx], targetEnvID, stripped)
+				recordToolResult(b.scope.outputs, tool.Name, rawArgs, res)
+				return res, nil
+			}
+			rawArgs = stripped
 		}
 		in, err := decodeArguments[In](tool.Name, contract, rawArgs)
 		if err != nil {
-			res := errorToolResult(failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err))
-			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
-			return res, nil
+			return failedToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, failf(ErrCodeInvalidRequest, "%s: %v", tool.Name, err)), nil
 		}
 		if !skipApproval {
 			if err := b.requireToolApproval(ctx, &declared, rawArgs); err != nil {
-				res := errorToolResult(err)
-				recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
-				return res, nil
+				return failedToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, err), nil
 			}
 		}
 		out, err := fn(b, ctx, in)
 		if err != nil {
-			res := errorToolResult(err)
-			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
-			return res, nil
+			return failedToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, err), nil
 		}
 		encoded, err := json.Marshal(out)
 		if err != nil {
-			res := errorToolResult(err)
-			recordToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, res)
-			return res, nil
+			return failedToolResult(b.scope.outputs, tool.Name, req.Params.Arguments, err), nil
 		}
 		res := &mcp.CallToolResult{
 			Content:           []mcp.Content{&mcp.TextContent{Text: string(encoded)}},
@@ -219,6 +209,12 @@ func addTypedToolWithApproval[In, Out any](
 		return res, nil
 	}
 	b.tools = append(b.tools, registeredTool{Tool: &declared, enabled: enabled, call: call})
+}
+
+func failedToolResult(outputs *provider.ToolOutputCache, toolName string, rawArgs json.RawMessage, err error) *mcp.CallToolResult {
+	res := errorToolResult(err)
+	recordToolResult(outputs, toolName, rawArgs, res)
+	return res
 }
 
 func recordToolResult(cache *provider.ToolOutputCache, toolName string, rawArgs json.RawMessage, res *mcp.CallToolResult) {
@@ -353,6 +349,21 @@ func (input *toolCallInput) UnmarshalJSON(raw []byte) error {
 	return domain.UnmarshalWithNumbers(raw, (*fields)(input))
 }
 
+func scopeFrom(ctx context.Context) InvocationScope {
+	scope, _ := ctx.Value(callerKey{}).(InvocationScope)
+	return scope
+}
+
+func sharedToolkit(backend Backend, scope InvocationScope, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache) *toolkitBuilder {
+	return &toolkitBuilder{
+		backend:   backend,
+		scope:     scope,
+		uploads:   uploads,
+		hooks:     hooks,
+		approvals: approvals,
+	}
+}
+
 func newSharedToolServer(backend Backend, catalog *toolCatalog, exposure *exposureTracker, uploads *uploadStore, hooks *hookStore, approvals *sessionApprovalCache, external bool) *mcp.Server {
 	serverOpts := &mcp.ServerOptions{
 		Instructions: instructions,
@@ -374,7 +385,7 @@ func newSharedToolServer(backend Backend, catalog *toolCatalog, exposure *exposu
 		Description: "Find xocode tools you do not have yet. If tool_call is available, pass it the returned tool's name and your arguments. Otherwise search loads the tools so you can call them by name.",
 		Annotations: readOnlyAnnotations(),
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in toolSearchInput) (*mcp.CallToolResult, toolSearchOutput, error) {
-		scope, _ := ctx.Value(callerKey{}).(InvocationScope)
+		scope := scopeFrom(ctx)
 		found := exposure.search(exposureSessionKey(scope), in.Query, scope.ExposureMode, catalog.searchable(scope, backend))
 		return nil, toolSearchOutput{Tools: found}, nil
 	})
@@ -384,42 +395,25 @@ func newSharedToolServer(backend Backend, catalog *toolCatalog, exposure *exposu
 		Description: "Run a deferred xocode tool by name with its JSON arguments.",
 		Annotations: openWorldAnnotations(false, true),
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in toolCallInput) (*mcp.CallToolResult, any, error) {
-		scope, _ := ctx.Value(callerKey{}).(InvocationScope)
+		scope := scopeFrom(ctx)
 		if in.Name == ToolSearchName || in.Name == ToolCallName {
-			res := errorToolResult(failf(ErrCodeInvalidRequest, "call %s directly instead of through %s", in.Name, ToolCallName))
-			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
-			return res, nil, nil
+			return failedToolResult(scope.outputs, ToolCallName, req.Params.Arguments, failf(ErrCodeInvalidRequest, "call %s directly instead of through %s", in.Name, ToolCallName)), nil, nil
 		}
 		reg, ok := catalog.byName[in.Name]
 		if !ok {
-			res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
-			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
-			return res, nil, nil
+			return failedToolResult(scope.outputs, ToolCallName, req.Params.Arguments, failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name)), nil, nil
 		}
 		if denyErr := scope.allowsTool(reg); denyErr != nil {
-			res := errorToolResult(denyErr)
-			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
-			return res, nil, nil
+			return failedToolResult(scope.outputs, ToolCallName, req.Params.Arguments, denyErr), nil, nil
 		}
 		if !reg.isEnabled(scope, backend) {
-			res := errorToolResult(failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name))
-			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
-			return res, nil, nil
+			return failedToolResult(scope.outputs, ToolCallName, req.Params.Arguments, failf(ErrCodeCapabilityDenied, "tool %q is not available", in.Name)), nil, nil
 		}
 		rawArgs, err := json.Marshal(in.Arguments)
 		if err != nil {
-			res := errorToolResult(failf(ErrCodeInvalidRequest, "invalid arguments: %v", err))
-			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
-			return res, nil, nil
+			return failedToolResult(scope.outputs, ToolCallName, req.Params.Arguments, failf(ErrCodeInvalidRequest, "invalid arguments: %v", err)), nil, nil
 		}
-		b := &toolkitBuilder{
-			backend:   backend,
-			scope:     scope,
-			uploads:   uploads,
-			hooks:     hooks,
-			approvals: approvals,
-		}
-		res, err := reg.call(b, ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: in.Name, Arguments: rawArgs}})
+		res, err := reg.call(sharedToolkit(backend, scope, uploads, hooks, approvals), ctx, &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: in.Name, Arguments: rawArgs}})
 		if err == nil {
 			recordToolResult(scope.outputs, ToolCallName, req.Params.Arguments, res)
 		}
@@ -427,17 +421,9 @@ func newSharedToolServer(backend Backend, catalog *toolCatalog, exposure *exposu
 	})
 
 	for _, t := range catalog.tools {
-		tool := t
-		server.AddTool(tool.Tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			scope, _ := ctx.Value(callerKey{}).(InvocationScope)
-			b := &toolkitBuilder{
-				backend:   backend,
-				scope:     scope,
-				uploads:   uploads,
-				hooks:     hooks,
-				approvals: approvals,
-			}
-			return tool.call(b, ctx, req)
+		server.AddTool(t.Tool, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			scope := scopeFrom(ctx)
+			return t.call(sharedToolkit(backend, scope, uploads, hooks, approvals), ctx, req)
 		})
 	}
 

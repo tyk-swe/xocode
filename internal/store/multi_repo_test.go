@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,11 +11,7 @@ import (
 func TestMultiRepoProjectAndThreadWorktreeMigration(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
-	st, err := Open(ctx, filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatalf("Open store: %v", err)
-	}
-	defer func() { _ = st.Close() }()
+	st := openTestStore(t)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	days := 3.5

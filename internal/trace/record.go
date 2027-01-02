@@ -32,6 +32,17 @@ const (
 	LevelError Level = "error"
 )
 
+func defaultLevel(status Status) Level {
+	switch status {
+	case StatusError:
+		return LevelError
+	case StatusInterrupted:
+		return LevelWarn
+	default:
+		return LevelInfo
+	}
+}
+
 type Record struct {
 	Name        string            `json:"name"`
 	Kind        string            `json:"kind,omitempty"`
@@ -53,11 +64,7 @@ type Recorder interface {
 
 type RecorderFunc func(Record)
 
-func (f RecorderFunc) Record(r Record) {
-	if f != nil {
-		f(r)
-	}
-}
+func (f RecorderFunc) Record(r Record) { f(r) }
 
 func TracesDir(homeDir string) string {
 	trimmed := strings.TrimSpace(homeDir)

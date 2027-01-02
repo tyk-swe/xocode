@@ -94,11 +94,6 @@ func NewAdapterFromConfig(instanceID domain.ProviderInstanceID, cfg config.Provi
 	})
 }
 
-func (a *Adapter) WithRevealSecret(reveal provider.SecretRevealer) *Adapter {
-	a.cfg.RevealSecret = reveal
-	return a
-}
-
 func (a *Adapter) InstanceID() domain.ProviderInstanceID { return a.cfg.InstanceID }
 func (a *Adapter) Driver() domain.ProviderDriverKind     { return a.cfg.Driver }
 func (a *Adapter) DisplayName() string                   { return a.cfg.DisplayName }
@@ -341,7 +336,7 @@ func buildCapabilities(agentCaps AgentCapabilities, p profile, modelSwitchKnown,
 			EmitsToolStarted:   true,
 			EmitsToolCompleted: true,
 			EmitsToolOutput:    true,
-			SupportsMCPTools:   !p.noTools,
+			SupportsMCPTools:   true,
 		},
 		Approvals: domain.ApprovalCapabilities{
 			SupportsCommandApproval:       asks,
@@ -452,10 +447,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	cwd := cmp.Or(input.RuntimePolicy.Cwd, a.cfg.Workdir)
 	runtimePolicy := mergeRuntimePolicy(provider.RuntimePolicy{Cwd: cwd}, input.RuntimePolicy)
 
-	var openTools *provider.ToolServer
-	if !a.profile().noTools {
-		openTools = input.Tools
-	}
+	openTools := input.Tools
 	resolvedEnv, err := a.resolvedEnv(ctx)
 	if err != nil {
 		return nil, &provider.AdapterError{
@@ -841,13 +833,6 @@ func (s *Session) emitSessionUpdated(threadID domain.ThreadID, runID *domain.Run
 	})
 }
 
-func (s *Session) offeredTools(tools *provider.ToolServer) *provider.ToolServer {
-	if s.profile.noTools {
-		return nil
-	}
-	return tools
-}
-
 func (s *Session) newProviderThread(appThreadID domain.ThreadID, nativeSessionID string, fork *domain.ProviderThreadForkOrigin) domain.ProviderThread {
 	pt := provider.NewProviderThread(s.driver, s.instanceID, s.id, appThreadID, nativeSessionID, fork, s.buildThreadMetadata())
 	s.setProviderThread(pt, nativeSessionID)
@@ -902,7 +887,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 		s.mu.Unlock()
 	}
 	s.syncCustomAgents(cwd)
-	tools := s.offeredTools(input.Tools)
+	tools := input.Tools
 	additionalDirs := input.RuntimePolicy.AdditionalDirs
 	if len(additionalDirs) == 0 {
 		s.mu.Lock()
@@ -964,7 +949,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, provider.ErrUnsupported),
 			}
 		}
-		tools := s.offeredTools(input.Tools)
+		tools := input.Tools
 		if _, err := s.client.LoadSession(ctx, nativeID, cwd, s.mcpServers(tools)); err != nil {
 			return domain.ProviderThread{}, classifyResumeError(s.driver, err)
 		}
@@ -1050,7 +1035,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 		}
 	}
 
-	blocks, err := s.buildPromptBlocks(input)
+	blocks, err := s.buildMessageBlocks(input.Message, input.AppContext, true, input)
 	if err != nil {
 		return &provider.AdapterError{
 			Driver:              s.driver,
@@ -1269,7 +1254,7 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 	}
 	s.syncCustomAgents(cwd)
 
-	tools := s.offeredTools(input.Tools)
+	tools := input.Tools
 	resp, err := s.client.ForkSession(ctx, input.SourceProviderThread.NativeThreadRef.NativeID, cwd, s.mcpServers(tools))
 	if err != nil {
 		return domain.ProviderThread{}, classifyACPError(s.driver, err, true)
@@ -1638,10 +1623,6 @@ func (s *Session) buildThreadMetadata() map[string]any {
 		return nil
 	}
 	return meta
-}
-
-func (s *Session) buildPromptBlocks(input provider.StartTurnInput) ([]ContentBlock, error) {
-	return s.buildMessageBlocks(input.Message, input.AppContext, true, input)
 }
 
 func (s *Session) buildMessageBlocks(msg provider.TurnMessage, appContext []provider.AppContextNote, includeInstructions bool, startInput provider.StartTurnInput) ([]ContentBlock, error) {

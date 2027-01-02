@@ -100,6 +100,16 @@ func (a *Adapter) resolvedEnv(ctx context.Context) ([]string, error) {
 	return provider.ResolveEnvSlice(ctx, a.cfg.Env, a.cfg.RevealSecret)
 }
 
+func piError(class domain.ProviderFailureClass, refused bool, message string, err error) *provider.AdapterError {
+	return &provider.AdapterError{
+		Driver:              domain.DriverPi,
+		Class:               class,
+		Message:             message,
+		RefusedBeforePrompt: refused,
+		Err:                 err,
+	}
+}
+
 func isLegacyPiACPBinary(binary string) bool {
 	trimmed := strings.TrimSpace(binary)
 	if trimmed == "" {
@@ -117,14 +127,10 @@ func ResolveBinary(binary string, extraArgs []string) (string, error) {
 	}
 	if isLegacyPiACPBinary(bin) {
 		if len(extraArgs) > 0 {
-			return "", &provider.AdapterError{
-				Driver: domain.DriverPi,
-				Class:  domain.FailureClassValidationError,
-				Message: fmt.Sprintf(
-					"legacy pi-acp arguments (%s) are not supported by the native Pi RPC driver; update your provider config to use command = \"pi\" without pi-acp arguments",
-					strings.Join(extraArgs, " "),
-				),
-			}
+			return "", piError(domain.FailureClassValidationError, false, fmt.Sprintf(
+				"legacy pi-acp arguments (%s) are not supported by the native Pi RPC driver; update your provider config to use command = \"pi\" without pi-acp arguments",
+				strings.Join(extraArgs, " "),
+			), nil)
 		}
 		return "pi", nil
 	}
@@ -334,12 +340,7 @@ func (a *Adapter) OpenSession(ctx context.Context, input provider.OpenSessionInp
 	if input.Tools != nil {
 		ext, err = materializePiExtension(sessionID, input.Tools)
 		if err != nil {
-			return nil, &provider.AdapterError{
-				Driver:  domain.DriverPi,
-				Class:   domain.FailureClassProviderError,
-				Message: fmt.Sprintf("materialize Pi MCP extension: %v", err),
-				Err:     err,
-			}
+			return nil, piError(domain.FailureClassProviderError, false, fmt.Sprintf("materialize Pi MCP extension: %v", err), err)
 		}
 	}
 
@@ -384,7 +385,6 @@ type activeToolState struct {
 	command   string
 	fileName  string
 	output    string
-	settled   bool
 }
 
 type activeTurnState struct {
@@ -427,7 +427,6 @@ type Session struct {
 	ext                    *materializedExtension
 	client                 *rpcClient
 	nativeSessID           string
-	sessionFile            string
 	providerSess           domain.ProviderSession
 	activeTurn             *activeTurnState
 	appliedModel           string
@@ -513,12 +512,7 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 			if staleClient != nil {
 				_ = staleClient.Close()
 			}
-			return nil, &provider.AdapterError{
-				Driver:  domain.DriverPi,
-				Class:   domain.FailureClassProviderError,
-				Message: fmt.Sprintf("materialize Pi extension: %v", err),
-				Err:     err,
-			}
+			return nil, piError(domain.FailureClassProviderError, false, fmt.Sprintf("materialize Pi extension: %v", err), err)
 		}
 		s.ext = ext
 	}
@@ -537,12 +531,7 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 
 	baseEnv, err := s.adapter.resolvedEnv(ctx)
 	if err != nil {
-		return nil, &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: err.Error(),
-			Err:     err,
-		}
+		return nil, piError(domain.FailureClassProviderError, false, err.Error(), err)
 	}
 	env := buildPiRpcEnv(baseEnv, sessionEnv, tools, policy, extPath)
 
@@ -564,12 +553,7 @@ func (s *Session) ensureClient(ctx context.Context) (*rpcClient, error) {
 		Env:    env,
 	}, s.handleEvent, s.handleProcessExit)
 	if err != nil {
-		return nil, &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassTransportError,
-			Message: fmt.Sprintf("launch Pi RPC (%s): %v", s.binary, err),
-			Err:     err,
-		}
+		return nil, piError(domain.FailureClassTransportError, false, fmt.Sprintf("launch Pi RPC (%s): %v", s.binary, err), err)
 	}
 
 	s.mu.Lock()
@@ -594,9 +578,6 @@ func (s *Session) refreshState(ctx context.Context, client *rpcClient) (string, 
 	s.mu.Lock()
 	if nativeID != "" {
 		s.nativeSessID = nativeID
-	}
-	if strings.TrimSpace(state.SessionFile) != "" {
-		s.sessionFile = strings.TrimSpace(state.SessionFile)
 	}
 	if state.Model != nil {
 		if m := formatPiModelID(state.Model.Provider, state.Model.ID); m != "" {
@@ -634,12 +615,7 @@ func (s *Session) EnsureThread(ctx context.Context, input provider.EnsureThreadI
 	}
 	nativeID, err := s.refreshState(ctx, client)
 	if err != nil {
-		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: fmt.Sprintf("query Pi RPC state: %v", err),
-			Err:     err,
-		}
+		return domain.ProviderThread{}, piError(domain.FailureClassProviderError, false, fmt.Sprintf("query Pi RPC state: %v", err), err)
 	}
 	if nativeID == "" {
 		nativeID = string(s.sessionID)
@@ -693,12 +669,7 @@ func (s *Session) ResumeThread(ctx context.Context, input provider.ResumeThreadI
 	}
 	if alreadyRunning && currentNative != nativeID {
 		if err := client.Call(ctx, rpcCommand{Type: "switch_session", SessionPath: nativeID}, nil); err != nil {
-			return domain.ProviderThread{}, &provider.AdapterError{
-				Driver:  domain.DriverPi,
-				Class:   domain.FailureClassProviderError,
-				Message: fmt.Sprintf("switch Pi session %q: %v", nativeID, err),
-				Err:     fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, err),
-			}
+			return domain.ProviderThread{}, piError(domain.FailureClassProviderError, false, fmt.Sprintf("switch Pi session %q: %v", nativeID, err), fmt.Errorf("%w: %w", provider.ErrNativeThreadUnavailable, err))
 		}
 	}
 	if refreshed, err := s.refreshState(ctx, client); err == nil && refreshed != "" {
@@ -777,25 +748,13 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 	model := provider.NormalizeModelSlug(input.ModelSelection.Model)
 	if model != "" {
 		if err := s.applyModel(ctx, client, model); err != nil {
-			return &provider.AdapterError{
-				Driver:              domain.DriverPi,
-				Class:               domain.FailureClassProviderError,
-				Message:             fmt.Sprintf("set Pi model %q: %v", model, err),
-				RefusedBeforePrompt: true,
-				Err:                 err,
-			}
+			return piError(domain.FailureClassProviderError, true, fmt.Sprintf("set Pi model %q: %v", model, err), err)
 		}
 	}
 
 	promptText, images, err := buildPiPrompt(input)
 	if err != nil {
-		return &provider.AdapterError{
-			Driver:              domain.DriverPi,
-			Class:               domain.FailureClassValidationError,
-			Message:             err.Error(),
-			RefusedBeforePrompt: true,
-			Err:                 err,
-		}
+		return piError(domain.FailureClassValidationError, true, err.Error(), err)
 	}
 
 	now := time.Now().UTC()
@@ -835,13 +794,7 @@ func (s *Session) StartTurn(ctx context.Context, input provider.StartTurnInput) 
 			s.activeTurn = nil
 		}
 		s.mu.Unlock()
-		return &provider.AdapterError{
-			Driver:              domain.DriverPi,
-			Class:               domain.FailureClassProviderError,
-			Message:             fmt.Sprintf("Pi RPC prompt failed: %v", err),
-			RefusedBeforePrompt: true,
-			Err:                 err,
-		}
+		return piError(domain.FailureClassProviderError, true, fmt.Sprintf("Pi RPC prompt failed: %v", err), err)
 	}
 	return nil
 }
@@ -886,12 +839,7 @@ func (s *Session) SteerTurn(ctx context.Context, input provider.SteerTurnInput) 
 		Type:    "steer",
 		Message: input.Message.Text,
 	}, nil); err != nil {
-		return &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: fmt.Sprintf("Pi RPC steer failed: %v", err),
-			Err:     err,
-		}
+		return piError(domain.FailureClassProviderError, false, fmt.Sprintf("Pi RPC steer failed: %v", err), err)
 	}
 	s.emitter.Emit(turn.scope.SteerCompleted(input.Message.MessageID))
 	return nil
@@ -912,12 +860,7 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 	}
 	s.requests.Cancel(domain.RuntimeRequestCancelled, nil)
 	if err := client.Call(ctx, rpcCommand{Type: "abort"}, nil); err != nil {
-		return &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: fmt.Sprintf("Pi RPC abort failed: %v", err),
-			Err:     err,
-		}
+		return piError(domain.FailureClassProviderError, false, fmt.Sprintf("Pi RPC abort failed: %v", err), err)
 	}
 	return nil
 }
@@ -973,23 +916,14 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 
 	if input.Target.Type == "thread_start" {
 		if err := client.Call(ctx, rpcCommand{Type: "new_session"}, nil); err != nil {
-			return &provider.AdapterError{
-				Driver:  domain.DriverPi,
-				Class:   domain.FailureClassProviderError,
-				Message: fmt.Sprintf("Pi RPC new_session for rollback failed: %v", err),
-				Err:     err,
-			}
+			return piError(domain.FailureClassProviderError, false, fmt.Sprintf("Pi RPC new_session for rollback failed: %v", err), err)
 		}
 		_, _ = s.refreshState(ctx, client)
 		return nil
 	}
 
 	if input.Target.Type != "provider_turn" || input.Target.ProviderTurn == nil {
-		return &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassValidationError,
-			Message: fmt.Sprintf("unsupported Pi rollback target %q", input.Target.Type),
-		}
+		return piError(domain.FailureClassValidationError, false, fmt.Sprintf("unsupported Pi rollback target %q", input.Target.Type), nil)
 	}
 
 	entryID, err := s.resolveForkEntryID(ctx, client, input.Target.ProviderTurn, input.ProviderThreadTurns)
@@ -998,19 +932,10 @@ func (s *Session) RollbackThread(ctx context.Context, input provider.RollbackThr
 	}
 	var res rpcForkResultData
 	if err := client.Call(ctx, rpcCommand{Type: "fork", EntryID: entryID}, &res); err != nil {
-		return &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: fmt.Sprintf("Pi RPC rollback fork(%q) failed: %v", entryID, err),
-			Err:     err,
-		}
+		return piError(domain.FailureClassProviderError, false, fmt.Sprintf("Pi RPC rollback fork(%q) failed: %v", entryID, err), err)
 	}
 	if res.Cancelled {
-		return &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: "Pi RPC rollback was cancelled",
-		}
+		return piError(domain.FailureClassProviderError, false, "Pi RPC rollback was cancelled", nil)
 	}
 	_, _ = s.refreshState(ctx, client)
 	return nil
@@ -1047,19 +972,10 @@ func (s *Session) ForkThread(ctx context.Context, input provider.ForkThreadInput
 
 	var res rpcForkResultData
 	if err := client.Call(ctx, rpcCommand{Type: "fork", EntryID: entryID}, &res); err != nil {
-		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: fmt.Sprintf("Pi RPC fork(%q) failed: %v", entryID, err),
-			Err:     err,
-		}
+		return domain.ProviderThread{}, piError(domain.FailureClassProviderError, false, fmt.Sprintf("Pi RPC fork(%q) failed: %v", entryID, err), err)
 	}
 	if res.Cancelled {
-		return domain.ProviderThread{}, &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: "Pi RPC fork was cancelled",
-		}
+		return domain.ProviderThread{}, piError(domain.FailureClassProviderError, false, "Pi RPC fork was cancelled", nil)
 	}
 
 	nativeID := cmp.Or(strings.TrimSpace(res.SessionFile), strings.TrimSpace(res.SessionID))
@@ -1092,19 +1008,10 @@ func (s *Session) resolveForkEntryID(ctx context.Context, client *rpcClient, tar
 	}
 	var forkMsgs rpcForkMessagesData
 	if err := client.Call(ctx, rpcCommand{Type: "get_fork_messages"}, &forkMsgs); err != nil {
-		return "", &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassProviderError,
-			Message: fmt.Sprintf("Pi RPC get_fork_messages failed: %v", err),
-			Err:     err,
-		}
+		return "", piError(domain.FailureClassProviderError, false, fmt.Sprintf("Pi RPC get_fork_messages failed: %v", err), err)
 	}
 	if len(forkMsgs.Messages) == 0 {
-		return "", &provider.AdapterError{
-			Driver:  domain.DriverPi,
-			Class:   domain.FailureClassValidationError,
-			Message: "Pi session has no forkable messages",
-		}
+		return "", piError(domain.FailureClassValidationError, false, "Pi session has no forkable messages", nil)
 	}
 	if targetTurn != nil && targetTurn.Ordinal > 0 && targetTurn.Ordinal <= len(forkMsgs.Messages) {
 		return forkMsgs.Messages[targetTurn.Ordinal-1].EntryID, nil
@@ -1475,18 +1382,23 @@ func (s *Session) handleToolStart(env rpcEnvelope) {
 	scope := turn.scope
 	s.mu.Unlock()
 
-	nodeID := st.nodeID
-	ti := scope.TurnItem(st.itemID, st.itemType, &nodeID, st.ordinal, domain.TurnItemStatusRunning, now)
-	ti.NativeItemRef = scope.StrongRef(st.nativeID)
-	ti.ToolName = st.toolName
-	ti.Command = st.command
-	ti.FileName = st.fileName
-	ti.Input = st.input
+	ti := toolTurnItem(scope, st, domain.TurnItemStatusRunning, now)
 	ti.StartedAt = &now
 	ev := scope.Event(provider.EventTurnItemUpdated)
 	ev.TurnItem = &ti
 	ev.Timestamp = now
 	s.emitter.Emit(ev)
+}
+
+func toolTurnItem(scope provider.TurnScope, st *activeToolState, status domain.TurnItemStatus, now time.Time) domain.TurnItem {
+	nodeID := st.nodeID
+	ti := scope.TurnItem(st.itemID, st.itemType, &nodeID, st.ordinal, status, now)
+	ti.NativeItemRef = scope.StrongRef(st.nativeID)
+	ti.ToolName = st.toolName
+	ti.Command = st.command
+	ti.FileName = st.fileName
+	ti.Input = st.input
+	return ti
 }
 
 func (s *Session) handleToolUpdate(env rpcEnvelope) {
@@ -1529,7 +1441,6 @@ func (s *Session) handleToolEnd(env rpcEnvelope) {
 		s.mu.Unlock()
 		return
 	}
-	st.settled = true
 	out := extractToolResultText(env.Result)
 	if out != "" {
 		st.output = out
@@ -1542,13 +1453,7 @@ func (s *Session) handleToolEnd(env rpcEnvelope) {
 	if env.IsError {
 		status = domain.TurnItemStatusFailed
 	}
-	nodeID := st.nodeID
-	ti := scope.TurnItem(st.itemID, st.itemType, &nodeID, st.ordinal, status, now)
-	ti.NativeItemRef = scope.StrongRef(st.nativeID)
-	ti.ToolName = st.toolName
-	ti.Command = st.command
-	ti.FileName = st.fileName
-	ti.Input = st.input
+	ti := toolTurnItem(scope, st, status, now)
 	ti.Output = st.output
 	ti.StartedAt = &st.startedAt
 	ti.CompletedAt = &now
@@ -1574,6 +1479,13 @@ func (s *Session) handleUIRequest(env rpcEnvelope) {
 		return
 	}
 
+	cancel := func() {
+		_ = client.Send(s.sessionCtx, rpcUIResponse{
+			Type:      "extension_ui_response",
+			ID:        env.ID,
+			Cancelled: true,
+		})
+	}
 	if method == "confirm" && policy.InteractionMode == domain.InteractionModePlan {
 		confirmed := false
 		_ = client.Send(s.sessionCtx, rpcUIResponse{
@@ -1594,13 +1506,8 @@ func (s *Session) handleUIRequest(env rpcEnvelope) {
 		})
 		return
 	}
-
 	if turn == nil {
-		_ = client.Send(s.sessionCtx, rpcUIResponse{
-			Type:      "extension_ui_response",
-			ID:        env.ID,
-			Cancelled: true,
-		})
+		cancel()
 		return
 	}
 
@@ -1624,21 +1531,13 @@ func (s *Session) handleUIRequest(env rpcEnvelope) {
 		return !s.closed
 	})
 	if pending == nil {
-		_ = client.Send(s.sessionCtx, rpcUIResponse{
-			Type:      "extension_ui_response",
-			ID:        env.ID,
-			Cancelled: true,
-		})
+		cancel()
 		return
 	}
 
 	resolved, err := pending.Wait(s.sessionCtx)
 	if err != nil {
-		_ = client.Send(s.sessionCtx, rpcUIResponse{
-			Type:      "extension_ui_response",
-			ID:        env.ID,
-			Cancelled: true,
-		})
+		cancel()
 		return
 	}
 

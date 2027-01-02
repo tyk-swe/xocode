@@ -243,19 +243,8 @@ func (p CommandPolicy) maybeScheduleRestartContinuation(
 		if err := holdQueue(change); err != nil {
 			return false, err
 		}
-		notice := domain.TurnItem{
-			ID:          domain.TurnItemID(change.id("itm")),
-			Type:        domain.TurnItemSystemNotice,
-			ThreadID:    change.proj.Thread.ID,
-			RunID:       &interruptedRun.ID,
-			Status:      domain.TurnItemStatusCompleted,
-			Text:        fmt.Sprintf("Auto-continuation paused after %d interruptions within %d minutes. Resume manually when ready.", maxContinuationChain, int(continuationLoopWindow/time.Minute)),
-			NoticeLevel: "warning",
-			CreatedBy:   domain.ActorSystem,
-			CompletedAt: &now,
-			UpdatedAt:   now,
-		}
-		if err := change.emitItem(notice); err != nil {
+		text := fmt.Sprintf("Auto-continuation paused after %d interruptions within %d minutes. Resume manually when ready.", maxContinuationChain, int(continuationLoopWindow/time.Minute))
+		if err := change.emitItem(systemNotice(change, &interruptedRun.ID, nil, "warning", text)); err != nil {
 			return false, err
 		}
 		return false, nil

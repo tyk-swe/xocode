@@ -175,19 +175,15 @@ func decodeMarkdownRunes(runes []rune, start, end int, trackMap bool) ([]rune, [
 			i += 2
 			continue
 		}
-		if r == '!' && i+1 < end && runes[i+1] == '[' {
-			if labelStart, labelEnd, nextIdx, ok := parseMarkdownLink(runes, i+1, end); ok {
-				sub, subIdx := decodeMarkdownRunes(runes, labelStart, labelEnd, trackMap)
-				out = append(out, sub...)
-				if trackMap {
-					idx = append(idx, subIdx...)
-				}
-				i = nextIdx
-				continue
-			}
+		openBracket := -1
+		switch {
+		case r == '!' && i+1 < end && runes[i+1] == '[':
+			openBracket = i + 1
+		case r == '[':
+			openBracket = i
 		}
-		if r == '[' {
-			if labelStart, labelEnd, nextIdx, ok := parseMarkdownLink(runes, i, end); ok {
+		if openBracket >= 0 {
+			if labelStart, labelEnd, nextIdx, ok := parseMarkdownLink(runes, openBracket, end); ok {
 				sub, subIdx := decodeMarkdownRunes(runes, labelStart, labelEnd, trackMap)
 				out = append(out, sub...)
 				if trackMap {
@@ -433,7 +429,7 @@ func FindMatchRange(original string, markdown bool, q Query) (runeStart, runeLen
 	}
 
 	normStart := utf8.RuneCountInString(normalized[:matchBytePos])
-	if normStart < 0 || normStart >= len(origMap) {
+	if normStart >= len(origMap) {
 		return 0, 0, false
 	}
 	normEnd := min(normStart+max(1, matchRuneLen), len(origMap))
@@ -463,28 +459,20 @@ func ScoreField(normalizedField, token string) (int, bool) {
 	if idx < 0 {
 		return 0, false
 	}
-	best := QualitySubstring
-	offset := 0
 	for {
-		pos := strings.Index(normalizedField[offset:], token)
-		if pos < 0 {
-			break
+		if prev, _ := utf8.DecodeLastRuneInString(normalizedField[:idx]); isWordSeparator(prev) {
+			return QualityWordBoundary, true
 		}
-		absPos := offset + pos
-		if absPos == 0 {
-			return QualityPrefix, true
+		next := idx + len(token)
+		if next >= len(normalizedField) {
+			return QualitySubstring, true
 		}
-		prev, _ := utf8.DecodeLastRuneInString(normalizedField[:absPos])
-		if isWordSeparator(prev) {
-			best = QualityWordBoundary
-			break
+		rel := strings.Index(normalizedField[next:], token)
+		if rel < 0 {
+			return QualitySubstring, true
 		}
-		offset = absPos + len(token)
-		if offset >= len(normalizedField) {
-			break
-		}
+		idx = next + rel
 	}
-	return best, true
 }
 
 func isWordSeparator(r rune) bool {

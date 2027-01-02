@@ -111,23 +111,23 @@ func (p CommandPolicy) workingRun(proj *domain.ThreadProjection) *domain.Run {
 	return nil
 }
 
-func (w *Runtime) handleApplyPermissionMode(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Runtime) handleApplyPermissionMode(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || eff.Request.RunID == nil {
 		return err
 	}
-	working := w.policy.workingRun(&proj)
+	working := e.policy.workingRun(&proj)
 	if working == nil || working.ID != *eff.Request.RunID {
 		return nil
 	}
 	applyCtx, cancel := context.WithTimeout(ctx, permissionApplyTimeout)
 	defer cancel()
-	outcome := w.sessions.TightenPermissions(applyCtx, eff.ThreadID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
+	outcome := e.sessions.TightenPermissions(applyCtx, eff.ThreadID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode)
 	if outcome == permissionUnchanged {
 		return nil
 	}
 	cmdID := domain.CommandID("cmd_permissions_" + string(eff.ID))
-	_, err = w.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadRuntimeModeSet,
+	_, err = e.amendThread(ctx, eff.ThreadID, cmdID, domain.CmdThreadRuntimeModeSet,
 		func(change *threadChange) error {
 			run := findRun(change.proj, *eff.Request.RunID)
 			if run == nil {
@@ -136,6 +136,22 @@ func (w *Runtime) handleApplyPermissionMode(ctx context.Context, eff domain.Outb
 			return change.emitItem(permissionNotice(change, *run, outcome))
 		})
 	return err
+}
+
+func systemNotice(change *threadChange, runID *domain.RunID, nodeID *domain.NodeID, level, text string) domain.TurnItem {
+	return domain.TurnItem{
+		ID:          domain.TurnItemID(change.id("itm")),
+		Type:        domain.TurnItemSystemNotice,
+		ThreadID:    change.proj.Thread.ID,
+		RunID:       runID,
+		NodeID:      nodeID,
+		Status:      domain.TurnItemStatusCompleted,
+		Text:        text,
+		NoticeLevel: level,
+		CreatedBy:   domain.ActorSystem,
+		CompletedAt: &change.now,
+		UpdatedAt:   change.now,
+	}
 }
 
 func permissionNotice(change *threadChange, run domain.Run, outcome permissionOutcome) domain.TurnItem {
@@ -150,19 +166,7 @@ func permissionNotice(change *threadChange, run domain.Run, outcome permissionOu
 	case permissionFailed:
 		text = "Tighter permissions could not be applied to " + target + ". " + remedy
 	}
-	return domain.TurnItem{
-		ID:          domain.TurnItemID(change.id("itm")),
-		Type:        domain.TurnItemSystemNotice,
-		ThreadID:    change.proj.Thread.ID,
-		RunID:       &run.ID,
-		NodeID:      run.RootNodeID,
-		Status:      domain.TurnItemStatusCompleted,
-		Text:        text,
-		NoticeLevel: level,
-		CreatedBy:   domain.ActorSystem,
-		CompletedAt: &change.now,
-		UpdatedAt:   change.now,
-	}
+	return systemNotice(change, &run.ID, run.RootNodeID, level, text)
 }
 
 func looseningNotice(change *threadChange, run domain.Run) domain.TurnItem {
@@ -170,19 +174,7 @@ func looseningNotice(change *threadChange, run domain.Run) domain.TurnItem {
 	if domain.IsRunTerminal(run.Status) || run.Status == domain.RunStatusWaiting {
 		target = "The background subagents keep stricter permissions"
 	}
-	return domain.TurnItem{
-		ID:          domain.TurnItemID(change.id("itm")),
-		Type:        domain.TurnItemSystemNotice,
-		ThreadID:    change.proj.Thread.ID,
-		RunID:       &run.ID,
-		NodeID:      run.RootNodeID,
-		Status:      domain.TurnItemStatusCompleted,
-		Text:        "Looser permissions apply from the next turn. " + target,
-		NoticeLevel: "info",
-		CreatedBy:   domain.ActorSystem,
-		CompletedAt: &change.now,
-		UpdatedAt:   change.now,
-	}
+	return systemNotice(change, &run.ID, run.RootNodeID, "info", "Looser permissions apply from the next turn. "+target)
 }
 func isRuleEvaluatedRequestKind(kind domain.RequestKind) bool {
 	switch kind {
@@ -295,24 +287,12 @@ func allowRulePermittedByThreadPolicy(proj *domain.ThreadProjection, req domain.
 }
 
 func permissionRuleNotice(change *threadChange, req domain.RuntimeRequest, level, text string) domain.TurnItem {
-	nodeID := req.NodeID
 	var nodePtr *domain.NodeID
-	if nodeID != "" {
+	if req.NodeID != "" {
+		nodeID := req.NodeID
 		nodePtr = &nodeID
 	}
-	return domain.TurnItem{
-		ID:          domain.TurnItemID(change.id("itm")),
-		Type:        domain.TurnItemSystemNotice,
-		ThreadID:    change.proj.Thread.ID,
-		RunID:       req.RunID,
-		NodeID:      nodePtr,
-		Status:      domain.TurnItemStatusCompleted,
-		Text:        text,
-		NoticeLevel: level,
-		CreatedBy:   domain.ActorSystem,
-		CompletedAt: &change.now,
-		UpdatedAt:   change.now,
-	}
+	return systemNotice(change, req.RunID, nodePtr, level, text)
 }
 
 func (e *Runtime) EnforceAllowedRuntimeMode(
@@ -389,17 +369,5 @@ func runtimeModeDowngradedNotice(
 		providerName,
 		domain.RuntimeModeInfoFor(from).Label,
 	)
-	return domain.TurnItem{
-		ID:          domain.TurnItemID(change.id("itm")),
-		Type:        domain.TurnItemSystemNotice,
-		ThreadID:    change.proj.Thread.ID,
-		RunID:       runID,
-		NodeID:      nodeID,
-		Status:      domain.TurnItemStatusCompleted,
-		Text:        text,
-		NoticeLevel: "warning",
-		CreatedBy:   domain.ActorSystem,
-		CompletedAt: &change.now,
-		UpdatedAt:   change.now,
-	}
+	return systemNotice(change, runID, nodeID, "warning", text)
 }

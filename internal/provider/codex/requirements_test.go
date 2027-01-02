@@ -167,43 +167,31 @@ func TestCodexRequirementsModeCap(t *testing.T) {
 		}
 	})
 
-	t.Run("disallowing danger-full-access excludes FullAccess", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "requirements.toml")
-		content := "allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]\n"
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		adapter := NewAdapter(Config{RequirementsPaths: []string{path}})
-		modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
-		want := []domain.RuntimeMode{
-			domain.RuntimeModeApprovalRequired,
-			domain.RuntimeModeAutoAcceptEdits,
-			domain.RuntimeModeAuto,
-		}
-		if !slices.Equal(modes, want) {
-			t.Fatalf("modes = %v, want %v", modes, want)
-		}
-	})
-
-	t.Run("disallowing never approval policy excludes FullAccess", func(t *testing.T) {
-		t.Parallel()
-		path := filepath.Join(t.TempDir(), "requirements.toml")
-		content := "allowed_approval_policies = [\"untrusted\", \"on-request\"]\n"
-		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		adapter := NewAdapter(Config{RequirementsPaths: []string{path}})
-		modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
-		want := []domain.RuntimeMode{
-			domain.RuntimeModeApprovalRequired,
-			domain.RuntimeModeAutoAcceptEdits,
-			domain.RuntimeModeAuto,
-		}
-		if !slices.Equal(modes, want) {
-			t.Fatalf("modes = %v, want %v", modes, want)
-		}
-	})
+	cappedModes := []domain.RuntimeMode{
+		domain.RuntimeModeApprovalRequired,
+		domain.RuntimeModeAutoAcceptEdits,
+		domain.RuntimeModeAuto,
+	}
+	for _, tc := range []struct {
+		name    string
+		content string
+	}{
+		{"disallowing danger-full-access excludes FullAccess", "allowed_sandbox_modes = [\"read-only\", \"workspace-write\"]\n"},
+		{"disallowing never approval policy excludes FullAccess", "allowed_approval_policies = [\"untrusted\", \"on-request\"]\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "requirements.toml")
+			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			adapter := NewAdapter(Config{RequirementsPaths: []string{path}})
+			modes := adapter.Capabilities().RuntimePolicy.SupportedRuntimeModes
+			if !slices.Equal(modes, cappedModes) {
+				t.Fatalf("modes = %v, want %v", modes, cappedModes)
+			}
+		})
+	}
 
 	t.Run("managed policy max_runtime_mode intersects with requirements.toml", func(t *testing.T) {
 		t.Parallel()

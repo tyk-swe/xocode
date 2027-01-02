@@ -162,15 +162,7 @@ func (m Model) Reset() Model {
 }
 
 func (m Model) replace(draft Draft) Model {
-	changed := m.synced != draft.value || !slices.Equal(m.pastes, draft.pastes)
-	m.input.SetValue(draft.value)
-	m.input.MoveToEnd()
-	m.pastes, m.synced, m.syncedCursor = draft.pastes, draft.value, len(draft.value)
-	m.nonEmpty = strings.TrimSpace(draft.value) != ""
-	if changed {
-		m.revision++
-	}
-	return m.sync()
+	return m.replaceWithCursor(draft.value, draft.pastes, len(draft.value))
 }
 
 func (m Model) Newline() Model {

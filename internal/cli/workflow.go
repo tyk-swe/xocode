@@ -198,6 +198,29 @@ func (s *rootState) writeWorkflowRunResult(
 	return runErr
 }
 
+func (s *rootState) runWorkflowAsync(
+	cmd *cobra.Command,
+	a *client.Client,
+	runID domain.WorkflowRunID,
+	quiet bool,
+	resume func(context.Context, domain.WorkflowRunID) (domain.WorkflowRun, error),
+) (domain.WorkflowRun, error) {
+	return s.watchWorkflowExec(cmd.Context(), a, cmd.ErrOrStderr(), quiet, runID, func(ctx context.Context) (domain.WorkflowRun, error) {
+		return resume(ctx, runID)
+	})
+}
+
+func (s *rootState) reportWorkflowRun(
+	cmd *cobra.Command,
+	a *client.Client,
+	run domain.WorkflowRun,
+	runID domain.WorkflowRunID,
+	runErr error,
+	header string,
+) error {
+	return s.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
+}
+
 func newWorkflowRunCmd(st *rootState) *cobra.Command {
 	var labels workflow.Labels
 	var (
@@ -428,9 +451,7 @@ func newWorkflowAnswerCmd(st *rootState) *cobra.Command {
 				var resumedRun *domain.WorkflowRun
 				var resumeErr error
 				if resumeFlag {
-					r, rerr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, runID, func(waitCtx context.Context) (domain.WorkflowRun, error) {
-						return a.ResumeWorkflow(waitCtx, runID)
-					})
+					r, rerr := st.runWorkflowAsync(cmd, a, runID, quietFlag, a.ResumeWorkflow)
 					if r.ID != "" {
 						resumedRun = &r
 					}
@@ -517,16 +538,15 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 							return sendErr
 						}
 						if res.Buffered {
-							payload := map[string]any{
+							return st.writeResult(cmd, map[string]any{
 								"buffered":  true,
 								"duplicate": res.Duplicate,
 								"workflow":  workflowFlag,
 								"channel":   channelFlag,
-							}
-							return st.writeResult(cmd, payload, "Buffered signal for workflow %s channel %q\n", workflowFlag, channelFlag)
+							}, "Buffered signal for workflow %s channel %q\n", workflowFlag, channelFlag)
 						}
 						header := fmt.Sprintf("Signalled %q on workflow run %s: %s", res.StepName, res.Run.ID, res.Run.Status)
-						return st.writeWorkflowRunResult(cmd, a, res.Run, res.Run.ID, nil, false, header)
+						return st.reportWorkflowRun(cmd, a, res.Run, res.Run.ID, nil, header)
 					}
 					return err
 				}
@@ -534,7 +554,7 @@ func newWorkflowSignalCmd(st *rootState) *cobra.Command {
 					return a.SignalWorkflow(waitCtx, wait, json.RawMessage(valueFlag))
 				})
 				header := fmt.Sprintf("Signalled %q on workflow run %s: %s", wait.Step.Name, run.ID, run.Status)
-				return st.writeWorkflowRunResult(cmd, a, run, wait.Run.ID, runErr, false, header)
+				return st.reportWorkflowRun(cmd, a, run, wait.Run.ID, runErr, header)
 			})
 		},
 	}
@@ -570,7 +590,7 @@ func newWorkflowWithdrawCmd(st *rootState) *cobra.Command {
 					return a.WithdrawWorkflowAsk(waitCtx, wait, reason)
 				})
 				header := fmt.Sprintf("Withdrew %q on workflow run %s: %s", args[1], run.ID, run.Status)
-				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
+				return st.reportWorkflowRun(cmd, a, run, runID, runErr, header)
 			})
 		},
 	}
@@ -589,11 +609,9 @@ func newWorkflowResumeCmd(st *rootState) *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return withResolved(cmd, st.withClient, args[0], resolveWorkflowRunID, func(ctx context.Context, a *client.Client, runID domain.WorkflowRunID) error {
-				run, runErr := st.watchWorkflowExec(ctx, a, cmd.ErrOrStderr(), quietFlag, runID, func(waitCtx context.Context) (domain.WorkflowRun, error) {
-					return a.ResumeWorkflow(waitCtx, runID)
-				})
+				run, runErr := st.runWorkflowAsync(cmd, a, runID, quietFlag, a.ResumeWorkflow)
 				header := fmt.Sprintf("Workflow run %s: %s", run.ID, run.Status)
-				return st.writeWorkflowRunResult(cmd, a, run, runID, runErr, false, header)
+				return st.reportWorkflowRun(cmd, a, run, runID, runErr, header)
 			})
 		},
 	}

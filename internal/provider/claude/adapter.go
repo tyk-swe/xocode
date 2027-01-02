@@ -381,13 +381,6 @@ func (t *activeTurnState) snapshotReply(kind string) replyItem {
 	return t.replies[t.messageStart+i]
 }
 
-func (t *activeTurnState) reply(id domain.TurnItemID) replyItem {
-	if i := slices.IndexFunc(t.replies, func(r replyItem) bool { return r.id == id }); i >= 0 {
-		return t.replies[i]
-	}
-	return replyItem{}
-}
-
 type parsedClaudeOptions struct {
 	effort                string
 	fastMode              bool
@@ -503,6 +496,12 @@ type Session struct {
 
 var _ provider.SessionHandle = (*Session)(nil)
 
+var errTurnAlreadyActive = &provider.AdapterError{
+	Driver:  domain.DriverClaude,
+	Class:   domain.FailureClassValidationError,
+	Message: "another Claude turn is already active on this session",
+}
+
 func (s *Session) SessionID() domain.ProviderSessionID   { return s.sessionID }
 func (s *Session) InstanceID() domain.ProviderInstanceID { return s.adapter.cfg.InstanceID }
 func (s *Session) Driver() domain.ProviderDriverKind     { return domain.DriverClaude }
@@ -581,13 +580,9 @@ func (s *Session) ensureClient(ctx context.Context, input provider.StartTurnInpu
 		s.mu.Unlock()
 		return nil, provider.ErrSessionStopped
 	}
-	if s.activeTurn != nil && !s.activeTurn.settled.Load() {
+	if s.attendedLocked() {
 		s.mu.Unlock()
-		return nil, &provider.AdapterError{
-			Driver:  domain.DriverClaude,
-			Class:   domain.FailureClassValidationError,
-			Message: "another Claude turn is already active on this session",
-		}
+		return nil, errTurnAlreadyActive
 	}
 	var staleClient *Client
 	if s.client != nil {
@@ -621,12 +616,8 @@ func (s *Session) ensureClient(ctx context.Context, input provider.StartTurnInpu
 	if s.closed {
 		return nil, provider.ErrSessionStopped
 	}
-	if s.activeTurn != nil && !s.activeTurn.settled.Load() {
-		return nil, &provider.AdapterError{
-			Driver:  domain.DriverClaude,
-			Class:   domain.FailureClassValidationError,
-			Message: "another Claude turn is already active on this session",
-		}
+	if s.attendedLocked() {
+		return nil, errTurnAlreadyActive
 	}
 	client, err := s.ensureClientLocked(input, resolvedEnv)
 	if err != nil {
@@ -900,7 +891,7 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 		if !background {
 			return nil
 		}
-		return s.interrupt(ctx, client)
+		return s.interruptWithTimeout(ctx, client)
 	}
 	turn.interruptReq.Store(true)
 
@@ -919,10 +910,10 @@ func (s *Session) InterruptTurn(ctx context.Context, _ provider.InterruptTurnInp
 	for _, commandID := range s.queuedCommands(turn) {
 		_ = client.CancelQueuedMessage(interruptCtx, commandID)
 	}
-	return s.interrupt(interruptCtx, client)
+	return s.interruptWithTimeout(interruptCtx, client)
 }
 
-func (s *Session) interrupt(ctx context.Context, client *Client) error {
+func (s *Session) interruptWithTimeout(ctx context.Context, client *Client) error {
 	interruptCtx, cancel := provider.WithDefaultTimeout(ctx, s.adapter.cfg.InterruptTimeout)
 	defer cancel()
 	if err := client.Interrupt(interruptCtx); err != nil {
@@ -1012,7 +1003,10 @@ func (s *Session) onCoalescedDelta(upd provider.TextDeltaUpdate) {
 		return
 	}
 	itemID := domain.TurnItemID(upd.ItemID)
-	reply := turn.reply(itemID)
+	var reply replyItem
+	if i := slices.IndexFunc(turn.replies, func(r replyItem) bool { return r.id == itemID }); i >= 0 {
+		reply = turn.replies[i]
+	}
 	if upd.Kind != "thinking" {
 		if text := cmp.Or(upd.Text, upd.Delta); text != "" {
 			turn.finalText = text
@@ -1148,11 +1142,18 @@ func (s *Session) handleSystemInit(init *SystemInitMessage) {
 	})
 }
 
-func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
+func (s *Session) activeTurnOrNil() *activeTurnState {
 	s.mu.Lock()
-	turn := s.activeTurn
-	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	defer s.mu.Unlock()
+	if s.activeTurn == nil || s.activeTurn.settled.Load() {
+		return nil
+	}
+	return s.activeTurn
+}
+
+func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
+	turn := s.activeTurnOrNil()
+	if turn == nil {
 		return
 	}
 	turn.markStarted()
@@ -1259,10 +1260,8 @@ func (s *Session) handleStreamEvent(ev *StreamEventMessage) {
 }
 
 func (s *Session) handleAssistantMessage(msg *AssistantMessage) {
-	s.mu.Lock()
-	turn := s.activeTurn
-	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	turn := s.activeTurnOrNil()
+	if turn == nil {
 		return
 	}
 	turn.markStarted()
@@ -1701,7 +1700,7 @@ func (s *Session) answerQuestion(client *Client, req *ControlRequestMessage, pen
 func (s *Session) handleToolApproval(client *Client, turn *activeTurnState, req *ControlRequestMessage, toolUseID string, asking *provider.RequestAgent) {
 	kind := requestKindForClaudeTool(req.Request.ToolName)
 	prompt := SummarizeToolRequest(req.Request.ToolName, req.Request.Input)
-	if req.Request.Title != "" && prompt == fmt.Sprintf("Run tool %s", req.Request.ToolName) {
+	if req.Request.Title != "" && prompt == "Run tool "+req.Request.ToolName {
 		prompt = req.Request.Title
 	}
 	reason := cmp.Or(strings.TrimSpace(req.Request.DecisionReason), strings.TrimSpace(req.Request.Description))
@@ -1914,11 +1913,9 @@ func contextWindowFromModelUsage(usage map[string]ModelUsageEntry, currentModel 
 			return &v
 		}
 	}
-	var best int64
+	best := int64(0)
 	for _, entry := range usage {
-		if entry.ContextWindow > best {
-			best = entry.ContextWindow
-		}
+		best = max(best, entry.ContextWindow)
 	}
 	if best <= 0 {
 		return nil
@@ -1954,10 +1951,8 @@ func promptCacheExpiry(requestedAt time.Time, ttl time.Duration) *time.Time {
 }
 
 func (s *Session) handleCompactBoundary() {
-	s.mu.Lock()
-	turn := s.activeTurn
-	s.mu.Unlock()
-	if turn == nil || turn.settled.Load() {
+	turn := s.activeTurnOrNil()
+	if turn == nil {
 		return
 	}
 	now := time.Now().UTC()

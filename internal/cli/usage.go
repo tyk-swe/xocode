@@ -25,8 +25,8 @@ func newUsageCmd(st *rootState) *cobra.Command {
 
 	cmd.AddCommand(
 		newUsageLimitsCmd(st),
-		newUsageTokensCmd(st),
-		newUsageCostCmd(st),
+		newUsageReportCmd(st, "tokens", "Show cross-thread token usage rollups across projects, providers, and models", writeUsageTokensTable),
+		newUsageReportCmd(st, "cost", "Show reported costs, API-equivalent cost estimates, and prompt-cache savings", writeUsageCostTable),
 	)
 	return cmd
 }
@@ -86,16 +86,12 @@ func newUsageLimitsCmd(st *rootState) *cobra.Command {
 	return cmd
 }
 
-func newUsageTokensCmd(st *rootState) *cobra.Command {
-	var (
-		windowFlag   string
-		projectFlag  string
-		providerFlag string
-	)
+func newUsageReportCmd(st *rootState, use, short string, table func(io.Writer, usage.Report) error) *cobra.Command {
+	var windowFlag, projectFlag, providerFlag string
 
 	cmd := &cobra.Command{
-		Use:   "tokens",
-		Short: "Show cross-thread token usage rollups across projects, providers, and models",
+		Use:   use,
+		Short: short,
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			win, _, err := usage.ParseWindow(windowFlag)
@@ -118,49 +114,7 @@ func newUsageTokensCmd(st *rootState) *cobra.Command {
 				if st.asJSON {
 					return st.writeJSON(cmd, report)
 				}
-				return writeUsageTokensTable(cmd.OutOrStdout(), report)
-			})
-		},
-	}
-	cmd.Flags().StringVar(&windowFlag, "window", string(usage.Window7d), "Time window: 24h, 7d, 30d, or 90d")
-	cmd.Flags().StringVar(&projectFlag, "project", "", "Filter by project ID or path")
-	cmd.Flags().StringVar(&providerFlag, "provider", "", "Filter by provider instance ID")
-	return cmd
-}
-
-func newUsageCostCmd(st *rootState) *cobra.Command {
-	var (
-		windowFlag   string
-		projectFlag  string
-		providerFlag string
-	)
-
-	cmd := &cobra.Command{
-		Use:   "cost",
-		Short: "Show reported costs, API-equivalent cost estimates, and prompt-cache savings",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			win, _, err := usage.ParseWindow(windowFlag)
-			if err != nil {
-				return err
-			}
-			return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
-				projectID, err := resolveOptionalProjectID(ctx, a, projectFlag)
-				if err != nil {
-					return err
-				}
-				report, err := a.UsageReport(ctx, usage.Query{
-					Window:             win,
-					ProjectID:          projectID,
-					ProviderInstanceID: domain.ProviderInstanceID(strings.TrimSpace(providerFlag)),
-				})
-				if err != nil {
-					return err
-				}
-				if st.asJSON {
-					return st.writeJSON(cmd, report)
-				}
-				return writeUsageCostTable(cmd.OutOrStdout(), report)
+				return table(cmd.OutOrStdout(), report)
 			})
 		},
 	}
@@ -178,45 +132,29 @@ func writeUsageTokensTable(out io.Writer, report usage.Report) error {
 	fmt.Fprintf(out, "Token usage (%s, %d turns)\n", report.Window, report.Totals.Turns)
 	tw := newTabWriter(out)
 	fmt.Fprintln(tw, "SCOPE\tTURNS\tINPUT\tCACHED\tOUTPUT\tREASONING\tTOTAL")
-	fmt.Fprintf(tw, "Total\t%d\t%s\t%s\t%s\t%s\t%s\n",
-		report.Totals.Turns,
-		humanize.Comma(report.Totals.InputTokens),
-		humanize.Comma(report.Totals.CachedInputTokens),
-		humanize.Comma(report.Totals.OutputTokens),
-		humanize.Comma(report.Totals.ReasoningOutputTokens),
-		humanize.Comma(report.Totals.TotalTokens),
-	)
+	writeTokenRow(tw, "Total", report.Totals)
 	for _, b := range report.ByProvider {
-		fmt.Fprintf(tw, "provider:%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
-			b.Key, b.Totals.Turns,
-			humanize.Comma(b.Totals.InputTokens),
-			humanize.Comma(b.Totals.CachedInputTokens),
-			humanize.Comma(b.Totals.OutputTokens),
-			humanize.Comma(b.Totals.ReasoningOutputTokens),
-			humanize.Comma(b.Totals.TotalTokens),
-		)
+		writeTokenRow(tw, "provider:"+b.Key, b.Totals)
 	}
 	for _, b := range report.ByModel {
-		fmt.Fprintf(tw, "model:%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
-			b.Key, b.Totals.Turns,
-			humanize.Comma(b.Totals.InputTokens),
-			humanize.Comma(b.Totals.CachedInputTokens),
-			humanize.Comma(b.Totals.OutputTokens),
-			humanize.Comma(b.Totals.ReasoningOutputTokens),
-			humanize.Comma(b.Totals.TotalTokens),
-		)
+		writeTokenRow(tw, "model:"+b.Key, b.Totals)
 	}
 	for _, b := range report.ByProject {
-		fmt.Fprintf(tw, "project:%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
-			b.Key, b.Totals.Turns,
-			humanize.Comma(b.Totals.InputTokens),
-			humanize.Comma(b.Totals.CachedInputTokens),
-			humanize.Comma(b.Totals.OutputTokens),
-			humanize.Comma(b.Totals.ReasoningOutputTokens),
-			humanize.Comma(b.Totals.TotalTokens),
-		)
+		writeTokenRow(tw, "project:"+b.Key, b.Totals)
 	}
 	return tw.Flush()
+}
+
+func writeTokenRow(w io.Writer, label string, t usage.Totals) {
+	fmt.Fprintf(w, "%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
+		label,
+		t.Turns,
+		humanize.Comma(t.InputTokens),
+		humanize.Comma(t.CachedInputTokens),
+		humanize.Comma(t.OutputTokens),
+		humanize.Comma(t.ReasoningOutputTokens),
+		humanize.Comma(t.TotalTokens),
+	)
 }
 
 func writeUsageCostTable(out io.Writer, report usage.Report) error {

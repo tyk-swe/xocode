@@ -100,8 +100,8 @@ func headQueuePosition(proj *domain.ThreadProjection) int {
 	return head
 }
 
-func (w *Runs) continueRun(ctx context.Context, proj domain.ThreadProjection, run domain.Run) error {
-	handle, live := w.sessions.GetByThread(proj.Thread.ID)
+func (e *Runs) continueRun(ctx context.Context, proj domain.ThreadProjection, run domain.Run) error {
+	handle, live := e.sessions.GetByThread(proj.Thread.ID)
 	if !live {
 		return fmt.Errorf("the session ended before its background results could be read: %w", provider.ErrSessionStopped)
 	}
@@ -113,15 +113,15 @@ func (w *Runs) continueRun(ctx context.Context, proj domain.ThreadProjection, ru
 		return fmt.Errorf("continuation run %s is missing provider thread %s", run.ID, *run.ProviderThreadID)
 	}
 
-	if err := w.holdContinuationToPermissions(ctx, proj, handle.SessionID()); err != nil {
+	if err := e.holdContinuationToPermissions(ctx, proj, handle.SessionID()); err != nil {
 		return err
 	}
 
 	attemptID := *run.ActiveAttemptID
-	if err := w.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), *pt); err != nil {
+	if err := e.runtimeService.bindRunProviderThread(ctx, proj.Thread.ID, run.ID, attemptID, handle.SessionID(), *pt); err != nil {
 		return err
 	}
-	providerCtx, cancelStart := context.WithTimeout(ctx, w.setupTimeout)
+	providerCtx, cancelStart := context.WithTimeout(ctx, e.setupTimeout)
 	defer cancelStart()
 	return handle.StartTurn(providerCtx, provider.StartTurnInput{
 		AppThread:           proj.Thread,
@@ -141,7 +141,7 @@ func (w *Runs) continueRun(ctx context.Context, proj domain.ThreadProjection, ru
 	})
 }
 
-func (w *Runs) holdContinuationToPermissions(
+func (e *Runs) holdContinuationToPermissions(
 	ctx context.Context,
 	proj domain.ThreadProjection,
 	sessionID domain.ProviderSessionID,
@@ -156,11 +156,11 @@ func (w *Runs) holdContinuationToPermissions(
 	}
 	applyCtx, cancel := context.WithTimeout(ctx, permissionApplyTimeout)
 	defer cancel()
-	switch w.sessions.TightenPermissions(applyCtx, proj.Thread.ID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode) {
+	switch e.sessions.TightenPermissions(applyCtx, proj.Thread.ID, proj.Thread.RuntimeMode, proj.Thread.InteractionMode) {
 	case permissionDeferred, permissionFailed:
 		return errors.Join(
 			errors.New("the tighter permissions could not be applied, so the session was closed"),
-			w.sessions.DetachSession(ctx, sessionID),
+			e.sessions.DetachSession(ctx, sessionID),
 		)
 	}
 	return nil

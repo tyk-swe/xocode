@@ -92,12 +92,7 @@ func parseClaudeRecords(
 		if uerr := json.Unmarshal(line, &rec); uerr != nil {
 			return true
 		}
-		if rec.SessionID != "" && res.SessionID == "" {
-			res.SessionID = strings.TrimSpace(rec.SessionID)
-		}
-		if rec.Cwd != "" && res.Cwd == "" {
-			res.Cwd = strings.TrimSpace(rec.Cwd)
-		}
+		res.fillIdentity(rec.SessionID, rec.Cwd, "")
 		if ts := parseTimestamp(rec.Timestamp, time.Time{}); !ts.IsZero() && ts.After(res.UpdatedAt) {
 			res.UpdatedAt = ts
 		}
@@ -112,7 +107,7 @@ func parseClaudeRecords(
 			return true
 		}
 
-		role := parseClaudeRole(rec.Type, rec.Message.Role)
+		role := parseMessageRole(rec.Message.Role, rec.Type)
 		if role == "" {
 			return true
 		}
@@ -154,10 +149,10 @@ func parseClaudeRecords(
 	return res, true
 }
 
-func parseClaudeRole(recordType, msgRole string) domain.MessageRole {
-	r := strings.ToLower(strings.TrimSpace(msgRole))
+func parseMessageRole(role, fallback string) domain.MessageRole {
+	r := strings.ToLower(strings.TrimSpace(role))
 	if r == "" {
-		r = strings.ToLower(strings.TrimSpace(recordType))
+		r = strings.ToLower(strings.TrimSpace(fallback))
 	}
 	switch r {
 	case "user":

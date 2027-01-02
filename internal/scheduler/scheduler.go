@@ -281,15 +281,6 @@ func (s *Scheduler) loop(ctx context.Context) {
 	}
 }
 
-func (s *Scheduler) tick(ctx context.Context) {
-	s.tickAsync(ctx)
-	s.waitWorkers()
-}
-
-func (s *Scheduler) waitWorkers() {
-	s.workerWg.Wait()
-}
-
 func (s *Scheduler) tickAsync(ctx context.Context) {
 	now := s.clock()
 	s.pollThreadMaintenance(ctx, now)

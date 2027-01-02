@@ -38,7 +38,6 @@ type Semver struct {
 	patchStr   string
 	Prerelease string
 	Build      string
-	Raw        string
 }
 
 func (v Semver) majorDecimal() string {
@@ -133,7 +132,6 @@ func ParseSemver(token string) (Semver, bool) {
 		patchStr:   parts[2],
 		Prerelease: prerelease,
 		Build:      build,
-		Raw:        trimmed,
 	}, true
 }
 
@@ -318,64 +316,42 @@ func EvaluateCompatibility(driver domain.ProviderDriverKind, rawVersion, execPat
 }
 
 func EvaluateCompatibilityWithPolicy(policy CompatibilityPolicy, rawVersion, execPath string) CompatibilityResult {
-	upgradeCmd := fmt.Sprintf("xocode provider upgrade %s", policy.InstanceID)
-	pkgHint := detectPackageManagerHint(execPath, policy.HomebrewFormula)
+	result := CompatibilityResult{
+		PackageManagerHint: detectPackageManagerHint(execPath, policy.HomebrewFormula),
+		UpgradeCommand:     fmt.Sprintf("xocode provider upgrade %s", policy.InstanceID),
+	}
+	finished := func(status CompatibilityStatus, detail string) CompatibilityResult {
+		result.Status = status
+		result.PolicyDetail = detail
+		result.Remediation = formatRemediation(result.UpgradeCommand, result.PackageManagerHint)
+		return result
+	}
 
 	parsed, ok := ExtractSemver(rawVersion)
 	if !ok {
-		return CompatibilityResult{
-			Status:             CompatibilityUnsupported,
-			PolicyDetail:       fmt.Sprintf("%s CLI version output is unrecognized (%q)", policy.CLIName, strings.TrimSpace(rawVersion)),
-			Remediation:        formatRemediation(upgradeCmd, pkgHint),
-			PackageManagerHint: pkgHint,
-			UpgradeCommand:     upgradeCmd,
-		}
+		return finished(CompatibilityUnsupported, fmt.Sprintf("%s CLI version output is unrecognized (%q)", policy.CLIName, strings.TrimSpace(rawVersion)))
 	}
 
 	parsedStr := parsed.String()
+	result.ParsedVersion = parsedStr
 	for _, broken := range policy.BrokenRanges {
 		if broken.Contains(parsed) {
 			reason := cmp.Or(strings.TrimSpace(broken.Reason), fmt.Sprintf("%s CLI %s is known to be broken", policy.CLIName, parsedStr))
-			return CompatibilityResult{
-				Status:             CompatibilityBroken,
-				ParsedVersion:      parsedStr,
-				PolicyDetail:       reason,
-				Remediation:        formatRemediation(upgradeCmd, pkgHint),
-				PackageManagerHint: pkgHint,
-				UpgradeCommand:     upgradeCmd,
-			}
+			return finished(CompatibilityBroken, reason)
 		}
 	}
 
 	if CompareSemver(parsed, policy.MinGraceful) < 0 {
-		return CompatibilityResult{
-			Status:             CompatibilityUnsupported,
-			ParsedVersion:      parsedStr,
-			PolicyDetail:       fmt.Sprintf("%s CLI %s is unsupported (minimum %s, recommended >= %s)", policy.CLIName, parsedStr, policy.MinGraceful.String(), policy.MinSupported.String()),
-			Remediation:        formatRemediation(upgradeCmd, pkgHint),
-			PackageManagerHint: pkgHint,
-			UpgradeCommand:     upgradeCmd,
-		}
+		return finished(CompatibilityUnsupported, fmt.Sprintf("%s CLI %s is unsupported (minimum %s, recommended >= %s)", policy.CLIName, parsedStr, policy.MinGraceful.String(), policy.MinSupported.String()))
 	}
 
 	if CompareSemver(parsed, policy.MinSupported) < 0 {
-		return CompatibilityResult{
-			Status:             CompatibilityGraceful,
-			ParsedVersion:      parsedStr,
-			PolicyDetail:       fmt.Sprintf("%s CLI %s is in graceful compatibility mode (recommended >= %s)", policy.CLIName, parsedStr, policy.MinSupported.String()),
-			Remediation:        formatRemediation(upgradeCmd, pkgHint),
-			PackageManagerHint: pkgHint,
-			UpgradeCommand:     upgradeCmd,
-		}
+		return finished(CompatibilityGraceful, fmt.Sprintf("%s CLI %s is in graceful compatibility mode (recommended >= %s)", policy.CLIName, parsedStr, policy.MinSupported.String()))
 	}
 
-	return CompatibilityResult{
-		Status:             CompatibilitySupported,
-		ParsedVersion:      parsedStr,
-		PolicyDetail:       fmt.Sprintf("%s CLI %s meets minimum supported version %s", policy.CLIName, parsedStr, policy.MinSupported.String()),
-		PackageManagerHint: pkgHint,
-		UpgradeCommand:     upgradeCmd,
-	}
+	result.Status = CompatibilitySupported
+	result.PolicyDetail = fmt.Sprintf("%s CLI %s meets minimum supported version %s", policy.CLIName, parsedStr, policy.MinSupported.String())
+	return result
 }
 
 func formatRemediation(upgradeCmd, pkgHint string) string {

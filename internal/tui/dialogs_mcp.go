@@ -251,11 +251,7 @@ func (m Model) mcpNote() string {
 	case len(m.mcp.servers) == 0:
 		return "Add client MCP servers with 'xocode mcp add <name> ...'"
 	default:
-		summary := fmt.Sprintf("%d active", m.mcp.activeCount)
-		if m.mcp.errorCount > 0 {
-			summary += " · " + pluralize(m.mcp.errorCount, "error")
-		}
-		return summary + " · Enter for actions · " + keymap.DialogTest + " to test"
+		return mcpServerSummary(m.mcp.activeCount, m.mcp.errorCount) + " · Enter for actions · " + keymap.DialogTest + " to test"
 	}
 }
 
@@ -296,12 +292,7 @@ func (m Model) mcpItems() []dialog.Item[intent] {
 			markerColor = m.palette.Error
 		}
 
-		var descParts []string
-		if srv.Transport.Type == "stdio" {
-			descParts = append(descParts, "stdio: "+srv.Transport.Command)
-		} else {
-			descParts = append(descParts, "http: "+srv.Transport.URL)
-		}
+		descParts := []string{mcpTransportDescription(srv.Transport)}
 		if srv.OAuth.Configured {
 			switch {
 			case srv.OAuth.Error != "":
@@ -347,6 +338,21 @@ func (m Model) mcpItems() []dialog.Item[intent] {
 		})
 	}
 	return items
+}
+
+func mcpTransportDescription(transport domain.MCPServerTransport) string {
+	if transport.Type == "stdio" {
+		return "stdio: " + transport.Command
+	}
+	return "http: " + transport.URL
+}
+
+func mcpServerSummary(active, errors int) string {
+	summary := fmt.Sprintf("%d active", active)
+	if errors > 0 {
+		summary += " · " + pluralize(errors, "error")
+	}
+	return summary
 }
 
 func formatTUIWarningScope(srv domain.MCPServerView) string {
@@ -405,9 +411,7 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 			if m.backend == nil {
 				return m, m.setToast(toastError, "Backend unavailable")
 			}
-			m.mcp.oauthBusy = srv.Name
-			m.bumpDomain(domainMCP)
-			return m, tea.Batch(
+			return m.beginMCPOAuth(srv.Name), tea.Batch(
 				m.setToast(toastInfo, "Starting OAuth login for "+srv.Name+"…"),
 				m.startMCPOAuthCmd(srv.Name),
 			)
@@ -419,9 +423,7 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 				if m.backend == nil {
 					return m, m.setToast(toastError, "Backend unavailable")
 				}
-				m.mcp.oauthBusy = srv.Name
-				m.bumpDomain(domainMCP)
-				return m, tea.Batch(
+				return m.beginMCPOAuth(srv.Name), tea.Batch(
 					m.setToast(toastInfo, "Removing OAuth credentials for "+srv.Name+"…"),
 					m.logoutMCPOAuthCmd(srv.Name),
 				)
@@ -431,13 +433,19 @@ func (m Model) openMCPServerActions(srv domain.MCPServerView) (Model, tea.Cmd) {
 		}
 	}
 
-	subtitle := srv.Transport.Type
-	if srv.Transport.Type == "stdio" {
-		subtitle += " · " + srv.Transport.Command
-	} else {
-		subtitle += " · " + srv.Transport.URL
-	}
-	return m.menu("MCP: "+srv.Name, subtitle, items)
+	return m.menu("MCP: "+srv.Name, srv.Transport.Type+" · "+cmp.Or(srv.Transport.Command, srv.Transport.URL), items)
+}
+
+func (m Model) beginMCPOAuth(name string) Model {
+	m.mcp.oauthBusy = name
+	m.bumpDomain(domainMCP)
+	return m
+}
+
+func (m Model) endMCPOAuth() Model {
+	m.mcp.oauthBusy = ""
+	m.bumpDomain(domainMCP)
+	return m
 }
 
 func (m Model) startMCPTest(name string) (Model, tea.Cmd) {
@@ -457,20 +465,19 @@ func (m Model) startMCPTest(name string) (Model, tea.Cmd) {
 	)
 }
 
-func (m Model) applyMCPServersLoaded(msg mcpServersLoadedMsg) (Model, tea.Cmd) {
+func (m Model) applyMCPServersLoaded(msg mcpServersLoadedMsg) Model {
 	m.mcp.loading = false
+	m.bumpDomain(domainMCP)
 	if msg.err != nil {
 		m.mcp.err = formatError(msg.err)
-		m.bumpDomain(domainMCP)
-		return m, nil
+		return m
 	}
 	m.mcp.loaded = true
 	m.mcp.err = ""
 	m.mcp.servers = msg.result.Servers
 	m.mcp.activeCount = msg.result.ActiveCount
 	m.mcp.errorCount = msg.result.ErrorCount
-	m.bumpDomain(domainMCP)
-	return m, nil
+	return m
 }
 
 func (m Model) applyMCPServerToggled(msg mcpServerToggledMsg) (Model, tea.Cmd) {
@@ -528,8 +535,7 @@ func (d oauthMenuDialog) Update(msg tea.Msg, screen dialog.Size) (dialog.Dialog[
 }
 
 func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
-	m.mcp.oauthBusy = ""
-	m.bumpDomain(domainMCP)
+	m = m.endMCPOAuth()
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext("OAuth start failed", msg.err))
 	}
@@ -538,9 +544,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 		if m.backend == nil {
 			return m, m.setToast(toastError, "Backend unavailable")
 		}
-		m.mcp.oauthBusy = started.ServerName
-		m.bumpDomain(domainMCP)
-		return m, tea.Batch(
+		return m.beginMCPOAuth(started.ServerName), tea.Batch(
 			m.setToast(toastInfo, "Waiting for OAuth callback for "+started.ServerName+"…"),
 			m.completeMCPOAuthCmd(started.ServerName, started.FlowID, "", ""),
 		)
@@ -601,9 +605,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 						if m.backend == nil {
 							return m, m.setToast(toastError, "Backend unavailable")
 						}
-						m.mcp.oauthBusy = started.ServerName
-						m.bumpDomain(domainMCP)
-						return m, tea.Batch(
+						return m.beginMCPOAuth(started.ServerName), tea.Batch(
 							m.setToast(toastInfo, "Completing OAuth for "+started.ServerName+"…"),
 							m.completeMCPOAuthCmd(started.ServerName, started.FlowID, v[0], v[1]),
 						)
@@ -625,8 +627,7 @@ func (m Model) applyMCPOAuthStarted(msg mcpOAuthStartedMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) applyMCPOAuthCompleted(msg mcpOAuthCompletedMsg) (Model, tea.Cmd) {
-	m.mcp.oauthBusy = ""
-	m.bumpDomain(domainMCP)
+	m = m.endMCPOAuth()
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext("OAuth failed", msg.err))
 	}
@@ -664,8 +665,7 @@ func (m Model) applyMCPOAuthBrowserOpened(msg mcpOAuthBrowserOpenedMsg) (Model, 
 }
 
 func (m Model) applyMCPOAuthLoggedOut(msg mcpOAuthLoggedOutMsg) (Model, tea.Cmd) {
-	m.mcp.oauthBusy = ""
-	m.bumpDomain(domainMCP)
+	m = m.endMCPOAuth()
 	if msg.err != nil {
 		return m, m.setToast(toastError, formatErrorWithContext("OAuth logout failed", msg.err))
 	}
@@ -687,12 +687,7 @@ func (m Model) mcpStatusSection() statusSection {
 	}
 	summary := "none configured · /mcp"
 	if len(m.mcp.servers) > 0 {
-		parts := []string{fmt.Sprintf("%d active", m.mcp.activeCount)}
-		if m.mcp.errorCount > 0 {
-			parts = append(parts, pluralize(m.mcp.errorCount, "error"))
-		}
-		parts = append(parts, "/mcp")
-		summary = strings.Join(parts, " · ")
+		summary = mcpServerSummary(m.mcp.activeCount, m.mcp.errorCount) + " · /mcp"
 	}
 	return statusSection{
 		title: "MCP",

@@ -58,9 +58,8 @@ type hostMonitor struct {
 	notices   *noticeHub
 	sampler   func(string) service.HostHealth
 
+	run          backgroundLoop
 	mu           sync.Mutex
-	cancel       context.CancelFunc
-	wg           sync.WaitGroup
 	lastHealth   service.HostHealth
 	lastWarnings string
 }
@@ -76,33 +75,17 @@ func newHostMonitor(homeDir string, st *store.Store, ka *service.KeepAwake, noti
 }
 
 func (m *hostMonitor) Start(ctx context.Context) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cancel != nil {
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	m.cancel = cancel
-	m.wg.Add(1)
-	go m.loop(runCtx)
+	m.run.start(ctx, m.loop)
 }
 
 func (m *hostMonitor) Close() {
-	m.mu.Lock()
-	cancel := m.cancel
-	m.cancel = nil
-	m.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	m.wg.Wait()
+	m.run.stop()
 	if m.keepAwake != nil {
 		m.keepAwake.Close()
 	}
 }
 
 func (m *hostMonitor) loop(ctx context.Context) {
-	defer m.wg.Done()
 	m.checkOnce(ctx)
 	ticker := time.NewTicker(healthCheckInterval)
 	defer ticker.Stop()

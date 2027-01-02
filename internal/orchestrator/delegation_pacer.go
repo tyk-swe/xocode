@@ -105,16 +105,13 @@ type delegatedLaunchRequest struct {
 }
 
 type activeDelegatedRun struct {
-	runID          domain.RunID
-	threadID       domain.ThreadID
-	parentThreadID domain.ThreadID
-	startedAt      time.Time
+	runID    domain.RunID
+	threadID domain.ThreadID
 }
 
 type delegatedWaiter struct {
-	runID          domain.RunID
-	threadID       domain.ThreadID
-	parentThreadID domain.ThreadID
+	runID    domain.RunID
+	threadID domain.ThreadID
 }
 
 type accountPacerState struct {
@@ -293,12 +290,7 @@ func (p *delegationPacer) TryAcquireDelegated(instanceID domain.ProviderInstance
 		p.popHeadWaiterLocked(acc)
 	}
 
-	acc.activeDelegated[req.RunID] = activeDelegatedRun{
-		runID:          req.RunID,
-		threadID:       req.ThreadID,
-		parentThreadID: req.ParentThreadID,
-		startedAt:      now,
-	}
+	acc.activeDelegated[req.RunID] = activeDelegatedRun{runID: req.RunID, threadID: req.ThreadID}
 	acc.peakConcurrency = max(acc.peakConcurrency, len(acc.activeForeground)+len(acc.activeDelegated))
 	acc.lastGrantAt = now
 	p.runAccounts[req.RunID] = key
@@ -550,11 +542,7 @@ func (p *delegationPacer) enqueueWaiterLocked(acc *accountPacerState, req delega
 	if len(acc.waitersByParent[parent]) == 0 {
 		acc.parentOrder = append(acc.parentOrder, parent)
 	}
-	acc.waitersByParent[parent] = append(acc.waitersByParent[parent], delegatedWaiter{
-		runID:          req.RunID,
-		threadID:       req.ThreadID,
-		parentThreadID: parent,
-	})
+	acc.waitersByParent[parent] = append(acc.waitersByParent[parent], delegatedWaiter{runID: req.RunID, threadID: req.ThreadID})
 	acc.waiterIndex[req.RunID] = parent
 }
 

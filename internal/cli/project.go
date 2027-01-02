@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/client"
@@ -81,27 +82,31 @@ func bindProjectConfigFlags(cmd *cobra.Command, includeRemoval bool) *projectCon
 	return f
 }
 
+func changedPtr[T any](flags *pflag.FlagSet, name string, v T) *T {
+	if !flags.Changed(name) {
+		return nil
+	}
+	return &v
+}
+
 func (f *projectConfigFlags) toPatch(cmd *cobra.Command) (app.ProjectConfigPatch, error) {
-	var patch app.ProjectConfigPatch
 	flags := cmd.Flags()
-	if flags.Changed("workflow-triggers") {
-		patch.WorkflowTriggers = &f.workflowTriggers
-	}
-	if flags.Changed("title") {
-		v := f.title
-		patch.Title = &v
-	}
-	patch.TrackFolders = append([]string(nil), f.trackFolders...)
-	patch.UntrackFolders = append([]string(nil), f.untrackFolders...)
-	patch.IgnoreRepos = append([]string(nil), f.ignoreRepos...)
-	patch.UnignoreRepos = append([]string(nil), f.unignoreRepos...)
-	if flags.Changed("worktree-base") {
-		v := f.worktreeBaseDir
-		patch.WorktreeBaseDir = &v
-	}
-	if flags.Changed("worktree-branch-template") {
-		v := f.branchTemplate
-		patch.BranchTemplate = &v
+	patch := app.ProjectConfigPatch{
+		WorkflowTriggers:    changedPtr(flags, "workflow-triggers", f.workflowTriggers),
+		Title:               changedPtr(flags, "title", f.title),
+		TrackFolders:        append([]string(nil), f.trackFolders...),
+		UntrackFolders:      append([]string(nil), f.untrackFolders...),
+		IgnoreRepos:         append([]string(nil), f.ignoreRepos...),
+		UnignoreRepos:       append([]string(nil), f.unignoreRepos...),
+		WorktreeBaseDir:     changedPtr(flags, "worktree-base", f.worktreeBaseDir),
+		BranchTemplate:      changedPtr(flags, "worktree-branch-template", f.branchTemplate),
+		SparsePatternsPath:  changedPtr(flags, "worktree-sparse-patterns", f.sparsePatternsPath),
+		WorktreeLayoutHook:  changedPtr(flags, "worktree-layout-hook", f.worktreeLayoutHook),
+		CleanupEnabled:      changedPtr(flags, "worktree-cleanup-enabled", f.cleanupEnabled),
+		CleanupInactiveDays: changedPtr(flags, "worktree-cleanup-inactive-days", f.cleanupInactiveDays),
+		CleanupSettled:      changedPtr(flags, "worktree-cleanup-settled", f.cleanupSettled),
+		CleanupMergedPR:     changedPtr(flags, "worktree-cleanup-merged-pr", f.cleanupMergedPR),
+		CleanupProtectDirty: changedPtr(flags, "worktree-cleanup-protect-dirty", f.cleanupProtectDirty),
 	}
 	if flags.Changed("worktree-submodules") {
 		mode := domain.WorktreeSubmoduleMode(strings.TrimSpace(f.worktreeSubmodules))
@@ -109,34 +114,6 @@ func (f *projectConfigFlags) toPatch(cmd *cobra.Command) (app.ProjectConfigPatch
 			return app.ProjectConfigPatch{}, fmt.Errorf("invalid --worktree-submodules %q: expected none, init, or recursive", f.worktreeSubmodules)
 		}
 		patch.WorktreeSubmodules = &mode
-	}
-	if flags.Changed("worktree-sparse-patterns") {
-		v := f.sparsePatternsPath
-		patch.SparsePatternsPath = &v
-	}
-	if flags.Changed("worktree-layout-hook") {
-		v := f.worktreeLayoutHook
-		patch.WorktreeLayoutHook = &v
-	}
-	if flags.Changed("worktree-cleanup-enabled") {
-		v := f.cleanupEnabled
-		patch.CleanupEnabled = &v
-	}
-	if flags.Changed("worktree-cleanup-inactive-days") {
-		v := f.cleanupInactiveDays
-		patch.CleanupInactiveDays = &v
-	}
-	if flags.Changed("worktree-cleanup-settled") {
-		v := f.cleanupSettled
-		patch.CleanupSettled = &v
-	}
-	if flags.Changed("worktree-cleanup-merged-pr") {
-		v := f.cleanupMergedPR
-		patch.CleanupMergedPR = &v
-	}
-	if flags.Changed("worktree-cleanup-protect-dirty") {
-		v := f.cleanupProtectDirty
-		patch.CleanupProtectDirty = &v
 	}
 	return patch, nil
 }

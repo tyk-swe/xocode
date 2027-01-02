@@ -136,7 +136,7 @@ func (m Model) readPR(req forge.PRRequest) (Model, tea.Cmd) {
 			}
 			return m.details("Check logs", cmp.Or(text.String(), "No logs found")), nil
 		}
-		return m.details(req.Action+" "+req.PR, formatPRResult(req, r)), nil
+		return m.details(req.Action+" "+req.PR, formatPRResult(r)), nil
 	}, nil)
 }
 
@@ -246,6 +246,21 @@ func (m Model) prActions(base forge.PRRequest, pr forge.PullRequestReadResult, i
 		note += strings.Join(meta, " · ")
 	}
 	return m.menu(forge.PullRequestRef(pr.URL, pr.Number)+" "+pr.Title, note, items)
+}
+
+func recoveryDetail(errText string, fields ...string) string {
+	lines := []string{errText}
+	for i := 0; i+1 < len(fields); i += 2 {
+		if fields[i+1] == "" {
+			continue
+		}
+		if fields[i] == "" {
+			lines = append(lines, "", fields[i+1])
+		} else {
+			lines = append(lines, "", fields[i]+": "+fields[i+1])
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func textValue(v *string) string {
@@ -384,7 +399,7 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 				if len(req.Comments) > 0 {
 					m = m.closeDiff()
 				}
-				return m.details(title, formatPRResult(req, r)), nil
+				return m.details(title, formatPRResult(r)), nil
 			},
 			onFailureState: func(m Model, r forge.PRResult, _ error) (Model, tea.Cmd) {
 				if len(req.Comments) > 0 {
@@ -403,7 +418,7 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 				}
 				if len(r.StackSteps) > 0 {
 					formatted := formatError(err)
-					body := formatPRResult(req, r) + "\n\nError: " + formatted
+					body := formatPRResult(r) + "\n\nError: " + formatted
 					m = m.details(title, body)
 					toastCmd := m.setToast(toastError, formatted)
 					return m, toastCmd
@@ -453,7 +468,7 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 					}
 				}
 				if len(r.StackSteps) > 0 {
-					body := formatPRResult(req, r) + "\n\nError: " + errText
+					body := formatPRResult(r) + "\n\nError: " + errText
 					return &recoveryItem{
 						kind:        recoveryKindOperation,
 						title:       title,
@@ -464,19 +479,12 @@ func (m Model) confirmPR(req forge.PRRequest) (Model, tea.Cmd) {
 						restore:     func(m Model) (Model, tea.Cmd) { return m.details(title, body), nil },
 					}
 				}
-				detailLines := []string{errText}
-				if text := strings.TrimSpace(textValue(req.Title)); text != "" {
-					detailLines = append(detailLines, "", "Title: "+text)
-				}
-				if text := strings.TrimSpace(textValue(req.Body)); text != "" {
-					detailLines = append(detailLines, "", text)
-				}
 				return &recoveryItem{
 					kind:        recoveryKindOperation,
 					title:       title,
 					target:      cmp.Or(req.PR, textValue(req.Title), target),
 					errText:     errText,
-					detail:      strings.Join(detailLines, "\n"),
+					detail:      recoveryDetail(errText, "Title", strings.TrimSpace(textValue(req.Title)), "", strings.TrimSpace(textValue(req.Body))),
 					actionLabel: "restore",
 					restore:     func(m Model) (Model, tea.Cmd) { return m.editPR(req) },
 					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmPR(req) },
@@ -720,22 +728,12 @@ func (m Model) runStackedGit(req forge.StackedGitRequest) (Model, tea.Cmd) {
 					restore:     func(m Model) (Model, tea.Cmd) { return m.details(title, body), nil },
 				}
 			}
-			detailLines := []string{errText}
-			if req.Branch != "" {
-				detailLines = append(detailLines, "", "Branch: "+req.Branch)
-			}
-			if req.CommitMessage != "" {
-				detailLines = append(detailLines, "", "Commit message: "+req.CommitMessage)
-			}
-			if req.PRTitle != "" {
-				detailLines = append(detailLines, "", "PR title: "+req.PRTitle)
-			}
 			return &recoveryItem{
 				kind:        recoveryKindOperation,
 				title:       title,
 				target:      cmp.Or(req.Branch, req.PRTitle, targetLabel),
 				errText:     errText,
-				detail:      strings.Join(detailLines, "\n"),
+				detail:      recoveryDetail(errText, "Branch", req.Branch, "Commit message", req.CommitMessage, "PR title", req.PRTitle),
 				actionLabel: "restore",
 				restore:     func(m Model) (Model, tea.Cmd) { return m.stackedGitFormForAction(req) },
 				retry:       func(m Model) (Model, tea.Cmd) { return m.confirmStackedGit(req) },
@@ -836,19 +834,12 @@ func (m Model) runPRCheckout(req forge.PRCheckoutRequest) (Model, tea.Cmd) {
 					retry:       func(m Model) (Model, tea.Cmd) { return m.confirmPRForceSync(req, err) },
 				}
 			}
-			detailLines := []string{errText}
-			if req.Branch != "" {
-				detailLines = append(detailLines, "", "Branch: "+req.Branch)
-			}
-			if req.Title != "" {
-				detailLines = append(detailLines, "", "Title: "+req.Title)
-			}
 			return &recoveryItem{
 				kind:        recoveryKindOperation,
 				title:       title,
 				target:      cmp.Or(req.PR, req.Branch, targetLabel),
 				errText:     errText,
-				detail:      strings.Join(detailLines, "\n"),
+				detail:      recoveryDetail(errText, "Branch", req.Branch, "Title", req.Title),
 				actionLabel: "restore",
 				restore:     func(m Model) (Model, tea.Cmd) { return m.checkoutPRForm(req) },
 				retry:       func(m Model) (Model, tea.Cmd) { return m.runPRCheckout(req) },

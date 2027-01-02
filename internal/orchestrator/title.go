@@ -106,15 +106,15 @@ func queueFirstTitle(change *threadChange) {
 	}
 }
 
-func (w *Threads) handleThreadTitleGenerate(ctx context.Context, eff domain.OutboxEffect) error {
-	proj, ok, err := w.GetThreadProjection(ctx, eff.ThreadID)
+func (e *Threads) handleThreadTitleGenerate(ctx context.Context, eff domain.OutboxEffect) error {
+	proj, ok, err := e.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || proj.Thread.DeletedAt != nil || proj.Thread.Title != eff.Request.Title {
 		return err
 	}
-	if !w.canGenerateTitle(proj.Thread.ProviderInstanceID) {
+	if !e.canGenerateTitle(proj.Thread.ProviderInstanceID) {
 		return nil
 	}
-	title, genErr := w.generateThreadTitle(ctx, proj)
+	title, genErr := e.generateThreadTitle(ctx, proj)
 	if genErr != nil {
 		return genErr
 	}
@@ -127,13 +127,13 @@ func (w *Threads) handleThreadTitleGenerate(ctx context.Context, eff domain.Outb
 		Title:    title,
 		Replaces: eff.Request.Title,
 	}
-	_, decideErr := w.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
-		return w.policy.DecideThreadTitleGenerated(proj, cmd, now)
+	_, decideErr := e.decideThread(ctx, cmd.BaseCommand, func(proj domain.ThreadProjection, now time.Time) (CommandDecision, error) {
+		return e.policy.DecideThreadTitleGenerated(proj, cmd, now)
 	})
 	return decideErr
 }
 
-func (w *Threads) generateThreadTitle(ctx context.Context, proj domain.ThreadProjection) (string, error) {
+func (e *Threads) generateThreadTitle(ctx context.Context, proj domain.ThreadProjection) (string, error) {
 	genCtx, cancel := context.WithTimeout(ctx, titleTimeout)
 	defer cancel()
 	prompt := fmt.Sprintf(titlePrompt, handoff.BuildHandoff(&proj, titleContextChars).SummaryText)
@@ -141,10 +141,10 @@ func (w *Threads) generateThreadTitle(ctx context.Context, proj domain.ThreadPro
 		reply string
 		err   error
 	)
-	if w.textGen != nil {
-		reply, err = w.textGen.GenerateThreadTitle(genCtx, proj.Thread.ProviderInstanceID, proj.Thread.ModelSelection.Model, prompt)
+	if e.textGen != nil {
+		reply, err = e.textGen.GenerateThreadTitle(genCtx, proj.Thread.ProviderInstanceID, proj.Thread.ModelSelection.Model, prompt)
 	} else {
-		generator, ok := w.textGenerator(proj.Thread.ProviderInstanceID)
+		generator, ok := e.textGenerator(proj.Thread.ProviderInstanceID)
 		if !ok {
 			return "", errors.New("generate thread title: provider does not support text generation")
 		}

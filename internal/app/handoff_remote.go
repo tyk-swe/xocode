@@ -150,7 +150,7 @@ func populateGitHandoff(ctx context.Context, workdir string, bundle *ThreadHando
 		_ = tmpFile.Close()
 		defer os.Remove(tmpPath)
 
-		if _, err := gitRun(ctx, workdir, "bundle", "create", tmpPath, bundleSpec); err != nil {
+		if err := gitRun(ctx, workdir, "bundle", "create", tmpPath, bundleSpec); err != nil {
 			return fmt.Errorf("create git bundle: %w", err)
 		}
 		raw, err := os.ReadFile(tmpPath)
@@ -229,7 +229,7 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 			if err := os.MkdirAll(filepath.Dir(wtDir), 0o700); err != nil {
 				return domain.ThreadProjection{}, err
 			}
-			if _, err := gitRun(ctx, project.WorkspaceRoot, "worktree", "add", "--detach", wtDir, "HEAD"); err != nil {
+			if err := gitRun(ctx, project.WorkspaceRoot, "worktree", "add", "--detach", wtDir, "HEAD"); err != nil {
 				return domain.ThreadProjection{}, fmt.Errorf("create handoff worktree: %w", err)
 			}
 			targetWorkdir = wtDir
@@ -237,7 +237,7 @@ func (a *App) ImportThreadHandoff(ctx context.Context, in ImportThreadHandoffInp
 			worktreeOwned = true
 			defer func() {
 				if !imported {
-					_, _ = gitRun(context.WithoutCancel(ctx), project.WorkspaceRoot, "worktree", "remove", "--force", wtDir)
+					_ = gitRun(context.WithoutCancel(ctx), project.WorkspaceRoot, "worktree", "remove", "--force", wtDir)
 				}
 			}()
 		} else {
@@ -359,28 +359,28 @@ func applyGitHandoff(ctx context.Context, workdir string, bundle ThreadHandoffBu
 		defer os.Remove(tmpPath)
 
 		handoffRef := "refs/xocode/handoff/" + string(domain.NewThreadID())
-		if _, err := gitRun(ctx, workdir, "fetch", tmpPath, "HEAD:"+handoffRef); err != nil {
+		if err := gitRun(ctx, workdir, "fetch", tmpPath, "HEAD:"+handoffRef); err != nil {
 			return fmt.Errorf("fetch git handoff bundle: %w", err)
 		}
-		defer func() { _, _ = gitRun(context.WithoutCancel(ctx), workdir, "update-ref", "-d", handoffRef) }()
+		defer func() { _ = gitRun(context.WithoutCancel(ctx), workdir, "update-ref", "-d", handoffRef) }()
 		current, err := gitOutput(ctx, workdir, "branch", "--show-current")
 		if err != nil {
 			return err
 		}
 		switch {
 		case branch == "":
-			if _, err := gitRun(ctx, workdir, "checkout", "--no-overwrite-ignore", "--detach", handoffRef); err != nil {
+			if err := gitRun(ctx, workdir, "checkout", "--no-overwrite-ignore", "--detach", handoffRef); err != nil {
 				return fmt.Errorf("checkout handoff commit: %w", err)
 			}
 		case branch == current:
-			if _, err := gitRun(ctx, workdir, "merge-base", "--is-ancestor", "HEAD", handoffRef); err != nil {
+			if err := gitRun(ctx, workdir, "merge-base", "--is-ancestor", "HEAD", handoffRef); err != nil {
 				return fmt.Errorf("handoff would replace local commits on %q, use a new branch or --worktree", branch)
 			}
-			if _, err := gitRun(ctx, workdir, "merge", "--ff-only", "--no-overwrite-ignore", handoffRef); err != nil {
+			if err := gitRun(ctx, workdir, "merge", "--ff-only", "--no-overwrite-ignore", handoffRef); err != nil {
 				return fmt.Errorf("fast-forward handoff branch %q: %w", branch, err)
 			}
 		default:
-			if _, err := gitRun(ctx, workdir, "checkout", "--no-overwrite-ignore", "-b", branch, handoffRef); err != nil {
+			if err := gitRun(ctx, workdir, "checkout", "--no-overwrite-ignore", "-b", branch, handoffRef); err != nil {
 				return fmt.Errorf("create handoff branch %q: %w", branch, err)
 			}
 		}
@@ -428,14 +428,14 @@ func applyGitHandoff(ctx context.Context, workdir string, bundle ThreadHandoffBu
 	return nil
 }
 
-func gitRun(ctx context.Context, dir string, args ...string) ([]byte, error) {
+func gitRun(ctx context.Context, dir string, args ...string) error {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return out, fmt.Errorf("git %s: %s (%w)", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
+		return fmt.Errorf("git %s: %s (%w)", strings.Join(args, " "), strings.TrimSpace(string(out)), err)
 	}
-	return out, nil
+	return nil
 }
 
 func gitRawOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {

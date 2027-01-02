@@ -204,9 +204,7 @@ func (b builder) switchNotice(previous, next *domain.Run) (Entry, bool) {
 
 func (b builder) mode(run *domain.Run) domain.InteractionMode {
 	if run.ActiveAttemptID != nil {
-		if mode, ok := b.modes[*run.ActiveAttemptID]; ok {
-			return mode
-		}
+		return b.modes[*run.ActiveAttemptID]
 	}
 	return domain.InteractionModeDefault
 }

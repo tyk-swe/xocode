@@ -87,12 +87,8 @@ func RuntimeModes() []RuntimeModeInfo {
 }
 
 func RuntimeModeInfoFor(m RuntimeMode) RuntimeModeInfo {
-	if i := slices.IndexFunc(runtimeModeCatalog, func(info RuntimeModeInfo) bool { return info.Mode == m }); i >= 0 {
-		info := runtimeModeCatalog[i]
-		info.Aliases = slices.Clone(info.Aliases)
-		return info
-	}
-	info := runtimeModeCatalog[0]
+	i := max(slices.IndexFunc(runtimeModeCatalog, func(info RuntimeModeInfo) bool { return info.Mode == m }), 0)
+	info := runtimeModeCatalog[i]
 	info.Aliases = slices.Clone(info.Aliases)
 	return info
 }
@@ -191,12 +187,8 @@ func InteractionModes() []InteractionModeInfo {
 }
 
 func InteractionModeInfoFor(m InteractionMode) InteractionModeInfo {
-	if i := slices.IndexFunc(interactionModeCatalog, func(info InteractionModeInfo) bool { return info.Mode == m }); i >= 0 {
-		info := interactionModeCatalog[i]
-		info.Aliases = slices.Clone(info.Aliases)
-		return info
-	}
-	info := interactionModeCatalog[0]
+	i := max(slices.IndexFunc(interactionModeCatalog, func(info InteractionModeInfo) bool { return info.Mode == m }), 0)
+	info := interactionModeCatalog[i]
 	info.Aliases = slices.Clone(info.Aliases)
 	return info
 }

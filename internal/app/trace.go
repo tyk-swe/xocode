@@ -133,69 +133,53 @@ func (a *App) loadTraceProjections(ctx context.Context, in TraceSummaryInput) ([
 	})
 }
 
-func traceProjectionFromDomain(proj domain.ThreadProjection) store.TraceProjection {
-	runs := make([]store.TraceRun, len(proj.Runs))
-	for i, run := range proj.Runs {
-		runs[i] = store.TraceRun{
-			ID:                 run.ID,
-			ProviderInstanceID: run.ProviderInstanceID,
-			ModelSelection:     store.TraceModelSelection{Model: run.ModelSelection.Model},
-			Status:             run.Status,
-			ExecutedModel:      run.ExecutedModel,
-			RequestedAt:        run.RequestedAt,
-			StartedAt:          run.StartedAt,
-			CompletedAt:        run.CompletedAt,
-		}
-	}
-	attempts := make([]store.TraceRunAttempt, len(proj.Attempts))
-	for i, att := range proj.Attempts {
-		attempts[i] = store.TraceRunAttempt{
-			ID:    att.ID,
-			RunID: att.RunID,
-		}
-	}
-	turns := make([]store.TraceProviderTurn, len(proj.ProviderTurns))
-	for i, pt := range proj.ProviderTurns {
-		var usage *store.TraceTokenUsage
-		if pt.TokenUsage != nil {
-			usage = &store.TraceTokenUsage{
-				InputTokens:  pt.TokenUsage.InputTokens,
-				OutputTokens: pt.TokenUsage.OutputTokens,
-			}
-		}
-		turns[i] = store.TraceProviderTurn{
-			RunAttemptID: pt.RunAttemptID,
-			TokenUsage:   usage,
-		}
-	}
-	items := make([]store.TraceTurnItem, len(proj.TurnItems))
-	for i, item := range proj.TurnItems {
-		items[i] = store.TraceTurnItem{
-			ID:          item.ID,
-			Type:        item.Type,
-			RunID:       item.RunID,
-			Status:      item.Status,
-			ToolName:    item.ToolName,
-			StartedAt:   item.StartedAt,
-			CompletedAt: item.CompletedAt,
-		}
-	}
-	return store.TraceProjection{
-		Thread: store.TraceThread{
-			ID:        proj.Thread.ID,
-			ProjectID: proj.Thread.ProjectID,
-		},
-		Runs:          runs,
-		Attempts:      attempts,
-		ProviderTurns: turns,
-		TurnItems:     items,
-	}
-}
-
 func BuildTraceSummary(projections []domain.ThreadProjection, since *time.Time) TraceSummary {
 	slim := make([]store.TraceProjection, len(projections))
 	for i, proj := range projections {
-		slim[i] = traceProjectionFromDomain(proj)
+		runs := make([]store.TraceRun, len(proj.Runs))
+		for j, run := range proj.Runs {
+			runs[j] = store.TraceRun{
+				ID:                 run.ID,
+				ProviderInstanceID: run.ProviderInstanceID,
+				ModelSelection:     store.TraceModelSelection{Model: run.ModelSelection.Model},
+				Status:             run.Status,
+				ExecutedModel:      run.ExecutedModel,
+				RequestedAt:        run.RequestedAt,
+				StartedAt:          run.StartedAt,
+				CompletedAt:        run.CompletedAt,
+			}
+		}
+		attempts := make([]store.TraceRunAttempt, len(proj.Attempts))
+		for j, att := range proj.Attempts {
+			attempts[j] = store.TraceRunAttempt{ID: att.ID, RunID: att.RunID}
+		}
+		turns := make([]store.TraceProviderTurn, len(proj.ProviderTurns))
+		for j, pt := range proj.ProviderTurns {
+			var usage *store.TraceTokenUsage
+			if pt.TokenUsage != nil {
+				usage = &store.TraceTokenUsage{InputTokens: pt.TokenUsage.InputTokens, OutputTokens: pt.TokenUsage.OutputTokens}
+			}
+			turns[j] = store.TraceProviderTurn{RunAttemptID: pt.RunAttemptID, TokenUsage: usage}
+		}
+		items := make([]store.TraceTurnItem, len(proj.TurnItems))
+		for j, item := range proj.TurnItems {
+			items[j] = store.TraceTurnItem{
+				ID:          item.ID,
+				Type:        item.Type,
+				RunID:       item.RunID,
+				Status:      item.Status,
+				ToolName:    item.ToolName,
+				StartedAt:   item.StartedAt,
+				CompletedAt: item.CompletedAt,
+			}
+		}
+		slim[i] = store.TraceProjection{
+			Thread:        store.TraceThread{ID: proj.Thread.ID, ProjectID: proj.Thread.ProjectID},
+			Runs:          runs,
+			Attempts:      attempts,
+			ProviderTurns: turns,
+			TurnItems:     items,
+		}
 	}
 	return buildTraceSummary(slim, since)
 }

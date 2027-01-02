@@ -119,9 +119,7 @@ func stripCodeFence(raw string) string {
 }
 
 func cleanCommitMessage(reply string) string {
-	s := stripCodeFence(reply)
-	s = strings.Trim(s, "\"'`")
-	return strings.TrimSpace(s)
+	return strings.TrimSpace(strings.Trim(stripCodeFence(reply), "\"'`"))
 }
 
 func cleanBranchName(reply string) string {

@@ -25,14 +25,6 @@ var directTools = map[string]bool{
 	ToolSearchName:              true,
 }
 
-var proxyDirectTools = map[string]bool{
-	"orchestrator_capabilities": true,
-	"delegate_task":             true,
-	"task_status":               true,
-	ToolSearchName:              true,
-	ToolCallName:                true,
-}
-
 type SearchableTool struct {
 	Name        string
 	Description string
@@ -59,7 +51,7 @@ func newExposureTracker() *exposureTracker {
 func (e *exposureTracker) isListed(sessionID, toolName, mode string) bool {
 	switch mode {
 	case "deferred-proxy":
-		return proxyDirectTools[toolName]
+		return directTools[toolName] || toolName == ToolCallName
 	case "deferred":
 		if directTools[toolName] {
 			return true

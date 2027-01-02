@@ -827,12 +827,7 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 		return domain.MCPHealthStatus{}, err
 	}
 	if resErr != nil {
-		return domain.MCPHealthStatus{
-			OK:        false,
-			CheckedAt: time.Now().UTC(),
-			LatencyMs: time.Since(started).Milliseconds(),
-			Error:     resErr.Error(),
-		}, nil
+		return mcpProbeFailure(started, resErr.Error()), nil
 	}
 
 	var transport mcp.Transport
@@ -854,12 +849,7 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 	case "http":
 		probeClient, err := a.mcpProbeHTTPClient(timeout, srv.URL, srv.Headers)
 		if err != nil {
-			return domain.MCPHealthStatus{
-				OK:        false,
-				CheckedAt: time.Now().UTC(),
-				LatencyMs: time.Since(started).Milliseconds(),
-				Error:     err.Error(),
-			}, nil
+			return mcpProbeFailure(started, err.Error()), nil
 		}
 		transport = &mcp.StreamableClientTransport{
 			Endpoint:   srv.URL,
@@ -867,23 +857,13 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 			MaxRetries: -1,
 		}
 	default:
-		return domain.MCPHealthStatus{
-			OK:        false,
-			CheckedAt: time.Now().UTC(),
-			LatencyMs: time.Since(started).Milliseconds(),
-			Error:     fmt.Sprintf("unsupported MCP transport %q", srv.Type),
-		}, nil
+		return mcpProbeFailure(started, fmt.Sprintf("unsupported MCP transport %q", srv.Type)), nil
 	}
 
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "xocode-probe", Version: "1.0.0"}, nil)
 	session, err := mcpClient.Connect(probeCtx, transport, nil)
 	if err != nil {
-		return domain.MCPHealthStatus{
-			OK:        false,
-			CheckedAt: time.Now().UTC(),
-			LatencyMs: time.Since(started).Milliseconds(),
-			Error:     err.Error(),
-		}, nil
+		return mcpProbeFailure(started, err.Error()), nil
 	}
 	defer session.Close()
 
@@ -900,6 +880,15 @@ func (a *App) TestMCPServer(ctx context.Context, in domain.MCPServerTestInput) (
 		status.ToolCount = len(toolsRes.Tools)
 	}
 	return status, nil
+}
+
+func mcpProbeFailure(started time.Time, message string) domain.MCPHealthStatus {
+	return domain.MCPHealthStatus{
+		OK:        false,
+		CheckedAt: time.Now().UTC(),
+		LatencyMs: time.Since(started).Milliseconds(),
+		Error:     message,
+	}
 }
 
 func newMCPHTTPClient() *http.Client {

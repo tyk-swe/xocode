@@ -34,6 +34,69 @@ func openTestStore(t *testing.T) *Store {
 	return s
 }
 
+func openRawSQLite(t *testing.T, dbPath string) *sql.DB {
+	t.Helper()
+	dsn, err := dataSourceNameForOpen(dbPath, true)
+	if err != nil {
+		t.Fatalf("dataSourceName: %v", err)
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	if _, err := db.ExecContext(context.Background(), `
+CREATE TABLE schema_migrations (
+	version INTEGER PRIMARY KEY,
+	name TEXT NOT NULL,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		_ = db.Close()
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	return db
+}
+
+func applyMigrationsUpTo(t *testing.T, ctx context.Context, db *sql.DB, appliedAt time.Time, stop func(migration) bool) bool {
+	t.Helper()
+	for _, m := range migrations {
+		if stop(m) {
+			return true
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			_ = db.Close()
+			t.Fatalf("begin migration %d (%s): %v", m.version, m.name, err)
+		}
+		if m.sql != "" {
+			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if m.run != nil {
+			if err := m.run(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				_ = db.Close()
+				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+			m.version, m.name, formatTime(appliedAt),
+		); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
+		}
+		if err := tx.Commit(); err != nil {
+			_ = db.Close()
+			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
+		}
+	}
+	return false
+}
+
 func TestOpenWALAndIdempotentMigration(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -1218,40 +1281,9 @@ func TestThreadSearchMigrationBackfillsExistingProjections(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "pre_m10.db")
 
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
+	rawDB := openRawSQLite(t, dbPath)
 	now := time.Now().UTC()
-	for _, m := range migrations {
-		if m.version >= 10 {
-			break
-		}
-		if _, err := rawDB.ExecContext(ctx, m.sql); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("apply migration %d: %v", m.version, err)
-		}
-		if _, err := rawDB.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(now),
-		); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d: %v", m.version, err)
-		}
-	}
+	applyMigrationsUpTo(t, ctx, rawDB, now, func(m migration) bool { return m.version >= 10 })
 
 	pid := domain.NewProjectID()
 	liveID := domain.NewThreadID()
@@ -1474,60 +1506,9 @@ func TestThreadSearchMigration27BackfillsNormalizedTextAndCJKBigrams(t *testing.
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "pre_m27.db")
 
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
+	rawDB := openRawSQLite(t, dbPath)
 	now := time.Now().UTC()
-	for _, m := range migrations {
-		if m.version >= 27 {
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin migration %d: %v", m.version, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d sql: %v", m.version, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d run: %v", m.version, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(now),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d: %v", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d: %v", m.version, err)
-		}
-	}
+	applyMigrationsUpTo(t, ctx, rawDB, now, func(m migration) bool { return m.version >= 27 })
 
 	pid := domain.NewProjectID()
 	tid := domain.NewThreadID()
@@ -1811,60 +1792,9 @@ func TestWorkflowStepWaitDeadlineMigrationBackfillAndQueryPlan(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
+	rawDB := openRawSQLite(t, dbPath)
 	baseNow := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
-	for _, m := range migrations {
-		if m.version >= 15 {
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin tx for migration %d: %v", m.version, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d: %v", m.version, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("run migration %d: %v", m.version, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(baseNow),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d: %v", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d: %v", m.version, err)
-		}
-	}
+	applyMigrationsUpTo(t, ctx, rawDB, baseNow, func(m migration) bool { return m.version >= 15 })
 
 	insertPreMigrationRun := func(runID domain.WorkflowRunID, status domain.WorkflowRunStatus) {
 		t.Helper()
@@ -2838,66 +2768,14 @@ func TestToolPayloadPruningMigrationUpgrade(t *testing.T) {
 	ctx := context.Background()
 	dbPath := filepath.Join(t.TempDir(), "pre_prune_migration.db")
 
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
+	rawDB := openRawSQLite(t, dbPath)
 
 	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
 	cutoff := now.Add(-7 * 24 * time.Hour)
 	oldTime := cutoff.Add(-48 * time.Hour)
-	foundTarget := false
-	for _, m := range migrations {
-		if m.name == "tool_payload_pruning_indexes_and_watermarks" {
-			foundTarget = true
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin tx for migration %d (%s): %v", m.version, m.name, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(now),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
-		}
-	}
-	if !foundTarget {
+	if !applyMigrationsUpTo(t, ctx, rawDB, now, func(m migration) bool {
+		return m.name == "tool_payload_pruning_indexes_and_watermarks"
+	}) {
 		_ = rawDB.Close()
 		t.Fatalf("migration tool_payload_pruning_indexes_and_watermarks not found")
 	}
@@ -4185,7 +4063,7 @@ func BenchmarkSyncThreadSearchDocs(b *testing.B) {
 			var rev int64 = 1
 			for b.Loop() {
 				proj.Messages[lastIdx].Text = fmt.Sprintf("Settled revision %d with searchable content", rev)
-				if err := syncThreadSearchDocMessages(ctx, s.DB(), proj, targetIDs); err != nil {
+				if err := syncThreadSearchDocItems(ctx, s.DB(), proj, targetIDs, nil); err != nil {
 					b.Fatal(err)
 				}
 				rev++
@@ -4477,64 +4355,10 @@ func TestMigration20BackfillsNeedsRecovery(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "v19.db")
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
+	rawDB := openRawSQLite(t, dbPath)
 
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	foundTarget := false
-	for _, m := range migrations {
-		if m.version == 20 {
-			foundTarget = true
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin tx for migration %d (%s): %v", m.version, m.name, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(now),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
-		}
-	}
-	if !foundTarget {
+	if !applyMigrationsUpTo(t, ctx, rawDB, now, func(m migration) bool { return m.version == 20 }) {
 		_ = rawDB.Close()
 		t.Fatal("migration 20 not found")
 	}
@@ -4647,60 +4471,9 @@ func TestThreadAttachmentsMigrationBackfillSyncAndQueryPlan(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "state.sqlite")
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
+	rawDB := openRawSQLite(t, dbPath)
 	baseNow := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
-	for _, m := range migrations {
-		if m.version >= 20 {
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin tx for migration %d: %v", m.version, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d: %v", m.version, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("run migration %d: %v", m.version, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(baseNow),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d: %v", m.version, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d: %v", m.version, err)
-		}
-	}
+	applyMigrationsUpTo(t, ctx, rawDB, baseNow, func(m migration) bool { return m.version >= 20 })
 
 	pid := domain.NewProjectID()
 	liveID := domain.NewThreadID()
@@ -4984,62 +4757,8 @@ func TestMigrateProjectionMaintenanceCandidates(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "xocode.db")
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-	foundTarget := false
-	for _, m := range migrations {
-		if m.version >= 23 {
-			foundTarget = true
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin migration %d: %v", m.version, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(now),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
-		}
-	}
-	if !foundTarget {
+	rawDB := openRawSQLite(t, dbPath)
+	if !applyMigrationsUpTo(t, ctx, rawDB, now, func(m migration) bool { return m.version >= 23 }) {
 		_ = rawDB.Close()
 		t.Fatal("migration 23 not found")
 	}
@@ -5227,62 +4946,8 @@ func TestMigrateProjectionBusyIndex(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "v27.db")
 	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 
-	dsn, err := dataSourceName(dbPath)
-	if err != nil {
-		t.Fatalf("dataSourceName: %v", err)
-	}
-	rawDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		t.Fatalf("sql.Open: %v", err)
-	}
-	if _, err := rawDB.ExecContext(ctx, `
-CREATE TABLE schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TEXT NOT NULL
-);`); err != nil {
-		_ = rawDB.Close()
-		t.Fatalf("create schema_migrations: %v", err)
-	}
-	foundTarget := false
-	for _, m := range migrations {
-		if m.version >= 28 {
-			foundTarget = true
-			break
-		}
-		tx, err := rawDB.BeginTx(ctx, nil)
-		if err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("begin migration %d: %v", m.version, err)
-		}
-		if m.sql != "" {
-			if _, err := tx.ExecContext(ctx, m.sql); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("apply migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if m.run != nil {
-			if err := m.run(ctx, tx); err != nil {
-				_ = tx.Rollback()
-				_ = rawDB.Close()
-				t.Fatalf("run migration %d (%s): %v", m.version, m.name, err)
-			}
-		}
-		if _, err := tx.ExecContext(ctx,
-			"INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
-			m.version, m.name, formatTime(now),
-		); err != nil {
-			_ = tx.Rollback()
-			_ = rawDB.Close()
-			t.Fatalf("record migration %d (%s): %v", m.version, m.name, err)
-		}
-		if err := tx.Commit(); err != nil {
-			_ = rawDB.Close()
-			t.Fatalf("commit migration %d (%s): %v", m.version, m.name, err)
-		}
-	}
-	if !foundTarget {
+	rawDB := openRawSQLite(t, dbPath)
+	if !applyMigrationsUpTo(t, ctx, rawDB, now, func(m migration) bool { return m.version >= 28 }) {
 		_ = rawDB.Close()
 		t.Fatal("migration 28 not found")
 	}
@@ -5384,8 +5049,8 @@ INSERT INTO thread_projections (
 		t.Fatalf("close rawDB: %v", err)
 	}
 
-	if _, err := OpenCurrent(ctx, dbPath); !errors.Is(err, ErrSchemaOutdated) {
-		t.Fatalf("OpenCurrent on v27 db = %v, want ErrSchemaOutdated", err)
+	if _, err := open(ctx, dbPath, (*Store).requireCurrentSchema); !errors.Is(err, ErrSchemaOutdated) {
+		t.Fatalf("open without migrating a v27 db = %v, want ErrSchemaOutdated", err)
 	}
 
 	s, err := Open(ctx, dbPath)
@@ -5439,11 +5104,11 @@ INSERT INTO thread_projections (
 		t.Fatalf("close store: %v", err)
 	}
 
-	sCurrent, err := OpenCurrent(ctx, dbPath)
+	sCurrent, err := open(ctx, dbPath, (*Store).requireCurrentSchema)
 	if err != nil {
-		t.Fatalf("OpenCurrent after v28 migration: %v", err)
+		t.Fatalf("open without migrating after v28 migration: %v", err)
 	}
-	checkBusy(sCurrent, "via OpenCurrent")
+	checkBusy(sCurrent, "without migrating")
 
 	if _, err := sCurrent.DB().ExecContext(ctx, "DELETE FROM schema_migrations WHERE version >= 28"); err != nil {
 		_ = sCurrent.Close()

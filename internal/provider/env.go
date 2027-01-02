@@ -130,11 +130,8 @@ func ResolveCodexSessionStoreKey(configDir, shadowHome string, env map[string]st
 		if info, err := os.Stat(sessionsPath); err == nil && info.IsDir() {
 			return canonicalPath(sessionsPath)
 		}
-		base := ResolveCodexBaseHome(configDir, env)
-		return canonicalPath(filepath.Join(base, "sessions"))
 	}
-	base := ResolveCodexBaseHome(configDir, env)
-	return canonicalPath(filepath.Join(base, "sessions"))
+	return canonicalPath(filepath.Join(ResolveCodexBaseHome(configDir, env), "sessions"))
 }
 
 func PrepareCodexShadowHome(shadowHome, baseHome string) (string, error) {

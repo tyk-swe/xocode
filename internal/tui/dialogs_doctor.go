@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/dustin/go-humanize"
 
@@ -31,26 +32,8 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 	m.doctor.err = ""
 	m.bumpDomain(domainDoctor)
 	m = m.openTextWithDomains("Doctor", dialog.Large, domainDoctor|domainTheme, doctorBody,
-		modelAction("r", "refresh", func(m Model) (Model, tea.Cmd) {
-			if m.doctor.loading {
-				return m, nil
-			}
-			m.doctor.loading = true
-			m.doctor.fixing = false
-			m.doctor.err = ""
-			m.bumpDomain(domainDoctor)
-			return m, m.loadDoctorCmd(false)
-		}),
-		modelAction("f", "fix", func(m Model) (Model, tea.Cmd) {
-			if m.doctor.loading {
-				return m, nil
-			}
-			m.doctor.loading = true
-			m.doctor.fixing = true
-			m.doctor.err = ""
-			m.bumpDomain(domainDoctor)
-			return m, m.loadDoctorCmd(true)
-		}),
+		modelAction("r", "refresh", func(m Model) (Model, tea.Cmd) { return m.startDoctor(false) }),
+		modelAction("f", "fix", func(m Model) (Model, tea.Cmd) { return m.startDoctor(true) }),
 		modelAction("s", "signal", func(m Model) (Model, tea.Cmd) {
 			return m.openDoctorProcessPicker()
 		}),
@@ -62,6 +45,17 @@ func (m Model) openDoctor() (Model, tea.Cmd) {
 		}),
 	)
 	return m, m.loadDoctorCmd(false)
+}
+
+func (m Model) startDoctor(fix bool) (Model, tea.Cmd) {
+	if m.doctor.loading {
+		return m, nil
+	}
+	m.doctor.loading = true
+	m.doctor.fixing = fix
+	m.doctor.err = ""
+	m.bumpDomain(domainDoctor)
+	return m, m.loadDoctorCmd(fix)
 }
 
 func (m Model) applyProcessSignaled(msg processSignaledMsg) (Model, tea.Cmd) {
@@ -225,11 +219,7 @@ func (m Model) showOfflineTriageBundle(bundle TriageBundle) (Model, tea.Cmd) {
 			if strings.TrimSpace(path) == "" {
 				return
 			}
-			prefix := fmt.Sprintf("%-*s", statusLabelWidth, ui.Truncate(name, statusLabelWidth-1))
-			for part := range strings.SplitSeq(ansi.Wrap(oneLine(path), max(width-statusLabelWidth, 1), ""), "\n") {
-				lines = append(lines, label.Render(prefix)+value.Render(part))
-				prefix = strings.Repeat(" ", statusLabelWidth)
-			}
+			lines = appendLabelLines(lines, label, value, ui.Truncate(name, statusLabelWidth-1), path, width)
 		}
 		addRow("Directory", bundle.Dir)
 		addRow("Context", bundle.ContextPath)
@@ -250,6 +240,15 @@ func (m Model) showOfflineTriageBundle(bundle TriageBundle) (Model, tea.Cmd) {
 		toast = fmt.Sprintf("Offline triage bundle ready (%s) · run `xocode triage` to continue", dir)
 	}
 	return next, next.setToast(toastWarn, toast)
+}
+
+func appendLabelLines(lines []string, label, value lipgloss.Style, name, text string, width int) []string {
+	prefix := fmt.Sprintf("%-*s", statusLabelWidth, name)
+	for part := range strings.SplitSeq(ansi.Wrap(oneLine(text), max(width-statusLabelWidth, 1), ""), "\n") {
+		lines = append(lines, label.Render(prefix)+value.Render(part))
+		prefix = strings.Repeat(" ", statusLabelWidth)
+	}
+	return lines
 }
 
 func doctorBody(m Model, width int) []string {
@@ -302,11 +301,7 @@ func doctorBody(m Model, width int) []string {
 			if row.value == "" {
 				continue
 			}
-			name := fmt.Sprintf("%-*s", statusLabelWidth, ui.Truncate(row.label, statusLabelWidth-1))
-			for part := range strings.SplitSeq(ansi.Wrap(oneLine(row.value), max(width-statusLabelWidth, 1), ""), "\n") {
-				rows = append(rows, label.Render(name)+value.Render(part))
-				name = strings.Repeat(" ", statusLabelWidth)
-			}
+			rows = appendLabelLines(rows, label, value, ui.Truncate(row.label, statusLabelWidth-1), row.value, width)
 		}
 		if len(rows) == 0 {
 			continue
@@ -326,7 +321,7 @@ func doctorEnvironmentSection(report DoctorReport) statusSection {
 	}
 	gitVal := "unavailable"
 	if report.Git.Available {
-		gitVal = strings.TrimSpace(fmt.Sprintf("available (%s)", strings.Join(slicesNonEmpty(report.Git.Version, report.Git.Path), ", ")))
+		gitVal = fmt.Sprintf("available (%s)", joinNonEmpty(report.Git.Version, report.Git.Path))
 	} else if report.Git.Error != "" {
 		gitVal = "unavailable (" + report.Git.Error + ")"
 	}
@@ -668,12 +663,12 @@ func doctorProcessesSection(diag service.ProcessDiagnostics) statusSection {
 	return statusSection{title: "Child Processes", rows: rows}
 }
 
-func slicesNonEmpty(values ...string) []string {
-	out := make([]string, 0, len(values))
+func joinNonEmpty(values ...string) string {
+	parts := make([]string, 0, len(values))
 	for _, v := range values {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			out = append(out, trimmed)
+			parts = append(parts, trimmed)
 		}
 	}
-	return out
+	return strings.Join(parts, ", ")
 }

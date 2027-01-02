@@ -241,8 +241,3 @@ func usageLimitPending(proj domain.ThreadProjection, now time.Time) (domain.Run,
 	}
 	return proj.AutoResume(now)
 }
-
-func usageLimitRetryDue(proj domain.ThreadProjection, now time.Time) (domain.Run, bool) {
-	run, resetAt, ok := usageLimitPending(proj, now)
-	return run, ok && !resetAt.After(now)
-}

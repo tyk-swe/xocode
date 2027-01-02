@@ -77,21 +77,20 @@ func (m Model) SetRoots(root string, additionalDirs []string) (Model, tea.Cmd) {
 		return m.sync(), nil
 	}
 	m.scannedAt = time.Now()
-	dirsCopy := slices.Clone(cleaned)
-	return m.sync(), func() tea.Msg {
-		files, paths := scanWorkspaceFiles(root, dirsCopy, fileLimit)
-		return FilesMsg{root: root, additionalDirs: dirsCopy, files: files, filePaths: paths}
-	}
+	return m.sync(), scanWorkspaceCmd(root, cleaned)
 }
 
 func (m Model) RefreshFiles() (Model, tea.Cmd) {
 	if (m.root == "" && len(m.additionalDirs) == 0) || (!m.scannedAt.IsZero() && time.Since(m.scannedAt) < fileRefreshTTL) {
 		return m, nil
 	}
-	root := m.root
-	dirsCopy := slices.Clone(m.additionalDirs)
 	m.scannedAt = time.Now()
-	return m, func() tea.Msg {
+	return m, scanWorkspaceCmd(m.root, m.additionalDirs)
+}
+
+func scanWorkspaceCmd(root string, dirs []string) tea.Cmd {
+	dirsCopy := slices.Clone(dirs)
+	return func() tea.Msg {
 		files, paths := scanWorkspaceFiles(root, dirsCopy, fileLimit)
 		return FilesMsg{root: root, additionalDirs: dirsCopy, files: files, filePaths: paths}
 	}
@@ -122,19 +121,17 @@ func (m Model) Dismiss() Model {
 }
 
 func (m Model) Accept() (Model, string) {
-	switch m.popup.kind {
-	case popupCommands:
-		command := m.popup.commands[m.popup.cursor]
-		if !command.NeedsArgs {
-			if typed := strings.TrimPrefix(strings.TrimSpace(m.input.Value()), "/"); slices.Contains(command.Aliases, typed) {
-				return m.Reset(), "/" + typed
-			}
-			return m.Reset(), "/" + command.Slash
-		}
-		return m.Complete(), ""
-	default:
+	if m.popup.kind != popupCommands {
 		return m.Complete(), ""
 	}
+	command := m.popup.commands[m.popup.cursor]
+	if command.NeedsArgs {
+		return m.Complete(), ""
+	}
+	if typed := strings.TrimPrefix(strings.TrimSpace(m.input.Value()), "/"); slices.Contains(command.Aliases, typed) {
+		return m.Reset(), "/" + typed
+	}
+	return m.Reset(), "/" + command.Slash
 }
 
 func (m Model) Complete() Model {
@@ -579,7 +576,11 @@ func (m Model) Token() string {
 	}
 	return ""
 }
-func (m Model) WithChoices(choices []prompt.Choice) Model { m.choices = choices; return m.sync() }
+
+func (m Model) WithChoices(choices []prompt.Choice) Model {
+	m.choices = choices
+	return m.sync()
+}
 
 func (m Model) Reference(label, text string) Model {
 	return m.insertReference(label, text, nil)

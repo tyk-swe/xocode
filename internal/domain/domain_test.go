@@ -161,11 +161,6 @@ func TestThreadGroupRulesAndLegacyDeserialization(t *testing.T) {
 	if got := NormalizeThreadGroupTitle("   "); got != "Thread group" {
 		t.Fatalf("NormalizeThreadGroupTitle(blank) = %q, want %q", got, "Thread group")
 	}
-	group := NewThreadGroup("  Refactor parser ")
-	if group.ID == "" || group.Title != "Refactor parser" {
-		t.Fatalf("unexpected group: %+v", group)
-	}
-
 	rootID := NewThreadID()
 	subRel := ThreadRelationshipSubagent
 	if !CanShareThreadGroup(AppThread{ID: rootID, Lineage: ThreadLineage{RootThreadID: rootID}}) {
@@ -194,22 +189,11 @@ func TestThreadGroupRulesAndLegacyDeserialization(t *testing.T) {
 
 func TestEffectClassificationDisjoint(t *testing.T) {
 	for _, eff := range ProcessBoundEffectTypes {
-		if !IsProcessBoundEffect(eff) {
-			t.Fatalf("expected %s to be process-bound", eff)
-		}
-		if IsReplaySafeEffect(eff) {
+		if slices.Contains(ReplaySafeEffectTypes, eff) {
 			t.Fatalf("effect %s cannot be both process-bound and replay-safe", eff)
 		}
 	}
-	for _, eff := range ReplaySafeEffectTypes {
-		if !IsReplaySafeEffect(eff) {
-			t.Fatalf("expected %s to be replay-safe", eff)
-		}
-		if IsProcessBoundEffect(eff) {
-			t.Fatalf("effect %s cannot be both replay-safe and process-bound", eff)
-		}
-	}
-	if !IsProcessBoundEffect(EffectProviderThreadRollback) || IsReplaySafeEffect(EffectProviderThreadRollback) {
+	if slices.Contains(ReplaySafeEffectTypes, EffectProviderThreadRollback) {
 		t.Fatal("EffectProviderThreadRollback must be process-bound and never blindly replayed")
 	}
 }

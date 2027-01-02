@@ -23,19 +23,19 @@ type forkOutcome struct {
 	fallback       *domain.ContextHandoff
 }
 
-func (w *Transfers) forkPendingContext(
+func (e *Transfers) forkPendingContext(
 	ctx context.Context,
 	pending domain.ContextTransfer,
 	target forkTarget,
 ) (forkOutcome, error) {
-	source, found, err := w.threadsService.GetThreadProjection(ctx, pending.SourceThreadID)
+	source, found, err := e.threadsService.GetThreadProjection(ctx, pending.SourceThreadID)
 	if err != nil || !found || source.Thread.DeletedAt != nil {
 		return forkOutcome{}, err
 	}
-	return w.forkNativeThread(ctx, source, pending.SourcePoint.RunID, target)
+	return e.forkNativeThread(ctx, source, pending.SourcePoint.RunID, target)
 }
 
-func (w *Transfers) forkNativeThread(
+func (e *Transfers) forkNativeThread(
 	ctx context.Context,
 	source domain.ThreadProjection,
 	forkRunID *domain.RunID,
@@ -43,7 +43,7 @@ func (w *Transfers) forkNativeThread(
 ) (forkOutcome, error) {
 	capabilities := target.adapter.Capabilities()
 	portable := forkOutcome{
-		fallback: handoff.BuildHandoffAt(&source, forkRunID, w.effectiveHandoffBudget(capabilities), w.now()),
+		fallback: handoff.BuildHandoffAt(&source, forkRunID, e.effectiveHandoffBudget(capabilities), e.now()),
 	}
 
 	sourceThread := activeProviderThread(&source, target.adapter.InstanceID())
@@ -58,7 +58,7 @@ func (w *Transfers) forkNativeThread(
 		return portable, nil
 	}
 
-	handle, newSession, err := w.forkSession(ctx, source.Thread.ID, target)
+	handle, newSession, err := e.forkSession(ctx, source.Thread.ID, target)
 	if err != nil {
 		return forkOutcome{}, err
 	}
@@ -67,7 +67,7 @@ func (w *Transfers) forkNativeThread(
 		SourceProviderTurns:  providerTurnsForThread(&source, sourceThread.ID),
 		ProviderTurnID:       fromTurn,
 		TargetThreadID:       target.thread.ID,
-		Tools:                w.sessions.ToolsFor(handle, target.thread),
+		Tools:                e.sessions.ToolsFor(handle, target.thread),
 		ModelSelection:       &target.model,
 		RuntimePolicy:        &target.policy,
 	})
@@ -78,18 +78,18 @@ func (w *Transfers) forkNativeThread(
 	return forkOutcome{providerThread: &forked, handle: handle, newSession: newSession}, nil
 }
 
-func (w *Transfers) forkSession(
+func (e *Transfers) forkSession(
 	ctx context.Context,
 	sourceThreadID domain.ThreadID,
 	target forkTarget,
 ) (provider.SessionHandle, bool, error) {
 	if target.adapter.Capabilities().Sessions.SupportsMultipleProviderThreadsPerSession {
-		if shared, ok := w.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy, target.model.Model); ok {
+		if shared, ok := e.sessions.ShareSession(sourceThreadID, target.thread.ID, target.adapter, target.policy, target.model.Model); ok {
 			return shared, false, nil
 		}
 	}
 	thread := target.thread
-	return w.sessions.EnsureSession(ctx, target.thread.ID, target.adapter, provider.OpenSessionInput{
+	return e.sessions.EnsureSession(ctx, target.thread.ID, target.adapter, provider.OpenSessionInput{
 		AppThread:      &thread,
 		ThreadID:       target.thread.ID,
 		ModelSelection: target.model,

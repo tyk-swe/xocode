@@ -174,10 +174,6 @@ func (r renderer) user(user User, width int) []string {
 	return r.panelWithFooter(r.modeColor(user.Mode), content, footer, width)
 }
 
-func (r renderer) card(content []string, width int) []string {
-	return r.panel(r.palette.Screen, content, width)
-}
-
 func (r renderer) icon(state State, icon string) (string, lipgloss.Style) {
 	switch state {
 	case Pending:
@@ -323,15 +319,19 @@ func (r renderer) explored(group Explored, width int, open, focused bool) drawin
 	return drawing{lines: lines, expandable: true, truncatedRows: truncatedRows}
 }
 
+func editSubject(paths []string) string {
+	switch {
+	case len(paths) == 1:
+		return paths[0]
+	case len(paths) > 1:
+		return fmt.Sprintf("%d files", len(paths))
+	}
+	return "files"
+}
+
 func (r renderer) edit(edit Edit, width int, open, focused bool) drawing {
 	muted := r.fg(r.palette.Muted)
-	subject := "files"
-	switch {
-	case len(edit.Paths) == 1:
-		subject = edit.Paths[0]
-	case len(edit.Paths) > 1:
-		subject = fmt.Sprintf("%d files", len(edit.Paths))
-	}
+	subject := editSubject(edit.Paths)
 	prefix := "← "
 	if edit.State == Pending {
 		prefix = ui.SpinnerSlot + " "
@@ -587,7 +587,7 @@ func (r renderer) todos(todos Todos, width int) []string {
 			content = append(content, r.filled(prefix, style)+r.filled(line, style))
 		}
 	}
-	return r.card(content, width)
+	return r.panel(r.palette.Screen, content, width)
 }
 
 func (r renderer) plan(plan Plan, width int, open, focused bool) drawing {
@@ -612,11 +612,12 @@ func (r renderer) plan(plan Plan, width int, open, focused bool) drawing {
 
 func (r renderer) turnEnd(turn TurnEnd, width int) string {
 	muted := r.fg(r.palette.Muted)
-	mode := "Build"
+	line := indent + r.fg(r.modeColor(turn.Mode)).Render("▣ ")
 	if turn.Mode == domain.InteractionModePlan {
-		mode = "Plan"
+		line += r.fg(r.palette.Text).Render("Plan")
+	} else {
+		line += r.fg(r.palette.Text).Render("Build")
 	}
-	line := indent + r.fg(r.modeColor(turn.Mode)).Render("▣ ") + r.fg(r.palette.Text).Render(mode)
 	var details []string
 	if turn.Model != "" {
 		details = append(details, turn.Model)

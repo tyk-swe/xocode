@@ -35,11 +35,11 @@ type Workspaces struct {
 	worker         *EffectWorker
 }
 
-func (w *Workspaces) TryAcquireCacheReclaimLease(dir string) (func(), bool) {
-	if w == nil || w.runsService == nil || w.runsService.leases == nil {
+func (e *Workspaces) TryAcquireCacheReclaimLease(dir string) (func(), bool) {
+	if e == nil || e.runsService == nil || e.runsService.leases == nil {
 		return func() {}, true
 	}
-	return w.runsService.leases.TryAcquireExclusive("", dir)
+	return e.runsService.leases.TryAcquireExclusive("", dir)
 }
 
 type WorktreeHandoffInput struct {
@@ -304,12 +304,12 @@ func (e *Workspaces) runHandoffSetup(ctx context.Context, in WorktreeHandoffInpu
 	}
 }
 
-func (w *Workspaces) resolveThreadCwd(ctx context.Context, proj domain.ThreadProjection) (string, error) {
+func (e *Workspaces) resolveThreadCwd(ctx context.Context, proj domain.ThreadProjection) (string, error) {
 	if strings.TrimSpace(proj.Thread.WorktreePath) != "" {
 		return proj.Thread.WorktreePath, nil
 	}
 	if proj.Thread.ProjectID != "" {
-		p, ok, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+		p, ok, err := e.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 		if err != nil {
 			return "", err
 		}

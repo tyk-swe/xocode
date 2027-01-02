@@ -72,7 +72,6 @@ func (a *App) SlashCommands(ctx context.Context, target domain.WorkspaceTarget) 
 }
 
 type resolvedSlashCommand struct {
-	matched          bool
 	text             string
 	modelSelection   *domain.ModelSelection
 	runtimeMode      *domain.RuntimeMode
@@ -101,8 +100,7 @@ func (a *App) resolveSlashCommand(
 	}
 	cmd := catalog.Commands[idx]
 	res := resolvedSlashCommand{
-		matched: true,
-		text:    prompt.ExpandSlashCommand(cmd, rawArgs),
+		text: prompt.ExpandSlashCommand(cmd, rawArgs),
 	}
 
 	targetProvider := domain.ProviderInstanceID(strings.TrimSpace(cmd.Provider))

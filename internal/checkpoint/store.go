@@ -614,22 +614,21 @@ func (s *Store) deleteRefsAfterRepo(ctx context.Context, repoRoot, threadID, pre
 
 	var deleted []string
 	var stdin bytes.Buffer
-	for _, info := range refs {
-		if info.Ordinal <= keepOrdinal {
-			continue
-		}
-		deleted = append(deleted, info.Ref)
+	queueDelete := func(ref string) {
+		deleted = append(deleted, ref)
 		stdin.WriteString("delete ")
-		stdin.WriteString(info.Ref)
+		stdin.WriteString(ref)
 		stdin.WriteByte('\n')
+	}
+	for _, info := range refs {
+		if info.Ordinal > keepOrdinal {
+			queueDelete(info.Ref)
+		}
 	}
 	if keepOrdinal < 0 {
 		if redoRef, err := RedoRefName(threadID); err == nil {
 			if _, exists, checkErr := resolveCommitRef(ctx, repoRoot, redoRef, timeout); checkErr == nil && exists {
-				deleted = append(deleted, redoRef)
-				stdin.WriteString("delete ")
-				stdin.WriteString(redoRef)
-				stdin.WriteByte('\n')
+				queueDelete(redoRef)
 			}
 		}
 	}

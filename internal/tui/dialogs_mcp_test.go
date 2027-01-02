@@ -140,7 +140,7 @@ func TestMCPDialogListToggleTestOAuthAndStatusSummary(t *testing.T) {
 	assertScreen(t, m, []string{"OAuth login: docs", "Wait for browser callback"}, nil)
 
 	m = typeText(t, m, "Wait for browser callback")
-	m = sendKey(t, m, press(tea.KeyEnter))
+	sendKey(t, m, press(tea.KeyEnter))
 	fb.mu.Lock()
 	completeCount := len(fb.mcpOAuthCompletes)
 	fb.mu.Unlock()

@@ -67,9 +67,7 @@ func WithConnector(connect Connector) Option {
 }
 
 func WithStdin(stdin io.Reader) Option {
-	return func(c *cliConfig) {
-		c.stdin = stdin
-	}
+	return func(c *cliConfig) { c.stdin = stdin }
 }
 
 func WithStreams(stdout, stderr io.Writer) Option {
@@ -80,39 +78,27 @@ func WithStreams(stdout, stderr io.Writer) Option {
 }
 
 func WithTUIRunner(fn TUIRunner) Option {
-	return func(c *cliConfig) {
-		c.tuiRunner = fn
-	}
+	return func(c *cliConfig) { c.tuiRunner = fn }
 }
 
 func WithACPRegistry(client acpregistry.Client) Option {
-	return func(c *cliConfig) {
-		c.acpRegistry = client
-	}
+	return func(c *cliConfig) { c.acpRegistry = client }
 }
 
 func WithVendorUpgrader(coord *provider.UpgradeCoordinator) Option {
-	return func(c *cliConfig) {
-		c.vendorUpgrader = coord
-	}
+	return func(c *cliConfig) { c.vendorUpgrader = coord }
 }
 
 func WithInteractiveCheck(fn InteractiveCheck) Option {
-	return func(c *cliConfig) {
-		c.interactiveCheck = fn
-	}
+	return func(c *cliConfig) { c.interactiveCheck = fn }
 }
 
 func WithTriageLookPath(fn TriageLookPath) Option {
-	return func(c *cliConfig) {
-		c.triageLookPath = fn
-	}
+	return func(c *cliConfig) { c.triageLookPath = fn }
 }
 
 func WithTriageLauncher(fn TriageLauncher) Option {
-	return func(c *cliConfig) {
-		c.triageLauncher = fn
-	}
+	return func(c *cliConfig) { c.triageLauncher = fn }
 }
 
 func IsInteractiveTTY(stdin io.Reader, stdout io.Writer) bool {

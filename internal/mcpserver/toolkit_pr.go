@@ -68,6 +68,10 @@ type prTargetInput struct {
 	Host       string `json:"host,omitempty"`
 }
 
+func prIdentityFields(host, repository string, number int, url string) map[string]any {
+	return map[string]any{"host": host, "repository": repository, "number": number, "url": url}
+}
+
 func resolvePRIdentity(in prTargetInput) (forge.PullRequestIdentity, error) {
 	if in.URL != "" {
 		return forge.ParsePullRequestURL(in.URL)
@@ -136,33 +140,24 @@ func (b *toolkitBuilder) storedPRIdentity(ctx context.Context, tid domain.Thread
 }
 
 func (b *toolkitBuilder) handleLinkPR(ctx context.Context, input prTargetInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	id, err := b.linkedPRIdentity(ctx, tid, input)
 	if err != nil {
 		return nil, err
 	}
-	already, err := b.linkPullRequest(ctx, tid, id)
+	already, err := forge.LinkPR(ctx, b.backend.Store, tid, id, domain.PRLinkAgent)
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	res := map[string]any{
-		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
-		"alreadyLinked": already,
-	}
+	res := prIdentityFields(id.Host, id.Repository, id.Number, id.URL)
+	res["alreadyLinked"] = already
 	if b.scope.IsSubagent {
 		res["next"] = childPRReportNext
 	}
 	return res, nil
-}
-
-func (b *toolkitBuilder) linkPullRequest(ctx context.Context, tid domain.ThreadID, id forge.PullRequestIdentity) (bool, error) {
-	return forge.LinkPR(ctx, b.backend.Store, tid, id, domain.PRLinkAgent)
 }
 
 type linkPRsInput struct {
@@ -171,11 +166,8 @@ type linkPRsInput struct {
 }
 
 func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	invalid := []string{}
@@ -186,7 +178,7 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 			invalid = append(invalid, raw)
 			continue
 		}
-		exists, err := b.linkPullRequest(ctx, tid, id)
+		exists, err := forge.LinkPR(ctx, b.backend.Store, tid, id, domain.PRLinkAgent)
 		if err != nil {
 			return nil, mapOrchestratorError(err)
 		}
@@ -204,11 +196,8 @@ func (b *toolkitBuilder) handleLinkPRs(ctx context.Context, input linkPRsInput) 
 }
 
 func (b *toolkitBuilder) handleUnlinkPR(ctx context.Context, input prTargetInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	id, err := b.storedPRIdentity(ctx, tid, input)
@@ -225,11 +214,8 @@ type unlinkPRsInput struct {
 }
 
 func (b *toolkitBuilder) handleUnlinkPRs(ctx context.Context, input unlinkPRsInput) (any, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	prs, err := b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
@@ -344,21 +330,18 @@ func (b *toolkitBuilder) handleWatchPR(ctx context.Context, input watchPRInput) 
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	return map[string]any{
-		"host": watch.Host, "repository": watch.Repository, "number": watch.Number, "url": watch.URL,
-		"watching": watch.Watching, "wasWatching": wasWatching, "until": watch.WatchUntil, "checks": watch.LastChecks, "headSha": watch.HeadSHA,
-	}, nil
+	res := prIdentityFields(watch.Host, watch.Repository, watch.Number, watch.URL)
+	res["watching"], res["wasWatching"], res["until"] = watch.Watching, wasWatching, watch.WatchUntil
+	res["checks"], res["headSha"] = watch.LastChecks, watch.HeadSHA
+	return res, nil
 }
 
 func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInput) (any, error) {
 	if err := forbidSubagent(b.scope, "unwatch_pull_request"); err != nil {
 		return nil, err
 	}
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return nil, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return nil, err
 	}
 	id, err := b.storedPRIdentity(ctx, tid, input)
@@ -369,10 +352,9 @@ func (b *toolkitBuilder) handleUnwatchPR(ctx context.Context, input prTargetInpu
 	if err != nil {
 		return nil, mapOrchestratorError(err)
 	}
-	return map[string]any{
-		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
-		"watching": false, "wasWatching": wasWatching,
-	}, nil
+	res := prIdentityFields(id.Host, id.Repository, id.Number, id.URL)
+	res["watching"], res["wasWatching"] = false, wasWatching
+	return res, nil
 }
 
 type writePRGuidesInput struct {
@@ -422,10 +404,9 @@ func (b *toolkitBuilder) handleWritePRGuides(ctx context.Context, input writePRG
 			continue
 		}
 		outcome, detail := b.backend.PRGuides.StartGuide(ctx, cwd, id, generate)
-		outcomes = append(outcomes, map[string]any{
-			"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
-			"outcome": outcome, "detail": detail,
-		})
+		entry := prIdentityFields(id.Host, id.Repository, id.Number, id.URL)
+		entry["outcome"], entry["detail"] = outcome, detail
+		outcomes = append(outcomes, entry)
 	}
 	return map[string]any{"guides": outcomes}, nil
 }
@@ -442,10 +423,9 @@ func (b *toolkitBuilder) handleReadPRGuide(ctx context.Context, input prTargetIn
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
-	return map[string]any{
-		"host": rec.Host, "repository": rec.Repository, "number": rec.Number, "url": id.URL,
-		"guide": rec.Guide, "run": rec.Run, "currentHeadSha": headSHA, "stale": stale,
-	}, nil
+	res := prIdentityFields(rec.Host, rec.Repository, rec.Number, id.URL)
+	res["guide"], res["run"], res["currentHeadSha"], res["stale"] = rec.Guide, rec.Run, headSHA, stale
+	return res, nil
 }
 
 type prReadInput struct {
@@ -597,10 +577,8 @@ func (b *toolkitBuilder) handlePRCreate(ctx context.Context, input prCreateInput
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
-	res := map[string]any{
-		"host": result.Host, "repository": result.Repository, "number": result.Number, "url": result.URL,
-		"headBranch": cmp.Or(result.HeadBranch, strings.TrimSpace(input.Head)), "created": created,
-	}
+	res := prIdentityFields(result.Host, result.Repository, result.Number, result.URL)
+	res["headBranch"], res["created"] = cmp.Or(result.HeadBranch, strings.TrimSpace(input.Head)), created
 	if b.scope.IsSubagent {
 		res["next"] = childPRReportNext
 	}
@@ -648,10 +626,9 @@ func (b *toolkitBuilder) handlePRRespond(ctx context.Context, input prRespondInp
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
-	return map[string]any{
-		"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL,
-		"replied": replied, "resolved": resolved,
-	}, nil
+	res := prIdentityFields(id.Host, id.Repository, id.Number, id.URL)
+	res["replied"], res["resolved"] = replied, resolved
+	return res, nil
 }
 
 type prReviewInput struct {
@@ -696,10 +673,9 @@ func (b *toolkitBuilder) handlePRMerge(ctx context.Context, input prMergeInput) 
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
-	return map[string]any{
-		"host": out.Host, "repository": out.Repository, "number": out.Number, "url": out.URL,
-		"state": state,
-	}, nil
+	res := prIdentityFields(out.Host, out.Repository, out.Number, out.URL)
+	res["state"] = state
+	return res, nil
 }
 
 type prMergeStackInput struct {
@@ -709,25 +685,33 @@ type prMergeStackInput struct {
 	Auto            bool   `json:"auto,omitempty"`
 }
 
-func (b *toolkitBuilder) handlePRMergeStack(ctx context.Context, input prMergeStackInput) (any, error) {
-	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
-		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
-	}
+func (b *toolkitBuilder) prStackTarget(ctx context.Context, input prTargetInput) (string, forge.PullRequestIdentity, []domain.ThreadLinkedPullRequest, error) {
 	tid, err := b.targetThreadID(input.ThreadID)
 	if err != nil {
-		return nil, err
+		return "", forge.PullRequestIdentity{}, nil, err
 	}
 	cwd, err := b.threadCwd(ctx, tid)
 	if err != nil {
-		return nil, err
+		return "", forge.PullRequestIdentity{}, nil, err
 	}
-	id, err := resolvePRIdentity(input.prTargetInput)
+	id, err := resolvePRIdentity(input)
 	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
+		return "", forge.PullRequestIdentity{}, nil, fail(ErrCodeInvalidRequest, err.Error())
 	}
 	var linked []domain.ThreadLinkedPullRequest
 	if b.backend.Store != nil && tid != "" {
 		linked, _ = b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
+	}
+	return cwd, id, linked, nil
+}
+
+func (b *toolkitBuilder) handlePRMergeStack(ctx context.Context, input prMergeStackInput) (any, error) {
+	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
+		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
+	}
+	cwd, id, linked, err := b.prStackTarget(ctx, input.prTargetInput)
+	if err != nil {
+		return nil, err
 	}
 	res, err := forge.MergeStack(ctx, b.backend.Forge, forge.MergeStackInput{
 		Cwd:             cwd,
@@ -754,21 +738,9 @@ func (b *toolkitBuilder) handlePRRebaseStack(ctx context.Context, input prRebase
 	if strings.TrimSpace(input.ExpectedHeadSHA) == "" {
 		return nil, fail(ErrCodeInvalidRequest, "expectedHeadSha is required, read the pull request first")
 	}
-	tid, err := b.targetThreadID(input.ThreadID)
+	cwd, id, linked, err := b.prStackTarget(ctx, input.prTargetInput)
 	if err != nil {
 		return nil, err
-	}
-	cwd, err := b.threadCwd(ctx, tid)
-	if err != nil {
-		return nil, err
-	}
-	id, err := resolvePRIdentity(input.prTargetInput)
-	if err != nil {
-		return nil, fail(ErrCodeInvalidRequest, err.Error())
-	}
-	var linked []domain.ThreadLinkedPullRequest
-	if b.backend.Store != nil && tid != "" {
-		linked, _ = b.backend.Store.ThreadLinks().ListPullRequests(ctx, tid)
 	}
 	res, err := forge.RebaseStack(ctx, b.backend.Forge, forge.RebaseStackInput{
 		Cwd:             cwd,
@@ -815,7 +787,9 @@ func (b *toolkitBuilder) handleCILogs(ctx context.Context, input ciLogsInput) (a
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
-	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL, "checks": checks}, nil
+	res := prIdentityFields(id.Host, id.Repository, id.Number, id.URL)
+	res["checks"] = checks
+	return res, nil
 }
 
 type ciRerunInput struct {
@@ -832,5 +806,7 @@ func (b *toolkitBuilder) handleCIRerun(ctx context.Context, input ciRerunInput) 
 	if err != nil {
 		return nil, forgeFailure(err)
 	}
-	return map[string]any{"host": id.Host, "repository": id.Repository, "number": id.Number, "url": id.URL, "checks": checks}, nil
+	res := prIdentityFields(id.Host, id.Repository, id.Number, id.URL)
+	res["checks"] = checks
+	return res, nil
 }

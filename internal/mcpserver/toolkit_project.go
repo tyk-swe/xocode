@@ -151,15 +151,9 @@ func (b *toolkitBuilder) validateProjectSettings(ctx context.Context, model *dom
 	if model == nil {
 		return nil
 	}
-	var callerThread domain.AppThread
-	if b.scope.ThreadID != "" {
-		caller, err := b.projection(ctx, b.scope.ThreadID)
-		if err != nil {
-			return err
-		}
-		callerThread = caller.Thread
-	} else {
-		callerThread = b.scope.externalCallerThread()
+	callerThread, err := b.callerThread(ctx)
+	if err != nil {
+		return err
 	}
 	if _, ok := b.backend.Registry.Get(model.InstanceID); !ok {
 		return failf(ErrCodeProviderUnavailable, "provider %q is not registered", model.InstanceID)
@@ -374,15 +368,11 @@ func (b *toolkitBuilder) handleThreadLaunch(ctx context.Context, input threadLau
 }
 
 func (b *toolkitBuilder) launchThread(ctx context.Context, input threadLaunchInput) (any, error) {
-	var callerThread domain.AppThread
-	if b.scope.ThreadID != "" {
-		caller, err := b.projection(ctx, b.scope.ThreadID)
-		if err != nil {
-			return nil, err
-		}
-		callerThread = caller.Thread
-	} else {
-		callerThread = b.scope.externalCallerThread()
+	callerThread, err := b.callerThread(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if b.scope.ThreadID == "" {
 		if b.backend.Config != nil {
 			callerThread.ModelSelection = b.backend.Config().DefaultModelSelection()
 			callerThread.ProviderInstanceID = callerThread.ModelSelection.InstanceID
@@ -536,6 +526,17 @@ func launchResult(proj domain.ThreadProjection, input threadLaunchInput) map[str
 		"runId":          runID,
 		"status":         status,
 	}
+}
+
+func (b *toolkitBuilder) callerThread(ctx context.Context) (domain.AppThread, error) {
+	if b.scope.ThreadID == "" {
+		return b.scope.externalCallerThread(), nil
+	}
+	caller, err := b.projection(ctx, b.scope.ThreadID)
+	if err != nil {
+		return domain.AppThread{}, err
+	}
+	return caller.Thread, nil
 }
 
 func (b *toolkitBuilder) project(ctx context.Context, id string) (domain.Project, error) {

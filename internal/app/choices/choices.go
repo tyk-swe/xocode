@@ -95,35 +95,20 @@ func selectDefaultProvider(
 			return cfg.Defaults.Provider, nil
 		}
 		if fallback := pickDeterministicAvailable(providers, available); fallback != "" {
-			if requested := cmp.Or(projectDefault, cfg.Defaults.Provider); requested != "" && requested != fallback {
-				return fallback, &ProviderFallback{
-					Requested: requested,
-					Selected:  fallback,
-					Reason:    "unavailable",
-				}
-			}
-			return fallback, nil
+			return providerFallback(cmp.Or(projectDefault, cfg.Defaults.Provider), fallback, "unavailable")
 		}
 	}
 	if cfg.Defaults.Provider != "" && slices.Contains(providers, cfg.Defaults.Provider) {
-		if projectDefault != "" && projectDefault != cfg.Defaults.Provider {
-			return cfg.Defaults.Provider, &ProviderFallback{
-				Requested: projectDefault,
-				Selected:  cfg.Defaults.Provider,
-				Reason:    "not registered",
-			}
-		}
-		return cfg.Defaults.Provider, nil
+		return providerFallback(projectDefault, cfg.Defaults.Provider, "not registered")
 	}
-	selected := providers[0]
-	if requested := cmp.Or(projectDefault, cfg.Defaults.Provider); requested != "" && requested != selected {
-		return selected, &ProviderFallback{
-			Requested: requested,
-			Selected:  selected,
-			Reason:    "not registered",
-		}
+	return providerFallback(cmp.Or(projectDefault, cfg.Defaults.Provider), providers[0], "not registered")
+}
+
+func providerFallback(requested, selected domain.ProviderInstanceID, reason string) (domain.ProviderInstanceID, *ProviderFallback) {
+	if requested == "" || requested == selected {
+		return selected, nil
 	}
-	return selected, nil
+	return selected, &ProviderFallback{Requested: requested, Selected: selected, Reason: reason}
 }
 
 func pickDeterministicAvailable(providers, available []domain.ProviderInstanceID) domain.ProviderInstanceID {

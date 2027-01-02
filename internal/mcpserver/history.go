@@ -177,17 +177,9 @@ func pageCoversTerminalTaskResult(task domain.Subagent, child domain.ThreadProje
 	var targetItem *domain.TurnItem
 	var targetMsgID *domain.MessageID
 	visibleItems := child.VisibleTurnItems()
-	for i := len(visibleItems) - 1; i >= 0; i-- {
-		it := visibleItems[i].Item
-		if it.RunID == nil || *it.RunID != run.ID {
-			continue
-		}
-		if it.Type == domain.TurnItemAssistantMessage && strings.TrimSpace(it.Text) != "" {
-			copyItem := it
-			targetItem = &copyItem
-			break
-		}
-	}
+	targetItem = lastRunItem(visibleItems, run.ID, func(it domain.TurnItem) bool {
+		return it.Type == domain.TurnItemAssistantMessage && strings.TrimSpace(it.Text) != ""
+	})
 	if targetItem == nil {
 		for i := len(child.Messages) - 1; i >= 0; i-- {
 			msg := child.Messages[i]
@@ -199,17 +191,9 @@ func pageCoversTerminalTaskResult(task domain.Subagent, child domain.ThreadProje
 		}
 	}
 	if targetItem == nil && targetMsgID == nil {
-		for i := len(visibleItems) - 1; i >= 0; i-- {
-			it := visibleItems[i].Item
-			if it.RunID == nil || *it.RunID != run.ID {
-				continue
-			}
-			if it.Type == domain.TurnItemError && (it.Failure != nil || strings.TrimSpace(it.Text) != "") {
-				copyItem := it
-				targetItem = &copyItem
-				break
-			}
-		}
+		targetItem = lastRunItem(visibleItems, run.ID, func(it domain.TurnItem) bool {
+			return it.Type == domain.TurnItemError && (it.Failure != nil || strings.TrimSpace(it.Text) != "")
+		})
 	}
 	if targetItem == nil && targetMsgID == nil {
 		return false
@@ -229,6 +213,15 @@ func pageCoversTerminalTaskResult(task domain.Subagent, child domain.ThreadProje
 		}
 	}
 	return false
+}
+
+func lastRunItem(items []domain.ProjectedTurnItem, runID domain.RunID, match func(domain.TurnItem) bool) *domain.TurnItem {
+	for i := len(items) - 1; i >= 0; i-- {
+		if item := items[i].Item; item.RunID != nil && *item.RunID == runID && match(item) {
+			return &item
+		}
+	}
+	return nil
 }
 
 func (in threadReadInput) matches(row domain.ProjectedTurnItem) bool {

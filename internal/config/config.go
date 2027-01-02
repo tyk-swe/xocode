@@ -1048,11 +1048,7 @@ func parseConfigWithPolicy(homeDir, path string, data []byte, policy ManagedPoli
 	if err != nil {
 		return Config{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	if undecoded := md.Undecoded(); len(undecoded) > 0 {
-		keys := make([]string, len(undecoded))
-		for i, k := range undecoded {
-			keys[i] = k.String()
-		}
+	if keys := undecodedTOMLKeys(md); len(keys) > 0 {
 		return Config{}, fmt.Errorf("parse config %s: unknown config keys: %s", path, strings.Join(keys, ", "))
 	}
 
@@ -1474,6 +1470,18 @@ func validateTextGeneration(t TextGenerationConfig) error {
 	return nil
 }
 
+func undecodedTOMLKeys(md toml.MetaData) []string {
+	undecoded := md.Undecoded()
+	if len(undecoded) == 0 {
+		return nil
+	}
+	keys := make([]string, len(undecoded))
+	for i, k := range undecoded {
+		keys[i] = k.String()
+	}
+	return keys
+}
+
 func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, tokens []PairingToken, peers map[string]PeerEnvironment) error {
 	if srv.Port < 0 || srv.Port > 65535 {
 		return fmt.Errorf("invalid server.port %d: expected 0..65535", srv.Port)
@@ -1484,32 +1492,23 @@ func validateRemoteAndDiagnostics(srv ServerConfig, diag DiagnosticsConfig, toke
 	if (srv.TLSCertFile == "") != (srv.TLSKeyFile == "") {
 		return fmt.Errorf("server.tls_cert_file and server.tls_key_file must both be set")
 	}
-	if diag.PruneIntervalHours < 0 {
-		return fmt.Errorf("invalid diagnostics.prune_interval_hours %d", diag.PruneIntervalHours)
-	}
-	if diag.OutboxRetentionHours < 0 {
-		return fmt.Errorf("invalid diagnostics.outbox_retention_hours %d", diag.OutboxRetentionHours)
-	}
-	if diag.ToolPayloadRetentionDays < 0 {
-		return fmt.Errorf("invalid diagnostics.tool_payload_retention_days %d", diag.ToolPayloadRetentionDays)
-	}
-	if diag.TraceMaxBytes < 0 {
-		return fmt.Errorf("invalid diagnostics.trace_max_bytes %d", diag.TraceMaxBytes)
-	}
-	if diag.TraceMaxFiles < 0 {
-		return fmt.Errorf("invalid diagnostics.trace_max_files %d", diag.TraceMaxFiles)
-	}
-	if diag.TraceBatchWindowMs < 0 {
-		return fmt.Errorf("invalid diagnostics.trace_batch_window_ms %d", diag.TraceBatchWindowMs)
-	}
-	if diag.IncrementalVacuumBatchPages < 0 {
-		return fmt.Errorf("invalid diagnostics.incremental_vacuum_batch_pages %d", diag.IncrementalVacuumBatchPages)
-	}
-	if diag.IncrementalVacuumMaxWALBytes < 0 {
-		return fmt.Errorf("invalid diagnostics.incremental_vacuum_max_wal_bytes %d", diag.IncrementalVacuumMaxWALBytes)
-	}
-	if diag.IncrementalVacuumRestMs < 0 {
-		return fmt.Errorf("invalid diagnostics.incremental_vacuum_rest_ms %d", diag.IncrementalVacuumRestMs)
+	for _, check := range []struct {
+		name  string
+		value int64
+	}{
+		{"diagnostics.prune_interval_hours", int64(diag.PruneIntervalHours)},
+		{"diagnostics.outbox_retention_hours", int64(diag.OutboxRetentionHours)},
+		{"diagnostics.tool_payload_retention_days", int64(diag.ToolPayloadRetentionDays)},
+		{"diagnostics.trace_max_bytes", diag.TraceMaxBytes},
+		{"diagnostics.trace_max_files", int64(diag.TraceMaxFiles)},
+		{"diagnostics.trace_batch_window_ms", int64(diag.TraceBatchWindowMs)},
+		{"diagnostics.incremental_vacuum_batch_pages", int64(diag.IncrementalVacuumBatchPages)},
+		{"diagnostics.incremental_vacuum_max_wal_bytes", diag.IncrementalVacuumMaxWALBytes},
+		{"diagnostics.incremental_vacuum_rest_ms", int64(diag.IncrementalVacuumRestMs)},
+	} {
+		if check.value < 0 {
+			return fmt.Errorf("invalid %s %d", check.name, check.value)
+		}
 	}
 	for _, tok := range tokens {
 		if strings.TrimSpace(tok.ID) == "" || strings.TrimSpace(tok.TokenHash) == "" {
@@ -1658,39 +1657,30 @@ func validateGitHubConfig(g GitHubConfig) error {
 	isValidSegment := func(seg string) bool {
 		return seg != "" && !strings.HasPrefix(seg, "-") && !strings.ContainsAny(seg, " \t\r\n\x00/\\?#@")
 	}
-	if err := checkMap("hosts", g.Accounts.Hosts, func(key string) error {
-		if !isValidSegment(key) {
-			return errors.New("expected a GitHub hostname")
+	validateSegments := func(key string, minParts, maxParts int, want string) error {
+		parts := strings.Split(key, "/")
+		if len(parts) < minParts || len(parts) > maxParts {
+			return errors.New(want)
+		}
+		for _, part := range parts {
+			if !isValidSegment(part) {
+				return errors.New(want)
+			}
 		}
 		return nil
+	}
+	if err := checkMap("hosts", g.Accounts.Hosts, func(key string) error {
+		return validateSegments(key, 1, 1, "expected a GitHub hostname")
 	}); err != nil {
 		return err
 	}
 	if err := checkMap("owners", g.Accounts.Owners, func(key string) error {
-		parts := strings.Split(key, "/")
-		if len(parts) < 1 || len(parts) > 2 {
-			return errors.New("expected owner or host/owner")
-		}
-		for _, part := range parts {
-			if !isValidSegment(part) {
-				return errors.New("expected owner or host/owner")
-			}
-		}
-		return nil
+		return validateSegments(key, 1, 2, "expected owner or host/owner")
 	}); err != nil {
 		return err
 	}
 	return checkMap("repos", g.Accounts.Repos, func(key string) error {
-		parts := strings.Split(key, "/")
-		if len(parts) < 2 || len(parts) > 3 {
-			return errors.New("expected owner/repo or host/owner/repo")
-		}
-		for _, part := range parts {
-			if !isValidSegment(part) {
-				return errors.New("expected owner/repo or host/owner/repo")
-			}
-		}
-		return nil
+		return validateSegments(key, 2, 3, "expected owner/repo or host/owner/repo")
 	})
 }
 
@@ -1783,14 +1773,6 @@ func (c Config) HasExplicitDefaultModel() bool {
 	return c.Defaults.Model != "" && c.Defaults.Model != builtin.Defaults.Model
 }
 
-func (c Config) HasExplicitUseWorktree() bool {
-	return globalHasExplicitUseWorktree(c)
-}
-
-func (c Config) HasExplicitStartFromOrigin() bool {
-	return globalHasExplicitStartFromOrigin(c)
-}
-
 type TOMLDefaultsConfig struct {
 	Provider         domain.ProviderInstanceID `toml:"provider,omitempty"`
 	Model            string                    `toml:"model,omitempty"`
@@ -1843,12 +1825,12 @@ func (c Config) ForTOMLEncode() TOMLConfig {
 		out.Defaults.Model = ""
 	}
 	var startFromOrigin *bool
-	if out.HasExplicitStartFromOrigin() {
+	if globalHasExplicitStartFromOrigin(out) {
 		v := out.NewWorktreesStartFromOrigin
 		startFromOrigin = &v
 	}
 	var useWorktree *bool
-	if out.HasExplicitUseWorktree() {
+	if globalHasExplicitUseWorktree(out) {
 		v := out.Defaults.UseWorktree
 		useWorktree = &v
 	}
@@ -1953,11 +1935,6 @@ func Save(cfg Config) (retErr error) {
 	}
 	if err := os.Rename(tmp, path); err != nil {
 		return fmt.Errorf("commit config %s: %w", path, err)
-	}
-	for rawName := range cfg.MCPServers {
-		if _, err := domain.ValidateMCPServerName(rawName); err != nil {
-			return fmt.Errorf("invalid mcp_servers.%s: %w", rawName, err)
-		}
 	}
 	return nil
 }

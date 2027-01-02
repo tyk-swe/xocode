@@ -135,10 +135,6 @@ func (s *Store) TakeTemp(ref domain.SecretRef) (string, bool, error) {
 	return value, found, errors.Join(err, remove(s.tempDir, ref))
 }
 
-func (s *Store) DeleteTemp(ref domain.SecretRef) error {
-	return remove(s.tempDir, ref)
-}
-
 func put(dir, value string) (domain.SecretRef, error) {
 	ref := domain.NewSecretRef()
 	path, err := refPath(dir, ref)

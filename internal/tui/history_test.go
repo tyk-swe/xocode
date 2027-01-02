@@ -108,7 +108,7 @@ func TestPersistentPromptHistorySurvivesRestartDraftModeAndThreadSwitch(t *testi
 	m1, loadCmd = m1.startThreadLoad(m1.ActiveThreadID())
 	m1 = runCmd(t, m1, loadCmd)
 	m1 = typeText(t, m1, "alternate follow-up prompt")
-	m1 = leader(t, m1, tea.KeyEnter)
+	leader(t, m1, tea.KeyEnter)
 
 	fb2 := newFakeBackend()
 	m2 := bootWithOptions(t, fb2, 120, 36, WithHistoryPath(historyPath))

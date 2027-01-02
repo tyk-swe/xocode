@@ -166,7 +166,7 @@ func ResolveInstructions(input ResolveInstructionsInput) (ResolvedInstructions, 
 					if _, dup := seenPaths[match.realPath]; dup {
 						continue
 					}
-					content, fileTruncated, err := readTrimmedFile(match.realPath, MaxInstructionFileBytes)
+					content, fileTruncated, err := readTrimmedFile(match.realPath)
 					if err != nil {
 						result.Warnings = append(result.Warnings, InstructionWarning{
 							Code:    InstructionWarningUnreadableFile,
@@ -210,19 +210,13 @@ func addHierarchicalFile(result *ResolvedInstructions, seenPaths map[string]stru
 	agentsAdded := false
 	if src, realPath, ok := loadWorkspaceInstructionFile(root, canonicalRoot, agentsPath, InstructionKindAgentsMD); ok {
 		agentsAdded = true
-		if _, dup := seenPaths[realPath]; !dup {
-			seenPaths[realPath] = struct{}{}
-			result.Sources = append(result.Sources, src)
-		}
+		result.addSourceOnce(seenPaths, src, realPath)
 	}
 
 	claudePath := filepath.Join(dir, ClaudeFileName)
 	if !agentsAdded {
 		if src, realPath, ok := loadWorkspaceInstructionFile(root, canonicalRoot, claudePath, InstructionKindClaudeMD); ok {
-			if _, dup := seenPaths[realPath]; !dup {
-				seenPaths[realPath] = struct{}{}
-				result.Sources = append(result.Sources, src)
-			}
+			result.addSourceOnce(seenPaths, src, realPath)
 		}
 	} else if info, err := os.Stat(claudePath); err == nil && info.Mode().IsRegular() {
 		claudeLabel := instructionLabel(root, claudePath)
@@ -236,11 +230,16 @@ func addHierarchicalFile(result *ResolvedInstructions, seenPaths map[string]stru
 
 	overridePath := filepath.Join(dir, AgentsOverrideFileName)
 	if src, realPath, ok := loadWorkspaceInstructionFile(root, canonicalRoot, overridePath, InstructionKindAgentsOverride); ok {
-		if _, dup := seenPaths[realPath]; !dup {
-			seenPaths[realPath] = struct{}{}
-			result.Sources = append(result.Sources, src)
-		}
+		result.addSourceOnce(seenPaths, src, realPath)
 	}
+}
+
+func (r *ResolvedInstructions) addSourceOnce(seenPaths map[string]struct{}, src InstructionSource, realPath string) {
+	if _, dup := seenPaths[realPath]; dup {
+		return
+	}
+	seenPaths[realPath] = struct{}{}
+	r.Sources = append(r.Sources, src)
 }
 
 func loadWorkspaceInstructionFile(root, canonicalRoot, absPath string, kind InstructionKind) (InstructionSource, string, bool) {
@@ -255,7 +254,7 @@ func loadWorkspaceInstructionFile(root, canonicalRoot, absPath string, kind Inst
 	if canonicalRoot != "" && !pathWithinRoot(canonicalRoot, realPath) {
 		return InstructionSource{}, "", false
 	}
-	content, fileTruncated, err := readTrimmedFile(realPath, MaxInstructionFileBytes)
+	content, fileTruncated, err := readTrimmedFile(realPath)
 	if err != nil || content == "" {
 		return InstructionSource{}, "", false
 	}
@@ -530,23 +529,19 @@ func pathWithinRoot(root, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func readTrimmedFile(p string, maxBytes int) (string, bool, error) {
+func readTrimmedFile(p string) (string, bool, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return "", false, err
 	}
 	defer f.Close()
 
-	limit := maxBytes
-	if limit <= 0 {
-		limit = MaxInstructionFileBytes
-	}
-	data, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxInstructionFileBytes+1))
 	if err != nil {
 		return "", false, err
 	}
-	if len(data) > limit {
-		return strings.TrimSpace(TruncateUTF8(string(data), limit)), true, nil
+	if len(data) > MaxInstructionFileBytes {
+		return strings.TrimSpace(TruncateUTF8(string(data), MaxInstructionFileBytes)), true, nil
 	}
 	return strings.TrimSpace(string(data)), false, nil
 }

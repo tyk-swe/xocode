@@ -23,7 +23,6 @@ type materializedExtension struct {
 	mu      sync.Mutex
 	dir     string
 	path    string
-	token   string
 	cleaned bool
 }
 
@@ -56,14 +55,9 @@ func materializePiExtension(sessionID domain.ProviderSessionID, tools *provider.
 		return nil, fmt.Errorf("write pi extension: %w", err)
 	}
 
-	token := ""
-	if tools != nil {
-		token = tools.Token
-	}
 	return &materializedExtension{
-		dir:   dir,
-		path:  extPath,
-		token: token,
+		dir:  dir,
+		path: extPath,
 	}, nil
 }
 
@@ -91,7 +85,6 @@ func (e *materializedExtension) Cleanup() {
 	dir := e.dir
 	e.dir = ""
 	e.path = ""
-	e.token = ""
 	e.cleaned = true
 	e.mu.Unlock()
 

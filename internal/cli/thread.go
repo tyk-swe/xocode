@@ -74,17 +74,20 @@ func newThreadCmd(st *rootState) *cobra.Command {
 }
 
 func readPromptInput(cmd *cobra.Command, args []string, fileFlag string) (string, bool, error) {
+	fromStdin := func() (string, bool, error) {
+		data, err := io.ReadAll(cmd.InOrStdin())
+		if err != nil {
+			return "", false, fmt.Errorf("read prompt from stdin: %w", err)
+		}
+		return strings.TrimSpace(string(data)), true, nil
+	}
 	file := strings.TrimSpace(fileFlag)
 	if file != "" {
 		if len(args) > 0 {
 			return "", false, fmt.Errorf("cannot combine --file with positional prompt arguments")
 		}
 		if file == "-" {
-			data, err := io.ReadAll(cmd.InOrStdin())
-			if err != nil {
-				return "", false, fmt.Errorf("read prompt from stdin: %w", err)
-			}
-			return strings.TrimSpace(string(data)), true, nil
+			return fromStdin()
 		}
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -93,11 +96,7 @@ func readPromptInput(cmd *cobra.Command, args []string, fileFlag string) (string
 		return strings.TrimSpace(string(data)), true, nil
 	}
 	if len(args) == 1 && args[0] == "-" {
-		data, err := io.ReadAll(cmd.InOrStdin())
-		if err != nil {
-			return "", false, fmt.Errorf("read prompt from stdin: %w", err)
-		}
-		return strings.TrimSpace(string(data)), true, nil
+		return fromStdin()
 	}
 	return strings.TrimSpace(strings.Join(args, " ")), len(args) > 0, nil
 }
@@ -1230,14 +1229,14 @@ type batchThreadResult struct {
 	Results   []batchThreadItem `json:"results"`
 }
 
-func (st *rootState) runBatchThreadAction(
+func (s *rootState) runBatchThreadAction(
 	cmd *cobra.Command,
 	actionName string,
 	args []string,
 	act func(context.Context, *client.Client, domain.ThreadID) (domain.CommandReceipt, error),
 	successLine func(domain.ThreadID) string,
 ) error {
-	return st.withClient(cmd, func(ctx context.Context, a *client.Client) error {
+	return s.withClient(cmd, func(ctx context.Context, a *client.Client) error {
 		results := make([]batchThreadItem, 0, len(args))
 		succeeded, failed := 0, 0
 		for _, raw := range args {
@@ -1272,8 +1271,8 @@ func (st *rootState) runBatchThreadAction(
 			})
 		}
 
-		if st.asJSON {
-			if err := st.writeJSON(cmd, batchThreadResult{
+		if s.asJSON {
+			if err := s.writeJSON(cmd, batchThreadResult{
 				Action:    actionName,
 				Succeeded: succeeded,
 				Failed:    failed,
@@ -1303,7 +1302,7 @@ func (st *rootState) runBatchThreadAction(
 	})
 }
 
-func (st *rootState) changeThreadState(
+func (s *rootState) changeThreadState(
 	actionName, field string, value bool, verb string,
 	waitStatus string, quiet *bool,
 	command func(domain.ThreadID) domain.Command,
@@ -1313,23 +1312,23 @@ func (st *rootState) changeThreadState(
 			receipt, err := a.Submit(ctx, command(tid))
 			if err == nil {
 				if waitStatus != "" {
-					st.writeStatus(cmd, quiet != nil && *quiet, waitStatus, tid)
+					s.writeStatus(cmd, quiet != nil && *quiet, waitStatus, tid)
 				}
 				err = a.WaitEffects(ctx, receipt.CommandID)
 			}
 			return receipt, err
 		}
 		if len(args) > 1 {
-			return st.runBatchThreadAction(cmd, actionName, args, runOne, func(tid domain.ThreadID) string {
+			return s.runBatchThreadAction(cmd, actionName, args, runOne, func(tid domain.ThreadID) string {
 				return fmt.Sprintf("%s thread %s", verb, tid)
 			})
 		}
-		return withResolved(cmd, st.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
+		return withResolved(cmd, s.withClient, args[0], resolveThreadID, func(ctx context.Context, a *client.Client, tid domain.ThreadID) error {
 			receipt, err := runOne(ctx, a, tid)
 			if err != nil {
 				return err
 			}
-			return st.writeResult(cmd, map[string]any{
+			return s.writeResult(cmd, map[string]any{
 				field:      value,
 				"threadId": tid,
 				"receipt":  receipt,

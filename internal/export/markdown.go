@@ -115,6 +115,13 @@ func renderHeader(proj domain.ThreadProjection) string {
 }
 
 func renderItem(item *domain.TurnItem, opts Options, claimPlan func(*domain.RunID, string) bool) (string, bool) {
+	if !opts.IncludeTools {
+		switch item.Type {
+		case domain.TurnItemCommandExecution, domain.TurnItemFileChange, domain.TurnItemFileRead,
+			domain.TurnItemFileSearch, domain.TurnItemWebSearch, domain.TurnItemDynamicTool, domain.TurnItemSubagent:
+			return "", false
+		}
+	}
 	switch item.Type {
 	case domain.TurnItemUserMessage:
 		body := strings.TrimSpace(cleanMarkdown(item.Text))
@@ -175,27 +182,15 @@ func renderItem(item *domain.TurnItem, opts Options, claimPlan func(*domain.RunI
 		return fmt.Sprintf("<details>\n<summary>%s</summary>\n\n%s\n\n</details>", summary, body), true
 
 	case domain.TurnItemCommandExecution:
-		if !opts.IncludeTools {
-			return "", false
-		}
 		return renderShellTool(item), true
 
 	case domain.TurnItemFileChange:
-		if !opts.IncludeTools {
-			return "", false
-		}
 		return renderFileChangeTool(item, opts.Root), true
 
 	case domain.TurnItemFileRead, domain.TurnItemFileSearch, domain.TurnItemWebSearch, domain.TurnItemDynamicTool:
-		if !opts.IncludeTools {
-			return "", false
-		}
 		return renderGenericTool(item, opts.Root), true
 
 	case domain.TurnItemSubagent:
-		if !opts.IncludeTools {
-			return "", false
-		}
 		return renderSubagent(item), true
 
 	case domain.TurnItemError:

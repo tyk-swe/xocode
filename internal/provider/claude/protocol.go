@@ -119,7 +119,6 @@ type Frame struct {
 	RequestID       string  `json:"request_id,omitempty"`
 
 	SystemInit      *SystemInitMessage      `json:"-"`
-	SystemStatus    *SystemStatusMessage    `json:"-"`
 	CompactBoundary bool                    `json:"-"`
 	StreamEvent     *StreamEventMessage     `json:"-"`
 	Assistant       *AssistantMessage       `json:"-"`
@@ -170,22 +169,13 @@ type TaskPatch struct {
 }
 
 type SystemInitMessage struct {
-	Type              string   `json:"type"`
-	Subtype           string   `json:"subtype"`
-	SessionID         string   `json:"session_id"`
-	CWD               string   `json:"cwd,omitempty"`
-	Model             string   `json:"model,omitempty"`
-	PermissionMode    string   `json:"permissionMode,omitempty"`
-	Tools             []string `json:"tools,omitempty"`
-	ClaudeCodeVersion string   `json:"claude_code_version,omitempty"`
-}
-
-type SystemStatusMessage struct {
-	Type           string  `json:"type"`
-	Subtype        string  `json:"subtype"`
-	SessionID      string  `json:"session_id,omitempty"`
-	Status         *string `json:"status,omitempty"`
-	PermissionMode string  `json:"permissionMode,omitempty"`
+	Type           string   `json:"type"`
+	Subtype        string   `json:"subtype"`
+	SessionID      string   `json:"session_id"`
+	CWD            string   `json:"cwd,omitempty"`
+	Model          string   `json:"model,omitempty"`
+	PermissionMode string   `json:"permissionMode,omitempty"`
+	Tools          []string `json:"tools,omitempty"`
 }
 
 type StreamEventMessage struct {
@@ -217,7 +207,6 @@ type StreamDelta struct {
 	Text        string `json:"text,omitempty"`
 	Thinking    string `json:"thinking,omitempty"`
 	PartialJSON string `json:"partial_json,omitempty"`
-	StopReason  string `json:"stop_reason,omitempty"`
 }
 
 type ContentBlock struct {
@@ -292,12 +281,11 @@ func MergeStreamUsage(current, delta Usage) Usage {
 }
 
 type AssistantMessagePayload struct {
-	ID         string         `json:"id,omitempty"`
-	Role       string         `json:"role,omitempty"`
-	Model      string         `json:"model,omitempty"`
-	Content    []ContentBlock `json:"content,omitempty"`
-	StopReason string         `json:"stop_reason,omitempty"`
-	Usage      *Usage         `json:"usage,omitempty"`
+	ID      string         `json:"id,omitempty"`
+	Role    string         `json:"role,omitempty"`
+	Model   string         `json:"model,omitempty"`
+	Content []ContentBlock `json:"content,omitempty"`
+	Usage   *Usage         `json:"usage,omitempty"`
 }
 
 type APIErrorParams struct {
@@ -383,8 +371,6 @@ type ResultMessage struct {
 	IsError        bool                       `json:"is_error"`
 	Result         string                     `json:"result,omitempty"`
 	Errors         []string                   `json:"errors,omitempty"`
-	DurationMS     int64                      `json:"duration_ms,omitempty"`
-	NumTurns       int                        `json:"num_turns,omitempty"`
 	TotalCostUSD   float64                    `json:"total_cost_usd,omitempty"`
 	Usage          *Usage                     `json:"usage,omitempty"`
 	ModelUsage     map[string]ModelUsageEntry `json:"modelUsage,omitempty"`
@@ -412,7 +398,6 @@ type ControlRequestBody struct {
 	ToolName              string          `json:"tool_name,omitempty"`
 	Input                 json.RawMessage `json:"input,omitempty"`
 	PermissionSuggestions json.RawMessage `json:"permission_suggestions,omitempty"`
-	BlockedPath           string          `json:"blocked_path,omitempty"`
 	DecisionReason        string          `json:"decision_reason,omitempty"`
 	ToolUseID             string          `json:"tool_use_id,omitempty"`
 	AgentID               string          `json:"agent_id,omitempty"`
@@ -564,8 +549,6 @@ func ParseFrame(line []byte) (*Frame, error) {
 		switch frame.Subtype {
 		case "init":
 			err = decodeFrameInto(line, &frame.SystemInit, "system init")
-		case "status":
-			err = decodeFrameInto(line, &frame.SystemStatus, "system status")
 		case "compact_boundary":
 			frame.CompactBoundary = true
 		case "task_started", "task_progress", "task_updated", "task_notification":

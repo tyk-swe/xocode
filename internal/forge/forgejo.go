@@ -536,12 +536,12 @@ func forgejoUsernames(names []string) []string {
 	return out
 }
 
-func (f *forgejoClient) addLabels(ctx context.Context, number int, names []string) error {
+func (f *forgejoClient) setLabels(ctx context.Context, number int, labels []string, method string) error {
 	var applied []forgejoLabel
-	if _, err := f.api.do(ctx, http.MethodPost, f.issuePath(number)+"/labels", map[string][]string{"labels": names}, &applied); err != nil {
+	if _, err := f.api.do(ctx, method, f.issuePath(number)+"/labels", map[string][]string{"labels": labels}, &applied); err != nil {
 		return err
 	}
-	missing := slices.DeleteFunc(slices.Clone(names), func(name string) bool {
+	missing := slices.DeleteFunc(slices.Clone(labels), func(name string) bool {
 		return slices.ContainsFunc(applied, func(l forgejoLabel) bool { return l.Name == name })
 	})
 	if len(missing) > 0 {
@@ -586,7 +586,7 @@ func (f *forgejoClient) CreatePR(ctx context.Context, in CreatePRInput) (CreateP
 		}
 	}
 	if len(in.Labels) > 0 {
-		if err := f.addLabels(ctx, pr.Number, in.Labels); err != nil {
+		if err := f.setLabels(ctx, pr.Number, in.Labels, http.MethodPost); err != nil {
 			return res, true, fmt.Errorf("could not label it: %w", err)
 		}
 	}
@@ -631,7 +631,7 @@ func (f *forgejoClient) UpdatePR(ctx context.Context, in UpdatePRInput) (PullReq
 		}
 	}
 	if len(in.AddLabels) > 0 {
-		if err := f.addLabels(ctx, pr.Number, in.AddLabels); err != nil {
+		if err := f.setLabels(ctx, pr.Number, in.AddLabels, http.MethodPost); err != nil {
 			return PullRequestIdentity{}, err
 		}
 	}
@@ -855,27 +855,10 @@ func (f *forgejoClient) CreateIssue(ctx context.Context, cwd string, title, body
 	if len(labels) == 0 {
 		return f.issueItem(issue), nil
 	}
-	if err := f.addLabels(ctx, issue.Number, labels); err != nil {
+	if err := f.setLabels(ctx, issue.Number, labels, http.MethodPost); err != nil {
 		return f.issueItem(issue), fmt.Errorf("created %s but could not label it: %w", issue.HTMLURL, err)
 	}
 	return f.ReadIssue(ctx, cwd, strconv.Itoa(issue.Number))
-}
-
-func (f *forgejoClient) replaceLabels(ctx context.Context, number int, names []string) error {
-	if names == nil {
-		names = []string{}
-	}
-	var applied []forgejoLabel
-	if _, err := f.api.do(ctx, http.MethodPut, f.issuePath(number)+"/labels", map[string][]string{"labels": names}, &applied); err != nil {
-		return err
-	}
-	missing := slices.DeleteFunc(slices.Clone(names), func(name string) bool {
-		return slices.ContainsFunc(applied, func(l forgejoLabel) bool { return l.Name == name })
-	})
-	if len(missing) > 0 {
-		return fmt.Errorf("%s has no label named %s", f.repo.Repository, strings.Join(missing, ", "))
-	}
-	return nil
 }
 
 func (f *forgejoClient) UpdateIssue(ctx context.Context, cwd, keyOrURL string, in UpdateIssueInput) (IssueItem, error) {
@@ -902,7 +885,11 @@ func (f *forgejoClient) UpdateIssue(ctx context.Context, cwd, keyOrURL string, i
 		}
 	}
 	if in.Labels != nil {
-		if err := f.replaceLabels(ctx, number, *in.Labels); err != nil {
+		names := *in.Labels
+		if names == nil {
+			names = []string{}
+		}
+		if err := f.setLabels(ctx, number, names, http.MethodPut); err != nil {
 			return IssueItem{}, err
 		}
 	}

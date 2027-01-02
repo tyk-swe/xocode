@@ -27,10 +27,9 @@ type dbPruner struct {
 	store *store.Store
 	cfg   func() config.DiagnosticsConfig
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	last   *PruneResult
+	mu   sync.Mutex
+	run  backgroundLoop
+	last *PruneResult
 }
 
 func newDBPruner(st *store.Store, cfg func() config.DiagnosticsConfig) *dbPruner {
@@ -38,26 +37,11 @@ func newDBPruner(st *store.Store, cfg func() config.DiagnosticsConfig) *dbPruner
 }
 
 func (p *dbPruner) Start(ctx context.Context) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.cancel != nil {
-		return
-	}
-	runCtx, cancel := context.WithCancel(ctx)
-	p.cancel = cancel
-	p.wg.Add(1)
-	go p.loop(runCtx)
+	p.run.start(ctx, p.loop)
 }
 
 func (p *dbPruner) Close() {
-	p.mu.Lock()
-	cancel := p.cancel
-	p.cancel = nil
-	p.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	p.wg.Wait()
+	p.run.stop()
 }
 
 func (p *dbPruner) LastResult() *PruneResult {
@@ -71,7 +55,6 @@ func (p *dbPruner) LastResult() *PruneResult {
 }
 
 func (p *dbPruner) loop(ctx context.Context) {
-	defer p.wg.Done()
 	interval := p.cfg().EffectivePruneInterval()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

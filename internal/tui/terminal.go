@@ -45,15 +45,13 @@ type projectScriptsLoadedMsg struct {
 }
 
 type terminalWriteErrMsg struct {
-	threadID   domain.ThreadID
-	terminalID domain.TerminalID
-	err        error
+	threadID domain.ThreadID
+	err      error
 }
 
 type terminalClosedMsg struct {
-	threadID   domain.ThreadID
-	terminalID domain.TerminalID
-	err        error
+	threadID domain.ThreadID
+	err      error
 }
 
 type terminalScreen struct {
@@ -371,7 +369,7 @@ func (m Model) terminalInputCmd(threadID domain.ThreadID, termID domain.Terminal
 			Data:       data,
 		})
 		if err != nil {
-			return terminalWriteErrMsg{threadID: threadID, terminalID: termID, err: err}
+			return terminalWriteErrMsg{threadID: threadID, err: err}
 		}
 		return nil
 	}
@@ -388,7 +386,7 @@ func (m Model) closeTerminalCmd(threadID domain.ThreadID, termID domain.Terminal
 			ThreadID:   threadID,
 			TerminalID: termID,
 		})
-		return terminalClosedMsg{threadID: threadID, terminalID: termID, err: err}
+		return terminalClosedMsg{threadID: threadID, err: err}
 	}
 }
 
@@ -409,9 +407,9 @@ func (m Model) handleTerminalPaste(msg tea.PasteMsg) (Model, tea.Cmd) {
 	return m, m.writeTerminalCmd(msg.Content)
 }
 
-func (m Model) handleTerminalMouse(msg tea.MouseMsg) (Model, tea.Cmd) {
+func (m Model) handleTerminalMouse(msg tea.MouseMsg) Model {
 	if m.terminal == nil {
-		return m, nil
+		return m
 	}
 	switch msg.(type) {
 	case tea.MouseWheelMsg:
@@ -427,7 +425,7 @@ func (m Model) handleTerminalMouse(msg tea.MouseMsg) (Model, tea.Cmd) {
 		}
 		m.terminal = &ts
 	}
-	return m, nil
+	return m
 }
 
 func (m Model) handleTerminalKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
@@ -435,15 +433,11 @@ func (m Model) handleTerminalKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		return m, nil
 	}
 	key := msg.String()
-	if m.terminal.loading {
-		if key == "esc" || key == `ctrl+\` {
-			return m.detachTerminal()
-		}
-		return m, nil
-	}
-
-	if key == `ctrl+\` {
+	if key == `ctrl+\` || (m.terminal.loading && key == "esc") {
 		return m.detachTerminal()
+	}
+	if m.terminal.loading {
+		return m, nil
 	}
 	if key == "alt+t" {
 		return m.openTerminalSwitcher()
@@ -851,7 +845,8 @@ func ensureLineVisible(line, total, viewH, offset int) int {
 }
 
 func encodeTerminalKey(msg tea.KeyPressMsg) string {
-	switch msg.String() {
+	key := msg.String()
+	switch key {
 	case "enter":
 		return "\r"
 	case "backspace":
@@ -883,11 +878,8 @@ func encodeTerminalKey(msg tea.KeyPressMsg) string {
 	case "space":
 		return " "
 	}
-	if strings.HasPrefix(msg.String(), "ctrl+") && len(msg.String()) == len("ctrl+a") {
-		ch := msg.String()[len("ctrl+")]
-		if ch >= 'a' && ch <= 'z' {
-			return string(rune(ch - 'a' + 1))
-		}
+	if ch, ok := strings.CutPrefix(key, "ctrl+"); ok && len(ch) == 1 && ch[0] >= 'a' && ch[0] <= 'z' {
+		return string(rune(ch[0] - 'a' + 1))
 	}
 	if msg.Text != "" {
 		return msg.Text

@@ -169,20 +169,19 @@ func walkSlashCommandDir(
 		stem := entryName[:len(entryName)-len(filepath.Ext(entryName))]
 		nameParts := append(slices.Clone(relParts), stem)
 		cmdName := strings.ToLower(strings.Join(nameParts, ":"))
-		if stem == "" || !domain.IsSlashCommand("/"+cmdName) {
+		skip := func(format string, args ...any) {
 			catalog.Diagnostics = append(catalog.Diagnostics, SlashCommandDiagnostic{
 				Path:    fullPath,
 				Command: cmdName,
-				Message: fmt.Sprintf("skipped %s: invalid slash command name %q", fullPath, cmdName),
+				Message: fmt.Sprintf(format, args...),
 			})
+		}
+		if stem == "" || !domain.IsSlashCommand("/"+cmdName) {
+			skip("skipped %s: invalid slash command name %q", fullPath, cmdName)
 			continue
 		}
 		if isBuiltin != nil && isBuiltin(cmdName) {
-			catalog.Diagnostics = append(catalog.Diagnostics, SlashCommandDiagnostic{
-				Path:    fullPath,
-				Command: cmdName,
-				Message: fmt.Sprintf("skipped /%s (%s): shadows built-in command", cmdName, fullPath),
-			})
+			skip("skipped /%s (%s): shadows built-in command", cmdName, fullPath)
 			continue
 		}
 		if seenNames[cmdName] {
@@ -190,38 +189,22 @@ func walkSlashCommandDir(
 		}
 
 		if info.Size() > maxSlashCommandBytes {
-			catalog.Diagnostics = append(catalog.Diagnostics, SlashCommandDiagnostic{
-				Path:    fullPath,
-				Command: cmdName,
-				Message: fmt.Sprintf("skipped /%s (%s): file exceeds %d byte limit", cmdName, fullPath, maxSlashCommandBytes),
-			})
+			skip("skipped /%s (%s): file exceeds %d byte limit", cmdName, fullPath, maxSlashCommandBytes)
 			continue
 		}
 		data, err := readBoundedFile(realPath, maxSlashCommandBytes)
 		if err != nil {
-			catalog.Diagnostics = append(catalog.Diagnostics, SlashCommandDiagnostic{
-				Path:    fullPath,
-				Command: cmdName,
-				Message: fmt.Sprintf("skipped /%s (%s): %v", cmdName, fullPath, err),
-			})
+			skip("skipped /%s (%s): %v", cmdName, fullPath, err)
 			continue
 		}
 		cmd, err := parseSlashCommandFile(cmdName, realPath, scope, string(data))
 		if err != nil {
-			catalog.Diagnostics = append(catalog.Diagnostics, SlashCommandDiagnostic{
-				Path:    fullPath,
-				Command: cmdName,
-				Message: fmt.Sprintf("skipped /%s (%s): %v", cmdName, fullPath, err),
-			})
+			skip("skipped /%s (%s): %v", cmdName, fullPath, err)
 			continue
 		}
 		if len(catalog.Commands) >= maxSlashCommandCount {
 			*limitReached = true
-			catalog.Diagnostics = append(catalog.Diagnostics, SlashCommandDiagnostic{
-				Path:    fullPath,
-				Command: cmdName,
-				Message: fmt.Sprintf("custom slash command limit (%d) reached; remaining files skipped", maxSlashCommandCount),
-			})
+			skip("custom slash command limit (%d) reached; remaining files skipped", maxSlashCommandCount)
 			return
 		}
 		seenNames[cmdName] = true

@@ -77,15 +77,6 @@ type draftSnapshotState struct {
 	newThread *newThreadDraft
 }
 
-type draftLoadResult struct {
-	threads     map[domain.ThreadID]restore
-	questions   map[domain.RuntimeRequestID]dock.QuestionSnapshot
-	newThread   *newThreadDraft
-	dropped     []string
-	quarantined string
-	err         error
-}
-
 type draftsLoadedMsg struct {
 	threads     map[domain.ThreadID]restore
 	questions   map[domain.RuntimeRequestID]dock.QuestionSnapshot
@@ -207,7 +198,7 @@ func quarantineDraftFile(path string) (string, error) {
 	return target, nil
 }
 
-func (s *draftStore) Load() draftLoadResult {
+func (s *draftStore) Load() draftsLoadedMsg {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -233,7 +224,7 @@ func (s *draftStore) Load() draftLoadResult {
 			return nil
 		})
 		if lockErr != nil {
-			return draftLoadResult{err: lockErr}
+			return draftsLoadedMsg{err: lockErr}
 		}
 		if quarantined != "" {
 			s.previous = localDrafts{
@@ -241,10 +232,10 @@ func (s *draftStore) Load() draftLoadResult {
 				questions:   make(map[string]json.RawMessage),
 				attachments: make(map[string]struct{}),
 			}
-			return draftLoadResult{quarantined: quarantined}
+			return draftsLoadedMsg{quarantined: quarantined}
 		}
 	} else if err != nil {
-		return draftLoadResult{err: err}
+		return draftsLoadedMsg{err: err}
 	}
 	threads := make(map[domain.ThreadID]restore, len(file.Threads))
 	questions := make(map[domain.RuntimeRequestID]dock.QuestionSnapshot, len(file.Questions))
@@ -286,10 +277,10 @@ func (s *draftStore) Load() draftLoadResult {
 
 	previous, err := s.encodeLocked(draftSnapshotState{threads: threads, questions: questions, newThread: newThread}, draftDirtySet{all: true}, nil)
 	if err != nil {
-		return draftLoadResult{err: err}
+		return draftsLoadedMsg{err: err}
 	}
 	s.previous = previous
-	return draftLoadResult{
+	return draftsLoadedMsg{
 		threads:   threads,
 		questions: questions,
 		newThread: newThread,
@@ -812,33 +803,25 @@ func (m Model) markQuestionDraftDirty(id domain.RuntimeRequestID) Model {
 }
 
 func (m Model) clearSavedDirtyDrafts(msg draftsSavedMsg) Model {
-	if len(msg.threads) > 0 && len(m.dirtyThreadDrafts) > 0 {
-		next := make(map[domain.ThreadID]uint64, len(m.dirtyThreadDrafts))
-		for id, seq := range m.dirtyThreadDrafts {
-			if savedSeq, ok := msg.threads[id]; !ok || savedSeq != seq {
-				next[id] = seq
-			}
-		}
-		if len(next) == 0 {
-			m.dirtyThreadDrafts = nil
-		} else {
-			m.dirtyThreadDrafts = next
-		}
-	}
-	if len(msg.questions) > 0 && len(m.dirtyQuestionDrafts) > 0 {
-		next := make(map[domain.RuntimeRequestID]uint64, len(m.dirtyQuestionDrafts))
-		for id, seq := range m.dirtyQuestionDrafts {
-			if savedSeq, ok := msg.questions[id]; !ok || savedSeq != seq {
-				next[id] = seq
-			}
-		}
-		if len(next) == 0 {
-			m.dirtyQuestionDrafts = nil
-		} else {
-			m.dirtyQuestionDrafts = next
-		}
-	}
+	m.dirtyThreadDrafts = dropSavedDirty(m.dirtyThreadDrafts, msg.threads)
+	m.dirtyQuestionDrafts = dropSavedDirty(m.dirtyQuestionDrafts, msg.questions)
 	return m
+}
+
+func dropSavedDirty[K comparable](dirty, saved map[K]uint64) map[K]uint64 {
+	if len(saved) == 0 || len(dirty) == 0 {
+		return dirty
+	}
+	next := make(map[K]uint64, len(dirty))
+	for id, seq := range dirty {
+		if savedSeq, ok := saved[id]; !ok || savedSeq != seq {
+			next[id] = seq
+		}
+	}
+	if len(next) == 0 {
+		return nil
+	}
+	return next
 }
 
 func (m Model) dirtyDrafts() draftDirtySet {
@@ -925,17 +908,7 @@ func (m Model) loadDraftsCmd() tea.Cmd {
 		return nil
 	}
 	store := m.draftStore
-	return func() tea.Msg {
-		res := store.Load()
-		return draftsLoadedMsg{
-			threads:     res.threads,
-			questions:   res.questions,
-			newThread:   res.newThread,
-			dropped:     res.dropped,
-			quarantined: res.quarantined,
-			err:         res.err,
-		}
-	}
+	return func() tea.Msg { return store.Load() }
 }
 
 func (m Model) saveDraftsCmd() (Model, tea.Cmd) {

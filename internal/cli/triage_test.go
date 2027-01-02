@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
@@ -45,6 +49,35 @@ func runTriageCLI(
 	return stdout.String(), stderr.String(), err
 }
 
+func triageAgentOpts(lookPath cli.TriageLookPath, captured *cli.TriageLaunchRequest, launched *bool) []cli.Option {
+	return []cli.Option{
+		cli.WithTriageLookPath(lookPath),
+		cli.WithTriageLauncher(func(_ context.Context, req cli.TriageLaunchRequest) error {
+			if captured != nil {
+				*captured = req
+			}
+			if launched != nil {
+				*launched = true
+			}
+			return nil
+		}),
+	}
+}
+
+func rootWithBuffers(stdout, stderr io.Writer, opts ...cli.Option) *cobra.Command {
+	cmd := cli.NewRootCommand(append([]cli.Option{cli.WithStreams(stdout, stderr), cli.WithStdin(strings.NewReader(""))}, opts...)...)
+	return cmd
+}
+
+func lookPathIn(dir string, files ...string) cli.TriageLookPath {
+	return func(file string) (string, error) {
+		if slices.Contains(files, file) {
+			return dir + "/" + file, nil
+		}
+		return "", errors.New("not found")
+	}
+}
+
 func TestTriageBundleOnlyRedactsSecrets(t *testing.T) {
 	t.Parallel()
 
@@ -63,13 +96,9 @@ func TestTriageBundleOnlyRedactsSecrets(t *testing.T) {
 	}
 
 	var launched bool
-	out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-		cli.WithTriageLookPath(func(file string) (string, error) { return "/usr/local/bin/" + file, nil }),
-		cli.WithTriageLauncher(func(_ context.Context, _ cli.TriageLaunchRequest) error {
-			launched = true
-			return nil
-		}),
-	}, "triage", "--bundle-only", "--json")
+	out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+		triageAgentOpts(func(file string) (string, error) { return "/usr/local/bin/" + file, nil }, nil, &launched),
+		"triage", "--bundle-only", "--json")
 	if err != nil {
 		t.Fatalf("triage --bundle-only --json failed: %v\n%s%s", err, out, stderr)
 	}
@@ -108,18 +137,8 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
 		var captured cli.TriageLaunchRequest
-		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-			cli.WithTriageLookPath(func(file string) (string, error) {
-				if file == "claude" || file == "codex" {
-					return "/usr/bin/" + file, nil
-				}
-				return "", errors.New("not found")
-			}),
-			cli.WithTriageLauncher(func(_ context.Context, req cli.TriageLaunchRequest) error {
-				captured = req
-				return nil
-			}),
-		}, "triage")
+		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+			triageAgentOpts(lookPathIn("/usr/bin", "claude", "codex"), &captured, nil), "triage")
 		if err != nil {
 			t.Fatalf("triage failed: %v\n%s%s", err, out, stderr)
 		}
@@ -137,18 +156,8 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
 		var captured cli.TriageLaunchRequest
-		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-			cli.WithTriageLookPath(func(file string) (string, error) {
-				if file == "claude" || file == "codex" {
-					return "/usr/bin/" + file, nil
-				}
-				return "", errors.New("not found")
-			}),
-			cli.WithTriageLauncher(func(_ context.Context, req cli.TriageLaunchRequest) error {
-				captured = req
-				return nil
-			}),
-		}, "triage", "--agent", "codex")
+		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+			triageAgentOpts(lookPathIn("/usr/bin", "claude", "codex"), &captured, nil), "triage", "--agent", "codex")
 		if err != nil {
 			t.Fatalf("triage --agent codex failed: %v\n%s%s", err, out, stderr)
 		}
@@ -181,18 +190,13 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		}
 
 		var captured cli.TriageLaunchRequest
-		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-			cli.WithTriageLookPath(func(file string) (string, error) {
+		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+			triageAgentOpts(func(file string) (string, error) {
 				if file == localCmd || file == "custom-acp-cli" {
 					return file, nil
 				}
 				return "", errors.New("not found")
-			}),
-			cli.WithTriageLauncher(func(_ context.Context, req cli.TriageLaunchRequest) error {
-				captured = req
-				return nil
-			}),
-		}, "triage")
+			}, &captured, nil), "triage")
 		if err != nil {
 			t.Fatalf("triage local fallback failed: %v\n%s%s", err, out, stderr)
 		}
@@ -226,18 +230,8 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		}
 
 		var launched bool
-		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-			cli.WithTriageLookPath(func(file string) (string, error) {
-				if file == "custom-acp-cli" || file == "cursor-agent" {
-					return "/opt/bin/" + file, nil
-				}
-				return "", errors.New("not found")
-			}),
-			cli.WithTriageLauncher(func(_ context.Context, _ cli.TriageLaunchRequest) error {
-				launched = true
-				return nil
-			}),
-		}, "triage")
+		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+			triageAgentOpts(lookPathIn("/opt/bin", "custom-acp-cli", "cursor-agent"), nil, &launched), "triage")
 		if err != nil {
 			t.Fatalf("expected clean exit when only ACP providers exist, got err=%v\n%s%s", err, out, stderr)
 		}
@@ -248,18 +242,8 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 			t.Fatalf("expected manual fallback message, got:\n%s", out)
 		}
 
-		_, _, err = runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-			cli.WithTriageLookPath(func(file string) (string, error) {
-				if file == "custom-acp-cli" {
-					return "/opt/bin/custom-acp-cli", nil
-				}
-				return "", errors.New("not found")
-			}),
-			cli.WithTriageLauncher(func(_ context.Context, _ cli.TriageLaunchRequest) error {
-				launched = true
-				return nil
-			}),
-		}, "triage", "--agent", "my-acp")
+		_, _, err = runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+			triageAgentOpts(lookPathIn("/opt/bin", "custom-acp-cli"), nil, &launched), "triage", "--agent", "my-acp")
 		if err == nil || !strings.Contains(err.Error(), "ACP") {
 			t.Fatalf("expected clear ACP error for --agent my-acp, got %v", err)
 		}
@@ -332,15 +316,8 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
 		var launched bool
-		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()}, []cli.Option{
-			cli.WithTriageLookPath(func(string) (string, error) {
-				return "", errors.New("not found")
-			}),
-			cli.WithTriageLauncher(func(_ context.Context, _ cli.TriageLaunchRequest) error {
-				launched = true
-				return nil
-			}),
-		}, "triage")
+		out, stderr, err := runTriageCLI(t, homeDir, []provider.ProviderAdapter{mock.New()},
+			triageAgentOpts(lookPathIn("/opt/bin"), nil, &launched), "triage")
 		if err != nil {
 			t.Fatalf("expected clean exit when no agent found, got err=%v\n%s%s", err, out, stderr)
 		}
@@ -358,12 +335,10 @@ func TestTriageAgentDetectionExplicitFlagAndFallback(t *testing.T) {
 		t.Parallel()
 		homeDir := t.TempDir()
 		var stdout, stderr bytes.Buffer
-		cmd := cli.NewRootCommand(
+		cmd := rootWithBuffers(&stdout, &stderr,
 			cli.WithConnector(func(context.Context, string) (*client.Client, func(), error) {
 				return nil, nil, errors.New("sqlite database disk image is malformed")
 			}),
-			cli.WithStreams(&stdout, &stderr),
-			cli.WithStdin(strings.NewReader("")),
 		)
 		cmd.SetArgs([]string{"--home", homeDir, "triage", "--bundle-only", "--json"})
 		if err := cmd.ExecuteContext(context.Background()); err != nil {
@@ -407,10 +382,7 @@ func TestOfflineTraceSummaryAndTriageDiagnosticsWithPartialFailure(t *testing.T)
 
 	// Run `xocode trace summary --json` while daemon is stopped (no server running).
 	var stdout, stderr bytes.Buffer
-	cmd := cli.NewRootCommand(
-		cli.WithStreams(&stdout, &stderr),
-		cli.WithStdin(strings.NewReader("")),
-	)
+	cmd := rootWithBuffers(&stdout, &stderr)
 	cmd.SetArgs([]string{"--home", homeDir, "trace", "summary", "--json"})
 	if err := cmd.ExecuteContext(context.Background()); err != nil {
 		t.Fatalf("offline trace summary failed: %v\n%s%s", err, stdout.String(), stderr.String())
@@ -444,12 +416,10 @@ func TestOfflineTraceSummaryAndTriageDiagnosticsWithPartialFailure(t *testing.T)
 	// Run offline `xocode triage --bundle-only --json` and confirm traceDiagnostics is included.
 	stdout.Reset()
 	stderr.Reset()
-	triageCmd := cli.NewRootCommand(
+	triageCmd := rootWithBuffers(&stdout, &stderr,
 		cli.WithConnector(func(context.Context, string) (*client.Client, func(), error) {
 			return nil, nil, errors.New("daemon stopped")
 		}),
-		cli.WithStreams(&stdout, &stderr),
-		cli.WithStdin(strings.NewReader("")),
 	)
 	triageCmd.SetArgs([]string{"--home", homeDir, "triage", "--bundle-only", "--json"})
 	if err := triageCmd.ExecuteContext(context.Background()); err != nil {

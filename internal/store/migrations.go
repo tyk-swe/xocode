@@ -567,41 +567,48 @@ CREATE INDEX IF NOT EXISTS idx_projections_trace_project_updated
 	},
 }
 
-func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
+func tableColumns(ctx context.Context, exec dbExecutor, op, table string) (map[string]bool, error) {
 	cols, err := queryRows(
-		ctx, tx, "inspect peer_links columns",
+		ctx, exec, op,
 		func(r rowScanner) (string, error) {
 			var cid int
 			var name, colType string
 			var notNull, pk int
 			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
+			return name, r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
 		},
-		"PRAGMA table_info(peer_links)",
+		"PRAGMA table_info("+table+")",
 	)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hasCol := make(map[string]bool, len(cols))
 	for _, col := range cols {
 		hasCol[col] = true
 	}
-	additions := []struct {
-		name string
-		ddl  string
-	}{
+	return hasCol, nil
+}
+
+func migratePeerLinksSSHTransport(ctx context.Context, tx *sql.Tx) error {
+	hasCol, err := tableColumns(ctx, tx, "inspect peer_links columns", "peer_links")
+	if err != nil {
+		return err
+	}
+	return addColumns(ctx, tx, hasCol, [][2]string{
 		{"transport", "ALTER TABLE peer_links ADD COLUMN transport TEXT NOT NULL DEFAULT 'http'"},
 		{"ssh_target", "ALTER TABLE peer_links ADD COLUMN ssh_target TEXT NOT NULL DEFAULT ''"},
 		{"remote_home", "ALTER TABLE peer_links ADD COLUMN remote_home TEXT NOT NULL DEFAULT ''"},
 		{"binary_url", "ALTER TABLE peer_links ADD COLUMN binary_url TEXT NOT NULL DEFAULT ''"},
-	}
+	})
+}
+
+func addColumns(ctx context.Context, tx *sql.Tx, hasCol map[string]bool, additions [][2]string) error {
 	for _, add := range additions {
-		if hasCol[add.name] {
+		if hasCol[add[0]] {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, add.ddl); err != nil {
-			return fmt.Errorf("add %s column: %w", add.name, err)
+		if _, err := tx.ExecContext(ctx, add[1]); err != nil {
+			return fmt.Errorf("add %s column: %w", add[0], err)
 		}
 	}
 	return nil
@@ -649,34 +656,15 @@ func backfillThreadAttachments(ctx context.Context, tx *sql.Tx) error {
 }
 
 func migrateThreadSearchFTS5Trigram(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect thread_search_docs columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(thread_search_docs)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect thread_search_docs columns", "thread_search_docs")
 	if err != nil {
 		return err
 	}
-	hasCol := make(map[string]bool, len(cols))
-	for _, col := range cols {
-		hasCol[col] = true
-	}
-	if !hasCol["msg_ordinal"] {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_search_docs ADD COLUMN msg_ordinal INTEGER NOT NULL DEFAULT 0"); err != nil {
-			return fmt.Errorf("add msg_ordinal column: %w", err)
-		}
-	}
-	if !hasCol["text_lower"] {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_search_docs ADD COLUMN text_lower TEXT NOT NULL DEFAULT ''"); err != nil {
-			return fmt.Errorf("add text_lower column: %w", err)
-		}
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
+		{"msg_ordinal", "ALTER TABLE thread_search_docs ADD COLUMN msg_ordinal INTEGER NOT NULL DEFAULT 0"},
+		{"text_lower", "ALTER TABLE thread_search_docs ADD COLUMN text_lower TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
 	}
 
 	const ddl = `
@@ -745,32 +733,14 @@ func backfillThreadSearchDocs(ctx context.Context, tx *sql.Tx) error {
 }
 
 func migrateThreadSearchNormalizedAndCJKBigrams(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect thread_search_docs columns for cjk",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(thread_search_docs)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect thread_search_docs columns for cjk", "thread_search_docs")
 	if err != nil {
 		return err
 	}
-	hasCJK := false
-	for _, col := range cols {
-		if col == "cjk_bigrams" {
-			hasCJK = true
-			break
-		}
-	}
-	if !hasCJK {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_search_docs ADD COLUMN cjk_bigrams TEXT NOT NULL DEFAULT ''"); err != nil {
-			return fmt.Errorf("add cjk_bigrams column: %w", err)
-		}
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
+		{"cjk_bigrams", "ALTER TABLE thread_search_docs ADD COLUMN cjk_bigrams TEXT NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
 	}
 
 	const dropCJKTriggers = `
@@ -850,32 +820,14 @@ END;
 }
 
 func migrateWorkflowStepWaitDeadline(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect workflow_steps columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(workflow_steps)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect workflow_steps columns", "workflow_steps")
 	if err != nil {
 		return err
 	}
-	hasWaitDeadline := false
-	for _, col := range cols {
-		if col == "wait_deadline" {
-			hasWaitDeadline = true
-			break
-		}
-	}
-	if !hasWaitDeadline {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE workflow_steps ADD COLUMN wait_deadline TEXT"); err != nil {
-			return fmt.Errorf("add wait_deadline column: %w", err)
-		}
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
+		{"wait_deadline", "ALTER TABLE workflow_steps ADD COLUMN wait_deadline TEXT"},
+	}); err != nil {
+		return err
 	}
 	const ddl = `
 CREATE INDEX IF NOT EXISTS idx_workflow_steps_wait_deadline
@@ -926,32 +878,14 @@ func backfillWorkflowStepWaitDeadlines(ctx context.Context, tx *sql.Tx) error {
 }
 
 func migrateToolPayloadPruning(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect thread_projections columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(thread_projections)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect thread_projections columns", "thread_projections")
 	if err != nil {
 		return err
 	}
-	hasPrunedAt := false
-	for _, col := range cols {
-		if col == "tool_payloads_pruned_at" {
-			hasPrunedAt = true
-			break
-		}
-	}
-	if !hasPrunedAt {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_projections ADD COLUMN tool_payloads_pruned_at TEXT"); err != nil {
-			return fmt.Errorf("add tool_payloads_pruned_at column: %w", err)
-		}
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
+		{"tool_payloads_pruned_at", "ALTER TABLE thread_projections ADD COLUMN tool_payloads_pruned_at TEXT"},
+	}); err != nil {
+		return err
 	}
 
 	const ddl = `
@@ -977,32 +911,14 @@ CREATE TABLE IF NOT EXISTS tool_payload_prune_state (
 }
 
 func migrateProjectionNeedsRecovery(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect thread_projections columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(thread_projections)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect thread_projections columns", "thread_projections")
 	if err != nil {
 		return err
 	}
-	hasNeedsRecovery := false
-	for _, col := range cols {
-		if col == "needs_recovery" {
-			hasNeedsRecovery = true
-			break
-		}
-	}
-	if !hasNeedsRecovery {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_projections ADD COLUMN needs_recovery INTEGER NOT NULL DEFAULT 0"); err != nil {
-			return fmt.Errorf("add needs_recovery column: %w", err)
-		}
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
+		{"needs_recovery", "ALTER TABLE thread_projections ADD COLUMN needs_recovery INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
 	}
 
 	const ddl = `
@@ -1054,40 +970,16 @@ CREATE INDEX IF NOT EXISTS idx_projections_needs_recovery
 }
 
 func migrateProjectionMaintenanceIndexes(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect thread_projections columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(thread_projections)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect thread_projections columns", "thread_projections")
 	if err != nil {
 		return err
 	}
-	hasCol := make(map[string]bool, len(cols))
-	for _, col := range cols {
-		hasCol[col] = true
-	}
-	additions := []struct {
-		name string
-		ddl  string
-	}{
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
 		{"side_chat", "ALTER TABLE thread_projections ADD COLUMN side_chat INTEGER NOT NULL DEFAULT 0"},
 		{"usage_limit_retry_candidate", "ALTER TABLE thread_projections ADD COLUMN usage_limit_retry_candidate INTEGER NOT NULL DEFAULT 0"},
 		{"prompt_cache_expires_at", "ALTER TABLE thread_projections ADD COLUMN prompt_cache_expires_at TEXT"},
-	}
-	for _, add := range additions {
-		if hasCol[add.name] {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, add.ddl); err != nil {
-			return fmt.Errorf("add %s column: %w", add.name, err)
-		}
+	}); err != nil {
+		return err
 	}
 
 	const ddl = `
@@ -1154,29 +1046,11 @@ CREATE INDEX IF NOT EXISTS idx_projections_prompt_cache_expires
 }
 
 func migrateWebhookSchedulesAndDeliveries(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect scheduled_tasks columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(scheduled_tasks)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect scheduled_tasks columns", "scheduled_tasks")
 	if err != nil {
 		return err
 	}
-	hasHookID := false
-	for _, col := range cols {
-		if col == "hook_id" {
-			hasHookID = true
-			break
-		}
-	}
-	if !hasHookID {
+	if !hasCol["hook_id"] {
 		if _, err := tx.ExecContext(ctx, "ALTER TABLE scheduled_tasks ADD COLUMN hook_id TEXT"); err != nil {
 			return fmt.Errorf("add scheduled_tasks.hook_id column: %w", err)
 		}
@@ -1209,32 +1083,14 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_hook_received
 }
 
 func migrateProjectionBusyIndex(ctx context.Context, tx *sql.Tx) error {
-	cols, err := queryRows(
-		ctx, tx, "inspect thread_projections columns",
-		func(r rowScanner) (string, error) {
-			var cid int
-			var name, colType string
-			var notNull, pk int
-			var dflt sql.NullString
-			err := r.Scan(&cid, &name, &colType, &notNull, &dflt, &pk)
-			return name, err
-		},
-		"PRAGMA table_info(thread_projections)",
-	)
+	hasCol, err := tableColumns(ctx, tx, "inspect thread_projections columns", "thread_projections")
 	if err != nil {
 		return err
 	}
-	hasIsBusy := false
-	for _, col := range cols {
-		if col == "is_busy" {
-			hasIsBusy = true
-			break
-		}
-	}
-	if !hasIsBusy {
-		if _, err := tx.ExecContext(ctx, "ALTER TABLE thread_projections ADD COLUMN is_busy INTEGER NOT NULL DEFAULT 0"); err != nil {
-			return fmt.Errorf("add is_busy column: %w", err)
-		}
+	if err := addColumns(ctx, tx, hasCol, [][2]string{
+		{"is_busy", "ALTER TABLE thread_projections ADD COLUMN is_busy INTEGER NOT NULL DEFAULT 0"},
+	}); err != nil {
+		return err
 	}
 
 	const ddl = `

@@ -259,23 +259,24 @@ func extractOpenCodeContentText(raw json.RawMessage) string {
 	if err := json.Unmarshal(trimmed, &direct); err == nil {
 		return strings.TrimSpace(direct)
 	}
-	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
-	}
+	var blocks []openCodePart
 	if err := json.Unmarshal(trimmed, &blocks); err != nil {
 		return ""
 	}
-	var parts []string
-	for _, block := range blocks {
-		if block.Type != "" && block.Type != "text" {
+	return joinOpenCodeParts(blocks)
+}
+
+func joinOpenCodeParts(parts []openCodePart) string {
+	var texts []string
+	for _, part := range parts {
+		if part.Type != "" && part.Type != "text" {
 			continue
 		}
-		if text := strings.TrimSpace(block.Text); text != "" {
-			parts = append(parts, text)
+		if text := strings.TrimSpace(part.Text); text != "" {
+			texts = append(texts, text)
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(texts, "\n")
 }
 
 type openCodeSession struct {
@@ -347,19 +348,7 @@ func parseOpenCodeSession(data []byte) (ParsedSession, error) {
 			continue
 		}
 
-		var parts []string
-		for _, part := range msg.Parts {
-			if part.Type != "" && part.Type != "text" {
-				continue
-			}
-			if text := strings.TrimSpace(part.Text); text != "" {
-				parts = append(parts, text)
-			}
-		}
-		text := strings.Join(parts, "\n")
-		if text == "" {
-			text = extractOpenCodeContentText(msg.Content)
-		}
+		text := cmp.Or(joinOpenCodeParts(msg.Parts), extractOpenCodeContentText(msg.Content))
 		if text == "" {
 			continue
 		}

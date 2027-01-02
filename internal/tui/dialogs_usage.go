@@ -72,21 +72,11 @@ func (m Model) quotaStatus() statusSection {
 	for _, snap := range m.usage.limits {
 		name := m.providerDisplayName(snap.ProviderInstanceID)
 		if len(snap.Windows) == 0 {
-			rows = append(rows, statusRow{
-				label: name,
-				value: cmp.Or(snap.Status, "active"),
-			})
+			rows = append(rows, statusRow{label: name, value: cmp.Or(snap.Status, "active")})
 			continue
 		}
 		for _, w := range snap.Windows {
-			label := name
-			if w.Name != "" {
-				label = fmt.Sprintf("%s (%s)", name, w.Name)
-			}
-			rows = append(rows, statusRow{
-				label: label,
-				value: formatQuotaWindowLine(w, m.now()),
-			})
+			rows = append(rows, statusRow{label: quotaWindowLabel(name, w.Name), value: formatQuotaWindowLine(w, m.now())})
 		}
 	}
 	return statusSection{title: "Provider quotas", rows: rows}
@@ -128,6 +118,13 @@ func formatAggregateSummary(t usage.Totals) string {
 		summary += fmt.Sprintf(" · saved $%.4f", t.CacheSavingsUSD)
 	}
 	return summary
+}
+
+func quotaWindowLabel(provider, window string) string {
+	if window == "" {
+		return provider
+	}
+	return provider + " (" + window + ")"
 }
 
 func formatQuotaWindowLine(w domain.QuotaWindow, now time.Time) string {

@@ -100,10 +100,8 @@ func IsNewerVersion(latest, installed string) bool {
 	if latest == installed {
 		return false
 	}
-	if cmpRes, ok := compareSemver(latest, installed); ok {
-		return cmpRes > 0
-	}
-	return latest != installed
+	cmpRes, ok := compareSemver(latest, installed)
+	return !ok || cmpRes > 0
 }
 
 type parsedSemver struct {
@@ -151,13 +149,7 @@ func compareSemver(a, b string) (int, bool) {
 	if !okA || !okB {
 		return 0, false
 	}
-	if c := cmp.Compare(pa.major, pb.major); c != 0 {
-		return c, true
-	}
-	if c := cmp.Compare(pa.minor, pb.minor); c != 0 {
-		return c, true
-	}
-	if c := cmp.Compare(pa.patch, pb.patch); c != 0 {
+	if c := cmp.Or(cmp.Compare(pa.major, pb.major), cmp.Compare(pa.minor, pb.minor), cmp.Compare(pa.patch, pb.patch)); c != 0 {
 		return c, true
 	}
 	switch {

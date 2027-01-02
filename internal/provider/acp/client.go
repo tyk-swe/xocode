@@ -143,14 +143,18 @@ func (c *Client) AuthMethods() []AuthMethod {
 	return slices.Clone(c.initResp.AuthMethods)
 }
 
+func authMethodIDs(methods []AuthMethod) []string {
+	ids := make([]string, len(methods))
+	for i, m := range methods {
+		ids[i] = m.EffectiveID()
+	}
+	return ids
+}
+
 func (c *Client) Authenticate(ctx context.Context, methodID string) error {
 	methods := c.AuthMethods()
 	if !slices.ContainsFunc(methods, func(m AuthMethod) bool { return m.EffectiveID() == methodID }) {
-		ids := make([]string, len(methods))
-		for i, m := range methods {
-			ids[i] = m.EffectiveID()
-		}
-		return fmt.Errorf("acp authenticate: the agent offers no sign-in method %q (it offers %s)", methodID, cmp.Or(strings.Join(ids, ", "), "none"))
+		return fmt.Errorf("acp authenticate: the agent offers no sign-in method %q (it offers %s)", methodID, cmp.Or(strings.Join(authMethodIDs(methods), ", "), "none"))
 	}
 	var raw json.RawMessage
 	if err := c.transport.Call(ctx, MethodAuthenticate, AuthenticateRequest{MethodID: methodID}, &raw); err != nil {
@@ -184,11 +188,7 @@ func (c *Client) AuthLogin(ctx context.Context, methodID string) (AuthLoginRespo
 	c.mu.RUnlock()
 
 	if methodID != "" && len(methods) > 0 && !slices.ContainsFunc(methods, func(m AuthMethod) bool { return m.EffectiveID() == methodID }) {
-		ids := make([]string, len(methods))
-		for i, m := range methods {
-			ids[i] = m.EffectiveID()
-		}
-		return AuthLoginResponse{}, fmt.Errorf("acp authenticate: the agent offers no sign-in method %q (it offers %s)", methodID, strings.Join(ids, ", "))
+		return AuthLoginResponse{}, fmt.Errorf("acp authenticate: the agent offers no sign-in method %q (it offers %s)", methodID, strings.Join(authMethodIDs(methods), ", "))
 	}
 
 	req := AuthenticateRequest{MethodID: methodID}
@@ -592,16 +592,7 @@ func (c *Client) SetOption(ctx context.Context, sessionID, configID string, valu
 		return false, nil
 	}
 
-	c.mu.RLock()
-	var target *SessionConfigOption
-	for i := range c.configOptions {
-		if c.configOptions[i].EffectiveID() == id {
-			opt := c.configOptions[i]
-			target = &opt
-			break
-		}
-	}
-	c.mu.RUnlock()
+	target := c.findConfiguredOption(id)
 	if target == nil {
 		return false, nil
 	}
@@ -920,6 +911,18 @@ func (c *Client) findConfigOptionByCategoryLocked(category string) *SessionConfi
 	return nil
 }
 
+func (c *Client) findConfiguredOption(id string) *SessionConfigOption {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for i := range c.configOptions {
+		if c.configOptions[i].EffectiveID() == id {
+			opt := c.configOptions[i]
+			return &opt
+		}
+	}
+	return nil
+}
+
 func optionOffersValue(opt SessionConfigOption, value string) bool {
 	if opt.Type != "select" {
 		return false
@@ -1003,80 +1006,69 @@ func (c *Client) handleIncomingRequest(ctx context.Context, method string, param
 		return resp, nil
 
 	case MethodFSReadTextFile:
-		caps := c.advertisedClientCapabilities()
-		if c.opts.ClientFS == nil || caps.FS == nil || !caps.FS.ReadTextFile {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "fs/read_text_file capability not advertised")
-		}
-		var req ReadTextFileRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid fs/read_text_file params: %v", err))
-		}
-		return c.opts.ClientFS.ReadTextFile(req)
+		return respondToRPC(method, params, c.clientFSEnabled(false), func(req ReadTextFileRequest) (*ReadTextFileResponse, *RPCError) {
+			return c.opts.ClientFS.ReadTextFile(req)
+		})
 
 	case MethodFSWriteTextFile:
-		caps := c.advertisedClientCapabilities()
-		if c.opts.ClientFS == nil || caps.FS == nil || !caps.FS.WriteTextFile {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "fs/write_text_file capability not advertised")
-		}
-		var req WriteTextFileRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid fs/write_text_file params: %v", err))
-		}
-		return c.opts.ClientFS.WriteTextFile(req)
+		return respondToRPC(method, params, c.clientFSEnabled(true), func(req WriteTextFileRequest) (*WriteTextFileResponse, *RPCError) {
+			return c.opts.ClientFS.WriteTextFile(req)
+		})
 
 	case MethodTerminalCreate:
-		if !c.terminalCapabilityEnabled() {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/create capability not advertised")
-		}
-		var req TerminalCreateRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/create params: %v", err))
-		}
-		return c.opts.ClientTerminals.Create(req)
+		return respondToRPC(method, params, c.terminalCapabilityEnabled(), func(req TerminalCreateRequest) (*TerminalCreateResponse, *RPCError) {
+			return c.opts.ClientTerminals.Create(req)
+		})
 
 	case MethodTerminalOutput:
-		if !c.terminalCapabilityEnabled() {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/output capability not advertised")
-		}
-		var req TerminalOutputRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/output params: %v", err))
-		}
-		return c.opts.ClientTerminals.Output(req)
+		return respondToRPC(method, params, c.terminalCapabilityEnabled(), func(req TerminalOutputRequest) (*TerminalOutputResponse, *RPCError) {
+			return c.opts.ClientTerminals.Output(req)
+		})
 
 	case MethodTerminalWaitForExit:
-		if !c.terminalCapabilityEnabled() {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/wait_for_exit capability not advertised")
-		}
-		var req TerminalWaitForExitRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/wait_for_exit params: %v", err))
-		}
-		return c.opts.ClientTerminals.WaitForExit(ctx, req)
+		return respondToRPC(method, params, c.terminalCapabilityEnabled(), func(req TerminalWaitForExitRequest) (*TerminalWaitForExitResponse, *RPCError) {
+			return c.opts.ClientTerminals.WaitForExit(ctx, req)
+		})
 
 	case MethodTerminalKill:
-		if !c.terminalCapabilityEnabled() {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/kill capability not advertised")
-		}
-		var req TerminalKillRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/kill params: %v", err))
-		}
-		return c.opts.ClientTerminals.Kill(req)
+		return respondToRPC(method, params, c.terminalCapabilityEnabled(), func(req TerminalKillRequest) (*TerminalKillResponse, *RPCError) {
+			return c.opts.ClientTerminals.Kill(req)
+		})
 
 	case MethodTerminalRelease:
-		if !c.terminalCapabilityEnabled() {
-			return nil, NewRPCError(ErrCodeMethodNotFound, "terminal/release capability not advertised")
-		}
-		var req TerminalReleaseRequest
-		if err := json.Unmarshal(params, &req); err != nil {
-			return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid terminal/release params: %v", err))
-		}
-		return c.opts.ClientTerminals.Release(req)
+		return respondToRPC(method, params, c.terminalCapabilityEnabled(), func(req TerminalReleaseRequest) (*TerminalReleaseResponse, *RPCError) {
+			return c.opts.ClientTerminals.Release(req)
+		})
 
 	default:
 		return nil, NewRPCError(ErrCodeMethodNotFound, fmt.Sprintf("method not found: %s", method))
 	}
+}
+
+func respondToRPC[Req any, Resp any](method string, params json.RawMessage, enabled bool, call func(Req) (Resp, *RPCError)) (any, *RPCError) {
+	if !enabled {
+		return nil, NewRPCError(ErrCodeMethodNotFound, method+" capability not advertised")
+	}
+	var req Req
+	if err := json.Unmarshal(params, &req); err != nil {
+		return nil, NewRPCError(ErrCodeInvalidParams, fmt.Sprintf("invalid %s params: %v", method, err))
+	}
+	resp, rpcErr := call(req)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	return resp, nil
+}
+
+func (c *Client) clientFSEnabled(write bool) bool {
+	caps := c.advertisedClientCapabilities()
+	if c.opts.ClientFS == nil || caps.FS == nil {
+		return false
+	}
+	if write {
+		return caps.FS.WriteTextFile
+	}
+	return caps.FS.ReadTextFile
 }
 
 func (c *Client) terminalCapabilityEnabled() bool {

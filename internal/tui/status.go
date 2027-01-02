@@ -39,38 +39,49 @@ func visibilityBadge(palette ui.Palette, mode, shortcut string) string {
 	return badge
 }
 
+func goalColors(palette ui.Palette, status domain.ThreadGoalStatus) (color.Color, color.Color) {
+	switch status {
+	case domain.ThreadGoalActive:
+		return palette.Build, palette.Selected
+	case domain.ThreadGoalPaused:
+		return palette.Warning, palette.Element
+	case domain.ThreadGoalCompleted:
+		return palette.Success, palette.Element
+	case domain.ThreadGoalStopped:
+		return palette.Error, palette.Diff.RemovedBg
+	default:
+		return palette.Muted, palette.Panel
+	}
+}
+
 func goalPill(palette ui.Palette, goal *domain.ThreadGoal) string {
 	if goal == nil {
 		return ""
 	}
-	maxTurns := goal.EffectiveMaxTurns()
+	counts := fmt.Sprintf("%d/%d", goal.CompletedTurns, goal.EffectiveMaxTurns())
+	label := "goal " + counts
 	switch goal.Status {
-	case domain.ThreadGoalActive:
-		return pill(fmt.Sprintf("goal %d/%d", goal.CompletedTurns, maxTurns), palette.Build, palette.Selected)
 	case domain.ThreadGoalPaused:
-		return pill(fmt.Sprintf("goal paused %d/%d", goal.CompletedTurns, maxTurns), palette.Warning, palette.Element)
+		label = "goal paused " + counts
 	case domain.ThreadGoalCompleted:
-		return pill(fmt.Sprintf("goal done %d/%d", goal.CompletedTurns, maxTurns), palette.Success, palette.Element)
+		label = "goal done " + counts
 	case domain.ThreadGoalStopped:
-		return pill(fmt.Sprintf("goal stopped %d/%d", goal.CompletedTurns, maxTurns), palette.Error, palette.Diff.RemovedBg)
+		label = "goal stopped " + counts
+	case domain.ThreadGoalActive:
 	default:
-		return pill(fmt.Sprintf("goal %s %d/%d", goal.Status, goal.CompletedTurns, maxTurns), palette.Muted, palette.Panel)
+		label = "goal " + string(goal.Status) + " " + counts
 	}
+	fg, bg := goalColors(palette, goal.Status)
+	return pill(label, fg, bg)
 }
 
 func goalStatusPill(palette ui.Palette, status domain.ThreadGoalStatus) string {
-	switch status {
-	case domain.ThreadGoalActive:
-		return pill("active", palette.Build, palette.Selected)
-	case domain.ThreadGoalPaused:
-		return pill("paused", palette.Warning, palette.Element)
-	case domain.ThreadGoalCompleted:
-		return pill("done", palette.Success, palette.Element)
-	case domain.ThreadGoalStopped:
-		return pill("stopped", palette.Error, palette.Diff.RemovedBg)
-	default:
-		return pill(string(status), palette.Muted, palette.Panel)
+	label := string(status)
+	if status == domain.ThreadGoalCompleted {
+		label = "done"
 	}
+	fg, bg := goalColors(palette, status)
+	return pill(label, fg, bg)
 }
 
 func workflowPill(palette ui.Palette, status domain.WorkflowRunStatus) string {

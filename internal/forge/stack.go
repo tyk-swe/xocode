@@ -148,14 +148,10 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 			mergedByHead[node.headBranch] = append(mergedByHead[node.headBranch], node)
 		}
 	}
-	for k := range openByHead {
-		slices.SortFunc(openByHead[k], func(a, b stackNode) int { return cmp.Compare(a.id.Number, b.id.Number) })
-	}
-	for k := range openByBase {
-		slices.SortFunc(openByBase[k], func(a, b stackNode) int { return cmp.Compare(a.id.Number, b.id.Number) })
-	}
-	for k := range mergedByHead {
-		slices.SortFunc(mergedByHead[k], func(a, b stackNode) int { return cmp.Compare(a.id.Number, b.id.Number) })
+	for _, byBranch := range []map[string][]stackNode{openByHead, openByBase, mergedByHead} {
+		for k := range byBranch {
+			slices.SortFunc(byBranch[k], func(a, b stackNode) int { return cmp.Compare(a.id.Number, b.id.Number) })
+		}
 	}
 
 	var openRev []stackNode
@@ -165,7 +161,7 @@ func ResolveStack(ctx context.Context, client Client, cwd string, target PullReq
 	branchTrail := []string{}
 
 	cur := nodesByNumber[targetPR.Number]
-	stackBase := cur.baseBranch
+	var stackBase string
 	for {
 		if cur.headBranch == cur.baseBranch {
 			return ResolvedStack{}, fmt.Errorf("cyclic stack detected on branch %q (#%d)", cur.headBranch, cur.id.Number)
@@ -343,35 +339,17 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 		return res, fmt.Errorf("reviewed head %s is stale, current head is %s", in.ExpectedHeadSHA, resolved.Target.HeadSHA)
 	}
 
-	for _, merged := range resolved.MergedLayers {
-		res.Steps = append(res.Steps, StackStep{
-			Number:     merged.Number,
-			URL:        merged.URL,
-			Title:      merged.Title,
-			HeadBranch: merged.HeadBranch,
-			BaseBranch: merged.BaseBranch,
-			Status:     StackStepSkipped,
-			OldHeadSHA: merged.HeadSHA,
-			Detail:     "already merged",
-		})
-	}
+	appendSkipped(&res.Steps, resolved.MergedLayers, "already merged")
 
 	completedOpen := 0
 	for i, layer := range resolved.OpenLayers {
 		if err := ctx.Err(); err != nil {
 			appendSkipped(&res.Steps, resolved.OpenLayers[i:], "cancelled")
-			res.Outcome = stackOutcome(completedOpen, true)
+			res.Outcome = stackOutcome(completedOpen)
 			return res, err
 		}
 
-		step := StackStep{
-			Number:     layer.Number,
-			URL:        layer.URL,
-			Title:      layer.Title,
-			HeadBranch: layer.HeadBranch,
-			BaseBranch: layer.BaseBranch,
-			OldHeadSHA: layer.HeadSHA,
-		}
+		step := stackStepFor(layer, layer.HeadSHA)
 
 		if layer.State == domain.PullRequestStateMerged {
 			step.Status = StackStepSkipped
@@ -380,20 +358,10 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 			continue
 		}
 		if layer.State != domain.PullRequestStateOpen {
-			step.Status = StackStepFailed
-			step.Detail = fmt.Sprintf("pull request is %s", layer.State)
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("PR #%d (%s) is %s", layer.Number, layer.HeadBranch, layer.State)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], fmt.Sprintf("pull request is %s", layer.State), completedOpen, fmt.Errorf("PR #%d (%s) is %s", layer.Number, layer.HeadBranch, layer.State))
 		}
 		if layer.HeadSHA == "" {
-			step.Status = StackStepFailed
-			step.Detail = "missing head commit SHA"
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("PR #%d (%s) has no head commit SHA", layer.Number, layer.HeadBranch)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], "missing head commit SHA", completedOpen, fmt.Errorf("PR #%d (%s) has no head commit SHA", layer.Number, layer.HeadBranch))
 		}
 
 		if resolved.StackBase != "" && layer.BaseBranch != resolved.StackBase {
@@ -403,12 +371,7 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 				Target: layer.PullRequestIdentity,
 				Base:   &base,
 			}); err != nil {
-				step.Status = StackStepFailed
-				step.Detail = fmt.Sprintf("retarget base to %s: %v", base, err)
-				res.Steps = append(res.Steps, step)
-				appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-				res.Outcome = stackOutcome(completedOpen, true)
-				return res, fmt.Errorf("retarget PR #%d (%s) base to %s: %w", layer.Number, layer.HeadBranch, base, err)
+				return stackFailed(res, step, resolved.OpenLayers[i+1:], fmt.Sprintf("retarget base to %s: %v", base, err), completedOpen, fmt.Errorf("retarget PR #%d (%s) base to %s: %w", layer.Number, layer.HeadBranch, base, err))
 			}
 			step.BaseBranch = base
 			step.Retargeted = base
@@ -422,12 +385,7 @@ func MergeStack(ctx context.Context, client Client, in MergeStackInput) (StackRe
 			Auto:            in.Auto,
 		})
 		if err != nil {
-			step.Status = StackStepFailed
-			step.Detail = err.Error()
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("merge PR #%d (%s): %w", layer.Number, layer.HeadBranch, err)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], err.Error(), completedOpen, fmt.Errorf("merge PR #%d (%s): %w", layer.Number, layer.HeadBranch, err))
 		}
 
 		completedOpen++
@@ -488,18 +446,7 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 		}
 	}
 
-	for _, merged := range resolved.MergedLayers {
-		res.Steps = append(res.Steps, StackStep{
-			Number:     merged.Number,
-			URL:        merged.URL,
-			Title:      merged.Title,
-			HeadBranch: merged.HeadBranch,
-			BaseBranch: merged.BaseBranch,
-			Status:     StackStepSkipped,
-			OldHeadSHA: merged.HeadSHA,
-			Detail:     "already merged",
-		})
-	}
+	appendSkipped(&res.Steps, resolved.MergedLayers, "already merged")
 
 	tmpRefPrefix := "refs/xocode/stack-tmp/" + uuid.NewString()
 	baseRef := tmpRefPrefix + "/base"
@@ -588,27 +535,15 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 	for i, layer := range resolved.OpenLayers {
 		if err := ctx.Err(); err != nil {
 			appendSkipped(&res.Steps, resolved.OpenLayers[i:], "cancelled")
-			res.Outcome = stackOutcome(completedOpen, true)
+			res.Outcome = stackOutcome(completedOpen)
 			return res, err
 		}
 
 		oldSHA := oldSHAs[i]
-		step := StackStep{
-			Number:     layer.Number,
-			URL:        layer.URL,
-			Title:      layer.Title,
-			HeadBranch: layer.HeadBranch,
-			BaseBranch: layer.BaseBranch,
-			OldHeadSHA: oldSHA,
-		}
+		step := stackStepFor(layer, oldSHA)
 
 		if err := runGit(ctx, wtPath, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", oldSHA); err != nil {
-			step.Status = StackStepFailed
-			step.Detail = err.Error()
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("checkout PR #%d (%s): %w", layer.Number, layer.HeadBranch, err)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], err.Error(), completedOpen, fmt.Errorf("checkout PR #%d (%s): %w", layer.Number, layer.HeadBranch, err))
 		}
 
 		var rebaseArgs []string
@@ -621,22 +556,12 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 			abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ghTimeout)
 			_ = runGit(abortCtx, wtPath, "-c", "core.hooksPath=/dev/null", "rebase", "--abort")
 			cancel()
-			step.Status = StackStepFailed
-			step.Detail = rebaseErr.Error()
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("rebase PR #%d (%s): %w", layer.Number, layer.HeadBranch, rebaseErr)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], rebaseErr.Error(), completedOpen, fmt.Errorf("rebase PR #%d (%s): %w", layer.Number, layer.HeadBranch, rebaseErr))
 		}
 
 		newSHA, err := gitOutput(ctx, wtPath, "rev-parse", "HEAD")
 		if err != nil {
-			step.Status = StackStepFailed
-			step.Detail = err.Error()
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("resolve rebased head for PR #%d (%s): %w", layer.Number, layer.HeadBranch, err)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], err.Error(), completedOpen, fmt.Errorf("resolve rebased head for PR #%d (%s): %w", layer.Number, layer.HeadBranch, err))
 		}
 		step.NewHeadSHA = newSHA
 
@@ -646,12 +571,7 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 			if i == 0 && len(resolved.MergedLayers) > 0 && layer.BaseBranch != resolved.StackBase {
 				base := resolved.StackBase
 				if _, err := client.UpdatePR(ctx, UpdatePRInput{Cwd: in.Cwd, Target: layer.PullRequestIdentity, Base: &base}); err != nil {
-					step.Status = StackStepFailed
-					step.Detail = fmt.Sprintf("retarget base to %s: %v", base, err)
-					res.Steps = append(res.Steps, step)
-					appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-					res.Outcome = stackOutcome(completedOpen, true)
-					return res, fmt.Errorf("retarget PR #%d (%s) base to %s: %w", layer.Number, layer.HeadBranch, base, err)
+					return stackFailed(res, step, resolved.OpenLayers[i+1:], fmt.Sprintf("retarget base to %s: %v", base, err), completedOpen, fmt.Errorf("retarget PR #%d (%s) base to %s: %w", layer.Number, layer.HeadBranch, base, err))
 				}
 				step.BaseBranch = base
 				step.Retargeted = base
@@ -668,23 +588,13 @@ func RebaseStack(ctx context.Context, client Client, in RebaseStackInput) (Stack
 		lease := fmt.Sprintf("--force-with-lease=refs/heads/%s:%s", layer.HeadBranch, oldSHA)
 		refspec := fmt.Sprintf("%s:refs/heads/%s", newSHA, layer.HeadBranch)
 		if err := runGit(ctx, wtPath, "-c", "core.hooksPath=/dev/null", "push", lease, "--", "origin", refspec); err != nil {
-			step.Status = StackStepFailed
-			step.Detail = err.Error()
-			res.Steps = append(res.Steps, step)
-			appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-			res.Outcome = stackOutcome(completedOpen, true)
-			return res, fmt.Errorf("push rebased PR #%d (%s): %w", layer.Number, layer.HeadBranch, err)
+			return stackFailed(res, step, resolved.OpenLayers[i+1:], err.Error(), completedOpen, fmt.Errorf("push rebased PR #%d (%s): %w", layer.Number, layer.HeadBranch, err))
 		}
 
 		if i == 0 && len(resolved.MergedLayers) > 0 && layer.BaseBranch != resolved.StackBase {
 			base := resolved.StackBase
 			if _, err := client.UpdatePR(ctx, UpdatePRInput{Cwd: in.Cwd, Target: layer.PullRequestIdentity, Base: &base}); err != nil {
-				step.Status = StackStepFailed
-				step.Detail = fmt.Sprintf("rebased and pushed, but retarget base to %s failed: %v", base, err)
-				res.Steps = append(res.Steps, step)
-				appendSkipped(&res.Steps, resolved.OpenLayers[i+1:], "stopped after earlier failure")
-				res.Outcome = stackOutcome(completedOpen+1, true)
-				return res, fmt.Errorf("retarget PR #%d (%s) base to %s: %w", layer.Number, layer.HeadBranch, base, err)
+				return stackFailed(res, step, resolved.OpenLayers[i+1:], fmt.Sprintf("rebased and pushed, but retarget base to %s failed: %v", base, err), completedOpen+1, fmt.Errorf("retarget PR #%d (%s) base to %s: %w", layer.Number, layer.HeadBranch, base, err))
 			}
 			step.BaseBranch = base
 			step.Retargeted = base
@@ -724,29 +634,38 @@ func formatNodeList(nodes []stackNode) string {
 	return strings.Join(parts, ", ")
 }
 
-func appendSkipped(dst *[]StackStep, layers []PullRequestReadResult, reason string) {
-	for _, layer := range layers {
-		*dst = append(*dst, StackStep{
-			Number:     layer.Number,
-			URL:        layer.URL,
-			Title:      layer.Title,
-			HeadBranch: layer.HeadBranch,
-			BaseBranch: layer.BaseBranch,
-			Status:     StackStepSkipped,
-			OldHeadSHA: layer.HeadSHA,
-			Detail:     reason,
-		})
+func stackStepFor(layer PullRequestReadResult, oldHeadSHA string) StackStep {
+	return StackStep{
+		Number:     layer.Number,
+		URL:        layer.URL,
+		Title:      layer.Title,
+		HeadBranch: layer.HeadBranch,
+		BaseBranch: layer.BaseBranch,
+		OldHeadSHA: oldHeadSHA,
 	}
 }
 
-func stackOutcome(completed int, failed bool) string {
-	if failed {
-		if completed > 0 {
-			return "partial"
-		}
-		return "failed"
+func appendSkipped(dst *[]StackStep, layers []PullRequestReadResult, reason string) {
+	for _, layer := range layers {
+		step := stackStepFor(layer, layer.HeadSHA)
+		step.Status, step.Detail = StackStepSkipped, reason
+		*dst = append(*dst, step)
 	}
-	return "completed"
+}
+
+func stackFailed(res StackResult, step StackStep, rest []PullRequestReadResult, detail string, completed int, err error) (StackResult, error) {
+	step.Status, step.Detail = StackStepFailed, detail
+	res.Steps = append(res.Steps, step)
+	appendSkipped(&res.Steps, rest, "stopped after earlier failure")
+	res.Outcome = stackOutcome(completed)
+	return res, err
+}
+
+func stackOutcome(completed int) string {
+	if completed > 0 {
+		return "partial"
+	}
+	return "failed"
 }
 
 func remoteDefaultBranch(ctx context.Context, cwd string) string {

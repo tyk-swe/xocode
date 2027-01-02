@@ -113,16 +113,16 @@ func (m Model) fetchSearch(in orchestrator.SearchInput, offset int) (Model, tea.
 	}
 }
 
-func (m Model) applySearch(msg searchResult) (Model, tea.Cmd) {
+func (m Model) applySearch(msg searchResult) Model {
 	if msg.revision != m.search.revision {
-		return m, nil
+		return m
 	}
 	m.search.loading, m.search.err = false, msg.err
 	if msg.err == nil {
 		m.search.page = orchestrator.SearchPage{Matches: slices.Concat(m.search.page.Matches, msg.page.Matches), Next: msg.page.Next}
 	}
 	m.bumpDomain(domainSearch)
-	return m, nil
+	return m
 }
 
 func (m Model) searchNotice() string {
@@ -144,10 +144,7 @@ func (m Model) searchNotice() string {
 	if m.searchProject {
 		scope = m.projectTitle(m.activeProjectID())
 	}
-	var hidden map[domain.ThreadID]struct{}
-	if m.search.input.ThreadID == "" {
-		hidden = m.hiddenThreadIDs()
-	}
+	hidden := m.searchHiddenThreads()
 	visibleCount, hiddenCount := 0, 0
 	for _, hit := range m.search.page.Matches {
 		if _, isHidden := hidden[hit.ThreadID]; isHidden {
@@ -166,6 +163,13 @@ func (m Model) searchNotice() string {
 	return matchLabel + " · " + scope
 }
 
+func (m Model) searchHiddenThreads() map[domain.ThreadID]struct{} {
+	if m.search.input.ThreadID != "" {
+		return nil
+	}
+	return m.hiddenThreadIDs()
+}
+
 func (m Model) searchThreads() []dialog.Item[intent] {
 	items := m.threadItems()
 	return slices.DeleteFunc(items, func(item dialog.Item[intent]) bool {
@@ -178,10 +182,7 @@ func (m Model) searchHits(query string) []dialog.Item[intent] {
 	if query != m.search.input.Query {
 		return nil
 	}
-	var hidden map[domain.ThreadID]struct{}
-	if m.search.input.ThreadID == "" {
-		hidden = m.hiddenThreadIDs()
-	}
+	hidden := m.searchHiddenThreads()
 	var items []dialog.Item[intent]
 	for _, hit := range m.search.page.Matches {
 		if _, isHidden := hidden[hit.ThreadID]; isHidden {

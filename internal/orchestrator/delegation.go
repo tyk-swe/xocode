@@ -450,10 +450,10 @@ func (p CommandPolicy) DecideSubagentStop(change *threadChange, cmd domain.Subag
 	if !sub.IsRunningTask() {
 		return p.DecideDelegatedTaskDispose(change, domain.DelegatedTaskDisposeCommand{BaseCommand: cmd.BaseCommand, SubagentID: sub.ID})
 	}
-	return requestTaskStops(change, change.cmdID, cmd.SubagentID, cmp.Or(cmd.Reason, "Delegated task stopped by its parent"))
+	return requestTaskStops(change, cmd.SubagentID, cmp.Or(cmd.Reason, "Delegated task stopped by its parent"))
 }
 
-func requestTaskStops(change *threadChange, cmdID domain.CommandID, only domain.NodeID, reason string) error {
+func requestTaskStops(change *threadChange, only domain.NodeID, reason string) error {
 	stopping := false
 	for _, sub := range change.proj.RunningTasks() {
 		if only != "" && sub.ID != only {
@@ -470,7 +470,7 @@ func requestTaskStops(change *threadChange, cmdID domain.CommandID, only domain.
 		}
 	}
 	if stopping {
-		change.addEffect(cmdID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: reason})
+		change.addEffect(change.cmdID, domain.OutboxEffectRequest{Type: domain.EffectDelegatedTasksStop, Reason: reason})
 	}
 	return nil
 }
@@ -724,7 +724,6 @@ func updateQueuedWake(change *threadChange, run domain.Run, ids []domain.NodeID)
 
 func (e *Delegation) setTaskCompletionWake(ctx context.Context, cmd domain.DelegatedTaskWakePolicyCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskWakePolicy, func(change *threadChange) error {
-
 		return e.policy.DecideDelegatedTaskWakePolicy(change, cmd)
 	})
 }
@@ -745,7 +744,6 @@ func (p CommandPolicy) DecideDelegatedTaskWakePolicy(change *threadChange, cmd d
 
 func (e *Delegation) acknowledgeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskAcknowledgeCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskAcknowledge, func(change *threadChange) error {
-
 		return e.policy.DecideDelegatedTaskAcknowledge(change, cmd)
 	})
 }
@@ -764,7 +762,6 @@ func (p CommandPolicy) DecideDelegatedTaskAcknowledge(change *threadChange, cmd 
 
 func (e *Delegation) disposeTaskCompletion(ctx context.Context, cmd domain.DelegatedTaskDisposeCommand) (domain.CommandReceipt, error) {
 	return e.amendThread(ctx, cmd.ThreadID, cmd.CommandID, domain.CmdDelegatedTaskDispose, func(change *threadChange) error {
-
 		return e.policy.DecideDelegatedTaskDispose(change, cmd)
 	})
 }

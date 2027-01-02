@@ -532,7 +532,7 @@ func (p CommandPolicy) DecideRunInterrupt(change *threadChange, cmd domain.RunIn
 	if err := interruptProviderTurn(change, *targetRun, cmd.Reason, false); err != nil {
 		return err
 	}
-	return requestTaskStops(change, change.cmdID, "", cmd.Reason)
+	return requestTaskStops(change, "", cmd.Reason)
 }
 
 func interruptProviderTurn(change *threadChange, run domain.Run, reason string, goalOnly bool) error {
@@ -599,7 +599,7 @@ func (p CommandPolicy) DecideThreadStop(change *threadChange, cmd domain.ThreadS
 	}
 	change.effects = append(change.effects, p.subagentStopEffects(cmd, change.proj)...)
 	if cmd.StopDelegatedTasks {
-		return requestTaskStops(change, change.cmdID, "", cmd.Reason)
+		return requestTaskStops(change, "", cmd.Reason)
 	}
 	return nil
 }

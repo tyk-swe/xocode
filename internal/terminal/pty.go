@@ -3,6 +3,7 @@ package terminal
 import (
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"runtime"
 	"slices"
@@ -82,12 +83,7 @@ func mergeEnv(base []string, overrides map[string]string) []string {
 		}
 		out = append(out, entry)
 	}
-	keys := make([]string, 0, len(overrides))
-	for k := range overrides {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(overrides)) {
 		out = append(out, k+"="+overrides[k])
 	}
 	return out

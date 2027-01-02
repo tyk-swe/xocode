@@ -43,11 +43,8 @@ type threadOrganizeOutput struct {
 }
 
 func (b *toolkitBuilder) handleThreadOrganize(ctx context.Context, input threadOrganizeInput) (threadOrganizeOutput, error) {
-	tid, err := b.targetThreadID(input.ThreadID)
+	tid, err := b.ceilingThread(ctx, input.ThreadID)
 	if err != nil {
-		return threadOrganizeOutput{}, err
-	}
-	if _, err := b.callerCeiling(ctx, tid); err != nil {
 		return threadOrganizeOutput{}, err
 	}
 	switch input.Action {
@@ -175,7 +172,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		}
 		return nil, failf(ErrCodeRunNotFound, "queued run %q not found", input.QueuedRunID)
 	case "edit":
-		if _, err := b.callerCeiling(ctx, tid); err != nil {
+		if err := b.assertThreadCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunEditCommand{
@@ -185,7 +182,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "cancel":
-		if _, err := b.callerCeiling(ctx, tid); err != nil {
+		if err := b.assertThreadCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunCancelCommand{
@@ -194,7 +191,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "reorder":
-		if _, err := b.callerCeiling(ctx, tid); err != nil {
+		if err := b.assertThreadCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
 		var before *domain.RunID
@@ -209,7 +206,7 @@ func (b *toolkitBuilder) handleQueue(ctx context.Context, input queueInput) (any
 		})
 		return map[string]any{"sequence": rec.ResultSequence}, mapOrchestratorError(err)
 	case "promote_to_steer":
-		if _, err := b.callerCeiling(ctx, tid); err != nil {
+		if err := b.assertThreadCeiling(ctx, tid); err != nil {
 			return nil, err
 		}
 		rec, err := b.backend.Engine.Dispatch(ctx, domain.QueuedRunPromoteToSteerCommand{
@@ -407,7 +404,7 @@ func (b *toolkitBuilder) handleThreadTransfer(ctx context.Context, input threadT
 		if parent == nil || input.TargetThreadID != "" && *parent != domain.ThreadID(input.TargetThreadID) {
 			return nil, fail(ErrCodeInvalidRequest, "merge_back can only send a fork to its original parent")
 		}
-		if _, err := b.callerCeiling(ctx, *parent); err != nil {
+		if err := b.assertThreadCeiling(ctx, *parent); err != nil {
 			return nil, err
 		}
 		if input.SourcePoint != nil && (input.SourcePoint.Type == "checkpoint" || input.SourcePoint.Type == "run" && input.SourcePoint.RunID == "") {

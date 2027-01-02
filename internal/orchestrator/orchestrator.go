@@ -303,9 +303,6 @@ func (e *Engine) Close(ctx context.Context) error {
 
 func (e *Engine) Subscribe(threadID domain.ThreadID) *Subscription { return e.sink.Subscribe(threadID) }
 func (e *Engine) SubscribeAll() *Subscription                      { return e.sink.SubscribeAll() }
-func (e *Engine) SubscribeProjections() *Subscription {
-	return e.sink.subscribe("", committedProjections)
-}
 func (e *Engine) SubscribeDeltas() *Subscription {
 	return e.sink.subscribe("", committedDeltas)
 }

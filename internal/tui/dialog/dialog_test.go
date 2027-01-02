@@ -357,7 +357,7 @@ func TestSelectRoutesReservedReadlineKeysToInputBeforeActions(t *testing.T) {
 		t.Fatalf("expected alt+b, ctrl+f, ctrl+d to delete 'e' in \"alpha beta\", got %q", got)
 	}
 
-	cur, _, res = cur.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModAlt}, screen)
+	_, _, res = cur.Update(tea.KeyPressMsg{Code: 'x', Mod: tea.ModAlt}, screen)
 	if !res.Chosen || res.Intent != "action:alt+x" {
 		t.Fatalf("non-readline action alt+x should still fire, got %+v", res)
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -135,7 +134,7 @@ func (b *toolkitBuilder) handleRequestSecret(ctx context.Context, input requestS
 }
 
 func (b *toolkitBuilder) askSecret(ctx context.Context, input requestSecretInput, delivery string) (secretResult, error) {
-	timeout := time.Duration(clampPositiveInt(input.TimeoutMs, 600000, 3600000)) * time.Millisecond
+	timeout := clampMilliseconds(input.TimeoutMs, 600000, 3600000)
 	requestID, resp, err := b.backend.Engine.Runtime.RequestSecret(ctx, b.scope.ThreadID, domain.SecretRequestSpec{
 		Label:       input.Label,
 		Reason:      input.Reason,

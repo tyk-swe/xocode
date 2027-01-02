@@ -74,48 +74,45 @@ func newProviderRegistryCmd(st *rootState) *cobra.Command {
 	}
 }
 
-func (st *rootState) vendorUpgradeCoordinator(homeDir string) *provider.UpgradeCoordinator {
-	if st.cfg.vendorUpgrader != nil {
-		if strings.TrimSpace(st.cfg.vendorUpgrader.HomeDir) == "" {
-			st.cfg.vendorUpgrader.HomeDir = homeDir
+func (s *rootState) vendorUpgradeCoordinator(homeDir string) *provider.UpgradeCoordinator {
+	if s.cfg.vendorUpgrader != nil {
+		if strings.TrimSpace(s.cfg.vendorUpgrader.HomeDir) == "" {
+			s.cfg.vendorUpgrader.HomeDir = homeDir
 		}
-		if st.cfg.vendorUpgrader.ActiveTurns == nil {
-			st.cfg.vendorUpgrader.ActiveTurns = st.vendorActiveTurnChecker(homeDir)
+		if s.cfg.vendorUpgrader.ActiveTurns == nil {
+			s.cfg.vendorUpgrader.ActiveTurns = s.vendorActiveTurnChecker(homeDir)
 		}
-		return st.cfg.vendorUpgrader
+		return s.cfg.vendorUpgrader
 	}
-	coord := provider.NewUpgradeCoordinator(homeDir, st.cfg.acpRegistry.HTTP)
-	coord.ActiveTurns = st.vendorActiveTurnChecker(homeDir)
+	coord := provider.NewUpgradeCoordinator(homeDir, s.cfg.acpRegistry.HTTP)
+	coord.ActiveTurns = s.vendorActiveTurnChecker(homeDir)
 	return coord
 }
 
-func (st *rootState) vendorActiveTurnChecker(homeDir string) provider.ActiveTurnChecker {
+func (s *rootState) vendorActiveTurnChecker(homeDir string) provider.ActiveTurnChecker {
 	return func(ctx context.Context, id domain.ProviderInstanceID, driver domain.ProviderDriverKind) (bool, error) {
-		if st.cfg.hasCustomConnect && st.cfg.connect != nil {
-			c, cleanup, err := st.cfg.connect(ctx, homeDir)
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		var c *client.Client
+		if s.cfg.hasCustomConnect && s.cfg.connect != nil {
+			connected, cleanup, err := s.cfg.connect(ctx, homeDir)
 			if err != nil {
 				return false, nil
 			}
 			if cleanup != nil {
 				defer cleanup()
 			}
-			checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-			defer cancel()
-			busy, checkErr := c.ProviderHasActiveTurns(checkCtx, id, driver)
-			if checkErr != nil {
+			c = connected
+		} else {
+			connected, err := client.Dial(checkCtx, homeDir)
+			if err != nil || connected == nil {
 				return false, nil
 			}
-			return busy, nil
+			defer connected.Close()
+			c = connected
 		}
-		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		c, err := client.Dial(checkCtx, homeDir)
-		if err != nil || c == nil {
-			return false, nil
-		}
-		defer c.Close()
-		busy, checkErr := c.ProviderHasActiveTurns(checkCtx, id, driver)
-		if checkErr != nil {
+		busy, err := c.ProviderHasActiveTurns(checkCtx, id, driver)
+		if err != nil {
 			return false, nil
 		}
 		return busy, nil
@@ -461,6 +458,7 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 			var idx acpregistry.Index
 			acpInstalled := installedRegistryAgents(cfg, agentsDir)
 			needACP := len(args) == 1 || len(acpInstalled) > 0
+			platform := acpregistry.HostPlatform()
 			if needACP {
 				st.writeStatus(cmd, quietFlag, "Fetching ACP registry index...")
 				var idxErr error
@@ -468,7 +466,6 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 				if idxErr != nil {
 					return idxErr
 				}
-				platform := acpregistry.HostPlatform()
 				if len(args) == 1 {
 					targetID := strings.TrimSpace(args[0])
 					existing, exists := cfg.Providers[domain.ProviderInstanceID(targetID)]
@@ -504,7 +501,6 @@ func newProviderUpgradeCmd(st *rootState) *cobra.Command {
 				}
 			}
 
-			platform := acpregistry.HostPlatform()
 			for _, target := range acpTargets {
 				agent, ok := idx.Agent(target.ID)
 				if !ok {

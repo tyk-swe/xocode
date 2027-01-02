@@ -277,10 +277,15 @@ func (c *UpgradeCoordinator) waitForIdleProvider(ctx context.Context, id domain.
 	}
 }
 
-func (c *UpgradeCoordinator) CheckUpdate(ctx context.Context, req VendorLifecycleRequest) VendorUpdateStatus {
-	id := cmp.Or(req.InstanceID, req.Spec.InstanceID)
-	binary := cmp.Or(strings.TrimSpace(req.Binary), req.Spec.Binary)
-	probe := ProbeCLI(ctx, ProbeCLISpec{
+func parsedVersionString(raw string) string {
+	if parsed, ok := ExtractSemver(raw); ok {
+		return parsed.String()
+	}
+	return raw
+}
+
+func probeLifecycleCLI(ctx context.Context, id domain.ProviderInstanceID, binary string, req VendorLifecycleRequest) ProbeResult {
+	return ProbeCLI(ctx, ProbeCLISpec{
 		InstanceID:  id,
 		Driver:      req.Spec.Driver,
 		DisplayName: req.Spec.DisplayName,
@@ -289,6 +294,12 @@ func (c *UpgradeCoordinator) CheckUpdate(ctx context.Context, req VendorLifecycl
 		ExtraArgs:   req.ExtraArgs,
 		Env:         req.Env,
 	})
+}
+
+func (c *UpgradeCoordinator) CheckUpdate(ctx context.Context, req VendorLifecycleRequest) VendorUpdateStatus {
+	id := cmp.Or(req.InstanceID, req.Spec.InstanceID)
+	binary := cmp.Or(strings.TrimSpace(req.Binary), req.Spec.Binary)
+	probe := probeLifecycleCLI(ctx, id, binary, req)
 
 	status := VendorUpdateStatus{
 		InstanceID:             id,
@@ -298,11 +309,7 @@ func (c *UpgradeCoordinator) CheckUpdate(ctx context.Context, req VendorLifecycl
 		ExecutablePath:         probe.ExecutablePath,
 		InstalledCompatibility: probe.Compatibility,
 		PackageManagerHint:     probe.PackageManagerHint,
-	}
-	if parsed, ok := ExtractSemver(probe.Version); ok {
-		status.InstalledVersion = parsed.String()
-	} else if probe.Version != "" {
-		status.InstalledVersion = probe.Version
+		InstalledVersion:       parsedVersionString(probe.Version),
 	}
 
 	if c.Fetcher == nil {
@@ -359,19 +366,8 @@ func (c *UpgradeCoordinator) executeLifecycle(ctx context.Context, req VendorLif
 		return VendorLifecycleResult{}, err
 	}
 
-	before := ProbeCLI(ctx, ProbeCLISpec{
-		InstanceID:  id,
-		Driver:      req.Spec.Driver,
-		DisplayName: req.Spec.DisplayName,
-		CLIName:     req.Spec.CLIName,
-		Binary:      binary,
-		ExtraArgs:   req.ExtraArgs,
-		Env:         req.Env,
-	})
-	prevVersion := before.Version
-	if parsed, ok := ExtractSemver(before.Version); ok {
-		prevVersion = parsed.String()
-	}
+	before := probeLifecycleCLI(ctx, id, binary, req)
+	prevVersion := parsedVersionString(before.Version)
 
 	candidateVersion := strings.TrimSpace(req.TargetVersion)
 	if candidateVersion == "" && c.Fetcher != nil {
@@ -416,15 +412,7 @@ func (c *UpgradeCoordinator) executeLifecycle(ctx context.Context, req VendorLif
 		return VendorLifecycleResult{}, fmt.Errorf("run %s (%s): %w; manual install: %s", strings.Join(argv, " "), req.Spec.DisplayName, err, req.Spec.Guidance)
 	}
 
-	after := ProbeCLI(ctx, ProbeCLISpec{
-		InstanceID:  id,
-		Driver:      req.Spec.Driver,
-		DisplayName: req.Spec.DisplayName,
-		CLIName:     req.Spec.CLIName,
-		Binary:      binary,
-		ExtraArgs:   req.ExtraArgs,
-		Env:         req.Env,
-	})
+	after := probeLifecycleCLI(ctx, id, binary, req)
 	if !after.Installed {
 		return VendorLifecycleResult{}, fmt.Errorf("%s CLI verification failed after running %q: %s", req.Spec.DisplayName, strings.Join(argv, " "), cmp.Or(after.Error, after.Detail))
 	}
@@ -432,10 +420,7 @@ func (c *UpgradeCoordinator) executeLifecycle(ctx context.Context, req VendorLif
 		return VendorLifecycleResult{}, fmt.Errorf("%w: verified %s version %s is rated %s (%s)", ErrIncompatibleCandidate, req.Spec.DisplayName, after.Version, after.Compatibility, after.PolicyDetail)
 	}
 
-	verifiedVersion := after.Version
-	if parsed, ok := ExtractSemver(after.Version); ok {
-		verifiedVersion = parsed.String()
-	}
+	verifiedVersion := parsedVersionString(after.Version)
 	return VendorLifecycleResult{
 		InstanceID:      id,
 		Driver:          req.Spec.Driver,

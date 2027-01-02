@@ -288,7 +288,16 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 	stopped := make(chan error, 1)
 	go func() { stopped <- h.Serve(listener) }()
 
-	var tsManager *tailscaleServeManager
+	var (
+		tsManager *tailscaleServeManager
+		rollback  = func() {
+			rollbackCtx, rollbackStop := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = tsManager.Teardown(rollbackCtx)
+			rollbackStop()
+			_ = h.Close()
+			<-stopped
+		}
+	)
 	if tailscaleServe {
 		tsManager = newTailscaleServeManager(tailscaleServeOptions{
 			Runner:         listenCfg.TailscaleRunner,
@@ -306,11 +315,7 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 			return tsErr
 		}
 		if probeErr := tsManager.ProbeHTTPS(ctx, endpoint.Token, s.App.Config().EnvironmentID, allowedOrigins); probeErr != nil {
-			rollbackCtx, rollbackStop := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = tsManager.Teardown(rollbackCtx)
-			rollbackStop()
-			_ = h.Close()
-			<-stopped
+			rollback()
 			return probeErr
 		}
 		endpoint.PublicURL = publicURL
@@ -321,12 +326,11 @@ func (s *Server) listen(ctx context.Context, home, path string, lock *flock.Floc
 
 	if err := publish(path, endpoint); err != nil {
 		if tsManager != nil {
-			rollbackCtx, rollbackStop := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = tsManager.Teardown(rollbackCtx)
-			rollbackStop()
+			rollback()
+		} else {
+			_ = h.Close()
+			<-stopped
 		}
-		_ = h.Close()
-		<-stopped
 		return err
 	}
 
@@ -558,18 +562,14 @@ func events(a *app.App) http.HandlerFunc {
 				Interrupted: interrupted,
 			})
 		}()
-		var since int64
-		if raw := r.URL.Query().Get("since"); raw != "" {
-			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
-				since = parsed
+		positiveQuery := func(key string) int64 {
+			parsed, err := strconv.ParseInt(r.URL.Query().Get(key), 10, 64)
+			if err != nil || parsed <= 0 {
+				return 0
 			}
+			return parsed
 		}
-		var clientState int64
-		if raw := r.URL.Query().Get("state"); raw != "" {
-			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil && parsed > 0 {
-				clientState = parsed
-			}
-		}
+		since, clientState := positiveQuery("since"), positiveQuery("state")
 		ch, unsubscribe, err := a.TUIBackend().Subscribe(ctx)
 		if err != nil {
 			spanStatus = trace.StatusError
@@ -588,6 +588,16 @@ func events(a *app.App) http.HandlerFunc {
 		enc := json.NewEncoder(w)
 		controller := http.NewResponseController(w)
 		var sequence uint64
+		failStream := func(err error) bool {
+			if ctx.Err() == nil {
+				spanStatus = trace.StatusInterrupted
+				spanLevel = trace.LevelWarn
+				spanCode = "stream_interrupted"
+				spanCause = err.Error()
+				interrupted = true
+			}
+			return false
+		}
 		write := func(event tui.Event, durableSeq int64, frameState int64) bool {
 			sequence++
 			if durableSeq <= 0 {
@@ -595,24 +605,10 @@ func events(a *app.App) http.HandlerFunc {
 			}
 			_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
 			if err := enc.Encode(rpc.Frame{Sequence: sequence, DurableSequence: durableSeq, StateVersion: frameState, Event: event}); err != nil {
-				if ctx.Err() == nil {
-					spanStatus = trace.StatusInterrupted
-					spanLevel = trace.LevelWarn
-					spanCode = "stream_interrupted"
-					spanCause = err.Error()
-					interrupted = true
-				}
-				return false
+				return failStream(err)
 			}
 			if err := controller.Flush(); err != nil {
-				if ctx.Err() == nil {
-					spanStatus = trace.StatusInterrupted
-					spanLevel = trace.LevelWarn
-					spanCode = "stream_interrupted"
-					spanCause = err.Error()
-					interrupted = true
-				}
-				return false
+				return failStream(err)
 			}
 			return true
 		}

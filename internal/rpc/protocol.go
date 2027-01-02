@@ -111,43 +111,19 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 		case "checkpoint_missing":
 			return out.Value, fmt.Errorf("%w (%s)", checkpoint.ErrCheckpointNotFound, out.Error)
 		case "shared_workspace":
-			msg := strings.TrimPrefix(out.Error, checkpoint.ErrSharedWorkspace.Error()+": ")
-			if msg == checkpoint.ErrSharedWorkspace.Error() {
-				return out.Value, checkpoint.ErrSharedWorkspace
-			}
-			return out.Value, fmt.Errorf("%w: %s", checkpoint.ErrSharedWorkspace, msg)
+			return out.Value, wrapSentinel(checkpoint.ErrSharedWorkspace, out.Error)
 		case "config_conflict":
 			return out.Value, fmt.Errorf("%w (%s)", config.ErrConfigConflict, out.Error)
 		case "policy_violation":
-			msg := strings.TrimPrefix(out.Error, config.ErrPolicyViolation.Error()+": ")
-			if msg == config.ErrPolicyViolation.Error() {
-				return out.Value, config.ErrPolicyViolation
-			}
-			return out.Value, fmt.Errorf("%w: %s", config.ErrPolicyViolation, msg)
+			return out.Value, wrapSentinel(config.ErrPolicyViolation, out.Error)
 		case "insufficient_scope":
-			msg := strings.TrimPrefix(out.Error, config.ErrInsufficientScope.Error()+": ")
-			if msg == config.ErrInsufficientScope.Error() {
-				return out.Value, config.ErrInsufficientScope
-			}
-			return out.Value, fmt.Errorf("%w: %s", config.ErrInsufficientScope, msg)
+			return out.Value, wrapSentinel(config.ErrInsufficientScope, out.Error)
 		case "workspace_missing":
-			msg := strings.TrimPrefix(out.Error, orchestrator.ErrWorkspaceMissing.Error()+": ")
-			if msg == orchestrator.ErrWorkspaceMissing.Error() {
-				return out.Value, orchestrator.ErrWorkspaceMissing
-			}
-			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrWorkspaceMissing, msg)
+			return out.Value, wrapSentinel(orchestrator.ErrWorkspaceMissing, out.Error)
 		case "invalid_relocate_target":
-			msg := strings.TrimPrefix(out.Error, orchestrator.ErrInvalidRelocateTarget.Error()+": ")
-			if msg == orchestrator.ErrInvalidRelocateTarget.Error() {
-				return out.Value, orchestrator.ErrInvalidRelocateTarget
-			}
-			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrInvalidRelocateTarget, msg)
+			return out.Value, wrapSentinel(orchestrator.ErrInvalidRelocateTarget, out.Error)
 		case "project_relocate_conflict":
-			msg := strings.TrimPrefix(out.Error, orchestrator.ErrProjectRelocateConflict.Error()+": ")
-			if msg == orchestrator.ErrProjectRelocateConflict.Error() {
-				return out.Value, orchestrator.ErrProjectRelocateConflict
-			}
-			return out.Value, fmt.Errorf("%w: %s", orchestrator.ErrProjectRelocateConflict, msg)
+			return out.Value, wrapSentinel(orchestrator.ErrProjectRelocateConflict, out.Error)
 		case "shared_checkout_busy":
 			msg := strings.TrimPrefix(out.Error, orchestrator.ErrSharedCheckoutBusy.Error()+": ")
 			if msg == orchestrator.ErrSharedCheckoutBusy.Error() {
@@ -157,21 +133,27 @@ func (m Method[I, O]) Invoke(ctx context.Context, c Caller, in I) (O, error) {
 		case "already_exists":
 			return out.Value, fmt.Errorf("%w: %s", os.ErrExist, out.Error)
 		case "push_hooks_approval_required":
-			msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPushHooksApprovalRequired.Error()), ": ")
-			if msg == "" {
-				return out.Value, forge.ErrPushHooksApprovalRequired
+			if msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPushHooksApprovalRequired.Error()), ": "); msg != "" {
+				return out.Value, fmt.Errorf("%w: %s", forge.ErrPushHooksApprovalRequired, msg)
 			}
-			return out.Value, fmt.Errorf("%w: %s", forge.ErrPushHooksApprovalRequired, msg)
+			return out.Value, forge.ErrPushHooksApprovalRequired
 		case "pr_force_sync_required":
-			msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPRForceSyncRequired.Error()), ": ")
-			if msg == "" {
-				return out.Value, forge.ErrPRForceSyncRequired
+			if msg := strings.TrimLeft(strings.TrimPrefix(out.Error, forge.ErrPRForceSyncRequired.Error()), ": "); msg != "" {
+				return out.Value, fmt.Errorf("%w: %s", forge.ErrPRForceSyncRequired, msg)
 			}
-			return out.Value, fmt.Errorf("%w: %s", forge.ErrPRForceSyncRequired, msg)
+			return out.Value, forge.ErrPRForceSyncRequired
 		}
 		return out.Value, errors.New(out.Error)
 	}
 	return out.Value, nil
+}
+
+func wrapSentinel(sentinel error, message string) error {
+	msg := strings.TrimPrefix(message, sentinel.Error()+": ")
+	if msg == sentinel.Error() {
+		return sentinel
+	}
+	return fmt.Errorf("%w: %s", sentinel, msg)
 }
 
 type Command struct{ domain.Command }

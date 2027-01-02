@@ -150,8 +150,8 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		}
 		return m.scrollTo(m.offset), true
 	}
-	if !replaceLast && entry == nil {
-		return m, true
+	if entry == nil {
+		return m, !replaceLast
 	}
 	if !replaceLast {
 		if _, exists := m.cache[entry.Key]; exists {
@@ -162,14 +162,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		focused := m.focused != "" && m.focused == entry.Key
 		drawn, shellCache := m.drawBlock(entry.Block, open, focused, nil, false)
 		idx := len(m.entries)
-		start := 0
-		if idx > 0 {
-			before := m.spans[idx-1]
-			start = before.end
-			if !(compact(before.entry.Block, before.drawing.lines) && compact(entry.Block, drawn.lines)) {
-				start++
-			}
-		}
+		start := m.spanStart(idx, entry.Block, drawn.lines)
 		m.entries = append(m.entries, *entry)
 		m.spans = append(m.spans, span{start: start, end: start + len(drawn.lines), entry: *entry, open: open, focused: focused, drawing: drawn, shellCache: shellCache})
 		m.cache[entry.Key] = idx
@@ -203,14 +196,7 @@ func (m Model) UpdateTail(thread domain.ThreadID, replaceLast bool, entry *Entry
 		prevForDraw = &prev
 	}
 	drawn, shellCache := m.drawBlock(entry.Block, open, focused, prevForDraw, true)
-	start := 0
-	if last > 0 {
-		before := m.spans[last-1]
-		start = before.end
-		if !(compact(before.entry.Block, before.drawing.lines) && compact(entry.Block, drawn.lines)) {
-			start++
-		}
-	}
+	start := m.spanStart(last, entry.Block, drawn.lines)
 	if prev.entry.Key != entry.Key {
 		if idx, ok := m.cache[prev.entry.Key]; ok && idx == last {
 			delete(m.cache, prev.entry.Key)
@@ -343,6 +329,17 @@ func (m Model) toggleKey(key string) Model {
 	return m
 }
 
+func (m Model) spanStart(idx int, block Block, lines []string) int {
+	if idx == 0 {
+		return 0
+	}
+	before := m.spans[idx-1]
+	if compact(before.entry.Block, before.drawing.lines) && compact(block, lines) {
+		return before.end
+	}
+	return before.end + 1
+}
+
 func (m Model) scrollSpanIntoView(key string, revealBody bool) Model {
 	idx, ok := m.cache[key]
 	if !ok || idx >= len(m.spans) {
@@ -399,14 +396,7 @@ func BlockText(block Block) (title, label, text string, ok bool) {
 		}
 		return title, "Shell", strings.Join(parts, "\n"), true
 	case Edit:
-		subject := "files"
-		switch {
-		case len(block.Paths) == 1:
-			subject = block.Paths[0]
-		case len(block.Paths) > 1:
-			subject = fmt.Sprintf("%d files", len(block.Paths))
-		}
-		title := strings.TrimSpace(ui.Sanitize(cmp.Or(block.Verb, "Edit") + " " + subject))
+		title := strings.TrimSpace(ui.Sanitize(cmp.Or(block.Verb, "Edit") + " " + editSubject(block.Paths)))
 		return title, "Edit", editBlockText(block), true
 	case Thought:
 		return cmp.Or(ui.Sanitize(block.Title), "Thought"), "Thought", ui.SanitizeText(block.Text), true
@@ -521,7 +511,7 @@ func (m Model) drawBlock(block Block, open, focused bool, prev *span, allowIncre
 }
 
 func (m Model) layout(stick bool) Model {
-	m = m.layoutSpans(stick)
+	m = m.layoutSpans()
 	if m.find.open {
 		m = m.recomputeFindMatches("", 0, false)
 	}
@@ -531,8 +521,7 @@ func (m Model) layout(stick bool) Model {
 	return m.scrollTo(m.offset)
 }
 
-func (m Model) layoutSpans(stick bool) Model {
-	_ = stick
+func (m Model) layoutSpans() Model {
 	cache := make(map[string]int, len(m.entries))
 	spans := make([]span, len(m.entries))
 	rows := 0
@@ -542,16 +531,14 @@ func (m Model) layoutSpans(stick bool) Model {
 		focused := m.focused != "" && m.focused == entry.Key
 		var drawn drawing
 		var shellCache *shellWrapCache
-		if prev, ok := m.cache[entry.Key]; ok {
-			prevSpan := &m.spans[prev]
-			if prevSpan.open == open && prevSpan.focused == focused && blocksEqual(prevSpan.entry.Block, entry.Block) {
-				drawn = prevSpan.drawing
-				shellCache = prevSpan.shellCache
-			} else {
-				drawn, shellCache = m.drawBlock(entry.Block, open, focused, prevSpan, false)
-			}
+		var prevSpan *span
+		if prev, ok := m.cache[entry.Key]; ok && prev < len(m.spans) {
+			prevSpan = &m.spans[prev]
+		}
+		if prevSpan != nil && prevSpan.open == open && prevSpan.focused == focused && blocksEqual(prevSpan.entry.Block, entry.Block) {
+			drawn, shellCache = prevSpan.drawing, prevSpan.shellCache
 		} else {
-			drawn, shellCache = m.drawBlock(entry.Block, open, focused, nil, false)
+			drawn, shellCache = m.drawBlock(entry.Block, open, focused, prevSpan, false)
 		}
 		cache[entry.Key] = i
 		isCompact := compact(entry.Block, drawn.lines)

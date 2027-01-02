@@ -121,6 +121,13 @@ type span struct {
 	end   int
 }
 
+func namedPillLabel(name, format, unnamed string) string {
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		return fmt.Sprintf(format, trimmed)
+	}
+	return unnamed
+}
+
 func PillLabel(name, path string) string {
 	if trimmed := strings.TrimSpace(name); trimmed != "" {
 		return fmt.Sprintf("[Secret %s: %s]", trimmed, path)
@@ -129,17 +136,11 @@ func PillLabel(name, path string) string {
 }
 
 func PendingPillLabel(name string) string {
-	if trimmed := strings.TrimSpace(name); trimmed != "" {
-		return fmt.Sprintf("[Redacting %s…]", trimmed)
-	}
-	return "[Redacting secret…]"
+	return namedPillLabel(name, "[Redacting %s…]", "[Redacting secret…]")
 }
 
 func FailedPillLabel(name string) string {
-	if trimmed := strings.TrimSpace(name); trimmed != "" {
-		return fmt.Sprintf("[Secret %s: redaction failed]", trimmed)
-	}
-	return "[Secret: redaction failed]"
+	return namedPillLabel(name, "[Secret %s: redaction failed]", "[Secret: redaction failed]")
 }
 
 func Detect(text string) []Match {
@@ -156,32 +157,15 @@ func Detect(text string) []Match {
 
 	if strings.Contains(text, "PRIVATE KEY-----") {
 		for _, idx := range pemKeyPattern.FindAllStringIndex(text, -1) {
-			if overlapsAny(idx[0], idx[1], matches, skipped) {
-				continue
-			}
-			matches = append(matches, Match{
-				Start: idx[0],
-				End:   idx[1],
-				Value: text[idx[0]:idx[1]],
-			})
+			matches = addMatch(matches, skipped, text, idx[0], idx[1])
 		}
 	}
 
 	if strings.Contains(strings.ToLower(text), "bearer") {
 		for _, idx := range bearerPattern.FindAllStringSubmatchIndex(text, -1) {
-			valStart, valEnd := idx[2], idx[3]
-			if overlapsAny(valStart, valEnd, matches, skipped) {
-				continue
+			if val := text[idx[2]:idx[3]]; !isIgnoredValue(val) {
+				matches = addMatch(matches, skipped, text, idx[2], idx[3])
 			}
-			val := text[valStart:valEnd]
-			if isIgnoredValue(val) {
-				continue
-			}
-			matches = append(matches, Match{
-				Start: valStart,
-				End:   valEnd,
-				Value: val,
-			})
 		}
 	}
 
@@ -190,14 +174,7 @@ func Detect(text string) []Match {
 			continue
 		}
 		for _, idx := range rule.pattern.FindAllStringIndex(text, -1) {
-			if overlapsAny(idx[0], idx[1], matches, skipped) {
-				continue
-			}
-			matches = append(matches, Match{
-				Start: idx[0],
-				End:   idx[1],
-				Value: text[idx[0]:idx[1]],
-			})
+			matches = addMatch(matches, skipped, text, idx[0], idx[1])
 		}
 	}
 
@@ -205,6 +182,13 @@ func Detect(text string) []Match {
 		return cmp.Compare(a.Start, b.Start)
 	})
 	return matches
+}
+
+func addMatch(matches []Match, skipped []span, text string, start, end int) []Match {
+	if overlapsAny(start, end, matches, skipped) {
+		return matches
+	}
+	return append(matches, Match{Start: start, End: end, Value: text[start:end]})
 }
 
 func matchesKnownToken(val string) bool {
@@ -315,12 +299,7 @@ func isIdentChar(b byte) bool {
 
 func isPublicEnvName(name string) bool {
 	upper := strings.ToUpper(name)
-	for _, prefix := range publicEnvPrefixes {
-		if strings.HasPrefix(upper, prefix) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(publicEnvPrefixes, func(prefix string) bool { return strings.HasPrefix(upper, prefix) })
 }
 
 func isSecretEnvName(name string) bool {
@@ -328,12 +307,9 @@ func isSecretEnvName(name string) bool {
 	if strings.Contains(upper, "PUBLIC") {
 		return false
 	}
-	for _, kw := range secretEnvKeywords {
-		if upper == kw || strings.Contains(upper, "_"+kw) || strings.HasPrefix(upper, kw+"_") {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(secretEnvKeywords, func(kw string) bool {
+		return upper == kw || strings.Contains(upper, "_"+kw) || strings.HasPrefix(upper, kw+"_")
+	})
 }
 
 func isIgnoredValue(val string) bool {

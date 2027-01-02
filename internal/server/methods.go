@@ -78,9 +78,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.Config, func(ctx context.Context, in rpc.Empty) (config.Config, error) {
 		return redactRPCConfig(a.Config()), nil
 	})
-	handle(mux, rpc.CreateThread, func(ctx context.Context, in app.CreateThreadInput) (domain.ThreadProjection, error) {
-		return a.CreateThread(ctx, in)
-	})
+	handle(mux, rpc.CreateThread, a.CreateThread)
 	handle(mux, rpc.DeleteThread, func(ctx context.Context, in rpc.DeleteThreadInput) (domain.CommandReceipt, error) {
 		return a.DeleteThread(ctx, in.ID, in.Force, app.WithOnlyIfUnused(in.OnlyIfUnused))
 	})
@@ -100,9 +98,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.InspectHealth, func(ctx context.Context, _ rpc.Empty) (app.DoctorReport, error) { return a.Doctor(ctx, false) })
 	handle(mux, rpc.Doctor, func(ctx context.Context, in bool) (app.DoctorReport, error) { return a.Doctor(ctx, in) })
 	handle(mux, rpc.SignalProcess, a.SignalProcess)
-	handle(mux, rpc.PrepareTriage, func(ctx context.Context, in app.TriageBundleInput) (app.TriageBundle, error) {
-		return a.PrepareTriage(ctx, in)
-	})
+	handle(mux, rpc.PrepareTriage, a.PrepareTriage)
 	handle(mux, rpc.EnsureProject, func(ctx context.Context, in string) (rpc.Pair[domain.Project, bool], error) {
 		first, second, err := a.EnsureProject(ctx, in)
 		return rpc.Pair[domain.Project, bool]{First: redactRPCProject(first), Second: second}, err
@@ -110,48 +106,28 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.FindWorkflowWait, func(ctx context.Context, in rpc.FindWorkflowWaitInput) (workflow.OpenWait, error) {
 		return a.FindWorkflowWait(ctx, in.ID, in.Address)
 	})
-	handle(mux, rpc.ForkThread, func(ctx context.Context, in app.ForkInput) (orchestrator.ForkThreadResult, error) {
-		return a.ForkThread(ctx, in)
-	})
+	handle(mux, rpc.ForkThread, a.ForkThread)
 	handle(mux, rpc.GetThread, func(ctx context.Context, in domain.ThreadID) (rpc.Pair[domain.ThreadProjection, bool], error) {
 		first, second, err := a.GetThread(ctx, in)
 		return rpc.Pair[domain.ThreadProjection, bool]{First: first, Second: second}, err
 	})
-	handle(mux, rpc.InstallACPRegistryAgent, func(ctx context.Context, in string) (provider.ProbeResult, error) {
-		return a.InstallACPRegistryAgent(ctx, in)
-	})
-	handle(mux, rpc.PrepareProviderLogin, func(ctx context.Context, in domain.ProviderInstanceID) (provider.LoginPlan, error) {
-		return a.PrepareProviderLogin(ctx, in)
-	})
-	handle(mux, rpc.AuthenticateProvider, func(ctx context.Context, in app.AuthenticateProviderInput) (app.AuthenticateProviderResult, error) {
-		return a.AuthenticateProvider(ctx, in)
-	})
-	handle(mux, rpc.SetProviderSecretEnv, func(ctx context.Context, in app.SetProviderSecretEnvInput) (provider.ProbeResult, error) {
-		return a.SetProviderSecretEnv(ctx, in)
-	})
-	handle(mux, rpc.LogoutProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.LogoutResult, error) {
-		return a.LogoutProvider(ctx, in)
-	})
+	handle(mux, rpc.InstallACPRegistryAgent, a.InstallACPRegistryAgent)
+	handle(mux, rpc.PrepareProviderLogin, a.PrepareProviderLogin)
+	handle(mux, rpc.AuthenticateProvider, a.AuthenticateProvider)
+	handle(mux, rpc.SetProviderSecretEnv, a.SetProviderSecretEnv)
+	handle(mux, rpc.LogoutProvider, a.LogoutProvider)
 	handle(mux, rpc.ListACPRegistryAgents, func(ctx context.Context, _ rpc.Empty) ([]tui.ACPRegistryAgent, error) {
 		return a.ListACPRegistryAgents(ctx)
 	})
-	handle(mux, rpc.ListNativeSessions, func(ctx context.Context, in app.ListNativeSessionsInput) ([]provider.NativeSessionInfo, error) {
-		return a.ListNativeSessions(ctx, in)
-	})
-	handle(mux, rpc.ImportNativeSession, func(ctx context.Context, in app.ImportNativeSessionInput) (domain.ThreadProjection, error) {
-		return a.ImportNativeSession(ctx, in)
-	})
-	handle(mux, rpc.ImportPortableSession, func(ctx context.Context, in app.ImportPortableSessionInput) (domain.ThreadProjection, error) {
-		return a.ImportPortableSession(ctx, in)
-	})
+	handle(mux, rpc.ListNativeSessions, a.ListNativeSessions)
+	handle(mux, rpc.ImportNativeSession, a.ImportNativeSession)
+	handle(mux, rpc.ImportPortableSession, a.ImportPortableSession)
 	handle(mux, rpc.ListFavoriteModels, func(ctx context.Context, in rpc.Empty) ([]domain.ModelRef, error) { return a.ListFavoriteModels(ctx) })
 	handle(mux, rpc.ListProjects, func(ctx context.Context, in rpc.Empty) ([]domain.Project, error) {
 		projects, err := a.ListProjects(ctx)
 		return redactRPCProjects(projects), err
 	})
-	handle(mux, rpc.ListThreads, func(ctx context.Context, in app.ThreadFilter) ([]domain.ThreadShell, error) {
-		return a.ListThreads(ctx, in)
-	})
+	handle(mux, rpc.ListThreads, a.ListThreads)
 	handle(mux, rpc.ListWorkflowRuns, func(ctx context.Context, in rpc.ListWorkflowRunsInput) ([]domain.WorkflowRun, error) {
 		return a.ListWorkflowRuns(ctx, in.ProjectID, in.Status)
 	})
@@ -166,12 +142,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.MoveThread, func(ctx context.Context, in rpc.MoveThreadInput) (rpc.Empty, error) {
 		return rpc.Empty{}, a.MoveThread(ctx, in.ThreadID, in.Direction)
 	})
-	handle(mux, rpc.OpenWorkflowAsks, func(ctx context.Context, in domain.WorkflowRunID) ([]domain.WorkflowAsk, error) {
-		return a.OpenWorkflowAsks(ctx, in)
-	})
-	handle(mux, rpc.ProbeProvider, func(ctx context.Context, in domain.ProviderInstanceID) (provider.ProbeResult, error) {
-		return a.ProbeProvider(ctx, in)
-	})
+	handle(mux, rpc.OpenWorkflowAsks, a.OpenWorkflowAsks)
+	handle(mux, rpc.ProbeProvider, a.ProbeProvider)
 	handle(mux, rpc.ProviderCatalog, func(context.Context, rpc.Empty) ([]provider.ProbeResult, error) {
 		return a.ProviderCatalog(), nil
 	})
@@ -181,9 +153,7 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.ProviderHasActiveTurns, func(ctx context.Context, in rpc.ProviderActiveTurnsInput) (bool, error) {
 		return a.HasActiveProviderTurns(ctx, in.InstanceID, in.Driver), nil
 	})
-	handle(mux, rpc.RegenerateThreadTitle, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
-		return a.RegenerateThreadTitle(ctx, in)
-	})
+	handle(mux, rpc.RegenerateThreadTitle, a.RegenerateThreadTitle)
 	handle(mux, rpc.RegisterProject, func(ctx context.Context, in rpc.RegisterProjectInput) (rpc.Pair[domain.Project, bool], error) {
 		if in.Options != nil {
 			patch := *in.Options
@@ -247,15 +217,11 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.RedoCheckpoint, func(ctx context.Context, in rpc.RedoCheckpointInput) (domain.CommandReceipt, error) {
 		return a.RedoCheckpoint(ctx, in.ID, in.Force)
 	})
-	handle(mux, rpc.SendPrompt, func(ctx context.Context, in app.MessageInput) (orchestrator.SendMessageResult, error) {
-		return a.SendPrompt(ctx, in)
-	})
+	handle(mux, rpc.SendPrompt, a.SendPrompt)
 	handle(mux, rpc.SetFavoriteModel, func(ctx context.Context, in rpc.SetFavoriteModelInput) ([]domain.ModelRef, error) {
 		return a.SetFavoriteModel(ctx, in.Ref, in.Favorite)
 	})
-	handle(mux, rpc.ListPermissionRules, func(ctx context.Context, in domain.ProjectID) ([]domain.ResolvedPermissionRule, error) {
-		return a.ListPermissionRules(ctx, in)
-	})
+	handle(mux, rpc.ListPermissionRules, a.ListPermissionRules)
 	handle(mux, rpc.AddPermissionRule, func(ctx context.Context, in rpc.MutatePermissionRuleInput) ([]domain.ResolvedPermissionRule, error) {
 		return a.AddPermissionRule(ctx, in.ProjectID, in.Tier, in.Rule)
 	})
@@ -307,18 +273,10 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 		p, err := backend.AddProject(ctx, in)
 		return redactRPCProject(p), err
 	})
-	handle(mux, rpc.UIGetThread, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
-		return backend.GetThread(ctx, in)
-	})
-	handle(mux, rpc.UICreateThread, func(ctx context.Context, in tui.CreateThreadInput) (domain.ThreadProjection, error) {
-		return backend.CreateThread(ctx, in)
-	})
-	handle(mux, rpc.UIForkThread, func(ctx context.Context, in tui.ForkThreadInput) (domain.ThreadProjection, error) {
-		return backend.ForkThread(ctx, in)
-	})
-	handle(mux, rpc.UIMergeBackThread, func(ctx context.Context, in domain.ThreadID) (domain.ThreadProjection, error) {
-		return backend.MergeBackThread(ctx, in)
-	})
+	handle(mux, rpc.UIGetThread, backend.GetThread)
+	handle(mux, rpc.UICreateThread, backend.CreateThread)
+	handle(mux, rpc.UIForkThread, backend.ForkThread)
+	handle(mux, rpc.UIMergeBackThread, backend.MergeBackThread)
 	handle(mux, rpc.UISwitchProvider, func(ctx context.Context, in rpc.UISwitchProviderInput) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.SwitchProvider(ctx, in.ThreadID, in.Selection)
 	})
@@ -328,12 +286,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.UIRespondRuntimeRequest, func(ctx context.Context, in tui.RespondRuntimeRequestInput) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.RespondRuntimeRequest(ctx, in)
 	})
-	handle(mux, rpc.UIEditQueuedRun, func(ctx context.Context, in tui.EditQueuedRunInput) (domain.ThreadProjection, error) {
-		return backend.EditQueuedRun(ctx, in)
-	})
-	handle(mux, rpc.UIWriteTempSecret, func(ctx context.Context, in string) (string, error) {
-		return backend.WriteTempSecret(ctx, in)
-	})
+	handle(mux, rpc.UIEditQueuedRun, backend.EditQueuedRun)
+	handle(mux, rpc.UIWriteTempSecret, backend.WriteTempSecret)
 	handle(mux, rpc.UIDeleteTempSecret, func(ctx context.Context, in string) (rpc.Empty, error) {
 		return rpc.Empty{}, backend.DeleteTempSecret(ctx, in)
 	})
@@ -358,12 +312,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.UIDiscoverProviderModels, func(ctx context.Context, in rpc.Empty) (map[domain.ProviderInstanceID]provider.ProbeResult, error) {
 		return backend.DiscoverProviderModels(ctx), nil
 	})
-	handle(mux, rpc.UIListWorkflows, func(ctx context.Context, in domain.ProjectID) ([]tui.WorkflowOverview, error) {
-		return backend.ListWorkflows(ctx, in)
-	})
-	handle(mux, rpc.UIListWorkflowDefs, func(ctx context.Context, in domain.ProjectID) ([]tui.WorkflowDefinition, error) {
-		return backend.ListWorkflowDefs(ctx, in)
-	})
+	handle(mux, rpc.UIListWorkflows, backend.ListWorkflows)
+	handle(mux, rpc.UIListWorkflowDefs, backend.ListWorkflowDefs)
 	handle(mux, rpc.UIStartWorkflow, func(ctx context.Context, in rpc.UIStartWorkflowInput) (tui.WorkflowOverview, error) {
 		return backend.StartWorkflow(app.WithPairingScope(lifetime, authScopeFromContext(ctx)), in.ProjectID, in.Name, in.Inputs)
 	})
@@ -382,12 +332,8 @@ func routes(mux *http.ServeMux, a *app.App, lifetime context.Context) {
 	handle(mux, rpc.CreateExternalMCPToken, func(ctx context.Context, in rpc.CreateExternalMCPTokenInput) (domain.ExternalMCPTokenCreateResult, error) {
 		return a.CreateExternalMCPToken(ctx, in.Label, in.Scope, in.TTL)
 	})
-	handle(mux, rpc.ListExternalMCPTokens, func(ctx context.Context, includeRevoked bool) ([]domain.ExternalMCPToken, error) {
-		return a.ListExternalMCPTokens(ctx, includeRevoked)
-	})
-	handle(mux, rpc.RevokeExternalMCPToken, func(ctx context.Context, id domain.ExternalMCPTokenID) (bool, error) {
-		return a.RevokeExternalMCPToken(ctx, id)
-	})
+	handle(mux, rpc.ListExternalMCPTokens, a.ListExternalMCPTokens)
+	handle(mux, rpc.RevokeExternalMCPToken, a.RevokeExternalMCPToken)
 	handle(mux, rpc.ListMCPServers, func(ctx context.Context, in domain.MCPServerTarget) (domain.MCPServerListResult, error) {
 		res, err := a.ListMCPServers(ctx, in)
 		if err != nil {

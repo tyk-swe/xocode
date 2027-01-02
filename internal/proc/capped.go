@@ -9,7 +9,7 @@ type CappedBuffer struct {
 }
 
 func (c *CappedBuffer) Write(p []byte) (int, error) {
-	n := min(len(p), max(0, c.Limit-c.buf.Len()))
+	n := max(min(len(p), c.Limit-c.buf.Len()), 0)
 	c.buf.Write(p[:n])
 	c.truncated = c.truncated || n < len(p)
 	return len(p), nil

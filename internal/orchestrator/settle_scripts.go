@@ -56,30 +56,30 @@ func withLine(output, line string) string {
 	return output + "\n" + line
 }
 
-func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
+func (e *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.OutboxEffect) error {
 	settledMatches := func(p domain.ThreadProjection) bool {
 		if p.Thread.DeletedAt != nil || !p.Thread.WorktreeOwned || p.Thread.SettledAt == nil {
 			return false
 		}
 		return eff.Request.SettledAt == nil || p.Thread.SettledAt.Equal(*eff.Request.SettledAt)
 	}
-	proj, ok, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+	proj, ok, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 	if err != nil || !ok || !settledMatches(proj) {
 		return err
 	}
-	w.stopBackgroundProcesses(eff.ThreadID, true)
-	project, found, err := w.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
+	e.stopBackgroundProcesses(eff.ThreadID, true)
+	project, found, err := e.store.Projects().Get(ctx, proj.Thread.ProjectID, true)
 	if err != nil {
 		return err
 	}
 	if !found {
 		return nil
 	}
-	cwd, err := w.resolveThreadCwd(ctx, proj)
+	cwd, err := e.resolveThreadCwd(ctx, proj)
 	if err != nil {
 		return err
 	}
-	shared, err := w.worktreeSharedWithAnotherThread(ctx, eff.ThreadID, proj.Thread.WorktreePath)
+	shared, err := e.worktreeSharedWithAnotherThread(ctx, eff.ThreadID, proj.Thread.WorktreePath)
 	if err != nil || shared {
 		return err
 	}
@@ -90,7 +90,7 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 	scripts, err := resolveEffectiveScripts(project, isSettleScript)
 	if err != nil {
 		trustFailID := domain.CommandID(fmt.Sprintf("cmd_settle_script_untrusted_%s", eff.ID))
-		_, amendErr := w.amendThread(ctx, eff.ThreadID, trustFailID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
+		_, amendErr := e.amendThread(ctx, eff.ThreadID, trustFailID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
 			if change.proj.Thread.DeletedAt != nil {
 				return nil
 			}
@@ -115,14 +115,14 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 			continue
 		}
 		if index > 0 {
-			latest, stillFound, err := w.threadsService.GetThreadProjection(ctx, eff.ThreadID)
+			latest, stillFound, err := e.threadsService.GetThreadProjection(ctx, eff.ThreadID)
 			if err != nil || !stillFound || !settledMatches(latest) {
 				return err
 			}
 		}
 		hash := sha256.Sum256([]byte(script.Command))
 		completeID := domain.CommandID(fmt.Sprintf("cmd_settle_script_%s_%d_%x", eff.ID, index, hash))
-		_, recorded, err := w.store.Receipts().GetByCommandID(ctx, completeID)
+		_, recorded, err := e.store.Receipts().GetByCommandID(ctx, completeID)
 		if err != nil {
 			return err
 		}
@@ -130,7 +130,7 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 			continue
 		}
 		startID := domain.CommandID(fmt.Sprintf("cmd_settle_script_start_%s_%d_%x", eff.ID, index, hash))
-		started, err := w.store.Receipts().InsertIfAbsent(ctx, newThreadReceipt(startID, eff.ThreadID, domain.CmdProjectSettleScriptComplete, w.now()))
+		started, err := e.store.Receipts().InsertIfAbsent(ctx, newThreadReceipt(startID, eff.ThreadID, domain.CmdProjectSettleScriptComplete, e.now()))
 		if err != nil {
 			return err
 		}
@@ -148,7 +148,7 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		_, err = w.amendThread(ctx, eff.ThreadID, completeID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
+		_, err = e.amendThread(ctx, eff.ThreadID, completeID, domain.CmdProjectSettleScriptComplete, func(change *threadChange) error {
 			if change.proj.Thread.DeletedAt != nil {
 				return nil
 			}
@@ -162,12 +162,12 @@ func (w *Workspaces) handleProjectSettleScripts(ctx context.Context, eff domain.
 	return nil
 }
 
-func (w *Workspaces) worktreeSharedWithAnotherThread(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
+func (e *Workspaces) worktreeSharedWithAnotherThread(ctx context.Context, threadID domain.ThreadID, worktreePath string) (bool, error) {
 	target, err := checkpoint.CanonicalizePath(worktreePath)
 	if err != nil {
 		return false, err
 	}
-	shells, err := w.store.Projections().ListShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
+	shells, err := e.store.Projections().ListShells(ctx, store.ThreadListFilter{IncludeArchived: true, IncludeSubagents: true})
 	if err != nil {
 		return false, err
 	}

@@ -15,6 +15,14 @@ import (
 	"github.com/tyk-swe/xocode/internal/workflow"
 )
 
+func collectIDs[T any, ID ~string](items []T, id func(T) ID) []ID {
+	out := make([]ID, len(items))
+	for i, item := range items {
+		out[i] = id(item)
+	}
+	return out
+}
+
 func matchUniquePrefix[ID ~string](kind, raw string, ids []ID, notFound error) (ID, error) {
 	q := strings.TrimSpace(raw)
 	if q == "" {
@@ -69,11 +77,7 @@ func resolveThreadID(ctx context.Context, a *client.Client, raw string) (domain.
 	if err != nil {
 		return "", err
 	}
-	ids := make([]domain.ThreadID, len(shells))
-	for i, s := range shells {
-		ids[i] = s.ID
-	}
-	return matchUniquePrefix("thread", q, ids, orchestrator.ErrThreadNotFound)
+	return matchUniquePrefix("thread", q, collectIDs(shells, func(s domain.ThreadShell) domain.ThreadID { return s.ID }), orchestrator.ErrThreadNotFound)
 }
 
 func resolveThreadProjection(ctx context.Context, a *client.Client, raw string) (domain.ThreadProjection, error) {
@@ -85,19 +89,11 @@ func resolveThreadProjection(ctx context.Context, a *client.Client, raw string) 
 }
 
 func resolveRunID(proj domain.ThreadProjection, raw string) (domain.RunID, error) {
-	ids := make([]domain.RunID, len(proj.Runs))
-	for i, r := range proj.Runs {
-		ids[i] = r.ID
-	}
-	return matchUniquePrefix("run", raw, ids, nil)
+	return matchUniquePrefix("run", raw, collectIDs(proj.Runs, func(r domain.Run) domain.RunID { return r.ID }), nil)
 }
 
 func resolveRuntimeRequestID(proj domain.ThreadProjection, raw string) (domain.RuntimeRequestID, error) {
-	ids := make([]domain.RuntimeRequestID, len(proj.RuntimeRequests))
-	for i, r := range proj.RuntimeRequests {
-		ids[i] = r.ID
-	}
-	return matchUniquePrefix("pending request", raw, ids, nil)
+	return matchUniquePrefix("pending request", raw, collectIDs(proj.RuntimeRequests, func(r domain.RuntimeRequest) domain.RuntimeRequestID { return r.ID }), nil)
 }
 
 func resolveOptionalWorkflowRunID(ctx context.Context, a *client.Client, raw string) (domain.WorkflowRunID, error) {
@@ -121,19 +117,11 @@ func resolveWorkflowRunID(ctx context.Context, a *client.Client, raw string) (do
 	if err != nil {
 		return "", err
 	}
-	ids := make([]domain.WorkflowRunID, len(runs))
-	for i, r := range runs {
-		ids[i] = r.ID
-	}
-	return matchUniquePrefix("workflow run", q, ids, workflow.ErrRunNotFound)
+	return matchUniquePrefix("workflow run", q, collectIDs(runs, func(r domain.WorkflowRun) domain.WorkflowRunID { return r.ID }), workflow.ErrRunNotFound)
 }
 
 func resolveWorkflowAskID(asks []domain.WorkflowAsk, raw string) (domain.WorkflowAskID, error) {
-	ids := make([]domain.WorkflowAskID, len(asks))
-	for i, ask := range asks {
-		ids[i] = ask.ID
-	}
-	return matchUniquePrefix("workflow ask", raw, ids, workflow.ErrAskNotFound)
+	return matchUniquePrefix("workflow ask", raw, collectIDs(asks, func(ask domain.WorkflowAsk) domain.WorkflowAskID { return ask.ID }), workflow.ErrAskNotFound)
 }
 
 func withResolved[T any](

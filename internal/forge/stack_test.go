@@ -600,6 +600,14 @@ func runTestGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+func writeAndStage(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runTestGit(t, dir, "add", name)
+}
+
 func setupStackedGitFixture(t *testing.T, conflictOnLayer2 bool) (localRepo, bareRemote string, shas map[string]string) {
 	t.Helper()
 	root := t.TempDir()
@@ -619,35 +627,23 @@ func setupStackedGitFixture(t *testing.T, conflictOnLayer2 bool) (localRepo, bar
 	shas = map[string]string{}
 
 	runTestGit(t, seed, "checkout", "-b", "feat-1", "main")
-	if err := os.WriteFile(filepath.Join(seed, "f1.txt"), []byte("layer1\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runTestGit(t, seed, "add", "f1.txt")
+	writeAndStage(t, seed, "f1.txt", "layer1\n")
 	runTestGit(t, seed, "commit", "-m", "feat-1")
 	runTestGit(t, seed, "push", "-u", "origin", "feat-1")
 	shas["feat-1"] = runTestGit(t, seed, "rev-parse", "HEAD")
 
 	runTestGit(t, seed, "checkout", "-b", "feat-2", "feat-1")
 	if conflictOnLayer2 {
-		if err := os.WriteFile(filepath.Join(seed, "base.txt"), []byte("feat-2-change\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		runTestGit(t, seed, "add", "base.txt")
+		writeAndStage(t, seed, "base.txt", "feat-2-change\n")
 	} else {
-		if err := os.WriteFile(filepath.Join(seed, "f2.txt"), []byte("layer2\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		runTestGit(t, seed, "add", "f2.txt")
+		writeAndStage(t, seed, "f2.txt", "layer2\n")
 	}
 	runTestGit(t, seed, "commit", "-m", "feat-2")
 	runTestGit(t, seed, "push", "-u", "origin", "feat-2")
 	shas["feat-2"] = runTestGit(t, seed, "rev-parse", "HEAD")
 
 	runTestGit(t, seed, "checkout", "-b", "feat-3", "feat-2")
-	if err := os.WriteFile(filepath.Join(seed, "f3.txt"), []byte("layer3\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runTestGit(t, seed, "add", "f3.txt")
+	writeAndStage(t, seed, "f3.txt", "layer3\n")
 	runTestGit(t, seed, "commit", "-m", "feat-3")
 	runTestGit(t, seed, "push", "-u", "origin", "feat-3")
 	shas["feat-3"] = runTestGit(t, seed, "rev-parse", "HEAD")
@@ -655,15 +651,9 @@ func setupStackedGitFixture(t *testing.T, conflictOnLayer2 bool) (localRepo, bar
 	// Advance main on origin so all stack branches need rebasing.
 	runTestGit(t, seed, "checkout", "main")
 	if conflictOnLayer2 {
-		if err := os.WriteFile(filepath.Join(seed, "base.txt"), []byte("main-v2-conflict\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		runTestGit(t, seed, "add", "base.txt")
+		writeAndStage(t, seed, "base.txt", "main-v2-conflict\n")
 	} else {
-		if err := os.WriteFile(filepath.Join(seed, "upstream.txt"), []byte("upstream\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		runTestGit(t, seed, "add", "upstream.txt")
+		writeAndStage(t, seed, "upstream.txt", "upstream\n")
 	}
 	runTestGit(t, seed, "commit", "-m", "advance main")
 	runTestGit(t, seed, "push", "origin", "main")
@@ -799,10 +789,7 @@ func TestRebaseStackSquashMergedDeletedBaseBranch(t *testing.T) {
 	feat2SHA := runTestGit(t, seed, "rev-parse", "HEAD")
 
 	runTestGit(t, seed, "checkout", "-b", "feat-3", "feat-2")
-	if err := os.WriteFile(filepath.Join(seed, "f3.txt"), []byte("layer3\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runTestGit(t, seed, "add", "f3.txt")
+	writeAndStage(t, seed, "f3.txt", "layer3\n")
 	runTestGit(t, seed, "commit", "-m", "feat-3")
 	runTestGit(t, seed, "push", "-u", "origin", "feat-3")
 	feat3SHA := runTestGit(t, seed, "rev-parse", "HEAD")

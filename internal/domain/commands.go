@@ -274,12 +274,6 @@ type ThreadModelSelectionSetCommand struct {
 	ModelSelection ModelSelection `json:"modelSelection"`
 }
 
-type WorkflowCancelCommand struct {
-	BaseCommand
-	RunID  WorkflowRunID `json:"runId"`
-	Reason string        `json:"reason,omitempty"`
-}
-
 type ThreadStopCommand struct {
 	BaseCommand
 	Reason             string `json:"reason,omitempty"`

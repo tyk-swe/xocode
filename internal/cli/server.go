@@ -164,56 +164,36 @@ func newServiceCmd(s *rootState) *cobra.Command {
 		},
 	}
 
-	restartCmd := &cobra.Command{
-		Use:   "restart",
-		Short: "Restart the installed OS background service",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			opts, err := buildOpts()
-			if err != nil {
-				return err
-			}
-			info, err := service.Restart(cmd.Context(), opts)
-			if err != nil {
-				return err
-			}
-			return s.writeResult(cmd, info, "Restarted %s service (%s)\n", info.Platform, info.Detail)
-		},
+	serviceCmd := func(name, short string, run func(context.Context, service.Options) (service.Info, error), summary func(service.Info) string) *cobra.Command {
+		return &cobra.Command{
+			Use:   name,
+			Short: short,
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				opts, err := buildOpts()
+				if err != nil {
+					return err
+				}
+				info, err := run(cmd.Context(), opts)
+				if err != nil {
+					return err
+				}
+				return s.writeResult(cmd, info, "%s", summary(info))
+			},
+		}
 	}
-
-	uninstallCmd := &cobra.Command{
-		Use:   "uninstall",
-		Short: "Remove the installed OS background service",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			opts, err := buildOpts()
-			if err != nil {
-				return err
-			}
-			info, err := service.Uninstall(cmd.Context(), opts)
-			if err != nil {
-				return err
-			}
-			return s.writeResult(cmd, info, "Uninstalled %s service (%s)\n", info.Platform, info.UnitPath)
-		},
-	}
-
-	protectCmd := &cobra.Command{
-		Use:   "protect",
-		Short: "Enable OS OOM protection for the background service",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			opts, err := buildOpts()
-			if err != nil {
-				return err
-			}
-			info, err := service.Protect(cmd.Context(), opts)
-			if err != nil {
-				return err
-			}
-			return s.writeResult(cmd, info, "Enabled OOM protection on %s service (%s)\n", info.Platform, info.UnitPath)
-		},
-	}
+	restartCmd := serviceCmd("restart", "Restart the installed OS background service", service.Restart,
+		func(info service.Info) string {
+			return fmt.Sprintf("Restarted %s service (%s)\n", info.Platform, info.Detail)
+		})
+	uninstallCmd := serviceCmd("uninstall", "Remove the installed OS background service", service.Uninstall,
+		func(info service.Info) string {
+			return fmt.Sprintf("Uninstalled %s service (%s)\n", info.Platform, info.UnitPath)
+		})
+	protectCmd := serviceCmd("protect", "Enable OS OOM protection for the background service", service.Protect,
+		func(info service.Info) string {
+			return fmt.Sprintf("Enabled OOM protection on %s service (%s)\n", info.Platform, info.UnitPath)
+		})
 	protectCmd.Flags().StringVar(&hostFlag, "host", "", "Bind host for the background service")
 	protectCmd.Flags().IntVar(&portFlag, "port", 0, "Fixed listen port for the background service")
 	protectCmd.Flags().BoolVar(&tailscaleServeFlag, "tailscale-serve", false, "Manage Tailscale Serve HTTPS proxying for the background service")

@@ -76,49 +76,37 @@ func DecodeStoredThreadTags(raw json.RawMessage) []string {
 	if err := json.Unmarshal(trimmed, &items); err != nil {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(items))
-	out := make([]string, 0, len(items))
+	candidates := make([]string, 0, len(items))
 	for _, item := range items {
 		var s string
 		if err := json.Unmarshal(item, &s); err != nil {
 			continue
 		}
-		tag, err := NormalizeThreadTag(s)
-		if err != nil {
-			continue
-		}
-		if _, dup := seen[tag]; dup {
-			continue
-		}
-		seen[tag] = struct{}{}
-		out = append(out, tag)
+		candidates = append(candidates, s)
 	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	return SanitizeStoredThreadTags(candidates)
 }
 
 func inheritedParentThreadID(l ThreadLineage, self ThreadID) (ThreadID, bool) {
 	if l.SideChat {
-		if l.SideChatContextThreadID != nil && *l.SideChatContextThreadID != "" && *l.SideChatContextThreadID != self {
-			return *l.SideChatContextThreadID, true
+		if id, ok := foreignThreadID(l.SideChatContextThreadID, self); ok {
+			return id, true
 		}
-		if l.ParentThreadID != nil && *l.ParentThreadID != "" && *l.ParentThreadID != self {
-			return *l.ParentThreadID, true
-		}
-		if l.RootThreadID != "" && l.RootThreadID != self {
-			return l.RootThreadID, true
-		}
+	} else if !l.IsDelegatedTask() {
 		return "", false
 	}
-	if l.IsDelegatedTask() {
-		if l.ParentThreadID != nil && *l.ParentThreadID != "" && *l.ParentThreadID != self {
-			return *l.ParentThreadID, true
-		}
-		if l.RootThreadID != "" && l.RootThreadID != self {
-			return l.RootThreadID, true
-		}
+	if id, ok := foreignThreadID(l.ParentThreadID, self); ok {
+		return id, true
+	}
+	if l.RootThreadID != "" && l.RootThreadID != self {
+		return l.RootThreadID, true
+	}
+	return "", false
+}
+
+func foreignThreadID(id *ThreadID, self ThreadID) (ThreadID, bool) {
+	if id != nil && *id != "" && *id != self {
+		return *id, true
 	}
 	return "", false
 }

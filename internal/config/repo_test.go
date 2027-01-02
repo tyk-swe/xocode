@@ -16,6 +16,20 @@ import (
 	"github.com/tyk-swe/xocode/internal/domain"
 )
 
+func writeRepoConfig(t *testing.T, dir, body string) {
+	t.Helper()
+	if err := os.WriteFile(config.RepoConfigPath(dir), []byte(body), 0o644); err != nil {
+		t.Fatalf("write repo config: %v", err)
+	}
+}
+
+func writeGlobalConfig(t *testing.T, dir, body string) {
+	t.Helper()
+	if err := os.WriteFile(config.ConfigPath(dir), []byte(body), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+}
+
 func TestLoadRepoConfigValidAndValidation(t *testing.T) {
 	t.Parallel()
 
@@ -58,9 +72,7 @@ name = "cleanup"
 command = "rm -rf .cache"
 settle = true
 `
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, content)
 		cfg, hash1, found, err := config.LoadRepoConfig(dir)
 		if err != nil {
 			t.Fatalf("LoadRepoConfig failed: %v", err)
@@ -96,9 +108,7 @@ settle = true
 
 		// Modifying a non-script field keeps the script hash stable.
 		content2 := strings.Replace(content, "default_use_worktree = true", "default_use_worktree = false", 1)
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(content2), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, content2)
 		_, hash2, _, err := config.LoadRepoConfig(dir)
 		if err != nil {
 			t.Fatalf("LoadRepoConfig second read failed: %v", err)
@@ -109,9 +119,7 @@ settle = true
 
 		// Modifying a script command changes the script hash.
 		content3 := strings.Replace(content, "npm ci", "npm install", 1)
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(content3), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, content3)
 		_, hash3, _, err := config.LoadRepoConfig(dir)
 		if err != nil {
 			t.Fatalf("LoadRepoConfig third read failed: %v", err)
@@ -124,9 +132,7 @@ settle = true
 	t.Run("rejects unknown keys", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("bogus_key = 1\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, "bogus_key = 1\n")
 		if _, _, _, err := config.LoadRepoConfig(dir); err == nil || !strings.Contains(err.Error(), "unknown keys") {
 			t.Fatalf("expected unknown keys error, got %v", err)
 		}
@@ -139,9 +145,7 @@ settle = true
 		for i := range config.MaxRepoScripts + 1 {
 			fmt.Fprintf(&b, "[[scripts]]\nname = \"s%d\"\ncommand = \"true\"\n\n", i)
 		}
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(b.String()), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, b.String())
 		if _, _, _, err := config.LoadRepoConfig(dir); err == nil || !strings.Contains(err.Error(), "exceeding the maximum of 50") {
 			t.Fatalf("expected 50 script cap error, got %v", err)
 		}
@@ -151,10 +155,7 @@ settle = true
 		t.Parallel()
 		for _, bad := range []string{"../outside", "/etc/passwd"} {
 			dir := t.TempDir()
-			body := fmt.Sprintf("worktree_sparse_patterns_path = %q\n", bad)
-			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			writeRepoConfig(t, dir, fmt.Sprintf("worktree_sparse_patterns_path = %q\n", bad))
 			if _, _, _, err := config.LoadRepoConfig(dir); err == nil {
 				t.Fatalf("expected error for sparse path %q", bad)
 			}
@@ -225,9 +226,7 @@ provider = "claude"
 model = "global-model"
 use_worktree = false
 `
-	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeGlobalConfig(t, homeDir, globalTOML)
 	globalExplicit, err := config.LoadFromDir(homeDir)
 	if err != nil {
 		t.Fatalf("LoadFromDir explicit: %v", err)
@@ -336,9 +335,7 @@ enabled = true
 inactive_after_days = 14
 protect_dirty = false
 `
-	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeGlobalConfig(t, homeDir, globalTOML)
 	globalExplicit, err := config.LoadFromDir(homeDir)
 	if err != nil {
 		t.Fatalf("LoadFromDir explicit: %v", err)
@@ -415,9 +412,7 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
 		body := "instructions = \"Always run go test before committing.\"\n"
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, body)
 		cfg, hash, found, err := config.LoadRepoConfig(dir)
 		if err != nil {
 			t.Fatalf("LoadRepoConfig failed: %v", err)
@@ -441,9 +436,7 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 			t.Fatal(err)
 		}
 		body := "instructions = [\"docs/*.md\"]\n"
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, body)
 		cfg, _, found, err := config.LoadRepoConfig(dir)
 		if err != nil {
 			t.Fatalf("LoadRepoConfig failed: %v", err)
@@ -464,9 +457,7 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 			`instructions = "../outside.md"`,
 		} {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(raw+"\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			writeRepoConfig(t, dir, raw+"\n")
 			if _, _, _, err := config.LoadRepoConfig(dir); err == nil {
 				t.Fatalf("expected validation error for %s", raw)
 			}
@@ -481,9 +472,7 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 		if err := os.Symlink(outsideFile, filepath.Join(repoDir, "leak.md")); err != nil {
 			t.Skipf("symlink creation unsupported: %v", err)
 		}
-		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte("instructions = [\"*.md\"]\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, repoDir, "instructions = [\"*.md\"]\n")
 		if _, _, found, err := config.LoadRepoConfig(repoDir); err != nil || !found {
 			t.Fatalf("LoadRepoConfig should validate glob syntax statically without walking repo, got found=%v err=%v", found, err)
 		}
@@ -502,10 +491,7 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 			"~10ms",
 		} {
 			dir := t.TempDir()
-			body := fmt.Sprintf("instructions = %q\n", inline)
-			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			writeRepoConfig(t, dir, fmt.Sprintf("instructions = %q\n", inline))
 			cfg, _, found, err := config.LoadRepoConfig(dir)
 			if err != nil || !found {
 				t.Fatalf("LoadRepoConfig(%q) failed: found=%v err=%v", inline, found, err)
@@ -522,10 +508,7 @@ func TestLoadRepoConfigInstructionsValidation(t *testing.T) {
 			"*.txt",
 		} {
 			dir := t.TempDir()
-			body := fmt.Sprintf("instructions = %q\n", glob)
-			if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(body), 0o644); err != nil {
-				t.Fatal(err)
-			}
+			writeRepoConfig(t, dir, fmt.Sprintf("instructions = %q\n", glob))
 			cfg, _, found, err := config.LoadRepoConfig(dir)
 			if err != nil || !found {
 				t.Fatalf("LoadRepoConfig(%q) failed: found=%v err=%v", glob, found, err)
@@ -600,9 +583,7 @@ command = "cat >/dev/null"
 matcher = "Bash*"
 timeout_seconds = 15
 `
-		if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		writeGlobalConfig(t, homeDir, globalTOML)
 		globalCfg, err := config.LoadFromDir(homeDir)
 		if err != nil {
 			t.Fatalf("LoadFromDir with hooks: %v", err)
@@ -626,9 +607,7 @@ command = "go vet ./..."
 timeout_seconds = 45
 blocking = true
 `
-		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(repoTOML), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, repoDir, repoTOML)
 		repoCfg, hash1, found, err := config.LoadRepoConfig(repoDir)
 		if err != nil || !found {
 			t.Fatalf("LoadRepoConfig with hooks: found=%v err=%v", found, err)
@@ -656,9 +635,7 @@ blocking = true
 		}
 
 		modified := strings.Replace(repoTOML, "go vet ./...", "golangci-lint run", 1)
-		if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(modified), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, repoDir, modified)
 		_, hash2, _, err := config.LoadRepoConfig(repoDir)
 		if err != nil {
 			t.Fatalf("LoadRepoConfig modified: %v", err)
@@ -705,17 +682,13 @@ blocking = true
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				repoDir := t.TempDir()
-				if err := os.WriteFile(filepath.Join(repoDir, config.RepoConfigFileName), []byte(tc.toml), 0o644); err != nil {
-					t.Fatal(err)
-				}
+				writeRepoConfig(t, repoDir, tc.toml)
 				if _, _, _, err := config.LoadRepoConfig(repoDir); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("LoadRepoConfig: expected error containing %q, got %v", tc.wantErr, err)
 				}
 
 				homeDir := t.TempDir()
-				if err := os.WriteFile(config.ConfigPath(homeDir), []byte(tc.toml), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				writeGlobalConfig(t, homeDir, tc.toml)
 				if _, err := config.LoadFromDir(homeDir); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("LoadFromDir: expected error containing %q, got %v", tc.wantErr, err)
 				}
@@ -730,9 +703,7 @@ blocking = true
 		for i := range config.MaxHooks + 1 {
 			fmt.Fprintf(&b, "[[hooks]]\nname = \"h%d\"\nevent = \"Stop\"\ncommand = \"true\"\n\n", i)
 		}
-		if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte(b.String()), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeRepoConfig(t, dir, b.String())
 		if _, _, _, err := config.LoadRepoConfig(dir); err == nil || !strings.Contains(err.Error(), "exceeding the maximum of 50") {
 			t.Fatalf("expected hook cap error, got %v", err)
 		}
@@ -806,9 +777,7 @@ func TestRepoConfigGitHubAccount(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("github_account = \"  work-dev  \"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeRepoConfig(t, dir, "github_account = \"  work-dev  \"\n")
 	cfg, hash1, found, err := config.LoadRepoConfig(dir)
 	if err != nil {
 		t.Fatalf("LoadRepoConfig: %v", err)
@@ -832,9 +801,7 @@ func TestRepoConfigGitHubAccount(t *testing.T) {
 		t.Fatal("expected repo with github_account to be trusted when hash matches")
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, config.RepoConfigFileName), []byte("github_account = \"other-dev\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeRepoConfig(t, dir, "github_account = \"other-dev\"\n")
 	_, hash2, _, err := config.LoadRepoConfig(dir)
 	if err != nil {
 		t.Fatalf("LoadRepoConfig modified: %v", err)
@@ -857,9 +824,7 @@ func TestRepoConfigGitHubAccount(t *testing.T) {
 	}
 
 	badDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(badDir, config.RepoConfigFileName), []byte("github_account = \"--bad\"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeRepoConfig(t, badDir, "github_account = \"--bad\"\n")
 	if _, _, _, err := config.LoadRepoConfig(badDir); err == nil || !strings.Contains(err.Error(), "github_account") {
 		t.Fatalf("expected invalid github_account error, got %v", err)
 	}
@@ -882,9 +847,7 @@ action = "deny"
 kind = "command"
 command_prefix = "rm -rf"
 `
-	if err := os.WriteFile(config.ConfigPath(homeDir), []byte(globalTOML), 0o600); err != nil {
-		t.Fatalf("write config.toml: %v", err)
-	}
+	writeGlobalConfig(t, homeDir, globalTOML)
 	globalCfg, err := config.LoadFromDir(homeDir)
 	if err != nil {
 		t.Fatalf("LoadFromDir: %v", err)
@@ -913,9 +876,7 @@ action = "ask"
 kind = "command"
 command_prefix = "make deploy"
 `
-	if err := os.WriteFile(config.RepoConfigPath(repoDir), []byte(repoTOML), 0o600); err != nil {
-		t.Fatalf("write xocode.toml: %v", err)
-	}
+	writeRepoConfig(t, repoDir, repoTOML)
 	repoCfg, repoHash, found, err := config.LoadRepoConfig(repoDir)
 	if err != nil || !found {
 		t.Fatalf("LoadRepoConfig: found=%v err=%v", found, err)
@@ -961,9 +922,7 @@ command_prefix = "make deploy"
 action = "allow"
 command_prefix = "go test && rm -rf /tmp"
 `
-	if err := os.WriteFile(config.RepoConfigPath(badRepoDir), []byte(badTOML), 0o600); err != nil {
-		t.Fatalf("write bad xocode.toml: %v", err)
-	}
+	writeRepoConfig(t, badRepoDir, badTOML)
 	if _, _, _, err := config.LoadRepoConfig(badRepoDir); err == nil {
 		t.Fatal("expected invalid command_prefix syntax in xocode.toml to fail validation")
 	}
@@ -975,9 +934,7 @@ action = "allow"
 command_prefix = "go test"
 bogus_key = true
 `
-	if err := os.WriteFile(config.RepoConfigPath(unknownKeyDir), []byte(unknownKeyTOML), 0o600); err != nil {
-		t.Fatalf("write unknown-key xocode.toml: %v", err)
-	}
+	writeRepoConfig(t, unknownKeyDir, unknownKeyTOML)
 	if _, _, _, err := config.LoadRepoConfig(unknownKeyDir); err == nil {
 		t.Fatal("expected unknown key in xocode.toml permission_rules to fail")
 	}
@@ -1065,9 +1022,7 @@ action = "allow"
 kind = "command"
 command_prefix = "make lint"
 `
-	if err := os.WriteFile(config.RepoConfigPath(repoDir), []byte(repoTOML), 0o600); err != nil {
-		t.Fatalf("write xocode.toml: %v", err)
-	}
+	writeRepoConfig(t, repoDir, repoTOML)
 	repoCfg, loadedHash, found, err := config.LoadRepoConfig(repoDir)
 	if err != nil || !found {
 		t.Fatalf("LoadRepoConfig: found=%v err=%v", found, err)
@@ -1151,9 +1106,7 @@ func TestSaveLoadRoundTripPreservesImplicitAndExplicitWorktreeDefaults(t *testin
 		t.Parallel()
 		home := t.TempDir()
 		initial := "new_worktrees_start_from_origin = false\n\n[defaults]\nuse_worktree = false\n"
-		if err := os.WriteFile(config.ConfigPath(home), []byte(initial), 0o600); err != nil {
-			t.Fatalf("write config.toml: %v", err)
-		}
+		writeGlobalConfig(t, home, initial)
 		loaded, err := config.LoadFromDir(home)
 		if err != nil {
 			t.Fatalf("LoadFromDir: %v", err)

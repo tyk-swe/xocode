@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/tyk-swe/xocode/internal/config"
 )
 
 const (
@@ -75,7 +77,7 @@ func ReservedReadlineKeys() []string {
 }
 
 func IsReservedReadlineKey(key string) bool {
-	return slices.Contains(reservedReadlineKeys, normalizeKeyToken(key))
+	return slices.Contains(reservedReadlineKeys, config.NormalizeKeyToken(key))
 }
 
 func ReservedSelectNavKeys() []string {
@@ -83,14 +85,14 @@ func ReservedSelectNavKeys() []string {
 }
 
 func IsReservedSelectNavKey(key string) bool {
-	return slices.Contains(reservedSelectNavKeys, normalizeKeyToken(key))
+	return slices.Contains(reservedSelectNavKeys, config.NormalizeKeyToken(key))
 }
 
 func ValidateSelectActions(dialogName string, keys []string) []string {
 	var problems []string
 	seen := make(map[string]struct{}, len(keys))
 	for _, raw := range keys {
-		key := normalizeKeyToken(raw)
+		key := config.NormalizeKeyToken(raw)
 		if key == "" {
 			problems = append(problems, fmt.Sprintf("%s: empty action key", dialogName))
 			continue

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -161,17 +160,13 @@ func bitbucketCheckout(t *testing.T) (string, string) {
 		{"-C", repo, "commit", "-q", "--allow-empty", "-m", "Add a filter"},
 		{"-C", repo, "remote", "add", "origin", origin},
 	} {
-		cmd := exec.Command("git", args...)
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=xocode-test", "GIT_AUTHOR_EMAIL=test@xocode.local", "GIT_COMMITTER_NAME=xocode-test", "GIT_COMMITTER_EMAIL=test@xocode.local")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
+		runTestGit(t, dir, args...)
 	}
 	return repo, origin
 }
 
 func newTestBitbucketClient(f *fakeBitbucket) Client {
-	return newBitbucketClient(f.apiClient(), Remote{Kind: KindBitbucket, Host: "bitbucket.org", Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Username: "ana", Secret: "bb-token"})
+	return newBitbucketClientWithLimiter(f.apiClient(), Remote{Kind: KindBitbucket, Host: "bitbucket.org", Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Username: "ana", Secret: "bb-token"}, nil)
 }
 
 func TestBitbucketPullRequestReadsFollowItsAPI(t *testing.T) {
@@ -411,7 +406,7 @@ func TestBitbucketReadPRConcurrentAndMergeabilityFallback(t *testing.T) {
 			}
 		})}
 
-		client := newBitbucketClient(httpClient, Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Secret: "tok"})
+		client := newBitbucketClientWithLimiter(httpClient, Remote{Kind: KindBitbucket, Host: bitbucketHost, Repository: "team/web", WebURL: "https://bitbucket.org"}, Credential{Secret: "tok"}, nil)
 		client.api.base = "https://forge.example"
 
 		start := time.Now()

@@ -129,22 +129,15 @@ func (c *sessionApprovalCache) list(
 	c.mu.Unlock()
 
 	slices.SortFunc(out, func(a, b domain.SessionToolApproval) int {
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			if a.CreatedAt.After(b.CreatedAt) {
-				return -1
-			}
-			return 1
-		}
-		if d := cmp.Compare(a.ProjectID, b.ProjectID); d != 0 {
+		if d := b.CreatedAt.Compare(a.CreatedAt); d != 0 {
 			return d
 		}
-		if d := cmp.Compare(a.ProviderInstanceID, b.ProviderInstanceID); d != 0 {
-			return d
-		}
-		if d := cmp.Compare(a.ToolName, b.ToolName); d != 0 {
-			return d
-		}
-		return cmp.Compare(a.SessionID, b.SessionID)
+		return cmp.Or(
+			cmp.Compare(a.ProjectID, b.ProjectID),
+			cmp.Compare(a.ProviderInstanceID, b.ProviderInstanceID),
+			cmp.Compare(a.ToolName, b.ToolName),
+			cmp.Compare(a.SessionID, b.SessionID),
+		)
 	})
 	return out
 }
@@ -185,35 +178,31 @@ func (c *sessionApprovalCache) revokeProjectTool(
 	providerInstanceID domain.ProviderInstanceID,
 	toolName string,
 ) {
-	if c == nil {
-		return
+	if toolName = strings.TrimSpace(toolName); toolName != "" {
+		c.revokeMatching(projectID, providerInstanceID, toolName)
 	}
-	toolName = strings.TrimSpace(toolName)
-	c.mu.Lock()
-	for k, meta := range c.entries {
-		if k.toolName != toolName {
-			continue
-		}
-		if projectID != "" && meta.projectID != projectID {
-			continue
-		}
-		if providerInstanceID != "" && meta.providerInstanceID != providerInstanceID {
-			continue
-		}
-		delete(c.entries, k)
-	}
-	c.mu.Unlock()
 }
 
 func (c *sessionApprovalCache) resetProjectTools(
 	projectID domain.ProjectID,
 	providerInstanceID domain.ProviderInstanceID,
 ) {
+	c.revokeMatching(projectID, providerInstanceID, "")
+}
+
+func (c *sessionApprovalCache) revokeMatching(
+	projectID domain.ProjectID,
+	providerInstanceID domain.ProviderInstanceID,
+	toolName string,
+) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	for k, meta := range c.entries {
+		if toolName != "" && k.toolName != toolName {
+			continue
+		}
 		if projectID != "" && meta.projectID != projectID {
 			continue
 		}
@@ -249,9 +238,13 @@ func isMultiActionApprovalTool(toolName string) bool {
 	}
 }
 
+func isBlankJSON(raw []byte) bool {
+	return len(raw) == 0 || bytes.Equal(raw, []byte("null"))
+}
+
 func extractJSONAction(rawArgs json.RawMessage) (string, bool) {
 	trimmed := bytes.TrimSpace(rawArgs)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if isBlankJSON(trimmed) {
 		return "", true
 	}
 	var payload struct {
@@ -265,7 +258,7 @@ func extractJSONAction(rawArgs json.RawMessage) (string, bool) {
 
 func threadConfigureIsReadOnly(rawArgs json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(rawArgs)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+	if isBlankJSON(trimmed) {
 		return true
 	}
 	var payload struct {
@@ -299,24 +292,23 @@ func approvalScopeKey(toolName string, rawArgs json.RawMessage) string {
 }
 
 func isReadOnlyMultiActionCall(toolName string, rawArgs json.RawMessage) bool {
+	var readOnlyActions []string
 	switch toolName {
 	case "xo_goal":
-		action, ok := extractJSONAction(rawArgs)
-		return ok && (action == "" || action == "read")
+		readOnlyActions = []string{"", "read"}
 	case "xo_thread_configure":
 		return threadConfigureIsReadOnly(rawArgs)
 	case "xo_queue", "xo_pending_request":
-		action, ok := extractJSONAction(rawArgs)
-		return ok && (action == "list" || action == "read")
+		readOnlyActions = []string{"list", "read"}
 	case "xo_workflow":
-		action, ok := extractJSONAction(rawArgs)
-		return ok && (action == "list" || action == "read" || action == "questions" || action == "hooks" || action == "store")
+		readOnlyActions = []string{"list", "read", "questions", "hooks", "store"}
 	case "xo_thread_transfer":
-		action, ok := extractJSONAction(rawArgs)
-		return ok && action == "status"
+		readOnlyActions = []string{"status"}
 	default:
 		return false
 	}
+	action, ok := extractJSONAction(rawArgs)
+	return ok && slices.Contains(readOnlyActions, action)
 }
 
 func isSensitiveArgKey(key string) bool {
@@ -409,7 +401,7 @@ func formatApprovalArgValue(val any) string {
 
 func formatApprovalArgsSummary(rawArgs json.RawMessage, omitAction bool, maxRunes int) string {
 	trimmed := bytes.TrimSpace(rawArgs)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+	if isBlankJSON(trimmed) || bytes.Equal(trimmed, []byte("{}")) {
 		return ""
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))

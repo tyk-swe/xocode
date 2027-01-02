@@ -279,18 +279,22 @@ func (w *Watcher) Watch(ctx context.Context, workdir string) error {
 	return nil
 }
 
+func canonicalOrClean(dir string) string {
+	canonical, err := checkpoint.CanonicalizePath(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	return canonical
+}
+
 func (w *Watcher) Unwatch(workdir string) {
 	trimmed := strings.TrimSpace(workdir)
 	if trimmed == "" {
 		return
 	}
-	canonical, err := checkpoint.CanonicalizePath(trimmed)
-	if err != nil {
-		canonical = filepath.Clean(trimmed)
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.removeWorkspaceLocked(canonical)
+	w.removeWorkspaceLocked(canonicalOrClean(trimmed))
 }
 
 func (w *Watcher) SyncWorkspaces(ctx context.Context, workdirs []string) {
@@ -342,10 +346,7 @@ func (w *Watcher) Pause(repoRoot string) func() {
 	if trimmed == "" {
 		return func() {}
 	}
-	key, err := checkpoint.CanonicalizePath(trimmed)
-	if err != nil {
-		key = filepath.Clean(trimmed)
-	}
+	key := canonicalOrClean(trimmed)
 
 	w.mu.Lock()
 	if w.closed {
@@ -412,6 +413,12 @@ func (w *Watcher) addDirLocked(wsKey string, ws *watchedWorkspace, dir string) {
 	}
 	set[wsKey] = struct{}{}
 	ws.watchedDirs[cleanDir] = struct{}{}
+}
+
+func (w *Watcher) addDirsLocked(wsKey string, ws *watchedWorkspace, dirs []string) {
+	for _, dir := range dirs {
+		w.addDirLocked(wsKey, ws, dir)
+	}
 }
 
 func (w *Watcher) removeWorkspaceLocked(key string) {
@@ -490,16 +497,12 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 		}
 		if parent == ws.gitDir || parent == ws.commonDir {
 			if base == "reftable" {
-				for _, d := range newlyCreatedDirs {
-					w.addDirLocked(wsKey, ws, d)
-				}
+				w.addDirsLocked(wsKey, ws, newlyCreatedDirs)
 				w.scheduleWorkspaceLocked(wsKey)
 				continue
 			}
 			if base == "refs" {
-				for _, d := range newlyCreatedDirs {
-					w.addDirLocked(wsKey, ws, d)
-				}
+				w.addDirsLocked(wsKey, ws, newlyCreatedDirs)
 				continue
 			}
 			if parent == ws.gitDir && isPerWorktreeGitRootFile(base) {
@@ -516,9 +519,7 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 		commonRefs := filepath.Join(ws.commonDir, "refs")
 		if parent == gitRefs || (ws.commonDir != "" && parent == commonRefs) {
 			if base == "heads" || base == "remotes" {
-				for _, d := range newlyCreatedDirs {
-					w.addDirLocked(wsKey, ws, d)
-				}
+				w.addDirsLocked(wsKey, ws, newlyCreatedDirs)
 				w.scheduleWorkspaceLocked(wsKey)
 			}
 			continue
@@ -533,9 +534,7 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 		inGitRemotes := isSameOrSubdir(parent, gitRemotes)
 		inCommonRemotes := ws.commonDir != "" && isSameOrSubdir(parent, commonRemotes)
 		if inGitHeads || inCommonHeads || inGitRemotes || inCommonRemotes {
-			for _, d := range newlyCreatedDirs {
-				w.addDirLocked(wsKey, ws, d)
-			}
+			w.addDirsLocked(wsKey, ws, newlyCreatedDirs)
 			isDirCreate := len(newlyCreatedDirs) > 0
 			if inGitHeads {
 				if shouldScheduleForBranchRef(ws, gitHeads, evPath, isDirCreate) {
@@ -564,9 +563,7 @@ func (w *Watcher) handleFSEvent(ev fsnotify.Event) {
 		gitReftable := filepath.Join(ws.gitDir, "reftable")
 		commonReftable := filepath.Join(ws.commonDir, "reftable")
 		if isSameOrSubdir(parent, gitReftable) || (ws.commonDir != "" && isSameOrSubdir(parent, commonReftable)) {
-			for _, d := range newlyCreatedDirs {
-				w.addDirLocked(wsKey, ws, d)
-			}
+			w.addDirsLocked(wsKey, ws, newlyCreatedDirs)
 			w.scheduleWorkspaceLocked(wsKey)
 		}
 	}

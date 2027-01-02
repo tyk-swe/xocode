@@ -392,22 +392,29 @@ func mergeSearchSyncPlan(a, b store.SearchSyncPlan) store.SearchSyncPlan {
 		out.Mode = store.SearchSyncFull
 	case a.Mode == store.SearchSyncMessages || b.Mode == store.SearchSyncMessages:
 		out.Mode = store.SearchSyncMessages
-		out.MessageIDs = slices.Clone(a.MessageIDs)
-		for _, id := range b.MessageIDs {
-			if !slices.Contains(out.MessageIDs, id) {
-				out.MessageIDs = append(out.MessageIDs, id)
-			}
-		}
-		out.TurnItemIDs = slices.Clone(a.TurnItemIDs)
-		for _, id := range b.TurnItemIDs {
-			if !slices.Contains(out.TurnItemIDs, id) {
-				out.TurnItemIDs = append(out.TurnItemIDs, id)
-			}
-		}
+		out.MessageIDs = unionIDs(a.MessageIDs, b.MessageIDs)
+		out.TurnItemIDs = unionIDs(a.TurnItemIDs, b.TurnItemIDs)
 	default:
 		out.Mode = store.SearchSyncSkip
 	}
 	return out
+}
+
+func unionIDs[T comparable](a, b []T) []T {
+	out := slices.Clone(a)
+	for _, id := range b {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func fullSearchSyncPlan(plan store.SearchSyncPlan) store.SearchSyncPlan {
+	plan.Mode = store.SearchSyncFull
+	plan.MessageIDs = nil
+	plan.TurnItemIDs = nil
+	return plan
 }
 
 func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payload any) store.SearchSyncPlan {
@@ -420,15 +427,11 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 		plan.SkipWorktrees = false
 
 	case domain.EventThreadDeleted:
-		plan.Mode = store.SearchSyncFull
-		plan.MessageIDs = nil
-		plan.TurnItemIDs = nil
+		plan = fullSearchSyncPlan(plan)
 		plan.SkipAttachments = false
 
 	case domain.EventCheckpointRollbackCompleted:
-		plan.Mode = store.SearchSyncFull
-		plan.MessageIDs = nil
-		plan.TurnItemIDs = nil
+		plan = fullSearchSyncPlan(plan)
 
 	case domain.EventContextHandoffUpdated, domain.EventRuntimeRequestUpdated:
 		plan.SkipAttachments = false
@@ -437,9 +440,7 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 		switch p := payload.(type) {
 		case ThreadMetadataUpdatedPayload:
 			if p.ProjectID != nil {
-				plan.Mode = store.SearchSyncFull
-				plan.MessageIDs = nil
-				plan.TurnItemIDs = nil
+				plan = fullSearchSyncPlan(plan)
 			}
 			if p.ClearWorktree || p.RepoWorktrees != nil {
 				plan.SkipWorktrees = false
@@ -447,9 +448,7 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 		case *ThreadMetadataUpdatedPayload:
 			if p != nil {
 				if p.ProjectID != nil {
-					plan.Mode = store.SearchSyncFull
-					plan.MessageIDs = nil
-					plan.TurnItemIDs = nil
+					plan = fullSearchSyncPlan(plan)
 				}
 				if p.ClearWorktree || p.RepoWorktrees != nil {
 					plan.SkipWorktrees = false
@@ -463,9 +462,7 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
 			} else {
 				if raw.ProjectID != nil {
-					plan.Mode = store.SearchSyncFull
-					plan.MessageIDs = nil
-					plan.TurnItemIDs = nil
+					plan = fullSearchSyncPlan(plan)
 				}
 				if raw.ClearWorktree || raw.RepoWorktrees != nil {
 					plan.SkipWorktrees = false
@@ -477,26 +474,20 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 		switch run := payload.(type) {
 		case domain.Run:
 			if run.Hidden() {
-				plan.Mode = store.SearchSyncFull
-				plan.MessageIDs = nil
-				plan.TurnItemIDs = nil
+				plan = fullSearchSyncPlan(plan)
 			}
 		case *domain.Run:
 			if run == nil {
 				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
 			} else if run.Hidden() {
-				plan.Mode = store.SearchSyncFull
-				plan.MessageIDs = nil
-				plan.TurnItemIDs = nil
+				plan = fullSearchSyncPlan(plan)
 			}
 		default:
 			var p searchSyncRunPayload
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				plan = store.SearchSyncPlan{Mode: store.SearchSyncFull}
 			} else if (domain.Run{Status: p.Status, StartedAt: p.StartedAt}).Hidden() {
-				plan.Mode = store.SearchSyncFull
-				plan.MessageIDs = nil
-				plan.TurnItemIDs = nil
+				plan = fullSearchSyncPlan(plan)
 			}
 		}
 
@@ -555,9 +546,7 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 			plan.SkipAttachments = false
 		}
 		if msgID == "" {
-			plan.Mode = store.SearchSyncFull
-			plan.MessageIDs = nil
-			plan.TurnItemIDs = nil
+			plan = fullSearchSyncPlan(plan)
 		} else if !streaming && plan.Mode != store.SearchSyncFull {
 			plan.Mode = store.SearchSyncMessages
 			if !slices.Contains(plan.MessageIDs, msgID) {
@@ -615,9 +604,7 @@ func updateSearchSyncPlan(plan store.SearchSyncPlan, ev domain.DomainEvent, payl
 			itemStatus != domain.TurnItemStatusRunning &&
 			itemStatus != domain.TurnItemStatusWaiting
 		if itemID == "" {
-			plan.Mode = store.SearchSyncFull
-			plan.MessageIDs = nil
-			plan.TurnItemIDs = nil
+			plan = fullSearchSyncPlan(plan)
 		} else if finalized && isSearchableTurnItemType(itemType) && plan.Mode != store.SearchSyncFull {
 			plan.Mode = store.SearchSyncMessages
 			if !slices.Contains(plan.TurnItemIDs, itemID) {
@@ -781,9 +768,9 @@ func sendLive(
 	}
 }
 
-func (sub *Subscription) wake() {
+func (s *Subscription) wake() {
 	select {
-	case sub.ch <- LiveEvent{}:
+	case s.ch <- LiveEvent{}:
 	default:
 	}
 }

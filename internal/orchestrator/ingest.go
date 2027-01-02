@@ -788,40 +788,34 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 		}
 		e.pacer.RecordRunCompleted(instanceID, rid, false, change.now)
 	}
-	if termStatus == domain.RunStatusCompleted && e.hasHooksForEvent(ctx, change.proj, domain.HookEventStop) {
-		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
-			return err
+	if termStatus == domain.RunStatusCompleted {
+		stopping := e.hasHooksForEvent(ctx, change.proj, domain.HookEventStop)
+		if stopping || (!e.disableCheckpoints && e.checkpoints != nil) {
+			if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
+				return err
+			}
+			updRun := *findRun(change.proj, rid)
+			updRun.Status = domain.RunStatusWaiting
+			if err := change.emit(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
+				return err
+			}
+			if stopping {
+				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_stop_%s", rid)), domain.OutboxEffectRequest{
+					Type:                   domain.EffectLifecycleHookRun,
+					HookEvent:              domain.HookEventStop,
+					RunID:                  &rid,
+					Reason:                 ev.Reason,
+					HookContinueCheckpoint: !e.disableCheckpoints && e.checkpoints != nil,
+				})
+			} else {
+				change.addEffect(domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)), domain.OutboxEffectRequest{
+					Type:  domain.EffectCheckpointCapture,
+					RunID: &rid,
+				})
+			}
+			recordPacerTerminal()
+			return nil
 		}
-		updRun := *findRun(change.proj, rid)
-		updRun.Status = domain.RunStatusWaiting
-		if err := change.emit(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
-			return err
-		}
-		change.addEffect(domain.CommandID(fmt.Sprintf("cmd_hook_stop_%s", rid)), domain.OutboxEffectRequest{
-			Type:                   domain.EffectLifecycleHookRun,
-			HookEvent:              domain.HookEventStop,
-			RunID:                  &rid,
-			Reason:                 ev.Reason,
-			HookContinueCheckpoint: !e.disableCheckpoints && e.checkpoints != nil,
-		})
-		recordPacerTerminal()
-		return nil
-	}
-	if termStatus == domain.RunStatusCompleted && !e.disableCheckpoints && e.checkpoints != nil {
-		if _, err := settleWork(change, workSettlement{status: termStatus, reason: ev.Reason, covers: onlyRun(rid)}); err != nil {
-			return err
-		}
-		updRun := *findRun(change.proj, rid)
-		updRun.Status = domain.RunStatusWaiting
-		if err := change.emit(domain.EventRunUpdated, updRun, &updRun.ID, updRun.RootNodeID); err != nil {
-			return err
-		}
-		change.addEffect(domain.CommandID(fmt.Sprintf("cmd_cp_after_%s", rid)), domain.OutboxEffectRequest{
-			Type:  domain.EffectCheckpointCapture,
-			RunID: &rid,
-		})
-		recordPacerTerminal()
-		return nil
 	}
 
 	if termStatus == domain.RunStatusFailed &&
@@ -843,19 +837,7 @@ func (e *Runtime) ingestTurnTerminal(ctx context.Context, change *threadChange, 
 	reason := ev.Reason
 	if providerStoppedTurn(change.proj, rid, ev) {
 		reason = domain.RunStoppedByProviderReason
-		if err := change.emitItem(domain.TurnItem{
-			ID:          domain.TurnItemID(change.id("itm")),
-			Type:        domain.TurnItemSystemNotice,
-			ThreadID:    change.proj.Thread.ID,
-			RunID:       &rid,
-			NodeID:      targetRun.RootNodeID,
-			Status:      domain.TurnItemStatusCompleted,
-			Text:        reason,
-			NoticeLevel: "warning",
-			CreatedBy:   domain.ActorSystem,
-			CompletedAt: &change.now,
-			UpdatedAt:   change.now,
-		}); err != nil {
+		if err := change.emitItem(systemNotice(change, &rid, targetRun.RootNodeID, "warning", reason)); err != nil {
 			return err
 		}
 	}

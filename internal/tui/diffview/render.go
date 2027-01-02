@@ -16,7 +16,6 @@ import (
 const (
 	minNumberWidth       = 2
 	SplitMinWidth        = 80
-	splitMinWidth        = SplitMinWidth
 	selectionBodyAlpha   = 0.6
 	selectionGutterAlpha = 0.45
 )
@@ -109,7 +108,7 @@ func buildHunkRows(palette ui.Palette, file File, width int, opts renderOptions,
 			}
 		}
 	}
-	useSplit := opts.split && width >= splitMinWidth
+	useSplit := opts.split && width >= SplitMinWidth
 	band := ui.Fg(palette.Diff.Hunk).Background(palette.Panel).Width(width)
 	for hunkIdx, hunk := range file.Hunks {
 		hunkRow := len(rows)
@@ -241,46 +240,32 @@ func splitHunkRows(palette ui.Palette, language string, hunk Hunk, numberWidth, 
 					markLine(rightIdx, rowIdx)
 				}
 			}
-			var leftCell *rowCell
-			if leftIdx >= 0 && wrapIdx < len(leftWrapped) {
-				line := hunk.Lines[leftIdx]
+			cellFor := func(lineIdx int, wrapped [][]ui.Span, contentWidth int, newSide bool) *rowCell {
+				if lineIdx < 0 || wrapIdx >= len(wrapped) {
+					return nil
+				}
+				line := hunk.Lines[lineIdx]
 				num, sign := "", " "
 				if wrapIdx == 0 {
 					num = strconv.Itoa(line.Old)
+					if newSide {
+						num = strconv.Itoa(line.Number)
+					}
 					sign = colorsForOp(palette, line.Op).sign
 				}
-				cell := rowCell{
-					spans:        leftWrapped[wrapIdx],
+				return &rowCell{
+					spans:        wrapped[wrapIdx],
 					op:           line.Op,
 					number:       num,
 					sign:         sign,
 					numberWidth:  numberWidth,
 					gutterWidth:  gutterWidth,
-					contentWidth: leftContent,
-					key:          lineKey{file: fileIdx, hunk: hunkIdx, line: leftIdx},
+					contentWidth: contentWidth,
+					key:          lineKey{file: fileIdx, hunk: hunkIdx, line: lineIdx},
 				}
-				leftCell = &cell
 			}
-			var rightCell *rowCell
-			if rightIdx >= 0 && wrapIdx < len(rightWrapped) {
-				line := hunk.Lines[rightIdx]
-				num, sign := "", " "
-				if wrapIdx == 0 {
-					num = strconv.Itoa(line.Number)
-					sign = colorsForOp(palette, line.Op).sign
-				}
-				cell := rowCell{
-					spans:        rightWrapped[wrapIdx],
-					op:           line.Op,
-					number:       num,
-					sign:         sign,
-					numberWidth:  numberWidth,
-					gutterWidth:  gutterWidth,
-					contentWidth: rightContent,
-					key:          lineKey{file: fileIdx, hunk: hunkIdx, line: rightIdx},
-				}
-				rightCell = &cell
-			}
+			leftCell := cellFor(leftIdx, leftWrapped, leftContent, false)
+			rightCell := cellFor(rightIdx, rightWrapped, rightContent, true)
 			if rightIdx >= 0 {
 				mark(rowIdx, rightIdx, hunk.Lines[rightIdx])
 			} else if leftIdx >= 0 {

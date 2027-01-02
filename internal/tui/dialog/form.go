@@ -7,7 +7,6 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tyk-swe/xocode/internal/tui/ui"
 )
@@ -152,17 +151,7 @@ func (f Form[I]) values() []string {
 }
 
 func (f Form[I]) noteLines(screen Size) []string {
-	if f.note == "" {
-		return nil
-	}
-	width := max(place(screen, f.width, 1).Dx()-2*inset, 1)
-	text := ui.Fg(f.palette.Text)
-	var lines []string
-	for line := range strings.SplitSeq(ansi.Wrap(f.note, width, ""), "\n") {
-		lines = append(lines, strings.Repeat(" ", inset)+text.Render(line))
-	}
-	limit := max(screen.Height/3, 1)
-	return append(lines[max(len(lines)-limit, 0):], "")
+	return noteLines(f.palette, f.note, screen, f.width)
 }
 
 func (f Form[I]) Update(msg tea.Msg, screen Size) (Dialog[I], tea.Cmd, Result[I]) {

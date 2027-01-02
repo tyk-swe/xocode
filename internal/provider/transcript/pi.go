@@ -86,7 +86,7 @@ func parsePiTranscript(
 		case "message":
 			var imported *provider.ImportedMessage
 			if rec.Message != nil {
-				role := parsePiRole(rec.Message.Role)
+				role := parseMessageRole(rec.Message.Role, "")
 				if role != "" {
 					text := extractClaudeContentText(rec.Message.Content)
 					if text != "" {
@@ -189,15 +189,4 @@ func resolvePiActiveBranchMessages(entries []piEntry) []provider.ImportedMessage
 	}
 	slices.Reverse(branch)
 	return branch
-}
-
-func parsePiRole(raw string) domain.MessageRole {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "user":
-		return domain.MessageRoleUser
-	case "assistant":
-		return domain.MessageRoleAssistant
-	default:
-		return ""
-	}
 }

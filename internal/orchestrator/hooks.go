@@ -741,9 +741,9 @@ func runLifecycleHook(ctx context.Context, cwd string, hook config.ResolvedHook,
 	cmd.Stderr = stderrBuf
 
 	runErr := proc.RunTiedToOwner(cmd)
-	stdout := capOutput(stdoutBuf.String(), hookOutputLimit)
-	stderr := capOutput(stderrBuf.String(), hookOutputLimit)
-	combined := capOutput(combineStreams(stdout, stderr), hookOutputLimit)
+	stdout := capOutput(stdoutBuf.String())
+	stderr := capOutput(stderrBuf.String())
+	combined := capOutput(combineStreams(stdout, stderr))
 
 	status, exitCode, output := hookProcessResult(combined, runErr, runCtx.Err(), timeout)
 	decision, reason := parseHookDecision(stdout, stderr, exitCode, runErr, runCtx.Err(), timeout)
@@ -771,13 +771,10 @@ func combineStreams(stdout, stderr string) string {
 	}
 }
 
-func capOutput(s string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
+func capOutput(s string) string {
 	trimmed := s
-	if len(trimmed) > limit {
-		trimmed = trimmed[:limit]
+	if len(trimmed) > hookOutputLimit {
+		trimmed = trimmed[:hookOutputLimit]
 	}
 	if len(trimmed) == 0 {
 		return trimmed
@@ -798,11 +795,11 @@ func hookProcessResult(output string, runErr, deadline error, timeout time.Durat
 	case runErr == nil:
 		return domain.TurnItemStatusCompleted, new(0), output
 	case errors.Is(deadline, context.DeadlineExceeded):
-		return domain.TurnItemStatusFailed, nil, capOutput(withLine(output, fmt.Sprintf("timed out after %s", timeout)), hookOutputLimit)
+		return domain.TurnItemStatusFailed, nil, capOutput(withLine(output, fmt.Sprintf("timed out after %s", timeout)))
 	case errors.As(runErr, &exitErr):
 		return domain.TurnItemStatusFailed, new(exitErr.ExitCode()), output
 	default:
-		return domain.TurnItemStatusFailed, nil, capOutput(withLine(output, runErr.Error()), hookOutputLimit)
+		return domain.TurnItemStatusFailed, nil, capOutput(withLine(output, runErr.Error()))
 	}
 }
 

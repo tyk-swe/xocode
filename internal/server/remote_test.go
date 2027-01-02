@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,13 +48,7 @@ func TestStartLoadsServiceEnv(t *testing.T) {
 
 func TestRemoteTLSBindingScopedPairingAndOriginRejection(t *testing.T) {
 	home := t.TempDir()
-	// Pick a free port to test fixed-port configuration.
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	fixedPort := probe.Addr().(*net.TCPAddr).Port
-	_ = probe.Close()
+	fixedPort := reservePort(t)
 
 	srv, err := server.StartWithConfig(context.Background(), home, server.ListenConfig{
 		Host:       "0.0.0.0",
@@ -98,7 +91,7 @@ func TestRemoteTLSBindingScopedPairingAndOriginRejection(t *testing.T) {
 		t.Fatalf("CreatePairingToken(full-access): %v", err)
 	}
 
-	baseURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	baseURL := serverBaseURL(ep)
 	rawHTTP := &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
@@ -320,12 +313,7 @@ func TestTailscaleListenerResolution(t *testing.T) {
 
 func TestReadOnlyPairingTokenRedactsInlineMCPServerSecrets(t *testing.T) {
 	home := t.TempDir()
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	fixedPort := probe.Addr().(*net.TCPAddr).Port
-	_ = probe.Close()
+	fixedPort := reservePort(t)
 
 	srv, err := server.StartWithConfig(context.Background(), home, server.ListenConfig{
 		Host:       "127.0.0.1",
@@ -405,7 +393,7 @@ func TestReadOnlyPairingTokenRedactsInlineMCPServerSecrets(t *testing.T) {
 		t.Fatalf("CreatePairingToken: %v", err)
 	}
 	ep := srv.Endpoint()
-	baseURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	baseURL := serverBaseURL(ep)
 	roClient, err := client.DialRemote(ctx, config.PeerEnvironment{
 		Name:           "ro-secret",
 		URL:            baseURL,
@@ -602,12 +590,7 @@ allow_external = false
 
 func TestOperatePairingTokenEnforcesScopeCeilings(t *testing.T) {
 	home := t.TempDir()
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve port: %v", err)
-	}
-	fixedPort := probe.Addr().(*net.TCPAddr).Port
-	_ = probe.Close()
+	fixedPort := reservePort(t)
 
 	srv, err := server.StartWithConfig(
 		context.Background(),
@@ -644,7 +627,7 @@ func TestOperatePairingTokenEnforcesScopeCeilings(t *testing.T) {
 	}
 
 	ep := srv.Endpoint()
-	baseURL := "https://127.0.0.1:" + strings.Split(ep.DialAddr(), ":")[1]
+	baseURL := serverBaseURL(ep)
 	opClient, err := client.DialRemote(ctx, config.PeerEnvironment{
 		Name:           "op",
 		URL:            baseURL,

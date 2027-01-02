@@ -203,12 +203,7 @@ func defaultAPIKeyEnv(p string) string {
 }
 
 func apiKeyRequired(p string) bool {
-	switch p {
-	case config.TextGenProviderOpenAI, config.TextGenProviderAnthropic, config.TextGenProviderOpenRouter:
-		return true
-	default:
-		return false
-	}
+	return defaultAPIKeyEnv(p) != ""
 }
 
 func resolveBaseURL(p, configured string) string {
@@ -245,27 +240,39 @@ func resolveHTTPModel(p, configured string) string {
 	}
 }
 
-func (s *Service) callOpenAICompatible(ctx context.Context, baseURL, apiKey, model, prompt string) (string, error) {
-	payload := map[string]any{
+func userPrompt(model, prompt string) map[string]any {
+	return map[string]any{
 		"model": model,
 		"messages": []map[string]string{
 			{"role": "user", "content": prompt},
 		},
 	}
+}
+
+func (s *Service) postPrompt(ctx context.Context, endpoint string, headers map[string]string, payload map[string]any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("text_generation: encode request: %w", err)
+		return nil, fmt.Errorf("text_generation: encode request: %w", err)
 	}
-	endpoint := baseURL + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("text_generation: build request: %w", err)
+		return nil, fmt.Errorf("text_generation: build request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+	for name, value := range headers {
+		if value != "" {
+			req.Header.Set(name, value)
+		}
 	}
-	raw, err := s.doJSONRequest(req)
+	return s.doJSONRequest(req)
+}
+
+func (s *Service) callOpenAICompatible(ctx context.Context, baseURL, apiKey, model, prompt string) (string, error) {
+	headers := map[string]string{}
+	if apiKey != "" {
+		headers["Authorization"] = "Bearer " + apiKey
+	}
+	raw, err := s.postPrompt(ctx, baseURL+"/chat/completions", headers, userPrompt(model, prompt))
 	if err != nil {
 		return "", err
 	}
@@ -286,31 +293,14 @@ func (s *Service) callOpenAICompatible(ctx context.Context, baseURL, apiKey, mod
 }
 
 func (s *Service) callAnthropic(ctx context.Context, baseURL, apiKey, model, prompt string) (string, error) {
-	payload := map[string]any{
-		"model":      model,
-		"max_tokens": anthropicMaxTokens,
-		"messages": []map[string]string{
-			{"role": "user", "content": prompt},
-		},
-	}
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("text_generation: encode request: %w", err)
-	}
+	payload := userPrompt(model, prompt)
+	payload["max_tokens"] = anthropicMaxTokens
 	endpoint := baseURL + "/v1/messages"
 	if strings.HasSuffix(baseURL, "/v1") {
 		endpoint = baseURL + "/messages"
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return "", fmt.Errorf("text_generation: build request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("anthropic-version", anthropicVersionHeader)
-	if apiKey != "" {
-		req.Header.Set("x-api-key", apiKey)
-	}
-	raw, err := s.doJSONRequest(req)
+	headers := map[string]string{"anthropic-version": anthropicVersionHeader, "x-api-key": apiKey}
+	raw, err := s.postPrompt(ctx, endpoint, headers, payload)
 	if err != nil {
 		return "", err
 	}

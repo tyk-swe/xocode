@@ -88,15 +88,7 @@ func EstimateCost(rec domain.UsageRecord) CostEstimate {
 	estimated := (float64(uncachedInput)*pricing.InputPerMillion +
 		float64(cached)*pricing.CachedInputPerMillion +
 		float64(output)*pricing.OutputPerMillion) / 1_000_000
-	if estimated < 0 || math.IsNaN(estimated) || math.IsInf(estimated, 0) {
-		estimated = 0
-	}
-
-	savingsRate := max(0.0, pricing.InputPerMillion-pricing.CachedInputPerMillion)
-	savings := float64(cached) * savingsRate / 1_000_000
-	if savings < 0 || math.IsNaN(savings) || math.IsInf(savings, 0) {
-		savings = 0
-	}
+	savings := float64(cached) * max(0.0, pricing.InputPerMillion-pricing.CachedInputPerMillion) / 1_000_000
 
 	if rec.ReportedCostUSD != nil && *rec.ReportedCostUSD >= 0 && !math.IsNaN(*rec.ReportedCostUSD) && !math.IsInf(*rec.ReportedCostUSD, 0) {
 		reported := *rec.ReportedCostUSD

@@ -86,6 +86,23 @@ func (a *pipeAgent) sendError(id json.RawMessage, code int, message string) {
 	a.send(RPCMessage{JSONRPC: JSONRPCVersion, ID: id, Error: NewRPCError(code, message)})
 }
 
+func newOpenCodeSession(t *testing.T, adapter *Adapter, client *Client, sessionID domain.ProviderSessionID) *Session {
+	t.Helper()
+	sess := &Session{
+		adapter:      adapter,
+		driver:       domain.DriverOpenCode,
+		profile:      profiles[domain.DriverOpenCode],
+		client:       client,
+		emitter:      provider.NewEventEmitter(domain.DriverOpenCode, sessionID, 32),
+		turnsByID:    make(map[domain.ProviderTurnID]*turnState),
+		pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
+		session:      provider.NewProviderSession(sessionID, domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
+		coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
+	}
+	t.Cleanup(func() { sess.coalescer.Close() })
+	return sess
+}
+
 func (a *pipeAgent) callClient(id int64, method string, params any) RPCMessage {
 	raw, _ := json.Marshal(params)
 	idRaw := json.RawMessage(strconv.FormatInt(id, 10))
@@ -1102,18 +1119,7 @@ func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
 		})
 
 		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
-		sess := &Session{
-			adapter:      adapter,
-			driver:       domain.DriverOpenCode,
-			profile:      profiles[domain.DriverOpenCode],
-			client:       pa.client,
-			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-modes", 32),
-			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
-			session:      provider.NewProviderSession("sess-plan-modes", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
-			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
-		}
-		t.Cleanup(func() { sess.coalescer.Close() })
+		sess := newOpenCodeSession(t, adapter, pa.client, "sess-plan-modes")
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1191,18 +1197,7 @@ func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
 		})
 
 		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
-		sess := &Session{
-			adapter:      adapter,
-			driver:       domain.DriverOpenCode,
-			profile:      profiles[domain.DriverOpenCode],
-			client:       pa.client,
-			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-opt", 32),
-			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
-			session:      provider.NewProviderSession("sess-plan-opt", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
-			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
-		}
-		t.Cleanup(func() { sess.coalescer.Close() })
+		sess := newOpenCodeSession(t, adapter, pa.client, "sess-plan-opt")
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1288,18 +1283,7 @@ func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
 		})
 
 		adapter := NewAdapter(Config{InstanceID: "opencode", Driver: domain.DriverOpenCode, Command: "echo"})
-		sess := &Session{
-			adapter:      adapter,
-			driver:       domain.DriverOpenCode,
-			profile:      profiles[domain.DriverOpenCode],
-			client:       pa.client,
-			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-fallback", 32),
-			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
-			session:      provider.NewProviderSession("sess-plan-fallback", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
-			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
-		}
-		t.Cleanup(func() { sess.coalescer.Close() })
+		sess := newOpenCodeSession(t, adapter, pa.client, "sess-plan-fallback")
 
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -1373,18 +1357,7 @@ func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
 				}
 			}
 		})
-		sessFail := &Session{
-			adapter:      adapter,
-			driver:       domain.DriverOpenCode,
-			profile:      profiles[domain.DriverOpenCode],
-			client:       paFail.client,
-			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-plan-fail", 32),
-			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
-			session:      provider.NewProviderSession("sess-plan-fail", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
-			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
-		}
-		t.Cleanup(func() { sessFail.coalescer.Close() })
+		sessFail := newOpenCodeSession(t, adapter, paFail.client, "sess-plan-fail")
 		if _, err := paFail.client.Initialize(ctx); err != nil {
 			t.Fatalf("Initialize fail agent: %v", err)
 		}
@@ -1452,18 +1425,7 @@ func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
 		defer cancel()
 
 		pa1 := newAgent()
-		sess1 := &Session{
-			adapter:      adapter,
-			driver:       domain.DriverOpenCode,
-			profile:      profiles[domain.DriverOpenCode],
-			client:       pa1.client,
-			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-1", 32),
-			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
-			session:      provider.NewProviderSession("sess-1", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
-			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
-		}
-		t.Cleanup(func() { sess1.coalescer.Close() })
+		sess1 := newOpenCodeSession(t, adapter, pa1.client, "sess-1")
 		if _, err := pa1.client.Initialize(ctx); err != nil {
 			t.Fatalf("Initialize 1: %v", err)
 		}
@@ -1487,18 +1449,7 @@ func TestACPPlanModeSwitchesNativeModeAndRestoresPrevious(t *testing.T) {
 		}
 
 		pa2 := newAgent()
-		sess2 := &Session{
-			adapter:      adapter,
-			driver:       domain.DriverOpenCode,
-			profile:      profiles[domain.DriverOpenCode],
-			client:       pa2.client,
-			emitter:      provider.NewEventEmitter(domain.DriverOpenCode, "sess-2", 32),
-			turnsByID:    make(map[domain.ProviderTurnID]*turnState),
-			pendingPerms: make(map[domain.RuntimeRequestID]*pendingPermission),
-			session:      provider.NewProviderSession("sess-2", domain.DriverOpenCode, "opencode", domain.ProviderSessionReady, "", "", adapter.Capabilities(), time.Now().UTC()),
-			coalescer:    provider.NewTextDeltaCoalescer(5*time.Millisecond, func(provider.TextDeltaUpdate) {}),
-		}
-		t.Cleanup(func() { sess2.coalescer.Close() })
+		sess2 := newOpenCodeSession(t, adapter, pa2.client, "sess-2")
 		if _, err := pa2.client.Initialize(ctx); err != nil {
 			t.Fatalf("Initialize 2: %v", err)
 		}

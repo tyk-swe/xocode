@@ -143,6 +143,15 @@ func (s QuestionSnapshot) Equal(other QuestionSnapshot) bool {
 	return true
 }
 
+func (s QuestionSnapshot) mapAnswers(fn func(QuestionAnswerSnapshot) QuestionAnswerSnapshot) QuestionSnapshot {
+	answers := make([]QuestionAnswerSnapshot, len(s.Answers))
+	for i, a := range s.Answers {
+		answers[i] = fn(a)
+	}
+	s.Answers = answers
+	return s
+}
+
 func (s QuestionSnapshot) Validate() error {
 	if strings.TrimSpace(string(s.RequestID)) == "" {
 		return fmt.Errorf("missing question request_id")
@@ -167,28 +176,14 @@ func (s QuestionSnapshot) RemapAttachments(fn func(string) string) QuestionSnaps
 	if fn == nil || len(s.Answers) == 0 {
 		return s
 	}
-	answers := make([]QuestionAnswerSnapshot, len(s.Answers))
-	for i, a := range s.Answers {
-		copied := a
-		if len(a.Attachments) > 0 {
-			files := make([]string, len(a.Attachments))
-			for j, path := range a.Attachments {
-				files[j] = fn(path)
-			}
-			copied.Attachments = files
+	return s.mapAnswers(func(a QuestionAnswerSnapshot) QuestionAnswerSnapshot {
+		mapped := slices.Clone(a.Attachments)
+		for i, path := range mapped {
+			mapped[i] = fn(path)
 		}
-		answers[i] = copied
-	}
-	s.Answers = answers
-	return s
-}
-
-func (s QuestionSnapshot) Attachments() []string {
-	var files []string
-	for _, a := range s.Answers {
-		files = append(files, a.Attachments...)
-	}
-	return files
+		a.Attachments = mapped
+		return a
+	})
 }
 
 func (s QuestionSnapshot) WithoutUnreadableFiles() (QuestionSnapshot, []string) {
@@ -196,27 +191,21 @@ func (s QuestionSnapshot) WithoutUnreadableFiles() (QuestionSnapshot, []string) 
 		return s, nil
 	}
 	var skipped []string
-	answers := make([]QuestionAnswerSnapshot, len(s.Answers))
-	for i, a := range s.Answers {
-		copied := a
-		if len(a.Attachments) > 0 {
-			kept := make([]string, 0, len(a.Attachments))
-			for _, path := range a.Attachments {
-				if isReadableRegularFile(path) {
-					kept = append(kept, path)
-				} else {
-					skipped = append(skipped, path)
-				}
+	sanitized := s.mapAnswers(func(a QuestionAnswerSnapshot) QuestionAnswerSnapshot {
+		kept := slices.DeleteFunc(slices.Clone(a.Attachments), func(path string) bool {
+			readable := isReadableRegularFile(path)
+			if !readable {
+				skipped = append(skipped, path)
 			}
-			copied.Attachments = kept
-		}
-		answers[i] = copied
-	}
+			return !readable
+		})
+		a.Attachments = kept
+		return a
+	})
 	if len(skipped) == 0 {
 		return s, nil
 	}
-	s.Answers = answers
-	return s, skipped
+	return sanitized, skipped
 }
 
 func isReadableRegularFile(path string) bool {
@@ -743,15 +732,7 @@ func (q Question) layout(size Size) sheet {
 			blocks[i] = []string{muted.Render(ui.Sanitize(label)+": ") + rowStyle.Render(ui.Sanitize(given))}
 		}
 		room := max(size.Height-len(s.rows)-3, 1)
-		cursor := min(max(q.reviewCursor, 0), len(blocks)-1)
-		first := windowStart(blocks, cursor, room)
-		used := 0
-		for i := first; i < len(blocks); i++ {
-			if used > 0 && used+len(blocks[i]) > room {
-				break
-			}
-			s, used = s.clickable(i, blocks[i]...), used+len(blocks[i])
-		}
+		s = s.window(blocks, min(max(q.reviewCursor, 0), len(blocks)-1), room)
 		if len(blocks) > room {
 			keys = []string{"↑↓", "scroll", "enter", "submit"}
 		} else {
@@ -827,7 +808,17 @@ func (q Question) options(s sheet, room int) sheet {
 			}
 		}
 	}
-	first := windowStart(blocks, given.cursor, room)
+	return s.window(blocks, given.cursor, room)
+}
+
+func (s sheet) window(blocks [][]string, cursor, room int) sheet {
+	first, up := cursor, 0
+	for i := cursor; i >= 0; i-- {
+		if up += len(blocks[i]); up > room {
+			break
+		}
+		first = i
+	}
 	used := 0
 	for i := first; i < len(blocks); i++ {
 		if used > 0 && used+len(blocks[i]) > room {
@@ -858,15 +849,4 @@ func formatReviewAnswer(values, attachments []string) string {
 	default:
 		return "(no answer)"
 	}
-}
-
-func windowStart(blocks [][]string, cursor, room int) int {
-	first, used := cursor, 0
-	for i := cursor; i >= 0; i-- {
-		if used += len(blocks[i]); used > room {
-			break
-		}
-		first = i
-	}
-	return first
 }

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -151,11 +150,7 @@ func TestForgejoPullRequestsAndIssuesWorkThroughItsAPI(t *testing.T) {
 	origin := t.TempDir()
 	repo := repoWithOrigin(t, origin)
 	for _, args := range [][]string{{"init", "-q", "--bare", origin}, {"-C", repo, "commit", "-q", "--allow-empty", "-m", "init"}, {"-C", repo, "checkout", "-q", "-b", "search"}} {
-		cmd := exec.Command("git", args...)
-		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=xocode-test", "GIT_AUTHOR_EMAIL=test@xocode.local", "GIT_COMMITTER_NAME=xocode-test", "GIT_COMMITTER_EMAIL=test@xocode.local")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
+		runTestGit(t, origin, args...)
 	}
 
 	pr, err := client.ReadPR(ctx, repo, PullRequestIdentity{}, []string{"comments", "threads", "diff"})
