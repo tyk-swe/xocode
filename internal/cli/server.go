@@ -270,13 +270,22 @@ func (s *rootState) manageServer(cmd *cobra.Command, action string) error {
 	ctx := cmd.Context()
 	if action == "stop" || action == "restart" {
 		prior, err := client.Dial(ctx, home)
-		if err == nil {
+		switch {
+		case err == nil:
 			defer prior.Close()
 			if err := prior.Stop(ctx); err != nil {
 				return err
 			}
-		} else if !errors.Is(err, client.ErrStopped) {
+		case !errors.Is(err, client.ErrStopped):
 			return err
+		default:
+			busy, err := client.ServerLockHeld(home)
+			if err != nil {
+				return err
+			}
+			if busy {
+				return errors.New("the server is starting or stopping, try again when it has finished")
+			}
 		}
 		if action == "stop" {
 			return s.writeResult(cmd, map[string]bool{"running": false}, "Server stopped\n")
@@ -288,6 +297,13 @@ func (s *rootState) manageServer(cmd *cobra.Command, action string) error {
 	}
 	c, err := dial(ctx, home)
 	if errors.Is(err, client.ErrStopped) {
+		busy, lockErr := client.ServerLockHeld(home)
+		if lockErr != nil {
+			return lockErr
+		}
+		if busy {
+			return s.writeResult(cmd, map[string]bool{"running": false, "busy": true}, "Server starting or stopping\n")
+		}
 		return s.writeResult(cmd, map[string]bool{"running": false}, "Server stopped\n")
 	}
 	if err != nil {

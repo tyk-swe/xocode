@@ -2,6 +2,8 @@
 
 Opening the TUI or using a command that needs the runtime automatically starts a background server for your xocode home. Multiple terminals can use the same home at once. Each home needs its own database.
 
+After an upgrade, a large database can take several minutes to migrate. Local clients wait up to ten minutes for the same server. If `xocode server status` shows `Server starting or stopping`, give it time to finish. You can press `Ctrl+C` to stop waiting and reconnect later. `xocode server stop` and `xocode server restart` return an error until startup or shutdown has finished.
+
 The server owns provider sessions, approvals, checkpoints, workflows, schedules, and PR watches. Closing the last terminal leaves it running.
 
 ## Waiting and detaching

@@ -9,11 +9,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gofrs/flock"
 
 	"github.com/tyk-swe/xocode/internal/app"
 	"github.com/tyk-swe/xocode/internal/cli"
@@ -21,9 +24,37 @@ import (
 	"github.com/tyk-swe/xocode/internal/config"
 	"github.com/tyk-swe/xocode/internal/domain"
 	"github.com/tyk-swe/xocode/internal/provider/mock"
+	"github.com/tyk-swe/xocode/internal/rpc"
 	"github.com/tyk-swe/xocode/internal/server"
 	"github.com/tyk-swe/xocode/internal/service"
 )
+
+func TestCLIServerCommandsWhileStarting(t *testing.T) {
+	home := t.TempDir()
+	lock := flock.New(rpc.RunPath(home, "server.lock"))
+	if err := os.MkdirAll(filepath.Dir(lock.Path()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Lock(); err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Unlock()
+	if out := mustRunCLI(t, home, nil, "server", "status"); !strings.Contains(out, "starting") {
+		t.Fatalf("status during startup: %s", out)
+	}
+	for _, action := range []string{"stop", "restart"} {
+		out, _, err := runCLI(t, home, nil, "server", action)
+		if err == nil || !strings.Contains(err.Error(), "starting or stopping") {
+			t.Errorf("server %s during startup = %q, %v", action, out, err)
+		}
+	}
+	if err := lock.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	if out := mustRunCLI(t, home, nil, "server", "status"); !strings.Contains(out, "stopped") {
+		t.Fatalf("status after exit: %s", out)
+	}
+}
 
 func TestCLIServiceLifecycleAndDoctorHostHealth(t *testing.T) {
 	home := t.TempDir()
